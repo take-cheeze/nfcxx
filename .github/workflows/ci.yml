@@ -292,7 +292,7 @@ jobs:
           # One leg: the two suites ran about 1 and 5 min, less than a leg's fixed cost each. The only required check is
           # build-and-test, so the leg names are free to change.
           # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
-          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
+          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism, -flto
             run: |
               # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md).
               NFCXX_BACKEND=pathb tests/run.sh
@@ -310,6 +310,7 @@ jobs:
               tests/c/cc-mode.sh
               tests/cxx-driver/run.sh
               tests/determinism/run.sh
+              tests/lto/run.sh   # -flto (docs/notes/pathb-lto.md, "arm64 Linux")
               # the profiler's machine probe: its arm64 loops, on hardware (docs/notes/profiler-model.md)
               tests/prof/machine.sh
     name: arm64 ${{ matrix.name }}

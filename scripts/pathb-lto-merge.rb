@@ -166,6 +166,29 @@ module PathbLtoMerge
     unit
   end
 
+  # The definition behind an x87 entry thunk F: the long double function's own code, __nfcxx_ldr_F (scripts/pathb-x87-thunks.rb)
+  def thunk_body(name)
+    "\"__nfcxx_ldr_#{name[1..]}"
+  end
+
+  # The symbols of the call thunks that FORMS describe => the function F each one calls, which no reference in the IR names:
+  # __nfcxx_x87c_F, and __nfcxx_x87cv_F_SHAPE for a call of a variadic F (the shape is written as scripts/pathb-x87-thunks.rb does)
+  def thunk_calls(forms)
+    calls = {}
+    forms.each do |f|
+      next unless f.head == "x87-thunk"
+      bare = f.name[1...-1]
+      case f.extra
+      when "call", "callc" then calls["\"__nfcxx_x87c_#{bare}\""] = f.name
+      when "callv", "callvc"
+        rest = f.text[/\A\(x87-thunk \w+ "(?:[^"\\]|\\.)*" ([^\n]*)\)/, 1].to_s
+        shape = rest =~ /\A"([^"]*)" (\S+)\z/ ? "_A#{$1}R#{$2}" : "_I%sS%sV%s" % rest.split
+        calls["\"__nfcxx_x87cv_#{bare}#{shape}\""] = f.name
+      end
+    end
+    calls
+  end
+
   # The words of the inline asm templates of the forms TEXTS that can be a symbol, quoted as the IR quotes a name (and without a
   # Mach-O symbol's underscore): {name => true}. nil when a template may spell a name that is not a word of it: an operand
   # printed next to a letter (sym%c0), an assembler macro, or a text that is not in hex.
@@ -314,7 +337,9 @@ module PathbLtoMerge
       end
       joined.each do |u|
         u.forms.each do |f|
-          pinned[f.name] = true if f.head == "alias" || (f.head == "x87-thunk" && f.extra.start_with?("entry"))
+          pinned[f.name] = true if f.head == "alias" || f.head == "x87-thunk"
+          # (only the thunk names the body, and another file may name the thunk)
+          pinned[PathbLtoMerge.thunk_body(f.name)] = true if f.head == "x87-thunk" && f.extra.start_with?("entry")
           pinned[f.extra] = true if f.head == "alias"
           f.extra.each { |n| pinned[n] = true } if f.head == "asm-decl"
           pinned[f.name] = true if f.head == "function" && f.text.lines.first(16).any? { |l| l.start_with?("  (used)", "  (section ") }
@@ -338,7 +363,8 @@ module PathbLtoMerge
           seen[[:asm, f.text.strip]] = true
         when "x87-thunk"
           if f.extra.start_with?("entry")
-            next unless best[f.name] && best[f.name][0] == u.index
+            body = best[PathbLtoMerge.thunk_body(f.name)]   # (the thunk of the definition that is kept)
+            next unless body && body[0] == u.index
           else
             next if seen[[:thunk, f.text.strip]]
             seen[[:thunk, f.text.strip]] = true

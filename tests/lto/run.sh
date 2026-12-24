@@ -2,7 +2,7 @@
 # Link-time optimization on Path B (-flto, docs/notes/pathb-lto.md).
 #   - scripts/pathb-lto-merge.rb on IR fixtures (tests/lto/merge): the merged text, the units it leaves out and why, and the
 #     refusal when two units define one strong symbol. Needs only ruby.
-#   - nfcc and nfcxx with -flto on x86-64 Linux with the Path B harness and QBE (skipped elsewhere): a C program whose units
+#   - nfcc and nfcxx with -flto on x86-64 and arm64 Linux with the Path B harness and QBE (skipped elsewhere): a C program whose units
 #     share internal names, next to an object without IR; a C++ program with templates, a local static of an inline function
 #     and an exception across units; each checked to run as without -flto, and the C one to have its cross-unit call inlined.
 #     Also: the objects link without -flto, -fno-lto, units with other code options, an archive (its members that the link
@@ -91,18 +91,26 @@ out=$(ruby $merge --internalize="$tmp/named" -o "$tmp/nop-out.ir" $d/merge/a.ir 
 if [ $rc = 0 ] && grep -q 'merged .*nop.ir' <<<"$out" && grep -q '^internal [1-9]' <<<"$out"; then ok "merge: an inline asm block that spells no name"
 else bad "merge: an inline asm block that spells no name" "status $rc; $out"; fi
 
+# long double thunks: the entry thunk of a function goes with its definition (__nfcxx_ldr_F), which stays external
+printf '%s\n' '(ir-module "a")' '' '(x87-thunk call "third" 0 16)' '(function "main" (ret int) (params)' '  (call void &"__nfcxx_x87c_third"))' > "$tmp/ld1.ir"
+printf '%s\n' '(ir-module "b")' '' '(x87-thunk entry "third" global 0 16)' '(function "__nfcxx_ldr_third" (ret void) (params)' '  (return))' > "$tmp/ld2.ir"
+printf 'main\n' > "$tmp/ld.named"
+if out=$(ruby $merge --internalize="$tmp/ld.named" -o "$tmp/ld.ir" "$tmp/ld1.ir" "$tmp/ld2.ir") && grep -q '^(x87-thunk entry "third"' "$tmp/ld.ir" && ! grep -q '(static)' "$tmp/ld.ir"; then
+  ok "merge: the entry thunk of a long double function"
+else bad "merge: the entry thunk of a long double function" "$out $(cat "$tmp/ld.ir")"; fi
+
 # --- the drivers --------------------------------------------------------------------------------------------------------
 if [ "$(uname -s)" = Darwin ]; then tests/lto/macos.sh || fail=1; exit $fail; fi   # (Mach-O: a script of its own)
-if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ] || [ ! -x build/qbe/qbe ] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] ||
+if [ "$(uname -s)" != Linux ] || ! [[ "$(uname -m)" =~ ^(x86_64|aarch64)$ ]] || [ ! -x build/qbe/qbe ] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] ||
    ! command -v objcopy >/dev/null; then
-  echo "skip the driver tests: x86-64 Linux with the Path B harness, QBE and objcopy"
+  echo "skip the driver tests: x86-64 or arm64 Linux with the Path B harness, QBE and objcopy"
   exit $fail
 fi
 export NFCXX_BACKEND=pathb
 unset NFCXX_LTO
 nfcc=$root/nfcc; nfcxx=$root/nfcxx
 has_ir() { readelf -SW "$1" 2>/dev/null | grep -q '\.nfcxx\.lto'; }
-calls() { objdump -d --no-show-raw-insn "$1" | awk -v f="<$2>:" '$2 == f { on = 1; next } on && /^$/ { on = 0 } on' | grep -c "call.*<$3>"; }
+calls() { objdump -d --no-show-raw-insn "$1" | awk -v f="<$2>:" '$2 == f { on = 1; next } on && /^$/ { on = 0 } on' | grep -cE "[[:space:]](call|bl)[[:space:]].*<$3>"; }
 cd "$tmp"
 s=$root/$d/src
 
@@ -392,6 +400,86 @@ if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=
       ok "C++: units with GNU vector helpers are merged, the helpers linked"
     else bad "C++: GNU vector helpers" "$out"; fi
   else echo "skip the vector helpers with -flto: ${out:-no helpers in this build}" | head -2; fi
+  # ... with GNU vectors alone (v1.cpp has x86's intrinsics); thread-locals (one that another unit defines, one of an inline function,
+  # one of a unit with a constructor); an inline long double function. In every mode, from fat and from slim objects
+  cat > m1.cpp <<'C'
+#include <cstdio>
+#include "m.h"
+int main() {
+  int a[4] = {1, 2, 3, 4}, b[4] = {10, 20, 30, 40};
+  counter += 2; bump(); next_id();
+  long double r = half(3.0L) + third(9.0L);
+  std::printf("%d %d %d %d %.3Lf\n", vsum(a, b), counter, next_id(), made.v, r);
+}
+C
+  cat > m.h <<'C'
+typedef int v4 __attribute__((vector_size(16)));
+struct Made { int v; Made(); };
+extern __thread int counter;
+extern thread_local Made made;
+int vsum(const int *a, const int *b);
+void bump();
+long double third(long double x);
+inline int next_id() { static thread_local int id = 40; return ++id; }
+inline long double half(long double x) { return x / 2; }
+C
+  cat > m2.cpp <<'C'
+#include "m.h"
+__thread int counter = 5;
+thread_local Made made;
+Made::Made() : v(counter) {}
+void bump() { counter *= 3; next_id(); }
+int vsum(const int *a, const int *b) { v4 c = *(const v4 *)a + *(const v4 *)b; int t[4]; *(v4 *)t = c; return t[0] + t[1] + t[2] + t[3]; }
+long double third(long double x) { return half(x) / 1.5L; }
+C
+  # (arm64: long double calls are opt-in, docs/notes/pathb-longdouble.md; the switch is the front end's, so the link does without)
+  for f in m1 m2; do
+    out=$(export NFCXX_LONG_DOUBLE_ABI=aarch64; "$nfcxx" -std=c++17 -O2 -fPIC -flto -c $f.cpp -o $f.o 2>&1 && "$nfcxx" -std=c++17 -O2 -fPIC -flto -fno-fat-lto-objects -c $f.cpp -o s$f.o 2>&1) || bad "C++: compile $f.cpp" "$out"
+  done
+  "$nfcxx" m1.o m2.o -o m-plain 2>/dev/null; want=$(./m-plain)
+  [ "$want" = "110 21 43 21 4.500" ] && ok "C++: thread-locals, vectors and long double without -flto" || bad "C++: m-plain" "$want"
+  for o in "m1.o m2.o" "sm1.o sm2.o"; do
+    for m in "-flto" "-flto=thin" "-flto -static" "parts"; do
+      rm -f m-lto
+      if [ "$m" = parts ]; then out=$(NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto $o -o m-lto 2>&1)
+      else out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" $m $o -o m-lto 2>&1); fi
+      [ "$(./m-lto)" = "110 21 43 21 4.500" ] && [ "$(grep -cE 'm[12]\.o: (merged|compiled with its imports)$' <<<"$out")" = 2 ] &&
+        ok "C++: $m of $o: thread-locals, vectors and long double" || bad "C++: $m of $o: thread-locals, vectors and long double" "$out"
+    done
+    for m in -flto -flto=thin; do
+      rm -f libm2.so m-so; second=${o#* }; first=${o% *}
+      if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" $m -shared $second -o libm2.so 2>&1) && out+=$("$nfcxx" $m $first -L. -lm2 -Wl,-rpath,"$tmp" -o m-so 2>&1) &&
+         [ "$(./m-so)" = "110 21 43 21 4.500" ]; then ok "C++: $m -shared of $second"
+      else bad "C++: $m -shared of $second" "$out"; fi
+    done
+  done
+  # long double: a variadic function that only a call thunk names (static, across a cut; in an archive), and a caller without IR
+  # (arm64, NO_HERE: Path B refuses a long double argument to a variadic function of the same unit there, and its va_arg of a
+  # long double reads a wrong value, with or without -flto)
+  printf '#include <cstdarg>\n#include <cstdio>\nlong double third(long double);\nint vsumld(int n, ...);\nint outside();\n#ifdef NO_HERE\nstatic int here(int, double) { return 9; }\n#else\n__attribute__((noinline)) static int here(int n, ...) { va_list a; va_start(a, n); long double x = va_arg(a, long double); va_end(a); return (int)(x * n); }\n#endif\nint main() { std::printf("%%d %%d %%d\\n", here(2, 4.5L), vsumld(2, 1.5L, 2.5L), outside()); }\n' > n1.cpp
+  printf '#include <cstdarg>\n#ifdef NO_HERE\nint vsumld(int n, ...) { return n * 2; }\n#else\nint vsumld(int n, ...) { va_list a; va_start(a, n); long double s = 0; while (n--) s += va_arg(a, long double); va_end(a); return (int)s; }\n#endif\n' > n2.cpp
+  printf 'long double third(long double x) { return x / 3; }\n' > n3.cpp
+  printf 'long double third(long double);\nint outside() { return (int)third(21.0L); }\n' > n4.cpp
+  here=; [ "$(uname -m)" = aarch64 ] && here=-DNO_HERE
+  if out=$(export NFCXX_LONG_DOUBLE_ABI=aarch64
+           for f in n1 n2 n3; do "$nfcxx" $here -O2 -flto -c $f.cpp -o $f.o && "$nfcxx" $here -O2 -flto -fno-fat-lto-objects -c $f.cpp -o s$f.o || exit 1; done
+           "$nfcxx" -O2 -c n4.cpp -o n4.o) 2>&1; then
+    rm -f libn2.a libsn2.a; ar rcs libn2.a n2.o; ar rcs libsn2.a sn2.o
+    for l in "n1.o n3.o n4.o libn2.a" "sn1.o sn3.o n4.o libsn2.a"; do
+      for m in -flto -flto=thin parts; do
+        rm -f n-lto
+        if [ $m = parts ]; then out=$(NFCXX_LTO_PART_MIN=1 NFCXX_LTO_PARTITIONS=4 NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto $l -o n-lto 2>&1)
+        else out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" $m $l -o n-lto 2>&1); fi
+        [ "$(./n-lto)" = "9 4 7" ] && ! grep -q 'did not' <<<"$out" && ok "C++: $m of $l: long double thunks" || bad "C++: $m of $l: long double thunks" "$out"
+      done
+    done
+  else bad "C++: the units with long double thunks" "$out"; fi
+  # C++ from slim objects: exceptions, templates, inline functions
+  if out=$("$nfcxx" -std=c++17 -flto -fno-fat-lto-objects -c "$s/x1.cpp" -o sx1.o 2>&1 && "$nfcxx" -std=c++17 -flto -fno-fat-lto-objects -c "$s/x2.cpp" -o sx2.o 2>&1); then
+    for m in -flto -flto=thin; do
+      rm -f x-slim; out=$("$nfcxx" $m sx1.o sx2.o -o x-slim 2>&1) && [ "$(./x-slim)" = "all checks passed" ] && ok "C++: $m of slim objects" || bad "C++: $m of slim objects" "$out"
+    done
+  else bad "C++: slim objects" "$out"; fi
   # a g++ object in the link: it has no IR and shares the inline function's local static with the merged module
   if g++ -std=c++17 -c "$s/x2.cpp" -o x2g.o 2>/dev/null && "$nfcxx" -std=c++17 -flto -c "$s/c3.c" -o c3x.o 2>/dev/null; then
     if out=$(NFCXX_LTO_VERBOSE=1 "$nfcxx" -flto x1.o c3x.o x2g.o -o x-mix 2>&1) && [ "$(./x-mix)" = "all checks passed" ]; then

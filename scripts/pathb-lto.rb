@@ -693,8 +693,8 @@ module PathbLto
     system("#{MINGW}ar", "rcs", obj, *parts.map { |p| "#{p}.o" }, err: File::NULL) ? nil : "ar failed"
   end
 
-  # ... for macOS: an archive of the parts too, which the link takes whole. ld -r damages the exception tables of Path B's
-  # objects (the note has it). The internal names that cross a cut have names of their own by now (own_names).
+  # ... for macOS: an archive of the parts too, which the link takes whole. (There is no objcopy to make a name local again
+  # after ld -r.) The internal names that cross a cut have names of their own by now (own_names).
   def join_macho(parts, obj)
     FileUtils.rm_f(obj)
     system("ar", "rcs", obj, *parts.map { |p| "#{p}.o" }, out: File::NULL, err: File::NULL) ? nil : "ar failed"

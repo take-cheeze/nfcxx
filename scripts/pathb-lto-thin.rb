@@ -54,6 +54,7 @@ module PathbLtoThin
       when "alias", "x87-thunk"   # these spell a name without a sigil: it cannot be renamed
         m.pinned[f.name] = true
         m.pinned[f.extra] = true if f.head == "alias"
+        m.pinned[PathbLtoMerge.thunk_body(f.name)] = true if f.head == "x87-thunk" && f.extra.start_with?("entry")
       when "asm-decl" then f.extra.each { |n| m.pinned[n] = true }
       end
     end

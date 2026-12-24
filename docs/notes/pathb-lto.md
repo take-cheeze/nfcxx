@@ -1,8 +1,8 @@
 # Path B link-time optimization (`-flto`)
 
 `nfcxx -flto` and `nfcc -flto` on the Path B back end: the inliner and the other IR passes of `scripts/pathb-ir-opt.rb` run on
-all the units of a link at once, not on each unit alone. x86-64 Linux (ELF), and by the sections below arm64 macOS, Windows
-x64 and C-SKY. Test: `tests/lto/run.sh`. On the gcc backend
+all the units of a link at once, not on each unit alone. x86-64 and arm64 Linux (ELF), and by the sections
+below arm64 macOS, Windows x64 and C-SKY. Test: `tests/lto/run.sh`. On the gcc backend
 the option is gcc's own link-time optimization ("The gcc backend" below). Before, Path B accepted the option and ignored
 it, and `nfcxx --backend=gcc -flto` failed ("eccp: unknown option: -flto").
 
@@ -90,7 +90,7 @@ so static initializers run in the order of the ordinary link.
 | `(global ... (extern))` in several units, none defines it | one; `(weak) (extern)` only when every unit that declares it does so weak |
 | `(declare "f" (weak))` | dropped when a unit defines `f` or refers to it without the declaration (the reference is then strong, as the link would resolve it); else one |
 | `(abi-type ...)`, `(x87-thunk call ...)` | once |
-| `(x87-thunk entry "f" ...)` | with the definition of `f` that is kept |
+| `(x87-thunk entry "f" ...)` | with the definition of `__nfcxx_ldr_f`, its code, that is kept |
 
 A unit is left out of the merge, and stays the object it was, when
 
@@ -459,6 +459,24 @@ Lua (33 units, linked with `-static`) runs in all three modes. `tests/pathb-wind
 corpora, each program merged with one more unit, and `tests/pathb-windows/lto.sh` has DLLs, archives and names that clash.
 All of it ran under Wine, not on Windows.
 
+## arm64 Linux
+
+The same as x86-64 Linux, on an arm64 host: the sections, the link step, the parts and a large unit's plain compile in parts. Only
+the slim object's undefined symbols are written with other instructions (`:got:`, and `:gottprel:` for a thread-local). `long double` calls
+are opt-in there (`NFCXX_LONG_DOUBLE_ABI=aarch64`, [pathb-longdouble.md](pathb-longdouble.md)): the front end reads the switch, so the
+compile needs it and the link does not. Test: `tests/lto/run.sh`, also in the arm64 job of `ci.yml`.
+
+`tools/qbe-as` (11 C++ units, `-O2`, 8 cores of an Apple `container`). The three programs write the same object for the same input:
+
+| | plain | `-flto` | `-flto=thin` |
+| --- | ---: | ---: | ---: |
+| `.text` | 1,125,140 B | 973,148 B | 1,115,652 B |
+| the program's file | 1,887,536 B | 1,515,792 B | 1,783,944 B |
+| link | 0.1 s | 32.0 s | 7.6 s |
+| run, 36 KB of assembly (median of 31) | 1.32 ms | 1.29 ms | 1.35 ms |
+
+On a Mac, Apple's `container` runs it (Ubuntu 24.04; mount the checkout read-only and build in a copy, for `build/` is the host's).
+
 ## macOS
 
 `nfcxx -flto` and `nfcc -flto` on arm64 macOS: the same options, merge, passes, thin mode, slim objects and cache, with Apple's
@@ -483,7 +501,7 @@ tools only (Xcode's command line tools; no GNU binutils and no llvm-objcopy). Wh
   local in the program.
 - **Slim objects** have an undefined symbol as a word of data with its address, and a thread-local one as code that loads its
   descriptor. The entry thunk of an inline `long double` function counts only when something reaches it.
-- **A large unit's plain compile** is not cut into parts here (x86-64 Linux only), the module of a link is.
+- **A large unit's plain compile** is not cut into parts here (Linux only), the module of a link is.
 - **`-g`**: a line table alone gives ld no debug map, so a program has no lines with or without `-flto`.
 
 Two things of Path B's plain macOS objects had to change first, because the link step begins with a link of the objects as
@@ -547,8 +565,8 @@ a `switch` as with computed `goto`. The x86-64 code of that function has the sam
   step runs where a driver links with `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. The 32-bit
   target has no driver link (its programs are free-standing, linked by `ld`), so there the step is run on the linker's
   own command, `scripts/pathb-lto.rb --dir=TMP -- ld -m elf_i386 -o prog rt.o a.o b.o`, which prints the command to run
-  (`tests/lto/run.sh`); its objects are always fat. macOS, Windows x64 and C-SKY have sections above. Not done: arm64 Linux
-  and x86-64 macOS. A compile for them stores no IR and says so only with `NFCXX_LTO_VERBOSE=1`.
+  (`tests/lto/run.sh`); its objects are always fat. macOS, Windows x64 and C-SKY have sections above. Not done:
+  x86-64 macOS. A compile for it stores no IR and says so only with `NFCXX_LTO_VERBOSE=1`.
 - **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
 - **Partitions of the IR passes.** The inliner and the other passes run on the whole module in one process; only the code
   generation after them is cut into parts ("Partitions" above). What that could give was measured, not built: see "The
