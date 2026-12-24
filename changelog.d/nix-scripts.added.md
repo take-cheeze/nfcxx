@@ -1,0 +1,1 @@
+- `nfcxx nix`: scripts with `#! nix-shell -i ...` or `#! nix shell ... --command ...` lines (`docs/notes/nix.md`, "Scripts").

@@ -1,0 +1,33 @@
+1 + 1
+{ a = 1; b = { c = 2; d = [ 1 { e = 1; } ]; }; }
+:p { a = 1; b = { c = [ 1 { e = 1; } ]; }; s = "a\nb"; }
+:p [ [ 1 ] [ 1 2 ] ]
+let s = { q = 1; }; in { a = s; b = s; }
+{ d = derivation { name = "n"; system = "s"; builder = "b"; }; }
+[ (x: x) builtins.add (builtins.add 1) null true /x 1.5 (-1) ]
+:a { z = 3; w = 4; }
+z + w
+x = 1
+x = x + 1
+x
+a.b = 1
+a
+inherit (builtins) add
+add x 1
+"s
+t"
+if true then
+1 else 2
+:t x: x
+:t "s"
+:t builtins.add
+:l repl.nix
+f { v = 5; }
+:lf .
+v
+:te true
+:te false
+:r
+x
+:q
+7

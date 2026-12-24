@@ -260,6 +260,7 @@ end
 # the time log written so far are kept first (state[:before_exec]), as the bash has written them.
 def check_step(args, prc, env, state)
   return nil if prc.zero?
+  return 1 if prc == 97   # -fborrowck: the borrow check failed (pathb-cc.rb, check_beside), which no other compiler makes right
   return prc if args == ["exit"]
 
   $stderr.write("#{args[1]}#{prc}#{args[2]}\n")

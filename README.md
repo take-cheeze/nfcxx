@@ -25,7 +25,7 @@ tests/antt/run.sh         # the AnTT proofs in antt/: antt check, the slow kerne
 ./nfcxx -fassociative-math x.cpp -o x # also vectorize float sums: they are reassociated, so the last bits can change (tests/vectorize/assoc/run.sh)
 ./nfcxx -fsanitize=address x.cpp -o x # AddressSanitizer via the gcc backend (docs/notes/asan.md); tests/asan/run.sh
 ./nfcxx -fsafe-pointers x.cpp -o x # Fil-C-style pointer checks on Path B, prototype (docs/notes/safe-pointers.md); tests/safeptr/run.sh
-./nfcxx -fborrowck x.cpp -o x # local borrow checker before each Path B compile: lifetime errors fail the build (docs/notes/pathb-borrowck.md, "Driver"); tests/borrowck/run.sh
+./nfcxx -fborrowck x.cpp -o x # local borrow checker before each Path B compile: lifetime errors fail the build (-fborrowck=warn: are warnings; docs/notes/pathb-borrowck.md, "Driver"); tests/borrowck/run.sh
 ./nfcxx --trace=t.json x.cpp # Chrome/Perfetto trace of the driver steps (docs/notes/tracing.md)
 build/nfcgrind/nfcgrind --collect-from=main --annotate ./x # callgrind-style Ir per function and source line from -g debug info, no valgrind (tools/prof/nfcgrind.c, docs/notes/nfcgrind.md)
 tests/nfcgrind/run.sh     # nfcgrind against callgrind, gcc and Path B -g builds
@@ -42,13 +42,14 @@ tests/eval/run.sh         # nfceval library and -shared (both backends; Path B a
 tests/backtrace/run.sh    # fast call stack capture by frame pointers, lib/backtrace (docs/notes/fast-backtrace.md)
 tests/ffi/run.sh          # nfcffi (lib/ffi): C compiled at run time, called through C++ function types (docs/notes/ffi.md)
 ./nfcxx --bundle-libs x.cpp -o x # copy libstdc++, libgcc_s and the program's own .so files into x (also -shared, nfcc; docs/notes/bundle.md)
+./nfcxx nix develop       # a user-space Nix for flakes: build, run, shell, develop, flake ... without root, daemon or /nix (docs/notes/nix.md)
+tests/nix/run.sh          # nfcxx nix: language, store paths, sandboxed builds, flakes; compared with stock nix when it is there
 tests/bundle/run.sh       # nfcbundle: bundled executables and shared objects run without their libraries (both backends)
 LIBTORCH=dir tests/bundle/torch.sh # libtorch with CUDA bundled into one 2.4 GB program, plugins through --bundle-stubs (by hand)
 ./nfcc app.c -lcuda -o app   # -lcuda (or CMake's CUDA::cuda_driver) goes through libcudart: no libcuda.so.1 to link or start (docs/notes/cuda-driver.md)
 tests/cuda/driver/run.sh  # the driver shim against a stand-in libcudart and the real one (needs CUDA_HOME headers)
 scripts/setup-poly-rb.sh  # nfcpoly's Ruby: the mrbbc runtime and nfcast-rb in a shared library for lib/poly (one for both back ends; scripts compile with ruby + Prism 1.9.0)
 scripts/setup-poly-lua.sh # Lua 5.4 built with C++ exceptions for lib/poly (Python uses the system python3-dev)
-scripts/setup-poly-js.sh  # QuickJS-NG (plain C) for lib/poly
 scripts/setup-poly-go.sh  # yaegi, a Go interpreter, in a cgo shared library for lib/poly (needs Go >= 1.24 and the Go module proxy; one library for both back ends)
 tests/poly/run.sh         # nfcpoly: evaluate Ruby, Lua, Python, JavaScript, Go and ast from C++ with bound host objects, exceptions across the boundary, maps and a shared JSON document (also JSON5 and JSON Lines), protobuf without protoc, FlatBuffers without flatc, an ffi module (Path B and gcc; docs/notes/poly.md)
 tests/poly/run.sh         # also tests/poly/sys.cpp: nfcpoly::bind_sys gives scripts raw Linux system calls, native library calls and native memory (docs/notes/poly.md, "System calls and the Win32 API")
@@ -79,6 +80,7 @@ tests/multi-tu/run.sh     # several translation units sharing libstdc++ template
 tests/lto/run.sh          # -flto: the IR merge on fixtures, C and C++ programs inlined across units, objects without IR, the fallbacks
 tests/ehshim/run.sh       # exceptions thrown by libstdc++ and std::exception_ptr (lib/ehshim, docs/notes/eh-shim.md)
 scripts/setup-sqlite.sh    # SQLite 3.54.1 built with nfcc into build/sqlite (docs/notes/sqlite.md)
+scripts/setup-zstd.rb      # zstd 1.5.7 built with nfcc into build/zstd (docs/notes/zstd.md)
 tests/sqlite/run.sh       # lib/sqlcache (a TTL key-value cache on SQLite) built with nfcxx on both backends
 scripts/setup-sqlvm.sh    # SQLite with a one-instruction copy of its interpreter, for nfcast's SQL machine (build/sqlvm)
 tests/ast/sqlvm/run.sh    # SQLite bytecode (VDBE) run on the nfcast machine, checked against sqlite3_step (both backends; docs/notes/ast.md, "SQLite bytecode")
@@ -110,4 +112,4 @@ Which workflow runs which test script: `docs/README.md`, "Status matrix".
 `scripts/bc2cpp` lowers Ruby source and slot-based bytecode to Path B IR. See the supported input formats, setup
 commands, and runtime examples in the [bc2cpp guide](docs/notes/mrbbc-pathb.md#compiling-ruby-with-bc2cpp).
 
-License: nfcxx is MIT (`LICENSE`). Third-party code under `3rd/` and the SQLite bundle keeps its own license.
+License: nfcxx is MIT (`LICENSE`). Third-party code under `3rd/` and the SQLite and zstd bundles keep their own licenses.

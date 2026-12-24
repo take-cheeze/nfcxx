@@ -52,6 +52,21 @@ module ScriptWorldMrbbcBuild
     lower
   end
 
+  # The json library of a compiled program: its Ruby half is compiled before the program (JSON_PRELUDE), and the parser and
+  # the string quoting are nfcpoly's, linked from JSON_HOST (tests/mrbbc/runtime/mrbrt_json.h).
+  JSON_PRELUDE = File.join(ROOT, 'tests/mrbbc/runtime/json_prelude.rb')
+  JSON_HOST = File.join(ROOT, 'tests/mrbbc/runtime/mrbrt_json.cpp')
+  JSON_CXXFLAGS = ['-std=c++17', '-O2'].freeze
+  JSON_REQUIRE = /^\s*require\s*\(?\s*(?:"json"|'json')/
+  JSON_USE = /\bJSON\b|\.to_json\b/
+  JSON_OWN = /^\s*(?:module|class)\s+JSON\b|\bJSON\s*=[^=~]/
+
+  # whether SOURCES get it: one of them requires json, one uses it, and none defines a JSON of its own
+  def self.json?(sources)
+    texts = sources.map { |path| File.binread(path) }
+    texts.any?(JSON_REQUIRE) && texts.any?(JSON_USE) && texts.none?(JSON_OWN)
+  end
+
   # The Path B IR of SOURCES (in load order): bc2cpp's mrbbc backend, mrbc_rb then LOWER, the first step of a build, and what
   # nfcast-rb interprets (scripts/mrbbc-run.rb runs it there while the build goes on). DIR is a scratch directory (bc2cpp's
   # world root). RECORD and RECORD_ENV: the ruby options and environment that make the step list the files it loaded.
@@ -68,6 +83,7 @@ module ScriptWorldMrbbcBuild
     env['BC2CPP_MRBBC_CLOSED_NATIVE'] = closed_native if closed_native
     # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
     env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1
+    sources = [JSON_PRELUDE, *sources] if json?(sources)
     ruby_env, ruby = self.ruby
     # a Ruby script without the .rb extension (scripts/pathb-ssa-build) is still Ruby source
     input = sources.all? { |path| File.extname(path) == '.rb' } ? [] : ['--input=ruby']
@@ -126,7 +142,15 @@ module ScriptWorldMrbbcBuild
       rescue MrbbcRuntimeCache::Error => e
         abort "build command failed: #{e.message}"
       end
-      capture(cc, *cflags, asm, *objects, *extra_c, File.join(runtime, 'uv_driver.c'), onig_lib, *uv, '-lm', '-o', exe)
+      json = json?(sources)
+      begin
+        cxx = ENV.fetch('CXX', 'c++')
+        objects << MrbbcRuntimeCache.object(cxx, JSON_HOST, JSON_CXXFLAGS) if json
+      rescue MrbbcRuntimeCache::Error => e
+        abort "build command failed: #{e.message}"
+      end
+      capture(cc, *cflags, asm, *objects, *extra_c, File.join(runtime, 'uv_driver.c'), onig_lib, *uv, '-lm',
+              *(json ? ['-lstdc++'] : []), '-o', exe)
       if inputs
         loaded = File.file?(features) ? File.readlines(features, chomp: true) : nil
         # without the list (a step that left through exit!), every Ruby file of the compiler counts
@@ -137,6 +161,7 @@ module ScriptWorldMrbbcBuild
                                      ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'uv_driver.c'].map { |c| File.join(runtime, c) } +
                                        MrbbcRuntimeCache.host_sources),
                       [qbe, lower, onig_lib], lower_sources)
+        inputs.concat([JSON_PRELUDE], MrbbcRuntimeCache.includes(JSON_HOST, false)) if json
       end
       File.rename(exe, File.join(output, target))
       File.rename(ir, ir_output) if ir_output

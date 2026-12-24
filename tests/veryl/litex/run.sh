@@ -161,9 +161,11 @@ if [ -z "$tty" ]; then
   # one kernel with lanes as well
   ruby "$root/scripts/pathb-dump.rb" --ir "$here/../hls/wide.cpp" >"$tmp/wide.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top=matvec --depth=a=64,x=8,y=8 --lanes=a=4,x=4,y=2 --unroll=4 "$tmp/wide.ir" >"$tmp/matvec.veryl"
-  (cd "$tmp" && "$python" -W ignore "$here/soc.py" sim "$tmp/soc" "${kernels[@]/#@/dma:}" "dma:$tmp/matvec.veryl") >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
+  ruby "$root/scripts/pathb-dump.rb" --ir "$here/chain.cpp" >"$tmp/chain.ir"
+  ruby "$root/scripts/pathb-veryl-emit.rb" --top=chain --depth=in=64,out=64 "$tmp/chain.ir" >"$tmp/chain.veryl"
+  (cd "$tmp" && "$python" -W ignore "$here/soc.py" sim "$tmp/soc" "${kernels[@]/#@/dma:}" "dma:$tmp/matvec.veryl" "dma:$tmp/chain.veryl") >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
   verilator --cc --exe --build -Wno-fatal --top-module soc --Mdir "$tmp/obj" -CFLAGS "-O2 -std=c++20 -DWIDE -I$here -I$tmp/soc" \
-    "$tmp/soc/gateware/soc.v" "$tmp"/soc/kernels/*/target/{matmul,pipe,dot,matvec}.sv "$here/sim.cpp" >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
+    "$tmp/soc/gateware/soc.v" "$tmp"/soc/kernels/*/target/{matmul,pipe,dot,matvec,chain}.sv "$here/sim.cpp" >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
   (cd "$tmp/soc/gateware" && "$tmp/obj/Vsoc" "${TRIALS:-200}") # where the memory's (empty) contents are
   exit
 fi

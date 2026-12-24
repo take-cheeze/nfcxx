@@ -46,6 +46,9 @@ two values to select and find too); proc_arity is CRuby's run (the pinned mruby 
 req and has no Method#parameters).
 class_block_return, rterr/class_block_return and hashcat_to_hash are CRuby's run: the pinned mruby ends a class body at a
 return in its block (CRuby raises LocalJumpError) and does not convert `**obj` with to_hash.
+super_blocks, sup_blk2_nil, sup_blk_noblock, zsuper_keywords, zsuper_kw_required, zsuper_rest_kw and endless_def_block are CRuby's run: from a block, the pinned
+mruby's super passes no block; its zsuper passes the keywords' values at the entry, or only the `**` hash, and no block when
+there are keywords; and a def without parentheses keeps no register for its block.
 define_method_super, define_method_block_param, define_method_yield, define_method_break, rterr/define_method_zsuper,
 class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
 define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
@@ -123,7 +126,7 @@ method_defined_core is CRuby's value (the pinned mruby's `method_defined?` count
 compact_sends is CRuby's run (the pinned mruby refuses a protected method with an explicit receiver). string_sub_hash,
 string_subclass_bang and data_instance_method are CRuby's run (a String subclass's own methods, a Hash's default proc in
 gsub, and Data are not in the pinned mruby).
-arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon); rterr/zsuper_kw_missing is the pinned mruby's error (CRuby raises none) in that wording.
+arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon).
 exception_object_message and rterr/exception_object_message are CRuby's run.
 arity_error_keywords and rterr/arity_required_keywords are CRuby's run (the pinned mruby's arity error names the required count only).
 missing_keywords and rterr/kw_missing_all are CRuby's run (the pinned mruby names the first missing keyword only, without the colon).
@@ -137,3 +140,17 @@ hash_select_block_args, hash_reject_bang and stop_iteration_builtin are CRuby's 
 hash_enumerable, range_enumerable, struct_index and singleton_computed_name are CRuby's run.
 core_method_lists is CRuby's run.
 sym_name_builtins is CRuby's run.
+define_method_super_none is CRuby's run (the pinned mruby refuses super in a define_method body of a class body; a bare `super` there is lowered as `super()`, since mrbc writes both alike).
+zsuper_deep_block, enum_count_block, array_max_arity, int_digits_pow, proc_curry_compose and method_builtin_object are CRuby's run (the pinned mruby's super in a block passes no block, and it has no min(n), curry, digits or Integer#method).
+exception_own_message and rterr/exception_own_message and exception_own_to_s are CRuby's run (the pinned mruby's message does not call a program's to_s).
+looked_up_name_order is CRuby's run (the pinned mruby's Integer#+ does not call coerce).
+array_filter_block, array_filter_map_block, array_flat_map_block, array_reject_block, array_select_block, collection_block_before_receiver and collection_block_type of rterr/ are CRuby's errors (the pinned mruby words it `can't convert Integer into Proc`), and iter_any_pattern_block is CRuby's run.
+float_ary_sum is CRuby's run (the pinned mruby's sum does not compensate, so `[1e308, 1e308].sum` is Infinity there, NaN in CRuby).
+core_int_more, core_sum_more, core_range_more, core_hash_more, core_array_more, core_string_more and core_more_own_names are CRuby's run (the pinned mruby lacks many of the methods).
+array_case_eqq, inherited_hook, cvar_lexical, block_to_proc and size_loops_new are CRuby's run.
+core_batch_enum, core_batch_values, exception_fields, implicit_conv, enumerable_mixin and builtin_errors are CRuby's run (3.4's inspect; a NoMethodError names the receiver's class).
+array_drop_coercion, array_flat_map_coercion, enum_flat_map_coercion, int_shift_object, kwsplat_nil, array_max_comparison, max_by_array, int_rshift_float_range and int_shift_overflow are CRuby's values (the pinned mruby raises).
+The rterr/ programs whose .want is a conversion, frozen, index, shift, fiber or comparison message are CRuby's errors.
+nil_range, ensure_int, fiber_exception, fiber_transfer_errors, join_mruby_coercion, kwsplat_empty and local_jump_error_rescue are CRuby's runs (its `__to_int` and `&nil` lines aside).
+join_strs has CRuby's error message, and range_values its `(nil..nil)`; the rest of both is the pinned mruby's (sizes count bytes there).
+core_subclass_super and core_subclass_super_more are CRuby's run (mruby's Array#inspect answers "[...]" to a super in inspect, and its Array subclass takes no instance variable).

@@ -211,6 +211,15 @@ struct LowerOptions {
   bool sym_ids = true;
   bool strip_symtab = true;
   bool no_sym_names = true;
+  // --literal-respond-to: the program gives respond_to? only names it wrote, whose strings the table keeps, so a name that is no
+  // literal there does not make it keep every method's name. The runtime refuses any other name (MRBBC_RESPOND_WRITTEN).
+  bool literal_respond_to = false;
+  // --no-private-names: a private or protected method keeps no string for its name, so the NoMethodError of a call that may not
+  // reach it shows <sym> in its place.
+  bool private_names = true;
+  // --no-enumerable-mixin: a class of the program that includes Enumerable gets no methods from it (a call by one of their names
+  // is the NoMethodError of an undefined method); it takes the code of mrbbc_enum_wrap out of every such call.
+  bool enumerable_mixin = true;
   // --prune-uncalled: the bodies of the methods whose name nothing can call are left out (prune_uncalled_bodies in
   // mrb_lower.cpp says when that is sound). keep_names are names called from outside the program (the natives' mrb_funcall,
   // MRB_SYM, the runtime's calls by name); prune_strict also refuses to prune when a send-like call has a non-literal name.
@@ -248,6 +257,10 @@ struct LowerOptions {
 // last written by a GETCONST of Kernel in straight-line code, the program never makes or assigns the constant Kernel,
 // and no def, singleton def or alias of the program has the name. Returns the number of calls rewritten.
 std::size_t kernel_calls_as_self_calls(mrb::Module &module);
+
+// Where mruby's codegen loses the block a super passes on, or the block of a def without parentheses (`def f = expr`), the
+// bytecode is put right in place, before any other pass.
+void repair_super_blocks(mrb::Module &module);
 
 // Renames the constants of each `class << OBJ` body of an object the enclosing body made (`OBJ = Object.new`) to names of
 // the site's own, which the lowering keeps as Object's: the body, its defs and its blocks read them as before.

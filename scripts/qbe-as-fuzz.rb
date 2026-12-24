@@ -387,7 +387,7 @@ class Arm64Gen < Gen
   def tls_use = ["\tadd x0, x0, #:tprel_hi12:tb+4, lsl #12", "\tadd x0, x0, #:tprel_lo12_nc:tb+4", "\tadrp x1, :gottprel:tv", "\tldr x1, [x1, #:gottprel_lo12:tv]"]
 end
 
-# The forms of riscv64.cpp. No unwind or line tables: they are refused.
+# The forms of riscv64.cpp. No line tables: they are refused.
 class Riscv64Gen < Gen
   X = %w[zero ra sp gp tp fp x5 x18 x31] + (0..7).map { |i| "a#{i}" } + (0..6).map { |i| "t#{i}" } + (0..11).map { |i| "s#{i}" }
   F = (0..11).flat_map { |i| ["ft#{i}", "fs#{i}"] } + (0..7).map { |i| "fa#{i}" } + %w[f0 f31]
@@ -465,15 +465,15 @@ class Riscv64Gen < Gen
     pick("#{pick(*%w[beq bne blt bge bltu bgeu bgt ble bgtu bleu])} #{reg}, #{reg}, #{t}", "#{pick(*%w[beqz bnez bltz bgez bgtz blez])} #{reg}, #{t}", "j #{t}", "jal #{t}", "#{pick("call", "tail")} #{pick(t, sym, "ext@plt")}")
   end
 
-  def data(labels) = super.gsub(/\.[us]leb128.*/, ".dword 5").gsub(/\.(?=short|long)/, ".")
+  def data(labels) = super.gsub(/\.sleb128.*/, ".dword 5").gsub(/\.(?=short|long)/, ".")
   def code_data(labels) = pick(".word #{@r.rand(1 << 32)}", ".quad #{sym}", ".word #{pick(*labels)}-#{pick(*labels)}", ".half 1, 2", ".word #{sym}-.", ".ascii \"abcd\"", ".dword #{pick(*labels)}-#{labels[0]}")
   def skip = ".zero #{4 * pick(@r.rand(1..40), @r.rand(400..1100))}"
   def padding = "\t#{pick(".p2align #{pick(2, 3, 4, 5, 6)}#{pick("", "", ",,8", ",,12")}", ".align #{pick(2, 3, 4)}", ".balign 16")}"
-  def prologue = ["\tadd sp, sp, -16", "\tsd ra, 8(sp)"]
-  def cfi_insn = "\tnop"
+  def prologue = ["\tadd sp, sp, -16", "\t.cfi_def_cfa_offset 16", "\tsd ra, 8(sp)", "\t.cfi_offset ra, -8"]
+  def cfi_insn = pick("\t.cfi_offset s1, -16", "\t.cfi_offset fs#{@r.rand(0..11)}, -#{8 * @r.rand(3..40)}", "\t.cfi_offset 9, -20", "\t.cfi_def_cfa s0, 0", "\t.cfi_adjust_cfa_offset 16", "\t.cfi_restore x9", "\t.cfi_def_cfa_register sp", "\t.cfi_escape 0x2e, 0x10")
   def lcom_use = "\tlla a0, lcom"
-  def tls_use = ["\tlui a0, %tprel_hi(tb)", "\tadd a0, a0, tp, %tprel_add(tb+4)", "\taddi a0, a0, %tprel_lo(tb+4)"]
-  def file = super.lines.grep_v(/\A\t\.(cfi_|loc |file )/).join
+  def tls_use = ["\tlui a0, %tprel_hi(tb)", "\tadd a0, a0, tp, %tprel_add(tb+4)", "\taddi a0, a0, %tprel_lo(tb+4)", "\tla.tls.ie #{reg}, tv"]
+  def file = super.lines.grep_v(/\A\t\.(loc |file )/).join
 end
 
 if $PROGRAM_NAME == __FILE__

@@ -142,6 +142,12 @@ module NfcxxMrbbc
                          scripts/pathb-a64-thunks.rb scripts/pathb-x87-thunks.rb scripts/pathb-ssa-split.rb
                          scripts/pathb-ssa-build],
                stale: [], status: false, script: "pathb-ssa-build"),
+    # the Ruby parts of "nfcxx nix" (docs/notes/nix.md), which build/nfcnix starts through scripts/nfcxx-nix-helper
+    Helper.new(name: "nfcxx-nix-helper", var: "NFCXX_NIX_BACKEND",
+               build: %w[scripts/nfcxx-nix-host.rb scripts/nfcxx-nix-profile.rb scripts/nfcxx-nix-develop.rb
+                         scripts/nfcxx-nix-ref.rb scripts/nfcxx-nix-git.rb scripts/nfcxx-nix-hg.rb scripts/nfcxx-nix-registry.rb
+                         scripts/nfcxx-nix-fetch.rb scripts/nfcxx-nix-lock.rb scripts/nfcxx-nix-helper.rb],
+               stale: [], status: false, script: "nfcxx-nix-helper.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 
@@ -165,7 +171,7 @@ module NfcxxMrbbc
   # (which tests/mrb-mrbbc checks for single-file scripts listed on worlds-mrbbc.list).
   OPT_IN_SCRIPT_LIST = [
     Helper.new(name: "monomir-to-pathb", var: "NFCXX_MONOMIR_TO_PATHB_BACKEND",
-               build: %w[scripts/monomir-no-cache.rb scripts/monomir-std.rb scripts/monomir-scalarize.rb
+               build: %w[scripts/monomir-no-cache.rb scripts/monomir-recursive.rb scripts/monomir-std.rb scripts/monomir-iter.rb scripts/monomir-scalarize.rb
                          scripts/monomir-loops.rb scripts/monomir-inline.rb scripts/monomir-drops.rb
                          scripts/monomir-alloc.rb scripts/monomir-offset.rb scripts/monomir-vector.rb
                          scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb

@@ -262,10 +262,10 @@ emitter erases it like the other kinds.
 
 `(interior-mutable (struct "N"))` says that the bytes of every `N` object, at any depth of a slot's or
 argument region's layout, may be written through a shared loan: Rust's `UnsafeCell<T>`. `N` needs a
-semantic layout. A store, or a call's `write` argument, through a pointer whose own loan is shared is
+semantic layout. For an `N` with an opaque record, `(bytes OFF SIZE)...` after it says which of its bytes. A store, or a call's `write` argument, through a pointer whose own loan is shared is
 then accepted when its range lies in such bytes and the write leaves the checker's state unchanged.
 That is a scalar written over bytes that are initialized on every path and hold no pointer, outside any
-drop obligation. The checker performs the write on a copy of the state and compares. The access is then
+drop obligation (in Rust's IR, inside a larger one is allowed too: an `Rc<Cell<i32>>`'s). The checker performs the write on a copy of the state and compares. The access is then
 checked as a read: the storage must be live and the loan chain active, and an exclusive loan of the bytes
 conflicts with it, but other shared loans do not. Any other write through a shared loan is
 `write-through-shared-loan` as before, and a direct write to the place still conflicts with its loans.
@@ -3665,7 +3665,8 @@ The same fact turns on these, so C++ results do not change:
   place that holds the reference, shared ones too: with `let r = &w` live, `w.r.x = 1` is E0506.
 - `(may-hold DEST SOURCE...)` says that the memory DEST may hold what the SOURCEs hold from here on, whatever the callee's body does: a
   signature's lifetimes. DEST and SOURCE are `(at "slot" [OFF|all])`, the slot's own bytes, or `(behind "slot" [OFF|all])`, those the
-  reference in the slot points to. The loans linger in DEST, and follow a move or copy of it to another slot. The same
+  reference in the slot points to. The loans linger in DEST, and follow a move or copy of it to another slot. When
+  DEST is a `behind` with an offset, the pointer there may also be any of the sources' (a weak update: `Cell::set` of a reference). The same
   source forms after the names in a reborrow's `(keeps ...)` are what a call's result keeps borrowed.
 - **What a held pointer may point to.** On the Rust route the object a pointer member refers to may be a reference or an array
   too (`&mut [&T]`), and a source may be loaded from a `byval-deep` argument. A held object that is written may be one of
@@ -4176,14 +4177,22 @@ alongside the stage 1/2 tests.
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
-summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
-exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
-user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
-`--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.
+summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only), with `--lenient-init`
+("Valid C++", below). The driver takes the flag in `scripts/nfcxx.rb` and exports `NFCXX_BORROWCK=1`, which
+`scripts/pathb-cc.rb` reads, so every route of the driver that compiles with Path B is checked: its plan, the general route
+(`scripts/nfcxx-body.rb`: several sources, or an `NFCXX_` variable that the plan does not read), `--backend=pathb` and
+`--freestanding`. `pathb-cc.rb` then runs itself twice at the same time (`check_beside`): `--borrow-gate`, which runs the front end
+with `--borrow --ir-loc` and the checker on that IR, and the compile. The object is built from the normal IR, so it is the same
+file as without the flag. It is written beside the output and renamed once the check has passed.
 
-- A lifetime error (exit 1) or malformed IR from the front end ends the build with the diagnostic and `file:line`.
-  The gate is its own step, not a failed compile, so the gcc fallback that a failed Path B compile takes cannot build
-  the program around it.
+- A lifetime error (exit 1) or malformed IR from the front end ends the build with the diagnostic and `file:line`, and leaves an
+  older output file as it was. `pathb-cc.rb` exits 97 then, which the driver turns into status 1: the gcc fallback that another
+  failed Path B compile takes cannot build the program around it.
+- A source that the front end does not take, with or without the borrow facts, is not checked: a note says so, and the compile
+  reports the error or falls back to gcc as without the flag. So is one whose check runs over `--timeout` (300 s).
+- `-fborrowck=warn` (`NFCXX_BORROWCK=warn`) prints a lifetime error as a warning and builds. What was not checked is not named, unless
+  `NFCXX_BORROWCK_NOTES=1`. Whatever becomes of the check, it stops no build. An object that the compile cache gives back repeats no
+  warning.
 - A refused construct (exit 3) prints a note and the program is built unchecked. The refusal is not an error, because
   the checker does not model that construct yet (the largest group is calls with no contract).
 - `-c` compiles are checked the same way. Each object is its own gate.
@@ -4195,10 +4204,56 @@ user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The 
 - Within a program, each function is checked on its own. A refusal in one function no longer hides a lifetime
   error in another: errors are reported first (exit 1), then refusals (exit 3).
 - Not checked: the gcc backend (`--backend=gcc`, `--emit-c`, a program Path B does not build, which is then built by
-  gcc unchecked), and `--cache`, which the driver refuses with the flag.
+  gcc unchecked).
+- The compile cache (`--cache`) works with the flag. Its key holds `NFCXX_BORROWCK`, `NFCXX_BORROWCK_INIT` and every file of
+  `scripts/`, the checker and its effects among them, and only a build that succeeds is stored, so an object that it gives back was
+  checked by the same checker. The notes of that check are not printed again.
 
-`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, unchecked-attribute
+`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, driver-route, valid-C++, unchecked-attribute
 and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`memcpy_ok.cpp`, `memcpy_uninit.cpp`).
+
+### Valid C++
+
+A build check must not fail a valid program. Over 835 C++ programs of the test corpus (328 accepted, 355 refused, 150 that the
+front end or the platform does not build) `-fborrowck` reports two, both wrong on purpose, and over the 191 first-party files (170
+compile alone) none. `tests/borrowck/cases/valid_cxx.cpp` holds most of the forms that were once reported:
+
+- **A local that some path leaves unset.** `int x; if (c) x = 1; if (c) use(x);` is valid, and the checker does not relate the two
+  conditions. With `--lenient-init` a read is an error only where the byte is uninitialized on every path to it. A store at an
+  index the checker does not know may set each element, and a read at one is an error only where no byte of the array was ever set.
+  `nfcxx -fborrowck-init` asks for the strict rule: a read that any path reaches without a value is an error. Argument memory,
+  a caller's contract and Rust always have the strict rule, and so do the census and the CI gate.
+- **A jump past a declaration into its scope** (a `case` after `int x;`, a `goto`). The local exists there, without a value: the
+  checker finds the scopes that a label is in and opens their dead slots as uninitialized at the label.
+- **A temporary bound to a reference** (`const int &i = n + 1;`) lives as long as the reference: the front end puts its
+  `(scope-end)` at the reference's, not at the end of the full expression.
+- **A thrown pointer.** `catch (const char *s)` gets the pointer that was thrown, not the address of the exception object, and may
+  return it. The address of a caught object, or of its member, still ends with the handler.
+- **A temporary alive at a `throw`** (`throw std::string(std::string(n, 'x'));` in a loop). The unwind destroys it, but its slot, which
+  spans the function, is still there in the handler: it holds a destroyed object, which the next round makes again.
+- **A program's own `operator new` and `operator delete`** and **atomics that return void**: refused, no longer malformed IR.
+
+- **A temporary bound to a reference member of an aggregate** (`W w{n + 1};`) lives as long as the aggregate. One bound in a
+  constructor (`C(const int &x) : r(x)`) does not, and a pointer member extends nothing: both are still reported.
+- **A GNU compound literal** (`int *p = (int[]){n, 2};`, `P *s = &(P){n, 4};`). This compiler gives it the lifetime of its block, as
+  AddressSanitizer's facts have it; the front end ends it with the pointer it is first stored in, so one that outlives its block
+  through a pointer of an outer block is missed. g++ takes no such address. `const P *p = &(P){n, 4};` is still reported: in the
+  IR it is the address of any class temporary.
+- **A class value of a statement expression** (`({ P q; q; })`) is the block's local itself, copied after the block: for the checker
+  the block's locals end with the enclosing block.
+- **A union that a callee returns** (with `--lenient-init`): which member is set is not known, so each byte may be.
+- Marks for the inliner and the linker (`noinline`, `used`, `section`) and fences and compiler barriers no longer refuse a function.
+
+Not a false error, but not checked: a function that the checker refuses. In most programs some function is, mostly for a call
+without a contract.
+
+### Speed
+
+The check needs a second front-end run and the checker, which run beside the compile. What it adds is mostly the checker, one
+thread: on `lib/uop/nfcuop_hir.cpp` a compile of 7 s takes 17 s. The checker keeps what it derives from a function's text between
+the candidates of the summary search, and does not check a function again that the search has verified as clean. The helpers
+under `build/mrbbc-scripts` must be current (`scripts/setup-mrbbc-scripts.rb`): a stale one is replaced by the Ruby script, which is
+slower.
 
 ## Census triage: first-party errors
 
@@ -4349,6 +4404,21 @@ join result when the other side adds nothing, and `widen` returns a list with fe
 unchanged (`tests/pathb-borrow`, `tests/borrowck`; and on this file the whole standard output and standard error of the old and the new checker are
 byte-identical). The file's check takes 14 minutes of CPU on a quiet machine (the old checker: 32 minutes); a single lambda of `cl_matmul` still takes about 3 minutes. The rest is the number of `solve` rounds times the
 size of the state (`join_states`), which only a change of representation (a persistent state) would cut.
+
+**The representation of a state.** That change is made. A state (`BorrowState`) is a map from keys (`byte:3:0`, `loan:l1`) to lists
+of values, kept in buckets: one for each slot and kind (`byte:3:`), one for the guard entries of a flag, one for all `linger:`
+entries, and buckets of 16 for the rest (`BorrowKeys`). A copy of a state shares all buckets, and a write copies only the bucket it
+is in. The work that follows from it:
+
+- A join looks at the buckets that are not the same object in both states, and gives back a bucket of the old state when the join
+  adds nothing to it. The join of the same two buckets is made once per solve (`join_buckets`).
+- `guard_index` is gone: a node or a join updates only the guard shadows that its changed buckets concern (`guard_flags_of`).
+- `invalidate_pointers`, `expire_owned` and `holders` ask an index which buckets ever held a pointer of an origin
+  (`buckets_holding`), and `expire_dead_loans` looks at the loans that an edge ends or that were set since.
+- There is no `each` or `keys` of a whole state. Code that needs the entries of a slot or a kind uses `each_in("pointer:3:")`,
+  `keys_in`, `each_of("value")` or `keys_of`.
+
+`tests/pathb-borrow/scaling.rb` checks that twice the locals run about twice the lines of Ruby (it counts lines, not time).
 
 ### Objects with uninitialized members
 

@@ -1,0 +1,1 @@
+[:b, 1, "boo", 4, 3, true, :x, 1, "m", :Undefined, :missing_call, nil, 1, "a", 2, "s", "no key is available", "no receiver is available", "no receiver is available", "unknown keyword: :foo", "can't modify frozen Array: [1]", "can't modify frozen String: \"a\"", "can't modify frozen Symbol: :a", "can't modify frozen Set: Set[1]", "x"]

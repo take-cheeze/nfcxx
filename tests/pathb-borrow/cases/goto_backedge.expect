@@ -1,2 +1,2 @@
 1
-test: use-after-scope: x
+test: uninitialized: x

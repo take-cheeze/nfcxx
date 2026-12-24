@@ -40,7 +40,8 @@ classes and never drops one that changes what the program means:
 | `-mno-sse`, `-mno-sse2`, `-mno-80387`, `-msoft-float` | checked, as `qbe-cc` does: QBE runs with `-n` (no `%xmm15` for integer moves) and the assembly of the unit is refused (status 5, `uses SSE or x87`) when it names an SSE or x87 register or an x87 instruction. Inline asm is the program's own and is not checked. See `NFCXX_PATHB_FALLBACK` below |
 | `-fno-asynchronous-unwind-tables` | honoured: QBE `-U`, no `.cfi` directives and so no `.eh_frame` |
 | `-ftrivial-auto-var-init=zero` (`=uninitialized` turns it off again) | honoured: `scripts/pathb-cc` and `scripts/pathb-dump` pass it to the IR lowering (`NFCXX_IR_AUTO_INIT=zero`, `be/nfcxx_ir.c` `ir_decl_zero`): every automatic variable (scalar, array, struct, union, padding too) with no initializer is zeroed where its declaration is reached, each time it is reached. Not VLAs, not a variable with `__attribute__((uninitialized))`, not one whose declaration a `goto` or `switch` jumps over (gcc's own rule) |
-| `-mno-red-zone`, `-mcmodel=`, `-mtune=`, `-mpreferred-stack-boundary=`, `-mno-mmx`, `-mno-avx`, `-fno-PIE`, `-fno-stack-protector`, `-fno-jump-tables`, `-fno-delete-null-pointer-checks`, `-fno-strict-overflow`, `-fno-common`, `-fcf-protection=`, `-fconserve-stack`, `-fstrict-flex-arrays=`, ... | no effect on QBE's code (it never uses the red zone, makes no jump tables or stack protector, assumes nothing from overflow or null checks, and writes PIC code that a non-PIE link takes): dropped on Path B, kept for a gcc compile |
+| `-fno-delete-null-pointer-checks` | Path B keeps every null check (abort), also where the access behind it would fault (`pathb-ssa-qbe.md`) |
+| `-mno-red-zone`, `-mcmodel=`, `-mtune=`, `-mpreferred-stack-boundary=`, `-mno-mmx`, `-mno-avx`, `-fno-PIE`, `-fno-stack-protector`, `-fno-jump-tables`, `-fno-strict-overflow`, `-fno-common`, `-fcf-protection=`, `-fconserve-stack`, `-fstrict-flex-arrays=`, ... | no effect on QBE's code (it never uses the red zone, makes no jump tables or stack protector, assumes nothing from overflow or null checks, and writes PIC code that a non-PIE link takes): dropped on Path B, kept for a gcc compile |
 | `-m16`, with `-march=i386 -mregparm=3 -mpreferred-stack-boundary=2` (the kernel's real-mode boot code) | honoured: the 32-bit x86 target, below. `-mregparm=3` without `-m16` is gcc's |
 | `-iquote`, `-imacros`, `-undef`, `--sysroot=`, `-Wa,*` other than `--fatal-warnings`, `--noexecstack`, `-W`, `--no-warn`, `-mrelax-relocations=`, `-mx86-used-note=` (those go to the assembler step), `-m32`/`-mx32`, `-fshort-enums`, `-fpack-struct`, `-ftrivial-auto-var-init=`, `-ffast-math`, other semantic `-f`/`-m` options, an `-f` option nfcc does not know | the compile goes to **gcc**; an unknown option is then gcc's own error |
 | `-fopenmp` | honoured on x86-64 and arm64 Linux: `docs/notes/pathb-openmp.md`; refused elsewhere |
@@ -51,8 +52,8 @@ classes and never drops one that changes what the program means:
 `-fPIC`, `-fpic` and `-shared` pass `--pic` to `scripts/pathb-cc` (`nfcxx` does too for `-shared` and `-fPIC`): the object is meant for a
 shared object, so the address of an exported function is read from a pointer cell and the address of an exported or extern data
 object through the GOT, never as a PC-relative reference (`ld`: "relocation R_X86_64_PC32 ... can not be used when making a shared
-object"). The gnu dialects (gcc's default, `-std=gnuNN`) also get `-D_DEFAULT_SOURCE`, which glibc implies for gcc but EDG's C mode
-turns off with its `_POSIX_SOURCE`; a strict `-std=cNN` does not.
+object"). The gnu dialects (gcc's default, `-std=gnu17`, and `-std=gnuNN`) are EDG's `--no_strict_gnu`: `__STRICT_ANSI__` is not defined, nor the
+`_POSIX_SOURCE` that a strict `-std=cNN` gets, so glibc gives its default set of names as it does for gcc.
 
 A translation unit Path B itself refuses (an unsupported construct, or SSE code under `-mno-sse`) exits with Path B's
 status (3, 5, ...) and a `pathb-cc: FILE: SSA route: ...` line, so a build system sees a failed compile. With
@@ -65,13 +66,13 @@ measurement). `=pattern` (the 0xFE fill) is not: Path B has no pattern fill, so 
 ## The 32-bit x86 target: `-m16 -march=i386 -mregparm=3 -mpreferred-stack-boundary=2` (the kernel's real-mode boot code)
 
 `scripts/pathb-cc --i386 [--regparm=3] [--m16]` (nfcc gives it for `-m16`, `-mregparm=3`, and drops `-march=i386` and
-`-mpreferred-stack-boundary=2`, which change nothing on QBE's i386 code) compiles for 32-bit x86:
+`-mpreferred-stack-boundary=2`, which change nothing in the code) compiles for 32-bit x86:
 
 - the front end reads the unit as EDG's `linux_i686` and freestanding (the host's 64-bit headers are not read: the kernel gives
   `-nostdinc -isystem`): `long`, `unsigned long` and pointers are 4 bytes, `long long` 8 and aligned on 4 in a structure, `va_list`
   is `char *` (`NFCXX_IR_VALIST_PTR`, set by `pathb-dump` for `linux_i686`; the other targets keep the System V tag);
 - `scripts/pathb-ssa-build --target=i386|i386_regparm3 [--m16]` emits the module for QBE's i386 targets (the fork's
-  `3rd/qbe/doc/i386.txt`; no change to QBE is needed). The module's layout (`(pointer 4)`) selects `Qbe.ptr32`: pointers are of class `w`,
+  `3rd/qbe/doc/i386.txt`), whose code `tools/pathb-cg` makes ([pathb-cg.md](pathb-cg.md)); `NFCXX_PATHB_CODEGEN=qbe` leaves it to QBE. The module's layout (`(pointer 4)`) selects `Qbe.ptr32`: pointers are of class `w`,
   and the IR's `long` and `unsigned_long` are read as `int` and `unsigned_int` (a hex literal is brought into its range as a 32-bit type),
   `long long` stays `l` (QBE does it as pairs of words, its divisions are calls of libgcc's `__divdi3`, ...). An aggregate's
   leaves are spelled with words (`l`, `d` on 4 is not a QBE layout). Structures, arguments, results, `-mregparm=3` and variadic
@@ -79,7 +80,7 @@ measurement). `=pattern` (the 0xFE fill) is not: Path B has no pattern fill, so 
 - `-m16` gives `.code16gcc`: the code is 32-bit code, and gas adds the operand and address size prefixes. The object is ELF32
   (`cc -m32 -c`), the code is 16-bit code by its bytes (`objdump -d -m i8086`);
 - no checks: a bare target has no runtime to trap into and gcc makes none, so the null, shift and bounds checks of the IR are
-  not emitted (the hardware's own #DE and the masking of a shift count are the behaviour); no jump tables (QBE's i386 has none);
+  not emitted (the hardware's own #DE and the masking of a shift count are the behaviour); no jump tables;
 - inline asm: each template is a helper (`Qbe.asm_block32`: the operand block at `%eax` with `-mregparm=3` or at `4(%esp)`, one
   4-byte cell an operand, `%ebp` the block while the template runs, `%ebx %esi %edi %ebp` saved, the registers `eax ecx edx ebx
   esi edi` and the byte registers for a 1-byte operand), the helper and its COMDAT section named after a hash of the template, so

@@ -1,0 +1,1 @@
+[["Own", "own Own", "Own", "#<Own: Own>"], ["Own", "own q", "q", "#<Own: q>"], ["Own", "own q", "q", "#<Own: q>"], ["Own", "own z", "z", "#<Own: z>"], ["Text", "text", "text", "#<Text: text>"], ["Text", "text", "text", "#<Text: text>"], ["RuntimeError", "plain", "plain", "#<RuntimeError: plain>"], 5, "q", nil, 6, ["q", "own m"], "q"]

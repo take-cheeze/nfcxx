@@ -176,8 +176,33 @@ def read_obj(path)
   { ident: d[0, 16], sections: sections, groups: groups.sort, symbols: symtab ? ids.drop(1).sort_by(&:inspect) : [["no .symtab"]] }
 end
 
+# riscv64: gas gives a distance between two .cfi_* to the linker (R_RISCV_SET* and SUB*) when a fragment of its own ends between them, and one
+# also ends where its buffer is full. Such a pair says nothing when no code between the two can change its size. Takes those that only
+# gas has out of A, with their symbols.
+SHRINKS = [18, 19, 23, 26, 29, 32, 43].freeze # R_RISCV_CALL, CALL_PLT, PCREL_HI20, HI20, TPREL_HI20, TPREL_ADD, ALIGN
+def drop_fixed_distances(a, b)
+  frames = a[:sections][".eh_frame#1"]
+  ours = b[:sections][".eh_frame#1"]
+  return unless frames && ours
+  extra = frames[:relocs] - ours[:relocs]
+  pairs = extra.filter_map { |x| (y = { 53 => 52, 54 => 37, 55 => 38, 56 => 39 }[x[1]]) && [extra.find { |r| r[0] == x[0] && r[1] == y }, x] }
+  pairs.select! do |pair|
+    next false unless pair[0] && pair.all? { |r| r[3] == 0 }
+    from, to = pair.map { |r| r[2] }
+    next true if from == to # (a distance of 0 has no instruction, but gas leaves the pair where the next one is)
+    next false unless from[1] == to[1] && ours[:relocs].none? { |r| r[0] == pair[0][0] }
+    a[:sections][from[1]][:relocs].none? { |off, type| SHRINKS.include?(type) && off >= from[2] && off < to[2] }
+  end
+  pairs.flatten(1).each do |r|
+    frames[:relocs].delete(r)
+    at = a[:symbols].index(r[2])
+    a[:symbols].delete_at(at) if at && a[:symbols].count(r[2]) > b[:symbols].count(r[2])
+  end
+end
+
 def differences(a, b)
   out = []
+  drop_fixed_distances(a, b) if ARCH == "riscv64"
   out << "e_ident" if a[:ident] != b[:ident]
   out << "groups #{a[:groups] - b[:groups]} / #{b[:groups] - a[:groups]}" if a[:groups] != b[:groups]
   (a[:sections].keys | b[:sections].keys).each do |k|

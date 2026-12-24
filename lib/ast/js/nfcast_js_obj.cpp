@@ -9,6 +9,20 @@ namespace js {
 
 // ---- UTF-8 / UTF-16 ----
 
+bool append_int(std::u16string& out, double d) {
+  if (!(d > -1e15 && d < 1e15) || d != std::floor(d)) return false;
+  std::uint64_t u = static_cast<std::uint64_t>(std::fabs(d));
+  char16_t digits[24];
+  int at = 24;
+  do {
+    digits[--at] = static_cast<char16_t>(u'0' + u % 10);
+    u /= 10;
+  } while (u);
+  if (d < 0) digits[--at] = u'-';
+  out.append(digits + at, static_cast<std::size_t>(24 - at));
+  return true;
+}
+
 std::u16string utf8_to_utf16(std::string_view s) {
   std::u16string r;
   std::size_t i = 0, n = s.size();
@@ -633,7 +647,8 @@ static Prop* find_plain(Object* o, GcObj* key) {
 // proxy, a string's `length`, a function's property not made yet, a property to add) is left to get_prop / put_prop,
 // which decide the same way.
 bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
-  // site->b: one more than where the receiver kept the property the last time this instruction ran (0: not known).
+  // site->b: one more than where the receiver kept the property the last time this instruction ran, 0: not known, below 0:
+  // see look.
   std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
   if (at < o->props.size() && o->props[at].key == name && !(o->props[at].flags & P_ACCESSOR) && !o->is_proxy) {
     out.t = o->props[at].v.t;  // in two parts: see copy_to (nfcast_js_vm.cpp)
@@ -646,7 +661,7 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
     return true;
   }
   if (o->shape) {
-    if (const Look* e = look(o->shape, o, o->proto, name)) {
+    if (const Look* e = look(site, o->shape, o, o->proto, name)) {
       out = Value();
       if (e->at < 0) return true;
       Prop& p = (e->holder ? e->holder : o)->props[static_cast<std::size_t>(e->at)];
@@ -665,7 +680,7 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
       return true;
     }
     if (q != o) continue;
-    if (const Look* e = look(0, nullptr, o->proto, name)) {
+    if (const Look* e = look(site, 0, nullptr, o->proto, name)) {
       out = Value();
       if (e->at < 0) return true;
       Prop& p = e->holder->props[static_cast<std::size_t>(e->at)];
@@ -769,7 +784,7 @@ bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
   } else {
     if (name == a_length || (o->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
     if (o->shape && o->cls == C_OBJECT) {
-      const Look* e = look(o->shape, o, o->proto, name);
+      const Look* e = look(site, o->shape, o, o->proto, name);
       if (!e) return false;
       if (e->at < 0 || e->holder) {  // a new property, unless the object takes none or an inherited one decides
         if (!o->extensible || o == object_proto || (e->holder && (e->holder->props[static_cast<std::size_t>(e->at)].flags & (P_ACCESSOR | P_WRITABLE)) != P_WRITABLE)) return false;
@@ -790,8 +805,11 @@ bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
 
 bool StateImpl::add_named(Object* o, Str* name, Value v) {
   if (o->cls != C_OBJECT || !o->extensible) return false;
-  for (Object* q = o; q; q = q->proto)
-    if (q->cls != C_OBJECT || q->is_proxy || find_own(q, name)) return false;
+  if (o->is_proxy || find_own(o, name)) return false;
+  if (o->proto) {
+    const Look* e = look(0, nullptr, o->proto, name);
+    if (!e || e->at >= 0) return false;
+  }
   add_prop(o, name, v, P_ALL);
   return true;
 }
@@ -915,9 +933,16 @@ bool StateImpl::to_key(Value v, Key& k) {
 
 GcObj* StateImpl::atom_of(const Key& k) {
   if (!k.is_index) return k.atom;
+  bool small = k.index < sizeof int_atoms / sizeof *int_atoms;
+  if (small && int_atoms[k.index]) return int_atoms[k.index];
   char buf[16];
   snprintf(buf, sizeof buf, "%u", static_cast<unsigned>(k.index));
-  return intern_ascii(buf);
+  Str* s = intern_ascii(buf);
+  if (small) {
+    int_atoms[k.index] = s;
+    perm.push_back(s);
+  }
+  return s;
 }
 
 Value StateImpl::key_value(const Key& k) {
@@ -1029,10 +1054,7 @@ int StateImpl::get_prop(Value base, const Key& k, Value& out, Value* getter) {
         out = sv(new_str(std::u16string(1, s->s[k.index])));
         return 1;
       }
-      out = Value();
-      return 0;
-    }
-    if (k.atom == a_length) {
+    } else if (k.atom == a_length) {
       out = Value::number(static_cast<double>(s->s.size()));
       return 1;
     }
@@ -1055,7 +1077,16 @@ int StateImpl::get_from(Object* o, const Key& k, Value receiver, Value& out, Val
     }
     int r = get_own(o, k, out);
     if (r == 1) return 1;
-    if (r == 0 && o->cls == C_TYPEDARRAY && (k.is_index || ta_no_element(o, k))) break;  // an element a typed array has not is not looked up further
+    if (r == 0) {
+      if (o->cls == C_TYPEDARRAY && (k.is_index || ta_no_element(o, k))) break;  // an element a typed array has not is not looked up further
+      const Look* e = look_above(o, k);
+      if (!e) continue;
+      if (e->at < 0) break;
+      const Prop& p = e->holder->props[static_cast<std::size_t>(e->at)];
+      out = p.v;
+      if (!(p.flags & P_ACCESSOR)) return 1;
+      r = 2;
+    }
     if (r == 2) {
       Accessor* acc = static_cast<Accessor*>(out.p);
       if (acc->get.is_undefined()) {
@@ -1192,6 +1223,15 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     Value cur;
     std::uint8_t fl = 0;
     int have = get_own(p, k, cur, &fl);
+    // A typed array ends the search for some names: it is asked below.
+    if (const Look* e = have || p->cls == C_TYPEDARRAY ? nullptr : look_above(p, k)) {
+      if (e->at < 0) break;
+      const Prop& there = e->holder->props[static_cast<std::size_t>(e->at)];
+      cur = there.v;
+      fl = there.flags;
+      have = fl & P_ACCESSOR ? 2 : 1;
+      p = e->holder;
+    }
     if (!have) {
       if (p != o && p->cls == C_TYPEDARRAY && (k.is_index || ta_no_element(p, k))) return static_cast<TypedArrayObj*>(p)->buf->immutable ? refused(*this, strict, "Cannot assign to read only property '%s' of object", k) : 1;  // no such element: nothing is stored
       continue;
@@ -1365,6 +1405,7 @@ bool StateImpl::own_keys(Object* o, Values& out, bool only_enumerable, bool stri
     Values keys = static_cast<Array*>(as_obj(r))->elems;  // the helper returns a fresh array
     std::size_t base = out.size();
     out.push_back(r);  // kept alive while the descriptors below are asked for
+    auto failed = [&] { return out.resize(base), false; };
     for (Value kv : keys) {
       if (kv.t == T_STR ? !strings : !symbols) continue;
       if (kv.t == T_STR) kv = sv(intern(as_str(kv)->s));
@@ -1372,9 +1413,9 @@ bool StateImpl::own_keys(Object* o, Values& out, bool only_enumerable, bool stri
         Key k;
         Value v;
         std::uint8_t fl = 0;
-        if (!to_key(kv, k)) return false;
+        if (!to_key(kv, k)) return failed();
         int have = get_own(o, k, v, &fl);
-        if (have < 0) return false;
+        if (have < 0) return failed();
         if (!have || !(fl & P_ENUM)) continue;
       }
       out.push_back(kv);
@@ -1763,6 +1804,10 @@ std::string StateImpl::inspect(Value v, int depth) {
     }
   }
   Object* o = as_obj(v);
+  while (o->is_proxy) {  // its target, as in Node: an error's message must not run the traps
+    o = static_cast<Function*>(o)->home;
+    if (!o) return "<Revoked Proxy>";
+  }
   if (o->cls == C_FUNCTION) {
     Function* f = static_cast<Function*>(o);
     return f->name && !f->name->s.empty() ? "[Function: " + utf16_to_utf8(f->name->s) + "]" : "[Function (anonymous)]";
@@ -2064,16 +2109,33 @@ Object* StateImpl::error_proto_of(std::string_view type) {
   return error_proto;
 }
 
-std::string StateImpl::stack_trace() {
-  std::string r;
+void StateImpl::stack_trace(std::u16string& r) {
   int n = 0;
+  const std::string* file = nullptr;  // the last frame's, and its text
+  std::u16string where;
   for (Frame* f = fp; frames && f > frames && n < 16; f--, n++) {
-    std::size_t at = f->pc - f->code->code.data();
-    int line = at > 0 && at <= f->code->lines.size() ? f->code->lines[at - 1] : 0;
-    std::string name = f->code->is_script ? "<script>" : f->code->name && !f->code->name->s.empty() ? utf16_to_utf8(f->code->name->s) : f->code->label ? utf16_to_utf8(f->code->label->s) : "<anonymous>";
-    r += "\n    at " + name + " (" + (f->code->filename ? *f->code->filename : std::string("?")) + ":" + std::to_string(line) + ")";
+    const FuncProto* c = f->code;
+    std::size_t at = f->pc - c->code.data();
+    int line = at > 0 && at <= c->lines.size() ? c->lines[at - 1] : 0;
+    r += u"\n    at ";
+    if (c->is_script) r += u"<script>";
+    else if (c->name && !c->name->s.empty()) r += c->name->s;
+    else if (c->label) r += c->label->s;
+    else r += u"<anonymous>";
+    r += u" (";
+    if (!c->filename) {
+      r += u'?';
+    } else {
+      if (&*c->filename != file) {
+        file = &*c->filename;
+        where = utf8_to_utf16(*file);
+      }
+      r += where;
+    }
+    r += u':';
+    append_int(r, line);
+    r += u')';
   }
-  return r;
 }
 
 Object* StateImpl::new_error(Object* proto, Str* msg) {
@@ -2090,7 +2152,9 @@ bool StateImpl::throw_error(const char* type, const char* fmt, ...) {
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
   Object* e = new_error(error_proto_of(type), new_str_utf8(buf));
-  add_prop(e, sym_stack, sv(new_str_utf8(std::string(type) + ": " + buf + stack_trace())), 0);
+  std::u16string text = utf8_to_utf16(type) + u": " + utf8_to_utf16(buf);
+  stack_trace(text);
+  add_prop(e, sym_stack, sv(new_str(std::move(text))), 0);
   return throw_value(ov(e));
 }
 
@@ -2190,10 +2254,10 @@ Value State::native(std::string_view name, NativeFn fn, void* data, int length) 
   f->ctor = true;  // a host's native may be a constructor: it sees CallArgs::new_target
   return ov(f);
 }
-Value State::host_object(HostClass* cls, void* data) {
+Value State::host_object(HostClass* cls, void* data, Value proto) {
   HostObj* h = new HostObj;
   h->cls = C_HOST;
-  h->proto = I->object_proto;
+  h->proto = proto.t == T_OBJ ? as_obj(proto) : I->object_proto;
   h->hcls = cls;
   h->data = data;
   I->link(h, G_OBJ);
@@ -2224,11 +2288,20 @@ std::size_t State::length(Value v) {
 }
 bool State::truthy(Value v) { return I->truthy(v); }
 bool State::strict_equal(Value a, Value b) { return I->strict_equals(a, b); }
+bool State::plain_object(Value v) {
+  if (v.t != T_OBJ || as_obj(v)->cls != C_OBJECT) return false;
+  const Object* proto = as_obj(v)->proto;
+  return !proto || !proto->proto;
+}
 
 bool State::get(Value obj, std::string_view name, Value* out) {
   return I->get_prop(obj, I->key_of(I->new_str_utf8(name)), *out) >= 0;
 }
 bool State::set(Value obj, std::string_view name, Value v) { return I->put_prop(obj, I->key_of(I->new_str_utf8(name)), v) >= 0; }
+bool State::define(Value obj, std::string_view name, Value v, bool enumerable) {
+  if (obj.t != T_OBJ) return I->throw_type("Cannot define a property on a value that is not an object");
+  return I->define_own(as_obj(obj), I->key_of(I->new_str_utf8(name)), v, P_WRITABLE | P_CONFIG | (enumerable ? P_ENUM : 0));
+}
 bool State::get_index(Value obj, std::uint32_t i, Value* out) { return I->get_prop(obj, I->key_index(i), *out) >= 0; }
 bool State::set_index(Value obj, std::uint32_t i, Value v) { return I->put_prop(obj, I->key_index(i), v) >= 0; }
 bool State::to_string(Value v, std::string* out) {
@@ -2242,7 +2315,7 @@ std::vector<std::string> State::keys(Value obj) {
   std::vector<std::string> r;
   if (obj.t != T_OBJ) return r;
   Values ks;
-  I->own_keys(as_obj(obj), ks, true, true, false);
+  if (!I->own_keys(as_obj(obj), ks, true, true, false)) return r;
   for (Value k : ks) r.push_back(utf16_to_utf8(as_str(k)->s));
   return r;
 }

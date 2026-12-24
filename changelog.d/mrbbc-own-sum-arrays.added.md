@@ -1,0 +1,1 @@
+- mrbbc's `[a] + xs + [b]` appends to the Array of the literal in place of a new Array at each `+`, and `[a, b].include?(x)` makes no array when its argument is an instance variable, a constant, a literal, a sum of Strings or a call with a block either (closed-world rules; docs/notes/mrbbc-pathb.md).

@@ -36,6 +36,19 @@ bool core_mixin_scope(const Shared &sh, const mrb::Irep &irep) {
   return false;
 }
 
+// Whether a super in the instance method may reach a builtin of Array or Hash: the method is of a program subclass of one, or
+// of a module in a program that has such a subclass.
+bool core_super_scope(const Shared &sh, const mrb::Irep &method) {
+  if (core_mixin_scope(sh, method)) return true;
+  const auto it = sh.lexical.find(&method);
+  if (it == sh.lexical.end() || it->second.empty()) return false;
+  std::string cref = it->second;
+  std::replace(cref.begin(), cref.end(), '|', ':');  // (type_class_prepare's key)
+  const auto chain = g_class_chain.find(cref);
+  if (chain == g_class_chain.end()) return !sh.hash_subclass_bodies.empty() || core_class_scope(sh, method);  // (not known)
+  return std::any_of(chain->second.begin(), chain->second.end(), [](const std::string &c) { return c == "Array" || c == "Hash"; });
+}
+
 // The last segment of a cref ("Outer::Inner", "A|B": "Inner", "B"): the name a superclass constant gives.
 std::string cref_last(const std::string &cref) {
   const std::size_t at = cref.find_last_of(":|");
@@ -1144,6 +1157,7 @@ enum IterKind : int {
   kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19, kItEachIndex = 22
 };
 constexpr int kItPairs2 = 256;        // the runtime's MRBBC_IT_PAIRS2
+constexpr int kItArgs = 512, kItDrops = 1024;  // mrbbc_it_run: an argument in R[a+1], and pvf_drops of a pvf_ret block
 constexpr std::size_t kItSlots = 10;  // the runtime's MRBBC_IT_SLOTS
 struct IterSite {
   std::size_t block_pc = 0;
@@ -1574,6 +1588,7 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
   const bool inject = s.kind == kItInject || s.kind == kItInjectInit, map = s.kind == kItMap;
   if (inject && !b.fpin) return;
   const Unboxed acc = map ? Unboxed{} : unboxed_pair(c);
+  const std::string comp = map || inject ? std::string() : unboxed_pair(c).d;
   const std::string l_f = done_label(c), l_fend = done_label(c);
   c.line("(label " + l_f + ")");
   const std::string more = c.fresh(), done = c.fresh();
@@ -1589,6 +1604,9 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
   c.line("(let " + ret + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
   c.line("(let " + st6 + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
   c.line("(let " + st7 + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 7) + "))");
+  // the accumulator, boxed for the runtime
+  const std::string total = comp.empty() ? "(eval (call void &\"mrbbc_flt_box\" " + st7 + " " + acc.d + "))"
+                                         : "(eval (call void &\"mrbbc_it_sum_set\" " + st + " " + acc.d + " " + comp + "))";
   const std::string ask = fret_ask_ir();
   if (b.fpin) {
     c.line("(if " + acc.flag + " (then (eval (call void &\"mrbbc_fret_ask_fpin\" " + acc.d + "))) (else " + ask + "))");
@@ -1611,24 +1629,34 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
     c.line("(let " + c.fresh() + " int (call int &\"mrbbc_it_post\" " + st + "))");  // (st[7] = st[6])
     c.line("(goto " + l_loop + ")");
   } else {
-    // sum: acc + the Float, or the Integer or Float total so far (st[7]) + the Float, as Integer#+ and Float#+ give it
+    // sum: acc (at first the Integer or Float total so far, st[7]) + the Float, with comp the error so far (Knuth's two-sum,
+    // the runtime's flt_sum_add). A sum that is not finite is the runtime's, as any other value.
     c.line("(if " + g.flag + " (then");
-    const std::string sum = c.fresh();
-    c.line("(if " + acc.flag + " (then (let " + sum + " double (fadd double " + acc.d + " " + g.d + ")) (set " + acc.d + " " + sum +
-           ") (goto " + l_f + ")))");
     const std::string x = c.fresh(), ok = c.fresh(), first = c.fresh();
+    c.line("(let " + first + " bool (eq bool " + acc.flag + " (const bool 0)))");
+    c.line("(if " + first + " (then");
     c.line("(let " + x + " double (i2f double (const " + wty() + " 0)))");
     c.line("(let " + ok + " bool (const bool 0))");
     flt_operand(c, st7, x, ok);
-    c.line("(if " + ok + " (then (let " + first + " double (fadd double " + x + " " + g.d + ")) (set " + acc.d + " " + first +
-           ") (set " + acc.flag + " (const bool 1)) (goto " + l_f + ")))");
+    c.line("(if " + ok + " (then (set " + acc.d + " " + x + ") (set " + acc.flag + " (const bool 1))))))");
+    c.line("(if " + acc.flag + " (then");
+    auto op = [&](const char *f, const std::string &a, const std::string &b) {
+      const std::string v = c.fresh();
+      c.line("(let " + v + " double (" + f + " double " + a + " " + b + "))");
+      return v;
+    };
+    const std::string t = op("fadd", acc.d, g.d), bb = op("fsub", t, acc.d);
+    const std::string aa = op("fsub", t, bb), ea = op("fsub", acc.d, aa), eb = op("fsub", g.d, bb), err = op("fadd", ea, eb);
+    const std::string cc = op("fadd", comp, err), zero = op("fsub", t, t), fin = c.fresh();
+    c.line("(let " + fin + " bool (eq double " + zero + " " + zero + "))");
+    c.line("(if " + fin + " (then (set " + acc.d + " " + t + ") (set " + comp + " " + cc + ") (goto " + l_f + ")))))");
     c.line("(eval (call void &\"mrbbc_flt_box\" " + st6 + " " + g.d + "))))");
-    c.line("(if " + acc.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + st7 + " " + acc.d + "))))");
+    c.line("(if " + acc.flag + " (then " + total + "))");
     c.line("(let " + c.fresh() + " int (call int &\"mrbbc_it_post\" " + st + "))");
     c.line("(goto " + l_loop + ")");
   }
   c.line("(label " + l_fend + ")");
-  if (!map) c.line("(if " + acc.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + st7 + " " + acc.d + "))))");
+  if (!map) c.line("(if " + acc.flag + " (then " + total + "))");
   c.line("(goto " + l_end + ")");
   (void)kind;
 }
@@ -1642,6 +1670,77 @@ bool pvf_drops(int kind) {
          kind == kItEachValue || kind == kItEachIndex;
 }
 
+// For size, the whole of an iterator site that makes its closure from this frame alone, up to and with its mrbbc_block_site,
+// as one call of a function the sites with the same other path share: the call, or "" when `slow` (the text of that path) has
+// another shape. The shape is compared as text, so a new form of the closure or the send only stops the sharing. The last
+// argument is mrbbc_it_run's desc, 2048 when the frame is on the heap (mrbbc_clo_own_top), and the block's number from bit 12.
+std::string iter_site_call(Ctx &c, Shared &sh, const std::string &slow, const std::string &st, unsigned a, int desc, int block) {
+  const std::string blk = c.reg(a + 1), dst = c.reg(a), self = c.reg(0), id = "(const long " + num(block) + ")";
+  if (c.kind == Kind::Block || desc >= 2048 || block >= 1 << 19) return "";
+  std::size_t at = 0;
+  auto eat = [&](const std::string &t) {
+    if (slow.compare(at, t.size(), t) != 0) return false;
+    at += t.size();
+    return true;
+  };
+  auto until = [&](char end) {
+    const std::size_t from = at;
+    at = std::min(slow.find(end, at), slow.size());
+    return slow.substr(from, at - from);
+  };
+  if (!eat("  (eval (call void &\"mrbbc_block\" " + blk + " ")) return "";
+  until(' ');  // (the closure's slot, which mrbbc_block does not use)
+  if (!eat(" " + id + " " + self + " $\"frame\" $\"frame\"))\n")) return "";
+  const bool own = eat("  (eval (call void &\"mrbbc_clo_own_top\" " + blk + "))\n");
+  std::string call, sym, meta, iter;
+  if (eat("  (eval (call void &\"mrbbc_int_times\" " + dst + " " + dst + " " + blk + "))\n")) {
+    call = "  (eval (call void &\"mrbbc_int_times\" %1 %1 %6))\n";
+  } else {
+    if (!eat("  (let ")) return "";
+    const std::string r = until(' ');
+    if (!eat(" int (call int &\"mrbbc_find_and_call_blk\" (const long ")) return "";
+    meta = until(')');
+    if (!eat(") " + self + " " + dst + " " + dst + " " + blk + " ")) return "";
+    sym = until('\n');
+    if (sym.size() < 2 || sym.compare(sym.size() - 2, 2, "))") != 0) return "";
+    sym.resize(sym.size() - 2);
+    if (sym.empty() || (sym[0] == '%') || !eat("\n  (let ")) return "";
+    const std::string neg = until(' ');
+    if (!eat(" bool (lt.s int " + r + " (const int 0)))\n  (if " + neg + " (then\n  (eval (call void &\"mrbbc_iter\" " + dst + " " + dst +
+             " " + blk + " (const int "))
+      return "";
+    iter = until(')');
+    if (!eat(")))\n  ))\n")) return "";
+    call = "  (let %10 int (call int &\"mrbbc_find_and_call_blk\" (const long " + meta + ") %2 %1 %1 %6 " + sym +
+           "))\n  (let %11 bool (lt.s int %10 (const int 0)))\n  (if %11 (then\n"
+           "  (eval (call void &\"mrbbc_iter\" %1 %1 %6 (const int " + iter + ")))\n  ))\n";
+  }
+  if (at != slow.size()) return "";
+  const std::string name = "mrbbc_iter_site" + num(sh.iter_site_fns.size());
+  auto [it, fresh] = sh.iter_site_names.emplace(call, name);
+  if (fresh) {
+    sh.iter_site_fns[name] =
+        "(function \"" + name + "\" (ret int) (params (param %0 \"st\" (ptr (struct \"MV\"))) (param %1 \"dst\" (ptr (struct \"MV\")))"
+        " (param %2 \"frame\" (ptr (struct \"MV\"))) (param %3 \"fn\" (ptr unsigned_char)) (param %4 \"site\" long))\n"
+        "  (let %5 long (and long %4 (const long 2047)))\n"
+        "  (let %7 int (call int &\"mrbbc_it_run\" %0 %1 %5 %3 %2 %2 %2))\n"
+        "  (let %8 bool (eq int %7 (const int 0)))\n"
+        "  (if %8 (then\n"
+        "  (let %6 (ptr unsigned_char) (offset %1 " + num(kV()) + "))\n"
+        "  (let %12 long (cshr long %4 (const int 12)))\n"
+        "  (eval (call void &\"mrbbc_block\" %6 %0 %12 %2 %2 %2))\n"
+        "  (let %13 long (and long %4 (const long 2048)))\n"
+        "  (let %14 bool (ne long %13 (const long 0)))\n"
+        "  (if %14 (then (eval (call void &\"mrbbc_clo_own_top\" %6))))\n" +
+        call +
+        "  ))\n"
+        "  (let %15 int (call int &\"mrbbc_block_site\" %1 %2))\n"
+        "  (return %15))\n";
+  }
+  return "(call int &\"" + it->second + "\" " + st + " " + dst + " $\"frame\" &\"mrb_b" + num(block) + "\" (const long " +
+         num(desc | (own ? 2048 : 0) | (block << 12)) + "))";
+}
+
 // The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
 // the block, and any other pending exit, leave the loop for the call's block site (emit_block_site), as they leave the
 // runtime's iterator.
@@ -1651,6 +1750,32 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   c.add_slot(slot, kV() * kItSlots);
   const std::string kind = "(const int " + num(s.kind | (s.pairs2 ? kItPairs2 : 0)) + ")";
   const std::string args = s.nargs != 0 ? c.reg(a + 1) : c.reg(a);
+  // for size, the loop is the runtime's (mrbbc_it_run), which answers 0 for the other path
+  if (g_shared_dispatch && word_layout() && s.vext.empty() && !s.disp &&
+      (!flt_blk(sh, *s.body).ret || flt_blk(sh, *s.body).kind != s.kind)) {
+    const bool drops = pvf_ret(sh, *s.body) && pvf_drops(s.kind);
+    const int desc = s.kind | (s.pairs2 ? kItPairs2 : 0) | (s.nargs != 0 ? kItArgs : 0) | (drops ? kItDrops : 0);
+    const int block = number_of(sh.block_ids, *s.body, "block");
+    std::ostringstream outer;
+    std::swap(c.body, outer);
+    slow();
+    std::swap(c.body, outer);
+    const std::string other = without_last_site(c, outer.str());
+    const std::string shared = s.nargs == 0 ? iter_site_call(c, sh, other, st, a, desc, block) : "";
+    if (!shared.empty()) {
+      emit_block_site(c, c.reg(a), next_pc, shared);
+      return;
+    }
+    const std::string l_after = done_label(c), r = c.fresh(), ran = c.fresh();
+    c.line("(let " + r + " int (call int &\"mrbbc_it_run\" " + st + " " + c.reg(a) + " (const long " + num(desc) + ") &\"mrb_b" +
+           num(block) + "\" $\"frame\" " + c.reg(0) + " " + (c.kind == Kind::Block ? "%4" : "$\"frame\"") + "))");
+    c.line("(let " + ran + " bool (ne int " + r + " (const int 0)))");
+    c.line("(if " + ran + " (then (goto " + l_after + ")))");
+    c.body << other;
+    c.line("(label " + l_after + ")");
+    emit_block_site(c, c.reg(a), next_pc);
+    return;
+  }
   const std::string l_slow = done_label(c), l_loop = done_label(c), l_end = done_label(c), l_site = done_label(c),
                     l_after = done_label(c);
   const std::string argc = c.fresh(), no = c.fresh();
@@ -2907,6 +3032,49 @@ RegUse reg_use(const mrb::Insn &in) {
       break;
   }
   return u;
+}
+
+// Whether anything may read R(slot), the register a method's ENTER copies its block to: an instruction of the method (reg_use),
+// a super (which passes the block on), a call by name that sees the frame, or a block under the method (GETUPVAR, SETUPVAR, a
+// yield, a zsuper).
+bool block_slot_read(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, unsigned slot) {
+  static const std::set<std::string> sees = {"binding", "block_given?", "iterator?", "local_variables", "local_variable_get",
+                                             "local_variable_set", "eval", "instance_eval", "instance_exec", "class_eval",
+                                             "class_exec", "module_eval", "module_exec", "__send__", "send", "public_send"};
+  auto reads = [&](const mrb::Irep &body, const mrb::Insn &in) {
+    switch (in.op) {
+      case mrb::OP_SUPER: case mrb::OP_ARGARY: case mrb::OP_BLKPUSH: return true;
+      case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SEND0: case mrb::OP_SSEND: case mrb::OP_SSENDB: case mrb::OP_SSEND0:
+        return sees.count(sym_at(body, in.args.at(1), in.pc)) != 0;
+      default: return false;
+    }
+  };
+  for (const mrb::Insn &in : insns) {
+    const RegUse u = reg_use(in);
+    if (u.all || std::find(u.use.begin(), u.use.end(), slot) != u.use.end() || reads(irep, in)) return true;
+  }
+  std::function<bool(const mrb::Irep &)> below = [&](const mrb::Irep &body) {
+    for (const mrb::Irep &child : body.reps) {
+      for (const mrb::Insn &in : decode_lowered(child)) {
+        if (reads(child, in)) return true;
+        if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == slot) return true;
+      }
+      if (below(child)) return true;
+    }
+    return false;
+  };
+  return below(irep);
+}
+
+// dst = the symbol of a name
+void emit_symbol(Ctx &c, Shared &sh, const std::string &dst, const std::string &name) {
+  if (word_layout() && !g_no_ic) {
+    const std::string v = sym_word(c, sh, name, dst), p = c.fresh();
+    c.line("(let " + p + " (ptr " + wty() + ") (offset " + dst + " 0))");
+    c.line("(store " + wty() + " " + p + " " + v + ")");
+    return;
+  }
+  c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + dst + " " + sym_str_arg(sh, name) + "))");
 }
 
 // Loops versioned on their operands' types (docs/notes/mrbbc-pathb.md, "Loops versioned on their operands' types"; MMC's
@@ -4602,6 +4770,8 @@ std::set<std::size_t> clo_reuse_sites(const Shared &sh, const mrb::Irep &irep, c
     for (const mrb::Irep &child : ir.reps) {
       for (const mrb::Insn &in : decode_lowered(child)) {
         if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) bad.insert(in.args.at(1));
+        if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
+          for (unsigned r = 1; r < irep.nlocals; ++r) bad.insert(r);
       }
       upvars(child);
     }
@@ -4982,6 +5152,8 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
       for (const mrb::Irep &child : body.reps) {
         for (const mrb::Insn &in : decode_lowered(child)) {
           if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) < N) clearable[in.args[1]] = false;
+          if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
+            for (unsigned r = 1; r < irep.nlocals && r < N; ++r) clearable[r] = false;
         }
         scan(child);
       }
@@ -7120,6 +7292,7 @@ bool spec_farg_param(const mrb::Irep &body, unsigned i) {
     for (const mrb::Irep &child : ir.reps) {
       for (const mrb::Insn &in : decode_lowered(child)) {
         if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == i) ok = false;
+        if (in.op == mrb::OP_ARGARY) ok = false;  // (a zsuper reads every parameter)
       }
       scan(child);
     }

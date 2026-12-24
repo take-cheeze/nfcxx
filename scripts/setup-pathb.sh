@@ -81,14 +81,15 @@ grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uni
 
 # 1c. `#pragma omp` lines (be/nfcxx_omp_fe.h): with NFCXX_IR_OPENMP=1 they are in the IL, macro-expanded, bound to a statement
 # (INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL below), for be/nfcxx_omp.h; any other unknown pragma is dropped with EDG's warning.
-cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$tree/src/"
+cp "$root/be/nfcxx_omp_fe.h" "$root/be/nfcxx_omp.h" "$root/be/nfcxx_nested.h" "$root/be/nfcxx_nested_ir.h" "$tree/src/"
 ruby - "$src/src" "$tree/src" <<'RB'
 from, to = ARGV
-edit = lambda do |file, edits|
-  text = File.binread("#{from}/#{file}")
+# patched: the file has edits already, and these go on top of them
+edit = lambda do |file, edits, patched: false|
+  text = File.binread("#{patched ? to : from}/#{file}")
   edits.each do |old, new, count|
     n = text.scan(old).size
-    abort "setup-pathb: OpenMP patch of #{file}: #{n} matches, expected #{count}, of #{old.inspect}" unless n == count
+    abort "setup-pathb: patch of #{file}: #{n} matches, expected #{count}, of #{old.inspect}" unless n == count
     text = text.gsub(old) { new }
   end
   File.unlink("#{to}/#{file}") if File.symlink?("#{to}/#{file}") # an older tree links to EDG's own file
@@ -140,9 +141,11 @@ edit.call("statements.c", [
   # the expressions of a statement's directives are scanned before it
   ["  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n",
    "  nfcxx_omp_guard nfcxx_omp_around;\n  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
-# the templates that make, copy and destroy objects of a class
+# the templates that make, copy and destroy objects of a class. nfcxx_omp_at_end: lines with no declaration after them
 edit.call("decls.c", [
-  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#{inc}), 1],
+  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#define NFCXX_OMP_LISTS 1\n#{inc}), 1],
+  ["  while ((curr_token != tok_end_of_source &&\n          (is_top_level || curr_token != tok_rbrace)) ||\n",
+   "  while (nfcxx_omp_at_end(), (curr_token != tok_end_of_source &&\n          (is_top_level || curr_token != tok_rbrace)) ||\n", 1],
   ["  } else {\n    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n",
    "  } else {\n    if (nfcxx_openmp_on() && !C_mode())\n" \
    "      insert_string_into_token_stream(nfcxx_omp_prelude(cpp11_mode), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE,\n" \
@@ -178,7 +181,9 @@ edit.call("class_decl.c", [
   ["    wrapup_standard_layout_flag(class_type);\n",
    "    wrapup_standard_layout_flag(class_type);\n" \
    "    if (nfcxx_openmp_on() && !C_mode() && !is_template_dependent_type(class_type))\n" \
-   "      nfcxx_omp_mark_class(class_type);\n", 1]])
+   "      nfcxx_omp_mark_class(class_type);\n", 1],
+  ["      } while (curr_token != tok_rbrace && curr_token != tok_end_of_source);\n      /* Check that a non-empty",
+   "      } while (nfcxx_omp_at_end(), curr_token != tok_rbrace && curr_token != tok_end_of_source);\n      /* Check that a non-empty", 1]])
 edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
@@ -197,6 +202,59 @@ edit.call("lower_il.c", [
   ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
    "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \
    "               evaluates_to_variable(child->next, node_variable(child))) {\n", 1]])
+# GCC's nested functions in C (be/nfcxx_nested.h): a function body in a block, and the variables around it in that body
+nest = %(#include "nfcxx_nested.h"\n)
+edit.call("decls.c", [
+  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#{nest}), 1],
+  ["  if (state->function_definition_allowed || out_of_class_redecl) {\n",
+   "  a_boolean nfcxx_in_block = !state->function_definition_allowed && !state->is_old_style_param_decl && nfcxx_nested_place() &&\n" \
+   "    (curr_token == tok_lbrace || (func_info->param_id_list != NULL && is_function_type(state->type) &&\n" \
+   "      !rout_type_supp(skip_typerefs(state->type))->prototyped && is_decl_start(IDS_REAL_DECLARATOR_ALLOWED)));\n" \
+   "  if (nfcxx_in_block && (state->storage_class == (a_storage_class)sc_unspecified ||\n" \
+   "                         state->storage_class == (a_storage_class)sc_auto)) state->storage_class = (a_storage_class)sc_static;\n" \
+   "  if (state->function_definition_allowed || out_of_class_redecl || nfcxx_in_block) {\n", 1],
+  # `auto int f(int);` declares one that is defined later in the block
+  ["    if ((state->storage_class != (a_storage_class)sc_unspecified &&\n         state->storage_class != (a_storage_class)sc_extern &&\n",
+   "    *nfcxx_nested_auto() = nfcxx_nested_place() && state->declared_storage_class == (a_storage_class)sc_auto;\n" \
+   "    if (*nfcxx_nested_auto()) state->storage_class = (a_storage_class)sc_static;\n" \
+   "    if ((state->storage_class != (a_storage_class)sc_unspecified &&\n         state->storage_class != (a_storage_class)sc_extern &&\n", 1],
+  ["       scope_stack[decl_scope_level].kind == (a_scope_kind)sck_block) &&\n      state->storage_class != (a_storage_class)sc_unspecified &&\n",
+   "       scope_stack[decl_scope_level].kind == (a_scope_kind)sck_block) &&\n      !*nfcxx_nested_auto() &&\n" \
+   "      state->storage_class != (a_storage_class)sc_unspecified &&\n", 1],
+  # no linkage: the symbol is the block's
+  ["    if (idlbp->func_info != NULL ||\n        idlbp->storage_class == (a_storage_class)sc_extern) {\n",
+   "    if ((idlbp->func_info != NULL && !nfcxx_nested_own(idlbp->func_info->is_definition)) ||\n" \
+   "        idlbp->storage_class == (a_storage_class)sc_extern) {\n", 1],
+  ["  if (is_error_locator(*idlbp->locator)) {\n    /* Symbol is compiler-generated as a result of an error, so there are\n",
+   "  if (is_function && nfcxx_nested_own(idlbp->func_info->is_definition)) {\n" \
+   "    idlbp->linked_symbol = nfcxx_nested_prior(idlbp->locator->symbol_header);\n" \
+   "    idlbp->linkage = idlbp->linked_symbol != NULL ? idl_internal : idl_none;\n" \
+   "  } else if (is_error_locator(*idlbp->locator)) {\n    /* Symbol is compiler-generated as a result of an error, so there are\n", 1]], patched: true)
+edit.call("func_def.c", [
+  [%(#include "layout.h"\n), %(#include "layout.h"\n#{nest}), 1],
+  ["    flags = SFB_NO_FLAGS;\n    if ((dps->dso_flags & DSO_HAS_EXPLICIT_TYPE_SPECIFIER) == 0) {\n",
+   "    flags = SFB_NO_FLAGS;\n    if (nfcxx_nested_place()) flags |= SFB_NEW_STRUCT_STMT_STACK_REQUIRED;\n    nfcxx_nested_note(routine_ptr);\n" \
+   "    if ((dps->dso_flags & DSO_HAS_EXPLICIT_TYPE_SPECIFIER) == 0) {\n", 1]])
+# "used before it is set" looks for labels and loops in the function; the variable is another one's
+edit.call("symbol_ref.c", [
+  [%(#include "symbol_ref.h"\n), %(#include "symbol_ref.h"\n#{nest}), 1],
+  ["              if (ssep->kind == (a_scope_kind)sck_function) {\n                /* A reference to a local variable from within a quasi",
+   "              if (ssep->kind == (a_scope_kind)sck_function && nfcxx_nested_find(ssep->assoc_routine) != NULL &&\n" \
+   "                  ssep->number != sym_ptr->decl_scope) {\n                suppress_warning = TRUE;\n                break;\n              }\n" \
+   "              if (ssep->kind == (a_scope_kind)sck_function) {\n                /* A reference to a local variable from within a quasi", 1]])
+# `__label__ x;` alone is no use of x
+edit.call("scope_stk.c", [
+  ["        if (!sym->defined) {\n          /* A label that was used but never defined. */\n",
+   "        if (!sym->defined && (sym->referenced || !C_mode() || !gnu_mode)) {\n          /* A label that was used but never defined. */\n", 1],
+  # an `auto` declaration without its definition
+  ["          if (tip != NULL && !tip->explicit_instantiation) {\n            an_error_severity severity = es_discretionary_error;\n",
+   "          if (C_mode() && gnu_mode && (scope_kind == (a_scope_kind)sck_block || scope_kind == (a_scope_kind)sck_function))\n" \
+   "            pos_sy_error(ec_never_defined, &sym->decl_position, sym);\n" \
+   "          if (tip != NULL && !tip->explicit_instantiation) {\n            an_error_severity severity = es_discretionary_error;\n", 1]], patched: true)
+# the size of a variable-length array around it is found when the function around it is lowered, which is after the nested one
+edit.call("il.c", [["  check_assertion_str(vlap != NULL, \"find_vla_dimension: not found\");\n",
+                    "  if (vlap == NULL && C_mode() && gnu_mode) pos_catastrophe(ec_ref_to_nested_function_var, &error_position);\n" \
+                    "  check_assertion_str(vlap != NULL, \"find_vla_dimension: not found\");\n", 1]])
 RB
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.
@@ -436,4 +494,5 @@ if [ "$emscripten" = 1 ]; then
 else
   echo "Path B cpfe built: $out/cmake/bin/cpfe (base dir: $base)"
   ruby "$root/scripts/qbe-as.rb" --quiet || echo "setup-pathb: tools/qbe-as not built: cc assembles" >&2   # else on the first compile
+  [ "$(uname -s)" != Linux ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built: QBE makes the code" >&2
 fi
