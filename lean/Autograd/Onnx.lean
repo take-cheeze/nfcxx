@@ -719,6 +719,90 @@ def sliceMaps (tail : Shape) (keep : Nat) :
     else sliceMaps tail keep ss es as sts (setAxis axes (a - keep) (sliceAxis (tail.getD (a - keep) 0) s e st))
   | _, _, _, _, axes => .ok axes
 
+def setAt : Shape → Nat → Nat → Shape
+  | [], _, _ => []
+  | _ :: ds, 0, x => x :: ds
+  | d :: ds, i + 1, x => d :: setAt ds i x
+
+/-- The end of a slice that means "to the end of the axis", whatever its size. -/
+def isOpenEnd (z : Z) : Bool := !z.1 && z.2 ≥ 2147483647
+
+/--
+What a slice with step 1 is along an axis whose size is not known. Each end is counted from one end of the axis or the
+other; a place counted from the start is taken to be one the axis has.
+-/
+def openSliceWord (axis : Nat) (start stop : Z) : Except String String :=
+  let crop := fun (b n e : String) => "Crop:" ++ toString axis ++ "," ++ b ++ "," ++ n ++ "," ++ e
+  let empty := "Slice that leaves nothing of an axis"
+  if start.1 then
+    if isOpenEnd stop then .ok (crop "*" (toString start.2) "0")
+    else if stop.1 then
+      if stop.2 < start.2 then .ok (crop "*" (toString (start.2 - stop.2)) (toString stop.2)) else .error empty
+    else .error "Slice from the end of a symbolic axis to a place counted from its start"
+  else if isOpenEnd stop then .ok (crop (toString start.2) "*" "0")
+  else if stop.1 then .ok (crop (toString start.2) "*" (toString stop.2))
+  else if start.2 < stop.2 then .ok (crop (toString start.2) (toString (stop.2 - start.2)) "*")
+  else .error empty
+
+/-- The word that cuts places `lo` up to `hi` out of an axis, all counted from the start or all (`atEnd`, where place 1
+is the last) from the end. -/
+def windowCrop (axis : Nat) (atEnd : Bool) (lo hi : Nat) : String :=
+  let n := toString (hi - lo + 1)
+  if atEnd then "Crop:" ++ toString axis ++ ",*," ++ n ++ "," ++ toString (lo - 1)
+  else "Crop:" ++ toString axis ++ "," ++ toString lo ++ "," ++ n ++ ",*"
+
+/-- Whether all the places are counted from the same end as the first, and the least and greatest of them. -/
+def placeSpan : List Z → Option (Bool × Nat × Nat)
+  | [] => none
+  | z :: zs => placeSpanMore z.1 zs z.2 z.2
+where
+  placeSpanMore (atEnd : Bool) : List Z → Nat → Nat → Option (Bool × Nat × Nat)
+    | [], lo, hi => some (atEnd, lo, hi)
+    | z :: zs, lo, hi =>
+      if z.1 == atEnd then placeSpanMore atEnd zs (if z.2 < lo then z.2 else lo) (if z.2 > hi then z.2 else hi)
+      else none
+
+/-- The places within the window `windowCrop` cuts out. -/
+def shiftPlaces (atEnd : Bool) (lo hi : Nat) : List Z → List Z → List Z
+  | [], acc => acc.reverse
+  | z :: zs, acc => shiftPlaces atEnd lo hi zs ((false, if atEnd then hi - z.2 else z.2 - lo) :: acc)
+
+/-- The words of a slice of a shape with symbolic sizes, one for each axis it changes. -/
+def sliceWords (source : Shape) : List Z → List Z → List Nat → List Z → List String → Except String (List String)
+  | s :: ss, e :: es, a :: as, st :: sts, acc =>
+    if st.1 || st.2 != 1 then .error "Slice with a step other than 1 along or before a symbolic axis"
+    else
+      let size := source.getD a 0
+      if isSym size then
+        match openSliceWord a s e with
+        | .error x => .error x
+        | .ok w => sliceWords source ss es as sts (w :: acc)
+      else
+        match sliceAxis size s e st with
+        | some b :: r =>
+          let left := size - b - (r.length + 1)
+          sliceWords source ss es as sts
+            (if b + left = 0 then acc
+              else ("Crop:" ++ toString a ++ "," ++ toString b ++ ",*," ++ toString left) :: acc)
+        | _ => .error "Slice that leaves nothing of an axis"
+  | _, _, _, _, acc => .ok acc.reverse
+
+def padWords : List Nat → List Nat → Nat → Nat → List String → List String
+  | [], _, _, _, acc => acc.reverse
+  | a :: as, pads, i, count, acc =>
+    let b := pads.getD i 0
+    let e := pads.getD (i + count) 0
+    padWords as pads (i + 1) count
+      (if b + e = 0 then acc else ("PadZeros:" ++ toString a ++ "," ++ toString b ++ "," ++ toString e) :: acc)
+
+/-- One item after the other, each reading the one before; the last has the node's name. -/
+def chainItems (p : Parsed) (name : String) : String → List String → List Item → Parsed × List Item
+  | source, [], acc => (p, (wordItem name "Identity" [source] :: acc).reverse)
+  | source, [w], acc => (p, (wordItem name w [source] :: acc).reverse)
+  | source, w :: ws, acc =>
+    let (p1, t) := freshTemp p
+    chainItems p1 name t ws (wordItem t w [source] :: acc)
+
 def padMaps (mode : Nat) (source : Shape) : List Nat → List Nat → Nat → Nat →
     List (List (Option Nat) × Nat) → List (List (Option Nat) × Nat)
   | [], _, _, _, axes => axes
@@ -812,14 +896,15 @@ def singleItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
     let steps ← if has n 4 then intsArg p n 4 "Slice's steps" else pure (defaultSteps starts.length [])
     let axes ← axesOrRefuse "Slice" source.length axesZ
     let keep := keepOf source 0 0
-    if anyBelow keep axes then throw "Slice along a symbolic axis"
+    if anyBelow keep axes then
+      let words ← sliceWords source starts ends axes steps []
+      return (chainItems p (out0 n) (arg n 0) words [])
     let tail := source.drop keep
     let maps ← sliceMaps tail keep starts ends axes steps (idAxes tail (stridesOf tail) [])
     pure (p, [{ name := out0 n, word := "", args := [arg n 0], table := some (keep, axisLens maps, sepTable maps) }])
   else if op == "Pad" then
     attrsOk op ["mode"] n.attrs
     let (p, source) ← tensShape p (arg n 0)
-    if !(numbers source) then throw "Pad of a tensor with a symbolic shape"
     let modeName := attrStr n.attrs "mode" "constant"
     let mode ←
       if modeName == "constant" then pure 0
@@ -838,6 +923,9 @@ def singleItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
         axesOrRefuse "Pad" source.length zs
       else pure (List.range source.length)
     if pads.length != 2 * axes.length then throw "Pad with pads that do not fit its axes"
+    if !(numbers source) then
+      if mode ≠ 0 then throw "Pad of a tensor with a symbolic shape, other than with a constant"
+      return (chainItems p (out0 n) (arg n 0) (padWords axes pads 0 axes.length []) [])
     let maps := padMaps mode source axes pads 0 axes.length (idAxes source (stridesOf source) [])
     pure (p, [{ name := out0 n, word := "", args := [arg n 0], table := some (0, axisLens maps, sepTable maps) }])
   else if op == "Gather" then
@@ -848,8 +936,30 @@ def singleItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
       | some a => pure a
       | none => throw "Gather: its axis does not fit its operand"
     let size := source.getD axis 0
-    if isSym size then throw "Gather along a symbolic axis"
     let (idims, ivals) ← intsOf p (arg n 1) "Gather's indices"
+    if isSym size then
+      -- The stretch of the axis the places are in, which is of a known size; then the places in it.
+      match placeSpan ivals with
+      | none => throw "Gather along a symbolic axis of places counted from both ends"
+      | some (atEnd, lo, hi) =>
+        let word := windowCrop axis atEnd lo hi
+        match ivals, idims with
+        | [_], [] =>
+          return (chainItems p (out0 n) (arg n 0) [word, "Squeeze:" ++ toString axis] [])
+        | [_], [_] => return (p, [wordItem (out0 n) word [arg n 0]])
+        | _, _ =>
+          let source := setAt source axis (hi - lo + 1)
+          let keep := keepOf source 0 0
+          if axis < keep then throw "Gather of several places along an axis before a symbolic one"
+          let tail := source.drop keep
+          match gatherAxis (hi - lo + 1) (shiftPlaces atEnd lo hi ivals []) [] with
+          | none => throw "Gather with an index out of range"
+          | some m =>
+            let maps := setAxis (idAxes tail (stridesOf tail) []) (axis - keep) m
+            let dims := tail.take (axis - keep) ++ idims ++ tail.drop (axis - keep + 1)
+            let (p, t) := freshTemp p
+            return (p, [wordItem t word [arg n 0],
+              { name := out0 n, word := "", args := [t], table := some (keep, dims, sepTable maps) }])
     let keep := keepOf source 0 0
     if axis < keep then throw "Gather along a symbolic axis"
     let tail := source.drop keep
@@ -1001,7 +1111,7 @@ def concatItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
     | some a => pure a
     | none => throw "Concat: its axis does not fit its operands"
   let keep := sources.foldl (fun k s => let k2 := keepOf s 0 0; if k2 > k then k2 else k) 0
-  if keep > 0 && axis < keep then throw "Concat along or across a symbolic axis"
+  if keep > 0 && axis < keep then return (p, [wordItem (out0 n) ("ConcatOpen:" ++ toString axis) n.ins])
   match keptClash sources (first.take keep) keep with
   | some (x, y) => throw (clash p x y "Concat along or across a symbolic axis")
   | none => pure ()
@@ -1031,6 +1141,15 @@ def concatItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :
     let (p, adds) := sums p firstPart.name rest []
     pure (p, parts ++ adds)
 
+/-- A split of a known size before a symbolic axis: no table, a part of the axis for each output. -/
+def splitCrops (axis : Nat) (source : String) : List String → List Nat → Nat → List Item → List Item
+  | name :: names, size :: rest, offset, acc =>
+    splitCrops axis source names rest (offset + size)
+      (if name == "" then acc
+       else wordItem name ("Crop:" ++ toString axis ++ "," ++ toString offset ++ "," ++ toString size ++ ",*") [source]
+        :: acc)
+  | _, _, _, acc => acc.reverse
+
 def splitItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) := do
   attrsOk "Split" ["axis", "split", "num_outputs"] n.attrs
   let (p, source) ← tensShape p (arg n 0)
@@ -1039,9 +1158,9 @@ def splitItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :=
     | some a => pure a
     | none => throw "Split: its axis does not fit its operand"
   let keep := keepOf source 0 0
-  if axis < keep then throw "Split along a symbolic axis"
+  let along := source.getD axis 0
+  if isSym along then throw "Split along a symbolic axis"
   let tail := source.drop keep
-  let along := tail.getD (axis - keep) 0
   let sizes ←
     if has n 1 then do
       let zs ← intsArg p n 1 "Split's sizes"
@@ -1056,6 +1175,7 @@ def splitItems (p : Parsed) (n : ONode) : Except String (Parsed × List Item) :=
         let size := ceilDiv along count
         pure (List.replicate (count - 1) size ++ [along - size * (count - 1)])
   if sumNat sizes != along || sizes.length != n.outs.length then throw "Split into sizes that do not fit"
+  if axis < keep then return (p, splitCrops axis (arg n 0) n.outs sizes 0 [])
   let rec pieces : List String → List Nat → Nat → List Item → List Item
     | name :: names, size :: rest, offset, acc =>
       if name == "" then pieces names rest (offset + size) acc
@@ -1181,6 +1301,152 @@ def addItems : Parsed → List Item → Except String Parsed
           let (p2, x2) := addHidden p1 (.take lead (prod tail) tb x1)
           addItems (addOp p2 it.name (.reshape (lead ++ [tb.length]) (lead ++ dims) x2)) rest
 
+/-- The size a factor of a dimension is about: `L` for `L` and `L-1`; nothing for a number. -/
+def addSizes : List String → List String → List String
+  | [], acc => acc
+  | w :: ws, acc =>
+    match w.toNat? with
+    | some _ => addSizes ws acc
+    | none =>
+      let u := (atomOf w).1
+      addSizes ws (if acc.contains u then acc else u :: acc)
+
+def addDimSizes : List String → List String → List String
+  | [], acc => acc
+  | d :: ds, acc =>
+    match d.toNat? with
+    | some _ => addDimSizes ds acc
+    | none => addDimSizes ds (addSizes (d.splitOn "*") acc)
+
+def allKnown (known : List String) : List String → Bool
+  | [] => true
+  | u :: us => if known.contains u then allKnown known us else false
+
+/-- Whether a dimension names a size none of the slice's inputs has. -/
+def dimOpen (known : List String) (d : String) : Bool :=
+  match d.toNat? with
+  | some _ => false
+  | none => !(allKnown known (addSizes (d.splitOn "*") []))
+
+def anyDimOpen (known : List String) : List String → Bool
+  | [] => false
+  | d :: ds => if dimOpen known d then true else anyDimOpen known ds
+
+/-- Whether the caller has no shape for `name`, or one that names a size none of the slice's inputs has. -/
+def shapeOpen (p : Parsed) (known : List String) (name : String) : Bool :=
+  if name == "" then false
+  else
+    match tensWords p name with
+    | none => true
+    | some words => anyDimOpen known words
+
+def anyOpen (p : Parsed) (known : List String) : List String → Bool
+  | [] => false
+  | n :: ns => if shapeOpen p known n then true else anyOpen p known ns
+
+def anyNodeOpen (p : Parsed) (known : List String) : List (List String) → Bool
+  | [] => false
+  | words :: rest =>
+    match decodeNode words with
+    | some n =>
+      if !(booleanOps.contains n.op) && n.op != "Constant" && anyOpen p known n.outs then true
+      else anyNodeOpen p known rest
+    | none => anyNodeOpen p known rest
+
+def nodeOuts : List (List String) → Array (List String) → Array (List String)
+  | [], set => set
+  | words :: rest, set =>
+    match decodeNode words with
+    | some n => nodeOuts rest (n.outs.foldl addSet set)
+    | none => nodeOuts rest set
+
+def argSizes (p : Parsed) (made : Array (List String)) : List String → List String → List String
+  | [], acc => acc
+  | a :: as, acc =>
+    if inSet made a then argSizes p made as acc
+    else
+      match tensWords p a with
+      | some words => argSizes p made as (addDimSizes words acc)
+      | none => argSizes p made as acc
+
+/-- The sizes named in the shapes of what the nodes read and none of them makes. -/
+def inputSizes (p : Parsed) (made : Array (List String)) : List (List String) → List String → List String
+  | [], acc => acc
+  | words :: rest, acc =>
+    match decodeNode words with
+    | some n => inputSizes p made rest (argSizes p made n.ins acc)
+    | none => inputSizes p made rest acc
+
+/-- The arguments the program does not have yet. -/
+def missingArgs (q : Parsed) : List Item → List String → List String → List String
+  | [], _, acc => acc.reverse
+  | it :: rest, made, acc =>
+    let rec args : List String → List String → List String
+      | [], acc => acc
+      | a :: as, acc =>
+        if (lookupName q a).isSome || made.contains a || acc.contains a then args as acc else args as (a :: acc)
+    missingArgs q rest (it.name :: made) (args it.args acc)
+
+/-- `words` with each open size replaced by the one worked out, and what each such name stands for. -/
+def closeDims (q : Parsed) (known : List String) : List String → Shape → List String → List (String × String) →
+    List String × List (String × String)
+  | w :: ws, d :: ds, acc, named =>
+    if dimOpen known w then
+      let t := dimName q d
+      closeDims q known ws ds (t :: acc)
+        (if isSizeAtom w && !(w.startsWith "u") && (substOf named w).isNone then (w, t) :: named else named)
+    else closeDims q known ws ds (w :: acc) named
+  | _, _, acc, named => (acc.reverse, named)
+where
+  isSizeAtom (w : String) : Bool := (w.splitOn "*").length = 1 && (atomOf w).1 == w
+
+def dimWordsOf (q : Parsed) : Shape → List String → List String
+  | [], acc => acc.reverse
+  | d :: ds, acc => dimWordsOf q ds (dimName q d :: acc)
+
+/-- `p` with the sizes `q` has worked out for the tensors the caller could not say them for. A shape of another rank is
+left as it is, to be refused. -/
+def learnShapes (q : Parsed) (known : List String) : Parsed → List String → Parsed
+  | p, [] => p
+  | p, name :: names =>
+    if shapeOpen p known name then
+      match lookupName q name with
+      | some i =>
+        let s := shpOf q.shapes i
+        match tensWords p name with
+        | none => learnShapes q known (setTens p name (dimWordsOf q s [])) names
+        | some words =>
+          if words.length = s.length then
+            let (closed, named) := closeDims q known words s [] p.subst
+            learnShapes q known (setTens { p with subst := named } name closed) names
+          else learnShapes q known p names
+      | none => learnShapes q known p names
+    else learnShapes q known p names
+
+/--
+`translateNodes` where the caller could not say every size. What a slice leaves of an axis `L` has no name in ONNX,
+or one that shape inference made up (`unk__0`); the next node's translation wants the size. So the program is written
+along, in `q` (its inputs where they are met, which only its numbering minds), and a size that no input of the slice
+has is read as the one the program has. Nothing is assumed: such a name says no more than that. A name an input has
+is a claim about that input, and is checked like any other.
+-/
+def translateOpen (known : List String) :
+    Parsed → Parsed → List (List String) → List Item → Except String (Parsed × List Item)
+  | p, _, [], acc => .ok (p, acc.reverse)
+  | p, q, words :: rest, acc =>
+    match decodeNode words with
+    | none => .error "bad onnx line"
+    | some n =>
+      match nodeItems p n with
+      | .error e => .error e
+      | .ok (p1, items) =>
+        match addInputs { q with ox := p1.ox, subst := p1.subst } (missingArgs q items [] []) with
+        | .error e => .error e
+        | .ok q1 =>
+          match addItems q1 items with
+          | .error e => .error e
+          | .ok q2 => translateOpen known (learnShapes q2 known p1 n.outs) q2 rest (items.reverse ++ acc)
+
 def declareItems (p : Parsed) : List Item → List (List String) → List (List String)
   | [], acc => acc
   | it :: rest, acc =>
@@ -1193,7 +1459,10 @@ def declareItems (p : Parsed) : List Item → List (List String) → List (List 
 /-- The ONNX nodes of the slice as the program: inputs first (what the nodes read that none defines, and the output
 itself when no node defines it), then the instructions. -/
 def translateAll (p : Parsed) : Except String Parsed :=
-  match translateNodes p p.ox.nodes.reverse [] with
+  let nodes := p.ox.nodes.reverse
+  let made := nodeOuts nodes (emptyNames nameBuckets (Array.mkEmpty nameBuckets))
+  let known := inputSizes p made nodes []
+  match (if anyNodeOpen p known nodes then translateOpen known p p nodes [] else translateNodes p nodes []) with
   | .error e => .error e
   | .ok (p1, items) =>
     let empty := emptyNames nameBuckets (Array.mkEmpty nameBuckets)

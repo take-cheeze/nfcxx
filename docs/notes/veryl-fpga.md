@@ -114,8 +114,21 @@ printed before in them; the firmware now waits for the port before it times some
 `CPU=1 tests/veryl/litex/run.sh` runs the same firmware in Verilator on this SoC with a model of the SDRAM, in under a minute. Its
 times are within 4% of the board's.
 
-The SDRAM's pins have no timing constraints in LiteX's SoC with these tools. One of five builds here did not pass the BIOS's
-memory test, nor did one of four without the L2, and the same netlist placed with another seed did: `SEED=N` for `run.sh`, which says so when it happens.
+The SDRAM's pins have no timing constraints in LiteX's SoC with these tools, and their flip-flops end up anywhere on the chip, up
+to 63 tiles from the pin. Of 12 placements of one netlist three did not pass the BIOS's memory test, one of them with a single
+wrong word of 524288. `SEED=N` for `run.sh` tries another, and `run.sh` says so when it happens.
+
+`PADS=1` for `run.sh` (`registers_in_pads()` in `scripts/veryl_litex.py`) puts these flip-flops into the pads instead. The same 12
+seeds then all passed, and the estimated MHz are the same (69 to 77 with, 68 to 78 without). Not in the pads:
+
+- the output enable of the data, one flip-flop for 32 pins, which `gowin_pack` does not support there
+- `serial_tx` and `O_sdram_cke`, whose flip-flops have a set input, the first an enable as well. With all of them in the pads the
+  serial port sent little but zeros, so what the SDRAM did then is not known. The cause was not looked into
+
+It is not the default because no release of Apycula can do it. nextpnr 0.11.1 puts the flip-flops there, but `gowin_pack` up to 0.36
+leaves them switched off without a word; [the fix](https://github.com/YosysHQ/apicula/pull/690) is from 2026-12-17. Until the next
+release, `GOWIN_PACK` can be a script that runs `apycula/*.py` of its git with the `*.msgpack.xz` files of the 0.36 package next to
+them; tried with commit 2b32dff.
 
 The board's USB serial bridge can stop answering, for any design, until the board is plugged in again (JTAG goes on). It
 happened with four builds of the SoC with the flattened `matmul` and its copier, in the middle of the BIOS's banner, and
