@@ -18,15 +18,22 @@ def pack(kernels, model, out):
     weights, operands, text = b"", b"", ""
     size, channels = 28, 1
     for i, (k, kernel, stride, pad) in enumerate(LAYERS):
-        w, atoms = model[f"w{i}"], (channels + 7) // 8  # [rows][columns][channels][kernels]
+        w = model[f"w{i}"]  # [rows][columns][channels][kernels]
         rounded = (k + kernels - 1) // kernels * kernels
-        whole = np.zeros((kernel, kernel, atoms * 8, rounded), np.int8)
-        whole[:, :, :channels, :k] = w
+        if i == 0:  # driver.h's image: a kernel's row is an atom, with its last weight at the end
+            assert channels == 1 and kernel <= 8
+            columns, atoms = 1, 1
+            whole = np.zeros((kernel, 1, 8, rounded), np.int8)
+            whole[:, 0, 8 - kernel:, :k] = w[:, :, 0]
+        else:
+            columns, atoms = kernel, (channels + 7) // 8
+            whole = np.zeros((kernel, kernel, atoms * 8, rounded), np.int8)
+            whole[:, :, :channels, :k] = w
         text += (f"    {{{{{size}, {size}, {channels}, {k}, {kernel}, {kernel}, {stride}, {stride}, {pad[0]}, {pad[1]}, {pad[0]}, {pad[1]}, "
-                 f"{model[f'zero{i}']}, 0, {model[f'bias_shift{i}']}, {model[f'shift{i}']}, {'true' if i < len(LAYERS) - 1 else 'false'}}}, "
+                 f"{model[f'zero{i}']}, 0, {model[f'bias_shift{i}']}, {model[f'shift{i}']}, {'true' if i < len(LAYERS) - 1 else 'false'}, {'false' if i else 'true'}}}, "
                  f"{len(weights)}, {len(operands)}}},\n")
         for group in range(0, rounded, 8):
-            part = whole[:, :, :, group:group + 8].reshape(kernel, kernel, atoms, 8, -1)
+            part = whole[:, :, :, group:group + 8].reshape(kernel, columns, atoms, 8, -1)
             weights += part.transpose(2, 0, 1, 4, 3).tobytes()
         operand = np.zeros((rounded, 2), np.int16)
         operand[:k, 0], operand[:k, 1] = model[f"bias{i}"], model[f"multiplier{i}"]

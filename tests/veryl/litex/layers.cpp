@@ -1,5 +1,5 @@
 // Convolutions of tests/veryl/nvdla/layers.h on the SoC of soc.py, from the SDRAM and back. run.sh defines ANSWERS, the file
-// the host computed, LAYERS and the sizes of the module's memories.
+// the host computed, FIRST and LAYERS, the first layer and the one after the last, and the sizes of the module's memories.
 #include <stdint.h>
 #include <stdio.h>
 extern "C" {
@@ -40,8 +40,9 @@ void hellocpp(void) {
     timer0_load_write(~0u);
     timer0_en_write(1);
     const int8_t *expected = answers;
+    for (int i = 0; i < FIRST; i++) expected += layer(i).out_bytes();
     int bad = 0, split = 0;
-    for (int i = 0; i < LAYERS; i++) {
+    for (int i = FIRST; i < LAYERS; i++) {
         const Layer l = layer(i);
         const Plan p = plan(l);
         fill(l, feature, weight, operand);
@@ -70,7 +71,7 @@ void hellocpp(void) {
         }
         expected += l.out_bytes();
     }
-    printf("%s: %d layers, %d wrong, %d were split\n", bad ? "FAIL" : "ok", LAYERS, bad, split);
+    printf("%s: %d layers, %d wrong, %d were split\n", bad ? "FAIL" : "ok", LAYERS - FIRST, bad, split);
     printf("%s\nEND\n", bad ? "TEST FAILED" : "TEST PASSED");
     for (;;) {}
 }
