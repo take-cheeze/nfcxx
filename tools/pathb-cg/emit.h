@@ -262,12 +262,15 @@ struct Emit {
     }
     if (eh) {
       mark("s");
-      if (win) return t(":\n");
-      // (Mach-O: the table's address in full, as clang's, which the linker's compact form of the unwind tables needs)
-      t(apple ? ":\n\t.cfi_personality 0x9b, ___gxx_personality_v0\n\t.cfi_lsda 16, " : ":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
-      mark("L");
-      nl();
+      if (win) t(":\n");
+      else {
+        // (Mach-O: the table's address in full, as clang's, which the linker's compact form of the unwind tables needs)
+        t(apple ? ":\n\t.cfi_personality 0x9b, ___gxx_personality_v0\n\t.cfi_lsda 16, " : ":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
+        mark("L");
+        nl();
+      }
     }
+    if (f.f->locs.size() > 1) line(1);   // (else what comes first has the line of the function before this one)
   }
   // The blocks in the order of the text, and which of them jumps reach.
   std::vector<int32_t> ord;

@@ -395,6 +395,7 @@ struct FrameObj {
   uint32_t size, align;
   int32_t off = 0;               // from the frame's base
   bool incoming = false;         // off is from the incoming arguments
+  bool alloc = false;            // the IL's own, not one that the code generator needs
 };
 
 struct MFn {
@@ -417,6 +418,13 @@ struct MFn {
   bool nofp = false, guard = false;
   bool pop = false;              // MCallInfo::pop, of this function
   size_t locals = 0;             // the objects before the allocator's slots
+  // Whether object a is further away from the guard word than b: the values are, then what no pointer of the program is for (a variadic
+  // function's registers), and then the allocs as QBE has them, by alignment and in their order: the emitter gives the arrays last.
+  bool inner(int32_t a, int32_t b) const {
+    auto key = [this](int32_t k) { return (size_t)k >= locals ? 0 : objs[k].alloc ? 1 + (int)objs[k].align : 1; };
+    int x = key(a), y = key(b);
+    return x != y ? x < y : x && a < b;
+  }
 };
 
 struct Pool {                    // float constants of the module: bits and size, and the high half of 16 bytes

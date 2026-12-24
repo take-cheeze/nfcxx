@@ -341,8 +341,7 @@ struct R64Emit : Emit {
     for (size_t k = 0; k < f.objs.size(); k++)
       if (!f.objs[k].incoming) ord.push_back((int32_t)k);
     std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
-      bool la = (size_t)a < f.locals, lb = (size_t)b < f.locals;
-      if (f.guard && la != lb) return lb;   // (what overflows meets no value, and then the guard)
+      if (f.guard) return f.inner(a, b);   // (what overflows meets no value, and then the guard)
       return f.objs[a].size < f.objs[b].size;
     });
     for (int32_t k : ord) {

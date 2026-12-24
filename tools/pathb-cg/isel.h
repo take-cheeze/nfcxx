@@ -222,6 +222,7 @@ struct Sel {
     o.a = use(a, W);
     out(o);
   }
+  int32_t returned = 0;   // the value that the block returns
   void shift(int32_t to, Ref a, uint8_t cls, uint8_t op, int64_t n) {
     MIns o = make(MShift, cls, to);
     o.alu = op;
@@ -651,6 +652,7 @@ struct Sel {
               break;
             }
             obj[i.to] = newobj((uint32_t)f.num(i.a), i.size);
+            mf.objs[obj[i.to]].alloc = true;
             break;
         }
       }
@@ -761,6 +763,7 @@ struct Sel {
           for (size_t a = 0; a < p.blk.size(); a++)
             if (p.blk[a] == cb && p.arg[a] > 0) need[p.arg[a]] = 1;
       });
+      returned = b.jt == Jret && b.jarg > 0 ? b.jarg : 0;
       bool tail = tailcall(b);
       loc = cur->loc = b.loc;
       cur->tail = tail;

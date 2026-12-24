@@ -200,7 +200,7 @@ stores under a condition, and elements of two sizes (`int` to `double`). Those s
 
 ## Options
 
-- `-G strong|all`: the guard word is below the saved registers. The objects are below it, the largest next to it, and the spilled
+- `-G strong|all`: the guard word is below the saved registers. The objects are below it in the IL's order, the last (an array) next to it, and the spilled
   values at the bottom.
 - `-n`: values move between slots without `%xmm15`; a cycle of them is resolved with pushes and pops.
 - `-A`: the address of a symbol is an immediate.

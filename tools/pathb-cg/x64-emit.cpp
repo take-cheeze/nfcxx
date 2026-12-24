@@ -746,12 +746,9 @@ struct X64Emit : Emit {
       for (int g : cs) saves.emplace_back(g, -(int32_t)(at += f.mc->word));
       if (!fs.empty()) at = (at + 15) & ~15u;
       for (int g : fs) fsaves.emplace_back(g, -(int32_t)(at += 16));
-      if (f.guard) {   // below it the objects, the largest first, and then the values: what overflows meets the guard first
+      if (f.guard) {   // below it the objects, and then the values: what overflows meets the guard first
         guard = -(int32_t)(at += 8);
-        std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
-          bool la = (size_t)a < f.locals, lb = (size_t)b < f.locals;
-          return la != lb ? la : la && f.objs[a].size > f.objs[b].size;
-        });
+        std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return f.inner(b, a); });
       }
       for (int32_t k : ord) {
         FrameObj &x = f.objs[k];

@@ -596,6 +596,12 @@ struct X64Sel : Sel {
         return out(o);
       }
       case Shl: case Shr: case Sar: {
+        if (i.op == Shl && f.isnum(i.b) && f.num(i.b) == 1 && i.to == returned) {   // (into the result's register at once)
+          MIns o = make(MLea, i.cls, i.to);
+          o.mem.on = true;
+          o.mem.base = o.mem.index = use(i.a, i.cls);
+          return out(o);
+        }
         if (f.isnum(i.b)) return shift(i.to, i.a, i.cls, i.op, f.num(i.b));
         MIns o = make(MShift, i.cls, i.to);
         o.alu = i.op;
