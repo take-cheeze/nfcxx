@@ -52,6 +52,7 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           packages: python3 python3-venv python3-distlib ruby rake pkg-config libglib2.0-dev libfl2
+          qbe: "true"   # tests/pathb-cg/cross.sh compares with it
 
       - name: Download the C-SKY toolchain
         run: |

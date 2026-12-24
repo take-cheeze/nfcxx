@@ -1,8 +1,8 @@
 name: Path B Windows
 
 # Path B for Windows x64 (scripts/pathb-cc.rb --target=mingw64, docs/notes/pathb-windows.md): the Path B corpora and the nfcpoly
-# Win32 host, linked by MinGW-w64 and run under Wine. The target lives in three places, nfcxx and the 3rd/edg and 3rd/qbe
-# pins, and a pin bump has dropped its commits before, so a missing piece is a failure here (PATHB_WINDOWS_REQUIRE), not a skip.
+# Win32 host, linked by MinGW-w64 and run under Wine. The target lives in two places, nfcxx and the 3rd/edg
+# pin, and a pin bump has dropped its commits before, so a missing piece is a failure here (PATHB_WINDOWS_REQUIRE), not a skip.
 on:
   push:
     branches: [main]
@@ -52,6 +52,7 @@ jobs:
           - name: corpora, static
             run: PATHB_CG_REQUIRE=1 tests/pathb-cg/cross.sh amd64_win && tests/pathb-windows/run.sh
             as: qbe-as
+            qbe: true   # cross.sh compares with it
           - name: corpora, MinGW's DLLs and assembler
             run: tests/pathb-windows/run.sh --shared
             as: gas
@@ -76,6 +77,7 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           packages: python3 ruby gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix wine64
+          qbe: ${{ matrix.qbe && 'true' || 'false' }}
 
       # Not the cached harness of ci.yml: the mingw64 predefined-macro table is written only where MinGW-w64 is installed.
       - name: Build the Path B harness
