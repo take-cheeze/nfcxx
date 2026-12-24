@@ -201,12 +201,16 @@ struct PropIndex {
 
 struct Object : GcObj {
   Class cls = C_OBJECT;
-  bool extensible = true;
-  bool in_chain = false;  // CHAIN_CACHE looked through it: a change of its keys or its prototype empties the cache
-  bool is_proxy = false;  // a Function made by `new Proxy` (nfcast_js_proxy.cpp)
+  bool extensible : 1;
+  bool in_chain : 1;  // LOOK_CACHE looked through it: a change of its keys or its prototype empties the cache
+  bool is_proxy : 1;  // a Function made by `new Proxy` (nfcast_js_proxy.cpp)
+  // SHAPE: objects of one shape have the same keys at the same positions of `props`. 0: nothing is known (functions, an
+  // object that lost a key or has very many).
+  std::uint32_t shape = 0;
   Object* proto = nullptr;
   std::vector<Prop> props;
   PropIndex* index = nullptr;
+  Object() : extensible(true), in_chain(false), is_proxy(false) {}
 };
 inline Value ov(Object* o) { return mk(T_OBJ, o); }
 inline Object* as_obj(Value v) { return static_cast<Object*>(v.p); }
@@ -336,6 +340,8 @@ struct FuncProto : GcObj {
   bool is_script = false;
   bool is_generator = false, is_async = false;
   bool plain = false;  // PLAIN_CALL
+  AotFn direct = nullptr;  // the lowered code, when the function is `plain` and it can be entered at the start
+  int stack_need = 0;      // what a frame may use of the value stack, with some to spare
   // A call written `eval(...)`: the variables in scope there, for the code a direct eval compiles against them.
   struct EvalSite {
     std::vector<int> names;        // consts
@@ -556,6 +562,7 @@ struct StateImpl {
   Frame* frames = nullptr;
   Frame* fp = nullptr;  // the running frame; frames (the sentinel) when none
   Frame* frames_end = nullptr;
+  Frame* frame_limit = nullptr;  // past the last frame that lowered code may enter (State::max_depth as run() found it)
   std::vector<Handler> handlers;
   int run_depth = 0;
   bool has_exc = false;
@@ -587,20 +594,54 @@ struct StateImpl {
   std::uint32_t objproto_gen = 1, objproto_seen = 0;
   bool objproto_indexed = false;
   bool plain_protos();
-  // CHAIN_CACHE: where a name was found from a prototype object on (HOLDER; null: nowhere), for get_named. What an object
-  // on the way holds may change freely; its keys, its prototype and its being freed raise chain_gen.
-  struct ChainEntry {
-    Object* from = nullptr;
+  // SHAPE. A key added to an object of shape FROM gives shape TO. Forgetting an entry only means that a new number is given
+  // to the same keys. Keys are told by address, in shapes and in LOOK_CACHE alike.
+  struct ShapeStep {
+    std::uint32_t from = 0, to = 0;
+    GcObj* key = nullptr;
+  };
+  static constexpr std::size_t kShapeSteps = 512, kShapeProps = 128;
+  std::unique_ptr<ShapeStep[]> shape_steps{new ShapeStep[kShapeSteps]};
+  std::uint32_t last_shape = 1;  // 1: no keys
+  // Objects allocated one after the other differ in few bits: the product's high half spreads them.
+  static std::uint32_t mix(std::uint32_t shape, const void* a, const void* b) {
+    std::uint32_t h = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(a) >> 3) + shape;
+    h = h * 0x9e3779b1u ^ static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(b) >> 3);
+    return h * 0x85ebca6bu >> 16;
+  }
+  std::uint32_t shape_with(std::uint32_t from, GcObj* key) {
+    ShapeStep& s = shape_steps[mix(from, key, nullptr) & (kShapeSteps - 1)];
+    if (s.from != from || s.key != key) {
+      if (last_shape == 0xffffffffu) return 0;
+      s.from = from;
+      s.key = key;
+      s.to = ++last_shape;
+    }
+    return s.to;
+  }
+  // LOOK_CACHE: where a name is for a receiver of a shape and a prototype: in the receiver (HOLDER null), in an object of its
+  // prototype chain, or nowhere (AT below 0). Shape 0: from the prototype on, the receiver's own keys are looked at first.
+  // What the holder has there is read each time. A change of the keys or the prototype of an object on the way, and a
+  // collection, raise look_gen.
+  struct Look {
+    std::uint32_t shape = 0, gen = 0;
+    Object* proto = nullptr;
     Str* name = nullptr;
     Object* holder = nullptr;
-    std::uint32_t at = 0, gen = 0;
+    std::int32_t at = 0;
   };
-  static constexpr std::size_t kChainCache = 256;
-  std::unique_ptr<ChainEntry[]> chain_cache{new ChainEntry[kChainCache]};
-  std::uint32_t chain_gen = 1;
-  void remember_chain(ChainEntry* e, Object* from, Str* name, Object* holder, std::uint32_t at);
+  static constexpr std::size_t kLooks = 512;
+  std::unique_ptr<Look[]> looks{new Look[kLooks]};
+  std::uint32_t look_gen = 1;
+  // null: not for the cache (a proxy on the way, `length`, a name like a number). O: the receiver, when it has a shape.
+  const Look* look(std::uint32_t shape, Object* o, Object* proto, Str* name) {
+    Look* e = &looks[mix(shape, name, proto) & (kLooks - 1)];
+    if (e->name == name && e->shape == shape && e->proto == proto && e->gen == look_gen) return e;
+    return look_fill(e, shape, o, proto, name);
+  }
+  const Look* look_fill(Look* e, std::uint32_t shape, Object* o, Object* proto, Str* name);
   void chain_changed(Object* o) {
-    if (o->in_chain) chain_gen++;
+    if (o->in_chain) look_gen++;
   }
   void set_proto_of(Object* o, Object* proto) {
     chain_changed(o);
@@ -671,6 +712,8 @@ struct StateImpl {
   bool ta_no_element(Object* o, const Key& k);
   // OP_GET_PROP / OP_SET_PROP on an object when a look at its properties (and, to read, its prototypes') settles it;
   // false: the general path. SITE is the instruction, whose `b` remembers where the receiver had the property.
+  bool not_plain(Object* o, Str* name);
+  bool get_named_prim(Value b, Str* name, Value& out);
   bool get_named(Object* o, Str* name, Ins* site, Value& out);
   bool set_named(Object* o, Str* name, Ins* site, Value v);
   Prop* add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags);

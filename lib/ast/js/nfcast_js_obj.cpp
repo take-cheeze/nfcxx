@@ -163,6 +163,7 @@ Symbol* StateImpl::new_symbol(Str* desc) {
 Object* StateImpl::new_object(Object* proto) {
   Object* o = new Object;
   o->proto = proto;
+  o->shape = 1;
   link(o, G_OBJ);
   return o;
 }
@@ -171,6 +172,7 @@ Array* StateImpl::new_array(std::size_t n) {
   Array* a = new Array;
   a->cls = C_ARRAY;
   a->proto = array_proto;
+  a->shape = 1;
   a->elems.resize(n);
   link(a, G_OBJ);
   return a;
@@ -461,7 +463,7 @@ void StateImpl::collect() {
       freed++;
     }
   }
-  chain_gen++;  // an address in it may be another object's next
+  look_gen++;  // an address in it may be another object's next
   nobjs = live;
   str_bytes = 0;
   gc_threshold = std::max<std::size_t>(20000, live * 2);
@@ -502,6 +504,23 @@ bool StateImpl::ta_no_element(Object* o, const Key& k) {
   return to_str(Value::number(str_to_num(s->s)), back) && back->s == s->s;
 }
 
+// Whether looking for NAME in O's `props` does not answer for O: a proxy, and a function whose name, prototype, caller and
+// arguments are made when first asked for (materialize; nothing else is missing from its list).
+inline bool StateImpl::not_plain(Object* o, Str* name) {
+  return o->is_proxy || (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized &&
+                         (name == a_name || name == a_prototype || name == a_caller || name == a_arguments));
+}
+// NAME in O's `props`, making nothing.
+static Prop* find_plain(Object* o, GcObj* key) {
+  if (o->props.size() > 8) {
+    if (!o->index) build_index(o);
+    return o->index->find(o->props, key);
+  }
+  for (Prop& p : o->props)
+    if (p.key == key) return &p;
+  return nullptr;
+}
+
 // FAST_GET. The two below answer only what needs no more than a look at the properties: everything else (an accessor, a
 // proxy, a string's `length`, a function's property not made yet, a property to add) is left to get_prop / put_prop,
 // which decide the same way.
@@ -517,57 +536,72 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
     out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
     return true;
   }
-  ChainEntry* e = nullptr;
-  for (Object* q = o; q; q = q->proto) {
-    if (q != o && !e) {
-      std::uintptr_t h = (reinterpret_cast<std::uintptr_t>(q) >> 4) * 31 ^ reinterpret_cast<std::uintptr_t>(name) >> 4;
-      e = &chain_cache[(h ^ h >> 8) & (kChainCache - 1)];
-      if (e->from == q && e->name == name && e->gen == chain_gen) {
-        if (!e->holder) break;
-        Prop& p = e->holder->props[e->at];
-        if (p.flags & P_ACCESSOR) return false;
-        out = p.v;
-        return true;
-      }
+  if (o->shape) {
+    if (const Look* e = look(o->shape, o, o->proto, name)) {
+      out = Value();
+      if (e->at < 0) return true;
+      Prop& p = (e->holder ? e->holder : o)->props[static_cast<std::size_t>(e->at)];
+      if (!e->holder) site->b = e->at + 1;
+      if (p.flags & P_ACCESSOR) return false;
+      out = p.v;
+      return true;
     }
-    if (q->is_proxy || (q->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
-    // A function's name, prototype, caller and arguments are made when first asked for (materialize): nothing else is
-    // missing from its list, so any other name leaves it as it is.
-    if (q->cls == C_FUNCTION && !static_cast<Function*>(q)->materialized &&
-        (name == a_name || name == a_prototype || name == a_caller || name == a_arguments))
-      return false;
-    Prop* found = nullptr;
-    if (q->props.size() > 8) {
-      found = find_own(q, name);
-    } else {
-      for (Prop& p : q->props)
-        if (p.key == name) {
-          found = &p;
-          break;
-        }
-    }
-    if (!found) continue;
-    if (e) remember_chain(e, o->proto, name, q, static_cast<std::uint32_t>(found - q->props.data()));
-    if (found->flags & P_ACCESSOR) return false;
-    if (q == o) site->b = static_cast<std::int32_t>(found - o->props.data()) + 1;
-    out = found->v;
-    return true;
   }
-  if (e && !(e->from == o->proto && e->name == name && e->gen == chain_gen)) remember_chain(e, o->proto, name, nullptr, 0);
+  for (Object* q = o; q; q = q->proto) {
+    if (not_plain(q, name) || (q->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
+    if (Prop* found = q->props.empty() ? nullptr : find_plain(q, name)) {
+      if (found->flags & P_ACCESSOR) return false;
+      if (q == o) site->b = static_cast<std::int32_t>(found - o->props.data()) + 1;
+      out = found->v;
+      return true;
+    }
+    if (q != o) continue;
+    if (const Look* e = look(0, nullptr, o->proto, name)) {
+      out = Value();
+      if (e->at < 0) return true;
+      Prop& p = e->holder->props[static_cast<std::size_t>(e->at)];
+      if (p.flags & P_ACCESSOR) return false;
+      out = p.v;
+      return true;
+    }
+  }
   out = Value();
   return true;
 }
 
-void StateImpl::remember_chain(ChainEntry* e, Object* from, Str* name, Object* holder, std::uint32_t at) {
-  for (Object* q = from; q; q = q->proto) {
-    q->in_chain = true;
-    if (q == holder) break;
+// A method of a primitive (a string's, mostly): it has no properties of its own but a string's length and characters.
+bool StateImpl::get_named_prim(Value b, Str* name, Value& out) {
+  if (b.is_nullish()) return false;
+  const Look* e = look(0, nullptr, proto_of(b), name);
+  if (!e || e->at < 0) return false;
+  Prop& p = e->holder->props[static_cast<std::size_t>(e->at)];
+  if (p.flags & P_ACCESSOR) return false;
+  out = p.v;
+  return true;
+}
+
+const StateImpl::Look* StateImpl::look_fill(Look* e, std::uint32_t shape, Object* o, Object* proto, Str* name) {
+  if (name == a_length || starts_like_number(name)) return nullptr;
+  Object* holder = nullptr;
+  Prop* found = shape ? find_plain(o, name) : nullptr;
+  std::int32_t at = found ? static_cast<std::int32_t>(found - o->props.data()) : -1;
+  if (!found) {
+    for (Object* q = proto; q && !found; q = q->proto) {
+      if (not_plain(q, name)) return nullptr;
+      if ((found = find_plain(q, name))) holder = q, at = static_cast<std::int32_t>(found - q->props.data());
+    }
+    for (Object* q = proto; q; q = q->proto) {
+      q->in_chain = true;
+      if (q == holder) break;
+    }
   }
-  e->from = from;
+  e->shape = shape;
+  e->gen = look_gen;
+  e->proto = proto;
   e->name = name;
   e->holder = holder;
   e->at = at;
-  e->gen = chain_gen;
+  return e;
 }
 
 bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
@@ -577,8 +611,19 @@ bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
     p = &o->props[at];
   } else {
     if (name == a_length || (o->cls == C_TYPEDARRAY && starts_like_number(name))) return false;
-    p = find_own(o, name);
-    if (!p) return false;
+    if (o->shape && o->cls == C_OBJECT) {
+      const Look* e = look(o->shape, o, o->proto, name);
+      if (!e) return false;
+      if (e->at < 0 || e->holder) {  // a new property, unless the object takes none or an inherited one decides
+        if (!o->extensible || o == object_proto || (e->holder && (e->holder->props[static_cast<std::size_t>(e->at)].flags & (P_ACCESSOR | P_WRITABLE)) != P_WRITABLE)) return false;
+        add_prop(o, name, v, P_ALL);
+        return true;
+      }
+      p = &o->props[static_cast<std::size_t>(e->at)];
+    } else {
+      p = find_own(o, name);
+      if (!p) return false;
+    }
     site->b = static_cast<std::int32_t>(p - o->props.data()) + 1;
   }
   if ((p->flags & (P_ACCESSOR | P_WRITABLE)) != P_WRITABLE || o->is_proxy) return false;
@@ -601,6 +646,7 @@ bool StateImpl::plain_protos() {
 Prop* StateImpl::add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags) {
   if (o == object_proto) objproto_gen++;
   chain_changed(o);
+  if (o->shape) o->shape = o->props.size() < kShapeProps ? shape_with(o->shape, key) : 0;
   o->props.push_back(Prop{key, flags, v});
   if (o->index) {
     if (o->props.size() * 2 > o->index->slots.size()) o->index->build(o->props);
@@ -613,6 +659,7 @@ void StateImpl::remove_prop(Object* o, GcObj* key) {
   for (std::size_t i = 0; i < o->props.size(); i++)
     if (o->props[i].key == key) {
       chain_changed(o);
+      o->shape = 0;
       o->props.erase(o->props.begin() + i);
       delete o->index;
       o->index = nullptr;

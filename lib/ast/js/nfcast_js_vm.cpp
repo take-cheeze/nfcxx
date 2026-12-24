@@ -782,6 +782,8 @@ bool StateImpl::run() {
   Frame* f;
   const Ins* pc;
   Value* base;
+  frame_limit = S.max_depth < frames_end - frames ? frames + std::max(S.max_depth, 0) + 1 : frames_end;
+  if (frame_limit > frames_end) frame_limit = frames_end;
   FuncProto* code;
   Value rv;
   Ins left;  // OP_AOT: the instruction its entry was written over

@@ -169,6 +169,33 @@ function churn(n) {  // prototypes that die and whose memory the next ones take,
   return r;
 }
 log(churn(40000));
+// Objects of one shape: the same instruction meets objects whose keys, prototypes and attributes went different ways.
+function px(o) { return o.p; }
+function pset(o, v) { o.p = v; return o; }
+function pcall(o) { return o.q(); }
+function P3(a) { this.a = a; this.p = a + 1; }
+P3.prototype.q = function () { return "q" + this.p; };
+const same = [new P3(1), new P3(2), { a: 1, p: 5, q() { return "own"; } }, Object.assign(Object.create({ q: () => "other" }), { a: 1, p: 6 }), { p: 1, a: 2, q: () => "swapped" }];
+log(same.map(px), same.map(pcall));
+delete same[0].a; same[1].z = 1; same[0].a = 9;
+log(same.map(px), same.map(pcall), Object.keys(same[0]), Object.keys(pset({ a: 1 }, 2)));
+Object.defineProperty(same[1], "p", { get() { return "got"; }, set(v) { this.z = v; }, configurable: true });
+log(px(same[1]), pset(same[1], 7).z, px(new P3(3)));
+Object.defineProperty(same[1], "p", { value: 4, writable: false }); pset(same[1], 8); log(px(same[1]));
+const tries = [{}, Object.freeze({}), Object.preventExtensions({ a: 1 }), Object.create({ p: 1 }), Object.create(Object.freeze({ p: 1 })), Object.create({ set p(v) { this.got = v; } }), Object.create({ get p() { return 3; } }), Object.create(new Proxy({}, { set(t, k, v, r) { return Reflect.defineProperty(r, k, { value: v + 100, configurable: true }); } })), Object.create(null), [], () => 1, new Map(), Object.create([]), Object.create(function f() {})];
+for (let round = 0; round < 3; round++) log(tries.map(o => [px(pset(o, round)), Object.keys(o).length, o.got]));
+function strictSet(o) { "use strict"; o.p = 1; return "set"; }
+for (const o of tries.slice(1, 7)) try { log(strictSet(o)); } catch (e) { log(e.name); }
+P3.prototype.fresh = 1; function fresh(o) { o.fresh = 2; return o.fresh + "" + Object.keys(o); }
+log(fresh(new P3(1)), fresh(new P3(1))); Object.defineProperty(P3.prototype, "fresh", { value: 1, writable: false }); log(fresh(new P3(1)));
+Object.defineProperty(P3.prototype, "fresh", { set(v) { this.hidden = v; }, configurable: true }); log(fresh(new P3(1))); delete P3.prototype.fresh; log(fresh(new P3(1)));
+function grow(n) { const o = {}; for (let i = 0; i < n; i++) o["k" + i] = i; o.p = "end"; return o; }
+for (const n of [3, 9, 126, 127, 128, 129, 300]) { const o = grow(n); log(px(o), px(pset(o, n)), Object.keys(o).length, o.k2, o.nope); }
+function sub3(s) { return [s.length, s.charAt(1), s.nope, s.toUpperCase()]; }
+log(sub3("abc")); String.prototype.nope = "yes"; log(sub3("abc")); delete String.prototype.nope; log(sub3("xyz")); String.prototype.charAt = function () { return typeof this; }; log(sub3("abc")); Number.prototype.q = function () { return this + 1; }; log(pcall(4)); try { pcall(true); } catch (e) { log(e.name); }
+function alen(a) { return [a.length, a.p]; } log(alen([1, 2]), alen({ length: 7 }), alen("four"), alen(Object.create([1, 2, 3])), alen(new Int8Array(5)));
+function keyed(n) { let r = 0; for (let i = 0; i < n; i++) { const o = { ["x" + i]: i, p: i }; r += o.p + (o["x" + i] === i ? 0 : 1e9); } return r; }
+log(keyed(30000));
 // Two regular expression literals in one function: each keeps its own program.
 function patterns(s) { let n = 0; for (let i = 0; i < 3; i++) { if (/^a+$/.test(s)) n += 1; if (/b/i.test(s)) n += 10; } return n; }
 log(patterns("aa"), patterns("B"), patterns("ab"), patterns("c"));

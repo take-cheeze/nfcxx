@@ -721,7 +721,7 @@ struct Lower {
       case OP_GET_METHOD: {
         std::string b = box(top());
         out("{ Value t, o = " + b + ";");
-        out("if (!AOT_LIKELY(aot_get_fast(o, " + name_of(i) + ", " + site(k) + ", t))) { " + slow("aot_get_prop(I, o, " + name_of(i) + ", " + site(k) + ")") + " t = I.aot_ret; }");
+        out("{ " + slow("aot_get_method(I, o, " + name_of(i) + ", " + site(k) + ")") + " t = I.aot_ret; }");
         pop();
         push(val(), "t");
         push(val(), "o");
@@ -865,11 +865,11 @@ struct Lower {
 
       case OP_CALL: case OP_NEW: {
         out(spill(s, k + 1) + fmt("I.sp = B + %d; f->pc = C + %d;", static_cast<int>(s.size()), k + 1));
-        out(fmt("if (int r = aot_call(I, %d, %s, K, %d); r != A_RETURN) return r;", static_cast<int>(i.a), i.op == OP_NEW ? "true" : "false", static_cast<int>(i.b)));
+        out(fmt("if (int r = %s(I, %d, K, %d); r != A_RETURN) return r;", i.op == OP_NEW ? "aot_new" : "aot_call", static_cast<int>(i.a), static_cast<int>(i.b)));
         for (int j = 0; j < static_cast<int>(s.size()); j++)
           if (kept(j, s, k + 1)) s[j].dirty = false;
         pop(i.a + 2);
-        push(val(), "I.sp[-1]");
+        push(val(), "I.aot_ret");
         out("I.sp = TOP;");
         break;
       }

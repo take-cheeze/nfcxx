@@ -48,15 +48,17 @@ extern std::uint32_t aot_stress;  // not 0: the state of a generator that has th
 enum AotSlow : int { S_OK, S_BAIL, S_THROW };
 
 int aot_get_prop(StateImpl& I, Value b, Str* name, Ins* site);
+int aot_get_method(StateImpl& I, Value b, Str* name, Ins* site);  // the same, for a property that is likely inherited
 int aot_set_prop(StateImpl& I, Value b, Str* name, Ins* site, Value v, bool strict);
 int aot_get_elem(StateImpl& I, Value b, Value k);
 int aot_set_elem(StateImpl& I, Value b, Value k, Value v, bool strict);
 int aot_get_global(StateImpl& I, Str* name, Ins* site);
 int aot_binary(StateImpl& I, int op, Value a, Value b);  // OP_ADD and the relational operators
 int aot_equals(StateImpl& I, Value a, Value b, bool& r);
-// Calls: the operands are on the stack, and so is all that the caller still needs. A_RETURN: done, the result is on the
-// stack in their place. Any other answer is the caller's to return: another frame may be on top.
-int aot_call(StateImpl& I, int n, bool is_new, const Value* consts, int what);
+// Calls: the operands are on the stack, and so is all that the caller still needs. A_RETURN: done, the result is in
+// aot_ret and the caller sets the stack. Any other answer is the caller's to return: another frame may be on top.
+int aot_call(StateImpl& I, int n, const Value* consts, int what);
+int aot_new(StateImpl& I, int n, const Value* consts, int what);
 Value aot_new_object(StateImpl& I, int n);  // with room for N properties
 Value aot_array(StateImpl& I, const Value* from, int n);
 double aot_mod(double x, double y);
@@ -133,7 +135,7 @@ AOT_INLINE void aot_init_prop(StateImpl& I, Object* o, Str* name, Value v) {
         p.flags = P_ALL;
         return;
       }
-    o->props.push_back(Prop{name, P_ALL, v});
+    I.add_prop(o, name, v, P_ALL);
   } else {
     I.set_data(o, name, v, P_ALL);
   }
