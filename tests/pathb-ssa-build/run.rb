@@ -115,6 +115,37 @@ Dir.mktmpdir("pathb-ssa-build-ld") do |dir|
   end
 end
 
+# 6. The Rust route's extensions of the driver (ruby -r): the function cache, filled by the first run and read by the second,
+# and the parallel e-graph. The IL is the plain driver's. (tests/mrustc/run-cache.sh checks them with a real mrustc, which CI
+# does not have.)
+Dir.mktmpdir("pathb-ssa-build-hooks") do |dir|
+  ir = File.join(dir, "sample.ir")
+  File.write(ir, <<~IR)
+    (ir-module "sample" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+    (function "helper" (ret int) (params (param %a "a" int)) (static) (return (wadd int %a (const int 1))))
+    (function "main" (ret int) (params) (let %0 int (call int &"helper" (const int 2))) (return %0))
+  IR
+  log = File.join(dir, "log")
+  hooks = %w[pathb-function-cache.rb pathb-ssa-parallel.rb].map { |f| "-r#{File.join(ROOT, "scripts", f)}" }
+  build = lambda do |out, *opts, **env|
+    env = env.to_h { |k, v| [k.to_s, v] }
+    _, err, st = Open3.capture3(env, RbConfig.ruby, *opts, DRIVER, "--il-only", "--il=#{File.join(dir, out)}", ir)
+    st.success? ? File.read(File.join(dir, out)) : "status #{st.exitstatus}: #{err}"
+  end
+  plain = build.call("plain.il")
+  runs = { "cache, first run" => [hooks[0]], "cache, second run" => [hooks[0]], "cache and parallel" => hooks, "parallel" => [hooks[1]] }
+  runs.each do |what, opts|
+    got = build.call("got.il", *opts, NFCXX_CACHE: File.join(dir, "cache"), NFCXX_CACHE_LOG: log)
+    failures << "hooks (#{what}): #{got[0, 300]}" unless got == plain
+  end
+  hits = File.exist?(log) ? File.readlines(log).grep(/\Amrustc-ssa/).map { |l| l[/hits=(\d+)/, 1].to_i } : []
+  if hits.size == 3 && hits[0].zero? && hits[1] > 0 && hits[2] == hits[1]
+    puts "ok   the function cache and the parallel e-graph give the same IL"
+  else
+    failures << "hooks: cache hits #{hits.inspect}"
+  end
+end
+
 failures.each { |m| puts "FAIL #{m}" }
 puts failures.empty? ? "ok   pathb-ssa-build tests" : "FAIL pathb-ssa-build tests: #{failures.size} failure(s)"
 exit(failures.empty? ? 0 : 1)

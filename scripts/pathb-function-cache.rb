@@ -637,10 +637,10 @@ module PathbIncrementalBuild
     end
   end
 
-  def convert(forms, live, file)
+  def convert(forms, live, *rest)
     return super unless @function_cache
 
-    super(@function_cache.prepare(forms, live), live, file)
+    super(@function_cache.prepare(forms, live), live, *rest)
   end
 
   def optimize_ssa_function(form)
