@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The PHP front end (tools/phpfe, docs/notes/php-pathb.md) against the reference interpreter, php 8.3 (`php` on PATH, or
 # PHP=...). Every program is lowered to Path B IR, emitted to QBE IL by scripts/pathb-qbe-emit.rb, assembled by
-# build/qbe/qbe and linked with tools/phpfe/runtime (scripts/php-build.sh does these steps), then run:
+# tools/pathb-cg and linked with tools/phpfe/runtime (scripts/php-build.sh does these steps), then run:
 #   run/*.php      stdout and the exit status must equal php's.
 #   progs/*/       the same for a program of several files (main.php, with every *.php of the directory compiled in).
 #   composer/app   a Composer project whose packages are composer/packages/* (path repositories, no network): installed by

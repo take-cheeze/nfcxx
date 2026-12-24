@@ -47,6 +47,7 @@ macros() { # ARCH: random programs of macros and conditionals; what they are mad
   rm -r "$work/macros"
 }
 n=${QBE_AS_FUZZ:-1000}; seed=${QBE_AS_SEED:-1}
+codegen=$(ruby scripts/pathb-cg.rb)
 fuzz() { # ARCH: random sources in $work/fuzz-ARCH
   seq 0 $((jobs - 1)) | xargs -P "$jobs" -I{} sh -c "scripts/qbe-as-fuzz.rb --arch=$1 '$work/fuzz-$1/{}' $(((n + jobs - 1) / jobs)) \$(($seed * 1000 + {}))"
 }
@@ -70,9 +71,12 @@ driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the 
   for i in "$repo"/*; do [ -e "$t/$(basename "$i")" ] || ln -s "$i" "$t/"; done
   export PATHB_CPFE=${PATHB_CPFE:-$repo/build/pathb/cmake/bin/cpfe}
   printf '#!/bin/sh\necho "$0" >> "%s/cxx.log"\nexit 1\n' "$t" > "$t/no-c++/c++"; chmod +x "$t/no-c++/c++"
-  # no C++ compiler: QBE and cc do it, each tool is tried once, and asking for one is an error
-  for i in 1 2; do PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err" && [ ! -s "$t/err" ] || ok=0; done
-  [ -e "$t/build/qbe-as/qbe-as.failed" ] && [ ! -e "$t/build/qbe-as/qbe-as" ] || ok=0
+  # no C++ compiler: QBE and cc do it (without a QBE it is an error that says so), each tool is tried once, and asking for one is an error
+  for i in 1 2; do
+    if PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err"; then [ -x build/qbe/qbe ] && [ ! -s "$t/err" ] || ok=0
+    else [ ! -x build/qbe/qbe ] && grep -q "needs a C++17 compiler" "$t/err" || ok=0; fi
+  done
+  [ ! -e "$t/build/qbe-as/qbe-as" ] && if [ -x build/qbe/qbe ]; then [ -e "$t/build/qbe-as/qbe-as.failed" ]; else [ -e "$t/build/pathb-cg/pathb-cg.failed" ]; fi || ok=0
   [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/qbe-as/*.cpp tools/pathb-cg/*.cpp | wc -l)" ] || ok=0
   NFCXX_PATHB_AS=qbe-as "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0
   [ "$(uname -m)" != x86_64 ] || { NFCXX_PATHB_CODEGEN=own "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0; }
@@ -193,8 +197,7 @@ L
     command -v "${cross}gcc" > /dev/null && command -v qemu-aarch64 > /dev/null || { echo "qbe-as: no arm64 program is run (no ${cross}gcc or qemu-aarch64)"; return; }
     run="qemu-aarch64 -L /usr/aarch64-linux-gnu"
   fi
-  [ -x build/qbe/qbe ] || return
-  build/qbe/qbe -t arm64 "$work/p.ssa" > "$work/a64.s" && "$bin" --arch=arm64 -o "$work/a64.o" "$work/a64.s" &&
+  "$codegen" -t arm64 "$work/p.ssa" > "$work/a64.s" && "$bin" --arch=arm64 -o "$work/a64.o" "$work/a64.s" &&
     "${cross}gcc" "$work/a64.o" -o "$work/a64" && [ "$($run "$work/a64")" = "650 81.25" ] && echo "ok arm64 program" || { echo "FAIL arm64 program"; fail=1; }
   # the driver: C++ with exceptions
   [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] || return
@@ -249,7 +252,7 @@ macos_tests() { # ARCH: Mach-O, against clang's assembler
     qbe_tests $t
     check "QBE's tests for macos $a" --arch=macos-$a "$work/qbe-$t"/*.s
   fi
-  if [ -x build/qbe/qbe ] && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
+  if { [ $t != amd64_apple ] || [ -x build/qbe/qbe ]; } && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then   # (x86-64 macOS is only QBE's)
     for f in $cases; do
       PATHB_QBE_TARGET=$t NFCXX_PATHB_AS=qbe-as scripts/pathb-cc.rb --keep="$work/pathb/$f" -c "tests/pathb-qbe/cases/$f.cpp" -o "$work/$f.o" 2> "$work/pathb.err" &&
         [ "$(od -An -tx4 -N4 "$work/$f.o")" = " feedfacf" ] || { echo "FAIL macos $a driver: $f"; head -n 3 "$work/pathb.err"; fail=1; }
@@ -312,7 +315,7 @@ code16_tests() { # i386: 16-bit code after .code16gcc
 \tmovl %cr1, %eax
 \tin %dx
 L
-  if [ -x build/qbe/qbe ] && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
+  if [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
     for f in tests/pathb-i386/cases/*.c; do
       NFCXX_PATHB_AS=qbe-as scripts/pathb-cc.rb --i386 --regparm=3 --m16 --keep="$work/pathb" -c "$f" -o "$work/$(basename "$f").o" 2> "$work/err" || { echo "FAIL 16-bit driver: $f"; head -n 3 "$work/err"; fail=1; }
     done
@@ -422,17 +425,18 @@ x:\tlui a0, %tprel_hi(x)
 f:\t.cfi_startproc\n\t.cfi_offset f32, 8\n\t.cfi_endproc
 \t.file 1 "a.c"\n\t.loc 1 1\n\tnop
 L
-  [ -x build/qbe/qbe ] || return
-  qbe_tests rv64
-  rm -f "$work/qbe-rv64/tls.ssa.s" # refused: %tprel_hi(i)+3 has GNU as add i's own offset twice
-  check "QBE's tests for riscv64" --arch=riscv64 "$work"/qbe-rv64/*.s
+  if [ -x build/qbe/qbe ]; then
+    qbe_tests rv64
+    rm -f "$work/qbe-rv64/tls.ssa.s" # refused: %tprel_hi(i)+3 has GNU as add i's own offset twice
+    check "QBE's tests for riscv64" --arch=riscv64 "$work"/qbe-rv64/*.s
+  fi
   local run= c=
   if [ "$host" != riscv64 ]; then
     c=riscv64-linux-gnu-
     command -v ${c}gcc > /dev/null && command -v qemu-riscv64 > /dev/null || { echo "qbe-as: no riscv64 program is run (no ${c}gcc or qemu-riscv64)"; return; }
     run="qemu-riscv64 -L /usr/riscv64-linux-gnu"
   fi
-  build/qbe/qbe -t rv64 "$work/p.ssa" > "$work/rv.s" && "$bin" --arch=riscv64 -o "$work/rv.o" "$work/rv.s" &&
+  "$codegen" -t rv64 "$work/p.ssa" > "$work/rv.s" && "$bin" --arch=riscv64 -o "$work/rv.o" "$work/rv.s" &&
     ${c}gcc "$work/rv.o" -o "$work/rv" && [ "$($run "$work/rv")" = "650 81.25" ] && echo "ok riscv64 program" || { echo "FAIL riscv64 program"; fail=1; }
   # the driver: qbe-as by default, whose object is that of cc -c
   [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] || return
@@ -539,10 +543,10 @@ if [ -x build/qbe/qbe ]; then
   qbe_tests amd64_sysv
   check "QBE's tests" "$work"/qbe-amd64_sysv/*.s
 else
-  echo "qbe-as: no build/qbe/qbe: QBE's tests and Path B skipped"
+  echo "qbe-as: no build/qbe/qbe: QBE's tests skipped"
 fi
 
-if [ -x build/qbe/qbe ] && [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
+if [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
   ls tests/cases/*.cpp | awk 'NR % 8 == 0' | xargs -P "$jobs" -I{} sh -c \
     'b=$(basename {}); scripts/pathb-cc.rb --keep="$0/$b" $(expr "$b" : "qbe_e" > /dev/null && echo --pic) {} -o "$0/$b.o" > /dev/null 2>&1' "$work/pathb"
   check "Path B's output" "$work"/pathb/*/*.s
