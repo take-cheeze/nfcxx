@@ -2224,23 +2224,70 @@ void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell) {
   *cell = *dst;
 }
 
+/* The literals of a large program by their bytes, one for each text (frozen_lit_add's scan is quadratic): made of the table of
+ * literals at the FROZEN_TEXT_MIN-th */
+#define FROZEN_TEXT_MIN 2048
+static FrozenLit *frozen_texts;
+static size_t frozen_texts_cap, frozen_texts_n;
+static FrozenLit *frozen_text_slot(FrozenLit *table, size_t cap, const char *p, long n) {
+  size_t h = 5381, k;
+  long i;
+  for (i = 0; i < n; i++) h = h * 33 + (unsigned char)p[i];
+  for (k = h & (cap - 1); table[k].p != NULL; k = (k + 1) & (cap - 1))
+    if (table[k].n == n && memcmp(table[k].p, p, (size_t)n) == 0) break;
+  return &table[k];
+}
+/* the entry of the text, or the empty one where it goes */
+static FrozenLit *frozen_text(const char *p, long n) {
+  if (2 * (frozen_texts_n + 1) > frozen_texts_cap) {
+    const FrozenLit *from = frozen_texts != NULL ? frozen_texts : frozen_lits;
+    const size_t have = frozen_texts != NULL ? frozen_texts_cap : frozen_lits_cap, cap = 2 * have;
+    FrozenLit *table = calloc(cap, sizeof *table);
+    size_t i;
+    if (table == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    frozen_texts_n = 0;
+    for (i = 0; i < have; i++) {
+      FrozenLit *e = from[i].p != NULL ? frozen_text_slot(table, cap, from[i].p, from[i].n) : NULL;
+      if (e == NULL || e->p != NULL) continue;
+      *e = from[i];
+      frozen_texts_n++;
+    }
+    free(frozen_texts);
+    frozen_texts = table;
+    frozen_texts_cap = cap;
+  }
+  return frozen_text_slot(frozen_texts, frozen_texts_cap, p, n);
+}
+
 /* the first use of the literal at p: its String (another address's with the same bytes, or a new one) in the table */
 static void frozen_lit_add(MV *dst, const char *p, long n) {
   size_t k, mask;
   MV v;
+  FrozenLit *text = NULL;
   /* A literal of the same bytes at another address shares that String, as CRuby's frozen literals of equal content are one
    * object: the same site's data at two addresses (a function of nfcast-rb's compiled object and its interpreted copy, each
    * with its own data items) is then still one object. A miss happens once per address, so the scan is rare. */
   v = nil_value();
-  for (k = 0; k < frozen_lits_cap; k++) {
-    if (frozen_lits[k].p != NULL && frozen_lits[k].n == n && memcmp(frozen_lits[k].p, p, (size_t)n) == 0) {
-      v = frozen_lits[k].v;
-      break;
+  if (frozen_lits_n >= FROZEN_TEXT_MIN) {
+    text = frozen_text(p, n);
+    if (text->p != NULL) v = text->v;
+  } else {
+    for (k = 0; k < frozen_lits_cap; k++) {
+      if (frozen_lits[k].p != NULL && frozen_lits[k].n == n && memcmp(frozen_lits[k].p, p, (size_t)n) == 0) {
+        v = frozen_lits[k].v;
+        break;
+      }
     }
   }
   if (tag_of(&v) == MRBBC_NIL) {
     v = new_str_value(p, n);
     HDR(ptr_of(&v))->frozen = 1;
+    if (text != NULL) {
+      text->p = p;
+      text->n = n;
+      text->v = v;
+      frozen_texts_n++;
+    }
   }
   if (2 * (frozen_lits_n + 1) > frozen_lits_cap) {
     size_t cap = frozen_lits_cap ? frozen_lits_cap * 2 : 256, i;
@@ -4718,6 +4765,20 @@ static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
   return NULL;
 }
 
+/* Kernel.warn, Kernel.puts and Kernel.print: module functions, which are Kernel's own singleton methods, so a method that the
+ * program gives to Kernel or Object under the name (or prepends to them) is not theirs */
+static int kernel_output(const MV *recv, const char *name) {
+  if (name == NULL || tag_of(recv) != MRBBC_CLS || !cls_of(recv)->is_module || strcmp(cls_of(recv)->name, "Kernel") != 0) return 0;
+  return strcmp(name, "warn") == 0 || strcmp(name, "puts") == 0 || strcmp(name, "print") == 0;
+}
+static void kernel_output_run(MV *dst, MV *argv, long argc, long kw, const char *name) {
+  if (name[0] == 'w' && kw) mrbbc_warn_kw(argv, argc);
+  else if (name[0] == 'w') mrbbc_warn(argv, argc);
+  else if (name[1] == 'u') mrbbc_puts(argv, argc);
+  else mrbbc_kernel_print(argv, argc);
+  if (!mrbbc_unwinding()) rc_fput(dst, nil_value());
+}
+
 static int find_send_from(const MV *caller, const MV *recv, const char *name, long argc, long kw) {
   MDef buf;
   const MDef *d = NULL;
@@ -4726,6 +4787,7 @@ static int find_send_from(const MV *caller, const MV *recv, const char *name, lo
     if (d == NULL) d = find_chain_of(recv, obj_of(recv)->cls, name, &buf);
   } else if (tag_of(recv) == MRBBC_CLS) {
     d = find_sdef_chain(cls_of(recv), name, &buf);
+    if (d == NULL && kernel_output(recv, name)) return -1;
     if (d == NULL) d = find_chain_of(recv, class_value_start(recv), name, &buf);
   } else if (name == NULL || !builtin_name(name) || strcmp(name, "to_enum") == 0 || strcmp(name, "enum_for") == 0) {
     /* Enumerator factories are inherited from Kernel by primitive receivers. */
@@ -5056,6 +5118,11 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
   }
   {
     if ((d = find_core_super_of(self, name, &buf)) != NULL) return check_arity(d, argc, kw);
+  }
+  /* Kernel#warn, puts and print: `super(*msgs)` of a module of the program that gives its own (prism's polyfill of warn) */
+  if (strcmp(name, "warn") == 0 || (kw == 0 && (strcmp(name, "puts") == 0 || strcmp(name, "print") == 0))) {
+    super_builtin_name = name;
+    return -1;
   }
   {
     /* the methods of Object, Kernel and Comparable that mruby has builtin: not lowered, so not a NoMethodError */
@@ -5926,6 +5993,7 @@ static void hash_shift(MV *dst, const MV *recv);
 static void sym_call2(MV *dst, const char *name, const MV *recv, const MV *arg);
 static void core_flatten(MV *dst, const MV *recv, const MV *level, int bang);
 static void core_sum(MV *dst, const MV *recv, const MV *blk, const MV *start);
+static void core_upto(MV *dst, const MV *recv, const MV *to, int up);
 static void flt_step_values(MV *dst, const MV *recv, const MV *args, long nargs);
 static void aset_range(const MV *recv, const MV *idx, const MV *v, long len);
 static void str_aset(const MV *recv, const MV *idx, const MV *v);
@@ -6904,25 +6972,35 @@ static MClass *find_renamed(const char *a, size_t an) {
   return find_joined(c->name, strlen(c->name), cut + 2, an - first - 2);
 }
 
-/* SCOPE_BODY: the class each class body opened, kept as hidden instance variables of Object (roots, and in a world image) */
-static void scope_body_key(char *buf, size_t size, long id) { snprintf(buf, size, "scope %ld", id); }
-void mrbbc_scope_body(const MV *cls, int id) {
-  char key[32];
-  MV object;
-  scope_body_key(key, sizeof key, id);
+/* SCOPE_BODY: the class each class body opened, by the body's number in an Array, a hidden instance variable of Object (a root, and in
+ * a world image) */
+static MAry *scope_body_list(int make) {
+  static const char key[] = "scope bodies";
+  MV r[2];
+  MrbbcGCFrame frame;
+  MV object, list;
   mrbbc_object_class(&object);
-  mrbbc_setiv(&object, persist_name(key), cls);
+  mrbbc_getiv(&list, &object, key);
+  if (tag_of(&list) != MRBBC_NIL) return ary_of(&list);
+  if (!make) return NULL;
+  mrbbc_gc_enter(&frame, r, 2);
+  rc_fput(&r[0], new_ary_value(0));
+  mrbbc_setiv(&object, key, &r[0]);
+  list = r[0];
+  mrbbc_gc_leave(&frame);
+  return ary_of(&list);
+}
+void mrbbc_scope_body(const MV *cls, int id) {
+  MAry *a = scope_body_list(1);
+  const MV list = ptr_value(MRBBC_ARY, a), at = int_value(id);
+  mrbbc_setidx(&list, &at, cls);
   meth_epoch++; /* (a body that runs again may open another class) */
 }
 /* the class of the body whose number is at p; *end is past the number */
 static MClass *scope_body_class(const char *p, char **end) {
   const long id = strtol(p, end, 10);
-  char key[32];
-  MV object, v;
-  scope_body_key(key, sizeof key, id);
-  mrbbc_object_class(&object);
-  mrbbc_getiv(&v, &object, persist_name(key));
-  return tag_of(&v) == MRBBC_CLS ? cls_of(&v) : NULL;
+  const MAry *a = scope_body_list(0);
+  return a != NULL && id < a->len && tag_of(&a->items[id]) == MRBBC_CLS ? cls_of(&a->items[id]) : NULL;
 }
 /* the class of the scope's innermost body, NULL for a scope that names no bodies */
 static MClass *scope_innermost(const char *scope) {
@@ -22846,7 +22924,15 @@ static int weakref_forward(MV *ret, MV *argv, MV *blk, long argc, long kw, const
   MV target;
   int id;
   if (tag_of(&argv[0]) != MRBBC_OBJ || obj_of(&argv[0])->cls != builtin_cls(BC_WEAKREF)) return 0;
-  if (strcmp(name, "__getobj__") == 0 || strcmp(name, "weakref_alive?") == 0) return 0;
+  /* (its own two, in a program that has a method of the name on another class) */
+  if (argc == 0 && !kw && strcmp(name, "__getobj__") == 0) {
+    mrbbc_weakref_getobj(ret, &argv[0]);
+    return 1;
+  }
+  if (argc == 0 && !kw && strcmp(name, "weakref_alive?") == 0) {
+    mrbbc_weakref_alive_p(ret, &argv[0]);
+    return 1;
+  }
   mrbbc_weakref_getobj(&target, &argv[0]);
   if (mrbbc_unwinding()) return 1;
   rc_fput(&argv[0], target);
@@ -22869,6 +22955,14 @@ void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char 
   if (kw == 1 && tag_of(&argv[argc + 1]) == MRBBC_HASH && hash_of(&argv[argc + 1])->len == 0) kw = 0;
   if (tag_of(&argv[0]) == MRBBC_CLS && strcmp(name, "[]") == 0 && hash_class_aref(ret, &argv[0], argv + 1, argc + (kw == 1))) return;
   if (d == NULL && weakref_forward(ret, argv, blk, argc, kw, name)) return;
+  if (d == NULL && kernel_output(&argv[0], name) && (!kw || name[0] == 'w')) {
+    kernel_output_run(ret, argv, argc, kw, name);
+    return;
+  }
+  if (d == NULL && argc == 1 && !kw && strcmp(name, "stat") == 0 && sys_is(&argv[0], "GC")) {
+    mrbbc_gc_stat(ret, &argv[0], &argv[1]);
+    return;
+  }
   if (d == NULL && host_class_call(ret, argv, argc, kw, name)) return;
   if (d == NULL && module_op_call(ret, argv, argc, kw, name)) return;
   /* (a program that makes a class's `new` private looks every new up, and this is the public one with arguments and a block) */
@@ -24329,6 +24423,32 @@ static int send2_dyn(MV *dst, MV *argv, const char *key) {
   return 1;
 }
 
+/* send, __send__ and public_send through an alias (`alias send_action send`): the method the first argument names, with the
+ * others and the block */
+static void alias_send_call(const char *old, MV *ret, MV *argv, MV *blk, long argc) {
+  char buf[256];
+  MV roots[3], *vec;
+  MrbbcGCFrame frame;
+  const char *key;
+  long k;
+  int id;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], new_ary_value(argc));
+  mrbbc_ary_push(&roots[0], &argv[0]);
+  for (k = 2; k <= argc; k++) mrbbc_ary_push(&roots[0], &argv[k]);
+  rc_fput(&roots[1], argv[1]);
+  key = name_cstr(&roots[1], buf, sizeof buf);
+  vec = ary_of(&roots[0])->items;
+  id = mrbbc_find_dyn(vec, &roots[1], argc - 1, 0, old[0] == 'p');
+  if (!mrbbc_unwinding()) {
+    if (id < 0 && argc == 3 && strcmp(key, "respond_to?") == 0) mrbbc_respond_to(&roots[2], &vec[0], &vec[1], &vec[2], 2);
+    else if (id < 0) mrbbc_send_core_named(&roots[2], vec, blk, argc - 1, 0, key, old[0] == 'p');
+    else if (mrbbc_user_call_kw != NULL) mrbbc_user_call_kw(id, &roots[2], vec, blk, argc - 1, 0);
+    else mrbbc_user_call(id, &roots[2], vec, blk, argc - 1);
+  }
+  rc_fput(ret, roots[2]);
+  mrbbc_gc_leave(&frame);
+}
 static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long argc) {
   MV name, recv, arg, out;
   MrbbcGCFrame gc;
@@ -24342,6 +24462,10 @@ static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long
   }
   if (strcmp(old, "allocate") == 0 && argc == 0) {
     mrbbc_alloc(ret, &argv[0]);
+    return;
+  }
+  if (argc >= 1 && (strcmp(old, "send") == 0 || strcmp(old, "__send__") == 0 || strcmp(old, "public_send") == 0)) {
+    alias_send_call(old, ret, argv, blk, argc);
     return;
   }
   if (noted_block >= 0 && argc == 0 && strcmp(old, "block_given?") == 0) {
@@ -25756,8 +25880,13 @@ void mrbbc_minmax_n(MV *dst, const MV *recv, const MV *count, int max) {
     mrbbc_send0(dst, recv, max ? MRBBC_M_MAX : MRBBC_M_MIN);
     return;
   }
+  if (tag_of(count) == MRBBC_STR) mrbbc_raise("TypeError", "no implicit conversion of String into Integer");
   n = int_arg(count);
-  if (n < 0) mrbbc_raise("ArgumentError", "negative size");
+  if (n < 0) {
+    char msg[64];
+    snprintf(msg, sizeof msg, "negative size (%lld)", (long long)n);
+    mrbbc_raise("ArgumentError", msg);
+  }
   mrbbc_gc_enter(&frame, r, 4);
   rc_fput(&r[3], tag_of(recv) == MRBBC_ARY ? *recv : enum_elements(recv, max ? "max" : "min"));
   mrbbc_send0(&r[0], &r[3], MRBBC_M_SORT);
@@ -25809,6 +25938,10 @@ void mrbbc_sum_init(MV *dst, const MV *recv, const MV *init, const MV *blk) {
 void mrbbc_blockless(MV *ret, MV *argv, long argc, const char *name) {
   MV r[4];
   MrbbcGCFrame frame;
+  if (argc == 1 && tag_of(&argv[0]) == MRBBC_STR && strcmp(name, "upto") == 0) {
+    core_upto(ret, &argv[0], &argv[1], 1);
+    return;
+  }
   if (tag_of(&argv[0]) == MRBBC_SYM || !(enumbi_known(&argv[0], name, argc))) mrbbc_no_method(&argv[0], name);
   mrbbc_gc_enter(&frame, r, 4);
   rc_fput(&r[0], argv[0]);
@@ -26089,11 +26222,6 @@ static long method_name_arity(const Clo *c) {
     if (strstr(zeros, pat) != NULL) return 0;
   }
   return -100;
-}
-static long method_builtin_arity(const Clo *c) {
-  long n = method_name_arity(c);
-  if (n == -100) mrbbc_raise("NotImplementedError", "the arity of this builtin's Method is not lowered yet");
-  return n;
 }
 
 /* The Kernel functions a Method calls, by name (dst NULL: whether key is one) */
@@ -26618,7 +26746,8 @@ void mrbbc_method_query(MV *dst, const MV *recv, int which) {
   }
   switch (which) {
     case MRBBC_MQ_ARITY:
-      if (c->mid < 0) rc_fput(dst, int_value(method_builtin_arity(c)));
+      if (c->mid < 0 && method_name_arity(c) != -100) rc_fput(dst, int_value(method_name_arity(c)));
+      else if (c->mid < 0) mrbbc_proc_query(dst, recv, 0, NULL, NULL); /* (CRuby's own list) */
       else if (c->mkd) mrbbc_raise("NotImplementedError", "Method#arity of a method with keyword parameters is not lowered yet");
       else rc_fput(dst, int_value(c->mmin == c->mmax ? c->mmin : -(c->mmin + 1)));
       break;
@@ -26742,8 +26871,11 @@ void mrbbc_proc_query(MV *dst, const MV *recv, int which, const char *bshapes, c
     lambda = 1;
     if (c->mid < 0) {
       /* a builtin of method_builtins: its arity (-1: a rest) */
-      long a = method_builtin_arity(c);
-      if (a < 0) rest = 1;
+      long a = method_name_arity(c);
+      if (a == -100) {
+        line = core_shape(class_of_value(&c->self), c->mname);
+        if (line == NULL) mrbbc_raise("NotImplementedError", "the arity of this builtin's Method is not lowered yet");
+      } else if (a < 0) rest = 1;
       else req = a;
     } else if (c->mhas_proc && tag_of(&c->mproc) == MRBBC_BLK) {
       line = shape_line(bshapes, clo_of(&c->mproc)->id);
@@ -29490,6 +29622,10 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   }
   if (strcmp(name, "freeze") == 0) {
     mrbbc_send0(dst, &argv[0], MRBBC_M_FREEZE);
+    return;
+  }
+  if (strcmp(name, "warn") == 0 || strcmp(name, "puts") == 0 || strcmp(name, "print") == 0) {
+    kernel_output_run(dst, argv, argc, kw, name);
     return;
   }
   if (BY_NAME(name, RESPOND_TO, "respond_to?")) {
@@ -42748,7 +42884,6 @@ static void core_sum(MV *dst, const MV *recv, const MV *blk, const MV *start) {
   mrbbc_gc_enter(&frame, r, 6);
   rc_fput(&r[1], *start);
   rc_fput(&r[2], *blk);
-  s.off = tag_of(recv) == MRBBC_ARY && tag_of(start) == MRBBC_FLT;
   rc_fput(&r[0], enum_elements(recv, "sum"));
   for (i = 0; i < ary_of(&r[0])->len; i++) {
     rc_fput(&r[4], ary_of(&r[0])->items[i]);
@@ -45673,12 +45808,41 @@ static void sys_send0(MV *dst, const MV *recv, int m) {
     rc_fput(&roots[2], int_value(gc_count));
     mrbbc_hash_set(&roots[0], &roots[1], &roots[2]);
     rc_fput(&roots[1], sym_value(intern("total_allocated_objects")));
-    rc_fput(&roots[2], int_value(gc_count));
+    {
+      size_t made = 0, k;
+      for (k = 0; k < GC_KIND_LIMIT; k++) made += kind_allocs[k];
+      rc_fput(&roots[2], int_value((int64_t)made));
+    }
     mrbbc_hash_set(&roots[0], &roots[1], &roots[2]);
     tmp = roots[0];
     mrbbc_gc_leave(&frame);
     rc_fput(dst, tmp);
   }
+}
+
+/* GC.stat(key): the entry of GC.stat's Hash; of File, its stat */
+void mrbbc_gc_stat(MV *dst, const MV *recv, const MV *key) {
+  MV r[4];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, r, 4);
+  rc_fput(&r[0], *recv);
+  rc_fput(&r[1], *key);
+  if (!sys_is(recv, "GC")) {
+    if (tag_of(recv) != MRBBC_CLS) no_method("stat", recv);
+    mrbbc_host_const_send(&r[3], r, 1, "stat");
+  } else if (tag_of(key) != MRBBC_SYM) {
+    mrbbc_raise("TypeError", "non-hash or symbol given");
+  } else {
+    sys_send0(&r[2], &r[0], MRBBC_M_STAT);
+    mrbbc_getidx(&r[3], &r[2], &r[1]);
+    if (tag_of(&r[3]) == MRBBC_NIL) {
+      char msg[200];
+      snprintf(msg, sizeof msg, "unknown key: %.150s", sym_of(&r[1]));
+      mrbbc_raise("ArgumentError", msg);
+    }
+  }
+  rc_fput(dst, r[3]);
+  mrbbc_gc_leave(&frame);
 }
 
 static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id) {

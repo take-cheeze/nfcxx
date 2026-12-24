@@ -153,6 +153,7 @@ const SendRow kSendRows[] = {
     {"each_with_object", 1, 1, 1, "mrbbc_iter2", "rrb1c", 9, 'b'},
     {"find detect", 1, 1, 1, "mrbbc_iter2", "rrb1c", 1, 'b'},
     {"reverse_each", 1, 0, 0, "mrbbc_reverse_each", "rrb", 0, 'b'},
+    {"stat", 0, 1, 1, "mrbbc_gc_stat", "rr1", 0, 'u'},
     {"key?", 0, 1, 1, "mrbbc_hash_has_key", "rr1", 0, ' '},
     // to_h of an Array of [key, value] pairs, or of a Hash
     {"to_h", 0, 0, 0, "mrbbc_ary_to_h", "rr", 0, ' '},
@@ -1138,9 +1139,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool with_index_enum = k == 0 && n <= 1 && name == "with_index" && wi_kind < 0;
   const bool with_object = k == 0 && n == 1 && name == "with_object";
   // WeakRef#__getobj__ and WeakRef#weakref_alive? (mrbbc_weakref_getobj, mrbbc_weakref_alive_p): the runtime raises NoMethodError
-  // for another receiver. A program that defines the name itself keeps its own method (sh.defined).
-  const bool weakref_getobj = !has_blk && k == 0 && n == 0 && name == "__getobj__" && sh.defined.count(name) == 0;
-  const bool weakref_alive = !has_blk && k == 0 && n == 0 && name == "weakref_alive?" && sh.defined.count(name) == 0;
+  // for another receiver. A program that defines the name itself keeps its own method (sh.defined) and these are what the call
+  // falls back to; beside a method_missing that is mrbbc_send_core, which has the two as well.
+  const bool weakref_name = !has_blk && k == 0 && n == 0 && (sh.defined.count(name) == 0 || !method_missing_forwards(sh, n));
+  const bool weakref_getobj = weakref_name && name == "__getobj__";
+  const bool weakref_alive = weakref_name && name == "weakref_alive?";
   // Dir.foreach(path) { |entry| } on the constant Dir (mrbbc_dir_foreach)
   const bool dir_foreach = has_blk && n == 1 && k == 0 && name == "foreach" && !native && mode == SendMode::kDirect &&
                            sh.host_const_recv == "Dir";

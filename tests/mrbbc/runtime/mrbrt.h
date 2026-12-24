@@ -1101,6 +1101,7 @@ long mrbbc_ary_len(const MV *ary);
 
 /* dst = recv[idx] (GETIDX). dst may alias recv. */
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx);
+void mrbbc_gc_stat(MV *dst, const MV *recv, const MV *key); /* GC.stat(key) */
 /* mrbbc_getidx(a, a, a + 1): GETIDX's R[a] = R[a][R[a+1]] */
 void mrbbc_getidx_at(MV *a);
 void mrbbc_ary_own(MV *v);

@@ -1942,10 +1942,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         c.line("(let " + id + " int (call int &\"mrbbc_find_super\" " + c.reg(0) + " (const int " +
                num(number_of(sh.method_ids, *home, "method")) + ") " + sym_cstr(sh, name) + " " + ca.argc + " " + ca.kw +
                " " + (kind == Kind::Block ? std::string("%4") : std::string("$\"frame\"")) + "))");
-        emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw);
+        const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw);
         // the superclass's method may be a native one (a C extension's, or an alias of a builtin) or, for a module, another
-        // module's: the runtime's dispatch runs it
-        if (g_module_mode || sh.native_names.count(name) != 0) emit_native_call(c, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw, k);
+        // module's: the runtime's dispatch runs it (the shared dispatcher's call has run it already)
+        if ((g_module_mode || sh.native_names.count(name) != 0) && !shared_handled) emit_native_call(c, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw, k);
         const std::string neg = c.fresh();
         c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
         // -1: the builtin initialize (nil), or a builtin of a Data or Struct the lookup chose (mrbbc_super_builtin runs it)
@@ -2467,15 +2467,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // they dispatch to its puts/print (a program method: the unwind check follows).
         if ((name == "puts" || name == "print" || name == "warn") && (k == 0 || (name == "warn" && k != 15)) && n <= 15 &&
             in.op != mrb::OP_SSENDB) {
-          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          // (Kernel.warn: the module's own function, a singleton method the program gives Kernel or the builtin, not self's)
+          const std::string recv = in.kernel ? c.reg(x[0]) : c.reg(0);
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), recv, x[0], n, k);
           const bool dispatch = sh.defined.count(name) != 0;
           if (dispatch) {
             const std::string id = c.fresh();
             if (g_no_ic) {
-              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(0) + " " +
+              c.line("(let " + id + " int (call int &\"" + sym_ns_fn(in.kernel ? "mrbbc_find_send" : "mrbbc_find_any") + "\" " + recv + " " +
                      sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
             } else {
-              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + c.reg(0) + " " +
+              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + (in.kernel ? "\" (const int 1) " : "\" (const int 2) ") + recv + " " +
                      sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
             }
             emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, nil_block(c, "outnil" + std::to_string(in.pc)), ca.argc, ca.kw);

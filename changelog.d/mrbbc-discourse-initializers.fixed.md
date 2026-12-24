@@ -44,3 +44,4 @@
 - mrbbc: `alias_method :require, :require` (bootsnap) of a builtin defines nothing; every `require` was a NoMethodError in a program that has one
 - In a program that names `remove_const`, the body of a `class << obj` no longer takes the constant scope of the class body around it. `itself(arg)` reaches the program's own method. `RUBY_REVISION`.
 - `scripts/pathb-c-split.rb` runs only as many functions at a time as the free memory holds, and `--resume` goes on from the objects of a stopped run.
+- mrbbc: `super` to an alias of a core method no longer runs its target twice, an alias of `send` takes any arguments and a block, `GC.stat(key)`, a `WeakRef`'s own methods beside a program's `__getobj__`, `super` to `Kernel#warn`, `puts` and `print`, and `Kernel.warn` as the module's own function; constant lookups in class bodies and new frozen literals no longer scan lists (the Discourse boot takes 75 s instead of more than 120 s).

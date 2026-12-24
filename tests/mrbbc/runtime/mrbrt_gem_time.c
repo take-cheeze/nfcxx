@@ -175,9 +175,9 @@ static TV tv_of_double(double x) {
 
 /* a Rational of units of SCALE nanoseconds as an instant */
 static int tv_of_ratio(const MV *v, int64_t scale, TV *out) {
-  int64_t sec;
-  int32_t nsec;
-  double rest;
+  int64_t sec = 0;
+  int32_t nsec = 0;
+  double rest = 0;
   const int k = time_of_ratio(v, scale, &sec, &nsec, &rest);
   if (k == 0) return 0;
   if (k < 0) tv_range_fail();
