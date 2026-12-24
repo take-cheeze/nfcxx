@@ -76,6 +76,9 @@ struct Node {
   std::vector<std::u16string> strs;  // N_TEMPLATE: the text between the substitutions (k)
 };
 
+// The "name" of an import or export that is a module's namespace: not well-formed, as an exported name (which may be "*") must be.
+constexpr const char16_t* kNamespace = u"\xD800";
+
 // A module's imports and exports (nfcast_js_module.cpp links them).
 struct ModuleImport {
   std::u16string local, name;  // name "*": the module's namespace

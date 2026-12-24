@@ -522,12 +522,17 @@ module PathbEgraph
       @trail = []   # what to undo at the end of a scope: a kind and three values each (pop_scope)
       @scope_node_mark = 0
       @merged_old = false
+      @dirty = false         # whether this scope merged classes since its last rebuild
+      @outer_dirty = false   # whether an enclosing one did (a rebuild of this scope's nodes alone leaves that)
+      @rc_new = nil          # the registers set_rc added since block_inner's facts, or nil
     end
 
     def push_scope
-      mark = [@n, @trail.size, @scope_node_mark, @merged_old]
+      mark = [@n, @trail.size, @scope_node_mark, @merged_old, @dirty, @outer_dirty]
       @scope_node_mark = @n
       @merged_old = false
+      @outer_dirty = true if @dirty
+      @dirty = false
       mark
     end
 
@@ -583,6 +588,8 @@ module PathbEgraph
       @n = mark[0]
       @scope_node_mark = mark[2]
       @merged_old = mark[3]
+      @dirty = mark[4]
+      @outer_dirty = mark[5]
     end
 
     def set_rc(r, c)
@@ -590,6 +597,7 @@ module PathbEgraph
       return if old == c
 
       undo(UNDO_RC, r, old, nil)
+      @rc_new[r] = true if @rc_new && old.nil?
       @rc[r] = c
     end
 
@@ -612,6 +620,7 @@ module PathbEgraph
       preds, idom = PathbEgraph.idoms(@fn, rpo)
       children = Hash.new { |h, k| h[k] = [] }
       rpo.drop(1).each { |b| children[idom[b]] << b }
+      @cfg = [rpo, preds, idom, children]
       reset_egraph
       @mem_out = {}
       @block_facts = { 0 => [] }
@@ -623,8 +632,20 @@ module PathbEgraph
       @edge_local_subst = {}
       @pred_state = {}
       @need_snapshot = {}
-      preds.each_value do |plist|
-        plist.each { |p| @need_snapshot[p] = true } if plist.size > 1
+      @seeded = {}   # block => whether the e-graph holds its facts (@block_facts, @block_ivs and @block_nonnull) at its end
+      # Only a join whose predecessors all come before it can use their states (visit_dom).
+      order = {}
+      stack = [0]
+      until stack.empty?
+        b = stack.pop
+        order[b] = order.size
+        children[b].reverse_each { |c| stack << c }
+      end
+      preds.each do |b, plist|
+        next if plist.size < 2 || plist.size > 8 || !order.key?(b)
+        next unless plist.all? { |p| order.key?(p) && order[p] < order[b] }
+
+        plist.each { |p| @need_snapshot[p] = true }
       end
       visit_dom(0, preds, idom, children, out)
       unless @edge_local_subst.empty?
@@ -707,7 +728,10 @@ module PathbEgraph
       @block_nonnull[b] = nn
       join_preds_list = preds[b].size > 1 && preds[b].size <= 8 && @rc.size <= 256 &&
                         preds[b].all? { |p| @pred_state.key?(p) } ? preds[b] : nil
-      out[b] = block(@fn.blocks[b], inherited, facts, ivs, nn, b, join_preds_list)
+      # The scope of the block whose facts these begin with encloses this one: what it did with them still holds.
+      from = b == 0 ? nil : (preds[b].size == 1 ? preds[b][0] : idom[b])
+      from = nil unless @seeded[from]
+      out[b] = block(@fn.blocks[b], inherited, facts, ivs, nn, b, join_preds_list, from)
       @mem_out[b] = @mem
       record_edge_facts(b, out[b][:term])
       snapshot_pred(b) if @need_snapshot[b] && @rc.size <= 256
@@ -715,44 +739,36 @@ module PathbEgraph
       pop_scope(mark)
     end
 
-    # What the blocks after a join need of predecessor B: for each register known at its end, its class and what the class
-    # knows, in columns (PRED_*), in the order of @rc.
-    PRED_ROW = 0
-    PRED_REG = 1
-    PRED_CLASS = 2
-    PRED_TYPE = 3
-    PRED_VALUE = 4
-    PRED_LO = 5
-    PRED_HI = 6
-    PRED_ZERO = 7
-    PRED_ONE = 8
-    PRED_NONNULL = 9
+    # What the blocks after a join need of predecessor B: the class of each register known at its end, and the classes' columns
+    # up to there (copies of whole arrays, much cheaper than a row for each register).
+    PRED_RC = 0
+    PRED_PARENT = 1
+    PRED_TYPE = 2
+    PRED_VALUE = 3
+    PRED_LO = 4
+    PRED_HI = 5
+    PRED_ZERO = 6
+    PRED_ONE = 7
+    PRED_NONNULL = 8
 
     def snapshot_pred(b)
-      row = {}
-      regs = []
-      classes = []
-      types = []
-      values = []
-      los = []
-      his = []
-      zeros = []
-      ones = []
-      nns = []
-      @rc.each do |r, c|
-        c = find(c)
-        row[r] = regs.size
-        regs << r
-        classes << c
-        types << @nty[c]
-        values << @cval[c]
-        los << @ivlo[c]
-        his << @ivhi[c]
-        zeros << @kbz[c]
-        ones << @kbo[c]
-        nns << @nonnull[c]
+      n = @n
+      @pred_state[b] = [@rc.dup, @parent[0, n], @nty[0, n], @cval[0, n], @ivlo[0, n], @ivhi[0, n], @kbz[0, n], @kbo[0, n],
+                        @nonnull[0, n]]
+    end
+
+    # The class of register R in the state S of a predecessor, or nil.
+    def pred_class(s, r)
+      c = s[PRED_RC][r]
+      return nil unless c
+
+      up = s[PRED_PARENT]
+      p = up[c]
+      while p != c
+        c = p
+        p = up[c]
       end
-      @pred_state[b] = [row, regs, classes, types, values, los, his, zeros, ones, nns]
+      c
     end
 
     def join_preds(plist)
@@ -761,18 +777,19 @@ module PathbEgraph
       np = states.size
       merged = false
       values = first[PRED_VALUE]
-      i = -1
-      first[PRED_REG].each do |r|
-        i += 1
+      first[PRED_RC].each_key do |r|
+        next unless @rc.key?(r)
+
+        i = pred_class(first, r)
         v = values[i]
-        next if v.nil? || !@rc.key?(r)
+        next if v.nil?
 
         t = first[PRED_TYPE][i]
         same = true
         p = 1
         while p < np
           s = states[p]
-          j = s[PRED_ROW][r]
+          j = pred_class(s, r)
           unless j && s[PRED_TYPE][j] == t && s[PRED_VALUE][j] == v
             same = false
             break
@@ -787,14 +804,14 @@ module PathbEgraph
 
         merged = true if merge(c1, c2)
       end
-      # the registers known here and in every predecessor, each with its row in each of them
+      # the registers known here and in every predecessor, each with its class in each of them
       regs = []
       rows = []
       groups = {}   # the classes in the predecessors => the registers that have them
       @rc.each_key do |r|
         sig = []
         states.each do |s|
-          j = s[PRED_ROW][r]
+          j = pred_class(s, r)
           break unless j
 
           sig << j
@@ -804,9 +821,7 @@ module PathbEgraph
         regs << r
         p = 0
         while p < np
-          j = sig[p]
-          rows << j
-          sig[p] = states[p][PRED_CLASS][j]
+          rows << sig[p]
           p += 1
         end
         key = np == 2 && sig[0] < 1_048_576 && sig[1] < 1_048_576 ? sig[0] * 1_048_576 + sig[1] : sig
@@ -874,20 +889,16 @@ module PathbEgraph
         end
         k += 1
       end
-      nns = first[PRED_NONNULL]
-      i = -1
-      first[PRED_REG].each do |r|
-        i += 1
-        next unless nns[i] && @rc.key?(r)
-
-        p = 1
+      k = 0
+      while k < n
+        p = 0
         while p < np
-          j = states[p][PRED_ROW][r]
-          break unless j && states[p][PRED_NONNULL][j]
+          break unless states[p][PRED_NONNULL][rows[k * np + p]]
 
           p += 1
         end
-        mark_nonnull(@rc[r]) if p == np
+        mark_nonnull(@rc[regs[k]]) if p == np
+        k += 1
       end
       rebuild if merged
     end
@@ -896,21 +907,22 @@ module PathbEgraph
 
     class Contradiction < StandardError; end
 
-    def block(blk, inherited = nil, facts = [], ivs = {}, nn = [], blk_id = nil, join_plist = nil)
+    def block(blk, inherited = nil, facts = [], ivs = {}, nn = [], blk_id = nil, join_plist = nil, from = nil)
       mark = push_scope
       begin
         @in_contextual_scope = !facts.empty? || !ivs.empty? || !nn.empty? || !join_plist.nil?
-        res = block_inner(blk, inherited, facts, ivs, nn, blk_id, join_plist)
+        res = block_inner(blk, inherited, facts, ivs, nn, blk_id, join_plist, from)
         @in_contextual_scope = false
+        @seeded[blk_id] = true
         res
       rescue Contradiction
         @in_contextual_scope = false
         pop_scope(mark)
-        block_inner(blk, inherited, [], {}, [], blk_id, nil)
+        block_inner(blk, inherited, [], {}, [], blk_id, nil, nil)
       end
     end
 
-    def block_inner(blk, inherited, facts, ivs, nn, blk_id, join_plist)
+    def block_inner(blk, inherited, facts, ivs, nn, blk_id, join_plist, from)
       @out = []
       @cap = nil
       @mem = {}        # slot key => the value the slot holds here (MEM_TYPE and the rest, see "Memory")
@@ -919,16 +931,18 @@ module PathbEgraph
       @stats[:stores_removed] += dead.size
       blk[:phis].each { |ph| set_rc(ph.name, leaf(ph.name)) }
       join_preds(join_plist) if join_plist
-      seed_facts(facts) unless facts.empty?
-      seed_ivs(ivs) unless ivs.empty?
-      seed_nonnull(nn) unless nn.empty?
-      pre_leaves = facts.empty? ? nil : @rc.dup   # (only its keys are read)
+      # FROM: the block whose facts these begin with, when the e-graph has those already
+      seed_facts(facts, from ? @block_facts[from].size : 0) unless facts.empty?
+      seed_ivs(ivs, from ? @block_ivs[from] : nil) unless ivs.empty?
+      seed_nonnull(nn, from ? @block_nonnull[from].size : 0) unless nn.empty?
+      @rc_new = facts.empty? ? nil : {}
       blk[:instrs].each do |i|
         memory_step(i)
         classify(i) if head(i) == "let"
       end
       saturate
-      local_subst = build_local_subst(facts, pre_leaves)
+      local_subst = build_local_subst(facts)
+      @rc_new = nil
       @gen += 1
       local_nonnull = {}
       local_bounds = {}
@@ -1027,17 +1041,21 @@ module PathbEgraph
       @changed = true
     end
 
-    def seed_nonnull(nn)
-      nn.each do |r|
+    def seed_nonnull(nn, i)
+      while i < nn.size
+        r = nn[i]
+        i += 1
         next unless reg?(r) && @types.key?(r)
 
         mark_nonnull(operand_class(r))
       end
     end
 
-    def seed_facts(facts)
+    def seed_facts(facts, i)
       merged = false
-      facts.each do |lhs, rhs|
+      while i < facts.size
+        lhs, rhs = facts[i]
+        i += 1
         next unless reg?(lhs) && @types.key?(lhs)
 
         c1 = find(operand_class(lhs))
@@ -1055,8 +1073,8 @@ module PathbEgraph
       rebuild if merged
     end
 
-    # PRE_LEAVES: the registers known before the block.
-    def build_local_subst(facts, pre_leaves)
+    # (A register can stand for another only when it was known before the block's instructions: @rc_new has the others.)
+    def build_local_subst(facts)
       return {} if facts.empty?
 
       lsub = {}
@@ -1067,7 +1085,7 @@ module PathbEgraph
           c = find(@rc[r])
           if !@cval[c].nil?
             lsub[r] = const_op(TYPE_FORM[@nty[c]], @cval[c])
-          elsif @bound[c] && @bound[c] != r && pre_leaves.key?(@bound[c])
+          elsif @bound[c] && @bound[c] != r && @rc.key?(@bound[c]) && !@rc_new.key?(@bound[c])
             lsub[r] = @bound[c]
           end
         end
@@ -1238,8 +1256,10 @@ module PathbEgraph
       @edge_ivs[[b, f_arm]] = merge_iv_maps(@edge_ivs[[b, f_arm]], f_ivs) unless f_ivs.empty?
     end
 
-    def seed_ivs(ivs)
+    # DONE: the intervals the e-graph has already, or nil
+    def seed_ivs(ivs, done)
       ivs.each do |r, pair|
+        next if done && done[r].equal?(pair)
         next unless reg?(r) && @types.key?(r)
 
         c = find(operand_class(r))
@@ -1637,14 +1657,18 @@ module PathbEgraph
       end
       @stats[:merges] += 1
       @changed = true
+      @dirty = true
       @merged_old = true if b < @scope_node_mark
       true
     end
 
     # Congruence closure: nodes with equal operators and canonical operands are merged, until nothing changes.
     # (A checked node with a site is like no other.)
+    # Without a merge since the last time there is nothing to do: hashcons makes no node that is equal to another.
     def rebuild
       if !@merged_old || @n > 512
+        return unless @dirty
+
         loop do
           progressed = false
           nid = @scope_node_mark
@@ -1664,8 +1688,10 @@ module PathbEgraph
           end
           break unless progressed
         end
+        @dirty = false
         return
       end
+      return unless @dirty || @outer_dirty
 
       loop do
         memo = {}
@@ -1688,6 +1714,8 @@ module PathbEgraph
         @memo = memo
         break unless progressed
       end
+      @dirty = false
+      @outer_dirty = false
     end
 
     # A number for a node's operator, type and literals (SHAPE, see build_node; under 2**50 an exact integer in any Ruby)
@@ -2631,6 +2659,19 @@ module PathbEgraph
       end
     end
 
+    # The reachable blocks in reverse postorder, their predecessors, dominators and children in the dominator tree. Only
+    # fold_control changes an edge.
+    def cfg_of(out)
+      return @cfg if @cfg
+
+      efn = EFn.new(@fn.name, @fn.ret, @fn.params, @fn.header, out)
+      rpo = PathbEgraph.reverse_postorder(efn)
+      preds, idom = PathbEgraph.idoms(efn, rpo)
+      children = Hash.new { |h, k| h[k] = [] }
+      rpo.drop(1).each { |b| children[idom[b]] << b }
+      @cfg = [rpo, preds, idom, children]
+    end
+
     # ---- common subexpressions across blocks (dominator tree) --------------------------------------------------
 
     # A pure `let` whose right-hand side (after the substitution so far) and type equal those of a `let` of a block
@@ -2641,11 +2682,7 @@ module PathbEgraph
     # checked operations (division, shifts, bounds) and everything else are never merged. A phi is never a
     # replacement, and no operation is moved. The substitution itself is applied by run.
     def cse_dominator(out)
-      efn = EFn.new(@fn.name, @fn.ret, @fn.params, @fn.header, out)
-      rpo = PathbEgraph.reverse_postorder(efn)
-      _preds, idom = PathbEgraph.idoms(efn, rpo)
-      children = Hash.new { |h, k| h[k] = [] }
-      rpo.drop(1).each { |b| children[idom[b]] << b }
+      children = cfg_of(out)[3]
       table = {}      # [type, right-hand side] => register defined by a dominating let
       pushed = {}     # block => keys it added to the table
       stack = [[0, true]]
@@ -2686,9 +2723,7 @@ module PathbEgraph
     # once rather than once per iteration. Moved lets can make the next ones invariant, so the loop repeats until nothing
     # moves. A loop with no preheader is left as it is.
     def hoist_invariants(out)
-      efn = EFn.new(@fn.name, @fn.ret, @fn.params, @fn.header, out)
-      rpo = PathbEgraph.reverse_postorder(efn)
-      preds, idom = PathbEgraph.idoms(efn, rpo)
+      rpo, preds, idom = cfg_of(out)
       place = {}
       rpo.each_with_index { |b, i| place[b] = i }
       dominates = lambda do |a, b|
@@ -2791,39 +2826,62 @@ module PathbEgraph
       end
     end
 
-    def count_regs(x, uses)
-      case x
-      when Array
-        x.each do |y|
-          if y.is_a?(String)
-            uses[y] += 1 if y.start_with?("%")
-          elsif y.is_a?(Array)
-            count_regs(y, uses)
-          end
+    # The registers that form X reads, from its operand FROM on.
+    def each_reg_from(x, from, out)
+      n = x.size
+      while from < n
+        y = x[from]
+        from += 1
+        if y.is_a?(String)
+          out << y if y.getbyte(0) == 37   # %
+        elsif y.is_a?(Array)
+          each_reg_from(y, 0, out)
         end
-      when String then uses[x] += 1 if reg?(x)
       end
     end
 
-    # Removes pure lets with no use, repeatedly (the same rule as pathb-ssa.rb's cleanup).
+    # Removes pure lets with no use, and those only the removed ones used (the same rule as pathb-ssa.rb's cleanup).
     def dce(out)
-      loop do
-        uses = Hash.new(0)
-        out.each_value do |blk|
-          blk[:phis].each { |ph| ph.inc.each_value { |v| count_regs(v, uses) } }
-          blk[:instrs].each { |i| count_regs(head(i) == "let" ? i[2..] : i[1..], uses) }
-          count_regs(blk[:term][1..], uses)
-        end
-        removed = false
-        out.each_value do |blk|
-          blk[:instrs].reject! do |i|
-            dead = head(i) == "let" && uses[i[1]].zero? && (pure_rv?(i[3]) || @safe_checked[i[1]])
-            removed ||= dead
-            dead
+      reads = []   # every read, once for each time
+      defs = {}    # a register => the let that defines it, when that may be removed
+      out.each_value do |blk|
+        blk[:phis].each do |ph|
+          ph.inc.each_value do |v|
+            if v.is_a?(Array) then each_reg_from(v, 0, reads)
+            elsif reg?(v) then reads << v
+            end
           end
         end
-        break unless removed
+        blk[:instrs].each do |i|
+          if i[0] == "let"
+            each_reg_from(i, 2, reads)
+            defs[i[1]] = i if pure_rv?(i[3]) || @safe_checked[i[1]]
+          else
+            each_reg_from(i, 1, reads)
+          end
+        end
+        each_reg_from(blk[:term], 1, reads)
       end
+      uses = {}
+      reads.each { |r| uses[r] = (uses[r] || 0) + 1 if defs.key?(r) }
+      work = []
+      defs.each_key { |r| work << r unless uses.key?(r) }
+      return if work.empty?
+
+      dead = {}
+      until work.empty?
+        r = work.pop
+        dead[r] = true
+        reads.clear
+        each_reg_from(defs[r], 2, reads)
+        reads.each do |a|
+          next unless defs.key?(a)
+
+          uses[a] -= 1
+          work << a if uses[a].zero?
+        end
+      end
+      out.each_value { |blk| blk[:instrs].reject! { |i| i[0] == "let" && dead.key?(i[1]) } }
     end
 
     # ---- control flow: constant branches, unreachable blocks, phis ----------------------------------------------
@@ -2851,6 +2909,7 @@ module PathbEgraph
     # replaced phi can make a branch constant. Every edge removed takes its phi arguments with it, so each phi keeps
     # exactly one argument per predecessor.
     def fold_control(out)
+      @cfg = nil
       first = true
       loop do
         changed = fold_branches(out)
@@ -2867,7 +2926,7 @@ module PathbEgraph
     # The value of a constant operand, canonical for its type (the interpreter's `val`), or nil for anything else.
     # The literal may be decimal or hexadecimal (`0x1`, the printer's form of many bool and unsigned constants).
     def const_int(op)
-      return nil unless op.is_a?(Array) && %w[const null].include?(head(op))
+      return nil unless op.is_a?(Array) && (op[0] == "const" || op[0] == "null")
       return 0 if op[0] == "null" && op.size == 2 && ptr_ty?(op[1])
       return nil unless op[0] == "const" && op.size == 3 && (int_ty?(op[1]) || ptr_ty?(op[1]))
 
@@ -3021,14 +3080,34 @@ module PathbEgraph
       changed
     end
 
+    # The one operand of the arguments of PH (as @subst has them) that are not PH itself, or nil when there are more, or none.
+    def only_operand(ph)
+      only = nil
+      name = ph.name
+      ph.inc.each_value do |v|
+        v = subst_deep(v) if !v.is_a?(String) || @subst.key?(v)
+        next if v == name || v.eql?(only)
+
+        if only.nil?
+          only = v
+        elsif v.is_a?(String) && only.is_a?(String)
+          return nil
+        else   # two forms, or a form and a string: compared as printed
+          others = ph.inc.values.map { |x| subst_deep(x) }.reject { |x| x == name }
+          return one_operand?(others) ? others.first : nil
+        end
+      end
+      only
+    end
+
     def replace_phis(out)
       changed = false
       out.each_value do |blk|
         blk[:phis].reject! do |ph|
-          others = ph.inc.values.map { |v| subst_deep(v) }.reject { |v| v == ph.name }
-          next false if others.empty? || !one_operand?(others)
+          only = only_operand(ph)
+          next false if only.nil?
 
-          @subst[ph.name] = others.first
+          @subst[ph.name] = only
           @stats[:phis_replaced] += 1
           changed = true
         end

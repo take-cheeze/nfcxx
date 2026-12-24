@@ -751,7 +751,7 @@ struct RCompiler {
       return true;
     }
     if (!char_escape(out, true)) {
-      if (u && c == 'B') return fail("Invalid escape"), false;
+      if (u && (c == 'B' || c == 'k')) return fail("Invalid escape"), false;
       out = read_cp();
     }
     return err.empty();
@@ -1541,6 +1541,7 @@ static bool regex_init(StateImpl& I, RegexObj* r, Str* pattern, Str* flags) {
 RegexObj* StateImpl::new_regex(Object* proto) {
   RegexObj* r = new RegexObj;
   r->cls = C_REGEXP;
+  r->realm = static_cast<std::uint16_t>(realm);
   r->proto = proto;
   link(r, G_OBJ);
   add_prop(r, a_lastIndex, Value::number(0), P_WRITABLE);
@@ -1732,8 +1733,13 @@ FN(regexp_flag) {
     for (std::size_t i = 0; i < s.size(); i++) {
       char16_t c = s[i];
       if (c == '\\' && i + 1 < s.size()) {
+        char16_t e = s[++i];
         out.push_back(c);
-        out.push_back(s[++i]);
+        if (e == '\n') out.push_back('n');
+        else if (e == '\r') out.push_back('r');
+        else if (e == 0x2028) out += u"u2028";
+        else if (e == 0x2029) out += u"u2029";
+        else out.push_back(e);
         continue;
       }
       if (c == '[') in_class = true;
@@ -1757,7 +1763,7 @@ FN(regexp_compile) {
   StateImpl& I = *S.I;
   RegexObj* r = regex_this(I, a.this_val, "RegExp.prototype.compile");
   TRY(r);
-  if (r->subclass) return S.error("TypeError", "RegExp.prototype.compile called on an instance of a subclass");
+  if (r->subclass || r->realm != I.realm) return S.error("TypeError", "RegExp.prototype.compile called on an instance of a subclass");
   Str *ps = I.a_empty, *fs = I.a_empty;
   if (a[0].t == T_OBJ && as_obj(a[0])->cls == C_REGEXP) {
     if (!a[1].is_undefined()) return S.error("TypeError", "Invalid flags supplied to RegExp.prototype.compile");
@@ -1998,7 +2004,9 @@ void init_lib_regex(StateImpl& I) {
     if (l.what == 10) acc->set = fn("set", 14, 1);
     I.add_prop(ctor, I.intern_ascii(l.name), mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
   }
-  I.set_data(I.regexp_proto, "exec", ov(I.new_native("exec", regexp_exec, 1)), P_WRITABLE | P_CONFIG);
+  Value exec = ov(I.new_native("exec", regexp_exec, 1));
+  I.set_data(I.regexp_proto, "exec", exec, P_WRITABLE | P_CONFIG);
+  I.set_data(I.generics, "regExec", exec);
   I.set_data(I.regexp_proto, "compile", ov(I.new_native("compile", regexp_compile, 2)), P_WRITABLE | P_CONFIG);
   struct {
     const char* name;
