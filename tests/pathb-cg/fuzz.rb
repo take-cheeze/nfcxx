@@ -436,7 +436,7 @@ if $PROGRAM_NAME == __FILE__
   random = Random.new(seed.to_i)
   count = count.to_i
   il = (arch == "rv64" || arch.to_s.start_with?("i386", "csky") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
-  il.gsub!("(l %e, l $_ZTI", "(l %e, l extern $_ZTI") if arch == "arm64_apple"   # (they are in a dylib, which its linker has to know)
+  il.gsub!("(l %e, l $_ZTI", "(l %e, l extern $_ZTI") if arch.to_s.start_with?("arm64")   # (they are in a shared library, which the linker has to know, also for a PIE)
   File.write("#{prefix}.il", il)
   c = Fuzz.driver(count)
   # (the floats of the signatures are integers of their size)
