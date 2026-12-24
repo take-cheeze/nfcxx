@@ -210,24 +210,34 @@ the cache slots both cost):
 The 32 x 1024 build is slow because one of the fork's attention kernels (`r_6_32_4_32_32`) takes 12 ms there. 32 rows cost more
 than 16 per pass, but they leave rows for prefill: translation prompts are longer than their outputs.
 
-**One nfcxx program (2026-12-24): 77-93 tokens/s.** `--scatter` programs take `--batch` as they are:
+**One nfcxx program (2026-12-24): 111-121 tokens/s with 64 rows.** `--scatter` programs take `--batch` as they are:
 
 ```sh
-export_q8b.py CHECKPOINT nb --chunk 24 --rows 32 --cache-len 2048 --head 1 --std --scatter --nbits
+export_q8b.py CHECKPOINT nb --chunk 24 --rows 64 --cache-len 4224 --head 1 --std --scatter --nbits
 ../common/compile_nfcxx.rb nb/chunk_00_23.onnx tghx/chunk_00_23.tghx
-run_q8b.py CHECKPOINT tghx --host BOARD --rows 32 --cache-len 2048 --scatter --batch 32 --batch-file sentences.txt --warm
+run_q8b.py CHECKPOINT tghx --host BOARD --rows 64 --cache-len 4224 --scatter --batch 64 --batch-file sentences.txt --warm
 ```
 
-| texts (client on the board) | at a time | output tokens | tokens/s, prompts included | passes | per pass |
-|---|---|---|---|---|---|
-| the 32 sentences | 32 | 313 | **77.1-77.3** | 31 | 0.131 s |
-| 130 sentences (at most 24 new tokens) | 32 | 1946 | **92.4** | 153 | 0.138 s |
-| 128 longer texts (at most 64 new tokens) | 16 | 2770 | **93.1** | 208 | 0.143 s |
-| the 32 sentences one at a time, with draft heads | 1 | 313 | 18.5-18.8 | 228 | 0.073 s |
+| rows x slots | texts (client on the board) | at a time | output tokens | tokens/s, prompts included | passes | per pass |
+|---|---|---|---|---|---|---|
+| 64 x 4224 | 130 sentences (at most 24 new tokens) | 64 | 1947 | **111.0-111.8** | 87 | 0.201 s |
+| 64 x 4224 | 128 longer texts (at most 64 new tokens) | 32 | 2772 | **121.1** | 111 | 0.206 s |
+| 48 x 3136 | 130 sentences | 48 | 1947 | 107.8-108.2 | 109 | 0.166 s |
+| 48 x 3136 | 128 longer texts | 24 | 2770 | 113.7 | 143 | 0.170 s |
+| 48 x 3136 | the 32 sentences | 32 | 313 | 83.7 | 23 | 0.163 s |
+| 32 x 2048, before the prefetch changes | the 32 sentences | 32 | 313 | **77.1-77.3** | 31 | 0.131 s |
+| 32 x 2048, before | 130 sentences | 32 | 1946 | **92.4** | 153 | 0.138 s |
+| 32 x 2048, before | 128 longer texts | 16 | 2770 | **93.1** | 208 | 0.143 s |
+| 8 x 256 | the 32 sentences one at a time, with draft heads | 1 | 313 | 18.5-18.8 | 228 | 0.073 s |
 
-The 32 sentences' tokens are the same in every row, and 24 of the 130 decoded one at a time gave the same tokens too. The tokens
+The 32 sentences' tokens are the same in every row, and 24 of the 130 decoded one at a time gave the same tokens too. Between
+row counts one of the 130 sentences and one of the 128 texts differ, each where the two best tokens are within 0.02 of each
+other (of about 21) with the same int4 weights in numpy. The tokens
 all prompts start with are cached once, in the first sequence's slots: 31 passes instead of 38, 72.5 against 63.2 tokens/s (`--no-share`) on the build before the `ArgMax` below. A prompt and its output must fit in `cache-len / batch`
-slots: 64 at `--batch 32`, 128 at 16. A sequence whose slots are full stops there. The run right after loading took 5.7 s
+slots (rounded down to a multiple of 32): 64 at `--batch 64` with 4224 slots, 128 at 32. The slots are not a power of two on
+purpose (docs/notes/uop-onnx-dsp.md). With more than 32 rows the caches no longer fit in the DSP's 32-bit address space three
+times over, so the first pass sends them as shape `[0, 0]`, which the worker takes as zeros: it needs an
+`onnx-remote-hexagon-worker` built from this tree. A sequence whose slots are full stops there. The run right after loading took 5.7 s
 instead of 4.1. `ArgMax` reads the head's fp16 logits as they are (it had converted 32 x 107,520 to float32: 4.7 ms a pass).
 
 For the fork's programs above, the first run after loading the programs was far slower: 72 s for the same 32 sentences, 1.9 s a pass, nearly all of it

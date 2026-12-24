@@ -412,6 +412,7 @@ def main() -> int:
             lazy["head"] = h
         return lazy["head"]
     nkv, hd, H, L, RW, C_ = ref.nkv, ref.hd, ref.H, ref.L, a.rows, a.cache_len
+    first_state = (0, 0) if a.scatter else (nkv, C_, hd)  # the caches start as zeros: the worker needs none sent (shape [0, 0])
 
     progs, blobs = [], {}
     for path in sorted(glob.glob(os.path.join(a.tghx_dir, "chunk_*.tghx"))):
@@ -457,7 +458,7 @@ def main() -> int:
         for name, lo, hi in groups:
             inputs = [hidden, pos, mask, *sel]
             for _ in range(lo, hi + 1):
-                inputs += [np.zeros((0,) if name in ran else (nkv, C_, hd), np.float32)] * 2
+                inputs += [np.zeros((0,) if name in ran else first_state, np.float32)] * 2
             ran.add(name)
             tr = time.time()
             resp = cli.request("run_compiled", inputs, artifact_id=name, profiling=level)
@@ -493,7 +494,7 @@ def main() -> int:
 
         def tree_step(tokens, parents, positions, slots, seen):
             inputs = [*tree_inputs(emb(), tokens, parents, positions, slots, seen, RW, C_)]
-            inputs += [np.zeros((0,) if name in ran else (nkv, C_, hd), np.float32)] * (2 * L)
+            inputs += [np.zeros((0,) if name in ran else first_state, np.float32)] * (2 * L)
             ran.add(name)
             tr = time.time()
             resp = cli.request("run_compiled", inputs, artifact_id=name, profiling=level)
@@ -560,7 +561,7 @@ def main() -> int:
         def call(tokens, positions, iters):
             inputs = [tokens if tokens is not None else np.zeros((0,), np.float32),
                       positions if positions is not None else np.zeros((0,), np.int64)]
-            inputs += [np.zeros((0,) if not cold[0] else (nkv, C_, hd), np.float32)] * nst
+            inputs += [np.zeros((0,) if not cold[0] else first_state, np.float32)] * nst
             cold[0] = False
             if iters > 1:
                 inputs.append(np.array([iters], np.int64))
@@ -598,6 +599,8 @@ def main() -> int:
         prompts = json.load(open(a.ids_file)) if a.ids_file else \
             [tokenizer_call(a.checkpoint, "encode", prompt(t, a.target)) for t in texts]
         span = C_ // a.batch
+        if a.scatter and span >= 32:  # whole blocks of 32 keys, the attention kernel's unit
+            span -= span % 32
         shared = shared_prefix(prompts, RW) if a.scatter and not a.no_share else 0
         emb()
 

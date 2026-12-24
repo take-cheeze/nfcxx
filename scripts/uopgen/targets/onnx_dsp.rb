@@ -95,7 +95,7 @@ module UopGen
             "__attribute__((align_value(128))) data2_#{wb}, __fp16* restrict __attribute__((align_value(128))) data3_#{sb}) {\n"
       call = "  __hmx_q4_gemm((__fp16*)(data0_#{cb}+0), (const __fp16*)(data1_#{ab}+0), (const unsigned char*)(data2_#{wb}+0), " \
              "(const __fp16*)(data3_#{sb}+0), #{m}, #{k}, #{n});\n}\n"
-      [name, "\n#{Q4.emit_hmx_q4_h}\n#{sig}#{call}", 0]
+      [name, "\n#{m > 32 ? Q4.emit_hmx_q4_rows2_h : Q4.emit_hmx_q4_h}\n#{sig}#{call}", 0]
     end
 
     # MatMulNBits' weight (codes uint8 [N, K / 128, 64]: column n's codes along K, even k in the low nibble; scales [N * K / 128]
@@ -391,7 +391,7 @@ module UopGen
         a, b = p.mm
         next nil unless a.dims.size == 4 && b.dims == [a.dims[0], 1, a.dims[3], p.dims[3]] && a.dtype == :f32 && b.dtype == :f32
         n = b.dims[3]
-        next nil unless (n % 32).zero? && n <= 2048 && ((a.dims[1] * a.dims[2]) % 4).zero?
+        next nil unless (n % 32).zero? && n <= 8192 && ((a.dims[1] * a.dims[2]) % 4).zero?
 
         e = p.expr
         e = [e[0], e[2], e[1]] if e[0] == :add && e[1] == [:in, 0]
@@ -410,6 +410,7 @@ module UopGen
       end
       dims_of = ->(name) { (vals[name] || graph_input.call(name) || (inits[name] && Val.new(nil, 0, :f32, inits[name].dims))).dims }
 
+      hmx_kb = HMX_VTCM_KB
       g.nodes.each_with_index do |node, ni|
         op = node.op_type
         oname = node.outputs[0]
@@ -429,7 +430,9 @@ module UopGen
           raise Error, "#{node.name}: A's last dimension #{a.dims.last} is not K = #{k}" unless a.dims.last == k
 
           m = a.n / k
-          raise Error, "#{node.name}: #{m} rows; the HMX int4 GEMM takes at most 32" if m > 32
+          raise Error, "#{node.name}: #{m} rows; the HMX int4 GEMM takes at most 64" if m > 64
+
+          hmx_kb = Q4::ROWS2_VTCM_KB if m > 32
 
           w = g.initializers[node.inputs[1]] or raise Error, "#{node.name}: non-constant codes"
           s = g.initializers[node.inputs[2]] or raise Error, "#{node.name}: non-constant scales"
@@ -820,7 +823,7 @@ module UopGen
       end
       state.sort_by! { |s| s[1] }
 
-      env = { "DSP_GRAPH_REUSE" => "1", "DSP_GRAPH_VTCM_KB" => (8192 - HMX_VTCM_KB - 72).to_s, "HMX_VTCM_KB" => HMX_VTCM_KB.to_s }
+      env = { "DSP_GRAPH_REUSE" => "1", "DSP_GRAPH_VTCM_KB" => (8192 - hmx_kb - 72).to_s, "HMX_VTCM_KB" => hmx_kb.to_s }
       env["DSP_GRAPH_KEEP_HMX"] = "1" if keep_hmx
       inputs = g.inputs.map { |x| input_regions.fetch(x.name) { raise Error, "input #{x.name} is not used" } }
       cap = DG::Capture.new(regions, calls, inputs, [out_region.call, 0, total], state, env, (0...calls.size).to_a, arch)

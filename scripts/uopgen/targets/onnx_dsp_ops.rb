@@ -363,7 +363,7 @@ module UopGen
     # (the scores and softmax weights of a thread's tile go to its slice of a scratch region: attention_scratch floats)
     def self.attention_scratch(groups, m, mr, n)
       h = attention_by_row(m, mr, n)
-      h ? [threads(groups * mr, THREAD_MIN), 1].max * h * n : [threads(groups * (m / 4), THREAD_MIN), 1].max * 4 * n
+      h ? [threads(mr, THREAD_MIN), 1].max * h * n : [threads(groups * (m / 4), THREAD_MIN), 1].max * 4 * n
     end
 
     # A long cache is several sequences' (run_q8b.py --batch): neighbouring rows leave different key blocks open, and a tile of 4
@@ -373,8 +373,7 @@ module UopGen
 
     def self.attention_rows(groups, m, mr, k, n, d, scale, h, ld, st)
       nb = n / 32
-      tiles = groups * mr
-      nt = threads(tiles, THREAD_MIN)
+      nt = threads(mr, THREAD_MIN)
       stride = [nt, 1].max
       na, nk, nmask, nv, no = groups * m * k, groups * k * n, mr * n, groups * n * d, groups * m * d
       cv = (d / 32).even? ? 2 : 1
@@ -406,15 +405,12 @@ module UopGen
       unit = <<~C.chomp
         const HVX_Vector sc = qsplat(#{format("%.9gf", scale)});
         const HVX_VectorPred last = Q6_Q_not_Q(Q6_Q_vsetq_R(124)); /* lane 31 */
-        for (int t = u; t < #{tiles}; t += #{stride}) {
-          const int g = t / #{mr}, r0 = t % #{mr};
-          const float* A = data1_#{na} + g * #{m * k} + r0 * #{k};
-          const float* B = data2_#{nk} + g * #{k * n};
-          const float* V = data4_#{nv} + g * #{n * d};
-          float* O = data0_#{no} + g * #{m * d} + r0 * #{d};
+        for (int r0 = u; r0 < #{mr}; r0 += #{stride}) {
           const float* M = data3_#{nmask} + r0 * #{n};
           float* S = data5_#{stride * h * n} + u * #{h * n};
-          /* the open blocks (all of them for a row masked entirely), their keys and values fetched to the L2 run by run */
+          /* the open blocks (all of them for a row masked entirely): once for the row's key heads, the next row's mask fetched */
+          if (r0 == u) __asm__ volatile("l2fetch(%0, %1)" ::"r"(M), "r"(#{(128 << 16) | (128 << 8) | nb}));
+          if (r0 + #{stride} < #{mr}) __asm__ volatile("l2fetch(%0, %1)" ::"r"(M + #{stride * n}), "r"(#{(128 << 16) | (128 << 8) | nb}));
           int bl[#{nb}], nl = 0;
           /* (32 blocks' maxima shifted into one vector: reading a scalar back waits for the vector store, once per 32) */
           for (int b = 0; b < #{nb}; b += 32) {
@@ -426,19 +422,31 @@ module UopGen
             for (int i = 0; i < c; i++) { bl[nl] = b + i; nl += x[32 - c + i] > -1e6f; }
           }
           if (nl == 0) for (; nl < #{nb}; nl++) bl[nl] = nl;
-          for (int e = 0, w; e < nl; e += w) {
-            for (w = 1; e + w < nl && bl[e + w] == bl[e] + w; w++) {}
-            const unsigned long long bk = ((unsigned long long)#{n * 4} << 32) | ((unsigned long long)(w * 128) << 16) | #{k};
-            __asm__ volatile("l2fetch(%0, %1)" ::"r"(B + bl[e] * 32), "r"(bk));
-            const unsigned long long bv = ((unsigned long long)#{d * 4} << 32) | ((unsigned long long)#{d * 4} << 16) | (unsigned)(w * 32);
-            __asm__ volatile("l2fetch(%0, %1)" ::"r"(V + bl[e] * #{32 * d}), "r"(bv));
-          }
+          /* key head g's keys and values of those blocks to the L2, run by run, and its queries: a head ahead */
+          #define FETCH(g) do { \\
+            for (int e = 0, w; e < nl; e += w) { \\
+              for (w = 1; e + w < nl && bl[e + w] == bl[e] + w; w++) {} \\
+              const unsigned long long bk = ((unsigned long long)#{n * 4} << 32) | ((unsigned long long)(w * 128) << 16) | #{k}; \\
+              __asm__ volatile("l2fetch(%0, %1)" ::"r"(data2_#{nk} + (g) * #{k * n} + bl[e] * 32), "r"(bk)); \\
+            } } while (0)
+          for (int g = 0; g < #{groups}; g++) {
+          FETCH(g);
+          const float* A = data1_#{na} + g * #{m * k} + r0 * #{k};
+          const float* B = data2_#{nk} + g * #{k * n};
+          const float* V = data4_#{nv} + g * #{n * d};
+          float* O = data0_#{no} + g * #{m * d} + r0 * #{d};
+          { const unsigned long long ba = ((unsigned long long)#{mr * k * 4} << 32) | ((unsigned long long)#{k * 4} << 16) | #{h}; __asm__ volatile("l2fetch(%0, %1)" ::"r"(A), "r"(ba)); }
           int e = 0;
           for (; e + 2 <= nl; e += 2) {
             #{ind.(scores.(2), 4)}
           }
           for (; e < nl; e++) {
             #{ind.(scores.(1), 4)}
+          }
+          for (int e2 = 0, w; e2 < nl; e2 += w) {
+            for (w = 1; e2 + w < nl && bl[e2 + w] == bl[e2] + w; w++) {}
+            const unsigned long long bv = ((unsigned long long)#{d * 4} << 32) | ((unsigned long long)#{d * 4} << 16) | (unsigned)(w * 32);
+            __asm__ volatile("l2fetch(%0, %1)" ::"r"(V + bl[e2] * #{32 * d}), "r"(bv));
           }
           for (int r = 0; r < #{h}; r++) {
             vf* s = (vf*)(S + r * #{n});
@@ -463,6 +471,8 @@ module UopGen
             #{pst.join("
     ")}
           }
+          }
+          #undef FETCH
         }
       C
       kernel("nx_attention_#{groups}x#{m}x#{n}x#{d}", [["float", no], ["float", na], ["float", nk], ["float", nmask], ["float", nv],
@@ -835,7 +845,7 @@ module UopGen
           #{put}
         }
       C
-      kernel("nx_scatter_slots_#{upd.join("x")}", [["float", n], ["long long", ni], ["float", m]], outer, unit)
+      kernel("nx_scatter_slots_#{upd.join("x")}", [["float", n], ["long long", ni], ["float", m]], outer, unit, threads: threads(outer, m))
     end
 
     # Expand: x (dims ins, numpy-broadcast) to out, one element a unit; ty the C element type (float or long long)
