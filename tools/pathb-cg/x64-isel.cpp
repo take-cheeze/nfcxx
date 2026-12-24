@@ -12,9 +12,13 @@ constexpr Sel::Regs Sysv{RAX, XMM0, RDI, RAX, {RAX, RDX}, {RDI, RSI}, bit(RDI) |
 
 constexpr Sel::Regs Win{RAX, XMM0, RCX, RAX, {RAX, RDX}, {RDI, RSI}, bit(RDI) | bit(RSI) | bit(RCX), true, 0, false, 32};
 
+constexpr Sel::Regs I386{RAX, NoReg, RAX, NoReg, {NoReg, NoReg}, {RDI, RSI}, bit(RDI) | bit(RSI) | bit(RCX), true, 0};
+
 struct X64Sel : Sel {
-  bool win;
-  X64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, mod.opt.win ? &Mw64 : &Mx64), win(mod.opt.win) { rg = win ? &Win : &Sysv; }
+  bool win, ia32;
+  X64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, mod.opt.ia32 ? &Mi32 : mod.opt.win ? &Mw64 : &Mx64), win(mod.opt.win), ia32(mod.opt.ia32) {
+    rg = ia32 ? &I386 : win ? &Win : &Sysv;
+  }
 
   // ---- addresses
 
@@ -28,13 +32,13 @@ struct X64Sel : Sel {
         a.disp = v;
         return true;
       }
-      if (scale != 1 || a.sym >= 0 || a.base || a.index || a.slot >= 0 || c.thread || (c.ext && !m.opt.abs) || !near(a.disp + c.v)) return false;
+      if (scale != 1 || a.sym >= 0 || ((a.base || a.index) && !ia32) || a.slot >= 0 || c.thread || (c.ext && !m.opt.abs) || !near(a.disp + c.v)) return false;
       a.sym = c.sym;
       a.disp += c.v;
       return true;
     }
-    if (a.sym >= 0) return false;
-    if (obj[r] >= 0 && scale == 1 && a.slot < 0 && !a.base) {
+    if (a.sym >= 0 && !ia32) return false;
+    if (obj[r] >= 0 && scale == 1 && a.slot < 0 && !a.base && a.sym < 0) {
       a.slot = obj[r];
       return true;
     }
@@ -66,7 +70,7 @@ struct X64Sel : Sel {
   Mem address(Ref r, int = 0) override {
     Mem a;
     a.on = true;
-    if (!addr(r, a, 1, 0, false)) {
+    if (!addr(r, a, 1, 0, ia32)) {
       a = Mem();
       a.on = true;
       a.base = use(r, L);
@@ -408,7 +412,7 @@ struct X64Sel : Sel {
   // size of a number, else a copy of the caller's whose address is passed; a 128-bit integer comes back in xmm0, as gcc has it.
   static bool number(const Type &t) { return !t.dark && (t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8); }
   static bool i128(const Type &t) { return t.name == "__nfcxx_i128"; }
-  bool inmem(const Type &t) const override { return win ? !number(t) && !i128(t) : t.inmem; }
+  bool inmem(const Type &t) const override { return ia32 ? true : win ? !number(t) && !i128(t) : t.inmem; }
   std::vector<Place> winplaces(const ArgTypes &args, bool hidden, Taken *tk) {
     static constexpr int8_t Int[4] = {RCX, RDX, R8, R9};
     int n = hidden ? 1 : 0;
@@ -430,8 +434,41 @@ struct X64Sel : Sel {
     *tk = {n, 0, 8 * (uint32_t)std::max(n, 4)};
     return out;
   }
+  // i386: all of them on the stack, an aggregate as its words, the address of a result in memory (every aggregate is) first. With
+  // -mregparm=3 the first three words are in registers, until there is an argument that has not enough of them for it all.
+  std::vector<Place> places32(const ArgTypes &args, bool hidden, bool variadic, Taken *tk) {
+    static constexpr int8_t Int[3] = {RAX, RDX, RCX};
+    int left = m.opt.regparm && !variadic ? 3 : 0, n = 0;
+    if (hidden && left) left--, n++;
+    tk->hidden = hidden && !n;
+    uint32_t off = tk->hidden ? 4 : 0;
+    std::vector<Place> out;
+    int second = 0;   // the high half of a long: behind its low one, 1: in a register, 2: on the stack
+    for (auto &a : args) {
+      Place p;
+      uint32_t size = a.second >= 0 ? (m.types[a.second].size + 3) & ~3u : a.pair ? 8 : 4;
+      int words = (int)(size / 4);
+      if (second == 1 || (!second && words <= left)) {
+        if (!second) left -= words;
+        if (a.second < 0) p.add(Int[n++], W, 0, 4);
+        else
+          for (int k = 0; k < words; k++) p.add(Int[n++], L, 4 * k, std::min(m.types[a.second].size - 4 * k, 4u));
+        second = a.pair ? 1 : 0;
+      } else {
+        left = 0;
+        p.off = (int32_t)off;
+        off += a.second >= 0 ? size : 4;
+        second = a.pair ? 2 : 0;
+      }
+      out.push_back(p);
+    }
+    tk->ni = n;
+    tk->stack = off;
+    return out;
+  }
   std::vector<Place> places(const ArgTypes &args, bool hidden, Taken *tk) override {
     if (win) return winplaces(args, hidden, tk);
+    if (ia32) return places32(args, hidden, named != INT32_MAX, tk);
     int ni = hidden ? 1 : 0, ns = 0;
     uint32_t off = 0;
     std::vector<Place> out;
@@ -499,7 +536,7 @@ struct X64Sel : Sel {
         Mem a = address(i.a);
         std::vector<MIns> made;
         made.swap(pend);
-        if (win) {   // (one address: its arguments that came in registers are below the others)
+        if (win || ia32) {   // (one address: its arguments that came in registers are below the others)
           MIns st = make(MStore, L), la = make(MLea, L, st.a = newv(L));
           st.size = 8;
           st.mem = a;

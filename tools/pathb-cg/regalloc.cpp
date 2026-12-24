@@ -571,7 +571,7 @@ struct Alloc_ {
     std::vector<std::pair<int32_t, std::vector<Seg>>> objs;
     for (size_t i = 0; i < vals.size(); i++) {
       if (find((int32_t)i) != (int32_t)i) continue;
-      uint32_t size = f.cls[vals[i]] == X ? 16 : 8;   // (a phi and its arguments are of one class)
+      uint32_t size = f.cls[vals[i]] == X ? 16 : mc.word;   // (a phi and its arguments are of one class)
       size_t o = 0;
       size_t from = objs.size() > 64 ? objs.size() - 64 : 0;
       for (o = from; o < objs.size(); o++)
@@ -620,6 +620,17 @@ struct Alloc_ {
             if (a.v && hint[a.v] != NoReg) hint[p.d] = hint[a.v];
   }
 
+  std::vector<char> bytewise;   // mc.byte: the values whose low byte is read or written
+  void bytewise_values() {
+    bytewise.assign(nv, 0);
+    if (!mc.byte) return;
+    for (const MBlk &b : f.blk)
+      for (const MIns &i : b.ins) {
+        if (i.op == MSet) bytewise[i.d] = 1;
+        if (i.a && i.size == 1 && (i.op == MStore || i.op == MAluMem || i.op == MExt)) bytewise[i.a] = 1;
+      }
+  }
+
   // (a register that is picked is written to, also when its value is gone behind the instruction)
   int pick(int32_t v, RegSet no) {
     int r = choose(v, no);
@@ -638,6 +649,8 @@ struct Alloc_ {
     if (c && keep) free = keep & f.used ? keep & f.used : keep;
     else if (RegSet o = free & (~mc.saved | f.used)) free = o;
     if (!c && (free & ~mc.saved)) free &= ~mc.saved;
+    if (mc.byte && (free & mc.byte) && bytewise[v]) free &= mc.byte;
+    else if (mc.byte && (free & ~mc.byte)) free &= ~mc.byte;
     if (free & mc.near) return 63 - __builtin_clzll(free & mc.near);
     return __builtin_ctzll(free);
   }
@@ -718,7 +731,7 @@ struct Alloc_ {
       }
       if (any) continue;
       // a cycle: the first one's source aside
-      if (f.nofp && mem && !isfp(m[0].cls)) {   // (mc.itmp may be taken, XMM15 is not to be used)
+      if (mc.word == 4 || (f.nofp && mem && !isfp(m[0].cls))) {   // (mc.itmp may be taken, XMM15 is not to be used)
         Loc d = m[0].d, s = m[0].s;
         MIns i;
         i.op = MXchg;
@@ -763,6 +776,15 @@ struct Alloc_ {
       i.imm = made[x.s.n].imm;
       i.mem.on = true;
       i.mem.slot = x.d.n;
+      out->push_back(i);
+      return;
+    }
+    if (mc.word == 4) {   // (without a register: the emitter's push and pop)
+      MIns i;
+      if (x.s.k == Loc::C) i = made[x.s.n];
+      else i.op = MMov, i.a = -(x.s.n + 1);
+      i.sz = 4;
+      i.d = -(x.d.n + 1);
       out->push_back(i);
       return;
     }
@@ -935,6 +957,7 @@ struct Alloc_ {
 
   void assign() {
     hints();
+    bytewise_values();
     std::vector<MIns> o;
     for (int32_t k = 0; k < (int32_t)f.blk.size(); k++) {
       MBlk &b = f.blk[k];

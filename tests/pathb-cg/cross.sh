@@ -4,11 +4,12 @@
 # stack guard. On that machine, or on x86-64 with its cross compiler (aarch64-linux-gnu-gcc, riscv64-linux-gnu-gcc) and qemu.
 # arm64_apple is macOS on arm64: there, or on Linux as arm64 is, with clang besides (apple-cc.rb).
 # amd64_win is Windows: on x86-64 Linux with MinGW-w64's gcc (win-cc.rb) and Wine (win-run.sh).
-#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_win   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
+# i386 and i386_regparm3 are 32-bit x86: on x86-64 Linux with gcc -m32, which needs no 32-bit C library (ia32-cc.rb).
+#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 arch=${1:-arm64}
-case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_win) cpu=x86_64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_win" >&2; exit 2 ;; esac
+case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3" >&2; exit 2 ;; esac
 cxx=-lstdc++
 skip() {   # (PATHB_CG_REQUIRE=1: that is a failure)
   echo "pathb-cg $arch: skipped ($1)"; [ "${PATHB_CG_REQUIRE:-0}" = 0 ]; exit
@@ -23,6 +24,9 @@ case "$(uname -sm) $arch" in
     for t in x86_64-w64-mingw32-gcc wineserver; do
       command -v $t > /dev/null || [ -x /usr/lib/wine/$t ] || skip "no $t"
     done ;;
+  "Linux x86_64 i386"*)
+    cc="ruby tests/pathb-cg/ia32-cc.rb"; run=
+    [ "$arch" = i386 ] || export REGPARM=1 ;;
   "Linux $cpu $arch") cc=cc; run= ;;
   "Linux x86_64 $arch") cc="$cpu-linux-gnu-gcc -static"; run=qemu-$cpu ;;
   *) skip "needs Linux on $cpu or x86-64" ;;
@@ -35,7 +39,8 @@ finish() {
   rm -rf "$work"
 }
 trap finish EXIT
-echo 'int main(void) { return 0; }' > "$work/m.c"; $cc "$work/m.c" $cxx -o "$work/m" 2> /dev/null || skip "${cc%% *} has no libstdc++"
+echo 'int main(void) { return 0; }' > "$work/m.c"; $cc "$work/m.c" $cxx -o "$work/m" 2> /dev/null || skip "${cc%% *} has no libstdc++, or no -m32"
+case $arch in i386*) "$work/m" 2> /dev/null || skip "this system runs no 32-bit programs" ;; esac
 if [ "$arch" = amd64_win ]; then mkdir "$WINEPREFIX"; $run "$work/m" > "$work/m.log" 2>&1 || skip "Wine runs no program: $(tail -n1 "$work/m.log")"; fi   # (it makes its prefix)
 [ -x build/qbe/qbe ] || skip "needs scripts/setup-qbe.sh"
 cg="$(ruby scripts/pathb-cg.rb) -t $arch --qbe=$repo/build/qbe/qbe" || exit 1
@@ -87,11 +92,19 @@ abi() {
 }
 export -f part ssa fuzz abi
 
+case $arch in i386*)   # (QBE's tests of it have a runner of their own, for both conventions)
+  { echo "#!/bin/sh"; echo "exec ${cg% -t * --qbe=*} --qbe=$repo/build/qbe/qbe \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
+  bin=$work/cg timeout 300 sh 3rd/qbe/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
+  sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
+  grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
+  result "QBE's tests" "$work/ssa" ;;
+*)
 # (what has x86's atomic instructions or registers; apple-cc.rb has no sigaction)
 skip=; case $cc in *apple-cc*) skip='|conaddr' ;; esac
 ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/(atomic_index|cmpxchg|callee-saved$skip)\.ssa\$" |
   xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
-cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa"
+cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa" ;;
+esac
 from=${PATHB_CG_SEED:-1} n=${PATHB_CG_FUZZ:-200}
 seq "$from" $((from + n - 1)) | xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"
@@ -106,7 +119,7 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   # the stack guard stops a function whose array overflows
   printf 'export function w $smash(l %%n) {\n@s\n\t%%a =l alloc8 24\n@l\n\t%%i =l phi @s 0, @l %%j\n\t%%p =l add %%a, %%i\n\tstoreb 65, %%p\n\t%%j =l add %%i, 1\n\t%%c =w cultl %%j, %%n\n\tjnz %%c, @l, @e\n@e\n\t%%r =w loadub %%a\n\tret %%r\n}\n' > "$work/g.il"
   printf '#include <stdlib.h>\nint smash(long);\nint main(int c, char **v) { return smash(atoi(v[1])) != 65; }\n' > "$work/g.c"
-  [ "$arch" = arm64_apple ] || [ "$arch" = amd64_win ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O and PE)
+  [ "$arch" = arm64_apple ] || [ "$cpu" = x86_64 ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O, PE and i386)
     $cg $o -o "$work/g.s" "$work/g.il" && $cc -o "$work/g" "$work/g.c" "$work/g.s" && $run "$work/g" 24 && ($run "$work/g" 32) 2>&1 | grep -q smashing && echo "ok $o" || echo "FAIL $o"
   done
 } > "$work/more" 2>&1; result "jump tables and the stack guard" "$work/more"

@@ -250,6 +250,10 @@ struct Parser {
     }
     lx.p++;
     k.sym = m.sym(lx.name());
+    if (m.opt.ia32) {
+      if (k.thread) throw Refuse{"thread-local symbols"};
+      k.ext = false;   // (the linker has it)
+    }
     if (k.thread && m.opt.apple) return tlv(k.sym);
     if (k.thread && m.opt.pic) k.ext = true;
     return f.addcon(k);
@@ -268,7 +272,7 @@ struct Parser {
     if (lx.peek() == ':') {
       lx.p++;
       *type = m.findtype(lx.word());
-      return L;
+      return m.opt.ptr();
     }
     std::string_view w = lx.word();
     if (w == "w") return W;
@@ -281,8 +285,8 @@ struct Parser {
     if (w == "d") return D;
     lx.fail("a class expected");
   }
-  Ref widen(Ref r, int8_t n) {   // Apple's callers and callees extend what they pass and return
-    if (!n || !m.opt.apple) return r;
+  Ref widen(Ref r, int8_t n) {   // Apple's and i386's callers and callees extend what they pass and return
+    if (!n || !(m.opt.apple || m.opt.ia32)) return r;
     r = op(Ext, W, r, 0);
     f.blk[cur].ins.back().size = (uint8_t)(n < 0 ? -n : n);
     f.blk[cur].ins.back().sign = n < 0;
@@ -321,6 +325,7 @@ struct Parser {
       } else {
         Param q{L, -1, 0, false, 0};
         if (lx.peek() == 'e') {
+          if (m.opt.ia32) throw Refuse{"an environment"};
           lx.word();
           q.env = true;
         } else
@@ -380,6 +385,12 @@ struct Parser {
   // The next variadic argument: from the registers' save area while the offset is in it, else from the caller's stack.
   void vaarg(uint8_t c, Ref to) {
     Ref ap = ref();
+    if (m.opt.ia32) {
+      Ref p = read(W, ap, 4);
+      write(op(Add, W, p, f.number(c == L ? 8 : 4)), ap, 4);
+      read(c, p, c == L ? 8 : 4, to);
+      return;
+    }
     if (m.opt.arch == R64 || m.opt.apple || m.opt.win) {   // (all in one place: rv64's has the registers' area right below the stack's)
       Ref p = read(L, ap, 8);
       write(op(Add, L, p, f.number(8)), ap, 8);
@@ -531,6 +542,7 @@ struct Parser {
         ci.variadic = true;
         ci.named = (int32_t)ci.args.size();
       } else if (lx.peek() == 'e' && lx.e - lx.p > 4 && !strncmp(lx.p, "env ", 4)) {
+        if (m.opt.ia32) throw Refuse{"an environment"};
         lx.word();
         ci.env = ref();
       } else {
@@ -551,6 +563,7 @@ struct Parser {
 
   void instruction(std::string_view w, uint8_t c, int32_t type, Ref to) {
     rescls = c;
+    if (m.opt.ia32 && c == L && w.substr(0, 5) == "alloc") throw Refuse{"the class of an address"};
     switch (key(w.data(), w.size())) {
       case "add"_k: return binary(Add, c, to);
       case "sub"_k: return binary(Sub, c, to);
@@ -616,7 +629,7 @@ struct Parser {
     throw Refuse{"instruction " + std::string(w)};
   }
   void alloc(Ref to, uint8_t align) {
-    unary(Alloc, L, to, L);
+    unary(Alloc, m.opt.ptr(), to, m.opt.ptr());
     f.blk[cur].ins.back().size = align;
   }
 

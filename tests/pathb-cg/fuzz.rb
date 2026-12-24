@@ -7,7 +7,8 @@
 # they negate no float, so that every NaN is the default one: two code generators have to agree on all of it.
 #   fuzz.rb SEED COUNT PREFIX [TARGET]
 # arm64: without tables of jumps, which QBE has for x86-64 only. rv64: also without landing pads, which QBE has not for it, and
-# without floats as unsigned numbers that these cannot hold, as arm64.
+# without floats as unsigned numbers that these cannot hold, as arm64. i386, i386_regparm3: addresses are words, and there are no floats (QBE has
+# none for them), nor landing pads.
 class Fuzz
   INTS = [0, 1, -1, 2, 3, 5, 7, 8, 9, 10, 12, 16, 24, 31, 32, 63, 64, 100, 127, 128, 255, 256, 1000, 4095, 65_535, 65_536,
           1_000_003, 2**31 - 1, -2**31, -7, -128, -10].freeze
@@ -21,13 +22,18 @@ class Fuzz
   def initialize(random, number, arch)
     @r = random
     @x86 = arch.nil?
-    @pads = arch != "rv64"
+    @ia32 = arch.to_s.start_with?("i386")
+    @pads = arch != "rv64" && !@ia32
+    @p = @ia32 ? "w" : "l"   # the class of an address
+    @params = PARAMS.map { |v, c| [v, flat(c)] }
     @n = number
     @lines = []
     @tmps = @labels = 0
   end
 
   def pick(list) = list[@r.rand(list.length)]
+  # the class, or for i386 the one that takes the place of a float's
+  def flat(cls) = @ia32 ? { "d" => "l", "s" => "w" }.fetch(cls, cls) : cls
   def tmp = "%t#{@tmps += 1}"
   def label = "@b#{@labels += 1}"
   def put(line) = @lines << "  #{line}"
@@ -55,14 +61,14 @@ class Fuzz
   def address(env)
     base = pick(%w[$mem %fr %pm $mem])
     k = @r.rand
-    return let("l", "add #{base}, #{@r.rand(30) * 8}") if k < 0.4
+    return let(@p, "add #{base}, #{@r.rand(30) * 8}") if k < 0.4
 
     if k < 0.7
-      index = let("l", "and #{val(env, "l")}, 31")
-      return let("l", "add #{base}, #{let("l", @r.rand < 0.5 ? "mul #{index}, 8" : "shl #{index}, 3")}")
+      index = let(@p, "and #{val(env, @p)}, 31")
+      return let(@p, "add #{base}, #{let(@p, @r.rand < 0.5 ? "mul #{index}, 8" : "shl #{index}, 3")}")
     end
-    index = let("l", "ext#{pick(%w[s u])}w #{let("w", "and #{val(env, "w")}, 15")}")
-    let("l", "add #{let("l", "add #{let("l", "mul #{index}, 8")}, #{@r.rand(16) * 8}")}, #{base}")
+    index = let(@p, "ext#{pick(%w[s u])}#{@ia32 ? "h" : "w"} #{let("w", "and #{val(env, "w")}, 15")}")
+    let(@p, "add #{let(@p, "add #{let(@p, "mul #{index}, 8")}, #{@r.rand(16) * 8}")}, #{base}")
   end
 
   def float(env, cls)
@@ -86,10 +92,10 @@ class Fuzz
 
   # memory that is allocated here, of a size that is known or not: a value goes through its end
   def allocation(env)
-    size = @r.rand < 0.5 ? @r.rand(1..12) * 8 : let("l", "add #{let("l", "and #{val(env, "l")}, 120")}, 8")
-    at = let("l", "alloc#{pick([8, 16])} #{size}")
+    size = @r.rand < 0.5 ? @r.rand(1..12) * 8 : let(@p, "add #{let(@p, "and #{val(env, @p)}, 120")}, 8")
+    at = let(@p, "alloc#{pick([8, 16])} #{size}")
     put("storel #{val(env, "l")}, #{at}")
-    last = let("l", "sub #{let("l", "add #{at}, #{size}")}, 8")
+    last = let(@p, "sub #{let(@p, "add #{at}, #{size}")}, 8")
     put("storel #{val(env, "l")}, #{last}")
     let("l", "loadl #{at}")
   end
@@ -99,22 +105,22 @@ class Fuzz
     case @r.rand
     when 0...0.4 then put("store#{pick(%w[b h w])} #{val(env, "w")}, #{to}")
     when 0.4...0.85 then put("storel #{val(env, "l")}, #{to}")
-    else put("stored #{val(env, "d")}, #{to}")
+    else put("store#{flat("d")} #{val(env, flat("d"))}, #{to}")
     end
   end
 
   # to an external function, or to one of the functions before this one (%dep bounds the depth)
   def call(env, cls)
     if @n.zero? || @r.rand < 0.5
-      args = %w[w l d w l s w l w].map { |c| "#{c} #{val(env, c)}" }.join(", ")
+      args = %w[w l d w l s w l w].map { |c| flat(c) }.map { |c| "#{c} #{val(env, c)}" }.join(", ")
       return [let(cls, "call $ext#{cls}(#{args})"), cls]
     end
-    args = %w[w l d s w l].map { |c| "#{c} #{val(env, c)}" }.join(", ")
-    [let("l", "call $f#{@r.rand(@n)}(#{args}, l %pm, w %dep1)"), "l"]
+    args = %w[w l d s w l].map { |c| flat(c) }.map { |c| "#{c} #{val(env, c)}" }.join(", ")
+    [let("l", "call $f#{@r.rand(@n)}(#{args}, #{@p} %pm, w %dep1)"), "l"]
   end
 
   def instruction(env)
-    if @r.rand < 0.15
+    if @r.rand < 0.15 && !@ia32
       cls = pick(%w[s d])
       env << [float(env, cls), cls]
       return
@@ -131,6 +137,8 @@ class Fuzz
         of, cls = cls, "w"
         let("w", "c#{pick(INT_COMPARES)}#{of} #{val(env, of)}, #{val(env, of, 0.4)}")
       when 0.6...0.63
+        return store(env) if @ia32
+
         of, cls = pick(%w[s d]), "w"
         let("w", "c#{pick(FP_COMPARES)}#{of} #{val(env, of)}, #{val(env, of)}")
       when 0.63...0.72
@@ -148,6 +156,8 @@ class Fuzz
         let(cls, "#{pick(%w[add sub and or xor])} #{x}, #{val(env, cls)}").tap { |y| put("store#{cls} #{y}, #{at}") }
       when 0.89...0.94 then return store(env)
       when 0.94...0.95
+        return store(env) if @ia32
+
         of, cls = pick(%w[s d]), "l"
         # (what a float out of the range becomes is up to the machine, and QBE's constants have x86-64's)
         from = @x86 ? val(env, of) : let(of, "ultof #{let("l", "and #{val(env, "l")}, 1099511627775")}")
@@ -190,7 +200,7 @@ class Fuzz
     end
     @lines << join
     @r.rand(5).times do
-      cls = pick(%w[w w l l l d])
+      cls = flat(pick(%w[w w l l l d]))
       env << [let(cls, "phi " + arms.map { |l, e| "#{l} #{val(e, cls)}" }.join(", ")), cls]
     end
   end
@@ -202,7 +212,7 @@ class Fuzz
     @lines << head
     at = @lines.length
     i = tmp
-    phis = Array.new(@r.rand(6)) { pick(%w[w w l l l d s]) }.map { |c| [tmp, c, val(env, c)] }
+    phis = Array.new(@r.rand(6)) { flat(pick(%w[w w l l l d s])) }.map { |c| [tmp, c, val(env, c)] }
     e = env + [[i, "w"]] + phis.map { |v, c, _| [v, c] }
     @r.rand(3).times { instruction(e) }
     turns = @r.rand(1..8)
@@ -306,14 +316,14 @@ class Fuzz
 
   def function
     @lines = ["@s", *(["  ehtype 1 $_ZTIi", "  ehtype 2 $_ZTIl", "  ehnothrow $__cxa_begin_catch $__cxa_end_catch"] if @pads),
-              "  %fr =l alloc16 256", "  %dep1 =w sub %dep, 1", "  %over =w cslew %dep, 0"]
-    @entry = PARAMS.map(&:dup)
+              "  %fr =#{@p} alloc16 256", "  %dep1 =w sub %dep, 1", "  %over =w cslew %dep, 0"]
+    @entry = @params.map(&:dup)
     8.times do
-      cls = pick(%w[w l l d])
+      cls = flat(pick(%w[w l l d]))
       @entry << [let(cls, "#{pick(%w[add sub mul])} #{val(@entry, cls)}, #{val(@entry, cls)}"), cls]
     end
     @lines.push("  jnz %over, @no, @go", "@no", "  ret %b", "@go")
-    (0...256).step(8) { |o| put("storel #{o * 7919}, #{let("l", "add %fr, #{o}", "%z#{o}")}") }
+    (0...256).step(8) { |o| put("storel #{o * 7919}, #{let(@p, "add %fr, #{o}", "%z#{o}")}") }
     env = @entry.dup
     body(env, pick([0, 1, 2, 2, 3]), true)
     hash = "0"
@@ -323,7 +333,7 @@ class Fuzz
       hash = let("l", "xor #{let("l", "mul #{hash}, 31")}, #{v}")
     end
     put("ret #{hash}")
-    name = "(w %a, l %b, d %c, s %d, w %e, l %g, l %pm, w %dep)"
+    name = "(#{@params.map { |v, c| "#{c} #{v}" }.join(", ")}, #{@p} %pm, w %dep)"
     unless @pads
       return "function l $f#{@n}#{name} {\n#{@lines.join("\n")}\n}\n" \
              "export function l $catch#{@n}#{name} {\n@s\n  %r =l call $f#{@n}#{name}\n  ret %r\n}\n"
@@ -423,8 +433,11 @@ if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
   random = Random.new(seed.to_i)
   count = count.to_i
-  il = (arch == "rv64" ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
+  il = (arch == "rv64" || arch.to_s.start_with?("i386") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
   il.gsub!("(l %e, l $_ZTI", "(l %e, l extern $_ZTI") if arch == "arm64_apple"   # (they are in a dylib, which its linker has to know)
   File.write("#{prefix}.il", il)
-  File.write("#{prefix}.c", Fuzz.driver(count))
+  c = Fuzz.driver(count)
+  # (the floats of the signatures are integers of their size)
+  c = c.gsub("double c", "long c").gsub("float g", "int g").gsub("int, long, double, float", "int, long, long, int").gsub("bits(c)", "c").gsub("bits(g)", "g") if arch.to_s.start_with?("i386")
+  File.write("#{prefix}.c", c)
 end

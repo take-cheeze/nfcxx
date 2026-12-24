@@ -6,14 +6,7 @@
 #   win-cc.rb [-O1 ...] -o OUT FILE.c FILE.s ... [-lm -lstdc++]
 require "fileutils"
 require "tmpdir"
-
-def llp64(text)
-  text.lines.map do |l|
-    next l if l.start_with?("#include")
-
-    l.gsub(/\blong\b(?:\s+long\b|\s+double\b)?/) { |t| t == "long" ? "long long" : t }.gsub(/(%[-+ #0-9.]*)l([diuxX])/, '\1ll\2')
-  end.join
-end
+require_relative "llp64"
 
 out = nil
 args = ARGV.dup

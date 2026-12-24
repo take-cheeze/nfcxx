@@ -25,7 +25,7 @@ struct Sel {
   int32_t sret = 0;
   bool allocs = false;
 
-  Sel(Module &mod, Fn &fn, Pool &p, const Machine *mc) : m(mod), f(fn), pool(p) {
+  Sel(Module &mod, Fn &fn, Pool &p, const Machine *mc) : m(mod), f(fn), pool(p), word(mc->word) {
     mf.f = &fn;
     mf.mc = mc;
     mf.cls.resize(f.tmp.size());
@@ -46,7 +46,8 @@ struct Sel {
     return (int32_t)mf.objs.size() - 1;
   }
   // (an object of whole eightbytes takes them from registers whatever its size is)
-  static uint32_t whole(uint32_t size) { return size ? (size + 7) & ~7u : 8; }
+  uint32_t whole(uint32_t size) const { return size ? (size + word - 1) & ~(word - 1) : word; }
+  const uint32_t word;              // the bytes of a register, and of a place on the stack
   int32_t loc = 0;   // of what is selected
   void push(const MIns &i) {
     cur->ins.push_back(i);
@@ -162,6 +163,7 @@ struct Sel {
   struct Taken {           // by all the arguments: registers of each kind, bytes of the stack
     int ni = 0, ns = 0;
     uint32_t stack = 0;
+    bool hidden = false;   // the address of the result is the first of the stack
   };
   struct Regs {
     int8_t ret, fret, sret, env, eh[2], copy[2];   // copy: the operands of MCopyBig
@@ -175,6 +177,7 @@ struct Sel {
     uint8_t first;         // the class
     int32_t second;        // the type (Module::types), or -1
     int8_t narrow;         // Arg::narrow
+    bool pair;             // Arg::pair
   };
   using ArgTypes = std::vector<ArgType>;
   const Regs *rg = nullptr;
@@ -229,7 +232,7 @@ struct Sel {
     o.a = use(a, cls);
     out(o);
   }
-  bool fits(uint8_t z) const { return z < 16 || !mf.nofp; }   // a copy in parts of so many bytes
+  bool fits(uint8_t z) const { return z <= word || (z == 16 && !mf.nofp); }   // a copy in parts of so many bytes
   MIns copybig(int32_t to, int32_t from, int64_t n) {
     MIns o = make(MCopyBig, L);
     o.fa = rg->copy[0];
@@ -338,7 +341,7 @@ struct Sel {
     bool hidden = rt && inmem(*rt), two = mf.mc->amode;
     Taken tk;
     ArgTypes at;
-    for (const Arg &a : c.args) at.push_back({a.cls, a.type, a.narrow});
+    for (const Arg &a : c.args) at.push_back({a.cls, a.type, a.narrow, a.pair});
     if (c.variadic) named = c.named;
     std::vector<Place> pl = places(at, hidden, &tk);
     named = INT32_MAX;
@@ -398,12 +401,27 @@ struct Sel {
         }
       } else {
         int32_t v = newv(L);
-        where(v, [&](const MIns &x) { made.push_back(x); });
-        ci.uses.emplace_back(v, rg->sret);
+        if (tk.hidden) {
+          MIns st = make(MStore, L);
+          st.size = 8;
+          st.a = v;
+          st.mem.on = true;
+          st.mem.out = 0;
+          stores.push_back(st);
+          where(v, [&](const MIns &x) { stores.push_back(x); });
+          ci.pop = !m.opt.regparm;
+        } else {
+          where(v, [&](const MIns &x) { made.push_back(x); });
+          ci.uses.emplace_back(v, rg->sret);
+        }
       }
     } else if (i.to && need[i.to]) {
       o.d = i.to;
       o.fd = isfp(i.cls) ? rg->fret : rg->ret;
+    }
+    if (i.to && i.to == upper.first) {   // (ia32: a long)
+      (o.d ? o.d2 : o.d) = upper.second;
+      (o.d2 ? o.fd2 : o.fd) = RDX;
     }
     for (size_t k = 0; k < c.args.size(); k++) {
       const Arg &a = c.args[k];
@@ -510,9 +528,10 @@ struct Sel {
     if (i.a < 0 && f.con[~i.a].sym >= 0 && f.con[~i.a].v == 0 && !f.con[~i.a].thread) {
       ci.sym = f.con[~i.a].sym;
       ci.plt = f.con[~i.a].ext;
-    } else {
+    } else if (word == 4)
+      o.a = use(i.a, L), o.amem = true;
+    else
       ci.uses.emplace_back(use(i.a, L), mf.mc->itmp);
-    }
     mf.calls[idx] = std::move(ci);
     mf.hascall = true;
     push(o);
@@ -524,7 +543,10 @@ struct Sel {
 
   void instruction(const Ins &i, int32_t p, bool tail) {
     switch (i.op) {
-      case Nop: case Cmpxchg0: case Ehptr: case Ehsel: return;
+      case Nop: case Cmpxchg0: case Ehptr: case Ehsel: case Rethi: return;
+      case Callhi:
+        if (need[i.to]) upper = {i.a, i.to};
+        return;
       case Store: return store(i, p);
       case Blit: return blit(i);
       case Call: return call(i, tail);
@@ -569,13 +591,13 @@ struct Sel {
     if (!n || b.ins[n - 1].op != Call) return false;
     const Ins &i = b.ins[n - 1];
     const CallInfo &c = f.calls[i.aux];
-    if (c.rettype >= 0) return false;
+    if (c.rettype >= 0 || (word == 4 && (i.a >= 0 || f.con[~i.a].sym < 0))) return false;   // (ia32: no register is left for the address)
     if (i.a < 0 && f.con[~i.a].sym >= 0)   // (they read this frame)
       if (const std::string &s = m.syms[f.con[~i.a].sym]; s == "__pathb_retaddr" || s == "__pathb_frameaddr") return false;
     if (b.jarg ? b.jarg != i.to || (isfp(i.cls) ? i.cls != f.ret : isfp(f.ret)) : i.to && need[i.to]) return false;
     Taken tk;
     ArgTypes at;
-    for (const Arg &a : c.args) at.push_back({a.cls, a.type, a.narrow});
+    for (const Arg &a : c.args) at.push_back({a.cls, a.type, a.narrow, a.pair});
     if (c.variadic) named = c.named;
     std::vector<Place> pl = places(at, false, &tk);
     named = INT32_MAX;
@@ -592,6 +614,7 @@ struct Sel {
       if (s == n) return true;
     return false;
   }
+  std::pair<Ref, Ref> upper{0, 0};   // ia32: a call whose result's high half is needed, and that half
   int32_t over = -1;   // the variadic arguments on the caller's stack
 
   void run() {
@@ -641,8 +664,10 @@ struct Sel {
     Ref env = 0;
     for (Param &p : f.params)
       if (p.env) env = p.r;
-      else ps.push_back(p), at.push_back({p.cls, p.type, p.narrow});
+      else ps.push_back(p), at.push_back({p.cls, p.type, p.narrow, p.pair});
+    if (word == 4 && f.variadic) named = 0;
     std::vector<Place> pl = places(at, hidden, &tk);
+    named = INT32_MAX;
     for (size_t k = 0; k < ps.size(); k++)
       if (pl[k].ptr) ps[k].type = -1;   // (an address like another)
     mf.nofp = m.opt.nofp;
@@ -659,12 +684,21 @@ struct Sel {
         mf.vaobj = newobj(rg->vasize, 16);
         if (rg->vabelow) mf.objs[mf.vaobj].incoming = true, mf.objs[mf.vaobj].off = -(int32_t)rg->vasize;
       }
-      over = newobj(8, 8);
+      over = newobj(word, word);
       mf.objs[over].incoming = true;
-      mf.objs[over].off = (int32_t)((tk.stack + 7) & ~7u);
+      mf.objs[over].off = (int32_t)((tk.stack + word - 1) & ~(word - 1));
       if (rg->shadow) mf.vaint = tk.ni, mf.objs[over].off = 8 * tk.ni;
     }
-    if (hidden) mf.params.emplace_back(sret = newv(L), rg->sret);
+    if (hidden) {
+      sret = newv(L);
+      if (tk.hidden) {
+        int32_t o = mf.home[sret] = newobj(word, word);
+        mf.objs[o].incoming = true;
+        mf.objs[o].off = 0;
+        mf.pop = !m.opt.regparm;
+      } else
+        mf.params.emplace_back(sret, rg->sret);
+    }
     std::vector<MIns> entry;
     for (size_t k = 0; k < ps.size(); k++) {
       if (ps[k].type < 0) continue;
@@ -751,6 +785,11 @@ struct Sel {
           }
         } else if (b.jarg && f.ret != None) {
           ci.uses.emplace_back(use(b.jarg, f.ret), isfp(f.ret) ? rg->fret : rg->ret);
+          for (size_t q = b.ins.size(); word == 4 && q-- > 0;)
+            if (b.ins[q].op == Rethi) {
+              ci.uses.emplace_back(use(b.ins[q].a, W), (int8_t)RDX);
+              break;
+            }
         }
         mf.calls[idx] = std::move(ci);
         push(o);
@@ -809,7 +848,7 @@ struct Sel {
             } else
               mf.params.emplace_back(ps[q].r, r);
           } else if (need[ps[q].r]) {
-            int32_t o = newobj(8, 8);
+            int32_t o = newobj(word, word);
             mf.objs[o].incoming = true;
             mf.objs[o].off = pl[q].off;
             if (pl[q].size < 8) {   // (packed: it is no slot of a register's size)

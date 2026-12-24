@@ -123,7 +123,7 @@ int main(int argc, char **argv) {
   std::string path = "qbe", outfile = "-";
   std::vector<std::string> args, files;
   Module m;
-  bool whole = false;
+  bool whole = false, other = false, code16 = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a.compare(0, 6, "--qbe=") == 0) path = a.substr(6);
@@ -134,7 +134,9 @@ int main(int argc, char **argv) {
       m.opt.apple = t == "arm64_apple";
       m.opt.arch = t == "arm64" || m.opt.apple ? A64 : t == "rv64" ? R64 : X64;
       m.opt.win = t == "amd64_win";
-      whole = t != "amd64_sysv" && !m.opt.win && t != "arm64" && t != "rv64" && !m.opt.apple;
+      m.opt.regparm = t == "i386_regparm3";
+      m.opt.ia32 = t == "i386" || m.opt.regparm;
+      other = t != "amd64_sysv" && !m.opt.win && !m.opt.ia32 && t != "arm64" && t != "rv64" && !m.opt.apple;
       args.push_back("-t");
       args.push_back(t);
     } else if (a == "-U" || a == "-p" || a == "-V" || a == "-F" || a == "-Y" || a == "-R" || a == "-C") {
@@ -150,14 +152,18 @@ int main(int argc, char **argv) {
       if (a == "-n") m.opt.nofp = true;
       else if (a == "-A") m.opt.abs = true;
       else if (a == "-S") m.opt.nosib = true;
+      else if (a == "-m16") code16 = true;   // (real mode: gas adds the size prefixes)
       else if (a == "-G" && i + 1 < argc) {
         args.push_back(argv[++i]);
         m.opt.guard = args.back() == "all" ? 2 : 1;
       } else whole = true;
     }
   }
+  m.opt.code16 = code16;
+  whole = whole || other || (code16 && !m.opt.ia32);
   if (m.opt.arch != X64) m.opt.vec = m.opt.abs = false;
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
+  if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
   std::string env = getenv("NFCXX_PATHB_CG") ? getenv("NFCXX_PATHB_CG") : "";
   bool strict = env.find("strict") != env.npos, stats = env.find("stats") != env.npos;
   std::string only = getenv("NFCXX_PATHB_CG_ONLY") ? getenv("NFCXX_PATHB_CG_ONLY") : "";   // (for a search: from, to)
@@ -195,6 +201,7 @@ int main(int argc, char **argv) {
           f.file = src.cur;
           build_cfg(f);
           make_ssa(f);
+          if (m.opt.ia32) split_longs(m, f);
           optimize(f, m.opt);
           MFn mf = select(m, f, pool);
           allocate(mf);
@@ -225,6 +232,7 @@ int main(int argc, char **argv) {
   if (whole || need) {
     if (int st = qbe(path, args, whole ? in : rest, out)) return st;
   } else {
+    if (code16) out = ".code16gcc\n";
     for (size_t k = 0; k < src.name.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.name[k] + "\n";
     if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
   }

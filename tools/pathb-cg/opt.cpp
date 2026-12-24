@@ -268,7 +268,8 @@ int64_t trunc(int64_t v, uint8_t c) { return c == W ? (int64_t)(int32_t)v : v; }
 struct Opt {
   Fn &f;
   std::vector<Ref> rep;   // what a temporary is replaced by (0: itself)
-  explicit Opt(Fn &fn) : f(fn), rep(fn.tmp.size(), 0) {}
+  const uint8_t P;        // the class of an address
+  Opt(Fn &fn, uint8_t p) : f(fn), rep(fn.tmp.size(), 0), P(p) {}
 
   Ref find(Ref r) {
     while (r > 0 && r < (Ref)rep.size() && rep[r]) r = rep[r];
@@ -286,10 +287,10 @@ struct Opt {
     return r;
   }
   // The class that I uses its first (or second) operand with.
-  static uint8_t uclass(const Ins &i, bool second) {
+  uint8_t uclass(const Ins &i, bool second) {
     switch (i.op) {
-      case Store: return second || i.size == 8 ? L : W;
-      case Load: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : L;
+      case Store: return second ? P : i.size == 8 ? L : W;
+      case Load: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : P;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
       case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
@@ -358,6 +359,10 @@ struct Opt {
       case Or: v = ua | ub; break;
       case Xor: v = ua ^ ub; break;
       case Neg: v = 0 - ua; break;
+      case Mulh:
+        if (!w) return false;
+        v = i.sign ? (uint64_t)((sa * sb) >> 32) : (ua * ub) >> 32;
+        break;
       case Shl: v = ua << sh; break;
       case Shr: v = ua >> sh; break;
       case Sar: v = (uint64_t)(sa >> sh); break;
@@ -513,6 +518,7 @@ struct Opt {
           return sh ? 0 : f.number(0);
         }
         return 0;
+      case Mulh: return nb && k == 0 ? f.number(0) : 0;
       case Div:
         if (nb && k == 1) return width(i, i.a);
         return 0;
@@ -593,7 +599,7 @@ struct Opt {
     *off = 0;
     for (r = find(r); r > 0; r = find(r)) {
       Ins *d = def(r);
-      if (!d || d->op != Add || d->cls != L || !f.isnum(find(d->b))) break;
+      if (!d || d->op != Add || d->cls != P || !f.isnum(find(d->b))) break;
       *off += f.num(find(d->b));
       r = d->a;
     }
@@ -603,6 +609,7 @@ struct Opt {
       *off += c.v;
       r = -(Ref)c.sym - 1;
     }
+    if (P == W) *off = (int32_t)*off;
     *root = r;
     return r != 0;
   }
@@ -651,7 +658,7 @@ struct Opt {
         if (h.val < 0) return find(h.val, i.cls);
         return f.tmp[h.val].cls == i.cls ? h.val : 0;
       } else if (i.size == 4 && i.cls == W) {
-        return h.val < 0 ? f.isnum(h.val) ? f.number((int32_t)f.num(h.val)) : 0 : f.tmp[h.val].cls == W ? h.val : 0;
+        return h.val < 0 ? f.isnum(h.val) ? f.number((int32_t)f.num(h.val)) : P == W ? h.val : 0 : f.tmp[h.val].cls == W ? h.val : 0;
       } else {
         i.op = Ext;
         i.acls = W;
@@ -766,7 +773,7 @@ struct Opt {
         if (i.op == Call) {
           CallInfo &c = f.calls[i.aux];
           c.env = find(c.env);
-          for (Arg &a : c.args) a.r = find(a.r, a.type >= 0 ? (uint8_t)L : a.cls);
+          for (Arg &a : c.args) a.r = find(a.r, a.type >= 0 ? P : a.cls);
           barrier();
           continue;
         }
@@ -832,7 +839,7 @@ struct Opt {
   bool changed = false;
   static bool pure(uint8_t op) {
     switch (op) {
-      case Nop: case Load: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
+      case Nop: case Load: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
     }
     return true;
   }
@@ -923,7 +930,7 @@ struct Opt {
       } while (pw <= nc * (ud - (uint64_t)(pw % ud)));
       uint64_t M = (uint64_t)((pw + ud - (uint64_t)(pw % ud)) / ud);
       int s = p - n;
-      if (w) {
+      if (w && P == L) {
         int64_t mm = (int64_t)(int32_t)(uint32_t)M;
         Ref xl = ext(out, x, true);
         Ref h = put(out, Mul, L, xl, f.number(mm));
@@ -936,12 +943,13 @@ struct Opt {
         Ref t = put(out, Shr, W, x, f.number(31));
         q = put(out, Add, W, h, t, qto);
       } else {
-        Ref h = put(out, Mulh, L, x, f.number((int64_t)M));
+        int64_t mm = trunc((int64_t)M, i.cls);
+        Ref h = put(out, Mulh, i.cls, x, f.number(mm));
         out.back().sign = true;
-        if ((int64_t)M < 0) h = put(out, Add, L, h, x);
-        if (s) h = put(out, Sar, L, h, f.number(s));
-        Ref t = put(out, Shr, L, x, f.number(63));
-        q = put(out, Add, L, h, t, qto);
+        if (mm < 0) h = put(out, Add, i.cls, h, x);
+        if (s) h = put(out, Sar, i.cls, h, f.number(s));
+        Ref t = put(out, Shr, i.cls, x, f.number(n - 1));
+        q = put(out, Add, i.cls, h, t, qto);
       }
     } else {
       // an inverse of n + 1 bits needs an addition that may overflow, unless d is even
@@ -956,7 +964,7 @@ struct Opt {
       while (s > 0 && lo / 2 < hi / 2) lo /= 2, hi /= 2, s--;
       if (hi >> n) return w ? wide(i, out, x, ud, l, qto, rem) : false;
       uint64_t M = (uint64_t)hi;
-      if (w) {
+      if (w && P == L) {
         Ref xl = ext(out, x, false);
         // (M has up to 32 bits: the product is exact in 64)
         Ref h = put(out, Mul, L, xl, f.number((int64_t)M));
@@ -968,9 +976,9 @@ struct Opt {
           return true;
         }
       } else {
-        Ref h = put(out, Mulh, L, x, f.number((int64_t)M));
+        Ref h = put(out, Mulh, i.cls, x, f.number(trunc((int64_t)M, i.cls)));
         out.back().sign = false;
-        q = put(out, Shr, L, h, f.number(s), qto);
+        q = put(out, Shr, i.cls, h, f.number(s), qto);
       }
     }
     if (rem) {
@@ -982,9 +990,12 @@ struct Opt {
   // w: the inverse has 33 bits: q = (((x - h) >> 1) + h) >> (l - 1), h the high half of the product with its low 32
   bool wide(const Ins &i, std::vector<Ins> &out, Ref x, uint64_t ud, int l, Ref qto, bool rem) {
     uint64_t M = (uint64_t)((((unsigned __int128)1 << (32 + l)) + ud - 1) / ud) & 0xffffffffull;
-    Ref xl = ext(out, x, false);
-    Ref h = put(out, Mul, L, xl, f.number((int64_t)M));
-    h = put(out, Shr, L, h, f.number(32));
+    Ref h;
+    if (P == W) h = put(out, Mulh, W, x, f.number(trunc((int64_t)M, W)));
+    else {
+      h = put(out, Mul, L, ext(out, x, false), f.number((int64_t)M));
+      h = put(out, Shr, L, h, f.number(32));
+    }
     Ref t = put(out, Sub, W, x, h);
     t = put(out, Shr, W, t, f.number(1));
     t = put(out, Add, W, t, h);
@@ -1199,7 +1210,7 @@ void prune_edges(Fn &f) {
 
 void optimize(Fn &f, const Options &opt) {
   {
-    Opt o(f);
+    Opt o(f, opt.ptr());
     o.gvn();
     if (o.changed) {
       prune_edges(f);
@@ -1207,7 +1218,7 @@ void optimize(Fn &f, const Options &opt) {
     }
   }
   {
-    Opt o(f);
+    Opt o(f, opt.ptr());
     o.divisions();
     o.rep.resize(f.tmp.size(), 0);
     o.gvn();
@@ -1217,14 +1228,14 @@ void optimize(Fn &f, const Options &opt) {
       repair(f);
     }
   }
-  if (ifconvert(f, opt.arch != R64)) {
+  if (ifconvert(f, opt.arch != R64 && !opt.ia32)) {
     repair(f);
     place(f);
   }
   if (vectorize(f, opt)) {
     repair(f);
     place(f);
-    Opt o(f);
+    Opt o(f, opt.ptr());
     o.gvn();
     if (o.changed) {
       prune_edges(f);
@@ -1233,7 +1244,7 @@ void optimize(Fn &f, const Options &opt) {
   }
   if (opt.arch == R64) {
     place(f);
-    Opt(f).widths();
+    Opt(f, L).widths();
   }
   count_uses(f);
 }

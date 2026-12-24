@@ -40,6 +40,7 @@ enum Op : uint8_t {
   Cast, Copy, Alloc, Call, Blit, Xadd, Cmpxchg0, Cmpxchg1, Mulh,
   Vastart,               // a: the va_list
   Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
+  Callhi, Rethi,         // ia32: the high half of the result of the call a (its low half), and of what the function returns
   Select,                // aux (a Ref): the condition; a when it is not 0, else b
   Tlv,                   // the address of the thread-local variable aux (Module::syms), which Apple's systems have a function for
   Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
@@ -72,6 +73,7 @@ struct Arg {
   int32_t type;          // an aggregate (Module::types), or -1; r is then its address
   Ref r;
   int8_t narrow = 0;     // (sb, ub, sh, uh) its bytes, negative when it is signed; 0: those of its class
+  bool pair = false;     // ia32: the low half of a long, whose high half is the next one
 };
 // Where an exception goes that leaves a call: on through the function, to a landing pad (Blk::eh), nowhere (std::terminate: the call is
 // in no call site), or it is known to throw none.
@@ -141,6 +143,7 @@ struct Param {
   Ref r;
   bool env;
   int8_t narrow = 0;     // Arg::narrow
+  bool pair = false;     // Arg::pair
 };
 
 struct Tmp {
@@ -202,6 +205,10 @@ struct Options {
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple: Mach-O, and Apple's calling convention
   bool win = false;              // amd64_win: PE, and the calling convention of Windows
+  bool ia32 = false;             // i386: words are the only class behind split_longs
+  bool code16 = false;           // i386: real mode, whose code has to be small: no aligned loops
+  bool regparm = false;          // i386_regparm3: gcc's -mregparm=3
+  uint8_t ptr() const { return ia32 ? W : L; }   // the class of an address
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
 
@@ -233,6 +240,9 @@ void build_cfg(Fn &f);
 void make_ssa(Fn &f);
 void optimize(Fn &f, const Options &opt);
 
+// long.cpp
+void split_longs(Module &m, Fn &f);   // ia32
+
 // vec.cpp
 bool vectorize(Fn &f, const Options &opt);
 
@@ -257,6 +267,8 @@ struct Machine {
   int8_t itmp, ftmp;     // the moves' own; a call's address goes in itmp
   bool amode;            // instructions read and write memory and slots, and store any constant
   RegSet near = 0;       // those with the shorter instructions, taken first, the highest of them before the others
+  uint8_t word = 8;      // the bytes of a register
+  RegSet byte = 0;       // those whose low byte is a register too, when not all are
   RegSet clobber() const { return (regs[0] | regs[1]) & ~saved; }
 };
 enum Arch : uint8_t { X64, A64, R64 };
@@ -264,6 +276,8 @@ constexpr Machine Mx64{X64, {bits(0, 15) & ~(bit(RSP) | bit(RBP) | bit(R11)), bi
                        bit(RBX) | bits(R12, R15), R11, FP0 + 15, true};
 // Windows: xmm5 is the moves' own, as a call keeps xmm15 there (and all of the 16 bytes)
 constexpr Machine Mw64{X64, {Mx64.regs[0], bits(FP0, FP0 + 15) & ~bit(FP0 + 5)}, {13, 15}, bit(RBX) | bit(RSI) | bit(RDI) | bits(R12, R15) | bits(FP0 + 6, FP0 + 15), R11, FP0 + 5, true};
+// 32 bits: no register is the moves' own (31 is none). One between two places is a push and a pop, a cycle of them exchanges.
+constexpr Machine Mi32{X64, {bits(0, 7) & ~(bit(RSP) | bit(RBP)), 0}, {6, 0}, bit(RBX) | bit(RSI) | bit(RDI), 31, 31, true, 0, 4, bits(0, 3)};
 // (x16 is the moves', x17 the emitter's, x18 the platform's)
 constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {26, 31}, bits(19, 28) | bits(FP0 + 8, FP0 + 15), 16, FP0 + 31, false};
 // (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
@@ -347,6 +361,7 @@ struct MCallInfo {
   int32_t sym = -1;
   int64_t off = 0;
   bool plt = false, variadic = false, tail = false;
+  bool pop = false;              // ia32: the callee takes the address of the result off the stack
   int nfp = 0;
   uint8_t eh = EhThrough;
   struct Into { int8_t r; int32_t slot, disp; uint8_t size; };
@@ -400,6 +415,7 @@ struct MFn {
   int32_t vaobj = -1;            // where the registers of the variadic arguments are kept, from these on
   int vaint = 0, vafp = 0;
   bool nofp = false, guard = false;
+  bool pop = false;              // MCallInfo::pop, of this function
   size_t locals = 0;             // the objects before the allocator's slots
 };
 

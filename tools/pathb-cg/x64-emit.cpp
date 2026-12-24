@@ -13,9 +13,12 @@ const char *const Names[16][4] = {
 const char *const Cond[16] = {"o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"};
 
 struct X64Emit : Emit {
-  using Emit::Emit;
+  const bool ia32;
+  const char *const q;   // the suffix of what is as wide as a register
+  X64Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : Emit(mod, fn, s, rf, l), ia32(mod.opt.ia32), q(ia32 ? "l " : "q ") {}
   void r(int g, int size) {   // a register + 1
     g--;
+    if (ia32 && size == 8) size = 4;
     o += '%';
     if (isfreg(g)) {
       t("xmm");
@@ -23,14 +26,14 @@ struct X64Emit : Emit {
     } else
       t(Names[g][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3]);
   }
-  static char suf(int size) { return size == 1 ? 'b' : size == 2 ? 'w' : size == 4 ? 'l' : 'q'; }
+  char suf(int size) const { return ia32 && size == 8 ? 'l' : size == 1 ? 'b' : size == 2 ? 'w' : size == 4 ? 'l' : 'q'; }
   static const char *fsuf(int size) { return size == 4 ? "ss" : "sd"; }
   void place(int32_t obj, int64_t disp) {
     const FrameObj &x = f.objs[obj];
     int64_t d = disp + x.off;
-    if (x.incoming) d += leaf ? frame + 8 : 16;
+    if (x.incoming) d += ia32 ? 8 : leaf ? frame + 8 : 16;
     if (d) n(d);
-    t(leaf ? "(%rsp" : "(%rbp");
+    t(ia32 ? "(%ebp" : leaf ? "(%rsp" : "(%rbp");
   }
   void mem(const Mem &a) {
     if (a.fcon >= 0) {
@@ -45,12 +48,13 @@ struct X64Emit : Emit {
         if (a.disp > 0) o += '+';
         n(a.disp);
       }
-      t("(%rip)");
-      return;
-    }
-    if (a.out >= 0) {
-      if (a.out + a.disp) n(a.out + a.disp);
-      t("(%rsp");
+      if (!ia32) t("(%rip)");
+      if (!ia32 || (!a.base && !a.index)) return;
+      o += '(';
+      if (a.base) r(a.base, 8);
+    } else if (a.out >= 0) {
+      if (a.out + a.disp + pushed) n(a.out + a.disp + pushed);
+      t(ia32 ? "(%esp" : "(%rsp");
     } else if (a.slot >= 0)
       place(a.slot, a.disp);
     else {
@@ -68,6 +72,7 @@ struct X64Emit : Emit {
     }
     o += ')';
   }
+  int32_t pushed = 0;   // (ia32) the bytes on the stack above where it is
   void rm(int32_t x, int size) {   // a register or a slot
     if (x > 0) return r(x, size);
     place(-x - 1, 0);
@@ -87,6 +92,87 @@ struct X64Emit : Emit {
     o += suf(size);
     o += ' ';
   }
+  // ia32: a register with a low byte, which the address has no use of
+  static int spare(const Mem &a) {
+    int g = RAX + 1;
+    while (g == a.base || g == a.index) g++;
+    return g;
+  }
+  static bool low(int g) { return g <= RBX + 1; }
+  void swap(int x, int y) { t("\txchgl "), r(x, 4), comma(), r(y, 4), nl(); }
+  // What of ia32 differs from x86-64 by more than the names; false: nothing does. A register without a low byte is exchanged with one that has
+  // it, which leaves the flags.
+  bool ins32(const MIns &i) {
+    switch (i.op) {
+      case MMov:
+        if (i.d > 0 || i.a > 0) return false;
+        t("\tpushl "), rm(i.a, 4), t("\n\tpopl "), rm(i.d, 4), nl();
+        return true;
+      case MImm:
+        if (i.d > 0) return false;
+        t("\tmovl $"), n((int32_t)i.imm), comma(), rm(i.d, 4), nl();
+        return true;
+      case MLea:
+        if (i.mem.sym >= 0 && !i.mem.base && !i.mem.index) {
+          t("\tmovl $"), mem(i.mem), comma(), rm(i.d, 4), nl();
+          return true;
+        }
+        if (i.d > 0) return false;
+        t("\tpushl %eax\n\tleal "), pushed = 4, mem(i.mem), pushed = 0, t(", %eax\n\tmovl %eax, "), rm(i.d, 4), t("\n\tpopl %eax\n");
+        return true;
+      case MXchg:
+        if (i.d <= 0 || i.a <= 0) return false;
+        swap(i.d, i.a);
+        return true;
+      case MStore: case MAluMem: {
+        if (i.size != 1 || i.hasimm || low(i.a)) return false;
+        MIns j = i;
+        j.a = spare(i.mem);
+        if (j.mem.base == i.a) j.mem.base = j.a;
+        if (j.mem.index == i.a) j.mem.index = j.a;
+        swap(j.a, i.a), ins(j, false), swap(j.a, i.a);
+        return true;
+      }
+      case MExt: {
+        if (i.size != 1 || low(i.a)) return false;
+        MIns j = i;
+        if (low(i.d)) j.a = i.d, move(i.d, i.a, 4), ins(j, false);
+        else {
+          move(i.d, i.a, 4);
+          if (!i.sign) op("and", 4), t("$255, "), r(i.d, 4), nl();
+          else
+            for (const char *x : {"shl", "sar"}) op(x, 4), t("$24, "), r(i.d, 4), nl();
+        }
+        return true;
+      }
+      case MSet: {
+        if (low(i.d)) return false;
+        MIns j = i;
+        j.d = RAX + 1;
+        swap(j.d, i.d), ins(j, false), swap(j.d, i.d);
+        return true;
+      }
+      case MTest:   // (the low byte would have been enough)
+        if (i.sz != 1 || i.memfirst || i.a <= 0 || low(i.a)) return false;
+        t("\ttestl $"), n(i.imm), comma(), r(i.a, 4), nl();
+        return true;
+      case MAlloca:
+        t("\tsubl ");
+        if (i.hasimm) o += '$', n(i.imm);
+        else r(i.a, 4);
+        t(", %esp\n");
+        if (f.outsize) t("\tleal "), n((f.outsize + 15) & ~15u), t("(%esp), ");
+        else t("\tmovl %esp, ");
+        r(i.d, 4), nl();
+        return true;
+      case MCopyBig:
+        t("\tmovl $"), n(i.imm >> 2), t(", %ecx\n\trep movsl\n");
+        if (i.imm & 2) t("\tmovsw\n");
+        if (i.imm & 1) t("\tmovsb\n");
+        return true;
+    }
+    return false;
+  }
   void move(int d, int s, int size) {
     if (d == s) return;
     if (isfreg(d - 1)) {
@@ -105,7 +191,7 @@ struct X64Emit : Emit {
 
   // (the result of an operation on words has zeros in its high half, which its uses rely on)
   void narrow(int d, int s, int size) {
-    if (d != s || size != 4) return move(d, s, size);
+    if (d != s || size != 4 || ia32) return move(d, s, size);
     t("\tmovl ");
     r(s, 4);
     comma();
@@ -126,17 +212,17 @@ struct X64Emit : Emit {
     }
     if (cfi && state) t("\t.cfi_remember_state\n");
     if (pops()) {
-      if (int32_t k = frame - 8 * (int32_t)saves.size()) t("\taddq $"), n(k), t(", %rsp\n");
-      for (size_t k = saves.size(); k-- > 0;) t("\tpopq "), r(saves[k].first + 1, 8), nl();
-      t("\tpopq %rbp\n");
+      if (int32_t k = frame - f.mc->word * (int32_t)saves.size()) t("\tadd"), t(q), o += '$', n(k), comma(), r(RSP + 1, 8), nl();
+      for (size_t k = saves.size(); k-- > 0;) t("\tpop"), t(q), r(saves[k].first + 1, 8), nl();
+      t("\tpop"), t(q), r(RBP + 1, 8), nl();
       if (cfi) t("\t.cfi_def_cfa %rsp, 8\n");
       return;
     }
     for (auto &s : fsaves) t("\tmovaps "), n(s.second), t(leaf ? "(%rsp), " : "(%rbp), "), r(s.first + 1, 16), nl();
     for (auto &s : saves) {
-      t("\tmovq ");
+      t("\tmov"), t(q);
       n(s.second);
-      t(leaf ? "(%rsp), " : "(%rbp), ");
+      t(ia32 ? "(%ebp), " : leaf ? "(%rsp), " : "(%rbp), ");
       r(s.first + 1, 8);
       nl();
     }
@@ -153,6 +239,7 @@ struct X64Emit : Emit {
   }
 
   void ins(const MIns &i, bool last) {
+    if (ia32 && ins32(i)) return;
     switch (i.op) {
       case MMov: return move(i.d, i.a, i.sz);
       case MFmov:
@@ -176,9 +263,9 @@ struct X64Emit : Emit {
           r(i.d, 4);
           return nl();
         }
-        if (i.sz == 4 || (i.imm > 0 && i.imm <= 0xffffffffll)) {
+        if (i.sz == 4 || ia32 || (i.imm > 0 && i.imm <= 0xffffffffll)) {
           t("\tmovl $");
-          n(i.imm);
+          n(ia32 ? (int32_t)i.imm : i.imm);
           comma();
           r(i.d, 4);
           return nl();
@@ -190,7 +277,7 @@ struct X64Emit : Emit {
         return nl();
       case MLea: {
         const Mem &a = i.mem;
-        if (a.sym >= 0 && m.opt.abs) {
+        if (a.sym >= 0 && m.opt.abs && !ia32) {
           t("\tmovq $");
           o += m.syms[a.sym];
           if (a.disp > 0) o += '+';
@@ -422,7 +509,7 @@ struct X64Emit : Emit {
         return nl();
       case MVec: {
         bool w = i.size == W, ps = i.size == S, fp = isfp(i.size);
-        const char *q = w ? "d " : "q ";
+        const char *lane = w ? "d " : "q ";
         const char *name = nullptr;
         switch (i.cc) {
           case VAdd: name = fp ? "add" : "padd"; break;
@@ -458,7 +545,7 @@ struct X64Emit : Emit {
           t(name);
           if (fp) t(ps ? "ps " : "pd ");
           else if (i.cc == VMul) t("dq ");
-          else if (o.back() != ' ') t(q);
+          else if (o.back() != ' ') t(lane);
           if (i.hasimm) o += '$', n(i.imm);
           else r(i.b, 16);
         }
@@ -516,7 +603,7 @@ struct X64Emit : Emit {
         return nl();
       case MCall: {
         const MCallInfo &c = f.calls[i.call];
-        if (c.variadic && !win) {
+        if (c.variadic && !win && !ia32) {
           t(c.nfp ? "\tmovl $" : "\txorl %eax, %eax\n");
           if (c.nfp) {
             n(c.nfp);
@@ -525,20 +612,23 @@ struct X64Emit : Emit {
         }
         if (c.tail) epilogue(!last);
         bool site = eh && callsite(c.eh, pad);
-        t(c.tail ? "\tjmp " : "\tcallq ");
+        t(c.tail ? "\tjmp " : ia32 ? "\tcalll " : "\tcallq ");
         if (c.sym >= 0) {
           o += m.syms[c.sym];
           if (c.plt && !win) t("@plt");
-        } else
+        } else if (ia32)
+          o += '*', rm(i.a, 4);
+        else
           t("*%r11");
         nl();
+        if (c.pop) t("\tsubl $4, %esp\n");
         if (site) mark("e", sites.back().e), t(":\n");
         if (c.tail) restore(!last);
         return;
       }
       case MXchg:   // (without a register: rare)
         for (int k = 0; k < 4; k++) {
-          t(k < 2 ? "\tpushq " : "\tpopq ");
+          t(k < 2 ? "\tpush" : "\tpop"), t(q);
           rm(k & 1 ? i.a : i.d, 8);
           nl();
         }
@@ -640,6 +730,7 @@ struct X64Emit : Emit {
   void layout() {
     uint32_t low = f.outsize;   // from rsp upwards: the outgoing arguments, the objects, the saved registers
     uint32_t at = 0;
+    const uint32_t up = ia32 ? 8 : 0;   // from the frame's base to a multiple of 16
     // the small objects next to the frame's base (short displacements), the largest at its far end
     std::vector<int32_t> ord;
     for (size_t k = 0; k < f.objs.size(); k++)
@@ -652,7 +743,7 @@ struct X64Emit : Emit {
     for (int g = XMM0; g < XMM0 + 16; g++)
       if (f.used & f.mc->saved & bit(g)) fs.push_back(g);
     if (!leaf) {
-      for (int g : cs) saves.emplace_back(g, -(int32_t)(at += 8));
+      for (int g : cs) saves.emplace_back(g, -(int32_t)(at += f.mc->word));
       if (!fs.empty()) at = (at + 15) & ~15u;
       for (int g : fs) fsaves.emplace_back(g, -(int32_t)(at += 16));
       if (f.guard) {   // below it the objects, the largest first, and then the values: what overflows meets the guard first
@@ -664,11 +755,17 @@ struct X64Emit : Emit {
       }
       for (int32_t k : ord) {
         FrameObj &x = f.objs[k];
-        at = (at + x.size + x.align - 1) & ~(x.align - 1);
+        at = ((at + up + x.size + x.align - 1) & ~(x.align - 1)) - up;
         x.off = -(int32_t)at;
       }
       // (what is allocated later goes between the outgoing arguments and the rest: they have a multiple of 16)
-      frame = (int32_t)((at + (f.dynamic ? (low + 15) & ~15u : low) + 15) & ~15u);
+      frame = (int32_t)(((at + up + (f.dynamic ? (low + 15) & ~15u : low) + 15) & ~15u) - up);
+      if (ia32 && !low && !f.dynamic && at == f.mc->word * (uint32_t)saves.size()) {   // nothing to align the stack for
+        bool calls = false;
+        for (const MBlk &b : f.blk)
+          for (const MIns &i : b.ins) calls = calls || i.op == MCall;
+        if (!calls) frame = (int32_t)at;
+      }
     } else {
       for (int32_t k : ord) {
         FrameObj &x = f.objs[k];
@@ -687,12 +784,18 @@ struct X64Emit : Emit {
   void run() {
     layout();
     begin(".balign 16\n");
-    t("\tendbr64\n");
+    if (ia32) {
+      auto eight = [](uint8_t &x) { if (x == 8) x = 4; };
+      for (MBlk &b : f.blk)
+        for (MIns &i : b.ins) eight(i.sz), eight(i.size);
+    } else
+      t("\tendbr64\n");
     if (win && f.f->variadic && !leaf) {   // (to where the others are)
       static const int8_t Int[4] = {RCX, RDX, R8, R9};
       for (int k = f.vaint; k < 4; k++) t("\tmovq "), r(Int[k] + 1, 8), comma(), n(8 + 8 * k), t("(%rsp)\n");
     }
-    if (!leaf) {
+    if (ia32) t("\tpushl %ebp\n\tmovl %esp, %ebp\n");
+    else if (!leaf) {
       t("\tpushq %rbp\n");
       if (seh) t("\t.seh_pushreg %rbp\n");
       if (cfi) t("\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n");
@@ -710,11 +813,11 @@ struct X64Emit : Emit {
         t("\tmovl $"), n(by), t(", %eax\n\tcallq ___chkstk_ms\n\tsubq %rax, %rsp\n");
         return;
       }
-      if (by) t("\tsubq $"), n(by), t(", %rsp\n");
+      if (by) t("\tsub"), t(q), o += '$', n(by), comma(), r(RSP + 1, 8), nl();
     };
     if (leaf) down(frame);
     for (auto &s : saves) {
-      t(leaf ? "\tmovq " : "\tpushq ");
+      t(leaf ? "\tmov" : "\tpush"), t(q);
       r(s.first + 1, 8);
       if (leaf) {
         comma();
@@ -731,7 +834,7 @@ struct X64Emit : Emit {
       }
       sehsave("\t.seh_savereg ", s.first, s.second, 8);
     }
-    if (!leaf) down(frame - 8 * (int32_t)saves.size());
+    if (!leaf) down(frame - f.mc->word * (int32_t)saves.size());
     for (auto &s : fsaves) {
       t("\tmovaps "), r(s.first + 1, 16), comma(), n(s.second), t(leaf ? "(%rsp)\n" : "(%rbp)\n");
       sehsave("\t.seh_savexmm ", s.first, s.second, 16);
@@ -755,7 +858,7 @@ struct X64Emit : Emit {
       MBlk &b = f.blk[k];
       int32_t next = q + 1 < ord.size() ? ord[q + 1] : -1;
       if (reached[k]) {
-        if (b.loop == k) t(".p2align 4\n");
+        if (b.loop == k && !m.opt.code16) t(".p2align 4\n");
         lab(k);
         t(":\n");
       }
@@ -799,6 +902,12 @@ struct X64Emit : Emit {
           r(b.jreg, 4);
           nl();
           jump("ae", b.s1);
+          if (ia32) {
+            t("\tjmp *.Lxjt"), n(label), o += '_', n(tl), t("(, "), r(b.jreg, 4), t(", 4)\n");
+            jumptables += ".p2align 2\n.Lxjt" + std::to_string(label) + "_" + std::to_string(tl) + ":\n";
+            for (int32_t x : b.tab) jumptables += "\t.int .Lxbb" + std::to_string(label + x) + "\n";
+            break;
+          }
           t("\tleaq .Lxjt");
           n(label);
           o += '_';
@@ -833,7 +942,7 @@ struct X64Emit : Emit {
             t(".Lxret"), n(label), t(":\n");
           }
           epilogue(!last);
-          t("\tret\n");
+          t(f.pop ? "\tret $4\n" : "\tret\n");
           restore(!last);
           break;
         case Jhlt: t("\tud2\n"); break;

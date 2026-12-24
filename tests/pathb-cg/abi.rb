@@ -6,7 +6,8 @@
 # ellipsis, and it returns one or the other. All three mix their arguments' fields into a number; callers in IL and in C
 # call each, and the C program says which of them do not agree. The IL's functions move the stack pointer (a dynamic alloc) as well.
 # For arm64_apple also of bytes and halfwords, whose values are not extended: its callers do that; and structures aligned on 16 bytes.
-#   abi.rb SEED COUNT PREFIX [arm64_apple]
+# For i386 and i386_regparm3 also of bytes and halfwords (which nobody extends in a result of gcc's), without floats, and without longs in structures (which C aligns on 4 there).
+#   abi.rb SEED COUNT PREFIX [arm64_apple|i386|i386_regparm3]
 class Abi
   FIELDS = { "b" => ["signed char", 1], "h" => ["short", 2], "w" => ["int", 4], "l" => ["long", 8], "s" => ["float", 4],
              "d" => ["double", 8] }.freeze
@@ -14,8 +15,11 @@ class Abi
   NARROW = { "sb" => "signed char", "ub" => "unsigned char", "sh" => "short", "uh" => "unsigned short" }.freeze
   Struct = ::Struct.new(:name, :fields, :align)
 
-  def initialize(seed, count, narrow)
-    @scalars = SCALARS + (narrow ? NARROW.keys : [])
+  def initialize(seed, count, narrow, ia32)
+    @ia32 = ia32
+    @p = ia32 ? "w" : "l"   # the class of an address
+    @kinds = ia32 ? [%w[b h w], %w[w], %w[b], %w[b h]] : [%w[b h w l], %w[s d], FIELDS.keys, %w[b], %w[b h], %w[s]]
+    @scalars = (ia32 ? %w[w l] : SCALARS) + (narrow || ia32 ? NARROW.keys : [])
     @r = Random.new(seed)
     @structs = Array.new(8) { |i| Struct.new("t#{i}", fields, narrow && @r.rand < 0.3 ? 16 : nil) }
     @count = count
@@ -25,7 +29,7 @@ class Abi
 
   # [letter, how many]
   def fields
-    kind = pick([%w[b h w l], %w[s d], FIELDS.keys, %w[b], %w[b h], %w[s]])
+    kind = pick(@kinds)
     most = @r.rand < 0.15 ? 90 : 7
     Array.new(@r.rand(1..4)) { [pick(kind), @r.rand < 0.4 ? @r.rand(1..most) : 1] }
   end
@@ -49,19 +53,24 @@ class Abi
   def letter(type) = NARROW.key?(type) ? "w" : type
 
   def mix(type, value)
-    type.is_a?(Struct) ? "call $mix_#{type.name}(l #{value})" : "call $mix#{letter(type)}(#{letter(type)} #{value})"
+    type.is_a?(Struct) ? "call $mix_#{type.name}(#{@p} #{value})" : "call $mix#{letter(type)}(#{letter(type)} #{value})"
   end
 
   def function(k)
     ret = type
+    ret = "w" if @ia32 && NARROW.key?(ret)
     params = Array.new(@r.rand(1..10)) { type }
-    more = @r.rand < 0.4 ? Array.new(@r.rand(12)) { pick(%w[w l d]) } : nil
+    more = @r.rand < 0.4 ? Array.new(@r.rand(12)) { pick(@ia32 ? %w[w l] : %w[w l d]) } : nil
     dots = more ? ", ..." : ""
     result = ret.is_a?(Struct) ? "$r_#{ret.name}" : { "w" => "77", "l" => "-5000000000", "s" => "s_1.5", "d" => "d_-2.25" }.fetch(ret, "1000077")
     body = params.each_with_index.map { |t, i| "  #{mix(t, "%p#{i}")}" }
-    body << "  %n =l and %seed, 63" << "  %m =l alloc8 %n" << "  call $touch(l %m, l %n)" if @r.rand < 0.5
+    if @r.rand < 0.5
+      body << "  %n =l and %seed, 63"
+      body << "  %nw =w copy %n" if @ia32
+      body << "  %m =#{@p} alloc#{@ia32 ? 16 : 8} #{@ia32 ? "%nw" : "%n"}" << "  call $touch(#{@p} %m, l %n)"
+    end
     if more
-      body << "  %ap =l alloc8 24" << "  vastart %ap"
+      body << "  %ap =#{@p} alloc8 24" << "  vastart %ap"
       more.each_with_index { |t, i| body << "  %v#{i} =#{t} vaarg %ap" << "  #{mix(t, "%v#{i}")}" }
     end
     head = "#{il(ret)} $NAME(l %seed, #{params.each_with_index.map { |t, i| "#{il(t)} %p#{i}" }.join(", ")}#{dots})"
@@ -78,7 +87,7 @@ class Abi
       dot = more && i == params.length ? "..., " : ""
       next "#{dot}#{t} #{args[i][0]}" unless t.is_a?(Struct)
 
-      addresses << "  %a#{i} =l call $at_#{t.name}(w #{i})"
+      addresses << "  %a#{i} =#{@p} call $at_#{t.name}(w #{i})"
       "#{dot}#{il(t)} %a#{i}"
     end
     list << "..." if more && more.empty?
@@ -136,5 +145,5 @@ end
 
 if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
-  Abi.new(seed.to_i, count.to_i, arch == "arm64_apple").write(prefix)
+  Abi.new(seed.to_i, count.to_i, arch == "arm64_apple", arch.to_s.start_with?("i386")).write(prefix)
 end
