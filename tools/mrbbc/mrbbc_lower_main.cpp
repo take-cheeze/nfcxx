@@ -436,6 +436,8 @@ int main(int argc, char** argv) {
       options.no_top_direct = true;
     } else if (arg == "--no-core-first") {
       options.no_core_first = true;
+    } else if (arg == "--no-core-natives") {
+      options.no_core_natives = true;
     } else if (arg == "--no-core-consts") {
       options.no_core_consts = true;
     } else if (arg == "--no-enter-inline") {

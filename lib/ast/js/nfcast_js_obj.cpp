@@ -1,4 +1,5 @@
 // nfcast-js: the heap and its collector, strings, properties, conversions, the value API (docs/notes/nfcast-js.md).
+#include <charconv>
 #include <algorithm>
 
 #include "nfcast_js_impl.hpp"
@@ -10,8 +11,12 @@ namespace js {
 
 std::u16string utf8_to_utf16(std::string_view s) {
   std::u16string r;
-  r.reserve(s.size());
   std::size_t i = 0, n = s.size();
+  while (i < n && static_cast<unsigned char>(s[i]) < 0x80) i++;
+  r.resize(i);  // the ASCII part widens in one go
+  for (std::size_t k = 0; k < i; k++) r[k] = static_cast<unsigned char>(s[k]);
+  if (i == n) return r;
+  r.reserve(n);
   while (i < n) {
     unsigned char c = s[i];
     std::uint32_t cp;
@@ -73,6 +78,17 @@ std::string utf16_to_utf8(std::u16string_view s) {
 
 // ---- allocation ----
 
+void StateImpl::pool_refill(std::size_t cls) {
+  std::size_t size = cls * 16, n = 16 * 1024 / size;
+  pool_chunks.emplace_back(new unsigned char[size * n + 16]);
+  std::uintptr_t at = (reinterpret_cast<std::uintptr_t>(pool_chunks.back().get()) + 15) & ~std::uintptr_t(15);
+  for (std::size_t i = n; i-- > 0;) {
+    FreeBlock* b = reinterpret_cast<FreeBlock*>(at + i * size);
+    b->next = pool[cls];
+    pool[cls] = b;
+  }
+}
+
 void StateImpl::link(GcObj* o, GcKind k) {
   o->gk = k;
   o->next = heap;
@@ -117,7 +133,7 @@ Str* StateImpl::key_name(const Key& k, const char* prefix) {
 }
 
 Str* StateImpl::new_rope(Str* a, Str* b) {
-  Str* r = new Str;
+  Str* r = pooled<Str>();
   r->s.left = a;
   r->s.right = b;
   r->s.n = a->s.size() + b->s.size();
@@ -126,7 +142,7 @@ Str* StateImpl::new_rope(Str* a, Str* b) {
 }
 
 Str* StateImpl::new_str(std::u16string s) {
-  Str* r = new Str;
+  Str* r = pooled<Str>();
   r->s = std::move(s);
   link(r, G_STR);
   str_bytes += r->s.size() * sizeof(char16_t);
@@ -161,14 +177,14 @@ Symbol* StateImpl::new_symbol(Str* desc) {
 }
 
 Object* StateImpl::new_object(Object* proto) {
-  Object* o = new Object;
+  Object* o = pooled<Object>();
   o->proto = proto;
   link(o, G_OBJ);
   return o;
 }
 
 Array* StateImpl::new_array(std::size_t n) {
-  Array* a = new Array;
+  Array* a = pooled<Array>();
   a->cls = C_ARRAY;
   a->proto = array_proto;
   a->elems.resize(n);
@@ -177,10 +193,11 @@ Array* StateImpl::new_array(std::size_t n) {
 }
 
 Function* StateImpl::new_function(std::uint8_t kind) {
-  Function* f = new Function;
+  Function* f = pooled<Function>();
   f->cls = C_FUNCTION;
   f->fkind = kind;
   f->proto = function_proto;
+  f->realm = static_cast<std::uint16_t>(realm);
   link(f, G_OBJ);
   return f;
 }
@@ -214,19 +231,49 @@ Wrapper* StateImpl::new_wrapper(Class c, Object* proto, Value prim) {
   return w;
 }
 
+Object* StateImpl::iter_proto_of(IterObj* it) {
+  if (it->mode == IT_MAP) return as_obj(it->target)->cls == C_SET ? set_iter_proto : map_iter_proto;
+  return it->mode == IT_STRING ? string_iter_proto : iter_proto;
+}
+
+bool StateImpl::native_next(Object* proto, Value fn) {
+  return fn.t == T_OBJ && as_obj(fn)->cls == C_FUNCTION && static_cast<Function*>(as_obj(fn))->fkind == F_NATIVE && static_cast<Function*>(as_obj(fn))->data == proto;
+}
+
+bool StateImpl::plain_string_iteration() {
+  Prop* p = find_own(string_proto, sym_iterator);
+  return p && p->v.p == string_values.p && native_next(string_iter_proto, get_data(string_iter_proto, a_next));
+}
+
+bool StateImpl::plain_iteration(Object* o) {
+  Object *home = nullptr, *steps = nullptr;
+  if (o->cls == C_ARRAY) home = array_proto, steps = iter_proto;
+  else if (o->cls == C_ARGUMENTS) home = o, steps = iter_proto;
+  else if (o->cls == C_MAP) home = map_proto, steps = map_iter_proto;
+  else if (o->cls == C_SET) home = set_proto, steps = set_iter_proto;
+  if (!home || (home != o && (o->proto != home || (!o->props.empty() && find_own(o, sym_iterator))))) return false;
+  if (!native_next(steps, get_data(steps, a_next))) return false;
+  Prop* p = find_own(home, sym_iterator);
+  if (!p || (p->flags & P_ACCESSOR) || p->v.t != T_OBJ) return false;
+  Value walk = p->v;
+  bool own = o->cls == C_MAP || o->cls == C_SET ? as_obj(walk)->cls == C_FUNCTION && static_cast<Function*>(as_obj(walk))->fkind == F_NATIVE : walk.p == array_values.p;
+  return own;
+}
+
 IterObj* StateImpl::new_iter(IterMode m, IterWhat w, Value target) {
   IterObj* it = new IterObj;
   it->cls = C_ITER;
-  it->proto = iter_proto;
   it->mode = m;
   it->what = w;
   it->target = target;
+  it->proto = iter_proto_of(it);
   link(it, G_OBJ);
   return it;
 }
 
 void StateImpl::materialize(Function* f) {
   f->materialized = true;
+  Intrinsics& own = realms.empty() ? *this : intrinsics(f->realm);
   add_prop(f, a_length, Value::number(f->length), P_CONFIG);
   add_prop(f, a_name, sv(f->name ? f->name : a_empty), P_CONFIG);
   // A sloppy function's own caller and arguments (null: nothing is tracked) keep Function.prototype's THROWER
@@ -236,9 +283,9 @@ void StateImpl::materialize(Function* f) {
     add_prop(f, a_caller, Value::null(), 0);
   }
   if (f->code && f->code->is_generator) {
-    add_prop(f, a_prototype, ov(new_object(f->code->is_async ? async_generator_proto : generator_proto)), P_WRITABLE);  // what its generators inherit from
+    add_prop(f, a_prototype, ov(new_object(f->code->is_async ? own.async_generator_proto : own.generator_proto)), P_WRITABLE);  // what its generators inherit from
   } else if (f->fkind == F_NORMAL && !(f->code && f->code->is_async)) {
-    Object* proto = new_object();
+    Object* proto = new_object(own.object_proto);
     add_prop(proto, a_constructor, ov(f), P_WRITABLE | P_CONFIG);
     add_prop(f, a_prototype, ov(proto), P_WRITABLE);
   }
@@ -263,22 +310,28 @@ void StateImpl::free_obj(GcObj* o) {
     case G_STR: {
       Str* s = static_cast<Str*>(o);
       if (s->atom) atoms.erase(std::u16string_view(s->s));
-      delete s;
+      release(s);
       break;
     }
     case G_SYM: delete static_cast<Symbol*>(o); break;
-    case G_CELL: delete static_cast<Cell*>(o); break;
+    case G_CELL: release(static_cast<Cell*>(o)); break;
     case G_ACC: delete static_cast<Accessor*>(o); break;
     case G_BIGINT: delete static_cast<BigIntObj*>(o); break;
-    case G_CODE: delete static_cast<FuncProto*>(o); break;
+    case G_CODE:
+      for (auto& e : static_cast<FuncProto*>(o)->regexes) regex_free(e.second);
+      delete static_cast<FuncProto*>(o);
+      break;
     default: {
       Object* b = static_cast<Object*>(o);
       delete b->index;
       switch (b->cls) {
         case C_ARRAY:
-        case C_ARGUMENTS: delete static_cast<Array*>(b); break;
+        case C_ARGUMENTS:
+          if (static_cast<Array*>(b)->mapped) release(static_cast<MapArgs*>(b));
+          else release(static_cast<Array*>(b));
+          break;
         case C_PROXY:
-        case C_FUNCTION: delete static_cast<Function*>(b); break;
+        case C_FUNCTION: release(static_cast<Function*>(b)); break;
         case C_BOOLEAN:
         case C_NUMBER:
         case C_STRING:
@@ -302,7 +355,7 @@ void StateImpl::free_obj(GcObj* o) {
           delete h;
           break;
         }
-        default: delete b;
+        default: release(b);
       }
     }
   }
@@ -311,15 +364,25 @@ void StateImpl::free_obj(GcObj* o) {
 void StateImpl::collect() {
   gc_pending = S.gc_stress;
   for (GcObj* o : perm) mark_obj(o);
-  Object* roots[] = {global,       object_proto,  function_proto, array_proto, error_proto, string_proto,
-                     number_proto, boolean_proto, symbol_proto, bigint_proto,   map_proto,   set_proto,   iter_proto};
-  for (Object* o : roots) mark_obj(o);
-  for (auto& e : error_protos) mark_obj(e.second);
+  auto mark_realm = [&](Intrinsics& r) {
+    r.each_object([&](Object* o) { mark_obj(o); });
+    mark_obj(r.rx_last);
+    mark_obj(r.rx_input);
+    mark_obj(r.eval_fn);
+    mark_obj(r.proxy_fn);
+    mark_obj(r.thrower);
+    mark_obj(r.thrower_acc);
+    mark_value(r.array_values);
+    mark_value(r.string_values);
+    for (auto& w : r.rx_orig) mark_obj(w.fn);
+  };
+  mark_realm(*this);
+  for (std::size_t i = 0; i < realms.size(); i++)
+    if (static_cast<int>(i) != realm) mark_realm(*realms[i]);
   for (auto& e : sym_registry) {
     mark_obj(e.first);
     mark_obj(e.second);
   }
-  mark_obj(generics);
   for (Value* p = stack; p && p < sp; p++) mark_value(*p);
   for (Frame* f = frames ? frames + 1 : nullptr; f && f <= fp; f++) {
     mark_obj(f->fn);
@@ -331,17 +394,7 @@ void StateImpl::collect() {
   if (has_exc) mark_value(exc);
   for (Value& v : pins) mark_value(v);
   for (Value& v : jobs) mark_value(v);
-  mark_obj(lexicals);
-  mark_obj(generator_proto);
-  mark_obj(async_generator_proto);
-  mark_obj(regexp_proto);
-  mark_obj(date_proto);
-  mark_obj(eval_fn);
-  mark_obj(arraybuffer_proto);
-  mark_obj(sharedbuffer_proto);
-  mark_obj(typed_proto);
-  mark_obj(dataview_proto);
-  for (Object* o : typed_protos) mark_obj(o);
+  for (Waiter& w : waiters) mark_value(w.buffer), mark_value(w.resolve);
   mark_modules();
   while (!mark_stack.empty()) {
     GcObj* o = mark_stack.back();
@@ -365,6 +418,7 @@ void StateImpl::collect() {
         for (auto& site : p->eval_sites)
           for (auto& e : site.cache) mark_obj(e.second);
         mark_obj(p->name);
+        if (p->label) mark_obj(p->label);
         break;
       }
       case G_OBJ: {
@@ -378,6 +432,9 @@ void StateImpl::collect() {
           case C_ARRAY:
           case C_ARGUMENTS:
             for (Value& v : static_cast<Array*>(b)->elems) mark_value(v);
+            if (static_cast<Array*>(b)->mapped)
+              for (Cell* c : static_cast<MapArgs*>(b)->map)
+                if (c) mark_obj(c);
             break;
           case C_PROXY:
           case C_FUNCTION: {
@@ -507,7 +564,8 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
   // site->b: one more than where the receiver kept the property the last time this instruction ran (0: not known).
   std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
   if (at < o->props.size() && o->props[at].key == name && !(o->props[at].flags & P_ACCESSOR) && !o->is_proxy) {
-    out = o->props[at].v;
+    out.t = o->props[at].v.t;  // in two parts: see copy_to (nfcast_js_vm.cpp)
+    std::memcpy(&out.n, &o->props[at].v.n, sizeof out.n);
     return true;
   }
   if (name == a_length) {
@@ -558,6 +616,14 @@ bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
   return true;
 }
 
+bool StateImpl::add_named(Object* o, Str* name, Value v) {
+  if (o->cls != C_OBJECT || !o->extensible) return false;
+  for (Object* q = o; q; q = q->proto)
+    if (q->cls != C_OBJECT || q->is_proxy || find_own(q, name)) return false;
+  add_prop(o, name, v, P_ALL);
+  return true;
+}
+
 bool StateImpl::plain_protos() {
   Array* ap = static_cast<Array*>(array_proto);
   if (!ap->elems.empty() || ap->sparse || ap->proto != object_proto || object_proto->proto) return false;
@@ -573,6 +639,7 @@ bool StateImpl::plain_protos() {
 Prop* StateImpl::add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags) {
   if (o == object_proto) objproto_gen++;
   if (o->index) (*o->index)[key] = static_cast<std::uint32_t>(o->props.size());
+  if (o->props.capacity() == 0) o->props.reserve(4);
   o->props.push_back(Prop{key, flags, v});
   return &o->props.back();
 }
@@ -682,7 +749,34 @@ Value StateImpl::key_value(const Key& k) {
 
 // ---- property operations ----
 
-static inline bool has_elems(Object* o) { return o->cls == C_ARRAY || o->cls == C_ARGUMENTS; }
+void sync_args(Array* a) {
+  MapArgs* m = static_cast<MapArgs*>(a);
+  for (std::size_t i = 0; i < m->map.size(); i++) {
+    if (!m->map[i]) continue;
+    if (!m->elems[i].is_uninit()) {
+      m->elems[i] = m->map[i]->v;
+    } else {  // redefined with other attributes
+      std::u16string name = utf8_to_utf16(std::to_string(i));
+      for (Prop& p : m->props)
+        if (p.key->gk == G_STR && static_cast<Str*>(p.key)->s == name) p.v = m->map[i]->v;
+    }
+  }
+}
+// Whether O has dense elements, which are then up to date.
+static inline bool has_elems(Object* o) {
+  if (o->cls == C_ARRAY) return true;
+  if (o->cls != C_ARGUMENTS) return false;
+  if (static_cast<Array*>(o)->mapped) sync_args(static_cast<Array*>(o));
+  return true;
+}
+// Element K of an arguments object was given V: its parameter gets it too, for the last time if CUT.
+static inline void write_through(Array* a, std::uint32_t i, const Value* v, bool cut) {
+  if (!a->mapped) return;
+  std::vector<Cell*>& map = static_cast<MapArgs*>(a)->map;
+  if (i >= map.size() || !map[i]) return;
+  if (v) map[i]->v = *v;
+  if (cut) map[i] = nullptr;
+}
 
 int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags) {
   if (o->is_proxy) return px_get_own(o, k, out, flags);
@@ -705,7 +799,7 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
       }
     }
     if (o->cls == C_TYPEDARRAY) {  // its indices are its elements and nothing else
-      if (flags) *flags = P_ALL;
+      if (flags) *flags = static_cast<TypedArrayObj*>(o)->buf->immutable ? P_ENUM : P_ALL;
       return ta_get_index(*this, o, k.index, out) ? 1 : 0;
     }
   } else if (k.atom == a_length) {
@@ -871,6 +965,10 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     }
     GcObj* atom = atom_of(k);
     for (; o; o = o->proto) {
+      if (o->is_proxy) {
+        int r = px_set(o, k, v, base);
+        return r ? r : refused(*this, strict, "'set' on proxy: trap returned falsish for property '%s'", k);
+      }
       Prop* p = find_own(o, atom);
       if (p && (p->flags & P_ACCESSOR)) {
         Accessor* acc = static_cast<Accessor*>(p->v.p);
@@ -886,6 +984,7 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     int r = px_set(o, k, v, base);
     return r ? r : refused(*this, strict, "'set' on proxy: trap returned falsish for property '%s'", k);
   }
+  if (o->cls == C_TYPEDARRAY && static_cast<TypedArrayObj*>(o)->buf->immutable && (k.is_index || ta_no_element(o, k))) return refused(*this, strict, "Cannot assign to read only property '%s' of object", k);
   if (k.is_index && o->cls == C_TYPEDARRAY) return ta_put_index(*this, o, k.index, v) ? 1 : -1;
   if (ta_no_element(o, k)) return ta_put_index(*this, o, 0xffffffffu, v) ? 1 : -1;  // the value is converted, nothing is stored
   if (has_elems(o)) {
@@ -915,7 +1014,10 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     Value cur;
     std::uint8_t fl = 0;
     int have = get_own(p, k, cur, &fl);
-    if (!have) continue;
+    if (!have) {
+      if (p != o && p->cls == C_TYPEDARRAY && (k.is_index || ta_no_element(p, k))) return static_cast<TypedArrayObj*>(p)->buf->immutable ? refused(*this, strict, "Cannot assign to read only property '%s' of object", k) : 1;  // no such element: nothing is stored
+      continue;
+    }
     if (have == 2) {
       Accessor* acc = static_cast<Accessor*>(cur.p);
       if (acc->set.is_undefined()) return refused(*this, strict, "Cannot set property %s which has only a getter", k);
@@ -930,6 +1032,7 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
     if (p == o) {
       if (k.is_index && has_elems(o)) {
         Array* a = static_cast<Array*>(o);
+        write_through(a, k.index, &v, false);
         if (k.index < a->elems.size() && !a->elems[k.index].is_uninit()) {
           a->elems[k.index] = v;
           return 1;
@@ -949,6 +1052,11 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
   if (k.is_index && (o == object_proto || o == array_proto)) object_proto_indexed = true;
   add_prop(o, atom, v, P_ALL);
   return 1;
+}
+
+bool StateImpl::put_strict(Value base, const Key& k, Value v) {
+  strict_put = true;
+  return put_prop(base, k, v) >= 0;
 }
 
 bool StateImpl::has_own(Object* o, const Key& k) {
@@ -989,6 +1097,7 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
         ok = false;
         return true;
       }
+      write_through(a, k.index, nullptr, true);
       a->elems[k.index] = Value::uninit();
       return true;
     }
@@ -1012,6 +1121,7 @@ bool StateImpl::delete_prop(Object* o, const Key& k, bool& ok) {
     ok = false;
     return true;
   }
+  if (k.is_index && o->cls == C_ARGUMENTS) write_through(static_cast<Array*>(o), k.index, nullptr, true);
   remove_prop(o, atom);
   return true;
 }
@@ -1041,6 +1151,7 @@ bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags)
   if (k.is_index && has_elems(o)) {
     Array* a = static_cast<Array*>(o);
     if (flags == P_ALL && !a->sparse) return store_elem(*this, a, k.index, v);
+    write_through(a, k.index, flags & P_ACCESSOR ? nullptr : &v, (flags & P_ACCESSOR) || !(flags & P_WRITABLE));
     // An element with attributes, or an accessor: kept as a property, with a hole in its place among the elements.
     if (k.index >= a->elems.size()) {
       if (!store_elem(*this, a, k.index, Value::uninit())) return false;
@@ -1094,8 +1205,10 @@ bool StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
     return true;
   }
   if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) materialize(static_cast<Function*>(o));
+  if (o == global && !only_enumerable && strings) make_temporal();
   if (strings) {
     char buf[16];
+    std::size_t first = out.size();
     if (has_elems(o)) {
       Array* a = static_cast<Array*>(o);
       for (std::size_t i = 0; i < a->elems.size(); i++)
@@ -1124,6 +1237,10 @@ bool StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
         Key k = key_of(s);
         if (k.is_index) idx.push_back({k.index, s});
       }
+    }
+    if (!idx.empty()) {  // an array holds some of its elements as properties
+      for (std::size_t i = first; i < out.size(); i++) idx.push_back({key_of(as_str(out[i])).index, as_str(out[i])});
+      out.resize(first);
     }
     std::sort(idx.begin(), idx.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
     for (auto& e : idx) out.push_back(sv(e.second));
@@ -1251,10 +1368,14 @@ Str* StateImpl::num_to_str(double d) {
     return new_str(std::u16string(digits + at, static_cast<std::size_t>(24 - at)));
   }
   // The shortest digits that read back as D, then ECMAScript's Number::toString layout.
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+  *std::to_chars(buf, buf + sizeof buf - 1, d, std::chars_format::scientific).ptr = '\0';
+#else
   for (int prec = 1; prec <= 17; prec++) {
     snprintf(buf, sizeof buf, "%.*e", prec - 1, d);
     if (strtod(buf, nullptr) == d) break;
   }
+#endif
   std::string digits, out;
   const char* p = buf;
   if (*p == '-') out.push_back('-'), p++;
@@ -1501,14 +1622,38 @@ std::string StateImpl::inspect(Value v, int depth) {
 
 // ---- iteration ----
 
-void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
-  done = false;
+static bool get_prop_at(StateImpl& I, Value o, std::size_t i, Value& v) {
+  v = Value();
+  return I.get_prop(o, I.key_index(static_cast<std::uint32_t>(i)), v) >= 0;
+}
+
+bool StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
+  done = it->done;
+  if (done) {  // one that ended stays so
+    out = Value();
+    return true;
+  }
   switch (it->mode) {
     case IT_ARRAY: {
-      Array* a = static_cast<Array*>(as_obj(it->target));
-      if (it->pos >= a->elems.size()) break;
-      std::size_t i = it->pos++;
-      Value v = a->elems[i].is_uninit() ? Value() : a->elems[i];
+      Object* o = as_obj(it->target);
+      std::size_t i = it->pos, n = 0;
+      Value v = Value::uninit();
+      if (o->cls == C_ARRAY) {
+        std::vector<Value>& e = static_cast<Array*>(o)->elems;
+        n = e.size();
+        if (i < n) v = e[i];
+      } else if (o->cls == C_TYPEDARRAY) {
+        if (ta_out_of_bounds(static_cast<TypedArrayObj*>(o))) return throw_type("Cannot iterate over a typed array that is detached or out of bounds");
+        n = ta_length(o);
+      } else {
+        Value lv;
+        double len;
+        if (!get(it->target, a_length, lv) || !to_integer(lv, len)) return false;
+        n = len <= 0 ? 0 : static_cast<std::size_t>(std::min(len, 9007199254740991.0));
+      }
+      if (i >= n) break;
+      it->pos = i + 1;
+      if (v.is_uninit() && it->what != IW_KEYS && !get_prop_at(*this, it->target, i, v)) return false;
       if (it->what == IW_KEYS) {
         out = Value::number(static_cast<double>(i));
       } else if (it->what == IW_VALUES) {
@@ -1519,7 +1664,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
         pair->elems[1] = v;
         out = ov(pair);
       }
-      return;
+      return true;
     }
     case IT_STRING: {
       const std::u16string& s = as_str(it->target)->s;
@@ -1529,7 +1674,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
       if (c >= 0xd800 && c < 0xdc00 && it->pos + 1 < s.size() && s[it->pos + 1] >= 0xdc00 && s[it->pos + 1] < 0xe000) n = 2;
       out = sv(new_str(s.substr(it->pos, n)));
       it->pos += n;
-      return;
+      return true;
     }
     case IT_MAP: {
       MapObj* m = static_cast<MapObj*>(as_obj(it->target));
@@ -1546,11 +1691,12 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
         pair->elems[1] = m->cls == C_SET ? e.k : e.v;
         out = ov(pair);
       }
-      return;
+      return true;
     }
     case IT_USER: break;  // stepped by iter_next
     case IT_TYPED: {
       Object* t = as_obj(it->target);
+      if (ta_out_of_bounds(static_cast<TypedArrayObj*>(t))) return throw_type("Cannot iterate a detached or out-of-bounds typed array");
       if (it->pos >= ta_length(t)) break;
       std::size_t i = it->pos++;
       Value v;
@@ -1565,7 +1711,7 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
         pair->elems[1] = v;
         out = ov(pair);
       }
-      return;
+      return true;
     }
     case IT_KEYS: {
       Object* o = as_obj(it->target);
@@ -1573,18 +1719,19 @@ void StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
         Value k = it->keys[it->pos++];
         if (has_prop(o, key_of(as_str(k)))) {  // a key deleted during the loop is skipped
           out = k;
-          return;
+          return true;
         }
       }
       break;
     }
   }
-  done = true;
+  done = it->done = true;
   out = Value();
+  return true;
 }
 
 bool StateImpl::iter_open(Value v, IterObj*& out) {
-  if (v.t == T_STR) {
+  if (v.t == T_STR && plain_string_iteration()) {
     out = new_iter(IT_STRING, IW_VALUES, v);
     return true;
   }
@@ -1620,8 +1767,7 @@ bool StateImpl::iter_open(Value v, IterObj*& out) {
 
 bool StateImpl::iter_next(IterObj* it, Value& out, bool& done) {
   if (it->mode != IT_USER) {
-    iter_step(it, out, done);
-    return true;
+    return iter_step(it, out, done);
   }
   out = Value();
   done = true;
@@ -1662,14 +1808,14 @@ bool StateImpl::iter_close(Value itv, bool quiet) {
 }
 
 bool StateImpl::iterate(Value v, std::vector<Value>& out) {
-  if (v.t == T_STR) {
+  if (v.t == T_STR && plain_string_iteration()) {
     IterObj tmp;
     tmp.mode = IT_STRING;
     tmp.target = v;
     for (;;) {
       Value x;
       bool done;
-      iter_step(&tmp, x, done);
+      if (!iter_step(&tmp, x, done)) return false;
       if (done) return true;
       out.push_back(x);
     }
@@ -1679,17 +1825,16 @@ bool StateImpl::iterate(Value v, std::vector<Value>& out) {
     if (has_elems(o)) {
       Value m;
       if (!get(v, sym_iterator, m)) return false;
-      Prop* step = find_own(iter_proto, a_next);
-      if (m.t == T_OBJ && m.p == array_values.p && step && step->v.t == T_OBJ && static_cast<Function*>(as_obj(step->v))->fkind == F_NATIVE && !static_cast<Array*>(o)->sparse) {
+      if (m.t == T_OBJ && m.p == array_values.p && native_next(iter_proto, get_data(iter_proto, a_next)) && !proto_indexed() && !static_cast<Array*>(o)->sparse && elems_exact(static_cast<Array*>(o))) {
         for (Value& e : static_cast<Array*>(o)->elems) out.push_back(e.is_uninit() ? Value() : e);
         return true;
       }
     }
-    if (o->cls == C_ITER) {
+    if (o->cls == C_ITER && o->props.empty() && o->proto && native_next(o->proto, get_data(o->proto, a_next))) {
       for (;;) {
         Value x;
         bool done;
-        iter_step(static_cast<IterObj*>(o), x, done);
+        if (!iter_step(static_cast<IterObj*>(o), x, done)) return false;
         if (done) return true;
         out.push_back(x);
       }
@@ -1703,8 +1848,9 @@ bool StateImpl::iterate(Value v, std::vector<Value>& out) {
   if (!is_callable(f)) return throw_type("%s is not iterable", inspect(v, 1).c_str());
   Value it, next;
   if (!call(f, v, nullptr, 0, it)) return false;
-  if (it.t == T_OBJ && as_obj(it)->cls == C_ITER) return iterate(it, out);
+  if (it.t != T_OBJ) return throw_type("Result of the Symbol.iterator method is not an object");
   if (!get(it, a_next, next)) return false;
+  if (as_obj(it)->cls == C_ITER && as_obj(it)->props.empty() && native_next(as_obj(it)->proto, next)) return iterate(it, out);
   for (;;) {
     Value r, d, x;
     if (!call(next, it, nullptr, 0, r)) return false;
@@ -1737,7 +1883,7 @@ std::string StateImpl::stack_trace() {
   for (Frame* f = fp; frames && f > frames && n < 16; f--, n++) {
     std::size_t at = f->pc - f->code->code.data();
     int line = at > 0 && at <= f->code->lines.size() ? f->code->lines[at - 1] : 0;
-    std::string name = f->code->is_script ? "<script>" : f->code->name && !f->code->name->s.empty() ? utf16_to_utf8(f->code->name->s) : "<anonymous>";
+    std::string name = f->code->is_script ? "<script>" : f->code->name && !f->code->name->s.empty() ? utf16_to_utf8(f->code->name->s) : f->code->label ? utf16_to_utf8(f->code->label->s) : "<anonymous>";
     r += "\n    at " + name + " (" + (f->code->filename ? *f->code->filename : std::string("?")) + ":" + std::to_string(line) + ")";
   }
   return r;
@@ -1770,6 +1916,11 @@ bool StateImpl::throw_type(const char* fmt, ...) {
   return throw_error("TypeError", "%s", buf);
 }
 
+static void* object_ctor_of(StateImpl& I) {
+  Prop* p = I.find_own(I.object_proto, I.intern_ascii("constructor"));
+  return p ? p->v.p : nullptr;
+}
+
 Result StateImpl::error_result() {
   Result r;
   if (!has_exc) return r;
@@ -1782,6 +1933,8 @@ Result StateImpl::error_result() {
     Value name, msg, st;
     Str* s;
     if (get(e, a_name, name) && name.t == T_STR) r.exc_type = utf16_to_utf8(as_str(name)->s);
+    else if (!has_exc && name.is_undefined() && get(e, intern_ascii("constructor"), name) && name.t == T_OBJ && name.p != object_ctor_of(*this) && get(name, a_name, name) && name.t == T_STR)
+      r.exc_type = utf16_to_utf8(as_str(name)->s);
     if (get(e, a_message, msg) && !msg.is_undefined() && to_str(msg, s)) r.message = utf16_to_utf8(s->s);
     else if (!has_exc && as_obj(e)->cls != C_ERROR) r.message = inspect(e, 1);
     if (get(e, a_stack, st) && st.t == T_STR) {

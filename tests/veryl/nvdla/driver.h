@@ -1,0 +1,143 @@
+// A layer of any size on conv.cpp's module in a LiteX SoC (scripts/veryl_litex.py, with strided copies of `feature` and `out` and a
+// window for `feature`): what its memories cannot hold at once is split, by kernels and then by lines of the output. All arrays are in
+// the SDRAM.
+#pragma once
+#include <stdint.h>
+
+struct Layer {
+    int w, h, c, k, kw, kh, sx, sy, left, right, top, bottom, pad, clip, bias_shift, shift;
+    bool relu;
+    // The input is an image: [h][w][c] bytes without gaps, c up to 4. The copier makes an atom of each pixel of a line with its padding,
+    // which ends with that pixel and has the ones before it in front, so that a step takes pixels() of a kernel's row.
+    bool image;
+    // Each kernel has a channel of its own as its input (c == k; its other weights are 0). With max too, the maximum of the products takes the
+    // place of their sum. So weights of 1 make a pooling: of the maximum, or of the average with a multiplier and shift for 1 / (kw * kh).
+    bool depthwise, max;
+    int ow() const { return (left + w + right - kw) / sx + 1; }
+    int oh() const { return (top + h + bottom - kh) / sy + 1; }
+    int pixels() const { return image ? 8 / c : 1; }
+    int atoms() const { return image ? (kw + pixels() - 1) / pixels() : depthwise ? 1 : surfaces(); } // that a step's kernel row or column needs
+    int surfaces() const { return (c + 7) / 8; }
+    int columns() const { return image ? 1 : kw; }                                    // steps along a kernel's row, for each of them
+    int line() const { return image ? left + w + right : w; }                         // atoms
+    int line_bytes(int k) const { return line() * (image ? 1 : depthwise ? k / 8 : surfaces()) * 8; } // in the module's memory, for k kernels
+    int kernels() const { return (k + KERNELS - 1) / KERNELS * KERNELS; }
+    int kernel_bytes() const { return columns() * kh * atoms() * 8; }
+    int in_bytes() const { return image ? w * h * c : w * h * surfaces() * 8; }
+    int out_bytes() const { return ow() * oh() * ((k + 7) / 8) * 8; }
+    long macs() const { return (long)k * ow() * oh() * kw * kh * (depthwise ? 1 : c); }
+    // Which weight of kernel n is at byte `b` of its atom `a` in column `s`: false for none, which has to be 0.
+    bool weight_at(int n, int a, int s, int b, int &column, int &channel) const {
+        if (depthwise) return column = s, channel = n, b == n % 8;
+        column = image ? kw - 1 - a * pixels() - (7 - b) / c : s;
+        channel = image ? c - 1 - (7 - b) % c : a * 8 + b;
+        return image ? column >= 0 && (7 - b) / c < pixels() : channel < c;
+    }
+};
+
+struct Plan {
+    int kernels = 0; // at a time, a multiple of 8; 0: the layer cannot be split enough
+    int lines = 0;   // of the output at a time
+};
+
+// The one with the least to copy and to start. A run costs about as much as copying START words.
+inline Plan plan(const Layer &l) {
+    const int START = 300, ow = l.ow(), oh = l.oh(), line_cost = l.image ? l.line() * l.c : l.line() * l.surfaces() * 2;
+    Plan best;
+    long least = 0;
+    for (int k = 8; k < l.k + 8 && k <= OPERANDS / 2 && k * l.kernel_bytes() <= WEIGHTS; k += 8) {
+        const int in_lines = FEATURES / l.line_bytes(k);
+        int by_input = l.h <= in_lines ? oh : in_lines < l.kh ? 0 : (in_lines - l.kh) / l.sy + 1;
+        if (l.image && l.line() * l.c > 1023) by_input = 0; // the registers of the window
+        int lines = OUTS / (ow * k);
+        if (lines > by_input) lines = by_input;
+        if (lines > oh) lines = oh;
+        if (lines == 0) continue;
+        const long parts = (l.k + k - 1) / k, strips = (oh + lines - 1) / lines;
+        const long again = strips == 1 ? 0 : (strips - 1) * (l.kh > l.sy ? l.kh - l.sy : 0); // lines two strips need
+        const long cost = (strips == 1 || l.depthwise ? 1 : parts) * (l.h + again) * line_cost + parts * strips * START;
+        if (best.kernels == 0 || cost < least) best.kernels = k, best.lines = lines, least = cost;
+    }
+    return best;
+}
+
+#ifndef EXPECTED // the host has no registers
+struct Ran {
+    int runs = 0;       // of the module
+    uint32_t steps = 0; // cycles it computed
+    bool ok = true;
+};
+
+// The registers of one run of the module.
+#define CONV_REGISTERS(X) \
+    X(arg_w) X(arg_h) X(arg_line) X(arg_surface) X(arg_atoms) X(arg_kernels) X(arg_kw) X(arg_kh) X(arg_sx) X(arg_sy) X(arg_left) \
+    X(arg_top) X(arg_ow) X(arg_oh) X(arg_out_surface) X(arg_pad) X(arg_clip) X(arg_bias_shift) X(arg_shift) X(arg_relu) X(arg_weight_row) \
+    X(arg_depthwise) X(arg_max) X(arg_step_row) X(arg_corner) \
+    X(dma_feature_base) X(dma_feature_load) X(dma_feature_more) X(dma_feature_stride) X(dma_feature_window) X(dma_feature_line) \
+    X(dma_weight_base) X(dma_weight_load) X(dma_operand_base) X(dma_operand_load) X(dma_out_base) X(dma_out_store) X(dma_out_more) \
+    X(dma_out_stride)
+struct Run {
+#define FIELD(R) uint32_t R;
+    CONV_REGISTERS(FIELD)
+#undef FIELD
+};
+
+inline void execute(const Run &r, Ran &ran) {
+#define WRITE(R) conv_##R##_write(r.R);
+    CONV_REGISTERS(WRITE)
+#undef WRITE
+    conv_start_write(1);
+    uint32_t status;
+    while ((status = conv_status_read()) == 0) {}
+    ran.ok &= status == 1, ran.steps += conv_cycles_read(), ran.runs++;
+}
+
+// Calls to(run) for each run of the layer, in order. Runs may be kept and executed again, for other data at the same addresses.
+// With `kept` the weights are in the module's memory from row weight_row on, after `load` bytes from weight went to its start
+// (those of all layers, with the first; 0 for none).
+// feature: w * h atoms for each 8 channels, without gaps, or the image; weight, operand and out as conv.cpp has them, for the whole layer.
+template <typename To>
+void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out, To to_run,
+             bool kept = false, int weight_row = 0, int load = 0) {
+    const int ow = l.ow(), oh = l.oh(), kernels = l.kernels(), line = l.line();
+    Run r = {};
+    r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.sx, r.arg_sy = l.sy;
+    r.arg_left = l.image ? 1 - l.kw : l.left; // an image's first atom is the one that ends with the kernel's last column
+    r.arg_ow = ow, r.arg_pad = l.pad, r.arg_clip = l.clip, r.arg_bias_shift = l.bias_shift, r.arg_shift = l.shift, r.arg_relu = l.relu;
+    r.arg_depthwise = l.depthwise, r.arg_max = l.max, r.arg_step_row = line * l.sy;
+    r.dma_feature_more = l.image ? 0 : l.atoms() - 1, r.dma_feature_stride = l.w * l.h * 8;
+    r.dma_feature_line = l.left * l.c | (l.left + l.w) * l.c << 10 | line * l.c << 20;
+    r.dma_out_stride = ow * oh * 8;
+    for (int k = 0; k < kernels; k += p.kernels) {
+        const int count = kernels - k < p.kernels ? kernels - k : p.kernels;
+        r.arg_kernels = count, r.arg_weight_row = kept ? weight_row + k * l.kernel_bytes() / (8 * KERNELS) : 0;
+        r.dma_weight_base = (uint32_t)(weight + (kept ? 0 : k * l.kernel_bytes()));
+        r.dma_weight_load = !kept ? count * l.kernel_bytes() : k == 0 ? load : 0;
+        r.dma_operand_base = (uint32_t)(operand + k * 2), r.dma_operand_load = count * 4;
+        r.dma_out_more = (count + 7) / 8 - 1;
+        if (l.depthwise) r.dma_feature_more = r.dma_out_more;
+        for (int y = 0; y < oh; y += p.lines) {
+            const int lines = oh - y < p.lines ? oh - y : p.lines;
+            int from = y * l.sy - l.top, to = from + (lines - 1) * l.sy + l.kh, top = 0; // lines of the input
+            if (from < 0) top = -from, from = 0;
+            if (to > l.h) to = l.h;
+            r.arg_h = to - from, r.arg_top = top, r.arg_corner = -(top * line) - r.arg_left, r.arg_oh = lines, r.arg_out_surface = ow * lines;
+            r.arg_surface = l.image ? -l.pixels() : (to - from) * l.w; // the other atoms of a kernel's row are in front of the last
+            const uint32_t base = (uint32_t)(feature + (l.depthwise ? k * l.w * l.h : 0) + from * l.w * (l.image ? l.c : 8));
+            r.dma_feature_base = base;
+            r.dma_feature_window = l.image ? l.c | (l.pad & 255) << 8 | (to - from) << 16 : 0;
+            // The input stays if it is all there.
+            r.dma_feature_load = k > 0 && p.lines >= oh && !l.depthwise ? 0 : l.image ? (to - from) * l.w * l.c + base % 4 : (to - from) * l.w * 8;
+            r.dma_out_base = (uint32_t)(out + (k * oh + y * 8) * ow), r.dma_out_store = ow * lines * 8;
+            to_run(r);
+            r.dma_weight_load = r.dma_operand_load = 0;
+        }
+    }
+}
+
+inline Ran run_layer(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out) {
+    Ran ran;
+    prepare(l, p, feature, weight, operand, out, [&](const Run &r) { execute(r, ran); });
+    return ran;
+}
+#endif
