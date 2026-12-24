@@ -14,7 +14,8 @@
 namespace battlesim::rpg2k {
 
 constexpr int kParty = 4, kEnemies = 8, kUnits = kParty + kEnemies;  // units 0..3 are the party, 4..11 the troop
-constexpr int kStates = 12, kItems = 8;                               // state 0 is death ("Knocked out"), as ID 1 in the editor
+constexpr int kStates = 32, kItems = 8;                               // state 0 is death ("Knocked out"), as ID 1 in the editor
+constexpr int kAttributes = 64;
 constexpr int kMaxDamage = 999, kMaxStat = 9999, kMaxTurns = 100;
 
 enum Stat { Atk, Def, Spi, Agi };
@@ -42,7 +43,8 @@ struct Skill {
   bool physical_miss = false;  // failure message 3: evaded like a normal attack
   bool hp_effect = true, sp_effect = false, absorb = false, ignore_defense = false;
   int stats = 0;               // bit per Stat raised or lowered
-  uint32_t attributes = 0, states = 0;
+  uint64_t attributes = 0;
+  uint32_t states = 0;
 };
 
 struct Item { std::string name; int hp = 0, hp_pct = 0, sp = 0, sp_pct = 0; uint32_t cures = 0; bool ko_only = false; bool all = false; };
@@ -55,15 +57,17 @@ struct UnitDef {
   std::string name;
   int hp = 1, sp = 0, stat[4] = {1, 1, 1, 1};
   int hit = 90, crit_permille = 33;
-  uint8_t attribute_rank[16] = {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
-  uint8_t state_rank[kStates] = {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+  uint8_t attribute_rank[kAttributes], state_rank[kStates];  // 0 is A; C unless set
+  uint8_t state_guard[kStates] = {};                         // percent that armour takes off the chance of a state
   std::vector<int> skills;
   // equipment
-  uint32_t weapon_attributes = 0, weapon_states = 0;
+  uint64_t weapon_attributes = 0;
+  uint32_t weapon_states = 0;
   int weapon_state_chance = 0;
   bool dual_attack = false, attack_all = false, preemptive = false, ignores_evasion = false;
   bool evasion_up = false, prevents_critical = false, strong_defense = false, half_sp = false;
   std::vector<EnemyAction> actions;  // enemies
+  UnitDef() { std::fill_n(attribute_rank, kAttributes, 2), std::fill_n(state_rank, kStates, 2); }
 };
 
 struct Database {
@@ -87,7 +91,7 @@ constexpr int target_of(uint32_t a) { return a >> 12 & 15; }
 struct Unit {
   int16_t hp = 0, sp = 0, mod[4] = {};
   uint8_t state[kStates] = {};  // 0, or turns held + 1
-  uint16_t mask = 0;            // bit per held state
+  uint32_t mask = 0;            // bit per held state
   bool present = false, defending = false, charged = false;
   bool alive() const { return present && !state[0]; }
 };
@@ -115,7 +119,7 @@ class Game {
 
   State start(uint64_t seed) const {
     State s;
-    s.rng.s = seed;
+    s.rng.seed(seed);
     long agi[2] = {0, 0};
     for (int u = 0; u < kUnits; ++u) {
       if (u >= (is_party(u) ? db.party : kParty + db.enemies)) continue;
@@ -283,10 +287,10 @@ class Game {
   }
 
   // The best physical and the best magical attribute multiply.
-  int attributes(int effect, int t, uint32_t set) const {
+  int attributes(int effect, int t, uint64_t set) const {
     int physical = -1, magical = -1;
-    for (int i = 0; set >> i; ++i) {
-      if (!(set >> i & 1)) continue;
+    for (; set; set &= set - 1) {
+      const int i = __builtin_ctzll(set);
       const Attribute& a = db.attributes[i];
       int& best = a.magical ? magical : physical;
       best = std::max(best, a.rate[db.unit[t].attribute_rank[i]]);
@@ -327,7 +331,7 @@ class Game {
   void add_state(State& s, int t, int i) const {
     Unit& u = s.unit[t];
     u.state[i] = 1;
-    u.mask |= 1 << i;
+    u.mask |= 1u << i;
     if (i == 0) {
       u.mask = 1;
       u.hp = 0;
@@ -339,7 +343,7 @@ class Game {
     }
     int top = 0;
     held(u, [&](int j) { top = std::max(top, db.states[j].priority); });
-    held(u, [&](int j) { if (db.states[j].priority <= top - 10) u.state[j] = 0, u.mask &= ~(1 << j); });
+    held(u, [&](int j) { if (db.states[j].priority <= top - 10) u.state[j] = 0, u.mask &= ~(1u << j); });
     if (restriction(u) != Restriction::None) u.defending = u.charged = false, s.command[t] = None;
     if (kind_of(s.command[t]) == UseSkill && !skill_usable(s, t, id_of(s.command[t]))) u.charged = false, s.command[t] = None;
   }
@@ -347,7 +351,7 @@ class Game {
     Unit& u = s.unit[t];
     const Restriction before = restriction(u);
     u.state[i] = 0;
-    u.mask &= ~(1 << i);
+    u.mask &= ~(1u << i);
     if (i == 0) u.hp = 1;
     if (restriction(u) != before) s.command[t] = None;
   }
@@ -372,7 +376,7 @@ class Game {
       if (i && p > 0 && s.rng.percent(p)) remove_state(s, t, i);
     });
   }
-  int state_chance(int t, int i) const { return db.states[i].rate[db.unit[t].state_rank[i]]; }
+  int state_chance(int t, int i) const { return db.states[i].rate[db.unit[t].state_rank[i]] * (100 - db.unit[t].state_guard[i]) / 100; }
 
   // --- a turn ---
 
@@ -492,8 +496,8 @@ class Game {
     change_hp(s, t, -std::min(d, kMaxDamage), true);
     if (!s.unit[t].alive()) return;
     shake_states(s, t, 100);
-    for (int i = 0; db.unit[a].weapon_states >> i; ++i)
-      if (db.unit[a].weapon_states >> i & 1 && !s.unit[t].state[i] && s.rng.percent(db.unit[a].weapon_state_chance * state_chance(t, i) / 100))
+    for (uint32_t m = db.unit[a].weapon_states; m; m &= m - 1)
+      if (const int i = __builtin_ctz(m); !s.unit[t].state[i] && s.rng.percent(db.unit[a].weapon_state_chance * state_chance(t, i) / 100))
         add_state(s, t, i);
   }
 
@@ -542,8 +546,9 @@ class Game {
         const int base = db.unit[t].stat[i];
         s.unit[t].mod[i] = std::clamp(s.unit[t].mod[i] + (harm ? -effect : effect), -base / 2, base);
       }
-    for (int i = 0; k.states >> i; ++i) {
-      if (!(k.states >> i & 1) || bool(s.unit[t].state[i]) == harm || !s.rng.percent(hit)) continue;
+    for (uint32_t m = k.states; m; m &= m - 1) {
+      const int i = __builtin_ctz(m);
+      if (bool(s.unit[t].state[i]) == harm || !s.rng.percent(hit)) continue;
       if (!harm) remove_state(s, t, i);
       else if (s.rng.percent(state_chance(t, i))) { add_state(s, t, i); if (i == 0) return; }
     }
@@ -649,8 +654,8 @@ class Game {
           const double p = std::clamp(skill_hit(s, me, t, k), 0, 100) / 100.0;
           if (s.unit[t].state[0]) { w += 3 * p; continue; }
           if (k.hp_effect) w += harm ? damage(t, p * skill_base(s, me, t, k)) : heal(t, p * skill_base(s, me, t, k));
-          for (int i = 1; k.states >> i; ++i)
-            if (k.states >> i & 1 && bool(s.unit[t].state[i]) != harm) w += harm ? 0.7 * p * state_chance(t, i) / 100 : 0.7;
+          for (uint32_t m = k.states & ~1u; m; m &= m - 1)
+            if (const int i = __builtin_ctz(m); bool(s.unit[t].state[i]) != harm) w += harm ? 0.7 * p * state_chance(t, i) / 100 : 0.7;
           for (int i = 0; i < 4; ++i)
             if (k.stats >> i & 1) w += std::abs(s.unit[t].mod[i]) * 4 < db.unit[t].stat[i] ? 0.4 : 0;
         }

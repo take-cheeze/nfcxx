@@ -16,16 +16,26 @@
 
 namespace battlesim {
 
-constexpr int kMaxActions = 64;
+constexpr int kMaxActions = 128;
 
 struct Rng {  // splitmix64: one word of state, so a State stays small and any playout can be replayed from its seed
   uint64_t s = 0;
+#ifdef BATTLESIM_XORSHIFT32  // the generator of rpg2k.rb, for a comparison only
+  void seed(uint64_t x) { s = uint32_t(x * 2654435761u) | 1; }
+  uint64_t next() {
+    uint32_t x = uint32_t(s);
+    x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+    return uint64_t(s = x) << 32;
+  }
+#else
+  void seed(uint64_t x) { s = x; }
   uint64_t next() {
     uint64_t z = (s += 0x9e3779b97f4a7c15ull);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
     return z ^ (z >> 31);
   }
+#endif
   int range(int lo, int hi) {  // both ends included
     return lo + int((uint64_t(uint32_t(next() >> 32)) * uint64_t(hi - lo + 1)) >> 32);
   }

@@ -13,14 +13,21 @@
 
 namespace battlesim::nightreign {
 
-constexpr int kMaxLevel = 15;  // SOURCED
-// Runes to reach a level from the one before. SOURCED: 2-5, 8, 15, and the sum 513,116. The others are interpolated to fit it.
-constexpr int kRunes[kMaxLevel + 1] = {0, 0, 3698, 7922, 12348, 16978, 21814, 26860, 32137, 37667, 43382, 49307, 55447, 61807, 68391, 75358};
-// Wylder. SOURCED: levels 1, 15, and 6 with +80 per level around it (guides disagree on level 1: 220 or 240). 9-14 interpolated.
-constexpr int kHp[kMaxLevel + 1] = {0, 240, 440, 520, 600, 680, 760, 840, 920, 980, 1020, 1050, 1075, 1095, 1110, 1120};
-inline int stamina_of(int level) { return 54 + (102 - 54) * (level - 1) / 14; }  // SOURCED ends (54, 102), linear between
-constexpr int kReviveHp[4] = {0, 40, 90, 240};                                   // SOURCED: the 1st, 2nd and later downs
-constexpr int kDownTimer = 15000;                                                // SOURCED: about 15 s by day, none at a night boss
+constexpr int kMaxLevel = 15;
+// SOURCED, all of this block. Runes to reach a level from the one before; HP and stamina by level.
+constexpr int kRunes[kMaxLevel + 1] = {0, 0, 3698, 7922, 12347, 16978, 21818, 26869, 32137, 37624, 43335, 49271, 55439, 61840, 68479, 75358};
+struct Growth { int hp[kMaxLevel + 1], stamina[kMaxLevel + 1]; };
+constexpr Growth kWylderGrowth{{0, 240, 400, 460, 520, 580, 640, 700, 760, 820, 880, 940, 1000, 1040, 1080, 1120},
+                               {0, 54, 60, 62, 66, 70, 74, 78, 80, 84, 88, 92, 92, 98, 100, 102}};
+constexpr Growth kGuardianGrowth{{0, 280, 460, 520, 600, 660, 740, 800, 880, 940, 1020, 1080, 1160, 1200, 1240, 1280},
+                                 {0, 60, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 114, 116, 120, 124}};
+constexpr Growth kIroneyeGrowth{{0, 200, 320, 360, 400, 440, 480, 540, 580, 620, 660, 700, 760, 780, 800, 820},
+                                {0, 56, 62, 64, 68, 72, 76, 80, 82, 86, 90, 94, 98, 100, 102, 104}};
+constexpr int kTierLevel[4] = {1, 3, 7, 10};       // level needed to wield common, uncommon, rare, legendary
+constexpr int kReviveHp[4] = {0, 40, 90, 240};     // the near-death gauge with one, two and three bars
+constexpr int kReviveRefill[4] = {0, 2, 9, 40};    // per second, once not hit for kReviveIdle
+constexpr int kReviveIdle = 3500, kBarForgiven = 180000;  // ms; three minutes alive take a bar off
+constexpr int kDownTimer = 15000;                  // by day; there is none at a night boss
 
 // ---------------------------------------------------------------- the fight
 
@@ -32,17 +39,22 @@ struct Skill {  // the player at the pad, not the character
 };
 constexpr Skill kNovice{"novice", 420, 0.60, 0.35}, kAverage{"average", 330, 0.78, 0.18}, kExpert{"expert", 250, 0.92, 0.06};
 
-struct Character {  // ASSUMED, but for the HP of Wylder
+constexpr int kEveryone = 1 << 20;
+struct Character {  // ASSUMED: damage and timing. SOURCED: growth, and what the ultimate and the passive do
   const char* name;
-  double hp, damage;
+  const Growth* growth;
+  double damage;
   int swing, recover;  // ms: start-up and recovery of a light attack
   double stance;
   int reach;           // 0 melee, 2 from afar
   double ultimate;     // in light attacks
+  int rescue;          // revival HP the ultimate takes off a fallen friend; kEveryone: raises all of them at once
+  bool sixth_sense;    // survives one deadly hit until the next grace
+  double mark;         // damage of everybody against a boss it has marked
 };
-constexpr Character kWylder{"Wylder", 1.0, 1.0, 420, 430, 1.0, 0, 9};
-constexpr Character kGuardian{"Guardian", 1.25, 0.8, 450, 500, 1.1, 0, 6};
-constexpr Character kIroneye{"Ironeye", 0.8, 0.62, 380, 470, 0.6, 2, 11};
+constexpr Character kWylder{"Wylder", &kWylderGrowth, 1.0, 420, 430, 1.0, 0, 9, 90, true, 1};
+constexpr Character kGuardian{"Guardian", &kGuardianGrowth, 0.8, 450, 500, 1.1, 0, 6, kEveryone, false, 1};
+constexpr Character kIroneye{"Ironeye", &kIroneyeGrowth, 0.62, 380, 470, 0.6, 2, 11, 90, false, 1.1};
 
 struct Move {
   const char* name;
@@ -75,8 +87,9 @@ class Fight {
  public:
   Fight(const Party& p, const Enemy& e, const Loadout& l) : p_(p), e_(e), l_(l) {
     assert(p.size >= 1 && p.size <= 3 && l.level >= 1 && l.level <= kMaxLevel && l.tier >= 0 && l.tier < 4);
-    static constexpr double kTier[4] = {1.0, 1.2, 1.45, 1.75};  // ASSUMED: common, uncommon, rare, legendary
+    static constexpr double kTier[4] = {1.0, 1.2, 1.45, 1.75};  // ASSUMED
     damage_ = 46 * (1 + 0.09 * (l.level - 1)) * kTier[l.tier] * (l.holy ? e.weak_holy : 1);
+    for (int i = 0; i < p.size; ++i) mark_ = std::max(mark_, p.who[i].mark);
     for (const Move& m : e.moves) weights_ += m.weight, quickest_ = std::min(quickest_, m.windup * 9 / 10), longest_ = std::max(longest_, m.hits);
   }
 
@@ -86,7 +99,7 @@ class Fight {
     s.hp = e_.hp[p_.size], s.stance = e_.stance;
     for (int i = 0; i < p_.size; ++i) {
       Fighter& f = s.f[i];
-      f.hp = max_hp(i), f.stamina = stamina_of(l_.level), f.flasks = l_.flasks;
+      f.hp = max_hp(i), f.stamina = max_stamina(i), f.sense = p_.who[i].sixth_sense, f.flasks = l_.flasks;
       f.next = s.rng.range(0, 400);
     }
     s.boss_next = 1500;
@@ -105,7 +118,8 @@ class Fight {
     return s.out;
   }
 
-  int max_hp(int i) const { return int(kHp[l_.level] * p_.who[i].hp); }
+  int max_hp(int i) const { return p_.who[i].growth->hp[l_.level]; }
+  int max_stamina(int i) const { return p_.who[i].growth->stamina[l_.level]; }
   double light_damage() const { return damage_; }
 
  private:
@@ -120,6 +134,8 @@ class Fight {
     int busy = 0;          // cannot roll before
     int seen = 0;          // stamina counted up to
     int revive_seen = 0;   // last hit on the gauge of a fallen fighter
+    int risen = 0;         // when last raised
+    bool sense = false;
     Act act = Act::Ready;
     int8_t friend_ = -1;
   };
@@ -129,14 +145,16 @@ class Fight {
     double hp = 0, stance = 0;
     int now = 0, boss_next = 0, impact = -1, wind_start = 0, last_stance = 0, broken_until = 0;
     int move = -1, hit = 0, target = 0;
+    bool second_wind = false;
     Outcome out;
   };
 
   bool second(const S& s) const { return s.hp < e_.phase_two * e_.hp[p_.size]; }
 
-  void recover(S& s, Fighter& f) const {  // stamina does not come back during an action
+  void recover(S& s, int i) const {  // stamina does not come back during an action
+    Fighter& f = s.f[i];
     const int from = std::max(f.seen, f.busy);
-    if (s.now > from) f.stamina = std::min<double>(stamina_of(l_.level), f.stamina + 0.045 * (s.now - from));
+    if (s.now > from) f.stamina = std::min<double>(max_stamina(i), f.stamina + 0.045 * (s.now - from));
     f.seen = s.now;
   }
 
@@ -170,20 +188,25 @@ class Fight {
 
   void struck(S& s, int i, const Move& m) const {
     Fighter& f = s.f[i];
-    if (f.act == Act::Down) return;
-    recover(s, f);
+    if (f.act == Act::Down || f.act == Act::Ultimate) return;  // nobody is hit during an ultimate: SOURCED
+    recover(s, i);
     const bool free = f.busy <= s.now - kMargin && s.now - s.wind_start >= p_.skill.reaction && f.stamina >= 8;
     if (free && s.rng.chance(p_.skill.dodge - m.hard)) {
       f.stamina -= 12;
       f.act = Act::Ready, f.busy = f.next = s.now + kRoll;
       return;
     }
-    f.hp -= int(m.damage * (second(s) ? 1.15 : 1) * (0.9 + 0.2 * s.rng.unit()));
-    f.friend_ = -1;
+    const int damage = int(m.damage * (second(s) ? 1.15 : 1) * (0.9 + 0.2 * s.rng.unit()));
+    if (f.sense && damage >= f.hp) { f.sense = false, f.act = Act::Ready, f.busy = f.next = s.now + kRoll; return; }
+    f.hp -= damage;
     if (f.hp > 0) { f.act = Act::Ready, f.busy = f.next = s.now + kStagger; return; }  // the hit interrupts: no damage dealt, no flask drunk
     f.hp = 0, f.act = Act::Down;
     s.out.downs += 1;
-    f.downs = std::min(3, f.downs + 1);
+    if (p_.size == 1 && e_.night && !s.second_wind) {  // alone, one revival a night: SOURCED
+      s.second_wind = true, f.hp = max_hp(i), f.act = Act::Ready, f.busy = f.next = s.now + 2500;
+      return;
+    }
+    f.downs = std::min(3, std::max(0, f.downs - (s.now - f.risen) / kBarForgiven) + 1);
     f.revive = kReviveHp[f.downs], f.revive_seen = s.now;
     f.next = e_.night ? kNever : s.now + kDownTimer;
   }
@@ -192,7 +215,7 @@ class Fight {
 
   void hurt_boss(S& s, double damage, double stance) const {
     if (s.now < s.broken_until) damage *= 1.3;
-    s.hp -= damage;
+    s.hp -= damage * mark_;
     if (s.now < s.broken_until) return;
     if (s.now - s.last_stance > 8000) s.stance = e_.stance;
     s.last_stance = s.now;
@@ -203,10 +226,21 @@ class Fight {
     s.hp -= 5 * damage_;  // the critical hit
   }
 
+  bool mend(S& s, int k, int by) const {  // true: still down
+    Fighter& g = s.f[k];
+    if (g.act != Act::Down) return false;
+    const int idle = s.now - g.revive_seen - kReviveIdle;
+    if (idle > 0) g.revive = std::min<double>(kReviveHp[g.downs], g.revive + kReviveRefill[g.downs] * idle / 1000.0);
+    g.revive_seen = s.now;
+    if ((g.revive -= by) > 0) return true;
+    g.act = Act::Ready, g.hp = max_hp(k) / 2, g.risen = s.now, g.next = g.busy = s.now + 900;  // half health: SOURCED
+    return false;
+  }
+
   void fighter(S& s, int i) const {
     Fighter& f = s.f[i];
     const Character& c = p_.who[i];
-    recover(s, f);
+    recover(s, i);
     switch (f.act) {
       case Act::Down:  // the timer ran out: back at a grace, a level and the runes are gone (counted by the expedition)
         s.out.deaths += 1;
@@ -219,6 +253,8 @@ class Fight {
         return;
       case Act::Ultimate:
         hurt_boss(s, damage_ * c.damage * c.ultimate, 40 * c.stance);
+        for (int k = 0; k < p_.size; ++k) if (k == f.friend_ || c.rescue == kEveryone) mend(s, k, c.rescue);
+        f.friend_ = -1;
         f.act = Act::Ready, f.next = f.busy = s.now + 700;
         return;
       case Act::Heal:
@@ -226,13 +262,9 @@ class Fight {
         f.act = Act::Ready, f.next = f.busy = s.now + 500;
         return;
       case Act::Rescue: {
-        Fighter& g = s.f[f.friend_];
+        if (mend(s, f.friend_, c.reach ? 9 : 13) && !e_.night) s.f[f.friend_].next += c.swing + c.recover;  // progress stops the timer
+        f.friend_ = -1;
         f.act = Act::Ready, f.next = f.busy = s.now + c.recover;
-        if (g.act != Act::Down) return;
-        if (s.now - g.revive_seen > 4000) g.revive = kReviveHp[g.downs];  // it fills up again when left alone (SOURCED, the time ASSUMED)
-        g.revive_seen = s.now;
-        if ((g.revive -= c.reach ? 9 : 13) > 0) return;
-        g.act = Act::Ready, g.hp = max_hp(f.friend_) / 2, g.next = g.busy = s.now + 900;  // half health: SOURCED
         return;
       }
       case Act::Ready: break;
@@ -249,6 +281,7 @@ class Fight {
     if (f.hp * 100 < max * 45 && f.flasks > 0 && fits(900, 500)) { f.flasks -= 1, s.out.flasks += 1; start(Act::Heal, 900, 0); return; }
     for (int k = 0; k < p_.size; ++k) {
       const Fighter& g = s.f[k];
+      if (g.act == Act::Down && f.gauge >= 1) { f.gauge = 0, f.friend_ = int8_t(k); start(Act::Ultimate, 900, 0); return; }
       if (g.act != Act::Down || (g.downs == 3 && f.hp * 2 < max)) continue;
       if (f.stamina >= 10 && fits(c.swing, c.recover)) { f.friend_ = int8_t(k); start(Act::Rescue, c.swing + (g.revive == kReviveHp[g.downs] ? 700 : 0), 10); return; }
     }
@@ -260,11 +293,11 @@ class Fight {
   const Party& p_;
   const Enemy& e_;
   Loadout l_;
-  double damage_ = 0;
+  double damage_ = 0, mark_ = 1;
   int weights_ = 0, quickest_ = 1 << 20, longest_ = 1;
 };
 
-// Gladius, Beast of Night. SOURCED: HP alone (11,328) and for three (33,984), weak to holy. The rest, the moves too, is ASSUMED;
+// Gladius, Beast of Night. SOURCED: HP alone (11,328) and for three (33,984), holy damage negation of -35 %. The rest, the moves too, is ASSUMED;
 // the damage is set so that three average players at level 12 win now and then, which is where comparisons say most.
 inline Enemy gladius() {
   return {"Gladius", {0, 11328, 22656, 33984}, 260, 1.35, 0.5, true, {
@@ -356,6 +389,9 @@ struct Run {
   Rng rng;
   Loadout l;
   uint32_t left = (1u << kPlaces) - 1;  // places not used up
+  int pile = 0;                         // runes dropped at place pile_at, with those of the lost level
+  int8_t pile_at = -1;
+  bool fallen = false;                  // a level lost and not bought back: no second one is taken
   float x = 500, y = 500, clock = 0;
   int runes = 0, flasks = 3;            // flasks: left of l.flasks, per head
   int8_t day = 0;
@@ -388,6 +424,7 @@ class Expedition {
     if (a == kNightfall) { night(r); return; }
     const Place& p = map.place[a];
     r.clock += float(travel(r, p)), r.x = p.x, r.y = p.y;
+    if (r.pile_at == int(a)) r.runes += r.pile, r.pile = 0, r.pile_at = -1;
     switch (p.site) {
       case Site::Grace: rest(r); r.clock += 8; break;  // stays open, but a second visit only makes sense with new runes
       case Site::Church: r.left &= ~(1u << a), r.l.flasks = std::min(8, r.l.flasks + 1), r.flasks = std::min(8, r.flasks + 1), r.clock += 6; break;
@@ -412,7 +449,7 @@ class Expedition {
     }
     const Foe f = foe_of(p.site);
     const double win = fights.win(f, now(r)), gain = p.site == Site::Camp ? 0.45 : p.site == Site::Fort ? 0.8 : 1.5;
-    return (win * win * gain - (1 - win)) * 60 / (t + 40);
+    return (win * win * (gain + (r.pile_at == int(a) ? r.pile / 20000.0 : 0)) - (1 - win)) * 60 / (t + 40);
   }
 
   uint32_t rollout(const Run& r, Rng& rng) const {
@@ -443,7 +480,12 @@ class Expedition {
   static constexpr double kSpeed = 9;  // map units per second; ASSUMED: two minutes across
 
   static Foe foe_of(Site s) { return s == Site::Camp ? nightreign::Camp : s == Site::Fort ? nightreign::Fort : nightreign::FieldBoss; }
-  static Loadout now(const Run& r) { Loadout l = r.l; l.flasks = r.flasks; return l; }
+  static Loadout now(const Run& r) {
+    Loadout l = r.l;
+    l.flasks = r.flasks;
+    while (l.level < kTierLevel[l.tier]) --l.tier;
+    return l;
+  }
   double travel(const Run& r, const Place& p) const { return std::hypot(p.x - r.x, p.y - r.y) / kSpeed; }
 
   bool inside(const Run& r, int i) const {  // still dry on arrival
@@ -461,7 +503,7 @@ class Expedition {
 
   static void rest(Run& r) {
     r.flasks = r.l.flasks;
-    while (r.l.level < kMaxLevel && r.runes >= kRunes[r.l.level + 1]) r.runes -= kRunes[++r.l.level];
+    while (r.l.level < kMaxLevel && r.runes >= kRunes[r.l.level + 1]) r.runes -= kRunes[++r.l.level], r.fallen = false;
   }
 
   void fight(Run& r, int place, Foe f, int runes, double gear, double holy) const {
@@ -469,8 +511,10 @@ class Expedition {
     const int n = fights.party_size();
     r.clock += float(o.ms) / 1000 + 10;
     r.flasks = std::max(0, r.flasks - (o.flasks + n - 1) / n);
-    if (!o.won) {  // everyone died: a level and the runes are lost (SOURCED), back at a grace
-      r.l.level = std::max(1, r.l.level - 1), r.runes = 0, r.flasks = r.l.flasks, r.clock += 30;
+    if (!o.won) {  // everyone died. SOURCED: at most one level is lost, and the runes stay there until the next death
+      r.pile = r.runes, r.pile_at = int8_t(place), r.runes = 0;
+      if (!r.fallen && r.l.level > 1) r.pile += kRunes[r.l.level--], r.fallen = true;
+      r.flasks = r.l.flasks, r.clock += 30;
       return;
     }
     r.left &= ~(1u << place);

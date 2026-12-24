@@ -1,9 +1,11 @@
 // Checks of tools/battlesim: hand-computed RPG Maker 2000 formulas and rules, the fight and expedition models, and the search.
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <random>
 
 #include "../../tools/battlesim/nightreign.hpp"
-#include "../../tools/battlesim/rpg2k.hpp"
+#include "../../tools/battlesim/rpg2k_ldb.hpp"
 
 using namespace battlesim;
 
@@ -160,6 +162,94 @@ static void rpg2k_whole() {
   CHECK(flat_monte_carlo(g, s, 200, 1) == flat_monte_carlo(g, other, 200, 1));
 }
 
+// A database written here, as the editor would: chunks of a number, a size and bytes; a zero ends a record.
+static std::string num(uint32_t v) {
+  std::string s(1, char(v & 127));
+  while (v >>= 7) s.insert(s.begin(), char((v & 127) | 128));
+  return s;
+}
+using Fields = std::vector<std::pair<int, std::string>>;
+static std::string record(const Fields& f, bool end = true) {
+  std::string s;
+  for (const auto& [id, v] : f) s += num(id) + num(v.size()) + v;
+  return end ? s + '\0' : s;
+}
+static std::string rows(const std::vector<std::string>& r) {
+  std::string s = num(r.size());
+  for (size_t i = 0; i < r.size(); ++i) s += num(i + 1) + r[i];
+  return s;
+}
+static std::string words(const std::vector<int>& v) {
+  std::string s;
+  for (int x : v) s += char(x & 255), s += char(x >> 8 & 255);
+  return s;
+}
+
+static void project() {
+  using namespace rpg2k;
+  const std::string dir = (std::filesystem::temp_directory_path() / ("battlesim-" + std::to_string(std::random_device{}()))).string();
+  std::filesystem::create_directory(dir);
+  const auto write = [&](const char* name, const std::string& s) { std::ofstream(dir + "/" + name, std::ios::binary).write(s.data(), s.size()); };
+  const std::string actor = record({{1, "Al"}, {7, num(2)}, {10, num(20)}, {31, words({100, 200, 300, 10, 20, 30, 50, 60, 70, 40, 41, 42, 30, 31, 32, 25, 26, 27})},
+      {51, words({1, 0, 0, 0, 0})}, {63, rows({record({{1, num(1)}, {2, num(1)}}), record({{1, num(3)}, {2, num(2)}})})}, {72, std::string("\2\1", 2)}, {74, std::string("\2\4", 2)}});
+  const std::string db = num(11) + "LcfDataBase" + record({
+      {11, rows({actor})},
+      {12, rows({record({{1, "Cut"}, {11, num(5)}, {21, num(6)}, {22, num(0)}, {24, num(15)}, {31, num(1)}, {44, std::string("\0\1", 2)}}),
+                 record({{1, "Late"}, {31, num(1)}}), record({{1, "Warp"}, {8, num(1)}})})},
+      {13, rows({record({{1, "Stick"}, {3, num(1)}, {5, num(1)}, {11, num(5)}}),
+                 record({{1, "Sword"}, {3, num(1)}, {5, num(90)}, {11, num(30)}, {14, num(uint32_t(-4))}, {17, num(80)}, {66, std::string("\1", 1)}}),
+                 record({{1, "Cheat"}, {3, num(1)}, {5, num(1)}, {11, num(500)}}),
+                 record({{1, "Robe"}, {3, num(3)}, {5, num(50)}, {12, num(9)}, {64, std::string("\0\1", 2)}, {66, std::string("\0\1", 2)}, {67, num(75)}}),
+                 record({{1, "Herb"}, {3, num(6)}, {5, num(8)}, {33, num(60)}})})},
+      {14, rows({record({{1, "\x83\x6f\x83\x62\x83\x67"}, {4, num(70)}, {6, num(33)}, {26, num(1)}, {42, rows({record({}), record({{1, num(1)}, {3, num(1)}, {5, num(4)}, {6, num(0)}, {7, num(50)}, {13, num(60)}}),
+                 record({{1, num(1)}, {3, num(3)}}), record({{1, num(2)}, {4, num(1)}})})}})})},
+      {15, rows({record({{1, "Pair"}, {2, rows({record({}), record({{4, num(1)}})})}}), record({{1, "Nobody"}})})},
+      {17, rows({record({}), record({{2, num(1)}, {11, num(250)}})})},
+      {18, rows({record({{1, "Dead"}, {4, num(100)}, {5, num(1)}}), record({{1, "Ill"}, {30, num(0)}, {32, num(1)}, {61, num(7)}})})}});
+  write("RPG_RT.ldb", db);
+  // a shop that sells everything but the cheat
+  const std::string shop = num(10720) + num(0) + num(0) + num(8) + num(0) + num(0) + num(0) + num(0) + num(1) + num(2) + num(4) + num(5) + std::string(4, '\0');
+  write("Map0001.lmu", num(10) + "LcfMapUnit" + record({{81, rows({record({{5, rows({record({{52, shop}})})}})})}}));
+  {
+    const Project p(dir);
+    CHECK(p.goods() == 4 && p.troops() == std::vector<int>{1});
+    Project::Options o;
+    o.actors = {1};
+    const Project::Battle b = p.battle(1, o);  // level 2, a stick
+    const UnitDef &a = b.db.unit[0], &e = b.db.unit[kParty];
+    CHECK(a.name == "Al" && a.hp == 200 && a.sp == 20 && a.stat[Atk] == 65 && a.stat[Def] == 41 && a.stat[Spi] == 31 && a.stat[Agi] == 26);
+    CHECK(a.hit == 90 && a.crit_permille == 50 && a.state_rank[1] == 1 && a.attribute_rank[1] == 4 && a.attribute_rank[2] == 2);
+    CHECK(a.skills.size() == 1 && b.db.skills[a.skills[0]].name == "Cut" && b.db.skills[a.skills[0]].physical == 6 && b.db.skills[a.skills[0]].attributes == 2);
+    CHECK(b.db.enemies == 1 && e.name == "\u30d0\u30c3\u30c8" && e.hp == 70 && e.stat[Atk] == 33 && e.stat[Def] == 10 && e.hit == 70 && e.crit_permille == 0);
+    CHECK(e.actions.size() == 2 && e.actions[1].skill >= 0 && e.actions[1].when == When::Hp && e.actions[1].b == 50 && e.actions[1].rating == 60);
+    CHECK(b.db.attributes[1].magical && b.db.attributes[1].rate[0] == 250 && b.db.states[1].halves == 1 << Def && b.db.states[1].hp_lose_pct == 7);
+    CHECK(b.notes.size() == 3 && b.db.items.empty());  // the hidden enemy, the travel skill, the transformation
+    o.level = 3, o.gear = 100;
+    const Project::Battle rich = p.battle(1, o);
+    const UnitDef& r = rich.db.unit[0];
+    CHECK(rich.equipment[0] == "Sword, Robe" && r.stat[Atk] == 100 && r.stat[Def] == 51 && r.stat[Agi] == 23 && r.hit == 80 && r.weapon_attributes == 1);
+    CHECK(r.state_guard[1] == 75 && r.attribute_rank[1] == 4 && r.skills.size() == 2);
+    CHECK(rich.db.items.size() == 1 && rich.db.items[0].hp == 60 && rich.db.item_count[0] == 3);
+    const Game g(rich.db);
+    Rng rng{1};
+    State s = g.start(1);
+    while (!g.terminal(s)) g.apply(s, g.rollout(s, rng));
+    CHECK(s.result == Result::Victory);
+  }
+  // A damaged file is an error, never a crash.
+  int refused = 0;
+  for (size_t n = 0; n < db.size(); n += 7) {
+    std::string bad = n % 2 ? db.substr(0, n) : db;
+    if (!(n % 2)) bad[n] = char(bad[n] ^ 0x85);
+    write("RPG_RT.ldb", bad);
+    Project::Options o;
+    o.actors = {1};
+    try { const Project p(dir); p.battle(1, o); } catch (const std::exception&) { ++refused; }
+  }
+  CHECK(refused > 0);
+  std::filesystem::remove_all(dir);
+}
+
 struct Bandit {  // the search alone: three arms, the best one with the worst prior
   struct State { Rng rng; int8_t left = 2; float sum = 0; };
   int legal(const State&, uint32_t* a) const { for (int i = 0; i < 3; ++i) a[i] = i; return 3; }
@@ -192,7 +282,7 @@ static void fights() {
   using namespace nightreign;
   int sum = 0;
   for (int r : kRunes) sum += r;
-  CHECK(sum == 513116);
+  CHECK(sum == 513115);
   Party p;
   const double base = win(p, {12, 2, 6, false});
   CHECK(base > 0.02 && base < 0.98);
@@ -209,6 +299,18 @@ static void fights() {
   const Enemy e = gladius();
   const Fight f(p, e, {12, 2, 6, false});
   const Outcome a = f.run(5), b = f.run(5);
+  // The wiki's rules: Sixth Sense, the lone player's one revival a night, and the weak point make a difference
+  Party plain = alone;
+  plain.who[0].sixth_sense = false;
+  CHECK(win(alone, {15, 3, 8, true}) > win(plain, {15, 3, 8, true}));
+  Enemy day = e;
+  day.night = false;
+  int up = 0, down = 0;
+  for (int i = 0; i < 2000; ++i) up += Fight(alone, e, {15, 3, 8, true}).run(i).won, down += Fight(alone, day, {15, 3, 8, true}).run(i).won;
+  CHECK(up > down);
+  Party blunt = p;
+  for (Character& c : blunt.who) c.mark = 1;
+  CHECK(win(blunt, {12, 2, 6, false}) < base);
   CHECK(a.ms == b.ms && a.won == b.won && a.downs == b.downs && a.deaths == 0);  // no timer at a night boss
 }
 
@@ -223,12 +325,14 @@ static void expeditions() {
     int steps = 0;
     while (!g.terminal(r)) {
       uint32_t a[kMaxActions];
-      const int n = g.legal(r, a), day = r.day;
+      const int n = g.legal(r, a), day = r.day, level = r.l.level;
+      const bool fallen = r.fallen;
       const float clock = r.clock;
       const uint32_t pick = seed % 2 ? g.rollout(r, rng) : a[rng.range(0, n - 1)];
       g.apply(r, pick);
       CHECK(r.over || r.day > day || r.clock > clock);
       CHECK(r.l.level >= 1 && r.l.level <= kMaxLevel && r.flasks >= 0 && r.flasks <= r.l.flasks && r.runes >= 0 && (r.over || r.clock < kDay));
+      if (r.l.level < level) CHECK(level - r.l.level == 1 && !fallen && r.fallen);  // never a second level
       if (++steps > 1000) { CHECK(!"an expedition ends"); break; }
     }
     CHECK(r.result >= 0 && r.result <= 1);
@@ -236,7 +340,7 @@ static void expeditions() {
 }
 
 int main() {
-  formulas(), rules(), rpg2k_whole(), search(), fights(), expeditions();
+  formulas(), rules(), rpg2k_whole(), project(), search(), fights(), expeditions();
   if (failed) return std::printf("%d checks failed\n", failed), 1;
   std::printf("ok    battlesim\n");
 }
