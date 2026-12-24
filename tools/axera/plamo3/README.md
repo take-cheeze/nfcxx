@@ -64,6 +64,12 @@ Over the four: 1.49 tokens per pass, 104 ms/token (9.6 tok/s). "Same tokens" com
 tokyo was compared with the float model. Equality is not guaranteed: layer 0 differs by 0.1-0.3% when context sits in the
 block instead of the cache, so a near tie can go either way.
 
+Bigger trees do not pay with these draft heads. The share of positions where head k's r-th guess is the token k + 1 ahead
+(float model, the four prompts above, 118 positions; `h_ab_qat.npz`): head 1 38% top 1, 57% top 4; head 2 7% / 23%;
+head 3 7% / 13%. Expected tokens per pass of the best tree of each size, chosen and scored on the same positions (so
+optimistic): 1.64 for the tree above (1.49 measured on the card), 1.68 for the best 7 nodes, 1.75 for 15 nodes over three
+heads (a 16-row head), 1.89 for 31. Faster decoding of one text needs better draft heads, not wider trees.
+
 What a pass costs outside the layers (174 -> 156 ms with these changes):
 
 - Layers are queued (`Plan.queue`, `axclrtEngineExecuteAsync`): 5.3 ms a layer back to back against 6.5 ms with a host round
@@ -96,8 +102,8 @@ cache. A pass writes its rows' K/V to consecutive slots, and the mask lets a row
   use.
 - A text is admitted while the expected sizes of the texts held fit the cache (prompt plus as many new tokens). If no slot
   is free, the text admitted last starts again later.
-- The rows whose next token is wanted are what the head reads: it reads 32 rows at a time, once for each group of 32 rows
-  that holds one, so at most 32 texts decode at once.
+- The rows whose next token is wanted take the lowest free rows of the pass, so the head (32 rows) mostly runs once a pass;
+  it runs again for each further group of 32 rows that holds one. At most 32 texts decode at once.
 
 `bulk.txt`: 32 short sentences (16 Japanese -> English, 16 English -> Japanese; prompts 22-30 tokens, translations about
 11), 4 times over, 2026-12-25:
@@ -106,7 +112,14 @@ cache. A pass writes its rows' K/V to consecutive slots, and the mask lets a row
 | --- | --- | --- | --- | --- |
 | one text at a time (64-row layers) | 4.7 | | 3.0 of 64 | 214 |
 | 32 rows, 1024 slots | 58.1 | 148 | 30 of 32 | 164 |
-| 64 rows, 2048 slots | **78.8** | 79 | 56 of 64 | 228 |
+| 64 rows, 2048 slots | 78.8 | 79 | 56 of 64 | 228 |
+| the same, wanted rows first (one head run a pass) | **81.0** | 79 | 56 of 64 | 221 |
+
+`bulk_long.txt`: 16 paragraphs of 2-3 sentences (prompts 43 tokens on average, translations 33), 4 times over, 64-row
+layers: 4.4 tokens/s one at a time, 61.7 with 16 texts decoding at once, **79.9** with 32. A pass then uses 38 of its 64
+rows: the 2048-slot cache holds about 23 such texts at once. 4 texts run alone gave the same tokens as in the bulk run;
+1 of the 48 later copies (4 at 16 texts at once) differed from its first copy, at a near tie (a comma, できます against
+することができます): the rows of a prompt split across passes differently next to different texts.
 
 Checks: each of the 96 later copies of a text gave the tokens of its first copy (copies run next to different texts), and
 6 texts run alone gave the same tokens as in the bulk run. The 64-row and 32-row runs differ in 2 of 32 texts, both
@@ -120,6 +133,10 @@ Layer 0 at other shapes (exec ms; error median of the prefill blocks, unchanged 
 | ms | 6.2 | 6.4 | 10.0 | 8.1 | 12.6 |
 
 128 rows gain little while the head can only feed 32 texts at once, and 4096 slots cost too much.
+
+A pass is the weights' bandwidth (109 MB of int8 weights a layer). 4-bit weights would halve it, but `pulsar2 build`
+takes no 4-bit weight type: `weight_data_type` in a layer config accepts `S8`, `U8`, `S16`, `FP16` and `BF16`, and rejects
+`S4`, `U4`, `INT4`, `S2`, `U2`, `S3`, `U3`, `FP8` and `E4M3` (Pulsar2 7.0). Only `pulsar2 llm_build` has `s4`.
 
 Traps:
 
