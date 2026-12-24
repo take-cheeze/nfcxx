@@ -150,7 +150,11 @@ std::string lower_super_core(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb:
       c.line("(goto " + plain + ")");
     });
   };
+  // (the core class's builtin is what the call is: a method that the program defines of the name at run time is found before it,
+  // so the name may still be defined, Shared::shadow)
+  const bool shadowed = sh.shadow.count(name) != 0;
   const std::string none = arm(false), some = arm(true);
+  if (!shadowed) sh.shadow.erase(name);
   if (none.empty() && some.empty()) return "";
   c.add_slot("supercore" + id, 16);
   const std::string mode = c.fresh();

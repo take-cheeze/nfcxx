@@ -120,13 +120,18 @@ Dir.mktmpdir('mrbbc-autoload-gem') do |tmp|
   File.write(File.join(lazy, 'lib/lazy_part.rb'), %(module LazyPart\n  puts "loaded"\nend\nrequire "lazy_part/in/parser"\n))
   File.write(File.join(lazy, 'lib/lazy_part/in/parser.rb'), %(require_relative "../../lazy_part/../lazy_part/version"\nclass LazyPart::Parser\n  def parse(s) = [s, LazyPart::VERSION]\nend\n))
   File.write(File.join(lazy, 'lib/lazy_part/version.rb'), %(module LazyPart\n  VERSION = "2.0"\nend\n))
+  # (one with an extension the boot did not load: the program has no code of it, so its require is a LoadError)
+  fast = gem.sub('parts-1.0', 'fast_part-1.0')
+  FileUtils.mkdir_p(File.join(fast, 'lib/fast_part'))
+  File.write(File.join(fast, 'lib/fast_part.rb'), %(require "fast_part/fast_part"\nputs "fast"\n))
+  File.write(File.join(fast, 'lib/fast_part/fast_part.so'), 'not an extension')
   main = File.join(tmp, 'main.rb')
-  File.write(main, "require_relative 'boot'\ndef lazy(s)\n  require \"lazy_part\"\n  LazyPart::Parser.new.parse(s)\nend\n" \
+  File.write(main, "require_relative 'boot'\ndef fast\n  require \"fast_part\"\nrescue LoadError\n  :slow\nend\np fast\ndef lazy(s)\n  require \"lazy_part\"\n  LazyPart::Parser.new.parse(s)\nend\n" \
                    "p defined?(LazyPart), lazy('en'), lazy('fr')\np Parts::Named.new.late, Parts::HTMLPart.new.name\n" \
                    "n = Parts::Named.new\np n.size\nn.text = 'abc'\np n =~ /c/, n.size, n.match?(/x/), n <=> 'abd'\nn.text = {}\nn.default = 4\n" \
                    "p n.text[:a]\nn.text = nil\nbegin\n  n.match?(/x/)\nrescue ActiveSupport::DelegationError => e\n  p e.message\nend\n")
   File.write(File.join(tmp, 'boot.rb'), "require 'parts'\n")
-  expected, err, st = Open3.capture3(RbConfig.ruby, '-I', File.join(gem, 'lib'), '-I', File.join(lazy, 'lib'), main)
+  expected, err, st = Open3.capture3(RbConfig.ruby, '-I', File.join(gem, 'lib'), '-I', File.join(lazy, 'lib'), '-I', File.join(fast, 'lib'), main)
   raise "reference: #{err}" unless st.success?
 
   manifest = {
@@ -134,15 +139,15 @@ Dir.mktmpdir('mrbbc-autoload-gem') do |tmp|
     'compilations' => [['$GEM/parts-1.0/lib/parts.rb', '$WORLD/boot.rb'], ['$GEM/parts-1.0/lib/delegate.rb', '$GEM/parts-1.0/lib/parts.rb']].map do |file, from|
       { 'kind' => 'file', 'path' => file, 'caller' => from, 'line' => 1, 'within' => { 'path' => from, 'lines' => [1] } }
     end,
-    'owner_ancestors' => [], 'final_load_path' => %w[$GEM/parts-1.0/lib $GEM/lazy_part-2.0/lib],
+    'owner_ancestors' => [], 'final_load_path' => %w[$GEM/parts-1.0/lib $GEM/lazy_part-2.0/lib $GEM/fast_part-1.0/lib],
     'scripts' => %w[$WORLD/main.rb $WORLD/boot.rb $GEM/parts-1.0/lib/parts.rb $GEM/parts-1.0/lib/delegate.rb].map { |f| { 'path' => f } },
     'loaded_features' => %w[$GEM/parts-1.0/lib/delegate.rb $GEM/parts-1.0/lib/parts.rb $WORLD/boot.rb].map { |f| { 'path' => f, 'kind' => 'ruby' } }
   }
   path = File.join(tmp, 'manifest.json')
   File.write(path, JSON.generate(manifest))
-  files, = DiscourseWorldSources.list(path, split: true, defer: true, waiting: File.join(tmp, 'waiting.rb'))
-  waits = files.grep(/#D\z/).map { |f| f.delete_prefix("#{gem}/lib/").delete_prefix("#{lazy}/lib/").delete_suffix('#D') }.sort
-  raise "gem files: #{waits}" unless waits == %w[lazy_part.rb lazy_part/in/parser.rb lazy_part/version.rb parts/deep/base.rb parts/deep/html_part.rb parts/late.rb parts/named.rb]
+  files, = DiscourseWorldSources.list(path, split: true, defer: true, waiting: File.join(tmp, 'waiting.rb'), missing_features: File.join(tmp, 'missing.rb'))
+  waits = files.grep(/#D\z/).map { |f| f.delete_prefix("#{gem}/lib/").delete_prefix("#{lazy}/lib/").delete_prefix("#{fast}/lib/").delete_suffix('#D') }.sort
+  raise "gem files: #{waits}" unless waits == %w[fast_part.rb lazy_part.rb lazy_part/in/parser.rb lazy_part/version.rb parts/deep/base.rb parts/deep/html_part.rb parts/late.rb parts/named.rb]
 
   units = File.join(tmp, 'units')
   [['manifest', path, '-o', "#{units}.json"], ['generate', "#{units}.json", '-o', "#{units}.rb"]].each do |args|

@@ -6963,6 +6963,10 @@ static void getconst_bodies(MV *dst, const char *p, const char *name) {
       set_obj(dst, MRBBC_CLS, nested);
       return;
     }
+    if (c != NULL && !singleton) {
+      if (sys_const(dst, c, name)) return;
+      if (autoload_fire(c, name)) continue;
+    }
     if (cref == NULL) cref = c;
     if (*end != ',') break;
     p = end + 1;
@@ -23751,6 +23755,9 @@ static inline __attribute__((always_inline)) void reflect_full(MV *dst, const MV
     const char *key;
     MClass *where = NULL;
     const char *const *core = which == MRBBC_R_RESPOND_TO ? respond_core_names(from) : NULL;
+#if defined(MRBBC_CORE_METHODS_CUT) && defined(MRBBC_LITERAL_RESPOND_TO)
+    if (core != NULL && core_class_listed(CORE_LISTS_CUT, from)) core = NULL; /* (the cut lists answer, or refuse the name: respond_lists) */
+#endif
     int undefined = 0; /* undef_method of the name */
     if (tag_of(&roots[1]) == MRBBC_SYM) {
       key = sym_of(&roots[1]);
@@ -28965,7 +28972,8 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   }
   if (BY_NAME(name, INSTANCE_METHODS, "instance_methods") ||
       BY_NAME(name, PUBLIC_INSTANCE_METHODS, "public_instance_methods") ||
-      BY_NAME(name, PRIVATE_INSTANCE_METHODS, "private_instance_methods") || strcmp(name, "protected_instance_methods") == 0) {
+      BY_NAME(name, PRIVATE_INSTANCE_METHODS, "private_instance_methods") ||
+      BY_NAME(name, PROTECTED_INSTANCE_METHODS, "protected_instance_methods")) {
     instance_methods_call(dst, &argv[0], &argv[1], argc, name[0] == 'i' ? 0 : name[1] == 'u' ? 1 : name[2] == 'i' ? 2 : 3);
     return;
   }
@@ -47676,6 +47684,7 @@ static void flt_to_r(MV *dst, double d) {
   mrbbc_gc_leave(&frame);
 }
 
+#if !defined(MRBBC_USED_TIME) || MRBBC_USED_TIME /* (mrbrt_gem_time.c's) */
 /* A Time as a Rational (Time#to_r, subsec): sec seconds with nsec nanoseconds, or with the fraction fd when it is not negative */
 RT_SHARED void time_ratio(MV *dst, int64_t sec, int32_t nsec, double fd) {
   MV r[3];
@@ -47725,6 +47734,7 @@ RT_SHARED int time_of_ratio(const MV *v, int64_t scale, int64_t *sec, int32_t *n
   mrbbc_gc_leave(&frame);
   return kind;
 }
+#endif
 
 static void str_to_r(MV *dst, const MStr *s) {
   const char *p = s->p, *end = s->p + s->len;

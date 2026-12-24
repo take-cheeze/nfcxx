@@ -6,3 +6,4 @@
   (forwardable.rb's `def_delegators` and others), and of the `class_eval` strings that define classes or constants. Tests:
   `tests/bc2cpp/mrbbc_forwardable.rb`, `tests/bc2cpp/mrbbc_eval_scope.rb`.
 - `scripts/mrbbc-cx-ext.rb` links erb's `erb/escape` extension.
+- A class body's nested `autoload` wins over an outer constant of the name in a program that names `remove_const`. A `super` to a core class's own method (`super` in `map` of a subclass of Array) no longer keeps the program from defining a method of that name at run time. The world's source list records the native extensions that only files the boot did not load require, so their `require` is a LoadError (bootsnap). A trimmed runtime drops the whole core method lists again.

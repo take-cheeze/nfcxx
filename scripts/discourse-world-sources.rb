@@ -27,8 +27,9 @@ module DiscourseWorldSources
 
   # The source that tells the program's require which features the boot could not load (MRBBC_MISSING_FEATURES: LoadError, as
   # concurrent-ruby's optional C extension has), or nil when the manifest records none. The Ruby's version in a name is any version.
-  def self.missing_source(data)
-    missing = data.fetch('missing_features', []) + failed_features(data)
+  # With gemroot, also the extensions that the files the boot did not load need (unloaded_natives).
+  def self.missing_source(data, gemroot = nil)
+    missing = data.fetch('missing_features', []) + failed_features(data) + (gemroot ? unloaded_natives(data, gemroot) : [])
     return if missing.empty?
 
     version = data.fetch('ruby').fetch('version')[/\A\d+\.\d+/]
@@ -43,6 +44,20 @@ module DiscourseWorldSources
     data.fetch('compilations', []).filter_map do |c|
       c['path'][%r{\A\$GEM/[^/]+/lib/(.+)\.rb\z}, 1] if c['kind'] == 'file' && !known[c['path']]
     end.uniq
+  end
+
+  # The native extensions that only files the boot did not load require: the program has no code of them (bootsnap's, which the recorded
+  # boot leaves out with DISABLE_BOOTSNAP, and Discourse's `require "bootsnap/setup"` rescues the LoadError)
+  def self.unloaded_natives(data, gemroot)
+    loaded = data.fetch('loaded_features').map { |f| native_feature(f.fetch('path')) }.to_h { |name| [name, true] }
+    libs = Dir.glob("#{gemroot}/{gems,bundler/gems}/*/lib").sort
+    autoload_paths(data, gemroot).flat_map do |path|
+      gem, file = path.delete_prefix('$GEM/').split('/lib/', 2)
+      source = libs.find { |dir| dir.end_with?("/#{gem}/lib") }
+      named_files(Prism.parse(File.read("#{source}/#{file}", encoding: Encoding::UTF_8)).value, file)
+    end.uniq.map { |name| name.delete_suffix('.so') }.select do |name|
+      !loaded[name] && libs.any? { |dir| File.file?("#{dir}/#{name}.so") } && libs.none? { |dir| File.file?("#{dir}/#{name}.rb") }
+    end
   end
 
   # Directories of the load path's that hold no code of a running site: rake tasks, generators, and what needs a test framework
@@ -386,7 +401,8 @@ module DiscourseWorldSources
     sites = data.fetch('compilations', []).each_with_object({}) { |c, all| all[c['path']] ||= c['within'] if c['kind'] == 'file' && c['within'] }
     abort "#{manifest}: no load sites (made by an older discovery): run scripts/discourse-discover.sh again" if split && sites.empty?
     names = {}
-    if missing_features && (source = missing_source(data))
+    require 'prism' if waiting
+    if missing_features && (source = missing_source(data, (gemroot if waiting)))
       File.write(missing_features, source)
       files << missing_features
     end
