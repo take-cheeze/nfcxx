@@ -830,7 +830,7 @@ struct Sel {
         return out(o);
       }
     }
-    if (i.op != Vastart && !need[i.to]) return;
+    if (i.op != Vastart && i.op != Vload && !need[i.to]) return;
     switch (i.op) {
       case Vastart: {
         Mem a = address(i.a);
@@ -944,6 +944,7 @@ struct Sel {
         cur->ins[at].cc = cc;
         return;
       }
+      case Vload:
       case Load: {
         MIns o = make(MLoad, i.cls, i.to);
         o.size = i.size;

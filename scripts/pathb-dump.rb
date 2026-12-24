@@ -52,6 +52,7 @@ while i < args.size
   when "--stats" then env["NFCXX_PATHB_STATS"] = "1"
   when "--ir-loc" then env["NFCXX_IR_LOC"] = "1"
   when "--ir-scopes" then env["NFCXX_IR_SCOPES"] = "1"
+  when "--ir-fresh" then env["NFCXX_IR_FRESH"] = "1"
   when "--ir-noinline" then env["NFCXX_IR_NOINLINE"] = "1"
   when "--borrow" then env["NFCXX_PATHB_BORROW"] = "1"
   when "--proof"

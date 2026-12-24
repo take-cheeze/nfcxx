@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 52,268 of 54,110 files (96.6%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 52,269 of 54,110 files (96.6%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -398,7 +398,8 @@ And these differ from the specification on purpose or for now:
 | `JS_ExecutePendingJob` | `exec` and `call` drain the job queue before they return; with `jobs_on_return` off only `run_jobs` does, as a host that pumps jobs once a frame expects |
 
 A host object (`State::host_object` with a `HostClass`) carries a data pointer with `trace` and `finalize` hooks; its
-properties are ordinary ones.
+properties are ordinary ones, and its prototype may be given. `State::job_error` gets the error of a promise job (a line on
+`err` otherwise), and `Result::parse_error` tells a source that was refused from a `SyntaxError` it threw.
 
 ## Realms
 

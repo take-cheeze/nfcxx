@@ -1,7 +1,7 @@
 # nfcpoly: scripts in other languages, embedded in a C++ program
 
 `lib/poly` lets a program compiled with nfcxx evaluate source text of **Ruby** (nfcast-rb), **Lua**, **Python** (CPython),
-**JavaScript** (QuickJS-NG), **Go** (yaegi), **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
+**JavaScript** (nfcast-js), **Go** (yaegi), **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
 `ast.md`), **PHP** (tools/phpfe's lowering run by nfcast's IR interpreter, "PHP" below) and **CMake** (nfcast-cmake, "CMake"
 below) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
 version of GraalVM's polyglot `Context.eval(language, source)` with shared bindings, several languages in one `Context`. Unlike
@@ -35,7 +35,7 @@ linked in), plus that language's library:
 | Ruby (`"ruby"`, `"mruby"`) | `nfcpoly_rb.cpp` (with `-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb`) | `build/poly-rb/libnfcrb.so`: the mrbbc runtime and nfcast-rb (`lib/ast/rb`), a shared library built by the host's cc and c++ with `-Wl,-Bsymbolic` (so a program that holds its own nfcast-rb, as PHP's does, linked `-rdynamic`, cannot take the place of the library's), one for both back ends (`-Lbuild/poly-rb -lnfcrb -Wl,-rpath,...`) | `scripts/setup-poly-rb.sh` (and `ruby` with Prism 1.9.0 at run time) |
 | Lua (`"lua"`) | `nfcpoly_lua.cpp` | `build/poly-lua/<backend>/lib/liblua.a` | `scripts/setup-poly-lua.sh` |
 | Python (`"python"`, `"python3"`, `"py"`) | `nfcpoly_python.cpp` | the system libpython (`python3-config --ldflags --embed`) | `apt-get install python3-dev` |
-| JavaScript (`"js"`, `"javascript"`, `"quickjs"`) | `nfcpoly_js.cpp` | `build/poly-js/<backend>/lib/libquickjs.a` | `scripts/setup-poly-js.sh` |
+| JavaScript (`"js"`, `"javascript"`, `"quickjs"`) | `nfcpoly_js.cpp` | the `lib/ast/js/*.cpp` files (`-I lib/ast/js`, `-std=c++17`) | nothing to build |
 | ast (`"ast"`, `"nfcast"`) | `nfcpoly_ast.cpp` | the six `lib/ast/nfcast_*.cpp` files (`-I lib/ast`) | nothing to build |
 | Go (`"go"`, `"golang"`) | `nfcpoly_go.cpp` | `build/poly-go/libnfcgo.so`: yaegi and the bridge of `lib/poly/go`, a cgo shared library | `scripts/setup-poly-go.sh` (Go >= 1.24 and the Go module proxy) |
 | PHP (`"php"`) | `nfcpoly_php.cpp`, `nfcpoly_php_shim.c` | `lib/ast/rb/nfcast_rb.cpp` (`-I lib/ast/rb`, built `-std=c++17`) and `build/phpfe/phprt.o` (`-I tools/phpfe/runtime`), linked `-rdynamic` with the runtime's libraries; at run time `build/phpfe/php_lower` and the php CLI with php-ast | `scripts/setup-poly-php.sh` (`apt-get install php-cli php-ast`) |
@@ -55,9 +55,9 @@ is a string, and its code is commands): its checks are the program `tests/poly/c
 
 Each backend has a header for raw access to its interpreter next to nfcpoly (`nfcpoly_rb.hpp`, `nfcpoly_lua.hpp`,
 `nfcpoly_python.hpp`, `nfcpoly_js.hpp`, `nfcpoly_go.hpp`): the interpreter's state, and a way to get the script value behind a `Value`. For
-JavaScript: `js_context(ctx)` (a `JSContext*`), `js_value(v)` (a new `JSValue` reference to free with `JS_FreeValue`) and
-`js_wrap(ctx, jsvalue)` (a `Value` for a raw `JSValue`); `tests/poly/host.cpp` uses them to run `JS_RunGC`, to read a promise's
-state, to define a native function with `JS_NewCFunction` and to build a `Value` from a `JSValue`. For Go there is `go_collect(ctx)`: it runs `nfc.GC()`, a full collection of Go's collector followed by the sweep of the weak pointers of the wrappers of host objects, so that the host objects the script dropped are released when it returns (`nfcpoly_go.hpp`).
+JavaScript: `js_state(ctx)` (the `nfcast::js::State`), `js_value(v)` (the `nfcast::js::Value`, to pin with `nfcast::js::Ref` when it
+is kept across code that runs JavaScript) and `js_wrap(ctx, value)` (a `Value` for a raw one); `tests/poly/host.cpp` uses them to run
+a collection, to define a native function and to build a `Value`. For Go there is `go_collect(ctx)`: it runs `nfc.GC()`, a full collection of Go's collector followed by the sweep of the weak pointers of the wrappers of host objects, so that the host objects the script dropped are released when it returns (`nfcpoly_go.hpp`).
 
 ## Architecture
 
@@ -156,38 +156,11 @@ coroutines. No userdata and no light userdata, no finalizers, no metatable hook 
   (a runaway recursion overflows the C stack: luastro runs on a 4 GB thread for that, the shim does not), and `collectgarbage()` is
   the only collection: handles are roots, so it is safe, but nothing runs a collection by itself.
 
-**JavaScript: QuickJS-NG in plain C.** `scripts/setup-poly-js.sh` builds QuickJS-NG v0.17.0 (the commit of tag `v0.17.0` is
-the pin) into `libquickjs.a` from `quickjs.c`, `dtoa.c`, `libregexp.c` and `libunicode.c`, all as C by `nfcc`. QuickJS reports
-errors as return values (`JS_EXCEPTION`), so no C++ build is needed (checked with `nm`: neither archive references `setjmp`,
-`longjmp`, `__throw` or `_Unwind_*`). Not built: `quickjs-libc.c`, `qjs.c`, `qjsc.c`, so a script has no `std`, no `os`, no
-files, no module loader, no `console` and no timers; it has every standard intrinsic of `JS_NewContext` (`JSON`, `RegExp`,
-`Date`, `Proxy`, `Map`/`Set`/`WeakRef`, typed arrays, `Atomics`, `Promise`, `BigInt`, `queueMicrotask`, `atob`/`btoa`,
-`performance`, ...) and no `Intl`, `TextEncoder`, `URL` or `structuredClone`. The source is built as it is, on Path B (the default) and gcc. Three points of the Path B build matter:
-- The interpreter loop's computed goto (`&&label`, `goto *` after each of about 250 opcodes, `DIRECT_DISPATCH`): Path B turns a
-  `goto *` into a switch over the function's labels, which for 250 sites of 250 cases is 60,000 edges, and QBE ran out of memory
-  on it. From 16 address-taken labels on, every `goto *` of a function stores the label id in a slot and jumps to one shared switch
-  at the end of the function (`be/nfcxx_ir.c`, `ir_assigned_goto`; `pathb-computed-goto.md`). `quickjs.c` builds in about 100 s.
-- A `for` loop whose body has a label (`goto fail` into the loop from its own error path, `js_create_resolving_functions`) is not
-  unrolled by the `sroa` pass any more (the copies defined the label twice: "B8 terminated twice").
-- QBE gives each spilled value its own stack slot and shares none, so `JS_CallInternal` has a frame of about 14 KB on Path B (gcc:
-  under 1 KB) and QuickJS's default stack limit of 1 MiB allows about 70 nested calls. `tests/poly/run.sh` builds the host with
-  `-DNFCPOLY_JS_STACK_SIZE=6 MiB` on Path B, which `lib/poly/nfcpoly_js.cpp` passes to `JS_SetMaxStackSize`.
-The qbe back end needed `scripts/quickjs-cproc.patch` (four spots cproc cannot compile: `return f();` in `void` functions,
-`__attribute((unused))`, the computed goto, and `_Atomic`); it is gone with the library builds on qbe.
-
-QuickJS is built **without `-D_GNU_SOURCE`**, which its CMakeLists defines but its sources do not need on Linux. With the macro,
-glibc's `<stdlib.h>` and `<math.h>` declare functions of the types `_Float32x` and `_Float64x` (`strtof32x`, `acosf32x`, ...);
-`qbe-prep` drops the typedefs of those two names (it maps `_Float32` and `_Float64`), and cproc stops with `declaration has
-no type specifier` on the first of them, in every file that includes either header. This is why every QuickJS file failed at
-once on the qbe back end with the flag. Checked by hand with a three-line C file (`#define _GNU_SOURCE`, `#include <stdlib.h>`):
-qbe fails, gcc and qbe without the define compile it (`docs/README.md`, "cproc / qbe backend, other").
-
-The qbe build of the engine itself was checked by hand, not by `tests/poly/run.sh`: a small C driver of about 100 lines (`JS_Eval`, the job loop,
-a `gc()` function) built with each back end ran those of QuickJS's own `tests/` that need no `quickjs-libc` module, 53 files:
-`test_language.js`, `test_closure.js`, `test_loop.js`, `test_builtin.js` (about 1400 lines, as a module), and the regression files
-that import only `assert.js` (run as scripts, or as modules where they need strict mode or top-level `await`). 52 pass, the same
-files on both back ends; the 53rd, `destructured-export.js`, imports itself as a module and needs the module loader. The test262
-suite and the tests that import `qjs:std` or `qjs:os` were not run.
+**JavaScript: nfcast-js.** `lib/ast/js` (`nfcast-js.md`) is an embeddable interpreter in C++17 without exceptions: an error is a
+return value (`js::Result`), so there is nothing to build or patch, and its sources are compiled with the host. A script gets the
+language and what the host binds: no files, no module loader, no `console` and no timers (the backend takes nfcast-js's `console`
+away), and no `Intl`, `TextEncoder`, `URL` or `structuredClone`. `\p{...}` in a regular expression needs
+`-DNFCAST_JS_NARAKU -I 3rd/naraku`; without them it is a `SyntaxError`.
 
 **Python: the system CPython.** Python reports errors through return values, never by unwinding, so nothing needs building:
 `Python.h` compiles under EDG as it is, and the backend links `python3-config --ldflags --embed` (Python 3.12 here; the
@@ -262,10 +235,10 @@ deferred functions) run on the way. In JavaScript the identity covers whatever w
 | Python | a Python exception | `HostError(RuntimeError)`, capsule in `_host` | the Python class (`ValueError`) |
 | ast | any value, as in Lua; the backend raises the same `{class, message}` tables | such a table, with a hidden `host` object | `LuaError` for `error("text")` |
 | astro | any value, as in Lua; the same `{class, message}` tables (no metatable: `tostring` of one is `table: 0x...`) | such a table, with the number of the saved `std::exception_ptr` in `host` | `LuaError` for `error("text")` and for the runtime's own errors |
-| JavaScript | any value; an `Error` carries `name`, `message`, `stack` | `NfcPoly::HostError extends Error`, the `std::exception_ptr` in a property that only C code can name (a private symbol) | its `name` (`TypeError`), or the constructor's name for an `Error` subclass that keeps the name `"Error"`; a thrown value that is not an error (`throw "x"`) is `Error` with `String(value)` as the message |
+| JavaScript | any value; an `Error` carries `name`, `message`, `stack` | `NfcPoly::HostError extends Error`, the `std::exception_ptr` in a private field that no script can read | its `name` (`TypeError`), or the constructor's name for an `Error` subclass that keeps the name `"Error"`; a thrown value that is not an error (`throw "x"`) is `Error` with `String(value)` as the message |
 | Go | a panic with any value | a panic with `*nfc.HostError` (an `error`; `recover()` gives it back as such) | `panic` for a value that is not an error, the Go type of an `error` (`errors.errorString`, `fmt.wrapError`), `runtime.Error`, the `Class` of an `*nfc.Error` (`TypeError`, `ArgumentError`, `GoroutineError`, `ReadOnlyError`) |
 
-A source that does not parse is a `nfcpoly::SyntaxError`, in JavaScript too (QuickJS is asked to compile first and run second, so
+A source that does not parse is a `nfcpoly::SyntaxError`, in JavaScript too (nfcast-js says whether it refused the source or the source ran, so
 that a `SyntaxError` the script throws itself, `new Function('1 +')` or a redeclared `let`, is a `ScriptError` of class
 `SyntaxError`).
 
@@ -451,7 +424,7 @@ wrong kind, a struct definition, a missing library. The callback checks: `qsort`
 comparator that raises is an error of the call after which the context still sorts. They run in Ruby, Python, Lua and JavaScript
 (the languages that have the callback syntax in the test table; Go and ast do not run them).
 
-Promises: QuickJS queues the jobs of promises and runs them only when asked, so nfcpoly runs them when the outermost `eval` or
+Promises: nfcast-js queues the jobs of promises, and nfcpoly runs them when the outermost `eval` or
 `Value::call` returns (an `async` function has finished its `await`s of resolved promises by then), not inside a call that a bound
 function makes. A job that throws is an error of the call that ran it (the first one, after every job has run); unhandled
 rejections are ignored. Top-level `await` and `import` are `SyntaxError`s (an `async` function does the same job; there is no
@@ -1107,11 +1080,11 @@ unchanged. `tests/poly/cmake.cpp` checks all of this (33 checks; the `TEST_AST` 
 
 - Objects bound by reference must outlive their use in scripts, as with `nfceval`. Closing a `Context` finalizes the objects the
   scripts still own.
-- A `Value` roots its script value (`mrbbc_gc_register`, `luaL_ref`, a Python reference, a JavaScript reference count, a Go `any` held by the bridge); `eval` and
+- A `Value` roots its script value (`mrbbc_gc_register`, `luaL_ref`, a Python reference, a pinned slot of nfcast-js, a Go `any` held by the bridge); `eval` and
   `Value::call` restore the GC arena, so a host loop does not grow it (`tests/poly/host.cpp`: 3000 iterations per language).
 - Garbage collection: Ruby `GC.start` (the backend defines it: the runtime's `GC` has only `stat`), Lua and ast `collectgarbage()`, Python reference counting (`gc.collect()` for cycles) release the
-  script-owned C++ objects (`Vec3::live` in the test). JavaScript: reference counting releases an object as soon as nothing
-  refers to it, and `JS_RunGC` collects cycles (the test binds it as `js_gc()` with the raw access). Go: a wrapper holds a `*nfc.Obj`; when the Go collector finds it dead (a
+  script-owned C++ objects (`Vec3::live` in the test). JavaScript: nfcast-js's collector releases an
+  object some time after nothing refers to it, or at once on `js_state(ctx).collect()` (the test binds it as `js_gc()`). Go: a wrapper holds a `*nfc.Obj`; when the Go collector finds it dead (a
   finalizer, and a table of weak pointers that `nfc.GC()` / `go_collect(ctx)` sweep after a full collection) the id is queued, and the host
   drops its reference at the next boundary, on the host thread (the end of the evaluation, or the next callback). With `nfc.GC()` that
   is exact for what Go no longer references (`tests/poly/host.cpp`, "the script's GC", and "host objects and the collector"), so the
@@ -1124,12 +1097,6 @@ unchanged. `tests/poly/cmake.cpp` checks all of this (33 checks; the `TEST_AST` 
   keeps its object alive: the temporaries of a top-level `var x = NewVec3()` or `x := NewVec3()` stay in yaegi's top-level frame
   until a later evaluation reuses the slot (observed, untested), so the code that creates and drops objects belongs in a function, or
   in a statement that declares nothing (those run inside the function `nfc_run`, which is what the tests do).
-- QuickJS `assert`s that no object is left when a runtime closes (it is built with asserts on, so a leak is an abort and not a
-  silent one). The backend frees every `JSValue` it holds when a Context closes: the handles are orphaned first (`Impl::~Impl`),
-  and their values are freed only when the interpreter closes, because freeing a value can run the finalizer of a script-owned
-  C++ object whose destructor drops another handle while the list of handles is being walked (tested: a C++ object that holds a
-  `Value`; freeing the values at once crashes that test). A `JSValue` that the host got through the raw API (`js_value`) has to be
-  freed before the Context is destroyed (untested).
 - A closed `Context` gives its Go interpreter (about 1 MB) back: the finalizer of a wrapper names the interpreter by number and
   looks it up in a registry, because a finalizer that referred to the interpreter would make a cycle through the runtime's own
   tables and keep every closed interpreter that held a host object alive for good (found by measuring: 1.2 MB of resident memory per
@@ -1165,11 +1132,11 @@ None of these is covered by a test unless stated.
   process; past them the process aborts (2048 gave out after about 510 snippets in a scratch test).
 - Re-entrancy (a bound function that evaluates script code itself) is tested for one level of plain code in each language
   (JavaScript also 40 levels deep); deeper nesting is not. Ruby `Fiber`s are untested; Lua coroutines are tested.
-- JavaScript: no sandbox (QuickJS has an interrupt handler and a memory limit; neither is wired), no modules, no timers, no
-  `console`, no `Intl`; a script can read the clock (`Date.now()`, `performance`), and `Atomics.wait` is refused (`TypeError`: it
-  would hang the host thread; tested). The native stack allowed to a script is QuickJS's 1 MiB, re-measured at each outermost
-  call into JavaScript so that the host may call from any depth (the re-measuring is untested); runaway recursion is a
-  `RangeError`, not a crash (tested). Arrays longer than 2^24 elements refuse the deep copy (tested). Unhandled promise
+- JavaScript: no sandbox (no time or memory limit), no modules, no timers, no
+  `console`, no `Intl`; a script can read the clock (`Date.now()`, `performance`), and `Atomics.wait` is refused (`TypeError`: there
+  is nothing to wake it; tested). JavaScript calls do not use the C stack; calls that go through C++ (a bound function that evaluates
+  again) may take 1 MiB of it, counted from where the host entered (`NFCPOLY_JS_STACK_SIZE`; `tests/poly/run.sh` gives Path B, whose
+  frames are larger, 6 MiB). Runaway recursion is a `RangeError`, not a crash (tested). Arrays longer than 2^24 elements refuse the deep copy (tested). Unhandled promise
   rejections are silent. The `Atomics` operations give the right results for every element size on both back ends (tested); that
   they are atomic between threads is untested (nothing here runs a second thread).
 - Path B (`NFCXX_PATH=b`) was not tried. The Python backend needs the development files of CPython and is skipped without them.
@@ -1208,7 +1175,7 @@ None of these is covered by a test unless stated.
 - Not done: compile-time embedding of scripts (the lowered IR in the executable, as `pathb-ptx-emit --embed` does for GPU
   images), and a general fix for `volatile` in EDG's C on the qbe back end (`qbe-prep` handles it for C inputs only, which is
   why Lua was patched).
-- `setup-poly-lua.sh` and `setup-poly-js.sh` fetch Lua and QuickJS-NG from GitHub at their pins, like `run_lua.sh`;
+- `setup-poly-lua.sh` fetches Lua from GitHub at its pin, like `run_lua.sh`;
   `setup-poly-rb.sh` downloads nothing (Onigmo is the runtime's, `tests/mrbbc/runtime/onigmo.sh`), and Ruby needs `ruby` with Prism
   1.9.0 whenever a script is compiled; `setup-poly-astro.sh` fetches ko1/astro and needs `ruby` for ASTroGen on every build.
 - PHP: one `Context` at a time; objects are released when the context ends; about 2000 evaluations a process; a host class
@@ -1238,15 +1205,9 @@ reported), the setjmp control build described above, and mutation checks on scra
 interpreter pass-through in the Ruby or Lua trampoline, losing script error identity in Python, or leaking the ownership record in
 the Ruby or Lua wrappers each fail the checks written for it. The same for the ast backend: dropping the pass-through of
 `nfcast::Thrown` in its trampoline, losing script error identity, and not counting the ownership of a wrapped object each fail (the
-engine's own mutation checks are in `ast.md`). For JavaScript (gcc back end; three of them again on qbe): dropping
-the identity of a rethrown script error (3 checks fail), not rethrowing the host exception (the test ends on an uncaught
-`HostError`), not releasing the ownership record in the class finalizer (46 fail), not freeing the values of orphaned handles
-(QuickJS's `assert` in `JS_FreeRuntime` aborts), freeing them at once in `orphan` (crash in the check with a C++ object that holds
-a `Value`), running promise jobs inside a nested call or a nested eval (2 and 1 fail), the integer rule for whole doubles (3 fail),
-the read-only setter (1 fails, then an uncaught `ConversionError`), and the lone surrogate rule (2 fail) are each noticed; a
-trampoline that does not catch `std::exception` makes the C++ exception unwind through QuickJS frames and ends in the same
-`assert`. The host with JavaScript only was also run under `valgrind --leak-check=full`: the only losses are the `ClassInfo`
-objects that the core never frees on purpose (`nfcpoly.cpp`, `Impl::classes`), none from QuickJS or the backend.
+engine's own mutation checks are in `ast.md`). The host with
+JavaScript only (321 checks) also passes under AddressSanitizer and UndefinedBehaviorSanitizer with a 6 MiB `NFCPOLY_JS_STACK_SIZE`;
+with nfcast-js collecting at every safe point too, all but the one check that a dropped object is still there before the collection.
 
 For Go (before it met JavaScript and `ast` in one binary): `tests/poly/run.sh` with ruby, lua, python and go gave 697 checks, the
 Ruby/Lua/Python binary (`POLY_LANGS="ruby lua python"`) 409, which is the count before Go was added, so the Go edits of the shared checks

@@ -84,17 +84,15 @@ jobs:
           echo "host=$(gcc -dumpfullversion)-$(g++ -dumpfullversion)-ruby$(ruby -e 'print RUBY_VERSION')" >> "$GITHUB_OUTPUT"
           echo "go=$(go env GOVERSION 2>/dev/null)" >> "$GITHUB_OUTPUT"
 
-      # The nfcpoly interpreters (scripts/setup-poly-lua.sh, setup-poly-js.sh) for one back end. Their inputs are
-      # the scripts, the patches and the pins in them, the compiler (nfcxx, nfcc, be/, the runtime files of lib/ that the
+      # The nfcpoly Lua interpreter (scripts/setup-poly-lua.sh) for one back end. Its inputs are
+      # the script, the pin in it, the compiler (nfcxx, nfcc, be/, the runtime files of lib/ that the
       # driver adds) and the toolchain.
-      - name: Restore the nfcpoly interpreters
+      - name: Restore the nfcpoly Lua interpreter
         if: matrix.interp
         uses: actions/cache@v6
         with:
-          path: |
-            build/poly-lua/${{ matrix.backend }}
-            build/poly-js/${{ matrix.backend }}
-          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly-lua*', 'scripts/setup-poly-js*', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          path: build/poly-lua/${{ matrix.backend }}
+          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly-lua*', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # nfcpoly's Ruby engine (scripts/setup-poly-rb.sh: the mrbbc runtime, nfcast-rb and mrbbc_lower in a shared library built
       # by the host's cc and c++, one for both back ends). Its inputs are the script, the runtime, lib/ast/rb and the lowering.
@@ -131,7 +129,7 @@ jobs:
       # says the restored output is built from these inputs, so the restored files are touched to say so.
       - name: Mark the restored outputs as up to date
         run: |
-          for d in build/poly-rb/ build/poly-lua/*/ build/poly-js/*/ build/poly-go/; do
+          for d in build/poly-rb/ build/poly-lua/*/ build/poly-go/; do
             if [ -d "$d" ]; then find "$d" -type f -exec touch {} +; fi
           done
 
@@ -174,7 +172,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'lib/ast/rb/nfcast_rb_capi.h', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'lib/ast/rb/nfcast_rb_capi.h', 'lib/ast/js/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
 
       - name: Restore the AST front end
         if: matrix.ffi

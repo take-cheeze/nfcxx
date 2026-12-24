@@ -260,7 +260,7 @@ struct Lg {
                 : js() ? "(() => { let s = 0; for (let i = 1; i <= 4; i++) s += twice_c(i); return s; })()"
                        : "sum(twice_c(i) for i in range(1, 5))";
   }
-  std::string gc() const {  // js_gc is bound by register_all with the raw QuickJS API (JS_RunGC)
+  std::string gc() const {  // js_gc is bound by register_all with the raw nfcast-js API
     if (go()) return "nfc.GC()";
     return rb() ? "GC.start" : lu() ? "collectgarbage(); collectgarbage()" : js() ? "js_gc()" : "import gc\ngc.collect()";
   }
@@ -408,8 +408,8 @@ static void register_all(Context& ctx, State& st) {
     return 1;
   });
 #ifdef TEST_JS
-  // JavaScript's gc() snippet: QuickJS frees by reference counting and collects cycles on JS_RunGC (raw access to the runtime).
-  ctx.bind_fn("js_gc", [&ctx]() { JS_RunGC(JS_GetRuntime(nfcpoly::js_context(ctx))); });
+  // JavaScript's gc() snippet: a full collection (raw access to the engine).
+  ctx.bind_fn("js_gc", [&ctx]() { nfcpoly::js_state(ctx).collect(); });
 #endif
 }
 
@@ -1177,13 +1177,14 @@ static void astro_tests() {
 
 // ---- JavaScript only ----------------------------------------------------------------------------------------------------
 #ifdef TEST_JS
-// A native function made with the raw QuickJS API: throws a TypeError itself.
-static JSValue raw_throw(JSContext* c, JSValueConst, int, JSValueConst*) { return JS_ThrowTypeError(c, "%s", "from raw code"); }
+namespace js = nfcast::js;
+// A native function made with the raw nfcast-js API: throws a TypeError itself.
+static js::NRes raw_throw(js::State& S, const js::CallArgs&, void*) { return S.error("TypeError", "from raw code"); }
 // Calls its argument with the raw API with an RAII object in the C++ frame; a JavaScript exception is just the return value.
-static JSValue raw_call(JSContext* c, JSValueConst, int argc, JSValueConst* argv) {
+static js::NRes raw_call(js::State& S, const js::CallArgs& a, void*) {
   Guard g;
-  if (argc < 1) return JS_ThrowTypeError(c, "%s", "raw_call needs a function");
-  return JS_Call(c, argv[0], JS_UNDEFINED, 0, nullptr);
+  js::Result r = S.call(a[0], js::Value(), {});
+  return r.ok() ? js::NRes::ret(r.value) : S.raise(r.value);
 }
 
 struct Tag {  // a class with a read-only field
@@ -1198,7 +1199,7 @@ struct Holder {  // a C++ object that keeps a script value: its destructor drops
 
 static void js_tests() {
   g_lang = "js (only)";
-  std::printf("-- [js only] numbers, BigInt, objects, closures, promises, the standard library, raw QuickJS access\n");
+  std::printf("-- [js only] numbers, BigInt, objects, closures, promises, the standard library, raw nfcast-js access\n");
   State st;
   Context ctx;
   register_all(ctx, st);
@@ -1359,12 +1360,12 @@ static void js_tests() {
     CHECK(script_error("throw 'str'", "Error", "str") && script_error("throw 42", "Error", "42"));
     CHECK(script_error("throw {code: 3}", "Error", "[object Object]") && script_error("throw null", "Error", "null"));
     CHECK(script_error("throw {name: 'Odd', message: 'm'}", "Odd", "m"));  // an object that looks like an error is read as one
-    CHECK(script_error("null.x", "TypeError", "cannot read property 'x' of null"));
+    CHECK(script_error("null.x", "TypeError", "Cannot read properties of null (reading 'x')"));
     CHECK(script_error("undefined_name", "ReferenceError", "undefined_name is not defined"));
     CHECK(script_error("class VE extends Error {}; throw new VE('bad')", "VE", "bad"));  // a subclass that keeps the name
     CHECK(script_error("const e1 = new Error('x'); e1.name = 'Custom'; throw e1", "Custom", "x"));
-    CHECK(script_error("throw new SyntaxError('rt')", "SyntaxError", "rt") && script_error("let lv = 2", "SyntaxError", "redeclaration of 'lv'"));
-    CHECK(ctx.eval<std::string>("js", L.guard_msg("new Function('1 +')")).find("unexpected token") == 0);  // a runtime SyntaxError is a ScriptError
+    CHECK(script_error("throw new SyntaxError('rt')", "SyntaxError", "rt") && script_error("let lv = 2", "SyntaxError", "Identifier 'lv' has already been declared"));
+    CHECK(ctx.eval<std::string>("js", L.guard_msg("new Function('1 +')")).find("Unexpected token") == 0);  // a runtime SyntaxError is a ScriptError
     CHECK(throws<nfcpoly::SyntaxError>([&] { ctx.eval_void("js", "1 +"); }) && !throws<nfcpoly::ScriptError>([&] { ctx.eval_void("js", "1"); }));
     bool got = false;
     try {
@@ -1414,27 +1415,19 @@ static void js_tests() {
     CHECK(got && ctx.eval<int>("js", "third") == 1 && ctx.eval<int>("js", "1 + 1") == 2);
   }
   {
-    JSContext* c = nfcpoly::js_context(ctx);
+    js::State& S = nfcpoly::js_state(ctx);
     Value p = num("Promise.resolve(7)");
-    CHECK(p.class_name() == "Promise");
-    JSValue jp = nfcpoly::js_value(p);
-    CHECK(JS_PromiseState(c, jp) == JS_PROMISE_FULFILLED);
-    JSValue r = JS_PromiseResult(c, jp);
-    CHECK(JS_IsNumber(r) && JS_VALUE_GET_INT(r) == 7);
-    JS_FreeValue(c, r);
-    JS_FreeValue(c, jp);
-    Value times6 = num("(x) => x * 6");
-    Value q = p.call("then", times6);  // the callback has run when the call returns
-    JSValue jq = nfcpoly::js_value(q);
-    JSValue qr = JS_PromiseResult(c, jq);
-    CHECK(JS_PromiseState(c, jq) == JS_PROMISE_FULFILLED && JS_VALUE_GET_INT(qr) == 42);
-    JS_FreeValue(c, qr);
-    JS_FreeValue(c, jq);
+    CHECK(p.class_name() == "Promise" && S.kind(nfcpoly::js_value(p)) == js::Kind::Object);
+    ctx.eval_void("js", "var settled = []; function watch(p) { p.then((v) => settled.push('ok', v), (e) => settled.push(e.name)); }");
+    Value watch = num("watch");
+    watch.execute(p);  // the callback has run when the call returns
+    CHECK(ctx.eval<std::string>("js", "settled.join()") == "ok,7");
+    Value q = p.call("then", num("(x) => x * 6"));
+    watch.execute(q);
+    CHECK(ctx.eval<std::string>("js", "settled.join()") == "ok,7,ok,42");
     Value rej = num("Promise.reject(new TypeError('no'))");
-    rej.call("catch", num("(e) => 0"));
-    JSValue jr = nfcpoly::js_value(rej);
-    CHECK(JS_PromiseState(c, jr) == JS_PROMISE_REJECTED);
-    JS_FreeValue(c, jr);
+    watch.execute(rej);
+    CHECK(ctx.eval<std::string>("js", "settled.join()") == "ok,7,ok,42,TypeError");
   }
 
   // the standard library, compiled by the backend under test
@@ -1456,7 +1449,7 @@ static void js_tests() {
   CHECK(ctx.eval<std::string>("js", "(() => { class A { #p = 1; static s = 2; get p() { return this.#p; } } "
                                     "const px = new Proxy({}, {get: (t, k) => 'p' + String(k)}); const w = new WeakRef(px); "
                                     "return [new A().p, A.s, px.q, typeof w.deref(), Symbol('s').toString()].join(); })()") == "1,2,pq,object,Symbol(s)");
-  // Atomics, all element sizes (the backend maps them to the libatomic functions on the qbe back end)
+  // Atomics, all element sizes
   {
     std::string one = "2,3,2,1,2,3,2,1";
     std::string expect;
@@ -1469,7 +1462,7 @@ static void js_tests() {
                                 "Number(Atomics.exchange(a, 0, c(1))), Number(Atomics.compareExchange(a, 0, c(1), c(2))), "
                                 "Number(Atomics.or(a, 0, c(1))), Number(Atomics.and(a, 0, c(2))), Number(Atomics.xor(a, 0, c(3))), "
                                 "Number(Atomics.load(a, 0))); } return out.join(','); })()") == expect);
-    // Atomics.wait would block the host thread for good: it is refused
+    // Atomics.wait cannot block this thread: it is refused
     CHECK(ctx.eval<std::string>("js", L.guard_cls("Atomics.wait(new Int32Array(new SharedArrayBuffer(8)), 0, 0)")) == "TypeError");
   }
   // what a script does not get: no files, no timers, no console, no module system
@@ -1478,12 +1471,12 @@ static void js_tests() {
   CHECK(throws<nfcpoly::SyntaxError>([&] { ctx.eval_void("js", "import x from 'y'"); }));  // no modules
   CHECK(throws<nfcpoly::SyntaxError>([&] { ctx.eval_void("js", "await Promise.resolve(1)"); }));  // no top-level await
 
-  // script-owned C++ objects: a cycle in JavaScript is released by JS_RunGC, and closing the context releases the rest
+  // script-owned C++ objects: a cycle in JavaScript is released by a collection, and closing the context releases the rest
   {
     ctx.eval_void("js", L.gc());
     int base = Vec3::live;
     ctx.eval_void("js", "(() => { const a = new Vec3(1, 2, 3); a.me = a; })()");
-    CHECK(Vec3::live == base + 1);  // reference counting alone cannot free a cycle
+    CHECK(Vec3::live == base + 1);
     ctx.eval_void("js", L.gc());
     CHECK(Vec3::live == base);
     for (int k = 0; k < 20; ++k) {
@@ -1513,13 +1506,11 @@ static void js_tests() {
     }
   }
 
-  // raw QuickJS access
+  // raw nfcast-js access
   {
-    JSContext* c = nfcpoly::js_context(ctx);
-    JSValue gl = JS_GetGlobalObject(c);
-    JS_SetPropertyStr(c, gl, "raw_throw", JS_NewCFunction(c, raw_throw, "raw_throw", 0));
-    JS_SetPropertyStr(c, gl, "raw_call", JS_NewCFunction(c, raw_call, "raw_call", 1));
-    JS_FreeValue(c, gl);
+    js::State& S = nfcpoly::js_state(ctx);
+    S.set_global("raw_throw", S.native("raw_throw", raw_throw));
+    S.set_global("raw_call", S.native("raw_call", raw_call, nullptr, 1));
     CHECK(ctx.eval<std::string>("js", L.guard_cls("raw_throw()")) == "TypeError" && ctx.eval<std::string>("js", L.guard_msg("raw_throw()")) == "from raw code");
     bool got = false;
     try {
@@ -1534,16 +1525,14 @@ static void js_tests() {
     CHECK(ctx.eval<bool>("js", "(() => { try { raw_call(raiser_host()); } catch (e) { return e instanceof Error; } })()"));  // a host error through raw code
     CHECK(throws<HostFail>([&] { ctx.eval<int>("js", "raw_call(raiser_host())"); }) && Guard::alive == 0);
     Value arr = num("[1, 2, 3]");
-    JSValue ja = nfcpoly::js_value(arr);
-    int64_t len = 0;
-    CHECK(JS_IsArray(ja) && JS_GetLength(c, ja, &len) == 0 && len == 3);
-    JS_FreeValue(c, ja);
-    JSValue plain = nfcpoly::js_value(num("41 + 1"));  // a plain value is converted
-    CHECK(JS_IsNumber(plain) && JS_VALUE_GET_INT(plain) == 42);
-    JSValue made = JS_NewObject(c);
-    JS_SetPropertyStr(c, made, "k", JS_NewInt32(c, 5));
-    Value w = nfcpoly::js_wrap(ctx, made);  // the reference is duplicated
-    JS_FreeValue(c, made);
+    js::Value ja = nfcpoly::js_value(arr);
+    CHECK(S.kind(ja) == js::Kind::Array && S.length(ja) == 3);
+    js::Value plain = nfcpoly::js_value(num("41 + 1"));  // a plain value is converted
+    CHECK(plain.is_number() && plain.n == 42);
+    js::Value made = S.object();
+    CHECK(S.set(made, "k", js::Value::number(5)));
+    Value w = nfcpoly::js_wrap(ctx, made);  // the Value roots it
+    S.collect();
     CHECK(w.inspect() == "{\"k\":5}" && w.call("hasOwnProperty", "k").as<bool>());
     CHECK(throws<nfcpoly::Error>([&] { nfcpoly::js_value(Value()); }));
     CHECK(throws<nfcpoly::Error>([&] { nfcpoly::js_value(Value(nfcpoly::detail::Var::integer(1))); }));

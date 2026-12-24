@@ -289,7 +289,7 @@ struct Opt {
   static uint8_t uclass(const Ins &i, bool second) {
     switch (i.op) {
       case Store: return second || i.size == 8 ? L : W;
-      case Load: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : L;
+      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : L;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
       case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
@@ -684,7 +684,7 @@ struct Opt {
       case Xadd: case Cmpxchg0: case Cmpxchg1:
         barrier();
         return clobber(i.op == Cmpxchg1 ? 0 : i.a, 8);
-      case Call: case Vastart: return barrier();
+      case Call: case Vastart: case Vload: return barrier();   // (a loop that waits for one reads its other memory again each time)
     }
   }
   void locals() {
@@ -832,7 +832,7 @@ struct Opt {
   bool changed = false;
   static bool pure(uint8_t op) {
     switch (op) {
-      case Nop: case Load: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
+      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
     }
     return true;
   }
@@ -1114,7 +1114,123 @@ void prune_edges(Fn &f) {
 
 }  // namespace
 
-void optimize(Fn &f, const Options &opt) {
+// The null checks that the processor makes (-N; QBE's nullck, scripts/qbe-amd64.patch): `if (p == 0) pathb_check(1, 5)` goes when each way
+// on from it comes to a load whose value is needed, or to a store, at p + less than a page, or to the end of the program in another failed
+// check, before anything that is seen from outside. It is the last change of the code, so that no access leaves its place behind it.
+struct NullChecks {
+  Module &m;
+  Fn &f;
+  std::vector<char> live;   // values that something with an effect is made of
+  static constexpr int64_t Page = 4096;
+
+  const Ins *def(Ref r) const { return r > 0 && f.tmp[r].ins >= 0 ? &f.blk[f.tmp[r].blk].ins[f.tmp[r].ins] : nullptr; }
+  void mark() {
+    live.assign(f.tmp.size(), 0);
+    std::vector<Ref> todo;
+    std::vector<const Phi *> phis(f.tmp.size(), nullptr);
+    auto u = [&](Ref r) {
+      if (r > 0 && !live[r]) live[r] = 1, todo.push_back(r);
+    };
+    auto args = [&](const Ins &i) {
+      u(i.a), u(i.b);
+      if (i.op == Select) u(i.aux);
+    };
+    for (int32_t b : f.order) {
+      for (const Phi &p : f.blk[b].phi) phis[p.to] = &p;
+      for (const Ins &i : f.blk[b].ins) switch (i.op) {
+          case Call:
+            u(f.calls[i.aux].env);
+            for (const Arg &a : f.calls[i.aux].args) u(a.r);
+            [[fallthrough]];
+          case Store: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: args(i);
+        }
+      u(f.blk[b].jarg);
+    }
+    while (!todo.empty()) {
+      Ref r = todo.back();
+      todo.pop_back();
+      if (const Phi *p = phis[r])
+        for (Ref a : p->arg) u(a);
+      else if (const Ins *d = def(r))
+        args(*d);
+    }
+  }
+  Ref root(Ref r, int64_t *off) const {   // what R is a constant offset from
+    *off = 0;
+    for (int n = 0; n < 8; n++) {
+      const Ins *d = def(r);
+      if (!d || d->cls != L || d->a <= 0 || f.tmp[d->a].cls != L) break;
+      if (d->op == Copy) {
+        r = d->a;
+        continue;
+      }
+      if (d->op != Add || !f.isnum(d->b) || f.num(d->b) < -(1 << 30) || f.num(d->b) > 1 << 30) break;
+      *off += f.num(d->b);
+      r = d->a;
+    }
+    return r;
+  }
+  bool trap(int32_t b) const {   // it only reports a failed check
+    const Blk &k = f.blk[b];
+    bool call = false;
+    if (k.jt != Jhlt || !k.phi.empty()) return false;
+    for (const Ins &i : k.ins) {
+      if (i.op == Nop) continue;
+      if (i.op != Call || i.a >= 0 || f.con[~i.a].sym < 0 || m.syms[f.con[~i.a].sym] != "pathb_check") return false;
+      call = true;
+    }
+    return call;
+  }
+  bool faults(int32_t b, Ref p, int64_t off, int depth) const {
+    if (trap(b)) return true;
+    const Blk &k = f.blk[b];
+    auto at = [&](Ref r, int64_t n) {
+      int64_t o;
+      return root(r, &o) == p && o >= off && o - off + n <= Page;
+    };
+    for (const Ins &i : k.ins) switch (i.op) {
+        case Load:
+          if (i.to > 0 && live[i.to] && at(i.a, 1)) return true;
+          break;
+        case Vload:
+          if (at(i.a, 1)) return true;
+          break;
+        case Store:
+          if (at(i.b, 1)) return true;
+          break;
+        case Blit:
+          if (i.aux > 0 && (at(i.a, i.aux) || at(i.b, i.aux))) return true;
+          break;
+        case Call: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: case Ehptr: case Ehsel: case Alloc: case Div: case Rem: case Udiv: case Urem: return false;
+      }
+    if (!depth || k.eh >= 0) return false;
+    if (k.jt == Jjmp) return faults(k.s1, p, off, depth - 1);
+    return k.jt == Jnz && faults(k.s1, p, off, depth - 1) && faults(k.s2, p, off, depth - 1);
+  }
+  bool run() {
+    bool any = false;
+    for (int32_t bi : f.order) {
+      Blk &b = f.blk[bi];
+      const Ins *c = b.jt == Jnz && b.s1 != b.s2 && b.eh < 0 ? def(b.jarg) : nullptr;
+      if (!c || c->op != Cmp || (c->cc != CcE && c->cc != CcNE) || c->acls != L || c->a <= 0 || !f.isnum(c->b) || f.num(c->b)) continue;
+      int32_t to = c->cc == CcE ? b.s1 : b.s2, on = c->cc == CcE ? b.s2 : b.s1;
+      if (!trap(to)) continue;
+      int64_t off;
+      Ref p = root(c->a, &off);
+      if (live.empty()) mark();
+      if (!faults(on, p, off, 8)) continue;
+      b.jt = Jjmp;
+      b.jarg = 0;
+      b.s1 = on;
+      b.s2 = -1;
+      any = true;
+    }
+    return any;
+  }
+};
+
+void optimize(Module &m, Fn &f) {
+  const Options &opt = m.opt;
   {
     Opt o(f);
     o.gvn();
@@ -1147,6 +1263,11 @@ void optimize(Fn &f, const Options &opt) {
       prune_edges(f);
       repair(f);
     }
+  }
+  if (opt.faults && NullChecks{m, f, {}}.run()) {
+    prune_edges(f);
+    repair(f);
+    place(f);
   }
   count_uses(f);
 }

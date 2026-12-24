@@ -147,6 +147,7 @@ int main(int argc, char **argv) {
       if (a == "-n") m.opt.nofp = true;
       else if (a == "-A") m.opt.abs = true;
       else if (a == "-S") m.opt.nosib = true;
+      else if (a == "-N") m.opt.faults = true;
       else if (a == "-G" && i + 1 < argc) {
         args.push_back(argv[++i]);
         m.opt.guard = args.back() == "all" ? 2 : 1;
@@ -190,7 +191,7 @@ int main(int argc, char **argv) {
           f.file = src.cur;
           build_cfg(f);
           make_ssa(f);
-          optimize(f, m.opt);
+          optimize(m, f);
           MFn mf = select(m, f, pool);
           allocate(mf);
           emit(m, mf, code, labels, refs);

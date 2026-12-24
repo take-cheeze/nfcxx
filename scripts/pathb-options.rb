@@ -87,6 +87,9 @@ module PathbOptions
     out << init if init
     trapv = options.reverse.find { |x| x == "-ftrapv" || x == "-fno-trapv" }
     out << "--overflow=trap" if trapv == "-ftrapv"
+    # a program for a machine where page 0 can be mapped: the null checks stay tests, not faults (pathb-cc.rb)
+    nulls = options.reverse.find { |x| x == "-fno-delete-null-pointer-checks" || x == "-fdelete-null-pointer-checks" }
+    out << "--no-null-faults" if nulls == "-fno-delete-null-pointer-checks"
     out << "--openmp" if openmp?(options)
     sibling = options.reverse.find { |x| x.end_with?("optimize-sibling-calls") }
     out << "--no-sibling-calls" if sibling == "-fno-optimize-sibling-calls"

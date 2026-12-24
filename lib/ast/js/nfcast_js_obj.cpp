@@ -1365,6 +1365,7 @@ bool StateImpl::own_keys(Object* o, Values& out, bool only_enumerable, bool stri
     Values keys = static_cast<Array*>(as_obj(r))->elems;  // the helper returns a fresh array
     std::size_t base = out.size();
     out.push_back(r);  // kept alive while the descriptors below are asked for
+    auto failed = [&] { return out.resize(base), false; };
     for (Value kv : keys) {
       if (kv.t == T_STR ? !strings : !symbols) continue;
       if (kv.t == T_STR) kv = sv(intern(as_str(kv)->s));
@@ -1372,9 +1373,9 @@ bool StateImpl::own_keys(Object* o, Values& out, bool only_enumerable, bool stri
         Key k;
         Value v;
         std::uint8_t fl = 0;
-        if (!to_key(kv, k)) return false;
+        if (!to_key(kv, k)) return failed();
         int have = get_own(o, k, v, &fl);
-        if (have < 0) return false;
+        if (have < 0) return failed();
         if (!have || !(fl & P_ENUM)) continue;
       }
       out.push_back(kv);
@@ -1763,6 +1764,10 @@ std::string StateImpl::inspect(Value v, int depth) {
     }
   }
   Object* o = as_obj(v);
+  while (o->is_proxy) {  // its target, as in Node: an error's message must not run the traps
+    o = static_cast<Function*>(o)->home;
+    if (!o) return "<Revoked Proxy>";
+  }
   if (o->cls == C_FUNCTION) {
     Function* f = static_cast<Function*>(o);
     return f->name && !f->name->s.empty() ? "[Function: " + utf16_to_utf8(f->name->s) + "]" : "[Function (anonymous)]";
@@ -2190,10 +2195,10 @@ Value State::native(std::string_view name, NativeFn fn, void* data, int length) 
   f->ctor = true;  // a host's native may be a constructor: it sees CallArgs::new_target
   return ov(f);
 }
-Value State::host_object(HostClass* cls, void* data) {
+Value State::host_object(HostClass* cls, void* data, Value proto) {
   HostObj* h = new HostObj;
   h->cls = C_HOST;
-  h->proto = I->object_proto;
+  h->proto = proto.t == T_OBJ ? as_obj(proto) : I->object_proto;
   h->hcls = cls;
   h->data = data;
   I->link(h, G_OBJ);
@@ -2224,11 +2229,20 @@ std::size_t State::length(Value v) {
 }
 bool State::truthy(Value v) { return I->truthy(v); }
 bool State::strict_equal(Value a, Value b) { return I->strict_equals(a, b); }
+bool State::plain_object(Value v) {
+  if (v.t != T_OBJ || as_obj(v)->cls != C_OBJECT) return false;
+  const Object* proto = as_obj(v)->proto;
+  return !proto || !proto->proto;
+}
 
 bool State::get(Value obj, std::string_view name, Value* out) {
   return I->get_prop(obj, I->key_of(I->new_str_utf8(name)), *out) >= 0;
 }
 bool State::set(Value obj, std::string_view name, Value v) { return I->put_prop(obj, I->key_of(I->new_str_utf8(name)), v) >= 0; }
+bool State::define(Value obj, std::string_view name, Value v, bool enumerable) {
+  if (obj.t != T_OBJ) return I->throw_type("Cannot define a property on a value that is not an object");
+  return I->define_own(as_obj(obj), I->key_of(I->new_str_utf8(name)), v, P_WRITABLE | P_CONFIG | (enumerable ? P_ENUM : 0));
+}
 bool State::get_index(Value obj, std::uint32_t i, Value* out) { return I->get_prop(obj, I->key_index(i), *out) >= 0; }
 bool State::set_index(Value obj, std::uint32_t i, Value v) { return I->put_prop(obj, I->key_index(i), v) >= 0; }
 bool State::to_string(Value v, std::string* out) {
@@ -2242,7 +2256,7 @@ std::vector<std::string> State::keys(Value obj) {
   std::vector<std::string> r;
   if (obj.t != T_OBJ) return r;
   Values ks;
-  I->own_keys(as_obj(obj), ks, true, true, false);
+  if (!I->own_keys(as_obj(obj), ks, true, true, false)) return r;
   for (Value k : ks) r.push_back(utf16_to_utf8(as_str(k)->s));
   return r;
 }

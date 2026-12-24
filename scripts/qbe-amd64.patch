@@ -1,24 +1,116 @@
 --- a/all.h
 +++ b/all.h
-@@ -473,0 +474,3 @@
+@@ -278,0 +279,2 @@
++	char cold;	/* in a loop, reached only by the unlikely way on of a branch (nfcxx, coldblocks) */
++	char jtrel;	/* the jump table has distances of 4 bytes, not addresses (nfcxx; amd64/emit.c) */
+@@ -386,0 +389 @@
++	char vol;	/* the value of a volatile load (nfcxx, presel) */
+@@ -473,0 +477,3 @@
 +	char guard; /* a local lives in memory (qbe -G strong); once the frame is laid out: it has a guard word */
 +	int locs; /* the slots of the locals, before spill.c adds its own */
 +	int up; /* guarded: how far the locals move up, over the spilled registers */
-@@ -536,0 +540,4 @@
+@@ -533,0 +540 @@
++extern int nullfault;   /* -N (nfcxx): page 0 is not mapped: an access through a null pointer stops the program */
+@@ -536,0 +544,4 @@
 +extern int stackguard;
 +extern int nosibcall;
 +int guardframe(Fn *);
 +int guardslot(Fn *, int);
+@@ -635,0 +647,2 @@
++void coldblocks(Fn *);   /* the unlikely blocks of loops (nfcxx) */
++void linkblocks(Fn *);   /* the order of the blocks in the code (nfcxx) */
+@@ -692,0 +706,4 @@
++void presel(Fn *);
++void nullck(Fn *);   /* the null checks that a fault makes needless (nfcxx, -N) */
++int ispow2(uint64_t);
++int ulog2(uint64_t);
 --- a/amd64/emit.c
 +++ b/amd64/emit.c
-@@ -107,0 +108 @@
+@@ -13,0 +14 @@
++	bits zext;	/* the registers whose upper halves are known to be zero (zextreg) */
+@@ -107,0 +109 @@
 +	{ Ovecaddq, Kd, "+paddq %1, %=" },
-@@ -202,0 +204 @@
+@@ -172,0 +175,5 @@
++	{ Oloaduh,  Kl, "movzwl %M0, %W=" },	/* (a write of 32 bits clears the others) */
++	{ Oloadub,  Kl, "movzbl %M0, %W=" },
++	{ Oextuh,   Kl, "movzwl %H0, %W=" },
++	{ Oextub,   Kl, "movzbl %B0, %W=" },
++	{ Oloadub,  Ki, "movzb%k %M0, %=" },
+@@ -175 +181,0 @@
+-	{ Oloadub,  Ki, "movzb%k %M0, %=" },
+@@ -202,0 +209 @@
 +	{ Oxbsf,    Ki, "bsf%k %0, %=" },
-@@ -248 +250 @@
+@@ -203,0 +211,2 @@
++	{ Oxcmpb,   Ki, "cmpb %0, %M1" },
++	{ Oxtestb,  Ki, "testb %0, %M1" },
+@@ -248 +257 @@
 -	s = rsval(r);
 +	s = guardslot(e->fn, rsval(r));
-@@ -655,0 +658,9 @@
+@@ -345 +354,3 @@
+- * register). The table is in .data.rel.ro after the function (emitjtabs). */
++ * register). The table is in .data.rel.ro after the function (emitjtabs).
++ * jtrel (jtabforms): an entry is the target's distance from the table in 4 bytes. One of 8 bytes needs a relocation of 24
++ * more when the program starts, but is one load and one addition faster. */
+@@ -358 +369 @@
+-	fprintf(f, "\tshlq $3, %%%s\n", regtoa(r, SLong));
++	fprintf(f, "\tshlq $%d, %%%s\n", b->jtrel ? 2 : 3, regtoa(r, SLong));
+@@ -360 +371,6 @@
+-	fprintf(f, "\tjmp *(%%%s)\n", regtoa(r, SLong));
++	if (b->jtrel) {
++		fprintf(f, "\tmovslq (%%%s), %%%s\n", regtoa(r, SLong), regtoa(r, SLong));
++		fprintf(f, "\taddq %sjtp%d(%%rip), %%%s\n", T.asloc, id0+b->id, regtoa(r, SLong));
++		fprintf(f, "\tjmp *%%%s\n", regtoa(r, SLong));
++	} else
++		fprintf(f, "\tjmp *(%%%s)\n", regtoa(r, SLong));
+@@ -381 +397,4 @@
+-				fprintf(e->f, "\t.quad %sbb%d\n", T.asloc, id0+b->tab[n]->id);
++				if (b->jtrel)
++					fprintf(e->f, "\t.long %sbb%d-%sjt%d\n", T.asloc, id0+b->tab[n]->id, T.asloc, id0+b->id);
++				else
++					fprintf(e->f, "\t.quad %sbb%d\n", T.asloc, id0+b->tab[n]->id);
+@@ -593 +612 @@
+-		case Oxcmp: case Oxtest: case Ocall:
++		case Oxcmp: case Oxtest: case Oxcmpb: case Oxtestb: case Ocall:
+@@ -599,0 +619,38 @@
++/* Keeps e->zext before i is emitted: a write of the lower half of a register clears the upper one, so an extension that
++ * stays in its register emits nothing.  Returns whether i is one.  What is not known here clears all of them. */
++static int
++zextreg(Ins *i, E *e)
++{
++	bits b;
++	int z;
++
++	b = isreg(i->to) && i->to.val < XMM0 ? BIT(i->to.val) : 0;
++	switch (i->op) {
++	case Oextuw:
++		if (b && req(i->to, i->arg[0]) && (e->zext & b))
++			return 1;
++		/* fall through */
++	case Oextub: case Oextuh:
++	case Oloadub: case Oloaduh: case Oloaduw:
++		z = 1;
++		break;
++	case Ocopy:
++		if (req(i->to, i->arg[0]))
++			return 0;	/* (no code) */
++		/* fall through */
++	case Oadd: case Osub: case Oand: case Oor: case Oxor: case Oneg:
++	case Oshl: case Oshr: case Osar: case Omul: case Oload:
++	case Oloadsb: case Oloadsh: case Oloadsw: case Oextsb: case Oextsh: case Oextsw:
++		z = i->cls == Kw;
++		break;
++	case Ostoreb: case Ostoreh: case Ostorew: case Ostorel: case Ostores: case Ostored:
++	case Oxcmp: case Oxtest: case Oxcmpb: case Oxtestb: case Onop: case Odbgloc:
++		return 0;
++	default:
++		e->zext = 0;
++		return 0;
++	}
++	e->zext = z ? e->zext | b : e->zext & ~b;
++	return 0;
++}
++
+@@ -655,0 +713,9 @@
 +	case Ovecsubk:
 +	case Ovecandk:
 +		if (!req(i.to, i.arg[0]))
@@ -28,7 +120,19 @@
 +			i.op == Ovecsubk ? "psubq" : "pand", T.asloc,
 +			stashbits(val, 16), regtoa(i.to.val, SLong));
 +		break;
-@@ -802,0 +814,9 @@
+@@ -788,0 +855,11 @@
++	case Oshl:
++		/* and so is twice a register */
++		if (nf && KBASE(i.cls) == 0 && isreg(i.to) && isreg(i.arg[0]) && !req(i.to, i.arg[0])
++		&& !req(i.arg[0], TMP(RSP)) && rtype(i.arg[1]) == RCon) {
++			con = &e->fn->con[i.arg[1].val];
++			if (con->type == CBits && con->bits.i == 1) {
++				emitf("lea%k (%L0, %L0), %=", &i, e);
++				break;
++			}
++		}
++		goto Table;
+@@ -802,0 +880,9 @@
 +			/* Keep the sign flip off the floating-point dependency chain.
 +			 * As for division, save the right operand before replacing it. */
 +			if (KBASE(i.cls) && !T.windows) {
@@ -38,23 +142,28 @@
 +				emitf("sub%k %1, %=", &i, e);
 +				break;
 +			}
-@@ -1091 +1111 @@
+@@ -1091 +1177 @@
 -	int *r, c, o, n, lbl, unw;
 +	int *r, c, o, n, lbl, unw, guard;
-@@ -1104 +1124,5 @@
+@@ -1104 +1190,5 @@
 -	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp) {
 +	/* The stack guard (-G): the 16 bytes above every slot (slot offsets count from the top) hold the thread's guard
 +	   word, %fs:40 in glibc and musl. An overflow of a local that reaches the saved %rbp and the return address
 +	   changes it first. */
 +	guard = guardframe(fn);
 +	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp || guard) {
-@@ -1113,0 +1138,2 @@
+@@ -1113,0 +1204,2 @@
 +	if (guard)	/* %r11: no argument and no result is in it */
 +		fprintf(f, "\tmovq %%fs:40, %%r11\n\tmovq %%r11, %d(%%rbp)\n", fn->vararg ? -184 : -8);
-@@ -1149 +1175 @@
+@@ -1149 +1241 @@
 -		last = b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
 +		last = !guard && b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
-@@ -1167,0 +1194,11 @@
+@@ -1150,0 +1243 @@
++		e->zext = 0;
+@@ -1156,0 +1250,2 @@
++			if (zextreg(i, e))
++				continue;
+@@ -1167,0 +1263,11 @@
 +			if (guard)
 +				fprintf(f,
 +					"\tmovq %d(%%rbp), %%r11\n"
@@ -66,6 +175,11 @@
 +					"%ssg%d:\n",
 +					fn->vararg ? -184 : -8, T.asloc, id0+b->id,
 +					pic ? "@plt" : "", T.asloc, id0+b->id);
+@@ -1358,0 +1465 @@
++		e->zext = 0;
+@@ -1362,0 +1470,2 @@
++			if (zextreg(i, e))
++				continue;
 --- a/amd64/isel.c
 +++ b/amd64/isel.c
 @@ -288,0 +289,8 @@
@@ -77,16 +191,172 @@
 +		emit(Ocopy, k, r0, i.arg[0], R);
 +		fixarg(&curi->arg[0], k, curi, fn);
 +		break;
-@@ -485,0 +494,4 @@
+@@ -461 +468,0 @@
+-	case Omul:
+@@ -474,0 +482,9 @@
++		goto Emit;
++	case Omul:
++		/* a product with a power of two that no address took as its scale */
++		if (KBASE(k) == 0 && rtype(i.arg[1]) == RCon && fn->con[i.arg[1].val].type == CBits
++		&& fn->con[i.arg[1].val].bits.i > 1 && ispow2(fn->con[i.arg[1].val].bits.i)
++		&& ulog2(fn->con[i.arg[1].val].bits.i) < (KWIDE(k) ? 64 : 32)) {
++			i.op = Oshl;
++			i.arg[1] = getcon(ulog2(fn->con[i.arg[1].val].bits.i), fn);
++		}
+@@ -485,0 +502,4 @@
 +	case Ovecsubk:
 +	case Ovecandk:
 +		emiti(i); /* arg[1] is emitted from the aligned constant pool */
 +		break;
-@@ -528,0 +541 @@
+@@ -528,0 +549 @@
 +	case Ovecaddq:
-@@ -1169,0 +1183,2 @@
+@@ -835,0 +857,124 @@
++/* nfcxx: the instruction of b that defines r before end; *clob says whether memory may change after it */
++static Ins *
++defbefore(Blk *b, Ins *end, Ref r, int *clob)
++{
++	Ins *i;
++
++	*clob = 0;
++	for (i=end; i!=b->ins;) {
++		--i;
++		if (req(i->to, r))
++			return i;
++		if (i->op != Onop && i->op != Odbgloc && !isload(i->op)
++		&& (i->op >= NPubOp || optab[i->op].pinned))
++			*clob = 1;
++	}
++	return 0;
++}
++
++/* The compare of arg[0] with the constant arg[1] for the jump that ends b (nfcxx), *pc its condition: a masked value
++ * compared with 0 is a test of the bits, and a value loaded for this alone is compared in memory, one byte of it if that
++ * is enough. The instructions it makes needless have no use left, and sel drops them. Returns 0 to leave it to selcmp. */
++static int
++selcmpmem(Blk *b, Ref arg[2], int k, int *pc, Num *tn, Fn *fn)
++{
++	static int uns[] = {[Cisge] = Ciuge, [Cisgt] = Ciugt, [Cisle] = Ciule, [Cislt] = Ciult};
++	Ins *d, *ld;
++	Ref r, m, a;
++	Addr ad;
++	Con *con;
++	int64_t v;
++	int c, op, clob, eq, width, sgn;
++
++	c = *pc;
++	if (KBASE(k) != 0 || rtype(arg[0]) != RTmp || rtype(arg[1]) != RCon)
++		return 0;
++	con = &fn->con[arg[1].val];
++	if (con->type != CBits)
++		return 0;
++	v = k == Kw ? (int32_t)con->bits.i : con->bits.i;
++	eq = c == Cieq || c == Cine;
++	r = arg[0];
++	m = R;
++	op = Oxcmp;
++	if (fn->tmp[r.val].nuse != 1)
++		return 0;
++	d = defbefore(b, &b->ins[b->nins], r, &clob);
++	if (d && v == 0 && d->op == Oand && d->cls == k
++	&& (rtype(d->arg[0]) == RTmp || rtype(d->arg[1]) == RTmp)) {
++		op = Oxtest;
++		m = d->arg[1];
++		r = d->arg[0];
++		if (rtype(r) == RCon) {
++			r = d->arg[1];
++			m = d->arg[0];
++		}
++		ld = 0;
++		if (rtype(m) == RCon && fn->con[m.val].type == CBits && fn->tmp[r.val].nuse == 1) {
++			v = k == Kw ? (int32_t)fn->con[m.val].bits.i : fn->con[m.val].bits.i;
++			ld = defbefore(b, d, r, &width);
++			clob |= width;
++		}
++		chuse(arg[0], -1, fn);
++		chuse(m, +1, fn);
++		chuse(r, +1, fn);
++	} else
++		ld = d;
++	if (ld && (clob || !isload(ld->op) || ld->cls != k || fn->tmp[r.val].vol || v != (int32_t)v))
++		ld = 0;
++	width = 0;
++	sgn = 0;
++	if (ld)
++		switch (ld->op) {
++		case Oloadub: width = 1; break;
++		case Oloadsb: width = 1; sgn = 1; break;
++		case Oloaduh: width = 2; break;
++		case Oloadsh: width = 2; sgn = 1; break;
++		case Oloaduw: case Oloadsw: width = k == Kw ? 4 : 0; break;
++		case Oload: width = KWIDE(k) ? 8 : 4; break;
++		}
++	if (op == Oxtest) {
++		if (eq && width && v > 0 && v <= (sgn ? 0x7f : 0xff))
++			op = Oxtestb;
++		else if (width < 4 || v == 0)
++			width = 0;
++	} else if (width == 1) {
++		if (sgn ? v < -128 || v > 127 : v < 0 || v > 255)
++			width = 0;
++		else if (!sgn && (c == Cisge || c == Cisgt || c == Cisle || c == Cislt))
++			*pc = uns[c];	/* neither is negative */
++		op = Oxcmpb;
++	} else if (width == 2)
++		width = 0;
++	if (width) {
++		a = ld->arg[0];
++		if (rtype(a) != RTmp)
++			width = 0;
++	}
++	if (!width) {
++		if (op != Oxtest && op != Oxtestb)
++			return 0;
++		emit(Oxtest, k, R, m, r);
++		d = curi;
++		fixarg(&d->arg[0], k, d, fn);
++		fixarg(&d->arg[1], k, d, fn);
++		return 1;
++	}
++	chuse(r, -1, fn);
++	chuse(a, +1, fn);
++	seladdr(&a, tn, fn);
++	if (rtype(a) == RTmp) {
++		memset(&ad, 0, sizeof ad);
++		ad.base = rslot(a, fn) != -1 ? SLOT(rslot(a, fn)) : a;
++		vgrow(&fn->mem, ++fn->nmem);
++		fn->mem[fn->nmem-1] = ad;
++		a = MEM(fn->nmem-1);
++	}
++	if (op == Oxcmpb || op == Oxtestb)
++		v = (int8_t)v;
++	emit(op, k, R, getcon(v, fn), a);
++	d = curi;
++	fixarg(&d->arg[1], k, d, fn);
++	return 1;
++}
++
+@@ -837 +982 @@
+-seljmp(Blk *b, Fn *fn)
++seljmp(Blk *b, Num *tn, Fn *fn)
+@@ -872 +1017,3 @@
+-		selcmp((Ref[2]){r, CON_Z}, Kw, 0, fn);
++		c = Cine;
++		if (!selcmpmem(b, (Ref[2]){r, CON_Z}, Kw, &c, tn, fn))
++			selcmp((Ref[2]){r, CON_Z}, Kw, 0, fn);
+@@ -882 +1029,2 @@
+-			selcmp(fi->arg, k, swap, fn);
++			if (!selcmpmem(b, (Ref[2]){fi->arg[swap], fi->arg[!swap]}, k, &c, tn, fn))
++				selcmp(fi->arg, k, swap, fn);
+@@ -886,0 +1035,3 @@
++	else if (fi->op == Oand && t->nuse == 1
++	     && (c = Cine, selcmpmem(b, (Ref[2]){r, CON_Z}, Kw, &c, tn, fn)))
++		b->jmp.type = Jjf + Cine;
+@@ -1169,0 +1321,2 @@
 +	fn->locs = fn->slot;	/* before spill.c adds its slots */
 +	fn->guard = fn->locs > 0 || fn->dynalloc;
+@@ -1191 +1344 @@
+-		seljmp(b, fn);
++		seljmp(b, num, fn);
 --- a/amd64/sysv.c
 +++ b/amd64/sysv.c
 @@ -699 +699 @@
@@ -155,9 +425,101 @@
 -	b->loop *= 10;
 +	if (b->loop <= INT_MAX / 10)
 +		b->loop *= 10;
+@@ -703,0 +705,70 @@
++
++/* Whether b, or what it goes on to without a choice, makes a call (nfcxx). */
++static int
++calls(Blk *b, int depth)
++{
++	Ins *i;
++
++	for (i=b->ins; i<&b->ins[b->nins]; i++)
++		if (i->op == Ocall)
++			return 1;
++	return depth > 0 && b->jmp.type == Jjmp && b->s1->npred == 1 && calls(b->s1, depth-1);
++}
++
++/* In a loop, of the two ways on from a branch the one that makes a call is taken to be the unlikely one, as in "if (hook)
++ * run(hook)" (nfcxx): its blocks weigh as if they were outside of the loop, so that what is spilled is spilled there, and
++ * they go after the others in the code.  Requires pred, rpo and loop; runs after the selection. */
++void
++coldblocks(Fn *fn)
++{
++	Blk *b, *s, *o;
++	uint n, a;
++	int k, c;
++
++	for (b=fn->start; b; b=b->link)
++		b->cold = 0;
++	for (n=0; n<fn->nblk; n++) {
++		b = fn->rpo[n];
++		if (b->npred > 0) {
++			c = 0;
++			for (a=0; a<b->npred; a++)
++				if (b->pred[a]->id < b->id) {
++					if (!b->pred[a]->cold)
++						break;
++					c = 1;
++				}
++			if (a == b->npred && c)
++				b->cold = 1;
++		}
++		if (b->cold || b->loop <= 1 || b->jmp.type == Jjtab || !b->s1 || !b->s2)
++			continue;
++		for (k=0; k<2; k++) {
++			s = k ? b->s2 : b->s1;
++			o = k ? b->s1 : b->s2;
++			if (s->npred == 1 && s->loop == b->loop && o->loop == b->loop
++			&& s->id > b->id && o->id > b->id && calls(s, 2) && !calls(o, 2))
++				s->cold = 1;
++		}
++	}
++	for (b=fn->start; b; b=b->link)
++		if (b->cold && b->loop > 1)
++			b->loop = b->loop < 10 ? 1 : b->loop / 10;
++}
++
++/* links the blocks in the order they are emitted in: rpo, the cold ones last */
++void
++linkblocks(Fn *fn)
++{
++	Blk **p;
++	uint n;
++	int c;
++
++	p = &fn->start;
++	for (c=0; c<2; c++)
++		for (n=0; n<fn->nblk; n++)
++			if (fn->rpo[n]->cold == c) {
++				*p = fn->rpo[n];
++				p = &fn->rpo[n]->link;
++			}
++	*p = 0;
++}
+--- a/csky/abi.c
++++ b/csky/abi.c
+@@ -680,0 +681 @@
++			&& !INRANGE(i->op, Ovloadsb, Ovloaduw)
+--- a/gcm.c
++++ b/gcm.c
+@@ -421 +421 @@
+-			if (isload(i->op))
++			if (isload(i->op) || INRANGE(i->op, Ovloadsb, Ovload))
+--- a/licm.c
++++ b/licm.c
+@@ -26,0 +27,7 @@
++	case Ovloadsb:	/* a volatile load: a loop that waits for one reads its other memory again each time */
++	case Ovloadub:
++	case Ovloadsh:
++	case Ovloaduh:
++	case Ovloadsw:
++	case Ovloaduw:
++	case Ovload:
 --- a/main.c
 +++ b/main.c
-@@ -10,0 +11,28 @@
+@@ -9,0 +10 @@
++int nullfault;
+@@ -10,0 +12,28 @@
 +int nosibcall;	/* -S: no tail calls, every caller keeps its frame (gcc's -fno-optimize-sibling-calls; amd64_sysv) */
 +int stackguard;	/* -G strong|all: a guard word above the locals, checked before each return (amd64_sysv, arm64) */
 +
@@ -186,11 +548,37 @@
 +		return s;
 +	return s < fn->locs ? s + fn->up : s - fn->locs;
 +}
-@@ -172 +200 @@
+@@ -74,2 +102,0 @@
+-	uint n;
+-
+@@ -130,0 +158,8 @@
++	filluse(fn);
++	presel(fn);
++	filluse(fn);
++	if (nullfault) {
++		nullck(fn);
++		fillcfg(fn);
++		filluse(fn);
++	}
+@@ -134,0 +170,2 @@
++	if (strncmp(T.name, "amd64", 5) == 0)
++		coldblocks(fn);
+@@ -135,0 +173,3 @@
++	if (strcmp(T.name, "amd64_sysv") == 0)
++		for (Blk *b=fn->start; b; b=b->link)	/* an interpreter loop's dispatch keeps its addresses */
++			b->jtrel = b->jmp.type == Jjtab && !(b->ntab >= 32 && b->loop > 1);
+@@ -142,6 +182 @@
+-	for (n=0;; n++)
+-		if (n == fn->nblk-1) {
+-			fn->rpo[n]->link = 0;
+-			break;
+-		} else
+-			fn->rpo[n]->link = fn->rpo[n+1];
++	linkblocks(fn);
+@@ -172 +207 @@
 -	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYC")) != -1)
-+	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYCG:S")) != -1)
-@@ -189,0 +218,10 @@
-+			break;
++	while ((c = getopt(ac, av, "hd:m:nNo:pt:UAVFRYCG:S")) != -1)
+@@ -190,0 +226,13 @@
 +		case 'G':
 +			if (strcmp(optarg, "strong") != 0 && strcmp(optarg, "all") != 0) {
 +				fprintf(stderr, "unknown option -G %s\n", optarg);
@@ -198,16 +586,427 @@
 +			}
 +			stackguard = strcmp(optarg, "all") == 0 ? 2 : 1;
 +			break;
++		case 'N':
++			nullfault = 1;
++			break;
 +		case 'S':
 +			nosibcall = 1;
++			break;
 --- a/ops.h
 +++ b/ops.h
 @@ -46,0 +47 @@
 +O(xbsf,    T(w,l,e,e, x,x,x,x), F(0,0,0,0,0,0,0,0,0,0)) X(1,0,0) V(0)  /* amd64: bit scan forward, nonzero operand */
-@@ -285,0 +287,3 @@
+@@ -148,0 +150,10 @@
++/* Volatile loads (nfcxx), in the order of the loads: no pass knows them as loads, so each stays where it is, once; presel()
++   makes them loads before the instruction selection */
++O(vloadsb, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloadub, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloadsh, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloaduh, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloadsw, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vloaduw, T(m,m,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++O(vload,   T(m,m,m,m, x,x,x,x), F(0,0,0,0,0,0,0,0,0,1)) X(0,0,1) V(0)
++
+@@ -169,0 +181,2 @@
++O(xcmpb,   T(w,l,e,e, m,m,e,e), F(0,0,0,0,0,0,0,0,0,0)) X(0,1,0) V(0)   /* amd64: a constant with a byte in memory */
++O(xtestb,  T(w,l,e,e, m,m,e,e), F(0,0,0,0,0,0,0,0,0,0)) X(0,1,0) V(0)
+@@ -285,0 +299,3 @@
 +O(vecaddq, T(e,e,e,d, e,e,e,d), F(0,0,0,1,0,0,0,0,0,0)) X(0,0,1) V(0)
 +O(vecsubk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
 +O(vecandk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
+--- a/parse.c
++++ b/parse.c
+@@ -163 +163 @@
+-	K = 1386979559, /* collision free for the keywords, with ehtype/ehpad/ehunwind/ehnoexcept/ehspec/ehnothrow (nfcxx) */
++	K = 1700381, /* collision free for the keywords, with nfcxx's (the exception tables', the volatile loads) */
+--- a/rega.c
++++ b/rega.c
+@@ -442,0 +443,2 @@
++		if (i->op == Oextuw && rf != -1 && rtype(i->arg[0]) == RTmp && !isreg(i->arg[0]))
++			sethint(i->arg[0].val, rf);	/* no code when it stays (amd64, zextreg) */
+@@ -503,0 +506,37 @@
++/* The dispatch block of an interpreter loop (a jump table of
++ * 32 or more targets, in a loop) goes first, with the blocks
++ * that many handlers jump to on their way to it: every handler
++ * then takes and leaves the registers that the dispatch has,
++ * where each used to make its own choice and shuffled them on
++ * the way in and out. */
++static void
++dispatchfirst(Blk **blk, uint nblk)
++{
++	Blk *b, *p, *first[8];
++	uint n, k, u, nf;
++
++	nf = 0;
++	for (n=0; n<nblk && nf<1; n++)
++		if (blk[n]->jmp.type == Jjtab && blk[n]->ntab >= 32 && blk[n]->loop > 1)
++			first[nf++] = blk[n];
++	for (k=0; k<nf; k++) {
++		b = first[k];
++		for (u=0; u<b->npred && nf<8; u++) {
++			p = b->pred[u];
++			if (p->loop <= 1 || (p->npred < 8 && b->npred != 1))
++				continue;
++			for (n=0; n<nf && first[n]!=p; n++)
++				;
++			if (n == nf)
++				first[nf++] = p;
++		}
++	}
++	while (nf > 0) {
++		b = first[--nf];
++		for (n=0; blk[n]!=b; n++)
++			;
++		memmove(&blk[1], &blk[0], n * sizeof blk[0]);
++		blk[0] = b;
++	}
++}
++
+@@ -566,0 +606,11 @@
++static int
++hascall(Blk *b)
++{
++	Ins *i;
++
++	for (i=b->ins; i<&b->ins[b->nins]; i++)
++		if (i->op == Ocall)
++			return 1;
++	return 0;
++}
++
+@@ -573 +623 @@
+-	int j, t, r, x, rl[Tmp0];
++	int j, t, r, x, x1, rl[Tmp0];
+@@ -576 +626 @@
+-	uchar *done;
++	uchar *done, *callish;
+@@ -601,0 +652 @@
++	callish = alloc(fn->nblk * sizeof callish[0]);
+@@ -614,0 +666 @@
++	dispatchfirst(blk, fn->nblk);
+@@ -641,3 +693,21 @@
+-		for (u=0; u<nsuccslot(b); u++)
+-			if ((s=*succslot(b, u)) && done[s->id])
+-				edgewant(b, s, &beg[s->id], 0);
++		/* the successors that make no call come first: one
++		 * that does wants the registers a call saves for what
++		 * lives across it, and its moves are better made on
++		 * the way to the call than on the way around it */
++		callish[n] = hascall(b);
++		x1 = 1;
++		for (j=0; j<2; j++)
++			for (u=0; u<nsuccslot(b); u++)
++				if ((s=*succslot(b, u)) && done[s->id]
++				&& callish[s->id] == j) {
++					edgewant(b, s, &beg[s->id], 0);
++					x1 &= j;
++				} else if (s && !done[s->id])
++					x1 = 0;
++		if (x1 && b->s1)
++			callish[n] = 1;
++		/* those with a wanted register first, so that the hint
++		 * of another does not take it (nfcxx) */
++		for (j=0; j<x; j++)
++			if (want[rl[j]] != -1)
++				ralloctry(&cur, rl[j], 1);
+@@ -783,0 +854 @@
++			b1->cold = b->cold || s->cold;
+--- a/simpl.c
++++ b/simpl.c
+@@ -128 +128 @@
+-static int
++int
+@@ -134 +134 @@
+-static int
++int
+@@ -139,0 +140,7 @@
++/* targets where a signed division by a power of two is made of shifts (nfcxx): csky, for small code, divides */
++static int
++sdivshift(void)
++{
++	return strncmp(T.name, "amd64", 5) == 0 || strncmp(T.name, "arm64", 5) == 0;
++}
++
+@@ -146,2 +153,3 @@
+-	Ref r;
+-	int n;
++	Ref r, r1, r2;
++	int64_t v;
++	int n, w;
+@@ -166,0 +175,35 @@
++	case Odiv:
++	case Orem:
++		if (KBASE(i->cls) != 0 || !sdivshift()
++		|| !isconbits(fn, i->arg[1], &v) || rtype(i->arg[0]) != RTmp)
++			break;
++		w = KWIDE(i->cls) ? 64 : 32;
++		if (v < 2 || v >= (1ll << 30) || !ispow2(v))
++			break;
++		n = ulog2(v);
++		if (!*new) {
++			curi = &insb[NIns];
++			ni = &b->ins[b->nins] - (i+1);
++			curi -= ni;
++			icpy(curi, i+1, ni);
++			*new = 1;
++		}
++		/* round towards zero: a negative x gets 2^n - 1 added */
++		r = newtmp("sdiv", i->cls, fn);
++		r1 = newtmp("sdiv", i->cls, fn);
++		if (i->op == Odiv)
++			emit(Osar, i->cls, i->to, r, getcon(n, fn));
++		else {
++			r2 = newtmp("sdiv", i->cls, fn);
++			emit(Osub, i->cls, i->to, i->arg[0], r2);
++			emit(Oand, i->cls, r2, r, getcon(-v, fn));
++		}
++		emit(Oadd, i->cls, r, i->arg[0], r1);
++		if (n == 1)
++			emit(Oshr, i->cls, r1, i->arg[0], getcon(w-1, fn));
++		else {
++			r2 = newtmp("sdiv", i->cls, fn);
++			emit(Oshr, i->cls, r1, r2, getcon(w-n, fn));
++			emit(Osar, i->cls, r2, i->arg[0], getcon(w-1, fn));
++		}
++		return;
+@@ -209,0 +253,237 @@
++
++/* whether the word r is known not to be negative: an extension of it by its sign is one by zeros (nfcxx) */
++static int
++notneg(Fn *fn, Ref r)
++{
++	Ins *d;
++	int64_t v;
++	int k, c;
++
++	if (rtype(r) != RTmp || !(d = fn->tmp[r.val].def) || d->cls != Kw)
++		return 0;
++	switch (d->op) {
++	case Oshr:
++		return isconbits(fn, d->arg[1], &v) && (v & 31) != 0;
++	case Oand:
++		return (isconbits(fn, d->arg[1], &v) && (int32_t)v >= 0)
++			|| (isconbits(fn, d->arg[0], &v) && (int32_t)v >= 0);
++	case Oloadub: case Oloaduh: case Oextub: case Oextuh:
++		return 1;
++	}
++	return iscmp(d->op, &k, &c);
++}
++
++/* Before the instruction selection (nfcxx; needs use counts):
++ * - a volatile load becomes a load. One whose value nothing uses is still made: the value is stored to a slot, as the
++ *   selection drops an unused load;
++ * - the extension of a value masked to its low 8 or 16 bits is the extension of those bits, one instruction for two;
++ * - x - C is x + -C, which an address can hold, and 0 - x is a negation;
++ * - arm64: a product with a power of two is a shift (its mul takes no immediate; amd64's selection has its own rule,
++ *   after the addresses took their scales). */
++void
++presel(Fn *fn)
++{
++	Blk *b;
++	Ins *i, *d, al, st, *ni;
++	Ref slot;
++	int64_t v;
++	uint n;
++	int arm;
++
++	slot = R;
++	arm = strcmp(T.name, "arm64") == 0 || strcmp(T.name, "arm64_apple") == 0;
++	for (b=fn->start; b; b=b->link)
++		for (n=0; n<b->nins; n++) {
++			i = &b->ins[n];
++			if (INRANGE(i->op, Ovloadsb, Ovload)) {
++				i->op += Oloadsb - Ovloadsb;
++				if (rtype(i->to) == RTmp)
++					fn->tmp[i->to.val].vol = 1;	/* the selection keeps its width */
++				if (rtype(i->to) != RTmp || fn->tmp[i->to.val].nuse != 0)
++					continue;
++				if (req(slot, R))
++					slot = newtmp("vld", Kl, fn);
++				st = (Ins){.op = Ostorew + i->cls, .cls = Kw, .arg = {i->to, slot}};
++				ni = vnew(b->nins+1, sizeof ni[0], PFn);
++				icpy(ni, b->ins, n+1);
++				ni[n+1] = st;
++				icpy(ni+n+2, b->ins+n+1, b->nins-n-1);
++				b->ins = ni;
++				b->nins++;
++			} else if ((i->op == Oextsw || i->op == Oextuw) && rtype(i->arg[0]) == RTmp
++			&& (d = fn->tmp[i->arg[0].val].def) && d->op == Oand && d->cls == Kw
++			&& rtype(d->arg[0]) == RTmp && isconbits(fn, d->arg[1], &v) && (v == 0xff || v == 0xffff)) {
++				i->op = v == 0xff ? Oextub : Oextuh;
++				i->arg[0] = d->arg[0];
++			} else if (i->op == Oextsw && notneg(fn, i->arg[0])) {
++				i->op = Oextuw;
++			} else if (i->op == Osub && KBASE(i->cls) == 0
++			&& isconbits(fn, i->arg[1], &v) && rtype(i->arg[0]) == RTmp) {
++				if (i->cls == Kw)
++					v = (int32_t)v;
++				if (v > INT32_MIN && v <= INT32_MAX) {
++					i->op = Oadd;
++					i->arg[1] = getcon(-v, fn);
++				}
++			} else if (i->op == Osub && KBASE(i->cls) == 0
++			&& isconbits(fn, i->arg[0], &v) && (i->cls == Kw ? (int32_t)v : v) == 0) {
++				i->op = Oneg;
++				i->arg[0] = i->arg[1];
++				i->arg[1] = R;
++			} else if (arm && i->op == Omul && KBASE(i->cls) == 0
++			&& isconbits(fn, i->arg[1], &v) && v > 1 && ispow2(v)) {
++				i->op = Oshl;
++				i->arg[1] = getcon(ulog2(v), fn);
++			}
++		}
++	if (!req(slot, R)) {
++		al = (Ins){.op = Oalloc8, .cls = Kl, .to = slot, .arg = {getcon(8, fn)}};
++		b = fn->start;
++		for (n=0; n<b->nins && b->ins[n].op == Ocopy && isreg(b->ins[n].arg[0]); n++)
++			;
++		ni = vnew(b->nins+1, sizeof ni[0], PFn);
++		icpy(ni, b->ins, n);
++		ni[n] = al;
++		icpy(ni+n+1, b->ins+n, b->nins-n);
++		b->ins = ni;
++		b->nins++;
++	}
++}
++
++/* nfcxx: null checks that the processor makes (-N).
++ *
++ * The code of a checked pointer is `if (p == 0) pathb_check(1, 5)` before the access.  Where page 0 is not mapped, a
++ * load or a store at p + c with a small c faults on its own when p is null.  So a check goes if every way on from it
++ * comes to such an access (or to the end of the program in another failed check) before anything that is seen from
++ * outside: a call, an atomic operation, a return.  The program still stops, by SIGSEGV instead of abort.
++ *
++ * It runs just before the selection: nothing after it takes an access out of its block. */
++
++
++enum {
++	Page = 4096,	/* the first page is never mapped */
++	Depth = 8,	/* blocks looked at behind each other */
++};
++
++/* the temporary that r is a constant offset from (R if it is no address of that form), *off the offset */
++static Ref
++root(Fn *fn, Ref r, int64_t *off)
++{
++	Ins *i;
++	Con *c;
++	int n;
++
++	*off = 0;
++	for (n=0; n<8 && rtype(r) == RTmp; n++) {
++		i = fn->tmp[r.val].def;
++		if (!i || i->cls != Kl)
++			break;
++		if (i->op == Ocopy && rtype(i->arg[0]) == RTmp && !isreg(i->arg[0])) {
++			r = i->arg[0];
++			continue;
++		}
++		if (i->op != Oadd || rtype(i->arg[0]) != RTmp || rtype(i->arg[1]) != RCon)
++			break;
++		c = &fn->con[i->arg[1].val];
++		if (c->type != CBits || c->bits.i < -(1 << 30) || c->bits.i > 1 << 30)
++			break;
++		*off += c->bits.i;
++		r = i->arg[0];
++	}
++	return r;
++}
++
++/* a block that only reports a failed check */
++static int
++istrap(Fn *fn, Blk *b)
++{
++	Ins *i;
++	Con *c;
++	int call;
++
++	if (b->jmp.type != Jhlt || b->phi)
++		return 0;
++	call = 0;
++	for (i=b->ins; i<&b->ins[b->nins]; i++)
++		switch (i->op) {
++		case Onop:
++		case Ocopy:
++		case Odbgloc:
++			break;
++		case Ocall:
++			if (rtype(i->arg[0]) != RCon)
++				return 0;
++			c = &fn->con[i->arg[0].val];
++			if (c->type != CAddr || strcmp(str(c->sym.id), "pathb_check") != 0)
++				return 0;
++			call = 1;
++			break;
++		default:
++			return 0;
++		}
++	return call;
++}
++
++static int
++faults(Fn *fn, Blk *b, Ref p, int64_t off, int depth)
++{
++	Ins *i;
++	Ref a;
++	int64_t o;
++
++	if (istrap(fn, b))
++		return 1;
++	for (i=b->ins; i<&b->ins[b->nins]; i++) {
++		if (isload(i->op) || isstore(i->op)) {
++			a = root(fn, i->arg[isstore(i->op)], &o);
++			if (req(a, p) && o >= off && o - off < Page)
++			if (isstore(i->op)
++			|| (rtype(i->to) == RTmp && fn->tmp[i->to.val].nuse > 0))
++				return 1;
++		} else if (i->op != Odbgloc && (i->op >= NPubOp || optab[i->op].pinned))
++			return 0;
++	}
++	if (depth == 0)
++		return 0;
++	if (b->jmp.type == Jjmp)
++		return faults(fn, b->s1, p, off, depth-1);
++	if (b->jmp.type == Jjnz)
++		return faults(fn, b->s1, p, off, depth-1)
++			&& faults(fn, b->s2, p, off, depth-1);
++	return 0;
++}
++
++/* requires use, keeps neither use nor cfg */
++void
++nullck(Fn *fn)
++{
++	Blk *b, *t, *s;
++	Ins *i;
++	Ref p;
++	int64_t off;
++	int n;
++
++	n = 0;
++	for (b=fn->start; b; b=b->link) {
++		if (b->jmp.type != Jjnz || rtype(b->jmp.arg) != RTmp || b->s1 == b->s2)
++			continue;
++		i = fn->tmp[b->jmp.arg.val].def;
++		if (!i || (i->op != Oceql && i->op != Ocnel) || !req(i->arg[1], CON_Z)
++		|| rtype(i->arg[0]) != RTmp)
++			continue;
++		t = i->op == Oceql ? b->s1 : b->s2;
++		s = i->op == Oceql ? b->s2 : b->s1;
++		if (!istrap(fn, t))
++			continue;
++		p = root(fn, i->arg[0], &off);
++		if (!faults(fn, s, p, off, Depth))
++			continue;
++		b->jmp.type = Jjmp;
++		b->jmp.arg = R;
++		b->s1 = s;
++		b->s2 = 0;
++		n++;
++	}
++	if (debug['S'] && n)
++		fprintf(stderr, "\n> %d null checks left to the processor\n", n);
++}
 --- a/vec.c
 +++ b/vec.c
 @@ -197,0 +198,9 @@
@@ -411,9 +1210,9 @@
 +	}
 +}
 +
-@@ -2671,0 +2850,5 @@
-+	}
+@@ -2672,0 +2851,5 @@
 +	if (!strcmp(T.name, "amd64_sysv")) {
 +		filluse(fn);
 +		for (n=0; n<fn->nblk; n++)
 +			packedblock(fn, fn->rpo[n]);
++	}

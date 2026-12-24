@@ -77,7 +77,18 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 ## Memory
 
 The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
-blocks and joins, not loops. Two symbols may be names of one object (an alias). A volatile access is a call in the IL, so it is not concerned. Stores to an object that nothing reads go.
+blocks and joins, not loops. Two symbols may be names of one object (an alias). Stores to an object that nothing reads go.
+
+A volatile store is a call in the IL, a volatile load an operation of its own (`vload...`, `Vload`): it is made once, in its place, also when
+nothing uses it, no other instruction takes it as its memory operand, and what is known of the memory ends at it, so a loop that waits for
+one reads its other memory again each time.
+
+## Null checks
+
+With `-N` (the driver's default on x86-64 Linux) `if (p == 0) pathb_check(1, 5)` goes when the processor makes the check: when each way on
+from it comes to a load that is used or a store at `p` + less than 4096, or to the end of the program in another failed check, before a call or
+anything else that is seen from outside (`NullChecks` in `opt.cpp`; the rule of QBE's `nullck`, `scripts/qbe-amd64.patch`). It is the last
+change of the code before the selection, so that no access moves away behind it.
 
 ## Loops of vectors
 
@@ -112,6 +123,7 @@ stores under a condition, and elements of two sizes (`int` to `double`). Those s
 - `-n`: values move between slots without `%xmm15`; a cycle of them is resolved with pushes and pops.
 - `-A`: the address of a symbol is an immediate.
 - `-S`: no tail calls (`-fno-optimize-sibling-calls`).
+- `-N`: null checks are left to the processor (above).
 
 ## Checks
 

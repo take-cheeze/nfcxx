@@ -39,6 +39,7 @@ enum Op : uint8_t {
   Exts, Truncd, Ftosi, Ftoui, Sitof, Uitof,   // acls: the argument's class
   Cast, Copy, Alloc, Call, Blit, Xadd, Cmpxchg0, Cmpxchg1, Mulh,
   Vastart,               // a: the va_list
+  Vload,                 // a volatile load: made once and in its place, also when nothing uses it
   Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
   Select,                // aux (a Ref): the condition; a when it is not 0, else b
   Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
@@ -192,6 +193,7 @@ struct Fn {
 struct Options {
   bool unwind = true, pic = false;
   bool nosib = false;            // -S: no tail calls
+  bool faults = false;           // -N: the processor makes the null checks that it can
   bool nofp = false;             // -n: no SSE register where the function has no float
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
@@ -224,7 +226,7 @@ Fn parse_function(Module &m, std::string_view text);
 // opt.cpp
 void build_cfg(Fn &f);
 void make_ssa(Fn &f);
-void optimize(Fn &f, const Options &opt);
+void optimize(Module &m, Fn &f);
 
 // vec.cpp
 bool vectorize(Fn &f, const Options &opt);

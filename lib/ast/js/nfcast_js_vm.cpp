@@ -655,7 +655,8 @@ void StateImpl::run_jobs() {
     Value fn = jobs[job_head++], ignored;
     if (!call(fn, Value(), nullptr, 0, ignored)) {
       Result r = error_result();
-      S.err("Uncaught (in a promise job) " + r.exc_type + (r.exc_type.empty() ? "" : ": ") + r.message + "\n");
+      if (S.job_error) S.job_error(r);
+      else S.err("Uncaught (in a promise job) " + r.exc_type + (r.exc_type.empty() ? "" : ": ") + r.message + "\n");
     }
   }
   jobs.clear();
@@ -966,12 +967,15 @@ bool StateImpl::global_decl(Str* name, int what) {
   }
 }
 
-// THREADED: with the compilers that have computed goto, the hot instructions jump to the next one's code themselves (NEXT),
+// THREADED: where there is computed goto, the hot instructions jump to the next one's code themselves (NEXT),
 // which spares the loop's shared jump. A case that has locals with destructors ends with a plain break.
 // LOCAL_SP: a hot instruction (HOT ... HNEXT) keeps the stack pointer and the pc in the loop's own variables (lsp, pc);
 // the members that everything else reads, sp and f->pc, are written only before it calls out (HS, HCHECK) and on entry to
 // any other instruction (CASE). An instruction that is not hot uses sp, and lsp is taken from it when the next one starts.
-#if defined(__GNUC__)
+// WebAssembly has none: each jump would go through one more shared one. The switch is as fast in V8's optimised code and
+// faster in its baseline code, which run() stays in until it is entered again.
+#if defined(__GNUC__) && !defined(__wasm__)
+#define NFCAST_JS_THREADED 1
 #define HOT(op) \
   case op:      \
   L_##op:
@@ -1059,8 +1063,8 @@ static inline bool elem_from(StateImpl& I, const Value& x, const Value& y, const
 }
 
 bool StateImpl::run() {
-#if defined(__GNUC__)
-  static const void* const kNext[] = {
+#ifdef NFCAST_JS_THREADED
+  static void* const kNext[] = {
 #define X(n) &&L_OP_##n,
       NFCAST_JS_OPS(X)
 #undef X
@@ -1097,7 +1101,7 @@ reload:
   }
   for (;;) {
     lsp = sp;
-#if !defined(__GNUC__)
+#ifndef NFCAST_JS_THREADED
   next_hot:
 #endif
     ip = pc++;
@@ -3089,7 +3093,11 @@ Result State::exec(std::string_view src, std::string_view filename) {
   StateImpl::CEntry entry(*I);
   I->has_exc = false;
   FuncProto* p = I->compile(src, filename);
-  if (!p) return I->error_result();
+  if (!p) {
+    Result bad = I->error_result();
+    bad.parse_error = true;
+    return bad;
+  }
   Function* fn = I->new_closure(p);
   Result r;
   if (!I->call(ov(fn), ov(I->global), nullptr, 0, r.value)) return I->error_result();
