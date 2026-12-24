@@ -151,8 +151,13 @@ struct LowerOptions {
   bool no_core_consts = false;
   // CORE_FIRST off (--no-core-first): a send of a name the program defines always looks the method up first. On, in a
   // closed program whose definitions of the name cannot be on a core value's chain, an Array, String, Hash or closure
-  // receiver of size, length, empty?, first, last, include?, key?, push or call runs the builtin with no lookup.
+  // receiver of size, length, empty?, first, last, include?, key?, push, clear, getbyte, << or call (a small Integer of <<)
+  // runs the builtin with no lookup.
   bool no_core_first = false;
+  // --no-core-natives: no native method of a name CORE_FIRST answers is on the class chain of an Array, String, Hash, closure or
+  // Integer, so the rule also holds for a name a native has elsewhere (File#size). The runtime raises when one is registered.
+  // With --sym-names only (the check compares names).
+  bool no_core_natives = false;
   // TOP_DIRECT off (--no-top-direct): a self call of a top-level def always looks the method up. On, in a closed program
   // where the name has that one definition and is no builtin's, a call from a method or a method's block is direct.
   bool no_top_direct = false;

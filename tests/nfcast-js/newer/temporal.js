@@ -1,0 +1,23 @@
+// Temporal, which Node.js 22 does not have. The time zones are UTC and offsets: a system may have no database.
+const log = (...a) => console.log(a.map(String).join(' | '));
+const err = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+const { PlainDate, PlainTime, PlainDateTime, PlainYearMonth, PlainMonthDay, ZonedDateTime, Instant, Duration, Now } = Temporal;
+const d = PlainDate.from('2024-02-29');
+log(d, d.add({ years: 1 }), d.add({ months: 12 }), err(() => d.add({ years: 1 }, { overflow: 'reject' })), d.subtract({ weeks: 1, days: 2 }), d.with({ month: 4, day: 31 }));
+log(d.dayOfWeek, d.dayOfYear, d.weekOfYear, d.yearOfWeek, d.daysInMonth, d.daysInYear, d.inLeapYear, d.monthCode, d.calendarId);
+log(PlainDate.from('2020-01-31').until('2024-03-01', { largestUnit: 'year' }), PlainDate.from('2020-01-31').since('2024-03-01', { largestUnit: 'months' }), d.until('2024-12-25'), d.until('2026-08-01', { smallestUnit: 'year', roundingMode: 'halfExpand' }));
+log(PlainTime.from('23:59:59.999999999').add({ nanoseconds: 1 }), PlainTime.from('T1030').until('09:15'), PlainTime.from({ hour: 12, minute: 34 }).round('hour'), PlainTime.from('10:20:30.5').toString({ smallestUnit: 'minute' }));
+const dt = PlainDateTime.from('2024-12-31T23:30:45.123456789');
+log(dt, dt.round({ smallestUnit: 'minute', roundingIncrement: 30 }), dt.toString({ fractionalSecondDigits: 2 }), dt.until('2026-01-01T00:00', { largestUnit: 'year', smallestUnit: 'hour' }), dt.toPlainDate(), dt.toPlainTime());
+const z = ZonedDateTime.from('2024-06-01T12:00[+09:00]');
+log(z, z.toInstant(), z.withTimeZone('UTC'), z.offset, z.hoursInDay, z.startOfDay(), z.add({ months: 1, hours: 30 }), z.until('2025-06-01T12:00[+09:00]', { largestUnit: 'month' }), z.getTimeZoneTransition('next'));
+log(err(() => ZonedDateTime.from('2024-06-01T12:00+08:00[+09:00]')), ZonedDateTime.from('2024-06-01T12:00+08:00[+09:00]', { offset: 'use' }), ZonedDateTime.from('2024-06-01T03:00Z[+09:00]'));
+const i = Instant.from('1969-12-31T23:59:59.5Z');
+log(i, i.epochMilliseconds, i.epochNanoseconds, i.round('second'), i.toString({ timeZone: '-05:30', fractionalSecondDigits: 3 }), i.until(Instant.fromEpochMilliseconds(1e12), { largestUnit: 'hour' }), new Date(5).toTemporalInstant());
+const p = Duration.from({ hours: 36, minutes: 90, seconds: 1.0 });
+log(p, p.round({ largestUnit: 'day' }), p.total('minutes'), p.negated(), Duration.from('P1Y2M').total({ unit: 'day', relativeTo: '2020-01-01' }), Duration.from('PT1.5H'), Duration.compare('P1M', 'P30D', { relativeTo: '2024-02-01' }), err(() => new Duration(1, -1)));
+log(Duration.from({ months: 14, days: 45 }).round({ largestUnit: 'year', relativeTo: '2024-01-31' }), Duration.from('P1Y2M3W4DT5H6M7.008009010S'), new Duration().toString());
+log(PlainYearMonth.from('2024-02').daysInMonth, PlainYearMonth.from('2024-11').add({ months: 3 }), PlainYearMonth.from({ year: 2024, monthCode: 'M05' }).toPlainDate({ day: 31 }), PlainMonthDay.from('--02-29').toPlainDate({ year: 2023 }), PlainMonthDay.from({ month: 2, day: 30 }), d.toPlainMonthDay());
+log(PlainDate.compare('2024-01-01', '2024-01-02'), d.equals('20240229'), JSON.stringify({ d, z }), err(() => d < d), err(() => new PlainDate(2023, 2, 29)), err(() => PlainDate.from('2024-02-30')), err(() => PlainTime.from('1214')), PlainTime.from('T1214'), err(() => PlainDate.from('-000000-01-01')), PlainDate.from('+275760-09-13'), err(() => PlainDate.from('+275760-09-14')));
+log(err(() => d.withCalendar('julian')), err(() => PlainDate.from('2024-01-01[!u-ca=iso8601][u-ca=iso8601]')), PlainDate.from('2024-01-01[u-ca=iso8601][x=y]').toString({ calendarName: 'always' }), err(() => PlainDate.from('2024-01-01[!x=y]')), err(() => z.withTimeZone('No/Where')));
+log(Now.instant() instanceof Instant, Now.plainDateISO('UTC') instanceof PlainDate, Math.abs(Now.instant().epochMilliseconds - Date.now()) < 1000, Object.prototype.toString.call(d), Object.prototype.toString.call(Temporal), Object.keys(globalThis).includes('Temporal'), PlainDate.length, PlainDate.name, err(() => PlainDate.prototype.year));

@@ -108,13 +108,14 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
               kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
               kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28,
-              kCxRemoveConst = 29, kCxConstants = 30;
+              kCxRemoveConst = 29, kCxConstants = 30, kCxResult = 31;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
 // The CRuby core builtin of a name and count (kCx*), or -1 (core_extra_method)
 int core_extra_method(const std::string &name, unsigned n) {
   if (n == 0 && name == "cause") return kCxCause;
+  if (n == 0 && name == "result") return kCxResult;  // StopIteration#result
   if (n == 1 && name == "set_backtrace") return kCxSetBacktrace;
   if (n == 0 && name == "backtrace_locations") return kCxBacktraceLocations;
   if (n == 0 && name == "full_message") return kCxFullMessage;
@@ -972,7 +973,8 @@ struct Ctx {
 };
 
 // Objects that do not escape: the hooks of a call site (esc_send_hook, after the lookup) and of a new (esc_new_fast).
-void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n);
+void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n, int known = -1);
+void esc_core_hook(Ctx &c, const std::string &name, unsigned a, unsigned n);
 bool esc_has_site(const Ctx &c);
 bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k);
 // Objects kept on the stack: the hook of a call site (stk_send_hook, after the lookup) and the slot of a new (stk_new_rec).
@@ -1048,6 +1050,8 @@ bool g_no_flt_inline = false;
 bool g_isa_inline = true;   // ISA_INLINE (emit_isa_core)
 bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
 bool g_core_first = true;   // CORE_FIRST (core_first_send)
+bool g_no_core_natives = false;               // LowerOptions::no_core_natives
+std::set<std::string> g_core_first_natives;  // the names CORE_FIRST answered that a native has too
 bool g_top_direct = true;   // TOP_DIRECT (top_direct_target)
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
 bool g_enter_inline = true;
@@ -1719,6 +1723,11 @@ bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
 constexpr int kGcStr = 1, kGcAry = 2;
 constexpr int kTagStr = 4, kTagAry = 5;
 bool ary_index_inline() { return word_layout() ? g_value_bytes == g_pointer_bytes : g_pointer_bytes == 8; }
+// Whether a site indexes a plain Array inline. The runtime's GETIDX and SETIDX take it before any program or native method of
+// the name, so a definition changes nothing; the size builds leave the code out of a program that has one.
+bool ary_index_plain(const Shared &sh, const std::string &name) {
+  return ary_index_inline() && (!g_shared_dispatch || (sh.defined.count(name) == 0 && sh.native_names.count(name) == 0));
+}
 // the IR type of an index and of an Array's length
 std::string ary_ity() { return word_layout() ? wty() : i64ty(); }
 
@@ -5725,6 +5734,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_no_core_natives = options.no_core_natives;
+  g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
@@ -5851,6 +5862,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_no_core_natives = options.no_core_natives;
+  g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
@@ -5950,6 +5963,19 @@ void forbid_dynamic_mixins(Shared &sh) {
   body = text.find('\n', body) + 1;
   while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
   text.insert(body, "  (eval (call void &\"mrbbc_static_mixins\"))\n");
+}
+
+// --no-core-natives: the runtime refuses a native method of these names on a core value's class
+void check_core_natives(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) throw std::runtime_error("--no-core-natives: the module has no mrb_irep_0");
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  std::string calls;
+  for (const std::string &name : g_core_first_natives)
+    calls += "  (eval (call void &\"mrbbc_core_first_name\" @\"" + symbol_data(sh, name) + "\"))\n";
+  text.insert(body, calls);
 }
 
 // A program that calls ObjectSpace.each_object: the runtime's walk needs every object listed (under MMTk only the ones its
@@ -6730,6 +6756,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_isa_inline = !options.no_isa_inline;
   g_core_consts = !options.no_core_consts;
   g_core_first = !options.no_core_first;
+  g_no_core_natives = options.no_core_natives;
+  g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
@@ -7098,6 +7126,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
     static_names_table(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
+  if (!g_core_first_natives.empty()) check_core_natives(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);

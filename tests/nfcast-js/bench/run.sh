@@ -7,13 +7,14 @@
 # Every engine must print the same lines; the time is the best of NFCAST_JS_BENCH_RUNS (default 3) runs of the whole process.
 #   tests/nfcast-js/bench/run.sh [DRIVER]    DRIVER: a built tests/nfcast-js/driver.cpp (default: built here with -O2)
 #   NFCAST_JS_BENCH_ENGINES="qjs=/path/to/qjs ..."   more engines, each run as COMMAND FILE.js
+#   NFCAST_JS_AOT=1                                   also as "aot": the programs and the built-ins lowered by tools/nfcast-js-aot
 #   NFCAST_JS_BENCH_SCALE=N                           multiplies every program's amount of work (default 1)
 cd "$(dirname "$0")/../../.."
 CXX=${CXX:-c++}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 driver=${1:-}
+read -ra extra <<< "${NFCAST_JS_FLAGS:-}"
 if [ -z "$driver" ]; then
-  read -ra extra <<< "${NFCAST_JS_FLAGS:-}"
   pids=()
   for f in lib/ast/js/*.cpp tests/nfcast-js/driver.cpp; do
     "$CXX" -std=c++17 -O2 -I lib/ast/js "${extra[@]}" -c "$f" -o "$tmp/$(basename "$f" .cpp).o" & pids+=($!)
@@ -23,6 +24,16 @@ if [ -z "$driver" ]; then
   driver=$tmp/driver
 fi
 engines=("nfcast-js=$driver")
+if [ "${NFCAST_JS_AOT:-0}" = 1 ]; then
+  [ -n "${1:-}" ] && { echo "NFCAST_JS_AOT=1 builds its own driver: give none"; exit 2; }
+  build=("$CXX" -std=c++17 -O2 -I lib/ast/js "${extra[@]}"); engine=(); for o in "$tmp"/*.o; do [ "$o" = "$tmp/driver.o" ] || engine+=("$o"); done
+  "${build[@]}" tools/nfcast-js-aot/nfcast_js_aot_gen.cpp "${engine[@]}" -o "$tmp/gen" &&
+    "$tmp/gen" --prelude --name prelude > "$tmp/aot0.cpp" && "$tmp/gen" --name programs tests/nfcast-js/bench/*.js > "$tmp/aot1.cpp" &&
+    printf '#include "nfcast_js_aot.hpp"\nextern const nfcast::js::AotTable prelude, programs;\nvoid register_aot_tables() { nfcast::js::aot_register(prelude); nfcast::js::aot_register(programs); }\n' > "$tmp/aot2.cpp" || { echo "FAIL nfcast-js bench (lowering)"; exit 1; }
+  for i in 0 1 2; do ("${build[@]}" -c "$tmp/aot$i.cpp" -o "$tmp/aot$i.o" || touch "$tmp/failed") & done; wait
+  [ ! -e "$tmp/failed" ] && "${build[@]}" -DNFCAST_JS_AOT tests/nfcast-js/driver.cpp "${engine[@]}" "$tmp"/aot?.o -o "$tmp/driver-aot" || { echo "FAIL nfcast-js bench (lowered code)"; exit 1; }
+  engines+=("aot=$tmp/driver-aot")
+fi
 command -v "${NODE:-node}" > /dev/null && engines+=("node=${NODE:-node}")
 read -ra more <<< "${NFCAST_JS_BENCH_ENGINES:-}"; engines+=("${more[@]}")
 exec python3 - "$tmp" "${NFCAST_JS_BENCH_RUNS:-3}" "${NFCAST_JS_BENCH_SCALE:-1}" "${engines[@]}" <<'PY'

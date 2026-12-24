@@ -695,7 +695,7 @@ class Plan
         i += 1
       elsif a.start_with?("-iquote") && a.length > 7 then @cflags << "-I#{a[7..]}"; @files << "-I#{a[7..]}"
       elsif a.start_with?("-idirafter") && a.length > 10 then @sysdirs << a[10..]
-      elsif a.end_with?(".c") then @cfiles << a
+      elsif a.end_with?(".c") && !a.start_with?("-") then @cfiles << a # not -IDIR.c
       elsif (a.start_with?("-I", "-D", "-U")) && a.length > 2
         @cflags << a
         @files << a

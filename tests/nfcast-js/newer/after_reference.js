@@ -29,3 +29,41 @@ var conversions = 0, onceKey = { toString: function () { conversions++; return '
 holder[onceKey] += 1; holder[onceKey]++; show(holder.p, conversions);
 var dup = /(?:(?<y>\d{4})-(?<m>\d\d)|(?<m>\d\d)\/(?<y>\d{4}))/; show(JSON.stringify(dup.exec('12/2026').groups), JSON.stringify(dup.exec('2026-12').groups), /(?:(?<x>a)|(?<x>b))\k<x>/.test('bb'), '2026-12'.replace(dup, '$<m>.$<y>'));
 try { new RegExp('(?<x>a)(?<x>b)'); show('ok'); } catch (x) { show(x.constructor.name); }
+
+// A later script's let hides a global that functions have read and written already (the last one added, and one before it).
+globalThis.hidden1 = 1; globalThis.hidden2 = 1;
+function readHidden() { return [hidden1, hidden2].join(); }
+function writeHidden(v) { hidden1 = v; hidden2 = v; }
+readHidden(); writeHidden(1); readHidden();
+$262.evalScript("let hidden1 = 2, hidden2 = 2;");
+console.log(readHidden()); writeHidden(3); console.log(readHidden(), globalThis.hidden1, globalThis.hidden2);
+
+// An argument's conversion may shorten the array it is about to be used on.
+(function () {
+  function cut(a, v) { return { valueOf() { a.length = 1; return v; } }; }
+  let a = [1, 2, 3, 4, 5, 6, 7, 8];
+  a.fill(9, 0, cut(a, 8));
+  print(a.join());
+  a = [1, 2, 3, 4, 5, 6, 7, 8];
+  print(a.splice(cut(a, 2), 4).length, a.length);
+  a = [1, 2, 3, 4];
+  print(a.lastIndexOf(4, cut(a, 3)), a.at(cut(a, 3)));
+})();
+// What super.x is looked up on is found before the key and the value are evaluated.
+(function () {
+  const p = { get x() { return 'old'; }, set y(v) { print('set', v); } }, o = { __proto__: p, f() {
+    super['y'] = (Object.setPrototypeOf(o, null), 1);
+    Object.setPrototypeOf(o, p);
+    print(super[{ toString() { Object.setPrototypeOf(o, { x: 'new' }); return 'x'; } }], super.x);
+  }, g() { super.n = 1; super.n++; super['n'] += 2; return [super.n, this.n, super.m ??= 5, this.m]; } };
+  o.f();
+  print(String(o.g()));
+})();
+// Atomics.waitAsync: woken by a notify, in order.
+(function () {
+  const a = new Int32Array(new SharedArrayBuffer(8));
+  print(Atomics.waitAsync(a, 0, 1).value, Atomics.waitAsync(a, 0, 0, 0).value);
+  const w = [0, 0, 1].map((i) => Atomics.waitAsync(a, i, 0).value.then((v) => print('woken', i, v)));
+  print(Atomics.notify(a, 0, 1), Atomics.notify(a, 0), Atomics.notify(a, 0), Atomics.notify(a, 1));
+})();
+try { new Function('new a?.b()'); } catch (e) { print(e.name); }
