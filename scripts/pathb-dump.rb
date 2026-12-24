@@ -84,7 +84,7 @@ while i < args.size
   when "-std=gnu89", "-std=gnu99", "-std=gnu11", "-std=gnu17", "-std=gnu18", "-std=gnu23"
     std = "--c#{arg.delete_prefix("-std=gnu")}"
     gnu_std = true
-  when "-std=c89", "-std=c99", "-std=c11", "-std=c17", "-std=c18", "-std=c23" 
+  when "-std=c89", "-std=c99", "-std=c11", "-std=c17", "-std=c18", "-std=c23"
     std = "--#{arg.delete_prefix("-std=")}"
     gnu_std = false
   when /\A-std=/ then die("pathb-dump: unknown standard #{arg.delete_prefix("-std=")}")
