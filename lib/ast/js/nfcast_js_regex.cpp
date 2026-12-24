@@ -751,7 +751,7 @@ struct RCompiler {
       return true;
     }
     if (!char_escape(out, true)) {
-      if (u && c == 'B') return fail("Invalid escape"), false;
+      if (u && (c == 'B' || c == 'k')) return fail("Invalid escape"), false;
       out = read_cp();
     }
     return err.empty();
@@ -1733,8 +1733,13 @@ FN(regexp_flag) {
     for (std::size_t i = 0; i < s.size(); i++) {
       char16_t c = s[i];
       if (c == '\\' && i + 1 < s.size()) {
+        char16_t e = s[++i];
         out.push_back(c);
-        out.push_back(s[++i]);
+        if (e == '\n') out.push_back('n');
+        else if (e == '\r') out.push_back('r');
+        else if (e == 0x2028) out += u"u2028";
+        else if (e == 0x2029) out += u"u2029";
+        else out.push_back(e);
         continue;
       }
       if (c == '[') in_class = true;

@@ -1,6 +1,7 @@
 // nfcast-js: the evaluator (docs/notes/nfcast-js.md). One loop runs the top frame; a JavaScript call pushes a frame and the
 // loop goes on in it, so JavaScript never recurses on the C stack. Only JavaScript called from C (a native calling back, a
 // getter or toString reached from inside a helper) nests a run().
+#include <chrono>
 #include <algorithm>
 
 #include "nfcast_js_aot.hpp"
@@ -613,7 +614,20 @@ bool StateImpl::agen_drain(GenObj* g) {
   return true;
 }
 
+bool StateImpl::settle_waiter(std::size_t i, const char* how) {
+  Value resolve = waiters[i].resolve, v = sv(intern_ascii(how)), ignored;
+  waiters.erase(waiters.begin() + static_cast<std::ptrdiff_t>(i));
+  return call(resolve, Value(), &v, 1, ignored);
+}
+
 void StateImpl::run_jobs() {
+  if (!waiters.empty()) {
+    double now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    for (std::size_t i = 0; i < waiters.size();) {
+      if (waiters[i].deadline > now) i++;
+      else settle_waiter(i, "timed-out");  // a promise's resolving function given a string: it cannot fail
+    }
+  }
   while (job_head < jobs.size()) {
     Value fn = jobs[job_head++], ignored;
     if (!call(fn, Value(), nullptr, 0, ignored)) {
@@ -1615,36 +1629,36 @@ reload:
         break;
       }
 
-      CASE(OP_GET_SUPER_ELEM) {
+      CASE(OP_SUPER_BASE) {  // undefined where there is no home object
         Object* home = f->fn->home;
         if (f->thisv.is_uninit()) {
           tdz(*this, code, 0);
           goto do_throw;
         }
+        *sp++ = !home ? Value() : home->proto ? ov(home->proto) : Value::null();
+        break;
+      }
+      CASE(OP_GET_SUPER_ELEM) {  // [base, key]
         Key k;
-        Object* from = home ? home->proto : nullptr;  // found before the key becomes a property key
-        if (home && !from) {
+        Object* from = sp[-2].t == T_OBJ ? as_obj(sp[-2]) : nullptr;
+        if (sp[-2].is_null()) {
           throw_type("Cannot read properties of null");
           goto do_throw;
         }
         CHECK(to_key(sp[-1], k));
         Value out;
         if (from) CHECK(get_from(from, k, f->thisv, out) >= 0);
+        sp--;
         sp[-1] = out;
         break;
       }
       HOT(OP_SET_SUPER)
       CASE(OP_SET_SUPER_ELEM) {
-        // [value] or [key, value]: a setter found from the home object's prototype runs on `this`; else `this` gets the value
-        Object* home = f->fn->home;
-        if (f->thisv.is_uninit()) {
-          tdz(*this, code, 0);
-          goto do_throw;
-        }
+        // [base, value] or [base, key, value]: a setter found from the base runs on `this`; else `this` gets the value
         Key k;
-        Value v = sp[-1];
-        Object* from = home ? home->proto : nullptr;
-        if (home && !from) {
+        Value v = sp[-1], base = sp[in.op == OP_SET_SUPER ? -2 : -3];
+        Object* from = base.t == T_OBJ ? as_obj(base) : nullptr;
+        if (base.is_null()) {
           throw_type("Cannot set properties of null");
           goto do_throw;
         }
@@ -1698,10 +1712,8 @@ reload:
             }
           }
         }
-        if (in.op == OP_SET_SUPER_ELEM) {
-          sp[-2] = v;
-          sp--;
-        }
+        sp -= in.op == OP_SET_SUPER ? 1 : 2;
+        sp[-1] = v;
         break;
       }
       CASE(OP_PUSH_NEW_TARGET) *sp++ = f->new_target; break;
@@ -2069,15 +2081,19 @@ reload:
         CHECK(do_call(n, R_NORMAL, is_new, is_new ? callee : Value()));
         goto reload;
       }
+      CASE(OP_SUPER_PARENT) {  // what super(...) calls, taken before the arguments; b: in an arrow function or eval of the constructor, which is on top
+        Object* ctor = in.b ? as_obj(*--sp) : f->fn;
+        *sp++ = ctor->proto ? ov(ctor->proto) : Value::null();
+        break;
+      }
       HOT(OP_SUPER_CALL)
       CASE(OP_SUPER_CALL_SPREAD) {
         int n = in.a;
-        Object* ctor = in.b ? as_obj(*--sp) : f->fn;  // b: in an arrow function or eval of the constructor, which is on top
         if (in.op == OP_SUPER_CALL_SPREAD) {
           n = spread_args(*this);
           CHECK(n >= 0);
         }
-        Value parent = ctor->proto ? ov(ctor->proto) : Value();
+        Value parent = sp[-n - 1];
         if (!is_constructor(*this, parent)) {
           throw_type("Super constructor %s of anonymous class is not a constructor", inspect(parent, 1).c_str());
           goto do_throw;
@@ -2086,9 +2102,8 @@ reload:
           stack_overflow(*this);
           goto do_throw;
         }
-        for (int i = 1; i <= n; i++) sp[2 - i] = sp[-i];
-        sp += 2;
-        sp[-n - 2] = parent;
+        for (int i = 1; i <= n; i++) sp[1 - i] = sp[-i];
+        sp++;
         sp[-n - 1] = Value();
         CHECK(do_call(n, R_SUPER, true, f->new_target));
         goto reload;
@@ -2518,7 +2533,8 @@ reload:
         }
         if (srcv.t == T_OBJ) {
           std::vector<Value> keys;
-          CHECK(own_keys(as_obj(srcv), keys, true, true, true));
+          bool proxy = as_obj(srcv)->is_proxy;  // asked about each property when its turn comes
+          CHECK(own_keys(as_obj(srcv), keys, !proxy, true, true));
           for (Value kv : keys) {
             Key k;
             CHECK(to_key(kv, k));
@@ -2526,6 +2542,12 @@ reload:
             for (Key& e : excluded) skip |= e.is_index == k.is_index && (k.is_index ? e.index == k.index : e.atom == k.atom);
             if (skip) continue;
             Value v;
+            if (proxy) {
+              std::uint8_t fl = 0;
+              int have = get_own(as_obj(srcv), k, v, &fl);
+              CHECK(have >= 0);
+              if (!have || !(fl & P_ENUM)) continue;
+            }
             CHECK(get_prop(srcv, k, v) >= 0);
             CHECK(define_own(target, k, v, P_ALL));
           }

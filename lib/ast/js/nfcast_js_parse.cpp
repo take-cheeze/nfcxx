@@ -27,6 +27,7 @@ struct Token {
   bool big = false;      // TK_NUM: a BigInt literal, its digits (with any 0x / 0o / 0b prefix) in text
   bool legacy = false;   // a legacy octal number (017, 08) or a string with an octal escape: not in strict code
   std::uint8_t punct = 0;  // TK_PUNCT: its place in kPuncts, plus one
+  int match = 0;  // an opening bracket: how many tokens on its closing one is (0: there is none)
   // What the token refers to is the source's or the lexer's (Lexer::Pool), so that tokens copy cheaply.
   std::string_view text;  // TK_ID: the name (UTF-8); TK_PUNCT: the punctuator; TK_REGEX: the flags
   char head() const { return text.empty() ? '\0' : text[0]; }  // the parser looks on at the end's token after an error
@@ -143,10 +144,11 @@ struct Lexer {
     bool object;     // {: an object literal
     std::uint8_t k;  // {: 1 a generator's body, 2 an async function's
     int questions;   // the state around it, for when it is closed
+    std::size_t at;  // its token
     bool pending_body, body_operand;
   };
   void push_open(char c, bool operand, bool object, std::uint8_t k) {
-    open.push_back({c, operand, object, k, questions, pending_body && c != '{', body_operand});
+    open.push_back({c, operand, object, k, questions, toks.size(), pending_body && c != '{', body_operand});
     questions = 0;
     pending_body = false;
   }
@@ -169,11 +171,21 @@ struct Lexer {
     }
     return p->t == TK_ID && !p->escaped && (same(p->text, "else") || same(p->text, "do") || same(p->text, "default") || same(p->text, "export"));
   }
-  static bool operator_word(std::string_view w) {
-    static const std::string_view kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "extends", "break", "continue"};
-    for (std::string_view k : kw)
-      if (w == k) return true;
-    return false;
+  static bool operator_word(std::string_view s) {
+    if (s.empty()) return false;
+    switch (s[0]) {
+      case 'b': return same(s, "break");
+      case 'c': return same(s, "case") || same(s, "continue");
+      case 'd': return same(s, "delete") || same(s, "do");
+      case 'e': return same(s, "else") || same(s, "extends");
+      case 'i': return same(s, "instanceof") || same(s, "in");
+      case 'n': return same(s, "new");
+      case 'o': return same(s, "of");
+      case 'r': return same(s, "return");
+      case 't': return same(s, "typeof") || same(s, "throw");
+      case 'v': return same(s, "void");
+      default: return false;
+    }
   }
   void track(const Token& t) {
     const Token* p = toks.empty() ? nullptr : &toks.back();
@@ -229,6 +241,7 @@ struct Lexer {
     } else if (same(t.text, "}") || same(t.text, ")") || same(t.text, "]")) {
       operand_before = true;
       if (!open.empty()) {
+        toks[open.back().at].match = static_cast<int>(toks.size() - open.back().at);
         operand_before = open.back().operand;
         after_head = t.head() == ')' && !operand_before;
         gen_open -= open.back().k & 1;
@@ -755,10 +768,15 @@ struct Parser {
   };
 
   static bool strict_reserved(std::string_view s) {
-    static const std::string_view kw[] = {"implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"};
-    for (std::string_view k : kw)
-      if (s == k) return true;
-    return false;
+    if (s.empty()) return false;
+    switch (s[0]) {
+      case 'i': return same(s, "implements") || same(s, "interface");
+      case 'l': return same(s, "let");
+      case 'p': return same(s, "package") || same(s, "private") || same(s, "protected") || same(s, "public");
+      case 's': return same(s, "static");
+      case 'y': return same(s, "yield");
+      default: return false;
+    }
   }
 
   // The names a binding target (an identifier or a pattern) binds.
@@ -801,14 +819,22 @@ struct Parser {
   }
 
   static bool reserved(std::string_view s) {
-    static const std::string_view kw[] = {"break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
-                                     "else", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof",
-                                     "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void",
-                                     "while", "with", "null", "true", "false", "enum"};
-    if (s.size() < 2 || s.size() > 10 || s[0] < 'b' || s[0] > 'w') return false;
-    for (std::string_view k : kw)
-      if (s == k) return true;
-    return false;
+    if (s.empty()) return false;
+    switch (s[0]) {
+      case 'b': return same(s, "break");
+      case 'c': return same(s, "case") || same(s, "catch") || same(s, "class") || same(s, "const") || same(s, "continue");
+      case 'd': return same(s, "debugger") || same(s, "default") || same(s, "delete") || same(s, "do");
+      case 'e': return same(s, "else") || same(s, "export") || same(s, "extends") || same(s, "enum");
+      case 'f': return same(s, "finally") || same(s, "for") || same(s, "function") || same(s, "false");
+      case 'i': return same(s, "if") || same(s, "import") || same(s, "in") || same(s, "instanceof");
+      case 'n': return same(s, "new") || same(s, "null");
+      case 'r': return same(s, "return");
+      case 's': return same(s, "super") || same(s, "switch");
+      case 't': return same(s, "this") || same(s, "throw") || same(s, "try") || same(s, "typeof") || same(s, "true");
+      case 'v': return same(s, "var") || same(s, "void");
+      case 'w': return same(s, "while") || same(s, "with");
+      default: return false;
+    }
   }
 
   void semicolon() {
@@ -981,7 +1007,7 @@ struct Parser {
     if (more_after) {
       if (eat("*")) {
         if (!eat_kw("as")) unexpected();
-        add(binding_name(), u"*");
+        add(binding_name(), kNamespace);
       } else if (eat("{")) {
         while (more("}")) {
           std::u16string name;
@@ -1033,7 +1059,7 @@ struct Parser {
       if (!eat_kw("from")) unexpected();
       int r = from_clause();
       semicolon();
-      add_export(named ? as : u"", u"", u"*", r, at);
+      add_export(named ? as : u"", u"", kNamespace, r, at);
       return mk(N_EMPTY, at);
     }
     if (eat("{")) {
@@ -1392,6 +1418,7 @@ struct Parser {
       if (peek_is(":") && !reserved(w)) {
         bool na = no_arguments;
         no_arguments = false;
+        if (w[0] == '#') unexpected();
         check_name(w, false);  // yield and await are not labels where they are operators
         no_arguments = na;
         Node* n = mk(N_LABELED, line);
@@ -1486,6 +1513,7 @@ struct Parser {
     no_in = save;
     if (init && (is_kw("of") || is_kw("in"))) {
       Node* n = mk(is_kw("of") ? N_FOROF : N_FORIN, line);
+      if (await && is_kw("in")) fail("A for await loop takes 'of'");
       n->flags = await && is_kw("of");
       next();
       if (init->t == N_VAR && (init->k.size() != 1 || (init->k[0]->b && (n->t == N_FOROF || strict || init->op != 'v' || init->k[0]->a->t != N_IDENT)))) fail("Invalid left-hand side in for-loop");
@@ -1860,17 +1888,9 @@ struct Parser {
 
   // The token after the parenthesis matching the `(` at P is `=>`.
   bool arrow_ahead() {
-    int depth = 0;
-    for (std::size_t q = p; q < toks.size(); q++) {
-      const Token& t = toks[q];
-      if (t.t == TK_EOF) return false;
-      if (t.t != TK_PUNCT) continue;
-      if (same(t.text, "(") || same(t.text, "[") || same(t.text, "{")) depth++;
-      else if (same(t.text, ")") || same(t.text, "]") || same(t.text, "}")) {
-        if (--depth == 0) return q + 1 < toks.size() && toks[q + 1].t == TK_PUNCT && toks[q + 1].text == "=>" && !toks[q + 1].nl;
-      }
-    }
-    return false;
+    if (!tok().match) return false;
+    const Token& after = toks[p + static_cast<std::size_t>(tok().match) + 1];
+    return after.t == TK_PUNCT && after.text == "=>" && !after.nl;
   }
 
   Node* arrow(Node* fn) {
@@ -2287,6 +2307,7 @@ struct Parser {
     if (is_kw("import") && !(peek_is(".") && same(peek(2).text, "meta"))) fail("Cannot use new with import");
     Node* callee = is_kw("new") ? new_() : primary();
     n->a = suffixes(callee, false);
+    if (is("?.")) fail("Invalid optional chain from new expression");
     if (is("(")) arguments(n);
     return n;
   }

@@ -536,8 +536,9 @@ FN(dataview_ctor) {
   if (b->detached) return S.error("TypeError", "Cannot construct a DataView on a detached ArrayBuffer");
   if (offset > static_cast<double>(b->bytes.size())) return S.error("RangeError", "Start offset is outside the bounds of the buffer");
   if (!a[2].is_undefined()) {
+    double had = static_cast<double>(b->bytes.size());  // before the conversion, which may detach it
     TRY(to_index(I, a[2], length, "DataView length"));
-    if (offset + length > static_cast<double>(b->bytes.size())) return S.error("RangeError", "Invalid DataView length");
+    if (offset + length > had) return S.error("RangeError", "Invalid DataView length");
   }
   Object* proto = proto_for(I, a, I.dataview_proto);
   TRY(proto);

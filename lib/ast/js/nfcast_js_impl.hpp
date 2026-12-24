@@ -172,6 +172,9 @@ struct Prop {
   Value v;  // the value, or (P_ACCESSOR) an Accessor
 };
 
+// A private member's: no integrity level reaches it.
+inline bool is_private(const Prop& p) { return p.key->gk == G_SYM && static_cast<Symbol*>(p.key)->priv; }
+
 struct Object : GcObj {
   Class cls = C_OBJECT;
   bool extensible = true;
@@ -245,12 +248,12 @@ enum Op : std::uint8_t {
   X(GET_LOCAL) X(GET_CELL) X(SET_LOCAL) X(SET_CELL) X(INIT_LOCAL) X(INIT_CELL) X(INIT_SLOT) X(NEW_CELL) X(FRESH_CELL) X(NOP) \
   X(GET_UPVAL) X(SET_UPVAL) X(GET_GLOBAL) X(SET_GLOBAL) X(DEF_GLOBAL) X(DECL_GLOBAL) X(TYPEOF_GLOBAL)                       \
   X(GET_PROP) X(SET_PROP) X(GET_ELEM) X(SET_ELEM) X(GET_METHOD) X(GET_METHOD_ELEM) X(DELETE_PROP) X(DELETE_ELEM)            \
-  X(GET_SUPER) X(GET_SUPER_METHOD) X(GET_SUPER_ELEM) X(SET_SUPER) X(SET_SUPER_ELEM) X(PUSH_NEW_TARGET) \
+  X(GET_SUPER) X(GET_SUPER_METHOD) X(GET_SUPER_ELEM) X(SUPER_BASE) X(SET_SUPER) X(SET_SUPER_ELEM) X(PUSH_NEW_TARGET) \
   X(ADD) X(SUB) X(MUL) X(DIV) X(MOD) X(POW) X(BAND) X(BOR) X(BXOR) X(SHL) X(SHR) X(USHR)                                    \
   X(EQ) X(NE) X(SEQ) X(SNE) X(LT) X(LE) X(GT) X(GE) X(IN) X(INSTANCEOF)                                                      \
   X(NOT) X(NEG) X(PLUS) X(BNOT) X(TYPEOF) X(INC) X(DEC) X(TONUM) X(TOSTR) X(CONCAT)                                                    \
   X(JMP) X(JMP_F) X(JMP_T) X(JMP_F_KEEP) X(JMP_T_KEEP) X(JMP_NN_KEEP) X(OPT_JMP)                                             \
-  X(CALL) X(NEW) X(CALL_SPREAD) X(NEW_SPREAD) X(SUPER_CALL) X(SUPER_CALL_SPREAD) X(RETURN) X(RETURN_UNDEF) X(THROW)          \
+  X(CALL) X(NEW) X(CALL_SPREAD) X(NEW_SPREAD) X(SUPER_PARENT) X(SUPER_CALL) X(SUPER_CALL_SPREAD) X(RETURN) X(RETURN_UNDEF) X(THROW)          \
   X(NEW_OBJECT) X(NEW_ARRAY) X(ARRAY_PUSH) X(ARRAY_HOLE) X(ARRAY_SPREAD) X(TO_ARRAY) X(SLICE_FROM)                           \
   X(INIT_PROP) X(INIT_ELEM) X(DEFINE_MEMBER) X(OBJ_SPREAD) X(SET_PROTO) X(OBJ_REST) X(CHECK_OBJ)                             \
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
@@ -657,6 +660,12 @@ struct StateImpl : Intrinsics {
   std::vector<Symbol*> sym_other;  // the well-known ones without a name here, in init_lib_more's order
   std::vector<Value> jobs;  // the promise job queue
   std::size_t job_head = 0;
+  // Atomics.waitAsync's: settled by a notify, or once DEADLINE has passed (run_jobs looks).
+  struct Waiter {
+    Value buffer, resolve;
+    double at, deadline;
+  };
+  std::vector<Waiter> waiters;
   Str *a_length, *a_prototype, *a_constructor, *a_name, *a_message, *a_stack, *a_toString, *a_valueOf, *a_next, *a_done,
       *a_value, *a_get, *a_set, *a_enumerable, *a_configurable, *a_writable, *a_empty, *a_undefined, *a_null, *a_true,
       *a_false, *a_object, *a_function, *a_number, *a_string, *a_boolean, *a_symbol, *a_callee, *a_toJSON, *a_proto,
@@ -891,6 +900,7 @@ struct StateImpl : Intrinsics {
   bool agen_drain(GenObj* g);
   bool await_then(Value v, GenObj* co, NativeFn continuation);
   void run_jobs();
+  bool settle_waiter(std::size_t i, const char* how);
   RegexObj* new_regex(Object* proto);
   // A regular expression literal's value (false with the SyntaxError pending).
   bool regex_literal(Str* pattern, Str* flags, RegexProg*& known, Value& out);
@@ -916,6 +926,7 @@ void init_lib_more(StateImpl& I);
 // Defines K on O from a property descriptor object. A change the object refuses throws a TypeError, or with REJECTED
 // given sets it and returns true.
 bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected);
+bool own_descriptor(StateImpl& I, Object* o, const Key& k, Value& out);
 // nfcast_js_date.cpp: Date.
 void init_lib_date(StateImpl& I);
 void init_lib_proxy(StateImpl& I);

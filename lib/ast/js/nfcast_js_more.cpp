@@ -231,10 +231,10 @@ FN(reflect_getOwnPropertyDescriptor) {
   StateImpl& I = *S.I;
   Object* o = nullptr;
   TRY(target(I, a, o, "getOwnPropertyDescriptor"));
-  Value f, r;
-  TRY(I.get(ov(I.global), I.intern_ascii("Object"), f));
-  TRY(I.get(f, I.intern_ascii("getOwnPropertyDescriptor"), f));
-  TRY(I.call(f, Value(), a.argv, a.argc, r));
+  Key k;
+  Value r;
+  TRY(I.to_key(a[1], k));
+  TRY(own_descriptor(I, o, k, r));
   return NRes::ret(r);
 }
 

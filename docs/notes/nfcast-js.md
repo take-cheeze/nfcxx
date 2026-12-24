@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 45,252 of 54,110 files (83.6%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 45,663 of 54,110 files (84.4%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -295,8 +295,8 @@ the evaluator's: the article's JZ gave `Math.ceil(5 / 2)` as 2 at `-O3`, and onl
 - **Built-ins**: Object, Function (call, apply, bind, the `Function` constructor), Array, String, Number, Boolean, Symbol
   (the registry and the well-known symbols `iterator`, `asyncIterator`, `hasInstance`, `toPrimitive`, `toStringTag`,
   `species`, `dispose`, `asyncDispose`), Math, JSON, Map, Set (with the set-algebra methods), Promise, RegExp, Date,
-  ArrayBuffer (resizable too), SharedArrayBuffer and Atomics (one thread: `wait` never blocks and `waitAsync` is not
-  there), the typed arrays (BigInt64Array and BigUint64Array too; `Uint8Array` to and from base64 and hex), DataView, Reflect, BigInt (a result past about two million bits is a RangeError),
+  ArrayBuffer (resizable too), SharedArrayBuffer and Atomics (one thread: `wait` never blocks, `waitAsync`'s
+  time limit is looked at when the host runs promise jobs), the typed arrays (BigInt64Array and BigUint64Array too; `Uint8Array` to and from base64 and hex), DataView, Reflect, BigInt (a result past about two million bits is a RangeError),
   DisposableStack / AsyncDisposableStack / SuppressedError, Proxy (every trap, with its invariants),
   Iterator and the iterator helpers, WeakMap / WeakSet / WeakRef / FinalizationRegistry (see below), the iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
   `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`.
@@ -306,7 +306,7 @@ the evaluator's: the article's JZ gave `Math.ceil(5 / 2)` as 2 at `-O3`, and onl
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
 - In modules: there is no `import source` declaration; `import.source(x)` rejects (a JavaScript module has no source object).
-- Temporal, Intl, `Atomics.waitAsync`.
+- Temporal, Intl.
 - Without naraku's tables (below): Unicode property escapes (`\p{...}`), the properties of strings of the `v` flag and
   `String.prototype.normalize`. `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` are never there.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
@@ -362,7 +362,7 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
    tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (agents, `Atomics.waitAsync`, corners of the language); the 14% of the suite that is Temporal and Intl is out of
+For test262 what remains is a long tail (agents, corners of the language); the 14% of the suite that is Temporal and Intl is out of
 scope (QuickJS does not pass it either).
 
 ## Tests

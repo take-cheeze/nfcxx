@@ -394,6 +394,7 @@ void StateImpl::collect() {
   if (has_exc) mark_value(exc);
   for (Value& v : pins) mark_value(v);
   for (Value& v : jobs) mark_value(v);
+  for (Waiter& w : waiters) mark_value(w.buffer), mark_value(w.resolve);
   mark_modules();
   while (!mark_stack.empty()) {
     GcObj* o = mark_stack.back();
