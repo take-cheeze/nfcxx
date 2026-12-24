@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 
 #include "nfcast_js_ast.hpp"
@@ -23,8 +24,10 @@ struct Token {
   bool escaped = false;  // TK_ID written with a \u escape (never a keyword), TK_STR with any escape
   bool big = false;      // TK_NUM: a BigInt literal, its digits (with any 0x / 0o / 0b prefix) in text
   bool legacy = false;   // a legacy octal number (017, 08) or a string with an octal escape: not in strict code
-  std::string text;  // TK_ID: the name (UTF-8); TK_PUNCT: the punctuator; TK_REGEX: the flags
-  std::u16string str;  // TK_STR: the value; TK_REGEX: the pattern
+  std::uint8_t punct = 0;  // TK_PUNCT: its place in kPuncts, plus one
+  // What the token refers to is the source's or the lexer's (Lexer::Pool), so that tokens copy cheaply.
+  std::string_view text;  // TK_ID: the name (UTF-8); TK_PUNCT: the punctuator; TK_REGEX: the flags
+  const std::u16string* str = nullptr;  // TK_STR: the value; TK_REGEX: the pattern
   double num = 0;
   struct Template {
     std::vector<std::u16string> strs;                // the text parts
@@ -32,8 +35,34 @@ struct Token {
     std::vector<std::vector<Token>> exprs;  // the substitutions
     std::vector<bool> bad;  // by string: it has an escape only a tagged template may have  // each substitution's source and line
   };
-  std::shared_ptr<Template> tpl;  // TK_TEMPLATE
+  Template* tpl = nullptr;  // TK_TEMPLATE
 };
+
+// Longer ones first among those that start alike.
+static constexpr std::string_view kPuncts[] = {">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "?\?=", "=>", "==", "!=",
+                                               "<=",   ">=",  "&&",  "||",  "??",  "?.",  "++",  "--",  "+=",  "-=",  "*=",   "/=", "%=", "&=",
+                                               "|=",   "^=",  "<<",  ">>",  "**",  "{",   "}",   "(",   ")",   "[",   "]",    ";",  ",",  "<",
+                                               ">",    "+",   "-",   "*",   "/",   "%",   "&",   "|",   "^",   "!",   "~",    "?",  ":",  "=",
+                                               "."};
+static constexpr int kPunctCount = sizeof kPuncts / sizeof *kPuncts;
+static constexpr int punct_id(std::string_view s) {
+  for (int k = 0; k < kPunctCount; k++)
+    if (kPuncts[k] == s) return k + 1;
+  return 0;
+}
+// By first character: the places in kPuncts to look at, ended by -1.
+struct PunctIndex {
+  std::int8_t at[128][8] = {};
+  constexpr PunctIndex() {
+    for (int c = 0; c < 128; c++) {
+      int n = 0;
+      for (int k = 0; k < kPunctCount; k++)
+        if (kPuncts[k][0] == c) at[c][n++] = static_cast<std::int8_t>(k);
+      at[c][n] = -1;
+    }
+  }
+};
+static constexpr PunctIndex kPunctIndex;
 
 static void push_cp(std::u16string& s, std::uint32_t cp) {
   if (cp >= 0x10000) {
@@ -57,6 +86,12 @@ struct Lexer {
   std::size_t i = 0;
   int line = 1;
   std::vector<Token> toks;
+  struct Pool {
+    std::deque<std::string> names;  // identifiers written with escapes, digits of BigInts
+    std::deque<std::u16string> strs;
+    std::deque<Token::Template> tpls;
+  } pool;
+  std::string_view keep(std::string s) { return pool.names.emplace_back(std::move(s)); }
   std::string err;
   int err_line = 0;
   bool legacy_escape = false;  // the last escape() read a legacy octal escape
@@ -131,7 +166,7 @@ struct Lexer {
     }
     return p->t == TK_ID && !p->escaped && (same(p->text, "else") || same(p->text, "do") || same(p->text, "default") || same(p->text, "export"));
   }
-  static bool operator_word(const std::string& w) {
+  static bool operator_word(std::string_view w) {
     static const std::string_view kw[] = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "extends", "break", "continue"};
     for (std::string_view k : kw)
       if (w == k) return true;
@@ -370,7 +405,7 @@ struct Lexer {
       bool prefix = digits.size() > 1 && digits[0] == '0' && !(digits[1] >= '0' && digits[1] <= '9');
       if (digits.find_first_of(prefix ? "." : ".eE") != std::string::npos || (!prefix && digits.size() > 1 && digits[0] == '0')) return fail("Invalid BigInt literal");
       t.big = true;
-      t.text = digits;
+      t.text = keep(digits);
       i++;
     }
     if (id_start(static_cast<unsigned char>(at(i))) && id_cp(i, true)) return fail("Identifier directly after number");
@@ -388,11 +423,6 @@ struct Lexer {
 
   // SUB: a template's substitution; ends at the } that closes it.
   void run(bool sub = false) {
-    static const std::string_view puncts[] = {">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "?\?=", "=>", "==", "!=",
-                                         "<=",   ">=",  "&&",  "||",  "??",  "?.",  "++",  "--",  "+=",  "-=",  "*=",   "/=", "%=", "&=",
-                                         "|=",   "^=",  "<<",  ">>",  "**",  "{",   "}",   "(",   ")",   "[",   "]",    ";",  ",",  "<",
-                                         ">",    "+",   "-",   "*",   "/",   "%",   "&",   "|",   "^",   "!",   "~",    "?",  ":",  "=",
-                                         "."};
     toks.reserve(src.size() / 4 + 8);
     bool nl = false;
     while (i < src.size()) {
@@ -459,8 +489,14 @@ struct Lexer {
         number(t);
       } else if (id_start(c) || c == '\\' || (c == '#' && (id_start(static_cast<unsigned char>(at(i + 1))) || at(i + 1) == '\\'))) {
         t.t = TK_ID;
-        if (c == '#') t.text.push_back(src[i++]);
-        while (i < src.size() && ((id_part(static_cast<unsigned char>(src[i])) && id_cp(i, t.text.empty() || same(t.text, "#"))) || src[i] == '\\')) {
+        std::size_t start = i;
+        if (c == '#') i++;
+        while (i < src.size() && static_cast<unsigned char>(src[i]) < 0x80 && id_part(static_cast<unsigned char>(src[i]))) i++;
+        if (i < src.size() && (src[i] == '\\' || static_cast<unsigned char>(src[i]) >= 0x80)) {  // the general case, from the start again
+        i = start;
+        std::string name;
+        if (c == '#') name.push_back(src[i++]);
+        while (i < src.size() && ((id_part(static_cast<unsigned char>(src[i])) && id_cp(i, name.empty() || same(name, "#"))) || src[i] == '\\')) {
           if (src[i] == '\\') {
             if (at(i + 1) != 'u') return fail("Invalid Unicode escape sequence");
             i++;
@@ -470,31 +506,38 @@ struct Lexer {
             {
               std::uint32_t ch = one.empty() ? 0 : one[0];
               if (one.size() == 2) ch = 0x10000 + ((ch - 0xd800) << 10) + (one[1] - 0xdc00);
-              bool first = t.text.empty() || same(t.text, "#");
+              bool first = name.empty() || same(name, "#");
               bool ok = ch < 0x80 ? (first ? id_start(static_cast<unsigned char>(ch)) : id_part(static_cast<unsigned char>(ch))) : unicode_id(ch, first);
               if (!ok) return fail("Invalid Unicode escape sequence in an identifier");
             }
-            t.text += utf16_to_utf8(one);
+            name += utf16_to_utf8(one);
             t.escaped = true;
             continue;
           }
           std::size_t b = i++;
           while (i < src.size() && static_cast<unsigned char>(src[i]) < 0x80 && id_part(static_cast<unsigned char>(src[i]))) i++;
-          t.text.append(src, b, i - b);
+          name.append(src, b, i - b);
         }
-        if (t.text.empty() || same(t.text, "#")) return fail("Invalid or unexpected token");
+        if (name.empty() || same(name, "#")) return fail("Invalid or unexpected token");
+        t.text = keep(std::move(name));
+        } else {
+          t.text = src.substr(start, i - start);
+          if (same(t.text, "#")) return fail("Invalid or unexpected token");
+        }
       } else if (c == '"' || c == '\'') {
         t.t = TK_STR;
+        std::u16string& str = pool.strs.emplace_back();
+        t.str = &str;
         i++;
         std::size_t b = i;
         for (;;) {
           if (i >= src.size() || src[i] == '\n' || src[i] == '\r') return fail("Unterminated string");
           if (src[i] == static_cast<char>(c)) break;
           if (src[i] == '\\') {
-            t.str += utf8_to_utf16(src.substr(b, i - b));
+            str += utf8_to_utf16(src.substr(b, i - b));
             i++;
             legacy_escape = false;
-            escape(t.str);
+            escape(str);
             t.legacy |= legacy_escape;
             t.escaped = true;
             b = i;
@@ -502,11 +545,11 @@ struct Lexer {
             i++;
           }
         }
-        t.str += utf8_to_utf16(src.substr(b, i - b));
+        str += utf8_to_utf16(src.substr(b, i - b));
         i++;
       } else if (c == '`') {
         t.t = TK_TEMPLATE;
-        t.tpl = std::make_shared<Token::Template>();
+        t.tpl = &pool.tpls.emplace_back();
         i++;
         std::u16string cur;
         bool bad = false;
@@ -576,17 +619,21 @@ struct Lexer {
           else if (src[i] == '/' && !in_class) break;
           i++;
         }
-        t.str = utf8_to_utf16(src.substr(b, i - b));
+        t.str = &pool.strs.emplace_back(utf8_to_utf16(src.substr(b, i - b)));
         i++;
-        while (i < src.size() && id_part(static_cast<unsigned char>(src[i])) && id_cp(i)) t.text.push_back(src[i++]);
+        b = i;
+        while (i < src.size() && id_part(static_cast<unsigned char>(src[i])) && id_cp(i)) i++;
+        t.text = src.substr(b, i - b);
       } else {
         t.t = TK_PUNCT;
-        for (std::string_view p : puncts) {
-          if (static_cast<unsigned char>(p[0]) != c) continue;
+        static constexpr std::int8_t none[1] = {-1};
+        for (const std::int8_t* k = c < 128 ? kPunctIndex.at[c] : none; *k >= 0; k++) {
+          std::string_view p = kPuncts[*k];
           std::size_t n = p.size();
           if (src.compare(i, n, p) == 0) {
             if (n == 2 && p[0] == '?' && p[1] == '.' && at(i + 2) >= '0' && at(i + 2) <= '9') continue;  // a ? .5 : b
             t.text = p;
+            t.punct = static_cast<std::uint8_t>(*k + 1);
             break;
           }
         }
@@ -596,7 +643,7 @@ struct Lexer {
       if (!err.empty()) return;
       t.end = static_cast<int>(i);
       track(t);
-      toks.push_back(std::move(t));
+      toks.push_back(t);
     }
     if (sub) return fail("Unterminated template literal");
     Token eof;
@@ -667,7 +714,7 @@ struct Parser {
       case TK_STR: return "string";
       case TK_TEMPLATE: return "template string";
       case TK_REGEX: return "regular expression";
-      default: return "token '" + t.text + "'";
+      default: return "token '" + std::string(t.text) + "'";
     }
   }
   void unexpected() { fail("Unexpected " + describe()); }
@@ -679,13 +726,12 @@ struct Parser {
   template <std::size_t N>
   bool more(const char (&close)[N]) { return !failed() && !eof() && !is(close); }
   Node* mk(NodeType t, int line = -1) {
-    ast.nodes.emplace_back(new Node);
-    Node* n = ast.nodes.back().get();
+    Node* n = ast.make();
     n->t = t;
     n->line = line < 0 ? tok().line : line;
     return n;
   }
-  Node* ident(const std::string& name, int line) {
+  Node* ident(std::string_view name, int line) {
     Node* n = mk(N_IDENT, line);
     n->s = utf8_to_utf16(name);
     return n;
@@ -705,7 +751,7 @@ struct Parser {
     ~Depth() { P.depth--; }
   };
 
-  static bool strict_reserved(const std::string& s) {
+  static bool strict_reserved(std::string_view s) {
     static const std::string_view kw[] = {"implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"};
     for (std::string_view k : kw)
       if (s == k) return true;
@@ -735,23 +781,23 @@ struct Parser {
       const Token& n = toks[q + 1 < toks.size() ? q + 1 : q];
       bool ends = n.t == TK_EOF || n.nl || (n.t == TK_PUNCT && (same(n.text, ";") || same(n.text, "}")));
       if (!ends) return false;
-      if (toks[q].str == u"use strict" && !toks[q].escaped) return true;
+      if (*toks[q].str == u"use strict" && !toks[q].escaped) return true;
       if (n.t == TK_PUNCT && same(n.text, ";")) q++;
     }
     return false;
   }
 
   // Checks a name about to be bound or referenced against what the context reserves.
-  void check_name(const std::string& w, bool binding) {
+  void check_name(std::string_view w, bool binding) {
     if (module && same(w, "await")) fail("'await' is reserved in a module");
     if (static_block && same(w, "await")) fail("'await' is reserved in a class static block");
-    if (strict && (strict_reserved(w) || (binding && (same(w, "eval") || same(w, "arguments"))))) fail("Unexpected strict mode reserved word or eval / arguments '" + w + "'");
+    if (strict && (strict_reserved(w) || (binding && (same(w, "eval") || same(w, "arguments"))))) fail("Unexpected strict mode reserved word or eval / arguments '" + std::string(w) + "'");
     else if ((ctx & FF_GENERATOR) && same(w, "yield")) fail("'yield' is reserved inside a generator");
     else if ((ctx & FF_ASYNC) && same(w, "await")) fail("'await' is reserved inside an async function");
     else if (no_arguments && same(w, "arguments") && !binding) fail("'arguments' is not allowed in a class field initializer or static block");
   }
 
-  static bool reserved(const std::string& s) {
+  static bool reserved(std::string_view s) {
     static const std::string_view kw[] = {"break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
                                      "else", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof",
                                      "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void",
@@ -768,12 +814,12 @@ struct Parser {
     unexpected();
   }
 
-  std::string binding_name() {
+  std::string_view binding_name() {
     if (tok().t != TK_ID || reserved(tok().text) || tok().text[0] == '#') {
       unexpected();
       return "_";
     }
-    std::string s = tok().text;
+    std::string_view s = tok().text;
     check_name(s, true);
     next();
     return s;
@@ -861,7 +907,7 @@ struct Parser {
       unexpected();
       return 0;
     }
-    std::u16string specifier = tok().str, type;
+    std::u16string specifier = *tok().str, type;
     next();
     if (is_kw("with") && peek_is("{")) {
       next();
@@ -869,14 +915,14 @@ struct Parser {
       std::vector<std::u16string> keys;
       while (more("}")) {
         if (tok().t != TK_ID && tok().t != TK_STR) unexpected();
-        std::u16string key = tok().t == TK_STR ? tok().str : utf8_to_utf16(tok().text);
+        std::u16string key = tok().t == TK_STR ? *tok().str : utf8_to_utf16(tok().text);
         for (auto& k : keys)
           if (k == key) fail("Duplicate import attribute");
         keys.push_back(key);
         next();
         expect(":");
         if (tok().t != TK_STR) unexpected();
-        if (key == u"type") type = tok().str;
+        if (key == u"type") type = *tok().str;
         next();
         if (!eat(",")) break;
       }
@@ -888,7 +934,7 @@ struct Parser {
   bool module_name(std::u16string& out, bool& was_string) {
     was_string = tok().t == TK_STR;
     if (tok().t == TK_STR) {
-      out = tok().str;
+      out = *tok().str;
       for (std::size_t i = 0; i < out.size(); i++) {  // a lone surrogate is not a name
         bool hi = out[i] >= 0xD800 && out[i] <= 0xDBFF, lo = out[i] >= 0xDC00 && out[i] <= 0xDFFF;
         if (hi && i + 1 < out.size() && out[i + 1] >= 0xDC00 && out[i + 1] <= 0xDFFF) i++;
@@ -913,13 +959,13 @@ struct Parser {
       return none;
     }
     std::vector<ModuleImport> got;
-    auto add = [&](const std::string& local, const std::u16string& name) {
+    auto add = [&](std::string_view local, const std::u16string& name) {
       ModuleImport m;
       m.local = utf8_to_utf16(local);
       m.name = name;
       m.line = at;
       for (auto& o : got)
-        if (o.local == m.local) fail("Identifier '" + local + "' has already been declared");
+        if (o.local == m.local) fail("Identifier '" + std::string(local) + "' has already been declared");
       got.push_back(m);
     };
     bool more_after = true;
@@ -1184,7 +1230,7 @@ struct Parser {
         return mk(N_EMPTY, line);
       }
     } else if (t.t == TK_ID && !t.escaped) {
-      const std::string& w = t.text;
+      std::string_view w = t.text;
       if (using_ahead(p) || (same(w, "await") && (ctx & FF_ASYNC) && !peek().nl && using_ahead(p + 1))) {
         bool await = same(w, "await");
         if (await) next();
@@ -1339,7 +1385,7 @@ struct Parser {
       }
     }
     if (t.t == TK_ID) {
-      const std::string& w = t.text;
+      std::string_view w = t.text;
       if (peek_is(":") && !reserved(w)) {
         bool na = no_arguments;
         no_arguments = false;
@@ -1405,7 +1451,7 @@ struct Parser {
       if (aw && module && !fn_depth && !arrow_depth) ast.has_tla = true;
       if (toks[p + 2 < toks.size() ? p + 2 : p].t == TK_ID && toks[p + 2 < toks.size() ? p + 2 : p].text == "of") {
         next();
-        std::string name = binding_name();
+        std::string_view name = binding_name();
         using_kind = 0;
         use = mk(N_VAR, line);
         use->op = 'c';
@@ -1626,7 +1672,7 @@ struct Parser {
     if (t.t == TK_ID && t.text[0] == '#' && !(prop->flags & PF_PRIVATE)) fail("Unexpected private name: only a class has private members");
     if (t.t == TK_ID || t.t == TK_STR) {
       Node* k = mk(N_STR);
-      k->s = t.t == TK_ID ? utf8_to_utf16(t.text) : t.str;
+      k->s = t.t == TK_ID ? utf8_to_utf16(t.text) : *t.str;
       prop->a = k;
       next();
     } else if (t.t == TK_NUM) {
@@ -1856,7 +1902,8 @@ struct Parser {
     return fn;
   }
 
-  static int assign_op(const std::string& t) {
+  static int assign_op(std::string_view t) {
+    if (t.back() != '=') return -1;
     static const struct {
       const char* s;
       int op;
@@ -2002,16 +2049,27 @@ struct Parser {
       return 0;
     }
     if (t.t != TK_PUNCT) return 0;
-    static const struct {
-      const char* s;
-      int prec, op;
-    } ops[] = {{"??", 1, '?'},     {"||", 2, '|'},    {"&&", 3, '&'},    {"|", 4, O_BOR},   {"^", 5, O_BXOR},  {"&", 6, O_BAND},
+    struct Entry {
+      std::uint8_t prec = 0;
+      int op = 0;
+    };
+    struct Table {
+      Entry e[kPunctCount + 1];
+      constexpr Table() {
+        const struct {
+          std::string_view s;
+          int prec, op;
+        } ops[] = {{"??", 1, '?'},     {"||", 2, '|'},    {"&&", 3, '&'},    {"|", 4, O_BOR},   {"^", 5, O_BXOR},  {"&", 6, O_BAND},
                {"==", 7, O_EQ},    {"!=", 7, O_NE},   {"===", 7, O_SEQ}, {"!==", 7, O_SNE}, {"<", 8, O_LT},    {">", 8, O_GT},
                {"<=", 8, O_LE},    {">=", 8, O_GE},   {"<<", 9, O_SHL},  {">>", 9, O_SHR},  {">>>", 9, O_USHR}, {"+", 10, O_ADD},
                {"-", 10, O_SUB},   {"*", 11, O_MUL},  {"/", 11, O_DIV},  {"%", 11, O_MOD},  {"**", 12, O_POW}};
-    for (auto& o : ops)
-      if (t.text == o.s) return op = o.op, o.prec;
-    return 0;
+        for (auto& o : ops) e[punct_id(o.s)] = {static_cast<std::uint8_t>(o.prec), o.op};
+      }
+    };
+    static constexpr Table table;
+    const Entry& e = table.e[t.punct];
+    op = e.op;
+    return e.prec;
   }
 
   Node* binary(int minprec) {
@@ -2249,7 +2307,7 @@ struct Parser {
       case TK_STR: {
         if (strict && t.legacy) fail("Octal escape sequences are not allowed in strict mode.");
         Node* n = mk(N_STR);
-        n->s = t.str;
+        n->s = *t.str;
         n->flags = 1;  // a string literal (a directive when it is a statement)
         next();
         return n;
@@ -2258,7 +2316,7 @@ struct Parser {
         Node* n = mk(N_TEMPLATE);
         n->strs = t.tpl->strs;
         n->strs.insert(n->strs.end(), t.tpl->raws.begin(), t.tpl->raws.end());
-        std::shared_ptr<Token::Template> tpl = t.tpl;
+        Token::Template* tpl = t.tpl;
         bool tagged = tagged_template, any_bad = false;
         tagged_template = false;
         for (bool b : tpl->bad) any_bad |= b;
@@ -2283,13 +2341,13 @@ struct Parser {
       }
       case TK_REGEX: {
         Node* n = mk(N_REGEX);
-        n->s = t.str;
+        n->s = *t.str;
         n->strs.push_back(utf8_to_utf16(t.text));
         next();
         return n;
       }
       case TK_ID: {
-        const std::string& w = t.text;
+        std::string_view w = t.text;
         if (same(w, "import") && !t.escaped && (peek_is("(") || peek_is("."))) {
           int at = t.line;
           next();
@@ -2426,7 +2484,7 @@ struct Parser {
               accessor_check(pr);
             } else {
               bool id = tok().t == TK_ID;
-              std::string name = tok().t == TK_ID ? tok().text : std::string();
+              std::string_view name = tok().t == TK_ID ? tok().text : std::string_view();
               int kline = tok().line;
               prop_name(pr);
               if (is("(")) {

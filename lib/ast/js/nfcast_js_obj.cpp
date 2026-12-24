@@ -10,8 +10,12 @@ namespace js {
 
 std::u16string utf8_to_utf16(std::string_view s) {
   std::u16string r;
-  r.reserve(s.size());
   std::size_t i = 0, n = s.size();
+  while (i < n && static_cast<unsigned char>(s[i]) < 0x80) i++;
+  r.resize(i);  // the ASCII part widens in one go
+  for (std::size_t k = 0; k < i; k++) r[k] = static_cast<unsigned char>(s[k]);
+  if (i == n) return r;
+  r.reserve(n);
   while (i < n) {
     unsigned char c = s[i];
     std::uint32_t cp;

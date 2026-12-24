@@ -64,7 +64,7 @@ enum Tok : int {
 };
 
 struct Node {
-  NodeType t;
+  NodeType t{};
   int line = 0;
   int op = 0;
   int flags = 0;
@@ -91,7 +91,13 @@ struct ModuleExport {
 };
 
 struct Ast {
-  std::vector<std::unique_ptr<Node>> nodes;
+  static constexpr int kChunk = 128;
+  std::vector<std::unique_ptr<Node[]>> chunks;
+  int used = kChunk;
+  Node* make() {
+    if (used == kChunk) chunks.emplace_back(new Node[kChunk]), used = 0;
+    return &chunks.back()[used++];
+  }
   bool is_module = false, has_tla = false;  // has_tla: the module's body awaits at its top level
   bool has_tagged = false;
   std::vector<std::u16string> requests;
