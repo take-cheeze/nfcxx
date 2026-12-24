@@ -161,6 +161,8 @@ struct Config {
   StrMap accessTokens;   // HOST[/OWNER[/REPO]] and the secret: never to be shown
   Str netrcFile = "/etc/nix/netrc";
   bool useRegistries = true;
+  Str builders = "@/etc/nix/machines";
+  bool buildersUseSubstitutes = false;
   void set(Str key, const Str &val);
   void load();
 };
@@ -194,7 +196,7 @@ Str hostRun(const Strs &argv, const RunOpts &o = {});   // throws when the progr
 // starts ARGV on the host with its stdout on a pipe; wait() gives its status
 struct HostPipe {
   int fd = -1, statusFd = -1;
-  explicit HostPipe(const Strs &argv, int stdinFd = -1);
+  explicit HostPipe(const Strs &argv, int stdinFd = -1, int errFd = 2);
   int wait();
   ~HostPipe();
 };

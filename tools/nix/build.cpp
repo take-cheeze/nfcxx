@@ -126,6 +126,12 @@ struct NarInfo {
 std::unordered_map<Str, std::optional<NarInfo>> narInfos;
 bool onlyCopy = false, copyRefs = true;   // set by copyFromCache()
 
+bool signedWell(const PathInfo &i, const Str &cache) {
+  if (!conf.requireSigs || i.trustedSigs()) return true;
+  if (onlyCopy) throw Error("cannot add path '" + i.path + "' because it lacks a signature by a trusted key");
+  warnMsg("ignoring '" + i.path + "' from '" + cache + "': it lacks a signature by a trusted key");
+  return false;
+}
 std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str &cache) {
   NarInfo n;
   n.cache = cache;
@@ -154,16 +160,19 @@ std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str 
   for (auto &r : n.info.refs)
     if (!isStorePath(r)) return {};
   if (n.info.path != path || n.url.empty() || n.info.hash.algo != "sha256") return {};
-  if (conf.requireSigs && !n.info.trustedSigs()) {
-    if (onlyCopy) throw Error("cannot add path '" + path + "' because it lacks a signature by a trusted key");
-    warnMsg("ignoring '" + path + "' from '" + cache + "': it lacks a signature by a trusted key");
-    return {};
-  }
+  if (!signedWell(n.info, cache)) return {};
   return n;
 }
 
+// takes those that another machine has out of TODO
+void queryRemote(const Str &cache, Strs &todo);
+
 static Strs withLogin(Strs curl) {
   for (auto &x : curlLogin()) curl.push_back(x);
+  return curl;
+}
+static Strs withArgs(const Strs &more, Strs curl) {
+  curl.insert(curl.end(), more.begin(), more.end());
   return curl;
 }
 // asks the caches about PATHS, many in one curl process
@@ -177,21 +186,31 @@ void queryNarInfos(const StrSet &paths) {
   }
   for (auto &cache : conf.substituters) {
     if (todo.empty()) break;
-    if (!startsWith(cache, "http://") && !startsWith(cache, "https://") && !startsWith(cache, "file://")) {
+    WebCache web;
+    try {
+      if (isRemoteUri(cache)) {
+        queryRemote(cache, todo);
+        continue;
+      }
+      StrMap ignored;
+      web = webCache(cache, startsWith(cache, "s3://") ? nullptr : &ignored);
+      if (web.s3) s3Check(web);
+    } catch (Error &e) {
+      if (onlyCopy) throw;
       static StrSet told;
-      if (told.insert(cache).second) warnMsg("substituter '" + cache + "' is not supported (only http, https and file)");
+      if (told.insert(cache).second) warnMsg("substituter '" + cache.substr(0, cache.find('?')) + "' is not used: " + e.what());
       continue;
     }
-    Str base = cache.substr(0, cache.find('?'));
+    const Str &base = web.base;
     TmpDir t;
-    Str cfg;
+    Str cfg = web.config;
     for (auto &p : todo) {
       Str h = p.substr(11, 32);
       cfg += "url = \"" + base + "/" + h + ".narinfo\"\noutput = \"" + hostPath(t.path) + "/" + h + "\"\n";
     }
     RunOpts o;
     o.input = cfg;
-    auto r = hostTry(withLogin({"curl", "--silent", "--location", "--fail", "--parallel", "--parallel-max", "64", "--retry", "3", "--connect-timeout", "20", "--user-agent",
+    auto r = hostTry(withArgs(web.args, {"curl", "--silent", "--fail", "--parallel", "--parallel-max", "64", "--retry", "3", "--connect-timeout", "20", "--user-agent",
                                 "nfcxx-nix", "--write-out", "%{http_code} %{exitcode} %{url}\\n", "--config", "-"}), o);
     Strs left;
     std::unordered_map<Str, Str> code;
@@ -204,14 +223,14 @@ void queryNarInfos(const StrSet &paths) {
       Str h = p.substr(11, 32), f = t.path + "/" + h;
       auto &c = code[h];
       if (endsWith(c, " 0") && exists(f)) {
-        if (auto n = parseNarInfo(readFile(f), p, base)) {
+        if (auto n = parseNarInfo(readFile(f), p, web.s3 ? cache : base)) {
           narInfos[p] = n;
           continue;
         }
       } else if (!startsWith(c, "404") && !startsWith(c, "403") && !startsWith(c, "410") && !(startsWith(base, "file://") && endsWith(c, " 37"))) bad = c;
       left.push_back(p);
     }
-    if (!bad.empty()) warnMsg("cannot ask the binary cache '" + base + "' about some paths (HTTP status and curl exit code: " + bad + ")");
+    if (!bad.empty()) warnMsg("cannot ask the binary cache '" + web.name + "' about some paths (HTTP status and curl exit code: " + bad + ")");
     todo = left;
   }
   for (auto &p : todo) narInfos[p] = {};
@@ -220,6 +239,96 @@ void queryNarInfos(const StrSet &paths) {
 ino_t inodeOf(const Str &p) {
   struct stat st;
   return lstat(p.c_str(), &st) < 0 ? 0 : st.st_ino;
+}
+
+// --- other machines as caches: one connection to each, made again after an error ---
+struct Shared {
+  std::mutex mu;
+  std::unique_ptr<RemoteStore> r;
+};
+void withRemote(const Str &uri, const std::function<void(RemoteStore &)> &f) {
+  static std::mutex mu;
+  static std::map<Str, Shared> all;
+  Shared *s;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    s = &all[uri];
+  }
+  std::lock_guard<std::mutex> g(s->mu);
+  if (!s->r) s->r = connectRemote(uri);
+  try {
+    f(*s->r);
+  } catch (...) {
+    s->r.reset();
+    throw;
+  }
+}
+void queryRemote(const Str &cache, Strs &todo) {
+  std::map<Str, PathInfo> infos;
+  withRemote(cache, [&](RemoteStore &r) { infos = r.infos(StrSet(todo.begin(), todo.end()), false); });
+  std::erase_if(todo, [&](const Str &p) {
+    auto i = infos.find(p);
+    if (i == infos.end() || !signedWell(i->second, cache)) return false;
+    narInfos[p] = NarInfo{i->second, cache, "", "none", i->second.narSize};
+    return true;
+  });
+}
+
+// gives USE the archive of a path from where it was found. Its size and hash are checked at the end
+void readArchive(const NarInfo &n, const std::function<void(const Source &)> &use) {
+  const Str &p = n.info.path;
+  Hasher h("sha256");
+  auto check = [&] {
+    if (h.size != n.info.narSize || !(h.finish() == n.info.hash)) throw Error("hash mismatch importing path '" + p + "' from '" + n.cache + "'");
+  };
+  if (isRemoteUri(n.cache)) {
+    withRemote(n.cache, [&](RemoteStore &r) {
+      r.get(n.info, [&](const Source &s) {
+        use([&](char *b, size_t k) { s(b, k), h.update(b, k); });
+      });
+      check();
+    });
+    return;
+  }
+  StrMap ignored;
+  WebCache web = webCache(n.cache, &ignored);
+  bool whole = n.url.find("://") != Str::npos;
+  if (whole && web.s3) throw Error("the archive of '" + p + "' is said to be at another place than the bucket");
+  Str url = whole ? n.url : web.base + "/" + n.url;
+  int in[2];
+  if (pipe2(in, O_CLOEXEC) < 0) sysErr("creating a pipe");
+  Str cfg = web.config + curlLine("url", url);   // may have secrets, so it is no argument
+  bool sent = cfg.size() < 32768 && write(in[1], cfg.data(), cfg.size()) == (ssize_t)cfg.size();   // fits into the pipe
+  close(in[1]);
+  Strs args{"curl", "--silent", "--show-error", "--fail", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60",
+            "--user-agent", "nfcxx-nix", "--config", "-"};
+  HostPipe c(withArgs(web.args, args), in[0]);
+  close(in[0]);
+  if (!sent) throw Error("the URL of '" + p + "' is too long");
+  FdReader raw(c.fd);
+  std::unique_ptr<Reader> dec;
+  std::unique_ptr<HostPipe> prog;
+  Reader *r = &raw;
+  const Str &z = n.compression;
+  if (z == "xz") dec = std::make_unique<XzReader>(raw), r = dec.get();
+  else if (z == "zstd") dec = std::make_unique<ZstdReader>(raw), r = dec.get();
+  else if (z == "bzip2" || z == "gzip" || z == "br") {
+    prog = std::make_unique<HostPipe>(Strs{z == "br" ? "brotli" : z, "-dc"}, c.fd);
+    dec = std::make_unique<FdReader>(prog->fd), r = dec.get();
+  } else if (z != "none") throw Error("unknown compression '" + z + "'");
+  Error bad("");
+  bool failed = false;
+  try {
+    use(sourceOf(*r, &h));
+    char b[4096];
+    while (size_t k = r->read(b, sizeof b)) h.update(b, k);
+  } catch (Error &e) {
+    bad = e, failed = true;
+  }
+  if (int st = c.wait()) throw Error("unable to download '" + (web.s3 || whole ? url : web.name + "/" + n.url) + "' (curl exit code " +
+      std::to_string(st) + ")");
+  if (failed) throw bad;
+  check();
 }
 
 // puts the path in place; registerCopies() makes it valid. REPAIR: it is, and gets new contents
@@ -231,36 +340,10 @@ void download(const NarInfo &n, bool repair = false) {
     uint64_t size;
     if (narHash(p, &size) == n.info.hash) return canonicalise(p);
   }
-  Str url = n.url.find("://") == Str::npos ? n.cache + "/" + n.url : n.url;
   if (verbosity) logMsg("copying path '" + p + "' from '" + n.cache + "'...");
   for (int attempt = 1;; attempt++) try {
       TmpDir t;
-      HostPipe c(withLogin({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60",
-                            "--user-agent", "nfcxx-nix", "--url", url}));
-      FdReader raw(c.fd);
-      std::unique_ptr<Reader> dec, inner;
-      std::unique_ptr<HostPipe> prog;
-      Reader *r = &raw;
-      const Str &z = n.compression;
-      if (z == "xz") dec = std::make_unique<XzReader>(raw), r = dec.get();
-      else if (z == "zstd") dec = std::make_unique<ZstdReader>(raw), r = dec.get();
-      else if (z == "bzip2" || z == "gzip" || z == "br") {
-        prog = std::make_unique<HostPipe>(Strs{z == "br" ? "brotli" : z, "-dc"}, c.fd);
-        dec = std::make_unique<FdReader>(prog->fd), r = dec.get();
-      } else if (z != "none") throw Error("unknown compression '" + z + "'");
-      Hasher h("sha256");
-      Error bad("");
-      bool failed = false;
-      try {
-        narRestore(sourceOf(*r, &h), t.path + "/x");
-        char b[4096];
-        while (size_t k = r->read(b, sizeof b)) h.update(b, k);
-      } catch (Error &e) {
-        bad = e, failed = true;
-      }
-      if (int st = c.wait()) throw Error("unable to download '" + url + "' (curl exit code " + std::to_string(st) + ")");
-      if (failed) throw bad;
-      if (h.size != n.info.narSize || !(h.finish() == n.info.hash)) throw Error("hash mismatch importing path '" + p + "' from '" + n.cache + "'");
+      readArchive(n, [&](const Source &s) { narRestore(s, t.path + "/x"); });
       checkContents(n.info, t.path + "/x");
       if (repair) replacePath(t.path + "/x", p), store.update(n.info);
       else installPath(t.path + "/x", p);
@@ -351,6 +434,7 @@ struct Sandbox {
   if (pid) {
     int st;
     close(logFd), close(1), close(2);
+    syscall(SYS_close_range, 3u, ~0u, 0u);   // another thread's: a pipe that stays open here does not end for its reader
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
   }
@@ -664,7 +748,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
         if (!conf.systemFeatures.count(f)) throw Error("the system feature '" + f + "' is required to build '" + drvPath + "', but it is not in 'system-features'");
     if (at.flag("__noChroot")) throw Error("derivation '" + drvPath + "' has '__noChroot' set, which nfcxx nix does not support: every build is sandboxed");
   }
-  logMsg((check ? "checking outputs of '" : "building '") + drvPath + "'...");
+  if (!serving) logMsg((check ? "checking outputs of '" : "building '") + drvPath + "'...");
 
   StrSet inputs = d.inputSrcs;
   for (auto &[k, outs] : d.inputDrvs)
@@ -687,7 +771,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
       size_t cr = line.rfind('\r');
       if (cr != Str::npos) line = line.substr(cr + 1);
       if (!startsWith(line, "@nix ")) {
-        if (conf.printLogs) logMsg(d.name + "> " + line);
+        if (conf.printLogs || serving) logMsg(serving ? line : d.name + "> " + line);
         last.push_back(line);
         if (last.size() > 25) last.pop_front();
       }
@@ -813,7 +897,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   if (lf >= 0) close(lf);
   auto tail = [&] {
     Str r;
-    if (!conf.printLogs && !last.empty()) {
+    if (!conf.printLogs && !serving && !last.empty()) {
       r = ";\n       last " + std::to_string(last.size()) + " log lines:";
       for (auto &l : last) r += "\n       > " + l;
       r += "\n       For full logs, run:\n         nfcxx nix log " + drvPath;
@@ -912,6 +996,76 @@ void unzstd(const Str &from, const Str &to) {
   close(in), close(out);
 }
 
+bool serving = false;
+Str buildLogFile(const Str &drv) { return logFile(drv); }
+static BuildNeeds needsOf(const Str &drv) {
+  const Derivation &d = store.readDrv(drv);
+  DrvAttrs at(d);
+  BuildNeeds n{d.system, {}, startsWith(d.builder, "builtin:"), at.flag("preferLocalBuild")};
+  if (auto l = at.list("requiredSystemFeatures")) n.features = *l;
+  return n;
+}
+BuildReply buildFor(const Str &drv, const Derivation &d) {
+  bool all = true;
+  for (auto &[k, o] : d.outputs) all &= store.valid(o.path);
+  if (all) return {2, ""};
+  try {
+    for (auto &p : d.inputSrcs)
+      if (!store.valid(p)) throw Error("the input '" + p + "' of '" + drv + "' is not valid");
+    for (auto &[k, o] : d.outputs) {
+      if (o.path.empty())
+        throw Error("derivation '" + drv + "' has no path for its output '" + k + "': content-addressed derivations are not implemented");
+      if (o.hash.empty()) continue;
+      bool rec = startsWith(o.hashAlgo, "r:");
+      if (!d.fixed() || makeFixedPath(rec, parseHash(o.hash, rec ? o.hashAlgo.substr(2) : o.hashAlgo), d.name) != o.path)
+        throw Error("derivation '" + drv + "' has a wrong path for its output '" + k + "'");
+    }
+    Str sh = sandboxShell();
+    if (conf.sandboxPaths.empty() && !sh.empty()) substitutePaths({sh});
+    {
+      std::lock_guard<std::recursive_mutex> g(store.mu);
+      store.drvs[drv] = d;
+    }
+    buildDrv(drv, false, "");
+  } catch (Error &e) {
+    return {3, e.what()};   // a permanent failure
+  }
+  return {0, ""};
+}
+void substitutePaths(const StrSet &paths) {
+  StrSet have;
+  for (auto &p : paths)
+    if (!store.valid(p)) have.insert(p);
+  queryNarInfos(have);
+  std::erase_if(have, [](const Str &p) { return !narInfos[p]; });
+  if (!have.empty()) try {
+      realise(have);
+    } catch (Error &e) {
+      warnMsg(e.what());
+    }
+}
+std::map<Str, PathInfo> cacheInfos(const Str &url, const StrSet &paths, bool refs) {
+  conf.substituters = {url}, conf.substitute = true, onlyCopy = true;
+  narInfos.clear();
+  std::map<Str, PathInfo> r;
+  StrSet seen = paths;
+  for (StrSet todo = paths; !todo.empty();) {
+    queryNarInfos(todo);
+    StrSet next;
+    for (auto &p : todo) {
+      auto &n = narInfos[p];
+      if (!n && !paths.count(p)) throw Error("path '" + p + "' is not in '" + url.substr(0, url.find('?')) + "'");
+      if (!n) continue;
+      r[p] = n->info;
+      for (auto &x : n->info.refs)
+        if (refs && seen.insert(x).second) next.insert(x);
+    }
+    todo = next;
+  }
+  return r;
+}
+void cacheArchive(const Str &path, const std::function<void(const Source &)> &use) { readArchive(*narInfos.at(path), use); }
+
 void copyFromCache(const Str &url, const StrSet &paths, bool refs) {
   conf.substituters = {url}, conf.substitute = true, onlyCopy = true, copyRefs = refs;
   if (startsWith(url, "file://")) conf.offline = false;
@@ -986,7 +1140,7 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
     for (auto &p : d.inputSrcs) needPath(p);
     if (!startsWith(d.builder, "builtin:") && conf.sandboxPaths.empty()) {
       Str sh = sandboxShell();
-      if (!sh.empty() && !conf.offline) needPath(sh);
+      if (!sh.empty() && !conf.offline && conf.maxJobs) needPath(sh);
     }
   };
   StrSet rebuild;
@@ -1034,7 +1188,8 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
     for (auto &p : absent) {
       if (narInfos[p]) take(p);
       else if (Str dr = onlyCopy ? "" : store.outputDeriver(p); !dr.empty()) planBuild(dr);
-      else if (p != sandboxShell()) throw Error("path '" + p + (onlyCopy ? "' is not in '" + conf.substituters[0] + "'"
+      else if (p != sandboxShell()) throw Error("path '" + p + (onlyCopy ? "' is not in '" +
+          conf.substituters[0].substr(0, conf.substituters[0].find('?')) + "'"
           : "' does not exist in the store, and no binary cache has it"));
     }
   }
@@ -1120,26 +1275,42 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
     if (!waits.count(b)) ready.push_back(b);
   std::mutex mu;
   std::condition_variable cv;
-  size_t running = 0;
+  size_t running = 0, here = 0;   // here: of these, on this machine
   Strs errors;
   auto work = [&] {
     std::unique_lock<std::mutex> l(mu);
     for (;;) {
       cv.wait(l, [&] { return !ready.empty() || !running; });
       if (ready.empty()) return;
-      Str b = ready.front();
-      ready.pop_front();
-      running++;
-      l.unlock();
-      Str err;
-      try {
-        buildDrv(b, rebuild.count(b), rebuild.count(b) ? opt.repair : "");
-      } catch (std::exception &e) {
-        err = e.what();
+      Str b, err;
+      std::optional<BuildPlace> place;
+      for (auto it = ready.begin(); it != ready.end() && !place && err.empty(); it++) try {
+          if (!rebuild.count(*it)) place = placeFor(*it, needsOf(*it), here);
+          else if (here < (size_t)std::max(1, conf.maxJobs)) place = BuildPlace{};   // always here
+          if (place) b = *it;
+        } catch (Error &e) {
+          b = *it, err = e.what();
+        }
+      if (b.empty()) {   // also for the end of another process' builds, which nobody tells
+        cv.wait_for(l, std::chrono::milliseconds(500));
+        continue;
       }
+      ready.erase(std::find(ready.begin(), ready.end(), b));
+      running++;
+      bool local = place && place->machine < 0, again = false;
+      here += local;
+      l.unlock();
+      if (place) try {
+          if (local) buildDrv(b, rebuild.count(b), rebuild.count(b) ? opt.repair : "");
+          else again = !buildRemotely(b, *place);
+        } catch (std::exception &e) {
+          err = e.what();
+        }
+      place.reset();
       l.lock();
-      running--;
-      if (err.empty()) {
+      running--, here -= local;
+      if (again) ready.push_back(b);
+      else if (err.empty()) {
         for (auto &u : users[b])
           if (waits[u].erase(b), waits[u].empty()) ready.push_back(u);
       } else {
@@ -1150,7 +1321,7 @@ static void realiseOnce(const StrSet &want, const BuildOpts &opt) {
     }
   };
   std::vector<std::thread> t;
-  for (size_t i = 1; i < std::min<size_t>(build.size(), (size_t)conf.maxJobs); i++) t.emplace_back(work);
+  for (size_t i = 1; i < std::min(build.size(), (size_t)conf.maxJobs + std::min<size_t>(builderSlots(), 256)); i++) t.emplace_back(work);
   work();
   for (auto &x : t) x.join();
   if (!errors.empty()) throw Error(joinStr("\nerror: ", errors));

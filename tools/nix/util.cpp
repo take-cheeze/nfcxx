@@ -236,7 +236,7 @@ FileLock::FileLock(const Str &path) {
   }
 }
 FileLock::~FileLock() {
-  if (fd >= 0) close(fd);
+  if (fd >= 0) flock(fd, LOCK_UN), close(fd);   // unlocked: a forked process can have the descriptor too
 }
 PathLock::PathLock(const Str &storePath) : path(storePath + ".lock") {
   for (;;) {
@@ -663,6 +663,8 @@ Json Json::parse(std::string_view s) {
 }
 
 // --- configuration ---
+// "auto" and unset both mean a few parallel builds; each may use all cores (NIX_BUILD_CORES)
+static int someJobs() { return (int)std::min(4u, std::max(1u, std::thread::hardware_concurrency())); }
 void Config::set(Str k, const Str &v) {
   auto flag = [&] {
     if (v == "true" || v == "yes" || v == "1") return true;
@@ -704,7 +706,9 @@ void Config::set(Str k, const Str &v) {
       if (size_t e = w.find('='); e != Str::npos && e && e + 1 < w.size()) accessTokens[w.substr(0, e)] = w.substr(e + 1);
       else warnMsg("ignoring an entry of 'access-tokens' that is not HOST=TOKEN");   // it may be a token: not shown
   }
-  else if (k == "max-jobs") maxJobs = num();
+  else if (k == "max-jobs") maxJobs = v == "auto" ? someJobs() : std::max(0, num());
+  else if (k == "builders") builders = v;
+  else if (k == "builders-use-substitutes") buildersUseSubstitutes = flag();
   else if (k == "cores") cores = num();
   else if (k == "max-substitution-jobs") downloads = std::max(1, num());
   else if (k == "require-sigs") requireSigs = flag();
@@ -730,7 +734,7 @@ void Config::load() {
   if (m == "x86_64") extraPlatforms = {"i686-linux"};
   if (access("/dev/kvm", R_OK | W_OK) == 0) systemFeatures.insert("kvm");
   cores = 0;
-  maxJobs = 0;
+  maxJobs = someJobs();
   std::function<void(const Str &, const Str &, int)> parse = [&](const Str &text, const Str &dir, int depth) {
     for (auto line : splitStr(text, '\n')) {
       line = trim(line.substr(0, line.find('#')));
@@ -745,12 +749,10 @@ void Config::load() {
     }
   };
   Str home = getEnv("HOME");
-  // a system file written for a daemon may name builders and stores this program does not have: only what set() knows is used
+  // a system file written for a daemon may name stores and users this program does not have: only what set() knows is used
   for (auto &f : {Str("/etc/nix/nix.conf"), getEnv("XDG_CONFIG_HOME", home + "/.config") + "/nix/nix.conf"})
     if (access(f.c_str(), R_OK) == 0) parse(readFile(f), dirName(f), 0);
   parse(getEnv("NIX_CONFIG"), "", 0);
-  // "auto" and unset both mean a few parallel builds; each may use all cores (NIX_BUILD_CORES)
-  if (maxJobs <= 0) maxJobs = (int)std::min(4u, std::max(1u, std::thread::hardware_concurrency()));
 }
 
 Strs curlLogin() {

@@ -7,7 +7,7 @@ struct StoreOpts {
   bool json = false, dryRun = false, recursive = false, noRecursive = false, all = false, derivation = false, fromStdin = false;
   bool size = false, closureSize = false, sigs = false, human = false;                        // path-info
   bool noContents = false, noTrust = false, ignoreLiveness = false, longList = false, directory = false, precise = false;
-  bool executable = false, unpack = false, noCheckSigs = false;
+  bool executable = false, unpack = false, noCheckSigs = false, substituteThere = false;
   int sigsNeeded = 0;
   std::optional<uint64_t> max;
   Str name, mode, hashType, expectedHash, keyFile, keyName, from, to, outLink;
@@ -29,6 +29,7 @@ extern std::function<std::vector<std::pair<Strs, Value *>>(const Str &installabl
 // search.cpp, copy.cpp
 int cmdSearch(const Strs &pos);
 int cmdCopy(const Strs &pos);
+void serveArgs(Strs &in);   // "nix-store --serve [--write]" as a subcommand of "store"
 int copyPeer();   // the other local store's side of a copy
 
 StrSet selectedPaths(const Strs &pos, bool build);   // with --all, --recursive and --derivation

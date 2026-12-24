@@ -61,7 +61,7 @@ bool storeFlag(const Str &command, Strs &pos, const Str &a, const std::function<
     if (opt("--to")) return S.to = val(), true;
     if (opt("--no-check-sigs")) return S.noCheckSigs = true;
     if (opt("--out-link", "-o")) return S.outLink = val(), true;
-    if (opt("--substitute-on-destination", "-s")) throw Error("'" + a + "' is for ssh stores, which nfcxx nix does not support");
+    if (opt("--substitute-on-destination", "-s")) return S.substituteThere = true;
   } else if (is({"verify"})) {
     if (opt("--no-contents")) return S.noContents = true;
     if (opt("--no-trust")) return S.noTrust = true;
@@ -828,6 +828,7 @@ std::optional<int> storeCommand(const Str &command, const Strs &args, int lockFd
   if (s == "diff-closures") return storeDiff(pos);
   if (s == "path-from-hash-part") return storeHashPart(pos);
   if (s == "__copy-peer") return copyPeer();
+  if (s == "__serve") return serveStore(pos == Strs{"write"});
   static const StrSet known{"copy-log", "copy-sigs", "make-content-addressed", "roots-daemon"};
   if (known.count(s)) throw Error("'nix store " + s + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
   throw Error("supported 'nix store' subcommands: add, add-file, add-path, cat, delete, diff-closures, dump-path, gc, "

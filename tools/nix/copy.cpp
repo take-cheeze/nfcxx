@@ -1,6 +1,6 @@
 // "nix copy": between this store and a binary cache in a directory, or another local store. The other store's side is a second
 // nfcnix, which has that store at its own /nix and does what copyPeer() reads from its standard input: a line of JSON for each
-// request and answer, and archives as they are.
+// request and answer, and archives as they are. Stores of other machines are in remote.cpp, caches on the web in webcache.cpp.
 #include <fcntl.h>
 #include <lzma.h>
 #include <signal.h>
@@ -73,24 +73,29 @@ PathInfo infoOf(const Json &j) {
   if (!isStorePath(i.path)) throw Error("'" + i.path + "' is not a store path");
   return i;
 }
-void mayAdd(const PathInfo &i) {
-  if (conf.requireSigs && !i.trustedSigs()) throw Error("cannot add path '" + i.path + "' because it lacks a signature by a trusted key");
+}  // namespace
+void mayAdd(const PathInfo &i, bool sigs) {
+  if (sigs && conf.requireSigs && !i.trustedSigs()) throw Error("cannot add path '" + i.path + "' because it lacks a signature by a trusted key");
   for (auto &r : i.refs)
     if (r != i.path && !store.valid(r)) throw Error("cannot add path '" + i.path + "' because the reference '" + r + "' is not valid");
 }
-// reads the archive of I to its end, also when the path is there
-void receive(const PathInfo &i, Input &in) {
+void receivePath(const PathInfo &i, const Source &src, bool locked) {
   TmpDir t;
   Hasher h("sha256");
-  narRestore([&](char *p, size_t n) { in.read(p, n), h.update(p, n); }, t.path + "/x");
+  narRestore([&](char *p, size_t n) { src(p, n), h.update(p, n); }, t.path + "/x");
   if (h.size != i.narSize || !(h.finish() == i.hash)) throw Error("hash mismatch importing path '" + i.path + "'");
-  PathLock l(i.path);
+  std::unique_ptr<PathLock> l;
+  if (!locked) l = std::make_unique<PathLock>(i.path);
   if (store.valid(i.path)) return;
   checkContents(i, t.path + "/x");
   installPath(t.path + "/x", i.path);
   store.registerPaths({i});
 }
 
+namespace {
+void receive(const PathInfo &i, Input &in) {
+  receivePath(i, [&](char *p, size_t n) { in.read(p, n); });
+}
 struct Peer {
   int to = -1;
   std::unique_ptr<HostPipe> p;
@@ -173,74 +178,116 @@ Str cacheDir(const Str &base) {
   if (d == "/nix" || startsWith(d, "/nix/")) throw Error("a binary cache may not be inside /nix");
   return d;
 }
-void copyToCache(const UriParts &uri, const StrSet &paths) {
-  Str dir = cacheDir(uri.base), kind = "xz";
+using Give = std::function<void(const Sink &)>;   // writes an archive to the sink
+struct CacheWriter {
+  WebCache web;
+  Str dir, kind = "xz", ext;   // dir: of a file:// cache, else empty
+  TmpDir tmp;
   std::vector<SecretKey> keys;
-  for (auto &[k, v] : uri.params) {
-    if (k == "compression") kind = v;
-    else if (k == "secret-key") keys.push_back(SecretKey::parse(readFile(absPath(v))));
-    else throw Error("parameter '" + k + "' of a binary cache is not supported (only compression and secret-key)");
+  explicit CacheWriter(const Str &uri) {
+    StrMap params;
+    web = webCache(uri, &params);
+    for (auto &[k, v] : params) {
+      if (k == "compression") kind = v;
+      else if (k == "secret-key" || k == "secret-keys") {
+        for (auto &f : splitStr(v, ','))
+          if (!f.empty()) keys.push_back(SecretKey::parse(readFile(absPath(f))));
+      } else throw Error("parameter '" + k + "' of a binary cache is not supported (only compression, secret-key and secret-keys" +
+          (web.s3 ? ", region, profile, endpoint, scheme and addressing-style)" : ")"));
+    }
+    ext = kind == "xz" ? ".xz" : kind == "zstd" ? ".zst" : kind == "none" ? "" : throw Error("compression '" + kind +
+        "' is not supported (only xz, zstd and none)");
+    if (startsWith(uri, "file://")) dir = cacheDir(web.base), mkdirs(dir + "/nar");
+    else if (conf.offline) throw Error("cannot write to '" + web.name + "' with --offline");
+    std::optional<Str> info;
+    if (dir.empty()) info = webGet(web, "nix-cache-info");
+    else if (exists(dir + "/nix-cache-info")) info = readFile(dir + "/nix-cache-info");
+    if (!info) place("nix-cache-info", info.emplace("StoreDir: " + storeDir + "\n"), "text/x-nix-cache-info");
+    for (auto &l : splitStr(*info, '\n'))
+      if (startsWith(l, "StoreDir:") && trim(l.substr(9)) != storeDir) throw Error("the binary cache '" + web.name +
+          "' is for the store directory '" + trim(l.substr(9)) + "'");
   }
-  const Str ext = kind == "xz" ? ".xz" : kind == "zstd" ? ".zst" : kind == "none" ? "" : throw Error("compression '" + kind +
-      "' is not supported (only xz, zstd and none)");
-  mkdirs(dir + "/nar");
-  auto place = [&](const Str &file, const Str &text) {   // whole or not at all
-    Str t = file + ".tmp-" + std::to_string(getpid());
+  void place(const Str &name, const Str &text, const Str &type) {   // whole or not at all
+    Str t = (dir.empty() ? tmp.path + "/" + baseName(name) : dir + "/" + name) + ".tmp-" + std::to_string(getpid());
     writeFile(t, text);
-    if (rename(t.c_str(), file.c_str()) < 0) sysErr("creating '" + file + "'");
-  };
-  if (!exists(dir + "/nix-cache-info")) place(dir + "/nix-cache-info", "StoreDir: " + storeDir + "\n");
-  for (auto &l : splitStr(readFile(dir + "/nix-cache-info"), '\n'))
-    if (startsWith(l, "StoreDir:") && trim(l.substr(9)) != storeDir) throw Error("the binary cache '" + uri.base +
-        "' is for the store directory '" + trim(l.substr(9)) + "'");
-  auto infoFile = [&](const Str &p) { return dir + "/" + p.substr(11, 32) + ".narinfo"; };
-  Strs todo;
-  for (auto &p : inOrder(paths))
-    if (!exists(infoFile(p))) todo.push_back(p);
-  logMsg("copying " + std::to_string(todo.size()) + " paths to '" + uri.base + "'...");
-  std::map<Str, Str> texts;
-  StrSet going(todo.begin(), todo.end());
-  for (auto &p : todo)
-    for (auto i = store.query(p); auto &r : i->refs)
-      if (!going.count(r) && !exists(infoFile(r))) throw Error("cannot add '" + p + "' to the binary cache because the reference '" + r +
-          "' is not valid");
-  std::mutex mu;
-  size_t written = 0;
-  parallelFor(todo.size(), 4, [&](size_t n) {
-    const Str &p = todo[n];
-    if (verbosity) logMsg("copying path '" + p + "' to '" + uri.base + "'...");
-    PathInfo i = *store.query(p);
-    Str tmp = dir + "/nar/.tmp-" + std::to_string(getpid()) + "-" + std::to_string(n), text;
+    if (dir.empty()) webPut(web, name, t, type), unlink(t.c_str());
+    else if (rename(t.c_str(), (dir + "/" + name).c_str()) < 0) sysErr("creating '" + dir + "/" + name + "'");
+  }
+  static Str infoFile(const Str &p) { return p.substr(11, 32) + ".narinfo"; }
+  void placeInfo(const Str &p, const Str &text) { place(infoFile(p), text, "text/x-nix-narinfo"); }
+  StrSet have(const StrSet &paths) {
+    StrSet r, there;
+    if (dir.empty()) {
+      Strs l;
+      for (auto &p : paths) l.push_back(infoFile(p));
+      there = webHas(web, l);
+    }
+    for (auto &p : paths)
+      if (dir.empty() ? there.count(infoFile(p)) : exists(dir + "/" + infoFile(p))) r.insert(p);
+    return r;
+  }
+  // puts the archive in place; returns what belongs into the path's .narinfo. N: another for each of those at the same time
+  Str archive(PathInfo i, const Give &give, size_t n = 0) {
+    const Str &p = i.path;
+    Str part = (dir.empty() ? tmp.path + "/nar-" : dir + "/nar/.tmp-") + std::to_string(getpid()) + "-" + std::to_string(n);
     try {
-      Squeeze z(kind, tmp);
-      Hasher h("sha256");
-      narDump(p, [&](const char *q, size_t k) { h.update(q, k), z.add(q, k); });
-      if (kind != "none") z.add(nullptr, 0, true);
-      if (h.size != i.narSize || !(h.finish() == i.hash)) throw Error("the contents of path '" + p +
-          "' have changed since it was registered; see 'nix store verify' and 'repair'");
-      uint64_t size = z.h.size;
-      Hash f = z.h.finish();
-      Str url = "nar/" + f.base32() + ".nar" + ext;
-      if (rename(tmp.c_str(), (dir + "/" + url).c_str()) < 0) sysErr("creating '" + url + "'");
+      Str url;
+      uint64_t size;
+      Hash f;
+      {
+        Squeeze z(kind, part);
+        Hasher h("sha256");
+        give([&](const char *q, size_t k) { h.update(q, k), z.add(q, k); });
+        if (kind != "none") z.add(nullptr, 0, true);
+        if (h.size != i.narSize || !(h.finish() == i.hash)) throw Error("the contents of path '" + p +
+            "' have changed since it was registered; see 'nix store verify' and 'repair'");
+        size = z.h.size, f = z.h.finish(), url = "nar/" + f.base32() + ".nar" + ext;
+      }
+      if (dir.empty()) webPut(web, url, part, "application/x-nix-nar"), unlink(part.c_str());
+      else if (rename(part.c_str(), (dir + "/" + url).c_str()) < 0) sysErr("creating '" + url + "'");
       for (auto &k : keys)
         if (Str s = k.sign(i.fingerprint()); std::find(i.sigs.begin(), i.sigs.end(), s) == i.sigs.end()) i.sigs.push_back(s);
       std::sort(i.sigs.begin(), i.sigs.end());
       Strs refs;
       for (auto &r : i.refs) refs.push_back(baseName(r));
-      text = "StorePath: " + p + "\nURL: " + url + "\nCompression: " + kind + "\nFileHash: sha256:" + f.base32() + "\nFileSize: " +
+      Str text = "StorePath: " + p + "\nURL: " + url + "\nCompression: " + kind + "\nFileHash: sha256:" + f.base32() + "\nFileSize: " +
           std::to_string(size) + "\nNarHash: sha256:" +
              i.hash.base32() + "\nNarSize: " + std::to_string(i.narSize) + "\nReferences: " + joinStr(" ", refs) + "\n";
       if (!i.deriver.empty()) text += "Deriver: " + baseName(i.deriver) + "\n";
       for (auto &s : i.sigs) text += "Sig: " + s + "\n";
       if (!i.ca.empty()) text += "CA: " + i.ca + "\n";
+      return text;
     } catch (...) {
-      unlink(tmp.c_str());
+      unlink(part.c_str());
       throw;
     }
+  }
+};
+void copyToCache(const Str &uri, const StrSet &paths) {
+  CacheWriter to(uri);
+  StrSet have = to.have(paths), others;
+  Strs todo;
+  for (auto &p : inOrder(paths))
+    if (!have.count(p)) todo.push_back(p);
+  logMsg("copying " + std::to_string(todo.size()) + " paths to '" + to.web.name + "'...");
+  std::map<Str, Str> texts, needs;
+  StrSet going(todo.begin(), todo.end());
+  for (auto &p : todo)
+    for (auto i = store.query(p); auto &r : i->refs)
+      if (!going.count(r) && !have.count(r)) others.insert(r), needs[r] = p;
+  have = to.have(others);
+  for (auto &[r, p] : needs)
+    if (!have.count(r)) throw Error("cannot add '" + p + "' to the binary cache because the reference '" + r + "' is not valid");
+  std::mutex mu;
+  size_t written = 0;
+  parallelFor(todo.size(), 4, [&](size_t n) {
+    const Str &p = todo[n];
+    if (verbosity) logMsg("copying path '" + p + "' to '" + to.web.name + "'...");
+    Str text = to.archive(*store.query(p), [&](const Sink &s) { narDump(p, s); }, n);
     // a path is in the cache when all that it refers to is
     std::lock_guard<std::mutex> g(mu);
     texts[p] = text;
-    for (; written < todo.size() && texts.count(todo[written]); written++) place(infoFile(todo[written]), texts[todo[written]]);
+    for (; written < todo.size() && texts.count(todo[written]); written++) to.placeInfo(todo[written], texts[todo[written]]);
   });
 }
 StrSet allOfCache(const Str &dir) {
@@ -252,17 +299,122 @@ StrSet allOfCache(const Str &dir) {
   return r;
 }
 
-// the directory of a local store, or "" for a binary cache
-Str localStore(const Str &uri, const UriParts &u) {
+// --- the two ends of a copy, for all but this store and a cache ---
+struct Side {
+  Str name;
+  virtual ~Side() = default;
+  virtual std::map<Str, PathInfo> infos(const StrSet &top, bool closure, bool all) = 0;   // of those that are there
+  virtual StrSet have(const StrSet &paths) = 0;
+  virtual void get(const PathInfo &i, const std::function<void(const Source &)> &use) = 0;
+  virtual void put(const PathInfo &i, const Give &give) = 0;
+  // the archive in one go, for put()
+  virtual void give(const PathInfo &i, const Sink &to) {
+    get(i, [&](const Source &s) {
+      char b[65536];
+      for (uint64_t left = i.narSize; left;) {
+        size_t k = (size_t)std::min<uint64_t>(left, sizeof b);
+        s(b, k), to(b, k), left -= k;
+      }
+    });
+  }
+};
+struct ThisStore : Side {
+  ThisStore() { name = storeRoot; }
+  std::map<Str, PathInfo> infos(const StrSet &top, bool closure, bool all) override {
+    std::map<Str, PathInfo> r;
+    for (auto &p : all ? store.allPaths() : closure ? store.closure(top) : top)
+      if (auto i = store.query(p)) r[p] = *i;
+    return r;
+  }
+  StrSet have(const StrSet &paths) override {
+    StrSet r;
+    for (auto &p : paths)
+      if (store.valid(p)) r.insert(p);
+    return r;
+  }
+  void get(const PathInfo &, const std::function<void(const Source &)> &) override { throw Error("a store is not copied to itself"); }
+  void give(const PathInfo &i, const Sink &to) override { narDump(i.path, to); }
+  void put(const PathInfo &, const Give &) override { throw Error("a store is not copied to itself"); }
+};
+struct OtherDir : Side {
+  Peer peer;
+  explicit OtherDir(const Str &dir) : peer(dir) { name = dir; }
+  std::map<Str, PathInfo> infos(const StrSet &top, bool closure, bool all) override { return peer.infos(top, closure, all); }
+  StrSet have(const StrSet &paths) override {
+    StrSet r;
+    for (auto &[p, i] : peer.infos(paths, false, false)) r.insert(p);
+    return r;
+  }
+  void get(const PathInfo &i, const std::function<void(const Source &)> &use) override {
+    Json q = Json::object();
+    q["op"] = "get", q["path"] = i.path;
+    peer.say(q);
+    use([&](char *p, size_t n) { peer.in.read(p, n); });
+  }
+  void put(const PathInfo &i, const Give &give) override {
+    Json q = Json::object();
+    q["op"] = "put", q["info"] = infoJson(i);
+    peer.say(q), peer.answer();
+    bool stopped = false;
+    try {
+      give([&](const char *s, size_t n) {
+        stopped = true;
+        writeAll(peer.to, s, n);
+        stopped = false;
+      });
+    } catch (Error &) {
+      if (stopped) peer.answer();   // says why it reads no more
+      throw;
+    }
+    peer.answer();
+  }
+};
+struct OtherMachine : Side {
+  std::unique_ptr<RemoteStore> r;
+  explicit OtherMachine(const Str &uri) : r(connectRemote(uri)) { name = r->name; }
+  std::map<Str, PathInfo> infos(const StrSet &top, bool closure, bool all) override { return r->infos(all ? r->all() : top, closure && !all); }
+  StrSet have(const StrSet &paths) override { return r->have(paths, S.substituteThere); }
+  void get(const PathInfo &i, const std::function<void(const Source &)> &use) override { r->get(i, use); }
+  void put(const PathInfo &i, const Give &give) override { r->put(i, give); }
+};
+struct Cache : Side {   // as the one end when the other is not this store
+  Str uri;
+  std::unique_ptr<CacheWriter> w;
+  Cache(const Str &u, bool write) : uri(u) {
+    if (write) w = std::make_unique<CacheWriter>(u);
+    name = webCache(u, &rest).name;
+  }
+  StrMap rest;
+  std::map<Str, PathInfo> infos(const StrSet &top, bool closure, bool) override { return cacheInfos(uri, top, closure); }
+  StrSet have(const StrSet &paths) override { return w->have(paths); }
+  void get(const PathInfo &i, const std::function<void(const Source &)> &use) override { cacheArchive(i.path, use); }
+  void put(const PathInfo &i, const Give &give) override { w->placeInfo(i.path, w->archive(i, give)); }
+};
+
+bool isCache(const Str &uri) {
+  for (auto *x : {"file://", "https://", "http://", "s3://"})
+    if (startsWith(uri, x)) return true;
+  return false;
+}
+// the directory of a local store
+Str localStore(const Str &uri) {
+  UriParts u = parseStoreUri(uri);
   if (u.base == "daemon" || u.base == "auto" || startsWith(u.base, "unix://")) throw Error("the store '" + uri +
       "' is not supported: nfcxx nix is no client of the daemon");
-  Str dir;
-  if (u.base == "local" || u.base == "local://" || u.base.find("://") == Str::npos) dir = storeDirArg(uri);
-  else if (startsWith(u.base, "file://") || startsWith(u.base, "https://") || startsWith(u.base, "http://")) return "";
-  else throw Error("the store '" + u.base +
-      "' is not supported: only directories, 'local?root=DIR' and binary caches (file://; with '--from' also http and https)");
+  if (u.base != "local" && u.base != "local://" && u.base.find("://") != Str::npos) throw Error("the store '" + u.base +
+      "' is not supported: only directories, 'local?root=DIR', other machines (ssh://, ssh-ng://) "
+      "and binary caches (file://, https://, http://, s3://)");
+  Str dir = storeDirArg(uri);
   if (dir == "/" || dir == "/nix" || startsWith(dir, "/nix/")) throw Error("the host's own store is not supported in 'nix copy'");
   return dir;
+}
+std::unique_ptr<Side> sideOf(const Str &uri, bool write) {
+  if (uri.empty()) return std::make_unique<ThisStore>();
+  if (isRemoteUri(uri)) return std::make_unique<OtherMachine>(uri);
+  if (isCache(uri)) return std::make_unique<Cache>(uri, write);
+  Str dir = localStore(uri);
+  if (!write && !exists(dir + "/nix/var/nix/db/db.sqlite")) throw Error("there is no Nix store in '" + dir + "'");
+  return std::make_unique<OtherDir>(dir);
 }
 }  // namespace
 
@@ -308,89 +460,70 @@ int copyPeer() {
 }
 
 int cmdCopy(const Strs &pos) {
-  if (S.from.empty() == S.to.empty()) {
-    if (S.from.empty()) throw Error("you must pass '--from' or '--to'");
-    throw Error("'--from' and '--to' together are not supported: the other store is the one that '--store' names");
-  }
+  if (S.from.empty() && S.to.empty()) throw Error("you must pass '--from' or '--to'");
   if (S.noCheckSigs) conf.requireSigs = false;
-  const Str &uri = S.from.empty() ? S.to : S.from;
-  UriParts u = parseStoreUri(uri);
-  Str dir = localStore(uri, u);
+  if (S.substituteThere && !isRemoteUri(S.to)) throw Error("'--substitute-on-destination' is for copies to ssh:// and ssh-ng:// stores");
   signal(SIGPIPE, SIG_IGN);
+  if (S.all && !pos.empty()) throw Error("'--all' does not expect arguments");
+  if (!S.from.empty() && S.all && isCache(S.from) && !startsWith(S.from, "file://"))
+    throw Error("'--all' is not possible with '" + parseStoreUri(S.from).base + "': it does not say what it has");
+  if (isCache(S.from)) {
+    StrMap rest;
+    WebCache c = webCache(S.from, &rest);
+    for (auto &[k, v] : rest) throw Error("parameter '" + k + "' is not supported with '--from'");
+    if (startsWith(S.from, "file://")) cacheDir(c.base);
+  }
+  // a wrong store is an error before anything is built
+  std::unique_ptr<Side> to;
+  if (!S.to.empty() && !(S.from.empty() && isCache(S.to))) to = sideOf(S.to, true);
   StrSet top;
-  auto named = [&](bool build) {
-    if (S.all && !pos.empty()) throw Error("'--all' does not expect arguments");
-    if (!S.all) top = installablePaths(pos, build, S.derivation, !S.fromStdin);
-  };
-  if (!S.to.empty()) {
-    named(true);
-    StrSet paths = S.all ? store.allPaths() : S.noRecursive ? top : store.closure(top);
-    if (dir.empty()) {
-      if (!startsWith(u.base, "file://")) throw Error("cannot copy to '" + u.base + "': only binary caches in a directory (file://) can be written");
-      copyToCache(u, paths);
-    } else {
-      Peer peer(dir);
-      auto have = peer.infos(paths, false, false);
-      std::erase_if(paths, [&](const Str &p) { return have.count(p); });
-      logMsg("copying " + std::to_string(paths.size()) + " paths to '" + dir + "'...");
-      for (auto &p : inOrder(paths)) {
-        if (verbosity) logMsg("copying path '" + p + "' to '" + dir + "'...");
-        auto i = store.query(p);
-        if (!i) throw Error("path '" + p + "' is not valid");
-        Json q = Json::object();
-        q["op"] = "put", q["info"] = infoJson(*i);
-        peer.say(q), peer.answer();
-        try {
-          narDump(p, [&](const char *s, size_t n) { writeAll(peer.to, s, n); });
-        } catch (Error &) {
-          peer.answer();   // says why it stopped reading, if it did
-          throw;
-        }
-        peer.answer();
-      }
-    }
-  } else {
-    named(false);
-    if (dir.empty()) {
-      for (auto &[k, v] : u.params) throw Error("parameter '" + k + "' is not supported with '--from'");
-      if (S.all) {
-        if (!startsWith(u.base, "file://")) throw Error("'--all' is not possible with '" + u.base + "': it does not say what it has");
-        top = allOfCache(cacheDir(u.base));
-      }
-      Str base = u.base;
-      while (base.size() > 8 && base.back() == '/') base.pop_back();
-      copyFromCache(base, top, !S.noRecursive);
-    } else {
-      if (!exists(dir + "/nix/var/nix/db/db.sqlite")) throw Error("there is no Nix store in '" + dir + "'");
-      Peer peer(dir);
-      auto infos = peer.infos(top, !S.noRecursive, S.all);
-      for (auto &p : top)
-        if (!infos.count(p) && !store.valid(p)) throw Error("path '" + p + "' is not valid in '" + dir + "'");
-      Strs order;
-      StrSet seen;
-      std::function<void(const Str &)> visit = [&](const Str &p) {
-        auto i = infos.find(p);
-        if (i == infos.end() || !seen.insert(p).second) return;
-        for (auto &r : i->second.refs) visit(r);
-        if (!store.valid(p)) order.push_back(p);
-      };
-      for (auto &[p, i] : infos) visit(p);
-      logMsg("copying " + std::to_string(order.size()) + " paths from '" + dir + "'...");
-      for (auto &p : order) {
-        if (verbosity) logMsg("copying path '" + p + "' from '" + dir + "'...");
-        mayAdd(infos[p]);
-        Json q = Json::object();
-        q["op"] = "get", q["path"] = p;
-        peer.say(q);
-        receive(infos[p], peer.in);
-      }
-      if (S.all)
-        for (auto &[p, i] : infos) top.insert(p);
-    }
-  }
-  if (!S.outLink.empty()) {
+  if (!S.all) top = installablePaths(pos, S.from.empty(), S.derivation, !S.fromStdin);
+  else if (isCache(S.from)) top = allOfCache(cacheDir(webCache(S.from).base));
+  auto links = [&] {
     size_t n = 0;
-    for (auto &p : top) store.addRoot(S.outLink + (n ? "-" + std::to_string(n) : ""), p), n++;
+    if (!S.outLink.empty())
+      for (auto &p : top) store.addRoot(S.outLink + (n ? "-" + std::to_string(n) : ""), p), n++;
+    return 0;
+  };
+  if (S.from.empty() && isCache(S.to)) {
+    if (S.all) top = store.allPaths();
+    copyToCache(S.to, S.noRecursive || S.all ? top : store.closure(top));
+    return links();
   }
-  return 0;
+  if (S.to.empty() && isCache(S.from)) {
+    copyFromCache(S.from, top, !S.noRecursive);
+    return links();
+  }
+  const bool here = S.to.empty();
+  if (here) to = std::make_unique<ThisStore>();
+  if (isCache(S.from) && !here) conf.requireSigs = false;   // the receiving store decides, and was told to
+  auto from = sideOf(S.from, false);
+  auto infos = from->infos(top, !S.noRecursive, S.all && !isCache(S.from));
+  StrSet missing, want;
+  for (auto &p : top)
+    if (!infos.count(p)) missing.insert(p);
+  if (!missing.empty())
+    for (auto have = to->have(missing); auto &p : missing)
+      if (!have.count(p)) throw Error("path '" + p + "' is not valid in '" + from->name + "'");
+  for (auto &[p, i] : infos) want.insert(p);
+  StrSet have = to->have(want), seen;
+  Strs order;
+  std::function<void(const Str &)> visit = [&](const Str &p) {
+    auto i = infos.find(p);
+    if (i == infos.end() || !seen.insert(p).second) return;
+    for (auto &r : i->second.refs) visit(r);
+    if (!have.count(p)) order.push_back(p);
+  };
+  for (auto &[p, i] : infos) visit(p);
+  const Str where = here ? "from '" + from->name + "'" : S.from.empty() ? "to '" + to->name + "'" : "from '" + from->name + "' to '" + to->name + "'";
+  logMsg("copying " + std::to_string(order.size()) + " paths " + where + "...");
+  for (auto &p : order) {
+    if (verbosity) logMsg("copying path '" + p + "' " + where + "...");
+    const PathInfo &i = infos[p];
+    if (here) mayAdd(i), from->get(i, [&](const Source &s) { receivePath(i, s); });
+    else to->put(i, [&](const Sink &s) { from->give(i, s); });
+  }
+  if (S.all)
+    for (auto &[p, i] : infos) top.insert(p);
+  return links();
 }

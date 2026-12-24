@@ -180,6 +180,12 @@ git add . && git commit -qm 1
 eq "lock files are stock Nix's" "$(cat $t/locks.expected)" "$(mkdir $tmp/locks; cd $tmp/locks; $t/locks.sh $N 2>&1)"
 eq "registries and lock files are stock Nix's" "$(cat $t/registry.expected)" "$(mkdir $tmp/registry; cd $tmp/registry; $t/registry.sh $N 2>&1)"
 eq "access tokens and netrc" "$(cat $t/tokens.expected)" "$(mkdir $tmp/tokens; cd $tmp/tokens; $t/tokens.sh $N 2>&1)"
+# other machines and buckets; what stock Nix does is recorded, and with a nix here it is also the other side
+stock=; [ -z "$(command -v nix)" ] || { [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null && stock=1; }
+sshd=; [ "$(id -u)" != 0 ] || sshd=$(PATH=$PATH:/usr/sbin command -v sshd)
+part() { sed "$([ -n "$stock" ] || echo '/^stock Nix$/,/^end of stock$/d');$([ -n "$sshd" ] || echo '/^sshd$/,$d')" "$1"; }
+eq "S3 buckets, and caches written over HTTP" "$(part $t/s3.expected)" "$(mkdir $tmp/s3; cd $tmp/s3; STOCK=$stock $t/s3.sh $N 2>&1)"
+[ "$(uname -m)" != x86_64 ] || eq "ssh:// stores and remote builders" "$(part $t/ssh.expected)" "$(mkdir $tmp/ssh; cd $tmp/ssh; STOCK=$stock SSHD=$sshd $t/ssh.sh $N 2>&1 </dev/null)"
 cp flake.lock ../lock1; $N flake lock 2>/dev/null; eq "lock: stable" "$(cat ../lock1)" "$(cat flake.lock)"
 q() { $N eval --json ".#info" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(*[d[k] for k in sys.argv[1:]])' "$@"; }
 eq "inputs" "hello f hello sub raw
@@ -423,7 +429,9 @@ has "copy: a false content address" "content address mismatch" "$($N --store $PW
 has "copy --to DIR: no signature" "lacks a signature by a trusted key" "$($N copy --to $s3 $top 2>&1)"
 $N copy --to "local?root=$s3" --no-check-sigs $top 2>err; eq "copy --to DIR" "$($N path-info -r $top) 0" "$($N --store $s3 path-info -r $top 2>&1) $($N --store $s3 store verify --all --no-trust >err 2>&1; echo $?)"
 $N --store $PWD/s4 copy --from $s3 --all --no-check-sigs 2>err; eq "copy --from DIR" "$($N path-info -r $top)" "$($N --store $PWD/s4 path-info --all 2>&1)"
-for x in "--to ssh://h|the store 'ssh://h' is not supported" "--to s3://b|the store 's3://b' is not supported" "--from $s3 --to $u/z|together are not supported" "|you must pass" "--to $u/z?x=1|parameter 'x'"; do
+$N copy --from $s3 --to "$u/two?compression=none" --no-check-sigs $top 2>err; eq "copy --from DIR --to file://" "$(ls cache-none/*.narinfo | xargs -n1 basename) StoreDir: /nix/store" "$(ls two/*.narinfo | xargs -n1 basename) $(cat two/nix-cache-info)"
+for x in "--to ftp://h|the store 'ftp://h' is not supported" "--to s3://b/c|bad bucket name" "--from $s3 --to unix:///x|no client of the daemon" "|you must pass" "--to $u/z?x=1|parameter 'x'" \
+  "--substitute-on-destination --to $s3|is for copies to ssh://"; do
   has "copy ${x%%|*}" "${x#*|}" "$($N copy ${x%%|*} $d 2>&1)"; done
 has "--store URL" "is not supported" "$($N --store https://example.org path-info $d 2>&1)"; [ ! -e https: ] && ok "--store URL makes no folder" || bad "--store URL makes no folder"
 # damage: verify, repair from a cache and by a build, optimise, delete

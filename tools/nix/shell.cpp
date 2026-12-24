@@ -10,7 +10,7 @@
 
 bool nixShellFlag(NixShell &s, const Str &a, const std::function<Str(const Str &)> &val) {
   static const StrSet common{"--help", "-h", "--version", "--store", "--option", "--extra-experimental-features", "--experimental-features", "--offline", "--refresh",
-                             "--print-build-logs", "-L", "--show-trace", "--verbose", "-v", "-vv", "-vvv", "--quiet", "--system", "--max-jobs", "-j", "--cores", "--keep-going",
+                             "--print-build-logs", "-L", "--show-trace", "--verbose", "-v", "-vv", "-vvv", "--quiet", "--system", "--max-jobs", "-j", "--cores", "--builders", "--keep-going",
                              "-k", "--keep-failed", "-K", "--fallback", "--no-substitute", "--substituters", "--extra-substituters", "--trusted-public-keys",
                              "--extra-trusted-public-keys", "--arg", "--argstr", "--keep"};
   if (a == "--packages" || a == "-p") s.packages = true;

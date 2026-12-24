@@ -156,12 +156,64 @@ curl's business: it matches host names, whatever the port.
   that much; files that `store optimise` linked count only at the end, so it can delete more.
 - `store add [--mode nar|flat|text] [--hash-algo A]`, `store prefetch-file [--executable] [--unpack] [--expected-hash H] [--hash-type A]`.
 - `copy --to|--from STORE`: a binary cache in a directory (`file://DIR?compression=xz|zstd|none&secret-key=FILE`, the parameters with `--to`
-  only), one on the web (`--from https://...`), or another store's directory (`DIR`, `local?root=DIR`; a second `nfcnix` works there). The
-  receiving store wants a signature by a key in `trusted-public-keys`, also for what was built here, unless the path is content-addressed;
-  `--no-check-sigs` or `require-sigs = false` turn that off. `store sign -k FILE`, `key generate-secret --key-name N` and
+  only), on the web (`https://`, `http://`; with `--to` by PUT, with the name and password of `netrc-file`) or in S3 (below), another store's directory
+  (`DIR`, `local?root=DIR`; a second `nfcnix` works there), or another machine (`ssh://`, `ssh-ng://`, below). With both `--from` and `--to`
+  the paths go from one to the other and not into this store. The receiving store wants a signature by a key in `trusted-public-keys`, also for
+  what was built here, unless the path is content-addressed; `--no-check-sigs` or `require-sigs = false` turn that off. As in Nix, binary caches
+  and `ssh://` machines take paths without a signature. `store sign -k FILE`, `key generate-secret --key-name N` and
   `key convert-secret-to-public` make signatures; a secret key is only read from a file or standard input.
 - For installables in general: `--stdin`, `--arg-from-file N FILE`, `--arg-from-stdin N`; for JSON `--pretty` and `--no-pretty`;
   `eval --write-to PATH` and `--read-only`; `profile remove|upgrade --regex RE`.
+
+## Other machines
+
+`remote.cpp` (the client), `serve.cpp` (the server), `builders.cpp`. The other side can be a stock Nix or this one.
+
+- `ssh://[USER@]HOST[:PORT]` for `copy --to` and `--from`, in `substituters` and in `builders`: Nix's "serve" protocol (2.7; 2.5 and later
+  are understood) with `nix-store --serve --write` there, by the host's own `ssh`: the user's configuration, keys, agent and `known_hosts`
+  count, and so does `NIX_SSHOPTS`. Parameters: `remote-program` (several words are possible: `sudo nix-store`), `remote-store`, `ssh-key`,
+  `compress`, `base64-ssh-public-host-key` (then that key and no other is accepted). Host keys are checked as ssh is set up to; nothing here
+  turns that off. `copy --substitute-on-destination` has the other machine take what it can from its own substituters.
+- `ssh-ng://`: the same with `nix-daemon --stdio` and the worker protocol (as 1.34; a Nix since 2.4 answers that). It checks signatures
+  unless told not to by a user it trusts, and `--all` works. It needs a stock Nix there: `nfcxx nix` has no daemon.
+- **A machine with only nfcxx** as the other side: a link named `nix-store` to `build/nfcnix` on the PATH that ssh gives there
+  (`remote-program=/path/of/the/link` otherwise), so that `nix-store --serve [--write]` works. Its store is that of the user who logs in
+  (`~/.local/share/nfcxx/nix`), or `remote-store=DIR`. Who may start it with `--write` can add any path and have anything built, as with
+  Nix: signatures are not asked for, only hashes. A client's limits for time, silence and log size of a build are not kept, with a warning.
+- What another machine sends is checked before it is used: that names are store paths, that nothing came that was not asked for, sizes, the
+  hash of each archive, and signatures as for a binary cache (outputs of a builder excepted). Its error messages are shown without control
+  characters.
+
+### Remote builders
+
+`builders` (`/etc/nix/machines` by default, as in Nix) or `--builders`: machines separated by `;` or line ends, `@FILE` for a file, `#`
+comments. The fields: URI (`ssh://` may be left out), systems, ssh key, jobs, speed factor, features, mandatory features, host key in
+base-64; `-` is the default.
+
+- A derivation goes to the machine with its system and `requiredSystemFeatures`, whose mandatory features it asks for, that has a job free
+  and the least load for its speed. When all of these are busy it is built here if that is possible and `max-jobs` allows, else it waits.
+  `preferLocalBuild` and builtin builders stay here, and so do `--rebuild` and `repair`. With `max-jobs = 0` nothing but builtin builders is
+  built here.
+- The inputs' closure is copied there, the derivation built, and its outputs copied back; `builders-use-substitutes` lets the machine get
+  inputs from its own substituters. Outputs need no signature: naming a machine as a builder is trusting it. Their references must be inputs
+  or outputs, and the contents of a fixed output must have its hash.
+- The log is kept here (`nix log`) and shown with `-L`. A machine that cannot be reached is reported once and gets no more builds of this
+  command.
+- Jobs are counted for all processes on the store, by locks in `nix/var/nix/current-load`.
+
+### S3
+
+`s3://BUCKET?region=&profile=&endpoint=&scheme=&addressing-style=` in `copy` and `substituters` (`webcache.cpp`), with `compression` and
+`secret-key` for `--to`. Requests are signed by curl (`--aws-sigv4`, curl 7.75 or later). `endpoint` is a host, with or without a port, or a
+URL (stock Nix wants a URL when there is a port).
+
+- Credentials: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`; else the profile (`profile=`, `AWS_PROFILE`, `default`)
+  in `~/.aws/credentials` and `~/.aws/config`, also with a `credential_process`. A profile that uses SSO or a role is an error that says so;
+  `aws configure export-credentials --format env` gives what works. The metadata services of EC2 and ECS are not asked. Without any
+  credentials requests are not signed, for public buckets.
+- The secret key and the token go to curl on its standard input: they are in no argument, message, log, cache or store path. A redirect is
+  not followed (the bucket is in another region, mostly).
+- Objects are written by one PUT each: no multipart uploads, so none above 5 GB. `storage-class`, log and listing files are not supported.
 
 ## Several processes, and stock Nix on the same store
 
@@ -189,7 +241,10 @@ packages, byte-equal lock files, `flake show --json`, `derivation show`, the out
 `locks.sh` goes through changes of inputs, overrides and updates; `locks.expected` is what stock Nix made of them.
 `git.sh` does the same for the options of Git inputs, with a web server of its own (`lfs-server.rb`), and `registry.sh` for registries, `--inputs-from`,
 other lock files and `flake clone`. `tokens.sh` shows which secret two servers of its own (`token-server.rb`, TLS) get to see, and looks for
-secrets in curl's arguments, the messages, the lock file and the store.
+secrets in curl's arguments, the messages, the lock file and the store. `s3.sh` does the same with a server that checks S3 signatures (`s3-server.rb`), and has
+stock Nix read our bucket and us read its.
+`ssh.sh` has an `ssh` of its own that runs the command on this computer with another store, and a real `sshd` when run as root: copies and
+builds with stock Nix as the client and as the server, the choice of the machine for 26 settings as stock Nix made it, and a server that sends wrong answers.
 `NIX_SRC=<checkout of NixOS/nix>` runs Nix's language tests. GNU hello rebuilt here equals Hydra's copy bit for bit.
 
 ## Limitations
@@ -201,10 +256,10 @@ secrets in curl's arguments, the messages, the lock file and the store.
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): `bundle`, the daemon and its protocol, remote builders, the old commands (`nix-build`,
-  `nix-env`, `nix-store`), `nix-shell` with a URL; content-addressed and impure
-  derivations, dynamic derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`,
-  `ssh://`); `copy` with both `--from` and `--to`, to a cache on the web or with the host's own `/nix`; `store copy-log`, `copy-sigs`,
+- **Not implemented** (each is an error): `bundle`, the daemon (also as the other side of `ssh-ng://`), the old commands (`nix-build`,
+  `nix-env`, `nix-store` but for `--serve`), `nix-shell` with a URL; content-addressed and impure derivations, dynamic derivations,
+  `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; `--store` with another machine or a cache; `copy` with the host's own `/nix`;
+  `store copy-log`, `copy-sigs`,
   `make-content-addressed`; `flake clone` of a specific commit (stock Nix has none either).
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.

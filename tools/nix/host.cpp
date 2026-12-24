@@ -197,11 +197,11 @@ int hostTerminal(const Strs &argv) {
   fflush(stdout);
   return readStatus(startHost(argv, {}, 0, 1, 2));
 }
-HostPipe::HostPipe(const Strs &argv, int stdinFd) {
+HostPipe::HostPipe(const Strs &argv, int stdinFd, int errFd) {
   int p[2];
   if (pipe2(p, O_CLOEXEC) < 0) sysErr("creating a pipe");
   int in = stdinFd >= 0 ? stdinFd : open("/dev/null", O_RDONLY | O_CLOEXEC);
-  statusFd = startHost(argv, {}, in, p[1], 2);
+  statusFd = startHost(argv, {}, in, p[1], errFd);
   if (stdinFd < 0) close(in);
   close(p[1]);
   fd = p[0];

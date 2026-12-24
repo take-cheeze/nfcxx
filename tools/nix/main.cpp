@@ -40,7 +40,7 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   registry list|add|remove|pin|resolve
   nix-shell -p PKG... [--run CMD] [--pure]   a shell with packages of <nixpkgs>; also: nix-shell [FILE] [-A ATTR]
   derivation show, path-info, log, hash file|path|convert, why-depends REF#ATTR REF#ATTR
-  copy --to|--from STORE [REF#ATTR]...   a file:// binary cache (--from: also https://) or another store's directory
+  copy --to|--from STORE [REF#ATTR]...   a binary cache (file://, https://, s3://), another machine (ssh://) or another store's directory
   store gc|delete|verify|repair|optimise|sign|add|prefetch-file|ls|cat|dump-path|diff-closures|path-from-hash-part|info
   key generate-secret|convert-secret-to-public
   enter [-- CMD...]                 a shell or command that sees the private store at /nix/store
@@ -1168,6 +1168,7 @@ void parseArgs(Strs in) {
     else if (a == "--no-warn-dirty") conf.warnDirty = false;
     else if (a == "--no-substitute") conf.substitute = false;
     else if (a == "--substituters" || a == "--extra-substituters" || a == "--trusted-public-keys" || a == "--extra-trusted-public-keys") conf.set(a.substr(2), val(a));
+    else if (a == "--builders") conf.set("builders", val(a));
     else if (a == "--no-update-lock-file") A.lock.update = false;
     else if (a == "--no-write-lock-file") A.lock.write = false, A.noWriteLock = true;
     else if (a == "--reference-lock-file") A.lock.reference = absPath(val(a));
@@ -1308,7 +1309,9 @@ int guarded(int (*f)()) {
 int main(int argc, char **argv) {
   Strs in(argv + 1, argv + argc);
   if (Str(argv[0]).substr(Str(argv[0]).rfind('/') + 1) == "nix-shell") in.insert(in.begin(), "nix-shell");   // a link of that name
+  if (Str(argv[0]).substr(Str(argv[0]).rfind('/') + 1) == "nix-store") in.insert(in.begin(), "nix-store");
   if (in.empty()) return fputs(usage, stderr), 1;
+  serveArgs(in);   // "nix-store --serve"
   signal(SIGPIPE, SIG_IGN);
   storeRoot = getEnv("NFCXX_NIX_STORE");
   if (storeRoot.empty()) {
