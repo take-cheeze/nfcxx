@@ -1,0 +1,1 @@
+Ruby programs compiled with mrbbc on the libuv host can use several processes: `fork`, `Process.fork`, `IO.pipe`, and waiting for forked children. `Marshal.dump` and `Marshal.load` work for plain data (numbers, Strings, Symbols, Arrays, Hashes), in CRuby's format.

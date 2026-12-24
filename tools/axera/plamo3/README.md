@@ -9,7 +9,16 @@ layers and the head.
 | --- | --- | --- |
 | float trajectories for calibration | `traj.py <prompt>` | `traj_<prompt>.npz` |
 | Pulsar2 builds | `KV_SPLIT=1 build.py 0 1 ... 23 head` | `builds/out_layer<L>[_kvs]`, `builds/out_head` |
-| decode on the card | `run_card.py tokyo --kvs` | `card_tokyo.json` |
+| 32-row, three-core layers | `ROWS=32 NPU_MODE=NPU3 KV_SPLIT=1 build.py 0 1 ... 23` | `builds/out_layer<L>_kvs_r32_npu3` |
+| head with draft heads | `HEAD_ROWS=8 NPU_MODE=NPU3 BUILD_MEMORY=18g DRAFT_HEADS=HEADS.npz build.py head` | `builds/out_head_r8_d2_npu3` |
+| token choice on the card | `DRAFT_HEADS=HEADS.npz pick.py head_r8_d2_npu3` | `builds/out_argmax_<head>`, `out_top4_<head>` |
+| decode with draft trees | `run_tree.py tokyo library train battery` | `tree.json` |
+| bulk layers: 64 rows, 2048 slots | `PLAMO_CL=2047 ROWS=64 PV_CHUNK=512 CALIB_PER_PROMPT=20 TAG=u16sc2 NPU_MODE=NPU3 KV_SPLIT=1 build.py 0 ... 23` | `builds/out_layer<L>_kvs_r64_c2047_npu3_u16sc2` |
+| bulk head and its argmax | `HEAD_ROWS=32 NPU_MODE=NPU3 BUILD_MEMORY=12g TAG=u16mm build.py head`, `pick.py head_r32_npu3_u16mm` | `builds/out_head_r32_npu3_u16mm`, `out_argmax_head_r32_npu3_u16mm` |
+| many texts at once | `PLAMO_CL=2047 run_bulk.py --build kvs_r64_c2047_npu3_u16sc2 --repeat 4 --alone 6` | `bulk.json` |
+| a layer with the cache spread out | `PLAMO_CL=2047 slot_check.py layer0_kvs_r64_c2047_npu3_u16sc2` | |
+| decode on the card, one row a pass | `run_card.py tokyo --kvs` | `card_tokyo.json` |
+| one layer's time and error per build | `layer_bench.py layer0_kvs layer0_kvs_r32_npu3` | |
 | split vs unsplit layer | `kvs_check.py --layer L` | |
 | plan timing variants | `plan_profile.py --layers N` | |
 
@@ -24,7 +33,129 @@ each target; before that they piled up at ~440 MB a layer, 6.3 GB after 7 layers
 Pulsar2 intermediates). Run builds as memory-capped `systemd-run --user` units; systemd-oomd acts on the pressure of the
 whole user session, not on a unit's own cap, so keep other large jobs off the machine while they run.
 
-## Measured (Tokyo prompt, 33 prompt tokens, AXCL 3.6.5)
+## Rows are almost free, so use them
+
+A layer pass reads the layer's 109 MB of weights whatever it computes. Layer 0 on the card, Tokyo prompt:
+
+| build | exec ms | per row | error vs float (median / max) |
+| --- | --- | --- | --- |
+| `kvs` (NPU1, 1 row) | 6.65 | 6.65 | 1.70% / 5.1% |
+| `kvs_npu3` (NPU3, 1 row) | 5.3-5.9 | 5.3-5.9 | 1.70% / 5.1% |
+| `kvs_r32_npu3` (NPU3, 32 rows) | 5.6-5.8 | 0.18 | 1.54% / 3.5% |
+
+One row is 0.4% of the 10.13 TOPS measured on this card with convolutions, 32 rows 12%, while `axcl-smi` shows ~75% in
+both cases. So one set of 32-row layers does everything:
+
+- **Prefill** in blocks of 32 positions.
+- **Decode** with draft trees (`run_tree.py`): the token just chosen plus up to 7 guesses of two Medusa draft heads
+  (`tools/npu-zenpu/plamo3/medusa_train.py`; the runs below used `h_ab_qat.npz`), which run inside the LM head's graph. Rejected
+  rows stay in the cache as masked slots, so nothing is copied; a decode ends when fewer than 32 of the 1023 slots are left.
+
+Four held-out prompts (33-52 tokens), one model load, 2026-12-24; both columns use the same layers and head:
+
+| prompt | prefill ms | plain ms/token | draft tree ms/token | tokens per pass | same tokens |
+| --- | --- | --- | --- | --- | --- |
+| tokyo | 300 | 161.3 | 91.6 | 1.70 | yes, and the float model's |
+| library | 295 | 154.9 | 112.3 | 1.39 | yes |
+| train | 301 | 160.1 | 106.5 | 1.46 | yes |
+| battery | 294 | 154.5 | 102.3 | 1.53 | yes |
+
+Over the four: 1.49 tokens per pass, 104 ms/token (9.6 tok/s). "Same tokens" compares with plain decoding on the card; only
+tokyo was compared with the float model. Equality is not guaranteed: layer 0 differs by 0.1-0.3% when context sits in the
+block instead of the cache, so a near tie can go either way.
+
+Bigger trees do not pay with these draft heads. The share of positions where head k's r-th guess is the token k + 1 ahead
+(float model, the four prompts above, 118 positions; `h_ab_qat.npz`): head 1 38% top 1, 57% top 4; head 2 7% / 23%;
+head 3 7% / 13%. Expected tokens per pass of the best tree of each size, chosen and scored on the same positions (so
+optimistic): 1.64 for the tree above (1.49 measured on the card), 1.68 for the best 7 nodes, 1.75 for 15 nodes over three
+heads (a 16-row head), 1.89 for 31. Faster decoding of one text needs better draft heads, not wider trees.
+
+What a pass costs outside the layers (174 -> 156 ms with these changes):
+
+- Layers are queued (`Plan.queue`, `axclrtEngineExecuteAsync`): 5.3 ms a layer back to back against 6.5 ms with a host round
+  trip after each (one layer alone, 100 runs). Execute time per pass 155 -> 146 ms, now 147 ms with 16-bit inputs.
+- `pick.py`'s models choose the tokens on the card. The link is PCIe 2.0 x2: reading 8 rows of logits took 6.8 ms.
+- A pass's inputs go up in one transfer (0.5 ms each otherwise).
+
+Traps:
+
+- A tensor gets the bit width of the op that reads it, and op types missing from `build.py`'s `OPS` read 8-bit inputs. `Identity`
+  (graph outputs), `Silu` (fused) and `MatMul` were missing: logits came in steps of 0.34, so close tokens tied, and K/V were
+  8-bit. With them layer 0's median error is 0.70% instead of 1.54%, for 0.4 ms. The table of layer builds above predates this.
+- Pulsar2 narrows `position_ids` to int32. Writing int64 works for one row (little endian) and gives every second row
+  position 0 with more.
+- Builds: with transparent huge pages on (`madvise`), numpy in the container stalled in compaction and a layer took 9-10 min, up
+  to 77% of it kernel time. `pulsar2_docker.build` turns them off and keeps freed memory in malloc: 2.5-4.5 min a layer with four
+  builds at once. `CONCURRENCY=8` in the container changes nothing.
+- A quarter of the calibration samples (`CALIB_PER_PROMPT=12`) doubled layer 0's error (3.2% median, 16.8% max).
+
+## Many texts at once (`run_bulk.py`)
+
+A pass costs about the same for 1 row as for 32, so `run_bulk.py` translates many texts together: each pass gives every
+text that is decoding one row and fills the other rows with prompt tokens of texts waiting to start. All texts share one
+cache. A pass writes its rows' K/V to consecutive slots, and the mask lets a row see only its own text's slots and rows.
+`common.bulk_decode` places the rows:
+
+- The texts that decode together leave their slots interleaved, so a finished text leaves holes of one slot. A pass may
+  therefore cover slots in use: the row on such a slot computes again what it holds (its token at its position, seeing
+  its text's slots before it), and the cache never needs compacting. Each pass takes the run of slots with the fewest in
+  use.
+- A text is admitted while the expected sizes of the texts held fit the cache (prompt plus as many new tokens). If no slot
+  is free, the text admitted last starts again later.
+- The rows whose next token is wanted take the lowest free rows of the pass, so the head (32 rows) mostly runs once a pass;
+  it runs again for each further group of 32 rows that holds one. At most 32 texts decode at once.
+
+`bulk.txt`: 32 short sentences (16 Japanese -> English, 16 English -> Japanese; prompts 22-30 tokens, translations about
+11), 4 times over, 2026-12-25:
+
+| layers | tokens/s | passes | rows used a pass | ms a pass |
+| --- | --- | --- | --- | --- |
+| one text at a time (64-row layers) | 4.7 | | 3.0 of 64 | 214 |
+| 32 rows, 1024 slots | 58.1 | 148 | 30 of 32 | 164 |
+| 64 rows, 2048 slots | 78.8 | 79 | 56 of 64 | 228 |
+| the same, wanted rows first (one head run a pass) | **81.0** | 79 | 56 of 64 | 221 |
+
+`bulk_long.txt`: 16 paragraphs of 2-3 sentences (prompts 43 tokens on average, translations 33), 4 times over, 64-row
+layers: 4.4 tokens/s one at a time, 61.7 with 16 texts decoding at once, **79.9** with 32. A pass then uses 38 of its 64
+rows: the 2048-slot cache holds about 23 such texts at once. 4 texts run alone gave the same tokens as in the bulk run;
+1 of the 48 later copies (4 at 16 texts at once) differed from its first copy, at a near tie (a comma, できます against
+することができます): the rows of a prompt split across passes differently next to different texts.
+
+Checks: each of the 96 later copies of a text gave the tokens of its first copy (copies run next to different texts), and
+6 texts run alone gave the same tokens as in the bulk run. The 64-row and 32-row runs differ in 2 of 32 texts, both
+correct translations (near ties between two quantized builds). `tests/test_axera_plamo3_tree.py` runs the scheduler on a
+stand-in model: every text must get its tokens alone, whatever the cache size, rows and texts at once.
+
+Layer 0 at other shapes (exec ms; error median of the prefill blocks, unchanged at 0.7%):
+
+| rows x slots | 32 x 1024 | 32 x 2048 | 32 x 4096 | 64 x 2048 | 128 x 2048 |
+| --- | --- | --- | --- | --- | --- |
+| ms | 6.2 | 6.4 | 10.0 | 8.1 | 12.6 |
+
+128 rows gain little while the head can only feed 32 texts at once, and 4096 slots cost too much.
+
+A pass is the weights' bandwidth (109 MB of int8 weights a layer). 4-bit weights would halve it, but `pulsar2 build`
+takes no 4-bit weight type: `weight_data_type` in a layer config accepts `S8`, `U8`, `S16`, `FP16` and `BF16`, and rejects
+`S4`, `U4`, `INT4`, `S2`, `U2`, `S3`, `U3`, `FP8` and `E4M3` (Pulsar2 7.0). Only `pulsar2 llm_build` has `s4`.
+
+Traps:
+
+- Pulsar2 7.0 cannot tile the 16-bit attention-times-V MatMul past 32 rows x 1024 slots (`shape=(1, 0, 2048, 128)` in
+  the error). `PV_CHUNK=512` builds it as one MatMul per 512 slots, added up.
+- Each chunk then gets its own quantization range, and calibration that only fills the front of the cache calibrates the
+  other chunks on zeros: what a text holds there is lost (layer 0: 10.7% error with the cache spread out, 1.4% at the
+  front; the outputs repeat themselves or turn to noise). `CALIB_SLOTS=scatter`, the default with `PV_CHUNK`, puts each
+  sample's cached tokens at random slots (RoPE takes `position_ids`, so the slot does not matter). `slot_check.py`
+  compares the two layouts.
+- With 64-row blocks, a calibration prompt shorter than 64 tokens gave one sample, at position 0 with nothing cached, so
+  attention to cached tokens was calibrated on the long prompt alone: decode error 1.4% instead of 0.7%. Scatter builds
+  start a block anywhere in the prompt.
+- Pulsar2 writes its `out_*` folders as root: a bad build cannot be deleted or moved away, so rebuild under a new `TAG`.
+- The card died twice this session (guest `dmesg`: `device 3: dead!`), once idle, once during a 64-row run. The reload in
+  `../vm/README.md` brings it back (the first try timed out each time, the second came up in seconds). It ran at 62-74 C
+  under load. Cause unknown.
+
+## One row a pass, one core (Tokyo prompt, 33 prompt tokens, AXCL 3.6.5)
 
 | layout | decode ms/token | of which NPU exec | tok/s |
 | --- | --- | --- | --- |

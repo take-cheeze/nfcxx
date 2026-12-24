@@ -144,7 +144,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     output, error, status = run.call(["--mrbbc-value=#{value}", frozen_source])
     check.call("FSTRING mutation lowering failed: #{error}", status.success?)
     errors = build_and_run.call(output, value, "frozen_error#{value}", 1)
-    check.call('FSTRING mutation did not raise FrozenError', errors.include?("can't modify frozen String (FrozenError)"))
+    check.call('FSTRING mutation did not raise FrozenError', errors.include?("can't modify frozen String: "))
   end
   refused = File.join(dir, 'refused.rb')
   File.write(refused, "binding\n")

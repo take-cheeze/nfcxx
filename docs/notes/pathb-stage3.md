@@ -280,6 +280,18 @@ lowering gives (checked on the IL and on the path A C output of `tests/pathb-qbe
   static. An object with constant initialization has no wrapper either, unless it is declared `extern` in a unit that
   does not define it (the wrapper then tests `_ZTH`).
 
+macOS is different: ld64 does not link a weak undefined `_ZTH<name>`, and clang has another scheme, which Path B follows there
+(`NFCXX_IR_TLS_WRAPPERS`, set by `scripts/pathb-dump.rb`; EDG's `all_thread_locals_have_wrappers`):
+
+- The unit that defines a `thread_local` variable defines its wrapper `_ZTW<name>`, whether the initialization is dynamic or not. A unit
+  that only declares the variable calls the wrapper and has none of its own. The wrapper is a strong symbol, or weak for an inline or
+  template variable.
+- The wrapper of a reference returns the address of the object it refers to, as clang's does. (EDG's returns that of the reference.)
+- clang calls `_ZTW` by a convention of its own (LLVM's `cxx_fast_tlscc`): the callee keeps all registers but `x0`, `x9` and `x15` to
+  `x18`. `tls_wrapper_entries` in `scripts/pathb-ssa-build` puts an entry before the wrapper's body that saves them.
+
+`tests/cxx-driver/run.sh` (section 20) links objects of Path B and of clang in every combination.
+
 The IR change (`be/nfcxx_ir.c`, `ir_tls_init_alias`): the `_ZTH` routine is printed as a function of its own,
 `(function "_ZTH.." (ret void) (params) [(static)|(weak)] (eval (call void &"__tls_init")) (return))`; `(static)`
 for a static variable, `(weak)` otherwise (EDG `is_weak`: inline variables and template static members are defined by

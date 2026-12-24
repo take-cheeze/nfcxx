@@ -348,3 +348,22 @@ abort "threaded destructor" unless blocks == before
 MonomirScalarize.thread_enum_moves(blocks, locals + [["var2", "&mut Resource"]])
 abort "lost flags or reference drop" unless blocks["0"] == flags + moves + "\t\tGOTO 2"
 puts "ok   drop flags on enum edges"
+
+# A switch with one place to go is no branch; the block it goes to is joined to it unless another block goes there too.
+one_way = lambda do |body|
+  fn = { body: body }
+  MonomirScalarize.one_way_switches([fn, { body: nil }])
+  fn[:body]
+end
+first = "\t0: {\n\t\tASSIGN RETURN = =var0;\n\t\tSWITCH arg0 { 7, 7 }\n\t}\n"
+other = ->(goes) { "\t6: {\n\t\t#{goes}\n\t}\n" }
+last = "\t7: {\n\t\tDROP var1;\n\t\tRETURN\n\t}\n"
+abort "one-way switch kept" unless one_way.call(first + other.call("DIVERGE") + last) ==
+  "\t0: {\n\t\tASSIGN RETURN = =var0;\n\t\tDROP var1;\n\t\tRETURN\n\t}\n" + other.call("DIVERGE")
+shared = other.call("CALL var2 = f(7 u64, ) goto 7 else 6") + last
+abort "shared block joined" unless one_way.call(first + shared) == first.sub("SWITCH arg0 { 7, 7 }", "GOTO 7") + shared
+loop_ = "\t0: {\n\t\tGOTO 1\n\t}\n\t1: {\n\t\tSWITCH var0 { 1, 1 }\n\t}\n"
+abort "a loop on itself" unless one_way.call(loop_) == loop_.sub("SWITCH var0 { 1, 1 }", "GOTO 1")
+branch = first.sub("7, 7", "7, 6") + other.call("DIVERGE") + last
+abort "a branch was changed" unless one_way.call(branch) == branch
+puts "ok   switches with one target"

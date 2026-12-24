@@ -63,6 +63,7 @@ if ! "${CXX:-c++}" -std=c++14 -O2 -static -no-pie -fuse-ld=bfd -Isrc/include -Is
   "-DNAME_SYMBOL=\"$name\"" \
   -Wl,--wrap="$drop",--wrap="$bind",--wrap="$visit",--wrap="$sort_impl",--wrap="$parse",--wrap="$hir",--wrap="$name" \
   -Wl,--wrap=main,--wrap=_Z11Expand_Initv \
+  -Wl,--eh-frame-hdr,--wrap=__register_frame_info,--wrap=__deregister_frame_info \
   -Wl,--wrap=_Z13Target_SetCfgRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE \
   -Wl,--wrap=_Z12Cfg_SetValueNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES4_ \
   -Wl,--wrap=_Z14Cfg_SetValueCbNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt8functionIFbRKS4_EE \

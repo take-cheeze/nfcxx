@@ -1,7 +1,7 @@
 # C-SKY CK803 (`--target=csky`)
 
 `nfcxx --target=csky` and `nfcc --target=csky` compile C and C++ for bare-metal CK803 (ABI v2, little endian, soft
-float) through Path B and QBE's csky target, against csky-elf-gcc's newlib and libstdc++. Objects call and are called by
+float) through Path B and its code generator `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md); `NFCXX_PATHB_CODEGEN=qbe` is QBE's csky target), against csky-elf-gcc's newlib and libstdc++. Objects call and are called by
 gcc's. The toolchain is found through `CSKY_PREFIX` (default `csky-elf-`); `scripts/setup-pathb.sh` must see it, to
 write the front end's predefined macros (`lib_linux_csky`).
 

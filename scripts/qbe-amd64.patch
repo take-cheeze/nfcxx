@@ -68,10 +68,10 @@
 +					fprintf(e->f, "\t.long %sbb%d-%sjt%d\n", T.asloc, id0+b->tab[n]->id, T.asloc, id0+b->id);
 +				else
 +					fprintf(e->f, "\t.quad %sbb%d\n", T.asloc, id0+b->tab[n]->id);
-@@ -561 +580 @@
+@@ -593 +612 @@
 -		case Oxcmp: case Oxtest: case Ocall:
 +		case Oxcmp: case Oxtest: case Oxcmpb: case Oxtestb: case Ocall:
-@@ -567,0 +587,38 @@
+@@ -599,0 +619,38 @@
 +/* Keeps e->zext before i is emitted: a write of the lower half of a register clears the upper one, so an extension that
 + * stays in its register emits nothing.  Returns whether i is one.  What is not known here clears all of them. */
 +static int
@@ -110,7 +110,7 @@
 +	return 0;
 +}
 +
-@@ -623,0 +681,9 @@
+@@ -655,0 +713,9 @@
 +	case Ovecsubk:
 +	case Ovecandk:
 +		if (!req(i.to, i.arg[0]))
@@ -120,7 +120,7 @@
 +			i.op == Ovecsubk ? "psubq" : "pand", T.asloc,
 +			stashbits(val, 16), regtoa(i.to.val, SLong));
 +		break;
-@@ -756,0 +823,11 @@
+@@ -788,0 +855,11 @@
 +	case Oshl:
 +		/* and so is twice a register */
 +		if (nf && KBASE(i.cls) == 0 && isreg(i.to) && isreg(i.arg[0]) && !req(i.to, i.arg[0])
@@ -132,7 +132,7 @@
 +			}
 +		}
 +		goto Table;
-@@ -770,0 +848,9 @@
+@@ -802,0 +880,9 @@
 +			/* Keep the sign flip off the floating-point dependency chain.
 +			 * As for division, save the right operand before replacing it. */
 +			if (KBASE(i.cls) && !T.windows) {
@@ -142,28 +142,28 @@
 +				emitf("sub%k %1, %=", &i, e);
 +				break;
 +			}
-@@ -1055 +1141 @@
+@@ -1091 +1177 @@
 -	int *r, c, o, n, lbl, unw;
 +	int *r, c, o, n, lbl, unw, guard;
-@@ -1068 +1154,5 @@
+@@ -1104 +1190,5 @@
 -	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp) {
 +	/* The stack guard (-G): the 16 bytes above every slot (slot offsets count from the top) hold the thread's guard
 +	   word, %fs:40 in glibc and musl. An overflow of a local that reaches the saved %rbp and the return address
 +	   changes it first. */
 +	guard = guardframe(fn);
 +	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp || guard) {
-@@ -1077,0 +1168,2 @@
+@@ -1113,0 +1204,2 @@
 +	if (guard)	/* %r11: no argument and no result is in it */
 +		fprintf(f, "\tmovq %%fs:40, %%r11\n\tmovq %%r11, %d(%%rbp)\n", fn->vararg ? -184 : -8);
-@@ -1113 +1205 @@
+@@ -1149 +1241 @@
 -		last = b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
 +		last = !guard && b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
-@@ -1114,0 +1207 @@
+@@ -1150,0 +1243 @@
 +		e->zext = 0;
-@@ -1120,0 +1214,2 @@
+@@ -1156,0 +1250,2 @@
 +			if (zextreg(i, e))
 +				continue;
-@@ -1131,0 +1227,11 @@
+@@ -1167,0 +1263,11 @@
 +			if (guard)
 +				fprintf(f,
 +					"\tmovq %d(%%rbp), %%r11\n"
@@ -175,9 +175,27 @@
 +					"%ssg%d:\n",
 +					fn->vararg ? -184 : -8, T.asloc, id0+b->id,
 +					pic ? "@plt" : "", T.asloc, id0+b->id);
-@@ -1322,0 +1429 @@
+@@ -1293 +1399 @@
+-	uint64_t gsz, o;
++	uint64_t gsz, o, seh = 240;
+@@ -1334 +1440,7 @@
+-		fputs("\t.seh_stackalloc 240\n\t.seh_setframe %rbp, 240\n", f);
++		{
++			/* no more than the frame has: the unwinder wants the frames in their order */
++			seh = e->fsz + e->sav < 240 ? (e->fsz + e->sav) & -16 : 240;
++			if (seh)
++				fprintf(f, "\t.seh_stackalloc %"PRIu64"\n", seh);
++			fprintf(f, "\t.seh_setframe %%rbp, %"PRIu64"\n", seh);
++		}
+@@ -1341 +1453 @@
+-				fprintf(f, "\t.seh_savereg %%%s, %"PRIu64"\n", rname[*r][0], 240 - o);
++				fprintf(f, "\t.seh_savereg %%%s, %"PRIu64"\n", rname[*r][0], seh - o);
+@@ -1348 +1460 @@
+-			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xmm[n], 240 - o);
++			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xmm[n], seh - o);
+@@ -1358,0 +1471 @@
 +		e->zext = 0;
-@@ -1326,0 +1434,2 @@
+@@ -1362,0 +1476,2 @@
 +			if (zextreg(i, e))
 +				continue;
 --- a/amd64/isel.c
@@ -213,7 +231,7 @@
 +		break;
 @@ -528,0 +549 @@
 +	case Ovecaddq:
-@@ -818,0 +840,124 @@
+@@ -835,0 +857,124 @@
 +/* nfcxx: the instruction of b that defines r before end; *clob says whether memory may change after it */
 +static Ins *
 +defbefore(Blk *b, Ins *end, Ref r, int *clob)
@@ -338,26 +356,26 @@
 +	return 1;
 +}
 +
-@@ -820 +965 @@
+@@ -837 +982 @@
 -seljmp(Blk *b, Fn *fn)
 +seljmp(Blk *b, Num *tn, Fn *fn)
-@@ -855 +1000,3 @@
+@@ -872 +1017,3 @@
 -		selcmp((Ref[2]){r, CON_Z}, Kw, 0, fn);
 +		c = Cine;
 +		if (!selcmpmem(b, (Ref[2]){r, CON_Z}, Kw, &c, tn, fn))
 +			selcmp((Ref[2]){r, CON_Z}, Kw, 0, fn);
-@@ -865 +1012,2 @@
+@@ -882 +1029,2 @@
 -			selcmp(fi->arg, k, swap, fn);
 +			if (!selcmpmem(b, (Ref[2]){fi->arg[swap], fi->arg[!swap]}, k, &c, tn, fn))
 +				selcmp(fi->arg, k, swap, fn);
-@@ -870,0 +1019,3 @@
+@@ -886,0 +1035,3 @@
++	else if (fi->op == Oand && t->nuse == 1
 +	     && (c = Cine, selcmpmem(b, (Ref[2]){r, CON_Z}, Kw, &c, tn, fn)))
 +		b->jmp.type = Jjf + Cine;
-+	else if (fi->op == Oand && t->nuse == 1
-@@ -1151,0 +1303,2 @@
+@@ -1169,0 +1321,2 @@
 +	fn->locs = fn->slot;	/* before spill.c adds its slots */
 +	fn->guard = fn->locs > 0 || fn->dynalloc;
-@@ -1173 +1326 @@
+@@ -1191 +1344 @@
 -		seljmp(b, fn);
 +		seljmp(b, num, fn);
 --- a/amd64/sysv.c
@@ -365,6 +383,19 @@
 @@ -699 +699 @@
 -	if (!nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
 +	if (nosibcall || !nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
+--- a/arm64/abi.c
++++ b/arm64/abi.c
+@@ -271 +271 @@
+-			if (!(c->class & (Cptr|Cstk)) && typ[i->arg[0].val].align > 3 && (gp-gpreg) & 1 && ngp > 0) {
++			if (!T.apple && !(c->class & (Cptr|Cstk)) && typ[i->arg[0].val].align > 3 && (gp-gpreg) & 1 && ngp > 0) {
+@@ -275,0 +276,2 @@
++			if (!(c->class & Cptr) && typ[i->arg[0].val].align > 3)
++				c->align = 16;	/* where it is on the stack */
+@@ -292,0 +295,4 @@
++			if (T.apple && c->ishfa) {	/* packed, as its members alone */
++				c->align = KWIDE(c->hfa.base) ? 8 : 4;
++				c->size = c->t->size;
++			}
 --- a/arm64/emit.c
 +++ b/arm64/emit.c
 @@ -155 +155 @@
@@ -428,8 +459,7 @@
 -	b->loop *= 10;
 +	if (b->loop <= INT_MAX / 10)
 +		b->loop *= 10;
-@@ -702,0 +704,70 @@
-+}
+@@ -703,0 +705,70 @@
 +
 +/* Whether b, or what it goes on to without a choice, makes a call (nfcxx). */
 +static int
@@ -499,6 +529,7 @@
 +				p = &fn->rpo[n]->link;
 +			}
 +	*p = 0;
++}
 --- a/csky/abi.c
 +++ b/csky/abi.c
 @@ -680,0 +681 @@
@@ -581,8 +612,7 @@
 @@ -172 +207 @@
 -	while ((c = getopt(ac, av, "hd:m:no:pt:UAVFRYC")) != -1)
 +	while ((c = getopt(ac, av, "hd:m:nNo:pt:UAVFRYCG:S")) != -1)
-@@ -189,0 +225,13 @@
-+			break;
+@@ -190,0 +226,13 @@
 +		case 'G':
 +			if (strcmp(optarg, "strong") != 0 && strcmp(optarg, "all") != 0) {
 +				fprintf(stderr, "unknown option -G %s\n", optarg);
@@ -595,6 +625,7 @@
 +			break;
 +		case 'S':
 +			nosibcall = 1;
++			break;
 --- a/ops.h
 +++ b/ops.h
 @@ -46,0 +47 @@
@@ -772,8 +803,7 @@
 +			emit(Osar, i->cls, r2, i->arg[0], getcon(w-1, fn));
 +		}
 +		return;
-@@ -208,0 +252,237 @@
-+}
+@@ -209,0 +253,237 @@
 +
 +/* whether the word r is known not to be negative: an extension of it by its sign is one by zeros (nfcxx) */
 +static int
@@ -1010,6 +1040,7 @@
 +	}
 +	if (debug['S'] && n)
 +		fprintf(stderr, "\n> %d null checks left to the processor\n", n);
++}
 --- a/vec.c
 +++ b/vec.c
 @@ -197,0 +198,9 @@
@@ -1213,9 +1244,9 @@
 +	}
 +}
 +
-@@ -2671,0 +2850,5 @@
-+	}
+@@ -2672,0 +2851,5 @@
 +	if (!strcmp(T.name, "amd64_sysv")) {
 +		filluse(fn);
 +		for (n=0; n<fn->nblk; n++)
 +			packedblock(fn, fn->rpo[n]);
++	}

@@ -14,22 +14,39 @@ from litex.build.generic_platform import Pins, Subsignal
 from litex.build.gowin.platform import GowinPlatform
 from litex.soc.integration import export
 from litex.soc.integration.builder import Builder
-from litex.soc.integration.soc import SoCIORegion
+from litex.soc.integration.soc import SoCIORegion, SoCRegion
 from litex.soc.integration.soc_core import SoCMini
 from litex.soc.interconnect import wishbone
-from migen import Cat, ClockDomain
+from migen import Cat, ClockDomain, ClockSignal
 from veryl_litex import add_kernel, registers_in_pads
 
 kind, out, *kernels = sys.argv[1:]
 sram = int(os.environ.get("SRAM", "0x2000"), 0)
 direct = any(kernel.startswith("sdram:") for kernel in kernels)
 if kind == "board":
-    from litex_boards.targets.sipeed_tang_nano_20k import BaseSoC
+    from litex_boards.targets import sipeed_tang_nano_20k as target
+    # LiteX gives this board's SDRAM the inverted clock. What is read then has half a cycle to arrive, of which the SDRAM itself needs about 6 ns.
+    # At 66 MHz that was too little, but only while the kernel's multipliers were busy too. Here the clock is 7/8 of a cycle late and the data is
+    # taken a cycle later, so that it has 9/8 of a cycle, and what is written 7/8 before and 1/8 after the clock. A write also waits a cycle
+    # longer after a read, for the SDRAM to leave the pins (cwl).
+    class CRG(target._CRG):
+        def __init__(self, platform, sys_clk_freq, **kwargs):
+            super().__init__(platform, sys_clk_freq, **kwargs)
+            self.cd_sdram = ClockDomain(reset_less=True)
+            self.pll.create_clkout(self.cd_sdram, sys_clk_freq, phase=315, with_reset=False)
+    class PHY(target.GENSDRPHY):
+        def __init__(self, pads, sys_clk_freq):
+            super().__init__(pads, sys_clk_freq, cl=3) # for its read_latency, one more than for 2
+            self.settings.cl, self.settings.cwl = 2, 1
+    target._CRG, target.GENSDRPHY, ddr_output = CRG, PHY, target.DDROutput
+    target.DDROutput = lambda i1, i2, o, clk: ddr_output(1, 0, o, ClockSignal("sdram"))
+    BaseSoC = target.BaseSoC
     if direct:
         class BaseSoC(BaseSoC):
             def add_sdram(self, *args, **kwargs):
                 super().add_sdram(*args, **{**kwargs, "l2_cache_size": 0})
-    soc = BaseSoC(toolchain="apicula", with_led_chaser=False, with_buttons=False, integrated_rom_size=0x20000, integrated_sram_size=sram)
+    soc = BaseSoC(toolchain="apicula", with_led_chaser=False, with_buttons=False, integrated_rom_size=0x20000, integrated_sram_size=sram,
+                  sys_clk_freq=int(float(os.environ.get("CLOCK", "48")) * 1e6))
     if "PADS" in os.environ:
         registers_in_pads(soc.platform, ["serial_tx", "serial_rx", "O_sdram_cke"])
 elif kind == "cpu":
@@ -58,13 +75,16 @@ else:
     soc.bus.add_master(name="pins", master=bus)
     soc.bus.io_regions = {"io": SoCIORegion(0x80000000, 0x80000000, cached=False)}
     soc.add_ram("main_ram", 0x40000000, 0x1000)
+    refuses = wishbone.Interface(data_width=32, address_width=32, addressing="word") # LiteX acknowledges where there is nothing
+    soc.comb += refuses.err.eq(refuses.cyc & refuses.stb)
+    soc.bus.add_slave("refuses", refuses, SoCRegion(origin=0x50000000, size=0x1000, cached=False))
 added, strided = [], {"conv": ("feature", "out")} # by the kernel's file
-window = {"conv": "feature"}
+window, overlap = {"conv": "feature"}, {"conv": "out", "chain": "out"}
 for kernel in kernels:
     how, _, path = kernel.rpartition(":")
     name = os.path.basename(path).removesuffix(".veryl")
     added.append(add_kernel(soc, path, build_dir=f"{out}/kernels", dma={"": False, "dma": True}.get(how, how),
-                            strided=strided.get(name, ()), window=window.get(name)))
+                            strided=strided.get(name, ()), window=window.get(name), overlap=overlap.get(name)))
 if direct:
     soc.add_constant("COPIES_FROM_SDRAM") # for firmware.cpp
 if kind == "sim":

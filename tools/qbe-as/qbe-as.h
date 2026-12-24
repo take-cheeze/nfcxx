@@ -125,6 +125,7 @@ struct CfiInsn {
 	int op; // DW_CFA_*, or one of dwarf.cpp's
 	int64_t a = 0, b = 0;
 	Sym *at = nullptr; // advance_loc
+	bool linked = false; // the same: riscv64's linker may change the distance
 	std::string raw;   // .cfi_escape
 };
 
@@ -134,6 +135,7 @@ struct Fde {
 	int per_enc = 0xff, lsda_enc = 0xff;
 	Value per, lsda;
 	Sym *last = nullptr;
+	size_t last_breaks = 0; // riscv64: of Section::breaks, those before it
 	int64_t cfa_offset = 8;
 	std::vector<int64_t> saved; // .cfi_remember_state
 	int line = 0;
@@ -363,6 +365,7 @@ int arm64_dwarf_register(std::string_view name); // or -1
 
 const char *riscv_arch(bool rvc);
 uint32_t riscv_reloc(uint8_t type);
+int riscv_dwarf_register(std::string_view n); // -1: none
 bool riscv_relaxable(uint8_t type); // the linker may change the instruction
 uint32_t riscv_branch(int64_t x), riscv_jal(int64_t x), riscv_cbranch(int64_t x), riscv_cj(int64_t x); // the bits of a displacement
 

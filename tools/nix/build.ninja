@@ -1,0 +1,55 @@
+# Builds build/nfcnix, "nfcxx nix" (docs/notes/nix.md). Run: ninja -C tools/nix
+# CXX and CXXFLAGS come from the environment. Needs the development files of OpenSSL's libcrypto and liblzma.
+# SQLite and zstd are the repository's bundles, built here with the host's compiler (downloads, pinned by hash).
+ninja_required_version = 1.7
+root = ../..
+builddir = $root/build/nfcnix.o
+sqlite = $root/build/sqlite/gcc
+zstd = $root/build/zstd/gcc
+
+rule cxx
+  command = $${CXX:-g++} $${CXXFLAGS:--std=c++20 -O2 -Wall -Wextra} -isystem $sqlite -isystem $zstd -MD -MF $out.d -c -o $out $in
+  description = CXX $out
+  depfile = $out.d
+  deps = gcc
+rule bundle
+  command = NFCXX_BACKEND=gcc $in
+  description = BUNDLE $out
+rule link
+  command = $${CXX:-g++} $${LDFLAGS:-} -o $out.tmp $in -lcrypto -llzma -ldl -pthread && mv -f $out.tmp $out
+  description = LINK $out
+
+build $sqlite/libsqlite3.a | $sqlite/sqlite3.h: bundle $root/scripts/setup-sqlite.rb
+build $zstd/libzstd.a | $zstd/zstd.h: bundle $root/scripts/setup-zstd.rb
+build $builddir/util.o: cxx util.cpp
+build $builddir/host.o: cxx host.cpp
+build $builddir/store.o: cxx store.cpp || $sqlite/sqlite3.h
+build $builddir/parser.o: cxx parser.cpp
+build $builddir/eval.o: cxx eval.cpp
+build $builddir/builtins.o: cxx builtins.cpp
+build $builddir/toml.o: cxx toml.cpp
+build $builddir/fetch.o: cxx fetch.cpp
+build $builddir/flake.o: cxx flake.cpp
+build $builddir/download.o: cxx download.cpp
+build $builddir/registry.o: cxx registry.cpp
+build $builddir/build.o: cxx build.cpp || $zstd/zstd.h
+build $builddir/helper.o: cxx helper.cpp
+build $builddir/shell.o: cxx shell.cpp
+build $builddir/storecmd.o: cxx storecmd.cpp
+build $builddir/copy.o: cxx copy.cpp || $zstd/zstd.h
+build $builddir/remote.o: cxx remote.cpp
+build $builddir/serve.o: cxx serve.cpp
+build $builddir/builders.o: cxx builders.cpp
+build $builddir/webcache.o: cxx webcache.cpp
+build $builddir/closure.o: cxx closure.cpp
+build $builddir/old.o: cxx old.cpp
+build $builddir/nixstore.o: cxx nixstore.cpp
+build $builddir/search.o: cxx search.cpp
+build $builddir/repl.o: cxx repl.cpp
+build $builddir/lineedit.o: cxx lineedit.cpp
+build $builddir/main.o: cxx main.cpp
+build $root/build/nfcnix: link $builddir/util.o $builddir/host.o $builddir/store.o $builddir/parser.o $builddir/eval.o $builddir/builtins.o $builddir/toml.o $
+  $builddir/fetch.o $builddir/flake.o $builddir/download.o $builddir/registry.o $builddir/build.o $builddir/helper.o $builddir/shell.o $
+  $builddir/storecmd.o $builddir/copy.o $builddir/remote.o $builddir/serve.o $builddir/builders.o $builddir/webcache.o $builddir/search.o $builddir/repl.o $builddir/lineedit.o $
+  $builddir/closure.o $builddir/old.o $builddir/nixstore.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
+default $root/build/nfcnix

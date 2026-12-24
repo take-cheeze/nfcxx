@@ -1,4 +1,4 @@
-// Path B IR text that the bytecode producers write the same way (tools/mrbbc, tools/lua54bc, tools/quickjs, tools/mpy,
+// Path B IR text that the bytecode producers write the same way (tools/mrbbc, tools/lua54bc, tools/mpy,
 // tools/cpython): the bytes of a string literal, and the tag and payload of a 16-byte tagged value. Nothing here
 // knows an opcode or a runtime.
 #pragma once

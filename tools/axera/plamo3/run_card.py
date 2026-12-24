@@ -2,12 +2,16 @@
 axcl_session Plan (24 layer executes with bindings, the head only when logits are needed). The new K/V slots are copied
 device-to-device into the caches, or with --kvs bound straight into them as layer outputs. Compares the tokens with the float reference and reports the time per step.
 
-    AXCL_LXD_VM=axcl-vm python run_card.py [tokyo] [--kvs] [--new 48] [--out WORK/card_<prompt>.json]
+With --build kvs_r32_npu3 (ROWS=32 NPU_MODE=NPU3 builds) the prompt goes through in blocks of 32 positions, and a decode
+step is a block with one real row: its padding rows leave K/V in later slots, which the mask hides until they are rewritten.
+
+    AXCL_LXD_VM=axcl-vm python run_card.py [tokyo] [--kvs | --build kvs_r32_npu3 --head head_npu3] [--new 48] [--out WORK/card_<prompt>.json]
 """
 
 import argparse
 import json
 import os
+import re
 import time
 
 import numpy as np
@@ -21,8 +25,14 @@ ap.add_argument("prompt", nargs="?", default="tokyo")
 ap.add_argument("--new", type=int, default=48)
 ap.add_argument("--out")
 ap.add_argument("--kvs", action="store_true", help="the out_layer<L>_kvs builds (per-head caches, no copies)")
+ap.add_argument("--build", help="layer build suffix, out_layer<L>_<build>; _r<N> in it is the block size (needs per-head caches)")
+ap.add_argument("--head", default="head", help="head build, out_<head>")
 ap.add_argument("--no-check", action="store_true", help="skip the float reference decode")
 a = ap.parse_args()
+if a.kvs and not a.build:
+    a.build = "kvs"
+a.kvs = bool(a.build)
+R = int((re.search(r"_r(\d+)", a.build or "") or [0, 1])[1])
 
 B = os.path.join(K.WORK, "builds")
 keep, C, CL, NKV, HD, H = K.keep_mask(), K.C, K.CL, K.NKV, K.HD, K.H
@@ -32,31 +42,25 @@ ids = np.load(K.traj_path(a.prompt))["ids"].tolist()
 n, V = len(ids), m.c["vocab_size"]
 
 
-def mask_for(p):
-    mk = np.full((CL + 1,), -30.0, np.float32)
-    mk[:p] = 0.0
-    mk[CL] = 0.0
-    return mk
-
-
 out = {"prompt": a.prompt, "prompt_tokens": n}
 with A.AXSession() as s:
     out["health_before"] = A.health_check(s)
-    out["kvs"] = a.kvs
+    out["build"], out["head"], out["rows"] = a.build, a.head, R
     t0 = time.time()
-    suffix = "_kvs" if a.kvs else ""
+    suffix = f"_{a.build}" if a.build else ""
     layers = [s.load(os.path.join(B, f"out_layer{L}{suffix}", "compiled.axmodel")) for L in range(m.L)]
-    head = s.load(os.path.join(B, "out_head", "compiled.axmodel"))
+    head = s.load(os.path.join(B, f"out_{a.head}", "compiled.axmodel"))
     out["load_secs"] = round(time.time() - t0, 1)
-    hid = [(s.buffer((H - 1) * 4), s.buffer(4)) for _ in range(m.L + 1)]  # hid[L] feeds layer L
-    pos, mask = s.buffer(8), s.buffer((CL + 1) * 4)
+    hid = [(s.buffer(R * (H - 1) * 4), s.buffer(R * 4)) for _ in range(m.L + 1)]  # hid[L] feeds layer L
+    pos, mask = s.buffer(R * 4), s.buffer(R * (CL + 1) * 4)
+    last = (s.buffer((H - 1) * 4), s.buffer(4))  # the row the head reads
     logits_buf = s.buffer(V * 4)
     setup = Plan(s)
     for L, mod in enumerate(layers):
         setup.bind(mod, "I", "hidden_m", hid[L][0]).bind(mod, "I", "hidden_c", hid[L][1])
         setup.bind(mod, "I", "position_ids", pos).bind(mod, "I", "attn_mask", mask)
         setup.bind(mod, "O", "hidden_m_out", hid[L + 1][0]).bind(mod, "O", "hidden_c_out", hid[L + 1][1])
-    setup.bind(head, "I", "hidden_m", hid[m.L][0]).bind(head, "I", "hidden_c", hid[m.L][1])
+    setup.bind(head, "I", "hidden_m", last[0]).bind(head, "I", "hidden_c", last[1])
     setup.bind(head, "O", "logits", logits_buf)
     if a.kvs:  # one cache buffer per layer, KV head and K / V; the new slot is bound into it each token
         cache = [[[s.buffer(CL * HD * 4) for _ in range(NKV)] for _ in "kv"] for _ in layers]
@@ -74,11 +78,14 @@ with A.AXSession() as s:
     s.run_plan(setup)
     st = {"prefill": [0, 0, 0], "decode": [0, 0, 0]}  # exec_us, total_us, steps
 
-    def step(tk, p, want_logits, phase):
+    def step(tks, p, want_logits, phase):
+        """Tokens ``tks`` (up to R) at positions p ..; the logits are those of the last one."""
+        assert len(tks) <= R and p + R <= CL + 1
         plan = Plan(s)
-        hh = emb[tk].astype(np.float32)
-        plan.write(hid[0][0], hh[keep].copy()).write(hid[0][1], hh[C : C + 1].copy())
-        plan.write(pos, np.array([p], np.int64)).write(mask, mask_for(p))
+        hh = emb[list(tks) + [tks[-1]] * (R - len(tks))].astype(np.float32)
+        plan.write(hid[0][0], hh[:, keep].copy()).write(hid[0][1], hh[:, C : C + 1].copy())
+        # Pulsar2 narrows the int64 position_ids to int32
+        plan.write(pos, np.arange(p, p + R, dtype=np.int32)).write(mask, K.block_mask(p, R))
         for L, mod in enumerate(layers):
             if a.kvs:
                 for t_, name in enumerate("kv"):
@@ -91,6 +98,8 @@ with A.AXSession() as s:
                     plan.copy(bufV[L], (hi * CL + p) * HD * 4, vn, hi * HD * 4, HD * 4)
         key = None
         if want_logits:
+            row = len(tks) - 1
+            plan.copy(last[0], 0, hid[m.L][0], row * (H - 1) * 4, (H - 1) * 4).copy(last[1], 0, hid[m.L][1], row * 4, 4)
             plan.execute(head)
             key = plan.read(logits_buf, V * 4)
         ex, total = s.run_plan(plan)
@@ -100,8 +109,8 @@ with A.AXSession() as s:
         return plan.result(key, np.float32, (1, V)) if key else None
 
     t0 = time.time()
-    for p, tk in enumerate(ids):
-        logits = step(tk, p, p == n - 1, "prefill")
+    for p in range(0, n, R):
+        logits = step(ids[p : p + R], p, p + R >= n, "prefill")
     t1 = time.time()
     gen = []
     for k in range(a.new):
@@ -109,7 +118,7 @@ with A.AXSession() as s:
         gen.append(nx)
         if nx in K.STOP:
             break
-        logits = step(nx, n + k, True, "decode")
+        logits = step([nx], n + k, True, "decode")
     t2 = time.time()
     out["health_after"] = A.health_check(s)
 for ph, (ex, total, steps) in st.items():

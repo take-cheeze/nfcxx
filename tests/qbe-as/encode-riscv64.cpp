@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
 	int n = 0;
 	std::vector<std::string_view> names;
 	for (auto &e : table().t)
-		if (e.second.form != F_LLA && e.second.form != F_LGA && e.second.form != F_CALL && e.second.form != F_TAIL)
+		if (e.second.form != F_LLA && e.second.form != F_LGA && e.second.form != F_LATLSIE && e.second.form != F_CALL && e.second.form != F_TAIL)
 			names.push_back(e.first);
 	for (int rvc = 0; rvc < 2; rvc++) {
 		out += rvc ? "\t.option rvc\n" : "\t.option norvc\n";

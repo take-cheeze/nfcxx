@@ -360,7 +360,7 @@ def run_loop(args, state, ld_available)
     elsif PathbOptions.front_end(state.diag_opts, a) then nil
     elsif starts_with?(a, "-W") || a == "-w" then nil
     elsif a == "-ftree-vectorize" || a == "-fno-tree-vectorize"
-      # the loop vectorizer of Path B (pathb-cc.rb --vectorize, --no-vectorize): not a file, not dumped (bash: vec_pb)
+      # the loop vectorizer of Path B (pathb-cc.rb --vectorize, --no-vectorize): not a file, dumped only when it is given
       state.vec_pb = a == "-ftree-vectorize" ? "--vectorize" : "--no-vectorize"
     elsif a == "-fassociative-math" || a == "-fno-associative-math"
       # the vectorizer may reassociate float sums (pathb-cc.rb --vectorize-assoc, qbe -F): off by default (the setup's flags)
@@ -440,6 +440,7 @@ def emit(state)
   scalars.each { |name| $stdout.write("#{name}=#{state.public_send(name)}\n") }
   # -fassociative-math (only when it is given: the frozen bash body's state has no such line otherwise)
   $stdout.write("vec_assoc=1\n") if state.vec_assoc.to_s == "1"
+  $stdout.write("vec_pb=#{state.vec_pb}\n") if state.vec_pb
   %w[files cflags cfiles cu_inputs cpp2_inputs srcs ppflags pie_opts preinc sysdirs isa diag_opts asanopts].each do |name|
     state.public_send(name).each { |x| $stdout.write("#{name}+=#{x}\n") }
   end

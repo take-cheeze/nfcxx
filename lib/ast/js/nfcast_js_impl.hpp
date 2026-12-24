@@ -861,6 +861,21 @@ struct StateImpl : Intrinsics {
     return look_fill(i, shape, o, proto, name);
   }
   const Look* look_fill(std::size_t i, std::uint32_t shape, Object* o, Object* proto, Str* name);
+  // The same for an instruction, which remembers the entry it used: site->b is then -1 less the entry's place.
+  const Look* look(Ins* site, std::uint32_t shape, Object* o, Object* proto, Str* name) {
+    if (site->b < 0) {
+      const Look* e = &looks[static_cast<std::size_t>(-1 - site->b) & look_mask];
+      if (e->is(shape, proto, name, look_gen)) return e;
+    }
+    const Look* e = look(shape, o, proto, name);
+    if (e) site->b = -1 - static_cast<std::int32_t>(e - looks.data());
+    return e;
+  }
+  // The same for what is above O in its chain. Null also when there is nothing above, or K is an index or a symbol.
+  const Look* look_above(Object* o, const Key& k) {
+    return k.is_index || !o->proto || k.atom->gk != G_STR ? nullptr : look(0, nullptr, o->proto, static_cast<Str*>(k.atom));
+  }
+  Str* int_atoms[1024] = {};  // the atoms of small index keys, made when first asked for and kept
   void chain_changed(Object* o) {
     if (o->in_chain) look_gen++;
   }
@@ -1061,7 +1076,7 @@ struct StateImpl : Intrinsics {
 #endif
       ;
   Object* error_proto_of(std::string_view type);
-  std::string stack_trace();
+  void stack_trace(std::u16string& r);  // appends the frames
   Result error_result();
 
   // ---- nfcast_js_compile.cpp ----
@@ -1184,6 +1199,7 @@ Function* def_ctor(StateImpl& I, const char* name, NativeFn fn, int length, Obje
 
 std::string utf16_to_utf8(std::u16string_view s);
 std::u16string utf8_to_utf16(std::string_view s);
+bool append_int(std::u16string& out, double d);  // D appended to OUT when it is an integer whose digits are its text
 std::uint64_t hash_value(Value v);  // for Map / Set keys (SameValueZero)
 const char* op_name(int op);
 // How an instruction moves the value stack: FALL to the next one, JUMP to its target `a` when it JUMPS.

@@ -44,8 +44,12 @@ Dir.chdir(src) do
       git_output("apply", "--cached", File.join(__dir__, "mrustc-instances.patch"), env: index)
       # The borrow checker's facts in the monomir dump (MRUSTC_MMIR_BORROW_FACTS, docs/notes/mrustc-borrowck.md).
       git_output("apply", "--cached", File.join(__dir__, "mrustc-borrow-facts.patch"), env: index)
+      # Trait lookups that were made twice or for nothing, and symbols written to strings (docs/notes/mrustc-speed.md).
+      git_output("apply", "--cached", File.join(__dir__, "mrustc-lookups.patch"), env: index)
       # What is left of a partly moved enum is dropped, and `r = &mut *r` reads the old reference before it is replaced.
       git_output("apply", "--cached", File.join(__dir__, "mrustc-drops.patch"), env: index)
+      # Checks, lookups and optimiser passes that had nothing to find (docs/notes/mrustc-speed.md).
+      git_output("apply", "--cached", File.join(__dir__, "mrustc-passes.patch"), env: index)
       actual = git_output("write-tree", env: index).strip
       abort "setup-mrustc: unexpected source tree #{actual}" unless actual == tree
     end

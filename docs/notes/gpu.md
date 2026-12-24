@@ -100,9 +100,28 @@ placeholders, and each device module is registered with the runtime.
 - **Device-wide CUB** (`cub::DeviceReduce::Sum`, `DeviceScan::InclusiveSum` for float and bf16, and the float/int
   `SortPairs` and `SortPairsDescending` of `DeviceRadixSort`, `DeviceSegmentedRadixSort` and `DeviceSegmentedSort`):
   the host shim `lib/cuda/host/cub/cub.cuh` forwards to `lib/cuda/cub/device.cu`, which `scripts/cuda-cub` builds with
-  the driver into `build/cuda-cub/<backend>/libnfcxx_cub.a`; a link that names `-lcudart` takes the archive. The sum and
-  the scan are one block; the sorts are a stable bottom-up merge sort on CUB's radix order of the keys. The other
+  the driver into `build/cuda-cub/<backend>/libnfcxx_cub.a`; a link that names `-lcudart` takes the archive. The float sum
+  and scan are one block; the sorts are a stable bottom-up merge sort on CUB's radix order of the keys. The other
   device-wide algorithms are declared only (a call fails at link time). `tests/cuda/launch/cub_device.cu`.
+  `DeviceScan::InclusiveSum` and `ExclusiveSum` of 4- and 8-byte integers, `DeviceSelect::Flagged` and `If` over a
+  `CountingInputIterator`, and `DeviceRadixSort::SortPairs` of unsigned keys (any bit range) with 4-byte values split the
+  input over up to 1024 blocks: a reduction per block, a scan of the totals, the output pass; the sort takes 4 bits a
+  pass. `DeviceSelect::If`'s predicate is the program's type, so its shim (`cub/device/device_select.cuh`) is inlined
+  into the unit. `tests/cuda/intrinsics/cub_device_int.cu`.
+- **InstantGS's kernels** ([jonggul2/InstantGS](https://github.com/jonggul2/InstantGS), 13 `.cu` files): 12 compile
+  through ptxas (sm_80); **none has run on a GPU yet**, nor have the tests added for them (`intrinsics/device_forms.cu`,
+  `half2_cmp.cu`, `cub_device_int.cu`). `radix_sort.cu` is refused: it instantiates CUB's internal onesweep agents.
+  What it took:
+  - A kernel in a namespace, or one that shares its name with another function, is `extern "C" __nfcxx_k_<ns>_<name>` in
+    the device unit. An anonymous namespace is an inline one there.
+  - A `__constant__` or `__device__` variable that the host writes is a `.visible` symbol with a name of its unit; the
+    host copy registers it, so `cudaMemcpyToSymbol` finds it.
+  - Kernel template arguments that need the compiler (a `decltype`, a constant's member) take the two-pass route: the
+    host object's symbols name the instances. The host copy has no kernel or device-only bodies, as nvcc's has none.
+  - The front end prints every inline asm of a device unit as `ptx-asm`, and a bit-field access as shifts and masks
+    (`NFCXX_IR_DEVICE`, set by `scripts/pathb-dump.rb`).
+  - The emitter: `bool` results and indexes, `atom.*.u64`, warp masks and widths as given, calls that an inlined callee
+    makes, and struct arguments of one call checked each on its own.
 - **Arrays of class objects** (`tile a[2];` when the tile's default constructor converts floats to half2): the front
   end lowers them to `__cxa_vec_ctor` and the constructor zeroes with `memset`. The emitter lowers both: one direct call
   of the constructor per element (count and size constants, no destructor) and byte stores (`vec_ctor.cu`).

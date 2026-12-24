@@ -1,4 +1,8 @@
 class FrozenObject
+  def inspect
+    "frozen"
+  end
+
   def change
     @x = 1
   end

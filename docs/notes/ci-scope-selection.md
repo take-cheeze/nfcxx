@@ -29,6 +29,10 @@ both names, so moving compiler code into a documentation tree cannot hide it.
 Paths are NUL-delimited, preserving spaces and newlines. A failed git comparison
 fails the selector instead of authorizing reduced coverage.
 
+A pull request is compared with `HEAD^1`, the main that its checkout was merged into. The event's `base.sha` can be older,
+and a diff from there also holds what others merged in between: it selected the macOS suites for a pull request that had
+nothing about macOS.
+
 The general `test` and `arm-test` jobs and `macos-suites` now wait for this
 selection. Their dependent matrices retain normal dependency behavior. On an
 isolated PR, only the selector and the required aggregation job execute in the
@@ -73,7 +77,7 @@ Runner of type hosted"), which fails the gate of a change that has nothing to do
 pull requests started them.
 
 A pull request now runs `macos-suites` only for a change to what is particular to macOS there (`CiScope.macos?`, the
-`macos` output): EDG, QBE and their setup, which the job builds; the driver's host, linking and freestanding code and
+`macos` output): EDG, QBE and their setup, which the job builds; the arm64 part of `tools/pathb-cg`; the driver's host, linking and freestanding code and
 Path B's loader runtime (`MACOS`); the suites the job runs; or a changed line that names macOS in what else it reads
 (`MACOS_WORD`, `MACOS_READS`). Replayed over those pull requests that is about one in nine. Every push to main and
 manual run has the suites, and the gate accepts their absence from a pull request only.

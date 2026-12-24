@@ -297,6 +297,7 @@ tables are Mach-O, and what that takes:
   assembler resolves the LSDA pointer of a function that follows another with a table into the previous table (24 bytes
   early), and the throw is not caught. Local `L` names alone do not do it. The bug showed as "terminating due to uncaught
   exception" in a `main` that caught the exception, whenever a function with a cleanup came first in the object.
+- **`.subsections_via_symbols`** (`scripts/pathb-ssa-build`): without it `ld -r` of two objects mixed up their tables.
 - **Types through the GOT**: each type id is `sym@GOT - label` (`.LEHTY`), as clang's, not an ELF `DW.ref` indirection.
 - **Labels**: the EH labels are `asloc`-prefixed (`L` on Mach-O, where only `L` names are assembler-local; `.L` on ELF).
   The ELF output is byte-identical to the previous QBE (checked on 23 programs, both `arm64` and `amd64_sysv`).

@@ -36,13 +36,14 @@ module NfcxxMrbbc
   # (its Ruby loader). status: true when the entry's last expression is the process status (MRBBC_RETURN_STATUS). script: the
   # Ruby script the driver would otherwise run as a subprocess (NfcxxBody#script_cmd), or nil for a helper the driver calls
   # in-process. For a helper with a large heap (NfcxxMrbbcBuild.runtime): gc_growth: N, a collection once N percent of the live
-  # bytes were allocated instead of 300; small_values: true, values of 4 bytes where the runtime has them.
+  # bytes were allocated instead of 300; gc_first: N, none before N MiB were allocated instead of 16 (for a helper that mostly
+  # ends before it would need one: the memory goes with the process); small_values: true, values of 4 bytes where the runtime has them.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
-    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :small_values
+    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :small_values
 
-    def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, small_values: false)
+    def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, gc_first: nil, small_values: false)
       @name = name
       @var = var
       @build = build
@@ -50,6 +51,7 @@ module NfcxxMrbbc
       @status = status
       @script = script
       @gc_growth = gc_growth
+      @gc_first = gc_first
       @small_values = small_values
     end
   end
@@ -137,11 +139,17 @@ module NfcxxMrbbc
     # converter, the e-graph pass and the QBE emitter, then QBE. Built from its libraries in load order and the script itself.
     # pathb-cc.rb runs the executable for an IR of up to NFCXX_SSA_BUILD_MRBBC_MAX bytes (default 16 MiB; the same note).
     # More frequent collections cost it too much: its live data is the whole module.
-    Helper.new(name: "pathb-ssa-build", var: "NFCXX_PATHB_SSA_BUILD_BACKEND", gc_growth: 150,
+    Helper.new(name: "pathb-ssa-build", var: "NFCXX_PATHB_SSA_BUILD_BACKEND", gc_growth: 150, gc_first: 64,
                build: %w[scripts/pathb-ssa.rb scripts/pathb-nothrow.rb scripts/pathb-egraph.rb scripts/pathb-ssa-qbe.rb
                          scripts/pathb-a64-thunks.rb scripts/pathb-x87-thunks.rb scripts/pathb-ssa-split.rb
                          scripts/pathb-ssa-build],
                stale: [], status: false, script: "pathb-ssa-build"),
+    # the Ruby parts of "nfcxx nix" (docs/notes/nix.md), which build/nfcnix starts through scripts/nfcxx-nix-helper
+    Helper.new(name: "nfcxx-nix-helper", var: "NFCXX_NIX_BACKEND",
+               build: %w[scripts/nfcxx-nix-host.rb scripts/nfcxx-nix-profile.rb scripts/nfcxx-nix-develop.rb
+                         scripts/nfcxx-nix-ref.rb scripts/nfcxx-nix-git.rb scripts/nfcxx-nix-hg.rb scripts/nfcxx-nix-registry.rb
+                         scripts/nfcxx-nix-fetch.rb scripts/nfcxx-nix-lock.rb scripts/nfcxx-nix-helper.rb],
+               stale: [], status: false, script: "nfcxx-nix-helper.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 
@@ -165,12 +173,12 @@ module NfcxxMrbbc
   # (which tests/mrb-mrbbc checks for single-file scripts listed on worlds-mrbbc.list).
   OPT_IN_SCRIPT_LIST = [
     Helper.new(name: "monomir-to-pathb", var: "NFCXX_MONOMIR_TO_PATHB_BACKEND",
-               build: %w[scripts/monomir-no-cache.rb scripts/monomir-std.rb scripts/monomir-scalarize.rb
+               build: %w[scripts/monomir-no-cache.rb scripts/monomir-function-cache.rb scripts/monomir-parallel.rb scripts/monomir-recursive.rb scripts/monomir-std.rb scripts/monomir-iter.rb scripts/monomir-scalarize.rb
                          scripts/monomir-loops.rb scripts/monomir-inline.rb scripts/monomir-drops.rb
                          scripts/monomir-alloc.rb scripts/monomir-offset.rb scripts/monomir-vector.rb
-                         scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb
+                         scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb scripts/monomir-asm.rb
                          scripts/monomir-to-pathb.rb],
-               stale: [], status: false, script: "monomir-to-pathb.rb"),
+               stale: [], status: false, script: "monomir-to-pathb.rb", gc_first: 128),
   ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze

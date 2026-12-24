@@ -18,12 +18,7 @@ void mrbbc_str_squeeze(MV *dst, const MV *argv, long argc, int bang) {
   memset(in, 1, sizeof in);
   for (k = 1; k < argc; k++) {
     int c;
-    if (tag_of(&argv[k]) != MRBBC_STR) {
-      char msg[160];
-      snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(&argv[k]));
-      mrbbc_raise("TypeError", msg);
-    }
-    count_set(table, str_of(&argv[k]));
+    count_set(table, str_of(conv_arg(&argv[k], MRBBC_STR)));
     for (c = 0; c < 256; c++) in[c] = in[c] && table[c];
   }
   if (bang) check_mutable(recv);
@@ -250,14 +245,10 @@ RT_SHARED void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int
   long nf, nt, i;
   const MStr *s;
   Buf b = BUF_INIT;
-  char msg[160];
   int changed = 0, multi;
-  const MV *bad = tag_of(from) != MRBBC_STR ? from : tag_of(to) != MRBBC_STR ? to : NULL;
   if (tag_of(recv) != MRBBC_STR) no_method(squeeze ? (bang ? "tr_s!" : "tr_s") : (bang ? "tr!" : "tr"), recv);
-  if (bad) {
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(bad));
-    mrbbc_raise("TypeError", msg);
-  }
+  from = conv_arg(from, MRBBC_STR);
+  to = conv_arg(to, MRBBC_STR);
   if (tr_has_wide(str_of(from)) || tr_has_wide(str_of(to))) {
     str_tr_wide(dst, recv, from, to, squeeze, bang);
     return;

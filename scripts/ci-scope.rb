@@ -20,7 +20,7 @@ module CiScope
   PATHB = %r{\A(?:be/|3rd/(?:edg|qbe)\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
     tests/realworld/|\.github/actions/|
     tests/(?:pathb/|pathb-|vectorize/|wasm/|sycl/|mruby/|cases/|cpp-features/|ehshim/|safeptr/|nfcc/)|nfcc\z|
-    tools/pathb-spirv-emit/|tools/qbe-as/|tests/qbe-as/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
+    tools/pathb-spirv-emit/|tools/qbe-as/|tools/pathb-cg/|tests/qbe-as/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
   FULL_JOBS = %w[test arm-test borrowck-gate].freeze
   # The macOS arm64 suites: with the general suites on main and manual runs; on a pull request only for a change to what is
   # particular to macOS there (macos?), because hosted macOS runners are scarce (docs/notes/ci-scope-selection.md). Paths:
@@ -30,10 +30,11 @@ module CiScope
     be/nfcxx_ldrt\.c\z|nfcxx\z|
     scripts/(?:nfcxx-(?:body|host-cflags|host-libs|gcc-plan|freestanding|freestanding-setup)|gcc-cc|host-sys|
       pathb-(?:ldrt|x87-thunks))\.rb\z|
+    tools/pathb-cg/a64|tests/pathb-cg/apple|
     tests/(?:run\.sh\z|(?:builtins|trace|c|cxx-driver|lib|target)/))}nx
   # Elsewhere in what the job reads, a changed line that names macOS (the Mach-O branch of an emitter, the job itself).
   MACOS_WORD = /darwin|macos|__APPLE__|mach-o/in
-  MACOS_READS = %w[be scripts lib tests/cases .github/workflows/ci.yml].freeze
+  MACOS_READS = %w[be scripts lib tools/pathb-cg tests/cases .github/workflows/ci.yml].freeze
   PATHB_JOBS = %w[pathb-test].freeze
   # The bc2cpp jobs of ci.yml: required whenever bc2cpp_changed is true (or on a manual run).
   BC2CPP_JOBS = %w[mrbc-rb mrbbc-worlds mrbc-snapshot].freeze
@@ -41,6 +42,8 @@ module CiScope
   MRBBC_JOBS = %w[mrbbc].freeze
   # The OCaml front end's suite of ci.yml (tests/ocamlbc): required whenever its filter reports a change (or on a manual run).
   OCAMLBC_JOBS = %w[ocamlbc].freeze
+  # The Rust route's suites of ci.yml (tests/mrustc): required whenever its filter reports a change (or on a manual run).
+  MRUSTC_JOBS = %w[mrustc].freeze
   # The bc2cpp self build: selected like BC2CPP_JOBS, except that a manual run starts it only with its self_aot input.
   SELF_AOT_JOB = 'bc2cpp-self-aot'
 
@@ -159,9 +162,14 @@ module CiScope
     unless %w[true false].include?(ocamlbc_changed)
       raise ArgumentError, 'ocamlbc selection output is missing or invalid'
     end
+    mrustc_changed = outputs['mrustc_changed']
+    unless %w[true false].include?(mrustc_changed)
+      raise ArgumentError, 'mrustc selection output is missing or invalid'
+    end
 
     [[FULL_JOBS, full], [MACOS_JOBS, macos], [PATHB_JOBS, pathb], [BC2CPP_JOBS, bc2cpp_changed],
-     [MRBBC_JOBS, mrbbc_changed], [OCAMLBC_JOBS, ocamlbc_changed]].each do |names, enabled|
+     [MRBBC_JOBS, mrbbc_changed], [OCAMLBC_JOBS, ocamlbc_changed],
+     [MRUSTC_JOBS, mrustc_changed]].each do |names, enabled|
       expected = enabled == 'true' ? 'success' : 'skipped'
       names.each do |name|
         actual = needs.fetch(name, {})['result']

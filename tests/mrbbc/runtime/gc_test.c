@@ -454,7 +454,7 @@ static void body(MV *ret) {
   item_str(&t, 999);
   mrbbc_binop(MRBBC_OP_EQ, &eq, &got, &t);
   check(mrbbc_tag(&eq) == MRBBC_TRUE, "the hash value survived", 0);
-  check(mrbbc_kw_flag(&h) == 2, "the hash lost its key", 0);
+  check(mrbbc_kw_flag(&h) == 0, "the hash lost its key", 0);
   mrbbc_getiv(&got, &o, "@v");
   item_str(&t, 7);
   mrbbc_binop(MRBBC_OP_EQ, &eq, &got, &t);

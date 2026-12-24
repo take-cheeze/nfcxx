@@ -61,6 +61,10 @@ std::string asm_class(const Ty &t);
 std::string ptx_type(const Ty &t);
 std::string mem_type(const Ty &t);
 std::string bits_type(const Ty &t);
+// A __constant__ or __device__ variable of the CUDA rewriter (runtime_variable): the host looks it up by name.
+inline bool host_variable(const std::string &name) {
+  return name.rfind("__nfcxx_cvar_", 0) == 0 || name.rfind("__nfcxx_dvar_", 0) == 0;
+}
 std::string ptx_sym(const std::string &name);
 // The PTX symbol of the string constant name (the Ruby's ptx_sym(STRING_PREFIX + name)).
 std::string string_const_sym(const std::string &name);

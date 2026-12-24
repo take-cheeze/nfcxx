@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # -fborrowck (the driver's flag; scripts/pathb-cc.rb --borrow-gate, docs/notes/pathb-borrowck.md, "Driver").
 # The checker runs before each Path B compile and ends the build on a lifetime error; a refused construct is a note,
-# and the program is built unchecked. Without the flag nothing changes. The compile cache refuses the flag.
+# and the program is built unchecked. Without the flag nothing changes. The compile cache keeps checked objects apart.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 nfcxx=./nfcxx
@@ -41,9 +41,22 @@ if $nfcxx -fborrowck "$cases/refused.cpp" "$cases/callee.cpp" -o "$tmp/refused" 
     || bad "refused construct: no note"
 else bad "refused construct did not build"; cat "$tmp/err"; fi
 
-# 7. The compile cache refuses the flag, since a cached object would not be checked.
-if $nfcxx -fborrowck --cache="$tmp/cache" "$cases/ok.cpp" -o "$tmp/cached" 2>"$tmp/err"; then bad "--cache accepted -fborrowck"
-elif grep -q 'not run with the compile cache' "$tmp/err"; then ok "the compile cache refuses -fborrowck"; else bad "cache refusal: no message"; cat "$tmp/err"; fi
+# 7. The compile cache keeps a checked object under its own key: one built without the flag is not taken back with it, one that was
+# checked is, and a failed check stores nothing.
+cached() { $nfcxx "$@" --cache="$tmp/cache" --cache-log="$tmp/cache.log" -o "$tmp/cached.o" 2>"$tmp/err"; }
+for c in ok dangle; do
+  : > "$tmp/cache.log"
+  cached -c "$cases/$c.cpp" && cached -c "$cases/$c.cpp" || bad "cache: $c.cpp did not build without the flag"
+  grep -q '^hit' "$tmp/cache.log" || bad "cache: $c.cpp was not kept without the flag"
+done
+: > "$tmp/cache.log"
+if cached -fborrowck -c "$cases/dangle.cpp" || cached -fborrowck -c "$cases/dangle.cpp"; then bad "cache: a dangling pointer was built"
+elif grep -q '^hit' "$tmp/cache.log"; then bad "cache: an unchecked object was taken back"
+else ok "the compile cache gives back no unchecked object"; fi
+: > "$tmp/cache.log"
+if cached -fborrowck -c "$cases/ok.cpp" && ! grep -q '^hit' "$tmp/cache.log" && cached -fborrowck -c "$cases/ok.cpp" && grep -q '^hit' "$tmp/cache.log"
+then ok "the compile cache gives back a checked object"
+else bad "cache: a checked object was not taken back"; cat "$tmp/cache.log" "$tmp/err"; fi
 
 # 8. [[nfcxx::unchecked]] opts a function out: its lifetime error is not reported, and it is named on standard error.
 if $nfcxx -fborrowck "$cases/unchecked_attr.cpp" -o "$tmp/unchk" 2>"$tmp/err" && grep -q 'unchecked: .*not checked' "$tmp/err"; then
@@ -149,5 +162,61 @@ for c in bind_ok libc_process conditional_temporaries libc_convert; do
     else ok "$c.cpp is checked"; fi
   else bad "$c.cpp did not build and run"; cat "$tmp/err"; fi
 done
+
+# Valid C++ that was reported once (docs/notes/pathb-borrowck.md, "Valid C++"), and the wrong programs next to it.
+if $nfcxx -fborrowck "$cases/valid_cxx.cpp" -o "$tmp/vcx" 2>"$tmp/err" && "$tmp/vcx"; then
+  if grep -q 'borrow check not run' "$tmp/err"; then bad "valid_cxx.cpp: refused by the gate"; cat "$tmp/err"
+  else ok "arrays set in loops, jumps into a scope, references to temporaries and thrown pointers are no errors"; fi
+else bad "valid_cxx.cpp did not build and run"; cat "$tmp/err"; fi
+# The front end crashes on this one, with or without the flag: gcc builds it, and a note says that it was not checked.
+if $nfcxx -fborrowck "$cases/throw_braces.cpp" -o "$tmp/thb" 2>"$tmp/err" && "$tmp/thb"; then ok "a program that only gcc builds is no error"
+else bad "throw_braces.cpp did not build and run"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/own_new.cpp" -o "$tmp/own" 2>"$tmp/err" && "$tmp/own"; then ok "the program's own operator new and delete, and atomics with a dropped result, build"
+else bad "own_new.cpp did not build and run"; cat "$tmp/err"; fi
+while read -r c want; do
+  if $nfcxx -fborrowck "$cases/$c.cpp" -o "$tmp/$c" 2>"$tmp/err"; then bad "$c.cpp was built"
+  elif grep -q "$want" "$tmp/err"; then ok "$c.cpp fails the build ($want)"; else bad "$c.cpp: no '$want'"; cat "$tmp/err"; fi
+done <<'LIST'
+jump_uninit uninitialized: x
+ref_temp_past use-after-scope: tmp
+ref_temp_call inactive-loan: .*pass
+catch_object return-local-address: exception object
+throw_temp_past use-after-scope: tmp
+member_temp_past use-after-scope: tmp
+member_ptr_temp use-after-scope: tmp
+LIST
+
+# A local that only some path to its read sets: an error with -fborrowck-init, not with -fborrowck.
+if $nfcxx -fborrowck "$cases/maybe_uninit.cpp" -o "$tmp/mu" 2>"$tmp/err" && "$tmp/mu"; then ok "a local that may be set builds with -fborrowck"
+else bad "maybe_uninit.cpp did not build and run"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck-init "$cases/maybe_uninit.cpp" -o "$tmp/mui" 2>"$tmp/err"; then bad "maybe_uninit.cpp was built with -fborrowck-init"
+elif grep -q 'uninitialized: x' "$tmp/err"; then ok "a local that may not be set fails the build with -fborrowck-init"; else bad "maybe_uninit.cpp: no diagnostic"; cat "$tmp/err"; fi
+
+# -fborrowck=warn: the error is printed and the program is built; a refused construct says nothing.
+if $nfcxx -fborrowck=warn "$cases/dangle.cpp" -o "$tmp/w1" 2>"$tmp/err" && [ -x "$tmp/w1" ] && grep -q 'warning: borrow check' "$tmp/err" && grep -q 'use-after-scope: x' "$tmp/err"
+then ok "-fborrowck=warn warns and builds"; else bad "-fborrowck=warn on dangle.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck=warn -c "$cases/refused.cpp" -o "$tmp/w2.o" 2>"$tmp/err" && [ -s "$tmp/w2.o" ] && [ ! -s "$tmp/err" ]
+then ok "-fborrowck=warn says nothing of a refused construct"; else bad "-fborrowck=warn on refused.cpp"; cat "$tmp/err"; fi
+
+# A failed check leaves the object that was there, and no other file.
+mkdir "$tmp/keep"; echo old > "$tmp/keep/x.o"
+$nfcxx -fborrowck -c "$cases/dangle.cpp" -o "$tmp/keep/x.o" 2>/dev/null && bad "dangle.cpp was built"
+if [ "$(cat "$tmp/keep/x.o")" = old ] && [ "$(ls "$tmp/keep")" = x.o ]; then ok "a failed check leaves the output as it was"
+else bad "a failed check changed the output"; ls -l "$tmp/keep"; fi
+
+# Every route of the driver checks: its plan, the general route (which another NFCXX_ variable selects), several sources, an
+# explicit --backend=pathb and --freestanding.
+echo 'int g() { return 0; }' > "$tmp/g.cpp"
+route() {
+  local what=$1; shift
+  if "$@" -fborrowck "$cases/dangle.cpp" -o "$tmp/route" 2>"$tmp/err"; then bad "$what: a dangling pointer was built"
+  elif grep -q 'use-after-scope: x' "$tmp/err" && ! grep -q 'did not build' "$tmp/err"; then ok "$what: checked"
+  else bad "$what: no diagnostic, or gcc was tried"; cat "$tmp/err"; fi
+}
+route "general route" env NFCXX_TEST_UNKNOWN=1 $nfcxx
+route "two sources" $nfcxx "$tmp/g.cpp"
+route "two sources, general route" env NFCXX_TEST_UNKNOWN=1 $nfcxx "$tmp/g.cpp"
+route "--backend=pathb" $nfcxx --backend=pathb
+route "--freestanding" $nfcxx --backend=pathb --freestanding
 
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

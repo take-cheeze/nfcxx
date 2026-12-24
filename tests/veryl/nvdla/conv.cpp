@@ -37,33 +37,35 @@
 // address behind it was the longest path.
 // The weights begin at row weight_row, of 8 * KERNELS bytes each. clip is up to 30, shift up to 31, bias_shift up to 16. |sum| has to be
 // below 2**30, as it is with less than 2**16 weights a kernel.
+// The kernels' operands begin at first_kernel, the output at out[first_out], both multiples of 8. corner may have a place in feature added.
 extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_t operand[], int8_t out[], int16_t w, int16_t h,
                      int16_t line, int16_t surface, int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy,
                      int16_t left, int16_t top, int16_t ow, int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip,
                      uint8_t bias_shift, uint8_t shift, bool relu, int16_t weight_row, bool depthwise, bool max,
-                     int16_t step_row, int16_t corner) {
+                     int16_t step_row, int16_t corner, int16_t first_kernel, int16_t first_out) {
     // What to add before a shift right by clip that rounds halves away from 0: to a sum below 0 one less.
     int32_t half = kernels > 0; // 1; written so, the compiler makes a shift by a variable of these, which the generator does not take
     SHIFT(half, <<, clip)
     half = half >> 1;
     const int32_t half_below = clip != 0 ? half - 1 : 0;
     int16_t origin = corner; // the first atom of the group's input
-    int16_t s = kw, r = kh, a = atoms, x = ow, y = oh, k = 0;   // counters, but for k down to 1
+    int16_t s = kw, r = kh, a = atoms, x = ow, y = oh, k = first_kernel; // counters, but for k down to 1
     int16_t col = -left, row = -top, col0 = -left, row0 = -top; // in the input, of this step and of the kernel's corner
     int16_t at = corner, at_line = corner, at_atom = corner, at_x = corner, at_y = corner; // atoms: this one, where its loops began
     int16_t step = (kernels < 8 ? kernels : 8) >> LOG_KERNELS;
     int16_t wt = weight_row, wt_k = weight_row, wt_group = weight_row; // rows of the weights: this one, this kernel's first, the group's
-    int16_t to = 0, to_surface = 0, rest = kernels - KERNELS; // the kernels after these
+    int16_t to = first_out, to_surface = first_out, rest = kernels - KERNELS; // the kernels after these
     bool first = true, done = false;
     // What one step leaves for the next one to go on with is in a register, so these cut the arithmetic into shorter paths. The
     // number is how many steps ago the step began that a value belongs to; `done5` ends the loop when the last one is through.
     bool first1 = false, done1 = false, done2 = false, done3 = false, done4 = false, done5 = false;
-    int16_t k1 = 0, k2 = 0, to1 = 0, to2 = 0, to3 = 0, to4 = 0, to5 = 0;
+    int16_t k1 = 0, k2 = 0, to1 = first_out, to2 = first_out, to3 = first_out, to4 = first_out, to5 = first_out; // written from the start on
 #define STATE(N) \
     int32_t sum##N = 0, acc##N = 0, clipped##N = 0, bias##N = 0, factor##N = 0, magnitude##N = 0; \
     int16_t scale##N = 0, scale4##N = 0; \
     bool minus##N = false;
     EACH(STATE)
+    int32_t half1 = 0, half_below1 = 0; // the two above in registers, else their shift is in one path with the sum's; first used by the third step
     while (!done5) {
         // From the last to the first, since each reads what the one before it left in the step before.
         const int32_t store_at = to5, param = k2 * 2;
@@ -92,7 +94,7 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         scale4##N = scale##N;
         EACH(BIAS)
 #define CLIP(N) \
-        const int32_t round##N = acc##N < 0 ? half_below : half; \
+        const int32_t round##N = acc##N < 0 ? half_below1 : half1; \
         int32_t c##N = acc##N + round##N; \
         SHIFT(c##N, >>, clip) \
         clipped##N = c##N; \
@@ -101,6 +103,7 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         bias##N = b##N; \
         scale##N = operand[param + N * 2 + 1];
         EACH(CLIP)
+        half1 = half, half_below1 = half_below;
 #define ACCUMULATE(N) /* a maximum is of one product a step, which 16 bits hold */ \
         const bool keep##N = max && !first1 && (int16_t)acc##N >= (int16_t)sum##N; \
         const int32_t before##N = first1 || max ? 0 : acc##N; \

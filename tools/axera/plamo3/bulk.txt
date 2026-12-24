@@ -1,0 +1,32 @@
+en	会議は来週の月曜日に変更されました。
+en	この電車は次の駅で快速列車の通過を待ちます。
+en	申し訳ありませんが、本日の受付は終了しました。
+en	新しいソフトウェアの更新により、起動時間が大幅に短くなりました。
+en	雨が降りそうなので、傘を持って行ったほうがいいですよ。
+en	この料理は地元で採れた野菜だけを使っています。
+en	ご注文の商品は三日以内に発送されます。
+en	図書館の自習室は午後九時まで利用できます。
+en	彼女は毎朝六時に起きて、公園を一時間走ります。
+en	来月から駐車場の料金が値上がりします。
+en	このアプリでは、写真を撮るだけで植物の名前がわかります。
+en	台風の接近に伴い、明日の授業はすべて休講となります。
+en	お客様の個人情報は厳重に管理しております。
+en	この橋は百年以上前に建てられ、今も使われています。
+en	エレベーターの点検のため、階段をご利用ください。
+en	子どもたちは夏休みに祖父母の家で過ごすのを楽しみにしています。
+ja	The museum offers free admission on the first Sunday of every month.
+ja	Please keep your ticket until you leave the station.
+ja	Our office will be closed during the national holidays.
+ja	The new bridge reduced the travel time between the two towns by half.
+ja	He forgot his umbrella on the train and had to buy a new one.
+ja	The recipe calls for two eggs, a cup of flour and a pinch of salt.
+ja	Customers can return items within thirty days with a receipt.
+ja	The concert was postponed because the singer caught a cold.
+ja	Remember to back up your files before installing the update.
+ja	The hotel provides a shuttle bus to the airport every hour.
+ja	Scientists discovered a new species of frog in the rainforest.
+ja	The library has extended its opening hours during the exam period.
+ja	Please turn off your phone before the movie starts.
+ja	The team celebrated its first victory of the season last night.
+ja	Fresh bread is baked here every morning before sunrise.
+ja	The park will host a fireworks festival this Saturday evening.

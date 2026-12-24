@@ -33,6 +33,38 @@ static int wrong(const Layer &l, const int8_t *expected) {
     return count;
 }
 
+#ifdef STRESS
+// All multipliers busy with random numbers while the CPU reads and writes the SDRAM: what takes the most current. A build whose SDRAM clock had
+// too little margin passed the BIOS's test and stopped here at once. Returns how many words were wrong.
+static int stress(Ran &ran) {
+    uint32_t *const words = (uint32_t *)feature;
+    const auto value = [](uint32_t i) { i *= 0x2c1b3c6d, i ^= i >> 12; return i * 0x297a2d39; };
+    enum { COUNT = 1 << 18 };
+    for (int i = 0; i < COUNT; i++) words[i] = value(i);
+    flush_cpu_dcache();
+    // One output after the other of a kernel of 8 rows of 64, all in the input: 131072 steps for 256 of them.
+    Run r = {};
+    r.arg_w = 64, r.arg_h = 8, r.arg_line = r.arg_surface = 64, r.arg_atoms = 1, r.arg_kernels = KERNELS, r.arg_kw = 64, r.arg_kh = 8;
+    r.arg_ow = r.arg_oh = 16, r.arg_out_surface = 256, r.arg_clip = 8;
+    r.dma_feature_base = r.dma_weight_base = r.dma_operand_base = r.dma_out_base = (uint32_t)words;
+    r.dma_feature_load = FEATURES, r.dma_weight_load = WEIGHTS, r.dma_operand_load = OPERANDS * 2, r.dma_wait = 2;
+    execute(r, ran), finish(ran);
+    r.dma_feature_load = r.dma_weight_load = r.dma_operand_load = 0;
+    execute(r, ran);
+    int bad = 0;
+    for (int pass = 0; pass < 12; pass++) {
+        for (int i = 0; i < COUNT; i++) {
+            if (i % 1024 == 0 && conv_ready_read()) conv_start_write(1), ran.runs++;
+            if (pass & 1) words[i] = value(i + pass);
+            else bad += words[i] != value(pass ? i + pass - 1 : i);
+        }
+        flush_cpu_dcache();
+    }
+    finish(ran);
+    return bad;
+}
+#endif
+
 extern "C" void hellocpp(void);
 void hellocpp(void) {
     timer0_en_write(0);
@@ -71,6 +103,13 @@ void hellocpp(void) {
         }
         expected += l.out_bytes();
     }
+#ifdef STRESS
+    uart_sync();
+    Ran ran;
+    const int errors = stress(ran);
+    printf("%s: %d words wrong in the SDRAM while the module computed %lu cycles\n", errors || !ran.ok ? "FAIL" : "ok", errors, (unsigned long)ran.steps);
+    bad += errors || !ran.ok;
+#endif
     printf("%s: %d layers, %d wrong, %d were split\n", bad ? "FAIL" : "ok", LAYERS - FIRST, bad, split);
     printf("%s\nEND" RUN "\n", bad ? "TEST FAILED" : "TEST PASSED");
     for (;;) {}

@@ -1,0 +1,60 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Pipes, IO.popen, child redirections, ENV writes, fork, syscall and JSON of the hosted mrbbc runtime against CRuby's: each
+# program of tests/mrbbc/host_io, built for the 8- and 4-byte value layouts on libuv and once on the POSIX host layer with a
+# collection before every allocation, must print what CRuby prints and leave the same files.
+#
+#   bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb [NAME...]
+require 'open3'
+require 'rbconfig'
+require 'tmpdir'
+require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
+
+root = File.expand_path('../..', __dir__)
+programs = Dir[File.join(root, 'tests/mrbbc/host_io/*.rb')].sort
+programs.select! { |path| ARGV.include?(File.basename(path, '.rb')) } unless ARGV.empty?
+abort 'no such program' if programs.empty?
+
+run = lambda do |command, dir, env = {}|
+  Dir.mkdir(dir)
+  out, err, status = Open3.capture3({ 'LANG' => 'C.UTF-8', **env }, *command, chdir: dir)
+  [out, err, status.exitstatus]
+end
+
+# MRBBC_HOST_BACKEND picks the host layer of a build, so the POSIX one is a process of its own
+if ENV['HOST_IO_BUILD']
+  source, output, value = ENV['HOST_IO_BUILD'].split("\n")
+  ScriptWorldMrbbcBuild.build(sources: [source], output: output, value: value)
+  exit
+end
+
+ScriptWorldMrbbcBuild.ensure_lower
+checks = 0
+Dir.mktmpdir('mrbbc-host-io') do |dir|
+  jobs = programs.product([%w[8 libuv], %w[4 libuv], %w[8 posix]])
+  built = jobs.each_slice(3).flat_map do |slice|
+    slice.map do |path, (value, backend)|
+      name = "#{File.basename(path, '.rb')}-#{value}-#{backend}"
+      Thread.new do
+        exe = File.join(dir, name)
+        log, status = Open3.capture2e({ 'HOST_IO_BUILD' => [path, exe, value].join("\n"), 'MRBBC_HOST_BACKEND' => backend },
+                                      RbConfig.ruby, __FILE__)
+        raise "#{name}: #{log}" unless status.success?
+        [path, name, exe, backend]
+      end
+    end.map(&:value)
+  end
+  built.each do |path, name, exe, backend|
+    want = run.call([RbConfig.ruby, '-W0', path], File.join(dir, "#{name}-ruby"))
+    raise "reference #{name}: #{want}" unless want[2].zero?
+    got = run.call([exe], File.join(dir, "#{name}-run"), backend == 'posix' ? { 'MRBBC_GC_THRESHOLD' => '1' } : {})
+    if got != want
+      File.write(File.join(dir, 'want'), want.join("\n"))
+      File.write(File.join(dir, 'got'), got.join("\n"))
+      raise "#{name}:\n#{Open3.capture2('diff', File.join(dir, 'want'), File.join(dir, 'got')).first}"
+    end
+    checks += 1
+  end
+end
+puts "host I/O: #{checks} checks passed (#{programs.size} programs)"

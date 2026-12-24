@@ -975,7 +975,7 @@ void Asm::directive(std::string_view d) {
 					put_uleb(cur->data, (uint64_t)v.c);
 				continue;
 			}
-			if (arch == Arch::RISCV64)
+			if (arch == Arch::RISCV64 && (sign || !v.add || !v.sub))
 				refuse("LEB128 of symbols");
 			Frag f;
 			f.kind = sign ? Frag::Sleb : Frag::Uleb;

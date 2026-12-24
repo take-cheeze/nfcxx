@@ -1,8 +1,7 @@
 # frozen_string_literal: true
 # The translator's functions lowered in several processes (scripts/monomir-to-pathb.rb, a first build: MONOMIR_PARTS).
-# CRuby's (fork, pipes and Marshal), so it is a file of its own that the driver loads with -r; the translator built with
-# mrbbc has a stub that is never called (scripts/monomir-no-cache.rb), and without this file the functions are lowered
-# one after another.
+# A file of its own, which the driver loads with -r into a CRuby translator and the translator built with mrbbc has in it
+# (its runtime has fork, pipes and Marshal); without it the functions are lowered one after another.
 module MonomirParallel
   # Lowers functions[i] for i in bodies with lower_one, in `jobs` processes, and appends the lines to `lines` in the
   # functions' order. True when done; false when a child failed and nothing was appended.
@@ -11,7 +10,8 @@ module MonomirParallel
 
   bins = Array.new(jobs) { [] }
   sizes = Array.new(jobs, 0)
-  bodies.sort_by { |i| -functions[i][:body].bytesize }.each do |i|
+  # (with the index: the shares, and so what a function is lowered after, are the same in every Ruby)
+  bodies.sort_by { |i| [-functions[i][:body].bytesize, i] }.each do |i|
     g = sizes.index(sizes.min)
     bins[g] << i
     sizes[g] += functions[i][:body].bytesize

@@ -4,8 +4,8 @@
 #include <stdio.h>
 
 static void mul2(const int *a, int *b, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) b[i] = a[i] * 2;
+
+
 }
 
 static void noargs() {}

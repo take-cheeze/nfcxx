@@ -8,7 +8,7 @@ bc2cpp = File.join(root, 'scripts/bc2cpp')
 
 Dir.mktmpdir('slot-bytecode') do |dir|
   {
-    'luac' => 'lua54_lower', 'cnut' => 'sq_lower', 'mpy' => 'mpy_lower', 'qjsbc' => 'qjs_lower'
+    'luac' => 'lua54_lower', 'cnut' => 'sq_lower', 'mpy' => 'mpy_lower'
   }.each do |extension, executable|
     input = File.join(dir, "invalid input.#{extension}")
     File.binwrite(input, 'invalid bytecode')
