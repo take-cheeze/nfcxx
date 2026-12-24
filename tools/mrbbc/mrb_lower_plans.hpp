@@ -23,6 +23,19 @@ bool core_class_scope(const Shared &sh, const mrb::Irep &irep) {
   return false;
 }
 
+// Whether irep is code of a module in a program with a subclass of Array, String or Hash, which may include it: its self may be
+// a core value.
+bool core_mixin_scope(const Shared &sh, const mrb::Irep &irep) {
+  if (sh.hash_subclass_bodies.empty()) return false;
+  const auto it = sh.lexical.find(&irep);
+  if (it == sh.lexical.end() || it->second.empty()) return false;
+  for (const mrb::Irep *body : sh.module_bodies) {
+    const auto b = sh.lexical.find(body);
+    if (b != sh.lexical.end() && b->second == it->second) return true;
+  }
+  return false;
+}
+
 // The last segment of a cref ("Outer::Inner", "A|B": "Inner", "B"): the name a superclass constant gives.
 std::string cref_last(const std::string &cref) {
   const std::size_t at = cref.find_last_of(":|");
@@ -1839,7 +1852,6 @@ struct RomVal {
 // defines once is that definition's value (rom_def_at).
 bool rom_consts_stable(Shared &sh) {
   if (sh.rom_consts_ok >= 0) return sh.rom_consts_ok != 0;
-  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
   bool ok = sh.root != nullptr && !g_module_mode && !sh.private_constants;
   for (const char *hook : {"const_missing", "remove_const", "const_set"})
     if (sh.defined.count(hook) != 0 || sh.in_class.count(hook) != 0 || sh.top.count(hook) != 0) ok = false;
@@ -1848,10 +1860,8 @@ bool rom_consts_stable(Shared &sh) {
   while (ok && !todo.empty()) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
-    for (const mrb::Insn &in : decode_lowered(*irep)) {
-      if (is_send(in.op) && banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0)
-        ok = false;
-    }
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) ok = ok && const_rebind(*irep, insns, i).empty();
     for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
   }
   if (ok) {
