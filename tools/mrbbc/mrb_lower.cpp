@@ -1306,6 +1306,10 @@ std::map<int, const mrb::Irep *> g_cf_body_of;    // a method number -> its body
 // kCoreSuper's). g_subclass_unknown: some class the gate refuses, which may be a subclass of any class.
 std::map<std::string, std::vector<std::string>> g_class_chain;
 bool g_subclass_unknown = false;
+// The names that a subclass of Array may answer with the program's method (its own, a module's or an alias), for ary_index_core;
+// unknown: the subclasses are not known, so any name the program defines (type_class_prepare).
+bool g_ary_sub_unknown = true;
+std::set<std::string> g_ary_sub_names;
 
 int ty_inst_join(int a, int b) {
   if (a == b) return a;
@@ -1793,16 +1797,10 @@ bool emit_flt_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
 constexpr int kGcAry = 2;
 constexpr int kTagAry = 5;
 bool ary_index_inline() { return word_layout() ? g_value_bytes == g_pointer_bytes : g_pointer_bytes == 8; }
-// Whether a site indexes a plain Array inline. The runtime's GETIDX and SETIDX take it before any program or native method of
-// the name, so a definition changes nothing for it; the size builds leave the code out of a program that has one. An Array
-// with a class of its own (MULTI_SUBCLASS) may answer with that definition: see ary_index_own.
+// Whether a site indexes an Array inline. The runtime's GETIDX and SETIDX take it before any program or native method of
+// the name but one of a subclass of Array (ary_index_core), so another definition changes nothing; the size builds leave the code out of a program that has one.
 bool ary_index_plain(const Shared &sh, const std::string &name) {
   return ary_index_inline() && (!g_shared_dispatch || (sh.defined.count(name) == 0 && sh.native_names.count(name) == 0));
-}
-// Whether an Array may have a method `name` of its own: a program's subclass of Array, or an Array with singleton methods
-// (mrbbc_ary_own). The inline code then leaves those to the runtime (open_if_no_own_class).
-bool ary_index_own(const Shared &sh, const std::string &name) {
-  return sh.defined.count(name) != 0 || sh.native_names.count(name) != 0;
 }
 // the IR type of an index and of an Array's length
 std::string ary_ity() { return word_layout() ? wty() : i64ty(); }
@@ -1834,18 +1832,6 @@ std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) {
   c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
   opened += 1;
   return p;
-}
-
-// Opens an `if` block that runs when the Array p has no class of its own (GCHdr.multi, bits 2 and 3 of the flags byte, is not
-// MULTI_SUBCLASS), adding it to `opened`.
-void open_if_no_own_class(Ctx &c, const std::string &p, int &opened) {
-  const std::string fp = c.fresh(), f = c.fresh(), m = c.fresh(), plain = c.fresh();
-  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
-  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
-  c.line("(let " + m + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 12)))");
-  c.line("(let " + plain + " bool (ne unsigned_char " + m + " (const unsigned_char 12)))");
-  c.line("(if " + plain + " (then");
-  opened += 1;
 }
 
 // Opens an `if` block that runs when the value at addr is an Integer of the inline range (a small one in a word layout),
@@ -1904,12 +1890,13 @@ void emit_ary_fitem(Ctx &c, const std::string &p, const std::string &e, const st
                     const std::string &done);
 
 // dst = recv[idx] when recv is an Array and idx an Integer (in range: an index out of it gives nil, on the slow path),
-// then a jump to `done`. `idx` empty: the index is the constant idx_const (>= 0, GETIDX0's 0). own: ary_index_own.
-void emit_ary_get(Ctx &c, const std::string &dst, const std::string &recv, const std::string &idx, long long idx_const,
-                  const std::string &done, bool own, const Unboxed *give = nullptr, bool fitems = false) {
+// then a jump to `done`. `idx` empty: the index is the constant idx_const (>= 0, GETIDX0's 0).
+void ary_index_core(Ctx &c, const Shared &sh, const std::string &name, const std::string &p, int &opened);
+void emit_ary_get(Ctx &c, const Shared &sh, const std::string &dst, const std::string &recv, const std::string &idx, long long idx_const,
+                  const std::string &done, const Unboxed *give = nullptr, bool fitems = false) {
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
-  if (own) open_if_no_own_class(c, p, opened);
+  ary_index_core(c, sh, "[]", p, opened);
   const std::string i = idx.empty() ? "(const " + ary_ity() + " " + num(idx_const) + ")" : open_if_index(c, idx, opened);
   std::string off;
   const std::string e = open_if_element(c, p, i, idx.empty(), opened, &off);
@@ -1919,13 +1906,29 @@ void emit_ary_get(Ctx &c, const std::string &dst, const std::string &recv, const
   close_ifs(c, opened);
 }
 
+// Opens an `if` block that runs when the Array at p is not of a program subclass that has the name (mrbrt.c's MULTI_SUBCLASS,
+// bits 2 and 3 of the flags). No test where the program has no such class or no method of the name.
+void ary_index_core(Ctx &c, const Shared &sh, const std::string &name, const std::string &p, int &opened) {
+  // (sdef_consts: an Array constant with singleton methods has a class of its own too, mrbbc_ary_own)
+  if (g_ary_sub_unknown || !sh.sdef_consts.empty()
+          ? sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && !sh.dyn_names
+          : g_ary_sub_names.count(name) == 0)
+    return;
+  std::string fp = c.fresh(), f = c.fresh(), m = c.fresh(), core = c.fresh();
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + m + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 12)))");
+  c.line("(let " + core + " bool (ne unsigned_char " + m + " (const unsigned_char 12)))");
+  c.line("(if " + core + " (then");
+  ++opened;
+}
+
 // recv[idx] = val when recv is an Array that is not frozen and idx an Integer in range, then a jump to `done` (an index
 // past the end grows the Array, and a frozen one raises FrozenError: both on the slow path).
-void emit_ary_set(Ctx &c, const std::string &recv, const std::string &idx, const std::string &val, const std::string &done,
-                  bool own) {
+void emit_ary_set(Ctx &c, const Shared &sh, const std::string &recv, const std::string &idx, const std::string &val, const std::string &done) {
   int opened = 0;
   const std::string p = open_if_ary(c, recv, opened);
-  if (own) open_if_no_own_class(c, p, opened);
+  ary_index_core(c, sh, "[]=", p, opened);
   std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
   c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
   c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");

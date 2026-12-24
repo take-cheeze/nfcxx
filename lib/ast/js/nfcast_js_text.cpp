@@ -850,7 +850,7 @@ struct JsonOut {
       if (len > 0) newline(depth - 1);
       out.push_back(']');
     } else {
-      std::vector<Value> keys;
+      Values keys;
       if (!I.own_keys(o, keys, true, true, false)) return false;
       out.push_back('{');
       bool any = false;

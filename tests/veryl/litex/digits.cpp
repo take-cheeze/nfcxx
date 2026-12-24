@@ -93,6 +93,6 @@ void hellocpp(void) {
            stopped, right);
     printf("digits: %lu cycles an image from the SDRAM and back, %lu of them the kernel; %lu for the first with the tables; the CPU %lu\n",
            (unsigned long)(all / IMAGES), (unsigned long)kernel, (unsigned long)first, (unsigned long)cpu);
-    printf("%s\nEND\n", ok ? "TEST PASSED" : "TEST FAILED");
+    printf("%s\nEND" RUN "\n", ok ? "TEST PASSED" : "TEST FAILED");
     for (;;) {}
 }

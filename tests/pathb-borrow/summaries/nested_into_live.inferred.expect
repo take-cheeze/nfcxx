@@ -1,0 +1,3 @@
+1
+inferred: (call-effects "f" (returns void (into 0 0 0 (from-arg 1 0 exclusive)) (held 0 0 write)) (nothrow) (noescape) (closed) (args (read (struct "Q")) (addr int)))
+main: loan-conflict: y (Y)
