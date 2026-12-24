@@ -909,6 +909,26 @@ image; a new source starts from the last build's). `speed.rs` alone: 50.7 ms to 
 
 What is left is flat. The compiler's checks of its own MIR (`MIR_Validate`) are 12%, and stay.
 
+## The compiled translator again, and the end of a build
+
+Would the build's worker start faster compiled? Its start is not waited for: it has loaded 11 to 16 ms before its request, and
+the frontend takes as long with it starting beside as alone. What counts is the work, and there the translator built with mrbbc
+was behind (`speed.rs -O`, no cache, medians: 138 ms, its start of 3 ms included, against 132 for a loaded CRuby). A profile:
+
+- 26 ms were collections, of a heap that the process never needs smaller. `gc_first` of a helper (`scripts/nfcxx-mrbbc.rb`) is the
+  MiB allocated before the first one: 128 for the translator, 64 for `pathb-ssa-build`, which runs beside others of its kind.
+- A seventh was page faults. The runtime's pool now cuts its chunks from 2 MiB blocks backed by huge pages, once a program has
+  used 4 MiB (`POOL_BLOCKS` in `tests/mrbbc/runtime/mrbrt.c`).
+- 45 ms are regular expressions, of 643 patterns that take 2.4 ms at most. Left as it is.
+
+The translator: 138 ms to 121; the SSA step, which first builds and large edits run: 190 to 168. The output is the same. The
+driver keeps CRuby for the translation: a first build lowers in four processes (96 ms), for which the compiled one has no `fork`,
+and an edit needs the caches' hooks.
+
+A build no longer waits for two things at its end. The cache helper answers `link-store` before it copies the linked program: from
+the file it has opened, and it keeps the copy only if that file was not written to meanwhile. The build's directory is removed
+by a process of its own. An edit of a leaf function: 134 ms to 128 (34 pairs; `rm` is slow on the machine of the measurement).
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,

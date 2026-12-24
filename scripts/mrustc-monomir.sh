@@ -628,4 +628,10 @@ if [ "$link_status" -eq 0 ] && [ -n "${NFCXX_CACHE:-}" ] && [ -n "$cache_state" 
 fi
 session_learn
 warm_start
+# The program is in its place: the build does not wait for its directory's removal. (A shell that ignores a hangup, so that
+# a terminal which closes right after the build leaves no directory.)
+if [ "$link_status" -eq 0 ] && [ -n "$(trap -p EXIT)" ]; then
+  trap - EXIT
+  ( trap '' HUP; exec rm -rf "$tmp" ) </dev/null >/dev/null 2>&1 &
+fi
 exit "$link_status"

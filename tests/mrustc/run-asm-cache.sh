@@ -49,6 +49,8 @@ for src in "$root"/tests/mrustc/*.rs; do
       n=$(sed -n 's/^mrustc-asm-emit restored=\([0-9]*\) .*/\1/p' cache.log)
       restored=$((restored + ${n:-0}))
     fi
+    # (the cache helper copies the program after the build)
+    for _ in $(seq 100); do [ -n "$(find "$name.cache/mrustc/linked" -type f ! -name '.*' 2>/dev/null)" ] && break; sleep 0.02; done
     # (the whole-program entries: the object by the source's key, by its MIR, and the linked program)
     find "$name.cache/mrustc" -mindepth 1 -maxdepth 1 \( -name mir -o -name linked -o -regex '.*/[0-9a-f]+' \) -exec rm -rf {} +
     if [ $round = apart ]; then

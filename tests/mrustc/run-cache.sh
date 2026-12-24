@@ -409,4 +409,57 @@ learn_source 9 i64 three
 NFCXX_SESSION_MEMO=0 "$driver" --cache=learned --cache-log=cache.log learn/main.rs -o program -O
 [[ $(./program) == "26 three" && $(memo_inode) == "$inode" ]]
 ! grep -q '^mrustc-backend .* memo$' cache.log || { cat cache.log; exit 1; }
+
+# ---- the linked program's entry: copied after the build ----
+linked() { find "$1/mrustc/linked" -type f ! -name '.*' 2>/dev/null | wc -l; }
+linked_settled() {   # linked_settled CACHE COUNT
+  for _ in $(seq 200); do [ "$(linked "$1")" != "$2" ] || return 0; sleep 0.02; done
+  echo "$(linked "$1") linked programs in $1, not $2"; exit 1
+}
+echo 'fn main() { println!("copied"); }' >main.rs
+"$driver" --cache=copies main.rs -o program -O
+linked_settled copies 1
+cmp program copies/mrustc/linked/*
+[ -x "$(echo copies/mrustc/linked/*)" ]
+rm program
+"$driver" --cache=copies main.rs -o program -O
+[[ $(./program) == copied && $(linked copies) == 1 ]]
+[ -z "$(find copies/mrustc/linked -name '.link-*')" ] || { echo "a staged copy is left"; exit 1; }
+# A program that is large enough to be changed while it is copied: one that is written to is not stored, one whose name is
+# taken by another file is stored as it was. The answer does not wait for the copy, and neither does a reader of its errors.
+cat >copy.rb <<'EOF'
+require "digest"
+root, how = ARGV
+Dir.mkdir("tmp-#{how}")
+File.write("tmp-#{how}/crates", "#{File.expand_path("main.rs")}\n")
+program = File.expand_path("large-#{how}")
+File.binwrite(program, "program " * (16 << 20))
+before = Digest::SHA256.file(program).hexdigest
+errors, errors_end = IO.pipe
+helper = IO.popen(["ruby", "--disable-gems", "#{root}/scripts/mrustc-cache.rb", "--session", err: errors_end], "r+b")
+errors_end.close
+args = ["link-store", File.expand_path("large-cache-#{how}"), File.expand_path("tmp-#{how}"), "a-key"]
+helper.write([args.size, "", "", "", program, "mold", "/bin/sh", *args].map { |s| "#{s}\0" }.join)
+helper.flush
+abort "no answer" unless helper.gets == "\n"
+case how
+when "written" then File.open(program, "r+b") { |f| f.write("another ") }
+when "replaced"
+  File.binwrite("#{program}.new", "new")
+  File.rename("#{program}.new", program)
+end
+helper.close_write
+abort "errors: #{errors.read}" unless errors.read.empty?
+early = Dir["large-cache-#{how}/mrustc/linked/*"].empty?
+helper.close
+entries = Dir["large-cache-#{how}/mrustc/linked/*"]
+left = Dir.children("large-cache-#{how}/mrustc/linked").size - entries.size
+abort "#{how}: a staged copy is left" unless left.zero?
+abort "#{how}: the errors' reader waited for the copy" unless early
+if how == "written" then abort "stored a program that was written to" unless entries.empty?
+else abort "#{how}: not the program that was linked" unless entries.map { |f| Digest::SHA256.file(f).hexdigest } == [before]
+end
+EOF
+for how in kept written replaced; do ruby copy.rb "$root" $how; done
+rm -rf large-*
 echo "mrustc cache checks passed"

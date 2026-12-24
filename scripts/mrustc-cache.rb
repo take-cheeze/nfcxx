@@ -210,6 +210,15 @@ rescue SystemCallError
   false
 end
 
+# What tells whether an open file is still what it was: a write to it changes one of these. (Not its change time: a program
+# that takes another's place unlinks this one, whose content stays.)
+def content_stamp(io)
+  st = io.stat
+  [st.size, st.mtime.to_r]
+end
+
+# The linked program's entry. A helper of requests (@copies) copies the program after its answer, so that the build does not
+# wait for it: from the file that is opened here, whatever then takes its name, and not when that file has changed.
 def link_store(cache, hash, tmp, link_out, link_ld, link_cc)
   return if link_out.to_s.empty? || link_cc.to_s.empty? || !File.file?(link_out)
 
@@ -219,24 +228,32 @@ def link_store(cache, hash, tmp, link_out, link_ld, link_cc)
   entry = File.join(cache, "mrustc", "linked", lk)
   return if File.size?(entry)
 
-  require "fileutils"
-  require "tmpdir"
-  parent = File.dirname(entry)
-  FileUtils.mkdir_p(parent)
-  mode = File.stat(link_out).mode & 0o777
-  tmp_entry = nil
-  File.open(link_out, "rb") do |src|
-    Dir::Tmpname.create([".link-", ".tmp"], parent) do |path|
-      tmp_entry = path
-      File.open(tmp_entry, "wb", mode) { |dst| IO.copy_stream(src, dst) }
-    end
+  unless File.directory?(File.dirname(entry))
+    require "fileutils"
+    FileUtils.mkdir_p(File.dirname(entry))
   end
-  File.chmod(mode, tmp_entry)
-  File.rename(tmp_entry, entry)
-rescue Errno::ENOTEMPTY, Errno::EEXIST
-  # Another compiler published the same immutable entry.
+  program = File.open(link_out, "rb")
+  stamp = content_stamp(program)
+  # A write in the clock tick of the linker's last one would leave the time as it is: the answer waits for the next tick.
+  clock = defined?(Process::CLOCK_REALTIME_COARSE) ? Process::CLOCK_REALTIME_COARSE : Process::CLOCK_REALTIME
+  20.times { Process.clock_gettime(clock, :nanosecond) > stamp[1] * 1_000_000_000 ? break : sleep(0.001) }
+  copy = -> { link_copy(program, stamp, entry) }
+  @copies ? @copies << copy : copy.call
+end
+
+def link_copy(program, stamp, entry)
+  staged = File.join(File.dirname(entry), ".link-#{Process.pid}-#{File.basename(entry)}.tmp")
+  mode = program.stat.mode & 0o777
+  File.open(staged, File::WRONLY | File::CREAT | File::EXCL | File::BINARY, mode) do |to|
+    IO.copy_stream(program, to)
+    to.chmod(mode)
+  end
+  File.rename(staged, entry) if content_stamp(program) == stamp && File.size(staged) == stamp[0]
+rescue SystemCallError => e
+  warn "mrustc-cache: #{e.message}" unless @copies   # (the build has ended, and has its program)
 ensure
-  FileUtils.rm_f(tmp_entry) if tmp_entry && File.exist?(tmp_entry)
+  program.close
+  File.unlink(staged) if File.exist?(staged)
 end
 
 def request(action, cache, tmp, src = nil, compiler = nil, std = nil, assembler = nil, *args)
@@ -290,6 +307,7 @@ if ARGV == ["--session"]
   # The shell normalizes relative log paths and selects the assembler and
   # partial linker. All other settings are inherited from the same parent.
   $stdout.sync = true
+  @copies = []
   while (count = STDIN.gets("\0", chomp: true))
     log, assembler, linker, link_out, link_ld, link_cc, *args = Array.new(Integer(count) + 6) { STDIN.readline("\0", chomp: true) }
     ENV["NFCXX_CACHE_LOG"] = log
@@ -298,7 +316,11 @@ if ARGV == ["--session"]
     @link_out = link_out.empty? ? nil : link_out
     @link_ld = link_ld
     @link_cc = link_cc.empty? ? nil : link_cc
-    puts request(*args).to_s
+    answer = request(*args).to_s
+    # A build's own helper outlives it by the copy: whoever reads the build's error output does not wait for that.
+    $stderr.reopen(File::NULL, "w") if @copies.any? && ENV["NFCXX_MRUSTC_CACHE_SESSION"].to_s.empty?
+    puts answer
+    @copies.shift.call until @copies.empty?
   end
 else
   @link_out = ENV["NFCXX_LINK_OUT"].to_s.empty? ? nil : ENV["NFCXX_LINK_OUT"]
