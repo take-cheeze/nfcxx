@@ -15,3 +15,4 @@
 - mrbbc: `alias $new $old` in a program with more than 256 symbols before it is applied (the reads of `$new` were nil), and
   `x.singleton_class.class_eval { }` (also `alias_method`, `define_method`, `remove_method`, `prepend`) defines on the singleton class when the
   program has a method of that name itself (ActiveSupport's `Kernel#class_eval`); it went to `x`. `class_eval(...)` forwards its block.
+- mrbbc: a `WeakRef` forwards the methods it has none of itself, and `respond_to?`, to its object (ActiveRecord's pool reaper).

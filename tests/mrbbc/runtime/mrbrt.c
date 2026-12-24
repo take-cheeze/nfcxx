@@ -22321,6 +22321,22 @@ static int host_class_call(MV *ret, MV *argv, long argc, long kw, const char *na
   return 0;
 }
 
+/* a method that WeakRef has none of itself, on an instance: the object's it refers to (CRuby's WeakRef is a Delegator) */
+static int weakref_forward(MV *ret, MV *argv, MV *blk, long argc, long kw, const char *name) {
+  MV target;
+  int id;
+  if (tag_of(&argv[0]) != MRBBC_OBJ || obj_of(&argv[0])->cls != builtin_cls(BC_WEAKREF)) return 0;
+  if (strcmp(name, "__getobj__") == 0 || strcmp(name, "weakref_alive?") == 0) return 0;
+  mrbbc_weakref_getobj(&target, &argv[0]);
+  if (mrbbc_unwinding()) return 1;
+  rc_fput(&argv[0], target);
+  id = mrbbc_find_any(&argv[0], name, argc, kw);
+  if (id < 0) mrbbc_send_core(ret, argv, blk, argc, kw, name);
+  else if (mrbbc_user_call_kw != NULL) mrbbc_user_call_kw(id, ret, argv, blk, argc, kw);
+  else mrbbc_user_call(id, ret, argv, blk, argc + (kw == 1));
+  return 1;
+}
+
 /* A send no method and no builtin call of the lowering answers: the core method's __super__ method (closed_world_prelude.rb), else
  * NoMethodError. A __core__ call of the name comes from that method, so it is the error. */
 void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char *name) {
@@ -22332,6 +22348,7 @@ void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char 
   /* (the empty keywords of a call of `(...)` are none) */
   if (kw == 1 && tag_of(&argv[argc + 1]) == MRBBC_HASH && hash_of(&argv[argc + 1])->len == 0) kw = 0;
   if (tag_of(&argv[0]) == MRBBC_CLS && strcmp(name, "[]") == 0 && hash_class_aref(ret, &argv[0], argv + 1, argc + (kw == 1))) return;
+  if (d == NULL && weakref_forward(ret, argv, blk, argc, kw, name)) return;
   if (d == NULL && host_class_call(ret, argv, argc, kw, name)) return;
   if (d == NULL && module_op_call(ret, argv, argc, kw, name)) return;
   /* (a program that makes a class's `new` private looks every new up, and this is the public one with arguments and a block) */
@@ -23608,7 +23625,19 @@ static void reflect_respond(MV *dst, const MV *recv, const MV *arg) { reflect_fu
  * counts them either way). */
 void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, long n) {
   MDef buf;
-  MV ans;
+  MV ans, target;
+  if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls == builtin_cls(BC_WEAKREF)) {
+    /* (a Delegator: its own two methods, else the object's) */
+    char held[256];
+    const char *key = tag_of(name) == MRBBC_SYM ? sym_of(name) : name_cstr(name, held, sizeof held);
+    if (strcmp(key, "__getobj__") == 0 || strcmp(key, "weakref_alive?") == 0) {
+      rc_fput(dst, bool_value(1));
+      return;
+    }
+    mrbbc_weakref_getobj(&target, recv);
+    if (mrbbc_unwinding()) return;
+    recv = &target;
+  }
   respond_all = n >= 2 ? *all : bool_value(0);
   respond_all_on = 1;
   reflect_respond(&ans, recv, name);
