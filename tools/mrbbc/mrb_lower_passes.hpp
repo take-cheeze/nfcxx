@@ -5701,7 +5701,8 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         std::string done;
         if (ary_index_plain(sh, "[]")) {
           done = done_label(c);
-          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done);
+          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
+                       ary_index_own(sh, "[]"));
         }
         if (zero_idx) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
         else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
@@ -5712,7 +5713,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         std::string done;
         if (ary_index_plain(sh, "[]=")) {
           done = done_label(c);
-          emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
+          emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done, ary_index_own(sh, "[]="));
         }
         c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) +
                "))");

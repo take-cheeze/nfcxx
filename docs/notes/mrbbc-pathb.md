@@ -4205,6 +4205,8 @@ arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
 
 An Array with an Integer index is read and written inline at GETIDX and SETIDX also in a program that defines `[]` or `[]=`,
 as the runtime never looks one up for it; with `--shared-dispatch` (size builds) only in a program that defines none.
+An instance of a subclass of Array and an Array with singleton methods (`MULTI_SUBCLASS`) may have one of their own, so in
+a program that defines the name the inline code tests that mark and leaves them to the runtime (`ary_index_own`).
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
