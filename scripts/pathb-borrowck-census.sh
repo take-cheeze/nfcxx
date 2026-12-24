@@ -23,6 +23,9 @@ s = File.read(ARGV[0])
 def rep(s, a, b) = (s.sub!(a, b) or raise "missing: #{a[0, 50]}")
 rep(s, "      refusal ||= e.message\n", "      refusal ||= e.message\n      $stderr.puts \"FNREFUSED\\t\#{bname(f[1])}\\t\#{e.message}\"\n")
 rep(s, "      errors.concat(checker.errors)\n", "      $stderr.puts \"FNDONE\\t\#{bname(f[1])}\"\n      errors.concat(checker.errors)\n      checker.errors.each { |er| $stderr.puts \"FNERROR\\t\#{bname(f[1])}\\t\#{er}\" }\n")
+# (the functions that the check has settled already, in the search for the summaries, are counted all the same)
+rep(s, "    next if callee && !call_effects.lookup(callee)\n", "    if callee && !call_effects.lookup(callee)\n      $stderr.puts \"FNREFUSED\\t\#{bname(f[1])}\\tcalls require lifetime/effect contracts\"\n      next\n    end\n")
+rep(s, "    next if inference && inference.clean?(bname(f[1]))\n", "    if inference && inference.clean?(bname(f[1]))\n      $stderr.puts \"FNDONE\\t\#{bname(f[1])}\"\n      next\n    end\n")
 File.write(ARGV[1], s)
 RB
 if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$out/files.txt"

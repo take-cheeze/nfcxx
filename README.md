@@ -25,7 +25,7 @@ tests/antt/run.sh         # the AnTT proofs in antt/: antt check, the slow kerne
 ./nfcxx -fassociative-math x.cpp -o x # also vectorize float sums: they are reassociated, so the last bits can change (tests/vectorize/assoc/run.sh)
 ./nfcxx -fsanitize=address x.cpp -o x # AddressSanitizer via the gcc backend (docs/notes/asan.md); tests/asan/run.sh
 ./nfcxx -fsafe-pointers x.cpp -o x # Fil-C-style pointer checks on Path B, prototype (docs/notes/safe-pointers.md); tests/safeptr/run.sh
-./nfcxx -fborrowck x.cpp -o x # local borrow checker before each Path B compile: lifetime errors fail the build (docs/notes/pathb-borrowck.md, "Driver"); tests/borrowck/run.sh
+./nfcxx -fborrowck x.cpp -o x # local borrow checker before each Path B compile: lifetime errors fail the build (-fborrowck=warn: are warnings; docs/notes/pathb-borrowck.md, "Driver"); tests/borrowck/run.sh
 ./nfcxx --trace=t.json x.cpp # Chrome/Perfetto trace of the driver steps (docs/notes/tracing.md)
 build/nfcgrind/nfcgrind --collect-from=main --annotate ./x # callgrind-style Ir per function and source line from -g debug info, no valgrind (tools/prof/nfcgrind.c, docs/notes/nfcgrind.md)
 tests/nfcgrind/run.sh     # nfcgrind against callgrind, gcc and Path B -g builds
@@ -77,7 +77,7 @@ tests/multi-tu/run.sh     # several translation units sharing libstdc++ template
 ./nfcxx -O2 -flto -c a.cpp -o a.o; ./nfcxx -flto a.o b.o -o x # link-time optimization on Path B: the objects carry their IR, the link compiles them as one module (docs/notes/pathb-lto.md)
 ./nfcxx -O2 -flto -fno-fat-lto-objects -c a.cpp -o a.o # a slim object: the IR and the unit's symbols, no code (a tenth of the compile); only a -flto link can use it
 ./nfcxx -flto=thin a.o b.o -o x # ... without the merge: each unit compiled by itself with copies of the small functions it calls of the others; NFCXX_LTO_CACHE=DIR keeps the compiled code for the next link (also with -flto)
-tests/lto/run.sh          # -flto: the IR merge on fixtures, C and C++ programs inlined across units, objects without IR, the fallbacks
+tests/lto/run.sh          # -flto: the IR merge on fixtures, C and C++ programs inlined across units, objects without IR, the fallbacks; on a Mac tests/lto/macos.sh
 tests/ehshim/run.sh       # exceptions thrown by libstdc++ and std::exception_ptr (lib/ehshim, docs/notes/eh-shim.md)
 scripts/setup-sqlite.sh    # SQLite 3.54.1 built with nfcc into build/sqlite (docs/notes/sqlite.md)
 scripts/setup-zstd.rb      # zstd 1.5.7 built with nfcc into build/zstd (docs/notes/zstd.md)

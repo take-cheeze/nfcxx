@@ -64,3 +64,49 @@ def test_tree_decoding_is_greedy(K, quality):
     assert seq[: len(want)] == want
     if quality == 1.0:
         assert passes < 40 / 2.5
+
+
+class SharedCache:
+    """A stand-in for run_bulk.py's pass over one shared cache: the cache holds (position, token, text) per slot, a pass
+    writes all of its rows, and a row's token hashes the (position, token) pairs it sees. A row that sees another text's
+    slot or row, or not exactly one token at each position before its own, fails. A slot overwritten while in use shows
+    up as a wrong token later."""
+
+    def __init__(self, rows, slots):
+        self.rows, self.cache = rows, [None] * slots
+        self.passes = 0
+
+    def step(self, spec, want, base):
+        assert len(spec) == self.rows and base + self.rows <= len(self.cache)
+        out = {}
+        for r, row in enumerate(spec):
+            if row is None:
+                continue
+            _, p, i, cols, block = row
+            assert r in block
+            seen = [self.cache[c] for c in cols] + [(spec[b][1], spec[b][0], spec[b][2]) for b in block]
+            assert all(v is not None and v[2] == i for v in seen), "a row sees another text's slot or row"
+            assert sorted(q for q, _, _ in seen) == list(range(p + 1)), "a row must see one token at each position up to its own"
+            if r in want:
+                out[r] = 2 + choose({(q, u) for q, u, _ in seen})
+        assert set(out) == set(want)
+        for r, row in enumerate(spec):
+            self.cache[base + r] = None if row is None else (row[1], row[0], row[2])
+        self.passes += 1
+        return out
+
+
+@pytest.mark.parametrize("lanes,slots,rows", [(1, 255, 8), (6, 255, 8), (32, 1024, 32), (32, 160, 16), (8, 1024, 64), (16, 400, 32)])
+def test_bulk_decode_gives_each_text_its_tokens_alone(K, lanes, slots, rows):
+    rng = random.Random(lanes * slots)
+    prompts = [[rng.randrange(2, 50) for _ in range(rng.randrange(3, 30))] for _ in range(20)]
+    alone = {}
+    for i in range(len(prompts)):
+        out, _ = K.bulk_decode(SharedCache(rows, slots).step, prompts, [i], 1, rows, slots, 25)
+        alone.update(out)
+    model = SharedCache(rows, slots)
+    outs, st = K.bulk_decode(model.step, prompts, list(range(len(prompts))), lanes, rows, slots, 25)
+    assert outs == alone
+    assert st["passes"] == model.passes
+    if lanes > 1:
+        assert st["rows_per_pass"] > 2

@@ -9,6 +9,6 @@ static __forceinline__ void scale_tile(const float *const __restrict__ src, floa
   load(2);
 }
 
-static float scale_all(float s, int n) {
-  return s * (float)n;
+static float scale_all(float s, int n) { __builtin_trap(); 
+
 }

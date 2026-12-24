@@ -90,6 +90,7 @@ module HostSys
     s = Open3.capture2("uname", "-s").first.chomp
     case m
     when "arm64", "aarch64" then s == "Darwin" ? "arm64_apple" : "arm64"
+    when "riscv64" then "rv64"
     else s == "Darwin" ? "amd64_apple" : "amd64_sysv"
     end
   end

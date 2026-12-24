@@ -290,7 +290,7 @@ jobs:
           # One leg: the two suites ran about 1 and 5 min, less than a leg's fixed cost each. The only required check is
           # build-and-test, so the leg names are free to change.
           # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
-          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
+          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism, -flto
             run: |
               # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md).
               NFCXX_BACKEND=pathb tests/run.sh
@@ -298,6 +298,7 @@ jobs:
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
               tests/qbe-as/run.sh
+              tests/pathb-cg/cross.sh arm64
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -308,6 +309,7 @@ jobs:
               tests/c/cc-mode.sh
               tests/cxx-driver/run.sh
               tests/determinism/run.sh
+              tests/lto/run.sh   # -flto (docs/notes/pathb-lto.md, "arm64 Linux")
               # the profiler's machine probe: its arm64 loops, on hardware (docs/notes/profiler-model.md)
               tests/prof/machine.sh
     name: arm64 ${{ matrix.name }}
@@ -440,7 +442,7 @@ jobs:
         run: scripts/setup-pathb.sh
 
       # The freestanding suites (tests/lib, tests/target) run Path B on x86-64 and aarch64 Linux and arm64 macOS
-      # (docs/notes/freestanding.md); QBE is the code generator of Path B on every host.
+      # (docs/notes/freestanding.md). tools/pathb-cg is the code generator there, and QBE its fallback.
       - name: QBE
         if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
@@ -457,8 +459,11 @@ jobs:
           if [ "$NFCXX_BACKEND" = pathb ]; then
             # Freestanding programs take Path B on arm64 macOS too (docs/notes/freestanding.md, "Path B on macOS").
             tests/lib/run.sh
+            # Path B's own code generator (docs/notes/pathb-cg.md), its calling convention against clang's
+            tests/pathb-cg/cross.sh arm64_apple
             # tests/target only emits C (--emit-c): no back end runs there, so the backend does not change what is tested.
             NFCXX_BACKEND=gcc tests/target/run.sh
+            tests/lto/macos.sh   # -flto (docs/notes/pathb-lto.md, "macOS")
           else
             tests/lib/run.sh
             tests/target/run.sh
@@ -576,6 +581,7 @@ jobs:
             - "scripts/mrbbc-world-dump.rb"
             - "scripts/mrbbc-world-image.rb"
             - "scripts/mrbbc-used-builtins.rb"
+            - "scripts/mrbbc-runtime-names.rb"
             - "tests/bc2cpp/fetch.sh"
             - "bc2cpp/tools/script_world/mrbbc_build.rb"
             - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"
@@ -621,7 +627,6 @@ jobs:
             - "tools/lua54bc/**"
             - "tools/squirrelbc/**"
             - "tools/mpy/**"
-            - "tools/quickjs/**"
             - "bc2cpp/**"
             - "tests/bc2cpp/**"
             - "tools/mrbbc/**"
@@ -751,11 +756,13 @@ jobs:
         if: github.event_name != 'schedule'
         run: ruby tests/ci/scope_check.rb
 
+      # A pull request's checkout is its merge into main, so HEAD^1 is the main it was merged into. pull_request.base.sha can be
+      # older than that: the diff would then count what others merged in between as this change (the borrowck-gate too).
       - name: Select CI coverage
         if: github.event_name != 'schedule'
         id: paths
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
           MRBBC_CROSS: ${{ steps.filter.outputs.mrbbc_cross }}
         run: ruby scripts/ci-scope.rb
 
@@ -788,10 +795,17 @@ jobs:
               ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
+              # tests/qbe-as and tests/pathb-cg run riscv64 programs with these, and skip them without
+              sudo apt-get install -y -q --no-install-recommends g++-riscv64-linux-gnu qemu-user
               tests/pathb-qbe/run.sh
               tests/pathb-eh-tables/run.sh --all
               tests/qbe-as/run.sh
               tests/pathb-cg/run.sh
+              tests/pathb-cg/cross.sh arm64
+              tests/pathb-cg/cross.sh rv64
+              PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386
+              PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386_regparm3
+              tests/pathb-cg/cross.sh arm64_apple
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
@@ -887,7 +901,7 @@ jobs:
       - name: Files to check
         id: files
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: |
           if [ -z "$BASE" ] || [ -z "${BASE//0/}" ]; then base=; else base=$BASE; fi
           echo "base=$base" >> "$GITHUB_OUTPUT"

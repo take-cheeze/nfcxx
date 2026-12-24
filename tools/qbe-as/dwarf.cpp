@@ -22,6 +22,13 @@ int cfi_register(Asm &as) {
 			refuse("register not supported: " + std::string(n));
 		return r;
 	}
+	if (as.arch == Arch::RISCV64 && !(*as.p >= '0' && *as.p <= '9')) {
+		std::string_view n = as.name();
+		int r = riscv_dwarf_register(n);
+		if (r < 0)
+			refuse("register not supported: " + std::string(n));
+		return r;
+	}
 	if (*as.p != '%') {
 		int64_t n = as.constant();
 		if (n < 0 || n > 200)
@@ -50,17 +57,17 @@ int cfi_register(Asm &as) {
 void Asm::cfi_directive(std::string_view d) {
 	d.remove_prefix(5);
 	const bool macho = format == Format::MACHO;
-	if (arch == Arch::RISCV64) // gas leaves most of the table to the linker
-		refuse("directive not supported: .cfi_" + std::string(d));
+	const bool riscv = arch == Arch::RISCV64;
 	if (d == "startproc") {
 		if (fde)
 			refuse("nested .cfi_startproc");
 		if (!at_end())
 			refuse(".cfi_startproc with an argument");
 		fdes.emplace_back();
-		fdes.back().cfa_offset = arch == Arch::ARM64 ? 0 : address_size();
+		fdes.back().cfa_offset = arch == Arch::ARM64 || riscv ? 0 : address_size();
 		fde = &fdes.back();
 		fde->start = fde->last = mark();
+		fde->last_breaks = cur->breaks.size();
 		fde->line = line;
 		fde_sec = cur;
 		return;
@@ -138,12 +145,15 @@ void Asm::cfi_directive(std::string_view d) {
 		while (eat(','));
 	} else
 		refuse("directive not supported: .cfi_" + std::string(d));
-	if ((i.op == OFFSET && i.b % address_size()) || ((i.op == 0x0c || i.op == 0x0e) && (i.op == 0x0c ? i.b : i.a) < 0))
+	if ((i.op == OFFSET && i.b % (riscv ? 4 : address_size())) || ((i.op == 0x0c || i.op == 0x0e) && (i.op == 0x0c ? i.b : i.a) < 0))
 		refuse("offset not supported in .cfi_" + std::string(d));
-	if (fde->last->off != cur->here() || fde->last->frag != cur->frags.size()) {
+	const bool moved = fde->last->frag != cur->frags.size() || (riscv && fde->last_breaks != cur->breaks.size());
+	if (moved || fde->last->off != cur->here()) {
 		CfiInsn a;
 		a.op = ADVANCE;
+		a.linked = riscv && moved;
 		a.at = fde->last = mark();
+		fde->last_breaks = cur->breaks.size();
 		fde->insns.push_back(a);
 	}
 	fde->insns.push_back(std::move(i));
@@ -169,12 +179,49 @@ struct Frames {
 	Asm &as;
 	uint64_t code_align;
 	uint64_t at = 0; // the address of the last advance
+	Sym *last = nullptr; // and its symbol
+
+	// riscv64: a relocation of the bytes that come next
+	void relocate(uint32_t type, const Value &x) {
+		Value v = as.settle(x, false);
+		if (!v.add || v.sub)
+			refuse("symbol expected");
+		if (v.add->name.empty())
+			v.add->name = ".L0 "; // as gas names its own
+		v.add->in_reloc = true;
+		as.cur->relocs.push_back({as.cur->here(), type, v.add, v.c});
+	}
+	void relocate(uint32_t type, Sym *s) {
+		Value v;
+		v.add = s;
+		relocate(type, v);
+	}
+	void pointer(const Value &v) { // relative to its place
+		if (as.arch != Arch::RISCV64)
+			return as.fixup(v, 4, R_PC32, true);
+		relocate(57, v); // R_RISCV_32_PCREL
+		as.emit(0, 4);
+	}
 
 	void insn(const CfiInsn &i) {
 		switch (i.op) {
 		case ADVANCE: {
 			uint64_t n = as.addr(i.at) - at;
 			at += n;
+			Sym *const from = last;
+			last = i.at;
+			if (n && i.linked) { // R_RISCV_SET6 and SUB6, SET8 and SUB8, ...
+				const int k = n < 0x40 ? 0 : n < 0x100 ? 1 : n < 0x10000 ? 2 : 3;
+				if (k)
+					as.byte(1 + k);
+				relocate(k ? 53 + (uint32_t)k : 53, i.at);
+				relocate(k ? 36 + (uint32_t)k : 52, from);
+				if (k)
+					as.emit(n, 1 << (k - 1));
+				else
+					as.byte(ADVANCE | (int)n);
+				return;
+			}
 			if (!n)
 				return;
 			if (n % code_align)
@@ -199,7 +246,7 @@ struct Frames {
 				as.byte(c);
 			return;
 		case OFFSET: {
-			int64_t n = i.b / -as.address_size();
+			int64_t n = i.b / (as.arch == Arch::RISCV64 ? -4 : -as.address_size());
 			if (n < 0) {
 				as.byte(0x11);
 				uleb(as, (uint64_t)i.a);
@@ -264,7 +311,7 @@ void Asm::write_frames() {
 		refuse("both .cfi_startproc and an .eh_frame section");
 	cur = section(".eh_frame", "", 1, 2, 0);
 	cur->align = (uint64_t)address_size();
-	bool arm64 = arch == Arch::ARM64;
+	const bool arm64 = arch == Arch::ARM64, riscv = arch == Arch::RISCV64;
 	Frames w{*this, arm64 ? 4u : 1u};
 	std::vector<Cie> cies;
 	size_t left = fdes.size();
@@ -287,7 +334,7 @@ void Asm::write_frames() {
 				x.n++;
 			size_t p = w.begin();
 			emit(0, 4);
-			byte(1); // version
+			byte(riscv ? 3 : 1); // version
 			byte('z');
 			if (f.per_enc != 0xff)
 				byte('P');
@@ -296,21 +343,23 @@ void Asm::write_frames() {
 			byte('R');
 			byte(0);
 			uleb(*this, w.code_align);
-			sleb(*this, -address_size()); // data alignment
-			byte(arm64 ? 30 : elf32() ? 8 : 16); // return column
+			sleb(*this, riscv ? -4 : -address_size()); // data alignment
+			byte(riscv ? 1 : arm64 ? 30 : elf32() ? 8 : 16); // return column
 			uleb(*this, 1 + (f.lsda_enc != 0xff) + (f.per_enc != 0xff ? 5 : 0));
 			if (f.per_enc != 0xff) {
 				byte(f.per_enc);
-				fixup(f.per, 4, R_PC32, true);
+				w.pointer(f.per);
 			}
 			if (f.lsda_enc != 0xff)
 				byte(f.lsda_enc);
 			byte(0x1b); // pcrel sdata4
-			if (arm64)
-				w.insn({0x0c, 31, 0, nullptr, {}});
+			if (riscv)
+				w.insn({0x0d, 2, 0, nullptr, false, {}});
+			else if (arm64)
+				w.insn({0x0c, 31, 0, nullptr, false, {}});
 			else {
-				w.insn({0x0c, elf32() ? 4 : 7, address_size(), nullptr, {}});
-				w.insn({OFFSET, elf32() ? 8 : 16, -address_size(), nullptr, {}});
+				w.insn({0x0c, elf32() ? 4 : 7, address_size(), nullptr, false, {}});
+				w.insn({OFFSET, elf32() ? 8 : 16, -address_size(), nullptr, false, {}});
 			}
 			for (size_t i = 0; i < x.n; i++)
 				w.insn(f.insns[i]);
@@ -324,12 +373,18 @@ void Asm::write_frames() {
 		emit(p + 4 - cie->start, 4);
 		Value v;
 		v.add = f.start;
-		fixup(v, 4, R_PC32, true);
-		emit(addr(f.end) - addr(f.start), 4);
+		w.pointer(v);
+		if (riscv) {
+			w.relocate(35, f.end); // R_RISCV_ADD32, R_RISCV_SUB32
+			w.relocate(39, f.start);
+			emit(0, 4);
+		} else
+			emit(addr(f.end) - addr(f.start), 4);
 		uleb(*this, f.lsda_enc == 0xff ? 0 : 4);
 		if (f.lsda_enc != 0xff)
-			fixup(f.lsda, 4, R_PC32, true);
+			w.pointer(f.lsda);
 		w.at = addr(f.start);
+		w.last = f.start;
 		for (size_t i = cie->n; i < f.insns.size(); i++)
 			w.insn(f.insns[i]);
 		w.end(p, !--left);
@@ -463,7 +518,7 @@ void Asm::write_macho_frames() {
 				byte(f.lsda_enc);
 			}
 			byte(0x10); // pcrel
-			w.insn({0x0c, 31, 0, nullptr, {}});
+			w.insn({0x0c, 31, 0, nullptr, false, {}});
 			pad(cie, 4);
 		}
 		size_t p = w.begin();

@@ -48,15 +48,20 @@ module PathbLtoThin
       case f.head
       when "function"
         m.defs[f.name] ||= f
-        m.asm = true if f.text.include?("(asm-block ")
       when "data" then m.defs[f.name] ||= f
       when "global" then (f.decl ? m.decls : m.defs)[f.name] ||= f
       when "declare", "abi-type" then m.decls[[f.head, f.name]] ||= f
       when "alias", "x87-thunk"   # these spell a name without a sigil: it cannot be renamed
         m.pinned[f.name] = true
         m.pinned[f.extra] = true if f.head == "alias"
+        m.pinned[PathbLtoMerge.thunk_body(f.name)] = true if f.head == "x87-thunk" && f.extra.start_with?("entry")
       when "asm-decl" then f.extra.each { |n| m.pinned[n] = true }
       end
+    end
+    # an inline asm template may spell a name: its words keep theirs, or all do (asm)
+    spelled = PathbLtoMerge.asm_words(unit.forms.map(&:text))
+    if spelled then m.pinned.merge!(spelled)
+    else m.asm = true
     end
     m
   end
@@ -242,7 +247,7 @@ module PathbLtoThin
 
   # --internalize: an external definition that no file outside the units names (NAMED) and no other unit names either,
   # its imports counted, is internal to its unit, where the pruning and the inliner then treat it as a static function.
-  # Not with a unit this script cannot read or one with an inline asm block (it may spell any name).
+  # Not with a unit this script cannot read or one with an inline asm block that may spell any name.
   def internalize(mods, named)
     return if mods.any? { |m| !m.ok || m.asm }
     seen = Hash.new(0)

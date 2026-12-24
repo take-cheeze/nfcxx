@@ -190,6 +190,9 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       }
     }
     if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_SSEND) && sym_at(irep, in.args[1], in.pc) == "URI") sh.uses_uri = true;
+    if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST) && sym_at(irep, in.args[1], in.pc) == "Enumerable") sh.enumerable = true;
+    if (in.op == mrb::OP_GETCONST && sym_at(irep, in.args[1], in.pc) == "Struct") sh.structs = true;
+    if (in.op == mrb::OP_GETCONST && sym_at(irep, in.args[1], in.pc) == "Enumerator") sh.enumerator = true;
     // (a block's ALIAS declares its name too: lower_insn lowers the ones of a block of no method and of a class block)
     if (in.op == mrb::OP_ALIAS) {
       const std::string name = sym_at(irep, in.args[0], in.pc);
@@ -354,8 +357,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
            sym_at(irep, insns[i - 2].args[1], insns[i - 2].pc) == "Module"))))
       sh.type_names.insert(sym_at(irep, in.args[1], in.pc));
     if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB) {
-      const std::vector<std::string> members = struct_names(irep, insns, i);
+      int kwinit = 0;
+      const std::vector<std::string> members = struct_names(irep, insns, i, &kwinit);
       if (!members.empty()) {
+        if (kwinit != 0) sh.struct_kwinit[{&irep, in.pc}] = kwinit;
         auto &site = sh.struct_sites[{&irep, in.pc}];
         for (const std::string &m : members) {
           const int get = next_method_id(sh);
@@ -626,6 +631,32 @@ void emit_unwind_check(Ctx &c) {
   emit_unwind_exit(c, p);
 }
 
+// The class whose variables @@x names in a body: a class body's self, else the class or module the method or block is written
+// in (mrbbc_cvar_scope), whatever self is. At the top level it is self.
+std::string emit_cvar_scope(Ctx &c, Shared &sh, const mrb::Irep &irep) {
+  const auto scope = sh.lexical.find(&irep);
+  if (g_module_mode || c.kind == Kind::Class || scope == sh.lexical.end() || scope->second.empty()) return c.reg(0);
+  c.add_slot("cvscope", kV());
+  c.line("(eval (call void &\"" + sym_str_fn("mrbbc_cvar_scope") + "\" $\"cvscope\" " + c.reg(0) + " " + sym_str_arg(sh, scope->second) + "))");
+  return "$\"cvscope\"";
+}
+
+// The block of a call given as &x, x neither a literal block or Symbol nor the block parameter: mrbbc_to_block makes a
+// Hash's Proc, or calls the object's to_proc, as the call takes a Proc, a Symbol or nil.
+template <class Regs>
+void emit_to_block(Ctx &c, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned breg, const Regs &blk_holds) {
+  const std::size_t prev = before(insns, idx);
+  if (blk_holds.count(breg) != 0) return;
+  if (prev < insns.size() && !insns[prev].args.empty() && insns[prev].args[0] == breg) {
+    const int op = insns[prev].op;
+    if (op == mrb::OP_BLOCK || op == mrb::OP_LAMBDA || op == mrb::OP_LOADSYM || op == mrb::OP_SYMBOL || op == mrb::OP_LOADNIL ||
+        op == mrb::OP_BLKPUSH)
+      return;
+  }
+  c.line("(eval (call void &\"mrbbc_to_block\" " + c.reg(breg) + "))");
+  emit_unwind_check(c);
+}
+
 // A runtime call that an unwind check follows: F_u (mrbrt.h) instead of F, whose result is the unwind flag, tested in place
 // of a call of mrbbc_unwinding. args are the call's operands.
 void emit_call_checked(Ctx &c, const std::string &fn, const std::string &args) {
@@ -671,15 +702,6 @@ std::string kw_flag(Ctx &c, unsigned k, unsigned kidx) {
   if (k != 15) return "(const long 1)";
   const std::string f = c.fresh();
   c.line("(let " + f + " long (call long &\"mrbbc_kw_flag\" " + c.reg(kidx) + "))");
-  return f;
-}
-
-// The keyword flag of a splat call (n = 15): vm.c's ENTER takes a packed call off its fast path, where only a hash with keys
-// counts as a positional argument, so an empty `**h` (as `...` passes it) is no keyword argument at all (mrbbc_kw_flag_splat).
-std::string kw_flag_splat(Ctx &c, unsigned k, unsigned kidx) {
-  if (k != 15) return kw_flag(c, k, kidx);
-  const std::string f = c.fresh();
-  c.line("(let " + f + " long (call long &\"mrbbc_kw_flag_splat\" " + c.reg(kidx) + "))");
   return f;
 }
 
@@ -1120,7 +1142,7 @@ CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self,
       }
       kw = "$\"" + h + "\"";
     }
-    r.kw = kw_flag_splat(c, k, a + 2);
+    r.kw = kw_flag(c, k, a + 2);
     r.argv = c.fresh();
     c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_splat_argv_kw\" " + self + " " +
            c.reg(a + 1) + " " + kw + "))");
@@ -1176,7 +1198,7 @@ CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self
       }
       kw = "$\"" + h + "\"";
     }
-    r.kw = kw_flag_splat(c, k, a + 2);
+    r.kw = kw_flag(c, k, a + 2);
     c.line("(let " + r.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_vrest_argv_kw\" " + self + " " + rx + " " +
            ext + " " + kw + "))");
   } else {
@@ -1579,14 +1601,26 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
 
 // After a call that passes a block (SENDB, SSENDB): a break out of the block makes the call return its value, to dst, and
 // the code goes on after the call. Any other pending exit passes through this frame as in emit_unwind_check.
-void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc) {
-  // mrbbc_block_site: 1 for the break it took, -2 for another pending exit, which the unwind exit takes
-  std::string s = c.fresh(), b = c.fresh(), p = c.fresh();
-  c.line("(let " + s + " int (call int &\"mrbbc_block_site\" " + dst + " $\"frame\"))");
+void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc, const std::string &call = "") {
+  // mrbbc_block_site (or call, which ends with it): 1 for the break it took, -2 for another pending exit, which the unwind
+  // exit takes
+  const std::string s = c.fresh(), b = c.fresh(), p = c.fresh();
+  std::ostringstream outer;
+  std::swap(c.body, outer);
+  c.line("(let " + s + " int " + (call.empty() ? "(call int &\"mrbbc_block_site\" " + dst + " $\"frame\")" : call) + ")");
   c.line("(let " + b + " bool (eq int " + s + " (const int 1)))");
   c.line("(if " + b + " (then (goto " + (c.target ? c.target(next_pc) : lbl(next_pc)) + ")))");
   c.line("(let " + p + " bool (eq int " + s + " (const int -2)))");
   emit_unwind_exit(c, p);
+  c.last_site = c.body.str();
+  std::swap(c.body, outer);
+  c.body << c.last_site;
+}
+// text without the block site it ends with: the caller emits one that every path reaches
+std::string without_last_site(const Ctx &c, const std::string &text) {
+  const std::string &l = c.last_site;
+  const bool ends = !l.empty() && text.size() >= l.size() && text.compare(text.size() - l.size(), l.size(), l) == 0;
+  return ends ? text.substr(0, text.size() - l.size()) : text;
 }
 
 // The call of a native method (its id, from the lookup) after the program's branches: mrbbc_native_user_call. A call with
@@ -1697,6 +1731,20 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
   auto finish = [&]() {
     if (!in_place) c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
   };
+  // with a shared initialize, one call makes the value of any class (mrbbc_new_site) and answers the unwind flag
+  if (share && in_place) {
+    sh.shared_init = sh.new_site = sh.user_call_kw = true;
+    const std::string call = "(call int &\"mrbbc_new_site\" " + c.reg(a) + " $\"newret\" (const long " + num(n) + "))";
+    if (c.kind == Kind::Main && !c.sh.top_return) {
+      c.line("(eval " + call + ")");
+    } else {
+      const std::string r = c.fresh(), p = c.fresh();
+      c.line("(let " + r + " int " + call + ")");
+      c.line("(let " + p + " bool (ne int " + r + " (const int 0)))");
+      emit_unwind_exit(c, p);
+    }
+    return;
+  }
   // Class.new(superclass) (or Class.new): a new anonymous class (mrbbc_class_new); any other receiver takes the path below
   if (k == 0 && n <= 2) {
     // mrbbc_new_kind: 1 for Class.new, 2 for Hash.new(default) (one argument), 3 for Array.new (up to two arguments: the
@@ -2809,8 +2857,23 @@ bool is_load_or_move(int op) {
 }
 
 // An iterator whose blockless call is always an Enumerator object (mrbbc_enum_kept): no Array stands for it.
+// Whether a call of name may be a method that a class of the program gets from Enumerable (enumerable_name in mrbrt.c has the
+// same list): the receiver then goes through mrbbc_enum_wrap first.
+bool enumerable_call(const Shared &sh, const std::string &name) {
+  static const std::set<std::string> names = {
+      "all?", "any?", "chain", "chunk", "chunk_while", "collect", "collect_concat", "compact", "count", "cycle", "detect", "drop",
+      "drop_while", "each_cons", "each_entry", "each_slice", "each_with_index", "each_with_object", "entries", "filter",
+      "filter_map", "find", "find_all", "find_index", "first", "flat_map", "grep", "grep_v", "group_by", "include?", "inject",
+      "lazy", "map", "max", "max_by", "member?", "min", "min_by", "minmax", "minmax_by", "none?", "one?", "partition", "reduce",
+      "reject", "reverse_each", "select", "slice_after", "slice_before", "slice_when", "sort", "sort_by", "sum", "take",
+      "take_while", "tally", "to_a", "to_h", "to_set", "uniq", "zip"};
+  if (!g_enumerable_mixin) return false;
+  if (sh.structs && (name == "each" || name == "each_pair" || name == "values" || name == "values_at")) return true;
+  return (sh.enumerable || sh.structs) && names.count(name) != 0;
+}
+
 bool blockless_pick(const std::string &name) {
-  static const std::set<std::string> names = {"select", "filter", "find_all", "reject", "filter_map", "flat_map",
+  static const std::set<std::string> names = {"each_pair", "select", "filter", "find_all", "reject", "filter_map", "flat_map",
                                               "collect_concat"};
   return names.count(name) != 0;
 }
@@ -2860,6 +2923,7 @@ bool kept_enum_site(const Shared &sh, const mrb::Irep &irep, const std::vector<m
         return r > a && r <= a + (nx.op == mrb::OP_HASHADD ? 2 : 1) * nx.args[1];
       default:
         if ((nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) && a != r) continue;
+        if (nx.op == mrb::OP_GETCONST && a > r) continue;
         return false;
     }
   }
@@ -3034,8 +3098,6 @@ bool set_send_method(const std::string &name, unsigned n, unsigned k, bool has_b
       name == "eql?")
     return n == 1;
   if (name == "union" || name == "difference" || name == "intersection") return n <= 14;
-  // merge of one argument is a Hash's or a Set's (mrbbc_hash_merge); of more, a Set's
-  if (name == "merge") return n >= 2 && n <= 14;
   return false;
 }
 

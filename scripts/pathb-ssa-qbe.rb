@@ -174,6 +174,7 @@ module Qbe
            "int" => 4, "unsigned_int" => 4, "long" => 8, "long_long" => 8, "unsigned_long" => 8,
            "unsigned_long_long" => 8, "float" => 4, "double" => 8, "std::float16_t" => 2 }.freeze
   EXT = { "char" => "sb", "signed_char" => "sb", "unsigned_char" => "ub", "short" => "sh", "unsigned_short" => "uh" }.freeze
+  PACKED = EXT.merge("bool" => "ub").freeze
   BIN = { "wadd" => "add", "wsub" => "sub", "wmul" => "mul", "and" => "and", "or" => "or", "xor" => "xor" }.freeze
   CMP = { "eq" => "ceq", "ne" => "cne", "lt.s" => "cslt", "lt.u" => "cult", "le.s" => "csle", "le.u" => "cule" }.freeze
   # Float operations: the comparisons are ordered (false on NaN), as the interpreter's < and <= are.
@@ -250,6 +251,10 @@ module Qbe
 
   # The class of a value as it is passed or returned: s for a _Float16, else its own class.
   def abi_cls(t) = f16?(t) ? "s" : cls(t)
+
+  # The class of a parameter or an argument. Darwin's arm64 convention packs the ones on the stack: a byte or a halfword there
+  # takes its own size, so it has QBE's class of that size (the value is extended in a register, as everywhere).
+  def param_cls(t) = (darwin && aarch64 && t && PACKED[unqual(t)]) || cls(t)
 
   # The QBE class of a scalar type: w for 32-bit and narrower integers, l for 64-bit ones and pointers, s and d for
   # float and double.
@@ -841,7 +846,7 @@ module Qbe
             @f16_params << p[1][1..]
           else
             @types[p[1]] = p[3]
-            sig << "#{Qbe.cls(p[3])} %p#{p[1][1..]}"
+            sig << "#{Qbe.param_cls(p[3])} %p#{p[1][1..]}"
             @ints += 1 unless %w[s d].include?(Qbe.cls(p[3]))
             @params_set[p[1]] = true
           end
@@ -1137,8 +1142,9 @@ module Qbe
     # leaves the skipped register live through the call (spill.c: the register set at a block end is not rglob, an assertion).
     # The emitter takes the skipped register itself instead: a zero integer argument before the aggregate, and an unused
     # integer parameter before it in the definition. The aggregate then starts at the same register AAPCS64 gives it.
+    # Darwin's convention skips none.
     def even_pad?(info, ints)
-      Qbe.aarch64 && info.shape == "leaves" && info.align == 16 && info.ints.to_i > 0 && ints.odd? && ints + info.ints <= 8
+      Qbe.aarch64 && !Qbe.darwin && info.shape == "leaves" && info.align == 16 && info.ints.to_i > 0 && ints.odd? && ints + info.ints <= 8
     end
 
     def allocs
@@ -1255,7 +1261,6 @@ end
       info = @globals[x.raw]
       return false unless info && info[:thread]
       return false if info[:weak] && info[:extern]
-      return false if info[:extern] && Qbe.darwin
 
       true
     end
@@ -2190,9 +2195,9 @@ end
           # adrp/add pair to its @page is a relocation ld64 cannot resolve for an imported data symbol ("does not have
           # address"), so its address is read through the GOT, as clang does (QBE's extern on an Apple target).
           # -fPIC: an object that another object of the shared object's process may interpose goes through the GOT as well.
-          # A thread-local extern (the EH shim's __curr_eh_stack_entry) is not read through the GOT off Darwin: its TLS
-          # reference must match the shim's TLS definition, and a GOT copy is a non-TLS reference the linker rejects.
-          if !Qbe.ptr32 && ((info[:extern] && Qbe.got_extern && !(info[:thread] && !Qbe.darwin)) || (Qbe.pic && !info[:static] && !info[:thread]))
+          # Not a thread-local extern: on ELF the linker rejects a non-TLS reference to it, and on Darwin the GOT has the
+          # address of its descriptor, not of the variable (QBE's `extern thread` calls the descriptor's function).
+          if !Qbe.ptr32 && ((info[:extern] && Qbe.got_extern && !info[:thread]) || (Qbe.pic && !info[:static] && !info[:thread]))
             t = fresh
             @lines << "  #{t} =l copy extern $#{Qbe.symbol(x.raw)}"
             return t
@@ -3561,9 +3566,7 @@ end
           # An empty class is passed as nothing (its argument is dropped, as the callee does not take it).
           unless info.shape == "empty"
             if even_pad?(info, ints)
-              # the register AAPCS64 skips before the 16-byte aligned aggregate (even_pad?); a variadic call on Darwin passes
-              # the aggregate on the stack (no register is skipped there), so the pad is refused in that case
-              raise QbeUnsupported, "variadic call on Darwin with a 16-byte aligned aggregate after an odd number of integer arguments" if nfixed && Qbe.darwin
+              # the register AAPCS64 skips before the 16-byte aligned aggregate
               pad_slots << args.size
               args << "l 0"
               ints += 1
@@ -3578,6 +3581,7 @@ end
         else
           half = Qbe.f16?(arg_type(a))
           k = arg_cls(a)
+          k = Qbe.param_cls(arg_type(a)) if k == "w" && Qbe.darwin
           args << (half ? f16_to_sse(op(a)) : "#{k} #{op(a)}")
           ints += 1 unless half || k == "s" || k == "d"
         end
@@ -4852,6 +4856,7 @@ end
   # and the parameter classes up to a "...", with an aggregate's ABI type replaced by its size and alignment, then FNV-1a.
   def sp_sig(abi, rcls, classes)
     canon = lambda do |c|
+      next "w" if %w[sb ub sh uh].include?(c)   # (param_cls)
       next c unless c.start_with?(":")
 
       a = abi.values.find { |t| t.tn == c }

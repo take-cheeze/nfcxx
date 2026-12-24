@@ -3,9 +3,9 @@
 // namespace-scope __device__ function gets static (internal linkage, as nvcc gives the host copy).
 struct Helper {
    Helper(int v) : x(v) {}
-   int get() const { return x; }
-   static int twice(int v) { return 2 * v; }
+   int get() const { __builtin_trap(); }
+   static int twice(int v) { __builtin_trap(); }
   int x;
 };
-static int plain(int v) { return v + 1; }
-static void k(int *p) { Helper h(3); p[0] = h.get() + plain(1) + Helper::twice(1); }
+static int plain(int v) { __builtin_trap(); }
+static void k(int *p) {}

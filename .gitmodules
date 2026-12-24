@@ -20,9 +20,6 @@
 [submodule "3rd/mruby-marshal"]
 	path = 3rd/mruby-marshal
 	url = https://github.com/take-cheeze/mruby-marshal
-[submodule "3rd/quickjs"]
-	path = 3rd/quickjs
-	url = https://github.com/bellard/quickjs
 [submodule "3rd/shokado"]
 	path = 3rd/shokado
 	url = https://github.com/shokado/shokado

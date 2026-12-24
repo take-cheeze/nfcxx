@@ -1,0 +1,1 @@
+- Path B, 32-bit x86: a branch on the result of a shift by zero, or of a value with no other use left, no longer takes the flags of an earlier instruction, and two spilled values that change places in a loop assemble (QBE).

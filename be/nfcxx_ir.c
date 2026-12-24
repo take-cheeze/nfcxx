@@ -1143,6 +1143,58 @@ static void ir_copy(a_type_ptr t, const char *dst, const char *src)
 /* A scalar loaded from an address. An aggregate is already its address. */
 static ir_val ir_temp(a_type_ptr t);
 
+/* The device unit of a .cu file (NFCXX_IR_DEVICE, scripts/pathb-dump.rb): the PTX emitter has no bit-field forms, so an
+   access is a load of the storage unit, shifts and masks, and a store. The arithmetic is in 32 bits when the unit and the
+   declared type fit, else in 64. */
+static int ir_bf_split(ir_val a)
+{
+  static int device = -1;
+  if (device < 0) device = getenv("NFCXX_IR_DEVICE") != NULL;
+  return device && a.bf_unit <= 8 && a.bf_boff + a.bf_width <= 8 * a.bf_unit;
+}
+
+static const char *ir_bf_unit_type(unsigned unit)
+{
+  return unit == 1 ? "unsigned_char" : unit == 2 ? "unsigned_short" : unit == 4 ? "unsigned_int" : "unsigned_long";
+}
+
+static char *ir_bf_unit(ir_val a, const char *w)
+{
+  const char *u = ir_bf_unit_type(a.bf_unit);
+  char *r = ir_let(u, ir_fmt("(load%s %s %s)", a.vol ? ".v" : "", u, a.s));
+  return strcmp(u, w) == 0 ? r : ir_let(w, ir_fmt("(iconv %s %s)", w, r));
+}
+
+static char *ir_bf_load(ir_val a)
+{
+  const int wide = a.bf_unit == 8;
+  const unsigned bits = wide ? 64 : 32;
+  const char *w = wide ? "unsigned_long" : "unsigned_int";
+  const int sign = strncmp(a.bf_ty, "unsigned", 8) != 0 && strcmp(a.bf_ty, "bool") != 0;
+  const char *s = sign ? (wide ? "long" : "int") : w;
+  char *r = ir_bf_unit(a, w);
+  if (bits != a.bf_boff + a.bf_width) r = ir_let(w, ir_fmt("(cshl %s %s (const int %u))", w, r, bits - a.bf_boff - a.bf_width));
+  if (s != w) r = ir_let(s, ir_fmt("(iconv %s %s)", s, r));
+  if (bits != a.bf_width) r = ir_let(s, ir_fmt("(cshr %s %s (const int %u))", s, r, bits - a.bf_width));
+  if (strcmp(a.bf_ty, "bool") == 0) return ir_let("bool", ir_fmt("(ne %s %s (const %s 0))", s, r, s));
+  return strcmp(a.bf_ty, s) == 0 ? r : ir_let(a.bf_ty, ir_fmt("(iconv %s %s)", a.bf_ty, r));
+}
+
+static void ir_bf_store(ir_val a, const char *val)
+{
+  const char *u = ir_bf_unit_type(a.bf_unit), *w = a.bf_unit == 8 ? "unsigned_long" : "unsigned_int";
+  const unsigned long long ones = a.bf_width >= 64 ? ~0ULL : (1ULL << a.bf_width) - 1;
+  const unsigned long long all = a.bf_unit == 8 ? ~0ULL : 0xffffffffULL;
+  char *old = ir_bf_unit(a, w);
+  char *v = strcmp(a.bf_ty, w) == 0 ? (char *)val : ir_let(w, ir_fmt("(iconv %s %s)", w, val));
+  v = ir_let(w, ir_fmt("(and %s %s (const %s %llu))", w, v, w, ones));
+  if (a.bf_boff != 0) v = ir_let(w, ir_fmt("(cshl %s %s (const int %u))", w, v, a.bf_boff));
+  old = ir_let(w, ir_fmt("(and %s %s (const %s %llu))", w, old, w, ~(ones << a.bf_boff) & all));
+  v = ir_let(w, ir_fmt("(or %s %s %s)", w, old, v));
+  if (strcmp(u, w) != 0) v = ir_let(u, ir_fmt("(iconv %s %s)", u, v));
+  ir_emit(ir_fmt("(store%s %s %s %s)", a.vol ? ".v" : "", u, a.s, v));
+}
+
 static ir_val ir_load(ir_val a)
 {
   char *r;
@@ -1152,6 +1204,7 @@ static ir_val ir_load(ir_val a)
                                  a.bf_width, a.bf_sign));
     return ir_mk_value(t.s, a.t);
   }
+  if (a.bf_unit != 0 && ir_bf_split(a)) return ir_mk_value(ir_bf_load(a), a.t);
   if (a.bf_unit != 0) { /* bit-field: read the storage unit and extract the field */
     r = ir_let(a.bf_ty, ir_fmt("(bfload%s %s %u %s %u %u)", a.vol ? ".v" : "", a.bf_ty, a.bf_unit, a.s, a.bf_boff,
                                a.bf_width));
@@ -1860,6 +1913,32 @@ static int ir_fact_var(a_variable_ptr var)
   return !var_has_static_or_thread_storage_duration(var);
 }
 
+/* The reference members of the class objects declared in the function ((decl OP val)): the slot and the member's offset. */
+typedef struct ir_ref_member {
+  char *op;
+  unsigned long long off;
+  struct ir_ref_member *next;
+} ir_ref_member;
+static ir_ref_member *ir_ref_members = NULL;
+
+static void ir_ref_members_note(const char *op, a_type_ptr type, unsigned long long off)
+{
+  a_type_ptr t = skip_typerefs(type);
+  a_field_ptr f;
+  if (!ir_borrow) return;
+  if (t->kind == tk_pointer && t->variant.pointer.is_reference) {
+    ir_ref_member *m = (ir_ref_member *)malloc(sizeof *m);
+    if (m == NULL) abort();
+    m->op = ir_dup(op);
+    m->off = off;
+    m->next = ir_ref_members;
+    ir_ref_members = m;
+  }
+  if (t->kind != tk_struct && t->kind != tk_class) return;
+  for (f = t->variant.class_struct_union.field_list; f != NULL; f = f->next)
+    if (!f->is_bit_field) ir_ref_members_note(op, f->type, off + (unsigned long long)f->offset);
+}
+
 /* The variable is now declared and open. */
 static void ir_fact_open(a_variable_ptr var)
 {
@@ -1891,6 +1970,7 @@ static void ir_fact_first_use(a_variable_ptr var, const char *op)
   for (r = ir_decl_seen; r != NULL; r = r->prev)
     if (r->var == var) return;
   ir_line(ir_depth, ir_fmt("(decl %s %s)", op, ir_is_ref_type(var->type) ? "ref" : "val"));
+  ir_ref_members_note(op, var->type, 0);
   ir_obl_live(var, op, ir_depth);
   ir_fact_open(var);
   if (ir_decl_top != NULL && ir_decl_top->var == var) ir_decl_top->lazy = ir_labels_scanned;
@@ -2146,6 +2226,7 @@ static void ir_fact_decl(a_statement_ptr s, int d)
     ir_fact_open(var); /* first: naming its slot below is not a use before its declaration */
     op = ir_var_addr(var, var->type, 0).s;
     ir_line(d, ir_fmt("(decl %s %s)", op, ir_is_ref_type(var->type) ? "ref" : "val"));
+    ir_ref_members_note(op, var->type, 0);
     ir_obl_live(var, op, d);
   }
 }
@@ -2290,6 +2371,7 @@ static ir_tmp_scope *ir_tmp_cur = NULL;
 typedef struct ir_tmp_use {
   char *op;
   int uses;
+  char *ref; /* the local reference that is bound to it (ir_tmp_extend), or NULL */
   struct ir_tmp_use *next;
 } ir_tmp_use;
 static ir_tmp_use *ir_tmp_uses = NULL, **ir_tmp_uses_end = &ir_tmp_uses;
@@ -2303,6 +2385,7 @@ static ir_tmp_use *ir_tmp_use_of(const char *op)
   if (u == NULL) abort();
   u->op = ir_dup(op);
   u->uses = 0;
+  u->ref = NULL;
   u->next = NULL;
   *ir_tmp_uses_end = u;
   ir_tmp_uses_end = &u->next;
@@ -2416,6 +2499,96 @@ static void ir_tmp_widen(const char *data, size_t len)
   }
 }
 
+static int ir_line_mentions(const char *data, size_t p, size_t eol, const char *op)
+{
+  size_t n = strlen(op), k;
+  for (k = p; k + n <= eol; k++)
+    if (memcmp(data + k, op, n) == 0) return 1;
+  return 0;
+}
+
+/* The definition of a pointer register before P, (let REG (ptr ...) ...), or NULL. */
+static char *ir_tmp_let(const char *data, size_t len, size_t p, const char *reg)
+{
+  char *let = ir_fmt("(let %s (ptr ", reg);
+  size_t n = strlen(let), k, eol;
+  for (k = p; k > 0; k--)
+    if (data[k] == '(' && strncmp(data + k, let, n) == 0) break;
+  if (k == 0) return NULL;
+  for (eol = k; eol < len && data[eol] != '\n';) eol++;
+  return ir_fmt("%.*s", (int)(eol - k), data + k);
+}
+
+/* `const int &i = n + 1;`: the temporary lives as long as the reference bound to it. Its address, or that of a member of it, is
+   stored in the slot of a reference ((decl DEST ref)) as it is, not as the result of a call or of a load; the store is
+     (store (ptr T) DEST TMP), or the same with a register, (let %N (ptr T) (bitcast (ptr T) TMP)) or (offset TMP OFF), before it.
+   The scope of such a temporary of one full expression ends where the reference's does (ir_tmp_write). So does that of one bound to
+   a reference member of a local class object: a store in this function that sets such a member is aggregate initialization's,
+   `W w{n + 1};` (a constructor's is in the constructor, and extends nothing).
+   A pointer is not enough: what it is set to dies with the full expression (`const char *p = string("x").c_str();`). The exception is a
+   GNU compound literal, `int *p = (int[]){1, 2};`, to which this compiler gives the lifetime of its block (as in C, and as the
+   AddressSanitizer facts above have it). It is told by its address, a pointer to non-const that is stored as it is: C++ takes the
+   address of no other temporary, and the array behind a std::initializer_list is const. */
+static void ir_tmp_extend(const char *data, size_t len)
+{
+  size_t i = 0;
+  while (i < len) {
+    size_t eol = i, p, vb, db, k;
+    ir_tmp_use *u, *val = NULL;
+    char *dest, *value, *def = NULL;
+    unsigned long long off = 0;
+    int literal, bound;
+    while (eol < len && data[eol] != '\n') eol++;
+    p = i;
+    while (p < eol && data[p] == ' ') p++;
+    i = eol + 1;
+    if (eol - p < 12 || strncmp(data + p, "(store (ptr ", 12) != 0) continue;
+    /* (closing parentheses of the block around the statement may follow it) */
+    while (eol > p && data[eol - 1] == ')') eol--;
+    vb = eol;
+    while (vb > p && data[vb - 1] != ' ') vb--;
+    if (vb <= p + 1) continue;
+    db = vb - 1;
+    while (db > p && data[db - 1] != ' ') db--;
+    if (data[db] != '$' && data[db] != '%') continue;
+    dest = ir_fmt("%.*s", (int)(vb - 1 - db), data + db);
+    value = ir_fmt("%.*s", (int)(eol - vb), data + vb);
+    literal = value[0] == '%' || strncmp(data + p + 12, "(const ", 7) != 0; /* (a register's own type decides, below) */
+    if (dest[0] == '%') { /* a member: (let %N (ptr T) (offset $"w" 8)) */
+      char *at;
+      def = ir_tmp_let(data, len, p, dest);
+      at = def == NULL ? NULL : strstr(def, ") (offset $\"");
+      if (at == NULL || strchr(at + 11, ' ') == NULL) continue;
+      off = strtoull(strchr(at + 11, ' '), NULL, 10);
+      dest = ir_fmt("%.*s", (int)(strchr(at + 11, ' ') - (at + 10)), at + 10);
+      literal = 0;
+    }
+    if (value[0] == '%') { /* the register's definition, which comes before */
+      int casts = 0;
+      def = ir_tmp_let(data, len, p, value);
+      /* a cast of a cast: `const int *p = (int[]){1, 2};` */
+      while (def != NULL && casts++ < 4 && strstr(def, ") (bitcast (ptr ") != NULL && strrchr(def, '%') != NULL && strrchr(def, '%') > strstr(def, "(bitcast"))
+        def = ir_tmp_let(data, len, p, ir_fmt("%.*s", (int)strcspn(strrchr(def, '%'), " )"), strrchr(def, '%')));
+      if (def == NULL) continue;
+      k = strlen(def);
+      if (!ir_line_mentions(def, 0, k, ") (bitcast (ptr ") && !ir_line_mentions(def, 0, k, ") (offset $\"")) continue;
+      if (ir_line_mentions(def, 0, k, ") (bitcast (ptr (const ") || !ir_line_mentions(def, 0, k, ") (bitcast (ptr ")) literal = 0;
+      for (u = ir_tmp_uses; u != NULL; u = u->next)
+        if (ir_line_mentions(def, 0, k, ir_fmt(" %s)", u->op)) || ir_line_mentions(def, 0, k, ir_fmt("(offset %s ", u->op))) val = u;
+    } else {
+      for (u = ir_tmp_uses; u != NULL; u = u->next)
+        if (strcmp(u->op, value) == 0) val = u;
+    }
+    if (val == NULL || val->uses != 1 || val->ref != NULL) continue;
+    bound = literal && ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", dest));
+    if (!bound) {
+      ir_ref_member *m;
+      for (m = ir_ref_members; m != NULL && !bound; m = m->next) bound = m->off == off && strcmp(m->op, dest) == 0;
+    }
+    if (bound || (off == 0 && ir_line_mentions(data, 0, len, ir_fmt("(decl %s ref)", dest)))) val->ref = ir_dup(dest);
+  }
+}
+
 /* Write the function body text with its temporary facts resolved (above), and forget the function's temporaries. Text
    that followed a dropped line on the same line (a closing parenthesis) is kept, joined to the line before. */
 static void ir_tmp_widen(const char *data, size_t len);
@@ -2433,14 +2606,6 @@ typedef struct ir_reg_at {
   size_t at;
   const char *op;
 } ir_reg_at;
-
-static int ir_line_mentions(const char *data, size_t p, size_t eol, const char *op)
-{
-  size_t n = strlen(op), k;
-  for (k = p; k + n <= eol; k++)
-    if (memcmp(data + k, op, n) == 0) return 1;
-  return 0;
-}
 
 static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
 {
@@ -2489,6 +2654,7 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
   int nregs, r;
   ir_reg_at *regs;
   ir_tmp_widen(data, len);
+  ir_tmp_extend(data, len);
   regs = ir_implicit_regs(data, len, &nregs);
   while (i < len) {
     size_t eol = i, p, rest;
@@ -2509,7 +2675,7 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       end = fact + 1;
       while (end < eol && data[end] != '\002') end++;
       u = ir_tmp_use_of(ir_fmt("%.*s", (int)(fact - op), data + op));
-      if (u->uses == 1) {
+      if (u->uses == 1 && !(u->ref != NULL && data[fact + 2] == 's')) { /* (an extended one's (scope-end) is the reference's) */
         fputc('\n', out);
         fwrite(data + i, 1, p - i, out);
         fwrite(data + fact + 1, 1, end - fact - 1, out);
@@ -2551,6 +2717,14 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       continue;
     } else {
       if (i > 0) fputc('\n', out);
+      if (eol - p >= 12 && strncmp(data + p, "(scope-end $", 12) == 0) {
+        /* the reference's scope ends: the temporary's before it, on lines of their own */
+        for (u = ir_tmp_uses; u != NULL; u = u->next)
+          if (u->uses == 1 && u->ref != NULL && ir_line_mentions(data, p, eol, ir_fmt("(scope-end %s)", u->ref))) {
+            fwrite(data + i, 1, p - i, out);
+            fprintf(out, "(scope-end %s)\n", u->op);
+          }
+      }
       fwrite(data + i, 1, eol - i, out);
       i = eol + 1;
       continue;
@@ -2562,10 +2736,17 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
   for (u = ir_tmp_uses; u != NULL; u = v) {
     v = u->next;
     free(u->op);
+    free(u->ref);
     free(u);
   }
   ir_tmp_uses = NULL;
   ir_tmp_uses_end = &ir_tmp_uses;
+  while (ir_ref_members != NULL) {
+    ir_ref_member *m = ir_ref_members;
+    ir_ref_members = m->next;
+    free(m->op);
+    free(m);
+  }
   free(regs);
 }
 
@@ -2937,6 +3118,10 @@ static void ir_store_lv(ir_val lhs, const char *val)
     ir_i128_call("bfset", ir_fmt("%s (const unsigned_long %u) (const int %u) %s", lhs.s, lhs.bf_boff, lhs.bf_width, val));
     return;
   }
+  if (lhs.bf_unit != 0 && ir_bf_split(lhs)) {
+    ir_bf_store(lhs, val);
+    return;
+  }
   if (lhs.bf_unit != 0) {
     ir_emit(ir_fmt("(bfstore%s %s %u %s %u %u %s)", lhs.vol ? ".v" : "", lhs.bf_ty, lhs.bf_unit, lhs.s,
                    lhs.bf_boff, lhs.bf_width, val));
@@ -2991,7 +3176,9 @@ static ir_val ir_stmt_expr(an_expr_node_ptr e)
     }
   }
   ir_cu_close(cu_mark, d, !ir_ends_in_return(blk));
-  ir_fact_close_to(mark, d, !ir_ends_in_return(blk));
+  /* A class value is a place, the block's local itself (`({ P q; q; })`), which is copied after this: for the borrow checker the
+     block's locals then end with the enclosing block. */
+  if (!ir_borrow || v.s == NULL || !ir_is_aggregate(e->type)) ir_fact_close_to(mark, d, !ir_ends_in_return(blk));
   ir_cl_leave(cl_scope, d, !ir_ends_in_return(blk));
   ir_depth = d;
   if (v.s == NULL && !ir_is_void(e->type)) return ir_gap(e->type, "statement-expression-value", 2, (int)enk_statement);
@@ -8459,7 +8646,7 @@ static int ir_asm_ptx(an_asm_entry_ptr ae, int d)
   int pi;
   an_asm_operand_ptr op;
   int nops = 0, bad = 0;
-  char buf[8192];
+  char buf[8192], flat[4096];
   size_t m = 0;
   if (ae == NULL || ae->asm_string == NULL || ae->asm_string->kind != ck_string) return 0;
   if (getenv("NFCXX_IR_CSKY_BUILTINS") != NULL) return 0; /* csky's ld.w and st.w are not PTX */
@@ -8469,8 +8656,20 @@ static int ir_asm_ptx(an_asm_entry_ptr ae, int d)
     size_t l = strlen(prefixes[pi]);
     if (n >= l && strncmp(tx, prefixes[pi], l) == 0) plen = l;
   }
-  if (plen == 0) return 0;
   while (n > 0 && tx[n - 1] == '\0') n--; /* the length counts the terminator */
+  /* The device unit of a .cu file (NFCXX_IR_DEVICE, scripts/pathb-dump.rb): every template with text is PTX. Its line
+     ends and tabs are blanks in PTX, which the one-line form needs; a // comment would then take the rest. */
+  if (plen == 0 && getenv("NFCXX_IR_DEVICE") != NULL && ir_asm_class(ae->asm_string, ae->gnu_asm_form) != IR_ASM_EMPTY &&
+      n < sizeof flat) {
+    for (k = 0; k < n; k++) {
+      flat[k] = (tx[k] == '\n' || tx[k] == '\t' || tx[k] == '\r') ? ' ' : tx[k];
+      if (k > 0 && tx[k] == '/' && tx[k - 1] == '/') bad = 1;
+    }
+    flat[n] = '\0';
+    tx = flat;
+    plen = 1;
+  }
+  if (plen == 0) return 0;
   for (k = 0; k < n; k++) if (tx[k] == '"' || tx[k] == '\\' || (unsigned char)tx[k] < 32) bad = 1;
   for (op = ae->operands; op != NULL && !bad; op = op->next, nops++) {
     a_type_ptr ot = op->expression != NULL ? op->expression->type : NULL;

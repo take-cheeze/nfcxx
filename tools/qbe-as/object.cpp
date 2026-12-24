@@ -347,7 +347,7 @@ static void riscv_apply(Asm &as, Section &s, uint64_t at, Value v, int size, uin
 			refuse("value does not fit");
 		return store(s.out, at, (uint64_t)v.c, size);
 	}
-	if (type >= V_TPREL_HI && type <= V_TPREL_ADD) {
+	if ((type >= V_TPREL_HI && type <= V_TPREL_ADD) || type == V_TLS_IE_HI) {
 		if (v.add->sec && !(v.add->sec->flags & 0x400))
 			refuse("thread-local access to " + std::string(v.add->name));
 		if (type == V_TPREL_HI && v.c && v.add->sec && as.addr(v.add))
@@ -505,7 +505,18 @@ static void convert(Asm &as, Section &s) {
 			else
 				out.insert(out.end(), f.size, f.fill);
 			break;
-		case Frag::Uleb: put_uleb(out, (uint64_t)number(as, f)); break;
+		case Frag::Uleb:
+			if (as.arch == Arch::RISCV64 && as.rvc) { // a linker that shortens the code between the symbols: SET_ULEB128, SUB_ULEB128
+				const Value v = as.settle(f.v, false);
+				for (Sym *x : {v.add, v.sub}) {
+					if (!x)
+						refuse("LEB128 of symbols");
+					x->in_reloc = true;
+					s.relocs.push_back({out.size(), x == v.add ? 60u : 61u, x, x == v.add ? v.c : 0});
+				}
+			}
+			put_uleb(out, (uint64_t)number(as, f));
+			break;
 		case Frag::Sleb: put_sleb(out, number(as, f)); break;
 		case Frag::RvBranch:
 		case Frag::RvJump: {

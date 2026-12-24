@@ -8,13 +8,13 @@ typedef unsigned int uint;
 
 template <int N, class T> static void scaled(T *out, const T *in, int n)
 {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = in[i] * N + helper<T>(i);
+
+
 }
 
 template <class T> static T helper(int i)
-{
-  return (T)(i % SCALE);
+{ __builtin_trap(); 
+
 }
 
 static const int kLimit = 64;

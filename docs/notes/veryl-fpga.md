@@ -90,6 +90,23 @@ in `main_ram` (elsewhere is status 3), its data has to be 32 bits a cycle, and t
 the bus every fourth word misses in it, and a line that is about to be overwritten is read first: 512 bytes to and from the
 SDRAM take about 940 cycles. Over the port they take about 190. LiteX's options for bursts in the L2 save only 20 of the 940.
 
+With `overlap="out"` as well, for a kernel that only writes the memory `out` and only reads its others, the copies for the runs before and
+after go on while the kernel runs. Each memory then has one port for the kernel and one for the copier, in as many block RAMs as before, and
+none for the CPU: the kernel's memories are not on the bus.
+
+```
+while (!conv_ready_read()) {}       // the registers are free: the run before has begun
+...                                 // the registers of the next run
+conv_start_write(1);                // it is in line now: it loads, and begins when the run before is finished
+...
+while (!conv_status_read()) {}      // all runs are finished and stored; 2 or 3 if one had an error since this last ended
+```
+
+What a run loads must not go where the run before it still reads, and its output not where that one's still waits to be stored. So
+`conv_dma_NAME_at` puts a copy anywhere in the kernel's memory, and the kernel needs arguments for where to begin. A run that cannot do that
+writes `conv_dma_wait` before its start: 1 to load only after the run before is finished, 2 only after that is stored too.
+`conv_cycles` counts on over all runs. A run with `o_error` is not stored, but the runs behind it go on.
+
 `tests/veryl/litex/run.sh` checks all of it over the bus in Verilator, and with `TTY=` on the board. There LiteX's own SoC for the
 Tang Nano 20K (VexRiscv at 48 MHz, 8 MiB SDRAM, BIOS) with `matmul` (and its copier), `pipe` and `dot` in it builds with Yosys,
 nextpnr and Apycula in about 7 minutes. It takes about half of the LUTs, 26 of 46 block RAMs and 8 of 48 multipliers; LiteX alone 31%, 26
@@ -149,6 +166,14 @@ It is not the default because no release of Apycula can do it. nextpnr 0.11.1 pu
 leaves them switched off without a word; [the fix](https://github.com/YosysHQ/apicula/pull/690) is from 2026-12-17. Until the next
 release, `GOWIN_PACK` can be a script that runs `apycula/*.py` of its git with the `*.msgpack.xz` files of the 0.36 package next to
 them; tried with commit 2b32dff.
+
+LiteX gives this SDRAM the inverted clock, so that what is read has half a cycle to arrive, 10.4 ns at 48 MHz, of which the SDRAM needs about
+6 itself. At 66 MHz it was 7.6 ns. The BIOS's memory test passed, and so did megabytes read by the CPU, but the CPU stopped as soon as the
+NVDLA-style module ([veryl-nvdla.md](veryl-nvdla.md)) computed at the same time: in all of four builds, one with `PADS=1` and one with
+longer times for a row to open. It did not depend on the module's copies, or on its starting and stopping, but on its data: with zeros all was
+well. With the CPU at work in its cache only, all was well too. So the likely cause is the noise of busy multipliers on the supply, which was not
+measured. `soc.py` now takes a clock 7/8 of a cycle late from the PLL and the data a cycle later. That passed at 66 MHz with two placements, as did
+3/4 of a cycle with one; a clock in phase did not pass the memory test. A read takes a cycle more: 723 cycles for `matmul` with its copies, not 704.
 
 The board's USB serial bridge can stop answering, for any design, until the board is plugged in again (JTAG goes on). It
 happened with four builds of the SoC with the flattened `matmul` and its copier, in the middle of the BIOS's banner, and

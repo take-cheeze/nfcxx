@@ -84,7 +84,7 @@ Dir.mktmpdir('mrbbc-scrub') do |dir|
       'type' => ['"\xff".scrub(1)', 'TypeError'],
       'replacement' => ['"\xff".scrub("\xff")', 'ArgumentError'],
       'receiver' => ['1.scrub("")', 'NoMethodError'],
-      'coercion' => ["class Replacement\n  def to_str\n    \"?\"\n  end\nend\n\"\\xff\".scrub(Replacement.new)", 'NotImplementedError']
+      'coercion' => ["class Replacement\n  def to_str\n    1\n  end\nend\n\"\\xff\".scrub(Replacement.new)", 'TypeError']
     }.each do |name, (body, error)|
       test = File.join(dir, "#{name}.rb")
       File.write(test, body + "\n")

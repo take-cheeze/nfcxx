@@ -20,6 +20,7 @@ uint32_t riscv_reloc(uint8_t type) {
 	case V_JAL: return 17;
 	case V_CALL: return 19;
 	case V_GOT_HI: return 20;
+	case V_TLS_IE_HI: return 21;
 	case V_PCREL_HI: return 23;
 	case V_PCREL_LO_I: return 24;
 	case V_PCREL_LO_S: return 25;
@@ -285,13 +286,14 @@ struct Text { // the operands in the source, for Encoder
 		uint32_t op = x.op, rd;
 		switch (x.form) {
 		case F_LLA:
-		case F_LGA: {
+		case F_LGA:
+		case F_LATLSIE: {
 			rd = reg();
 			if (!rd)
 				bad();
 			comma();
-			Value l = high(rd, symbol(), x.form == F_LGA ? V_GOT_HI : V_PCREL_HI);
-			return field((x.form == F_LGA ? 0x3003 : 0x13) | rd << 7 | rd << 15, V_PCREL_LO_I, l);
+			Value l = high(rd, symbol(), x.form == F_LGA ? V_GOT_HI : x.form == F_LATLSIE ? V_TLS_IE_HI : V_PCREL_HI);
+			return field((x.form != F_LLA ? 0x3003 : 0x13) | rd << 7 | rd << 15, V_PCREL_LO_I, l);
 		}
 		case F_CALL:
 		case F_TAIL: {
@@ -321,6 +323,11 @@ struct Text { // the operands in the source, for Encoder
 };
 
 } // namespace
+
+int riscv_dwarf_register(std::string_view n) {
+	const int r = gpr(n), f = r < 0 ? fpr(n) : -1;
+	return r >= 0 ? r : f >= 0 ? 32 + f : -1;
+}
 
 void Asm::riscv_instruction(std::string_view n) {
 	auto it = table().t.find(std::string(n));

@@ -11,7 +11,7 @@ buffer) at 80,959 LUTs and 100.5 block RAMs of 36 Kbit on a ZCU102. A GW2AR-18 h
 
 `tests/veryl/nvdla/run.sh` (7 s) compares it with a naive convolution on plain arrays: 3000 random layers for the host's build
 and 2500 for the module in Verilator, each with 1, 2 and 4 kernels at a time. Everything the layouts leave open is
-filled with junk. 16 changed versions of the source, and a module made of one of them, have to fail.
+filled with junk. 18 changed versions of the source, and a module made of one of them, have to fail.
 
 ## What it does
 
@@ -69,20 +69,20 @@ of `scripts/veryl_litex.py` now does several blocks a fixed distance apart (`str
 On the board, all 60 layers right with 2 and with 4 kernels at a time (the latter on two placements). Cycles of the 48 MHz clock from the
 SDRAM and back, all but making the plan. The registers of a layer's runs are computed in them, too:
 
-| Layer | 2 kernels | products a cycle | 4 kernels | products a cycle |
-| --- | --- | --- | --- | --- |
-| 16x16, 3x3, 16 to 16 channels | 44,089 | 13.37 | 25,658 | 22.98 |
-| 32x32, 3x3, 32 to 32 | 617,098 | 15.29 | 323,947 | 29.13 |
-| 8x8, 3x3, 64 to 64 | 163,684 | 14.41 | 89,442 | 26.37 |
-| 28x28, 1x1, 64 to 64 | 233,787 | 13.73 | 136,244 | 23.56 |
-| 40x33, 5x3, 13 to 11, stride 2 and 1 | 133,236 | 10.62 | 73,848 | 19.17 |
-| 28x28, 3x3, 1 to 8, stride 2 | 13,814 | 1.02 | 10,277 | 1.37 |
-| 28x28, 3x3, image of 1 to 16, stride 2 | 10,066 | 2.80 | 7,734 | 3.64 |
-| 32x32, 3x3, image of 3 to 16 | 61,021 | 7.24 | 37,560 | 11.77 |
-| 27x30, 5x5, image of 1 to 32 | 78,232 | 8.28 | 47,532 | 13.63 |
-| 16x16, 3x3 depthwise, 64 | 87,397 | 1.68 | 51,534 | 2.86 |
-| 28x28, maximum of 2x2, 32 | 25,937 | 0.96 | 19,626 | 1.27 |
-| 1x1, 512 to 10 (fully connected) | 5,254 | 0.97 | 5,422 | 0.94 |
+| Layer | 2 kernels | products a cycle | 4 kernels | products a cycle | 4, copying while it computes | products a cycle |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16x16, 3x3, 16 to 16 channels | 44,089 | 13.37 | 25,658 | 22.98 | 26,458 | 22.29 |
+| 32x32, 3x3, 32 to 32 | 617,098 | 15.29 | 323,947 | 29.13 | 303,252 | 31.11 |
+| 8x8, 3x3, 64 to 64 | 163,684 | 14.41 | 89,442 | 26.37 | 80,179 | 29.42 |
+| 28x28, 1x1, 64 to 64 | 233,787 | 13.73 | 136,244 | 23.56 | 111,781 | 28.72 |
+| 40x33, 5x3, 13 to 11, stride 2 and 1 | 133,236 | 10.62 | 73,848 | 19.17 | 65,451 | 21.62 |
+| 28x28, 3x3, 1 to 8, stride 2 | 13,814 | 1.02 | 10,277 | 1.37 | 11,078 | 1.27 |
+| 28x28, 3x3, image of 1 to 16, stride 2 | 10,066 | 2.80 | 7,734 | 3.64 | 7,217 | 3.91 |
+| 32x32, 3x3, image of 3 to 16 | 61,021 | 7.24 | 37,560 | 11.77 | 30,266 | 14.61 |
+| 27x30, 5x5, image of 1 to 32 | 78,232 | 8.28 | 47,532 | 13.63 | 37,314 | 17.36 |
+| 16x16, 3x3 depthwise, 64 | 87,397 | 1.68 | 51,534 | 2.86 | 43,157 | 3.41 |
+| 28x28, maximum of 2x2, 32 | 25,937 | 0.96 | 19,626 | 1.27 | 14,054 | 1.78 |
+| 1x1, 512 to 10 (fully connected) | 5,254 | 0.97 | 5,422 | 0.94 | 5,956 | 0.85 |
 
 The most is 16 and 32, but 2 and 4 for the depthwise ones. A layer with 1 channel that is no image uses one of the 8 products of each kernel. A fully connected layer is all copying: each
 weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 cycles for the first layer.
@@ -91,12 +91,29 @@ weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 c
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2 kernels at a time | 11,715 | 2,250 | 5,386 | 42 | 8 | 16 | 60.2 |
 | 4 kernels at a time | 14,353 | 2,768 | 6,626 | 46 | 12 | 32 | 53.3 |
+| the same, copying while it computes | 14,507 | 2,780 | 7,498 | 46 | 12 | 32 | 55.7 |
+| the same, at 63 MHz (below) | 14,753 | 2,764 | 7,754 | 46 | 12 | 32 | 69.2 |
 
 The MHz are nextpnr's estimate, which leaves the multipliers out. The memories hold 8 KiB of input, 8 KiB of weights for each kernel at a time, 64
 kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
 and the SoC's own RAM 4 instead of 8.
 
-## Images
+## Copying while it computes
+
+The copier loads the next run and stores the one before while the module computes (`overlap` of `add_kernel`,
+[veryl-fpga.md](veryl-fpga.md)). Two runs in a row then need different places in the memories. The driver gives them each a half: of the output's
+memory always, and of the others if both runs load them. What stays for several runs stays where it is. The module's arguments `corner`,
+`weight_row`, `first_kernel` and `first_out` say where a run's data begin.
+
+Halves make more runs and copy more lines twice. So `plan()` estimates the time of a layer for each way to split it, with one of
+
+- all copies at the same time as the computing, in halves of the memories; or with all of the input staying, if it fits,
+- the output stored while the next run loads and computes, but loads that wait for the run before, with half the output's memory only,
+- one after the other, with the whole memories,
+
+and takes the least. A layer that needs one run, or few, can be a little slower than before, by what the longer estimate and the wait at its
+end cost: the fully connected one above. The first run of a layer always waits until the layer before is stored, which may be its input.
+
 
 An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empty. With `Layer::image` the input is the plain bytes
 `[row][column][channel]`, and the copier (`window` of `add_kernel` in `scripts/veryl_litex.py`) makes an atom of each pixel of a line and its
@@ -113,6 +130,23 @@ placement without wrong images had the same path and 37 MHz: an estimate for the
 the analyser gives 52 MHz for two placements, and both had 50,000 images right in a row. So `PASSES=1000` with `IMAGES=50` is what
 to run on a new build, not the images once.
 
+The SoC runs at 63 MHz with the module now (`CLOCK=N` for another), 21/16 of the 48 before; the times in milliseconds on this page are for 48 where
+nothing else is said. Two things were in the way:
+
+- The longest path was that of the rounding constant, `(1 << clip) / 2`, computed from the arguments and added to the sum in one step. It is
+  in a register now. The longest ones since are the SDRAM controller's and the CPU's. The analyser gives 67.2 and 64.8 MHz for two placements.
+- The SDRAM's clock left too little time for what is read ([veryl-fpga.md](veryl-fpga.md)). No tool here checks that, and the failure needed
+  busy multipliers and the CPU at the SDRAM at once. So the test of the layers on the board ends with that (`stress()` in `layers.cpp`), 110
+  million cycles.
+
+| An image, 4 kernels at a time | Cycles at 48 MHz | ms | Cycles at 63 MHz | ms |
+| --- | --- | --- | --- | --- |
+| the digit network | 19,876 | 0.41 | 19,917 | 0.32 |
+| ResNet-8 | 495,602 | 10.3 | 497,008 | 7.9 |
+| MobileNetV2 | 16,752,256 | 349 | 16,769,523 | 266 |
+
+All outputs were what the host computed. 2 kernels at a time have not been on the board at 63 MHz.
+
 `run.sh` has Yosys leave out the wide multiplexers (`-nowidelut`): with them it makes shifts by a variable shallower and several times as large,
 7165 LUT4 for the module and not 4548, and one version could not be placed at all.
 
@@ -125,11 +159,11 @@ first 1000 images are what exact integer arithmetic gives (987 right). Cycles of
 
 | | Cycles | Computing | Products |
 | --- | --- | --- | --- |
-| 28x28x1, an image, to 14x14x16 | 4,503 | 2,366 | 28,224 |
-| to 7x7x32 | 8,799 | 7,070 | 225,792 |
-| to 4x4x32 | 5,642 | 4,622 | 147,456 |
-| to 10 | 788 | 206 | 5,120 |
-| all | 19,733 (0.41 ms) | 14,264 | 406,592 |
+| 28x28x1, an image, to 14x14x16 | 4,133 | 2,408 | 28,224 |
+| to 7x7x32 | 8,951 | 7,084 | 225,792 |
+| to 4x4x32 | 5,694 | 4,664 | 147,456 |
+| to 10 | 1,096 | 206 | 5,120 |
+| all | 19,876 (0.41 ms) | 14,362 | 406,592 |
 
 A plain C++ convolution on the SoC's CPU takes 14,353,000. In the simulation it is 39,000 cycles with 2 kernels at a time and 67,700 with 1.
 The 20 KB of weights fit into the module's 32 with 4 kernels at a time: they are copied with the first image and stay, since a layer's weights
@@ -195,8 +229,8 @@ computed. Over the 10000 test images 97.3 % of the outputs are onnxruntime's and
 
 MLPerf Tiny's network for image classification, with its published weights (`tests/veryl/nvdla/resnet8.py` makes the ONNX file, quantized to
 int8 by onnxsim): 14 layers, three of them sums, 12.6 million products, 110 KB of weights, so each layer's are copied when it starts. On the
-board an image of CIFAR-10 takes 540,831 cycles, 11.3 ms at 48 MHz, with 4 kernels at a time; the SoC's CPU alone takes 370 million, 684 times as
-many. 200 images 20 times gave what the host computed. In simulation 1 and 2 kernels take 1,804,000 and 965,000 cycles.
+board an image of CIFAR-10 takes 495,602 cycles, 10.3 ms at 48 MHz, with 4 kernels at a time; the SoC's CPU alone takes 368 million, 742 times as
+many. 200 images 20 times gave what the host computed. In simulation 1 and 2 kernels take 1,751,000 and 910,000 cycles.
 
 | 10000 test images | Right |
 | --- | --- |
@@ -211,17 +245,17 @@ accuracy says more.
 ### MobileNetV2
 
 The model zoo's `mobilenetv2-12.onnx` for ImageNet, 224x224, quantized by onnxsim (`tests/veryl/nvdla/mobilenet.py`): 64 layers, 301 million
-products, 4.4 MB of weights, 1.7 MB for the layers' outputs. An image takes 20,735,971 cycles on the board, 0.43 s, of which the module
+products, 4.4 MB of weights, 1.7 MB for the layers' outputs. An image takes 16,752,256 cycles on the board, 0.35 s, of which the module
 computes in 14.4 million. 8 images 25 times gave what the host computed. It needs 2 or 4 kernels at a
 time: with 1, the weights' memory is too small for 8 kernels of 1280 channels.
 
-The rest of the time is copying, 5.3 million words of 32 bits at most one a cycle, and starting 2623 runs. It took 22,026,177 cycles until
+It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What made it quicker:
 
-- a layer whose weights all fit into the module at once goes strip by strip of its input through all its kernels, so that the input is copied
-  once and not for each part of the kernels, and
-- the firmware wrote only the registers that change from a run to the next, from a list it makes once, not all 39.
-
-Copying while the module computes would hide most of the rest. The module has the memories' only port while it runs, and one set of registers.
+| | Cycles |
+| --- | --- |
+| the first version | 22,026,177 |
+| a layer whose weights all fit into the module at once goes strip by strip of its input through all its kernels, so the input is copied once and not for each part of the kernels; the firmware writes only the registers that change from a run to the next, from a list it makes once | 20,735,971 |
+| the copies go on while the module computes, as above | 16,752,256 |
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 
