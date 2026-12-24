@@ -136,11 +136,11 @@ rm -f "$out"/mt.cg*
 NFCXX_PROFILE_IR="$PWD/$out/mt.cg" "$out/mt" "$PWD/$out/mtplug.so" > /dev/null
 grep -qx "ob=(1) $PWD/$out/libmtlib.so" "$out/mt.cg"
 grep -qx "ob=([0-9]*) $PWD/$out/mt" "$out/mt.cg"
-$chk calls "$out/mt.cg" worker __pathb_vld_loadl 1600008
+$chk calls "$out/mt.cg" worker __pathb_vst_storel 1600008
 $chk calls "$out/mt.cg" worker lib_add 8
 test "$($chk fn "$out/mt.cg" plug_twice)" = 21
 child=$(ls "$out"/mt.cg.[0-9]*)
-$chk calls "$child" main __pathb_vld_loadl 3
+$chk calls "$child" main __pathb_vst_storel 3
 test "$($chk fn "$child" worker)" = 0
 if [ "$have_vg" = 1 ]; then
   build "$out/mtg/libmtlib.so" --backend=pathb -g -shared -fPIC tests/profile-ir/mtlib.c

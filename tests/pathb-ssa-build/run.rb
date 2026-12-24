@@ -146,6 +146,42 @@ Dir.mktmpdir("pathb-ssa-build-hooks") do |dir|
   end
 end
 
+# The switch of a computed goto is made from its table: with the same function and another table the cache has no answer.
+Dir.mktmpdir("pathb-ssa-build-table") do |dir|
+  text = File.read(File.join(ROOT, "tests", "pathb-ssa", "cases", "dispatch_table.ir"))
+  turned = text.sub(/^\(global "tab\.1".*?(?=^\()/m) { |g| g.sub(/(\(scalar 8 .*?) (\d+)\)\)/) { "#{$1} #{$2.to_i + 1}))" } }
+  failures << "table cache: the case has no table of main's to change" if turned == text
+  hook = "-r#{File.join(ROOT, "scripts", "pathb-function-cache.rb")}"
+  got = [text, turned, turned].map.with_index do |t, i|
+    ir = File.join(dir, "t.ir")
+    File.write(ir, t)
+    [[], [hook]].map do |opts|
+      _, err, st = Open3.capture3({ "NFCXX_CACHE" => File.join(dir, "cache") }, RbConfig.ruby, *opts, DRIVER, "--il-only", "--il=#{File.join(dir, "t.il")}", ir)
+      st.success? ? File.read(File.join(dir, "t.il")) : "status #{st.exitstatus} (#{i}): #{err}"
+    end
+  end
+  if got.all? { |plain, cached| plain == cached } && got[0][0] != got[1][0]
+    puts "ok   the function cache's key has the table of a computed goto"
+  else
+    failures << "table cache: same as without it #{got.map { |a, b| a == b }}, another table another IL #{got[0][0] != got[1][0]}"
+  end
+end
+
+# A function the converter cannot convert is not emitted, and that is reported (status 3), not left to the link.
+Dir.mktmpdir do |dir|
+  ir = File.join(dir, "u.ir")
+  File.write(ir, <<~IR)
+    (ir-module "u.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+    (function "main" (ret int) (params) (set %1 (const int 3)) (return %1))
+  IR
+  _, err, st = Open3.capture3(RbConfig.ruby, DRIVER, "--il-only", "--il=#{File.join(dir, "u.il")}", ir)
+  if st.exitstatus == 3 && err.include?("not emitted: main")
+    puts "ok   a function that is not converted is reported"
+  else
+    failures << "unconverted function: status #{st.exitstatus}: #{err}"
+  end
+end
+
 failures.each { |m| puts "FAIL #{m}" }
 puts failures.empty? ? "ok   pathb-ssa-build tests" : "FAIL pathb-ssa-build tests: #{failures.size} failure(s)"
 exit(failures.empty? ? 0 : 1)

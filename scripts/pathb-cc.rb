@@ -11,7 +11,7 @@
 #   --keep=DIR, --timeout=SEC (NFCXX_PATHB_TIMEOUT, default 300; 0: no limit; a stage over it is stopped with status 124),
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
 #   --lto (NFCXX_LTO=1), --lto-slim (NFCXX_LTO_SLIM=1), --lto-ir=FILE (link-time optimization, docs/notes/pathb-lto.md),
-#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2.
+#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --no-null-faults.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
 # x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
@@ -142,7 +142,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -419,10 +419,12 @@ m16 = 0
 emitter = ENV["NFCXX_PATHB_EMITTER"].to_s.empty? ? "ssa" : ENV["NFCXX_PATHB_EMITTER"]
 nofp = 0
 nounwind = 0
+nosib = 0
 guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 and arm64 Linux)
 vectorize = nil
 fsections = 0   # -ffunction-sections, -fdata-sections: pathb-ssa-build --function-sections, --data-sections
 dsections = 0
+nullfaults = ENV["NFCXX_NULL_FAULTS"] == "0" ? 0 : nil   # --no-null-faults: every null check is a test
 assoc = 0   # --vectorize-assoc: float reductions are vectorized (reassociated), qbe -F
 avx2 = 0
 trapchk = 0
@@ -496,9 +498,12 @@ while !args.empty?
   when "--no-fp" then nofp = 1
   when /\A--as-opt=/ then asopt << x.delete_prefix("--as-opt=")
   when "--no-unwind" then nounwind = 1
+  when "--no-sibling-calls" then nosib = 1   # -fno-optimize-sibling-calls
   when "--vectorize" then vectorize = 1
   when "--no-vectorize" then vectorize = 0
   when "--vectorize-assoc" then assoc = 1
+  when "--null-faults" then nullfaults = nil   # the default where the target has them
+  when "--no-null-faults" then nullfaults = 0
   when "--avx2" then avx2 = 1
   when "-ffunction-sections" then fsections = 1   # a section per function, per object: the last of the two forms wins
   when "-fno-function-sections" then fsections = 0
@@ -635,6 +640,9 @@ if LTO[:ir]
   FileUtils.cp(LTO[:ir], ir)   # the merged module of a link: no front end, then the passes as on a unit
 elsif ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
+  # where a local with no initializer starts anew (be/nfcxx_ir.c ir_decl_fresh). NFCXX_IR_FRESH=0: no such facts. (Not for the borrow
+  # check, whose own facts say so.)
+  dump_opts << "--ir-fresh" if emitter == "ssa" && asan_on == 0 && safe_on == 0 && proof_gate == 0 && borrow_gate == 0 && proof_on == 0 && ENV["NFCXX_IR_FRESH"] != "0"
   if proof_gate == 0 && borrow_gate == 0
     omp_opt = openmp == 1 ? ["--openmp"] : []
     frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *omp_opt, *dump_opts, *opts, src, out: ir)
@@ -809,6 +817,12 @@ elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].t
     irpasses << "--max-caller=#{ENV.fetch("NFCXX_INLINE_MAX_CALLER", "30000")}" if passes.include?("inline")
     # A caller over this many nodes takes only tiny callees (pathb-ir-opt --big-caller). NFCXX_INLINE_BIG_CALLER=0: no rule.
     irpasses << "--big-caller=#{ENV.fetch("NFCXX_INLINE_BIG_CALLER", "6000")}" if passes.include?("inline")
+    # Past 1.2 times its size a unit takes in no more ordinary functions (C++ inline functions and templates have the whole budget):
+    # SQLite's code is a quarter smaller and runs 0.6% more instructions, Lua's an eighth smaller and as fast. Not a link's
+    # merged module, whose cross-unit calls are what it is made for. NFCXX_INLINE_PLAIN_GROWTH=0: one budget for all.
+    if passes.include?("inline") && !LTO[:ir]
+      irpasses << "--max-plain-growth=#{ENV.fetch("NFCXX_INLINE_PLAIN_GROWTH", "1.2")}"
+    end
     irpasses << "--shrink-eh-frames" if passes.include?("inline")
     irpasses << thin_drop if thin_drop
     # a link's merged module: the growth budget is each unit's own (NFCXX_LTO_UNIT_BUDGETS=0: one for the module)
@@ -875,6 +889,8 @@ ldopt = ld_trap == 0 ? [] : ["--long-double=trap"]
 ldopt.push("--no-prune", "--nothrow-exchange=#{LTO[:part]}") if LTO[:part]
 ldopt << "--no-fp" if nofp != 0
 ldopt << "--no-unwind" if nounwind != 0
+# (QBE makes tail calls on amd64_sysv only: elsewhere, and in the mruby emitter's debug route, there is nothing to turn off)
+ldopt << "--no-sibling-calls" if nosib != 0 && emitter == "ssa"
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).
 # --no-vectorize (driver: -fno-tree-vectorize) turns it off.
 if vectorize.nil?
@@ -897,6 +913,13 @@ end
 trapimp = 1 if nofp != 0
 # --trap-checks is added when asked, or when the free-standing checks need it (the SSA emitter has the mode)
 ldopt << "--trap-checks" if trapchk == 1 || (trapimp == 1 && emitter == "ssa")
+# A null check right before an access through the pointer is left to the processor (qbe -N): page 0 is not mapped in a Linux
+# process. Not for a unit without an operating system (its checks are trap instructions), not next to the checks that report an
+# error, and not in a Rust build that keeps functions' assembly between builds (its keys do not have the option).
+if nullfaults.nil? && emitter == "ssa" && uname_s == "Linux" && uname_m == "x86_64" && qbe_target == "amd64_sysv" && i386 == 0 &&
+   mingw == 0 && csky == 0 && m16 == 0 && asan_on == 0 && safe_on == 0 && !ldopt.include?("--trap-checks") && ENV["NFCXX_ASM_CACHE"].to_s.empty?
+  ldopt << "--null-faults"
+end
 if nofp == 1 || nounwind == 1 || trapchk == 1 || vectorize == 1
   die("pathb-cc: --no-fp, --no-unwind, --trap-checks and --vectorize need the SSA emitter (--emitter=ssa)") unless emitter == "ssa"
 end
@@ -922,6 +945,7 @@ if il_only
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
+  ldopt.delete("--null-faults")
   ldopt.delete("--stack-protector=#{guard}")
   ldopt.delete("--function-sections")   # applied to the IL on its way to QBE
   ldopt.delete("--data-sections")

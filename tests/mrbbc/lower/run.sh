@@ -670,6 +670,44 @@ else
   fail=1
 fi
 
+# The size-bound form (--no-ic --sym-ids --no-rt-direct --no-enter-inline): one call enters and binds a block, one takes a
+# pending return and leaves, an accessor is one call, and a Symbol goes with the [] or == it is loaded for. --int-inline-in keeps
+# the inline integer path in the methods it names (hot) and out of the others (cold). (The last two at value 4: the wider
+# layouts index an Array in place.)
+printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def cold(x, y) = x + y' \
+  '  def find(h) = h.each { |k, v| return v if k == :b }' '  def get(h) = h.dup[:b]' 'end' \
+  'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
+printf 'C#hot\n' > "$work/small.hot"
+if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-rt-direct --no-enter-inline --shared-dispatch \
+    --no-inline-calls --no-flt-inline --int-inline-in="$work/small.hot" "$work/small.rite" > "$work/small.ir" &&
+  awk -v value="$VALUE" '
+       /^\(function "mrb_m/ { fn = $2; op[fn] = 0 }
+       /^\(function "mrb_b/ { fn = "" }
+       /mrbbc_block_enter_bind4/ { enter++ } /mrbbc_gc_leave_take/ { leave++ } /mrbbc_attr_get_i/ { get++ } /mrbbc_attr_set_i/ { set++ }
+       /mrbbc_getidx_sym_i/ { idx++ } /mrbbc_eq_sym_i/ { eq++ }
+       fn != "" && /\(wadd / { inline[fn]++ }
+       END { n = 0; for (f in inline) n++
+             exit !(enter && leave && get && set && eq && (value != 4 || (idx && n == 1))) }' "$work/small.ir"; then
+  :
+else
+  echo "FAIL small methods: expected the one-call entry, exit, accessors and Symbol operands, and inline integers in C#hot only"
+  fail=1
+fi
+
+# A method keeps its block in its frame only where something reads it from there: f copies nothing of %2, g's nested yield needs it.
+printf 'def f(x) = x\ndef g(x) = [x].map { |i| yield(i) }\n[f(1), g(2) { |v| v }]\n' > "$work/blkcopy.rb"
+if "$MRBC" -o "$work/blkcopy.rite" "$work/blkcopy.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" $RC_COUNTS "$work/blkcopy.rite" > "$work/blkcopy.ir" &&
+  awk -v rc="$RC_COUNTS" '/^\(function / { fn = $2; if (fn ~ /^"mrb_m[0-9]+"$/) reads[fn] = 0; next }
+       fn ~ /^"mrb_m[0-9]+"$/ && /%2[ )]/ { reads[fn]++ }
+       END { for (f in reads) { n++; if (reads[f]) r++ } exit !(rc != "" || (n == 2 && r == 1)) }' "$work/blkcopy.ir"; then
+  :
+else
+  echo "FAIL block copy: expected only the method whose nested block yields to keep its block"
+  fail=1
+fi
+
 # A method's function takes the count and the keyword flag in one word (argc << 2 | kw): its fourth and last parameter, and
 # a direct call passes the two as one constant.
 printf 'class C\n  def f(a, b = 2) = a + b\n  def g = f(1) + f(1, 3)\nend\nC.new.g\n' > "$work/argckw.rb"
@@ -939,6 +977,22 @@ for form in "piece:1 1 1 1" "piece_other:1 1 1 1" "piece_app:0 0 1 1" "piece_chr
   for f in append_lit append_chr add_lit strcat_lit; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/piece.ir")"; done
   if [ "$got" != " ${form#*:}" ]; then
     echo "FAIL piece: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# OWN_SUM: the sums of a literal append to it. Not the first sum of another value, not across a jump, and not when a core class
+# may have a + of the program's, nor with --module.
+printf 'def par(x) = "(" + x + ")"\ndef three(x) = "#{x}:" + x + "," + x\ndef first(x, y) = x + y + x\ndef jump(x) = "[" + (x ? x : "n") + "]"\npar("a") + three("b") + first("c", "d") + jump("e")\n' > "$work/own_sum.rb"
+{ printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_other.rb"
+{ printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_own.rb"
+for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum --module=100,100:0 0 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/own_sum.ir" || fail=1
+  got=
+  for f in append_own append_lit add_lit; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/own_sum.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL own_sum: ${form%%:*} has$got, expected ${form#*:}"
     fail=1
   fi
 done

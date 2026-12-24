@@ -310,7 +310,7 @@ FN(buffer_slice) {
   if (static_cast<double>(r->bytes.size()) < n) return S.error("TypeError", "The species constructor returned a too small ArrayBuffer");
   if (b->detached) return S.error("TypeError", "The ArrayBuffer was detached");
   std::size_t have = b->bytes.size(), f = static_cast<std::size_t>(from);
-  if (f < have) memcpy(r->bytes.data(), b->bytes.data() + f, std::min(static_cast<std::size_t>(n), have - f));
+  if (f < have && n > 0) memcpy(r->bytes.data(), b->bytes.data() + f, std::min(static_cast<std::size_t>(n), have - f));
   return NRes::ret(made);
 }
 
@@ -410,7 +410,7 @@ FN(typed_ctor) {
     }
     return NRes::ret(ov(new_typed(I, kind, proto, b, static_cast<std::size_t>(offset), static_cast<std::ptrdiff_t>(length))));
   }
-  std::vector<Value> values;
+  Values values;
   if (is_typed(src)) {
     TypedArrayObj* t = static_cast<TypedArrayObj*>(as_obj(src));
     if (ta_out_of_bounds(t)) return S.error("TypeError", "Cannot construct a typed array from a detached or out-of-bounds one");
@@ -690,7 +690,7 @@ void init_lib_typed(StateImpl& I) {
     I.typed_protos.push_back(proto);
     Function* f = I.new_native(kKinds[k].name, typed_ctor, 3, num(k));
     f->ctor = true;
-    f->proto = abstract;
+    I.set_proto_of(f, abstract);
     I.typed_ctors.push_back(f);
     I.set_data(f, I.a_prototype, ov(proto), 0);
     I.set_data(proto, I.a_constructor, ov(f), P_WRITABLE | P_CONFIG);

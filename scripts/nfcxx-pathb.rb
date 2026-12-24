@@ -441,7 +441,7 @@ class Plan
         refuse("nfcxx: #{x} is not supported (only -fsanitize=address; docs/notes/asan.md)")
       elsif x.start_with?("-fno-sanitize=")
         refuse("nfcxx: #{x} is not supported (only -fsanitize=undefined and its checks, docs/notes/ubsan.md)")
-      elsif x == "-fno-omit-frame-pointer" || x == "-fomit-frame-pointer"
+      elsif PathbOptions::FRAMES.include?(x)
         @asanopts << x
       elsif x == "-fPIC" || x == "-fpic"
         @pic = true
@@ -651,7 +651,7 @@ class Plan
     f << @vec_pb if @vec_pb
     f << "--vectorize-assoc" if @vec_assoc
     f.concat(@section_opts)
-    f.concat(PathbOptions.flags(@files))
+    f.concat(PathbOptions.flags(@files + @asanopts))
     f.concat(@diag)
     f << "--dialect=clang" if @dialect == "clang" && @dialect_asked
     if @freestanding
@@ -689,7 +689,7 @@ class Plan
     exit_with("nfcxx: pathb-cc status #{status} on #{source}", status) unless @default_backend
     warn "nfcxx: Path B did not build #{source} (status #{status}); building the program with the gcc backend, which " \
          "compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(@args)}"
-    @lines << ["EXEC", "env", "NFCXX_BACKEND=gcc", DRIVER, *@args]
+    @lines << ["EXEC", "env", "NFCXX_BACKEND=gcc", DRIVER, *PathbOptions::FALLBACK, *@args]
     raise PlanExec
   end
 
@@ -699,7 +699,7 @@ class Plan
     if @default_backend
       ["CHECK", "gcc", "nfcxx: Path B did not build #{source} (status ",
        "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(@args)}",
-       "env", "NFCXX_BACKEND=gcc", DRIVER, *@args]
+       "env", "NFCXX_BACKEND=gcc", DRIVER, *PathbOptions::FALLBACK, *@args]
     else
       ["CHECK", "exit"]
     end
@@ -958,7 +958,7 @@ class CompilePlan
     if scalar("default_backend") == "1"
       @lines << ["CHECK", "gcc", "nfcxx: Path B did not build #{file} (status ",
                  "); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(list("nfcxx_argv"))}",
-                 "env", "NFCXX_BACKEND=gcc", "#{root}/nfcxx", *list("nfcxx_argv")]
+                 "env", "NFCXX_BACKEND=gcc", "#{root}/nfcxx", *PathbOptions::FALLBACK, *list("nfcxx_argv")]
     else
       @lines << ["CHECK", "exit"]
     end

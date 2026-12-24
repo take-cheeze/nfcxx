@@ -18,10 +18,71 @@ namespace js {
 
 enum GcKind : std::uint8_t { G_STR, G_SYM, G_OBJ, G_CELL, G_CODE, G_ACC, G_BIGINT };
 
+// CELLS: a freed block of up to kCellMax bytes is kept on a list for its size and given out again, which costs a few
+// instructions where the C library's malloc and free cost over a hundred. Each block is one that `operator new` gave, so a
+// list may hold blocks of any State. A collection first gives back what the lists still hold (cells_trim): what the
+// program did not need since the last one. With AddressSanitizer nothing is kept, so that it sees every use after a free.
+#if !defined(NFCAST_JS_THREAD_LOCAL)
+#define NFCAST_JS_THREAD_LOCAL thread_local  // empty: for a target without threads
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define NFCAST_JS_NO_CELLS 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer)
+#define NFCAST_JS_NO_CELLS 1
+#endif
+#endif
+enum : std::size_t { kCellStep = 2 * sizeof(void*), kCellMax = 32 * kCellStep };
+struct FreeCell {
+  FreeCell* next;
+};
+extern NFCAST_JS_THREAD_LOCAL FreeCell* free_cells[kCellMax / kCellStep + 1];
+void* cell_new(std::size_t n);  // from the C library
+void cells_trim();
+inline void* cell_alloc(std::size_t n) {
+#if !defined(NFCAST_JS_NO_CELLS)
+  if (n <= kCellMax) {
+    FreeCell*& head = free_cells[(n + kCellStep - 1) / kCellStep];
+    if (FreeCell* c = head) {
+      head = c->next;
+      return c;
+    }
+  }
+#endif
+  return cell_new(n);
+}
+inline void cell_free(void* p, std::size_t n) {
+#if !defined(NFCAST_JS_NO_CELLS)
+  if (n <= kCellMax) {
+    FreeCell*& head = free_cells[(n + kCellStep - 1) / kCellStep];
+    head = ::new (p) FreeCell{head};
+    return;
+  }
+#endif
+  ::operator delete(p);
+}
+template <class T>
+struct CellAlloc {
+  typedef T value_type;
+  CellAlloc() {}
+  template <class U>
+  CellAlloc(const CellAlloc<U>&) {}
+  T* allocate(std::size_t n) { return static_cast<T*>(cell_alloc(n * sizeof(T))); }
+  void deallocate(T* p, std::size_t n) { cell_free(p, n * sizeof(T)); }
+  template <class U>
+  bool operator==(const CellAlloc<U>&) const { return true; }
+  template <class U>
+  bool operator!=(const CellAlloc<U>&) const { return false; }
+};
+typedef std::vector<Value, CellAlloc<Value>> Values;
+
 struct GcObj {
   GcObj* next = nullptr;
   std::uint8_t gk = G_OBJ;
   std::uint8_t marked = 0;
+  // Deleted as the type it was made as (StateImpl::free_obj): N is right.
+  static void* operator new(std::size_t n) { return cell_alloc(n); }
+  static void operator delete(void* p, std::size_t n) { cell_free(p, n); }
 };
 
 struct Str;
@@ -172,23 +233,104 @@ struct Prop {
   Value v;  // the value, or (P_ACCESSOR) an Accessor
 };
 
+// An object's properties: a vector whose first block can be the room behind the object itself (StateImpl::new_object).
+struct PropList {
+  Prop* p = nullptr;
+  std::uint32_t n = 0;
+  std::uint32_t cap : 31;
+  std::uint32_t inside : 1;  // p is that room, not a block of its own
+  PropList() : cap(0), inside(0) {}
+  PropList(const PropList&) = delete;
+  PropList& operator=(const PropList&) = delete;
+  ~PropList() { drop(); }
+  void drop() {
+    if (p && !inside) cell_free(p, cap * sizeof(Prop));
+  }
+  std::size_t size() const { return n; }
+  bool empty() const { return n == 0; }
+  Prop* data() { return p; }
+  Prop* begin() { return p; }
+  Prop* end() { return p + n; }
+  const Prop* begin() const { return p; }
+  const Prop* end() const { return p + n; }
+  Prop& back() { return p[n - 1]; }
+  Prop& operator[](std::size_t i) { return p[i]; }
+  const Prop& operator[](std::size_t i) const { return p[i]; }
+  void reserve(std::size_t want) {
+    if (want > cap) grow(want);
+  }
+  void push_back(const Prop& x) {
+    if (n == cap) {
+      Prop keep = x;
+      grow(cap ? cap * std::size_t{2} : 4);
+      p[n++] = keep;
+    } else {
+      p[n++] = x;
+    }
+  }
+  void push_front(const Prop& x) {
+    push_back(x);
+    for (std::uint32_t i = n - 1; i > 0; i--) std::swap(p[i], p[i - 1]);
+  }
+  void erase(Prop* at) {
+    for (Prop* q = at + 1; q < end(); q++) q[-1] = *q;
+    n--;
+  }
+  void grow(std::size_t want);  // nfcast_js_obj.cpp
+};
+
+// Where a key is in an object's `props`, once there are many: open addressing, a slot holding the position plus one (0:
+// free). A key that is looked for along a prototype chain is mostly not there, which one or two slots tell.
+struct PropIndex {
+  std::vector<std::uint32_t> slots;  // a power of two of them, at most half in use
+  static std::size_t hash(const GcObj* key) {
+    std::uint32_t h = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(key) >> 3) * 0x9e3779b1u;
+    return h ^ h >> 15;
+  }
+  void put(const GcObj* key, std::uint32_t at) {  // KEY is not there yet
+    std::size_t mask = slots.size() - 1, i = hash(key) & mask;
+    while (slots[i]) i = (i + 1) & mask;
+    slots[i] = at + 1;
+  }
+  void build(const PropList& props) {
+    std::size_t n = 32;
+    while (n < props.size() * 3) n *= 2;
+    slots.assign(n, 0);
+    for (std::size_t i = 0; i < props.size(); i++) put(props[i].key, static_cast<std::uint32_t>(i));
+  }
+  Prop* find(PropList& props, const GcObj* key) const {
+    std::size_t mask = slots.size() - 1;
+    for (std::size_t i = hash(key) & mask; slots[i]; i = (i + 1) & mask)
+      if (props[slots[i] - 1].key == key) return &props[slots[i] - 1];
+    return nullptr;
+  }
+};
+
 // A private member's: no integrity level reaches it.
 inline bool is_private(const Prop& p) { return p.key->gk == G_SYM && static_cast<Symbol*>(p.key)->priv; }
 
 struct Object : GcObj {
   Class cls = C_OBJECT;
-  bool extensible = true;
-  bool is_proxy = false;  // a Function made by `new Proxy` (nfcast_js_proxy.cpp)
+  bool extensible : 1;
+  bool in_chain : 1;  // LOOK_CACHE looked through it: a change of its keys or its prototype empties the cache
+  bool is_proxy : 1;  // a Function made by `new Proxy` (nfcast_js_proxy.cpp)
+  std::uint8_t room : 5;  // a plain Object: how many properties the block it is in has room for, behind it
+  // SHAPE: objects of one shape have the same keys at the same positions of `props`. 0: nothing is known (functions, an
+  // object that lost a key or has very many).
+  std::uint32_t shape = 0;
   Object* proto = nullptr;
-  std::vector<Prop> props;
-  std::unordered_map<GcObj*, std::uint32_t>* index = nullptr;  // key -> position in props, once there are many
+  PropList props;
+  PropIndex* index = nullptr;
+  Object() : extensible(true), in_chain(false), is_proxy(false), room(0) {}
 };
+enum : int { kMaxRoom = static_cast<int>((kCellMax - sizeof(Object)) / sizeof(Prop)) };
+static_assert(sizeof(Object) % alignof(Prop) == 0 && kMaxRoom < 32, "the room behind an Object");
 inline Value ov(Object* o) { return mk(T_OBJ, o); }
 inline Object* as_obj(Value v) { return static_cast<Object*>(v.p); }
 
 // Array and arguments objects: dense elements, a hole is T_UNINIT.
 struct Array : Object {
-  std::vector<Value> elems;
+  Values elems;
   bool sparse = false;  // some index properties are in `props`: accessors, or data with attributes
   bool frozen = false;  // Object.freeze: the elements and the length are read-only
   bool fixed_len = false;  // the length is read-only: no element past it can be added
@@ -237,7 +379,7 @@ struct IterObj : Object {
   IterWhat what = IW_VALUES;
   Value target;
   std::size_t pos = 0;
-  std::vector<Value> keys;  // IT_KEYS: a for-in's snapshot
+  Values keys;  // IT_KEYS: a for-in's snapshot
   bool done = false;        // IT_USER: it ended or threw: not to be closed
 };
 
@@ -307,7 +449,7 @@ struct FuncAot {
 struct FuncProto : GcObj {
   std::vector<Ins> code;
   std::vector<int> lines;  // per instruction
-  std::vector<Value> consts;
+  Values consts;
   std::vector<FuncProto*> protos;
   std::vector<UpvalDesc> upvals;
   std::vector<int> cellvars;  // slots initialized at entry that closures capture: wrapped in cells at entry
@@ -325,6 +467,8 @@ struct FuncProto : GcObj {
   bool is_script = false;
   bool is_generator = false, is_async = false;
   bool plain = false;  // PLAIN_CALL
+  std::uint8_t made = 0;  // how many properties the last object that `new` made with it had when it returned
+  AotFn direct = nullptr;  // the lowered code, when the function is `plain` and it can be entered at the start
   // A call written `eval(...)`: the variables in scope there, for the code a direct eval compiles against them.
   struct EvalSite {
     std::vector<int> names;        // consts
@@ -366,7 +510,7 @@ struct Function : Object {
   std::uint16_t realm = 0;    // REALM
   bool materialized = false;  // `length`, `name` and `prototype` are made at the first property operation on the function
   FuncProto* code = nullptr;
-  std::vector<Cell*> upvals;
+  std::vector<Cell*, CellAlloc<Cell*>> upvals;
   NativeFn native = nullptr;
   void* data = nullptr;
   int length = 0;
@@ -375,7 +519,7 @@ struct Function : Object {
   Object* home = nullptr;  // methods: the object `super` starts from
   Function* target = nullptr;  // F_BOUND
   Function* fields = nullptr;  // a class constructor: what initializes an instance's fields and private methods
-  std::vector<Value> bound_args;
+  Values bound_args;
 };
 
 // What the caller does with a frame's result.
@@ -385,7 +529,7 @@ enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF, R_REALMS };
 // A compiled regular expression (nfcast_js_regex.cpp).
 // The most elements an array holds (dense: 1 GB of them): more is a RangeError, not a failed allocation.
 constexpr std::uint32_t kMaxElems = 1u << 26;
-constexpr std::size_t kMaxStr = std::size_t(1) << 28;  // a string's length
+constexpr std::size_t kMaxStr = std::size_t(1) << (sizeof(void*) == 4 ? 27 : 28);  // a string's length: one that grows takes thrice its size, and wasm has 2 GiB
 
 struct RegexProg;
 // Null with ERR set when PATTERN / FLAGS is not a regular expression.
@@ -455,7 +599,7 @@ struct GenObj : Object {
     bool finally;
   };
   Function* fn = nullptr;
-  std::vector<Value> stack;  // the callee and `this` slots, the locals, the operands
+  Values stack;  // the callee and `this` slots, the locals, the operands
   std::vector<SavedHandler> handlers;
   int pc = 0;
   Value thisv, new_target;
@@ -623,7 +767,7 @@ struct StateImpl : Intrinsics {
   std::size_t str_bytes = 0;  // of the strings made since the last collection: a few large ones are due one too
   bool gc_pending = false;
   std::unordered_map<std::u16string_view, Str*, U16Hash> atoms;
-  std::vector<Value> pins;
+  Values pins;
   std::vector<int> free_pins;
   std::vector<GcObj*> mark_stack;
   std::vector<GcObj*> perm;  // roots for good: the well-known atoms and symbols
@@ -654,6 +798,76 @@ struct StateImpl : Intrinsics {
   // PLAIN_PROTOS: whether Array.prototype and Object.prototype have no indexed property, so that a store to an
   // array's hole or just past its end cannot meet a setter. objproto_gen counts the changes to Object.prototype's list.
   bool plain_protos();
+  // SHAPE. A key added to an object of shape FROM gives shape TO. Forgetting an entry only means that a new number is given
+  // to the same keys. Keys are told by address, in shapes and in LOOK_CACHE alike.
+  // Both tables have four places for an entry, I ^ 0..3: a new one takes a free place, or any in turn, and moves to the first
+  // when it is found in the last two. Which entries fall together depends on addresses, and with one place two in use at
+  // once would push each other out for ever. A table that is too small for what the program
+  // uses is doubled: when it was filled twice over (LOOK_CACHE: since it was last emptied).
+  struct ShapeStep {
+    std::uint32_t from = 0, to = 0;
+    GcObj* key = nullptr;
+  };
+  static constexpr std::size_t kShapeProps = 128, kMaxSteps = 4096, kMaxLooks = 8192;
+  std::vector<ShapeStep> shape_steps = std::vector<ShapeStep>(512);
+  std::size_t shape_mask = 511, shape_fills = 0;
+  std::uint32_t last_shape = 1;  // 1: no keys
+  // Shapes made one after the other differ by one, and strings allocated so by a constant: the parts must not just be added.
+  static std::uint32_t mix(std::uint32_t shape, const void* a, const void* b) {
+    std::uint32_t h = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(a) >> 3) * 0x9e3779b1u;
+    h = ((h ^ h >> 15) + shape) * 0x85ebca6bu;
+    h = (h ^ h >> 13 ^ static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(b) >> 3)) * 0xc2b2ae35u;
+    return h >> 16;
+  }
+  std::uint32_t shape_with(std::uint32_t from, GcObj* key) {
+    std::size_t i = mix(from, key, nullptr) & shape_mask;
+    const ShapeStep& s = shape_steps[i];
+    return s.from == from && s.key == key ? s.to : shape_step(i, from, key);
+  }
+  std::uint32_t shape_step(std::size_t i, std::uint32_t from, GcObj* key);
+  // Adds KEY to an object literal being made if that is a step known from another object: then the object does not have the
+  // key yet, and there is room and nothing else to keep up to date. False: nothing was done.
+  bool add_known(Object* o, GcObj* key, Value v) {
+    const ShapeStep& s = shape_steps[mix(o->shape, key, nullptr) & shape_mask];
+    if (s.key != key || s.from != o->shape || !o->shape || o->in_chain || o->index || o->props.n == o->props.cap || o->props.n >= kShapeProps) return false;
+    o->shape = s.to;
+    o->props.p[o->props.n++] = Prop{key, P_ALL, v};
+    return true;
+  }
+  // LOOK_CACHE: where a name is for a receiver of a shape and a prototype: in the receiver (HOLDER null), in an object of its
+  // prototype chain, or nowhere (AT below 0). Shape 0: from the prototype on, the receiver's own keys are looked at first.
+  // What the holder has there is read each time. A change of the keys or the prototype of an object on the way, and a
+  // collection, raise look_gen.
+  struct Look {
+    std::uint32_t shape = 0, gen = 0;
+    Object* proto = nullptr;
+    Str* name = nullptr;
+    Object* holder = nullptr;
+    std::int32_t at = 0;
+    bool is(std::uint32_t s, const Object* p, const Str* key, std::uint32_t g) const {
+      return name == key && shape == s && proto == p && gen == g;
+    }
+  };
+  std::vector<Look> looks = std::vector<Look>(512);
+  std::size_t look_mask = 511, look_fills = 0;
+  std::uint32_t look_gen = 1, fills_gen = 1;  // look_fills is of the generation fills_gen
+  // null: not for the cache (a proxy on the way, `length`, a name like a number). O: the receiver, when it has a shape.
+  const Look* look(std::uint32_t shape, Object* o, Object* proto, Str* name) {
+    std::size_t i = mix(shape, name, proto) & look_mask;
+    const Look* e = &looks[i];
+    if (e->is(shape, proto, name, look_gen)) return e;
+    const Look* second = &looks[i ^ 1];
+    if (second->is(shape, proto, name, look_gen)) return second;
+    return look_fill(i, shape, o, proto, name);
+  }
+  const Look* look_fill(std::size_t i, std::uint32_t shape, Object* o, Object* proto, Str* name);
+  void chain_changed(Object* o) {
+    if (o->in_chain) look_gen++;
+  }
+  void set_proto_of(Object* o, Object* proto) {
+    chain_changed(o);
+    o->proto = proto;
+  }
   bool global_decl(Str* name, int what);  // GlobalDecl
   Str *a_caller = nullptr, *a_arguments = nullptr;
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
@@ -662,7 +876,7 @@ struct StateImpl : Intrinsics {
   std::size_t next_priv = 0;           // while a prelude runs: which is next
   std::size_t main_privs = 0;          // how many are the main prelude's: Temporal's follow
   std::vector<Symbol*> sym_other;  // the well-known ones without a name here, in init_lib_more's order
-  std::vector<Value> jobs;  // the promise job queue
+  Values jobs;  // the promise job queue
   std::size_t job_head = 0;
   // Atomics.waitAsync's: settled by a notify, or once DEADLINE has passed (run_jobs looks).
   struct Waiter {
@@ -677,47 +891,17 @@ struct StateImpl : Intrinsics {
 
   // ---- nfcast_js_obj.cpp: heap, strings, properties, conversions ----
   void link(GcObj* o, GcKind k);
-  // POOL: the commonest objects (Str, Cell, Object, Array, Function) come from free lists by size, whose blocks go back
-  // to the system with the State. A build under AddressSanitizer allocates each by itself, to see a use after a free.
-  struct FreeBlock {
-    FreeBlock* next;
-  };
-  static constexpr std::size_t kPoolMax = 320;
-  FreeBlock* pool[kPoolMax / 16 + 1] = {};
-  std::vector<std::unique_ptr<unsigned char[]>> pool_chunks;
-  void pool_refill(std::size_t cls);
-  template <class T>
-  T* pooled() {
-#if defined(__SANITIZE_ADDRESS__)
-    return new T;
-#else
-    static_assert(sizeof(T) <= kPoolMax && alignof(T) <= 16, "POOL");
-    constexpr std::size_t cls = (sizeof(T) + 15) / 16;
-    if (!pool[cls]) pool_refill(cls);
-    FreeBlock* b = pool[cls];
-    pool[cls] = b->next;
-    return new (b) T;
-#endif
-  }
-  template <class T>
-  void release(T* o) {
-#if defined(__SANITIZE_ADDRESS__)
-    delete o;
-#else
-    o->~T();
-    FreeBlock* b = reinterpret_cast<FreeBlock*>(o);
-    b->next = pool[(sizeof(T) + 15) / 16];
-    pool[(sizeof(T) + 15) / 16] = b;
-#endif
-  }
   Str* new_str(std::u16string s);
   Str* new_str_utf8(std::string_view s);
   Str* intern(std::u16string_view s);
   Str* intern_ascii(const char* s);
   Str* to_atom(Str* s);
   Symbol* new_symbol(Str* desc);
-  Object* new_object(Object* proto);
+  // With room for that many properties in the object's own block (at most kMaxRoom: more are in a block of their own).
+  Object* new_object(Object* proto, int room = 0);
   Object* new_object() { return new_object(object_proto); }
+  // The constructor called as F is done: the next object it makes gets as much room as this one needed.
+  static void constructed(Frame* f);
   Array* new_array(std::size_t n = 0);
   Str* new_rope(Str* a, Str* b);  // a + b, joined when read
   Str* key_name(const Key& k, const char* prefix);
@@ -737,6 +921,7 @@ struct StateImpl : Intrinsics {
   void free_obj(GcObj* o);
 
   // Own properties by atom (no index keys, no specials).
+  int aot_depth = 0;  // lowered functions running that a lowered function called (nfcast_js_aot.cpp, aot_call)
   Value aot_ret;  // what lowered code returned (A_RETURN), and its slow paths' results (nfcast_js_aot.hpp)
   bool aot_binary(int op, Value a, Value b);  // OP_ADD and the relational operators in full: into aot_ret; false: threw
   Function* make_closure(Frame* f, int proto);  // OP_CLOSURE
@@ -747,6 +932,8 @@ struct StateImpl : Intrinsics {
   bool ta_no_element(Object* o, const Key& k);
   // OP_GET_PROP / OP_SET_PROP on an object when a look at its properties (and, to read, its prototypes') settles it;
   // false: the general path. SITE is the instruction, whose `b` remembers where the receiver had the property.
+  bool not_plain(Object* o, Str* name);
+  bool get_named_prim(Value b, Str* name, Value& out);
   bool get_named(Object* o, Str* name, Ins* site, Value& out);
   int hidden_names = 0;  // the compiler's counter for the names of its hidden variables
   bool set_named(Object* o, Str* name, Ins* site, Value v);
@@ -822,7 +1009,7 @@ struct StateImpl : Intrinsics {
   bool delete_prop(Object* o, const Key& k, bool& ok);
   // Defines or redefines an own property (Object.defineProperty without the validation of the old attributes).
   bool define_own(Object* o, const Key& k, Value v, std::uint8_t flags);
-  bool own_keys(Object* o, std::vector<Value>& out, bool only_enumerable, bool strings, bool symbols);  // false: a proxy's trap threw
+  bool own_keys(Object* o, Values& out, bool only_enumerable, bool strings, bool symbols);  // false: a proxy's trap threw
   bool set_array_length(Array* a, Value v, bool& ok);  // OK: false when it had to stop at an element that cannot go, or is read-only
   Object* proto_of(Value v);  // where the lookup of a primitive's properties starts; null for undefined / null
 
@@ -845,7 +1032,7 @@ struct StateImpl : Intrinsics {
   std::string inspect(Value v, int depth = 0);  // console.log's rendering
   // Appends what iterating V yields. Arrays, strings, Maps, Sets and their iterators are walked here; other iterables
   // through their Symbol.iterator protocol.
-  bool iterate(Value v, std::vector<Value>& out);
+  bool iterate(Value v, Values& out);
   // One step of a built-in iterator: DONE, or OUT.
   bool iter_step(IterObj* it, Value& out, bool& done);
   // An iterator record for what V iterates as (destructuring): built-in ones are walked without calls.
@@ -897,6 +1084,34 @@ struct StateImpl : Intrinsics {
   bool construct(Value fn, const Value* args, int n, Value& out, Value new_target = Value::uninit());
   // The call at the top of the stack ([fn, this, args...]): a native runs at once, a closure gets a frame.
   bool do_call(int nargs, RetKind rk, bool construct, Value new_target, int aux = 0);
+  // PLAIN_CALL: enters a function that has nothing to set up but its frame; do_call has every other kind (false: nothing done).
+  bool enter_plain(Value callee, int n) {
+    if (callee.t != T_OBJ || as_obj(callee)->cls != C_FUNCTION) return false;
+    Function* fn = static_cast<Function*>(as_obj(callee));
+    FuncProto* p = fn->code;
+    Value* argv = sp - n;
+    bool arrow = fn->fkind == F_ARROW;
+    if ((fn->fkind != F_NORMAL && fn->fkind != F_METHOD && !arrow) || !p->plain || !(arrow || p->strict || argv[-1].t == T_OBJ || argv[-1].is_nullish()) ||
+        fp + 1 >= frames_end || fp - frames >= S.max_depth || argv + p->nlocals + p->max_stack + 12 > stack_end)
+      return false;
+    for (int i = n < p->nparams ? n : p->nparams; i < p->nlocals; i++) argv[i] = Value();
+    sp = argv + p->nlocals;
+    Frame* nf = ++fp;
+    nf->fn = fn;
+    nf->code = p;
+    nf->pc = p->code.data();
+    nf->base = argv;
+    // an arrow function's `this` and new.target are the enclosing function's
+    nf->thisv = arrow ? fn->bound_this : p->strict || argv[-1].t == T_OBJ ? argv[-1] : ov(global);
+    nf->new_target = arrow && !fn->bound_args.empty() ? fn->bound_args[0] : Value();
+    nf->rk = R_NORMAL;
+    nf->construct = nf->entry = false;
+    nf->aux = 0;
+    nf->gen = nullptr;
+    return true;
+  }
+  // RV, what the constructor call F returns, becomes the call's result: `this` when it is not an object (false: it threw).
+  bool construct_result(Frame* f, Value& rv);
   bool run();
   // Continues a generator (MODE 0: next(V), 1: throw(V), 2: return(V)): its frame is pushed, or the result delivered.
   bool resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux);

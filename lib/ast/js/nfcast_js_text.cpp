@@ -251,7 +251,7 @@ FN(string_pad) {
     fill = f->s;
   }
   if (n <= static_cast<double>(s.size()) || fill.empty()) return NRes::ret(sv(self));
-  if (n > 268435456.0) return S.error("RangeError", "Invalid string length");
+  if (n > static_cast<double>(kMaxStr)) return S.error("RangeError", "Invalid string length");
   std::size_t need = static_cast<std::size_t>(n) - s.size();
   std::u16string pad;
   while (pad.size() < need) pad += fill;
@@ -266,6 +266,7 @@ FN(string_concat) {
     Str* x;
     TRY(I.to_str(a.argv[i], x));
     r += x->s;
+    if (r.size() > kMaxStr) return S.error("RangeError", "Invalid string length");
   }
   return NRes::ret(str_of(I, r));
 }
@@ -293,7 +294,7 @@ FN(string_replace) {
       r += o->s;
     } else {
       const std::u16string& t = rep->s;
-      for (std::size_t i = 0; i < t.size(); i++) {
+      for (std::size_t i = 0; i < t.size() && r.size() <= kMaxStr; i++) {
         if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '$') r.push_back('$'), i++;
         else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '&') r += p, i++;
         else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '`') r.append(s, 0, f), i++;
@@ -301,6 +302,7 @@ FN(string_replace) {
         else r.push_back(t[i]);
       }
     }
+    if (r.size() > kMaxStr) return S.error("RangeError", "Invalid string length");
     at = f + p.size();
     if (!data) break;
     if (p.empty()) {
@@ -309,6 +311,7 @@ FN(string_replace) {
     }
   }
   if (at <= s.size()) r += s.substr(at);
+  if (r.size() > kMaxStr) return S.error("RangeError", "Invalid string length");
   return NRes::ret(str_of(I, r));
 }
 
@@ -850,7 +853,7 @@ struct JsonOut {
       if (len > 0) newline(depth - 1);
       out.push_back(']');
     } else {
-      std::vector<Value> keys;
+      Values keys;
       if (!I.own_keys(o, keys, true, true, false)) return false;
       out.push_back('{');
       bool any = false;

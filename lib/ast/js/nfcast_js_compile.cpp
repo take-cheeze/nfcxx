@@ -146,9 +146,8 @@ struct Compiler {
     return k;
   }
   void push_num(double d) {
-    std::int32_t i = static_cast<std::int32_t>(d);
-    if (d >= -1e9 && d <= 1e9 && static_cast<double>(i) == d && !(d == 0 && std::signbit(d))) {
-      emit(OP_PUSH_INT, i);
+    if (d >= -1e9 && d <= 1e9 && std::trunc(d) == d && !(d == 0 && std::signbit(d))) {
+      emit(OP_PUSH_INT, static_cast<std::int32_t>(d));
     } else {
       fs->p->consts.push_back(Value::number(d));
       emit(OP_PUSH_CONST, static_cast<int>(fs->p->consts.size()) - 1);

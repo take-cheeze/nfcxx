@@ -102,6 +102,8 @@ end
 class Unported < StandardError
 end
 
+require_relative "pathb-options"
+
 C_LANGS = %w[c none assembler assembler-with-cpp].freeze
 CXX_SUFFIXES = %w[.cc .cpp .cxx .C .c++ .ii .m .mm .f .f90 .F .go .d .rs].freeze
 PP_TAKES_ARG = %w[-D -U -I -isystem -iquote -idirafter -include -imacros].freeze
@@ -158,8 +160,8 @@ PATHB_PBF_FLAGS = %w[-ffunction-sections -fno-function-sections -fdata-sections 
 PATHB_TRIVIAL = %w[-ftrivial-auto-var-init=zero -ftrivial-auto-var-init=uninitialized].freeze
 PATHB_NOFP = %w[-mno-sse -mno-sse2 -mno-80387 -msoft-float].freeze
 PATHB_NOPIE = %w[-fno-PIE -fno-pie -fno-PIC -fno-pic].freeze
-PATHB_NO_EFFECT = %w[-fno-stack-check -fno-stack-clash-protection -fno-allow-store-data-races -fno-optimize-sibling-calls
-                     -foptimize-sibling-calls -fstrict-flex-arrays=* -fconserve-stack
+PATHB_NO_EFFECT = %w[-fno-stack-check -fno-stack-clash-protection -fno-allow-store-data-races
+                     -fstrict-flex-arrays=* -fconserve-stack
                      -falign-labels=* -mno-mmx -mno-3dnow -mno-avx -mno-avx2 -mno-avx512* -mno-ssse3 -mno-sse3 -mno-sse4*
                      -mno-fma -mno-bmi* -mno-popcnt -mno-fp-ret-in-387 -mskip-rax-setup -mno-red-zone -mred-zone].freeze
 
@@ -317,6 +319,9 @@ def pathb_option(state, arg)
   elsif arg == "-fno-tree-vectorize"
     # turns the default loop vectorizer off (pathb-cc.rb --no-vectorize)
     state.pbf << "--no-vectorize"
+  elsif arg == "-fno-delete-null-pointer-checks" || arg == "-fdelete-null-pointer-checks"
+    # page 0 can be mapped where the program runs: the null checks stay tests, not faults (pathb-cc.rb)
+    state.pbf << (arg.start_with?("-fno-") ? "--no-null-faults" : "--null-faults")
   elsif arg == "-fassociative-math"
     # the vectorizer may reassociate float sums (qbe -F; pathb-cc.rb --vectorize-assoc): the sum of a loop is then not in
     # source order, so a result can differ in the last bits. Off by default; -fno-associative-math is the default.
@@ -329,6 +334,9 @@ def pathb_option(state, arg)
     # compiled by Path B (scripts/pathb-omp.rb), and by gcc where a unit goes there; the link needs libgomp
     state.pbf << "--openmp"
     state.ld << arg
+  elsif arg == "-fno-optimize-sibling-calls" || arg == "-foptimize-sibling-calls"
+    state.pbf.delete("--no-sibling-calls")   # the last one wins, as with gcc
+    state.pbf << "--no-sibling-calls" if arg == "-fno-optimize-sibling-calls"
   elsif arg == "-fshort-wchar"
     state.pbf << arg
     state.wchar16 = 1
@@ -591,6 +599,9 @@ def run_loop(args, state)
       die("#{a} is not supported (changes floating-point semantics)") unless gcconly(state, a)
     elsif matches_any?(a, GCCONLY_PATTERNS)
       die("#{a} is not supported (it changes semantics or code generation that this pipeline cannot honour)") unless gcconly(state, a)
+    elsif PathbOptions::FRAMES.include?(a)
+      # Path B's code keeps its frame pointers; gcc's drops them unless told (lib/backtrace walks them)
+      state.gccf << a if !gccplain(state, a) && state.backend == "gcc"
     elsif a.start_with?("-f")
       if matches_any?(a[2..], FOK_PATTERNS)
         gccplain(state, a)
@@ -837,8 +848,8 @@ def pathb_compile(state, env, what, csrc, obj)
   status
 end
 
-def gcc_argv(state, what, csrc, obj, extra)
-  ["gcc", what, state.optlvl, *state.dbg, "-fwrapv", "-fno-strict-aliasing", *state.picf, *state.isa, *state.gccf,
+def gcc_argv(state, what, csrc, obj, extra, first = [])
+  ["gcc", what, state.optlvl, *state.dbg, "-fwrapv", "-fno-strict-aliasing", *state.picf, *state.isa, *first, *state.gccf,
    *state.pp, *state.asf, *extra, "-x", "c", csrc, "-o", obj]
 end
 
@@ -907,7 +918,7 @@ def compile_one(state, env, kind, src, obj)
       reason = "Path B refused it (status #{status})"
     end
     pathb_log(env, "gcc #{src}: #{reason}")
-    status = run_cmd(gcc_argv(state, what, csrc, obj, extra), false)
+    status = run_cmd(gcc_argv(state, what, csrc, obj, extra, PathbOptions::FALLBACK), false)
     die("#{src}: gcc, the Path B fallback for #{reason}, failed") unless status == 0
   elsif state.backend == "cil"
     qcc = "#{env.root}/scripts/cil-cc.rb"

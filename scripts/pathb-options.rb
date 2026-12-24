@@ -70,6 +70,14 @@ module PathbOptions
     openmp?(options) ? "; `#pragma omp` has no effect there" : ""
   end
 
+  # GCC's options that decide which callers a call stack shows. The gcc backend's C compiles take them as they are. Path B has
+  # frame pointers either way, and leaves out the tail calls for -fno-optimize-sibling-calls (qbe -S).
+  FRAMES = %w[-fno-omit-frame-pointer -fomit-frame-pointer -fno-optimize-sibling-calls -foptimize-sibling-calls].freeze
+
+  # what a build that Path B could not make adds in front of its options for the gcc backend: the frame pointers that Path B's
+  # code has, so that the back end a program ends up with does not shorten its stacks. An option that was given is later and wins.
+  FALLBACK = %w[-fno-omit-frame-pointer].freeze
+
   # scripts/pathb-cc.rb's options for the options of the link's list (the last of a group wins)
   def flags(options)
     out = []
@@ -79,7 +87,12 @@ module PathbOptions
     out << init if init
     trapv = options.reverse.find { |x| x == "-ftrapv" || x == "-fno-trapv" }
     out << "--overflow=trap" if trapv == "-ftrapv"
+    # a program for a machine where page 0 can be mapped: the null checks stay tests, not faults (pathb-cc.rb)
+    nulls = options.reverse.find { |x| x == "-fno-delete-null-pointer-checks" || x == "-fdelete-null-pointer-checks" }
+    out << "--no-null-faults" if nulls == "-fno-delete-null-pointer-checks"
     out << "--openmp" if openmp?(options)
+    sibling = options.reverse.find { |x| x.end_with?("optimize-sibling-calls") }
+    out << "--no-sibling-calls" if sibling == "-fno-optimize-sibling-calls"
     out
   end
 

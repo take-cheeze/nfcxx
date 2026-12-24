@@ -81,7 +81,7 @@ static void collect_languages() {
   g_langs.push_back({L::Python, "python", "Python"});
 #endif
 #ifdef TEST_JS
-  g_langs.push_back({L::Js, "js", "JavaScript (QuickJS-NG)"});
+  g_langs.push_back({L::Js, "js", "JavaScript (nfcast-js)"});
 #endif
 #ifdef TEST_GO
   g_langs.push_back({L::Go, "go", "Go (yaegi)"});
