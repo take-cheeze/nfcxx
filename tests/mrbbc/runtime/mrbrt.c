@@ -1621,10 +1621,19 @@ static int str_ascii_only(const MStr *s) {
   long k;
   if (s->len == 0) return 1; /* (with no write: a static String's cache is set already, and cannot be written) */
   if (!str_is_view(s) && s->ascii_len == s->len) return 1;
-  for (k = 0; k < s->len; k++)
+  for (k = 0; s->len - k >= 8; k += 8) {
+    uint64_t w;
+    memcpy(&w, s->p + k, 8);
+    if (w & UINT64_C(0x8080808080808080)) return 0;
+  }
+  for (; k < s->len; k++)
     if ((unsigned char)s->p[k] >= 0x80) return 0;
   if (!str_is_view(s)) ((MStr *)s)->ascii_len = s->len;  /* (a view keeps its owner there) */
   return 1;
+}
+/* whether that is known already, or a few bytes away: for a new String made of others, which can then keep it */
+static int str_ascii_known(const MStr *s) {
+  return (!str_is_view(s) && s->ascii_len == s->len) || (s->len <= 16 && str_ascii_only(s));
 }
 
 static MStr *new_str_storage_big(long n) __attribute__((noinline));
@@ -11687,6 +11696,7 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     t->p[la + lb] = '\0';
     t->len = la + lb;
     t->enc = enc;
+    if (str_ascii_known(str_of(a)) && str_ascii_known(str_of(b))) t->ascii_len = la + lb;
     out = ptr_value(MRBBC_STR, t);
     rc_fput(dst, out);
     return;
@@ -27233,10 +27243,58 @@ static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const
   mrbbc_gc_leave(&frame);
 }
 
+/* The join of an Array whose items are all Strings of no program class: its length is the sum of theirs, so the result is
+ * made once and filled, with no buffer. 0 with nothing done for any other Array. sep: NULL for none. */
+static int join_strs(MV *dst, const MV *recv, const MStr *sep) {
+  const MAry *a = ary_of(recv);
+  JoinEnc je = {MRBBC_ENC_USASCII, 0, 0};
+  MV root;
+  MrbbcGCFrame frame;
+  MStr *t;
+  char *p;
+  long i, len = 0;
+  const long gap = sep != NULL ? sep->len : 0;
+  if (a->len == 0) return 0;
+  for (i = 0; i < a->len; i++) {
+    const MV *v = &a->items[i];
+    long n;
+    if (tag_of(v) != MRBBC_STR || str_of(v)->sub) return 0;
+    n = str_of(v)->len;
+    if (n > LONG_MAX - gap || len > LONG_MAX - gap - n) return 0;
+    len += n + (i > 0 ? gap : 0);
+  }
+  for (i = 0; i < a->len; i++) {
+    if (i > 0 && sep != NULL) join_enc_piece(&je, sep);
+    join_enc_piece(&je, str_of(&a->items[i]));
+  }
+  mrbbc_gc_enter(&frame, &root, 1);
+  rc_fput(&root, *recv);
+  t = new_str_storage(len);
+  p = t->p;
+  for (i = 0; i < a->len; i++) {
+    const MStr *s = str_of(&a->items[i]);
+    if (i > 0 && gap == 1) *p++ = sep->p[0];
+    else if (i > 0 && gap > 0) {
+      memcpy(p, sep->p, (size_t)gap);
+      p += gap;
+    }
+    if (s->len > 0) memcpy(p, s->p, (size_t)s->len);
+    p += s->len;
+  }
+  *p = '\0';
+  t->len = len;
+  t->enc = je.enc;
+  if (!je.hi) t->ascii_len = len;
+  rc_fput(dst, ptr_value(MRBBC_STR, t));
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 static void join_value(MV *dst, const MV *recv) {
   Buf buffer = BUF_INIT;
   JoinEnc je = {MRBBC_ENC_USASCII, 0, 0};
   if (tag_of(recv) != MRBBC_ARY) no_method("join", recv);
+  if (join_strs(dst, recv, NULL)) return;
   join_enc_start(&je, recv);
   join_into(&buffer, recv, NULL, NULL, &je);
   if (!mrbbc_unwinding()) rc_fput(dst, new_str_enc(je.enc, buffer.p ? buffer.p : "", (long)buffer.n));
@@ -27273,6 +27331,7 @@ void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
     }
     s = str_of(sep);
   }
+  if (join_strs(dst, recv, s)) return;
   join_enc_start(&je, recv);
   join_into(&buffer, recv, NULL, s, &je);
   if (!mrbbc_unwinding()) rc_fput(dst, new_str_enc(je.enc, buffer.p ? buffer.p : "", (long)buffer.n));
