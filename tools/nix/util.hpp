@@ -24,6 +24,7 @@ struct Error : std::runtime_error {
 [[noreturn]] void sysErr(const Str &what);
 
 void logMsg(const Str &m);   // one line on stderr, whole even when several threads log
+extern std::function<void(const Str &)> logSink;   // where they go instead (daemon.cpp)
 extern bool inChild;   // a process that only evaluates (search.cpp): it shares the parent's connections and must not use them
 inline void parentOnly() {
   if (inChild) _exit(1);
@@ -40,6 +41,7 @@ bool startsWith(std::string_view s, std::string_view p);
 bool endsWith(std::string_view s, std::string_view p);
 Str replaceAll(Str s, const Str &from, const Str &to);
 Str shellQuote(const Str &s);
+Str printable(const Str &s);   // another's message for this terminal: without its colours and other control characters
 Str percentDecode(std::string_view s);
 Str percentEncode(std::string_view s, const char *keep = "");
 Str getEnv(const char *n, const Str &def = "");
@@ -151,6 +153,7 @@ Str jsonFloat(double d);
 // --- configuration (nix.conf, NIX_CONFIG, --option) ---
 struct Config {
   Strs substituters{"https://cache.nixos.org"};
+  Strs trustedUsers;   // of the daemon; empty: the user that runs it
   Strs trustedKeys{"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="};
   Str system, flakeRegistry = "https://channels.nixos.org/flake-registry.json";
   int maxJobs = 0, cores = 0, downloads = 16;

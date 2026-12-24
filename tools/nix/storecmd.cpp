@@ -375,14 +375,16 @@ static int cmdWhyDepends(const Strs &pos) {
 }
 
 // --- the garbage collector ---
+pid_t collectorClient = 0;
 namespace {
 struct Collector {
   StrSet live, busy;   // paths, closed; hash parts of paths that are being made
-  bool add(Str p) {
+  std::map<Str, Str> from;   // what a root is, and its path
+  bool add(Str p, const Str &root) {
     if (startsWith(p, storeRoot + "/nix/store/")) p = p.substr(storeRoot.size());
     if (!inStore(p)) return false;
     Str s = p.substr(0, p.find('/', 11));
-    if (isStorePath(s) && store.valid(s)) live.insert(s);
+    if (isStorePath(s) && store.valid(s)) live.insert(s), from[root] = s;
     return true;
   }
   void roots(const Str &p, int depth = 0) {
@@ -392,7 +394,7 @@ struct Collector {
       for (auto &n : listDir(p)) roots(p + "/" + n, depth + 1);
     } else if (S_ISLNK(st.st_mode)) {
       Str t = readLink(p);
-      if (add(t)) return;
+      if (add(t, p)) return;
       t = canonPath(t[0] == '/' ? t : dirName(p) + "/" + t);
       if (!exists(t)) {
         if (startsWith(p, "/nix/var/nix/gcroots/auto/")) unlink(p.c_str());   // its result link is gone
@@ -402,7 +404,7 @@ struct Collector {
   // what running programs use: their mappings, programs and environments
   void programs() {
     std::set<pid_t> mine;   // this process and those that run it: their arguments name what "store delete" is to delete
-    for (pid_t p = getpid(); p > 1 && mine.insert(p).second;) try {
+    for (pid_t top : {getpid(), collectorClient}) for (pid_t p = top; p > 1 && mine.insert(p).second;) try {
         Str t = readFile("/proc/" + std::to_string(p) + "/stat");
         p = (pid_t)std::stol(t.substr(t.rfind(')') + 4));
       } catch (std::exception &) {
@@ -419,7 +421,7 @@ struct Collector {
       for (size_t p = 0; (p = all.find("/nix/store/", p)) != Str::npos; p += 11) {
         size_t e = p + 11;
         while (e < all.size() && (isalnum((unsigned char)all[e]) || (all[e] && strchr("+-._?=", all[e])))) e++;
-        add(all.substr(p, e - p));
+        add(all.substr(p, e - p), "{program:" + n + "}");
       }
     }
   }
@@ -437,7 +439,7 @@ struct Collector {
         Str all = readFile(f);
         for (size_t p = 0, e; (e = all.find('\0', p)) != Str::npos; p = e + 1) {
           Str s = all.substr(p, e - p);
-          if (isStorePath(s)) busy.insert(s.substr(11, 32)), add(s);
+          if (isStorePath(s)) busy.insert(s.substr(11, 32)), add(s, "{temp:" + n + "}");
         }
       }
       close(fd);
@@ -462,14 +464,14 @@ struct Collector {
     }
   }
   // takes the collector's lock alone. IGNORE: only what processes use now counts, not the roots
-  Collector(int lockFd, bool ignore, bool all = false) {
+  Collector(int lockFd, bool ignore, bool closed = true, bool all = false) {
     if (flock(lockFd, LOCK_EX | LOCK_NB) < 0) {
       logMsg("waiting for other nix processes to end...");
       flock(lockFd, LOCK_EX);
     }
     if (!ignore) roots("/nix/var/nix/gcroots"), roots("/nix/var/nix/profiles"), programs();
     temporary();
-    live = store.closure(live);
+    if (closed) live = store.closure(live);
     if (all) related();
   }
   static bool locked(const Str &p) {
@@ -489,63 +491,68 @@ struct Collector {
       for (auto &x : listDir(p)) n += bytes(p + "/" + x);
     return n;
   }
+  // all that is not live, or until MAX is freed; what goes is put in GONE
+  void collect(std::optional<uint64_t> max, StrSet *gone = nullptr);
   void remove(const Str &p) {
     if (verbosity) logMsg("deleting '" + p + "'");
     freed += bytes(p), count++;
     store.remove({p});
   }
-  int finish() {
+  void unlinked() {
     if (exists("/nix/store/.links"))   // what "optimise" links to, and no path has any more
       for (auto &n : listDir("/nix/store/.links")) {
         Str f = "/nix/store/.links/" + n;
         struct stat st;
         if (lstat(f.c_str(), &st) == 0 && st.st_nlink == 1) freed += (uint64_t)st.st_size, unlink(f.c_str());
       }
+  }
+  int finish() {
+    unlinked();
     printf("%zu store paths deleted, %s freed\n", count, showSize((int64_t)freed).c_str());
     return 0;
   }
 };
 }  // namespace
 
-static int storeGc(int lockFd) {
-  if (S.max && S.dryRun) throw Error("options --max and --dry-run cannot be combined");
-  Collector c(lockFd, false, true);
+void Collector::collect(std::optional<uint64_t> max, StrSet *gone) {
   StrSet dead;
   for (auto &p : store.allPaths())
-    if (!c.live.count(p)) dead.insert(p);
-  if (S.dryRun) {
-    for (auto &p : dead) puts(p.c_str());
-    printf("%zu store paths would be deleted\n", dead.size());
-    return 0;
-  }
+    if (!live.count(p)) dead.insert(p);
   Strs order = inOrder(dead);
   std::reverse(order.begin(), order.end());   // nothing may refer to what is gone, should this stop
   for (auto &p : order) {
-    if (c.live.count(p)) continue;
-    if (S.max && c.freed >= *S.max) {
-      logMsg("freed " + showSize((int64_t)c.freed) + " as asked; stopping");
-      return c.finish();
-    }
-    if (!c.locked(p + ".lock")) c.remove(p);
-    else c.live.merge(store.closure({p}));   // a process is at work on it
+    if (live.count(p)) continue;
+    if (max && freed >= *max) return logMsg("freed " + showSize((int64_t)freed) + " as asked; stopping");
+    if (locked(p + ".lock")) live.merge(store.closure({p}));   // a process is at work on it
+    else if (remove(p); gone) gone->insert(p);
   }
   for (auto &n : listDir(storeDir))   // left by interrupted runs
-    if (n != ".links" && !c.live.count(storeDir + "/" + n) && !c.busy.count(n.substr(0, 32)) && !c.locked(storeDir + "/" + n) &&
+    if (n != ".links" && !live.count(storeDir + "/" + n) && !busy.count(n.substr(0, 32)) && !locked(storeDir + "/" + n) &&
         !store.valid(storeDir + "/" + n))
       removeAll(storeDir + "/" + n);
   for (Str d : {"/nix/var/nix/tmp/", "/nix/var/nix/builds/nfcxx-"})   // stock Nix has its own folders in builds
     if (exists(dirName(d + "x")))
       for (auto &n : listDir(dirName(d + "x")))
         if (Str f = dirName(d + "x") + "/" + n; startsWith(f, d)) removeAll(f);
+}
+static int storeGc(int lockFd) {
+  if (S.max && S.dryRun) throw Error("options --max and --dry-run cannot be combined");
+  Collector c(lockFd, false, true, true);
+  if (S.dryRun) {
+    size_t n = 0;
+    for (auto &p : store.allPaths())
+      if (!c.live.count(p)) puts(p.c_str()), n++;
+    printf("%zu store paths would be deleted\n", n);
+    return 0;
+  }
+  c.collect(S.max);
   return c.finish();
 }
-static int storeDelete(const Strs &pos, int lockFd) {
-  StrSet want = selectedPaths(pos, false);
-  Collector c(lockFd, S.ignoreLiveness);
+static void deletePaths(Collector &c, const StrSet &want, bool ignore) {
   auto no = [](const Str &p, const Str &why) { throw Error("cannot delete path '" + p + "' since " + why); };
   for (auto &p : want) {   // all of them can go, or none goes
     if (c.live.count(p) || c.busy.count(p.substr(11, 32)))
-      no(p, S.ignoreLiveness ? "a running nix process uses it" : "it is still alive: a root of the garbage collector or a running program needs it");
+      no(p, ignore ? "a running nix process uses it" : "it is still alive: a root of the garbage collector or a running program needs it");
     if (c.locked(p + ".lock")) no(p, "a running nix process has it locked");
     for (auto &r : store.referrers(p))
       if (!want.count(r)) no(p, "'" + r + "' refers to it");
@@ -554,7 +561,28 @@ static int storeDelete(const Strs &pos, int lockFd) {
   std::reverse(order.begin(), order.end());
   for (auto &p : order)
     if (store.valid(p) || exists(p)) c.remove(p);   // not valid: left by an interrupted run
+}
+static int storeDelete(const Strs &pos, int lockFd) {
+  StrSet want = selectedPaths(pos, false);
+  Collector c(lockFd, S.ignoreLiveness);
+  deletePaths(c, want, S.ignoreLiveness);
   return c.finish();
+}
+std::map<Str, Str> collectorRoots(int lockFd) { return Collector(lockFd, false, false).from; }
+Collected collectFor(Collect what, const StrSet &paths, std::optional<uint64_t> max, int lockFd) {
+  Collector c(lockFd, false, true, what != Collect::these);
+  Collected r;
+  if (what == Collect::live) r.paths = c.live;
+  else if (what == Collect::dead) {
+    for (auto &p : store.allPaths())
+      if (!c.live.count(p)) r.paths.insert(p);
+  } else {
+    if (what == Collect::these) deletePaths(c, paths, false), r.paths = paths;
+    else c.collect(max, &r.paths);
+    c.unlinked();
+  }
+  r.freed = c.freed;
+  return r;
 }
 
 // --- verify, sign, repair, optimise ---
@@ -651,7 +679,7 @@ static int storeMakeContentAddressed(const Strs &pos) {
   if (S.json) puts(jsonText(j).c_str());
   return 0;
 }
-static int storeOptimise() {
+std::pair<uint64_t, size_t> optimiseStore() {
   const Str links = "/nix/store/.links";
   mkdirs(links);
   size_t files = 0;
@@ -695,6 +723,10 @@ static int storeOptimise() {
   };
   for (auto &p : store.allPaths())
     if (exists(p)) walk(p);
+  return {saved, files};
+}
+static int storeOptimise() {
+  auto [saved, files] = optimiseStore();
   printf("%s freed by hard-linking %zu files\n", showSize((int64_t)saved).c_str(), files);
   return 0;
 }

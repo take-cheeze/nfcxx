@@ -1,6 +1,6 @@
 # `nfcxx nix`: a user-space Nix
 
-`nfcxx nix ...` does what the `nix` command does with flakes, without root, without a daemon and without `/nix` on the host. The
+`nfcxx nix ...` does what the `nix` command does with flakes, without root, without a daemon that must run and without `/nix` on the host. The
 tool is `build/nfcnix` (C++20, `tools/nix`), built by the first run (`scripts/nfcxx-nix.rb`). It needs ninja, a C++20 compiler and the
 development files of libcrypto and liblzma to build. SQLite and zstd are the repository's own bundles (`scripts/setup-sqlite.rb`,
 `scripts/setup-zstd.rb`: pinned releases, compiled with the host's gcc and linked in), so the first build also needs `curl`, `unzip`
@@ -237,9 +237,9 @@ set the last four without `--accept-flake-config`. The older names of settings (
   `compress`, `base64-ssh-public-host-key` (then that key and no other is accepted). Host keys are checked as ssh is set up to; nothing here
   turns that off. `copy --substitute-on-destination` has the other machine take what it can from its own substituters.
 - `ssh-ng://`: the same with `nix-daemon --stdio` and the worker protocol (as 1.34; a Nix since 2.4 answers that). It checks signatures
-  unless told not to by a user it trusts, and `--all` works. It needs a stock Nix there: `nfcxx nix` has no daemon.
+  unless told not to by a user it trusts, and `--all` works. Realisations are sent and asked for too, which `ssh://` cannot.
 - **A machine with only nfcxx** as the other side: a link named `nix-store` to `build/nfcnix` on the PATH that ssh gives there
-  (`remote-program=/path/of/the/link` otherwise), so that `nix-store --serve [--write]` works. Its store is that of the user who logs in
+  (`remote-program=/path/of/the/link` otherwise), so that `nix-store --serve [--write]` works; one named `nix-daemon` for `ssh-ng://`. Its store is that of the user who logs in
   (`~/.local/share/nfcxx/nix`), or `remote-store=DIR`. Who may start it with `--write` can add any path and have anything built, as with
   Nix: signatures are not asked for, only hashes. A client's limits for time, silence and log size of a build are kept.
 - What another machine sends is checked before it is used: that names are store paths, that nothing came that was not asked for, sizes, the
@@ -262,6 +262,40 @@ base-64; `-` is the default.
 - The log is kept here (`nix log`) and shown with `-L`. A machine that cannot be reached is reported once and gets no more builds of this
   command.
 - Jobs are counted for all processes on the store, by locks in `nix/var/nix/current-load`.
+- Content-addressed and impure derivations go to machines with `ca-derivations` among their features, as in Nix, which must have the
+  experimental feature on as well. The paths of the outputs are what the machine says; the contents must have the hash that such a path is made of.
+
+### The daemon
+
+`daemon.cpp`: the server of Nix's worker protocol, so that stock Nix (2.4 or later; checked with 2.34.6) works on this store. It is never
+needed for `nfcxx nix` itself. `nfcxx nix daemon`, `nfcxx nix-daemon` and a link named `nix-daemon` to `build/nfcnix` are the same.
+
+```
+nfcxx nix daemon &       # listening on '/home/me/.local/share/nfcxx/nix/nix/var/nix/daemon-socket/socket'
+nix build nixpkgs#hello --store unix:///home/me/.local/share/nfcxx/nix/nix/var/nix/daemon-socket/socket
+nix copy --to ssh-ng://box ./result     # box starts "nix-daemon --stdio"
+```
+
+- **The socket** is in the store, or at `NIX_DAEMON_SOCKET_PATH`. Only the user who runs the daemon can connect (its mode, and the kernel's word on
+  who is at the other end). One that a killed daemon left is replaced; a second daemon is an error. SIGTERM, SIGINT and SIGHUP end the daemon,
+  its clients' builds and the socket. It stays in the foreground.
+- **`--stdio`** serves one client on standard input and output, with the store of the user who logs in.
+- **A process for each client**, so settings and failures are the client's own. When a client goes, its builds are stopped. What it was
+  told about is kept from the collector until then, by a file in `temproots` as Nix's own processes have.
+- **Trust.** A client is trusted if its user is in `trusted-users` (names, `@group`, `*`; read from the user's own `nix.conf`). When that is not
+  set, the user who runs the daemon is, which is everyone who can connect. With `--stdio` the client is trusted, as in Nix: it could run any other
+  command there. `--default-trust` asks `trusted-users` there too, `--force-trusted` and `--force-untrusted` decide it (stock Nix has these
+  behind the feature `daemon-trust-override`). `--force-untrusted` is of use for a key that `authorized_keys` binds to that command.
+- **A client that is not trusted** can build, add contents whose name is their hash, and add paths with a signature by a key in
+  `trusted-public-keys`. It cannot add other paths, build an input-addressed derivation that it only describes, repair, add logs or roots,
+  or change settings other than those that do no harm; of substituters it can choose among the daemon's. It cannot say what an output of a
+  content-addressed derivation is without a trusted signature, which stock Nix lets it do.
+- **What is checked** for everyone: names of store paths, sizes, the hash of each archive, content addresses, references, that a derivation's output
+  paths are right, and that it is none of the obsolete requests, which end the connection with an error. Messages are sent without control
+  characters.
+- The daemon speaks version 1.35 of the protocol, to which newer clients go down. The experimental features are the daemon's, not the client's.
+- **Not there**: `outputHashMode = "git"`. `--daemon` and `--process-ops` are taken and change nothing.
+  A client's `verify` reports paths that are gone and does not forget them.
 
 ### S3
 
@@ -319,7 +353,7 @@ The database is Nix's (schema 10), and so are the locks, so stock Nix and its da
   files that are locked, and folders in `builds` that are not ours (`nfcxx-*`).
 - `db/big-lock`: shared, so that a newer Nix does not change the schema under a running command.
 
-`nfcxx nix` is no client of the daemon, so a store that only the daemon may write to (`/nix` of a multi-user installation) is not usable.
+Our daemon (above) is one more such process. A store that only a daemon may write to (`/nix` of a multi-user installation) is used through it, with `--store daemon`.
 
 ## Checked against stock Nix 2.34.6
 
@@ -335,6 +369,8 @@ secrets in curl's arguments, the messages, the lock file and the store. `s3.sh` 
 stock Nix read our bucket and us read its.
 `ssh.sh` has an `ssh` of its own that runs the command on this computer with another store, and a real `sshd` when run as root: copies and
 builds with stock Nix as the client and as the server, the choice of the machine for 26 settings as stock Nix made it, and a server that sends wrong answers.
+`daemon.sh` has our daemon with this tool, stock Nix and `raw.rb`, which sends wrong requests, as clients: by a socket, by an `ssh` as above, not trusted,
+several at once, killed while they build, and as a remote builder of stock Nix.
 `hg.sh` is for Mercurial (skipped without `hg`) and `misc.sh` for `bundle`, `fetchClosure`, `flake metadata` with its fingerprints, and the old
 commands. `toml.json` has what stock Nix made of 358 TOML texts, with and without the feature `parse-toml-timestamps`.
 `NIX_SRC=<checkout of NixOS/nix>` runs Nix's language tests. GNU hello rebuilt here equals Hydra's copy bit for bit.
@@ -348,10 +384,9 @@ commands. `toml.json` has what stock Nix made of 358 TOML texts, with and withou
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): the daemon (also as the other side of `ssh-ng://`), `nix-env` and what "The old commands" names;
+- **Not implemented** (each is an error): `nix-env` and what "The old commands" names;
   `outputHashMode = "git"`; `store roots-daemon`; `flake clone` of a specific commit (stock Nix has none either).
-- Remote builders get no content-addressed or impure derivations: these are built here, or are an error when that is not possible. What
-  depends on them can go to a builder. A realisation is not copied to `ssh://` and `ssh-ng://` stores, with a warning.
+- A realisation is not copied to `ssh://` stores, whose protocol has none, with a warning. `ssh-ng://` takes it.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.
 - `-i`, `-k`/`--keep` and `-u`/`--unset` are for the commands that start something (`develop`, `shell`, `run`, `enter`): there `-k` keeps a

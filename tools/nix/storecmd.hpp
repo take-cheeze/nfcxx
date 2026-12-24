@@ -33,6 +33,16 @@ int cmdCopy(const Strs &pos);
 // copies of these, which are a closure, under the names of their contents: old path -> new. TREE gives the files of one, perhaps in its directory
 StrMap makeContentAddressed(const std::map<Str, PathInfo> &infos, const std::function<Str(const PathInfo &, const TmpDir &)> &tree);
 void serveArgs(Strs &in);   // "nix-store --serve [--write]" as a subcommand of "store"
+// the garbage collector for a client of the daemon, and its roots: what each is, and its path
+enum class Collect { live, dead, deleteDead, these };   // Nix's numbers
+struct Collected {
+  StrSet paths;
+  uint64_t freed = 0;
+};
+Collected collectFor(Collect what, const StrSet &paths, std::optional<uint64_t> max, int lockFd);
+std::map<Str, Str> collectorRoots(int lockFd);
+extern pid_t collectorClient;   // its arguments do not count as a use of what they name, nor those of the processes above it
+std::pair<uint64_t, size_t> optimiseStore();   // the bytes freed, and the files that were linked
 int copyPeer();   // the other local store's side of a copy
 
 StrSet selectedPaths(const Strs &pos, bool build);   // with --all, --recursive and --derivation

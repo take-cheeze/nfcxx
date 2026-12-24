@@ -81,7 +81,7 @@ void mayAdd(const PathInfo &i, bool sigs) {
   for (auto &r : i.refs)
     if (r != i.path && !store.valid(r)) throw Error("cannot add path '" + i.path + "' because the reference '" + r + "' is not valid");
 }
-void receivePath(const PathInfo &i, const Source &src, bool locked) {
+void receivePath(const PathInfo &i, const Source &src, bool locked, bool check) {
   TmpDir t;
   Hasher h("sha256");
   narRestore([&](char *p, size_t n) { src(p, n), h.update(p, n); }, t.path + "/x");
@@ -90,6 +90,10 @@ void receivePath(const PathInfo &i, const Source &src, bool locked) {
   if (!locked) l = std::make_unique<PathLock>(i.path);
   if (store.valid(i.path)) return;
   checkContents(i, t.path + "/x");
+  if (check && endsWith(i.path, ".drv")) {
+    Str n = storeName(i.path);
+    store.checkOutputs(Derivation::parse(readFile(t.path + "/x"), n.substr(0, n.size() - 4)));
+  }
   installPath(t.path + "/x", i.path);
   store.registerPaths({i});
 }
@@ -428,6 +432,9 @@ struct OtherMachine : Side {
   void addSigs(const PathInfo &i, const Strs &sigs) override { r->addSigs(i.path, sigs); }
   void build(const Strs &want) override { r->buildAll(want); }
   Json about() override { return r->about(); }
+  void realisation(const Realisation &x) override {
+    if (!r->addRealisation(x)) Side::realisation(x);
+  }
 };
 struct Cache : Side {   // as the one end when the other is not this store
   Str uri;

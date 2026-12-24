@@ -40,6 +40,7 @@ build $builddir/copy.o: cxx copy.cpp || $zstd/zstd.h
 build $builddir/remote.o: cxx remote.cpp
 build $builddir/elsewhere.o: cxx elsewhere.cpp
 build $builddir/serve.o: cxx serve.cpp
+build $builddir/daemon.o: cxx daemon.cpp
 build $builddir/builders.o: cxx builders.cpp
 build $builddir/webcache.o: cxx webcache.cpp
 build $builddir/closure.o: cxx closure.cpp
@@ -51,6 +52,7 @@ build $builddir/lineedit.o: cxx lineedit.cpp
 build $builddir/main.o: cxx main.cpp
 build $root/build/nfcnix: link $builddir/util.o $builddir/host.o $builddir/store.o $builddir/parser.o $builddir/eval.o $builddir/builtins.o $builddir/toml.o $
   $builddir/fetch.o $builddir/flake.o $builddir/download.o $builddir/registry.o $builddir/build.o $builddir/helper.o $builddir/shell.o $
-  $builddir/storecmd.o $builddir/copy.o $builddir/remote.o $builddir/elsewhere.o $builddir/serve.o $builddir/builders.o $builddir/webcache.o $builddir/search.o $builddir/repl.o $builddir/lineedit.o $
+  $builddir/storecmd.o $builddir/copy.o $builddir/remote.o $builddir/elsewhere.o $builddir/serve.o $builddir/daemon.o $builddir/builders.o $
+  $builddir/webcache.o $builddir/search.o $builddir/repl.o $builddir/lineedit.o $
   $builddir/closure.o $builddir/old.o $builddir/nixstore.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
 default $root/build/nfcnix

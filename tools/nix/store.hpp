@@ -121,6 +121,9 @@ struct Store {
   StrSet allPaths();
   StrSet closure(const StrSet &paths);
   Str outputDeriver(const Str &path);
+  StrSet derivers(const Str &path);         // all that are valid
+  Str byHashPart(const Str &h);             // "" when there is none
+  void checkOutputs(const Derivation &d);   // throws when they are not the paths that D has to have
   // add contents; each returns the store path
   Str addText(const Str &name, const Str &text, const StrSet &refs);
   Str addPath(const Str &name, const Str &src, bool recursive = true, const Str &algo = "sha256", const PathFilter &filter = nullptr);

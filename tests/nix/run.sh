@@ -190,6 +190,7 @@ sshd=; [ "$(id -u)" != 0 ] || sshd=$(PATH=$PATH:/usr/sbin command -v sshd)
 part() { sed "$([ -n "$stock" ] || echo '/^stock Nix$/,/^end of stock$/d');$([ -n "$sshd" ] || echo '/^sshd$/,$d')" "$1"; }
 eq "S3 buckets, and caches written over HTTP" "$(part $t/s3.expected)" "$(mkdir $tmp/s3; cd $tmp/s3; STOCK=$stock $t/s3.sh $N 2>&1)"
 [ "$(uname -m)" != x86_64 ] || eq "ssh:// stores and remote builders" "$(part $t/ssh.expected)" "$(mkdir $tmp/ssh; cd $tmp/ssh; STOCK=$stock SSHD=$sshd $t/ssh.sh $N 2>&1 </dev/null)"
+[ "$(uname -m)" != x86_64 ] || eq "the daemon" "$(part $t/daemon.expected)" "$(mkdir $tmp/daemon; cd $tmp/daemon; STOCK=$stock $t/daemon.sh $N 2>&1 </dev/null)"
 cp flake.lock ../lock1; $N flake lock 2>/dev/null; eq "lock: stable" "$(cat ../lock1)" "$(cat flake.lock)"
 q() { $N eval --json ".#info" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(*[d[k] for k in sys.argv[1:]])' "$@"; }
 eq "inputs" "hello f hello sub raw
@@ -560,7 +561,7 @@ printf '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done; shift 2\nexport NFCXX_N
 o=$(PATH=$tmp/ca-ssh/bin:$PATH NFCXX_NIX_STORE=$tmp/ca7 ce one user user2 'multi^*' c1 c2 --builders "there $($N eval --impure --raw --expr builtins.currentSystem) - 2" --max-jobs 2)
 eq "ca: with a builder" "$(c one user user2 'multi^*' c1 c2)" "$(grep ^/nix/store/ <<<"$o" | head -n 9)"
 eq "ca: what the builder gets" "user on 'ssh://there'" "$(sed -n "s/^building '.*-\([a-z0-9]*\)\.drv' on/\1 on/p" <<<"$o" | sed 's/\.\.\.$//')"
-has "ca: no build here" "which remote builders do not get" "$(PATH=$tmp/ca-ssh/bin:$PATH NFCXX_NIX_STORE=$tmp/ca8 ce one --builders there --max-jobs 0)"
+has "ca: no build here" "with the system features 'ca-derivations'" "$(PATH=$tmp/ca-ssh/bin:$PATH NFCXX_NIX_STORE=$tmp/ca8 ce one --builders there --max-jobs 0)"
 has "ca: copy by ssh" "does not get to know that '/nix/store/6r2iy86mpsrlyhz18a9ydvsf3qsybjw2-one'" "$(PATH=$tmp/ca-ssh/bin:$PATH $N copy --to ssh://there --impure -f ca.nix one 2>&1)"
 eq "ca: the store is whole" 0 "$($N store verify --all --no-trust > verify 2>&1; echo $?)"
 if command -v nix >/dev/null; then
@@ -655,6 +656,13 @@ u="ssh://x?remote-store=$PWD/there"; o=$(PATH=$PWD/bin:$PATH $N build --store "$
 eq "build --store ssh://" "$o yes no" "$($N eval --raw -f d.nix b.outPath) $([ -n "$o" ] && [ -e there$o ] && echo yes) $([ -e $NFCXX_NIX_STORE$o ] || echo no)"
 has "build --store ssh://: limits go along" "timed out after 1 seconds" "$(PATH=$PWD/bin:$PATH $N build --store "$u" -f d.nix slow --timeout 1 2>&1)"
 has "build --store: a failure there" "rc 1" "$(PATH=$PWD/bin:$PATH $N build --store "$u" --expr 'derivation { name = "f"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exit 3" ]; }' --impure 2>&1; echo rc $?)"
+NFCXX_NIX_STORE=$PWD/there NIX_DAEMON_SOCKET_PATH=$PWD/sock $N daemon 2>daemon.log & daemon=$!   # our client and our daemon
+until [ -S sock ] || ! kill -0 $daemon 2>/dev/null; do sleep 0.05; done; u=unix://$PWD/sock; sed -i 's/echo other; echo/echo hello again; echo/' d.nix
+o=$($N build --store $u -f d.nix b --print-out-paths 2>err)
+eq "our daemon: build, log" "yes no hello again" "$([ -n "$o" ] && [ -e there$o ] && echo yes) $([ -e $NFCXX_NIX_STORE$o ] || echo no) $(NFCXX_NIX_STORE=$PWD/there $N log $o)"
+has "our daemon: limits" "timed out after 1 seconds" "$($N build --store $u -f d.nix slow --timeout 1 2>&1)"
+has "our daemon: the log's size" "wrote more than 1000 bytes" "$($N build --store $u -f d.nix loud --option max-build-log-size 1000 2>&1)"
+kill $daemon; wait $daemon
 has "--store elsewhere: not for all commands" "does not work with '--store file:///x'" "$($N develop --store file:///x 2>&1)"
 has "config show: no secrets" "access-tokens = github.com=(hidden)" "$($N config show --access-tokens github.com=SECRET)"
 has "config check" "[PASS] The store can be written." "$($N config check)"

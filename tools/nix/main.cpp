@@ -48,6 +48,7 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   copy --to|--from STORE [REF#ATTR]...   a binary cache (file://, https://, s3://), another machine (ssh://) or another store's directory
   store gc|delete|verify|repair|optimise|sign|make-content-addressed|add|prefetch-file|ls|cat|dump-path|diff-closures|path-from-hash-part|info
   key generate-secret|convert-secret-to-public
+  daemon [--stdio]                  let stock Nix or another nfcxx use this store by its daemon protocol: on a socket, or for ssh-ng://
   enter [-- CMD...]                 a shell or command that sees the private store at /nix/store
 
 The store is in $NFCXX_NIX_STORE, or --store DIR, or ~/.local/share/nfcxx/nix. No daemon and no root are needed.
@@ -1265,6 +1266,7 @@ void parseArgs(Strs in) {
       for (size_t k = f.size() - 1; k > 1; k--) in.insert(in.begin() + (long)i + 1, Str("-") + f[k]);
     }
     const Str a = in[i];
+    if (command == "daemon" && daemonFlag(a)) continue;
     if (command == "nix-shell" && a.size() > 1 && a[0] == '-' && a != "--" && nixShellFlag(A.nixShell, a, val)) continue;
     if (oldCommand(command) && a.size() > 1 && a[0] == '-' && a != "--" && oldFlag(command, a, val)) continue;
     const bool withEnv = command == "develop" || command == "shell" || command == "env" || command == "run" || command == "enter";
@@ -1428,6 +1430,7 @@ void parseArgs(Strs in) {
 }
 
 int dispatch() {
+  if (command == "daemon") return runDaemon(A.pos);
   store.open();
   int lock = open("/nix/var/nix/gc.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (lock < 0) sysErr("opening the garbage collector's lock");
@@ -1455,7 +1458,7 @@ int dispatch() {
                                              {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation},
                                              {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
   auto it = cmds.find(command);
-  static const StrSet known{"daemon", "channel"};
+  static const StrSet known{"channel"};
   if (command == "doctor") return cmdConfig({"check"});
   if (command == "upgrade-nix") throw Error("'nfcxx nix' is part of the nfcxx repository: update that, and the next start builds it");
   if (known.count(command)) throw Error("'nix " + command + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
@@ -1478,11 +1481,11 @@ int guarded(int (*f)()) {
 
 int main(int argc, char **argv) {
   Strs in(argv + 1, argv + argc);
-  if (Str name = Str(argv[0]).substr(Str(argv[0]).rfind('/') + 1); name == "nix-shell" || oldCommand(name))
+  if (Str name = Str(argv[0]).substr(Str(argv[0]).rfind('/') + 1); name == "nix-shell" || name == "nix-daemon" || oldCommand(name))
     in.insert(in.begin(), name);   // a link of that name
   if (in.size() == 2 && in[0] == "__relay") return relay(in[1]);
   if (in.empty()) return fputs(usage, stderr), 1;
-  serveArgs(in);   // "nix-store --serve"
+  serveArgs(in), daemonArgs(in);   // "nix-store --serve"
   signal(SIGPIPE, SIG_IGN);
   storeRoot = getEnv("NFCXX_NIX_STORE");
   if (storeRoot.empty()) {

@@ -20,7 +20,8 @@ void Wire::read(char *p, size_t n) {
     if (at == rbuf.size()) {
       rbuf.resize(65536), at = 0;
       ssize_t k;
-      while ((k = ::read(in, rbuf.data(), rbuf.size())) < 0 && errno == EINTR) {}
+      if (from) k = (ssize_t)from(rbuf.data(), rbuf.size());
+      else while ((k = ::read(in, rbuf.data(), rbuf.size())) < 0 && errno == EINTR) {}
       rbuf.resize(k > 0 ? (size_t)k : 0);
       if (k <= 0) throw Error(ended ? ended() : "the other side ended the connection");
     }
@@ -38,7 +39,7 @@ uint64_t Wire::num() {
 }
 Str Wire::str(size_t max) {
   uint64_t n = num();
-  if (n > max || (taken += n) > 1u << 30) throw Error("bad answer from the other side: a string of " + std::to_string(n) + " bytes");
+  if (n > max || (taken += n) > 1u << 30) throw Error("bad " + Str(kind) + " from the other side: a string of " + std::to_string(n) + " bytes");
   Str s;
   while (s.size() < n) {   // no memory for what does not come
     size_t k = (size_t)std::min<uint64_t>(n - s.size(), 1 << 20), o = s.size();
@@ -57,7 +58,7 @@ Strs Wire::strs() {
 Str Wire::path(bool mayBeEmpty) {
   Str p = str(4096);
   if (p.empty() && mayBeEmpty) return p;
-  if (p.find('\0') != Str::npos || !isStorePath(p)) throw Error("bad answer from the other side: '" + p + "' is not a store path");
+  if (p.find('\0') != Str::npos || !isStorePath(p)) throw Error("bad " + Str(kind) + " from the other side: '" + p + "' is not a store path");
   return p;
 }
 StrSet Wire::paths() {
@@ -116,7 +117,19 @@ Derivation readDerivation(Wire &w, const Str &name) {
   return d;
 }
 
+void putOutputs(Wire &w, const BuildReply &b) {
+  w.put(b.outputs.size());
+  for (auto &[k, r] : b.outputs) w.put(r.id + "!" + k).put(r.json().dump());
+}
+
 namespace {
+void readOutputs(Wire &w, BuildReply &b) {
+  for (uint64_t n = w.num(); n; n--) {
+    w.str(4096);
+    auto r = Realisation::parse(Json::parse(w.str(1 << 20)));
+    b.outputs[r.out] = r;
+  }
+}
 // --- ssh ---
 // OPTIONS as a shell would split them, without its other expansions
 Strs optionWords(const Str &t) {
@@ -254,16 +267,8 @@ struct Ssh {
   }
   ~Ssh() { finish(), errFd >= 0 && close(errFd); }
 };
-// a message of the other side, for this terminal: without its colours and other control characters
 Str why(const Str &e) {
-  Str r;
-  for (size_t i = 0; i < e.size(); i++) {
-    unsigned char c = (unsigned char)e[i];
-    if (c == 27 && i + 1 < e.size() && e[i + 1] == '[')
-      for (i += 2; i < e.size() && !(e[i] >= 64 && e[i] <= 126);) i++;
-    else if (c == '\n' || c == '\t' || (c >= 32 && c != 127)) r += (char)c;
-  }
-  r = trim(r);
+  Str r = printable(e);
   return r.empty() ? "no reason given" : r;
 }
 
@@ -373,8 +378,7 @@ struct Serve : Connection {
     BuildReply r;
     r.status = w.num(), r.error = why(w.str());
     for (int i = 0; i < 4; i++) w.num();   // times built, not deterministic, start, stop
-    if (minor >= 6)
-      for (uint64_t n = w.num(); n; n--) w.str(), w.str();
+    if (minor >= 6) readOutputs(w, r);
     return r;
   }
   void buildAll(const Strs &want) override {
@@ -427,7 +431,7 @@ struct Worker : Connection {
       w.taken = 0;
       uint64_t m = w.num();
       if (m == 0x616c7473) return;                       // the last
-      if (m == 0x6f6c6d67) tell(trim(w.str()));          // a line of the log
+      if (m == 0x6f6c6d67) tell(printable(w.str()));         // a line of the log
       else if (m == 0x53545254) {                        // an activity starts
         w.num(), w.num(), w.num();
         w.str();
@@ -496,7 +500,7 @@ struct Worker : Connection {
   void put(const PathInfo &i, const std::function<void(const Sink &)> &give) override {
     usable();
     w.put((uint64_t)39).put(i.path).put(i.deriver).put(i.hash.hex()).putAll(i.refs).put((uint64_t)i.time).put(i.narSize).put((uint64_t)0);
-    w.putAll(i.sigs).put(i.ca).put((uint64_t)0).put((uint64_t)!conf.requireSigs);
+    w.putAll(i.sigs).put(i.ca).put((uint64_t)0).put((uint64_t)(noSigs || !conf.requireSigs));
     Str part;   // the archive goes in parts, each after its size
     auto send = [&] {
       w.put((uint64_t)part.size()).raw(part.data(), part.size());
@@ -519,7 +523,7 @@ struct Worker : Connection {
     BuildReply r;
     r.status = w.num(), r.error = why(w.str());
     for (int i = 0; i < 4; i++) w.num();
-    for (uint64_t n = w.num(); n; n--) w.str(), w.str();
+    readOutputs(w, r);
     return r;
   }
   void buildAll(const Strs &want) override {
@@ -541,6 +545,21 @@ struct Worker : Connection {
     }
     w.put((uint64_t)0).flush();
     answer(), w.num();
+  }
+  std::optional<Realisation> realisation(const Str &id, const Str &out) override {
+    usable();
+    w.put((uint64_t)43).put(id + "!" + out).flush();
+    answer();
+    std::optional<Realisation> r;
+    for (uint64_t n = w.num(); n; n--) r = Realisation::parse(Json::parse(w.str(1 << 20)));
+    if (r && (r->id != id || r->out != out)) throw Error("bad answer from '" + name + "': nobody asked for realisation '" + r->id + "!" + r->out + "'");
+    return r;
+  }
+  bool addRealisation(const Realisation &r) override {
+    usable();
+    w.put((uint64_t)42).put(r.json().dump()).flush();
+    answer();
+    return true;
   }
 };
 }  // namespace

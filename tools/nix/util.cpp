@@ -23,7 +23,9 @@ Config conf;
 
 void sysErr(const Str &what) { throw Error(what + ": " + strerror(errno)); }
 
+std::function<void(const Str &)> logSink;
 void logMsg(const Str &m) {
+  if (logSink) return logSink(m);
   static std::mutex mu;
   std::lock_guard<std::mutex> g(mu);
   Str s = m + "\n";
@@ -76,6 +78,16 @@ Str replaceAll(Str s, const Str &from, const Str &to) {
   return s;
 }
 Str shellQuote(const Str &s) { return "'" + replaceAll(s, "'", "'\\''") + "'"; }
+Str printable(const Str &e) {
+  Str r;
+  for (size_t i = 0; i < e.size(); i++) {
+    unsigned char c = (unsigned char)e[i];
+    if (c == 27 && i + 1 < e.size() && e[i + 1] == '[')
+      for (i += 2; i < e.size() && !(e[i] >= 64 && e[i] <= 126);) i++;
+    else if (c == '\n' || c == '\t' || (c >= 32 && c != 127)) r += (char)c;
+  }
+  return trim(r);
+}
 static int hexVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -702,6 +714,7 @@ void Config::set(Str k, const Str &v) {
   };
   if (k == "substituters") list(substituters);
   else if (k == "trusted-public-keys") list(trustedKeys);
+  else if (k == "trusted-users") list(trustedUsers);
   else if (k == "extra-platforms") extraPlatforms = words(v);
   else if (k == "sandbox-paths") list(sandboxPaths);
   else if (k == "experimental-features") {

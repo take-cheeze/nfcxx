@@ -4,9 +4,14 @@
 
 #include "remote.hpp"
 
+struct Missing {
+  StrSet build, copy, unknown;
+  uint64_t download = 0, unpacked = 0;
+};
 struct BuildOpts {
   bool dryRun = false, rebuild = false;
   Str repair = {};   // this path is put in place again by a rebuild
+  struct Missing *missing = nullptr;   // with dryRun: gets what is missing, which is not printed then
 };
 void realise(const StrSet &want, const BuildOpts &o = {});   // "drv!output" or plain store paths
 // "nix copy --from": PATHS, and what they refer to if REFS, from one binary cache and by no build
@@ -15,6 +20,26 @@ void fetchFromCache(const Str &url, const StrSet &paths);   // the same during a
 // PATH with all that it refers to, under the names of their contents, straight from a cache: no signature is needed, as the caller has to
 // compare the result with what is wanted
 Str rewriteFromCache(const Str &url, const Str &path);
+// who wants to see builds and downloads one by one (daemon.cpp), in place of their lines on standard error. From any thread
+struct BuildWatch {
+  enum Kind { copyPath = 100, build = 105 };   // Nix's numbers
+  virtual ~BuildWatch() = default;
+  virtual uint64_t start(Kind k, const Str &text, const Strs &fields) = 0;
+  virtual void line(uint64_t id, const Str &text) = 0;   // of a build's log
+  virtual void stop(uint64_t id) = 0;
+};
+extern BuildWatch *watch;
+struct Watched {
+  uint64_t id;
+  Watched(BuildWatch::Kind k, const Str &text, const Strs &fields) : id(watch ? watch->start(k, text, fields) : 0) {}
+  ~Watched() {
+    if (watch) watch->stop(id);
+  }
+  Watched(const Watched &) = delete;
+};
+void stopBuilds();                          // kills the builders; those that would follow fail
+std::optional<Str> buildError(const Str &drv);   // why it failed in the last realise()
+std::map<Str, std::pair<PathInfo, uint64_t>> offered(const StrSet &paths);   // those that a cache has, and the sizes of the downloads
 extern std::atomic<bool> builderFailed;   // some builder ended with an error
 void repairPath(const Str &p);   // a valid path with other contents than when it was registered: from a cache, or built again
 Str buildLogFile(const Str &drv);

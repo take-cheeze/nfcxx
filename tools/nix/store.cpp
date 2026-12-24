@@ -897,6 +897,19 @@ Str Store::outputDeriver(const Str &p) {
   return s(p).step() ? s.text(0) : "";
 }
 
+StrSet Store::derivers(const Str &p) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  Stmt s(db, "select v.path from DerivationOutputs d join ValidPaths v on d.drv = v.id where d.path = ?");
+  StrSet r;
+  for (s(p); s.step();) r.insert(s.text(0));
+  return r;
+}
+Str Store::byHashPart(const Str &h) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  Stmt s(db, "select path from ValidPaths where path >= ? order by path limit 1");
+  return s(storeDir + "/" + h).step() && startsWith(s.text(0), storeDir + "/" + h) ? s.text(0) : "";
+}
+
 // puts PATH in place from TMP unless another process did
 void installPath(const Str &tmp, const Str &path) {
   canonicalise(tmp);
@@ -1054,6 +1067,29 @@ void Store::fillOutputs(Derivation &d) {
   Hash h = modulo(*this, d, true, deferred);
   if (deferred) return;
   for (auto &[k, o] : d.outputs) d.env[k] = o.path = makeOutputPath(k, h, d.name);
+}
+void Store::checkOutputs(const Derivation &d) {
+  if (d.outputs.empty()) throw Error("derivation '" + d.name + "' has no outputs");
+  const auto &first = d.outputs.begin()->second;
+  bool deferred = false;
+  std::optional<Hash> h;
+  for (auto &[k, o] : d.outputs) {
+    checkName(k);
+    const bool fixed = !o.hash.empty() && o.hash != "impure";
+    if ((o.hashAlgo.empty() && !o.hash.empty()) || (fixed && d.outputs.size() > 1) || o.hashAlgo.empty() != first.hashAlgo.empty() ||
+        (o.hash == "impure") != (first.hash == "impure"))
+      throw Error("derivation '" + d.name + "' has outputs of different kinds");
+    Str want;
+    if (!o.hashAlgo.empty()) hashSize(o.algo());
+    if (fixed) want = makeCaPath(o.method(), parseHash(o.hash, o.algo()), outputName(d.name, k), {}, false);
+    else if (o.hashAlgo.empty()) {
+      if (!h) h = modulo(*this, d, true, deferred);
+      if (!deferred) want = makeOutputPath(k, *h, d.name);
+    }
+    auto e = d.env.find(k);
+    if (o.path != want || (e != d.env.end() && !want.empty() && e->second != want))
+      throw Error("derivation '" + d.name + "' has a wrong path for its output '" + k + "'");
+  }
 }
 Str Store::realisationId(const Str &p, const Str &out) {
   std::lock_guard<std::recursive_mutex> g(mu);
