@@ -693,7 +693,9 @@ module NfcxxBody
     # the front end is started by the shell in the base directory: a missing binary is its error, status 127
     raise Exit.new(127, "No such file or directory - #{cpfe}\n") unless File.executable?(cpfe)
     tmp = temp_dir("tmp")
-    posix = `uname -s`.chomp == "Darwin" ? %w[-D_DARWIN_C_SOURCE -U__BLOCKS__] : %w[-D_POSIX_SOURCE]
+    darwin = `uname -s`.chomp == "Darwin"
+    posix = darwin ? %w[-D_DARWIN_C_SOURCE -U__BLOCKS__] : %w[-D_POSIX_SOURCE]
+    posix += PathbOptions.strict_ansi(v("std"), darwin)
     eh_tls = File.file?(File.join(edg_base, "eh-tls")) ? ["--nfcxx_eh_thread_local"] : []
     opts = {
       "edg" => edg, "base" => base, "root" => ROOT, "freestanding" => v("freestanding"), "std" => v("std"),
@@ -1129,7 +1131,7 @@ module NfcxxBody
     @a["userinc"] = []
     @a["modopts"] = a("modopts")
     @a["diag_opts"] = a("diag_opts")
-    @a["inst_opts"] = a("inst_opts")
+    @a["inst_opts"] = PathbOptions.strict_ansi(v("std"), `uname -s`.chomp == "Darwin") + a("inst_opts")
     link_args
     eccp_out = v("out")
     eccp_plan_run(eccp_bin, eccp_out, eccp_dir, moves)

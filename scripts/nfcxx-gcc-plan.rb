@@ -807,7 +807,7 @@ class Plan
     emit("ENV", "EDG_OBJ_TO_EXEC_DEFAULT_OPTIONS=#{lk.join(" ")}") if lk
     emit("ENV", "EDG_CPFE_DEFAULT_OPTIONS=#{cpfe.join(" ")} ") if cpfe && !cpfe.empty?
     emit("CD", ECCP_DIR) if @moves
-    emit("RUN", ECCP, *PathbOptions.edg_std(@std), "--#{@dialect}", "--wdir", "/", *inst_opts, *@diag_opts, *userinc, *sys_inc, *hosted_libs,
+    emit("RUN", ECCP, *PathbOptions.edg_std(@std), "--#{@dialect}", "--wdir", "/", *PathbOptions.strict_ansi(@std, host_darwin?), *inst_opts, *@diag_opts, *userinc, *sys_inc, *hosted_libs,
          "--c_to_obj_option", "-O2", "--c_to_obj_option", "-fwrapv", "--c_to_obj_option", "-fno-strict-aliasing",
          *keep_static, *eh_unwind, "--c_to_obj_option", "-fgnu89-inline", *picopts, *cobjs, *pre_opts, *eflist,
          *shim, *vlart, *rtlib, "-o", ecp_arg(out))

@@ -46,6 +46,11 @@ module PathbOptions
     std.start_with?("--gnu") ? ["--c#{std.delete_prefix("--gnu")}", "--no_strict_gnu"] : [std]
   end
 
+  # EDG defines __STRICT_ANSI__ for a strict standard on Linux only; on macOS the driver does, as clang under -std=c++NN
+  def strict_ansi(std, darwin)
+    darwin && !std.start_with?("--gnu") ? ["-D__STRICT_ANSI__=1"] : []
+  end
+
   # the options of DIAG that a C input compiled by gcc (the gcc back end's) needs to have the C++ side's layout
   def c_options(diag)
     diag.filter_map do |d|
