@@ -85,6 +85,12 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 
 ## Memory
 
+An `alloc` in the entry block that only loads and stores of one size use, its address going nowhere else, becomes a temporary first
+(`promote.cpp`), with phis where they are needed; a float's bits read as an integer are a `cast`. The SSA emitter's IL has few of them, but
+`scripts/pathb-qbe-emit.rb`, which the other languages go through, leaves each variable in a slot: a function of the native `mrbc_rb` with
+12,385 of them had a frame of 86 KB (552 bytes with QBE), and the program ran out of stack. A function that calls `setjmp` is safe because
+the emitters pass the addresses of its slots to a call.
+
 The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
 blocks and joins, not loops. Two symbols may be names of one object (an alias). Stores to an object that nothing reads go.
 

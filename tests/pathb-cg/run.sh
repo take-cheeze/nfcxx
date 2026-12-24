@@ -177,11 +177,44 @@ EOF
 }
 data > "$work/data" 2>&1; result "data" "$work/data"
 
+# a landing pad has the variables as they are at the call that throws, also those in slots (promote.cpp)
+cat > "$work/pad.il" <<'EOF'
+export function w $f(w %a) {
+@start
+	ehtype 1 0
+	%v =l alloc4 4
+	storew 1, %v
+	jmp @one
+@one
+	ehunwind @pad
+	call $may(w 0)
+	storew 2, %v
+	call $may(w %a)
+	storew 3, %v
+	call $may(w 5)
+	%r =w loadw %v
+	ret %r
+@pad
+	ehpad 0 1
+	%p =l ehptr
+	%q =l call $__cxa_begin_catch(l %p)
+	call $__cxa_end_catch()
+	%s =w loadw %v
+	%s1 =w mul %s, 100
+	ret %s1
+}
+EOF
+printf 'extern "C" int f(int); static int n;\nextern "C" void may(int x) { if (x == 1 || (x == 5 && n)) throw x; }\n%s\n' \
+  'int main() { int a = f(0), b = f(1); n = 1; return !(a == 3 && b == 200 && f(0) == 300); }' > "$work/pad.cpp"
+if NFCXX_PATHB_CG=strict "$cg" -o "$work/pad.s" "$work/pad.il" && c++ -o "$work/pad" "$work/pad.cpp" "$work/pad.s" && "$work/pad"; then echo "ok slots in a landing pad"
+else echo "FAIL slots in a landing pad"; fail=1; fi
+
 # a function that is refused is QBE's, its neighbours are ours, and they call each other
 cat > "$work/part.il" <<'EOF'
 export function w $second(w %n, ...) {
 @start
 	%big =l alloc8 5000000000
+	%end =l add %big, 8
 	%ap =l alloc8 32
 	vastart %ap
 	%a =w vaarg %ap

@@ -1,0 +1,1 @@
+- `tools/pathb-cg` makes temporaries of the stack slots that only loads and stores use, as QBE does. Code from `scripts/pathb-qbe-emit.rb` (PHP, Rust, mrbbc, nfcast-rb, `--emitter=mruby`) gets smaller frames: the native `mrbc_rb` no longer runs out of stack on large files.

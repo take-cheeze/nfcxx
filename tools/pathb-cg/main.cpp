@@ -226,6 +226,7 @@ int main(int argc, char **argv) {
           f.file = src.cur;
           build_cfg(f);
           make_ssa(f);
+          promote(f);
           if (m.opt.csky) soften(m, f);
           if (m.opt.words()) split_longs(m, f);
           optimize(m, f);
