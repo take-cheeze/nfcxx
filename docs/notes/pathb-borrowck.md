@@ -746,9 +746,11 @@ differs, the obligation's state over the paths of each value, and gives each arm
 state of its value. So the value must be live wherever the flag is set (`drop-not-live` otherwise:
 a flag left set on a path that moved the value, a double drop at run time) and consumed wherever it
 is not (`missing-drop`: a flag cleared on a path that kept the value, a leak). `drop-state-if-live`
-accepts both mistakes, since it trusts whoever set the flag. The mrustc route emits the tested form
-for a drop flag that is only assigned constants, and `drop-state-if-live` for the others (a flag
-copied from another). `tests/pathb-borrow/drops/flag_drop*.ir` are the four cases.
+accepts both mistakes, since it trusts whoever set the flag. The mrustc route emits the tested form for
+its drop flags. A flag copied from another is written as a test of it with a constant store in each arm, and in a
+Rust function a flag so copied keeps the state of the copy's values too. There the state kept for a flag is that of the values
+its tests drop, not of the whole slots they are in, so two flags for two fields of one struct are independent.
+`tests/pathb-borrow/drops/flag_{drop,copied}*.ir` are the cases.
 
 ### Enum variants
 
@@ -757,24 +759,28 @@ The values inside the variants of an enum share bytes, and only the built varian
 value `"e"`; one inside nested enums has a `(variant ...)` for each. Two obligations that differ in
 the variant of a common enum are alternatives and may overlap; any other overlap is refused as before.
 
-Which variant an enum holds is not followed. The producer says what it knows where the enum is
-written whole:
+The producer says what it knows of the variant where the enum is written whole, and in each arm of a switch on
+its tag:
 
 | Event | Where | State |
 | --- | --- | --- |
 | `(drop-live ID)` | the obligation's variant was built here | live |
-| `(drop-vacant ID)` | another variant was built here | vacant |
-| `(drop-maybe ID)` | the value came from elsewhere (a call's result, a move of the whole enum) | live or vacant |
+| `(drop-vacant ID "e")` | another variant of the enum `"e"` was built here | other |
+| `(drop-maybe ID)` | the value came from elsewhere (a call's result, a move of the whole enum), or a `&mut` to the enum was made | live or other |
+| `(variant-is "e" K)` | the arm for variant K of a switch | an obligation of another variant is other; one of K is not |
 
-`drop-vacant` and `drop-maybe` are for these obligations only (malformed IR on any other). A write
+`other` is not `vacant`: the enum holds another variant, so a drop of this one does nothing, where a drop of a vacant value
+(moved out) is a double drop. So in the arm for K, a payload of K that is not dropped, moved or left to a flag is `missing-drop`,
+and one dropped after it moved is `drop-not-live`. The arm also refines what guard flags keep. A switch through a reference refines
+nothing. `(drop-vacant ID)` without the enum is the plain vacant state. These events are for these obligations only
+(malformed IR on any other). A write
 to the shared bytes does not start construction of the alternatives (no `building` state), and
-a move out of the bytes of one alternative leaves the others vacant unless one is known live. Their
-cleanup is `drop-state-if-live`, which is an exclusive access wherever the obligation may be live,
-so a loan into the enum that is still live at its drop conflicts and a later read through one is
-use-after-drop. Where the bytes hold no value on any path (the alternative was dropped or moved out),
-or the storage has not started, it does nothing. Because the variant is not followed, a missing or
-doubled drop of an enum's value is not reported: these obligations check loans against drops, not
-the drop protocol. `tests/pathb-borrow/drops/variant_*.ir` are the cases.
+a move out of the bytes of one alternative leaves the others without a value unless one is known live. A
+drop is an exclusive access wherever the obligation may be live, so a loan into the enum that is still live at its drop
+conflicts and a later read through one is use-after-drop. `tests/pathb-borrow/drops/variant_*.ir` are the cases.
+
+`(tag-of T ADDR)` reads the tag for such a switch in the compiler's own cleanup of a partly moved enum. It is no use of the
+value: the tag may be a niche in the part that moved.
 
 An enum's own record is opaque (one `<bytes>` field over the whole object): its bytes are untyped, a
 variant's field is a described value at its offset, and a call that writes the enum defines every byte.
@@ -3650,8 +3656,26 @@ The same fact turns on these, so C++ results do not change:
   instance. If a local that holds that instance is still used before it is assigned whole, the demand is kept
   (`keep_remade_loans`): an exclusive loan is then `loan-already-active`, and a write between two shared ones conflicts.
 - `(let-go ADDR)` forgets the reference stored at `ADDR` without using it: the drop of a `Vec<&T>`.
+- **A local that ends while a slot may still hold a reference to it**, lingering or not: `loan-conflict` where the slot is used
+  again, and at once if the slot is a parameter's memory (E0597).
+- **Members of held objects.** `(held K OFF INNER MODE)`, `(intact K OFF INNER)`, `(into K OFF INNER SOURCE)` and
+  `(loaded J OFF INNER)` speak of the member at byte INNER of the object that the member at OFF of the argument refers to:
+  `q.w.r` in `&mut Q`. They need the outer `(held K OFF MODE)`. The loan of such an object is named `*%N@OFF@INNER`.
+- `(through-mut ADDR)` precedes a write or an exclusive borrow through the `&mut` stored at `ADDR`. It conflicts with any loan of the
+  place that holds the reference, shared ones too: with `let r = &w` live, `w.r.x = 1` is E0506.
+- `(may-hold DEST SOURCE...)` says that the memory DEST may hold what the SOURCEs hold from here on, whatever the callee's body does: a
+  signature's lifetimes. DEST and SOURCE are `(at "slot" [OFF|all])`, the slot's own bytes, or `(behind "slot" [OFF|all])`, those the
+  reference in the slot points to. The loans linger in DEST, and follow a move or copy of it to another slot. The same
+  source forms after the names in a reborrow's `(keeps ...)` are what a call's result keeps borrowed.
+- **What a held pointer may point to.** On the Rust route the object a pointer member refers to may be a reference or an array
+  too (`&mut [&T]`), and a source may be loaded from a `byval-deep` argument. A held object that is written may be one of
+  several places: each is written weakly.
+- **Enum bytes.** Variants share bytes, so on the Rust route: a borrow of a payload that the enum's record does not describe
+  is one of plain bytes; a copy into or out of bytes that only variants' obligations cover is no move of an owned value; and the drop
+  of a variant's value uses the pointers at its own type's offsets, not another variant's there. A value inside an array of
+  structs may have undefined padding.
 
-`tests/pathb-borrow/summaries/{into,loan_remade,member}_*.ir` are the cases, with the `loop`, `member` and `option` cases of
+`tests/pathb-borrow/summaries/{into,loan_remade,may_hold,member,nested,through_mut}_*.ir` are the cases, with the `loop`, `member` and `option` cases of
 `tests/mrustc-borrow`.
 
 ### Declared result sources
@@ -4033,10 +4057,10 @@ runs mrustc, `scripts/monomir-to-pathb.rb --borrow`, and this checker with `--in
 verdicts mrustc gives itself, and `tests/mrustc-borrow`, which records rustc's verdict for each
 case. Generic bodies are checked only as the instances a program uses. Moves of non-Copy places
 are `move`s (aggregates) or `move-value`s (scalars), and values with drop glue are drop obligations
-whose MIR drops are `drop-state` facts, `drop-state-if-live` under a drop flag.
+whose MIR drops are `drop-state` facts, tested under a drop flag.
 
 Borrows through a reference are `reborrow`s whose parent is the argument region or the local's
-own loan ("Reborrows through a pointer parameter"). Drop flags that only constants are stored to are
+own loan ("Reborrows through a pointer parameter"). Drop flags are
 tested (`(if %R (then (drop-state ID)))`, "Drop flags"), and the values inside enum variants are
 variant obligations ("Enum variants"). `(result-sources %N...)` carries the signature's lifetimes
 ("Declared result sources").

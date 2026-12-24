@@ -25,6 +25,14 @@ CallShape call_shape(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   return cs;
 }
 
+// The call at insns[i] that may change or read a constant by name, "" for another (a literal send of one is that call)
+std::string const_rebind(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
+  if (!is_send(insns[i].op)) return std::string();
+  const std::string name = call_shape(irep, insns, i).name;
+  return banned.count(name) != 0 ? name : std::string();
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
@@ -2119,7 +2127,6 @@ int cslot_make(Shared &sh, const std::string &def) {
 void static_const_prepare(Shared &sh, const mrb::Irep &root) {
   sh.cslot_id.clear();
   if (!g_static_const || g_module_mode || g_strip_symtab || !word_layout()) return;
-  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
   for (const char *hook : {"const_missing", "remove_const", "const_set"}) {
     if (sh.defined.count(hook) != 0 || sh.in_class.count(hook) != 0 || sh.top.count(hook) != 0) {
       std::fprintf(stderr, "static_const: off (the program defines %s)\n", hook);
@@ -2154,9 +2161,9 @@ void static_const_prepare(Shared &sh, const mrb::Irep &root) {
         const std::string name = sym_at(*irep, in.args.at(1), in.pc);
         const CRes r = const_resolve(sh, *irep, name);
         if (r.kind == CKind::Lexical || r.kind == CKind::Top) cslot_make(sh, r.def);
-      } else if (is_send(in.op) && banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0) {
+      } else if (const std::string call = const_rebind(*irep, insns, i); !call.empty()) {
         sh.cslot_id.clear();
-        std::fprintf(stderr, "static_const: off (the program calls %s)\n", sym_at(*irep, in.args.at(1), in.pc).c_str());
+        std::fprintf(stderr, "static_const: off (the program calls %s)\n", call.c_str());
         return;
       }
     }
@@ -2417,7 +2424,6 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   sh.expr_super.clear();
   sh.incs_of.clear();
   if (g_module_mode || !word_layout() || g_rc_counts) return;
-  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
   for (const char *hook : {"const_missing", "remove_const", "const_set"}) {
     if (sh.defined.count(hook) != 0 || sh.in_class.count(hook) != 0 || sh.top.count(hook) != 0) {
       std::fprintf(stderr, "closed_consts: off (the program defines %s)\n", hook);
@@ -2427,13 +2433,14 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   std::vector<const mrb::Irep *> todo{&root};
   for (std::size_t q = 0; q < todo.size(); ++q) {
     const mrb::Irep *irep = todo[q];
-    for (const mrb::Insn &in : decode_lowered(*irep)) {
-      const bool send = is_send(in.op);
-      if (send && banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0) {
-        std::fprintf(stderr, "closed_consts: off (the program calls %s)\n", sym_at(*irep, in.args.at(1), in.pc).c_str());
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (const std::string call = const_rebind(*irep, insns, i); !call.empty()) {
+        std::fprintf(stderr, "closed_consts: off (the program calls %s)\n", call.c_str());
         return;
       }
-      if (send && sym_at(*irep, in.args.at(1), in.pc) == "private_constant") sh.private_constants = true;
+      if (is_send(in.op) && sym_at(*irep, in.args.at(1), in.pc) == "private_constant") sh.private_constants = true;
     }
     for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
   }
@@ -3360,6 +3367,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_loads_code = false;
   g_class_chain.clear();
   g_subclass_unknown = false;
+  g_ary_sub_unknown = true;
+  g_ary_sub_names.clear();
   collect_gvar_aliases(root);
   if (g_module_mode) return;
   static const std::set<std::string> rebinding = {
@@ -3375,8 +3384,11 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   static const std::set<std::string> loads_closed = {"load"};
   static const std::set<std::string> loads_open = {"require", "require_relative", "load", "autoload"};
   const std::set<std::string> &loads = closed_requires ? loads_closed : loads_open;
+  bool self_loads = false;  // (x.load, Marshal's or a program's, loads no code)
   for (const mrb::Irep *irep : all) {
     for (const mrb::Insn &in : decode_lowered(*irep)) {
+      if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) && loads.count(sym_at(*irep, in.args[1], in.pc)) != 0)
+        self_loads = true;
       if (closed_requires) {
         if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
             loads.count(sym_at(*irep, in.args[1], in.pc)) != 0 && sh.defined.count("load") == 0)
@@ -3396,6 +3408,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   };
   std::set<std::string> class_full, module_full, assigned;  // full names; a last name the program assigns or reopens as a module
   std::set<std::string> body_seen;  // full names with a class/module body already scanned (g_reopened on the second)
+  bool reads_class = false;
   std::set<std::string> setconst_names;  // last names a SETCONST/SETMCNST assigns (a module's own name is in assigned)
   // a CLASS's superclass as the program states it: kind 0 none (Object), 1 not a constant the scan reads (refused), 2 a constant
   struct SuperDecl {
@@ -3481,6 +3494,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
           supers.push_back(sd);
         }
       }
+      // (Class.new(Array): a class no CLASS states)
+      if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST) && sym_at(*irep, in.args[1], in.pc) == "Class") reads_class = true;
       if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
         assigned.insert(sym_at(*irep, in.args[1], in.pc));
         setconst_names.insert(sym_at(*irep, in.args[1], in.pc));
@@ -3579,6 +3594,18 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     if (const Chain ch = chain_of(c)) g_class_chain[c] = *ch;
     else g_subclass_unknown = true;
   }
+  g_ary_sub_unknown = g_subclass_unknown || self_loads || reads_class;
+  bool ary_sub = false;
+  for (const auto &[body, names] : sh.class_defined) {
+    const std::string scope = scope_of(body);
+    const auto ch = g_class_chain.find(scope);
+    if (sh.module_bodies.count(body) != 0 || (scope != "Array" && ch != g_class_chain.end() &&
+                                              std::count(ch->second.begin(), ch->second.end(), "Array") != 0))
+      g_ary_sub_names.insert(names.begin(), names.end());
+  }
+  for (const auto &a : sh.aliases) g_ary_sub_names.insert(a.first);
+  for (const auto &[c, ch] : g_class_chain) ary_sub = ary_sub || (c != "Array" && std::count(ch.begin(), ch.end(), "Array") != 0);
+  if (!ary_sub) g_ary_sub_names.clear();
   // the self facts: a class body's instance method, of a class (not a module) the program declares once, exact in the gate
   for (const mrb::Irep *body : sh.instance_defs) {
     if (sh.pruned.count(body) != 0) continue;
@@ -5445,7 +5472,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         std::string done;
         if (ary_index_plain(sh, "[]")) {
           done = done_label(c);
-          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done);
+          emit_ary_get(c, sh, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done);
         }
         if (zero_idx) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
         else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
@@ -5456,7 +5483,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         std::string done;
         if (ary_index_plain(sh, "[]=")) {
           done = done_label(c);
-          emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
+          emit_ary_set(c, sh, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
         }
         c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) +
                "))");

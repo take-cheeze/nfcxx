@@ -75,7 +75,7 @@ FN(object_keys) {
   Object* o;
   TRY(I.to_object(a[0], o));
   int what = static_cast<int>(reinterpret_cast<std::intptr_t>(data));
-  std::vector<Value> keys;
+  Values keys;
   TRY(I.own_keys(o, keys, what == 0, true, false));
   Array* r = I.new_array();
   for (Value k : keys) {
@@ -109,7 +109,7 @@ FN(object_assign) {
     if (a.argv[i].is_nullish()) continue;
     Object* src;
     TRY(I.to_object(a.argv[i], src));
-    std::vector<Value> keys;
+    Values keys;
     TRY(I.own_keys(src, keys, false, true, true));
     for (Value kv : keys) {
       Key k;
@@ -256,7 +256,7 @@ static bool define_all(StateImpl& I, Object* o, Value props) {
     if (!I.to_object(props, boxed)) return false;
     props = ov(boxed);
   }
-  std::vector<Value> keys;
+  Values keys;
   bool proxy = as_obj(props)->is_proxy;  // asked about each property when its turn comes
   if (!I.own_keys(as_obj(props), keys, !proxy, true, true)) return false;
   for (Value kv : keys) {
@@ -311,7 +311,7 @@ static bool set_proto(StateImpl& I, Object* o, Object* p) {
   if (!o->extensible) return I.throw_type("%s is not extensible", I.inspect(ov(o), 1).c_str());
   for (Object* q = p; q && !q->is_proxy; q = q->proto)
     if (q == o) return I.throw_type("Cyclic __proto__ value");
-  o->proto = p;
+  I.set_proto_of(o, p);
   return true;
 }
 
@@ -564,7 +564,7 @@ NRes fn_call(State& S, const CallArgs& a, void*) {
 NRes fn_apply(State& S, const CallArgs& a, void*) {
   StateImpl& I = *S.I;
   // The argument list is read by index (an array-like), never iterated. do_call has the same for a call from bytecode.
-  std::vector<Value> items;
+  Values items;
   Value list = a[1];
   if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
     for (Value& e : static_cast<Array*>(as_obj(list))->elems) items.push_back(e.is_uninit() ? Value() : e);
@@ -713,7 +713,7 @@ FN(array_isArray) {
 // `(a, b) => a - b` (or the reverse), or strings and numbers with no comparator. False: left as it was.
 FN(sort_plain) {
   StateImpl& I = *S.I;
-  std::vector<Value>& e = static_cast<Array*>(as_obj(a[0]))->elems;
+  Values& e = static_cast<Array*>(as_obj(a[0]))->elems;
   if (a[1].is_undefined()) {
     std::vector<std::pair<Str*, Value>> keyed;
     for (const Value& v : e)
@@ -842,7 +842,7 @@ FN(array_concat) {
       if (C.t == T_NULL) C = Value();
     }
     if (!C.is_undefined() && !(C.t == T_OBJ && C.p == I.array_fn)) {
-      std::vector<Value> args{C};
+      Values args{C};
       args.insert(args.end(), a.argv, a.argv + a.argc);
       Value f = I.get_data(I.generics, I.intern_ascii("concat")), r;
       if (!I.call(f, ov(self), args.data(), static_cast<int>(args.size()), r)) return NRes::err();
@@ -4292,13 +4292,13 @@ void StateImpl::init_lib() {
 
   object_proto = new_object(nullptr);
   Function* fproto = new_function(F_NATIVE);
-  fproto->proto = object_proto;
+  set_proto_of(fproto, object_proto);
   fproto->native = function_proto_fn;
   fproto->ctor = false;
   fproto->name = a_empty;
   function_proto = fproto;
   array_proto = new_array();
-  array_proto->proto = object_proto;
+  set_proto_of(array_proto, object_proto);
   error_proto = new_object();
   map_proto = new_object();
   set_proto = new_object();
@@ -4385,8 +4385,7 @@ void StateImpl::init_lib() {
   add_prop(array_proto, sym_iterator, values, P_WRITABLE | P_CONFIG);
 
   Object* iterator_proto = new_object();  // %IteratorPrototype%: the built-in iterators and the generators inherit it
-  iter_proto->proto = iterator_proto;
-  set_iter_proto->proto = map_iter_proto->proto = string_iter_proto->proto = iterator_proto;
+  for (Object* p : {iter_proto, map_iter_proto, set_iter_proto, string_iter_proto}) set_proto_of(p, iterator_proto);
   for (auto& p : {std::make_pair(iter_proto, "Array Iterator"), std::make_pair(map_iter_proto, "Map Iterator"), std::make_pair(set_iter_proto, "Set Iterator"), std::make_pair(string_iter_proto, "String Iterator")}) {
     def(p.first, "next", iter_next_fn, 0, p.first);
     add_prop(p.first, sym_toStringTag, sv(intern_ascii(p.second)), P_CONFIG);
@@ -4399,7 +4398,7 @@ void StateImpl::init_lib() {
     Object* proto = error_ctor_fn ? new_object(error_proto) : error_proto;
     Function* f = new_native(name, error_ctor, 1, proto);
     f->ctor = true;
-    if (error_ctor_fn) f->proto = error_ctor_fn;
+    if (error_ctor_fn) set_proto_of(f, error_ctor_fn);
     else error_ctor_fn = f, def(f, "isError", error_isError, 1);
     set_data(f, a_prototype, ov(proto), 0);
     set_data(proto, a_constructor, ov(f), P_WRITABLE | P_CONFIG);
@@ -4553,7 +4552,7 @@ void StateImpl::init_lib() {
     Object* fp = new_object(function_proto);
     Function* ctor = new_native(fk.name, function_ctor, 1, num(fk.kind));
     ctor->ctor = true;
-    ctor->proto = as_obj(get_data(global, intern_ascii("Function")));
+    set_proto_of(ctor, as_obj(get_data(global, intern_ascii("Function"))));
     add_prop(ctor, a_prototype, ov(fp), 0);
     add_prop(fp, a_constructor, ov(ctor), P_CONFIG);
     add_prop(fp, sym_toStringTag, sv(intern_ascii(fk.name)), P_CONFIG);
