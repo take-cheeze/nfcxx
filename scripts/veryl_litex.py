@@ -42,13 +42,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 class KernelRAM(LiteXModule):
     """The RAM of one memory port. The kernel has it while `running` is high, the copier (`dma_adr`, a word of 32 bits,
     `dma_we` and `dma_dat_w`; what it reads is `bus.dat_r`) while `dma` is, and the bus otherwise. The port reads `width`
-    bits at one of `depth` addresses and has a write enable for each of the `lanes` elements in them."""
+    bits at one of `depth` addresses, the first `used` of which exist, and has a write enable for each of the `lanes` elements
+    in them."""
 
-    def __init__(self, depth, width, running, lanes=1):
+    def __init__(self, depth, width, running, lanes=1, used=None):
         if width not in (8, 16, 32, 64):
             raise ValueError(f"veryl_litex: a memory port of {width} bits")
         row = max(width, 32)
-        rows = max(depth * width // row, 1)
+        rows = max(((used or depth) * width + row - 1) // row, 1)
         self.size = rows * row // 8
         self.bus = bus = wishbone.Interface(data_width=32, address_width=32, addressing="word")
         self.addr, self.rdata = Signal(max=max(depth, 2)), Signal(width)
@@ -85,17 +86,27 @@ class KernelRAM(LiteXModule):
             bus.dat_r.eq(Array(row_read[i * 32:(i + 1) * 32] for i in range(words))[word_read]),
         ]
         self.sync += [bus.ack.eq(access), column_read.eq(column), word_read.eq(word)]
-        # 16 bits a RAM: nextpnr 0.11.1 reports false hold violations on one of 32 bits (YosysHQ/nextpnr#1803).
+        # 16 bits a RAM: nextpnr 0.11.1 reports false hold violations on one of 32 bits (YosysHQ/nextpnr#1803). A block RAM
+        # has 1024 of them. A few rows more would take as many again, so they are a RAM of their own, which becomes LUTs.
+        blocks = rows // 1024 * 1024
+        parts = [blocks, rows - blocks] if blocks and 0 < rows - blocks <= 128 else [rows]
+        tail, tail_read = Signal(), Signal()
+        if len(parts) > 1:
+            self.comb += tail.eq(address >= blocks)
+            self.sync += tail_read.eq(tail)
         for low in range(0, row, 16):
-            memory = Memory(16, rows)
-            port = memory.get_port(write_capable=True, we_granularity=8, mode=NO_CHANGE)
-            self.specials += memory, port
-            self.comb += [
-                port.adr.eq(address),
-                port.dat_w.eq(data[low:low + 16]),
-                port.we.eq(enable[low // 8:low // 8 + 2]),
-                row_read[low:low + 16].eq(port.dat_r),
-            ]
+            read = []
+            for part, size in enumerate(parts):
+                memory = Memory(16, size)
+                port = memory.get_port(write_capable=True, we_granularity=8, mode=NO_CHANGE)
+                self.specials += memory, port
+                self.comb += [
+                    port.adr.eq(address),
+                    port.dat_w.eq(data[low:low + 16]),
+                    port.we.eq(Mux(tail == part, enable[low // 8:low // 8 + 2], 0)),
+                ]
+                read.append(port.dat_r)
+            self.comb += row_read[low:low + 16].eq(Mux(tail_read, read[-1], read[0]))
 
 
 class VerylKernel(LiteXModule):
@@ -111,6 +122,8 @@ class VerylKernel(LiteXModule):
         self.kernel = name = module[1]
         ports = {n: (way, kind, int(bits or 1)) for n, way, kind, bits in
                  re.findall(r"^\s*(\w+)\s*:\s*(input|output)\s+(\w+)(?:<(\d+)>)?,", module[2], re.M)}
+        elements = re.search(r"^// Elements: (.*)\.$", text, re.M)
+        elements = {n: int(count) for n, count in re.findall(r"(\w+) (\d+)", elements[1])} if elements else {}
         memories = [m[1] for m in (re.fullmatch(r"o_(\w+)_addr", n) for n in ports) if m]
         scalars = [n for n, (way, kind, _) in ports.items() if way == "input" and kind == "logic" and n != "i_start"
                    and n not in {f"i_{m}_rdata" for m in memories}]
@@ -141,7 +154,8 @@ class VerylKernel(LiteXModule):
         self.rams = {}
         bases, loads, stores = [], [], []
         for m in memories:
-            ram = KernelRAM(1 << ports[f"o_{m}_addr"][2], ports[f"i_{m}_rdata"][2], running, ports[f"o_{m}_we"][2])
+            depth, lanes = 1 << ports[f"o_{m}_addr"][2], ports[f"o_{m}_we"][2]
+            ram = KernelRAM(depth, ports[f"i_{m}_rdata"][2], running, lanes, elements.get(m, depth * lanes) // lanes)
             setattr(self, f"ram_{m}", ram)
             self.rams[m] = ram
             wires.update({f"o_o_{m}_addr": ram.addr, f"i_i_{m}_rdata": ram.rdata, f"o_o_{m}_we": ram.we, f"o_o_{m}_wdata": ram.wdata})
