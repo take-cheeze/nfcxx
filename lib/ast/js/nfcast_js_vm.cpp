@@ -632,7 +632,8 @@ void StateImpl::run_jobs() {
     Value fn = jobs[job_head++], ignored;
     if (!call(fn, Value(), nullptr, 0, ignored)) {
       Result r = error_result();
-      S.err("Uncaught (in a promise job) " + r.exc_type + (r.exc_type.empty() ? "" : ": ") + r.message + "\n");
+      if (S.job_error) S.job_error(r);
+      else S.err("Uncaught (in a promise job) " + r.exc_type + (r.exc_type.empty() ? "" : ": ") + r.message + "\n");
     }
   }
   jobs.clear();
@@ -3080,7 +3081,11 @@ Result State::exec(std::string_view src, std::string_view filename) {
   StateImpl::CEntry entry(*I);
   I->has_exc = false;
   FuncProto* p = I->compile(src, filename);
-  if (!p) return I->error_result();
+  if (!p) {
+    Result bad = I->error_result();
+    bad.parse_error = true;
+    return bad;
+  }
   Function* fn = I->new_closure(p);
   Result r;
   if (!I->call(ov(fn), ov(I->global), nullptr, 0, r.value)) return I->error_result();

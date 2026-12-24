@@ -2003,10 +2003,10 @@ Value State::native(std::string_view name, NativeFn fn, void* data, int length) 
   f->ctor = true;  // a host's native may be a constructor: it sees CallArgs::new_target
   return ov(f);
 }
-Value State::host_object(HostClass* cls, void* data) {
+Value State::host_object(HostClass* cls, void* data, Value proto) {
   HostObj* h = new HostObj;
   h->cls = C_HOST;
-  h->proto = I->object_proto;
+  h->proto = proto.t == T_OBJ ? as_obj(proto) : I->object_proto;
   h->hcls = cls;
   h->data = data;
   I->link(h, G_OBJ);
@@ -2037,11 +2037,20 @@ std::size_t State::length(Value v) {
 }
 bool State::truthy(Value v) { return I->truthy(v); }
 bool State::strict_equal(Value a, Value b) { return I->strict_equals(a, b); }
+bool State::plain_object(Value v) {
+  if (v.t != T_OBJ || as_obj(v)->cls != C_OBJECT) return false;
+  const Object* proto = as_obj(v)->proto;
+  return !proto || !proto->proto;
+}
 
 bool State::get(Value obj, std::string_view name, Value* out) {
   return I->get_prop(obj, I->key_of(I->new_str_utf8(name)), *out) >= 0;
 }
 bool State::set(Value obj, std::string_view name, Value v) { return I->put_prop(obj, I->key_of(I->new_str_utf8(name)), v) >= 0; }
+bool State::define(Value obj, std::string_view name, Value v, bool enumerable) {
+  if (obj.t != T_OBJ) return I->throw_type("Cannot define a property on a value that is not an object");
+  return I->define_own(as_obj(obj), I->key_of(I->new_str_utf8(name)), v, P_WRITABLE | P_CONFIG | (enumerable ? P_ENUM : 0));
+}
 bool State::get_index(Value obj, std::uint32_t i, Value* out) { return I->get_prop(obj, I->key_index(i), *out) >= 0; }
 bool State::set_index(Value obj, std::uint32_t i, Value v) { return I->put_prop(obj, I->key_index(i), v) >= 0; }
 bool State::to_string(Value v, std::string* out) {

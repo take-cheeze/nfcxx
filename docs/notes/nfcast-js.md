@@ -358,7 +358,8 @@ And these differ from the specification on purpose or for now:
 | `JS_ExecutePendingJob` | `exec` and `call` drain the job queue before they return; with `jobs_on_return` off only `run_jobs` does, as a host that pumps jobs once a frame expects |
 
 A host object (`State::host_object` with a `HostClass`) carries a data pointer with `trace` and `finalize` hooks; its
-properties are ordinary ones.
+properties are ordinary ones, and its prototype may be given. `State::job_error` gets the error of a promise job (a line on
+`err` otherwise), and `Result::parse_error` tells a source that was refused from a `SyntaxError` it threw.
 
 ## Realms
 

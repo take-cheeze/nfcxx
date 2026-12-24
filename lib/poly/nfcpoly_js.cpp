@@ -1,16 +1,17 @@
-// nfcpoly JavaScript backend: QuickJS-NG, embedded (scripts/setup-poly-js.sh). See docs/notes/poly.md.
+// nfcpoly JavaScript backend: nfcast-js (lib/ast/js, docs/notes/nfcast-js.md), built from source with the host. See
+// docs/notes/poly.md.
 //
-// QuickJS reports errors through return values (JS_EXCEPTION and JS_GetException), never by unwinding, so a C++ exception
-// must not cross a QuickJS frame and none does: the trampolines catch what bound code throws and throw a JavaScript
-// exception instead. A host exception that enters a script travels in an NfcPoly::HostError object, in a property that
-// only C code can name (a private symbol) holding a std::exception_ptr.
+// nfcast-js reports errors through return values, never by unwinding, so a C++ exception must not cross its frames and none
+// does: the trampolines catch what bound code throws and throw a JavaScript exception instead. A host exception that enters a
+// script travels in an NfcPoly::HostError object, in a private field holding a host object with the std::exception_ptr.
 //
 // Numbers: JavaScript has one number type. A number is an integer for the host when it is a whole value within the safe
 // integer range (|n| <= 2^53 - 1, and not -0); BigInts that fit 64 bits are integers too. The other direction: an integer
 // that is not a safe integer becomes a BigInt, so a C++ long long survives the round trip.
 //
-// One QuickJS runtime and context per Context. Every JSValue the backend keeps (handles, prototypes, the last error) is
-// freed before the runtime closes: QuickJS asserts that no object is left.
+// One State per Context. Its collector runs only while JavaScript runs, so a js::Value in a C++ local needs a Ref exactly
+// when a call into the State that may run JavaScript lies between its making and its last use.
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -24,39 +25,38 @@ namespace detail {
 
 namespace {
 
+namespace js = nfcast::js;
 struct JsLang;
 
-// An owned JSValue, freed on every path.
-struct Val {
-  JSContext* c;
-  JSValue v;
-  Val(JSContext* ctx, JSValue x) : c(ctx), v(x) {}
-  Val(const Val&) = delete;
-  Val& operator=(const Val&) = delete;
-  ~Val() { JS_FreeValue(c, v); }
-  JSValue get() const { return v; }
-  JSValue dup() const { return JS_DupValue(c, v); }
-  JSValue release() {
-    JSValue r = v;
-    v = JS_UNDEFINED;
-    return r;
-  }
-};
-
-struct JsObj {  // the opaque data of a bound class instance
+struct JsObj {  // the data of a bound class instance
   ClassInfo* ci;
   void* p;
   Owned* own;
 };
 
-struct JHandle : Handle {
-  JSContext* ctx;
-  JSValue v;
-  JHandle(Lang* l, Impl* i, JSContext* c, JSValue val) : Handle(l, i), ctx(c), v(val) {}  // adopts the reference
-  ~JHandle() override {
-    if (lang && ctx) JS_FreeValue(ctx, v);
+struct ObjClass : js::HostClass {
+  ObjClass() { name = "NfcPolyObject"; }
+  void finalize(void* data) override {
+    JsObj* o = static_cast<JsObj*>(data);
+    if (o->own) owned_unref(o->own);
+    delete o;
   }
-  void orphan() override;
+} obj_class;
+
+struct ExcClass : js::HostClass {  // the holder of a std::exception_ptr
+  ExcClass() { name = "NfcPolyHostException"; }
+  void finalize(void* data) override { delete static_cast<std::exception_ptr*>(data); }
+} exc_class;
+
+struct JHandle : Handle {
+  js::State* S;  // null once orphaned
+  int slot;
+  JHandle(Lang* l, Impl* i, js::State* s, js::Value v) : Handle(l, i), S(s), slot(s->pin(v)) {}
+  ~JHandle() override {
+    if (lang && S) S->unpin(slot);
+  }
+  void orphan() override { S = nullptr; }  // the State frees every value when it closes
+  js::Value get() const { return S->pinned(slot); }
 };
 
 struct Bound {  // what a bound function, method or accessor needs when JavaScript calls it
@@ -67,8 +67,8 @@ struct Bound {  // what a bound function, method or accessor needs when JavaScri
 };
 
 struct JsClass {
-  JSValue ctor;
-  JSValue proto;
+  js::Ref ctor;
+  js::Ref proto;
 };
 
 struct Pending {  // what a trampoline raises once the C++ handlers have finished
@@ -119,123 +119,91 @@ std::string sanitized(const std::string& s) {
   return out;
 }
 
-JSValue fn_tramp(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, void* opaque);
-JSValue method_tramp(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, void* opaque);
-JSValue ctor_tramp(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv, int magic, void* opaque);
-JSValue readonly_tramp(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, void* opaque);
-JSValue tostring_tramp(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, void* opaque);
-void obj_finalizer(JSRuntime* rt, JSValueConst val);
-void host_finalizer(JSRuntime* rt, JSValueConst val);
+js::NRes fn_tramp(js::State& S, const js::CallArgs& a, void* data);
+js::NRes ctor_tramp(js::State& S, const js::CallArgs& a, void* data);
+js::NRes readonly_tramp(js::State& S, const js::CallArgs& a, void* data);
+js::NRes tostring_tramp(js::State& S, const js::CallArgs& a, void* data);
 
-const char* const kBootstrap =
-    "(function () {\n"
-    "  class HostError extends Error {}\n"
-    "  Object.defineProperty(HostError.prototype, 'name', {value: 'NfcPoly::HostError', writable: true, configurable: true});\n"
-    "  Object.defineProperty(HostError, 'name', {value: 'NfcPoly::HostError', configurable: true});\n"
-    "  return HostError;\n"
-    "})()";
+// The helpers hold the built-ins they use, so that a script that replaces those does not reach them. nfcast-js's console and
+// the like are taken away: a script gets the language and what the host binds. Atomics.wait would answer without waiting
+// (there is one thread), so it is refused, as an agent that cannot block refuses it.
+const char* const kBootstrap = R"JS((function () {
+  const {defineProperty} = Object, {stringify} = JSON, Str = String, Big = BigInt, {apply} = Reflect, Buf = Uint8Array, TE = TypeError;
+  const tag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+  class HostError extends Error {
+    #host;
+    constructor(message, host) { super(message); this.#host = host; }
+    static of(e) { return #host in e ? e.#host : undefined; }
+  }
+  const hostOf = HostError.of;
+  delete HostError.of;
+  defineProperty(HostError.prototype, 'name', {value: 'NfcPoly::HostError', writable: true, configurable: true});
+  defineProperty(HostError, 'name', {value: 'NfcPoly::HostError', configurable: true});
+  for (const n of ['console', 'print', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval']) delete globalThis[n];
+  defineProperty(Atomics, 'wait', {value: function wait() { throw new TE('Atomics.wait cannot block this thread'); }, writable: true, configurable: true});
+  return {
+    HostError, hostOf,
+    text(v) { try { return Str(v); } catch { return undefined; } },
+    json(v) { try { return stringify(v); } catch { return undefined; } },
+    big: (s) => Big(s),
+    isBytes: (v) => apply(tag, v, []) === 'Uint8Array',
+    bytes: (b) => new Buf(b),
+    accessor(o, k, get, set, enumerable) { defineProperty(o, k, {get, set, enumerable, configurable: true}); },
+    cls(ctor, proto) {
+      defineProperty(ctor, 'prototype', {value: proto, writable: false, enumerable: false, configurable: false});
+      defineProperty(proto, 'constructor', {value: ctor, writable: true, enumerable: false, configurable: true});
+    },
+  };
+})())JS";
 
 // ---- the language --------------------------------------------------------------------------------------------------
 struct JsLang : Lang {
-  JSRuntime* rt = nullptr;
-  JSContext* ctx = nullptr;
-  JSClassID obj_class = 0;   // bound class instances
-  JSClassID host_class = 0;  // the holder of a std::exception_ptr
-  JSAtom host_atom = 0;      // private symbol: the property of an NfcPoly::HostError that holds the holder
-  JSValue host_error = JS_UNDEFINED;  // the NfcPoly::HostError class
-  JSValue last_exc = JS_UNDEFINED;    // the script error last handed to the host (strong)
-  std::vector<JSValue> graveyard;     // values of orphaned handles, freed when the runtime closes
+  std::unique_ptr<js::State> state;
+  js::State& S;
+  js::Ref helpers;
+  js::Ref last_exc;  // the script error last handed to the host
   std::map<ClassInfo*, JsClass> classes;
   std::vector<std::unique_ptr<Bound>> bounds;
   int depth = 0;  // nesting of calls from the host into the interpreter
+  std::exception_ptr job_failure;  // the first error of the jobs that run_jobs runs
 
-  explicit JsLang(Impl* i) : Lang(i) {
-    try {
-      rt = JS_NewRuntime();
-      if (!rt) throw Error("nfcpoly: JS_NewRuntime failed (out of memory)");
-      JS_SetCanBlock(rt, false);  // Atomics.wait would hang the host thread
-#ifdef NFCPOLY_JS_STACK_SIZE
-      // QuickJS refuses a call that would pass this many bytes of native stack (RangeError), 1 MiB by default. Path B's frame of
-      // the interpreter loop (JS_CallInternal) is about 14 KB, because QBE gives every spilled value a slot of its own (gcc:
-      // under 1 KB), so a script gets about 70 levels of calls instead of thousands: tests/poly/run.sh raises the limit.
-      JS_SetMaxStackSize(rt, NFCPOLY_JS_STACK_SIZE);
-#endif
-      ctx = JS_NewContext(rt);
-      if (!ctx) throw Error("nfcpoly: JS_NewContext failed (out of memory)");
-      JS_NewClassID(rt, &obj_class);
-      JSClassDef od;
-      std::memset(&od, 0, sizeof od);
-      od.class_name = "NfcPolyObject";
-      od.finalizer = obj_finalizer;
-      if (JS_NewClass(rt, obj_class, &od) < 0) throw Error("nfcpoly: JS_NewClass failed");
-      JS_NewClassID(rt, &host_class);
-      JSClassDef hd;
-      std::memset(&hd, 0, sizeof hd);
-      hd.class_name = "NfcPolyHostException";
-      hd.finalizer = host_finalizer;
-      if (JS_NewClass(rt, host_class, &hd) < 0) throw Error("nfcpoly: JS_NewClass failed");
-      Val sym(ctx, JS_NewPrivateSymbol(ctx, "nfcpoly.host"));
-      host_atom = JS_ValueToAtom(ctx, sym.get());
-      host_error = JS_Eval(ctx, kBootstrap, std::strlen(kBootstrap), "nfcpoly-bootstrap", JS_EVAL_TYPE_GLOBAL);
-      if (JS_IsException(host_error)) {
-        host_error = JS_UNDEFINED;
-        throw Error("nfcpoly: the JavaScript bootstrap failed");
+  explicit JsLang(Impl* i) : Lang(i), state(new js::State), S(*state) {
+    S.jobs_on_return = false;       // see run_jobs
+    S.max_c_stack = 1024 * 1024;    // a bound function may eval again: each nesting takes C stack
+    js::Result r = S.exec(kBootstrap, "nfcpoly-bootstrap");
+    if (!r.ok()) throw Error("nfcpoly: the JavaScript bootstrap failed: " + r.message);
+    helpers = js::Ref(S, r.value);
+    last_exc = js::Ref(S, js::Value());
+    S.job_error = [this](const js::Result& e) {
+      if (job_failure) return;
+      try {
+        throw_error(e);
+      } catch (...) {
+        job_failure = std::current_exception();
       }
-    } catch (...) {
-      close();
-      throw;
-    }
+    };
   }
-  ~JsLang() override { close(); }
   const char* name() const override { return "js"; }
 
-  void close() {
-    if (ctx) {
-      JS_FreeValue(ctx, host_error);
-      JS_FreeValue(ctx, last_exc);
-      host_error = last_exc = JS_UNDEFINED;
-      for (auto& kv : classes) {
-        JS_FreeValue(ctx, kv.second.ctor);
-        JS_FreeValue(ctx, kv.second.proto);
-      }
-      classes.clear();
-      // The values of orphaned handles: freeing them can finalize script-owned C++ objects, whose destructors may drop
-      // Values; those handles are all orphaned by now.
-      for (JSValue g : graveyard) JS_FreeValue(ctx, g);
-      graveyard.clear();
-      if (host_atom) JS_FreeAtom(ctx, host_atom);
-      host_atom = 0;
-      JS_FreeContext(ctx);
-      ctx = nullptr;
-    }
-    if (rt) {
-      JS_FreeRuntime(rt);  // runs the finalizers of what remains (script-owned C++ objects)
-      rt = nullptr;
-    }
-  }
-
-  // ---- calls from the host into the interpreter ----
-  struct Entry {  // the outermost entry re-measures the native stack (the host may call from any depth)
+  struct Entry {
     JsLang* l;
-    explicit Entry(JsLang* x) : l(x) {
-      if (l->depth++ == 0) JS_UpdateStackTop(l->rt);
-    }
+    explicit Entry(JsLang* x) : l(x) { ++l->depth; }
     ~Entry() { --l->depth; }
   };
 
-  void clear_exception() { JS_FreeValue(ctx, JS_GetException(ctx)); }
+  void drop_error() { S.take_error(); }
 
-  std::string text_of(JSValueConst v) {  // UTF-8 of a string value; an error in the conversion becomes a ScriptError
-    std::size_t n = 0;
-    const char* s = JS_ToCStringLen(ctx, &n, v);
-    if (!s) throw_error(false);
-    std::string out(s, n);
-    JS_FreeCString(ctx, s);
-    return out;
+  // Calls a function of the bootstrap. The arguments are the caller's to root when it needs them afterwards.
+  js::Value help(const char* fn, const std::vector<js::Value>& args) {
+    js::Value f;
+    if (!S.get(helpers.get(), fn, &f)) throw_error(S.take_error());
+    js::Result r = S.call(f, js::Value(), args);
+    if (!r.ok()) throw_error(r);
+    return r.value;
   }
 
   // ---- values ----
-  Var handle_of(JSValueConst v) { return Var::script(new JHandle(this, impl, ctx, JS_DupValue(ctx, v))); }
+  Var handle_of(js::Value v) { return Var::script(new JHandle(this, impl, &S, v)); }
 
   static Var number_var(double d) {
     if (d == std::floor(d) && std::fabs(d) <= 9007199254740991.0 && !(d == 0 && 1.0 / d < 0))
@@ -243,291 +211,209 @@ struct JsLang : Lang {
     return Var::real(d);
   }
 
-  Var decode(JSValueConst v) {  // shallow
+  bool big_int(js::Value v, long long& out) {  // false when it does not fit 64 bits
+    std::string digits;
+    if (!S.to_string(v, &digits)) throw_error(S.take_error());
+    errno = 0;
+    out = std::strtoll(digits.c_str(), nullptr, 10);
+    return errno == 0;
+  }
+
+  Var decode(js::Value v) {  // shallow; runs no JavaScript
     Var r;
-    if (JS_IsUndefined(v) || JS_IsNull(v)) {
-    } else if (JS_IsBool(v)) {
-      r = Var::boolean(JS_VALUE_GET_BOOL(v) != 0);
-    } else if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
-      r = Var::integer(JS_VALUE_GET_INT(v));
-    } else if (JS_IsNumber(v)) {
-      r = number_var(JS_VALUE_GET_FLOAT64(v));
-    } else if (JS_IsBigInt(v)) {
-      int64_t i = 0;
-      bool fits = false;
-      if (JS_ToBigInt64(ctx, &i, v) == 0) {
-        Val back(ctx, JS_NewBigInt64(ctx, i));
-        fits = JS_IsStrictEqual(ctx, back.get(), v);
-      } else {
-        clear_exception();
-      }
-      if (fits) r = Var::integer(i);
+    long long i = 0;
+    if (v.is_nullish()) {
+    } else if (v.is_bool()) {
+      r = Var::boolean(v.b);
+    } else if (v.is_number()) {
+      r = number_var(v.n);
+    } else if (v.t == js::T_BIGINT) {
+      if (big_int(v, i)) r = Var::integer(i);
       else r = handle_of(v);
-    } else if (JS_IsString(v)) {
-      std::string text = text_of(v);
-      // A string with a lone surrogate has no UTF-8 form (QuickJS writes it as the invalid bytes ED A0..BF xx): it stays in
+    } else if (v.is_string()) {
+      std::string text = S.str_utf8(v);
+      // A string with a lone surrogate has no UTF-8 form (it is written as the invalid bytes ED A0..BF xx): it stays in
       // JavaScript.
       if (valid_utf8(text)) r = Var::string(std::move(text));
       else r = handle_of(v);
-    } else if (JS_IsObject(v)) {
-      JsObj* o = JS_GetClassID(v) == obj_class ? static_cast<JsObj*>(JS_GetOpaque(v, obj_class)) : nullptr;
-      if (o) r = Var::object(o->ci, o->p, o->own);
-      else r = handle_of(v);
+    } else if (S.host_class(v) == &obj_class) {
+      JsObj* o = static_cast<JsObj*>(S.host_data(v));
+      r = Var::object(o->ci, o->p, o->own);
     } else {
-      r = handle_of(v);  // symbols
+      r = handle_of(v);
     }
     r.set_src(this);
     return r;
   }
 
-  JSValue new_object_for(const JsClass& jc, JSValueConst proto, ClassInfo* ci, void* p, Owned* own) {
-    JSValue o;
-    if (JS_IsObject(proto)) o = JS_NewObjectProtoClass(ctx, proto, obj_class);
-    else o = JS_NewObjectProtoClass(ctx, jc.proto, obj_class);
-    if (JS_IsException(o)) throw_error(false);
-    JsObj* jo = new JsObj{ci, p, own};
+  js::Value new_object_for(js::Value proto, ClassInfo* ci, void* p, Owned* own) {
     if (own) owned_ref(own);
-    JS_SetOpaque(o, jo);
-    return o;
+    return S.host_object(&obj_class, new JsObj{ci, p, own}, proto);
   }
 
-  // A new reference. On failure a C++ exception.
-  JSValue encode(const Var& v) {
+  // The value is not rooted. On failure a C++ exception.
+  js::Value encode(const Var& v) {
     switch (v.kind()) {
-      case Var::Nil: return JS_NULL;
-      case Var::Bool: return JS_NewBool(ctx, v.b());
+      case Var::Nil: return js::Value::null();
+      case Var::Bool: return js::Value::boolean(v.b());
       case Var::Int: {
         long long i = v.i();
-        if (i >= -9007199254740991LL && i <= 9007199254740991LL) return JS_NewNumber(ctx, static_cast<double>(i));
-        return check(JS_NewBigInt64(ctx, static_cast<int64_t>(i)));
+        if (i >= -9007199254740991LL && i <= 9007199254740991LL) return js::Value::number(static_cast<double>(i));
+        return help("big", {S.str(std::to_string(i))});
       }
-      case Var::Float: return JS_NewFloat64(ctx, v.d());
-      case Var::Str: {
-        if (valid_utf8(v.s())) return check(JS_NewStringLen(ctx, v.s().data(), v.s().size()));
-        // not text: a Uint8Array of the bytes
-        return check(JS_NewUint8ArrayCopy(ctx, reinterpret_cast<const uint8_t*>(v.s().data()), v.s().size()));
-      }
+      case Var::Float: return js::Value::number(v.d());
+      case Var::Str:
+        if (valid_utf8(v.s())) return S.str(v.s());
+        return help("bytes", {S.array_buffer(v.s().data(), v.s().size())});  // not text: a Uint8Array of the bytes
       case Var::Arr: {
-        Val arr(ctx, check(JS_NewArray(ctx)));
-        uint32_t k = 0;
-        for (const Var& e : v.a()) {
-          JSValue x = encode(e);
-          if (JS_SetPropertyUint32(ctx, arr.get(), k++, x) < 0) throw_error(false);
-        }
-        return arr.release();
+        js::Ref arr(S, S.array());
+        std::uint32_t k = 0;
+        for (const Var& e : v.a())
+          if (!S.set_index(arr.get(), k++, encode(e))) throw_error(S.take_error());
+        return arr.get();
       }
       case Var::Map: {
-        Val obj(ctx, check(JS_NewObject(ctx)));
-        for (std::size_t k = 0; k < v.a().size(); ++k) {
-          const std::string& key = v.keys()[k];
-          JSValue x = encode(v.a()[k]);
-          JSAtom atom = JS_NewAtomLen(ctx, key.data(), key.size());
-          if (atom == JS_ATOM_NULL) {
-            JS_FreeValue(ctx, x);
-            throw_error(false);
-          }
-          int rc = JS_DefinePropertyValue(ctx, obj.get(), atom, x, JS_PROP_C_W_E);  // defines "__proto__" as a key too
-          JS_FreeAtom(ctx, atom);
-          if (rc < 0) throw_error(false);
-        }
-        return obj.release();
+        js::Ref obj(S, S.object());
+        for (std::size_t k = 0; k < v.a().size(); ++k)
+          if (!S.define(obj.get(), v.keys()[k], encode(v.a()[k]))) throw_error(S.take_error());
+        return obj.get();
       }
       case Var::Obj: {
         auto it = classes.find(v.ci());
         if (it == classes.end()) throw ConversionError("nfcpoly: class " + v.ci()->name + " is not defined in js");
-        return new_object_for(it->second, JS_UNDEFINED, v.ci(), v.ptr(), v.owned());
+        return new_object_for(it->second.proto.get(), v.ci(), v.ptr(), v.owned());
       }
       case Var::Script: {
         Handle* h = v.handle();
         if (!h->lang) throw ConversionError("nfcpoly: a script value whose interpreter is gone");
-        if (h->lang == this) return JS_DupValue(ctx, static_cast<JHandle*>(h)->v);
+        if (h->lang == this) return static_cast<JHandle*>(h)->get();
         Var d = h->lang->to_var(v);  // from another language: by copy where it can be
         if (d.kind() == Var::Script)
           throw ConversionError(std::string("nfcpoly: a ") + h->lang->name() + " value cannot be passed to js");
         return encode(d);
       }
     }
-    return JS_NULL;
-  }
-
-  JSValue check(JSValue v) {  // a failed allocation becomes a C++ exception
-    if (JS_IsException(v)) throw_error(false);
-    return v;
+    return js::Value::null();
   }
 
   // ---- errors ----
   // The host exception a HostError object carries, if exc is one (null otherwise).
-  std::exception_ptr host_of(JSValueConst exc) {
-    if (!JS_IsObject(exc)) return std::exception_ptr();
-    JSValue h = JS_GetProperty(ctx, exc, host_atom);
-    std::exception_ptr ep;
-    if (JS_IsObject(h)) {
-      if (void* p = JS_GetOpaque(h, host_class)) ep = *static_cast<std::exception_ptr*>(p);
-    } else if (JS_IsException(h)) {
-      clear_exception();
+  std::exception_ptr host_of(js::Value exc) {
+    js::Value f;
+    if (!exc.is_object()) return std::exception_ptr();
+    if (!S.get(helpers.get(), "hostOf", &f)) {
+      drop_error();
+      return std::exception_ptr();
     }
-    JS_FreeValue(ctx, h);
-    return ep;
+    js::Result r = S.call(f, js::Value(), {exc});
+    if (!r.ok() || S.host_class(r.value) != &exc_class) return std::exception_ptr();
+    return *static_cast<std::exception_ptr*>(S.host_data(r.value));
   }
 
-  std::string string_prop(JSValueConst obj, const char* prop, bool* found) {
-    Val p(ctx, JS_GetPropertyStr(ctx, obj, prop));
-    if (JS_IsException(p.get())) {
-      clear_exception();
-      *found = false;
-      return std::string();
+  std::string string_prop(js::Value obj, const char* prop, bool* found) {
+    js::Value p;
+    if (!S.get(obj, prop, &p)) {
+      drop_error();
+      p = js::Value();
     }
-    *found = JS_IsString(p.get());
-    if (!*found) return std::string();
-    const char* s = JS_ToCString(ctx, p.get());
-    if (!s) {
-      clear_exception();
-      *found = false;
-      return std::string();
-    }
-    std::string out(s);
-    JS_FreeCString(ctx, s);
-    return out;
+    *found = p.is_string();
+    return S.str_utf8(p);
   }
 
-  // The pending JavaScript exception becomes the host's exception: the original C++ exception when the script carried one
-  // out unrescued, else ScriptError (SyntaxError when `syntax`: the source did not parse). Never returns.
-  [[noreturn]] void throw_error(bool syntax) {
-    Val exc(ctx, JS_GetException(ctx));
+  // The error of a call becomes the host's exception: the original C++ exception when the script carried one out unrescued,
+  // else ScriptError (SyntaxError when the source did not parse). Never returns.
+  [[noreturn]] void throw_error(const js::Result& e) {
+    js::Ref exc(S, e.value);
     if (std::exception_ptr ep = host_of(exc.get())) std::rethrow_exception(ep);
     std::string cls = "Error", msg;
     std::vector<std::string> bt;
-    if (JS_IsObject(exc.get())) {
+    if (exc.get().is_object()) {
       // An Error, or any object that looks like one: its name (an object without one is a plain "Error").
       bool found = false;
       std::string name = string_prop(exc.get(), "name", &found);
       if (found && !name.empty()) cls = name;
-      if (JS_IsError(exc.get()) && (!found || name == "Error")) {  // a subclass of Error that keeps the name: the constructor says more
-        Val ctor(ctx, JS_GetPropertyStr(ctx, exc.get(), "constructor"));
-        if (JS_IsObject(ctor.get())) {
-          std::string cn = string_prop(ctor.get(), "name", &found);
+      if (!S.plain_object(exc.get()) && (!found || name == "Error")) {  // a subclass of Error that keeps the name: the constructor says more
+        js::Value ctor;
+        if (!S.get(exc.get(), "constructor", &ctor)) {
+          drop_error();
+        } else if (ctor.is_object()) {
+          std::string cn = string_prop(ctor, "name", &found);
           if (found && !cn.empty()) cls = cn;
-        } else if (JS_IsException(ctor.get())) {
-          clear_exception();
         }
       }
       msg = string_prop(exc.get(), "message", &found);
       if (!found) msg = to_text(exc.get());
-      std::string stack = string_prop(exc.get(), "stack", &found);
       std::size_t pos = 0;
-      while (found && pos < stack.size()) {
-        std::size_t e = stack.find('\n', pos);
-        if (e == std::string::npos) e = stack.size();
-        std::string line = stack.substr(pos, e - pos);
+      while (pos < e.stack.size()) {
+        std::size_t end = e.stack.find('\n', pos);
+        if (end == std::string::npos) end = e.stack.size();
+        std::string line = e.stack.substr(pos, end - pos);
         std::size_t b = line.find_first_not_of(" \t");
         if (b != std::string::npos) bt.push_back(line.substr(b));
-        pos = e + 1;
+        pos = end + 1;
       }
     } else {
       msg = to_text(exc.get());  // a thrown string, number, null ...
     }
-    if (!syntax) {
-      JS_FreeValue(ctx, last_exc);
-      last_exc = exc.dup();  // so that a trampoline can raise this very value again
-    }
-    raise_script_error(this, cls, msg, std::move(bt), syntax);
+    if (!e.parse_error) last_exc.set(exc.get());  // so that a trampoline can raise this very value again
+    raise_script_error(this, cls, msg, std::move(bt), e.parse_error);
   }
 
-  std::string to_text(JSValueConst v) {  // String(v), or a placeholder when that throws (a hostile toString)
-    JSValue s;
-    if (JS_IsSymbol(v)) {  // the conversion refuses a Symbol; String(symbol) is its toString()
-      Val f(ctx, JS_GetPropertyStr(ctx, v, "toString"));
-      if (JS_IsException(f.get())) s = JS_EXCEPTION;
-      else s = JS_Call(ctx, f.get(), v, 0, nullptr);
-    } else {
-      s = JS_ToString(ctx, v);
-    }
-    if (JS_IsException(s)) {
-      clear_exception();
-      return "[uncaught value]";
-    }
-    const char* c = JS_ToCString(ctx, s);
-    std::string out = c ? c : "";
-    if (c) JS_FreeCString(ctx, c);
-    else clear_exception();
-    JS_FreeValue(ctx, s);
-    return out;
+  std::string to_text(js::Value v) {  // String(v), or a placeholder when that throws (a hostile toString)
+    js::Value s = help("text", {v});
+    return s.is_string() ? S.str_utf8(s) : "[uncaught value]";
   }
 
   // Runs the jobs that promises queued (microtasks), as an engine does when its stack empties. A job that throws is an
   // error of the host call that ran it (the first one, once every job has run).
   void run_jobs() {
-    std::exception_ptr first;
-    for (;;) {
-      JSContext* jc = nullptr;
-      int r = JS_ExecutePendingJob(rt, &jc);
-      if (r == 0) break;
-      if (r < 0) {
-        try {
-          throw_error(false);
-        } catch (...) {
-          if (!first) first = std::current_exception();
-        }
-      }
+    S.run_jobs();
+    if (std::exception_ptr first = std::move(job_failure)) {
+      job_failure = nullptr;
+      std::rethrow_exception(first);
     }
-    if (first) std::rethrow_exception(first);
+  }
+
+  Var finish(const js::Result& r) {  // the value of an outermost call, once its jobs have run
+    if (!r.ok()) throw_error(r);
+    js::Ref v(S, r.value);
+    if (depth == 1) run_jobs();
+    return decode(v.get());
   }
 
   // ---- Lang ----
   Var eval(std::string_view code) override {
     Entry entry(this);
-    std::string src(code);  // QuickJS wants a terminating NUL
-    Val fn(ctx, JS_Eval(ctx, src.c_str(), src.size(), "snippet", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY));
-    if (JS_IsException(fn.get())) throw_error(true);
-    Val r(ctx, JS_EvalFunction(ctx, fn.release()));
-    if (JS_IsException(r.get())) throw_error(false);
-    if (depth == 1) run_jobs();
-    return decode(r.get());
+    return finish(S.exec(code, "snippet"));
   }
 
   Var to_var(const Var& v) override { return deep_var(v, 0); }
 
   Var deep_var(const Var& v, int depth_) {
     if (v.kind() != Var::Script || v.handle()->lang != this) return v;
-    JSValue jv = static_cast<JHandle*>(v.handle())->v;
-    if (plain_object(jv)) {
+    js::Value jv = static_cast<JHandle*>(v.handle())->get();  // rooted by V
+    js::Value e;
+    if (S.plain_object(jv)) {
       if (depth_ > 100) throw ConversionError("nfcpoly: map nested too deeply (or cyclic)");
-      JSPropertyEnum* tab = nullptr;
-      uint32_t len = 0;
-      if (JS_GetOwnPropertyNames(ctx, &tab, &len, jv, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) throw_error(false);
-      std::vector<std::string> keys;
+      std::vector<std::string> keys = S.keys(jv);
       std::vector<Var> vals;
-      try {
-        for (uint32_t k = 0; k < len; ++k) {
-          std::size_t n = 0;
-          const char* name = JS_AtomToCStringLen(ctx, &n, tab[k].atom);
-          if (!name) throw_error(false);
-          keys.emplace_back(name, n);
-          JS_FreeCString(ctx, name);
-          Val e(ctx, JS_GetProperty(ctx, jv, tab[k].atom));
-          if (JS_IsException(e.get())) throw_error(false);
-          vals.push_back(deep_var(decode(e.get()), depth_ + 1));
-        }
-      } catch (...) {
-        JS_FreePropertyEnum(ctx, tab, len);
-        throw;
+      for (const std::string& k : keys) {
+        if (!S.get(jv, k, &e)) throw_error(S.take_error());
+        vals.push_back(deep_var(decode(e), depth_ + 1));
       }
-      JS_FreePropertyEnum(ctx, tab, len);
       Var r = Var::map(std::move(keys), std::move(vals));
       r.set_src(this);
       return r;
     }
-    if (!JS_IsArray(jv)) return v;
+    if (S.kind(jv) != js::Kind::Array) return v;
     if (depth_ > 100) throw ConversionError("nfcpoly: array nested too deeply (or cyclic)");
-    int64_t n = 0;
-    if (JS_GetLength(ctx, jv, &n) < 0) throw_error(false);
+    std::size_t n = S.length(jv);
     if (n > (1 << 24)) throw ConversionError("nfcpoly: array too long to convert");
     std::vector<Var> out;
-    out.reserve(static_cast<std::size_t>(n));
-    for (int64_t k = 0; k < n; ++k) {
-      Val e(ctx, JS_GetPropertyInt64(ctx, jv, k));
-      if (JS_IsException(e.get())) throw_error(false);
-      out.push_back(deep_var(decode(e.get()), depth_ + 1));
+    out.reserve(n);
+    for (std::size_t k = 0; k < n; ++k) {
+      if (!S.get_index(jv, static_cast<std::uint32_t>(k), &e)) throw_error(S.take_error());
+      out.push_back(deep_var(decode(e), depth_ + 1));
     }
     Var r = Var::array(std::move(out));
     r.set_src(this);
@@ -536,45 +422,25 @@ struct JsLang : Lang {
 
   Var call(const Var& target, const std::string& method, const std::vector<Var>& args) override {
     Entry entry(this);
-    Val self(ctx, encode(target));
-    Val fn(ctx, JS_UNDEFINED);
-    if (method.empty()) {  // the value itself is the function
-      fn.v = self.dup();
-    } else {
-      fn.v = JS_GetPropertyStr(ctx, self.get(), method.c_str());
-      if (JS_IsException(fn.get())) throw_error(false);
+    js::Ref self(S, encode(target)), fn = self;
+    if (!method.empty()) {  // without one the value itself is the function
+      js::Value f;
+      if (!S.get(self.get(), method, &f)) throw_error(S.take_error());
+      fn.set(f);
     }
-    std::vector<JSValue> av;
-    struct Free {  // the arguments, on every path
-      JsLang* l;
-      std::vector<JSValue>& v;
-      ~Free() {
-        for (JSValue x : v) JS_FreeValue(l->ctx, x);
-      }
-    } freeing{this, av};
-    av.reserve(args.size());
-    for (const Var& a : args) av.push_back(encode(a));
-    JSValue this_v = JS_UNDEFINED;
-    if (!method.empty()) this_v = self.get();
-    Val r(ctx, JS_Call(ctx, fn.get(), this_v, static_cast<int>(av.size()), av.data()));
-    if (JS_IsException(r.get())) throw_error(false);
-    if (depth == 1) run_jobs();
-    return decode(r.get());
+    std::vector<js::Ref> held;
+    held.reserve(args.size());
+    for (const Var& a : args) held.emplace_back(S, encode(a));
+    std::vector<js::Value> av;
+    for (const js::Ref& r : held) av.push_back(r.get());
+    return finish(S.call(fn.get(), method.empty() ? js::Value() : self.get(), av));
   }
 
   std::string inspect(const Var& v) override {
-    Val o(ctx, encode(v));
-    if (v.kind() != Var::Obj && !JS_IsBigInt(o.get())) {
-      JSValue s = JS_JSONStringify(ctx, o.get(), JS_UNDEFINED, JS_UNDEFINED);  // quoted strings, [..] and {..}
-      if (JS_IsException(s)) {
-        clear_exception();
-      } else {
-        bool is_text = JS_IsString(s);
-        std::string out;
-        if (is_text) out = text_of(s);
-        JS_FreeValue(ctx, s);
-        if (is_text) return out;
-      }
+    js::Ref o(S, encode(v));
+    if (v.kind() != Var::Obj && o.get().t != js::T_BIGINT) {
+      js::Value s = help("json", {o.get()});  // quoted strings, [..] and {..}
+      if (s.is_string()) return S.str_utf8(s);
     }
     std::string t = to_text(o.get());
     if (t == "[uncaught value]") return type_name(v);
@@ -582,60 +448,48 @@ struct JsLang : Lang {
   }
 
   std::string type_name(const Var& v) override {
-    Val o(ctx, encode(v));
-    if (JS_IsUndefined(o.get())) return "undefined";
-    if (JS_IsNull(o.get())) return "null";
-    if (JS_IsBool(o.get())) return "boolean";
-    if (JS_IsNumber(o.get())) return "number";
-    if (JS_IsBigInt(o.get())) return "bigint";
-    if (JS_IsString(o.get())) return "string";
-    if (JS_IsSymbol(o.get())) return "symbol";
-    Val ctor(ctx, JS_GetPropertyStr(ctx, o.get(), "constructor"));
-    if (JS_IsException(ctor.get())) clear_exception();
-    else if (JS_IsObject(ctor.get())) {
+    js::Ref o(S, encode(v));
+    switch (o.get().t) {
+      case js::T_NULL: return "null";
+      case js::T_BOOL: return "boolean";
+      case js::T_NUM: return "number";
+      case js::T_BIGINT: return "bigint";
+      case js::T_STR: return "string";
+      case js::T_SYM: return "symbol";
+      case js::T_OBJ: break;
+      default: return "undefined";
+    }
+    js::Value ctor;
+    if (!S.get(o.get(), "constructor", &ctor)) {
+      drop_error();
+    } else if (ctor.is_object()) {
       bool found = false;
-      std::string n = string_prop(ctor.get(), "name", &found);
+      std::string n = string_prop(ctor, "name", &found);
       if (found && !n.empty()) return n;
     }
     return "Object";
   }
 
-  bool is_array(const Var& v) override {
+  // The JavaScript value of a Script value of this language; false for any other Var.
+  bool own(const Var& v, js::Value& out) {
     if (v.kind() != Var::Script || v.handle()->lang != this) return false;
-    return JS_IsArray(static_cast<JHandle*>(v.handle())->v);
+    out = static_cast<JHandle*>(v.handle())->get();
+    return true;
   }
-  // An ordinary object whose prototype is Object.prototype or null ({a: 1}, JSON.parse's objects, Object.create(null)):
-  // not an array, a function, a class instance with its own prototype, a Map, a Date, ...
-  bool plain_object(JSValueConst jv) {
-    if (!JS_IsObject(jv) || JS_GetClassID(jv) != 1 /* JS_CLASS_OBJECT */ || JS_IsFunction(ctx, jv)) return false;
-    Val proto(ctx, JS_GetPrototype(ctx, jv));
-    if (JS_IsException(proto.get())) {
-      JS_FreeValue(ctx, JS_GetException(ctx));
-      return false;
-    }
-    if (JS_IsNull(proto.get())) return true;
-    Val up(ctx, JS_GetPrototype(ctx, proto.get()));
-    if (JS_IsException(up.get())) {
-      JS_FreeValue(ctx, JS_GetException(ctx));
-      return false;
-    }
-    return JS_IsNull(up.get());  // the prototype is Object.prototype (or an object without one)
+  bool is_array(const Var& v) override {
+    js::Value x;
+    return own(v, x) && S.kind(x) == js::Kind::Array;
   }
   bool is_map(const Var& v) override {
-    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
-    return plain_object(static_cast<JHandle*>(v.handle())->v);
+    js::Value x;
+    return own(v, x) && S.plain_object(x);
   }
   bool bytes(const Var& v, std::string& out) override {  // a Uint8Array
-    if (v.kind() != Var::Script || v.handle()->lang != this) return false;
-    JSValueConst x = static_cast<JHandle*>(v.handle())->v;
-    if (JS_GetTypedArrayType(x) != JS_TYPED_ARRAY_UINT8) return false;
+    js::Value x;
+    if (!own(v, x) || !x.is_object() || !S.truthy(help("isBytes", {x}))) return false;
     std::size_t n = 0;
-    uint8_t* p = JS_GetUint8Array(ctx, &n, x);
-    if (!p) {
-      clear_exception();
-      if (n) return false;
-    }
-    out.assign(reinterpret_cast<const char*>(p), n);
+    const std::uint8_t* p = S.buffer_bytes(x, &n);
+    out.assign(reinterpret_cast<const char*>(p), p ? n : 0);
     return true;
   }
 
@@ -644,107 +498,64 @@ struct JsLang : Lang {
     bounds.push_back(std::unique_ptr<Bound>(new Bound{this, c, ci, name}));
     return bounds.back().get();
   }
-  JSValue make_fn(JSCClosure* f, const std::string& name, int length, Bound* b) {
-    return check(JS_NewCClosure(ctx, f, name.c_str(), nullptr, length, 0, b));
+  void define(js::Value obj, const std::string& name, js::Value v, bool enumerable) {
+    if (!S.define(obj, name, v, enumerable)) throw_error(S.take_error());
   }
-  void define_global(const std::string& name, JSValue v, int flags) {  // consumes v
-    Val g(ctx, JS_GetGlobalObject(ctx));
-    if (JS_DefinePropertyValueStr(ctx, g.get(), name.c_str(), v, flags) < 0) throw_error(false);
+  // SET null: writing is an error that names WHAT.
+  void accessor(js::Value obj, const std::string& name, Callable* get, Callable* set, const std::string& what, bool enumerable) {
+    js::Value getter = S.native(name, fn_tramp, new_bound(get), 0);
+    js::Value setter = set ? S.native(name, fn_tramp, new_bound(set), 1)
+                           : S.native(name, readonly_tramp, new_bound(nullptr, nullptr, what), 1);
+    help("accessor", {obj, S.str(name), getter, setter, js::Value::boolean(enumerable)});
   }
 
   void define_fn(const std::string& name, Callable* c) override {
-    define_global(name, make_fn(fn_tramp, name, c->arity(), new_bound(c)), JS_PROP_C_W_E);
+    define(S.global(), name, S.native(name, fn_tramp, new_bound(c), c->arity()), true);
   }
-  void define_value(const std::string& name, const Var& v) override { define_global(name, encode(v), JS_PROP_C_W_E); }
+  void define_value(const std::string& name, const Var& v) override { define(S.global(), name, encode(v), true); }
   void define_variable(const std::string& name, Callable* get, Callable* set) override {
-    Val g(ctx, JS_GetGlobalObject(ctx));
-    JSAtom a = JS_NewAtom(ctx, name.c_str());
-    JSValue getter = make_fn(fn_tramp, name, 0, new_bound(get));
-    JSValue setter;
-    if (set) setter = make_fn(fn_tramp, name, 1, new_bound(set));
-    else setter = make_fn(readonly_tramp, name, 1, new_bound(nullptr, nullptr, "variable " + name));
-    int rc = JS_DefinePropertyGetSet(ctx, g.get(), a, getter, setter, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
-    JS_FreeAtom(ctx, a);
-    if (rc < 0) throw_error(false);
+    accessor(S.global(), name, get, set, "variable " + name, true);
   }
   void class_define(ClassInfo* ci) override {
-    JsClass jc;
-    jc.proto = check(JS_NewObject(ctx));
-    jc.ctor = JS_UNDEFINED;
-    try {
-      jc.ctor = make_fn(ctor_tramp, ci->name, 0, new_bound(nullptr, ci));
-      JS_SetConstructorBit(ctx, jc.ctor, true);
-      if (JS_SetConstructor(ctx, jc.ctor, jc.proto) < 0) throw_error(false);
-      JSValue ts = make_fn(tostring_tramp, "toString", 0, new_bound(nullptr, ci));
-      if (JS_DefinePropertyValueStr(ctx, jc.proto, "toString", ts, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
-        throw_error(false);
-      define_global(ci->name, JS_DupValue(ctx, jc.ctor), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    } catch (...) {
-      JS_FreeValue(ctx, jc.ctor);
-      JS_FreeValue(ctx, jc.proto);
-      throw;
-    }
+    JsClass jc{js::Ref(S, S.native(ci->name, ctor_tramp, new_bound(nullptr, ci), 0)), js::Ref(S, S.object())};
+    help("cls", {jc.ctor.get(), jc.proto.get()});
+    define(jc.proto.get(), "toString", S.native("toString", tostring_tramp, new_bound(nullptr, ci), 0), false);
+    define(S.global(), ci->name, jc.ctor.get(), false);
     classes[ci] = jc;
   }
   void class_method(ClassInfo* ci, const std::string& name, Callable* c) override {
-    JSValue fn = make_fn(method_tramp, name, c->min_arity(), new_bound(c));
-    if (JS_DefinePropertyValueStr(ctx, classes.at(ci).proto, name.c_str(), fn, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
-      throw_error(false);
+    define(classes.at(ci).proto.get(), name, S.native(name, fn_tramp, new_bound(c), c->min_arity()), false);
   }
   void class_prop(ClassInfo* ci, const std::string& name, Callable* get, Callable* set) override {
-    JSAtom a = JS_NewAtom(ctx, name.c_str());
-    JSValue getter = make_fn(method_tramp, name, 0, new_bound(get));
-    JSValue setter;
-    if (set) setter = make_fn(method_tramp, name, 1, new_bound(set));
-    else setter = make_fn(readonly_tramp, name, 1, new_bound(nullptr, ci, "field " + name + " of " + ci->name));
-    int rc = JS_DefinePropertyGetSet(ctx, classes.at(ci).proto, a, getter, setter, JS_PROP_CONFIGURABLE);
-    JS_FreeAtom(ctx, a);
-    if (rc < 0) throw_error(false);
+    accessor(classes.at(ci).proto.get(), name, get, set, "field " + name + " of " + ci->name, false);
   }
   void class_ctor(ClassInfo*, Callable*) override {}  // the constructor function reads ClassInfo::ctor when it is called
 
   // ---- what the trampolines use ----
-  JSValue raise_pending(Pending& p) {
+  js::NRes raise_pending(const Pending& p) {
     switch (p.kind) {
-      case Pending::Existing: return JS_Throw(ctx, JS_DupValue(ctx, last_exc));
-      case Pending::TypeErr: return JS_ThrowTypeError(ctx, "%s", sanitized(p.msg).c_str());
-      case Pending::Plain: return JS_ThrowPlainError(ctx, "%s", sanitized(p.msg).c_str());
+      case Pending::Existing: return S.raise(last_exc.get());
+      case Pending::TypeErr: return S.error("TypeError", sanitized(p.msg));
       case Pending::Host: {
-        std::string m = sanitized(p.msg);
-        Val msg(ctx, JS_NewStringLen(ctx, m.data(), m.size()));
-        JSValue argv[1] = {msg.get()};
-        JSValue e = JS_CallConstructor(ctx, host_error, 1, argv);
-        if (JS_IsException(e)) return e;
-        JSValue holder = JS_NewObjectClass(ctx, host_class);
-        if (JS_IsException(holder)) {
-          JS_FreeValue(ctx, e);
-          return holder;
-        }
-        JS_SetOpaque(holder, new std::exception_ptr(p.host));
-        JS_DefinePropertyValue(ctx, e, host_atom, holder, 0);  // not enumerable, not writable
-        return JS_Throw(ctx, e);
+        js::Value ctor;
+        if (!S.get(helpers.get(), "HostError", &ctor)) return js::NRes::err();
+        js::Value holder = S.host_object(&exc_class, new std::exception_ptr(p.host));
+        js::Result e = S.construct(ctor, {S.str(sanitized(p.msg)), holder});
+        return S.raise(e.value);  // the HostError, or what kept it from being made
       }
+      case Pending::Plain:
       case Pending::None: break;
     }
-    return JS_EXCEPTION;
+    return S.error("Error", sanitized(p.msg));
   }
 };
 
-void JHandle::orphan() {
-  // Not freed here: this runs while the context walks its list of handles, and freeing can finalize script-owned C++
-  // objects whose destructors drop other handles. The JsLang frees the value when it closes.
-  if (ctx) static_cast<JsLang*>(lang)->graveyard.push_back(v);
-  v = JS_UNDEFINED;
-  ctx = nullptr;
-}
-
 // Runs BODY, the part of a trampoline that may throw C++ exceptions; every one becomes a JavaScript exception.
 template <class F>
-JSValue guarded(JsLang* lang, JSContext* ctx, F body) {
-  (void)ctx;
+js::NRes guarded(JsLang* lang, F body) {
   Pending pend;
   try {
-    return body();
+    return js::NRes::ret(body());
   } catch (const ScriptError& e) {
     if (e.owner() == lang && e.serial() == lang->exc_serial) {
       pend.kind = Pending::Existing;  // the script error this came from: raise that very value again
@@ -767,82 +578,59 @@ JSValue guarded(JsLang* lang, JSContext* ctx, F body) {
   return lang->raise_pending(pend);
 }
 
-// Calls c with the arguments of a JavaScript call; the result as a JavaScript value (a new reference).
-JSValue call_callable(JsLang* lang, Callable* c, JSValueConst this_val, int argc, JSValueConst* argv) {
-  if (!arity_fits(c, argc)) throw ConversionError(arity_message(c, argc));
-  std::vector<Var> args;
-  args.reserve(static_cast<std::size_t>(argc));
-  for (int k = 0; k < argc; ++k) args.push_back(lang->decode(argv[k]));
-  arity_pad(c, args);
-  Var selfv;
-  const Var* sp = nullptr;
-  if (c->wants_self()) {
-    selfv = lang->decode(this_val);
-    sp = &selfv;
-  }
-  Var r = c->invoke(sp, args.data());
-  return lang->encode(r);
-}
-
-JSValue fn_tramp(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int, void* opaque) {
-  Bound* b = static_cast<Bound*>(opaque);
-  return guarded(b->lang, ctx, [&]() { return call_callable(b->lang, b->c, this_val, argc, argv); });
-}
-
-JSValue method_tramp(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int, void* opaque) {
-  Bound* b = static_cast<Bound*>(opaque);
-  return guarded(b->lang, ctx, [&]() { return call_callable(b->lang, b->c, this_val, argc, argv); });
-}
-
-JSValue readonly_tramp(JSContext* ctx, JSValueConst, int, JSValueConst*, int, void* opaque) {
-  Bound* b = static_cast<Bound*>(opaque);
-  return JS_ThrowTypeError(ctx, "%s is read-only", b->name.c_str());
-}
-
-JSValue tostring_tramp(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int, void* opaque) {
-  Bound* b = static_cast<Bound*>(opaque);
-  (void)this_val;
-  std::string s = "<" + b->ci->name + " object>";
-  return JS_NewStringLen(ctx, s.data(), s.size());
-}
-
-JSValue ctor_tramp(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv, int, void* opaque) {
-  Bound* b = static_cast<Bound*>(opaque);
+// A bound function, method, getter or setter.
+js::NRes fn_tramp(js::State&, const js::CallArgs& a, void* data) {
+  Bound* b = static_cast<Bound*>(data);
   JsLang* lang = b->lang;
-  ClassInfo* ci = b->ci;
-  return guarded(lang, ctx, [&]() {
-    if (!JS_IsConstructor(ctx, new_target))
-      throw ConversionError("Class constructor " + ci->name + " cannot be invoked without 'new'");
-    if (!ci->ctor) throw ConversionError(ci->name + " has no constructor (ClassBuilder::ctor)");
-    if (argc != ci->ctor->arity())
-      throw ConversionError("wrong number of arguments (given " + std::to_string(argc) + ", expected " +
-                            std::to_string(ci->ctor->arity()) + ")");
+  return guarded(lang, [&]() {
+    if (!arity_fits(b->c, a.argc)) throw ConversionError(arity_message(b->c, a.argc));
     std::vector<Var> args;
-    args.reserve(static_cast<std::size_t>(argc));
-    for (int k = 0; k < argc; ++k) args.push_back(lang->decode(argv[k]));
-    Var r = ci->ctor->invoke(nullptr, args.data());  // a new object the script owns
-    if (r.kind() != Var::Obj) throw ConversionError("nfcpoly: the constructor of " + ci->name + " did not make an object");
-    Val proto(ctx, JS_GetPropertyStr(ctx, new_target, "prototype"));  // a subclass in JavaScript keeps its own
-    if (JS_IsException(proto.get())) lang->throw_error(false);
-    return lang->new_object_for(lang->classes.at(ci), proto.get(), r.ci(), r.ptr(), r.owned());
+    args.reserve(static_cast<std::size_t>(a.argc));
+    for (int k = 0; k < a.argc; ++k) args.push_back(lang->decode(a[k]));
+    arity_pad(b->c, args);
+    Var selfv;
+    const Var* sp = nullptr;
+    if (b->c->wants_self()) {
+      selfv = lang->decode(a.this_val);
+      sp = &selfv;
+    }
+    Var r = b->c->invoke(sp, args.data());
+    return lang->encode(r);
   });
 }
 
-void obj_finalizer(JSRuntime*, JSValueConst val) {
-  JSClassID cid = 0;
-  JsObj* o = static_cast<JsObj*>(JS_GetAnyOpaque(val, &cid));
-  if (!o) return;
-  if (o->own) owned_unref(o->own);
-  delete o;
+js::NRes readonly_tramp(js::State& S, const js::CallArgs&, void* data) {
+  return S.error("TypeError", static_cast<Bound*>(data)->name + " is read-only");
 }
 
-void host_finalizer(JSRuntime*, JSValueConst val) {
-  JSClassID cid = 0;
-  std::exception_ptr* p = static_cast<std::exception_ptr*>(JS_GetAnyOpaque(val, &cid));
-  delete p;
+js::NRes tostring_tramp(js::State& S, const js::CallArgs&, void* data) {
+  return js::NRes::ret(S.str("<" + static_cast<Bound*>(data)->ci->name + " object>"));
+}
+
+js::NRes ctor_tramp(js::State& S, const js::CallArgs& a, void* data) {
+  Bound* b = static_cast<Bound*>(data);
+  JsLang* lang = b->lang;
+  ClassInfo* ci = b->ci;
+  return guarded(lang, [&]() {
+    if (!a.is_construct()) throw ConversionError("Class constructor " + ci->name + " cannot be invoked without 'new'");
+    if (!ci->ctor) throw ConversionError(ci->name + " has no constructor (ClassBuilder::ctor)");
+    if (a.argc != ci->ctor->arity())
+      throw ConversionError("wrong number of arguments (given " + std::to_string(a.argc) + ", expected " +
+                            std::to_string(ci->ctor->arity()) + ")");
+    std::vector<Var> args;
+    args.reserve(static_cast<std::size_t>(a.argc));
+    for (int k = 0; k < a.argc; ++k) args.push_back(lang->decode(a[k]));
+    Var r = ci->ctor->invoke(nullptr, args.data());  // a new object the script owns
+    if (r.kind() != Var::Obj) throw ConversionError("nfcpoly: the constructor of " + ci->name + " did not make an object");
+    js::Value proto;
+    if (!S.get(a.new_target, "prototype", &proto)) lang->throw_error(S.take_error());  // a subclass in JavaScript keeps its own
+    if (!proto.is_object()) proto = lang->classes.at(ci).proto.get();
+    return lang->new_object_for(proto, r.ci(), r.ptr(), r.owned());
+  });
 }
 
 std::unique_ptr<Lang> make_js(Impl* impl) { return std::unique_ptr<Lang>(new JsLang(impl)); }
+// "quickjs" named this language when QuickJS ran it: programs that ask for it keep working.
 LangRegistrar registrar("js", "javascript", "quickjs", &make_js);
 
 // The JsLang the Value belongs to (it must be alive).
@@ -858,15 +646,12 @@ JsLang* lang_of_value(const Value& v) {
 }  // namespace
 }  // namespace detail
 
-JSContext* js_context(Context& ctx) { return static_cast<detail::JsLang*>(detail::get_lang(ctx.impl(), "js"))->ctx; }
+nfcast::js::State& js_state(Context& ctx) { return *static_cast<detail::JsLang*>(detail::get_lang(ctx.impl(), "js"))->state; }
 
-JSValue js_value(const Value& v) {
-  return detail::lang_of_value(v)->encode(v.var());
-}
+nfcast::js::Value js_value(const Value& v) { return detail::lang_of_value(v)->encode(v.var()); }
 
-Value js_wrap(Context& ctx, JSValueConst v) {
-  detail::JsLang* l = static_cast<detail::JsLang*>(detail::get_lang(ctx.impl(), "js"));
-  return Value(l->decode(v));
+Value js_wrap(Context& ctx, nfcast::js::Value v) {
+  return Value(static_cast<detail::JsLang*>(detail::get_lang(ctx.impl(), "js"))->decode(v));
 }
 
 }  // namespace nfcpoly

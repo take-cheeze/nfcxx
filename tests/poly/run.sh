@@ -2,7 +2,7 @@
 # nfcpoly: build the host test (tests/poly/host.cpp with lib/poly/nfcpoly.cpp and the language backends) with nfcxx and run
 # it, per back end. Ruby is nfcast-rb (lib/poly/nfcpoly_rb.cpp: the engine is a shared library built once by
 # scripts/setup-poly-rb.sh, for both back ends). The other languages' interpreters are built per back end, unpatched, by
-# scripts/setup-poly-lua.sh (Lua with ldo.c as C++) and scripts/setup-poly-js.sh (QuickJS, plain C); Python is the
+# scripts/setup-poly-lua.sh (Lua with ldo.c as C++); JavaScript is nfcast-js (lib/ast/js), built from source with the host; Python is the
 # system CPython (python3-config), and is skipped with a SKIP line when its development files are missing. Go is yaegi in a cgo
 # shared library built by scripts/setup-poly-go.sh (one library for both back ends), skipped with a SKIP line when Go or the
 # module proxy is missing. ASTro's luastro is built by scripts/setup-poly-astro.sh (ASTroGen is Ruby, the source comes from GitHub:
@@ -32,6 +32,7 @@ programs_all=${POLY_PROGRAMS:-"host ops capi sys json ffi protobuf flatbuffers c
 rbincs=(-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb)
 rblibs=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
 astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
+naraku=3rd/naraku/src/encoding/charset/generated/char_prop_range_unicode.h
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cmakesrcs=(lib/ast/cmake/nfcast_cmake_parse.cpp lib/ast/cmake/nfcast_cmake_vm.cpp lib/ast/cmake/nfcast_cmake_cmds.cpp lib/ast/cmake/nfcast_cmake_proc.cpp lib/ast/cmake/nfcast_cmake_graph.cpp lib/ast/cmake/nfcast_cmake_gen.cpp)
 # The ffi test reads C declarations through the libclang-edg front end (lib/ffi/nfcffi.cpp runs scripts/libclang-cursors.rb):
@@ -56,8 +57,9 @@ for be in $backends; do
         if ! out=$(NFCXX_BACKEND=$be scripts/setup-poly-lua.sh 2>&1); then echo "FAIL $be poly lua (Lua build)"; tail -20 <<<"$out"; bad=1; continue; fi
         defs+=(-DTEST_LUA); incs+=(-I build/poly-lua/$be/include); srcs+=(lib/poly/nfcpoly_lua.cpp); libs+=(build/poly-lua/$be/lib/liblua.a); built+=(lua) ;;
       js)
-        if ! out=$(NFCXX_BACKEND=$be scripts/setup-poly-js.sh 2>&1); then echo "FAIL $be poly js (QuickJS build)"; tail -20 <<<"$out"; bad=1; continue; fi
-        defs+=(-DTEST_JS); [ $be != pathb ] || defs+=(-DNFCPOLY_JS_STACK_SIZE=$((6 * 1024 * 1024))); incs+=(-I build/poly-js/$be/include); srcs+=(lib/poly/nfcpoly_js.cpp); libs+=(build/poly-js/$be/lib/libquickjs.a); built+=(js) ;;
+        # \p{...} in regular expressions takes naraku's tables, when the submodule is checked out
+        [ ! -f "$naraku" ] || { defs+=(-DNFCAST_JS_NARAKU); incs+=(-I 3rd/naraku); }
+        defs+=(-DTEST_JS); incs+=(-I lib/ast/js); srcs+=(lib/poly/nfcpoly_js.cpp lib/ast/js/*.cpp); built+=(js) ;;
       python)
         if command -v python3-config >/dev/null && pyinc=$(python3-config --includes 2>/dev/null) && pylib=$(python3-config --ldflags --embed 2>/dev/null) &&
            [ -f "$(python3-config --includes | sed 's/^-I\([^ ]*\).*/\1/')/Python.h" ]; then
@@ -124,8 +126,8 @@ for be in $backends; do
       obj="$objdir/$(printf '%s' "$f" | tr '/' '_').o"
       while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
       drv=./nfcxx std=(); case $f in *.c) drv=./nfcc ;; esac
-      # nfcast's IR interpreter (php): EDG's default C++ mode crashes on it, C++17 builds it
-      case $f in lib/ast/rb/*) std=(-std=c++17) ;; esac
+      # nfcast's IR interpreter (php): EDG's default C++ mode crashes on it, C++17 builds it; nfcast-js is C++17
+      case $f in lib/ast/rb/*|lib/ast/js/*) std=(-std=c++17) ;; esac
       # A failure leaves a marker: `wait PID` cannot be trusted for the status, because `jobs` above may already have reaped the job.
       # The marker is there until the compile has succeeded, so a job that is killed counts as failed.
       touch "$obj.failed"
