@@ -193,4 +193,9 @@ if ld -r x1.o x2.o -o x12.o && out=$("$nfcxx" -flto x12.o -o xr 2>&1) && [ "$(./
    ld -r sx1.o sx2.o -o sx12.o && ! out=$("$nfcxx" -flto sx12.o -o xs 2>&1) && grep -q '__nfcxx_slim_object_link_with_flto' <<<"$out"; then
   ok "C++: an object joined by ld -r: its exceptions work; one of slim objects does not link"
 else bad "C++: an ld -r object" "$out"; fi
+# ... and no weak definition is in __bss, where an older linker (Xcode 16) does not merge two of them
+echo 'inline int next_id() { static int id; return ++id; } inline int zero; int strong; int main() { return next_id() + zero + strong - 1; }' > z.cpp
+if out=$("$nfcxx" -std=c++17 -O2 -c z.cpp -o z.o 2>&1) && ! nm -m z.o | grep -q '__bss) weak' && nm -m z.o | grep -q '__data) weak external _zero' &&
+   nm -m z.o | grep -q '__bss) external _strong' && "$nfcxx" z.o -o z && ./z; then ok "C++: a weak object of zeros is in __data"
+else bad "C++: a weak object of zeros" "$out $(nm -m z.o)"; fi
 exit $fail
