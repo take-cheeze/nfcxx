@@ -713,21 +713,6 @@ void name_value(StateImpl& I, Value v, const Key& k) {
 }
 
 // The slow paths of the operators: operands at sp[-2] and sp[-1], the result replaces them.
-// D appended to OUT when it is an integer whose digits are its text.
-bool append_int(std::u16string& out, double d) {
-  if (!(d > -1e15 && d < 1e15) || d != std::floor(d)) return false;
-  std::uint64_t u = static_cast<std::uint64_t>(std::fabs(d));
-  char16_t digits[24];
-  int at = 24;
-  do {
-    digits[--at] = static_cast<char16_t>(u'0' + u % 10);
-    u /= 10;
-  } while (u);
-  if (d < 0) digits[--at] = u'-';
-  out.append(digits + at, static_cast<std::size_t>(24 - at));
-  return true;
-}
-
 bool add_slow(StateImpl& I) {
   Value a = I.sp[-2], b = I.sp[-1];
   // short text and a number: built in place
