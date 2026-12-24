@@ -20,7 +20,7 @@ module CiScope
   PATHB = %r{\A(?:be/|3rd/(?:edg|qbe)\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
     tests/realworld/|\.github/actions/|
     tests/(?:pathb/|pathb-|vectorize/|wasm/|sycl/|mruby/|cases/|cpp-features/|ehshim/|safeptr/|nfcc/)|nfcc\z|
-    tools/pathb-spirv-emit/|tools/qbe-as/|tests/qbe-as/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
+    tools/pathb-spirv-emit/|tools/qbe-as/|tools/x64cg/|tests/qbe-as/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
   FULL_JOBS = %w[test arm-test macos-suites borrowck-gate].freeze
   PATHB_JOBS = %w[pathb-test].freeze
   # The bc2cpp jobs of ci.yml: required whenever bc2cpp_changed is true (or on a manual run).

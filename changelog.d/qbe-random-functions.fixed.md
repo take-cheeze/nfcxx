@@ -1,0 +1,1 @@
+- x86-64, wrong code from QBE: a zero test of the result of a shift whose count was 0, a sign extension of an `and` dropped after a phi, a branch on a shifted value with a second, dead use, and two spilled values that change places in a loop.
