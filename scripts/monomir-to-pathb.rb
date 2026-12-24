@@ -1797,7 +1797,7 @@ def sig_call_effects(name, args, dest, types, locals, params)
   end
   before = []
   args.each_index do |i|
-    next unless tys[i] && (inner = f[:args][i][/\A&'\S+ (?:mut|move) (.*)\z/m, 1] || f[:args][i][/\A&'\S+ (.*(?:::cell::(?:Ref)?Cell<).*)\z/m, 1])
+    next unless tys[i] && (inner = f[:args][i][/\A&'\S+ (?:mut|move) (.*)\z/m, 1] || (f[:args][i][/\A&'\S+ (.*)\z/m, 1] if tys[i].start_with?("&") && MonomirStd.shares_writes?(tys[i].sub(/\A&(?:mut |move )?\s*/, ""), types)))
     kept = sig_lifetimes(inner)
     next if kept.empty?
     from = held.each_index.flat_map { |j| j == i ? [] : src.call(j, held[j].select { |_w, _off, lts| kept.any? { |l| into.call(lts, [l]) } }) }
@@ -6244,10 +6244,15 @@ lower_one = lambda do |fn|
       if call_moves
         sig_before, sig_kept = call_name && program_item?(call_name) ? sig_call_effects(call_name, call_moves, call_dest, types, locals, params) : [[], []]
         cell_after = []
+        cell = []
         if $borrow && call_name && !program_item?(call_name) && (cell = MonomirStd.cell_effects(call_name, call_moves, call_dest, types)) != []
           sig_before, cell_after = cell if cell
-          # (without its may-holds the call has no summary)
-          (from_call...stmts.size).each { |i| stmts[i] = stmts[i].sub("&\"#{call_name}\"", "&\"#{call_name}.cell\"") } unless cell
+        end
+        # Without its may-holds the call has no summary. Nor has one that stores where a caller would not learn of it.
+        if $borrow && call_name && (cell.nil? && !program_item?(call_name) ||
+            ((program_item?(call_name) ? MonomirStd.takes_cell?(call_name, types) : !cell.empty? && !cell[0].empty?) && MonomirStd.hidden_cell?(name, params, $sig_facts[name], types)))
+          (from_call...stmts.size).each { |i| stmts[i] = stmts[i].sub("&\"#{call_name}\"", "&\"#{call_name}.cell\"") }
+          sig_before = []
         end
         regi = reborrow_result(stmts, term_start || from_call, call_dest, call_name, call_moves, types, locals, params, regi, sig_kept)
         at = ((term_start || stmts.size)...stmts.size).find { |i| stmts[i].start_with?("(goto ") } || stmts.size

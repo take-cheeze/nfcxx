@@ -1064,6 +1064,40 @@ module MonomirStd
     seen.keys
   end
 
+  # Whether a parameter of type TY leads to a `Cell<&T>` through a reference that is itself behind the parameter: in a struct, in what
+  # a closure captured, in another reference. A store there is in no summary: a caller only learns of one through its own
+  # argument, by the signature (`fn put<'a>(c: &Cell<&'a T>, x: &'a T)`), so a function that makes one is refused.
+  def self.nested_cell?(ty, types)
+    reached = lambda do |x, seen|
+      next false if seen[x]
+      seen[x] = true
+      parts_of(x, types).any? do |part|
+        inner = [part] + (types[part] ? (types[part][:params] || []) + types[part][:fields].map { |f| f[:type] } : [])
+        inner.any? do |f|
+          f = f.strip
+          next false unless f.start_with?('&')
+          to = f.sub(/\A&(?:mut |move )?\s*/, '')
+          shares_writes?(to, types) || reached.call(to, seen)
+        end
+      end
+    end
+    to = ty.strip.sub(/\A&(?:mut |move )?\s*/, '')
+    return shares_writes?(to[/\A(?:&(?:mut |move )?\s*)+(.*)/m, 1], types) || reached.call(to[/\A(?:&(?:mut |move )?\s*)+(.*)/m, 1], {}) if to.start_with?('&')
+    reached.call(to, {})
+  end
+
+  # Whether a store into a cell that the function NAME got through a parameter may be unknown to its caller: see nested_cell?. So is
+  # any if the function has no signature fact SIG (a generic one, a closure).
+  def self.hidden_cell?(name, params, sig, types)
+    params.any? { |t| nested_cell?(t, types) } || (sig.nil? && takes_cell?(name, types))
+  end
+
+  # Whether the function NAME, of the program, takes a reference to a cell of references, in which it may store one.
+  def self.takes_cell?(name, types)
+    params, = @sigs[name]
+    (params || []).any? { |t| t.strip.start_with?('&') && shares_writes?(t.strip.sub(/\A&(?:mut |move )?\s*/, ''), types) }
+  end
+
   def self.flow_summary(name, path, types)
     glue = path.end_with?('::#drop_glue')
     _, flow = FLOWS.find { |re, _| re.match?(path) }

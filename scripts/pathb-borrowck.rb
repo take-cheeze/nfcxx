@@ -402,7 +402,10 @@ class BorrowLayouts
 
   # Whether a value of the struct type TY has a field of type T at byte OFF, at any depth.
   def typed_at?(ty, off, t)
-    field_type(ty, [])[:objects].any? do |o, k|
+    objects = field_type(ty, [])[:objects]
+    t = key(t) if t.is_a?(Array) && t[0] == 'struct'
+    return true if objects.any? { |o, k| o == off && k == t }
+    objects.any? do |o, k|
       @raw[k] && @raw[k].drop(4).any? { |field| o + number(field[2]) == off && field[3] == t }
     end
   end
@@ -8363,8 +8366,10 @@ class SummaryInference
       member_offsets(ty).each { |off| out << [k, o, j, ['loaded', j.to_s, off.to_s]] } if d || kind == 'byval'
       next unless d && desc && desc[:size] > 0 && d[:size] >= desc[:size]
       at = 0.step(d[:size] - desc[:size], desc[:align]).to_a
-      # (Of a type as small as a str's byte, the fields only: a String's bytes.)
-      at = at.select { |off| @layouts.typed_at?(ty, off, pointee) } if @no_external && at.length > RESULT_CANDIDATES / 2 && bh(ty) == 'struct'
+      # (Of a type as small as a str's byte, or one whose places would overlap, the fields only: a String's bytes, a Vec's Strings.)
+      if @no_external && bh(ty) == 'struct' && (at.length > RESULT_CANDIDATES / 2 || (at.length > 1 && desc[:size] > desc[:align]))
+        at = at.select { |off| @layouts.typed_at?(ty, off, pointee) }
+      end
       at.each do |off|
         out << [k, o, j, ['from-arg', j.to_s, off.to_s, kind == 'readonly' ? 'shared' : 'exclusive']]
       end
@@ -8747,8 +8752,10 @@ class SummaryInference
   # body writes its object, so a caller lends no more than the body needs. The narrowed summary is checked again.
   def held_narrow(f, name, slots, form, checker)
     found, run = held_reached(f, name, slots, form, checker)
-    return [found, run] unless found && f.any? { |x| bh(x) == 'infer-intact' } && names_symbol?(f.drop(4), name)
-    # A Rust function that calls itself: the call wrote what the candidate said it does. Tried again with reads.
+    return [found, run] unless found && f.any? { |x| bh(x) == 'infer-intact' } && (!@layouts.interior.empty? || names_symbol?(f.drop(4), name))
+    # A Rust function that calls itself: the call wrote what the candidate said it does. Tried again with reads. So is one that
+    # writes a member's object, which may be the inside of a cell (`h.c.borrow_mut()`): for the caller that is a read, as it
+    # is for a cell that is an argument itself (interior_write?).
     reads = found[2].map { |g| g.is_a?(Array) && g[0] == 'held' && g[-1] == 'write' ? g[0..-2] + ['read'] : g }
     return [found, run] if reads == found[2]
     candidate = found.dup

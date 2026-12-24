@@ -275,7 +275,7 @@ iterator holds), and calls the closure on it. An unknown bool (`nfcxx::any`) dec
 function that gives one item, which asks the one inside it.
 
 - **Covered**: `map`, `filter`, `filter_map`, `enumerate`, `zip`, `chain`, `rev`, `take`, `skip`, `take_while`, `skip_while`, `map_while`,
-  `inspect`, `step_by`, `cloned` and `copied`, over the iterators of slices, Vecs, ranges and strs; `next`, `find`, `find_map`, `nth`, `last`,
+  `inspect`, `step_by`, `cloned` and `copied`, over the iterators of slices, Vecs, ranges, strs, maps, sets, `VecDeque` and `LinkedList`; `next`, `find`, `find_map`, `nth`, `last`,
   `min`, `max` and their `_by` and `_by_key` forms, `for_each`, `any`, `all`, `position`, `count`, `sum`, `product`, `fold`; `collect` and `extend` into a Vec, and
   `collect` into what holds no reference (a String); `sort_by`, `sort_by_key`, `binary_search_by`, `retain`. `Option`'s and `Result`'s closure
   methods (`map`, `and_then`, `unwrap_or_else`) are safe code, so their own bodies are checked.
@@ -283,7 +283,7 @@ function that gives one item, which asks the one inside it.
   is used. What the closure stores through a captured `&mut` (`v.iter().for_each(|x| out.push(x))`) is in its summary, as a pointer that the item held.
 - **`str::split`** and its variants, `lines`, `split_whitespace`, `split_once` and `split_at` give pieces that borrow the str. The iterator also keeps a
   `&str` pattern.
-- **Refused**: `flat_map`, `flatten`, `peekable`, `by_ref`, `windows`, `chunks`, `partition`, `collect` into an Option, a Result, a map with references or a type of the
+- **Refused**: a `VecDeque`'s `iter_mut` given a closure, a map's or a set's `retain`, `flat_map`, `flatten`, `peekable`, `by_ref`, `windows`, `chunks`, `partition`, `collect` into an Option, a Result, a map with references or a type of the
   program, `cloned` of a program type that holds references, a closure that stores into a `Cell` or a `RefCell` of references, one that writes an element of a
   captured array or Vec, and one whose summary inference finds no form for.
 
@@ -336,11 +336,16 @@ cells' bytes in the form. The summaries:
   Cell hands out no other reference into itself, so nothing can point at the value it overwrites. For a `Cell` of a
   reference, `set`, `replace` and `take` change what is known: the call is followed by a `may-hold` that adds the new reference to those
   the cell may hold, whoever reaches it, and none is ever taken away (`MonomirStd.cell_effects`).
+  A caller learns of a store by a function it calls from the function's signature. Where that cannot say it, the store is refused
+  (`hidden_cell?`): the cell is reached through a reference inside a struct or a closure's captures, or the function is generic, a closure or a
+  trait's method called through a generic one, which have no signature facts.
 - **`RefCell<T>`**: `new`, and `replace` (a `write`). `borrow` and `borrow_mut` initialize the
   guard's scalar storage and keep a reference to the borrow flag. The dynamic check reads and writes
   the flag through the shared reference. Drop glue also uses that reference, keeping the RefCell
   borrowed through the guard's drop. A guard that outlives its RefCell is an error (E0597), and
   moving the RefCell while a guard is live is E0505. RefCell checks simultaneous guards at runtime.
+  A function or closure that writes a cell through a member of its argument (`h.c.borrow_mut()`) gets a summary that says it reads the
+  member's object, if its body verifies with that (`held_narrow`): for the caller such a write is a read, as above.
 - **`Ref::deref`**, **`RefMut::deref`** and **`RefMut::deref_mut`** return references tied to
   the guard. The checker models the value as the first part of the guard: a scalar's word, or a stand-in for a value of another
   type without references (`GUARD`). The exclusive alias
@@ -361,8 +366,8 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. Of the 402 cases, 395 agree with rustc. Two are refused (references shared
-through an `Rc` of a cell), and `err_refcell_tail_temporary` is accepted: mrustc drops the temporaries of a block's last
+checks this pipeline's verdict, and compares rustc's when one is installed. Of the 417 cases, 407 agree with rustc. Five are refused for what a cell may hold (references shared
+through an `Rc` of a cell, stores into a `Cell` that no signature tells of), and `err_refcell_tail_temporary` is accepted: mrustc drops the temporaries of a block's last
 expression before its locals, as rustc does from the 2024 edition on, where the program is valid. Four use recursive
 types and are refused ("Recursive types").
 

@@ -161,7 +161,7 @@ module MonomirIter
       return fold(params, ret) if what == 'fold'
       return collect(params, ret)
     end
-    return into_iter(params, ret) if path.match?(/\A<core::(?:iter::adapters|str::iter|slice::iter)::.* as core::iter::traits::collect::IntoIterator>::into_iter\z/m)
+    return into_iter(params, ret) if path.match?(/\A<(?:core::(?:iter::adapters|str::iter|slice::iter)|(?:std|alloc)::collections::(?!.*(?:Hash|BTree)(?:Map|Set)<))::.* as core::iter::traits::collect::IntoIterator>::into_iter\z/m)
     return collect(params, ret) if path.match?(/ as core::iter::traits::collect::FromIterator<.*>>::from_iter<.*>\z/m)
     return extend(params) if path.match?(/\A<alloc::vec::Vec<.*> as core::iter::traits::collect::Extend<.*>>::extend<.*>\z/m)
     return elements(params, ret) if (m = path.match(/\A<\[.*\]>::(\w+)<.*>\z/m)) && SORTS.include?(m[1])
@@ -419,9 +419,24 @@ module MonomirIter
            elsif iter.match?(/\AZRG3cE9core0_0_03ops5range\d+(?:Range|RangeInclusive|RangeFrom)1g/) && scalar?(param)
              param
            else
-             refuse
+             collection_item(iter, t) || refuse
            end
     [MonomirStd.synthetic('nfcxx::item', ["&mut #{iter}"], type), type]
+  end
+
+  # What an iterator of a map, a set, a VecDeque or a LinkedList yields, or nil. (Not a VecDeque's IterMut: its two halves are
+  # two exclusive references into one place to the checker.)
+  def collection_item(iter, t)
+    k, v = (t[:params] || []).map(&:strip)
+    return nil unless k
+    _, parts = MonomirStd::VIEWS.find { |re, _| re.match?(iter) }
+    if parts
+      return nil if parts.include?(:key) || (parts - [:k]).any? && v.nil?
+      types = parts.map { |p| {k: "&#{k}", v: "&#{v}", mv: "&mut #{v}"}[p] }
+      return types.length == 1 ? types[0] : tuple(types)
+    end
+    return "&#{k}" if iter.match?(/\AZRG\dcF10alloc0_0_011collections\w*?(?:9vec_deque4iter|11binary_heap)4Iter1g/)
+    nil
   end
 
   # `map(self, f)` and the like: the adaptor's fields are the arguments, and counters.
