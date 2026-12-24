@@ -14763,20 +14763,28 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
 #endif
-  /* ! and the size of a String or an Array, in a small frame, ahead of the tests of the receivers with send0s of their own
-   * (none of which answers these differently); the rest in send0_full */
+  /* !, nil? and the common questions to a String or an Array, in a small frame, ahead of the tests of the receivers with
+   * send0s of their own (none of which answers these differently); the rest in send0_full */
   if (m == MRBBC_M_NOT) {
     *dst = bool_value(tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_FALSE);
     return;
   }
-  if (m == MRBBC_M_SIZE || m == MRBBC_M_LENGTH) {
-    if (is_str(recv)) {
-      mv_fstore(dst, int_value(str_of(recv)->len));
-      return;
+  if (is_str(recv)) {
+    switch (m) {
+      case MRBBC_M_SIZE: case MRBBC_M_LENGTH: case MRBBC_M_BYTESIZE: mv_fstore(dst, int_value(str_of(recv)->len)); return;
+      case MRBBC_M_EMPTY_P: rc_fput(dst, bool_value(str_of(recv)->len == 0)); return;
+      case MRBBC_M_TO_S:
+        if (str_of(recv)->sub) break; /* (a copy) */
+        rc_fput(dst, *recv);
+        return;
+      default: break;
     }
-    if (is_ary(recv)) {
-      mv_fstore(dst, int_value(ary_of(recv)->len));
-      return;
+  } else if (is_ary(recv)) {
+    switch (m) {
+      case MRBBC_M_SIZE: case MRBBC_M_LENGTH: mv_fstore(dst, int_value(ary_of(recv)->len)); return;
+      case MRBBC_M_EMPTY_P: rc_fput(dst, bool_value(ary_of(recv)->len == 0)); return;
+      case MRBBC_M_LAST: rc_fput(dst, ary_of(recv)->len ? ary_of(recv)->items[ary_of(recv)->len - 1] : nil_value()); return;
+      default: break;
     }
   }
   send0_full(dst, recv, m);
