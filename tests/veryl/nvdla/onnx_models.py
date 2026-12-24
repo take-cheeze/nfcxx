@@ -1,0 +1,132 @@
+# Networks for scripts/onnx-nvdla.rb, quantized by onnxruntime, with what it answers.
+#   onnx_models.py OUTDIR
+# writes OUTDIR/NAME/{model.onnx,inputs.bin,reference.bin} and OUTDIR/refused/*.onnx, which have to be refused.
+#   onnx_models.py digits MODEL.onnx DATADIR OUTDIR
+# writes the last two for a given model on the test set of MNIST, whose four gzipped files are in DATADIR, and labels.bin. The model takes float32
+# pixels from 0 to 255.
+import gzip
+import os
+import sys
+
+import numpy as np
+import onnx
+import onnxruntime
+from onnx import TensorProto, helper, numpy_helper
+
+
+def answers(path, x, out):
+    """The model's first quantized tensor, and its last one, in front of a Softmax."""
+    model = onnx.load(path)
+    nodes, constants = list(model.graph.node), {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
+    first = next(n for n in nodes if n.op_type == "QuantizeLinear")
+    end = next((i for i, n in enumerate(nodes) if "Softmax" in n.op_type), len(nodes))
+    last = nodes[end] if end < len(nodes) and nodes[end].op_type == "QLinearSoftmax" else next(
+        n for n in reversed(nodes[:end]) if n.op_type == "DequantizeLinear" and n.input[0] not in constants)
+    names = [first.output[0], last.input[0]]
+    for name in names:
+        if name not in [o.name for o in model.graph.output]:
+            model.graph.output.append(helper.ValueInfoProto(name=name))
+    options = onnxruntime.SessionOptions()
+    options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+    options.log_severity_level = 3
+    session = onnxruntime.InferenceSession(model.SerializeToString(), options, providers=["CPUExecutionProvider"])
+    name = session.get_inputs()[0].name
+    both = [session.run(names, {name: part[None]}) for part in x]
+    for file, values in (("inputs", np.stack([a[0].transpose(1, 2, 0) for a, _ in both])), ("reference", np.stack([b[0] for _, b in both]))):
+        if values.dtype == np.uint8:
+            values = (values.astype(np.int16) - 128).astype(np.int8)
+        with open(f"{out}/{file}.bin", "wb") as f:
+            f.write(np.ascontiguousarray(values).tobytes())
+
+
+if sys.argv[1] == "digits":
+    model, data, out = sys.argv[2:]
+    with gzip.open(f"{data}/t10k-images-idx3-ubyte.gz") as f:
+        x = np.frombuffer(f.read(), np.uint8, offset=16).reshape(-1, 1, 28, 28).astype(np.float32)
+    with gzip.open(f"{data}/t10k-labels-idx1-ubyte.gz") as f, open(f"{out}/labels.bin", "wb") as to:
+        to.write(f.read()[8:])
+    answers(model, x, out)
+    sys.exit()
+
+from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
+
+out = sys.argv[1]
+rng = np.random.default_rng(1)
+
+
+def network(shape, layers):
+    """layers: (operator, attributes, shapes of the constants)"""
+    nodes, inits, value = [], [], "x"
+    for i, (op, attributes, constants) in enumerate(layers):
+        names = [value]
+        for j, c in enumerate(constants):
+            if isinstance(c, tuple):
+                n = np.prod(c[1:]) if op != "MatMul" else c[0]
+                c = (rng.standard_normal(c) * np.sqrt(2 / n)).astype(np.float32) if j == 0 and op != "Add" else rng.uniform(-0.2, 0.2, c).astype(np.float32)
+            names.append(f"c{i}_{j}")
+            inits.append(numpy_helper.from_array(np.asarray(c), names[-1]))
+        nodes.append(helper.make_node(op, names, [f"v{i}"], name=f"{op}{i}", **attributes))
+        value = f"v{i}"
+    graph = helper.make_graph(nodes, "net", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, *shape])],
+                              [helper.make_tensor_value_info(value, TensorProto.FLOAT, None)], inits)
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+
+
+def conv(k, c, size, stride=1, pad=0, group=1):
+    return "Conv", dict(kernel_shape=[size, size], strides=[stride] * 2, pads=[pad] * 4, group=group), [(k, c // group, size, size), (k,)]
+
+
+def pool(op, size, stride, **more):
+    return op, dict(kernel_shape=[size, size], strides=[stride] * 2, **more), []
+
+
+relu, relu6 = ("Relu", {}, []), ("Clip", {}, [np.float32(0), np.float32(6)])
+networks = {
+    "lenet": ((1, 28, 28), [conv(8, 1, 5, pad=2), relu, pool("MaxPool", 2, 2), conv(16, 8, 5), relu, pool("MaxPool", 2, 2), ("Flatten", {}, []),
+                            ("Gemm", dict(transB=1), [(32, 400), (32,)]), relu, ("Gemm", dict(transB=1), [(10, 32), (10,)]), ("Softmax", {}, [])]),
+    "mobile": ((3, 32, 32), [conv(16, 3, 3, 2, 1), relu6, conv(16, 16, 3, 1, 1, 16), relu6, conv(32, 16, 1), relu6, conv(32, 32, 3, 2, 1, 32), relu6,
+                             conv(24, 32, 1), relu6, ("GlobalAveragePool", {}, []), ("Flatten", {}, []), ("Gemm", dict(transB=1), [(10, 24), (10,)])]),
+    "pools": ((2, 25, 19), [conv(12, 2, 3, 1, 1), relu, pool("MaxPool", 3, 2, ceil_mode=1), conv(20, 12, 3, 1, 0), pool("AveragePool", 3, 2),
+                            ("Reshape", {}, [np.array([1, -1])]), ("MatMul", {}, [(20 * 4 * 3, 7)]), ("Add", {}, [(7,)])]),
+    # The average of 4 is often half of a step, which onnxruntime rounds to even and the module away from 0.
+    "halves": ((8, 12, 12), [conv(16, 8, 3), pool("AveragePool", 2, 2), ("Flatten", {}, []), ("Gemm", dict(transB=1), [(6, 400), (6,)])]),
+}
+
+
+class Data(CalibrationDataReader):
+    def __init__(self, x):
+        self.parts = iter([{"x": part[None]} for part in x])
+
+    def get_next(self):
+        return next(self.parts, None)
+
+
+def images(shape, n):  # smooth, so that they are not all the same to a network
+    x = rng.standard_normal((n, *shape)).astype(np.float32)
+    for axis in (2, 3):
+        x = (x + np.roll(x, 1, axis) + np.roll(x, 2, axis)) / 2
+    return np.clip(x * rng.uniform(0.3, 1.5, (n, 1, 1, 1)), -3, 3).astype(np.float32)
+
+
+for name, (shape, layers) in networks.items():
+    os.makedirs(f"{out}/{name}")
+    onnx.save(network(shape, layers), f"{out}/{name}/float.onnx")
+    x = images(shape, 60)
+    for kind, form, activation, each in (("qdq-u8", QuantFormat.QDQ, QuantType.QUInt8, False), ("qdq-s8-each", QuantFormat.QDQ, QuantType.QInt8, True),
+                                         ("qop-u8-each", QuantFormat.QOperator, QuantType.QUInt8, True), ("qop-s8", QuantFormat.QOperator, QuantType.QInt8, False)):
+        d = f"{out}/{name}-{kind}"
+        os.makedirs(d)
+        quantize_static(f"{out}/{name}/float.onnx", f"{d}/model.onnx", Data(x[:40]), quant_format=form, activation_type=activation,
+                        weight_type=QuantType.QInt8, per_channel=each)
+        answers(f"{d}/model.onnx", x[40:], d)
+
+# What cannot be done has to be said.
+os.makedirs(f"{out}/refused")
+x = images((2, 9, 9), 8)
+dilated = ("Conv", dict(kernel_shape=[3, 3], dilations=[2, 2]), [(8, 2, 3, 3), (8,)])
+grouped = ("Conv", dict(kernel_shape=[3, 3], group=2), [(8, 4, 3, 3), (8,)])
+for name, layers in {"dilations": [dilated, relu], "groups": [conv(8, 2, 3), relu, grouped], "sigmoid": [conv(8, 2, 3), ("Sigmoid", {}, [])],
+                     "average-padding": [conv(8, 2, 3), relu, pool("AveragePool", 3, 1, pads=[1] * 4)]}.items():
+    onnx.save(network((2, 9, 9), layers), f"{out}/refused/{name}.float")
+    quantize_static(f"{out}/refused/{name}.float", f"{out}/refused/{name}.onnx", Data(x), quant_format=QuantFormat.QDQ)
+onnx.save(network((2, 9, 9), [conv(8, 2, 3), relu]), f"{out}/refused/float.onnx")

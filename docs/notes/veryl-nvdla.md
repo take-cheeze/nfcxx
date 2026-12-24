@@ -137,8 +137,40 @@ may begin at any row (`weight_row`).
 
 Earlier the CPU made an atom of each pixel and a step took one of them: 32,354 cycles an image, 15,730 of them for that and layer 0.
 
-The ONNX model written beside it has the same weights and scales. onnxruntime, which scales in float32, answers 18 of the 10000 images
-with an output that is off by 1.
+onnxruntime, which scales in float32, answers 18 of the 10000 images with an output that is off by 1.
+
+## From ONNX
+
+`scripts/onnx-nvdla.rb [--kernels=N] MODEL.onnx OUTDIR` makes the driver's layers, their weights and operands of a quantized network, in either
+format onnxruntime's quantizer writes (`QLinearConv` and the like, or `DequantizeLinear` and `QuantizeLinear` around float operators), with int8 or
+uint8 activations and one scale for all weights or one for each kernel. It takes a chain of:
+
+- `Conv` (also depthwise), `Gemm` and `MatMul` by constants; a fully connected layer is a convolution as large as its input,
+- `MaxPool`, `AveragePool`, `GlobalAveragePool`,
+- behind each the addition of a constant, `Relu` and `Clip`, which become the bias and the saturation,
+- `Flatten` and `Reshape` to a vector, which cost nothing. A `Softmax` or `ArgMax` at the end is left to the CPU.
+
+Anything else is refused with a reason: branches (so residual connections), dilations, groups other than depthwise, weights with a zero point,
+averages that leave the padding out. An input of 1 to 4 channels has to go into a convolution, as an image.
+
+The output's zero point is a part of the bias. The bias has 16 bits and a shift, the scale 16 bits and a shift, and the shifts are for a whole
+layer; the script prints what that can change of an output, for each layer. onnxruntime also scales in float32 and rounds halves to even, not
+away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 16 networks (LeNet, one like MobileNet and two with averages, each in four ways of
+quantizing) on the host in the module's integers: no output is more than 2 steps from onnxruntime's.
+
+The network above goes this way too, and its files are byte for byte what a script of its own made before. `ONNX=FILE` with `CNN=DIR` runs
+another network of digits. The [model zoo](https://github.com/onnx/models)'s `mnist-12-int8.onnx` (5x5 convolutions of 8 and 16 kernels, two
+maximum poolings, a matrix product) on the board: 39,288 cycles (0.82 ms) an image, 1000 images 20 times with all outputs what the host
+computed. Over the 10000 test images 97.3 % of the outputs are onnxruntime's and the others off by 1. Plain C++ on the SoC's CPU takes
+45,586,000 cycles.
+
+| | Cycles | Computing | Products |
+| --- | --- | --- | --- |
+| 28x28x1, an image, 5x5 to 28x28x8 | 11,482 | 7,868 | 156,800 |
+| maximum of 2x2 | 4,089 | 1,582 | 6,272 |
+| 14x14x8, 5x5 to 14x14x16 | 21,304 | 19,614 | 627,200 |
+| maximum of 3x3 | 1,812 | 590 | 2,304 |
+| to 10 | 598 | 110 | 2,560 |
 
 ## Not covered
 

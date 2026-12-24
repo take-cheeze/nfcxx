@@ -111,7 +111,7 @@ static void plain(const Layer &l, const int8_t *feature, const int8_t *weight, c
     }
 }
 
-#ifdef EXPECTED
+#if defined EXPECTED && !defined NET
 #include <cstdio>
 #include <vector>
 int main() {

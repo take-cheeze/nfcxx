@@ -15,6 +15,7 @@
 # layers.
 # CNN=DIR with the data set, too: the network of tests/veryl/nvdla/cnn_model.py on that module (CONV=4 if not given), on the first IMAGES
 # (100 simulated, 1000 on the board) of the test set, PASSES (1) times. Needs $ONNX_PYTHON as well. MODEL=DIR keeps the trained one there.
+# ONNX=FILE, with CNN: that model instead, quantized, of float32 pixels from 0 to 255 (scripts/onnx-nvdla.rb).
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
@@ -68,12 +69,23 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
     parts=1
     model=$(realpath -m "${MODEL:-$tmp/model}")
     mkdir -p "$model"
-    [ -f "$model/cnn.npz" ] || "${ONNX_PYTHON:-$python}" "$here/../nvdla/cnn_model.py" "$CNN" "$model"
-    "${ONNX_PYTHON:-$python}" "$here/../nvdla/cnn_model.py" pack "$CONV" "$model" "$tmp"
-    ln -s "$model"/{inputs,expected,labels}.bin "$tmp"
+    if [ -n "${ONNX:-}" ]; then
+      onnx=$(realpath "$ONNX")
+      "${ONNX_PYTHON:-$python}" "$here/../nvdla/onnx_models.py" digits "$onnx" "$CNN" "$tmp"
+    else
+      onnx=$model/model.onnx
+      [ -f "$model/labels.bin" ] || "${ONNX_PYTHON:-$python}" "$here/../nvdla/cnn_model.py" "$CNN" "$model"
+      ln -s "$model"/{inputs,labels}.bin "$tmp"
+      ln -s "$model/expected.bin" "$tmp/reference.bin"
+    fi
+    ruby "$root/scripts/onnx-nvdla.rb" "--kernels=$CONV" "$onnx" "$tmp"
+    # What the module has to answer: the same integers on the host. cnn_model.py computed them too; onnxruntime's may be off by 2.
+    "${CXX:-g++}" -std=c++20 -O2 -w -DEXPECTED "${sizes[@]/#/-D}" -DOFF=$([ -n "${ONNX:-}" ] && echo 2 || echo 0) "-DNET=\"$tmp/net.h\"" \
+      "$here/../nvdla/net.cpp" -o "$tmp/net"
+    "$tmp/net" "$tmp" "$tmp/inputs.bin" "$tmp/reference.bin" "$tmp/expected.bin"
     run_firmware="$(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #define DIR \"$tmp\"
-#define NET \"$tmp/cnn.h\"
+#define NET \"$tmp/net.h\"
 #define IMAGES ${IMAGES:-$([ -n "$tty" ] && echo 1000 || echo 100)}
 #define PASSES ${PASSES:-1}
 #include \"$here/cnn.cpp\""
