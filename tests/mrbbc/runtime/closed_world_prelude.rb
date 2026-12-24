@@ -881,7 +881,9 @@ class Integer
       raise RangeError, "invalid codepoint 0x#{to_s(16).upcase} in UTF-8" if self >= 0xd800 && self <= 0xdfff
       return [self].pack('U')
     end
-    raise RangeError, "#{self} out of char range" if self < 0 || self > 255
+    raise RangeError, "#{self} out of char range" if self < 0
+    # (CRuby 4.0.10's message; 4.0.6 says "out of char range")
+    raise RangeError, "invalid codepoint 0x#{to_s(16).upcase} in #{enc.name}" if self > 255
     raise RangeError, "invalid codepoint 0x#{to_s(16).upcase} in US-ASCII" if enc == Encoding::US_ASCII && self > 127
     [self].pack('C').force_encoding(enc)
   end

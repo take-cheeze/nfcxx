@@ -15780,7 +15780,7 @@ static double str_to_f(const MStr *s) {
 static int sort_obj_gt(const MV *prev, const MV *key, int *gt) {
   MV roots[3];
   MrbbcGCFrame frame;
-  int id;
+  int id = -1;
   /* classes in the order of their own <=> (Rails::Railtie's), else of Module#<=>, nil where neither inherits the other */
   if (tag_of(prev) == MRBBC_CLS && (id = mrbbc_find_send(prev, "<=>", 1, 0)) < 0) {
     MV order;
@@ -32344,7 +32344,11 @@ static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name) 
   } else if (strcmp(name, "fileno") == 0 && argc == 0) {
     rc_fput(dst, int_value(fd));
   } else if ((strcmp(name, "tty?") == 0 || strcmp(name, "isatty") == 0) && argc == 0) {
+#if defined(__unix__) || defined(__APPLE__)
     rc_fput(dst, bool_value(isatty(fd)));
+#else
+    rc_fput(dst, bool_value(0)); /* (no terminal on a bare target) */
+#endif
   } else if (strcmp(name, "reopen") == 0 && (argc == 1 || argc == 2)) {
 #if MRBBC_LIBUV
     io_reopen_fd(dst, &argv[0], fd, argv, argc, 0);
