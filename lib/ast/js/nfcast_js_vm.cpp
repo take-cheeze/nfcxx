@@ -1842,7 +1842,7 @@ reload:
         break;
       CASE(OP_NEW_REGEX) {
         Value r;
-        CHECK(regex_literal(as_str(code->consts[in.a]), as_str(code->consts[in.b]), r));
+        CHECK(regex_literal(as_str(code->consts[in.a]), as_str(code->consts[in.b]), code->regexes[static_cast<int>(pc - 1 - code->code.data())], r));
         *sp++ = r;
         break;
       }

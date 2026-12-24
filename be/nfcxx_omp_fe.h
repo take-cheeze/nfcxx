@@ -1524,10 +1524,35 @@ typedef struct nfcxx_omp_head {
   a_token_cache t;                                    /* `for (...)` */
   int kind;                                           /* 0: a loop over a number, or not understood; 1: over an object of a class; 2: range-based */
   int braces;                                         /* `{` before it */
-  int own, last, down, also;                          /* own: its variable is declared before the loop, last: and `lastprivate`; also: <= or >= */
+  int own, last, down, also, lead;                          /* own: its variable is declared before the loop, last: and `lastprivate`; also: <= or >=; lead: the step starts with + or - */
   const char *var;
   nfcxx_omp_part type, decl, init, bound, step, range;
 } nfcxx_omp_head;
+
+/* With `simd` and `loop` the variable has its value after the loop: when no clause names it, the directive gets `lastprivate(var)`. */
+static void nfcxx_omp_last_by_rule(nfcxx_omp_head *h, a_pending_pragma_list *list)
+{
+  if (!h->own || h->last || nfcxx_omp_clause_names(list, "private", h->var)) return;
+  for (a_shared_pending_pragma &spp : *list) {
+    const char *p = spp->pragma_text;
+    int hit = 0;
+    if (spp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0) continue;
+    for (;;) {
+      char *w = nfcxx_omp_word(&p);
+      if (w[0] == '\0') break;
+      if (nfcxx_omp_in(w, "|simd|loop|")) hit = 1;
+      p += strspn(p, " \t\n,");
+      if (*p == '(') { p = nfcxx_omp_upto(p + 1, "", 0); if (*p != '\0') p++; p += strspn(p, " \t\n,"); }
+    }
+    if (hit) {
+      char *text = nfcxx_omp_cat(nfcxx_omp_trim(spp->pragma_text, spp->pragma_text + strlen(spp->pragma_text)), " lastprivate(", h->var, ")", (char *)NULL);
+      nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, spp->pragma_text)->text = text;
+      spp->pragma_text = text;
+      h->last = 1;
+      return;
+    }
+  }
+}
 
 /* Read the tokens of a loop's head: 0 when there is none. */
 static int nfcxx_omp_read_head(nfcxx_omp_head *h, a_pending_pragma_list *list, nfcxx_omp_head *outer, int nouter)
@@ -1585,8 +1610,10 @@ static int nfcxx_omp_read_head(nfcxx_omp_head *h, a_pending_pragma_list *list, n
     h->step.a = a + 2; h->step.b = n;
   } else if (n - a >= 5 && nfcxx_omp_is_var(head, a, h->var) && NFCXX_KIND(a + 1) == tok_assign && nfcxx_omp_is_var(head, a + 2, h->var) &&
              (NFCXX_KIND(a + 3) == tok_plus || NFCXX_KIND(a + 3) == tok_minus)) {
-    h->down = NFCXX_KIND(a + 3) == tok_minus;
-    h->step.a = a + 4; h->step.b = n;
+    h->lead = 1;
+    h->step.a = a + 3; h->step.b = n;
+  } else if (n - a >= 5 && nfcxx_omp_is_var(head, a, h->var) && NFCXX_KIND(a + 1) == tok_assign && nfcxx_omp_is_var(head, n - 1, h->var) && NFCXX_KIND(n - 2) == tok_plus) {
+    h->step.a = a + 2; h->step.b = n - 2;      /* i = 1 - 6 + 7 + i */
   } else return 1;
   if (h->own && nfcxx_omp_clause_names(list, "lastprivate", h->var)) h->last = 1;
   if (nfcxx_omp_clause_names(list, "linear", h->var)) return 1;
@@ -1604,9 +1631,10 @@ static int nfcxx_omp_read_head(nfcxx_omp_head *h, a_pending_pragma_list *list, n
     while (e != NULL && t == NULL) {
       if (e->type != NULL && is_class_struct_union_type(e->type)) t = e->type;
       else if (e->kind == enk_operation) e = e->variant.operation.operands;
+      else if (e->kind == enk_object_lifetime) e = e->variant.object_lifetime.expr;      /* `x + 1` is an object with a destructor */
       else break;
     }
-    if (t != NULL) h->kind = 1;
+    if (t != NULL) { h->kind = 1; nfcxx_omp_last_by_rule(h, list); }
   }
   return 1;
 }
@@ -1657,7 +1685,7 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
   if (!loop || curr_token != tok_for) return 0;
   if (nest < 1 || nest > NFCXX_OMP_NEST) nest = 1;
   for (n = 0; n < nest; n++) {
-    h[n].kind = h[n].braces = h[n].own = h[n].last = h[n].down = h[n].also = 0;
+    h[n].kind = h[n].braces = h[n].own = h[n].last = h[n].down = h[n].also = h[n].lead = 0;
     h[n].var = NULL;
     h[n].type.a = h[n].type.b = h[n].step.a = h[n].step.b = 0;
     while (n > 0 && curr_token == tok_lbrace) { h[n].braces++; (void)get_token_to_be_cached(); }
@@ -1688,7 +1716,7 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
       nfcxx_omp_put_n(&out, "__nfcxx_omp_b@ = ", k, &pos);
       nfcxx_omp_put(&out, l->t, l->init);
       nfcxx_omp_put_n(&out, nfcxx_omp_cat("; __nfcxx_omp_k@; __nfcxx_omp_k@ = false) for (const long __nfcxx_omp_s@ = ", l->down ? "-" : "", "(long)(", (char *)NULL), k, &pos);
-      if (l->step.b > l->step.a) nfcxx_omp_put(&out, l->t, l->step); else nfcxx_omp_put(&out, "1", &pos);
+      if (l->step.b > l->step.a) { if (l->lead) nfcxx_omp_put(&out, "0L", &pos); nfcxx_omp_put(&out, l->t, l->step); } else nfcxx_omp_put(&out, "1", &pos);
       nfcxx_omp_put_n(&out, "), __nfcxx_omp_n@ = ::__nfcxx_omp::count<0>((long)((", k, &pos);
       nfcxx_omp_put(&out, l->t, l->bound);
       nfcxx_omp_put_n(&out, nfcxx_omp_cat(") - __nfcxx_omp_b@), __nfcxx_omp_s@, ", l->also ? "true" : "false", "); __nfcxx_omp_k@; __nfcxx_omp_k@ = false) ", (char *)NULL), k, &pos);

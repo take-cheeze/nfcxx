@@ -138,5 +138,6 @@ metadef_receiver is CRuby's run.
 alias_builtin_zero and rterr/visibility_type, visibility_type_nil, visibility_type_module and visibility_type_true are CRuby's run (the pinned mruby's TypeError of a visibility name is `wrong argument type Integer (expected Symbol)`).
 kernel_lambda_strict is CRuby's run.
 enum_kept_collection is CRuby's run (the program defines StopIteration itself).
+hash_select_block_args, hash_reject_bang and stop_iteration_builtin are CRuby's run (mruby gives a one-parameter block of Hash#select the pair).
 core_method_lists is CRuby's run.
 sym_name_builtins is CRuby's run.
