@@ -25,7 +25,6 @@ int mrbbc_uv_rmdir(const char *path);
 int mrbbc_uv_mkdir(const char *path, int mode);
 int mrbbc_uv_rename(const char *from, const char *to);
 int mrbbc_uv_realpath(const char *path, char **out);
-int mrbbc_uv_readlink(const char *path, char **out);
 int mrbbc_uv_chmod(const char *path, int mode);
 int mrbbc_uv_fchmod(int fd, int mode);
 int mrbbc_uv_fsync(int fd);
@@ -47,6 +46,7 @@ typedef struct {
   int in_mode, out_mode, err_mode;
   const char *in_data;
   size_t in_len;
+  int in_fd;            /* the host descriptor the child's stdin is when it is no pipe (0, or a redirection) */
   int out_fd, err_fd; /* the host descriptor an inherited stdout / stderr is (1 and 2, or a redirection: spawn(..., out: $stderr)) */
 } MrbbcUvChildOpts;
 typedef struct {
@@ -63,6 +63,15 @@ int mrbbc_uv_writable_dir(const char *path);   /* 1: a directory files can be ma
 int mrbbc_uv_mkdtemp(char *tmpl);              /* mkdtemp(3): the XXXXXX of tmpl is filled in */
 /* this process becomes the command (cwd, out_fd, err_fd, env, file and args of OPTS); returns the error when it cannot */
 int mrbbc_uv_exec(const MrbbcUvChildOpts *opts);
+int mrbbc_uv_readlink(const char *path, char **out); /* malloc'd: the caller frees */
+int mrbbc_uv_fd_flags(int fd);                       /* an open descriptor's open(2) flags, or the error */
+int mrbbc_uv_pipe(int fds[2]);                       /* fds[0] reads what fds[1] writes; no child inherits either */
+/* write(2) to a pipe whose reader may be gone: -EPIPE, not SIGPIPE's end of the process */
+long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size);
+int mrbbc_uv_env_set(const char *name, const char *value); /* this process's environment (VALUE NULL: NAME is removed) */
+int mrbbc_uv_fork(void); /* fork(2): the child's pid (mrbbc_uv_child_wait waits for it), 0 in the child */
+/* syscall(2) of ARGS[0..n) (n <= 7; ARGS[0] is the number): 0 with its result in *RESULT, or the error */
+int mrbbc_uv_syscall(const long *args, int n, long *result);
 char **mrbbc_uv_env_merge(char *const *names, char *const *values, long n, int clear);
 void mrbbc_uv_env_free(char **env);
 int mrbbc_uv_needs_shell(const char *cmd);
@@ -81,7 +90,7 @@ int mrbbc_uv_wait(int fd, int writing, double timeout); /* 1 ready, 0 timed out 
 int mrbbc_uv_setsockopt(int fd, int level, int option, int value);
 /* Pipes and a child on them (IO.pipe and Open3.popen3 of closed_world_prelude.rb): recv and send above take a pipe too. The
  * child gets fds[0..2] (-1: the parent's own), and is waited for by its pid: poll gives its raw wait status, or -EAGAIN. */
-int mrbbc_uv_pipe(int fds[2]);
+int mrbbc_uv_sock_pipe(int fds[2]);
 int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd);
 int mrbbc_uv_waitpid(int pid, int *raw);
 int mrbbc_uv_kill(int pid, int sig);

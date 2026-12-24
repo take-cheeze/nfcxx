@@ -103,7 +103,8 @@ mid="_INTERNAL_6_eh_cpp_main::mid(int)"
 top="_INTERNAL_6_eh_cpp_main::top(int)"
 $chk calls "$out/eh.cg" main "$top" 10
 $chk calls "$out/eh.cg" "$mid" "$leaf" 10
-agree "$out/eh.cg" "$out/eh_g" eh.cpp 18 "$leaf" "$mid" "$top"
+# 14 (18 in QBE's code): the padding before main's loop
+agree "$out/eh.cg" "$out/eh_g" eh.cpp "14 18" "$leaf" "$mid" "$top"
 echo "  --profile-ir: eh.cpp agrees with nfcgrind$([ "$have_vg" = 1 ] && echo " and callgrind")"
 
 # bytes loaded and stored (NFCXX_PROFILE_IR_BYTES): kernels whose traffic is known by hand, the same in every mode that counts
@@ -147,8 +148,9 @@ if [ "$have_vg" = 1 ]; then
   build "$out/mtg/mtplug.so" --backend=pathb -g -shared -fPIC tests/profile-ir/mtplug.c
   build "$out/mtg/mt" -g -pthread tests/profile-ir/mt.c -L"$out/mtg" -lmtlib -Wl,-rpath,"$PWD/$out/mtg" -ldl
   valgrind --tool=callgrind --skip-plt=no --callgrind-out-file="$out/mtg/mt.vg" "$out/mtg/mt" "$PWD/$out/mtg/mtplug.so" > /dev/null 2>&1
-  # 20, 28 and 33: the padding before the loops at 20, 29 and 34 (callgrind counts its nop on the line that falls into it)
-  $chk compare --skip-line=20 --skip-line=28 --skip-line=33 tests/profile-ir/mt.c "$out/mt.cg" "$out/mtg/mt.vg" lib_add plug_twice > "$out/mt.vg.cmp" ||
+  # 19 (20 in QBE's code), 28 and 33: the padding before the loops at 20, 29 and 34 (callgrind counts its nop on the line that falls
+  # into it)
+  $chk compare --skip-line=19 --skip-line=20 --skip-line=28 --skip-line=33 tests/profile-ir/mt.c "$out/mt.cg" "$out/mtg/mt.vg" lib_add plug_twice > "$out/mt.vg.cmp" ||
     { cat "$out/mt.vg.cmp"; exit 1; }
   # tick's line: the same instructions in each of the 8 * 200000 calls, none lost
   n=$(sed -n 's/^  ok   line tests\/profile-ir\/mt.c:15 .*nfcgrind=\([0-9]*\) .*/\1/p' "$out/mt.vg.cmp")

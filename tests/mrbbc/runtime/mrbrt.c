@@ -252,9 +252,6 @@ static const char *enc_compat_name(unsigned char enc) {
 #ifndef MRBBC_ENC_MRUBY
 #define MRBBC_ENC_MRUBY 0
 #endif
-#ifndef MRBBC_ENV_WRITABLE
-#define MRBBC_ENV_WRITABLE 0
-#endif
 static void raise_incompatible(unsigned char a, unsigned char b) {
   char msg[128];
   if (MRBBC_ENC_MRUBY) return;
@@ -412,7 +409,7 @@ static char **host_argv;
 static MV host_args = MRBBC_NIL_INIT, host_streams[3] = {MRBBC_NIL_INIT, MRBBC_NIL_INIT, MRBBC_NIL_INIT};
 static MV signal_handlers_v = MRBBC_NIL_INIT;
 static MV load_path_v = MRBBC_NIL_INIT, loaded_features_v = MRBBC_NIL_INIT;
-static MV host_env = MRBBC_NIL_INIT; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
+static MV host_env = MRBBC_NIL_INIT; /* ENV: the environment as a Hash, made at its first read (host_constant) */
 static MV thread_current_v = MRBBC_NIL_INIT, thread_locals_v = MRBBC_NIL_INIT; /* Thread.current and its fiber-local variables (sys_send0) */
 /* The threads of closed_world_prelude.rb (mrbbc_thread): its scheduler's Proc (nil until the program makes a thread, and then
  * nothing below waits for another) and the main thread */
@@ -6127,6 +6124,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "FrozenError") == 0) return builtin_cls(BC_FROZEN_ERROR);
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
   if (strcmp(name, "SystemExit") == 0) return builtin_cls(BC_SYSTEM_EXIT);
+  if (strcmp(name, "SignalException") == 0) return builtin_cls(BC_SIGNAL_EXCEPTION);
+  if (strcmp(name, "Interrupt") == 0) return builtin_cls(BC_INTERRUPT);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
   if (strcmp(name, "Encoding") == 0) return builtin_cls(BC_ENCODING);
@@ -11815,7 +11814,15 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
   return 1;
 }
 
+/* ENV's Hash (host_constant), or NULL before the program reads ENV; removed says a name may have left it since env_sync */
+static MHash *env_hash = NULL;
+static int env_removed = 0;
+static void env_hash_set(MV *hash, const MV *key, const MV *value) __attribute__((noinline, cold));
+#if MRBBC_LIBUV
+static void host_error_at(int code, const char *func, const char *path) __attribute__((noreturn));
+#endif
 static void hash_dirty(MHash *h) {
+  if (h == env_hash) env_removed = 1;
   free(h->idx);
   h->idx = NULL;
   h->idx_cap = h->idx_n = 0;
@@ -12167,12 +12174,90 @@ static void hash_grow(MHash *h) {
   gc_grow(h, (size_t)(h->cap - oldcap) * 2 * sizeof(MV));
 }
 
+/* ENV[key] = value: the process's environment changes at once (so a child process gets it), and ENV's Hash keeps frozen
+ * copies of the Strings, as CRuby's ENV gives; a nil value removes the name. */
+static int env_storing = 0;
+static void env_hash_set(MV *hash, const MV *key, const MV *value) {
+#if MRBBC_LIBUV
+  const MV *both[2];
+  MV roots[2];
+  MrbbcGCFrame frame;
+  char msg[200];
+  int i, r;
+  both[0] = key;
+  both[1] = value;
+  for (i = 0; i < 2; i++) {
+    if (i == 1 && tag_of(value) == MRBBC_NIL) break;
+    if (tag_of(both[i]) != MRBBC_STR) {
+      snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(both[i]));
+      mrbbc_raise("TypeError", msg);
+    }
+    if (memchr(str_of(both[i])->p, '\0', (size_t)str_of(both[i])->len) != NULL) {
+      snprintf(msg, sizeof msg, "bad environment variable %s: contains null byte", i == 0 ? "name" : "value");
+      mrbbc_raise("ArgumentError", msg);
+    }
+  }
+  r = mrbbc_uv_env_set(str_of(key)->p, tag_of(value) == MRBBC_NIL ? NULL : str_of(value)->p);
+  if (r < 0) host_error_at(r, "setenv", str_of(key)->p);
+  if (tag_of(value) == MRBBC_NIL) {
+    MHash *h = hash_of(hash);
+    long k = hash_index(h, key);
+    if (k < 0) return;
+    hash_dirty(h);
+    memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+    memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+    h->len--;
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  rc_fput(&roots[0], new_str_value(str_of(key)->p, str_of(key)->len));
+  HDR(ptr_of(&roots[0]))->frozen = 1;
+  rc_fput(&roots[1], new_str_value(str_of(value)->p, str_of(value)->len));
+  HDR(ptr_of(&roots[1]))->frozen = 1;
+  env_storing = 1; /* (nothing below raises but NoMemoryError) */
+  mrbbc_hash_set(hash, &roots[0], &roots[1]);
+  env_storing = 0;
+  mrbbc_gc_leave(&frame);
+#else
+  (void)hash; (void)key; (void)value;
+#endif
+}
+
+#if MRBBC_LIBUV
+/* The names ENV's Hash lost (delete, clear, reject!, ...) leave the process's environment: before anything that starts or
+ * becomes another program. A name set is there already (env_hash_set). */
+static void env_sync(void) {
+  char **items;
+  long i, k;
+  if (env_hash == NULL || !env_removed) return;
+  items = mrbbc_uv_env_merge(NULL, NULL, 0, 0);
+  if (items == NULL) return;
+  for (i = 0; items[i] != NULL; i++) {
+    char *eq = strchr(items[i], '=');
+    if (eq == NULL) continue;
+    for (k = 0; k < env_hash->len; k++) {
+      const MStr *s = str_of(&env_hash->keys[k]);
+      if (s->len == (long)(eq - items[i]) && memcmp(s->p, items[i], (size_t)s->len) == 0) break;
+    }
+    if (k < env_hash->len) continue;
+    *eq = '\0';
+    mrbbc_uv_env_set(items[i], NULL);
+  }
+  mrbbc_uv_env_free(items);
+  env_removed = 0;
+}
+#endif
+
 void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
   MHash *h;
   long k;
   MV roots[4];
   MrbbcGCFrame frame;
   hash_check(hash);
+  if (hash_of(hash) == env_hash && !env_storing) {
+    env_hash_set(hash, key, value);
+    return;
+  }
   check_mutable(hash);
   mrbbc_gc_enter(&frame, roots, 4);
   rc_fput(&roots[0], *hash);
@@ -15858,7 +15943,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
                                                 "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational", "Enumerator",
-                                                "SystemExit", "UnboundMethod", "Class", "KeyError", "StopIteration",
+                                                "SystemExit", "UnboundMethod", "Class", "KeyError", "StopIteration", "SignalException", "Interrupt",
                                                 "ClosedQueueError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
@@ -15885,6 +15970,9 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_SCRIPT_ERROR) sup = builtin_cls(BC_EXCEPTION);
   /* exit's, outside StandardError too */
   if (k == BC_SYSTEM_EXIT) sup = builtin_cls(BC_EXCEPTION);
+  /* only for a rescue that names them: a signal ends a compiled program, nothing raises them */
+  if (k == BC_SIGNAL_EXCEPTION) sup = builtin_cls(BC_EXCEPTION);
+  if (k == BC_INTERRUPT) sup = builtin_cls(BC_SIGNAL_EXCEPTION);
   if (k == BC_NOT_IMPLEMENTED_ERROR) sup = builtin_cls(BC_SCRIPT_ERROR);
   /* the singleton class values (mrbbc_singleton_class): objects of a hidden class that is a Class for the lookup of methods
    * (those the program defines on Module, Class and Object) and reports Class as its own */
@@ -30256,6 +30344,14 @@ void mrbbc_ary_to_h(MV *dst, const MV *recv) {
   MV roots[4];
   MrbbcGCFrame frame;
   long i;
+  if (tag_of(recv) == MRBBC_HASH && hash_of(recv) == env_hash) { /* ENV.to_h: a Hash of its own */
+    mrbbc_gc_enter(&frame, roots, 4);
+    mrbbc_hash_new(&roots[0], hash_of(recv)->len);
+    mrbbc_hash_merge_bang(&roots[1], &roots[0], recv);
+    rc_fput(dst, roots[0]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (tag_of(recv) == MRBBC_HASH) { rc_fput(dst, *recv); return; }
   if (tag_of(recv) == MRBBC_NIL) { mrbbc_hash_new(dst, 0); return; } /* NilClass#to_h: a new empty Hash */
   if (tag_of(recv) == MRBBC_OBJ && member_class(recv) != NULL) {
@@ -30562,6 +30658,15 @@ int mrbbc_append_lit(MV *a, const char *p, long n) {
 }
 int mrbbc_append_own(MV *a) {
   const MStr *o;
+  if (tag_of(a) == MRBBC_ARY && tag_of(a + 1) == MRBBC_ARY) {
+    MAry *x = ary_of(a);
+    const MAry *y = ary_of(a + 1);
+    long k;
+    if (x == y || HDR(x)->frozen || ary_cls(a) != NULL) return 0;
+    ary_reserve(x, x->len + y->len);
+    for (k = 0; k < y->len; k++) rc_push_item(&x->items[x->len++], y->items[k]);
+    return 1;
+  }
   if (!is_str(a + 1) || !append_plain(a)) return 0;
   o = str_of(a + 1);
   if (o->enc != str_of(a)->enc || o == str_of(a)) return 0;
@@ -30877,9 +30982,9 @@ static int host_constant(MV *dst, const char *name) {
     return 1;
   }
 #endif
-  /* ENV (libuv runtime): the process's environment when the program first reads ENV, as a frozen Hash of frozen Strings
-   * (NAME => value; not frozen with MRBBC_ENV_WRITABLE). Reads (ENV["X"], fetch, key?, to_h, each) are Hash's; a write raises FrozenError where CRuby's ENV would
-   * change the process's environment, which the runtime does not model. Child processes get the real environment. */
+  /* ENV (libuv runtime): the process's environment when the program first reads ENV, as a Hash of frozen Strings (NAME =>
+   * value). Reads (ENV["X"], fetch, key?, each) are Hash's, to_h is a copy; a write changes the process's environment too
+   * (env_hash_set, and env_sync for a removal), so child processes get it. */
   if (strcmp(name, "ENV") == 0) {
 #if MRBBC_LIBUV
     if (tag_of(&host_env) != MRBBC_HASH) {
@@ -30901,10 +31006,8 @@ static int host_constant(MV *dst, const char *name) {
         if (hash_index(hash_of(&roots[0]), &roots[1]) < 0) mrbbc_hash_set(&roots[0], &roots[1], &roots[2]);
       }
       mrbbc_uv_env_free(items);
-      /* MRBBC_ENV_WRITABLE=1: the Hash takes writes, as mruby-env's ENV does, for the program's own reads (a child process
-       * still gets the process's environment) */
-      if (!MRBBC_ENV_WRITABLE) HDR(ptr_of(&roots[0]))->frozen = 1;
       host_env = roots[0];
+      env_hash = hash_of(&host_env);
       mrbbc_gc_leave(&frame);
     }
     rc_fput(dst, host_env);
@@ -31072,7 +31175,7 @@ void mrbbc_sock(MV *dst, MV *argv, long argc) {
   if (op == 7) {
     int fds[2];
     MV fd;
-    r = mrbbc_uv_pipe(fds);
+    r = mrbbc_uv_sock_pipe(fds);
     if (r < 0) host_error((int)r);
     mrbbc_ary_new(dst, 2);
     fd = int_value(fds[0]);
@@ -31246,6 +31349,7 @@ static void host_read_sized(MV *dst, int fd, int owned, long long size) {
 }
 static void host_read(MV *dst, int fd, int owned) { host_read_sized(dst, fd, owned, -1); }
 
+/* owned 1: the descriptor is closed after the write; 2: it is an IO's (a pipe's, say), whose reader may be gone (Errno::EPIPE) */
 static void host_write(MV *dst, int fd, const MV *data, int owned) {
   const MStr *s = str_of(data);
   long sent = 0, n = 1;
@@ -31253,11 +31357,11 @@ static void host_write(MV *dst, int fd, const MV *data, int owned) {
   int closed = 0;
   while (sent < s->len) {
     unsigned int chunk = (unsigned int)(s->len - sent > 1048576 ? 1048576 : s->len - sent);
-    n = mrbbc_uv_write(fd, s->p + sent, chunk);
+    n = owned == 2 ? mrbbc_uv_write_pipe(fd, s->p + sent, chunk) : mrbbc_uv_write(fd, s->p + sent, chunk);
     if (n <= 0) break;
     sent += n;
   }
-  if (owned) closed = mrbbc_uv_close(fd);
+  if (owned == 1) closed = mrbbc_uv_close(fd);
   if (n < 0 || closed < 0) host_error(n < 0 ? (int)n : closed);
   if (sent != s->len) mrbbc_raise("IOError", "write made no progress");
   rc_fput(dst, int_value(sent));
@@ -31380,21 +31484,133 @@ static void file_set_skip(const MV *io, long n) {
 static const MStr *host_path_arg(const MV *v);
 static int64_t host_int_arg(const MV *v);
 static void file_stat_of(MV *dst, const char *path, int follow, const char *fn, int which);
-typedef struct FdYield { MV roots[5]; long status; MV *home; } FdYield; /* block, argv (self, file), value, pending exit */
+typedef struct FdYield { MV roots[6]; long status; MV *home; int n; } FdYield; /* block, argv (self, files), value, pending exit */
 
 static void fd_yield_body(void *data) {
   FdYield *y = data;
-  mrbbc_yield(&y->roots[3], &y->roots[0], &y->roots[1], 1);
-  if (mrbbc_unwinding()) mrbbc_unwind_hold(&y->status, &y->roots[4], &y->home);
+  mrbbc_yield(&y->roots[4], &y->roots[0], &y->roots[1], y->n);
+  if (mrbbc_unwinding()) mrbbc_unwind_hold(&y->status, &y->roots[5], &y->home);
 }
 
+static void status_new(MV *dst, int pid, int raw);
+
+static long file_skip(const MV *io);
+static long fd_ivar(const MV *io, const char *name, long dflt) {
+  MV v;
+  if (!ivar_defined(io, name)) return dflt;
+  mrbbc_getiv(&v, io, name);
+  return tag_of(&v) == MRBBC_INT ? (long)int_of(&v) : dflt;
+}
+static void fd_set_ivar(const MV *io, const char *name, long n) {
+  MV v = int_value(n);
+  mrbbc_setiv(io, name, &v);
+}
+
+/* close: the descriptors, and an IO.popen's child is waited for ($? is its status) */
 static void fd_file_close(const MV *io) {
   MV v, closed = bool_value(1);
+  long wfd = fd_ivar(io, "io_wfd", -1), pid = fd_ivar(io, "io_pid", 0);
   mrbbc_getiv(&v, io, "file_closed");
   if (tag_of(&v) == MRBBC_TRUE) return;
   mrbbc_setiv(io, "file_closed", &closed);
-  mrbbc_getiv(&v, io, "file_fd");
-  mrbbc_uv_close((int)int_of(&v));
+  if (fd_ivar(io, "file_fd", -1) >= 0) mrbbc_uv_close((int)fd_ivar(io, "file_fd", -1));
+  if (wfd >= 0) mrbbc_uv_close((int)wfd);
+  if (pid > 0) {
+    int done = 0, raw = 0;
+    if (mrbbc_uv_child_wait((int)pid, 0, &done, &raw) == 0) status_new(&child_status_v, done, raw);
+  }
+}
+
+/* The block of File.open, IO.popen and IO.pipe with the n files: they are closed when it returns, breaks or raises. */
+static void fd_yield_files(MV *dst, const MV *files, int n, const MV *blk) {
+  FdYield y;
+  MrbbcGCFrameFull yframe;
+  MrbbcCallError error;
+  int i, ok;
+  mrbbc_gc_enter((MrbbcGCFrame *)&yframe, y.roots, 6);
+  mrbbc_error_roots((MrbbcGCFrame *)&yframe, &error, &error);
+  mv_fstore(&y.roots[0], *blk);
+  y.roots[1] = nil_value();  /* argv[0], the block's self slot; the files follow */
+  for (i = 0; i < n; i++) mv_fstore(&y.roots[2 + i], files[i]);
+  y.n = n;
+  y.status = 0;
+  y.home = NULL;
+  ok = mrbbc_protect(fd_yield_body, &y, &error);
+  for (i = 0; i < n; i++) fd_file_close(&y.roots[2 + i]);
+  if (!ok) mrbbc_reraise(&error);
+  if (y.status != 0) mrbbc_unwind_release(y.status, &y.roots[5], &y.home);
+  rc_fput(dst, y.roots[4]);
+  mrbbc_gc_leave((MrbbcGCFrame *)&yframe);
+}
+
+static void file_io_define(MClass *file); /* FILE_READ_IO, below */
+/* An open IO (cls "File" or "IO") on fd, in dst (a rooted slot). access: 1 read, 2 write, 3 both. */
+static void fd_io_new(MV *dst, const char *cls, int fd, int access) {
+  MV v = bool_value(0);
+  file_io_define(host_class(cls));
+  set_obj(dst, MRBBC_OBJ, obj_new(host_class(cls)));
+  fd_set_ivar(dst, "file_fd", fd);
+  fd_set_ivar(dst, "file_access", access);
+  mrbbc_setiv(dst, "file_closed", &v);
+}
+
+/* An IO's bytes read ahead by gets, eof? and getbyte: the String file_buf past file_skip. fd_fill reads more (0: the end). */
+static void fd_take(MV *dst, const MV *io, long n);
+static int fd_fill(const MV *io, int fd) {
+  char chunk[HOST_READ_CHUNK];
+  MV roots[2];
+  MrbbcGCFrame frame;
+  long got = mrbbc_uv_read(fd, chunk, (unsigned int)sizeof chunk);
+  if (got < 0) host_error((int)got);
+  if (got == 0) return 0;
+  mrbbc_gc_enter(&frame, roots, 2);
+  rc_fput(&roots[0], *io);
+  if (ivar_defined(io, "file_buf")) mrbbc_getiv(&roots[1], io, "file_buf");
+  if (tag_of(&roots[1]) == MRBBC_STR && str_of(&roots[1])->len > file_skip(io)) {
+    if (file_skip(io) > 0) { /* the part already taken goes, so the buffer stays as long as a line */
+      fd_take(&roots[1], &roots[0], str_of(&roots[1])->len - file_skip(io));
+      mrbbc_setiv(&roots[0], "file_buf", &roots[1]);
+      file_set_skip(&roots[0], 0);
+    }
+    mrbbc_str_append(&roots[1], chunk, got);
+  } else {
+    rc_fput(&roots[1], new_str_value(chunk, got));
+    mrbbc_setiv(&roots[0], "file_buf", &roots[1]);
+    file_set_skip(&roots[0], 0);
+  }
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+static const char *fd_ahead(const MV *io, long *len) {
+  MV buf;
+  long skip = file_skip(io);
+  *len = 0;
+  if (!ivar_defined(io, "file_buf")) return "";
+  mrbbc_getiv(&buf, io, "file_buf");
+  *len = str_of(&buf)->len - skip;
+  return str_of(&buf)->p + skip;
+}
+static void fd_take(MV *dst, const MV *io, long n) {
+  long len;
+  const char *p = fd_ahead(io, &len);
+  rc_fput(dst, new_str_value(p, n));
+  file_set_skip(io, file_skip(io) + n);
+}
+/* the next line with its "\n" (the last may have none), or nil at the end */
+static void fd_gets(MV *dst, const MV *io, int fd) {
+  long len, seen = 0;
+  for (;;) {
+    const char *p = fd_ahead(io, &len);
+    const char *nl = len > seen ? memchr(p + seen, '\n', (size_t)(len - seen)) : NULL;
+    if (nl != NULL) {
+      fd_take(dst, io, (long)(nl - p) + 1);
+      return;
+    }
+    seen = len;
+    if (!fd_fill(io, fd)) break;
+  }
+  if (len == 0) rc_fput(dst, nil_value());
+  else fd_take(dst, io, len);
 }
 
 static int host_mode_flags(const MV *mode) {
@@ -31442,7 +31658,9 @@ static void io_reopen_fd(MV *dst, MV *recv, int target_fd, MV *argv, long argc, 
     const char *path = host_string(&argv[1], 1);
     int flags = argc == 2 && tag_of(&argv[2]) != MRBBC_NIL
         ? (tag_of(&argv[2]) == MRBBC_INT ? (int)int_of(&argv[2]) : host_mode_flags(&argv[2]))
-        : mrbbc_uv_mode_flags('r', 0);
+        /* no mode: the stream's own, so a writing one creates the file */
+        : is_file_obj ? mrbbc_uv_mode_flags(fd_ivar(recv, "file_access", 1) == 2 ? 'w' : 'r', fd_ivar(recv, "file_access", 1) == 3)
+                      : mrbbc_uv_mode_flags(target_fd == 0 ? 'r' : 'w', 0);
     int new_fd = mrbbc_uv_open_flags(path, flags, 0666);
     if (new_fd < 0) host_open_error(new_fd, path);
     if (target_fd == 1) fflush(stdout);
@@ -31470,8 +31688,6 @@ static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
   MrbbcGCFrame frame;
   const char *path = host_string(&args[0], 1);
   int flags, perm = 0666, fd;
-  MObj *o;
-  MV v;
   if (tag_of(&args[1]) == MRBBC_INT) {
     flags = (int)int_of(&args[1]);
   } else {
@@ -31481,47 +31697,19 @@ static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
   fd = mrbbc_uv_open_flags(path, flags, perm);
   if (fd < 0) host_open_error(fd, path);
   mrbbc_gc_enter(&frame, roots, 2);
-  o = obj_new(host_class("File"));
-  set_obj(&roots[0], MRBBC_OBJ, o);
-  v = int_value(fd);
-  mrbbc_setiv(&roots[0], "file_fd", &v);
-  v = int_value(mrbbc_uv_flags_access(flags));
-  mrbbc_setiv(&roots[0], "file_access", &v);
-  v = bool_value(0);
-  mrbbc_setiv(&roots[0], "file_closed", &v);
+  fd_io_new(&roots[0], "File", fd, mrbbc_uv_flags_access(flags));
   rc_fput(&roots[1], new_str_enc(str_of(&args[0])->enc, str_of(&args[0])->p, str_of(&args[0])->len));
   mrbbc_setiv(&roots[0], "@path", &roots[1]);
-  if (tag_of(blk) != MRBBC_BLK) {
-    rc_fput(dst, roots[0]);
-  } else {
-    FdYield y;
-    MrbbcGCFrameFull yframe;
-    MrbbcCallError error;
-    mrbbc_gc_enter((MrbbcGCFrame *)&yframe, y.roots, 5);
-    mrbbc_error_roots((MrbbcGCFrame *)&yframe, &error, &error);
-    mv_fstore(&y.roots[0], *blk);
-    y.roots[1] = nil_value();  /* argv[0], the block's self slot; the file is argv[1] */
-    mv_fstore(&y.roots[2], roots[0]);
-    y.status = 0;
-    y.home = NULL;
-    if (mrbbc_protect(fd_yield_body, &y, &error)) {
-      fd_file_close(&roots[0]);
-      if (y.status != 0) mrbbc_unwind_release(y.status, &y.roots[4], &y.home);
-      rc_fput(dst, y.roots[3]);
-    } else {
-      fd_file_close(&roots[0]);
-      mrbbc_reraise(&error);
-    }
-    mrbbc_gc_leave((MrbbcGCFrame *)&yframe);
-  }
+  if (tag_of(blk) == MRBBC_NIL) rc_fput(dst, roots[0]); /* (a block may be a Symbol: File.open(path, "r+", &:read)) */
+  else fd_yield_files(dst, &roots[0], 1, blk);
   mrbbc_gc_leave(&frame);
 }
 
 /* A method of a File open on its descriptor (fd_file_open's): argv[0] is the file. */
 static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
   MV v;
-  int fd, access, r;
-  long i;
+  int fd, wfd, access, r, pipe_io = strcmp(obj_of(&argv[0])->cls->name, "File") != 0;
+  long i, ahead;
   mrbbc_getiv(&v, &argv[0], "file_closed");
   if (strcmp(name, "closed?") == 0 && argc == 0) {
     rc_fput(dst, v);
@@ -31532,11 +31720,31 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     rc_fput(dst, nil_value());
     return;
   }
-  if (tag_of(&v) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
-  mrbbc_getiv(&v, &argv[0], "file_fd");
-  fd = (int)int_of(&v);
-  mrbbc_getiv(&v, &argv[0], "file_access");
-  access = (int)int_of(&v);
+  if (tag_of(&v) == MRBBC_TRUE) {
+    if (argc == 0 && (strcmp(name, "close_write") == 0 || strcmp(name, "close_read") == 0)) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+    mrbbc_raise("IOError", "closed stream");
+  }
+  fd = (int)fd_ivar(&argv[0], "file_fd", -1);
+  wfd = (int)fd_ivar(&argv[0], "io_wfd", fd); /* (an IO.popen of "r+" writes to a descriptor of its own) */
+  access = (int)fd_ivar(&argv[0], "file_access", 0);
+  fd_ahead(&argv[0], &ahead);
+  if (argc == 0 && (strcmp(name, "close_write") == 0 || strcmp(name, "close_read") == 0)) {
+    int side = strcmp(name, "close_write") == 0 ? 2 : 1;
+    if (access == side) fd_file_close(&argv[0]); /* its only side: the IO is closed */
+    else if (!ivar_defined(&argv[0], "io_wfd"))
+      mrbbc_raise("IOError", side == 2 ? "closing non-duplex IO for writing" : "closing non-duplex IO for reading");
+    else if (access & side) {
+      const char *which = side == 2 ? "io_wfd" : "file_fd";
+      mrbbc_uv_close((int)fd_ivar(&argv[0], which, -1));
+      fd_set_ivar(&argv[0], which, -1);
+      fd_set_ivar(&argv[0], "file_access", access & ~side);
+    }
+    rc_fput(dst, nil_value());
+    return;
+  }
   if (strcmp(name, "reopen") == 0 && (argc == 1 || argc == 2)) {
     io_reopen_fd(dst, &argv[0], fd, argv, argc, 1);
     return;
@@ -31544,6 +31752,9 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
   if (strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || strcmp(name, "puts") == 0) {
     long total = 0;
     if (!(access & 2)) mrbbc_raise("IOError", "not opened for writing");
+    /* (CRuby seeks back over what it read ahead) */
+    if (ahead > 0 && wfd == fd && !pipe_io)
+      mrbbc_raise("NotImplementedError", "a write to a File after gets, eof? or getbyte is not lowered yet");
     if (name[0] == 'p' && name[1] == 'u') {
       Buf b = BUF_INIT;
       MV data;
@@ -31556,16 +31767,41 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
       if (argc == 0) buf_char(&b, '\n');
       data = new_str_value(b.p, (long)b.n);
       buf_release(&b);
-      host_write(&v, fd, &data, 0);
+      host_write(&v, wfd, &data, pipe_io ? 2 : 0);
       rc_fput(dst, nil_value());
       return;
     }
     for (i = 1; i <= argc; i++) host_string(&argv[i], 0);
     for (i = 1; i <= argc; i++) {
-      host_write(&v, fd, &argv[i], 0);
+      host_write(&v, wfd, &argv[i], pipe_io ? 2 : 0);
       total += (long)int_of(&v);
     }
     rc_fput(dst, name[0] == 'w' ? int_value(total) : nil_value());
+  } else if ((strcmp(name, "gets") == 0 || strcmp(name, "readline") == 0) && argc == 0) {
+    if (!(access & 1)) mrbbc_raise("IOError", "not opened for reading");
+    fd_gets(dst, &argv[0], fd);
+    if (name[0] == 'r' && tag_of(dst) == MRBBC_NIL) mrbbc_raise("EOFError", "end of file reached");
+  } else if ((strcmp(name, "eof?") == 0 || strcmp(name, "eof") == 0) && argc == 0) {
+    if (!(access & 1)) mrbbc_raise("IOError", "not opened for reading");
+    rc_fput(dst, bool_value(ahead == 0 && !fd_fill(&argv[0], fd)));
+  } else if ((strcmp(name, "getbyte") == 0 || strcmp(name, "readbyte") == 0) && argc == 0) {
+    if (!(access & 1)) mrbbc_raise("IOError", "not opened for reading");
+    if (ahead == 0 && !fd_fill(&argv[0], fd)) {
+      if (name[0] == 'r') mrbbc_raise("EOFError", "end of file reached");
+      rc_fput(dst, nil_value());
+      return;
+    }
+    v = int_value((unsigned char)fd_ahead(&argv[0], &ahead)[0]);
+    file_set_skip(&argv[0], file_skip(&argv[0]) + 1);
+    rc_fput(dst, v);
+  } else if (strcmp(name, "readpartial") == 0 && argc == 1) {
+    int64_t want = host_int_arg(&argv[1]);
+    if (!(access & 1)) mrbbc_raise("IOError", "not opened for reading");
+    if (want < 0) mrbbc_raise("ArgumentError", "negative length given");
+    if (want > 0 && ahead == 0 && !fd_fill(&argv[0], fd)) mrbbc_raise("EOFError", "end of file reached");
+    fd_ahead(&argv[0], &ahead);
+    fd_take(dst, &argv[0], want < ahead ? (long)want : ahead);
+    str_of(dst)->enc = MRBBC_ENC_BINARY;
   } else if (strcmp(name, "read") == 0 && argc <= 1) {
     if (!(access & 1)) mrbbc_raise("IOError", "not opened for reading");
     if (argc == 1 && tag_of(&argv[1]) != MRBBC_NIL) {
@@ -31576,6 +31812,12 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
         char msg[96];
         snprintf(msg, sizeof msg, "negative length %lld given", (long long)want);
         mrbbc_raise("ArgumentError", msg);
+      }
+      if (ahead > 0) { /* what gets read ahead comes first */
+        const char *first = fd_ahead(&argv[0], &ahead);
+        if (want < ahead) ahead = (long)want;
+        buf_put(&b, first, (size_t)ahead);
+        file_set_skip(&argv[0], file_skip(&argv[0]) + ahead);
       }
       while ((int64_t)b.n < want) {
         int64_t left = want - (int64_t)b.n;
@@ -31593,6 +31835,10 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
         str_of(dst)->enc = MRBBC_ENC_BINARY;
       }
       buf_release(&b);
+    } else if (ahead > 0) {
+      while (fd_fill(&argv[0], fd)) {}
+      fd_ahead(&argv[0], &ahead);
+      fd_take(dst, &argv[0], ahead);
     } else {
       host_read(dst, fd, 0);
     }
@@ -31605,9 +31851,9 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     if (r < 0) host_error(r);
     rc_fput(dst, int_value(0));
   } else if (strcmp(name, "fileno") == 0 && argc == 0) {
-    rc_fput(dst, int_value(fd));
+    rc_fput(dst, int_value(fd >= 0 ? fd : wfd));
   } else if ((strcmp(name, "tty?") == 0 || strcmp(name, "isatty") == 0) && argc == 0) {
-    rc_fput(dst, bool_value(isatty(fd)));
+    rc_fput(dst, bool_value(isatty(fd >= 0 ? fd : wfd)));
   } else if (strcmp(name, "chmod") == 0 && argc == 1) {
     r = mrbbc_uv_fchmod(fd, (int)host_int_arg(&argv[1]));
     if (r < 0) host_error(r);
@@ -31625,7 +31871,7 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     file_stat_of(dst, str_of(&p)->p, strcmp(name, "stat") == 0, name, 0);
   } else {
     char msg[160];
-    snprintf(msg, sizeof msg, "%s of a File open for writing is not lowered yet", name);
+    snprintf(msg, sizeof msg, "%s of an open File or IO is not lowered yet", name);
     mrbbc_raise("NotImplementedError", msg);
   }
 }
@@ -31682,7 +31928,7 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   mrbbc_setiv(&roots[3], "file_data", &roots[2]);
   mrbbc_setiv(&roots[3], "file_whole", &roots[2]);  /* the whole content, which rewind reads again */
   mrbbc_setiv(&roots[3], "@path", &roots[0]);
-  if (tag_of(blk) != MRBBC_BLK) {
+  if (tag_of(blk) == MRBBC_NIL) {
     /* File.open(path[, "r" | "rb"]) without a block: the IO itself, open (the file is already read and closed) */
     rc_fput(dst, roots[3]);
     mrbbc_gc_leave(&frame);
@@ -31708,10 +31954,10 @@ static const struct { const char *name; long min, max; } file_io_methods[] = {
     {"getc", 0, 0}};
 static void file_io_define(MClass *file) {
   MDef buf;
-  static MClass *done = NULL;
+  static MClass *done[2]; /* File and IO */
   size_t i;
-  if (done == file) return;
-  done = file;
+  if (done[0] == file || done[1] == file) return;
+  done[done[0] != NULL] = file;
   for (i = 0; i < sizeof file_io_methods / sizeof file_io_methods[0]; i++) {
     if (find_def(file->defs, file_io_methods[i].name, &buf) == NULL)
       add_def(&file->defs, file_io_methods[i].name, MRBBC_FILE_IO_ID_BASE + (int)i, file_io_methods[i].min,
@@ -31842,12 +32088,16 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
       return;
     }
   }
-  if (strcmp(name, "readline") == 0 && argc == 0) {
-    /* the next line (with its "\n"), the rest left to read; EOFError at the end */
+  if ((strcmp(name, "readline") == 0 || strcmp(name, "gets") == 0) && argc == 0) {
+    /* the next line (with its "\n"), the rest left to read; at the end EOFError, or gets's nil */
     const MStr *s = str_of(&data);
     long rest = s->len - skip;
     const char *nl = rest > 0 ? memchr(s->p + skip, '\n', (size_t)rest) : NULL;
     long len = nl != NULL ? (long)(nl - (s->p + skip)) + 1 : rest;
+    if (rest <= 0 && name[0] == 'g') {
+      rc_fput(dst, nil_value());
+      return;
+    }
     if (rest <= 0) mrbbc_raise("EOFError", "end of file reached");
     rc_fput(dst, new_str_enc(str_of(&data)->enc, str_of(&data)->p + skip, len));
     file_set_skip(io, skip + len);
@@ -32994,11 +33244,6 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
     sr_dispatch(dst, recv, args, argc, NULL, NULL, name);
     return;
   }
-  if (strcmp(cls, "IO") == 0 && (strcmp(name, "popen") == 0 || strcmp(name, "pipe") == 0)) {
-    char msg[80];
-    snprintf(msg, sizeof msg, "IO.%s is not lowered yet (the runtime has no child process pipes)", name);
-    mrbbc_raise("NotImplementedError", msg);
-  }
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
   if (strcmp(cls, "File") == 0) {
@@ -33331,6 +33576,27 @@ static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name) 
     if (strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || strcmp(name, "puts") == 0 || strcmp(name, "<<") == 0)
       mrbbc_raise("IOError", "not opened for writing");
   }
+#if MRBBC_LIBUV
+  if (fd == 0 && argc == 0 && (strcmp(name, "gets") == 0 || strcmp(name, "readline") == 0)) {
+    /* $stdin's lines: what is read ahead stays with $stdin (its read takes it first) */
+    fd_gets(dst, &argv[0], 0);
+    if (name[0] == 'r' && tag_of(dst) == MRBBC_NIL) mrbbc_raise("EOFError", "end of file reached");
+    return;
+  }
+  if (fd == 0 && argc == 0 && (strcmp(name, "eof?") == 0 || strcmp(name, "eof") == 0)) {
+    long ahead;
+    fd_ahead(&argv[0], &ahead);
+    rc_fput(dst, bool_value(ahead == 0 && !fd_fill(&argv[0], 0)));
+    return;
+  }
+#endif
+  if (strcmp(name, "gets") == 0) mrbbc_raise("IOError", "not opened for reading");
+  if (strcmp(name, "close_write") == 0 || strcmp(name, "close_read") == 0 || strcmp(name, "readpartial") == 0 ||
+      strcmp(name, "eof?") == 0 || strcmp(name, "eof") == 0 || strcmp(name, "getbyte") == 0 || strcmp(name, "readbyte") == 0) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "%s of a standard stream is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
   if (strcmp(name, "flush") == 0 && argc == 0) {
     if (fd == 1) fflush(stdout);
     rc_fput(dst, argv[0]);
@@ -33397,6 +33663,15 @@ static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name) 
 static int stream_append(MV *dst, const MV *recv, const MV *value) {
   MV argv[2];
   int fd = host_stream_fd(recv);
+#if MRBBC_LIBUV
+  if (fd < 0 && tag_of(recv) == MRBBC_OBJ && ivar_defined(recv, "file_fd")) {
+    rc_push_item(&argv[0], *recv);
+    rc_push_item(&argv[1], to_s_string(value));
+    if (!mrbbc_unwinding()) fd_file_send(dst, argv, 1, "write");
+    rc_fput(dst, *recv);
+    return 1;
+  }
+#endif
   if (fd < 0) return 0;
   rc_push_item(&argv[0], *recv);
   rc_push_item(&argv[1], *value);
@@ -33515,7 +33790,15 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
     if (fd < 0) no_method(name, &roots[0]);
     if (argc != 0) mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
     if (fd != 0) mrbbc_raise("IOError", "not opened for reading");
-    host_read(dst, fd, 0);
+    {
+      long ahead;
+      fd_ahead(&roots[0], &ahead);
+      if (ahead > 0) { /* $stdin.gets read ahead */
+        while (fd_fill(&roots[0], 0)) {}
+        fd_ahead(&roots[0], &ahead);
+        fd_take(dst, &roots[0], ahead);
+      } else host_read(dst, fd, 0);
+    }
   }
   mrbbc_gc_leave(&frame);
 #else
@@ -33594,6 +33877,7 @@ static void status_new(MV *dst, int pid, int raw) {
 
 static int child_truthy(const MV *v);
 static int child_redirect_fd(const MV *v);
+static int child_out_and_err(const MV *key);
 static const char *child_redirect_file(const MV *v, int *flags);
 static int child_redirect_child_out(const MV *v);
 
@@ -33610,6 +33894,8 @@ typedef struct {
   const MV *stdin_data;
   const MV *file_to[2]; /* out: and err: of a file (a path, [path] or [path, mode]; child_redirect_file), or NULL */
   int file_fd[2];       /* the files' descriptors, opened for the child and closed by child_free (-1: none) */
+  const MV *in_file;    /* in: of a file, or NULL; its descriptor is in_file_fd */
+  int in_file_fd;
   int err_to_out;       /* err: [:child, :out]: the child's stderr is its stdout */
 } ChildCmd;
 
@@ -33619,6 +33905,8 @@ static void child_free(ChildCmd *cc) {
     if (cc->file_fd[i] >= 0) mrbbc_uv_close(cc->file_fd[i]);
     cc->file_fd[i] = -1;
   }
+  if (cc->in_file != NULL && cc->in_file_fd >= 0) mrbbc_uv_close(cc->in_file_fd);
+  cc->in_file_fd = -1;
   mrbbc_uv_env_free(cc->env);
   if (cc->words != NULL) {
     long i;
@@ -33649,15 +33937,15 @@ static void child_error(int code, const char *name) {
 
 /* The command of args[0..n): an environment Hash first, then one command line (through /bin/sh -c when it has the shell's
  * metacharacters: mrbbc_uv_needs_shell), or a program (a String, or [program, argv0]) and its arguments. The keywords
- * (kwh, or NULL) are chdir: and unsetenv_others:, system's exception: (open3 1: Open3's stdin_data: and binmode:); any
- * other is NotImplementedError. Everything that can raise runs before the first malloc; on return cc owns what child_free
+ * (kwh, or NULL) are chdir:, unsetenv_others: and the redirections in:, out:, err: and [:out, :err], system's exception:
+ * (form 1: Open3's stdin_data: and binmode:; form 2: IO.popen's Array, whose one word is a program, not a line); any other is NotImplementedError. Everything that can raise runs before the first malloc; on return cc owns what child_free
  * frees. Returns 0, or -ENOENT (UV_ENOENT) for a command line with no word (CRuby's exec of nothing). */
-static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int open3, const char *who) {
+static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int form, const char *who) {
   long i, first = 0, k, nenv = 0;
   char msg[200];
-  int unsetenv = 0;
+  int unsetenv = 0, open3 = form == 1;
   memset(cc, 0, sizeof *cc);
-  cc->file_fd[0] = cc->file_fd[1] = -1;
+  cc->file_fd[0] = cc->file_fd[1] = cc->in_file_fd = -1;
   cc->o.in_mode = cc->o.out_mode = cc->o.err_mode = MRBBC_UV_INHERIT;
   cc->o.out_fd = 1;
   cc->o.err_fd = 2;
@@ -33665,7 +33953,8 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
     const MHash *h = hash_of(kwh);
     for (i = 0; i < h->len; i++) {
       const MV *key = &h->keys[i], *val = &h->vals[i];
-      const char *kn = tag_of(key) == MRBBC_SYM ? sym_of(key) : "";
+      const char *kn = tag_of(key) == MRBBC_SYM ? sym_of(key) : child_out_and_err(key) ? "out" : "";
+      if (tag_of(key) == MRBBC_ARY && kn[0] != '\0') cc->err_to_out = 1; /* [:out, :err] => FILE: opened once, as CRuby's */
       if (strcmp(kn, "chdir") == 0) cc->o.cwd = child_string(val);
       else if (strcmp(kn, "unsetenv_others") == 0) unsetenv = child_truthy(val);
       else if (!open3 && strcmp(kn, "exception") == 0 && strcmp(who, "system") == 0) cc->exception = child_truthy(val);
@@ -33674,8 +33963,10 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
         cc->stdin_data = val;
         if (tag_of(val) != MRBBC_NIL) child_string(val);
       } else if (open3 && strcmp(kn, "binmode") == 0) cc->binmode = child_truthy(val);
-      else if (!open3 && (strcmp(kn, "out") == 0 || strcmp(kn, "err") == 0) && child_redirect_fd(val) > 0) {
-        /* spawn / system (..., out: $stderr, err: :out): the child's stdout / stderr is the host's stdout or stderr */
+      else if (!open3 && strcmp(kn, "in") == 0 && child_redirect_fd(val) >= 0) cc->o.in_fd = child_redirect_fd(val);
+      else if (!open3 && strcmp(kn, "in") == 0 && child_redirect_file(val, NULL)) cc->in_file = val;
+      else if (!open3 && (strcmp(kn, "out") == 0 || strcmp(kn, "err") == 0) && child_redirect_fd(val) >= 0) {
+        /* spawn / system (..., out: $stderr, err: :out, out: writer): the child's stdout / stderr is that descriptor */
         if (kn[0] == 'o') cc->o.out_fd = child_redirect_fd(val);
         else cc->o.err_fd = child_redirect_fd(val);
       } else if (!open3 && strcmp(kn, "err") == 0 && child_redirect_child_out(val)) {
@@ -33732,6 +34023,17 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
     if (k == 0) cc->o.out_fd = fd;
     else cc->o.err_fd = fd;
   }
+  if (cc->in_file != NULL) {
+    int flags = 0, fd;
+    const char *path = child_redirect_file(cc->in_file, &flags);
+    if (tag_of(cc->in_file) == MRBBC_STR || ary_of(cc->in_file)->len == 1) flags = O_RDONLY;
+    fd = mrbbc_uv_open_flags(path, flags, 0644);
+    if (fd < 0) {
+      child_free(cc);
+      child_error(fd, path);
+    }
+    cc->in_file_fd = cc->o.in_fd = fd;
+  }
   if (cc->err_to_out) cc->o.err_fd = cc->o.out_fd;
   /* nothing raises below */
   if (nenv > 0 || unsetenv) {
@@ -33746,7 +34048,7 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
     free(values);
     cc->o.env = cc->env;
   }
-  if (n - first == 1 && tag_of(&args[first]) == MRBBC_STR) {
+  if (form != 2 && n - first == 1 && tag_of(&args[first]) == MRBBC_STR) {
     const char *line = str_of(&args[first])->p;
     if (mrbbc_uv_needs_shell(line)) {
       cc->shell[0] = (char *)"sh";
@@ -33864,18 +34166,37 @@ static const char *child_redirect_file(const MV *v, int *flags) {
   return str_of(path)->p;
 }
 
-/* The host descriptor a redirection's target names when it is the host's stdout or stderr (a standard stream object, the
- * Integer 1 or 2, or :out / :err), else -1 (another target stays NotImplementedError). */
+/* [:out, :err], a key of the redirections: both streams go to its value */
+static int child_out_and_err(const MV *v) {
+  const char *a, *b;
+  if (tag_of(v) != MRBBC_ARY || ary_of(v)->len != 2 || tag_of(&ary_of(v)->items[0]) != MRBBC_SYM ||
+      tag_of(&ary_of(v)->items[1]) != MRBBC_SYM)
+    return 0;
+  a = sym_of(&ary_of(v)->items[0]);
+  b = sym_of(&ary_of(v)->items[1]);
+  return (strcmp(a, "out") == 0 && strcmp(b, "err") == 0) || (strcmp(a, "err") == 0 && strcmp(b, "out") == 0);
+}
+
+/* The host descriptor a redirection's target names: a standard stream object, an open File or IO (a pipe's end), a
+ * descriptor's Integer, or :in / :out / :err; else -1 (another target stays NotImplementedError). */
 static int child_redirect_fd(const MV *v) {
   int fd = host_stream_fd(v);
-  if (tag_of(v) == MRBBC_INT) fd = int_of(v) == 1 || int_of(v) == 2 ? (int)int_of(v) : -1;
-  if (tag_of(v) == MRBBC_SYM) fd = strcmp(sym_of(v), "out") == 0 ? 1 : strcmp(sym_of(v), "err") == 0 ? 2 : -1;
-  return fd == 1 || fd == 2 ? fd : -1;
+  if (tag_of(v) == MRBBC_INT) return int_of(v) >= 0 && int_of(v) < 1 << 20 ? (int)int_of(v) : -1;
+  if (tag_of(v) == MRBBC_SYM)
+    return strcmp(sym_of(v), "in") == 0 ? 0 : strcmp(sym_of(v), "out") == 0 ? 1 : strcmp(sym_of(v), "err") == 0 ? 2 : -1;
+  if (fd < 0 && tag_of(v) == MRBBC_OBJ && ivar_defined(v, "file_fd")) {
+    MV closed;
+    mrbbc_getiv(&closed, v, "file_closed");
+    if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+    fd = (int)fd_ivar(v, "file_fd", -1);
+  }
+  return fd;
 }
 
 static int child_flush(void) {
   fflush(stdout);
   fflush(stderr);
+  env_sync(); /* a child gets the environment ENV shows */
   return 0;
 }
 
@@ -34030,6 +34351,278 @@ static void process_wait(MV *dst, const MV *args, long n, int pair) {
 }
 #endif
 
+/* IO.popen, IO.pipe and IO.for_fd: argv is the constant and argc arguments, the keyword hash after them when kw is 1, and
+ * blk a block or nil. An IO is an object of the class IO on its descriptor (fd_file_send has its methods).
+ *   popen([env,] cmd[, mode]): cmd is a command line, or an Array of a program and its arguments (an environment Hash first
+ *     and an options Hash last may be in it), the options are spawn's; "r+" has a pipe each way. close waits for the child.
+ *     The "-" command (a fork) is not lowered.
+ *   pipe: [reader, writer]. for_fd(fd[, mode]): an IO of an open descriptor.
+ * With a block the IOs are its arguments, and are closed when it is left. */
+void mrbbc_io_open_send(MV *dst, MV *argv, long argc, long kw, const MV *blk, const char *name) {
+  int popen = strcmp(name, "popen") == 0;
+  if (tag_of(&argv[0]) != MRBBC_CLS || strcmp(cls_of(&argv[0])->name, "IO") != 0) no_method(name, &argv[0]);
+#if MRBBC_LIBUV
+  {
+    MV roots[3];
+    MrbbcGCFrame frame;
+    int fds[2], r;
+    char msg[120];
+    if (!popen && kw != 0) {
+      snprintf(msg, sizeof msg, "IO.%s with keyword arguments is not lowered yet", name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+    mrbbc_gc_enter(&frame, roots, 3);
+    if (strcmp(name, "pipe") == 0) {
+      if (argc != 0) mrbbc_raise("NotImplementedError", "IO.pipe with an encoding is not lowered yet");
+      r = mrbbc_uv_pipe(fds);
+      if (r < 0) host_error(r);
+      fd_io_new(&roots[0], "IO", fds[0], 1);
+      fd_io_new(&roots[1], "IO", fds[1], 2);
+      if (tag_of(blk) != MRBBC_NIL) fd_yield_files(dst, roots, 2, blk);
+      else {
+        rc_fput(&roots[2], new_ary_value(2));
+        mrbbc_ary_push(&roots[2], &roots[0]);
+        mrbbc_ary_push(&roots[2], &roots[1]);
+        rc_fput(dst, roots[2]);
+      }
+    } else if (strcmp(name, "for_fd") == 0) {
+      int fd, flags;
+      if (argc < 1 || argc > 2) mrbbc_raise("ArgumentError", "wrong number of arguments (expected 1..2)");
+      fd = (int)host_int_arg(&argv[1]);
+      flags = argc == 1 || tag_of(&argv[2]) == MRBBC_NIL ? -1 : tag_of(&argv[2]) == MRBBC_INT ? (int)int_of(&argv[2]) : host_mode_flags(&argv[2]);
+      r = mrbbc_uv_fd_flags(fd);
+      if (r < 0) host_error(r);
+      if (flags < 0) flags = r;
+      fd_io_new(&roots[0], "IO", fd, mrbbc_uv_flags_access(flags));
+      rc_fput(dst, roots[0]);
+    } else {
+      const MV *env = NULL, *cmd, *kwh = kw ? &argv[argc + 1] : NULL;
+      long i = 1, n = 0, words;
+      int in[2] = {-1, -1}, out[2] = {-1, -1}, access = 1, pid = 0, err;
+      ChildCmd cc;
+      if (argc >= 1 && tag_of(&argv[1]) == MRBBC_HASH) env = &argv[i++];
+      if (argc < i || argc > i + 1) mrbbc_raise("ArgumentError", "wrong number of arguments for IO.popen");
+      cmd = &argv[i++];
+      if (i <= argc && tag_of(&argv[i]) != MRBBC_NIL) access = mrbbc_uv_flags_access(host_mode_flags(&argv[i]));
+      words = tag_of(cmd) == MRBBC_ARY ? ary_of(cmd)->len : 1;
+      if (tag_of(cmd) == MRBBC_STR && strcmp(str_of(cmd)->p, "-") == 0)
+        mrbbc_raise("NotImplementedError", "IO.popen(\"-\") is not lowered yet");
+      {
+        MV args[words + 2]; /* (the program's arguments hold the values) */
+        if (env != NULL) args[n++] = *env;
+        for (i = 0; i < words; i++) {
+          const MV *w = tag_of(cmd) == MRBBC_ARY ? &ary_of(cmd)->items[i] : cmd;
+          if (i > 0 && i == words - 1 && tag_of(w) == MRBBC_HASH && kwh == NULL) kwh = w;
+          else args[n++] = *w;
+        }
+        err = child_cmd(&cc, args, n, kwh, tag_of(cmd) == MRBBC_ARY ? 2 : 0, "popen");
+        if (err == 0 && (access & 1)) err = mrbbc_uv_pipe(out);
+        if (err == 0 && (access & 2)) err = mrbbc_uv_pipe(in);
+        if (access & 1) {
+          if (cc.err_to_out) cc.o.err_fd = out[1];
+          cc.o.out_fd = out[1];
+        }
+        if (access & 2) cc.o.in_fd = in[0];
+        child_flush();
+        if (err == 0) err = mrbbc_uv_child_spawn(&cc.o, &pid);
+      }
+      if (in[0] >= 0) mrbbc_uv_close(in[0]);
+      if (out[1] >= 0) mrbbc_uv_close(out[1]);
+      if (err != 0) {
+        char name_copy[2048];
+        snprintf(name_copy, sizeof name_copy, "%s", cc.name != NULL ? cc.name : "");
+        if (in[1] >= 0) mrbbc_uv_close(in[1]);
+        if (out[0] >= 0) mrbbc_uv_close(out[0]);
+        child_free(&cc);
+        child_error(err, name_copy);
+      }
+      child_free(&cc);
+      fd_io_new(&roots[0], "IO", access & 1 ? out[0] : in[1], access);
+      if (access == 3) fd_set_ivar(&roots[0], "io_wfd", in[1]);
+      fd_set_ivar(&roots[0], "io_pid", pid);
+      if (tag_of(blk) != MRBBC_NIL) fd_yield_files(dst, roots, 1, blk);
+      else rc_fput(dst, roots[0]);
+    }
+    mrbbc_gc_leave(&frame);
+  }
+#else
+  {
+    char msg[120];
+    (void)dst; (void)argc; (void)kw; (void)blk; (void)popen;
+    snprintf(msg, sizeof msg, "IO.%s requires a host layer (MRBBC_HOST_IO=1)", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+#endif
+}
+
+/* Kernel#fork and Process.fork: the child's pid, and in the child nil; with a block the child runs it and ends (status 0, or
+ * 1 with the error printed), its at_exit blocks run, as CRuby's do. Process.wait waits for it. */
+void mrbbc_fork(MV *dst, const MV *recv, const MV *blk) {
+  if (tag_of(recv) == MRBBC_CLS && !sys_is(recv, "Process") && !sys_is(recv, "Kernel")) no_method("fork", recv);
+#if MRBBC_LIBUV
+  {
+    int pid;
+    child_flush();
+    pid = mrbbc_uv_fork();
+    if (pid < 0) host_error(pid);
+    if (pid > 0) {
+      rc_fput(dst, int_value(pid));
+      return;
+    }
+    rc_fput(dst, nil_value());
+    if (tag_of(blk) != MRBBC_NIL) {
+      FdYield y;
+      MrbbcGCFrameFull yframe;
+      MrbbcCallError error;
+      MV ok = bool_value(1);
+      mrbbc_gc_enter((MrbbcGCFrame *)&yframe, y.roots, 6);
+      mrbbc_error_roots((MrbbcGCFrame *)&yframe, &error, &error);
+      mv_fstore(&y.roots[0], *blk);
+      y.n = 0;
+      y.status = 0;
+      y.home = NULL;
+      if (!mrbbc_protect(fd_yield_body, &y, &error)) {
+        runtime_guard = NULL; /* no rescue of the parent's is the child's: the error ends it */
+        mrbbc_reraise(&error);
+      }
+      runtime_guard = NULL;
+      mrbbc_exit(dst, &ok);
+    }
+  }
+#else
+  (void)dst; (void)blk;
+  mrbbc_raise("NotImplementedError", "fork requires a host layer (MRBBC_HOST_IO=1)");
+#endif
+}
+
+/* Kernel#syscall(number, args...): each argument is an Integer, or a String, whose bytes the call may read and change in
+ * place. Its result, or the Errno of the failure. */
+void mrbbc_syscall(MV *dst, MV *argv, long argc) {
+#if MRBBC_LIBUV
+  long a[7] = {0, 0, 0, 0, 0, 0, 0}, result = 0, i;
+  int r;
+  if (argc < 1) mrbbc_raise("ArgumentError", "too few arguments for syscall");
+  if (argc > 7) mrbbc_raise("ArgumentError", "too many arguments for syscall");
+  for (i = 0; i < argc; i++) {
+    if (tag_of(&argv[i + 1]) == MRBBC_STR) {
+      check_mutable(&argv[i + 1]);
+      str_unshare(str_of(&argv[i + 1]));
+      a[i] = (long)(intptr_t)str_of(&argv[i + 1])->p;
+    } else a[i] = (long)host_int_arg(&argv[i + 1]);
+  }
+  child_flush();
+  r = mrbbc_uv_syscall(a, (int)argc, &result);
+  if (r < 0) host_error(r);
+  rc_fput(dst, int_value(result));
+#else
+  (void)dst; (void)argv; (void)argc;
+  mrbbc_raise("NotImplementedError", "syscall requires a host layer (MRBBC_HOST_IO=1)");
+#endif
+}
+
+/* ---- JSON (json_prelude.rb's __mrbbc_json, by nfcpoly: mrbrt_json.h) ----
+ * argv[1] is the operation. 0, parse(text, symbolize, max_nesting): [value], or the message of the error, or the depth past
+ * max_nesting (0: none). 1, quote(text): the String's JSON text, nil when it is not UTF-8. */
+#include "mrbrt_json.h"
+const MrbbcJsonHost *mrbbc_json_host = NULL;
+typedef struct JsonRead { const void *doc; unsigned long at; int symbolize; long max, deep; } JsonRead;
+static void json_read(MV *dst, JsonRead *j, long depth) {
+  MrbbcJsonNode x;
+  unsigned long k;
+  mrbbc_json_host->node(j->doc, j->at++, &x);
+  switch (x.type) {
+    case MRBBC_JSON_FALSE: rc_fput(dst, bool_value(0)); return;
+    case MRBBC_JSON_TRUE: rc_fput(dst, bool_value(1)); return;
+    case MRBBC_JSON_INT: rc_fput(dst, int_value(x.i)); return;
+    case MRBBC_JSON_NUM: rc_fput(dst, flt_value(x.d)); return;
+    case MRBBC_JSON_STR: rc_fput(dst, new_str_value(x.str, (long)x.len)); return;
+    case MRBBC_JSON_BIG: {
+      MV roots[2];
+      MrbbcGCFrame frame;
+      mrbbc_gc_enter(&frame, roots, 2);
+      rc_fput(&roots[1], new_str_value(x.str, (long)x.len));
+      kernel_integer(dst, roots, 1, 1);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    case MRBBC_JSON_ARR:
+    case MRBBC_JSON_OBJ: {
+      MV roots[3];
+      MrbbcGCFrame frame;
+      if (j->max > 0 && depth >= j->max) {
+        if (j->deep == 0) j->deep = depth + 1;
+        rc_fput(dst, nil_value());
+        return;
+      }
+      mrbbc_gc_enter(&frame, roots, 3);
+      if (x.type == MRBBC_JSON_ARR) rc_fput(&roots[0], new_ary_value((long)x.n));
+      else mrbbc_hash_new(&roots[0], (long)x.n);
+      for (k = 0; k < x.n && j->deep == 0; k++) {
+        if (x.type == MRBBC_JSON_OBJ) {
+          json_read(&roots[1], j, depth + 1);
+          if (j->symbolize) mrbbc_intern(&roots[1], &roots[1]);
+        }
+        json_read(&roots[2], j, depth + 1);
+        if (x.type == MRBBC_JSON_ARR) mrbbc_ary_push(&roots[0], &roots[2]);
+        else mrbbc_hash_set(&roots[0], &roots[1], &roots[2]);
+      }
+      rc_fput(dst, roots[0]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    default: rc_fput(dst, nil_value()); return;
+  }
+}
+
+void mrbbc_json(MV *dst, MV *argv, long argc) {
+  const MStr *s;
+  if (mrbbc_json_host == NULL) mrbbc_raise("NotImplementedError", "this program was linked without JSON (mrbrt_json.cpp)");
+  if (argc < 2 || tag_of(&argv[2]) != MRBBC_STR) mrbbc_raise("TypeError", "JSON text is not a String");
+  s = str_of(&argv[2]);
+  if (int_of(&argv[1]) == 1) {
+    size_t n = 0;
+    char *text;
+    long i, span;
+    for (i = 0; i < s->len; i += span) {
+      span = utf8_span(s->p + i, s->len - i);
+      if (span <= 0) {
+        rc_fput(dst, nil_value());
+        return;
+      }
+    }
+    text = mrbbc_json_host->quote(s->p, (size_t)s->len, &n);
+    if (text == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    rc_fput(dst, new_str_value(text, (long)n));
+    free(text);
+  } else {
+    char error[512];
+    JsonRead j;
+    MV roots[2];
+    MrbbcGCFrame frame;
+    void *doc = mrbbc_json_host->parse(s->p, (size_t)s->len, error, sizeof error);
+    if (doc == NULL) {
+      const char *m = strncmp(error, "JSON: ", 6) == 0 ? error + 6 : error;
+      rc_fput(dst, new_str_value(m, (long)strlen(m)));
+      return;
+    }
+    j.doc = doc;
+    j.at = 0;
+    j.symbolize = tag_of(&argv[3]) == MRBBC_TRUE;
+    j.max = (long)int_of(&argv[4]);
+    j.deep = 0;
+    mrbbc_gc_enter(&frame, roots, 2);
+    json_read(&roots[0], &j, 0);
+    mrbbc_json_host->done(doc);
+    if (j.deep > 0) rc_fput(dst, int_value(j.deep));
+    else {
+      rc_fput(&roots[1], new_ary_value(1));
+      mrbbc_ary_push(&roots[1], &roots[0]);
+      rc_fput(dst, roots[1]);
+    }
+    mrbbc_gc_leave(&frame);
+  }
+}
+
 /* The child process calls by name (the lowering's mrbbc_process_send): argv is the receiver then argc arguments, and the
  * keyword hash after them when kw is 1. Kernel's ` (one String), system and spawn (self calls: the receiver is not looked
  * at), Process's pid, last_status, wait, waitpid, wait2 and spawn, Open3's capture2, capture2e and capture3, and a
@@ -34055,6 +34648,13 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
     else no_method(name, recv);
     return;
   }
+#if MRBBC_LIBUV
+  if (argc == 0 && kw == 0 && strcmp(name, "pid") == 0 && tag_of(recv) == MRBBC_OBJ && ivar_defined(recv, "file_fd")) {
+    long pid = fd_ivar(recv, "io_pid", 0); /* IO#pid: an IO.popen's child */
+    rc_fput(dst, pid > 0 ? int_value(pid) : nil_value());
+    return;
+  }
+#endif
   if (!kernel) {
     int process = tag_of(recv) == MRBBC_CLS && sys_is(recv, "Process");
     int open3 = tag_of(recv) == MRBBC_CLS && strcmp(cls_of(recv)->name, "Open3") == 0;
@@ -44851,7 +45451,7 @@ void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
   long i;
   if (tag_of(recv) != MRBBC_STR) {
 #if MRBBC_LIBUV
-    io = tag_of(recv) == MRBBC_OBJ && strcmp(obj_of(recv)->cls->name, "File") == 0;
+    io = tag_of(recv) == MRBBC_OBJ && (strcmp(obj_of(recv)->cls->name, "File") == 0 || ivar_defined(recv, "file_fd"));
 #endif
     if (!io) no_method("each_line", recv);
   }
@@ -44878,7 +45478,29 @@ void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     MV closed, empty;
     mrbbc_getiv(&closed, &r[0], "file_closed");
     if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
-    file_rest(&r[2], &r[0]);
+    if (ivar_defined(&r[0], "file_fd") && tag_of(&r[3]) == MRBBC_STR && str_of(&r[3])->len == 1 && str_of(&r[3])->p[0] == '\n') {
+      /* a line at a time, each as soon as it is there (a child's output) */
+      for (;;) {
+        rc_fput(&r[6], r[0]);
+        fd_file_send(&r[7], &r[6], 0, "gets");
+        if (tag_of(&r[7]) == MRBBC_NIL) break;
+        if (chomp && str_of(&r[7])->p[str_of(&r[7])->len - 1] == '\n') {
+          long len = str_of(&r[7])->len - 1;
+          if (len > 0 && str_of(&r[7])->p[len - 1] == '\r') len--;
+          mrbbc_str_resize(&r[7], len);
+        }
+        rc_fput(&r[6], nil_value());
+        mrbbc_yield(&r[5], &r[1], &r[6], 1);
+        if (mrbbc_unwinding()) break;
+      }
+      rc_fput(dst, r[0]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    if (ivar_defined(&r[0], "file_fd")) {
+      rc_fput(&r[6], r[0]);
+      fd_file_send(&r[2], &r[6], 0, "read");
+    } else file_rest(&r[2], &r[0]);
     if (tag_of(&r[2]) != MRBBC_STR) mrbbc_raise("IOError", "not opened for reading");
     empty = new_str_value("", 0);
     mrbbc_setiv(&r[0], "file_data", &empty);

@@ -10,11 +10,12 @@ import sys
 from collections import defaultdict
 
 N, M = 10000, 100
-# text on the line: (bytes loaded, bytes stored, access width for cachegrind or None)
+# text on the line: (bytes loaded, bytes stored, access width for cachegrind or None), or several of them, one for each form of the code
 KERNELS = {
     "double sum(": (8 * N, 0, 8),
-    # y[i], x[i] and the constant k, which the copy inlined into main reloads from the constant pool
-    "void saxpy(": (3 * 4 * N, 4 * N, 4),
+    # y[i] and x[i] in vectors of 16 bytes, and once the vector of k; or (QBE) one by one, and the constant k, which the copy
+    # inlined into main reloads from the constant pool
+    "void saxpy(": [(2 * 4 * N + 16, 4 * N, 16), (3 * 4 * N, 4 * N, 4)],
     "s += a[i * n + k] * b[k * n + j];": (2 * 8 * M**3, 0, 8),
     "c[i * n + j] = s;": (0, 8 * M**2, 8),
     "void bytes_set(": (0, N, 1),
@@ -56,9 +57,11 @@ def main():
     assert events == ["Ir", "Dlb", "Dsb", "Slb", "Ssb", "Du"], events
     cg = read(sys.argv[3], src)[1] if len(sys.argv) > 3 else None
     ok = True
-    for key, (load, store, width) in KERNELS.items():
+    for key, forms in KERNELS.items():
         (ln,) = [i + 1 for i, t in enumerate(text) if key in t]
         row = got[ln]
+        forms = forms if isinstance(forms, list) else [forms]
+        load, store, width = next((f for f in forms if (row["Dlb"], row["Dsb"]) == f[:2]), forms[0])
         good = (row["Dlb"], row["Dsb"], row["Du"]) == (load, store, 0)
         report = f"line {ln:3} load {row['Dlb']:>9} (hand {load:>9}) store {row['Dsb']:>7} (hand {store:>7})"
         if cg is not None and width:

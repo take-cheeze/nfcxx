@@ -1,0 +1,51 @@
+# A function that calls setjmp: its values have slots of their own, since the second return reads what the way from the first one
+# to the longjmp has no more use for.
+
+export
+function w $f(l %buf, l %a, l %b, l %c) {
+@start
+	%p =l mul %a, 3
+	%q =l mul %b, 5
+	%s =l mul %c, 7
+	%t =l add %p, %b
+	%u =l add %q, %c
+	%v =l add %s, %a
+	%x =l xor %p, %c
+	%r =w call $_setjmp(l %buf)
+	jnz %r, @again, @first
+@first
+	%a1 =l call $next()
+	%a2 =l call $next()
+	%a3 =l call $next()
+	%a4 =l call $next()
+	%a5 =l call $next()
+	%a6 =l call $next()
+	%a7 =l call $next()
+	%a8 =l call $next()
+	call $use(l %a1, l %a2, l %a3, l %a4)
+	call $use(l %a5, l %a6, l %a7, l %a8)
+	call $use(l %a1, l %a3, l %a5, l %a7)
+	call $longjmp(l %buf, w 1)
+	hlt
+@again
+	call $use(l %p, l %q, l %s, l %t)
+	call $use(l %u, l %v, l %x, l %a)
+	ret 0
+}
+
+# >>> driver
+# #include <setjmp.h>
+# #include <stdio.h>
+# extern int f(void *, long, long, long);
+# long next(void) { static long n; return ++n; }
+# void use(long a, long b, long c, long d) { printf("%ld %ld %ld %ld\n", a, b, c, d); }
+# int main() { jmp_buf b; return f(b, 10, 20, 30); }
+# <<<
+
+# >>> output
+# 1 2 3 4
+# 5 6 7 8
+# 1 3 5 7
+# 30 100 210 50
+# 130 220 0 10
+# <<<

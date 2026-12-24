@@ -1,4 +1,4 @@
-# ISA_INLINE for the program's own classes (isa_class_apart): a String, an Array, a Hash and an Integer are of none that stands apart from
+# ISA_INLINE for the program's own classes (class_test): a String, an Array, a Hash and an Integer are of none that stands apart from
 # them, an instance of exactly the class is, and the rest walk the superclasses.
 class Node; end
 class Leaf < Node; end

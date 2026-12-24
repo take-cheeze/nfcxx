@@ -1,0 +1,280 @@
+== fetchGit url = "WEB/main.git"; 
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; exportIgnore = true;
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; exportIgnore = false;
+sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; submodules = true;
+sha256-N6dnxHEuxojxImF8byfPd2Uk5fKEa2mVoyFmD4/3Bt0= source 2 1
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub(.gitattributes:b240 .gitmodules:d515 deep(deep.txt:6489) sub.txt:a929) subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; submodules = true; exportIgnore = true;
+error: exportIgnore and submodules are not supported together yet
+
+== fetchGit url = "WEB/main.git"; shallow = false;
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; lfs = true;
+sha256-j05wNsxrN+bakH8BUdLzcti9jk5gImMTGe+Mn8gprCU= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:5e46 inside() rules(keep:4355) run.big:5e46 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; lfs = true; exportIgnore = false;
+sha256-jw5p7IG3rdMNtCLQNkn8qxpjqzLMW4dWCpp5E+I/uDs= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:5e46 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:5e46 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; name = "other-name";
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= other-name 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; ref = "main"; rev = "OTHER"; allRefs = true;
+sha256-NJZ6brt9lF6ySmY6rUZDVWHt/vTJhiEztUwRR80WLn8= source 3 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() other:01ba rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; ref = "refs/other/x";
+sha256-NJZ6brt9lF6ySmY6rUZDVWHt/vTJhiEztUwRR80WLn8= source 3 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() other:01ba rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; unknown = 1;
+error: input attribute 'unknown' not supported by scheme 'git'
+
+== fetchGit url = "WEB/main.git"; lfs = 1;
+error: input attribute 'lfs' is not a Boolean
+
+== fetchGit url = "WEB/main.git"; publicKey = "KEY1";
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; publicKey = "KEY2";
+error: Commit signature verification on commit SIGNED failed
+
+== fetchGit url = "WEB/main.git"; rev = "UNSIGNED"; publicKey = "KEY1";
+error: Commit signature verification on commit UNSIGNED failed
+
+== fetchGit url = "WEB/main.git"; publicKeys = [ { type = "ssh-ed25519"; key = "KEY2"; } { type = "ssh-ed25519"; key = "KEY1"; } ];
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; verifyCommit = true;
+error: Commit signature verification on commit SIGNED failed
+
+== fetchGit url = "WEB/main.git"; verifyCommit = false; publicKey = "KEY2";
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/main.git"; keytype = "ssh-rsa"; publicKey = "KEY1";
+error: Commit signature verification on commit SIGNED failed
+
+== fetchGit url = "file://DIR/main"; rev = "SIGNED"; 
+sha256-XnEqWyE2m6NljGQTmKfj8U9/Y2wDq43uHCBkY87GSC0= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 sub() subst:2070 text.crlf:9111
+== fetchGit url = "file://DIR/main"; rev = "SIGNED"; exportIgnore = true;
+sha256-XnEqWyE2m6NljGQTmKfj8U9/Y2wDq43uHCBkY87GSC0= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; 
+sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; exportIgnore = true;
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; exportIgnore = false;
+sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; submodules = true;
+sha256-N6dnxHEuxojxImF8byfPd2Uk5fKEa2mVoyFmD4/3Bt0= source - 1
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub(.gitattributes:b240 .gitmodules:d515 deep(deep.txt:6489) sub.txt:a929) subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; submodules = true; exportIgnore = true;
+error: exportIgnore and submodules are not supported together yet
+
+== fetchTree url = "WEB/main.git"; shallow = false;
+sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; lfs = true;
+sha256-jw5p7IG3rdMNtCLQNkn8qxpjqzLMW4dWCpp5E+I/uDs= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:5e46 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:5e46 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; lfs = true; exportIgnore = false;
+sha256-jw5p7IG3rdMNtCLQNkn8qxpjqzLMW4dWCpp5E+I/uDs= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:5e46 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:5e46 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; name = "other-name";
+error: argument 'name' isn’t supported in call to 'fetchTree'
+
+== fetchTree url = "WEB/main.git"; ref = "main"; rev = "OTHER"; allRefs = true;
+sha256-T0GfgzJ9Xm0VxckSFLw3s19UInP9R2p/iuZAI/EAezM= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ other:01ba rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; ref = "refs/other/x";
+sha256-T0GfgzJ9Xm0VxckSFLw3s19UInP9R2p/iuZAI/EAezM= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ other:01ba rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; unknown = 1;
+error: input attribute 'unknown' not supported by scheme 'git'
+
+== fetchTree url = "WEB/main.git"; lfs = 1;
+error: input attribute 'lfs' is not a Boolean
+
+== fetchTree url = "WEB/main.git"; publicKey = "KEY1";
+sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; publicKey = "KEY2";
+error: Commit signature verification on commit SIGNED failed
+
+== fetchTree url = "WEB/main.git"; rev = "UNSIGNED"; publicKey = "KEY1";
+error: Commit signature verification on commit UNSIGNED failed
+
+== fetchTree url = "WEB/main.git"; publicKeys = [ { type = "ssh-ed25519"; key = "KEY2"; } { type = "ssh-ed25519"; key = "KEY1"; } ];
+sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; verifyCommit = true;
+error: Commit signature verification on commit SIGNED failed
+
+== fetchTree url = "WEB/main.git"; verifyCommit = false; publicKey = "KEY2";
+sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/main.git"; keytype = "ssh-rsa"; publicKey = "KEY1";
+error: Commit signature verification on commit SIGNED failed
+
+== fetchTree url = "file://DIR/main"; rev = "SIGNED"; 
+sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "file://DIR/main"; rev = "SIGNED"; exportIgnore = true;
+sha256-XnEqWyE2m6NljGQTmKfj8U9/Y2wDq43uHCBkY87GSC0= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/private/main.git";
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/plain/main.git";
+sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 inside() rules(keep:4355) run.big:6847 slash(f:4355) sub() subst:2070 text.crlf:9111
+== prefetch 
+{"hash": "sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU=", "locked": {"lastModified": 1704164645, "ref": "refs/heads/main", "rev": "SIGNED", "revCount": 2, "type": "git", "url": "WEB/main.git"}}
+git+file:///r
+== prefetch ?exportIgnore=1
+{"hash": "sha256-2NZO/GOCoSDxSNGElCXlpTsWAUpx1NlUuIhyzUiJXPE=", "locked": {"exportIgnore": true, "lastModified": 1704164645, "ref": "refs/heads/main", "rev": "SIGNED", "revCount": 2, "type": "git", "url": "WEB/main.git"}}
+git+file:///r?exportIgnore=1
+== prefetch ?submodules=1
+{"hash": "sha256-N6dnxHEuxojxImF8byfPd2Uk5fKEa2mVoyFmD4/3Bt0=", "locked": {"lastModified": 1704164645, "ref": "refs/heads/main", "rev": "SIGNED", "revCount": 2, "submodules": true, "type": "git", "url": "WEB/main.git"}}
+git+file:///r?submodules=1
+== prefetch ?submodules=0
+{"hash": "sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU=", "locked": {"lastModified": 1704164645, "ref": "refs/heads/main", "rev": "SIGNED", "revCount": 2, "submodules": false, "type": "git", "url": "WEB/main.git"}}
+git+file:///r
+== prefetch ?lfs=1
+{"hash": "sha256-jw5p7IG3rdMNtCLQNkn8qxpjqzLMW4dWCpp5E+I/uDs=", "locked": {"lastModified": 1704164645, "lfs": true, "ref": "refs/heads/main", "rev": "SIGNED", "revCount": 2, "type": "git", "url": "WEB/main.git"}}
+git+file:///r?lfs=1
+== prefetch ?allRefs=1&rev=OTHER
+{"hash": "sha256-T0GfgzJ9Xm0VxckSFLw3s19UInP9R2p/iuZAI/EAezM=", "locked": {"allRefs": true, "lastModified": 1704164645, "ref": "refs/heads/main", "rev": "OTHER", "revCount": 3, "type": "git", "url": "WEB/main.git"}}
+git+file:///r?rev=OTHER
+== prefetch ?shallow=1
+{"hash": "sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU=", "locked": {"lastModified": 1704164645, "ref": "refs/heads/main", "rev": "SIGNED", "shallow": true, "type": "git", "url": "WEB/main.git"}}
+git+file:///r?shallow=1
+== prefetch ?verifyCommit=1&publicKey=KEY1
+{"hash": "sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU=", "locked": {"lastModified": 1704164645, "publicKey": "KEY1", "ref": "refs/heads/main", "rev": "SIGNED", "revCount": 2, "type": "git", "url": "WEB/main.git", "verifyCommit": true}}
+git+file:///r?keytype=ssh-ed25519&publicKey=KEY1&verifyCommit=1
+== prefetch ?publicKey=KEY2
+error: Commit signature verification on commit SIGNED failed
+git+file:///r?keytype=ssh-ed25519&publicKey=KEY2
+== references
+git+file:///r?name=x
+git+file:///r?keytype=ssh-ed25519&publicKey=k
+git+file:///r
+git+file:///r?dir=b&ref=a&submodules=1
+== more
+== fetchGit url = "file://DIR/main"; rev = "SIGNED"; submodules = true;
+sha256-N6dnxHEuxojxImF8byfPd2Uk5fKEa2mVoyFmD4/3Bt0= source 2 1
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub(.gitattributes:b240 .gitmodules:d515 deep(deep.txt:6489) sub.txt:a929) subst:2070 text.crlf:9111
+== fetchGit url = "file://DIR/main"; rev = "SIGNED"; lfs = true;
+sha256-AFIK+PZsBYDWTMrhaH5sBdPG2IUPY7LNAojjMgCtxP0= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:5e46 inside() rules(keep:4355) run.big:5e46 sub() subst:2070 text.crlf:9111
+== fetchGit url = "WEB/private/main.git"; lfs = true;
+sha256-j05wNsxrN+bakH8BUdLzcti9jk5gImMTGe+Mn8gprCU= source 2 
+.gitattributes:cf0a .gitmodules:e92d file.big:5e46 inside() rules(keep:4355) run.big:5e46 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchTree url = "WEB/plain/main.git";
+sha256-0RRTyLj9Ogv7tdhc+bORncGBayxaslbkvLV5pr9EekU= source - 
+.gitattributes:cf0a .gitmodules:e92d file.big:6847 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:6847 secret:4355 slash(f:4355) sub() subst:2070 text.crlf:9111
+== fetchGit url = "ssh://git@example.orgDIR/main.git"; lfs = true; submodules = true;
+sha256-VNKw3qRqBbVVHchuF+ozPZQG3zBKSPLfi+YgZxI5xA0= source 2 1
+.gitattributes:cf0a .gitmodules:e92d file.big:5e46 folder(f:4355) inside(f:4355) link@ rules(.gitattributes:e61f drop:4355 keep:4355) run.big:5e46 secret:4355 slash(f:4355) sub(.gitattributes:b240 .gitmodules:d515 deep(deep.txt:6489) sub.txt:a929) subst:2070 text.crlf:9111
+git-lfs-authenticate DIR/main.git download
+== fetchTree url = "WEB/local.git"; submodules = true;
+error: submodule 'deep' of 'WEB/local.git' has the local URL 'file://DIR/deep.git'
+
+== flake 
+#sub: []
+#big: "version https://git-lfs.github.com/spec/v1\noid sha256:5e46266be5fda8508117bfafcbb22d0e177a3b476ed603a39e47f1586b2ef4a3\nsize 4\n"
+#on: false
+?submodules=1#sub: [".gitattributes",".gitmodules","deep","sub.txt"]
+?submodules=0#sub: []
+?exportIgnore=1#on: false
+as an input: []
+
+{"locked": {"lastModified": 1704164645, "narHash": "sha256-e/S6T2Q9wqlEe5x3hPVeVmwul6ZU7/Ehkxw7PWF0e/k=", "ref": "refs/heads/main", "rev": "HEAD", "revCount": 3, "type": "git", "url": "WEB/main.git"}, "original": {"type": "git", "url": "WEB/main.git"}}
+== flake inputs.self.submodules = true;
+#sub: [".gitattributes",".gitmodules","deep","sub.txt"]
+#big: "version https://git-lfs.github.com/spec/v1\noid sha256:5e46266be5fda8508117bfafcbb22d0e177a3b476ed603a39e47f1586b2ef4a3\nsize 4\n"
+#on: true
+?submodules=1#sub: [".gitattributes",".gitmodules","deep","sub.txt"]
+?submodules=0#sub: [".gitattributes",".gitmodules","deep","sub.txt"]
+?exportIgnore=1#on: error: exportIgnore and submodules are not supported together yet
+as an input: [".gitattributes",".gitmodules","deep","sub.txt"]
+
+{"locked": {"lastModified": 1704164645, "narHash": "sha256-sNIUEl1fbe8kt67rhB/MGOvWlqzTBCmIn+DPODoJ3r4=", "ref": "refs/heads/main", "rev": "HEAD", "revCount": 4, "submodules": true, "type": "git", "url": "WEB/main.git"}, "original": {"type": "git", "url": "WEB/main.git"}}
+== flake inputs.self.lfs = true;
+#sub: []
+#big: "big\n"
+#on: false
+?submodules=1#sub: [".gitattributes",".gitmodules","deep","sub.txt"]
+?submodules=0#sub: []
+?exportIgnore=1#on: false
+as an input: []
+
+{"locked": {"lastModified": 1704164645, "lfs": true, "narHash": "sha256-K8Ecpx5hj5YpOSoF5PqL2mOu5FyMAmXgo/jdrNqDW98=", "ref": "refs/heads/main", "rev": "HEAD", "revCount": 5, "type": "git", "url": "WEB/main.git"}, "original": {"type": "git", "url": "WEB/main.git"}}
+== flake inputs.self = { submodules = true; lfs = true; };
+#sub: [".gitattributes",".gitmodules","deep","sub.txt"]
+#big: "big\n"
+#on: true
+?submodules=1#sub: [".gitattributes",".gitmodules","deep","sub.txt"]
+?submodules=0#sub: [".gitattributes",".gitmodules","deep","sub.txt"]
+?exportIgnore=1#on: error: exportIgnore and submodules are not supported together yet
+as an input: [".gitattributes",".gitmodules","deep","sub.txt"]
+
+{"locked": {"lastModified": 1704164645, "lfs": true, "narHash": "sha256-bjYpdiR9SI+/Hb0u4hGWoU8KmVtO0GQl3ckbsr6FD2Q=", "ref": "refs/heads/main", "rev": "HEAD", "revCount": 6, "submodules": true, "type": "git", "url": "WEB/main.git"}, "original": {"type": "git", "url": "WEB/main.git"}}
+== flake inputs.self.submodules = false;
+#sub: []
+#big: "version https://git-lfs.github.com/spec/v1\noid sha256:5e46266be5fda8508117bfafcbb22d0e177a3b476ed603a39e47f1586b2ef4a3\nsize 4\n"
+#on: false
+?submodules=1#sub: []
+?submodules=0#sub: []
+?exportIgnore=1#on: false
+as an input: []
+
+{"locked": {"lastModified": 1704164645, "narHash": "sha256-rKlT4I6/77xSJgHpJMTl6KFqs/LQXIuZ+0Ism9OGDi8=", "ref": "refs/heads/main", "rev": "HEAD", "revCount": 7, "submodules": false, "type": "git", "url": "WEB/main.git"}, "original": {"type": "git", "url": "WEB/main.git"}}
+== flake inputs.self.other = true;
+#sub: error: flake 'self' attribute 'other' is not supported
+#big: error: flake 'self' attribute 'other' is not supported
+#on: error: flake 'self' attribute 'other' is not supported
+?submodules=1#sub: error: flake 'self' attribute 'other' is not supported
+?submodules=0#sub: error: flake 'self' attribute 'other' is not supported
+?exportIgnore=1#on: error: flake 'self' attribute 'other' is not supported
+as an input: error: flake 'self' attribute 'other' is not supported
+error: flake 'self' attribute 'other' is not supported
+
+== flake inputs.self.url = "x";
+#sub: error: flake 'self' attribute 'url' is not supported
+#big: error: flake 'self' attribute 'url' is not supported
+#on: error: flake 'self' attribute 'url' is not supported
+?submodules=1#sub: error: flake 'self' attribute 'url' is not supported
+?submodules=0#sub: error: flake 'self' attribute 'url' is not supported
+?exportIgnore=1#on: error: flake 'self' attribute 'url' is not supported
+as an input: error: flake 'self' attribute 'url' is not supported
+error: flake 'self' attribute 'url' is not supported
+
+== flake inputs.self.submodules = 1;
+#sub: error: input attribute 'submodules' is not a Boolean
+#big: error: input attribute 'submodules' is not a Boolean
+#on: error: input attribute 'submodules' is not a Boolean
+?submodules=1#sub: error: input attribute 'submodules' is not a Boolean
+?submodules=0#sub: error: input attribute 'submodules' is not a Boolean
+?exportIgnore=1#on: error: input attribute 'submodules' is not a Boolean
+as an input: error: input attribute 'submodules' is not a Boolean
+error: input attribute 'submodules' is not a Boolean
+
+== flake inputs.self.follows = "x";
+#sub: error: flake 'self' attribute 'follows' is not supported
+#big: error: flake 'self' attribute 'follows' is not supported
+#on: error: flake 'self' attribute 'follows' is not supported
+?submodules=1#sub: error: flake 'self' attribute 'follows' is not supported
+?submodules=0#sub: error: flake 'self' attribute 'follows' is not supported
+?exportIgnore=1#on: error: flake 'self' attribute 'follows' is not supported
+as an input: error: flake 'self' attribute 'follows' is not supported
+error: flake 'self' attribute 'follows' is not supported
+
