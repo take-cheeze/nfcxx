@@ -28,7 +28,7 @@ module NfcxxCuCpp2Args
 
   ROOT = File.expand_path("..", __dir__)
   # the C++ standards before C++20 (the bash's case on $std in the module block)
-  OLD_STANDARDS = %w[--c++98 --c++03 --c++11 --c++14 --c++17].freeze
+  OLD_STANDARDS = %w[--c++98 --c++03 --c++11 --c++14 --c++17 --gnu++98 --gnu++03 --gnu++11 --gnu++14 --gnu++17].freeze
 
   # the check cannot tell the bash's message (a realpath error other than "no such file", or an unreadable source): the oracle
   class Undecided < StandardError; end

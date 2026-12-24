@@ -697,7 +697,9 @@ module NfcxxBody
     # the front end is started by the shell in the base directory: a missing binary is its error, status 127
     raise Exit.new(127, "No such file or directory - #{cpfe}\n") unless File.executable?(cpfe)
     tmp = temp_dir("tmp")
-    posix = `uname -s`.chomp == "Darwin" ? %w[-D_DARWIN_C_SOURCE -U__BLOCKS__] : %w[-D_POSIX_SOURCE]
+    darwin = `uname -s`.chomp == "Darwin"
+    posix = darwin ? %w[-D_DARWIN_C_SOURCE -U__BLOCKS__] : %w[-D_POSIX_SOURCE]
+    posix += PathbOptions.strict_ansi(v("std"), darwin)
     eh_tls = File.file?(File.join(edg_base, "eh-tls")) ? ["--nfcxx_eh_thread_local"] : []
     opts = {
       "edg" => edg, "base" => base, "root" => ROOT, "freestanding" => v("freestanding"), "std" => v("std"),
@@ -792,7 +794,7 @@ module NfcxxBody
       o = File.join(ctmp, "#{n}.o")
       t = trace_start
       if v("backend") == "pathb"
-        prc = pathb_cc(pb_flags + ["-std=c11", *a("cflags"), c, "-o", o])
+        prc = pathb_cc(pb_flags + ["-std=gnu17", *a("cflags"), c, "-o", o])
         if prc != 0
           fail_fallback(c, prc)
         end
@@ -967,7 +969,7 @@ module NfcxxBody
       b = File.basename(f)
       dst = b.sub(/\.[^.]*\z/, ".o")
       dst = v("out") if v("outset") == "1"
-      prc = pathb_cc(pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts"), f, "-o", dst])
+      prc = pathb_cc(pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts"), f, "-o", dst])
       fail_fallback(f, prc) unless prc == 0
     end
     cache_store(v("out")) if @cache_entry && a("srcs").size == 1
@@ -1006,7 +1008,7 @@ module NfcxxBody
         pobjs << o
       end
     end
-    common_pb = pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts")]
+    common_pb = pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts")]
     # -flto with sources on the link's command line: their objects are this command's own temporaries, so they are slim
     # (docs/notes/pathb-lto.md, "Slim objects": the front end's time only) unless the command or the environment chose.
     # A unit whose code the back end refuses is then found at the link, which falls back as a refused compile does
@@ -1138,7 +1140,7 @@ module NfcxxBody
     @a["userinc"] = []
     @a["modopts"] = a("modopts")
     @a["diag_opts"] = a("diag_opts")
-    @a["inst_opts"] = a("inst_opts")
+    @a["inst_opts"] = PathbOptions.strict_ansi(v("std"), `uname -s`.chomp == "Darwin") + a("inst_opts")
     link_args
     eccp_out = v("out")
     eccp_plan_run(eccp_bin, eccp_out, eccp_dir, moves)

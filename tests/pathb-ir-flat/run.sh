@@ -156,6 +156,7 @@ check() {
     *)
       compare "$1.a" "$2" --prune-unused --inline --max-callee=0 --max-growth=0 --tiers=
       compare "$1.b" "$2" --prune-unused --inline --max-growth=1.0 --max-callee=40 --max-tiny=0 --max-depth=2
+      compare "$1.p" "$2" --prune-unused --inline --max-plain-growth=0.5
       ;;
   esac
   compare "$1" "$2" --prune-unused

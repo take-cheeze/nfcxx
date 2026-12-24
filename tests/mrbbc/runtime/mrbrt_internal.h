@@ -809,6 +809,15 @@ static inline int is_ary(const MV *v) {
   return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_ARY;
 #endif
 }
+/* tag_of(v) == MRBBC_HASH, as is_str */
+static inline int is_hash(const MV *v) {
+#if MRBBC_VALUE == 16
+  return v->tag == MRBBC_HASH;
+#else
+  MRBBC_WORD w = v->w;
+  return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_HASH;
+#endif
+}
 /* whether a and b are both Integers held in the value itself (no boxed one): int_of reads them without a load */
 static inline int both_small_int(const MV *a, const MV *b) {
 #if MRBBC_VALUE == 16

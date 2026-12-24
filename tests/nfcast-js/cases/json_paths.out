@@ -1,0 +1,66 @@
+"0" 0 number
+"-0" -0
+"7" 7 number
+"-7" -7 number
+"10" 10 number
+"01" SyntaxError
+"-01" SyntaxError
+"-" SyntaxError
+"00" SyntaxError
+"123456789012345" 123456789012345 number
+"-12345678901234" -12345678901234 number
+"999999999999999" 999999999999999 number
+"1234567890123456" 1234567890123456 number
+"12345678901234567890" 12345678901234567000 number
+"1.5" 1.5 number
+"1." SyntaxError
+".5" SyntaxError
+"1e3" 1000 number
+"1E-2" 0.01 number
+"0.10" 0.1 number
+"0e1" 0 number
+"1 " 1 number
+" 2" 2 number
+"1x" SyntaxError
+"--1" SyntaxError
+"+1" SyntaxError
+"1-" SyntaxError
+"[1,2,]" SyntaxError
+"[1 2]" SyntaxError
+"[0,-0,1e2,3]" [0,0,100,3] 0,1,2,3
+"\"\"" "" string
+"\"a" SyntaxError
+"\"" SyntaxError
+"\"\\" SyntaxError
+"\"a\\\"b\"" "a\"b" string
+"\"\\u0041\\n\\/\"" "A\n/" string
+"\"a\tb\"" SyntaxError
+"\"\\x\"" SyntaxError
+"\"é😀\"" "é😀" string
+"{\"a\":1,\"a\":2}" {"a":2} a
+"{\"a\" :1 , \"b\": 2}" {"a":1,"b":2} a,b
+"{\"\\u0061\":1,\"a\":3}" {"a":3} a
+"{\"a\\nb\":1}" {"a\nb":1} a
+b
+"{\"a}" SyntaxError
+"{\"a\n\":1}" SyntaxError
+"{a:1}" SyntaxError
+"{\"\":0}" {"":0} 
+"{\"2\":1,\"1\":2,\"x\":3,\"0\":4}" {"0":4,"1":2,"2":1,"x":3} 0,1,2,x
+"{\"__proto__\":5,\"length\":2}" {"__proto__":5,"length":2} __proto__,length
+"{\"a\":1" SyntaxError
+"{\"a\":1,}" SyntaxError
+200 {"id":7,"name":"n7","p":[1,2],"x1":null} {"id":8,"name":"n8","p":[1,2],"x2":null} id,name,p,x0
+8 own
+[0,0,1.5,null,1e+21,1000000000000000,123456789012345680,-5,null,null,null,"a\"b\\c\u0001 \ud800x","😀\udc00",""]
+{"1":"one","5":"five","a":"A","c":3,"d":"got"} {
+ "1": "one",
+ "5": "five",
+ "a": "A",
+ "c": 3,
+ "d": "got",
+ "z": 1
+}
+["cut",1,null,null]
+[1,"up",3]
+[1,2] {"0":0,"1":0} [1,2] {"q":"px"}

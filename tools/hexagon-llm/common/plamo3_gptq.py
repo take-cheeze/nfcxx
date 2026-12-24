@@ -1,4 +1,4 @@
-"""GPTQ for PLaMo 3's int4 layer matrices, group-wise (one fp32 scale per group of G input columns and output channel).
+"""GPTQ for PLaMo 3's int4 (or, with --bits 8, int8) layer matrices, group-wise (one fp32 scale per group of G input columns and output channel).
 
 The output is what plamo3_onnx.build_block(qsource=...) and export_chunks.py --qdir read: per layer <i>.npz with
 <key>_q (int8 codes [out, in], -8..7) and <key>_s (fp32 scales [in / G, out]) for key in qkv, o, gu, d.
@@ -158,7 +158,7 @@ def gptq_int4_group_torch(W, H, G, dev, damp=0.01):
     scales = torch.zeros((cols // G, out), dtype=torch.float64, device=dev)
     for g0 in range(0, cols, G):
         g1 = g0 + G
-        s = W[:, g0:g1].abs().amax(dim=1) / 7.0
+        s = W[:, g0:g1].abs().amax(dim=1) / QMAX
         s[s == 0] = 1.0
         scales[g0 // G] = s
         W1 = W[:, g0:g1]
@@ -168,7 +168,7 @@ def gptq_int4_group_torch(W, H, G, dev, damp=0.01):
             b1 = min(b0 + LAZY, G)
             for i in range(b0, b1):
                 w = W1[:, i]
-                q = torch.clamp(torch.round(w / s), -8, 7) * s
+                q = torch.clamp(torch.round(w / s), QMIN, QMAX) * s
                 Q[:, g0 + i] = q
                 err = (w - q) / Hi[i, i]
                 Err[:, i] = err
@@ -176,12 +176,13 @@ def gptq_int4_group_torch(W, H, G, dev, damp=0.01):
             W1[:, b1:] -= Err[:, b0:b1] @ Hi[b0:b1, b1:]
         W[:, g1:] -= Err @ Hinv[g0:g1, g1:]
     codes = torch.clamp(
-        torch.round(Q.reshape(out, cols // G, G) / scales.T[:, :, None]), -8, 7
+        torch.round(Q.reshape(out, cols // G, G) / scales.T[:, :, None]), QMIN, QMAX
     ).reshape(out, cols)
     return codes.to(torch.int8).cpu().numpy(), scales.float().cpu().numpy()
 
 
 LAZY = 128
+QMAX, QMIN = 7, -8  # the code range: int4 by default, --bits 8 sets 127, -128
 
 
 def gptq_int4_group(W, H, G=128, damp=0.01):
@@ -201,7 +202,7 @@ def gptq_int4_group(W, H, G=128, damp=0.01):
     scales = np.zeros((cols // G, out), np.float64)
     for g0 in range(0, cols, G):
         g1 = g0 + G
-        s = np.abs(W[:, g0:g1]).max(axis=1) / 7.0
+        s = np.abs(W[:, g0:g1]).max(axis=1) / QMAX
         s[s == 0] = 1.0
         scales[g0 // G] = s
         W1 = W[:, g0:g1]
@@ -213,7 +214,7 @@ def gptq_int4_group(W, H, G=128, damp=0.01):
             b1 = min(b0 + LAZY, G)
             for i in range(b0, b1):
                 w = W1[:, i]
-                q = np.clip(np.round(w / s), -8, 7) * s
+                q = np.clip(np.round(w / s), QMIN, QMAX) * s
                 Q[:, g0 + i] = q
                 err = (w - q) / Hi[i, i]
                 Err[:, i] = err
@@ -223,7 +224,7 @@ def gptq_int4_group(W, H, G=128, damp=0.01):
     codes = np.zeros((out, cols), np.int8)
     for g0 in range(0, cols, G):
         codes[:, g0 : g0 + G] = np.clip(
-            np.round(Q[:, g0 : g0 + G] / scales[g0 // G][:, None]), -8, 7
+            np.round(Q[:, g0 : g0 + G] / scales[g0 // G][:, None]), QMIN, QMAX
         )
     return codes, scales.astype(np.float32)
 
@@ -265,6 +266,7 @@ def main() -> int:
         "--group", type=int, default=128, help="0: one scale per output channel"
     )
     ap.add_argument("--chunk", type=int, default=256)
+    ap.add_argument("--bits", type=int, default=4, help="code width (4: -8..7, 8: -128..127)")
     ap.add_argument(
         "--text", action="append", default=[], help="calibration text file (repeatable)"
     )
@@ -286,6 +288,8 @@ def main() -> int:
         "--head-rows", type=int, default=16384, help="lm_head rows per GPTQ pass"
     )
     a = ap.parse_args()
+    global QMAX, QMIN
+    QMAX, QMIN = 2 ** (a.bits - 1) - 1, -(2 ** (a.bits - 1))
     if a.ids:
         ids = np.load(a.ids)
     else:

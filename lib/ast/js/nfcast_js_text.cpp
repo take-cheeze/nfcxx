@@ -251,7 +251,7 @@ FN(string_pad) {
     fill = f->s;
   }
   if (n <= static_cast<double>(s.size()) || fill.empty()) return NRes::ret(sv(self));
-  if (n > 268435456.0) return S.error("RangeError", "Invalid string length");
+  if (n > static_cast<double>(kMaxStr)) return S.error("RangeError", "Invalid string length");
   std::size_t need = static_cast<std::size_t>(n) - s.size();
   std::u16string pad;
   while (pad.size() < need) pad += fill;
@@ -266,6 +266,7 @@ FN(string_concat) {
     Str* x;
     TRY(I.to_str(a.argv[i], x));
     r += x->s;
+    if (r.size() > kMaxStr) return S.error("RangeError", "Invalid string length");
   }
   return NRes::ret(str_of(I, r));
 }
@@ -293,7 +294,7 @@ FN(string_replace) {
       r += o->s;
     } else {
       const std::u16string& t = rep->s;
-      for (std::size_t i = 0; i < t.size(); i++) {
+      for (std::size_t i = 0; i < t.size() && r.size() <= kMaxStr; i++) {
         if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '$') r.push_back('$'), i++;
         else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '&') r += p, i++;
         else if (t[i] == '$' && i + 1 < t.size() && t[i + 1] == '`') r.append(s, 0, f), i++;
@@ -301,6 +302,7 @@ FN(string_replace) {
         else r.push_back(t[i]);
       }
     }
+    if (r.size() > kMaxStr) return S.error("RangeError", "Invalid string length");
     at = f + p.size();
     if (!data) break;
     if (p.empty()) {
@@ -309,6 +311,7 @@ FN(string_replace) {
     }
   }
   if (at <= s.size()) r += s.substr(at);
+  if (r.size() > kMaxStr) return S.error("RangeError", "Invalid string length");
   return NRes::ret(str_of(I, r));
 }
 
@@ -748,6 +751,11 @@ struct JsonOut {
   void quote(const std::u16string& s) {
     out.push_back('"');
     for (std::size_t i = 0; i < s.size(); i++) {
+      std::size_t run = i;
+      while (run < s.size() && s[run] >= 0x20 && s[run] != '"' && s[run] != '\\' && (s[run] < 0xd800 || s[run] >= 0xe000)) run++;
+      out.append(s, i, run - i);
+      i = run;
+      if (i == s.size()) break;
       char16_t c = s[i];
       switch (c) {
         case '"': out += u"\\\""; break;
@@ -811,7 +819,10 @@ struct JsonOut {
     switch (v.t) {
       case T_NULL: out += u"null"; return true;
       case T_BOOL: out += v.b ? u"true" : u"false"; return true;
-      case T_NUM: out += std::isfinite(v.n) ? I.num_to_str(v.n)->s.get() : std::u16string(u"null"); return true;
+      case T_NUM:
+        if (!std::isfinite(v.n)) out += u"null";
+        else if (!append_int(out, v.n)) out += I.num_to_str(v.n)->s.get();
+        return true;
       case T_BIGINT: return I.throw_type("Do not know how to serialize a BigInt");
       case T_STR: quote(as_str(v)->s); return true;
       case T_OBJ: break;
@@ -843,7 +854,9 @@ struct JsonOut {
         newline(depth);
         bool w;
         Value e;
-        if (I.get_prop(v, I.key_index(static_cast<std::uint32_t>(i)), e) < 0) return false;
+        const Array* a = o->cls == C_ARRAY && !o->is_proxy ? static_cast<Array*>(o) : nullptr;  // looked at each time: a toJSON can change it
+        if (a && i < a->elems.size() && !a->elems[i].is_uninit()) e = a->elems[i];
+        else if (I.get_prop(v, I.key_index(static_cast<std::uint32_t>(i)), e) < 0) return false;
         if (!value(e, w, Value::number(static_cast<double>(i)))) return false;
         if (!w) out += u"null";
       }
@@ -854,9 +867,12 @@ struct JsonOut {
       if (!I.own_keys(o, keys, true, true, false)) return false;
       out.push_back('{');
       bool any = false;
+      std::size_t at = 0;  // the keys come in the order of the properties, but for indices and what a toJSON changes
       for (Value k : keys) {
         Value e;
-        if (I.get_prop(v, I.key_of(as_str(k)), e) < 0) return false;
+        if (!o->is_proxy && at < o->props.size() && o->props[at].key == k.p && !(o->props[at].flags & P_ACCESSOR)) e = o->props[at].v;
+        else if (I.get_prop(v, I.key_of(as_str(k)), e) < 0) return false;
+        at++;
         std::size_t mark = out.size();
         if (any) out.push_back(',');
         newline(depth);
@@ -896,16 +912,22 @@ struct JsonIn {
     i += n;
     return true;
   }
+  // Where the characters of a string from I on that stand for themselves end.
+  std::size_t plain_end() const {
+    std::size_t e = i;
+    while (e < s.size() && s[e] != '"' && s[e] != '\\' && s[e] >= 0x20) e++;
+    return e;
+  }
   bool string(std::u16string& r) {
     i++;
     for (;;) {
       if (i >= s.size() || s[i] < 0x20) return fail();
+      std::size_t from = i;
+      i = plain_end();
+      r.append(s, from, i - from);
+      if (i >= s.size() || s[i] < 0x20) return fail();
       char16_t c = s[i++];
       if (c == '"') return true;
-      if (c != '\\') {
-        r.push_back(c);
-        continue;
-      }
       if (i >= s.size()) return fail();
       c = s[i++];
       switch (c) {
@@ -950,15 +972,25 @@ struct JsonIn {
         for (;;) {
           ws();
           if (i >= s.size() || s[i] != '"') return fail();
-          std::u16string k;
+          Str* k;
           Value v;
-          if (!string(k)) return false;
+          i++;
+          std::size_t end = plain_end();
+          if (end < s.size() && s[end] == '"') {
+            k = I.intern(std::u16string_view(s).substr(i, end - i));
+            i = end + 1;
+          } else {
+            i--;
+            std::u16string text;
+            if (!string(text)) return false;
+            k = I.intern(text);
+          }
           ws();
           if (i >= s.size() || s[i] != ':') return fail();
           i++;
           if (!value(v, sub)) return false;
-          Key key = I.key_of(I.intern(k));
-          if (!I.define_own(o, key, v, P_ALL)) return false;
+          Key key = I.key_of(k);
+          if (!I.add_known(o, k, v) && !I.define_own(o, key, v, P_ALL)) return false;
           if (sub && !I.define_own(as_obj(kids), key, inner, P_ALL)) return false;
           ws();
           if (i < s.size() && s[i] == ',') {
@@ -1010,29 +1042,39 @@ struct JsonIn {
       out = Value::null();
     } else {
       std::size_t b = i;
-      std::string t;
-      if (i < s.size() && s[i] == '-') t.push_back('-'), i++;
-      std::size_t d0 = i;
-      while (i < s.size() && s[i] >= '0' && s[i] <= '9') t.push_back(static_cast<char>(s[i++]));
-      if (i == d0 || (i - d0 > 1 && s[d0] == '0')) {
-        i = i == d0 ? i : d0 + 1;
-        if (i == b && i < s.size()) return fail();
-        return fail();
-      }
-      if (i < s.size() && s[i] == '.') {
-        t.push_back('.'), i++;
-        std::size_t f0 = i;
+      std::size_t e = i + (s[i] == '-');
+      std::uint64_t whole = 0;
+      while (e < s.size() && s[e] >= '0' && s[e] <= '9' && e - i < 16) whole = whole * 10 + (s[e++] - '0');
+      bool plain = e > i + (s[i] == '-') && e - i < 16 && (s[i + (s[i] == '-')] != '0' || e == i + (s[i] == '-') + 1) &&
+                   (e == s.size() || (s[e] != '.' && s[e] != 'e' && s[e] != 'E' && !(s[e] >= '0' && s[e] <= '9')));
+      if (plain) {  // an integer that a double holds
+        out = Value::number(s[i] == '-' ? -static_cast<double>(whole) : static_cast<double>(whole));
+        i = e;
+      } else {
+        std::string t;
+        if (i < s.size() && s[i] == '-') t.push_back('-'), i++;
+        std::size_t d0 = i;
         while (i < s.size() && s[i] >= '0' && s[i] <= '9') t.push_back(static_cast<char>(s[i++]));
-        if (i == f0) return fail();
+        if (i == d0 || (i - d0 > 1 && s[d0] == '0')) {
+          i = i == d0 ? i : d0 + 1;
+          if (i == b && i < s.size()) return fail();
+          return fail();
+        }
+        if (i < s.size() && s[i] == '.') {
+          t.push_back('.'), i++;
+          std::size_t f0 = i;
+          while (i < s.size() && s[i] >= '0' && s[i] <= '9') t.push_back(static_cast<char>(s[i++]));
+          if (i == f0) return fail();
+        }
+        if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+          t.push_back('e'), i++;
+          if (i < s.size() && (s[i] == '+' || s[i] == '-')) t.push_back(static_cast<char>(s[i++]));
+          std::size_t e0 = i;
+          while (i < s.size() && s[i] >= '0' && s[i] <= '9') t.push_back(static_cast<char>(s[i++]));
+          if (i == e0) return fail();
+        }
+        out = Value::number(strtod(t.c_str(), nullptr));
       }
-      if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
-        t.push_back('e'), i++;
-        if (i < s.size() && (s[i] == '+' || s[i] == '-')) t.push_back(static_cast<char>(s[i++]));
-        std::size_t e0 = i;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') t.push_back(static_cast<char>(s[i++]));
-        if (i == e0) return fail();
-      }
-      out = Value::number(strtod(t.c_str(), nullptr));
     }
     depth--;
     if (rec && ok) {

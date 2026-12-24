@@ -153,3 +153,4 @@ array_drop_coercion, array_flat_map_coercion, enum_flat_map_coercion, int_shift_
 The rterr/ programs whose .want is a conversion, frozen, index, shift, fiber or comparison message are CRuby's errors.
 nil_range, ensure_int, fiber_exception, fiber_transfer_errors, join_mruby_coercion, kwsplat_empty and local_jump_error_rescue are CRuby's runs (its `__to_int` and `&nil` lines aside).
 join_strs has CRuby's error message, and range_values its `(nil..nil)`; the rest of both is the pinned mruby's (sizes count bytes there).
+core_subclass_super and core_subclass_super_more are CRuby's run (mruby's Array#inspect answers "[...]" to a super in inspect, and its Array subclass takes no instance variable).

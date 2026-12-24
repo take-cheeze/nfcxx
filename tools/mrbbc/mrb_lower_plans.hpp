@@ -36,6 +36,19 @@ bool core_mixin_scope(const Shared &sh, const mrb::Irep &irep) {
   return false;
 }
 
+// Whether a super in the instance method may reach a builtin of Array or Hash: the method is of a program subclass of one, or
+// of a module in a program that has such a subclass.
+bool core_super_scope(const Shared &sh, const mrb::Irep &method) {
+  if (core_mixin_scope(sh, method)) return true;
+  const auto it = sh.lexical.find(&method);
+  if (it == sh.lexical.end() || it->second.empty()) return false;
+  std::string cref = it->second;
+  std::replace(cref.begin(), cref.end(), '|', ':');  // (type_class_prepare's key)
+  const auto chain = g_class_chain.find(cref);
+  if (chain == g_class_chain.end()) return !sh.hash_subclass_bodies.empty() || core_class_scope(sh, method);  // (not known)
+  return std::any_of(chain->second.begin(), chain->second.end(), [](const std::string &c) { return c == "Array" || c == "Hash"; });
+}
+
 // The last segment of a cref ("Outer::Inner", "A|B": "Inner", "B"): the name a superclass constant gives.
 std::string cref_last(const std::string &cref) {
   const std::size_t at = cref.find_last_of(":|");

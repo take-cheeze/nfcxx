@@ -1,4 +1,4 @@
-# Networks for scripts/onnx-nvdla.rb, quantized by onnxruntime, with what it answers.
+# Networks for scripts/onnx-nvdla.rb, quantized by onnxruntime, and by onnxsim if that is installed, with what onnxruntime answers.
 #   onnx_models.py OUTDIR
 # writes OUTDIR/NAME/{model.onnx,inputs.bin,reference.bin} and OUTDIR/refused/*.onnx, which have to be refused.
 #   onnx_models.py digits MODEL.onnx DATADIR OUTDIR
@@ -9,6 +9,7 @@
 import gzip
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import onnx
@@ -31,9 +32,11 @@ def answers(path, x, out):
     options = onnxruntime.SessionOptions()
     options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
     options.log_severity_level = 3
+    options.intra_op_num_threads = 1 # an image for each thread is much quicker
     session = onnxruntime.InferenceSession(model.SerializeToString(), options, providers=["CPUExecutionProvider"])
     name = session.get_inputs()[0].name
-    both = [session.run(names, {name: part[None]}) for part in x]
+    with ThreadPoolExecutor(min(16, os.cpu_count())) as pool:
+        both = list(pool.map(lambda part: session.run(names, {name: part[None]}), x))
     for file, values in (("inputs", np.stack([a[0].transpose(1, 2, 0) for a, _ in both])), ("reference", np.stack([b[0] for _, b in both]))):
         if values.dtype == np.uint8:
             values = (values.astype(np.int16) - 128).astype(np.int8)
@@ -51,10 +54,15 @@ if sys.argv[1] == "digits":
     sys.exit()
 
 if sys.argv[1] == "run":
-    answers(sys.argv[2], np.load(sys.argv[3]), sys.argv[4])
+    answers(sys.argv[2], np.load(sys.argv[3], mmap_mode="r"), sys.argv[4])
     sys.exit()
 
 from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
+
+try:
+    from quantize import quantize
+except ImportError:
+    quantize = None
 
 out = sys.argv[1]
 rng = np.random.default_rng(1)
@@ -75,7 +83,7 @@ def network(shape, layers):
         value = f"v{i}"
     graph = helper.make_graph(nodes, "net", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, *shape])],
                               [helper.make_tensor_value_info(value, TensorProto.FLOAT, None)], inits)
-    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+    return onnx.shape_inference.infer_shapes(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)) # the output's
 
 
 def conv(k, c, size, stride=1, pad=0, group=1):
@@ -136,6 +144,10 @@ for name, (shape, layers) in networks.items():
         quantize_static(f"{out}/{name}/float.onnx", f"{d}/model.onnx", Data(x[:40]), quant_format=form, activation_type=activation,
                         weight_type=QuantType.QInt8, per_channel=each)
         answers(f"{d}/model.onnx", x[40:], d)
+    if quantize:
+        os.makedirs(f"{out}/{name}-onnxsim")
+        onnx.save(quantize(onnx.load(f"{out}/{name}/float.onnx"), x[:40]), f"{out}/{name}-onnxsim/model.onnx")
+        answers(f"{out}/{name}-onnxsim/model.onnx", x[40:], f"{out}/{name}-onnxsim")
 
 # What cannot be done has to be said.
 os.makedirs(f"{out}/refused")

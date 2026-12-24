@@ -2,14 +2,14 @@
 # success.
 c usage-none "" "" ''
 c usage-bad "" "gcc" ''
+c usage-js "" "js" ''
 c usage-ruby "" "ruby" ''
 c lua-ok "" "lua" ''
-c js-ok "" "js" ''
-c built-exists "" "js" 'mkdir -p build/poly-host/js && : > build/poly-host/js/.built'
-c force-built "FORCE=1" "js" 'mkdir -p build/poly-host/js && : > build/poly-host/js/.built'
-c no-curl "" "js" 'rm -f "$SB/bin/curl"'
+c built-exists "" "lua" 'mkdir -p build/poly-host/lua && : > build/poly-host/lua/.built'
+c force-built "FORCE=1" "lua" 'mkdir -p build/poly-host/lua && : > build/poly-host/lua/.built'
+c no-curl "" "lua" 'rm -f "$SB/bin/curl"'
 c no-tar "" "lua" 'rm -f "$SB/bin/tar"'
-c no-gcc "" "js" 'rm -f "$SB/bin/gcc"'
+c no-gcc "" "lua" 'rm -f "$SB/bin/gcc"'
 c no-gpp "" "lua" 'rm -f "$SB/bin/g++"'
 c no-ar "" "lua" 'rm -f "$SB/bin/ar"'
 c lua-github-fails "" "lua" 'cat > "$SB/stubs/curl" <<"S"
@@ -19,7 +19,7 @@ case "$url" in *github*) exit 22;; esac
 [ -n "$out" ] && echo x > "$out"
 exit 0
 S'
-c curl-all-fail "" "js" 'cat > "$SB/stubs/curl" <<"S"
+c curl-all-fail "" "lua" 'cat > "$SB/stubs/curl" <<"S"
 exit 22
 S'
 c lua-gcc-fails "" "lua" 'cat > "$SB/stubs/gcc" <<"S"
@@ -29,9 +29,6 @@ c lua-gpp-fails "" "lua" 'cat > "$SB/stubs/g++" <<"S"
 echo "g++: error"; exit 1
 S'
 c lua-ar-fails "" "lua" 'cat > "$SB/stubs/ar" <<"S"
-exit 1
-S'
-c js-gcc-fails "" "js" 'cat > "$SB/stubs/gcc" <<"S"
 exit 1
 S'
 c lua-no-include "" "lua" 'cat > "$SB/stubs/tar" <<"S"

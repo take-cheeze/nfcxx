@@ -64,7 +64,7 @@ cases=(
   "sanitize-undefined-default:-fsanitize=undefined -c hello.cc"
   "sanitize-undefined-gcc:--backend=gcc hello.cc -fsanitize=undefined -o prog"
   "sanitize-address-link:-fsanitize=address hello.cc -o prog"
-  "sanitize-address-undefined-refused:-fsanitize=address,undefined -c hello.cc"
+  "sanitize-address-undefined:-fsanitize=address,undefined -c hello.cc"
   "sanitize-no-thread-refused:-fno-sanitize=thread -c hello.cc"
   "sanitize-no-undefined-refused:-fno-sanitize=undefined -c hello.cc"
   "sanitize-recover-refused:-fsanitize-recover=undefined -c hello.cc"
