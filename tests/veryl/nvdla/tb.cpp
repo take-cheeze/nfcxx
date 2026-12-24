@@ -1,0 +1,175 @@
+// The convolution against a naive one on plain [channel][row][column] arrays. Only pack_* and the output's lookup know the
+// memory layouts. With -DNATIVE the same cases run on the C++ itself, compiled for the host, which is quicker.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+#ifdef NATIVE
+extern "C" void conv(const int8_t *, const int8_t *, const int16_t *, int8_t *, int16_t w, int16_t h, int16_t line, int16_t surface,
+                     int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy, int16_t left, int16_t top, int16_t ow,
+                     int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip, uint8_t bias_shift, uint8_t shift, bool relu);
+#else
+#include "Vhls_conv.h"
+#include "../hls/tb.h"
+#endif
+#ifndef KERNELS
+#define KERNELS 1
+#endif
+
+static int8_t feature[4096], weight[WEIGHTS], out[4096];
+static int16_t operand[128];
+static std::mt19937 rng(1);
+static int pick(int low, int high) { return std::uniform_int_distribution<int>(low, high)(rng); }
+
+struct Layer {
+    int w, h, c, k, kw, kh, sx, sy, left, right, top, bottom, pad, clip, bias_shift, shift;
+    bool relu;
+    int line_gap, surface_gap; // atoms between lines and between surfaces
+    int line() const { return w + line_gap; }
+    int surface() const { return h * line() + surface_gap; }
+    int ow() const { return (left + w + right - kw) / sx + 1; }
+    int oh() const { return (top + h + bottom - kh) / sy + 1; }
+    int atoms() const { return (c + 7) / 8; }
+    int kernels() const { return (k + KERNELS - 1) / KERNELS * KERNELS; }
+    long steps() const { return (long)kernels() / KERNELS * ow() * oh() * kw * kh * atoms(); }
+    bool fits() const {
+        return left + w + right >= kw && top + h + bottom >= kh && surface() * atoms() * 8 <= (int)sizeof feature &&
+               kw * kh * atoms() * 8 * kernels() <= (int)sizeof weight && ow() * oh() * ((k + 7) / 8) * 8 <= (int)sizeof out &&
+               steps() <= 40000;
+    }
+};
+static long seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu, cases, total_steps, total_cycles, total_macs;
+static long overhead = -1;
+
+// v / 2**n to nearest, halves away from zero.
+static int64_t divide(int64_t v, int n) {
+    const int64_t d = (int64_t)1 << n;
+    int64_t q = v / d, rest = v % d;
+    if (2 * std::abs(rest) == d) (v < 0 ? seen_negative_tie : seen_tie)++;
+    if (2 * std::abs(rest) >= d) q += v < 0 ? -1 : 1;
+    return q;
+}
+static int64_t limit(int64_t v, int64_t low, int64_t high, long &below, long &above) {
+    if (v < low) return below++, low;
+    if (v > high) return above++, high;
+    return v;
+}
+
+static long call(const Layer &l) {
+#ifdef NATIVE
+    conv(feature, weight, operand, out, l.w, l.h, l.line(), l.surface(), l.atoms(), l.kernels(), l.kw, l.kh, l.sx, l.sy, l.left, l.top,
+         l.ow(), l.oh(), l.ow() * l.oh(), l.pad, l.clip, l.bias_shift, l.shift, l.relu);
+    return l.steps();
+#else
+    static Vhls_conv dut;
+    static bool started = false;
+    if (!started) reset(dut), started = true;
+    dut.i_w = l.w, dut.i_h = l.h, dut.i_atoms = l.atoms(), dut.i_kernels = l.kernels(), dut.i_kw = l.kw, dut.i_kh = l.kh;
+    dut.i_line = l.line(), dut.i_surface = l.surface(), dut.i_out_surface = l.ow() * l.oh();
+    dut.i_sx = l.sx, dut.i_sy = l.sy, dut.i_left = l.left, dut.i_top = l.top, dut.i_ow = l.ow(), dut.i_oh = l.oh();
+    dut.i_pad = l.pad, dut.i_clip = l.clip, dut.i_bias_shift = l.bias_shift, dut.i_shift = l.shift, dut.i_relu = l.relu;
+    const long cycles = run(dut, [&] {
+        const int f = dut.o_feature_addr * 8, w = dut.o_weight_addr * 8 * KERNELS, p = dut.o_operand_addr * 2 * KERNELS;
+        for (int n = 0; n < KERNELS; n++)
+            if (dut.o_out_we >> n & 1) out[dut.o_out_addr * KERNELS + n] = dut.o_out_wdata >> 8 * n;
+        return [=] {
+            __builtin_memcpy(&dut.i_feature_rdata, feature + f, 8);
+            __builtin_memcpy(&dut.i_weight_rdata, weight + w, 8 * KERNELS);
+            __builtin_memcpy(&dut.i_operand_rdata, operand + p, 4 * KERNELS);
+        };
+    });
+    if (dut.o_error) std::puts("FAIL: o_error"), std::exit(1);
+    return cycles;
+#endif
+}
+
+static void check(const Layer &l, int size) { // size: of the inputs' values
+    std::vector<int8_t> x(l.c * l.h * l.w), wt(l.k * l.c * l.kh * l.kw);
+    std::vector<int> bias(l.k), scale(l.k);
+    for (auto &v : x) v = size == 128 && pick(0, 3) ? -128 : pick(-size, size - 1);
+    for (auto &v : wt) v = size == 128 && pick(0, 3) ? -128 : pick(-size, size - 1);
+    const int kind = pick(0, 3);
+    for (int k = 0; k < l.k; k++) {
+        bias[k] = kind == 3 ? (pick(0, 1) ? 32767 : -32768) : pick(-300, 300);
+        scale[k] = kind == 0 ? 1 : kind == 1 ? pick(-4, 4) : kind == 2 ? pick(1, 32767) : pick(-32768, 32767);
+    }
+    // Everything the layouts leave open has junk in it.
+    for (auto &v : feature) v = pick(-128, 127);
+    for (auto &v : weight) v = pick(-128, 127);
+    for (auto &v : out) v = 99;
+    for (auto &v : operand) v = pick(-32768, 32767);
+    for (int c = 0; c < l.c; c++)
+        for (int y = 0; y < l.h; y++)
+            for (int i = 0; i < l.w; i++) feature[(c / 8 * l.surface() + y * l.line() + i) * 8 + c % 8] = x[(c * l.h + y) * l.w + i];
+    int8_t *p = weight;
+    for (int group = 0; group < l.kernels(); group += 8)
+        for (int a = 0; a < l.atoms(); a++)
+            for (int r = 0; r < l.kh; r++)
+                for (int s = 0; s < l.kw; s++)
+                    for (int k = group; k < std::min(group + 8, l.kernels()); k++)
+                        for (int c = a * 8; c < a * 8 + 8; c++) *p++ = k < l.k && c < l.c ? wt[((k * l.c + c) * l.kh + r) * l.kw + s] : 0;
+    for (int k = 0; k < l.k; k++) operand[2 * k] = bias[k], operand[2 * k + 1] = scale[k];
+
+    const long cycles = call(l);
+    const int ow = l.ow(), oh = l.oh();
+    for (int k = 0; k < l.k; k++)
+        for (int oy = 0; oy < oh; oy++)
+            for (int ox = 0; ox < ow; ox++) {
+                int64_t sum = 0;
+                for (int c = 0; c < l.c; c++)
+                    for (int r = 0; r < l.kh; r++)
+                        for (int s = 0; s < l.kw; s++) {
+                            const int y = oy * l.sy - l.top + r, i = ox * l.sx - l.left + s;
+                            const bool in = y >= 0 && y < l.h && i >= 0 && i < l.w;
+                            sum += (in ? x[(c * l.h + y) * l.w + i] : l.pad) * wt[((k * l.c + c) * l.kh + r) * l.kw + s];
+                        }
+                int64_t v = divide(sum, l.clip) + bias[k] * ((int64_t)1 << l.bias_shift);
+                v = limit(v, INT32_MIN, INT32_MAX, seen_wide_low, seen_wide_high);
+                v = divide(v * scale[k], l.shift);
+                if (l.relu && v < 0) v = 0, seen_relu++;
+                v = limit(v, -128, 127, seen_low, seen_high);
+                const int got = out[((k / 8 * oh + oy) * ow + ox) * 8 + k % 8];
+                if (got != v) {
+                    std::printf("FAIL: %dx%dx%d, %d kernels %dx%d, stride %d %d, pad %d %d %d %d, clip %d bias << %d shift %d relu %d, gaps %d %d: "
+                                "out[%d][%d][%d] is %d, not %d\n", l.w, l.h, l.c, l.k, l.kw, l.kh, l.sx, l.sy, l.left, l.right, l.top,
+                                l.bottom, l.clip, l.bias_shift, l.shift, l.relu, l.line_gap,
+                                l.surface_gap, k, oy, ox, got, (int)v);
+                    std::exit(1);
+                }
+            }
+    // Nothing else may be written: atoms after the last, and channels after the last kernel's.
+    for (int i = 0; i < (int)sizeof out; i++) {
+        const int k = i / 8 / (ow * oh) * 8 + i % 8;
+        if (k >= l.kernels() && out[i] != 99) std::printf("FAIL: wrote out[%d]\n", i), std::exit(1);
+    }
+    if (overhead < 0) overhead = cycles - l.steps();
+    if (cycles - l.steps() != overhead) std::printf("FAIL: %ld cycles for %ld steps\n", cycles, l.steps()), std::exit(1);
+    cases++, total_steps += l.steps(), total_cycles += cycles, total_macs += (long)l.k * ow * oh * l.kw * l.kh * l.c;
+}
+
+int main(int argc, char **argv) {
+    const int count = argc > 1 ? std::atoi(argv[1]) : 1000;
+    // width height channels kernels kw kh sx sy left right top bottom pad clip bias_shift shift relu (gaps)
+    check({1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, false}, 8);
+    check({8, 8, 8, 8, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 4, false}, 8);        // pointwise
+    check({8, 8, 16, 16, 3, 3, 1, 1, 1, 1, 1, 1, 0, 0, 0, 8, true}, 16);      // "same" padding, whole groups
+    check({9, 7, 13, 11, 3, 3, 2, 2, 1, 1, 1, 1, -5, 2, 3, 9, false}, 128);   // nothing a multiple of 8, stride 2
+    check({5, 5, 3, 9, 5, 5, 1, 1, 0, 0, 0, 0, 0, 0, 0, 6, false}, 32);       // one output for each kernel
+    check({4, 4, 64, 8, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 14, false}, 128);    // the largest sum
+    while (cases < count) {
+        const int small = pick(0, 1);
+        Layer l{pick(1, 12), pick(1, 12), pick(1, small ? 8 : 40), pick(1, small ? 8 : 24), pick(1, 5), pick(1, 5), pick(1, 3), pick(1, 3)};
+        l.left = pick(0, l.kw - 1), l.right = pick(0, l.kw - 1), l.top = pick(0, l.kh - 1), l.bottom = pick(0, l.kh - 1);
+        l.pad = pick(0, 1) ? 0 : pick(-128, 127);
+        l.clip = pick(0, 1) ? 0 : pick(0, 20), l.bias_shift = pick(0, 1) ? 0 : pick(0, 2) ? pick(0, 16) : 16;
+        l.shift = pick(0, 2) ? pick(0, 12) : pick(0, 31), l.relu = pick(0, 3) == 0;
+        l.line_gap = pick(0, 2) ? 0 : pick(0, 5), l.surface_gap = pick(0, 2) ? 0 : pick(0, 9);
+        if (l.fits()) check(l, pick(0, 3) ? 4 << pick(0, 4) : 128);
+    }
+    for (long n : {seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu})
+        if (n < 100) std::puts("FAIL: a case of the arithmetic that hardly came up"), std::exit(1);
+    std::printf("ok: %ld layers, %ld MACs in %ld cycles, %.2f a cycle (%d at most; %ld cycles more than steps in each)\n", cases,
+                total_macs, total_cycles, (double)total_macs / total_cycles, 8 * KERNELS, overhead);
+}
