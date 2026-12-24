@@ -308,6 +308,7 @@ inline Str outputCtx(const Str &ref, const Str &out) {   // the element for it
 // builds what a string refers to (import from derivation), and gives it with the paths in place of their placeholders
 Str realiseCtx(const CtxSet &ctx, Str s = "");
 void checkAccess(const Str &path);    // pure evaluation reads the store only
+Str printName(const Str &s);   // of an attribute, quoted where it must be
 Str printValue(Value &v, int depth = 1000, bool drvAsPath = true);
 Str printName(const Str &s);   // an attribute name, quoted if it has to be
 Json toJson(Value &v, CtxSet &ctx, Pos p, bool copy = true);

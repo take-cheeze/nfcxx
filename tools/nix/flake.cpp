@@ -191,6 +191,43 @@ LockedFlake lockFlake(const Input &ref, const LockFlags &f) {
   return {ref, fetchedFrom(*r.get("source")), r.str("dir"), r.str("description"), *r.get("lock")};
 }
 
+// What the evaluation of a flake depends on, as one hash: Nix names its evaluation cache by it
+Str flakeFingerprint(const LockedFlake &f) {
+  auto &l = f.src.locked;
+  const Str type = l.strOr("type", ""), rev = l.strOr("rev", "");
+  auto on = [&](const char *k) { return l.get(k) && l.get(k)->b; };
+  Str r;
+  if (type == "path") r = "path:" + l.strOr("narHash", "");
+  else if (type == "tarball") r = l.strOr("narHash", "");
+  else if (type == "git") {
+    r = !rev.empty() ? rev : f.src.info.get("dirtyRev") ? f.src.info.str("dirtyRev").substr(0, 40) : Str(40, '0');
+    r += Str(on("submodules") ? ";s" : "") + (on("exportIgnore") ? ";e" : "") + (on("lfs") ? ";l" : "");
+    if (rev.empty()) {   // the files with uncommitted changes, in strings as an archive has them
+      Hasher h("sha512");
+      auto add = [&](const Str &s) {
+        char n[8];
+        for (int i = 0; i < 8; i++) n[i] = (char)(s.size() >> 8 * i);
+        h.update(n, 8), h.update(s.data(), s.size()), h.update("\0\0\0\0\0\0\0", -s.size() & 7);
+      };
+      Json c = inputCall("gitChanges", l);
+      const Str top = percentDecode(l.str("url").substr(7));
+      auto each = [&](const char *kind, const std::function<void(const Str &)> &then) {
+        std::set<Strs> names;   // by their parts
+        for (auto &x : c.get(kind)->a) names.insert(splitStr(x.s, '/'));
+        for (auto &n : names) add(Str(kind) + ":"), add("/" + joinStr("/", n)), then(top + "/" + joinStr("/", n));
+      };
+      each("modified", [&](const Str &p) { narDump(p, [&](const char *q, size_t n) { h.update(q, n); }); });
+      each("deleted", [](const Str &) {});
+      r += ";d=" + h.finish().hex();
+    }
+  } else r = rev;
+  if (r.empty()) return "";
+  r += ";" + f.dir + ";" + f.lock.dump(2);
+  if (auto *c = l.get("revCount")) r += ";revCount=" + c->dump();
+  if (auto *m = l.get("lastModified")) r += ";lastModified=" + m->dump();
+  return hashString("sha256", r).hex();
+}
+
 void callFlake(const LockedFlake &f, Value &out) {
   static Value *fn = nullptr, *fetch = nullptr;
   if (!fn) {

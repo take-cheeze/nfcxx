@@ -1,0 +1,275 @@
+--- let r = builtins.fetchMercurial D/r; in removeAttrs r [ "outPath" ] // { path = r.outPath; files = builtins.attrNames (builtins.readDir r); }
+{"branch":"default","files":[".hgignore",".hgtags","a","a b","crlf","flake.nix","link","run","sub"],"path":"/nix/store/lk0xbkgy6i4xb35g91cg3ngvqfik8wb3-source","rev":"22825d96f0ae27a3998a49d301ace884e9456e68","revCount":1,"shortRev":"22825d96f0ae"}
+--- let r = builtins.fetchMercurial { url = "file://D/r"; rev = "feat"; name = "foo"; }; in removeAttrs r [ "outPath" ] // { path = r.outPath; files = builtins.attrNames (builtins.readDir r); }
+{"branch":"feat","files":[".hgignore",".hgtags","a","a b","b","crlf","flake.nix","link","run","sub"],"path":"/nix/store/5zyyi20nv48a2fy9bfr160fwfzi3pq6l-foo","rev":"c095a7d906ad85b4be89ad117764243cb979f385","revCount":2,"shortRev":"c095a7d906ad"}
+--- let r = builtins.fetchMercurial { url = D/r; rev = "b7697c282a61b53a031ea7332f1af17656c19ed2"; }; in removeAttrs r [ "outPath" ] // { path = r.outPath; files = builtins.attrNames (builtins.readDir r); }
+{"branch":"default","files":[".hgignore","a","a b","crlf","flake.nix","link","run","sub"],"path":"/nix/store/zjsa05mxq7fhvkrg6qqndghys8svnqix-source","rev":"b7697c282a61b53a031ea7332f1af17656c19ed2","revCount":0,"shortRev":"b7697c282a61"}
+--- let r = builtins.fetchTree { type = "hg"; url = "file://D/r"; }; in removeAttrs r [ "outPath" ] // { path = r.outPath; files = builtins.attrNames (builtins.readDir r); }
+{"files":[".hgignore",".hgtags","a","a b","crlf","flake.nix","link","run","sub"],"narHash":"sha256-UDEiu9hqC6mozMc47fPUX0rtjQS5ldepYXN2j1sJUVE=","path":"/nix/store/lk0xbkgy6i4xb35g91cg3ngvqfik8wb3-source","rev":"22825d96f0ae27a3998a49d301ace884e9456e68","revCount":1,"shortRev":"22825d9"}
+--- let r = builtins.fetchTree "hg+file://D/r?ref=v1"; in removeAttrs r [ "outPath" ] // { path = r.outPath; files = builtins.attrNames (builtins.readDir r); }
+{"files":[".hgignore","a","a b","crlf","flake.nix","link","run","sub"],"narHash":"sha256-3x4u75I0TNSTM9WXVMr84/W985GBCrbWjXygoPipsuo=","path":"/nix/store/zjsa05mxq7fhvkrg6qqndghys8svnqix-source","rev":"b7697c282a61b53a031ea7332f1af17656c19ed2","revCount":0,"shortRev":"b7697c2"}
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "0"; }).rev
+"b7697c282a61b53a031ea7332f1af17656c19ed2"
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "1"; }).rev
+"22825d96f0ae27a3998a49d301ace884e9456e68"
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "tip"; }).rev
+"c095a7d906ad85b4be89ad117764243cb979f385"
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "feat"; }).rev
+"c095a7d906ad85b4be89ad117764243cb979f385"
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "v1"; }).rev
+"b7697c282a61b53a031ea7332f1af17656c19ed2"
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "c095a7d"; }).rev
+"c095a7d906ad85b4be89ad117764243cb979f385"
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "nope"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "-1"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "--config=x.y=z"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "max(all())"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = ""; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "a b"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "a:b"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "a..b"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "."; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "_b"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; ref = "default^"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; rev = "22825d96f0ae27a3998a49d301ace884e9456e68"; }).revCount
+1
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; rev = "22825d96f0ae"; }).revCount
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; rev = "0000000000000000000000000000000000000001"; }).revCount
+error
+--- (builtins.fetchMercurial { url = "file://D/r"; rev = "nope"; }).rev
+error
+--- (builtins.fetchMercurial { url = "file://D/r"; rev = "--config=x.y=z"; }).rev
+error
+--- (builtins.fetchMercurial { url = "file://D/r"; ref = "feat"; }).rev
+error
+--- (builtins.fetchMercurial { url = "file://D/r"; x = 1; }).rev
+error
+--- (builtins.fetchMercurial { url = ""; }).rev
+error
+--- (builtins.fetchMercurial { url = "--config=a.b=c"; }).rev
+error
+--- (builtins.fetchMercurial { url = "file:///nowhere"; }).rev
+error
+--- (builtins.fetchMercurial { url = "ssh://-oProxyCommand=touch%20x/y"; }).rev
+error
+--- (builtins.fetchMercurial { url = "file://D"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "--config=a://b"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "x"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; dir = "x"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; shallow = true; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; name = "x"; }).rev
+error
+--- (builtins.fetchTree { type = "mercurial"; url = "file://D/r"; }).rev
+error
+--- (builtins.fetchTree { type = "hg"; url = "file://D/r"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }).rev
+error
+--- builtins.parseFlakeRef "U"
+{"type":"hg","url":"https://a.b/c"}
+--- builtins.parseFlakeRef "U"
+{"dir":"d","ref":"x","type":"hg","url":"https://a.b/c?foo=1"}
+--- builtins.parseFlakeRef "U"
+{"rev":"b7697c282a61b53a031ea7332f1af17656c19ed2","type":"hg","url":"ssh://u@h/p"}
+--- builtins.parseFlakeRef "U"
+{"type":"hg","url":"file:///x"}
+--- builtins.parseFlakeRef "U"
+error
+--- builtins.parseFlakeRef "U"
+error
+--- builtins.parseFlakeRef "U"
+error
+--- builtins.parseFlakeRef "U"
+error
+--- builtins.flakeRefToString { type = "hg"; url = "https://x/y?a=b"; dir = "d"; ref = "r"; rev = "b7697c282a61b53a031ea7332f1af17656c19ed2"; }
+"hg+https://x/y?a=b&dir=d&ref=r&rev=b7697c282a61b53a031ea7332f1af17656c19ed2"
+--- pure
+defaulterror
+error
+--- hg+file://D/r
+Resolved URL:  hg+file://D/r
+Locked URL:    hg+file://D/r?ref=default&rev=22825d96f0ae27a3998a49d301ace884e9456e68
+Description:   hgf
+Path:          /nix/store/lk0xbkgy6i4xb35g91cg3ngvqfik8wb3-source
+Revision:      22825d96f0ae27a3998a49d301ace884e9456e68
+Revisions:     1
+Fingerprint:   9fefd714ff58362ffda7c976a8fffc6bc1ecc39b15f904f2f486c24037d45d06
+--- hg+file://D/r?ref=feat
+Resolved URL:  hg+file://D/r?ref=feat
+Locked URL:    hg+file://D/r?ref=feat&rev=c095a7d906ad85b4be89ad117764243cb979f385
+Description:   hgf
+Path:          /nix/store/gc6nm3jpdl1dpy5h641i7x1rx92qr5s7-source
+Revision:      c095a7d906ad85b4be89ad117764243cb979f385
+Revisions:     2
+Fingerprint:   a89f9c8c750628659dda6c461f0e972200fff44469a745d4f087dfc1f0ca71dc
+--- hg+file://D/r?ref=v1
+Resolved URL:  hg+file://D/r?ref=v1
+Locked URL:    hg+file://D/r?ref=default&rev=b7697c282a61b53a031ea7332f1af17656c19ed2
+Description:   hgf
+Path:          /nix/store/zjsa05mxq7fhvkrg6qqndghys8svnqix-source
+Revision:      b7697c282a61b53a031ea7332f1af17656c19ed2
+Revisions:     0
+Fingerprint:   934654c5fa168a434d926b26890b8beb66b0af0b4e96322d67b022024511ebb5
+--- hg+file://D/r
+{"description":"hgf","fingerprint":"9fefd714ff58362ffda7c976a8fffc6bc1ecc39b15f904f2f486c24037d45d06","locked":{"__final":true,"narHash":"sha256-UDEiu9hqC6mozMc47fPUX0rtjQS5ldepYXN2j1sJUVE=","ref":"default","rev":"22825d96f0ae27a3998a49d301ace884e9456e68","revCount":1,"type":"hg","url":"file://D/r"},"locks":{"nodes":{"root":{}},"root":"root","version":7},"original":{"type":"hg","url":"file://D/r"},"originalUrl":"hg+file://D/r","path":"/nix/store/lk0xbkgy6i4xb35g91cg3ngvqfik8wb3-source","resolved":{"type":"hg","url":"file://D/r"},"resolvedUrl":"hg+file://D/r","revCount":1,"revision":"22825d96f0ae27a3998a49d301ace884e9456e68","url":"hg+file://D/r?rev=22825d96f0ae27a3998a49d301ace884e9456e68"}
+--- info
+{"narHash":"sha256-OBuh8onWvhLZLMpD9Ah0CB8CNEbqGPCb3yruKLMpjZE=","rev":"c095a7d906ad85b4be89ad117764243cb979f385","revCount":2,"shortRev":"c095a7d"}
+--- dirty
+"c095a7d906ad85b4be89ad117764243cb979f385"
+--- http
+--- hg+U/?ref=v1
+Resolved URL:  hg+U/?ref=v1
+Locked URL:    hg+U/?rev=b7697c282a61b53a031ea7332f1af17656c19ed2
+Description:   hgf
+Path:          /nix/store/zjsa05mxq7fhvkrg6qqndghys8svnqix-source
+Revision:      b7697c282a61b53a031ea7332f1af17656c19ed2
+Revisions:     0
+Fingerprint:   934654c5fa168a434d926b26890b8beb66b0af0b4e96322d67b022024511ebb5
+--- hg+U/?ref=feat
+Resolved URL:  hg+U/?ref=feat
+Locked URL:    hg+U/?rev=c095a7d906ad85b4be89ad117764243cb979f385
+Description:   hgf
+Path:          /nix/store/gc6nm3jpdl1dpy5h641i7x1rx92qr5s7-source
+Revision:      c095a7d906ad85b4be89ad117764243cb979f385
+Revisions:     2
+Fingerprint:   a89f9c8c750628659dda6c461f0e972200fff44469a745d4f087dfc1f0ca71dc
+--- hg+U/?rev=22825d96f0ae27a3998a49d301ace884e9456e68
+Resolved URL:  hg+U/?rev=22825d96f0ae27a3998a49d301ace884e9456e68
+Locked URL:    hg+U/?rev=22825d96f0ae27a3998a49d301ace884e9456e68
+Description:   hgf
+Path:          /nix/store/lk0xbkgy6i4xb35g91cg3ngvqfik8wb3-source
+Revision:      22825d96f0ae27a3998a49d301ace884e9456e68
+Revisions:     1
+Fingerprint:   9fefd714ff58362ffda7c976a8fffc6bc1ecc39b15f904f2f486c24037d45d06
+--- (builtins.fetchMercurial { url = "U/"; rev = "c095a7d90"; }).revCount
+2
+--- hg+U/nope
+error
+--- let r = builtins.fetchMercurial D/d; in removeAttrs r [ "outPath" ] // { path = r.outPath; files = builtins.attrNames (builtins.readDir r); }
+{"branch":"default","files":[".hgignore",".hgtags","a","a b","crlf","dd","flake.nix","link","new","run"],"path":"/nix/store/5169l87dy7kc2g3rqhyrbfg028nj2cd3-source","rev":"0000000000000000000000000000000000000000","shortRev":"000000000000"}
+--- let r = builtins.fetchTree { type = "hg"; url = "file://D/d"; }; in removeAttrs r [ "outPath" ] // { path = r.outPath; files = builtins.attrNames (builtins.readDir r); }
+{"files":[".hgignore",".hgtags","a","a b","crlf","dd","flake.nix","link","new","run"],"narHash":"sha256-f+VetyXPRW5fv6MB7VysMFmqfS471J60KQ0ex5vWTTM=","path":"/nix/store/5169l87dy7kc2g3rqhyrbfg028nj2cd3-source"}
+--- let r = builtins.fetchTree { type = "hg"; url = "file://D/d"; ref = "default"; }; in removeAttrs r [ "outPath" ] // { path = r.outPath; files = builtins.attrNames (builtins.readDir r); }
+{"files":[".hgignore",".hgtags","a","a b","crlf","flake.nix","link","run","sub"],"narHash":"sha256-UDEiu9hqC6mozMc47fPUX0rtjQS5ldepYXN2j1sJUVE=","path":"/nix/store/lk0xbkgy6i4xb35g91cg3ngvqfik8wb3-source","rev":"22825d96f0ae27a3998a49d301ace884e9456e68","revCount":1,"shortRev":"22825d9"}
+--- hg+file://D/d
+Resolved URL:  hg+file://D/d
+Description:   hgf
+Path:          /nix/store/5169l87dy7kc2g3rqhyrbfg028nj2cd3-source
+--- hg+file://D/d
+{"description":"hgf","locked":{"__final":true,"narHash":"sha256-f+VetyXPRW5fv6MB7VysMFmqfS471J60KQ0ex5vWTTM=","ref":"default","type":"hg","url":"file://D/d"},"locks":{"nodes":{"root":{}},"root":"root","version":7},"original":{"type":"hg","url":"file://D/d"},"originalUrl":"hg+file://D/d","path":"/nix/store/5169l87dy7kc2g3rqhyrbfg028nj2cd3-source","resolved":{"type":"hg","url":"file://D/d"},"resolvedUrl":"hg+file://D/d","url":"hg+file://D/d?ref=default"}
+--- dirty
+"none"
+--- let r = builtins.fetchMercurial D/d; in removeAttrs r [ "outPath" ] // { path = r.outPath; files = builtins.attrNames (builtins.readDir r); }
+{"branch":"default","files":[".hgignore",".hgtags","a","a b","crlf","flake.nix","link","run","sub"],"path":"/nix/store/lk0xbkgy6i4xb35g91cg3ngvqfik8wb3-source","rev":"22825d96f0ae27a3998a49d301ace884e9456e68","revCount":1,"shortRev":"22825d96f0ae"}
+--- hg+file://D/d
+Resolved URL:  hg+file://D/d
+Locked URL:    hg+file://D/d?ref=default&rev=22825d96f0ae27a3998a49d301ace884e9456e68
+Description:   hgf
+Path:          /nix/store/lk0xbkgy6i4xb35g91cg3ngvqfik8wb3-source
+Revision:      22825d96f0ae27a3998a49d301ace884e9456e68
+Revisions:     1
+Fingerprint:   9fefd714ff58362ffda7c976a8fffc6bc1ecc39b15f904f2f486c24037d45d06
+--- lock
+{
+  "nodes": {
+    "g": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-OBuh8onWvhLZLMpD9Ah0CB8CNEbqGPCb3yruKLMpjZE=",
+        "ref": "feat",
+        "rev": "c095a7d906ad85b4be89ad117764243cb979f385",
+        "revCount": 2,
+        "type": "hg",
+        "url": "file://D/r"
+      },
+      "original": {
+        "ref": "feat",
+        "type": "hg",
+        "url": "file://D/r"
+      }
+    },
+    "h": {
+      "locked": {
+        "narHash": "sha256-UDEiu9hqC6mozMc47fPUX0rtjQS5ldepYXN2j1sJUVE=",
+        "ref": "default",
+        "rev": "22825d96f0ae27a3998a49d301ace884e9456e68",
+        "revCount": 1,
+        "type": "hg",
+        "url": "file://D/d"
+      },
+      "original": {
+        "type": "hg",
+        "url": "file://D/d"
+      }
+    },
+    "root": {
+      "inputs": {
+        "g": "g",
+        "h": "h",
+        "t": "t"
+      }
+    },
+    "t": {
+      "locked": {
+        "narHash": "sha256-3x4u75I0TNSTM9WXVMr84/W985GBCrbWjXygoPipsuo=",
+        "ref": "default",
+        "rev": "b7697c282a61b53a031ea7332f1af17656c19ed2",
+        "revCount": 0,
+        "type": "hg",
+        "url": "file://D/r"
+      },
+      "original": {
+        "ref": "v1",
+        "type": "hg",
+        "url": "file://D/r"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+A flake.lock
+A flake.nix
+["22825d96f0ae27a3998a49d301ace884e9456e68","/nix/store/gc6nm3jpdl1dpy5h641i7x1rx92qr5s7-source","b7697c282a61b53a031ea7332f1af17656c19ed2"]
+{"narHash":"sha256-OBuh8onWvhLZLMpD9Ah0CB8CNEbqGPCb3yruKLMpjZE=","rev":"c095a7d906ad85b4be89ad117764243cb979f385","revCount":2,"shortRev":"c095a7d"}
+--- commit the lock
+flake.lock: Add
+
+Flake lock file updates:
+
+• Added input 'g':
+    'hg+file://D/r?ref=feat&rev=c095a7d906ad85b4be89ad117764243cb979f385'
+• Added input 'h':
+    'hg+file://D/d?ref=default&rev=22825d96f0ae27a3998a49d301ace884e9456e68'
+• Added input 't':
+    'hg+file://D/r?ref=default&rev=b7697c282a61b53a031ea7332f1af17656c19ed2'
+flake.lock
+--- hg+file://D/em
+error
+--- builtins.fetchMercurial D/em
+error
+--- clone
+.hgignore
+.hgtags
+a
+a b
+crlf
+flake.nix
+link
+run
+sub

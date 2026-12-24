@@ -22,6 +22,7 @@ begin
     when "showRef" then NixRef.show(call["input"])
     when "resolveRef" then fetcher.resolve(call["input"])
     when "fetch" then fetcher.fetch(call["input"], false, call["verify"] == true, true).to_h
+    when "gitChanges" then fetcher.git_changes(call["input"])
     when "early" then fetcher.early(call["inputs"])
     when "clone" then fetcher.clone_flake(call["input"], call["dest"])
     when "overrideFlake" then fetcher.registries.override(call["from"], call["to"])

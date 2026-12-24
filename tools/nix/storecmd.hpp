@@ -30,10 +30,13 @@ extern std::function<std::vector<std::pair<Strs, Value *>>(const Str &installabl
 // search.cpp, copy.cpp
 int cmdSearch(const Strs &pos);
 int cmdCopy(const Strs &pos);
+// copies of these, which are a closure, under the names of their contents: old path -> new. TREE gives the files of one, perhaps in its directory
+StrMap makeContentAddressed(const std::map<Str, PathInfo> &infos, const std::function<Str(const PathInfo &, const TmpDir &)> &tree);
 void serveArgs(Strs &in);   // "nix-store --serve [--write]" as a subcommand of "store"
 int copyPeer();   // the other local store's side of a copy
 
 StrSet selectedPaths(const Strs &pos, bool build);   // with --all, --recursive and --derivation
+std::pair<Str, Hash> prefetchFile(const Str &url);   // "store prefetch-file": the store path and the hash
 Strs inOrder(const StrSet &paths);                   // each after those that it refers to
 Str showSize(int64_t bytes);                         // "1.5 MiB"
 struct UriParts {

@@ -39,6 +39,8 @@ fi
 eq "language" "[]" "$($N eval --json -f $t/lang.nix 2>&1)"
 [ "$(uname -m)" = x86_64 ] && eq "store paths are stock Nix's" "$(cat $t/drv.expected)" "$($N eval --json -f $t/paths.nix 2>&1)"
 eq "raw, apply" "3" "$($N eval --raw --expr '[ 1 2 ]' --apply 'l: toString (builtins.elemAt l 0 + builtins.elemAt l 1)' 2>&1)"
+if command -v ruby >/dev/null; then eq "TOML is as in stock Nix" "" "$(ruby $t/toml.rb $N 2>&1)"; fi
+has "TOML: dates need the feature" "Dates and times are not supported" "$($N eval --expr 'fromTOML "a = 1979-05-27"' 2>&1)"
 has "an error names its place" "«string»:1:5" "$($N eval --expr '1 + x' 2>&1)"
 has "pure evaluation cannot see the file system" "forbidden in pure" "$($N eval --expr 'builtins.readFile "/etc/passwd"' 2>&1)"
 eq "hash" "sha256-mOpurQhl..." "$(printf 'hi\n' > $tmp/hi; $N hash file $tmp/hi | cut -c1-15 | sed 's/^sha256-........$/sha256-mOpurQhl.../')"
@@ -46,12 +48,13 @@ eq "hash" "sha256-mOpurQhl..." "$(printf 'hi\n' > $tmp/hi; $N hash file $tmp/hi 
 if [ -n "${NIX_SRC:-}" ]; then
   lang() {
     b=$(basename "$1" .nix); cd "$NIX_SRC/tests/functional" || exit
-    flags=$(cat "lang/$b.flags" 2>/dev/null)
-    case "$b $flags" in *--*|*\ -*|*print\ *|*timestamps\ *) return ;; esac   # options of nix-instantiate, its output format, TOML dates
+    flags=$(cat "lang/$b.flags" 2>/dev/null) dates=
+    [[ $flags != *parse-toml-timestamps* ]] || dates="extra-experimental-features = parse-toml-timestamps"
+    case "$b $flags" in *--*|*\ -*|*print\ *) [[ $b == *timestamps ]] || return ;; esac   # options of nix-instantiate, its output format
     case $b in
     eval-okay-*)
       [ -e "lang/$b.exp" ] || return
-      o=$(HOME=/fake-home TEST_VAR=foo NIX_PATH=lang/dir3:lang/dir4 timeout 20 $N eval --impure -f "lang/$b.nix" 2>/dev/null)
+      o=$(HOME=/fake-home TEST_VAR=foo NIX_PATH=lang/dir3:lang/dir4 NIX_CONFIG="$dates" timeout 20 $N eval --impure -f "lang/$b.nix" 2>/dev/null)
       [ "${o//$PWD\//\/pwd\/}" = "$(cat "lang/$b.exp")" ] || echo "$b" ;;
     eval-fail-*|parse-fail-*) timeout 20 $N eval --impure -f "lang/$b.nix" >/dev/null 2>&1; [ $? = 1 ] || echo "$b" ;;
     esac
@@ -633,6 +636,54 @@ if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null; then
     o=$(asu copy --to $u/other --no-check-sigs ./result 2>&1; asu --store $u/other store verify --all --no-trust 2>&1; echo "rc $?"; asu --store $u/other store optimise 2>&1)
     has "unprivileged user: copy" "rc 0" "$o"; has "unprivileged user: optimise" "hard-linking" "$o"; fi
 fi
+
+# --- bundle, fetchClosure, fingerprints, the old commands ---------------------------------------------------------------
+eq "bundle, fetchClosure, fingerprints and the old commands are stock Nix's" "$(cat $t/misc.expected)" "$(mkdir $tmp/misc; cd $tmp/misc; $t/misc.sh $N 2>&1)"
+cd $tmp/misc
+eq "the old commands: through nfcxx" "hi hi" "$(cat $($root/nfcxx nix-build --no-out-link one.nix 2>&1)) $(cat $($root/nfcxx nix nix-build --no-out-link one.nix 2>&1))"
+mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage; do ln -s $N bin/$c; done
+eq "the old commands: links of their names" "$($N nix-build --no-out-link one.nix 2>&1) 5" "$(bin/nix-build --no-out-link one.nix 2>&1) $(bin/nix-instantiate --eval -A n 2>&1)"
+for l in "nix-store --tree" "nix-store --import" "nix-instantiate --parse one.nix" "nix-prefetch-url -A x" "nix-prefetch-url mirror://gnu/x" "nix-build --hash-algo md5"; do
+  o=$($N $l 2>&1); rc=$?; [ $rc = 1 ] && [[ $o == *error:* ]] && ok "$l: an error" || bad "$l: an error" "rc $rc $o"; done
+# garbage: what a link or a profile holds stays
+( export NFCXX_NIX_STORE=$PWD/gc; $N nix-build -A a -o kept >/dev/null 2>&1; b=$($N nix-build -E "$(sed 's/-c. "echo hi/&x/;s/hi/other/' one.nix)" --no-out-link 2>/dev/null)
+  $N nix-collect-garbage -d > gc.log 2>&1; echo "$? $(cat kept 2>/dev/null) $([ -e $NFCXX_NIX_STORE$b ] && echo there || echo gone)" > gc.out )
+eq "nix-collect-garbage" "0 a dflt gone" "$(cat gc.out)"
+eq "nix-store --dump, --add" "$($N hash path one.nix)" "$($N path-info --json $($N nix-store --add one.nix) 2>/dev/null | python3 -c 'import json, sys; print(*[v["narHash"] for v in json.load(sys.stdin).values()])')"
+# fetchClosure: what would have to be rewritten
+has "fetchClosure: only with the feature" "missing" "$($N eval --expr 'builtins.fetchClosure { }' 2>&1)"
+# nix-shell with the URL of a tarball; nix edit
+mkdir sh; cat > sh/default.nix <<'F'
+derivation { name = "sh"; system = "x86_64-linux"; builder = "/bin/bash"; y = "from-a-tarball"; args = [ "-c" "echo > $out" ]; }
+F
+tar czf sh.tgz sh; eq "nix-shell: a URL" "from-a-tarball" "$($N nix-shell file://$PWD/sh.tgz --run 'echo $y' 2>err; grep error err)"
+echo "{ f = x: x; p.meta.position = \"$PWD/ed.nix:2\"; }" > ed.nix
+eq "nix edit" "$PWD/ed.nix" "$(EDITOR=echo $N edit -f ed.nix p 2>&1)"; printf '#!/bin/sh\necho "$*"\n' > vim; chmod +x vim
+eq "nix edit: the line" "+2 $PWD/ed.nix" "$(EDITOR=$PWD/vim $N edit -f ed.nix p 2>&1)"
+has "nix edit: no position" "cannot find position information for 'f'" "$(EDITOR=echo $N edit -f ed.nix f 2>&1)"
+
+# --- Mercurial --------------------------------------------------------------------------------------------------------------
+if ! command -v hg >/dev/null; then echo "SKIP Mercurial (no hg)"; has "Mercurial: no hg" "hg" "$($N flake metadata hg+https://example.org/x 2>&1)"
+else
+  eq "Mercurial inputs are stock Nix's" "$(cat $t/hg.expected)" "$(mkdir $tmp/hg; cd $tmp/hg; $t/hg.sh $N 2>/dev/null)"
+  cd $tmp/hg; export HGRCPATH=$PWD/hgrc
+  # a repository's own configuration (hooks, extensions, aliases) is not used, and nothing becomes an option of hg or ssh
+  hg clone -q r evil; echo "open('$PWD/PWNED-extension', 'w')" > ext.py
+  cat >> evil/.hg/hgrc <<F
+[hooks]
+$(for h in pre-status pre-identify pre-log pre-archive pre-manifest pre-files pre-clone pre-pull preoutgoing outgoing prelistkeys; do echo "$h = touch $PWD/PWNED-$h"; done)
+[extensions]
+x = $PWD/ext.py
+F
+  $N flake metadata hg+file://$PWD/evil > evil.out 2>&1; echo x >> evil/a; $N flake metadata hg+file://$PWD/evil >> evil.out 2>&1
+  $N flake metadata "hg+file://$PWD/evil?ref=v1" >> evil.out 2>&1
+  for u in 'ssh://-oProxyCommand=touch%20PWNED-ssh/x' 'ssh://u@-oProxyCommand=touch%20PWNED-ssh/x' '--config=hooks.pre-identify=touch PWNED-option' '--config=alias.x=!touch://x'; do
+    $N eval --impure --expr "builtins.fetchMercurial \"$u\"" >> evil.out 2>&1 && bad "Mercurial: refused: $u" "$(cat evil.out)"; done
+  for k in ref rev; do $N eval --impure --expr "builtins.fetchTree { type = \"hg\"; url = \"file://$PWD/r\"; $k = \"--config=hooks.pre-identify=touch PWNED-$k\"; }" >> evil.out 2>&1; done
+  eq "Mercurial: nothing of a repository runs" "3" "$(ls -d PWNED* evil/PWNED* 2>/dev/null; grep -c '^Path:' evil.out)"
+  unset HGRCPATH
+fi
+cd $tmp
 
 # --- online ------------------------------------------------------------------------------------------------------------
 unset NIX_CONFIG

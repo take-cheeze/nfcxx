@@ -91,6 +91,18 @@ class NixGit
     { "path" => path, "locked" => locked, "info" => {} }
   end
 
+  # what is not committed in the repository that INPUT names, for the flake's fingerprint: the paths of changed and of deleted files
+  def changes(input)
+    local = local_path(input["url"])
+    result = { "modified" => [], "deleted" => [] }
+    @fetcher.with_tmp do |tmp|
+      run(["git", "-C", outside(local), "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no", "--ignore-submodules=all"],
+          file: "#{tmp}/list")
+      names("#{tmp}/list").each { |entry| result[entry[0, 2].include?("D") ? "deleted" : "modified"] << entry[3..].force_encoding("UTF-8") }
+    end
+    result
+  end
+
   private
 
   def try(argv, cwd: "", env: {}, file: "", input: "", input_file: "")

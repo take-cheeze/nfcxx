@@ -5,6 +5,7 @@ require "json"
 require_relative "nfcxx-nix-host"
 require_relative "nfcxx-nix-ref"
 require_relative "nfcxx-nix-git"
+require_relative "nfcxx-nix-hg"
 require_relative "nfcxx-nix-registry"
 
 # a tree or file in the store; LOCKED: the attributes that name exactly this content; INFO: more for sourceInfo (dirtyRev)
@@ -51,7 +52,9 @@ class NixFetcher
         found = (@git ||= NixGit.new(@host, self)).fetch(input, quiet)
         NixFetched.new(found["path"], found["locked"], found["info"])
       when "path" then path(input)
-      when "mercurial", "hg" then raise NixError, "Mercurial inputs are not supported"
+      when "hg"
+        found = (@hg ||= NixHg.new(@host, self)).fetch(input, quiet)
+        NixFetched.new(found["path"], found["locked"], found["info"])
       else raise NixError, "input type '#{type}' is not supported"
       end
     if wanted && fetched.locked["narHash"] != wanted
@@ -60,6 +63,11 @@ class NixFetcher
     fetched.locked["dir"] = input["dir"] if input["dir"] && !input["dir"].empty?
     fetched
   end
+
+  def git_changes(input) = (@git ||= NixGit.new(@host, self)).changes(input)
+
+  # for a new lock file in a Mercurial repository
+  def hg_add(repo, name, message) = (@hg ||= NixHg.new(@host, self)).add(repo, name, message)
 
   # Starts the downloads that fetch() will do for INPUTS. What cannot be known yet is left to fetch(), which also has the errors.
   def early(inputs)

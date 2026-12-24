@@ -11,6 +11,7 @@ struct NixShell {
   Str script, interpreter;     // of "#! nix-shell -i INTERPRETER", with the script's arguments
   Strs scriptArgs;
 };
+bool commonFlag(const Str &a);   // one that nix-shell and the other commands from before "nix" share with "nix"
 // Takes the flag A, whose values come from VAL. False: it is one of those that all commands have; an error for others.
 bool nixShellFlag(NixShell &s, const Str &a, const std::function<Str(const Str &)> &val);
 // IN is "nix-shell SCRIPT ARGS...", as the kernel calls the interpreter of a script: then it becomes the arguments that the script has

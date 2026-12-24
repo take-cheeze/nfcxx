@@ -333,6 +333,7 @@ static void findFile(Value **a, Pos p, Value &o) {
 }
 
 void registerFetchers(AttrsBuilder &b);
+void registerClosure(AttrsBuilder &b);
 
 static Str xmlAttr(std::string_view s) {
   Str r = "\"";
@@ -1243,6 +1244,7 @@ void makeBuiltins() {
   });
   def("derivationStrict", 1, derivationStrict);
   registerFetchers(b);
+  registerClosure(b);
 
   // --- the outermost scope: some builtins under their own names, all others with two underscores ---
   Value *drv = newValue();

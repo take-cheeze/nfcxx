@@ -1,4 +1,4 @@
-// builtins.fromTOML: TOML 1.0 without dates, as in Nix.
+// builtins.fromTOML: TOML 1.0, as strict as Nix's parser. Dates need the experimental feature parse-toml-timestamps, as there.
 #include <charconv>
 #include <cmath>
 
@@ -8,8 +8,9 @@ namespace {
 struct T {
   const Str &s;
   size_t p = 0;
-  std::set<const Json *> closed;   // inline tables and arrays: nothing may be added later
-  std::set<const Json *> defined;  // tables with their own [header]
+  // how a table came to be, in its Json's unused number: by a longer [header], by its own, by dotted keys, or inline; what is inline (arrays
+  // too) cannot be added to
+  enum { Implicit, Header, Dotted, Inline };
   [[noreturn]] void fail(const Str &m) {
     size_t l = 1;
     for (size_t i = 0; i < p && i < s.size(); i++) l += s[i] == '\n';
@@ -17,9 +18,21 @@ struct T {
   }
   char c(size_t o = 0) const { return p + o < s.size() ? s[p + o] : '\0'; }
   void sp() { while (c() == ' ' || c() == '\t') p++; }
+  bool lineEnd() const { return p >= s.size() || c() == '\n' || (c() == '\r' && c(1) == '\n'); }
+  void take(Str &r) {   // one character of a string or comment: valid UTF-8 and no control character but a tab
+    unsigned char x = (unsigned char)c();
+    size_t n = x < 0x80 ? 1 : x >= 0xc2 && x < 0xe0 ? 2 : x >= 0xe0 && x < 0xf0 ? 3 : x >= 0xf0 && x < 0xf5 ? 4 : 0;
+    unsigned char y = (unsigned char)c(1);
+    bool ok = n && !(x < 0x20 && x != '\t') && x != 0x7f;
+    for (size_t i = 1; i < n; i++) ok = ok && ((unsigned char)c(i) & 0xc0) == 0x80;
+    if (!ok || (x == 0xe0 && y < 0xa0) || (x == 0xed && y >= 0xa0) || (x == 0xf0 && y < 0x90) || (x == 0xf4 && y >= 0x90)) fail("invalid character");
+    r.append(s, p, n);
+    p += n;
+  }
   void comment() {
+    Str skip;
     if (c() == '#')
-      while (p < s.size() && c() != '\n') p++;
+      while (!lineEnd()) take(skip);
   }
   void lines() {   // white space, comments and line ends
     for (;;) {
@@ -43,9 +56,9 @@ struct T {
     else if (v < 0x10000) ((r += (char)(0xe0 | v >> 12)) += (char)(0x80 | (v >> 6 & 63))) += (char)(0x80 | (v & 63));
     else (((r += (char)(0xf0 | v >> 18)) += (char)(0x80 | (v >> 12 & 63))) += (char)(0x80 | (v >> 6 & 63))) += (char)(0x80 | (v & 63));
   }
-  Str str() {
+  Str str(bool isKey = false) {
     char q = c();
-    bool multi = c(1) == q && c(2) == q;
+    bool multi = !isKey && c(1) == q && c(2) == q;
     p += multi ? 3 : 1;
     if (multi) {
       if (c() == '\r' && c(1) == '\n') p += 2;
@@ -60,7 +73,7 @@ struct T {
           return r;
         }
         if (c(1) == q && c(2) == q) {
-          while (c(3) == q) r += q, p++;   // up to two quotes may stand before the end
+          for (int i = 0; i < 2 && c(3) == q; i++) r += q, p++;   // up to two quotes may stand before the end
           p += 3;
           return r;
         }
@@ -76,7 +89,6 @@ struct T {
           case 'n': r += '\n'; break;
           case 'f': r += '\f'; break;
           case 'r': r += '\r'; break;
-          case 'e': r += '\033'; break;
           case '"': r += '"'; break;
           case '\\': r += '\\'; break;
           case 'u':
@@ -91,13 +103,14 @@ struct T {
           }
           default:
             p--;
-            if (multi && (e == ' ' || e == '\t' || e == '\n' || e == '\r')) {
-              while (p < s.size() && strchr(" \t\r\n", c()) && c()) p++;
-              break;
-            }
-            fail("invalid escape");
+            if (multi) sp();
+            if (!multi || !lineEnd() || p >= s.size()) fail("invalid escape");
+            while (c() == ' ' || c() == '\t' || (p < s.size() && lineEnd())) p++;
         }
-      } else r += c(), p++;
+      } else if (multi && lineEnd()) {
+        if (c() == '\r') r += '\r', p++;
+        r += '\n', p++;
+      } else take(r);
     }
   }
   static bool bare(char x) { return isalnum((unsigned char)x) || x == '_' || x == '-'; }
@@ -105,7 +118,7 @@ struct T {
     Strs r;
     for (;;) {
       sp();
-      if (c() == '"' || c() == '\'') r.push_back(str());
+      if (c() == '"' || c() == '\'') r.push_back(str(true));
       else {
         size_t b = p;
         while (bare(c())) p++;
@@ -117,11 +130,12 @@ struct T {
       p++;
     }
   }
-  Json *step(Json *t, const Str &k) {   // into a table, or the last table of an array of tables
+  Json *step(Json *t, const Str &k, bool dotted) {   // into a table, or the last table of an array of tables
+    bool made = !t->o.count(k);
     Json *n = &t->o[k];
-    if (n->kind == Json::Null) n->kind = Json::Object;
-    if (n->kind == Json::Array && !n->a.empty() && !closed.count(n)) n = &n->a.back();
-    if (n->kind != Json::Object || closed.count(n)) fail("'" + k + "' is not a table that can be extended");
+    if (made) *n = Json::object(), n->i = dotted ? Dotted : Implicit;
+    if (!dotted && n->kind == Json::Array && n->i != Inline) n = &n->a.back();
+    if (n->kind != Json::Object || n->i == Inline || (dotted && n->i != Dotted)) fail("'" + k + "' is not a table that can be extended");
     return n;
   }
   void assign(Json *t) {
@@ -129,12 +143,113 @@ struct T {
     if (c() != '=') fail("expected '='");
     p++;
     sp();
-    for (size_t i = 0; i + 1 < k.size(); i++) t = step(t, k[i]);
+    for (size_t i = 0; i + 1 < k.size(); i++) t = step(t, k[i], true);
     if (t->o.count(k.back())) fail("duplicate key '" + k.back() + "'");
     Json v = val();
-    Json &d = t->o[k.back()];
-    d = std::move(v);
-    if (d.kind == Json::Object || d.kind == Json::Array) closed.insert(&d);
+    if (v.kind == Json::Object || v.kind == Json::Array) v.i = Inline;
+    t->o[k.back()] = std::move(v);
+  }
+  // --- numbers and dates ---
+  static bool digit(char x) { return x >= '0' && x <= '9'; }
+  int two() {   // digits
+    if (!digit(c()) || !digit(c(1))) fail("invalid date or time");
+    p += 2;
+    return (s[p - 2] - '0') * 10 + s[p - 1] - '0';
+  }
+  void sep(char x) {
+    if (c() != x) fail(Str("expected '") + x + "' in a date or time");
+    p++;
+  }
+  Str time() {
+    size_t b = p;
+    int h = two();
+    sep(':');
+    int m = two();
+    sep(':');
+    if (h > 23 || m > 59 || two() > 60) fail("invalid time");
+    Str r = s.substr(b, 8), f;
+    if (c() != '.') return r;
+    p++;
+    if (!digit(c())) fail("invalid time");
+    for (; digit(c()); p++) f += c();
+    f.resize(9, '0');
+    while (f.size() && !f.compare(f.size() - 3, 3, "000")) f.resize(f.size() - 3);   // milliseconds, microseconds or nanoseconds
+    return f.empty() ? r : r + "." + f;
+  }
+  // a date with or without a time and an offset, or a time
+  Str timestamp() {
+    if (c(2) == ':') return time();
+    size_t b = p;
+    int y = two() * 100;
+    y += two();
+    sep('-');
+    int m = two();
+    sep('-');
+    int d = two();
+    static const int days[]{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12 || d < 1 || d > days[m - 1] + (m == 2 && y % 4 == 0 && (y % 100 || y % 400 == 0))) fail("invalid date");
+    Str r = s.substr(b, 10);
+    if (c() != 'T' && c() != 't' && !(c() == ' ' && digit(c(1)))) return r;
+    p++;
+    r += "T" + time();
+    if (c() == 'Z' || c() == 'z') return p++, r + "Z";
+    if (c() != '+' && c() != '-') return r;
+    char sign = c();
+    p++;
+    int oh = two();
+    sep(':');
+    int om = two();
+    if (oh > 24 || om > 60) fail("invalid offset of a time");
+    if (om == 60) oh++, om = 0;
+    if (!oh && !om) return r + "Z";
+    char o[16];
+    snprintf(o, sizeof o, "%c%02d:%02d", sign, oh, om);
+    return r + o;
+  }
+  bool word(const char *w) {
+    if (s.compare(p, strlen(w), w)) return false;
+    p += strlen(w);
+    return true;
+  }
+  Str digits(int base) {   // with "_" between them
+    Str r;
+    auto is = [&](char x) { return base == 16 ? isxdigit((unsigned char)x) != 0 : x >= '0' && x < '0' + base; };
+    if (!is(c())) fail("expected a digit");
+    while (is(c()) || c() == '_') {
+      if (c() != '_') r += c();
+      else if (!is(c(1))) fail("'_' must be between digits");
+      p++;
+    }
+    return r;
+  }
+  Json number() {
+    if (word("inf") || word("+inf")) return Json(INFINITY);
+    if (word("-inf")) return Json(-INFINITY);
+    if (word("nan") || word("+nan")) return Json((double)NAN);
+    if (word("-nan")) return Json(-(double)NAN);
+    int base = c() != '0' ? 10 : c(1) == 'x' ? 16 : c(1) == 'o' ? 8 : c(1) == 'b' ? 2 : 10;
+    size_t b = p;
+    Str t;
+    if (base != 10) p += 2;
+    else if (c() == '+' || c() == '-') t = c() == '-' ? "-" : "", p++;
+    if (base == 10 && !digit(c())) fail("expected a value");
+    if (base == 10 && c() == '0' && (digit(c(1)) || c(1) == '_')) fail("a number cannot start with '0'");
+    t += digits(base);
+    bool real = false;
+    if (base == 10 && c() == '.') p++, t += "." + digits(10), real = true;
+    if (base == 10 && (c() == 'e' || c() == 'E')) {
+      t += 'e', p++, real = true;
+      if (c() == '+' || c() == '-') t += c(), p++;
+      t += digits(10);
+    }
+    if (real) {
+      double d = strtod(t.c_str(), nullptr);
+      if (std::isinf(d)) fail("number '" + t + "' is out of range");
+      return Json(d);
+    }
+    int64_t i;
+    if (std::from_chars(t.data(), t.data() + t.size(), i, base).ec != std::errc()) fail("integer '" + s.substr(b, p - b) + "' is out of range");
+    return Json(i);
   }
   Json val() {
     char x = c();
@@ -158,44 +273,30 @@ struct T {
       p++;
       sp();
       while (c() != '}') {
-        lines();
         assign(&j);
-        lines();
-        if (c() == ',') p++, lines();
-        else if (c() != '}') fail("expected ',' or '}'");
+        sp();
+        if (c() == '}') break;
+        if (c() != ',') fail("expected ',' or '}'");
+        p++, sp();
+        if (c() == '}') fail("expected a key");
       }
       p++;
       return j;
     }
-    size_t b = p;
-    while (p < s.size() && (isalnum((unsigned char)c()) || strchr("+-._:", c()))) p++;
-    Str t = s.substr(b, p - b);
-    if (t == "true") return Json(true);
-    if (t == "false") return Json(false);
-    if (t.empty()) fail("expected a value");
-    if (t.size() >= 5 && isdigit((unsigned char)t[0]) && ((t.size() >= 10 && t[4] == '-' && t[7] == '-') || t[2] == ':'))
-      fail("dates and times are not supported");
-    Str n = replaceAll(t, "_", "");
-    bool neg = n[0] == '-';
-    Str u = n[0] == '+' || neg ? n.substr(1) : n;
-    if (u == "inf") return Json(neg ? -INFINITY : INFINITY);
-    if (u == "nan") return Json((double)NAN);
-    int base = startsWith(u, "0x") ? 16 : startsWith(u, "0o") ? 8 : startsWith(u, "0b") ? 2 : 10;
-    int64_t i;
-    Str dig = base == 10 ? u : u.substr(2);
-    Str full = (neg ? "-" : "") + dig;
-    auto r = std::from_chars(full.data(), full.data() + full.size(), i, base);
-    if (r.ec == std::errc() && r.ptr == full.data() + full.size() && !dig.empty()) return Json(i);
-    if (r.ec == std::errc::result_out_of_range) fail("integer '" + t + "' is out of range");
-    double d;
-    full = (neg ? "-" : "") + u;
-    auto f = std::from_chars(full.data(), full.data() + full.size(), d);
-    if (base == 10 && f.ec == std::errc() && f.ptr == full.data() + full.size()) return Json(d);
-    fail("invalid value '" + t + "'");
+    if (word("true")) return Json(true);
+    if (word("false")) return Json(false);
+    if (digit(x) && digit(c(1)) && (c(2) == ':' || (digit(c(2)) && digit(c(3)) && c(4) == '-'))) {
+      Json j = Json::object();
+      j["_type"] = "timestamp", j["value"] = timestamp();
+      if (!conf.feature("parse-toml-timestamps")) throw Error("Dates and times are not supported");
+      return j;
+    }
+    return number();
   }
   Json parse() {
     Json root = Json::object();
     Json *cur = &root;
+    if (startsWith(s, "\xef\xbb\xbf")) p = 3;
     for (;;) {
       lines();
       if (p >= s.size()) return root;
@@ -207,21 +308,20 @@ struct T {
         p += arr ? 2 : 1;
         eol();
         cur = &root;
-        for (size_t i = 0; i + 1 < k.size(); i++) cur = step(cur, k[i]);
+        for (size_t i = 0; i + 1 < k.size(); i++) cur = step(cur, k[i], false);
+        bool made = !cur->o.count(k.back());
+        Json &n = cur->o[k.back()];
         if (arr) {
-          Json &a = cur->o[k.back()];
-          if (a.kind == Json::Null) a.kind = Json::Array;
-          if (a.kind != Json::Array || closed.count(&a)) fail("'" + k.back() + "' is not an array of tables");
-          // the array may move its tables: forget what was known of their addresses
-          a.a.push_back(Json::object());
-          for (auto &x : a.a) defined.erase(&x);
-          cur = &a.a.back();
+          if (made) n = Json::array();
+          if (n.kind != Json::Array || n.i == Inline) fail("'" + k.back() + "' is not an array of tables");
+          n.a.push_back(Json::object());
+          cur = &n.a.back();
         } else {
-          auto it = cur->o.find(k.back());
-          if (it != cur->o.end() && it->second.kind == Json::Array) fail("'" + k.back() + "' is already an array");
-          cur = step(cur, k.back());
-          if (!defined.insert(cur).second) fail("table '" + k.back() + "' is defined twice");
+          if (made) n = Json::object();
+          if (n.kind != Json::Object || n.i != Implicit) fail("'" + k.back() + "' is defined twice");
+          cur = &n;
         }
+        cur->i = Header;
       } else {
         assign(cur);
         eol();
@@ -230,4 +330,4 @@ struct T {
   }
 };
 }  // namespace
-void tomlToValue(const Str &text, Value &v) { jsonToValue(T{text, 0, {}, {}}.parse(), v); }
+void tomlToValue(const Str &text, Value &v) { jsonToValue(T{text}.parse(), v); }

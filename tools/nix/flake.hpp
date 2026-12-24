@@ -11,6 +11,7 @@ struct Fetched {
 };
 Input parseRef(const Str &ref, const Str &base, bool search = false);
 Str showRef(const Input &in);
+Json inputCall(const char *what, const Input &in);   // WHAT of the helper for one input
 Input resolveRef(const Input &in);   // through the registries
 Fetched fetchInput(const Input &in, bool verify = false);
 Str publicKeysText(Value &v, Pos p);   // the list of an input as the text that it is kept as
@@ -46,6 +47,7 @@ struct LockedFlake {
   Json lock;
 };
 LockedFlake lockFlake(const Input &ref, const LockFlags &f);
+Str flakeFingerprint(const LockedFlake &f);   // as "nix flake metadata" shows it; "" for a flake without one
 void callFlake(const LockedFlake &f, Value &out);
 
 // --- registries (registry.cpp, scripts/nfcxx-nix-registry.rb) ---

@@ -163,7 +163,8 @@ struct Config {
   bool useRegistries = true;
   Str builders = "@/etc/nix/machines";
   bool buildersUseSubstitutes = false;
-  StrSet features;   // experimental-features: only those that change what a derivation or the store may hold are looked at
+  StrSet features;   // experimental-features: only some change anything here, as flakes are always on
+  bool feature(const Str &name) const { return features.count(name) != 0; }
   void set(Str key, const Str &val);
   void load();
 };

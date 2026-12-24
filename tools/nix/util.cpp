@@ -694,7 +694,10 @@ void Config::set(Str k, const Str &v) {
   else if (k == "trusted-public-keys") list(trustedKeys);
   else if (k == "extra-platforms") extraPlatforms = words(v);
   else if (k == "sandbox-paths") list(sandboxPaths);
-  else if (k == "system") system = v;
+  else if (k == "experimental-features") {
+    if (!extra) features.clear();
+    for (auto &w : words(v)) features.insert(w);
+  } else if (k == "system") system = v;
   else if (k == "flake-registry") flakeRegistry = v;
   else if (k == "use-registries") useRegistries = flag();
   else if (k == "netrc-file") {

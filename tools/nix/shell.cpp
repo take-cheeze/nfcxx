@@ -2,17 +2,23 @@
 // develop's (scripts/nfcxx-nix-develop.rb).
 #include "shell.hpp"
 
+#include "old.hpp"
+
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cstring>
 
+bool commonFlag(const Str &a) {
+  static const StrSet common{"--help", "-h", "--version", "--store", "--option", "--extra-experimental-features", "--experimental-features",
+                             "--offline", "--refresh", "--print-build-logs", "-L", "--show-trace", "--verbose", "-v", "-vv", "-vvv", "--quiet",
+                             "--system", "--max-jobs", "-j", "--cores", "--builders", "--keep-going", "-k", "--keep-failed", "-K", "--fallback",
+                             "--no-substitute", "--substituters", "--extra-substituters", "--trusted-public-keys",
+                             "--extra-trusted-public-keys", "--arg", "--argstr"};
+  return common.count(a);
+}
 bool nixShellFlag(NixShell &s, const Str &a, const std::function<Str(const Str &)> &val) {
-  static const StrSet common{"--help", "-h", "--version", "--store", "--option", "--extra-experimental-features", "--experimental-features", "--offline", "--refresh",
-                             "--print-build-logs", "-L", "--show-trace", "--verbose", "-v", "-vv", "-vvv", "--quiet", "--system", "--max-jobs", "-j", "--cores", "--builders", "--keep-going",
-                             "-k", "--keep-failed", "-K", "--fallback", "--no-substitute", "--substituters", "--extra-substituters", "--trusted-public-keys",
-                             "--extra-trusted-public-keys", "--arg", "--argstr", "--keep"};
   if (a == "--packages" || a == "-p") s.packages = true;
   else if (a == "--expr" || a == "-E") s.exprs = true;
   else if (a == "--attr" || a == "-A") {
@@ -23,7 +29,7 @@ bool nixShellFlag(NixShell &s, const Str &a, const std::function<Str(const Str &
   else if (a == "-I" || a == "--include") s.include.push_back(val(a));
   else if (startsWith(a, "-I") && a.size() > 2) s.include.push_back(a.substr(2));
   else if (a == "-i" && !s.script.empty()) s.interpreter = val(a);
-  else if (common.count(a)) return false;
+  else if (a == "--keep" || commonFlag(a)) return false;
   else throw Error("unrecognised flag '" + a + "' of nix-shell");
   return true;
 }
@@ -148,7 +154,8 @@ NixShellSource nixShellSource(const NixShell &s, const Strs &pos) {
   if (f.size() > 2 && f[0] == '<' && f.back() == '>') r.expr = "import " + f;
   else if (startsWith(f, "/nix/store/") && endsWith(f, ".drv")) r.drv = f;
   else if (f.find("://") != Str::npos || startsWith(f, "channel:") || startsWith(f, "flake:"))
-    throw Error("nix-shell of the URL '" + f + "' is not implemented in nfcxx nix: use -E 'import (fetchTarball \"URL\") { }'");
+    r.expr = "let d = " + urlFolder(f) + "; f = n: builtins.pathExists (d + n); in import (if f \"/shell.nix\" then d + \"/shell.nix\" else if "
+             "f \"/default.nix\" then d else throw \"neither 'shell.nix' nor 'default.nix' found in '${toString d}'\")";
   else if (!exists(f)) throw Error("path '" + f + "' does not exist");
   else r.file = f;
   return r;

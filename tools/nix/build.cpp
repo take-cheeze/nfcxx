@@ -1,4 +1,5 @@
 #include "build.hpp"
+#include "storecmd.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -30,6 +31,8 @@
 #include <unordered_map>
 
 // --- decompression ---
+std::atomic<bool> builderFailed;
+
 namespace {
 struct Reader {
   virtual ~Reader() = default;
@@ -994,6 +997,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   };
   if (status) {
     tmp.keep = conf.keepFailed;
+    builderFailed = true;
     throw Error("builder for '" + drvPath + "' failed " + (WIFEXITED(status) ? "with exit code " + std::to_string(WEXITSTATUS(status)) : "due to signal " + std::to_string(WTERMSIG(status))) + tail());
   }
 
@@ -1212,6 +1216,30 @@ void copyFromCache(const Str &url, const StrSet &paths, bool refs) {
   if (startsWith(url, "file://")) conf.offline = false;
   narInfos.clear();
   realise(paths);
+}
+struct Keep {   // the user's caches are asked again afterwards
+  Strs from = conf.substituters;
+  bool use = conf.substitute, only = onlyCopy, refs = copyRefs, sigs = conf.requireSigs;
+  decltype(narInfos) known = std::move(narInfos);
+  ~Keep() {
+    conf.substituters = from, conf.substitute = use, onlyCopy = only, copyRefs = refs, conf.requireSigs = sigs;
+    narInfos = std::move(known);
+  }
+};
+void fetchFromCache(const Str &url, const StrSet &paths) {
+  Keep keep;
+  copyFromCache(url, paths, true);
+}
+Str rewriteFromCache(const Str &url, const Str &path) {
+  Keep keep;
+  conf.requireSigs = false;   // PATH itself does not get into the store
+  auto infos = cacheInfos(url, {path}, true);
+  if (!infos.count(path)) throw Error("path '" + path + "' is not in '" + url + "'");
+  return makeContentAddressed(infos, [](const PathInfo &i, const TmpDir &t) {
+    Str to = t.path + "/from";
+    cacheArchive(i.path, [&](const Source &s) { narRestore(s, to); });
+    return to;
+  }).at(path);
 }
 void repairPath(const Str &p) {
   auto have = store.query(p);

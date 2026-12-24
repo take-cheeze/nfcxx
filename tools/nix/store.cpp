@@ -1117,6 +1117,7 @@ void Store::addRoot(const Str &link, const Str &target) {
     if (!S_ISLNK(st.st_mode)) throw Error("cannot create symlink '" + l + "'; already exists");
   }
   unlink(tmp.c_str());
+  mkdirs(dirName(l));
   // the link names the file's place on the host, so it also resolves outside the namespace
   if (symlink(hostPath(target).c_str(), tmp.c_str()) < 0 || rename(tmp.c_str(), l.c_str()) < 0) sysErr("creating symlink '" + l + "'");
   Str r = "/nix/var/nix/gcroots/auto/" + toBase32(hashString("sha1", l).bytes);

@@ -56,7 +56,7 @@ Input parseRef(const Str &ref, const Str &base, bool search) {
   q["ref"] = ref, q["base"] = base, q["search"] = Json(search);
   return helperCall("parseRef", q);
 }
-static Json inputCall(const char *what, const Input &in) {
+Json inputCall(const char *what, const Input &in) {
   Json q = Json::object();
   q["input"] = in;
   return helperCall(what, q);
@@ -204,7 +204,7 @@ void sourceInfo(const Fetched &f, AttrsBuilder &b, bool git) {
 // --- the builtins ---
 static bool lockedInput(const Input &i) {
   Str t = i.strOr("type", "");
-  return i.get("narHash") || (i.get("rev") && (t == "git" || t == "github" || t == "gitlab" || t == "sourcehut"));
+  return i.get("narHash") || (i.get("rev") && (t == "git" || t == "hg" || t == "github" || t == "gitlab" || t == "sourcehut"));
 }
 Str publicKeysText(Value &v, Pos p) {
   CtxSet c;
@@ -249,6 +249,7 @@ void registerFetchers(AttrsBuilder &b) {
       i = inputFromValue(*a[0], p, true);
       if (!i.get("type")) throw EvalError("argument to 'fetchTree' needs a 'type' attribute", p);
       if (i.get("name")) throw EvalError("argument 'name' isn’t supported in call to 'fetchTree'", p);
+      if (i.str("type") == "hg" && i.get("dir")) throw EvalError("input attribute 'dir' not supported by scheme 'hg'", p);
       if (i.str("type") == "git" && !i.get("shallow")) i["shallow"] = Json(true);   // so it has no revCount, as in Nix
     } else i = parseRef(forceStrNoCtx(*a[0], p), "");
     if (conf.pure && !lockedInput(i)) throw EvalError("in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '" + showRef(i) + "'", p);
@@ -320,8 +321,46 @@ void registerFetchers(AttrsBuilder &b) {
   };
   addPrimOp(b, "fetchurl", 1, fetch(false));
   addPrimOp(b, "fetchTarball", 1, fetch(true));
-  addPrimOp(b, "fetchMercurial", 1, [](Value **, Pos p, Value &) { throw EvalError("'fetchMercurial' is not supported", p); });
-  addPrimOp(b, "parseFlakeRef", 1, [](Value **a, Pos p, Value &o) { jsonToValue(parseRef(forceStrNoCtx(*a[0], p), ""), o); });
+  addPrimOp(b, "fetchMercurial", 1, [](Value **a, Pos p, Value &o) {
+    force(*a[0], p);
+    Input i = Json::object();
+    i["type"] = "hg";
+    Str name = "source", url, rev;
+    bool haveRev = false;
+    auto text = [](Value &v, Pos at) {
+      CtxSet c;
+      return coerceStr(v, c, at, false, false);
+    };
+    if (a[0]->tag() == tAttrs) {
+      for (auto *x : a[0]->at->sorted()) {
+        auto &k = symName(x->name);
+        if (k == "url") url = text(*x->v, x->pos);
+        else if (k == "rev") rev = forceStrNoCtx(*x->v, x->pos), haveRev = true;
+        else if (k == "name") name = forceStrNoCtx(*x->v, x->pos);
+        else throw EvalError("unsupported argument '" + k + "' to 'fetchMercurial'", x->pos);
+      }
+    } else url = text(*a[0], p);
+    if (url.empty()) throw EvalError("'url' argument required", p);
+    checkName(name);
+    const bool hash = rev.size() == 40 && rev.find_first_not_of("0123456789abcdef") == Str::npos;
+    if (conf.pure && !hash) throw EvalError("in pure evaluation mode, 'fetchMercurial' requires a Mercurial revision", p);
+    i["url"] = url[0] == '/' ? "file://" + percentEncode(url, "/") : url;
+    if (haveRev) i[hash ? "rev" : "ref"] = rev;
+    Fetched f = fetchInput(i, true);
+    if (name != "source") f.path = store.addPath(name, f.path);
+    AttrsBuilder r;
+    r.add("outPath").mkStr(f.path, CtxSet{f.path});
+    r.add("branch").mkStr(f.locked.strOr("ref", ""));
+    rev = f.locked.strOr("rev", Str(40, '0'));
+    r.add("rev").mkStr(rev), r.add("shortRev").mkStr(rev.substr(0, 12));
+    if (auto *c = f.locked.get("revCount")) r.add("revCount").mkInt(c->i);
+    r.into(o);
+  });
+  addPrimOp(b, "parseFlakeRef", 1, [](Value **a, Pos p, Value &o) {
+    const Str r = forceStrNoCtx(*a[0], p);
+    if (size_t h = r.find('#'); h != Str::npos) throw EvalError("unexpected fragment '" + r.substr(h + 1) + "' in flake reference '" + r + "'", p);
+    jsonToValue(parseRef(r, ""), o);
+  });
   addPrimOp(b, "flakeRefToString", 1, [](Value **a, Pos p, Value &o) { o.mkStr(showRef(inputFromValue(*a[0], p))); });
   addPrimOp(b, "getFlake", 1, [](Value **a, Pos p, Value &o) {
     Str s = forceStrNoCtx(*a[0], p);

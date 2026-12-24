@@ -1,0 +1,442 @@
+=== bundle
+--- nix bundle --bundler path:D/bundler path:D/flake
+bundle-pk-1.0 -> 8jg4z1m8jffvg9gbwcmibavgzvxs2mkp-bundle-pk-1.0
+--- nix bundle --bundler path:D/bundler path:D/flake#prog
+bundle-app -> j4r2d58blcakmgnzbbad1qqxffibinmh-bundle-app
+--- nix bundle --bundler path:D/bundler path:D/flake#other
+bundle-app -> mjkagdlfcc35h6yfg49lkwdl508i5rvn-bundle-app
+--- nix bundle --bundler path:D/bundler#two path:D/flake
+two -> ymsnaz3385qypczj7z85i5sqm1rjh7ff-two
+--- nix bundle --bundler path:D/bundler#top path:D/flake -o lnk
+lnk -> v611lccwa32vrkzacj4gf1prvmpcrfvg-top
+--- nix bundle --bundler path:D/old path:D/flake
+two -> ymsnaz3385qypczj7z85i5sqm1rjh7ff-two
+--- nix bundle --bundler path:D/bundler#multi path:D/flake
+multi -> 163kcrn5q5qv2chf238mnq2d2w71rf6w-multi-bin
+--- nix bundle --bundler path:D/bundler#str path:D/flake
+exit 1
+--- nix bundle --bundler path:D/bundler#set path:D/flake
+exit 1
+--- nix bundle --bundler path:D/bundler#attrs path:D/flake
+exit 1
+--- nix bundle --bundler path:D/bundler#noname path:D/flake
+exit 1
+--- nix bundle --bundler path:D/bundler#nope path:D/flake
+exit 1
+--- nix bundle --bundler path:D/bundler path:D/flake#v
+exit 1
+--- nix bundle --bundler path:D/bundler path:D/flake#nope
+exit 1
+--- nix bundle --bundler path:D/bundler path:D/flake --json
+exit 1
+=== fetchClosure
+--- fromStore = "U"; fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; fetchClosure
+/nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file
+--- fromStore = "U"; fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; builtins.readFile fetchClosure
+content
+--- fromStore = "U"; fromPath = "/nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file"; builtins.toJSON (builtins.getContext fetchClosure)
+{"/nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file":{"path":true}}
+--- fromStore = "U"; fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; toPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; fetchClosure
+/nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file
+--- fromStore = "U"; fromPath = /nix/store/2608wd63i88mpdh88079pc44r0755n2p-file; fetchClosure
+/nix/store/2608wd63i88mpdh88079pc44r0755n2p-file
+--- fromStore = "U"; fromPath = /nix/store/2608wd63i88mpdh88079pc44r0755n2p-file; toPath = /nix/store/2608wd63i88mpdh88079pc44r0755n2p-file; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; inputAddressed = true; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; inputAddressed = true; fetchClosure
+/nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b
+--- fromStore = "U"; fromPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; inputAddressed = true; builtins.readFile fetchClosure
+/nix/store/ggbqg8lqjwj75wznkv03h0x2bjr2in0j-a
+--- fromStore = "U"; fromPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; inputAddressed = true; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; inputAddressed = true; toPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; toPath = /nix/store/y3kc7bzqvmyy6d75r7mlazc5bbhhsvfy-b; fetchClosure
+/nix/store/y3kc7bzqvmyy6d75r7mlazc5bbhhsvfy-b
+--- fromStore = "U"; fromPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; toPath = /nix/store/y3kc7bzqvmyy6d75r7mlazc5bbhhsvfy-b; builtins.readFile fetchClosure
+/nix/store/y9xsr1hg3kf7xbva2dgqpagj6x6555a3-a
+--- in the store: /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b
+exit 1
+--- in the store: /nix/store/y3kc7bzqvmyy6d75r7mlazc5bbhhsvfy-b
+/nix/store/y3kc7bzqvmyy6d75r7mlazc5bbhhsvfy-b
+--- fromStore = "U"; fromPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; toPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/54dfqaxwz23zvax91bpff2q48w2d2w6s-b; toPath = ""; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; toPath = ""; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/2608wd63i88mpdh88079pc44r0755n2p-file; toPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; fetchClosure
+/nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file
+--- fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; fetchClosure
+exit 1
+--- fromStore = "U"; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; x = 1; fetchClosure
+exit 1
+--- fromStore = "file://D/web"; fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; fetchClosure
+exit 1
+--- fromStore = "U?a=b"; fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/00000000000000000000000000000000-x; fetchClosure
+exit 1
+--- fromStore = "U"; fromPath = /nix/store/ks1w6ldswb1mqd656q7fvwp8zbzv63lf-file; toString (builtins ? fetchClosure)
+1
+=== fingerprints
+--- path:D/one
+Resolved URL:  path:D/one
+Locked URL:    path:D/one?lastModified=1714979289&narHash=sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY%3D
+Path:          /nix/store/9vym1f1kyygc8aj8h7fd5zhrk3532062-source
+Last modified: 2024-05-06 07:08:09
+Fingerprint:   280512fdbda98a99a51bab9b0a879d51fee630ab1573c350647699e2dd77296a
+--- path:D/one --json
+{"fingerprint":"280512fdbda98a99a51bab9b0a879d51fee630ab1573c350647699e2dd77296a","lastModified":1714979289,"locked":{"__final":true,"lastModified":1714979289,"narHash":"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=","path":"D/one","type":"path"},"locks":{"nodes":{"root":{}},"root":"root","version":7},"original":{"path":"D/one","type":"path"},"originalUrl":"path:D/one","path":"/nix/store/9vym1f1kyygc8aj8h7fd5zhrk3532062-source","resolved":{"path":"D/one","type":"path"},"resolvedUrl":"path:D/one","url":"path:D/one?lastModified=1714979289&narHash=sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY%3D"}
+--- git+file://D/repo
+Resolved URL:  git+file://D/repo
+Locked URL:    git+file://D/repo?ref=refs/heads/main&rev=ecd727bf834eb11ad0156aabb4870876f8274612
+Path:          /nix/store/iq700c843ayqr9i0wkbwcz0qrqrrl194-source
+Revision:      ecd727bf834eb11ad0156aabb4870876f8274612
+Revisions:     1
+Last modified: 2024-01-02 03:04:05
+Fingerprint:   d20a9b282c82b7e7ac1cf152b2e222e39b48c578902237176c4e1efd0eed1279
+--- git+file://D/repo --json
+{"fingerprint":"d20a9b282c82b7e7ac1cf152b2e222e39b48c578902237176c4e1efd0eed1279","lastModified":1704164645,"locked":{"__final":true,"lastModified":1704164645,"narHash":"sha256-RxTEeyttIh5xL0757TfQqctGO6AH0apAsgKAVVaAWW8=","ref":"refs/heads/main","rev":"ecd727bf834eb11ad0156aabb4870876f8274612","revCount":1,"type":"git","url":"file://D/repo"},"locks":{"nodes":{"root":{}},"root":"root","version":7},"original":{"type":"git","url":"file://D/repo"},"originalUrl":"git+file://D/repo","path":"/nix/store/iq700c843ayqr9i0wkbwcz0qrqrrl194-source","resolved":{"type":"git","url":"file://D/repo"},"resolvedUrl":"git+file://D/repo","revCount":1,"revision":"ecd727bf834eb11ad0156aabb4870876f8274612","url":"git+file://D/repo?ref=refs/heads/main&rev=ecd727bf834eb11ad0156aabb4870876f8274612"}
+--- git+file://D/repo?dir=sub
+Resolved URL:  git+file://D/repo?dir=sub
+Locked URL:    git+file://D/repo?dir=sub&ref=refs/heads/main&rev=ecd727bf834eb11ad0156aabb4870876f8274612
+Path:          /nix/store/iq700c843ayqr9i0wkbwcz0qrqrrl194-source
+Revision:      ecd727bf834eb11ad0156aabb4870876f8274612
+Revisions:     1
+Last modified: 2024-01-02 03:04:05
+Fingerprint:   f705d5e661ad8a1620794daf91a7776c724b0b36538a4e179572aa5d777255c3
+--- git+file://D/repo?shallow=1
+Resolved URL:  git+file://D/repo?shallow=1
+Locked URL:    git+file://D/repo?ref=refs/heads/main&rev=ecd727bf834eb11ad0156aabb4870876f8274612&shallow=1
+Path:          /nix/store/iq700c843ayqr9i0wkbwcz0qrqrrl194-source
+Revision:      ecd727bf834eb11ad0156aabb4870876f8274612
+Last modified: 2024-01-02 03:04:05
+Fingerprint:   a930ab6c356b625f9b02138b1541903a2a6acc2b4bac5845aa50162a93c5aa0e
+--- git+file://D/repo?submodules=1&lfs=1
+Resolved URL:  git+file://D/repo?lfs=1&submodules=1
+Locked URL:    git+file://D/repo?lfs=1&ref=refs/heads/main&rev=ecd727bf834eb11ad0156aabb4870876f8274612&submodules=1
+Path:          /nix/store/iq700c843ayqr9i0wkbwcz0qrqrrl194-source
+Revision:      ecd727bf834eb11ad0156aabb4870876f8274612
+Revisions:     1
+Last modified: 2024-01-02 03:04:05
+Fingerprint:   e21636110c5d63f621e11dde4bf094c5913f5a9ba2ea350494297e1ac3973177
+--- git+file://D/repo?exportIgnore=1
+Resolved URL:  git+file://D/repo?exportIgnore=1
+Locked URL:    git+file://D/repo?exportIgnore=1&ref=refs/heads/main&rev=ecd727bf834eb11ad0156aabb4870876f8274612
+Path:          /nix/store/iq700c843ayqr9i0wkbwcz0qrqrrl194-source
+Revision:      ecd727bf834eb11ad0156aabb4870876f8274612
+Revisions:     1
+Last modified: 2024-01-02 03:04:05
+Fingerprint:   8ba545584d9a7b11dad009143f960929a5abfa01b1207e2a7294b496834d0e7b
+--- git+file://D/repo?submodules=1 --json
+{"fingerprint":"2a1b73a625745c87e50ae0a3056c5b945e8605fd62beab06c1b189024a54e349","lastModified":1704164645,"locked":{"__final":true,"lastModified":1704164645,"narHash":"sha256-RxTEeyttIh5xL0757TfQqctGO6AH0apAsgKAVVaAWW8=","ref":"refs/heads/main","rev":"ecd727bf834eb11ad0156aabb4870876f8274612","revCount":1,"submodules":true,"type":"git","url":"file://D/repo"},"locks":{"nodes":{"root":{}},"root":"root","version":7},"original":{"submodules":true,"type":"git","url":"file://D/repo"},"originalUrl":"git+file://D/repo?submodules=1","path":"/nix/store/iq700c843ayqr9i0wkbwcz0qrqrrl194-source","resolved":{"submodules":true,"type":"git","url":"file://D/repo"},"resolvedUrl":"git+file://D/repo?submodules=1","revCount":1,"revision":"ecd727bf834eb11ad0156aabb4870876f8274612","url":"git+file://D/repo?ref=refs/heads/main&rev=ecd727bf834eb11ad0156aabb4870876f8274612&submodules=1"}
+--- git+file://D/repo
+Resolved URL:  git+file://D/repo
+Path:          /nix/store/3xb780zcj5jxalsr87jjbyd1jixvj789-source
+Revision:      ecd727bf834eb11ad0156aabb4870876f8274612-dirty
+Last modified: 2024-01-02 03:04:05
+Fingerprint:   0fc4620e696bc53ba019442dcf82b4539d65c937a6b39c23d9c0f63a8651fa29
+--- git+file://D/repo --json
+{"dirtyRevision":"ecd727bf834eb11ad0156aabb4870876f8274612-dirty","fingerprint":"0fc4620e696bc53ba019442dcf82b4539d65c937a6b39c23d9c0f63a8651fa29","lastModified":1704164645,"locked":{"__final":true,"dirtyRev":"ecd727bf834eb11ad0156aabb4870876f8274612-dirty","dirtyShortRev":"ecd727b-dirty","lastModified":1704164645,"narHash":"sha256-Yx5hWqtqKZkfURdNo7QVXuX2ukbBxsDaUvWVx+ig/fI=","type":"git","url":"file://D/repo"},"locks":{"nodes":{"root":{}},"root":"root","version":7},"original":{"type":"git","url":"file://D/repo"},"originalUrl":"git+file://D/repo","path":"/nix/store/3xb780zcj5jxalsr87jjbyd1jixvj789-source","resolved":{"type":"git","url":"file://D/repo"},"resolvedUrl":"git+file://D/repo","url":"git+file://D/repo"}
+--- git+file://D/repo?submodules=1
+Resolved URL:  git+file://D/repo?submodules=1
+Path:          /nix/store/3xb780zcj5jxalsr87jjbyd1jixvj789-source
+Revision:      ecd727bf834eb11ad0156aabb4870876f8274612-dirty
+Last modified: 2024-01-02 03:04:05
+Fingerprint:   2a83e0ed5b64b8a9825b61ddb83b389f97736cb37d6b7cf7f0ceb08759f74f25
+--- git+file://D/repo?dir=sub
+Resolved URL:  git+file://D/repo?dir=sub
+Path:          /nix/store/3xb780zcj5jxalsr87jjbyd1jixvj789-source
+Revision:      ecd727bf834eb11ad0156aabb4870876f8274612-dirty
+Last modified: 2024-01-02 03:04:05
+Fingerprint:   7075b90a7f1d1b762f8177c7d3c60cb7bb6b53b6ceeace481c3856a910263528
+--- git+file://D/new
+Resolved URL:  git+file://D/new
+Path:          /nix/store/9vym1f1kyygc8aj8h7fd5zhrk3532062-source
+Fingerprint:   5aec754d2ffcd62a8c1aaeb067951a1ebb9da3b7e3926afe8f2f2f1a23a44e27
+=== old commands
+--- old nix-build
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+result -> 6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+result-2 -> 4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+result-3 -> r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+--- old nix-build -A b -A a
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+result -> 4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+result-2 -> 6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+--- old nix-build one.nix ./tar
+/nix/store/5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+/nix/store/5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+result -> 5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+--- old nix-build -A nested
+/nix/store/r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+result -> r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+--- old nix-build -A l
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+result -> 6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+result-2 -> 4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+--- old nix-build -A hidden
+/nix/store/ar55hdnpbwzhxjx59yh3nvfinn70lj80-d
+result -> ar55hdnpbwzhxjx59yh3nvfinn70lj80-d
+--- old nix-build -A b.dev -A a -o foo
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+foo-2 -> 6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+foo-dev -> l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+--- old nix-build -A b.all
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+result -> 4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+result-dev -> l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+--- old nix-build -A b --no-out-link
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+--- old nix-build -A f --argstr y q
+/nix/store/6n0nw70m4qpxgq032banpslvb111ikpg-fq
+result -> 6n0nw70m4qpxgq032banpslvb111ikpg-fq
+--- old nix-build -A f.y
+exit 1
+--- old nix-build -A n
+exit 1
+--- old nix-build -A nope
+exit 1
+--- old nix-build -E derivation { name = "bad"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exit 3" ]; }
+exit 100
+--- old nix-build --dry-run -A a --argstr x new
+--- old nix-build -E { z ? 1 }: import ./one.nix
+/nix/store/5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+result -> 5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+--- old nix-build --arg x "hey" -A a
+/nix/store/xzv4fbd969wm0xi10vkp4f0vyhy4a7sj-a
+result -> xzv4fbd969wm0xi10vkp4f0vyhy4a7sj-a
+--- old nix-build nofile.nix
+exit 1
+--- old nix-build -A l.0 -Q -j1 -k
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+result -> 6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+--- old nix-build -A l.7
+exit 1
+--- old nix-build -A nested."c"
+/nix/store/r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+result -> r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+--- old nix-build <one> -I one=D/one.nix
+/nix/store/5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+result -> 5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+--- old nix-build file://D/t.tgz
+/nix/store/5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+result -> 5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+--- old nix-build --bogus
+exit 1
+--- old nix-build /nix/store/ggy0qdnxzhmrwi5z5wiwsbmgxbrvmqxm-s.drv
+/nix/store/5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+result -> 5s21xp1b0wci3yshdy9hfg147mzilkd4-s
+--- old nix-instantiate
+/nix/store/c7xm8jm7ys3mig293c43g1dxcxaidc08-a.drv
+/nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/q478xq893vbadjmq9i3rhrw7zkfixihp-c.drv
+--- old nix-instantiate -A b -A b.dev
+/nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv!dev
+--- old nix-instantiate --add-root foo -A b -A a
+D/foo
+D/foo-2
+foo -> 0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+foo-2 -> c7xm8jm7ys3mig293c43g1dxcxaidc08-a.drv
+--- old nix-instantiate --add-root foo --indirect -A b.dev
+D/foo!dev
+foo -> 0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+--- old nix-instantiate -E import ./one.nix
+/nix/store/ggy0qdnxzhmrwi5z5wiwsbmgxbrvmqxm-s.drv
+--- old nix-instantiate --eval -E { a = 1; b = [ (1+1) "x" ]; f = x: x; g = null; "h i" = 1.5; }
+{ a = 1; b = <CODE>; f = <CODE>; g = null; "h i" = 1.5; }
+--- old nix-instantiate --eval --strict -E { a = 1; b = [ (1+1) "x" ]; f = x: x; g = null; "h i" = 1.5; }
+{ a = 1; b = [ 2 "x" ]; f = <LAMBDA>; g = null; "h i" = 1.5; }
+--- old nix-instantiate --eval --strict --json -E { a = 1; b = [ (1+1) "x" ]; }
+{"a":1,"b":[2,"x"]}
+--- old nix-instantiate --eval --raw -E "a\nb"
+a
+b
+--- old nix-instantiate --eval -A a.name -A n
+"a"
+5
+--- old nix-instantiate --eval -E { z ? 4 }: z
+<LAMBDA>
+--- old nix-instantiate --eval -E { z ? 4 }: z --arg z 7
+7
+--- old nix-instantiate --eval -E throw "x"
+exit 1
+--- old nix-instantiate --eval -E [ 1 2 ] "b"
+[ 1 2 ]
+"b"
+--- old nix-instantiate --find-file one -I one=D/one.nix
+D/one.nix
+--- old nix-instantiate --find-file nope
+exit 1
+--- old nix-instantiate --eval -
+2
+--- old nix-instantiate --eval file://D/t.tgz -A name
+"s"
+--- old nix-store -q --outputs /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+a -> 6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+--- old nix-store --query --outputs /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+--- old nix-store -q --references /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+--- old nix-store --query --references /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/c7xm8jm7ys3mig293c43g1dxcxaidc08-a.drv
+--- old nix-store -q --requisites /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+--- old nix-store --query --requisites /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/c7xm8jm7ys3mig293c43g1dxcxaidc08-a.drv
+/nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+--- old nix-store -q -R /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+--- old nix-store --query -R /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/c7xm8jm7ys3mig293c43g1dxcxaidc08-a.drv
+/nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+--- old nix-store -q --referrers /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+--- old nix-store --query --referrers /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/q478xq893vbadjmq9i3rhrw7zkfixihp-c.drv
+--- old nix-store -q --referrers-closure /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+--- old nix-store --query --referrers-closure /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/q478xq893vbadjmq9i3rhrw7zkfixihp-c.drv
+--- old nix-store -q --deriver /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+--- old nix-store --query --deriver /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+unknown-deriver
+--- old nix-store -q -d /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+--- old nix-store --query -d /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+unknown-deriver
+--- old nix-store -q --hash /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+sha256:00dydj13sbxni8bdcqlgymbhniamj2fsqr526ly5cbvhacsllbxa
+--- old nix-store --query --hash /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+sha256:0bagvghs3wyl4d84gs397g7pdd5w6v27wll2qpl6cf6cy7f2hp1l
+--- old nix-store -q --size /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+168
+--- old nix-store --query --size /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+688
+--- old nix-store -q --bogus /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+exit 1
+--- old nix-store --query --bogus /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+exit 1
+--- old nix-store -q --references /nix/store/r4z0rhx81303l8bzak66jm3knzjkq2f5-c /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+--- old nix-store -q --requisites /nix/store/r4z0rhx81303l8bzak66jm3knzjkq2f5-c /nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+/nix/store/r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+--- old nix-store -q --binding name /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+b
+--- old nix-store -q -b nope /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+exit 1
+--- old nix-store -qR /nix/store/r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+/nix/store/r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+--- old nix-store -q --requisites --include-outputs /nix/store/q478xq893vbadjmq9i3rhrw7zkfixihp-c.drv
+/nix/store/c7xm8jm7ys3mig293c43g1dxcxaidc08-a.drv
+/nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+/nix/store/q478xq893vbadjmq9i3rhrw7zkfixihp-c.drv
+/nix/store/r4z0rhx81303l8bzak66jm3knzjkq2f5-c
+--- old nix-store -qu --references /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+--- old nix-store -q /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+--- old nix-store -q --references --size /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+exit 1
+--- old nix-store -q --references /nix/store/00000000000000000000000000000000-x
+exit 1
+--- old nix-store -q --references /etc
+exit 1
+--- old nix-store -q --references /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b/x
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+--- old nix-store -r /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+--- old nix-store -r /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv!dev
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+--- old nix-store -r /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv!dev,out
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+--- old nix-store -r /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv!no
+exit 1
+--- old nix-store --realise /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b /nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+/nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+/nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+--- old nix-store -r /nix/store/0yig7y238wyi837ahzhx36klvdkcf6rn-b.drv --add-root foo
+D/foo
+D/foo-dev
+foo -> 4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+foo-dev -> l1hw3mrn4536174jv86x0kf8f9sq9njl-b-dev
+--- old nix-store -r /nix/store/6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a /nix/store/4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b --add-root foo
+D/foo
+D/foo-2
+foo -> 6xiqyy3bz08s88c5q9hag7abj0xkkmaa-a
+foo-2 -> 4ynlvh5f64rgzx1grmc2dz3p9v013fn0-b
+--- old nix-store -r /nix/store/mjcafrg2swbz7px466lrkw69dcssf91v-bad.drv
+exit 100
+--- old nix-store --add one.nix
+/nix/store/80431di86prdas0h9jilijyr40rqbxk7-one.nix
+--- old nix-store
+exit 1
+--- old nix-store --bogus
+exit 1
+--- dump
+1612d794693f1b2ce536dbe324be458b0bd9c6920c4a4d9dab7694b3a8051ee1  -
+--- old nix-prefetch-url file://D/file.txt
+166slxkg63k90nqhpm3276r2dqbvs1ms2gdibqj3wk0l64iii2b2
+--- old nix-prefetch-url --print-path file://D/file.txt
+166slxkg63k90nqhpm3276r2dqbvs1ms2gdibqj3wk0l64iii2b2
+/nix/store/9qmh1wf50yfbn8h88bhd0a3qm91nm2l1-file.txt
+--- old nix-prefetch-url --type sha512 file://D/file.txt --print-path
+1lxqc9q6v4pdq0q2whyzc53qagp3bnp98nkwwimcjfdgam910ycns6rm8rz6yaw945kpbb3rlqsd3f61fdnj7kgp7fg9xj4plgsj4rq
+/nix/store/khcfp761r1qvbawjrg82p8wd0a05gswz-file.txt
+--- old nix-prefetch-url --type sha1 file://D/file.txt --print-path
+lw43i9w348wsi0cl81g9nww4066rclx5
+/nix/store/zdy05rs4qdaazi2jg990k1ldl20ly9n8-file.txt
+--- old nix-prefetch-url --type md5 file://D/file.txt --print-path
+d502bb93cdb320c22ce1abbb73044886
+/nix/store/r93pzjsfcgay0rms76w5f629nf4mnmwh-file.txt
+--- old nix-prefetch-url --type foo file://D/file.txt --print-path
+exit 1
+--- old nix-prefetch-url --name zz file://D/file.txt --print-path
+166slxkg63k90nqhpm3276r2dqbvs1ms2gdibqj3wk0l64iii2b2
+/nix/store/kkm8jhw4rc0hdx16lih1f5wrx84fl39j-zz
+--- old nix-prefetch-url --executable file://D/file.txt --print-path
+1420kvv7lcfn5py531pg5z21gklbri9plpcw50hn71wvp19axcq4
+/nix/store/mrcpny3nw3nprmh9j2ria1d3qjyd0fnm-file.txt
+--- old nix-prefetch-url --unpack file://D/t.tgz --print-path
+1g4fkhrbl0wv4c98clczh2a5w88ma5zbkw7qhyjp1cpjn6pl0pg6
+/nix/store/00pl4jg4iza4whj0hcqb0189lr32rbi1-t.tgz
+--- old nix-prefetch-url file://D/file.txt 166slxkg63k90nqhpm3276r2dqbvs1ms2gdibqj3wk0l64iii2b2
+166slxkg63k90nqhpm3276r2dqbvs1ms2gdibqj3wk0l64iii2b2
+--- old nix-prefetch-url file://D/file.txt x66slxkg63k90nqhpm3276r2dqbvs1ms2gdibqj3wk0l64iii2b2
+exit 1
+--- old nix-prefetch-url file://D/gone 166slxkg63k90nqhpm3276r2dqbvs1ms2gdibqj3wk0l64iii2b2 --name file.txt
+166slxkg63k90nqhpm3276r2dqbvs1ms2gdibqj3wk0l64iii2b2
+--- old nix-prefetch-url file://D/gone
+exit 1
+--- old nix-prefetch-url
+exit 1
+--- old nix-prefetch-url --bogus x
+exit 1

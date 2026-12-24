@@ -203,7 +203,7 @@ class NixLocker
     at = @fetcher.resolve(input)
     base = nil
     if at["type"] == "path" then base = at["path"]
-    elsif at["type"] == "git" && at["url"].start_with?("file://") && !at["rev"] && !at["ref"]
+    elsif (at["type"] == "git" || at["type"] == "hg") && at["url"].start_with?("file://") && !at["rev"] && !at["ref"]
       base = NixUtil.percent_decode(at["url"].delete_prefix("file://"))
     end
     if !@flags["write"] || base.nil? || base.start_with?("/nix/store/")
@@ -218,11 +218,12 @@ class NixLocker
     had = NixUtil.exists?(file)
     NixUtil.write_whole(file, NixUtil.pretty(lock) + "\n")
     NixUtil.warning("#{had ? "updating" : "creating"} lock file '#{file}':\n#{difference.strip}")
+    name = dir.empty? ? "flake.lock" : "#{dir}/flake.lock"
+    message = "flake.lock: #{had ? "Update" : "Add"}\n\nFlake lock file updates:\n\n#{difference}"
+    @fetcher.hg_add(base, name, @flags["commit"] ? message : nil) if at["type"] == "hg"
     if at["type"] == "git"   # an untracked file would not be part of the flake
-      name = dir.empty? ? "flake.lock" : "#{dir}/flake.lock"
       @fetcher.try(["git", "-C", base, "add", "--intent-to-add", "--force", "--", name])
       if @flags["commit"]
-        message = "flake.lock: #{had ? "Update" : "Add"}\n\nFlake lock file updates:\n\n#{difference}"
         @fetcher.run(["git", "-C", base, "commit", "--quiet", "--message", message, "--", name])
       end
     end

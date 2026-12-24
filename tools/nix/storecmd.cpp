@@ -533,35 +533,48 @@ static int storeSign(const Strs &pos) {
   return 0;
 }
 // copies of paths and of all that they refer to, whose names are those of their contents
-static int storeMakeContentAddressed(const Strs &pos) {
-  StrSet top = selectedPaths(pos, true);
+StrMap makeContentAddressed(const std::map<Str, PathInfo> &infos, const std::function<Str(const PathInfo &, const TmpDir &)> &tree) {
   StrMap made;
-  for (auto &p : inOrder(store.closure(top))) {
-    auto i = store.query(p);
-    if (!(narHash(p) == i->hash))
-      throw Error("the contents of path '" + p + "' have changed since it was registered; see 'nix store verify' and 'repair'");
+  std::function<void(const Str &)> visit = [&](const Str &p) {
+    if (!made.emplace(p, "").second) return;
+    PathInfo i = infos.at(p);
+    const bool self = i.refs.erase(p);
     const Str was = hashPart(p);
     StrMap to;
     PathInfo n;
-    bool self = i->refs.erase(p);
-    for (auto &r : i->refs) {
+    for (auto &r : i.refs) {
+      visit(r);
       const Str &x = made.at(r);
+      if (x.empty()) throw Error("the references of '" + p + "' form a cycle");
       n.refs.insert(x);
       if (x != r) to[hashPart(r)] = hashPart(x);
     }
-    Hash h = hashModulo("nar", "sha256", p, self ? was : "", to);
+    TmpDir t;
+    const Str from = tree(i, t);
+    Hash h = hashModulo("nar", "sha256", from, self ? was : "", to);
     n.path = makeCaPath("nar", h, storeName(p), n.refs, self), n.ca = caText("nar", h);
     made[p] = n.path;
     logMsg("rewriting '" + p + "' to '" + n.path + "'");
     PathLock l(n.path);
-    if (store.valid(n.path)) continue;
+    if (store.valid(n.path)) return;
     if (self) to[was] = hashPart(n.path), n.refs.insert(n.path);
-    TmpDir t;
-    rewriteTree(p, t.path + "/x", to);
+    rewriteTree(from, t.path + "/x", to);
     n.hash = narHash(t.path + "/x", &n.narSize);
     installPath(t.path + "/x", n.path);
     store.registerPaths({n});
-  }
+  };
+  for (auto &[p, i] : infos) visit(p);
+  return made;
+}
+static int storeMakeContentAddressed(const Strs &pos) {
+  StrSet top = selectedPaths(pos, true);
+  std::map<Str, PathInfo> infos;
+  for (auto &p : store.closure(top)) infos[p] = *store.query(p);
+  StrMap made = makeContentAddressed(infos, [](const PathInfo &i, const TmpDir &) {
+    if (!(narHash(i.path) == i.hash))
+      throw Error("the contents of path '" + i.path + "' have changed since it was registered; see 'nix store verify' and 'repair'");
+    return i.path;
+  });
   Json j = Json::object();
   j["rewrites"] = Json::object();
   for (auto &p : top) {
@@ -716,8 +729,7 @@ static int storeAdd(const Str &sub, const Strs &pos) {
   }
   return 0;
 }
-static int storePrefetch(const Strs &pos) {
-  const Str &url = only(pos, "a URL");
+std::pair<Str, Hash> prefetchFile(const Str &url) {
   bool nar = S.unpack || S.executable;
   Str name = S.name;
   if (name.empty()) {
@@ -754,11 +766,16 @@ static int storePrefetch(const Strs &pos) {
         got->sri());
     p = store.addPath(name, f, nar, algo);
   }
+  return {p, *got};
+}
+static int storePrefetch(const Strs &pos) {
+  const Str &url = only(pos, "a URL");
+  auto [p, got] = prefetchFile(url);
   if (S.json) {
     Json j = Json::object();
-    j["hash"] = got->sri(), j["storePath"] = p;
+    j["hash"] = got.sri(), j["storePath"] = p;
     puts(jsonText(j).c_str());
-  } else logMsg("Downloaded '" + url + "' to '" + p + "' (hash '" + got->sri() + "').");
+  } else logMsg("Downloaded '" + url + "' to '" + p + "' (hash '" + got.sri() + "').");
   return 0;
 }
 

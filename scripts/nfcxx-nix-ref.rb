@@ -8,6 +8,7 @@ module NixRef
   FORGES = %w[github gitlab sourcehut].freeze
   COMMON = %w[dir narHash rev ref revCount lastModified].freeze
   GIT = %w[submodules shallow allRefs lfs exportIgnore verifyCommit keytype publicKey publicKeys].freeze
+  HG = %w[dir rev ref].freeze
   NUMBERS = %w[revCount lastModified].freeze
   FLAGS = %w[submodules shallow allRefs lfs exportIgnore verifyCommit].freeze
   SHOWN = %w[submodules shallow lfs exportIgnore verifyCommit].freeze
@@ -93,6 +94,7 @@ module NixRef
     end
     return forge(ref, scheme, rest, values) if FORGES.include?(scheme)
     return git(ref, scheme == "git" ? body : body[4..], values, base) if scheme == "git" || scheme.start_with?("git+")
+    return hg(ref, body[3..], values, base) if %w[hg+http hg+https hg+ssh hg+file].include?(scheme)
     if scheme.start_with?("tarball+") || scheme.start_with?("file+") || %w[http https file].include?(scheme)
       return download(ref, scheme, body, values, flake)
     end
@@ -129,18 +131,23 @@ module NixRef
     input
   end
 
-  def git(ref, url, values, base)
+  def git(ref, url, values, base) = repository("git", url, values, base, COMMON + GIT, ref)
+
+  def hg(ref, url, values, base) = repository("hg", url, values, base, HG, ref)
+
+  # KNOWN: the parameters that are attributes; others are the URL's
+  def repository(type, url, values, base, known, ref)
     if url.start_with?("file:") && !url.start_with?("file:///")
       path = url.delete_prefix("file:").delete_prefix("//")
       url = "file://" + NixUtil.canon_path("#{base}/#{path}")
     end
-    known = {}
+    own = {}
     values.keys.sort.each do |key|
-      if COMMON.include?(key) || GIT.include?(key) then known[key] = values[key]
+      if known.include?(key) then own[key] = values[key]
       else url += "#{url.include?("?") ? "&" : "?"}#{key}=#{NixUtil.percent_encode(values[key], "/:")}"
       end
     end
-    add_query({ "type" => "git", "url" => url }, known, COMMON + GIT, ref)
+    add_query({ "type" => type, "url" => url }, own, known, ref)
   end
 
   def download(ref, scheme, body, values, flake)
@@ -223,10 +230,12 @@ module NixRef
       text = url
       text = "git+" + url if type == "git" && !url.start_with?("git:")
       git_values(input, values) if type == "git"
+      text = "hg+" + url if type == "hg"
+      %w[ref rev].each { |key| values[key] = input[key] if input[key] } if type == "hg"
     end
     values["dir"] = input["dir"] if input["dir"]
     %w[rev revCount lastModified].each { |key| values[key] = input[key].to_s if input[key] } if type == "path"
-    values["narHash"] = input["narHash"] if input["narHash"] && type != "git" && type != "indirect"
+    values["narHash"] = input["narHash"] if input["narHash"] && !%w[git hg indirect].include?(type)
     values.keys.sort.each do |key|
       text += "#{text.include?("?") ? "&" : "?"}#{key}=#{NixUtil.percent_encode(values[key], "/:")}"
     end

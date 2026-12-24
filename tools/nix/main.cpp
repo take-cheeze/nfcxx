@@ -14,6 +14,7 @@
 #include "build.hpp"
 #include "flake.hpp"
 #include "helper.hpp"
+#include "old.hpp"
 #include "repl.hpp"
 #include "shell.hpp"
 #include "storecmd.hpp"
@@ -29,16 +30,19 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
     --phase NAME, or --unpack --configure --build --check --install --installcheck: run a phase of the build there
     --redirect REF#ATTR DIR         DIR in place of the package's store path
   run [REF#ATTR] [-- ARGS...]       run an app or a package's main program
+  bundle [--bundler REF] [REF#ATTR] make one file or folder of an app or package that runs without Nix
   shell REF#ATTR... [-c CMD...]     a shell with packages on the PATH
   eval [REF#ATTR]                   print a value (--json, --raw, --apply F, --expr E, -f FILE)
   profile add REF#ATTR...           install packages; their commands go to STORE/bin, for your PATH
   profile remove|upgrade|list|history|rollback|wipe-history
   repl [REF#ATTR]...                evaluate expressions as they are typed (-f FILE, --expr E)
+  edit [REF#ATTR]                   open the source of a package in $EDITOR
   fmt [ARGS...]                     run the flake's formatter
   print-dev-env [REF#ATTR]          what develop would source (--json)
   flake show|metadata|lock|update|check|init|new|archive|prefetch|prefetch-inputs|clone
   registry list|add|remove|pin|resolve
-  nix-shell -p PKG... [--run CMD] [--pure]   a shell with packages of <nixpkgs>; also: nix-shell [FILE] [-A ATTR]
+  nix-shell -p PKG... [--run CMD] [--pure]   a shell with packages of <nixpkgs>; also: nix-shell [FILE|URL] [-A ATTR]
+  nix-build, nix-instantiate, nix-prefetch-url, nix-collect-garbage, nix-store -q|-r   the old commands, in part
   derivation show, path-info, log, hash file|path|convert, why-depends REF#ATTR REF#ATTR
   copy --to|--from STORE [REF#ATTR]...   a binary cache (file://, https://, s3://), another machine (ssh://) or another store's directory
   store gc|delete|verify|repair|optimise|sign|make-content-addressed|add|prefetch-file|ls|cat|dump-path|diff-closures|path-from-hash-part|info
@@ -48,6 +52,7 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
 The store is in $NFCXX_NIX_STORE, or --store DIR, or ~/.local/share/nfcxx/nix. No daemon and no root are needed.
 )";
 
+int cmdProfile();
 struct Args {
   Strs pos, command;
   bool haveCommand = false;
@@ -58,6 +63,7 @@ struct Args {
   std::optional<int64_t> priority;
   std::optional<int> generation;
   Str olderThan;
+  Str bundler = "github:NixOS/bundlers";
   Str outLink = "result", templ, name, flakeRef, profile, hashType = "sha256", hashFormat = "sri";
   Strs keep, unset;
   StrMap set;
@@ -419,6 +425,8 @@ Str mainProgram(Value &v) {
     if (n[i] == '-' && !isalpha((unsigned char)n[i + 1])) return n.substr(0, i);
   return n;
 }
+const Strs appPrefixes{"apps.@.", "packages.@.", "legacyPackages.@."},
+    appDefaults{"apps.@.default", "defaultApp.@", "packages.@.default", "defaultPackage.@"};
 [[noreturn]] void runItem(const Item &i, const Strs &args) {
   Str prog;
   if (i.storePath.empty()) {
@@ -446,7 +454,55 @@ Str mainProgram(Value &v) {
 int cmdRun() {
   Strs rest(A.pos.begin() + (A.pos.empty() ? 0 : 1), A.pos.end());
   rest.insert(rest.end(), A.command.begin(), A.command.end());
-  runItem(resolve(A.pos.empty() ? "." : A.pos[0], {"apps.@.", "packages.@.", "legacyPackages.@."}, {"apps.@.default", "defaultApp.@", "packages.@.default", "defaultPackage.@"}), rest);
+  runItem(resolve(A.pos.empty() ? "." : A.pos[0], appPrefixes, appDefaults), rest);
+}
+int cmdBundle() {
+  if (A.pos.size() > 1) throw Error("unexpected argument '" + A.pos[1] + "'");
+  if (A.json || A.noLink || A.printPaths) throw Error("'nix bundle' has no '--json', '--no-link' or '--print-out-paths'");
+  Item what = resolve(A.pos.empty() ? (A.expr || A.file ? "" : ".") : A.pos[0], appPrefixes, appDefaults);
+  if (!what.v) throw Error("cannot bundle the store path '" + what.storePath + "'");
+  A.expr.reset(), A.file.reset();   // they are for the program only
+  Item with = resolve(A.bundler, {"bundlers.@."}, {"bundlers.@.default", "defaultBundler.@"});
+  const Str none = "the bundler '" + A.bundler + "' does not produce a derivation";
+  if (!with.v) throw Error("'" + A.bundler + "' is not a bundler");
+  Value r;
+  callFn(*with.v, *what.v, r);
+  Value *path = isDerivation(r) ? member(r, "outPath") : nullptr;
+  if (!path || !member(r, "drvPath")) throw Error(none);
+  CtxSet c;
+  Str out = coerceStr(*path, c, 0), link = A.outLink;
+  realiseCtx(c);
+  if (link == "result") {
+    Value *n = member(r, "name");
+    if (!n) throw Error("attribute 'name' missing");
+    link = forceStrNoCtx(*n, 0);
+    checkName(link);
+    if (link.find('/') != Str::npos) throw Error("the name '" + link + "' of the bundle is not a file name: use '--out-link'");
+    if (!startDir.empty()) link = startDir + "/" + link;
+  }
+  store.addRoot(link, out);
+  return 0;
+}
+int cmdEdit() {
+  if (A.pos.size() > 1) throw Error("unexpected argument '" + A.pos[1] + "'");
+  Item i = resolve(A.pos.empty() ? (A.expr || A.file ? "" : ".") : A.pos[0], pkgPrefixes, pkgDefaults);
+  Value *m = i.v ? member(*i.v, "meta") : nullptr, *p = m ? member(*m, "position") : nullptr;
+  if (!p) throw Error("cannot find position information for '" + i.text + "'");
+  CtxSet c;
+  const Str at = coerceStr(*p, c, 0), file = at.substr(0, at.rfind(':')), line = at.substr(std::min(file.size() + 1, at.size()));
+  if (file.empty() || file[0] != '/' || line.empty() || line.find_first_not_of("0123456789") != Str::npos)
+    throw Error("cannot parse 'meta.position' attribute '" + at + "'");
+  realiseCtx(c);
+  const Str editor = getEnv("EDITOR", "cat");
+  Strs cmd = words(editor);
+  if (cmd.empty()) throw Error("$EDITOR names no program");
+  for (auto *known : {"emacs", "nano", "vim", "kak"})
+    if (editor.find(known) != Str::npos) {
+      cmd.push_back("+" + line);
+      break;
+    }
+  cmd.push_back(file);
+  execInStore(cmd, environment());
 }
 int cmdFmt() {
   Strs rest = A.pos;
@@ -565,16 +621,22 @@ void prepareNixShell() {
   if (auto &s = A.nixShell; !s.interpreter.empty() && !s.command) s.command = nixShellCommand(s), s.run = true;
   nixShellStart = nixShellEnv(A.nixShell, environment(), A.keep);
   conf.pure = false;
-  Str path = getEnv("NIX_PATH");
-  Strs l = A.nixShell.include;
-  l.push_back(path.empty() ? "nixpkgs=flake:nixpkgs" : path);   // the registry's
-  setenv("NIX_PATH", joinStr(":", l).c_str(), 1);
+  setSearchPath(A.nixShell.include);
   setenv("IN_NIX_SHELL", A.nixShell.pure ? "pure" : "impure", 1);
   auto src = nixShellSource(A.nixShell, A.pos);
   A.expr = src.expr, A.file = src.file;
   if (!A.nixShell.packages) A.autoArgs.insert(A.autoArgs.begin(), {"inNixShell", "true"});
   if (!src.drv.empty() && !A.nixShell.attr.empty()) throw Error("'--attr' does not apply to the derivation '" + src.drv + "'");
   A.pos = {src.drv.empty() ? A.nixShell.attr : src.drv};
+}
+int cmdOld(int lock) try {
+  return runOld(command, A.pos, A.autoArgs, lock, [](const Str &olderThan) {
+    A.pos = {"wipe-history"}, A.dryRun = O.dryRun, A.olderThan = olderThan;
+    cmdProfile();
+  });
+} catch (std::exception &e) {
+  if (!builderFailed) throw;
+  return logMsg(Str("error: ") + e.what()), 100;   // as Nix's old commands end then
 }
 int cmdNixShell() {
   Json r = developCall("develop");
@@ -616,12 +678,17 @@ int flakeMetadata() {
   Input res = resolveRef(f.original);
   auto &l = f.src.locked;
   bool locked = l.get("rev") || l.strOr("type", "") == "path" || l.strOr("type", "") == "tarball";
+  const Str print = flakeFingerprint(f);
   if (A.json) {
     Json j = Json::object();
     if (!f.description.empty()) j["description"] = f.description;
     j["original"] = f.original, j["originalUrl"] = showRef(f.original);
     j["resolved"] = res, j["resolvedUrl"] = showRef(res);
-    if (locked) j["locked"] = l;
+    j["locked"] = l;
+    j["locked"]["__final"] = Json(true);
+    for (auto &[k, v] : f.src.info.o)
+      if (k.starts_with("dirty")) j["locked"][k] = v;
+    if (!print.empty()) j["fingerprint"] = print;
     j["url"] = showRef(l), j["path"] = f.src.path;
     if (l.get("rev")) j["revision"] = l.str("rev");
     if (auto *d = f.src.info.get("dirtyRev")) j["dirtyRevision"] = d->s;
@@ -636,6 +703,7 @@ int flakeMetadata() {
   if (!f.description.empty()) printf("Description:   %s\n", f.description.c_str());
   printf("Path:          %s\n", f.src.path.c_str());
   if (l.get("rev")) printf("Revision:      %s\n", l.str("rev").c_str());
+  else if (auto *d = f.src.info.get("dirtyRev")) printf("Revision:      %s\n", d->s.c_str());
   if (l.get("revCount")) printf("Revisions:     %s\n", l.get("revCount")->dump().c_str());
   auto date = [](const Json &x) {
     time_t t = x.i;
@@ -644,6 +712,7 @@ int flakeMetadata() {
     return Str(b);
   };
   if (auto *m = l.get("lastModified")) printf("Last modified: %s\n", date(*m).c_str());
+  if (!print.empty()) printf("Fingerprint:   %s\n", print.c_str());
   if (!lockTree(f.lock)->inputs.empty()) puts("Inputs:");
   std::function<void(const LockNode &, const Str &)> show = [&](const LockNode &n, const Str &pre) {
     size_t k = 0;
@@ -1182,13 +1251,14 @@ void parseArgs(Strs in) {
   };
   for (; i < in.size(); i++) {
     // -rS is -r -S; nix-shell has -IPATH
-    if (Str f = in[i]; command != "nix-shell" && f.size() > 2 && f[0] == '-' &&
+    if (Str f = in[i]; command != "nix-shell" && !(oldCommand(command) && startsWith(f, "-I")) && f.size() > 2 && f[0] == '-' &&
                        std::all_of(f.begin() + 1, f.end(), [](char c) { return isalpha((unsigned char)c); })) {
       in[i] = f.substr(0, 2);
       for (size_t k = f.size() - 1; k > 1; k--) in.insert(in.begin() + (long)i + 1, Str("-") + f[k]);
     }
     const Str a = in[i];
     if (command == "nix-shell" && a.size() > 1 && a[0] == '-' && a != "--" && nixShellFlag(A.nixShell, a, val)) continue;
+    if (oldCommand(command) && a.size() > 1 && a[0] == '-' && a != "--" && oldFlag(command, a, val)) continue;
     const bool withEnv = command == "develop" || command == "shell" || command == "env" || command == "run" || command == "enter";
     if (a == "--") {
       A.command.insert(A.command.end(), in.begin() + (long)i + 1, in.end());
@@ -1280,6 +1350,7 @@ void parseArgs(Strs in) {
     else if (command == "eval" && a == "--read-only") store.noDrvs = true;
     else if (command == "profile" && a == "--regex") A.regex.push_back(val(a));
     else if (a == "--out-link" || a == "-o") A.outLink = val(a);
+    else if (command == "bundle" && a == "--bundler") A.bundler = val(a);
     else if (a == "--no-link") A.noLink = true;
     else if (a == "--print-out-paths") A.printPaths = true;
     else if (a == "--dry-run") A.dryRun = true;
@@ -1328,6 +1399,11 @@ void parseArgs(Strs in) {
     else throw Error("unrecognised flag '" + a + "'");
   }
   if (command == "nix-shell") return;
+  if (oldCommand(command)) {
+    if (!A.command.empty()) A.pos.insert(A.pos.end(), A.command.begin(), A.command.end()), A.command.clear();   // after "--"
+    if (!startDir.empty()) O.link = absPath(O.link);
+    return;
+  }
   checkEnvFlags();
   if (!A.phase.empty() && !A.command.empty()) throw Error("you cannot use both '--command' and '--phase'");
   if (A.json && !A.redirects.empty()) throw Error("'--redirect' does not apply to the output of '--json'");
@@ -1347,18 +1423,21 @@ int dispatch() {
   }
   if (command == "repl") conf.pure = false;
   if (command == "nix-shell") prepareNixShell();
+  if (oldCommand(command)) conf.pure = false, setSearchPath(O.include);
   makeBuiltins();
   registerFetchOps();
   installablePaths = pathsOf, searchRoots = searchFrom;
   if (!A.registry.empty()) flock(lock, LOCK_SH), registryFlags(A.registry);
+  if (oldCommand(command)) return cmdOld(lock);
   if (auto r = storeCommand(command, A.pos, lock)) return *r;
   flock(lock, LOCK_SH);
   if (command == "registry") return registryCommand(A.pos, A.registryFile), 0;
-  static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"nix-shell", cmdNixShell}, {"eval", cmdEval}, {"repl", cmdRepl}, {"fmt", cmdFmt},
+  static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"bundle", cmdBundle}, {"edit", cmdEdit},
+                                             {"shell", cmdShell}, {"nix-shell", cmdNixShell}, {"eval", cmdEval}, {"repl", cmdRepl}, {"fmt", cmdFmt},
                                              {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation},
                                              {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
   auto it = cmds.find(command);
-  static const StrSet known{"upgrade-nix", "daemon", "bundle", "nar", "realisation", "edit", "config", "doctor", "channel"};
+  static const StrSet known{"upgrade-nix", "daemon", "nar", "realisation", "config", "doctor", "channel"};
   if (known.count(command)) throw Error("'nix " + command + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
   if (it == cmds.end()) throw Error("'" + command + "' is not a recognised command. See 'nfcxx nix --help'");
   return it->second();
@@ -1379,8 +1458,8 @@ int guarded(int (*f)()) {
 
 int main(int argc, char **argv) {
   Strs in(argv + 1, argv + argc);
-  if (Str(argv[0]).substr(Str(argv[0]).rfind('/') + 1) == "nix-shell") in.insert(in.begin(), "nix-shell");   // a link of that name
-  if (Str(argv[0]).substr(Str(argv[0]).rfind('/') + 1) == "nix-store") in.insert(in.begin(), "nix-store");
+  if (Str name = Str(argv[0]).substr(Str(argv[0]).rfind('/') + 1); name == "nix-shell" || oldCommand(name))
+    in.insert(in.begin(), name);   // a link of that name
   if (in.empty()) return fputs(usage, stderr), 1;
   serveArgs(in);   // "nix-store --serve"
   signal(SIGPIPE, SIG_IGN);
