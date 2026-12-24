@@ -2672,23 +2672,51 @@ bool is_load_or_move(int op) {
 }
 
 // Whether the value of the blockless iterator call at idx (each, each_with_index, each_entry, map) must be an Enumerator, not
-// the Array that stands for it: the next instruction that uses its register copies it to a local (`e = xs.each`) or is a
-// call of next, peek, rewind or with_object on it, or a with_index or each_with_index without a block (the fused
-// `map.with_index { }` is taken before). A chained block call (`xs.each_with_index.map { }`) keeps the Array.
+// the Array that stands for it: the next instruction that uses its register keeps it (a local, an instance or other
+// variable, an element of an Array or Hash literal), hands it on (a return, an argument) or asks what it is (kAsks), or is a
+// with_index or each_with_index (the fused `map.with_index { }` is taken before). A chained block call
+// (`xs.each_with_index.map { }`) keeps the Array. Either answer is a value the program can use: this is no soundness check.
 bool kept_enum_site(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
+  static const std::set<std::string> kAsks = {"next", "peek", "rewind", "with_object", "size", "class", "inspect", "to_s",
+                                              "is_a?", "kind_of?", "instance_of?"};
   const std::uint32_t r = insns[idx].args[0];
-  for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4; ++j) {
+  std::size_t j = idx + 1;
+  for (int steps = 0; j < insns.size() && steps < 32; ++steps) {
     const mrb::Insn &nx = insns[j];
+    if (nx.op == mrb::OP_JMP) {
+      // the end of a branch (`c ? xs.each : nil`): the use is after the join
+      const std::size_t to = jump_target(nx, s16(nx.args.at(0)));
+      while (j < insns.size() && insns[j].pc < to) ++j;
+      if (j >= insns.size() || insns[j].pc != to) return false;
+      continue;
+    }
+    ++j;
     if (nx.args.empty()) return false;
-    if (nx.op == mrb::OP_MOVE && nx.args[1] == r) return nx.args[0] < irep.nlocals;
-    if ((nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) && nx.args[0] != r) continue;
-    if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 && nx.args[0] == r) {
+    const std::uint32_t a = nx.args[0];
+    if (nx.op == mrb::OP_MOVE && nx.args[1] == r) return true;
+    if (is_send(nx.op)) {
+      const bool zero = nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SSEND0;
+      const std::uint32_t n = zero ? 0 : (nx.args[2] & 0x0f), k = zero ? 0 : (nx.args[2] >> 4);
+      if (a > r) continue;
+      if (a < r) return r < a + 1 + (n == 15 ? 1 : n) + (k == 15 ? 1 : 2 * k);
       const std::string nn = sym_at(irep, nx.args[1], nx.pc);
       if (sh.defined.count(nn) != 0) return false;
-      if (nn == "next" || nn == "peek" || nn == "rewind" || nn == "with_object") return true;
-      return (nn == "with_index" || nn == "each_with_index") && nx.op != mrb::OP_SENDB;
+      return kAsks.count(nn) != 0 || nn == "with_index" || nn == "each_with_index";
     }
-    return false;
+    switch (nx.op) {
+      case mrb::OP_RETURN: case mrb::OP_RETURN_BLK: case mrb::OP_BREAK: case mrb::OP_SETIV: case mrb::OP_SETGV:
+      case mrb::OP_SETCV: case mrb::OP_SETCONST: case mrb::OP_SETUPVAR:
+        return a == r;
+      case mrb::OP_ARRAY: case mrb::OP_HASH:
+        if (a > r) continue;
+        return r < a + (nx.op == mrb::OP_HASH ? 2 : 1) * nx.args[1];
+      case mrb::OP_ARYPUSH: case mrb::OP_HASHADD:
+        if (a > r) continue;
+        return r > a && r <= a + (nx.op == mrb::OP_HASHADD ? 2 : 1) * nx.args[1];
+      default:
+        if ((nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) && a != r) continue;
+        return false;
+    }
   }
   return false;
 }
@@ -3171,7 +3199,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
               for (unsigned arg = 1; arg <= n && all_syms; ++arg) {
                 const unsigned reg = base + arg;
                 bool found_sym = false;
-                for (std::size_t j = i; j-- > 0 && i - j <= 10;) {
+                for (std::size_t j = i; j-- > 0 && i - j <= n + 10;) {
                   const mrb::Insn &w = insns[j];
                   if (is_jump_op(w.op)) break;
                   if (w.args.empty() || w.args[0] != reg) continue;
@@ -4487,15 +4515,13 @@ bool case_eq_is_core(Shared &sh) {
   return ok;
 }
 
-// ARY_INCLUDE: `include?` of a literal Array is the core's Array#include?, so a literal array that is only asked that needs
-// not be made (ary_fuse's inc kind). A closed-world rule, as CASE_LIT's: every def of the name must be an instance
-// method of a class body (not of a module, a singleton or a block, whose receivers the lowering does not follow) other than
-// Array's or one of its ancestors', and nothing may give the name another way (an alias, a native, a gem's Ruby,
-// define_method, a name made at run time). Module mode turns it off: another module may define the method.
-bool ary_include_is_core(Shared &sh) {
-  if (sh.ary_include_core >= 0) return sh.ary_include_core != 0;
-  static const std::set<std::string> core = {"BasicObject", "Object", "Kernel", "Comparable", "Enumerable", "Array"};
-  const char *const name = "include?";
+// Whether the method `name` of the core classes `core` is the core's own. A closed-world rule, as CASE_LIT's: every def of the
+// name must be an instance method of a class body (not of a module, a singleton or a block, whose receivers the lowering does
+// not follow) other than those classes', and nothing may give the name another way (an alias, a native, a gem's Ruby,
+// define_method, a name made at run time). Module mode turns it off: another module may define the method. A name is always
+// asked with the same classes (the answer is kept by name).
+bool core_name(Shared &sh, const std::string &name, const std::set<std::string> &core) {
+  if (const auto it = sh.core_names.find(name); it != sh.core_names.end()) return it->second;
   bool ok = !g_module_mode && !sh.dm_dynamic && !sh.dyn_names && !sh.singleton_alias_dyn;
   ok = ok && sh.native_names.count(name) == 0 && sh.top.count(name) == 0 && (!sh.gems || sh.gems->tokens(name).empty());
   for (const auto &al : sh.aliases) ok = ok && al.first != name;
@@ -4516,9 +4542,19 @@ bool ary_include_is_core(Shared &sh) {
     ok = ok && !lx->second.empty() && core.count(cut == std::string::npos ? lx->second : lx->second.substr(cut + 2)) == 0;
   }
   if (!found && sh.defined.count(name) != 0) ok = false;  // (a name given some other way)
-  sh.ary_include_core = ok ? 1 : 0;
+  sh.core_names[name] = ok;
   return ok;
 }
+
+// ARY_INCLUDE and ARY_OPERAND: a call of `name` on an Array, a Hash or a Set (and, for == and !=, on a value of the other
+// core classes that no Array equals) is the core's, so a literal array it only reads needs not be made.
+bool ary_operand_core(Shared &sh, const std::string &name) {
+  static const std::set<std::string> core = {"BasicObject", "Object", "Kernel", "Comparable", "Enumerable", "Array", "Hash",
+                                             "Set", "String", "Symbol", "Numeric", "Integer", "NilClass", "TrueClass",
+                                             "FalseClass"};
+  return core_name(sh, name, core);
+}
+bool ary_include_is_core(Shared &sh) { return ary_operand_core(sh, "include?"); }
 
 // The literal of a `when` that CASE_LIT tests in place.
 enum CaseLit : int { kCaseNone = 0, kCaseSym, kCaseWord, kCaseInt, kCaseStr };

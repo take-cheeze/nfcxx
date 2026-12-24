@@ -1,0 +1,1 @@
+- mrbbc does not build a literal array that is only compared or looked up (`x == [a, 1]`, `x != %w[a b]`, `h[[a, b]]`, `h.key?([a, b])`, `set.include?([a, b])`): the items are compared or hashed where they are, and the array is made only for a receiver that needs it, such as a program's object or a Hash with a default (ARY_OPERAND, a closed-world rule; docs/notes/mrbbc-pathb.md).

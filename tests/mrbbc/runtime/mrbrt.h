@@ -656,7 +656,7 @@ void mrbbc_blk_param(MV *dst);
 /* recv.call(args) { ... } for a name the program does not define: the block value recv is yielded and handed blk (its &b). */
 void mrbbc_call_any_blk(MV *ret, const MV *recv, MV *argv, long argc, const MV *blk);
 /* A `->` lambda made as a block (it reads its creator's frame): the lambda's arity, as mrbbc_lambda's (max -1 for a rest). */
-void mrbbc_lambda_arity(const MV *blk, long min, long max);
+void mrbbc_lambda_arity(const MV *blk, long min, long max, long kd);
 void mrbbc_blk_args(MV *argv, const MV *blk);
 void mrbbc_blk_load(MV *dst, const MV *blk);
 void mrbbc_blk_given(MV *dst, const MV *blk);
@@ -1010,6 +1010,18 @@ void mrbbc_vals_include(MV *dst, const MV *src, long n, const MV *arg);
 /* the same for a literal array of n String literals, none of which is made: tab holds each one as its length (4 bytes, low
  * byte first) and its bytes, one after the other */
 void mrbbc_strs_include(MV *dst, const MV *arg, const char *tab, long n);
+/* A literal array that is only the right operand of an operator or the argument of a lookup, and is not made (the lowering's
+ * ARY_OPERAND): its n items are at src, or String literals in a packed table (tab, as mrbbc_strs_include's). Each answers for
+ * the receivers whose method is the core's: the answer goes to *a, the receiver's register, and 1 or 0 is returned (for ==
+ * and !=, the answer itself). -1: another receiver; nothing was done, and the caller makes the array and goes on as usual. */
+int mrbbc_vals_eq(MV *a, const MV *src, long n, int neg);
+int mrbbc_strs_eq(MV *a, const char *tab, long n, int neg);
+int mrbbc_vals_key_aref(MV *a, const MV *src, long n);
+int mrbbc_vals_add(MV *a, const MV *src, long n);
+int mrbbc_vals_concat(MV *a, const MV *src, long n);
+int mrbbc_vals_key_p(MV *a, const MV *src, long n, int include);
+/* dst = the array of the n String literals of a packed table, frozen Strings when frozen */
+void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen);
 void mrbbc_aref_spread(MV *r, long n);
 void mrbbc_vargs_ask(long pos, const MV *items, long n);
 long mrbbc_vargs_take(void);
@@ -1366,6 +1378,7 @@ void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
 void mrbbc_int_to_s_base(MV *dst, const MV *recv, const MV *base);
 /* Float#floor (no argument): the Integer at or below the receiver */
 void mrbbc_floor(MV *dst, const MV *recv);
+void mrbbc_floor_digits(MV *dst, const MV *recv, const MV *digits, int which);
 /* Integer#divmod(other): [floored quotient, floored remainder] */
 void mrbbc_divmod(MV *dst, const MV *recv, const MV *other);
 /* Array#sort_by with a block: the elements in the order of the block values */

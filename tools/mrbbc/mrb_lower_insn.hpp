@@ -118,6 +118,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &case_site = std::get<111>(plans);
   auto &ary_inc = std::get<112>(plans);
   auto &inc_strs = std::get<113>(plans);
+  auto &ary_operand = std::get<114>(plans);
+  auto &ary_opnds = std::get<115>(plans);
+  auto &opnd_done = std::get<116>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -217,6 +220,39 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       }
     }
     const std::vector<std::uint32_t> &x = in.args;
+    // ARY_OPERAND: the operand of this instruction is a literal array that its ARRAY did not make. The array, for the
+    // receivers the try did not answer for (opnd_make), after the try (opnd_try: its result, -1 for no answer).
+    AryOperand opnd;
+    if (const auto o = ary_opnds.find(in.pc); o != ary_opnds.end()) {
+      opnd = o->second;
+      ary_opnds.erase(o);
+    }
+    auto opnd_make = [&]() {
+      if (opnd.strs.empty()) return lower_array(c, x[0] + 1, x[0] + 1, opnd.n);
+      c.line("(eval (call void &\"mrbbc_strs_ary\" " + c.reg(x[0] + 1) + " @\"" + opnd.strs + "\" (const long " + num(opnd.n) +
+             ") (const int " + num(opnd.frozen ? 1 : 0) + ")))");
+    };
+    auto opnd_try = [&]() {
+      const bool eq = opnd.op == AryOperand::kEq || opnd.op == AryOperand::kNe;
+      const char *fn = !opnd.strs.empty() ? "mrbbc_strs_eq" : eq ? "mrbbc_vals_eq"
+                       : opnd.op == AryOperand::kAref ? "mrbbc_vals_key_aref" : opnd.op == AryOperand::kAdd ? "mrbbc_vals_add"
+                       : opnd.op == AryOperand::kConcat ? "mrbbc_vals_concat" : "mrbbc_vals_key_p";
+      const std::string r = c.fresh();
+      std::string call = "(let " + r + " int (call int &\"" + fn + "\" " + c.reg(x[0]) + " " +
+                         (opnd.strs.empty() ? c.reg(x[0] + 1) : "@\"" + opnd.strs + "\"") + " (const long " + num(opnd.n) + ")";
+      if (eq) call += " (const int " + num(opnd.op == AryOperand::kNe ? 1 : 0) + ")";
+      else if (opnd.op == AryOperand::kKeyP || opnd.op == AryOperand::kInclude) call += " (const int " + num(opnd.op == AryOperand::kInclude ? 1 : 0) + ")";
+      c.line(call + "))");
+      return r;
+    };
+    // (an EQ tries it below, with the jump it is fused with)
+    if (opnd.op != AryOperand::kNone && opnd.op != AryOperand::kEq) {
+      const std::string r = opnd_try(), some = c.fresh();
+      opnd_done = done_label(c);
+      c.line("(let " + some + " bool (ne int " + r + " (const int -1)))");
+      c.line("(if " + some + " (then (goto " + opnd_done + ")))");
+      opnd_make();
+    }
     // Unboxed Float locals (above): box what this instruction may read
     if (!flt_local.empty()) {
       const bool skipped = idx < def_run_end;
@@ -404,7 +440,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       while (j < insns.size() && (j == idx || (run_stops.count(insns[j].pc) == 0 && region_at(insns[j].pc) == here)) &&
              lit_plain(insns[j])) {
         const std::size_t before_len = code.size();
-        if (ary_fuse(j).kind != AryFuse::kNone || vsites.arrays.count(j) != 0 || vsites.calls.count(j) != 0 ||
+        if (ary_fuse(j).kind != AryFuse::kNone || ary_operand(j).op != AryOperand::kNone || vsites.arrays.count(j) != 0 || vsites.calls.count(j) != 0 ||
             !lit_code(insns[j], code)) {
           code.resize(before_len);
           break;
@@ -609,6 +645,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
               tab += lit;
             }
             ary_inc.strs_item = string_data(sh, tab);  // (one item for every list of the same words)
+            ary_inc.strs_frozen = in.op == mrb::OP_FSTRING;
             ary_inc.strs_arr = arr;
             ary_inc.skip_until = arr;
             break;
@@ -685,6 +722,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const int op = in.op == mrb::OP_ADD ? kOpAdd : in.op == mrb::OP_SUB ? kOpSub : in.op == mrb::OP_MUL ? kOpMul
                      : in.op == mrb::OP_DIV ? kOpDiv : in.op == mrb::OP_EQ ? kOpEq : in.op == mrb::OP_LT ? kOpLt
                      : in.op == mrb::OP_LE ? kOpLe : in.op == mrb::OP_GT ? kOpGt : kOpGe;
+        // ARY_OPERAND: x + [...] for an x that is not an Array: no operand is a number, so only the call
+        if (opnd.op == AryOperand::kAdd) {
+          opsend_begin(c, in);
+          call_binop(c, op, c.reg(x[0]), c.reg(x[0]), c.reg(x[0] + 1));
+          c.op_send = 0;
+          break;
+        }
         // KnownInts: the right operand's constant, when R[a+1] holds one here
         const auto k = known[idx].find(x[0] + 1);
         const long long *rhs_known = k != known[idx].end() ? &k->second : nullptr;
@@ -711,6 +755,20 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                  num(static_cast<long long>(strlit_len)) + ")))");
           set_cmp_from(c, cmp, c.reg(x[0]));
           break;
+        }
+        // ARY_OPERAND: x == [...] of a literal array that is not made
+        if (opnd.op == AryOperand::kEq) {
+          const std::string r = opnd_try(), some = c.fresh();
+          opnd_done = done_label(c);
+          c.line("(let " + some + " bool (ne int " + r + " (const int -1)))");
+          c.line("(if " + some + " (then");
+          if (!cmp.empty()) {
+            const std::string t = c.fresh();
+            c.line("(let " + t + " bool (eq int " + r + " (const int 1)))");
+            c.line("(set " + cmp + " " + t + ")");
+          }
+          c.line("(goto " + opnd_done + ")))");
+          opnd_make();
         }
         // SYM_EQ: x == :name with the Symbol loaded just before: the same word is equal, any other small integer or Symbol is
         // not; the rest (an object, whose == may be the program's) goes on below. Core's == only (case_eq_is_core).
@@ -862,7 +920,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // an argument of a self call that takes it as values (vargs_sites): the items to a slot, no array
         if (emit_vargs_array(c, vsites, idx, x[0], src)) break;
+        if (AryOperand o = ary_operand(idx); o.op != AryOperand::kNone) {
+          // ARY_OPERAND: nothing here; the operator right after reads the items in their registers, or the table
+          if (ary_inc.strs_arr == idx) {
+            o.strs = ary_inc.strs_item;
+            o.frozen = ary_inc.strs_frozen;
+            ary_inc.strs_arr = SIZE_MAX;
+          }
+          ary_opnds[insns[idx + 1].pc] = o;
+          break;
+        }
         const AryFuse fuse = ary_fuse(idx);
+        // (the STRINGs that were left out for this array were left out for a rule that now does not take it)
+        if (ary_inc.strs_arr == idx && fuse.kind != AryFuse::kInc) throw std::runtime_error("internal: a table of literals with no reader");
         if (fuse.kind == AryFuse::kInc) {
           // ARY_INCLUDE: `[...].include?(x)` makes no array. The SEND's mrbbc_vals_include reads the items: the one item
           // in place (nothing between writes R[a]), several from a slot of this function they are copied to here, as what
@@ -1187,7 +1257,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // its parameters bound as a method's (no splat of one Array argument: the prologue's strict bind). A return or a break
         // in its own body leaves the lambda (the RETURN_BLK and BREAK cases); a return in a block within it is refused.
         Params lam_params;
-        const bool lam_arity = in.op == mrb::OP_LAMBDA && body_params(body, lam_params) && lam_params.kd == 0 && !lam_params.kdict;
+        const bool lam_arity = in.op == mrb::OP_LAMBDA && body_params(body, lam_params);
         if (in.op == mrb::OP_LAMBDA) {
           for (const mrb::Insn &b : decode_lowered(body)) {
             // OP_RETURN with b == 0 is the body's final value (every body ends with one); any other return kind is explicit
@@ -1220,7 +1290,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (lam_arity) {
           const long min = lam_params.req + lam_params.post, max = lam_params.rest != 0 ? -1 : lam_params.len();
           c.line("(eval (call void &\"mrbbc_lambda_arity\" " + c.reg(x[0]) + " (const long " + num(min) + ") (const long " +
-                 num(max) + ")))");
+                 num(max) + ") (const long " + num(lam_params.kd) + ")))");
         }
         break;
       }
@@ -2196,10 +2266,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           const bool sd = self_dispatch_open(c.reg(breg), true);
           Params lit_params;
-          if (lam && body_params(*lam, lit_params) && lit_params.kd == 0 && !lit_params.kdict) {
+          if (lam && body_params(*lam, lit_params)) {
             const long min = lit_params.req + lit_params.post, max = lit_params.rest != 0 ? -1 : lit_params.len();
             c.line("(eval (call void &\"mrbbc_lambda_arity\" " + c.reg(breg) + " (const long " + num(min) + ") (const long " +
-                   num(max) + ")))");
+                   num(max) + ") (const long " + num(lit_params.kd) + ")))");
           }
           if (symbol) {
             c.line("(eval (call void &\"mrbbc_sym_lambda\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
@@ -3808,6 +3878,10 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           fused_ctx = &c;
         }
       }
+    }
+    if (!opnd_done.empty()) {  // (ARY_OPERAND: past the code of the call whose operand answered)
+      c.line("(label " + opnd_done + ")");
+      opnd_done.clear();
     }
     if (oc.esc != nullptr && esc.post.count(idx) != 0) c.body << esc.post.at(idx);
     if (fret_here) {
@@ -5420,8 +5494,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   auto farg_at = [&](std::size_t j, unsigned R) {
     return insns[j].pc != pend_leave && vsites.calls.count(j) == 0 && spec_farg_site(oc, insns[j], tyf[j], R);
   };
+  // `x + [...]`: an ADD of the literal array right before it. Its result is never a Float, and neither is an x it takes, so
+  // neither is kept unboxed for it.
+  auto ary_rhs = [&](std::size_t j) {
+    return j > 0 && insns[j].op == mrb::OP_ADD && insns[j - 1].op == mrb::OP_ARRAY &&
+           insns[j - 1].args.at(0) == insns[j].args.at(0) + 1 && plain_pc(insns[j - 1].pc, insns[j].pc);
+  };
   auto unboxed_reader = [&](std::size_t idx, unsigned R, bool to_local, bool ops_only = false) -> std::size_t {
     const mrb::Insn &p = insns[idx];
+    if (ary_rhs(idx)) return SIZE_MAX;
     const bool fset_prod = !ops_only && (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL ||
                                          p.op == mrb::OP_DIV);  // (Float items of Arrays: fset_at)
     for (std::size_t j = idx + 1; j < insns.size(); ++j) {
@@ -5431,6 +5512,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return SIZE_MAX;
       const unsigned a = in.args.empty() ? 0 : in.args[0];
       if (float_operator(in.op)) {
+        if (ary_rhs(j) && (a == R || a + 1 == R)) return SIZE_MAX;
         if (a == R) return j;                       // the reader writes R too
         if (a + 1 == R) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
       } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
@@ -5766,6 +5848,47 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // the ARRAY's index, or SIZE_MAX. Not in the main program or a class body (whose literal runs take the loads), and not
   // with unboxed Floats about (as a STRING left to its EQ).
   AryIncState ary_inc;
+  // ARY_OPERAND: what the instruction right after the ARRAY at idx does with its array, when that is all that is done with it:
+  // the array is the operand R[a+1] of an EQ, an ADD or a GETIDX of R[a], or the one argument of a blockless !=, key?,
+  // has_key?, include?, member? or concat of R[a], whose method is the core's for the receivers the runtime answers for (ary_operand_core, a
+  // closed-world rule; the others get the array). R[a+1] is a temporary, which dies there, and so do the items' registers.
+  std::map<std::size_t, AryOperand> ary_opnds;  // by the operator's pc
+  std::string opnd_done;                        // the label past the operator being lowered, when its operand may answer
+  auto ary_operand = [&](std::size_t idx) {
+    AryOperand o;
+    const mrb::Insn &in = insns[idx];
+    if (in.op != mrb::OP_ARRAY || idx + 1 >= insns.size()) return o;
+    const unsigned b = in.args.at(0);
+    const mrb::Insn &m = insns[idx + 1];
+    if (b == 0 || b - 1 < irep.nlocals || ext_prefix(m) || m.args.empty() || m.args[0] + 1 != b) return o;
+    if (!plain_pc(in.pc, m.pc) || m.pc == pend_leave || unboxed.count(b - 1) != 0) return o;
+    // not where another rule reads the operand (an outer literal array's include? or index, values passed to a method), and
+    // not where the registers of the items are cleared in between (live_clears)
+    if (vsites.arrays.count(idx) != 0 || vsites.calls.count(idx + 1) != 0 || ary_inc.far.count(m.pc) != 0 ||
+        far_getidx.count(m.pc) != 0 || live_nil.fall.count(m.pc) != 0) return o;
+    AryOperand::Op op = AryOperand::kNone;
+    if (m.op == mrb::OP_EQ) {
+      if (ary_operand_core(sh, "==")) op = AryOperand::kEq;
+    } else if (m.op == mrb::OP_ADD) {
+      if (ary_operand_core(sh, "+")) op = AryOperand::kAdd;
+    } else if (m.op == mrb::OP_GETIDX) {
+      if (!fidx_site(idx + 1) && ary_operand_core(sh, "[]")) op = AryOperand::kAref;
+    } else if (m.op == mrb::OP_SEND && m.args.at(2) == 1 && fret_site(idx + 1) == 0) {
+      const std::string name = sym_at(irep, m.args.at(1), m.pc);
+      if (name == "!=") {
+        if (ary_operand_core(sh, name) && ary_operand_core(sh, "==")) op = AryOperand::kNe;
+      } else if (name == "key?" || name == "has_key?") {
+        if (ary_operand_core(sh, name)) op = AryOperand::kKeyP;
+      } else if (name == "include?" || name == "member?") {
+        if (ary_operand_core(sh, name)) op = AryOperand::kInclude;
+      } else if (name == "concat") {
+        if (ary_operand_core(sh, name)) op = AryOperand::kConcat;
+      }
+    }
+    o.op = op;
+    o.n = in.args.at(1);
+    return o;
+  };
   auto inc_strs = [&](std::size_t idx) -> std::size_t {
     if (kind == Kind::Main || kind == Kind::Class || !unboxed.empty() || !flt_local.empty()) return SIZE_MAX;
     const unsigned r0 = insns[idx].args.at(0);
@@ -5782,6 +5905,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       return SIZE_MAX;
     }
     if (vsites.arrays.count(j) != 0 || vsites.calls.count(j) != 0) return SIZE_MAX;
+    // (ARY_OPERAND: the literals of `x == ["a", "b"]`, all frozen or none)
+    if (const auto o = ary_operand(j).op; o != AryOperand::kNone) {
+      for (std::size_t k = idx; k < j; ++k) {
+        if (insns[k].op != insns[idx].op) return SIZE_MAX;
+      }
+      return o == AryOperand::kEq || o == AryOperand::kNe ? j : SIZE_MAX;
+    }
     const AryFuse f = ary_fuse(j);
     return f.kind == AryFuse::kInc ? j : SIZE_MAX;
   };
@@ -5866,7 +5996,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return idx;
   };
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

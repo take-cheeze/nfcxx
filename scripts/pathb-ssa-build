@@ -477,7 +477,7 @@ def hidden_result_asm(il, target)
 end
 
 # Windows x64 (amd64_win): a weak definition (an inline function, a template instance, their local statics) is a COMDAT
-# section of its own, .text$SYM (.data$SYM, .bss$SYM) with `.linkonce discard`, as MinGW gcc emits it: the linker keeps one
+# section of its own, .text$SYM (.data$SYM, .rdata$SYM) with `.linkonce discard`, as MinGW gcc emits it: the linker keeps one
 # copy. A PE .weak definition is a weak external with a default (.weak.SYM.ANCHOR), which GNU ld resolves wrongly against
 # libstdc++'s COMDAT copies of the same functions (calls of std::string's inline members went astray). The section line
 # of each such symbol (the .text/.data/.bss QBE writes before its .balign/.globl/label) becomes the COMDAT one, and the
@@ -520,7 +520,8 @@ def win_comdat!(asm, il)
 
     kind = lines[j].strip.delete_prefix(".")
     kind = "rdata" if kind == "data" && rodata.key?(sym)
-    flags = { "text" => "xr", "data" => "dw", "bss" => "bw", "rdata" => "dr" }.fetch(kind)
+    kind = "data" if kind == "bss"   # as gcc: the linker keeps one copy of the section's name, and .bss$SYM is another name
+    flags = { "text" => "xr", "data" => "dw", "rdata" => "dr" }.fetch(kind)
     sect = ".section .#{kind}$#{sym},\"#{flags}\""
     cur = sect if kind == "text"
     if attr.key?(sym)
