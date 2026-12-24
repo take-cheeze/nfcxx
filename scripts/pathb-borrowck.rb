@@ -155,11 +155,12 @@ def bh(x)
   x.is_a?(Array) ? x[0] : nil
 end
 
+BORROW_SCALARS = %w[bool char signed_char unsigned_char short unsigned_short int unsigned_int long unsigned_long long_long unsigned_long_long float double std::float16_t std::float32_t std::float64_t std::float128_t std::bfloat16_t _Float16 _Float32 _Float64 _Float128 _Float32x _Float64x _Float128x].to_h { |t| [t, true] }.freeze
+
 def borrow_scalar_type!(ty)
   ty = unconst(ty)
   return if bh(ty) == 'ptr'
-  scalars = %w[bool char signed_char unsigned_char short unsigned_short int unsigned_int long unsigned_long long_long unsigned_long_long float double std::float16_t std::float32_t std::float64_t std::float128_t std::bfloat16_t _Float16 _Float32 _Float64 _Float128 _Float32x _Float64x _Float128x]
-  raise BorrowRefused, 'aggregate/unsupported values need field-sensitive provenance' unless scalars.include?(ty)
+  raise BorrowRefused, 'aggregate/unsupported values need field-sensitive provenance' unless BORROW_SCALARS[ty]
 end
 
 def bname(x)
@@ -2007,6 +2008,285 @@ module MayFree
   end
 end
 
+# The keys of a function's states, each with the bucket that holds it (BorrowState). The entries of a slot of one kind (byte:SLOT:,
+# pointer:SLOT:, strz:SLOT:, sval:SLOT:) are a bucket, as are the guard entries of a flag and all linger: entries (whose order is the
+# order of the diagnostics about them). A flag: or drop: entry is a bucket too, as a join looks at the guard flags that
+# differ. The rest (value:, loan:, ...) fill buckets of 16 as they are first named, so those that a stretch of code uses are
+# together.
+class BorrowKeys
+  attr_reader :ids, :seen, :fresh
+
+  SLOT_KINDS = %w[byte pointer strz sval].freeze
+  POINTER_KINDS = %w[value pointer guard linger].freeze
+  SINGLE_KINDS = %w[flag drop].freeze
+  CHUNK = 16
+
+  def initialize
+    @ids = {}     # key => bucket
+    @names = {}   # bucket name => bucket
+    @kinds = {}   # kind => [bucket ...]
+    @chunks = {}  # kind => the keys counted so far
+    @count = 0
+    @seen = []    # bucket of pointer values => { value a state has held in it => true }; false for one of loan: entries
+    @guards = {}  # the buckets of guard entries
+    @fresh = []   # [bucket, value] of those not yet asked for (LocalLifetime#buckets_holding)
+  end
+
+  def add(key)
+    c1 = key.index(':')
+    raise "state key #{key}" unless c1
+    kind = key[0...c1]
+    if SLOT_KINDS.include?(kind)
+      name = key[0..key.index(':', c1 + 1)]
+    elsif kind == 'guard0' || kind == 'guard1'
+      # "guardV:FLAG" or "guardV:FLAG:OBJ"; FLAG may start with "succ:" (contains a colon).
+      start = key[7, 5] == 'succ:' ? 12 : 7
+      c2 = key.index(':', start)
+      kind = 'guard'
+      name = 'guard:' + (c2 ? key[7...c2] : key[7..-1])
+    elsif kind == 'linger'
+      name = 'linger:'
+    else
+      n = @chunks[kind] || 0
+      @chunks[kind] = n + (SINGLE_KINDS.include?(kind) ? CHUNK : 1)
+      name = kind + '/' + (n / CHUNK).to_s
+    end
+    @ids[key] = bucket(name, kind)
+  end
+
+  # The bucket named NAME: "pointer:SLOT:" holds the keys with that prefix, "guard:FLAG" those of a flag.
+  def bucket(name, kind = nil)
+    id = @names[name]
+    return id if id
+    id = @count
+    @count += 1
+    @names[name] = id
+    kind ||= name[0...name.index(':')]
+    (@kinds[kind] ||= []) << id
+    @guards[id] = true if kind == 'guard'
+    @seen[id] = kind == 'loan' ? false : POINTER_KINDS.include?(kind) ? {} : nil
+    id
+  end
+
+  # Records that a state holds VALUES in the bucket ID.
+  def note(id, values)
+    seen = @seen[id]
+    return unless seen
+    values.each do |v|
+      next if seen[v]
+      seen[v] = true
+      @fresh << [id, v]
+    end
+  end
+
+  def guard?(id)
+    @guards[id]
+  end
+
+  def of_kind(kind)
+    @kinds[kind] || []
+  end
+end
+
+# A state of the analysis: a map from keys ("byte:3:0", "loan:l1") to lists of values, kept in buckets (BorrowKeys) that copies
+# share until one of them writes to one. The buckets are in pages of 64, shared the same way. What two states have in common is
+# found by comparing pages and buckets for identity, so neither a statement nor a join costs the size of the whole state.
+class BorrowState
+  attr_reader :pages, :touched
+
+  def initialize(keys, pages = [], loans_set = [])
+    @keys = keys
+    @ids = keys.ids
+    @seen = keys.seen
+    @pages = pages
+    @own = {}      # bucket => its hash, for those no other state shares
+    @own_pages = {}
+    @touched = nil # the buckets written since mark
+    @loans_set = loans_set # the loan: entries changed since the last expire_dead_loans
+  end
+
+  def dup
+    share
+    BorrowState.new(@keys, @pages.dup, @loans_set.empty? ? [] : @loans_set.dup)
+  end
+
+  # From here on a write makes a copy of a bucket: others may hold those of now.
+  def share
+    return if @own.empty?
+    @own = {}
+    @own_pages = {}
+  end
+
+  def take_loans_set
+    set = @loans_set
+    @loans_set = [] unless set.empty?
+    set
+  end
+
+  # Starts a record of the buckets written, as TOUCHED. Called just after a dup, which leaves no bucket its own.
+  def mark
+    @touched = {}
+  end
+
+  # The entries of the bucket ID, or nil.
+  def bucket(id)
+    page = @pages[id >> 6]
+    page ? page[id & 63] : nil
+  end
+
+  def [](key)
+    id = @ids[key] || @keys.add(key)
+    page = @pages[id >> 6]
+    b = page ? page[id & 63] : nil
+    b ? b[key] : nil
+  end
+
+  def []=(key, values)
+    id = @ids[key] || @keys.add(key)
+    b = @own[id]
+    unless b
+      b = bucket(id)
+      return values if b && b[key] == values # still the shared bucket
+      b = own(id)
+    end
+    seen = @seen[id]
+    if seen
+      @keys.note(id, values)
+    elsif seen == false
+      @loans_set << key
+    end
+    b[key] = values
+  end
+
+  # The bucket ID, not shared from here on.
+  def own(id)
+    b = @own[id]
+    return b if b
+    pg = id >> 6
+    page = @pages[pg]
+    unless @own_pages[pg]
+      page = page ? page.dup : []
+      @pages[pg] = page
+      @own_pages[pg] = true
+    end
+    b = page[id & 63]
+    b = b ? b.dup : {}
+    page[id & 63] = b
+    @own[id] = b
+    @touched[id] = true if @touched
+    b
+  end
+
+  def key?(key)
+    b = bucket(@ids[key] || @keys.add(key))
+    b ? b.key?(key) : false
+  end
+
+  def delete(key)
+    id = @ids[key] || @keys.add(key)
+    b = bucket(id)
+    return nil unless b && b.key?(key)
+    own(id).delete(key)
+  end
+
+  # The entries whose keys start with PREFIX, "KIND:SLOT:".
+  def each_in(prefix, &block)
+    b = bucket(@keys.bucket(prefix))
+    b.each(&block) if b
+  end
+
+  def keys_in(prefix)
+    b = bucket(@keys.bucket(prefix))
+    b ? b.keys : []
+  end
+
+  # Those of a kind: "pointer", "value".
+  def each_of(kind, &block)
+    @keys.of_kind(kind).each do |id|
+      b = bucket(id)
+      b.each(&block) if b
+    end
+  end
+
+  def keys_of(kind)
+    out = []
+    @keys.of_kind(kind).each do |id|
+      b = bucket(id)
+      out.concat(b.keys) if b
+    end
+    out
+  end
+
+  def drop_bucket(name)
+    id = @keys.bucket(name)
+    b = bucket(id)
+    own(id).clear if b && !b.empty?
+  end
+
+  # Gives the state the bucket ENTRIES as its ID, shared.
+  def put_bucket(id, entries)
+    own(id)
+    @pages[id >> 6][id & 63] = entries
+    @own.delete(id)
+    entries.each_key { |k| @loans_set << k } if @seen[id] == false
+  end
+
+  # Gives the bucket NAME the ENTRIES. If those are what the state OTHER holds there, it shares OTHER's bucket.
+  def replace_bucket(name, entries, other)
+    id = @keys.bucket(name)
+    theirs = other.bucket(id)
+    theirs = nil if theirs && theirs.empty?
+    mine = bucket(id)
+    if theirs && entries == theirs
+      return if mine.equal?(theirs)
+      put_bucket(id, theirs)
+    elsif (mine || LocalLifetime::NOTHING_AT) != entries
+      own(id).clear
+      entries.each { |k, v| self[k] = v }
+    end
+  end
+
+  # The buckets that this state and OTHER may hold different entries in.
+  def differing(other)
+    out = []
+    mine = @pages
+    theirs = other.pages
+    n = mine.length > theirs.length ? mine.length : theirs.length
+    pg = 0
+    while pg < n
+      a = mine[pg]
+      b = theirs[pg]
+      unless a.equal?(b)
+        a ||= NO_BUCKETS
+        b ||= NO_BUCKETS
+        m = a.length > b.length ? a.length : b.length
+        i = 0
+        while i < m
+          out << (pg << 6) + i unless a[i].equal?(b[i])
+          i += 1
+        end
+      end
+      pg += 1
+    end
+    out
+  end
+
+  NO_BUCKETS = [].freeze
+
+  def same?(other)
+    return true if equal?(other)
+    differing(other).all? do |id|
+      a = bucket(id)
+      b = other.bucket(id)
+      if a.nil? || a.empty?
+        b.nil? || b.empty?
+      else
+        !b.nil? && a == b
+      end
+    end
+  end
+end
+
 class LocalLifetime
   attr_reader :errors, :vague
   # Set on the check of a function the gate reports (not a candidate summary's verification: a refusal there would end the search).
@@ -2859,6 +3139,7 @@ class LocalLifetime
   REBORROW_PARENTS = 16
 
   def make_reborrow_children
+    @loans_at = @descendants = nil
     (@reborrow_children || {}).each_value do |made|
       made.each_value do |child|
         @loans.delete(child)
@@ -2966,6 +3247,35 @@ class LocalLifetime
       @alternatives = old
     end
   end
+
+  # The loans of a place of the slot NAME, id => loan, and the drop obligations in it, in their order.
+  def loans_at(name)
+    unless @loans_at
+      @loans_at = {}
+      @loans.each { |id, loan| (@loans_at[loan[0]] ||= {})[id] = loan }
+    end
+    @loans_at[name] || NOTHING_AT
+  end
+
+  # The loans that LOAN is an ancestor of, in their order.
+  def descendants(loan)
+    unless @descendants
+      @descendants = {}
+      @loans.each_key { |id| @ancestors[id].uniq.each { |a| (@descendants[a] ||= []) << id } }
+    end
+    @descendants[loan] || NO_LOANS
+  end
+
+  def drops_at(name)
+    if @drops_at_length != @drops.length
+      @drops_at_length = @drops.length
+      @drops_at = {}
+      @drops.each { |id, d| (@drops_at[d[:root]] ||= {})[id] = d }
+    end
+    @drops_at[name] || NOTHING_AT
+  end
+
+  NOTHING_AT = {}.freeze
 
   # Whether ID is a reborrow's loan: a child of another loan.
   def reborrow?(id)
@@ -3385,7 +3695,7 @@ class LocalLifetime
   def slot_pointer_values(root, state)
     prefix = ((@ptr_prefixes ||= {})[root] ||= "pointer:#{@slot_info[root][0]}:".freeze)
     out = []
-    state.each { |key, values| out.concat(values) if key.start_with?(prefix) }
+    state.each_in(prefix) { |_key, values| out.concat(values) }
     out.uniq
   end
 
@@ -3402,8 +3712,8 @@ class LocalLifetime
   # an error for the caller's memory, and for a local's where that is used again (use_slot).
   def end_lingering(state, origins, ended)
     origins += origins.filter_map { |o| 'expired:' + o.split(':', 2)[1] if o.start_with?('loan:') }
-    state.keys.each do |key|
-      next unless key.start_with?('linger:') && state[key].any? { |p| origins.include?(base_origin(p)) }
+    state.keys_of('linger').each do |key|
+      next unless state[key].any? { |p| origins.include?(base_origin(p)) }
       gone = state[key].select { |p| origins.include?(base_origin(p)) }
       region = @regions.values.find { |r| linger_key(r[:name]) == key }
       gone.each { |p| diagnostic('loan-conflict', ended.split(':', 2)[1] + ' (' + base_origin(p).split(':', 2)[1] + ')') } if region
@@ -3433,8 +3743,7 @@ class LocalLifetime
       else
         prefix = ((@ptr_prefixes ||= {})[root] ||= "pointer:#{@slot_info[root][0]}:".freeze)
         old = []
-        state.each do |key, values|
-          next unless key.start_with?(prefix)
+        state.each_in(prefix) do |key, values|
           parts = key.split(':')
           old.concat(values) if overlaps(off, width, parts[2].to_i, parts[3].to_i)
         end
@@ -3444,8 +3753,7 @@ class LocalLifetime
     # Every caller is a write that may reach these bytes, which may end a string in them (see strz_key).
     drop_str_windows(root, off, width, state)
     prefix = ((@ptr_prefixes ||= {})[root] ||= "pointer:#{@slot_info[root][0]}:".freeze)
-    state.each_key do |key|
-      next unless key.start_with?(prefix)
+    state.keys_in(prefix).each do |key|
       parts = key.split(':')
       state[key] = UNKNOWN_VAL if overlaps(off, width, parts[2].to_i, parts[3].to_i)
     end
@@ -3470,8 +3778,9 @@ class LocalLifetime
   def drop_str_windows(root, off, width, state)
     return unless @has_strz
     prefix = ((@strz_prefixes ||= {})[root] ||= "strz:#{@slot_info[root][0]}:".freeze)
-    state.delete_if do |k, v|
-      k.start_with?(prefix) && (v.length != 1 || overlaps(off, width, k.split(':')[2].to_i, v[0].to_i))
+    state.keys_in(prefix).each do |k|
+      v = state[k]
+      state.delete(k) if v.length != 1 || overlaps(off, width, k.split(':')[2].to_i, v[0].to_i)
     end
   end
 
@@ -3497,8 +3806,7 @@ class LocalLifetime
   def str_window_cover?(root, off, width, state)
     windows = []
     prefix = 'strz:' + @slot_info[root][0].to_s + ':'
-    state.keys.each do |k|
-      next unless k.start_with?(prefix)
+    state.keys_in(prefix).each do |k|
       woff = k.split(':')[2].to_i
       n = string_window(root, woff, state)
       windows << [woff, n] if n
@@ -3532,7 +3840,7 @@ class LocalLifetime
       root, off = a
       check_marked_store(root, off, width, provenance)
       # (In Rust a value that owes a drop is not replaced through a pointer without it: a store through a `&mut` is to a part.)
-      raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if !(@deep_borrows && base_origin(p).start_with?('loan:')) && @drops.values.any? { |d| !d[:object] && d[:root] == root }
+      raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if !(@deep_borrows && base_origin(p).start_with?('loan:')) && drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
       if provenance && @regions.values.any? { |r| r[:name] == root }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if provenance.include?('unknown')
         diagnostic('contract-escape', root) if provenance.any? { |q| !escape_ok?(root, off, q) }
@@ -3545,8 +3853,8 @@ class LocalLifetime
         old = set ? ['unknown'] : []
       end
       prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-      state.keys.each do |k|
-        next unless k.start_with?(prefix) && k != key
+      state.keys_in(prefix).each do |k|
+        next if k == key
         parts = k.split(':')
         state[k] = ['unknown'] if overlaps(off, width, parts[2].to_i, parts[3].to_i)
       end
@@ -3589,7 +3897,7 @@ class LocalLifetime
     forget_sym(root, 0, @slot_info[root][1], state) if @track_syms
     @slot_info[root][1].times { |i| state[byte_key(root, i)] = [status] }
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-    state.keys.each { |key| state[key] = ['unknown'] if key.start_with?(prefix) } if clear_pointers
+    state.keys_in(prefix).each { |key| state[key] = ['unknown'] } if clear_pointers
   end
 
   def same_type?(a, b)
@@ -3632,18 +3940,19 @@ class LocalLifetime
     raise BadIR, 'variant-is form' unless x.length == 3 && x[1].is_a?(IRStr) && x[2].is_a?(String) && x[2] =~ /\A[0-9]+\z/
     group = x[1].to_s
     k = x[2].to_i
-    @drops.each do |id, d|
-      next unless d[:variants] && d[:variants].any? { |g, _| g == group }
+    @variant_drops ||= @drops.each_with_object({}) { |(id, d), of| (d[:variants] || []).each { |g, _| (of[g] ||= {})[id] = d } }
+    (@variant_drops[group] || NOTHING_AT).each do |id, d|
       key = drop_key(id)
       state[key] = variant_flags(d, state[key], group, k)
-      @guard_flags.each_key do |flag|
+      next if @guard_flags.empty?
+      guard_flags_of([@state_keys.ids[key]]).each do |flag|
         %w[0 1].each do |v|
           kept = state["guard#{v}:#{flag}:#{key}"]
           state["guard#{v}:#{flag}:#{key}"] = variant_flags(d, kept, group, k) if kept
         end
       end
     end
-    @shadow_fresh = (@shadow_fresh || []) + @guard_flags.keys
+    @shadow_fresh = true # all of them
     state
   end
 
@@ -3652,12 +3961,11 @@ class LocalLifetime
   end
 
   def reset_drop_flags(root, state, status)
-    @drops.each { |id, d| state[drop_key(id)] = [status] if d[:root] == root }
+    drops_at(root).each_key { |id| state[drop_key(id)] = [status] }
   end
 
   def check_pending_drops(state, root = nil)
-    @drops.each do |id, d|
-      next if root && d[:root] != root
+    (root ? drops_at(root) : @drops).each_key do |id|
       flags = state[drop_key(id)]
       diagnostic('missing-drop', id) if flags.include?('live')
       diagnostic('unarmed-drop-value', id) if flags.include?('building')
@@ -3667,7 +3975,7 @@ class LocalLifetime
   # A C++ object (an object obligation) keeps its registration through writes: its constructor and its members'
   # assignments write it. A write to it once its destructor has run is refused (see access).
   def object_slot?(root)
-    @drops.values.any? { |d| d[:object] && d[:root] == root }
+    drops_at(root).values.any? { |d| d[:object] && d[:root] == root }
   end
 
   # TY, when given, is the type of a typed store: one that covers the whole obligation but is not of its
@@ -3675,9 +3983,9 @@ class LocalLifetime
   # `*r = v` drops the old value by a call of its drop glue on r, so the variable goes on owing one value.
   def track_drop_write(root, off, width, state, ty = nil, at = nil)
     return if @deep_borrows && at && base_origin(at).start_with?('loan:')
-    @drops.each do |id, d|
+    drops_at(root).each do |id, d|
       next if d[:object]
-      next unless d[:root] == root && overlaps(off, width, d[:off], d[:width])
+      next unless overlaps(off, width, d[:off], d[:width])
       flags = state[drop_key(id)]
       full = off <= d[:off] && off + width >= d[:off] + d[:width] && (ty.nil? || same_type?(ty, d[:type]))
       if d[:variants]
@@ -3691,8 +3999,8 @@ class LocalLifetime
   end
 
   def track_drop_transfer(root, off, width, ty, moving, state)
-    @drops.each do |id, d|
-      next unless d[:root] == root && overlaps(off, width, d[:off], d[:width])
+    drops_at(root).each do |id, d|
+      next unless overlaps(off, width, d[:off], d[:width])
       # A C++ move leaves the source a live object, which is still destroyed: never vacant.
       raise BorrowRefused, 'value transfers of C++ objects are not ownership moves' if d[:object] && moving
       next if d[:object]
@@ -3717,8 +4025,8 @@ class LocalLifetime
 
   # (move N ...) of ROOT[OFF, OFF + WIDTH): the value moves with every obligation inside it.
   def move_drop_obligations(root, off, width, state)
-    @drops.each do |id, d|
-      next unless d[:root] == root && overlaps(off, width, d[:off], d[:width])
+    drops_at(root).each do |id, d|
+      next unless overlaps(off, width, d[:off], d[:width])
       flags = state[drop_key(id)]
       unless (off <= d[:off] && d[:off] + d[:width] <= off + width) || (d[:variants] && flags != ['live'])
         raise BorrowRefused, 'partial or reinterpreted moves of drop-obligated values require cleanup contracts'
@@ -3820,7 +4128,7 @@ class LocalLifetime
       if flags.include?('dropped')
         keys.each { |k| state[k] = state[k].map { |s| s == 'dropped' ? 'uninitialized' : s }.uniq.sort }
         origins = ['local:' + root]
-        @loans.each do |lid, loan|
+        loans_at(root).each do |lid, loan|
           next unless loan[0] == root
           record_loan_definition(lid)
           diagnostic('loan-conflict', root + ' (' + lid + ')') if state['loan:' + lid].include?('active')
@@ -3960,99 +4268,53 @@ class LocalLifetime
     end
   end
 
-  # What guard_object_keys and guard_snapshot read of a state, found in one pass: the byte:, pointer: and strz: entries of the
-  # slots that guard flags name, and the guard entries. A join or a guard_shadow_keep asks for every flag of the function, and
-  # each scan of the whole state for each flag made large functions quadratic. The guard shadows change only guard entries,
-  # so the first list stays right while they are updated. It is made when a flag first needs it: most states have no
-  # shadows to read.
-  def guard_index(state)
-    { state: state, objs: nil, guards: nil }
-  end
-
-  def guard_slot_set
-    if @guard_slot_set_len != @guard_flags.length
-      set = {}
-      @guard_flags.each_value { |roots| roots.each { |root| set[@slot_info[root][0].to_s] = true } }
-      @guard_slot_set = set
-      @guard_slot_set_len = @guard_flags.length
-      @guard_flag_drops = {}
-    end
-    @guard_slot_set
-  end
-
-  def guard_built(gi)
-    return gi if gi[:objs]
-    slot_set = guard_slot_set
-    has_slots = !slot_set.empty?
-    guards = []
-    by_flag = {}
-    objs = []
-    by_slot = {}
-    gi[:state].each_key do |k|
-      if k.start_with?('guard')
-        guards << k
-        # Keys are "guardV:FLAG" or "guardV:FLAG:OBJ"; FLAG may start with "succ:" (contains a colon).
-        start = k[7, 5] == 'succ:' ? 12 : 7
-        c2 = k.index(':', start)
-        fl = c2 ? k[7...c2] : k[7..-1]
-        (by_flag[fl] ||= []) << k
-      elsif has_slots && k.start_with?('byte:', 'pointer:', 'strz:')
-        c1 = k.index(':')
-        c2 = c1 ? k.index(':', c1 + 1) : nil
-        if c2
-          sl = k[(c1 + 1)...c2]
-          if slot_set[sl]
-            objs << k
-            (by_slot[sl] ||= []) << k
-          end
-        end
+  # The guard flags whose shadows an entry of a bucket is about: the bucket's own flag, or those that keep its slot's or
+  # its obligation's entries. A success flag's entries are found as calls record them, so those are always listed.
+  def guard_flags_of(buckets)
+    if @guard_deps_drops != @drops.length
+      @guard_deps_drops = @drops.length
+      @guard_deps = {}
+      @guard_succ = @guard_flags.keys.select { |flag| flag.start_with?('succ:') }
+      (@guard_flags.keys - @guard_succ).each do |flag|
+        names = @guard_flags[flag].flat_map { |root| ['byte:', 'pointer:', 'strz:'].map { |k| k + @slot_info[root][0].to_s + ':' } }
+        ids = names.map { |name| @state_keys.bucket(name) } << @state_keys.bucket('guard:' + flag)
+        drops = @guard_units[flag] || @drops.select { |_, d| @guard_flags[flag].include?(d[:root]) }.keys
+        (drops.map { |id| drop_key(id) } << ('flag:' + flag)).each { |k| ids << (@state_keys.ids[k] || @state_keys.add(k)) }
+        ids.uniq.each { |id| (@guard_deps[id] ||= []) << flag }
       end
     end
-    gi[:guards] = guards
-    gi[:by_flag] = by_flag
-    gi[:objs] = objs
-    gi[:by_slot] = by_slot
-    gi
+    found = {}
+    buckets.each { |id| (@guard_deps[id] || []).each { |flag| found[flag] = true } }
+    found.keys + @guard_succ
   end
 
   # The entries of a guard flag's objects: their storage's bytes and pointers, and the drop flags of their slots.
-  # gi is guard_index(state), when the caller has it.
-  def guard_object_keys(flag, state, gi = nil)
+  def guard_object_keys(flag, state)
     return @success_keys[flag] || [] if flag.start_with?('succ:')
-    return guard_unit_keys(flag, state, gi) if @guard_units[flag]
+    return guard_unit_keys(flag, state) if @guard_units[flag]
     roots = @guard_flags[flag]
-    slot_ids = roots.map { |root| @slot_info[root][0].to_s }
-    drops_cache = (@guard_flag_drops ||= {})
-    drops_entry = drops_cache[flag]
+    drops_entry = (@guard_flag_drops ||= {})[flag]
     if drops_entry.nil? || drops_entry[0] != @drops.length
       drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
       drops_entry = [@drops.length, drops]
-      drops_cache[flag] = drops_entry
+      @guard_flag_drops[flag] = drops_entry
     end
-    drops = drops_entry[1]
-    if gi
-      by_slot = guard_built(gi)[:by_slot]
-      out = []
-      slot_ids.each do |sl|
-        list = by_slot[sl]
-        out.concat(list) if list
-      end
-      return drops.empty? ? out : (out | drops)
+    out = []
+    roots.each do |root|
+      sl = "#{@slot_info[root][0]}:"
+      out.concat(state.keys_in('byte:' + sl)).concat(state.keys_in('pointer:' + sl)).concat(state.keys_in('strz:' + sl))
     end
-    pre = slot_ids.flat_map { |sl| ["byte:#{sl}:", "pointer:#{sl}:", "strz:#{sl}:"] }
-    state.keys.select { |k| pre.any? { |p| k.start_with?(p) } } | drops
+    drops_entry[1].empty? ? out : (out | drops_entry[1])
   end
 
   # The same for the values of the obligations a Rust drop flag guards.
-  def guard_unit_keys(flag, state, gi)
+  def guard_unit_keys(flag, state)
     units = @guard_units[flag].uniq
     out = ((@guard_unit_bytes ||= {})[flag] ||= units.flat_map { |id| d = @drops[id]; (0...d[:width]).map { |i| byte_key(d[:root], d[:off] + i) } + [drop_key(id)] }.uniq).dup
-    by_slot = guard_built(gi || guard_index(state))[:by_slot]
     units.each do |id|
       d = @drops[id]
       pre = "pointer:#{@slot_info[d[:root]][0]}:"
-      (by_slot[@slot_info[d[:root]][0].to_s] || []).each do |k|
-        next unless k.start_with?(pre)
+      state.keys_in(pre).each do |k|
         parts = k.split(':')
         out << k if overlaps(d[:off], d[:width], parts[2].to_i, parts[3].to_i)
       end
@@ -4061,64 +4323,48 @@ class LocalLifetime
   end
 
   # The snapshot of X's entries over a state's paths where F is v: nil when there are none, :top when unknown.
-  def guard_snapshot(flag, v, state, gi = nil)
+  def guard_snapshot(flag, v, state)
     f = state['flag:' + flag] || ['?']
     return nil unless f.include?(v) || f.include?('?')
     if f == [v]
-      return guard_object_keys(flag, state, gi).to_h { |k| [k, state[k] || UNKNOWN_VAL] }
+      return guard_object_keys(flag, state).to_h { |k| [k, state[k] || UNKNOWN_VAL] }
     end
     flag_pre = "guard#{v}:#{flag}".freeze
     return :top unless state[flag_pre]
     pre = "#{flag_pre}:".freeze
     plen = pre.length
     h = {}
-    list = gi ? (guard_built(gi)[:by_flag][flag] || []) : state.keys
-    list.each { |k| h[k[plen..]] = state[k] if k.start_with?(pre) }
+    state.each_in('guard:' + flag) { |k, a| h[k[plen..]] = a if k.start_with?(pre) }
     h
   end
 
-  # Drops the shadows of F's objects. gkeys, when given, lists the guard entries of the state: it is kept up to date.
-  def guard_shadow_drop(flag, state, gkeys = nil)
-    %w[0 1].each do |v|
-      pre = "guard#{v}:#{flag}".freeze
-      pre_c = "#{pre}:".freeze
-      if gkeys
-        gkeys.delete_if do |k|
-          hit = k == pre || k.start_with?(pre_c)
-          state.delete(k) if hit
-          hit
-        end
-      else
-        state.delete_if { |k, _| k == pre || k.start_with?(pre_c) }
-      end
-    end
+  # Drops the shadows of F's objects.
+  def guard_shadow_drop(flag, state)
+    state.drop_bucket('guard:' + flag)
   end
 
-  def guard_shadow_join(old, edge, merged)
-    oi = guard_index(old)
-    ei = guard_index(edge)
-    mg = nil
-    @guard_flags.each_key do |flag|
-      shadows = %w[0 1].map { |v| [v, guard_snapshot(flag, v, old, oi), guard_snapshot(flag, v, edge, ei)] }
-      mg ||= merged.keys.grep(/\Aguard/)
-      guard_shadow_drop(flag, merged, mg)
-      next if [['0'], ['1']].include?(merged['flag:' + flag]) # one value: X's entries are those of its paths
+  # Only the flags with an entry in the buckets DIFFERING: where the two sides share a flag's value, shadows and objects, so does
+  # the join. (A flag with one value has no shadows.)
+  def guard_shadow_join(old, edge, merged, differing)
+    guard_flags_of(differing).each do |flag|
+      shadows = %w[0 1].map { |v| [v, guard_snapshot(flag, v, old), guard_snapshot(flag, v, edge)] }
+      joined = {}
+      # one value: X's entries are those of its paths
+      shadows = [] if [['0'], ['1']].include?(merged['flag:' + flag])
       shadows.each do |v, a, b|
         next if a == :top || b == :top || (a.nil? && b.nil?)
         a ||= b
         b ||= a
         pre = "guard#{v}:#{flag}".freeze
         pre_c = "#{pre}:".freeze
-        merged[pre] = ['on'].freeze
-        mg << pre
-        (a.keys | b.keys).each do |k|
-          pk = pre_c + k
-          merged[pk] = join_values(k, a[k] || UNKNOWN_VAL, b[k] || UNKNOWN_VAL)
-          mg << pk
-        end
+        joined[pre] = GUARD_ON
+        (a.keys | b.keys).each { |k| joined[pre_c + k] = join_values(k, a[k] || UNKNOWN_VAL, b[k] || UNKNOWN_VAL) }
       end
+      merged.replace_bucket('guard:' + flag, joined, old)
     end
   end
+
+  GUARD_ON = ['on'].freeze
 
   # The arm of a test of F where F is v: X's entries are those of the paths where F is v.
   def guard_assume(flag, v, state)
@@ -4163,33 +4409,27 @@ class LocalLifetime
   end
 
   def join_implies(old, edge, merged)
-    old.each_key do |k|
-      next unless k.start_with?('implies:', 'impliesz:')
-      a = old[k]
-      b = edge[k]
-      r = a == ['#false'] ? b : b == ['#false'] ? a : (a && b ? a & b : nil)
-      r.nil? || r.empty? ? merged.delete(k) : merged[k] = r
-    end
-    edge.each_key do |k|
-      next if old.key?(k)
-      next unless k.start_with?('implies:', 'impliesz:')
-      b = edge[k]
-      b.nil? || b.empty? ? merged.delete(k) : merged[k] = b
+    %w[implies impliesz].each do |kind|
+      old.each_of(kind) do |k, a|
+        b = edge[k]
+        r = a == ['#false'] ? b : b == ['#false'] ? a : (a && b ? a & b : nil)
+        r.nil? || r.empty? ? merged.delete(k) : merged[k] = r
+      end
+      edge.each_of(kind) do |k, b|
+        next if old.key?(k)
+        b.nil? || b.empty? ? merged.delete(k) : merged[k] = b
+      end
     end
   end
 
   # A statement that changes X's entries makes the snapshots stale: drop them.
-  def guard_shadow_keep(before, after)
-    bi = ai = nil
-    @guard_flags.each_key do |flag|
+  def guard_shadow_keep(before, after, buckets = nil)
+    return if @shadow_fresh == true
+    guard_flags_of(buckets || before.differing(after)).each do |flag|
       next unless after['guard0:' + flag] || after['guard1:' + flag]
       next if @shadow_fresh && @shadow_fresh.include?(flag)
-      bi ||= guard_index(before)
-      ai ||= guard_index(after)
-      keys = guard_object_keys(flag, before, bi) | guard_object_keys(flag, after, ai)
-      if keys.any? { |k| before[k] != after[k] }
-        guard_shadow_drop(flag, after)   # (only guard entries change: ai still indexes the others)
-      end
+      keys = guard_object_keys(flag, before) | guard_object_keys(flag, after)
+      guard_shadow_drop(flag, after) if keys.any? { |k| before[k] != after[k] }
     end
   end
 
@@ -4728,7 +4968,7 @@ class LocalLifetime
     end
     diagnostic('use-after-move', label) if read && status.include?('moved')
     diagnostic('use-after-drop', label) if read && status.include?('dropped')
-    @loans.each do |id, loan|
+    loans_at(name).each do |id, loan|
       next if id == own || (own && @ancestors[own].include?(id)) || loan[0] != name || !(state['loan:' + id] || []).include?('active')
       next unless overlaps(off, width, loan[3], loan[4])
       next if own && @alternatives && @alternatives[id] # see with_alternatives
@@ -4762,9 +5002,9 @@ class LocalLifetime
       o, w = p[i + 2..-1].split('+')
       overlaps(off, width, o.to_i, w.to_i)
     end
-    state.keys.each do |entry|
-      next unless entry.start_with?('value:') || entry.start_with?('pointer:')
-      next unless state[entry].any? { |p| hit.call(p) }
+    entries = buckets_holding(ids.map { |id| 'loan:' + id }).flat_map { |id| (state.bucket(id) || {}).keys }
+    entries.each do |entry|
+      next unless entry.start_with?('value:', 'pointer:') && state[entry].any? { |p| hit.call(p) }
       state[entry] = state[entry].map { |p| hit.call(p) ? 'expired:' + owned_loan(p) : p }.uniq.sort
     end
   end
@@ -4801,7 +5041,7 @@ class LocalLifetime
     end
     diagnostic('use-after-move', label) if read && status.include?('moved')
     diagnostic('use-after-drop', label) if read && status.include?('dropped')
-    @loans.each do |id, loan|
+    loans_at(name).each do |id, loan|
       next if id == own || (own && @ancestors[own].include?(id)) || loan[0] != name || !(state['loan:' + id] || []).include?('active')
       next unless overlaps(lo, n, loan[3], loan[4])
       diagnostic('loan-conflict', label + ' (' + id + ')') if loan_kind(id, state) == 'exclusive' || !read
@@ -4820,7 +5060,7 @@ class LocalLifetime
       a = !ranged?(p) && address(p)
       next false unless a && a[2] && @loans[a[2]][1] == 'shared'
       # (A Rust owner that holds more than the cell, an Rc<Cell<i32>>, keeps its own drop.)
-      next false if @drops.values.any? do |d|
+      next false if drops_at(a[0]).values.any? do |d|
         d[:root] == a[0] && overlaps(a[1], width, d[:off], d[:width]) &&
           !(@deep_borrows && d[:off] <= a[1] && a[1] + width <= d[:off] + d[:width] && width < d[:width])
       end
@@ -4830,7 +5070,7 @@ class LocalLifetime
     return false unless ok
     trial = state.dup
     yield trial
-    trial == state
+    trial.same?(state)
   end
 
   # A two-phase loan (Rust's autoref `&mut` of a method receiver) is reserved when it is created and acts
@@ -4851,8 +5091,7 @@ class LocalLifetime
     return unless @deep_borrows && @slot_info[root]
     held = []
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-    state.each do |key, values|
-      next unless key.start_with?(prefix)
+    state.each_in(prefix) do |key, values|
       parts = key.split(':')
       held.concat(values) if overlaps(off, width, parts[2].to_i, parts[3].to_i)
     end
@@ -4864,8 +5103,8 @@ class LocalLifetime
       parent = base.start_with?('loan:') ? base[5..-1] : nil
       next if parent.nil? || seen.include?(parent) || !@loans.key?(parent)
       seen << parent
-      @loans.each_key do |id|
-        next unless @ancestors[id].include?(parent) && (state['loan:' + id] || []).include?('active')
+      descendants(parent).each do |id|
+        next unless (state['loan:' + id] || []).include?('active')
         next if @alternatives && @alternatives[id]
         next if ([id] + @ancestors[id].take_while { |a| a != parent }).any? { |a| @kept_loans.key?(a) }
         diagnostic('loan-conflict', parent + ' (' + id + ')') if exclusive || loan_kind(id, state) == 'exclusive'
@@ -4878,7 +5117,7 @@ class LocalLifetime
     ids.each do |id|
       next unless @loans[id][1] == 'two-phase' && (state['phase:' + id] || []).include?('reserved')
       loan = @loans[id]
-      @loans.each do |other, l|
+      loans_at(loan[0]).each do |other, l|
         next if other == id || @ancestors[id].include?(other) || @ancestors[other].include?(id)
         next unless l[0] == loan[0] && (state['loan:' + other] || []).include?('active')
         next unless overlaps(loan[3], loan[4], l[3], l[4])
@@ -4895,8 +5134,7 @@ class LocalLifetime
   # The two-phase loans of the pointers stored in a call argument's memory: the callee may use them.
   def activate_memory_loans(root, off, width, state)
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-    state.each do |key, values|
-      next unless key.start_with?(prefix)
+    state.each_in(prefix) do |key, values|
       parts = key.split(':')
       next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
       values.each do |v|
@@ -4948,8 +5186,7 @@ class LocalLifetime
     root, off = a
     return unless @slot_info[root]
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-    state.each do |key, v|
-      next unless key.start_with?(prefix)
+    state.each_in(prefix) do |key, v|
       parts = key.split(':')
       next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
       raise BorrowRefused, 'integer read of the bytes of a pointer' if pointer_transfer(v).any? { |q| q != 'external' }
@@ -4986,10 +5223,10 @@ class LocalLifetime
       return unless a
       root, off, = a
       # A C++ object is never moved as a Rust value is: its destructor still runs.
-      raise BorrowRefused, 'move of a C++ object' if moving && @drops.values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
+      raise BorrowRefused, 'move of a C++ object' if moving && drops_at(root).values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
       if moving
         move_drop_obligations(root, off, n, state)
-      elsif @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) && !(@deep_borrows && d[:variants]) }
+      elsif drops_at(root).values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) && !(@deep_borrows && d[:variants]) }
         # (A copy out of an enum's variant takes no value that owes a drop: those of the other variants are not there.)
         raise BorrowRefused, 'copy of drop-obligated storage requires a copy contract'
       end
@@ -5004,8 +5241,7 @@ class LocalLifetime
       end
       bytes = (0...n).map { |i| (state[byte_key(root, off + i)] || ['dead']).map { |b| b == 'dead' ? 'uninitialized' : b }.uniq.sort }
       prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-      state.each do |key, v|
-        next unless key.start_with?(prefix)
+      state.each_in(prefix) do |key, v|
         parts = key.split(':')
         o, w = parts[2].to_i, parts[3].to_i
         pointers << [o - off, w, v] if o >= off && o + w <= off + n
@@ -5054,12 +5290,12 @@ class LocalLifetime
         raise BorrowRefused, 'copy into an external field from memory without one'
       end
     end
-    raise BorrowRefused, 'move into a C++ object' if moving && @drops.values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
-    over = @drops.values.select { |d| overlaps(off, n, d[:off], d[:width]) && d[:root] == root } if @deep_borrows && !moving
+    raise BorrowRefused, 'move into a C++ object' if moving && drops_at(root).values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
+    over = drops_at(root).values.select { |d| overlaps(off, n, d[:off], d[:width]) && d[:root] == root } if @deep_borrows && !moving
     if moving || (over && over.all? { |d| d[:variants] })
       # (A copy into an enum builds a variant there, as a store does.)
       track_drop_write(root, off, n, state, nil, dst[0])
-    elsif @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
+    elsif drops_at(root).values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
       raise BorrowRefused, 'copy into drop-obligated storage requires a copy contract'
     end
     if @regions.values.any? { |r| r[:name] == root }
@@ -5075,8 +5311,7 @@ class LocalLifetime
     if @deep_borrows && src_at
       # The bytes copied over are the source's now, whose pointers are listed: nothing stale is left there.
       prefix = "pointer:#{@slot_info[root][0]}:"
-      state.keys.each do |key|
-        next unless key.start_with?(prefix)
+      state.keys_in(prefix).each do |key|
         parts = key.split(':')
         state.delete(key) if parts[2].to_i >= off && parts[2].to_i + parts[3].to_i <= off + n && !@regions.values.any? { |x| x[:name] == root }
       end
@@ -5086,14 +5321,31 @@ class LocalLifetime
   end
 
   def invalidate_pointers(state, from, to)
-    state.keys.each do |entry|
-      if entry.start_with?('value:') || entry.start_with?('pointer:') || (entry.start_with?('guard') && entry.include?(':pointer:'))
+    buckets_holding(from).each do |id|
+      (state.bucket(id) || NOTHING_AT).keys.each do |entry|
+        next if entry.start_with?('linger') || (entry.start_with?('guard') && !entry.include?(':pointer:'))
         state[entry] = state[entry].map do |p|
           b = base_origin(p)
           from.include?(b) || (owned_loan(b) && from.include?('loan:' + owned_loan(b))) ? to : p
         end.uniq
       end
     end
+  end
+
+  # The buckets of pointer values in which some state has held a pointer from one of the ORIGINS ("local:x", "loan:l"), or one into
+  # memory that such a loan's place owns: no other entry of any state names them.
+  def buckets_holding(origins)
+    fresh = @state_keys.fresh
+    @holding ||= {}
+    until fresh.empty?
+      id, v = fresh.pop
+      base = base_origin(v)
+      owned = owned_loan(base)
+      [base, owned && 'loan:' + owned].each { |o| (@holding[o] ||= {})[id] = true if o }
+    end
+    found = {}
+    origins.each { |o| @holding[o]&.each_key { |id| found[id] = true } }
+    found.keys
   end
 
   def storage(place)
@@ -5133,8 +5385,7 @@ class LocalLifetime
       root, _kind, _parent, off, width = @loans[k]
       next unless @slot_info[root]
       prefix = "pointer:#{@slot_info[root][0]}:"
-      state.each do |key, values|
-        next unless key.start_with?(prefix)
+      state.each_in(prefix) do |key, values|
         parts = key.split(':')
         next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
         values.each do |v|
@@ -5208,8 +5459,7 @@ class LocalLifetime
   # pointers of its own type are then its.
   def record_memory_loan_values(root, off, width, state, desc = nil)
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-    state.each do |key, values|
-      next unless key.start_with?(prefix)
+    state.each_in(prefix) do |key, values|
       parts = key.split(':')
       next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
       next if desc && !desc[:opaque] && !desc[:pointers].include?(parts[2].to_i - off)
@@ -5224,8 +5474,7 @@ class LocalLifetime
   # could reach a local, so it is refused; one into external memory reaches nothing tracked.
   def read_through(root, off, width, state, seen)
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-    state.keys.each do |key|
-      next unless key.start_with?(prefix)
+    state.keys_in(prefix).each do |key|
       parts = key.split(':')
       next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
       state[key].each do |v|
@@ -5463,11 +5712,11 @@ class LocalLifetime
   def apply_call_summary(x, state, returned_id = nil)
     summary = x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&' && @call_effects.lookup(x[2].name)
     return apply_call_effects(x, state, returned_id) unless summary && summary[:success]
-    before = state.select { |k, _| k.start_with?('byte:') }
+    before = state.dup
     result = apply_call_effects(x, state, returned_id)
     pending = {}
-    state.keys.each do |k|
-      next unless k.start_with?('byte:') && state[k] == ['initialized'] && before[k] != ['initialized']
+    state.keys_of('byte').each do |k|
+      next unless state[k] == ['initialized'] && before[k] != ['initialized']
       pending[k] = state[k]
       before.key?(k) ? state[k] = before[k] : state.delete(k)
     end
@@ -5482,8 +5731,7 @@ class LocalLifetime
       next unless summary[:args][i][0] == 'byval'
       resolved[i][2].each do |pl|
         prefix = 'pointer:' + @slot_info[pl[1]][0].to_s + ':'
-        state.each do |key, values|
-          next unless key.start_with?(prefix)
+        state.each_in(prefix) do |key, values|
           parts = key.split(':')
           next unless overlaps(pl[2], pl[3], parts[2].to_i, parts[3].to_i)
           values.each do |p|
@@ -5507,8 +5755,7 @@ class LocalLifetime
       next unless summary[:args][i][0] == 'byval'
       resolved[i][2].each do |pl|
         prefix = 'pointer:' + @slot_info[pl[1]][0].to_s + ':'
-        state.each do |key, values|
-          next unless key.start_with?(prefix)
+        state.each_in(prefix) do |key, values|
           parts = key.split(':')
           next unless overlaps(pl[2], pl[3], parts[2].to_i, parts[3].to_i)
           values.each do |p|
@@ -5530,8 +5777,7 @@ class LocalLifetime
   def reaches_caller_memory?(r, state)
     r[2].each do |pl|
       prefix = 'pointer:' + @slot_info[pl[1]][0].to_s + ':'
-      state.each do |key, values|
-        next unless key.start_with?(prefix)
+      state.each_in(prefix) do |key, values|
         parts = key.split(':')
         next unless overlaps(pl[2], pl[3], parts[2].to_i, parts[3].to_i)
         next if values.any? { |p| owned_loan(base_origin(p)) } # an iterator into memory a local owns: it holds a loan of its own
@@ -6040,7 +6286,7 @@ class LocalLifetime
         # A byte write over an owner's bytes would replace or tear the value the obligation later releases. It is
         # refused, as a store through a dynamic index into one is. A C++ object's bytes take it as they take a store
         # (EDG zeroes a member before its constructor runs); one already destroyed is refused in access.
-        if COUNTED_WRITES.include?(mode) && @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, width, d[:off], d[:width]) }
+        if COUNTED_WRITES.include?(mode) && drops_at(root).values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, width, d[:off], d[:width]) }
           raise BorrowRefused, 'counted write into drop-obligated storage'
         end
         # Untyped bytes may hold any pointer: an external field takes external memory only, and a reference member of
@@ -6092,8 +6338,7 @@ class LocalLifetime
       resolved[i][2].each do |_p, root, off, width|
         prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
         seen = false
-        state.each do |key, values|
-          next unless key.start_with?(prefix)
+        state.each_in(prefix) do |key, values|
           parts = key.split(':')
           next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
           seen = true
@@ -6111,8 +6356,7 @@ class LocalLifetime
         next unless READ_MODES.include?(mode)
         places.each do |_p, root, off, width|
           prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-          state.each do |key, values|
-            next unless key.start_with?(prefix)
+          state.each_in(prefix) do |key, values|
             parts = key.split(':')
             next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
             raise BorrowRefused, 'counted write into untracked memory may copy a local address' if values.any? { |v| v != 'external' }
@@ -6284,8 +6528,7 @@ class LocalLifetime
       positions.each do |index|
         resolved[index][2].each do |_origin, root, off, width|
           prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
-          state.each do |key, values|
-            next unless key.start_with?(prefix)
+          state.each_in(prefix) do |key, values|
             parts = key.split(':')
             next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
             values.each do |v|
@@ -6296,8 +6539,7 @@ class LocalLifetime
         end
       end
       named = {}
-      state.each do |key, values|
-        next unless key.start_with?('pointer:')
+      state.each_of('pointer') do |key, values|
         next if temp_ids[key.split(':')[1]]
         values.each do |v|
           id = owned_loan(base_origin(v))
@@ -6398,8 +6640,7 @@ class LocalLifetime
           # operator++): a write, after which the pointers wholly inside the value keep their objects (see moved).
           prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
           held = {}
-          state.each do |key, values|
-            next unless key.start_with?(prefix)
+          state.each_in(prefix) do |key, values|
             parts = key.split(':')
             held[key] = values if parts[2].to_i >= off && parts[2].to_i + parts[3].to_i <= off + width
           end
@@ -6885,7 +7126,7 @@ class LocalLifetime
   def purge_token(tok, state)
     sym_pre = 'v,' + tok + ','
     tag_pre = 's|' + tok + ','
-    state.keys.each do |k|
+    %w[sym sval elem value pointer].flat_map { |kind| state.keys_of(kind) }.each do |k|
       if k.start_with?('sym:') || k.start_with?('sval:')
         state.delete(k) if state[k].any? { |v| v.start_with?(sym_pre) }
       elsif k.start_with?('elem:')
@@ -6903,8 +7144,7 @@ class LocalLifetime
   # in the iteration before (other values made from its token, pointers to the elements it indexed) is forgotten.
   def generalize_syms(edge, head)
     out = edge.dup
-    edge.each_key do |k|
-      next unless k.start_with?('sval:')
+    edge.keys_of('sval').each do |k|
       cur = edge[k]
       if cur.length != 1 || cur[0] == 'unknown'
         out.delete(k)
@@ -6921,13 +7161,9 @@ class LocalLifetime
   def forget_sym(name, off, width, state)
     return unless @track_syms
     prefix = ((@sval_prefixes ||= {})[name] ||= "sval:#{@slot_info[name][0]}:".freeze)
-    state.delete_if do |k, _|
-      if k.start_with?(prefix)
-        parts = k.split(':')
-        overlaps(off, width, parts[2].to_i, parts[3].to_i)
-      else
-        false
-      end
+    state.keys_in(prefix).each do |k|
+      parts = k.split(':')
+      state.delete(k) if overlaps(off, width, parts[2].to_i, parts[3].to_i)
     end
   end
 
@@ -7115,12 +7351,13 @@ class LocalLifetime
     end
   end
 
+  FORM_LENGTHS = {'join'=>[1], 'function-exit'=>[1], 'drop-live'=>[2], 'drop-state'=>[2], 'drop-state-if-live'=>[2], 'drop-vacant'=>[2, 3], 'variant-is'=>[3], 'drop-maybe'=>[2], 'unreachable'=>[1], 'decl'=>[3], 'scope-end'=>[2],
+                  'let'=>[4], 'set'=>[3, 4], 'store'=>[4], 'return'=>[1,2],
+                  'condition'=>[2], 'eval'=>[2], 'nonnull'=>[2], 'bounds'=>[3], 'rref-arg'=>[2], 'loan-end'=>[2], 'zero-fill'=>[3], 'copy'=>[4, 5], 'move'=>[3, 4], 'readonly'=>[2]}.freeze
+
   def transfer(x, state)
     @cur_loc = @locs[x.object_id]
-    arities = {'join'=>[1], 'function-exit'=>[1], 'drop-live'=>[2], 'drop-state'=>[2], 'drop-state-if-live'=>[2], 'drop-vacant'=>[2, 3], 'variant-is'=>[3], 'drop-maybe'=>[2], 'unreachable'=>[1], 'decl'=>[3], 'scope-end'=>[2],
-               'let'=>[4], 'set'=>[3, 4], 'store'=>[4], 'return'=>[1,2],
-               'condition'=>[2], 'eval'=>[2], 'nonnull'=>[2], 'bounds'=>[3], 'rref-arg'=>[2], 'loan-end'=>[2], 'zero-fill'=>[3], 'copy'=>[4, 5], 'move'=>[3, 4], 'readonly'=>[2]}
-    sizes = arities[bh(x)]
+    sizes = FORM_LENGTHS[bh(x)]
     raise BadIR, "#{bh(x)} form" if sizes && !sizes.include?(x.length)
     case bh(x)
     when 'function-exit'
@@ -7149,7 +7386,7 @@ class LocalLifetime
       root = x[1].name
       state.delete(linger_key(root))
       prefix = "pointer:#{@slot_info[root][0]}:"
-      state.keys.each { |key| state[key] = [] if key.start_with?(prefix) }
+      state.keys_in(prefix).each { |key| state[key] = [] }
     when 'through-mut'
       # (through-mut ADDR): the `&mut` stored at ADDR is written through, which needs the place that holds it to itself: a loan
       # of that place, a shared one too, conflicts. Reading the reference there is a statement of its own.
@@ -7211,7 +7448,7 @@ class LocalLifetime
       reset_drop_flags(name, state, 'dead')
       # A new lifetime in this slot cannot revive pointers from the old one.
       origins = ['local:' + name]
-      @loans.each do |id, loan|
+      loans_at(name).each do |id, loan|
         next unless loan[0] == name
         record_loan_definition(id)
         diagnostic('scope-end-with-loan', id) if state['loan:' + id].include?('active')
@@ -7229,8 +7466,7 @@ class LocalLifetime
       status = state['loan:' + id]
       valid = status == ['active'] || (@infer_loan_ends && status.all? { |s| ['active', 'inferred-ended'].include?(s) })
       diagnostic('inactive-loan', id) unless valid
-      @loans.each_key do |child|
-        next unless @ancestors[child].include?(id)
+      descendants(id).each do |child|
         record_loan_definition(child)
         diagnostic('loan-end-with-child', id) if state['loan:' + child].include?('active')
         state['loan:' + child] = ['ended']
@@ -7296,7 +7532,7 @@ class LocalLifetime
         raise BorrowRefused, 'pointer store through a dynamic index' if !zero && bh(x[1]) == 'ptr'
         raise BorrowRefused, 'store through a dynamic index into memory of unknown extent' unless array_range(base_origin(dest[0]))
         root, lo, n, = array_range(base_origin(dest[0]))
-        raise BorrowRefused, 'store through a dynamic index into drop-obligated storage' if @drops.values.any? { |d| !d[:object] && d[:root] == root }
+        raise BorrowRefused, 'store through a dynamic index into drop-obligated storage' if drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
         forget_pointer_values(root, lo, n, state)
         return state
       end
@@ -7354,7 +7590,7 @@ class LocalLifetime
   end
 
   def initial_state
-    initial = {}
+    initial = BorrowState.new(@state_keys ||= BorrowKeys.new)
     @slots.each_key { |s| reset_storage(s, initial, 'dead') }
     @drops.each_key { |id| initial[drop_key(id)] = ['dead'] }
     @params.each do |p, name, pointer|
@@ -7396,16 +7632,26 @@ class LocalLifetime
     @regions.values.any? { |r| r[:name] == id && r[:mode] != 'consume' }
   end
 
-  def expire_dead_loans(state, needed)
-    @loans.each_key do |id|
-      status = state['loan:' + id]
-      next if needed.include?(id) || contract_loan?(id) || !status.include?('active')
-      state['loan:' + id] = status.map { |s| s == 'active' ? 'inferred-ended' : s }.uniq.sort
-      invalidate_pointers(state, ['loan:' + id], 'expired:' + id)
+  # The loans that the node ID needs no more end, in STATE, which comes to it from the node FROM. The active loans of a state at a
+  # node are ones that the node needs, so those that end are the ones FROM needed and ID does not, or were made since.
+  def expire_dead_loans(state, from, id)
+    needed = @needed[id]
+    pair = from * @nodes.length + id
+    gone = @needed[from].equal?(needed) ? NO_LOANS : ((@gone_loans ||= {})[pair] ||= (@needed[from] - needed).map { |l| 'loan:' + l })
+    set = state.take_loans_set
+    (set.empty? ? gone : gone + set).each do |key|
+      status = state[key]
+      next unless status&.include?('active')
+      loan = key[5..-1]
+      next if needed.include?(loan) || contract_loan?(loan)
+      state[key] = status.map { |s| s == 'active' ? 'inferred-ended' : s }.uniq.sort
+      invalidate_pointers(state, [key], 'expired:' + loan)
     end
+    state.take_loans_set
     state
   end
 
+  NO_LOANS = [].freeze
   UNKNOWN_VAL = ['unknown'].freeze
 
   def join_states(old, edge)
@@ -7413,23 +7659,56 @@ class LocalLifetime
     merged = nil
     # Missing register definitions cannot acquire provenance from just
     # one predecessor. Slot entries exist on every path.
-    old.each do |k, a|
-      j = join_values(k, a, edge[k] || UNKNOWN_VAL)
-      unless j.equal?(a)
-        merged ||= old.dup
-        merged[k] = j
-      end
-    end
-    edge.each do |k, b|
-      next if old.key?(k)
+    differing = old.differing(edge)
+    edge.share
+    differing.each do |id|
+      next if @state_keys.guard?(id) # guard_shadow_join makes those
+      a = old.bucket(id)
+      r = join_buckets(id, a, edge.bucket(id))
+      next if r.equal?(a)
       merged ||= old.dup
-      merged[k] = join_values(k, UNKNOWN_VAL, b)
+      merged.put_bucket(id, r)
     end
     return merged || old if @guard_flags.empty? && @success_calls.empty?
     merged ||= old.dup
-    guard_shadow_join(old, edge, merged) unless @guard_flags.empty?
+    guard_shadow_join(old, edge, merged, differing) unless @guard_flags.empty?
     join_implies(old, edge, merged) unless @success_calls.empty?
     merged
+  end
+
+  # The join of the bucket ID of two states: A or B itself where that is what it holds, so that states that agree again share
+  # it. A change that a loop makes is joined with the same old bucket at every later block of the function, so the results are kept.
+  def join_buckets(id, a, b)
+    a ||= NOTHING_AT
+    b ||= NOTHING_AT
+    if a.empty? || b.empty?
+      return a if a.empty? && b.empty?
+    else
+      kept = (@joined_buckets[a.object_id] ||= {})[b.object_id]
+      return kept[0] if kept
+    end
+    r = {}
+    changed = false
+    a.each do |k, v|
+      j = join_values(k, v, b[k] || UNKNOWN_VAL)
+      changed = true unless j.equal?(v) || j == v
+      r[k] = j
+    end
+    b.each do |k, v|
+      next if a.key?(k)
+      changed = true
+      r[k] = join_values(k, UNKNOWN_VAL, v)
+    end
+    if !changed
+      r = a
+    elsif r == b && r.keys == b.keys
+      r = b
+    else
+      r.each_value { |values| @state_keys.note(id, values) }
+    end
+    # (A and B are kept too: their IDs stay their own)
+    @joined_buckets[a.object_id][b.object_id] = [r, a, b] unless a.empty? || b.empty?
+    r
   end
 
   # The join of one entry. Most entries hold one value that both sides agree on, or a join's result (frozen) that
@@ -7464,7 +7743,7 @@ class LocalLifetime
       reset_storage(name, state, 'dead', false)
       reset_drop_flags(name, state, 'dead')
       origins = ['local:' + name]
-      @loans.each do |id, loan|
+      loans_at(name).each do |id, loan|
         next unless loan[0] == name
         origins << 'loan:' + id
         state['loan:' + id] = ['ended']
@@ -7564,6 +7843,8 @@ class LocalLifetime
   end
 
   def solve(expire = false)
+    @loans_at = @descendants = nil
+    @joined_buckets = {}
     header_rpo, blocks, bfs = basic_blocks
     rpo, = flow_orders
     incoming = { @entry => initial_state }
@@ -7580,7 +7861,7 @@ class LocalLifetime
       edge = generalize_syms(edge, succ) if heads[succ]
       old = incoming[succ]
       merged = old ? join_states(old, edge) : edge.dup
-      if old != merged
+      if old.nil? || !old.same?(merged)
         incoming[succ] = merged
         pending[succ] = true
       end
@@ -7592,21 +7873,23 @@ class LocalLifetime
         chain = blocks[h]
         last_idx = chain.length - 1
         cur = incoming[h].dup
+        cur.take_loans_set
         chain.each_with_index do |nid, idx|
-          cur = expire_dead_loans(cur, @needed[nid]) if expire && idx > 0
+          cur = expire_dead_loans(cur, chain[idx - 1], nid) if expire && idx > 0
           excs = @exc[nid]
           need_before = has_guards || (excs && !excs.empty?)
           before = need_before ? cur.dup : nil
+          cur.mark if has_guards
           @shadow_fresh = nil
           out = transfer(@nodes[nid][0], cur)
           break if out.nil? # an arm no path reaches (assume-flag)
-          guard_shadow_keep(before, out) if has_guards
+          guard_shadow_keep(before, out, out.equal?(cur) ? cur.touched.keys : nil) if has_guards
           if idx == last_idx
             succs = @nodes[nid][1]
             reuse_out = expire && succs.length == 1 && (excs.nil? || excs.empty?)
             succs.each do |succ|
               edge = if expire
-                       expire_dead_loans(reuse_out ? out : out.dup, @needed[succ])
+                       expire_dead_loans(reuse_out ? out : out.dup, nid, succ)
                      else
                        out
                      end
@@ -7617,7 +7900,7 @@ class LocalLifetime
                 joined = join_states(before, out)
                 edge = unwind_to(joined, frame, slots)
                 guard_shadow_keep(joined, edge) if has_guards
-                flow.call(handler, expire ? expire_dead_loans(edge, @needed[handler]) : edge)
+                flow.call(handler, expire ? expire_dead_loans(edge, nid, handler) : edge)
               end
             end
           else
@@ -7654,13 +7937,15 @@ class LocalLifetime
     each_mutable_state(incoming) do |h, cur|
       chain = blocks[h]
       next unless chain
+      cur.take_loans_set
       chain.each_with_index do |nid, idx|
-        cur = expire_dead_loans(cur, @needed[nid]) if expire && idx > 0
+        cur = expire_dead_loans(cur, chain[idx - 1], nid) if expire && idx > 0
         before = has_guards ? cur.dup : nil
+        cur.mark if has_guards
         @shadow_fresh = nil
         out = yield nid, cur
         break if out.nil?
-        guard_shadow_keep(before, out) if has_guards
+        guard_shadow_keep(before, out, out.equal?(cur) ? cur.touched.keys : nil) if has_guards
         cur = out
       end
     end
@@ -7722,8 +8007,7 @@ class LocalLifetime
   def pointers_in(root, off, width, state)
     prefix = "pointer:#{@slot_info[root][0]}:"
     found = []
-    state.each do |key, values|
-      next unless key.start_with?(prefix)
+    state.each_in(prefix) do |key, values|
       parts = key.split(':')
       found.concat(values) if overlaps(off, width, parts[2].to_i, parts[3].to_i)
     end
@@ -7737,7 +8021,7 @@ class LocalLifetime
         next if p == 'external' || p == 'unknown' || ranged?(p) || owned_loan(base_origin(p))
         name, off, own = address(p)
         next unless name
-        @loans.each do |id, loan|
+        loans_at(name).each do |id, loan|
           next if id == own || (own && @ancestors[own].include?(id)) || loan[0] != name || !(state['loan:' + id] || []).include?('active')
           next if !overlaps(off, width, loan[3], loan[4]) || loan_kind(id, state) == 'addr' || (@alternatives && @alternatives[id])
           diagnostic('loan-conflict', name + '[' + off.to_s + '..' + (off + width).to_s + '] (' + id + ')')
@@ -7777,8 +8061,15 @@ class LocalLifetime
 
   # The locals whose stored pointers hold LOAN or a reborrow of it.
   def holders(loan, state)
-    @slot_info.keys.select do |root|
-      (slot_pointer_values(root, state) + (state[linger_key(root)] || [])).any? do |p|
+    @pointer_buckets ||= @slot_info.keys.map { |root| [root, @state_keys.bucket("pointer:#{@slot_info[root][0]}:")] }
+    possible = {}
+    buckets_holding([loan, *descendants(loan)].map { |id| 'loan:' + id }).each { |id| possible[id] = true }
+    return [] if possible.empty?
+    lingering = possible[@state_keys.bucket('linger:')]
+    @pointer_buckets.filter_map do |root, id|
+      next unless possible[id] || lingering
+      values = (possible[id] ? slot_pointer_values(root, state) : []) + ((lingering && state[linger_key(root)]) || [])
+      root if values.any? do |p|
         b = base_origin(p)
         b.start_with?('loan:') && (b[5..-1] == loan || @ancestors[b[5..-1]].include?(loan))
       end
@@ -7816,22 +8107,34 @@ class LocalLifetime
     keep_remade_loans(remade, uses, slot_uses, bfs.select { |id| uses.key?(id) }) unless remade.empty?
     @needed = Array.new(@nodes.length) { [] }
     ids = bfs.select { |id| uses.key?(id) }
+    closed = {}
     changed = true
     while changed
       changed = false
       ids.reverse_each do |id|
         succs = @nodes[id][1] + (@exc[id] || []).map(&:first)
-        after = succs.flat_map { |succ| @needed[succ] }.uniq
-        before = (uses[id] + (after - defs[id])).uniq
-        # A child can remain usable only while its ancestor chain remains live.
-        before = before.flat_map { |loan| [loan] + @ancestors[loan] }.uniq
-        before = before.flat_map { |loan| [loan] + (@kept_loans[loan] || []) }.uniq.sort
+        if succs.length == 1 && uses[id].empty? && defs[id].empty?
+          # (most nodes: the same list as the next node's, which the nodes of a chain then share)
+          after = @needed[succs[0]]
+          entry = closed[after.object_id] ||= [after, needed_closure(after)] # AFTER is kept, so its ID stays its own
+          before = entry[1]
+        else
+          after = succs.flat_map { |succ| @needed[succ] }.uniq
+          before = needed_closure((uses[id] + (after - defs[id])).uniq)
+        end
         if @needed[id] != before
           @needed[id] = before
           changed = true
         end
       end
     end
+  end
+
+  def needed_closure(loans)
+    # A child can remain usable only while its ancestor chain remains live.
+    before = loans.flat_map { |loan| [loan] + @ancestors[loan] }.uniq
+    before = before.flat_map { |loan| [loan] + (@kept_loans[loan] || []) }.uniq.sort
+    before == loans ? loans : before
   end
 
   def run

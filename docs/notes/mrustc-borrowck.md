@@ -361,7 +361,7 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. Of the @TOTAL@ cases, @AGREE@ agree with rustc. Two are refused (references shared
+checks this pipeline's verdict, and compares rustc's when one is installed. Of the 402 cases, 395 agree with rustc. Two are refused (references shared
 through an `Rc` of a cell), and `err_refcell_tail_temporary` is accepted: mrustc drops the temporaries of a block's last
 expression before its locals, as rustc does from the 2024 edition on, where the program is valid. Four use recursive
 types and are refused ("Recursive types").
@@ -398,8 +398,9 @@ checker follows the variant, so it accepts a write to what a variant that cannot
 Another: an argument that only the signature lets a result borrow from (the body never returns it) stays borrowed for a returned reference,
 but not always for a reference in a returned `Option`, when it points inside what it borrows (an element of a slice).
 
-The time grows faster than the size of a function: its state has an entry for every byte of every local. A `main` of a few dozen
-statements that build containers takes a second or so, and one of several hundred can take minutes.
+The time grows about as fast as the size of a function: states share the entries of the locals that did not change (see "The
+representation of a state" in `pathb-borrowck.md`). A `main` of 24 statements that build containers, structs and enums takes about
+1.2 s of CPU in the native checker, one of 96 about 6 s and one of 400 about 33 s.
 
 ## How this compares with other implementations
 
@@ -426,4 +427,3 @@ As of October 2026:
 - References in an `Rc<RefCell<T>>`: a store through one clone would have to reach all the others.
 - Recursive types: loans of two parts of one value told apart by their paths, and a summary for a function that moves a reference
   along what it refers to (a list's iterator).
-- The checker's speed on large functions: states that share the bytes of the locals that did not change.

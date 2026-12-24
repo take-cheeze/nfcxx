@@ -447,6 +447,7 @@ end
 # program's (`<Vec<i32> as bin::Trait>::f`).
 def std_instance?(name)
   $std_instances ||= ($fn_path_map || {}).each_with_object({}) do |(path, fname), out|
+    next if path.include?('"bin#"') && MonomirStd.program_impl?(MonomirStd.normalize(path))
     # (`<[T]>::first` and `<[T] as core::..>::index` too: a program implements nothing of a library's for a slice.)
     out[pb_sym(fname)] = true if path.match?(/\A(?:<?(?:&(?:'[#\w]+ )?(?:mut )?)?::"(?:core|alloc|std|hashbrown)-|<(?:& ?(?:mut )?)?\[|<str\b|<usize as ::"core-[\d_]+"::slice::index::SliceIndex)/) && !path.match?(/ as ::"bin#"::[^>]*>::/)
     # (and a library trait's for a scalar, `<i32 as Sum<i32>>::sum::<Map<.., closure>>`, but not `<i32 as Add<bin::W>>::add`)
@@ -5286,6 +5287,7 @@ memo_scan(src, MONOMIR_RE_FN_BODY).each do |header, body|
   end
   functions << {header: header.strip, body: body}
 end
+MonomirStd.scan_impls($hir_src) if $borrow && $hir_src
 MonomirStd.scan(src, $callee_facts) if $borrow
 $extern_map = {}
 memo_scan(src, MONOMIR_RE_FN_EXTERN).each do |header, linkage|

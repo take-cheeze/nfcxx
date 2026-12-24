@@ -514,6 +514,54 @@ module MonomirStd
     s.strip
   end
 
+  # The program's impls of a library's trait for a library's type (`impl From<Local> for Vec<i32>`), from the HIR dump:
+  # [the type, the trait], without parameters. Their functions have paths as a library's own do, but are the program's.
+  def self.scan_impls(hir)
+    @program_impls = {}
+    hir.each_line do |ln|
+      next unless ln.match?(/\A\s*(?:unsafe )?impl\b/) && ln.include?(' for ')
+      path = normalize(ln.strip.sub(/\A(?:unsafe )?impl/, '').strip)
+      trait, type = path.split(' for ', 2)
+      # (the parameters of a generic impl come first)
+      trait = trait[(closing(trait, 0) + 1)..-1].strip if trait.start_with?('<')
+      @program_impls[[head(type), head(trait)]] = true unless head(type).start_with?('"bin#"') || head(trait).start_with?('"bin#"')
+    end
+  end
+
+  # The index of the bracket that closes the `<` at I of TEXT.
+  def self.closing(text, i)
+    depth = 0
+    (i...text.length).each do |k|
+      depth += 1 if text[k] == '<'
+      depth -= 1 if text[k] == '>' && text[k - 1] != '-'
+      return k if depth == 0
+    end
+    text.length - 1
+  end
+
+  def self.head(type)
+    type.sub(/\A(?:& ?(?:mut )?)+/, '').sub(/<.*/m, '').strip
+  end
+
+  # Whether PATH (normalized) names a function of such an impl. Its trait has a type of the program among its parameters. A library's
+  # own impl for the same type and trait may have one too (`<Vec<Local> as Extend<Local>>`): it is taken for the program's if the program has
+  # an impl of the two, which at worst refuses it.
+  def self.program_impl?(path)
+    return false if @program_impls.nil? || @program_impls.empty? || !path.start_with?('<')
+    self_and_trait = path[1...closing(path, 0)]
+    depth = 0
+    at = nil
+    self_and_trait.each_char.with_index do |c, i|
+      depth += 1 if c == '<'
+      depth -= 1 if c == '>' && self_and_trait[i - 1] != '-'
+      at = i if depth == 0 && self_and_trait[i, 4] == ' as '
+      break if at
+    end
+    return false unless at
+    trait = self_and_trait[(at + 4)..-1]
+    trait.include?('"bin#"') && !!@program_impls[[head(self_and_trait[0...at]), head(trait)]]
+  end
+
   # path: name => normalized path, from the dump's "/* PATH */" line before each fn.
   # sig: name => [param types, return type].
   # CALLEES: [NAME(PARAMS): RET, PATH] of each function called (CALLEE facts), for those that nothing in the dump declares.
@@ -521,7 +569,8 @@ module MonomirStd
     @paths = {}
     @sigs = {}
     src.scan(%r{^/\* (.*) \*/\nfn (\S+?)\((.*)\): (.+?)(?: \{| = [^\n]*;)$}) do |path, name, params, ret|
-      @paths[pb_sym(name)] = normalize(path)
+      normal = normalize(path)
+      @paths[pb_sym(name)] = normal unless program_impl?(normal)
       @sigs[pb_sym(name)] = [parse_params_str(params), ret.strip]
     end
     callees.each do |sig, path|
