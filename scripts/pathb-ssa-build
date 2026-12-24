@@ -14,9 +14,9 @@
 # that was not emitted get an undefined symbol at link time, so status 3 output is not a complete program.
 #
 # Exit status: 0 every function emitted; 1 error (conversion, optimization, or QBE failed); 2 usage;
-# 3 some functions not emitted (listed on stderr; the assembly has the others); 98 tools/pathb-cg does not compile a function and there is no QBE.
+# 3 some functions not emitted (listed on stderr; the assembly has the others); 98 an error of tools/pathb-cg.
 #
-# --qbe=PATH (or NFCXX_QBE; the flag wins) runs that QBE instead, or with --own-codegen only for what tools/pathb-cg does not compile.
+# --qbe=PATH (or NFCXX_QBE; the flag wins) runs that QBE instead.
 # NFCXX_PATHB_CODEGEN=qbe is build/qbe/qbe under the repository root.
 
 # YJIT, where the Ruby has it (3.3 or later, built with it): about a quarter less time (docs/notes/pathb-ssa-build.md,
