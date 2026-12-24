@@ -38,7 +38,7 @@ module NfcxxLink
   # the bash for loop of link_records_rm under nfcxx's set -e: a failing rm ends the loop and the step with its status
   def records_rm(files)
     files.each do |f|
-      next unless f.end_with?(".o")
+      next if f.start_with?("-") || !f.end_with?(".o") # an option (-IDIR.o) is no object
       status = rm_f("#{f.delete_suffix(".o")}.ii")
       return status unless status == 0
     end

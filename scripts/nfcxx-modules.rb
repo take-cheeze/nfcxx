@@ -117,7 +117,7 @@ def parse(args)
     when "--backend=gcc" then opt[:backend] = "gcc"
     when "--backend=pathb" then opt[:backend] = "pathb"
     when PLAIN_FLAG then nil
-    when /\.c\z/ then opt[:cfiles] << a
+    when /\A[^-].*\.c\z/ then opt[:cfiles] << a
     when /\.(cu|cpp2)\z/ then raise Unported, "#{a}: CUDA and cpp2 inputs are not ported"
     when /\.(o|a|so)\z/ then opt[:objs] << a
     when /\A-/ then raise Unported, "option #{a} is not ported"

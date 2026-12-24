@@ -24,3 +24,9 @@ omp no_such_directive|no_such_directive
 omp begin metadirective when(user={condition(1)}: parallel)|not supported
 omp parallel for collapse(3)|collapse
 omp allocate(f) allocator(s)|the alignment of
+omp atomic compare|not one of the forms
+omp parallel for lastprivate(conditional: a)|which is not a scalar
+omp distribute lastprivate(conditional: s)|lastprivate(conditional
+omp distribute simd linear(s)|which is not the loop's variable
+omp parallel master default(private)|`default(private)` on this directive
+omp taskloop linear(s)|clause `linear` is not supported
