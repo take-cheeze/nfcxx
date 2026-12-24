@@ -80,6 +80,7 @@ tests/multi-tu/run.sh     # several translation units sharing libstdc++ template
 tests/lto/run.sh          # -flto: the IR merge on fixtures, C and C++ programs inlined across units, objects without IR, the fallbacks
 tests/ehshim/run.sh       # exceptions thrown by libstdc++ and std::exception_ptr (lib/ehshim, docs/notes/eh-shim.md)
 scripts/setup-sqlite.sh    # SQLite 3.54.1 built with nfcc into build/sqlite (docs/notes/sqlite.md)
+scripts/setup-zstd.rb      # zstd 1.5.7 built with nfcc into build/zstd (docs/notes/zstd.md)
 tests/sqlite/run.sh       # lib/sqlcache (a TTL key-value cache on SQLite) built with nfcxx on both backends
 scripts/setup-sqlvm.sh    # SQLite with a one-instruction copy of its interpreter, for nfcast's SQL machine (build/sqlvm)
 tests/ast/sqlvm/run.sh    # SQLite bytecode (VDBE) run on the nfcast machine, checked against sqlite3_step (both backends; docs/notes/ast.md, "SQLite bytecode")
@@ -111,4 +112,4 @@ Which workflow runs which test script: `docs/README.md`, "Status matrix".
 `scripts/bc2cpp` lowers Ruby source and slot-based bytecode to Path B IR. See the supported input formats, setup
 commands, and runtime examples in the [bc2cpp guide](docs/notes/mrbbc-pathb.md#compiling-ruby-with-bc2cpp).
 
-License: nfcxx is MIT (`LICENSE`). Third-party code under `3rd/` and the SQLite bundle keeps its own license.
+License: nfcxx is MIT (`LICENSE`). Third-party code under `3rd/` and the SQLite and zstd bundles keep their own licenses.

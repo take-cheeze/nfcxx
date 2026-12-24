@@ -176,6 +176,12 @@ eq "flake check" 0 "$($N flake check >/dev/null 2>../err; echo $?)"
 $N flake new -t . ../new >/dev/null 2>&1; eq "flake new" changed "$(cat ../new/file)"
 has "a missing attribute" "does not provide attribute" "$($N build .#nope 2>&1)"
 
+# --- zstd: the bundled decoder, on a tarball of 200 lines ------------------------------------------------------------------
+base64 -d > ../x.tar.zst <<< KLUv/WAAJzUDAJJEDxGgb0iux4xIVcdutdXwVPFiCgzWlLfbdLUXeyrB0UzKI/LH/Uw7Q+LumKak/M3H/PGBkJd3woP/0WChogwPIFAtuRm09l6kKfUXWNUgAzgYRgewAn2KA0p8CdwAJIApgPFU3g==
+eq "a .tar.zst" "200 packed with zstd" "$($N eval --impure --raw --expr 'let l = builtins.filter builtins.isString (builtins.split "\n" (builtins.readFile (fetchTarball "file://'"$(realpath ..)"'/x.tar.zst" + "/a.txt"))); in "${toString (builtins.length l - 1)} ${builtins.head l}"' 2>../err)"
+head -c 100 ../x.tar.zst > ../cut.tar.zst
+has "a .tar.zst: truncated" "zstd" "$($N eval --impure --raw --expr 'fetchTarball "file://'"$(realpath ..)"'/cut.tar.zst"' 2>&1)"
+
 # --- profile: commands for the PATH of a normal shell --------------------------------------------------------------------
 bin=$NFCXX_NIX_STORE/bin
 o=$($N profile add .#hello 2>&1); has "profile add: says where the commands are" "$bin" "$o"

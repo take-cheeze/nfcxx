@@ -1,7 +1,6 @@
 #include "build.hpp"
 
 #include <arpa/inet.h>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <lzma.h>
 #include <net/if.h>
@@ -18,6 +17,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <zstd.h>
 
 #include <algorithm>
 #include <array>
@@ -70,31 +70,19 @@ struct XzReader : Reader {
     return n - s.avail_out;
   }
 };
-// libzstd's streaming interface, loaded when a cache serves zstd: its development files are not a build dependency
 struct ZstdReader : Reader {
-  struct In { const void *p; size_t size, pos; };
-  struct Out { void *p; size_t size, pos; };
   Reader &in;
-  void *d = nullptr;
-  size_t (*step)(void *, Out *, In *) = nullptr, (*freeD)(void *) = nullptr;
-  unsigned (*isErr)(size_t) = nullptr;
+  ZSTD_DStream *d = ZSTD_createDStream();
   char buf[65536];
-  In ib{buf, 0, 0};
+  ZSTD_inBuffer ib{buf, 0, 0};
   size_t last = 0;
   bool eof = false;
-  static bool available() { return dlopen("libzstd.so.1", RTLD_NOW); }
   explicit ZstdReader(Reader &r) : in(r) {
-    void *h = dlopen("libzstd.so.1", RTLD_NOW);
-    if (!h) throw Error("libzstd.so.1 is needed for this binary cache");
-    auto mk = (void *(*)())dlsym(h, "ZSTD_createDStream");
-    step = (decltype(step))dlsym(h, "ZSTD_decompressStream");
-    freeD = (decltype(freeD))dlsym(h, "ZSTD_freeDStream");
-    isErr = (decltype(isErr))dlsym(h, "ZSTD_isError");
-    if (!mk || !step || !freeD || !isErr || !(d = mk())) throw Error("cannot start the zstd decoder");
+    if (!d) throw Error("cannot start the zstd decoder");
   }
-  ~ZstdReader() override { if (d) freeD(d); }
+  ~ZstdReader() override { ZSTD_freeDStream(d); }
   size_t read(char *b, size_t n) override {
-    Out o{b, n, 0};
+    ZSTD_outBuffer o{b, n, 0};
     while (!o.pos) {
       if (ib.pos == ib.size && !eof) {
         ib = {buf, in.read(buf, sizeof buf), 0};
@@ -104,8 +92,8 @@ struct ZstdReader : Reader {
         if (last) throw Error("error while decompressing a zstd file (truncated)");
         return 0;
       }
-      last = step(d, &o, &ib);
-      if (isErr(last)) throw Error("error while decompressing a zstd file");
+      last = ZSTD_decompressStream(d, &o, &ib);
+      if (ZSTD_isError(last)) throw Error("error while decompressing a zstd file");
     }
     return o.pos;
   }
@@ -255,8 +243,8 @@ void download(const NarInfo &n) {
       Reader *r = &raw;
       const Str &z = n.compression;
       if (z == "xz") dec = std::make_unique<XzReader>(raw), r = dec.get();
-      else if (z == "zstd" && ZstdReader::available()) dec = std::make_unique<ZstdReader>(raw), r = dec.get();
-      else if (z == "bzip2" || z == "gzip" || z == "zstd" || z == "br") {
+      else if (z == "zstd") dec = std::make_unique<ZstdReader>(raw), r = dec.get();
+      else if (z == "bzip2" || z == "gzip" || z == "br") {
         prog = std::make_unique<HostPipe>(Strs{z == "br" ? "brotli" : z, "-dc"}, c.fd);
         dec = std::make_unique<FdReader>(prog->fd), r = dec.get();
       } else if (z != "none") throw Error("unknown compression '" + z + "'");

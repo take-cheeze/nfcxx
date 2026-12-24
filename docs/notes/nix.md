@@ -2,7 +2,9 @@
 
 `nfcxx nix ...` does what the `nix` command does with flakes, without root, without a daemon and without `/nix` on the host. The
 tool is `build/nfcnix` (C++20, `tools/nix`), built by the first run (`scripts/nfcxx-nix.rb`). It needs ninja, a C++20 compiler and the
-development files of libcrypto, SQLite and liblzma to build; `curl`, `git`, `tar` (and `unzip` for zip files) to run. Linux only.
+development files of libcrypto and liblzma to build. SQLite and zstd are the repository's own bundles (`scripts/setup-sqlite.rb`,
+`scripts/setup-zstd.rb`: pinned releases, compiled with the host's gcc and linked in), so the first build also needs `curl`, `unzip`
+and a network. `curl`, `git`, `tar` (and `unzip` for zip files) to run. Linux only.
 
 ```
 nfcxx nix run nixpkgs#hello
