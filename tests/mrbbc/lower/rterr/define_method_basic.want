@@ -1,1 +1,0 @@
-a dynamic send to a name the program does not use statically is not supported ('green?') (NotImplementedError)

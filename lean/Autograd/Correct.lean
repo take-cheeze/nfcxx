@@ -108,7 +108,7 @@ theorem args_lt {shp : Nat → Shape} {n : Nat} {op : Op} (h : opOk shp n op = t
     simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [Op.args, List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hx
     rw [hx]; exact h.1.1
-  | reshape s s' a | take bs k tb a | put bs k tb a =>
+  | reshape s s' a | take bs k tb a | put bs k tb a | drop bs m k b e post a | pad bs m k b e post a =>
     simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [Op.args, List.mem_cons, List.mem_singleton, List.not_mem_nil, or_false] at hx
     rw [hx]; exact h.1.1.1
@@ -788,6 +788,30 @@ theorem vjp_spec {st : St} (h : WfSt c st) {g k : Nat} {op : Op} (hg : g < st.ne
     rw [s2, push_A c h, v1, hD]
     simp only [tanOp]
     rw [hsn, hsa, dot_put bs n0 tb hx]
+  | drop bs m n0 b e post a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨⟨⟨ha, hsa⟩, hsn⟩, hx⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.pad bs m n0 b e post g)
+    have v1 : B c (push st (.pad bs m n0 b e post g)) st.next = tpad bs b n0 (B c st g) := by
+      rw [push_val c h]; simp only [evalOp]
+    obtain ⟨w2, _, _, s2⟩ := accum_step c w1 (a := a) (cv := st.next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨w2, ?_⟩
+    rw [s2, push_A c h, v1, hD]
+    simp only [tanOp]
+    rw [hsn, hsa, hx, dot_drop bs b n0 e post]
+  | pad bs m n0 b e post a =>
+    simp only [opOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨⟨⟨ha, hsa⟩, hsn⟩, hx⟩ := hok
+    simp only [vjp]
+    have w1 := push_wf c h (.drop bs m n0 b e post g)
+    have v1 : B c (push st (.drop bs m n0 b e post g)) st.next = tdrop bs b (B c st g) := by
+      rw [push_val c h]; simp only [evalOp]
+    obtain ⟨w2, _, _, s2⟩ := accum_step c w1 (a := a) (cv := st.next) (k := k) (Nat.lt_succ_self _) ha
+    refine ⟨w2, ?_⟩
+    rw [s2, push_A c h, v1, hD]
+    simp only [tanOp]
+    rw [hsn, hsa, hx, dot_pad bs b n0 e post]
   | rmaxsel sa t a y =>
     simp only [vjp]
     refine ⟨h, ?_⟩

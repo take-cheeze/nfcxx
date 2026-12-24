@@ -12,6 +12,10 @@
 #include <unistd.h>
 
 #include "nfcast_js.hpp"
+#ifdef NFCAST_JS_AOT  // built with the output of tools/nfcast-js-aot: what registers its tables (run.sh writes it)
+#include "nfcast_js_aot.hpp"
+void register_aot_tables();
+#endif
 
 static bool read_file(const std::string& path, std::string& out) {
   std::ifstream in(path, std::ios::binary);
@@ -57,6 +61,13 @@ static void set_up(State& S) {
   };
 }
 
+static void aot_set_up() {  // before the first State
+#ifdef NFCAST_JS_AOT
+  if (!getenv("NFCAST_JS_AOT_OFF")) register_aot_tables();
+  if (const char* seed = getenv("NFCAST_JS_AOT_STRESS")) nfcast::js::aot_stress = static_cast<std::uint32_t>(atol(seed));
+#endif
+}
+
 static int run_file(State& S, const std::string& file, const std::string& as, const std::string& module) {
   std::string src;
   if (!read_file(file, src)) {
@@ -66,6 +77,9 @@ static int run_file(State& S, const std::string& file, const std::string& as, co
   nfcast::js::Result r = S.exec(src, as);
   if (r.status != nfcast::js::Result::Error && !module.empty()) r = S.exec_module(module);
   fflush(stdout);
+#ifdef NFCAST_JS_AOT
+  if (getenv("NFCAST_JS_AOT_STATS")) fprintf(stderr, "aot: %d of %d functions lowered\n", nfcast::js::aot_stats.attached, nfcast::js::aot_stats.compiled);
+#endif
   if (r.status == nfcast::js::Result::Error) {
     fprintf(stderr, "Uncaught %s%s%s\n%s\n", r.exc_type.c_str(), r.exc_type.empty() ? "" : ": ", r.message.c_str(), r.stack.c_str());
     return 1;
@@ -76,6 +90,7 @@ static int run_file(State& S, const std::string& file, const std::string& as, co
 // --serve OUT ERR SECONDS (test262.py): each line of stdin, FILE<tab>AS<tab>MODULE, is run in a fork of this process, whose
 // State is set up and has run nothing; its output goes to the files OUT and ERR and its wait status to stdout.
 static int serve(const char* out, const char* err, unsigned seconds) {
+  aot_set_up();
   State S;
   set_up(S);
   std::string line;
@@ -122,6 +137,7 @@ int main(int argc, char** argv) {
     if (std::string(argv[i]) == "--as") as = argv[i + 1];
     else if (std::string(argv[i]) == "--module") module = argv[i + 1];
   }
+  aot_set_up();
   State S;
   set_up(S);
   return run_file(S, argv[1], as, module);

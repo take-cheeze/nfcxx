@@ -1,0 +1,1 @@
+- `-flto` on Path B no longer falls back to the plain objects for a program with an alias of a variable.
