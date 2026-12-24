@@ -94,4 +94,12 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
     $cg $o -o "$work/g.s" "$work/g.il" && $cc -o "$work/g" "$work/g.c" "$work/g.s" && $run "$work/g" 24 && ($run "$work/g" 32) 2>&1 | grep -q smashing && echo "ok $o" || echo "FAIL $o"
   done
 } > "$work/more" 2>&1; result "jump tables and the stack guard" "$work/more"
+if [ "$arch" = arm64_apple ] && [ -x build/pathb/cmake/bin/cpfe ]; then
+  # the emitter's part of the calling convention, against clang
+  for c in own qbe; do
+    d=$work/$c; mkdir -p "$d"
+    NFCXX_PATHB_CODEGEN=$c PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/abi.o" tests/pathb-cg/apple/abi.cpp > "$d/log" 2>&1
+    [ -s "$d/abi.s" ] && $cc -O1 -w -o "$d/abi" tests/pathb-cg/apple/abi.c "$d/abi.s" && $run "$d/abi" > "$d/out" && echo "ok $c" || { echo "FAIL $c"; tail -3 "$d/log" "$d/out"; }
+  done > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
+fi
 exit $fail

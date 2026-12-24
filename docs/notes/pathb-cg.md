@@ -106,8 +106,8 @@ blocks and joins, not loops. Two symbols may be names of one object (an alias). 
 - What is on the stack has its own size and alignment: a `char` takes one byte, and a structure of floats is packed. The variadic arguments
   are all there, in 8 bytes each, so `va_list` is one pointer and there is no area for the registers. An aggregate that is aligned on
   16 bytes may start at an odd register.
-- The caller extends an argument of 8 or 16 bits to 32 (`sb`, `ub`, `sh`, `uh` in the IL), and the callee its result. The emitter does not use
-  those types yet: it passes a `char` as a `w`, which is wrong for one that clang expects on the stack.
+- The caller extends an argument of 8 or 16 bits to 32 (`sb`, `ub`, `sh`, `uh` in the IL), and the callee its result. The SSA emitter uses
+  those types there (`Qbe.param_cls`); the older one (`--emitter=mruby`) passes a `w`, which is wrong for one on the stack.
 - A thread-local variable is a descriptor, and its address is what the function in there returns (`Tlv`, a call). The value numbering
   leaves one of them where one is enough.
 - No stack guard, as QBE has none there.
