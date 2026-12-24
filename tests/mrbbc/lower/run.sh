@@ -695,6 +695,19 @@ else
   fail=1
 fi
 
+# A method keeps its block in its frame only where something reads it from there: f copies nothing of %2, g's nested yield needs it.
+printf 'def f(x) = x\ndef g(x) = [x].map { |i| yield(i) }\n[f(1), g(2) { |v| v }]\n' > "$work/blkcopy.rb"
+if "$MRBC" -o "$work/blkcopy.rite" "$work/blkcopy.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" $RC_COUNTS "$work/blkcopy.rite" > "$work/blkcopy.ir" &&
+  awk -v rc="$RC_COUNTS" '/^\(function / { fn = $2; if (fn ~ /^"mrb_m[0-9]+"$/) reads[fn] = 0; next }
+       fn ~ /^"mrb_m[0-9]+"$/ && /%2[ )]/ { reads[fn]++ }
+       END { for (f in reads) { n++; if (reads[f]) r++ } exit !(rc != "" || (n == 2 && r == 1)) }' "$work/blkcopy.ir"; then
+  :
+else
+  echo "FAIL block copy: expected only the method whose nested block yields to keep its block"
+  fail=1
+fi
+
 # A method's function takes the count and the keyword flag in one word (argc << 2 | kw): its fourth and last parameter, and
 # a direct call passes the two as one constant.
 printf 'class C\n  def f(a, b = 2) = a + b\n  def g = f(1) + f(1, 3)\nend\nC.new.g\n' > "$work/argckw.rb"

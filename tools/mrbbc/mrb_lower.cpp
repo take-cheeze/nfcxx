@@ -4021,6 +4021,15 @@ bool body_params(const mrb::Irep &body, Params &p) {
   return (aspec >> 24) == 0;
 }
 
+// The KARGs of a method's named keywords, in the order declared: each names its keyword and the local that holds its value.
+std::vector<mrb::Insn> named_keywords(const mrb::Irep &method) {
+  std::vector<mrb::Insn> out;
+  for (const mrb::Insn &in : decode_lowered(method)) {
+    if (in.op == mrb::OP_KARG) out.push_back(in);
+  }
+  return out;
+}
+
 // REQ_KW: the required keywords of a body, in the order declared: the KARGs whose key no KEY_P tests first (an optional
 // keyword is KEY_P, its default, then KARG).
 std::vector<std::string> required_keywords(const mrb::Irep &body) {
@@ -6997,6 +7006,21 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.functions += out.str();
   }
   const std::string fc_sym_ty = sym_send_fn("") == "_i" ? "int" : "(ptr (const char))";
+  if (sh.find_and_call || sh.find_and_call_nb) {
+    // what the finder word asks for when no method is found: nothing, or one of the raises
+    std::ostringstream fc;
+    fc << "(function \"mrbbc_find_fail\" (ret void) (params (param %0 \"finder\" long)"
+       << " (param %1 \"dst\" (ptr (struct \"MV\"))) (param %2 \"sym\" " << fc_sym_ty << "))\n"
+       << "  (let %14 long (and long %0 (const long 6)))\n"
+       << "  (let %15 bool (eq long %14 (const long 2)))\n"
+       << "  (if %15 (then (eval (call void &\"" << sym_send_fn("mrbbc_no_method") << "\" %1 %2))))\n"
+       << "  (let %16 bool (eq long %14 (const long 4)))\n"
+       << "  (if %16 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %1 %2 (const int 0)))))\n"
+       << "  (let %17 bool (eq long %14 (const long 6)))\n"
+       << "  (if %17 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %1 %2 (const int 1)))))\n"
+       << "  (return))\n";
+    sh.functions += fc.str();
+  }
   if (sh.find_and_call) {
     std::ostringstream fc;
     fc << "(function \"mrbbc_find_and_call\" (ret int) (params (param %0 \"finder\" long)"
@@ -7010,13 +7034,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (if %13 (then\n"
        << "    (eval (call void &\"mrbbc_user_call_kw\" %10 %2 %3 %4 %6 %7))\n"
        << "  ) (else\n"
-       << "    (let %14 long (and long %0 (const long 6)))\n"
-       << "    (let %15 bool (eq long %14 (const long 2)))\n"
-       << "    (if %15 (then (eval (call void &\"" << sym_send_fn("mrbbc_no_method") << "\" %2 %5))))\n"
-       << "    (let %16 bool (eq long %14 (const long 4)))\n"
-       << "    (if %16 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %2 %5 (const int 0)))))\n"
-       << "    (let %17 bool (eq long %14 (const long 6)))\n"
-       << "    (if %17 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %2 %5 (const int 1)))))\n"
+       << "    (eval (call void &\"mrbbc_find_fail\" %0 %2 %5))\n"
        << "  ))\n"
        << "  (return %10))\n";
     sh.functions += fc.str();
@@ -7075,7 +7093,13 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (let %7 long (and long %6 (const long 15)))\n"
        << "  (let %8 long (cshr long %0 (const int 4)))\n"
        << "  (let %9 long (and long %8 (const long 3)))\n"
-       << "  (let %10 int (call int &\"mrbbc_find_and_call\" %5 %1 %2 %3 $\"nilb\" %4 %7 %9))\n"
+       // mrbbc_find_and_call's found case in place (most sends take this path); its other cases are the call's
+       << "  (let %25 long (and long %5 (const long 9)))\n"
+       << "  (let %10 int (call int &\"" << sym_send_fn("mrbbc_find_shared") << "\" %25 %1 %3 %4 %7 %9))\n"
+       << "  (let %26 bool (ne int %10 (const int -1)))\n"
+       << "  (if %26 (then\n"
+       << "    (eval (call void &\"mrbbc_user_call_kw\" %10 %2 %3 $\"nilb\" %7 %9))\n"
+       << "  ) (else (eval (call void &\"mrbbc_find_fail\" %5 %2 %4))))\n"
        // NB_SEND0 (bit 11): no method found runs the builtin (meta >> 12) of dst into dst
        << "  (let %16 long (and long %0 (const long 2048)))\n"
        << "  (let %17 bool (ne long %16 (const long 0)))\n"
@@ -7372,6 +7396,75 @@ void scope_singleton_constants(mrb::Irep &irep, unsigned &site) {
 void scope_object_singleton_constants(mrb::Module &module) {
   unsigned site = 0;
   scope_singleton_constants(module.root, site);
+}
+
+namespace {
+// The operands of an instruction that name a register, a bit each.
+unsigned register_operands(int op) {
+  switch (op) {
+    case mrb::OP_NOP: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_CALL: case mrb::OP_ENTER: case mrb::OP_KEYEND:
+    case mrb::OP_RETSELF: case mrb::OP_RETNIL: case mrb::OP_RETTRUE: case mrb::OP_RETFALSE: case mrb::OP_ALIAS:
+    case mrb::OP_UNDEF: case mrb::OP_DEBUG: case mrb::OP_ERR: case mrb::OP_EXT1: case mrb::OP_EXT2: case mrb::OP_EXT3:
+    case mrb::OP_STOP:
+      return 0;
+    case mrb::OP_MOVE: case mrb::OP_RESCUE: case mrb::OP_GETIDX0: case mrb::OP_ADDILV: case mrb::OP_SUBILV:
+    case mrb::OP_ARRAY2: case mrb::OP_AREF: case mrb::OP_ASET:
+      return 3;
+    default:
+      return 1;
+  }
+}
+
+// `def f = expr` (no parentheses) declares no local for the method's block, though super and the blocks below read R(1) for it:
+// its temporaries move up by one, which is the bytecode of `def f() = expr`.
+void reserve_block_register(mrb::Irep &irep) {
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  if (irep.nlocals == 1 && !insns.empty() && insns[0].op == mrb::OP_ENTER && insns[0].args[0] == 0) {
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      // (the MOVE of R(1) to the block register of the super after it: the block, not a temporary)
+      const bool block = in.op == mrb::OP_MOVE && in.args[1] == 1 && i + 1 < insns.size() &&
+                         insns[i + 1].op == mrb::OP_SUPER &&
+                         in.args[0] == block_reg(insns[i + 1].args[0], insns[i + 1].args[1] & 0x0f, insns[i + 1].args[1] >> 4);
+      const unsigned regs = register_operands(in.op);
+      std::size_t at = in.pc + 1;
+      for (unsigned k = 0; k < 2 && (regs >> k) != 0; ++k) {
+        const bool wide = in.ext == 3 || in.ext == static_cast<int>(k) + 1;
+        const std::uint32_t r = in.args.at(k);
+        if (r != 0 && !(block && k == 1)) {
+          if (r + 1 > (wide ? 0xffffu : 0xffu))
+            throw Refused("refused: a def without parentheses of this many registers is not lowered yet");
+          if (wide) irep.iseq.at(at) = static_cast<std::uint8_t>((r + 1) >> 8);
+          irep.iseq.at(at + (wide ? 1 : 0)) = static_cast<std::uint8_t>(r + 1);
+        }
+        at += wide ? 2 : 1;
+      }
+    }
+    irep.nlocals = 2;
+    irep.nregs += 1;
+    if (irep.has_lv) irep.lv.insert(irep.lv.begin(), "");
+  }
+  for (mrb::Irep &child : irep.reps) reserve_block_register(child);
+}
+
+// A zsuper of a method with keywords: codegen.c clears the block that ARGARY puts in R[a+2] (a LOADNIL right after it).
+void keep_zsuper_blocks(mrb::Irep &irep) {
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
+    if (insns[i].op != mrb::OP_ARGARY || ((insns[i].args[1] >> 4) & 1) == 0) continue;
+    std::size_t j = i + 1;
+    while (j + 1 < insns.size() && ext_prefix(insns[j])) ++j;
+    if (insns[j].op != mrb::OP_LOADNIL || insns[j].args[0] != insns[i].args[0] + 2) continue;
+    for (std::size_t pc = insns[i + 1].pc; pc < insns[j].pc + insns[j].len; ++pc)
+      irep.iseq.at(pc) = static_cast<std::uint8_t>(mrb::OP_NOP);
+  }
+  for (mrb::Irep &child : irep.reps) keep_zsuper_blocks(child);
+}
+}  // namespace
+
+void repair_super_blocks(mrb::Module &module) {
+  reserve_block_register(module.root);
+  keep_zsuper_blocks(module.root);
 }
 
 std::size_t kernel_calls_as_self_calls(mrb::Module &module) {
