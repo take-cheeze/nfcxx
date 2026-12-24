@@ -35,3 +35,16 @@ SyntaxError
 3 2
 {"y":"2026","m":"12"} {"y":"2026","m":"12"} true 12.2026
 SyntaxError
+2,2
+3,3 1 1
+9,9,9,9,9,9,9,9
+4 4
+-1 undefined
+set 1
+old new
+,NaN,5,5
+not-equal timed-out
+1 1 0 1
+woken 0 ok
+woken 0 ok
+woken 1 ok

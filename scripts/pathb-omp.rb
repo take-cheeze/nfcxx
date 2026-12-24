@@ -7,7 +7,7 @@
 # KIND parallel: args NUM_THREADS; becomes GOMP_parallel(fn, data, NUM_THREADS, 0). KIND task: args IF FLAGS DEPEND PRIORITY; becomes
 # GOMP_task(fn, data, 0, size, align, IF, FLAGS, DEPEND, PRIORITY, 0). KIND taskloop: args FLAGS NUM PRIORITY N RANGE; becomes
 # GOMP_taskloop, whose tasks each run a part of the iterations 0 to N: libgomp puts its bounds at the start of the data, which the code
-# finds in the object RANGE. KIND teams: args NUM_TEAMS THREAD_LIMIT; becomes GOMP_teams_reg. KIND target: args DEPEND; becomes
+# finds in the object RANGE. KIND teams: args NUM_TEAMS THREAD_LIMIT; becomes GOMP_teams_reg. KIND target: args DEPEND [THREAD_LIMIT]; becomes
 # GOMP_target_ext without anything mapped, which runs fn on the host. fn is NAME._omp_fn.N, a static function of the unit. data is
 # an object in the frame of the function around the construct (libgomp copies a task's): the address of each shared variable the
 # code uses (MODE shared), the value of each one it gets a copy of (copy; refcopy: of what a reference refers to, whose type, size and
@@ -230,6 +230,7 @@ module PathbOmp
     # f (taken apart) without its constructs, and the functions made of them. The innermost is done first: the code around it
     # then has only its call, and names in it still mean what its own outer list says.
     def outline(f)
+      track!(f)
       made = []
       top = f.name
       tag = 0
@@ -250,6 +251,35 @@ module PathbOmp
       code_of(f).each { |c| PathbOmp.each_form(c) { |y| y.reject! { |z| PathbOmp.head(z) == "omp-directive" } } }
       keep_ids!(f)
       made
+    end
+
+    # (omp-track SLOT FLAG): each store to SLOT sets the int FLAG (lastprivate(conditional: x)). (omp-track-ref SLOT FLAG): to the object
+    # whose address is in SLOT.
+    def track!(f)
+      flags = {}
+      refs = {}
+      code_of(f).each do |c|
+        PathbOmp.each_form(c) do |y|
+          y.reject! { |z| (to = { "omp-track" => flags, "omp-track-ref" => refs }[PathbOmp.head(z)]) && (to[z[1]] = z[2]) }
+        end
+      end
+      return if flags.empty?
+      code_of(f).each do |c|
+        PathbOmp.each_form(c) do |y|
+          next unless y[0] == "let" && y[3].is_a?(Array)
+          from = %w[load load.v].include?(y[3][0]) ? refs[y[3][2]] : y[3][0] == "bitcast" ? flags[y[3][2]] : nil
+          flags[y[1]] = from if from
+        end
+      end
+      code_of(f).each do |c|
+        PathbOmp.each_form(c) do |y|
+          (y.size - 1).downto(0) do |i|
+            z = y[i]
+            next unless z.is_a?(Array) && %w[store store.v copy].include?(z[0]) && flags[z[2]]
+            y.insert(i + 1, ["store", "int", flags[z[2]], %w[const int 1]])
+          end
+        end
+      end
     end
 
     def code_of(f) = [f.body, *f.pads.values.map(&:last), *f.nodes.map(&:last)]
@@ -307,6 +337,29 @@ module PathbOmp
       n
     end
 
+    # Does task x only read the shared scalar a, whose address nothing takes and which only the code around the task writes? The task then
+    # gets its value, as with gcc: programs rely on that where a task reads the variable of the loop that makes the tasks.
+    def only_read?(f, x, a, type)
+      return false unless a.start_with?("$") && (type.is_a?(String) || PathbOmp.head(type) == "ptr")
+      ok = true
+      walk = lambda do |y, inside|       # inside: in x, or in a construct that x is not in
+        next unless ok && y.is_a?(Array)
+        h = y[0]
+        next if h == "outer" || PathbOmp::FACTS.include?(h)
+        inside = y.equal?(x) || !within?(y, x) if h == "omp-outline" && !inside
+        y.each_with_index do |z, i|
+          if z == a
+            ok &&= (h == "load" && i == 2) || (h == "store" && i == 2 && !inside) || (h == "copy" && i == 3)
+          elsif z.is_a?(Array) then walk.call(z, inside)
+          end
+        end
+      end
+      walk.call(code_of(f), false)
+      ok
+    end
+
+    def within?(y, x) = y.equal?(x) || (y.is_a?(Array) && y.any? { |z| within?(z, x) })
+
     # n (piece) made to take its data from its parameter; the statements that call it
     def region(f, x, n, made)
       _, kind, args, _, outer, eh, = x
@@ -327,6 +380,7 @@ module PathbOmp
       fields = []         # [operand, how, type, size, align]: how is addr, copy or value
       map = {}            # operand => the object in the new function
       range = kind == "taskloop" ? args[5] : nil
+      event = kind == "task" ? args[5] : nil      # detach(EVENT): libgomp writes the event at the start of the data
       used[range] = true if range
       used.each_key do |a|
         v = vars[a]
@@ -338,6 +392,8 @@ module PathbOmp
           fields << [a, :refobject, v[8], v[9].to_i, v[10].to_i, [v[3], v[7]]]
         elsif v && v[2] == "object"
           fields << [a, :object, v[3], v[4].to_i, v[5].to_i, v[7]]
+        elsif v && v[2] == "shared" && kind == "task" && only_read?(f, x, a, v[3])
+          fields << [a, :copy, v[3], v[4].to_i, v[5].to_i]
         elsif v && v[2] != "shared"
           return refuse("the construct takes a copy of `#{v[6].delete('"')}`, whose class has a constructor, destructor or copy operation of its own: name it in `firstprivate` or `shared`") if v[2] == "nocopy"
           fields << [a, :copy, v[3], v[4].to_i, v[5].to_i]
@@ -367,7 +423,8 @@ module PathbOmp
       entry = []
       objects = []
       data = "\"omp.data.#{@count - 1}\""
-      fields.sort_by! { |fd| fd[1] == :range ? -1000 : -fd[4] }
+      fields << [event, :room, "unsigned_long", 8, 8] if event && fields.none? { |fd| fd[0] == event }
+      fields.sort_by! { |fd| fd[0] == event ? -2000 : fd[1] == :range ? -1000 : -fd[4] }
       fields.each do |a, how, t, size, align, ref|
         off = (off + align - 1) / align * align
         total_align = [total_align, align].max
@@ -379,6 +436,7 @@ module PathbOmp
           entry << ["let", p2, ["ptr", t], ["offset", arg, off.to_s]]
           n.slots << slots[a]
           entry << ["copy", size.to_s, a, p2, align.to_s]
+        elsif how == :room then before.pop
         elsif how == :ref
           from = id
           before << ["let", from, ref, ["load", ref, a]] << ["copy", size.to_s, p1, from, align.to_s]
@@ -457,13 +515,16 @@ module PathbOmp
              when "parallel" then ["GOMP_parallel", fn, ptr, args[1], %w[const unsigned_int 0]]
              when "teams" then ["GOMP_teams_reg", fn, ptr, args[1], args[2], %w[const unsigned_int 0]]
              when "target"
-               none = "\"omp.args.#{@count - 1}\""       # its list of arguments: only the end
-               f.slots << ["slot", none, "long", "8", "8"]
-               before << ["store", "long", "$#{none}", %w[const long 0]]
+               none = "\"omp.args.#{@count - 1}\""       # its list of arguments: the thread limit, for any device, and the end
+               limit = args[2] ? [["const", "long", ((2 << 8) | (1 << 7)).to_s], args[2]] : []
+               f.slots << ["slot", none, ["array", (limit.size + 1).to_s, "long"], (8 * (limit.size + 1)).to_s, "8"]
+               [*limit, %w[const long 0]].each_with_index do |v, k|
+                 before << ["let", at = id, %w[ptr long], ["offset", "$#{none}", (8 * k).to_s]] << ["store", "long", at, v]
+               end
                ["GOMP_target_ext", %w[const int -1], fn, %w[const unsigned_long 0], ptr, null, null, %w[const unsigned_int 0], args[1], "$#{none}"]
              when "taskloop"
                ["GOMP_taskloop", fn, ptr, copier, *ext, args[1], args[2], args[3], %w[const long 0], args[4], %w[const long 1]]
-             else ["GOMP_task", fn, ptr, copier, *ext, args[1], args[2], args[3], args[4], null]
+             else ["GOMP_task", fn, ptr, copier, *ext, args[1], args[2], args[3], args[4], event || null]
              end
       before << ["eval", ["call", "void", "&\"#{call[0]}\"", *call[1..]]]
       before

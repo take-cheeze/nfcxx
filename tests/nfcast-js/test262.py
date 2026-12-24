@@ -6,7 +6,7 @@ and in strict mode (unless its flags say otherwise) and passes only when every r
 
 DRIVER is the built tests/nfcast-js/driver (NFCAST_JS_KEEP=dir tests/nfcast-js/run.sh leaves one in dir). The summary lists
 the share passing per directory; --out writes each file's verdict. A test that needs a host hook the driver has not
-($262.createRealm, $262.agent) is listed apart, as not measurable. Not part of run.sh: test262 is not vendored.
+($262.agent, $262.IsHTMLDDA) is listed apart, as not measurable. Not part of run.sh: test262 is not vendored.
 """
 import argparse, collections, functools, json, multiprocessing, os, re, signal, subprocess, sys, tempfile
 
@@ -15,7 +15,7 @@ META = re.compile(r'/\*---(.*?)---\*/', re.S)
 
 def meta_of(src):
     m = META.search(src)
-    text = m.group(1) if m else ''
+    text = re.sub('\r\n?', '\n', m.group(1)) if m else ''
     def items(key):
         k = re.search(r'^\s*' + key + r':\s*(.*?)(?=^\s*\w[\w-]*:|\Z)', text, re.S | re.M)
         if not k:
@@ -49,13 +49,13 @@ def start_worker(driver, root, timeout, tmpdir):
 
 def run_one(path):
     root = W['root']
-    with open(path, encoding='utf-8', errors='replace') as f:
+    with open(path, encoding='utf-8', errors='replace', newline='') as f:  # its CRs are part of what it tests
         src = f.read()
     meta = meta_of(src)
     flags = meta['flags']
     rel = os.path.relpath(path, os.path.join(root, 'test'))
-    if re.search(r'\$262\.(createRealm|agent|IsHTMLDDA|AbstractModuleSource)', src) or 'CanBlockIsFalse' in flags or 'CanBlockIsTrue' in flags:
-        return rel, 'unmeasurable', '$262'  # the driver's $262 has no other realms or agents
+    if re.search(r'\$262\.(agent|IsHTMLDDA|AbstractModuleSource)', src) or 'CanBlockIsFalse' in flags or 'CanBlockIsTrue' in flags:
+        return rel, 'unmeasurable', '$262'  # the driver's $262 has no agents
     module = 'module' in flags
     harness = []
     if 'raw' not in flags:
@@ -65,8 +65,8 @@ def run_one(path):
     modes = [False] if 'noStrict' in flags or 'raw' in flags or module else [True] if 'onlyStrict' in flags else [False, True]
     for strict in modes:
         # A module test: the harness as a script, then the file itself as a module (its imports are relative to it).
-        text = ('"use strict";\n' if strict else '') + '\n'.join(harness) + '\n' + ('' if module else src)
-        with open(W['src'], 'w', encoding='utf-8', errors='surrogatepass') as f:
+        text = ('"use strict";\n' if strict else '') + ''.join(h + '\n' for h in harness) + ('' if module else src)
+        with open(W['src'], 'w', encoding='utf-8', errors='surrogatepass', newline='') as f:
             f.write(text)
         W['proc'].stdin.write(('%s\t%s\t%s\n' % (W['src'], W['src'] if module else path, path if module else '')).encode())
         W['proc'].stdin.flush()

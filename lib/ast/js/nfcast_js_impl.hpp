@@ -172,6 +172,9 @@ struct Prop {
   Value v;  // the value, or (P_ACCESSOR) an Accessor
 };
 
+// A private member's: no integrity level reaches it.
+inline bool is_private(const Prop& p) { return p.key->gk == G_SYM && static_cast<Symbol*>(p.key)->priv; }
+
 struct Object : GcObj {
   Class cls = C_OBJECT;
   bool extensible = true;
@@ -190,7 +193,16 @@ struct Array : Object {
   bool frozen = false;  // Object.freeze: the elements and the length are read-only
   bool fixed_len = false;  // the length is read-only: no element past it can be added
   bool sealed = false;  // Object.seal: the elements cannot be deleted
+  bool mapped = false;  // MapArgs
 };
+
+struct Cell;
+// MAPPED_ARGS: an arguments object whose first elements are the function's parameters. It is `sparse`, so that nothing but
+// the property operations touches the elements; those bring them up to date with sync_args and write through.
+struct MapArgs : Array {
+  std::vector<Cell*> map;  // by index, null once cut off
+};
+void sync_args(Array* a);
 
 // A BigInt value (nfcast_js_bigint.cpp): the magnitude in 32-bit limbs, least significant first.
 struct BigIntObj : GcObj {
@@ -232,28 +244,30 @@ struct IterObj : Object {
 enum Op : std::uint8_t {
 #define NFCAST_JS_OPS(X)                                                                                                     \
   X(PUSH_CONST) X(PUSH_INT) X(PUSH_UNDEF) X(PUSH_NULL) X(PUSH_TRUE) X(PUSH_FALSE) X(PUSH_THIS)                              \
-  X(POP) X(DUP) X(DUP2) X(SWAP) X(ROT3) X(ROT4)                                                                              \
+  X(POP) X(DUP) X(DUP2) X(PICK) X(SWAP) X(ROT3) X(ROT4)                                                                              \
   X(GET_LOCAL) X(GET_CELL) X(SET_LOCAL) X(SET_CELL) X(INIT_LOCAL) X(INIT_CELL) X(INIT_SLOT) X(NEW_CELL) X(FRESH_CELL) X(NOP) \
   X(GET_UPVAL) X(SET_UPVAL) X(GET_GLOBAL) X(SET_GLOBAL) X(DEF_GLOBAL) X(DECL_GLOBAL) X(TYPEOF_GLOBAL)                       \
   X(GET_PROP) X(SET_PROP) X(GET_ELEM) X(SET_ELEM) X(GET_METHOD) X(GET_METHOD_ELEM) X(DELETE_PROP) X(DELETE_ELEM)            \
-  X(GET_SUPER) X(GET_SUPER_METHOD) X(GET_SUPER_ELEM) X(SET_SUPER) X(SET_SUPER_ELEM) X(PUSH_NEW_TARGET) \
+  X(GET_SUPER) X(GET_SUPER_METHOD) X(GET_SUPER_ELEM) X(SUPER_BASE) X(SET_SUPER) X(SET_SUPER_ELEM) X(PUSH_NEW_TARGET) \
   X(ADD) X(SUB) X(MUL) X(DIV) X(MOD) X(POW) X(BAND) X(BOR) X(BXOR) X(SHL) X(SHR) X(USHR)                                    \
   X(EQ) X(NE) X(SEQ) X(SNE) X(LT) X(LE) X(GT) X(GE) X(IN) X(INSTANCEOF)                                                      \
-  X(NOT) X(NEG) X(PLUS) X(BNOT) X(TYPEOF) X(INC) X(DEC) X(TONUM) X(TOSTR)                                                    \
+  X(NOT) X(NEG) X(PLUS) X(BNOT) X(TYPEOF) X(INC) X(DEC) X(TONUM) X(TOSTR) X(CONCAT)                                                    \
   X(JMP) X(JMP_F) X(JMP_T) X(JMP_F_KEEP) X(JMP_T_KEEP) X(JMP_NN_KEEP) X(OPT_JMP)                                             \
-  X(CALL) X(NEW) X(CALL_SPREAD) X(NEW_SPREAD) X(SUPER_CALL) X(SUPER_CALL_SPREAD) X(RETURN) X(RETURN_UNDEF) X(THROW)          \
+  X(CALL) X(NEW) X(CALL_SPREAD) X(NEW_SPREAD) X(SUPER_PARENT) X(SUPER_CALL) X(SUPER_CALL_SPREAD) X(RETURN) X(RETURN_UNDEF) X(THROW)          \
   X(NEW_OBJECT) X(NEW_ARRAY) X(ARRAY_PUSH) X(ARRAY_HOLE) X(ARRAY_SPREAD) X(TO_ARRAY) X(SLICE_FROM)                           \
   X(INIT_PROP) X(INIT_ELEM) X(DEFINE_MEMBER) X(OBJ_SPREAD) X(SET_PROTO) X(OBJ_REST) X(CHECK_OBJ)                             \
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
-  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(TO_OBJECT) \
+  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(DECL_EVAR) X(FRAME_THIS) X(INIT_THIS) X(TO_OBJECT) \
   X(ADELEG_CALL) X(ADELEG_END) X(ADELEG_CAUGHT) \
   X(JF_LT) X(JF_LE) X(JF_GT) X(JF_GE) X(INC_LOCAL) X(INC_CELL) X(TO_KEY) X(GDECL) X(INIT_LEX) X(IS_THROW) X(DELETE_GLOBAL)                                                      \
   /* Fused pairs (Compiler::fuse): the first instruction of a pair, rewritten to do the work of both when that needs no  \
      more than a look at the operands; the second one stays where it was and is skipped then, and run as it is otherwise. */ \
   X(PUT_LOCAL) X(GET_LOCAL2) X(LOCAL_PROP) X(LOCAL_METHOD) X(THIS_PROP)                                                      \
-  X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT)
+  X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT) \
+  X(MUL_INT) X(MOD_INT) X(ADD_PUT) X(LOCALS_JF_LT) X(LOCAL_INT_JF_LT) X(LOCALS_ELEM) X(PUT_PROP) X(LOCALS_IN_JF) \
+  X(AOT) /* an entry of the function's lowered code (FuncAot), written over the instruction that was there */
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -272,6 +286,24 @@ struct UpvalDesc {
   int index;
 };
 
+struct RegexProg;
+struct FuncProto;
+struct Frame;
+struct StateImpl;
+
+// Lowered code (nfcast_js_aot.hpp): a C++ function that runs a frame from the instruction AT until control leaves it.
+enum AotExit : int {
+  A_INTERP,  // the evaluator runs the instruction at f->pc (the original one, where an entry was written over it)
+  A_RELOAD,  // another frame is on top: go on there
+  A_THROW,   // an exception is pending
+  A_RETURN   // the function returned aot_ret
+};
+typedef int (*AotFn)(StateImpl& I, Frame* f, int at);
+struct FuncAot {
+  AotFn fn = nullptr;
+  std::vector<std::uint8_t> ops;  // the original opcodes
+};
+
 struct FuncProto : GcObj {
   std::vector<Ins> code;
   std::vector<int> lines;  // per instruction
@@ -283,7 +315,11 @@ struct FuncProto : GcObj {
   int length = 0;             // the function's `length`
   int nlocals = 0;
   int max_stack = 0;
-  int rest_slot = -1, args_slot = -1, self_slot = -1;
+  int need = 0;  // the stack slots a call must find free after its arguments' start
+  std::vector<int> mapped_params;  // MAPPED_ARGS: the parameters the arguments object shares
+  bool builtin = false;   // the prelude's
+  bool unmapped = false;  // its parameter list is not simple: `arguments` is as in strict code
+  int rest_slot = -1, args_slot = -1, self_slot = -1, this_slot = -1;  // this_slot: DERIVED_THIS
   std::uint8_t fkind = F_NORMAL;
   bool strict = false;
   bool is_script = false;
@@ -294,16 +330,23 @@ struct FuncProto : GcObj {
     std::vector<int> names;        // consts
     std::vector<UpvalDesc> where;  // each name's cell: a local slot of this function, or one of its upvalues
     std::vector<std::uint8_t> kinds;
-    bool global_code = false, in_function = false, super_prop = false;
+    std::vector<int> levels;         // the scope each name is in, 0 the innermost
+    std::vector<std::uint8_t> own;   // 1: a variable of the function the call is in, 2: a lexical one
+    std::vector<std::pair<int, int>> withs;  // scopes with an object: the level and the name of the variable holding it
+    int evars = -1;                  // EVAL_VARS: the name of the variable holding the object for the eval's own variables
+    bool global_code = false, in_function = false, super_prop = false, super_call = false, no_arguments = false;
     std::unordered_map<std::u16string, FuncProto*> cache;  // EVAL_CACHE: what the site has evaluated, compiled (a damage formula, over and over)
     std::vector<int> param_names;  // a site in a parameter's default: the names a `var` of the eval may not take
   };
   std::vector<EvalSite> eval_sites;
+  std::unordered_map<int, RegexProg*> regexes;  // by instruction: the programs of the regular expression literals that ran
   Str* name = nullptr;
+  Str* label = nullptr;  // for a stack trace, when it has no name: the property it was first assigned to
   std::shared_ptr<std::string> filename;
   std::shared_ptr<std::string> referrer;  // the file an import() in this code is relative to (an eval's code: its caller's)
   std::shared_ptr<std::string> source;  // with src_pos / src_end, the function's text for toString
   int src_pos = -1, src_end = -1;
+  std::unique_ptr<FuncAot> aot;  // set when a registered table has this function's code
 };
 
 struct Ast;
@@ -320,6 +363,7 @@ struct ModuleCode {
 struct Function : Object {
   std::uint8_t fkind = F_NORMAL;
   bool ctor = true;           // F_NATIVE: `new` may call it
+  std::uint16_t realm = 0;    // REALM
   bool materialized = false;  // `length`, `name` and `prototype` are made at the first property operation on the function
   FuncProto* code = nullptr;
   std::vector<Cell*> upvals;
@@ -335,7 +379,8 @@ struct Function : Object {
 };
 
 // What the caller does with a frame's result.
-enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF };
+// R_REALMS: R_NORMAL where there is more than one realm, for the return to go the way that enters the caller's.
+enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF, R_REALMS };
 
 // A compiled regular expression (nfcast_js_regex.cpp).
 // The most elements an array holds (dense: 1 GB of them): more is a RangeError, not a failed allocation.
@@ -349,15 +394,18 @@ void regex_free(RegexProg* p);
 int regex_groups(const RegexProg* p);  // with group 0
 const std::vector<std::pair<std::u16string, int>>& regex_names(const RegexProg* p);
 // A match starting exactly at AT: CAPS gets each group's start and end (-1: it did not take part).
-bool regex_match(const RegexProg* p, const std::u16string& s, std::size_t at, std::vector<int>& caps);
-bool regex_search(const RegexProg* p, const std::u16string& s, std::size_t from, bool sticky, std::vector<int>& caps);
+bool regex_search(RegexProg* p, const std::u16string& s, std::size_t from, bool sticky, std::vector<int>& caps);
 
 struct ArrayBufferObj : Object {
   std::vector<std::uint8_t> bytes;
   bool detached = false;
+  bool immutable = false;
   bool shared = false;     // a SharedArrayBuffer: it grows instead of resizing and is never detached
   double max_length = -1;  // resizable up to this many bytes; -1: fixed
 };
+
+// The element kinds of a typed array; the last two hold BigInts.
+enum TaKind : std::uint8_t { K_I8, K_U8, K_U8C, K_I16, K_U16, K_I32, K_U32, K_F32, K_F64, K_F16, K_I64, K_U64, K_COUNT };
 
 struct TypedArrayObj : Object {
   ArrayBufferObj* buf = nullptr;
@@ -366,6 +414,13 @@ struct TypedArrayObj : Object {
   std::uint8_t kind = 0;
 };
 
+// Whether O may lose its extensibility: a typed array whose elements can come and go may not.
+inline bool ta_fixed_length(Object* o) {
+  if (o->cls != C_TYPEDARRAY) return true;
+  TypedArrayObj* t = static_cast<TypedArrayObj*>(o);
+  return t->length >= 0 && (t->buf->max_length < 0 || t->buf->shared);
+}
+
 struct DataViewObj : Object {
   ArrayBufferObj* buf = nullptr;
   std::size_t offset = 0;
@@ -373,7 +428,9 @@ struct DataViewObj : Object {
 };
 
 // nfcast_js_typed.cpp: a typed array's length now (0 when detached or out of bounds) and its elements.
+bool ta_out_of_bounds(TypedArrayObj* t);
 std::size_t ta_length(Object* o);
+bool ta_can_freeze(Object* o);  // no elements now nor later, or an immutable buffer
 bool ta_get_index(StateImpl& I, Object* o, std::uint32_t i, Value& out);  // false: no such element
 bool ta_put_index(StateImpl& I, Object* o, std::uint32_t i, Value v);  // false: the conversion threw
 void init_lib_typed(StateImpl& I);
@@ -381,6 +438,8 @@ void init_lib_typed(StateImpl& I);
 struct RegexObj : Object {
   RegexProg* prog = nullptr;
   Str *source = nullptr, *flags = nullptr;
+  bool subclass = false;  // made for a new.target other than RegExp: compile() refuses it
+  std::uint16_t realm = 0;  // as it refuses one of another realm
 };
 
 // What OP_GDECL does with a top-level name of a script (GlobalDeclarationInstantiation): first the checks of every name,
@@ -413,6 +472,7 @@ struct GenObj : Object {
     Value v, resolve, reject;
   };
   bool agen = false;
+  bool yielding = false;  // an async generator's: suspended at a yield (not in a yield*)
   bool awaiting = false;  // suspended at an await (not at a yield): a settled promise resumes it, not a request
   std::vector<Request> queue;
 };
@@ -453,9 +513,79 @@ struct U16Hash {
   }
 };
 
-struct StateImpl {
+// REALM: a global object with its own built-ins. StateImpl has those of the running code as its base; the others wait in
+// StateImpl::realms, and entering a function of another realm swaps them (enter_realm).
+struct Intrinsics {
+  bool has_temporal = false;  // see want_temporal
+  Object *global = nullptr, *object_proto = nullptr, *function_proto = nullptr, *array_proto = nullptr, *error_proto = nullptr,
+         *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr, *bigint_proto = nullptr,
+         *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr,  // the array iterators'
+         *map_iter_proto = nullptr, *set_iter_proto = nullptr, *string_iter_proto = nullptr;
+  std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
+  // THROWER: %ThrowTypeError%, and the accessor made of it that every strict arguments object has as `callee`.
+  Function* thrower = nullptr;
+  Accessor* thrower_acc = nullptr;
+  // SCRIPT_LEX: the scripts' top-level let, const and class: names all scripts see that are not the global object's
+  // properties. A value still uninit is in its dead zone; a const has no P_WRITABLE. Entries are never removed.
+  Object* lexicals = nullptr;
+  Object* array_fn = nullptr;  // the Array constructor
+  bool object_proto_indexed = false;  // Object.prototype or Array.prototype got an index property: holes may inherit
+  Value string_values;
+  Value array_values;  // Array.prototype.values, an arguments object's Symbol.iterator
+  std::uint32_t objproto_gen = 1, objproto_seen = 0;
+  bool objproto_indexed = false;
+  // what generator, async and async generator functions inherit from (%GeneratorFunction.prototype% and the like)
+  Object *generator_function_proto = nullptr, *async_function_proto = nullptr, *async_generator_function_proto = nullptr;
+  Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
+  Object* date_proto = nullptr;
+  Function* proxy_fn = nullptr;  // the Proxy constructor
+  Function* eval_fn = nullptr;  // the intrinsic eval: a call written eval(...) that reaches it is a direct eval
+  Object *arraybuffer_proto = nullptr, *sharedbuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
+  std::vector<Object*> typed_protos, typed_ctors;
+  Object* generics = nullptr;  // the prelude's array methods for receivers that are not arrays
+  struct RxWatch {
+    Str* key;
+    GcObj* fn;
+    std::uint32_t at;  // where the property is in RegExp.prototype's list
+  };
+  // RegExp.$1, lastMatch and the rest: the string and the captures of the last match, and RegExp.input as assigned.
+  Str *rx_last = nullptr, *rx_input = nullptr;
+  std::vector<int> rx_last_caps;
+  std::vector<RxWatch> rx_orig;  // see PRISTINE (nfcast_js_regex.cpp)
+  // Calls F with every Object* field (the vectors' too), in an order that is the same for every realm.
+  template <class F>
+  void each_object(F f) {
+    Object** fields[] = {&global, &object_proto, &function_proto, &array_proto, &error_proto, &string_proto, &number_proto, &boolean_proto,
+                         &symbol_proto, &bigint_proto, &map_proto, &set_proto, &iter_proto, &map_iter_proto, &set_iter_proto, &string_iter_proto,
+                         &lexicals, &array_fn, &generator_function_proto, &async_function_proto, &async_generator_function_proto,
+                         &generator_proto, &async_generator_proto, &regexp_proto, &date_proto, &arraybuffer_proto, &sharedbuffer_proto,
+                         &typed_proto, &dataview_proto, &generics};
+    for (Object** p : fields) f(*p);
+    for (auto& e : error_protos) f(e.second);
+    for (Object*& p : typed_protos) f(p);
+    for (Object*& p : typed_ctors) f(p);
+  }
+};
+
+struct StateImpl : Intrinsics {
   State& S;
   explicit StateImpl(State& s) : S(s) {}
+  std::vector<std::unique_ptr<Intrinsics>> realms;  // empty while there is one realm; the running realm's place is stale
+  int realm = 0;                                    // which one runs
+  void enter_realm(int to);
+  int new_realm();  // makes one and returns its number; the running one stays
+  bool foreign_array(Value v);  // V is the Array of another realm
+  int realm_of(Object* fn);  // GetFunctionRealm; -1: a revoked proxy
+  Intrinsics& intrinsics(int r) { return r == realm ? *this : *realms[r]; }
+  Object* counterpart(Object* o, int r);  // the built-in object of realm R that O is in the running one
+  struct KeepRealm {  // back to the realm that runs now when the scope is left
+    StateImpl& I;
+    int was;
+    explicit KeepRealm(StateImpl& i) : I(i), was(i.realm) {}
+    ~KeepRealm() {
+      if (I.realm != was) I.enter_realm(was);
+    }
+  };
 
   // ---- heap ----
   GcObj* heap = nullptr;
@@ -505,51 +635,41 @@ struct StateImpl {
   Frame* frames = nullptr;
   Frame* fp = nullptr;  // the running frame; frames (the sentinel) when none
   Frame* frames_end = nullptr;
+  Frame* deepest = nullptr;  // the last frame a call may be made from (max_depth when the run was entered)
   std::vector<Handler> handlers;
   int run_depth = 0;
   bool has_exc = false;
   Value exc;
   std::uint64_t rng = 0x2545f4914f6cdd1dull;  // Math.random
-  bool object_proto_indexed = false;  // Object.prototype or Array.prototype got an index property: holes may inherit
   bool strict_put = false;  // set by strict code for one put_prop: a write that cannot be made throws
 
   // ---- intrinsics ----
-  Object *global = nullptr, *object_proto = nullptr, *function_proto = nullptr, *array_proto = nullptr, *error_proto = nullptr,
-         *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr, *bigint_proto = nullptr,
-         *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr;
-  std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
          *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
   Symbol* sym_stack = nullptr;  // ERROR_STACK: the private name an error's trace is kept under
   Symbol* sym_rawjson = nullptr;  // marks what JSON.rawJSON made: the serializer writes its text as it is
-  // THROWER: %ThrowTypeError%, and the accessor made of it that every strict arguments object has as `callee`.
-  Function* thrower = nullptr;
-  Accessor* thrower_acc = nullptr;
-  // SCRIPT_LEX: the scripts' top-level let, const and class: names all scripts see that are not the global object's
-  // properties. A value still uninit is in its dead zone; a const has no P_WRITABLE. Entries are never removed.
-  Object* lexicals = nullptr;
-  Object* array_fn = nullptr;  // the Array constructor
-  Value array_values;  // Array.prototype.values, an arguments object's Symbol.iterator
+  // Strings are iterated as they are unless String.prototype[Symbol.iterator] or its iterators' next was replaced.
+  bool plain_string_iteration();
   bool compiling_prelude = false;  // see DIRECT_CALL (nfcast_js_compile.cpp)
   // PLAIN_PROTOS: whether Array.prototype and Object.prototype have no indexed property, so that a store to an
   // array's hole or just past its end cannot meet a setter. objproto_gen counts the changes to Object.prototype's list.
-  std::uint32_t objproto_gen = 1, objproto_seen = 0;
-  bool objproto_indexed = false;
   bool plain_protos();
   bool global_decl(Str* name, int what);  // GlobalDecl
   Str *a_caller = nullptr, *a_arguments = nullptr;
-  // what generator, async and async generator functions inherit from (%GeneratorFunction.prototype% and the like)
-  Object *generator_function_proto = nullptr, *async_function_proto = nullptr, *async_generator_function_proto = nullptr;
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
-  Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
   Symbol* sym_match = nullptr;
-  Object* date_proto = nullptr;
-  Function* eval_fn = nullptr;  // the intrinsic eval: a call written eval(...) that reaches it is a direct eval
-  Object *arraybuffer_proto = nullptr, *sharedbuffer_proto = nullptr, *typed_proto = nullptr, *dataview_proto = nullptr;
-  std::vector<Object*> typed_protos;
+  std::vector<Symbol*> prelude_privs;  // the private names of the prelude's classes, every realm's: one knows the others' promises
+  std::size_t next_priv = 0;           // while a prelude runs: which is next
+  std::size_t main_privs = 0;          // how many are the main prelude's: Temporal's follow
+  std::vector<Symbol*> sym_other;  // the well-known ones without a name here, in init_lib_more's order
   std::vector<Value> jobs;  // the promise job queue
   std::size_t job_head = 0;
-  Object* generics = nullptr;  // the prelude's array methods for receivers that are not arrays
+  // Atomics.waitAsync's: settled by a notify, or once DEADLINE has passed (run_jobs looks).
+  struct Waiter {
+    Value buffer, resolve;
+    double at, deadline;
+  };
+  std::vector<Waiter> waiters;
   Str *a_length, *a_prototype, *a_constructor, *a_name, *a_message, *a_stack, *a_toString, *a_valueOf, *a_next, *a_done,
       *a_value, *a_get, *a_set, *a_enumerable, *a_configurable, *a_writable, *a_empty, *a_undefined, *a_null, *a_true,
       *a_false, *a_object, *a_function, *a_number, *a_string, *a_boolean, *a_symbol, *a_callee, *a_toJSON, *a_proto,
@@ -557,6 +677,39 @@ struct StateImpl {
 
   // ---- nfcast_js_obj.cpp: heap, strings, properties, conversions ----
   void link(GcObj* o, GcKind k);
+  // POOL: the commonest objects (Str, Cell, Object, Array, Function) come from free lists by size, whose blocks go back
+  // to the system with the State. A build under AddressSanitizer allocates each by itself, to see a use after a free.
+  struct FreeBlock {
+    FreeBlock* next;
+  };
+  static constexpr std::size_t kPoolMax = 320;
+  FreeBlock* pool[kPoolMax / 16 + 1] = {};
+  std::vector<std::unique_ptr<unsigned char[]>> pool_chunks;
+  void pool_refill(std::size_t cls);
+  template <class T>
+  T* pooled() {
+#if defined(__SANITIZE_ADDRESS__)
+    return new T;
+#else
+    static_assert(sizeof(T) <= kPoolMax && alignof(T) <= 16, "POOL");
+    constexpr std::size_t cls = (sizeof(T) + 15) / 16;
+    if (!pool[cls]) pool_refill(cls);
+    FreeBlock* b = pool[cls];
+    pool[cls] = b->next;
+    return new (b) T;
+#endif
+  }
+  template <class T>
+  void release(T* o) {
+#if defined(__SANITIZE_ADDRESS__)
+    delete o;
+#else
+    o->~T();
+    FreeBlock* b = reinterpret_cast<FreeBlock*>(o);
+    b->next = pool[(sizeof(T) + 15) / 16];
+    pool[(sizeof(T) + 15) / 16] = b;
+#endif
+  }
   Str* new_str(std::u16string s);
   Str* new_str_utf8(std::string_view s);
   Str* intern(std::u16string_view s);
@@ -571,7 +724,6 @@ struct StateImpl {
   std::unordered_map<std::u16string, RegexProg*> regex_cache;
   RegexProg* regex_cached(const std::u16string& pattern, const std::u16string& flags, std::string& err);
   void regex_cache_clear();
-  std::vector<std::pair<Str*, GcObj*>> rx_orig;  // see PRISTINE (nfcast_js_regex.cpp)
   Function* new_function(std::uint8_t kind);
   Function* new_native(const char* name, NativeFn fn, int length, void* data = nullptr);
   Function* new_closure(FuncProto* p);
@@ -585,6 +737,10 @@ struct StateImpl {
   void free_obj(GcObj* o);
 
   // Own properties by atom (no index keys, no specials).
+  Value aot_ret;  // what lowered code returned (A_RETURN), and its slow paths' results (nfcast_js_aot.hpp)
+  bool aot_binary(int op, Value a, Value b);  // OP_ADD and the relational operators in full: into aot_ret; false: threw
+  Function* make_closure(Frame* f, int proto);  // OP_CLOSURE
+  Str* type_name(Value v);                      // OP_TYPEOF
   Prop* find_own(Object* o, GcObj* key);
   // A typed array's key that is a number's text ("1.5", "-0", "NaN", an index past 2^32) without being a valid index:
   // an element the array has not and never will, not a property (CanonicalNumericIndexString).
@@ -592,7 +748,10 @@ struct StateImpl {
   // OP_GET_PROP / OP_SET_PROP on an object when a look at its properties (and, to read, its prototypes') settles it;
   // false: the general path. SITE is the instruction, whose `b` remembers where the receiver had the property.
   bool get_named(Object* o, Str* name, Ins* site, Value& out);
+  int hidden_names = 0;  // the compiler's counter for the names of its hidden variables
   bool set_named(Object* o, Str* name, Ins* site, Value v);
+  // OP_SET_PROP when it adds a property to an ordinary object that nothing on its prototype chain has a say in.
+  bool add_named(Object* o, Str* name, Value v);
   Prop* add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags);
   void remove_prop(Object* o, GcObj* key);
   void set_data(Object* o, Str* key, Value v, std::uint8_t flags = P_ALL);  // define or overwrite, for setup code
@@ -629,6 +788,14 @@ struct StateImpl {
   int put_prop(Value base, const Key& k, Value v, Value* setter = nullptr);
   bool get(Value base, GcObj* atom, Value& out) { return get_prop(base, key_atom(atom), out) >= 0; }
   bool put(Value base, GcObj* atom, Value v) { return put_prop(base, key_atom(atom), v) >= 0; }
+  bool put_strict(Value base, const Key& k, Value v);  // a refused write throws
+  // Whether Object.prototype or Array.prototype has an index property, which an array's hole then reads as.
+  bool proto_indexed() const { return object_proto_indexed || static_cast<Array*>(array_proto)->sparse || !static_cast<Array*>(array_proto)->elems.empty(); }
+  Object* iter_proto_of(IterObj* it);
+  // Whether walking V needs no call: its iterator and that iterator's `next` are the built-in ones.
+  bool plain_iteration(Object* o);
+  bool proxy_live(Object* o);  // false, with a TypeError: O is a revoked proxy
+  bool native_next(Object* proto, Value fn);  // FN is the `next` PROTO, an iterator prototype, was made with
   bool has_prop(Object* o, const Key& k) { return has_prop3(o, k) > 0; }
   int has_prop3(Object* o, const Key& k);  // -1: a proxy's trap threw
   // Proxy: the prelude's HELPER called with the proxy's target, its handler and EXTRA.
@@ -680,8 +847,14 @@ struct StateImpl {
   // through their Symbol.iterator protocol.
   bool iterate(Value v, std::vector<Value>& out);
   // One step of a built-in iterator: DONE, or OUT.
-  void iter_step(IterObj* it, Value& out, bool& done);
+  bool iter_step(IterObj* it, Value& out, bool& done);
   // An iterator record for what V iterates as (destructuring): built-in ones are walked without calls.
+  // Whether A's elements are its indices below `length`: an arguments object's `length` may be set to anything.
+  bool elems_exact(Array* a) {
+    if (a->cls != C_ARGUMENTS) return true;
+    Prop* p = find_own(a, a_length);
+    return p && p->v.t == T_NUM && p->v.n == static_cast<double>(a->elems.size());
+  }
   bool iter_open(Value v, IterObj*& out);
   // One step of a record, calling the program's next() for IT_USER (false when it threw).
   bool iter_next(IterObj* it, Value& out, bool& done);
@@ -707,6 +880,9 @@ struct StateImpl {
   // ---- nfcast_js_compile.cpp ----
   // The script's code, or null with the SyntaxError pending.
   FuncProto* compile(std::string_view src, std::string_view filename, bool is_eval = false);
+  // Makes the global Temporal if SRC, about to be compiled, mentions it (Date.prototype.toTemporalInstant too).
+  void want_temporal(std::string_view src);
+  void make_temporal();
   std::vector<Module*> modules;  // every module loaded (nfcast_js_module.cpp), kept for the State's life
   void mark_modules();
   void free_modules();
@@ -731,9 +907,10 @@ struct StateImpl {
   bool agen_drain(GenObj* g);
   bool await_then(Value v, GenObj* co, NativeFn continuation);
   void run_jobs();
+  bool settle_waiter(std::size_t i, const char* how);
   RegexObj* new_regex(Object* proto);
   // A regular expression literal's value (false with the SyntaxError pending).
-  bool regex_literal(Str* pattern, Str* flags, Value& out);
+  bool regex_literal(Str* pattern, Str* flags, RegexProg*& known, Value& out);
   Value iter_result(Value v, bool done);
   // ORDINARY skips a Symbol.hasInstance method (it is what the default one runs).
   bool instance_of(Value v, Value ctor, bool& out, bool ordinary = false);
@@ -748,6 +925,7 @@ struct StateImpl {
 NRes fn_call(State& S, const CallArgs& a, void*);
 NRes fn_apply(State& S, const CallArgs& a, void*);
 // A generator's next / throw / return (data: the mode): do_call resumes the generator's frame in place.
+bool is_constructor(StateImpl& I, Value v);
 NRes gen_resume(State& S, const CallArgs& a, void* data);
 
 // nfcast_js_more.cpp: Reflect, the symbol registry and well-known symbols, the URI functions.
@@ -755,10 +933,21 @@ void init_lib_more(StateImpl& I);
 // Defines K on O from a property descriptor object. A change the object refuses throws a TypeError, or with REJECTED
 // given sets it and returns true.
 bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* rejected);
+bool own_descriptor(StateImpl& I, Object* o, const Key& k, Value& out);
 // nfcast_js_date.cpp: Date.
 void init_lib_date(StateImpl& I);
 void init_lib_proxy(StateImpl& I);
 void init_lib_bigint(StateImpl& I);
+void init_lib_temporal(StateImpl& I);
+void init_lib_calendar(StateImpl& I);
+// Time zones (nfcast_js_tz.cpp). Times are in seconds since the epoch, offsets in seconds east of UTC.
+std::string tz_name(const std::string& name);  // as the database spells it; empty: there is no such zone
+std::string tz_primary(const std::string& name);  // what NAME (a tz_name) is another name of, else NAME
+std::string tz_local();
+std::int64_t tz_local_offset(std::int64_t t);
+std::string tz_local_label(std::int64_t t);  // what to call the local time at T, empty if there is nothing
+std::int64_t tz_offset(const std::string& name, std::int64_t t);
+bool tz_transition(const std::string& name, std::int64_t t, bool next, std::int64_t& out);  // the nearest change of offset after or before T
 void init_lib_module(StateImpl& I);
 // nfcast_js_unicode.cpp: the data of \p{...}, present when built with naraku's tables.
 bool unicode_tables();
@@ -782,6 +971,11 @@ std::string utf16_to_utf8(std::u16string_view s);
 std::u16string utf8_to_utf16(std::string_view s);
 std::uint64_t hash_value(Value v);  // for Map / Set keys (SameValueZero)
 const char* op_name(int op);
+// How an instruction moves the value stack: FALL to the next one, JUMP to its target `a` when it JUMPS.
+void op_effect(const Ins& in, int& fall, int& jump, bool& jumps, bool& terminal);
+// Called with every function when it is compiled, before its instructions are fused (the lowering tool's hook).
+extern void (*compile_observer)(StateImpl& I, FuncProto* p);
+bool aot_attach(FuncProto* p);  // nfcast_js_aot.cpp: true when a registered table has it
 
 // ToInt32 of a number: the value itself when it is in range, else modulo 2^32 (NaN and the infinities give 0).
 std::int32_t num_to_int32_slow(double d);
@@ -790,6 +984,9 @@ inline std::int32_t num_to_int32(double d) {
   return num_to_int32_slow(d);
 }
 
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
 inline bool is_index_num(double d, std::uint32_t& i) {
   if (d >= 0 && d < 4294967295.0) {
     i = static_cast<std::uint32_t>(d);

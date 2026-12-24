@@ -44,7 +44,7 @@ class LongJump < StandardError
   end
 end
 
-SETJMP_NAMES = ['"_setjmp"', '"setjmp"', '"sigsetjmp"', '"__sigsetjmp"'].freeze
+SETJMP_NAMES = { '"_setjmp"' => true, '"setjmp"' => true, '"sigsetjmp"' => true, '"__sigsetjmp"' => true }.freeze
 AGG_HEADS = %w[struct union array fn].freeze
 # Operations that cannot trap or have effects: a `let` of one with no use is removed.
 PURE_OPS = %w[const null load iconv wadd wsub wmul wneg lt.s lt.u le.s le.u eq ne and or xor not index offset
@@ -649,16 +649,19 @@ end
 # The second result is true when the code calls a function that returns twice (_setjmp: a try block of the C++ EH lowering): the
 # slots in the first result are then only candidates (Converter#drop_live_across_setjmp keeps the ones live after the call).
 def promotable_slots(fn)
-  types = fn.slots.to_h { |s| ["$#{s[1].raw}", s[2]] }
+  types = fn.slots.to_h { |s| [s[1].raw, s[2]] }   # (by the quoted name: no string is made for each use of a slot)
   bad = {}
   @field_accesses = Hash.new { |h, k| h[k] = [] }
   # the landing pads' code too (fn.pads): a slot whose address a pad takes stays in memory
-  twice = (fn.body + (fn.pads || [])).map { |s| scan_slot_uses(s, types, bad) }.any?
-  promoted = types.select { |k, t| !bad[k] && scalar_type?(t) }
+  twice = false
+  fn.body.each { |s| twice = true if scan_slot_uses(s, types, bad) }
+  fn.pads&.each { |s| twice = true if scan_slot_uses(s, types, bad) }
+  promoted = {}
+  types.each { |k, t| promoted["$#{k}"] = t if !bad[k] && scalar_type?(t) }
   # A slot never used bare but only through constant field paths is promoted leaf by leaf (see
   # docs/notes/pathb-ssa-sroa.md): each leaf is a scalar pseudo-slot "slotvar#NAME.PATH".
   @field_accesses.each do |key, paths|
-    next if bad[key] || promoted.key?(key)
+    next if bad[key[1..]] || promoted.key?(key)
     # Every access must be a whole access of one maximal path: a path that is also read or written
     # whole, or in part, cannot be split into independent scalars.
     leaves = paths.to_h { |path, _kind, t| [path, t] }
@@ -718,39 +721,53 @@ end
 # Marks slots used any other way; returns true when the code calls a function that returns twice.
 # A load or store of a slot has the slot's type up to a top-level const (a const pointer slot is read as its pointer).
 def same_slot_type?(a, b)
-  strip = ->(t) { head(t) == "const" ? strip.call(t[1]) : t }
-  strip.call(a) == strip.call(b)
+  a = a[1] while head(a) == "const"
+  b = b[1] while head(b) == "const"
+  a == b
 end
 
+# types and bad are by the slot's quoted name.
 def scan_slot_uses(x, types, bad)
   if x.is_a?(Ref)
-    return x.sigil == "&" && SETJMP_NAMES.include?(x.raw)
+    return x.sigil == "&" && SETJMP_NAMES.key?(x.raw)
   end
   return false unless x.is_a?(Array)
 
   h = head(x)
+  access = h == "load" || h == "store"
   twice = false
   i = 0
   n = x.size
   while i < n   # (a loop, not each_with_index: this runs over every node of every function)
     y = x[i]
-    if y.is_a?(Ref) && y.sigil == "$"
-      key = "$#{y.raw}"
-      ok = (h == "load" || h == "store") && i == 2 && types[key] && same_slot_type?(x[1], types[key])
-      # The scope facts (NFCXX_IR_SCOPES=1) name a slot without taking its address: they do not stop its promotion.
-      ok ||= (h == "decl" || h == "scope-end" || h == "life-start" || h == "life-end") && i == 1
-      bad[key] = true unless ok
-    elsif y.is_a?(Array) || y.is_a?(Ref)
-      twice = scan_slot_uses(y, types, bad) || twice   # not ||=: every use must be scanned, whatever was found before
+    if y.is_a?(Array)
+      twice = true if scan_slot_uses(y, types, bad)   # (every use must be scanned, whatever was found before)
+    elsif y.is_a?(Ref)
+      if y.sigil == "$"
+        t = types[y.raw]
+        ok = access && i == 2 && t && same_slot_type?(x[1], t)
+        # The scope facts (NFCXX_IR_SCOPES=1) name a slot without taking its address: they do not stop its promotion.
+        ok ||= (h == "decl" || h == "scope-end" || h == "life-start" || h == "life-end") && i == 1
+        bad[y.raw] = true unless ok
+      elsif y.sigil == "&" && SETJMP_NAMES.key?(y.raw)
+        twice = true
+      end
     end
     i += 1
   end
   # A constant field path of a slot (a load or store of it) is recorded for field promotion; any
-  # other use of the slot is marked bad above.
-  if (h == "load" || h == "store") && (sp = slot_path(x, types))
+  # other use of the slot is marked bad above, and nothing is recorded for a slot that is bad already.
+  if access && (base = slot_base(x[2])) && !bad[base.raw] && !scalar_type?(types[base.raw] || "void") &&
+     (sp = slot_path(x, { "$#{base.raw}" => types[base.raw] }))
     @field_accesses[sp[0]] << [sp[1], sp[3], sp[2]]
   end
   twice
+end
+
+# The slot that the address x is a field path of (see slot_path), or nil.
+def slot_base(x)
+  x = x[1] while x.is_a?(Array) && (x[0] == "field" || x[0] == "offset")
+  x.is_a?(Ref) && x.sigil == "$" ? x : nil
 end
 
 def pure_rv?(rv) = rv.is_a?(String) || (rv.is_a?(Array) && PURE_OP.key?(head(rv)))
@@ -778,7 +795,7 @@ end
 def zero_of(t) = head(t) == "ptr" ? ["null", t] : ["const", t, "0"]
 
 class Converter
-  attr_reader :out, :rpo, :promoted, :mut
+  attr_reader :out, :rpo, :promoted
   SETJMP_PROMOTE_BUDGET = 1_000_000
 
   def initialize(fn)
@@ -788,6 +805,7 @@ class Converter
     @promoted, twice = promotable_slots(fn)
     cfg = Cfg.new.build(fn.body, @void, fn.pads || [], fn.spec_pads || {}, fn_spec_tail(fn))
     @cfg = cfg.blocks
+    @succ = @cfg.map { |b| succs(b.term) }
     # The landing pads: the unwinder enters them from the calls of the blocks whose state names them. There is no edge from
     # a call to its pad, so for the analysis each pad is a successor of the entry (it is dominated by it, and no value of the
     # body reaches it), and a promoted slot that is live into a pad stays in memory, as across a setjmp.
@@ -806,22 +824,20 @@ class Converter
         drop_live_across_setjmp
       end
     end
-    @types = {}   # variable => IR type (promoted slots and registers assigned with set)
-    @mut = {}     # register => true when some set assigns it
-    @subst = {}   # register bound to a promoted load => operand
-    @stacks = Hash.new { |h, k| h[k] = [] }
+    # The variables (registers assigned with set, then the promoted slots) are numbered, and the tables of the renaming are
+    # arrays by that number or by the block's.
+    @var_types = []
+    @reg_val = {}    # a register => its variable's number, or the operand it stands for (one bound to a promoted load)
+    @slot_var = {}   # a promoted slot's quoted name => its variable's number
+    @leaf_var = {}   # a leaf of a split aggregate ("slotvar#NAME.PATH") => its variable's number
     @fresh = 0
-    @reg_types = {}   # every parameter and register declared with let: the type a switch operand compares as
-    fn.params[1..].each { |p| @reg_types[p[1]] = p[3] if head(p) == "param" }
-    @cfg.each { |b| b.instrs.each { |i| @reg_types[i[1]] = i[2] if head(i) == "let" } }
   end
 
   def run
     reachable_order
     dominators
-    collect_vars
-    place_phis
-    @types.each_key { |v| @stacks[v] = [zero_of(@types[v])] }
+    place_phis(collect_vars)
+    @stacks = @var_types.map { |t| [zero_of(t)] }
     rename(0)
     simplify
     verify
@@ -876,6 +892,37 @@ class Converter
     form
   end
 
+  # The same function as the e-graph's parts, the header forms and the blocks (PathbEgraph.parse_fn of render_form, with no form
+  # made or read): each block's phis with their arguments in the order of the predecessors, and its unwind line, which has the
+  # number of a block as text, as the reader gives it.
+  def parts
+    header = [@fn.ret, @fn.params]
+    (@fn.attrs || []).each { |a| header << a }
+    @fn.slots.each { |s| header << s unless @promoted.key?("$#{s[1].raw}") }
+    header << ["ssa-promoted"] + @promoted.keys.map { |k| Str.new(k[1..]) }
+    blocks = {}
+    @rpo.sort.each do |b|
+      blk = @out[b]
+      # (verify: each phi has an argument for each predecessor and no other)
+      order = blk[:phis].empty? || @preds[b].size < 2 ? nil : @preds[b].sort
+      if order
+        blk[:phis].each do |ph|
+          inc = {}
+          order.each { |p| inc[p] = ph.inc[p] }
+          ph.inc = inc
+        end
+      end
+      eh = @cfg[b].eh
+      if eh == :term
+        blk[:instrs].unshift(["eh-unwind", "0"])
+      elsif eh.is_a?(Integer) && eh > 0
+        blk[:instrs].unshift(["eh-unwind", @pad_of.fetch(eh.to_s) { raise Unsupported, "no landing pad #{eh}" }.to_s])
+      end
+      blocks[b] = blk
+    end
+    [header, blocks]
+  end
+
   private
 
   # A function that calls _setjmp (every try block of the C++ EH lowering) used to keep all its slots in memory, because the code
@@ -886,9 +933,19 @@ class Converter
   def drop_live_into_pads
     return if @promoted.empty?
 
+    @cand = candidates
     live_in = slot_liveness
     @pad_of.each_value { |p| live_in[p].each_key { |k| @promoted.delete(k) } }
   end
+
+  # The promotion candidates by their quoted names: a use of a slot is looked up with no string made.
+  def candidates
+    out = {}
+    @promoted.each_key { |k| out[k[1..]] = k if k.start_with?("$") }
+    out
+  end
+
+  def candidate(a) = a.is_a?(Ref) && a.sigil == "$" ? @cand[a.raw] : nil
 
   # The promotion candidates live at the start of each block. A block's statements are summarised once, as the slots
   # they read before writing (gen) and those they write whole (kill): live in = gen + (live out - kill), what stepping
@@ -898,7 +955,7 @@ class Converter
       gen = {}
       kill = {}
       @cfg[b].instrs.reverse_each do |i|
-        if head(i) == "store" && (k = slot_key(i[2])) && @promoted.key?(k)
+        if head(i) == "store" && (k = candidate(i[2]))
           gen.delete(k)
           kill[k] = true
           loaded_slots(i[3], gen)
@@ -929,6 +986,7 @@ class Converter
   def drop_live_across_setjmp
     return if @promoted.empty?
 
+    @cand = candidates
     live_in = slot_liveness
     unsafe = {}
     @cfg.each_index do |b|
@@ -943,16 +1001,15 @@ class Converter
 
   # The promotion candidates live at the end of block b: those live at the start of a successor, and those its terminator reads.
   def live_out_of(b, live_in)
-    term = @cfg[b].term
     live = {}
-    succs(term).each { |s| live.merge!(live_in[s]) }
-    loaded_slots(term, live)
+    @succ[b].each { |s| live.merge!(live_in[s]) }
+    loaded_slots(@cfg[b].term, live)
     live
   end
 
   # The liveness before statement i, from the one after it: a whole-slot store ends the slot's life, a load of it starts it.
   def step_liveness(i, live)
-    if head(i) == "store" && (k = slot_key(i[2])) && @promoted.key?(k)
+    if head(i) == "store" && (k = candidate(i[2]))
       live.delete(k)
       loaded_slots(i[3], live)
     else
@@ -963,53 +1020,58 @@ class Converter
   def loaded_slots(x, live)
     return unless x.is_a?(Array)
 
-    if head(x) == "load" && x.size == 3 && (k = slot_key(x[2])) && @promoted.key?(k)
+    if head(x) == "load" && x.size == 3 && (k = candidate(x[2]))
       live[k] = true
     else
-      x.each { |y| loaded_slots(y, live) }
+      x.each { |y| loaded_slots(y, live) if y.is_a?(Array) }
     end
   end
 
   def calls_setjmp?(x)
-    return x.sigil == "&" && SETJMP_NAMES.include?(x.raw) if x.is_a?(Ref)
+    return x.sigil == "&" && SETJMP_NAMES.key?(x.raw) if x.is_a?(Ref)
 
     x.is_a?(Array) && x.any? { |y| calls_setjmp?(y) }
   end
 
   def reachable_order
-    seen = {}
+    seen = Array.new(@cfg.size, false)
     post = []
-    stack = [[0, false]]
+    stack = [0]   # a block, or -1 - b once b's successors are done
     until stack.empty?
-      b, expanded = stack.pop
-      if expanded
-        post << b
+      b = stack.pop
+      if b < 0
+        post << -1 - b
         next
       end
       next if seen[b]
 
       seen[b] = true
-      stack.push([b, true])
-      succs(@cfg[b].term).reverse_each { |s| stack.push([s, false]) unless seen[s] }
+      stack << -1 - b
+      @succ[b].reverse_each { |s| stack << s unless seen[s] }
     end
     @rpo = post.reverse
-    @rpo_idx = @rpo.each_with_index.to_h
+    @rpo_idx = Array.new(@cfg.size, -1)
+    @rpo.each_with_index { |b, i| @rpo_idx[b] = i }
   end
 
-  # Cooper, Harvey and Kennedy's iterative dominators, dominance frontiers and the dominator tree.
+  # Cooper, Harvey and Kennedy's iterative dominators, dominance frontiers and the dominator tree: arrays by block.
   def dominators
-    @preds = Hash.new { |h, k| h[k] = [] }
-    @rpo.each { |b| succs(@cfg[b].term).uniq.each { |s| @preds[s] << b } }
-    @idom = { 0 => 0 }
+    n = @cfg.size
+    @preds = Array.new(n) { [] }
+    @rpo.each { |b| @succ[b].each { |s| @preds[s] << b unless @preds[s].last == b } }
+    @idom = Array.new(n, -1)
+    @idom[0] = 0
     changed = true
     while changed
       changed = false
-      @rpo.drop(1).each do |b|
-        new_idom = nil
-        @preds[b].each do |p|
-          next unless @idom.key?(p)
+      @rpo.each do |b|
+        next if b == 0
 
-          new_idom = new_idom.nil? ? p : intersect(p, new_idom)
+        new_idom = -1
+        @preds[b].each do |p|
+          next if @idom[p] < 0
+
+          new_idom = new_idom < 0 ? p : intersect(p, new_idom)
         end
         next if @idom[b] == new_idom
 
@@ -1017,20 +1079,21 @@ class Converter
         changed = true
       end
     end
-    @df = Hash.new { |h, k| h[k] = [] }
+    @df = Array.new(n)
     @rpo.each do |b|
       next if @preds[b].size < 2
 
       @preds[b].each do |p|
         runner = p
         while runner != @idom[b]
-          @df[runner] << b unless @df[runner].include?(b)
+          df = (@df[runner] ||= [])
+          df << b unless df.last == b   # (b's own turn: what is in the list already is last)
           runner = @idom[runner]
         end
       end
     end
-    @children = Hash.new { |h, k| h[k] = [] }
-    @rpo.drop(1).each { |b| @children[@idom[b]] << b }
+    @children = Array.new(n)
+    @rpo.each { |b| (@children[@idom[b]] ||= []) << b unless b == 0 }
   end
 
   def intersect(a, b)
@@ -1041,159 +1104,213 @@ class Converter
     a
   end
 
-  def dominates?(a, b)
-    # A while, not loop: the returns leave a block that a native loop calls, which a compiled build cannot cross.
-    while true
-      return true if a == b
-      return false if b == 0
-
-      b = @idom[b]
-    end
-  end
-
+  # Numbers the variables. The blocks that assign each (by its number), or nil for one that only its start gives a value.
   def collect_vars
-    instrs = @rpo.flat_map { |b| @cfg[b].instrs }
-    instrs.each { |i| @mut[i[1]] = true if head(i) == "set" }
-    instrs.each { |i| @types[i[1]] = i[2] if head(i) == "let" && @mut[i[1]] }
-    @mut.each_key { |r| raise Unsupported, "register #{r} is assigned but never declared" unless @types.key?(r) }
-    @promoted.each { |k, t| @types[k] = t }
-  end
-
-  def def_sites
-    sites = Hash.new { |h, k| h[k] = [] }
+    reg_sites = {}
+    slot_sites = {}
+    @promoted.each_key { |k| slot_sites[k[1..]] = [] if k.start_with?("$") }
     @rpo.each do |b|
       @cfg[b].instrs.each do |i|
-        case head(i)
-        when "let" then sites[i[1]] << b if @mut[i[1]]
-        when "set" then sites[i[1]] << b
-        when "store"
-          k = slot_key(i[2])
-          sites[k] << b if k && @promoted.key?(k)
+        h = i[0]
+        if h == "set"
+          (reg_sites[i[1]] ||= []) << b
+        elsif h == "store"
+          a = i[2]
+          slot_sites[a.raw]&.push(b) if a.is_a?(Ref) && a.sigil == "$"
         end
       end
+    end
+    sites = []
+    unless reg_sites.empty?
+      @rpo.each do |b|
+        @cfg[b].instrs.each do |i|
+          next unless i[0] == "let" && (at = reg_sites[i[1]])
+
+          at << b
+          v = @reg_val[i[1]]
+          if v.nil?
+            v = @reg_val[i[1]] = @var_types.size
+            sites << at
+          end
+          @var_types[v] = i[2]
+        end
+      end
+      reg_sites.each_key { |r| raise Unsupported, "register #{r} is assigned but never declared" unless @reg_val.key?(r) }
+    end
+    @promoted.each do |k, t|
+      if k.start_with?("$")
+        @slot_var[k[1..]] = @var_types.size
+        sites << slot_sites[k[1..]]
+      else
+        @leaf_var[k] = @var_types.size
+        sites << nil
+      end
+      @var_types << t
     end
     sites
   end
 
-  def place_phis
-    sites = def_sites
-    @phis = Hash.new { |h, k| h[k] = {} }
-    @types.each_key do |v|
-      defs = (sites[v] + [0]).uniq
-      work = defs.dup
-      placed = {}
-      until work.empty?
-        x = work.pop
-        @df[x].each do |y|
-          next if placed[y]
+  # @phis: the phis of each block (nil: none), in the order of their variables.
+  def place_phis(sites)
+    n = @cfg.size
+    @phis = Array.new(n)
+    placed = Array.new(n, -1)    # the last variable that got a phi in the block, and the last one it assigns
+    assigns = Array.new(n, -1)
+    sites.each_with_index do |defs, v|
+      assigns[0] = v
+      work = [0]
+      defs&.each do |b|
+        next if assigns[b] == v
 
-          placed[y] = true
-          @phis[y][v] = Phi.new(v, nil, @types[v], {})
-          work << y unless defs.include?(y)
+        assigns[b] = v
+        work << b
+      end
+      until work.empty?
+        @df[work.pop]&.each do |y|
+          next if placed[y] == v
+
+          placed[y] = v
+          (@phis[y] ||= []) << Phi.new(v, nil, @var_types[v], {})
+          work << y unless assigns[y] == v
         end
       end
     end
   end
 
   def fresh = "%s#{@fresh += 1}"
-  def cur(v) = @stacks[v].last
 
   def push(v, val, pushed)
     @stacks[v].push(val)
     pushed << v
   end
 
-  # Operands: a register that is a variable is replaced by its current value; a load result by what it loaded.
+  # Operands: a register that is a variable is replaced by its current value; a load result by what it loaded. A form in
+  # which nothing is replaced is x itself, not a copy.
   def rw(x)
-    case x
-    when Array then x.map { |y| rw(y) }
-    when String
-      return x unless x.start_with?("%")
-      return cur(x) if @mut[x]
+    if x.is_a?(Array)
+      return x if @reg_val.empty?
 
-      @subst.fetch(x, x)
-    else x
+      y = nil
+      k = 0
+      n = x.size
+      while k < n
+        e = x[k]
+        if e.is_a?(String)
+          m = e.getbyte(0) == 37 ? rw_reg(e) : e   # %
+        elsif e.is_a?(Array)
+          m = rw(e)
+        else
+          m = e
+        end
+        unless m.equal?(e)
+          y ||= x.dup
+          y[k] = m
+        end
+        k += 1
+      end
+      y || x
+    elsif x.is_a?(String) && x.getbyte(0) == 37
+      rw_reg(x)
+    else
+      x
     end
   end
 
-  def promoted_load(rv)
-    return nil unless head(rv) == "load"
+  def rw_reg(r)
+    v = @reg_val[r]
+    return r if v.nil?
 
-    k = slot_key(rv[2])
-    return k if k && @promoted.key?(k)
-    # a leaf of a split aggregate ("slotvar#NAME.PATH")
+    v.is_a?(Integer) ? @stacks[v].last : v
+  end
+
+  # The variable that the access x (a load or a store) reads or writes whole, or nil.
+  def accessed_var(x)
+    a = x[2]
+    if a.is_a?(Ref) && a.sigil == "$"
+      v = @slot_var[a.raw]
+      return v if v
+    end
+    return nil if @leaf_var.empty?
+
+    # a leaf of a split aggregate
     @slot_types ||= @fn.slots.to_h { |s| ["$#{s[1].raw}", s[2]] }
-    sp = slot_path(rv, @slot_types)
-    return nil unless sp
-    leaf = "slotvar##{sp[0][1..]}.#{sp[1].join('.')}"
-    @promoted.key?(leaf) ? leaf : nil
+    sp = slot_path(x, @slot_types)
+    sp && @leaf_var["slotvar##{sp[0][1..]}.#{sp[1].join('.')}"]
   end
 
   # The renaming walk over the dominator tree from b: a block's statements are renamed before its children, in order, and
-  # the names it pushed are popped after them. An explicit stack of [block, pushed names, next child] rather than a
-  # recursion, since the tree of a long straight-line function is hundreds of blocks deep, past the interpreter's call limit.
+  # the names it pushed are popped after them. An explicit stack of blocks (each with the variables it pushed and its next child
+  # in arrays by block) rather than a recursion, since the tree of a long straight-line function is hundreds of blocks deep, past
+  # the interpreter's call limit. @enter and @leave number the blocks: a dominates b when b's number is in a's range.
   def rename(root)
-    work = [[root, nil, 0]]
+    n = @cfg.size
+    @out = {}
+    @enter = Array.new(n, -1)
+    @leave = Array.new(n, -1)
+    pushes = Array.new(n)
+    next_child = Array.new(n, 0)
+    entered = 0
+    work = [root]
     until work.empty?
-      frame = work.last
-      b = frame[0]
-      if frame[1].nil?
-        pushed = []
-        @phis[b].each_value do |ph|
+      b = work.last
+      pushed = pushes[b]
+      if pushed.nil?
+        pushed = pushes[b] = []
+        @enter[b] = entered
+        entered += 1
+        phis = @phis[b] || []
+        phis.each do |ph|
           ph.name = fresh
           push(ph.var, ph.name, pushed)
         end
         instrs = []
         @cfg[b].instrs.each { |i| visit(i, instrs, pushed) }
-        term = terminator(@cfg[b].term)
-        @out ||= {}
-        @out[b] = { phis: @phis[b].values, instrs: instrs, term: term }
-        succs(term).each { |s| @phis[s].each_value { |ph| ph.inc[b] = cur(ph.var) } }
-        frame[1] = pushed
+        @out[b] = { phis: phis, instrs: instrs, term: terminator(@cfg[b].term) }
+        @succ[b].each { |s| @phis[s]&.each { |ph| ph.inc[b] = @stacks[ph.var].last } }
       end
       kids = @children[b]
-      if frame[2] < kids.size
-        child = kids[frame[2]]
-        frame[2] += 1
-        work << [child, nil, 0]
+      k = next_child[b]
+      if kids && k < kids.size
+        next_child[b] = k + 1
+        work << kids[k]
       else
-        frame[1].each { |v| @stacks[v].pop }
+        pushed.each { |v| @stacks[v].pop }
+        @leave[b] = entered
         work.pop
       end
     end
   end
 
   def visit(i, out, pushed)
-    case head(i)
+    case i[0]
     when "let"
       reg, t, rv = i[1], i[2], i[3]
-      src = promoted_load(rv)
-      if @mut[reg]
+      src = rv.is_a?(Array) && rv[0] == "load" ? accessed_var(rv) : nil
+      v = @reg_val[reg]
+      if v.is_a?(Integer)
         if src
-          push(reg, cur(src), pushed)
+          push(v, @stacks[src].last, pushed)
         else
           name = fresh
           out << ["let", name, t, rw(rv)]
-          push(reg, name, pushed)
+          push(v, name, pushed)
         end
       elsif src
-        @subst[reg] = cur(src)
+        @reg_val[reg] = @stacks[src].last
       else
-        out << ["let", reg, t, rw(rv)]
+        nrv = rw(rv)
+        out << (nrv.equal?(rv) && i.size == 4 ? i : ["let", reg, t, nrv])
       end
-    when "set" then push(i[1], rw(i[2]), pushed)
+    when "set" then push(@reg_val[i[1]], rw(i[2]), pushed)
     when "decl", "scope-end", "life-start", "life-end"
       # (decl $"x" val|ref) at a local's declaration and (scope-end $"x") where its scope ends (NFCXX_IR_SCOPES=1): about a slot in
       # memory, for AddressSanitizer's use after scope (pathb-ssa-qbe.rb); a promoted slot has no memory, so its facts are dropped.
-      k = slot_key(i[1])
-      out << rw(i) unless k && @promoted.key?(k)
+      a = i[1]
+      out << rw(i) unless a.is_a?(Ref) && a.sigil == "$" && @slot_var.key?(a.raw)
     when "store"
-      k = slot_key(i[2])
-      if k && @promoted.key?(k)
-        push(k, rw(i[3]), pushed)
-      elsif (sp = slot_path(i, @slot_types ||= @fn.slots.to_h { |s| ["$#{s[1].raw}", s[2]] })) &&
-            @promoted.key?(leaf = "slotvar##{sp[0][1..]}.#{sp[1].join('.')}")
-        push(leaf, rw(i[3]), pushed)
+      v = accessed_var(i)
+      if v
+        push(v, rw(i[3]), pushed)
       else
         out << rw(i)
       end
@@ -1203,7 +1320,9 @@ class Converter
 
   def terminator(t)
     case t[0]
-    when "condbr" then ["condbr", rw(t[1]), t[2], t[3]]
+    when "condbr"
+      c = rw(t[1])
+      c.equal?(t[1]) ? t : ["condbr", c, t[2], t[3]]
     when "ret" then t.size > 1 ? ["ret", rw(t[1])] : ["ret"]
     when "switch" then switch_term(t)
     else t
@@ -1213,9 +1332,15 @@ class Converter
   # ["switch", OP, [[V, B]...], D] with each V canonical for the operand's integer type.
   def switch_term(t)
     ty = operand_type(t[1])
-    cases = t[2].map { |v, b| [canon(v, ty), b] }
-    dup = cases.map(&:first).tally.find { |_, n| n > 1 }
-    raise Fail, "duplicate case #{dup[0]} in a switch" if dup
+    seen = {}
+    cases = t[2].map do |v, b|
+      v = canon(v, ty)
+      seen[v] = true
+      [v, b]
+    end
+    if seen.size < cases.size
+      raise Fail, "duplicate case #{cases.map(&:first).tally.find { |_, n| n > 1 }[0]} in a switch"
+    end
 
     ["switch", rw(t[1]), cases, t[3]]
   end
@@ -1224,7 +1349,17 @@ class Converter
     return op[1] if head(op) == "const"
     raise Unsupported, "switch operand #{sx(op)}" unless reg?(op)
 
-    @reg_types.fetch(op) { raise Unsupported, "switch operand #{op} has no declared type" }
+    reg_types.fetch(op) { raise Unsupported, "switch operand #{op} has no declared type" }
+  end
+
+  # Every parameter and register declared with let: the type a switch operand compares as (made at the first switch).
+  def reg_types
+    @reg_types ||= begin
+      types = {}
+      @fn.params[1..].each { |p| types[p[1]] = p[3] if head(p) == "param" }
+      @cfg.each { |b| b.instrs.each { |i| types[i[1]] = i[2] if i[0] == "let" } }
+      types
+    end
   end
 
   def term_text(t)
@@ -1241,10 +1376,10 @@ class Converter
       changed = false
       @out.each_value do |blk|
         blk[:phis].reject! do |ph|
-          others = ph.inc.values.map { |v| resolve(v, repl) }.reject { |v| v == ph.name }
-          next false if others.empty? || !one_operand?(others)
+          only = only_value(ph, repl)
+          next false if only.nil?
 
-          repl[ph.name] = others.first
+          repl[ph.name] = only
           changed = true
         end
       end
@@ -1266,32 +1401,40 @@ class Converter
     # over the use counts: the result is the fixpoint of removing every unused one and counting again (which this loop
     # did, one pass over the function per round, many rounds in a function with long chains of phis).
     uses = Hash.new(0)
-    defs = {}   # a name => the operands of each phi and pure let that defines it
+    defs = {}   # a name => the phi or the pure let that defines it
+    more = {}   # a name defined twice (verify refuses it if it is used) => its other definitions
     @out.each_value do |blk|
       blk[:instrs].each do |i|
-        ops = head(i) == "let" ? i[2..] : i[1..]
-        count_atoms(ops, uses)
-        (defs[i[1]] ||= []) << ops if head(i) == "let" && pure_rv?(i[3])
+        if i[0] == "let"
+          count_atoms(i, uses, 2)
+          if pure_rv?(i[3])
+            defs.key?(i[1]) ? (more[i[1]] ||= []) << i : defs[i[1]] = i
+          end
+        else
+          count_atoms(i, uses, 1)
+        end
       end
-      count_atoms(blk[:term], uses)
+      count_atoms(blk[:term], uses, 0)
       blk[:phis].each do |ph|
-        ops = ph.inc.values
-        count_atoms(ops, uses)
-        (defs[ph.name] ||= []) << ops
+        ph.inc.each_value { |v| count_atom(v, uses) }
+        defs.key?(ph.name) ? (more[ph.name] ||= []) << ph : defs[ph.name] = ph
       end
     end
     dead = {}
-    work = defs.keys.select { |n| uses[n].zero? }
+    work = []
+    defs.each_key { |n| work << n if uses[n].zero? }
+    ops = []
     until work.empty?
       n = work.pop
       next if dead[n]
 
       dead[n] = true
-      defs[n].each do |ops|
-        atoms(ops).each do |a|
-          uses[a] -= 1
-          work << a if uses[a].zero? && defs.key?(a) && !dead[a]
-        end
+      ops.clear
+      operand_atoms(defs[n], ops)
+      more[n]&.each { |d| operand_atoms(d, ops) }
+      ops.each do |a|
+        uses[a] -= 1
+        work << a if uses[a].zero? && defs.key?(a) && !dead[a]
       end
     end
     return if dead.empty?
@@ -1299,6 +1442,34 @@ class Converter
     @out.each_value do |blk|
       blk[:phis].reject! { |ph| dead[ph.name] }
       blk[:instrs].reject! { |i| head(i) == "let" && dead[i[1]] && pure_rv?(i[3]) }
+    end
+  end
+
+  # The one value of the arguments of phi ph that are not ph itself, or nil when there are more, or none.
+  def only_value(ph, repl)
+    only = nil
+    ph.inc.each_value do |v|
+      v = resolve(v, repl)
+      next if v == ph.name || v.eql?(only)
+
+      if only.nil?
+        only = v
+      elsif v.is_a?(String) && only.is_a?(String)
+        return nil
+      else   # two forms, or a form and a string: compared as printed
+        others = ph.inc.values.map { |x| resolve(x, repl) }.reject { |x| x == ph.name }
+        return one_operand?(others) ? others.first : nil
+      end
+    end
+    only
+  end
+
+  # The registers that a definition (a phi or a let) reads.
+  def operand_atoms(d, out)
+    if d.is_a?(Phi)
+      d.inc.each_value { |v| atoms(v, out) }
+    else
+      atoms(d[3], out)
     end
   end
 
@@ -1336,17 +1507,25 @@ class Converter
     end
   end
 
-  def count_atoms(x, uses)
-    case x
-    when Array
-      x.each do |y|
-        if y.is_a?(String)
-          uses[y] += 1 if y.start_with?("%")
-        elsif y.is_a?(Array)
-          count_atoms(y, uses)
-        end
+  # The registers in x's elements from the k-th on.
+  def count_atoms(x, uses, k)
+    n = x.size
+    while k < n
+      y = x[k]
+      if y.is_a?(String)
+        uses[y] += 1 if y.getbyte(0) == 37   # %
+      elsif y.is_a?(Array)
+        count_atoms(y, uses, 0)
       end
-    when String then uses[x] += 1 if reg?(x)
+      k += 1
+    end
+  end
+
+  def count_atom(x, uses)
+    if x.is_a?(Array)
+      count_atoms(x, uses, 0)
+    elsif reg?(x)
+      uses[x] += 1
     end
   end
 
@@ -1367,47 +1546,66 @@ class Converter
 
   # Verification: single definitions, dominance of every use, and phi arguments per predecessor.
   def verify
-    params = @fn.params[1..].filter_map { |p| p[1] if p.is_a?(Array) && reg?(p[1]) }
-    defs = {}
-    define = lambda do |name, b, idx|
-      raise Fail, "#{name} is defined twice" if defs.key?(name)
-
-      defs[name] = [b, idx]
-    end
+    @is_param = {}
+    @fn.params[1..].each { |p| @is_param[p[1]] = true if p.is_a?(Array) && reg?(p[1]) }
+    @def_block = {}   # a name => the block that defines it, and its index there (-1: a phi)
+    @def_index = {}
     @rpo.each do |b|
-      @out[b][:phis].each { |ph| define.(ph.name, b, -1) }
-      @out[b][:instrs].each_with_index { |i, k| define.(i[1], b, k) if head(i) == "let" }
-    end
-    check = lambda do |a, b, k|
-      next if params.include?(a)
-      raise Fail, "#{a} is used in B#{b} but never defined" unless defs.key?(a)
-
-      db, di = defs[a]
-      ok = db == b ? di < k : dominates?(db, b)
-      raise Fail, "#{a} (defined in B#{db}) does not dominate its use in B#{b}" unless ok
+      @out[b][:phis].each { |ph| define(ph.name, b, -1) }
+      @out[b][:instrs].each_with_index { |i, k| define(i[1], b, k) if i[0] == "let" }
     end
     @rpo.each do |b|
       blk = @out[b]
-      sorted_preds = nil
+      preds = @preds[b]
       blk[:phis].each do |ph|
-        sorted_preds ||= @preds[b].sort
-        unless ph.inc.keys.sort == sorted_preds
-          raise Fail, "phi #{ph.name} in B#{b}: arguments from #{ph.inc.keys.sort}, predecessors #{@preds[b].sort}"
+        unless ph.inc.size == preds.size && preds.all? { |p| ph.inc.key?(p) }
+          raise Fail, "phi #{ph.name} in B#{b}: arguments from #{ph.inc.keys.sort}, predecessors #{preds.sort}"
         end
         ph.inc.each do |p, v|
-          if v.is_a?(String)
-            check.(v, p, Float::INFINITY) if v.start_with?("%")
-          else
-            atoms(v).each { |a| check.(a, p, Float::INFINITY) }
+          if v.is_a?(Array)
+            check_uses(v, 0, p, @out[p][:instrs].size)
+          elsif reg?(v)
+            check_use(v, p, @out[p][:instrs].size)
           end
         end
       end
-      blk[:instrs].each_with_index do |i, k|
-        uses = head(i) == "let" ? i[2..] : i[1..]
-        atoms(uses).each { |a| check.(a, b, k) }
-      end
-      atoms(blk[:term][1..]).each { |a| check.(a, b, blk[:instrs].size) }
+      blk[:instrs].each_with_index { |i, k| check_uses(i, i[0] == "let" ? 2 : 1, b, k) }
+      check_uses(blk[:term], 1, b, blk[:instrs].size)
     end
+  end
+
+  def define(name, b, idx)
+    raise Fail, "#{name} is defined twice" if @def_block.key?(name)
+
+    @def_block[name] = b
+    @def_index[name] = idx
+  end
+
+  # The registers in x's elements from the k-th on are used in block b, at index at.
+  def check_uses(x, k, b, at)
+    n = x.size
+    while k < n
+      y = x[k]
+      if y.is_a?(String)
+        check_use(y, b, at) if y.getbyte(0) == 37   # %
+      elsif y.is_a?(Array)
+        check_uses(y, 0, b, at)
+      end
+      k += 1
+    end
+  end
+
+  def check_use(a, b, at)
+    db = @def_block[a]
+    if db == b
+      return if @def_index[a] < at
+    elsif db && @enter[db] <= @enter[b] && @enter[b] < @leave[db]
+      return
+    end
+    return if @is_param.key?(a)
+    raise Fail, "#{a} is used in B#{b} but never defined" if db.nil?
+
+    raise Fail, "#{a} (defined in B#{db}) does not dominate its use in B#{b}"
   end
 end
 

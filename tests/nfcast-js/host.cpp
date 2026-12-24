@@ -266,11 +266,29 @@ static void test_limits() {
   CHECK(S.gc_stress || S.stats.collections > 0, "the collector ran by itself");
 }
 
+static void test_realms() {
+  State S;
+  setup(S);
+  run(S, "var here = 1; function outer(f) { return f() && [] instanceof Array && here }");
+  Value outer = S.get_global("outer");
+  int pin = S.pin(outer), other = S.create_realm();
+  CHECK(run(S, "here") == "1", "making a realm does not enter it");
+  int before = S.enter_realm(other);
+  S.set_global("outer", outer);
+  CHECK(run(S, "typeof here") == "undefined", "a realm has its own globals");
+  CHECK(run(S, "outer(() => [] instanceof Array) + '' + (outer instanceof Function)") == "1false", "functions run in the realm they were made in");
+  CHECK(run(S, "null.x").compare(0, 10, "!TypeError") == 0, "errors in it");
+  CHECK(S.enter_realm(before) == other, "enter_realm gives the realm it leaves");
+  CHECK(run(S, "here + typeof add") == "1undefined", "back in the first");
+  S.unpin(pin);
+}
+
 int main() {
   test_values();
   test_natives();
   test_host_objects();
   test_limits();
+  test_realms();
   if (failures) {
     printf("%d of %d checks failed\n", failures, checks);
     return 1;

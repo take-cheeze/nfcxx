@@ -24,13 +24,13 @@ def run!(*cmd, **opts)
   exit($?.exitstatus || 1)
 end
 
-# The Windows archive: one member per source, for GNU ld to take only what a program calls. The C++ ones are EDG's: vla_alloc
-# (variable-length arrays), c99_complex (complex arithmetic) and error (the abort message they print).
-MINGW_CXX_MEMBERS = %w[vla_alloc c99_complex error].freeze
+# The Windows archive: one member per source, for GNU ld to take only what a program calls. The C++ ones are EDG's: c99_complex
+# (complex arithmetic) and error (the abort message it prints).
+MINGW_CXX_MEMBERS = %w[c99_complex error].freeze
 def mingw64_archive(root, out)
   lib = "#{out}/libnfcxxld.a"
   edg = env("PATHB_EDG_SRC") || "#{root}/3rd/edg"
-  srcs = ["#{root}/be/nfcxx_ldrt.c", __FILE__] + MINGW_CXX_MEMBERS.map { |m| "#{edg}/lib_src/#{m}.c" }
+  srcs = ["#{root}/be/nfcxx_ldrt.c", "#{root}/be/nfcxx_vla.c", __FILE__] + MINGW_CXX_MEMBERS.map { |m| "#{edg}/lib_src/#{m}.c" }
   srcs.each { |f| abort "pathb-ldrt: no #{f}" unless File.file?(f) }
   return lib if File.file?(lib) && File.mtime(lib) >= srcs.map { |f| File.mtime(f) }.max
 
@@ -42,6 +42,7 @@ def mingw64_archive(root, out)
   gcc = env("NFCXX_CC") || "x86_64-w64-mingw32-gcc"
   gxx = env("NFCXX_CXX") || "x86_64-w64-mingw32-g++"
   run!(gcc, "-O2", "-fno-strict-aliasing", "-c", "-o", "#{tmp}/nfcxx_ldrt.o", "#{root}/be/nfcxx_ldrt.c")
+  run!(gcc, "-O2", "-fno-strict-aliasing", "-c", "-o", "#{tmp}/nfcxx_vla.o", "#{root}/be/nfcxx_vla.c")
   # EDG's runtime.h names ::new_handler, which EDG's own <new> declares; the macros are those of EDG's configuration
   File.write("#{tmp}/pre.h", "#include <new>\nusing std::new_handler;\n")
   defs = %w[LOWER_VARIABLE_LENGTH_ARRAYS FLOAT80_ENABLING_POSSIBLE FLOAT128_ENABLING_POSSIBLE].map { |d| "-D__EDG_#{d}=1" }
@@ -49,7 +50,7 @@ def mingw64_archive(root, out)
     run!(gxx, "-x", "c++", "-std=gnu++17", "-O2", "-w", "-include", "#{tmp}/pre.h", *defs, "-I#{edg}/lib_src", "-I#{edg}/src",
          "-c", "-o", "#{tmp}/#{m}.o", "#{edg}/lib_src/#{m}.c")
   end
-  run!("x86_64-w64-mingw32-ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", *MINGW_CXX_MEMBERS.map { |m| "#{tmp}/#{m}.o" })
+  run!("x86_64-w64-mingw32-ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", "#{tmp}/nfcxx_vla.o", *MINGW_CXX_MEMBERS.map { |m| "#{tmp}/#{m}.o" })
   File.rename("#{tmp}/libnfcxxld.a", lib)
   lib
 end
@@ -69,16 +70,18 @@ end
 cc_bin = env("NFCXX_GCC") || "cc"
 out = env("PATHB_LDRT_OUT") || "#{root}/build/pathb-ldrt-cosmo" if cc_bin.include?("cosmocc")
 src = "#{root}/be/nfcxx_ldrt.c"
+vla = "#{root}/be/nfcxx_vla.c" # variable-length arrays: ahead of EDG's allocator, whose one pool threads would share
 lib = "#{out}/libnfcxxld.a"
-if !File.file?(lib) || (File.exist?(src) && File.mtime(src) > File.mtime(lib))
+if !File.file?(lib) || (File.exist?(src) && File.mtime(src) > File.mtime(lib)) || (File.exist?(vla) && File.mtime(vla) > File.mtime(lib))
   FileUtils.mkdir_p(out)
   tmp, st = Open3.capture2("mktemp", "-d", "#{out}/.tmp.XXXXXX")
   exit(st.exitstatus || 1) unless st.success?
   tmp = tmp.sub(/\n+\z/, "")
   at_exit { FileUtils.rm_rf(tmp) }
-  # -ffunction-sections: one helper per archive member would be better, but one object keeps the link line trivial
+  # -ffunction-sections: one helper per archive member would be better, but one object for them keeps the link line trivial
   run!(cc_bin, "-O2", "-fno-strict-aliasing", "-fPIC", *defines, "-c", "-o", "#{tmp}/nfcxx_ldrt.o", src)
-  run!("ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o")
+  run!(cc_bin, "-O2", "-fno-strict-aliasing", "-fPIC", "-c", "-o", "#{tmp}/nfcxx_vla.o", vla)
+  run!("ar", "rcs", "#{tmp}/libnfcxxld.a", "#{tmp}/nfcxx_ldrt.o", "#{tmp}/nfcxx_vla.o")
   File.rename("#{tmp}/libnfcxxld.a", lib)
 end
 
@@ -87,7 +90,7 @@ end
 # archive and ahead of libstdc++ (the frames mode's order: libC.a's EH runtime must win there); in this mode libstdc++ must
 # provide the C++ ABI, its EH runtime, RTTI and operator new instead. So the script prints a GNU ld input script in place of
 # the archive (as glibc's libc.so is one): INPUT puts the archive, the lowering's helpers, libstdc++ and libgcc_s at this
-# position of the link line. The helpers (the VLA pool, C99 complex arithmetic, and the abort message they print) are
+# position of the link line. The helpers (C99 complex arithmetic, and the abort message it prints) are
 # libC.a's own members, copied into libnfcxxedg.a with their symbols weak: libC.a after the script then gives nothing, and a link that does not
 # name it (g++ x.o $(scripts/pathb-ldrt.rb)) has everything. Not for cosmo (its own C++ runtime) or macOS (ld64 reads no
 # linker scripts).
@@ -101,7 +104,7 @@ end
 # libstdc++'s personality routine calls: a throw in Path B code crashes. Local in the copy, they serve EDG's runtime
 # only. Everything libstdc++ exports comes from libstdc++ (it is searched first), and libC.a itself, after the script,
 # then gives nothing.
-EDG_HELPERS = %w[vla_alloc.o c99_complex.o error.o].freeze
+EDG_HELPERS = %w[c99_complex.o error.o].freeze
 
 # the harness's libC.a: EDG_LIB, else EDG_BUILD's lib, else build/edg/lib (each File.join of a value worked out first: the
 # compiled script, scripts/nfcxx-mrbbc.rb, takes the File calls in this form)
@@ -129,8 +132,7 @@ def edg_helpers(root, out)
 
   # each command runs in tmp through its chdir: (a compiled build, scripts/nfcxx-mrbbc.rb, lowers no block chdir)
   run!("ar", "x", libc, *members, chdir: tmp)
-  # weak: a strong definition elsewhere in the link wins wherever it is (the VLA runtime of an ASan link,
-  # scripts/asan-vla.rb, comes after this script on the line, where libC.a's members were never pulled in)
+  # weak: a strong definition elsewhere in the link wins wherever it is
   members.each { |m| run!("objcopy", "--weaken", m, chdir: tmp) }
   run!("ar", "rcs", "libnfcxxedg.a", *members, chdir: tmp)
   File.rename("#{tmp}/libnfcxxedg.a", lib)
