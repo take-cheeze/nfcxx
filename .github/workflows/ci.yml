@@ -755,11 +755,13 @@ jobs:
         if: github.event_name != 'schedule'
         run: ruby tests/ci/scope_check.rb
 
+      # A pull request's checkout is its merge into main, so HEAD^1 is the main it was merged into. pull_request.base.sha can be
+      # older than that: the diff would then count what others merged in between as this change (the borrowck-gate too).
       - name: Select CI coverage
         if: github.event_name != 'schedule'
         id: paths
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
           MRBBC_CROSS: ${{ steps.filter.outputs.mrbbc_cross }}
         run: ruby scripts/ci-scope.rb
 
@@ -898,7 +900,7 @@ jobs:
       - name: Files to check
         id: files
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: |
           if [ -z "$BASE" ] || [ -z "${BASE//0/}" ]; then base=; else base=$BASE; fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
