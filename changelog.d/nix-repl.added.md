@@ -1,0 +1,1 @@
+- `nfcxx nix repl` (`docs/notes/nix.md`, "`repl`").

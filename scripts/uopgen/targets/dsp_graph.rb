@@ -633,8 +633,8 @@ module UopGen
 
     # the FastRPC skel (tg_graph.so) and the Android client, as dsp_graph_v65.build: HEXAGON_SDK_ROOT, HEXAGON_TOOLCHAIN and an NDK
     # clang (NDK_CLANG; no client when it is missing). kernel_arch v68+ builds the kernels and the skel with the SDK's hexagon-clang
-    # (-mhmx when graph.h has G_HMX, -DG_SKEL_POOL); v65 kernels keep $CC
-    def self.build(outdir, skel_arch: "v68", kernel_arch: "v65", client: true)
+    # (-mhmx when graph.h has G_HMX, -DG_SKEL_POOL, and kernel_extra); v65 kernels keep $CC
+    def self.build(outdir, skel_arch: "v68", kernel_arch: "v65", client: true, kernel_extra: [])
       sdk, tc = ENV.fetch("HEXAGON_SDK_ROOT"), ENV.fetch("HEXAGON_TOOLCHAIN")
       ndk = ENV.fetch("NDK_CLANG", "/usr/lib/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang")
       write_skel_files(outdir)
@@ -651,7 +651,7 @@ module UopGen
             "-fvisibility=hidden", "-o", "impl.o", "skel.c"], outdir)
       objs = if new_arch
                compile_kernels(outdir, arch: kernel_arch, cc: File.join(tc, "bin/hexagon-clang"),
-                               extra: [*(hmx ? ["-mhmx"] : []), "-fvisibility=hidden", "-DG_SKEL_POOL"])
+                               extra: [*(hmx ? ["-mhmx"] : []), "-fvisibility=hidden", "-DG_SKEL_POOL", *kernel_extra])
              else
                compile_kernels(outdir, arch: kernel_arch)
              end

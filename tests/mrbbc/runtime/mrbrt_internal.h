@@ -669,7 +669,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
        BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
        BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL, BC_ENUMERATOR,
-       BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_STOP_ITERATION, BC_COUNT };
+       BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_STOP_ITERATION, BC_SIGNAL_EXCEPTION, BC_INTERRUPT,
+       BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
@@ -975,6 +976,7 @@ RT_SHARED int time_responds(const char *name);
 RT_SHARED int time_send0(MV *dst, const MV *recv, int m);
 RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const char *name);
 RT_SHARED MV to_s_string(const MV *v);
+RT_SHARED int int_sqrt(MV *dst, const MV *recv, const char *name, const MV *n);
 RT_SHARED const char *type_text(const MV *v);
 RT_SHARED unsigned long utf8_codepoint(const char *p, long len);
 RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos);

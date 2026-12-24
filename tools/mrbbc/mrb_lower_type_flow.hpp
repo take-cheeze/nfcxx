@@ -421,6 +421,11 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                            "respond_to_missing?", "prepended", "const_added", "deconstruct", "deconstruct_keys", "append_features",
                            "prepend_features", "extend_object"})
     open.insert(hook);
+  // every name the runtime itself may call. (It makes objects of an exception's class alone, never a covered one, but for a
+  // Class#new, which is a send of new)
+  for (const char *name : mrbbc_runtime_names) {
+    if (std::strcmp(name, "initialize") != 0 && std::strcmp(name, "new") != 0) open.insert(name);
+  }
   for (const auto &al : sh.aliases) {
     open.insert(al.first);
     open.insert(al.second);

@@ -472,10 +472,8 @@ re-raised), and the block's value is the call's; without a block the File is the
 finalizer: an unclosed File keeps its descriptor). The writing mode opens the file
 (created or truncated) before the block, as CRuby's. `fileno` of a standard stream is its
 descriptor; `flock`, `fsync`, `chmod` and `readline` of one raise NotImplementedError. Not lowered: `reopen` (redirecting the process's own streams,
-with `File.new` and `IO#dup`), File::Stat's `mode`, `ino`, `dev`, `gid` and `nlink` and a File's own `mtime`/`stat`, `IO.popen` (process spawning; its block's `pipe.readline`
-lowers, as `readline` of any File, and the popen itself is a run-time refusal), and the sockets' `read_nonblock`,
-`write_nonblock`, `close_write`; `fileno` lowers as the standard
-streams' and a File's, but a UNIXServer and IO.pipe ends are never made (UNIXServer is no host constant, IO.pipe a run-time refusal).
+with `File.new` and `IO#dup`), File::Stat's `mode`, `ino`, `dev`, `gid` and `nlink` and a File's own `mtime`/`stat`, and the sockets' `read_nonblock` and `write_nonblock`; UNIXServer is no host constant.
+Pipes and line reads of a descriptor are in "Pipes, ENV and system calls" below.
 `tests/mrbbc/lower/file_path_methods.rb` and `rterr/file_*` (CRuby's values and errors, without the host) and
 `tests/bc2cpp/mrbbc_uv.rb` (`host_fs`, run in a fresh working directory for CRuby and for each layout, which must be empty
 afterwards, and the `fs_errors`, CRuby's message and class: `rb_file_s_stat`, `rb_file_s_lstat`, `rb_file_s_mtime`,
@@ -495,10 +493,10 @@ with CRuby 4.0's values and errors:
   tabs and exec'd, and so are several arguments (argv) and `[program, argv0]`. A leading Hash is the child's environment
   (String values set, nil removes), and the keywords `chdir:`, `unsetenv_others:` and system's `exception:` (a command
   that fails or cannot be run raises: RuntimeError "Command failed with exit 1: false", or the Errno). `out:` and `err:`
-  take the own stdout or stderr, a file (a path, `[path]` or `[path, mode]` with mode `"w"`, `"a"` or `"r"`; opened 0644
+  take the own stdout or stderr, an IO or any descriptor, a file (a path, `[path]` or `[path, mode]` with mode `"w"`, `"a"` or `"r"`; opened 0644
   before the child starts, and a file that cannot be opened is its Errno, `"No such file or directory - path"`, for system
-  too, as CRuby's) and `err: [:child, :out]`; Open3's `capture2` takes `err:` the same way. Other options (`in:`, a
-  descriptor number other than 1 or 2) raise NotImplementedError. `exec` (a self call too) takes the same command forms and
+  too, as CRuby's) and `err: [:child, :out]`; Open3's `capture2` takes `err:` the same way. `in:` takes a file or an IO, and
+  `[:out, :err] =>` one target for both. Other options raise NotImplementedError. `exec` (a self call too) takes the same command forms and
   options: the streams are flushed (CRuby drops what `$stdout` still buffers: flush first to have the same output),
   `chdir:` and the redirections are applied and the process becomes the command; the
   at_exit blocks do not run, as CRuby's do not, and a command that cannot be run raises its Errno. A command that cannot be run (no such program) is Errno::ENOENT
@@ -522,10 +520,48 @@ with CRuby 4.0's values and errors:
   (`host_const_name`), so a Queue's `wait` stays refused.
 
 Without the host each of these raises NotImplementedError and `$?` is nil (`rterr/process_unhosted`,
-`rterr/process_status_nil`, `rterr/process_status_other`). Not lowered: `IO.popen`, `Open3.popen3`/`popen2` and
-`Process.detach` (a thread), `fork`, `Process.kill`, and redirections other than the ones above. `tests/bc2cpp/mrbbc_uv.rb`'s
+`rterr/process_status_nil`, `rterr/process_status_other`). Not lowered: `Open3.popen3`/`popen2` and
+`Process.detach` (a thread), `Process.kill`, and redirections other than the ones above. `tests/bc2cpp/mrbbc_uv.rb`'s
 `children` compares backticks, system, spawn, the waits, `$?` and Open3 with CRuby (deterministic commands: `echo`,
 `true`, `false`, `sh -c 'exit 3'`, `kill -9 $$`, a missing command; pids masked), and its `cases` the errors.
+
+### Pipes, ENV and system calls
+
+The hosted runtime (libuv and posix) has, with CRuby's values and errors:
+
+- `IO.popen(command[, mode])` with modes `"r"`, `"w"` and `"r+"`, a String, an Array or an environment first, spawn's options,
+  and with or without a block; `IO.pipe` and `IO.for_fd(fd[, mode])` (the block may be `&:read`). `pid`, `close_write`,
+  `close_read` and `close` (which waits for the child and sets `$?`) work on what they return. Not covered:
+  `IO.popen("-")` and the encodings of `IO.pipe`.
+- On an IO open on its descriptor: `gets`, `readline`, `each_line`, `eof?`, `getbyte`, `readbyte`, `readpartial` and `<<`.
+  Lines are read ahead (ivars `file_buf` and `file_skip`); a write to a File after such a read raises NotImplementedError,
+  as the descriptor is then past the line. `$stdin.gets`, `readline` and `eof?` read ahead the same way. Not covered:
+  `gets(chomp: true)` and Kernel's `gets`.
+- `ENV` is a writable Hash: `ENV[k] = v`, `delete` and the rest change the process's environment, so a child sees them.
+  A name or value that is no String is a TypeError.
+- `File.readlink`, `fork` and `Process.fork` (with and without a block), and `syscall` (Linux: Integers and Strings; the kernel
+  writes into an unfrozen String).
+
+`Interrupt` and `SignalException` can be named in a `rescue`, but nothing raises them: a signal ends a compiled program.
+
+A program that defines one of these names, or a class `IO`, `File` or `Process` of its own, gets its own: the receiver
+decides at run time, and a self call binds to the host only when the program has no such method
+(`tests/mrbbc/host_io/own_methods.rb`, `reopened.rb`).
+
+### JSON
+
+A program that says `require "json"`, uses it and defines no `JSON` of its own is compiled with
+`tests/mrbbc/runtime/json_prelude.rb` before it (`ScriptWorldMrbbcBuild.json?`). The parser and the string quoting are
+nfcpoly's (`lib/poly/nfcpoly_json.hpp`), linked as `mrbrt_json.cpp`, which makes the link need the C++ library; the C runtime
+reaches it through `mrbrt_json.h`, and a program linked without it raises NotImplementedError. The nfcast-rb host links it too.
+
+`JSON.parse` (`symbolize_names:`, `max_nesting:`), `generate`, `pretty_generate`, `dump`, `load_file`, `to_json` and the error
+classes behave as CRuby's; a class's own `to_json` is used. Differences: ParserError's messages are nfcpoly's; a Float is written
+as `to_s` writes it (`1.0e+20`) and an empty container as `[]` or `{}`, where CRuby's json changed both between versions;
+comments, NaN and Infinity are not parsed, and any other option raises NotImplementedError.
+
+`bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb [NAME...]` compares `tests/mrbbc/host_io/*.rb` with CRuby for both value
+layouts on libuv, and on the posix layer with a collection at every allocation.
 
 ### Discourse census
 
@@ -645,8 +681,8 @@ region other than to its first instruction is refused.
 covered, except the overlay's class-variable guard.
 
 `tests/bc2cpp/mrbbc_classvars.rb` covers class variables (GETCV, SETCV, `@@x ||=` and `defined?(@@x)`). A
-class variable is a node on the class's list under its `@@` name, and its scope is `self`, which must be a class. So a
-method of a subclass names the subclass where CRuby names the defining class: a known difference, not covered. `@@x ||= v`
+class variable is a node on the class's list under its `@@` name, and its scope is the class or module the code is written in (`mrbbc_cvar_scope`), whatever `self`
+is; the lookup goes up its ancestors, modules included (tests/mrbbc/lower/cvar_lexical.rb). `@@x ||= v`
 compiles, as in mruby, to a handler that takes every error around GETCV. `EXCEPT` gives nil for an error class the
 runtime has no object for, so that handler works. 6 cases, 36 comparisons. `Hash#to_a` is lowered with run-time dispatch: an Array is its own `to_a`, a Hash gives its `[key, value]` pairs, and any
 other receiver raises `NotImplementedError` when reached. So `(1..3).to_a` compiles and fails at run time, not at build time
@@ -1203,7 +1239,7 @@ the native entry (status mode). The compiled ones, each with its world (`tests/b
   `rerun` and `run` (whose signal re-raise, `Signal.trap`/`Process.kill`, is not lowered: a second pass ended by a signal is a
   NotImplementedError there).
 
-They need three runtime additions (libuv build): `ENV`, a frozen Hash snapshot of the environment taken at its first read (a
+They need three runtime additions (libuv build): `ENV`, a Hash of the environment read at its first use (a
 write is a FrozenError where CRuby's would change the environment; child processes get the real one), `File.realpath(path)`
 (CRuby's Errno messages), and `Errno` as a module whose `Errno::ENOENT` and the other names libuv knows are the classes the
 runtime raises, so `rescue Errno::ENOENT` works (`tests/bc2cpp/mrbbc_uv.rb` checks them). The scripts were changed where the
@@ -1908,9 +1944,8 @@ patterns (the fourth, `include?`, is under "Literal arrays that are only asked `
   is not an Integer (a Range, ...), and then calls `mrbbc_getidx`. Both run before the index's instruction, which may
   overwrite an item.
 - **A far index.** A `GETIDX` comes after up to 16 instructions that neither read nor write the array's register, for
-  example `[a, b, c][i + 1]` or `[k, 3][k % 2]`. The register must be a temporary. The instructions may be moves, loads,
-  arithmetic, blockless sends, and `GETIDX` or `ARRAY` on registers above it. The items are copied to a slot of the
-  function, which the `GETIDX`'s `mrbbc_vals_aref` reads.
+  example `[a, b, c][i + 1]` or `[k, 3][k % 2]`. The register must be a temporary. The instructions are those that
+  `passes` allows (below). The items are copied to a slot of the function, which the `GETIDX`'s `mrbbc_vals_aref` reads.
 
 The `GETIDX` of an Array and an Integer is the VM's own: as in mruby, no `[]` the program defines is called. In every
 pattern, no jump lands on the call or the `GETIDX`, no protected region starts there, and it is not an ensure clause's
@@ -1924,6 +1959,16 @@ asks `temp_read` whether the operator is all that reads the temporary (the same 
 no Float left unboxed, no clears in between) and `core_op` for the operator's name, which is empty unless its method is the
 core's (the closed-world condition). `temp_answered` and `temp_ahead` in `lower_insn` emit the jump past the operator, for a
 form tried at the operator or at the instruction before it. A new rule needs only its runtime form and its table of names.
+A rule whose operator comes further on (a far index, ARY_INCLUDE, OWN_SUM) looks past the instructions that `passes` allows:
+those that neither read nor write the temporary, which no block sees. That is one table for every rule: moves, loads,
+arithmetic, and literals, reads of variables and constants, blocks and calls whose registers are all above the temporary.
+OWN_SUM uses `straight`, `passes` and `core_op` but not `temp_read`: its sites are found before the code is lowered, as the
+plan of the unboxed Floats needs them, and `temp_read` asks what was lowered so far.
+
+How often the operator is further on was counted over 304 scripts. For a literal array on the left it is 297 `include?` and
+103 `+` (`[a] + xs`), which have their rules. For `s[i]` compared with something other than a literal it is about 370, but
+nearly all of them index a Hash or an Array (two index a String), so CHR_EQ stays with literals. A Range (4) and an
+`Integer#chr` (11) have too few for a rule. A right operand is always made just before its operator.
 
 **Literal arrays that are only an operand** (ARY_OPERAND, `ary_operand` in `lower_irep`). The array is a temporary and the
 instruction right after it is `x == [a, b]`, `x != [a, b]`, `x + [a, b]` (`v += [a]`), `h[[a, b]]`, or a blockless `key?`, `has_key?`,
@@ -1996,7 +2041,9 @@ each `+`. The String of the `STRING` is new and in a temporary, and until the `A
 written, in the same straight-line code, so nothing else holds it. A core `+` gives a new String again or raises, and so does
 an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_append_own` for two Strings of one encoding, and
 `mrbbc_append_lit` for a literal (PIECE). For another operand the ordinary code runs. A chain that starts with any other value
-(`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The closed-world condition is that `+` is the
+(`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The sums of a literal array,
+`[a] + xs + [b]`, are the same: `mrbbc_append_own` for two Arrays, and `mrbbc_vals_concat` for a literal array on the right
+(ARY_OPERAND), whose items are pushed. A loop of three such sums takes a quarter less time. The closed-world condition is that `+` is the
 core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
 
 **Bytes of a String in place** (`emit_str_getbyte`, `emit_ary_size`). `s.getbyte(i)` and `s.bytesize` test the kind of the
@@ -2054,7 +2101,8 @@ collection is constant.
 
 - **The array is not made.** A blockless `include?` with one argument of a literal array's register is `ary_fuse`'s
   fourth pattern (*inc*). The `SEND` comes after the instructions a far index allows (up to 16), which set the argument:
-  one `MOVE` (`[a, b].include?(x)`), or what works it out (`[a, b].include?(x.to_s)`, `.include?(list[i])`). The `ARRAY`
+  one `MOVE` (`[a, b].include?(x)`), or what works it out (`[a, b].include?(x.to_s)`, `.include?(list[i])`,
+  `.include?(@v)`, `.include?(xs.find { ... })`). The `ARRAY`
   copies the items to a slot of the function, as those instructions may overwrite their registers (one item stays in its
   register), and the `SEND` is `mrbbc_vals_include` on the items and the argument, read where the `SEND` read it. That
   function is Array#include?'s loop (`value_eq` of each item and the argument, in order), so an item's `==` that the
@@ -2069,7 +2117,7 @@ collection is constant.
   compared. Not in the main program or a class body, whose literal runs (`mrbbc_lit_run`) take the loads, and not in a
   function with unboxed Floats.
 
-The rule is a closed-world rule (`ary_include_is_core` in `mrb_lower_passes.hpp`, as CASE_LIT's `case_eq_is_core`):
+The rule is a closed-world rule (`ary_operand_core` in `mrb_lower_passes.hpp`, as CASE_LIT's `case_eq_is_core`):
 `include?` of a literal Array must be the core's. Every def of the name must be an instance method of a class body other
 than Array's or one of its ancestors' (Enumerable, Comparable, Kernel, Object, BasicObject); a def in a module, at the top
 level, on a singleton or in a block turns the rule off, as do an alias, a native method or a gem's Ruby of that name,
@@ -2735,6 +2783,9 @@ builtin iterator yields (`iter_inline` in `mrb_lower_plans.hpp`):
   the runtime's iterator returns at once: a `break` is taken there (its home is this frame), a `return` from the block
   passes on to the function's unwind exit, and `next` is the block's own return. An exception unwinds through the loop as
   through the runtime's. `block_given?` and `yield` in the block read the method's block slot in the frame, as before.
+- **For size** (`--shared-dispatch`), a site whose loop needs nothing of its own (no disp, no unboxed Float result, no
+  unmade rest parameter) calls `mrbbc_it_run`, which runs the same steps, and both paths share one block site. `Klass.new`
+  of a program with several `initialize`s is one call there too (`mrbbc_new_site`; tests/mrbbc/lower/size_loops_new.rb).
 - **The other path.** When `mrbbc_it_begin` answers 0 (a Hash, a Range, a Set, a String, a Lazy, an object), the `BLOCK`
   that the site left out is made there (`emit_iter_closure`, the `OP_BLOCK` case's `mrbbc_block` and `mrbbc_clo_own_top`),
   and lower_send's call runs as it did. The `OP_BLOCK` case emits nothing for a site's block.
@@ -3842,8 +3893,8 @@ In a define_method body and the blocks in it, as in CRuby:
 - A zsuper is CRuby's RuntimeError `implicit argument passing of super from method defined by define_method() is not
   supported. Specify all arguments explicitly.` (`mrbbc_dm_zsuper`, at its ARGARY). mrbc compiles a zsuper with ARGARY only
   when a method of parameters encloses it; elsewhere (a class body, a method of none) it compiles `super` as it compiles
-  `super()`, so a SUPER of no arguments there is refused (`err/define_method_super.rb`): the one raises in CRuby, the other
-  calls.
+  `super()`, and both call (`define_method_super_none.rb`). `mrbc_rb --mruby41` writes an ARGARY of no parameters for the
+  bare one, which raises (`tests/mrbbc/gem_forms/nokey_parameter.rb`).
 - `yield` and `block_given?` read the block of the method the body was made in, as any block's do (CRuby's: not the block
   the defined method's call gives, which only a `&b` parameter takes). A body made in a class body has none (its
   `block_given?` is false; its `yield` is CRuby's SyntaxError), one made in a method has that method's, also after the
@@ -3852,8 +3903,7 @@ In a define_method body and the blocks in it, as in CRuby:
   one in a block value used as the body (`define_method(:m, &b)`) too (`mrbbc_dm_call` takes a break whose target is the
   frame the block was made in).
 
-Refused in a define_method body: a `&nil` parameter, and a SUPER of no arguments where mrbc does not tell a zsuper from
-`super()` (above). A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
+Refused in a define_method body: a `&nil` parameter. A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
 lowered (the closed world needs the name); `__send__`, `send` and `public_send` reach it.
 
 `proc { ... }` (a self call with a literal block, the program not defining `proc`) is the block itself, as `Proc.new` is in
@@ -4280,7 +4330,7 @@ has the static path, `top_direct_shadow.rb` a class and a module singleton with 
 `top_direct_basic_object.rb` a class under BasicObject.
 
 CALL_INLINE takes two more forms in a callee, which the helpers of s-expression code are made of: ISA_INLINE's pair (the
-core constant and the `is_a?` or `kind_of?` after it; the test is inline and any other receiver calls the runtime, with
+class's constant and the `is_a?` or `kind_of?` after it; the test is inline and any other receiver calls the runtime, with
 the site's unwind check), and the returns of nil, true, false and self (`return nil unless ...`).
 
 ISA_INLINE (`--no-isa-inline` turns it off): `x.is_a?(Array)`, `x.kind_of?(String)` and `x.is_a?(Hash)`, where the
@@ -4298,14 +4348,23 @@ test also decides inline while no class sits under BasicObject alone (such an in
 the receiver's register, and a program object is always decided (a class's `===` is Module's, which every object can be
 the argument of). A program that defines `===` looks it up first (`when_core_class.rb`, `when_core_class_own.rb`).
 
-ISA_INLINE also takes a class of the program that stands apart from the core ones (`isa_class_apart`): `x.is_a?(IRStr)` of a
+ISA_INLINE also takes a class of the program that stands apart from the core ones (`class_apart`): `x.is_a?(IRStr)` of a
 compiler pass is mostly asked of a String or an Array, and the answer is false. The class is a `class` statement that
 CLOSED_CONSTS proves the read finds, and each superclass is such a class too, up to Object or a core exception class. So no
 String, Array, Hash or Integer is of it, not even an instance of a subclass of theirs. An instance of exactly the class is
 of it (the object's class word is compared); any other object goes to the runtime, which walks its superclasses. Left to
-the runtime are a subclass of a core class, a name that the program also assigns (`Node = String`), a superclass that is
-an expression, and a core name (`class Integer` reopens the core class). `isa_program_class.rb` runs them all, and
-`run.sh` checks which ones are tested in place.
+the runtime are a subclass of a core class, a name that the program also assigns (`Node = String`), and a superclass that is
+an expression. `isa_program_class.rb` runs them all, and `run.sh` checks which ones are tested in place.
+
+One function answers for every form of the test (`class_test`): which class the send asks about, whichever way it is written
+(`x.is_a?(C)`, `kind_of?`, `C === x`, `when C`) and however the constant is read (`C`, a superclass's `C`, `A::B`). So `when
+Node` and `is_a?(Shop::Item)` have the inline test too, and so does a program class's `is_a?` in a callee that CALL_INLINE
+lowers in place. Integer is a core class of the test: a small integer is of it, and a heap Integer goes to the runtime. A
+core class that the program only reopens stays the core class; one it assigns (`String = Mine`) does not. The class of a
+`Struct.new` of literal members stands apart as well, as a constant (`Point = Struct.new(:x)`) or as a superclass
+(`class Point < Struct.new(:x)`), when `Struct` is the core's, the constant has one definition, the call's value is all that can
+reach it (`c ? Struct.new(:x) : String` is not taken) and its block has no `break`, whose value would be the call's.
+`class_test.rb`, `class_test_struct.rb` and `class_test_shadow.rb` run these and the programs that break them.
 
 A block's frame (and the top level's) is entered inline in a word layout with `--no-enter-inline` off, as a method's is:
 one store of nil per register and the record's fields, where `mrbbc_gc_enter` was called at every yield. A block with
@@ -4444,7 +4503,8 @@ unlimited with a rest; a lambda or a method gives min when min == max, a proc mi
 `**` and `&` are named so. A block is a lambda when it is a `->` body or the literal block of `lambda { }` (or made
 strict by `mrbbc_lambda`). A block given as `&:name` (a Symbol here) is Symbol#to_proc's lambda: arity -2,
 `[[:req], [:rest]]`. A Method of a builtin has unnamed parameters by its arity, an accessor's by its counts.
-`lambda?` of a Method value and a block with `&nil` or `**nil` raise NotImplementedError. `proc_arity.rb` (CRuby's
+`lambda?` of a Method value and a block with `&nil` raise NotImplementedError. A `**nil` parameter (`--mruby41`) is
+`nokey`: keywords given to the body are CRuby's ArgumentError (`mrbbc_nokey`, at its KEYEND). `proc_arity.rb` (CRuby's
 output, `.want`).
 
 - `BLOCK a b` fills a 32-byte closure in a slot of the caller's frame (`mrbbc_block`: the block number, a copy of R(0)
@@ -4880,6 +4940,14 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - Kernel `hash` of self (a program that does not define `hash`): the explicit `self.hash`, Object#hash, the one Hash keys and
   `eql?` use (a Struct's or a Data's of its members).
 
+- By the same table (`core_more_method`), as CRuby's: `gcd`, `lcm`, `gcdlcm`, `remainder`, `pred`, `next_float`,
+  `prev_float`, `Integer.sqrt`; `hex`, `oct`, `prepend` of several, `upto` of Strings; `assoc`, `rassoc`, `fetch` with a
+  block, `repeated_permutation`, `repeated_combination`; `fetch_values`, `store`, `shift`, `replace`, `flatten`,
+  `transform_keys` with a Hash, `merge` of several; `Range#overlap?`, `cover?` of a Range (tests/mrbbc/lower/core_*_more.rb).
+- `sum` compensates its Floats as CRuby's (Kahan-Babuska from the first Float), so `[0.1, 0.2, 0.3].sum` is 0.6.
+- `Class#inherited` runs for a class body and `Class.new`, before the body (inherited_hook.rb).
+- `&x` calls `to_proc` of a Hash or of an object once, before the call (`mrbbc_to_block`, block_to_proc.rb).
+
 `core_forms_more.rb`, rterr/ary_sample_negative.rb and rterr/cvar_get_bad_name.rb (CRuby's run and errors: the pinned mruby has
 no sample or class_variable_get) cover these.
 
@@ -4963,6 +5031,12 @@ them, so their tests have CRuby `.want` files):
   `alias_method` (its old name), `private`, `public`, `protected`, `module_function`, `private_class_method`, and
   `define_method` (its name replaces the def of that name). A send of one by a literal name (`send(:remove_method,
   name)`, `send(:private, name)`) counts as the call does. Other programs' symbol tables hold no such strings.
+  `--literal-respond-to` says that `respond_to?` is only given names the program wrote (a literal, wherever it came from), so a
+  computed operand of it keeps nothing; a name made at run time is then a NotImplementedError. (The flag of the same name of
+  `scripts/mrbbc-used-builtins.rb` says it to the runtime's method lists.)
+  A method whose name the runtime itself looks up (`to_ary`, `coerce`, `first`: `mrbbc_runtime_names.inc`, written by
+  `scripts/mrbbc-runtime-names.rb`) keeps its string in any mode, and so does a private or protected one, for its NoMethodError;
+  `--no-private-names` drops those (the error shows `<sym>`).
 - `method_defined?(name)` and `method_defined?(name, inherit)` of a class or module (`mrbbc_mod_query`): as CRuby's, true
   for a public or protected instance method only (the pinned mruby counts a private one too), whether the method is the
   class's own, inherited, an included module's, an `attr_*` or a `define_method` one; one made private later (`private

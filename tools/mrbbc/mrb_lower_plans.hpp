@@ -1157,6 +1157,7 @@ enum IterKind : int {
   kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19, kItEachIndex = 22
 };
 constexpr int kItPairs2 = 256;        // the runtime's MRBBC_IT_PAIRS2
+constexpr int kItArgs = 512, kItDrops = 1024;  // mrbbc_it_run: an argument in R[a+1], and pvf_drops of a pvf_ret block
 constexpr std::size_t kItSlots = 10;  // the runtime's MRBBC_IT_SLOTS
 struct IterSite {
   std::size_t block_pc = 0;
@@ -1587,6 +1588,7 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
   const bool inject = s.kind == kItInject || s.kind == kItInjectInit, map = s.kind == kItMap;
   if (inject && !b.fpin) return;
   const Unboxed acc = map ? Unboxed{} : unboxed_pair(c);
+  const std::string comp = map || inject ? std::string() : unboxed_pair(c).d;
   const std::string l_f = done_label(c), l_fend = done_label(c);
   c.line("(label " + l_f + ")");
   const std::string more = c.fresh(), done = c.fresh();
@@ -1602,6 +1604,9 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
   c.line("(let " + ret + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
   c.line("(let " + st6 + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 6) + "))");
   c.line("(let " + st7 + " (ptr unsigned_char) (offset " + st + " " + num(kV() * 7) + "))");
+  // the accumulator, boxed for the runtime
+  const std::string total = comp.empty() ? "(eval (call void &\"mrbbc_flt_box\" " + st7 + " " + acc.d + "))"
+                                         : "(eval (call void &\"mrbbc_it_sum_set\" " + st + " " + acc.d + " " + comp + "))";
   const std::string ask = fret_ask_ir();
   if (b.fpin) {
     c.line("(if " + acc.flag + " (then (eval (call void &\"mrbbc_fret_ask_fpin\" " + acc.d + "))) (else " + ask + "))");
@@ -1624,24 +1629,34 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
     c.line("(let " + c.fresh() + " int (call int &\"mrbbc_it_post\" " + st + "))");  // (st[7] = st[6])
     c.line("(goto " + l_loop + ")");
   } else {
-    // sum: acc + the Float, or the Integer or Float total so far (st[7]) + the Float, as Integer#+ and Float#+ give it
+    // sum: acc (at first the Integer or Float total so far, st[7]) + the Float, with comp the error so far (Knuth's two-sum,
+    // the runtime's flt_sum_add). A sum that is not finite is the runtime's, as any other value.
     c.line("(if " + g.flag + " (then");
-    const std::string sum = c.fresh();
-    c.line("(if " + acc.flag + " (then (let " + sum + " double (fadd double " + acc.d + " " + g.d + ")) (set " + acc.d + " " + sum +
-           ") (goto " + l_f + ")))");
     const std::string x = c.fresh(), ok = c.fresh(), first = c.fresh();
+    c.line("(let " + first + " bool (eq bool " + acc.flag + " (const bool 0)))");
+    c.line("(if " + first + " (then");
     c.line("(let " + x + " double (i2f double (const " + wty() + " 0)))");
     c.line("(let " + ok + " bool (const bool 0))");
     flt_operand(c, st7, x, ok);
-    c.line("(if " + ok + " (then (let " + first + " double (fadd double " + x + " " + g.d + ")) (set " + acc.d + " " + first +
-           ") (set " + acc.flag + " (const bool 1)) (goto " + l_f + ")))");
+    c.line("(if " + ok + " (then (set " + acc.d + " " + x + ") (set " + acc.flag + " (const bool 1))))))");
+    c.line("(if " + acc.flag + " (then");
+    auto op = [&](const char *f, const std::string &a, const std::string &b) {
+      const std::string v = c.fresh();
+      c.line("(let " + v + " double (" + f + " double " + a + " " + b + "))");
+      return v;
+    };
+    const std::string t = op("fadd", acc.d, g.d), bb = op("fsub", t, acc.d);
+    const std::string aa = op("fsub", t, bb), ea = op("fsub", acc.d, aa), eb = op("fsub", g.d, bb), err = op("fadd", ea, eb);
+    const std::string cc = op("fadd", comp, err), zero = op("fsub", t, t), fin = c.fresh();
+    c.line("(let " + fin + " bool (eq double " + zero + " " + zero + "))");
+    c.line("(if " + fin + " (then (set " + acc.d + " " + t + ") (set " + comp + " " + cc + ") (goto " + l_f + ")))))");
     c.line("(eval (call void &\"mrbbc_flt_box\" " + st6 + " " + g.d + "))))");
-    c.line("(if " + acc.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + st7 + " " + acc.d + "))))");
+    c.line("(if " + acc.flag + " (then " + total + "))");
     c.line("(let " + c.fresh() + " int (call int &\"mrbbc_it_post\" " + st + "))");
     c.line("(goto " + l_loop + ")");
   }
   c.line("(label " + l_fend + ")");
-  if (!map) c.line("(if " + acc.flag + " (then (eval (call void &\"mrbbc_flt_box\" " + st7 + " " + acc.d + "))))");
+  if (!map) c.line("(if " + acc.flag + " (then " + total + "))");
   c.line("(goto " + l_end + ")");
   (void)kind;
 }
@@ -1664,6 +1679,26 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   c.add_slot(slot, kV() * kItSlots);
   const std::string kind = "(const int " + num(s.kind | (s.pairs2 ? kItPairs2 : 0)) + ")";
   const std::string args = s.nargs != 0 ? c.reg(a + 1) : c.reg(a);
+  // for size, the loop is the runtime's (mrbbc_it_run), which answers 0 for the other path
+  if (g_shared_dispatch && word_layout() && s.vext.empty() && !s.disp &&
+      (!flt_blk(sh, *s.body).ret || flt_blk(sh, *s.body).kind != s.kind)) {
+    const std::string l_after = done_label(c), r = c.fresh(), ran = c.fresh();
+    const bool drops = pvf_ret(sh, *s.body) && pvf_drops(s.kind);
+    c.line("(let " + r + " int (call int &\"mrbbc_it_run\" " + st + " " + c.reg(a) + " (const int " +
+           num(s.kind | (s.pairs2 ? kItPairs2 : 0) | (s.nargs != 0 ? kItArgs : 0) | (drops ? kItDrops : 0)) + ") &\"mrb_b" +
+           num(number_of(sh.block_ids, *s.body, "block")) + "\" $\"frame\" " + c.reg(0) + " " +
+           (c.kind == Kind::Block ? "%4" : "$\"frame\"") + "))");
+    c.line("(let " + ran + " bool (ne int " + r + " (const int 0)))");
+    c.line("(if " + ran + " (then (goto " + l_after + ")))");
+    std::ostringstream outer;
+    std::swap(c.body, outer);
+    slow();
+    std::swap(c.body, outer);
+    c.body << without_last_site(c, outer.str());
+    c.line("(label " + l_after + ")");
+    emit_block_site(c, c.reg(a), next_pc);
+    return;
+  }
   const std::string l_slow = done_label(c), l_loop = done_label(c), l_end = done_label(c), l_site = done_label(c),
                     l_after = done_label(c);
   const std::string argc = c.fresh(), no = c.fresh();

@@ -25,7 +25,8 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
   computes it writes it into `X`'s region (in place) when every other reader of `X` comes before it, so nothing is looped
   back after a run.
 - **`com.microsoft::MatMulNBits`:** `bits` 4, `block_size` 128, no zero points (or all of them 8), `K % 128 == 0`,
-  `N % 32 == 0`, at most 32 rows.
+  `N % 32 == 0`, at most 64 rows. 33 to 64 rows run as two sets of 32 over the same expanded weight tiles (`emit_hmx_q4_rows2_h`,
+  3.5 MB of VTCM): PLaMo 3's five GEMMs of a layer take 3.03 ms at 32 rows, 3.77 at 48, 4.23 at 64.
   - It runs as the HMX int4 GEMM (`hmx_q4.rb`).
   - `pack_matmul_nbits` repacks the weight straight from `MatMulNBits`' bytes into the kernel's tile-major codes and fp16
     scale lanes. The result is `pack_int4_hmx`'s layout, computed a 32-column block at a time from byte strings. A
@@ -54,9 +55,23 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
     resolution beside the row's largest weight, 1. A row masked entirely takes every block, as the three kernels do. On the
     Q8B, PLaMo 3's layer (4 key heads of 6 query heads, 8 rows, 256 slots): 425 us as three kernels; fused 112 us over a
     28-key prefix, 324 us with every key open. Values per query head fall back to the three kernels.
+    With 512 keys or more (a cache several sequences share), neighbouring query rows leave different blocks open, so a tile
+    is one mask row's query heads over a list of that row's open blocks. PLaMo 3, 32 rows of 32 sequences over 2048 slots:
+    3.95 -> 1.45 ms a layer, the same bits. The mask scan reads its result back once per 32 blocks: a scalar read of a
+    vector just stored stalls, and one per block cost 0.9 ms. How the keys and values are prefetched matters as much: a mask row
+    is scanned once for all its key heads, a head's keys are fetched just before they are used, its values once the scores are
+    done, and no fetch is started while another still runs (one head ahead: 1.21 ms; this way 0.75, at 1920 slots). A cache
+    length that is a power of two puts every key row in the same few L2 sets: 1.45 ms at 2048 slots, 1.05 at 1920 with the
+    same kernel. So use another multiple of 32.
   - `ScatterElements` (reduction none) and `Expand`, element by element. A scatter that makes a state's next value writes
     only the updated elements into the state's region (the node itself may read the state): a KV cache's new rows instead of
     `past * keep + new @ wsel` over the whole cache (89 us a layer's write for PLaMo 3's 256 slots, 30 us as a scatter).
+    When the indices are an `Expand` of a 1-D list of slots along the scatter's axis, the kernel reads the list itself and
+    copies whole runs; other indices are expanded and take the element loop.
+  - `Split` of an int4 GEMM's fp16 product along its rows, when only elementwise ops read the parts and only int4 GEMMs read
+    the result: one fp16 -> fp16 kernel reads the parts in place (PLaMo 3's `gate | up`). Any other reader gets float32 copies.
+  - `TopK` over the last axis, the indices only: float bits compared as integers, k max / min pairs a lane, then a second pass
+    for the elements at or above the k-th largest (24 x 107520, k = 4: 0.46 ms). `ArgMax` of an fp16 product is its k = 1. `Concat` along the leading axis.
   - The elementwise vector loop unrolls by 4: an exp or reciprocal is a long chain of dependent qf32 ops, and four
     independent vectors interleave (PLaMo 3's SiLU * up over 8 x 10240: 179 -> 95 us).
   - `Transpose` and `Split` as copies; `Reshape Unsqueeze Squeeze Flatten Identity` as views.

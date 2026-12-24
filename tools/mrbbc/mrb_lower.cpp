@@ -99,9 +99,45 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
               kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39, kXInsert = 40, kXProduct = 41,
               kXReverseBang = 42;
 // The mruby core builtins of the Discourse census that no other helper takes (enum mrbbc_core_more): backtrace, exception,
-// a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
+// a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block; and the Enumerable and
+// Integer methods of a count, a block or a pattern (core_more_method).
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
-              kCmKeepIf = 6, kCmFilterBang = 7;
+              kCmKeepIf = 6, kCmFilterBang = 7, kCmMin = 8, kCmMax = 9, kCmMinmax = 10, kCmMinmaxBy = 11, kCmOneP = 12,
+              kCmEachEntry = 13, kCmChunkWhile = 14, kCmCycle = 15, kCmFlatten = 16, kCmFlattenBang = 17, kCmPermutation = 18,
+              kCmFdiv = 19, kCmDigits = 20, kCmPow = 21, kCmGcd = 22, kCmLcm = 23, kCmGcdlcm = 24, kCmRemainder = 25,
+              kCmPred = 26, kCmNextFloat = 27, kCmPrevFloat = 28, kCmAssoc = 29, kCmRassoc = 30, kCmSum = 31, kCmAnyP = 32,
+              kCmFetchValues = 33, kCmTransformKeys = 34, kCmDefaultProc = 35, kCmStore = 36, kCmHex = 37, kCmOct = 38,
+              kCmOverlapP = 39, kCmIdentityP = 40, kCmUpto = 41, kCmDownto = 42, kCmPush = 43, kCmMerge = 44,
+              kCmMergeBang = 45, kCmRepPerm = 46, kCmRepComb = 47;
+// The code of a name with n arguments and a block or none, or -1: those whose other counts have a builtin of their own (min,
+// one?, flatten, ...) are here only at the counts it does not take.
+int core_more_method(const std::string &name, unsigned n, bool has_blk) {
+  static const struct {
+    const char *name;
+    int code;
+    char blk;  // 0: without a block, 1: with one, 2: either
+    unsigned lo, hi;
+  } rows[] = {{"min", kCmMin, 1, 0, 1}, {"min", kCmMin, 0, 1, 1}, {"max", kCmMax, 1, 0, 1}, {"max", kCmMax, 0, 1, 1},
+              {"minmax", kCmMinmax, 1, 0, 0}, {"minmax_by", kCmMinmaxBy, 1, 0, 0}, {"one?", kCmOneP, 1, 0, 0},
+              {"one?", kCmOneP, 0, 1, 1}, {"each_entry", kCmEachEntry, 2, 0, 0}, {"chunk_while", kCmChunkWhile, 1, 0, 0},
+              {"cycle", kCmCycle, 2, 0, 1}, {"flatten", kCmFlatten, 0, 1, 1}, {"flatten!", kCmFlattenBang, 0, 1, 1},
+              {"permutation", kCmPermutation, 2, 0, 1}, {"fdiv", kCmFdiv, 0, 1, 1}, {"digits", kCmDigits, 0, 0, 1},
+              {"pow", kCmPow, 0, 1, 2}, {"gcd", kCmGcd, 0, 1, 1}, {"lcm", kCmLcm, 0, 1, 1}, {"gcdlcm", kCmGcdlcm, 0, 1, 1},
+              {"remainder", kCmRemainder, 0, 1, 1}, {"pred", kCmPred, 0, 0, 0}, {"next_float", kCmNextFloat, 0, 0, 0},
+              {"prev_float", kCmPrevFloat, 0, 0, 0}, {"assoc", kCmAssoc, 0, 1, 1}, {"rassoc", kCmRassoc, 0, 1, 1},
+              {"sum", kCmSum, 2, 1, 1}, {"any?", kCmAnyP, 1, 1, 1}, {"fetch_values", kCmFetchValues, 2, 0, 14},
+              {"transform_keys", kCmTransformKeys, 2, 1, 1}, {"default_proc", kCmDefaultProc, 0, 0, 0},
+              {"store", kCmStore, 0, 2, 2}, {"hex", kCmHex, 0, 0, 0}, {"oct", kCmOct, 0, 0, 0},
+              {"overlap?", kCmOverlapP, 0, 1, 1}, {"compare_by_identity?", kCmIdentityP, 0, 0, 0}, {"upto", kCmUpto, 0, 1, 1},
+              {"downto", kCmDownto, 0, 1, 1}, {"push", kCmPush, 0, 0, 0}, {"append", kCmPush, 0, 0, 0},
+              {"merge", kCmMerge, 2, 0, 0}, {"merge", kCmMerge, 2, 2, 14}, {"merge!", kCmMergeBang, 2, 0, 0},
+              {"merge!", kCmMergeBang, 2, 2, 14}, {"update", kCmMergeBang, 2, 0, 0}, {"update", kCmMergeBang, 2, 2, 14},
+              {"repeated_permutation", kCmRepPerm, 2, 1, 1}, {"repeated_combination", kCmRepComb, 2, 1, 1}};
+  for (const auto &r : rows) {
+    if (name == r.name && n >= r.lo && n <= r.hi && (r.blk == 2 || (r.blk == 1) == has_blk)) return r.code;
+  }
+  return -1;
+}
 // The CRuby core builtins of the Discourse census (enum mrbbc_core_extra; append only).
 constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxFullMessage = 3, kCxLineno = 4, kCxLabel = 5,
               kCxBaseLabel = 6, kCxAbsolutePath = 7, kCxCaller = 8, kCxCallerLocations = 9, kCxCvarGet = 10,
@@ -186,7 +222,7 @@ constexpr int kModMethodDefined = 0, kModConstDefined = 1, kModPrivateMethodDefi
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, respond_to? and instance_of?.
 constexpr int kRIsA = 0, kRRespondTo = 1, kRInstanceOf = 2;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
-constexpr int kRxMatchOp = 0, kRxEqq = 1, kRxMatchP = 2, kRxMatch = 3;
+constexpr int kRxMatchOp = 0, kRxEqq = 1, kRxMatchP = 2, kRxMatch = 3, kRxSplatEqq = 4;
 
 
 // What a function lowers: the main program, a method body (its argv and blk parameters) or a block body (its argv, argc
@@ -596,6 +632,7 @@ struct Shared {
     const mrb::Irep *irep = nullptr;
     std::string full, sup;
     int sup_state = 0;
+    std::size_t at = 0, sup_at = 0;  // the CLASS, and the instruction that wrote its superclass
   };
   struct IncDecl {
     const mrb::Irep *irep = nullptr;
@@ -606,7 +643,8 @@ struct Shared {
   std::vector<IncDecl> inc_decls;
   bool inc_unknown = false;  // an include or prepend whose receiver, argument count or kind is not a plain `include X` of a body
   std::map<std::string, std::string> super_of;              // closed_const_prepare: class (full) -> superclass (full, or a core name; "" none, "?" not known)
-  std::set<std::string> expr_super;                        // the classes with a superclass that is an expression (Class.new(...)) in some class statement
+  std::set<std::string> expr_super;                        // the classes with a superclass that is an expression (Class.new(...)) in some class statement, but for a Struct.new
+  std::set<std::string> struct_consts;                     // the constants a site sets to the class of a Struct.new of literal members
   std::map<std::string, std::vector<std::string>> incs_of;  // class (full) -> included modules, in order
   std::map<std::string, ClosedDef> closed;
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::size_t> load_seq;
@@ -692,6 +730,7 @@ struct Shared {
   std::vector<std::pair<std::size_t, std::size_t>> guard_syms;  // (place in guard_rows, a symbol's first-use number)
   std::vector<std::size_t> sym_final;                // --sym-ids: a first-use number's index (number_sym_ids)
   bool shared_init = false;
+  bool new_site = false;     // a new calls mrbbc_new_site
   // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the parameter lists of the blocks and the methods
   // are data items (mrbbc_blk_shapes, mrbbc_meth_shapes; param_shapes_data)
   bool param_shapes = false;
@@ -833,6 +872,18 @@ struct SpecFarg {
   std::string src_d, src_flag;
 };
 
+// ISA_INLINE: a test of a value's class, x.is_a?(C) or C === x, whose C is known (class_test). kind is the GC kind of the values of
+// a core C, kGcSmallInt for Integer, or kClassApart for a class of the program that no String, Array, Hash or Integer is of.
+constexpr int kGcHash = 3, kGcSmallInt = -1, kClassApart = 0;
+struct ClassTest {
+  std::size_t pc = SIZE_MAX;  // the send, SIZE_MAX for none
+  int kind = kClassApart;
+  bool eqq = false;           // C === x: C is R[a] and x is R[a+1]
+  std::size_t get = 0;        // the read of C
+  std::string def;            // the constant C is read from
+  bool found() const { return pc != SIZE_MAX; }
+};
+
 struct Ctx {
   std::function<std::string(std::size_t)> target;  // the label a jump to a pc uses at the current instruction (its region exits)
   Shared &sh;
@@ -924,14 +975,7 @@ struct Ctx {
   std::string typed_guard;
   // A push or << on an Array of exact class (exact_core_prepare): the instruction it is at (SIZE_MAX: none)
   std::size_t exact_arr_pc = SIZE_MAX;
-  // ISA_INLINE: the is_a? or kind_of? send whose argument is the core Array, String or Hash (isa_core_kind): the
-  // instruction it is at (SIZE_MAX: none) and the object kind of that class's values; 0 for a class of the program that no
-  // String, Array, Hash or Integer is of (isa_class_apart)
-  std::size_t isa_pc = SIZE_MAX;
-  int isa_kind = 0;
-  // the same for `Array === x` (a `when Array`): the send whose receiver is the core class and whose argument a MOVE set
-  std::size_t eqq_pc = SIZE_MAX;
-  int eqq_kind = 0;
+  ClassTest cls_test;  // ISA_INLINE: the class test that the send being lowered is (class_test)
   // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
   const mrb::Insn *cf_insn = nullptr;
   std::set<int> cf_keep;
@@ -963,6 +1007,7 @@ struct Ctx {
   // a name unique in the function, for the slots of a call that is lowered more than once (the candidates of a dynamic name)
   std::string uniq() { return "u" + std::to_string(next++); }
   void line(const std::string &s) { body << "  " << s << "\n"; }
+  std::string last_site;  // the text of the last emit_block_site
 
   // The address of R(i): the frame's slot i, defined by the prologue as the register kFirstReg + i (the emitter names
   // registers by number only), checked against the irep's register count. With a register map (inlining), R(i) is the
@@ -1059,7 +1104,7 @@ const std::vector<ModuleNative> *g_module_natives = nullptr;  // --module-native
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
-bool g_isa_inline = true;   // ISA_INLINE (emit_isa_core)
+bool g_isa_inline = true;   // ISA_INLINE (class_test, emit_class_test)
 bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
 bool g_core_first = true;   // CORE_FIRST (core_first_send)
 bool g_no_core_natives = false;               // LowerOptions::no_core_natives
@@ -1270,6 +1315,8 @@ std::set<std::string> g_reopened;  // full names defined by more than one class/
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
 // arms of the classes on that class's chain (call_facts_send_prepare).
 bool g_call_facts = false;
+bool g_private_names = true;  // LowerOptions::private_names
+bool g_literal_respond_to = false;  // LowerOptions::literal_respond_to
 bool g_static_dyn_sends = false;  // static_dyn_computed and the static names table (the runtime's check)
 std::map<std::string, int> g_cf_answer;           // m1 -> the ty_inst of its one class K
 std::map<int, std::set<std::string>> g_cf_chain;  // a ty_inst -> the crefs on K's chain, K first
@@ -1972,19 +2019,19 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
   close_ifs(c, opened);
 }
 
-// ISA_INLINE: r = r.is_a?(C) for C the core Array, String or Hash (kind: the GC kind of its values), then a jump to
-// `done`, when r holds a value the kind byte or the word decides: an Array, String or Hash (an instance of a program
-// subclass has the kind too) is of C when its kind is C's, and a small Integer is of none. Any other receiver falls
-// through to the caller's runtime call (an instance may be a BasicObject, which has no is_a?).
-constexpr int kGcHash = 3, kGcClo = 10;
+// ISA_INLINE: the answer of a class test (class_test) at R[a], x.is_a?(C) or C === x, to R[a], then a jump to `done`, when x
+// is a value that the kind byte or the word decides. An Array, a String or a Hash (an instance of a program subclass has the kind
+// too) is of a core C when its kind is C's, and a small Integer is of Integer alone. Any other value falls through to the
+// caller's runtime call (an instance may be a BasicObject, which has no is_a?).
+constexpr int kGcClo = 10;
 constexpr int kGcObjKind = 5;  // (GC_OBJ: a program object)
-// (r is the value tested and dst the register the answer goes to: the same one for is_a?, the class's for ===. objects:
-// an instance of a program class is of none of the three either, where every such instance has is_a? (no class under
-// BasicObject alone) or the test is the class's ===.)
-// kind 0 is a class of the program that none of the three is of (isa_class_apart), in the register cls: an instance of
-// exactly that class is of it, and any other instance goes to the call, which walks its superclasses.
-void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kind, const std::string &done, bool objects,
-                   const std::string &cls = "") {
+// (x is R[a] and C R[a+1] for is_a?, the other way round for ===. objects: every instance of a program class has is_a? (no
+// class sits under BasicObject alone); the === is the class's, which any object can be asked. Such an instance is of no core C.)
+// Of a class of the program that no core value is of (kClassApart), an instance of exactly that class is of it, and any other
+// instance goes to the call, which walks its superclasses.
+void emit_class_test(Ctx &c, const ClassTest &t, unsigned a, const std::string &done, bool objects) {
+  const std::string dst = c.reg(a), r = c.reg(t.eqq ? a + 1 : a);
+  if (t.eqq) objects = true;
   const std::string wt = wty(), w = load_word(c, r);
   std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh();
   c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
@@ -2000,8 +2047,8 @@ void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kin
     const std::string is = c.fresh();
     c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(other) + ")))");
     c.line("(if " + is + " (then");
-    if (kind == 0 && other == kGcObjKind) {
-      const std::string op = c.fresh(), have = c.fresh(), same = c.fresh(), want = load_word(c, cls);
+    if (t.kind == kClassApart && other == kGcObjKind) {
+      const std::string op = c.fresh(), have = c.fresh(), same = c.fresh(), want = load_word(c, c.reg(t.eqq ? a : a + 1));
       c.line("(let " + op + " (ptr " + wt + ") (offset " + p + " 0))");  // (MObj.cls)
       c.line("(let " + have + " " + wt + " (load " + wt + " " + op + "))");
       c.line("(let " + same + " bool (eq " + wt + " " + have + " " + want + "))");
@@ -2011,14 +2058,14 @@ void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kin
       c.line("))))");
       continue;
     }
-    store_tag(c, dst, other == kind ? kTagTrue : kTagFalse);
+    store_tag(c, dst, other == t.kind ? kTagTrue : kTagFalse);
     c.line("(goto " + done + ")");
     c.line("))");
   }
   c.line("))))");
   const std::string small = word_is_int(c, w);
   c.line("(if " + small + " (then");
-  store_tag(c, dst, kTagFalse);
+  store_tag(c, dst, t.kind == kGcSmallInt ? kTagTrue : kTagFalse);
   c.line("(goto " + done + ")");
   c.line("))");
 }
@@ -2611,6 +2658,8 @@ std::string sym_ns_arg(Shared &sh, const std::string &name) {
 }
 // Whether a send may be mrbbc_send_ic: it needs the inline cache and the name as a string, and a module's numbers are not
 // the dispatcher's.
+// mrbbc_respond_to's count of arguments, with the check of --literal-respond-to
+std::string respond_count(unsigned n) { return "(const long " + std::to_string(g_literal_respond_to ? n | 4 : n) + ")"; }
 bool compact_sends() { return g_compact && !g_no_ic && !g_no_sym_names && !g_module_mode; }
 std::string sym_ns_fn(const std::string &fn) { return g_no_sym_names ? fn + "_i" : fn; }
 
@@ -3666,6 +3715,7 @@ bool attr_ident(const std::string &s) {
 // The method names of mruby's builtin classes (the runtime's list, sorted in strcmp order).
 #include "../../tests/mrbbc/runtime/mrbbc_builtin_names.inc"
 #include "../../tests/mrbbc/runtime/mrbbc_object_names.inc"
+#include "../../tests/mrbbc/runtime/mrbbc_runtime_names.inc"
 
 // The Kernel methods CRuby defines on every object (its public and private module functions). A self call of one of these
 // names that the closed program does not define is still a call of Kernel's method: it stays a refusal rather than a
@@ -3942,7 +3992,7 @@ bool reflection_method(const std::string &name, int &which) {
 bool regex_method(const std::string &name, int &which) {
   static const NameCode kCodes[] = {
       {"=~", kRxMatchOp}, {"===", kRxEqq},
-      {"__case_eqq", kRxEqq},  // mruby's case/when tests with __case_eqq
+      {"__case_eqq", kRxSplatEqq},  // `when *list` and `rescue *list`
       {"match?", kRxMatchP}, {"match", kRxMatch},
   };
   return name_code(kCodes, name, which);
@@ -4093,6 +4143,17 @@ bool body_params(const mrb::Irep &body, Params &p) {
   p.kd = (static_cast<long>((aspec >> 2) & 0x1f) > 0 || p.kdict) ? 1 : 0;
   // no bit past NOBLOCK (bit 23). p is filled anyway, for report_refusals.
   return (aspec >> 24) == 0;
+}
+
+// Whether a body has a `**nil` parameter: mrbc_rb --mruby41 makes it a `**` parameter whose Hash must be empty, a KEYEND with no
+// named keyword (one with names and a `**` has no KEYEND).
+bool nokey_body(const mrb::Irep &body) {
+  Params p;
+  if (!body_params(body, p) || !p.kdict) return false;
+  for (const mrb::Insn &in : decode_lowered(body)) {
+    if (in.op == mrb::OP_KEYEND) return true;
+  }
+  return false;
 }
 
 // The KARGs of a method's named keywords, in the order declared: each names its keyword and the local that holds its value.
@@ -5826,6 +5887,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_literal_respond_to = options.literal_respond_to;
+  g_private_names = options.private_names;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
@@ -5956,6 +6019,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_literal_respond_to = options.literal_respond_to;
+  g_private_names = options.private_names;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
@@ -6187,7 +6252,7 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
       }
       if (!sends && testing.count(call) == 0) continue;
       if (n == 15 || !literal_name(irep, insns, i, in.args[0] + 1, lit)) {
-        if (!sends) return true;
+        if (!sends && !(call == "respond_to?" && g_literal_respond_to)) return true;
       } else if (sends && testing.count(lit) != 0) {
         return true;
       } else if (!sends) {
@@ -6419,6 +6484,12 @@ void number_sym_ids(Shared &sh) {
         symbol_data(sh, op);
         sh.str_sym_names.insert(op);
       }
+    }
+    // a method of the program with a name the runtime itself looks up (to_ary, coerce, first)
+    for (const char *name : mrbbc_runtime_names) {
+      if (sh.sym_ids.count(name) == 0 || (sh.defined.count(name) == 0 && sh.methods_named.count(name) == 0)) continue;
+      symbol_data(sh, name);
+      sh.str_sym_names.insert(name);
     }
     auto it = std::stable_partition(order.begin(), order.end(), [&](std::size_t idx) {
       return sh.str_sym_names.count(sh.sym_id_items[idx]) != 0;
@@ -6853,6 +6924,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
   g_static_dyn_sends = options.static_dynamic_sends;
+  g_literal_respond_to = options.literal_respond_to;
+  g_private_names = options.private_names;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
   g_module_natives = &options.module_natives;
@@ -7086,6 +7159,15 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
         << "  (let %8 int (const int 1))\n"
         << "  (if %6 (then (set %7 %8)))\n"
         << "  (return %7))\n";
+    if (sh.new_site) {
+      out << "(function \"mrbbc_new_site\" (ret int) (params (param %0 \"at\" (ptr (struct \"MV\")))"
+          << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argc\" long))\n"
+          << "  (let %3 int (call int &\"mrbbc_new_make\" %0 %2))\n"
+          << "  (let %4 bool (ne int %3 (const int 0)))\n"
+          << "  (if %4 (then (return (const int 0))))\n"
+          << "  (let %5 int (call int &\"mrbbc_shared_init\" %1 %0 %2 (const long 0)))\n"
+          << "  (return %5))\n";
+    }
     sh.functions += out.str();
   }
   const std::string fc_sym_ty = sym_send_fn("") == "_i" ? "int" : "(ptr (const char))";

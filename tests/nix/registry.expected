@@ -1,0 +1,635 @@
+$ registry list
+global flake:a git+file://DIR/a
+global flake:b git+file://DIR/b
+global flake:c git+file://DIR/c
+$ eval --raw --inputs-from ./c b#v
+ba1
+$ eval --raw --inputs-from ./c x#v
+a2
+$ eval --raw --inputs-from ./c y#v
+a1
+$ eval --raw --inputs-from ./c e#v
+a1
+$ eval --raw --no-write-lock-file --inputs-from ./c d#v
+sub
+$ eval --raw --inputs-from ./c a#v
+a2
+$ eval --raw --inputs-from ./c nope#v
+failed
+$ eval --raw --inputs-from ./nope a#v
+failed
+$ eval --raw --inputs-from ./c --inputs-from x x#v
+a2
+$ eval --raw --inputs-from x --inputs-from ./c x#v
+failed
+$ eval --raw --inputs-from ./b --override-flake a ./z a#v
+a1
+$ eval --raw --override-flake a ./z --override-flake a ./b a#v
+z
+$ eval --raw --override-flake q a --override-flake a ./z q#v
+z
+$ eval --raw --override-flake q r --override-flake r q q#v
+failed
+$ eval --raw --override-flake a a#v ./nope
+failed
+$ eval --raw --override-flake a ./z --override-input a a ./u#v
+z
+$ eval --raw --no-use-registries a#v
+failed
+$ eval --raw --no-registries --override-flake a ./z a#v
+failed
+$ eval --raw --no-use-registries ./u#v
+failed
+$ eval --raw --no-use-registries ./z#v
+z
+$ eval --raw --option use-registries false a#v
+failed
+! ls u
+flake.nix
+$ eval --raw --no-write-lock-file --inputs-from ./b ./u#v
+a1
+$ eval --raw --no-write-lock-file --override-flake a ./z ./u#v
+z
+$ eval --raw --no-write-lock-file --override-flake git+file://DIR/a ./z ./u#v
+z
+$ registry add a DIR/z
+$ registry list
+user   flake:a path:DIR/z
+global flake:a git+file://DIR/a
+global flake:b git+file://DIR/b
+global flake:c git+file://DIR/c
+$ eval --raw a#v
+z
+$ eval --raw --no-write-lock-file ./u#v
+a2
+$ eval --raw --override-input a a ./u#v
+z
+$ eval --raw --impure --expr (builtins.getFlake"a").v
+z
+$ eval --raw --impure --expr (import(builtins.fetchTree"flake:a"+"/flake.nix")).outputs{}
+failed
+$ registry add a ./z
+failed
+$ registry add g github:o/r/main
+$ registry add t https://example.org/x.tar.gz
+$ registry add f https://example.org/x
+$ registry add d git+file://DIR/d?dir=sub
+$ registry add i a/v1
+$ registry add v/v1 g
+$ registry add git+file://DIR/a git+file://DIR/b
+$ registry add github:x/y github:z/w
+! cat h/.config/nix/registry.json
+{
+  "flakes": [
+    {
+      "from": {
+        "id": "a",
+        "type": "indirect"
+      },
+      "to": {
+        "path": "DIR/z",
+        "type": "path"
+      }
+    },
+    {
+      "from": {
+        "id": "g",
+        "type": "indirect"
+      },
+      "to": {
+        "owner": "o",
+        "ref": "main",
+        "repo": "r",
+        "type": "github"
+      }
+    },
+    {
+      "from": {
+        "id": "t",
+        "type": "indirect"
+      },
+      "to": {
+        "type": "tarball",
+        "url": "https://example.org/x.tar.gz"
+      }
+    },
+    {
+      "from": {
+        "id": "f",
+        "type": "indirect"
+      },
+      "to": {
+        "type": "tarball",
+        "url": "https://example.org/x"
+      }
+    },
+    {
+      "from": {
+        "id": "d",
+        "type": "indirect"
+      },
+      "to": {
+        "dir": "sub",
+        "type": "git",
+        "url": "file://DIR/d"
+      }
+    },
+    {
+      "from": {
+        "id": "i",
+        "type": "indirect"
+      },
+      "to": {
+        "id": "a",
+        "ref": "v1",
+        "type": "indirect"
+      }
+    },
+    {
+      "from": {
+        "id": "v",
+        "ref": "v1",
+        "type": "indirect"
+      },
+      "to": {
+        "id": "g",
+        "type": "indirect"
+      }
+    },
+    {
+      "from": {
+        "type": "git",
+        "url": "file://DIR/a"
+      },
+      "to": {
+        "type": "git",
+        "url": "file://DIR/b"
+      }
+    },
+    {
+      "from": {
+        "owner": "x",
+        "repo": "y",
+        "type": "github"
+      },
+      "to": {
+        "owner": "z",
+        "repo": "w",
+        "type": "github"
+      }
+    }
+  ],
+  "version": 2
+}$ registry resolve a g g/x g/REV i i/v2 v/v1 github:x/y github:x/y/main b/v2 gitlab:q/r/x
+failed
+path:DIR/z
+github:o/r/main
+github:o/r/x
+github:o/r/REV
+$ registry resolve flake:d?dir=other d/v1
+git+file://DIR/d?dir=sub
+git+file://DIR/d?dir=sub&ref=v1
+$ registry resolve v
+failed
+$ registry resolve a/v1
+failed
+$ registry resolve t/v1
+failed
+$ registry resolve f/REV
+failed
+$ registry resolve g/v1/REV
+failed
+$ registry resolve
+$ eval --raw --no-write-lock-file d#v
+sub
+$ eval --raw git+file://DIR/a#v
+a2
+$ registry remove a
+$ registry remove a
+$ registry remove git+file://DIR/a
+$ registry remove github:x/y
+$ registry remove v
+$ registry list
+user   flake:g github:o/r/main
+user   flake:t https://example.org/x.tar.gz
+user   flake:f https://example.org/x
+user   flake:d git+file://DIR/d?dir=sub
+user   flake:i flake:a/v1
+user   flake:v/v1 flake:g
+global flake:a git+file://DIR/a
+global flake:b git+file://DIR/b
+global flake:c git+file://DIR/c
+$ registry pin a
+! git -C a commit -q --allow-empty -m a-3
+$ registry pin a
+$ registry pin z DIR/z
+$ registry pin git+file://DIR/d?dir=sub
+$ registry pin nope
+failed
+! cat h/.config/nix/registry.json
+{
+  "flakes": [
+    {
+      "from": {
+        "id": "g",
+        "type": "indirect"
+      },
+      "to": {
+        "owner": "o",
+        "ref": "main",
+        "repo": "r",
+        "type": "github"
+      }
+    },
+    {
+      "from": {
+        "id": "t",
+        "type": "indirect"
+      },
+      "to": {
+        "type": "tarball",
+        "url": "https://example.org/x.tar.gz"
+      }
+    },
+    {
+      "from": {
+        "id": "f",
+        "type": "indirect"
+      },
+      "to": {
+        "type": "tarball",
+        "url": "https://example.org/x"
+      }
+    },
+    {
+      "from": {
+        "id": "d",
+        "type": "indirect"
+      },
+      "to": {
+        "dir": "sub",
+        "type": "git",
+        "url": "file://DIR/d"
+      }
+    },
+    {
+      "from": {
+        "id": "i",
+        "type": "indirect"
+      },
+      "to": {
+        "id": "a",
+        "ref": "v1",
+        "type": "indirect"
+      }
+    },
+    {
+      "from": {
+        "id": "v",
+        "ref": "v1",
+        "type": "indirect"
+      },
+      "to": {
+        "id": "g",
+        "type": "indirect"
+      }
+    },
+    {
+      "from": {
+        "id": "a",
+        "type": "indirect"
+      },
+      "to": {
+        "__final": true,
+        "lastModified": TIME,
+        "ref": "refs/heads/main",
+        "rev": "REV",
+        "revCount": 2,
+        "type": "git",
+        "url": "file://DIR/a"
+      }
+    },
+    {
+      "from": {
+        "id": "z",
+        "type": "indirect"
+      },
+      "to": {
+        "__final": true,
+        "lastModified": TIME,
+        "path": "DIR/z",
+        "type": "path"
+      }
+    },
+    {
+      "from": {
+        "type": "git",
+        "url": "file://DIR/d"
+      },
+      "to": {
+        "__final": true,
+        "dir": "sub",
+        "lastModified": TIME,
+        "ref": "refs/heads/main",
+        "rev": "REV",
+        "revCount": 1,
+        "type": "git",
+        "url": "file://DIR/d"
+      }
+    }
+  ],
+  "version": 2
+}$ eval --raw a#v
+a2
+$ eval --raw a/v1#v
+a2
+$ registry add --registry DIR/my.json a DIR/z
+$ registry pin --registry DIR/my.json b
+$ registry remove --registry DIR/my.json a
+! cat my.json
+{
+  "flakes": [
+    {
+      "from": {
+        "id": "b",
+        "type": "indirect"
+      },
+      "to": {
+        "__final": true,
+        "lastModified": TIME,
+        "ref": "refs/heads/main",
+        "rev": "REV",
+        "revCount": 2,
+        "type": "git",
+        "url": "file://DIR/b"
+      }
+    }
+  ],
+  "version": 2
+}$ registry add a
+failed
+$ registry add a b c
+failed
+$ registry pin
+failed
+$ registry remove
+failed
+$ registry nope
+failed
+$ registry
+failed
+! echo '{"version":1}' > h/.config/nix/registry.json
+$ eval --raw a#v
+a2
+! echo '{' > h/.config/nix/registry.json
+$ eval --raw a#v
+a2
+! echo '{"version":2,"flakes":[{"exact":true,"from":{"type":"indirect","id":"q"},"to":{"type":"indirect","id":"a"}}]}' > h/.config/nix/registry.json
+$ registry resolve q
+git+file://DIR/a
+$ registry resolve q/v1
+failed
+$ registry add z a
+! cat h/.config/nix/registry.json
+{
+  "flakes": [
+    {
+      "exact": true,
+      "from": {
+        "id": "q",
+        "type": "indirect"
+      },
+      "to": {
+        "id": "a",
+        "type": "indirect"
+      }
+    },
+    {
+      "from": {
+        "id": "z",
+        "type": "indirect"
+      },
+      "to": {
+        "id": "a",
+        "type": "indirect"
+      }
+    }
+  ],
+  "version": 2
+}$ flake lock ./u --output-lock-file 1.lock
+! ls u; cat 1.lock
+flake.nix
+{
+  "nodes": {
+    "a": {
+      "locked": {
+        "lastModified": TIME,
+        "narHash": "sha256-cQXUfZ40cQTQGGzuKt8o2b9D3ecrUoh+cmbXf49pmBE=",
+        "ref": "refs/heads/main",
+        "rev": "REV",
+        "revCount": 3,
+        "type": "git",
+        "url": "file://DIR/a"
+      },
+      "original": {
+        "id": "a",
+        "type": "indirect"
+      }
+    },
+    "root": {
+      "inputs": {
+        "a": "a"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+! sed -i s/a2/a3/ a/flake.nix; git -C a commit -qam a-4
+$ eval --raw ./u#v --reference-lock-file 1.lock
+a2
+$ eval --raw ./u#v --reference-lock-file 1.lock --output-lock-file 2.lock
+a2
+! ls u; cmp 1.lock 2.lock
+flake.nix
+$ flake update --flake ./u --reference-lock-file 1.lock --output-lock-file 3.lock
+! ls u; cmp -s 1.lock 3.lock || echo differ
+flake.nix
+differ
+$ eval --raw ./u#v --reference-lock-file 3.lock --no-update-lock-file
+a3
+$ eval --raw ./u#v --reference-lock-file nope.lock --no-update-lock-file
+failed
+$ eval --raw ./u#v --output-lock-file 4.lock --no-write-lock-file
+a3
+$ eval --raw ./u#v --output-lock-file 4.lock --override-input a ./z
+z
+! ls u *.lock
+1.lock
+2.lock
+3.lock
+
+u:
+flake.nix
+$ flake lock ./b --output-lock-file 5.lock
+! cmp 5.lock b/flake.lock
+$ flake lock ./b --output-lock-file 5.lock --commit-lock-file
+failed
+$ flake lock ./u --override-input a ./z --output-lock-file 6.lock
+! cat 6.lock
+{
+  "nodes": {
+    "a": {
+      "locked": {
+        "lastModified": TIME,
+        "narHash": "sha256-M2MLWyNHglIk4gVH3DTV9uccqfdP4prPEG2ct2Thlyw=",
+        "ref": "refs/heads/main",
+        "rev": "REV",
+        "revCount": 1,
+        "type": "git",
+        "url": "file://DIR/z"
+      },
+      "original": {
+        "id": "a",
+        "type": "indirect"
+      }
+    },
+    "root": {
+      "inputs": {
+        "a": "a"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+$ flake lock ./c --override-input y ./z --output-lock-file 7.lock
+! diff c/flake.lock 7.lock
+82,85c82
+<         "y": [
+<           "b",
+<           "a"
+<         ]
+---
+>         "y": "y"
+115a113,127
+>       }
+>     },
+>     "y": {
+>       "locked": {
+>         "lastModified": TIME,
+>         "narHash": "sha256-M2MLWyNHglIk4gVH3DTV9uccqfdP4prPEG2ct2Thlyw=",
+>         "ref": "refs/heads/main",
+>         "rev": "REV",
+>         "revCount": 1,
+>         "type": "git",
+>         "url": "file://DIR/z"
+>       },
+>       "original": {
+>         "type": "git",
+>         "url": "file://DIR/z"
+$ flake lock ./d --override-input s ./z --output-lock-file 8.lock
+! cat 8.lock
+{
+  "nodes": {
+    "root": {
+      "inputs": {
+        "s": "s"
+      }
+    },
+    "s": {
+      "locked": {
+        "lastModified": TIME,
+        "narHash": "sha256-M2MLWyNHglIk4gVH3DTV9uccqfdP4prPEG2ct2Thlyw=",
+        "ref": "refs/heads/main",
+        "rev": "REV",
+        "revCount": 1,
+        "type": "git",
+        "url": "file://DIR/z"
+      },
+      "original": {
+        "path": "./sub",
+        "type": "path"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+$ flake lock ./d --override-input s/t ./z --output-lock-file 8.lock
+! cat 8.lock
+{
+  "nodes": {
+    "root": {
+      "inputs": {
+        "s": "s"
+      }
+    },
+    "s": {
+      "inputs": {
+        "t": "t"
+      },
+      "locked": {
+        "path": "./sub",
+        "type": "path"
+      },
+      "original": {
+        "path": "./sub",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "t": {
+      "locked": {
+        "lastModified": TIME,
+        "narHash": "sha256-M2MLWyNHglIk4gVH3DTV9uccqfdP4prPEG2ct2Thlyw=",
+        "ref": "refs/heads/main",
+        "rev": "REV",
+        "revCount": 1,
+        "type": "git",
+        "url": "file://DIR/z"
+      },
+      "original": {
+        "id": "a",
+        "type": "indirect"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+$ flake lock ./u --override-input a ./z
+! grep url u/flake.lock
+        "url": "file://DIR/z"
+$ eval --raw ./u#v --reference-lock-file 1.lock
+a2
+$ eval --raw ./u#v --reference-lock-file nope.lock
+a3
+! grep url u/flake.lock
+        "url": "file://DIR/a"
+$ flake clone a --dest c1
+! git -C c1 log --format=%s; git -C c1 remote get-url origin
+a-4
+a-3
+a-2
+a-1
+DIR/a
+$ flake clone a --dest c1
+failed
+! mkdir empty
+$ flake clone git+file://DIR/b?ref=main -f empty
+! git -C empty status -sb
+## main...origin/main
+$ flake clone a/REV --dest c2
+failed
+$ flake clone a/nope --dest c2
+failed
+$ flake clone path:DIR/z --dest c3
+! ls c3; [ -w c3/flake.nix ] && echo writable
+flake.nix
+writable
+$ flake clone a
+failed
+$ flake prefetch-inputs ./c
+$ flake prefetch-inputs ./nope
+failed

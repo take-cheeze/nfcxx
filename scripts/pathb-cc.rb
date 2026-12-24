@@ -56,16 +56,23 @@ QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h arm64-encode.h ris
 # The path of tools/qbe-as's executable, built first when a source is newer, or nil when it cannot be had (no C++ compiler, a
 # tree that cannot be written). A failed build is not tried again until a source changes (build/qbe-as/qbe-as.failed). It is always
 # a build of the host's c++ for this machine: CXX may be a cross compiler, or nfcxx, which would come back here.
-def qbe_as_executable
-  exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
-  srcs = QBE_AS_SOURCES.map { |f| File.join(ROOT, "tools", "qbe-as", f) }.select { |f| File.file?(f) }
+def qbe_as_executable = built_tool("qbe-as", QBE_AS_SOURCES)
+
+# The same for tools/NAME, which scripts/NAME.rb builds as build/NAME/NAME.
+def built_tool(name, sources)
+  exe = File.join(ROOT, "build", name, name)
+  srcs = sources.map { |f| File.join(ROOT, "tools", name, f) }.select { |f| File.file?(f) }
   fresh = ->(path) { File.file?(path) && srcs.none? { |f| File.mtime(f) > File.mtime(path) } }
   return exe if fresh.call(exe)
   return nil if srcs.empty? || fresh.call("#{exe}.failed")
 
-  build = [RUBY, File.join(ROOT, "scripts", "qbe-as.rb"), "--quiet"]
+  build = [RUBY, File.join(ROOT, "scripts", "#{name}.rb"), "--quiet"]
   system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
 end
+
+# The parts of tools/pathb-cg, Path B's own x86-64 code generator (docs/notes/pathb-cg.md)
+PATHB_CG_SOURCES = %w[ir.h main.cpp parse.cpp opt.cpp vec.cpp isel.cpp regalloc.cpp emit.cpp].freeze
+PATHB_CG_TARGETS = %w[amd64_sysv].freeze   # QBE's names
 
 # Assembles x86-64, i386 (--m16 too), arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
 # and Mach-O for macOS 11 and later, as clang's (MACOSX_DEPLOYMENT_TARGET leaves it to "cc -c", which knows it).
@@ -368,7 +375,6 @@ def ssa_build_status(timeout_s, args, err, size)
 end
 
 qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
-die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless File.executable?(qbe)
 qbe_target_env = ENV["PATHB_QBE_TARGET"].to_s
 qbe_t = qbe_target_env.empty? ? [] : ["-t", qbe_target_env]
 qbe_target = qbe_target_env.empty? ? HostSys.qbe_target : qbe_target_env
@@ -559,6 +565,19 @@ if mingw == 1
 end
 
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
+
+# What makes the assembly (docs/notes/pathb-cg.md). NFCXX_PATHB_CODEGEN=own: tools/pathb-cg, which scripts/pathb-ssa-build runs in QBE's
+# place and which runs QBE for a function that it refuses; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
+# built, but QBE for --avx2, which only QBE's vectorizer has.
+codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
+die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: own or qbe") unless ["", "own", "qbe"].include?(codegen)
+if codegen.empty?
+  codegen = "own" if emitter == "ssa" && PATHB_CG_TARGETS.include?(qbe_target) && avx2 == 0 && built_tool("pathb-cg", PATHB_CG_SOURCES)
+elsif codegen == "own" && !built_tool("pathb-cg", PATHB_CG_SOURCES)
+  die("pathb-cc: tools/pathb-cg cannot be built (scripts/pathb-cg.rb)")
+end
+own_codegen = codegen == "own" ? ["--own-codegen"] : []   # (an option: the compiled helper cannot change ENV)
+die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless (codegen == "own" && emitter == "ssa") || File.executable?(qbe)
 
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
@@ -890,7 +909,7 @@ if il_only
   ldopt.delete("--data-sections")
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
-ssa_args = ["--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
+ssa_args = ["--qbe=#{qbe}", "-o", s_path, *own_codegen, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
 # A large unit: its code is generated in parts, side by side (docs/notes/pathb-lto.md, "Partitions"; scripts/pathb-lto.rb
 # --parts), as a link's merged module is. On sqlite3.c, 30 MB of IR after the passes, the SSA stage and QBE are two thirds of
 # the compile on one processor. From NFCXX_PARTS_MIN_IR bytes of function text after the passes (default 1 MiB; 0: never; the

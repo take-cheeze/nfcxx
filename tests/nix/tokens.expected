@@ -1,0 +1,112 @@
+$ [] github:open/r?
+Downloaded 'github:open/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /open/r/archive/HEAD.tar.gz []
+$ [] github:o/r?
+error: unable to download 'https://localhost:PORT/o/r/archive/HEAD.tar.gz': curl: (22) The requested URL returned error: 404
+forge /o/r/archive/HEAD.tar.gz []
+$ [localhost:PORT=SECRET1] github:o/r?
+Downloaded 'github:o/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v3/repos/o/r/tarball/HEAD [Authorization: token SECRET1]
+$ [localhost:PORT=SECRET1] github:o/r/main?
+Downloaded 'github:o/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v3/repos/o/r/tarball/main [Authorization: token SECRET1]
+$ [localhost:PORT=SECRET1] github:o/moved?
+Downloaded 'github:o/moved/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v3/repos/o/moved/tarball/HEAD [Authorization: token SECRET1]
+elsewhere /download?key=once []
+$ [localhost:PORT=SECRET1] github:o/around?
+Downloaded 'github:o/around/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v3/repos/o/around/tarball/HEAD [Authorization: token SECRET1]
+forge /again/download [Authorization: token SECRET1]
+$ [localhost:PORT=SECRET1] github:o/file?
+error: unable to download 'https://localhost:PORT/api/v3/repos/o/file/tarball/HEAD': the server sends us to an address that is not https
+forge /api/v3/repos/o/file/tarball/HEAD [Authorization: token SECRET1]
+$ [localhost:PORT=SECRET1] github:o/loop?
+error: unable to download 'https://localhost:PORT/api/v3/repos/o/loop/tarball/HEAD': too many redirects
+forge /api/v3/repos/o/loop/tarball/HEAD [Authorization: token SECRET1]
+the longest name
+$ [localhost:PORT=SECRET1 localhost:PORT/o=SECRET2 localhost:PORT/o/r3=SECRET3] github:o/r?
+Downloaded 'github:o/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v3/repos/o/r/tarball/HEAD [Authorization: token SECRET2]
+$ [localhost:PORT=SECRET1 localhost:PORT/o=SECRET2 localhost:PORT/o/r3=SECRET3] github:o/r3?
+Downloaded 'github:o/r3/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v3/repos/o/r3/tarball/HEAD [Authorization: token SECRET3]
+$ [localhost:PORT=SECRET1 localhost:PORT/o=SECRET2 localhost:PORT/o/r3=SECRET3] github:other/r3?
+Downloaded 'github:other/r3/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v3/repos/other/r3/tarball/HEAD [Authorization: token SECRET1]
+for others
+$ [localhost=SECRET1 github.com=SECRET2 other.localhost:PORT=SECRET3 localhost:PORT/oth=SECRET4] github:o/r?
+error: unable to download 'https://localhost:PORT/o/r/archive/HEAD.tar.gz': curl: (22) The requested URL returned error: 404
+forge /o/r/archive/HEAD.tar.gz []
+gitlab, sourcehut
+$ [localhost:PORT=OAuth2:SECRET1] gitlab:o/r?
+Downloaded 'gitlab:o/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v4/projects/o%2Fr/repository/archive.tar.gz?sha=HEAD [Authorization: Bearer SECRET1]
+$ [localhost:PORT=PAT:SECRET1] gitlab:o/r?
+Downloaded 'gitlab:o/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v4/projects/o%2Fr/repository/archive.tar.gz?sha=HEAD [Private-token: SECRET1]
+$ [localhost:PORT=PAT:SECRET1] gitlab:o/moved?
+Downloaded 'gitlab:o/moved/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v4/projects/o%2Fmoved/repository/archive.tar.gz?sha=HEAD [Private-token: SECRET1]
+elsewhere /download?key=once []
+$ [localhost:PORT=OAuth2:SECRET1] gitlab:o/moved?
+Downloaded 'gitlab:o/moved/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v4/projects/o%2Fmoved/repository/archive.tar.gz?sha=HEAD [Authorization: Bearer SECRET1]
+elsewhere /download?key=once []
+$ [localhost:PORT=SECRET1] gitlab:open/r?
+warning: the access token for 'localhost:PORT/open/r' is not used: one for GitLab is written as OAuth2:TOKEN or PAT:TOKEN
+Downloaded 'gitlab:open/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v4/projects/open%2Fr/repository/archive.tar.gz?sha=HEAD []
+$ [localhost:PORT=SECRET1] sourcehut:~o/r?
+Downloaded 'sourcehut:~o/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /~o/r/archive/HEAD.tar.gz [Authorization: Bearer SECRET1]
+$ [localhost:PORT=SECRET1] sourcehut:~o/moved?
+Downloaded 'sourcehut:~o/moved/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /~o/moved/archive/HEAD.tar.gz [Authorization: Bearer SECRET1]
+elsewhere /download?key=once []
+not entries
+$ [SECRET1 localhost:PORT=SECRET=2] github:o/r?
+warning: ignoring an entry of 'access-tokens' that is not HOST=TOKEN
+Downloaded 'github:o/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /api/v3/repos/o/r/tarball/HEAD [Authorization: token SECRET=2]
+hosts
+error: invalid host 'github.com@localhost:PORT' in 'github:o/r?host=github.com%40localhost:PORT'
+where settings are
+    'github:o/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' (2024-01-02)
+    'gitlab:open/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' (2024-01-02)
+    'https://localhost:PORT/open/x.tar.gz?narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' (2024-01-02)
+downloading 'https://localhost:PORT/open/x.tar.gz'...
+forge /api/v3/repos/o/r/tarball/HEAD [Authorization: token SECRET5]
+forge /api/v4/projects/open%2Fr/repository/archive.tar.gz?sha=HEAD [Authorization: Bearer SECRET6]
+forge /open/x.tar.gz []
+private
+warning: creating lock file 'DIR/f/flake.lock':
+• Added input 'p':
+• Added input 'q':
+• Added input 't':
+error: unable to download 'https://localhost:PORT/o/r/archive/HEAD.tar.gz'
+forge /o/r/archive/HEAD.tar.gz []
+at the same time: locking, and what is locked
+    'github:open/both1/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' (2024-01-02)
+    'gitlab:open/both2/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' (2024-01-02)
+forge /api/v3/repos/open/both1/tarball/HEAD [Authorization: token SECRET5]
+forge /api/v4/projects/open%2Fboth2/repository/archive.tar.gz?sha=HEAD []
+warning: creating lock file 'DIR/g/flake.lock':
+warning: the access token for 'localhost:PORT/open/both2' is not used: one for GitLab is written as OAuth2:TOKEN or PAT:TOKEN
+• Added input 'a':
+• Added input 'b':
+forge /api/v3/repos/open/both1/tarball/REV [Authorization: token SECRET5]
+forge /api/v4/projects/open%2Fboth2/repository/archive.tar.gz?sha=REV []
+warning: the access token for 'localhost:PORT/open/both2' is not used: one for GitLab is written as OAuth2:TOKEN or PAT:TOKEN
+netrc
+downloading 'https://localhost:PORT/o/x.tar.gz'...
+Downloaded 'https://localhost:PORT/o/x.tar.gz?narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
+forge /o/x.tar.gz [Authorization: Basic dTpTRUNSRVQ3]
+downloading 'https://localhost:PORT/o/y'...
+true
+forge /o/y [Authorization: Basic dTpTRUNSRVQ3]
+downloading 'https://localhost:PORT/o/x.tar.gz'...
+error: unable to download 'https://localhost:PORT/o/x.tar.gz'
+forge /o/x.tar.gz []
+error: setting 'netrc-file' needs an absolute path, not 'netrc'
+secrets elsewhere: 0 0
