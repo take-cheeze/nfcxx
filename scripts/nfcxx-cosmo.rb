@@ -175,8 +175,8 @@ def parse(args, st)
       raise Failed, "nfcxx: #{a} is not supported (only -fsanitize=address; docs/notes/asan.md)"
     elsif a == "-fno-omit-frame-pointer" || a == "-fomit-frame-pointer"
       st[:asanopts] << a
-    elsif (m = a.match(/\A-std=(?:gnu\+\+|c\+\+)(.*)\z/m))
-      st[:std] = "c++#{m[1]}"
+    elsif (m = a.match(/\A-std=((?:gnu|c)\+\+.*)\z/m))
+      st[:std] = m[1]
     elsif a.match?(/\A-m/)
       st[:isa] << a
     elsif a.match?(/\A-fvisibility=/) || NO_EFFECT.include?(a) || (a.start_with?("-W") && !a.start_with?("-Wl,"))

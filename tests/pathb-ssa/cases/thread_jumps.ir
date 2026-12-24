@@ -1,0 +1,23 @@
+(ir-module "thread_jumps.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(function "main" (ret int) (params (param %0 "n" int))
+  (slot "ok" int 4 4) (slot "s" int 4 4) (slot "i" int 4 4)
+  (store int $"s" (const int 0)) (store int $"i" (const int 0))
+  (loop
+    (body
+      (let %1 int (load int $"i"))
+      (let %2 bool (lt.s int %1 %0))
+      (if %2 (then) (else (break)))
+      (let %3 bool (eq int %1 (const int 2)))
+      (let %4 int (const int 0))
+      (if %3 (then (set %4 (const int 1)) (store int $"ok" (const int 5)))
+             (else (let %5 bool (eq int %1 (const int 3))) (let %6 int (const int 0))
+                   (if %5 (then (store int $"ok" (const int 7)) (set %6 (const int 1))) (else (store int $"ok" %1) (set %6 %1))) (set %4 %6)))
+      (let %7 bool (ne int %4 (const int 0)))
+      (let %8 long (iconv long %7))
+      (let %9 bool (ne long %8 (const long 0)))
+      (if %9 (then (let %10 int (load int $"ok")) (let %11 int (load int $"s")) (let %12 int (wadd int %11 %10)) (store int $"s" %12))
+             (else (let %13 int (load int $"s")) (let %14 int (wadd int %13 (const int 100))) (store int $"s" %14))))
+    (step
+      (let %15 int (load int $"i")) (let %16 int (wadd int %15 (const int 1))) (store int $"i" %16)))
+  (let %17 int (load int $"s"))
+  (return %17))

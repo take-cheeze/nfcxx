@@ -1036,6 +1036,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--vectorize" then $qbe_flags << "-V"
   when "--vectorize-assoc" then $qbe_flags << "-F"
   when "--avx2" then $qbe_flags << "-Y"
+  when "--null-faults" then $qbe_flags << "-N"
   when "--function-sections" then $function_sections = true
   when "--data-sections" then $data_sections = true
   when "--safe" then safe = true
@@ -1148,6 +1149,8 @@ globals += ir_forms.select { |f| head(f) == "data" }
 phase_lap("globals check")
 name_of = ->(x) { (x.respond_to?(:raw) ? x.raw : x.to_s).delete('"') }
 functions = ssa_forms.select { |f| head(f) == "ssa-function" }
+# A function the converter left as it was (its reason is on stderr) is not emitted either.
+ssa_forms.each { |f| skipped << [f[1].raw.delete('"'), "not converted to SSA"] if head(f) == "function" }
 # The (constructor [PRIO]) and (destructor [PRIO]) functions of the module: their pointers go in the start-up tables.
 startup_markers = functions.flat_map do |f|
   name = Qbe.symbol(name_of.call(f[1]))

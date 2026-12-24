@@ -516,6 +516,9 @@ void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
 /* A constant read in a lexical scope ("Outer::Inner", "" at the top level), innermost first, then as mrbbc_getconst. */
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name);
+/* SCOPE_BODY: the class body number id of the program opens the class (a scope "Outer::Item#3,1" reads the classes of the
+ * bodies 3 and 1 by them, whatever class has the name now; "^3" is the singleton class of body 3's) */
+void mrbbc_scope_body(const MV *cls, int id);
 /* STATIC_CONST (the lowering's --static-const): the slots of the constants the program defines (mrbbc_cslots_init, n of them,
  * zeroed), a CLASS, MODULE or SETCONST writing its constant's (mrbbc_cslot_set), and the reads of a slot (mrbbc_getconst_ds
  * in a lexical scope, _ds0 at the top level): a slot with no value takes the read through mrbbc_getconst_lex or mrbbc_getconst. */
@@ -1571,6 +1574,13 @@ void mrbbc_data_with(MV *dst, MV *argv, long argc, long kw);
 void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw);
 /* the same of a super that is given a block (`super() { |h, k| ... }` of a Hash subclass's initialize: its default proc) */
 void mrbbc_super_builtin_blk(MV *dst, MV *argv, long argc, long kw, const MV *blk);
+/* CORE_SUPER: the lowered call of a core class's builtin that a super reached, between these two */
+typedef struct MrbbcSuperCore {
+  const char *name;
+  const MV *recv;
+} MrbbcSuperCore;
+int mrbbc_super_core(const MV *self, const MV *blk, int arms, MrbbcSuperCore *old);
+void mrbbc_super_core_end(const MrbbcSuperCore *old);
 /* recv.eql?(other) of a receiver with no program eql?: the equality of Hash keys */
 void mrbbc_eql(MV *dst, const MV *recv, const MV *other);
 /* The argument vector of a send-family splat with keyword arguments: self, ary's elements after the first (the name, written

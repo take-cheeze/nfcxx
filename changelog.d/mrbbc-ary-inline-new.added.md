@@ -1,0 +1,1 @@
+- An Array the runtime of mrbbc makes with a known size of at most eight items keeps them in its own allocation, as an Array literal does.
