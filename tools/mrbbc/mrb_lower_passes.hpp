@@ -4639,7 +4639,6 @@ bool ary_operand_core(Shared &sh, const std::string &name) {
                                              "FalseClass"};
   return core_name(sh, name, core);
 }
-bool ary_include_is_core(Shared &sh) { return ary_operand_core(sh, "include?"); }
 
 // The literal of a `when` that CASE_LIT tests in place.
 enum CaseLit : int { kCaseNone = 0, kCaseSym, kCaseWord, kCaseInt, kCaseStr };

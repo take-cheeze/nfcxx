@@ -27370,6 +27370,15 @@ int mrbbc_append_lit(MV *a, const char *p, long n) {
 }
 int mrbbc_append_own(MV *a) {
   const MStr *o;
+  if (tag_of(a) == MRBBC_ARY && tag_of(a + 1) == MRBBC_ARY) {
+    MAry *x = ary_of(a);
+    const MAry *y = ary_of(a + 1);
+    long k;
+    if (x == y || HDR(x)->frozen || ary_cls(a) != NULL) return 0;
+    ary_reserve(x, x->len + y->len);
+    for (k = 0; k < y->len; k++) rc_push_item(&x->items[x->len++], y->items[k]);
+    return 1;
+  }
   if (!is_str(a + 1) || !append_plain(a)) return 0;
   o = str_of(a + 1);
   if (o->enc != str_of(a)->enc || o == str_of(a)) return 0;
