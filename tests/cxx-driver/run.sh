@@ -871,5 +871,81 @@ EOC
   done; done
 fi
 
+# 23. va_list and variadic functions with a long double, a parameter or the result, on arm64 (both hosts): the types and names of the host
+# compiler (std::__va_list on Linux, char * on macOS), and its objects linked with Path B's
+if [ "$NFCXX_BACKEND" = pathb ] && case $(uname -m) in arm64|aarch64) ;; *) false ;; esac; then
+  cat > "$tmp/src/vl.h" <<'EOC'
+#include <cstdarg>
+#include <cstdio>
+#include <string>
+struct Self { long x; Self *self; Self() : self(this) {} Self(const Self &o) : x(o.x), self(this) {} ~Self() {} };
+struct Hold { int a; va_list ap; int b; };
+long double named(long double a, int n, ...);
+long double ret(int n, ...);
+int many(int a, double b, long double c, int d, int e, int f, int g, int h, int i, int j, double k, const char *fmt, ...);
+long double qstack(long double a, long double b, long double c, long double d, long double e, long double f, long double g, long double h, long double i, int n, ...);
+Self mk(long double s, ...);
+Self mk1(long double s);
+double sumv(int n, va_list ap);
+double viaref(int n, va_list &ap);
+double hold(int n, ...);
+const char *text(char *b, const char *f, va_list ap);
+struct V { virtual long double f(int n, ...); virtual double g(int n, va_list ap); };
+V *getv();
+extern long double (*fp)(int, ...);
+extern "C" long double cfn(long double a, ...);
+EOC
+  cat > "$tmp/src/vl1.cpp" <<'EOC'
+#include "vl.h"
+long double named(long double a, int n, ...) { va_list ap; va_start(ap, n); while (n--) a = a * 2 + va_arg(ap, long double) + va_arg(ap, int); va_end(ap); return a; }
+long double ret(int n, ...) { va_list ap, aq; va_start(ap, n); va_copy(aq, ap); long double s = 0; for (int i = 0; i < n; i++) s += va_arg(ap, double); for (int i = 0; i < n; i++) s = s * 3 + va_arg(aq, double); va_end(ap); return s; }
+int many(int a, double b, long double c, int d, int e, int f, int g, int h, int i, int j, double k, const char *fmt, ...) {
+  char buf[200]; va_list ap; va_start(ap, fmt); vsnprintf(buf, 200, fmt, ap); va_end(ap); std::printf("%d %g %Lg %d%d%d%d%d%d%d %g [%s]\n", a, b, c, d, e, f, g, h, i, j, k, buf); return 0; }
+long double qstack(long double a, long double b, long double c, long double d, long double e, long double f, long double g, long double h, long double i, int n, ...) {
+  long double s = a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i; va_list ap; va_start(ap, n); while (n--) { s = s * 2 + va_arg(ap, double); s += va_arg(ap, long); s += va_arg(ap, long double); } va_end(ap); return s; }
+Self mk(long double s, ...) { va_list ap; va_start(ap, s); Self r; r.x = (long)(s * 100 + va_arg(ap, long double) * 10) + va_arg(ap, int); va_end(ap); return r; }
+double sumv(int n, va_list ap) { double s = 0; while (n--) s = s * 2 + va_arg(ap, double) + va_arg(ap, int); return s; }
+double viaref(int n, va_list &ap) { double s = 0; while (n--) s = s * 2 + va_arg(ap, double) + va_arg(ap, int); return s; }
+double hold(int n, ...) { Hold h; h.a = 1; h.b = 2; va_start(h.ap, n); double s = viaref(1, h.ap); s = s * 10 + sumv(n - 1, h.ap); va_end(h.ap); return s * 10 + h.a * h.b; }
+const char *text(char *b, const char *f, va_list ap) { vsnprintf(b, 100, f, ap); return b; }
+long double V::f(int n, ...) { va_list ap; va_start(ap, n); long double s = n; while (n--) s = s * 2 + va_arg(ap, long double); va_end(ap); return s; }
+double V::g(int n, va_list ap) { return sumv(n, ap); }
+static V v; V *getv() { return &v; }
+long double (*fp)(int, ...) = ret;
+extern "C" long double cfn(long double a, ...) { va_list ap; va_start(ap, a); long double r = a / va_arg(ap, long double); va_end(ap); return r; }
+Self mk1(long double s) { Self r; r.x = (long)(s * 2); return r; }
+EOC
+  cat > "$tmp/src/vl2.cpp" <<'EOC'
+#include "vl.h"
+static double fw(int n, ...) { va_list ap; va_start(ap, n); double s = sumv(n, ap); va_end(ap); va_start(ap, n); s += getv()->g(n, ap); va_end(ap); return s; }
+static const char *tx(char *b, const char *f, ...) { va_list ap; va_start(ap, f); text(b, f, ap); va_end(ap); return b; }
+static long double st(long double a, ...) { va_list ap; va_start(ap, a); a += va_arg(ap, int); va_end(ap); return a; }
+template <class T> T tm(T a, int n, ...) { va_list ap; va_start(ap, n); while (n--) a += va_arg(ap, T); va_end(ap); return a; }
+int main() {
+  { Self e = mk1(3.5L); std::printf("%ld %d\n", e.x, e.self == &e); }
+  std::printf("%.30Lg\n", named(0.1L, 3, 1.5L, 1, 2.5L, 2, 0.3L, 3));
+  std::printf("%.30Lg\n", named(0.1L, 9, 1.L, 1, 2.L, 2, 3.L, 3, 4.L, 4, 5.L, 5, 6.L, 6, 7.L, 7, 8.L, 8, 9.1L, 9));
+  std::printf("%Lg %Lg\n", ret(2, 1.5, 2.5), ret(10, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10.));
+  many(1, 2.5, 3.5L, 4, 5, 6, 7, 8, 9, 1, 4.5, "%d %s %g %Lg %d", 7, "str", 1.25, 2.25L, 9);
+  std::printf("%.30Lg\n", qstack(1, 2, 3, 4, 5, 6, 7, 8, 9.1L, 2, 1.5, 7L, 2.5L, 3.5, 8L, 4.5L));
+  Self s = mk(1.5L, 2.5L, 7); std::printf("%ld %d\n", s.x, s.self == &s);
+  std::printf("%g %g %zu %zu\n", fw(3, 1.5, 1, 2.5, 2, 3.5, 3), hold(3, 1.5, 1, 2.5, 2, 3.5, 3), sizeof(va_list), sizeof(Hold));
+  char b[100]; std::printf("%s\n", tx(b, "%d-%s-%.3f-%Lg", 5, "x", 2.5, 3.5L));
+  std::printf("%Lg %Lg %Lg\n", getv()->f(2, 1.5L, 2.5L), fp(2, 1.5, 2.5), fp == ret ? cfn(1, 3.0L) : 0);
+  Self (*volatile mp)(long double) = mk1; Self (*volatile mv)(long double, ...) = mk; Self g = mp(4.5L), k = mv(1.5L, 2.5L, 7); std::printf("%ld %d %ld %d\n", g.x, g.self == &g, k.x, k.self == &k);
+  long double (*volatile q)(long double, ...) = cfn; long double (*volatile w)(long double, ...) = st; std::printf("%Lg %Lg %g %Lg\n", q(1, 8.0L), w(2.5L, 4), tm(1.5, 2, 2.5, 3.5), tm(1.5L, 2, 2.5L, 3.5L));
+}
+EOC
+  for f in vl1 vl2; do c++ -std=c++17 -O1 -c "$tmp/src/$f.cpp" -o "$tmp/$f.c.o"; done
+  want=$(c++ "$tmp/vl1.c.o" "$tmp/vl2.c.o" -o "$tmp/vl" && "$tmp/vl")
+  for o in -O0 -O2; do
+    out=; for f in vl1 vl2; do rm -f "$tmp/$f.p.o"; out+=$("$nfcxx" -std=c++17 $o -c "$tmp/src/$f.cpp" -o "$tmp/$f.p.o" 2>&1); done
+    for p in p.p p.c c.p; do
+      rm -f "$tmp/vl"; got=$({ "$nfcxx" "$tmp/vl1.${p%.*}.o" "$tmp/vl2.${p#*.}.o" -o "$tmp/vl" && "$tmp/vl"; } 2>&1)
+      if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "pathb: va_list and variadic long double, $p $o"; else bad "pathb: va_list and variadic long double, $p $o" "$(diff <(echo "$want") <(echo "$got") | head -5) $out"; fi
+    done
+  done
+fi
+
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]

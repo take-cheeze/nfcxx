@@ -279,15 +279,21 @@ scalars, aggregates and results it has).
   `to_chars_result` of two words (x0, x1) or an aggregate through x8 works without a class for it.
 - A variadic callee defined elsewhere with a `long double` argument or result (`printf("%Lf", x)`) is called through its
   `callv` thunk, which carries the classes of that call's arguments (`ir_a64_vthunk`).
-- A variadic function **defined here** has QBE's own AAPCS64 convention, so C code calls it directly, and `long double` arguments
-  through its `...` work in both directions. One with a *named* `long double` parameter, or that returns a `long double`, is
-  refused by name: it would need an entry thunk that passes an unknown number of arguments on.
+- A variadic function **defined here** without a named `long double` has QBE's own AAPCS64 convention: C code calls it directly, and
+  `long double` arguments through its `...` work in both directions.
+- One with a *named* `long double`, or that returns one, is defined as the non-variadic `__nfcxx_ldr_F` with one more parameter, the
+  address of a `va_list`; `va_start` copies it. The entry thunk `F` (a `.` after the classes) makes that `va_list` over the registers
+  it saved, which have the layout of AAPCS64's save areas. Every call, also from this unit, goes through a thunk of its shape and `F`.
+- A call through a pointer to a variadic function uses the `icall` thunk of the call's shape.
 - A function that returns a class through a hidden pointer gets it in x8. Where the definition is variadic or has no argument
   register free, the pointer takes QBE's `env` register (x9) between the entry and the body (`pathb-hidden-entry`).
 
 - `va_arg(ap, long double)` in a function defined here goes through the helper `__nfcxx_ld_vaarg`, which takes the address of
   the `va_list`: AAPCS64's is a struct, so a helper with a `va_list` parameter moved only its own copy on, and each `va_arg`
   read the same argument.
+
+- `va_list` is `std::__va_list` (32 bytes, passed by its address) on arm64 Linux and `char *` on an arm64 Mac, as with the host's
+  compiler: EDG has both types, and `NFCXX_IR_VA_LIST` (`scripts/pathb-dump.rb`) chooses them, since EDG's target is x86-64 here.
 
 ### 8.5 The pruner and the IR optimizer
 
@@ -304,17 +310,16 @@ and `__DECIMAL_DIG__` are the host compiler's. libstdc++ sees that long double i
 
 ### 8.7 Tests
 
-`tests/cxx-driver/run.sh`, section 21, on every host: limits, literals, folded constants, `<cmath>`, `<complex>`, streams, `stold` and
-`to_chars` print the same as the host compiler's build, bit for bit; variadic functions with long doubles and ones that return a class
-are linked with the host compiler's objects in both directions. Section 19 has `va_arg` through copied `va_list`s.
+`tests/cxx-driver/run.sh`, section 21, on every host: limits, literals, folded constants, `<cmath>`, `<complex>`, streams, `stold`
+and `to_chars` print the same as the host compiler's build, bit for bit; variadic functions with long doubles and ones that return
+a class are linked with the host compiler's objects in both directions. Section 19 has `va_arg` through copied `va_list`s, and
+section 23 variadic functions with a named or returned long double, pointers to them, and the type and mangled name of `va_list`.
 
-`tests/pathb-qbe/run.sh` uses the other emitter (`scripts/pathb-qbe-emit.rb`), which does not know the AArch64 forms: the suite sets
-`NFCXX_LONG_DOUBLE_ABI=off`, and the programs that need them are refused there. The driver's SSA route does not use it.
+`tests/pathb-qbe/run.sh` uses the other emitter (`scripts/pathb-qbe-emit.rb`), which does not know the AArch64 forms: the suite
+sets `NFCXX_LONG_DOUBLE_ABI=off`, and the programs that need them are refused there. The driver's SSA route does not use it.
 
 ### 8.8 Not done
 
-- Variadic functions defined here with a long double return or a named long double parameter: refused by name.
-- A `va_list` parameter is mangled as x86-64's `__va_list_tag *`, not as AArch64's `std::__va_list`.
 - Floating aggregates of at most 16 bytes, `_Float128` parameters and results, aggregates of alignment above 8 in a
   thunked signature: refused by name.
 - The `tests/pathb-qbe/run.sh` route (the mruby emitter) and the WebAssembly and CIL emitters: they do not read the AArch64

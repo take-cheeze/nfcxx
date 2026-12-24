@@ -3619,10 +3619,18 @@ end
           Qbe.hidden_thunks[["direct", sym, ints]] = true
           callee = "$#{sym}.nfcxxx8"
         else
+          # Apple: what follows the "..." is on the stack, where the thunk does not look. The two go before it: the variadic arguments
+          # take no register, so the callee does not see the difference.
+          at = Qbe.darwin && args.index("...")
+          if at
+            named = args[0...at]
+            ints_unknown = named.any? { |a| a.start_with?(":") }
+            ints = named.count { |a| !a.start_with?("s ", "d ") }
+          end
           raise QbeUnsupported, "hidden result through a pointer after an aggregate of an unknown integer size" if ints_unknown
           raise QbeUnsupported, "hidden result through a pointer with #{ints} integer arguments" if ints > 6
           Qbe.hidden_thunks[["ind", nil, ints]] = true
-          args << "l #{hdest}" << "l #{callee}"
+          args.insert(at || args.size, "l #{hdest}", "l #{callee}")
           callee = "$nfcxxx8.ind#{ints}"
         end
         sret = nil

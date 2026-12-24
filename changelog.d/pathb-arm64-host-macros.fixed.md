@@ -12,3 +12,9 @@
 - Path B on arm64: a variadic function, or one with all argument registers in use, can return a class with a copy constructor or
   destructor.
 - Path B on arm64 Linux: `*` and `/` of `std::complex<long double>` crashed in a program that does not use `<iostream>`.
+- Path B on arm64: `va_list` is the ABI's type, `std::__va_list` on Linux and `char *` on macOS. It was x86-64's: `sizeof` and the layout of a
+  struct that holds one were wrong, and a C++ function with a `va_list` parameter did not link with the host compiler's objects.
+- Path B on arm64 Linux: a variadic function can have a `long double` parameter or result, and be called through a pointer. A function
+  that returns a class with a copy constructor or destructor and has a `long double` parameter was not defined under its name, and
+  calls of one from another object passed the wrong argument.
+- Path B on arm64 macOS: a call through a pointer to a variadic function that returns a class crashed.

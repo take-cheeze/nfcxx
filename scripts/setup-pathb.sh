@@ -184,6 +184,21 @@ edit.call("class_decl.c", [
    "      nfcxx_omp_mark_class(class_type);\n", 1],
   ["      } while (curr_token != tok_rbrace && curr_token != tok_end_of_source);\n      /* Check that a non-empty",
    "      } while (nfcxx_omp_at_end(), curr_token != tok_rbrace && curr_token != tok_end_of_source);\n      /* Check that a non-empty", 1]])
+# arm64 hosts (NFCXX_IR_VA_LIST, scripts/pathb-dump.rb): va_list is AAPCS64's struct std::__va_list on Linux, char * on macOS. EDG has
+# both, and chooses by its target, which is x86-64 here.
+edit.call("sys_predef.c", [
+  ["    if (target_is_arm_based() && !ms_compat) {\n",
+   "    const char *nfcxx_va = getenv(\"NFCXX_IR_VA_LIST\");\n" \
+   "    if ((target_is_arm_based() || (nfcxx_va != NULL && strcmp(nfcxx_va, \"aapcs64\") == 0)) && !ms_compat) {\n", 1],
+  ["    } else if (target_is_x86_based() && target_is_64_bits() && !ms_compat &&\n",
+   "    } else if (nfcxx_va == NULL && target_is_x86_based() && target_is_64_bits() && !ms_compat &&\n", 1]], patched: true)
+edit.call("class_decl.c", [
+  ["a_type_ptr make_va_list_tag_type(void)\n",
+   "/* nfcxx: EDG's ARM64 __va_list */\n" \
+   "static a_boolean nfcxx_arm_va_list(void) { return target_is_arm_based() || getenv(\"NFCXX_IR_VA_LIST\") != NULL; }\n" \
+   "#define target_is_arm_based() nfcxx_arm_va_list()\n#define target_is_x86_based() (!nfcxx_arm_va_list())\n" \
+   "a_type_ptr make_va_list_tag_type(void)\n", 1],
+  ["}  /* make_va_list_tag_type */\n", "}  /* make_va_list_tag_type */\n#undef target_is_arm_based\n#undef target_is_x86_based\n", 1]], patched: true)
 edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
