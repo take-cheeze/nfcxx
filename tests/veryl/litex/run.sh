@@ -12,6 +12,8 @@
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
 # CONV=1, 2 or 4 with CPU=1 or TTY=: the convolution of tests/veryl/nvdla with that many kernels at a time instead, on LAYERS layers.
+# CNN=DIR with the data set, too: the network of tests/veryl/nvdla/cnn_model.py on that module (CONV=4 if not given), on the first IMAGES
+# (100 simulated, 1000 on the board) of the test set. Needs $ONNX_PYTHON as well. MODEL=DIR keeps the trained one there.
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
@@ -42,6 +44,7 @@ if [ -n "${MNIST:-}" ]; then
 #define IMAGES ${IMAGES:-$([ -n "$tty" ] && echo 100 || echo 1000)}
 #include \"$here/digits.cpp\""
 fi
+if [ -n "${CNN:-}" ]; then CONV=${CONV:-4}; fi
 if [ -n "${CONV:-}" ]; then
   # What 1024 rows of the memories hold. With 4 the chip's 46 block RAMs are all in use, with less for the output and the SoC.
   outs=8192
@@ -58,6 +61,18 @@ if [ -n "${CONV:-}" ]; then
   run_firmware="#define ANSWERS \"$tmp/answers.bin\"
 $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #include \"$here/layers.cpp\""
+  if [ -n "${CNN:-}" ]; then
+    model=$(realpath -m "${MODEL:-$tmp/model}")
+    mkdir -p "$model"
+    [ -f "$model/cnn.npz" ] || "${ONNX_PYTHON:-$python}" "$here/../nvdla/cnn_model.py" "$CNN" "$model"
+    "${ONNX_PYTHON:-$python}" "$here/../nvdla/cnn_model.py" pack "$CONV" "$model" "$tmp"
+    ln -s "$model"/{inputs,expected,labels}.bin "$tmp"
+    run_firmware="$(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
+#define DIR \"$tmp\"
+#define NET \"$tmp/cnn.h\"
+#define IMAGES ${IMAGES:-$([ -n "$tty" ] && echo 1000 || echo 100)}
+#include \"$here/cnn.cpp\""
+  fi
 fi
 for k in matmul:64 pipe:64 dot:32; do # 32 elements are too few for dot
   if [ -n "${MNIST:-}${CONV:-}" ]; then break; fi
@@ -94,13 +109,13 @@ simulate() {
   verilator --cc --exe --build -j 8 -O3 -Wno-fatal --top-module soc --Mdir "$dir/obj" -CFLAGS "-O2 -std=c++20" \
     "$dir/soc/gateware/soc.v" "$cpu" "$dir"/soc/kernels/*/target/*.sv "$here/cpu.cpp" >"$dir/log" 2>&1 || { tail -20 "$dir/log"; return 1; }
   (cd "$dir/soc/gateware" && "$dir/obj/Vsoc") >"$dir/out" || true
-  grep -aE '^(ok|FAIL|matmul|digits|layer|TEST)' "$dir/out" | sed "s/^/$1: /"
+  grep -aE '^(ok|FAIL|matmul|digits|layer|cnn|TEST)' "$dir/out" | sed "s/^/$1: /"
   grep -aq '^TEST PASSED' "$dir/out"
 }
 
 if [ -z "$tty" ] && [ -n "${CPU:-}" ]; then
   PATH=$(dirname "$(command -v "$python")"):$PATH # meson and ninja
-  if [ -n "${MNIST:-}" ]; then simulate sdram; exit; fi
+  if [ -n "${MNIST:-}${CNN:-}" ]; then simulate sdram; exit; fi
   simulate dma >"$tmp/bus" & bus=$!
   simulate sdram || { cat "$tmp/bus"; exit 1; }
   wait $bus || { cat "$tmp/bus"; exit 1; }
@@ -148,7 +163,7 @@ flock 9
 # The terminal opens the port at its speed before the SoC starts to send. Opened in the middle of the BIOS's banner, after
 # tests/veryl/board had left it at 1000000 baud, the board's USB serial bridge sometimes stopped until it was plugged in again.
 # litex_term wants a terminal. It answers the BIOS, which asks for a program once it has tested the SDRAM.
-limit=$((60 + ${IMAGES:-0} / 8)) # sending 1000 images takes about 80 s
+limit=$((60 + ${IMAGES:-$([ -n "${CNN:-}" ] && echo 1000 || echo 0)} / 8)) # sending 1000 images takes about 80 s
 timeout $limit script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END $tty" "$tmp/raw" >/dev/null < <(sleep $limit) &
 term=$!
 sleep 3
@@ -159,5 +174,5 @@ if grep -aq 'Memtest KO' "$tmp/log"; then
   echo "FAIL: this build's SDRAM does not pass the BIOS's memory test: its pins are not constrained. Build again with SEED=2"
   exit 1
 fi
-grep -aE '^(ok|FAIL|matmul|digits|layer|TEST)' "$tmp/log" || tail -20 "$tmp/log"
+grep -aE '^(ok|FAIL|matmul|digits|layer|cnn|TEST)' "$tmp/log" || tail -20 "$tmp/log"
 grep -aq '^TEST PASSED' "$tmp/log"

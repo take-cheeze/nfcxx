@@ -85,6 +85,29 @@ The MHz are nextpnr's estimate, which leaves the multipliers out. The memories h
 kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
 and the SoC's own RAM 4 instead of 8.
 
+## A network
+
+`CNN=DIR`, with the MNIST files in DIR, trains a small network (`tests/veryl/nvdla/cnn_model.py`, numpy, 20 s), makes it int8 and runs it on
+the SoC, a layer after the other (`tests/veryl/litex/cnn.cpp`): three 3x3 convolutions of stride 2 with 16, 32 and 32 kernels, then 10
+kernels of 4x4. It gets 9889 of the 10000 test images right, 9891 in float32. On the board, with 4 kernels at a time, all outputs of the
+first 1000 images are what exact integer arithmetic gives (987 right). Cycles of the 48 MHz clock for an image:
+
+| | Cycles | Computing | Products |
+| --- | --- | --- | --- |
+| the CPU makes an atom of each pixel | 5,094 | | |
+| 28x28x1 to 14x14x16 | 10,636 | 7,070 | 28,224 |
+| to 7x7x32 | 9,243 | 7,070 | 225,792 |
+| to 4x4x32 | 6,076 | 4,622 | 147,456 |
+| to 10 | 1,304 | 206 | 5,120 |
+| all | 32,354 (0.67 ms) | 18,968 | 406,592 |
+
+A plain C++ convolution on the SoC's CPU takes 12,444,000. In the simulation it is 56,300 cycles with 2 kernels at a time and 94,400 with 1.
+The 21 KB of weights fit into the module's 32 with 4 kernels at a time: they are copied with the first image and stay, since a layer's weights
+may begin at any row (`weight_row`). Layer 0 and the CPU's part take half of the time, for 7 % of the products: it has one channel.
+
+The ONNX model written beside it has the same weights and scales. onnxruntime, which scales in float32, answers 18 of the 10000 images
+with an output that is off by 1.
+
 ## Not covered
 
 - Of the convolution: dilation, Winograd, compressed weights, image input, deconvolution, batches, int16 and fp16, the input

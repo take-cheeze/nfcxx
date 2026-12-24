@@ -42,6 +42,7 @@ changes=(
   'group|rest < 8 ? rest|rest < 0 ? rest'
   'surface|at_atom + surface|at_atom + h * line'
   'first|first1 ? 0|first ? 0'
+  'weight-row|wt = weight_row|wt = 0'
 )
 pids=() names=()
 start() { # name, command...

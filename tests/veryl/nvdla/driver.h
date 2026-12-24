@@ -48,8 +48,11 @@ struct Ran {
     bool ok = true;
 };
 
+// With `kept` the weights are in the module's memory from row weight_row on, after `load` bytes from weight went to its start
+// (those of all layers, with the first; 0 for none).
 // feature: w * h atoms for each 8 channels, without gaps; weight, operand and out as conv.cpp has them, for the whole layer.
-inline Ran run_layer(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out) {
+inline Ran run_layer(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out,
+                     bool kept = false, int weight_row = 0, int load = 0) {
     Ran ran;
     const int ow = l.ow(), oh = l.oh(), kernels = l.kernels();
     conv_arg_w_write(l.w), conv_arg_line_write(l.w), conv_arg_atoms_write(l.atoms());
@@ -61,7 +64,9 @@ inline Ran run_layer(const Layer &l, const Plan &p, const int8_t *feature, const
     for (int k = 0; k < kernels; k += p.kernels) {
         const int count = kernels - k < p.kernels ? kernels - k : p.kernels;
         conv_arg_kernels_write(count);
-        conv_dma_weight_base_write((uint32_t)(weight + k * l.kernel_bytes())), conv_dma_weight_load_write(count * l.kernel_bytes());
+        conv_arg_weight_row_write(kept ? weight_row + k * l.kernel_bytes() / (8 * KERNELS) : 0);
+        conv_dma_weight_base_write((uint32_t)(weight + (kept ? 0 : k * l.kernel_bytes())));
+        conv_dma_weight_load_write(!kept ? count * l.kernel_bytes() : k == 0 ? load : 0);
         conv_dma_operand_base_write((uint32_t)(operand + k * 2)), conv_dma_operand_load_write(count * 4);
         conv_dma_out_more_write((count + 7) / 8 - 1);
         for (int y = 0; y < oh; y += p.lines) {
