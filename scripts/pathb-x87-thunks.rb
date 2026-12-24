@@ -156,7 +156,12 @@ end
 def pathb_host_config(key)
   return RbConfig::CONFIG[key] if defined?(RbConfig)
 
-  $pathb_uname ||= Open3.capture3("uname", "-s", "-m")[0].split
+  # Linux 6.1 and later have the machine's name in a file; else `uname` says it, a process of its own.
+  if $pathb_uname.nil?
+    names = %w[/proc/sys/kernel/ostype /proc/sys/kernel/arch]
+    $pathb_uname = names.map { |name| File.read(name).strip } if names.all? { |name| File.file?(name) }
+    $pathb_uname = Open3.capture3("uname", "-s", "-m")[0].split if $pathb_uname.nil? || $pathb_uname.any?(&:empty?)
+  end
   key == "host_os" ? $pathb_uname[0].to_s.downcase : $pathb_uname[1].to_s
 end
 

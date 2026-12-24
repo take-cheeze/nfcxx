@@ -1,3 +1,5 @@
+require_relative "monomir-std"   # (int_bit_length)
+
 # Local optimizations of monomorphised MIR before Path B SSA.
 # Borrow checking always sees the unmodified program.
 module MonomirScalarize
@@ -118,6 +120,49 @@ module MonomirScalarize
       scans[id] = true
     end
     scans
+  end
+
+  # A SWITCH whose arms are all one block (what is left of mrustc's drop
+  # of a partly moved enum once its arms turn out to have nothing to do)
+  # is a GOTO, and that block is part of this one if nothing else goes
+  # there. The rewrites below then see the blocks as without the drop.
+  def one_way_switches(functions)
+    functions.each do |fn|
+      body = fn[:body]
+      next unless body && one_way_switch?(body)
+      blocks = body.scan(/^\t(\d+): \{\n(.*?)\n\t\}$/m).to_h
+      # The number of terminators that name a block, counted where it is asked for. (Any number of a terminator: a value
+      # counted as a block only keeps that block.)
+      ends = blocks.values.map { |text| text[((text.rindex("\n") || -1) + 1)..] }
+      uses = Hash.new { |known, n| known[n] = ends.count { |line| line.include?(n) && line.match?(/(?<![\w@.])#{n}\b/) } }
+      blocks.each_key do |id|
+        while (text = blocks[id]) && (m = text.match(/^\t\tSWITCH .+ \{ (\d+)(?:, \1)* \}\z/))
+          target = m[1]
+          rest = blocks[target]
+          alone = rest && target != id && target != "0" && uses[target] == 1
+          joined = m.pre_match + (alone ? rest : "\t\tGOTO #{target}")
+          body = body.sub("\t#{id}: {\n#{text}\n\t}") { "\t#{id}: {\n#{joined}\n\t}" }
+          blocks[id] = joined
+          next unless alone
+          body = body.sub("\t#{target}: {\n#{rest}\n\t}\n") { "" }
+          blocks[target] = nil
+        end
+      end
+      fn[:body] = body
+    end
+  end
+
+  # Whether a line of the body is a SWITCH with one target. (Not one pattern for all of it: a back reference keeps
+  # Ruby from matching in linear time, and every function of the module is asked.)
+  def one_way_switch?(body)
+    at = 0
+    while (at = body.index("\t\tSWITCH ", at))
+      line = body[at...(body.index("\n", at) || body.size)]
+      targets = line[/ \{ (\d+(?:, \d+)*) \}\z/, 1]
+      return true if targets && targets.split(", ").uniq.size == 1
+      at += line.size
+    end
+    false
   end
 
   # Summarize an enum arm that forwards its second argument to a

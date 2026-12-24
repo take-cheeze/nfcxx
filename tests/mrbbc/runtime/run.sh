@@ -65,6 +65,10 @@ if [ "${MRBBC_VALUE:-8}" != 4 ]; then
     -o "$work/gc_test_narrow" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
   narrow_pid=$!
 fi
+# and the walking pool with every chunk cut from a block of a huge page's size (POOL_BLOCKS), which a program gets to at 4 MiB
+cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_POOL_BLOCKS_AFTER=0 -I"$onig_inc" \
+  -o "$work/gc_test_blocks" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
+blocks_pid=$!
 # gc_test with the symbol table of a small heap (MRBBC_SMALL_SYMBOLS, a microcontroller build's)
 cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_SMALL_SYMBOLS=1 -I"$onig_inc" \
   -o "$work/gc_test_small" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
@@ -264,6 +268,19 @@ if [ -n "$narrow_pid" ]; then
       fi
     done
   fi
+fi
+if ! wait "$blocks_pid"; then
+  echo "FAIL gc_test (chunks from blocks): the build failed"
+  fail=1
+else
+  for th in "" 1; do
+    if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/gc_test_blocks" 2>&1); then
+      echo "FAIL gc_test (chunks from blocks, threshold ${th:-default}): $got"
+      fail=1
+    else
+      echo "gc_test (chunks from blocks, threshold ${th:-default}): $got"
+    fi
+  done
 fi
 if ! wait "$small_pid"; then
   echo "FAIL gc_test (small symbol table): the build failed"

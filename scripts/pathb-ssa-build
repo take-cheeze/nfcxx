@@ -839,6 +839,9 @@ def vtable_roots_of(defs)
   out
 end
 
+# $keep: more roots, by name (--keep=FILE, a name a line): what a text that is added to the assembly later refers to.
+$keep = {}
+
 def live_names(forms)
   defs = {}
   forms.each do |f|
@@ -873,7 +876,7 @@ def live_names(forms)
   vtables = vtable_roots_of(defs)
   defs.each do |name, f|
     next if x87_entries.key?(name)
-    next unless linked_or_startup?(f) || vtables.key?(name)
+    next unless linked_or_startup?(f) || vtables.key?(name) || $keep.key?(name)
 
     live[name] = true
     work << name
@@ -1126,6 +1129,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--no-opt" then no_opt = true
   when "--own-codegen" then $own_codegen = true
   when "--no-prune" then no_prune = true
+  when /\A--keep=(.+)\z/ then File.read($1).split("\n").each { |name| $keep[name] = true }
   when /\A--nothrow-exchange=/ then nothrow_exchange = flag.delete_prefix("--nothrow-exchange=")
   when "--long-double=trap" then ld_trap = true
   when "--no-fp" then no_fp = true; $qbe_flags << "-n"
