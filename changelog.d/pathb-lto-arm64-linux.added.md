@@ -1,0 +1,1 @@
+- Link-time optimization on arm64 Linux (`-flto`, `-flto=thin`, slim objects, the cache), and the plain compile of a large unit in parts.
