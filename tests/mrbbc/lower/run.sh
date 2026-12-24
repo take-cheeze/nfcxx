@@ -375,7 +375,8 @@ run_rterr() {
   $RUN "$work/$base" > "$work/$base.out" 2> "$work/$base.stderr"; status=$?
   if [ -f "${rb%.rb}.want" ]; then
     mstatus=1
-    want=$(cat "${rb%.rb}.want")
+    # cut as the got line is, so a .want may hold a whole message with ": " in it ("missing keyword: :k")
+    want=$(tail -n 1 "${rb%.rb}.want" | sed -E 's/.*: //')
   else
     "$MRUBY" "$rb" > "$work/$base.mout" 2> "$work/$base.mstderr"; mstatus=$?
     want=$(tail -n 1 "$work/$base.mstderr" | sed -E 's/.*: //')
@@ -812,6 +813,104 @@ if [ "$VALUE" != 16 ]; then
   done
 fi
 
+# ARY_INCLUDE: a literal array that is only asked include? is not made: its items are compared in place (mrbbc_vals_include),
+# and a list of String literals is a packed table (mrbbc_strs_include) whose STRINGs make nothing. A program that gives
+# Array an include? (a def in Array, in a module, at the top level or on a singleton, an alias, define_method) and --module
+# keep the array and the call; a def in another class of the program does not (ary_include_*.rb run such programs).
+printf 'def f(x) = %%w[a bb].include?(x)\ndef g(a, x) = [a, :b].include?(x.to_s)\nf("a") && g(1, 2)\n' > "$work/aryinc.rb"
+{ printf 'class Bag\n  def include?(x) = (@x = x)\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_other.rb"
+{ printf 'class Array\n  def include?(x) = true\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_own.rb"
+{ printf 'module Enumerable\n  def include?(x) = true\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_mod.rb"
+{ printf 'def include?(x) = true\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_top.rb"
+{ printf 'class Bag\n  def self.include?(x) = true\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_single.rb"
+{ printf 'class Array\n  def has(x) = true\n  alias include? has\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_alias.rb"
+{ printf 'class Array\n  define_method(:include?) { |x| true }\nend\n'; cat "$work/aryinc.rb"; } > "$work/aryinc_dm.rb"
+aryinc_ir() {  # NAME [flags]: the IR of an aryinc program
+  local name=$1
+  shift
+  "$MRBC" -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1 &&
+    "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/$name.rite" 2> /dev/null
+}
+for name in aryinc aryinc_other; do
+  if ! aryinc_ir $name > "$work/aryinc.ir" || [ "$(grep -c '&"mrbbc_strs_include" ' "$work/aryinc.ir")" != 1 ] ||
+    [ "$(grep -c '&"mrbbc_vals_include" ' "$work/aryinc.ir")" != 1 ] || grep -q '&"mrbbc_ary_lit" .* (const long 2)' "$work/aryinc.ir" ||
+    grep -q '&"mrbbc_str_new" .* (const long 2)' "$work/aryinc.ir"; then
+    echo "FAIL array include: $name still makes the array or its Strings"
+    fail=1
+  fi
+done
+for form in aryinc_own aryinc_mod aryinc_top aryinc_single aryinc_alias aryinc_dm "aryinc --module=100,100"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir $form > "$work/aryinc.ir" || grep -q '&"mrbbc_\(strs\|vals\)_include" ' "$work/aryinc.ir" ||
+    [ "$(grep -c '&"mrbbc_ary_lit" .* (const long 2)' "$work/aryinc.ir")" != 2 ]; then
+    echo "FAIL array include: $form does not make the array"
+    fail=1
+  fi
+done
+
+# ARY_OPERAND: a literal array that is only the right operand of == or !=, the index of a [], or the argument of key? or
+# include? is tried where its items are (mrbbc_vals_eq, mrbbc_strs_eq, mrbbc_vals_key_aref, mrbbc_vals_key_p) and is made only
+# after a try that does not answer: each literal has one try. A program that gives a core class the name (a def, define_method,
+# an alias, a module's or a singleton's def) and --module keep the array of that name alone; a def in the program's own class
+# does not (ary_operand*.rb run such programs).
+printf 'def e(x, a) = x == [a, 1]\ndef s(x) = x == %%w[a b]\ndef n(x, a) = x != [a, 1]\ndef g(h, a) = h[[a, 1]]\ndef k(h, a) = h.key?([a, 1])\ndef i(h, a) = h.include?([a, 1])\ne(1, 2) && s(1) && n(1, 2) && g({}, 1) && k({}, 1) && i({}, 1)\n' > "$work/aryopnd.rb"
+{ printf 'class Bag\n  def ==(o) = true\n  def !=(o) = o\n  def [](k) = k\n  def key?(k) = k\n  def include?(k) = k\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_other.rb"
+{ printf 'class Array\n  def ==(o) = true\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_eq.rb"
+{ printf 'class Hash\n  def [](k) = k\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_aref.rb"
+{ printf 'class Hash\n  define_method(:key?) { |k| k }\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_dm.rb"
+{ printf 'class Hash\n  def has(k) = k\n  alias include? has\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_alias.rb"
+{ printf 'module Lookup\n  def key?(k) = k\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_mod.rb"
+{ printf 'class Bag\n  def self.include?(k) = k\nend\n'; cat "$work/aryopnd.rb"; } > "$work/aryopnd_single.rb"
+aryopnd_counts() {  # the tries of ==/!= of values, == of Strings, [], key?/include? in an IR
+  local f
+  for f in mrbbc_vals_eq mrbbc_strs_eq mrbbc_vals_key_aref mrbbc_vals_key_p; do grep -c "&\"$f\" " "$work/aryopnd.ir"; done | tr '\n' ' '
+}
+for form in "aryopnd:2 1 1 2 " "aryopnd_other:2 1 1 2 " "aryopnd_eq:0 0 1 2 " "aryopnd_aref:2 1 0 2 " "aryopnd_dm:2 1 1 1 " \
+  "aryopnd_alias:2 1 1 1 " "aryopnd_mod:2 1 1 1 " "aryopnd_single:2 1 1 1 " "aryopnd --module=100,100:0 0 0 0 "; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/aryopnd.ir" || [ "$(aryopnd_counts)" != "${form#*:}" ]; then
+    echo "FAIL array operand: ${form%%:*} tries [$(aryopnd_counts)], expected [${form#*:}]"
+    fail=1
+  fi
+done
+
+# ARY_OPERAND of + and concat: the items are appended from their registers (mrbbc_vals_add, mrbbc_vals_concat), and an x of
+# `x + [...]` keeps no unboxed Float (no mrbbc_flt_box for `v += [i]`).
+printf 'def a(x)\n  x += [1, 2]\n  x\nend\ndef c(x) = x.concat([1, 2])\na([]) && c([])\n' > "$work/aryapp.rb"
+{ printf 'class Bag\n  def +(o) = o\n  def concat(o) = o\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_other.rb"
+{ printf 'class Array\n  def +(o) = o\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_plus.rb"
+{ printf 'class Array\n  alias concat push\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_alias.rb"
+for form in "aryapp:1 1" "aryapp_other:1 1" "aryapp_plus:0 1" "aryapp_alias:1 0" "aryapp --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/aryapp.ir" ||
+    got="$(grep -c '&"mrbbc_vals_add" ' "$work/aryapp.ir") $(grep -c '&"mrbbc_vals_concat" ' "$work/aryapp.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL array append: ${form%%:*} tries [$got], expected [${form#*:}]"
+    fail=1
+  fi
+done
+if ! aryinc_ir aryapp > "$work/aryapp.ir" || grep -q '&"mrbbc_flt_box" ' "$work/aryapp.ir"; then
+  echo "FAIL array append: x + [...] keeps an unboxed Float"
+  fail=1
+fi
+
+# CHR_EQ: s[i] that is only compared with a literal, or asked for by include?, is tried as a byte (mrbbc_chr_at), once per
+# s[i]. A program that gives a core class the operator, or [], and --module keep the String; a def in the program's own class
+# does not turn the rule off (chr_eq*.rb run such programs). The value of an s[i] that is read otherwise is made.
+printf 'def e(s, i) = s[i] == "a"\ndef n(s, i) = s[i] != "a"\ndef c(l, s, i) = l.include?(s[i])\ndef v(s, i)\n  x = s[i]\n  x == "a"\nend\ne("a", 0) && n("a", 0) && c("a", "a", 0) && v("a", 0)\n' > "$work/chreq.rb"
+{ printf 'class Bag\n  def ==(o) = o\n  def !=(o) = o\n  def [](i) = i\n  def include?(x) = x\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_other.rb"
+{ printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_aref.rb"
+{ printf 'class String\n  def ==(o) = o\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_eq.rb"
+{ printf 'class Object\n  define_method(:!=) { |o| o }\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_dm.rb"
+{ printf 'class String\n  alias include? start_with?\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_alias.rb"
+for form in "chreq:3" "chreq_other:3" "chreq_aref:0" "chreq_eq:1" "chreq_dm:2" "chreq_alias:2" "chreq --module=100,100:0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/chreq.ir" || [ "$(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir")" != "${form#*:}" ]; then
+    echo "FAIL character compare: ${form%%:*} tries $(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086
@@ -916,6 +1015,33 @@ RUBY
     echo "FAIL untyped_natives_overload: expected both nfcx_shim_bmp_fill_rect_2 and nfcx_shim_bmp_fill_rect_5"
     fail=1
   fi
+fi
+
+# A private with more than 10 names is still read as those names: a send of another name keeps its native (pub is the table's
+# alone, not a def of the program), and one of the names (visibility_multi_arg_named) is dispatched.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ visibility_multi_arg == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/visibility_multi_arg.rb" <<'RUBY'
+class MultiPriv
+  def m1; end; def m2; end; def m3; end; def m4; end
+  def m5; end; def m6; end; def m7; end; def m8; end
+  def m9; end; def m10; end; def m11; end; def m12; end
+  private :m1, :m2, :m3, :m4, :m5, :m6, :m7, :m8, :m9, :m10, :m11, :m12
+end
+MultiPriv.new.pub
+RUBY
+  cat > "$work/visibility_multi_arg.txt" <<'EOF'
+MultiPriv	pub	multi_priv_pub	0	public	-
+EOF
+  sed 's/:m12$/:pub/' "$work/visibility_multi_arg.rb" > "$work/visibility_multi_arg_named.rb"
+  for want in "visibility_multi_arg yes" "visibility_multi_arg_named no"; do
+    name=${want% *}
+    mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --native-method=pub --untyped-natives="$work/visibility_multi_arg.txt" "$work/$name.rite" 2> /dev/null | grep -q 'nfcx_shim_multi_priv_pub' && echo yes || echo no)
+    if [ "$got" != "${want#* }" ]; then
+      echo "FAIL $name: a private of 12 names, calls the native: $got (${want#* } expected)"
+      fail=1
+    fi
+  done
 fi
 
 # A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the

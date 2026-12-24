@@ -1,0 +1,1 @@
+[[["let", false, true, 5], [nil, false, false, 5], [nil, true, false, 1], [nil, false, false, 1], [nil, false, false, 1], [nil, false, false, 1], [nil, false, false, 1], ["sub", false, true, 5], [nil, false, false, 3]], ["let", nil, nil, nil, nil, nil, nil, "sub", nil], 1, ["let", nil, nil, nil, nil, nil, nil, "sub", nil], [:k], true, "a", false]

@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 42,063 of 54,110 files (77.7%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 44,164 of 54,110 files (81.6%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -44,6 +44,7 @@ rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
 | `nfcast_js_unicode.cpp`, `nfcast_js_unicode_names.inc` | the code points of `\p{...}`: naraku's tables, under the names ECMA-262 allows |
 | `nfcast_js_module.cpp` | modules: loading through the host, linking imports to the exporters' cells, namespace objects |
 | `nfcast_js_bigint.cpp` | BigInt: the arithmetic on 32-bit limbs, the conversions, the `BigInt` function |
+| `nfcast_js_aot.hpp`, `nfcast_js_aot.cpp` | lowered functions: the registry and the hash, what their code calls (the emitter is `tools/nfcast-js-aot`) |
 
 Tests: `tests/nfcast-js/run.sh` (below). `NFCAST_JS_DIS=1` prints the bytecode of every compiled function on stderr.
 
@@ -71,6 +72,17 @@ an instruction do not nest a run either:
 What does nest a run on the C stack is JavaScript called **from C**: a host native calling `State::call`, and `toString` /
 `valueOf` / a getter reached from inside a helper (`a + obj`, `String(obj)`, `JSON.stringify`'s `toJSON`, a string
 `replace` with a function).
+
+**The C stack has a budget**, `State::max_c_stack` (192 KiB by default, which fits a 256 KiB stack), measured from where
+the host entered the State. Three things recurse on it and each checks it: the parser (which also counts nested
+constructs), the compiler's walk of statements and expressions, and a nested run or a native called from a native (a
+nested array's `join`). Past the budget the program gets a `SyntaxError` ("Too much nesting") or a `RangeError`, where
+it used to end the process: a `valueOf` that recursed 1000 deep, or a sum of 600 terms, overflowed a 256 KiB stack.
+Operator chains do not recurse at all: `a + b + c + ...` and `a && b && ...` lean to the left as deep as they are
+long, and the compiler walks that spine in a loop, so a concatenation of 100,000 strings compiles. What stays bounded
+by the budget is real nesting (about 240 parentheses, 380 blocks, 430 chained conditionals, 190 `else if`s with the
+default) and chains that lean right or go through calls and members. `tests/nfcast-js/deep.py` runs such programs on a
+256 KiB stack.
 
 **Exceptions** use a handler stack: `TRY_PUSH` records the frame, the handler and the stack depth; a throw cuts back to the
 newest handler of the running `run()`. No C++ exception is involved: a helper that throws sets the pending exception and
@@ -134,7 +146,8 @@ the flag getters are native; `test`, `flags`, `toString` and the `Symbol.match` 
 `split` methods are the specification's algorithms in the prelude, and the String methods dispatch to them.
 
 `\p{...}` takes its code points from **naraku** (`3rd/naraku`, Unicode 18): `-DNFCAST_JS_NARAKU -I 3rd/naraku` compiles
-naraku's generated range tables into `nfcast_js_unicode.cpp`, and without the define a property escape is a
+naraku's generated tables into `nfcast_js_unicode.cpp` (with them come the strings of `\p{RGI_Emoji}` and the like, the case
+mapping and folding of every script and the normalization forms), and without the define a property escape is a
 `SyntaxError` saying so (rpg-maker-clone checks nfcxx out without naraku). Only the tables are used, not naraku's
 matcher, whose syntax is Ruby's. A class's ranges are sorted and merged when the expression is compiled, so membership
 is a binary search.
@@ -144,13 +157,119 @@ is a binary search.
 A `Value` is 16 bytes: a tag (undefined, null, boolean, a double, a string, a symbol, an object) and the payload. All numbers
 are doubles. Strings are UTF-16 (`length`, `charCodeAt` and indexing are exact); the host API converts to and from UTF-8.
 Property keys are interned strings (atoms) or symbols, compared by pointer; an object keeps its properties in creation order
-with an index once there are more than eight. Arrays keep dense elements (a hole is a marker value).
+with an index once there are more than eight. Arrays keep dense elements (a hole is a marker value). The concatenation
+of two strings of 128 units or more is kept as its two halves and joined when its text is first read (`ROPE`), so that
+appending in a loop does not copy the string each time.
 
-The collector is a precise mark-and-sweep that runs only at the evaluator's **safe point**, the top of its loop in the
-outermost `run()`, where every live value is on the value stack, in a frame, a global, a pinned value or what a
-`HostClass::trace` marks. Allocation never collects, so a native builds its result without rooting each piece, and a nested
+The collector is a precise mark-and-sweep that runs only at the evaluator's **safe points** in the outermost `run()`
+(a jump, and where a frame is entered or left: every loop and every call passes one), where every live value is on the
+value stack, in a frame, a global, a pinned value or what a `HostClass::trace` marks. Objects made and the bytes of
+strings made since the last collection make one due. Allocation never collects, so a native builds its result without rooting each piece, and a nested
 run (JavaScript called from C) does not collect. A host that keeps a value across a call that runs JavaScript pins it
 (`State::pin`, `Ref`). `NFCAST_JS_GC_STRESS=1` (`State::gc_stress`) collects at every safe point.
+
+## Speed
+
+A plain switch-dispatched interpreter, with these shortcuts (each named in the source by the tag given), each with the
+general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs that break what each one assumes):
+
+- `PEEPHOLE`: the compiler merges a comparison with the jump after it, a store with the pop after it, and `i++` / `i--`
+  whose value is not used into one instruction each. Arithmetic, bitwise operators and comparisons on two numbers do not
+  leave the loop; an instruction is read in place, not copied.
+- `Compiler::fuse`, once a function is complete: the first instruction of the commonest remaining pairs (two `GET_LOCAL`s,
+  `GET_LOCAL` or `PUSH_THIS` then `GET_PROP`, `PUSH_INT` then an operator) becomes one that does the work of both when the
+  operands allow it and skips the second. The second stays where it was, for a jump that lands on it and for the cases the
+  fused one leaves to it, so no offset, line or stack depth changes.
+- `DIRECT_CALL`: in the built-ins written in JavaScript, `f.call(t, ...)` compiles to the call of `f` itself. A for-of
+  over a generator takes each yielded value without a result object.
+- `FAST_GET`: a named property's instruction remembers in `b` where its object had the property the last time, and
+  otherwise walks ordinary objects' own data properties; a store to an existing own property is made in place.
+  `GLOBAL_CACHE`: the same for a global. The position is used only when the key there is still the name and the property a
+  data property (writable, for a store): a deleted, moved or redefined property is simply not found there. A store to an
+  array's hole or just past its end is made in place while no prototype has an indexed property (`PLAIN_PROTOS`).
+- `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
+  function with nothing to set up but its frame is made in the loop.
+- `EVAL_CACHE`: each place a direct `eval` is written keeps the code of the last sources it ran, compiled; a damage
+  formula evaluated again is only run.
+- `REGEX_CACHE`: one compiled program per pattern and flags, so a literal in a loop is compiled once; `FIRST_SET`: a
+  search skips the positions where the pattern cannot start; `PRISTINE`: for a RegExp object nobody has changed,
+  `match` and `replace` collect their matches in one native call.
+
+On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
+1.1 times slower than the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.25 times leaving out the repeated
+`eval`, which the cache makes about eight times faster than QuickJS's: level on method calls and float math, ahead on JSON, Map
+and Set, 1.4 to 1.8 times behind on calls, loops, properties and closures, about 2 times on array callbacks, string methods
+and generators, 3 times on regular expressions. (Measured before
+the fused pairs and the remembered positions.) Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
+Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
+
+`tests/nfcast-js/bench/run.sh` times three programs, each in one style of JavaScript, against Node.js and any other
+engine named (`NFCAST_JS_BENCH_ENGINES="quickjs-ng=/path/to/qjs"`); every engine must print the same lines. The styles
+are those of "The overhead of running JavaScript in WebAssembly" (00f.net, 2026-12-23), which measures an interpreter
+compiled to WebAssembly, the kind of engine this is, at 40 to 67 times Node's time on integer code:
+
+| Program | Style | nfcast-js | quickjs-ng | Node 22 |
+| --- | --- | --- | --- | --- |
+| `int_kernel.js` | ChaCha20 and SHA-256 over one typed array, as C compiled to JavaScript writes them | 2.8 s | 2.0 s | 0.08 s |
+| `class_tables.js` | classes, typed arrays, small loops of table lookups (matrices over GF(256)) | 0.6 s | 0.7 s | 0.06 s |
+| `objects.js` | MV-style sprites and battlers, a parser built from closures, strings | 2.3 s | 2.0 s | 0.20 s |
+
+Native x86-64, `-O2`, the whole process, on a shared machine where the same binary varies by 15 to 20%.
+
+### Ahead of time
+
+An interpreter in WebAssembly cannot be made fast enough and a compiler can: that is the article's point. A browser build
+and a PSP build have no JIT to fall back on, so `tools/nfcast-js-aot` lowers functions to C++ when the player is built:
+
+```
+nfcast-js-aot [--prelude] [--name IDENT] [--all] [--stats] rpg_core.js rpg_objects.js ... > lowered.cpp
+```
+
+The player compiles `lowered.cpp` with the engine and calls `nfcast::js::aot_register(IDENT)` (`nfcast_js_aot.hpp`) before
+it makes its first State. `--prelude` lowers the built-ins written in JavaScript too.
+
+- **What is closed.** A game ships its own `rpg_*.js` and plugins, so the player does not know the program. But the core
+  scripts of one MV / MZ version are the same files in nearly every game, and a plugin changes them by replacing
+  functions on prototypes, not by editing them. So the unit is the function, not the program: `Compiler::finish` hashes a
+  function's bytecode, constants and frame layout (128 bits, before `fuse`), and a function that is in a registered table
+  runs lowered. Any other (an edited core script, a plugin, a damage formula's `eval`) is interpreted. Nothing is assumed
+  about the rest of the program, so there is no assumption for a dynamic feature to break.
+- **The shape of the lowered code.** One C++ function per `FuncProto` runs a frame until control leaves it: a call of a
+  JavaScript function (`A_RELOAD`), a return, a throw, or an instruction for the evaluator (`A_INTERP`). The frame, the
+  value stack and the handlers are the evaluator's, so JavaScript calls still do not recurse on the C stack. `OP_AOT` is
+  written over the instructions the code can be entered at: the start, loop heads, after a call and after what is left to
+  the evaluator. A function without lowered code pays nothing.
+- **Bails.** An instruction there is no code for, and an operand that is not what the fast code wants, leaves the frame as
+  the evaluator would have it at that instruction and nothing done; the evaluator runs it and comes back at the next entry.
+  No slow path called from lowered code runs JavaScript (an accessor, a proxy's trap, an object's `valueOf` are bails), so
+  what C++ variables hold needs no rooting.
+- **Types.** A forward pass finds, for each local and stack slot at each instruction, an integer with its range (never
+  -0), a number, a boolean or any value; those live in C++ variables of that type and are written to the frame only
+  before a call, a collection or a bail. A counter (`i++`, `i += 4`) is taken to stay in int32 and checked; an element read
+  only by a bit operator is read as an int32. What an entry finds in the frame is checked against the pass's types, and
+  the evaluator goes on when it differs, which is what makes the guesses safe.
+- **Left to the evaluator**: generators and async functions, functions with a direct `eval` (whole); `for-in`,
+  `in`, `instanceof`, `super`, private names, spread, class definitions, `throw` (the instruction).
+
+User time of the bench programs, the least and the median of 15 runs on a shared machine (x86-64, `-O2`; no WebAssembly or
+PSP build has been measured):
+
+| Program | Evaluator | Lowered | |
+| --- | --- | --- | --- |
+| `int_kernel.js` | 1.48 s (1.72) | 0.09 s (0.15) | 17 times faster |
+| `class_tables.js` | 0.38 s (0.42) | 0.22 s (0.32) | 1.8 times |
+| `objects.js` | 0.60 s (0.78) | 0.42 s (0.62) | 1.4 times by the least, 1.2 by the median |
+
+What `objects.js` does (calls, allocation, adding properties) is the engine's work and is not lowered. The code is large:
+1.9 MB of text for the 214 functions chosen of the bench programs and the built-ins, twice the engine; 1.6 MB with `-Os`,
+which is about 15% slower on the first two. So a PSP build should lower the files that need it, not everything. Functions
+without a loop that are mostly calls gain nothing and are left out (`--all` takes them too).
+
+`NFCAST_JS_AOT=1 tests/nfcast-js/run.sh` lowers every test program, the built-ins and the modules and requires the same
+output, also with a collection at every safe point and with three entries in four passed by at random
+(`NFCAST_JS_AOT_STRESS`). `tests/nfcast-js/aot` has a program that breaks each thing taken for granted, the same program
+with one function edited (one function fewer must match), and `fuzz.py`, which writes random functions whose results must be
+the evaluator's: the article's JZ gave `Math.ceil(5 / 2)` as 2 at `-O3`, and only comparing shows that.
 
 ## What is supported
 
@@ -167,8 +286,8 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
 - **Built-ins**: Object, Function (call, apply, bind, the `Function` constructor), Array, String, Number, Boolean, Symbol
   (the registry and the well-known symbols `iterator`, `asyncIterator`, `hasInstance`, `toPrimitive`, `toStringTag`,
   `species`, `dispose`, `asyncDispose`), Math, JSON, Map, Set (with the set-algebra methods), Promise, RegExp, Date,
-  ArrayBuffer (resizable too), SharedArrayBuffer (one thread: no Atomics), the typed arrays (BigInt64Array and
-  BigUint64Array too), DataView, Reflect, BigInt (a result past about two million bits is a RangeError),
+  ArrayBuffer (resizable too), SharedArrayBuffer and Atomics (one thread: `wait` never blocks and `waitAsync` is not
+  there), the typed arrays (BigInt64Array and BigUint64Array too; `Uint8Array` to and from base64 and hex), DataView, Reflect, BigInt (a result past about two million bits is a RangeError),
   DisposableStack / AsyncDisposableStack / SuppressedError, Proxy (every trap, with its invariants),
   Iterator and the iterator helpers, WeakMap / WeakSet / WeakRef / FinalizationRegistry (see below), the iteration protocol, Error and its subtypes (`cause`, `stack`, AggregateError), the URI functions, `parseInt`,
   `parseFloat`, `isNaN`, `isFinite`, `globalThis`, `console`, `queueMicrotask`.
@@ -177,19 +296,17 @@ run (JavaScript called from C) does not collect. A host that keeps a value acros
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
-- In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import defer`
-  or `import source`.
-- Atomics, Temporal, Intl, `String.prototype.normalize`.
-- In regular expressions: the `v` flag, inline modifiers, duplicate group names. Unicode property escapes (`\p{...}`)
-  are there only in a build with naraku's tables (below); `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` never.
+- In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import source`
+  declaration; `import.source(x)` rejects (a JavaScript module has no source object).
+- Temporal, Intl, `Atomics.waitAsync`.
+- Without naraku's tables (below): Unicode property escapes (`\p{...}`), the properties of strings of the `v` flag and
+  `String.prototype.normalize`. `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` are never there.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
   class member rules, labels, misplaced `super` / `new.target` / `yield` / `await`), the rarer ones are not, so some
   code the specification rejects at parse time is accepted.
 
 And these differ from the specification on purpose or for now:
 
-- At the top of a script `let`, `const` and `class` declare properties of the global object like `var` (no dead zone, and
-  `const` is assignable there). Inside any block or function they are exact.
 - `Function.prototype.toString` gives the source text of a function, except one written inside a template literal's
   substitution, which reads as native code.
 - `using` in a `switch` case is rejected, and an `await using` block always awaits once when it is left.
@@ -197,10 +314,11 @@ And these differ from the specification on purpose or for now:
   stays local to the evaluated code (in global code it becomes a global, as specified).
 - An arrow function closes over the value `this` has when it is made: one made before `super()` returns does not see the
   object, and `super()` cannot be called from an arrow.
-- Array species (`Symbol.species` on the result of `map`, `filter`...) is not consulted; a non-writable array `length` is
-  approximated by freezing the array.
-- `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin Extended-A, basic Greek and
-  Cyrillic and the fullwidth forms only; `localeCompare` compares code units.
+- Array species (`Symbol.species`) is not consulted by `flat` and `flatMap`. An array holds at most 2^26 elements (an index
+  or length past that is a RangeError; there are no sparse arrays) and a string 2^28 units.
+- An `arguments` object is not mapped to the parameters: in sloppy code a write to one does not show in the other.
+- Without naraku's tables `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin
+  Extended-A, basic Greek and Cyrillic and the fullwidth forms only. `localeCompare` compares code units.
 - `JSON.stringify` with a replacer writes integer-like keys first, whatever order the replacer array gives.
 - `Math.random` is a fixed-seed xorshift: the host seeds `StateImpl::rng` when it wants another sequence.
 - `console.log` renders objects in its own compact form, not Node's.
@@ -235,11 +353,11 @@ properties are ordinary ones.
 Regular expressions, typed arrays with the host's view of their bytes, promises with `async` / `await`, generators, Date
 and direct `eval` over the caller's scope (damage formulas read locals such as `a`, `b`, `v`) are in. Modules are in too. What is left:
 
-1. A build of `mruby-mvjs` against nfcast-js behind a switch, compared frame by frame with the QuickJS build. No MV or MZ
-   core script has been run on nfcast-js yet.
+1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
+   tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (the `v` flag, Atomics, the newer import forms, typed-array corners); the
-14% of the suite that is Temporal and Intl is out of scope (QuickJS does not pass it either).
+For test262 what remains is a long tail (other realms, agents, ShadowRealm, immutable buffers, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
+scope (QuickJS does not pass it either).
 
 ## Tests
 
@@ -249,15 +367,20 @@ For test262 what remains is a long tail (the `v` flag, Atomics, the newer import
   (`tests/nfcast-js/regen.sh`, each file as a classic script): numbers and their formatting, strings, functions, scopes,
   objects, classes and their fields and private members, control flow, destructuring, arrays, Map / Set / iterators and
   their closing, generators, promises and async functions, async generators, regular expressions, typed arrays, JSON,
-  errors, and the idioms of MV's `rpg_*.js` (`mv_style.js`). Each program runs twice: as is, and with a collection at every
+  errors, the idioms of MV's `rpg_*.js` (`mv_style.js`), and the evaluator's short cuts against the programs that break
+  them (`fast_paths.js`). Each program runs twice: as is, and with a collection at every
   safe point;
 - runs `tests/nfcast-js/modules/main.mjs` as a module (a cycle, re-exports, a namespace, top-level `await`, `import()`),
-  and, when naraku's tables are built in, `tests/nfcast-js/unicode/property_escapes.js`;
+  `tests/nfcast-js/newer/after_reference.js` (built-ins that Node.js 22 does not have: its output was checked by hand)
+  and, when naraku's tables are built in, `tests/nfcast-js/unicode/*.js`;
+- runs `deep.py`: operator chains of 100,000 terms, and nesting and recursion from C 5000 deep, on a 256 KiB C stack:
+  each answers or is refused with an error, none ends the process;
+- with `NFCAST_JS_AOT=1`, runs the programs and modules lowered to C++ (see "Ahead of time");
 - runs `host.cpp`: natives and their errors, values both ways, the host calling JavaScript and a native calling back, native
   superclasses, host objects, pinned values, promise jobs, buffers shared with the host, the limits.
 
 `tests/nfcast-js/test262.py DRIVER TEST262_DIR` scores the driver on a test262 checkout (not vendored, so not part of
-`run.sh`): every file in sloppy and strict mode (a module once, as a module), a summary per directory and each file's verdict.
+`run.sh`; about 2.5 minutes on 4 cores, each test in a fork of one set-up State): every file in sloppy and strict mode (a module once, as a module), a summary per directory and each file's verdict.
 
 `NFCAST_JS_SANITIZE=1` builds with ASan and UBSan; `NFCAST_JS_FLAGS=-m32` checks 32-bit pointers, and
 `NFCAST_JS_FLAGS="-fno-exceptions -fno-rtti"` the embedded targets' flags (`.github/workflows/nfcast-js.yml` runs all four, and once more with naraku checked out).

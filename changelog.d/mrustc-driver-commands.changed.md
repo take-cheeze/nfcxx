@@ -1,0 +1,1 @@
+`scripts/mrustc-monomir.sh` links with mold where it is installed (else lld, as before; `NFCXX_LD` still decides), finds its tools without forking, and in a session runs no `mktemp`, `rm`, `grep` or `sed` per build: the session gives the build its directory and the backend worker does the two text fixes.

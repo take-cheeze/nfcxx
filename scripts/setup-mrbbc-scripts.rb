@@ -54,7 +54,8 @@ end
 
 # what the build of HELPER depends on besides its input files
 settings = lambda do |helper|
-  NfcxxMrbbcBuild.settings(["helper #{helper.name}", "build #{helper.build.join(' ')}", "status #{helper.status}"])
+  NfcxxMrbbcBuild.settings(["helper #{helper.name}", "build #{helper.build.join(' ')}", "status #{helper.status}"],
+                           runtime: NfcxxMrbbcBuild.runtime(helper))
 end
 
 # [exe, helper] per target, in order: helper nil when EXE is up to date (its time is then refreshed), else the build to make
@@ -85,7 +86,8 @@ end
 
 build = lambda do |exe, helper|
   NfcxxMrbbcBuild.build(exe, sources: helper.build.map { |path| File.join(root, path) }, settings: settings.call(helper),
-                        return_status: helper.status, inputs: helper.stale + helper.build + [File.expand_path(__FILE__)])
+                        return_status: helper.status, inputs: helper.stale + helper.build + [File.expand_path(__FILE__)],
+                        runtime: NfcxxMrbbcBuild.runtime(helper), core_consts: NfcxxMrbbcBuild::CORE_CONSTS)
 end
 
 if [jobs, builds.count { |_, helper| helper }].min <= 1

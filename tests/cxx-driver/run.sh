@@ -605,5 +605,11 @@ else
   echo "skip flags: -fuse-ld=NAME (no ld.bfd, ld.lld, ld.gold or ld.mold on PATH)"
 fi
 
+# 17. An option that ends like a source is an option: a directory named NAME.c, the output NAME.cpp.
+f17=$tmp/f17; mkdir -p "$f17/inc.c"; printf '#define VALUE 0\n' > "$f17/inc.c/value.h"
+printf '#include "value.h"\nint main() { return VALUE; }\n' > "$f17/m.cpp"; printf '#include "value.h"\nint main(void) { return VALUE; }\n' > "$f17/m.c"
+check "options: -IDIR.c is no source (C++)" sh -c "'$nfcxx' -I'$f17/inc.c' '$f17/m.cpp' -o '$f17/m' && '$f17/m'"
+check "options: -IDIR.c is no source (C)" sh -c "'$nfcxx' -I'$f17/inc.c' '$f17/m.c' -o '$f17/mc' && '$f17/mc'"
+
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]

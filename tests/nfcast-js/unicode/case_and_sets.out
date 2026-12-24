@@ -1,0 +1,11 @@
+STRASSE ʼN ΑΣ ΑΣΑ İ Ǆ ας ασα σ i̇i ǆ true 3 true 3 1
+RangeError
+false true true true true true false true true
+true false true abc true true false v true
+SyntaxError [a--b&&c]
+SyntaxError [a-z--b]
+SyntaxError [(]
+SyntaxError [&&]
+SyntaxError [^\q{ab}]
+SyntaxError \P{RGI_Emoji}
+x x

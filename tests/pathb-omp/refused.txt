@@ -1,16 +1,32 @@
 # a directive | the words of the refusal; each stands before `for (i = 0; i < 9; i++) s += i;` in a function (int i, s, a[9])
-omp dispatch|this directive is not supported on Path B
-omp tile sizes(2)|this directive is not supported on Path B
+omp interop init(targetsync: s)|this directive is not supported on Path B
+omp tile sizes(2, 2)|not directly inside each other
+omp tile|sizes
+omp metadirective when(device={isa(nosuch)}: parallel)|a selector that is not known
+omp allocate(s) align(s)|the alignment of
+omp task private(s) allocate(align(i): s)|an alignment that is not a number
+omp parallel for linear(a)|which is not an integer or a pointer
 omp parallel for schedule(static) collapse(2)|collapse
 omp parallel copyin(s)|not threadprivate
 omp parallel reduction(mine : s)|reduction
-omp parallel reduction(task, + : s)|reduction
-omp for reduction(inscan, + : s)|reduction
+omp for reduction(inscan, + : s)|without an `omp scan`
+omp parallel reduction(inscan, + : s)|inscan
+omp scan inclusive(s)|not in a loop with
 omp parallel private(nothere)|is not a variable
-omp task depend(mutexinoutset: s) shared(s)|depend
+omp task depend(iterator(j), in: a[j]) shared(s)|an iterator that is not understood
+omp depobj(s) update(depobj)|update
 omp cancel for|not in a `for` construct
 omp ordered depend(source)|not in a loop with
 omp single copyprivate(s) nowait|nowait
 omp target device(1) nothing|nothing
 omp atomic|atomic
 omp no_such_directive|no_such_directive
+omp begin metadirective when(user={condition(1)}: parallel)|not supported
+omp parallel for collapse(3)|collapse
+omp allocate(f) allocator(s)|the alignment of
+omp atomic compare|not one of the forms
+omp parallel for lastprivate(conditional: a)|which is not a scalar
+omp distribute lastprivate(conditional: s)|lastprivate(conditional
+omp distribute simd linear(s)|which is not the loop's variable
+omp parallel master default(private)|`default(private)` on this directive
+omp taskloop linear(s)|clause `linear` is not supported

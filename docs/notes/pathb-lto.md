@@ -11,8 +11,10 @@ it, and `nfcxx --backend=gcc -flto` failed ("eccp: unknown option: -flto").
     ./nfcxx -O2 -flto a.cpp b.cpp -o prog    # the same in one command
     NFCXX_LTO_VERBOSE=1 ./nfcxx -flto ...    # says on standard error which objects were merged and why another was not
 
-`-flto=VALUE` is `-flto` (gcc's values choose its partitioning and its jobs; there is one partition here). `-fno-lto` undoes
-it, and the last of the two wins. `NFCXX_LTO=1` is the option's environment fallback, for build systems that cannot change a
+    ./nfcxx -flto=thin a.o b.o -o prog       # no merge: each unit compiled with copies of what it calls of the other ("Thin")
+
+`-flto=thin` is the thin mode; any other `-flto=VALUE` is `-flto` (gcc's values choose its partitioning and its jobs).
+`-fno-lto` undoes it, and the last of the two wins. `NFCXX_LTO=1` is the option's environment fallback, for build systems that cannot change a
 command line.
 
 ## What a compile does
@@ -37,8 +39,8 @@ OPTIONS are the options of `pathb-cc.rb` that change the code and that the compi
 whose checks are IR statements) are not part of it: they are already in the IR. So AddressSanitizer units merge with each
 other and not with plain units, and their module is compiled as they were (no inlining, the checks on every access).
 
-The IR is not stored, with a message, for a `.cu` host unit and for the other targets (`--i386`, `--target=mingw64`,
-`--target=csky`, Mach-O: see "What is not done").
+The IR is not stored, with a message, for a `.cu` host unit and for the other targets
+(`--target=csky`, Mach-O: see "What is not done").
 
 ## What a link does
 
@@ -93,7 +95,7 @@ so static initializers run in the order of the ordinary link.
 A unit is left out of the merge, and stays the object it was, when
 
 - its `(layout ...)` differs from the first unit's;
-- it has a top-level form the script does not know (a newer front end);
+- it has a top-level form the script does not know (a newer front end), or a file-scope asm block with more than `.globl` lines;
 - one of its `(abi-type ...)` differs from a merged unit's of the same name (two C units with different `struct S`);
 - it needs a rename of a function or object and has an inline asm block (the template may spell the name), or the name
   belongs to an `(alias ...)` or an x87 thunk.
@@ -104,7 +106,7 @@ A's function. `tests/lto/src/c1.c` and `c2.c` have that case (`outside`).
 
 ## Internal definitions
 
-In a program, a function or object of the merged module that nothing else in the link names does not need to be a symbol.
+A function or object of the merged module that nothing else in the link names does not need to be a symbol.
 `pathb-lto-merge.rb --internalize=FILE` marks such a definition `(static)`, strong or COMDAT, and the passes then treat it
 as any internal one: dropped once every call of it is inlined, and inlined whatever its size when it has one call
 (`find_called_once` of `scripts/pathb-ir-opt.rb`).
@@ -112,12 +114,15 @@ as any internal one: dropped once every call of it is inlined, and inlined whate
 FILE lists the names that must stay: every symbol, defined or undefined, of every other file the linker read (`nm -g` of the
 objects and archives, `nm -D` of the shared libraries; the members that joined the module are left out). Defined counts as
 much as undefined: a program that defines `malloc` or `operator new` replaces the library's, and the library's own calls
-must still reach it. `main` stays because the start file refers to it.
+must still reach it. `main` stays because the start file refers to it. And every dynamic symbol of the output of the trial
+link (the one with a map): the linker itself says what `-shared`, `-rdynamic`, a version script or a dynamic list exports.
+So a shared library keeps its interface, and what its version script makes local can be internal.
 
 Nothing is made internal
 
-- with `-shared`, `-r`, `-rdynamic`, or any link option outside a list of options known not to export or name symbols
-  (`PLAIN*` in `scripts/pathb-lto.rb`: a `-Wl,--wrap=`, `-u`, a linker script or a version script turns the step off);
+- with `-r`, or any link option outside a list of options known to name no symbols, or only exported ones (`PLAIN*` and
+  `EXPORT_WL` in `scripts/pathb-lto.rb`: a `-Wl,--wrap=`, `--defsym`, `-u` or a linker script turns the step off; an option
+  whose value was a path, `-Wl,--dynamic-list=DIR/FILE`, was once let through unread, and the listed functions were lost);
 - for a `(weak attr)` definition (another file may override it), an alias and its target, a function with an x87 entry
   thunk, and a `(used)` or `(section ...)` definition;
 - when a merged unit has an inline asm block, whose template may spell a name;
@@ -170,7 +175,10 @@ symbols and the same output.
 
 The same cut is the back half of an ordinary compile (`scripts/pathb-cc.rb`, no `-flto` needed): when a unit's functions
 are 1 MiB of IR text or more after the passes (`NFCXX_PARTS_MIN_IR`, 0 for never), `pathb-cc.rb` hands the module to
-`pathb-lto.rb --parts=OPT.ir --obj=OBJ`, which splits it, compiles the parts and joins them. A build runs several compiles
+`pathb-lto.rb --parts=OPT.ir --obj=OBJ`, which splits it, compiles the parts and joins them. The passes write the parts
+themselves (`pathb-ir-flat.rb --parts=N`, the same files as the splitter's; then `--cut=N` tells `pathb-lto.rb` that they
+are there), so the module is not written, read and cut as text. The splitter is for what `pathb-ir-flat.rb` does not take
+and for a link's module. A build runs several compiles
 at once, so a unit gets fewer parts than a link's module (twice the processors, at most 8). Not on the other targets, with
 the sanitizers or the profilers, or when the assembly is kept (`-S`); when a part does not compile, the unit is compiled
 whole.
@@ -209,30 +217,265 @@ on macOS (the weak attribute is what ld64 merges by).
 `tests/multi-tu` (`main.cpp a.cpp b.cpp c.cpp`), gcc backend: `.text` 182,792 B plain, 180,976 B with `-flto`;
 `tests/multi-tu/run.sh` passes with `NFCXX_LTO=1 NFCXX_BACKEND=gcc`.
 
+## The cache of the merged module (`NFCXX_LTO_CACHE=DIR`)
+
+Three things are kept, each under the hash of all it is made from (the code options, the tools, the environment variables
+that change code):
+
+- the object of the whole module, by the module's text: a link whose inputs did not change;
+- each part's facts for the nothrow exchange, by the part's IR;
+- each part's object, by its IR and by the names in it that the exchange found cannot throw.
+
+The merge and the IR passes run again after any change; the parts whose IR comes out the same are not compiled again. A
+link from the cache gives the same binary as one without it (compared on Lua). The directory is never cleaned.
+
+| link | empty cache | nothing changed | one unit changed |
+| --- | ---: | ---: | ---: |
+| Lua | 6.7 s | 1.0 s | 3.5 s (11 of 12 parts from the cache) |
+| SQLite and its shell | 31 s | 2.2 s | 18 s (8 of 12 parts) |
+
+The change was a constant in a function of `lstrlib.c`, and a string in `shell.c`. A large unit's plain compile, which is cut
+into parts too, uses the cache when the variable is set.
+
+## A link that fails
+
+When the trial link fails, an input that does not exist, or objects that do not link as they are, end the step at once: the
+real link reports the reason. (A link of SQLite with a misspelled object compiled for a minute before it said so.) With a
+slim object in the link only the missing input is looked for: a slim stub refers to names whose uses the compile may drop.
+
+## Thin (`-flto=thin`)
+
+The merge makes one module of the program, so every link compiles all of it, and its inliner has one growth budget for all
+of it. `-flto=thin` (`NFCXX_LTO_MODE=thin`, set by the drivers) keeps the units apart:
+
+1. `scripts/pathb-lto-thin.rb` reads the units' IR. For each unit it finds the functions that the unit calls and another
+   unit defines, and gives the unit a copy of each that is small (up to 4,000 bytes of IR text, smallest first, up to half
+   the unit's own size or 64 KiB). A copy brings what it names: a COMDAT function or object of its unit is copied too, a
+   string gets a copy, an internal function or object of its unit becomes external there under a name of its own
+   (`NAME.ltoK`), and an aggregate layout the importing unit lacks is copied. A function that does not fit these rules is
+   not imported, nor one that is `noinline`, a constructor, or has an inline asm block.
+2. A definition that neither the rest of the link nor another unit names becomes internal to its unit (the same list of
+   names as the merge's "Internal definitions").
+3. Each unit is compiled by itself, `pathb-cc.rb --lto-ir=UNIT`, the compiles side by side. The inliner
+   (`--drop-imported`, in both forms of the pass) first does the unit's own calls, every tier of them, and then the calls of the
+   imported copies with what is left of the unit's growth budget; the copies do not count as the unit's size, and nothing
+   is inlined into them. After the inliner the copy of a strong definition goes: a call that stayed is a call of the other
+   unit's function, as before the import. (In one phase the small imported functions went first and used the budget up:
+   Lua's `auxsort` took twenty copies of `lua_geti` and `lua_seti` and not its own `sort_comp`.)
+4. `ld -r` joins the objects, and the names of step 1 are made local again.
+
+`NFCXX_LTO_CACHE=DIR` keeps each unit's object under the hash of its module (the unit with its copies), the code options
+and the tools. A link after a change then compiles the unit that changed and the units that have a copy of something of
+it; the others come from the cache. When the import step or a unit's compile fails, the units are merged as without thin.
+
+What thin does not do: nothing crosses a unit except by a copy, so a function that is too large to import is not inlined
+across units, and a definition another unit names is not internal.
+
+## Large callers
+
+Measuring thin on Lua showed that the earlier gains of `-flto` on Lua's benchmarks were not from the link. The merged
+module's shared budget left `luaV_execute`, the interpreter's loop, with fewer inlined bodies than its unit compiled alone
+(111,829 B against 138,278 B), and the loop was faster for it. The back end allocates registers a function at a time; in
+a function that large, each copied body adds values that live across the dispatch and compete for them.
+
+So the inliner has a rule for it, in every compile: a caller over 6,000 IR nodes (its own size plus what it has taken in)
+takes only tiny callees (`--max-tiny`) and those that must be inlined (`pathb-ir-opt.rb --big-caller=N`, set by
+`pathb-cc.rb`; `NFCXX_INLINE_BIG_CALLER=0` turns it off). Two of the 356 units of `tests/pathb-ir` have such a caller.
+Plain `-O2` builds, before and after, best of five:
+
+| | before | with the rule |
+| --- | ---: | ---: |
+| Lua `.text` | 546,130 B | 498,757 B (-8.7%) |
+| Lua `luaV_execute` | 138,278 B | 86,068 B |
+| Lua `fib(34)` | 2,444 ms | 1,810 ms (-26%) |
+| Lua Mandelbrot in floats | 8,620 ms | 7,760 ms (-10%) |
+| Lua `table.sort` | 1,980 ms | 1,910 ms (-3%) |
+| Lua `string.format`, `gmatch`, `gsub` | 638 ms | 606 ms (-5%) |
+| SQLite `.text` | 2,501,051 B | 2,400,107 B (-4.0%) |
+| SQLite workload | 1,736 ms | 1,532 ms (-10%) |
+| compile of `sqlite3.c` | 51 to 56 s | 39.6 s |
+| compile of `shell.c` | 19.5 s | 9.6 s |
+
+(The hash-table benchmark varies by a fifth between runs on this machine and shows no difference.)
+
+With the rule in every build, what the link itself gives on these two programs (same machine, best of five):
+
+| | plain | `-flto` | `-flto=thin` |
+| --- | ---: | ---: | ---: |
+| Lua link | 0.2 s | 10.5 s | 7.0 s (0.6 s from the cache) |
+| Lua `.text` | 498,757 B | 505,100 B (+1.3%) | 549,526 B (+10%) |
+| Lua `fib(34)` | 1,800 ms | 1,810 ms | 1,810 ms |
+| Lua Mandelbrot in floats | 7,700 ms | 7,750 ms | 7,760 ms |
+| Lua `table.sort` | 1,905 ms | 2,235 ms (+17%) | 1,870 ms |
+| Lua `string.format`, `gmatch`, `gsub` | 605 ms | 605 ms | 595 ms |
+| SQLite link | 0.2 s | 45 s | 39 to 44 s (2.6 s from the cache) |
+| SQLite `.text` | 2,400,107 B | 2,325,931 B (-3.1%) | 2,392,187 B (-0.3%) |
+| SQLite workload | 1,590 ms | 1,565 ms (-2%) | 1,575 ms (-1%) |
+
+The `-flto` column is from before the unit budgets of the next section.
+
+So on these two programs the link now gives smaller code for SQLite (the definitions made internal) and no speed that
+repeats: the -10% and -15% of the table in "Lua and SQLite" below were the large callers, which the plain build has now
+too. `table.sort` was still slower in the merged module, for the reason given there (the module's one budget); thin, with
+a budget for each unit and the unit's own calls first, is as fast as the plain build. Thin's Lua is a tenth larger: its
+units take copies of the small interface functions they call, which the plain build calls.
+
+### A budget for each unit in the merged module
+
+The merged module now does what thin does. `pathb-lto-merge.rb --units=FILE` writes which unit each function came from, and
+the inliner (`--unit-budgets=FILE`) gives each unit the growth budget of its own functions and does the calls inside a unit
+first, every tier, then those between units. `NFCXX_LTO_UNIT_BUDGETS=0` goes back to the module's one budget. This was tried
+before the rule for large callers and was slower then. Now (one session, best of three to five; the machine was noisier than for the
+table above, so compare inside a row):
+
+| | plain | one budget | unit budgets | thin |
+| --- | ---: | ---: | ---: | ---: |
+| Lua link | | 8.0 s | 7.4 s | 7.0 s |
+| Lua `.text` | 498,757 B | 505,100 B | 527,474 B | 549,526 B |
+| Lua `table.sort` | 2,250 ms | 2,632 ms | 2,196 ms | 2,143 ms |
+| Lua `fib(34)` | 2,045 ms | 2,090 ms | 2,185 ms | 2,110 ms |
+| Lua hash table | 1,578 ms | 1,632 ms | 1,715 ms | 1,630 ms |
+| Lua `string.format`, `gmatch`, `gsub` | 613 ms | 615 ms | 628 ms | 565 ms |
+| Lua Mandelbrot in floats | 5,436 ms | 5,578 ms | 5,771 ms | 5,478 ms |
+
+The sort's loss is gone, for 4% more code than with one budget; the other rows are 2 to 5% slower than with one budget, which
+is about what the runs vary by here. SQLite: 2,340,659 B against 2,325,931 B, the workload the same.
+
+An inline function of a header is in several units, and the merge keeps one copy. It counts as each of those units' own: the
+file has `0,2<tab>NAME` for it, a call of it is a call inside the unit in all of them, and its size is a part of each one's. At
+first it went to the first unit that had it, so in every other unit the calls of small header functions came last, after the
+budget was used. That was why tinyxml2 ran slower with `-flto` than without. Instructions executed (callgrind, a smaller input
+of the benchmark under "C++ programs"; the times on this machine vary by more than the difference):
+
+| | instructions | `.text` |
+| --- | ---: | ---: |
+| plain | 305.9 M | 86,621 B |
+| `-flto`, each header function in one unit | 316.1 M | 66,400 B |
+| `-flto`, header functions in every unit that has them | 294.8 M | 64,892 B |
+| `-flto=thin` | 296.6 M | |
+
+## Constant parameters
+
+`scripts/pathb-lto-constparam.rb`, at the end of the merge and of thin's import step: an internal function whose name stands
+nowhere but in direct calls is called from nowhere else. Where all of them pass the same constant for a parameter, the store of
+the parameter into its slot at the entry stores the constant, and the back end folds the rest. The signature and the calls
+stay. A function whose address is taken, that is `(used)`, variadic or in a module with an inline asm block is left alone.
+`NFCXX_LTO_CONST_PARAMS=0` turns it off.
+
+Lua has 25 such parameters and SQLite 32. The code is hardly smaller (984 B of Lua's, about 1,000 B of SQLite's), but Lua's
+`table.sort` runs 7% faster, in each of two sessions. The likely reason is `lua_geti`, which the sort calls for each element
+and to which every call in the program passes the stack index 1. `fib` and the SQLite workload do not change beyond the noise.
+
+## Virtual calls
+
+`scripts/pathb-lto-devirt.rb`, at the end of the merge, before the constant parameters (and in thin, below). The module's vtables say which function
+each class has in each slot and its typeinfos which class derives from which (with the offsets, so multiple and virtual
+bases and their thunks are followed too). Where every class of the module that the object of a call can be has the same
+function in the slot, the call becomes
+
+    if (the function loaded from the vtable == that function) call it directly; else call what was loaded
+
+and the inliner takes the direct call. The test is what makes this sound: a class the link does not see (a plugin that
+`dlopen` loads, a library, a unit left out of the merge) takes the other arm. Without the test the program would have to be
+closed, which a link cannot know; clang asks the user for it (`-fwhole-program-vtables`). Only targets of up to 1,500 bytes of
+IR text are taken, about what the inliner inlines: a test before a call that stays a call gains nothing (with 4,000 bytes
+tinyxml2 had 19 such calls, 2.3% more code and the same speed; now 5 calls and 0.5%). `NFCXX_LTO_DEVIRT=0` turns it off.
+
+| | without | with |
+| --- | ---: | ---: |
+| a loop of 400,000,000 virtual calls of a one-line function in another unit | 723 ms | 442 ms (-39%) |
+| tinyxml2: parse, visit and print a 60,000 element document, 12 times | 2,537 ms | 2,552 ms |
+
+Thin does the same with the classes of all units, before it chooses the imports, so that the target is imported like any small
+function that the unit calls. An inline target must be among the imports: in its own unit it may go with the vtable that names
+it. Where the import does not fit, the call stays as it was. The loop's code is the same as with `-flto`.
+
+So it pays where a small virtual function is called in a hot loop, and tinyxml2 is not such a program.
+
+## C++ programs
+
+`tests/realworld` builds tinyxml2 (2 units), {fmt} (the program and the two library sources), nlohmann/json (2 units) and
+doctest (2 units) with `-flto` and `-flto=thin`. They showed that no unit that includes `<iostream>` had ever been merged:
+libstdc++ has a file-scope `asm(".globl _ZSt21ios_base_library_initv")` there, a form the merge did not know. It is taken now
+when it has nothing but such lines, and its names stay external; any other file-scope asm still leaves the unit out. The
+splitter reads units the same way, so the code of a large unit with `<iostream>` is now generated in parts in a plain compile too.
+
+| `.text` | plain | `-flto` | `-flto=thin` |
+| --- | ---: | ---: | ---: |
+| nlohmann/json, 2 units | 1,218,936 B | 811,907 B (-33%) | 1,221,312 B |
+| tinyxml2 and a benchmark | 95,328 B | 73,428 B (-23%) | 78,094 B (-18%) |
+
+The tinyxml2 benchmark was 4 to 5% slower with `-flto` than the plain build; "A budget for each unit in the merged module" above
+has the reason and the fix.
+
+## Debug lines of inlined code
+
+With `-g` the IR carries `(loc "FILE" LINE)` statements, and they survive the inliner. QBE's `dbgfile` is a directive
+between functions and its `dbgloc` has a line and a column, so a function had one file and the emitter dropped the
+locations of any other: code inlined from a header, or from another unit of a link-time module, had no line.
+
+Now such a location is written `dbgloc LINE, COLUMN` with the file in the column (`DBG_FILE_BASE` plus the file's number
+in `Qbe.dbg_files`, `Fn#asan_dbgloc` of `scripts/pathb-ssa-qbe.rb`). QBE carries the column to the assembly untouched, and
+the build's pass over that assembly (`dbg_file_locs` of `scripts/pathb-ssa-build`) turns `.loc OWN LINE COLUMN` into
+`.loc FILE LINE`, numbers the files QBE did not (it numbers those that are some function's own) and moves every `.file`
+to the top, since a copy of a file's code may come before the first function of that file. The fork of QBE is unchanged.
+
+`twice()` of `tests/lto/src/c2.c`, inlined into `main` of `c1.c` and gone as a function, has its lines in the program's
+table, and `break c2.c:10` in gdb stops in `main`. Not with `--asan`, whose report reads the function's own file. The code
+is the same with and without `-g` (`tests/pathb-debug/run.sh`), and `tests/profile-ir` and `tests/nfcgrind` pass.
+
+## Windows x64
+
+`pathb-cc.rb --target=mingw64 --lto` (or `NFCXX_LTO=1`) stores the IR in a COFF object, in the same section with the same
+bytes, and `scripts/pathb-lto.rb` takes a link by MinGW-w64's `x86_64-w64-mingw32-g++`, `-gcc` or `-ld`. There is no nfcxx
+driver for this target, so the script runs the link itself with `--run`:
+
+```sh
+scripts/pathb-cc.rb --target=mingw64 --lto -c a.cpp -o a.o     # and b.cpp
+scripts/pathb-lto.rb --run -- x86_64-w64-mingw32-g++ a.o b.o -static -o prog.exe
+```
+
+`NFCXX_LTO_MODE=thin` is thin there. The merge, the passes and the exception to a link that fails are the same as on Linux.
+What differs:
+
+- **The section** is padded with zero bytes to a multiple of 4, which the reader skips between two units.
+- **The parts are not joined by `ld -r`.** MinGW's sorts `.pdata`, the unwinder's table of functions, by addresses that are
+  still relative to each part, so the entries of two parts mix and no longer match their relocations: the first exception ends
+  the program. It also resolves weak externals between the parts wrongly. The parts go into an archive instead, which the link
+  takes with `--whole-archive`.
+- **Internal names that cross a cut** therefore stay global, and get a name of their own (`X.ltoN.p`). So do the cells that the
+  linker keeps one of by name, `.refptr.X` and `__emutls_v.X`: without that, another file's variable `X` could be read instead.
+- **A DLL** exports every global name unless told which, so its module is merged and compiled in one piece, in thin mode too.
+  Its export table is read from the trial link. With a `.def` file, whose export can have another name than the symbol,
+  nothing is made internal.
+- **Objects are always fat** (`-fno-fat-lto-objects` is not done).
+
+Lua (33 units, linked with `-static`) runs in all three modes. `tests/pathb-windows/run.sh --lto=full|parts|thin` runs the
+corpora, each program merged with one more unit, and `tests/pathb-windows/lto.sh` has DLLs, archives and names that clash.
+All of it ran under Wine, not on Windows.
+
 ## What is not done
 
 - **Other targets.** The IR travels in a section of an ELF object for x86-64 or for the 32-bit x86 target, and the link
   step runs where a driver links with `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. The 32-bit
   target has no driver link (its programs are free-standing, linked by `ld`), so there the step is run on the linker's
   own command, `scripts/pathb-lto.rb --dir=TMP -- ld -m elf_i386 -o prog rt.o a.o b.o`, which prints the command to run
-  (`tests/lto/run.sh`); its objects are always fat. Not done: MinGW (`--target=mingw64`: COFF objects, no driver link
-  either, and the harness has to be set up with MinGW installed), C-SKY (`scripts/nfcxx-csky.rb`, its own link, no
+  (`tests/lto/run.sh`); its objects are always fat. Windows x64 has a section above. Not done: C-SKY (`scripts/nfcxx-csky.rb`, its own link, no
   toolchain at hand) and Mach-O (no macOS host at hand). A compile for those stores no IR and says so only with
   `NFCXX_LTO_VERBOSE=1`.
 - **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
-- **Line numbers of inlined code.** With `-g`, the statements of a function inlined from another file carry no line of
-  their own. The IR has them (`(loc "FILE" LINE)`); the QBE fork's `dbgfile` is a directive between functions, so a
-  function has one file and the emitter drops the locations of any other (`asan_dbgloc` in `scripts/pathb-ssa-qbe.rb`).
-  The same holds inside one unit for code inlined from a header. It needs a `dbgloc` with a file in the fork (`3rd/qbe`).
-- **Partitions.** The merged module is one `pathb-cc.rb` run: its IR passes are serial, and only the e-graph pass of its SSA
-  stage runs on several cores.
 - **Partitions of the IR passes.** The inliner and the other passes run on the whole module in one process; only the code
   generation after them is cut into parts ("Partitions" above). What that could give was measured, not built: see "The
   inliner: partitions, and what was done instead" below.
 - **`-shared`.** A Path B link of a shared object merges its objects like a program's. A call of an exported function from
   another unit of the library may then be inlined, so a definition that interposes it at load time does not reach that
   call: what the inliner already does inside one unit.
-- The inliner's caps (`--max-growth`, `docs/notes/pathb-ir-passes.md`) are per module, so a merged module shares one budget.
+- **Whole-program passes.** Nothing removes a result no caller reads, or an object that is only written. Of the internal
+  objects left after the passes none is only written in Lua (of 53), and two are in SQLite's module (of 361, 6 stores), so
+  that pass would do nothing there. The result of 4 of Lua's 389 internal functions with one is read by no call (19 calls),
+  and of about 35 of SQLite's 1,027.
+- **Thin on other back ends and shared objects.** Thin runs where the merge runs. With a linker option it does not
+  know, nothing is made internal, as for the merge.
 
 ## Slim objects (`-fno-fat-lto-objects`)
 
@@ -285,6 +528,10 @@ forms for the longest). Making only the 35 strong definitions internal was worse
 The step is on by default for the size, and `NFCXX_LTO_INTERNALIZE=0` is the faster link.
 
 ### Lua and SQLite (2026-12-23)
+
+(Measured before the rule of "Large callers" above. Its table has the same programs with the rule, where most of the
+difference between the plain build and `-flto` on Lua is gone: read the gains below as that of fewer bodies inlined into
+`luaV_execute`, not as the link's.)
 
 Two C programs built by `nfcc -O2` on Path B, same machine as above (4 processors, Ruby 3.3 without YJIT, the native
 helper for the IR passes). Times are the best of five runs; every binary of a program prints the same output.
@@ -352,8 +599,23 @@ Measured on SQLite, where a unit is large:
   module without one skips the pass. `--hoist-pure` leaves a function that calls no pure function as it is, without its
   state and its rewrite. 42.6 s to 38.2 s of CPU on `sqlite3.c`, the same IR and report.
 
-What is left of a compile of `sqlite3.c` (about 70 s): the IR passes, 40 s on one processor, of which the inliner is 15 s,
-the three prunes 5 s and reading the 20 MB of IR 3 s.
+A second round, on which runner does the work (`ir_opt_cmd` and `ssa_build_status` in `scripts/pathb-cc.rb`), with no
+change to what is written: the object of `sqlite3.c` is the same from each.
+
+- **The IR passes of a large unit.** The native helper (the mrbbc build of `pathb-ir-opt.rb`) was used up to 2.5 MiB of
+  IR, from a measurement that had it slower than CRuby past that. It now takes about half CRuby's time on a large unit
+  (20 MB of IR: 21 s against 41 to 44 s), for three to four times the memory, so without YJIT a unit goes to it while
+  120 bytes for a byte of its IR is within a sixth of `MemAvailable` (`NFCXX_IR_OPT_MRBBC_MAX` sets the size instead).
+  Past that, from 4 MiB, the passes run under `scripts/pathb-ir-opt-par.rb`, whose forked workers do the walks of the
+  pruning and of the inliner's facts (32 to 36 s on the same unit; `NFCXX_IR_OPT_JOBS=1` for one process). A whole
+  compile of `sqlite3.c`: 74 s with CRuby's passes, 68 s with the forked runner, 57 to 61 s with the helper.
+- **The parts' SSA stage.** A part is a few MB of IR, above the 1 MiB up to which `pathb-ssa-build` ran as its native
+  helper. The helper takes a third less time there without YJIT (a 3.7 MB part: 6.4 s against 9.8 s, 290 MB), so a part
+  goes to it while its memory is within a sixteenth of what is free (up to 16 parts run at once).
+
+With both, on the same machine: `sqlite3.c` compiles in 51 to 56 s and `shell.c` in 19.5 s (72 s and 26 s before this
+round, 175 s for the two at the start), and the `-flto` link takes 62 s. What bounds the parts is their total work on 4
+processors (about 100 s of CPU in CRuby for `sqlite3.c`, the e-graph pass more than half of it), not one function.
 
 ### Where the link's time went
 

@@ -159,7 +159,7 @@ module MrbcRb
 
   # Like compile, returning a Result.
   def self.compile_result(source, filename)
-    source = keyword_overflow(fork_source(source))
+    source = eval_locals(keyword_overflow(fork_source(source)))
     result = Prism.parse(source, filepath: filename)
     raise Error, "parse error: #{result.errors.map(&:message).join('; ')}" unless result.errors.empty?
 
@@ -172,6 +172,48 @@ module MrbcRb
       compiler.compile(language_additions(result.value, source))
     end
     compiler.result
+  end
+
+  # Opt in, with_options(eval_locals: true) (`mrbc_rb --eval-locals`): a compiled program has no binding, so the source an
+  # `eval(string)` runs cannot see the caller's local variables, which old scripts rely on (`eval("actor.armor#{i}_id")`).
+  # Each call of eval without a receiver and with one argument gets a second one, a Hash of the local variables assigned
+  # before it in its scope (`eval(string, {actor: actor, i: i})`), for a host's Kernel#eval that defines them ahead of the
+  # source it runs. Reads only: an assignment in the evaluated source does not reach the caller. The text is added on
+  # the call's own line, so line numbers stay.
+  LOCAL_BINDERS = [Prism::LocalVariableWriteNode, Prism::LocalVariableOperatorWriteNode, Prism::LocalVariableOrWriteNode,
+                   Prism::LocalVariableAndWriteNode, Prism::LocalVariableTargetNode, Prism::RequiredParameterNode,
+                   Prism::OptionalParameterNode, Prism::RestParameterNode, Prism::RequiredKeywordParameterNode,
+                   Prism::OptionalKeywordParameterNode, Prism::KeywordRestParameterNode, Prism::BlockParameterNode,
+                   Prism::BlockLocalVariableNode].freeze
+  LOCAL_SCOPES = [Prism::ProgramNode, Prism::DefNode, Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode].freeze
+
+  def self.eval_locals(source)
+    return source unless options[:eval_locals] && source.b.include?('eval')
+
+    result = Prism.parse(source)
+    return source unless result.errors.empty? # the compile reports them
+
+    inserts = []
+    # seen: the names bound so far in each scope from the method (or class body, or program) in to this block
+    walk = lambda do |node, seen|
+      seen = [[]] if LOCAL_SCOPES.any? { |k| node.is_a?(k) }
+      seen += [[]] if node.is_a?(Prism::BlockNode) || node.is_a?(Prism::LambdaNode)
+      seen.last << node.name if LOCAL_BINDERS.any? { |k| node.is_a?(k) } && node.name
+      if node.is_a?(Prism::CallNode) && node.name == :eval && node.receiver.nil? && node.block.nil? &&
+         node.arguments&.arguments&.size == 1 && !node.arguments.arguments[0].is_a?(Prism::SplatNode) &&
+         !node.arguments.arguments[0].is_a?(Prism::KeywordHashNode)
+        names = seen.flatten.uniq.select { |n| n.to_s.match?(/\A[a-z_][A-Za-z0-9_]*\z/) && !n.to_s.match?(/\A_\d?\z/) }
+        pairs = names.map { |n| "#{n}: #{n}" }.join(', ')
+        inserts << [node.arguments.location.end_offset, ", {#{pairs}}"] unless names.empty?
+      end
+      node.compact_child_nodes.each { |child| walk.call(child, seen) }
+    end
+    walk.call(result.value, [[]])
+    return source if inserts.empty?
+
+    out = source.b
+    inserts.sort_by(&:first).reverse_each { |at, text| out.insert(at, text.b) }
+    out.force_encoding(source.encoding)
   end
 
   # The opt-in language additions the fork's parser lacks, applied to the Prism tree before it is compiled: it_param and
@@ -441,7 +483,7 @@ module MrbcRb
       raise Unsupported, 'a pair without a value at the end of a file' if i < files.size - 1 && tail.match?(/\w:(?!:)[ \t]*(#[^\n]*)?\z/)
       raise Unsupported, 'endless range at the end of a file' if i < files.size - 1 && source.match?(/\.\.\.?(?:[ \t\r\n]|#[^\n]*)*\z/)
 
-      source = keyword_overflow(fork_source(source))
+      source = eval_locals(keyword_overflow(fork_source(source)))
       result = Prism.parse(source, filepath: filename, scopes: [locals.dup], line: 1 + offset)
       unless result.errors.empty?
         raise Unsupported, 'a leading dot joined to the last line of the previous file does not parse' if joined.include?(i)

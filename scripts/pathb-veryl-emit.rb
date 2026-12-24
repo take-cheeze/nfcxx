@@ -355,8 +355,10 @@ if unroll > 0
 end
 
 # Flattening. The loop at `head` is all that the loop at `outer` does, between parts that only compute (and store, after
-# it), and runs at least once each time. Then `outer` becomes the one loop: an iteration is an inner one, and when that was
-# the inner loop's last it also does what followed it, steps the outer values and starts the inner ones again.
+# it). Then `outer` becomes the one loop: an iteration is an inner one, and when that was the inner loop's last it also
+# does what followed it, steps the outer values and starts the inner ones again. If the inner loop may run no times, or
+# fewer than what follows it needs, the loop has idle iterations: the inner condition guards what an iteration loads,
+# stores and changes.
 flattened = []
 guard_of = {} # load => the value that says whether its iteration does it
 period = {}   # such a value => it holds in one iteration of this many, if that is known
@@ -424,7 +426,7 @@ unless opts["no-pipeline"] || opts["no-flatten"]
         env[i[1]] = known if known
       end
       first = substitute.call(blocks[head].last[1], env)
-      next false unless constant.call(first) && (number_of.call(first) == 1) != negate
+      runs = constant.call(first) && (number_of.call(first) == 1) != negate # at least once each time
       touched = ->(instrs) { instrs.filter_map { |i| i[0] == "store" ? based[i[2]] || :other : (based[i[3][2]] || :other if i[0] == "let" && i[3][0] == "load") } }
       next false unless (touched.call(post) & [*touched.call(body), :other]).empty?
       # How often the inner loop runs, if that is the same each time.
@@ -442,7 +444,9 @@ unless opts["no-pipeline"] || opts["no-flatten"]
       end
       trips = nil unless trips.is_a?(Integer)
       serial = post.any? { |i| i[0] == "let" && i[3][0] == "load" } || touched.call(post).uniq.size != touched.call(post).size
-      next false if serial && (trips.nil? || touched.call(post).tally.values.max > trips)
+      next false if serial && trips.nil?
+      need = serial ? touched.call(post).tally.values.max : 1 # iterations before what follows the loop
+      idle = !runs || (serial && trips < need)
 
       fresh = ->() { "%f#{copies += 1}" }
       # If the inner loop is a flattened one whose condition reads only values that change when `rarely` holds (in the
@@ -456,8 +460,31 @@ unless opts["no-pipeline"] || opts["no-flatten"]
       counters = read.call(blocks[head].last[1])
       made = body.select { |i| i[0] == "let" }.to_h { |i| [i[1], i[3]] }
       changes = counters.map { |o| (rv = made[nexts[o]]).is_a?(Array) && rv[0] == "select" && rv[3] == o ? rv : nil }
-      rarely = changes.all? && changes.map { |rv| rv[1] }.uniq.size == 1 ? changes[0][1] : nil
-      env = nexts.dup
+      rarely = !idle && changes.all? && changes.map { |rv| rv[1] }.uniq.size == 1 ? changes[0][1] : nil
+      # An idle iteration: `live` says whether it is one of the inner loop's.
+      live_lets = []
+      # After an idle iteration the inner condition still fails, so it only needs testing after one of the loop's, on what
+      # that changes the values to. `after_live` are those, unless something else reads the inner header's values.
+      after_live = nexts if idle && ((post + ophis).flatten & header.keys).empty?
+      if idle
+        cond = blocks[head].last[1]
+        live = negate ? fresh.call : cond
+        live_lets << ["let", live, "bool", ["not", "bool", cond]] if negate
+        both = lambda do |guard|
+          next live unless guard
+          body_lets = ["let", fresh.call, "bool", ["and", "bool", guard, live]]
+          live_lets << body_lets
+          body_lets[1]
+        end
+        body = body.map do |i|
+          next [*i.take(4), both.call(i[4])] if i[0] == "store"
+          guard_of[i[1]] = both.call(guard_of[i[1]]) if i[0] == "let" && i[3].is_a?(Array) && i[3][0] == "load"
+          i
+        end
+        kept_values = iphis.map { |i| ["let", fresh.call, i[2], ["select", live, nexts[i[1]], i[1]]] }
+        nexts = iphis.zip(kept_values).to_h { |i, k| [i[1], k[1]] }
+      end
+      env = (after_live || nexts).dup
       counters.zip(changes) { |o, rv| env[o] = rv[2] } if rarely
       # The inner condition holds in an iteration that runs, and so does each `p < K` that it is the "and" of. Then p + c
       # does not wrap around, and a comparison of it is one of p, which does not wait for the addition.
@@ -471,7 +498,7 @@ unless opts["no-pipeline"] || opts["no-flatten"]
         else []
         end
       end
-      below = negate ? {} : holds.call(blocks[head].last[1]).to_h
+      below = negate || (idle && !after_live) ? {} : holds.call(blocks[head].last[1]).to_h
       everywhere = blocks.values.flatten(1).select { |i| i[0] == "let" }.to_h { |i| [i[1], i[3]] }
       sooner = lambda do |rv|
         next rv unless %w[lt.s le.s].include?(rv[0]) && rv[2].is_a?(String)
@@ -490,13 +517,32 @@ unless opts["no-pipeline"] || opts["no-flatten"]
       end
       going = substitute.call(blocks[head].last[1], env)
       last = fresh.call
+      if after_live
+        again << ["let", (goes_on = fresh.call), "bool", going]
+        again << ["let", (goes_on = fresh.call), "bool", ["not", "bool", goes_on]] if negate
+        again << ["let", (more = fresh.call), "bool", ["and", "bool", live, goes_on]]
+        going = negate ? ["not", "bool", more] : more
+        env = nexts.dup
+      end
       stops = negate ? going : ["not", "bool", going]
       if rarely
         again << ["let", (stops_now = fresh.call), "bool", stops]
         stops = ["and", "bool", rarely, stops_now]
       end
+      counter = nil
+      if idle && need > 1 # the iterations so far, so that the last is not before the need-th
+        counter = [fresh.call, fresh.call] # in this iteration, in the next
+        again << ["let", (early = fresh.call), "bool", ["lt.s", "int", counter[0], ["const", "int", (need - 1).to_s]]]
+        again << ["let", (late = fresh.call), "bool", ["not", "bool", early]]
+        again << ["let", (stops_now = fresh.call), "bool", stops]
+        again << ["let", (both_done = fresh.call), "bool", ["and", "bool", stops_now, late]]
+        stops = both_done
+        again << ["let", (up = fresh.call), "int", ["wadd", "int", counter[0], ["const", "int", "1"]]]
+        again << ["let", counter[1], "int", ["select", last, ["const", "int", "0"], up]]
+      end
       again << ["let", last, "bool", stops]
-      period[last] = trips
+      again.push(again.delete(again.find { |i| i[1] == counter[1] })) if counter
+      period[last] = idle && trips ? [trips, need].max : trips
       # Before the loops were one, what followed the inner loop read its values from registers. Loads there that wait for
       # each other make a long path, so they get such a register again.
       if serial
@@ -526,7 +572,11 @@ unless opts["no-pipeline"] || opts["no-flatten"]
         *olets, ["condbr", oterm[1], *oterm.drop(2).map { |to| to == (before.first || head) ? label : to }]
       ]
       [*before, head, *chain, *after].each { |l| blocks.delete(l) }
-      blocks[label] = [*pre, *ilets, *body, *again, *post, *stepped, *restarted, ["br", outer]]
+      if counter
+        from = (preds[outer] - [latch]).map { |p| [p, ["const", "int", "0"]] }
+        blocks[outer].unshift(["phi", counter[0], "int", *from, [label, counter[1]]])
+      end
+      blocks[label] = [*pre, *ilets, *live_lets, *body, *kept_values.to_a, *again, *post, *stepped, *restarted, ["br", outer]]
       flattened << outer
       true
     end
@@ -610,6 +660,50 @@ end
 BINARY = { "wadd" => "+", "wsub" => "-", "wmul" => "*", "and" => "&", "or" => "|", "xor" => "^",
            "eq" => "==", "ne" => "!=", "lt.s" => "<:", "lt.u" => "<:", "le.s" => "<=", "le.u" => "<=" }.freeze
 
+# A product with a constant, such as a row's address, as at most three shifted copies added or subtracted. As a product Yosys
+# gives it a DSP block, whose delay nextpnr 0.11.1 leaves out, on the way to a block RAM's address in the same cycle.
+# shifts_of: the constant modulo 2**w as [shift, negative] terms (no two digits next to each other), nil if it takes more.
+shifts_of = lambda do |v, w|
+  v &= (1 << w) - 1
+  terms = []
+  (0...w).each do |k|
+    next if v[0] == 0 ? (v >>= 1; true) : false
+    negative = v & 3 == 3
+    terms << [k, negative]
+    v = (negative ? v + 1 : v - 1) >> 1
+  end
+  terms if terms.size.between?(1, 3)
+end
+by_constant = lambda do |text, v, w|
+  first, *rest = shifts_of.call(v, w).sort_by { |k, negative| [negative ? 1 : 0, -k] }
+  term = ->(k) { k == 0 ? text : "(#{text} << #{k})" }
+  "#{"#{literal.call(w, 0)} - " if first[1]}#{term.call(first[0])}#{rest.map { |k, negative| " #{negative ? '-' : '+'} #{term.call(k)}" }.join}"
+end
+
+# The bits of a value that may be 1. An addition whose operands have none in common is an "or": the steps of a binary search,
+# u + 64 with u 0 or 128, take no adder then, and an index made of them needs no hardware for its range check.
+may_be = {}
+bits_of = lambda do |o|
+  w = width_of.call(o)
+  all = (1 << w) - 1
+  next number_of.call(o) & all if constant.call(o)
+  next may_be[o] if may_be.key?(o)
+  may_be[o] = all # until it is known
+  rv = lets[o]
+  may_be[o] = if rv.is_a?(String) then width_of.call(rv) == w ? bits_of.call(rv) : all
+              elsif rv.nil? || loads.key?(o) then all
+              else
+                op, _, a, b = rv
+                case op
+                when "const" then number_of.call(rv) & all
+                when "select" then width_of.call(rv[2]) == w && width_of.call(rv[3]) == w ? bits_of.call(rv[2]) | bits_of.call(rv[3]) : all
+                when "wadd" then x, y = bits_of.call(a), bits_of.call(b); x & y == 0 ? (x | y) & all : all
+                when "and" then bits_of.call(a) & bits_of.call(b) & all
+                when "or", "xor" then (bits_of.call(a) | bits_of.call(b)) & all
+                else all
+                end
+              end
+end
 # The wires: one assign for each operation.
 assigns = []
 blocks.each_value do |instrs|
@@ -806,7 +900,12 @@ blocks.each_value do |instrs|
       w = width_of.call(a)
       a_text, b_text = resize.call(a, w), resize.call(b, w)
       a_text, b_text = "$signed(#{a_text})", "$signed(#{b_text})" if op.end_with?(".s")
-      expr = "#{a_text} #{BINARY[op]} #{b_text}"
+      expr = if op == "wmul" && constant.call(b) && shifts_of.call(number_of.call(b), w) then by_constant.call(a_text, number_of.call(b), w)
+             elsif op == "wmul" && constant.call(a) && shifts_of.call(number_of.call(a), w) then by_constant.call(b_text, number_of.call(a), w)
+             elsif op.start_with?("le.") then "!(#{b_text} <: #{a_text})" # one carry chain; Yosys makes `<=` of "less" and "equal"
+             elsif op == "wadd" && bits_of.call(a) & bits_of.call(b) == 0 then "#{a_text} | #{b_text}"
+             else "#{a_text} #{BINARY[op]} #{b_text}"
+             end
     elsif op == "cshl" || op == "cshr" # only by a constant in range, where the C check cannot fail
       by = rv[3]
       w = values[reg][1]
@@ -1065,7 +1164,8 @@ end
 bound = if floor.nil? then "no floor for its cycles, a branch depends on data"
         else "at least #{floor[2]} cycles#{", #{floor[1]} accesses to #{floor[0]}" if floor[1] > 0}"
         end
-out = +"// Generated by scripts/pathb-veryl-emit.rb from #{opts['top']}: #{states.size} states, #{bound}.\nmodule #{name} (\n"
+out = +"// Generated by scripts/pathb-veryl-emit.rb from #{opts['top']}: #{states.size} states, #{bound}.\n" \
+      "// Elements: #{depths.map { |port, n| "#{port} #{n}" }.join(', ')}.\nmodule #{name} (\n"
 ports.each { |p| out << "    #{p},\n" }
 out << ") {\n    var st: logic<#{sbits}>;\n"
 (registers + wires).each { |n, w| out << "    var #{n}: logic<#{w}>;\n" }

@@ -3,6 +3,7 @@
 # stamp (scripts/nfcxx-mrbbc.rb: the build's inputs and their digest). Shared by scripts/setup-mrbbc-scripts.rb (the driver's
 # helpers) and scripts/mrbbc-run.rb (any script, cached). Needs bc2cpp's gems (the Gemfile's prism): run under bundle exec.
 require 'open3'
+require 'rbconfig'
 require_relative '../bc2cpp/tools/script_world/mrbbc_build'
 require_relative 'nfcxx-mrbbc'
 
@@ -19,10 +20,26 @@ module NfcxxMrbbcBuild
     @cc_version = ''
   end
 
-  # what a build depends on besides its input files: WHAT (lines naming the program) and the toolchain's settings
-  def settings(what)
-    [*what, "value #{ENV.fetch('MRBBC_VALUE', '8')}", "cc #{cc}", "cc-version #{cc_version}",
-     "rt-cflags #{ENV.fetch('RT_CFLAGS', '')}", "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
+  # The settings of HELPER, [MRBBC_VALUE, RT_CFLAGS]: its gc_growth and small_values. Only x86-64 Linux has 4-byte values among the
+  # 64-bit hosts. MRBBC_VALUE and RT_CFLAGS win.
+  def runtime(helper)
+    host = RbConfig::CONFIG.values_at('host_os', 'host_cpu')
+    small = helper.small_values && host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
+    growth = helper.gc_growth ? "-DMRBBC_GC_GROWTH_PERCENT=#{helper.gc_growth} " : ''
+    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "#{growth}#{ENV.fetch('RT_CFLAGS', '')}".strip]
+  end
+
+  # The core constants a helper reads once at its start (`x.is_a?(Array)`, `when String`), not at each use. No helper assigns one.
+  CORE_CONSTS = File.join(ROOT, 'scripts/nfcxx-mrbbc-core-consts.txt')
+
+  # [MRBBC_VALUE, RT_CFLAGS] of a build that is no helper's
+  def defaults = [ENV.fetch('MRBBC_VALUE', '8'), ENV.fetch('RT_CFLAGS', '')]
+
+  # what a build depends on besides its input files: WHAT (lines naming the program) and the toolchain's settings (RUNTIME:
+  # runtime's or defaults')
+  def settings(what, runtime: defaults)
+    [*what, "value #{runtime[0]}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{runtime[1]}",
+     "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
      "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}"]
   end
 
@@ -39,11 +56,14 @@ module NfcxxMrbbcBuild
 
   # build SOURCES (in load order) into EXE and write its stamp from SETTINGS; INPUTS are further files EXE goes stale against
   # (KEEP: those to list even outside the repository). IR_OUTPUT: where to keep the program's Path B IR, or nil. Returns EXE.
-  # Aborts (SystemExit) when the build fails.
-  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil)
+  # RUNTIME: as settings has it. CORE_CONSTS: the constants' file (CORE_CONSTS for a helper), or nil. Aborts (SystemExit) when the build fails.
+  def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil, runtime: defaults,
+            core_consts: nil)
     inputs = inputs.dup
+    inputs << core_consts if core_consts
     built = ScriptWorldMrbbcBuild.build(sources: sources, output: exe, return_status: return_status, inputs: inputs,
-                                        ir_output: ir_output)
+                                        ir_output: ir_output, value: runtime[0], rt_cflags: runtime[1],
+                                        closed_native: core_consts)
     inputs += $LOADED_FEATURES + NfcxxMrbbc::TOOLCHAIN_EXTRA.flat_map { |pattern| Dir.glob(pattern, base: ROOT) }
     NfcxxMrbbc.write_stamp(built, settings, stamp_inputs(inputs, keep: keep))
     built

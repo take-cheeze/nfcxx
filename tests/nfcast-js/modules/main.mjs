@@ -12,3 +12,7 @@ try { ns.x = 1; } catch (e) { console.log(e.name); }
 const m = await import('./c.mjs');
 console.log(m.c, m.default, Object.keys(m).join());
 import('./tdz.mjs').catch(e => console.log('rejected', e.name)).then(() => import('./c.mjs')).then(again => console.log(again === m, Object.isFrozen(again), Reflect.ownKeys(again).length));
+import defer * as lazy from './lazy.mjs';
+import './await_using.mjs';
+console.log('lazy', globalThis.lazyRan, Object.prototype.toString.call(lazy)); console.log(lazy.value, globalThis.lazyRan, lazy.then);
+import.defer('./lazy.mjs').then(ns => console.log(ns === lazy, ns.value));

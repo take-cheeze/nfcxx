@@ -102,7 +102,11 @@ edit.call("preproc.c", [
    "          strncmp(start_of_curr_token, \"omp\", 3) == 0) {\n" \
    "        pkdp = pragma_description_for_pragma_kind[(int)pk_unrecognized];\n" \
    "        (void)nfcxx_omp_note(pos_curr_token.seq, pos_curr_token.column, start_of_curr_token);\n" \
-   "      }\n", 1]])
+   "      }\n", 1],
+  # the note has the text with its macros expanded, as the pragma does
+  [/(?<=pp_dir_string_buffer\);\n)(?=#if DEBUG\n      if \(db_flag_is_set\("pragma_string"\)\) \{\n        fprintf\(f_debug, "pp-token pragma string)/,
+   "      if (nfcxx_openmp_on() && pkdp->kind == (a_pragma_kind)pk_unrecognized)\n" \
+   "        nfcxx_omp_retext(id_pos->seq, id_pos->column, ppp->pragma_text);\n", 1]])
 edit.call("pragma.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_PRAGMAS 1\n#{inc}), 1],
   # `declare reduction` becomes functions, declared where it stands
@@ -113,6 +117,7 @@ edit.call("pragma.c", [
   [/(?<=\/\*expand_macros=\*\/)FALSE(?=,[^\n]*Do not change\. \*\/$)/, "TRUE", 1],
   ["    ppp->il_pragma_entry = pp;\n",
    "    ppp->il_pragma_entry = pp;\n" \
+   "    if (nfcxx_openmp_on() && entity_kind == iek_routine) nfcxx_omp_varies((void *)entity_ptr, ppp->id_position.seq, ppp->pragma_text);\n" \
    "    if (nfcxx_openmp_on() && ppp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized)\n" \
    "      nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->bound = 1;\n", 1],
   # reading past the line is no error yet: it may be a look-ahead
@@ -131,10 +136,10 @@ edit.call("statements.c", [
   [%(#include "func_def.h"\n), %(#include "func_def.h"\n#define NFCXX_OMP_STATEMENTS 1\n#{inc}), 1],
   ["cannot_bind_to_curr_construct();", "nfcxx_omp_bind_stand_alone(TRUE);", 6],
   [/^        \(void\)select_curr_construct_pragmas\(\/\*add_to_list=\*\/FALSE\);\n(?=        if \(struct_stmt_stack_top)/,
-   "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_skip_reduction();\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
+   "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
   # the expressions of a statement's directives are scanned before it
   ["  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n",
-   "  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
+   "  nfcxx_omp_guard nfcxx_omp_around;\n  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
 # the templates that make, copy and destroy objects of a class
 edit.call("decls.c", [
   [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#{inc}), 1],
@@ -142,7 +147,27 @@ edit.call("decls.c", [
    "  } else {\n    if (nfcxx_openmp_on() && !C_mode())\n" \
    "      insert_string_into_token_stream(nfcxx_omp_prelude(cpp11_mode), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE,\n" \
    "                                      /*suspend_caching=*/TRUE, pos_curr_token);\n" \
-   "    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n", 1]])
+   "    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n", 1],
+  # a definition after `threadprivate` of its declaration has no `thread_local`
+  ["    if (variable_ptr->is_thread_local !=\n", "    if (!nfcxx_omp_thread_marked(variable_ptr, 0) && variable_ptr->is_thread_local !=\n", 1],
+  ["      if (var->is_thread_local !=\n", "      if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
+# whether objects of a class are copied by code (nfcxx_omp_class_marked)
+edit.call("class_decl.c", [
+  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#define NFCXX_OMP_CLASSES 1\n#{inc}), 1],
+  ["    wrapup_standard_layout_flag(class_type);\n",
+   "    wrapup_standard_layout_flag(class_type);\n" \
+   "    if (nfcxx_openmp_on() && !C_mode() && !is_template_dependent_type(class_type))\n" \
+   "      nfcxx_omp_mark_class(class_type);\n", 1]])
+edit.call("templates.c", [
+  [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
+  ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
+  ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
+# `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
+edit.call("lower_il.c", [
+  [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{inc}), 1],
+  ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
+   "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \
+   "               evaluates_to_variable(child->next, node_variable(child))) {\n", 1]])
 RB
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.

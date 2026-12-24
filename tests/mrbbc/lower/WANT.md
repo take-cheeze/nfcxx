@@ -50,6 +50,8 @@ define_method_super, define_method_block_param, define_method_yield, define_meth
 class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
 define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
 differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
+module_function_initialize and struct_new_named are CRuby's run: the pinned mruby has no Struct, and its
+`module_function` leaves a function named `initialize` private on the module.
 data_define, module_new_block and class_eval_block are CRuby's run: the pinned mruby has no Data, ignores a bare private or
 module_function in a block, and has no class_exec. instance_exec_block, to_enum_each, setconst_block and
 singleton_class_calls are CRuby's run too: the pinned mruby has no instance_exec, class_exec or singleton_class, and its
@@ -106,9 +108,19 @@ exception_nil_message_equal is CRuby's value (the pinned mruby's Exception has n
 hash_inspect_recursive is CRuby's value (Integer keys and no spaces, so the text does not depend on the Hash#inspect form).
 instance_methods_def_only is CRuby's value (the lists are sorted: CRuby's order is its method table's, not the definition order).
 method_name_at_runtime and respond_to_literal_names are CRuby's value (the pinned mruby counts a private method in `respond_to?` and has no `instance_method`).
-method_defined_visibility and meta_query are CRuby's value (the pinned mruby's `method_defined?` counts a private method).
+method_defined_visibility, kernel_method_visibility and meta_query are CRuby's value (the pinned mruby's `method_defined?` counts a private method).
 respond_to_alias_runtime_name (the pinned mruby counts a private method in `respond_to?`), respond_to_unbound_runtime_name (it has no `instance_method`) and respond_to_alias_method_runtime_name are CRuby's value.
 remove_method_runtime_name, undef_method_runtime_name, alias_method_runtime_name, visibility_runtime_name, module_function_runtime_name and define_method_runtime_name are CRuby's run.
+exception_class_exception_splat is CRuby's run.
+enum_kept_then_block is CRuby's run.
+send_remove_method_bound, send_alias_method_bound, send_visibility_bound and send_visibility_runtime_name are CRuby's run.
+send_undef_method_bound is CRuby's run.
+literal_run_method_names and undef_self_call are CRuby's run.
+send_decl_runtime_name and send_decl_binding are CRuby's run.
+alias_builtin_arity is CRuby's value (the pinned mruby's `respond_to?` counts a private method).
+attr_value is CRuby's value (the pinned mruby's attr_reader gives nil).
+inject_builtin_name is CRuby's run.
+method_defined_core is CRuby's value (the pinned mruby's `method_defined?` counts a private method).
 compact_sends is CRuby's run (the pinned mruby refuses a protected method with an explicit receiver). string_sub_hash,
 string_subclass_bang and data_instance_method are CRuby's run (a String subclass's own methods, a Hash's default proc in
 gsub, and Data are not in the pinned mruby).
@@ -116,3 +128,15 @@ singleton_methods is CRuby's run (the pinned mruby lists other names), with the 
 list of a core class's singleton methods. cvar_lexical_scope is CRuby's run (the pinned mruby looks a class variable up from self's class). blockless_filters is
 CRuby's run: the pinned mruby lacks the Enumerators of `filter_map`, `reject` and the others without a block.
 visibility_splat is CRuby's run (the pinned mruby has no private of a computed list and no module_function visibility).
+arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon); rterr/zsuper_kw_missing is the pinned mruby's error (CRuby raises none) in that wording.
+exception_object_message and rterr/exception_object_message are CRuby's run.
+arity_error_keywords and rterr/arity_required_keywords are CRuby's run (the pinned mruby's arity error names the required count only).
+missing_keywords and rterr/kw_missing_all are CRuby's run (the pinned mruby names the first missing keyword only, without the colon).
+alias_builtin_redefined is CRuby's run.
+attr_explicit_receiver is CRuby's run.
+metadef_receiver is CRuby's run.
+alias_builtin_zero and rterr/visibility_type, visibility_type_nil, visibility_type_module and visibility_type_true are CRuby's run (the pinned mruby's TypeError of a visibility name is `wrong argument type Integer (expected Symbol)`).
+kernel_lambda_strict is CRuby's run.
+enum_kept_collection is CRuby's run (the program defines StopIteration itself).
+core_method_lists is CRuby's run.
+sym_name_builtins is CRuby's run.

@@ -3608,12 +3608,18 @@ class LocalLifetime
   end
 
   def join_implies(old, edge, merged)
-    (old.keys | edge.keys).each do |k|
-      next unless k.start_with?('implies:') || k.start_with?('impliesz:')
+    old.each_key do |k|
+      next unless k.start_with?('implies:', 'impliesz:')
       a = old[k]
       b = edge[k]
       r = a == ['#false'] ? b : b == ['#false'] ? a : (a && b ? a & b : nil)
       r.nil? || r.empty? ? merged.delete(k) : merged[k] = r
+    end
+    edge.each_key do |k|
+      next if old.key?(k)
+      next unless k.start_with?('implies:', 'impliesz:')
+      b = edge[k]
+      b.nil? || b.empty? ? merged.delete(k) : merged[k] = b
     end
   end
 
@@ -6688,8 +6694,55 @@ class LocalLifetime
     @flow_orders = [post.reverse, bfs]
   end
 
-  def solve(expire = false)
+  # Compress straight-line CFG chains into basic blocks so `solve` only stores
+  # `incoming` states at block headers (entry, join points, exception handlers,
+  # loop heads, and targets of multi-exit/throwing nodes).
+  def basic_blocks
+    return @basic_blocks if @basic_blocks
     rpo, bfs = flow_orders
+    in_deg = Hash.new(0)
+    is_header = { @entry => true }
+    pos = {}
+    rpo.each_with_index { |id, i| pos[id] = i }
+    rpo.each do |id|
+      succs = @nodes[id][1]
+      excs = @exc[id]
+      has_exc = excs && !excs.empty?
+      multi_exit = succs.length != 1 || has_exc
+      succs.each do |succ|
+        in_deg[succ] += 1
+        is_header[succ] = true if multi_exit || in_deg[succ] >= 2 || (pos[succ] && pos[succ] <= pos[id])
+      end
+      if has_exc
+        excs.each do |h, _, _|
+          in_deg[h] += 1
+          is_header[h] = true
+        end
+      end
+    end
+    header_rpo = rpo.select { |id| is_header[id] }
+    blocks = {}
+    header_rpo.each do |h|
+      chain = [h]
+      cur = h
+      while true
+        excs = @exc[cur]
+        break if excs && !excs.empty?
+        succs = @nodes[cur][1]
+        break unless succs.length == 1
+        nxt = succs[0]
+        break if is_header[nxt]
+        chain << nxt
+        cur = nxt
+      end
+      blocks[h] = chain
+    end
+    @basic_blocks = [header_rpo, blocks, bfs]
+  end
+
+  def solve(expire = false)
+    header_rpo, blocks, bfs = basic_blocks
+    rpo, = flow_orders
     incoming = { @entry => initial_state }
     pending = { @entry => true }
     heads = {}
@@ -6709,29 +6762,44 @@ class LocalLifetime
         pending[succ] = true
       end
     end
+    has_guards = !@guard_flags.empty?
     until pending.empty?
-      rpo.each do |id|
-        next unless pending.delete(id)
-        @shadow_fresh = nil
-        out = transfer(@nodes[id][0], incoming[id].dup)
-        next if out.nil? # an arm no path reaches (assume-flag)
-        guard_shadow_keep(incoming[id], out) unless @guard_flags.empty?
-        succs = @nodes[id][1]
-        excs = @exc[id]
-        reuse_out = expire && succs.length == 1 && (excs.nil? || excs.empty?)
-        succs.each do |succ|
-          edge = if expire
-                   expire_dead_loans(reuse_out ? out : out.dup, @needed[succ])
-                 else
-                   out
-                 end
-          flow.call(succ, edge)
-        end
-        (@exc[id] || []).each do |handler, frame, slots|
-          joined = join_states(incoming[id], out)
-          edge = unwind_to(joined, frame, slots)
-          guard_shadow_keep(joined, edge) unless @guard_flags.empty?
-          flow.call(handler, expire ? expire_dead_loans(edge, @needed[handler]) : edge)
+      header_rpo.each do |h|
+        next unless pending.delete(h)
+        chain = blocks[h]
+        last_idx = chain.length - 1
+        cur = incoming[h].dup
+        chain.each_with_index do |nid, idx|
+          cur = expire_dead_loans(cur, @needed[nid]) if expire && idx > 0
+          excs = @exc[nid]
+          need_before = has_guards || (excs && !excs.empty?)
+          before = need_before ? cur.dup : nil
+          @shadow_fresh = nil
+          out = transfer(@nodes[nid][0], cur)
+          break if out.nil? # an arm no path reaches (assume-flag)
+          guard_shadow_keep(before, out) if has_guards
+          if idx == last_idx
+            succs = @nodes[nid][1]
+            reuse_out = expire && succs.length == 1 && (excs.nil? || excs.empty?)
+            succs.each do |succ|
+              edge = if expire
+                       expire_dead_loans(reuse_out ? out : out.dup, @needed[succ])
+                     else
+                       out
+                     end
+              flow.call(succ, edge)
+            end
+            if excs && !excs.empty?
+              excs.each do |handler, frame, slots|
+                joined = join_states(before, out)
+                edge = unwind_to(joined, frame, slots)
+                guard_shadow_keep(joined, edge) if has_guards
+                flow.call(handler, expire ? expire_dead_loans(edge, @needed[handler]) : edge)
+              end
+            end
+          else
+            cur = out
+          end
         end
       end
     end
@@ -6755,23 +6823,45 @@ class LocalLifetime
     end
   end
 
+  # Replay each basic block from its converged header state, yielding [nid, state]
+  # for every reachable statement in BFS-grouped block order.
+  def replay_blocks(incoming, expire = false)
+    _, blocks, _ = basic_blocks
+    has_guards = !@guard_flags.empty?
+    each_mutable_state(incoming) do |h, cur|
+      chain = blocks[h]
+      next unless chain
+      chain.each_with_index do |nid, idx|
+        cur = expire_dead_loans(cur, @needed[nid]) if expire && idx > 0
+        before = has_guards ? cur.dup : nil
+        @shadow_fresh = nil
+        out = yield nid, cur
+        break if out.nil?
+        guard_shadow_keep(before, out) if has_guards
+        cur = out
+      end
+    end
+  end
+
   # Recover uses from converged provenance first, without shrinking lifetimes.
   # This prevents tentative expiry from hiding a later use. Creation and
   # explicit end kill demands for the previous instance of a static loan ID.
   def infer_needed_loans(incoming)
+    _, _, bfs = basic_blocks
     uses = {}
     defs = {}
-    each_mutable_state(incoming) do |id, state|
+    replay_blocks(incoming, false) do |id, state|
       @record_uses = []
       @record_defs = []
-      transfer(@nodes[id][0], state)
+      out = transfer(@nodes[id][0], state)
       uses[id] = @record_uses
       defs[id] = @record_defs
+      out
     end
     @record_uses = nil
     @record_defs = nil
     @needed = Array.new(@nodes.length) { [] }
-    ids = incoming.keys
+    ids = bfs.select { |id| uses.key?(id) }
     changed = true
     while changed
       changed = false
@@ -6798,7 +6888,7 @@ class LocalLifetime
       incoming = solve(true)
     end
     @report = true
-    each_mutable_state(incoming) { |id, s| transfer(@nodes[id][0], s) }
+    replay_blocks(incoming, @infer_loan_ends) { |id, s| transfer(@nodes[id][0], s) }
     # A summary that says nothrow must not describe a body that calls a throwing callee.
     diagnostic('contract-may-throw', @name) if @summary && @throws && !@summary[:throws]
     # A result that is only ever external memory is not a pointer into any argument: its summary is (external), tried

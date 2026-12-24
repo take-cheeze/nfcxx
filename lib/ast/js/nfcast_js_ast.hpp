@@ -92,7 +92,9 @@ struct ModuleExport {
 struct Ast {
   std::vector<std::unique_ptr<Node>> nodes;
   bool is_module = false, has_tla = false;  // has_tla: the module's body awaits at its top level
+  bool has_tagged = false;
   std::vector<std::u16string> requests;
+  std::vector<bool> deferred;  // by request: `import defer` (the same module imported both ways is two requests)
   std::vector<ModuleImport> imports;
   std::vector<ModuleExport> exports;
   Node* root = nullptr;  // N_BLOCK
@@ -107,6 +109,7 @@ struct ParseContext {
   bool in_function = false; // new.target is allowed
   bool super_prop = false;  // super.x is allowed
   bool module = false;      // module code: strict, import and export declarations, await at the top level
+  std::size_t c_stack = 0;  // bytes of C stack the parser may recurse on (0: only the count of nested constructs limits it)
 };
 
 void parse_program(std::string_view src, Ast& ast, const ParseContext& where = ParseContext());

@@ -24,6 +24,7 @@ Anything not lowered prints an (unsupported KIND NAME) marker, counted by NFCXX_
 #include "const_ints.h"
 #include "float_pt.h"
 #include "il_to_str.h"
+#include "il_walk.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -163,27 +164,63 @@ static char *ir_fmt(const char *fmt, ...)
 /* ================================================================ type text */
 
 /* IR text of a value type: unqualified, with pointer and aggregate pointees printed as in stage 1. */
+/* The captures of a short text (a type, a constant): a unit has hundreds of thousands, and each new memory stream clears a buffer
+   of 8 KB. So the streams are kept open and written again from their start, one for each depth of captures within captures. */
+#define IR_CAPTURES 4
+static ir_buf ir_captures[IR_CAPTURES];
+static int ir_capture_depth;
+
+static ir_buf *ir_capture_begin(void)
+{
+  ir_buf *b;
+  if (ir_capture_depth < IR_CAPTURES) {
+    b = &ir_captures[ir_capture_depth];
+    if (b->f == NULL) ir_buf_open(b);
+    else if (fseek(b->f, 0, SEEK_SET) != 0) ir_write_failed();
+  } else {
+    b = (ir_buf *)malloc(sizeof *b);
+    if (b == NULL) abort();
+    ir_buf_open(b);
+  }
+  ir_capture_depth++;
+  ir_buf_begin(b);
+  return b;
+}
+
+/* The captured text, a new string. (The stream's own size may count what an earlier capture left after the position.) */
+static char *ir_capture_end(ir_buf *b)
+{
+  long n;
+  char *text;
+  ir_buf_end(b);
+  ir_capture_depth--;
+  n = ftell(b->f);
+  if (n < 0) ir_write_failed();
+  text = (char *)malloc((size_t)n + 1);
+  if (text == NULL) abort();
+  memcpy(text, b->data, (size_t)n);
+  text[n] = 0;
+  if (ir_capture_depth >= IR_CAPTURES) {
+    ir_buf_close(b);
+    free(b->data);
+    free(b);
+  }
+  return text;
+}
+
 static char *ir_capture_type(a_type_ptr t, int unqualified)
 {
-  ir_buf b;
-  ir_buf_open(&b);
-  ir_buf_begin(&b);
+  ir_buf *b = ir_capture_begin();
   if (unqualified) nf_put_unqualified_type(skip_typerefs(t));
   else nf_put_type(t);
-  ir_buf_end(&b);
-  ir_buf_close(&b);
-  return b.data;
+  return ir_capture_end(b);
 }
 
 static char *ir_capture_constant(a_constant_ptr c)
 {
-  ir_buf b;
-  ir_buf_open(&b);
-  ir_buf_begin(&b);
+  ir_buf *b = ir_capture_begin();
   nf_put_constant(c);
-  ir_buf_end(&b);
-  ir_buf_close(&b);
-  return b.data;
+  return ir_capture_end(b);
 }
 
 static int ir_is_aggregate(a_type_ptr t)
@@ -3033,6 +3070,14 @@ static const char *ir_string_data(a_constant_ptr c)
   return op;
 }
 
+/* The address of an object of static storage in the code of a function: its own, or where an OpenMP construct has a copy of it
+   (`&g[2]` is a constant of the front end's, which names the object). */
+static const char *ir_static_op(a_variable_ptr v)
+{
+  const char *op = ir_tab_find(&ir_slots, v);
+  return op != NULL ? op : ir_global_op(v);
+}
+
 /* An address constant of type t. */
 static ir_val ir_address_const(a_constant_ptr c, a_type_ptr t)
 {
@@ -3053,7 +3098,7 @@ static ir_val ir_address_const(a_constant_ptr c, a_type_ptr t)
       break;
     }
     case abk_variable:
-      base = ir_global_op(c->variant.address.variant.variable);
+      base = ir_static_op(c->variant.address.variant.variable);
       break;
     case abk_constant:
       if (c->variant.address.variant.constant->kind == ck_string) {
@@ -6228,7 +6273,26 @@ static int ir_f128_wrapped(const char *sym)
    emitter turns both into the C calling convention of the target (docs/notes/pathb-hosted.md, "Aggregates by value").
    A long double argument is a (byval (struct "__nfcxx_ld") ADDR) of 16 bytes in memory; a long double result is
    written through a trailing pointer (see the x87 thunks above). */
+static ir_val ir_call_to(an_expr_node_ptr e);
+static a_routine_ptr ir_omp_variant_of(a_routine_ptr r);
+/* A call. With OpenMP's `declare variant`, the function that is called can be another one here (ir_omp_variant_of). */
 static ir_val ir_call(an_expr_node_ptr e)
+{
+  an_expr_node_ptr f = ir_operand(e, 0);
+  if (f != NULL && f->kind == enk_routine) {
+    a_routine_ptr r = f->variant.routine.ptr, to = ir_omp_variant_of(r);
+    if (to != r) {
+      ir_val v;
+      f->variant.routine.ptr = to;
+      v = ir_call_to(e);
+      f->variant.routine.ptr = r;
+      return v;
+    }
+  }
+  return ir_call_to(e);
+}
+
+static ir_val ir_call_to(an_expr_node_ptr e)
 {
   an_expr_node_ptr f = ir_operand(e, 0);
   an_expr_node_ptr arg;
@@ -8127,11 +8191,13 @@ static void ir_cu_push(a_variable_ptr v)
 
 /* The calls of the cleanup functions of the variables above count `to`, most recent first (they stay on the stack: the code
    after a jump is still lowered). */
+static int ir_omp_allocd_free(a_variable_ptr v, int d);
 static void ir_cu_run(int to, int d)
 {
   int i;
   for (i = ir_cu_n - 1; i >= to; i--) {
     a_variable_ptr v = ir_cu_vars[i];
+    if (v->cleanup_routine == NULL) { (void)ir_omp_allocd_free(v, d); continue; }      /* memory of an `omp allocate` */
     ir_line(d, ir_fmt("(eval (call void &\"%s\" %s))", ir_rout_name(v->cleanup_routine), ir_var_addr(v, v->type, 0).s));
   }
 }
@@ -8499,7 +8565,7 @@ static int ir_asm_sym_const(an_expr_node_ptr e, const char **base, long long *of
   if (e->kind == enk_constant && e->variant.constant.ptr->kind == ck_address) {
     c = e->variant.constant.ptr;
     *off = (long long)c->variant.address.offset;
-    if (c->variant.address.kind == abk_variable) { *base = ir_global_op(c->variant.address.variant.variable); return 1; }
+    if (c->variant.address.kind == abk_variable) { *base = ir_static_op(c->variant.address.variant.variable); return 1; }
     if (c->variant.address.kind == abk_routine) {
       sym = ir_rout_addr(c->variant.address.variant.routine, &why);
       if (sym == NULL) return 0;
@@ -8873,6 +8939,15 @@ static void ir_agl_scan(a_statement_ptr s, a_label_ptr *out, int *n, int max)
 static const char *ir_agd_slot; /* the slot of the shared switch's selector, or NULL: no `goto *` of this function shares it */
 static int ir_agd_n;
 static a_label_ptr ir_agd_lbls[IR_AGL_MAX];
+
+/* The end of a function that has a value, without one. Undefined in C++; in C only when the caller uses the value (C11 6.9.1p12), so the
+   function returns whatever: 0. */
+static void ir_no_value(int d, a_type_ptr ret)
+{
+  if (!C_mode()) ir_line(d, ir_ubsan ? "(unreachable missing-return)" : "(unreachable)");
+  else if (ir_is_memval(ret) || ir_is_aggregate(ret)) ir_line(d, "(return)");
+  else ir_line(d, ir_fmt("(return %s)", ir_zero(ret)));
+}
 
 /* `goto *p`: a switch on the pointer's value over the ids of the address-taken labels, each case a goto. */
 static void ir_assigned_goto(a_statement_ptr s, int d)
@@ -9620,7 +9695,7 @@ static void ir_stmt(a_statement_ptr s, int d)
         ir_fact_close_all(d);
         if (ir_is_void(ir_ret_type) || ir_is_memval(ir_ret_type)) ir_line(d, "(return)");
         else if (ir_in_main) ir_line(d, ir_fmt("(return %s)", ir_zero(ir_ret_type)));
-        else ir_line(d, ir_ubsan ? "(unreachable missing-return)" : "(unreachable)");
+        else ir_no_value(d, ir_ret_type);
       } else {
         /* The temporaries of the returned expression end with the locals, after the value is computed or copied. */
         ir_tmp_scope tmps;
@@ -10003,7 +10078,7 @@ static void ir_function(a_routine_ptr rout)
     if (strcmp(rout->source_corresp.name != NULL ? rout->source_corresp.name : "", "main") == 0) {
       ir_line(1, ir_fmt("(return %s)", ir_zero(ret)));
     } else {
-      ir_line(1, ir_ubsan ? "(unreachable missing-return)" : "(unreachable)");
+      ir_no_value(1, ret);
     }
   }
   ir_assigned_goto_tail(ir_is_void(ret) && !ir_ends_in_return(scope->assoc_block));

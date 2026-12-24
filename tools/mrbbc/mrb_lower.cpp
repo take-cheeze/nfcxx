@@ -79,7 +79,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90,
     kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96, kMSingletonClassP = 97,
-    kMPeek = 98, kMRewind = 99, kMEach = 100;
+    kMPeek = 98, kMRewind = 99, kMEach = 100, kMNext = 101;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
@@ -614,6 +614,8 @@ struct Shared {
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> def_site;
   std::map<std::string, int> def_count;
   bool private_constants = false;  // the program calls private_constant: an A::B read must check it
+  bool include_calls = false;      // direct_static_prepare: the program calls include (a module may join a core class's chain)
+  bool closed_world_consts = false;  // closed_const_prepare ran to its end: no const_set, remove_const, const_get, autoload or eval
   std::set<std::string> def_nonclass;  // the constants a SETCONST defines (a CLASS or MODULE only gives a name one class)
   // closed_const_prepare: what each constant the program defines turns into at its reads (an immediate, or a global the definition
   // writes once), by full name; the order the load-time code runs its instructions in
@@ -679,6 +681,7 @@ struct Shared {
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
   int case_eq_core = -1;  // case_eq_is_core's answer (-1: not asked yet)
+  std::map<std::string, bool> core_names;  // core_name's answers
   // some class has BasicObject as its superclass: its instances answer no Object/Kernel method (mrbbc_mm_wanted), so a call of one
   // is guarded too (their method_missing's)
   bool basic_object = false;
@@ -777,6 +780,10 @@ bool g_static_const = false;     // --static-const (static_const_prepare)
 bool g_closed_consts = false;    // --closed-consts (closed_const_prepare)
 std::set<std::string> g_closed_host;  // --closed-host=FILE: the host's constants, set after the load and before RPG2k#initialize runs
 std::map<std::string, std::string> g_closed_native;  // --closed-native=FILE: a core or host constant that exists when the program starts -> its path ("Rect" is "RGSS::Rect")
+// the names CORE_CONSTS added to g_closed_native. Only the class or module itself is known to exist at the start: a
+// member the program reads through one (Object::Item, String::LIMIT) may be the program's own, defined later.
+std::set<std::string> g_core_const_names;
+bool g_closed_native_listed = false;  // --closed-native was given: `A::B` of a listed constant is read at the start too
 struct ClosedRes {
   int kind = 0;  // 0 a lookup, 1 an immediate, 2 a global
   int imm_kind = 0;
@@ -801,6 +808,8 @@ void set_module_options(const LowerOptions &options) {
   g_static_const = options.static_const;
   g_closed_consts = options.closed_consts;
   g_closed_native.clear();
+  g_core_const_names.clear();
+  g_closed_native_listed = !options.closed_native.empty();
   g_closed_host.clear();
   if (!options.closed_host.empty()) {
     std::ifstream in(options.closed_host);
@@ -940,6 +949,8 @@ struct Ctx {
   int recv_m = -1;                 // the method number that send binds to with no lookup
   int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
+  // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
+  bool core_first = false, core_first_rest = false;
   // RECV_GUARD_TABLE: the arms of the send being lowered, which its shared-dispatch call takes through a thunk (guard_thunk)
   std::vector<std::pair<int, std::vector<std::string>>> guard_arms;
   std::size_t new_pc = SIZE_MAX;   // the new whose class the facts prove (recv_direct_prepare): its initialize is bound to new_m
@@ -951,6 +962,13 @@ struct Ctx {
   std::string typed_guard;
   // A push or << on an Array of exact class (exact_core_prepare): the instruction it is at (SIZE_MAX: none)
   std::size_t exact_arr_pc = SIZE_MAX;
+  // ISA_INLINE: the is_a? or kind_of? send whose argument is the core Array, String or Hash (isa_core_kind): the
+  // instruction it is at (SIZE_MAX: none) and the object kind of that class's values
+  std::size_t isa_pc = SIZE_MAX;
+  int isa_kind = 0;
+  // the same for `Array === x` (a `when Array`): the send whose receiver is the core class and whose argument a MOVE set
+  std::size_t eqq_pc = SIZE_MAX;
+  int eqq_kind = 0;
   // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
   const mrb::Insn *cf_insn = nullptr;
   std::set<int> cf_keep;
@@ -1080,6 +1098,10 @@ const std::vector<ModuleNative> *g_module_natives = nullptr;  // --module-native
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
+bool g_isa_inline = true;   // ISA_INLINE (emit_isa_core)
+bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
+bool g_core_first = true;   // CORE_FIRST (core_first_send)
+bool g_top_direct = true;   // TOP_DIRECT (top_direct_target)
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
@@ -1889,6 +1911,43 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
   else store_int(c, dst, len);
   c.line("(goto " + done + ")");
   close_ifs(c, opened);
+}
+
+// ISA_INLINE: r = r.is_a?(C) for C the core Array, String or Hash (kind: the GC kind of its values), then a jump to
+// `done`, when r holds a value the kind byte or the word decides: an Array, String or Hash (an instance of a program
+// subclass has the kind too) is of C when its kind is C's, and a small Integer is of none. Any other receiver falls
+// through to the caller's runtime call (an instance may be a BasicObject, which has no is_a?).
+constexpr int kGcStr = 1, kGcHash = 3, kGcClo = 10;
+constexpr int kGcObjKind = 5;  // (GC_OBJ: a program object)
+// (r is the value tested and dst the register the answer goes to: the same one for is_a?, the class's for ===. objects:
+// an instance of a program class is of none of the three either, where every such instance has is_a? (no class under
+// BasicObject alone) or the test is the class's ===.)
+void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kind, const std::string &done, bool objects) {
+  const std::string wt = wty(), w = load_word(c, r);
+  std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh();
+  c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
+  c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
+  c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
+  c.line("(if " + al + " (then (if " + nz + " (then");
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + r + " 0))");
+  c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
+  c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
+  for (int other : {kGcStr, kGcAry, kGcHash, kGcObjKind}) {
+    if (other == kGcObjKind && !objects) continue;
+    const std::string is = c.fresh();
+    c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(other) + ")))");
+    c.line("(if " + is + " (then");
+    store_tag(c, dst, other == kind ? kTagTrue : kTagFalse);
+    c.line("(goto " + done + ")");
+    c.line("))");
+  }
+  c.line("))))");
+  const std::string small = word_is_int(c, w);
+  c.line("(if " + small + " (then");
+  store_tag(c, dst, kTagFalse);
+  c.line("(goto " + done + ")");
+  c.line("))");
 }
 
 // A register whose Float the operator that wrote it left unboxed (float_unbox in lower_irep): the double, and the bool
@@ -3702,7 +3761,7 @@ bool zero_arg_method(const std::string &name, int &code) {
       {"to_i", kMToI}, {"ord", kMOrd}, {"object_id", kMObjectId}, {"__id__", kMObjectId}, {"source", kMSource},
       {"captures", kMCaptures}, {"pre_match", kMPreMatch}, {"post_match", kMPostMatch}, {"abs", kMAbs},
       {"positive?", kMPositiveP}, {"negative?", kMNegativeP}, {"nonzero?", kMNonzeroP}, {"to_a", kMToA}, {"entries", kMToA},
-      {"valid_encoding?", kMValidEncoding}, {"ascii_only?", kMAsciiOnly}, {"succ", kMSucc}, {"next", kMSucc},
+      {"valid_encoding?", kMValidEncoding}, {"ascii_only?", kMAsciiOnly}, {"succ", kMSucc}, {"next", kMNext},
       {"id2name", kMId2name}, {"encoding", kMEncoding}, {"~", kMInvert}, {"zero?", kMZeroP}, {"to_f", kMToF},
       {"infinite?", kMInfiniteP}, {"-@", kMUminus}, {"nan?", kMNanP}, {"truncate", kMTruncate}, {"clear", kMClear},
       {"shift", kMShift}, {"keys", kMKeys}, {"values", kMValues}, {"sort", kMSort}, {"tally", kMTally}, {"uniq", kMUniq},
@@ -3908,8 +3967,7 @@ bool time_method(const std::string &name, unsigned n, unsigned k) {
     return false;
   }
   if (n == 1) {
-    return name == "eql?" || name == "localtime" || name == "getlocal" || name == "iso8601" || name == "xmlschema" || name == "strftime" ||
-           name == "floor" || name == "ceil";
+    return name == "eql?" || name == "localtime" || name == "getlocal" || name == "iso8601" || name == "xmlschema" || name == "strftime";
   }
   return false;
 }
@@ -3994,6 +4052,39 @@ bool body_params(const mrb::Irep &body, Params &p) {
   p.kd = (static_cast<long>((aspec >> 2) & 0x1f) > 0 || p.kdict) ? 1 : 0;
   // no bit past NOBLOCK (bit 23). p is filled anyway, for report_refusals.
   return (aspec >> 24) == 0;
+}
+
+// REQ_KW: the required keywords of a body, in the order declared: the KARGs whose key no KEY_P tests first (an optional
+// keyword is KEY_P, its default, then KARG).
+std::vector<std::string> required_keywords(const mrb::Irep &body) {
+  std::vector<std::string> req;
+  std::set<std::string> optional;
+  for (const mrb::Insn &in : decode_lowered(body)) {
+    if (in.op != mrb::OP_KEY_P && in.op != mrb::OP_KARG) continue;
+    const std::string &name = sym_at(body, in.args[1], in.pc);
+    if (in.op == mrb::OP_KEY_P) optional.insert(name);
+    else if (optional.count(name) == 0) req.push_back(name);
+  }
+  return req;
+}
+
+// REQ_KW: the program's bodies with required keywords, for the runtime's argument errors (mrbbc_reqkw): "KEY:a,b;" for each,
+// KEY twice the method's number, or twice the block's plus one. Empty when no body has one: such a program carries nothing.
+std::string reqkw_table(const Shared &sh) {
+  std::string t;
+  for (int blocks = 0; blocks < 2; ++blocks) {
+    std::map<int, const mrb::Irep *> by_id;
+    for (const auto &e : blocks != 0 ? sh.block_ids : sh.method_ids) by_id[e.second] = e.first;
+    for (const auto &e : by_id) {
+      if (sh.pruned.count(e.second) != 0) continue;
+      const std::vector<std::string> req = required_keywords(*e.second);
+      if (req.empty()) continue;
+      t += std::to_string(2 * e.first + blocks) + ":";
+      for (std::size_t i = 0; i < req.size(); ++i) t += (i != 0 ? "," : "") + req[i];
+      t += ";";
+    }
+  }
+  return t;
 }
 
 // arity_takes: whether a method body takes exactly n positional arguments with no keywords (the lookup's arity check passes):
@@ -5303,6 +5394,9 @@ void hint_const_attr_names(Shared &sh) {
   }
 }
 
+// ATTR_VALUE: whether nothing reads the value of the attr_* call insns[i] of a class body (defined with prune's Scan).
+bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i);
+
 // The rest of the lowering, in the order it is defined: one translation unit, so a part sees everything above it.
 #include "mrb_lower_passes.hpp"
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
@@ -5392,6 +5486,9 @@ struct Scan {
   // a class body -> its parent and the index of the EXEC that runs it (a RETURN of the body gives the EXEC's value)
   std::map<const mrb::Irep *, std::pair<const mrb::Irep *, std::size_t>> exec_of;
   const mrb::Irep *root = nullptr;
+  // attr_value_dead's question: a visibility call reads its argument (for a def's name it only gives it back), and an alias
+  // or an undef, which reads no register, is passed over
+  bool attr_value = false;
 
   // Whether the value R[a] holds after insns[k - 1] of irep is dead: the next instruction kills it, or returns it from the
   // main program or from a class body whose EXEC's value is dead.
@@ -5406,9 +5503,10 @@ struct Scan {
         !is_send(in.op))
       return dead_after(irep, insns, k + 1, a, depth + 1);
     if (in.op == mrb::OP_SDEF && in.args[0] != a) return dead_after(irep, insns, k + 1, a, depth + 1);
+    if (attr_value && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) return dead_after(irep, insns, k + 1, a, depth + 1);
     if (in.op == mrb::OP_STOP && &irep == root) return true;
     // `private def x`: the visibility call takes the def's name without calling it, and gives it back
-    if (in.op == mrb::OP_SSEND && in.args.at(0) + 1 == a && (in.args.at(2) & 0xff) == 1) {
+    if (!attr_value && in.op == mrb::OP_SSEND && in.args.at(0) + 1 == a && (in.args.at(2) & 0xff) == 1) {
       static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                        "private_class_method", "public_class_method"};
       if (visibility.count(sym_at(irep, in.args.at(1), in.pc)) == 0) return false;
@@ -5516,6 +5614,21 @@ struct Scan {
 };
 
 }  // namespace prune
+
+// An attr_* call's value is CRuby's Array of the names it defines, which costs an allocation: the lowering builds it only
+// where the value may be read (`private attr_reader :a`), by Scan::dead_after's walk with a visibility call counted as a
+// read. No root (a pass over a scratch world): read.
+bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  static prune::Scan scan;
+  if (root == nullptr) return false;
+  if (scan.root != root) {
+    scan = prune::Scan();
+    scan.root = root;
+    scan.attr_value = true;
+    scan.walk(*root);
+  }
+  return scan.dead_after(irep, insns, i + 1, insns[i].args.at(0));
+}
 
 // The method bodies --prune-uncalled leaves out (PRUNE_UNCALLED), or none, with the reason on stderr, when that is unsound.
 std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, const LowerOptions &options) {
@@ -5766,6 +5879,10 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
+  g_isa_inline = !options.no_isa_inline;
+  g_core_consts = !options.no_core_consts;
+  g_core_first = !options.no_core_first;
+  g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
@@ -5890,6 +6007,10 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
+  g_isa_inline = !options.no_isa_inline;
+  g_core_consts = !options.no_core_consts;
+  g_core_first = !options.no_core_first;
+  g_top_direct = !options.no_top_direct;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
@@ -6085,8 +6206,8 @@ bool testing_aliases(const mrb::Irep &irep, std::set<std::string> &testing) {
 // Whether some call that looks a method up by name takes a name that is not a literal (literal_name, the rule a send's
 // name follows). A call of a `testing` method (kTesting and its aliases) counts; so do a send of one by a literal name,
 // whatever its operand, and `instance_method` of one, whose UnboundMethod is called with any name. A kChanging
-// declaration counts as a plain call (define_method as a literal send too) unless its name operands are literals or
-// another declaration's value (declared_name).
+// declaration counts, as a plain call or a literal send (call_shape), unless its name operands are literals or another
+// declaration's value (declared_name).
 // The literal operands go to `literals`: a String one is matched as a computed name is.
 bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &testing, std::set<std::string> &literals) {
   bool named = false;
@@ -6108,11 +6229,13 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
       const bool sends = call == "send" || call == "__send__" || call == "public_send";
       std::string lit;
       if (n == 0) continue;
-      if (kChanging.count(call) != 0) {
-        if (n == 15) return true;
-        for (unsigned k = call == "alias_method" ? 2 : 1; k <= (call == "define_method" ? 1 : n); ++k) {
-          if (literal_name(irep, insns, i, in.args[0] + k, lit)) keep_string(in.args[0] + k, lit);
-          else if (!declared_name(irep, insns, i, in.args[0] + k)) return true;
+      // (a literal send of a declaration is that declaration: call_shape)
+      const CallShape cs = call_shape(irep, insns, i);
+      if (kChanging.count(cs.name) != 0) {
+        if (cs.n == 15) return true;
+        for (unsigned k = cs.name == "alias_method" ? 2 : 1; k <= (cs.name == "define_method" ? 1 : cs.n); ++k) {
+          if (literal_name(irep, insns, i, cs.base + k, lit)) keep_string(cs.base + k, lit);
+          else if (!declared_name(irep, insns, i, cs.base + k)) return true;
         }
         continue;
       }
@@ -6121,9 +6244,6 @@ bool looks_up_computed_name(const mrb::Irep &irep, const std::set<std::string> &
         if (!sends) return true;
       } else if (sends && testing.count(lit) != 0) {
         return true;
-      } else if (sends && lit == "define_method" && n >= 2) {
-        if (!literal_name(irep, insns, i, in.args[0] + 2, lit)) return true;
-        keep_string(in.args[0] + 2, lit);
       } else if (!sends) {
         if ((call == "instance_method" || call == "public_instance_method") && testing.count(lit) != 0) return true;
         literals.insert(lit);
@@ -6160,6 +6280,68 @@ void keep_listed_method_names(Shared &sh, const mrb::Irep &root) {
     if (!all && literals.count(name) == 0) continue;
     symbol_data(sh, name);
     sh.str_sym_names.insert(name);
+  }
+}
+
+// The instance variable names a program looks up by name (instance_variable_get, _set, _defined? and remove_instance_variable,
+// as a plain call or a literal send): a literal's goes to `literals`. True when they may be any: `instance_variables`, a name
+// that is not a literal, or one of these methods used as a Symbol value.
+bool looks_up_any_ivar(const mrb::Irep &irep, std::set<std::string> &literals) {
+  static const std::set<std::string> kIvarCalls = {"instance_variable_get", "instance_variable_set", "instance_variable_defined?",
+                                                   "remove_instance_variable"};
+  bool named = false;
+  const auto note = [&](const std::string &name) { named = named || kIvarCalls.count(name) != 0; };
+  for (const std::string &sym : irep.syms) {
+    if (sym == "instance_variables") return true;
+    note(sym);
+  }
+  for (const mrb::Pool &p : irep.pool)
+    if (p.kind == mrb::Pool::Kind::Str) note(p.s);
+  if (named) {
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    std::size_t values = 0, sent = 0;  // the names as values, and the literal sends that take one
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if ((in.op == mrb::OP_LOADSYM && kIvarCalls.count(sym_at(irep, in.args.at(1), in.pc)) != 0) ||
+          ((in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING || in.op == mrb::OP_SYMBOL) &&
+           pool_at(irep, in.args.at(1), in.pc).kind == mrb::Pool::Kind::Str &&
+           kIvarCalls.count(pool_at(irep, in.args.at(1), in.pc).s) != 0))
+        ++values;
+      if (!is_send(in.op)) continue;
+      const CallShape cs = call_shape(irep, insns, i);
+      if (kIvarCalls.count(cs.name) == 0) continue;
+      if (kIvarCalls.count(sym_at(irep, in.args.at(1), in.pc)) == 0) ++sent;
+      std::string lit;
+      if (cs.n == 0) continue;
+      if (cs.n == 15 || !literal_name(irep, insns, i, cs.base + 1, lit)) return true;
+      literals.insert(lit);
+    }
+    if (values > sent) return true;
+  }
+  for (const auto &child : irep.reps)
+    if (looks_up_any_ivar(child, literals)) return true;
+  return false;
+}
+
+// --no-sym-names: a name made at run time meets the program's symbols by its string. A program with a run-time accessor
+// (dyn_reader, dyn_writer: the method's name and its instance variable's are run-time values) or a singleton alias of a
+// computed name keeps every symbol's string; one with a define_method of a computed name keeps the names it may define
+// (dm_names); one that looks up instance variables by a computed name keeps theirs (looks_up_any_ivar). Only strings are
+// added, as above.
+void keep_runtime_names(Shared &sh, const mrb::Irep &root) {
+  const bool all = sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.singleton_alias_dyn;
+  std::set<std::string> literals;
+  const bool ivars = all || looks_up_any_ivar(root, literals);
+  const auto kept = [&](const std::string &name) {
+    if (all) return true;
+    if (name.size() >= 2 && name[0] == '@' && name[1] != '@') return ivars || literals.count(name) != 0;
+    return sh.dm_dynamic && std::any_of(sh.dm_names.begin(), sh.dm_names.end(),
+                                        [&](const auto &dm) { return glob_match(dm.second, name); });
+  };
+  for (const auto &entry : sh.sym_ids) {
+    if (!kept(entry.first)) continue;
+    symbol_data(sh, entry.first);
+    sh.str_sym_names.insert(entry.first);
   }
 }
 
@@ -6536,10 +6718,18 @@ void name_methods(Shared &sh) {
   } while (changed);
   // An alias of a method the program does not define (blank? for empty?: a builtin) is a method of the runtime's (ALIAS_BUILTIN,
   // mrbbc_alias), so a call of its name is looked up at run time and a number outside the program's is a native call.
-  for (const auto &alias : sh.aliases) {
-    if (mruby_builtin_name(alias.second) || (sh.defined.count(alias.second) == 0 && sh.methods_named[alias.second].empty()))
-      sh.native_names.insert(alias.first);
-  }
+  // An alias of such an alias is one too (`alias older old`), in whatever order the scan met them.
+  do {
+    changed = false;
+    for (const auto &alias : sh.aliases) {
+      if (sh.native_names.count(alias.first) == 0 &&
+          (mruby_builtin_name(alias.second) || sh.native_names.count(alias.second) != 0 ||
+           (sh.defined.count(alias.second) == 0 && sh.methods_named[alias.second].empty()))) {
+        sh.native_names.insert(alias.first);
+        changed = true;
+      }
+    }
+  } while (changed);
 }
 
 // The calls of a method's function (mrb_m<N> and its _y and _t<K> entries) pass the count and the keyword flag as one word
@@ -6721,6 +6911,10 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
+  g_isa_inline = !options.no_isa_inline;
+  g_core_consts = !options.no_core_consts;
+  g_core_first = !options.no_core_first;
+  g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
@@ -7096,6 +7290,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (g_strip_symtab && g_no_sym_names) keep_listed_method_names(sh, module.root);
+  if (g_strip_symtab && g_no_sym_names) keep_runtime_names(sh, module.root);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);

@@ -3,7 +3,7 @@
 #   tests/veryl/board/run.sh                       in Verilator, down to the UART pins
 #   TTY=/dev/ttyUSB1 tests/veryl/board/run.sh      on a Tang Nano 20K: builds the bitstreams and loads each into SRAM
 #                                                  with $LOADER (default openFPGALoader); the flash is not written
-# KERNELS="dot mlp4" runs only those. The ONNX models do not reach 81 MHz; 72 is enough.
+# KERNELS="dot mlp4" runs only those.
 # MNIST=DIR with the data set adds a digit classifier, trained first (tests/veryl/onnx/mnist_model.py); TRIALS=10000 has
 # it read the whole test set.
 # MHZ=N clocks it from the PLL instead of the 27 MHz oscillator (a whole number, for the simulation's sake).

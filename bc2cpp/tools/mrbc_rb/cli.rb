@@ -28,6 +28,8 @@
 #   --it-param                   an addition: CRuby 3.4's implicit block parameter `it` (MrbcRb.it_param; the fork's parser
 #                                reads a method call), for the mrbbc routes that compile CRuby programs. Nothing is handed
 #                                to the real mrbc then (it would compile the call): what needs the fallback fails (exit 1)
+#   --eval-locals                an addition: `eval(string)` is compiled as `eval(string, {name: name, ...})` with the local
+#                                variables bound before it (MrbcRb.eval_locals), for hosts without a binding
 #   --mruby41                    an addition: the mruby 4.1 language the emitter covers beyond the fork's parser: `it` as with
 #                                --it-param, and brace-less interpolation `"#@ivar"`, `"#@@cvar"`, `"#$gvar"` (MrbcRb.embedded_vars;
 #                                the fork reads the characters), and mruby 4.1's codegen fixes (MrbcRb.options[:mruby41]: a bare
@@ -114,6 +116,8 @@ module MrbcRb
         --it-param                   an addition: a block's `it` is CRuby 3.4's implicit parameter (the block `{ _1 }`), not
                                      a call of the method `it` as in mrbc; never handed to the real mrbc (it would compile
                                      the call): what needs the fallback fails (exit 1)
+        --eval-locals                an addition: `eval(string)` gets a second argument, a Hash of the caller's local
+                                     variables, for a host whose Kernel#eval defines them for the source it runs
         --mruby41                    an addition: mruby 4.1's language where it differs from mrbc's: `it` as with --it-param,
                                      and `"#@ivar"`, `"#@@cvar"`, `"#$gvar"` interpolate the variable (mrbc reads the
                                      characters), and 4.1's codegen fixes: a bare `nil?` condition tests self, `[*a] in
@@ -144,7 +148,7 @@ module MrbcRb
       @prog = prog
       @outfile = nil
       @initname = nil
-      @dump_struct = @static = @debug = @no_lv = @check = @disasm = @no_ext_ops = @no_optimize = @it_param = @embedded_vars = @mruby41 = false
+      @dump_struct = @static = @debug = @no_lv = @check = @disasm = @no_ext_ops = @no_optimize = @it_param = @embedded_vars = @mruby41 = @eval_locals = false
       @verbose = @version_shown = false
       @verbose_flag = nil
       @stdin_data = nil
@@ -278,6 +282,7 @@ module MrbcRb
           when '--no-ext-ops' then @no_ext_ops = true
           when '--no-optimize' then @no_optimize = true
           when '--it-param' then @it_param = true
+          when '--eval-locals' then @eval_locals = true
           when '--mruby41' then @it_param = @embedded_vars = @mruby41 = true
           when '--verbose' then @verbose = true
           when '--help' then help
@@ -353,7 +358,7 @@ module MrbcRb
                 else inputs.each_with_index.map { |f, i| i.zero? && stdin_first ? [read_stdin, f] : input_source(f) }
                 end
       compiled = begin
-        MrbcRb.with_options(no_ext_ops: @no_ext_ops, no_optimize: @no_optimize, it_param: @it_param, embedded_vars: @embedded_vars, mruby41: @mruby41) { MrbcRb.compile_files_result(sources) }
+        MrbcRb.with_options(no_ext_ops: @no_ext_ops, no_optimize: @no_optimize, it_param: @it_param, embedded_vars: @embedded_vars, mruby41: @mruby41, eval_locals: @eval_locals) { MrbcRb.compile_files_result(sources) }
       rescue MrbcRb::Error => e
         fallback("#{e.class.name.split('::').last}(#{e.message})")
       rescue StandardError => e

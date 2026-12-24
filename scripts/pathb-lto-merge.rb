@@ -25,12 +25,15 @@
 # an (abi-type) of its own differs from a merged unit's of the same name; it needs a rename and has an inline asm block (the
 # template may spell the name), or the name belongs to an alias or an x87 thunk.
 
+require_relative "pathb-lto-constparam"
+require_relative "pathb-lto-devirt"
+
 module PathbLtoMerge
   module_function
 
   STRING = /"(?:[^"\\]|\\.)*"/
   REF = /([&@]?)("(?:[^"\\]|\\.)*")/
-  KNOWN = %w[function global data declare abi-type x87-thunk alias contract].freeze
+  KNOWN = %w[function global data declare abi-type x87-thunk alias contract asm-decl].freeze
 
   # A top-level form of a unit: its text, head, quoted name (with the quotes), and for definitions the linkage
   Form = Struct.new(:text, :head, :name, :linkage, :decl, :extra)
@@ -51,6 +54,14 @@ module PathbLtoMerge
     end
     forms << text[start...pos] if start
     forms
+  end
+
+  # The symbols, quoted, that a file-scope asm block names when all it does is to make them external (libstdc++'s <iostream> has
+  # .globl _ZSt21ios_base_library_initv, so that the link takes that object of the library), or nil for any other asm
+  def asm_symbols(text)
+    lines = [text[/\A\(asm-decl ([0-9a-f]*)\)/, 1].to_s].pack("H*").delete("\0").split(/[\n;]/).map(&:strip).reject(&:empty?)
+    names = lines.map { |l| l[/\A\.glob(?:a?l)\s+([A-Za-z_.$][\w.$]*)\z/, 1] }
+    names.include?(nil) ? nil : names.map { |n| "\"#{n}\"" }
   end
 
   # The linkage of a function form: the (static), (weak) or (weak attr) among the header forms that follow its (params ...),
@@ -126,12 +137,23 @@ module PathbLtoMerge
       when "alias"
         form.extra = first.scan(STRING)[1]
         form.linkage = :weak if first.gsub(STRING, "S") =~ / weak\)\s*\z/
+      when "asm-decl"
+        form.name = "\"\""
+        form.extra = asm_symbols(t)
+        unless form.extra
+          unit.why = "a file-scope asm block"
+          return unit
+        end
       end
       unit.forms << form
     end
     # every name the unit spells as a symbol: definitions, and the operands &"f" and @"x"
     unit.forms.each do |f|
       next if f.head == "abi-type" || f.head == "contract"
+      if f.head == "asm-decl"
+        f.extra.each { |n| unit.refs[n] = true }
+        next
+      end
       unit.refs[f.name] = true
       unit.refs[f.extra] = true if f.head == "alias"
       f.text.scan(REF) do |sigil, name|
@@ -166,6 +188,8 @@ module PathbLtoMerge
             if f.head == "abi-type"
               abi[f.name] ||= f.text.strip   # (the blank line before a function belongs to the form's text)
               u.why = "its (abi-type #{f.name}) differs from another unit's" if abi[f.name] != f.text.strip
+            elsif f.head == "asm-decl"
+              u.why = "a file-scope asm block that names an internal symbol" if u.forms.any? { |d| internal?(d) && f.extra.include?(d.name) }
             elsif internal?(f) && mentions[f.name] > 1
               u.renames[f.name] = "#{f.name[0...-1]}.lto#{u.index}\""
             end
@@ -265,6 +289,7 @@ module PathbLtoMerge
         u.forms.each do |f|
           pinned[f.name] = true if f.head == "alias" || (f.head == "x87-thunk" && f.extra.start_with?("entry"))
           pinned[f.extra] = true if f.head == "alias"
+          f.extra.each { |n| pinned[n] = true } if f.head == "asm-decl"
           pinned[f.name] = true if f.head == "function" && f.text.lines.first(16).any? { |l| l.start_with?("  (used)", "  (section ") }
           pinned[f.name] = true if f.head == "global" && f.text[/\A[^\n]*/].gsub(STRING, "S") =~ / \((?:used|section)\b/
         end
@@ -281,6 +306,9 @@ module PathbLtoMerge
         when "abi-type"
           next if seen[[:abi, f.name]]
           seen[[:abi, f.name]] = true
+        when "asm-decl"
+          next if seen[[:asm, f.text.strip]]
+          seen[[:asm, f.text.strip]] = true
         when "x87-thunk"
           if f.extra.start_with?("entry")
             next unless best[f.name] && best[f.name][0] == u.index
@@ -293,7 +321,8 @@ module PathbLtoMerge
           seen[[:declare, f.name]] = true
         when "global", "function", "alias"
           if f.decl
-            next if best[f.name] || seen[[:extern, f.name]]
+            # (an alias has no type: the declaration stays next to it, as in a unit that is compiled by itself)
+            next if (best[f.name] && best[f.name][2] != "alias") || seen[[:extern, f.name]]
             next if f.linkage == :weak && strong_decl[f.name]
             seen[[:extern, f.name]] = true
           elsif !internal?(f)
@@ -317,16 +346,31 @@ module PathbLtoMerge
             text = text.sub(f.name) { u.renames[f.name] }
           end
         end
-        out << text
-        out << "\n" unless text.end_with?("\n")
+        out << (text.end_with?("\n") ? text : "#{text}\n")
       end
     end
-    [out.join, nil, internalized]
+    direct = PathbLtoDevirt.run(out)
+    PathbLtoConstParam.run(out)
+    [out.join, nil, internalized, direct]
+  end
+
+  # --units: a line "UNIT<tab>NAME" for each function, UNIT a list (0,2) for an inline function that several units have
+  def unit_lines(joined)
+    of = {}
+    joined.each do |u|
+      u.forms.each do |f|
+        next unless f.head == "function"
+        list = (of[(u.renames[f.name] || f.name)[1...-1]] ||= [])
+        list << u.index unless list.last == u.index
+      end
+    end
+    of.map { |name, list| "#{list.join(",")}\t#{name}\n" }.join
   end
 
   def main(argv)
     out = nil
     named_file = nil
+    units_file = nil
     files = []
     args = argv.dup
     until args.empty?
@@ -335,6 +379,7 @@ module PathbLtoMerge
       when "-o" then out = args.shift
       when "--report" then nil
       when /\A--internalize=/ then named_file = a.delete_prefix("--internalize=")
+      when /\A--units=/ then units_file = a.delete_prefix("--units=")
       when /\A-/ then (warn("pathb-lto-merge: unknown option #{a}"); return 2)
       else files << a
       end
@@ -359,7 +404,7 @@ module PathbLtoMerge
       named = {}
       File.foreach(named_file, chomp: true) { |l| named[l] = true unless l.empty? }
     end
-    text, clash, count = joined.size >= 2 ? merge(joined, named) : [nil, nil, 0]
+    text, clash, count, direct = joined.size >= 2 ? merge(joined, named) : [nil, nil, 0]
     units.each do |u|
       if u.why then puts "left #{u.path}: #{u.why}"
       elsif text then puts "merged #{u.path}"
@@ -367,8 +412,12 @@ module PathbLtoMerge
       end
     end
     return 3 unless text
+    puts "virtual #{direct}" if direct.positive?
     puts "internal #{count}" if named
     File.binwrite(out, text)
+    # --units=FILE: the unit each function came from ("UNIT<tab>NAME", the name as the merged module has it), for the
+    # inliner's budgets (scripts/pathb-ir-opt.rb --unit-budgets). The first unit that has a COMDAT function owns it.
+    File.binwrite(units_file, unit_lines(joined)) if units_file
     0
   end
 end

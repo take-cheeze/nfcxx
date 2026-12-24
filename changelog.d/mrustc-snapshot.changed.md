@@ -1,0 +1,1 @@
+Fresh Rust builds on Linux x86-64 start mrustc from a saved image of the bound standard library. After the first build, the frontend for a small program takes tens of milliseconds, not over a second. Set `NFCXX_MRUSTC_SNAPSHOT=0` to use the ordinary compiler. mrustc also orders new interned strings without renumbering the libraries' and lists each library's link functions once.

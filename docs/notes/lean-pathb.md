@@ -602,3 +602,223 @@ What remains of the gap to Lean AOT on the checker: the lowered code of the lexe
 still goes through memory and every value is a tagged word), while the runtime side (allocation, freeing, string
 building) now costs less than Lean's (`lean_dec_ref_cold`, `lean_free_small` and `lean_alloc_small` alone are
 0.58G there).
+
+## Library entry (2026-12-22)
+
+A module can be linked into a host program instead of the driver. `scripts/lean-pathb-run.sh -l OUT.so FILE ENTRY`
+builds a shared library from the lowered module and the runtime (compiled `-fPIC`, linked `-Bsymbolic`: the QBE
+assembly calls the runtime directly and addresses its data RIP-relative). `ENTRY` must have type `String → String`.
+
+- The exporter gives such an entry a wrapper as fun 0 (`__entry_str`, like `__entry_io`): it takes the argument from
+  the extern `leanrt_lib_arg` and returns the entry's result.
+- The host calls `char *leanrt_call_string(const char *in, size_t n, size_t *out_len)` (`leanrt.h`) and frees the
+  result with `leanrt_free_string`. Each call runs `leanf_0` on its own thread with the driver's 512 MiB stack; calls
+  are serialized by a mutex (the runtime's pools are not locked); the tier is off, so no C compiler runs inside the
+  host.
+- A panic during a call ends the call's thread, not the process: `leanrt_call_string` returns NULL and
+  `leanrt_last_panic` gives the message. What the call had allocated is not freed.
+- Under the driver the same entry takes the first command-line argument (or the empty string) and prints its result.
+
+`String.toNat?` and `String.toInt?` were compiled only with GMP, so a program using them did not link on a machine
+without `gmp.h`. They are now always there; without GMP a number that does not fit a small value reads as `none`.
+`lean-pathb-run.sh` now prints Lean's output when the export fails (a refusal went to `/dev/null`).
+
+First user: the proved autograd (`lean/Autograd`, `lean/README.md`), `tests/lean-pathb/autograd/run.sh`.
+
+## Instance parameters, panics, and the tier counters past 256 functions (2026-12-23)
+
+`tests/lean-pathb/selfhost/run.sh` had stopped passing: `lean/NfcxxIR/Poly.lean` uses `List.head!`, and the exporter
+refused it. Three things were behind that.
+
+- **Definitions that keep an instance parameter.** `LCNF.compile` returns nothing for a definition with an instance
+  argument: `toMono` deletes it as a template the specializer has used up. But `Inhabited` is `@[nospecialize]`, and
+  the specializer looks for the body of an imported definition in its own module, where this toolchain saved none,
+  so the call `List.head! _ inst l` was left with nothing to call. The exporter now compiles such a definition
+  itself with the same passes minus the deletion (`compileKeepInst`): the instance is an ordinary parameter (for
+  `Inhabited`, the default value). An imported one takes this path at once; a definition of the module being
+  exported still gets the second export first. `head!`, `getLast!`, `back!` and the like work.
+- **`panic`.** `panicCore` is a primitive (`leanrt_panic_msg`): it prints the message on stderr and returns the
+  default, as Lean does (`PANIC at List.head! Init.Data.List.BasicAux:58:12: empty list`). This is not
+  `leanrt_panic`, the runtime's own fatal error.
+- **Tier counters.** The lowering counts boxed calls inline in `leanrt_tier_calls[K]`, an array of
+  `LEAN_TIER_MAXFNS` (256) entries, and did so for any function index: a tier-eligible function numbered 256 or
+  more wrote past the array (and past `leanrt_tier_hot_at`), which corrupted the runtime's state. The checker had
+  never had such a function there; the seven functions `head!` brought in moved one across. Such a function now
+  takes the direct call (the runtime never tiered it anyway).
+
+Fixtures: `runHeadBang` and `runHeadPanic` in `tests/lean-pathb/proofs`; the self-hosting run covers the counters.
+
+## Source bundle (2026-12-23)
+
+`scripts/lean-pathb-run.sh -s DIR FILE ENTRY` stops before the C compiler and writes `DIR/module.s` (the module's
+assembly, for the architecture of the machine it ran on, named in `DIR/ARCH`), the runtime's sources in their
+relative places, and `DIR/build.sh OUT.so`, which needs a C compiler only. This is for building the library of a
+`String → String` entry inside a container that has no Lean, Ruby or QBE and an older C library than the machine
+that ran the front end (a manylinux wheel build: onnxsim ships the proved autograd this way). The bundle is built
+without GMP. `tests/lean-pathb/autograd/run.sh` builds one with an empty environment and compares its answers.
+
+## Portable C (2026-12-23)
+
+QBE writes assembly for x86-64, arm64 and riscv64, one object format at a time, and only the Linux output has ever
+been run. `scripts/lean-pathb-run.sh -c DIR FILE ENTRY` is the route to everything else: it writes the lowered module
+as C (`DIR/module.c`), the runtime, and a `build.sh` that makes the shared library with whatever `CC` is.
+
+- **The emitter** (`scripts/lean-pathb-c-emit.rb`) covers the subset of the IR the Lean lowering writes, not the IR.
+  An integer register is an `int64_t`, a pointer register a `void *`, a slot an `int64_t` array, arithmetic wraps
+  through `uint64_t`, and every call of the runtime goes through the prototype in `leanrt.h`. That last point is what
+  WebAssembly needs: there a call whose argument types do not match the callee's traps, so "an int64 where the callee
+  takes a pointer" is not a harmless sloppiness as on the native ABIs. `leanrt.h` therefore declares every function
+  the lowering can name (91 were missing), and the suite compiles with `-Werror=implicit-function-declaration`.
+- **`LEAN_PATHB_PORTABLE=1`** (set by `-c`) makes `lean_lower` leave out the two things that read the runtime's
+  tables with an 8-byte word: the tier counters, and the inline pop from the constructor free lists, whose links are
+  pointers. Everything else the lowered code touches directly has fixed-width fields.
+- **The runtime.** Integers shared with the lowered code are `lrt_word` (`int64_t`) where they were `long`, which is
+  32 bits on Windows and wasm32; `Arr`'s size and capacity were `long` too, and the lowered code reads the elements at
+  offset 32. `-DLEANRT_PORTABLE` drops the tier (fork, exec, dlopen) and the POSIX-only calls (`posix_memalign`,
+  `nanosleep`, `clock_gettime`). A library call runs on a POSIX thread, on a Win32 thread (`_beginthreadex`, the
+  same 512 MiB reservation), or, with `-DLEANRT_NO_THREADS`, on the caller's stack with `setjmp`/`longjmp` for a
+  panic (WebAssembly).
+
+What has been run: the bundle built natively (with a thread and without) and for wasm32 with the WASI SDK under
+node answers every case of `tests/lean-pathb/autograd` like the QBE library; for Windows it cross-compiles with
+mingw-w64 and links to a DLL that imports `KERNEL32.dll` and `msvcrt.dll` only, and has not been run (Wine does not
+start in the container this was written in). It has not been compiled for macOS: nothing in it is specific to
+Linux, but that is all that can be said. `tests/lean-pathb/autograd/run.sh` does the native builds always, the
+Windows cross-build when `x86_64-w64-mingw32-gcc` is there, and the wasm32 run when `WASI_SDK_PATH` and node are.
+
+### Depth without a thread
+
+Without a thread the call's depth is the caller's stack, and in WebAssembly that is the engine's call stack, about a
+megabyte and not ours to enlarge. The first run of the proved autograd inside Pyodide (Emscripten side module,
+loaded with `ctypes`) answered the 20 small cases and then took the interpreter down with "Maximum call stack size
+exceeded" on a CNN with 96x96 feature maps; natively that case needed between 4 and 8 MB. Four causes, each fixed at
+its source:
+
+- **`@[csimp]` was not applied.** The LCNF pipeline of Lean 4.14 does not apply it (the old code generator does), so
+  the exporter compiled the structurally recursive `List.map`: a frame per element. `Export.lean` now sends a call of
+  a constant with a `@[csimp]` replacement to the replacement (`csimpDecls`; `LEAN_PATHB_NOCSIMP=1` turns it off).
+  This is for every Lean program, not the autograd alone. The big CNN went from over 4 MB to under 128 kB.
+- **A function updated n times is n closures.** The adjoints were a `Nat → Option Nat` updated with `upd`; a lookup
+  then walks the chain with a frame per update. They are a list now (`St.tab`, `tabGet`), and `setAdj_adj` says the
+  lookup is the same function, so the proofs changed in three lines.
+- **`bwd` is a fold from the right.** `bwdLoop` is the same sweep over the reversed program, `bwd_eq_bwdTR` proves it
+  equal and is `@[csimp]`, so the compiled code is the loop while `backward_correct` stays a statement about `bwd`.
+- **The unproved walks of `Text.lean`** (`parseLines`, `parseTable`, `codeLines`, ...) built their results as
+  `x :: recursive call`; they use an accumulator now.
+
+`tests/lean-pathb/autograd/run.sh` holds the build without threads to a 256 kB stack for every case, a chain of 3000
+nodes and a table of 50000 entries.
+
+### Size
+
+After depth, time: a chain of 20000 nodes took 85 s, because everything was a list. Measured with gprof on the
+portable C build (`LEANPATHB_WORK=DIR` keeps `out.lcnf`, which names `leanf_K`), the time was in `List.append`, in
+freeing the copies, and in `List.get?`, some ten of each per node. What changed:
+
+- **The parser's state is arrays** (`Parsed.names`, `shapes`, `ops`), with the names also in hash buckets
+  (`index`). The runtime's `Std.HashMap` is an association array, so the buckets are written out in `Text.lean`.
+- **The emitted code is consed** (`St.rcode`, reversed once by `St.code`; `push_code` is the old equation).
+- **The adjoints are an array indexed by value** (`St.tab`, `tabSet`). `tabSet_get` is the law of `upd`, from which
+  `setAdj_adj` and `initSt_adj` follow; nothing else in `Correct.lean` had to change. A list of pairs was searched to
+  its end for every operand met for the first time.
+- **An array is updated in place only when nothing else holds it.** `{ p with names := p.names.push x }` copies,
+  because `p` holds the array while it is pushed to: `addOp` and `setAdj` take the structure apart with a `match`
+  first, and callers read what they need of the old state before extending it (`toShape`). The same for a string: in
+  a `foldl` the text so far is still held by the fold when the function appends to it, so `tableText` is a loop of
+  its own (a 96x96 convolution's tables: 1.8 s before, 0.1 s after).
+
+A gdb breakpoint on the copying branch of `arr_unshare`, run over the 285 distinct programs onnxsim's tests send
+and grouped by caller, is how the copies were found; none is left that happens once per node. Now: 20000 nodes in
+0.3 s, 100000 in 1.5 s, and the output for those 285 programs is byte for byte what it was.
+`tests/lean-pathb/autograd/run.sh` bounds a 20000-node graph with broadcasts and skip connections at 20 s.
+
+## Symbolic dimensions (2026-12-23)
+
+A shape may name a size only known when the program runs: `input x N 16`, and products of such (`N*L`, `8*N`).
+
+- **The proof** (`lean/Autograd/Symbolic.lean`). `backward` copies the dimensions it finds and never computes with
+  one, so it commutes with any renaming of dimensions: `backward_mapDims`, one `simp` per instruction. A symbolic
+  size therefore stands in the shapes as a *code*, a number from `symBase` (10^12) up that means a monomial in the
+  sizes, and the compiled `backward` runs on codes unchanged. The shape check is the part that computes; `wfProgS`
+  checks the coded program -- equalities of shapes on the codes, "is 1" on the number 1, a reshape's entry count on
+  normalized monomials, an index table's axis on a number below the bound -- and `wfProgS_sound` shows it implies
+  `wfProg` for every assignment of sizes. `backward_correct_sym` is the result: for every assignment, the gradient
+  program built once for the codes is, substituted, the one `backward` builds for that run, and `backward_correct`
+  holds for it. No definition of the concrete development changed.
+- **The glue** (`Text.lean`). Dimensions are parsed and printed as monomials (`Parsed.syms`, `monos`); the mean's
+  `recip:` constant is printed as one (`recip:8*N`); `Expand`, `SumTo` and `Reshape` take symbolic targets. What
+  computes with a size refuses a code: a convolution's or a pool's channel and spatial sizes, a kernel, the shape
+  under an `Index` table. A symbolic batch under a convolution is fine, since the tables are per sample.
+- **Conservative on purpose.** Two different symbols are different sizes, and a symbol is not 1: `N` against `M`,
+  or against `5`, does not broadcast. A program that would work when they happen to coincide is refused.
+
+`cases/sym_*.txt` are an MLP, an attention block with an `N*L` reshape and a convolution with a symbolic batch.
+
+## The ONNX slice in, ONNX nodes out (2026-12-23)
+
+The library used to speak a format of its own in both directions, and its caller (onnxsim's `proved_grad.py`) did
+the rest: 900 lines turning ONNX nodes into the program, 600 turning the answer into ONNX nodes. A second caller
+(C++) would have had to do both again. Both now happen here, in the unproved glue beside the proof:
+
+- **`lean/Autograd/Onnx.lean`** reads the slice as it is -- `tensor` (shapes), `ints` (integer constants), `onnx`
+  (nodes with their attributes) -- and makes the program: attributes and their defaults, negative axes, `Reshape`'s 0
+  and -1, index tables for slices, pads, gathers, permutations, concatenations and splits (kept axes for a symbolic
+  batch), windows over three or more axes as a table and a product, an embedding lookup as a product with a one-hot
+  matrix. Tensors it needs in the caller's graph (that one-hot matrix) are nodes the answer starts with.
+- **`lean/Autograd/Emit.lean`** writes the answer as `init` / `node` / `grad` lines, for the wanted gradients only,
+  inside what a gradient graph is allowed (no `Expand`, `Sign` or `Shape`).
+
+A caller serializes the slice and writes down what comes back: onnxsim's bridge went from 2020 lines to 540.
+`cases/onnx_*.txt` are slices as onnxsim's tests send them.
+
+The frontend needed three things for code written with `do` over `Except` in large functions:
+
+- **Instances that reach a lifted lambda as parameters.** An instance bound outside a lambda is hoisted; when the
+  lambda is lifted it becomes a parameter, and in the caller it was a constant that is never a value at run time.
+  `instParams` (Export.lean) finds, from the call sites, which constant each such parameter is, and the function is
+  lowered as if it had bound it. `Except`'s `bind` and `pure` arriving the same way are recognized by their type
+  (`isExceptBindType`), as `StateM`'s already were.
+- **Equality through an instance nobody can name** goes to `leanrt_beq_via`: a derived `DecidableEq` is a closure
+  and is called; one that was a constant has no value, and then numbers and strings are compared as what they are.
+  Before, this path called whatever arrived, which for a constant instance was not a closure.
+- A lambda shared by two functions (`prNode._lam_0` referenced from `prInit`) is refused; the two were given a named
+  helper instead.
+
+## Sizes taken to be equal (2026-12-23)
+
+A slice whose shapes name two sizes that must agree (`[N, 3] + [M, 3]`, a product of `[N, K]` and `[5, 2]`, two
+dimensions ONNX left without a name) was refused: the shape check has to hold for every assignment. With a `unify`
+line the glue takes them to be equal instead and says so: `Text.lean` marks such a refusal with the two sizes
+(`clash`), and `analyzeLoop` (`Emit.lean`) reads one of them as the other from there on and starts again. The answer
+begins with `assume A B` lines, and accepting them is the caller's decision -- two sizes that only broadcast because
+one is 1 at run time are not equal.
+
+The proof is not touched: it is about the program in which the two sizes have one name, and holds for every
+assignment of the names that are left. Covered: broadcasting operands, the inner sizes and batch axes of a matrix
+product, a declared shape against the worked-out one, the kept axes of a `Concat`. A symbol gives way to a number,
+of two symbols the second to the first; `N` against `2*N`, or one product against another, has no such reading and
+stays refused. Cases: `unify_*.txt`, `err_unify_*.txt`.
+
+## Parts of an axis whose size is not known (2026-12-23)
+
+`logits[:, :-1]` with a symbolic length was refused: the gradient of a slice was an index table, which needs numbers.
+Two instructions now do without one, `drop` (leave out the first `b` and last `e` places of an axis, `n` are left) and
+its adjoint `pad` (zeros in their place). `dot_drop1` is the whole argument, one sum split in three, and it asks
+nothing of the sizes. They are used along a symbolic axis only: a slice of a known size still goes through a table, so
+no static answer changed.
+
+- **Sizes.** What is left of `L` is written `L-1`, also accepted in a shape. In the shape check a size is another one
+  plus and less a number (`Shift`, `moreBy`); of `b`, `n` and `e` one may be such a size (`addsUp`), and
+  `backward_correct_sym` holds for the runs in which it is (`ShiftsHold`: `L` is at least 1 for `L-1`).
+- **Printing.** A `drop` is an ONNX `Slice`, its bounds counted from the ends that are numbers. A `pad` is a `Pad`
+  when both amounts are, else a `Concat` with zeros, whose size is read off a tensor that has it (`symVector`, which
+  now also makes `L-3` out of `L`).
+- **On top of that:** `x[:, -3:]`, one place (`x[:, 0]`), a `Gather` of several constant places (the stretch they are
+  in, then a table), `Concat` with one operand of unknown size, `Split` before a symbolic axis.
+- **Names that say nothing.** Shape inference makes a name up for such a size (`unk__0`). A name no input of the slice
+  has is read as what the program works out there (`translateOpen`); a name an input has is a claim, and is checked.
+- **Still refused:** two unknown sizes along the axis of a `Concat` (a slice back would have no constant bound), steps,
+  and windows.
+
+Cases: `sym_next_token`, `sym_first_three`, `sym_last_three`, `sym_pick_first_last`, `sym_gather_some`, `sym_concat`,
+`sym_pad_slice`, `sym_made_up_name`, `unify_shifted`, `err_sym_concat_two`.

@@ -156,6 +156,78 @@ converter's or optimizer's state). In a small module it is the e-graph's saturat
 interval and known-bits steps). pathb-ssa.rb, pathb-egraph.rb and pathb-ssa-qbe.rb still run in the script worlds and
 the native mrbbc build (`tests/pathb-ssa/run.sh` with the rebuilt `build/mrbbc-scripts/pathb-ssa`, `tests/mrb-mrbbc`).
 
+### The compiled helper on a large module
+
+`PATHB_SSA_TIMES=wall` prints the phases of the compiled helper too (without the collector's counts, which it does not have). For the
+20.8 MB of optimized IR of `nfcast_nodes.cpp`, as one module, byte-identical assembly:
+
+| | Time | Peak memory |
+|---|---:|---:|
+| before | 11.4 s | 665 MB |
+| a byte loop for the reader; each form is dropped after its last use | 9.5 s | 308 MB |
+| core constants read once (`scripts/nfcxx-mrbbc-core-consts.txt`) | 9.1 s | about the same |
+
+- `read_bytes` reads the text with `getbyte` and looks a token of at most 7 bytes up by the number its bytes make, with no String. A text
+  with a token that `TOKEN_RE` treats specially goes to the regex (`scan_forms`). It is faster under CRuby too (0.86 to 0.69 s for 8 MB).
+- `convert_module` cuts a function's form to its name once it is converted, and the e-graph pass drops each converted function.
+
+What is left: the e-graph 3.4 s, the conversion 2.2 s, the emitter 1.9 s, the reader 0.8 s. The first three still walk nested Arrays.
+
+### The e-graph on flat arrays
+
+The first part of moving this stage to flat arrays (as `pathb-ir-flat.rb` did for the IR passes): the graph itself, in
+`PathbEgraph::Optimizer`. The functions are nested forms still, before and after it.
+
+- A node and the class made with it have one number, and each of their properties is an array with that index (`@nop`, `@nk0`,
+  `@cval`, `@ivlo`...). An operator and a type are numbers too (`OP_IDS`, `TYPE_IDS`), so a rule compares numbers where it compared
+  strings or printed two types, and the ranges of operators say which rules a node has.
+- A class's nodes are a list through `@mnext`: a merge links two lists, and undoing it cuts the link. The undo trail is one array of
+  integers, four to an entry. The end of a scope sets the node count back; a new node sets all of its properties.
+- Interval and known-bits queries leave their answer in two instance variables, not in a new pair.
+- What a join needs of its predecessors is one table for each (`snapshot_pred`), not five hashes.
+
+The passes after the graph no longer repeat work: `apply_subst` returns when nothing was replaced since its last run, phi arguments
+are only pruned after an edge went away, dead phis are found with no hash for each instruction, and a loop's body is a set.
+
+Seconds in the compiled helper, before / after, for three of 40 parts of `sqlite3.c` (byte-identical IL for all 40, and for 12 parts of
+`nfcast_nodes.cpp`):
+
+| | part 0 | part 13 | part 30 |
+|---|---:|---:|---:|
+| e-graph | 0.56 / 0.34 | 0.45 / 0.30 | 0.70 / 0.39 |
+| the stage without QBE | 1.15 / 0.89 | 0.71 / 0.59 | 1.25 / 0.92 |
+
+What is left there is walks over the forms.
+
+### The converter and the emitter
+
+The functions are nested forms still, but no phase copies them any more, and what a phase knows about a function is in arrays.
+
+- **No forms between the phases.** `Converter#parts` gives the e-graph the converter's own blocks (`optimize_converted` in
+  `pathb-ssa-build`), and `emitter_form` puts the optimized blocks' instructions into the emitter's form as they are. Before, each
+  function was made into a form and copied token by token twice (`reform`). Each function is optimized right after its conversion.
+  The Rust route's extensions (`pathb-function-cache.rb`, `pathb-ssa-parallel.rb`) take the forms between the two phases: they set
+  `$ssa_form_hooks`, and the driver then works as before. `PATHB_SSA_REFORM_CHECK=1` compares both ways with the text.
+- **The converter** numbers its variables (the registers a `set` assigns, then the promoted slots). The renaming stacks, the phis, the
+  dominator tree and the frontiers are arrays by variable or block. A form in which the renaming replaces nothing is used as it is, not
+  copied. The renaming walk numbers the blocks as it enters and leaves them, so `verify` tests dominance with two comparisons, not a walk
+  up the tree. A slot is looked up by its quoted name, with no string made for each use.
+- **The emitter** walks a function once for all the questions about the whole of it (`scan_form`: `FnFacts` and `ModuleFacts`): its
+  direct callees, the largest asm-block, exception tables, lifetimes, the module's volatile operations, address cells and wide
+  constants. Each of these had a walk of its own, about ten. The facts are in the context's `:facts`, not in its `:link`, which the
+  function cache takes into its keys.
+
+Seconds in the compiled helper, before the e-graph's change / after it / now (the same parts, the IL byte-identical, also with `--asan`,
+`--safe`, `--profile`, `--debug-lines`, `--pic`, `--no-pie` and for the other targets):
+
+| | part 0 | part 13 | part 30 |
+|---|---:|---:|---:|
+| conversion | 0.18 / 0.18 / 0.09 | 0.10 / 0.10 / 0.07 | 0.32 / 0.31 / 0.17 |
+| emitter (functions) | 0.13 / 0.15 / 0.10 | 0.10 / 0.12 / 0.06 | 0.18 / 0.17 / 0.10 |
+| the stage without QBE | 1.15 / 0.90 / 0.66 | 0.71 / 0.56 / 0.42 | 1.25 / 0.97 / 0.63 |
+
+The e-graph is again the largest phase (40% to 60%).
+
 ### A C port (estimate)
 
 The hottest phase is now the e-graph pass (2.3 of 5.5 s in `eh_libstdcxx_throw`, about 40% of a small module's time),

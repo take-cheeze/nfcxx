@@ -1,12 +1,19 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# mrbbc-used-builtins.rb PROGRAM.ir [RUNTIME_DIR]: the codes of the builtins a lowered program can reach through the
-# runtime's dispatchers, as a header to compile the runtime with (-include). For a dispatcher that every call of the
+# mrbbc-used-builtins.rb [--literal-respond-to] PROGRAM.ir [RUNTIME_DIR]: the codes of the builtins a lowered program can
+# reach through the runtime's dispatchers, as a header to compile the runtime with (-include). For a dispatcher that every call of the
 # program gives a constant code, MRBBC_USED_<NAME>(c) is whether c is one of those codes or of the codes the runtime's own
 # sources (RUNTIME_DIR, default tests/mrbbc/runtime: mrbrt*.c and mruby_compat) pass it; mrbrt.c raises NotImplementedError
 # for any other code, so the compiler drops their cases ("the builtin codes of the program" in mrbrt.c). A dispatcher
 # that the program calls with a computed code gets no macro, and keeps all of its codes.
+#
+# By the program's symbols (its symbol table's names: what a name the program wrote can be; a name it makes at run time is
+# not among them): MRBBC_USED_BY_NAME_<ID>, whether it has the name of a builtin that only a name reaches (BY_NAME in the
+# runtime's sources), and MRBBC_CORE_METHODS_CUT, mrbbc_core_methods.inc's table with only those names (CORE_LISTS).
+#
+# --literal-respond-to: the program asks a core value respond_to? only of names it wrote, so the cut table answers; one
+# made at run time (to_sym, a String) raises NotImplementedError. Without it, a program with a respond_to? links the whole table.
 #
 # A runtime call whose code is not a constant must be one this script knows forwards a code the dispatcher was already
 # given (FORWARDS); any other aborts, so a new one is looked at before a build can drop a code it passes.
@@ -18,8 +25,12 @@ DISPATCHERS = {
   'mrbbc_send1_more' => [3, 'SEND1_MORE'],
   'mrbbc_blk_misc' => [5, 'BLK_MISC'],
   'mrbbc_iter' => [3, 'ITER'],
-  'mrbbc_core_more' => [5, 'CORE_MORE']
+  'mrbbc_core_more' => [5, 'CORE_MORE'],
+  'mrbbc_reflect' => [3, 'REFLECT']
 }.freeze
+
+# a dispatcher's other entries in the IR (the same arguments)
+ENTRIES = { 'mrbbc_reflect_u' => 'mrbbc_reflect' }.freeze
 
 # [dispatcher, the function the call is in, the code's expression]: calls that pass on a code the dispatcher (or the
 # function that called this one with it) was given, so the code is already one of the dispatcher's
@@ -32,7 +43,8 @@ FORWARDS = [
   %w[mrbbc_send1_more mrbbc_send1_more which],
   %w[mrbbc_blk_misc mrbbc_blk_misc which],
   %w[mrbbc_iter mrbbc_iter method],
-  %w[mrbbc_core_more mrbbc_core_more which]
+  %w[mrbbc_core_more mrbbc_core_more which],
+  %w[mrbbc_reflect mrbbc_reflect_u which]
 ].freeze
 
 # The argument texts of the call that starts with its open parenthesis at s[i]: split at the top-level commas (C) or
@@ -63,8 +75,9 @@ def split_args(s, i, sep)
   [args, j + 1]
 end
 
-abort "usage: #{$PROGRAM_NAME} PROGRAM.ir [RUNTIME_DIR]" unless [1, 2].include?(ARGV.size)
-ir = File.read(ARGV[0])
+literal_respond_to = !ARGV.delete('--literal-respond-to').nil?
+abort "usage: #{$PROGRAM_NAME} [--literal-respond-to] PROGRAM.ir [RUNTIME_DIR]" unless [1, 2].include?(ARGV.size)
+ir = File.binread(ARGV[0]) # (split_args reads it a character at a time, which UTF-8 makes slow)
 rt = ARGV[1] || File.expand_path('../tests/mrbbc/runtime', __dir__)
 
 used = Hash.new { |h, k| h[k] = [] }
@@ -84,9 +97,11 @@ ir_for_scan.scan(/\(call \S+ &"(mrbbc_[a-z0-9_]+)" /) do
     end
     next
   end
+  at = Regexp.last_match.begin(0)
+  name = ENTRIES.fetch(name, name)
   next unless DISPATCHERS.key?(name)
 
-  args, = split_args(ir_for_scan, Regexp.last_match.begin(0), ' ')
+  args, = split_args(ir_for_scan, at, ' ')
   arg = args[DISPATCHERS[name][0] + 3] # after call, the type and the callee
   if arg =~ /\A\(const (?:int|long) (-?\d+)\)\z/
     used[name] << Regexp.last_match(1).to_i
@@ -94,16 +109,20 @@ ir_for_scan.scan(/\(call \S+ &"(mrbbc_[a-z0-9_]+)" /) do
     dynamic[name] = true
   end
 end
-DISPATCHERS.each_key do |name|
+(DISPATCHERS.keys + ENTRIES.keys).each do |name|
   abort "#{ARGV[0]}: #{name} is taken as a value" if ir.scan(/&"#{name}"/).size != ir.scan(/\(call \S+ &"#{name}" /).size
 end
 # the symbols of the program: a Symbol block (&:name) of a zero-argument builtin is mrbbc_send0 by its name (yield_symbol)
 symbols = ir.scan(/\(data "mrbbc_sym\d+" .*?\(string "(.*?)\\000"\)\)/).flatten
+# (--sym-ids: the names are one blob, each ended by a NUL)
+ir.scan(/\(data "mrbbc_symblob" .*?\(string "(.*?)"\)\)/) { |blob,| symbols.concat(blob.split('\\000')) }
 
 srcs = Dir["#{rt}/mrbrt*.c"] + Dir["#{rt}/mruby_compat/*.{h,cpp}"]
 abort "#{rt}: no runtime sources" if srcs.empty?
+by_name = Hash.new(false)
 srcs.sort.each do |path|
   text = File.read(path)
+  text.scan(/\bBY_NAME\(\w+, (\w+), "([^"]+)"\)/) { |id, n| by_name[id] ||= symbols.include?(n) }
   lines = text.lines
   func_at = [] # the top-level function each line is in
   cur = nil
@@ -132,6 +151,11 @@ srcs.sort.each do |path|
         used[name] << 'MRBBC_M_CLONE' if fn == 'mrbbc_send_zero_dyn' && symbols.include?('clone')
         table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in yield_symbol"
         table.scan(/\{"([^"]+)", (MRBBC_M_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
+      elsif fn == 'mrbbc_send1_dyn' && code =~ /\A(\w+)\[t\]\.which\z/
+        # a by-name table of mrbbc_send1_dyn (a send, an inject or an alias of a name known at run time): the names the
+        # program has as symbols
+        table = text[/\b#{Regexp.last_match(1)}\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no #{Regexp.last_match(1)} table in mrbbc_send1_dyn"
+        table.scan(/\{"([^"]+)", (MRBBC_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
       elsif FORWARDS.include?([name, fn, code])
         next
       else
@@ -183,3 +207,24 @@ time_used = ir.include?('"Time\\000"') ||
             ir.include?('"birthtime\\000"')
 puts "#define MRBBC_USED_COMPLEX #{cpx_used ? 1 : 0}"
 puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"
+puts '#define MRBBC_USED_BY_NAME 1'
+by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1 : 0}" }
+# mrbbc_core_methods.inc's table, each list cut down to the program's symbols (a class keeps its line and its ancestors).
+# Not for a program that asks by a name that may be made at run time: it links the whole table, which answers every name.
+# With --literal-respond-to, respond_to? is no such question: MRBBC_LITERAL_RESPOND_TO has it refuse a name that is not in
+# the program's symbol table (which the IR must have, --sym-ids).
+respond_code = File.read(File.join(rt, 'mrbrt.h'))[/enum mrbbc_reflection \{(.*?)\}/m, 1].to_s.split(',').map(&:strip).index('MRBBC_R_RESPOND_TO')
+whole = ir =~ /\(call \S+ &"mrbbc_(?:mod_query|send_fail_dyn|find_no_name)(?:_u)?" / ||
+        (!literal_respond_to && (ir =~ /\(call \S+ &"mrbbc_respond_to(?:_u)?" / || by_name['RESPOND_TO'] ||
+                                 dynamic['mrbbc_reflect'] || used['mrbbc_reflect'].include?(respond_code)))
+lists = File.join(rt, 'mrbbc_core_methods.inc')
+if File.exist?(lists) && !whole
+  rows = File.read(lists).scan(/^    "([^"\\ ]+)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"\n    "(.*?)\\0"$/)
+  abort "#{lists}: no lines" if rows.empty?
+  if literal_respond_to
+    abort "#{ARGV[0]}: --literal-respond-to needs the symbol table of --sym-ids" unless ir.include?('&"mrbbc_symtab_init')
+    puts '#define MRBBC_LITERAL_RESPOND_TO 1'
+  end
+  cut = ->(names) { (names.split & symbols).map { |n| "#{n} " }.join }
+  puts "#define MRBBC_CORE_METHODS_CUT #{rows.map { |cls, own, up, undefined| "\"#{cls}\\0 #{cut.(own)}\\0#{up}\\0 #{cut.(undefined)}\\0\"" }.join(' ')}"
+end

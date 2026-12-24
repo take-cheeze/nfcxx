@@ -24,8 +24,95 @@ struct GcObj {
   std::uint8_t marked = 0;
 };
 
+struct Str;
+
+// A string's UTF-16 text. The concatenation of two long strings is kept as its halves (ROPE) and joined the first time
+// the text is read, so that appending in a loop does not copy the whole string each time.
+struct StrText {
+  mutable std::u16string v;
+  mutable Str *left = nullptr, *right = nullptr;
+  mutable std::size_t n = 0;  // the length, while the halves are not joined
+  StrText() {}
+  StrText(std::u16string x) : v(std::move(x)) {}
+  StrText& operator=(std::u16string x) {
+    v = std::move(x);
+    left = right = nullptr;
+    return *this;
+  }
+  void join() const;  // nfcast_js_obj.cpp
+  const std::u16string& get() const {
+    if (left) join();
+    return v;
+  }
+  operator const std::u16string&() const { return get(); }
+  operator std::u16string_view() const { return get(); }
+  std::size_t size() const { return left ? n : v.size(); }
+  std::size_t length() const { return size(); }
+  bool empty() const { return size() == 0; }
+  char16_t operator[](std::size_t i) const { return get()[i]; }
+  char16_t back() const { return get().back(); }
+  char16_t front() const { return get().front(); }
+  std::u16string::const_iterator begin() const { return get().begin(); }
+  std::u16string::const_iterator end() const { return get().end(); }
+  const char16_t* data() const { return get().data(); }
+  const char16_t* c_str() const { return get().c_str(); }
+  template <class... A>
+  std::u16string substr(A&&... a) const {
+    return get().substr(std::forward<A>(a)...);
+  }
+  template <class... A>
+  int compare(A&&... a) const {
+    return get().compare(std::forward<A>(a)...);
+  }
+  int compare(const StrText& o) const { return get().compare(o.get()); }
+  template <class... A>
+  std::size_t find(A&&... a) const {
+    return get().find(std::forward<A>(a)...);
+  }
+  template <class... A>
+  std::size_t rfind(A&&... a) const {
+    return get().rfind(std::forward<A>(a)...);
+  }
+  template <class... A>
+  std::size_t find_first_of(A&&... a) const {
+    return get().find_first_of(std::forward<A>(a)...);
+  }
+  template <class... A>
+  std::size_t find_first_not_of(A&&... a) const {
+    return get().find_first_not_of(std::forward<A>(a)...);
+  }
+};
+inline bool operator==(const StrText& a, const StrText& b) { return a.get() == b.get(); }
+inline bool operator!=(const StrText& a, const StrText& b) { return a.get() != b.get(); }
+inline bool operator<(const StrText& a, const StrText& b) { return a.get() < b.get(); }
+template <class T>
+bool operator==(const StrText& a, const T& b) {
+  return a.get() == b;
+}
+template <class T>
+bool operator!=(const StrText& a, const T& b) {
+  return a.get() != b;
+}
+template <class T>
+bool operator==(const T& a, const StrText& b) {
+  return a == b.get();
+}
+template <class T>
+bool operator!=(const T& a, const StrText& b) {
+  return a != b.get();
+}
+inline std::u16string operator+(const StrText& a, const StrText& b) { return a.get() + b.get(); }
+template <class T>
+std::u16string operator+(const StrText& a, const T& b) {
+  return a.get() + b;
+}
+template <class T>
+std::u16string operator+(const T& a, const StrText& b) {
+  return a + b.get();
+}
+
 struct Str : GcObj {
-  std::u16string s;
+  StrText s;
   std::uint32_t hash = 0;
   bool atom = false;  // interned: property keys are atoms, compared by pointer
 };
@@ -101,6 +188,7 @@ struct Array : Object {
   std::vector<Value> elems;
   bool sparse = false;  // some index properties are in `props`: accessors, or data with attributes
   bool frozen = false;  // Object.freeze: the elements and the length are read-only
+  bool fixed_len = false;  // the length is read-only: no element past it can be added
   bool sealed = false;  // Object.seal: the elements cannot be deleted
 };
 
@@ -160,7 +248,13 @@ enum Op : std::uint8_t {
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
   X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(TO_OBJECT) \
-  X(ADELEG_CALL) X(ADELEG_END) X(ADELEG_CAUGHT)
+  X(ADELEG_CALL) X(ADELEG_END) X(ADELEG_CAUGHT) \
+  X(JF_LT) X(JF_LE) X(JF_GT) X(JF_GE) X(INC_LOCAL) X(INC_CELL) X(TO_KEY) X(GDECL) X(INIT_LEX) X(IS_THROW) X(DELETE_GLOBAL)                                                      \
+  /* Fused pairs (Compiler::fuse): the first instruction of a pair, rewritten to do the work of both when that needs no  \
+     more than a look at the operands; the second one stays where it was and is skipped then, and run as it is otherwise. */ \
+  X(PUT_LOCAL) X(GET_LOCAL2) X(LOCAL_PROP) X(LOCAL_METHOD) X(THIS_PROP)                                                      \
+  X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT)         \
+  X(AOT) /* an entry of the function's lowered code (FuncAot), written over the instruction that was there */
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -179,6 +273,23 @@ struct UpvalDesc {
   int index;
 };
 
+struct FuncProto;
+struct Frame;
+struct StateImpl;
+
+// Lowered code (nfcast_js_aot.hpp): a C++ function that runs a frame from the instruction AT until control leaves it.
+enum AotExit : int {
+  A_INTERP,  // the evaluator runs the instruction at f->pc (the original one, where an entry was written over it)
+  A_RELOAD,  // another frame is on top: go on there
+  A_THROW,   // an exception is pending
+  A_RETURN   // the function returned aot_ret
+};
+typedef int (*AotFn)(StateImpl& I, Frame* f, int at);
+struct FuncAot {
+  AotFn fn = nullptr;
+  std::vector<std::uint8_t> ops;  // the original opcodes
+};
+
 struct FuncProto : GcObj {
   std::vector<Ins> code;
   std::vector<int> lines;  // per instruction
@@ -195,12 +306,14 @@ struct FuncProto : GcObj {
   bool strict = false;
   bool is_script = false;
   bool is_generator = false, is_async = false;
+  bool plain = false;  // PLAIN_CALL
   // A call written `eval(...)`: the variables in scope there, for the code a direct eval compiles against them.
   struct EvalSite {
     std::vector<int> names;        // consts
     std::vector<UpvalDesc> where;  // each name's cell: a local slot of this function, or one of its upvalues
     std::vector<std::uint8_t> kinds;
     bool global_code = false, in_function = false, super_prop = false;
+    std::unordered_map<std::u16string, FuncProto*> cache;  // EVAL_CACHE: what the site has evaluated, compiled (a damage formula, over and over)
     std::vector<int> param_names;  // a site in a parameter's default: the names a `var` of the eval may not take
   };
   std::vector<EvalSite> eval_sites;
@@ -209,6 +322,7 @@ struct FuncProto : GcObj {
   std::shared_ptr<std::string> referrer;  // the file an import() in this code is relative to (an eval's code: its caller's)
   std::shared_ptr<std::string> source;  // with src_pos / src_end, the function's text for toString
   int src_pos = -1, src_end = -1;
+  std::unique_ptr<FuncAot> aot;  // set when a registered table has this function's code
 };
 
 struct Ast;
@@ -243,6 +357,10 @@ struct Function : Object {
 enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF };
 
 // A compiled regular expression (nfcast_js_regex.cpp).
+// The most elements an array holds (dense: 1 GB of them): more is a RangeError, not a failed allocation.
+constexpr std::uint32_t kMaxElems = 1u << 26;
+constexpr std::size_t kMaxStr = std::size_t(1) << 28;  // a string's length
+
 struct RegexProg;
 // Null with ERR set when PATTERN / FLAGS is not a regular expression.
 RegexProg* regex_compile(const std::u16string& pattern, const std::u16string& flags, std::string& err);
@@ -251,6 +369,7 @@ int regex_groups(const RegexProg* p);  // with group 0
 const std::vector<std::pair<std::u16string, int>>& regex_names(const RegexProg* p);
 // A match starting exactly at AT: CAPS gets each group's start and end (-1: it did not take part).
 bool regex_match(const RegexProg* p, const std::u16string& s, std::size_t at, std::vector<int>& caps);
+bool regex_search(const RegexProg* p, const std::u16string& s, std::size_t from, bool sticky, std::vector<int>& caps);
 
 struct ArrayBufferObj : Object {
   std::vector<std::uint8_t> bytes;
@@ -258,6 +377,9 @@ struct ArrayBufferObj : Object {
   bool shared = false;     // a SharedArrayBuffer: it grows instead of resizing and is never detached
   double max_length = -1;  // resizable up to this many bytes; -1: fixed
 };
+
+// The element kinds of a typed array; the last two hold BigInts.
+enum TaKind : std::uint8_t { K_I8, K_U8, K_U8C, K_I16, K_U16, K_I32, K_U32, K_F32, K_F64, K_F16, K_I64, K_U64, K_COUNT };
 
 struct TypedArrayObj : Object {
   ArrayBufferObj* buf = nullptr;
@@ -283,6 +405,10 @@ struct RegexObj : Object {
   Str *source = nullptr, *flags = nullptr;
 };
 
+// What OP_GDECL does with a top-level name of a script (GlobalDeclarationInstantiation): first the checks of every name,
+// then the bindings.
+enum GlobalDecl { GD_CHECK_LEX, GD_CHECK_VAR, GD_CHECK_FUNC, GD_LET, GD_CONST, GD_VAR, GD_EVAL_VAR, GD_ANNEX_B, GD_EVAL_ANNEX_B };
+
 // A generator, or the activation of an async function: its frame while it is not running.
 enum GenState : std::uint8_t { G_START, G_SUSPENDED, G_RUNNING, G_DONE };
 
@@ -298,6 +424,7 @@ struct GenObj : Object {
   Value thisv, new_target;
   GenState state = G_START;
   bool is_async = false;    // an async function: `await` suspends it, its completion settles `resolve` / `reject`
+  bool raw = false;         // what yield* passes on is the delegate's own result object
   bool delegating = false;  // suspended in yield*: the delegate is the top of `stack`
   int delegate_exit = 0;
   Value ret;                // the value of a return() making its way out through finally blocks
@@ -354,6 +481,36 @@ struct StateImpl {
 
   // ---- heap ----
   GcObj* heap = nullptr;
+  // The C stack used since the host entered the State (State::max_c_stack). The outermost CEntry is where that was.
+  std::uintptr_t c_origin = 0;
+  static std::uintptr_t c_here() {
+#if defined(__GNUC__) || defined(__clang__)
+    return reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+#else
+    volatile char probe = 0;
+    return reinterpret_cast<std::uintptr_t>(&probe);
+#endif
+  }
+  std::size_t c_stack_used() const {
+    if (!c_origin) return 0;
+    std::uintptr_t at = c_here();
+    return at > c_origin ? at - c_origin : c_origin - at;
+  }
+  bool c_stack_low() const { return c_stack_used() > S.max_c_stack; }
+  std::size_t c_stack_room() const {
+    std::size_t used = c_stack_used();
+    return used < S.max_c_stack ? S.max_c_stack - used : 1;
+  }
+  struct CEntry {
+    StateImpl& I;
+    bool outermost;
+    explicit CEntry(StateImpl& i) : I(i), outermost(!i.c_origin) {
+      if (outermost) I.c_origin = c_here();
+    }
+    ~CEntry() {
+      if (outermost) I.c_origin = 0;
+    }
+  };
   std::size_t nobjs = 0, gc_threshold = 20000;
   std::size_t str_bytes = 0;  // of the strings made since the last collection: a few large ones are due one too
   bool gc_pending = false;
@@ -385,6 +542,26 @@ struct StateImpl {
   std::vector<std::pair<std::string, Object*>> error_protos;  // "TypeError" -> TypeError.prototype
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
          *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
+  Symbol* sym_stack = nullptr;  // ERROR_STACK: the private name an error's trace is kept under
+  Symbol* sym_rawjson = nullptr;  // marks what JSON.rawJSON made: the serializer writes its text as it is
+  // THROWER: %ThrowTypeError%, and the accessor made of it that every strict arguments object has as `callee`.
+  Function* thrower = nullptr;
+  Accessor* thrower_acc = nullptr;
+  // SCRIPT_LEX: the scripts' top-level let, const and class: names all scripts see that are not the global object's
+  // properties. A value still uninit is in its dead zone; a const has no P_WRITABLE. Entries are never removed.
+  Object* lexicals = nullptr;
+  Object* array_fn = nullptr;  // the Array constructor
+  Value array_values;  // Array.prototype.values, an arguments object's Symbol.iterator
+  bool compiling_prelude = false;  // see DIRECT_CALL (nfcast_js_compile.cpp)
+  // PLAIN_PROTOS: whether Array.prototype and Object.prototype have no indexed property, so that a store to an
+  // array's hole or just past its end cannot meet a setter. objproto_gen counts the changes to Object.prototype's list.
+  std::uint32_t objproto_gen = 1, objproto_seen = 0;
+  bool objproto_indexed = false;
+  bool plain_protos();
+  bool global_decl(Str* name, int what);  // GlobalDecl
+  Str *a_caller = nullptr, *a_arguments = nullptr;
+  // what generator, async and async generator functions inherit from (%GeneratorFunction.prototype% and the like)
+  Object *generator_function_proto = nullptr, *async_function_proto = nullptr, *async_generator_function_proto = nullptr;
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
   Object *generator_proto = nullptr, *async_generator_proto = nullptr, *regexp_proto = nullptr;
   Symbol* sym_match = nullptr;
@@ -398,7 +575,7 @@ struct StateImpl {
   Str *a_length, *a_prototype, *a_constructor, *a_name, *a_message, *a_stack, *a_toString, *a_valueOf, *a_next, *a_done,
       *a_value, *a_get, *a_set, *a_enumerable, *a_configurable, *a_writable, *a_empty, *a_undefined, *a_null, *a_true,
       *a_false, *a_object, *a_function, *a_number, *a_string, *a_boolean, *a_symbol, *a_callee, *a_toJSON, *a_proto,
-      *a_index, *a_input, *a_cause, *a_join;
+      *a_index, *a_lastIndex, *a_groups, *a_input, *a_cause, *a_join;
 
   // ---- nfcast_js_obj.cpp: heap, strings, properties, conversions ----
   void link(GcObj* o, GcKind k);
@@ -411,6 +588,12 @@ struct StateImpl {
   Object* new_object(Object* proto);
   Object* new_object() { return new_object(object_proto); }
   Array* new_array(std::size_t n = 0);
+  Str* new_rope(Str* a, Str* b);  // a + b, joined when read
+  Str* key_name(const Key& k, const char* prefix);
+  std::unordered_map<std::u16string, RegexProg*> regex_cache;
+  RegexProg* regex_cached(const std::u16string& pattern, const std::u16string& flags, std::string& err);
+  void regex_cache_clear();
+  std::vector<std::pair<Str*, GcObj*>> rx_orig;  // see PRISTINE (nfcast_js_regex.cpp)
   Function* new_function(std::uint8_t kind);
   Function* new_native(const char* name, NativeFn fn, int length, void* data = nullptr);
   Function* new_closure(FuncProto* p);
@@ -424,7 +607,18 @@ struct StateImpl {
   void free_obj(GcObj* o);
 
   // Own properties by atom (no index keys, no specials).
+  Value aot_ret;  // what lowered code returned (A_RETURN), and its slow paths' results (nfcast_js_aot.hpp)
+  bool aot_binary(int op, Value a, Value b);  // OP_ADD and the relational operators in full: into aot_ret; false: threw
+  Function* make_closure(Frame* f, int proto);  // OP_CLOSURE
+  Str* type_name(Value v);                      // OP_TYPEOF
   Prop* find_own(Object* o, GcObj* key);
+  // A typed array's key that is a number's text ("1.5", "-0", "NaN", an index past 2^32) without being a valid index:
+  // an element the array has not and never will, not a property (CanonicalNumericIndexString).
+  bool ta_no_element(Object* o, const Key& k);
+  // OP_GET_PROP / OP_SET_PROP on an object when a look at its properties (and, to read, its prototypes') settles it;
+  // false: the general path. SITE is the instruction, whose `b` remembers where the receiver had the property.
+  bool get_named(Object* o, Str* name, Ins* site, Value& out);
+  bool set_named(Object* o, Str* name, Ins* site, Value v);
   Prop* add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags);
   void remove_prop(Object* o, GcObj* key);
   void set_data(Object* o, Str* key, Value v, std::uint8_t flags = P_ALL);  // define or overwrite, for setup code
@@ -488,7 +682,7 @@ struct StateImpl {
   // Defines or redefines an own property (Object.defineProperty without the validation of the old attributes).
   bool define_own(Object* o, const Key& k, Value v, std::uint8_t flags);
   bool own_keys(Object* o, std::vector<Value>& out, bool only_enumerable, bool strings, bool symbols);  // false: a proxy's trap threw
-  bool set_array_length(Array* a, Value v);
+  bool set_array_length(Array* a, Value v, bool& ok);  // OK: false when it had to stop at an element that cannot go, or is read-only
   Object* proto_of(Value v);  // where the lookup of a primitive's properties starts; null for undefined / null
 
   // Conversions; a bool result is false when JavaScript threw.
@@ -538,13 +732,13 @@ struct StateImpl {
 
   // ---- nfcast_js_compile.cpp ----
   // The script's code, or null with the SyntaxError pending.
-  FuncProto* compile(std::string_view src, std::string_view filename);
+  FuncProto* compile(std::string_view src, std::string_view filename, bool is_eval = false);
   std::vector<Module*> modules;  // every module loaded (nfcast_js_module.cpp), kept for the State's life
   void mark_modules();
   void free_modules();
   bool compile_module(std::string_view src, std::string_view filename, Ast& ast, ModuleCode& out);
   // The code of a direct eval at SITE of CALLER: a function whose upvalues are the site's variables, in the site's order.
-  FuncProto* compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site);
+  FuncProto* compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site, bool& keep);
 
   // ---- nfcast_js_vm.cpp ----
   void ensure_stack();
@@ -595,6 +789,12 @@ void init_lib_module(StateImpl& I);
 // nfcast_js_unicode.cpp: the data of \p{...}, present when built with naraku's tables.
 bool unicode_tables();
 bool unicode_property(const std::string& name, std::vector<std::pair<std::uint32_t, std::uint32_t>>& out);
+bool unicode_string_property(const std::string& name, std::vector<std::u32string>& out);
+bool unicode_id(std::uint32_t c, bool start);
+std::uint32_t regex_canon(std::uint32_t c, bool unicode);
+const std::vector<std::pair<std::uint32_t, std::uint32_t>>& regex_case_pairs(bool unicode);
+std::u16string string_to_case(const std::u16string& s, bool upper);
+bool unicode_normalize(const std::u16string& s, bool compat, bool composed, std::u16string& out);
 // nfcast_js_regex.cpp: RegExp (after the generics object exists).
 void init_lib_regex(StateImpl& I);
 // nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.
@@ -608,6 +808,18 @@ std::string utf16_to_utf8(std::u16string_view s);
 std::u16string utf8_to_utf16(std::string_view s);
 std::uint64_t hash_value(Value v);  // for Map / Set keys (SameValueZero)
 const char* op_name(int op);
+// How an instruction moves the value stack: FALL to the next one, JUMP to its target `a` when it JUMPS.
+void op_effect(const Ins& in, int& fall, int& jump, bool& jumps, bool& terminal);
+// Called with every function when it is compiled, before its instructions are fused (the lowering tool's hook).
+extern void (*compile_observer)(StateImpl& I, FuncProto* p);
+bool aot_attach(FuncProto* p);  // nfcast_js_aot.cpp: true when a registered table has it
+
+// ToInt32 of a number: the value itself when it is in range, else modulo 2^32 (NaN and the infinities give 0).
+std::int32_t num_to_int32_slow(double d);
+inline std::int32_t num_to_int32(double d) {
+  if (d >= -2147483648.0 && d <= 2147483647.0) return static_cast<std::int32_t>(d);
+  return num_to_int32_slow(d);
+}
 
 inline bool is_index_num(double d, std::uint32_t& i) {
   if (d >= 0 && d < 4294967295.0) {

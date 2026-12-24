@@ -313,6 +313,31 @@ opt --inline --inline-trace tiers.ir 2> "$out/cap_trace.txt" > "$out/cap_out.ir"
 if diff -q <(opt --inline tiers.ir) "$out/cap_out.ir" > /dev/null && cut -f2,3 "$out/cap_trace.txt" | grep -qx $'cap40:0:second>mid#1\t1' \
    && cut -f2,3 "$out/cap_trace.txt" | grep -qx $'cap16:0:second>mid#1\t0'; then
   echo "default heuristic trace: ok"; else echo "default heuristic trace: FAIL"; fail=1; fi
+# --big-caller=N: a caller over N nodes takes only tiny callees (here every caller is over it); without it both are inlined
+opt --inline --big-caller=1 --report tiers.ir > "$out/bigc.ir" 2> "$out/bigc.err" || fail=1
+opt --inline tiers.ir > "$out/bigc0.ir" || fail=1
+if grep -q '(call int &"mid"' "$out/bigc.ir" && grep -q 'caller over --big-caller' "$out/bigc.err" && ! grep -q '(call int &"mid"' "$out/bigc0.ir"; then
+  echo "big caller: ok"; else echo "big caller: FAIL"; fail=1; fi
+# --drop-imported=FILE (-flto=thin): the named copies are inlined after the unit's own calls, and are gone after the pass
+printf 'mid\n' > "$out/imported.txt"
+opt --inline --drop-imported="$out/imported.txt" --report tiers.ir > "$out/imp.ir" 2> "$out/imp.err" || fail=1
+if ! grep -q '(function "mid"' "$out/imp.ir" && ! grep -q '(call int &"mid"' "$out/imp.ir" && grep -q "another unit's: after the unit's own calls" "$out/imp.err" &&
+   grep -q '(function "big"' "$out/imp.ir"; then
+  echo "imported copies: ok"; else echo "imported copies: FAIL"; fail=1; fi
+# --unit-budgets=FILE (-flto's merged module): the calls inside a unit first, and each unit has the growth budget of its own
+# functions. mid is the unit of big here and first, second are another's: with a budget that lets nothing grow, a call that
+# crosses units is refused for the unit's budget
+printf '0\tmid\n0\tbig\n1\tfirst\n1\tsecond\n' > "$out/units.txt"
+opt --inline --unit-budgets="$out/units.txt" --report tiers.ir > "$out/ub.ir" 2> "$out/ub.err" || fail=1
+opt --inline --unit-budgets="$out/units.txt" --max-growth=0.5 --report tiers.ir > "$out/ub0.ir" 2> "$out/ub0.err" || fail=1
+if grep -q "another unit's: after the unit's own calls" "$out/ub.err" && ! grep -q '(call int &"mid"' "$out/ub.ir" &&
+   grep -q '(call int &"mid"' "$out/ub0.ir" && grep -q 'module over --max-growth' "$out/ub0.err"; then
+  echo "unit budgets: ok"; else echo "unit budgets: FAIL"; fail=1; fi
+# ... and without the inliner they just go (a call of one is a call of the other unit's definition)
+opt --drop-imported="$out/imported.txt" tiers.ir > "$out/imp0.ir" || fail=1
+if ! grep -q '(function "mid"' "$out/imp0.ir" && grep -q '(call int &"mid"' "$out/imp0.ir"; then
+  echo "imported copies, no inliner: ok"; else echo "imported copies, no inliner: FAIL"; fail=1; fi
+
 # the same answers and the same trace on mruby (when its test build is there: scripts/setup-mruby.sh)
 mrb=${MRB:-$root/build/mruby-tool/bin/mruby}
 if [ -x "$mrb" ]; then

@@ -393,7 +393,7 @@ def run_loop(args, state, ld_available)
       state.cflags << "-I#{a[7..]}"
       state.files << "-I#{a[7..]}"
     elsif starts_with?(a, "-idirafter") && a.length > 10 then state.sysdirs << a[10..]
-    elsif a.end_with?(".c") then state.cfiles << a
+    elsif a.end_with?(".c") && !starts_with?(a, "-") then state.cfiles << a   # not -IDIR.c
     elsif (starts_with?(a, "-I") || starts_with?(a, "-D") || starts_with?(a, "-U")) && a.length > 2
       state.cflags << a
       state.files << a

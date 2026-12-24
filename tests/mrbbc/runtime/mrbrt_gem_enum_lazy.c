@@ -269,6 +269,7 @@ RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk,
       lw.run = &run;
       lw.rc = LZ_GO;
       w.fn = lazy_walk_fn;
+      w.value = NULL;
       w.ctx = &lw;
       enumobj_walk(&scratch, &src, &w);
       gc_unprotect(m2);

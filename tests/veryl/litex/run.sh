@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Kernels of tests/veryl/hls as peripherals of a LiteX SoC (scripts/veryl_litex.py).
 #   tests/veryl/litex/run.sh                      over the SoC's bus in Verilator, without a CPU
+#   CPU=1 tests/veryl/litex/run.sh                firmware.cpp in Verilator on the board's SoC with a model of its SDRAM (half a
+#                                                 minute), once with matmul's copies over the bus and once over the SDRAM's port
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
-# nextpnr's.
-# Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (on the board also
-# litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
+# nextpnr's. COPIES=dma is for copies over the bus there; sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's
+# registers into the pads and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md).
+# MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
+# kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
+# an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
+# Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
+# also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
@@ -19,24 +25,76 @@ done
 "$python" -c 'import litex' 2>/dev/null || { echo "skip: $python has no litex"; exit 0; }
 tool=$([ -n "$tty" ] && echo "$loader" || echo verilator)
 command -v "$tool" >/dev/null || { echo "skip: no $tool"; exit 0; }
-[ -z "$tty" ] || command -v riscv64-unknown-elf-gcc >/dev/null || { echo "skip: no riscv64-unknown-elf-gcc"; exit 0; }
+[ -z "$tty${CPU:-}" ] || command -v riscv64-unknown-elf-gcc >/dev/null || { echo "skip: no riscv64-unknown-elf-gcc"; exit 0; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-kernels=()
+kernels=() run_firmware="#include \"$here/firmware.cpp\""
+if [ -n "${MNIST:-}" ]; then
+  mkdir "$tmp/model"
+  "${ONNX_PYTHON:-$python}" "$root/tests/veryl/onnx/mnist_model.py" "$MNIST" "$tmp/model"
+  ruby "$root/scripts/onnx-veryl.rb" "--lanes=${LANES:-8}" "$tmp/model/model.onnx" "$tmp/model"
+  kernels=("@$tmp/model/model.veryl")
+  export SRAM=0x1000 # 2 of the 46 block RAMs less; the classifier needs them
+  run_firmware="#define DIR \"$tmp/model\"
+#define MODEL \"$tmp/model/model.cpp\"
+#define DIMS \"$tmp/model/dims.h\"
+#define IMAGES ${IMAGES:-$([ -n "$tty" ] && echo 100 || echo 1000)}
+#include \"$here/digits.cpp\""
+fi
 for k in matmul:64 pipe:64 dot:32; do # 32 elements are too few for dot
+  if [ -n "${MNIST:-}" ]; then break; fi
   name=${k%:*}
   ruby "$root/scripts/pathb-dump.rb" --ir "$here/../hls/$name.cpp" >"$tmp/$name.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top="$name" --depth="${k#*:}" "$tmp/$name.ir" >"$tmp/$name.veryl"
   dma=
-  if [ "$name" = matmul ]; then dma=dma:; fi # it copies by itself as well
+  if [ "$name" = matmul ]; then dma=@; fi # it copies by itself as well
   kernels+=("$dma$tmp/$name.veryl")
 done
+
+# firmware SOC DIR: DIR/demo/demo.bin for the SoC built in SOC
+firmware() {
+  (
+    cd "$2"
+    "$python" -m litex.soc.software.demo.demo --build-path "$1" --with-cxx # for its Makefile and linker script
+    cp "$here/main.c" demo/main.c
+    echo "$run_firmware" >demo/hellocpp.cpp
+    make -C demo BUILD_DIR="$1" WITH_CXX=1
+  ) >"$2/log" 2>&1 || { tail -20 "$2/log"; return 1; }
+}
+
+# simulate HOW: the firmware in Verilator, matmul copying by HOW
+simulate() {
+  local dir=$tmp/$1 cpu
+  mkdir "$dir"
+  "$python" -W ignore "$here/soc.py" cpu "$dir/soc" "${kernels[@]/#@/$1:}" >"$dir/log" 2>&1 || { tail -20 "$dir/log"; return 1; }
+  firmware "$dir/soc" "$dir" || return 1
+  # The firmware is in the SDRAM from the start: 256 words of each of the 4 banks in turn.
+  ruby -e 'words = File.binread(ARGV[0]).unpack("V*").each_slice(256).to_a
+    4.times { |b| File.write("#{ARGV[1]}/soc_mem#{"_#{b}" if b > 0}.init", words.each_slice(4).flat_map { |r| (r[b] || []) + [0] * (256 - (r[b] || []).size) }.map { |w| "%08x\n" % w }.join) }' \
+    "$dir/demo/demo.bin" "$dir/soc/gateware"
+  cpu=$("$python" -c 'import pythondata_cpu_vexriscv as v; print(v.data_location)')/VexRiscv.v
+  verilator --cc --exe --build -j 8 -O3 -Wno-fatal --top-module soc --Mdir "$dir/obj" -CFLAGS "-O2 -std=c++20" \
+    "$dir/soc/gateware/soc.v" "$cpu" "$dir"/soc/kernels/*/target/*.sv "$here/cpu.cpp" >"$dir/log" 2>&1 || { tail -20 "$dir/log"; return 1; }
+  (cd "$dir/soc/gateware" && "$dir/obj/Vsoc") >"$dir/out" || true
+  grep -aE '^(ok|FAIL|matmul|digits|TEST)' "$dir/out" | sed "s/^/$1: /"
+  grep -aq '^TEST PASSED' "$dir/out"
+}
+
+if [ -z "$tty" ] && [ -n "${CPU:-}" ]; then
+  PATH=$(dirname "$(command -v "$python")"):$PATH # meson and ninja
+  if [ -n "${MNIST:-}" ]; then simulate sdram; exit; fi
+  simulate dma >"$tmp/bus" & bus=$!
+  simulate sdram || { cat "$tmp/bus"; exit 1; }
+  wait $bus || { cat "$tmp/bus"; exit 1; }
+  cat "$tmp/bus"
+  exit
+fi
 
 if [ -z "$tty" ]; then
   # one kernel with lanes as well
   ruby "$root/scripts/pathb-dump.rb" --ir "$here/../hls/wide.cpp" >"$tmp/wide.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top=matvec --depth=a=64,x=8,y=8 --lanes=a=4,x=4,y=2 --unroll=4 "$tmp/wide.ir" >"$tmp/matvec.veryl"
-  (cd "$tmp" && "$python" -W ignore "$here/soc.py" sim "$tmp/soc" "${kernels[@]}" "dma:$tmp/matvec.veryl") >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
+  (cd "$tmp" && "$python" -W ignore "$here/soc.py" sim "$tmp/soc" "${kernels[@]/#@/dma:}" "dma:$tmp/matvec.veryl") >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
   verilator --cc --exe --build -Wno-fatal --top-module soc --Mdir "$tmp/obj" -CFLAGS "-O2 -std=c++20 -DWIDE -I$here -I$tmp/soc" \
     "$tmp/soc/gateware/soc.v" "$tmp"/soc/kernels/*/target/{matmul,pipe,dot,matvec}.sv "$here/sim.cpp" >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
   (cd "$tmp/soc/gateware" && "$tmp/obj/Vsoc" "${TRIALS:-200}") # where the memory's (empty) contents are
@@ -55,26 +113,33 @@ exec "$root/build/veryl/venv/bin/yowasp-yosys" "\$@"
 EOF
 chmod +x "$tmp/bin/yosys"
 ln -s "$root/build/veryl/venv/bin/yowasp-nextpnr-himbaechel-gowin" "$tmp/bin/nextpnr-himbaechel"
-ln -s "$root/build/veryl/venv/bin/gowin_pack" "$tmp/bin/gowin_pack"
+if [ -n "${PADS:-}" ] && [ -z "${GOWIN_PACK:-}" ]; then
+  echo "PADS=1 needs GOWIN_PACK: the gowin_pack that setup-veryl.rb installs leaves such registers switched off"
+  exit 1
+fi
+ln -s "${GOWIN_PACK:-$root/build/veryl/venv/bin/gowin_pack}" "$tmp/bin/gowin_pack"
 PATH=$tmp/bin:$(dirname "$(command -v "$python")"):$PATH
 soc=${SOC:-$tmp/soc}
 if [ ! -f "$soc/gateware/soc.fs" ]; then
-  "$python" -W ignore "$here/soc.py" board "$soc" "${kernels[@]}" >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
+  "$python" -W ignore "$here/soc.py" board "$soc" "${kernels[@]/#@/${COPIES:-sdram}:}" >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
 fi
 cd "$tmp"
-"$python" -m litex.soc.software.demo.demo --build-path "$soc" --with-cxx >"$tmp/log" 2>&1 # for its Makefile and linker script
-cp "$here/main.c" demo/main.c
-echo "#include \"$here/firmware.cpp\"" >demo/hellocpp.cpp
-make -C demo BUILD_DIR="$soc" WITH_CXX=1 >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
+firmware "$soc" "$tmp"
 exec 9>"${TMPDIR:-/tmp}/veryl-board.lock"
 flock 9
-"$loader" -b tangnano20k "$soc/gateware/soc.fs" >"$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+# The terminal opens the port at its speed before the SoC starts to send. Opened in the middle of the BIOS's banner, after
+# tests/veryl/board had left it at 1000000 baud, the board's USB serial bridge sometimes stopped until it was plugged in again.
 # litex_term wants a terminal. It answers the BIOS, which asks for a program once it has tested the SDRAM.
-timeout 50 script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END $tty" "$tmp/raw" >/dev/null < <(sleep 50) || true
+limit=$((60 + ${IMAGES:-0} / 8)) # sending 1000 images takes about 80 s
+timeout $limit script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END $tty" "$tmp/raw" >/dev/null < <(sleep $limit) &
+term=$!
+sleep 3
+"$loader" -b tangnano20k "$soc/gateware/soc.fs" >"$tmp/log" 2>&1 || { cat "$tmp/log"; kill $term; exit 1; }
+wait $term || true
 tr '\r' '\n' <"$tmp/raw" >"$tmp/log"
 if grep -aq 'Memtest KO' "$tmp/log"; then
   echo "FAIL: this build's SDRAM does not pass the BIOS's memory test: its pins are not constrained. Build again with SEED=2"
   exit 1
 fi
-grep -aE '^(ok|FAIL|matmul|TEST)' "$tmp/log" || tail -20 "$tmp/log"
+grep -aE '^(ok|FAIL|matmul|digits|TEST)' "$tmp/log" || tail -20 "$tmp/log"
 grep -aq '^TEST PASSED' "$tmp/log"

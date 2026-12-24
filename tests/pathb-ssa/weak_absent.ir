@@ -1,0 +1,25 @@
+(ir-module "weak_absent.c" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "d" int 4 4 (weak) (extern))
+(declare "w" (weak))
+(global "t" (ptr (fn void ())) 8 8 (init
+    (addr 0 (ptr (fn void ())) &"w" 0)))
+
+(function "main"
+  (ret int)
+  (params)
+  (block
+    (let %0 bool (ne (ptr (fn void ())) &"w" (null (ptr (fn void ())))))
+    (if %0
+      (then
+        (block
+          (eval (call void &"w"))))))
+  (block
+    (let %1 bool (ne (ptr int) @"d" (null (ptr int))))
+    (if %1
+      (then
+        (block
+          (let %2 int (load int @"d"))
+          (return %2)))))
+  (let %3 (ptr (fn void ())) (load (ptr (fn void ())) @"t"))
+  (let %4 bool (ne (ptr (fn void ())) %3 (null (ptr (fn void ())))))
+  (return %4))

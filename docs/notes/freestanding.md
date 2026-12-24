@@ -78,6 +78,11 @@ clang --target=aarch64-linux-gnu -ffreestanding -c prog.c -o prog.o     # the ge
 - **What it does not do.** The generated C is not compiled, linked or run by nfcxx: with a target the compile and
   link paths are refused, because the host's C compiler and libraries are the host's. Compile the C with a cross
   compiler for the target. There are no hosted headers for a target (`--freestanding` only).
+- **Inlining.** The C marks inline and template functions `__weak__`, as EDG's COMDAT functions, and gcc does not inline
+  a weak function. `scripts/emit-c-inline.rb prog.c > fast.c` takes the attribute off their definitions and makes the
+  symbols weak with assembler directives instead, so several units still link (ELF only). Units compiled with different
+  options then also need `-fno-ipa-ra -fno-ipa-stack-alignment`, as in `scripts/gcc-cc.rb`. An 8x8 matrix product with
+  an `operator[]` takes 29149 cycles on a VexRiscv (rv32im, GCC -O2) as written and 5943 after the filter.
 - **Checked by `tests/target/run.sh`:** for `linux_aarch64`, `linux_riscv64` and `linux_armv7`, a probe with
   `static_assert`s for pointer, `long` and `long double` sizes, `char` signedness and the target's macro is accepted by
   EDG, and the host refuses the same file; each of the 11 `tests/lib` programs is emitted for the target and compiled by

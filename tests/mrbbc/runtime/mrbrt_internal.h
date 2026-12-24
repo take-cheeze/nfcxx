@@ -259,9 +259,12 @@ typedef struct MForeign { const void *domain; void *data; void (*release)(void *
  * IGNORECASE 1, EXTENDED 2 and MULTILINE 4, which are the Onigmo option bits). A MatchData: a copy of the subject (an
  * MV, traversed), and the byte range of each group, pos[2k] and pos[2k+1] (-1 for a group that did not match), n groups
  * (group 0 is the whole match). */
-typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; } MRegex;
-/* (re: the Regexp of the match, for its group names; nil for a String pattern's) */
-typedef struct MMatch { MV str; MV re; long n; long *pos; } MMatch;
+/* shared: re is the pattern cache's (regex_compile), not this object's to free */
+typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; int shared; } MRegex;
+/* re: the Regexp of the match (nil for a String pattern's). names: the pattern's named groups as they matched, "name\0" then the
+ * group's number in decimal and "\0" for each, an empty name last; NULL when the pattern names none (match_names). MatchData#[] of a
+ * Symbol or a String reads it. */
+typedef struct MMatch { MV str; MV re; long n; long *pos; char *names; } MMatch;
 typedef struct MRange { MV first, last; int exclude; } MRange;
 /* A Complex (the tag MRBBC_CPX): its real and imaginary parts, each an Integer or a Float; frozen, as CRuby's. */
 typedef struct MCpx { MV re, im; } MCpx;
@@ -376,6 +379,7 @@ struct EnumWalk {
   void *ctx;
   MV home; /* the identity of the break (a GC frame of no roots has it as its base) */
   int stopped;
+  const MV *value; /* what the producer's block gives the producer for the item (a map's value); NULL: nil */
 };
 RT_SHARED int enumobj_value(const MV *v);
 RT_SHARED void enumobj_walk(MV *dst, const MV *e, EnumWalk *w);

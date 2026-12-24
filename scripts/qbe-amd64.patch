@@ -10,14 +10,14 @@
 +int guardslot(Fn *, int);
 --- a/amd64/emit.c
 +++ b/amd64/emit.c
-@@ -106,0 +107 @@
+@@ -107,0 +108 @@
 +	{ Ovecaddq, Kd, "+paddq %1, %=" },
-@@ -201,0 +203 @@
+@@ -202,0 +204 @@
 +	{ Oxbsf,    Ki, "bsf%k %0, %=" },
-@@ -247 +249 @@
+@@ -248 +250 @@
 -	s = rsval(r);
 +	s = guardslot(e->fn, rsval(r));
-@@ -601,0 +604,9 @@
+@@ -623,0 +626,9 @@
 +	case Ovecsubk:
 +	case Ovecandk:
 +		if (!req(i.to, i.arg[0]))
@@ -27,7 +27,7 @@
 +			i.op == Ovecsubk ? "psubq" : "pand", T.asloc,
 +			stashbits(val, 16), regtoa(i.to.val, SLong));
 +		break;
-@@ -714,0 +726,9 @@
+@@ -770,0 +782,9 @@
 +			/* Keep the sign flip off the floating-point dependency chain.
 +			 * As for division, save the right operand before replacing it. */
 +			if (KBASE(i.cls) && !T.windows) {
@@ -37,23 +37,23 @@
 +				emitf("sub%k %1, %=", &i, e);
 +				break;
 +			}
-@@ -992 +1012 @@
+@@ -1055 +1075 @@
 -	int *r, c, o, n, lbl, unw;
 +	int *r, c, o, n, lbl, unw, guard;
-@@ -1005 +1025,5 @@
+@@ -1068 +1088,5 @@
 -	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp) {
 +	/* The stack guard (-G): the 16 bytes above every slot (slot offsets count from the top) hold the thread's guard
 +	   word, %fs:40 in glibc and musl. An overflow of a local that reaches the saved %rbp and the return address
 +	   changes it first. */
 +	guard = guardframe(fn);
 +	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp || guard) {
-@@ -1014,0 +1039,2 @@
+@@ -1077,0 +1102,2 @@
 +	if (guard)	/* %r11: no argument and no result is in it */
 +		fprintf(f, "\tmovq %%fs:40, %%r11\n\tmovq %%r11, %d(%%rbp)\n", fn->vararg ? -184 : -8);
-@@ -1050 +1076 @@
+@@ -1113 +1139 @@
 -		last = b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
 +		last = !guard && b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
-@@ -1067,0 +1094,11 @@
+@@ -1131,0 +1158,11 @@
 +			if (guard)
 +				fprintf(f,
 +					"\tmovq %d(%%rbp), %%r11\n"

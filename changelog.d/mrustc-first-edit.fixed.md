@@ -1,0 +1,1 @@
+The Rust route's first edit after a first build restores functions from the assembly cache (the compiled SSA helper's assembly is stored by `scripts/pathb-asm-store.rb`), and a build's cache requests go to one helper process instead of a Ruby start each. `tests/mrustc/compare-speed.py`: the first edit took 4.0 times rustc's time and takes 2.6 times.

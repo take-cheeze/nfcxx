@@ -55,14 +55,17 @@ module ScriptWorldMrbbcBuild
   # The Path B IR of SOURCES (in load order): bc2cpp's mrbbc backend, mrbc_rb then LOWER, the first step of a build, and what
   # nfcast-rb interprets (scripts/mrbbc-run.rb runs it there while the build goes on). DIR is a scratch directory (bc2cpp's
   # world root). RECORD and RECORD_ENV: the ruby options and environment that make the step list the files it loaded.
+  # CLOSED_NATIVE: the file of the core constants the program reads once at its start, or nil.
   # Aborts (SystemExit) when the lowering fails or refuses the program.
-  def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {}, flags: [])
+  def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {}, flags: [],
+                    closed_native: nil)
     env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
              .to_h { |key| [key, nil] }
     env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
                'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
     # the build's gems reach the lowering, as they choose the runtime's gem parts the build links (gem_args)
     env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS'))
+    env['BC2CPP_MRBBC_CLOSED_NATIVE'] = closed_native if closed_native
     # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
     env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1
     ruby_env, ruby = self.ruby
@@ -79,7 +82,7 @@ module ScriptWorldMrbbcBuild
   # ir: the program's Path B IR, already lowered (a world image's, scripts/mrbbc-world-image.rb --ir), in place of SOURCES'.
   # extra_c: C files linked into the program (a world image's --embed file: the program starts from the image).
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil,
-                 ir: nil, extra_c: [])
+                 ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil)
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
@@ -99,7 +102,8 @@ module ScriptWorldMrbbcBuild
       lowered = ir
       ir = File.join(dir, 'program.ir')
       File.binwrite(ir, lowered ? File.binread(lowered) :
-                          lower_ir(sources: sources, dir: dir, value: value, lower: lower, record: record, record_env: record_env))
+                          lower_ir(sources: sources, dir: dir, value: value, lower: lower, record: record, record_env: record_env,
+                                   closed_native: closed_native))
       ssa = File.join(dir, 'program.ssa')
       ruby_env, ruby = self.ruby
       File.binwrite(ssa, capture(ruby_env.merge(record_env), *ruby, *record, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
@@ -110,7 +114,7 @@ module ScriptWorldMrbbcBuild
       status_flag = return_status ? ['-DMRBBC_RETURN_STATUS=1'] : []
       cc = ENV.fetch('CC', 'cc')
       cflags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", '-DMRBBC_LIBUV=1', *status_flag,
-                *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}", *uv.grep(/\A-I/)]
+                *Shellwords.split(rt_cflags), "-I#{onig_inc}", *uv.grep(/\A-I/)]
       # The runtime's objects come from the cache (mrbbc_runtime_cache.rb): one compile per flag set, not one per program,
       # and mrbrt.c apart from its gem parts, so an edit to one gem's builtins compiles that part only, and a build without
       # the gem (BC2CPP_MRBBC_GEMS, BC2CPP_MRBBC_WITHOUT_GEMS) links without it.
