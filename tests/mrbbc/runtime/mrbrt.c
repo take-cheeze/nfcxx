@@ -640,7 +640,8 @@ static MClassX *cls_x(MClass *c) {
  * MRBBC_USED_<NAME>(code) for a dispatcher whose codes the program and the runtime pass are all known. Each such dispatcher
  * refuses any other code first, so the compiler drops the cases of the codes nothing passes. */
 #if defined(MRBBC_USED_SEND0) || defined(MRBBC_USED_SEND_MORE) || defined(MRBBC_USED_SEND1_MORE) || \
-    defined(MRBBC_USED_BLK_MISC) || defined(MRBBC_USED_ITER) || defined(MRBBC_USED_CORE_MORE) || defined(MRBBC_USED_REFLECT)
+    defined(MRBBC_USED_BLK_MISC) || defined(MRBBC_USED_ITER) || defined(MRBBC_USED_CORE_MORE) || defined(MRBBC_USED_CORE_EXTRA) || \
+    defined(MRBBC_USED_REFLECT)
 static void builtin_dropped(const char *dispatcher, int code) __attribute__((noreturn, cold));
 static void builtin_dropped(const char *dispatcher, int code) {
   char msg[160];
@@ -5304,6 +5305,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "ZeroDivisionError") == 0) return builtin_cls(BC_ZERO_DIVISION_ERROR);
   if (strcmp(name, "IndexError") == 0) return builtin_cls(BC_INDEX_ERROR);
   if (strcmp(name, "KeyError") == 0) return builtin_cls(BC_KEY_ERROR);
+  if (strcmp(name, "StopIteration") == 0) return builtin_cls(BC_STOP_ITERATION);
   if (strcmp(name, "EncodingError") == 0) return builtin_cls(BC_ENCODING_ERROR);
   if (strcmp(name, "Encoding::UndefinedConversionError") == 0) return builtin_cls(BC_ENC_UNDEF);
   if (strcmp(name, "Encoding::InvalidByteSequenceError") == 0) return builtin_cls(BC_ENC_INVALID);
@@ -13989,7 +13991,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
                                                 "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational", "Enumerator",
-                                                "SystemExit", "UnboundMethod", "Class", "KeyError"};
+                                                "SystemExit", "UnboundMethod", "Class", "KeyError", "StopIteration"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX || k == BC_RATIONAL ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -14001,7 +14003,7 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_MONITOR_MIXIN) sup = NULL;
   if (k == BC_NO_METHOD_ERROR) sup = builtin_cls(BC_NAME_ERROR);
   if (k == BC_FROZEN_ERROR) sup = builtin_cls(BC_RUNTIME_ERROR);
-  if (k == BC_KEY_ERROR) sup = builtin_cls(BC_INDEX_ERROR);  /* Hash#fetch's error */
+  if (k == BC_KEY_ERROR || k == BC_STOP_ITERATION) sup = builtin_cls(BC_INDEX_ERROR);  /* Hash#fetch's, Enumerator#next's */
   if (k == BC_MATH_DOMAIN_ERROR || k == BC_UNCAUGHT_THROW_ERROR) sup = builtin_cls(BC_ARGUMENT_ERROR);
   /* case/in's error (MATCHERR), as mruby's */
   if (k == BC_NO_MATCHING_PATTERN_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
@@ -16672,12 +16674,13 @@ void mrbbc_loop(MV *dst, const MV *blk) {
   } else {
     mrbbc_rescue_class(&call.roots[4], &error);
     stop = find_class("StopIteration");
+    if (stop == NULL) stop = builtin_cls(BC_STOP_ITERATION);
     from = tag_of(&call.roots[4]) == MRBBC_OBJ ? obj_of(&call.roots[4])->cls : NULL;
     while (from != NULL && from != stop) from = from->super;
-    if (stop == NULL || from == NULL) mrbbc_reraise(&error);
-    id = mrbbc_find_send(&call.roots[4], "result", 0, 0);
-    if (id < 0) no_method("result", &call.roots[4]);
-    call_user(dst, id, &call.roots[4], NULL);
+    if (from == NULL) mrbbc_reraise(&error);
+    id = ivar_defined(&call.roots[4], "result") ? -1 : user_method(&call.roots[4], "result", 0);
+    if (id >= 0) call_user(dst, id, &call.roots[4], NULL);
+    else mrbbc_getiv(dst, &call.roots[4], "result");
   }
   mrbbc_gc_leave((MrbbcGCFrame *)&frame);
 }
@@ -23356,14 +23359,14 @@ static void hash_iter(MV *dst, const MV *recv, const MV *blk, const MV *memo) {
 }
 
 /* Hash#select / filter (keep = 1) and Hash#reject (keep = 0) with a block: a new Hash of the pairs whose block result has
- * the wanted truthiness, in order. The block gets the pair as one argument (it splats to |k, v|). The pairs are those the
+ * the wanted truthiness, in order. The block gets the key and the value as two arguments (|x| is the key). The pairs are those the
  * Hash had at the start (mruby's select and reject walk Hash#each's keys and values taken first). */
 static void hash_filter(MV *dst, const MV *recv, const MV *blk, int keep) {
-  MV roots[9];
+  MV roots[10];
   MrbbcGCFrame frame;
   long i;
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Hash iteration is not lowered yet");
-  mrbbc_gc_enter(&frame, roots, 9);
+  mrbbc_gc_enter(&frame, roots, 10);
   rc_fput(&roots[0], *recv);
   rc_fput(&roots[1], *blk);
   mrbbc_hash_new(&roots[2], 0);
@@ -23376,12 +23379,11 @@ static void hash_filter(MV *dst, const MV *recv, const MV *blk, int keep) {
     int truthy;
     rc_fput(&roots[3], ary_of(&roots[8])->items[2 * i]);
     rc_fput(&roots[4], ary_of(&roots[8])->items[2 * i + 1]);
-    rc_fput(&roots[6], new_ary_value(2));
-    mrbbc_ary_push(&roots[6], &roots[3]);
-    mrbbc_ary_push(&roots[6], &roots[4]);
-    mrbbc_yield(&roots[7], &roots[1], &roots[5], 1); /* argv is roots[6] (the pair), self roots[5] */
+    rc_fput(&roots[6], roots[3]);
+    rc_fput(&roots[7], roots[4]);
+    mrbbc_yield(&roots[9], &roots[1], &roots[5], 2); /* argv: self roots[5] (nil), the key, the value */
     if (mrbbc_unwinding()) break;
-    truthy = tag_of(&roots[7]) != MRBBC_NIL && tag_of(&roots[7]) != MRBBC_FALSE;
+    truthy = mrbbc_truthy_ptr(&roots[9]);
     if (truthy == keep) mrbbc_hash_set(&roots[2], &roots[3], &roots[4]);
   }
   rc_fput(dst, roots[2]);
@@ -23632,6 +23634,9 @@ static void ary_chunk(MV *dst, const MV *recv, const MV *blk) {
 
 static int iter_find_found = 0;
 
+enum { KEEP_REJECT_BANG = -1 }; /* core_keep's which, beside the MRBBC_CM_* */
+static void core_keep(MV *dst, const MV *recv, const MV *blk, int which);
+
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
 #ifdef MRBBC_USED_ITER
   BUILTIN_USED(MRBBC_USED_ITER, "mrbbc_iter", method);
@@ -23703,7 +23708,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   int chars = method == MRBBC_I_EACH_CHAR;
   int bytes = method == MRBBC_I_EACH_BYTE || chars;
   const char *name = method == MRBBC_I_SELECT ? "select" : method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
-                     method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
+                     method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_REJECT_BANG ? "reject!" : method == MRBBC_I_MAP_BANG ? "map!" :
                      method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" :
                      method == MRBBC_I_ANY ? "any?" : method == MRBBC_I_GROUP_BY ? "group_by" :
                      method == MRBBC_I_TRANSFORM_VALUES ? "transform_values" : method == MRBBC_I_TO_H ? "to_h" :
@@ -23844,6 +23849,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     }
     rc_fput(dst, r4[0]);
     mrbbc_gc_leave(&f4);
+    return;
+  }
+  if (method == MRBBC_I_REJECT_BANG && tag_of(recv) == MRBBC_HASH && tag_of(blk) != MRBBC_NIL) {
+    core_keep(dst, recv, blk, KEEP_REJECT_BANG);
     return;
   }
   if (method == MRBBC_I_REJECT_BANG && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
@@ -24702,7 +24711,8 @@ __attribute__((noinline)) static long it_src_begin(MV *st, const MV *recv, const
     default:
       break;
   }
-  if (hash && pairs2 && argc == 1) {
+  /* (select and reject give any block the key and the value as two, as CRuby's Hash#select) */
+  if (hash && argc == 1 && (pairs2 || kind == MRBBC_IT_SELECT || kind == MRBBC_IT_REJECT)) {
     dyn |= IT_SRC_PAIR2;
     argc = 2;
   }
@@ -25672,6 +25682,8 @@ static void str_super(MV *dst, MV *argv, long argc, long kw, const char *name) {
   mrbbc_gc_leave(&frame);
 }
 
+static void instance_methods_call(MV *dst, const MV *recv, const MV *args, long nargs, int which);
+
 /* The value of a SUPER whose lookup found no program method (-1): nil for the builtin initialize, else the builtin of a Data
  * or a Struct the lookup chose (super_builtin_name) on self (argv[0]) and the arguments */
 /* (super_block_given: the block of the super that mrbbc_super_builtin_blk runs, while it runs; declared above) */
@@ -25697,9 +25709,7 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   if (BY_NAME(name, INSTANCE_METHODS, "instance_methods") ||
       BY_NAME(name, PUBLIC_INSTANCE_METHODS, "public_instance_methods") ||
       BY_NAME(name, PRIVATE_INSTANCE_METHODS, "private_instance_methods")) {
-    mrbbc_core_extra(dst, &argv[0], NULL, &argv[1], argc,
-                     name[0] == 'i' ? MRBBC_CX_INSTANCE_METHODS : name[1] == 'u' ? MRBBC_CX_PUBLIC_INSTANCE_METHODS :
-                                                                                   MRBBC_CX_PRIVATE_INSTANCE_METHODS);
+    instance_methods_call(dst, &argv[0], &argv[1], argc, name[0] == 'i' ? 0 : name[1] == 'u' ? 1 : 2);
     return;
   }
   if (strcmp(name, "include") == 0 || strcmp(name, "extend") == 0) {
@@ -34755,8 +34765,18 @@ static void enumobj_next(MV *dst, const MV *e, int peek) {
       mrbbc_setiv(&roots[0], "fib", &nil);
     }
   }
-  mrbbc_gc_leave(&frame);
-  mrbbc_raise("StopIteration", "iteration reached an end");
+  {
+    /* the error's result (the hidden ivar "result") is the producer's value */
+    MrbbcCallError rec;
+    snprintf(rec.kind, sizeof rec.kind, "StopIteration");
+    snprintf(rec.message, sizeof rec.message, "iteration reached an end");
+    rec.exception = nil_value();
+    mrbbc_getiv(&roots[1], &roots[0], "fin");
+    rc_fput(&roots[2], ary_of(&roots[1])->items[0]);
+    mrbbc_rescue_class(&roots[4], &rec);
+    mrbbc_setiv(&roots[4], "result", &roots[2]);
+    raise_new(rec.kind, rec.message, &roots[4]);
+  }
 }
 
 /* ---- accessors for the mruby compatibility header (mruby_compat/mruby.h) ---- */
@@ -37244,13 +37264,14 @@ static void core_truncate(MV *dst, const MV *recv, const MV *digits) {
 
 /* Array#select!, keep_if and filter!, and Hash#select!, keep_if and filter! with a block: the entries the block is falsy
  * for are removed in place; select! and filter! give nil when none was, keep_if the receiver. A break keeps the entries
- * not visited yet. */
+ * not visited yet. KEEP_REJECT_BANG is Hash#reject!: select! of the entries the block is falsy for. */
 static void core_keep(MV *dst, const MV *recv, const MV *blk, int which) {
   MV roots[8];
   MrbbcGCFrame frame;
   long i, w = 0;
   int stop = 0, hash = tag_of(recv) == MRBBC_HASH;
-  const char *name = which == MRBBC_CM_KEEP_IF ? "keep_if" : which == MRBBC_CM_FILTER_BANG ? "filter!" : "select!";
+  const int keep = which != KEEP_REJECT_BANG;
+  const char *name = !keep ? "reject!" : which == MRBBC_CM_KEEP_IF ? "keep_if" : which == MRBBC_CM_FILTER_BANG ? "filter!" : "select!";
   if (!hash && tag_of(recv) != MRBBC_ARY) no_method(name, recv);
   iter_block_check(blk);
   check_mutable(recv);
@@ -37269,7 +37290,7 @@ static void core_keep(MV *dst, const MV *recv, const MV *blk, int which) {
         break;
       }
       h = hash_of(&roots[0]);
-      if (mrbbc_truthy_ptr(&roots[3])) {
+      if ((mrbbc_truthy_ptr(&roots[3]) != 0) == keep) {
         if (w != i) {
           hash_dirty(h);
           h->keys[w] = h->keys[i];
@@ -37788,9 +37809,54 @@ static void arity_range(long nargs, long lo, long hi) {
   }
 }
 
-void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
-  char buf[256];
+/* Module#instance_methods (which 0), public_instance_methods (1) and private_instance_methods (2). Apart from mrbbc_core_extra,
+ * so that a super by name reaches it without keeping its codes in a trimmed runtime. */
+static void instance_methods_call(MV *dst, const MV *recv, const MV *args, long nargs, int which) {
   MV roots_owner;
+  if (scl_owner(recv, &roots_owner)) {
+    arity_range(nargs, 0, 1);
+    scl_method_names(dst, &roots_owner, nargs == 0 || mrbbc_truthy_ptr(&args[0]), which);
+    return;
+  }
+  if (tag_of(recv) != MRBBC_CLS)
+    no_method(which == 0 ? "instance_methods" :
+              which == 1 ? "public_instance_methods" : "private_instance_methods", recv);
+  arity_range(nargs, 0, 1);
+  if (cls_of(recv) == builtin_cls(BC_SET) && which != 2 && nargs == 1 && !mrbbc_truthy_ptr(&args[0])) {
+    /* Set.instance_methods(false): CRuby's public ones (concurrent-ruby's make_synchronized_on_cruby wraps each of them) */
+    static const char *const set_methods[] = {
+        "&", "+", "-", "<", "<<", "<=", "<=>", "==", "===", ">", ">=", "^", "add", "add?", "classify", "clear", "collect!",
+        "compare_by_identity", "compare_by_identity?", "delete", "delete?", "delete_if", "difference", "disjoint?", "divide",
+        "each", "empty?", "eql?", "filter!", "flatten", "flatten!", "freeze", "hash", "include?", "inspect", "intersect?",
+        "intersection", "join", "keep_if", "length", "map!", "member?", "merge", "proper_subset?", "proper_superset?",
+        "reject!", "replace", "reset", "select!", "size", "subset?", "subtract", "superset?", "to_a", "to_s", "to_set",
+        "union", "|"};
+    MV out = new_ary_value((long)(sizeof set_methods / sizeof set_methods[0]));
+    size_t k;
+    int mark = gc_protect(&out);
+    for (k = 0; k < sizeof set_methods / sizeof set_methods[0]; k++) {
+      MV sym = sym_value(intern(set_methods[k]));
+      mrbbc_ary_push(&out, &sym);
+    }
+    gc_unprotect(mark);
+    rc_fput(dst, out);
+    return;
+  }
+  if (cls_of(recv) == object_cls() || cls_of(recv)->name == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls)) {
+    /* a core class: the program's methods of it, then CRuby's names (mrbbc_core_methods); its private ones are not listed */
+    if (which == 2 || !core_class_listed(mrbbc_core_methods, cls_of(recv)))
+      mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
+    core_instance_methods(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]), which);
+    return;
+  }
+  instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]), which);
+}
+
+void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
+#ifdef MRBBC_USED_CORE_EXTRA
+  BUILTIN_USED(MRBBC_USED_CORE_EXTRA, "mrbbc_core_extra", which);
+#endif
+  char buf[256];
   (void)blk;
   switch (which) {
     case MRBBC_CX_CAUSE:
@@ -37798,6 +37864,14 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       arity_range(nargs, 0, 0);
       mrbbc_getiv(dst, recv, "cause");
       return;
+    case MRBBC_CX_RESULT: {
+      const MClass *c = tag_of(recv) == MRBBC_OBJ && bcls[BC_STOP_ITERATION] != NULL ? obj_of(recv)->cls : NULL;
+      while (c != NULL && c != bcls[BC_STOP_ITERATION]) c = c->super;
+      if (c == NULL) no_method("result", recv);
+      arity_range(nargs, 0, 0);
+      mrbbc_getiv(dst, recv, "result");
+      return;
+    }
     case MRBBC_CX_SET_BACKTRACE: {
       /* an Array of Strings, a String (an Array of it) or nil; backtrace gives it (and backtrace_locations is unchanged) */
       MV bt = args[0];
@@ -38096,45 +38170,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
     case MRBBC_CX_INSTANCE_METHODS:
     case MRBBC_CX_PUBLIC_INSTANCE_METHODS:
     case MRBBC_CX_PRIVATE_INSTANCE_METHODS:
-      if (scl_owner(recv, &roots_owner)) {
-        arity_range(nargs, 0, 1);
-        scl_method_names(dst, &roots_owner, nargs == 0 || mrbbc_truthy_ptr(&args[0]),
-                         which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);
-        return;
-      }
-      if (tag_of(recv) != MRBBC_CLS)
-        no_method(which == MRBBC_CX_INSTANCE_METHODS ? "instance_methods" :
-                  which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? "public_instance_methods" : "private_instance_methods", recv);
-      arity_range(nargs, 0, 1);
-      if (cls_of(recv) == builtin_cls(BC_SET) && which != MRBBC_CX_PRIVATE_INSTANCE_METHODS && nargs == 1 && !mrbbc_truthy_ptr(&args[0])) {
-        /* Set.instance_methods(false): CRuby's public ones (concurrent-ruby's make_synchronized_on_cruby wraps each of them) */
-        static const char *const set_methods[] = {
-            "&", "+", "-", "<", "<<", "<=", "<=>", "==", "===", ">", ">=", "^", "add", "add?", "classify", "clear", "collect!",
-            "compare_by_identity", "compare_by_identity?", "delete", "delete?", "delete_if", "difference", "disjoint?", "divide",
-            "each", "empty?", "eql?", "filter!", "flatten", "flatten!", "freeze", "hash", "include?", "inspect", "intersect?",
-            "intersection", "join", "keep_if", "length", "map!", "member?", "merge", "proper_subset?", "proper_superset?",
-            "reject!", "replace", "reset", "select!", "size", "subset?", "subtract", "superset?", "to_a", "to_s", "to_set",
-            "union", "|"};
-        MV out = new_ary_value((long)(sizeof set_methods / sizeof set_methods[0]));
-        size_t k;
-        int mark = gc_protect(&out);
-        for (k = 0; k < sizeof set_methods / sizeof set_methods[0]; k++) {
-          MV sym = sym_value(intern(set_methods[k]));
-          mrbbc_ary_push(&out, &sym);
-        }
-        gc_unprotect(mark);
-        rc_fput(dst, out);
-        return;
-      }
-      if (cls_of(recv) == object_cls() || cls_of(recv)->name == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls)) {
-        /* a core class: the program's methods of it, then CRuby's names (mrbbc_core_methods); its private ones are not listed */
-        if (which == MRBBC_CX_PRIVATE_INSTANCE_METHODS || !core_class_listed(mrbbc_core_methods, cls_of(recv)))
-          mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
-        core_instance_methods(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]), which == MRBBC_CX_INSTANCE_METHODS ? 0 : 1);
-        return;
-      }
-      instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]),
-                            which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);
+      instance_methods_call(dst, recv, args, nargs, which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);
       return;
     case MRBBC_CX_LAZY:
       arity_range(nargs, 0, 0);

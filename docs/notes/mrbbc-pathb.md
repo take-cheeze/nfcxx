@@ -1255,7 +1255,7 @@ and backtrace (nil for both until raised; a program's own `==` dispatches first)
 The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
 Re-raising preserves identity and instance variables through rescue and ensure, including under GC.
-`Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`; the Ruby sources must supply that class and accessor.
+`Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`. The class is a builtin one (an IndexError); a program may define it itself, with its accessor.
 An `ensure` alone in a method or the main program lowers a `break` or `next` out of its body past the clause (see "Ensure
 jumps" below). A region may open the main program or a class body at its first pc (pc 0; a method's or a block's pc 0 is its
 ENTER). A rescue in a class body is lowered too (one region, or several of nested mode; `defined?(Const)` is a
