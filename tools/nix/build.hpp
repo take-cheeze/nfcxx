@@ -47,6 +47,10 @@ Str buildLogFile(const Str &drv);
 extern bool serving;   // for another machine: builds log their output as it is, and nothing else
 BuildReply buildFor(const Str &drvPath, const Derivation &d);   // a build for another machine: all that it needs is here
 void substitutePaths(const StrSet &paths);   // those that a cache has
+StrSet inCache(StrSet paths);                // the same, only asked
+// env.cpp: builders that make DEST, which is SHOWN in the store, and may use the directory TMP
+void buildEnvBuiltin(const Derivation &d, const Str &dest, const Str &shown);
+void unpackChannelBuiltin(const Derivation &d, const Str &dest, const Str &tmp);
 // for "copy" from a cache to another place than this store
 std::map<Str, PathInfo> cacheInfos(const Str &url, const StrSet &paths, bool refs);
 void cacheArchive(const Str &path, const std::function<void(const Source &)> &use);

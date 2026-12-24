@@ -17,9 +17,11 @@ nfcxx nix registry add n ~/x # also: list remove pin resolve
 nfcxx nix enter -- ./result/bin/prog
 nfcxx nix bundle nixpkgs#hello   # one file that runs without a store; --bundler FLAKE, -o LINK
 nfcxx nix-build -A hello '<nixpkgs>'   # also: nix-instantiate, nix-store, nix-hash, nix-copy-closure, nix-prefetch-url, nix-collect-garbage
+nfcxx nix-channel --add https://channels.nixos.org/nixos-unstable nixpkgs && nfcxx nix-channel --update
+nfcxx nix-env -iA nixpkgs.hello            # also: -u, -e, -q, -qaP, --rollback, ...
 ```
 
-Installed packages (`nix profile`):
+Installed packages (`nix profile` or `nix-env`, one of them for each profile):
 
 ```
 nfcxx nix profile add nixpkgs#ripgrep nixpkgs#jq     # also: remove, upgrade, list, history, rollback, wipe-history
@@ -27,8 +29,8 @@ export PATH="$HOME/.local/share/nfcxx/nix/bin:$PATH" # in the shell's start file
 rg pattern
 ```
 
-A link named `nix`, `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-prefetch-url`, `nix-hash`, `nix-copy-closure` or `nix-collect-garbage` to
-`build/nfcnix` works as the command itself.
+A link named `nix`, `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `nix-prefetch-url`, `nix-hash`, `nix-copy-closure`, `nix-collect-garbage`,
+`nix-env`, `nix-channel` or `nix-daemon` to `build/nfcnix` works as the command itself.
 
 `develop`, `shell` (`env shell`), `run` and `enter` take `--ignore-env` (`-i`) with `--keep-env-var NAME` (`-k`), `--set-env-var NAME VALUE`
 (`-s`) and `--unset-env-var NAME` (`-u`). `develop` and `print-dev-env` take `--redirect INSTALLABLE DIR`: DIR in place of that package's store path.
@@ -39,8 +41,8 @@ A link named `nix`, `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `n
   `shell.nix`, else `default.nix`; `-E EXPR`, a `.drv` file. `FILE` may be the URL of a tarball, `channel:NAME` or `flake:REF`.
 - `--run CMD`, `--command CMD` (stays when CMD ends with `return`), `--pure` with `--keep NAME`, `-I`, `--arg`, `--argstr`.
   `NIX_BUILD_SHELL` is the shell.
-- `<nixpkgs>` is what `NIX_PATH` or `-I` says. Without a `NIX_PATH` it is the flake registry's `nixpkgs`;
-  channels of `nix-channel` are not looked for.
+- `<nixpkgs>` is what `NIX_PATH` or `-I` says. Without a `NIX_PATH` it is the channel `nixpkgs` of `nix-channel`, else the
+  flake registry's `nixpkgs`.
 - It is `develop` underneath: stdenv's setup runs once in a build, whose result is kept, not in each new shell. The environment has the derivation's
   own `name` and output paths. Files of `passAsFile` are not there.
 
@@ -85,10 +87,8 @@ A list or set whose only element fails is shown with the error in it; stock Nix 
   `sandbox = false` is ignored and `__noChroot` refused.
 - **develop** (`scripts/nfcxx-nix-develop.rb`) builds a copy of the derivation whose script (`nfcxx-nix-develop-env.bash`) sources
   stdenv's setup and writes the variables and functions as JSON, as Nix does.
-- **profile** (`scripts/nfcxx-nix-profile.rb`): a profile is a content-addressed tree of links with Nix's `manifest.json` (version
-  3), one generation link for each change in `nix/var/nix/profiles`. The programs of the current generation get scripts in
-  `STORE/bin` that run them through `enter` (about 20 ms per start); arguments, standard streams, signals and the exit code pass
-  through. The scripts name `build/nfcnix` by its path: after moving the checkout, run any `profile add` again.
+- **profile** (`scripts/nfcxx-nix-profile.rb`): a content-addressed tree of links with Nix's `manifest.json` (version 3). Its generations
+  and the scripts for its programs are in `profile.cpp` ("Profiles").
 - **Ruby parts**: `profile`, `develop`, flake references, fetching and lock files are Ruby, in one process that nfcnix starts inside
   the namespace when it first needs it (`helper.cpp`, `scripts/nfcxx-nix-helper.rb`). The Nix language, transfers, hashing, builds and
   the store's database stay in C++. The two sides call each other with JSON lines over two pipes, and a call may lead to one the
@@ -159,7 +159,42 @@ of links and exit codes are stock Nix's: 100 when a builder failed, 101 when it 
 - `nix-collect-garbage`: `-d`, `--delete-older-than`, `--max-freed`, `--dry-run`.
 - Settings are options of all of them (`--timeout 60`, `--no-keep-outputs`). `timeout`, `max-silent-time` and `max-build-log-size` count in `nix.conf`
   and for the `nix` commands too, and are sent to `ssh://` builders. `--no-sandbox` has no effect, with a warning; `--restrict-eval` is an error.
-- Not there: `nix-env`, `nix-channel`, `nix-build --run-env`.
+- `nix-env`, `nix-channel`: "nix-env and nix-channel".
+- Not there: `nix-build --run-env`.
+
+## Profiles
+
+A profile is a link `PATH` to its current generation `PATH-N-link`, which is a link to a store path (`tools/nix/profile.cpp`). `nix profile`,
+`nix-env` (`-p`, `$NIX_PROFILE`), `nix develop`, `print-dev-env` and `nix build` take `--profile PATH`.
+
+- Without it they use the store's own, `/nix/var/nix/profiles/profile`. `nix-env --switch-profile PATH` picks another one for this store, for
+  `nix profile` too. It is kept as `/nix/var/nix/current-profile`; `~/.nix-profile`, which stock Nix changes, stays as it is.
+- `PATH` may be anywhere. Below `/nix` it is a path of the store's directory, so `/nix/var/nix/profiles/x` is `STORE/nix/var/nix/profiles/x` on the
+  host. Elsewhere its links point to `STORE/nix/store/...`, and each generation is a garbage collector root.
+- The programs name `/nix/store/...`, which only the namespace has. So those in `bin` of the current generation get scripts that run them
+  through `enter` (about 20 ms per start); arguments, standard streams, signals and the exit code pass through. The scripts are in `STORE/bin` for
+  the profile in use, and in `PATH-bin` for each other than the store's own. They name `build/nfcnix` by its path: after moving the checkout,
+  change the profile once more.
+- `nix-env` writes `manifest.nix` and `nix profile` `manifest.json`. As in stock Nix, `nix-env` refuses a profile of `nix profile`, and `nix profile`
+  takes one of `nix-env` over at its next change: names and paths stay, but not where they came from, the priorities and other outputs than `out`.
+- `nix-collect-garbage -d` and `--delete-older-than Nd` delete old generations of all profiles in the store's directory and of those elsewhere that are
+  still in their place; stock Nix leaves the latter alone. What was current N days ago stays, as in Nix.
+
+## nix-env and nix-channel
+
+`tools/nix/env.cpp`; `env.sh` compares with stock Nix. Not said otherwise, output, exit codes, `manifest.nix` and the store paths of profiles
+and channels are stock Nix's.
+
+- `nix-env`: `-i` (names, `-A`, `-E`, store paths, `--from-profile`; `-r`, `-P`, `-b`), `-u` (`--lt`, `--leq`, `--eq`, `--always`), `-e`, `--set`, `--set-flag`, `-q` with
+  all its columns, `--json` and `--xml`, `-S`, `-G`, `--rollback`, `--list-generations`, `--delete-generations`; `--dry-run`, `-f`, `-I`, `--arg`, `--argstr`,
+  `--system-filter`.
+- Without `-f` the packages are those of the channels and of `~/.nix-defexpr`, which is only read. Its links `channels` and `channels_root`
+  lead to stock Nix's profiles and are passed over.
+- `-qa` of nixpkgs evaluates all of it each time (24 seconds here, stock Nix 34). Packages of one name can come in another order than stock Nix's.
+- `nix-channel`: `--add`, `--remove`, `--list`, `--update`, `--list-generations`, `--rollback`. The list is stock Nix's file, `~/.nix-channels`; the channels
+  are the profile `/nix/var/nix/profiles/channels` of the store. Without a `NIX_PATH` they are the search path, in `nix ... --impure` too.
+- `--update` always asks the server; stock Nix may take what it got in the last hour. `--update NAME` also gets channels that were never fetched, where
+  stock Nix fails. A tarball with more than one entry, or with a link as its only one, is refused.
 
 ## Git's hashes
 
@@ -391,19 +426,20 @@ builds with stock Nix as the client and as the server, the choice of the machine
 several at once, killed while they build, and as a remote builder of stock Nix.
 `hg.sh` is for Mercurial (skipped without `hg`), `store.sh` for the low-level old commands and Git's hashes (to record what stock Nix does it needs
 root, for a `/nix` of its own), and `misc.sh` for `bundle`, `fetchClosure`, `flake metadata` with its fingerprints, and the old
-commands. `toml.json` has what stock Nix made of 358 TOML texts, with and without the feature `parse-toml-timestamps`.
+commands. `env.sh` is for `nix-env`, `nix-channel` and `--profile`; to record what stock Nix does it needs root, for a layer over `/nix`.
+`toml.json` has what stock Nix made of 358 TOML texts, with and without the feature `parse-toml-timestamps`.
 `NIX_SRC=<checkout of NixOS/nix>` runs Nix's language tests. GNU hello rebuilt here equals Hydra's copy bit for bit.
 
 ## Limitations
 
 - **Nothing in the store runs outside the namespace.** Its programs name `/nix/store/...` for their loader and libraries, which the
   host does not have: `./result/bin/x` fails from a normal shell; `nfcxx nix run`, `shell`, `develop` and `enter` run it, and
-  so do the scripts of `nfcxx nix profile`. Of a profile only `bin` reaches the host: no man pages, completions or desktop files.
-  There is one profile for each store (no `--profile`). `result` links point to the real directory.
+  so do the scripts of profiles. Of a profile only `bin` reaches the host: no man pages, completions or desktop files.
+  `result` links point to the real directory.
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): `nix-env` and what "The old commands" names; `store roots-daemon`; `flake clone` of a specific commit
+- **Not implemented** (each is an error): what "The old commands" names; `copy --profile`; `store roots-daemon`; `flake clone` of a specific commit
   (stock Nix has none either).
 - A realisation is not copied to `ssh://` stores, whose protocol has none, with a warning. `ssh-ng://` takes it.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not

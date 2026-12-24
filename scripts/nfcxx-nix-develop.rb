@@ -14,7 +14,7 @@ class NixDevelop
   CHECKS = %w[allowedReferences allowedRequisites disallowedReferences disallowedRequisites].freeze
   FIXED = %w[outputHash outputHashAlgo outputHashMode].freeze
 
-  # ARGS: drv, profile (a link to keep the environment with, or ""), json, command (or nil), hostBash (or ""),
+  # ARGS: drv, profile (whether to keep the environment in one), json, command (or nil), hostBash (or ""),
   # phase (or ""), redirects (name, path and dir of each), nixShell (nil, or pure, interactive, command (or nil), shell (or ""))
   def initialize(host, args)
     @host = host
@@ -117,7 +117,7 @@ class NixDevelop
     # a variable may hold any bytes, JSON only UTF-8: then each byte goes through as the character with its number
     @env = text.dup.force_encoding("UTF-8").valid_encoding? ? JSON.parse(text.force_encoding("UTF-8")) : narrow(JSON.parse(text.bytes.pack("U*")))
     like_nix_shell(drv) if @old
-    @host.ask("addRoot", { "link" => @args["profile"], "path" => path }) unless @args["profile"].empty?
+    @host.ask("addToProfile", { "path" => path }) if @args["profile"]
   end
 
   # nix-shell's environment has the derivation's own name and outputs

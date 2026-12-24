@@ -18,7 +18,7 @@ Str publicKeysText(Value &v, Pos p);   // the list of an input as the text that 
 Fetched fetchedFrom(const Json &j);
 void registerFetchOps();
 void sourceInfo(const Fetched &f, AttrsBuilder &b, bool git = false);
-Str downloadFile(const Str &url, const Str &dest, Json *immutable = nullptr);   // returns the headers
+Str downloadFile(const Str &url, const Str &dest, Json *immutable = nullptr, Str *effective = nullptr);   // returns the headers; EFFECTIVE: the URL after redirects
 void registerDownloadOps();
 void earlyEnd();   // waits for downloads that were started early and not used, and deletes them
 void fetchEarly(const std::vector<Input> &in);   // starts what fetchInput() will need to download for these

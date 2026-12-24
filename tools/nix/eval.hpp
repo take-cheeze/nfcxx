@@ -320,6 +320,9 @@ void addPrimOp(AttrsBuilder &b, const Str &name, int arity, std::function<void(V
 void makeBuiltins();
 Value &builtinsValue();
 extern std::function<void(const StrSet &wanted)> buildPaths;   // "drv!out" or paths; set by build.cpp
+int compareVersions(std::string_view a, std::string_view b);   // of packages: -1, 0 or 1
+std::pair<Str, Str> splitName(const Str &s);                    // "NAME-1.2" into its name and version
+Str xmlAttr(std::string_view s);                                // in quotes
 Str locateFile(const Str &path);                                // a directory stands for its default.nix
 const Str *virtualFile(const Str &path);                        // <nix/...>
 inline constexpr size_t evalStackSize = (size_t)4 << 30;

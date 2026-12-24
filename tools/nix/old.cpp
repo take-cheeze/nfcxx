@@ -5,13 +5,15 @@
 #include <algorithm>
 
 #include "build.hpp"
+#include "profile.hpp"
 #include "shell.hpp"
 #include "storecmd.hpp"
 
 OldOpts O;
 
 bool oldCommand(const Str &c) {
-  static const StrSet all{"nix-build", "nix-instantiate", "nix-prefetch-url", "nix-collect-garbage", "nix-store", "nix-hash", "nix-copy-closure"};
+  static const StrSet all{"nix-build", "nix-instantiate", "nix-prefetch-url", "nix-collect-garbage", "nix-store", "nix-hash", "nix-copy-closure",
+                          "nix-env", "nix-channel"};
   return all.count(c);
 }
 // Settings are options of all old commands: "--NAME VALUE", or "--NAME" and "--no-NAME". Those that change nothing here are taken in silence,
@@ -41,6 +43,7 @@ static bool settingFlag(const Str &a, const std::function<Str(const Str &)> &val
 bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str &)> &val) {
   if (a.size() > 2 && startsWith(a, "-j")) return conf.set("max-jobs", a.substr(2)), true;
   if (command == "nix-store" && nixStoreFlag(a, val)) return true;
+  if (command == "nix-env" || command == "nix-channel") return envFlag(command, a, val);
   const bool build = command == "nix-build", inst = command == "nix-instantiate", fetch = command == "nix-prefetch-url",
              gc = command == "nix-collect-garbage";
   auto is = [&](const char *x, const char *y = nullptr) { return a == x || (y && a == y); };
@@ -125,76 +128,82 @@ Str urlFolder(const Str &url) { return "(builtins.findFile [ { prefix = \"x\"; p
 void setSearchPath(const Strs &include) {
   Str path = getEnv("NIX_PATH");
   Strs l = include;
-  l.push_back(path.empty() ? "nixpkgs=flake:nixpkgs" : path);   // the registry's
+  l.push_back(path.empty() ? channelsProfile + ":nixpkgs=flake:nixpkgs" : path);   // nix-channel's, or the registry's
   setenv("NIX_PATH", joinStr(":", l).c_str(), 1);
+}
+
+Value *AutoArgs::call(Value *v) {
+  force(*v);
+  if (v->tag() != tLambda || !v->lambda()->hasFormals) return v;
+  if (!args) {
+    AttrsBuilder b;
+    for (auto &[n, e] : texts) evalText(e, absPath("."), b.add(n));
+    Value a;
+    b.into(a);
+    args = a.at;
+  }
+  auto *f = v->lambda();
+  AttrsBuilder b;
+  if (f->ellipsis)
+    for (auto *x : args->sorted()) b.add(x->name, x->v);
+  else
+    for (auto &x : f->formals)
+      if (auto *a = args->find(x.name)) b.add(x.name, a->v);
+  for (auto &x : f->formals)
+    if (!x.def && !args->find(x.name)) throw Error("cannot evaluate a function that has an argument without a value ('" + symName(x.name) +
+        "'): use '--arg' or '--argstr'");
+  auto *a = new Value, *r = new Value;
+  b.into(*a);
+  callFn(*v, *a, *r);
+  return call(r);
+}
+static Strs parts(const Str &path) {
+  Strs r;
+  for (size_t i = 0; i < path.size(); i++) {
+    if (r.empty()) r.push_back("");
+    if (path[i] == '.') r.push_back("");
+    else if (path[i] == '"') {
+      size_t e = path.find('"', i + 1);
+      if (e == Str::npos) throw Error("missing closing quote in selection path '" + path + "'");
+      r.back() += path.substr(i + 1, e - i - 1), i = e;
+    } else r.back() += path[i];
+  }
+  return r;
+}
+Value *AutoArgs::select(Value *v, const Str &path) {
+  for (auto &p : parts(path)) {
+    v = call(v);
+    const bool index = !p.empty() && p.size() < 10 && p.find_first_not_of("0123456789") == Str::npos;
+    if (v->tag() == tList && index) {
+      if (std::stoul(p) >= v->size()) throw Error("list index " + p + " in selection path '" + path + "' is out of range");
+      v = v->l[std::stoul(p)];
+    } else if (v->tag() != tAttrs) {
+      throw Error("the expression selected by the selection path '" + path + "' should be " + (index ? "a list" : "a set") +
+                  " but is " + typeName(*v));
+    } else {
+      auto *a = v->at->find(intern(p));
+      if (!a) throw Error("attribute '" + p + "' in selection path '" + path + "' not found");
+      v = a->v;
+    }
+  }
+  force(*v);
+  return v;
+}
+bool isUrl(const Str &p) { return p.find("://") != Str::npos || startsWith(p, "channel:") || startsWith(p, "flake:"); }
+void evalSource(const Str &p, Value &v) {
+  if (p == "-") evalText(readFile("/dev/stdin"), absPath("."), v);
+  else if (p.size() > 2 && p[0] == '<' && p.back() == '>')
+    evalText("import (builtins.findFile builtins.nixPath " + quotedNix(p.substr(1, p.size() - 2)) + ")", absPath("."), v);
+  else if (isUrl(p)) evalText("import " + urlFolder(p), absPath("."), v);
+  else if (!exists(p)) throw Error("path '" + absPath(p) + "' does not exist");
+  else evalFile(absPath(p), v);
 }
 
 namespace {
 struct Found {   // a derivation
   Str drv, output;
 };
-struct Evaluator {
-  std::vector<std::pair<Str, Str>> texts;
-  Attrs *args = nullptr;
-
-  // V, called with the arguments of the command line when it is a function that takes a set
-  Value *call(Value *v) {
-    force(*v);
-    if (v->tag() != tLambda || !v->lambda()->hasFormals) return v;
-    if (!args) {
-      AttrsBuilder b;
-      for (auto &[n, e] : texts) evalText(e, absPath("."), b.add(n));
-      Value a;
-      b.into(a);
-      args = a.at;
-    }
-    auto *f = v->lambda();
-    AttrsBuilder b;
-    if (f->ellipsis)
-      for (auto *x : args->sorted()) b.add(x->name, x->v);
-    else
-      for (auto &x : f->formals)
-        if (auto *a = args->find(x.name)) b.add(x.name, a->v);
-    for (auto &x : f->formals)
-      if (!x.def && !args->find(x.name)) throw Error("cannot evaluate a function that has an argument without a value ('" + symName(x.name) +
-          "'): use '--arg' or '--argstr'");
-    auto *a = new Value, *r = new Value;
-    b.into(*a);
-    callFn(*v, *a, *r);
-    return call(r);
-  }
-  static Strs parts(const Str &path) {
-    Strs r;
-    for (size_t i = 0; i < path.size(); i++) {
-      if (r.empty()) r.push_back("");
-      if (path[i] == '.') r.push_back("");
-      else if (path[i] == '"') {
-        size_t e = path.find('"', i + 1);
-        if (e == Str::npos) throw Error("missing closing quote in selection path '" + path + "'");
-        r.back() += path.substr(i + 1, e - i - 1), i = e;
-      } else r.back() += path[i];
-    }
-    return r;
-  }
-  Value *select(Value *v, const Str &path) {
-    for (auto &p : parts(path)) {
-      v = call(v);
-      const bool index = !p.empty() && p.size() < 10 && p.find_first_not_of("0123456789") == Str::npos;
-      if (v->tag() == tList && index) {
-        if (std::stoul(p) >= v->size()) throw Error("list index " + p + " in selection path '" + path + "' is out of range");
-        v = v->l[std::stoul(p)];
-      } else if (v->tag() != tAttrs) {
-        throw Error("the expression selected by the selection path '" + path + "' should be " + (index ? "a list" : "a set") +
-                    " but is " + typeName(*v));
-      } else {
-        auto *a = v->at->find(intern(p));
-        if (!a) throw Error("attribute '" + p + "' in selection path '" + path + "' not found");
-        v = a->v;
-      }
-    }
-    force(*v);
-    return v;
-  }
+struct Evaluator : AutoArgs {
   bool one(Value &v, std::vector<Found> &to, std::set<const void *> &seen) {   // whether V is a derivation
     force(v);
     if (!isDerivation(v)) return false;
@@ -308,12 +317,8 @@ int parseOnly(const Strs &pos) {
 }
 Value *fromArg(const Str &p) {
   auto *v = new Value;
-  if (p == "-") evalText(readFile("/dev/stdin"), absPath("."), *v);
-  else if (O.exprs) evalText(p, absPath("."), *v);
-  else if (angled(p)) evalFile(searched(p.substr(1, p.size() - 2)), *v);
-  else if (p.find("://") != Str::npos || startsWith(p, "channel:") || startsWith(p, "flake:")) evalText("import " + urlFolder(p), absPath("."), *v);
-  else if (!exists(p)) throw Error("path '" + absPath(p) + "' does not exist");
-  else evalFile(absPath(p), *v);
+  if (O.exprs && p != "-") evalText(p, absPath("."), *v);
+  else evalSource(p, *v);
   return v;
 }
 int evaluate(bool build, Strs pos, const std::vector<std::pair<Str, Str>> &args) {
@@ -451,20 +456,28 @@ int copyClosure(const Strs &pos) {
 }
 }  // namespace
 
-int runOld(const Str &command, const Strs &pos, const std::vector<std::pair<Str, Str>> &args, int lockFd,
-           const std::function<void(const Str &)> &wipe) {
+int runOld(const Str &command, const Strs &pos, const std::vector<std::pair<Str, Str>> &args, int lockFd) {
   if (command == "nix-store") return runNixStore(pos, lockFd);
   if (command == "nix-collect-garbage") {
     if (!pos.empty()) throw Error("unexpected argument '" + pos[0] + "'");
     S.dryRun = O.dryRun;
     Strs gc{"gc"};
     if (!O.maxFreed.empty()) storeFlag("store", gc, "--max", [] { return O.maxFreed; });
-    if (O.wipe) flock(lockFd, LOCK_SH), wipe(O.olderThan);
+    if (O.wipe) {
+      flock(lockFd, LOCK_SH);
+      for (auto &p : allProfiles()) {
+        if (p.generations().size() > 1) logMsg("removing old generations of profile '" + p.path + "'");
+        PathLock lock(p.path);
+        p.remove({O.olderThan.empty() ? "old" : O.olderThan}, O.dryRun);
+      }
+    }
     return *storeCommand("store", gc, lockFd);
   }
   flock(lockFd, LOCK_SH);
   if (command == "nix-prefetch-url") return prefetchUrl(pos, args);
   if (command == "nix-hash") return hashCommand(pos);
   if (command == "nix-copy-closure") return copyClosure(pos);
+  if (command == "nix-env") return runNixEnv(pos, args);
+  if (command == "nix-channel") return runNixChannel(pos);
   return evaluate(command == "nix-build", pos, args);
 }

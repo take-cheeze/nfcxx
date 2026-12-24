@@ -866,7 +866,7 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   bool isBuiltin = startsWith(d.builder, "builtin:");
   if (!isBuiltin) {
     if (d.system != conf.system && std::find(conf.extraPlatforms.begin(), conf.extraPlatforms.end(), d.system) == conf.extraPlatforms.end())
-      throw Error("a '" + d.system + "' is required to build '" + drvPath + "', but I am a '" + conf.system + "'");
+      builderFailed |= 100, throw Error("a '" + d.system + "' is required to build '" + drvPath + "', but I am a '" + conf.system + "'");
     if (auto fs = at.list("requiredSystemFeatures"))
       for (auto &f : *fs)
         if (!conf.systemFeatures.count(f)) throw Error("the system feature '" + f + "' is required to build '" + drvPath + "', but it is not in 'system-features'");
@@ -910,9 +910,18 @@ void buildDrv(const Str &drvPath, bool check, const Str &repair) {
   int status = 0;
   Str over;   // the limit that the builder went over
   if (isBuiltin) {
-    if (d.builder != "builtin:fetchurl") throw Error("unsupported builtin builder '" + d.builder.substr(8) + "'");
     mkdirs(root + storeDir);
-    fetchurlBuiltin(d, root + outs.at("out"), log);
+    if (!outs.count("out")) throw Error("a builtin builder needs the output 'out'");
+    const Str &out = outs.at("out"), dest = root + out;
+    try {
+      if (d.builder == "builtin:fetchurl") fetchurlBuiltin(d, dest, log);
+      else if (d.builder == "builtin:buildenv") buildEnvBuiltin(d, dest, out);
+      else if (d.builder == "builtin:unpack-channel") unpackChannelBuiltin(d, dest, root + "/build/channel");
+      else throw Error("unsupported builtin builder '" + d.builder.substr(8) + "'");
+    } catch (Error &) {
+      builderFailed |= 100;
+      throw;
+    }
   } else {
     Sandbox s;
     s.root = root;
@@ -1305,6 +1314,11 @@ void substitutePaths(const StrSet &paths) {
     } catch (Error &e) {
       warnMsg(e.what());
     }
+}
+StrSet inCache(StrSet paths) {
+  queryNarInfos(paths);
+  std::erase_if(paths, [](const Str &p) { return !narInfos[p]; });
+  return paths;
 }
 std::map<Str, PathInfo> cacheInfos(const Str &url, const StrSet &paths, bool refs) {
   conf.substituters = {url}, conf.substitute = true, onlyCopy = true;

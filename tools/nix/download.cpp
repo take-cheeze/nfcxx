@@ -16,13 +16,14 @@ Strs curlBase() {
   for (auto &x : curlLogin()) c.push_back(x);
   return c;
 }
-Str downloadFile(const Str &url, const Str &dest, Json *immutable) {
+Str downloadFile(const Str &url, const Str &dest, Json *immutable, Str *effective) {
   if (conf.offline) throw Error("cannot download '" + url + "' with --offline");
   Str hdr = dest + ".headers";
   Strs c = curlBase();
-  for (auto &x : {Str("--output"), hostPath(dest), Str("--dump-header"), hostPath(hdr), Str("--"), url}) c.push_back(x);
+  for (auto &x : {Str("--output"), hostPath(dest), Str("--dump-header"), hostPath(hdr), Str("--write-out"), Str("%{url_effective}"), Str("--"), url}) c.push_back(x);
   auto r = hostTry(c);
   if (r.status) throw Error("unable to download '" + url + "': " + trim(r.err));
+  if (effective) *effective = trim(r.out);
   Str h = exists(hdr) ? readFile(hdr) : "";
   unlink(hdr.c_str());
   if (immutable) {

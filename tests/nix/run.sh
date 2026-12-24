@@ -190,7 +190,8 @@ sshd=; [ "$(id -u)" != 0 ] || sshd=$(PATH=$PATH:/usr/sbin command -v sshd)
 part() { sed "$([ -n "$stock" ] || echo '/^stock Nix$/,/^end of stock$/d');$([ -n "$sshd" ] || echo '/^sshd$/,$d')" "$1"; }
 eq "S3 buckets, and caches written over HTTP" "$(part $t/s3.expected)" "$(mkdir $tmp/s3; cd $tmp/s3; STOCK=$stock $t/s3.sh $N 2>&1)"
 [ "$(uname -m)" != x86_64 ] || eq "ssh:// stores and remote builders" "$(part $t/ssh.expected)" "$(mkdir $tmp/ssh; cd $tmp/ssh; STOCK=$stock SSHD=$sshd $t/ssh.sh $N 2>&1 </dev/null)"
-[ "$(uname -m)" != x86_64 ] || eq "the daemon" "$(part $t/daemon.expected)" "$(mkdir $tmp/daemon; cd $tmp/daemon; STOCK=$stock $t/daemon.sh $N 2>&1 </dev/null)"
+# one at a time on a machine: the collector sees the store paths in all processes, also those of another run
+[ "$(uname -m)" != x86_64 ] || eq "the daemon" "$(part $t/daemon.expected)" "$(mkdir $tmp/daemon; cd $tmp/daemon; STOCK=$stock flock /tmp/nfcxx-nix-daemon-test-$UID.lock $t/daemon.sh $N 2>&1 </dev/null)"
 cp flake.lock ../lock1; $N flake lock 2>/dev/null; eq "lock: stable" "$(cat ../lock1)" "$(cat flake.lock)"
 q() { $N eval --json ".#info" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(*[d[k] for k in sys.argv[1:]])' "$@"; }
 eq "inputs" "hello f hello sub raw
@@ -687,7 +688,7 @@ has "config show: no secrets" "access-tokens = github.com=(hidden)" "$($N config
 has "config check" "[PASS] The store can be written." "$($N config check)"
 cd $tmp/misc
 eq "the old commands: through nfcxx" "hi hi" "$(cat $NFCXX_NIX_STORE$($root/nfcxx nix-build --no-out-link one.nix 2>&1)) $(cat $NFCXX_NIX_STORE$($root/nfcxx nix nix-build --no-out-link one.nix 2>&1))"
-mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage nix-hash nix-copy-closure; do ln -s $N bin/$c; done
+mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage nix-hash nix-copy-closure nix-env nix-channel; do ln -s $N bin/$c; done
 eq "the old commands: links of their names" "$($N nix-build --no-out-link one.nix 2>&1) 5" "$(bin/nix-build --no-out-link one.nix 2>&1) $(bin/nix-instantiate --eval -A n 2>&1)"
 for l in "nix-store --tree" "nix-store --list" "nix-instantiate --restrict-eval --eval -E 1" "nix-build --run-env one.nix" "nix-copy-closure" "nix-build --hash-algo md5"; do
   o=$($N $l 2>&1); rc=$?; [ $rc = 1 ] && [[ $o == *error:* ]] && ok "$l: an error" || bad "$l: an error" "rc $rc $o"; done
@@ -697,6 +698,35 @@ eq "the old commands: nix-hash" "$($N nix-hash one.nix) $($N nix-hash one.nix)" 
   $N nix-collect-garbage -d > gc.log 2>&1; echo "$? $(cat kept 2>/dev/null) $([ -e $NFCXX_NIX_STORE$b ] && echo there || echo gone)" > gc.out )
 eq "nix-collect-garbage" "0 a dflt gone" "$(cat gc.out)"
 eq "nix-store --dump, --add" "$($N hash path one.nix)" "$($N path-info --json $($N nix-store --add one.nix) 2>/dev/null | python3 -c 'import json, sys; print(*[v["narHash"] for v in json.load(sys.stdin).values()])')"
+
+# --- nix-env, nix-channel, --profile ------------------------------------------------------------------------------------
+eq "nix-env, nix-channel and --profile are stock Nix's" "$(cat $t/env.expected)" "$(mkdir $tmp/nixenv; cd $tmp/nixenv; $t/env.sh $N 2>&1)"
+mkdir $tmp/nixenv2; cd $tmp/nixenv2; before=$NFCXX_NIX_STORE; export NFCXX_NIX_STORE=$PWD/store   # its profile is not one of `nix profile`
+s=$NFCXX_NIX_STORE; p=$PWD/p; bin=$s/bin; nixenv() { $N nix-env -f ../nixenv/pkgs.nix "$@" 2>>log; }
+rm -f $bin/*; o=$($N nix-env -f ../nixenv/pkgs.nix -iA bar 2>&1); has "nix-env: says where the commands are" "PATH='$bin':" "$o"
+eq "nix-env: links of its name, a command from outside" "bar-0.1 bar-0.1 out" "$($tmp/misc/bin/nix-env -q) $($bin/bar-out)"
+nixenv -p $p -iA baz foo; eq "nix-env -p: its commands" "baz out foo-1.0 out bar-man bar-out" "$($PWD/p-bin/baz-out) $($PWD/p-bin/foo-out) $(echo $(ls $bin))"
+nixenv -p $p -e foo; nixenv -S $p; eq "nix-env -S: the profile of the others too" "baz baz-out baz-out baz" "$(nixenv -q) $(echo $(ls $bin)) $(ls p-bin) $($N profile list | sed -n 's/^Name: *//p')"
+nixenv -p /nix/var/nix/profiles/profile -iA clash; nixenv --rollback; eq "nix-env -S: STORE/bin is for the one in use" "baz-out foo-out" "$(echo $(ls $bin))"
+echo 'let d = n: derivation { name = n; system = "x86_64-linux"; builder = "/bin/bash"; args = [ ]; }; in { a = d "a"; b = d "b"; }' > dev.nix
+for a in a a b; do $N develop --profile $PWD/dev -f dev.nix $a -c true 2>>err; done; $N print-dev-env -f dev.nix a --profile $PWD/dev >>err 2>&1; $N nix-env -p $PWD/dev --rollback 2>>err
+eq "develop --profile: generations" "dev-1-link dev-2-link dev-3-link dev-2-link" "$(echo $(ls -d dev-*) $(readlink dev))"
+# the collector: what each generation holds stays, until it is deleted
+live() { for l in p-*-link dev-*-link; do [ ! -L $l ] || { [ -e "$l" ] && echo $l; }; done | xargs; }
+$N store gc > gc.log 2>&1; eq "profiles: kept by gc" "p-1-link p-2-link dev-1-link dev-2-link dev-3-link foo-1.0 out" "$(live) $(p-1-link/bin/foo-out >/dev/null 2>&1; $N enter -- $PWD/p-1-link/bin/foo-out)"
+ln -s /none q-1-link; nixenv -p $PWD/other -iA foo; mv other other.old   # neither is a profile
+$N nix-collect-garbage --delete-older-than 1d > gc.log 2>&1; eq "nix-collect-garbage --delete-older-than: what is newer stays" "p-1-link p-2-link dev-1-link dev-2-link dev-3-link" "$(live)"
+o=$($N nix-collect-garbage -d --dry-run 2>&1); has "nix-collect-garbage -d --dry-run" "would remove profile version 2" "$o"; $N nix-collect-garbage -d > gc.log 2>&1
+eq "nix-collect-garbage -d: all profiles" "p-1-link dev-2-link other-1-link q-1-link foo-1.0 out" "$(live) $(ls -d other-1-link q-1-link | xargs) $($bin/foo-out)"
+for l in $s/nix/var/nix/profiles/channels-*-link; do echo $l; done | wc -l > n; eq "nix-collect-garbage -d: the channels" 1 "$(cat n)"; nixenv -S /nix/var/nix/profiles/profile
+# channels and archives are not trusted
+x="file://$PWD/srv"; mkdir -p srv/{link,up,abs} up; ln -s /etc srv/up/top; tar cJf srv/link/nixexprs.tar.xz -C srv/up top; echo > up/f
+tar cJPf srv/up/nixexprs.tar.xz -C up ../up/f; tar cJPf srv/abs/nixexprs.tar.xz $PWD/up/f; rm -r up
+for a in link up abs; do $N nix-channel --add $x/$a h > /dev/null; $N nix-channel --update h > out 2>&1; rc=$?; l=$(readlink $s$(readlink $s/nix/var/nix/profiles/$(readlink $s/nix/var/nix/profiles/channels))/h)
+  [ ! -e up ] && [ -z "$(find "$s$l" -type l 2>/dev/null)" ] && ok "nix-channel: a tarball with '$a' stays in its place" || bad "nix-channel: a tarball with '$a' stays in its place" "$rc $l $(cat out)"; done
+printf 'file:///x ../../x\n' > $HOME/.nix-channels; has "nix-channel: a name in the file" "invalid channel identifier" "$($N nix-channel --update 2>&1)"
+printf -- '--output=/x y\n' > $HOME/.nix-channels; has "nix-channel: a URL in the file" "invalid channel URL" "$($N nix-channel --update 2>&1)"; rm $HOME/.nix-channels
+cd $tmp/misc; export NFCXX_NIX_STORE=$before
 # fetchClosure: what would have to be rewritten
 has "fetchClosure: only with the feature" "missing" "$($N eval --expr 'builtins.fetchClosure { }' 2>&1)"
 # nix-shell with the URL of a tarball; nix edit
@@ -746,6 +776,9 @@ else
     devShells.default = p.mkShell { packages = [ p.jq ]; }; }); }
 F
   $N flake lock 2>err; has "online: lock" '"rev"' "$(cat flake.lock 2>/dev/null || cat err)"
+  o=$(export NFCXX_NIX_STORE=$tmp/envstore; ($N nix-channel --add ${channel%/*} nixpkgs; $N nix-channel --update; $N nix-env -iA nixpkgs.hello; $N nix-env -qaP -A nixpkgs.jq; $NFCXX_NIX_STORE/bin/hello; $N eval --impure --raw --expr '(import <nixpkgs> { }).hello.name') 2>&1)
+  has "online: nix-channel" "unpacking 1 channels" "$o"; has "online: nix-env -iA nixpkgs.hello" "Hello, world!" "$o"; has "online: nix-env -qaP" "nixpkgs.jq  jq-" "$o"
+  rm -f $HOME/.nix-channels
   # independent work on one store, at the same time
   o=$tmp/online; mkdir $o
   drvs="with import (fetchTarball \"$channel\") { }; lib.concatMapStringsSep \"\n\" (p: p.drvPath) [ hello python3 firefox ghc rustc gnome-shell pkgsCross.aarch64-multiplatform.hello pkgsStatic.jq ]"

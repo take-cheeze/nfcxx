@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "eval.hpp"
+#include "profile.hpp"
 
 void evalArith(int op, Value &a, Value &b, Value &o, Pos p);
 std::function<void(const StrSet &)> buildPaths;
@@ -116,13 +117,19 @@ static bool partLess(std::string_view a, std::string_view b) {
   if (x) return false;
   return a < b;
 }
-static int compareVersions(std::string_view a, std::string_view b) {
+int compareVersions(std::string_view a, std::string_view b) {
   while (!a.empty() || !b.empty()) {
     auto x = versionPart(a), y = versionPart(b);
     if (partLess(x, y)) return -1;
     if (partLess(y, x)) return 1;
   }
   return 0;
+}
+
+std::pair<Str, Str> splitName(const Str &s) {
+  for (size_t i = 0; i + 1 < s.size(); i++)
+    if (s[i] == '-' && !isalpha((unsigned char)s[i + 1])) return {s.substr(0, i), s.substr(i + 1)};
+  return {s, ""};
 }
 
 static const std::regex &regexFor(const Str &s, Pos p) {
@@ -325,7 +332,10 @@ static void findFile(Value **a, Pos p, Value &o) {
     else continue;
     if (path.find(':') != Str::npos) path = searchPathUrl(path);
     Str r = canonPath(path + suffix);
-    if (exists(r)) return o.mkPath(r);
+    if (char *real = realpath(r.c_str(), nullptr)) {   // without symbolic links, as a channel's would be
+      o.mkPath(real);
+      return free(real);
+    }
   }
   if (startsWith(n, "nix/") && virtualFile("/__corepkgs__" + n.substr(3))) return o.mkPath("/__corepkgs__" + n.substr(3));
   throw CatchableError(conf.pure ? "cannot look up '<" + n + ">' in pure evaluation mode (use '--impure' to override)"
@@ -335,7 +345,7 @@ static void findFile(Value **a, Pos p, Value &o) {
 void registerFetchers(AttrsBuilder &b);
 void registerClosure(AttrsBuilder &b);
 
-static Str xmlAttr(std::string_view s) {
+Str xmlAttr(std::string_view s) {
   Str r = "\"";
   for (char c : s) switch (c) {
       case '"': r += "&quot;"; break;
@@ -452,7 +462,7 @@ void makeBuiltins() {
   {
     Strs l;
     static const StrSet schemes{"http", "https", "file", "channel", "flake"};
-    for (auto &x : conf.pure ? Strs() : splitStr(getEnv("NIX_PATH"), ':')) {   // "nixpkgs=flake:nixpkgs:/dir": some colons do not separate
+    for (auto &x : conf.pure ? Strs() : splitStr(getEnv("NIX_PATH", channelsProfile), ':')) {   // "nixpkgs=flake:nixpkgs:/dir": some colons do not separate
       if (!l.empty() && schemes.count(l.back().substr(l.back().find('=') + 1))) l.back() += ":" + x;
       else l.push_back(x);
     }
@@ -964,12 +974,7 @@ void makeBuiltins() {
     o.mkList(l, r.size());
   });
   def("parseDrvName", 1, [](ARGS) {
-    Str s = forceStrNoCtx(*a[0], p), n = s, v;
-    for (size_t i = 0; i + 1 < s.size(); i++)
-      if (s[i] == '-' && !isalpha((unsigned char)s[i + 1])) {
-        n = s.substr(0, i), v = s.substr(i + 1);
-        break;
-      }
+    auto [n, v] = splitName(forceStrNoCtx(*a[0], p));
     AttrsBuilder r;
     r.add("name").mkStr(n);
     r.add("version").mkStr(v);

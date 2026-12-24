@@ -1,5 +1,6 @@
-// The commands from before "nix": nix-build, nix-instantiate, nix-prefetch-url, nix-collect-garbage, nix-hash, nix-copy-closure (old.cpp)
-// and nix-store (nixstore.cpp, nixops.cpp), mostly as thin fronts of what the others do (docs/notes/nix.md, "The old commands").
+// The commands from before "nix": nix-build, nix-instantiate, nix-prefetch-url, nix-collect-garbage, nix-hash, nix-copy-closure (old.cpp),
+// nix-store (nixstore.cpp, nixops.cpp), nix-env and nix-channel (env.cpp), as far as they are thin fronts of what the others do
+// (docs/notes/nix.md, "The old commands").
 #pragma once
 #include "eval.hpp"
 
@@ -27,10 +28,8 @@ extern OldOpts O;
 bool oldCommand(const Str &command);
 // Takes the flag A of COMMAND, whose values come from VAL. False: it is one of those that all commands have; an error for others.
 bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str &)> &val);
-// ARGS: --arg and --argstr, names and expressions; LOCKFD is the garbage collector's lock, not yet held; WIPE deletes old generations of
-// the profile
-int runOld(const Str &command, const Strs &pos, const std::vector<std::pair<Str, Str>> &args, int lockFd,
-           const std::function<void(const Str &)> &wipe);
+// ARGS: --arg and --argstr, names and expressions; LOCKFD is the garbage collector's lock, not yet held
+int runOld(const Str &command, const Strs &pos, const std::vector<std::pair<Str, Str>> &args, int lockFd);
 
 void setSearchPath(const Strs &include);   // -I before $NIX_PATH, for the builtins that are not made yet
 Str quotedNix(const Str &s);                // S as a Nix string
@@ -55,3 +54,18 @@ bool verifyPath(const Str &path);
 int verifyStore(bool contents, bool repair);
 
 Str showExpr(Expr *e);   // show.cpp
+
+struct AutoArgs {
+  std::vector<std::pair<Str, Str>> texts;   // --arg and --argstr
+  Attrs *args = nullptr;
+  Value *call(Value *v);                      // V, called with them when it is a function that takes a set
+  Value *select(Value *v, const Str &path);   // the attribute path PATH below V
+};
+bool isUrl(const Str &p);
+void evalSource(const Str &p, Value &v);   // -f: a file, <NAME>, a URL's tarball or "-"
+
+void envArgs(const Strs &in);   // before the flags of nix-env are read: some mean another thing for a query
+bool envFlag(const Str &command, const Str &a, const std::function<Str(const Str &)> &val);
+int runNixEnv(const Strs &pos, const std::vector<std::pair<Str, Str>> &args);
+Json nixEnvPackages(const Str &path);   // [{name, path}] of a profile that nix-env made, at PATH in the store
+int runNixChannel(const Strs &pos);

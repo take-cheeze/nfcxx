@@ -15,6 +15,7 @@
 #include "flake.hpp"
 #include "helper.hpp"
 #include "old.hpp"
+#include "profile.hpp"
 #include "repl.hpp"
 #include "shell.hpp"
 #include "side.hpp"
@@ -44,6 +45,7 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   registry list|add|remove|pin|resolve
   nix-shell -p PKG... [--run CMD] [--pure]   a shell with packages of <nixpkgs>; also: nix-shell [FILE|URL] [-A ATTR]
   nix-build, nix-instantiate, nix-prefetch-url, nix-collect-garbage, nix-store, nix-hash, nix-copy-closure   the old commands
+  nix-env -i|-u|-e|-q ..., nix-channel --add|--update ...   packages by their names, and what they come from
   derivation show, path-info, log, hash file|path|convert, why-depends REF#ATTR REF#ATTR
   copy --to|--from STORE [REF#ATTR]...   a binary cache (file://, https://, s3://), another machine (ssh://) or another store's directory
   store gc|delete|verify|repair|optimise|sign|make-content-addressed|add|prefetch-file|ls|cat|dump-path|diff-closures|path-from-hash-part|info
@@ -54,7 +56,6 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
 The store is in $NFCXX_NIX_STORE, or --store DIR, or ~/.local/share/nfcxx/nix. No daemon and no root are needed.
 )";
 
-int cmdProfile();
 struct Args {
   Strs pos, command;
   bool haveCommand = false;
@@ -181,14 +182,8 @@ Item resolve(const Str &arg, const Strs &prefixes, const Strs &defaults) {
       return r.storePath = toStorePath(s), r;
     }
   }
-  if (hash == Str::npos && exists(s)) {   // ./result
-    struct stat st;
-    if (lstat(s.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
-      Str t = readLink(s);
-      if (startsWith(t, storeRoot + "/nix/store/")) t = t.substr(storeRoot.size());
-      if (inStore(t)) return r.storePath = toStorePath(t), r;
-    }
-  }
+  if (hash == Str::npos && exists(s))   // ./result, or a profile
+    if (const Str t = followToStore(s); !t.empty()) return r.storePath = t, r;
   Str ref = hash == Str::npos ? s : s.substr(0, hash), frag = hash == Str::npos ? "" : percentDecode(s.substr(hash + 1));
   if (ref.empty()) ref = ".";
   Value *root;
@@ -334,6 +329,11 @@ Str hostProgram(const Str &name) {
 }
 
 // --- commands ---
+void addToProfile(const Str &path) {
+  Profile p(A.profile);
+  PathLock lock(p.path);
+  p.add(path);
+}
 int cmdBuild() {
   std::vector<Built> bs;
   StrSet want;
@@ -372,6 +372,15 @@ int cmdBuild() {
     }
   }
   if (A.json) puts(jsonText(j).c_str());
+  if (!A.profile.empty() && !A.dryRun) {
+    Strs all;
+    for (auto &b : bs) {
+      for (auto &[k, p] : b.outs) all.push_back(p);
+      if (!b.plain.empty()) all.push_back(b.plain);
+    }
+    if (all.size() != 1) throw Error("'--profile' requires that the arguments produce a single store path, but there are " + std::to_string(all.size()));
+    addToProfile(all[0]);
+  }
   return 0;
 }
 
@@ -589,11 +598,11 @@ Json developCall(const Str &what) {
     r["name"] = d.name, r["builder"] = d.builder, r["env"] = env, r["json"] = d.env.count("__json") ? Json(d.env.at("__json")) : Json();
     return r;
   };
-  helperOps["addRoot"] = [](const Json &q) { return store.addRoot(q.str("link"), q.str("path")), Json(); };
+  helperOps["addToProfile"] = [](const Json &q) { return addToProfile(q.str("path")), Json(); };
   Json c = Json::object();
   c["drv"] = drvOf(i, true);
   c["prompt"] = conf.bashPrompt ? Json(*conf.bashPrompt) : Json(), c["promptPrefix"] = conf.bashPromptPrefix, c["promptSuffix"] = conf.bashPromptSuffix;
-  c["profile"] = A.profile, c["json"] = Json(A.json), c["hostBash"] = hostProgram("bash"), c["command"] = Json();
+  c["profile"] = Json(!A.profile.empty()), c["json"] = Json(A.json), c["hostBash"] = hostProgram("bash"), c["command"] = Json();
   for (auto &a : A.command) c["command"].push(Json(a));
   c["phase"] = A.phase, c["redirects"] = Json::array(), c["nixShell"] = Json();
   for (auto &[name, dir] : A.redirects) {
@@ -638,12 +647,9 @@ void prepareNixShell() {
   A.pos = {src.drv.empty() ? A.nixShell.attr : src.drv};
 }
 int cmdOld(int lock) try {
-  return runOld(command, A.pos, A.autoArgs, lock, [](const Str &olderThan) {
-    A.pos = {"wipe-history"}, A.dryRun = O.dryRun, A.olderThan = olderThan;
-    cmdProfile();
-  });
+  return runOld(command, A.pos, A.autoArgs, lock);
 } catch (std::exception &e) {
-  if (!builderFailed) throw;
+  if (!builderFailed || command == "nix-channel") throw;
   return logMsg(Str("error: ") + e.what()), builderFailed;   // as Nix's old commands end then
 }
 int cmdNixShell() {
@@ -1220,12 +1226,18 @@ Json profileInstall(const Json &q) {
 }
 
 int cmdProfile() {
-  if (!A.profile.empty()) throw Error("'nfcxx nix profile' has one profile for each store: '--profile' is not supported (use '--store')");
+  Profile profile(A.profile);
+  if (startsWith(profile.path, "/nix/")) mkdirs(dirName(profile.path));
+  const Str sub = A.pos.empty() ? "" : A.pos[0];
+  std::optional<PathLock> lock;
+  if (sub != "list" && sub != "history") lock.emplace(profile.path);
+  if (sub == "rollback") return profile.rollback(A.generation, A.dryRun), 0;
+  if (sub == "wipe-history") return profile.remove({A.olderThan.empty() ? "old" : A.olderThan}, A.dryRun), 0;
   TmpDir tmp;
   Json c = Json::object(), names = Json::array();
   for (size_t i = 1; i < A.pos.size(); i++) names.push(Json(A.pos[i]));
-  c["sub"] = Json(A.pos.empty() ? "" : A.pos[0]), c["names"] = names, c["all"] = Json(A.all), c["json"] = Json(A.json), c["dryRun"] = Json(A.dryRun);
-  c["priority"] = A.priority ? Json(*A.priority) : Json(), c["to"] = A.generation ? Json(*A.generation) : Json(), c["olderThan"] = Json(A.olderThan);
+  c["sub"] = Json(sub), c["names"] = names, c["all"] = Json(A.all), c["json"] = Json(A.json);
+  c["priority"] = A.priority ? Json(*A.priority) : Json();
   c["regex"] = Json::array(), c["pretty"] = Json(jsonPretty < 0 ? (bool)isatty(1) : jsonPretty > 0);
   for (auto &r : A.regex) c["regex"].push(Json(r));
   c["tmp"] = Json(tmp.path);
@@ -1241,7 +1253,20 @@ int cmdProfile() {
     return r;
   };
   helperOps["profileBuild"] = profileBuild, helperOps["profileInstall"] = profileInstall;
+  helperOps["profileInfo"] = [&](const Json &) {
+    Json r = Json::object();
+    r["current"] = profile.current(), r["path"] = profile.target(), r["generations"] = Json::array();
+    for (auto &g : profile.generations()) {
+      Json x = Json::object();
+      x["number"] = g.number, x["time"] = Json((int64_t)g.time), x["path"] = followToStore(g.link);
+      r["generations"].push(x);
+    }
+    return r;
+  };
+  helperOps["profileOldManifest"] = [](const Json &q) { return nixEnvPackages(q.str("path")); };
+  helperOps["profileSwitch"] = [&](const Json &q) { return profile.add(q.str("path")), Json(); };
   helperCall("profile", c);
+  if (sub == "add" || sub == "install") profile.writeCommands(), profile.adviseCommands();
   return 0;
 }
 
@@ -1254,6 +1279,7 @@ void checkEnvFlags() {
 }
 void parseArgs(Strs in) {
   size_t i = 0;
+  if (!in.empty() && in[0] == "nix-env") envArgs(in);
   auto val = [&](const Str &f) -> Str {
     if (i + 1 >= in.size()) throw Error("flag '" + f + "' requires an argument");
     return in[++i];
@@ -1415,6 +1441,7 @@ void parseArgs(Strs in) {
     else if (a == "--format" || a == "--to") A.hashFormat = val(a);
     else throw Error("unrecognised flag '" + a + "'");
   }
+  if (!A.profile.empty() && !StrSet{"build", "develop", "print-dev-env", "profile"}.count(command)) throw Error("unrecognised flag '--profile'");
   if (command == "nix-shell") return;
   if (oldCommand(command)) {
     if (!A.command.empty()) A.pos.insert(A.pos.end(), A.command.begin(), A.command.end()), A.command.clear();   // after "--"
