@@ -197,8 +197,36 @@ Seconds in the compiled helper, before / after, for three of 40 parts of `sqlite
 | e-graph | 0.56 / 0.34 | 0.45 / 0.30 | 0.70 / 0.39 |
 | the stage without QBE | 1.15 / 0.89 | 0.71 / 0.59 | 1.25 / 0.92 |
 
-What is left there is walks over the forms, which is also what the conversion and the emitter do: those need the functions
-themselves as flat arrays, from the reader to the emitter.
+What is left there is walks over the forms.
+
+### The converter and the emitter
+
+The functions are nested forms still, but no phase copies them any more, and what a phase knows about a function is in arrays.
+
+- **No forms between the phases.** `Converter#parts` gives the e-graph the converter's own blocks (`optimize_converted` in
+  `pathb-ssa-build`), and `emitter_form` puts the optimized blocks' instructions into the emitter's form as they are. Before, each
+  function was made into a form and copied token by token twice (`reform`). Each function is optimized right after its conversion.
+  The Rust route's extensions (`pathb-function-cache.rb`, `pathb-ssa-parallel.rb`) take the forms between the two phases: they set
+  `$ssa_form_hooks`, and the driver then works as before. `PATHB_SSA_REFORM_CHECK=1` compares both ways with the text.
+- **The converter** numbers its variables (the registers a `set` assigns, then the promoted slots). The renaming stacks, the phis, the
+  dominator tree and the frontiers are arrays by variable or block. A form in which the renaming replaces nothing is used as it is, not
+  copied. The renaming walk numbers the blocks as it enters and leaves them, so `verify` tests dominance with two comparisons, not a walk
+  up the tree. A slot is looked up by its quoted name, with no string made for each use.
+- **The emitter** walks a function once for all the questions about the whole of it (`scan_form`: `FnFacts` and `ModuleFacts`): its
+  direct callees, the largest asm-block, exception tables, lifetimes, the module's volatile operations, address cells and wide
+  constants. Each of these had a walk of its own, about ten. The facts are in the context's `:facts`, not in its `:link`, which the
+  function cache takes into its keys.
+
+Seconds in the compiled helper, before the e-graph's change / after it / now (the same parts, the IL byte-identical, also with `--asan`,
+`--safe`, `--profile`, `--debug-lines`, `--pic`, `--no-pie` and for the other targets):
+
+| | part 0 | part 13 | part 30 |
+|---|---:|---:|---:|
+| conversion | 0.18 / 0.18 / 0.09 | 0.10 / 0.10 / 0.07 | 0.32 / 0.31 / 0.17 |
+| emitter (functions) | 0.13 / 0.15 / 0.10 | 0.10 / 0.12 / 0.06 | 0.18 / 0.17 / 0.10 |
+| the stage without QBE | 1.15 / 0.90 / 0.66 | 0.71 / 0.56 / 0.42 | 1.25 / 0.97 / 0.63 |
+
+The e-graph is again the largest phase (40% to 60%).
 
 ### A C port (estimate)
 

@@ -653,4 +653,5 @@ module PathbIncrementalBuild
   end
 end
 
+$ssa_form_hooks = true   # the converted functions are passed on as forms (scripts/pathb-ssa-build)
 extend PathbIncrementalBuild
