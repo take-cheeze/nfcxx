@@ -67,7 +67,7 @@ if [ -z "$in" ] || { [ "$emit_ir" -eq 0 ] && [ -z "$out" ]; }; then
 fi
 
 mkdir -p "$build"
-[ "$emit_ir" -eq 1 ] || codegen=$(ruby "$root/scripts/pathb-cg.rb")
+codegen=$(ruby "$root/scripts/pathb-cg.rb")   # (--emit-ir too: the preludes below are compiled in any case)
 # Rebuild the front end and the runtime when a source is newer than the product.
 stale() {
   local product=$1; shift
@@ -131,7 +131,7 @@ assemble() { # OBJECT SOURCE
 # driver runs them before the program.
 preludes=(spl reflection date dom random mysqli fileinfo gd curl)
 for p in "${preludes[@]}"; do
-  if stale "$build/$p.o" "$src/runtime/$p.php" "${fe_srcs[@]}" "$root"/scripts/pathb-qbe-emit.rb ${codegen:+"$codegen"}; then
+  if stale "$build/$p.o" "$src/runtime/$p.php" "${fe_srcs[@]}" "$root"/scripts/pathb-qbe-emit.rb "$codegen"; then
     "$build/php_lower" --defer-missing --id "$p" "$src/runtime/$p.php" > "$build/$p.ir.tmp.$$"
     "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$build/$p.ir.tmp.$$" > "$build/$p.ssa.tmp.$$"
     "$codegen" -o "$build/$p.s.tmp.$$" "$build/$p.ssa.tmp.$$"
