@@ -128,6 +128,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &piece = std::get<121>(plans);
   auto &piece_next = std::get<122>(plans);
   auto &piece_clear = std::get<123>(plans);
+  auto &own_add = std::get<124>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -729,7 +730,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             break;
           }
           if (op != Piece::kNone) {
-            temp_ahead((op == Piece::kAdd ? "mrbbc_add_lit\" " : "mrbbc_append_lit\" ") + c.reg(x[0] - 1) + " @\"" + item +
+            temp_ahead((op == Piece::kAdd && own_add.count(idx + 1) == 0 ? "mrbbc_add_lit\" " : "mrbbc_append_lit\" ") + c.reg(x[0] - 1) + " @\"" + item +
                        "\" (const long " + num(static_cast<long long>(k.s.size())) + ")");
           }
         }
@@ -806,6 +807,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           call_binop(c, op, c.reg(x[0]), c.reg(x[0]), c.reg(x[0] + 1));
           c.op_send = 0;
           break;
+        }
+        // OWN_SUM: "(" + x (a literal on the right was tried already, PIECE)
+        if (own_add.count(idx) != 0 && piece.at != idx) {
+          const std::string got = c.fresh(), some = c.fresh();
+          opnd_done = done_label(c);
+          c.line("(let " + got + " int (call int &\"mrbbc_append_own\" " + c.reg(x[0]) + "))");
+          temp_answered(got, some, 0, opnd_done);
         }
         // KnownInts: the right operand's constant, when R[a+1] holds one here
         const auto k = known[idx].find(x[0] + 1);
@@ -5617,9 +5625,37 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   auto farg_at = [&](std::size_t j, unsigned R) {
     return insns[j].pc != pend_leave && vsites.calls.count(j) == 0 && spec_farg_site(oc, insns[j], tyf[j], R);
   };
-  // `x + [...]` and `x + "lit"`: an ADD of the literal right before it. Its result is never a Float, and neither is an x it
-  // takes, so neither is kept unboxed for it. (ARY_OPERAND and PIECE also jump past the ADD, whose code would set the pair.)
+  // OWN_SUM: the ADDs whose left operand is a String that nothing else holds. The STRING of `"(" + x + ")"` makes a new String
+  // in a temporary, and until the ADD that reads it only registers above it are written, in the same straight-line code; the
+  // sum with a core + (ary_operand_core, a closed-world rule) is a new String again, or raises. So is an interpolation
+  // (STRCAT). Such an ADD may append to its left operand in place of making the sum.
+  std::set<std::size_t> own_add;
+  if (ary_operand_core(sh, "+")) {
+    auto above = [&](const mrb::Insn &m, unsigned r) {  // m writes a register above r and does not read r
+      switch (m.op) {
+        case mrb::OP_MOVE: case mrb::OP_GETIDX0: return m.args.at(1) != r;
+        case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_STRCAT: case mrb::OP_GETIV: case mrb::OP_GETCONST:
+        case mrb::OP_GETUPVAR: case mrb::OP_GETIDX: case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB: case mrb::OP_SSEND:
+        case mrb::OP_SSEND0: case mrb::OP_SSENDB: case mrb::OP_BLOCK: case mrb::OP_ARRAY: case mrb::OP_ADD: case mrb::OP_SUB:
+        case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_ADDI: case mrb::OP_SUBI: return true;
+        default: return loads(m.op);
+      }
+    };
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      if (insns[i].op != mrb::OP_STRING || ext_prefix(insns[i]) || insns[i].args.at(0) < irep.nlocals) continue;
+      const unsigned r = insns[i].args.at(0);
+      for (std::size_t j = i + 1; j < insns.size(); ++j) {
+        const mrb::Insn &m = insns[j];
+        if (ext_prefix(m) || m.args.empty() || m.pc == pend_leave || !plain_pc(insns[i].pc, m.pc)) break;
+        if (m.args[0] == r && m.op == mrb::OP_ADD) own_add.insert(j);
+        else if (m.args[0] == r ? m.op != mrb::OP_STRCAT : m.args[0] < r || !above(m, r)) break;
+      }
+    }
+  }
+  // `x + [...]` and `x + "lit"`: an ADD of the literal right before it, and a sum of OWN_SUM. Its result is never a Float, and neither is an x it
+  // takes, so neither is kept unboxed for it. (These rules also jump past the ADD, whose code would set the pair.)
   auto ary_rhs = [&](std::size_t j) {
+    if (own_add.count(j) != 0) return true;
     return j > 0 && insns[j].op == mrb::OP_ADD &&
            (insns[j - 1].op == mrb::OP_ARRAY || insns[j - 1].op == mrb::OP_STRING || insns[j - 1].op == mrb::OP_FSTRING) &&
            insns[j - 1].args.at(0) == insns[j].args.at(0) + 1 && plain_pc(insns[j - 1].pc, insns[j].pc);
@@ -6189,7 +6225,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return idx;
   };
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

@@ -1968,6 +1968,14 @@ ARY_OPERAND (`ary_operand_core` for `<<`, `chr` and `+`). The jump of an answere
 so nothing after it may depend on what that code sets: the sum of a literal is never kept as an unboxed Float (`ary_rhs`),
 whose flag the operator's code would clear.
 
+**Sums that append to their left operand** (OWN_SUM, `own_add` in `lower_irep`). `"(" + x + ")"` copied everything so far at
+each `+`. The String of the `STRING` is new and in a temporary, and until the `ADD` that reads it only registers above it are
+written, in the same straight-line code, so nothing else holds it. A core `+` gives a new String again or raises, and so does
+an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_append_own` for two Strings of one encoding, and
+`mrbbc_append_lit` for a literal (PIECE). For another operand the ordinary code runs. A chain that starts with any other value
+(`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The closed-world condition is that `+` is the
+core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
+
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
 

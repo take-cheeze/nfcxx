@@ -27190,6 +27190,14 @@ int mrbbc_append_lit(MV *a, const char *p, long n) {
   if (n > 0) strcat_bytes(str_of(a), p, n, MRBBC_ENC_UTF8, 0);
   return 1;
 }
+int mrbbc_append_own(MV *a) {
+  const MStr *o;
+  if (!is_str(a + 1) || !append_plain(a)) return 0;
+  o = str_of(a + 1);
+  if (o->enc != str_of(a)->enc || o == str_of(a)) return 0;
+  strcat_bytes(str_of(a), o->p, o->len, o->enc, 1);
+  return 1;
+}
 int mrbbc_append_chr(MV *a) {
   char ch;
   if (tag_of(a + 1) != MRBBC_INT || int_of(a + 1) < 0 || int_of(a + 1) > 127 || !append_plain(a)) return 0;

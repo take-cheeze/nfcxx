@@ -1029,6 +1029,9 @@ int mrbbc_slice_at(MV *a, int exclude);
 int mrbbc_append_lit(MV *a, const char *p, long n);
 int mrbbc_append_chr(MV *a);
 int mrbbc_add_lit(MV *a, const char *p, long n);
+/* a[0] + a[1] of two Strings of one encoding, appended to a[0], which nothing else holds (the lowering's OWN_SUM), and 1;
+ * else 0 with nothing done. */
+int mrbbc_append_own(MV *a);
 void mrbbc_strcat_lit(MV *dst, const char *p, long n);
 /* A character of a String that is only compared (the lowering's CHR_EQ), left as its byte: that of a[0][a[1]] and s[0], for a
  * String of no program class and an Integer in range, else -1 with nothing done. mrbbc_chr_include is *a.include? of the
