@@ -116,9 +116,11 @@ module PathbLtoSplit
       end
     end
     # what each part names
+    calls = PathbLtoMerge.thunk_calls(common)   # (a part that calls through a thunk has the thunk, which calls the function)
     names = out.map do |forms|
       h = {}
       forms.each { |f| f.text.scan(REF) { |sigil, name| h[name] = true unless sigil.empty? } }
+      h.keys.each { |n| h[calls[n]] = true if calls[n] }
       h
     end
     localize = {}

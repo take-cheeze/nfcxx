@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # Path B link-time optimization: the assembly of a slim object (-fno-fat-lto-objects, docs/notes/pathb-lto.md).
-#   scripts/pathb-lto-stub.rb -o OUT.s --payload=FILE.gz [--helpers=FILE.o] [--target=mingw64|csky|macos] UNIT.ir
+#   scripts/pathb-lto-stub.rb -o OUT.s --payload=FILE.gz [--helpers=FILE.o] [--target=mingw64|csky|macos|arm64] UNIT.ir
 # A slim object has the unit's IR (section .nfcxx.lto, the bytes of FILE.gz) and no code: the link compiles it. What it does
 # have is the unit's symbols, so that the linker treats it as it would the compiled object when scripts/pathb-lto.rb asks it
 # which archive members a link takes and which files name which symbols:
@@ -12,6 +12,7 @@
 # --target=mingw64: the assembly of a COFF object (coff below). --target=csky: bare-metal C-SKY,
 # where an undefined symbol is a word of data and a thread-local X is __emutls_v.X.
 # --target=macos: the assembly of an arm64 Mach-O object (macho below).
+# --target=arm64: ELF for arm64 Linux, x86-64's but for the instructions that name an undefined symbol.
 # Exit status: 0 written; 3 the IR has a form the merge does not know (the caller then builds an ordinary object); 2 usage.
 require_relative "pathb-lto-merge"
 
@@ -86,6 +87,7 @@ module PathbLtoStub
     windows = false
     csky = false
     macos = false
+    arm64 = false
     argv.each_with_index do |a, i|
       if a == "-o" then out = argv[i + 1]
       elsif a.start_with?("--payload=") then payload = a.delete_prefix("--payload=")
@@ -93,6 +95,7 @@ module PathbLtoStub
       elsif a == "--target=mingw64" then windows = true
       elsif a == "--target=csky" then csky = true
       elsif a == "--target=macos" then macos = true
+      elsif a == "--target=arm64" then arm64 = true
       elsif i > 0 && argv[i - 1] == "-o" then nil
       else file = a
       end
@@ -124,6 +127,7 @@ module PathbLtoStub
     # what the external definitions reach
     queue = []
     thunks = {}
+    calls = PathbLtoMerge.thunk_calls(unit.forms)
     unit.forms.each do |f|
       case f.head
       when "alias"
@@ -158,17 +162,21 @@ module PathbLtoStub
       f.text.scan(PathbLtoMerge::REF) do |sigil, name|
         next if sigil.empty?
         if defs.key?(name) then queue << name unless seen[name]
-        else refs[name] = true
+        else
+          refs[name] = true
+          queue << calls[name] if calls[name]   # (one of this unit's own)
         end
       end
     end
     # (a call through an x87 thunk names the thunk, which the compiled unit defines itself: __nfcxx_x87c_F calls F,
     # scripts/pathb-x87-thunks.rb)
+    entries = unit.forms.select { |f| f.head == "x87-thunk" && f.extra.start_with?("entry") }.to_h { |f| [f.name, true] }
     refs.keys.each do |name|
+      refs.delete(name) if helpers && name.start_with?("\"__nfcxx_vh_")   # (stored next to the IR, and the link adds them)
       next unless name.start_with?("\"__nfcxx_x87")
       refs.delete(name)
-      callee = name[/\A"__nfcxx_x87c_(.+)"\z/, 1]
-      refs["\"#{callee}\""] = true if callee && !defs.key?("\"#{callee}\"")
+      callee = calls[name]
+      refs[callee] = true if callee && !defs.key?(callee) && !entries[callee]
     end
     if windows || macos
       made = {}
@@ -231,6 +239,11 @@ module PathbLtoStub
     end
     # the undefined symbols: an address through the GOT each (code that never runs), which a program, a position-independent
     # one and a shared object can all link, whatever defines the symbol
+    got = lambda do |name, tls|
+      next "\tmovq #{name}@#{tls ? "gottpoff" : "GOTPCREL"}(%rip), %rax\n" unless arm64
+      page, low = tls ? %w[gottprel gottprel_lo12] : %w[got got_lo12]
+      "\tadrp x0, :#{page}:#{name}\n\tldr x0, [x0, :#{low}:#{name}]\n"
+    end
     refs.each_key do |name|
       next if defined[name]
       if csky
@@ -239,12 +252,12 @@ module PathbLtoStub
         next
       end
       text << "\t.weak #{sym(name)}\n" if weak_decl[name]
-      text << "\tmovq #{sym(name)}@#{thread[name] ? "gottpoff" : "GOTPCREL"}(%rip), %rax\n"
+      text << got.(sym(name), thread[name])
     end
     # A slim object linked as it is would give a program of empty functions. This symbol, which nothing defines, makes such
     # a link fail by name; scripts/pathb-lto.rb defines it for the one link it runs on the slim objects themselves.
     if csky then data << "\t.balign 4\n\t.long #{NEEDS_FLTO}\n"
-    else text << "\tmovq #{NEEDS_FLTO}@GOTPCREL(%rip), %rax\n"
+    else text << got.(NEEDS_FLTO, false)
     end
     s << "\t.text\n" << text << (csky ? "\trts\n" : "\tret\n")
     s << "\t.data\n" << data unless data.empty?
