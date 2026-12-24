@@ -263,7 +263,7 @@ enum Op : std::uint8_t {
      more than a look at the operands; the second one stays where it was and is skipped then, and run as it is otherwise. */ \
   X(PUT_LOCAL) X(GET_LOCAL2) X(LOCAL_PROP) X(LOCAL_METHOD) X(THIS_PROP)                                                      \
   X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT) \
-  X(MUL_INT) X(MOD_INT) X(ADD_PUT) X(LOCALS_JF_LT) X(LOCAL_INT_JF_LT) X(LOCALS_ELEM) X(LOCALS_IN_JF)
+  X(MUL_INT) X(MOD_INT) X(ADD_PUT) X(LOCALS_JF_LT) X(LOCAL_INT_JF_LT) X(LOCALS_ELEM) X(PUT_PROP) X(LOCALS_IN_JF)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X

@@ -842,6 +842,8 @@ struct Compiler {
       int to = -1;
       if (x.op == OP_SET_LOCAL && y.op == OP_POP) {
         to = OP_PUT_LOCAL;
+      } else if (x.op == OP_SET_PROP && y.op == OP_POP) {
+        to = OP_PUT_PROP;
       } else if (i + 2 < p->code.size() && x.op == OP_ADD && y.op == OP_SET_LOCAL && p->code[i + 2].op == OP_POP) {
         x.op = OP_ADD_PUT;
         p->code[i + 1].op = OP_PUT_LOCAL;

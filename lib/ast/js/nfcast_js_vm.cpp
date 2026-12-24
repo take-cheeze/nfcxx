@@ -878,6 +878,11 @@ static inline double js_mod(double x, double y) {
   return std::fmod(x, y);
 }
 
+// FAST_GET: the property where SITE's instruction found it the last time (see get_named), or null.
+static inline Prop* cached_prop(Object* o, const Str* name, const Ins* site) {
+  std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
+  return at < o->props.size() && o->props[at].key == name && !o->is_proxy ? &o->props[at] : nullptr;
+}
 // A value in two parts. A tag and a number are written separately, and a 16-byte load of both would wait for the two
 // stores to reach the cache, so the hot instructions copy with this and not with `=`.
 static inline void copy_to(Value& to, const Value& from) {
@@ -1020,6 +1025,15 @@ reload:
         // An object whose property a look settles (get_named, with the second instruction's cache). Anything else, an
         // uninitialized binding too, is not an object: then this is the first instruction alone.
         const Value& b = in.op == OP_THIS_PROP ? f->thisv : base[in.a];
+        if (b.t == T_OBJ) {
+          const Prop* p = cached_prop(as_obj(b), as_str(code->consts[pc->a]), pc);
+          if (p && !(p->flags & P_ACCESSOR)) {
+            copy_to(*lsp++, p->v);
+            if (in.op == OP_LOCAL_METHOD) copy_to(*lsp++, b);
+            pc++;
+            HNEXT;
+          }
+        }
         Value out;
         if (b.t == T_OBJ && get_named(as_obj(b), as_str(code->consts[pc->a]), const_cast<Ins*>(pc), out)) {
           *lsp++ = out;
@@ -1349,6 +1363,17 @@ reload:
         lsp--;
         HNEXT;
       }
+      HOT(OP_PUT_PROP)  // SET_PROP; POP
+        if (lsp[-2].t == T_OBJ) {
+          Prop* p = cached_prop(as_obj(lsp[-2]), as_str(code->consts[in.a]), ip);
+          if (p && (p->flags & (P_ACCESSOR | P_WRITABLE)) == P_WRITABLE) {
+            copy_to(p->v, lsp[-1]);
+            lsp -= 2;
+            pc++;
+            HNEXT;
+          }
+        }
+        [[fallthrough]];
       HOT(OP_SET_PROP) {
         Value b = lsp[-2], v = lsp[-1], setter;
         if (b.t == T_OBJ && set_named(as_obj(b), as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), v)) {
