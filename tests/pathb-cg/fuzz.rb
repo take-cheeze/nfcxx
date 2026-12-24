@@ -8,7 +8,7 @@
 #   fuzz.rb SEED COUNT PREFIX [TARGET]
 # arm64: without tables of jumps, which QBE has for x86-64 only. rv64: also without landing pads, which QBE has not for it, and
 # without floats as unsigned numbers that these cannot hold, as arm64. i386, i386_regparm3: addresses are words, and there are no floats (QBE has
-# none for them), nor landing pads.
+# none for them), nor landing pads. csky, csky_fpu: addresses are words, and there are no landing pads (tests/csky has them).
 class Fuzz
   INTS = [0, 1, -1, 2, 3, 5, 7, 8, 9, 10, 12, 16, 24, 31, 32, 63, 64, 100, 127, 128, 255, 256, 1000, 4095, 65_535, 65_536,
           1_000_003, 2**31 - 1, -2**31, -7, -128, -10].freeze
@@ -23,8 +23,10 @@ class Fuzz
     @r = random
     @x86 = arch.nil?
     @ia32 = arch.to_s.start_with?("i386")
-    @pads = arch != "rv64" && !@ia32
-    @p = @ia32 ? "w" : "l"   # the class of an address
+    @csky = arch.to_s.start_with?("csky")
+    @words = @ia32 || @csky
+    @pads = arch != "rv64" && !@words
+    @p = @words ? "w" : "l"   # the class of an address
     @params = PARAMS.map { |v, c| [v, flat(c)] }
     @n = number
     @lines = []
@@ -67,7 +69,7 @@ class Fuzz
       index = let(@p, "and #{val(env, @p)}, 31")
       return let(@p, "add #{base}, #{let(@p, @r.rand < 0.5 ? "mul #{index}, 8" : "shl #{index}, 3")}")
     end
-    index = let(@p, "ext#{pick(%w[s u])}#{@ia32 ? "h" : "w"} #{let("w", "and #{val(env, "w")}, 15")}")
+    index = let(@p, "ext#{pick(%w[s u])}#{@words ? "h" : "w"} #{let("w", "and #{val(env, "w")}, 15")}")
     let(@p, "add #{let(@p, "add #{let(@p, "mul #{index}, 8")}, #{@r.rand(16) * 8}")}, #{base}")
   end
 
@@ -295,7 +297,7 @@ class Fuzz
     to = Array.new(@r.rand(2..6)) { label }
     join = label
     index = let("w", "and #{val(env, "w")}, 7")
-    if @x86 then put("jtab #{index}, #{to.rotate(-1).join(", ")}")
+    if @x86 || @csky then put("jtab #{index}, #{to.rotate(-1).join(", ")}")
     else
       to[...-1].each_with_index do |l, i|
         put("jnz #{let("w", "ceqw #{index}, #{i}")}, #{l}, #{other = label}")
@@ -433,7 +435,7 @@ if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
   random = Random.new(seed.to_i)
   count = count.to_i
-  il = (arch == "rv64" || arch.to_s.start_with?("i386") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
+  il = (arch == "rv64" || arch.to_s.start_with?("i386", "csky") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
   il.gsub!("(l %e, l $_ZTI", "(l %e, l extern $_ZTI") if arch == "arm64_apple"   # (they are in a dylib, which its linker has to know)
   File.write("#{prefix}.il", il)
   c = Fuzz.driver(count)

@@ -44,6 +44,7 @@ enum Op : uint8_t {
   Select,                // aux (a Ref): the condition; a when it is not 0, else b
   Tlv,                   // the address of the thread-local variable aux (Module::syms), which Apple's systems have a function for
   Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
+  Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
 };
 // The operations on vectors (class X).
 enum VOp : uint8_t {
@@ -52,6 +53,9 @@ enum VOp : uint8_t {
   VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
   VConst,                // a and b: its halves
 };
+
+// The operations of csky's FPU: a comparison's result is 0 or 1; the last four convert between words.
+enum FpOp : uint8_t { FpAdd, FpSub, FpMul, FpDiv, FpEq, FpNe, FpLt, FpGe, FpUn, FpOr, FpToi, FpTou, FpOfi, FpOfu };
 
 // Conditions: the codes of the machine's (E = 4 ...), with two for floats that need two flags.
 enum Cc : uint8_t { CcO = 0, CcB = 2, CcAE, CcE, CcNE, CcBE, CcA, CcS, CcNS, CcP, CcNP, CcL, CcGE, CcLE, CcG, CcFE, CcFNE };
@@ -208,7 +212,10 @@ struct Options {
   bool ia32 = false;             // i386: words are the only class behind split_longs
   bool code16 = false;           // i386: real mode, whose code has to be small: no aligned loops
   bool regparm = false;          // i386_regparm3: gcc's -mregparm=3
-  uint8_t ptr() const { return ia32 ? W : L; }   // the class of an address
+  bool csky = false;             // C-SKY CK803 (ABI v2, little endian): words, no unaligned access
+  bool hardfp = false;           // csky_fpu: an FPU for floats, which are in general registers
+  bool words() const { return ia32 || csky; }
+  uint8_t ptr() const { return words() ? W : L; }   // the class of an address
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
 
@@ -241,7 +248,10 @@ void make_ssa(Fn &f);
 void optimize(Fn &f, const Options &opt);
 
 // long.cpp
-void split_longs(Module &m, Fn &f);   // ia32
+void split_longs(Module &m, Fn &f);   // of a 32-bit machine
+
+// csky-lower.cpp
+void soften(Module &m, Fn &f);        // csky: floats as words, and what the machine has no instructions for as calls
 
 // vec.cpp
 bool vectorize(Fn &f, const Options &opt);
@@ -271,7 +281,7 @@ struct Machine {
   RegSet byte = 0;       // those whose low byte is a register too, when not all are
   RegSet clobber() const { return (regs[0] | regs[1]) & ~saved; }
 };
-enum Arch : uint8_t { X64, A64, R64 };
+enum Arch : uint8_t { X64, A64, R64, CK };
 constexpr Machine Mx64{X64, {bits(0, 15) & ~(bit(RSP) | bit(RBP) | bit(R11)), bits(FP0, FP0 + 14)}, {13, 15},
                        bit(RBX) | bits(R12, R15), R11, FP0 + 15, true};
 // Windows: xmm5 is the moves' own, as a call keeps xmm15 there (and all of the 16 bytes)
@@ -283,6 +293,10 @@ constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {
 // (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
 constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(30), bits(FP0, FP0 + 30)}, {24, 31},
                        bit(9) | bits(18, 27) | bits(FP0 + 8, FP0 + 9) | bits(FP0 + 18, FP0 + 27), 29, FP0 + 31, false, bits(8, 15) | bits(FP0 + 8, FP0 + 15)};
+
+// (r13 is the emitter's, r8 the frame's when sp moves; no register is the moves' own, as with i386)
+constexpr Machine Mcsky{CK, {bits(0, 12), 0}, {13, 0}, bits(4, 11), 31, 31, false, 0, 4};
+constexpr Machine Mcskyfp{CK, {bits(0, 12) & ~bit(8), 0}, {12, 0}, bits(4, 11), 31, 31, false, 0, 4};
 
 enum MOp : uint8_t {
   MMov,        // d = a
@@ -305,6 +319,7 @@ enum MOp : uint8_t {
   MFmov,       // d = the bits of a, between the kinds of registers
   MCvt,        // d = converted a or mem
   MSqrt,
+  MFpw,        // csky: d = alu (a FpOp) of a and b
   MCall, MXadd, MCmpxchg,
   MCopyBig,    // rep movsq
   MTls,        // d = the address of a thread-local symbol
@@ -335,7 +350,7 @@ struct Mem {
   bool on = false;
 };
 
-// r64: a MCmp is the last instruction of its block, whose jump compares its operands (b or 0).
+// r64, csky: a MCmp is the last instruction of its block, whose jump compares its operands (b, imm or 0; afp: alu, a FpOp).
 // Before the allocation d, d2, a, b, mem.base and mem.index are temporaries (0: none); after it registers + 1, or for an
 // a or b the spill slot n as -(n + 1).
 struct MIns {
@@ -447,6 +462,6 @@ void allocate(MFn &f);                        // regalloc.cpp
 // refs: the symbols that the exception tables reach through DW.ref.NAME
 void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs);   // emit.cpp
 void emit_pool(const Pool &pool, std::string &out, const Options &opt);
-void emit_ref(const std::string &name, std::string &out);
+void emit_ref(const std::string &name, std::string &out, const Options &opt);
 
 }  // namespace cg

@@ -1219,7 +1219,7 @@ void optimize(Fn &f, const Options &opt) {
   }
   {
     Opt o(f, opt.ptr());
-    o.divisions();
+    if (!opt.csky) o.divisions();   // (which has an instruction for them and none for the high half of a product)
     o.rep.resize(f.tmp.size(), 0);
     o.gvn();
     o.unread();
@@ -1228,7 +1228,7 @@ void optimize(Fn &f, const Options &opt) {
       repair(f);
     }
   }
-  if (ifconvert(f, opt.arch != R64 && !opt.ia32)) {
+  if (ifconvert(f, opt.arch != R64 && !opt.words())) {
     repair(f);
     place(f);
   }

@@ -250,8 +250,8 @@ struct Parser {
     }
     lx.p++;
     k.sym = m.sym(lx.name());
-    if (m.opt.ia32) {
-      if (k.thread) throw Refuse{"thread-local symbols"};
+    if (m.opt.words()) {
+      if (k.thread && !m.opt.csky) throw Refuse{"thread-local symbols"};
       k.ext = false;   // (the linker has it)
     }
     if (k.thread && m.opt.apple) return tlv(k.sym);
@@ -285,8 +285,8 @@ struct Parser {
     if (w == "d") return D;
     lx.fail("a class expected");
   }
-  Ref widen(Ref r, int8_t n) {   // Apple's and i386's callers and callees extend what they pass and return
-    if (!n || !(m.opt.apple || m.opt.ia32)) return r;
+  Ref widen(Ref r, int8_t n) {   // Apple's, i386's and csky's callers and callees extend what they pass and return
+    if (!n || !(m.opt.apple || m.opt.words())) return r;
     r = op(Ext, W, r, 0);
     f.blk[cur].ins.back().size = (uint8_t)(n < 0 ? -n : n);
     f.blk[cur].ins.back().sign = n < 0;
@@ -323,7 +323,7 @@ struct Parser {
         f.variadic = true;
         lx.p += 3;
       } else {
-        Param q{L, -1, 0, false, 0};
+        Param q{m.opt.ptr(), -1, 0, false, 0};
         if (lx.peek() == 'e') {
           if (m.opt.ia32) throw Refuse{"an environment"};
           lx.word();
@@ -385,10 +385,11 @@ struct Parser {
   // The next variadic argument: from the registers' save area while the offset is in it, else from the caller's stack.
   void vaarg(uint8_t c, Ref to) {
     Ref ap = ref();
-    if (m.opt.ia32) {
+    if (m.opt.words()) {
+      int n = c == L || c == D ? 8 : 4;
       Ref p = read(W, ap, 4);
-      write(op(Add, W, p, f.number(c == L ? 8 : 4)), ap, 4);
-      read(c, p, c == L ? 8 : 4, to);
+      write(op(Add, W, p, f.number(n)), ap, 4);
+      read(c, p, n, to);
       return;
     }
     if (m.opt.arch == R64 || m.opt.apple || m.opt.win) {   // (all in one place: rv64's has the registers' area right below the stack's)
@@ -563,7 +564,7 @@ struct Parser {
 
   void instruction(std::string_view w, uint8_t c, int32_t type, Ref to) {
     rescls = c;
-    if (m.opt.ia32 && c == L && w.substr(0, 5) == "alloc") throw Refuse{"the class of an address"};
+    if (m.opt.words() && c == L && w.substr(0, 5) == "alloc") throw Refuse{"the class of an address"};
     switch (key(w.data(), w.size())) {
       case "add"_k: return binary(Add, c, to);
       case "sub"_k: return binary(Sub, c, to);
@@ -618,10 +619,10 @@ struct Parser {
         for (const Ins &i : f.blk[cur].ins)
           if (i.op == op) {
             Ref a = i.to;
-            add(Copy, L, to).a = a;
+            add(Copy, m.opt.ptr(), to).a = a;
             return;
           }
-        add(op, L, to);
+        add(op, m.opt.ptr(), to);
         return;
       }
     }
@@ -928,6 +929,7 @@ void fields(Module &m, Lexer &lx, Type &t, uint32_t &size, uint32_t &align) {
       fp = w == "d" || w == "s";
       a = s;
     }
+    if (m.opt.csky && a > 4) a = 4;
     if (a > align) align = a;
     off = up(off, a);
     lx.lines();
@@ -986,6 +988,16 @@ void emit_data(std::string_view text, std::string &o, const Options &opt) {
     lx.lines();
     lx.need('$');
     std::string_view name = lx.name();
+    // csky: emulated thread-local storage: the variable is its first value, __emutls_t.NAME, and what says so, __emutls_v.NAME
+    const bool emulated = thread && opt.csky, shown = exported;
+    std::string own(name), first, control;
+    if (emulated) {
+      auto with = [&](const char *s) { return own[0] == '"' ? "\"" + (s + own.substr(1)) : s + own; };
+      first = with("__emutls_t."), control = with("__emutls_v.");
+      name = first;
+      exported = thread = common = false;
+      sec = flags = {};
+    }
     lx.lines();
     lx.need('=');
     lx.lines();
@@ -1019,6 +1031,11 @@ void emit_data(std::string_view text, std::string &o, const Options &opt) {
         o += ".section ";
         o += sec;
         if (!flags.empty()) o += ',', o += flags;
+        else if (opt.csky && sec.find(".rodata.str1.1") != sec.npos) o += ",\"aMS\",@progbits,1";
+      } else if (opt.csky) {   // (linked with --gc-sections)
+        o += bss ? ".section .bss." : ".section .data.";
+        o += name[0] == '"' ? name.substr(1, name.size() - 2) : name;
+        o += bss ? ",\"aw\",@nobits" : ",\"aw\",@progbits";
       } else
         o += thread ? bss ? ".section .tbss,\"awT\"" : ".section .tdata,\"awT\"" : bss ? ".bss" : ".data";
       o += "\n.balign ";
@@ -1093,6 +1110,13 @@ void emit_data(std::string_view text, std::string &o, const Options &opt) {
       else if (zero != -1) num(zero);
       else o += ".-", o += name;
       o += '\n';
+    }
+    if (emulated) {   // its size and alignment, the runtime's word, the first value
+      static int n = 0;
+      const std::string end = ".Lxtls" + std::to_string(n++);
+      o += end + ":\n\t.data\n\t.balign 4\n";
+      if (shown) o += "\t.globl " + control + '\n';
+      o += control + ":\n\t.int " + end + " - " + first + "\n\t.int " + std::to_string(align) + "\n\t.int 0\n\t.int " + first + "\n.type " + control + ", @object\n.size " + control + ", 16\n";
     }
     o += "/* end data */\n\n";
   }

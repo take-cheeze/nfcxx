@@ -156,6 +156,7 @@ struct Sel {
     Part p[4];             // (in no register, with off: that part is on the stack)
     int n = 0;
     int32_t off = -1;
+    uint32_t rest = 0;     // csky: from this byte on it is on the stack, what is before in registers
     uint8_t size = 8;      // on the stack, of a number
     bool ptr = false;
     void add(int r, uint8_t c, uint32_t o, uint32_t s) { p[n++] = {(int8_t)r, c, o, s}; }
@@ -172,6 +173,7 @@ struct Sel {
     uint32_t vasize;       // of the registers of the variadic arguments
     bool vabelow;          // which are right below the ones on the stack
     uint32_t shadow = 0;   // Windows: room for the four registers below the arguments on the stack, which are counted together
+    int8_t high = RDX;     // of the high half of a long
   };
   struct ArgType {
     uint8_t first;         // the class
@@ -233,6 +235,8 @@ struct Sel {
     o.a = use(a, cls);
     out(o);
   }
+  int32_t most = 256;     // bytes that are copied one register at a time
+  uint32_t aligned = 1;   // csky: what the memory of a copy, or of an aggregate, is aligned on
   bool fits(uint8_t z) const { return z <= word || (z == 16 && !mf.nofp); }   // a copy in parts of so many bytes
   MIns copybig(int32_t to, int32_t from, int64_t n) {
     MIns o = make(MCopyBig, L);
@@ -248,7 +252,7 @@ struct Sel {
   void blit(const Ins &i, int32_t to = 0) {
     int32_t n = i.aux;
     if (n <= 0) return;
-    if (n > 256) {
+    if (n > most) {
       int32_t d = to ? to : use(i.b, L);
       return out(copybig(d, use(i.a, L), n));
     }
@@ -257,6 +261,7 @@ struct Sel {
     else d = address(i.b, 0), s = address(i.a, 0);
     std::vector<MIns> made, parts;
     made.swap(pend);
+    aligned = i.size ? i.size : 1;
     copy(d, s, (uint32_t)n, parts, false);
     for (const MIns &x : parts) push(x);
     pend.swap(made);
@@ -273,11 +278,12 @@ struct Sel {
       made.push_back(ld);
       return ld.d;
     }
-    if (!fp && mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) {   // (no unaligned loads: of 4, 2 and 1)
+    if (!fp && ((mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) || (word == 4 && mf.mc->arch == CK))) {   // (no unaligned loads: of 4, 2 and 1)
       int32_t v = 0;
       std::vector<MIns> seq;
       for (uint32_t at = 0; at < n;) {
         uint8_t z = n - at >= 4 ? 4 : n - at >= 2 ? 2 : 1;
+        if (word == 4 && z > aligned) z = (uint8_t)aligned;
         MIns ld = make(MLoad, L, newv(L));
         ld.size = z;
         ld.mem = a;
@@ -336,6 +342,23 @@ struct Sel {
     return v;
   }
 
+  // csky: N bytes, by a call when they are many
+  void move(const Mem &d, const Mem &s, uint32_t n, std::vector<MIns> &to) {
+    if (n <= (uint32_t)most) return copy(d, s, n, to, true);
+    int32_t v = newv(L), w = newv(L);
+    MIns lt = make(MLea, L, v), from = make(MLea, L, w);
+    lt.mem = d;
+    from.mem = s;
+    for (const MIns &x : {copybig(v, w, n), lt, from}) to.push_back(x);
+  }
+  void rest(Mem s, const Place &p, uint32_t size, std::vector<MIns> &to) {
+    Mem d;
+    d.on = true;
+    d.out = p.off;
+    s.disp += p.rest;
+    move(d, s, size - p.rest, to);
+  }
+
   void call(const Ins &i, bool tail) {
     const CallInfo &c = f.calls[i.aux];
     const Type *rt = c.rettype >= 0 ? &m.types[c.rettype] : nullptr;
@@ -383,7 +406,7 @@ struct Sel {
         Place rp = result(*rt);
         for (int k = 0; k < rp.n; k++) {
           bool fp = isfp(rp.p[k].cls);
-          uint32_t sz = rp.p[k].cls == W || (fp && rp.p[k].size == 4) ? rp.p[k].size : 8;
+          uint32_t sz = word == 4 ? 4 : rp.p[k].cls == W || (fp && rp.p[k].size == 4) ? rp.p[k].size : 8;
           if (!two) {   // (up to four of them, more than an instruction here defines: they are stored behind the call)
             ci.into.push_back({rp.p[k].r, slot, (int32_t)rp.p[k].off, (uint8_t)sz});
             continue;
@@ -422,7 +445,7 @@ struct Sel {
     }
     if (i.to && i.to == upper.first) {   // (ia32: a long)
       (o.d ? o.d2 : o.d) = upper.second;
-      (o.d2 ? o.fd2 : o.fd) = RDX;
+      (o.d2 ? o.fd2 : o.fd) = rg->high;
     }
     for (size_t k = 0; k < c.args.size(); k++) {
       const Arg &a = c.args[k];
@@ -471,6 +494,13 @@ struct Sel {
       Mem s = address(a.r, 0);
       std::vector<MIns> am;
       am.swap(pend);
+      aligned = t.align;
+      if (p.rest) {
+        for (int q = 0; q < p.n; q++) ci.uses.emplace_back(part(s, p.p[q], made), p.p[q].r);
+        rest(s, p, t.size, stores);
+        for (const MIns &x : am) stores.push_back(x);
+        continue;
+      }
       if ((p.off < 0 || p.n) && !p.ptr) {
         for (int q = 0; q < p.n; q++) {
           if (p.p[q].r != NoReg) {
@@ -511,7 +541,7 @@ struct Sel {
           made.push_back(la);
         }
       }
-      if (t.size > 256) {
+      if (t.size > (uint32_t)most) {
         int32_t v = newv(L), w = newv(L);
         MIns lt = make(MLea, L, v), from = make(MLea, L, w);
         lt.mem = to;
@@ -529,7 +559,9 @@ struct Sel {
     if (i.a < 0 && f.con[~i.a].sym >= 0 && f.con[~i.a].v == 0 && !f.con[~i.a].thread) {
       ci.sym = f.con[~i.a].sym;
       ci.plt = f.con[~i.a].ext;
-    } else if (word == 4)
+    } else if (mf.mc->arch == CK && !c.env)
+      ci.uses.emplace_back(use(i.a, L), rg->env);
+    else if (word == 4)
       o.a = use(i.a, L), o.amem = true;
     else
       ci.uses.emplace_back(use(i.a, L), mf.mc->itmp);
@@ -562,14 +594,15 @@ struct Sel {
     if (i.op == Vastart || i.op == Xadd || i.op == Cmpxchg1 || need[i.to]) operation(i, p);
   }
   void alloca(const Ins &i) {
+    const int64_t unit = mf.mc->arch == CK ? 4 : 16;
     MIns o = make(MAlloca, L, i.to);
     if (rg->shadow) o.clob = bit(RAX);   // (the size is there for the function that touches the pages)
     if (f.isnum(i.a)) {
       o.hasimm = true;
-      o.imm = (f.num(i.a) + 15) & ~15ll;
+      o.imm = (f.num(i.a) + unit - 1) & -unit;
       return push(o);
     }
-    int32_t t = newv(L), u = newv(L);   // (the stack pointer stays a multiple of 16)
+    int32_t t = newv(L), u = newv(L);   // (the stack pointer stays a multiple of it)
     if (rg->shadow) o.fa = RAX;
     o.a = t;
     push(o);
@@ -577,9 +610,9 @@ struct Sel {
     n.alu = AluAnd;
     n.tied = mf.mc->amode;
     n.hasimm = p.hasimm = true;
-    n.imm = -16;
+    n.imm = -unit;
     n.a = u;
-    p.imm = 15;
+    p.imm = unit - 1;
     p.a = use(i.a, L);
     push(n);
     out(p);
@@ -708,6 +741,17 @@ struct Sel {
       allocs = true;
       // (an object of whole eightbytes: they are stored whole)
       int32_t o = obj[ps[k].r] = newobj(whole(t.size), t.align > 16 ? 16 : t.align);
+      if (pl[k].rest) {
+        Mem to, from;
+        to.on = from.on = true;
+        to.slot = o;
+        to.disp = pl[k].rest;
+        from.slot = newobj(word, word);
+        mf.objs[from.slot].incoming = true;
+        mf.objs[from.slot].off = pl[k].off;
+        aligned = word;
+        move(to, from, t.size - pl[k].rest, entry);
+      }
       if (pl[k].off >= 0 && !pl[k].n) {
         mf.objs[o].incoming = true;
         mf.objs[o].off = pl[k].off;
@@ -725,7 +769,7 @@ struct Sel {
         st.mem.slot = o;
         st.mem.disp = pt.off;
         entry.push_back(st);
-        if (pt.r == NoReg) {
+        if (pt.r == NoReg && !pl[k].rest) {
           MIns ld = make(MLoad, L, v);
           ld.size = 8;
           ld.mem.on = true;
@@ -783,6 +827,7 @@ struct Sel {
             std::vector<MIns> am;
             am.swap(pend);
             Place rp = result(*rt);
+            aligned = rt->align;
             for (int q = 0; q < rp.n; q++) ci.uses.emplace_back(part(a, rp.p[q], made), rp.p[q].r);
             for (MIns &x : am) made.push_back(x);
           }
@@ -790,7 +835,7 @@ struct Sel {
           ci.uses.emplace_back(use(b.jarg, f.ret), isfp(f.ret) ? rg->fret : rg->ret);
           for (size_t q = b.ins.size(); word == 4 && q-- > 0;)
             if (b.ins[q].op == Rethi) {
-              ci.uses.emplace_back(use(b.ins[q].a, W), (int8_t)RDX);
+              ci.uses.emplace_back(use(b.ins[q].a, W), rg->high);
               break;
             }
         }
@@ -802,6 +847,7 @@ struct Sel {
           Ins c;
           c.a = b.jarg;
           c.aux = (int32_t)rt->size;
+          c.size = (uint8_t)std::min(rt->align, 16u);
           blit(c, sret);
         }
       } else if (b.jt == Jnz) {
@@ -809,7 +855,7 @@ struct Sel {
         cur->cc = cc;
       } else if (b.jt == Jtab) {
         cur->jreg = newv(L);
-        extend(cur->jreg, b.jarg, L, 4, false);
+        extend(cur->jreg, b.jarg, L, 4, false);   // (csky: a copy, which is in a register here)
       }
       for (int32_t p = end; p-- > 0;) {
         loc = b.ins[p].loc;
@@ -901,5 +947,6 @@ struct Sel {
 std::unique_ptr<Sel> x64_sel(Module &m, Fn &f, Pool &pool);
 std::unique_ptr<Sel> a64_sel(Module &m, Fn &f, Pool &pool);
 std::unique_ptr<Sel> r64_sel(Module &m, Fn &f, Pool &pool);
+std::unique_ptr<Sel> csky_sel(Module &m, Fn &f, Pool &pool);
 
 }  // namespace cg

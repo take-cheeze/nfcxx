@@ -954,15 +954,16 @@ struct X64Emit : Emit {
 void x64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs) { X64Emit(m, f, out, refs, label).run(); }
 
 void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs) {
-  (f.mc->arch == A64 ? a64_emit : f.mc->arch == R64 ? r64_emit : x64_emit)(m, f, out, labels, refs);
+  (f.mc->arch == A64 ? a64_emit : f.mc->arch == R64 ? r64_emit : f.mc->arch == CK ? csky_emit : x64_emit)(m, f, out, labels, refs);
   labels += (int)f.blk.size();
 }
 
 // DW.ref.NAME: a pointer to NAME that the tables reach relative to themselves.
-void emit_ref(const std::string &s, std::string &out) {
+void emit_ref(const std::string &s, std::string &out, const Options &opt) {
   std::string d = "DW.ref." + s;
-  out += "\t.hidden " + d + "\n\t.weak " + d + "\n\t.section .data.rel.local." + d + ",\"awG\",@progbits," + d + ",comdat\n\t.p2align 3\n\t.type " + d +
-         ", @object\n\t.size " + d + ", 8\n" + d + ":\n\t.quad " + s + "\n\t.text\n";
+  const bool w = opt.words();
+  out += "\t.hidden " + d + "\n\t.weak " + d + "\n\t.section .data.rel.local." + d + ",\"awG\",@progbits," + d + ",comdat\n\t.p2align " + (w ? "2" : "3") + "\n\t.type " + d +
+         ", @object\n\t.size " + d + (w ? ", 4\n" : ", 8\n") + d + (w ? ":\n\t.long " : ":\n\t.quad ") + s + "\n\t.text\n";
 }
 
 void emit_pool(const Pool &pool, std::string &out, const Options &opt) {

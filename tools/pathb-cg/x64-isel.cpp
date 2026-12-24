@@ -705,8 +705,9 @@ struct X64Sel : Sel {
 std::unique_ptr<Sel> x64_sel(Module &m, Fn &f, Pool &pool) { return std::make_unique<X64Sel>(m, f, pool); }
 
 MFn select(Module &m, Fn &f, Pool &pool) {
-  std::unique_ptr<Sel> s = m.opt.arch == A64 ? a64_sel(m, f, pool) : m.opt.arch == R64 ? r64_sel(m, f, pool) : x64_sel(m, f, pool);
+  std::unique_ptr<Sel> s = m.opt.arch == A64 ? a64_sel(m, f, pool) : m.opt.arch == R64 ? r64_sel(m, f, pool) : m.opt.arch == CK ? csky_sel(m, f, pool) : x64_sel(m, f, pool);
   s->run();
+  if (s->mf.mc->arch == CK && s->mf.dynamic) s->mf.mc = &Mcskyfp;
   s->mf.locals = s->mf.objs.size();
   return std::move(s->mf);
 }

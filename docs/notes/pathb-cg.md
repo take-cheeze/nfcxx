@@ -1,6 +1,6 @@
-# Path B's own code generator, for x86-64 (Linux and Windows), 32-bit x86, arm64 (Linux and macOS) and riscv64
+# Path B's own code generator, for x86-64 (Linux and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
 
-`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS, x86-64 Windows and 32-bit x86 (real mode as well). `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
 `--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
@@ -10,13 +10,13 @@ gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts c
 says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple` and `rv64` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
 
 ## What goes to QBE
 
 - objects larger than 2 GB;
 - a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
-- everything, for the targets that it does not have (`csky`, `amd64_apple`) and for an option of QBE's that it does not know (`-d`).
+- everything, for the targets that it does not have (`amd64_apple`) and for an option of QBE's that it does not know (`-d`).
 
 `NFCXX_PATHB_CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
 fails). `NFCXX_PATHB_CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
@@ -119,6 +119,27 @@ blocks and joins, not loops. Two symbols may be names of one object (an alias). 
 `tests/pathb-i386` with `-m16`, in bytes (`basic`, `calls`, `misc`, `volatile_bits`, `boot_like`): 845, 2,564, 741, 1,690 and 2,719 with pathb-cg, 983, 2,751,
 750, 1,845 and 2,953 with QBE.
 
+## C-SKY
+
+`csky` is the CK803 (ABI v2, little endian, floats by libgcc), `csky_fpu` the same with an FPU for floats, whose calls pass them in
+general registers all the same. [pathb-csky.md](pathb-csky.md) is about the target; here it is every value a word:
+
+- `csky-lower.cpp` (`soften`) runs first on the SSA form. Floats become the words of their bits, and operations on them libgcc's calls,
+  or an `Fpw` on two registers for the FPU's. Atomic operations and larger copies become calls; so does the address of a thread-local variable
+  (`__emutls_get_address`, once a block). `long.cpp` then makes pairs of words of the longs, as for i386.
+- An aggregate may be partly in registers and partly on the stack (`Place::rest`). The arguments are one array of words, the first four
+  of them in `r0` to `r3`.
+- There is no unaligned access: a copy uses words when both sides are known to be aligned on 4, which is what the type or the
+  allocation says, else smaller pieces (`Sel::aligned`).
+- `r13` is the emitter's; `r8` is the frame's only in a function where `sp` moves, and in one that calls `__builtin_setjmp` or
+  `__builtin_unwind_init` (`Mcskyfp`). An exchange with a slot that is out of an instruction's reach borrows two registers on the stack.
+- A comparison is the last instruction of its block (`MCmp`), as on riscv64, and knows its immediates, so that the emitter has a choice
+  between `cmpnei`, `btsti` and the jumps against 0.
+- Each symbol has a section of its own, as with QBE: the programs are linked with `--gc-sections`.
+
+`cross.sh csky` and `cross.sh csky_fpu` need `CSKY_CC` and `CSKY_QEMU`; `tests/csky/run.sh` runs whole programs. The code and tables
+of 49 of the cases in `tests/c` and `tests/cases` with `-Os`: 51,698 bytes, 62,426 with QBE.
+
 ## arm64
 
 - `x16` and `v31` are the allocator's own (as `%r11` and `%xmm15` are), `x17` is the emitter's for an address or a number that an
@@ -213,7 +234,7 @@ whose programs have to print the same. Random signatures (`abi.rb`) are compiled
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
-`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_win`, `cross.sh i386` and `cross.sh i386_regparm3` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
 random functions that QBE cannot compile are counted apart.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed

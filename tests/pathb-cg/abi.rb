@@ -7,7 +7,8 @@
 # call each, and the C program says which of them do not agree. The IL's functions move the stack pointer (a dynamic alloc) as well.
 # For arm64_apple also of bytes and halfwords, whose values are not extended: its callers do that; and structures aligned on 16 bytes.
 # For i386 and i386_regparm3 also of bytes and halfwords (which nobody extends in a result of gcc's), without floats, and without longs in structures (which C aligns on 4 there).
-#   abi.rb SEED COUNT PREFIX [arm64_apple|i386|i386_regparm3]
+# For csky and csky_fpu also of bytes and halfwords, which whoever passes or returns them extends.
+#   abi.rb SEED COUNT PREFIX [arm64_apple|i386|i386_regparm3|csky|csky_fpu]
 class Abi
   FIELDS = { "b" => ["signed char", 1], "h" => ["short", 2], "w" => ["int", 4], "l" => ["long", 8], "s" => ["float", 4],
              "d" => ["double", 8] }.freeze
@@ -15,11 +16,12 @@ class Abi
   NARROW = { "sb" => "signed char", "ub" => "unsigned char", "sh" => "short", "uh" => "unsigned short" }.freeze
   Struct = ::Struct.new(:name, :fields, :align)
 
-  def initialize(seed, count, narrow, ia32)
+  def initialize(seed, count, narrow, ia32, csky)
     @ia32 = ia32
-    @p = ia32 ? "w" : "l"   # the class of an address
+    @words = ia32 || csky
+    @p = @words ? "w" : "l"   # the class of an address
     @kinds = ia32 ? [%w[b h w], %w[w], %w[b], %w[b h]] : [%w[b h w l], %w[s d], FIELDS.keys, %w[b], %w[b h], %w[s]]
-    @scalars = (ia32 ? %w[w l] : SCALARS) + (narrow || ia32 ? NARROW.keys : [])
+    @scalars = (ia32 ? %w[w l] : SCALARS) + (narrow || @words ? NARROW.keys : [])
     @r = Random.new(seed)
     @structs = Array.new(8) { |i| Struct.new("t#{i}", fields, narrow && @r.rand < 0.3 ? 16 : nil) }
     @count = count
@@ -66,8 +68,8 @@ class Abi
     body = params.each_with_index.map { |t, i| "  #{mix(t, "%p#{i}")}" }
     if @r.rand < 0.5
       body << "  %n =l and %seed, 63"
-      body << "  %nw =w copy %n" if @ia32
-      body << "  %m =#{@p} alloc#{@ia32 ? 16 : 8} #{@ia32 ? "%nw" : "%n"}" << "  call $touch(#{@p} %m, l %n)"
+      body << "  %nw =w copy %n" if @words
+      body << "  %m =#{@p} alloc#{@words ? 16 : 8} #{@words ? "%nw" : "%n"}" << "  call $touch(#{@p} %m, l %n)"
     end
     if more
       body << "  %ap =#{@p} alloc8 24" << "  vastart %ap"
@@ -145,5 +147,5 @@ end
 
 if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
-  Abi.new(seed.to_i, count.to_i, arch == "arm64_apple", arch.to_s.start_with?("i386")).write(prefix)
+  Abi.new(seed.to_i, count.to_i, arch == "arm64_apple", arch.to_s.start_with?("i386"), arch.to_s.start_with?("csky")).write(prefix)
 end

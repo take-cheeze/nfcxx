@@ -235,6 +235,11 @@ struct Emit {
     local("Lxbb");
     n(label + b);
   }
+  void bare() {   // the name without its quotes
+    const std::string &s = f.f->name;
+    if (s[0] == '"') o.append(s, 1, s.size() - 2);
+    else o += s;
+  }
   // The function's section and label, and whether it has exception tables.
   bool cfi = false, seh = false;   // (the forms of the unwind tables)
   void begin(const char *align) {
@@ -244,7 +249,8 @@ struct Emit {
       o += fn.sec;
       if (!fn.secflags.empty()) o += ',', o += fn.secflags;
       nl();
-    } else
+    } else if (m.opt.csky) t(".section .text."), bare(), t(",\"ax\",@progbits\n");   // (linked with --gc-sections)
+    else
       t(".text\n");
     t(align);
     if (fn.exported) t(".globl "), sym(fn.name), nl();
@@ -322,7 +328,8 @@ struct Emit {
       t(".type "), o += fn.name, t(", @function\n");
       t(".size "), o += fn.name, t(", .-"), o += fn.name, nl();
     }
-    if (!jumptables.empty()) t(apple ? "\t.section __DATA,__const\n" : "\t.section .data.rel.ro,\"aw\"\n"), o += jumptables, t("\t.text\n");
+    if (!jumptables.empty() && m.opt.csky) t("\t.section .rodata."), bare(), t(",\"a\"\n"), o += jumptables, t("\t.text\n");
+    else if (!jumptables.empty()) t(apple ? "\t.section __DATA,__const\n" : "\t.section .data.rel.ro,\"aw\"\n"), o += jumptables, t("\t.text\n");
     if (eh) tables();
     t("/* end function "), o += fn.name, t(" */\n\n");
   }
@@ -332,5 +339,6 @@ struct Emit {
 void x64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 void a64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 void r64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
+void csky_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 
 }  // namespace cg

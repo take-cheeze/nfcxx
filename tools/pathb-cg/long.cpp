@@ -1,4 +1,4 @@
-// 32-bit x86 has no register for a value of class l: each becomes two of class w, its low and its high half, and each instruction on one a few
+// 32-bit x86 and csky have no register for a value of class l: each becomes two of class w, its low and its high half, and each instruction on one a few
 // on words (as QBE's i386/long.c). This runs on the SSA form before the optimizer, which cleans up behind it: what is known of the halves
 // (an extended word, a constant) folds there.
 #include "ir.h"
@@ -122,10 +122,13 @@ struct Split {
       else set(i.to, op(And, half(i.a, false), num((int32_t)(v - 1))), op(And, half(i.a, true), num((int32_t)((v - 1) >> 32))));
       return;
     }
-    // libgcc's, as gcc calls them
+    libgcc(i, i.op == Div ? "__divdi3" : i.op == Rem ? "__moddi3" : i.op == Udiv ? "__udivdi3" : "__umoddi3");
+  }
+  void libgcc(const Ins &i, const char *name) {   // (as gcc calls it)
     Con c;
-    c.sym = m.sym(i.op == Div ? "__divdi3" : i.op == Rem ? "__moddi3" : i.op == Udiv ? "__udivdi3" : "__umoddi3");
+    c.sym = m.sym(name);
     CallInfo ci;
+    ci.eh = EhNever;
     for (Ref r : {i.a, i.b}) args(ci.args, {L, -1, r, 0});
     f.leaf = false;
     f.calls.push_back(std::move(ci));
@@ -161,6 +164,13 @@ struct Split {
       if (two && to) put(Callhi, i.to, 0, hi[to]);
       return;
     }
+    if (i.op == Cmp && islong(i.to)) {   // (a long's 0 or 1)
+      Ref l = f.newtmp(W), to = i.to;
+      i.to = l;
+      i.cls = W;
+      one(i);
+      return set(to, l, num(0));
+    }
     if (i.op == Cmp && i.acls == L) return compare(i);
     if (i.op == Store && i.size == 8) {
       Ref p = low(i.b);
@@ -191,6 +201,15 @@ struct Split {
         return set(i.to, l, op(i.op, half(i.a, true), half(i.b, true)));
       }
       case Mul: {
+        if (m.opt.csky) {   // (no instruction has the high half of a product)
+          if (f.isnum(i.b) || f.isnum(i.a))
+            if (int64_t v = f.num(f.isnum(i.b) ? i.b : i.a); v > 0 && !(v & (v - 1))) {
+              Ins j = i;
+              j.op = Shl, j.a = f.isnum(i.b) ? i.a : i.b, j.b = f.number(__builtin_ctzll((uint64_t)v));
+              return shift(j);
+            }
+          return libgcc(i, "__muldi3");
+        }
         Ref a = half(i.a, false), b = half(i.a, true), c = half(i.b, false), d = half(i.b, true);
         if (wide(i.a) && wide(i.b)) {   // (of two extended words)
           Ref h = mulh(a, c, true);
@@ -245,7 +264,7 @@ struct Split {
       for (const Arg &a : c.args)
         if (a.type < 0 && isfp(a.cls)) throw Refuse{"floating point"};
     if (isfp(f.ret) && f.ret != None) throw Refuse{"floating point"};
-    if (f.ehtab) throw Refuse{"landing pads"};
+    if (f.ehtab && !m.opt.csky) throw Refuse{"landing pads"};
     for (size_t r = 1; r < n; r++)
       if (f.tmp[r].cls == L) {
         Ref a = f.newtmp(W), b = f.newtmp(W);
