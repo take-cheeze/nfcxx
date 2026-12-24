@@ -168,12 +168,57 @@ index 639a9b60..6b5e9406 100644
 +        case InvalidType::OtherVariant: os << "OtherVariant";   break;
          }
 diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
-index fd764601..ce33c34b 100644
+index fd764601..53c55a80 100644
 --- a/src/mir/optimise.cpp
 +++ b/src/mir/optimise.cpp
-@@ -4612,3 +4612,4 @@ bool MIR_Optimise_SplitAggregates(::MIR::TypeResolve& state, ::MIR::Function& fc
+@@ -846,2 +846,20 @@ namespace
+ 
++    /// Can control come back to the block `idx` from its end?
++    bool block_in_loop(const ::MIR::Function& fcn, ::MIR::BasicBlockId idx)
++    {
++        ::std::vector<bool> visited( fcn.blocks.size() );
++        ::std::vector< ::MIR::BasicBlockId> to_visit { idx };
++        while( to_visit.size() > 0 && !visited[idx] )
++        {
++            auto bb = to_visit.back(); to_visit.pop_back();
++            visit_terminator_target(fcn.blocks[bb].terminator, [&](auto e){
++                if( e < visited.size() && !visited[e] ) {
++                    visited[e] = true;
++                    to_visit.push_back(e);
++                }
++                });
++        }
++        return visited[idx];
++    }
++
+     void visit_blocks_mut(::MIR::TypeResolve& state, ::MIR::Function& fcn, ::std::function<void(::MIR::BasicBlockId, ::MIR::BasicBlock&)> cb)
+@@ -1651,2 +1669,9 @@ bool MIR_Optimise_Inlining(::MIR::TypeResolve& state, ::MIR::Function& fcn, bool
+             }
++            // The callee's drop flags have their initial values at each call. A call that runs once has them from the
++            // function's entry, so only one in a loop needs them set again.
++            if( cloner.df_base < fcn.drop_flags.size() && block_in_loop(fcn, i) )
++            {
++                for(unsigned df = cloner.df_base; df < fcn.drop_flags.size(); df ++)
++                    fcn.blocks[i].statements.push_back(::MIR::Statement::make_SetDropFlag({ df, fcn.drop_flags[df], ~0u }));
++            }
+             fcn.blocks[i].terminator = ::MIR::Terminator::make_Goto( cloner.bb_base );
+@@ -4612,3 +4637,4 @@ bool MIR_Optimise_SplitAggregates(::MIR::TypeResolve& state, ::MIR::Function& fc
                      // - For enums, this is an error (but here we don't know for sure). For unions it's valid behaviour
 -                    if( lv.m_wrappers.front().as_Downcast() != it->second.variant_idx )
 +                    // - A use of the variant as a whole (a drop of it) names no field either.
 +                    if( lv.m_wrappers.front().as_Downcast() != it->second.variant_idx || lv.m_wrappers.size() < 2 || !lv.m_wrappers[1].is_Field() )
                      {
+diff --git a/src/trans/codegen_mmir.cpp b/src/trans/codegen_mmir.cpp
+index 080a21ec..ae156085 100644
+--- a/src/trans/codegen_mmir.cpp
++++ b/src/trans/codegen_mmir.cpp
+@@ -1082,2 +1082,9 @@ namespace
+                             m_of << " SHALLOW";
++                            // What is dropped is the box itself, its contents were moved out: name the function that frees it,
++                            // as the type's drop glue would drop the contents too.
++                            {
++                                ::HIR::TypeRef  tmp;
++                                const auto& ty = mir_res.get_lvalue_type(tmp, se.slot);
++                                m_of << " " << fmt(::HIR::Path(ty.clone(), m_crate.get_lang_item_path(Span(), "drop"), "drop", ::HIR::PathParams(::HIR::LifetimeRef())));
++                            }
+                             break;

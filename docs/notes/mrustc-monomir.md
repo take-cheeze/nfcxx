@@ -12,7 +12,7 @@ field layout changes through `faadb37e`, followed by `scripts/mrustc-inline.patc
 `scripts/mrustc-reader.patch`, `scripts/mrustc-frontend.patch`, `scripts/mrustc-instances.patch`
 ([mrustc-speed.md](mrustc-speed.md)), `scripts/mrustc-borrow-facts.patch` (the borrow checker's facts in
 the dump, off unless `MRUSTC_MMIR_BORROW_FACTS` is set: [mrustc-borrowck.md](mrustc-borrowck.md)) and `scripts/mrustc-drops.patch`
-(drops of partly moved enums, and `r = &mut *r`: same note). The reader takes single bytes directly from its current block
+(drops of partly moved enums and Boxes, drop flags of functions inlined in loops, and `r = &mut *r`: same note). The reader takes single bytes directly from its current block
 and uses the existing checked refill path on a block boundary. Setup verifies the
 resulting Git tree before checkout. This keeps the fork's scope markers for borrow checking and adds support
 for bounds such as `Iterator<Item = impl AsRef<[u8]>>`. The compiler and library must be rebuilt

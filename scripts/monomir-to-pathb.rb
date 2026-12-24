@@ -5800,7 +5800,7 @@ lower_one = lambda do |fn|
           stmts << "(if %#{r} (then (store unsigned_char %#{r5} %#{r7})) (else (store unsigned_char %#{r5} %#{r8})))"
         end
       elsif ln.start_with?("DROP")
-        m = ln.match(/^DROP (.+?)( SHALLOW)?( IF df(\d+))?;?$/)
+        m = ln.match(/^DROP (.+?)( SHALLOW(?: (?!IF )(\S+?))?)?(?: IF df(\d+))?;?$/)
         ids = m && $borrow ? drop_ids.call(m[1].strip) : []
         if !ids.empty?
           # The drop of a local's value is the consumption of its obligations. A drop flag's DROP
@@ -5870,6 +5870,11 @@ lower_one = lambda do |fn|
           end
         elsif m
           slot = m[1].strip; flag = m[4]
+          # The contents of a Box were moved out: the function that frees it, not its glue, which drops them too.
+          shallow = m[3] unless $borrow
+          if m[2] && !m[3] && !$borrow
+            abort "monomir-to-pathb: `#{ln}` names no function: the dump is of an mrustc without scripts/mrustc-drops.patch"
+          end
           # A call of the drop glue, or for a RefCell guard (--borrow) the glue's effect on the flag.
           call_glue = lambda do |glue, addr|
             if !$borrow && drop_plans.key?(glue)
@@ -5889,7 +5894,7 @@ lower_one = lambda do |fn|
           end
           emit_drop = lambda do
             sty = place_type(slot, types, locals, params)
-            glue = sty && types.key?(sty) ? types[sty][:drop] : nil
+            glue = shallow || (sty && types.key?(sty) ? types[sty][:drop] : nil)
             if glue
               addr, regi2 = place_addr(slot, types, locals, params, param_reg, stmts, regi)
               regi2 = MonomirStd.before_drop(pb_sym(glue), addr, stmts, regi2, types) if $borrow
@@ -5900,7 +5905,7 @@ lower_one = lambda do |fn|
           if flag
             r = regi; regi += 1
             sty = place_type(slot, types, locals, params)
-            glue = sty && types.key?(sty) ? types[sty][:drop] : nil
+            glue = shallow || (sty && types.key?(sty) ? types[sty][:drop] : nil)
             if glue
               stmts << "(let %#{r} bool (load bool $\"df#{flag}\"))"
               before = stmts.size

@@ -171,6 +171,11 @@ validation rejected as a use of a moved value. With the borrow facts on, it also
 block's value borrows it (`let p = { let t = 5; &t };`, E0597): mrustc extends such a local's storage to the enclosing scope,
 which hid the error. (Only `super let`, in `pin!`, needs that extension, and mrustc does not parse it.) `tests/mrustc/partial_enum_drop.rs` compares the drops with rustc's.
 
+The patch also fixes two double drops in compiled programs. A function with drop flags that is inlined into a loop
+has the flags set to their initial values each time (before, a flag kept its value from the last iteration, whose value was
+dropped again): `tests/mrustc/loop_drop_flags.rs`. And `DROP b SHALLOW`, what is left of a `Box` whose contents were moved
+out, names the function that frees the box, which the translator calls in place of the drop glue: `tests/mrustc/box_move.rs`.
+
 ## Standard library calls
 
 `scripts/monomir-std.rb` is a table of trusted summaries keyed by mrustc's monomorphised path
