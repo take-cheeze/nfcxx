@@ -1206,8 +1206,8 @@ interpreter pass-through in the Ruby or Lua trampoline, losing script error iden
 the Ruby or Lua wrappers each fail the checks written for it. The same for the ast backend: dropping the pass-through of
 `nfcast::Thrown` in its trampoline, losing script error identity, and not counting the ownership of a wrapped object each fail (the
 engine's own mutation checks are in `ast.md`). The host with
-JavaScript only (321 checks) also passes under AddressSanitizer and UndefinedBehaviorSanitizer with nfcast-js collecting at every
-safe point.
+JavaScript only (321 checks) also passes under AddressSanitizer and UndefinedBehaviorSanitizer with a 6 MiB `NFCPOLY_JS_STACK_SIZE`;
+with nfcast-js collecting at every safe point too, all but the one check that a dropped object is still there before the collection.
 
 For Go (before it met JavaScript and `ast` in one binary): `tests/poly/run.sh` with ruby, lua, python and go gave 697 checks, the
 Ruby/Lua/Python binary (`POLY_LANGS="ruby lua python"`) 409, which is the count before Go was added, so the Go edits of the shared checks
