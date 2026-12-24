@@ -296,11 +296,44 @@ exec "$(command -v ruby)" "\$@"
 EOF
 chmod +x bin/ruby
 rm -f early
-PATH=$PWD/bin:$PATH "$driver" main.rs -o early
+PATH=$PWD/bin:$PATH NFCXX_PATHB_SSA_BUILD_BACKEND=ruby "$driver" main.rs -o early   # (Ruby's translator, not the compiled one)
 grep -q started preload.log
 cmp early late
 echo 'fn main() { let x: u32 = "a"; }' >bad.rs
 ! timeout 60 "$driver" bad.rs -o bad >/dev/null 2>&1 || { echo "a program with an error was built"; exit 1; }
+# A build with no cache directory uses the translator built with mrbbc (scripts/setup-mrbbc-scripts.rb) where it and the SSA
+# step are there and fresh: no Ruby translates, the program is Ruby's translator's, and when that translator refuses or
+# is damaged Ruby translates after all.
+. "$root/scripts/nfcxx-mrbbc-fresh.sh"
+helpers=$root/build/mrbbc-scripts
+if nfcxx_mrbbc_fresh "$root" "$helpers/monomir-to-pathb" && nfcxx_mrbbc_fresh "$root" "$helpers/pathb-ssa-build"; then
+  cat >bin/ruby <<EOF
+#!/bin/sh
+case "\$*" in *monomir-preload.rb*|*monomir-to-pathb.rb*) echo translated >>"$PWD/ruby.log" ;; esac
+exec "$(command -v ruby)" "\$@"
+EOF
+  : >ruby.log
+  PATH=$PWD/bin:$PATH "$driver" main.rs -o compiled
+  [ ! -s ruby.log ] || { echo "Ruby translated where the compiled translator could"; exit 1; }
+  cmp compiled late
+  PATH=$PWD/bin:$PATH NFCXX_PATHB_SSA_BUILD_BACKEND=ruby "$driver" main.rs -o by-ruby
+  [ -s ruby.log ] || { echo "the compiled translator ran where Ruby was asked for"; exit 1; }
+  : >ruby.log
+  # (a translator that writes half a module and fails)
+  cat >bin/env <<EOF
+#!/bin/sh
+case "\$*" in *mrbbc-scripts/monomir-to-pathb*)
+  for last; do :; done
+  echo half >"\$last"; echo half >"\$last.part0"; echo half >"\$last.part1"; echo refused >&2; exit 1 ;;
+esac
+exec "$(command -v env)" "\$@"
+EOF
+  chmod +x bin/env
+  PATH=$PWD/bin:$PATH "$driver" main.rs -o fallback 2>fallback.err
+  [ -s ruby.log ] || { echo "Ruby did not translate after the compiled translator failed"; exit 1; }
+  ! grep -q refused fallback.err || { cat fallback.err; exit 1; }
+  cmp fallback late
+fi
 # With a cache directory nothing has filled the frontend runs beside the lookup: the same program, for one with a module
 # (whose key needs the dump) as well, the same cache for the next build, and an error is still an error.
 mkdir -p mods

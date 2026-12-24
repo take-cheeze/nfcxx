@@ -15,7 +15,7 @@ module MonomirFunctionCache
 end
 
 class RustLeafCache
-  def initialize(_dir); end
+  def self.open(_dir) = nil
   def restore(_name, _header, _body) = false
   def finish = nil
 end
@@ -34,10 +34,4 @@ class MonomirAsmCache
   def states = nil
   def merge_states(_states) = nil
   def finish = nil
-end
-
-# (the lowering in several processes, scripts/monomir-parallel.rb: CRuby's; never called here)
-module MonomirParallel
-  def self.lower(_functions, _bodies, _jobs, _lower_one, _lines, _asm_cache, _lowered) = false
-  def self.each(_count, _work) = false
 end

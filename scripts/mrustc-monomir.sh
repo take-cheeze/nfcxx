@@ -176,9 +176,24 @@ relink() {
 # Any other build (a first one, or one with no cache directory) starts the translator alone before the frontend, for the
 # same reason (scripts/monomir-preload.rb). translator_run: 0 when it translated, 1 when it failed, 2 when it is not there.
 translator_ready=""
+# Whether this build's translator is the one built with mrbbc (scripts/setup-mrbbc-scripts.rb): it has no cache hooks, so
+# only a build without a cache directory uses it, and it is the faster one in several processes, for a compiled SSA step
+# that takes the module in parts. (Asked before the frontend ends, so that Ruby does not start for nothing.)
+translator_is_compiled=""
+translator_compiled() {
+  [ -z "$translator_is_compiled" ] || { [ "$translator_is_compiled" = yes ]; return; }
+  translator_is_compiled=no
+  [ -z "${NFCXX_CACHE:-}" ] && [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" != ruby ] &&
+    [ "${NFCXX_SSA_JOBS:-4}" -gt 1 ] 2>/dev/null || return 1
+  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+  nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/monomir-to-pathb" &&
+    nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build" && tool_path ld || return 1
+  translator_is_compiled=yes
+}
 translator_start() {
   [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] || return 0
   [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
+  ! translator_compiled || return 0
   tool_path mkfifo && "$REPLY" "$tmp/translate-in" "$tmp/translate-out" 2>/dev/null || return 0
   ( [ "$cache_proc" != own ] || exec 4<&- 5>&-
     exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
@@ -521,12 +536,20 @@ compile_backend() {
   [ -z "${NFCXX_CACHE:-}" ] || tr_env+=("NFCXX_CACHE=$NFCXX_CACHE")
   [ -z "${NFCXX_ASM_CACHE:-}" ] || tr_env+=("NFCXX_ASM_CACHE=$NFCXX_ASM_CACHE")
   local tr_files=("${translate[@]:${#compiler[@]}}")
-  translator_run "${backend_err_log:-}" "${tr_env[@]}" -- ${tr_files[@]+"${tr_files[@]#-r}"} -- \
-    ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=$?
-  if [ "$tr_status" = 2 ]; then
-    tr_status=0
-    env "${tr_env[@]}" "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} \
-      "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=1
+  # (what the compiled translator refuses, Ruby translates, or says why not)
+  if [ -n "$part_count" ] && [ -z "$cache_state" ] && translator_compiled &&
+     env "${tr_env[@]}" "$root/build/mrbbc-scripts/monomir-to-pathb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" \
+       2>"$tmp/translate.err"; then
+    cat "$tmp/translate.err" >&2
+  else
+    rm -f "$tmp"/prog.ir "$tmp"/prog.ir.part*   # (what a compiled translator that failed half way wrote)
+    translator_run "${backend_err_log:-}" "${tr_env[@]}" -- ${tr_files[@]+"${tr_files[@]#-r}"} -- \
+      ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=$?
+    if [ "$tr_status" = 2 ]; then
+      tr_status=0
+      env "${tr_env[@]}" "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} \
+        "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=1
+    fi
   fi
   [ "$tr_status" = 0 ] || { backend_failed "monomir-to-pathb failed"; return; }
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). Dollar placeholders are

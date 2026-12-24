@@ -921,9 +921,14 @@ was behind (`speed.rs -O`, no cache, medians: 138 ms, its start of 3 ms included
   used 4 MiB (`POOL_BLOCKS` in `tests/mrbbc/runtime/mrbrt.c`).
 - 45 ms are regular expressions, of 643 patterns that take 2.4 ms at most. Left as it is.
 
-The translator: 138 ms to 121; the SSA step, which first builds and large edits run: 190 to 168. The output is the same. The
-driver keeps CRuby for the translation: a first build lowers in four processes (96 ms), for which the compiled one has no `fork`,
-and an edit needs the caches' hooks.
+The translator: 138 ms to 121; the SSA step, which first builds and large edits run: 190 to 168. The output is the same.
+
+Then the runtime got `fork`, `IO.pipe` and `Marshal` ("Several processes" in `docs/notes/mrbbc-pathb.md`), so the compiled
+translator has `scripts/monomir-parallel.rb` in it and lowers in four processes too: 87 ms, against 128 in one and 105 for a
+loaded CRuby in four (medians of 25, alternating; ahead of CRuby in 24). A build with no cache directory now uses it
+(`translator_compiled` in `scripts/mrustc-monomir.sh`) where it and the compiled SSA step are built and fresh, and starts no
+Ruby for the translation: 301 ms to 278 (26 pairs, ahead in 21, the same program). What it refuses, Ruby translates. A build
+with a cache directory keeps CRuby, whose hooks fill and read the function caches.
 
 A build no longer waits for two things at its end. The cache helper answers `link-store` before it copies the linked program: from
 the file it has opened, and it keeps the copy only if that file was not written to meanwhile. The build's directory is removed

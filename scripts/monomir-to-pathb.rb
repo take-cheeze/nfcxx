@@ -5171,7 +5171,7 @@ if defined?(MonomirFunctionCache) && !$borrow && !$lib && !$linkage
     { extern_map: $extern_map, fn_path_map: fn_path_map, iterator_paths: iterator_paths,
       drop_plans: drop_plans, forwarders: forwarders, fn_sigs: fn_sigs })
 end
-leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
+leaves = RustLeafCache.open(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 # The assembly cache (MonomirAsmCache): a function whose entry holds is left out of the IR. Its key is sound where the
 # lowered text depends on the function and the context alone, which is where MonomirFunctionCache keeps it too.
 asm_cache = nil

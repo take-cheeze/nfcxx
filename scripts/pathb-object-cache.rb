@@ -11,6 +11,8 @@ class RustLeafCache
   SCALAR = /(?:[iu](?:8|16|32|64|size)|bool|f32|f64)/
   WORD = /\A(?:#{SCALAR}|var\d+|arg\d+|let|ASSIGN|BINOP|UNIOP|CAST|as|RETURN|DIVERGE|CALL|goto|else|GOTO|IF|wrapping_(?:mul|add|sub))\z/
 
+  def self.open(tmp) = new(tmp)
+
   def initialize(tmp)
     @tmp = tmp
     @keys = {}
