@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # scripts/onnx-nvdla.rb on networks that onnxruntime quantized, against onnxruntime: computed on the host in the module's integers (net.cpp), for
-# 1, 2 and 4 kernels at a time. onnxruntime scales in float32, so an output may be off by 1, and through several layers by 2. Skips unless
+# 1, 2 and 4 kernels at a time. onnxruntime scales in float32, so an output may be off by 1, and through several layers by 2 (3 with averages of 4, see
+# onnx_models.py). Skips unless
 # $ONNX_PYTHON (default python3) has onnx and onnxruntime.
 #   tests/veryl/nvdla/onnx.sh
 set -euo pipefail
@@ -12,10 +13,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "$python" "$here/onnx_models.py" "$tmp/models" >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
 one() { # directory of a model, kernels at a time
-  local to=$1/$2 outs=8192
+  local to=$1/$2 outs=8192 off=2
+  case $1 in */halves-*) off=3 ;; esac
   [ "$2" != 4 ] || outs=4096
   ruby "$root/scripts/onnx-nvdla.rb" "--kernels=$2" "$1/model.onnx" "$to" >"$to.log" 2>&1 || { cat "$to.log"; return 1; }
-  "${CXX:-g++}" -std=c++20 -O2 -w -DEXPECTED -DKERNELS=$2 -DFEATURES=8192 -DWEIGHTS=$((8192 * $2)) -DOPERANDS=128 -DOUTS=$outs -DOFF=2 \
+  "${CXX:-g++}" -std=c++20 -O2 -w -DEXPECTED -DKERNELS=$2 -DFEATURES=8192 -DWEIGHTS=$((8192 * $2)) -DOPERANDS=128 -DOUTS=$outs -DOFF=$off \
     "-DNET=\"$to/net.h\"" "$here/net.cpp" -o "$to/net"
   "$to/net" "$to" "$1/inputs.bin" "$1/reference.bin" "$to/outputs.bin"
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
-# ONNX to the NVDLA-style module (prototype, docs/notes/veryl-nvdla.md): a chain of int8 or uint8 layers, as onnxruntime's quantizer
-# writes them in either format, becomes the layers of tests/veryl/nvdla/driver.h. Anything else is refused (exit 3).
+# ONNX to the NVDLA-style module (prototype, docs/notes/veryl-nvdla.md): a network of int8 or uint8 layers, as onnxruntime's
+# quantizer writes them in either format, becomes the layers of tests/veryl/nvdla/driver.h. Anything else is refused (exit 3).
 #   scripts/onnx-nvdla.rb [--kernels=1|2|4] MODEL.onnx OUTDIR
-# Layers: Conv (also depthwise), Gemm and MatMul by constants, MaxPool, AveragePool and GlobalAveragePool, each with what follows of adding a
+# Layers: Conv (also depthwise), Gemm and MatMul by constants, MaxPool, AveragePool, GlobalAveragePool and Add, each with what follows of adding a
 # constant, Relu and Clip; as QLinear* or between DequantizeLinear and QuantizeLinear. Flatten and Reshape to a vector are free. A
 # Softmax or ArgMax at the end is left to the CPU.
 # OUTDIR gets weights.bin, operands.bin and net.h: the layers `net`, each with the bytes where its part of the files begins, and the NET_*
@@ -60,27 +60,28 @@ def weights(name, scale, zero)
   Weights.new(w.dims, values, q.scale)
 end
 
-# One layer in the reals: out[k] = sum or maximum of in * weight, + add[k], in low..high.
-Layer = Struct.new(:name, :w, :h, :c, :k, :kw, :kh, :sx, :sy, :pads, :pad, :depthwise, :max, :input, :weight, :scale, :bias, :add, :low, :high, :out,
-                   keyword_init: true)
+# One layer in the reals: out[k] = sum or maximum of in * weight, + add[k], in low..high; or with `other`, in + other + add.
+Layer = Struct.new(:name, :from, :w, :h, :c, :k, :kw, :kh, :sx, :sy, :pads, :pad, :depthwise, :max, :input, :other, :weight, :scale, :bias, :add,
+                   :low, :high, :out, :shared, keyword_init: true)
+# A tensor of the graph: what `layer` puts out (nil: the input), stored as `quant` says, which is nil until a layer's output is quantized.
+# `floating`: it is behind a DequantizeLinear, or in front of a QuantizeLinear.
+Value = Struct.new(:layer, :shape, :quant, :flat, :floating, keyword_init: true)
 layers = []
-shape = nil      # [channels, rows, columns] of `current`, the tensor the chain is at
-current = nil
-stored = nil     # its Quant, or that of what a DequantizeLinear made it from
-open = nil       # the layer whose output is not quantized yet
-flat = false
-floating = false # `current` is behind a DequantizeLinear
+values = {}
 left = []        # nodes for the CPU
+left_values = [] # what they put out
 dequantized = {} # constants behind a DequantizeLinear: name => its node
+uses = Hash.new(0)
+graph.nodes.each { |n| n.inputs.uniq.each { |i| uses[i] += 1 } }
+graph.outputs.each { |o| uses[o.name] += 1 }
 
 real = ->(name) do # a constant's real values
   if (dq = dequantized[name])
     c, q = constant(dq.inputs[0]), quant(dq.inputs[1], dq.inputs[2], constant(dq.inputs[0]).dtype)
-    values = c.dtype == O::UINT8 ? c.values.map { |v| v - 128 } : c.values
-    per = q.scale.size == 1 ? 0 : 1
-    refuse "#{name}: scales along more than one axis" if per == 1 && q.scale.size != values.size
+    stored = c.dtype == O::UINT8 ? c.values.map { |v| v - 128 } : c.values
+    refuse "#{name}: scales along more than one axis" unless [1, stored.size].include?(q.scale.size)
     zero = q.dtype == O::UINT8 && c.dtype != O::UINT8 ? [0] : q.zero
-    Constant.new(O::FLOAT, c.dims, values.each_with_index.map { |v, i| (v - zero[zero.size == 1 ? 0 : i]) * q.scale[i * per] })
+    Constant.new(O::FLOAT, c.dims, stored.each_with_index.map { |v, i| (v - zero[zero.size == 1 ? 0 : i]) * q.scale[q.scale.size == 1 ? 0 : i] })
   else
     constant(name)
   end
@@ -89,36 +90,38 @@ quantized_weights = ->(name) do
   dq = dequantized[name] or refuse "the weights #{name} are not quantized"
   weights(dq.inputs[0], dq.inputs[1], dq.inputs[2])
 end
+quant_of = ->(v) { v.quant || v.layer&.out }
 
-begin_layer = ->(node, **fields) do
-  refuse "#{node.op_type} #{node.name}: the output of #{open.name} is not quantized" if open
-  c, h, w = shape
+begin_layer = ->(node, v, **fields) do
+  q = quant_of.call(v) or refuse "#{node.op_type} #{node.name}: the output of #{v.layer&.name || 'the input'} is not quantized"
+  c, h, w = v.shape
   k = fields[:k] || c
-  open = Layer.new(name: node.name.empty? ? "#{node.op_type}#{layers.size}" : node.name, w: w, h: h, c: c, k: k, kw: 1, kh: 1, sx: 1, sy: 1,
-                   pads: [0, 0, 0, 0], pad: stored.zero, depthwise: false, max: false, input: stored, weight: nil, scale: [1.0], bias: [0] * k,
-                   add: [0.0] * k, low: -Float::INFINITY, high: Float::INFINITY, **fields)
-  shape = [k, (h + open.pads[0] + open.pads[2] - open.kh) / open.sy + 1, (w + open.pads[1] + open.pads[3] - open.kw) / open.sx + 1]
-  refuse "#{open.name}: a kernel larger than its input" if shape.min < 1
+  l = Layer.new(name: node.name.empty? ? "#{node.op_type}#{layers.size}" : node.name, from: [v.layer], w: w, h: h, c: c, k: k, kw: 1, kh: 1, sx: 1,
+                sy: 1, pads: [0, 0, 0, 0], pad: q.zero, depthwise: false, max: false, input: q, scale: [1.0], bias: [0] * k,
+                add: [0.0] * k, low: -Float::INFINITY, high: Float::INFINITY, **fields)
+  shape = [k, (h + l.pads[0] + l.pads[2] - l.kh) / l.sy + 1, (w + l.pads[1] + l.pads[3] - l.kw) / l.sx + 1]
+  refuse "#{l.name}: a kernel larger than its input" if shape.min < 1
+  layers << l
+  Value.new(layer: l, shape: shape, flat: v.flat, floating: true)
 end
-finish = ->(q) do
-  refuse "nothing to quantize" unless open || q == stored
-  if open
-    open.out = q
-    layers << open
+# The layer whose output v is, for something to be done to that: with nothing else that uses it, or a layer that does nothing.
+open = ->(node, v) do
+  if v.layer.nil? || v.layer.shared then begin_layer.call(node, v, depthwise: true)
+  else
+    v.layer.out = nil
+    Value.new(layer: v.layer, shape: v.shape, flat: v.flat, floating: true)
   end
-  open, stored = nil, q
 end
-# Something onto the last layer: if its output was quantized already, that happens after this now, and once.
-reopen = ->(what) do
-  next if open
-  refuse "#{what} before any layer" if layers.empty?
-  open = layers.pop
+quantize = ->(v, q) do
+  refuse "two ways to store the output of #{v.layer.name}" unless v.layer.out.nil? || v.layer.out == q
+  v.layer.out = q
+  Value.new(layer: v.layer, shape: v.shape, quant: q, flat: v.flat, floating: false)
 end
 
-window = ->(node, kh, kw) do # strides and [top, left, bottom, right]
+window = ->(node, v, kh, kw) do # strides and [top, left, bottom, right]
   sy, sx = node["strides"] || [1, 1]
   refuse "#{node.op_type} with dilations" unless (node["dilations"] || []).all? { |d| d == 1 }
-  _, h, w = shape
+  _, h, w = v.shape
   pads = case (node["auto_pad"] || "NOTSET").to_s
          when "NOTSET", "" then node["pads"] || [0, 0, 0, 0]
          when "VALID" then [0, 0, 0, 0]
@@ -132,54 +135,62 @@ window = ->(node, kh, kw) do # strides and [top, left, bottom, right]
   refuse "#{node.op_type} in #{pads.size / 2} dimensions" unless pads.size == 4
   { kh: kh, kw: kw, sy: sy, sx: sx, pads: pads }
 end
-convolution = ->(node, w, bias) do
+convolution = ->(node, v, w, bias) do
   k, per, kh, kw = w.dims
   refuse "Conv in #{w.dims.size - 2} dimensions" unless w.dims.size == 4
-  refuse "Conv behind a Flatten" if flat
-  group = node["group"] || 1
+  refuse "Conv behind a Flatten" if v.flat
+  group, c = node["group"] || 1, v.shape[0]
   depthwise = group > 1
-  refuse "Conv with #{group} groups for #{shape[0]} channels and #{k} kernels" if depthwise && !(group == shape[0] && k == group)
-  refuse "Conv of #{per} channels on #{shape[0]}" unless per * group == shape[0]
-  begin_layer.call(node, k: k, depthwise: depthwise, weight: w.values, scale: w.scale, bias: bias || [0] * k, **window.call(node, kh, kw))
+  refuse "Conv with #{group} groups for #{c} channels and #{k} kernels" if depthwise && !(group == c && k == group)
+  refuse "Conv of #{per} channels on #{c}" unless per * group == c
+  begin_layer.call(node, v, k: k, depthwise: depthwise, weight: w.values, scale: w.scale, bias: bias || [0] * k, **window.call(node, v, kh, kw))
 end
 # inputs * outputs weights, by inputs if `by_input`: a convolution whose kernels are as large as the input.
-dense = ->(node, w, by_input, bias) do
+dense = ->(node, v, w, by_input, bias) do
   refuse "#{node.op_type} with weights of #{w.dims.size} dimensions" unless w.dims.size == 2
   inputs, k = by_input ? w.dims : w.dims.reverse
-  c, h, wide = shape
-  refuse "#{node.op_type} of #{inputs} inputs on #{shape.join('x')}" unless inputs == c * h * wide
-  refuse "#{node.op_type} on something that is no vector" unless flat || h * wide == 1
-  values = by_input ? w.values.each_slice(k).to_a.transpose.flatten : w.values
-  begin_layer.call(node, k: k, kh: h, kw: wide, weight: values, scale: w.scale, bias: bias || [0] * k)
-  flat = true
+  c, h, wide = v.shape
+  refuse "#{node.op_type} of #{inputs} inputs on #{v.shape.join('x')}" unless inputs == c * h * wide
+  refuse "#{node.op_type} on something that is no vector" unless v.flat || h * wide == 1
+  by_kernel = by_input ? w.values.each_slice(k).to_a.transpose.flatten : w.values
+  begin_layer.call(node, v, k: k, kh: h, kw: wide, weight: by_kernel, scale: w.scale, bias: bias || [0] * k).tap { |y| y.flat = true }
 end
-pool = ->(node, max, global) do
-  _, h, w = shape
+pool = ->(node, v, max, global) do
+  _, h, w = v.shape
   kh, kw = global ? [h, w] : node["kernel_shape"]
-  fields = global ? { kh: kh, kw: kw } : window.call(node, kh, kw)
+  fields = global ? { kh: kh, kw: kw, pads: [0] * 4 } : window.call(node, v, kh, kw)
   if (node["ceil_mode"] || 0) != 0 # more padding behind, but for a window that would begin in it
     refuse "AveragePool with ceil_mode" unless max
     top, left_, bottom, right = fields[:pads]
     bottom, right = [[h, top, bottom, kh, fields[:sy]], [w, left_, right, kw, fields[:sx]]].map do |n, a, b, size, s|
       rest = (n + a + b - size) % s
-      more = rest.zero? ? 0 : s - rest
-      (n + a + b - size) / s * s + s >= n + a ? b : b + more
+      rest.zero? || (n + a + b - size) / s * s + s >= n + a ? b : b + s - rest
     end
     fields[:pads] = [top, left_, bottom, right]
   end
-  unless max || (node["count_include_pad"] || 0) != 0 || fields[:pads]&.all?(&:zero?) != false
-    refuse "AveragePool that leaves the padding out"
+  refuse "AveragePool that leaves the padding out" unless max || (node["count_include_pad"] || 0) != 0 || fields[:pads].all?(&:zero?)
+  part = ->(from, **of) do
+    begin_layer.call(node, from, depthwise: true, max: max, scale: [max ? 1.0 : 1.0 / (of[:kh] * of[:kw])], **(max ? { pad: -128 } : {}), **of)
   end
-  begin_layer.call(node, depthwise: true, max: max, scale: [max ? 1.0 : 1.0 / (kh * kw)], pad: max ? -128 : stored.zero, **fields)
+  return part.call(v, **fields) if kh * kw <= 64
+  # A window takes 8 bytes of weights for each of its pixels and channels. Along the rows and then along the columns it is much less.
+  q = quant_of.call(v) or refuse "#{node.op_type} #{node.name}: its input is not quantized"
+  top, left_, bottom, right = fields[:pads]
+  rows = quantize.call(part.call(v, kh: 1, kw: kw, sy: 1, sx: fields[:sx] || 1, pads: [0, left_, 0, right]), q)
+  part.call(rows, kh: kh, kw: 1, sy: fields[:sy] || 1, sx: 1, pads: [top, 0, bottom, 0])
 end
-add = ->(name) do
-  c = real.call(name) or refuse "Add of two tensors that are not constant"
-  values = c.values
-  refuse "Add of #{c.dims.join('x')}" unless values.size == 1 || (values.size == open.k && (c.dims.max == open.k))
-  refuse "Add behind a Relu" unless open.low.infinite? && open.high.infinite?
-  open.add = open.add.each_with_index.map { |a, i| a + values[values.size == 1 ? 0 : i] }
+add_constant = ->(v, c) do
+  l = v.layer
+  refuse "Add of #{c.dims.join('x')}" unless c.values.size == 1 || (c.values.size == l.k && c.dims.max == l.k)
+  refuse "Add behind a Relu" unless l.low.infinite? && l.high.infinite?
+  l.add = l.add.each_with_index.map { |a, i| a + c.values[c.values.size == 1 ? 0 : i] }
+  v
 end
-clamp = ->(low, high) { open.low, open.high = [open.low, low].max, [open.high, high].min }
+add_tensors = ->(node, a, b) do
+  refuse "Add of #{a.shape.join('x')} and #{b.shape.join('x')}" unless a.shape == b.shape
+  q = quant_of.call(b) or refuse "#{node.op_type} #{node.name}: the output of #{b.layer&.name || 'the input'} is not quantized"
+  begin_layer.call(node, a, depthwise: true, other: q).tap { |y| y.layer.from << b.layer }
+end
 
 inputs = graph.inputs.reject { |v| INITS.key?(v.name) }
 refuse "#{inputs.size} inputs" unless inputs.size == 1
@@ -187,9 +198,9 @@ input = inputs[0]
 dims = input.dims.dup
 dims[0] = 1 unless dims[0].is_a?(Integer) && dims[0].positive? # any batch: one image at a time
 refuse "an input of #{input.dims.inspect}: [batch, channels, rows, columns] only" unless dims.size == 4 && dims.all? { |d| d.is_a?(Integer) && d.positive? }
-_, *shape = dims
-in_shape = shape.dup
-current = input.name
+in_shape = dims[1..]
+values[input.name] = Value.new(shape: in_shape, flat: false, floating: input.dtype == O::FLOAT)
+in_quant = nil
 
 graph.nodes.each do |node|
   op, ins = node.op_type, node.inputs
@@ -197,105 +208,133 @@ graph.nodes.each do |node|
     dequantized[node.outputs[0]] = node
     next
   end
-  if %w[Add Mul].include?(op) && ins[1] == current && ins[0] != current then ins = ins.reverse
-  elsif op == "QLinearAdd" && ins[3] == current && ins[0] != current then ins = ins[3, 3] + ins[0, 3] + ins[6..]
-  end
-  refuse "#{op} #{node.name}: not on the output of the node before it (a chain only)" unless ins[0] == current
-  unless left.empty?
+  if left_values.include?(ins[0])
     refuse "#{op} behind #{left.join(', ')}" unless %w[QuantizeLinear DequantizeLinear].include?(op)
-    current = node.outputs[0]
+    left_values << node.outputs[0]
     next
   end
-  given = ->(q) { stored ? (refuse "#{op}: its input's scale is not the one it was made with" unless q.scale == stored.scale && q.zero == stored.zero) : stored = q }
-  case op
-  when "QuantizeLinear"
-    q = activation(ins[1], ins[2])
-    stored.nil? ? stored = q : (open || q == stored ? finish.call(q) : (begin_layer.call(node, depthwise: true); finish.call(q)))
-    floating = false
-  when "DequantizeLinear"
-    given.call(activation(ins[1], ins[2]))
-    floating = true
-  when "QLinearConv"
-    given.call(activation(ins[1], ins[2]))
-    convolution.call(node, weights(ins[3], ins[4], ins[5]), ins[8] && constant(ins[8]).values)
-    finish.call(activation(ins[6], ins[7]))
-  when "QLinearMatMul", "QGemm"
-    given.call(activation(ins[1], ins[2]))
-    gemm = op == "QGemm"
-    refuse "QGemm with transA or alpha" if gemm && ((node["transA"] || 0) != 0 || (node["alpha"] || 1.0) != 1.0)
-    dense.call(node, weights(ins[3], ins[4], ins[5]), !gemm || (node["transB"] || 0) == 0, gemm && !ins[6].to_s.empty? ? constant(ins[6]).values : nil)
-    finish.call(gemm ? activation(ins[7], ins[8]) : activation(ins[6], ins[7]))
-  when "QLinearAdd"
-    given.call(activation(ins[1], ins[2]))
-    dequantized[ins[3]] = O::Node.new("DequantizeLinear", "", "", ins[3, 3], [], {})
-    reopen.call(op)
-    add.call(ins[3])
-    finish.call(activation(ins[6], ins[7]))
-  when "QLinearGlobalAveragePool", "QLinearAveragePool"
-    given.call(activation(ins[1], ins[2]))
-    refuse "#{op} of channels_last" unless (node["channels_last"] || 0) == 0
-    pool.call(node, false, op.include?("Global"))
-    finish.call(activation(ins[3], ins[4]))
-  when "Conv"
-    w = quantized_weights.call(ins[1])
-    convolution.call(node, w, nil)
-    open.add = real.call(ins[2]).values if ins[2] && !ins[2].empty?
-  when "Gemm", "MatMul"
-    gemm = op == "Gemm"
-    refuse "Gemm with transA, alpha or beta" if gemm && ((node["transA"] || 0) != 0 || (node["alpha"] || 1.0) != 1.0 || (node["beta"] || 1.0) != 1.0)
-    dense.call(node, quantized_weights.call(ins[1]), !gemm || (node["transB"] || 0) == 0, nil)
-    add.call(ins[2]) if gemm && ins[2] && !ins[2].empty?
-  when "MaxPool"
-    refuse "MaxPool with indices" if node.outputs.size > 1
-    pool.call(node, true, false)
-    finish.call(stored) unless floating # a quantized tensor's maximum has its scale
-  when "AveragePool" then pool.call(node, false, false)
-  when "GlobalAveragePool" then pool.call(node, false, true)
-  when "Relu", "Clip", "Add"
-    reopen.call(op)
-    if op == "Add" then add.call(ins[1])
-    elsif op == "Relu"
-      refuse "Relu on a quantized tensor with zero point #{stored.zero}" unless floating || stored.zero.zero?
-      clamp.call(0.0, Float::INFINITY)
-    else
-      bounds = [1, 2].map { |i| ins[i] && !ins[i].empty? ? real.call(ins[i]).values[0] : nil }
-      clamp.call(bounds[0] || node["min"] || -Float::INFINITY, bounds[1] || node["max"] || Float::INFINITY)
-    end
-    finish.call(stored) unless floating
-  when "Flatten", "Reshape", "Squeeze"
-    if op == "Flatten" then refuse "Flatten of axis #{node['axis']}" unless (node["axis"] || 1) == 1
-    elsif op == "Reshape"
-      to = constant(ins[1]) or refuse "Reshape to a shape that is not a constant"
-      n = shape.reduce(:*)
-      refuse "Reshape to #{to.values.inspect}: a vector only" unless to.values.size == 2 && [-1, n].include?(to.values[1])
-    end
-    flat = true
-  when "Softmax", "QLinearSoftmax", "ArgMax" then left << op
-  else refuse "#{op} #{node.name}"
+  # The tensor first, then what may be a constant.
+  if op == "Add" && !values.key?(ins[0]) then ins = ins.reverse
+  elsif op == "QLinearAdd" && !values.key?(ins[0]) then ins = ins[3, 3] + ins[0, 3] + ins[6..]
   end
-  current = node.outputs[0]
+  v = values[ins[0]] or refuse "#{op} #{node.name}: its input #{ins[0]} is a constant or was not computed"
+  # v, or another input, with the scale the node says it has
+  stored = ->(value, i) do
+    q = activation(ins[i], ins[i + 1])
+    is = quant_of.call(value)
+    if value.layer.nil? && (is.nil? || is == q) # the input, which the node before did not have to quantize
+      in_quant ||= q
+      refuse "two ways to store the input" unless in_quant == q
+      value.quant = q
+    elsif is.nil? || is.scale != q.scale || is.zero != q.zero then refuse "#{op} #{node.name}: its input's scale is not the one it was made with"
+    end
+    value
+  end
+  y = case op
+      when "QuantizeLinear"
+        q = activation(ins[1], ins[2])
+        if v.layer.nil? && quant_of.call(v).nil?
+          in_quant ||= q
+          refuse "two ways to store the input" unless in_quant == q
+          Value.new(shape: v.shape, quant: q, flat: v.flat, floating: false)
+        elsif quant_of.call(v) == q then v.dup.tap { |same| same.floating = false }
+        else quantize.call(quant_of.call(v) ? begin_layer.call(node, v, depthwise: true) : v, q)
+        end
+      when "DequantizeLinear" then stored.call(v, 1).dup.tap { |same| same.floating = true }
+      when "QLinearConv"
+        quantize.call(convolution.call(node, stored.call(v, 1), weights(ins[3], ins[4], ins[5]), ins[8] && constant(ins[8]).values), activation(ins[6], ins[7]))
+      when "QLinearMatMul"
+        quantize.call(dense.call(node, stored.call(v, 1), weights(ins[3], ins[4], ins[5]), true, nil), activation(ins[6], ins[7]))
+      when "QGemm"
+        refuse "QGemm with transA or alpha" if (node["transA"] || 0) != 0 || (node["alpha"] || 1.0) != 1.0
+        bias = ins[6].to_s.empty? ? nil : constant(ins[6]).values
+        quantize.call(dense.call(node, stored.call(v, 1), weights(ins[3], ins[4], ins[5]), (node["transB"] || 0) == 0, bias), activation(ins[7], ins[8]))
+      when "QLinearAdd"
+        stored.call(v, 1)
+        sum = if (b = values[ins[3]]) then add_tensors.call(node, v, stored.call(b, 4))
+              else
+                dequantized[ins[3]] = O::Node.new("DequantizeLinear", "", "", ins[3, 3], [], {})
+                add_constant.call(open.call(node, v), real.call(ins[3]))
+              end
+        quantize.call(sum, activation(ins[6], ins[7]))
+      when "QLinearGlobalAveragePool", "QLinearAveragePool"
+        refuse "#{op} of channels_last" unless (node["channels_last"] || 0) == 0
+        quantize.call(pool.call(node, stored.call(v, 1), false, op.include?("Global")), activation(ins[3], ins[4]))
+      when "Conv"
+        convolution.call(node, v, quantized_weights.call(ins[1]), nil).tap { |c| c.layer.add = real.call(ins[2]).values if ins[2] && !ins[2].empty? }
+      when "Gemm", "MatMul"
+        gemm = op == "Gemm"
+        refuse "Gemm with transA, alpha or beta" if gemm && ((node["transA"] || 0) != 0 || (node["alpha"] || 1.0) != 1.0 || (node["beta"] || 1.0) != 1.0)
+        product = dense.call(node, v, quantized_weights.call(ins[1]), !gemm || (node["transB"] || 0) == 0, nil)
+        gemm && ins[2] && !ins[2].empty? ? add_constant.call(product, real.call(ins[2])) : product
+      when "MaxPool"
+        refuse "MaxPool with indices" if node.outputs.size > 1
+        most = pool.call(node, v, true, false)
+        v.floating ? most : quantize.call(most, v.quant) # a quantized tensor's maximum has its scale
+      when "AveragePool" then pool.call(node, v, false, false)
+      when "GlobalAveragePool" then pool.call(node, v, false, true)
+      when "Add"
+        if (b = values[ins[1]]) then add_tensors.call(node, v, b)
+        else add_constant.call(open.call(node, v), real.call(ins[1]) || refuse("Add #{node.name}: #{ins[1]} is not known"))
+        end
+      when "Relu", "Clip"
+        refuse "Relu on a quantized tensor with zero point #{v.quant.zero}" if op == "Relu" && !v.floating && !v.quant.zero.zero?
+        low, high = if op == "Relu" then [0.0, nil]
+                    else [1, 2].map { |i| ins[i] && !ins[i].empty? ? real.call(ins[i]).values[0] : nil }.zip([node["min"], node["max"]]).map { |a, b| a || b }
+                    end
+        q = v.quant
+        r = open.call(node, v)
+        r.layer.low, r.layer.high = [r.layer.low, low || -Float::INFINITY].max, [r.layer.high, high || Float::INFINITY].min
+        v.floating ? r : quantize.call(r, q)
+      when "Flatten", "Reshape", "Squeeze"
+        n = v.shape.reduce(:*)
+        if op == "Flatten" then refuse "Flatten of axis #{node['axis']}" unless (node["axis"] || 1) == 1
+        elsif op == "Reshape"
+          to = constant(ins[1]) or refuse "Reshape to a shape that is not a constant"
+          refuse "Reshape to #{to.values.inspect}: a vector only" unless to.values.size == 2 && [-1, n].include?(to.values[1])
+        end
+        v.dup.tap { |same| same.flat = true }
+      when "Softmax", "QLinearSoftmax", "ArgMax"
+        refuse "#{op} on a tensor that something else uses" if uses[ins[0]] > 1
+        left << op
+        left_values << node.outputs[0]
+        v
+      else refuse "#{op} #{node.name}"
+      end
+  values[node.outputs[0]] = y
+  y.layer.shared = true if y.layer && uses[node.outputs[0]] > 1
 end
-refuse "the output of #{open.name} is not quantized" if open
 refuse "no layers" if layers.empty?
-refuse "the graph's output is not the last node's" unless graph.outputs.map(&:name) == [current]
+layers.each { |l| refuse "the output of #{l.name} is not quantized" unless l.out }
+refuse "#{graph.outputs.size} outputs" unless graph.outputs.size == 1
+result = values[graph.outputs[0].name] || (left_values.include?(graph.outputs[0].name) && values.values.find { |v| v.layer.equal?(layers.last) })
+refuse "the graph's output is not the last layer's" unless result && result.layer.equal?(layers.last)
+shape = result.shape
 
 # The integers of each layer.
 FileUtils.mkdir_p(outdir)
 weight_file, operand_file, text = "".b, "".b, +""
 layers.each_with_index do |l, i|
-  image = i.zero? && l.c <= 4 && !l.depthwise
-  refuse "#{l.name}: an input of #{l.c} channels only for a convolution of 1 to 4, or as atoms of 8" if i.zero? && !image && l.c < 8
+  image = l.from[0].nil? && in_shape[0] <= 4
+  refuse "#{l.name}: an input of #{l.c} channels only for a convolution" if l.depthwise && l.from.any?(&:nil?) && in_shape[0] <= 4
   per_kernel = l.depthwise ? 1 : l.c
   one = l.weight.nil?
   size = per_kernel * l.kh * l.kw
   refuse "#{l.name}: scales for #{l.scale.size} kernels of #{l.k}" unless [1, l.k].include?(l.scale.size)
   scale = ->(k) { l.scale[l.scale.size == 1 ? 0 : k] }
   # out = (sum + bias) * ratio, with all that is added in the bias
+  if l.other # in * p + other * q, with the whole numbers below 128 that are nearest to the scales' ratio
+    a, b = l.input.scale, l.other.scale
+    p, q = (1..127).map { |n| [(a / b * n).round, n] }.select { |m, _| m <= 127 }.min_by { |m, n| (m * b / n - a).abs }
+    refuse "#{l.name}: scales #{a} and #{b}" unless q
+    l.scale = [b / q / a]
+  end
   ratio = (0...l.k).map { |k| l.input.scale * scale.call(k) / l.out.scale }
   refuse "#{l.name}: scale #{ratio.min}" unless ratio.all? { |r| r.positive? && r.finite? }
   bias = (0...l.k).map do |k|
     sum = one ? (l.max ? 1 : size) : l.weight[k * size, size].sum
-    l.bias[k] - l.input.zero * sum + (l.add[k] / (l.input.scale * scale.call(k))) + l.out.zero / ratio[k]
+    zeros = l.other ? l.input.zero * p + l.other.zero * q : l.input.zero * sum
+    l.bias[k] - zeros + (l.add[k] / (l.input.scale * scale.call(k))) + l.out.zero / ratio[k]
   end
   relu = false
   at = ->(v) { v.infinite? ? v : (v / l.out.scale).round + l.out.zero }
@@ -309,6 +348,7 @@ layers.each_with_index do |l, i|
   refuse "#{l.name}: a bias of #{bias.map(&:abs).max.round}" if bias_shift > 16
   bias16 = bias.map { |b| (b / 2.0**bias_shift).round.clamp(-32768, 32767) }
   off = (0...l.k).map { |k| 255 * (multiplier[k] / 2.0**shift / ratio[k] - 1).abs + (bias16[k] * 2.0**bias_shift - bias[k]).abs * ratio[k] }.max
+  off += 255 * (p * ratio[0] - l.input.scale / l.out.scale).abs if l.other
 
   atoms, columns = 1, l.kw
   pixels = 8 / l.c if image
@@ -319,11 +359,12 @@ layers.each_with_index do |l, i|
   top, left_, bottom, right = l.pads
   # in the order of driver.h's Layer
   numbers = [l.w, l.h, l.c, l.k, l.kw, l.kh, l.sx, l.sy, left_, right, top, bottom, l.pad, 0, bias_shift, shift]
-  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
+  from = l.from.map { |f| f ? layers.index { |x| x.equal?(f) } + 1 : 0 }
+  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
   bytes = []
   (0...rounded).step(8) do |group|
     atoms.times do |a|
-      l.kh.times do |r|
+      (l.other ? 2 : l.kh).times do |r|
         columns.times do |s|
           (group...[group + 8, rounded].min).each do |k|
             8.times do |b| # driver.h's weight_at
@@ -332,7 +373,7 @@ layers.each_with_index do |l, i|
                                        else [s, a * 8 + b, a * 8 + b < l.c]
                                        end
               there &&= column >= 0 && k < l.k
-              bytes << (!there ? 0 : one ? 1 : l.weight[((k * per_kernel + channel) * l.kh + r) * l.kw + column])
+              bytes << (!there ? 0 : l.other ? [p, q][r] : one ? 1 : l.weight[((k * per_kernel + channel) * l.kh + r) * l.kw + column])
             end
           end
         end
@@ -341,18 +382,17 @@ layers.each_with_index do |l, i|
   end
   weight_file << bytes.pack("c*")
   operand_file << (0...rounded).flat_map { |k| k < l.k ? [bias16[k], multiplier[k]] : [0, 0] }.pack("s<*")
-  kind = l.max ? "maximum" : one ? "average" : l.depthwise ? "depthwise" : "convolution"
+  kind = l.other ? "sum" : l.max ? "maximum" : one ? "average" : l.depthwise ? "depthwise" : "convolution"
   puts format("%-24s %dx%dx%d, %d kernels %dx%d, %s: %.3f of a step at most", l.name[-24..] || l.name, l.w, l.h, l.c, l.k, l.kw, l.kh, kind, off)
 end
 puts "left to the CPU: #{left.join(', ')}" unless left.empty?
 File.binwrite("#{outdir}/weights.bin", weight_file)
 File.binwrite("#{outdir}/operands.bin", operand_file)
 last = layers.last
-in_quant = layers[0].input
 File.write("#{outdir}/net.h", <<~H)
   // By scripts/onnx-nvdla.rb from #{File.basename(model_path)} for #{kernels} kernels at a time: each layer, and where its weights and operands
-  // begin in the files, in bytes.
-  static const struct { Layer l; int weight, operand; } net[] = {
+  // begin in the files, in bytes, and whose output its input is (and for a sum the other one): 0 for the network's input, i for net[i - 1].
+  static const struct { Layer l; int weight, operand, from, with; } net[] = {
   #{text}};
   #define WEIGHT_BYTES #{weight_file.bytesize}
   #define OPERAND_BYTES #{operand_file.bytesize}

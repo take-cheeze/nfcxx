@@ -16,6 +16,7 @@
 # CNN=DIR with the data set, too: the network of tests/veryl/nvdla/cnn_model.py on that module (CONV=4 if not given), on the first IMAGES
 # (100 simulated, 1000 on the board) of the test set, PASSES (1) times. Needs $ONNX_PYTHON as well. MODEL=DIR keeps the trained one there.
 # ONNX=FILE, with CNN: that model instead, quantized, of float32 pixels from 0 to 255 (scripts/onnx-nvdla.rb).
+# If CNN has inputs.bin, labels.bin and reference.bin, those are taken, for any network (../nvdla/resnet8.py).
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
@@ -71,7 +72,8 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
     mkdir -p "$model"
     if [ -n "${ONNX:-}" ]; then
       onnx=$(realpath "$ONNX")
-      "${ONNX_PYTHON:-$python}" "$here/../nvdla/onnx_models.py" digits "$onnx" "$CNN" "$tmp"
+      if [ -f "$CNN/reference.bin" ]; then ln -s "$(realpath "$CNN")"/{inputs,labels,reference}.bin "$tmp"
+      else "${ONNX_PYTHON:-$python}" "$here/../nvdla/onnx_models.py" digits "$onnx" "$CNN" "$tmp"; fi
     else
       onnx=$model/model.onnx
       [ -f "$model/labels.bin" ] || "${ONNX_PYTHON:-$python}" "$here/../nvdla/cnn_model.py" "$CNN" "$model"
@@ -79,8 +81,9 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
       ln -s "$model/expected.bin" "$tmp/reference.bin"
     fi
     ruby "$root/scripts/onnx-nvdla.rb" "--kernels=$CONV" "$onnx" "$tmp"
-    # What the module has to answer: the same integers on the host. cnn_model.py computed them too; onnxruntime's may be off by 2.
-    "${CXX:-g++}" -std=c++20 -O2 -w -DEXPECTED "${sizes[@]/#/-D}" -DOFF=$([ -n "${ONNX:-}" ] && echo 2 || echo 0) "-DNET=\"$tmp/net.h\"" \
+    # What the module has to answer: the same integers on the host. cnn_model.py computed them too; onnxruntime's may be off by OFF
+    # (2; the differences grow with the number of layers).
+    "${CXX:-g++}" -std=c++20 -O2 -w -DEXPECTED "${sizes[@]/#/-D}" -DOFF=$([ -n "${ONNX:-}" ] && echo "${OFF:-2}" || echo 0) "-DNET=\"$tmp/net.h\"" \
       "$here/../nvdla/net.cpp" -o "$tmp/net"
     "$tmp/net" "$tmp" "$tmp/inputs.bin" "$tmp/reference.bin" "$tmp/expected.bin"
     run_firmware="$(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
@@ -88,6 +91,7 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #define NET \"$tmp/net.h\"
 #define IMAGES ${IMAGES:-$([ -n "$tty" ] && echo 1000 || echo 100)}
 #define PASSES ${PASSES:-1}
+#define CPU_PRODUCTS $([ -n "$tty" ] && echo 20000000 || echo 1000000)
 #include \"$here/cnn.cpp\""
   fi
 fi
@@ -107,7 +111,7 @@ firmware() {
     cd "$2"
     "$python" -m litex.soc.software.demo.demo --build-path "$1" --with-cxx # for its Makefile and linker script
     cp "$here/main.c" demo/main.c
-    echo "$run_firmware" >demo/hellocpp.cpp
+    printf '#define RUN "%s"\n%s\n' "${run:-}" "$run_firmware" >demo/hellocpp.cpp
     make -C demo BUILD_DIR="$1" WITH_CXX=1
   ) >"$2/log" 2>&1 || { tail -20 "$2/log"; return 1; }
 }
@@ -188,20 +192,22 @@ if [ ! -f "$soc/gateware/soc.fs" ]; then
   "$python" -W ignore "$here/soc.py" board "$soc" "${kernels[@]/#@/${COPIES:-sdram}:}" >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
 fi
 cd "$tmp"
+run=-$$-$RANDOM # until the board is loaded, the program of a run before, which had no time to end, may still send
 firmware "$soc" "$tmp"
 exec 9>"${TMPDIR:-/tmp}/veryl-board.lock"
 flock 9
 # The terminal opens the port at its speed before the SoC starts to send. Opened in the middle of the BIOS's banner, after
 # tests/veryl/board had left it at 1000000 baud, the board's USB serial bridge sometimes stopped until it was plugged in again.
 # litex_term wants a terminal. It answers the BIOS, which asks for a program once it has tested the SDRAM.
-limit=$((60 + ${IMAGES:-$([ -n "${CNN:-}" ] && echo 1000 || echo 0)} / 8)) # sending 1000 images takes about 80 s
-timeout $limit script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END $tty" "$tmp/raw" >/dev/null < <(sleep $limit) &
+limit=$((90 + $(stat -c %s demo/demo.bin) / 9000)) # sending takes a second for about 11 KB
+timeout $limit script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END$run $tty" "$tmp/raw" >/dev/null < <(sleep $limit) &
 term=$!
 sleep 3
 "$loader" -b tangnano20k "$soc/gateware/soc.fs" >"$tmp/log" 2>&1 || { cat "$tmp/log"; kill $term; exit 1; }
 wait $term || true
-tr '\r' '\n' <"$tmp/raw" >"$tmp/log"
-if grep -aq 'Memtest KO' "$tmp/log"; then
+tr '\r' '\n' <"$tmp/raw" >"$tmp/all"
+awk '/Executing booted program/ { n = 0 } { line[n++] = $0 } END { for (i = 0; i < n; i++) print line[i] }' "$tmp/all" >"$tmp/log" # this run's
+if grep -aq 'Memtest KO' "$tmp/all"; then
   echo "FAIL: this build's SDRAM does not pass the BIOS's memory test: its pins are not constrained. Build again with SEED=2"
   exit 1
 fi

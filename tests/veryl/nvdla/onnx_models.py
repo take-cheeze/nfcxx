@@ -4,6 +4,8 @@
 #   onnx_models.py digits MODEL.onnx DATADIR OUTDIR
 # writes the last two for a given model on the test set of MNIST, whose four gzipped files are in DATADIR, and labels.bin. The model takes float32
 # pixels from 0 to 255.
+#   onnx_models.py run MODEL.onnx IMAGES.npy OUTDIR
+# the same for float32 inputs from a file.
 import gzip
 import os
 import sys
@@ -48,6 +50,10 @@ if sys.argv[1] == "digits":
     answers(model, x, out)
     sys.exit()
 
+if sys.argv[1] == "run":
+    answers(sys.argv[2], np.load(sys.argv[3]), sys.argv[4])
+    sys.exit()
+
 from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
 
 out = sys.argv[1]
@@ -55,10 +61,10 @@ rng = np.random.default_rng(1)
 
 
 def network(shape, layers):
-    """layers: (operator, attributes, shapes of the constants)"""
+    """layers: (operator, attributes, shapes of the constants, which layers' outputs it takes: the last one's if not given, -1 for the input)"""
     nodes, inits, value = [], [], "x"
-    for i, (op, attributes, constants) in enumerate(layers):
-        names = [value]
+    for i, (op, attributes, constants, *inputs) in enumerate(layers):
+        names = ["x" if j < 0 else f"v{j}" for j in inputs[0]] if inputs else [value]
         for j, c in enumerate(constants):
             if isinstance(c, tuple):
                 n = np.prod(c[1:]) if op != "MatMul" else c[0]
@@ -88,6 +94,16 @@ networks = {
                              conv(24, 32, 1), relu6, ("GlobalAveragePool", {}, []), ("Flatten", {}, []), ("Gemm", dict(transB=1), [(10, 24), (10,)])]),
     "pools": ((2, 25, 19), [conv(12, 2, 3, 1, 1), relu, pool("MaxPool", 3, 2, ceil_mode=1), conv(20, 12, 3, 1, 0), pool("AveragePool", 3, 2),
                             ("Reshape", {}, [np.array([1, -1])]), ("MatMul", {}, [(20 * 4 * 3, 7)]), ("Add", {}, [(7,)])]),
+    # Two blocks as ResNet has them, the second with a shortcut that is a layer too, and one that adds before the activation.
+    "residual": ((3, 32, 32), [conv(16, 3, 3, 1, 1), relu, conv(16, 16, 3, 1, 1), relu, conv(16, 16, 3, 1, 1), ("Add", {}, [], [4, 1]), relu,
+                               conv(32, 16, 3, 2, 1), relu, conv(32, 32, 3, 1, 1), (*conv(32, 16, 1, 2), [6]), ("Add", {}, [], [9, 10]), relu,
+                               conv(32, 32, 3, 1, 1), ("Add", {}, [], [12, 13]), relu, ("GlobalAveragePool", {}, []), ("Flatten", {}, []),
+                               ("Gemm", dict(transB=1), [(10, 32), (10,)])]),
+    # The network's input used twice, a tensor added to itself, a constant and a Relu behind something that is used elsewhere too.
+    "shared": ((8, 14, 14), [conv(8, 8, 3, 1, 1), ("Add", {}, [], [0, -1]), ("Add", {}, [], [1, 1]), relu, ("Add", {}, [], [3, 1]),
+                             pool("MaxPool", 2, 2), ("Flatten", {}, []), ("Gemm", dict(transB=1), [(6, 392), (6,)])]),
+    "windows": ((3, 30, 26), [conv(8, 3, 3), relu, pool("MaxPool", 9, 1, pads=[4] * 4), conv(12, 8, 1), ("GlobalAveragePool", {}, []),
+                              ("Flatten", {}, []), ("Gemm", dict(transB=1), [(10, 12), (10,)])]),
     # The average of 4 is often half of a step, which onnxruntime rounds to even and the module away from 0.
     "halves": ((8, 12, 12), [conv(16, 8, 3), pool("AveragePool", 2, 2), ("Flatten", {}, []), ("Gemm", dict(transB=1), [(6, 400), (6,)])]),
 }
@@ -109,6 +125,7 @@ def images(shape, n):  # smooth, so that they are not all the same to a network
 
 
 for name, (shape, layers) in networks.items():
+    rng = np.random.default_rng(list(name.encode())) # a network's numbers do not depend on the other ones
     os.makedirs(f"{out}/{name}")
     onnx.save(network(shape, layers), f"{out}/{name}/float.onnx")
     x = images(shape, 60)
@@ -126,6 +143,7 @@ x = images((2, 9, 9), 8)
 dilated = ("Conv", dict(kernel_shape=[3, 3], dilations=[2, 2]), [(8, 2, 3, 3), (8,)])
 grouped = ("Conv", dict(kernel_shape=[3, 3], group=2), [(8, 4, 3, 3), (8,)])
 for name, layers in {"dilations": [dilated, relu], "groups": [conv(8, 2, 3), relu, grouped], "sigmoid": [conv(8, 2, 3), ("Sigmoid", {}, [])],
+                     "broadcast": [conv(8, 2, 3), relu, ("GlobalAveragePool", {}, []), ("Add", {}, [], [1, 2])],
                      "average-padding": [conv(8, 2, 3), relu, pool("AveragePool", 3, 1, pads=[1] * 4)]}.items():
     onnx.save(network((2, 9, 9), layers), f"{out}/refused/{name}.float")
     quantize_static(f"{out}/refused/{name}.float", f"{out}/refused/{name}.onnx", Data(x), quant_format=QuantFormat.QDQ)

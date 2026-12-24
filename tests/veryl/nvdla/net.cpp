@@ -34,10 +34,11 @@ int main(int, char **argv) {
     long apart[256] = {};
     for (int image = 0; image < count; image++) {
         std::vector<int8_t> x(inputs.begin() + image * NET_IN, inputs.begin() + (image + 1) * NET_IN), y;
+        std::vector<std::vector<int8_t>> all = {x}; // the input and each layer's output
         for (const auto &n : net) {
             y.assign(n.l.out_bytes(), 0);
-            plain(n.l, x.data(), (const int8_t *)weights.data() + n.weight, (const int16_t *)(operands.data() + n.operand), y.data());
-            x = y;
+            plain(n.l, all[n.from].data(), (const int8_t *)weights.data() + n.weight, (const int16_t *)(operands.data() + n.operand), y.data(), all[n.with].data());
+            all.push_back(y);
         }
         const Layer &last = net[sizeof net / sizeof *net - 1].l;
         const int size = last.ow() * last.oh();
