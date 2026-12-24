@@ -27,3 +27,4 @@
 - mrbbc: `Time#subsec` and `to_r`, and a Rational given to `Time.at`, `Time.utc`, `+` and `-`; `include(*modules)`, `extend(*modules)` and
   `prepend(*modules)` in a program that has its own methods of those names; a constant's miss no longer walks every class once one was removed
   (60% of the time that Discourse's eager load took).
+- `mrbc_rb`: a `for` over an Array literal of more than one line.

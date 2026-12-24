@@ -4267,12 +4267,15 @@ module MrbcRb
 
       coll = unparen(node.collection)
       raise Unsupported, 'for over a non-operand' unless operand?(coll)
-      raise Unsupported, 'multi-line for header' if node.collection.location.end_line != node.location.start_line || var.location.start_line != node.location.start_line
+      # (an Array literal may take more lines: a %w list has the line of its end, `[...]` the lines of its elements, and the call of each and
+      # the block's start the line where it ends)
+      raise Unsupported, 'multi-line for header' if (coll.is_a?(Prism::ArrayNode) ? coll.location.start_line : coll.location.end_line) != node.location.start_line || var.location.start_line != node.location.start_line
 
       for_check_body(node.statements)
       t = temp
-      @line = node.location.start_line
+      @line = coll.is_a?(Prism::ArrayNode) && coll.opening_loc&.slice&.start_with?('%') ? coll.location.end_line : node.location.start_line
       operand_into(coll, t)
+      @line = coll.location.end_line
       child = Compiler.new(@filename, frozen_strings: @frozen_strings)
       child.instance_variable_set(:@zero_end, @zero_nodes&.key?(node))
       @children << child.send(:compile_for, node, self)
@@ -4328,7 +4331,7 @@ module MrbcRb
       set_locals([])
       @sp += 1 # the block parameter
       @nregs = [@nregs, @sp].max
-      @line = node.location.start_line
+      @line = node.collection.location.end_line
       emit(:ENTER, 0x40000)
       var = for_normalize(node.index)
       FOR_DEPTH.call(node.statements, 0) if node.statements
