@@ -1,0 +1,1 @@
+- `tools/battlesim`: battle simulators for playouts, in plain C++17 headers: RPG Maker 2000's default battle system, a model of Elden Ring Nightreign (fights by events, expeditions as routes; its fight numbers are mostly assumed), flat Monte Carlo and MCTS. `tests/battlesim/run.sh`.
