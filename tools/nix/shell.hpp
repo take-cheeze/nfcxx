@@ -8,9 +8,18 @@ struct NixShell {
   std::optional<Str> command;
   Str attr;
   Strs include;                // -I
+  Str script, interpreter;     // of "#! nix-shell -i INTERPRETER", with the script's arguments
+  Strs scriptArgs;
 };
 // Takes the flag A, whose values come from VAL. False: it is one of those that all commands have; an error for others.
 bool nixShellFlag(NixShell &s, const Str &a, const std::function<Str(const Str &)> &val);
+// IN is "nix-shell SCRIPT ARGS...", as the kernel calls the interpreter of a script: then it becomes the arguments that the script has
+// in its lines "#! nix-shell ..."
+void nixShellScript(NixShell &s, Strs &in);
+Str nixShellCommand(const NixShell &s);   // that starts the script
+// The same for "SCRIPT ARGS..." with lines "#! nix ...": those arguments, then the script and its own. Returns the script's folder, which
+// relative paths in it are from, or "" for what is no such script.
+Str nixScript(Strs &in);
 // What to evaluate for the arguments POS: an expression, a file, or a derivation in the store
 struct NixShellSource {
   std::optional<Str> expr, file;

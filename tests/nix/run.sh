@@ -235,7 +235,29 @@ shells $root/nfcxx nix-shell > ours
 eq "nix-shell: files, attributes, expressions" "x shell impure rc 0 d 1 impure rc 0 z rc 0 alt rc 0 pure rc 0 E rc 0 d rc 4 rc 1" "$(echo $(sed 's, */nix/store/[^ ]*,,g' ours))"
 if command -v nix-shell >/dev/null; then eq "stock: nix-shell" "$(shells nix-shell)" "$(cat ours)"; fi
 has "nix-shell: no file" "no 'shell.nix' or 'default.nix'" "$(cd empty; n --run true)"; has "nix-shell: other flags" "unrecognised flag '--json'" "$(n --json)"
-printf '#!/usr/bin/env nix-shell\n' > script; has "nix-shell: a script's interpreter" "not implemented" "$(n script)"
+# scripts: "#! nix-shell -i ..." and "#! nix shell ... --command ...", started by the kernel; $1: a folder with the two programs
+mkdir -p tools scripts; ln -sf $N tools/nix; ln -sf $N tools/nix-shell; echo 'import <nixpkgs> { }' > scripts/n.nix; cp shell.nix scripts/s.nix
+printf '%s\n' '#!/bin/bash' 'printf "[%s]" "$@"; echo' > words; chmod +x words
+printf 'print "$0 @ARGV\\n";' > body.pl; echo 'puts "#{$0} #{ARGV}"' > body.rb
+scripts() {
+  local PATH=$1:$PATH l w=$PWD/words T=$2
+  s() { printf '%s\n' "$@" > scripts/s; chmod +x scripts/s; scripts/s 'x y' "it's" 2>/dev/null </dev/null; echo "rc $?"; }
+  s '#!/usr/bin/env nix-shell' "#! nix-shell -i \"$w 'q r' s\\ t\"" '#!nix-shell -p t1' 'echo no'
+  s '#!/usr/bin/env nix-shell' '# a comment' '#! nix-shell s.nix -A alt' '#! nix-shell -i bash' 'echo "$0 $*" $y $IN_NIX_SHELL ${PWD##*/}; exit 7'
+  s '#!/usr/bin/env nix-shell' '#! nix-shell -p --pure -i bash' 'echo "$IN_NIX_SHELL ${HIDDEN-none}"'
+  s '#!/usr/bin/env nix-shell' "#! nix-shell -p -i bash --run 'echo instead'" 'echo no'
+  ! command -v perl >/dev/null || s '#!/usr/bin/env nix-shell' '#! nix-shell -p -i perl' "$(cat body.pl)"
+  for l in "shell $T --command $w a" "shell $T"$'\n'"#!nix --command $w" "shell $T --command $w \`\`a \`\`\` b\`\` \`\`x\`y\`\`c \`\`e f\`\`" "shell $T --command $w \"a\"" "shell $T --command $w # a" \
+           "shell $T"$'\n\n'"#! nix --command $w" "shell $T"$'\n'"// c"$'\n'"#! nix --command $w" "eval -f ./n.nix --apply x:1 t1.name" "shell $T --command bash"$'\necho "$0 $*" ${PWD##*/}; exit 5'; do s '#!/usr/bin/env nix' "#! nix $l"; done
+}
+export HIDDEN=1; T=$($N build --no-link --print-out-paths -f nixpkgs t1); scripts $PWD/tools $T > ours 2>&1
+eq "scripts" "[q r][s][t][scripts/s][x y][it's] rc 0 scripts/s x y it's alt impure sh rc 7 pure none rc 0 instead rc 0 scripts/s x y it's rc 0" "$(echo $(head -$(command -v perl >/dev/null && echo 10 || echo 8) ours))"
+eq "scripts: nix" "[a][scripts/s][x y][it's] rc 0 [scripts/s][x y][it's] rc 0 [a \`\` b][x\`y][c][e f][scripts/s][x y][it's] rc 0 rc 1 rc 1 rc 1 [scripts/s][x y][it's] rc 0 rc 1 scripts/s x y it's sh rc 5" "$(echo $(tail -n +$(command -v perl >/dev/null && echo 11 || echo 9) ours))"
+if command -v nix-shell >/dev/null; then
+  T=$(env -u NFCXX_NIX_STORE NIX_CONFIG="experimental-features = nix-command flakes" nix build --no-link --print-out-paths -f nixpkgs t1 2>&1 | tail -1)
+  eq "stock: scripts" "$(unset NFCXX_NIX_STORE; NIX_BUILD_SHELL=bash NIX_CONFIG="experimental-features = nix-command flakes" scripts "$(dirname "$(command -v nix-shell)")" "$T" 2>&1)" "$(cat ours)"
+fi
+if command -v ruby >/dev/null; then printf '%s\n' '#!/usr/bin/env nix-shell' '#! nix-shell -p -i ruby' "$(cat body.rb)" > scripts/r; has "scripts: ruby" 'scripts/r ["a b"]' "$(PATH=$PWD/tools:$PATH bash -c 'chmod +x scripts/r; scripts/r "a b"' 2>&1)"; fi
 ln -s $N nix-shell; eq "nix-shell: a link of that name" d "$(./nix-shell --run 'echo $y' 2>/dev/null)"
 if command -v script >/dev/null; then has "nix-shell: a terminal" "in d impure" "$( (echo 'echo in $y $IN_NIX_SHELL'; echo exit; sleep 1) | script -qec "./nix-shell --command 'return'" /dev/null 2>&1)"; fi
 eq "develop, nix-shell: nothing is left" "" "$(ls $NFCXX_NIX_STORE/nix/var/nix/tmp | grep '^rc')"
@@ -336,6 +358,16 @@ if [[ $o == *noset* || $o == *sub* ]]; then bad "search: only sets that ask for 
 eq "search --json --exclude" "bar" "$($N search path:$tmp/c-flake foo second --exclude legacy --json 2>&1 | grep -o '"pname":"[^"]*' | cut -d'"' -f4)"
 mkdir $tmp/from; echo "{ inputs.cf.url = \"path:$tmp/c-flake\"; outputs = _: { }; }" > $tmp/from/flake.nix
 has "search --inputs-from" '"pname":"foo"' "$($N search --inputs-from path:$tmp/from cf tool --json 2>&1)"
+mkdir $tmp/many; cat > $tmp/many/flake.nix <<'F'
+{ outputs = _: let
+  d = name: { type = "derivation"; inherit name; meta.description = "about ${name}"; };
+  many = p: n: f: builtins.listToAttrs (builtins.genList (i: let name = "${p}${toString i}"; in { inherit name; value = f name i; }) n);
+  in { legacyPackages.x86_64-linux = many "a" 2500 (name: i: if i == 700 then throw "x" else if i == 1300 then builtins.warn "old" (d name)
+    else if i == 1301 then d "${name}-${builtins.unsafeDiscardStringContext (baseNameOf (builtins.toFile "x" "y"))}" else d name)
+    // { b = { recurseForDerivations = true; } // many "p" 1100 (name: _: d name); c.recurseForDerivations = true; c.inn = { recurseForDerivations = true; } // many "q" 600 (name: _: d name); }; }; }
+F
+$N search path:$tmp/many ^ --json > $tmp/many/j 2> $tmp/many/e; eq "search: in several processes" "4199 a0 a1 a10 a1301-lfngsssysp6h1v4ccqg23c52s9sjl779-x c.inn.q99 evaluation warning: old" \
+  "$(ruby -rjson -e 'j = JSON.parse(File.read(ARGV[0])); k = j.keys; puts "#{j.size} #{k[0, 3].map { |x| x[28..] }.join(" ")} #{j.values.find { |x| x["pname"].start_with?("a1301") }.then { |x| "a1301-" + x["pname"][6..] + x["version"] }} #{k.last[28..]}"' $tmp/many/j | xargs) $(grep -v '^$' $tmp/many/e)"
 eq "search: nothing" "error: no results for the given search term(s)! 1" "$(echo $($N search path:$tmp/c-flake foo nowhere 2>&1; echo $?))"
 has "search: a bad regular expression" "invalid regular expression '('" "$($N search path:$tmp/c-flake '(' 2>&1)"; has "search: no regular expression" "at least one" "$($N search path:$tmp/c-flake 2>&1)"
 has "store ls" "-r--r--r--" "$($N store ls -lR $top 2>&1)"; eq "store cat" same "$($N store cat $top/s 2>&1)"; eq "store ls: not through links" 1 "$($N store ls $top/l/s >/dev/null 2>&1; echo $?)"

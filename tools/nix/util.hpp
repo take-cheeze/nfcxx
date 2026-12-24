@@ -1,5 +1,7 @@
 // Shared pieces of nfcnix (docs/notes/nix.md): errors, files, hashes, JSON, configuration, the host agent and the namespace.
 #pragma once
+#include <unistd.h>
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -22,6 +24,10 @@ struct Error : std::runtime_error {
 [[noreturn]] void sysErr(const Str &what);
 
 void logMsg(const Str &m);   // one line on stderr, whole even when several threads log
+extern bool inChild;   // a process that only evaluates (search.cpp): it shares the parent's connections and must not use them
+inline void parentOnly() {
+  if (inChild) _exit(1);
+}
 void warnMsg(const Str &m);
 extern int verbosity;
 
@@ -168,6 +174,7 @@ extern Str storeRoot;       // the host directory that holds nix/store and nix/v
 extern bool hostHasStore;   // the host has a populated /nix/store of its own
 Str hostPath(const Str &p);   // a path as host programs see it: /nix/... is under storeRoot
 void enterNamespace(int argc, char **argv);   // returns in the child only
+extern Str startDir;   // where the command was started, when this process is elsewhere
 [[noreturn]] void execInStore(const Strs &argv, const StrMap &env);   // the last step of run, shell and develop
 void showHostStore();   // in a forked child that runs a host program inside the namespace: the host's store under ours
 struct RunResult {

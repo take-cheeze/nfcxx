@@ -41,6 +41,18 @@ A link named `nix` or `nix-shell` to `build/nfcnix` works as the command itself.
 - It is `develop` underneath: stdenv's setup runs once in a build, whose result is kept, not in each new shell. The environment has the derivation's
   own `name` and output paths. Files of `passAsFile` are not there.
 
+### Scripts
+
+```
+#!/usr/bin/env nix-shell                      #!/usr/bin/env nix
+#! nix-shell -i python3 -p python3            #! nix shell nixpkgs#python3 --command python3
+```
+
+They need `nix-shell` or `nix` on the PATH: `ln -s .../build/nfcnix ~/bin/nix-shell`. The interpreter gets the script and its arguments.
+Lines `#! nix-shell` may be anywhere and are quoted as for a shell; `FILE` is from the script's folder, other relative paths from the
+current one. Lines `#! nix` follow the first line, with only comments between, and quote with double backquotes; relative flakes and files are
+from the script's folder. The program runs in the current folder.
+
 ## How it works
 
 - **The store** is a directory of the user: `$NFCXX_NIX_STORE`, `--store DIR` or `~/.local/share/nfcxx/nix`, with `nix/store` and
@@ -122,9 +134,10 @@ curl's business: it matches host names, whatever the port.
 
 `tools/nix/storecmd.cpp`, `copy.cpp` and `search.cpp`. Output and exit codes are stock Nix's unless said otherwise here.
 
-- `search INSTALLABLE REGEX... [--exclude RE] [--json]`: evaluates the packages each time, as there is no evaluation cache. All of nixpkgs
-  takes about 20 seconds and 8.5 GB of memory (stock Nix without its cache: at least 38 seconds, 4.5 GB); name a set to be fast
-  (`nixpkgs#python3Packages`).
+- `search INSTALLABLE REGEX... [--exclude RE] [--json]`: evaluates the packages each time, as there is no evaluation cache. The evaluator frees
+  nothing, so large sets are evaluated in child processes, 512 attributes in each, after a sample in the parent of what many packages use. All of
+  nixpkgs takes 13 seconds and 3 GB of memory on 4 cores (in one process 32 seconds and 8 GB). A child that would write to the store, or needs
+  the host or the Ruby part, gives up, and the parent does its attributes. Name a set to be faster (`nixpkgs#python3Packages`).
 - `why-depends A B [--all] [--precise] [--derivation]`, `path-info [-r] [-s] [-S] [-h] [--sigs] [--json] [--all]`,
   `store diff-closures A B`, `store ls|cat|dump-path|path-from-hash-part|info`.
 - `store verify [--all] [-r] [--no-contents] [--no-trust] [--sigs-needed N]`: the exit code is the sum of 1 (contents changed), 2 (not
@@ -181,7 +194,7 @@ secrets in curl's arguments, the messages, the lock file and the store.
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
 - **Not implemented** (each is an error): `repl`, `bundle`, the daemon and its protocol, remote builders, the old commands (`nix-build`,
-  `nix-env`, `nix-store`), `nix-shell` as the interpreter of a script (`#! nix-shell -i bash`) or with a URL; content-addressed and impure
+  `nix-env`, `nix-store`), `nix-shell` with a URL; content-addressed and impure
   derivations, dynamic derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`,
   `ssh://`); `copy` with both `--from` and `--to`, to a cache on the web or with the host's own `/nix`; `store copy-log`, `copy-sigs`,
   `make-content-addressed`; `flake clone` of a specific commit (stock Nix has none either).

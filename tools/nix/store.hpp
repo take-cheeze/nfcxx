@@ -67,6 +67,7 @@ struct Store {
   void *db = nullptr;
   std::recursive_mutex mu;
   void open();
+  void reopen();
   bool valid(const Str &path);
   std::optional<PathInfo> query(const Str &path);
   void registerPaths(const std::vector<PathInfo> &infos);

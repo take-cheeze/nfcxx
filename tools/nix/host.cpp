@@ -109,6 +109,7 @@ static void agentHandle(const Str &msg, int *fds) {
 }
 
 static int startHost(const Strs &argv, const RunOpts &o, int in, int out, int err) {
+  parentOnly();
   Str m;
   put(m, std::to_string(argv.size()));
   put(m, o.cwd.empty() ? "" : hostPath(o.cwd));
@@ -309,9 +310,11 @@ void showHostStore() {
   if (hostHasStore && unshare(CLONE_NEWNS) == 0) overlayHostStore();
 }
 
+Str startDir;
 void execInStore(const Strs &argv, const StrMap &env) {
   helperEnd();
   overlayHostStore();
+  if (!startDir.empty() && chdir(startDir.c_str()) < 0) sysErr("changing the directory to '" + startDir + "'");
   // a killed "nfcxx nix run" does not leave its program behind: the setting is the calling thread's, and outlives an exec
   prctl(PR_SET_PDEATHSIG, SIGTERM);
   signal(SIGPIPE, SIG_DFL);

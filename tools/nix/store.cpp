@@ -465,12 +465,18 @@ struct Stmt {
 };
 }  // namespace
 static void sql(void *db, const char *q) {
+  parentOnly();
   char *e = nullptr;
   if (sqlite3_exec((sqlite3 *)db, q, nullptr, nullptr, &e) != SQLITE_OK) {
     Str m = e ? e : "error";
     sqlite3_free(e);
     throw Error("store database: " + m);
   }
+}
+// a connection of its own for a child process that only evaluates: one may not be used, nor closed, on both sides of a fork
+void Store::reopen() {
+  if (sqlite3_open_v2("/nix/var/nix/db/db.sqlite", (sqlite3 **)&db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) throw Error("cannot open the store's database");
+  sqlite3_busy_timeout((sqlite3 *)db, 60000);
 }
 void Store::open() {
   Str d = "/nix/var/nix/db";

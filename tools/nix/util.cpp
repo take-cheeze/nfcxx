@@ -35,6 +35,7 @@ void logMsg(const Str &m) {
     off += (size_t)n;
   }
 }
+bool inChild = false;
 void warnMsg(const Str &m) { logMsg("warning: " + m); }
 
 // --- strings ---
@@ -211,6 +212,7 @@ Strs listDir(const Str &path) {
 // temporary directories are beside the store: both this process and host programs reach them, and a rename into the store is
 // possible
 TmpDir::TmpDir() {
+  parentOnly();
   Str base = "/nix/var/nix/tmp";
   mkdirs(base);
   Str t = base + "/t.XXXXXX";

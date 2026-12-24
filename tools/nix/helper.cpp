@@ -100,6 +100,7 @@ HelperProcess helper;
 }  // namespace
 
 Json helperCall(const Str &what, Json args) {
+  parentOnly();
   if (helper.pid < 0) helper.start();
   args["call"] = what;
   helper.send(args);

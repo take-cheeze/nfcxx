@@ -503,6 +503,7 @@ int cmdDevelop() {
 StrMap nixShellStart;
 void prepareNixShell() {
   if (!A.command.empty()) throw Error("nix-shell takes a command with '--run' or '--command'");
+  if (auto &s = A.nixShell; !s.interpreter.empty() && !s.command) s.command = nixShellCommand(s), s.run = true;
   nixShellStart = nixShellEnv(A.nixShell, environment(), A.keep);
   conf.pure = false;
   Str path = getEnv("NIX_PATH");
@@ -1295,7 +1296,14 @@ int main(int argc, char **argv) {
   }
   try {
     conf.load();
+    if (in[0] == "nix-shell") nixShellScript(A.nixShell, in);
+    const Str here = absPath(".");
+    if (Str dir = nixScript(in); !dir.empty()) {   // its relative paths are from there, and what it runs is here
+      if (chdir(dir.c_str()) < 0) sysErr("changing the directory to '" + dir + "'");
+      startDir = here;
+    }
     parseArgs(in);
+    if (!startDir.empty() && !A.outLink.empty() && A.outLink[0] != '/') A.outLink = here + "/" + A.outLink;
     storeRoot = absPath(storeRoot);
     if (inStore(storeRoot) || startsWith(storeRoot, "/nix/")) throw Error("the store directory may not be inside /nix");
     toolPath = readLink("/proc/self/exe");

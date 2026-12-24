@@ -1,6 +1,16 @@
 // "nix search": all packages under some attributes whose attribute path, name or description match every regular expression.
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <csignal>
+#include <deque>
 #include <regex>
+#include <thread>
+#include <utility>
 
 #include "storecmd.hpp"
 
@@ -34,6 +44,8 @@ struct Search {
   std::vector<std::regex> want, hide;
   Json found = Json::object();
   size_t n = 0;
+  FILE *tell = nullptr;   // in a child: what it finds, a line of JSON for each
+  bool divide = true;     // large sets among children, or tell the parent of them
 
   static bool any(const std::regex &re, const Str &s, Spans &to) {
     bool r = false;
@@ -58,6 +70,16 @@ struct Search {
       bool x = any(re, attr, a), y = any(re, desc, d);
       if (!x && !y && !any(re, name, ignored)) return;
     }
+    if (tell) {
+      Json j = Json::object(), l = Json::array(), at = Json::array(), dt = Json::array();
+      for (auto &[b, e] : a) at.push(Json((int64_t)b)), at.push(Json((int64_t)e));
+      for (auto &[b, e] : d) dt.push(Json((int64_t)b)), dt.push(Json((int64_t)e));
+      l.push(Json(attr)), l.push(Json(name)), l.push(Json(version)), l.push(Json(desc)), l.push(at), l.push(dt);
+      j["found"] = l;
+      fprintf(tell, "%s\n", j.dump().c_str());
+    } else show(attr, name, version, desc, a, d);
+  }
+  void show(const Str &attr, const Str &name, const Str &version, const Str &desc, const Spans &a, const Spans &d) {
     n++;
     if (S.json) {
       Json j = Json::object();
@@ -70,6 +92,127 @@ struct Search {
     if (!desc.empty()) printf("  %s\n", paint(desc, d, normal).c_str());
     fflush(stdout);
   }
+  void visit(const Attr &a, Strs path) {
+    path.push_back(symName(a.name));
+    visit(*a.v, path, false);
+  }
+
+  // Large sets are evaluated in child processes, some attributes in each, and with that on several cores: the evaluator frees nothing,
+  // and all packages of nixpkgs would take 8 GB in one process. A child has what the parent evaluated before. One that would
+  // write to the store, or needs the host or the Ruby part, or has an error, gives up, and the parent does its part.
+  static constexpr size_t batch = 512, samples = 300;
+  struct Child {
+    pid_t pid;
+    int out, err;
+    size_t from = 0, to = 0;
+  };
+  std::set<Str> said;
+  template <class F> Child start(const F &work) {
+    Child c{-1, memfd_create("found", MFD_CLOEXEC), memfd_create("messages", MFD_CLOEXEC)};
+    if (c.out < 0 || c.err < 0) sysErr("creating a file in memory");
+    fflush(stdout);
+    pid_t parent = getpid();
+    if ((c.pid = fork()) < 0) sysErr("starting a process");
+    if (c.pid) return c;
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != parent) _exit(1);
+    inChild = true;
+    dup2(c.err, 2);
+    tell = fdopen(c.out, "w");
+    try {
+      store.reopen();
+      work();
+    } catch (...) {
+      _exit(1);
+    }
+    _exit(fflush(tell) ? 1 : 0);
+  }
+  // waits for C and passes on what it says, or does WORK here
+  template <class F, class G> void finish(const Child &c, const F &work, const G &into) {
+    int st = 0;
+    while (waitpid(c.pid, &st, 0) < 0 && errno == EINTR) {}
+    Str out = contents(c.out), err = contents(c.err);
+    if (st) return work();
+    messages(err);
+    for (auto &l : splitStr(out, '\n')) {
+      if (l.empty()) continue;
+      Json j = Json::parse(l);
+      if (auto *p = j.get("into")) into(p->a);
+      else if (tell) fprintf(tell, "%s\n", l.c_str());
+      else {
+        auto &f = j.get("found")->a;
+        show(f[0].s, f[1].s, f[2].s, f[3].s, spans(f[4]), spans(f[5]));
+      }
+    }
+  }
+  static Spans spans(const Json &x) {
+    Spans r;
+    for (size_t i = 0; i < x.a.size(); i += 2) r.push_back({(size_t)x.a[i].i, (size_t)x.a[i + 1].i});
+    return r;
+  }
+  static Str contents(int fd) {
+    Str r;
+    char b[65536];
+    for (ssize_t k; (k = pread(fd, b, sizeof b, (off_t)r.size())) > 0;) r.append(b, (size_t)k);
+    close(fd);
+    return r;
+  }
+  // the children's messages; several can evaluate what warns
+  void messages(const Str &text) {
+    Str one;
+    auto end = [&] {
+      if (!one.empty() && said.insert(one).second) logMsg(one.substr(0, one.size() - 1));
+      one.clear();
+    };
+    for (auto &l : splitStr(text, '\n')) {
+      if (startsWith(l, "evaluation warning: ") || startsWith(l, "warning: ") || startsWith(l, "trace: ")) end();
+      one += l + "\n";
+    }
+    if (one != "\n") end();
+  }
+  void batches(const std::vector<const Attr *> &all, const Strs &path) {
+    const size_t jobs = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    std::deque<Child> running;
+    size_t next = 0;
+    // a sample first, in this process: what many packages use is then evaluated once
+    static FILE *nowhere = fopen("/dev/null", "w");
+    if (all.size() > 4 * batch && nowhere) {
+      FILE *to = std::exchange(tell, nowhere);
+      divide = false;
+      for (size_t i = 0; i < all.size(); i += all.size() / samples) try {
+          visit(*all[i], path);
+        } catch (Error &) {   // it comes again
+        }
+      tell = to, divide = true;
+    }
+    while (next < all.size() || !running.empty()) {
+      for (; next < all.size() && running.size() < jobs; next = running.back().to) {
+        size_t to = std::min(all.size(), next + batch);
+        running.push_back(start([&] {
+          divide = false;
+          for (size_t i = next; i < to; i++) visit(*all[i], path);
+        }));
+        running.back().from = next, running.back().to = to;
+      }
+      Child c = running.front();
+      running.pop_front();
+      auto part = [&] {
+        for (size_t i = c.from; i < c.to; i++) visit(*all[i], path);
+      };
+      finish(c, part, [&](const std::vector<Json> &names) {   // a large set in it: in a process of its own, which divides it further
+        auto work = [&] {
+          Value *v = nullptr;
+          for (size_t i = c.from; i < c.to && !v; i++)
+            if (symName(all[i]->name) == names[path.size()].s) v = all[i]->v;
+          Strs p = path;
+          p.push_back(names[path.size()].s);
+          for (size_t i = p.size(); i < names.size(); i++) p.push_back(names[i].s), v = member(*v, p.back().c_str());
+          visit(*v, p, false);
+        };
+        finish(start(work), work, [](auto &) {});
+      });
+    }
+  }
   void visit(Value &v, const Strs &path, bool first) {
     bool legacy = !path.empty() && path[0] == "legacyPackages";
     try {
@@ -80,11 +223,16 @@ struct Search {
       if (!in && legacy)
         if (Value *r = member(v, "recurseForDerivations")) in = forceBool(*r, 0);
       if (!in) return;
-      for (auto *a : v.at->sorted()) {
-        Strs p = path;
-        p.push_back(symName(a->name));
-        visit(*a->v, p, false);
+      auto all = v.at->sorted();
+      if (all.size() > batch) {
+        if (divide) return batches(all, path);
+        Json j = Json::object(), l = Json::array();   // too much for one child: the parent divides it
+        for (auto &x : path) l.push(Json(x));
+        j["into"] = l;
+        fprintf(tell, "%s\n", j.dump().c_str());
+        return;
       }
+      for (auto *a : all) visit(*a, path);
     } catch (EvalError &) {   // nixpkgs has many packages that cannot be evaluated: unfree, broken, for other systems
       if (!legacy) throw;
     }
