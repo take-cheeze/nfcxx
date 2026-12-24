@@ -1,0 +1,102 @@
+Int8Array 1 1
+Int8Array 1.5 1
+Int8Array -1 -1
+Int8Array 254.5 -2
+Int8Array 70000 112
+Int8Array 4294967297 1
+Int8Array NaN 0
+Int8Array Infinity 0
+undefined undefined 3
+Uint8Array 1 1
+Uint8Array 1.5 1
+Uint8Array -1 255
+Uint8Array 254.5 254
+Uint8Array 70000 112
+Uint8Array 4294967297 1
+Uint8Array NaN 0
+Uint8Array Infinity 0
+undefined undefined 3
+Uint8ClampedArray 1 1
+Uint8ClampedArray 1.5 2
+Uint8ClampedArray -1 0
+Uint8ClampedArray 254.5 254
+Uint8ClampedArray 70000 255
+Uint8ClampedArray 4294967297 255
+Uint8ClampedArray NaN 0
+Uint8ClampedArray Infinity 255
+undefined undefined 3
+Int16Array 1 1
+Int16Array 1.5 1
+Int16Array -1 -1
+Int16Array 254.5 254
+Int16Array 70000 4464
+Int16Array 4294967297 1
+Int16Array NaN 0
+Int16Array Infinity 0
+undefined undefined 3
+Uint16Array 1 1
+Uint16Array 1.5 1
+Uint16Array -1 65535
+Uint16Array 254.5 254
+Uint16Array 70000 4464
+Uint16Array 4294967297 1
+Uint16Array NaN 0
+Uint16Array Infinity 0
+undefined undefined 3
+Int32Array 1 1
+Int32Array 1.5 1
+Int32Array -1 -1
+Int32Array 254.5 254
+Int32Array 70000 70000
+Int32Array 4294967297 1
+Int32Array NaN 0
+Int32Array Infinity 0
+undefined undefined 3
+Uint32Array 1 1
+Uint32Array 1.5 1
+Uint32Array -1 4294967295
+Uint32Array 254.5 254
+Uint32Array 70000 70000
+Uint32Array 4294967297 1
+Uint32Array NaN 0
+Uint32Array Infinity 0
+undefined undefined 3
+Float32Array 1 1
+Float32Array 1.5 1.5
+Float32Array -1 -1
+Float32Array 254.5 254.5
+Float32Array 70000 70000
+Float32Array 4294967297 4294967296
+Float32Array NaN NaN
+Float32Array Infinity Infinity
+undefined undefined 3
+Float64Array 1 1
+Float64Array 1.5 1.5
+Float64Array -1 -1
+Float64Array 254.5 254.5
+Float64Array 70000 70000
+Float64Array 4294967297 4294967297
+Float64Array NaN NaN
+Float64Array Infinity Infinity
+undefined undefined 3
+BigInt64Array 1 1n
+BigInt64Array -1 -1n
+BigInt64Array 70000 70000n
+BigInt64Array 4294967297 4294967297n
+undefined undefined 3
+TypeError 0
+0
+TypeError 0
+0
+TypeError 0
+0
+TypeError 1
+2
+TypeError
+TypeError
+object
+1!,proto!,3!
+false [ 15, 17 ]
+[ 6, 7 ] [ 'arg' ]
+[ true ] true,true,true,false,false,true,true,true,false [ 5, 0, -5, 5.5, 5, 0, NaN ]
+RangeError true

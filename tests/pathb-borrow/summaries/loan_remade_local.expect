@@ -1,0 +1,4 @@
+1
+inferred: (call-effects "f" (returns void) (nothrow) (noescape) (closed) (args (value bool)))
+f: loan-already-active: L
+f: loan-conflict: t (L)

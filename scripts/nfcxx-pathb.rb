@@ -531,7 +531,7 @@ class Plan
         i += 1
       elsif x.start_with?("-isystem")
         @sysdirs << x.delete_prefix("-isystem")
-      elsif x.end_with?(".c")
+      elsif x.end_with?(".c") && !x.start_with?("-") # not -IDIR.c
         @cfiles << x
       elsif (x.start_with?("-I") || x.start_with?("-D") || x.start_with?("-U")) && x.size > 2
         @cflags << x

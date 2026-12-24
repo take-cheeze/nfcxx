@@ -158,6 +158,8 @@ module Qbe
 
   INT_W = %w[bool char signed_char unsigned_char short unsigned_short int unsigned_int].freeze
   INT_L = %w[long long_long unsigned_long unsigned_long_long].freeze
+  # The QBE class of each plain type (cls), looked up first: most types are one.
+  CLASS = (INT_W.map { |t| [t, "w"] } + INT_L.map { |t| [t, "l"] } + [["float", "s"], ["double", "d"]]).to_h.freeze
   LOAD = { "bool" => "loadub", "char" => "loadsb", "signed_char" => "loadsb", "unsigned_char" => "loadub",
            "short" => "loadsh", "unsigned_short" => "loaduh", "int" => "loadsw", "unsigned_int" => "loaduw",
            "long" => "loadl", "long_long" => "loadl", "unsigned_long" => "loadl", "unsigned_long_long" => "loadl",
@@ -252,6 +254,9 @@ module Qbe
   # The QBE class of a scalar type: w for 32-bit and narrower integers, l for 64-bit ones and pointers, s and d for
   # float and double.
   def cls(t)
+    if t.is_a?(String) && (c = CLASS[t])
+      return c
+    end
     t = unqual(t)
     return kp if head(t) == "ptr"
     return "w" if INT_W.include?(t)
@@ -264,6 +269,9 @@ module Qbe
   end
 
   def size(t)
+    if t.is_a?(String) && (n = SIZE[t])
+      return n
+    end
     t = unqual(t)
     return size(t[1]) if head(t) == "volatile"
     return kz if head(t) == "ptr"
@@ -276,6 +284,9 @@ module Qbe
   end
 
   def load_op(t)
+    if t.is_a?(String) && (o = LOAD[t])
+      return o
+    end
     t = unqual(t)
     return kload if head(t) == "ptr"
 
@@ -283,6 +294,9 @@ module Qbe
   end
 
   def store_op(t)
+    if t.is_a?(String) && (o = STORE[t])
+      return o
+    end
     t = unqual(t)
     return kstore if head(t) == "ptr"
 
@@ -459,6 +473,9 @@ module Qbe
       return state[name] == :busy ? true : state[name]
     end
 
+    kept = @checked_data&.delete(name)
+    return state[name] = kept[1] if kept && kept[0].equal?(g)
+
     state[name] = :busy
     state[name] = build_data(g, by_name, state)
     withdraw_users(name, state) if state[name].nil?
@@ -615,7 +632,13 @@ module Qbe
     attr_reader :lines, :dbg_file, :asan_data
 
     # globals: the raw names of the module globals that are emitted (a reference to any other global raises).
-    def initialize(form, globals = {}, abi = {}, link = {})
+    # facts: the function's FnFacts, from the module's walk (scan_functions), or nil: then it is walked here.
+    def initialize(form, globals = {}, abi = {}, link = {}, facts = nil)
+      @facts = facts
+      if @facts.nil?
+        @facts = FnFacts.new({}, false, 0, false, false, true)
+        Qbe.scan_form(form, @facts, nil)
+      end
       @ubfiles = (link[:ubfiles] ||= {})
       @loc = nil
       @form = form
@@ -656,7 +679,7 @@ module Qbe
       split_wide_phis
       header
       allocs
-      escape_slots if returns_twice?(@blocks)
+      escape_slots if @facts.callees.any? { |raw, _| RETURNS_TWICE.key?(raw) }
       plan_phis
       moved, late = late_increments
       @prof_pad_used = false
@@ -666,26 +689,43 @@ module Qbe
         @loc = nil
         @label = block_label(@cur)
         @lines << "@#{@label}"
-        items = b[2..]
+        items = b
+        first = 2
+        # A trap or unreachable ends the block in QBE (hlt): what follows it in the SSA block is dead, and QBE rejects an
+        # instruction after hlt, so the block is cut there.
+        ehu = nil
+        halt = nil
+        i = 2
+        while i < b.size
+          h = b[i][0]
+          if h == "eh-unwind"
+            ehu ||= b[i]
+          elsif h == "trap" || h == "unreachable"
+            halt ||= i
+          end
+          i += 1
+        end
         @eh_block_line ||= {}
-        ehu = items.find { |it| head(it) == "eh-unwind" }
         @eh_block_line[@label] = ehu && "  ehunwind #{ehu[1] == "0" ? "0" : "@#{block_label(ehu[1])}"}"
-        if ehu.nil? && prof_pass_through?(items)
-          items = items.dup.insert(items.index { |it| head(it) != "phi" } || items.size, ["prof-unwind"])
+        if @prof_pass_through && ehu.nil? && prof_pass_through?(b[2..])
+          items = b[2..]
+          items.insert(items.index { |it| head(it) != "phi" } || items.size, ["prof-unwind"])
+          first = 0
+          halt = items.index { |it| %w[trap unreachable].include?(head(it)) }
           @eh_block_line[@label] = "  ehunwind @#{PROF_PAD}"
           @prof_pad_used = true
         end
         @pad_line = @eh_block_line[@label]
-        # A trap or unreachable ends the block in QBE (hlt): what follows it in the SSA block is dead, and QBE rejects an
-        # instruction after hlt, so the block is cut there.
-        halt = items.index { |it| %w[trap unreachable].include?(head(it)) }
-        items = items[0..halt] if halt
-        items[0...-1].each do |item|
-          item_lines(item) unless head(item) == "let" && moved[item[1]]
+        last = halt || items.size - 1
+        i = first
+        while i < last
+          item = items[i]
+          item_lines(item) unless !moved.empty? && head(item) == "let" && moved[item[1]]
+          i += 1
         end
         late[@cur]&.each { |item| item_lines(item) } unless halt
         pending_phi_operands(@cur)
-        item_lines(items.last) if items.any?
+        item_lines(items[last]) if last >= first
       end
       @lines.concat(prof_pad_lines) if @prof_pad_used
       @lines << "}"
@@ -888,7 +928,7 @@ module Qbe
     # inside the scope are trusted to die with it, as the language requires. Returns { index of a slot => index of the first slot
     # of its group }; a slot that does not share is not a key. --asan and --safe register every slot as an object of its own.
     def share_slots
-      return {} if Qbe.asan || Qbe.safe
+      return {} if Qbe.asan || Qbe.safe || !@facts.lifetimes
 
       index = {}
       @slots.each_with_index { |s, i| index["$#{s[1].raw}"] = i }
@@ -1103,11 +1143,12 @@ module Qbe
         @sp_objs << [name, 8 + Qbe::SP_NOPAD] if Qbe.safe
       end
       # The scratch word of the inline __atomic_exchange_N loops (atomic_xchg_lines): one per function, as they never nest.
-      @lines << "  %axs =l alloc8 8" if xchg_inline? && @blocks.any? { |b| b[2..].any? { |it| contains_xchg?(it) } }
+      @lines << "  %axs =l alloc8 8" if xchg_inline? && @facts.callees.any? { |raw, _| raw.start_with?('"__atomic_exchange_') } &&
+                                         @blocks.any? { |b| b[2..].any? { |it| contains_xchg?(it) } }
       # The operand block of the asm-block statements (asm_block_lines): one per function, as the statements never nest. A
       # block allocated at its statement is dynamic stack in QBE (only an alloc in the start block is a frame slot), so a
       # statement in a loop that does not return (the emulator loop of erts, process_main) grew the stack at every execution.
-      asm_ops = @blocks.map { |b| b[2..].map { |it| max_asm_operands(it) }.max || 0 }.max || 0
+      asm_ops = @facts.asm_operands
       @lines << "  %asmb =#{Qbe.kp} alloc#{Qbe.kz} #{Qbe.kz * asm_ops}" if asm_ops > 0
       @share = share_slots
       group = {}   # a representative's index => [size, align] of its group's object: the largest of its members
@@ -1167,8 +1208,14 @@ end
         @lines << "  storel 0, %aah"
       end
       asan_poison
-      @blocks.each { |b| b[2..].each { |it| note_type(it) } }
-      hoist_tls
+      @blocks.each do |b|
+        k = 2
+        while k < b.size
+          note_type(b[k])
+          k += 1
+        end
+      end
+      hoist_tls if @facts.thread_locals
     end
 
     # The address of a thread-local object, in a temporary. On -fPIC x86-64 Linux it is the general-dynamic model: a call to
@@ -1327,10 +1374,15 @@ end
     end
 
     def note_type(item)
-      @types[item[1]] = item[2] if %w[let phi].include?(head(item))
-      return unless head(item) == "let" && !Qbe.ptr32
+      h = item[0]
+      return unless h == "let" || h == "phi"
 
-      _, r, t, rv = item
+      @types[item[1]] = item[2]
+      return if h == "phi" || Qbe.ptr32
+
+      r = item[1]
+      t = item[2]
+      rv = item[3]
       # An integer load can extend directly to a long. QBE also
       # accepts the low word of that long at any original word uses.
       if head(rv) == "load" && t == rv[1] && t != "bool" && Qbe::INT_W.include?(t)
@@ -1550,15 +1602,17 @@ end
     # This lets QBE update i in place after the body's last read.
     def late_increments
       edges = {}
-      @blocks.each do |b|
-        b[2..].each do |phi|
-          next unless head(phi) == "phi"
-          phi[3..].each do |pred, val|
-            next unless val.is_a?(String)
-            src = @block_by_num[pred.to_s]
-            next unless src && head(src.last) == "br" && src.last[1].to_s == b[1].to_s
-            edges[val] = [phi[1], src[1].to_s]
-          end
+      @phi_list.each do |num, phi|
+        k = 3
+        while k < phi.size
+          pred, val = phi[k]
+          k += 1
+          next unless val.is_a?(String)
+
+          src = @block_by_num[pred.to_s]
+          next unless src && head(src.last) == "br" && src.last[1].to_s == num
+
+          edges[val] = [phi[1], src[1].to_s]
         end
       end
       moved = {}
@@ -1567,7 +1621,8 @@ end
 
       @blocks.each do |b|
         b[2..].each do |it|
-          next unless head(it) == "let" && (edge = edges[it[1]])
+          next unless it[0] == "let" && head(it[3]) == "wadd" && (edge = edges[it[1]])
+
           rv = it[3]
           next unless head(rv) == "wadd" && rv[2] == edge[0] && head(rv[3]) == "const"
           next unless reg_uses[it[1]] == 2
@@ -1603,22 +1658,15 @@ end
 
     # The direct callees of a function with exception tables that let no exception out (Qbe.nothrow): their calls have
     # no call site entry.
-    EH_TABLE_HEAD = { "eh-unwind" => true, "eh-noexcept" => true, "eh-spec" => true, "eh-spec-pad" => true, "eh-types" => true }.freeze
-
     def eh_nothrow_line
-      tables = false
-      names = {}
-      walk = lambda do |x|
-        next unless x.is_a?(Array)
-        tables = true if EH_TABLE_HEAD.key?(head(x))
-        if head(x) == "call" && x[2].is_a?(Ref) && x[2].sigil == "&"
-          n = Qbe.symbol(x[2].raw)
-          names[n] = true if Qbe.nothrow.key?(n) || n.start_with?("__atomic_")
-        end
-        x.each { |y| walk.call(y) }
+      return unless @facts.exception_tables
+
+      names = []
+      @facts.callees.each_key do |raw|
+        n = Qbe.symbol(raw)
+        names << "$#{n}" if Qbe.nothrow.key?(n) || n.start_with?("__atomic_")
       end
-      walk.call(@form)
-      @lines << "  ehnothrow #{names.keys.sort.map { |n| "$#{n}" }.join(" ")}" if tables && !names.empty?
+      @lines << "  ehnothrow #{names.uniq.sort.join(" ")}" unless names.empty?
     end
 
     # A label the emitter writes inside an SSA block (a loop of an expansion) begins a QBE block, whose calls unwind to
@@ -1697,32 +1745,44 @@ end
     def plan_phis
       @phi_blocks = {}
       @block_by_num = {}
-      @blocks.each { |b| @block_by_num[b[1].to_s] = b }
+      @pending = Hash.new { |h, k| h[k] = [] }
+      phis = []       # [block, phi], and the switches
+      switches = []
       @blocks.each do |b|
-        @phi_blocks[b[1].to_s] = true if b[2..].any? { |it| head(it) == "phi" }
-      end
-      @blocks.each do |b|
-        b[2..].each do |it|
-          next unless head(it) == "switch"
-
-          cases, default = switch_parts(it)
-          targets = cases.map(&:last) + [default]
-          dup = targets.find { |t| targets.count(t) > 1 }
-          raise QbeUnsupported, "switch edges to block #{dup} that has phi" if dup && @phi_blocks[dup]
+        num = b[1].to_s
+        @block_by_num[num] = b
+        k = 2
+        while k < b.size
+          it = b[k]
+          h = it[0]
+          if h == "phi"
+            @phi_blocks[num] = true
+            phis << [num, it]
+          elsif h == "switch"
+            switches << it
+          end
+          k += 1
         end
       end
-      @pending = Hash.new { |h, k| h[k] = [] }
-      @blocks.each do |b|
-        b[2..].each do |it|
-          next unless head(it) == "phi"
+      @phi_list = phis
+      switches.each do |it|
+        cases, default = switch_parts(it)
+        seen = {}
+        targets = cases.map(&:last) << default
+        targets.each { |t| seen[t] = (seen[t] || 0) + 1 }
+        dup = targets.find { |t| seen[t] > 1 }
+        raise QbeUnsupported, "switch edges to block #{dup} that has phi" if dup && @phi_blocks[dup]
+      end
+      phis.each do |num, it|
+        k = 3
+        while k < it.size
+          pred, v = it[k]
+          k += 1
+          next if v.is_a?(String) || !phi_computed?(v)
 
-          it[3..].each do |pred, v|
-            next unless phi_computed?(v)
-
-            name = "%pe#{it[1][1..]}_#{pred}"
-            @pending[pred.to_s] << [name, v]
-            @phi_expr[[b[1].to_s, pred.to_s, it[1]]] = name
-          end
+          name = "%pe#{it[1][1..]}_#{pred}"
+          @pending[pred.to_s] << [name, v]
+          @phi_expr[[num, pred.to_s, it[1]]] = name
         end
       end
     end
@@ -1732,6 +1792,8 @@ end
     def phi_placeholder(target, pred) = "@@J#{target}_#{pred}@@"
 
     def resolve_phi_predecessors
+      return if @phi_list.empty?   # (only a phi's line has a placeholder)
+
       @lines.map! do |l|
         Qbe.each_phi_placeholder(l) do |target, pred|
           key = [target, pred]
@@ -1745,7 +1807,7 @@ end
       @jumper[[target.to_s, @cur]] = @label
     end
 
-    def expression?(v) = v.is_a?(Array) && !%w[const null].include?(head(v))
+    def expression?(v) = v.is_a?(Array) && v[0] != "const" && v[0] != "null"
 
     # The cell of a pointer constant that does not fit in 32 bits (module_context), else nil.
     def wide_pointer_cell(v)
@@ -2287,29 +2349,30 @@ end
         end
         raise QbeUnsupported, "statement #{sx(item)}" unless head(item[1]) == "call"
 
-        return if nonzero_scan?(item[1])
+        special = builtin_call?(item[1])
+        return if special && nonzero_scan?(item[1])
 
         # A fetch-and-add whose old value is discarded (a shared_ptr's count) is the same locked xadd, not a libatomic call.
-        if atomic_fetch?(item[1])
+        if special && atomic_fetch?(item[1])
           atomic_fetch_lines(fresh, nil, item[1])
           return
         end
-        if atomic_store?(item[1])
+        if special && atomic_store?(item[1])
           atomic_store_lines(item[1])
           return
         end
-        if atomic_cas?(item[1])
+        if special && atomic_cas?(item[1])
           atomic_cas_lines(fresh, item[1])
           return
         end
-        if atomic_xchg?(item[1])
+        if special && atomic_xchg?(item[1])
           atomic_xchg_lines(fresh, item[1])
           return
         end
 
         # --profile: an exception that leaves the function resumes through here, and the exit hook runs first.
         @lines << "  call $__nfcxx_prof_exit_addr(l $#{prof_symbol})" if Qbe.prof && resume_eval?(item)
-        return if small_memcpy(item[1])
+        return if special && small_memcpy(item[1])
 
         sret, dest, sym, args = call_parts(item[1])
         if sret.nil? || sret.shape == "empty"
@@ -2380,14 +2443,7 @@ end
     # A function that calls one that returns twice (setjmp and its kin) keeps its slots in memory: QBE does not know
     # that the function returns twice, and it would promote a slot to a temporary holding the value from the setjmp
     # call. Passing each slot's address to an empty helper makes the address escape, as pathb-qbe-emit.rb does.
-    RETURNS_TWICE = %w[setjmp _setjmp sigsetjmp __sigsetjmp savectx vfork getcontext __pathb_bsetjmp].freeze
-
-    def returns_twice?(x)
-      return false unless x.is_a?(Array)
-      return true if head(x) == "call" && x[2].is_a?(Ref) && x[2].sigil == "&" && RETURNS_TWICE.include?(x[2].raw.delete('"'))
-
-      x.any? { |y| returns_twice?(y) }
-    end
+    RETURNS_TWICE = %w[setjmp _setjmp sigsetjmp __sigsetjmp savectx vfork getcontext __pathb_bsetjmp].to_h { |n| ["\"#{n}\"", true] }.freeze
 
     def escape_slots
       asm_helpers << "escape"
@@ -2445,9 +2501,17 @@ end
       v >= 0x80000000 ? v - 0x100000000 : nil
     end
 
+    POINTER_DEF = { "offset" => true, "bitcast" => true, "index" => true, "unaligned-ptr" => true }.freeze
+
+    # Whether the call c may be one that has instructions of its own (an atomic, a short memcpy, a scan). Most calls are not.
+    def builtin_call?(c)
+      f = c[2]
+      f.is_a?(Ref) && (f.raw.start_with?('"__atomic_') || f.raw == '"memcpy"' || f.raw == '"__nfcxx_cttz_nonzero64"')
+    end
+
     def let_lines(r, t, rv)
       dst = reg(r)
-      (@ptr_defs ||= {})[r] = rv if %w[offset bitcast index unaligned-ptr].include?(head(rv))
+      (@ptr_defs ||= {})[r] = rv if POINTER_DEF.key?(head(rv))
       if Qbe.asan && %w[offset bitcast].include?(head(rv)) && (k = asan_slot_addr(rv))
         @asan_known[r] = k
       end
@@ -2476,27 +2540,27 @@ end
             @lines << "  #{dst} =#{c} #{Qbe::BIN[head(rv)]} #{a}, #{b}"
           end
         end
-      when *Qbe::BIN.keys
+      when "and", "or", "xor"
         @lines << "  #{dst} =#{c} #{Qbe::BIN[head(rv)]} #{op(rv[2])}, #{op(rv[3])}"
       when "wneg" then @lines << "  #{dst} =#{c} sub 0, #{op(rv[2])}"
       when "cdiv", "crem" then checked_div_lines(dst, t, rv)
       when "cshl", "cshr", "wshl" then checked_shift_lines(dst, t, rv)
       when "cadd", "csub", "cmul", "cneg" then checked_arith_lines(dst, t, rv)
-      when *Qbe::FBIN.keys
+      when "fadd", "fsub", "fmul", "fdiv"
         if Qbe.f16?(t)
           f16_call(dst, Qbe::FBIN[head(rv)], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
         else
           @lines << "  #{dst} =#{c} #{Qbe::FBIN[head(rv)]} #{op(rv[2])}, #{op(rv[3])}"
         end
       when "fneg" then @lines << (Qbe.f16?(t) ? "  #{dst} =w xor #{op(rv[2])}, 32768" : "  #{dst} =#{c} neg #{op(rv[2])}")
-      when *Qbe::CMP.keys
+      when "eq", "ne", "lt.s", "lt.u", "le.s", "le.u"
         if Qbe.f16?(rv[1])
           f16_call(dst, head(rv), ["w #{op(rv[2])}", "w #{op(rv[3])}"])
           return
         end
         oc = Qbe.cls(rv[1])
         @lines << "  #{dst} =w #{Qbe::CMP[head(rv)]}#{oc} #{op(rv[2])}, #{op(rv[3])}"
-      when *Qbe::FCMP.keys
+      when "lt.f", "le.f"
         if Qbe.f16?(rv[1])
           f16_call(dst, head(rv)[0, 2], ["w #{op(rv[2])}", "w #{op(rv[3])}"])
           return
@@ -2515,24 +2579,25 @@ end
       when "fconv" then float_conv_lines(dst, t, rv[2])
       when "cf2i" then float_to_int_lines(dst, t, rv[2])
       when "call"
-        if (to = small_memcpy(rv))
+        special = builtin_call?(rv)
+        if special && (to = small_memcpy(rv))
           @lines << "  #{dst} =#{c} copy #{to}"
-        elsif nonzero_scan?(rv)
+        elsif special && nonzero_scan?(rv)
           @lines << "  #{dst} =l xbsf #{op(rv[3])}"
-        elsif atomic_fetch?(rv)
+        elsif special && atomic_fetch?(rv)
           atomic_fetch_lines(dst, c, rv)
-        elsif atomic_cas?(rv)
+        elsif special && atomic_cas?(rv)
           atomic_cas_lines(dst, rv)
-        elsif atomic_xchg?(rv)
+        elsif special && atomic_xchg?(rv)
           atomic_xchg_lines(dst, rv)
         elsif Qbe.f16?(rv[1])
           # The result is the low 16 bits of xmm0.
           raw = fresh
           @lines << "  #{raw} =s #{call_text(rv)}"
           f16_from_sse(dst, raw)
-        elsif atomic_load?(rv)
+        elsif special && atomic_load?(rv)
           @lines << "  #{dst} =#{ATOMIC_LOAD_OP[rv[2].raw.delete('"')[-1]]} #{op(rv[3])}"
-        elsif atomic_small_result?(rv)
+        elsif special && atomic_small_result?(rv)
           # A 1- or 2-byte __atomic_* result is defined in its low bits only (the ABI): extend it to the object's type.
           raw = fresh
           @lines << "  #{raw} =w #{call_text(rv)}"
@@ -3489,8 +3554,10 @@ end
           # (variadic N): the first N arguments are named; QBE takes "..." after them (as pathb-qbe-emit.rb does).
           nfixed = Qbe.int_lit(a[1])
         else
-          args << (Qbe.f16?(arg_type(a)) ? f16_to_sse(op(a)) : "#{arg_cls(a)} #{op(a)}")
-          ints += 1 unless %w[s d].include?(arg_cls(a)) || Qbe.f16?(arg_type(a))
+          half = Qbe.f16?(arg_type(a))
+          k = arg_cls(a)
+          args << (half ? f16_to_sse(op(a)) : "#{k} #{op(a)}")
+          ints += 1 unless half || k == "s" || k == "d"
         end
       end
       if nfixed
@@ -3729,13 +3796,6 @@ end
 
     # Whether a form holds an exchange this lowering takes (the scratch slot is needed).
     # The most operands of an asm-block statement in x, a form (0 for none): the size of the function's operand block.
-    def max_asm_operands(x)
-      return 0 unless x.is_a?(Array)
-      return [x[2..].count { |o| head(o) == "opnd" }, 1].max if head(x) == "asm-block"
-
-      x.map { |y| max_asm_operands(y) }.max || 0
-    end
-
     def contains_xchg?(x)
       return false unless x.is_a?(Array)
       return true if head(x) == "call" && !xchg_size(x).nil?
@@ -4597,7 +4657,7 @@ end
   def module_il(forms)
     ctx = module_context(forms)
     Qbe.hidden_thunks = {}
-    emitted = forms.select { |f| head(f) == "ssa-function" }.map { |f| Fn.new(f, ctx[:refs], ctx[:abi], ctx[:link]).emit }
+    emitted = forms.select { |f| head(f) == "ssa-function" }.map { |f| Fn.new(f, ctx[:refs], ctx[:abi], ctx[:link], ctx[:facts][f[1].raw]).emit }
     helpers = emitted.flat_map(&:asm_helpers).uniq.map { |h| "# pathb-asm #{h}" }
     # the thunks of the hidden-result calls (AArch64), assembled by scripts/pathb-ssa-build
     hidden_thunk_lines = (Qbe.hidden_thunks || {}).keys.map do |kind, sym, n|
@@ -4631,49 +4691,132 @@ end
 
   # The helpers' text, emitted once in a module that has a volatile access: those of the operations the module uses.
   # (All of them would put SSE loads of float and double into every unit, which -mno-sse refuses.)
-  def volatile_helpers(forms)
-    used = volatile_ops(forms)
-    loads = VOLATILE_LOADS.select { |op_name| used.include?("ld " + op_name) && !(ptr32 && !csky && %w[loads loadd].include?(op_name)) }.flat_map do |op_name|
+  def volatile_helpers(used)
+    loads = VOLATILE_LOADS.select { |op_name| used.key?("ld " + op_name) && !(ptr32 && !csky && %w[loads loadd].include?(op_name)) }.flat_map do |op_name|
       cls = { "loadl" => "l", "loads" => "s", "loadd" => "d" }.fetch(op_name, "w")
       ["function #{cls} $#{volatile_name("ld", op_name)}(#{kp} %p) {", "@start", "\t%v =#{cls} #{op_name} %p",
        "\tret %v", "}", ""]
     end
-    stores = VOLATILE_STORES.select { |op_name| used.include?("st " + op_name) && !(ptr32 && !csky && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
+    stores = VOLATILE_STORES.select { |op_name| used.key?("st " + op_name) && !(ptr32 && !csky && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
       cls = store_class(op_name)
       ["function $#{volatile_name("st", op_name)}(#{kp} %p, #{cls} %v) {", "@start", "\t#{op_name} %v, %p", "\tret", "}", ""]
     end
     (loads + stores).join("\n")
   end
 
-  # The operations of a module's volatile accesses, as "ld loadl" / "st storew" (the helpers they call).
-  def volatile_ops(forms)
-    used = []
-    walk = lambda do |x|
-      next unless x.is_a?(Array)
+  # What the emitter and the nothrow analysis ask of a whole function, from one walk of its form (scan_form): callees: the
+  # quoted names its direct calls name; indirect: it calls through a pointer; asm_operands: the operands of its largest asm-block;
+  # exception_tables: a form that writes one; lifetimes: a (life-start); thread_locals: the module has a thread-local object.
+  FnFacts = Struct.new(:callees, :indirect, :asm_operands, :exception_tables, :lifetimes, :thread_locals)
 
-      begin
-        used << ("ld " + load_op(x[1])) if head(x) == "load.v"
-        used << ("st " + store_op(x[1])) if head(x) == "store.v"
-      rescue QbeUnsupported
-        nil # the function that has it is refused when it is emitted
+  # What a module's functions share that depends on their forms: the operations of its volatile accesses, as "ld loadl" /
+  # "st storew" (the helpers they call), whether it has one (or a volatile type), the functions it takes the address of and the
+  # pointer constants that need a cell (module_context). funcs: the functions that need none.
+  ModuleFacts = Struct.new(:volatile_ops, :volatile, :cells, :wides, :funcs)
+
+  # The heads that scan_form looks at, numbered.
+  SCAN_HEAD = { "call" => 1, "const" => 2, "i2p" => 3, "load.v" => 4, "store.v" => 5, "volatile" => 6, "asm-block" => 7,
+                "life-start" => 8, "eh-unwind" => 9, "eh-noexcept" => 9, "eh-spec" => 9, "eh-spec-pad" => 9, "eh-types" => 9 }.freeze
+
+  # Adds what the form x says to fn (nil: not a function) and mod (nil: one function alone).
+  def scan_form(x, fn, mod)
+    direct = false
+    kind = x[0].is_a?(String) ? SCAN_HEAD[x[0]] : nil
+    if kind
+      case kind
+      when 1
+        f = x[2]
+        direct = f.is_a?(Ref) && f.sigil == "&"
+        if fn
+          direct ? fn.callees[f.raw] = true : fn.indirect = true
+        end
+      when 2
+        # (a `(const (ptr T))` with no value is a qualified type, not a constant)
+        if mod&.wides && head(x[1]) == "ptr" && x[2].is_a?(String)
+          wide_pointer(x[2], x[1], mod.wides)
+          scan_form(x[1], nil, mod) if x[1].is_a?(Array)   # (its type may be a volatile one)
+          return
+        end
+      when 3
+        if mod&.wides && head(x[2]) == "const" && x[2][2].is_a?(String)
+          wide_pointer(x[2][2], x[1], mod.wides)
+          scan_form(x[1], nil, mod) if x[1].is_a?(Array)   # (its type may be a volatile one)
+          return
+        end
+      when 4, 5
+        if mod
+          mod.volatile = true
+          begin
+            mod.volatile_ops[kind == 4 ? "ld " + load_op(x[1]) : "st " + store_op(x[1])] = true
+          rescue QbeUnsupported
+            nil # the function that has it is refused when it is emitted
+          end
+        end
+      when 6 then mod.volatile = true if mod
+      when 7 then fn.asm_operands = [x[2..].count { |o| head(o) == "opnd" }, 1, fn.asm_operands].max if fn
+      when 8 then fn.lifetimes = true if fn
+      when 9 then fn.exception_tables = true if fn
       end
-      x.each { |y| walk.call(y) }
     end
-    forms.each { |f| walk.call(f) }
-    used
+    k = 0
+    n = x.size
+    while k < n
+      y = x[k]
+      if y.is_a?(Array)
+        scan_form(y, fn, mod)
+      elsif y.is_a?(Ref) && y.sigil == "&" && mod&.cells && !(direct && k == 2)
+        # a function's address as a value (not a direct call, which goes through the PLT)
+        sym = symbol(y.raw)
+        mod.cells[sym] = true unless no_pie || mod.funcs.key?(sym)
+      end
+      k += 1
+    end
   end
 
-  # Whether a module has a volatile access (a load.v or store.v, or a volatile type): then its helpers are emitted.
-  VOLATILE_HEAD = { "load.v" => true, "store.v" => true, "volatile" => true }.freeze
+  # A pointer constant that does not fit in a 32-bit displacement: QBE propagates it through copies and phis into the
+  # displacement of the access that uses it, unchecked (Fn#wide_pointer_cell). It is loaded from a cell instead.
+  def wide_pointer(text, t, wides)
+    k = wrap_lit(int_lit(text), t)
+    wides[k] = "pathb_wide#{wides.size}" unless ptr32 || (k >= -2**31 && k < 2**31) || wides.key?(k)
+  end
 
-  def uses_volatile?(forms)
-    walk = lambda do |x|
-      next false unless x.is_a?(Array)
-      next true if VOLATILE_HEAD.key?(head(x))
+  # The facts of each function of the module (by its quoted name), and the module's.
+  def scan_functions(forms)
+    # The functions this module defines, and the external functions it takes the address of as a value: each of those gets one
+    # pointer cell, defined once by module_context.
+    funcs = {}   # a Hash (symbol => true): every & reference looks it up, and a list was searched linearly
+    # With -fPIC only a static function (local to the object file) is addressed by its symbol: any other function is exported, so a
+    # PC-relative reference to it is one to a preemptible symbol, which a shared object does not allow. Its address is read from a cell.
+    forms.each do |f|
+      next unless head(f) == "ssa-function"
+      next if pic && f.none? { |x| x.is_a?(Array) && head(x) == "static" && x.length == 1 }
 
-      x.any? { |y| walk.call(y) }
+      funcs[symbol(f[1].raw)] = true
     end
-    forms.any? { |f| walk.call(f) }
+    mod = ModuleFacts.new({}, false, {}, {}, funcs)
+    other = ModuleFacts.new(mod.volatile_ops, false, nil, nil, nil)
+    facts = {}
+    forms.each do |f|
+      if head(f) == "ssa-function"
+        scan_form(f, facts[f[1].raw] = FnFacts.new({}, false, 0, false, false, false), mod)
+      elsif f.is_a?(Array)
+        scan_form(f, nil, other)
+      end
+    end
+    mod.volatile = true if other.volatile
+    [facts, mod]
+  end
+
+  # A global on its own, for the driver: raises QbeUnsupported when the emitter refuses it.
+  def check_global(g)
+    self.sp_objects = []
+    self.asan_objects = []
+    line = global_data(g, { g[1].raw => g }, {})
+    # The data of a global that names no other one is the same in the module: module_context need not make it again.
+    return unless line.is_a?(String) && !asan && !safe
+
+    init = g.find { |x| head(x) == "init" }
+    (@checked_data ||= {})[g[1].raw] = [g, line] if init.none? { |x| head(x) == "addr" || head(x) == "bytes" }
   end
 
   # --safe: the signature hash of a function or of a call through a pointer (pathb-qbe-emit.rb's sp_sig): the return class
@@ -4734,9 +4877,16 @@ end
   # or an exported function outside a shared object: not __attribute__((weak)), not preemptible with -fPIC), has no
   # dynamic exception specification, and makes only direct calls of such functions or of PathbNothrow::EXTERN (libc's
   # nothrow routines). Computed as the least set of the functions that can throw, through their callers.
-  def nothrow_callees(forms)
+  def nothrow_callees(forms, facts)
     defs = {}
-    forms.each { |f| defs[f[1].raw.delete('"')] = f if head(f) == "ssa-function" }
+    direct = {}   # its callees (FnFacts)
+    forms.each do |f|
+      next unless head(f) == "ssa-function"
+
+      name = f[1].raw.delete('"')
+      defs[name] = f
+      direct[name] = facts[f[1].raw]
+    end
     callers = Hash.new { |h, k| h[k] = [] }
     bad = {}
     work = []
@@ -4749,18 +4899,8 @@ end
       risky = !fixed || attrs.any? { |p| head(p) == "eh-spec" }
       callees = {}
       unless risky
-        walk = lambda do |x|
-          next unless x.is_a?(Array)
-          if head(x) == "call"
-            if x[2].is_a?(Ref) && x[2].sigil == "&"
-              callees[x[2].raw.delete('"')] = true
-            else
-              risky = true
-            end
-          end
-          x.each { |y| walk.call(y) }
-        end
-        walk.call(f)
+        risky = direct[name].indirect
+        direct[name].callees.each_key { |raw| callees[raw.delete('"')] = true }
       end
       callees.each_key do |c|
         if defs.key?(c)
@@ -4828,7 +4968,8 @@ end
   end
 
   def module_context(forms)
-    self.nothrow = nothrow_callees(forms)
+    facts, mod = scan_functions(forms)
+    self.nothrow = nothrow_callees(forms, facts)
     gs = forms.select { |g| head(g) == "global" }
     self.module_has_data = forms.any? { |f| %w[global data].include?(head(f)) }
     self.sp_objects = []
@@ -4863,7 +5004,7 @@ end
       d if d.is_a?(String)
     end
     data = type_decls + string_decls + global_decls
-    data << volatile_helpers(forms) if uses_volatile?(forms)
+    data << volatile_helpers(mod.volatile_ops) if mod.volatile
     data.concat(sp_constructor) if Qbe.safe && !(Qbe.sp_objects.empty? && Qbe.sp_funcs.empty?)
     data.concat(asan_constructor) if Qbe.asan && !Qbe.asan_objects.empty?
     # What a function may reference: an emitted global, or an extern one (its symbol is linked in).
@@ -4878,50 +5019,13 @@ end
       name = d[1].raw
       refs[name] = { thread: false, weak: false, extern: false, static: true } if state[name].is_a?(String)
     end
-# The functions this module defines, and the external functions it takes the address of as a value (not a direct
-# call, which goes through the PLT): each gets one pointer cell, defined once here.
-funcs = {}   # a Hash (symbol => true): every & reference looks it up, and a list was searched linearly
-# With -fPIC only a static function (local to the object file) is addressed by its symbol: any other function is exported, so a
-# PC-relative reference to it is one to a preemptible symbol, which a shared object does not allow. Its address is read from a cell.
-forms.each do |f|
-  next unless head(f) == "ssa-function"
-  next if Qbe.pic && f.none? { |x| x.is_a?(Array) && head(x) == "static" && x.length == 1 }
-
-  funcs[Qbe.symbol(f[1].raw)] = true
-end
-cells = []
-cell_seen = {}
-wides = {}   # wide pointer constant => the name of its cell
-collect = lambda do |x|
-  next unless x.is_a?(Array) || x.is_a?(Ref)
-  if x.is_a?(Ref)
-    if x.sigil == "&"
-      sym = Qbe.symbol(x.raw)
-      unless Qbe.no_pie || funcs.key?(sym) || cell_seen.key?(sym)
-        cell_seen[sym] = true
-        cells << sym
-      end
+    thread_locals = refs.any? { |_, info| info[:thread] }
+    facts.each_value { |f| f.thread_locals = thread_locals }
+    unless ptr32   # 32-bit: no cells, a direct reference
+      mod.cells.each_key { |sym| data << "data $pathb_got.#{sym} = align 8 { l $#{sym} }" }
     end
-    next
-  end
-  # (a `(const (ptr T))` with no value is a qualified type, not a constant)
-  if (head(x) == "const" && head(x[1]) == "ptr" && x[2].is_a?(String)) || (head(x) == "i2p" && head(x[2]) == "const" && x[2][2].is_a?(String))
-    # A pointer constant that does not fit in a 32-bit displacement: QBE propagates it through copies and phis into the
-    # displacement of the access that uses it, unchecked (Fn#wide_pointer_cell). It is loaded from a cell instead.
-    k = head(x) == "i2p" ? Qbe.wrap_lit(Qbe.int_lit(x[2][2]), x[1]) : Qbe.wrap_lit(Qbe.int_lit(x[2]), x[1])
-    unless Qbe.ptr32 || (-2**31...2**31).cover?(k) || wides.key?(k)
-      wides[k] = "pathb_wide#{wides.size}"
-    end
-  elsif head(x) == "call" && x[2].is_a?(Ref) && x[2].sigil == "&"
-    x[3..].each { |a| collect.call(a) }
-  else
-    x.each { |y| collect.call(y) }
-  end
-end
-forms.select { |f| head(f) == "ssa-function" }.each { |f| collect.call(f) }
-data += cells.map { |sym| "data $pathb_got.#{sym} = align 8 { l $#{sym} }" } unless Qbe.ptr32   # 32-bit: no cells, a direct reference
-data += wides.map { |k, name| "data $#{name} = align 8 { l #{k} }" }
-{ data: data, refs: refs, abi: abi, link: { funcs: funcs, cells: cells, wides: wides, ubfiles: {} } }
+    mod.wides.each { |k, name| data << "data $#{name} = align 8 { l #{k} }" }
+    { data: data, refs: refs, abi: abi, facts: facts, link: { funcs: mod.funcs, cells: mod.cells.keys, wides: mod.wides, ubfiles: {} } }
   end
 
   # --safe: the table of the module's globals and strings, and the constructor that registers them (pathb-qbe-emit.rb's
@@ -4955,6 +5059,8 @@ data += wides.map { |k, name| "data $#{name} = align 8 { l #{k} }" }
 
   # The bytes of a string literal and its data line: its bytes, then zeros up to the array's size (as the existing
   # emitter writes them, pathb-qbe-emit.rb's emit_string). Only a char array is emitted.
+  BYTE_ITEM = []   # a byte => its item in a data line
+
   def string_data(d)
     name = d[1].raw
     ty = d[2]
@@ -4971,7 +5077,7 @@ data += wides.map { |k, name| "data $#{name} = align 8 { l #{k} }" }
     raise QbeUnsupported, "string #{name} is longer than its array" if raw.size > total
 
     bytes = raw + [0] * (total - raw.size)
-    parts = bytes.map { |b| "b #{b}" }
+    parts = bytes.map { |b| BYTE_ITEM[b] ||= "b #{b}" }
     if Qbe.asan
       # --asan: a redzone after the string, as after a global (see build_data).
       elem = 8 if elem < 8
@@ -4992,29 +5098,32 @@ data += wides.map { |k, name| "data $#{name} = align 8 { l #{k} }" }
 
   # The bytes a quoted SSA string denotes: the escapes \\, \", \n, \t and \ooo (one to three octal digits).
   # Anything else is refused.
+  STRING_ESCAPE = { 92 => 92, 34 => 34, 110 => 10, 116 => 9 }.freeze   # \\ \" \n \t
+
   def string_bytes(quoted)
-    s = quoted[1...-1].b
     out = []
-    i = 0
-    while i < s.size
-      c = s[i]
-      if c != "\\"
-        out << c.ord
-        i += 1
+    i = 1
+    n = quoted.bytesize - 1
+    while i < n
+      c = quoted.getbyte(i)
+      i += 1
+      if c != 92   # a backslash
+        out << c
         next
       end
-      nxt = s[i + 1]
-      raise QbeUnsupported, "string escape #{nxt.inspect}" if nxt.nil?
-
-      if "01234567".include?(nxt)
-        n = 1
-        n += 1 while n < 3 && i + 1 + n < s.size && "01234567".include?(s[i + 1 + n])
-        digits = s[i + 1, n]
-        out << digits.to_i(8)
-        i += 1 + digits.size
+      c = i < n ? quoted.getbyte(i) : nil
+      i += 1
+      if c && c >= 48 && c <= 55
+        v = c - 48
+        k = 1
+        while k < 3 && i < n && (c = quoted.getbyte(i)) >= 48 && c <= 55
+          v = v * 8 + c - 48
+          i += 1
+          k += 1
+        end
+        out << v
       else
-        out << { "\\" => 92, "\"" => 34, "n" => 10, "t" => 9 }.fetch(nxt) { raise QbeUnsupported, "string escape #{nxt.inspect}" }
-        i += 2
+        out << (STRING_ESCAPE[c] || raise(QbeUnsupported, "string escape #{c && c.chr.inspect || "nil"}"))
       end
     end
     out
@@ -5022,7 +5131,7 @@ data += wides.map { |k, name| "data $#{name} = align 8 { l #{k} }" }
 
   # One function's text (its helper comments, then its body), against a context from module_context.
   def function_text(ctx, fn_form)
-    fn = Fn.new(fn_form, ctx[:refs], ctx[:abi], ctx[:link]).emit
+    fn = Fn.new(fn_form, ctx[:refs], ctx[:abi], ctx[:link], ctx[:facts][fn_form[1].raw]).emit
     helpers = fn.asm_helpers.map { |h| "# pathb-asm #{h}" }
     dbg = fn.dbg_file ? ["dbgfile #{fn.dbg_file.inspect}"] : []   # --asan: the function's source file (see Fn#asan_dbgloc)
     (helpers + fn.asan_data + dbg + [fn.lines.join("\n")]).join("\n\n")

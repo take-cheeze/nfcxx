@@ -1,0 +1,8 @@
+(ir-module "summaries" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "S") 8 4 (field "x" 0 int) (field "y" 4 int))
+(borrow-layout (struct "W") 16 8 (field "n" 0 int) (field "r" 8 (ptr (struct "S"))))
+(borrow-layout (struct "T") 16 8 (field "a" 0 (ptr (struct "S"))) (field "b" 8 (ptr (struct "S"))))
+(function "f" (ret void) (params) (slot "x" (struct "S") 8 4) (slot "w" (struct "W") 16 8) (infer-intact)
+(decl $"x" val) (store int $"x" (const int 0)) (store int (offset $"x" 4) (const int 0)) (decl $"w" val) (store int $"w" (const int 0))
+(let %1 (ptr (struct "S")) (borrow (ptr (struct "S")) "L" exclusive $"x")) (store (ptr (struct "S")) (offset $"w" 8) %1)
+(store (ptr (struct "S")) (offset $"w" 8) (null (ptr (struct "S")))) (store int $"x" (const int 2)) (let %2 int (load int $"w")) (return))
