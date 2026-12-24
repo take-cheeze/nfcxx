@@ -119,7 +119,19 @@
 +			i.op == Ovecsubk ? "psubq" : "pand", T.asloc,
 +			stashbits(val, 16), regtoa(i.to.val, SLong));
 +		break;
-@@ -770,0 +837,9 @@
+@@ -756,0 +823,11 @@
++	case Oshl:
++		/* and so is twice a register */
++		if (nf && KBASE(i.cls) == 0 && isreg(i.to) && isreg(i.arg[0]) && !req(i.to, i.arg[0])
++		&& !req(i.arg[0], TMP(RSP)) && rtype(i.arg[1]) == RCon) {
++			con = &e->fn->con[i.arg[1].val];
++			if (con->type == CBits && con->bits.i == 1) {
++				emitf("lea%k (%L0, %L0), %=", &i, e);
++				break;
++			}
++		}
++		goto Table;
+@@ -770,0 +848,9 @@
 +			/* Keep the sign flip off the floating-point dependency chain.
 +			 * As for division, save the right operand before replacing it. */
 +			if (KBASE(i.cls) && !T.windows) {
@@ -129,28 +141,28 @@
 +				emitf("sub%k %1, %=", &i, e);
 +				break;
 +			}
-@@ -1055 +1130 @@
+@@ -1055 +1141 @@
 -	int *r, c, o, n, lbl, unw;
 +	int *r, c, o, n, lbl, unw, guard;
-@@ -1068 +1143,5 @@
+@@ -1068 +1154,5 @@
 -	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp) {
 +	/* The stack guard (-G): the 16 bytes above every slot (slot offsets count from the top) hold the thread's guard
 +	   word, %fs:40 in glibc and musl. An overflow of a local that reaches the saved %rbp and the return address
 +	   changes it first. */
 +	guard = guardframe(fn);
 +	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp || guard) {
-@@ -1077,0 +1157,2 @@
+@@ -1077,0 +1168,2 @@
 +	if (guard)	/* %r11: no argument and no result is in it */
 +		fprintf(f, "\tmovq %%fs:40, %%r11\n\tmovq %%r11, %d(%%rbp)\n", fn->vararg ? -184 : -8);
-@@ -1113 +1194 @@
+@@ -1113 +1205 @@
 -		last = b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
 +		last = !guard && b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
-@@ -1114,0 +1196 @@
+@@ -1114,0 +1207 @@
 +		e->zext = 0;
-@@ -1120,0 +1203,2 @@
+@@ -1120,0 +1214,2 @@
 +			if (zextreg(i, e))
 +				continue;
-@@ -1131,0 +1216,11 @@
+@@ -1131,0 +1227,11 @@
 +			if (guard)
 +				fprintf(f,
 +					"\tmovq %d(%%rbp), %%r11\n"
@@ -162,9 +174,9 @@
 +					"%ssg%d:\n",
 +					fn->vararg ? -184 : -8, T.asloc, id0+b->id,
 +					pic ? "@plt" : "", T.asloc, id0+b->id);
-@@ -1322,0 +1418 @@
+@@ -1322,0 +1429 @@
 +		e->zext = 0;
-@@ -1326,0 +1423,2 @@
+@@ -1326,0 +1434,2 @@
 +			if (zextreg(i, e))
 +				continue;
 --- a/amd64/isel.c
