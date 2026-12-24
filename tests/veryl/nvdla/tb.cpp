@@ -9,7 +9,8 @@
 #ifdef NATIVE
 extern "C" void conv(const int8_t *, const int8_t *, const int16_t *, int8_t *, int16_t w, int16_t h, int16_t line, int16_t surface,
                      int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy, int16_t left, int16_t top, int16_t ow,
-                     int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip, uint8_t bias_shift, uint8_t shift, bool relu, int16_t weight_row, bool depthwise, bool max, int16_t step_row, int16_t corner);
+                     int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip, uint8_t bias_shift, uint8_t shift, bool relu, int16_t weight_row, bool depthwise, bool max, int16_t step_row, int16_t corner,
+                     int16_t first_kernel, int16_t first_out);
 #else
 #include "Vhls_conv.h"
 #include "../hls/tb.h"
@@ -29,12 +30,13 @@ struct Layer {
     int line_gap, surface_gap; // atoms between lines and between surfaces
     int weight_row;            // where the weights begin
     bool image;                // driver.h's: an atom ends with its pixel and has those before it in the padded line in front
+    int first_kernel, first_out, first_atom; // where the operands, the output and the input begin
     bool depthwise, max;       // c == k; the maximum of the products and not their sum
     int pixels() const { return 8 / c; }
     int line() const { return (image ? left + w + right : w) + line_gap; }
     int surface() const { return image ? -pixels() : h * line() + surface_gap; }
     int feature_atoms() const { return image ? h * line() : surface() * ((c + 7) / 8); }
-    int corner() const { return -(top * line()) - (image ? 1 - kw : left); }
+    int corner() const { return first_atom - (top * line()) - (image ? 1 - kw : left); }
     int columns() const { return image ? 1 : kw; }
     int ow() const { return (left + w + right - kw) / sx + 1; }
     int oh() const { return (top + h + bottom - kh) / sy + 1; }
@@ -42,8 +44,9 @@ struct Layer {
     int kernels() const { return (k + KERNELS - 1) / KERNELS * KERNELS; }
     long steps() const { return (long)kernels() / KERNELS * ow() * oh() * columns() * kh * atoms(); }
     bool fits() const {
-        return left + w + right >= kw && top + h + bottom >= kh && feature_atoms() * 8 <= (int)sizeof feature &&
-               columns() * kh * atoms() * 8 * kernels() + weight_row * 8 * KERNELS <= (int)sizeof weight && ow() * oh() * ((k + 7) / 8) * 8 <= (int)sizeof out &&
+        return left + w + right >= kw && top + h + bottom >= kh && (first_atom + feature_atoms()) * 8 <= (int)sizeof feature &&
+               columns() * kh * atoms() * 8 * kernels() + weight_row * 8 * KERNELS <= (int)sizeof weight && first_out + ow() * oh() * ((k + 7) / 8) * 8 <= (int)sizeof out &&
+               first_kernel + kernels() <= (int)(sizeof operand / 4) &&
                steps() <= 40000;
     }
 };
@@ -69,7 +72,7 @@ static long call(const Layer &l) {
     conv(feature, weight, operand, out, l.image ? l.left + l.w + l.right : l.w, l.h, l.line(), l.surface(), l.atoms(), l.kernels(),
          l.columns(), l.kh, l.sx, l.sy, l.image ? 1 - l.kw : l.left, l.top,
          l.ow(), l.oh(), l.ow() * l.oh(), l.pad, l.clip, l.bias_shift, l.shift, l.relu, l.weight_row, l.depthwise, l.max,
-         l.line() * l.sy, l.corner());
+         l.line() * l.sy, l.corner(), l.first_kernel, l.first_out);
     return l.steps();
 #else
     static Vhls_conv dut;
@@ -80,6 +83,7 @@ static long call(const Layer &l) {
     dut.i_sx = l.sx, dut.i_sy = l.sy, dut.i_left = l.image ? 1 - l.kw : l.left, dut.i_top = l.top, dut.i_ow = l.ow(), dut.i_oh = l.oh();
     dut.i_pad = l.pad, dut.i_clip = l.clip, dut.i_bias_shift = l.bias_shift, dut.i_shift = l.shift, dut.i_relu = l.relu, dut.i_weight_row = l.weight_row;
     dut.i_depthwise = l.depthwise, dut.i_max = l.max, dut.i_step_row = l.line() * l.sy, dut.i_corner = l.corner();
+    dut.i_first_kernel = l.first_kernel, dut.i_first_out = l.first_out;
     const long cycles = run(dut, [&] {
         const int f = dut.o_feature_addr * 8, w = dut.o_weight_addr * 8 * KERNELS, p = dut.o_operand_addr * 2 * KERNELS;
         for (int n = 0; n < KERNELS; n++)
@@ -112,12 +116,12 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
     for (auto &v : operand) v = pick(-32768, 32767);
     for (int c = 0; c < l.c; c++)
         for (int y = 0; y < l.h; y++)
-            for (int i = 0; !l.image && i < l.w; i++) feature[(c / 8 * l.surface() + y * l.line() + i) * 8 + c % 8] = x[(c * l.h + y) * l.w + i];
+            for (int i = 0; !l.image && i < l.w; i++) feature[(l.first_atom + c / 8 * l.surface() + y * l.line() + i) * 8 + c % 8] = x[(c * l.h + y) * l.w + i];
     for (int y = 0; l.image && y < l.h; y++)
         for (int i = 0; i < l.left + l.w + l.right; i++)
             for (int b = 0; b < 8; b++) {
                 const int j = i - (7 - b) / l.c - l.left, c = l.c - 1 - (7 - b) % l.c;
-                if (j >= -l.left) feature[(y * l.line() + i) * 8 + b] = j >= 0 && j < l.w ? x[(c * l.h + y) * l.w + j] : l.pad;
+                if (j >= -l.left) feature[(l.first_atom + y * l.line() + i) * 8 + b] = j >= 0 && j < l.w ? x[(c * l.h + y) * l.w + j] : l.pad;
             }
     int8_t *p = weight + l.weight_row * 8 * KERNELS;
     for (int group = 0; group < l.kernels(); group += 8)
@@ -131,7 +135,7 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
                             const bool there = k < l.k && (l.image ? back < l.pixels() && column >= 0 : l.depthwise ? b == k % 8 : c < l.c);
                             *p++ = there ? wt[((k * l.c + (l.depthwise ? k : c)) * l.kh + r) * l.kw + column] : 0;
                         }
-    for (int k = 0; k < l.k; k++) operand[2 * k] = bias[k], operand[2 * k + 1] = scale[k];
+    for (int k = 0; k < l.k; k++) operand[2 * (l.first_kernel + k)] = bias[k], operand[2 * (l.first_kernel + k) + 1] = scale[k];
 
     const long cycles = call(l);
     const int ow = l.ow(), oh = l.oh();
@@ -152,7 +156,7 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
                 v = divide(v * scale[k], l.shift);
                 if (l.relu && v < 0) v = 0, seen_relu++;
                 v = limit(v, -128, 127, seen_low, seen_high);
-                const int got = out[((k / 8 * oh + oy) * ow + ox) * 8 + k % 8];
+                const int got = out[l.first_out + ((k / 8 * oh + oy) * ow + ox) * 8 + k % 8];
                 if (got != v) {
                     std::printf("FAIL: %dx%dx%d, %d kernels %dx%d, stride %d %d, pad %d %d %d %d, clip %d bias << %d shift %d relu %d, gaps %d %d, image %d, depthwise %d, max %d: "
                                 "out[%d][%d][%d] is %d, not %d\n", l.w, l.h, l.c, l.k, l.kw, l.kh, l.sx, l.sy, l.left, l.right, l.top,
@@ -163,7 +167,7 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
             }
     // Nothing else may be written: atoms after the last, and channels after the last kernel's.
     for (int i = 0; i < (int)sizeof out; i++) {
-        const int k = i / 8 / (ow * oh) * 8 + i % 8;
+        const int k = i < l.first_out ? l.kernels() : (i - l.first_out) / 8 / (ow * oh) * 8 + i % 8;
         if (k >= l.kernels() && out[i] != 99) std::printf("FAIL: wrote out[%d]\n", i), std::exit(1);
     }
     if (overhead < 0) overhead = cycles - l.steps();
@@ -194,6 +198,7 @@ int main(int argc, char **argv) {
         l.line_gap = pick(0, 2) ? 0 : pick(0, 5), l.surface_gap = pick(0, 2) ? 0 : pick(0, 9);
         l.weight_row = pick(0, 2) ? 0 : pick(1, 500), l.image = image;
         if (!image && pick(0, 3) == 0) l.depthwise = true, l.k = l.c, l.max = pick(0, 1);
+        l.first_kernel = pick(0, 2) ? 0 : pick(1, 5) * 8, l.first_out = pick(0, 2) ? 0 : pick(1, 256) * 8, l.first_atom = pick(0, 2) ? 0 : pick(1, 256);
         if (l.fits()) check(l, pick(0, 3) ? 4 << pick(0, 4) : 128);
     }
     for (long n : {seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu})
