@@ -74,6 +74,43 @@ a pass (10.8 tokens/s), the same tokens as above, teacher-forced 45 of 46 and 28
 the int4 GEMMs 60.6 ms (the weights at ~23 GB/s), attention 1.8 ms (12.5 as three kernels over all 256 slots), cache writes
 1.4 ms (4.0), SiLU * up 1.9 ms (4.5), ~6 ms between the 872 calls.
 
+### Drafts in the rows a decode pass leaves empty (`--draft-heads`, `--draft-tree`)
+
+A pass computes 8 rows and plain decoding uses one. Two Medusa heads (each two blocks `h + silu(W h + b)` on the last hidden
+state, then the model's own LM head) guess the tokens after the next one. The next pass runs the next token and a tree of 7
+guesses. The guesses that turn out to be the greedy choices are kept, so the output is plain greedy decoding's.
+
+```sh
+export_q8b.py CHECKPOINT nb --chunk 24 --rows 8 --cache-len 256 --head 1 --std --scatter --nbits --draft-heads HEADS.npz
+run_q8b.py CHECKPOINT tghx --host BOARD --rows 8 --cache-len 256 --scatter --draft-tree --batch-file sentences.txt
+```
+
+`HEADS.npz` holds `W` [heads, blocks, 2560, 2560] and `b` [heads, blocks, 2560], trained by
+`../../npu-zenpu/plamo3/medusa_train.py` (the file itself is not in the repository; the heads measured here are the Intel NPU's). `--no-drafts` decodes plainly with the same program. `--draft-tree` also keeps the start that a prompt shares with
+the one before it. On the device:
+- The LM head runs the rows and both heads' guesses as one 24-row GEMM: 8.1 ms against 6.2 for 8 rows.
+- `TopK` returns the 4 best ids a row from the fp16 logits (0.46 ms; 2.4 before it compared them as integers).
+- `gate | up` stays fp16 from its GEMM through SiLU * up to the next GEMM, and the cache writes copy whole runs at `wslot`.
+  These two apply to every `--scatter` build and pay for most of what the draft heads add.
+
+The 32 sentences, one at a time, client on the board (2026-12-24, 100 Mbit/s link; decode passes only, prompts excluded):
+
+| build | per pass | tokens a pass | tokens/s |
+|---|---|---|---|
+| the 0.076 s build above, prompts' common start kept | 0.074-0.076 s | 1.00 | 13.1-13.6 |
+| draft heads, `--no-drafts` | 0.073 s | 1.00 | 13.7 |
+| draft heads | 0.073-0.074 s | 1.78 | **24.1-24.3** |
+
+With the prompts' passes counted: 11.6-11.9 tokens/s before, 18.5-18.8 with drafts. All 313 output tokens are the same in every
+run. These rates leave out the prompt, so they do not compare with the 10.8 above. `test_draft_tree.py` checks the tree, the
+masks and the slot reuse on the host with a stand-in model.
+
+The weights are read by the user DMA alone. Letting a helper `l2fetch` 2 to 4 of every 8 column blocks beside it made the GEMMs
+6-10% slower in a one-layer program.
+
+On a 100 Mbit/s link, loading 1.4 GB from the host takes over two minutes. Copying the program to the board and running
+`run_q8b.py` there with `--ids-file` (token ids, no tokenizer needed) loads it in about 3 s.
+
 `export_q8b.py ... --chunk 24 --std --loop` takes token ids and positions and makes the embedding (int8), masks and cache
 selectors on the device; `run_q8b.py --loop N` decodes N tokens a call. The tokens match, but it is not faster: one token a
 call runs at the one program's 0.088 s (before --scatter), and the steps after a stop token are wasted (16 a call: 6.2 tokens/s).
@@ -173,7 +210,27 @@ the cache slots both cost):
 The 32 x 1024 build is slow because one of the fork's attention kernels (`r_6_32_4_32_32`) takes 12 ms there. 32 rows cost more
 than 16 per pass, but they leave rows for prefill: translation prompts are longer than their outputs.
 
-The first run after loading the programs was far slower: 72 s for the same 32 sentences, 1.9 s a pass, nearly all of it
+**One nfcxx program (2026-12-24): 77-93 tokens/s.** `--scatter` programs take `--batch` as they are:
+
+```sh
+export_q8b.py CHECKPOINT nb --chunk 24 --rows 32 --cache-len 2048 --head 1 --std --scatter --nbits
+../common/compile_nfcxx.rb nb/chunk_00_23.onnx tghx/chunk_00_23.tghx
+run_q8b.py CHECKPOINT tghx --host BOARD --rows 32 --cache-len 2048 --scatter --batch 32 --batch-file sentences.txt --warm
+```
+
+| texts (client on the board) | at a time | output tokens | tokens/s, prompts included | passes | per pass |
+|---|---|---|---|---|---|
+| the 32 sentences | 32 | 313 | **77.1-77.3** | 31 | 0.131 s |
+| 130 sentences (at most 24 new tokens) | 32 | 1946 | **92.4** | 153 | 0.138 s |
+| 128 longer texts (at most 64 new tokens) | 16 | 2770 | **93.1** | 208 | 0.143 s |
+| the 32 sentences one at a time, with draft heads | 1 | 313 | 18.5-18.8 | 228 | 0.073 s |
+
+The 32 sentences' tokens are the same in every row, and 24 of the 130 decoded one at a time gave the same tokens too. The tokens
+all prompts start with are cached once, in the first sequence's slots: 31 passes instead of 38, 72.5 against 63.2 tokens/s (`--no-share`) on the build before the `ArgMax` below. A prompt and its output must fit in `cache-len / batch`
+slots: 64 at `--batch 32`, 128 at 16. A sequence whose slots are full stops there. The run right after loading took 5.7 s
+instead of 4.1. `ArgMax` reads the head's fp16 logits as they are (it had converted 32 x 107,520 to float32: 4.7 ms a pass).
+
+For the fork's programs above, the first run after loading the programs was far slower: 72 s for the same 32 sentences, 1.9 s a pass, nearly all of it
 outside the DSP. Not investigated yet; runs after it in the same worker are as above. `test_batch.py` checks the scheduler
 and the mask on the host with a stand-in model; it needs no board.
 

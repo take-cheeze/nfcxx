@@ -197,6 +197,11 @@ module UopGen
     Pend = Struct.new(:expr, :leaves, :mm, :dims, :ni)
     # a Softmax over a pending a @ b * scale + mask, to be computed with the MatMul reading it (OnnxDSPOps.attention)
     Attn = Struct.new(:qk, :scale, :mask, :src, :ni)
+    # a Split's part of an fp16 value along its last axis, not copied while only elementwise ops read it: elements
+    # start .. start + dims.last of each row of val (the value named base); computed (float32, its own region) when anything else needs it
+    Slc = Struct.new(:name, :base, :val, :start, :dims, :ni)
+    # int64 indices Expanded from val, which varies along axis only: ScatterElements along that axis reads val itself
+    SlotIdx = Struct.new(:val, :axis, :dims)
     OPS = OnnxDSPOps
     EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div, "Max" => :max, "Min" => :min, "Equal" => :eq, "Less" => :lt,
            "LessOrEqual" => :le, "Greater" => :gt, "GreaterOrEqual" => :ge }.freeze
@@ -301,10 +306,25 @@ module UopGen
         when OM::DOUBLE then t.data.unpack1("E")
         end
       end
-      materialize = nil # (defined below; f16 and f32 compute a pending expression first)
+      f32 = materialize = nil # (defined below; f16 and f32 compute a pending expression first)
+      lazy = ->(name) { vals[name].is_a?(Pend) || vals[name].is_a?(Slc) }
+      # a pending expression over fp16 slices alone that only int4 GEMMs read: computed from fp16 to fp16
+      f16_expr = lambda do |name|
+        p = vals[name]
+        next nil unless p.is_a?(Pend) && p.mm.nil? && !p.leaves.empty? && !alias_of[name]
+        next nil unless p.leaves.all? { |v| v.is_a?(Slc) && vals[v.name].equal?(v) && v.dims == p.dims } && (p.dims.last % 64).zero?
+        next nil unless readers[name].all? { |r| g.nodes[r].op_type == "MatMulNBits" }
+
+        rows, len = p.dims[0..-2].reduce(1, :*), p.dims.last
+        out = add_region.call(rows * len * 2)
+        nm, src, nt = OPS.elementwise_f16(rows, len, p.leaves.map { |v| v.val.dims.last }, p.leaves.map(&:start), p.expr)
+        call.call(nm, src, [[out, 0, rows * len * 2], *p.leaves.map { |v| v.val.arg }], nt)
+        vals[name] = Val.new(out, 0, :f16, p.dims)
+      end
       # an f16 copy of a value, made on first use (a graph input or an f32 value converted on the device)
       f16 = lambda do |name|
-        materialize.call(name) if vals[name].is_a?(Pend)
+        f16_expr.call(name)
+        materialize.call(name) if lazy.call(name)
         v = vals[name]
         next v if v && v.dtype == :f16
         next vals["#{name}@f16"] if vals["#{name}@f16"]
@@ -324,8 +344,16 @@ module UopGen
       # compute a pending expression (into its graph output's slice, or the state input it replaces, when it is one)
       materialize = lambda do |name|
         p = vals[name]
+        if p.is_a?(Slc)
+          x = f32.call(p.base)
+          y = dest.call(name, p.dims, p.ni)
+          nm, src, nt = OPS.copy(p.dims, OPS.strides(x.dims), p.start, x.n, "nx_split")
+          call.call(nm, src, [y.arg, x.arg], nt)
+          next vals[name] = y
+        end
         next p unless p.is_a?(Pend)
 
+        p.leaves = p.leaves.map { |v| v.is_a?(Slc) ? f32.call(v.name) : v }
         y = dest.call(name, p.dims, p.ni)
         if p.mm
           a, b = p.mm
@@ -341,7 +369,7 @@ module UopGen
       end
       # the value as float32 (an fp16 value converted on the device; an initializer as a weight region)
       f32 = lambda do |name|
-        materialize.call(name) if vals[name].is_a?(Pend)
+        materialize.call(name) if lazy.call(name)
         v = vals[name] || graph_input.call(name) || const_val.call(name)
         raise Error, "value #{name}: not computed" unless v
         next v if %i[f32 i64].include?(v.dtype)
@@ -428,7 +456,7 @@ module UopGen
                                 [[out, 0, m * n * 2], [a.reg, a.off, m * k * 2], [cr, 0, cb], [sr, 0, sb]], [0], t)
           vals[oname] = Val.new(out, 0, :f16, a.dims[0..-2] + [n])
         when ["", "Identity"], ["", "Reshape"], ["", "Unsqueeze"], ["", "Squeeze"], ["", "Flatten"]
-          materialize.call(node.inputs[0]) if vals[node.inputs[0]].is_a?(Pend)
+          materialize.call(node.inputs[0]) if lazy.call(node.inputs[0])
           x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
           d = x.dims
           nd = case op
@@ -476,7 +504,7 @@ module UopGen
               leaves.concat(p.leaves)
               next renumber(p.expr, base)
             end
-            leaves << f32.call(x)
+            leaves << (vals[x].is_a?(Slc) ? vals[x] : f32.call(x))
             [:in, leaves.size - 1]
           end
           expr = case op
@@ -543,7 +571,7 @@ module UopGen
               al = { b: (b.off % 128).zero? && (n % 32).zero?, v: (v.off % 128).zero? && (d % 32).zero?,
                      mask: (at.mask.off % 128).zero?, out: (y.off % 128).zero? }
               nm, src, nt = OPS.attention(gq, a.dims[1] * a.dims[2], at.mask.dims[-2], a.dims[3], n, d, at.scale, aligned: al)
-              sb = OPS.attention_scratch(gq, a.dims[1] * a.dims[2], n) * 4
+              sb = OPS.attention_scratch(gq, a.dims[1] * a.dims[2], at.mask.dims[-2], n) * 4
               call.call(nm, src, [y.arg, a.arg, b.arg, at.mask.arg, v.arg, [add_region.call(sb), 0, sb]], nt, [0, 5])
               vals[oname] = y
               next
@@ -570,8 +598,13 @@ module UopGen
           call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
         when ["", "Split"]
-          x = f32.call(node.inputs[0])
+          x = vals[node.inputs[0]]
           ax = node["axis"] || 0
+          # an fp16 product split along its rows into parts only elementwise ops read: slices of it, no copy
+          slices = x.is_a?(Val) && x.dtype == :f16 && [-1, x.dims.size - 1].include?(ax) && node.outputs.all? do |o|
+            !alias_of[o] && !readers[o].empty? && readers[o].all? { |r| g.nodes[r].domain.empty? && (EW.key?(g.nodes[r].op_type) || g.nodes[r].op_type == "Sigmoid") }
+          end
+          x = f32.call(node.inputs[0]) unless slices
           ax += x.dims.size if ax.negative?
           sizes = if node.inputs[1] && !node.inputs[1].empty? then ints.call(node.inputs[1])
                   elsif node["split"] then node["split"]
@@ -584,6 +617,11 @@ module UopGen
           node.outputs.each_with_index do |o, i|
             od = x.dims.dup
             od[ax] = sizes[i]
+            if slices
+              vals[o] = Slc.new(o, node.inputs[0], x, start, od, ni)
+              start += sizes[i]
+              next
+            end
             y = dest.call(o, od, ni)
             nm, src, nt = OPS.copy(od, st, start * st[ax], x.n, "nx_split")
             call.call(nm, src, [y.arg, x.arg], nt)
@@ -591,7 +629,11 @@ module UopGen
             start += sizes[i]
           end
         when ["", "ArgMax"]
-          x = f32.call(node.inputs[0])
+          materialize.call(node.inputs[0]) if lazy.call(node.inputs[0])
+          x = vals[node.inputs[0]]
+          # an fp16 GEMM's product (the LM head's logits): the top 1 of it as it is, no float32 copy
+          top = x.is_a?(Val) && x.dtype == :f16 && (x.dims.last % 256).zero?
+          x = f32.call(node.inputs[0]) unless top
           ax = node["axis"] || 0
           raise Error, "#{node.name}: ArgMax over axis #{ax}: only the last" unless [-1, x.dims.size - 1].include?(ax)
           raise Error, "#{node.name}: select_last_index" if node["select_last_index"].to_i != 0
@@ -599,9 +641,40 @@ module UopGen
           od = node["keepdims"].to_i.zero? && !node["keepdims"].nil? ? x.dims[0..-2] : x.dims[0..-2] + [1]
           rows = x.n / x.dims.last
           out = add_region.call(rows * 8)
-          nm, src, nt = OPS.argmax(rows, x.dims.last)
+          nm, src, nt = top ? OPS.topk(rows, x.dims.last, 1, f16: true) : OPS.argmax(rows, x.dims.last)
           call.call(nm, src, [[out, 0, rows * 8], x.arg], nt)
           vals[oname] = Val.new(out, 0, :i64, od)
+        when ["", "TopK"]
+          raise Error, "#{node.name}: TopK's values output is not supported (only the indices)" unless readers[oname].empty? && !alias_of[oname]
+          raise Error, "#{node.name}: TopK largest 0" if node["largest"] == 0
+
+          k = ints.call(node.inputs[1])[0]
+          materialize.call(node.inputs[0]) if lazy.call(node.inputs[0])
+          x = vals[node.inputs[0]] # an fp16 GEMM product is read as it is
+          x = f32.call(node.inputs[0]) unless x.is_a?(Val) && x.dtype == :f16
+          ax = node["axis"] || -1
+          raise Error, "#{node.name}: TopK over axis #{ax}: only the last" unless [-1, x.dims.size - 1].include?(ax)
+
+          rows = x.n / x.dims.last
+          y = dest.call(node.outputs[1], x.dims[0..-2] + [k], ni, :i64)
+          nm, src, nt = OPS.topk(rows, x.dims.last, k, f16: x.dtype == :f16)
+          call.call(nm, src, [y.arg, x.arg], nt)
+          vals[node.outputs[1]] = y
+        when ["", "Concat"]
+          xs = node.inputs.map { |x| f32.call(x) }
+          ax = node["axis"]
+          ax += xs[0].dims.size if ax.negative?
+          raise Error, "#{node.name}: Concat of int64 values" unless xs.all? { |x| x.dtype == :f32 }
+          raise Error, "#{node.name}: Concat over axis #{ax}: only the leading one (the parts lie back to back)" unless xs[0].dims[0...ax].all?(1)
+
+          y = dest.call(oname, xs[0].dims[0...ax] + [xs.sum { |x| x.dims[ax] }] + xs[0].dims[ax + 1..], ni)
+          off = y.off
+          xs.each do |x|
+            nm, src, nt = OPS.copy(x.dims, OPS.strides(x.dims), 0, x.n, "nx_concat")
+            call.call(nm, src, [[y.reg, off, x.bytes], x.arg], nt)
+            off += x.bytes
+          end
+          vals[oname] = y
         when ["", "Cast"]
           xin = node.inputs[0]
           raise Error, "#{node.name}: Cast to #{node["to"]}: only to float or int64" unless [OM::FLOAT, OM::INT64].include?(node["to"])
@@ -612,7 +685,7 @@ module UopGen
             vals[oname] = vals[xin]
             next
           end
-          materialize.call(xin) if vals[xin].is_a?(Pend)
+          materialize.call(xin) if lazy.call(xin)
           x = vals[xin] || graph_input.call(xin) || f32.call(xin)
           if node["to"] == OM::FLOAT && x.dtype == :i64
             y = dest.call(oname, x.dims, ni)
@@ -665,10 +738,16 @@ module UopGen
           call.call(nm, src, [y.arg, [qr, 0, q.data.bytesize], [sr, 0, sc.data.bytesize], idx.arg], nt)
           vals[oname] = y
         when ["", "Expand"]
-          materialize.call(node.inputs[0]) if vals[node.inputs[0]].is_a?(Pend)
+          materialize.call(node.inputs[0]) if lazy.call(node.inputs[0])
           x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
           x = f32.call(node.inputs[0]) if x.dtype == :f16
           od = OPS.broadcast(x.dims, ints.call(node.inputs[1]))
+          # indices of ScatterElements that vary along one axis only: expanded there if at all
+          if x.dtype == :i64 && x.dims.size == od.size && od.each_index.count { |d| x.dims[d] != 1 } == 1 && !alias_of[oname] &&
+             readers[oname].all? { |r| g.nodes[r].op_type == "ScatterElements" && g.nodes[r].inputs[1] == oname }
+            vals[oname] = SlotIdx.new(x, od.each_index.find { |d| x.dims[d] != 1 }, od)
+            next
+          end
           y = dest.call(oname, od, ni, x.dtype)
           nm, src, nt = OPS.expand(x.dims, od, x.dtype == :i64 ? "long long" : "float")
           call.call(nm, src, [y.arg, x.arg], nt)
@@ -680,7 +759,7 @@ module UopGen
 
           x = f32.call(node.inputs[0])
           idx = vals[node.inputs[1]] || graph_input.call(node.inputs[1])
-          raise Error, "#{node.name}: ScatterElements indices #{idx&.dtype}: int64 needed" unless idx && idx.dtype == :i64
+          raise Error, "#{node.name}: ScatterElements indices: int64 needed" unless idx && (idx.is_a?(SlotIdx) || idx.dtype == :i64)
 
           upd = f32.call(node.inputs[2])
           raise Error, "#{node.name}: indices #{idx.dims.inspect} and updates #{upd.dims.inspect} differ" unless idx.dims == upd.dims
@@ -693,7 +772,18 @@ module UopGen
             nm, src, nt = OPS.copy(x.dims, OPS.strides(x.dims), 0, x.n, "nx_copy")
             call.call(nm, src, [y.arg, x.arg], nt)
           end
-          nm, src, nt = OPS.scatter_elements(x.dims, upd.dims, ax)
+          if idx.is_a?(SlotIdx) && idx.axis == ax && x.dims.each_index.all? { |d| d == ax || x.dims[d] == upd.dims[d] }
+            nm, src, nt = OPS.scatter_slots(x.dims, upd.dims, ax)
+            idx = idx.val
+          else
+            if idx.is_a?(SlotIdx)
+              e = Val.new(add_region.call(idx.dims.reduce(1, :*) * 8), 0, :i64, idx.dims)
+              nm, src, nt = OPS.expand(idx.val.dims, idx.dims, "long long")
+              call.call(nm, src, [e.arg, idx.val.arg], nt)
+              idx = e
+            end
+            nm, src, nt = OPS.scatter_elements(x.dims, upd.dims, ax)
+          end
           call.call(nm, src, [y.arg, idx.arg, upd.arg], nt)
           vals[oname] = y
         else
@@ -703,7 +793,7 @@ module UopGen
 
       # each output in its slice: copied there (or converted from fp16) unless its kernel wrote it in place
       state = []
-      vals.keys.each { |k| materialize.call(k) if vals[k].is_a?(Pend) && alias_of[k] }
+      vals.keys.each { |k| materialize.call(k) if lazy.call(k) && alias_of[k] }
       g.outputs.each_with_index do |y, oi|
         n = y.dims.reduce(1, :*)
         nb = n * out_esz[y.name]

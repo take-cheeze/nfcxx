@@ -54,9 +54,19 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
     resolution beside the row's largest weight, 1. A row masked entirely takes every block, as the three kernels do. On the
     Q8B, PLaMo 3's layer (4 key heads of 6 query heads, 8 rows, 256 slots): 425 us as three kernels; fused 112 us over a
     28-key prefix, 324 us with every key open. Values per query head fall back to the three kernels.
+    With 512 keys or more (a cache several sequences share), neighbouring query rows leave different blocks open, so a tile
+    is one mask row's query heads over a list of that row's open blocks. PLaMo 3, 32 rows of 32 sequences over 2048 slots:
+    3.95 -> 1.45 ms a layer, the same bits. The mask scan reads its result back once per 32 blocks: a scalar read of a
+    vector just stored stalls, and one per block cost 0.9 ms.
   - `ScatterElements` (reduction none) and `Expand`, element by element. A scatter that makes a state's next value writes
     only the updated elements into the state's region (the node itself may read the state): a KV cache's new rows instead of
     `past * keep + new @ wsel` over the whole cache (89 us a layer's write for PLaMo 3's 256 slots, 30 us as a scatter).
+    When the indices are an `Expand` of a 1-D list of slots along the scatter's axis, the kernel reads the list itself and
+    copies whole runs; other indices are expanded and take the element loop.
+  - `Split` of an int4 GEMM's fp16 product along its rows, when only elementwise ops read the parts and only int4 GEMMs read
+    the result: one fp16 -> fp16 kernel reads the parts in place (PLaMo 3's `gate | up`). Any other reader gets float32 copies.
+  - `TopK` over the last axis, the indices only: float bits compared as integers, k max / min pairs a lane, then a second pass
+    for the elements at or above the k-th largest (24 x 107520, k = 4: 0.46 ms). `ArgMax` of an fp16 product is its k = 1. `Concat` along the leading axis.
   - The elementwise vector loop unrolls by 4: an exp or reciprocal is a long chain of dependent qf32 ops, and four
     independent vectors interleave (PLaMo 3's SiLU * up over 8 x 10240: 179 -> 95 us).
   - `Transpose` and `Split` as copies; `Reshape Unsqueeze Squeeze Flatten Identity` as views.
