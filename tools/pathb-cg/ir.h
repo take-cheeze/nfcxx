@@ -191,6 +191,7 @@ struct Fn {
 
 struct Options {
   bool unwind = true, pic = false;
+  bool nosib = false;            // -S: no tail calls
   bool nofp = false;             // -n: no SSE register where the function has no float
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats

@@ -1007,7 +1007,7 @@ struct Sel {
   }
 
   bool tailcall(const Blk &b) {
-    if (b.jt != Jret || f.ehtab || allocs || mf.guard || b.ins.empty() || f.rettype >= 0) return false;
+    if (m.opt.nosib || b.jt != Jret || f.ehtab || allocs || mf.guard || b.ins.empty() || f.rettype >= 0) return false;
     size_t n = b.ins.size();
     while (n && b.ins[n - 1].op == Nop) n--;
     if (!n || b.ins[n - 1].op != Call) return false;

@@ -111,6 +111,7 @@ stores under a condition, and elements of two sizes (`int` to `double`). Those s
   values at the bottom.
 - `-n`: values move between slots without `%xmm15`; a cycle of them is resolved with pushes and pops.
 - `-A`: the address of a symbol is an immediate.
+- `-S`: no tail calls (`-fno-optimize-sibling-calls`).
 
 ## Checks
 

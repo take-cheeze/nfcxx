@@ -25,7 +25,7 @@ FN(reflect_apply) {
   StateImpl& I = *S.I;
   if (!I.is_callable(a[0])) return S.error("TypeError", "Reflect.apply: the target is not callable");
   if (a[2].t != T_OBJ) return S.error("TypeError", "CreateListFromArrayLike called on non-object");
-  std::vector<Value> args;
+  Values args;
   Value lv, r;
   double len;
   TRY(I.get(a[2], I.a_length, lv));
@@ -55,7 +55,7 @@ FN(reflect_construct) {
   if (!is_constructor(I, a[0])) return S.error("TypeError", "Reflect.construct: the target is not a constructor");
   if (!is_constructor(I, nt)) return S.error("TypeError", "Reflect.construct: newTarget is not a constructor");
   if (a[1].t != T_OBJ) return S.error("TypeError", "CreateListFromArrayLike called on non-object");
-  std::vector<Value> args;
+  Values args;
   Value lv, r;
   double len;
   TRY(I.get(a[1], I.a_length, lv));
@@ -223,7 +223,7 @@ FN(reflect_setPrototypeOf) {
   if (!o->extensible || o == I.object_proto) return NRes::ret(Value::boolean(false));
   for (Object* q = p; q && !q->is_proxy; q = q->proto)
     if (q == o) return NRes::ret(Value::boolean(false));
-  o->proto = p;
+  I.set_proto_of(o, p);
   return NRes::ret(Value::boolean(true));
 }
 

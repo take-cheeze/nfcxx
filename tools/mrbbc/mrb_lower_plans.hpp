@@ -23,6 +23,19 @@ bool core_class_scope(const Shared &sh, const mrb::Irep &irep) {
   return false;
 }
 
+// Whether irep is code of a module in a program with a subclass of Array, String or Hash, which may include it: its self may be
+// a core value.
+bool core_mixin_scope(const Shared &sh, const mrb::Irep &irep) {
+  if (sh.hash_subclass_bodies.empty()) return false;
+  const auto it = sh.lexical.find(&irep);
+  if (it == sh.lexical.end() || it->second.empty()) return false;
+  for (const mrb::Irep *body : sh.module_bodies) {
+    const auto b = sh.lexical.find(body);
+    if (b != sh.lexical.end() && b->second == it->second) return true;
+  }
+  return false;
+}
+
 // The last segment of a cref ("Outer::Inner", "A|B": "Inner", "B"): the name a superclass constant gives.
 std::string cref_last(const std::string &cref) {
   const std::size_t at = cref.find_last_of(":|");
@@ -1839,7 +1852,6 @@ struct RomVal {
 // defines once is that definition's value (rom_def_at).
 bool rom_consts_stable(Shared &sh) {
   if (sh.rom_consts_ok >= 0) return sh.rom_consts_ok != 0;
-  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
   bool ok = sh.root != nullptr && !g_module_mode && !sh.private_constants;
   for (const char *hook : {"const_missing", "remove_const", "const_set"})
     if (sh.defined.count(hook) != 0 || sh.in_class.count(hook) != 0 || sh.top.count(hook) != 0) ok = false;
@@ -1848,10 +1860,8 @@ bool rom_consts_stable(Shared &sh) {
   while (ok && !todo.empty()) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
-    for (const mrb::Insn &in : decode_lowered(*irep)) {
-      if (is_send(in.op) && banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0)
-        ok = false;
-    }
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) ok = ok && const_rebind(*irep, insns, i).empty();
     for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
   }
   if (ok) {
@@ -5737,7 +5747,8 @@ EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
 // site's safe bool says whether it is a method that keeps nothing it is passed, prod whether it hands back what it owns.
 bool esc_has_site(const Ctx &c) { return c.esc != nullptr && c.esc->sites.count(c.pc) != 0; }
 
-void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n) {
+// (known: the method's number when the site has proved it, and id is not read)
+void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n, int known) {
   if (c.esc == nullptr) return;
   const auto it = c.esc->sites.find(c.pc);
   if (it == c.esc->sites.end() || !it->second.call.guarded || it->second.call.name != name || it->second.call.a != a ||
@@ -5745,10 +5756,29 @@ void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsig
     return;
   const EscSite &s = it->second;
   auto test = [&](const std::vector<int> &ids, const std::string &var) {
-    emit_id_in(c, id, ids, esc_set(var, true));
+    if (known < 0) emit_id_in(c, id, ids, esc_set(var, true));
+    else if (std::find(ids.begin(), ids.end(), known) != ids.end()) c.line(esc_set(var, true));
   };
   if (s.tracked) test(s.safe, s.safe_var);
   if (!s.prod_var.empty()) test(s.prod, s.prod_var);
+}
+
+// The hook of a builtin that CORE_FIRST runs on a core value: with small Integers for arguments the site passes no instance,
+// so none is kept. (A closure's call runs code of the program.)
+void esc_core_hook(Ctx &c, const std::string &name, unsigned a, unsigned n) {
+  if (c.esc == nullptr || name == "call") return;
+  const auto it = c.esc->sites.find(c.pc);
+  if (it == c.esc->sites.end() || !it->second.call.guarded || !it->second.tracked || it->second.call.name != name ||
+      it->second.call.a != a || it->second.call.n != n)
+    return;
+  std::string close;
+  for (unsigned i = 1; i <= n; ++i) {
+    const std::string w = load_word(c, c.reg(a + i)), is = c.fresh();
+    c.line("(let " + is + " bool " + word_is_int(c, w) + ")");
+    c.line("(if " + is + " (then");
+    close += "))";
+  }
+  c.line(esc_set(it->second.safe_var, true) + close);
 }
 
 // The new of R[a] with n arguments (no keywords, no splat) when the program has a simple initializer of that arity: the
@@ -7389,6 +7419,16 @@ struct AryIncState {
   std::string strs_item;
   bool strs_frozen = false;
 };
+// PIECE: a String that is made only to be appended or added by the next instruction (piece_next in lower_irep). `at` is that
+// instruction; `done` the label past it, where the runtime's in-place form goes when it answered; item and len the literal of
+// a STRCAT, which has no other form.
+struct Piece {
+  enum Op { kNone, kStrcat, kAppend, kChr, kAdd };
+  std::size_t at = SIZE_MAX;
+  std::string done, item;
+  std::size_t len = 0;
+};
+
 // CHR_EQ: a GETIDX or GETIDX0 whose value is only compared with a String literal (== or !=) or asked for by include? right
 // after. For a String and an Integer in range no String of one character is made: `var` holds the byte (0 to 255), and the
 // operator at `at` compares it. It is negative when the GETIDX gave its value as usual (another receiver or index, nil).
