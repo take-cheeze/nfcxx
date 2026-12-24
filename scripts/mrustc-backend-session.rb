@@ -23,7 +23,7 @@ load File.join(ROOT, "scripts", "pathb-ssa-build")
 load File.join(ROOT, "scripts", "monomir-to-pathb.rb")
 %w[monomir-std monomir-scalarize monomir-loops monomir-inline monomir-drops
    monomir-alloc monomir-offset monomir-vector monomir-copies monomir-loads
-   monomir-bytes monomir-function-cache].each do |mod|
+   monomir-bytes monomir-asm monomir-function-cache].each do |mod|
   require File.join(ROOT, "scripts", mod)
 end
 MONOMIR_MAIN = method(:main)

@@ -114,7 +114,7 @@ def key(tmp, src, compiler, std, assembler, args, cache = nil)
   files = [assembler, qbe, __FILE__, "scripts/mrustc-monomir.sh",
            "scripts/monomir-to-pathb.rb", "scripts/monomir-scalarize.rb", "scripts/monomir-loops.rb", "scripts/monomir-inline.rb", "scripts/monomir-drops.rb",
            "scripts/monomir-alloc.rb", "scripts/monomir-offset.rb",
-           "scripts/monomir-vector.rb", "scripts/monomir-copies.rb", "scripts/monomir-loads.rb", "scripts/monomir-bytes.rb",
+           "scripts/monomir-vector.rb", "scripts/monomir-copies.rb", "scripts/monomir-loads.rb", "scripts/monomir-bytes.rb", "scripts/monomir-asm.rb",
            "scripts/monomir-std.rb", "scripts/monomir-function-cache.rb", "scripts/monomir-parallel.rb", "scripts/monomir-preload.rb", "scripts/pathb-ssa-build"]
   files << ENV["MRUSTC_PARTIAL_LD"] if ENV["MRUSTC_PARTIAL_LD"]
   files.concat(Dir["scripts/pathb-*.rb"])

@@ -4079,6 +4079,7 @@ end
 
   ASM_FLAG_CONDS = %w[a ae b be c e z g ge l le o p s na nae nb nbe nc ne ng nge nl nle no np ns nz pe po].freeze
   ASM_NOREG = %w[imm sym msym].freeze
+  ASM_HIGH = { "rax" => "ah", "rbx" => "bh", "rcx" => "ch", "rdx" => "dh" }.freeze # the names of the second byte (%h)
 
   # An operand's text in the template: letter is the modifier (b w k q c P n a, or empty).
   def self.asm_operand_text(o, reg, letter)
@@ -4102,6 +4103,7 @@ end
     end
     return "(%#{reg})" if o[:code] == "m" || letter == "a"
     return "%#{reg}" if o[:code] == "x"
+    return "%#{ASM_HIGH.fetch(reg) { raise QbeUnsupported, "asm: no second byte of #{reg}" }}" if letter == "h"
     raise QbeUnsupported, "asm: modifier %#{letter} on a register" if letter == "c" || letter == "P" || letter == "n"
 
     size = { "b" => 1, "w" => 2, "k" => 4, "q" => 8 }.fetch(letter) { o[:size] }
@@ -4431,8 +4433,11 @@ end
     [sym, lines.join("\n") + "\n"]
   end
 
+  # A code may also be a register's own name (r8, xmm3: Rust's operands name them), or Q, one of the four registers that
+  # have a name for their second byte.
   def self.asm_block(hex, ops, clobbers = [], labels = [], section = nil)
     tpl = [hex].pack("H*")
+    codes = ops.map { |o| o[:code] }
     regs = Array.new(ops.size)
     used = {}
     clob = {}
@@ -4443,20 +4448,32 @@ end
       clob[r] = true
     end
     ops.each_with_index do |o, i|
-      next unless (r = ASM_FIXED[o[:code]])
+      if o[:code].start_with?("xmm")
+        regs[i] = o[:code]
+        o[:code] = "x"
+      end
+      next unless (r = ASM_FIXED[o[:code]] || (ASM_REGS.key?(o[:code]) ? o[:code] : nil))
 
       regs[i] = r
       used[r] = true
     end
-    xfree = ASM_XMM.dup
+    xfree = ASM_XMM.reject { |x| regs.include?(x) }
     ops.each_with_index do |o, i|
-      next unless o[:code] == "x"
+      next unless o[:code] == "x" && regs[i].nil?
 
       raise QbeUnsupported, "asm: more SSE operands than registers" if xfree.empty?
 
       regs[i] = xfree.shift
     end
     free = ASM_POOL.reject { |r| used[r] || clob[r] }
+    ops.each_with_index do |o, i|
+      next unless o[:code] == "Q"
+
+      regs[i] = free.find { |r| ASM_HIGH.key?(r) }
+      raise QbeUnsupported, "asm: more operands than registers" if regs[i].nil?
+
+      free.delete(regs[i])
+    end
     ops.each_with_index do |o, i|
       next if regs[i] || tied_code?(o[:code]) || ASM_NOREG.include?(o[:kind])
       raise QbeUnsupported, "asm: more operands than registers" if free.empty?
@@ -4498,7 +4515,7 @@ end
       end
       # %[MODIFIER](DIGITS | [NAME]) at i
       j = i + 1
-      letter = %w[b w k q c P n a l].include?(tpl[j]) ? tpl[j] : ""
+      letter = %w[b h w k q c P n a l].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
       idx = nil
       if tpl[j] == "["
@@ -4540,7 +4557,7 @@ end
     end
     parts << body
     flat = parts.map { |x| x.is_a?(Array) ? "<L#{x[0]}>" : x }.join
-    digest = sha1_hex("#{hex}|#{ops.map { |o| [o[:kind], o[:code], o[:size]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}|#{flat}|#{section}")[0, 12]
+    digest = sha1_hex("#{hex}|#{ops.each_with_index.map { |o, k| [o[:kind], codes[k], o[:size]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}|#{flat}|#{section}")[0, 12]
     sym = "__pathb_asm_#{digest}"
     body = parts.map { |x| x.is_a?(Array) ? ".L#{sym}_#{x[0]}" : x }.join
     # Windows x64 (PE): a COMDAT section, no symbol type or size; the block is in %rcx, %rsi and %rdi are the caller's too, and a

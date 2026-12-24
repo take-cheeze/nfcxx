@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD; work=$root/build/mrustc; src=$work/src
 url=${MRUSTC_REPO:-https://github.com/take-cheeze/mrustc}
-tree=27918f974caa8d589a6e03e549ccc85d56d09215
+tree=f145b546ae1269453a0354bddc95a8c0ad5b0bfe
 jobs=${PARLEVEL:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}
 
 if [ "${FORCE:-}" != 1 ] && [ "$(cat "$work/built-tree" 2>/dev/null)" = "$tree" ] && [ -x "$src/bin/mrustc" ] && [ -f "$src/output-1.90.0/libstd.rlib.o" ]; then

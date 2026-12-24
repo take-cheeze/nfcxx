@@ -1,3 +1,11 @@
+diff --git a/src/hir/asm.hpp b/src/hir/asm.hpp
+index 5c73fdb5..e133d7db 100644
+--- a/src/hir/asm.hpp
++++ b/src/hir/asm.hpp
+@@ -172,2 +172,3 @@ namespace AsmCommon {
+             , att_syntax(0)
++            , naked(0)
+         {
 diff --git a/src/hir/deserialise.cpp b/src/hir/deserialise.cpp
 index de124f6d..e563c220 100644
 --- a/src/hir/deserialise.cpp
@@ -40,6 +48,16 @@ index de124f6d..e563c220 100644
 +    return rv;
 +}
 +
+diff --git a/src/hir/from_ast_expr.cpp b/src/hir/from_ast_expr.cpp
+index 80c271bf..3835467a 100644
+--- a/src/hir/from_ast_expr.cpp
++++ b/src/hir/from_ast_expr.cpp
+@@ -130,3 +130,4 @@ struct LowerHIR_ExprNode_Visitor:
+                 ASSERT_BUG(v.span(), e, "Missing node for ASM Const");
+-                params.push_back( lower(e) );
++                // (nfcxx) evaluated as `const { ... }` is
++                params.push_back( ::HIR::ExprNodeP(new ::HIR::ExprNode_ConstBlock(v.span(), lower(e))) );
+                 }
 diff --git a/src/hir/main_bindings.hpp b/src/hir/main_bindings.hpp
 index 84215fbe..c5340bdf 100644
 --- a/src/hir/main_bindings.hpp
@@ -166,6 +184,48 @@ index 6ac4813c..819fe36c 100644
 +struct CachedFunction;
 +extern void ConvertHIR_BindInstances(const ::HIR::Crate& crate, const ::std::vector<CachedFunction*>& fcns);
  extern void ConvertHIR_ResolveUFCS_SortImpls(::HIR::Crate& crate);
+diff --git a/src/mir/cleanup.cpp b/src/mir/cleanup.cpp
+index b1684ae8..6031aea1 100644
+--- a/src/mir/cleanup.cpp
++++ b/src/mir/cleanup.cpp
+@@ -1145,3 +1145,9 @@ void MIR_Cleanup(const StaticTraitResolve& resolve, const ::HIR::ItemPath& path,
+                     TU_MATCH_HDRA( (p), { )
+-                    TU_ARMA(Const, v) {}
++                    TU_ARMA(Const, v) {
++                        // (nfcxx) the value of a named or computed constant, when it is known
++                        auto value = ::MIR::Param::make_Constant( v.clone() );
++                        MIR_Cleanup_Param(state, mutator, value);
++                        if( value.is_Constant() )
++                            v = ::std::move(value.as_Constant());
++                        }
+                     TU_ARMA(Sym, v) {}
+diff --git a/src/mir/from_hir.cpp b/src/mir/from_hir.cpp
+index eea83e92..fc9c5dd1 100644
+--- a/src/mir/from_hir.cpp
++++ b/src/mir/from_hir.cpp
+@@ -601,6 +601,19 @@ namespace {
+                     // This constant needs to have been evaluated fully (so a `MIR::Constant` can be created)
++                    // (nfcxx) An inline const block, which is a path to the constant by now: the constant itself, whose value
++                    // the MIR's clean-up puts in its place.
++                    const auto* inner = &*e;
++                    if( const auto* block = dynamic_cast<const ::HIR::ExprNode_ConstBlock*>(inner) )
++                        inner = &*block->m_inner;
++                    if( const auto* path = dynamic_cast<const ::HIR::ExprNode_PathValue*>(inner) )
++                    {
++                        if( path->m_target == ::HIR::ExprNode_PathValue::CONSTANT )
++                        {
++                            ent.params.push_back(MIR::AsmParam::make_Const( ::MIR::Constant::make_Const({box$(path->m_path.clone())}) ));
++                            continue ;
++                        }
++                    }
+                     this->visit_node_ptr(e);
+-                    auto param = m_builder.get_result_in_param(e->span(), e->m_res_type);
+-                    if( param.is_Constant() )
+-                        ent.params.push_back(MIR::AsmParam::make_Const( std::move(param.as_Constant()) ));
++                    auto value = m_builder.get_result(e->span());
++                    if( value.is_Constant() )
++                        ent.params.push_back(MIR::AsmParam::make_Const( std::move(value.as_Constant()) ));
+                     else
 diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
 index 67c0e14b..fdc7d877 100644
 --- a/src/mir/optimise.cpp
@@ -837,6 +897,22 @@ index 67c0e14b..fdc7d877 100644
 +    }
 +
      const size_t  MAX_ITERATIONS = 5; // TODO: Tune this.
+diff --git a/src/resolve/absolute.cpp b/src/resolve/absolute.cpp
+index adbe9c4c..fa031201 100644
+--- a/src/resolve/absolute.cpp
++++ b/src/resolve/absolute.cpp
+@@ -2403,2 +2403,11 @@ void Resolve_Absolute_ExprNode(Context& context,  ::AST::ExprNode& node)
+         }
++        // (nfcxx) asm!'s `sym` operands are paths of values
++        void visit(AST::ExprNode_Asm2& node) override {
++            for(auto& v : node.m_params)
++            {
++                if( auto* e = v.opt_Sym() )
++                    Resolve_Absolute_Path(this->context, node.span(), Context::LookupMode::Variable, *e);
++            }
++            AST::NodeVisitorDef::visit(node);
++        }
+         void visit(AST::ExprNode_CallMethod& node) override {
 diff --git a/src/trans/main_bindings.hpp b/src/trans/main_bindings.hpp
 index e5fd4c6b..eca958f5 100644
 --- a/src/trans/main_bindings.hpp

@@ -168,7 +168,7 @@ module NfcxxMrbbc
                build: %w[scripts/monomir-no-cache.rb scripts/monomir-std.rb scripts/monomir-scalarize.rb
                          scripts/monomir-loops.rb scripts/monomir-inline.rb scripts/monomir-drops.rb
                          scripts/monomir-alloc.rb scripts/monomir-offset.rb scripts/monomir-vector.rb
-                         scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb
+                         scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb scripts/monomir-asm.rb
                          scripts/monomir-to-pathb.rb],
                stale: [], status: false, script: "monomir-to-pathb.rb"),
   ].freeze

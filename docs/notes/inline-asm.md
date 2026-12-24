@@ -194,3 +194,27 @@ Path B (`NFCXX_BACKEND=pathb`, be/nfcxx_ir.c `ir_asm_general`) lowers asm to `(a
 - A `"m"` operand that EDG folded to a constant (a `static const u16 ds = 0x18`) is read from a stack copy.
 
 The plain qbe backend (cproc) does not inline, so the same file stays an `XFAIL-qbe` there.
+
+## Rust's `asm!` (the monomir route)
+
+`scripts/monomir-asm.rb` reads the `ASM2 (...)` statement of mrustc's monomir dump and `emit_asm`
+(`scripts/monomir-to-pathb.rb`) prints it as `(asm-block ...)`, with the same helpers as C's. The program aborts where it
+reaches a form that is not translated, and the build names it (`not translated: asm!`).
+
+- Each operand that is written has a cell of eight bytes: its input is stored there, the block's operand is the cell, and
+  its output is copied to its place after the block. So `inout(reg) a => b`, `=> _` and `out(reg) _` need no form of their own.
+- Classes: `reg`, `reg_abcd` (code `Q`), `reg_byte` and `xmm_reg` of integers, pointers, `f32` and `f64`; the names of the
+  general registers but `r11`, `rbp` and `rsp`, and `xmm0`-`xmm15`. A register's own name is a code of the block's
+  (`r8`, `xmm3`), beside C's letters. `out("r11") _`, and a discarded vector or mask register, is a clobber or nothing.
+- An operand without a modifier is the 64-bit register, or the byte of `reg_byte`, whatever its type is, as in rustc; `:e`
+  `:x` `:l` `:h` `:r` are GNU's `k` `w` `b` `h` `q`.
+- The text is Intel's syntax unless `options(att_syntax)`: it stands between `.intel_syntax noprefix` and `.att_syntax
+  prefix`. (The assembler takes the helper's `%rax` in either.) `const` and `sym` operands are bare in both.
+- `options(noreturn)` ends the block in the dump. The other options only allow what a call of a helper does not need.
+- The rewrites of the MIR look for what an `ASSIGN` or a `CALL` writes. A function with an `asm!` is not given to them.
+- mrustc: `sym` paths are resolved, and a `const` operand is evaluated as an inline `const { }` block
+  (`scripts/mrustc-instances.patch`). It refuses `clobber_abi` and `label` operands.
+- Not translated: vectors (`__m128`), `MaybeUninit` operands, `ymm`/`zmm`/`kreg`/x87 operands, `global_asm!` (mrustc stops
+  there) and any target but x86-64.
+
+`tests/mrustc/asm.rs`, `asm_forms.rs` and `asm_edges.rs` (`run-monomir.sh`); rustc prints the same for the last two.

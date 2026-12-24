@@ -771,6 +771,93 @@ def place_load(expr, types, locals, params, param_reg, stmts, regi)
   ["%#{r}", pt, regi]
 end
 
+# asm! (scripts/monomir-asm.rb): each operand that is written has a cell of its own, which the block writes and which is
+# copied to the place after it, so an operand may be read from one place and written to another, or be discarded. The next
+# register, or nil, with nothing added, when the statement is not translated.
+def emit_asm(line, types, locals, params, param_reg, stmts, regi, pathb_ret)
+  asm = MonomirAsm.parse(line)
+  return nil unless asm
+
+  scalar = lambda do |place|
+    ty = place_type(place, types, locals, params)
+    pt = ty && rust_type_to_pathb(ty, types)
+    size = ty ? type_size_align(ty, types)[0] : 0
+    pt && !pt.start_with?("(struct", "(array") && pt != "void" && [1, 2, 4, 8].include?(size) ? [pt, size] : nil
+  end
+  before = stmts.size
+  numbers = []
+  operands = []
+  clobbers = []
+  results = []
+  fail = lambda do
+    stmts.pop(stmts.size - before)
+    nil
+  end
+  asm[:params].each do |param|
+    if param[:kind] == "const"
+      numbers << operands.size
+      operands << "(opnd imm \"i\" 8 (const long #{param[:value]}))"
+      next
+    elsif param[:kind] == "sym"
+      name = pb_sym(param[:value])
+      numbers << operands.size
+      operands << "(opnd sym \"i\" 8 #{$statics_names && $statics_names.include?(param[:value]) ? "@" : "&"}\"#{name}\")"
+      next
+    elsif param[:clobber] && (param[:code].nil? || MonomirAsm::REGS[param[:code]] || param[:code].start_with?("xmm"))
+      numbers << nil
+      clobbers << param[:code] if param[:code] && !param[:code].start_with?("xmm")
+      next
+    end
+    input = output = nil
+    if param[:input]
+      pt = operand_pt(param[:input], types, locals, params)
+      literal = param[:input].match?(/\A(?:[+-]?\d+ \w+|true|false|[+-]?0x\h\.\h*p[+-]?\d+ f\d+)\z/)
+      size = literal ? { "f32" => 4, "u32" => 4, "i32" => 4, "u16" => 2, "i16" => 2, "u8" => 1, "i8" => 1, "true" => 1, "false" => 1 }.fetch(param[:input][/\w+\z/], 8) : (scalar.call(param[:input]) || [nil, 0])[1]
+      return fail.call if pt.nil? || size == 0 || param[:input].match?(/ [iu]128\z/)
+
+      input, regi = load_operand(param[:input], types, locals, params, param_reg, stmts, regi)
+    end
+    if param[:output]
+      output = param[:output] == "RETURN" ? [pathb_ret, 0] : scalar.call(param[:output])
+      return fail.call if output.nil? || output[0] == "void" || output[0].start_with?("(struct", "(array")
+    end
+    written = param[:dir] != "in" && (param[:output] || param[:input].nil?)
+    # a fixed register's name stands for its 64 bits, and so does a discarded operand's cell
+    numbers << operands.size
+    if written
+      out_size = output && output[1] > 0 ? output[1] : 8
+      out_size = size if size && size > out_size
+      cell = "asmtmp#{($lit_slots ||= []).size}"
+      $lit_slots << "(slot #{cell.inspect} unsigned_long 8 8)"
+      if input
+        # (the cell is read whole when the types of the two places differ in size)
+        stmts << "(store unsigned_long $#{cell.inspect} (const unsigned_long 0))" if size != out_size
+        stmts << "(store #{pt} $#{cell.inspect} #{input})"
+      end
+      operands << "(opnd #{input ? "inout" : "out"} #{param[:code].inspect} #{out_size} $#{cell.inspect})"
+      results << [cell, param[:output], output[0]] if param[:output]
+    else
+      operands << "(opnd in #{param[:code].inspect} #{size} #{input})"
+    end
+  end
+  text = MonomirAsm.template(asm, numbers)
+  return fail.call unless text
+
+  stmts << "(asm-block \"#{text.unpack1("H*")}\" #{(operands + clobbers.map { |c| "(clobber #{c.inspect})" }).join(" ")})".sub(" )", ")")
+  results.each do |cell, place, pt|
+    value = regi
+    regi += 1
+    stmts << "(let %#{value} #{pt} (load #{pt} $#{cell.inspect}))"
+    if place == "RETURN"
+      $ret_reg = value
+      stmts << "(store #{pt} $\"retval\" %#{value})"
+    else
+      regi = store_place(place, "%#{value}", pt, types, locals, params, param_reg, stmts, regi)
+    end
+  end
+  regi
+end
+
 def store_place(expr, val, vty, types, locals, params, param_reg, stmts, regi)
   addr, fty, regi = place_addr(expr, types, locals, params, param_reg, stmts, regi, true)
   sz = 8
@@ -4570,6 +4657,7 @@ require_relative "monomir-vector" unless $borrow
 require_relative "monomir-copies" unless $borrow
 require_relative "monomir-loads" unless $borrow
 require_relative "monomir-bytes" unless $borrow
+require_relative "monomir-asm" unless $borrow
 functions = []
 memo_scan(src, MONOMIR_RE_FN_BODY).each do |header, body|
   # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
@@ -4635,8 +4723,12 @@ end
 # that only moves its enums is checked.
 enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| t[:drop] } : []
 
-MonomirLoops.specialize(functions, statics, types) unless $borrow
-MonomirInline.fuse(functions, types) unless $borrow
+# (The rewrites of the MIR see what an ASSIGN or a CALL writes, not what an asm! does: a function with one is not theirs.)
+plain = functions.reject { |fn| fn[:body] && fn[:body].include?("\t\tASM") }
+plain_count = plain.size
+MonomirLoops.specialize(plain, statics, types) unless $borrow
+MonomirInline.fuse(plain, types) unless $borrow
+functions.concat(plain.drop(plain_count))
 drop_plans = MonomirDrops.plans(functions, types) unless $borrow
 MonomirAlloc.prune(drop_plans, functions) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
@@ -4736,7 +4828,8 @@ lower_one = lambda do |fn|
     lines << cached
     next
   end
-  unless $borrow
+  rewrites = !$borrow && !body.include?("\t\tASM")   # (as above: not in a function with an asm!)
+  if rewrites
     body = MonomirScalarize.fold_linear_arrays(body, params)
     body = MonomirScalarize.scalarize_enums(body, types)
     body = MonomirScalarize.scalarize_pairs(body, types)
@@ -4756,11 +4849,13 @@ lower_one = lambda do |fn|
     blocks[num] = content
   end
 
-  unless $borrow
+  native_scan = ENV["MRUSTC_MONOMIR_BSF"] == "1"
+  negative_offsets = {}
+  byte_scans = {}
+  if rewrites
     blocks.merge!(MonomirLoops.unroll_bytes(blocks, locals))
     MonomirVector.batch_push(blocks, locals)
     MonomirVector.unroll(blocks, locals, params)
-    native_scan = ENV["MRUSTC_MONOMIR_BSF"] == "1"
     byte_scans = MonomirScalarize.byte_scans(blocks) unless native_scan
     MonomirScalarize.forward_known_arms(blocks, locals, forwarders)
     MonomirScalarize.thread_enum_moves(blocks, locals)
@@ -4894,8 +4989,8 @@ lower_one = lambda do |fn|
     stmts << "(store bool $\"df#{d}\" (const bool #{dfinit.fetch(d, 0) != 0 ? 1 : 0}))"
   end
   clear_regs = [0]   # the next number of clear_stores' temporary registers, unique over the function
-  clear_sites = MonomirScalarize.clear_sites(blocks, successors) unless $borrow
-  overwritten = MonomirScalarize.overwritten_enums(blocks, successors, locals, types) unless $borrow
+  clear_sites = rewrites ? MonomirScalarize.clear_sites(blocks, successors) : {}
+  overwritten = rewrites ? MonomirScalarize.overwritten_enums(blocks, successors, locals, types) : {}
   deferred_clears = Hash.new { |h, k| h[k] = [] }
   locals.each do |n, t|
     sz, align = type_size_align(t, types)
@@ -5360,9 +5455,12 @@ lower_one = lambda do |fn|
         stmts << "(unreachable)"
       elsif ln.start_with?("INCOMPLETE")
         stmts << "(unreachable)"
+      elsif !$borrow && ln.start_with?("ASM2 ") &&
+            (after_asm = emit_asm(ln, types, locals, params, param_reg, stmts, regi, pathb_ret))
+        regi = after_asm
       elsif !$borrow
-        # Inline assembly (ASM, ASM2), or a statement this does not know: as an intrinsic that is not translated, the
-        # build says so and the program stops where it is reached. (It was left out without a word: wrong results.)
+        # An asm! of a form that is not translated, or a statement this does not know: as an intrinsic that is not
+        # translated, the build says so and the program stops where it is reached.
         kind = ln[/\A\w+/].to_s
         ($unknown_intrinsics ||= {})[kind.start_with?("ASM") ? "asm!" : "the statement #{kind}"] = true
         stmts << "(eval (call void &\"abort\"))"
@@ -5385,7 +5483,7 @@ lower_one = lambda do |fn|
     end
   end
 
-  if $agg_ret && !$borrow
+  if $agg_ret && rewrites
     MonomirCopies.forward(stmts, body, rsz0, ret, local_pairs, params)
     forwarded = MonomirScalarize.forward_return(stmts, rsz0, body, ret)
     slot_lines.reject! { |slot| slot.start_with?("(slot #{forwarded.inspect} ") } if forwarded

@@ -1,1 +1,0 @@
-The Rust route no longer leaves inline assembly out without a word, which gave wrong results: a build with an `asm!` says that it is not translated, and the program aborts where one is reached, as for an intrinsic that is not translated. `tests/mrustc/run.sh`, which had the only test of it and ran the C route that is gone, is removed; `run-monomir.sh` runs its other programs.

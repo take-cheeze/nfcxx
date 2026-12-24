@@ -87,13 +87,33 @@ if scripts/mrustc-monomir.sh -O tests/mrustc/masked_sum.rs -o "$tmp/masked_sum" 
 else
   bad masked_sum "optimized slice reduction"
 fi
-# Inline assembly is not translated: the build says so, and the program stops there and prints no wrong result.
-if scripts/mrustc-monomir.sh tests/mrustc/asm.rs -o "$tmp/asm" 2>"$tmp/asm.log" && grep -q 'not translated: asm!' "$tmp/asm.log"; then
+# Inline assembly. rustc prints the same for the two that it takes (asm.rs has two operands in one register).
+check asm tests/mrustc/asm.rs "42 0xf2 false true (3, 4) true false 5 6"
+check asm_forms tests/mrustc/asm_forms.rs $'(305419896, 2596069104) 0xab12\n(0, 7) (2.5, 1.5, 4608308318706860032)\n47 88 (77, 42)\n4294967301 0 true\n16 27 [10, 1000] 0x10f69981046f408f'
+if compile_test tests/mrustc/asm_edges.rs "$tmp/asm_edges" >"$tmp/asm.log" 2>&1; then
   asm_rc=0
-  asm_out=$( ("$tmp/asm") 2>/dev/null) || asm_rc=$?
-  if [ "$asm_rc" = 134 ] && [ -z "$asm_out" ]; then ok asm; else bad asm "exit $asm_rc, output '$asm_out'"; fi
+  asm_out=$("$tmp/asm_edges") || asm_rc=$?
+  if [ "$asm_rc" = 17 ] && [ "$asm_out" = $'40 640 ab\n26\ntrue true\n26\n99 1\ntrue\ntrue' ]; then
+    ok asm_edges
+  else
+    bad asm_edges "exit $asm_rc, output '$asm_out'"
+  fi
 else
-  bad asm "the build did not report it: $(tail -2 "$tmp/asm.log" | tr '\n' ' ')"
+  bad asm_edges "build: $(tail -2 "$tmp/asm.log" | tr '\n' ' ')"
+fi
+# An operand that is not translated (a vector): the build says so, and the program stops there and prints no wrong result.
+cat >"$tmp/asm_vector.rs" <<'EOF'
+use std::arch::{asm, x86_64::__m128i};
+#[inline(never)]
+fn twice(mut v: __m128i) -> __m128i { unsafe { asm!("paddd {0}, {0}", inout(xmm_reg) v) }; v }
+fn main() { let v: [u32; 4] = unsafe { std::mem::transmute(twice(std::mem::transmute([1u32, 2, 3, 4]))) }; println!("{:?}", v); }
+EOF
+if scripts/mrustc-monomir.sh "$tmp/asm_vector.rs" -o "$tmp/asm_vector" 2>"$tmp/asm.log" && grep -q 'not translated: asm!' "$tmp/asm.log"; then
+  asm_rc=0
+  asm_out=$( ("$tmp/asm_vector") 2>/dev/null) || asm_rc=$?
+  if [ "$asm_rc" = 134 ] && [ -z "$asm_out" ]; then ok asm_vector; else bad asm_vector "exit $asm_rc, output '$asm_out'"; fi
+else
+  bad asm_vector "the build did not report it: $(tail -2 "$tmp/asm.log" | tr '\n' ' ')"
 fi
 check spinrw tests/mrustc/spinrw.rs $'[Some(3), Some(0), Some(2), Some(0), Some(1), Some(0), None, Some(0)] None 0\n[Some(6), Some(5), Some(7), None, None] 0 0'
 

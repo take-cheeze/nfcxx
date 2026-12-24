@@ -458,7 +458,7 @@ stay gcc-built. The archive is `build/mmtk-monomir/libmmtk_mrbbc-monomir.a`. It 
 about 1.5 with the gcc build).
 
 Known gaps: SIMD intrinsics (`simd_*`, memchr's vector code) and LLVM intrinsics other than the spin-loop pause are
-listed on stderr as not translated: each call aborts, and `--lib` refuses the crate (its gcc object stays); inline assembly (`asm!`) is one of them; float-to-integer casts do not saturate; mrustc folds some
+listed on stderr as not translated: each call aborts, and `--lib` refuses the crate (its gcc object stays); so is an `asm!` with a form that is not translated (docs/notes/inline-asm.md); float-to-integer casts do not saturate; mrustc folds some
 constant 128-bit shifts and `reverse_bits` wrongly (the tests go through `black_box`).
 
 The same translator with `--borrow` writes input for nfcxx's borrow checker instead of code
