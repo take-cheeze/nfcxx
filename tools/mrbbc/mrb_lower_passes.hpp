@@ -2671,6 +2671,13 @@ bool is_load_or_move(int op) {
   }
 }
 
+// An iterator whose blockless call is always an Enumerator object (mrbbc_enum_kept): no Array stands for it.
+bool blockless_pick(const std::string &name) {
+  static const std::set<std::string> names = {"select", "filter", "find_all", "reject", "filter_map", "flat_map",
+                                              "collect_concat"};
+  return names.count(name) != 0;
+}
+
 // Whether the value of the blockless iterator call at idx (each, each_with_index, each_entry, map) must be an Enumerator, not
 // the Array that stands for it: the next instruction that uses its register keeps it (a local, an instance or other
 // variable, an element of an Array or Hash literal), hands it on (a return, an argument) or asks what it is (kAsks), or is a
@@ -2700,6 +2707,7 @@ bool kept_enum_site(const Shared &sh, const mrb::Irep &irep, const std::vector<m
       if (a > r) continue;
       if (a < r) return r < a + 1 + (n == 15 ? 1 : n) + (k == 15 ? 1 : 2 * k);
       const std::string nn = sym_at(irep, nx.args[1], nx.pc);
+      if (nx.op != mrb::OP_SENDB && n == 0 && blockless_pick(nn)) return true;
       if (sh.defined.count(nn) != 0) return false;
       return kAsks.count(nn) != 0 || nn == "with_index" || nn == "each_with_index";
     }

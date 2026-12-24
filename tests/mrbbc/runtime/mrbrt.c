@@ -22254,13 +22254,14 @@ static void enumobj_take_n(MV *dst, const MV *e, const MV *count, const char *wh
  * each_slice(n) / each_cons(n) of an Enumerator, "abc".to_enum(:each_char), 3.to_enum(:times) ----
  * The values come from the receiver (an Array, a Hash's pairs, a Range of Integers, a Set, a String's characters, bytes or
  * lines, an Integer's times) or, for another Enumerator, from its own producer as they are made (enumobj_walk). */
-enum { EB_EACH, EB_EWI, EB_WI, EB_WO, EB_SLICE, EB_CONS, EB_MAP };
+enum { EB_EACH, EB_EWI, EB_WI, EB_WO, EB_SLICE, EB_CONS, EB_MAP, EB_FLAT_MAP, EB_FILTER_MAP, EB_SELECT, EB_REJECT };
 typedef struct EnumBi {
   int kind;
   const MV *blk;
   long n;
   int64_t off, idx;
-  MV *st; /* st[0] the slice or window, st[1] the object of with_object, st[2] the result of the block */
+  int hash; /* select and reject of a Hash: the block gets the key and the value, and the method's value is a Hash */
+  MV *st; /* st[0] the slice, the window or the method's value, st[1] the object of with_object, st[2] the result of the block */
 } EnumBi;
 
 static int enumbi_kind(const char *key, long nargs) {
@@ -22270,7 +22271,11 @@ static int enumbi_kind(const char *key, long nargs) {
                      strcmp(key, "each_value") == 0 || strcmp(key, "times") == 0))
     return EB_EACH;
   if (nargs == 0 && strcmp(key, "each_with_index") == 0) return EB_EWI;
-  if (nargs == 0 && strcmp(key, "map") == 0) return EB_MAP;
+  if (nargs == 0 && (strcmp(key, "map") == 0 || strcmp(key, "collect") == 0)) return EB_MAP;
+  if (nargs == 0 && (strcmp(key, "flat_map") == 0 || strcmp(key, "collect_concat") == 0)) return EB_FLAT_MAP;
+  if (nargs == 0 && strcmp(key, "filter_map") == 0) return EB_FILTER_MAP;
+  if (nargs == 0 && (strcmp(key, "select") == 0 || strcmp(key, "filter") == 0 || strcmp(key, "find_all") == 0)) return EB_SELECT;
+  if (nargs == 0 && strcmp(key, "reject") == 0) return EB_REJECT;
   if (nargs <= 1 && strcmp(key, "with_index") == 0) return EB_WI;
   if (nargs == 1 && (strcmp(key, "with_object") == 0 || strcmp(key, "each_with_object") == 0)) return EB_WO;
   if (nargs == 1 && strcmp(key, "each_slice") == 0) return EB_SLICE;
@@ -22288,6 +22293,8 @@ static int enumbi_known(const MV *recv, const char *key, long nargs) {
     return 0;
   if (strcmp(key, "each_key") == 0 || strcmp(key, "each_value") == 0 || strcmp(key, "each_pair") == 0) return tag_of(recv) == MRBBC_HASH;
   if (strcmp(key, "each_index") == 0) return tag_of(recv) == MRBBC_ARY;
+  /* (a Set's is a Set, a Lazy's a Lazy) */
+  if ((kind == EB_SELECT || kind == EB_REJECT) && (is_set(recv) || lazy_value(recv))) return 0;
   if (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_HASH || tag_of(recv) == MRBBC_RANGE || is_set(recv)) return 1;
   return enumobj_value(recv) && strcmp(key, "reverse_each") != 0;
 }
@@ -22349,6 +22356,17 @@ static int enumbi_call(MV *out, const MV *blk, const MV *a, const MV *b, int arg
   return pending;
 }
 
+/* flat_map's block value v onto the Array dst: an Array's elements, else v itself (both rooted by the caller) */
+static void flat_push(MV *dst, const MV *v) {
+  long k;
+  if (tag_of(v) == MRBBC_ARY) {
+    for (k = 0; k < ary_of(v)->len; k++) mrbbc_ary_push(dst, &ary_of(v)->items[k]);
+    return;
+  }
+  if (user_method(v, "to_ary", 0) >= 0) mrbbc_raise("NotImplementedError", "flat_map to_ary coercion is not lowered yet");
+  mrbbc_ary_push(dst, v);
+}
+
 /* one value of the producer to the block, as the method hands it over: 0 go on, 2 an exit is pending */
 static int enumbi_emit(EnumBi *b, const MV *item) {
   MV count;
@@ -22359,6 +22377,23 @@ static int enumbi_emit(EnumBi *b, const MV *item) {
       /* the block's values, in st[0] (the method's value) */
       if (enumbi_call(&b->st[2], b->blk, item, NULL, 1)) return 2;
       mrbbc_ary_push(&b->st[0], &b->st[2]);
+      return 0;
+    case EB_FLAT_MAP:
+    case EB_FILTER_MAP:
+      if (enumbi_call(&b->st[2], b->blk, item, NULL, 1)) return 2;
+      if (b->kind == EB_FLAT_MAP) flat_push(&b->st[0], &b->st[2]);
+      else if (mrbbc_truthy_ptr(&b->st[2])) mrbbc_ary_push(&b->st[0], &b->st[2]);
+      return 0;
+    case EB_SELECT:
+    case EB_REJECT:
+      if (b->hash) {
+        if (enumbi_call(&b->st[2], b->blk, &ary_of(item)->items[0], &ary_of(item)->items[1], 2)) return 2;
+        if (mrbbc_truthy_ptr(&b->st[2]) == (b->kind == EB_SELECT))
+          mrbbc_hash_set(&b->st[0], &ary_of(item)->items[0], &ary_of(item)->items[1]);
+        return 0;
+      }
+      if (enumbi_call(&b->st[2], b->blk, item, NULL, 1)) return 2;
+      if (mrbbc_truthy_ptr(&b->st[2]) == (b->kind == EB_SELECT)) mrbbc_ary_push(&b->st[0], item);
       return 0;
     case EB_EWI:
     case EB_WI:
@@ -22420,6 +22455,8 @@ static void enumbi_run(MV *dst, const MV *recv, const char *key, const MV *args,
   rc_fput(&roots[5], nil_value());
   b.kind = kind;
   b.blk = blk;
+  b.hash = (kind == EB_SELECT || kind == EB_REJECT) && tag_of(recv) == MRBBC_HASH && strcmp(key, "find_all") != 0;
+  if (b.hash) mrbbc_hash_new(&roots[1], 0);
   b.n = 0;
   b.off = 0;
   b.idx = 0;
@@ -22461,7 +22498,7 @@ static void enumbi_run(MV *dst, const MV *recv, const char *key, const MV *args,
   }
   if (!mrbbc_unwinding()) {
     if (kind == EB_WO) rc_fput(dst, roots[2]);
-    else if (kind == EB_MAP) rc_fput(dst, roots[1]);
+    else if (kind >= EB_MAP) rc_fput(dst, roots[1]);
     else rc_fput(dst, roots[5]);
   }
   mrbbc_gc_leave(&frame);
@@ -22581,21 +22618,27 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
 }
 
 /* A blockless each, each_with_index, each_entry or map whose Enumerator the program keeps or steps (the lowering's
- * kept_enum_site): for an Array, a Hash or a Range with no method of the program by the name, recv becomes the Enumerator of
+ * kept_enum_site), and every blockless select, reject, filter_map and flat_map: for an Array, a Hash or a Range with no method of the program by the name, recv becomes the Enumerator of
  * to_enum(name), with the collection's size; 0 for any other receiver, whose call the site then makes. */
 long mrbbc_enum_kept(MV *recv, const char *name) {
   MV roots[3];
   MrbbcGCFrame frame;
-  if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE) return 0;
-  if ((tag_of(recv) == MRBBC_ARY && (ary_cls(recv) != NULL || HDR(ptr_of(recv))->multi != 0)) ||
-      (tag_of(recv) == MRBBC_HASH && hash_of(recv)->cls != NULL))
+  int pick = enumbi_kind(name, 0) >= EB_FLAT_MAP; /* any receiver enumbi_known takes: no builtin call stands for it */
+  int sized = 1;
+  if (!pick && tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE) return 0;
+  if (!pick && ((tag_of(recv) == MRBBC_ARY && (ary_cls(recv) != NULL || HDR(ptr_of(recv))->multi != 0)) ||
+      (tag_of(recv) == MRBBC_HASH && hash_of(recv)->cls != NULL)))
     return 0;
   if (user_method(recv, name, 0) >= 0 || !enumbi_known(recv, name, 0)) return 0;
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
+  if (enumobj_value(recv)) {
+    mrbbc_getiv(&roots[1], recv, "sized");
+    sized = tag_of(&roots[1]) == MRBBC_TRUE;
+  }
   roots[1] = sym_value(intern(name));
   mrbbc_to_enum(&roots[2], roots, 1);
-  if (enumobj_value(&roots[2])) {
+  if (sized && enumobj_value(&roots[2])) {
     roots[1] = bool_value(1);
     mrbbc_setiv(&roots[2], "sized", &roots[1]);
   }
@@ -23934,17 +23977,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
         (method == MRBBC_I_FILTER_MAP && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE))
       mrbbc_ary_push(&roots[2], &roots[4]);
     if (method == MRBBC_I_FLAT_MAP) {
-      if (tag_of(&roots[4]) == MRBBC_ARY) {
-        long j;
-        for (j = 0; j < ary_of(&roots[4])->len; j++) {
-          rc_fput(&roots[5], ary_of(&roots[4])->items[j]);
-          mrbbc_ary_push(&roots[2], &roots[5]);
-        }
-      } else {
-        if (user_method(&roots[4], "to_ary", 0) >= 0)
-          mrbbc_raise("NotImplementedError", "flat_map to_ary coercion is not lowered yet");
-        mrbbc_ary_push(&roots[2], &roots[4]);
-      }
+      flat_push(&roots[2], &roots[4]);
     }
     if (method == MRBBC_I_MAP_BANG) {
       rc_fput(&roots[5], int_value(i));

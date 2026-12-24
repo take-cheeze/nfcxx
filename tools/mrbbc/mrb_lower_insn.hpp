@@ -2947,7 +2947,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // on it is with_index(offset) or each_with_index with a block (`xs.map.with_index { |x, i| }`), the two are one loop
         // (mrbbc_with_index, at the with_index's site): the blockless call emits nothing, its register keeps the receiver. Only
         // the block literal and loads of other registers may come between, with no jump landing there. Any other use of the
-        // blockless call is refused, as before.
+        // blockless call is an Enumerator (below).
         // (each_line also beside a program's own, as StringIO's: mrbbc_with_index refuses a receiver that is not a String)
         if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
             (sh.defined.count(name) == 0 || name == "each_line")) {
@@ -2986,14 +2986,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // A blockless each, each_with_index, each_entry or map whose Enumerator is kept in a local or stepped (kept_enum_site):
         // the Enumerator of to_enum(:name) for an Array, a Hash or a Range (mrbbc_enum_kept; any other receiver, or one with a
-        // method of the program by the name, takes the call below). A map or each_entry the program does not define has no call below.
+        // method of the program by the name, takes the call below). A blockless select, reject, filter_map or flat_map (and their
+        // aliases) always is: no Array stands for it. What the program does not define, but for each and each_with_index, has no
+        // call below.
+        const bool pick = blockless_pick(name);
         if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
-            (name == "each" || name == "each_with_index" || name == "each_entry" || name == "map") &&
-            kept_enum_site(sh, irep, insns, idx)) {
+            (name == "each" || name == "each_with_index" || name == "each_entry" || name == "map" || name == "collect" ||
+             pick) &&
+            (pick || kept_enum_site(sh, irep, insns, idx))) {
           const std::string kept = c.fresh(), isk = c.fresh();
           c.line("(let " + kept + " long (call long &\"mrbbc_enum_kept\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
           c.line("(let " + isk + " bool (ne long " + kept + " (const long 0)))");
-          if ((name == "map" || name == "each_entry") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && !g_module_mode) {
+          if (name != "each" && name != "each_with_index" && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && !g_module_mode) {
             // (any other receiver: to_enum's own refusal)
             sh.shadow.insert(name);
             c.line("(if " + isk + " (then) (else");
