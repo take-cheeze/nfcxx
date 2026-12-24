@@ -129,11 +129,12 @@ module MonomirScalarize
   def one_way_switches(functions)
     functions.each do |fn|
       body = fn[:body]
-      next unless body && body.match?(/^\t\tSWITCH .+ \{ (\d+)(?:, \1)* \}$/)
+      next unless body && one_way_switch?(body)
       blocks = body.scan(/^\t(\d+): \{\n(.*?)\n\t\}$/m).to_h
-      uses = Hash.new(0)
-      # (every number of a terminator: a value counted as a block only keeps that block)
-      blocks.each_value { |text| text.lines.last.scan(/(?<![\w@.])\d+\b/).uniq.each { |n| uses[n] += 1 } }
+      # The number of terminators that name a block, counted where it is asked for. (Any number of a terminator: a value
+      # counted as a block only keeps that block.)
+      ends = blocks.values.map { |text| text[((text.rindex("\n") || -1) + 1)..] }
+      uses = Hash.new { |known, n| known[n] = ends.count { |line| line.include?(n) && line.match?(/(?<![\w@.])#{n}\b/) } }
       blocks.each_key do |id|
         while (text = blocks[id]) && (m = text.match(/^\t\tSWITCH .+ \{ (\d+)(?:, \1)* \}\z/))
           target = m[1]
@@ -149,6 +150,19 @@ module MonomirScalarize
       end
       fn[:body] = body
     end
+  end
+
+  # Whether a line of the body is a SWITCH with one target. (Not one pattern for all of it: a back reference keeps
+  # Ruby from matching in linear time, and every function of the module is asked.)
+  def one_way_switch?(body)
+    at = 0
+    while (at = body.index("\t\tSWITCH ", at))
+      line = body[at...(body.index("\n", at) || body.size)]
+      targets = line[/ \{ (\d+(?:, \d+)*) \}\z/, 1]
+      return true if targets && targets.split(", ").uniq.size == 1
+      at += line.size
+    end
+    false
   end
 
   # Summarize an enum arm that forwards its second argument to a

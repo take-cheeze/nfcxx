@@ -90,6 +90,14 @@ module MonomirSha256
   end
 end
 
+# The name of a line that starts with `(abi-type "NAME"`, as it is written.
+def abi_type_name(line)
+  close = line.index("\"", 11)
+  name = line[11...close] if close
+  return name if name && !name.include?("\\")
+  line[/\A\(abi-type "((?:\\.|[^"\\])*)"/, 1]
+end
+
 def split_top(s)
   res = []
   depth = 0
@@ -3799,18 +3807,24 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
     adepth = 0
     start = nil
     prevc = nil
-    s.each_char.with_index do |c, i|
-      if c == "<"
-        adepth += 1
-      elsif c == ">"
-        adepth -= 1 if adepth > 0 && prevc != "-"
-      elsif c == "("
-        if adepth == 0
-          start = i
-          break
+    paren = s.index("(")
+    angle = s.index("<")
+    if paren && (angle.nil? || angle > paren)
+      start = paren   # (a symbol, as nearly every callee is)
+    else
+      s.each_char.with_index do |c, i|
+        if c == "<"
+          adepth += 1
+        elsif c == ">"
+          adepth -= 1 if adepth > 0 && prevc != "-"
+        elsif c == "("
+          if adepth == 0
+            start = i
+            break
+          end
         end
+        prevc = c
       end
-      prevc = c
     end
     if start.nil?
       fexpr = s
@@ -6462,7 +6476,13 @@ asm_cache.finish if asm_cache
 # Every fat pointer type the code names (a struct named "&..." or "*...") needs its abi-type: the scans above only see
 # the ones in `let` statements and parameter lists, not those of call arguments, casts or return types.
 declared = {}
-lines.each { |l| declared[$1] = true if l.include?("(abi-type ") && l =~ /^\(abi-type "((?:\\.|[^"\\])*)"/ }
+lines.each do |l|
+  if l.start_with?("(abi-type \"")
+    declared[abi_type_name(l)] = true
+  elsif l.include?("(abi-type ") && l =~ /^\(abi-type "((?:\\.|[^"\\])*)"/
+    declared[$1] = true
+  end
+end
 extra = {}
 lines.each do |l|
   l.scan(/\(struct "([&*](?:\\.|[^"\\])*)"\)/) do |m|
@@ -6508,7 +6528,7 @@ if asm_cache && asm_cache.restored?
     next if l.start_with?("(abi-type ")
     l.scan(/"(?:\\.|[^"\\])*"/) { |q| used[q] = true }
   end
-  lines.reject! { |l| l.start_with?("(abi-type ") && !used[l[/\A\(abi-type ("(?:\\.|[^"\\])*")/, 1]] }
+  lines.reject! { |l| l.start_with?("(abi-type ") && !used["\"#{abi_type_name(l)}\""] }
 end
 output = lines.join("\n") + "\n"
 output = output.gsub("__DOLLAR__", "$")
@@ -6615,7 +6635,7 @@ def monomir_write_parts(lines, outpath, count)
       next if l.start_with?("(abi-type ")
       l.scan(/"(?:\\.|[^"\\])*"/) { |q| used[q] = true }
     end
-    out.reject! { |l| l.start_with?("(abi-type ") && !used[l[/\A\(abi-type ("(?:\\.|[^"\\])*")/, 1]] }
+    out.reject! { |l| l.start_with?("(abi-type ") && !used["\"#{abi_type_name(l)}\""] }
     File.write("#{outpath}.part#{g}", (out.join("\n") + "\n").gsub("__DOLLAR__", "$"))
   end
   count.times { |g| write_part.call(g) } unless defined?(MonomirParallel) && MonomirParallel.each(count, write_part)

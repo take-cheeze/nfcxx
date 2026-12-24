@@ -140,8 +140,10 @@ end
 
 # The SSA step, in pieces. A session's worker loads them now. A build's own worker needs the translator first, and is asked
 # for it when the frontend ends: it loads the pieces until then, one by one, and what is still missing where it is needed
-# (nothing, when the compiled helper does the step: scripts/pathb-ssa-apart.rb).
+# (nothing, when the compiled helper does the step: scripts/pathb-ssa-apart.rb). Its function cache is one that every build
+# with a worker of its own has.
 SSA_PIECES = [
+  *(MEMO_DIR ? [] : [-> { require File.join(ROOT, "scripts", "pathb-function-cache") }]),
   *%w[pathb-ssa pathb-nothrow pathb-egraph pathb-ssa-qbe].map { |name| -> { require File.join(ROOT, "scripts", name) } },
   -> { load File.join(ROOT, "scripts", "pathb-ssa-build") },
   lambda do
@@ -204,29 +206,174 @@ ensure
   $stdout.sync = true
 end
 
+# The child of the session's next build, forked when the last one has been learned: the fork of a process of this size and
+# its first page faults are then over when the request comes, which it reads from a pipe. It answers through another, so that nobody waits for the end of a process of this size either.
+# ($spare: its pid and the two pipes.)
+$spare = nil
+def spare_child(ssa_fn_cache, ssa_helper = nil, ssa_flags = nil)
+  drop_spare
+  requests, send = IO.pipe
+  answers, answer = IO.pipe
+  pid = fork do
+    send.close
+    answers.close
+    $stdin.reopen(File::NULL, "r")
+    $stdout.reopen(File::NULL, "w")
+    # (the hooks of the last build's kind, which cannot be taken out again: another kind has a new child, run_spare)
+    require_relative "pathb-function-cache" if ssa_fn_cache == "1"
+    # (what the last collection left to sweep, which the build's GC.disable would do)
+    GC.disable
+    GC.enable
+    PathbSsaApart.prepare(ssa_helper, ssa_flags, MEMO_DIR) if ssa_helper
+    fields = read_request(requests)
+    exit!(0) unless fields   # (the worker has ended, or has learned something since)
+    requests.close
+    child_status(fields[0], answer) { yield fields }
+  end
+  requests.close
+  answer.close
+  $spare = [pid, send, answers, ssa_fn_cache]
+rescue SystemCallError, NotImplementedError
+  $spare = nil
+end
+
+def drop_spare
+  return unless $spare
+
+  pid, send, answers = $spare
+  $spare = nil
+  send.close
+  answers.close
+  Process.wait(pid)
+end
+
+# The end of a child, with the block's exit status and without the finalizers of all that it inherited.
+def child_status(err_log, answer = nil)
+  unless err_log.empty?
+    $stderr.reopen(err_log, "a")
+    STDERR.reopen(err_log, "a")
+  end
+  status = 0
+  begin
+    yield
+  rescue SystemExit => e
+    status = e.status
+  rescue Exception => e   # rubocop:disable Lint/RescueException
+    $stderr.puts e.full_message(highlight: false)
+    status = 1
+  end
+  $stderr.flush
+  if answer
+    now = Process.times
+    answer.puts "#{status} #{((now.utime + now.stime + now.cutime + now.cstime) * 1000).round}"
+  end
+  exit!(status)
+end
+
+# [the exit status, its processor time in ms]
+def run_spare(fields)
+  pid, send, answers = $spare
+  $spare = nil
+  send.write([fields.size, *fields].map { |field| "#{field}\0" }.join)
+  send.close
+  status, used = answers.gets.to_s.split.map(&:to_i)
+  answers.close
+  if status
+    Process.detach(pid)
+  else
+    status = Process.wait2(pid)[1].exitstatus
+  end
+  [status || 1, used || 0]
+end
+
 def run_forked(err_log)
   return run_here(err_log) { yield } unless MEMO_DIR || $served
 
   pid = fork do
     $stdin.reopen(File::NULL, "r")
     $stdout.reopen(File::NULL, "w")
-    unless err_log.empty?
-      $stderr.reopen(err_log, "a")
-      STDERR.reopen(err_log, "a")
-    end
-    yield
-    exit(0)
+    child_status(err_log) { yield }
   end
   _, status = Process.wait2(pid)
   status.exitstatus || 1
 end
 
+def ssa_flags_of(fields)
+  at = fields.index("--")
+  at ? fields.drop(at + 1) : []
+end
+
+# The translator and the SSA step of a build with a request's fields, in a process of its own (or a build's own worker).
+def compile_build(fields)
+  _, vec, cache_dir, cache_log, tr_fn_cache, ssa_fn_cache, obj_cache, ssa_jobs, as_path, partial_ld, ssa_helper, mir_file, ir_file, s_file, *extra_args = fields
+  sep = extra_args.index("--") || extra_args.size
+  own_args = extra_args[0...sep]
+  ssa_flags = extra_args[(sep + 1)..] || []
+  # The child ends with the build: for a dump of ordinary size nothing it allocates needs collecting, and a
+  # collection marks the whole inherited heap, the memo with it (NFCXX_SESSION_GC=1 keeps the collector on).
+  GC.disable if ENV["NFCXX_SESSION_GC"].to_s.empty? && (File.size?(mir_file) || 0) < 1_000_000
+  ENV["MRUSTC_MONOMIR_VECTORIZE"] = vec
+  ENV["MRUSTC_MONOMIR_BSF"] = bsf_supported
+  set_or_delete_env("NFCXX_CACHE", cache_dir)
+  set_or_delete_env("NFCXX_CACHE_LOG", cache_log)
+  set_or_delete_env("NFCXX_SSA_JOBS", ssa_jobs)
+  set_or_delete_env("MRUSTC_AS", as_path)
+  set_or_delete_env("MRUSTC_PARTIAL_LD", partial_ld)
+  require_relative "pathb-object-cache" if obj_cache == "1"
+  Object.send(:remove_const, :MonomirFunctionCache) if tr_fn_cache != "1" && defined?(MonomirFunctionCache)
+  # The assembly cache needs both steps' hooks: the translator leaves functions out that the SSA step appends.
+  if tr_fn_cache == "1" && ssa_fn_cache == "1" && obj_cache != "1" && ENV["NFCXX_NO_ASM_CACHE"].to_s.empty?
+    ENV["NFCXX_ASM_CACHE"] = File.dirname(mir_file)
+  else
+    ENV.delete("NFCXX_ASM_CACHE")
+  end
+  # (a build's own worker starts the compiled SSA step here, beside the translator; a session's has done it)
+  PathbSsaApart.prepare(ssa_helper, ssa_flags, File.dirname(ir_file)) if !MEMO_DIR && ENV["NFCXX_ASM_CACHE"]
+  tr_rc = MONOMIR_MAIN.call([*own_args, mir_file, ir_file])
+  PathbSsaApart.drop if tr_rc != 0
+  exit(tr_rc) if tr_rc != 0
+  # Match mrustc-monomir.sh: only run parallel SSA when IR is large enough. (And not for one large function, which is one
+  # process's work: the compiled step does that in less than half of the time.)
+  use_parallel = File.size(ir_file) >= 262_144 && ssa_jobs != "1" &&
+                 !(PathbSsaApart.usable?(ssa_helper, ssa_flags) && PathbSsaApart.lopsided?(File.read(ir_file)))
+  # (their methods are looked up when they are called, so the function cache can be there before the SSA step)
+  require_relative "pathb-function-cache" if ssa_fn_cache == "1"
+  if use_parallel
+    load_ssa
+    require_relative "pathb-ssa-parallel"
+  end
+  ENV["NFCXX_READ_MEMO_OUT"] = File.join(MEMO_DIR, "read.ir") if MEMO_DIR
+  apart = ssa_fn_cache == "1" && !use_parallel &&
+          PathbSsaApart.run(ssa_helper, ssa_flags, s_file, ir_file, lambda do
+                              load_ssa
+                              asm_helper("check", "amd64_sysv").join("\n") + "\n"
+                            end) { load_ssa }
+  load_ssa unless apart
+  ssa_rc = apart ? 0 : pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file])
+  if ssa_rc.zero?
+    # What the driver did with grep and sed after each build: QBE's escaping of a hashed symbol's `$` undone in the
+    # assembly, and the objects of the dump's crates listed.
+    asm = File.read(s_file)
+    File.write(s_file, asm.gsub("_x24_", "$")) if asm.include?("_x24_")
+    crates = File.read(mir_file).scan(/^crate "(.*)\.mir";$/).map { |m| "#{m[0]}.o\n" }.join
+    File.write(File.join(File.dirname(mir_file), "crates"), crates)
+  end
+  exit(ssa_rc)
+end
+
+LINK_WAIT = 0.1   # (seconds from a session build's answer, or from its relink-ready, to its next request)
 left = nil        # the dump of a build's own worker, to learn once the build has ended
 relink = nil      # the link that a build has announced
 unmade = []       # those that found no base to use
 $served = false   # (a second request is a build that is tried again: that one gets a process of its own)
 SSA_PIECES.shift.call until SSA_PIECES.empty? || $stdin.wait_readable(0)
-while (fields = read_request($stdin))
+learn = nil       # what is left to do of the last build
+loop do
+  if learn && !$stdin.wait_readable(LINK_WAIT)
+    learn.call
+    learn = nil
+  end
+  fields = read_request($stdin) or break
   cmd = fields.shift
   case cmd
   when "bsf"
@@ -263,72 +410,37 @@ while (fields = read_request($stdin))
     end
     puts rc
   when "compile"
-    err_log, vec, cache_dir, cache_log, tr_fn_cache, ssa_fn_cache, obj_cache, ssa_jobs, as_path, partial_ld, ssa_helper, mir_file, ir_file, s_file, *extra_args = fields
-    sep = extra_args.index("--") || extra_args.size
-    own_args = extra_args[0...sep]
-    ssa_flags = extra_args[(sep + 1)..] || []
+    err_log, _, _, cache_log, = fields
+    mir_file = fields[11]
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     cpu = Process.times
-    rc = run_forked(err_log) do
-      # The child ends with the build: for a dump of ordinary size nothing it allocates needs collecting, and a
-      # collection marks the whole inherited heap, the memo with it (NFCXX_SESSION_GC=1 keeps the collector on).
-      GC.disable if ENV["NFCXX_SESSION_GC"].to_s.empty? && (File.size?(mir_file) || 0) < 1_000_000
-      ENV["MRUSTC_MONOMIR_VECTORIZE"] = vec
-      ENV["MRUSTC_MONOMIR_BSF"] = bsf_supported
-      set_or_delete_env("NFCXX_CACHE", cache_dir)
-      set_or_delete_env("NFCXX_CACHE_LOG", cache_log)
-      set_or_delete_env("NFCXX_SSA_JOBS", ssa_jobs)
-      set_or_delete_env("MRUSTC_AS", as_path)
-      set_or_delete_env("MRUSTC_PARTIAL_LD", partial_ld)
-      require_relative "pathb-object-cache" if obj_cache == "1"
-      Object.send(:remove_const, :MonomirFunctionCache) if tr_fn_cache != "1" && defined?(MonomirFunctionCache)
-      # The assembly cache needs both steps' hooks: the translator leaves functions out that the SSA step appends.
-      if tr_fn_cache == "1" && ssa_fn_cache == "1" && obj_cache != "1" && ENV["NFCXX_NO_ASM_CACHE"].to_s.empty?
-        ENV["NFCXX_ASM_CACHE"] = File.dirname(mir_file)
-      else
-        ENV.delete("NFCXX_ASM_CACHE")
-      end
-      tr_rc = MONOMIR_MAIN.call([*own_args, mir_file, ir_file])
-      exit(tr_rc) if tr_rc != 0
-      # Match mrustc-monomir.sh: only run parallel SSA when IR is large enough.
-      use_parallel = File.size(ir_file) >= 262_144 && ssa_jobs != "1"
-      # (their methods are looked up when they are called, so the function cache can be there before the SSA step)
-      require_relative "pathb-function-cache" if ssa_fn_cache == "1"
-      if use_parallel
-        load_ssa
-        require_relative "pathb-ssa-parallel"
-      end
-      ENV["NFCXX_READ_MEMO_OUT"] = File.join(MEMO_DIR, "read.ir") if MEMO_DIR
-      apart = ssa_fn_cache == "1" && !use_parallel &&
-              PathbSsaApart.run(ssa_helper, ssa_flags, s_file, ir_file, lambda do
-                                  load_ssa
-                                  asm_helper("check", "amd64_sysv").join("\n") + "\n"
-                                end)
-      load_ssa unless apart
-      ssa_rc = apart ? 0 : pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file])
-      if ssa_rc.zero?
-        # What the driver did with grep and sed after each build: QBE's escaping of a hashed symbol's `$` undone in the
-        # assembly, and the objects of the dump's crates listed.
-        asm = File.read(s_file)
-        File.write(s_file, asm.gsub("_x24_", "$")) if asm.include?("_x24_")
-        crates = File.read(mir_file).scan(/^crate "(.*)\.mir";$/).map { |m| "#{m[0]}.o\n" }.join
-        File.write(File.join(File.dirname(mir_file), "crates"), crates)
-      end
-      exit(ssa_rc)
+    learn&.call
+    learn = nil
+    drop_spare if $spare && $spare[3] != fields[5]
+    if $spare
+      rc, used = run_spare(fields)
+    else
+      rc = run_forked(err_log) { compile_build(fields) }
+      now = Process.times
+      used = (((now.cutime + now.cstime) - (cpu.cutime + cpu.cstime)) * 1000).round   # (the child's and QBE's)
     end
     # (the dump is the driver's, which removes it once it has the answer)
     mir_text = (MEMO_DIR || !MEMO_FILE.empty?) && rc.zero? ? (File.read(mir_file) rescue nil) : nil
     keys_text = MEMO_DIR && rc.zero? ? (File.read(File.join(File.dirname(mir_file), "asm-keys")) rescue nil) : nil
     unless cache_log.empty?
       ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
-      now = Process.times
-      used = (((now.cutime + now.cstime) - (cpu.cutime + cpu.cstime)) * 1000).round   # (the child's and QBE's)
       File.open(cache_log, "a") { |f| f.puts "mrustc-backend #{ms}ms cpu=#{used}ms#{" memo" if MEMO_KNOWN}" } rescue nil
     end
     puts rc
     $served = true
     MonomirMemo.disable if defined?(MonomirMemo) && MEMO_DIR.nil?   # (its values were the translation's: not for a second one)
-    memo_learn(mir_text, keys_text) if rc.zero?
+    if MEMO_DIR
+      # (once the build's link is done, which this process has a part in, or no request for one has come)
+      learn = lambda do
+        memo_learn(mir_text, keys_text) if rc.zero?
+        spare_child(fields[5], fields[10], ssa_flags_of(fields)) { |request| compile_build(request) }
+      end
+    end
     left = mir_text if MEMO_DIR.nil?
   when "relink-ready"   # (no answer: the driver goes on to the assembler)
     relink&.drop
@@ -345,16 +457,21 @@ while (fields = read_request($stdin))
     unmade << relink if done != true && relink&.make_later
     relink = nil
     unmade.shift.start if MEMO_DIR && !unmade.empty?
+    learn&.call
+    learn = nil
   when "learn"
-    # The dump of a build that this worker did not do (session_learn in mrustc-monomir.sh). It is read before the answer:
-    # the build's directory goes with the next build.
+    # The dump of a build that this worker did not do (session_learn in mrustc-monomir.sh). It has no answer.
     mir_text = MEMO_DIR ? (File.read(fields[0]) rescue nil) : nil
-    puts 0
-    memo_learn(mir_text) if mir_text
+    learn = nil
+    if mir_text
+      memo_learn(mir_text)
+      spare_child("1") { |request| compile_build(request) }
+    end
   else
     puts 2
   end
 end
+drop_spare
 relink&.drop
 unmade.each(&:start)
 leave_memo(left) if left

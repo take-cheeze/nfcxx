@@ -321,6 +321,11 @@ if ARGV == ["--session"]
     $stderr.reopen(File::NULL, "w") if @copies.any? && ENV["NFCXX_MRUSTC_CACHE_SESSION"].to_s.empty?
     puts answer
     @copies.shift.call until @copies.empty?
+    # A build that missed stores its result: what that needs is loaded while the compiler runs.
+    if args[0] == "lookup" && !answer.start_with?("hit")
+      require "fileutils"
+      require "tmpdir"
+    end
   end
 else
   @link_out = ENV["NFCXX_LINK_OUT"].to_s.empty? ? nil : ENV["NFCXX_LINK_OUT"]

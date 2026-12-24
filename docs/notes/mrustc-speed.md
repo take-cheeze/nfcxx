@@ -966,6 +966,41 @@ A build no longer waits for two things at its end. The cache helper answers `lin
 the file it has opened, and it keeps the copy only if that file was not written to meanwhile. The build's directory is removed
 by a process of its own. An edit of a leaf function: 134 ms to 128 (34 pairs; `rm` is slow on the machine of the measurement).
 
+## A session's builds beside a build's own
+
+A session was no faster than the plain driver: its first build took about 80 ms more and an edit 10 (`speed.rs -O`). Time stamps in both
+showed waits, not work:
+
+- The session's Ruby loaded RubyGems (40 ms) and its libraries, looked at the toolchain, then started the driver, which started
+  the compiler. The session now starts the compiler itself (`start_frontend`), first of all, and gives the driver a descriptor
+  for its status; it runs without RubyGems. The rule for when is the driver's own (`frontend_start`), and a compiler that a hit
+  has no use for is ended.
+- Its worker loaded beside a first build that does without it. It starts when that build has been answered, or when something
+  is written to it. It learns that build's dump without an answer, so the next request does not wait.
+- The fork of the worker for a build, its first page faults and its exit took 13 ms. The child for the next build is forked
+  when the last one has been learned, with the function cache's hooks loaded, and answers through a pipe.
+- The worker learned the dump while the driver waited for it to link. It learns after the link.
+- A build's directory was copied for the work that goes on after it; that work now takes the directory over.
+
+What an edit in both waited for: the freshness check of the compiled SSA step (asked for while the compiler runs), the loading of the
+function cache's hooks and of the cache helper's `tmpdir` (likewise), the loading of the SSA step for the text of one shim
+(beside the compiled step), and the start of the compiled step itself. That one is now started before there is an IR
+(`PathbSsaApart.prepare`), and reads the names to keep and the IR from pipes. The base of an edit's link is made first of a
+first build's background work, so an edit that follows at once finds it.
+
+Two things were real work. `MonomirScalarize.one_way_switches` had a pattern with a back reference, which Ruby cannot match in
+linear time, and split every block of `main` into lines: a tenth of an edit's translation. And an IR over 256 KB went to the
+parallel SSA step in Ruby even where one function was all of it, which is one process's work: an edit of a `main` of 60
+`println!` took 1125 ms in the worker and takes 787 with the compiled step (`PathbSsaApart.lopsided?`).
+
+`speed.rs -O`, an edit of a constant in `main`, 24 edits each, alternating with the scripts before: a session 181 ms (220), the
+plain driver 178 (203). A session's first build: 353 ms (489), the plain driver's 350. `compare-speed.py`, where the edit
+comes a moment after the first build: a session 169 ms, the plain driver 194, rustc 194, Relax 127.
+
+What an edit of `main` still does whole, in ms: the compiler 50 (flat: trait lookups are 17% and have a dozen callers), the lowering
+20, the SSA step and QBE 30 to 35, the assembler 8. Keeping the lowered text of the blocks that an edit left alone would save at most half of the
+lowering, since the passes before it and the SSA step see the whole function; not done.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,
