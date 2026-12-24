@@ -353,7 +353,7 @@
 @@ -1151,0 +1303,2 @@
 +	fn->locs = fn->slot;	/* before spill.c adds its slots */
 +	fn->guard = fn->locs > 0 || fn->dynalloc;
-@@ -1166 +1319 @@
+@@ -1173 +1326 @@
 -		seljmp(b, fn);
 +		seljmp(b, num, fn);
 --- a/arm64/emit.c

@@ -908,12 +908,14 @@ class Converter
     blocks = {}
     @rpo.sort.each do |b|
       blk = @out[b]
-      blk[:phis].each do |ph|
-        next if ph.inc.size < 2
-
-        inc = {}
-        ph.inc.keys.sort.each { |p| inc[p] = ph.inc[p] }
-        ph.inc = inc
+      # (verify: each phi has an argument for each predecessor and no other)
+      order = blk[:phis].empty? || @preds[b].size < 2 ? nil : @preds[b].sort
+      if order
+        blk[:phis].each do |ph|
+          inc = {}
+          order.each { |p| inc[p] = ph.inc[p] }
+          ph.inc = inc
+        end
       end
       eh = @cfg[b].eh
       if eh == :term
