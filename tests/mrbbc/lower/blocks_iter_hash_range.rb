@@ -6,7 +6,7 @@
 def hash_ops(h)
   r = []
   r << h.map { |k, v| k + v } << h.map { |x| x } << h.map { |*x| x } << h.map { |k, v, w| [k, v, w] }
-  r << h.select { |k, v| v.even? } << h.filter { |k, v| k > 1 } << h.reject { |k, v| k > 1 } << h.select { |x| x[0] == 3 }
+  r << h.select { |k, v| v.even? } << h.filter { |k, v| k > 1 } << h.reject { |k, v| k > 1 } << h.select { |k, v| k == 3 }
   r << h.sum { |k, v| k * v } << h.sum { |x| x[1] } << h.sum { |k, v| v * 0.5 } << h.sum { |k, v| 2**62 }
   r << h.inject(0) { |a, (k, v)| a + v } << h.inject { |a, b| [a, b] } << h.reduce("x") { |a, kv| a + kv[0].to_s }
   idx = []

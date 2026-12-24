@@ -71,4 +71,5 @@ module PathbSsaParallel
     children.each { |pid, _, _| Process.wait(pid) }
   end
 end
+$ssa_form_hooks = true   # the converted functions are passed on as forms (scripts/pathb-ssa-build)
 extend PathbSsaParallel

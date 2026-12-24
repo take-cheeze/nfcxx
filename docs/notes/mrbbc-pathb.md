@@ -1255,7 +1255,7 @@ and backtrace (nil for both until raised; a program's own `==` dispatches first)
 The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
 Re-raising preserves identity and instance variables through rescue and ensure, including under GC.
-`Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`; the Ruby sources must supply that class and accessor.
+`Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`. The class is a builtin one (an IndexError); a program may define it itself, with its accessor.
 An `ensure` alone in a method or the main program lowers a `break` or `next` out of its body past the clause (see "Ensure
 jumps" below). A region may open the main program or a class body at its first pc (pc 0; a method's or a block's pc 0 is its
 ENTER). A rescue in a class body is lowered too (one region, or several of nested mode; `defined?(Const)` is a
@@ -1829,6 +1829,8 @@ the class's has them (a subclass that sets a variable of its own before `super` 
 slot reads `nil`; an unboxed Float, the first set of a variable and a frozen object take the cell's call. The runtime
 gives a class its number only where it is laid out as the lowered code assumes and its sites find the layout's symbols
 (`mrbbc_ivl_family`), so a guard holds whatever `self` the body is run with. `ivar_direct.rb` has each case.
+An accessor in the arm of a receiver guard (`RECV_GUARD`) does the same with the receiver, whose class the guard has found:
+the slot is the one the variable has in the layout of each class of the arm.
 
 A method or accessor of a module has no class layout of its own: any class that includes the module (directly, through
 another module, or by a superclass) can receive it. Under `--ivar-slot-hints` (with `--no-ic --sym-ids`) its instance
@@ -4203,15 +4205,21 @@ CORE_FIRST (`--no-core-first` turns it off): a send with an explicit receiver of
 method up before the builtin runs, so one `def size` anywhere made every `x.size` a lookup. Where no definition of the
 name can be on a core value's chain, the lowered code tests the receiver's kind byte first: an Array, String, Hash or
 closure takes the arm lowered as if the program defined no such method (the builtin, inline where it has an inline
-form), and any other receiver the lookup as before. The names are `size`, `length`, `empty?`, `first`, `last` (no
-argument), `include?`, `key?` (one), `push` and `call`, without a block, keywords or a splat. Every definition of the name
+form), and any other receiver the lookup as before. The names are `size`, `length`, `empty?`, `first`, `last`, `clear`,
+`bytesize` (no argument), `include?`, `key?`, `getbyte`, `<<` (one; a small Integer of `<<` too), `setbyte` (two), `push` and `call`, without a block,
+keywords or a splat; each tests only the kinds that have the method. Every definition of the name
 must be an instance method of a program class whose chain is known and has no core class but Object, a method of a module
-while the program never calls `include`, or a member of a `Struct.new` class. A top-level def is Object's and refuses, as
+while the program never calls `include`, a member of a `Struct.new` class, or a `def self.name` of a class body. A native
+of the name refuses unless `--no-core-natives` is given (with `--sym-names`), which says that no native method of these
+names is on a core value's class; the runtime raises when one is registered. A top-level def is Object's and refuses, as
 do an alias of the name, a native of it, a run-time definition, another object's singleton method, and a program that
 `direct_static_prepare` disables (prepend, extend, refinements, eval, method removal). The rule stays off a send whose
-arguments another rule keeps out of their registers (a literal Array left virtual for the callee, an escape or stack
-site with arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
+arguments another rule keeps out of their registers (a literal Array left virtual for the callee, a stack site with
+arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
 `core_first_shadow.rb` a subclass of Array, a reopened String, a module included in Hash and a top-level def.
+
+An Array with an Integer index is read and written inline at GETIDX and SETIDX also in a program that defines `[]` or `[]=`,
+as the runtime never looks one up for it; with `--shared-dispatch` (size builds) only in a program that defines none.
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
@@ -5198,19 +5206,19 @@ CRuby's where the pinned mruby differs or has no such method):
 - `Integer#[](n)`: the bit n of the two's complement (0 for a negative n, the sign past bit 63); a Bignum receiver and a
   non-Integer index (a Range) raise NotImplementedError. `int_bitref.rb`.
 - A blockless `map`, `each`, `select`/`filter`, `reject`, `filter_map` or `flat_map` followed by `with_index(offset)` or
-  `each_with_index` with a block (`DISPATCH.map.with_index { |args, opcode| }`). There is no Enumerator object: the lowering
+  `each_with_index` with a block (`DISPATCH.map.with_index { |args, opcode| }`). No Enumerator object is made: the lowering
   fuses the two sends (the blockless one emits nothing when the next instruction past the block literal and loads of
   other registers, with no jump landing between, is that with_index on the same register) into one loop,
   `mrbbc_with_index`, which yields each element (a Hash's pairs, a Range's Integers) and its index plus the offset.
-  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused
-  (but a kept one, below); `each_with_index.map { }` is lowered (the blockless `each_with_index` is the Array of pairs).
+  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use is an Enumerator (below); `each_with_index.map { }` is lowered (the blockless `each_with_index` is the Array of pairs).
   `with_index_fused.rb`.
 - A blockless `each`, `each_with_index`, `each_entry` or `map` whose value is kept or stepped is a real Enumerator
-  (`kept_enum_site`: the next use of its register is a copy to a local, `e = xs.each`, or a `next`, `peek`, `rewind` or
-  `with_object` call, or a blockless `with_index` or `each_with_index`). `mrbbc_enum_kept` makes it, as `to_enum(:name)`
+  (`kept_enum_site`: the next use of its register is a copy to a local, `e = xs.each`, a return, an argument or a store, or
+  a call that asks for an Enumerator, as `next`, `with_object` or `inspect`). A blockless `select`, `reject`, `filter_map` or
+  `flat_map` (and their aliases) always is one: `each` with a block gives what the method gives. `mrbbc_enum_kept` makes it, as `to_enum(:name)`
   does, for an Array, a Hash or a Range with no method of the program by that name, with the collection's `size`; any
-  other receiver takes the site's ordinary call. Elsewhere (a chained block call, a returned or passed value) the Array
-  still stands for it, and `next` on that Array is NoMethodError. `enum_kept_collection.rb`.
+  other receiver takes the site's ordinary call. Elsewhere (a chained block call) the Array still stands for it.
+  `enum_kept_collection.rb`, `blockless_select.rb`.
 - The blockless `each_with_index` (of an Array, a Hash or an Integer Range) is the Array of `[element, index]` pairs, and
   `to_enum(:name)` the Array of the values the method yields, but the Enumerator they stand for yields the element and the
   index as two values. CRuby's Enumerable hands those to a block in two ways: `map`, `flat_map`, `each`, `filter_map`,

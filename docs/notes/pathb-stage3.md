@@ -423,7 +423,7 @@ as it is. Edge inputs: `barrier.ir`, `e_barrier_form.ir`, `r_unsupported_asm.ir`
 `weakref_tls_init.ir` (now with `declare`s).
 
 **Still missing after this round** (bit-fields over 64 bits were closed later, `pathb-int128.md`): inline asm with operands/templates/register
-clobbers (not implementable), a bounds check on VLA subscripts, `weakref` aliases, a thread-safe VLA pool.
+clobbers (not implementable), a bounds check on VLA subscripts, `weakref` aliases. (The VLA pool is one per thread now: `be/nfcxx_vla.c`.)
 
 ## C++ exceptions (stage 3, third round)
 

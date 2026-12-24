@@ -17,12 +17,12 @@ base -c -Iinc sy.cc -Wl,-rpath,/x -lm
 base -c -Iinc sy.cc -fPIC -pthread
 base -fsyntax-only -Iinc sy.cc
 base -fsyntax-only -o out.o -Iinc sy.cc
+base -c -Iinc -Ifoo.c sy.cc
 # not the two passes: the bash goes on
 base -c -Iinc plain.cc
 base -c plain.cc -Iinc
 base -c -Iinc sy.cc plain.cc
 base -c -Iinc -foo.o sy.cc
-base -c -Iinc -Ifoo.c sy.cc
 base -c -Iinc sy.c
 base -c -Iinc -E sy.cc
 base -c -Iinc --emit-c sy.cc

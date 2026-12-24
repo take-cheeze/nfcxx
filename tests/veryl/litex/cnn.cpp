@@ -1,0 +1,98 @@
+// The digit network of tests/veryl/nvdla/cnn_model.py on the SoC of soc.py, a layer after the other on conv.cpp's module. run.sh
+// defines DIR, with the network's files, NET, its cnn.h, IMAGES, how many PASSES to make over them, and the sizes of the module's memories.
+#include <stdint.h>
+#include <stdio.h>
+extern "C" {
+#include <generated/csr.h>
+#include <generated/mem.h>
+#include <irq.h>
+#include <libbase/uart.h>
+#include <system.h>
+}
+#define LAYERS 0
+#include "../nvdla/layers.h"
+#include NET
+
+// In .rodata, which is in the SDRAM as the code is.
+#define TEXT_(X) #X
+#define TEXT(X) TEXT_(X)
+#define FILE_AT(NAME, FILE, SIZE)                                                                                     \
+    asm(".section .rodata\n.balign 4\n" #NAME ": .incbin \"" DIR "/" FILE "\", 0, " SIZE "\n.balign 4\n.text\n"); \
+    extern "C" const int8_t NAME[];
+FILE_AT(images, "inputs.bin", TEXT(IMAGES) " * 784")
+FILE_AT(expected, "expected.bin", TEXT(IMAGES) " * 10")
+FILE_AT(labels, "labels.bin", TEXT(IMAGES))
+FILE_AT(weights, "weights.bin", TEXT(WEIGHT_BYTES))
+FILE_AT(operands, "operands.bin", TEXT(OPERAND_BYTES))
+
+static const int DEPTH = sizeof net / sizeof *net;
+static const bool KEPT = WEIGHT_BYTES <= WEIGHTS; // all the weights fit into the module at once
+// Behind the program: the input of layer i > 0, and the output of the last.
+static int8_t *cube(int i) { return (int8_t *)(MAIN_RAM_BASE + 0x700000 + i * 0x4000); }
+
+static uint32_t now() { // counts down at the system clock
+    timer0_update_value_write(1);
+    return timer0_value_read();
+}
+
+extern "C" void hellocpp(void);
+void hellocpp(void) {
+    timer0_en_write(0);
+    timer0_reload_write(~0u);
+    timer0_load_write(~0u);
+    timer0_en_write(1);
+    static Plan plans[DEPTH];
+    static uint64_t cycles[DEPTH], steps[DEPTH];
+    static Run runs[16];
+    static int first[DEPTH + 1]; // of each layer in runs
+    int count = 0;
+    long products = 0;
+    bool ok = true;
+    for (int i = 0; i < DEPTH; i++) plans[i] = plan(net[i].l), ok &= plans[i].kernels != 0, products += net[i].l.macs();
+    for (int i = 0; ok && i < DEPTH; i++) {
+        prepare(net[i].l, plans[i], i ? cube(i) : images, KEPT ? weights : weights + net[i].weight, (const int16_t *)(operands + net[i].operand),
+                cube(i + 1), [&](const Run &r) { if (count < 16) runs[count++] = r; else ok = false; },
+                KEPT, net[i].weight / (8 * KERNELS), i == 0 ? WEIGHT_BYTES : 0);
+        first[i + 1] = count;
+    }
+    int wrong = 0, stopped = 0, right = 0;
+    uint64_t all = 0;
+    uart_sync(); // its interrupts would be in the time
+    for (int pass = 0; ok && pass < PASSES; pass++) for (int n = 0; n < IMAGES; n++) {
+        const uint32_t t0 = now();
+        uint32_t t = t0;
+        for (int i = 0; i < DEPTH; i++) {
+            Ran ran;
+            for (int j = first[i]; j < first[i + 1]; j++) execute(runs[j], ran);
+            const uint32_t end = now();
+            cycles[i] += t - end, steps[i] += ran.steps, stopped += !ran.ok, t = end;
+        }
+        all += t0 - t;
+        for (int j = 0; j < first[1]; j++) runs[j].dma_feature_base += n < IMAGES - 1 ? 784 : -784 * (IMAGES - 1); // the next image
+        if (KEPT) runs[0].dma_weight_load = 0;
+        flush_cpu_dcache();
+        const int8_t *y = cube(DEPTH);
+        int best = 0, apart = 0;
+        for (int k = 0; k < 10; k++) {
+            const int at = k / 8 * 8 + k % 8; // one atom for each 8 kernels
+            if (y[at] != expected[n * 10 + k] && apart++ == 0 && wrong < 20)
+                printf("cnn: image %d, output %d is %d, not %d\n", n, k, y[at], expected[n * 10 + k]);
+            if (y[at] > y[best]) best = at;
+        }
+        wrong += apart != 0, right += best == labels[n];
+    }
+    // The first image on the CPU.
+    const uint32_t t1 = now();
+    for (int i = 0; i < DEPTH; i++) plain(net[i].l, i ? cube(i) : images, weights + net[i].weight, (const int16_t *)(operands + net[i].operand), cube(i + 1));
+    const uint32_t cpu = t1 - now();
+    for (int k = 0; k < 10; k++) wrong += cube(DEPTH)[k] != expected[k];
+    ok &= wrong == 0 && stopped == 0;
+    printf("%s: %d images, %d times, %d answers not the expected, %d runs with an error, %d digits right\n", ok ? "ok" : "FAIL", IMAGES, PASSES, wrong, stopped, right);
+    for (int i = 0; i < DEPTH; i++)
+        printf("cnn: layer %d: %lu cycles, %lu of them computing; %ld products\n", i, (unsigned long)(cycles[i] / IMAGES / PASSES),
+               (unsigned long)(steps[i] / IMAGES / PASSES), net[i].l.macs());
+    printf("cnn: %lu cycles an image; %d runs, %ld products; the CPU alone %lu\n",
+           (unsigned long)(all / IMAGES / PASSES), count, products, (unsigned long)cpu);
+    printf("%s\nEND\n", ok ? "TEST PASSED" : "TEST FAILED");
+    for (;;) {}
+}

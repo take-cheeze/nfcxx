@@ -1,0 +1,6 @@
+1
+inferred: (call-effects "f" (returns int) (nothrow) (noescape) (closed) (args (write (struct "S")) (write (struct "S")) (value bool)))
+f: loan-conflict: *%0[0..4] (A<*%0)
+f: loan-conflict: *%1[0..4] (A<*%1)
+f: loan-conflict: *%0[0..4] (B<*%0)
+f: loan-conflict: *%1[0..4] (B<*%1)

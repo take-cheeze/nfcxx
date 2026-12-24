@@ -159,11 +159,12 @@ Limits, all false negatives:
 
 ## C++ variable-length arrays
 
-EDG lowers a C++ VLA to `__vla_alloc`, `__vla_dealloc` and `__vla_dealloc_eh` (`3rd/edg/lib_src/vla_alloc.c`, in libC.a).
+EDG lowers a C++ VLA to `__vla_alloc`, `__vla_dealloc` and `__vla_dealloc_eh` (`3rd/edg/lib_src/vla_alloc.c`, in libC.a;
+`be/nfcxx_vla.c`, one pool per thread, replaces it in a hosted link).
 That allocator serves a VLA under 4096 bytes from one shared 32700-byte block, so two such VLAs have no redzone between
 them and an overflow of one writes into the next. With `-fsanitize=address` a hosted link puts `lib/asan/nfcxx_vla_asan.c`
-(built by `scripts/asan-vla`, gcc with `-fsanitize=address`) ahead of libC.a. It defines the same entry points, so
-libC.a's allocator is not linked. Each VLA is a malloc block of exactly the requested size: an overflow is a
+(built by `scripts/asan-vla`, gcc with `-fsanitize=address`) ahead of them. It defines the same entry points, so
+neither allocator is linked. Each VLA is a malloc block of exactly the requested size: an overflow is a
 `heap-buffer-overflow` in the block's redzone, and the block is freed where the VLA's scope ends, so a pointer kept past
 the scope is a `heap-use-after-free`. Both backends use it. The bookkeeping follows EDG's design: a record stack per
 thread (each record a block and a frame marker), and `free_dead` frees the records of frames a longjmp left. The records
