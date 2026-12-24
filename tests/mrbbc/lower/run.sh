@@ -575,15 +575,15 @@ if [ -f "$work/wide_blob.ir" ] && ! grep -q '&"mrbbc_symtab_init_blob" .*(const 
 fi
 
 # --recv-guards-in: RECV_GUARD's class tests only in the listed methods and their blocks (a trailing /bK is ignored);
-# the class words are one table (mrbbc_clsw)
+# the class words are one table (mrbbc_clsw), which the two CLASS instructions store and each guard reads
 printf 'class H\n  def name = "h"\nend\nclass U\n  def self.s(l) = l.each { |x| x.name }\n  def a(l) = l.each { |x| x.name }\n  def b(l) = l.each { |x| x.name }\nend\nl = [H.new, 1]\nU.new.a(l); U.new.b(l); U.s(l)\n' > "$work/guards_in.rb"
 printf '# hot\nU#a/b0\nU.s\n' > "$work/guards_in.txt"
-guards() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/guards_in.rite" 2> /dev/null | grep -c '&"mrbbc_obj_cls_word"'; }
+guards() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/guards_in.rite" 2> /dev/null | grep -c '(offset @"mrbbc_clsw"'; }
 if "$MRBC" -o "$work/guards_in.rite" "$work/guards_in.rb" > /dev/null 2>&1; then
   all=$(guards) some=$(guards "--recv-guards-in=$work/guards_in.txt") none=$(guards --no-recv-guards)
-  if [ "$all $some $none" != "3 2 0" ] ||
+  if [ "$all $some $none" != "5 4 2" ] ||
     "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/guards_in.rite" 2> /dev/null | grep -q '"mrbbc_clsw[0-9]'; then
-    echo "FAIL recv guards in: guarded sites [$all $some $none], expected 3 2 0 from one table of class words"
+    echo "FAIL recv guards in: guarded sites [$all $some $none], expected 5 4 2 uses of one table of class words"
     fail=1
   fi
 else

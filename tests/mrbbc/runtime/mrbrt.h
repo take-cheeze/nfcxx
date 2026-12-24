@@ -912,6 +912,7 @@ void mrbbc_symtab_extra(long total);
 /* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */
 /* --static-mixins: a computed send of include, extend or prepend is refused */
 void mrbbc_static_mixins(void);
+void mrbbc_core_first_name(const char *name);
 void mrbbc_static_names_init(const char *const *names, long n);
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw);
 int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw);

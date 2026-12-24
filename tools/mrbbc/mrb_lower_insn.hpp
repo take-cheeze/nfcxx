@@ -1122,9 +1122,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       case mrb::OP_GETIDX:
       case mrb::OP_GETIDX0: {
         // R[a] = R[a][R[a+1]] (GETIDX), R[a] = R[b][0] (GETIDX0; the scratch register a+1 of the VM's fallback is not
-        // needed by the runtime). An Array with an Integer index in range is read inline (emit_ary_get), unless the
-        // program defines a [] (the runtime's Array#[] does not look one up, as mruby's OP_GETIDX does not, so this
-        // only keeps the inline path to the plain programs).
+        // needed by the runtime). An Array with an Integer index in range is read inline (emit_ary_get; see
+        // ary_index_plain).
         const bool zero_idx = in.op == mrb::OP_GETIDX0;
         const bool fgive = fidx_site(idx);  // (Float items of Arrays: the pair first, as every path after it reads it)
         const Unboxed give = fgive ? unboxed_pair(c) : Unboxed{};
@@ -1145,7 +1144,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
         }
         std::string done;
-        if (ary_index_inline() && sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0) {
+        if (ary_index_plain(sh, "[]")) {
           done = done_label(c);
           emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
                        fgive ? &give : nullptr, sh.fitems);
@@ -1171,14 +1170,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       }
       case mrb::OP_SETIDX: {
         // R[a][R[a+1]] = R[a+2]; the value of the assignment is left in R[a] (vm.c). An Array that is not frozen with an
-        // Integer index in range is written inline (emit_ary_set), unless the program defines a []= (as for GETIDX).
+        // Integer index in range is written inline (emit_ary_set; see ary_index_plain).
         std::string done;
         if (const auto fu = unboxed.find(x[0] + 2); fu != unboxed.end()) {  // (Float items of Arrays: fset_at)
           done = done_label(c);
           emit_ary_set_flt(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), fu->second, done);
           unboxed.erase(fu);
         }
-        if (ary_index_inline() && sh.defined.count("[]=") == 0 && sh.native_names.count("[]=") == 0) {
+        if (ary_index_plain(sh, "[]=")) {
           if (done.empty()) done = done_label(c);
           emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
         }
@@ -3331,12 +3330,13 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           const long dj = c.ivar_ok.empty() ? -1 : ivar_family_slot(c.ivar_cref, raw);
           const bool reader = c.kind == Kind::Method && !c.fret.empty() && fret_reader_body(c.irep);
           if (dj >= 0 && in.op == mrb::OP_GETIV && !reader) {
-            emit_getiv_direct(c, dj, c.reg(x[0]),
+            emit_getiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
                               "(eval (call void &\"" +
                                   sym_ns_fn(getiv_here && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " +
-                                  c.reg(x[0]) + " " + c.reg(0) + " " + sym + " " + ic + "))");
+                                  c.reg(x[0]) + " " + c.reg(0) + " " + sym + " " + ic + "))",
+                              getiv_here && flt_inline());
           } else if (dj >= 0 && in.op == mrb::OP_SETIV && unboxed.find(x[0]) == unboxed.end()) {
-            emit_setiv_direct(c, dj, c.reg(x[0]),
+            emit_setiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
                               "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + c.reg(0) + " " + sym + " " +
                                   c.reg(x[0]) + " " + ic + "))");
           } else if (in.op == mrb::OP_GETIV) {
@@ -5528,8 +5528,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // one (a local's Float may have one already).
   auto fset_at = [&](std::size_t k) {
     const mrb::Insn &in = insns[k];
-    if (in.op != mrb::OP_SETIDX || !flt_inline() || !ary_index_inline() || sh.defined.count("[]=") != 0 ||
-        sh.native_names.count("[]=") != 0)
+    if (in.op != mrb::OP_SETIDX || !flt_inline() || !ary_index_plain(sh, "[]="))
       return false;
     const unsigned a = in.args.at(0);
     return a >= irep.nlocals && dead_from(in.pc, k + 1, a) && dead_from(in.pc, k + 1, a + 2);
@@ -5669,8 +5668,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // unboxed item (emit_ary_fitem's give), only to such an operator, as for an instance variable
   auto fidx_site = [&](std::size_t idx) {
     const mrb::Insn &in = insns[idx];
-    return (in.op == mrb::OP_GETIDX || in.op == mrb::OP_GETIDX0) && sh.fitems && flt_inline() && ary_index_inline() &&
-           sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0 && in.args.at(0) >= irep.nlocals &&
+    return (in.op == mrb::OP_GETIDX || in.op == mrb::OP_GETIDX0) && sh.fitems && flt_inline() && ary_index_plain(sh, "[]") && in.args.at(0) >= irep.nlocals &&
            unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX;
   };
   // the locals that may hold an unboxed Float (the MOVEs into them that carry one), each with its double and its flag
