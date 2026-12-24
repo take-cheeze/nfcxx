@@ -1,0 +1,1 @@
+- mrbbc decides `x.is_a?(C)` in place for a class of the program that is no String, Array, Hash or Integer.

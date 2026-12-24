@@ -600,6 +600,7 @@ struct Shared {
   std::vector<IncDecl> inc_decls;
   bool inc_unknown = false;  // an include or prepend whose receiver, argument count or kind is not a plain `include X` of a body
   std::map<std::string, std::string> super_of;              // closed_const_prepare: class (full) -> superclass (full, or a core name; "" none, "?" not known)
+  std::set<std::string> expr_super;                        // the classes with a superclass that is an expression (Class.new(...)) in some class statement
   std::map<std::string, std::vector<std::string>> incs_of;  // class (full) -> included modules, in order
   std::map<std::string, ClosedDef> closed;
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::size_t> load_seq;
@@ -916,7 +917,8 @@ struct Ctx {
   // A push or << on an Array of exact class (exact_core_prepare): the instruction it is at (SIZE_MAX: none)
   std::size_t exact_arr_pc = SIZE_MAX;
   // ISA_INLINE: the is_a? or kind_of? send whose argument is the core Array, String or Hash (isa_core_kind): the
-  // instruction it is at (SIZE_MAX: none) and the object kind of that class's values
+  // instruction it is at (SIZE_MAX: none) and the object kind of that class's values; 0 for a class of the program that no
+  // String, Array, Hash or Integer is of (isa_class_apart)
   std::size_t isa_pc = SIZE_MAX;
   int isa_kind = 0;
   // the same for `Array === x` (a `when Array`): the send whose receiver is the core class and whose argument a MOVE set
@@ -1933,7 +1935,10 @@ constexpr int kGcObjKind = 5;  // (GC_OBJ: a program object)
 // (r is the value tested and dst the register the answer goes to: the same one for is_a?, the class's for ===. objects:
 // an instance of a program class is of none of the three either, where every such instance has is_a? (no class under
 // BasicObject alone) or the test is the class's ===.)
-void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kind, const std::string &done, bool objects) {
+// kind 0 is a class of the program that none of the three is of (isa_class_apart), in the register cls: an instance of
+// exactly that class is of it, and any other instance goes to the call, which walks its superclasses.
+void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kind, const std::string &done, bool objects,
+                   const std::string &cls = "") {
   const std::string wt = wty(), w = load_word(c, r);
   std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh();
   c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
@@ -1949,6 +1954,17 @@ void emit_isa_core(Ctx &c, const std::string &r, const std::string &dst, int kin
     const std::string is = c.fresh();
     c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(other) + ")))");
     c.line("(if " + is + " (then");
+    if (kind == 0 && other == kGcObjKind) {
+      const std::string op = c.fresh(), have = c.fresh(), same = c.fresh(), want = load_word(c, cls);
+      c.line("(let " + op + " (ptr " + wt + ") (offset " + p + " 0))");  // (MObj.cls)
+      c.line("(let " + have + " " + wt + " (load " + wt + " " + op + "))");
+      c.line("(let " + same + " bool (eq " + wt + " " + have + " " + want + "))");
+      c.line("(if " + same + " (then");
+      store_tag(c, dst, kTagTrue);
+      c.line("(goto " + done + ")");
+      c.line("))))");
+      continue;
+    }
     store_tag(c, dst, other == kind ? kTagTrue : kTagFalse);
     c.line("(goto " + done + ")");
     c.line("))");

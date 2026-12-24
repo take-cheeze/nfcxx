@@ -528,7 +528,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     c.isa_pc = SIZE_MAX;
     if (!lit_skip && idx > 0) {
       const int kind = isa_core_kind(sh, irep, insns, landing, idx);
-      if (kind != 0) c.isa_pc = in.pc, c.isa_kind = kind;
+      if (kind != 0 || isa_class_apart(sh, irep, insns, landing, idx)) c.isa_pc = in.pc, c.isa_kind = kind;
     }
     c.eqq_pc = SIZE_MAX;
     if (!lit_skip && idx > 1) {
