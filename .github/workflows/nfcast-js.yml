@@ -28,7 +28,7 @@ permissions:
 jobs:
   nfcast-js:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Programs against Node.js's output, and the host API
@@ -37,14 +37,17 @@ jobs:
         run: NFCAST_JS_FLAGS="-fno-exceptions -fno-rtti" tests/nfcast-js/run.sh
       - name: Lowered to C++ by tools/nfcast-js-aot
         run: NFCAST_JS_AOT=1 tests/nfcast-js/run.sh
-      - name: 32-bit
-        run: |
-          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
-          sudo apt-get install -y --no-install-recommends g++-multilib
-          NFCAST_JS_FLAGS=-m32 NFCAST_JS_AOT=1 tests/nfcast-js/run.sh
       - name: AddressSanitizer and UndefinedBehaviorSanitizer
         run: NFCAST_JS_SANITIZE=1 tests/nfcast-js/run.sh
       - name: With naraku's Unicode tables (the property escapes of regular expressions)
         run: |
           git submodule update --init --depth 1 3rd/naraku
           tests/nfcast-js/run.sh
+      # Last: its packages come from a mirror that is slow at times. g++-multilib upgrades every installed package of the
+      # compilers' versions; those that nothing here uses are removed first, which spares about 80 of the 179 MB.
+      - name: 32-bit
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get remove -y '^gfortran-1[34].*' '^(gcc|g\+\+|cpp)-14.*-linux-gnu$' '^lib(gfortran|gcc|stdc\+\+|objc)-14-dev$' || true
+          sudo apt-get install -y --no-install-recommends g++-multilib
+          NFCAST_JS_FLAGS=-m32 NFCAST_JS_AOT=1 tests/nfcast-js/run.sh
