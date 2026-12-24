@@ -817,16 +817,18 @@ void emit_ref(const std::string &s, std::string &out) {
          ", @object\n\t.size " + d + ", 8\n" + d + ":\n\t.quad " + s + "\n\t.text\n";
 }
 
-void emit_pool(const Pool &pool, std::string &out) {
+void emit_pool(const Pool &pool, std::string &out, bool apple) {
   if (pool.v.empty()) return;
-  out += "/* floating point constants */\n.section .rodata\n";
+  out += "/* floating point constants */\n";
+  if (!apple) out += ".section .rodata\n";
   for (int size : {16, 8, 4}) {
     bool any = false;
     for (size_t i = 0; i < pool.v.size(); i++) {
       if (pool.v[i].second != size) continue;
+      if (!any && apple) out += size == 16 ? ".section __TEXT,__literal16,16byte_literals\n" : size == 8 ? ".section __TEXT,__literal8,8byte_literals\n" : ".section __TEXT,__literal4,4byte_literals\n";
       if (!any) out += size == 16 ? ".p2align 4\n" : size == 8 ? ".p2align 3\n" : ".p2align 2\n";
       any = true;
-      out += ".Lxfp" + std::to_string(i) + ":\n";
+      out += (apple ? "Lxfp" : ".Lxfp") + std::to_string(i) + ":\n";
       if (size == 4) out += "\t.int " + std::to_string((int32_t)pool.v[i].first) + "\n";
       else out += "\t.quad " + std::to_string(pool.v[i].first) + "\n";
       if (size == 16) out += "\t.quad " + std::to_string(pool.v[i].high) + "\n";

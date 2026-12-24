@@ -92,6 +92,19 @@
 @@ -699 +699 @@
 -	if (!nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
 +	if (nosibcall || !nostack || b->jmp.type != Jret0 || !req(i1->arg[1], R))
+--- a/arm64/abi.c
++++ b/arm64/abi.c
+@@ -271 +271 @@
+-			if (!(c->class & (Cptr|Cstk)) && typ[i->arg[0].val].align > 3 && (gp-gpreg) & 1 && ngp > 0) {
++			if (!T.apple && !(c->class & (Cptr|Cstk)) && typ[i->arg[0].val].align > 3 && (gp-gpreg) & 1 && ngp > 0) {
+@@ -275,0 +276,2 @@
++			if (!(c->class & Cptr) && typ[i->arg[0].val].align > 3)
++				c->align = 16;	/* where it is on the stack */
+@@ -292,0 +295,4 @@
++			if (T.apple && c->ishfa) {	/* packed, as its members alone */
++				c->align = KWIDE(c->hfa.base) ? 8 : 4;
++				c->size = c->t->size;
++			}
 --- a/arm64/emit.c
 +++ b/arm64/emit.c
 @@ -155 +155 @@

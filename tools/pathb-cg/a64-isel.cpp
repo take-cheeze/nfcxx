@@ -26,7 +26,9 @@ namespace {
 
 using namespace a64;
 
-constexpr Sel::Regs Aapcs{0, V0, 8, 9, {0, 1}, {9, 10}, bit(9) | bit(10) | bit(11), false, 192};
+constexpr Sel::Regs Aapcs{0, V0, 8, 9, {0, 1}, {9, 10}, bit(9) | bit(10) | bit(11), false, 192, false};
+// (Apple's: the variadic arguments are on the stack)
+constexpr Sel::Regs Apple{0, V0, 8, 9, {0, 1}, {9, 10}, bit(9) | bit(10) | bit(11), false, 0, false};
 
 // The machine's condition after a comparison (invert() holds for these as well; an unordered one sets C and V).
 uint8_t code(uint8_t cc, bool fp) {
@@ -50,7 +52,7 @@ uint8_t code(uint8_t cc, bool fp) {
 }
 
 struct A64Sel : Sel {
-  A64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, &Ma64) { rg = &Aapcs; }
+  A64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, &Ma64) { rg = mod.opt.apple ? &Apple : &Aapcs; }
 
   bool num(Ref r, uint8_t k, int64_t *v) const {
     if (!f.isnum(r)) return false;
@@ -329,7 +331,7 @@ struct A64Sel : Sel {
     // the one that is an inverted value, or a shifted one, goes second
     auto inverted = [&](Ref r) -> Ins * {
       Ins *d = def(r);
-      int64_t w;
+      int64_t w = 0;
       return d && d->op == Xor && d->cls == i.cls && num(d->b, i.cls, &w) && w == -1 && !need[r] && f.tmp[r].nuse == 1 && f.tmp[r].blk == cb ? d : nullptr;
     };
     if (!inverted(b) && a > 0 && inverted(a)) std::swap(a, b);
@@ -476,7 +478,8 @@ struct A64Sel : Sel {
   }
 
   // AAPCS64: 8 registers of each kind. An aggregate of up to four floats of one size has each in one; another of up to 16 bytes is in one or
-  // two; a larger one is a copy of the caller's.
+  // two; a larger one is a copy of the caller's. Apple's has what is on the stack at its own size and alignment, and all variadic
+  // arguments there, in 8 bytes or a multiple; an aggregate's first register may be an odd one.
   static int floats(const Type &t) {
     if (t.dark || t.leaves.empty()) return 0;
     uint32_t z = t.leaves[0].size, end = 0;
@@ -490,33 +493,38 @@ struct A64Sel : Sel {
   std::vector<Place> places(const ArgTypes &args, bool, Taken *tk) override {
     int ni = 0, ns = 0;
     uint32_t off = 0;
+    bool apple = m.opt.apple;
     std::vector<Place> out;
     auto stack = [&](uint32_t size, uint32_t al) {
       off = (off + al - 1) & ~(al - 1);
       uint32_t at = off;
-      off += (size + 7) & ~7u;
+      off += apple ? size : (size + 7) & ~7u;
       return (int32_t)at;
     };
     for (auto &a : args) {
+      if (apple && (int32_t)out.size() == named) ni = ns = 8, off = (off + 7) & ~7u;
+      bool va = apple && (int32_t)out.size() >= named;
       Place p;
       const Type *t = a.second >= 0 ? &m.types[a.second] : nullptr;
       int n = t ? floats(*t) : 0;
       if (t && !n && inmem(*t)) p.ptr = true, t = nullptr;
       if (!t) {
+        if (apple && !va && !p.ptr && (a.first == W || a.first == S)) p.size = (uint8_t)(a.narrow ? std::abs(a.narrow) : 4);
         if (!p.ptr && isfp(a.first)) {
           if (ns < 8) p.add(V0 + ns++, a.first, 0, 8);
-          else p.off = stack(8, 8);
+          else p.off = stack(p.size, p.size);
         } else if (ni < 8) p.add(ni++, p.ptr ? (uint8_t)L : a.first, 0, 8);
-        else p.off = stack(8, 8);
+        else p.off = stack(p.size, p.size);
       } else if (n) {
         if (ns + n <= 8) fill(p, *t, n, ns), ns += n;
-        else ns = 8, p.off = stack(t->size, t->align < 16 ? 8 : 16);
+        else ns = 8, p.off = stack(t->size, apple && !va ? t->leaves[0].size : t->align < 16 ? 8 : 16);
       } else {
         n = (int)(t->size + 7) / 8;
-        if (t->align >= 16) ni += ni & 1;
+        if (t->align >= 16 && !apple) ni += ni & 1;
         if (ni + n <= 8) fill(p, *t, 0, ni), ni += n;
-        else ni = 8, p.off = stack(t->size, t->align < 16 ? 8 : 16);
+        else ni = 8, p.off = stack(whole(t->size), t->align < 16 ? 8 : 16);
       }
+      if (va) off = (off + 7) & ~7u;
       out.push_back(p);
     }
     *tk = {ni, ns, off};
@@ -539,6 +547,17 @@ struct A64Sel : Sel {
         Mem a = address(i.a, 0);
         std::vector<MIns> made;
         made.swap(pend);
+        if (m.opt.apple) {   // (one address)
+          MIns st = make(MStore, L), la = make(MLea, L, st.a = newv(L));
+          st.size = 8;
+          st.mem = a;
+          la.mem.on = true;
+          la.mem.slot = over;
+          push(st);
+          push(la);
+          pend.swap(made);
+          return flush();
+        }
         auto put = [&](uint8_t size, int32_t at) {
           MIns st = make(MStore, size == 8 ? L : W);
           st.size = size;
@@ -562,6 +581,25 @@ struct A64Sel : Sel {
         }
         pend.swap(made);
         return flush();
+      }
+      case Tlv: {   // the function that the variable's descriptor starts with, called with the descriptor's address
+        MIns o = make(MCall, L, i.to), fn = make(MLoad, L, newv(L)), at = make(MTls, L, newv(L));
+        o.fd = rg->ret;
+        o.call = (int32_t)mf.calls.size();
+        o.clob = mf.mc->clobber();
+        at.mem.on = at.mem.thread = true;
+        at.mem.sym = i.aux;
+        fn.size = 8;
+        fn.mem.on = true;
+        fn.mem.base = at.d;
+        MCallInfo ci;
+        ci.eh = EhNever;
+        ci.uses = {{at.d, (int8_t)0}, {fn.d, mf.mc->itmp}};
+        mf.calls.push_back(std::move(ci));
+        mf.hascall = true;
+        push(o);
+        push(fn);
+        return push(at);
       }
       case Add: return isfp(i.cls) ? alu(i, AluFadd) : add(i);
       case Sub: return alu(i, isfp(i.cls) ? AluFsub : AluSub);

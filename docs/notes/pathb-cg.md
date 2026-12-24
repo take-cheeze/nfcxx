@@ -1,6 +1,6 @@
-# Path B's own code generator, for x86-64, arm64 and riscv64
+# Path B's own code generator, for x86-64, arm64 (Linux and macOS) and riscv64
 
-`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux and for arm64 macOS. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
 `--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
@@ -10,13 +10,13 @@ gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts c
 says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `arm64` and `rv64` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `arm64`, `arm64_apple` and `rv64` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
 
 ## What goes to QBE
 
 - objects larger than 2 GB;
 - a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
-- everything, for another target than `amd64_sysv`, `arm64` and `rv64` and for an option of QBE's that it does not know (`-m16`, `-d`).
+- everything, for another target than `amd64_sysv`, `arm64`, `arm64_apple` and `rv64` and for an option of QBE's that it does not know (`-m16`, `-d`).
 
 `NFCXX_PATHB_CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
 fails). `NFCXX_PATHB_CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
@@ -97,6 +97,24 @@ blocks and joins, not loops. Two symbols may be names of one object (an alias). 
 - QBE's `va_start` counts a general register as free that an aggregate too large for the rest of them has closed; this one does what
   GCC does (`tests/pathb-cg/cross.sh arm64`, the random signatures).
 
+## arm64 macOS
+
+`arm64_apple` is the arm64 of above (`Options::apple`) with these differences:
+
+- The text is Mach-O's: an underscore before each name that is not quoted, local labels with `Lx`, `@page` and `@pageoff`, other sections,
+  no symbol types or sizes. The exception tables reach a type through `NAME@GOT`, so there is no `DW.ref.NAME`.
+- What is on the stack has its own size and alignment: a `char` takes one byte, and a structure of floats is packed. The variadic arguments
+  are all there, in 8 bytes each, so `va_list` is one pointer and there is no area for the registers. An aggregate that is aligned on
+  16 bytes may start at an odd register.
+- The caller extends an argument of 8 or 16 bits to 32 (`sb`, `ub`, `sh`, `uh` in the IL), and the callee its result. The emitter does not use
+  those types yet: it passes a `char` as a `w`, which is wrong for one that clang expects on the stack.
+- A thread-local variable is a descriptor, and its address is what the function in there returns (`Tlv`, a call). The value numbering
+  leaves one of them where one is enough.
+- No stack guard, as QBE has none there.
+
+`cross.sh arm64_apple` runs on macOS, and on Linux with clang and `tests/pathb-cg/apple-cc.rb`. That compiles the C parts for macOS, checks
+that clang assembles each file as Mach-O, and then translates the assembly to ELF's terms to run it.
+
 ## riscv64
 
 - A register is numbered as the machine does. `t4` and `ft11` are the allocator's own, `t6` is the emitter's, and `s0` is only used as the
@@ -156,7 +174,7 @@ whose programs have to print the same. Random signatures (`abi.rb`) are compiled
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
-`tests/pathb-cg/cross.sh arm64` and `cross.sh rv64` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64` and `cross.sh arm64_apple` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
 random functions that QBE cannot compile are counted apart.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed

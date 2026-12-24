@@ -250,24 +250,45 @@ struct Parser {
     }
     lx.p++;
     k.sym = m.sym(lx.name());
+    if (k.thread && m.opt.apple) return tlv(k.sym);
     if (k.thread && m.opt.pic) k.ext = true;
     return f.addcon(k);
   }
+  Ref tlv(int32_t sym) {   // (a call; the optimizer leaves one of those that another dominates)
+    f.leaf = false;
+    Ref r = op(Tlv, L, 0, 0);
+    f.blk[cur].ins.back().aux = sym;
+    return r;
+  }
   // a class, or an aggregate type (*type)
+  int8_t narrow = 0;   // of the last one (Arg::narrow)
   uint8_t cls(int32_t *type) {
     *type = -1;
+    narrow = 0;
     if (lx.peek() == ':') {
       lx.p++;
       *type = m.findtype(lx.word());
       return L;
     }
     std::string_view w = lx.word();
-    if (w == "w" || w == "sb" || w == "ub" || w == "sh" || w == "uh") return W;
+    if (w == "w") return W;
+    if (w == "sb" || w == "ub" || w == "sh" || w == "uh") {
+      narrow = (int8_t)((w[1] == 'b' ? 1 : 2) * (w[0] == 's' ? -1 : 1));
+      return W;
+    }
     if (w == "l") return L;
     if (w == "s") return S;
     if (w == "d") return D;
     lx.fail("a class expected");
   }
+  Ref widen(Ref r, int8_t n) {   // Apple's callers and callees extend what they pass and return
+    if (!n || !m.opt.apple) return r;
+    r = op(Ext, W, r, 0);
+    f.blk[cur].ins.back().size = (uint8_t)(n < 0 ? -n : n);
+    f.blk[cur].ins.back().sign = n < 0;
+    return r;
+  }
+  int8_t retnarrow = 0;
   void define(Ref r, uint8_t c, int32_t b, int32_t i) {
     Tmp &t = f.tmp[r];
     if (t.cls != None) {
@@ -289,7 +310,7 @@ struct Parser {
       } else if (w == "function") break;
       else lx.fail("function expected");
     }
-    if (lx.peek() != '$') f.ret = cls(&f.rettype);
+    if (lx.peek() != '$') f.ret = cls(&f.rettype), retnarrow = narrow;
     lx.need('$');
     f.name = lx.name();
     lx.need('(');
@@ -298,12 +319,12 @@ struct Parser {
         f.variadic = true;
         lx.p += 3;
       } else {
-        Param q{L, -1, 0, false};
+        Param q{L, -1, 0, false, 0};
         if (lx.peek() == 'e') {
           lx.word();
           q.env = true;
         } else
-          q.cls = cls(&q.type);
+          q.cls = cls(&q.type), q.narrow = narrow;
         lx.need('%');
         q.r = tmpref(lx.word());
         define(q.r, q.cls, 0, -1);
@@ -359,7 +380,7 @@ struct Parser {
   // The next variadic argument: from the registers' save area while the offset is in it, else from the caller's stack.
   void vaarg(uint8_t c, Ref to) {
     Ref ap = ref();
-    if (m.opt.arch == R64) {   // (all in one place, the registers' area right below the stack's)
+    if (m.opt.arch == R64 || m.opt.apple) {   // (all in one place: rv64's has the registers' area right below the stack's)
       Ref p = read(L, ap, 8);
       write(op(Add, L, p, f.number(8)), ap, 8);
       read(c, p, c == L || c == D ? 8 : 4, to);
@@ -515,7 +536,8 @@ struct Parser {
       } else {
         Arg a;
         a.cls = cls(&a.type);
-        a.r = ref();
+        a.narrow = narrow;
+        a.r = widen(ref(), a.narrow);
         ci.args.push_back(a);
       }
       lx.eat(',');
@@ -611,7 +633,11 @@ struct Parser {
         Phi ph{to, k, {}, {}};
         do {
           ph.blk.push_back(block());
-          ph.arg.push_back(ref());
+          int at = cur;
+          cur = 0;   // (what makes the operand, if anything does, goes to the entry)
+          Ref r = ref();
+          cur = at;
+          ph.arg.push_back(r);
         } while (lx.eat(','));
         define(to, k, cur, -1);
         f.blk[cur].phi.push_back(std::move(ph));
@@ -644,7 +670,7 @@ struct Parser {
       case "ret"_k:
         b->jt = Jret;
         if (lx.peek() != '\n') {
-          Ref r = ref();
+          Ref r = widen(ref(), retnarrow);
           f.blk[cur].jarg = r;
         }
         return;
@@ -910,7 +936,7 @@ void fields(Module &m, Lexer &lx, Type &t, uint32_t &size, uint32_t &align) {
 
 // The "type" definitions of a piece of text that is not a function (the rest of it is QBE's).
 // The data, as QBE writes it (emit.c emitdat).
-void emit_data(std::string_view text, std::string &o) {
+void emit_data(std::string_view text, std::string &o, bool apple) {
   Lexer lx(text);
   auto num = [&](int64_t v) { o += std::to_string(v); };
   for (;;) {
@@ -958,7 +984,22 @@ void emit_data(std::string_view text, std::string &o) {
     }
     lx.need('{');
     int64_t zero = 0;   // so many zeros so far and nothing else, or -1
+    auto sym = [&](std::string_view s) {
+      if (apple && s[0] != '"') o += '_';
+      o += s;
+    };
     auto head = [&](bool bss) {
+      if (apple && thread) {   // the variable is a descriptor; its first value has a name of its own
+        if (name[0] == '"') lx.fail("a thread-local variable with a quoted name");
+        o += ".section __DATA,__thread_vars,thread_local_variables\n.p2align 3\n";
+        if (exported) o += ".globl ", sym(name), o += '\n';
+        sym(name), o += ":\n\t.quad __tlv_bootstrap\n\t.quad 0\n\t.quad ", sym(name), o += "$tlv$init\n";
+        o += ".section __DATA,__thread_data,thread_local_regular\n.balign ";
+        num(align);
+        o += '\n';
+        sym(name), o += "$tlv$init:\n";
+        return;
+      }
       if (!sec.empty()) {
         o += ".section ";
         o += sec;
@@ -968,8 +1009,8 @@ void emit_data(std::string_view text, std::string &o) {
       o += "\n.balign ";
       num(align);
       o += '\n';
-      if (exported) o += ".globl ", o += name, o += '\n';
-      o += name;
+      if (exported) o += ".globl ", sym(name), o += '\n';
+      sym(name);
       o += ":\n";
     };
     auto fill = [&](int64_t n) { o += "\t.fill ", num(n), o += ",1,0\n"; };
@@ -998,7 +1039,7 @@ void emit_data(std::string_view text, std::string &o) {
         o += c == 'b' ? "\t.byte " : c == 'h' ? "\t.short " : c == 'w' ? "\t.int " : "\t.quad ";
         if (q == '$') {
           lx.p++;
-          o += lx.name();
+          sym(lx.name());
           int64_t off = lx.eat('+') ? lx.number() : 0;
           if (off >= 0) o += '+';
           num(off);
@@ -1029,11 +1070,12 @@ void emit_data(std::string_view text, std::string &o) {
     }
     if (common) {
       if (zero == -1) lx.fail("invalid common data definition");
-      o += ".comm ", o += name, o += ',', num(zero), o += ',', num(align), o += '\n';
+      o += ".comm ", sym(name), o += ',', num(zero), o += ',', num(apple ? __builtin_ctzll((uint64_t)align) : align), o += '\n';
     } else {
       if (zero != -1) head(true), fill(zero);
-      o += ".type ", o += name, o += ", @object\n.size ", o += name, o += ", ";
-      if (zero != -1) num(zero);
+      if (!apple) o += ".type ", o += name, o += ", @object\n.size ", o += name, o += ", ";
+      if (apple) ;
+      else if (zero != -1) num(zero);
       else o += ".-", o += name;
       o += '\n';
     }

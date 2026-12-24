@@ -790,7 +790,7 @@ struct Opt {
           for (size_t e = 0; e < ents.size(); e++) link((int32_t)e);
         }
         bool hit = false;
-        int32_t aux = i.op == Vec || i.op == Select ? i.aux : 0;
+        int32_t aux = i.op == Vec || i.op == Select || i.op == Tlv ? i.aux : 0;
         for (int32_t e = table[slot(key, i.a, i.b)]; e >= 0; e = ents[e].next) {
           Ent &x = ents[e];
           if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi)) {

@@ -1131,8 +1131,9 @@ module Qbe
     # leaves the skipped register live through the call (spill.c: the register set at a block end is not rglob, an assertion).
     # The emitter takes the skipped register itself instead: a zero integer argument before the aggregate, and an unused
     # integer parameter before it in the definition. The aggregate then starts at the same register AAPCS64 gives it.
+    # Darwin's convention skips none.
     def even_pad?(info, ints)
-      Qbe.aarch64 && info.shape == "leaves" && info.align == 16 && info.ints.to_i > 0 && ints.odd? && ints + info.ints <= 8
+      Qbe.aarch64 && !Qbe.darwin && info.shape == "leaves" && info.align == 16 && info.ints.to_i > 0 && ints.odd? && ints + info.ints <= 8
     end
 
     def allocs
@@ -3539,9 +3540,7 @@ end
           # An empty class is passed as nothing (its argument is dropped, as the callee does not take it).
           unless info.shape == "empty"
             if even_pad?(info, ints)
-              # the register AAPCS64 skips before the 16-byte aligned aggregate (even_pad?); a variadic call on Darwin passes
-              # the aggregate on the stack (no register is skipped there), so the pad is refused in that case
-              raise QbeUnsupported, "variadic call on Darwin with a 16-byte aligned aggregate after an odd number of integer arguments" if nfixed && Qbe.darwin
+              # the register AAPCS64 skips before the 16-byte aligned aggregate
               pad_slots << args.size
               args << "l 0"
               ints += 1

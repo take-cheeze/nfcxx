@@ -155,6 +155,7 @@ struct Sel {
     Part p[4];             // (in no register, with off: that part is on the stack)
     int n = 0;
     int32_t off = -1;
+    uint8_t size = 8;      // on the stack, of a number
     bool ptr = false;
     void add(int r, uint8_t c, uint32_t o, uint32_t s) { p[n++] = {(int8_t)r, c, o, s}; }
   };
@@ -169,7 +170,12 @@ struct Sel {
     uint32_t vasize;       // of the registers of the variadic arguments
     bool vabelow;          // which are right below the ones on the stack
   };
-  using ArgTypes = std::vector<std::pair<uint8_t, int32_t>>;   // class and type (Module::types), or -1
+  struct ArgType {
+    uint8_t first;         // the class
+    int32_t second;        // the type (Module::types), or -1
+    int8_t narrow;         // Arg::narrow
+  };
+  using ArgTypes = std::vector<ArgType>;
   const Regs *rg = nullptr;
   int32_t named = INT32_MAX;   // of the arguments of places(): how many are not variadic
   virtual std::vector<Place> places(const ArgTypes &args, bool hidden, Taken *t) = 0;
@@ -324,7 +330,7 @@ struct Sel {
     bool hidden = rt && inmem(*rt), two = mf.mc->amode;
     Taken tk;
     ArgTypes at;
-    for (const Arg &a : c.args) at.emplace_back(a.cls, a.type);
+    for (const Arg &a : c.args) at.push_back({a.cls, a.type, a.narrow});
     if (c.variadic) named = c.named;
     std::vector<Place> pl = places(at, hidden, &tk);
     named = INT32_MAX;
@@ -416,6 +422,7 @@ struct Sel {
         int64_t v;
         if (!isfp(a.cls) && isimm(a.r, a.cls, &v) && immstore(v)) st.hasimm = true, st.imm = v;
         else st.a = use(a.r, a.cls), st.size = isfp(a.cls) ? st.sz : 8;
+        st.size = std::min(st.size, p.size);
         st.mem.on = true;
         st.mem.out = p.off;
         stores.push_back(st);
@@ -548,7 +555,7 @@ struct Sel {
     if (b.jarg ? b.jarg != i.to || (isfp(i.cls) ? i.cls != f.ret : isfp(f.ret)) : i.to && need[i.to]) return false;
     Taken tk;
     ArgTypes at;
-    for (const Arg &a : c.args) at.emplace_back(a.cls, a.type);
+    for (const Arg &a : c.args) at.push_back({a.cls, a.type, a.narrow});
     if (c.variadic) named = c.named;
     std::vector<Place> pl = places(at, false, &tk);
     named = INT32_MAX;
@@ -614,7 +621,7 @@ struct Sel {
     Ref env = 0;
     for (Param &p : f.params)
       if (p.env) env = p.r;
-      else ps.push_back(p), at.emplace_back(p.cls, p.type);
+      else ps.push_back(p), at.push_back({p.cls, p.type, p.narrow});
     std::vector<Place> pl = places(at, hidden, &tk);
     for (size_t k = 0; k < ps.size(); k++)
       if (pl[k].ptr) ps[k].type = -1;   // (an address like another)
@@ -626,13 +633,15 @@ struct Sel {
     }
     if (mf.guard || mf.nofp) f.leaf = false;   // (an exchange of slots uses the stack: they are relative to rbp)
     if (f.variadic && !f.leaf) {
-      mf.vafp = tk.ns;
-      mf.vaint = tk.ni;
-      mf.vaobj = newobj(rg->vasize, 16);
-      if (rg->vabelow) mf.objs[mf.vaobj].incoming = true, mf.objs[mf.vaobj].off = -(int32_t)rg->vasize;
+      if (rg->vasize) {
+        mf.vafp = tk.ns;
+        mf.vaint = tk.ni;
+        mf.vaobj = newobj(rg->vasize, 16);
+        if (rg->vabelow) mf.objs[mf.vaobj].incoming = true, mf.objs[mf.vaobj].off = -(int32_t)rg->vasize;
+      }
       over = newobj(8, 8);
       mf.objs[over].incoming = true;
-      mf.objs[over].off = (int32_t)tk.stack;
+      mf.objs[over].off = (int32_t)((tk.stack + 7) & ~7u);
     }
     if (hidden) mf.params.emplace_back(sret = newv(L), rg->sret);
     std::vector<MIns> entry;
@@ -782,7 +791,15 @@ struct Sel {
             int32_t o = newobj(8, 8);
             mf.objs[o].incoming = true;
             mf.objs[o].off = pl[q].off;
-            mf.home[ps[q].r] = o;
+            if (pl[q].size < 8) {   // (packed: it is no slot of a register's size)
+              MIns ld = make(MLoad, ps[q].cls, ps[q].r);
+              ld.size = pl[q].size;
+              ld.sign = ps[q].narrow < 0;
+              ld.mem.on = true;
+              ld.mem.slot = o;
+              push(ld);
+            } else
+              mf.home[ps[q].r] = o;
           }
         }
       }

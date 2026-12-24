@@ -269,7 +269,7 @@ end
 # compile. Other targets are QBE's, and so is a compile that stores its functions' assembly (NFCXX_ASM_CACHE), which knows QBE's labels.
 $own_codegen = false
 def pathb_cg_binary
-  return nil unless $own_codegen && ENV["NFCXX_ASM_CACHE"].to_s.empty? && !$target32 && %w[amd64_sysv arm64 rv64].include?(qbe_target)
+  return nil unless $own_codegen && ENV["NFCXX_ASM_CACHE"].to_s.empty? && !$target32 && %w[amd64_sysv arm64 arm64_apple rv64].include?(qbe_target)
 
   exe = File.expand_path("../build/pathb-cg/pathb-cg", __dir__)
   error_exit("--own-codegen: no #{exe} (scripts/pathb-cg.rb builds it)") unless File.executable?(exe)

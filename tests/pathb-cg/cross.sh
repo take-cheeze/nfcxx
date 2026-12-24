@@ -2,29 +2,36 @@
 # tools/pathb-cg for arm64 and riscv64 Linux: QBE's tests and those in cases/, random functions (fuzz.rb) whose results have to be those
 # of QBE's code for the target, random signatures (abi.rb) whose callers and callees are the C compiler's too, jump tables, and the
 # stack guard. On that machine, or on x86-64 with its cross compiler (aarch64-linux-gnu-gcc, riscv64-linux-gnu-gcc) and qemu.
-#   tests/pathb-cg/cross.sh arm64|rv64   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
+# arm64_apple is macOS on arm64: there, or on Linux as arm64 is, with clang besides (apple-cc.rb).
+#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 arch=${1:-arm64}
-case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; *) echo "usage: $0 arm64|rv64" >&2; exit 2 ;; esac
-case $(uname -sm) in
-  "Linux $cpu") cc=cc; run= ;;
-  "Linux x86_64") cc="$cpu-linux-gnu-gcc -static"; run=qemu-$cpu ;;
+case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple" >&2; exit 2 ;; esac
+cxx=-lstdc++
+case "$(uname -sm) $arch" in
+  "Darwin arm64 arm64_apple") cc=cc; run=; cxx=-lc++ ;;
+  "Linux "*arm64_apple)
+    cc="ruby tests/pathb-cg/apple-cc.rb"; run=qemu-aarch64; [ "$(uname -m)" = aarch64 ] && run=
+    command -v clang > /dev/null || { echo "pathb-cg $arch: skipped (no clang)"; exit 0; } ;;
+  "Linux $cpu $arch") cc=cc; run= ;;
+  "Linux x86_64 $arch") cc="$cpu-linux-gnu-gcc -static"; run=qemu-$cpu ;;
   *) echo "pathb-cg $arch: skipped (needs Linux on $cpu or x86-64)"; exit 0 ;;
 esac
 command -v ${cc%% *} > /dev/null && { [ -z "$run" ] || command -v $run > /dev/null; } || { echo "pathb-cg $arch: skipped (no ${cc%% *} or $run)"; exit 0; }
-echo 'int main(void) { return 0; }' | $cc -x c - -lstdc++ -o /dev/null 2> /dev/null || { echo "pathb-cg $arch: skipped (${cc%% *} has no libstdc++)"; exit 0; }
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+echo 'int main(void) { return 0; }' > "$work/m.c"; $cc "$work/m.c" $cxx -o "$work/m" 2> /dev/null || { echo "pathb-cg $arch: skipped (${cc%% *} has no libstdc++)"; exit 0; }
 [ -x build/qbe/qbe ] || { echo "pathb-cg $arch: skipped (needs scripts/setup-qbe.sh)"; exit 0; }
 cg="$(ruby scripts/pathb-cg.rb) -t $arch --qbe=$repo/build/qbe/qbe" || exit 1
 qbe="$repo/build/qbe/qbe -t $arch"
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-jobs=${JOBS:-$(nproc)}
+jobs=${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}
+command -v timeout > /dev/null || { timeout() { shift; "$@"; }; export -f timeout; }   # (macOS has none)
 fail=0
 result() { # NAME LOG: ok when the log has no line that starts with FAIL
   if grep -q '^FAIL' "$2"; then grep -A12 '^FAIL' "$2" | head -40; echo "FAIL $arch $1"; fail=1
   else echo "ok $arch $1: $(grep -c '^ok' "$2") pass$(grep -c '^none' "$2" | sed -n 's/^[1-9].*/, & that QBE cannot compile/p')"; fi
 }
-export arch repo work cg qbe cc run NFCXX_PATHB_CG=strict
+export arch repo work cg qbe cc cxx run NFCXX_PATHB_CG=strict
 
 part() { # the text of a test between "# >>> NAME" and "# <<<"
   sed -n "/^# >>> $1/,/^# <<</p" "$2" | sed -e '1d;$d' -e 's/^# //' -e 's/#$//'
@@ -48,7 +55,7 @@ fuzz() {
     return
   fi
   $cg $opt -o "$p.x.s" "$p.il" &&
-    $cc -w -o "$p.q" "$p.c" "$p.q.s" -lstdc++ && $cc -w -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
+    $cc -w -o "$p.q" "$p.c" "$p.q.s" $cxx && $cc -w -o "$p.x" "$p.c" "$p.x.s" $cxx || { echo "FAIL seed $1"; return; }
   timeout 60 $run "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
   timeout 60 $run "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
   if cmp -s "$p.qo" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6; fi
@@ -58,15 +65,16 @@ fuzz() {
 # rv64's floats in aggregates that take the last registers)
 abi() {
   local p=$work/a$1
-  ruby tests/pathb-cg/abi.rb "$1" 10 "$p" && $cg -o "$p.1.s" "$p.il" && $cg -o "$p.2.s" "$p.2.il" && $cc -O1 -w -o "$p" "$p.c" "$p.1.s" "$p.2.s" &&
+  ruby tests/pathb-cg/abi.rb "$1" 10 "$p" "$arch" && $cg -o "$p.1.s" "$p.il" && $cg -o "$p.2.s" "$p.2.il" && $cc -O1 -w -o "$p" "$p.c" "$p.1.s" "$p.2.s" &&
     timeout 60 $run "$p" > "$p.o" && echo "ok seed $1" || { echo "FAIL seed $1"; head -5 "$p.o"; }
   rm -f "$p" "$p".*
 }
 export -f part ssa fuzz abi
 
-# (what has x86's atomic instructions or registers)
-ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -v '/\(atomic_index\|cmpxchg\|callee-saved\)\.ssa$' |
-  xargs grep -L "^# skip.* $arch" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
+# (what has x86's atomic instructions or registers; apple-cc.rb has no sigaction)
+skip=; case $cc in *apple-cc*) skip='|conaddr' ;; esac
+ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/(atomic_index|cmpxchg|callee-saved$skip)\.ssa\$" |
+  xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
 cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa"
 from=${PATHB_CG_SEED:-1} n=${PATHB_CG_FUZZ:-200}
 seq "$from" $((from + n - 1)) | xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
@@ -78,11 +86,11 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   # a table of jumps, which QBE has for x86-64 only
   printf 'function w $f(w %%x) {\n@s\n\tjtab %%x, @d, @a, @b, @c, @a, @b\n@a\n\tret 10\n@b\n\tret 20\n@c\n\tret 30\n@d\n\tret 40\n}\n' > "$work/jt.il"
   printf 'export function w $main() {\n@s\n\t%%a =w call $f(w 0)\n\t%%b =w call $f(w 2)\n\t%%c =w call $f(w 4)\n\t%%d =w call $f(w -1)\n\t%%e =w mul %%b, 2\n\t%%x =w add %%a, %%e\n\t%%g =w mul %%c, 3\n\t%%y =w add %%x, %%g\n\t%%h =w mul %%d, 4\n\t%%z =w add %%y, %%h\n\t%%r =w cnew %%z, 290\n\tret %%r\n}\n' >> "$work/jt.il"
-  $cg -o "$work/jt.s" "$work/jt.il" && grep -q '^.Lxjt' "$work/jt.s" && $cc -o "$work/jt" "$work/jt.s" && $run "$work/jt" && echo "ok jtab" || echo "FAIL jtab"
+  $cg -o "$work/jt.s" "$work/jt.il" && grep -q '^[.]*[lL]xjt' "$work/jt.s" && $cc -o "$work/jt" "$work/jt.s" && $run "$work/jt" && echo "ok jtab" || echo "FAIL jtab"
   # the stack guard stops a function whose array overflows
   printf 'export function w $smash(l %%n) {\n@s\n\t%%a =l alloc8 24\n@l\n\t%%i =l phi @s 0, @l %%j\n\t%%p =l add %%a, %%i\n\tstoreb 65, %%p\n\t%%j =l add %%i, 1\n\t%%c =w cultl %%j, %%n\n\tjnz %%c, @l, @e\n@e\n\t%%r =w loadub %%a\n\tret %%r\n}\n' > "$work/g.il"
   printf '#include <stdlib.h>\nint smash(long);\nint main(int c, char **v) { return smash(atoi(v[1])) != 65; }\n' > "$work/g.c"
-  for o in "-G strong" "-G all"; do
+  [ "$arch" = arm64_apple ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O)
     $cg $o -o "$work/g.s" "$work/g.il" && $cc -o "$work/g" "$work/g.c" "$work/g.s" && $run "$work/g" 24 && ($run "$work/g" 32) 2>&1 | grep -q smashing && echo "ok $o" || echo "FAIL $o"
   done
 } > "$work/more" 2>&1; result "jump tables and the stack guard" "$work/more"

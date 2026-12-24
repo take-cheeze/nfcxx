@@ -131,8 +131,9 @@ int main(int argc, char **argv) {
     else if (a.compare(0, 2, "-t") == 0 && (a.size() > 2 || i + 1 < argc)) {
       std::string t = a.size() > 2 ? a.substr(2) : argv[++i];
       if (t == "?") return puts("amd64_sysv"), 0;
-      m.opt.arch = t == "arm64" ? A64 : t == "rv64" ? R64 : X64;
-      whole = t != "amd64_sysv" && t != "arm64" && t != "rv64";
+      m.opt.apple = t == "arm64_apple";
+      m.opt.arch = t == "arm64" || m.opt.apple ? A64 : t == "rv64" ? R64 : X64;
+      whole = t != "amd64_sysv" && t != "arm64" && t != "rv64" && !m.opt.apple;
       args.push_back("-t");
       args.push_back(t);
     } else if (a == "-U" || a == "-p" || a == "-V" || a == "-F" || a == "-Y" || a == "-R" || a == "-C") {
@@ -155,6 +156,7 @@ int main(int argc, char **argv) {
     }
   }
   if (m.opt.arch != X64) m.opt.vec = m.opt.abs = false;
+  if (m.opt.apple) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
   std::string env = getenv("NFCXX_PATHB_CG") ? getenv("NFCXX_PATHB_CG") : "";
   bool strict = env.find("strict") != env.npos, stats = env.find("stats") != env.npos;
   std::string only = getenv("NFCXX_PATHB_CG_ONLY") ? getenv("NFCXX_PATHB_CG_ONLY") : "";   // (for a search: from, to)
@@ -182,7 +184,7 @@ int main(int argc, char **argv) {
           parse_type(m, p.text);
           src.read(p.text);
           pre.append(p.text);
-          emit_data(p.text, data);
+          emit_data(p.text, data, m.opt.apple);
           continue;
         }
         size_t mark = code.size();
@@ -215,7 +217,7 @@ int main(int argc, char **argv) {
       if (strict) return fprintf(stderr, "pathb-cg: %s\n", e.why.c_str()), 1;
       whole = true;
     }
-    emit_pool(pool, code);
+    emit_pool(pool, code, m.opt.apple);
   }
   if (stats) fprintf(stderr, "pathb-cg: %ld compiled, %ld refused%s\n", done, refused, whole ? ", all to QBE" : "");
   std::string out;
@@ -223,7 +225,7 @@ int main(int argc, char **argv) {
     if (int st = qbe(path, args, whole ? in : rest, out)) return st;
   } else {
     for (size_t k = 0; k < src.name.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.name[k] + "\n";
-    out += ".section .note.GNU-stack,\"\",@progbits\n";
+    if (!m.opt.apple) out += ".section .note.GNU-stack,\"\",@progbits\n";
   }
   if (!whole) {
     for (const std::string &r : refs)   // (one definition of each in the file)

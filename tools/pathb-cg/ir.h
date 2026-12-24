@@ -41,6 +41,7 @@ enum Op : uint8_t {
   Vastart,               // a: the va_list
   Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
   Select,                // aux (a Ref): the condition; a when it is not 0, else b
+  Tlv,                   // the address of the thread-local variable aux (Module::syms), which Apple's systems have a function for
   Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
 };
 // The operations on vectors (class X).
@@ -70,6 +71,7 @@ struct Arg {
   uint8_t cls;
   int32_t type;          // an aggregate (Module::types), or -1; r is then its address
   Ref r;
+  int8_t narrow = 0;     // (sb, ub, sh, uh) its bytes, negative when it is signed; 0: those of its class
 };
 // Where an exception goes that leaves a call: on through the function, to a landing pad (Blk::eh), nowhere (std::terminate: the call is
 // in no call site), or it is known to throw none.
@@ -138,6 +140,7 @@ struct Param {
   int32_t type;
   Ref r;
   bool env;
+  int8_t narrow = 0;     // Arg::narrow
 };
 
 struct Tmp {
@@ -197,6 +200,7 @@ struct Options {
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   uint8_t arch = 0;              // Arch
+  bool apple = false;            // arm64_apple: Mach-O, and Apple's calling convention
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
 
@@ -220,7 +224,7 @@ struct Piece {
 };
 std::vector<Piece> split(std::string_view text);
 void parse_type(Module &m, std::string_view text);
-void emit_data(std::string_view text, std::string &out);   // the text of the data definitions
+void emit_data(std::string_view text, std::string &out, bool apple);   // the text of the data definitions
 Fn parse_function(Module &m, std::string_view text);
 
 // opt.cpp
@@ -415,7 +419,7 @@ MFn select(Module &m, Fn &f, Pool &pool);     // x64-isel.cpp
 void allocate(MFn &f);                        // regalloc.cpp
 // refs: the symbols that the exception tables reach through DW.ref.NAME
 void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs);   // emit.cpp
-void emit_pool(const Pool &pool, std::string &out);
+void emit_pool(const Pool &pool, std::string &out, bool apple);
 void emit_ref(const std::string &name, std::string &out);
 
 }  // namespace cg

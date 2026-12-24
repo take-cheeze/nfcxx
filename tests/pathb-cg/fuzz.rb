@@ -423,6 +423,8 @@ if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
   random = Random.new(seed.to_i)
   count = count.to_i
-  File.write("#{prefix}.il", (arch == "rv64" ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join)
+  il = (arch == "rv64" ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
+  il.gsub!("(l %e, l $_ZTI", "(l %e, l extern $_ZTI") if arch == "arm64_apple"   # (they are in a dylib, which its linker has to know)
+  File.write("#{prefix}.il", il)
   File.write("#{prefix}.c", Fuzz.driver(count))
 end

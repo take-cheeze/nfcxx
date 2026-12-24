@@ -109,7 +109,7 @@ struct A64Emit : Emit {
   static bool reach(int64_t d, int size) { return (d >= -256 && d < 256) || (d >= 0 && d % size == 0 && d / size < 4096); }
   At in(const Mem &m, int size) {   // for an access of SIZE bytes; x17 has what is out of its reach
     if (m.fcon >= 0) {
-      op("adrp"), t("x17, .Lxfp"), n(m.fcon), nl();
+      op("adrp"), t("x17, "), local("Lxfp"), n(m.fcon), t(apple ? "@page\n" : "\n");
       At a{Scratch + 1, 0};
       a.fcon = m.fcon;
       return a;
@@ -124,7 +124,7 @@ struct A64Emit : Emit {
   void text(const At &a) {
     o += '[';
     r(a.base, 8);
-    if (a.fcon >= 0) t(", :lo12:.Lxfp"), n(a.fcon);
+    if (a.fcon >= 0) t(apple ? ", Lxfp" : ", :lo12:.Lxfp"), n(a.fcon), t(apple ? "@pageoff" : "");
     else if (a.index) {
       comma();
       r(a.index, a.ext ? 4 : 8);
@@ -176,6 +176,11 @@ struct A64Emit : Emit {
     if (i.mod && (i.mod < ModUxtw || i.imm)) n(i.imm);
   }
   void got(int d, const char *kind, const std::string &s) {   // d = the address, or offset, of S that the linker leaves in memory
+    if (apple) {
+      op("adrp"), r(d, 8), comma(), sym(s), o += '@', t(kind), t("page\n");
+      op("ldr"), r(d, 8), t(", ["), r(d, 8), comma(), sym(s), o += '@', t(kind), t("pageoff]\n");
+      return;
+    }
     op("adrp"), r(d, 8), t(", :"), t(kind), o += ':', o += s, nl();
     op("ldr"), r(d, 8), t(", ["), r(d, 8), t(", :"), t(kind), t("_lo12:"), o += s, t("]\n");
   }
@@ -250,6 +255,11 @@ struct A64Emit : Emit {
             got(i.d, "got", m.syms[a.sym]);
             return sum(i.d, i.d, a.disp, 8);
           }
+          if (apple) {   // (the linker's relocations have no room for an offset)
+            op("adrp"), r(i.d, 8), comma(), sym(m.syms[a.sym]), t("@page\n");
+            op("add"), r(i.d, 8), comma(), r(i.d, 8), comma(), sym(m.syms[a.sym]), t("@pageoff\n");
+            return sum(i.d, i.d, a.disp, 8);
+          }
           op("adrp"), r(i.d, 8), comma(), symbol(a), nl();
           op("add"), r(i.d, 8), comma(), r(i.d, 8), t(", :lo12:"), symbol(a), nl();
           return;
@@ -260,6 +270,7 @@ struct A64Emit : Emit {
       }
       case MTls: {
         const Mem &a = i.mem;
+        if (apple) return got(i.d, "tlvp", m.syms[a.sym]);   // (of its descriptor)
         if (a.thread) {
           got(i.d, "gottprel", m.syms[a.sym]);
           t("\tmrs\tx17, tpidr_el0\n");
@@ -363,7 +374,7 @@ struct A64Emit : Emit {
         const MCallInfo &c = f.calls[i.call];
         if (c.tail) epilogue(!last);
         bool site = eh && callsite(c.eh, pad);
-        if (c.sym >= 0) op(c.tail ? "b" : "bl"), o += m.syms[c.sym];
+        if (c.sym >= 0) op(c.tail ? "b" : "bl"), sym(m.syms[c.sym]);
         else t(c.tail ? "\tbr\tx16" : "\tblr\tx16");
         nl();
         if (site) mark("e", sites.back().e), t(":\n");
@@ -401,7 +412,7 @@ struct A64Emit : Emit {
       }
       case MRet: case MEh: return;
       case MCopyBig: {   // from [x10] to [x9]
-        std::string l = ".Lxcp" + std::to_string(label) + "_" + std::to_string(copies++);
+        std::string l = (apple ? "Lxcp" : ".Lxcp") + std::to_string(label) + "_" + std::to_string(copies++);
         number(12, i.imm >> 4, 8);
         o += l;
         t(":\n\tldp\tx16, x17, [x10], #16\n\tsubs\tx11, x11, #1\n\tstp\tx16, x17, [x9], #16\n\tb.ne\t"), o += l, nl();
@@ -450,7 +461,7 @@ struct A64Emit : Emit {
 
   void run() {
     layout();
-    begin(".balign 16\n");
+    begin(apple ? ".p2align 2\n" : ".balign 16\n");
     t("\thint\t#34\n");
     if (leaf) sum(SP + 1, SP + 1, -(int64_t)whole, 8);
     else {
@@ -518,8 +529,9 @@ struct A64Emit : Emit {
           if (many < 4096) op("cmp"), r(b.jreg, 4), imm(many), nl();
           else number(Scratch + 1, many, 4), op("cmp"), r(b.jreg, 4), t(", w17\n");
           t("\tb.hs\t"), lab(b.s1), nl();
-          std::string l = ".Lxjt" + std::to_string(label) + "_" + std::to_string(tablelabel++);
-          t("\tadrp\tx17, "), o += l, t("\n\tadd\tx17, x17, :lo12:"), o += l;
+          std::string l = (apple ? "lxjt" : ".Lxjt") + std::to_string(label) + "_" + std::to_string(tablelabel++);
+          if (apple) t("\tadrp\tx17, "), o += l, t("@page\n\tadd\tx17, x17, "), o += l, t("@pageoff");
+          else t("\tadrp\tx17, "), o += l, t("\n\tadd\tx17, x17, :lo12:"), o += l;
           t("\n\tldr\tx17, [x17, "), r(b.jreg, 4), t(", uxtw #3]\n\tbr\tx17\n");
           std::string save;
           save.swap(o);

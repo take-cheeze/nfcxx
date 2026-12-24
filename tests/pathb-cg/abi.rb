@@ -5,16 +5,19 @@
 # goes to another file, PREFIX.2.il) and in C. Its parameters are numbers and structures, by value, some of them behind an
 # ellipsis, and it returns one or the other. All three mix their arguments' fields into a number; callers in IL and in C
 # call each, and the C program says which of them do not agree. The IL's functions move the stack pointer (a dynamic alloc) as well.
-#   abi.rb SEED COUNT PREFIX
+# For arm64_apple also of bytes and halfwords, whose values are not extended: its callers do that; and structures aligned on 16 bytes.
+#   abi.rb SEED COUNT PREFIX [arm64_apple]
 class Abi
   FIELDS = { "b" => ["signed char", 1], "h" => ["short", 2], "w" => ["int", 4], "l" => ["long", 8], "s" => ["float", 4],
              "d" => ["double", 8] }.freeze
   SCALARS = %w[w l s d].freeze
-  Struct = ::Struct.new(:name, :fields)
+  NARROW = { "sb" => "signed char", "ub" => "unsigned char", "sh" => "short", "uh" => "unsigned short" }.freeze
+  Struct = ::Struct.new(:name, :fields, :align)
 
-  def initialize(seed, count)
+  def initialize(seed, count, narrow)
+    @scalars = SCALARS + (narrow ? NARROW.keys : [])
     @r = Random.new(seed)
-    @structs = Array.new(8) { |i| Struct.new("t#{i}", fields) }
+    @structs = Array.new(8) { |i| Struct.new("t#{i}", fields, narrow && @r.rand < 0.3 ? 16 : nil) }
     @count = count
   end
 
@@ -27,24 +30,26 @@ class Abi
     Array.new(@r.rand(1..4)) { [pick(kind), @r.rand < 0.4 ? @r.rand(1..most) : 1] }
   end
 
-  def type = @r.rand < 0.5 ? pick(SCALARS) : pick(@structs)
+  def type = @r.rand < 0.5 ? pick(@scalars) : pick(@structs)
   def il(type) = type.is_a?(Struct) ? ":#{type.name}" : type
-  def c(type) = type.is_a?(Struct) ? "struct #{type.name}" : FIELDS[type][0]
+  def c(type) = type.is_a?(Struct) ? "struct #{type.name}" : NARROW[type] || FIELDS[type][0]
 
   def types
-    il = @structs.map { |s| "type :#{s.name} = { #{s.fields.map { |f, n| "#{f} #{n}" }.join(", ")} }\n" }
+    il = @structs.map { |s| "type :#{s.name} = #{"align 16 " if s.align}{ #{s.fields.map { |f, n| "#{f} #{n}" }.join(", ")} }\n" }
     c = @structs.map do |s|
       f = s.fields.each_with_index.map { |(t, n), i| "#{FIELDS[t][0]} f#{i}[#{n}];" }.join(" ")
       m = s.fields.each_with_index.map { |(_, n), i| "for (int i = 0; i < #{n}; i++) mixd(p->f#{i}[i]);" }.join(" ")
       g = s.fields.each_with_index.map { |(_, n), i| "for (int i = 0; i < #{n}; i++) p->f#{i}[i] = (seed = seed * 13 + 7) % 101;" }.join(" ")
-      "struct #{s.name} { #{f} };\nvoid mix_#{s.name}(struct #{s.name} *p) { #{m} }\n" \
+      "struct #{s.name} { #{f} }#{" __attribute__((aligned(16)))" if s.align};\nvoid mix_#{s.name}(struct #{s.name} *p) { #{m} }\n" \
         "void fill_#{s.name}(struct #{s.name} *p, unsigned seed) { #{g} }\nstruct #{s.name} r_#{s.name}, a_#{s.name}[12];\n"
     end
     [il.join, c.join]
   end
 
+  def letter(type) = NARROW.key?(type) ? "w" : type
+
   def mix(type, value)
-    type.is_a?(Struct) ? "call $mix_#{type.name}(l #{value})" : "call $mix#{type}(#{type} #{value})"
+    type.is_a?(Struct) ? "call $mix_#{type.name}(l #{value})" : "call $mix#{letter(type)}(#{letter(type)} #{value})"
   end
 
   def function(k)
@@ -52,7 +57,7 @@ class Abi
     params = Array.new(@r.rand(1..10)) { type }
     more = @r.rand < 0.4 ? Array.new(@r.rand(12)) { pick(%w[w l d]) } : nil
     dots = more ? ", ..." : ""
-    result = ret.is_a?(Struct) ? "$r_#{ret.name}" : { "w" => "77", "l" => "-5000000000", "s" => "s_1.5", "d" => "d_-2.25" }[ret]
+    result = ret.is_a?(Struct) ? "$r_#{ret.name}" : { "w" => "77", "l" => "-5000000000", "s" => "s_1.5", "d" => "d_-2.25" }.fetch(ret, "1000077")
     body = params.each_with_index.map { |t, i| "  #{mix(t, "%p#{i}")}" }
     body << "  %n =l and %seed, 63" << "  %m =l alloc8 %n" << "  call $touch(l %m, l %n)" if @r.rand < 0.5
     if more
@@ -82,8 +87,8 @@ class Abi
         "  #{mix(ret, "%r")}\n  ret 0\n}\n"
     end
     proto = "#{c(ret)} NAME(long seed, #{params.each_with_index.map { |t, i| "#{c(t)} p#{i}" }.join(", ")}#{dots})"
-    cmix = ->(t, v) { t.is_a?(Struct) ? "mix_#{t.name}(&#{v});" : "mix#{t}(#{v});" }
-    cresult = ret.is_a?(Struct) ? "r_#{ret.name}" : { "w" => "77", "l" => "-5000000000", "s" => "1.5f", "d" => "-2.25" }[ret]
+    cmix = ->(t, v) { t.is_a?(Struct) ? "mix_#{t.name}(&#{v});" : "mix#{letter(t)}(#{v});" }
+    cresult = ret.is_a?(Struct) ? "r_#{ret.name}" : { "w" => "77", "l" => "-5000000000", "s" => "1.5f", "d" => "-2.25" }.fetch(ret, "1000077")
     va = more ? "va_list ap; va_start(ap, p#{params.length - 1}); #{more.map { |t| "mix#{t}(va_arg(ap, #{c(t)}));" }.join(" ")} va_end(ap);" : ""
     csrc = "#{proto.sub("NAME", "f#{k}")};\n#{proto.sub("NAME", "g#{k}")};\n#{proto.sub("NAME", "h#{k}")} { " \
            "#{params.each_with_index.map { |t, i| cmix[t, "p#{i}"] }.join(" ")} #{va} return #{cresult}; }\n" \
@@ -130,6 +135,6 @@ class Abi
 end
 
 if $PROGRAM_NAME == __FILE__
-  seed, count, prefix = ARGV
-  Abi.new(seed.to_i, count.to_i).write(prefix)
+  seed, count, prefix, arch = ARGV
+  Abi.new(seed.to_i, count.to_i, arch == "arm64_apple").write(prefix)
 end

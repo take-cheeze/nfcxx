@@ -11,11 +11,12 @@ struct Emit {
   MFn &f;
   std::string &o;
   std::vector<std::string> &refs;
+  bool apple;                // Mach-O
   int label;                 // the number of the first block's label
   bool leaf;                 // it has no frame pointer
   int32_t frame = 0;         // what is subtracted from rsp
   std::vector<std::pair<int, int32_t>> saves;   // callee-saved registers and their places
-  Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : m(mod), f(fn), o(s), refs(rf), label(l), leaf(fn.f->leaf) {}
+  Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : m(mod), f(fn), o(s), refs(rf), apple(mod.opt.apple), label(l), leaf(fn.f->leaf) {}
 
   void t(const char *s) { o += s; }
   void n(int64_t v) {
@@ -26,6 +27,14 @@ struct Emit {
     while (u /= 10);
     if (v < 0) *--p = '-';
     o.append(p, (size_t)(b + 24 - p));
+  }
+  void local(const char *s) {   // a local label's name: .Lx... or, for Mach-O, Lx...
+    if (!apple) o += '.';
+    t(s);
+  }
+  void sym(const std::string &s) {   // (a quoted name is the whole one)
+    if (apple && s[0] != '"') o += '_';
+    o += s;
   }
   void comma() { t(", "); }
   void nl() { o += '\n'; }
@@ -55,7 +64,7 @@ struct Emit {
   int32_t nmark = 0;
 
   void mark(const char *k, int32_t i = -1) {
-    t(".Lxeh");
+    local("Lxeh");
     t(k);
     n(label);
     if (i >= 0) o += '_', n(i);
@@ -93,6 +102,7 @@ struct Emit {
     nl();
   }
   void ref(const std::string &s) {
+    if (apple) return;   // (its assembler makes the pointer)
     if (std::find(refs.begin(), refs.end(), s) == refs.end()) refs.push_back(s);
   }
   void tables() {
@@ -108,7 +118,9 @@ struct Emit {
     }
     bool types = fn.ehty.size() > 1 || specs;
     auto acts = [&](const Pad &p) { return p.act.size() + (p.specs.empty() && !fn.ehspec.empty() ? 1 : 0); };
-    t("\t.section .gcc_except_table,\"a\",@progbits\n\t.p2align 2\n");
+    // (Mach-O: with a name that is not local before it, as clang's, or the assembler takes the functions' addresses of it for others)
+    if (apple) t("\t.section __TEXT,__gcc_except_tab\n\t.p2align 2\nGCC_except_tablex"), n(label), t(":\n");
+    else t("\t.section .gcc_except_table,\"a\",@progbits\n\t.p2align 2\n");
     mark("L");
     t(":\n\t.byte 0xff\n");           // no LPStart: the pads are offsets from the function
     if (types) {
@@ -167,6 +179,11 @@ struct Emit {
           continue;
         }
         ref(fn.ehty[i]);
+        if (apple) {   // the pointer that the linker makes, relative to here
+          mark("Y", (int32_t)i);
+          t(":\n\t.long "), sym(fn.ehty[i]), t("@GOT-"), mark("Y", (int32_t)i), nl();
+          continue;
+        }
         t("\t.long DW.ref.");
         o += fn.ehty[i];
         t("-.\n");
@@ -205,7 +222,7 @@ struct Emit {
     return b;   // (a loop of nothing, or a chain that long)
   }
   void lab(int32_t b) {
-    t(".Lxbb");
+    local("Lxbb");
     n(label + b);
   }
   // The function's section and label, and whether it has exception tables.
@@ -220,8 +237,8 @@ struct Emit {
     } else
       t(".text\n");
     t(align);
-    if (fn.exported) t(".globl "), o += fn.name, nl();
-    o += fn.name;
+    if (fn.exported) t(".globl "), sym(fn.name), nl();
+    sym(fn.name);
     t(":\n");
     cfi = m.opt.unwind && !leaf;
     if (cfi) t("\t.cfi_startproc\n");
@@ -233,7 +250,8 @@ struct Emit {
     }
     if (eh) {
       mark("s");
-      t(":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
+      // (Mach-O: the table's address in full, as clang's, which the linker's compact form of the unwind tables needs)
+      t(apple ? ":\n\t.cfi_personality 0x9b, ___gxx_personality_v0\n\t.cfi_lsda 16, " : ":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
       mark("L");
       nl();
     }
@@ -276,9 +294,11 @@ struct Emit {
   void finish() {
     const Fn &fn = *f.f;
     if (cfi) t("\t.cfi_endproc\n");
-    t(".type "), o += fn.name, t(", @function\n");
-    t(".size "), o += fn.name, t(", .-"), o += fn.name, nl();
-    if (!jumptables.empty()) t("\t.section .data.rel.ro,\"aw\"\n"), o += jumptables, t("\t.text\n");
+    if (!apple) {
+      t(".type "), o += fn.name, t(", @function\n");
+      t(".size "), o += fn.name, t(", .-"), o += fn.name, nl();
+    }
+    if (!jumptables.empty()) t(apple ? "\t.section __DATA,__const\n" : "\t.section .data.rel.ro,\"aw\"\n"), o += jumptables, t("\t.text\n");
     if (eh) tables();
     t("/* end function "), o += fn.name, t(" */\n\n");
   }
