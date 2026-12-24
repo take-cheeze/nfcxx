@@ -110,7 +110,9 @@ class Loop
     acc = red && emit(@c, "#{red} %acc, #{pick(*@vals)}")
     acc = emit(@c, "add #{acc}, #{pick(*@vals)}") if red == "add" && @r.rand(3).zero?
     stores = red ? @r.rand(2) : 1 + @r.rand(2)
-    stores.times { @out << "\tstore#{@c} #{pick(*@vals)}, #{address(@r.rand(3), pick(0, 0, 0, 1, 4))}" }
+    # (what is stored four elements on is read again and grows, and a sum of large floats is not the same in another order)
+    far = red && !EXACT && %w[s d].include?(@c) ? 0 : 4
+    stores.times { @out << "\tstore#{@c} #{pick(*@vals)}, #{address(@r.rand(3), pick(0, 0, 0, 1, far))}" }
     cc = pick(@sign ? "cslt" : "cult", @sign ? "cslt" : "cult", @sign ? "csle" : "cule") + @ic
     down = @r.rand(4).zero?
     test = down ? "%c =w #{cc.sub('lt', 'ge').sub('le', 'gt')} %i, %n\n\tjnz %c, @end, @body" : "%c =w #{cc} %i, %n\n\tjnz %c, @body, @end"
