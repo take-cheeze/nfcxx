@@ -212,9 +212,18 @@ class BorrowLayouts
     k ? @resolved[k] : nil
   end
 
+  # The bytes of an array of records that hold a value (not padding), or nil for another type.
+  def array_bytes(ty)
+    return nil unless head(ty) == 'array' && ty.length == 3
+    elem = lookup(ty[2])
+    return nil unless elem
+    (0...number(ty[1])).flat_map { |i| elem[:used].map { |b| i * elem[:size] + b } }
+  end
+
   # The struct keys of (interior-mutable (struct "N")) forms: Rust's UnsafeCell<T>. Only the checker reads
   # them (LocalLifetime#interior_write?); they are not part of the descriptors the emitters validate.
   attr_writer :interior
+  attr_writer :rust # Rust's references may refer to references and arrays (held_pointee?)
 
   def interior
     @interior || []
@@ -318,7 +327,7 @@ class BorrowLayouts
       pt = ty[1]
       c = head(pt) == 'const' && pt.length == 2
       pt = pt[1] if c
-      return (pt.is_a?(String) && PRIMITIVES.key?(pt)) || (head(pt) == 'struct' && lookup(pt)) ? [pt, c] : nil
+      return held_pointee?(pt) ? [pt, c] : nil
     end
     return nil if head(ty) != 'struct'
     return nil if held_offsets(ty).include?(off) || external_offsets(ty).include?(off)
@@ -337,11 +346,17 @@ class BorrowLayouts
         pt = t[1]
         c = head(pt) == 'const' && pt.length == 2
         pt = pt[1] if c
-        return nil unless (pt.is_a?(String) && PRIMITIVES.key?(pt)) || (head(pt) == 'struct' && lookup(pt))
+        return nil unless held_pointee?(pt)
         return [pt, c]
       end
     end
     nil
+  end
+
+  # Whether the object a plain pointer member points to is one a contract can describe.
+  def held_pointee?(pt)
+    return true if (pt.is_a?(String) && PRIMITIVES.key?(pt)) || (head(pt) == 'struct' && lookup(pt))
+    @rust && ((head(pt) == 'ptr' && pt.length == 2) || (head(pt) == 'array' && held_pointee?(pt[2]))) ? true : false
   end
 
   # The byte offsets of the plain pointer members of a value of TY (plain_pointer_type), sorted.
@@ -521,6 +536,7 @@ class BorrowCallEffects
     @bad = bad
     @refused = refused
     @rust = forms.any? { |f| f.is_a?(Array) && f[0] == 'function' && f.any? { |x| x.is_a?(Array) && x[0] == 'infer-intact' } }
+    layouts.rust = @rust
     forms.each do |f|
       next unless f.is_a?(Array) && f[0] == 'call-effects'
       begin
@@ -723,7 +739,7 @@ class BorrowCallEffects
       index = layouts.number(form[1])
       offset = layouts.number(form[2])
       source = args[index]
-      unless source && %w[read write advance byval].include?(source[0]) && source[1] != 'void' &&
+      unless source && %w[read write advance byval byval-deep].include?(source[0]) && source[1] != 'void' &&
              (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
         raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
       end
@@ -878,7 +894,7 @@ class BorrowCallEffects
       k = layouts.number(form[1])
       off = layouts.number(form[2])
       arg = args[k]
-      raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval].include?(arg[0])
+      raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval byval-deep].include?(arg[0])
       t = layouts.held_type(arg[1], off)
       # A plain pointer member (not a reference member): the callee reads (or writes) what it points to, and does not rebind
       # it. The caller must know the pointer, so null, unknown and dangling ones are refused where the call is made.
@@ -3011,6 +3027,8 @@ class LocalLifetime
 
   def semantic_bytes(root, off, ty)
     desc = @layouts.lookup(ty)
+    # An array has its elements' padding. (A C++ array is accessed by its elements.)
+    return @layouts.array_bytes(ty) if desc.nil? && @deep_borrows && bh(ty) == 'array'
     return nil unless desc
     root_type = @slot_info[root][2]
     root_desc = @layouts.lookup(root_type)
@@ -3027,6 +3045,8 @@ class LocalLifetime
     # An empty class (no fields: an allocator, a comparator) holds no state, so a borrow of it needs no byte and names
     # no subobject's state. EDG lays an empty base out at no offset of its own, and the record omits it.
     return [] if desc[:used].empty? && desc[:objects] == [[0, @layouts.key(ty)]]
+    # A Rust enum's record describes one variant (MonomirStd.layout); a borrow of another's payload is of bytes that it leaves out.
+    root_desc = nil if root_desc && @deep_borrows && !root_desc[:objects].include?([off, @layouts.key(ty)])
     if root_desc && !root_desc[:objects].include?([off, @layouts.key(ty)])
       raise BorrowRefused, 'semantic aggregate borrow does not match a declared subobject'
     end
@@ -3468,7 +3488,8 @@ class LocalLifetime
       next unless a # ended storage or an expired loan, already diagnosed
       root, off = a
       check_marked_store(root, off, width, provenance)
-      raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if @drops.values.any? { |d| !d[:object] && d[:root] == root }
+      # (In Rust a value that owes a drop is not replaced through a pointer without it: a store through a `&mut` is to a part.)
+      raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if !(@deep_borrows && base_origin(p).start_with?('loan:')) && @drops.values.any? { |d| !d[:object] && d[:root] == root }
       if provenance && @regions.values.any? { |r| r[:name] == root }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if provenance.include?('unknown')
         diagnostic('contract-escape', root) if provenance.any? { |q| !escape_ok?(root, off, q) }
@@ -3723,7 +3744,7 @@ class LocalLifetime
     @dropping = true # the drop glue of one field uses no other (its references may dangle)
     access(place, guarded, true, 'exclusive', width, d[:type])
     @dropping = false
-    record_memory_loan_values(root, off, width, state)
+    record_memory_loan_values(root, off, width, state, d[:variants] ? @layouts.lookup(d[:type]) : nil)
     # A deep obligation's cleanup (a Rust Drop impl) may use what the value's pointers reach.
     read_through(root, off, width, state, []) if d[:deep]
     drop_str_windows(root, off, width, state)
@@ -4919,7 +4940,8 @@ class LocalLifetime
       raise BorrowRefused, 'move of a C++ object' if moving && @drops.values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
       if moving
         move_drop_obligations(root, off, n, state)
-      elsif @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
+      elsif @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) && !(@deep_borrows && d[:variants]) }
+        # (A copy out of an enum's variant takes no value that owes a drop: those of the other variants are not there.)
         raise BorrowRefused, 'copy of drop-obligated storage requires a copy contract'
       end
       record_memory_loan_values(root, off, n, state)
@@ -4984,7 +5006,9 @@ class LocalLifetime
       end
     end
     raise BorrowRefused, 'move into a C++ object' if moving && @drops.values.any? { |d| d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
-    if moving
+    over = @drops.values.select { |d| overlaps(off, n, d[:off], d[:width]) && d[:root] == root } if @deep_borrows && !moving
+    if moving || (over && over.all? { |d| d[:variants] })
+      # (A copy into an enum builds a variant there, as a store does.)
       track_drop_write(root, off, n, state, nil, dst[0])
     elsif @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, n, d[:off], d[:width]) }
       raise BorrowRefused, 'copy into drop-obligated storage requires a copy contract'
@@ -5131,12 +5155,16 @@ class LocalLifetime
     @record_defs << id if @record_defs && !@record_defs.include?(id)
   end
 
-  def record_memory_loan_values(root, off, width, state)
+  # DESC: the record of the value that is used, when its bytes may hold another one (an enum's other variant): only the
+  # pointers of its own type are then its.
+  def record_memory_loan_values(root, off, width, state, desc = nil)
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
     state.each do |key, values|
       next unless key.start_with?(prefix)
       parts = key.split(':')
-      record_loan_values(values) if overlaps(off, width, parts[2].to_i, parts[3].to_i)
+      next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
+      next if desc && !desc[:opaque] && !desc[:pointers].include?(parts[2].to_i - off)
+      record_loan_values(values)
     end
   end
 
@@ -5162,7 +5190,13 @@ class LocalLifetime
         raise BorrowRefused, 'read-through argument holds a pointer of unknown provenance' unless a
         record_loan_values([v])
         name, poff, own = a
-        n = own ? @loans[own][3] + @loans[own][4] - poff : @slot_info[name][1] - poff
+        if poff.nil?
+          # An unknown position in an array (a slice's dynamic start): any of its elements may be read.
+          name, poff, n, own = array_range(b)
+          raise BorrowRefused, 'read-through argument holds a pointer of unknown provenance' unless name
+        else
+          n = own ? @loans[own][3] + @loans[own][4] - poff : @slot_info[name][1] - poff
+        end
         next if n <= 0 || seen.include?([name, poff, n])
         seen << [name, poff, n]
         access(v, state, true, nil, n, nil, true)
@@ -6097,7 +6131,7 @@ class LocalLifetime
           [p, root, off, width, own, false]
         end.compact
       end
-      raise BorrowRefused, 'a written reference member may name several places' if h[:mode] == 'write' && places.length > 1
+      raise BorrowRefused, 'a written reference member may name several places' if h[:mode] == 'write' && places.length > 1 && !@deep_borrows
       out = [h[:mode], h[:type], places, false]
       held_at[[h[:arg], h[:offset]]] = out unless h[:inner]
       out

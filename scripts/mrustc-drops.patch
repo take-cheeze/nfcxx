@@ -11,7 +11,7 @@ index a841b6ef..44bd5e70 100644
 +    bool state_needs_drop(const Span& sp, const VarState& vs, const ::MIR::LValue& lv) const;
      void drop_value_from_state(const Span& sp, const VarState& vs, ::MIR::LValue lv);
 diff --git a/src/mir/mir_builder.cpp b/src/mir/mir_builder.cpp
-index 639a9b60..825e9ab3 100644
+index 639a9b60..6b5e9406 100644
 --- a/src/mir/mir_builder.cpp
 +++ b/src/mir/mir_builder.cpp
 @@ -400,2 +400,15 @@ void MirBuilder::push_stmt_assign(const Span& sp, ::MIR::LValue dst, ::MIR::RVal
@@ -30,7 +30,19 @@ index 639a9b60..825e9ab3 100644
 +    }
 +
      // Drop target if populated
-@@ -1116,2 +1129,14 @@ namespace
+@@ -499,7 +512,8 @@ void MirBuilder::raise_temporaries(const Span& sp, const ::MIR::LValue& val, con
+     bool is_temp = (idx >= m_first_temp_idx);
+-    /*
+-    if( !is_temp ) {
++    // A named local dies at the end of its own block even if the block's value borrows it, which is an error (E0597). Raising
++    // it hides that from a borrow checker, so with the borrow facts only temporaries are raised.
++    static const bool borrow_facts = getenv("MRUSTC_MMIR_BORROW_FACTS") != nullptr;
++    if( borrow_facts && !is_temp ) {
+         return ;
+     }
+-    */
+ 
+@@ -1116,2 +1130,14 @@ namespace
          TRACE_FUNCTION_FR(lv << " : " << old_state << " <= " << new_state, lv << " : " << old_state);
 +        // On the path that NEW_STATE is from, the enum holds another variant: this one's state there says nothing.
 +        if( new_state.is_Invalid() && new_state.as_Invalid() == InvalidType::OtherVariant ) {
@@ -45,20 +57,20 @@ index 639a9b60..825e9ab3 100644
 +        }
 +
          switch(old_state.tag())
-@@ -2242,2 +2267,3 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
+@@ -2242,2 +2268,3 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
                  size_t var_count = 0;
 +                bool is_enum = false;
                  with_val_type(sp, lv, [&](const auto& ty){
-@@ -2252,2 +2278,3 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
+@@ -2252,2 +2279,3 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
                          var_count = enm.num_variants();
 +                        is_enum = true;
                      }
-@@ -2267,3 +2294,3 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
+@@ -2267,3 +2295,3 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
                  {
 -                    inner.push_back( VarState::make_Invalid(InvalidType::Uninit) );
 +                    inner.push_back( VarState::make_Invalid(is_enum ? InvalidType::OtherVariant : InvalidType::Uninit) );
                  }
-@@ -2280,2 +2307,55 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
+@@ -2280,2 +2308,55 @@ VarState* MirBuilder::get_val_state_mut_p(const Span& sp, const ::MIR::LValue& l
  }
 +namespace {
 +    /// Some part of the value is valid whatever the path: the value was set on all of them.
@@ -114,7 +126,7 @@ index 639a9b60..825e9ab3 100644
 +    return rv;
 +}
  void MirBuilder::drop_value_from_state(const Span& sp, const VarState& vs, ::MIR::LValue lv)
-@@ -2313,7 +2393,31 @@ void MirBuilder::drop_value_from_state(const Span& sp, const VarState& vs, ::MIR
+@@ -2313,7 +2394,31 @@ void MirBuilder::drop_value_from_state(const Span& sp, const VarState& vs, ::MIR
          {
 -            DEBUG("TODO: Switch based on enum value");
 -            //for(size_t i = 0; i < vse.inner_states.size(); i ++)
@@ -151,7 +163,7 @@ index 639a9b60..825e9ab3 100644
 +                this->set_cur_block( bb_next );
 +            }
          }
-@@ -2496,2 +2600,3 @@ bool VarState::operator==(const VarState& x) const
+@@ -2496,2 +2601,3 @@ bool VarState::operator==(const VarState& x) const
          case InvalidType::Descoped: os << "Descoped";   break;
 +        case InvalidType::OtherVariant: os << "OtherVariant";   break;
          }

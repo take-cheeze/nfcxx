@@ -3667,6 +3667,13 @@ The same fact turns on these, so C++ results do not change:
   signature's lifetimes. DEST and SOURCE are `(at "slot" [OFF|all])`, the slot's own bytes, or `(behind "slot" [OFF|all])`, those the
   reference in the slot points to. The loans linger in DEST, and follow a move or copy of it to another slot. The same
   source forms after the names in a reborrow's `(keeps ...)` are what a call's result keeps borrowed.
+- **What a held pointer may point to.** On the Rust route the object a pointer member refers to may be a reference or an array
+  too (`&mut [&T]`), and a source may be loaded from a `byval-deep` argument. A held object that is written may be one of
+  several places: each is written weakly.
+- **Enum bytes.** Variants share bytes, so on the Rust route: a borrow of a payload that the enum's record does not describe
+  is one of plain bytes; a copy into or out of bytes that only variants' obligations cover is no move of an owned value; and the drop
+  of a variant's value uses the pointers at its own type's offsets, not another variant's there. A value inside an array of
+  structs may have undefined padding.
 
 `tests/pathb-borrow/summaries/{into,loan_remade,may_hold,member,nested,through_mut}_*.ir` are the cases, with the `loop`, `member` and `option` cases of
 `tests/mrustc-borrow`.
