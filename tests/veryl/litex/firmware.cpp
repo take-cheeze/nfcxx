@@ -139,6 +139,6 @@ void hellocpp(void) {
     ok = time_copies("the SDRAM", (int16_t *)sdram, (int16_t *)sdram + 64, (int32_t *)sdram + 64) && ok;
     printf("matmul 8x8: CPU %lu cycles (%lu the first time), kernel %lu, with the copies %lu\n", (unsigned long)(t1 - t2),
            (unsigned long)(t0 - t1), (unsigned long)cycles, (unsigned long)(t2 - t3));
-    printf("%s\nEND\n", ok ? "TEST PASSED" : "TEST FAILED");
+    printf("%s\nEND" RUN "\n", ok ? "TEST PASSED" : "TEST FAILED");
     for (;;) {}
 }
