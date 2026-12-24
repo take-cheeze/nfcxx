@@ -2405,6 +2405,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                  " @\"" + symbol_data(sh, name) + "\"))");
           break;
         }
+        // fork, with or without a block, of a program that does not define it (mrbbc_process_fork)
+        if (name == "fork" && n == 0 && k == 0 && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0) {
+          const bool blk = in.op == mrb::OP_SSENDB;
+          c.line("(eval (call void &\"mrbbc_process_fork\" " + c.reg(x[0]) + " " +
+                 (blk ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "fkblk" + std::to_string(in.pc))) + "))");
+          if (blk) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+          else emit_unwind_check(c);
+          break;
+        }
         // exit / exit(status) of a program that does not define exit: mrbbc_exit ends the process at once (or, under
         // mrbbc_run_status, the run)
         if (name == "exit" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {

@@ -17,6 +17,8 @@
 #include <signal.h>
 #ifndef _WIN32
 #include <sys/file.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 int mrbbc_uv_open(const char *path, int writing) {
@@ -469,13 +471,99 @@ int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid) {
   return 0;
 }
 
+#ifdef _WIN32
+int mrbbc_uv_fork(void) { return UV_ENOSYS; }
+int mrbbc_uv_can_fork(void) { return 0; }
+int mrbbc_uv_pipe(int fds[2]) { return uv_pipe(fds, 0, 0); }
+static int forked_wait(int pid, int nohang, int *done_pid, int *status) {
+  (void)pid; (void)nohang; (void)done_pid; (void)status;
+  return 1;
+}
+#else
+/* the children of mrbbc_uv_fork not waited for: libuv does not know them, so waitpid(2) takes each by its pid */
+static int *forked;
+static int nforked, forked_cap;
+
+int mrbbc_uv_fork(void) {
+  pid_t pid;
+  if (nforked == forked_cap) {
+    int cap = forked_cap ? forked_cap * 2 : 8, *grown = realloc(forked, (size_t)cap * sizeof *grown);
+    if (grown == NULL) return UV_ENOMEM;
+    forked = grown;
+    forked_cap = cap;
+  }
+  (void)uv_default_loop(); /* (made before the fork, so that the child has one to renew) */
+  pid = fork();
+  if (pid < 0) return -errno;
+  if (pid == 0) {
+    int err = uv_loop_fork(uv_default_loop());
+    if (err != 0) _exit(127);
+    /* the parent's children are not this process's (their handles stay in the loop, which no signal reaches here) */
+    uv_children = NULL;
+    nforked = 0;
+    return 0;
+  }
+  forked[nforked++] = (int)pid;
+  return (int)pid;
+}
+int mrbbc_uv_can_fork(void) { return 1; }
+
+/* (a handler, not SIG_IGN: a program the process starts gets the default action back) */
+static void pipe_signal(int sig) { (void)sig; }
+static void pipe_signal_off(void) {
+  struct sigaction now, act;
+  if (sigaction(SIGPIPE, NULL, &now) != 0 || now.sa_handler != SIG_DFL) return;
+  memset(&act, 0, sizeof act);
+  act.sa_handler = pipe_signal;
+  act.sa_flags = SA_RESTART;
+  sigaction(SIGPIPE, &act, NULL);
+}
+
+int mrbbc_uv_pipe(int fds[2]) {
+  int err = uv_pipe(fds, 0, 0); /* (close-on-exec) */
+  if (err == 0) pipe_signal_off();
+  return err;
+}
+
+/* the wait for the forked child pid, or for any when -1: 0 with *done_pid (0: with nohang, none has ended), 1 for none */
+static int forked_wait(int pid, int nohang, int *done_pid, int *status) {
+  int i, any = 0;
+  for (i = 0; i < nforked; i++) {
+    int ws = 0;
+    pid_t r;
+    if (pid != -1 && forked[i] != pid) continue;
+    any = 1;
+    do r = waitpid((pid_t)forked[i], &ws, nohang ? WNOHANG : 0);
+    while (r < 0 && errno == EINTR);
+    if (r == 0) continue;
+    *done_pid = forked[i];
+    *status = r > 0 ? ws : 0;
+    forked[i] = forked[--nforked];
+    return r < 0 ? 1 : 0;
+  }
+  if (any) *done_pid = 0;
+  return any ? 0 : 1;
+}
+#endif
+
 /* Process.wait(pid) (pid -1: any child spawned and not waited for): 0 with *done_pid and *status (the wait status), with
  * nohang *done_pid 0 when the child has not ended; 1 when there is no such child (ECHILD). */
 int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
   uv_loop_t *loop = uv_default_loop();
+  int of_fork = 1;
+  if (pid != -1) {
+    of_fork = forked_wait(pid, nohang, done_pid, status);
+    if (of_fork == 0) return 0;
+  }
   for (;;) {
     UvChild *c, *found = NULL;
     int any = 0;
+    /* any child: each forked one is asked, and the spawned ones below; while none has ended, again after a moment */
+    if (pid == -1) {
+      of_fork = forked_wait(-1, 1, done_pid, status);
+      if (of_fork == 0 && *done_pid != 0) return 0;
+      if (of_fork == 0) uv_run(loop, UV_RUN_NOWAIT);
+    }
     for (c = uv_children; c != NULL; c = c->next) {
       if (pid != -1 && c->pid != pid) continue;
       any = 1;
@@ -484,7 +572,7 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
         break;
       }
     }
-    if (!any) return 1;
+    if (!any && of_fork != 0) return 1;
     if (found != NULL) {
       *done_pid = found->pid;
       *status = found->status;
@@ -502,7 +590,8 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
       }
       continue;
     }
-    uv_run(loop, UV_RUN_ONCE);
+    if (of_fork == 0) uv_sleep(1);
+    else uv_run(loop, UV_RUN_ONCE);
   }
 }
 

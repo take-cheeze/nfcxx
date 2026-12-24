@@ -21347,7 +21347,21 @@ static void reflect_kind(MV *dst, const MV *recv, const MV *arg, int which) {
   reflect_full(dst, recv, arg, which == MRBBC_R_IS_A ? MRBBC_R_IS_A : MRBBC_R_INSTANCE_OF);
 }
 
-static void reflect_respond(MV *dst, const MV *recv, const MV *arg) { reflect_full(dst, recv, arg, MRBBC_R_RESPOND_TO); }
+static void reflect_respond(MV *dst, const MV *recv, const MV *arg) {
+  /* Process.respond_to?(:fork), which a program asks before it forks: whether the host has it (Kernel's private fork is
+   * among the names below either way), unless the program has its own Process.fork */
+  MDef buf;
+  if (tag_of(recv) == MRBBC_CLS && tag_of(arg) == MRBBC_SYM && strcmp(sym_of(arg), "fork") == 0 && sys_is(recv, "Process") &&
+      find_sdef_chain(cls_of(recv), "fork", &buf) == NULL) {
+#if MRBBC_LIBUV
+    rc_fput(dst, bool_value(mrbbc_uv_can_fork()));
+#else
+    rc_fput(dst, bool_value(0));
+#endif
+    return;
+  }
+  reflect_full(dst, recv, arg, MRBBC_R_RESPOND_TO);
+}
 
 /* respond_to?(name) and respond_to?(name, include_all) (n 1 or 2), of a receiver or of self: mrbbc_reflect's answer, then,
  * as CRuby's, a private or protected method of the program answers false unless include_all is truthy (the pinned mruby
@@ -21364,7 +21378,9 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
     char held[256];
     MClass *from = class_of_value(recv);
     const char *key = tag_of(name) == MRBBC_SYM ? sym_of(name) : name_cstr(name, held, sizeof held);
-    const MDef *d = from != NULL ? find_chain(from, key, NULL, &buf) : NULL;
+    /* (a class or module answers its own singleton method first, whatever a top-level def of the name is) */
+    const MDef *d = tag_of(recv) == MRBBC_CLS ? find_sdef_chain(cls_of(recv), key, &buf) : NULL;
+    if (d == NULL && from != NULL) d = find_chain(from, key, NULL, &buf);
     if (d != NULL && d->visibility != 0) ans = bool_value(0);
   }
   rc_fput(dst, ans);
@@ -27496,8 +27512,8 @@ static int host_constant(MV *dst, const char *name) {
 #endif
     return 1;
   }
-  if (strcmp(name, "Base64") == 0 || strcmp(name, "SecureRandom") == 0) {
-    name = strcmp(name, "Base64") == 0 ? "Base64" : "SecureRandom";
+  if (strcmp(name, "Base64") == 0 || strcmp(name, "SecureRandom") == 0 || strcmp(name, "Marshal") == 0) {
+    name = strcmp(name, "Base64") == 0 ? "Base64" : name[0] == 'M' ? "Marshal" : "SecureRandom";
     set_obj(dst, MRBBC_CLS, host_class(name));
     cls_of(dst)->is_module = 1;
     return 1;
@@ -28033,6 +28049,7 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
       buf_release(&b);
     } else {
       host_read(dst, fd, 0);
+      if (ivar_defined(&argv[0], "file_bin")) str_of(dst)->enc = MRBBC_ENC_BINARY;
     }
   } else if (strcmp(name, "flock") == 0 && argc == 1) {
     r = mrbbc_uv_flock(fd, (int)host_int_arg(&argv[1]));
@@ -28051,6 +28068,8 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
   } else if (strcmp(name, "flush") == 0 && argc == 0) {
     rc_fput(dst, argv[0]);  /* the writes are not buffered */
   } else if (strcmp(name, "binmode") == 0 && argc == 0) {
+    MV on = bool_value(1);
+    mrbbc_setiv(&argv[0], "file_bin", &on);  /* read's String is ASCII-8BIT from here on */
     rc_fput(dst, argv[0]);
   } else if (strcmp(name, "sync=") == 0 && argc == 1) {
     rc_fput(dst, argv[1]);
@@ -29382,6 +29401,7 @@ void mrbbc_host_const_send_kw(MV *dst, MV *argv, long argc, const MV *kw_key, co
   no_method(name, recv);
 }
 
+static void marshal_send(MV *dst, const MV *args, long argc, const char *name);
 void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
   const MV *recv = &argv[0], *args = &argv[1];
   const char *cls = tag_of(recv) == MRBBC_CLS ? cls_of(recv)->name : "";
@@ -29400,6 +29420,10 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
   }
   if (strcmp(cls, "SecureRandom") == 0) {
     sr_dispatch(dst, recv, args, argc, NULL, NULL, name);
+    return;
+  }
+  if (strcmp(cls, "Marshal") == 0) {
+    marshal_send(dst, args, argc, name);
     return;
   }
   if (strcmp(cls, "IO") == 0 && (strcmp(name, "popen") == 0 || strcmp(name, "pipe") == 0)) {
@@ -29785,10 +29809,21 @@ static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name) 
   }
 }
 
-/* IO#<< of a standard stream (mrbbc_append's receiver that is no String, Array or Integer): 1 when it wrote. */
+/* IO#<< of a standard stream, or of an IO open on its descriptor (a File, a pipe's end), which takes a String as its write
+ * does (mrbbc_append's receiver that is no String, Array or Integer): 1 when it wrote. */
 static int stream_append(MV *dst, const MV *recv, const MV *value) {
   MV argv[2];
   int fd = host_stream_fd(recv);
+#if MRBBC_LIBUV
+  if (fd < 0 && tag_of(recv) == MRBBC_OBJ && ivar_defined(recv, "file_fd")) {
+    MV wrote = nil_value();
+    rc_push_item(&argv[0], *recv);
+    rc_push_item(&argv[1], *value);
+    fd_file_send(&wrote, argv, 1, "write");
+    rc_fput(dst, *recv);
+    return 1;
+  }
+#endif
   if (fd < 0) return 0;
   rc_push_item(&argv[0], *recv);
   rc_push_item(&argv[1], *value);
@@ -30488,6 +30523,676 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
   (void)msg;
   mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
+}
+
+/* Kernel#fork and Process.fork. The child of a fork with a block runs it and ends: with status 0 (its at_exit blocks run, the
+ * parent's too, as CRuby's), with 1 and the error printed when it raises, or as exit and exit! say. A rescue or an ensure
+ * around the fork is the parent's, so the child never comes back to it. What the parent wrote is flushed first. */
+#if MRBBC_LIBUV
+typedef struct ForkYield { MV roots[4]; long status; MV *home; } ForkYield; /* block, argv (self), value, pending exit */
+
+static void fork_yield_body(void *data) {
+  ForkYield *y = data;
+  mrbbc_yield(&y->roots[2], &y->roots[0], &y->roots[1], 0);
+  if (mrbbc_unwinding()) mrbbc_unwind_hold(&y->status, &y->roots[3], &y->home);
+}
+
+static void fork_child(const MV *blk) __attribute__((noreturn));
+static void fork_child(const MV *blk) {
+  ForkYield y;
+  MrbbcGCFrameFull frame;
+  MrbbcCallError error;
+  int ok;
+  run_status_depth = 0;  /* (this process may end: it is no run of its caller's, mrbbc_run_status) */
+  mrbbc_gc_enter((MrbbcGCFrame *)&frame, y.roots, 4);
+  mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
+  mv_fstore(&y.roots[0], *blk);
+  y.status = 0;
+  y.home = NULL;
+  ok = mrbbc_protect(fork_yield_body, &y, &error);
+  runtime_guard = NULL;  /* an error of an at_exit block is not the parent's rescue's either */
+  if (!ok) uncaught_exit(error.kind, error.message);
+  if (y.status != 0) uncaught_exit("LocalJumpError", "break from proc-closure");
+  run_at_exit();
+  fflush(stdout);
+  fflush(stderr);
+  exit(0);
+}
+#endif
+
+void mrbbc_process_fork(MV *dst, const MV *blk) {
+#if MRBBC_LIBUV
+  int pid;
+  child_flush();
+  pid = mrbbc_uv_fork();
+  if (pid < 0) host_error(pid);
+  if (pid == 0 && tag_of(blk) != MRBBC_NIL) fork_child(blk);
+  rc_fput(dst, pid == 0 ? nil_value() : int_value(pid));
+#else
+  (void)dst;
+  (void)blk;
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
+#endif
+}
+
+/* IO.pipe: its ends are IOs open on a descriptor, as fd_file_open's File is (fd_file_send: read, write, print, puts, close,
+ * closed?, fileno, binmode ...). */
+#if MRBBC_LIBUV
+typedef struct PipeYield { MV roots[6]; long status; MV *home; } PipeYield; /* block, argv (self, 2 IOs), value, pending exit */
+
+static void pipe_yield_body(void *data) {
+  PipeYield *y = data;
+  mrbbc_yield(&y->roots[4], &y->roots[0], &y->roots[1], 2);
+  if (mrbbc_unwinding()) mrbbc_unwind_hold(&y->status, &y->roots[5], &y->home);
+}
+
+static void pipe_end(MV *dst, int fd, int access) {
+  MV v;
+  MObj *o = obj_new(host_class("IO"));
+  set_obj(dst, MRBBC_OBJ, o);
+  v = int_value(fd);
+  mrbbc_setiv(dst, "file_fd", &v);
+  v = int_value(access);
+  mrbbc_setiv(dst, "file_access", &v);
+  v = bool_value(0);
+  mrbbc_setiv(dst, "file_closed", &v);
+}
+#endif
+
+void mrbbc_io_pipe(MV *dst, const MV *blk) {
+#if MRBBC_LIBUV
+  PipeYield y;
+  MrbbcGCFrameFull frame;
+  MrbbcCallError error;
+  int fds[2], r = mrbbc_uv_pipe(fds), ok;
+  if (r < 0) host_error(r);
+  mrbbc_gc_enter((MrbbcGCFrame *)&frame, y.roots, 6);
+  mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
+  mv_fstore(&y.roots[0], *blk);
+  pipe_end(&y.roots[2], fds[0], 1);
+  pipe_end(&y.roots[3], fds[1], 2);
+  if (tag_of(blk) == MRBBC_NIL) {
+    rc_fput(&y.roots[4], new_ary_value(2));
+    mrbbc_ary_push(&y.roots[4], &y.roots[2]);
+    mrbbc_ary_push(&y.roots[4], &y.roots[3]);
+    rc_fput(dst, y.roots[4]);
+    mrbbc_gc_leave((MrbbcGCFrame *)&frame);
+    return;
+  }
+  y.status = 0;
+  y.home = NULL;
+  ok = mrbbc_protect(pipe_yield_body, &y, &error);
+  fd_file_close(&y.roots[2]);
+  fd_file_close(&y.roots[3]);
+  if (!ok) mrbbc_reraise(&error);
+  if (y.status != 0) mrbbc_unwind_release(y.status, &y.roots[5], &y.home);
+  rc_fput(dst, y.roots[4]);
+  mrbbc_gc_leave((MrbbcGCFrame *)&frame);
+#else
+  (void)dst;
+  (void)blk;
+  mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
+#endif
+}
+
+/* ---- Marshal ----
+ * Marshal.dump(value[, io]) and Marshal.load(string or io) of plain data, in CRuby's format 4.8 and with its bytes: nil,
+ * true, false, Integer, Float, Symbol, String (its encoding with it), Array and Hash (its default with it), an object used
+ * twice being written once. An io is one open on a descriptor (a pipe, a File); load takes no byte past the value from it.
+ * An object of a class is refused both ways (NotImplementedError): load would make an instance by the name in the data, and
+ * set instance variables by theirs, which the closed program was not compiled for. */
+#define MARSHAL_DEPTH 10000 /* nested values: past it an error, not the end of the C stack */
+typedef struct { const void *key; long at; } MarshalSeen;
+typedef struct MarshalOut {
+  Buf out;
+  Buf seen, syms;           /* open-addressed tables of MarshalSeen: an object's address (a Float's bits) and its number + 1 */
+  long nseen, nsyms;
+  int depth;
+} MarshalOut;
+
+static void marshal_out_free(MarshalOut *m) {
+  buf_release(&m->syms);
+  buf_release(&m->seen);
+  buf_release(&m->out);
+}
+
+static void marshal_out_fail(MarshalOut *m, const char *cls, const char *msg) {
+  marshal_out_free(m);
+  mrbbc_raise(cls, msg);
+}
+
+/* the number of key in the table: *at is it (0 .. n - 1) and 1, or 0 when it is new, and is then given the number n */
+static int marshal_seen(Buf *t, long *n, const void *key, long *at) {
+  size_t cap = t->n / sizeof(MarshalSeen), i;
+  MarshalSeen *e;
+  if ((size_t)*n * 2 >= cap) {
+    static const MarshalSeen none[16] = {{NULL, 0}};
+    Buf grown = BUF_INIT;
+    size_t ncap = cap ? cap * 2 : 64;
+    for (i = 0; i < ncap; i += 16) buf_put(&grown, (const char *)none, sizeof none);
+    for (i = 0; i < cap; i++) {
+      const MarshalSeen *old = (const MarshalSeen *)(void *)t->p + i;
+      size_t h;
+      if (old->at == 0) continue;
+      h = (size_t)(((uint64_t)(uintptr_t)old->key * UINT64_C(0x9E3779B97F4A7C15)) >> 32) & (ncap - 1);
+      e = (MarshalSeen *)(void *)grown.p;
+      while (e[h].at != 0) h = (h + 1) & (ncap - 1);
+      e[h] = *old;
+    }
+    t->n = 0;
+    buf_put(t, grown.p, grown.n);
+    buf_release(&grown);
+    cap = ncap;
+  }
+  e = (MarshalSeen *)(void *)t->p;
+  i = (size_t)(((uint64_t)(uintptr_t)key * UINT64_C(0x9E3779B97F4A7C15)) >> 32) & (cap - 1);
+  while (e[i].at != 0) {
+    if (e[i].key == key) {
+      *at = e[i].at - 1;
+      return 1;
+    }
+    i = (i + 1) & (cap - 1);
+  }
+  e[i].key = key;
+  e[i].at = ++*n;
+  return 0;
+}
+
+static void marshal_long(Buf *b, int64_t x) {
+  char d[9];
+  int i;
+  if (x == 0) buf_char(b, 0);
+  else if (x > 0 && x < 123) buf_char(b, (char)(x + 5));
+  else if (x < 0 && x > -124) buf_char(b, (char)(x - 5));
+  else {
+    uint64_t u = (uint64_t)x;
+    for (i = 1; i < 5; i++) {
+      d[i] = (char)(u & 0xff);
+      u >>= 8;
+      if (x < 0) u |= UINT64_C(0xff) << 56;
+      if (x > 0 && u == 0) { d[0] = (char)i; break; }
+      if (x < 0 && u == UINT64_MAX) { d[0] = (char)-i; break; }
+    }
+    if (i == 5) mrbbc_raise("ArgumentError", "long too big to dump");
+    buf_put(b, d, (size_t)i + 1);
+  }
+}
+
+static void marshal_bytes(Buf *b, const char *p, long n) {
+  marshal_long(b, n);
+  buf_put(b, p, (size_t)n);
+}
+
+static void marshal_sym(MarshalOut *m, const char *name) {
+  long at, i, n = (long)strlen(name);
+  int ascii = 1;
+  if (marshal_seen(&m->syms, &m->nsyms, name, &at)) {
+    buf_char(&m->out, ';');
+    marshal_long(&m->out, at);
+    return;
+  }
+  for (i = 0; i < n; i++) ascii &= (unsigned char)name[i] < 0x80;
+  if (!ascii) buf_char(&m->out, 'I');
+  buf_char(&m->out, ':');
+  marshal_bytes(&m->out, name, n);
+  if (!ascii) {
+    marshal_long(&m->out, 1);
+    marshal_sym(m, SYM_NAME(intern("E")));
+    buf_char(&m->out, 'T');
+  }
+}
+
+/* CRuby's w_float: the shortest digits that read back as d, "1e2" where the exponent is past them */
+static void marshal_float(Buf *b, double d) {
+  char t[40], digits[24], out[64];
+  int p, n = 0, exp, k, len = 0;
+  if (d != d) { marshal_bytes(b, "nan", 3); return; }
+  if (d - d != 0) { marshal_bytes(b, d < 0 ? "-inf" : "inf", d < 0 ? 4 : 3); return; }
+  if (d == 0) { marshal_bytes(b, 1 / d < 0 ? "-0" : "0", 1 / d < 0 ? 2 : 1); return; }
+  for (p = 0; p < 17; p++) {
+    snprintf(t, sizeof t, "%.*e", p, d < 0 ? -d : d);
+    if (strtod(t, NULL) == (d < 0 ? -d : d)) break;
+  }
+  for (k = 0; t[k] != 'e'; k++)
+    if (t[k] != '.') digits[n++] = t[k];
+  exp = (int)strtol(t + k + 1, NULL, 10) + 1; /* the decimal point's place in digits */
+  while (n > 1 && digits[n - 1] == '0') n--;
+  if (d < 0) out[len++] = '-';
+  if (exp < -3 || exp > n) {
+    out[len++] = digits[0];
+    if (n > 1) out[len++] = '.';
+    memcpy(out + len, digits + 1, (size_t)n - 1);
+    len += n - 1;
+    len += snprintf(out + len, sizeof out - (size_t)len, "e%d", exp - 1);
+  } else if (exp > 0) {
+    memcpy(out + len, digits, (size_t)exp);
+    len += exp;
+    if (n > exp) {
+      out[len++] = '.';
+      memcpy(out + len, digits + exp, (size_t)(n - exp));
+      len += n - exp;
+    }
+  } else {
+    out[len++] = '0';
+    out[len++] = '.';
+    for (k = 0; k < -exp; k++) out[len++] = '0';
+    memcpy(out + len, digits, (size_t)n);
+    len += n;
+  }
+  marshal_bytes(b, out, len);
+}
+
+/* a Float that CRuby has in the word itself (a flonum): two of one value are the same object there, and written once */
+static int marshal_flonum(uint64_t bits) {
+  const int top = (int)(bits >> 60) & 7;
+  /* (a 32-bit address has no room for a Float's bits: each is then written) */
+  return UINTPTR_MAX > 0xffffffffu && (bits == 0 || ((top == 3 || top == 4) && bits != UINT64_C(0x3000000000000000)));
+}
+
+static void marshal_big(MarshalOut *m, int neg, const uint32_t *d, size_t n) {
+  size_t shorts, i;
+  while (n > 0 && d[n - 1] == 0) n--;
+  shorts = n * 2 - (n > 0 && d[n - 1] >> 16 == 0);
+  buf_char(&m->out, 'l');
+  buf_char(&m->out, neg ? '-' : '+');
+  marshal_long(&m->out, (int64_t)shorts);
+  for (i = 0; i < shorts * 2; i++) buf_char(&m->out, (char)(d[i / 4] >> (i % 4 * 8)));
+}
+
+static void marshal_value(MarshalOut *m, const MV *v) {
+  long at, i;
+  const void *key = NULL;
+  const int tag = tag_of(v);
+  switch (tag) {
+    case MRBBC_NIL: buf_char(&m->out, '0'); return;
+    case MRBBC_TRUE: buf_char(&m->out, 'T'); return;
+    case MRBBC_FALSE: buf_char(&m->out, 'F'); return;
+    case MRBBC_SYM: marshal_sym(m, sym_of(v)); return;
+    case MRBBC_INT: {
+      const int64_t x = int_of(v);
+      const uint64_t u = x < 0 ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
+      uint32_t d[2];
+      if (x >= -((int64_t)1 << 30) && x < (int64_t)1 << 30) {
+        buf_char(&m->out, 'i');
+        marshal_long(&m->out, x);
+        return;
+      }
+      d[0] = (uint32_t)u;
+      d[1] = (uint32_t)(u >> 32);
+      m->nseen++; /* (load numbers it, and nothing is written as a use of it) */
+      marshal_big(m, x < 0, d, 2);
+      return;
+    }
+    case MRBBC_FLT: {
+      const double x = flt_of(v);
+      uint64_t bits;
+      memcpy(&bits, &x, sizeof bits);
+      if (!marshal_flonum(bits)) {
+        m->nseen++;
+        buf_char(&m->out, 'f');
+        marshal_float(&m->out, x);
+        return;
+      }
+      /* (odd, so no object's address; of the three bits the shift drops, two are put back, and a flonum's exponent starts
+       * with 011 or 100, so the third follows from them) */
+      key = (const void *)(uintptr_t)((bits << 3) | (bits >> 63 << 2) | (bits >> 62 & 1) << 1 | 1);
+      break;
+    }
+    case MRBBC_STR: key = str_of(v); break;
+    case MRBBC_ARY: key = ary_of(v); break;
+    case MRBBC_HASH: key = hash_of(v); break;
+    case MRBBC_BIG: key = ptr_of(v); break;
+    case MRBBC_BLK: marshal_out_fail(m, "TypeError", "no _dump_data is defined for class Proc"); return;
+    default: {
+      char msg[200];
+      if (tag == MRBBC_OBJ && (ivar_defined(v, "file_fd") || ivar_defined(v, "file_data") || host_stream_fd(v) >= 0)) {
+        snprintf(msg, sizeof msg, "can't dump %s", obj_of(v)->cls->name);
+        marshal_out_fail(m, "TypeError", msg);
+      }
+      snprintf(msg, sizeof msg, "Marshal.dump of an instance of %s is not in a closed program", type_text(v));
+      marshal_out_fail(m, "NotImplementedError", msg);
+      return;
+    }
+  }
+  if (marshal_seen(&m->seen, &m->nseen, key, &at)) {
+    buf_char(&m->out, '@');
+    marshal_long(&m->out, at);
+    return;
+  }
+  if (m->depth >= MARSHAL_DEPTH) marshal_out_fail(m, "ArgumentError", "exceed depth limit");
+  m->depth++;
+  if (tag == MRBBC_FLT) {
+    buf_char(&m->out, 'f');
+    marshal_float(&m->out, flt_of(v));
+  } else if (tag == MRBBC_BIG) {
+    const MBig *x = ptr_of(v);
+    marshal_big(m, x->neg, x->d, x->n);
+  } else if (tag == MRBBC_STR) {
+    const MStr *s = str_of(v);
+    if (s->sub) marshal_out_fail(m, "NotImplementedError", "Marshal.dump of an instance of a String's subclass is not in a closed program");
+    if (s->enc != MRBBC_ENC_BINARY) buf_char(&m->out, 'I');
+    buf_char(&m->out, '"');
+    marshal_bytes(&m->out, s->p, s->len);
+    if (s->enc != MRBBC_ENC_BINARY) {
+      marshal_long(&m->out, 1);
+      marshal_sym(m, SYM_NAME(intern("E")));
+      buf_char(&m->out, s->enc == MRBBC_ENC_UTF8 ? 'T' : 'F');
+    }
+  } else if (tag == MRBBC_ARY) {
+    const MAry *a = ary_of(v);
+    if (ary_cls(v) != NULL) marshal_out_fail(m, "NotImplementedError", "Marshal.dump of an instance of an Array's subclass is not in a closed program");
+    buf_char(&m->out, '[');
+    marshal_long(&m->out, a->len);
+    for (i = 0; i < a->len; i++) marshal_value(m, &a->items[i]);
+  } else {
+    const MHash *h = hash_of(v);
+    if (h->cls != NULL || h->fl.ident)
+      marshal_out_fail(m, "NotImplementedError", "Marshal.dump of a Hash's subclass, or of one that compares by identity, is not in a closed program");
+    if (!h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_NIL) marshal_out_fail(m, "TypeError", "can't dump hash with default proc");
+    buf_char(&m->out, h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_NIL ? '}' : '{');
+    marshal_long(&m->out, h->len);
+    for (i = 0; i < h->len; i++) {
+      marshal_value(m, &h->keys[i]);
+      marshal_value(m, &h->vals[i]);
+    }
+    if (h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_NIL) marshal_value(m, &h->dflt);
+  }
+  m->depth--;
+}
+
+/* load: the objects made, in the data's order, are kept in an Array (roots[0]: what a link names, and what keeps them alive),
+ * the symbols in another (roots[1]) */
+typedef struct MarshalIn {
+  MV *roots;
+  const unsigned char *p, *end; /* a String's bytes, or p NULL: from fd */
+  int fd, depth;
+} MarshalIn;
+
+static void marshal_short(const MarshalIn *m) {
+  if (m->p == NULL) mrbbc_raise("EOFError", "end of file reached");
+  mrbbc_raise("ArgumentError", "marshal data too short");
+}
+
+static void marshal_take(MarshalIn *m, char *to, long n) {
+  if (m->p != NULL) {
+    if (m->end - m->p < n) marshal_short(m);
+    memcpy(to, m->p, (size_t)n);
+    m->p += n;
+    return;
+  }
+#if MRBBC_LIBUV
+  while (n > 0) {
+    long got = mrbbc_uv_read(m->fd, to, (unsigned int)(n > 1048576 ? 1048576 : n));
+    if (got < 0) host_error((int)got);
+    if (got == 0) marshal_short(m);
+    to += got;
+    n -= got;
+  }
+#endif
+}
+
+static int marshal_byte(MarshalIn *m) {
+  char c;
+  marshal_take(m, &c, 1);
+  return (unsigned char)c;
+}
+
+static int64_t marshal_int(MarshalIn *m) {
+  const int c = (signed char)marshal_byte(m);
+  int i;
+  int64_t x;
+  if (c == 0) return 0;
+  if (c > 4) return c - 5;
+  if (c < -4) return c + 5;
+  x = c > 0 ? 0 : -1;
+  for (i = 0; i < (c > 0 ? c : -c); i++) {
+    x &= ~((int64_t)0xff << (8 * i));
+    x |= (int64_t)marshal_byte(m) << (8 * i);
+  }
+  return x;
+}
+
+/* a length, which the bytes left can hold (each item takes one at least) */
+static long marshal_len(MarshalIn *m) {
+  int64_t n = marshal_int(m);
+  if (n < 0 || (m->p != NULL && n > m->end - m->p)) marshal_short(m);
+  return (long)n;
+}
+
+/* n bytes into b: a piece at a time, so that a length no data follows takes no memory */
+static void marshal_run(MarshalIn *m, Buf *b, long n) {
+  char piece[4096];
+  if (m->p != NULL) {
+    buf_put(b, (const char *)m->p, (size_t)n);
+    m->p += n;
+    return;
+  }
+  while (n > 0) {
+    long k = n < (long)sizeof piece ? n : (long)sizeof piece;
+    marshal_take(m, piece, k);
+    buf_put(b, piece, (size_t)k);
+    n -= k;
+  }
+}
+
+static void marshal_enter(MarshalIn *m, MV *v) { mrbbc_ary_push(&m->roots[0], v); }
+
+static void marshal_read(MarshalIn *m, MV *out);
+
+/* the instance variables after I's value: a String's or a Symbol's encoding, and no other */
+static int marshal_enc(MarshalIn *m) {
+  int64_t n = marshal_int(m);
+  int enc = MRBBC_ENC_BINARY;
+  if (m->depth >= MARSHAL_DEPTH) mrbbc_raise("ArgumentError", "exceed depth limit");
+  m->depth++;
+  while (n-- > 0) {
+    MV name, v;
+    marshal_read(m, &name);
+    marshal_read(m, &v);
+    if (tag_of(&name) == MRBBC_SYM && strcmp(sym_of(&name), "E") == 0 && (tag_of(&v) == MRBBC_TRUE || tag_of(&v) == MRBBC_FALSE))
+      enc = tag_of(&v) == MRBBC_TRUE ? MRBBC_ENC_UTF8 : MRBBC_ENC_USASCII;
+    else mrbbc_raise("NotImplementedError", "Marshal.load of an instance variable, or of a String in this encoding, is not in a closed program");
+  }
+  m->depth--;
+  return enc;
+}
+
+static void marshal_read_sym(MarshalIn *m, MV *out, int with_enc) {
+  const long n = marshal_len(m);
+  const long at = ary_of(&m->roots[1])->len;
+  MV name;
+  Buf b = BUF_INIT;
+  marshal_run(m, &b, n);
+  rc_fput(&m->roots[2], new_str_enc(MRBBC_ENC_USASCII, b.p ? b.p : "", n));
+  buf_release(&b);
+  mrbbc_ary_push(&m->roots[1], &m->roots[2]);  /* (the String until the Symbol is made: its number is before "E"'s) */
+  if (with_enc) {
+    const int enc = marshal_enc(m);
+    name = ary_of(&m->roots[1])->items[at];
+    str_of(&name)->enc = (unsigned char)enc;
+  } else name = ary_of(&m->roots[1])->items[at];
+  mrbbc_intern(out, &name);
+  rc_set_item(&ary_of(&m->roots[1])->items[at], *out);
+}
+
+static void marshal_read_big(MarshalIn *m, MV *out) {
+  const int sign = marshal_byte(m);
+  const int64_t shorts = marshal_int(m);
+  MBig x;
+  Buf b = BUF_INIT;
+  size_t i;
+  if (shorts < 0 || shorts > LONG_MAX / 2 || (m->p != NULL && shorts * 2 > m->end - m->p)) marshal_short(m);
+  marshal_run(m, &b, (long)shorts * 2);
+  bn_zero(&x, (size_t)(shorts + 1) / 2);
+  for (i = 0; i < b.n; i++) x.d[i / 4] |= (uint32_t)(unsigned char)b.p[i] << (i % 4 * 8);
+  buf_release(&b);
+  x.neg = sign == '-';
+  bn_to_mv(&m->roots[2], &x);
+  bn_free(&x);
+  marshal_enter(m, &m->roots[2]);
+  *out = m->roots[2];
+}
+
+/* The value read, in *out: no root holds it there, but an object is in roots[0] (and a Symbol is no object). */
+static void marshal_read(MarshalIn *m, MV *out) {
+  int c = marshal_byte(m), with_enc = 0;
+  long n, i;
+  if (c == 'I') {
+    c = marshal_byte(m);
+    with_enc = 1;
+    if (c != '"' && c != ':') mrbbc_raise("NotImplementedError", "Marshal.load of a value with instance variables is not in a closed program");
+  }
+  switch (c) {
+    case '0': *out = nil_value(); return;
+    case 'T': *out = bool_value(1); return;
+    case 'F': *out = bool_value(0); return;
+    case 'i': *out = int_value(marshal_int(m)); return;
+    case ':': marshal_read_sym(m, out, with_enc); return;
+    case ';': {
+      const int64_t at = marshal_int(m);
+      if (at < 0 || at >= ary_of(&m->roots[1])->len) mrbbc_raise("ArgumentError", "bad symbol");
+      *out = ary_of(&m->roots[1])->items[at];
+      return;
+    }
+    case '@': {
+      const int64_t at = marshal_int(m);
+      if (at < 0 || at >= ary_of(&m->roots[0])->len) mrbbc_raise("ArgumentError", "dump format error (unlinked)");
+      *out = ary_of(&m->roots[0])->items[at];
+      return;
+    }
+    case 'l': marshal_read_big(m, out); return;
+    case 'f': {
+      char t[64];
+      double d;
+      n = marshal_len(m);
+      if (n >= (long)sizeof t) mrbbc_raise("ArgumentError", "dump format error (a Float's digits)");
+      marshal_take(m, t, n);
+      t[n] = '\0';
+      d = strcmp(t, "nan") == 0 ? (double)NAN : strcmp(t, "inf") == 0 ? (double)INFINITY :
+          strcmp(t, "-inf") == 0 ? -(double)INFINITY : strtod(t, NULL);
+      rc_fput(&m->roots[2], flt_value(d));
+      marshal_enter(m, &m->roots[2]);
+      *out = m->roots[2];
+      return;
+    }
+    case '"': {
+      Buf b = BUF_INIT;
+      n = marshal_len(m);
+      if (m->p != NULL) {
+        rc_fput(&m->roots[2], new_str_enc(MRBBC_ENC_BINARY, (const char *)m->p, n));
+        m->p += n;
+      } else {
+        marshal_run(m, &b, n);
+        rc_fput(&m->roots[2], new_str_enc(MRBBC_ENC_BINARY, b.p ? b.p : "", n));
+        buf_release(&b);
+      }
+      marshal_enter(m, &m->roots[2]);
+      *out = m->roots[2];
+      if (with_enc) str_of(out)->enc = (unsigned char)marshal_enc(m);
+      return;
+    }
+    case '[': case '{': case '}': {
+      MV made, item, value;
+      if (m->depth >= MARSHAL_DEPTH) mrbbc_raise("ArgumentError", "exceed depth limit");
+      m->depth++;
+      n = marshal_len(m);
+      if (c == '[') rc_fput(&m->roots[2], new_ary_value(n < 4096 ? n : 4096));
+      else {
+        rc_fput(&m->roots[2], nil_value());
+        mrbbc_hash_new(&m->roots[2], 0);
+      }
+      marshal_enter(m, &m->roots[2]);
+      made = m->roots[2];
+      for (i = 0; i < n; i++) {
+        marshal_read(m, &item);
+        if (c == '[') mrbbc_ary_push(&made, &item);
+        else {
+          marshal_read(m, &value);
+          mrbbc_hash_set(&made, &item, &value);
+        }
+      }
+      if (c == '}') {
+        marshal_read(m, &value);
+        hash_of(&made)->fl.has_dflt = 1;
+        rc_set_item(&hash_of(&made)->dflt, value);
+      }
+      m->depth--;
+      *out = made;
+      return;
+    }
+    case 'o': case 'S': case 'u': case 'U': case 'C': case 'e': case 'c': case 'm': case 'M': case 'd': case '/':
+      mrbbc_raise("NotImplementedError", "Marshal.load of an object, a class or a Regexp is not in a closed program");
+      return;
+    default: {
+      char msg[64];
+      snprintf(msg, sizeof msg, "dump format error(0x%x)", (unsigned)c);
+      mrbbc_raise("ArgumentError", msg);
+    }
+  }
+}
+
+/* the descriptor of an IO argument (a pipe's end or a File open on one), for reading (1) or writing (2); -1 for another value */
+static int marshal_fd(const MV *io, int want) {
+  MV v;
+  if (tag_of(io) != MRBBC_OBJ || !ivar_defined(io, "file_fd")) return -1;
+  mrbbc_getiv(&v, io, "file_closed");
+  if (tag_of(&v) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+  mrbbc_getiv(&v, io, "file_access");
+  if (!(int_of(&v) & want)) mrbbc_raise("IOError", want == 1 ? "not opened for reading" : "not opened for writing");
+  mrbbc_getiv(&v, io, "file_fd");
+  return (int)int_of(&v);
+}
+
+static void marshal_send(MV *dst, const MV *args, long argc, const char *name) {
+  MV roots[4], out; /* load: the objects, the symbols, a value just made, and the String read */
+  MrbbcGCFrame frame;
+  int fd = -1;
+  if (strcmp(name, "dump") == 0) {
+    MarshalOut m = {BUF_INIT, BUF_INIT, BUF_INIT, 0, 0, 0};
+    if (argc == 2) {
+      fd = marshal_fd(&args[1], 2);
+      if (fd < 0) mrbbc_raise("NotImplementedError", "Marshal.dump to this value is not lowered yet (a String, a File or a pipe is)");
+    }
+    mrbbc_gc_enter(&frame, roots, 1);
+    buf_put(&m.out, "\x04\x08", 2);
+    marshal_value(&m, &args[0]);
+    rc_fput(&roots[0], new_str_enc(MRBBC_ENC_BINARY, m.out.p, (long)m.out.n));
+    marshal_out_free(&m);
+#if MRBBC_LIBUV
+    if (fd >= 0) {
+      host_write(&out, fd, &roots[0], 0);
+      rc_fput(&roots[0], args[1]);
+    }
+#endif
+    rc_fput(dst, roots[0]);
+    mrbbc_gc_leave(&frame);
+  } else {
+    MarshalIn m = {roots, NULL, NULL, -1, 0};
+    int major, minor;
+    if (tag_of(&args[0]) != MRBBC_STR) {
+      m.fd = marshal_fd(&args[0], 1);
+      if (m.fd < 0) mrbbc_raise("TypeError", "instance of IO needed");
+    }
+    mrbbc_gc_enter(&frame, roots, 4);
+    if (m.fd < 0) {
+      /* (a String of the same bytes: a load runs no program code, but the argument may be the destination) */
+      rc_fput(&roots[3], new_str_enc(MRBBC_ENC_BINARY, str_of(&args[0])->p, str_of(&args[0])->len));
+      m.p = (const unsigned char *)str_of(&roots[3])->p;
+      m.end = m.p + str_of(&roots[3])->len;
+    }
+    rc_fput(&roots[0], new_ary_value(16));
+    rc_fput(&roots[1], new_ary_value(16));
+    major = marshal_byte(&m);
+    minor = marshal_byte(&m);
+    if (major != 4 || minor > 8) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "incompatible marshal file format (can't be read)\n\tformat version 4.8 required; %d.%d given", major, minor);
+      mrbbc_raise("TypeError", msg);
+    }
+    marshal_read(&m, &out);
+    rc_fput(dst, out);
+    mrbbc_gc_leave(&frame);
+  }
 }
 
 /* ---- the collector: mark and sweep (the design of lua54rt.c's collector) ----

@@ -2570,34 +2570,74 @@ bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vec
   return false;
 }
 
+// Whether R[reg] holds at insns[idx] what insns[def] wrote there, on every path: a walk back over the predecessors from idx
+// (the instruction before, every jump that lands here, every instruction a handler here covers) meets def before any other
+// write of R[reg] (an instruction whose first register is reg, or a lower one: a call's result and its arguments) and never
+// the body's start.
+bool held_on_every_path(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t def, std::size_t idx,
+                        std::uint32_t reg) {
+  std::map<std::size_t, std::vector<std::size_t>> jumps;  // target pc -> the jumps to it
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    if (!is_jump_op(insns[i].op)) continue;
+    const std::uint32_t off = (insns[i].op == mrb::OP_JMP || insns[i].op == mrb::OP_JMPUW) ? insns[i].args.at(0) : insns[i].args.at(1);
+    jumps[jump_target(insns[i], s16(off))].push_back(i);
+  }
+  std::vector<bool> seen(insns.size());
+  std::vector<std::size_t> work{idx};
+  bool ok = true;
+  // p runs right before an instruction of the walk (`raised`: it may have raised before its write)
+  auto from = [&](std::size_t p, bool raised) {
+    if (p == def && !raised) return;
+    const mrb::Insn &w = insns[p];
+    if (p == def || w.op == mrb::OP_JMPUW) ok = false;  // (JMPUW runs ensure clauses on its way)
+    else if (!is_jump_op(w.op) && !ext_prefix(w) && !w.args.empty() && w.args[0] <= reg) ok = false;
+    else if (!seen[p]) {
+      seen[p] = true;
+      work.push_back(p);
+    }
+  };
+  while (ok && !work.empty()) {
+    const std::size_t i = work.back();
+    work.pop_back();
+    if (i == 0) return false;
+    const int before = insns[i - 1].op;
+    if (!ends_op(before) && before != mrb::OP_JMP && before != mrb::OP_JMPUW) from(i - 1, false);
+    const auto at = jumps.find(insns[i].pc);
+    if (at != jumps.end())
+      for (const std::size_t p : at->second) from(p, false);
+    for (const mrb::Catch &h : irep.catches) {
+      if (h.target != insns[i].pc) continue;
+      for (std::size_t p = 0; p < insns.size(); ++p)
+        if (insns[p].pc >= h.begin && insns[p].pc < h.end) from(p, true);
+    }
+  }
+  return ok;
+}
+
 // The host constant (File, Dir, IO, FileUtils, Process or Open3) that R[reg] holds at insns[idx], or "": the instruction that last wrote
-// R[reg], found back in the same straight-line code as unknown_const_value finds it, is a GETCONST of that name (which the
-// program does not define) or a GETMCNST of it on an OCLASS (`::File`). A send on it of a class method the runtime has
+// R[reg], found back as unknown_const_value finds it, is a GETCONST of that name (which the program does not define) or a
+// GETMCNST of it on an OCLASS (`::File`). An argument may branch (`Marshal.dump([a, b && c])`), as long as every path to the
+// send comes from the constant (held_on_every_path). A send on it of a class method the runtime has
 // (host_class_method) is lowered as the host's call (mrbbc_host_const_send).
 std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx,
                             std::uint32_t reg, std::string *maybe = nullptr) {
   std::size_t j = idx;
   while (j > 0) {
     const mrb::Insn &w = insns[--j];
-    if (is_jump_op(w.op)) return "";
+    if (is_jump_op(w.op)) continue;
     if (ext_prefix(w) || w.args.empty()) continue;
     if (w.args[0] > reg) continue;
     if (w.args[0] != reg) return "";
-    for (const mrb::Insn &in : insns) {
-      if (!is_jump_op(in.op)) continue;
-      const std::uint32_t off = (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) ? in.args.at(0) : in.args.at(1);
-      const std::size_t t = jump_target(in, s16(off));
-      if (t > w.pc && t <= insns[idx].pc) return "";
-    }
     if (w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return "";
     const std::string name = sym_at(irep, w.args.at(1), w.pc);
     if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils" && name != "Process" && name != "Open3" &&
-        name != "Base64" && name != "SecureRandom" && name != "ObjectSpace")
+        name != "Base64" && name != "SecureRandom" && name != "ObjectSpace" && name != "Marshal")
       return "";
     if (w.op == mrb::OP_GETMCNST) {
       // `::File`: the OCLASS right before it put Object in the same register
       if (j == 0 || insns[j - 1].op != mrb::OP_OCLASS || insns[j - 1].args.empty() || insns[j - 1].args[0] != reg) return "";
     }
+    if (!held_on_every_path(irep, insns, j, idx, reg)) return "";
     if (const_may_be_program(sh, irep, name, w.op == mrb::OP_GETMCNST)) {
       if (maybe != nullptr) *maybe = name;
       return "";
@@ -2625,6 +2665,7 @@ bool host_class_method(const std::string &cls, const std::string &name, unsigned
            (k == 0 && n == 0 && name == "uuid");
   }
   if (k != 0) return false;
+  if (cls == "Marshal") return (name == "dump" && (n == 1 || n == 2)) || (name == "load" && n == 1);
   if (cls == "File") {
     return (name == "dirname" && (n == 1 || n == 2)) || (name == "basename" && n == 2) || name == "join" ||
            (name == "split" && n == 1) || ((name == "expand_path" || name == "absolute_path") && (n == 1 || n == 2)) ||

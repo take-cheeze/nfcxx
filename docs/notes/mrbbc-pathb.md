@@ -523,9 +523,31 @@ with CRuby 4.0's values and errors:
 
 Without the host each of these raises NotImplementedError and `$?` is nil (`rterr/process_unhosted`,
 `rterr/process_status_nil`, `rterr/process_status_other`). Not lowered: `IO.popen`, `Open3.popen3`/`popen2` and
-`Process.detach` (a thread), `fork`, `Process.kill`, and redirections other than the ones above. `tests/bc2cpp/mrbbc_uv.rb`'s
+`Process.detach` (a thread), `Process.kill`, and redirections other than the ones above. `tests/bc2cpp/mrbbc_uv.rb`'s
 `children` compares backticks, system, spawn, the waits, `$?` and Open3 with CRuby (deterministic commands: `echo`,
 `true`, `false`, `sh -c 'exit 3'`, `kill -9 $$`, a missing command; pids masked), and its `cases` the errors.
+
+**Several processes.** A program can split its work over processes of its own, with the libuv host on a Unix:
+
+- `fork` and `Process.fork`, with a block (the child runs it and ends: status 0, `exit`'s, or 1 for an error, which is
+  printed as at a program's end) or without (nil in the child). No `rescue` or `ensure` of the parent sees what the
+  child's block raises. The child runs the `at_exit` blocks unless it ends by `exit!`. The waits take a forked child as
+  they take a spawned one; `Process.respond_to?(:fork)` says whether the host has it.
+- `IO.pipe`, with a block or without: two IOs with the methods of a File open on its descriptor (`write`, `print`,
+  `puts`, `<<`, `read`, `close`, `closed?`, `binmode`, `fileno`). A program that is spawned inherits neither end. A write
+  to a pipe that nobody reads is Errno::EPIPE.
+- `Marshal.dump(value[, io])` and `Marshal.load(string or io)`: format 4.8, byte for byte CRuby's, of nil, true, false,
+  Integers, Floats, Symbols, Strings, Arrays and Hashes (with a default value). An object met twice is one again. They
+  need no host. A closed program keeps no table of classes by name, so an object, a Struct, a class, a Regexp or a
+  subclass of a core class is NotImplementedError, in a dump and in a load; damaged data is CRuby's ArgumentError or
+  TypeError, and data nested deeper than 10,000 is an ArgumentError. A Symbol that a load makes counts as one made at run
+  time (the gem rule above).
+
+The calls are lowered on the core's constants (`host_const_name`) and on a self call only when the program defines no
+`fork`; a program's own one, or its own `Marshal`, wins (`tests/mrbbc/lower/fork_program_defined.rb`). The receiver is
+followed back over an argument that branches (`Marshal.dump([a, b && c])`), as long as no jump from outside lands
+between. Without a host `fork` and `IO.pipe` are NotImplementedError. `mrbbc_uv.rb`'s `processes` and `marshal` compare
+with CRuby. `scripts/monomir-parallel.rb`, compiled into the translator, is a user of all of it.
 
 ### Discourse census
 

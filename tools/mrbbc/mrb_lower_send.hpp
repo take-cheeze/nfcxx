@@ -564,7 +564,18 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch && !native && !has_blk && n == 1 && k == 0 && mode == SendMode::kDirect && sh.host_const_recv == "File" &&
       (name == "basename" || name == "extname"))
     dispatch = false;
-  // IO.popen and IO.pipe, with or without a block (and any arguments): the runtime has no child process pipes, so the call
+  // IO.pipe and Process.fork, with or without a block (mrbbc_io_pipe, mrbbc_process_fork; Kernel#fork is with the self calls),
+  // on the constant: also when the program defines a method of the name, which the module's own comes before
+  if (mode == SendMode::kDirect && n == 0 && k == 0 &&
+      ((sh.host_const_recv == "IO" && name == "pipe") || (sh.host_const_recv == "Process" && name == "fork"))) {
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, 0)) : nil_block(c, "pfblk" + std::to_string(in.pc) + sfx);
+    c.line("(eval (call void &\"" + std::string(name == "pipe" ? "mrbbc_io_pipe" : "mrbbc_process_fork") + "\" " + c.reg(a) + " " +
+           blk + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
+    return;
+  }
+  // IO.popen, with or without a block, and an IO.pipe of any arguments: the runtime does not have them, so the call
   // raises NotImplementedError when it runs (mrbbc_host_const_send); a program that only reaches it in a lazily called
   // method (a processor count) is lowered
   if (mode == SendMode::kDirect && !dispatch && (name == "popen" || name == "pipe") &&

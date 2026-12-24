@@ -1453,6 +1453,10 @@ void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *na
 /* child processes: Kernel#` system spawn, Process.pid wait wait2 waitpid last_status, Open3.capture*, Process::Status; $? */
 void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
 void mrbbc_child_status(MV *dst);
+/* fork and Process.fork: the child's pid, and in the child nil without a block (blk nil), else the process ends with it */
+void mrbbc_process_fork(MV *dst, const MV *blk);
+/* IO.pipe: [reading IO, writing IO], or the value of the block given them, after which both are closed */
+void mrbbc_io_pipe(MV *dst, const MV *blk);
 /* recv.mtime, atime, file?, directory? or symlink? of no argument (a name the program does not define): File::Stat's;
  * NotImplementedError for a File's, NoMethodError for anything else. */
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name);

@@ -55,6 +55,13 @@ typedef struct {
 int mrbbc_uv_child_run(const MrbbcUvChildOpts *opts, MrbbcUvCapture *cap, int *pid, int *status);
 int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid);
 int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status);
+/* fork(2): the child's pid, 0 in the child, or a negative error code. The child has no child of its own yet, and
+ * mrbbc_uv_child_wait takes a forked child as it takes a spawned one. mrbbc_uv_can_fork: 1 where the host has it. */
+int mrbbc_uv_fork(void);
+int mrbbc_uv_can_fork(void);
+/* a pipe that a program the process starts does not inherit: 0 with the reading and the writing end, or a negative error
+ * code. From the first pipe on, a write that no one reads is EPIPE rather than the end of the process (SIGPIPE), as CRuby's */
+int mrbbc_uv_pipe(int fds[2]);
 int mrbbc_uv_getpid(void);
 int mrbbc_uv_symlink(const char *from, const char *to);
 int mrbbc_uv_writable_dir(const char *path);   /* 1: a directory files can be made in */

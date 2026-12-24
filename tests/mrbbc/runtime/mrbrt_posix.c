@@ -279,6 +279,9 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
   (void)pid; (void)nohang; (void)done_pid; (void)status;
   return 1; /* ECHILD: no child was spawned */
 }
+int mrbbc_uv_fork(void) { return -ENOSYS; }
+int mrbbc_uv_can_fork(void) { return 0; }
+int mrbbc_uv_pipe(int fds[2]) { return pipe(fds) == 0 ? 0 : FAIL(); }
 #else
 static int posix_wait_status(int ws) {
   return WIFSIGNALED(ws) ? (WTERMSIG(ws) & 0x7f) : (WIFEXITED(ws) ? ((WEXITSTATUS(ws) & 0xff) << 8) : ws);
@@ -492,6 +495,34 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
   }
   if (done_pid != NULL) *done_pid = (int)r;
   if (status != NULL) *status = posix_wait_status(ws);
+  return 0;
+}
+
+int mrbbc_uv_fork(void) {
+  pid_t pid = fork();
+  return pid < 0 ? FAIL() : (int)pid;
+}
+int mrbbc_uv_can_fork(void) { return 1; }
+
+/* (a handler, not SIG_IGN: a program the process starts gets the default action back) */
+static void pipe_signal(int sig) { (void)sig; }
+static void pipe_signal_off(void) {
+  struct sigaction now, act;
+  if (sigaction(SIGPIPE, NULL, &now) != 0 || now.sa_handler != SIG_DFL) return;
+  memset(&act, 0, sizeof act);
+  act.sa_handler = pipe_signal;
+  act.sa_flags = SA_RESTART;
+  sigaction(SIGPIPE, &act, NULL);
+}
+
+int mrbbc_uv_pipe(int fds[2]) {
+  if (pipe(fds) != 0) return FAIL();
+  if (posix_set_cloexec(fds[0]) != 0 || posix_set_cloexec(fds[1]) != 0) {
+    int e = FAIL();
+    posix_close_pair(fds);
+    return e;
+  }
+  pipe_signal_off();
   return 0;
 }
 #endif

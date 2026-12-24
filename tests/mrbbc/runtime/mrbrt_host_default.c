@@ -104,6 +104,9 @@ HOST_DEFAULT int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *st
   (void)pid; (void)nohang; (void)done_pid; (void)status;
   return -ECHILD;
 }
+HOST_DEFAULT int mrbbc_uv_fork(void) { return NO; }
+HOST_DEFAULT int mrbbc_uv_can_fork(void) { return 0; }
+HOST_DEFAULT int mrbbc_uv_pipe(int fds[2]) { (void)fds; return NO; }
 HOST_DEFAULT int mrbbc_uv_getpid(void) { return 1; }
 HOST_DEFAULT int mrbbc_uv_symlink(const char *from, const char *to) { (void)from; (void)to; return NO; }
 HOST_DEFAULT int mrbbc_uv_writable_dir(const char *path) { (void)path; return 0; }
