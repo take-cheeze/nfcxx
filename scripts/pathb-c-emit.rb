@@ -839,9 +839,16 @@ class CEmit
           end
           out << "  if ((unsigned int)p0 < #{fns.length}u) {"
           out << "    if (tbl[p0]) { tbl[p0](#{fn_args}); return; }"
-          out << "    switch (p0) {"
-          others.each { |k, c| out << "    case #{k}: #{call(c)}; return;" }
-          out << "    }"
+          # A number in range with no function is one of others: the call most of them make needs no cases of its own.
+          calls = others.transform_values { |c| call(c) }
+          usual = calls.values.tally.max_by(&:last).first
+          rare = calls.reject { |_, text| text == usual }
+          unless rare.empty?
+            out << "    switch (p0) {"
+            rare.each { |k, text| out << "    case #{k}: #{text}; return;" }
+            out << "    }"
+          end
+          out << "    #{usual}; return;"
           out << "  }"
         end
         out << "  mrbbc_native_user_call_kw(p0, p1, p2, p3, p4, p5);"

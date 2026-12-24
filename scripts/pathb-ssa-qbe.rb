@@ -827,6 +827,12 @@ module Qbe
               @params_set[p[1]] = true
               @sp_objs << ["%p#{p[1][1..]}", info.size + Qbe::SP_NOPAD] if Qbe.safe
             end
+          elsif p.drop(4).any? { |x| head(x) == "static-chain" }
+            # the second entry of a nested C function (be/nfcxx_nested_ir.h): QBE's env parameter, in rax (x9 on AArch64)
+            raise QbeUnsupported, "a static chain that is not the first parameter" unless sig.empty?
+            @types[p[1]] = p[3]
+            sig << "env %p#{p[1][1..]}"
+            @params_set[p[1]] = true
           elsif Qbe.f16?(p[3])
             # A _Float16 arrives in the low 16 bits of an SSE register: its pattern is taken from there.
             @types[p[1]] = p[3]
@@ -2854,13 +2860,17 @@ end
       x.any? { |y| memory_access?(y) }
     end
 
-    # A volatile load or store: a call of the module's helper for its operation (see Qbe.volatile_helpers).
+    # A volatile load is an operation of its own, a volatile store a call of the module's helper (see Qbe.volatile_helpers).
     def volatile_load_lines(dst, rv)
       op_name = Qbe.load_op(rv[1])
       a = op(rv[2])
       safe_check(rv[2], a, Qbe.size(rv[1]))
       asan_check(rv[2], a, Qbe.size(rv[1]), "load")
-      @lines << "  #{dst} =#{Qbe.cls(rv[1])} call $#{Qbe.volatile_name("ld", op_name)}(#{Qbe.kp} #{a})"
+      if Qbe.volatile_load_call?(op_name)
+        @lines << "  #{dst} =#{Qbe.cls(rv[1])} call $#{Qbe.volatile_name("ld", op_name)}(#{Qbe.kp} #{a})"
+      else
+        @lines << "  #{dst} =#{Qbe.cls(rv[1])} #{Qbe::VOLATILE_LOADS.fetch(op_name)} #{a}"
+      end
     end
 
     def volatile_store_lines(item)
@@ -3216,12 +3226,24 @@ end
       b = op(rv[2])
       d = fresh
       @lines << "  #{d} =#{Qbe.kp} sub #{a}, #{b}"
-      if Qbe.ptr32 && n == 1
-        @lines << "  #{dst} =#{Qbe.kp} copy #{d}"   # no division of a byte count (the image of the real-mode code is size limited)
-      elsif Qbe.ptr32 && n > 0 && (n & (n - 1)).zero?
-        shift = 0
-        shift += 1 while (1 << shift) < n
-        @lines << "  #{dst} =#{Qbe.kp} sar #{d}, #{shift}"   # the difference of two pointers into one object is a multiple of n
+      # The difference of two pointers into one object is a multiple of n: a shift, and a product with the inverse of n's odd part.
+      shift = 0
+      shift += 1 while n > 0 && (n >> shift).even?
+      odd = n >> shift
+      if n == 1
+        @lines << "  #{dst} =#{Qbe.kp} copy #{d}"
+      elsif n > 0 && odd == 1
+        @lines << "  #{dst} =#{Qbe.kp} sar #{d}, #{shift}"
+      elsif n > 0 && !Qbe.ptr32
+        if shift > 0
+          e = fresh
+          @lines << "  #{e} =l sar #{d}, #{shift}"
+          d = e
+        end
+        inv = odd   # Newton's iteration: each step doubles the correct low bits (3 to begin with)
+        5.times { inv = (inv * (2 - odd * inv)) & 0xffff_ffff_ffff_ffff }
+        inv -= 1 << 64 if inv >= 1 << 63
+        @lines << "  #{dst} =l mul #{d}, #{inv}"
       else
         @lines << "  #{dst} =#{Qbe.kp} div #{d}, #{n}"
       end
@@ -4668,10 +4690,16 @@ end
 
   # The part of a module that every function shares: the data of its globals and the references a function may make
   # to them. Built once, so a driver that emits function by function does not redo the globals for each function.
-  # The volatile access helpers: one function per load and store operation. QBE has no volatile, so a volatile access is
-  # a call of one of these (a call is kept in order and neither merged nor removed), as pathb-qbe-emit.rb does.
-  VOLATILE_LOADS = %w[loadub loadsb loadsh loaduh loadw loadsw loaduw loadl loads loadd].freeze
+  # A volatile load is one of our QBE's volatile loads (scripts/qbe-amd64.patch), which no pass merges, moves or removes. A
+  # volatile store is a call of a helper, one function per store operation (a call is kept in order and not removed), and so
+  # is a volatile load of more than a word on a 32-bit target, where QBE takes the two halves apart.
+  VOLATILE_LOADS = {
+    "loadub" => "vloadub", "loadsb" => "vloadsb", "loadsh" => "vloadsh", "loaduh" => "vloaduh", "loadw" => "vloadsw",
+    "loadsw" => "vloadsw", "loaduw" => "vloaduw", "loadl" => "vload", "loads" => "vload", "loadd" => "vload"
+  }.freeze
   VOLATILE_STORES = %w[storeb storeh storew storel stores stored].freeze
+
+  def volatile_load_call?(op_name) = ptr32 && VOLATILE_LOADS[op_name] == "vload"
 
   # The type without its const and volatile qualifiers: they are access properties, not part of the value's class.
   # _Float32x (ISO/IEC TS 18661-3) is an IEEE binary64 type: on x86-64 it is double, so it is emitted as one.
@@ -4692,8 +4720,8 @@ end
   # The helpers' text, emitted once in a module that has a volatile access: those of the operations the module uses.
   # (All of them would put SSE loads of float and double into every unit, which -mno-sse refuses.)
   def volatile_helpers(used)
-    loads = VOLATILE_LOADS.select { |op_name| used.key?("ld " + op_name) && !(ptr32 && !csky && %w[loads loadd].include?(op_name)) }.flat_map do |op_name|
-      cls = { "loadl" => "l", "loads" => "s", "loadd" => "d" }.fetch(op_name, "w")
+    loads = VOLATILE_LOADS.keys.select { |op_name| used.key?("ld " + op_name) && (csky || op_name == "loadl") }.flat_map do |op_name|
+      cls = { "loads" => "s", "loadd" => "d" }.fetch(op_name, "l")
       ["function #{cls} $#{volatile_name("ld", op_name)}(#{kp} %p) {", "@start", "\t%v =#{cls} #{op_name} %p",
        "\tret %v", "}", ""]
     end
@@ -4710,7 +4738,7 @@ end
   FnFacts = Struct.new(:callees, :indirect, :asm_operands, :exception_tables, :lifetimes, :thread_locals)
 
   # What a module's functions share that depends on their forms: the operations of its volatile accesses, as "ld loadl" /
-  # "st storew" (the helpers they call), whether it has one (or a volatile type), the functions it takes the address of and the
+  # "st storew" (those that call helpers), whether it has one (or a volatile type), the functions it takes the address of and the
   # pointer constants that need a cell (module_context). funcs: the functions that need none.
   ModuleFacts = Struct.new(:volatile_ops, :volatile, :cells, :wides, :funcs)
 
@@ -4747,7 +4775,8 @@ end
         if mod
           mod.volatile = true
           begin
-            mod.volatile_ops[kind == 4 ? "ld " + load_op(x[1]) : "st " + store_op(x[1])] = true
+            op_name = kind == 4 ? load_op(x[1]) : store_op(x[1])
+            mod.volatile_ops[kind == 4 ? "ld " + op_name : "st " + op_name] = true if kind == 5 || volatile_load_call?(op_name)
           rescue QbeUnsupported
             nil # the function that has it is refused when it is emitted
           end

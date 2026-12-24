@@ -626,6 +626,7 @@ int main(int argc, char** argv) {
                                   std::istreambuf_iterator<char>());
   try {
     mrb::Module m = mrb::read_module(bytes.data(), bytes.size());
+    mrbbc::repair_super_blocks(m);
     mrbbc::kernel_calls_as_self_calls(m);
     mrbbc::scope_object_singleton_constants(m);
     if (unused_gems || without_unused) {

@@ -36,6 +36,19 @@ bool core_mixin_scope(const Shared &sh, const mrb::Irep &irep) {
   return false;
 }
 
+// Whether a super in the instance method may reach a builtin of Array or Hash: the method is of a program subclass of one, or
+// of a module in a program that has such a subclass.
+bool core_super_scope(const Shared &sh, const mrb::Irep &method) {
+  if (core_mixin_scope(sh, method)) return true;
+  const auto it = sh.lexical.find(&method);
+  if (it == sh.lexical.end() || it->second.empty()) return false;
+  std::string cref = it->second;
+  std::replace(cref.begin(), cref.end(), '|', ':');  // (type_class_prepare's key)
+  const auto chain = g_class_chain.find(cref);
+  if (chain == g_class_chain.end()) return !sh.hash_subclass_bodies.empty() || core_class_scope(sh, method);  // (not known)
+  return std::any_of(chain->second.begin(), chain->second.end(), [](const std::string &c) { return c == "Array" || c == "Hash"; });
+}
+
 // The last segment of a cref ("Outer::Inner", "A|B": "Inner", "B"): the name a superclass constant gives.
 std::string cref_last(const std::string &cref) {
   const std::size_t at = cref.find_last_of(":|");
@@ -2909,6 +2922,49 @@ RegUse reg_use(const mrb::Insn &in) {
   return u;
 }
 
+// Whether anything may read R(slot), the register a method's ENTER copies its block to: an instruction of the method (reg_use),
+// a super (which passes the block on), a call by name that sees the frame, or a block under the method (GETUPVAR, SETUPVAR, a
+// yield, a zsuper).
+bool block_slot_read(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, unsigned slot) {
+  static const std::set<std::string> sees = {"binding", "block_given?", "iterator?", "local_variables", "local_variable_get",
+                                             "local_variable_set", "eval", "instance_eval", "instance_exec", "class_eval",
+                                             "class_exec", "module_eval", "module_exec", "__send__", "send", "public_send"};
+  auto reads = [&](const mrb::Irep &body, const mrb::Insn &in) {
+    switch (in.op) {
+      case mrb::OP_SUPER: case mrb::OP_ARGARY: case mrb::OP_BLKPUSH: return true;
+      case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SEND0: case mrb::OP_SSEND: case mrb::OP_SSENDB: case mrb::OP_SSEND0:
+        return sees.count(sym_at(body, in.args.at(1), in.pc)) != 0;
+      default: return false;
+    }
+  };
+  for (const mrb::Insn &in : insns) {
+    const RegUse u = reg_use(in);
+    if (u.all || std::find(u.use.begin(), u.use.end(), slot) != u.use.end() || reads(irep, in)) return true;
+  }
+  std::function<bool(const mrb::Irep &)> below = [&](const mrb::Irep &body) {
+    for (const mrb::Irep &child : body.reps) {
+      for (const mrb::Insn &in : decode_lowered(child)) {
+        if (reads(child, in)) return true;
+        if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == slot) return true;
+      }
+      if (below(child)) return true;
+    }
+    return false;
+  };
+  return below(irep);
+}
+
+// dst = the symbol of a name
+void emit_symbol(Ctx &c, Shared &sh, const std::string &dst, const std::string &name) {
+  if (word_layout() && !g_no_ic) {
+    const std::string v = sym_word(c, sh, name, dst), p = c.fresh();
+    c.line("(let " + p + " (ptr " + wty() + ") (offset " + dst + " 0))");
+    c.line("(store " + wty() + " " + p + " " + v + ")");
+    return;
+  }
+  c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + dst + " " + sym_str_arg(sh, name) + "))");
+}
+
 // Loops versioned on their operands' types (docs/notes/mrbbc-pathb.md, "Loops versioned on their operands' types"; MMC's
 // branch refinement, the JIT's guards made once per loop entry). The type facts of a loop whose operands are parameters
 // (`while i < n; s += i * step; i += 1; end`) prove nothing of them, and a counter is an Integer, not a small integer,
@@ -4602,6 +4658,8 @@ std::set<std::size_t> clo_reuse_sites(const Shared &sh, const mrb::Irep &irep, c
     for (const mrb::Irep &child : ir.reps) {
       for (const mrb::Insn &in : decode_lowered(child)) {
         if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) bad.insert(in.args.at(1));
+        if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
+          for (unsigned r = 1; r < irep.nlocals; ++r) bad.insert(r);
       }
       upvars(child);
     }
@@ -4982,6 +5040,8 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
       for (const mrb::Irep &child : body.reps) {
         for (const mrb::Insn &in : decode_lowered(child)) {
           if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) < N) clearable[in.args[1]] = false;
+          if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
+            for (unsigned r = 1; r < irep.nlocals && r < N; ++r) clearable[r] = false;
         }
         scan(child);
       }
@@ -7120,6 +7180,7 @@ bool spec_farg_param(const mrb::Irep &body, unsigned i) {
     for (const mrb::Irep &child : ir.reps) {
       for (const mrb::Insn &in : decode_lowered(child)) {
         if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == i) ok = false;
+        if (in.op == mrb::OP_ARGARY) ok = false;  // (a zsuper reads every parameter)
       }
       scan(child);
     }

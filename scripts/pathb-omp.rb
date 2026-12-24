@@ -7,7 +7,7 @@
 # KIND parallel: args NUM_THREADS; becomes GOMP_parallel(fn, data, NUM_THREADS, 0). KIND task: args IF FLAGS DEPEND PRIORITY; becomes
 # GOMP_task(fn, data, 0, size, align, IF, FLAGS, DEPEND, PRIORITY, 0). KIND taskloop: args FLAGS NUM PRIORITY N RANGE; becomes
 # GOMP_taskloop, whose tasks each run a part of the iterations 0 to N: libgomp puts its bounds at the start of the data, which the code
-# finds in the object RANGE. KIND teams: args NUM_TEAMS THREAD_LIMIT; becomes GOMP_teams_reg. KIND target: args DEPEND [THREAD_LIMIT]; becomes
+# finds in the object RANGE. KIND teams: args NUM_TEAMS THREAD_LIMIT; becomes GOMP_teams_reg. KIND target: args DEPEND DEVICE [THREAD_LIMIT]; becomes
 # GOMP_target_ext without anything mapped, which runs fn on the host. fn is NAME._omp_fn.N, a static function of the unit. data is
 # an object in the frame of the function around the construct (libgomp copies a task's): the address of each shared variable the
 # code uses (MODE shared), the value of each one it gets a copy of (copy; refcopy: of what a reference refers to, whose type, size and
@@ -516,12 +516,12 @@ module PathbOmp
              when "teams" then ["GOMP_teams_reg", fn, ptr, args[1], args[2], %w[const unsigned_int 0]]
              when "target"
                none = "\"omp.args.#{@count - 1}\""       # its list of arguments: the thread limit, for any device, and the end
-               limit = args[2] ? [["const", "long", ((2 << 8) | (1 << 7)).to_s], args[2]] : []
+               limit = args[3] ? [["const", "long", ((2 << 8) | (1 << 7)).to_s], args[3]] : []
                f.slots << ["slot", none, ["array", (limit.size + 1).to_s, "long"], (8 * (limit.size + 1)).to_s, "8"]
                [*limit, %w[const long 0]].each_with_index do |v, k|
                  before << ["let", at = id, %w[ptr long], ["offset", "$#{none}", (8 * k).to_s]] << ["store", "long", at, v]
                end
-               ["GOMP_target_ext", %w[const int -1], fn, %w[const unsigned_long 0], ptr, null, null, %w[const unsigned_int 0], args[1], "$#{none}"]
+               ["GOMP_target_ext", args[2], fn, %w[const unsigned_long 0], ptr, null, null, %w[const unsigned_int 0], args[1], "$#{none}"]
              when "taskloop"
                ["GOMP_taskloop", fn, ptr, copier, *ext, args[1], args[2], args[3], %w[const long 0], args[4], %w[const long 1]]
              else ["GOMP_task", fn, ptr, copier, *ext, args[1], args[2], args[3], args[4], event || null]

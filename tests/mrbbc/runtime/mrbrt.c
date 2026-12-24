@@ -4348,10 +4348,13 @@ int mrbbc_find_super(const MV *self, int method, const char *name, long argc, lo
 static int data_builtin_name(const char *name);
 static int exception_class(MClass *c);
 static const char *super_builtin_name;
+static int super_core; /* CORE_SUPER: super_builtin_name is the core class's own builtin (mrbbc_super_core) */
+static int core_lacks(const MV *recv, const char *name);
 static int super_lookup(const MV *self, MClass *owner, int kind, const char *name, long argc, long kw) {
   MDef buf;
   const MDef *d = NULL;
   super_builtin_name = NULL;
+  super_core = 0;
   if (tag_of(self) == MRBBC_CLS && owner != NULL && owner->is_module) {
     /* a module prepended to a class's singleton class: the modules prepended before it, then the class's own class methods and
      * the modules it extends, then the superclasses' (find_sdef_chain_hit's order) */
@@ -4487,6 +4490,19 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
   /* super in a program's respond_to?(name[, include_all]): Object's (the builtin: mrbbc_super_builtin) */
   if (strcmp(name, "respond_to?") == 0 && (argc == 1 || argc == 2) && kw == 0 && kind == OWNER_INSTANCE) {
     super_builtin_name = name;
+    return -1;
+  }
+  /* Array#initialize of a program subclass of Array: mrbbc_super_builtin */
+  if (tag_of(self) == MRBBC_ARY && kind == OWNER_INSTANCE && strcmp(name, "initialize") == 0) {
+    super_builtin_name = name;
+    return -1;
+  }
+  /* CORE_SUPER: Array's or Hash's builtin of the name for an instance of a program subclass, or a core class's for a module
+   * the program prepends to it */
+  if (kind == OWNER_INSTANCE && tag_of(self) != MRBBC_OBJ && tag_of(self) != MRBBC_CLS && strcmp(name, "initialize") != 0 &&
+      (value_core(self) != NULL || (owner != NULL && owner->is_module)) && !core_lacks(self, name)) {
+    super_builtin_name = name;
+    super_core = 1;
     return -1;
   }
   if (strcmp(name, "initialize") == 0) {
@@ -5993,9 +6009,37 @@ static MClass *find_renamed(const char *a, size_t an) {
   return find_joined(c->name, strlen(c->name), cut + 2, an - first - 2);
 }
 
+/* SCOPE_BODY: the class each class body opened, kept as hidden instance variables of Object (roots, and in a world image) */
+static void scope_body_key(char *buf, size_t size, long id) { snprintf(buf, size, "scope %ld", id); }
+void mrbbc_scope_body(const MV *cls, int id) {
+  char key[32];
+  MV object;
+  scope_body_key(key, sizeof key, id);
+  mrbbc_object_class(&object);
+  mrbbc_setiv(&object, persist_name(key), cls);
+  meth_epoch++; /* (a body that runs again may open another class) */
+}
+/* the class of the body whose number is at p; *end is past the number */
+static MClass *scope_body_class(const char *p, char **end) {
+  const long id = strtol(p, end, 10);
+  char key[32];
+  MV object, v;
+  scope_body_key(key, sizeof key, id);
+  mrbbc_object_class(&object);
+  mrbbc_getiv(&v, &object, persist_name(key));
+  return tag_of(&v) == MRBBC_CLS ? cls_of(&v) : NULL;
+}
+/* the class of the scope's innermost body, NULL for a scope that names no bodies */
+static MClass *scope_innermost(const char *scope) {
+  const char *p = strchr(scope, '#');
+  char *end;
+  if (p == NULL) return NULL;
+  return scope_body_class(p[1] == '^' ? p + 2 : p + 1, &end);
+}
+
 /* SETCONST in a block: a constant of the block's lexical scope (scope, as mrbbc_getconst_lex takes it), as CRuby's cref. */
 void mrbbc_setconst_lex(const char *scope, const char *name, const MV *val) {
-  MClass *c = scope_class(scope, strlen(scope));
+  MClass *c = strchr(scope, '#') != NULL ? scope_innermost(scope) : scope_class(scope, strlen(scope));
   MV owner;
   if (c == NULL) mrbbc_raise("NotImplementedError", "a constant of this scope is not lowered yet");
   owner = ptr_value(MRBBC_CLS, c);
@@ -6065,8 +6109,61 @@ static int lex_scopes(MV *dst, const char *path, size_t n, const char *name) {
   return 0;
 }
 
+/* The end of a lexical read: the ancestors of the scope's class, then the top level, and const_missing of the class */
+static void getconst_lex_rest(MV *dst, MClass *cref, const char *name) {
+  MClass *c;
+  /* the ancestors of the innermost class (its superclasses and the modules they include), Object's constants last */
+  if (anc_const(dst, cref, name)) return;
+  /* then the superclasses of the innermost class (Object's constants are the top level's, below): `MAPPER_DB[4] = self` in
+   * `class MMC3 < ROM` reads ROM's constant, as CRuby's cref lookup does after the lexical scopes */
+  for (c = cref != NULL ? cref->super : NULL; c != NULL && c != object_cls(); c = c->super) {
+    MConst *k = const_find(c, name);
+    MClass *nested;
+    if (k != NULL) {
+      rc_fput(dst, k->val);
+      return;
+    }
+    nested = find_nested(c, name);
+    if (nested != NULL) {
+      set_obj(dst, MRBBC_CLS, nested);
+      return;
+    }
+  }
+  /* the top level's read, then const_missing of this scope's class (CRuby's cref) when no scope has the constant */
+  miss_cref = cref;
+  mrbbc_getconst(dst, name);
+}
+
+/* a read in a scope that names its bodies (SCOPE_BODY): p is after the "#" */
+static void getconst_bodies(MV *dst, const char *p, const char *name) {
+  MClass *cref = NULL;
+  for (;;) {
+    const int singleton = *p == '^';
+    char *end;
+    MClass *c = scope_body_class(p + singleton, &end);
+    MConst *k = c == NULL ? NULL : singleton ? const_find_in(cls_xr(c)->sconsts, name) : const_find(c, name);
+    MClass *nested = c != NULL && k == NULL && !singleton ? find_nested(c, name) : NULL;
+    if (k != NULL) {
+      rc_fput(dst, k->val);
+      return;
+    }
+    if (nested != NULL) {
+      set_obj(dst, MRBBC_CLS, nested);
+      return;
+    }
+    if (cref == NULL) cref = c;
+    if (*end != ',') break;
+    p = end + 1;
+  }
+  getconst_lex_rest(dst, cref, name);
+}
+
 static void getconst_lex_walk(MV *dst, const char *scope, size_t n, const char *name) {
-  const char *path = scope;
+  const char *path = scope, *bodies = find_in(path, n, "#");
+  if (bodies != NULL) {
+    getconst_bodies(dst, bodies + 1, name);
+    return;
+  }
   /* "Outer::<<" is the body of a `class << self` in the body of Outer (and the methods and blocks lexically in it): the
    * constants of Outer's singleton class (mrbbc_setconst_singleton) first, then the scope Outer as it is read there */
   if (n > 4 && memcmp(path + n - 4, "::<<", 4) == 0) {
@@ -6120,29 +6217,7 @@ static void getconst_lex_walk(MV *dst, const char *scope, size_t n, const char *
     }
   }
   if (lex_scopes(dst, path, n, name)) return;
-  /* then the ancestors of the innermost class (its superclasses and the modules they include), Object's constants last */
-  if (anc_const(dst, scope_find(scope, n), name)) return;
-  /* then the superclasses of the innermost class (Object's constants are the top level's, below): `MAPPER_DB[4] = self` in
-   * `class MMC3 < ROM` reads ROM's constant, as CRuby's cref lookup does after the lexical scopes */
-  {
-    MClass *c = n > 0 ? scope_find(scope, n) : NULL;
-    for (c = c != NULL ? c->super : NULL; c != NULL && c != object_cls(); c = c->super) {
-      MConst *k = const_find(c, name);
-      MClass *nested;
-      if (k != NULL) {
-        rc_fput(dst, k->val);
-        return;
-      }
-      nested = find_nested(c, name);
-      if (nested != NULL) {
-        set_obj(dst, MRBBC_CLS, nested);
-        return;
-      }
-    }
-  }
-  /* the top level's read, then const_missing of this scope's class (CRuby's cref) when no scope has the constant */
-  miss_cref = n > 0 ? scope_find(scope, n) : NULL;
-  mrbbc_getconst(dst, name);
+  getconst_lex_rest(dst, n > 0 ? scope_find(scope, n) : NULL, name);
 }
 
 /* mrbgem layers (tools/mrbbc/mrb_gems.hpp): what the gems the program's build leaves out took away, as the lowering's static
@@ -18268,7 +18343,9 @@ void mrbbc_static_names_init(const char *const *names, long n) {
 typedef struct SendCache { const char *name; long finder; SendIC ic; } SendCache;
 static SendCache send_cache[MRBBC_SEND_CACHE];
 #endif
-int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw) {
+/* (in both entries, so that a send makes one call for its lookup) */
+static inline __attribute__((always_inline)) int find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc,
+                                                             long kw) {
   /* find_ic_from's finders: 0 mrbbc_find's (self), 1 an explicit receiver's, 2 mrbbc_find_any's */
   int f = finder == 0 ? 2 : finder == 1 ? 1 : 0;
   const MV *r = f == 0 ? self : recv;
@@ -18296,15 +18373,20 @@ int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *n
 #endif
 }
 
+int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw) {
+  return find_shared(finder, self, recv, name, argc, kw);
+}
+
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw) {
 #if !MRBBC_NO_SYMTAB
+  const char *name = NULL;
   if (symtab == NULL || sym >= symtab_n) {
     find_sym_override = SYM_STATIC_BASE + sym;
-    return mrbbc_find_shared(finder, self, recv, NULL, argc, kw);
+  } else {
+    name = sel_name = sym_at(sym);
+    sel_idx = sym;
   }
-  sel_name = sym_at(sym);
-  sel_idx = sym;
-  return mrbbc_find_shared(finder, self, recv, sel_name, argc, kw);
+  return find_shared(finder, self, recv, name, argc, kw);
 #else
   (void)finder; (void)self; (void)recv; (void)sym; (void)argc; (void)kw;
   return -1;
@@ -20445,6 +20527,12 @@ static int core_lacks_method(const char *lists, const MV *recv, const char *name
   if (c != NULL && c != object_cls() && core_class_listed(lists, c)) return !core_public_method(lists, c, name, 0);
   return !builtin_name(name);
 }
+/* the same for the core class of the value: an instance of a program subclass's is its superclass */
+static int core_lacks(const MV *recv, const char *name) {
+  MClass *c = value_core(recv) != NULL ? value_core(recv) : class_of_value(recv);
+  if (c == NULL || object_method_name(name) || !core_class_listed(CORE_LISTS_CUT, c)) return core_lacks_method(CORE_LISTS_CUT, recv, name);
+  return !core_public_method(CORE_LISTS_CUT, c, name, 0);
+}
 
 /* The call of a name that no program method of the receiver answers and no builtin the lowering runs: a top-level def
  * under public_send is private; a builtin name the value's class has is refused; anything else is mruby's NoMethodError.
@@ -21661,7 +21749,7 @@ static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long
   alias_skip_recv = outer_recv;
   if (!ok) {
     char msg[300];
-    snprintf(msg, sizeof msg, "the aliased builtin method '%s' with %ld argument(s) is not lowered yet", old, argc);
+    snprintf(msg, sizeof msg, "the builtin method '%s' with %ld argument(s) is not lowered yet", old, argc);
     mrbbc_gc_leave(&gc);
     mrbbc_raise("NotImplementedError", msg);
   }
@@ -25941,12 +26029,51 @@ static void instance_methods_call(MV *dst, const MV *recv, const MV *args, long 
 
 /* The value of a SUPER whose lookup found no program method (-1): nil for the builtin initialize, else the builtin of a Data
  * or a Struct the lookup chose (super_builtin_name) on self (argv[0]) and the arguments */
+/* CORE_SUPER: the lowered code of a super that reached a core class's builtin (super_lookup). arms has bit 0 when the code has
+ * the builtin's call with no block, bit 1 with one. Gives 1 or 2, the call to run, or 0 for mrbbc_super_builtin. The program's
+ * method of the name on self is not looked up while the builtin runs with no block (alias_skips); with one the block is the
+ * program's code, which must find it. old keeps the state for mrbbc_super_core_end. */
+int mrbbc_super_core(const MV *self, const MV *blk, int arms, MrbbcSuperCore *old) {
+  int arm = tag_of(blk) == MRBBC_NIL ? 1 : 2;
+  if (!super_core || (arms & arm) == 0) return 0;
+  old->name = alias_skip_name;
+  old->recv = alias_skip_recv;
+  alias_skip_name = arm == 1 ? super_builtin_name : NULL;
+  alias_skip_recv = self;
+  return arm;
+}
+void mrbbc_super_core_end(const MrbbcSuperCore *old) {
+  alias_skip_name = old->name;
+  alias_skip_recv = old->recv;
+}
+
+/* the same with no lowered code for it: the builtins that run by their name */
+static void super_core_named(MV *dst, MV *argv, long argc, long kw, const char *name) {
+  MV blk = super_block_given != NULL ? *super_block_given : nil_value();
+  char msg[300];
+  if (kw == 0 && tag_of(&blk) == MRBBC_NIL) {
+    alias_builtin_call(name, dst, argv, &blk, argc);
+    return;
+  }
+  if (kw == 0 && argc == 0) {
+    MV sym;
+    mrbbc_sym(&sym, name);
+    if (mrbbc_enum_named(dst, &argv[0], &sym, &blk)) return;
+  }
+  snprintf(msg, sizeof msg, "super of the builtin method '%s' with these arguments is not lowered yet", name);
+  mrbbc_raise("NotImplementedError", msg);
+}
+
 /* (super_block_given: the block of the super that mrbbc_super_builtin_blk runs, while it runs; declared above) */
 void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   const char *name = super_builtin_name;
   super_builtin_name = NULL;
   if (name == NULL) {
     rc_fput(dst, nil_value());
+    return;
+  }
+  if (super_core) {
+    super_core_named(dst, argv, argc, kw, name);
     return;
   }
   if (strcmp(name, "respond_to_missing?") == 0) {
@@ -26000,6 +26127,25 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     }
     hash_init(&argv[0], &argv[1], argc, kw);
     rc_fput(dst, nil_value());
+    return;
+  }
+  if (strcmp(name, "initialize") == 0 && tag_of(&argv[0]) == MRBBC_ARY) {
+    /* Array#initialize([size or Array[, value]]) or (size) { }: self takes the elements of the Array those make */
+    MV made[2];
+    MrbbcGCFrame frame;
+    int block = super_block_given != NULL && tag_of(super_block_given) == MRBBC_BLK;
+    if (kw != 0) mrbbc_raise("NotImplementedError", "keyword arguments to Array#initialize are not lowered yet");
+    if (argc > 2) {
+      char msg[96];
+      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..2)", argc);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    mrbbc_gc_enter(&frame, made, 2);
+    rc_push_item(&made[1], ptr_value(MRBBC_CLS, builtin_cls(BC_ARRAY)));
+    if (block && argc == 1 && tag_of(&argv[1]) == MRBBC_INT) mrbbc_array_new_blk(&made[0], &made[1], &argv[1], super_block_given);
+    else mrbbc_array_new(&made[0], argc, argc > 0 ? &argv[1] : &made[1], argc > 1 ? &argv[2] : &made[1]);
+    if (!mrbbc_unwinding()) mrbbc_send1_more(dst, &argv[0], &made[0], MRBBC_S1_REPLACE);
+    mrbbc_gc_leave(&frame);
     return;
   }
   if (strcmp(name, "initialize") == 0 && tag_of(&argv[0]) == MRBBC_OBJ && obj_of(&argv[0])->cls->is_struct) {
@@ -31003,7 +31149,9 @@ static __attribute__((noinline)) long method_enter_bind_full(MrbbcGCFrame *f, MV
   return mrbbc_bind(frame + 1, argv, argc, kw, (long)(ud & 0x3fffffUL));
 }
 
-long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc) {
+/* (in both entries: every method makes this call) */
+static inline __attribute__((always_inline)) long method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw,
+                                                                    long desc) {
   unsigned long ud = (unsigned long)desc;
   long n = (long)(ud >> 22);
   /* the common case (mrbbc_bind's): only required parameters, as many as the call gave, and no keywords. Self and the
@@ -31040,8 +31188,12 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
   return method_enter_bind_full(f, frame, argv, argc, kw, desc);
 }
 
+long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc) {
+  return method_enter_bind(f, frame, argv, argc, kw, desc);
+}
+
 long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc) {
-  return mrbbc_method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET), argv, argc_kw >> 2, argc_kw & 3, desc);
+  return method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET), argv, argc_kw >> 2, argc_kw & 3, desc);
 }
 
 long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long desc) {
@@ -34220,6 +34372,8 @@ typedef struct ExecCtx {
   const MV **protected;
   int protect_n;
   MClass *alias_owner;
+  const char *skip_name;   /* alias_skip_name, alias_skip_recv */
+  const MV *skip_recv;
   MV errinfo_cur;
   int errinfo_ready;
   MV *errinfo_stack;
@@ -34344,6 +34498,8 @@ static void ctx_save(ExecCtx *c) {
   c->protected = protected;
   c->protect_n = protect_n;
   c->alias_owner = pending_alias_owner;
+  c->skip_name = alias_skip_name;
+  c->skip_recv = alias_skip_recv;
   c->errinfo_cur = errinfo_cur;
   c->errinfo_ready = errinfo_ready;
   c->errinfo_stack = errinfo_stack;
@@ -34362,6 +34518,8 @@ static void ctx_load(const ExecCtx *c) {
   protected = c->protected;
   protect_n = c->protect_n;
   pending_alias_owner = c->alias_owner;
+  alias_skip_name = c->skip_name;
+  alias_skip_recv = c->skip_recv;
   errinfo_cur = c->errinfo_cur;
   errinfo_ready = c->errinfo_ready;
   errinfo_stack = c->errinfo_stack;

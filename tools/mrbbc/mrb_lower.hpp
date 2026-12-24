@@ -249,6 +249,10 @@ struct LowerOptions {
 // and no def, singleton def or alias of the program has the name. Returns the number of calls rewritten.
 std::size_t kernel_calls_as_self_calls(mrb::Module &module);
 
+// Where mruby's codegen loses the block a super passes on, or the block of a def without parentheses (`def f = expr`), the
+// bytecode is put right in place, before any other pass.
+void repair_super_blocks(mrb::Module &module);
+
 // Renames the constants of each `class << OBJ` body of an object the enclosing body made (`OBJ = Object.new`) to names of
 // the site's own, which the lowering keeps as Object's: the body, its defs and its blocks read them as before.
 void scope_object_singleton_constants(mrb::Module &module);

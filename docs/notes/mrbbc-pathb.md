@@ -4216,8 +4216,18 @@ names that stay lookups. Not valid where a read before an `include` or a definit
 ### `remove_const` of a class
 
 The class stays in the registry with `MClass.gone` set, which every lookup by name skips; the classes nested in it become entries
-of its constants, and assigning it to its old name brings it back. A lexical scope is a name (`"Outer::Item"`), so once a new class
-has the name, the old class's methods read a constant from the new class first and from the old one when the new has none.
+of its constants, and assigning it to its old name brings it back. A lexical scope is a name (`"Outer::Item"`), which a new class
+may have taken, so in a program that has the name `remove_const` a scope also names the class bodies it is in (SCOPE_BODY,
+`"Outer::Item#3,1"`): each body records the class it opened (`mrbbc_scope_body`), and a constant is read from those classes. A body
+that runs twice (in a loop) has one record, so its methods read the constants of the class it opened last.
+
+### `super` to a core class's builtin
+
+CORE_SUPER: a `super` in a method of an Array or Hash subclass, or of a module, that finds no program method runs the core class's
+builtin on self. The SUPER has the send of the name lowered in place, with the program's methods left out, for a call without a
+block and one with it, and `mrbbc_super_core` picks one (a splat or a bare `super` picks by its count, up to three). A `define_method`
+body, and a send that is not lowered, take the runtime's builtins by name. A builtin mrbbc does not have (`Array#assoc`) is a
+NotImplementedError, as its plain call is. A String subclass's has its own path (`str_super`).
 
 CORE_CONSTS (on with closed constants, `--no-core-consts` turns it off): the classes and modules of the core layer
 (`Array`, `String`, `Hash`, `Integer`, `Float`, `Symbol`, `Object`, `Kernel`, `Comparable`, `StandardError` and the like)
@@ -4321,9 +4331,10 @@ R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `su
 - A zsuper of a method with rest, post or keyword parameters is lowered as vm.c's ARGARY builds it: the array is the m1
   values, the elements of the rest (when it holds an Array, `mrbbc_ary_cat_array`), then the m2 post values; with keyword
   parameters (kd) R[a+1] is the method's keyword hash R(len+1) and R[a+2] the block, and the SUPER that follows is
-  `n = 15, k = 15` (the array and the hash). The keyword hash is the one the parameters left: KARG takes each keyword it
-  binds out of it, so the superclass method gets the keywords the method did not name (mruby 4.0's behaviour; CRuby passes
-  the keyword parameters' current values). tests/mrbbc/lower/zsuper_rest_kw.rb and rterr/zsuper_kw_missing.rb. One
+  `n = 15, k = 15` (the array and the hash). With named keywords the hash is a new one, as CRuby's: the `**` parameter's
+  pairs, then each named keyword with its local's current value (`named_keywords`, the method's KARGs); mruby passes the
+  hash that KARG left. mruby also clears the block there, by a LOADNIL that `keep_zsuper_blocks` takes out before the
+  lowering. tests/mrbbc/lower/zsuper_keywords.rb. One
   difference in a message: a zsuper whose keyword hash is empty, to a method without keyword parameters, that is short of
   arguments says "given n" where mruby counts the empty hash (n + 1).
 - A zsuper in a block that a method makes directly (level 1 of the ARGARY) reads the same values from the method's frame
@@ -4337,8 +4348,12 @@ R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `su
   made in (`block_method`, at any depth), so `super` in a block of a block finds the same superclass method. Two limits:
   the zsuper of a block made by a method is lowered (see above), and so is the zsuper of a block that a block of a method
   makes (ARGARY at level 2, which reads the method's parameters and block from the home frame: a block of the method's
-  block passes the real block, as mruby does). A super with no explicit block in such a block passes nil: its implicit
-  block is an upvar of level 2 past the method, which mruby reads as nil (see "Blocks"). Deeper blocks are refused.
+  block passes the real block, as mruby does); a zsuper in a deeper block is refused. A super with arguments and no explicit
+  block passes the method's block at any depth, as CRuby's does. Its implicit block is an upvar of a level past the
+  method, which mruby reads as nil. tests/mrbbc/lower/super_blocks.rb.
+- `def f = expr` (no parentheses) declares no local for the method's block, and its temporaries start at R(1), where a
+  super and the blocks below read the block. `reserve_block_register` moves them up by one before the lowering, which gives
+  the bytecode of `def f() = expr`. tests/mrbbc/lower/endless_def_block.rb.
 - A `super` with a splat (`super(*a)`) or with keyword arguments (`super(a: 1)`, `super(x, k: 1) { }`) is lowered. A splat
   is the array in R[a+1] with count 15 (vm.c's `CALL_MAXARGS`): the producer's `mrbbc_splat_argv` builds the argument
   vector from it and `mrbbc_ary_len` gives the count, so a zsuper (the ARGARY's array) and an explicit splat share the path.
@@ -5571,6 +5586,9 @@ A size-bound program also gets smaller functions:
   `[]` or `==` goes with the call (`mrbbc_getidx_sym_i`, `mrbbc_eq_sym_i`).
 - `--int-inline-in=FILE`: the operators test for small integers in place only in the methods that FILE names (as in
   `--recv-guards-in`) and their blocks. Elsewhere `mrbbc_binop` does it, unless both operands are proved small.
+
+In every build, a method copies its block to its frame only where something reads it there (`block_slot_read`). A C compiler
+then passes no block to the others.
 
 ### Splitting the C
 

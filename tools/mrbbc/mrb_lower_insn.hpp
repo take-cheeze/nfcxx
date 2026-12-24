@@ -1,6 +1,148 @@
 // Part of mrb_lower.cpp (included there, inside its anonymous namespace): lower_insn (one instruction) and lower_irep (one
 // function).
 
+// CORE_SUPER: the calls of the core class's builtin that a SUPER of name in the method home reaches (mrbbc_super_core), lowered
+// as sends of the name on self with the program's methods left out: one with no block and one with the block, each only where
+// the send of the name is lowered. Gives the label past the SUPER's other calls, "" when it emitted nothing.
+std::string lower_super_core(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep &home, const std::string &name, unsigned a,
+                             unsigned n, unsigned k, const CallArgs &ca) {
+  if (g_module_mode || c.regmap != nullptr || name == "initialize" || !core_super_scope(sh, home)) return "";
+  // where R[a] is the method's block (super_ext_regs), which a block given to the super yields to, the sends have registers of
+  // their own for R[a] and the ones after it
+  std::vector<unsigned> regs(c.nregs);
+  std::iota(regs.begin(), regs.end(), 0u);
+  const bool moved = c.super_ext != 0 && a == c.super_block;
+  if (moved)
+    for (unsigned i = a; i - a < c.nregs - c.super_ext; ++i) regs.at(i) = c.super_ext + (i - a);
+  const std::string id = c.uniq(), old = "$\"supercore" + id + "\"";
+  const std::string plain = done_label(c), end = done_label(c), unwound = done_label(c), out = done_label(c);
+  const std::string finish = "(eval (call void &\"mrbbc_super_core_end\" " + old + "))";
+  // what emit writes to the body, taken out of it ("" when a call is refused)
+  const auto text_of = [&](const auto &emit) {
+    const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
+    bool ok = true;
+    try {
+      emit();
+    } catch (const Refused &) {
+      ok = false;
+    }
+    const std::string all = c.body.str();
+    c.body.str(all.substr(0, static_cast<std::size_t>(mark)));
+    c.body.seekp(0, std::ios::end);
+    return ok ? all.substr(static_cast<std::size_t>(mark)) : std::string();
+  };
+  const auto send = [&](unsigned count, bool with_block, const std::string &sfx) {
+    mrb::Insn call = in;
+    call.op = with_block ? mrb::OP_SENDB : mrb::OP_SEND;
+    const auto target = c.target;
+    const std::string unwind_to = c.unwind_to;
+    const bool core = c.core_first, unguarded = c.no_recv_guard;
+    const int fact = c.send_fact;
+    // a break of the block, and any other exit, ends the call's state first
+    c.target = [&, target](std::size_t pc) { return pc == in.pc + in.len ? end : target ? target(pc) : lbl(pc); };
+    c.unwind_to = unwound;
+    c.core_first = c.no_recv_guard = true;
+    c.send_fact = kTyNone;
+    if (moved) c.regmap = &regs;
+    const std::string text = text_of([&] {
+      if (name == "[]=" && count == 2 && k == 0 && !with_block) {  // (the bytecode has it as SETIDX, no send)
+        c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
+        emit_unwind_check(c);
+        c.line("(copy " + vsize() + " " + c.reg(a) + " " + c.reg(a + 2) + ")");
+      } else {
+        lower_send(c, sh, call, name, a, count, k, with_block, SendMode::kDirect, "s" + id + sfx);
+      }
+      c.line("(goto " + end + ")");
+    });
+    c.regmap = nullptr;
+    c.target = target;
+    c.unwind_to = unwind_to;
+    c.core_first = core;
+    c.no_recv_guard = unguarded;
+    c.send_fact = fact;
+    return text;
+  };
+  const auto moves = [&](unsigned count) {
+    return text_of([&] {
+      for (unsigned i = 1; i <= count; ++i) c.line("(copy " + vsize() + " " + c.reg(regs.at(a + i)) + " " + c.reg(a + i) + ")");
+    });
+  };
+  // the arguments as they are; a splat (n = 15, a zsuper's too) by its count, then as a splat
+  const auto arm = [&](bool with_block) {
+    const std::string sfx = with_block ? "b" : "";
+    if (n != 15) {
+      const std::string call = send(n, with_block, sfx);
+      return moved && !call.empty() ? moves(n + 2 * k + (with_block ? 1 : 0)) + call : call;
+    }
+    std::string text;
+    for (unsigned count = 0; count <= 3 && k == 0; ++count) {
+      const std::string call = send(count, with_block, sfx + num(count));
+      if (call.empty()) continue;
+      text += text_of([&] {
+        const std::string is = c.fresh();
+        c.line("(let " + is + " bool (eq long " + ca.argc + " (const long " + num(count) + ")))");
+        c.line("(if " + is + " (then");
+        if (with_block && (moved || count != 1))
+          c.line("(copy " + vsize() + " " + c.reg(regs.at(a + 1 + count)) + " " + c.reg(a + 2) + ")");
+        for (unsigned i = 1; i <= count; ++i) {
+          const std::string p = c.fresh();
+          c.line("(let " + p + " (ptr unsigned_char) (offset " + ca.argv + " " + num(kV() * i) + "))");
+          c.line("(copy " + vsize() + " " + c.reg(regs.at(a + i)) + " " + p + ")");
+        }
+        c.body << call;
+        c.line("))");
+      });
+    }
+    std::string rest = send(15, with_block, sfx + "n");
+    if (moved && !rest.empty()) rest = moves(with_block ? 2 : 1) + rest;
+    if (text.empty() || !rest.empty()) return text + rest;
+    return text + text_of([&] {
+      c.line(finish);
+      c.line("(goto " + plain + ")");
+    });
+  };
+  const std::string none = arm(false), some = arm(true);
+  if (none.empty() && some.empty()) return "";
+  c.add_slot("supercore" + id, 16);
+  const std::string mode = c.fresh();
+  c.line("(let " + mode + " int (call int &\"mrbbc_super_core\" " + c.reg(0) + " " + c.reg(block_reg(a, n, k)) + " (const int " +
+         num((none.empty() ? 0 : 1) + (some.empty() ? 0 : 2)) + ") " + old + "))");
+  for (int which = 1; which <= 2; ++which) {
+    const std::string &text = which == 1 ? none : some;
+    if (text.empty()) continue;
+    const std::string is = c.fresh();
+    c.line("(let " + is + " bool (eq int " + mode + " (const int " + num(which) + ")))");
+    c.line("(if " + is + " (then");
+    c.line("(copy " + vsize() + " " + c.reg(regs[a]) + " " + c.reg(0) + ")");
+    c.body << text;
+    c.line("))");
+  }
+  c.line("(goto " + plain + ")");
+  if ((none + some).find("(goto " + unwound + ")") != std::string::npos) {
+    c.line("(label " + unwound + ")");
+    c.line(finish);
+    c.line("(goto " + (c.unwind_to.empty() ? std::string("\"unwind_exit\"") : c.unwind_to) + ")");
+  }
+  c.line("(label " + end + ")");
+  c.line(finish);
+  if (moved) c.line("(copy " + vsize() + " " + c.reg(a) + " " + c.reg(regs[a]) + ")");
+  c.line("(goto " + out + ")");
+  c.line("(label " + plain + ")");
+  return out;
+}
+
+// The registers lower_super_core needs past the frame's where the R[a] of a super is the block's slot (a method with no
+// parameters or locals), 0 for none: the receiver, the arguments (three of a splat's), the block and one more.
+unsigned super_ext_regs(const std::vector<mrb::Insn> &insns, unsigned bslot) {
+  unsigned regs = 0;
+  for (const mrb::Insn &in : insns) {
+    if (in.op != mrb::OP_SUPER || in.args[0] != bslot) continue;
+    const unsigned n = in.args[1] & 15u, k = (in.args[1] >> 4) & 15u;
+    regs = std::max(regs, (n == 15 ? 3 : n) + (k == 15 ? 1 : 2 * k) + 3);
+  }
+  return regs;
+}
+
 // One instruction of lower_irep's loop: the locals it reads are the plans (lower_irep's tie, bound by the names below in
 // that order) and the instruction at idx. A callee's instructions lowered into a caller's frame set Ctx::regmap.
 template <class... P>
@@ -663,13 +805,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // (an overlong NUL, which no valid UTF-8 name holds): the symbol is one of its own, equal only to itself. Its to_s and
         // inspect show those bytes.
         for (std::size_t z = name.find('\0'); z != std::string::npos; z = name.find('\0', z + 2)) name.replace(z, 1, "\xC0\x80");
-        if (word_layout() && !g_no_ic) {
-          const std::string v = sym_word(c, sh, name, c.reg(x[0])), p = c.fresh();
-          c.line("(let " + p + " (ptr " + wty() + ") (offset " + c.reg(x[0]) + " 0))");
-          c.line("(store " + wty() + " " + p + " " + v + ")");
-          break;
-        }
-        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
+        emit_symbol(c, sh, c.reg(x[0]), name);
         break;
       }
       case mrb::OP_INTERN:
@@ -1524,45 +1660,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (pvf_upvar(c, idx)) break;  // (Float upvars)
         // GETUPVAR a b c: R[a] = the register b of the frame c levels out; SETUPVAR: the other way. Level 0 is the frame
         // the block was made in (%3); a deeper level would need the frame's own link, which is not lowered yet.
-        // Level 1 from a block that a method makes directly is the method's own block slot (R(arity+1)), which mruby's
-        // `super` reads when it passes the method's block to a call in the block (gen_blkmove). That read is nil in mruby
-        // 4.0.0 (the method's proc has no environment, so the upvar of its level is nil): this is lowered as nil, and
-        // only for that register.
-        if (kind == Kind::Block && x[2] == 1 && in.op == mrb::OP_GETUPVAR && sh.method_blocks.count(&irep) != 0) {
-          const mrb::Irep *method = sh.block_method.at(&irep);
-          if (static_cast<long>(x[1]) == params_of(*method).block_slot()) {
-            // a define_method body's super passes the block of the method the body was made in, as CRuby's does (the
-            // method's frame, which the body's closure keeps)
-            if (dm_body != nullptr) {
-              const std::string p = c.fresh();
-              c.line("(let " + p + " (ptr unsigned_char) (offset %3 " + num(kV() * static_cast<long long>(x[1])) + "))");
-              c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + p + ")");
-              break;
-            }
-            store_tag(c, c.reg(x[0]), kTagNil);
-            break;
+        // The block that a `super` in a block passes when it is given none: codegen.c reads the method's block slot one level too
+        // far out (level = depth), where vm.c finds nil. CRuby passes the method's block, as this does.
+        if (kind == Kind::Block && in.op == mrb::OP_GETUPVAR && static_cast<int>(x[2]) == sh.depth.at(&irep) &&
+            sh.block_method.count(&irep) != 0 &&
+            static_cast<long>(x[1]) == params_of(*sh.block_method.at(&irep)).block_slot()) {
+          if (x[2] > 1 && sh.frame_owner.at(&irep) != sh.block_method.at(&irep)) {
+            throw Refused("refused: super in a block of a frame other than its method's is not lowered yet (pc " +
+                          std::to_string(in.pc) + ")");
           }
-        }
-        // In a block that a block makes (depth 2), level 1 is the frame the chain starts in (%4, the BLOCK passes it on), and
-        // level 2 is past the method's env: the implicit block of a super there is nil, as mruby's level-2 upvar is (the
-        // method's proc has no environment above it). Only the frame's own registers (its locals) are read.
-        if (kind == Kind::Block && sh.depth.at(&irep) == 2 && x[2] == 2 && in.op == mrb::OP_GETUPVAR &&
-            sh.block_method.count(&irep) != 0 && static_cast<long>(x[1]) == params_of(*sh.block_method.at(&irep)).block_slot()) {
-          // (in a define_method body or a block in it, CRuby's block: the method's, in the home %4)
-          if (dm_body != nullptr) {
-            const std::string p = c.fresh();
-            c.line("(let " + p + " (ptr unsigned_char) (offset %4 " + num(kV() * static_cast<long long>(x[1])) + "))");
-            c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + p + ")");
-            break;
-          }
-          store_tag(c, c.reg(x[0]), kTagNil);
-          break;
-        }
-        // the same read three or more blocks deep (level = depth, past the method's env): nil too
-        if (kind == Kind::Block && sh.depth.at(&irep) >= 3 && x[2] == static_cast<unsigned>(sh.depth.at(&irep)) &&
-            in.op == mrb::OP_GETUPVAR && sh.block_method.count(&irep) != 0 &&
-            static_cast<long>(x[1]) == params_of(*sh.block_method.at(&irep)).block_slot() && dm_body == nullptr) {
-          store_tag(c, c.reg(x[0]), kTagNil);
+          const std::string p = c.fresh();
+          c.line("(let " + p + " (ptr unsigned_char) (offset " + (x[2] == 1 ? "%3" : "%4") + " " +
+                 num(kV() * static_cast<long long>(x[1])) + "))");
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + p + ")");
           break;
         }
         if (kind == Kind::Block && sh.depth.at(&irep) == 2 && x[2] == 1) {
@@ -1660,7 +1770,22 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(x[0]) + " " + param(m1 + r + 1 + i) + "))");
         }
         const unsigned after = m1 + r + m2 + 1;  // the keyword hash, or the block
-        c.line("(copy " + vsize() + " " + c.reg(x[0] + 1) + " " + param(after) + ")");
+        const std::vector<mrb::Insn> kargs = kd != 0 ? named_keywords(in_method ? irep : *sh.block_method.at(&irep))
+                                                     : std::vector<mrb::Insn>();
+        if (kargs.empty()) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0] + 1) + " " + param(after) + ")");
+        } else {
+          // the named keywords' current values, after what the `**` parameter holds (codegen.c passes the `**` hash alone, or
+          // the values the keywords had at the entry). R[a+2] holds each key until the block is put there.
+          const std::string h = c.reg(x[0] + 1), key = c.reg(x[0] + 2);
+          c.line("(eval (call void &\"mrbbc_hash_new\" " + h + " (const long " + num(static_cast<long long>(kargs.size())) + ")))");
+          if (mp.kdict) c.line("(eval (call void &\"mrbbc_hash_cat\" " + h + " " + param(after) + "))");
+          const mrb::Irep &method = in_method ? irep : *sh.block_method.at(&irep);
+          for (const mrb::Insn &k : kargs) {
+            emit_symbol(c, sh, key, sym_at(method, k.args[1], k.pc));
+            c.line("(eval (call void &\"mrbbc_hash_set\" " + h + " " + key + " " + param(k.args[0]) + "))");
+          }
+        }
         if (kd != 0) c.line("(copy " + vsize() + " " + c.reg(x[0] + 2) + " " + param(after + 1) + ")");
         break;
       }
@@ -1726,8 +1851,20 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const std::string neg = c.fresh();
         c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
         // -1: the builtin initialize (nil), or a builtin of a Data or Struct the lookup chose (mrbbc_super_builtin runs it)
-        c.line("(if " + neg + " (then (eval (call void &\"mrbbc_super_builtin_blk\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc +
-               " " + ca.kw + " " + c.reg(blk) + "))))");
+        const std::string builtin = "(eval (call void &\"mrbbc_super_builtin_blk\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + " " +
+                                    ca.kw + " " + c.reg(blk) + "))))";
+        const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
+        c.line("(if " + neg + " (then");
+        const std::string core_done = lower_super_core(c, sh, in, *home, name, x[0], n, k, ca);
+        if (core_done.empty()) {
+          const std::string before = c.body.str().substr(0, static_cast<std::size_t>(mark));
+          c.body.str(before);
+          c.body.seekp(0, std::ios::end);
+          c.line("(if " + neg + " (then " + builtin);
+        } else {
+          c.line(builtin);
+        }
+        if (!core_done.empty()) c.line("(label " + core_done + ")");
         emit_block_site(c, c.reg(x[0]), in.pc + in.len);
         break;
       }
@@ -3516,7 +3653,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         if (scope == sh.lexical.end() || scope->second.empty()) {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(x[0]) + " " + name + "))");
         } else {
-          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, scope->second) + " " + name + "))");
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, const_scope(sh, irep)) + " " + name + "))");
         }
         break;
       }
@@ -3607,7 +3744,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           } else if (scope->second.find("<<") != std::string::npos) {
             throw Refused("refused: SETCONST in a block of a class << body is not lowered yet (pc " + std::to_string(in.pc) + ")");
           } else {
-            c.line("(eval (call void &\"mrbbc_setconst_lex\" @\"" + symbol_data(sh, scope->second) + "\" @\"" +
+            c.line("(eval (call void &\"mrbbc_setconst_lex\" @\"" + symbol_data(sh, const_scope(sh, irep)) + "\" @\"" +
                    symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(x[0]) + "))");
           }
         } else {
@@ -3718,6 +3855,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
               c.line("(eval (call void &\"mrbbc_ivl_family\" " + c.reg(x[0]) + " (const int " + num(g_ivar_fam.at(cref).id) + ")))");
           }
         }
+        if (const auto chain = sh.scope_chain.find(&body); chain != sh.scope_chain.end() && !chain->second.empty() && chain->second[0] != '^')
+          c.line("(eval (call void &\"mrbbc_scope_body\" " + c.reg(x[0]) + " (const int " + num(std::stoi(chain->second)) + ")))");
         c.line("(eval (call void &\"mrb_k" + std::to_string(number_of(sh.class_ids, body, "class")) + "\" " + c.reg(x[0]) +
                " $\"" + argv + "\" " + nil + "))");
         break;
@@ -4290,6 +4429,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if ((kind == Kind::Method || kind == Kind::Block) && frame_regs < static_cast<unsigned>(bslot) + 1u) {
     frame_regs = static_cast<unsigned>(bslot) + 1u;
   }
+  // (past every register the irep names, whose numbers lower_super_core maps)
+  const unsigned super_regs = kind == Kind::Method && !g_module_mode && core_super_scope(sh, irep) ? super_ext_regs(insns, static_cast<unsigned>(bslot)) : 0;
+  const unsigned super_ext = super_regs != 0 ? std::max(frame_regs, static_cast<unsigned>(bslot) + super_regs) : 0;
+  if (super_ext != 0) frame_regs = super_ext + super_regs;
   // a rest parameter that does not escape (vrest_plan): its elements and a call vector's scratch in registers past the others
   VrestPlan vrest = vrest_plan(sh, irep, kind, pr);
   if (vrest.on) vrest.ext = frame_regs, frame_regs += kVrestMax + 2;
@@ -4297,6 +4440,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (g_source_positions) frame_regs += 1;
 
   Ctx c(sh, irep, kind, frame_regs);
+  c.super_ext = super_ext;
+  c.super_block = static_cast<unsigned>(bslot);
   c.vrest_ext = vrest.ext;
   if (kind == Kind::Method && multi_ret(sh, irep) != 0) {
     c.mret = c.fresh();
@@ -4384,7 +4529,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
              kwop + " (const long " + std::to_string(shape) + ")))");
     }
-    if (method) c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
+    // (a copy nothing reads is left out: the register stays nil, and a C compiler passes no block to a function that ignores it)
+    if (method && (pr.noblock || g_rc_counts || block_slot_read(irep, insns, static_cast<unsigned>(bslot))))
+      c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
     // a block's &b: the block its yield was handed (`pr.call(args) { }`, mrbbc_call_any_blk), else nil (mrbbc_blk_param)
     if (!method && pr.blk) c.line("(eval (call void &\"mrbbc_blk_param\" " + c.reg(static_cast<unsigned>(bslot)) + "))");
     pblk_entry_prologue(c, irep, kind);  // a second entry reads its block's record (pblk_*)
@@ -5555,6 +5702,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       for (const mrb::Irep &child : ir.reps) {
         for (const mrb::Insn &in : decode_lowered(child)) {
           if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) upvar_regs.insert(in.args.at(1));
+          if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
+            for (std::uint32_t r = 1; r < irep.nlocals; ++r) upvar_regs.insert(r);
         }
         scan(child);
       }

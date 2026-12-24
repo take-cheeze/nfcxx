@@ -1,0 +1,1 @@
+- OpenMP on Path B: `ordered(n)` over class iterators, class iterators that are members of the object (`for (T::t = x; ...)`), pointers to arrays of variable length as loop variables, and `default(private)` and `default(firstprivate)` on `parallel master` and `parallel masked`.
