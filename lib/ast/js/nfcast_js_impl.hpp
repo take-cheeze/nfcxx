@@ -247,7 +247,7 @@ enum Op : std::uint8_t {
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
-  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(TO_OBJECT) \
+  X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(DECL_EVAR) X(FRAME_THIS) X(INIT_THIS) X(TO_OBJECT) \
   X(ADELEG_CALL) X(ADELEG_END) X(ADELEG_CAUGHT) \
   X(JF_LT) X(JF_LE) X(JF_GT) X(JF_GE) X(INC_LOCAL) X(INC_CELL) X(TO_KEY) X(GDECL) X(INIT_LEX) X(IS_THROW) X(DELETE_GLOBAL)                                                      \
   /* Fused pairs (Compiler::fuse): the first instruction of a pair, rewritten to do the work of both when that needs no  \
@@ -285,7 +285,7 @@ struct FuncProto : GcObj {
   int length = 0;             // the function's `length`
   int nlocals = 0;
   int max_stack = 0;
-  int rest_slot = -1, args_slot = -1, self_slot = -1;
+  int rest_slot = -1, args_slot = -1, self_slot = -1, this_slot = -1;  // this_slot: DERIVED_THIS
   std::uint8_t fkind = F_NORMAL;
   bool strict = false;
   bool is_script = false;
@@ -296,13 +296,18 @@ struct FuncProto : GcObj {
     std::vector<int> names;        // consts
     std::vector<UpvalDesc> where;  // each name's cell: a local slot of this function, or one of its upvalues
     std::vector<std::uint8_t> kinds;
-    bool global_code = false, in_function = false, super_prop = false;
+    std::vector<int> levels;         // the scope each name is in, 0 the innermost
+    std::vector<std::uint8_t> own;   // 1: a variable of the function the call is in, 2: a lexical one
+    std::vector<std::pair<int, int>> withs;  // scopes with an object: the level and the name of the variable holding it
+    int evars = -1;                  // EVAL_VARS: the name of the variable holding the object for the eval's own variables
+    bool global_code = false, in_function = false, super_prop = false, super_call = false, no_arguments = false;
     std::unordered_map<std::u16string, FuncProto*> cache;  // EVAL_CACHE: what the site has evaluated, compiled (a damage formula, over and over)
     std::vector<int> param_names;  // a site in a parameter's default: the names a `var` of the eval may not take
   };
   std::vector<EvalSite> eval_sites;
   std::unordered_map<int, RegexProg*> regexes;  // by instruction: the programs of the regular expression literals that ran
   Str* name = nullptr;
+  Str* label = nullptr;  // for a stack trace, when it has no name: the property it was first assigned to
   std::shared_ptr<std::string> filename;
   std::shared_ptr<std::string> referrer;  // the file an import() in this code is relative to (an eval's code: its caller's)
   std::shared_ptr<std::string> source;  // with src_pos / src_end, the function's text for toString
@@ -632,6 +637,7 @@ struct StateImpl {
   // OP_GET_PROP / OP_SET_PROP on an object when a look at its properties (and, to read, its prototypes') settles it;
   // false: the general path. SITE is the instruction, whose `b` remembers where the receiver had the property.
   bool get_named(Object* o, Str* name, Ins* site, Value& out);
+  int hidden_names = 0;  // the compiler's counter for the names of its hidden variables
   bool set_named(Object* o, Str* name, Ins* site, Value v);
   // OP_SET_PROP when it adds a property to an ordinary object that nothing on its prototype chain has a say in.
   bool add_named(Object* o, Str* name, Value v);
@@ -790,6 +796,7 @@ struct StateImpl {
 NRes fn_call(State& S, const CallArgs& a, void*);
 NRes fn_apply(State& S, const CallArgs& a, void*);
 // A generator's next / throw / return (data: the mode): do_call resumes the generator's frame in place.
+bool is_constructor(StateImpl& I, Value v);
 NRes gen_resume(State& S, const CallArgs& a, void* data);
 
 // nfcast_js_more.cpp: Reflect, the symbol registry and well-known symbols, the URI functions.

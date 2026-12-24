@@ -2716,6 +2716,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
     if (has) throw err;
   }
   // What `using` declarations compile to (see wrap_using in the parser).
+  G.badTarget = function () { throw new ReferenceError('Invalid left-hand side in assignment'); };
   G.usingStack = function () { return { s: [], h: false, e: undefined }; };
   G.usingAdd = function (u, v) {
     if (v === undefined || v === null) return v;

@@ -39,11 +39,11 @@ FN(reflect_apply) {
   return NRes::ret(r);
 }
 
-static bool is_constructor(StateImpl& I, Value v) {
+bool is_constructor(StateImpl& I, Value v) {
   if (!I.is_callable(v)) return false;
   Function* f = static_cast<Function*>(as_obj(v));
   while (f->fkind == F_BOUND) f = f->target;
-  return f->fkind == F_NATIVE ? f->ctor : f->fkind != F_ARROW && f->fkind != F_METHOD;
+  return f->fkind == F_NATIVE ? f->ctor : f->fkind != F_ARROW && f->fkind != F_METHOD && !(f->code && (f->code->is_generator || f->code->is_async));
 }
 
 // The prelude's isConstructor(x).

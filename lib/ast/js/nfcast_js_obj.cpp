@@ -379,6 +379,7 @@ void StateImpl::collect() {
         for (auto& site : p->eval_sites)
           for (auto& e : site.cache) mark_obj(e.second);
         mark_obj(p->name);
+        if (p->label) mark_obj(p->label);
         break;
       }
       case G_OBJ: {
@@ -1761,7 +1762,7 @@ std::string StateImpl::stack_trace() {
   for (Frame* f = fp; frames && f > frames && n < 16; f--, n++) {
     std::size_t at = f->pc - f->code->code.data();
     int line = at > 0 && at <= f->code->lines.size() ? f->code->lines[at - 1] : 0;
-    std::string name = f->code->is_script ? "<script>" : f->code->name && !f->code->name->s.empty() ? utf16_to_utf8(f->code->name->s) : "<anonymous>";
+    std::string name = f->code->is_script ? "<script>" : f->code->name && !f->code->name->s.empty() ? utf16_to_utf8(f->code->name->s) : f->code->label ? utf16_to_utf8(f->code->label->s) : "<anonymous>";
     r += "\n    at " + name + " (" + (f->code->filename ? *f->code->filename : std::string("?")) + ":" + std::to_string(line) + ")";
   }
   return r;

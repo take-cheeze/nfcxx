@@ -699,7 +699,20 @@ Str* type_atom(StateImpl& I, Value v) {
   }
 }
 
+// Whether a class element or field K may be defined on O: throws when O already has it fixed, or takes no more.
+bool can_define(StateImpl& I, Object* o, const Key& k) {
+  if (o->is_proxy) return true;
+  Value cur;
+  std::uint8_t fl = 0;
+  int have = I.get_own(o, k, cur, &fl);
+  if (have < 0) return false;
+  if (have ? !(fl & P_CONFIG) : !o->extensible) return I.throw_type("Cannot define property %s, object is not extensible or the property is not configurable", I.inspect(I.key_value(k), 0).c_str());
+  return true;
+}
+
 bool tdz(StateImpl& I, FuncProto* code, int name) {
+  if (name && as_str(code->consts[name - 1])->s == u"this")
+    return I.throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
   return I.throw_error("ReferenceError", "Cannot access '%s' before initialization", name ? utf16_to_utf8(as_str(code->consts[name - 1])->s).c_str() : "this binding");
 }
 
@@ -1787,15 +1800,12 @@ reload:
       HOT(OP_SUPER_CALL)
       CASE(OP_SUPER_CALL_SPREAD) {
         int n = in.a;
+        Object* ctor = in.b ? as_obj(*--sp) : f->fn;  // b: in an arrow function or eval of the constructor, which is on top
         if (in.op == OP_SUPER_CALL_SPREAD) {
           n = spread_args(*this);
           CHECK(n >= 0);
         }
-        if (!f->thisv.is_uninit()) {
-          throw_error("ReferenceError", "Super constructor may only be called once");
-          goto do_throw;
-        }
-        Value parent = f->fn->proto ? ov(f->fn->proto) : Value();
+        Value parent = ctor->proto ? ov(ctor->proto) : Value();
         if (!is_callable(parent)) {
           throw_type("Super constructor %s of anonymous class is not a constructor", inspect(parent, 1).c_str());
           goto do_throw;
@@ -1832,6 +1842,13 @@ reload:
       }
       do_return : {
         if (f->construct && rv.t != T_OBJ) {
+          if (code->this_slot >= 0) {  // DERIVED_THIS
+            if (!rv.is_undefined()) {
+              throw_type("Derived constructors may only return object or undefined");
+              goto do_throw;
+            }
+            f->thisv = base[code->this_slot].t == T_CELL ? static_cast<Cell*>(base[code->this_slot].p)->v : base[code->this_slot];
+          }
           rv = f->thisv;
           if (rv.is_uninit()) {
             throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
@@ -1963,6 +1980,10 @@ reload:
       CASE(OP_HAS_WITH) {
         // [with object] -> whether a name looked up there is its property (and not listed in its Symbol.unscopables)
         Value w = sp[-1];
+        if (w.t != T_OBJ) {  // EVAL_VARS: no eval has declared a variable yet
+          sp[-1] = Value::boolean(false);
+          break;
+        }
         Key k = key_atom(as_str(code->consts[in.a]));
         int found = has_prop3(as_obj(w), k);
         CHECK(found >= 0);
@@ -1976,6 +1997,23 @@ reload:
           }
         }
         sp[-1] = Value::boolean(has);
+        break;
+      }
+      CASE(OP_DECL_EVAR) {
+        if (sp[-1].t != T_OBJ) sp[-1] = ov(new_object(nullptr));
+        Object* o = as_obj(sp[-1]);
+        if (!find_own(o, as_str(code->consts[in.a]))) add_prop(o, as_str(code->consts[in.a]), Value(), P_ALL);
+        break;
+      }
+      CASE(OP_FRAME_THIS) f->thisv = *--sp; break;
+      CASE(OP_INIT_THIS) {
+        // the object super() made becomes `this`: b 1: the variable is an upvalue
+        Value& at = in.b ? f->fn->upvals[in.a]->v : base[in.a].t == T_CELL ? static_cast<Cell*>(base[in.a].p)->v : base[in.a];
+        if (!at.is_uninit()) {
+          throw_error("ReferenceError", "Super constructor may only be called once");
+          goto do_throw;
+        }
+        at = f->thisv = sp[-1];
         break;
       }
       CASE(OP_GET_HELPER) *sp++ = get_data(generics, as_str(code->consts[in.a])); break;
@@ -2087,12 +2125,18 @@ reload:
         has_exc = true;
         goto do_throw;
       CASE(OP_THROW_CONST)
-        if (in.b) throw_error("ReferenceError", "%s is not defined", utf16_to_utf8(as_str(code->consts[in.a])->s).c_str());
+        if (in.b == 2) throw_error("ReferenceError", "Unsupported reference to 'super'");
+        else if (in.b) throw_error("ReferenceError", "%s is not defined", utf16_to_utf8(as_str(code->consts[in.a])->s).c_str());
         else throw_type("Assignment to constant variable.");
         goto do_throw;
 
       // ---- literals ----
-      CASE(OP_NEW_OBJECT) *sp++ = ov(new_object()); break;
+      CASE(OP_NEW_OBJECT) {
+        Object* o = new_object();
+        if (in.a > 0) o->props.reserve(in.a < 64 ? in.a : 64);
+        *sp++ = ov(o);
+        break;
+      }
       CASE(OP_NEW_ARRAY) {
         Array* a = new_array(0);
         a->elems.assign(sp - in.a, sp);
@@ -2137,6 +2181,7 @@ reload:
         Key k;
         CHECK(to_key(sp[-2], k));
         if (in.b) name_value(*this, sp[-1], k);
+        CHECK(can_define(*this, as_obj(sp[-3]), k));
         CHECK(define_own(as_obj(sp[-3]), k, sp[-1], P_ALL));
         sp -= 2;
         break;
@@ -2150,6 +2195,7 @@ reload:
         // an accessor is named "get k" / "set k"; a method with a computed key is named when the key is known
         if (!fn->materialized && (in.a != 0 || !fn->name || fn->name->s.empty())) fn->name = key_name(k, in.a == 1 ? "get " : in.a == 2 ? "set " : nullptr);
         std::uint8_t fl = P_CONFIG | (in.b & 1 ? P_ENUM : 0);
+        if (in.b & 4) CHECK(can_define(*this, target, k));
         if (in.a == 0) {
           CHECK(define_own(target, k, sp[-1], fl | P_WRITABLE));
         } else {
@@ -2237,7 +2283,7 @@ reload:
           if (sup.is_null()) {
             proto_parent = nullptr;
           } else {
-            if (!is_callable(sup)) {
+            if (!is_constructor(*this, sup)) {
               throw_type("Class extends value %s is not a constructor or null", inspect(sup, 1).c_str());
               goto do_throw;
             }
@@ -2356,6 +2402,10 @@ reload:
         }
         Object* o = as_obj(sp[-3]);
         Prop* p = find_own(o, y);
+        if (!p && !o->extensible) {
+          throw_type("Cannot define private member %s on an object that is not extensible", utf16_to_utf8(y->desc->s).c_str());
+          goto do_throw;
+        }
         if (in.b & 1) static_cast<Function*>(as_obj(sp[-1]))->home = o;
         if (in.a >= 2) {
           Accessor* acc;
@@ -2381,8 +2431,8 @@ reload:
         break;
       }
       CASE(OP_INIT_FIELDS)
-        if (f->fn->fields) {
-          *sp++ = ov(f->fn->fields);
+        if (Object* fields = (in.b ? static_cast<Function*>(as_obj(*--sp)) : f->fn)->fields) {
+          *sp++ = ov(fields);
           *sp++ = f->thisv;
           CHECK(do_call(0, R_DISCARD, false, Value()));
           goto reload;
@@ -2412,6 +2462,7 @@ reload:
           } else {
             Key k;
             CHECK(to_key(sp[-2], k));
+            CHECK(can_define(*this, as_obj(ctor), k));
             CHECK(define_own(as_obj(ctor), k, v, P_ALL));
           }
           sp--;
