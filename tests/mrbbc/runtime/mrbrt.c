@@ -16264,7 +16264,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
     case MRBBC_OBJ:
       if (is_set(recv) && set_send0(dst, recv, m)) return;
       if (enumobj_value(recv) && enumobj_send0(dst, recv, m)) return;
-      if (lazy_value(recv) && (m == MRBBC_M_SUCC || m == MRBBC_M_PEEK || m == MRBBC_M_REWIND)) {
+      if (lazy_value(recv) && (m == MRBBC_M_SUCC || m == MRBBC_M_NEXT || m == MRBBC_M_PEEK || m == MRBBC_M_REWIND)) {
         /* Enumerator::Lazy#next, peek and rewind: those of an Enumerator of its each, kept with it */
         MV held[2];
         MrbbcGCFrame frame;
@@ -17911,6 +17911,7 @@ static const char mrbbc_core_methods_cut[] = MRBBC_CORE_METHODS_CUT;
 
 static int core_class_listed(const char *lists, const MClass *c);
 static int core_public_method(const char *lists, MClass *c, const char *name, int own_only);
+static int core_object_method(const char *lists, const char *name);
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which) {
   MDef buf;
   const char *name;
@@ -17958,7 +17959,9 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     if (d != NULL) vis = d->id < 0 ? -1 : (int)d->visibility; /* (an undef_method entry is no method) */
     else if (name != NULL && core_public_method(mrbbc_core_methods, c, name, own_only)) vis = 0;
     /* (Kernel itself has them, with or without its ancestors) */
-    else if ((c == kernel_mod || (!own_only && !c->is_module)) && name != NULL && object_method_name(name))
+    /* (object_method_name has the operators of every core class, for a lookup that must not pass one over: Object has only the comparisons) */
+    else if ((c == kernel_mod || (!own_only && !c->is_module)) && name != NULL && object_method_name(name) &&
+             (kernel_function_name(name) || name[0] == '_' || isalpha((unsigned char)name[0]) || core_object_method(mrbbc_core_methods, name)))
       vis = kernel_function_name(name) ? 1 : 0;
     if (which == MRBBC_S_METHOD_DEFINED) rc_fput(dst, bool_value(vis == 0 || vis == 2));
     else rc_fput(dst, bool_value(vis == (which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0)));
@@ -40428,7 +40431,8 @@ static void instance_method_names(MV *dst, MClass *c, int inherit, int mode) {
   const char *const *core = NULL;
   if (core_class(c->name) == c && c != basic_cls && c != object_cls() && c != kernel_mod && mode < 2) {
     core = inherit ? core_public_names(c, &ncore) : NULL;
-    if (core == NULL) mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
+    if (core == NULL && !core_class_listed(mrbbc_core_methods, c))
+      mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
   }
   mro = mro_of(c, &n);
   mrbbc_gc_enter(&frame, roots, 2);
@@ -40967,7 +40971,8 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         return;
       }
       if (which != MRBBC_CX_PRIVATE_INSTANCE_METHODS && which != MRBBC_CX_PROTECTED_INSTANCE_METHODS && cls_of(recv) != object_cls() &&
-          cls_of(recv)->name != NULL && core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls && core_class_listed(mrbbc_core_methods, cls_of(recv))) {
+          cls_of(recv)->name != NULL && core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls && core_class_listed(mrbbc_core_methods, cls_of(recv)) &&
+          !((nargs == 0 || mrbbc_truthy_ptr(&args[0])) && core_public_names(cls_of(recv), &(long){0}) != NULL)) {
         /* a core class: the program's methods of it, then CRuby's names (mrbbc_core_methods) */
         core_instance_methods(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]), which == MRBBC_CX_INSTANCE_METHODS ? 0 : 1);
         return;
