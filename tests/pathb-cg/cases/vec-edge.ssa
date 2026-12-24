@@ -1,4 +1,4 @@
-# skip amd64_win arm64_apple csky csky_fpu (mmap as Linux has it, and 64 bits)
+# skip amd64_win amd64_apple arm64_apple csky csky_fpu (mmap as Linux has it, and 64 bits)
 # Loops of vectors (-V, -V -Y) that may not touch more memory than the scalar ones: arrays that end where the next page has no access, elements
 # that a condition leaves out in memory that is not there or only read, and an index of 32 bits that leaves its range in the loop.
 
