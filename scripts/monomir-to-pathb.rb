@@ -2899,7 +2899,7 @@ end
 def parse_type_records(text, types)
 records = memo_scan(text, MONOMIR_RE_TYPE)
 # (the whole table by the list of records, and a record by its name and body: two types with one body are two records)
-table = memo_fetch(:type_table, records) do
+table = memo_fetch(:type_table, memo_scan_key(text, MONOMIR_RE_TYPE)) do
   out = {}
   records.each do |name, body|
     out[name.strip] = memo_fetch(:type_record, "#{name}\0#{body}") { parse_type_record(body) }
@@ -4424,6 +4424,11 @@ def memo_scan(src, re)
   defined?(MonomirMemo) ? MonomirMemo.scan(src, re, MONOMIR_BREAKERS[re]) : src.scan(re)
 end
 
+# What stands for the scan's result in a key of memo_fetch.
+def memo_scan_key(src, re)
+  (defined?(MonomirMemo) && MonomirMemo.scan_key(src, re, MONOMIR_BREAKERS[re])) || memo_scan(src, re)
+end
+
 def memo_fetch(kind, key)
   if defined?(MonomirMemo)
     MonomirMemo.fetch(kind, key) { yield }
@@ -4487,7 +4492,7 @@ def note_fat_types(src, types, types_key)
     params.each { |m| m[0].split(",").each { |p| note_fat(p.strip, types) } }
     return
   end
-  found = memo_fetch(:fat_types, [types_key, lets, params]) do
+  found = memo_fetch(:fat_types, [types_key, memo_scan_key(src, MONOMIR_RE_LET_REF), memo_scan_key(src, MONOMIR_RE_FN_PARAMS)]) do
     lets.each { |m| note_fat(m[0], types) }
     params.each { |m| m[0].split(",").each { |p| note_fat(p.strip, types) } }
     $fat_types.keys
@@ -4580,7 +4585,7 @@ def monomir_learn(src)
     memo_scan(src, MONOMIR_RE_FN_TYPED).each { |m| fn_value_paths(m[0]) }
     memo_scan(src, MONOMIR_RE_FN_BODY).each { |_, body| fn_index_copies(body) }
     own = foreign_static_names(src, statics_types).empty?
-    records = own ? memo_scan(src, MONOMIR_RE_TYPE) : nil
+    records = own ? memo_scan_key(src, MONOMIR_RE_TYPE) : nil
     if own
       $abi_table = {}
       $array_types = {}
@@ -4729,7 +4734,7 @@ lines = []
 lines << "(ir-module \"#{File.basename(input)}\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))"
 
 # (the types' lines are the same while the dump's type records are, if every type is the dump's own)
-abi_key = foreign.empty? && !$borrow && $abi_table.empty? && $array_types.empty? ? memo_scan(src, MONOMIR_RE_TYPE) : nil
+abi_key = foreign.empty? && !$borrow && $abi_table.empty? && $array_types.empty? ? memo_scan_key(src, MONOMIR_RE_TYPE) : nil
 abi_lines, abi_table, abi_arrays = abi_key ? memo_fetch(:abi_type_lines, abi_key) { abi_type_lines(types) } : abi_type_lines(types)
 lines.concat(abi_lines)
 $abi_table.merge!(abi_table)
@@ -4746,7 +4751,7 @@ $fat_types.each_key do |ft|
 end
 
 static_lines = {}   # a static's name => [the index of its first line, the count]: the assembly cache takes them out again
-statics_key = foreign.empty? && !$borrow && !$linkage ? memo_scan(src, MONOMIR_RE_TYPE) : nil
+statics_key = foreign.empty? && !$borrow && !$linkage ? memo_scan_key(src, MONOMIR_RE_TYPE) : nil
 statics.each do |st|
   sname = pb_sym(st[:name])
   added, arrays = static_ir_lines(st, types, statics_key)
@@ -5658,7 +5663,7 @@ asm_cache.finish if asm_cache
 # Every fat pointer type the code names (a struct named "&..." or "*...") needs its abi-type: the scans above only see
 # the ones in `let` statements and parameter lists, not those of call arguments, casts or return types.
 declared = {}
-lines.each { |l| declared[$1] = true if l =~ /^\(abi-type "((?:\\.|[^"\\])*)"/ }
+lines.each { |l| declared[$1] = true if l.include?("(abi-type ") && l =~ /^\(abi-type "((?:\\.|[^"\\])*)"/ }
 extra = {}
 lines.each do |l|
   l.scan(/\(struct "([&*](?:\\.|[^"\\])*)"\)/) do |m|
@@ -5683,7 +5688,7 @@ $array_types.each_key do |at|
 end
 # A static of another crate (one the dump does not define, such as alloc's STATIC_INNER_SLICE) is an extern global.
 defined_g = {}
-lines.each { |l| defined_g[$1] = true if l =~ /^\((?:global|data) "((?:\\.|[^"\\])*)"/ }
+lines.each { |l| defined_g[$1] = true if (l.include?("(global ") || l.include?("(data ")) && l =~ /^\((?:global|data) "((?:\\.|[^"\\])*)"/ }
 ext_g = {}
 lines.each do |l|
   l.scan(/@"((?:\\.|[^"\\])*)"/) { |m| ext_g[m[0]] = true unless defined_g[m[0]] }

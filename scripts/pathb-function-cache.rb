@@ -526,7 +526,7 @@ class PathbAsmCache
 
   def read(key)
     path = File.join(@dir, key)
-    body = $nfcxx_asm_entries && $nfcxx_asm_entries[path]
+    body = ($nfcxx_asm_entries && $nfcxx_asm_entries[path]) || ($nfcxx_asm_read && $nfcxx_asm_read[path])
     unless body
       checksum, body = File.binread(path).split("\n", 2)
       return nil unless body && checksum == Digest::SHA256.hexdigest(body)

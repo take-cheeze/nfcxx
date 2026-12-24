@@ -265,6 +265,9 @@ class MonomirAsmCache
 
       checksum, body = File.binread(path).split("\n", 2)
       return false unless body && checksum == Digest::SHA256.hexdigest(body)
+
+      # (for the SSA step where it runs in this process, scripts/mrustc-backend-session.rb: it reads no file again)
+      ($nfcxx_asm_read ||= {})[path] = body
     end
 
     deps = body[0, body.index("\n") || 0]

@@ -121,6 +121,18 @@ backend_request() {
   [ "$result" = 0 ]
 }
 
+# REPLY: the file where a build leaves what it knows of the source's dump for the next one (scripts/monomir-memo.rb), or
+# empty. Its name is made of the source and the flags, of a length that a file system takes. (Two that share it only learn
+# less.) Not in a session, whose worker has that in memory.
+memo_path() {
+  REPLY=""
+  [ "${NFCXX_SESSION_MEMO:-}" != 0 ] && [ -z "${NFCXX_BUILD_TMP:-}" ] && [ -n "${cache:-}" ] || return 0
+  REPLY="$src ${extra[*]-}"
+  REPLY=${REPLY//[^A-Za-z0-9_.-]/_}
+  [ ${#REPLY} -le 200 ] || REPLY=${REPLY: -200}
+  REPLY=$cache/mrustc/memo/$REPLY
+}
+
 # A build that will go through the Ruby stages (a cache directory that a build has filled: an edit) starts the session's
 # backend worker for itself, before the frontend: Ruby starts and loads the translator and the SSA step while mrustc
 # runs, and both stages then run in that one process, where they were two started one after the other. It keeps nothing
@@ -130,8 +142,9 @@ backend_start() {
   [ -d "$cache/mrustc/ssa" ] && [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" = auto ] || return 0
   [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
   tool_path mkfifo && "$REPLY" "$tmp/backend-in" "$tmp/backend-out" 2>/dev/null || return 0
+  memo_path
   ( [ "$cache_proc" != own ] || exec 4<&- 5>&-
-    NFCXX_SESSION_MEMO=0 exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
+    NFCXX_SESSION_MEMO=0 NFCXX_MEMO_FILE=$REPLY exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
       "$root/scripts/mrustc-backend-session.rb" <"$tmp/backend-in" >"$tmp/backend-out" ) &
   exec 10>"$tmp/backend-in" 11<"$tmp/backend-out" || return 0
   backend_in=11 backend_out=10
@@ -265,6 +278,7 @@ warm_ssa_cache() {
 warm_start() {
   [ -f "$tmp/warm" ] || return 0
   local dir=$tmp
+  memo_path
   if [ -n "${NFCXX_BUILD_TMP:-}" ]; then
     dir=$(mktemp -d) && cp -r "$tmp/." "$dir/" || return 0
   else
@@ -283,6 +297,9 @@ warm_start() {
       # was stored, it stores.)
       ruby --disable-gems "$root/scripts/pathb-asm-store.rb" "$dir" "$dir/prog.ir" "$dir"/prog*.s ||
         export NFCXX_ASM_CACHE="$dir"
+    fi
+    if [ -n "$REPLY" ] && [ -f "$dir/prog.mir" ]; then
+      nice ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" "$root/scripts/monomir-memo-learn.rb" "$REPLY" "$dir/prog.mir"
     fi
     nice "${fields[@]:1}" -o "$dir/prog.s" "$dir/prog.ir"
     rm -rf "$dir" ) </dev/null >/dev/null 2>&1 &

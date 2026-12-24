@@ -345,4 +345,66 @@ for change in none touch edit back; do
 done
 for _ in $(seq 100); do [ -n "$(ls tmps)" ] || break; sleep 0.1; done
 [ -z "$(ls tmps)" ] || { echo "left behind: $(ls tmps)"; exit 1; }
+# An edit's worker starts with what the last build of the source knew of its dump, left in the cache once that build had
+# ended. MONOMIR_MEMO_CHECK=1 computes each such value plainly as well and stops the build if the two differ. A state that is
+# damaged, or another translator's, is not used, and the program is the same with it, without it and with none kept.
+mkdir -p learn
+memo_settled() {
+  for _ in $(seq 200); do
+    [ -z "$(ls learned/mrustc/memo 2>/dev/null | grep -v -- '_-O$')" ] && [ -n "$(ls learned/mrustc/memo 2>/dev/null)" ] &&
+      [ "$(stat -c %i learned/mrustc/memo/*_-O 2>/dev/null || stat -f %i learned/mrustc/memo/*_-O)" != "${1:-}" ] && return 0
+    sleep 0.1
+  done
+  echo "no state was left: $(ls learned/mrustc/memo)"; exit 1
+}
+memo_inode() { stat -c %i learned/mrustc/memo/*_-O 2>/dev/null || stat -f %i learned/mrustc/memo/*_-O; }
+learn_source() {
+  cat >learn/main.rs <<EOF
+static WORDS: [&str; 2] = ["one", "$3"];
+struct Pair { a: i32, b: $2 }
+#[inline(never)] fn kept(x: i32) -> i32 { x * 3 }
+#[inline(never)] fn edited(p: &Pair) -> i32 { p.a + p.b as i32 + $1 }
+fn main() { println!("{} {}", edited(&Pair { a: kept(5), b: 2 }), WORDS[1]); }
+EOF
+}
+learn_source 0 i32 two
+"$driver" --cache=learned learn/main.rs -o program -O
+[[ $(./program) == "17 two" ]]
+memo_settled
+step=0
+for change in body type static damaged version; do
+  step=$((step + 1))
+  known=1
+  case $change in
+    body) learn_source $step i32 two; want="$((17 + step)) two" ;;
+    type) learn_source $step i64 two; want="$((17 + step)) two" ;;
+    static) learn_source $step i64 three; want="$((17 + step)) three" ;;
+    damaged) learn_source $step i64 three; want="$((17 + step)) three"; known=
+      ruby -e 'f = ARGV[0]; s = File.binread(f); s.setbyte(s.size / 2, s.getbyte(s.size / 2) ^ 1); File.binwrite(f, s)' learned/mrustc/memo/*_-O ;;
+    version) learn_source $step i64 three; want="$((17 + step)) three"; known=
+      ruby -e 'f = ARGV[0]; s = File.binread(f); s.setbyte(0, s.getbyte(0) ^ 1); File.binwrite(f, s)' learned/mrustc/memo/*_-O ;;
+  esac
+  inode=$(memo_inode)
+  # (the same caches but for the state: a restored function has another place in the program than a compiled one)
+  rm -rf twin
+  cp -Rp learned twin
+  : >cache.log
+  MONOMIR_MEMO_CHECK=1 "$driver" --cache=learned --cache-log=cache.log learn/main.rs -o program -O
+  [[ $(./program) == "$want" ]] || { echo "$change: $(./program), not $want"; exit 1; }
+  grep -q '^mrustc-backend ' cache.log || { cat cache.log; exit 1; }
+  if [ -n "$known" ]; then
+    grep -q '^mrustc-backend .* memo$' cache.log || { echo "$change: the state was not used"; cat cache.log; exit 1; }
+  else
+    ! grep -q '^mrustc-backend .* memo$' cache.log || { echo "$change: the state was used"; cat cache.log; exit 1; }
+  fi
+  NFCXX_SESSION_MEMO=0 "$driver" --cache=twin learn/main.rs -o without -O
+  cmp program without || { echo "$change: the program is not the one built without the state"; exit 1; }
+  memo_settled "$inode"
+done
+inode=$(memo_inode)
+learn_source 9 i64 three
+: >cache.log
+NFCXX_SESSION_MEMO=0 "$driver" --cache=learned --cache-log=cache.log learn/main.rs -o program -O
+[[ $(./program) == "26 three" && $(memo_inode) == "$inode" ]]
+! grep -q '^mrustc-backend .* memo$' cache.log || { cat cache.log; exit 1; }
 echo "mrustc cache checks passed"

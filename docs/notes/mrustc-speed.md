@@ -474,8 +474,8 @@ The function caches leave the work that is done on the whole module at every bui
 dozen times before it lowers anything, and the SSA step reads the IR. In a session the backend worker
 (`scripts/mrustc-backend-session.rb`) outlives the builds, so it keeps what the last build's dump and IR gave, and the
 child it forks for the next build inherits that for nothing. The worker learns a build's dump and IR after it has
-answered (`memo_learn`), so learning is not on a build's path. `NFCXX_SESSION_MEMO=0` turns it off. Outside a session
-there is no state and every piece below is the plain computation.
+answered (`memo_learn`), so learning is not on a build's path. `NFCXX_SESSION_MEMO=0` turns it off. A build outside
+a session has a state from the cache ("The memo outside a session" below).
 
 - `scripts/monomir-memo.rb`, `MonomirMemo.scan`: `String#scan` over a dump that differs from the last one in one
   region. The matches that end before the first changed byte are the old ones; the scan goes on from there, and once
@@ -830,6 +830,27 @@ with the scripts before: an edit of `main` 227 ms (255; 261 with the fork).
 
 `tests/mrustc/run-asm-cache.sh` converts the same module with both and compares the entries byte for byte (the module must be
 the same: QBE numbers its labels over it); `run-session.py` checks which builds are the worker's.
+
+## The memo outside a session
+
+A standalone edit scanned the whole dump and computed every type's and static's lines again, though all but the edited
+function was as before. The build's own worker now reads the memo's state from the cache (`mrustc/memo/`, one file for a
+source and its flags, 1.2 MB for `speed.rs`), which takes 4 ms while the frontend still runs. The state is made after the
+build has ended, by a process of its own (`scripts/monomir-memo-learn.rb`): the worker translates in its own process, so
+its globals, and the values it took from the last state, are no longer the dump's alone. The first build's background run
+leaves a state too. The file begins with a digest of the translator's scripts (their stat stamps) and Ruby's version, and one of
+its content: with any other translator, or when it is damaged, nothing is known and the build computes everything.
+`NFCXX_SESSION_MEMO=0` turns this off as well, and the cache log's `mrustc-backend` line ends in `memo` when a state was read.
+
+A key made of all type records was hashed again for each static: it is now one digest (`MonomirMemo.scan_key`). The entries
+of the assembly cache that the translator has read and checked are not read again by the SSA step in the same process.
+
+`speed.rs -O`, medians of 15 alternating edits with `NFCXX_SESSION_MEMO=0`: an edit of a leaf function 156 ms (174), of
+`main` 190 (207). The translator's part goes from 34 to 15 ms and from 46 to 28.
+
+What an edit still does whole: mrustc's frontend up to the dump, the edited function itself (translated, converted and
+assembled from its first statement: about 60 ms for the 60 KB of `main`), and the link. A trace with bash's `set -x` shows
+the last cache request at 14 ms; without the trace it takes 2.5.
 
 ## In CI
 

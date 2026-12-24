@@ -90,6 +90,32 @@ rescue StandardError, SystemExit => e
   MonomirMemo.instance_variable_set(:@state, nil)
 end
 
+# A build's own worker ends with the build. It reads the state that the source's last build left in the cache, while the
+# frontend runs, and when the build has ended a process of its own (scripts/monomir-memo-learn.rb) makes the next one.
+MEMO_FILE = MEMO_DIR ? "" : ENV.delete("NFCXX_MEMO_FILE").to_s
+unless MEMO_FILE.empty?
+  require_relative "monomir-memo"
+  MonomirMemo.enable
+  memo_known = MonomirMemo.load_file(MEMO_FILE)
+end
+MEMO_KNOWN = memo_known ? true : false
+
+def leave_memo(mir_text)
+  dir = File.dirname(MEMO_FILE)
+  FileUtils.mkdir_p(dir)
+  dump = "#{MEMO_FILE}.#{Process.pid}.mir"
+  File.write(dump, mir_text)
+  # (whoever reads the build's output does not wait for this)
+  [$stdin, $stdout, $stderr].each { |io| io.reopen(File::NULL, io == $stdin ? "r" : "w") }
+  Process.setpriority(Process::PRIO_PROCESS, 0, 10)
+  system(RbConfig.ruby, "--disable-gems", "-r#{File.join(ROOT, "scripts", "nfcxx-iseq-cache.rb")}",
+         File.join(ROOT, "scripts", "monomir-memo-learn.rb"), MEMO_FILE, dump)
+rescue SystemCallError
+  nil   # (the next build has the state before this one, or none)
+ensure
+  FileUtils.rm_f(dump) if dump
+end
+
 # (the files' digests one after another, as PathbFunctionCache#parse adds them itself: a worker's builds and a plain
 # build's then share the SSA function cache's version, which a build's own worker relies on, scripts/mrustc-monomir.sh)
 $pathb_ssa_source_digest =
@@ -170,6 +196,7 @@ def run_forked(err_log)
   status.exitstatus || 1
 end
 
+left = nil        # the dump of a build's own worker, to learn once the build has ended
 $served = false   # (a second request is a build that is tried again: that one gets a process of its own)
 while (fields = read_request($stdin))
   cmd = fields.shift
@@ -253,17 +280,19 @@ while (fields = read_request($stdin))
       exit(ssa_rc)
     end
     # (the dump is the driver's, which removes it once it has the answer)
-    mir_text = MEMO_DIR && rc.zero? ? (File.read(mir_file) rescue nil) : nil
+    mir_text = (MEMO_DIR || !MEMO_FILE.empty?) && rc.zero? ? (File.read(mir_file) rescue nil) : nil
     keys_text = MEMO_DIR && rc.zero? ? (File.read(File.join(File.dirname(mir_file), "asm-keys")) rescue nil) : nil
     unless cache_log.empty?
       ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
       now = Process.times
       used = (((now.cutime + now.cstime) - (cpu.cutime + cpu.cstime)) * 1000).round   # (the child's and QBE's)
-      File.open(cache_log, "a") { |f| f.puts "mrustc-backend #{ms}ms cpu=#{used}ms" } rescue nil
+      File.open(cache_log, "a") { |f| f.puts "mrustc-backend #{ms}ms cpu=#{used}ms#{" memo" if MEMO_KNOWN}" } rescue nil
     end
     puts rc
     $served = true
+    MonomirMemo.disable if defined?(MonomirMemo) && MEMO_DIR.nil?   # (its values were the translation's: not for a second one)
     memo_learn(mir_text, keys_text) if rc.zero?
+    left = mir_text if MEMO_DIR.nil?
   when "learn"
     # The dump of a build that this worker did not do (session_learn in mrustc-monomir.sh). It is read before the answer:
     # the build's directory goes with the next build.
@@ -274,3 +303,4 @@ while (fields = read_request($stdin))
     puts 2
   end
 end
+leave_memo(left) if left
