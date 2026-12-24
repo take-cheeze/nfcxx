@@ -5177,7 +5177,7 @@ leaves = RustLeafCache.open(File.dirname(input)) if defined?(RustLeafCache) && !
 asm_cache = nil
 if lowered && !leaves && defined?(MonomirAsmCache)
   asm_cache = MonomirAsmCache.open(input, [types, $statics_names, $statics_types,
-    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, memo_scan(src, MONOMIR_RE_FN_LINE)], statics)
+    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, memo_scan(src, MONOMIR_RE_FN_LINE)])
 end
 if asm_cache
   functions.each do |fn|
@@ -5197,8 +5197,10 @@ if asm_cache
                   %w[mrustc_panic_target mrustc_panic_value __rust_alloc_error_handler_should_panic __rust_no_alloc_shim_is_unstable])
   # The statics with an entry leave the IR: nothing was added after their lines, which are in the statics' order.
   if static_lines.sum { |_, (_, count)| count } == lines.size - static_lines.values.first&.first.to_i
+    inits = {}
+    statics.each { |st| inits[pb_sym(st[:name])] = st[:init] }
     static_lines.to_a.reverse_each do |sname, (first, count)|
-      lines.slice!(first, count) if asm_cache.restore_static(sname)
+      lines.slice!(first, count) if asm_cache.restore_static(sname, inits[sname])
     end
   end
 end

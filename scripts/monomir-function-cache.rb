@@ -1,15 +1,59 @@
 # Reuse Path B function text only after whole-module MIR rewrites. Never
 # deserialize objects from disk. The cache contains checksummed IR text.
+# The translator built with mrbbc has this file in it as well (scripts/nfcxx-mrbbc.rb), and shares the entries with Ruby's.
 require "digest"
 require "fileutils"
-require "tempfile"
+
+# The digest of a value (Strings, Symbols, Integers, nil, true, false, Arrays and Hashes), by its content alone. Not
+# Marshal's: that writes a String met twice as a reference, and which Strings are one object differs between the Ruby that
+# runs a script and the compiled one.
+module MonomirCacheKey
+  module_function
+
+  def digest(value) = Digest::SHA256.hexdigest(add(+"", value))
+
+  def add(out, value)
+    case value
+    when String then out << "s" << value.bytesize.to_s << ":" << value
+    when Array
+      out << "a" << value.size.to_s << ":"
+      value.each { |item| add(out, item) }
+    when Hash
+      out << "h" << value.size.to_s << ":"
+      value.each do |key, item|
+        add(out, key)
+        add(out, item)
+      end
+    when Symbol
+      name = value.to_s
+      out << "y" << name.bytesize.to_s << ":" << name
+    when Integer then out << "i" << value.to_s << ";"
+    when nil then out << "n"
+    when true then out << "t"
+    when false then out << "f"
+    else raise TypeError, "no cache key for a #{value.class}"
+    end
+    out
+  end
+
+  # An entry is whole or not there: a file of this process's own, renamed. nil when the directory cannot be written.
+  def store(path, text)
+    staged = "#{path}.#{Process.pid}"
+    File.write(staged, text)
+    File.rename(staged, path)
+  rescue SystemCallError
+    nil
+  end
+end
 
 class MonomirFunctionCache
   def self.open(input, context, maps = nil)
+    root = ENV["NFCXX_CACHE"].to_s
+    return nil if root.empty?
+
     stamp = File.read(File.join(File.dirname(input), "mir-context"))
-    version = Digest::SHA256.hexdigest(Marshal.dump([stamp, context,
-      ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]]))
-    new(File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "lowered", version), maps)
+    version = MonomirCacheKey.digest([stamp, context, ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]])
+    new(File.join(root, "mrustc", "lowered", version), maps)
   rescue SystemCallError
     nil
   end
@@ -41,13 +85,9 @@ class MonomirFunctionCache
     counts = [$array_types.size, $literal_names.size]
     if counts != @counts
       @counts = counts
-      @prefix = Digest::SHA256.digest(Marshal.dump([$array_types.keys, $literal_names.values]))
+      @prefix = MonomirCacheKey.digest([$array_types.keys, $literal_names.values])
     end
-    key = if @maps
-            Digest::SHA256.hexdigest(@prefix + Marshal.dump([fn, scoped_maps(fn)]))
-          else
-            Digest::SHA256.hexdigest(@prefix + Marshal.dump(fn))
-          end
+    key = MonomirCacheKey.digest([@prefix, fn, @maps && scoped_maps(fn)])
     @path = File.join(@dir, key)
     return unless File.file?(@path)
 
@@ -67,14 +107,7 @@ class MonomirFunctionCache
   def store(text)
     return unless @path && !$unknown_intrinsics && @counts == [$array_types.size, $literal_names.size]
 
-    Tempfile.create(".lowered", @dir) do |file|
-      file.puts fingerprint(text)
-      file.write(text)
-      file.close
-      File.rename(file.path, @path)
-    end
-  rescue SystemCallError
-    nil
+    MonomirCacheKey.store(@path, fingerprint(text) + "\n" + text)
   end
 
   def counts
@@ -98,7 +131,7 @@ class MonomirFunctionCache
   private
 
   def fingerprint(text)
-    (Digest::SHA256.new << File.basename(@path) << text).hexdigest
+    Digest::SHA256.hexdigest(File.basename(@path) + text)
   end
 
   def scoped_maps(fn)
@@ -147,19 +180,20 @@ end
 #
 # The key of a function is the digest of its MIR after the whole-module rewrites, under a version that covers the
 # toolchain and options (mir-context), the types, every function header, the drop plans and forwarders (the context of
-# MonomirFunctionCache) and the statics with their initializers. A callee's body is not in it: the text depends on one
-# only through those rewrites, and through the exception tables' analysis, which is why the SSA step stores no function
-# that has tables. (An entry's `deps` line can name functions that must still have their key; none is written now.)
+# MonomirFunctionCache) with the statics' names and types. A callee's body is not in it: the text depends on one only
+# through those rewrites, and through the exception tables' analysis, which is why the SSA step stores no function that has
+# tables. Nor is a static's initializer, for the same reason: the text names the static, and what a rewrite took from the
+# initializer (a method of a vtable, MonomirLoops) is in the MIR by then. (An entry's `deps` line can name functions that must still have their key; none is written now.)
 class MonomirAsmCache
-  FORMAT = "asm-1"
+  FORMAT = "asm-2"
 
-  def self.open(input, context, statics)
+  def self.open(input, context)
     tmp = File.dirname(input)
     return nil unless ENV["NFCXX_ASM_CACHE"] == tmp
 
     stamp = File.read(File.join(tmp, "mir-context"))
-    version = Digest::SHA256.hexdigest(Marshal.dump([FORMAT, stamp, context, statics,
-      ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]]))
+    version = MonomirCacheKey.digest([FORMAT, stamp, context,
+                                      ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]])
     new(tmp, File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "asm", version))
   rescue SystemCallError, KeyError
     nil
@@ -184,7 +218,7 @@ class MonomirAsmCache
     if @keys.key?(name) || !sound || name.match?(/\s/)
       @keys[name] = nil
     else
-      @keys[name] = Digest::SHA256.hexdigest(@version + Marshal.dump(fn))
+      @keys[name] = MonomirCacheKey.digest([@version, fn])
     end
   end
 
@@ -195,13 +229,13 @@ class MonomirAsmCache
     @stable = globals.map { |name| name.gsub("__DOLLAR__", "$") }
   end
 
-  # A static: its text depends on its record, the types and the names it refers to, all in the version, so under one
-  # version it has one entry. True when the entry holds, and the static's lines are to be left out of the IR.
-  def restore_static(name)
+  # A static (init: its initializer): its text depends on that, and on its type and the names it refers to, which are in
+  # the version. True when the entry holds, and the static's lines are to be left out of the IR.
+  def restore_static(name, init)
     name = name.gsub("__DOLLAR__", "$")
     return false if name.match?(/\s/) || @keys.key?(name)
 
-    @keys[name] = key = Digest::SHA256.hexdigest(@version + "static " + name)
+    @keys[name] = key = MonomirCacheKey.digest([@version, "static", name, init])
     @state[name] = "D"
     return false unless @restore && entry?(key)
 

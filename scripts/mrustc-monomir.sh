@@ -176,15 +176,16 @@ relink() {
 # Any other build (a first one, or one with no cache directory) starts the translator alone before the frontend, for the
 # same reason (scripts/monomir-preload.rb). translator_run: 0 when it translated, 1 when it failed, 2 when it is not there.
 translator_ready=""
-# Whether this build's translator is the one built with mrbbc (scripts/setup-mrbbc-scripts.rb): it has no cache hooks, so
-# only a build without a cache directory uses it, and it is the faster one in several processes, for a compiled SSA step
-# that takes the module in parts. (Asked before the frontend ends, so that Ruby does not start for nothing.)
+# Whether this build's translator is the one built with mrbbc (scripts/setup-mrbbc-scripts.rb): it is the faster one in
+# several processes, for a compiled SSA step that takes the module in parts, which is a build without a cache directory or
+# the first one with it (ssa_compiled). It has the function and assembly caches' hooks, not the object cache's, and its keys
+# are Ruby's. (Asked before the frontend ends, so that Ruby does not start for nothing.)
 translator_is_compiled=""
 translator_compiled() {
   [ -z "$translator_is_compiled" ] || { [ "$translator_is_compiled" = yes ]; return; }
   translator_is_compiled=no
-  [ -z "${NFCXX_CACHE:-}" ] && [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" != ruby ] &&
-    [ "${NFCXX_SSA_JOBS:-4}" -gt 1 ] 2>/dev/null || return 1
+  [ -z "${NFCXX_CACHE:-}" ] || { [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ ! -d "$cache/mrustc/ssa" ]; } || return 1
+  [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" != ruby ] && [ "${NFCXX_SSA_JOBS:-4}" -gt 1 ] 2>/dev/null || return 1
   . "$root/scripts/nfcxx-mrbbc-fresh.sh"
   nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/monomir-to-pathb" &&
     nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build" && tool_path ld || return 1
@@ -536,9 +537,12 @@ compile_backend() {
   [ -z "${NFCXX_CACHE:-}" ] || tr_env+=("NFCXX_CACHE=$NFCXX_CACHE")
   [ -z "${NFCXX_ASM_CACHE:-}" ] || tr_env+=("NFCXX_ASM_CACHE=$NFCXX_ASM_CACHE")
   local tr_files=("${translate[@]:${#compiler[@]}}")
+  # (Ruby has the caches' hooks where they are loaded; the compiled translator, where it is given the directory)
+  local tr_cache=""
+  [[ " ${translate[*]} " != *"/monomir-function-cache.rb "* ]] || tr_cache=$NFCXX_CACHE
   # (what the compiled translator refuses, Ruby translates, or says why not)
-  if [ -n "$part_count" ] && [ -z "$cache_state" ] && translator_compiled &&
-     env "${tr_env[@]}" "$root/build/mrbbc-scripts/monomir-to-pathb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" \
+  if [ -n "$part_count" ] && translator_compiled &&
+     env "${tr_env[@]}" NFCXX_CACHE="$tr_cache" "$root/build/mrbbc-scripts/monomir-to-pathb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" \
        2>"$tmp/translate.err"; then
     cat "$tmp/translate.err" >&2
   else

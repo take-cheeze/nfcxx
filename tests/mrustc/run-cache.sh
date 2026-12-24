@@ -210,17 +210,31 @@ asm_source 2 6 lit 2
 asm_check
 leaf_hits=$(asm_hits)
 [ "$leaf_hits" = "$other_hits" ] || { echo "an edited callee changed what was restored ($leaf_hits, $other_hits)"; exit 1; }
-# a literal, then a static's initializer: the version covers the statics, so nothing is restored
+# a literal (a static too), then a static's initializer: no function's text has a static's contents, so every other function is restored
+# (table with them: it reads the new TABLE), and the static that changed is not
 asm_source 2 6 LIT 2
 asm_check
+[ "$(asm_hits)" -gt "$other_hits" ] || { echo "a literal changed and its reader was lowered"; cat cache.log; exit 1; }
 asm_source 2 6 LIT 9
 asm_check
-[ "$(asm_hits)" = 0 ] || { echo "a static changed and functions were restored"; cat cache.log; exit 1; }
+[ "$(asm_hits)" -gt "$other_hits" ] || { echo "a static changed and its reader was lowered"; cat cache.log; exit 1; }
+grep -Eq '^mrustc-asm-emit restored=[1-9][0-9]* stored=1 ' cache.log || { cat cache.log; exit 1; }
 asm_source 3 6 LIT 9
 asm_check
 grep -Eq '^mrustc-asm-emit restored=[1-9][0-9]* stored=[0-9]+ statics=[1-9]' cache.log || { cat cache.log; exit 1; }
 # (the statics and the allocator shims have entries too: the SSA step sees the edited function alone)
 grep -q '^mrustc-ssa hits=0 misses=1$' cache.log || { cat cache.log; exit 1; }
+# a static that a rewrite reads: the loop over a `dyn FnMut` is specialized with the method that the closure's vtable
+# names, so a closure that changes, or another one, is lowered again with the function that has the loop
+for closure in 'x + 3' 'x * 5' 'x ^ k' 'x + 4'; do
+  cat >main.rs <<EOF
+use std::hint::black_box;
+#[inline(never)] fn each(f: &mut dyn FnMut(u32) -> u32, n: u32) -> u32 { let mut s = 0u32; for i in 0..n { s = s.wrapping_mul(7).wrapping_add(f(i)); } s }
+static NAMES: [&str; 2] = ["$closure", "b"];
+fn main() { let k = black_box(9u32); let mut f = |x: u32| $closure | (k & 0); println!("{} {}", each(&mut f, black_box(6)), NAMES[black_box(0)]); }
+EOF
+  asm_check
+done
 # off: nothing is restored or stored
 asm_source 4 6 LIT 9
 NFCXX_NO_ASM_CACHE=1 asm_check
@@ -333,6 +347,25 @@ EOF
   [ -s ruby.log ] || { echo "Ruby did not translate after the compiled translator failed"; exit 1; }
   ! grep -q refused fallback.err || { cat fallback.err; exit 1; }
   cmp fallback late
+  # (the first build with a cache directory too: what each translator leaves there is the same, entry by entry, and what
+  # one left the other finds)
+  : >ruby.log
+  PATH=$PWD/bin:$PATH "$driver" --cache=by-ruby.cache main.rs -o cached-ruby 2>/dev/null
+  [ -s ruby.log ] || { echo "Ruby did not translate after the compiled translator failed, with a cache"; exit 1; }
+  rm bin/env
+  : >ruby.log
+  : >cache.log
+  PATH=$PWD/bin:$PATH "$driver" --cache=by-helper.cache --cache-log=cache.log main.rs -o cached-helper
+  [ ! -s ruby.log ] || { echo "Ruby translated a first build with a cache"; exit 1; }
+  grep -Eq '^mrustc-lowered hits=0 misses=[1-9]' cache.log || { cat cache.log; exit 1; }
+  grep -Eq '^mrustc-asm hits=0 misses=[1-9]' cache.log || { cat cache.log; exit 1; }
+  cmp cached-ruby cached-helper
+  for cache in by-ruby by-helper; do
+    for _ in $(seq 200); do ls $cache.cache/mrustc/asm/*/ok >/dev/null 2>&1 && break; sleep 0.1; done
+  done
+  diff -r by-ruby.cache/mrustc/lowered by-helper.cache/mrustc/lowered
+  diff -r by-ruby.cache/mrustc/asm by-helper.cache/mrustc/asm
+  [ -n "$(find by-helper.cache/mrustc/lowered -type f)" ]
 fi
 # With a cache directory nothing has filled the frontend runs beside the lookup: the same program, for one with a module
 # (whose key needs the dump) as well, the same cache for the next build, and an error is still an error.

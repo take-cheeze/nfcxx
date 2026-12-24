@@ -10,7 +10,8 @@ module MonomirParallel
 
   bins = Array.new(jobs) { [] }
   sizes = Array.new(jobs, 0)
-  bodies.sort_by { |i| -functions[i][:body].bytesize }.each do |i|
+  # (with the index: the shares, and so what a function is lowered after, are the same in every Ruby)
+  bodies.sort_by { |i| [-functions[i][:body].bytesize, i] }.each do |i|
     g = sizes.index(sizes.min)
     bins[g] << i
     sizes[g] += functions[i][:body].bytesize

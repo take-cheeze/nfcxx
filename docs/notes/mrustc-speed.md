@@ -397,8 +397,11 @@ source that is not self-contained (no `mir-context`) and the compiled SSA helper
 What an entry's key covers:
 
 - The version: `mir-context` (the toolchain, the scripts, the options and the library metadata), the types, every
-  function header, the drop plans and forwarders (the context of the translator's own function cache), and the statics
-  with their initializers. A change to any of these restores nothing.
+  function header, the drop plans and forwarders (the context of the translator's own function cache), and the statics'
+  names and types. A change to any of these restores nothing.
+- Not a static's initializer (it was in the version at first, so an edit of any string literal in the program lowered
+  everything again). A text names a static and holds none of its contents; what a rewrite reads of one (the methods of a
+  closure's vtable, `scripts/monomir-loops.rb`) is in the function's MIR by the time the key is made.
 - The function's MIR after the whole-module rewrites, which is where the translator's inlining and specialization show.
 - Not a callee's body. A function's text depends on a callee in two ways only: the translator's inlining and
   specialization, which are in the function's own MIR by then, and the exception tables' analysis (which callees let no
@@ -510,8 +513,7 @@ shims, `panic_impl`, `main`) through the reader, the prune, the conversion, the 
 Both now have assembly cache entries, in a session or not:
 
 - A static's entry is its data block with the pieces of its initializer (the data named after it). Its text depends on
-  its record, the types and the names it refers to, which are all in the version, so under one version a static has one
-  entry. The translator writes the statics' lines as before and takes the restored ones out again (they are a run of
+  its initializer, which is in its key, and on its type and the names it refers to, which are in the version. The translator writes the statics' lines as before and takes the restored ones out again (they are a run of
   lines; the order of the rest is as it was). A lowered function that refers to a restored static gets the
   `(global ... (extern))` declaration the translator writes for another crate's static. A thread-local static or one in
   a section of its own is not stored.
@@ -927,8 +929,19 @@ Then the runtime got `fork`, `IO.pipe` and `Marshal` ("Several processes" in `do
 translator has `scripts/monomir-parallel.rb` in it and lowers in four processes too: 87 ms, against 128 in one and 105 for a
 loaded CRuby in four (medians of 25, alternating; ahead of CRuby in 24). A build with no cache directory now uses it
 (`translator_compiled` in `scripts/mrustc-monomir.sh`) where it and the compiled SSA step are built and fresh, and starts no
-Ruby for the translation: 301 ms to 278 (26 pairs, ahead in 21, the same program). What it refuses, Ruby translates. A build
-with a cache directory keeps CRuby, whose hooks fill and read the function caches.
+Ruby for the translation: 301 ms to 278 (26 pairs, ahead in 21, the same program). What it refuses, Ruby translates.
+
+The first build with a cache directory does the same now. The compiled translator has the hooks of the function and assembly
+caches in it (`scripts/monomir-function-cache.rb`; the driver turns them on by giving it `NFCXX_CACHE`), and leaves the entries
+that Ruby would, byte for byte, so either one finds the other's. For that the keys are the digests of a plain form of the
+values (`MonomirCacheKey`), not of their `Marshal.dump`: that writes a String met twice as a reference, and which Strings are
+one object is not the same in the two. It costs a millisecond. The shares of the processes are the same as well (functions of
+one size were in the order the sort left them in). Such a build: 354 ms to 339 (12 pairs, ahead in 11, the same program).
+
+An edit keeps the build's worker, which is Ruby. With everything restored the compiled translator takes 40 ms from its start; the
+worker, which has loaded and read the last build's state while the frontend ran, does the translation and the SSA step in 32.
+What an edit lacked was something else: `println!("edit {}", 1)` to `println!("edit {}", 2)` in `main` took 350 ms, since the
+literal is a static and every key had the statics in it. It takes 127 now (medians of 16).
 
 A build no longer waits for two things at its end. The cache helper answers `link-store` before it copies the linked program: from
 the file it has opened, and it keeps the copy only if that file was not written to meanwhile. The build's directory is removed
