@@ -53,6 +53,7 @@ covers say so.
 | [cpp2.md](notes/cpp2.md) | Experimental: `.cpp2` (Cpp2) inputs translated by cppfront (`scripts/setup-cppfront.sh`) before the C++ pipeline; `tests/cpp2/run.sh`. EDG rejects cpp2util's `CPP2_UFCS` lambda, which blocks most of cppfront's regression suite. |
 | [veryl-fpga.md](notes/veryl-fpga.md) | Experimental: Veryl to a Tang Nano 20K bitstream (`scripts/setup-veryl.rb`, `scripts/veryl-build.rb`); not yet run on a board. |
 | [veryl-hls.md](notes/veryl-hls.md) | Experimental: one C++ function to a Veryl state machine from Path B's IR (`scripts/pathb-veryl-emit.rb`), checked in Verilator against the host build; `tests/veryl/hls/run.sh`. |
+| [veryl-nvdla.md](notes/veryl-nvdla.md) | Experimental: an NVDLA-style int8 convolution in C++ through the Veryl generator: layouts, cycles, area, what of NVDLA is not covered; `tests/veryl/nvdla/run.sh`. |
 | [haskell.md](notes/haskell.md) | Experimental: `.hs` inputs to `nfcc`, translated by MicroHs (`scripts/setup-microhs.sh`) to C, compiled with MicroHs's C runtime on Path B or gcc; `tests/hs/run.sh`, and MicroHs's own test suite through nfcc. |
 | [mrustc-frontend.md](notes/mrustc-frontend.md) | Rust programs built by mrustc, with the program's C compiled through cproc and QBE (`scripts/mrustc-nfcc.sh`, `tests/mrustc`): the rewrites mrustc's C needs, and what is still gcc-built (the standard library). |
 | [mrustc-borrowck.md](notes/mrustc-borrowck.md) | Rust programs borrow-checked through mrustc's MIR and `scripts/pathb-borrowck.rb` (`scripts/mrustc-borrowck.rb`, `tests/mrustc-borrow`): the facts the monomir translator emits, mrustc's own verdicts, and the cases compared with rustc. |
@@ -309,8 +310,8 @@ one-line `.c` file (qbe fails, gcc backend runs it). Path B has no `_Complex` ha
   it they aborted (the gcc unwinder); `new` of a huge size on the gcc backend too (libstdc++'s `operator new`; the driver now links `libC.a`
   first). User-code throws and `std::runtime_error` constructed in user code work (`tests/pathb-qbe/cases/hosted_stdexcept.cpp`, `eh_std.cpp`).
 
-**Variable-length arrays (Path B)**: storage is EDG's `__vla_alloc`/`__vla_dealloc` pool in `libC.a`, a single global that
-is not thread safe, costing two calls and a `malloc` per VLA; subscripts of the VLA variable are bounds-checked (abort)
+**Variable-length arrays (Path B)**: storage is a pool of its own in each thread (`be/nfcxx_vla.c`, linked ahead of
+EDG's, which has one for the program and no lock), costing two calls and a `malloc` per VLA; subscripts of the VLA variable are bounds-checked (abort)
 against the run-time count, except through a run-time inner dimension or a pointer (`pathb-stage2.md` 5b, `pathb-hosted.md`;
 `tests/pathb-qbe/cases/vla_bounds.cpp`, `traps/vla_index.cpp`). Scope exit is checked single-threaded by `tests/pathb-qbe/cases/vla_scope.cpp`.
 

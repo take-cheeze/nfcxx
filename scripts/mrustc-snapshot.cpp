@@ -465,6 +465,11 @@ Request classify(int argc, char** argv)
                 strncmp(value, "emit-build-command=", 19))
                 return req;
         }
+        else if (!strcmp(arg, "-Z")) {
+            // The borrow checker's (scripts/mrustc-borrowck.rb): they act on the program, after the library is bound.
+            if (strcmp(value, "disable-mir-opt") && strcmp(value, "dump-hir") && strcmp(value, "dump-ast"))
+                return req;
+        }
         else if (strcmp(arg, "-o") && strcmp(arg, "--edition") && strcmp(arg, "--cfg") &&
                  strcmp(arg, "--crate-name") && strcmp(arg, "--crate-tag"))
             return req;

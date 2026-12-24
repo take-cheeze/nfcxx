@@ -1150,9 +1150,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       case mrb::OP_GETIDX:
       case mrb::OP_GETIDX0: {
         // R[a] = R[a][R[a+1]] (GETIDX), R[a] = R[b][0] (GETIDX0; the scratch register a+1 of the VM's fallback is not
-        // needed by the runtime). An Array with an Integer index in range is read inline (emit_ary_get), unless the
-        // program defines a [] (the runtime's Array#[] does not look one up, as mruby's OP_GETIDX does not, so this
-        // only keeps the inline path to the plain programs).
+        // needed by the runtime). An Array with an Integer index in range is read inline (emit_ary_get; see
+        // ary_index_plain).
         const bool zero_idx = in.op == mrb::OP_GETIDX0;
         const bool fgive = fidx_site(idx);  // (Float items of Arrays: the pair first, as every path after it reads it)
         const Unboxed give = fgive ? unboxed_pair(c) : Unboxed{};
@@ -1173,7 +1172,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
         }
         std::string done;
-        if (ary_index_inline() && sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0) {
+        if (ary_index_plain(sh, "[]")) {
           done = done_label(c);
           emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
                        fgive ? &give : nullptr, sh.fitems);
@@ -1199,14 +1198,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       }
       case mrb::OP_SETIDX: {
         // R[a][R[a+1]] = R[a+2]; the value of the assignment is left in R[a] (vm.c). An Array that is not frozen with an
-        // Integer index in range is written inline (emit_ary_set), unless the program defines a []= (as for GETIDX).
+        // Integer index in range is written inline (emit_ary_set; see ary_index_plain).
         std::string done;
         if (const auto fu = unboxed.find(x[0] + 2); fu != unboxed.end()) {  // (Float items of Arrays: fset_at)
           done = done_label(c);
           emit_ary_set_flt(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), fu->second, done);
           unboxed.erase(fu);
         }
-        if (ary_index_inline() && sh.defined.count("[]=") == 0 && sh.native_names.count("[]=") == 0) {
+        if (ary_index_plain(sh, "[]=")) {
           if (done.empty()) done = done_label(c);
           emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
         }
@@ -3062,7 +3061,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // on it is with_index(offset) or each_with_index with a block (`xs.map.with_index { |x, i| }`), the two are one loop
         // (mrbbc_with_index, at the with_index's site): the blockless call emits nothing, its register keeps the receiver. Only
         // the block literal and loads of other registers may come between, with no jump landing there. Any other use of the
-        // blockless call is refused, as before.
+        // blockless call is an Enumerator (below).
         // (each_line also beside a program's own, as StringIO's: mrbbc_with_index refuses a receiver that is not a String)
         if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
             (sh.defined.count(name) == 0 || name == "each_line")) {
@@ -3101,14 +3100,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // A blockless each, each_with_index, each_entry or map whose Enumerator is kept in a local or stepped (kept_enum_site):
         // the Enumerator of to_enum(:name) for an Array, a Hash or a Range (mrbbc_enum_kept; any other receiver, or one with a
-        // method of the program by the name, takes the call below). A map or each_entry the program does not define has no call below.
+        // method of the program by the name, takes the call below). A blockless select, reject, filter_map or flat_map (and their
+        // aliases) always is: no Array stands for it. What the program does not define, but for each and each_with_index, has no
+        // call below.
+        const bool pick = blockless_pick(name);
         if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
-            (name == "each" || name == "each_with_index" || name == "each_entry" || name == "map") &&
-            kept_enum_site(sh, irep, insns, idx)) {
+            (name == "each" || name == "each_with_index" || name == "each_entry" || name == "map" || name == "collect" ||
+             pick) &&
+            (pick || kept_enum_site(sh, irep, insns, idx))) {
           const std::string kept = c.fresh(), isk = c.fresh();
           c.line("(let " + kept + " long (call long &\"mrbbc_enum_kept\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
           c.line("(let " + isk + " bool (ne long " + kept + " (const long 0)))");
-          if ((name == "map" || name == "each_entry") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && !g_module_mode) {
+          if (name != "each" && name != "each_with_index" && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && !g_module_mode) {
             // (any other receiver: to_enum's own refusal)
             sh.shadow.insert(name);
             c.line("(if " + isk + " (then) (else");
@@ -3364,12 +3367,13 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           const long dj = c.ivar_ok.empty() ? -1 : ivar_family_slot(c.ivar_cref, raw);
           const bool reader = c.kind == Kind::Method && !c.fret.empty() && fret_reader_body(c.irep);
           if (dj >= 0 && in.op == mrb::OP_GETIV && !reader) {
-            emit_getiv_direct(c, dj, c.reg(x[0]),
+            emit_getiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
                               "(eval (call void &\"" +
                                   sym_ns_fn(getiv_here && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " +
-                                  c.reg(x[0]) + " " + c.reg(0) + " " + sym + " " + ic + "))");
+                                  c.reg(x[0]) + " " + c.reg(0) + " " + sym + " " + ic + "))",
+                              getiv_here && flt_inline());
           } else if (dj >= 0 && in.op == mrb::OP_SETIV && unboxed.find(x[0]) == unboxed.end()) {
-            emit_setiv_direct(c, dj, c.reg(x[0]),
+            emit_setiv_direct(c, c.ivar_ok, c.reg(0), dj, c.reg(x[0]),
                               "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + c.reg(0) + " " + sym + " " +
                                   c.reg(x[0]) + " " + ic + "))");
           } else if (in.op == mrb::OP_GETIV) {
@@ -5567,8 +5571,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // one (a local's Float may have one already).
   auto fset_at = [&](std::size_t k) {
     const mrb::Insn &in = insns[k];
-    if (in.op != mrb::OP_SETIDX || !flt_inline() || !ary_index_inline() || sh.defined.count("[]=") != 0 ||
-        sh.native_names.count("[]=") != 0)
+    if (in.op != mrb::OP_SETIDX || !flt_inline() || !ary_index_plain(sh, "[]="))
       return false;
     const unsigned a = in.args.at(0);
     return a >= irep.nlocals && dead_from(in.pc, k + 1, a) && dead_from(in.pc, k + 1, a + 2);
@@ -5709,8 +5712,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // unboxed item (emit_ary_fitem's give), only to such an operator, as for an instance variable
   auto fidx_site = [&](std::size_t idx) {
     const mrb::Insn &in = insns[idx];
-    return (in.op == mrb::OP_GETIDX || in.op == mrb::OP_GETIDX0) && sh.fitems && flt_inline() && ary_index_inline() &&
-           sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0 && in.args.at(0) >= irep.nlocals &&
+    return (in.op == mrb::OP_GETIDX || in.op == mrb::OP_GETIDX0) && sh.fitems && flt_inline() && ary_index_plain(sh, "[]") && in.args.at(0) >= irep.nlocals &&
            unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX;
   };
   // the locals that may hold an unboxed Float (the MOVEs into them that carry one), each with its double and its flag

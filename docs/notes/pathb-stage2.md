@@ -258,8 +258,8 @@ run-time library (`lib_src/vla_alloc.c`, in `libC.a`, which the Path B tests alr
 also frees allocations made dead by a `longjmp`. This is what the earlier note below asked for: a scope-exit marker.
 Probe: `tests/pathb-qbe/cases/vla_scope.cpp` counts the live allocations with `__vla_number_of_active_allocations()`
 after blocks, nested blocks, loops with `break`/`continue`, a backward and a forward `goto`, early `return`, `switch`,
-recursion, large blocks in a loop and a function whose destructor runs next to a VLA. Limits: the pool is a single
-global (the runtime says it is not thread safe), and each VLA costs two calls and a `malloc`ed block instead of a
+recursion, large blocks in a loop and a function whose destructor runs next to a VLA. EDG's pool is a single
+global without a lock, so `libnfcxxld.a` now has its own, one per thread (`be/nfcxx_vla.c`), which is linked first. Limit: each VLA costs two calls and a `malloc`ed block instead of a
 `sub rsp`. `be/nfcxx_ir.c` keeps the code for the unlowered configuration under `#if !LOWER_VARIABLE_LENGTH_ARRAYS`.
 
 **Unlowered configuration (`vlaalloc`).** `(vlaalloc $"slot" BYTES)`: allocate `BYTES` bytes of dynamic stack storage,

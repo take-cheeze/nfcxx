@@ -912,6 +912,7 @@ void mrbbc_symtab_extra(long total);
 /* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */
 /* --static-mixins: a computed send of include, extend or prepend is refused */
 void mrbbc_static_mixins(void);
+void mrbbc_core_first_name(const char *name);
 void mrbbc_static_names_init(const char *const *names, long n);
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw);
 int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw);
@@ -1567,7 +1568,8 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
                         MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH,
                         MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE,
-                        MRBBC_CX_INSTANCE_VARIABLES, MRBBC_CX_REMOVE_CONST, MRBBC_CX_CONSTANTS };
+                        MRBBC_CX_INSTANCE_VARIABLES, MRBBC_CX_REMOVE_CONST, MRBBC_CX_CONSTANTS,
+                        MRBBC_CX_RESULT /* StopIteration#result */ };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

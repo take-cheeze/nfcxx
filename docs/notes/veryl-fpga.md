@@ -114,6 +114,26 @@ printed before in them; the firmware now waits for the port before it times some
 `CPU=1 tests/veryl/litex/run.sh` runs the same firmware in Verilator on this SoC with a model of the SDRAM, in under a minute. Its
 times are within 4% of the board's.
 
+### The digit classifier in the SoC
+
+`MNIST=DIR` with `CPU=1` or `TTY=` runs the 784-32-10 int8 classifier of `tests/veryl/onnx/mnist_model.py` on this SoC instead of
+those kernels (`tests/veryl/litex/digits.cpp`). Its weights and tables are copied from the SDRAM into block RAM once, then each
+image is copied in and its answer out by the kernel. On the board 1000 images of the test set give onnxruntime's answers in every
+byte (966 digits right). In cycles of the 48 MHz clock, for one image:
+
+| | Cycles | Time |
+| --- | --- | --- |
+| the kernel with 8 products a cycle | 3248 | 67.7 us |
+| with its copies and the CPU starting it | 3521 | 73.4 us |
+| the same C++ on the CPU | 430,000 to 468,000 | 9 to 10 ms |
+
+With 4 products a cycle it is 6660 with the copies, in the simulation. The one with 8 takes 12,453 LUT4 with the SoC, 44 of 46 block
+RAMs, 24 MULT18X18 and 8 MULT9X9. The estimate is 61 to 62 MHz; it leaves the multipliers out, as nextpnr 0.11.1 has no timing for them.
+
+It only just fits its block RAMs. The weights are 3136 rows of 64 bits, which take 16 block RAMs, as 4096 rows would. `add_kernel`
+now knows how many elements each memory has (the second line of a generated file) and puts up to 128 rows beyond a multiple of 1024
+into LUTs, which leaves 12. The SoC's own RAM is 4 KiB here instead of 8, which saves 2 more.
+
 The SDRAM's pins have no timing constraints in LiteX's SoC with these tools, and their flip-flops end up anywhere on the chip, up
 to 63 tiles from the pin. Of 12 placements of one netlist three did not pass the BIOS's memory test, one of them with a single
 wrong word of 524288. `SEED=N` for `run.sh` tries another, and `run.sh` says so when it happens.
