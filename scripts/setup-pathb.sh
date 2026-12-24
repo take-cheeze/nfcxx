@@ -151,6 +151,11 @@ edit.call("decls.c", [
   # a definition after `threadprivate` of its declaration has no `thread_local`
   ["    if (variable_ptr->is_thread_local !=\n", "    if (!nfcxx_omp_thread_marked(variable_ptr, 0) && variable_ptr->is_thread_local !=\n", 1],
   ["      if (var->is_thread_local !=\n", "      if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
+# not OpenMP: EDG defines __x86_64__ itself where TARG_SUPPORTS_X86_64 is set, which it is on every host (below). On an arm64 host
+# the macros are the host's (section 3), and --target=linux_x86_64 has __x86_64__ in its own table.
+edit.call("sys_predef.c", [
+  [/(?<=^  \} else if \(targ_supports_x86_64\) \{\n)/, "#if !defined(__aarch64__) /* nfcxx */\n", 1],
+  [/^(?=  \} else \{\n    \/\* No macro definitions for the default \(32-bit version of the x86\n)/, "#endif /* !defined(__aarch64__) */\n", 1]])
 # whether objects of a class are copied by code (nfcxx_omp_class_marked)
 edit.call("class_decl.c", [
   [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#define NFCXX_OMP_CLASSES 1\n#{inc}), 1],
@@ -301,6 +306,27 @@ rm -rf "$base"; cp -r "$src/bases/docker/dev-env/gcc" "$base"
 # The base's include/ is a relative symlink into the submodule; cp -r copies the link text, which would dangle
 # from build/pathb. Point it at the submodule absolutely.
 rm -rf "$base/include"; ln -s "$src/include_c++" "$base/include"
+# The base's predefined macros are a dump of an x86-64 GCC. On an arm64 host drop the x86-only ones (__x86_64__, __SSE2__, ...)
+# and take the host compiler's own (__aarch64__, __ARM_*; on macOS __arm64__ too), as setup-edg.sh does for Linux. With the x86
+# ones a program compiled its x86 code, and Apple's headers gave stat the x86-64 symbol stat$INODE64, which arm64 does not have.
+# Not __ARM_NEON and the optional __ARM_FEATURE_* (crypto, dot product, ...): code under them includes <arm_neon.h> or
+# <arm_acle.h>, whose builtin types EDG does not know, and without them it takes its portable path. __CHAR_UNSIGNED__
+# is arm64 Linux's (scripts/pathb-cc.rb has the code follow it); Apple's plain char is signed.
+case "$emscripten-$(uname -m)" in
+  0-aarch64|0-arm64)
+    pm=$base/lib/predefined_macros.txt
+    x86_names='__FXSR__|__MMX_WITH_SSE__|__MMX__|__SEG_FS|__SEG_GS|__SSE2_MATH__|__SSE2__|__SSE_MATH__|__SSE__|__amd64|__amd64__|__code_model_small__|__k8|__k8__|__x86_64|__x86_64__|__SIZEOF_FLOAT80__|__i386__|__i386'
+    { grep '^#' "$pm"
+      awk -v x="^($x86_names)\$" '!/^#/ && $3 !~ x' "$pm"
+      cc -dM -E -x c++ /dev/null | grep -E '^#define __(aarch64|AARCH64|arm64|ARM_|ARM64_)[A-Za-z0-9_]* ' |
+        grep -vE '^#define (__ARM_NEON|__ARM_ACLE|__AARCH64_SIMD__|__ARM_STATE_|__ARM_FEATURE_)' | sed 's/^#define /gnu no  /'
+      cc -dM -E -x c++ /dev/null | grep -E '^#define __(ARM_FEATURE_(CLZ|FMA|IDIV|NUMERIC_MAXMIN|UNALIGNED)|CHAR_UNSIGNED__) ' | sed 's/^#define /gnu no  /'
+      # libstdc++ has std::abs, std::sqrt, ... of _Float128 where glibc's *f128 functions are known to exist (its os_defines.h: x86,
+      # not arm64) or where long double is binary128 (by __LDBL_MANT_DIG__, which is x87's here: docs/notes/pathb-longdouble.md,
+      # 8.6). glibc has the functions on arm64 too.
+      if [ "$(uname -s)" = Linux ]; then echo 'gnu no  _GLIBCXX_HAVE_FLOAT128_MATH 1'; fi
+    } > "$pm.new" && mv "$pm.new" "$pm" ;;
+esac
 # mingw64 (--target=mingw64, Path B for Windows x64): MinGW-w64 gcc's predefined macros (scripts/win-predef.rb), as in
 # scripts/setup-edg.sh; without MinGW the target has no table and pathb-dump refuses it.
 if command -v x86_64-w64-mingw32-gcc >/dev/null; then

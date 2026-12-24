@@ -54,6 +54,9 @@ module PathbOptions
                       "-fno-stack-protector" => nil }.freeze
   AUTO_INIT = %w[-ftrivial-auto-var-init=zero -ftrivial-auto-var-init=pattern -ftrivial-auto-var-init=uninitialized].freeze
 
+  # whether plain char is signed (without one: the ABI's choice, unsigned on arm64 Linux; scripts/pathb-cc.rb)
+  CHAR_SIGN = %w[-fsigned-char -funsigned-char -fno-signed-char -fno-unsigned-char].freeze
+
   def stack_protector_host?
     `uname -s`.chomp == "Linux" && %w[x86_64 aarch64].include?(`uname -m`.chomp)
   end
@@ -85,6 +88,8 @@ module PathbOptions
     out << "--stack-protector=#{STACK_PROTECTOR[guard]}" if guard && STACK_PROTECTOR[guard] && stack_protector_host?
     init = options.reverse.find { |x| AUTO_INIT.include?(x) }
     out << init if init
+    sign = options.reverse.find { |x| CHAR_SIGN.include?(x) }
+    out << sign if sign
     trapv = options.reverse.find { |x| x == "-ftrapv" || x == "-fno-trapv" }
     out << "--overflow=trap" if trapv == "-ftrapv"
     out << "--openmp" if openmp?(options)
@@ -128,7 +133,7 @@ module PathbOptions
   def verdict(option)
     return :ok unless option.start_with?("-f") || option.start_with?("--")
     return :refuse if match?(REFUSED, option)
-    return :ok if AUTO_INIT.include?(option)
+    return :ok if AUTO_INIT.include?(option) || CHAR_SIGN.include?(option)
     return option == "-fno-stack-protector" || stack_protector_host? ? :ok : :ignored if STACK_PROTECTOR.key?(option)
     return :ok if match?(OK, option) || (option == "-fopenmp" && stack_protector_host?)
 

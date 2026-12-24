@@ -285,6 +285,10 @@ scalars, aggregates and results it has).
   `long double` through `...` is refused by name (`call of a variadic function defined here with a long double argument`,
   or `... that returns long double`). The x86 path has no such refusal: its variadic results go through a leading pointer.
 
+- `va_arg(ap, long double)` in a function defined here goes through the helper `__nfcxx_ld_vaarg`, which takes the address of
+  the `va_list`: AAPCS64's is a struct, so a helper with a `va_list` parameter moved only its own copy on, and each `va_arg`
+  read the same argument.
+
 ### 8.5 The pruner and the IR optimizer
 
 An x87 thunk names the function it reaches (`F`, `__nfcxx_ldr_F`, `__nfcxx_x87c_F`, `__nfcxx_x87cv_F_A...`), and once the

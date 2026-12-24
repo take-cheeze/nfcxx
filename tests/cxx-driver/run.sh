@@ -611,5 +611,79 @@ printf '#include "value.h"\nint main() { return VALUE; }\n' > "$f17/m.cpp"; prin
 check "options: -IDIR.c is no source (C++)" sh -c "'$nfcxx' -I'$f17/inc.c' '$f17/m.cpp' -o '$f17/m' && '$f17/m'"
 check "options: -IDIR.c is no source (C)" sh -c "'$nfcxx' -I'$f17/inc.c' '$f17/m.c' -o '$f17/mc' && '$f17/mc'"
 
+# 18. Path B's program is one for this machine: the macros that say which, and the sign of plain char, at run time and in a constant
+# expression, are the host compiler's; -fsigned-char and -funsigned-char change both. (stat: its symbol on macOS depends on the macros)
+if [ "$NFCXX_BACKEND" = pathb ]; then
+  cat > "$tmp/src/host.cpp" <<'EOC'
+#include <climits>
+#include <cstdio>
+#include <limits>
+#include <sys/stat.h>
+static const char table[2] = {(char)200, 'a'};
+template <class T> bool negative(T x) { return x < 0; }
+int main(int argc, char **) {
+#ifdef __x86_64__
+  std::printf("x86_64 ");
+#endif
+#ifdef __SSE2__
+  std::printf("sse2 ");
+#endif
+#ifdef __aarch64__
+  std::printf("aarch64 ");
+#endif
+#ifdef __arm64__
+  std::printf("arm64 ");
+#endif
+#ifdef __CHAR_UNSIGNED__
+  std::printf("char_unsigned ");
+#endif
+  volatile char v = (char)(199 + argc); constexpr char k = (char)200; struct { char c : 8; } s; s.c = v;
+  std::printf("%d %d %d %d %d %d ", v, k, s.c, table[0], CHAR_MIN, std::numeric_limits<char>::is_signed);
+  std::printf("%d %d %d %.1f ", v / 3, v >> 1, negative((char)v), (double)v);
+  struct stat st; std::printf("%d\n", stat("/", &st) == 0 && S_ISDIR(st.st_mode));
+}
+EOC
+  for o in "" -fsigned-char -funsigned-char; do
+    want=$(c++ -std=c++17 -w $o "$tmp/src/host.cpp" -o "$tmp/hostc" && "$tmp/hostc")
+    out=$("$nfcxx" -std=c++17 $o "$tmp/src/host.cpp" -o "$tmp/host" 2>&1); got=$("$tmp/host")
+    if [ -n "$want" ] && [ "$got" = "$want" ] && ! grep -q "unknown option" <<<"$out"; then ok "pathb: the host's macros and plain char ${o:-by default} ($got)"
+    else bad "pathb: the host's macros and plain char ${o:-by default}" "got $got, want $want; $out"; fi
+    rm -f "$tmp/host" "$tmp/hostc"
+  done
+fi
+
+# 19. va_arg of a long double: from registers and from the stack, through a va_list that is copied or passed on (arm64 Linux: calls with
+# a long double are opt-in, and only of a variadic function of another unit)
+if [ "$NFCXX_BACKEND" = pathb ] && [ "$(uname -s)" = Linux ]; then
+  cat > "$tmp/src/va1.cpp" <<'EOC'
+#include <cstdarg>
+static void take(va_list a, long double *p) { *p = va_arg(a, long double); }
+int sum(int n, ...) {
+  va_list a, b; va_start(a, n); long double s = 0; int i;
+  for (i = 0; i < n / 2; i++) s += va_arg(a, long double) * (i + 1);
+  va_copy(b, a);
+  for (; i < n; i++) s += va_arg(a, long double) * (i + 1);
+  long double x; take(b, &x); va_end(a); va_end(b);
+  return (int)(s * 10 + x);
+}
+int mixed(int n, ...) {
+  va_list a; va_start(a, n); long s = 0;
+  while (n--) { s = s * 3 + va_arg(a, int); s += (long)va_arg(a, long double); s += (long)va_arg(a, double); }
+  va_end(a); return (int)s;
+}
+EOC
+  cat > "$tmp/src/va2.cpp" <<'EOC'
+#include <cstdio>
+int sum(int n, ...); int mixed(int n, ...);
+int main() {
+  int a = sum(4, 1.0L, 2.0L, 3.0L, 4.0L), b = sum(11, 1.0L, 2.0L, 3.0L, 4.0L, 5.0L, 6.0L, 7.0L, 8.0L, 9.0L, 10.0L, 11.0L);
+  std::printf("%d %d %d\n", a, b, mixed(5, 1, 2.0L, 3.0, 4, 5.0L, 6.0, 7, 8.0L, 9.0, 10, 11.0L, 12.0, 13, 14.0L, 15.0));
+}
+EOC
+  want=$(g++ "$tmp/src/va1.cpp" "$tmp/src/va2.cpp" -o "$tmp/vac" && "$tmp/vac")
+  out=$(NFCXX_LONG_DOUBLE_ABI=aarch64 "$nfcxx" -O2 "$tmp/src/va1.cpp" "$tmp/src/va2.cpp" -o "$tmp/va" 2>&1); got=$("$tmp/va")
+  if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "pathb: va_arg of a long double ($got)"; else bad "pathb: va_arg of a long double" "got $got, want $want; $out"; fi
+fi
+
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]
