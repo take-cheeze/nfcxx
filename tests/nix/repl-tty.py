@@ -1,8 +1,8 @@
 # "nix repl" on a terminal: python3 repl-tty.py NFCNIX. Types keys and prints what the evaluations print.
 import os
 import pty
-import re
 import select
+import signal
 import sys
 
 pid, fd = pty.fork()
@@ -14,6 +14,7 @@ def until(what):   # reads up to WHAT, at most for 20 s
     got = ""
     while what not in got:
         if not select.select([fd], [], [], 20)[0]:
+            os.kill(pid, signal.SIGTERM)
             sys.exit(f"no {what!r} in {got!r}")
         try:
             got += os.read(fd, 65536).decode(errors="replace")

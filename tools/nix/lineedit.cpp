@@ -68,7 +68,8 @@ struct Raw {
     t.c_cc[VMIN] = 1, t.c_cc[VTIME] = 0;
     tcsetattr(0, TCSADRAIN, &t);
   }
-  ~Raw() { tcsetattr(0, TCSADRAIN, &was); }
+  ~Raw() { end(); }
+  void end() { tcsetattr(0, TCSADRAIN, &was); }
 };
 int width() {
   winsize w{};
@@ -206,7 +207,8 @@ std::optional<Str> LineEditor::edit(const Str &prompt) {
     switch (c) {
       case -1: return out("\n"), std::nullopt;
       case '\r': case '\n':
-        p = s.size(), show(), out("\n");
+        p = s.size(), show();
+        raw.end(), out("\n");   // in this order: from the new line on Control-C is a signal
         return s;
       case ctrl('c'):
         out("^C\n"), interrupted = true;

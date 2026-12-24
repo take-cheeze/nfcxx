@@ -141,7 +141,7 @@ has "repl of a flake" $'v, t' "$($N repl . <<< 'v' 2>&1 | sed 's/t, v/v, t/')"
 has "repl of a file, --argstr" '"7"' "$($N repl -f repl.nix --argstr x 7 <<< 'x' 2>&1)"
 if command -v python3 >/dev/null; then
   eq "repl on a terminal" $'2\n"a-b"\n2\n"éx本"\n7\n"a-b"\nerror: interrupted by the user\n0' \
-     "$(LC_ALL=C.UTF-8 python3 $t/repl-tty.py $N 2>&1 | sed '/^$/d')"
+     "$(ulimit -v 6000000; LC_ALL=C.UTF-8 python3 $t/repl-tty.py $N 2>&1 | sed '/^$/d')"
 fi
 cd $tmp
 
@@ -640,7 +640,7 @@ fi
 # --- bundle, fetchClosure, fingerprints, the old commands ---------------------------------------------------------------
 eq "bundle, fetchClosure, fingerprints and the old commands are stock Nix's" "$(cat $t/misc.expected)" "$(mkdir $tmp/misc; cd $tmp/misc; $t/misc.sh $N 2>&1)"
 cd $tmp/misc
-eq "the old commands: through nfcxx" "hi hi" "$(cat $($root/nfcxx nix-build --no-out-link one.nix 2>&1)) $(cat $($root/nfcxx nix nix-build --no-out-link one.nix 2>&1))"
+eq "the old commands: through nfcxx" "hi hi" "$(cat $NFCXX_NIX_STORE$($root/nfcxx nix-build --no-out-link one.nix 2>&1)) $(cat $NFCXX_NIX_STORE$($root/nfcxx nix nix-build --no-out-link one.nix 2>&1))"
 mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage; do ln -s $N bin/$c; done
 eq "the old commands: links of their names" "$($N nix-build --no-out-link one.nix 2>&1) 5" "$(bin/nix-build --no-out-link one.nix 2>&1) $(bin/nix-instantiate --eval -A n 2>&1)"
 for l in "nix-store --tree" "nix-store --import" "nix-instantiate --parse one.nix" "nix-prefetch-url -A x" "nix-prefetch-url mirror://gnu/x" "nix-build --hash-algo md5"; do

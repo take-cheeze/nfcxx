@@ -368,8 +368,7 @@ struct Repl {
 
 int repl(const Strs &installables, bool fileOrExpr, const ReplHooks &h) {
   Repl r(h);
-  auto guard = [&](const std::function<void()> &f) {
-    interrupted = 0;
+  auto guard = [&](const std::function<void()> &f) {   // a Control-C from just before F counts
     try {
       f();
     } catch (std::exception &e) {
