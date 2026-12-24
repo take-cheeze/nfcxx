@@ -188,6 +188,7 @@ struct Array : Object {
   std::vector<Value> elems;
   bool sparse = false;  // some index properties are in `props`: accessors, or data with attributes
   bool frozen = false;  // Object.freeze: the elements and the length are read-only
+  bool fixed_len = false;  // the length is read-only: no element past it can be added
   bool sealed = false;  // Object.seal: the elements cannot be deleted
 };
 
@@ -248,7 +249,7 @@ enum Op : std::uint8_t {
   X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE) X(GET_HELPER) X(CHECK_ITER_RESULT) \
   X(ITER_OPEN) X(ITER_STEP) X(ITER_REST) X(ITER_DONE) X(ITER_CLOSE) X(NEW_REGEX) X(GEN_START) X(DIRECT_EVAL) X(HAS_WITH) X(TO_OBJECT) \
   X(ADELEG_CALL) X(ADELEG_END) X(ADELEG_CAUGHT) \
-  X(JF_LT) X(JF_LE) X(JF_GT) X(JF_GE) X(INC_LOCAL) X(INC_CELL) X(TO_KEY)                                                      \
+  X(JF_LT) X(JF_LE) X(JF_GT) X(JF_GE) X(INC_LOCAL) X(INC_CELL) X(TO_KEY) X(GDECL) X(INIT_LEX) X(IS_THROW) X(DELETE_GLOBAL)                                                      \
   /* Fused pairs (Compiler::fuse): the first instruction of a pair, rewritten to do the work of both when that needs no  \
      more than a look at the operands; the second one stays where it was and is skipped then, and run as it is otherwise. */ \
   X(PUT_LOCAL) X(GET_LOCAL2) X(LOCAL_PROP) X(LOCAL_METHOD) X(THIS_PROP)                                                      \
@@ -287,12 +288,14 @@ struct FuncProto : GcObj {
   bool strict = false;
   bool is_script = false;
   bool is_generator = false, is_async = false;
+  bool plain = false;  // PLAIN_CALL
   // A call written `eval(...)`: the variables in scope there, for the code a direct eval compiles against them.
   struct EvalSite {
     std::vector<int> names;        // consts
     std::vector<UpvalDesc> where;  // each name's cell: a local slot of this function, or one of its upvalues
     std::vector<std::uint8_t> kinds;
     bool global_code = false, in_function = false, super_prop = false;
+    std::unordered_map<std::u16string, FuncProto*> cache;  // EVAL_CACHE: what the site has evaluated, compiled (a damage formula, over and over)
     std::vector<int> param_names;  // a site in a parameter's default: the names a `var` of the eval may not take
   };
   std::vector<EvalSite> eval_sites;
@@ -335,6 +338,10 @@ struct Function : Object {
 enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF };
 
 // A compiled regular expression (nfcast_js_regex.cpp).
+// The most elements an array holds (dense: 1 GB of them): more is a RangeError, not a failed allocation.
+constexpr std::uint32_t kMaxElems = 1u << 26;
+constexpr std::size_t kMaxStr = std::size_t(1) << 28;  // a string's length
+
 struct RegexProg;
 // Null with ERR set when PATTERN / FLAGS is not a regular expression.
 RegexProg* regex_compile(const std::u16string& pattern, const std::u16string& flags, std::string& err);
@@ -376,6 +383,10 @@ struct RegexObj : Object {
   Str *source = nullptr, *flags = nullptr;
 };
 
+// What OP_GDECL does with a top-level name of a script (GlobalDeclarationInstantiation): first the checks of every name,
+// then the bindings.
+enum GlobalDecl { GD_CHECK_LEX, GD_CHECK_VAR, GD_CHECK_FUNC, GD_LET, GD_CONST, GD_VAR, GD_EVAL_VAR, GD_ANNEX_B, GD_EVAL_ANNEX_B };
+
 // A generator, or the activation of an async function: its frame while it is not running.
 enum GenState : std::uint8_t { G_START, G_SUSPENDED, G_RUNNING, G_DONE };
 
@@ -391,6 +402,7 @@ struct GenObj : Object {
   Value thisv, new_target;
   GenState state = G_START;
   bool is_async = false;    // an async function: `await` suspends it, its completion settles `resolve` / `reject`
+  bool raw = false;         // what yield* passes on is the delegate's own result object
   bool delegating = false;  // suspended in yield*: the delegate is the top of `stack`
   int delegate_exit = 0;
   Value ret;                // the value of a return() making its way out through finally blocks
@@ -513,6 +525,10 @@ struct StateImpl {
   // THROWER: %ThrowTypeError%, and the accessor made of it that every strict arguments object has as `callee`.
   Function* thrower = nullptr;
   Accessor* thrower_acc = nullptr;
+  // SCRIPT_LEX: the scripts' top-level let, const and class: names all scripts see that are not the global object's
+  // properties. A value still uninit is in its dead zone; a const has no P_WRITABLE. Entries are never removed.
+  Object* lexicals = nullptr;
+  Object* array_fn = nullptr;  // the Array constructor
   Value array_values;  // Array.prototype.values, an arguments object's Symbol.iterator
   bool compiling_prelude = false;  // see DIRECT_CALL (nfcast_js_compile.cpp)
   // PLAIN_PROTOS: whether Array.prototype and Object.prototype have no indexed property, so that a store to an
@@ -520,6 +536,7 @@ struct StateImpl {
   std::uint32_t objproto_gen = 1, objproto_seen = 0;
   bool objproto_indexed = false;
   bool plain_protos();
+  bool global_decl(Str* name, int what);  // GlobalDecl
   Str *a_caller = nullptr, *a_arguments = nullptr;
   // what generator, async and async generator functions inherit from (%GeneratorFunction.prototype% and the like)
   Object *generator_function_proto = nullptr, *async_function_proto = nullptr, *async_generator_function_proto = nullptr;
@@ -536,7 +553,7 @@ struct StateImpl {
   Str *a_length, *a_prototype, *a_constructor, *a_name, *a_message, *a_stack, *a_toString, *a_valueOf, *a_next, *a_done,
       *a_value, *a_get, *a_set, *a_enumerable, *a_configurable, *a_writable, *a_empty, *a_undefined, *a_null, *a_true,
       *a_false, *a_object, *a_function, *a_number, *a_string, *a_boolean, *a_symbol, *a_callee, *a_toJSON, *a_proto,
-      *a_index, *a_input, *a_cause, *a_join;
+      *a_index, *a_lastIndex, *a_groups, *a_input, *a_cause, *a_join;
 
   // ---- nfcast_js_obj.cpp: heap, strings, properties, conversions ----
   void link(GcObj* o, GcKind k);
@@ -639,7 +656,7 @@ struct StateImpl {
   // Defines or redefines an own property (Object.defineProperty without the validation of the old attributes).
   bool define_own(Object* o, const Key& k, Value v, std::uint8_t flags);
   bool own_keys(Object* o, std::vector<Value>& out, bool only_enumerable, bool strings, bool symbols);  // false: a proxy's trap threw
-  bool set_array_length(Array* a, Value v);
+  bool set_array_length(Array* a, Value v, bool& ok);  // OK: false when it had to stop at an element that cannot go, or is read-only
   Object* proto_of(Value v);  // where the lookup of a primitive's properties starts; null for undefined / null
 
   // Conversions; a bool result is false when JavaScript threw.
@@ -689,13 +706,13 @@ struct StateImpl {
 
   // ---- nfcast_js_compile.cpp ----
   // The script's code, or null with the SyntaxError pending.
-  FuncProto* compile(std::string_view src, std::string_view filename);
+  FuncProto* compile(std::string_view src, std::string_view filename, bool is_eval = false);
   std::vector<Module*> modules;  // every module loaded (nfcast_js_module.cpp), kept for the State's life
   void mark_modules();
   void free_modules();
   bool compile_module(std::string_view src, std::string_view filename, Ast& ast, ModuleCode& out);
   // The code of a direct eval at SITE of CALLER: a function whose upvalues are the site's variables, in the site's order.
-  FuncProto* compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site);
+  FuncProto* compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site, bool& keep);
 
   // ---- nfcast_js_vm.cpp ----
   void ensure_stack();
@@ -746,6 +763,12 @@ void init_lib_module(StateImpl& I);
 // nfcast_js_unicode.cpp: the data of \p{...}, present when built with naraku's tables.
 bool unicode_tables();
 bool unicode_property(const std::string& name, std::vector<std::pair<std::uint32_t, std::uint32_t>>& out);
+bool unicode_string_property(const std::string& name, std::vector<std::u32string>& out);
+bool unicode_id(std::uint32_t c, bool start);
+std::uint32_t regex_canon(std::uint32_t c, bool unicode);
+const std::vector<std::pair<std::uint32_t, std::uint32_t>>& regex_case_pairs(bool unicode);
+std::u16string string_to_case(const std::u16string& s, bool upper);
+bool unicode_normalize(const std::u16string& s, bool compat, bool composed, std::u16string& out);
 // nfcast_js_regex.cpp: RegExp (after the generics object exists).
 void init_lib_regex(StateImpl& I);
 // nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.

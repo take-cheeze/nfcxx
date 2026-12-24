@@ -32,5 +32,19 @@ for b in $backends; do
   "$tmp/d-$b" > "$tmp/run-$b" 2>&1; got=$?
   if [ $got -eq 2 ]; then echo "ok   $b doctest"; else
     echo "FAIL $b doctest: want 2 got $got"; tail -5 "$tmp/run-$b"; fail=1; fi
+  [ "$b" = pathb ] || continue
+  # with a second unit, -flto and -flto=thin (docs/notes/pathb-lto.md): two test cases more, and the same two failures
+  pids=()
+  for u in main unit2; do
+    NFCXX_BACKEND=$b "$root/nfcxx" -flto -I"$src" -c "$root/tests/realworld/doctest_$u.cpp" -o "$tmp/$u.o" 2>"$tmp/$u.err" & pids+=($!)
+  done
+  for p in "${pids[@]}"; do wait "$p" || { echo "FAIL $b doctest -flto: compile: $(grep -h -m1 error "$tmp"/*.err)"; fail=1; }; done
+  cases() { sed -n 's/.*test cases: *\([0-9]*\).*/\1/p' "$1"; }
+  for l in -flto -flto=thin; do
+    out=$(NFCXX_BACKEND=$b NFCXX_LTO_VERBOSE=1 "$root/nfcxx" $l "$tmp/main.o" "$tmp/unit2.o" -o "$tmp/d$l" 2>&1)
+    "$tmp/d$l" > "$tmp/run$l" 2>&1; got=$?
+    if [ $got -eq 2 ] && [ "$(grep -c ': merged$\|: compiled with its imports$' <<<"$out")" = 2 ] && [ "$(cases "$tmp/run$l")" = $(($(cases "$tmp/run-$b") + 2)) ]; then echo "ok   $b doctest $l (2 units)"
+    else echo "FAIL $b doctest $l: want 2 got $got"; tail -5 <<<"$out"; tail -5 "$tmp/run$l"; fail=1; fi
+  done
 done
 exit $fail

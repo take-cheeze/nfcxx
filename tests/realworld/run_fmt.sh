@@ -10,6 +10,8 @@
 #   compiled the library sources src/format.cc and src/os.cc are #included at the end of the program
 #            (-DFMT_COMPILED_UNITY), so the non-header-only configuration (extern templates, explicit
 #            instantiations, fmt::output_file on POSIX) is built without a second translation unit.
+# On Path B the compiled mode is also built with the program and the two library sources as three units, with -flto and
+# -flto=thin (docs/notes/pathb-lto.md).
 #   NFCXX_BACKEND=gcc|pathb|qbe   (default: gcc and pathb)
 #   FMT_MODES="header compiled"   (default: both)
 # Decision: {fmt} is checked on the gcc backend and on Path B (nfcxx's own IR -> SSA -> QBE, NFCXX_BACKEND=pathb). Path B builds
@@ -54,6 +56,18 @@ for m in $modes; do
     if cmp -s "$tmp/host-$m.out" "$tmp/run-$b-$m.out"; then
       echo "ok   $b fmt $m ($(wc -l < "$tmp/host-$m.out") lines match host $host)"
     else echo "FAIL $b fmt $m: output differs from host"; diff "$tmp/host-$m.out" "$tmp/run-$b-$m.out" | head -10; fail=1; fi
+    [ "$b" = pathb ] && [ "$m" = compiled ] || continue
+    pids=()
+    for u in "$main" "$src/src/format.cc" "$src/src/os.cc"; do
+      NFCXX_BACKEND=$b "$root/nfcxx" -flto "${defs[@]}" -DFMT_SEPARATE_UNITS -I"$src/include" -I"$src/src" -c "$u" -o "$tmp/$(basename "$u").o" 2>"$tmp/$(basename "$u").err" & pids+=($!)
+    done
+    for p in "${pids[@]}"; do wait "$p" || { echo "FAIL $b fmt -flto: compile: $(grep -h -m1 error "$tmp"/*.err)"; fail=1; }; done
+    for l in -flto -flto=thin; do
+      out=$(NFCXX_BACKEND=$b NFCXX_LTO_VERBOSE=1 "$root/nfcxx" $l "$tmp/fmt_main.cpp.o" "$tmp/format.cc.o" "$tmp/os.cc.o" -o "$tmp/f$l" 2>&1)
+      TMPDIR=$tmp "$tmp/f$l" > "$tmp/run$l.out" 2>&1; got=$?
+      if [ $got -eq 0 ] && [ "$(grep -c ': merged$\|: compiled with its imports$' <<<"$out")" = 3 ] && cmp -s "$tmp/host-$m.out" "$tmp/run$l.out"; then echo "ok   $b fmt $l (3 units)"
+      else echo "FAIL $b fmt $l: exit $got"; tail -5 <<<"$out"; diff "$tmp/host-$m.out" "$tmp/run$l.out" | head -5; fail=1; fi
+    done
   done
 done
 exit $fail

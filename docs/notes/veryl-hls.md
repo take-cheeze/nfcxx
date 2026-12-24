@@ -27,6 +27,10 @@ tests/veryl/hls/run.sh                             # simulation against the host
 - In a pipeline a product of two variables has registers before and after the multiplier, two more stages. An iteration
   still starts every cycle, but each entry to the loop costs two cycles more. `--mult-registers=1` leaves out the ones
   before, `0` both. A loop where the product feeds its own next iteration's operands gets none.
+- A product with a constant is up to three shifted copies added or subtracted, if that is enough; else, as a product of two
+  variables, a DSP block.
+- An addition whose operands have no bit in common that may be 1 is an "or" (the steps of a binary search), `a <= b` is
+  `!(b < a)`, one carry chain instead of two, and the end of a loop is tested on the counter before its addition.
 - A pointer parameter `p` is a memory port (`o_p_addr`, `i_p_rdata`, `o_p_we`, `o_p_wdata`) on a synchronous RAM of
   `--depth` elements outside the module (`--depth=64,w=1024` gives `w` another size). An index outside it stops the module with `o_error`.
 - `--unroll=N` writes out each innermost loop that always runs the same number of times, at most N (not the loops around
@@ -203,12 +207,13 @@ and 9696 in int8. On the board at 72 MHz, all 10000 give what onnxruntime gives,
 | 8 | 3355 | 46.6 us |
 
 With idle iterations the second layer is flattened too, and 8 take 3247 cycles. All 10000 images give onnxruntime's output
-at 72 MHz (45.1 us). At 81 MHz it depends on the placement: with `veryl-build.rb`'s (nextpnr's default seed) the board
-stopped answering within the first few hundred images, in three runs of three, and with `--seed 2`, placed by hand, all
-10000 were right (40.1 us). Simulation gives all 10000. nextpnr has no timing for the multipliers, so its estimate does not
-tell these apart. The likely path, not yet proven by a fix: the address arithmetic has multiplications by a constant
-(`j * 784`), which Yosys puts into DSP blocks between a counter and a block RAM's address, in one cycle. A nextpnr with
-multiplier delays added rates that design at 71.7 MHz, where 0.11.1 passed it at 81. The kernel before idle iterations passed all 10000 at 81 MHz (3355 cycles, 41.4 us).
+at 72 MHz (45.1 us). At 81 MHz it stopped answering
+within the first few hundred images, in three runs of three with `veryl-build.rb`'s placement (nextpnr's default seed), and
+passed with `--seed 2`. The address arithmetic multiplied by a constant (`j * 784`) in DSP blocks, between a counter and a
+block RAM's address in one cycle, and nextpnr 0.11.1 has no timing for those. With multiplier delays added to nextpnr that
+design was at 71.7 MHz. The generator now writes a product with a constant as up to three shifted copies added or subtracted:
+79.5 MHz in the same estimate, 4 DSP blocks fewer, and two runs of all 10000 images at 81 MHz with the default seed were right
+(40.1 us an image). One placement was tried on the board. The kernel before idle iterations passed all 10000 at 81 MHz (3355 cycles, 41.4 us).
 
 The time is the kernel's alone. 10000 images took about 5 minutes, with the build, nearly all of it the UART.
 (1 and 4 were run on 200 images each, 196 right.)
@@ -221,6 +226,21 @@ synchronous: `dot` 103 to 139 MHz, `matmul` 92 to 136, `fir` 93 to 117, the clas
 Every kernel here passed on the board at 81 MHz with it, the ONNX models and the classifier too (100 to 200 inputs each, the
 classifier with 8 products a cycle all 10000; but see its placement note above). `dot`, `mix`, `fir`, `matmul` and `pipe` also pass at 99 MHz. The MHz in the tables above
 are from before. LiteX's build still has the asynchronous one.
+
+### The longest path of the ONNX models
+
+It is a step of the search: the table's block RAM (2.3 ns), a 32-bit comparison and the next address, in one cycle. With the
+three rewrites above (or, one carry chain, loop end), the MHz that nextpnr with multiplier delays gives the classifier for
+seeds 1 to 3:
+
+| Products a cycle | Before | After |
+| --- | --- | --- |
+| 8 | 79.5, 74.1, 81.4 | 87.6, 87.4, 88.1 |
+| 1 | 87.4 (seed 1 only) | 92.2, 97.7, 99.4 |
+
+"After" was placed for 99 MHz and "before" for 81.
+On the board all kernels pass at 81 MHz, the one with 8 products a cycle on all 10000 images, and the one with 1 passes at
+99 MHz (1000 images, 257 us each).
 
 ## Aliasing
 

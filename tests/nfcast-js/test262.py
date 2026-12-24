@@ -8,8 +8,7 @@ DRIVER is the built tests/nfcast-js/driver (NFCAST_JS_KEEP=dir tests/nfcast-js/r
 the share passing per directory; --out writes each file's verdict. A test that needs a host hook the driver has not
 ($262.createRealm, $262.agent) is listed apart, as not measurable. Not part of run.sh: test262 is not vendored.
 """
-import argparse, collections, json, os, re, resource, subprocess, sys, tempfile
-from concurrent.futures import ThreadPoolExecutor
+import argparse, collections, functools, json, multiprocessing, os, re, signal, subprocess, sys, tempfile
 
 META = re.compile(r'/\*---(.*?)---\*/', re.S)
 
@@ -34,12 +33,22 @@ def meta_of(src):
     return {'includes': items('includes'), 'flags': items('flags'), 'features': items('features'), 'negative': negative}
 
 
-def limit_memory():
-    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))  # a test that allocates without end fails, not the machine
+@functools.lru_cache(None)
+def harness_file(root, name):
+    with open(os.path.join(root, 'harness', name), encoding='utf-8') as f:
+        return f.read()
 
 
-def run_one(args):
-    driver, root, path, timeout, tmpdir = args
+def start_worker(driver, root, timeout, tmpdir):
+    """A worker process and its driver, which runs each test in a fork of a State already set up (driver.cpp, serve)."""
+    global W
+    base = os.path.join(tmpdir, str(os.getpid()))
+    W = {'root': root, 'src': base + '.js', 'out': base + '.out', 'err': base + '.err'}
+    W['proc'] = subprocess.Popen([driver, '--serve', W['out'], W['err'], str(max(1, round(timeout)))], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+def run_one(path):
+    root = W['root']
     with open(path, encoding='utf-8', errors='replace') as f:
         src = f.read()
     meta = meta_of(src)
@@ -52,32 +61,32 @@ def run_one(args):
     if 'raw' not in flags:
         names = ['assert.js', 'sta.js'] + (['doneprintHandle.js'] if 'async' in flags else []) + meta['includes']
         for n in names:
-            with open(os.path.join(root, 'harness', n), encoding='utf-8') as f:
-                harness.append(f.read())
+            harness.append(harness_file(root, n))
     modes = [False] if 'noStrict' in flags or 'raw' in flags or module else [True] if 'onlyStrict' in flags else [False, True]
     for strict in modes:
         # A module test: the harness as a script, then the file itself as a module (its imports are relative to it).
         text = ('"use strict";\n' if strict else '') + '\n'.join(harness) + '\n' + ('' if module else src)
-        fd, name = tempfile.mkstemp(suffix='.js', dir=tmpdir)
-        with os.fdopen(fd, 'w', encoding='utf-8', errors='surrogatepass') as f:
+        with open(W['src'], 'w', encoding='utf-8', errors='surrogatepass') as f:
             f.write(text)
-        try:
-            p = subprocess.run([driver, name] + (['--module', path] if module else ['--as', path]), capture_output=True, timeout=timeout, preexec_fn=limit_memory)
-        except subprocess.TimeoutExpired:
+        W['proc'].stdin.write(('%s\t%s\t%s\n' % (W['src'], W['src'] if module else path, path if module else '')).encode())
+        W['proc'].stdin.flush()
+        code = int(W['proc'].stdout.readline())
+        if code == -signal.SIGALRM:
             return rel, 'fail', 'timeout'
-        finally:
-            os.unlink(name)
-        err = p.stderr.decode('utf-8', 'replace')
-        if p.returncode < 0 or p.returncode > 1:
-            return rel, 'fail', 'crash %d' % p.returncode
+        with open(W['err'], 'rb') as f:
+            err = f.read().decode('utf-8', 'replace')
+        if code < 0 or code > 1:
+            return rel, 'fail', 'crash %d' % code
         first = err.split('\n', 1)[0][:160]
         if meta['negative']:
-            if p.returncode == 0 or ('Uncaught ' + meta['negative']) not in err:
+            if code == 0 or ('Uncaught ' + meta['negative']) not in err:
                 return rel, 'fail', 'expected ' + meta['negative'] + ', got: ' + (first or 'no error')
-        elif p.returncode != 0:
+        elif code != 0:
             return rel, 'fail', first
-        elif 'async' in flags and b'Test262:AsyncTestComplete' not in p.stdout:
-            return rel, 'fail', 'async test did not complete'
+        elif 'async' in flags:
+            with open(W['out'], 'rb') as f:
+                if b'Test262:AsyncTestComplete' not in f.read():
+                    return rel, 'fail', 'async test did not complete'
     return rel, 'pass', ''
 
 
@@ -97,9 +106,9 @@ def main():
                 files.append(os.path.join(d, n))
     files.sort()
     results = {}
-    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(a.jobs) as pool:
-        work = [(os.path.abspath(a.driver), a.test262, f, a.timeout, tmp) for f in files]
-        for i, (rel, verdict, why) in enumerate(pool.map(run_one, work)):
+    with tempfile.TemporaryDirectory(dir='/dev/shm' if os.path.isdir('/dev/shm') else None) as tmp, \
+         multiprocessing.Pool(a.jobs, start_worker, (os.path.abspath(a.driver), a.test262, a.timeout, tmp)) as pool:
+        for i, (rel, verdict, why) in enumerate(pool.imap(run_one, files, 8)):
             results[rel] = [verdict, why]
             if i % 5000 == 4999:
                 print('  %d / %d' % (i + 1, len(files)), file=sys.stderr, flush=True)

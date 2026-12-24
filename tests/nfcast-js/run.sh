@@ -36,26 +36,32 @@ engine=(); for o in "${objs[@]}"; do case $(basename "$o") in driver.o|host.o) ;
   { echo "FAIL nfcast-js (link)"; exit 1; }
 [ -n "${NFCAST_JS_KEEP:-}" ] && mkdir -p "$NFCAST_JS_KEEP" && cp "$tmp/driver" "$tmp/host" "$NFCAST_JS_KEEP/"
 n=0
-for js in tests/nfcast-js/cases/*.js; do
+for js in tests/nfcast-js/cases/*.js; do  # several at a time; each writes what it has to say to a log of its own
   name=$(basename "$js" .js)
   for stress in 0 1; do
-    if ! (cd tests/nfcast-js/cases && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" "$name.js" > "$tmp/$name.$stress.out" 2> "$tmp/$name.$stress.err") ||
+    while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+    (if ! (cd tests/nfcast-js/cases && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" "$name.js" > "$tmp/$name.$stress.out" 2> "$tmp/$name.$stress.err") ||
        ! cmp -s "$tmp/$name.$stress.out" "tests/nfcast-js/cases/$name.out"; then
       echo "FAIL nfcast-js case $name (gc stress $stress)"; diff "tests/nfcast-js/cases/$name.out" "$tmp/$name.$stress.out" | head -10
-      head -5 "$tmp/$name.$stress.err"; fail=1
-    fi
+      head -5 "$tmp/$name.$stress.err"
+    fi) > "$tmp/$name.$stress.case" 2>&1 &
   done
   n=$((n + 1))
 done
+wait
+if [ -n "$(cat "$tmp"/*.case)" ]; then cat "$tmp"/*.case; fail=1; fi
 [ $fail = 0 ] && echo "ok   nfcast-js: $n programs equal to Node.js (plain, and with a collection at every safe point)"
-if [ -f "$naraku" ] && [ "${NFCAST_JS_NARAKU:-1}" = 1 ]; then  # with naraku's tables: the property escapes
-  if ! (cd tests/nfcast-js/unicode && "$tmp/driver" property_escapes.js > "$tmp/unicode.out" 2> "$tmp/unicode.err") ||
-     ! cmp -s "$tmp/unicode.out" tests/nfcast-js/unicode/property_escapes.out; then
-    echo "FAIL nfcast-js unicode property escapes"; diff tests/nfcast-js/unicode/property_escapes.out "$tmp/unicode.out" | head -10
-    head -5 "$tmp/unicode.err"; fail=1
-  else
-    echo "ok   nfcast-js: \\p{...} with naraku's Unicode tables"
-  fi
+if [ -f "$naraku" ] && [ "${NFCAST_JS_NARAKU:-1}" = 1 ]; then  # what needs naraku's tables
+  for js in tests/nfcast-js/unicode/*.js; do
+    name=$(basename "$js" .js)
+    if ! (cd tests/nfcast-js/unicode && "$tmp/driver" "$name.js" > "$tmp/$name.out" 2> "$tmp/$name.err") ||
+       ! cmp -s "$tmp/$name.out" "tests/nfcast-js/unicode/$name.out"; then
+      echo "FAIL nfcast-js unicode $name"; diff "tests/nfcast-js/unicode/$name.out" "$tmp/$name.out" | head -10
+      head -5 "$tmp/$name.err"; fail=1
+    else
+      echo "ok   nfcast-js: $name with naraku's Unicode tables"
+    fi
+  done
 fi
 for stress in 0 1; do  # built-ins the reference Node.js does not have yet: an output checked by hand
   if ! (cd tests/nfcast-js/newer && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" after_reference.js > "$tmp/newer.$stress.out" 2> "$tmp/newer.$stress.err") ||
