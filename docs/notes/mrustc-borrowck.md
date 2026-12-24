@@ -235,6 +235,17 @@ structs, and a user `impl Display` (its `fmt` calls `Formatter::write_fmt` and t
 length without using the references in it, so a dangling element is found only by the caller's own
 uses of the Vec.
 
+### Moving values: `mem::swap`, `mem::replace`, `mem::take` and `Option`
+
+These take a value of any type whose references have fixed places: a reference, a struct or tuple of them, or an
+`Option<&T>`. The bytes move whole, so the summary says where each reference comes from (`MonomirStd.mem_summary`): a swap
+is `(into 0 OFF (loaded 1 OFF exact))` and the reverse. A type that may hold a reference elsewhere (another enum, a `Vec<&T>`) has
+no entry and is refused.
+
+An `Option<&T>`, or a program's enum with one reference and no other data, is one pointer that may be null
+(`MonomirStd.niche_ref`). Its layout says so, so a match on such a field follows the reference, and `None` is a null store,
+which borrows nothing. `take`, `as_ref`, `as_mut`, `unwrap`, `is_some` and `is_none` have entries.
+
 ### Interior mutability
 
 The bytes of an `UnsafeCell<T>` may be written through a shared reference. The translator marks each
@@ -272,7 +283,7 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. All 168 cases agree with rustc.
+checks this pipeline's verdict, and compares rustc's when one is installed. All 212 cases agree with rustc.
 
 | Verdict | Cases |
 | --- | --- |
@@ -325,10 +336,6 @@ As of October 2026:
 - Enums: following which variant a place holds (a switch on the tag refines it), so that a missing
   or doubled drop of a payload is an error as it is for a struct; enums with an `impl Drop`; and a
   fix in mrustc for the missing drop of a partly moved match scrutinee.
-- A function that assigns a struct's reference on some paths only (`if c { w.r = t; }`) gets no summary, and a call of it is
-  refused. The same goes for one that swaps two such structs.
-- After `w.r = &mut t`, directly or in a call, the old referent is free again here. rustc keeps it borrowed while `w` is used,
-  since `w`'s type has one lifetime for both.
 - A result whose lifetime is one *inside* an argument's type (`fn pick<'a>(w: &R<'a>, o: &'a i32) -> &'a i32 { o }`)
   keeps borrowed only what the body returns, not what `w` holds, where rustc keeps both.
 - mrustc's MIR validation rejects `r = &mut *r` in a loop as a use of a moved value; rustc accepts it.

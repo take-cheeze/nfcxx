@@ -1,0 +1,4 @@
+1
+inferred: (call-effects "f" (returns void (into 0 8 (from-arg 1 0 exclusive))) (nothrow) (noescape) (closed) (args (write (struct "W")) (write (struct "S")) (value bool)))
+f: loan-already-active: L
+f: loan-conflict: *%1 (L)

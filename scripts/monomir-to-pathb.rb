@@ -442,7 +442,18 @@ def linkage_attr(name)
   t == "V" || t == "W" ? "(weak)" : ""
 end
 
+# --borrow: whether NAME is a standard library function whose instance names one of the program's types (mem::swap::<W>):
+# it is the library's, not one of the functions to check. A trait of the program implemented for a library type is the
+# program's (`<Vec<i32> as bin::Trait>::f`).
+def std_instance?(name)
+  $std_instances ||= ($fn_path_map || {}).each_with_object({}) do |(path, fname), out|
+    out[pb_sym(fname)] = true if path.match?(/\A<?::"(?:core|alloc|std)-/) && !path.match?(/ as ::"bin#"::[^>]*>::/)
+  end
+  $std_instances[name]
+end
+
 def program_item?(name)
+  return false if $borrow && std_instance?(name)
   name.include?("D3bin") || name == "main" || name == "main#" || name.start_with?("panic_impl")
 end
 
@@ -1713,11 +1724,29 @@ end
 def reborrow_result(stmts, from, dest, name, args, types, locals, params, regi)
   return regi unless name && program_item?(name) && dest && dest =~ /\Avar\d+\z/
   ty = local_type(dest, locals, params).to_s.strip
-  return regi unless ty.start_with?("&") && !MonomirStd.fat_elem(ty, types)
-  sources = sig_result_sources($sig_facts[name], ty, args.size)
+  fields = MonomirStd.reference_fields(ty, types)
+  return regi if fields.nil? || fields.empty?
+  sources = sig_result_sources($sig_facts[name], args.size)
   return regi unless sources && !sources.empty?
   keeps = sources.flat_map { |i| (n = args[i].to_s[/\A(?:var|arg)\d+\z/]) ? reborrow_parent_set(n) : [] }.uniq
   return regi if keeps.empty?
+  unless ty.start_with?("&")
+    # A result that holds references (an Option<&mut T>, a struct): each is reborrowed in its place.
+    at = (from...stmts.size).find { |i| stmts[i].start_with?("(eval (call void &\"#{name}\" ") }
+    return regi unless at
+    added = fields.flat_map do |off, ref|
+      pt = rust_type_to_pathb(ref, types)
+      $loan_n += 1
+      place = local_place_text(dest, off)
+      kind = ref.match?(/\A&(mut|move)\s/) ? "exclusive" : "shared"
+      regi += 2
+      ["(let %#{regi - 2} #{pt} (load #{pt} #{place}))",
+       "(let %#{regi - 1} #{pt} (reborrow #{pt} \"R#{$loan_n}\" #{kind} (parents any) %#{regi - 2} (keeps #{keeps.map(&:inspect).join(' ')})))",
+       "(store #{pt} #{place} %#{regi - 1})"]
+    end
+    stmts.insert(at + 1, *added)
+    return regi
+  end
   at = (from...stmts.size).find { |i| stmts[i].match?(/\A\(let %\S+ \(ptr .*\) \(call /) && stmts[i].include?("&\"#{name}\"") }
   return regi unless at
   reg = stmts[at][/\A\(let (%\S+) /, 1]
@@ -1843,10 +1872,10 @@ end
 # its signature SIG (a `SIG (ARGS) -> RET [where 'x: 'y, ...]` fact): the references whose own lifetime
 # is one of the result's type, one that outlives it by a declared bound (transitively), or 'static. A
 # lifetime further inside a parameter's type (`w: &R<'a>`) is that of what the parameter holds, not of
-# the parameter: the result may outlive the borrow of w. nil when the result is not a reference with
-# named lifetimes, or the fact is missing or does not match the function (a generic signature has none).
-def sig_result_sources(sig, ret, nparams)
-  return nil unless sig && ret.strip.start_with?("&")
+# the parameter: the result may outlive the borrow of w. nil when the result names no
+# lifetimes, or the fact is missing or does not match the function (a generic signature has none).
+def sig_result_sources(sig, nparams)
+  return nil unless sig
   m = sig.match(/\A\((.*)\) -> (.*?)(?: where (.*))?\z/m)
   return nil unless m
   args = sig_split(m[1])
@@ -2266,6 +2295,11 @@ def borrow_layout?(name, types)
   return true if records[name]
   t = types[name]
   return false unless t && t[:size] > 0 && t[:size] <= 4096 && t[:align] > 0 && t[:size] % t[:align] == 0
+  if t[:tag] && (ref = MonomirStd.niche_ref(name, types))
+    # An Option<&T> is the reference, or null.
+    records[name] = "(borrow-layout (struct #{name.inspect}) 8 8 (field \"ref\" 0 #{rust_type_to_pathb(ref, types)}))"
+    return true
+  end
   if t[:tag]
     # An enum is an opaque record: its size is known and its bytes are untyped, since its variants overlap and which
     # one holds a value is not followed. A variant's field is then a described value at its offset inside it, as in a
@@ -2278,7 +2312,7 @@ def borrow_layout?(name, types)
     return [LAYOUT_PRIM[pt], LAYOUT_PRIM[pt]] if LAYOUT_PRIM[pt]
     return [8, 8] if pt.start_with?("(ptr ")
     m = pt.match(/^\(struct "(.*)"\)$/)
-    return nil unless m && !(types[m[1]] && types[m[1]][:tag]) && borrow_layout?(m[1], types)
+    return nil unless m && !(types[m[1]] && types[m[1]][:tag] && !MonomirStd.niche_ref(m[1], types)) && borrow_layout?(m[1], types)
     ft = types[m[1]]
     [ft[:size], ft[:align]]
   end
@@ -2466,7 +2500,23 @@ def mir_storage_starts(blocks, block_nums, locals)
       work << t unless work.include?(t)
     end
   end
-  {in: inn}
+  # And the locals started on every path into each block (nil: not reached). mrustc ends a temporary on some arms of an
+  # `if let` only, so in a loop its storage can be started on one path and ended on another.
+  must = {}
+  must[block_nums.first] = [] if block_nums.first
+  work = block_nums.first ? [block_nums.first] : []
+  until work.empty?
+    b = work.shift
+    out = gen.call(b, must[b].dup)
+    succ[b].each do |t|
+      next unless inn.key?(t)
+      merged = must[t] ? must[t] & out : out.dup
+      next if must[t] && merged.size == must[t].size
+      must[t] = merged
+      work << t unless work.include?(t)
+    end
+  end
+  {in: inn, must: must}
 end
 
 def is_zst_ty(ty, types)
@@ -2599,6 +2649,13 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
     r3 = regi; regi += 1
     stmts << "(let %#{r3} (ptr unsigned_long) (offset #{addr} 8))"
     stmts << "(store unsigned_long %#{r3} %#{r2})"
+    return regi
+  end
+  if $borrow && (m2 = rhs.match(/^ENUM (\S+) \d+ \{\s*\}$/)) && (ref = MonomirStd.niche_ref(m2[1], types))
+    # None, of an Option<&T>: a null pointer, which holds no loan.
+    pt = rust_type_to_pathb(ref, types)
+    addr, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
+    stmts << "(store #{pt} #{addr} (null #{pt}))"
     return regi
   end
   if rhs.start_with?("ENUM")
@@ -5337,6 +5394,7 @@ lower_one = lambda do |fn|
     stmts << "(label #{bn.inspect})"
     stmts.concat(deferred_clears[bn]) if deferred_clears.key?(bn)
     live = storage && storage[:in][bn].dup
+    sure = storage && (storage[:must][bn] || []).dup
     # mrustc ends a temporary's storage before the terminator that reads it (`SCOPEEND var13;`
     # then `IF var13 goto ...`). Those ends are emitted after the terminator's reads instead.
     term_line = content.lines.map(&:strip).reject(&:empty?).last
@@ -5356,12 +5414,19 @@ lower_one = lambda do |fn|
           kind = (locals[root] || "").start_with?("&") ? "ref" : "val"
           stmts << "(decl $\"#{root}\" #{kind})"
           live << root
+        elsif root && !sure.include?(root) && !zst_locals[root] && ln.match?(/\A(?:ASSIGN|CALL) #{root} = /) &&
+              (drops[root] || []).all? { |u| u[3] }
+          # Ended on some path into here: this write of the whole local starts its storage again.
+          stmts.concat(scope_drops.call(root))
+          stmts << "(decl $\"#{root}\" #{(locals[root] || "").start_with?("&") ? "ref" : "val"})"
         end
+        sure << root if root && !sure.include?(root)
       end
       if ln.start_with?("SCOPEEND")
         ln.sub(/;$/, "").split.drop(1).each do |v|
           next if live && MonomirStd.keeps_storage?(locals[v])
           live.delete(v) if live
+          sure.delete(v) if sure
           next if zst_locals[v]
           if live && term_line =~ /\b#{v}\b/
             deferred << v
@@ -5375,10 +5440,14 @@ lower_one = lambda do |fn|
         place = m[1].strip
         rhs = m[2].strip
         if $borrow && rhs.start_with?("ENUM ") && (lp = local_place(place, types, locals, params)) &&
-           types[lp[2]] && types[lp[2]][:tag] && borrow_layout?(lp[2], types)
+           types[lp[2]] && types[lp[2]][:tag] && borrow_layout?(lp[2], types) && !MonomirStd.niche_ref(lp[2], types)
           # A variant's stores write its own fields and the tag, and an enum's record is opaque: every byte counts.
           # The bytes the variant leaves are defined here, so that the enum is a whole value once built.
           stmts << "(zero-fill #{types[lp[2]][:size]} #{local_place_text(lp[0], lp[1])})"
+        end
+        # An aggregate is stored field by field: say that the whole local is assigned (it may hold other references).
+        if $borrow && place =~ /\Avar\d+\z/ && !zst_locals[place] && rhs.match?(/\A(?:\{|\(|\[|ENUM |UNION )/) && !rhs.match?(/\b#{place}\b/)
+          stmts << "(assign-whole $\"#{place}\")"
         end
         from = stmts.size
         # A zero-sized value stored through a pointer (Box::new of a ZST: `(*p) = =v`, p dangling) writes nothing;
@@ -5487,6 +5556,16 @@ lower_one = lambda do |fn|
               if m[4]
                 added = stmts.pop(stmts.size - before)   # (taken off, not assigned over a range: mrbbc's runtime has no such []=)
                 stmts << "(if %#{r} (then #{added.join(' ')}))"
+              end
+            elsif !m[4]
+              # The same for the parts of a struct that drop on their own.
+              ids.each do |id|
+                next if id == m[1].strip || id.include?("@") || id.include?("[") || variant_unit[id]
+                part = place_type(id, types, locals, params)
+                part_glue = part && types.key?(part) ? types[part][:drop] : nil
+                next unless part_glue && MonomirStd.kept_entry(pb_sym(part_glue))
+                addr, regi = place_addr(id, types, locals, params, param_reg, stmts, regi)
+                regi = MonomirStd.before_drop(pb_sym(part_glue), addr, stmts, regi)
               end
             end
           end
@@ -5839,7 +5918,7 @@ lower_one = lambda do |fn|
     end
     func_text << "  (infer-intact)"
     # The parameters the signature's lifetimes let a reference result borrow from (sig_result_sources).
-    if (sources = sig_result_sources($sig_facts[name], ret, params.size))
+    if ret.strip.start_with?("&") && (sources = sig_result_sources($sig_facts[name], params.size))
       regs = sources.map { |i| param_reg[i] }.compact
       func_text << "  (result-sources#{regs.map { |r| " %#{r}" }.join})"
     end

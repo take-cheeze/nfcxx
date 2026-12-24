@@ -3633,6 +3633,27 @@ through a pointer stored in the borrowed bytes are found as descendants of the l
 through what it points to. A call's result is left to the loans it `keeps`. `tests/pathb-borrow/summaries/intact_*.ir` are
 the cases.
 
+### Members a callee may set, and loans that linger
+
+The same fact turns on these, so C++ results do not change:
+
+- **Set on some paths.** `(intact K OFF)` together with `(into K OFF SOURCE)` says that the member is unchanged or
+  refers to `SOURCE`. `(into K OFF (null))` says that it is null, which borrows nothing. A caller takes the union.
+- **Several sources.** Two members, or a member and the result, may name the same argument, and a member may take what
+  another member of the same argument held (a swap). Sources the body never stores are removed from the summary.
+- **Several places.** An `init` or `into` argument may be one of several places. Each then holds the new value or its old one.
+- **Overlapping arguments** of a call are an error (`argument-overlap`), not a refusal.
+- **Lingering loans.** A store to a member, `w.r = p`, does not end the loan that `w.r` held: `w`'s type has one lifetime
+  for both, so the loan lives while `w` is used. A store of the whole local ends it. `(assign-whole $"w")` marks an
+  assignment of the whole local that is made field by field.
+- **Loans made again in a loop.** A static loan has one ID, so making it again would end the demand for its earlier
+  instance. If a local that holds that instance is still used before it is assigned whole, the demand is kept
+  (`keep_remade_loans`): an exclusive loan is then `loan-already-active`, and a write between two shared ones conflicts.
+- `(let-go ADDR)` forgets the reference stored at `ADDR` without using it: the drop of a `Vec<&T>`.
+
+`tests/pathb-borrow/summaries/{into,loan_remade,member}_*.ir` are the cases, with the `loop`, `member` and `option` cases of
+`tests/mrustc-borrow`.
+
 ### Declared result sources
 
 `(result-sources %N...)` in a function states what its signature promises: a pointer result borrows
