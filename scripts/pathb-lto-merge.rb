@@ -19,11 +19,12 @@
 # refer to): an external definition of the merged module, strong or COMDAT, whose name is not in FILE becomes (static). Then
 # the passes treat it as any internal definition: one that every caller inlined is dropped, one with a single call is inlined
 # whatever its size. Not for a (weak attr) definition, an alias or its target, a function with an x87 entry thunk, a (used)
-# or (section ...) definition, and not at all when a merged unit has an inline asm block (its template may spell a name).
+# or (section ...) definition, one whose name is a word of an inline asm template, and not at all when a template may put a
+# name together (asm_words).
 # The count is the last line of standard output, "internal N".
 # A unit is left out when: its layout line differs from the first unit's; it has a top-level form this script does not know;
-# an (abi-type) of its own differs from a merged unit's of the same name; it needs a rename and has an inline asm block (the
-# template may spell the name), or the name belongs to an alias or an x87 thunk.
+# an (abi-type) of its own differs from a merged unit's of the same name; it needs a rename of a name that an
+# inline asm template spells (or may spell: asm_words), or the name belongs to an alias or an x87 thunk.
 
 require_relative "pathb-lto-constparam"
 require_relative "pathb-lto-devirt"
@@ -165,6 +166,29 @@ module PathbLtoMerge
     unit
   end
 
+  # The words of the inline asm templates of the forms TEXTS that can be a symbol, quoted as the IR quotes a name (and without a
+  # Mach-O symbol's underscore): {name => true}. nil when a template may spell a name that is not a word of it: an operand
+  # printed next to a letter (sym%c0), an assembler macro, or a text that is not in hex.
+  def asm_words(texts)
+    words = {}
+    texts.each do |text|
+      next unless text.include?("(asm-block ")
+      text.scan(/\(asm-block ("(?:[^"\\]|\\.)*")/) do |(quoted)|
+        hex = quoted[1...-1]
+        return nil unless hex.match?(/\A(?:[0-9a-f]{2})*\z/)
+        code = [hex].pack("H*").delete("\0")
+        return nil if code.include?("\\") || code.match?(/\.(?:macro|irpc?|rept|altmacro|include)\b/)
+        code = code.gsub("%%", " %")
+        return nil if code.match?(/[\w.$]%[a-zA-Z]?[\d\[]|%[a-zA-Z]?(?:\d+|\[\w+\])[A-Za-z_.$]/)
+        code.scan(/[A-Za-z_.$][\w.$]*/) do |w|
+          words["\"#{w}\""] = true
+          words["\"#{w.delete_prefix("_")}\""] = true
+        end
+      end
+    end
+    words
+  end
+
   def internal?(form)
     form.linkage == :static && (form.head == "function" || form.head == "global" || form.head == "data")
   end
@@ -195,9 +219,9 @@ module PathbLtoMerge
             end
           end
           unless u.renames.empty? || u.why
-            asm = u.forms.any? { |f| f.head == "function" && f.text.include?("(asm-block ") }
-            objects = u.forms.any? { |f| f.head != "data" && u.renames.key?(f.name) }
-            u.why = "an inline asm block next to an internal name that another unit uses" if asm && objects
+            spelled = asm_words(u.forms.map(&:text))
+            objects = u.forms.any? { |f| f.head != "data" && u.renames.key?(f.name) && (spelled.nil? || spelled[f.name]) }
+            u.why = "an inline asm block next to an internal name that another unit uses" if objects
             u.forms.each do |f|
               next unless f.head == "alias" || f.head == "x87-thunk"
               hit = u.renames.key?(f.name) || (f.extra && u.renames.key?(f.extra))
@@ -284,7 +308,10 @@ module PathbLtoMerge
     # --internalize: the names that may not become internal whatever the list says
     pinned = {}
     if named
-      named = nil if joined.any? { |u| u.forms.any? { |f| f.head == "function" && f.text.include?("(asm-block ") } }
+      spelled = asm_words(joined.flat_map { |u| u.forms.map(&:text) })
+      if spelled then pinned.merge!(spelled)
+      else named = nil
+      end
       joined.each do |u|
         u.forms.each do |f|
           pinned[f.name] = true if f.head == "alias" || (f.head == "x87-thunk" && f.extra.start_with?("entry"))

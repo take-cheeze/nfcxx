@@ -100,13 +100,42 @@ module PathbLto
     nil
   end
 
+  # macOS arm64: the first bytes of a Mach-O file, and the sections of its segment __LLVM that hold the IR and the helpers
+  MACHO = "\xcf\xfa\xed\xfe".b
+  MACHO_SECTIONS = { SECTION => "__nfcxx_lto", "#{SECTION}.vh" => "__nfcxx_lto_vh" }.freeze
+
+  # The bytes of section NAME (as the ELF object has it) of the 64-bit Mach-O object whose content is DATA, or nil
+  def macho_section(data, name)
+    return nil unless data && data.bytesize >= 32 && data.start_with?(MACHO) && data[12, 4].unpack1("L<") == 1   # MH_OBJECT
+    want = MACHO_SECTIONS.fetch(name)
+    at = 32
+    data[16, 4].unpack1("L<").times do
+      return nil if at + 8 > data.bytesize
+      kind, size = data[at, 8].unpack("L<L<")
+      return nil if size < 8
+      if kind == 0x19   # LC_SEGMENT_64: its header of 72 bytes, then 80 for each section
+        data[at + 64, 4].unpack1("L<").times do |i|
+          h = data[at + 72 + 80 * i, 80]
+          return nil if h.nil? || h.bytesize < 80
+          section, segment, _addr, bytes, off = h.unpack("a16a16Q<Q<L<")
+          return data[off, bytes] if section.delete("\0") == want && segment.delete("\0") == "__LLVM"
+        end
+      end
+      at += size
+    end
+    nil
+  end
   # The units stored in an object's bytes: [[options line, IR text, slim, vector helpers or nil], ...], empty for any other
   # file. An object that ld -r joined from several has one gzip member per unit, one after the other. slim: the object has no
   # code for the unit (-fno-fat-lto-objects, KIND 1s), so the link must compile it. The helpers are the unit's GNU vector
   # helpers, an object's bytes (section .nfcxx.lto.vh): weak hidden functions that the IR calls, which the link needs next to
   # the unit's code. Joined objects with helpers are not taken apart (the helper objects run together): no units.
   def stored_units(data)
-    section = data.to_s.start_with?(COFF) ? :coff_section : :elf_section
+    head = data.to_s
+    section = if head.start_with?(COFF) then :coff_section
+              elsif head.start_with?(MACHO) then :macho_section
+              else :elf_section
+              end
     raw = send(section, data, SECTION)
     return [] if raw.nil? || raw.empty?
     helpers = send(section, data, "#{SECTION}.vh")
@@ -147,7 +176,12 @@ module PathbLto
         size = h[48, 10].to_i
         off = f.pos
         inline = true
-        if name == "//"
+        if name =~ %r{\A#1/(\d+)\z}   # BSD (Apple's ar): the name is the first bytes of the member
+          n = Regexp.last_match(1).to_i
+          name = f.read(n).to_s.sub(/\0+\z/n, "")
+          out << [name.force_encoding("UTF-8"), off + n, size - n] unless name.start_with?("__.SYMDEF")
+        elsif name.start_with?("__.SYMDEF") then nil
+        elsif name == "//"
           long = f.read(size).to_s
         elsif name != "/" && name != "/SYM64/"
           name = name =~ %r{\A/(\d+)\z} ? long[Regexp.last_match(1).to_i..].to_s.split("/\n", 2)[0].to_s : name.chomp("/")
@@ -183,11 +217,12 @@ module PathbLto
 
   # The indices of CMD's arguments that are input files (not options, not the argument of one)
   def input_indices(cmd)
+    with_arg = @apple ? WITH_ARG + APPLE_ARG : WITH_ARG
     out = []
     skip = true   # the program
     cmd.each_with_index do |a, i|
       if skip then skip = false
-      elsif WITH_ARG.include?(a) then skip = true
+      elsif with_arg.include?(a) then skip = true
       elsif !a.start_with?("-") && File.file?(a) then out << i
       end
     end
@@ -240,10 +275,47 @@ module PathbLto
     File.basename(cmd[0]) =~ /\A(?:.*-)?ld(?:\.\w+)?\z/ ? true : false
   end
 
+  # macOS: a link by the host's compiler driver or linker (ld64 and its successor). What differs from ELF is in the note.
+  # Options of the driver and of ld that take the next word ...
+  APPLE_ARG = %w[-U -arch -target -isysroot -syslibroot -framework -weak_framework -F -iframework -install_name -current_version
+                 -compatibility_version -rpath -undefined -exported_symbols_list -unexported_symbols_list -exported_symbol
+                 -unexported_symbol -force_load -macos_version_min -macosx_version_min -map -dylib_install_name
+                 -dylib_current_version -dylib_compatibility_version -object_path_lto].freeze
+  # ... and the ones without a value. Neither names a symbol, but for what the output exports (exported_symbols).
+  APPLE_PLAIN = %w[-dynamiclib -dylib -bundle -dynamic -execute -export_dynamic -dead_strip -dead_strip_dylibs -ObjC -all_load -demangle -no_pie
+                   -x -S -headerpad_max_install_names -no_compact_unwind -no_warn_duplicate_libraries -no_deduplicate
+                   -no_fixup_chains -fixup_chains -no_uuid -reproducible -ld_classic -ld_new -search_paths_first
+                   -no_exported_symbols].freeze
+  APPLE_EXPORTS = %w[-export_dynamic -rdynamic -exported_symbols_list -exported_symbol -unexported_symbols_list -unexported_symbol].freeze
+
+  def apple?(cmd)
+    RUBY_PLATFORM.include?("darwin") && !mingw?(cmd) && !csky?(cmd)
+  end
+
+  # The command's words with the ones behind -Wl, and -Xlinker as words of their own
+  def linker_words(cmd)
+    cmd.drop(1).reject { |a| a == "-Xlinker" }.flat_map { |a| a.start_with?("-Wl,") ? a.split(",").drop(1) : [a] }
+  end
+
+  def apple_export_reason(cmd)
+    skip = false
+    linker_words(cmd).each do |a|
+      if skip then skip = false
+      elsif APPLE_ARG.include?(a) || %w[-o -L -l].include?(a) then skip = true
+      elsif a == "-platform_version" then return "the link option #{a}"   # (three values: a command of ld's own)
+      elsif !a.start_with?("-") || APPLE_PLAIN.include?(a) || PLAIN.include?(a) || a =~ PLAIN_RE then nil
+      elsif a.match?(/\A(?:-mmacosx-version-min=|-mmacos-version-min=|--target=|--sysroot=|-F|-stdlib=|-weak-l|-weak_library|-hidden-l|-headerpad|-O\d)/) then nil
+      else return "the link option #{a}"
+      end
+    end
+    nil
+  end
+
   # Why no definition may be made internal for this command, or nil
   def export_reason(cmd)
     return "NFCXX_LTO_INTERNALIZE=0" if ENV["NFCXX_LTO_INTERNALIZE"] == "0"
     return "a .def file" if mingw?(cmd) && cmd.any? { |a| a.end_with?(".def") }   # (an export can name another symbol)
+    return apple_export_reason(cmd) if @apple
     raw = raw_linker?(cmd)   # ld itself: its options are not behind -Wl,
     value = false            # the next linker word is the value of the one before (-Wl,-soname,x.so or -Wl,-soname -Wl,x.so)
     linker_word = lambda do |w|
@@ -300,6 +372,7 @@ module PathbLto
   # library of the link refers to. nil when nm fails.
   def exported_symbols(file)
     return exported_by_dll(file) if File.binread(file, 2) == "MZ"
+    return exported_by_macho(file) if @apple
     text, st = Open3.capture2(tool("nm"), "-D", "-P", file, err: File::NULL)
     return nil unless st.success?
     text.each_line.to_h { |l| [l[/\A\S+/].to_s.sub(/@.*\z/, ""), true] }
@@ -317,6 +390,23 @@ module PathbLto
     names
   end
 
+  # ... of a Mach-O file. An ordinary program exports every global name it has, wanted or not, so there its list says nothing:
+  # as with Apple's own link-time optimization, only -rdynamic (ld's -export_dynamic) or an export list keeps them. What a
+  # library of the link could take from the program (operator new, an inline function) is a name of that library, which
+  # named_symbols has.
+  def exported_by_macho(file)
+    return {} unless @exports
+    text, st = Open3.capture2("nm", "-gU", "-P", file, err: File::NULL)
+    return nil unless st.success?
+    names = {}
+    text.each_line { |l| add_apple_name(names, l[/\A\S+/].to_s) }
+    names
+  end
+
+  # A Mach-O symbol is the name of the IR with an underscore in front
+  def add_apple_name(names, n)
+    names[n.delete_prefix("_")] = true unless n.empty?
+  end
   # Emulated thread-local storage (Windows): the symbol of the variable X is __emutls_v.X
   def add_name(names, n)
     names[n] = true
@@ -326,6 +416,7 @@ module PathbLto
   # Run the link once into DIR with a map and --trace. Returns [files the linker read, {archive => [member, ...]}, {path of a
   # file taken as an archive member => true}], or nil when that link fails (the real link then reports why).
   def trace_link(cmd, dir)
+    return trace_macho(cmd, dir) if @apple
     map = File.join(dir, "trace.map")
     out_at = cmd.index("-o")
     probe = cmd.dup
@@ -361,9 +452,40 @@ module PathbLto
     nil
   end
 
+  # ... on macOS. The map has every file the link used, libraries and archive members ("libx.a(m.o)", or "libx.a[2](m.o)" in
+  # older linkers). (-t would name every member of an archive, taken or not.) -U: the symbol of a slim object may be undefined.
+  def trace_macho(cmd, dir)
+    map = File.join(dir, "trace.map")
+    probe = cmd.dup
+    if (at = cmd.index("-o")) then probe[at + 1] = File.join(dir, "trace.out")
+    else probe.push("-o", File.join(dir, "trace.out"))
+    end
+    opts = ["-map", map, "-U", "___nfcxx_slim_object_link_with_flto"]
+    opts = opts.map { |o| ["-Xlinker", o] }.flatten unless raw_linker?(cmd)
+    _text, st = Open3.capture2e(*probe, *opts)
+    return nil unless st.success? && File.file?(map)
+    files = {}
+    taken = {}
+    File.binread(map)[/^# Object files:\n(.*?)^# Sections:/m, 1].to_s.each_line do |l|
+      path = l.chomp[/\A\[\s*\d+\] (.+)\z/, 1]
+      next unless path
+      path = path.dup.force_encoding("UTF-8")
+      if File.file?(path) then files[real(path)] = true
+      elsif path =~ /\A(.+?)(?:\[\d+\])?\(([^()]+)\)\z/ && File.file?(Regexp.last_match(1))
+        ar, member = Regexp.last_match(1), Regexp.last_match(2)
+        files[real(ar)] = true
+        (taken[real(ar)] ||= {})[member] = true
+      end
+    end
+    input_indices(cmd).each { |i| files[real(cmd[i])] = true }
+    [files.keys, taken.transform_values(&:keys), {}]
+  rescue SystemCallError
+    nil
+  end
   # The symbols the files name (defined or undefined, external): {name => true}, or nil when nm fails on one of them.
   # SKIP: {archive => {member => true}}, the members that are part of the merged module.
   def named_symbols(files, skip)
+    return named_by_macho(files, skip) if @apple
     names = {}
     files.each do |f|
       head = File.binread(f, 8).to_s
@@ -385,6 +507,25 @@ module PathbLto
     names
   rescue SystemCallError
     nil
+  end
+
+  # ... on macOS: of objects, archives, libraries and the SDK's text files that stand for its libraries (.tbd)
+  def named_by_macho(files, skip)
+    names = {}
+    files.each do |f|
+      head = File.binread(f, 64).to_s
+      next unless head.start_with?(MACHO, "\xca\xfe\xba\xbe".b, "!<arch>\n", "--- !tapi", "{")
+      text, st = Open3.capture2("nm", "-g", "-P", f, err: File::NULL)
+      return nil unless st.success? || !text.empty?
+      skipped = skip[f] || {}
+      on = true
+      text.each_line do |l|
+        if l =~ /\A(?:.*\()?([^()]+)\)?:\s*\z/ then on = !skipped[Regexp.last_match(1)]
+        elsif on then add_apple_name(names, l[/\A\S+/].to_s)
+        end
+      end
+    end
+    names
   end
 
   def merge_cmd(merged, irs, extra = [])
@@ -461,6 +602,9 @@ module PathbLto
       return "a small module" unless st.success? && n >= 2
     end
     part = ->(k) { "#{prefix}.p#{k}" }
+    if @apple && (why = own_names(n.times.map(&part), "#{prefix}.p"))
+      return why
+    end
     done = Array.new(n)
     cc = part_cc
     compile = lambda do |k|
@@ -515,6 +659,7 @@ module PathbLto
   # local again after it (PREFIX.localize). Returns nil, or what failed.
   def join(parts, fl, obj, prefix)
     return join_coff(parts, obj, prefix) if fl.include?(MINGW_FLAG)
+    return join_macho(parts, obj) if @apple
     parts.each do |p|
       next unless File.size?("#{p}.globalize")
       return "objcopy failed" unless system(tool("objcopy"), "--globalize-symbols=#{p}.globalize", "#{p}.o", err: File::NULL)
@@ -526,31 +671,39 @@ module PathbLto
     system(tool("objcopy"), "--localize-symbols=#{prefix}.localize", obj, err: File::NULL) ? nil : "objcopy failed"
   end
 
-  # ... for Windows: OBJ is an archive of the parts, which the link takes whole (link_words), and not one object: MinGW's
-  # ld -r sorts .pdata, the unwinder's table of functions, by addresses that are still relative to each part, and it resolves
-  # weak externals between the parts wrongly. So an internal X that crosses a cut stays global. It gets a name of its own
-  # (X.ltoN.p, N the module's), and with it the cells that the linker keeps one of by name: .refptr.X, through which the
-  # objects of other files reach their X, and __emutls_v.X, a thread-local X.
-  def join_coff(parts, obj, prefix)
-    names = File.size?("#{prefix}.localize") ? File.readlines("#{prefix}.localize", chomp: true) : []
-    unless names.empty?
-      own = ".#{File.basename(prefix)}"
-      kinds = ["", "__emutls_v.", "__emutls_t."]
-      File.write("#{prefix}.redefine", names.flat_map { |n| [*kinds, ".refptr.", ".refptr.__emutls_v."].map { |k| "#{k}#{n} #{k}#{n}#{own}\n" } }.join)
-      parts.each do |p|
-        return "objcopy failed" unless system("#{MINGW}objcopy", "--redefine-syms=#{prefix}.redefine", "#{p}.o", err: File::NULL)
-        next unless File.size?("#{p}.globalize")
-        File.write("#{p}.own", File.readlines("#{p}.globalize", chomp: true).flat_map { |n| kinds.map { |k| "#{k}#{n}#{own}\n" } }.join)
-        return "objcopy failed" unless system("#{MINGW}objcopy", "--globalize-symbols=#{p}.own", "#{p}.o", err: File::NULL)
-      end
-    end
+  # ... for macOS: an archive of the parts too, which the link takes whole. ld -r damages the exception tables of Path B's
+  # objects (the note has it). The internal names that cross a cut have names of their own by now (own_names).
+  def join_macho(parts, obj)
     FileUtils.rm_f(obj)
-    system("#{MINGW}ar", "rcs", obj, *parts.map { |p| "#{p}.o" }, err: File::NULL) ? nil : "ar failed"
+    system("ar", "rcs", obj, *parts.map { |p| "#{p}.o" }, out: File::NULL, err: File::NULL) ? nil : "ar failed"
+  end
+
+  # macOS: an internal name that crosses a cut of the module (PREFIX.localize) becomes X.ltoN.p in the IR of all PARTS, N the
+  # module's, for it stays a symbol of the link: hidden (P.ir.hidden, which scripts/pathb-cc.rb reads), but another file may
+  # have an X. Returns nil, or why it cannot be renamed.
+  def own_names(parts, prefix)
+    names = File.size?("#{prefix}.localize") ? File.readlines("#{prefix}.localize", chomp: true) : []
+    return nil if names.empty?
+    own = names.to_h { |n| ["\"#{n}\"".b, "\"#{n}.#{File.basename(prefix)}\"".b] }
+    bare = names.to_h { |n| ["\"#{n.delete_prefix("__nfcxx_ldr_")}\"".b, true] }
+    parts.each do |p|
+      text = File.binread("#{p}.ir")
+      return "a long double thunk of an internal name" if text.scan(/^\(x87-thunk \w+ ("(?:[^"\\]|\\.)*")/n).any? { |(n)| bare[n] }
+      text.gsub!(/^\(alias [^\n]*/n) { |l| l.gsub(/"(?:[^"\\]|\\.)*"/n) { |n| own[n] || n } }
+      text.gsub!(/([&@]|^\((?:function|global|data) )("(?:[^"\\]|\\.)*")/n) { "#{$1}#{own[$2] || $2}" }
+      File.binwrite("#{p}.ir", text)
+      File.write("#{p}.ir.hidden", own.values.map { |n| "#{n[1...-1]}\n" }.join)
+    end
+    nil
   end
 
   # The words of the link command for the compiled module OBJ
   def link_words(cmd, obj)
     return [obj] unless File.binread(obj, 8) == "!<arch>\n"
+    if @apple
+      all = ["-force_load", obj]
+      return raw_linker?(cmd) ? all : all.flat_map { |a| ["-Xlinker", a] }
+    end
     all = ["--whole-archive", obj, "--no-whole-archive"]
     raw_linker?(cmd) ? all : ["-Wl,#{all[0]}", obj, "-Wl,#{all[2]}"]
   end
@@ -637,6 +790,9 @@ module PathbLto
     report, st = Open3.capture2(RbConfig.ruby, File.join(ROOT, "scripts", "pathb-lto-thin.rb"), "--prefix=#{prefix}.t", *extra, *irs)
     return "the import step failed" unless st.success?
     report.each_line { |l| note(l =~ /^virtual (\d+)/ ? "#{$1} virtual calls have one known target" : "thin: #{l.chomp}") }
+    if @apple && (why = own_names(irs.size.times.map { |k| "#{prefix}.t#{k}" }, "#{prefix}.t"))
+      return why
+    end
     cached = !cache_key("thin").nil?   # (and the stamp is made before the threads start)
     jobs = [(ENV["NFCXX_LTO_JOBS"] || Etc.nprocessors).to_i, 1].max
     n = irs.size
@@ -691,6 +847,10 @@ module PathbLto
   def rewrite(cmd, dir)
     @mingw = mingw?(cmd)
     @prefix = cross_prefix(cmd)
+    @apple = apple?(cmd)
+    if @apple   # (a library's interface, or what the command says a program exports: exported_by_macho)
+      @exports = (linker_words(cmd) & [*APPLE_EXPORTS, "-dynamiclib", "-dylib", "-bundle", "-shared"]).any?
+    end
     ENV["CSKY_PREFIX"] = @prefix if csky?(cmd)   # (the units' compiles take the same toolchain)
     # (a DLL exports every global name unless told which, and the names that cross the cuts of a module are global there)
     @whole = @mingw && (cmd & %w[-shared -mdll --shared -Wl,--export-all-symbols]).any?
@@ -698,6 +858,10 @@ module PathbLto
     inputs = input_indices(cmd)
     objects = inputs.select { |i| cmd[i].end_with?(".o") }
     archives = inputs.select { |i| cmd[i].end_with?(".a") }
+    if @apple   # an archive that an option names too (-force_load FILE) stays whole: the option would still take all of it
+      forced = linker_words(cmd).each_cons(2).filter_map { |a, b| real(b) if a == "-force_load" }
+      archives.reject! { |i| forced.include?(real(cmd[i])) }
+    end
     groups = {}   # code options => [Unit, ...]
     add = lambda do |pos, label, member, owner, stored|
       stored.each_with_index do |(flags, ir, slim, helpers), n|
@@ -792,6 +956,7 @@ module PathbLto
         next nil unless scripts
         named.merge!(exported)
         named.merge!(scripts)
+        named["main"] = true if @apple   # (the linker's entry point: no start file refers to it)
         list = File.join(dir, "lto#{g}.named")
         File.write(list, named.keys.join("\n") + "\n")
         list
@@ -906,7 +1071,10 @@ module PathbLto
              rest.empty? ? (copy = nil; true) : system(ar_tool, "rcsT", copy, *rest, err: File::NULL)
            else
              FileUtils.cp(ar, copy)
-             system(ar_tool, "d", copy, *names, err: File::NULL)
+             if !system(ar_tool, "d", copy, *names, err: File::NULL) then false
+             elsif @apple && names.size == tables[ar].size then (copy = nil; true)   # (Apple's ar leaves a file without members)
+             else !@apple || system("ranlib", copy, err: File::NULL)
+             end
            end
       unless ok
         warn("nfcxx: -flto: ar could not rewrite #{ar}; linking the command as it is")

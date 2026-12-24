@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # Path B link-time optimization: the assembly of a slim object (-fno-fat-lto-objects, docs/notes/pathb-lto.md).
-#   scripts/pathb-lto-stub.rb -o OUT.s --payload=FILE.gz [--helpers=FILE.o] [--target=mingw64|csky] UNIT.ir
+#   scripts/pathb-lto-stub.rb -o OUT.s --payload=FILE.gz [--helpers=FILE.o] [--target=mingw64|csky|macos] UNIT.ir
 # A slim object has the unit's IR (section .nfcxx.lto, the bytes of FILE.gz) and no code: the link compiles it. What it does
 # have is the unit's symbols, so that the linker treats it as it would the compiled object when scripts/pathb-lto.rb asks it
 # which archive members a link takes and which files name which symbols:
@@ -11,6 +11,7 @@
 # of a header that nothing uses is not compiled, so what it refers to is not needed.
 # --target=mingw64: the assembly of a COFF object (coff below). --target=csky: bare-metal C-SKY,
 # where an undefined symbol is a word of data and a thread-local X is __emutls_v.X.
+# --target=macos: the assembly of an arm64 Mach-O object (macho below).
 # Exit status: 0 written; 3 the IR has a form the merge does not know (the caller then builds an ordinary object); 2 usage.
 require_relative "pathb-lto-merge"
 
@@ -50,6 +51,33 @@ module PathbLtoStub
     s << "\t.quad #{NEEDS_FLTO}\n"
   end
 
+  # The stub for macOS arm64, with the arguments of coff: a name has an underscore in front, an inline definition is a
+  # .weak_definition, a weak reference a .weak_reference. An undefined symbol is a word of data with its address, which dyld or
+  # the linker fills; a thread-local one is a descriptor, whose address only code can take.
+  def macho(defs, refs, tls)
+    name = ->(n) { "\"_#{n[1..]}" }
+    text = +"\t.text\n\t.p2align 2\n"
+    data = +"\t.data\n\t.p2align 3\n"
+    thread = +""
+    defs.each do |n, kind, linkage, _readonly|
+      label = "\t.globl #{name.(n)}\n#{"\t.weak_definition #{name.(n)}\n" unless linkage == :strong}#{name.(n)}:\n"
+      if kind == :function then text << label << "\tret\n"
+      elsif tls[n]
+        init = "\"_#{n[1...-1]}$tlv$init\""
+        thread << "\t.section __DATA,__thread_data,thread_local_regular\n\t.p2align 3\n#{init}:\n\t.quad 0\n" \
+                  "\t.section __DATA,__thread_vars,thread_local_variables\n#{label}\t.quad __tlv_bootstrap\n\t.quad 0\n\t.quad #{init}\n"
+      else data << label << "\t.quad 0\n"
+      end
+    end
+    refs.each do |n, weak|
+      into = tls[n] ? text : data
+      into << "\t.weak_reference #{name.(n)}\n" if weak
+      into << (tls[n] ? "\tadrp x0, #{name.(n)}@TLVPPAGE\n\tldr x0, [x0, #{name.(n)}@TLVPPAGEOFF]\n" : "\t.quad #{name.(n)}\n")
+    end
+    data << "\t.quad _#{NEEDS_FLTO}\n"
+    text << "\tret\n" << data << thread << "\t.subsections_via_symbols\n"
+  end
+
   def main(argv)
     out = nil
     payload = nil
@@ -57,12 +85,14 @@ module PathbLtoStub
     file = nil
     windows = false
     csky = false
+    macos = false
     argv.each_with_index do |a, i|
       if a == "-o" then out = argv[i + 1]
       elsif a.start_with?("--payload=") then payload = a.delete_prefix("--payload=")
       elsif a.start_with?("--helpers=") then helpers = a.delete_prefix("--helpers=")
       elsif a == "--target=mingw64" then windows = true
       elsif a == "--target=csky" then csky = true
+      elsif a == "--target=macos" then macos = true
       elsif i > 0 && argv[i - 1] == "-o" then nil
       else file = a
       end
@@ -93,12 +123,19 @@ module PathbLtoStub
     end
     # what the external definitions reach
     queue = []
+    thunks = {}
     unit.forms.each do |f|
       case f.head
       when "alias"
         queue << f.extra
       when "x87-thunk"
         bare = f.name[1...-1]
+        if macos && f.extra.start_with?("entry") && f.text.gsub(PathbLtoMerge::STRING, "S").include?(" weak ")
+          # (an inline function: kept when it is reached. The runtime archive of this target has none of the helpers that
+          # the long double functions of libc++'s headers would name)
+          thunks[f.name] = "\"__nfcxx_ldr_#{bare}\""
+          next
+        end
         queue << f.name << "\"__nfcxx_ldr_#{bare}\""
       when "function", "global"
         next if f.decl
@@ -115,6 +152,7 @@ module PathbLtoStub
       n = queue.pop
       next if seen[n]
       seen[n] = true
+      queue << thunks[n] if thunks[n]
       f = defs[n]
       next unless f
       f.text.scan(PathbLtoMerge::REF) do |sigil, name|
@@ -124,8 +162,15 @@ module PathbLtoStub
         end
       end
     end
-    if windows
-      # (an x87 thunk is not in this target's IR)
+    # (a call through an x87 thunk names the thunk, which the compiled unit defines itself: __nfcxx_x87c_F calls F,
+    # scripts/pathb-x87-thunks.rb)
+    refs.keys.each do |name|
+      next unless name.start_with?("\"__nfcxx_x87")
+      refs.delete(name)
+      callee = name[/\A"__nfcxx_x87c_(.+)"\z/, 1]
+      refs["\"#{callee}\""] = true if callee && !defs.key?("\"#{callee}\"")
+    end
+    if windows || macos
       made = {}
       list = []
       unit.forms.each do |f|
@@ -135,13 +180,22 @@ module PathbLtoStub
           list << [f.name, f.head == "function" ? :function : :object, f.linkage, first.include?(" (rodata)")]
         elsif f.head == "alias" && !made[f.name]
           list << [f.name, f.text.include?(" object") ? :object : :function, f.linkage == :weak ? :weakattr : :strong, false]
+        elsif f.head == "x87-thunk" && f.extra.start_with?("entry") && !made[f.name] && (seen[f.name] || !thunks[f.name])
+          list << [f.name, :function, f.text.gsub(PathbLtoMerge::STRING, "S").include?(" weak ") ? :weak : :strong, false]
         else next
         end
         made[f.name] = true
       end
+      undefined = refs.keys.reject { |n| made[n] }.to_h { |n| [n, weak_decl[n]] }
+      if macos
+        s = +"\t.section __LLVM,__nfcxx_lto\n\t.incbin \"#{payload}\"\n"
+        s << "\t.section __LLVM,__nfcxx_lto_vh\n\t.incbin \"#{helpers}\"\n" if helpers
+        File.binwrite(out, s << macho(list, undefined, thread))
+        return 0
+      end
       s = +"\t.section .nfcxx.lto,\"e\"\n\t.incbin \"#{payload}\"\n"
       s << "\t.section .nfcxx.lto.vh,\"e\"\n\t.incbin \"#{helpers}\"\n" if helpers
-      s << coff(list, refs.keys.reject { |n| made[n] }.to_h { |n| [n, weak_decl[n]] }, thread)
+      s << coff(list, undefined, thread)
       File.binwrite(out, s)
       return 0
     end
@@ -177,14 +231,6 @@ module PathbLtoStub
     end
     # the undefined symbols: an address through the GOT each (code that never runs), which a program, a position-independent
     # one and a shared object can all link, whatever defines the symbol
-    # (a call through an x87 thunk names the thunk, which the compiled unit defines itself: __nfcxx_x87c_F calls F,
-    # scripts/pathb-x87-thunks.rb)
-    refs.keys.each do |name|
-      next unless name.start_with?("\"__nfcxx_x87")
-      refs.delete(name)
-      callee = name[/\A"__nfcxx_x87c_(.+)"\z/, 1]
-      refs["\"#{callee}\""] = true if callee && !defs.key?("\"#{callee}\"")
-    end
     refs.each_key do |name|
       next if defined[name]
       if csky

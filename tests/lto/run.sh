@@ -78,7 +78,21 @@ want='2
 if [ "$got" = "$want" ]; then ok "constant parameters: the ones that every call agrees on"
 else bad "constant parameters" "$got"; fi
 
+# inline asm: only the names that are words of a template keep theirs; none is safe when a template can put one together
+got=$(ruby -r"$root/scripts/pathb-lto-merge.rb" -e '
+  w = ->(s) { PathbLtoMerge.asm_words(["(function \"f\"\n  (asm-block \"#{s.unpack1("H*")}\" (opnd in \"r\" 4 $\"x\")))\n"]) }
+  puts w.("bswap   %0").key?("\"helper\""), w.("call helper").key?("\"helper\""), w.("bl _helper").key?("\"helper\""), w.("movq %%rax, 8(%1)").nil?
+  puts w.("call help%c0").nil?, w.("call %c0er").nil?, w.("jmp %l[out]").nil?, w.(".macro m a\n call \\a\n .endm").nil?' | tr '\n' ' ')
+if [ "$got" = "false true true false true true false true " ]; then ok "inline asm: the names that a template spells"
+else bad "inline asm: the names that a template spells" "$got"; fi
+# ... so an asm block without a name in it neither keeps a unit out nor stops --internalize
+sed "s/\"call helper\"/\"$(printf 'nop' | od -An -tx1 | tr -d ' \n')\"/" $d/merge/asm.ir > "$tmp/nop.ir"
+out=$(ruby $merge --internalize="$tmp/named" -o "$tmp/nop-out.ir" $d/merge/a.ir "$tmp/nop.ir"); rc=$?
+if [ $rc = 0 ] && grep -q 'merged .*nop.ir' <<<"$out" && grep -q '^internal [1-9]' <<<"$out"; then ok "merge: an inline asm block that spells no name"
+else bad "merge: an inline asm block that spells no name" "status $rc; $out"; fi
+
 # --- the drivers --------------------------------------------------------------------------------------------------------
+if [ "$(uname -s)" = Darwin ]; then tests/lto/macos.sh || fail=1; exit $fail; fi   # (Mach-O: a script of its own)
 if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ] || [ ! -x build/qbe/qbe ] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] ||
    ! command -v objcopy >/dev/null; then
   echo "skip the driver tests: x86-64 Linux with the Path B harness, QBE and objcopy"

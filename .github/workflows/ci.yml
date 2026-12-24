@@ -459,6 +459,7 @@ jobs:
             tests/lib/run.sh
             # tests/target only emits C (--emit-c): no back end runs there, so the backend does not change what is tested.
             NFCXX_BACKEND=gcc tests/target/run.sh
+            tests/lto/macos.sh   # -flto (docs/notes/pathb-lto.md, "macOS")
           else
             tests/lib/run.sh
             tests/target/run.sh

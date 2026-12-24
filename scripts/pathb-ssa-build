@@ -444,7 +444,7 @@ def asm_helper(name, target)
   sym, body = ARM64_HELPERS.fetch(name) { error_exit("no arm64 assembly helper for #{name}") }
   apple = arm64_apple?(target)
   s = apple ? "_" + sym : sym
-  lines = body.map { |l| "\t" + l.gsub("ABORT", apple ? "_abort" : "abort") }
+  lines = body.map { |l| "\t" + l.gsub("ABORT", apple ? "_abort" : "abort").sub(".Lpathb", apple ? "Lpathb" : ".Lpathb") }
   if apple
     ["\t.text", "\t.globl #{s}", "\t.weak_definition #{s}", "#{s}:"] + lines
   else
@@ -1110,6 +1110,8 @@ end
 # pathb-x87-thunks.rb for the symbols the IL uses. A reference to a thunk with no matching form is refused (see below).
 # Each input is parsed once: the IR file (the data, alias, x87 and live-name forms) and the SSA text (the globals and functions).
 ir_forms = read_forms(ir_text)
+# the definitions with __attribute__((used)), for .no_dead_strip below (macOS)
+used_names = ir_forms.select { |f| (head(f) == "function" || head(f) == "global") && f.any? { |p| head(p) == "used" } }.map { |f| f[1] }
 # The functions that the module declares weak: undefined ones may be absent when the program is linked (Fn#operand's `&NAME`).
 Qbe.weak_funcs = {}
 ir_forms.each { |f| Qbe.weak_funcs[Qbe.symbol((f[1].respond_to?(:raw) ? f[1].raw : f[1].to_s).delete('"'))] = true if head(f) == "declare" && f.length == 3 && head(f[2]) == "weak" }
@@ -1287,6 +1289,16 @@ end
 asm = dbg_file_locs(asm)
 asm += marker_asm(il, qbe_target, asm)
 asm += x87_asm
+if arm64_apple?(qbe_target)
+  # Each symbol starts a piece of its own for the linker, as in clang's objects. Without this ld refuses an inline function's
+  # static variable that two units define, and a strong definition next to a weak one, and ld -r mixes up the exception
+  # tables. It also lets -dead_strip drop a single definition: not one with __attribute__((used)).
+  used_names.each do |x|
+    sym = "_#{Qbe.symbol(name_of.call(x))}"
+    asm << "\t.no_dead_strip #{sym}\n" if asm.include?("\n#{sym}:")
+  end
+  asm << "\t.subsections_via_symbols\n"
+end
 
 if output
   File.write(output, asm)
