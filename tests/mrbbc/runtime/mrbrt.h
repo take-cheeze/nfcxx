@@ -1059,6 +1059,17 @@ void mrbbc_strcat_lit(MV *dst, const char *p, long n);
 int mrbbc_chr_at(const MV *a);
 int mrbbc_chr_at0(const MV *s);
 int mrbbc_chr_include(MV *a, int ch);
+/* A character kept in a local as its byte (the lowering's CHR_LOCAL): mrbbc_chr_at's byte with the String's encoding above it,
+ * or -1, and the String of such a number. */
+int mrbbc_chr_enc_at(const MV *a);
+int mrbbc_chr_enc_at0(const MV *s);
+void mrbbc_chr_make(MV *dst, int ch);
+/* The String literal that is the argument of a core method (the lowering's STR_ARG), whose receiver is dst[-1]: the site's one
+ * frozen String, kept in *cell, for an Array (ary: the method is join) or a String of no program class; else a new String. */
+void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary);
+/* a[1].join(a[2]) (a[1].join unless sep) appended to a[0], a String nothing else holds, and 1, for an Array of Strings of
+ * a[0]'s encoding (the lowering's JOIN_OWN); else 0 with nothing done. */
+int mrbbc_join_own(MV *a, int sep);
 /* dst = the array of the n String literals of a packed table, frozen Strings when frozen */
 void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen);
 void mrbbc_aref_spread(MV *r, long n);
