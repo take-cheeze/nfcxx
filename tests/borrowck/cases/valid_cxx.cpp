@@ -40,6 +40,16 @@ static int rvalue(int n) { int &&r = n + 1; r++; return r; }
 static const char *thrown() { try { throw "text"; } catch (const char *s) { return s; } }
 static int caught(int n) { try { if (n) { P q{n, 2}; throw q; }; } catch (P &p) { return p.x + p.y; } return 0; }
 
+// The unwind destroys the temporary that the exception object is made from, which the next round makes again.
+struct T { int v; T(int n) : v(n) {} ~T() { v = 0; } };
+static int again(int n) {
+  int s = 0;
+  for (int i = 0; i < 3; i++) {
+    try { throw T(n).v; } catch (int e) { s += e; }
+  }
+  return s;
+}
+
 int main() {
   int bad = 0;
   bad += filled(1) != 4;
@@ -49,6 +59,6 @@ int main() {
   bad += back(0) != 3;
   bad += same(1) != 3 || conv(2) != 4 || member(6) != 6;
   bad += leave(0) != 2 || rvalue(1) != 3;
-  bad += thrown()[0] != 't' || caught(3) != 5;
+  bad += thrown()[0] != 't' || caught(3) != 5 || again(2) != 6;
   return bad;
 }

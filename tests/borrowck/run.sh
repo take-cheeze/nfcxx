@@ -181,6 +181,7 @@ jump_uninit uninitialized: x
 ref_temp_past use-after-scope: tmp
 ref_temp_call inactive-loan: .*pass
 catch_object return-local-address: exception object
+throw_temp_past use-after-scope: tmp
 LIST
 
 # A local that only some path to its read sets: an error with -fborrowck-init, not with -fborrowck.

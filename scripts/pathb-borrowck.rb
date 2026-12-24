@@ -4009,7 +4009,7 @@ class LocalLifetime
     end
   end
 
-  STORAGE_STATUS = %w[dead uninitialized initialized].to_h { |s| [s, [s].freeze] }.freeze
+  STORAGE_STATUS = %w[dead uninitialized initialized dropped].to_h { |s| [s, [s].freeze] }.freeze
 
   def reset_storage(root, state, status, clear_pointers = true)
     state.delete(linger_key(root)) if @deep_borrows
@@ -4930,7 +4930,9 @@ class LocalLifetime
       (@eh_pad_handlers[st] || []).each do |l, slots|
         raise BadIR, "unknown label #{l}" unless @labels.key?(l)
         ended = slots + ((@eh_scope_of[x] || []) - (@eh_label_scope[l] || [])).reject { |n| slots.include?(n) }
-        (@exc[id] ||= []) << [@labels[l], nil, ended]
+        # (a temporary that the cleanups destroyed and whose storage the handler still has: only its object ended)
+        kept = slots.select { |n| @temps[n] && (@eh_label_scope[l] || []).include?(n) }
+        (@exc[id] ||= []) << [@labels[l], nil, ended, kept]
       end
     end
   end
@@ -7942,7 +7944,7 @@ class LocalLifetime
   # The state at a handler's entry, from the states before and after a throwing call: the callee may have applied
   # any part of its effects. Unwinding destroyed the objects declared in the try body (their destructors are the ones
   # the normal path checks at scope end), and the runtime's longjmp leaves the try's frame on top of the stack.
-  def unwind_to(state, frame, slots)
+  def unwind_to(state, frame, slots, kept = nil)
     state = state.dup
     # A temporary whose storage spans the function (its decl is not in the try body) may be a C++ object the unwind
     # destroys: the checker cannot tell whether it was made inside the try block.
@@ -7952,8 +7954,9 @@ class LocalLifetime
     end
     slots.each do |name|
       next unless @slots[name]
-      reset_storage(name, state, 'dead', false)
-      reset_drop_flags(name, state, 'dead')
+      status = kept && kept.include?(name) ? 'dropped' : 'dead'
+      reset_storage(name, state, status, false)
+      reset_drop_flags(name, state, status)
       origins = ['local:' + name]
       loans_at(name).each do |id, loan|
         next unless loan[0] == name
@@ -8108,9 +8111,9 @@ class LocalLifetime
               flow.call(succ, edge)
             end
             if excs && !excs.empty?
-              excs.each do |handler, frame, slots|
+              excs.each do |handler, frame, slots, kept|
                 joined = join_states(before, out)
-                edge = unwind_to(joined, frame, slots)
+                edge = unwind_to(joined, frame, slots, kept)
                 guard_shadow_keep(joined, edge) if has_guards
                 flow.call(handler, expire ? expire_dead_loans(edge, nid, handler) : edge)
               end

@@ -4225,6 +4225,8 @@ one still does (see the end of this section). `tests/borrowck/cases/valid_cxx.cp
   `(scope-end)` at the reference's, not at the end of the full expression.
 - **A thrown pointer.** `catch (const char *s)` gets the pointer that was thrown, not the address of the exception object, and may
   return it. The address of a caught object, or of its member, still ends with the handler.
+- **A temporary alive at a `throw`** (`throw std::string(std::string(n, 'x'));` in a loop). The unwind destroys it, but its slot, which
+  spans the function, is still there in the handler: it holds a destroyed object, which the next round makes again.
 - **A program's own `operator new` and `operator delete`** and **atomics that return void**: refused, no longer malformed IR.
 
 Still reported: a pointer kept to a GNU compound literal, `T *a = (T[]){n, n}; a[0]`
