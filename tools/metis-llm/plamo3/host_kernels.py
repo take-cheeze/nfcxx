@@ -21,6 +21,28 @@ class AttArgs(ctypes.Structure):
         (k, I32) for k in ("n", "rows", "cores", "nh", "nkv", "hd", "ctx")] + [("lo", ctypes.c_float)]
 
 
+def build(name, flags=()):
+    """name.cpp as a shared library, built once per source (None: no compiler)."""
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".cpp")
+    key = hashlib.sha256(open(src, "rb").read() + platform.machine().encode()).hexdigest()[:16]
+    d = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "nfcxx-metis")
+    so = os.path.join(d, f"{name}-{key}.so")
+    if not os.path.exists(so):
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(suffix=".so", dir=d)
+        os.close(fd)
+        cmd = [os.environ.get("CXX", "g++"), "-O3", "-std=c++17", *flags, "-shared", "-fPIC", "-pthread", src, "-o",
+               tmp, "-ldl"]
+        try:
+            subprocess.run(cmd, check=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            os.unlink(tmp)
+            print(f"{name}: not built ({e})", flush=True)
+            return None
+        os.replace(tmp, so)
+    return ctypes.CDLL(so)
+
+
 def load(threads):
     """The library with `threads` worker threads besides the callers, or None (no AVX2 / F16C, or no compiler)."""
     try:
@@ -29,24 +51,9 @@ def load(threads):
         return None
     if not {"avx2", "fma", "f16c"} <= set(flags):
         return None
-    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host_kernels.cpp")
-    key = hashlib.sha256(open(src, "rb").read() + platform.machine().encode()).hexdigest()[:16]
-    d = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "nfcxx-metis")
-    so = os.path.join(d, f"host_kernels-{key}.so")
-    if not os.path.exists(so):
-        os.makedirs(d, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(suffix=".so", dir=d)
-        os.close(fd)
-        cmd = [os.environ.get("CXX", "g++"), "-O3", "-std=c++17", "-mavx2", "-mfma", "-mf16c", "-shared", "-fPIC",
-               "-pthread", src, "-o", tmp]
-        try:
-            subprocess.run(cmd, check=True)
-        except (OSError, subprocess.CalledProcessError) as e:
-            os.unlink(tmp)
-            print(f"host_kernels: not built ({e}), using torch", flush=True)
-            return None
-        os.replace(tmp, so)
-    lib = ctypes.CDLL(so)
+    lib = build("host_kernels", ("-mavx2", "-mfma", "-mf16c"))
+    if lib is None:
+        return None
     lib.hk_threads.argtypes = [ctypes.c_int]
     lib.hk_attention.argtypes = [ctypes.POINTER(AttArgs)]
     lib.hk_rescore.argtypes = [P, P, P, ctypes.c_int, ctypes.c_int, P, P, P]

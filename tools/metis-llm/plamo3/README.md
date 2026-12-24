@@ -202,7 +202,7 @@ translations at once:
     card's qkv buffer to o's input buffer in one step: q/k norms, RoPE, the KV cache, attention, hi/lo int8. The KV
     cache is fp16 (half the memory: 192 sequences in ~3.2 GB). The outputs of all 256 requests equal the torch path's.
   - Host threads slow the card calls: a layer call took 8.9 ms with 3 workers and 7.7 alone. The host half fits
-    in the other group's card call, so 0 to 2 workers all give ~249 tok/s, 3 give 224 (`--workers`, default 1).
+    in the other group's card call, so 0 to 2 workers all give ~249 tok/s, 3 give 224 (`--workers`; with --host-io below 2 are best, the default).
   - The card is now in a call 97% of the time. A 128-row layer call is 5.9 ms of kernels and ~1.8 ms of transfers and
     fixed cost, and the two groups' calls did not overlap (one served every 7.7 ms). 160 rows a pass
     (`fused_build.py --rows 160`, 10 chunks: ~20.5 KB of L1 a row) spread the weight stream over more rows. It
@@ -212,11 +212,23 @@ translations at once:
     |---|---|---|---|
     | before (torch, `--batch 128`, 128 rows) | 459 | 100.8 | 181.7 |
     | 128 rows, `--batch 192` | 341 | 123.7 | 263.1 |
-    | 160 rows, `--batch 256` | 275 | 153.4 | **290.7** |
+    | 160 rows, `--batch 256` | 275 | 153.4 | 290.7 |
+    | the same with `--host-io` (below) | 275 | 153.4 | **354.2** |
 
   - No gain: the runtime's `double_buffer` (a depth-2 pipeline: a call returns the result of the call two before) left
     a layer call at 7.7 ms and failed a DMA transfer on this graph-type model; neither did the PCIe ASPM policy or the
     CPU's energy preference.
+- **Transfers beside the kernels** (2026-12-24; `fused_build.py --host-io`, `card_dma.cpp`): the driver calls inside a
+  160-row layer call are upload 0.63 ms, kernels 6.55, download 0.8-0.9, ~0.5 of setup, and `run_graph` lets no
+  other thread's call in before its own download is done (two threads: 8.7 ms a call, as one). So the graphs got no
+  inputs and outputs (the runtime accepts that), each group has an att and an out buffer of its own in the pool, and
+  the host moves them with the driver's DMA ioctl on device files of its own while the other group's kernels run:
+  6.93 ms a call, the outputs bit-identical. 290.7 -> 342 tok/s with one host worker, 354 with two (one run each).
+  - The runtime does not tell the pool's address. `cd_watch` hooks libaxldev's `ioctl` for the runtime's upload of h
+    (`start_g`, the one graph input left) and notes where it goes; random rows must read back from there before
+    anything is written (`CardGemm._host_io`). This leans on the runtime's one fixed pool and on the driver's ioctl
+    ABI (SDK 1.9.0, driver 1.8.6): an update needs a look.
+  - S1, D and head are still shared by the groups: right only because the runtime runs one graph at a time.
 - Below AxScript: `taskstream/` builds the same card model from task streams of our own (the SDK's ATEX task
   model, packer and C renderer, no alto passes); `taskstream/README.md` writes up what patching the card at each
   level gave and the traps.
@@ -232,8 +244,8 @@ card_build.py PACKED_GPTQ card64h.axm --rows 64 --mlp ACT_SCALES.json --head-gma
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64h.axm --batch 64 --rows 64 --groups 2   # on the card host
 fused_build.py PACKED_GPTQ fused128.axm --act ACT_SCALES.json --rows 128 --groups 2   # 50 graphs, 2.6 GB
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused128.axm --batch 128 --rows 128 --groups 2 --ctx 256
-fused_build.py PACKED_GPTQ fused160.axm --act ACT_SCALES.json --rows 160 --groups 2   # the fastest for long queues
-plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused160.axm --batch 256 --rows 160 --groups 2 --ctx 256
+fused_build.py PACKED_GPTQ fused160h.axm --act ACT_SCALES.json --rows 160 --groups 2 --host-io   # the fastest for long queues
+plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused160h.axm --batch 256 --rows 160 --groups 2 --ctx 256
 host_kernels.py      # the native host half against torch, on random data
 layer_kernels.py nq [--mode cat|sum]      # nq alone on one core, against numpy
 ```

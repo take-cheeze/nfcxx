@@ -170,6 +170,9 @@ class CardGemm:
         self.local = threading.local()  # each thread its own input/output buffers
         self.lock = threading.Lock()  # one graph on the card at a time; the host work around it overlaps
         self.calls = 0
+        self.hio = self.meta.get("host_io")
+        if self.hio:
+            self._host_io()
 
     @property
     def buf(self):
@@ -268,6 +271,48 @@ class CardGemm:
         n = int(np.prod(shape)) * np.dtype(dtype).itemsize
         return fd, n, np.frombuffer(mmap.mmap(fd, n), dtype).reshape(shape)
 
+    def _host_io(self):
+        """A `fused_build.py --host-io` model: find its io pool on the card (the runtime does not tell) and check it
+        before anything is written there: random rows the runtime uploads as each group's h must read back from the
+        address found."""
+        import ctypes
+        import glob
+
+        import host_kernels
+
+        cd = self.cd = host_kernels.build("card_dma")
+        assert cd is not None, "a --host-io model needs a C++ compiler for card_dma.cpp"
+        cd.cd_watch.argtypes, cd.cd_watched.restype = [ctypes.c_size_t], ctypes.c_uint64
+        cd.cd_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        cd.cd_xfer.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_int]
+        devs = sorted(d for d in glob.glob("/dev/metis-*") if not os.path.islink(d))
+        assert len(devs) == 1, f"--host-io: one card expected, found {devs}"
+        self.dev = devs[0].encode()
+        Y, shape = self.hio, (self.rows, self.meta["shapes"]["o"][1] // 64, 64)
+        h, back = self._dbuf(shape, np.float16), self._dbuf(shape, np.float16)
+        self.pool = None
+        for g in range(self.meta["groups"]):
+            h[2][:] = np.random.default_rng(g).standard_normal(shape)
+            assert cd.cd_watch(h[1]), "card_dma: libaxldev's ioctl not found"
+            self._frun(f"start_g{g}", [h], [])
+            at = cd.cd_watched()
+            assert at, "card_dma: the runtime's upload was not seen"
+            assert self.pool in (None, at - Y[f"B{g}"]), "card_dma: the groups' buffers are not in one pool"
+            self.pool = at - Y[f"B{g}"]
+            self._move(back, f"B{g}", False)
+            assert (back[2] == h[2]).all(), "card_dma: the pool is not where the runtime's upload went"
+
+    def _move(self, buf, name, write):
+        """A whole buffer to (write) or from the io pool's buffer `name`, beside whatever the card computes."""
+        with self.lock:
+            fds = self.__dict__.setdefault("_fds", {})
+            f = fds.get(buf[0])
+            if f is None:
+                f = fds[buf[0]] = self.cd.cd_open(self.dev, buf[0])
+                assert f >= 0, os.strerror(-f)
+        r = self.cd.cd_xfer(f, self.pool + self.hio[name], buf[1], int(write))
+        assert r == 0, (name, os.strerror(-r))
+
     def _frun(self, graph, ins, outs):
         """Run a fused graph on dmabufs. No lock: the groups' graphs touch disjoint card buffers, and with two
         threads calling at once one's transfers overlap the other's compute (two threads alternating layer calls:
@@ -309,7 +354,9 @@ class CardGemm:
         hb = b["h"][2]
         hb[n:] = 0
         hb[:n] = h.reshape(n, -1, 64).numpy()
-        self._frun(f"start_g{b['g']}", [b["h"]], [b["qkv"]])
+        self._frun(f"start_g{b['g']}", [b["h"]], [] if self.hio else [b["qkv"]])
+        if self.hio:
+            self._move(b["qkv"], f"out{b['g']}", False)
         return b
 
     def layer(self, i, hi, lo):
@@ -327,7 +374,14 @@ class CardGemm:
     def layer_raw(self, i, b, n):
         """`layer` with its input already in b["att"]; the next qkv is left in b["qkv"] (returns None)."""
         last = i + 1 == self.meta["layers"]
-        self._frun(f"l{i}_g{b['g']}", [b["att"]], [b["gmax"], b["h"]] if last else [b["qkv"]])
+        g, outs = b["g"], [b["gmax"], b["h"]] if last else [b["qkv"]]
+        if self.hio:
+            self._move(b["att"], f"att{g}", True)
+            self._frun(f"l{i}_g{g}", [], [])
+            for o, name in zip(outs, (f"out{g}", f"B{g}")):
+                self._move(o, name, False)
+        else:
+            self._frun(f"l{i}_g{g}", [b["att"]], outs)
         if last:
             return (torch.from_numpy(b["gmax"][2][:, :n]).permute(1, 0, 2, 3).float(),
                     torch.from_numpy(b["h"][2][:n]).reshape(n, -1).float())
@@ -1099,7 +1153,7 @@ def main():
     ap.add_argument("--groups", type=int, default=1, help="--rows: the sequences in this many groups, one a thread")
     ap.add_argument("--threads", type=int,
                     help="torch's threads, each group's thread this many (run: default (cores - 1) / groups)")
-    ap.add_argument("--workers", type=int, default=1,
+    ap.add_argument("--workers", type=int, default=2,
                     help="run, a fused card: host_kernels.cpp worker threads beside the serving threads (-1: the torch code). "
                     "More than the card wait needs slows the card calls down (h8, 5 cores: 3 lose 10%%)")
     ap.add_argument("--dump", help="--rows: write the generated ids here (json)")
