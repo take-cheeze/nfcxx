@@ -242,6 +242,12 @@ class Plan:
         self.lines.append(f"X {m.id}")
         return self
 
+    def queue(self, m: Model) -> Plan:
+        """``execute`` without waiting: consecutive queued models start back to
+        back on the card. Later copies, transfers and executes wait for them."""
+        self.lines.append(f"A {m.id}")
+        return self
+
     def bind(self, m: Model, io: str, which, buf: int, offset: int = 0) -> Plan:
         self.lines.append(
             f"B {m.id} {io} {AXSession._io_index(m, io, which)} {buf} {int(offset)}"
@@ -295,6 +301,7 @@ class AXSession:
         self._lines: queue.Queue = queue.Queue()
         self._seq = itertools.count()
         self.exec_us = 0
+        self.plan_us: dict[str, int] = {}
         self.runs = 0
         self.timing: dict[str, list[float]] = {}  # command -> [calls, seconds]
         self._pending: collections.deque = collections.deque()  # replies not yet read
@@ -503,14 +510,14 @@ class AXSession:
         path = os.path.join(self.host_dir, "t", f"plan{plan.tag}.txt")
         with open(path, "w") as f:
             f.write("\n".join(plan.lines) + "\n")
-        ex, total = (
+        ex, total, *parts = (
             int(v)
-            for v in self._cmd(f"PLAN {self.guest_dir}/t/plan{plan.tag}.txt").split()[
-                1:3
-            ]
+            for v in self._cmd(f"PLAN {self.guest_dir}/t/plan{plan.tag}.txt").split()[1:]
         )
+        # microseconds of the last plan by kind; "file" (the share's files) is part of write and read
+        self.plan_us = dict(zip(("bind", "copy", "write", "read", "file"), parts), exec=ex, total=total)
         self.exec_us += ex
-        self.runs += sum(1 for ln in plan.lines if ln.startswith("X "))
+        self.runs += sum(1 for ln in plan.lines if ln[:2] in ("X ", "A "))
         return ex, total
 
     # -- device tensor store: tensors that stay on the device between models --

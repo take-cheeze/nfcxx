@@ -32,6 +32,8 @@ on:
       - "scripts/uopgen/**"
       - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
+      - "tests/uop/hexagon_convnext/**"
+      - "tools/hexagon-vision/**"
       - "tests/uop/hmx/**"
       - "tools/onnx-remote-workers/**"
       - "3rd/onnx-remote-transport/**"
@@ -60,6 +62,8 @@ on:
       - "scripts/uopgen/**"
       - "tests/uop/hvx_helpers/**"
       - "tests/uop/hexagon_graph/**"
+      - "tests/uop/hexagon_convnext/**"
+      - "tools/hexagon-vision/**"
       - "tests/uop/hmx/**"
       - "tools/onnx-remote-workers/**"
       - "3rd/onnx-remote-transport/**"
@@ -174,6 +178,9 @@ jobs:
       # call order and, byte for byte, the same graph.h, kernels and weights blob (docs/notes/uop-dsp-graph.md)
       - name: Hexagon graph program emitter (tests/uop/hexagon_graph)
         run: CLANG=clang-19 tests/uop/hexagon_graph/run.sh
+
+      - name: Looped ConvNeXt V2's plan (tests/uop/hexagon_convnext)
+        run: ruby tests/uop/hexagon_convnext/test_plan.rb
 
       # The onnx-remote device workers (tools/onnx-remote-workers) without their SDKs: they compile against the declaration
       # stubs, the Hexagon stub covers every method of the IDL dsp_graph.rb emits, and the vendored transport is the pinned

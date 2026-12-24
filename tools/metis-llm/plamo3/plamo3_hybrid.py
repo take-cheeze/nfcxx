@@ -170,6 +170,9 @@ class CardGemm:
         self.local = threading.local()  # each thread its own input/output buffers
         self.lock = threading.Lock()  # one graph on the card at a time; the host work around it overlaps
         self.calls = 0
+        self.hio = self.meta.get("host_io")
+        if self.hio:
+            self._host_io()
 
     @property
     def buf(self):
@@ -268,6 +271,48 @@ class CardGemm:
         n = int(np.prod(shape)) * np.dtype(dtype).itemsize
         return fd, n, np.frombuffer(mmap.mmap(fd, n), dtype).reshape(shape)
 
+    def _host_io(self):
+        """A `fused_build.py --host-io` model: find its io pool on the card (the runtime does not tell) and check it
+        before anything is written there: random rows the runtime uploads as each group's h must read back from the
+        address found."""
+        import ctypes
+        import glob
+
+        import host_kernels
+
+        cd = self.cd = host_kernels.build("card_dma")
+        assert cd is not None, "a --host-io model needs a C++ compiler for card_dma.cpp"
+        cd.cd_watch.argtypes, cd.cd_watched.restype = [ctypes.c_size_t], ctypes.c_uint64
+        cd.cd_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        cd.cd_xfer.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_int]
+        devs = sorted(d for d in glob.glob("/dev/metis-*") if not os.path.islink(d))
+        assert len(devs) == 1, f"--host-io: one card expected, found {devs}"
+        self.dev = devs[0].encode()
+        Y, shape = self.hio, (self.rows, self.meta["shapes"]["o"][1] // 64, 64)
+        h, back = self._dbuf(shape, np.float16), self._dbuf(shape, np.float16)
+        self.pool = None
+        for g in range(self.meta["groups"]):
+            h[2][:] = np.random.default_rng(g).standard_normal(shape)
+            assert cd.cd_watch(h[1]), "card_dma: libaxldev's ioctl not found"
+            self._frun(f"start_g{g}", [h], [])
+            at = cd.cd_watched()
+            assert at, "card_dma: the runtime's upload was not seen"
+            assert self.pool in (None, at - Y[f"B{g}"]), "card_dma: the groups' buffers are not in one pool"
+            self.pool = at - Y[f"B{g}"]
+            self._move(back, f"B{g}", False)
+            assert (back[2] == h[2]).all(), "card_dma: the pool is not where the runtime's upload went"
+
+    def _move(self, buf, name, write):
+        """A whole buffer to (write) or from the io pool's buffer `name`, beside whatever the card computes."""
+        with self.lock:
+            fds = self.__dict__.setdefault("_fds", {})
+            f = fds.get(buf[0])
+            if f is None:
+                f = fds[buf[0]] = self.cd.cd_open(self.dev, buf[0])
+                assert f >= 0, os.strerror(-f)
+        r = self.cd.cd_xfer(f, self.pool + self.hio[name], buf[1], int(write))
+        assert r == 0, (name, os.strerror(-r))
+
     def _frun(self, graph, ins, outs):
         """Run a fused graph on dmabufs. No lock: the groups' graphs touch disjoint card buffers, and with two
         threads calling at once one's transfers overlap the other's compute (two threads alternating layer calls:
@@ -300,13 +345,19 @@ class CardGemm:
     def start(self, h):
         """Fused model: the embeddings h [n <= rows, H] into this thread's residual stream on the card, and layer
         0's qkv. Returns qkv [n, Nqkv]: dot products times OUT_SCALE and the row's scale (the card applies it)."""
+        return self._qkv(self.start_raw(h), h.shape[0])
+
+    def start_raw(self, h):
+        """`start`, returning this thread's buffers (b["qkv"][2]: the card's output as it lies)."""
         b, n = self._fused(), h.shape[0]
         assert n <= self.rows, n
         hb = b["h"][2]
         hb[n:] = 0
         hb[:n] = h.reshape(n, -1, 64).numpy()
-        self._frun(f"start_g{b['g']}", [b["h"]], [b["qkv"]])
-        return self._qkv(b, n)
+        self._frun(f"start_g{b['g']}", [b["h"]], [] if self.hio else [b["qkv"]])
+        if self.hio:
+            self._move(b["qkv"], f"out{b['g']}", False)
+        return b
 
     def layer(self, i, hi, lo):
         """Fused model: layer i from its attention output (hi / lo [n, K] int8 parts, its row scale irrelevant) to
@@ -317,12 +368,23 @@ class CardGemm:
         x[0:2 * n:2] = hi.reshape(n, -1, 64).numpy()
         x[1:2 * n:2] = lo.reshape(n, -1, 64).numpy()
         x[2 * n:] = 0
+        out = self.layer_raw(i, b, n)
+        return self._qkv(b, n) if out is None else out
+
+    def layer_raw(self, i, b, n):
+        """`layer` with its input already in b["att"]; the next qkv is left in b["qkv"] (returns None)."""
         last = i + 1 == self.meta["layers"]
-        self._frun(f"l{i}_g{b['g']}", [b["att"]], [b["gmax"], b["h"]] if last else [b["qkv"]])
+        g, outs = b["g"], [b["gmax"], b["h"]] if last else [b["qkv"]]
+        if self.hio:
+            self._move(b["att"], f"att{g}", True)
+            self._frun(f"l{i}_g{g}", [], [])
+            for o, name in zip(outs, (f"out{g}", f"B{g}")):
+                self._move(o, name, False)
+        else:
+            self._frun(f"l{i}_g{g}", [b["att"]], outs)
         if last:
             return (torch.from_numpy(b["gmax"][2][:, :n]).permute(1, 0, 2, 3).float(),
                     torch.from_numpy(b["h"][2][:n]).reshape(n, -1).float())
-        return self._qkv(b, n)
 
     def __call__(self, i, m, xq, lo=None):
         """xq [rows, K] int8 -> [rows, N] float (the dot products times OUT_SCALE); with a split model also lo
@@ -359,6 +421,40 @@ def rot(x):
     return torch.cat([-x[..., h:], x[..., :h]], -1)
 
 
+class _Merge:
+    """Hands one serving thread's sequences to another once the queue is empty and both fit one pass: a pass costs
+    the card nearly the same whatever its rows. The threads share the KV cache, so only the bookkeeping moves."""
+
+    def __init__(self, groups, rows):
+        self.m = threading.Lock()
+        self.rows = rows
+        self.n = {g: None for g in range(groups)}  # serving thread -> its last known sequences (None: unknown)
+        self.inbox = {g: {} for g in range(groups)}
+
+    def offer(self, me, live):
+        """Called by thread `me` between passes, the queue empty. Returns the sequences it goes on with, or None:
+        it has none left, or gave them away (the thread ends)."""
+        with self.m:
+            live = {**live, **self.inbox[me]}
+            self.inbox[me] = {}
+            if live:
+                for g, n in self.n.items():
+                    if g != me and n is not None and n + len(live) <= self.rows:
+                        self.inbox[g].update(live)
+                        self.n[g] += len(live)
+                        live = {}
+                        break
+            if not live:
+                del self.n[me]
+                return None
+            self.n[me] = len(live)
+            return live
+
+    def fail(self):
+        with self.m:  # nobody may hand anything to a dead thread
+            self.n = {g: None for g in self.n}
+
+
 class Hybrid:
     def __init__(self, packed, gemm, ctx=512, split=True):
         self.p, self.gemm, self.ctx, self.split = packed, gemm, ctx, split
@@ -393,6 +489,16 @@ class Hybrid:
             self.rope[full] = (torch.from_numpy((np.cos(emb) * conc).astype(np.float32)),
                                torch.from_numpy((np.sin(emb) * conc).astype(np.float32)))
         self.full = [(i + 1) % c["sliding_window_pattern"] == 0 for i in range(packed.L)]
+        self.native = None  # the native host half of a fused layer (`use_native`)
+
+    def use_native(self, threads):
+        """Run the host half of the fused layers in host_kernels.cpp, with `threads` workers shared by the serving
+        threads (False if it cannot be built here: the torch code stays)."""
+        import host_kernels
+
+        if isinstance(self.gemm, CardGemm) and self.gemm.meta.get("fused"):
+            self.native = host_kernels.load(threads)
+        return self.native is not None
 
     def mlp_out(self, i, x):
         """down(silu(gate) * up) of the MLP input x [rows, H]: the whole MLP on the card when its model has it."""
@@ -609,6 +715,9 @@ class Hybrid:
         qd, kd = self.nh * self.hd, self.nkv * self.hd
         g = self.nh // self.nkv
         starts = np.concatenate([[0], np.cumsum(lens)])
+        if self.native:
+            assert as_ids, "the fused model returns the head's gmax only"
+            return self._step_native(segs, lens, starts, pos, h, kv)
         one = [j for j, n in enumerate(lens) if n == 1]
         rows1 = torch.as_tensor(starts[one], dtype=torch.long)
         slots1 = torch.as_tensor([segs[j][0] for j in one], dtype=torch.long)
@@ -690,6 +799,44 @@ class Hybrid:
         last = rms(h[lr], self.norm)
         return self.head_ids(last) if as_ids else self.linear(None, "head", last)
 
+    def _step_native(self, segs, lens, starts, pos, h, kv):
+        """`step` on the fused model with host_kernels.cpp between the card calls: it reads the card's qkv buffer
+        and writes o's input buffer in place. kv: `new_cache_native`'s (K, V) per layer."""
+        import ctypes
+
+        import host_kernels
+
+        gemm = self.gemm
+        n = h.shape[0]
+        slot = np.concatenate([np.full(m, b, np.int32) for (b, _, _), m in zip(segs, lens)])
+        pos = pos.numpy().astype(np.int32)
+        t0 = time.perf_counter()
+        b = gemm.start_raw(h)
+        t0 = self._t("card", t0)
+        ptr = lambda x: x.ctypes.data
+        for i in range(self.p.L):
+            cos, sin = self.rope[self.full[i]]
+            scale, nq, nk = self._native_const(i)
+            K, V = kv[i]
+            a = host_kernels.AttArgs(
+                ptr(b["qkv"][2]), ptr(scale), ptr(nq), ptr(nk), cos.data_ptr(), sin.data_ptr(), ptr(K), ptr(V),
+                ptr(slot), ptr(pos), ptr(b["att"][2]), n, gemm.rows, gemm.cores, self.nh, self.nkv, self.hd, self.ctx,
+                LO)
+            self.native.hk_attention(ctypes.byref(a))
+            t0 = self._t("attention", t0)
+            out = gemm.layer_raw(i, b, n)
+            t0 = self._t("card", t0)
+        gm, h = out
+        lr = torch.as_tensor(starts[1:] - 1)
+        return self.head_pick(gm[lr], rms(h[lr], self.norm))
+
+    def _native_const(self, i):
+        c = self.__dict__.setdefault("_consts", {})
+        if i not in c:
+            c[i] = tuple(np.ascontiguousarray(x.reshape(-1).numpy())
+                         for x in (self.s[i, "qkv"] / OUT_SCALE, self.n[i, "n_q"], self.n[i, "n_k"]))
+        return c[i]
+
     def _resid(self, i, h, hc, att):
         """o, both norms and residual adds and the MLP of layer i as one fused card call would run them (simulated):
         the card adds in float18 (its sums, the norms' outputs). resid "card": the residual stream lives on the card
@@ -744,6 +891,17 @@ class Hybrid:
         WT, s = self._head_t(), self.s[None, "head"].reshape(-1)
         ids = torch.empty(n, dtype=torch.long)
         blk = torch.arange(GB) * 64
+        if self.native:
+            keep = (top >= top[:, :1] - tol * top[:, :1].abs()).numpy()  # [n, most]
+            e = idx.numpy()
+            cols = (e // (G * 64) * Nc + e // 64 % G * GB * 64 + e % 64)[..., None] + blk.numpy()  # [n, most, GB]
+            at = np.concatenate([[0], np.cumsum(keep.sum(1) * GB)]).astype(np.int64)
+            cols = np.ascontiguousarray(cols[keep].reshape(-1).astype(np.int64))
+            x, s = np.ascontiguousarray(x.numpy()), s.numpy()
+            self.native.hk_rescore(WT.ctypes.data, s.ctypes.data, x.ctypes.data, n, x.shape[1], cols.ctypes.data,
+                                   at.ctypes.data, ids.data_ptr())
+            self._t("head argmax", t0)
+            return ids
         for r in range(n):
             e = idx[r][top[r] >= top[r, 0] - tol * top[r, 0].abs()]
             c, g, ln = e // (G * 64), e // 64 % G, e % 64
@@ -763,23 +921,40 @@ class Hybrid:
         if isinstance(max_new, int):
             max_new = [max_new] * len(prompts)
         outs = [[] for _ in prompts]
-        waiting = list(range(len(prompts)))[::-1]
+        # the longest prompts first: a translation's length follows its source's, so the queue's end is short ones
+        # and the last passes are not left to a few long stragglers
+        waiting = sorted(range(len(prompts)), key=lambda w: len(prompts[w]))
         self.passes = self.rows_used = 0
+        # the tokens all prompts start with (the chat template) are run once a group, not once a prompt
+        pre = os.path.commonprefix([list(p[:-1]) for p in prompts]) if len(prompts) > groups else []
+        S = slots // groups
+        if self.native:  # one cache for all groups: a group's sequences can move to another (`_Merge`)
+            kv = self.new_cache_native(S * groups)
+            caches = [kv] * groups
+            free = [list(range(g * S, (g + 1) * S))[::-1] for g in range(groups)]
+        else:
+            caches = [None] * groups  # its thread makes it
+            free = [list(range(S))[::-1] for _ in range(groups)]
+        merge = _Merge(groups, rows) if self.native and groups > 1 else None
+        args = [(prompts, max_new, rows, waiting, outs, caches[g] or S, free[g], pre, merge, g) for g in range(groups)]
         if groups == 1:
-            self._serve(prompts, max_new, slots, rows, waiting, outs)
+            self._serve(*args[0])
             return outs
         # groups of sequences served by threads of their own off the one queue: while one group's GEMM is on the
         # card, the others do their host work (the card runs one graph at a time, `CardGemm.lock`)
         errs = []
 
-        def run():
+        def run(a):
             try:
-                self._serve(prompts, max_new, slots // groups, rows, waiting, outs)
+                with torch.no_grad():
+                    self._serve(*a)
             except BaseException as e:  # a thread's failure fails the run (not some prompts quietly unserved)
                 errs.append(e)
+                if merge:
+                    merge.fail()
                 raise
 
-        ts = [threading.Thread(target=run) for _ in range(groups)]
+        ts = [threading.Thread(target=run, args=(a,)) for a in args]
         for t in ts:
             t.start()
         for t in ts:
@@ -788,17 +963,31 @@ class Hybrid:
             raise RuntimeError("a serving thread failed") from errs[0]
         return outs
 
-    def _serve(self, prompts, max_new, slots, rows, waiting, outs):
-        kv = self.new_cache(slots)
-        free = list(range(slots))[::-1]
+    def _serve(self, prompts, max_new, rows, waiting, outs, kv, free, pre, merge, me):
+        if isinstance(kv, int):
+            kv = self.new_cache(kv)
+        np0 = len(pre)
+        if np0:
+            for a in range(0, np0, rows):
+                self.step([(free[0], pre[a:a + rows], a)], kv, as_ids=True)
+            for K, V in kv:
+                for b in free[1:]:
+                    K[b, :, :np0], V[b, :, :np0] = K[free[0], :, :np0], V[free[0], :, :np0]
         live = {}  # slot -> [prompt index, tokens fed so far, tokens left to prefill]
         while True:
+            if merge and not waiting:  # the queue is empty: two groups that fit one pass become one
+                got = merge.offer(me, live)
+                if got is None:
+                    return
+                live = got
             if not live:
                 try:
                     b, w = free.pop(), waiting.pop()
                 except IndexError:
+                    if merge:
+                        continue  # the queue ran dry just now: leave through `merge`
                     return
-                live[b] = [w, 0, len(prompts[w])]
+                live[b] = [w, np0, len(prompts[w]) - np0]
             segs = []
             for b, st in live.items():
                 if not st[2]:
@@ -815,14 +1004,15 @@ class Hybrid:
                     except IndexError:
                         break
                     b = free.pop()
-                    st = live[b] = [w, 0, len(prompts[w])]
+                    st = live[b] = [w, np0, len(prompts[w]) - np0]
                 if st[2]:
                     n = min(room, st[2])
                     segs.append((b, prompts[st[0]][st[1]:st[1] + n], st[1]))
                     room -= n
             nxt = self.step(segs, kv, as_ids=True)
-            self.passes += 1
-            self.rows_used += sum(len(t) for _, t, _ in segs)
+            with self.head_lock:
+                self.passes += 1
+                self.rows_used += sum(len(t) for _, t, _ in segs)
             for (b, t, a), tok in zip(segs, nxt.tolist()):
                 st = live[b]
                 st[1] += len(t)
@@ -835,7 +1025,10 @@ class Hybrid:
                 if tok in STOP or len(o) >= max_new[st[0]] or st[1] + 1 >= self.ctx:
                     del live[b]
                     free.append(b)
-        return outs
+
+    def new_cache_native(self, B):
+        """host_kernels.cpp's caches: (K, V) per layer, fp16 (half the memory traffic; the card's qkv is fp16)."""
+        return [tuple(np.zeros((B, self.nkv, self.ctx, self.hd), np.float16) for _ in "KV") for _ in range(self.p.L)]
 
     def new_cache(self, B):
         return [(torch.zeros(B, self.nkv, self.ctx, self.hd), torch.zeros(B, self.nkv, self.ctx, self.hd))
@@ -904,7 +1097,7 @@ def report(data, outs, dt, model, label):
 
 
 def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_bits=None, rows=0, groups=1, ctx=512,
-        silu_luts=0, l2_down=False, down_scale=None, resid=None):
+        silu_luts=0, l2_down=False, down_scale=None, resid=None, workers=-1, dump=None):
     """batch: sequences decoded together; rows: continuous batching (`Hybrid.serve`) with this many rows a pass
     (0: batches of `batch` prompts, each prefilled then decoded to its longest reference)."""
     p = Packed(packed_dir)
@@ -916,6 +1109,8 @@ def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_b
     model.silu_luts = silu_luts
     model.l2_down = l2_down
     model.resid = resid
+    if card and workers >= 0:
+        model.use_native(workers)
     if down_scale:
         model.down_scale = json.load(open(down_scale))
     data = [json.loads(line) for line in open(eval_path)]
@@ -924,6 +1119,8 @@ def sim(packed_dir, eval_path, batch, mode="w8a16", ckpt=None, card=None, mant_b
         with torch.no_grad():
             outs = model.serve([r["ids"] for r in data], [len(r["ref"]) for r in data], batch, rows, groups)
         report(data, outs, time.time() - t, model, f"{len(data)} rows")
+        if dump:
+            json.dump(outs, open(dump, "w"))
         print(f"{model.passes} passes, {model.rows_used / model.passes:.1f} of {rows} rows used a pass")
         return
     outs = []
@@ -956,6 +1153,10 @@ def main():
     ap.add_argument("--groups", type=int, default=1, help="--rows: the sequences in this many groups, one a thread")
     ap.add_argument("--threads", type=int,
                     help="torch's threads, each group's thread this many (run: default (cores - 1) / groups)")
+    ap.add_argument("--workers", type=int, default=2,
+                    help="run, a fused card: host_kernels.cpp worker threads beside the serving threads (-1: the torch code). "
+                    "More than the card wait needs slows the card calls down (h8, 5 cores: 3 lose 10%%)")
+    ap.add_argument("--dump", help="--rows: write the generated ids here (json)")
     a = ap.parse_args()
     if a.threads is None and a.cmd == "run":  # a core for the card's runtime, the rest split over the groups:
         a.threads = max(1, ((os.cpu_count() or 2) - 1) // a.groups)  # oversubscribed, the card calls slow down
@@ -973,7 +1174,7 @@ def main():
     else:
         sim(a.a, a.b, a.batch, a.mode, a.checkpoint, a.card if a.cmd == "run" else None, a.mant_bits,
             a.rows, a.groups, a.ctx, a.silu_luts,
-            a.l2_down, a.down_scale, a.resid)
+            a.l2_down, a.down_scale, a.resid, a.workers, a.dump)
 
 
 if __name__ == "__main__":
