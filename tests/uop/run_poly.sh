@@ -5,7 +5,7 @@
 # the setup scripts of tests/poly/run.sh.
 #   NFCXX_BACKEND=gcc|pathb   (default: both; the interpreters of the setup scripts are built by Path B or gcc, not qbe)
 #   POLY_LANGS="ruby lua python js go"   (default: all five; one that cannot be built here is skipped with a SKIP line)
-#   UOP_HOST=1              build with the host g++ and the interpreters of scripts/setup-poly-host.sh (Lua and QuickJS built with
+#   UOP_HOST=1              build with the host g++ and the interpreters of scripts/setup-poly-host.sh (Lua built with
 #                           gcc; Ruby's nfcast-rb engine and Go as scripts/setup-poly-rb.sh and setup-poly-go.sh build them; the
 #                           system CPython), for a machine where nfcxx is
 #                           not built. No sanitizers: the interpreters are not clean under them.
@@ -42,17 +42,8 @@ run_with() {
           dir=build/poly-lua/$be
         fi
         defs+=(-DTEST_LUA); incs+=(-I $dir/include); srcs+=(lib/poly/nfcpoly_lua.cpp); libs+=($dir/lib/liblua.a); built+=(lua) ;;
-      js)
-        if [ "$be" = host ]; then
-          out=$(scripts/setup-poly-host.sh js 2>&1); rc=$?
-          if [ $rc = 3 ]; then echo "SKIP $label uop/poly js: $(tail -1 <<<"$out" | sed 's/^setup-poly-host: //')"; continue
-          elif [ $rc != 0 ]; then echo "FAIL $label uop/poly js (QuickJS build)"; tail -20 <<<"$out"; bad=1; continue; fi
-          dir=build/poly-host/js
-        else
-          if ! out=$(NFCXX_BACKEND=$be scripts/setup-poly-js.sh 2>&1); then echo "FAIL $label uop/poly js (QuickJS build)"; tail -20 <<<"$out"; bad=1; continue; fi
-          dir=build/poly-js/$be
-        fi
-        defs+=(-DTEST_JS); incs+=(-I $dir/include); srcs+=(lib/poly/nfcpoly_js.cpp); libs+=($dir/lib/libquickjs.a); built+=(js) ;;
+      js)  # nfcast-js, built from source with the test
+        defs+=(-DTEST_JS); incs+=(-I lib/ast/js); srcs+=(lib/poly/nfcpoly_js.cpp lib/ast/js/*.cpp); built+=(js) ;;
       python)
         if command -v python3-config >/dev/null && pyinc=$(python3-config --includes 2>/dev/null) && pylib=$(python3-config --ldflags --embed 2>/dev/null) &&
            [ -f "$(python3-config --includes | sed 's/^-I\([^ ]*\).*/\1/')/Python.h" ]; then

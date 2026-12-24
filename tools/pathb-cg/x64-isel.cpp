@@ -630,7 +630,7 @@ struct X64Sel : Sel {
         cur->ins[at].cc = cc;
         return;
       }
-      case Load: {
+      case Load: case Vload: {
         MIns o = make(MLoad, i.cls, i.to);
         o.size = i.size;
         o.sign = i.sign;

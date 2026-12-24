@@ -94,7 +94,7 @@ for c in "extsw %s csltw 1" "extuw %s csltw 0" "extuw 0 csltw 1" "extuw %s cultw
   if [ "$(loop "$1" "$2" "$3")" = "$4" ]; then echo "ok $c"; else echo "FAIL $c"; fi
 done > "$work/index"; result "loops whose index is extended" "$work/index"
 
-# the options: -G stops a function whose array overflows, -n leaves the SSE registers alone, -A has no rip-relative address, -S no tail call
+# the options: -G stops a function whose array overflows, -n leaves the SSE registers alone, -A has no rip-relative address, -S no tail call, -N no null check that the processor makes
 cat > "$work/opt.il" <<'EOF'
 type :big = { l 9 }
 export function w $smash(l %n) {
@@ -138,6 +138,15 @@ options() {
       -S) ! grep -q 'jmp next' "$work/opt.s" && grep -q 'callq next' "$work/opt.s" ;;
       "") grep -q 'jmp next' "$work/opt.s" ;;
     esac && echo "ok $o" || echo "FAIL $o: ${out-}"
+  done
+  # -N: the null check goes before a load that is used and before a store, not before a call, another page or a load that nothing uses
+  local f
+  for f in "gone %v =w loadsw %q|%q 16|ret %v" "gone storew 1, %q|%q 4092|ret 0" "gone %u =w vloadub %q|%q 0|ret 0" "stays storew 1, %q|%q 4096|ret 0" \
+    "stays %v =w loadsw %q|%q 16|ret 0" "stays call \$g()|%q 0|ret 0"; do
+    printf 'export function w $f(l %%p) {\n@s\n\t%%c =w ceql %%p, 0\n\tjnz %%c, @t, @g\n@t\n\tcall $pathb_check(w 1, w 5)\n\thlt\n@g\n\t%s =l add %%p, %s\n\t%s\n\t%s\n}\n' \
+      %q "$(cut -d'|' -f2 <<<"$f" | cut -d' ' -f2)" "$(cut -d'|' -f1 <<<"${f#* }")" "$(cut -d'|' -f3 <<<"$f")" > "$work/null.il"
+    "$work/pathb-cg" -N -o "$work/null.s" "$work/null.il" && "$work/pathb-cg" -o "$work/kept.s" "$work/null.il" && grep -q pathb_check "$work/kept.s" &&
+      case $f in gone*) ! grep -q pathb_check "$work/null.s" ;; *) grep -q pathb_check "$work/null.s" ;; esac && echo "ok -N $f" || echo "FAIL -N $f"
   done
   # (values in slots that change places)
   ruby -e 'n = 24; puts "export function w $main() {\n@s"; n.times { |i| puts "  %a#{i} =l call $id(l #{i})" }

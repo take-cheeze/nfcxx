@@ -153,7 +153,7 @@ struct A64Emit : Emit {
   }
   // Two loads or stores next to each other in memory: one of a pair.
   bool pair(const MIns &x, const MIns &y) {
-    if (x.op != y.op || (x.op != MLoad && x.op != MStore) || x.size != y.size || x.size < 4) return false;
+    if (x.op != y.op || (x.op != MLoad && x.op != MStore) || x.size != y.size || x.size < 4 || x.vol || y.vol) return false;
     if (x.mem.fcon >= 0 || y.mem.fcon >= 0 || x.mem.index || y.mem.index) return false;
     int p = x.op == MLoad ? x.d : x.a, q = y.op == MLoad ? y.d : y.a;
     if ((p && isfreg(p - 1)) != (q && isfreg(q - 1))) return false;

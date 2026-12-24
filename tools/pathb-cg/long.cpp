@@ -230,12 +230,12 @@ struct Split {
         }
         return set(i.to, a, i.sign ? op(Sar, a, num(31)) : num(0));
       }
-      case Load: {
-        Ref p = low(i.a), l = op(Load, p);
+      case Load: case Vload: {
+        Ref p = low(i.a), l = op(i.op, p);
         out.back().size = i.size == 8 ? 4 : i.size;
         out.back().sign = i.sign;
         if (i.size < 8) return set(i.to, l, i.sign ? op(Sar, l, num(31)) : num(0));
-        Ref q = next(p), h = op(Load, q);
+        Ref q = next(p), h = op(i.op, q);
         out.back().size = 4;
         return set(i.to, l, h);
       }

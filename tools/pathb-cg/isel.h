@@ -591,7 +591,7 @@ struct Sel {
         o.mem.slot = obj[i.to];
         return out(o);
     }
-    if (i.op == Vastart || i.op == Xadd || i.op == Cmpxchg1 || need[i.to]) operation(i, p);
+    if (i.op == Vastart || i.op == Vload || i.op == Xadd || i.op == Cmpxchg1 || need[i.to]) operation(i, p);
   }
   void alloca(const Ins &i) {
     const int64_t unit = mf.mc->arch == CK ? 4 : 16;

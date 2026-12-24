@@ -642,7 +642,7 @@ struct A64Sel : Sel {
         cur->ins[at].cc = cc;
         return;
       }
-      case Load: return load(i.to, i.cls, i, i.sign);
+      case Load: case Vload: return load(i.to, i.cls, i, i.sign);
       case Ext:
         if (Ins *l = loaded(i.a, p); l && l->size == i.size && !isfp(l->cls)) return load(i.to, i.cls, *l, i.sign);
         return extend(i.to, i.a, i.cls, i.size, i.sign);
@@ -667,6 +667,7 @@ struct A64Sel : Sel {
     MIns o = make(MLoad, cls, to);
     o.size = l.size;
     o.sign = sign;
+    o.vol = l.op == Vload;
     o.mem = address(l.a, l.size);
     out(o);
   }

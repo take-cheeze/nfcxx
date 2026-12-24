@@ -155,6 +155,7 @@ int main(int argc, char **argv) {
       else if (a == "-A") m.opt.abs = true;
       else if (a == "-S") m.opt.nosib = true;
       else if (a == "-m16") code16 = true;   // (real mode: gas adds the size prefixes)
+      else if (a == "-N") m.opt.faults = true;
       else if (a == "-G" && i + 1 < argc) {
         args.push_back(argv[++i]);
         m.opt.guard = args.back() == "all" ? 2 : 1;
@@ -206,7 +207,7 @@ int main(int argc, char **argv) {
           make_ssa(f);
           if (m.opt.csky) soften(m, f);
           if (m.opt.words()) split_longs(m, f);
-          optimize(f, m.opt);
+          optimize(m, f);
           MFn mf = select(m, f, pool);
           allocate(mf);
           emit(m, mf, code, labels, refs);

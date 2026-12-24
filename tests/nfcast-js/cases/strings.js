@@ -26,3 +26,8 @@ log('abc'.at(0), 'abc'['length'], 'abc'.hasOwnProperty('length'), 'abc'.hasOwnPr
 log(' 12 ' * 2, '3' + 4 + 5, 3 + 4 + '5', '10' / '4', 'a' * 1, 'b' > 'a', '2' > '12', 2 > '12');
 log(encodeURIComponentish('a b'));
 function encodeURIComponentish(x) { return x.split(' ').join('%20'); }
+(function () {
+  function t(f) { try { return String(f().length); } catch (e) { return e.constructor.name; } }
+  var m = 'x'.repeat(1 << 20);
+  console.log(t(() => m.replace('x', '$`$&$\''.repeat(1 << 12))), t(() => m.concat(...Array(1 << 10).fill(m))), t(() => m.replaceAll('x', m)), 'aXbXc'.replaceAll('X', "[$`$&$']"));
+})();

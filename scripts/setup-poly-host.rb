@@ -1,15 +1,13 @@
 #!/usr/bin/env ruby
-# Build the interpreters that lib/poly embeds with the HOST compilers (gcc and g++), for machines where nfcxx itself is not built
-# (tests/uop/run_poly.sh with UOP_HOST=1): the same engines and settings as scripts/setup-poly-lua.sh (Lua with ldo.c as C++)
-# and scripts/setup-poly-js.sh (QuickJS-NG, plain C), without nfcc or nfcxx and without any patch (the sources are built as
-# they are, as setup-poly*.sh now do). Ruby (nfcast-rb) is scripts/setup-poly-rb.sh and Go (yaegi) scripts/setup-poly-go.sh,
+# Build the Lua that lib/poly embeds with the HOST compilers (gcc and g++), for machines where nfcxx itself is not built
+# (tests/uop/run_poly.sh with UOP_HOST=1): the same version and settings as scripts/setup-poly-lua.sh (ldo.c as C++),
+# without nfcc or nfcxx and without any patch. JavaScript (nfcast-js, lib/ast/js) is built from source with the program. Ruby (nfcast-rb) is scripts/setup-poly-rb.sh and Go (yaegi) scripts/setup-poly-go.sh,
 # which already use the host's compilers, and Python is the system CPython; none of them is built here.
-#   scripts/setup-poly-host.sh lua|js          builds build/poly-host/<language>/{lib,include}
+#   scripts/setup-poly-host.sh lua             builds build/poly-host/<language>/{lib,include}
 #   FORCE=1                                    rebuild even if the library exists
 # Exit status: 0 built (or up to date); 3 cannot be built here (a tool or a download is missing); 1 the build failed.
 # Sources, at the pins of the other setup scripts: Lua 5.4.9 as the source tarball of the Ubuntu archive (checked against the
-# sha256 below; the upstream tag tarball of GitHub is tried first) and QuickJS-NG v0.17.0 file by file from
-# raw.githubusercontent.com at the commit of the tag. Needs curl, tar, gcc, g++, ar.
+# sha256 below; the upstream tag tarball of GitHub is tried first). Needs curl, tar, gcc, g++, ar.
 # Ruby port of setup-poly-host.sh: the external commands, their order and arguments are the same.
 require "open3"
 
@@ -88,8 +86,8 @@ root = Dir.pwd
 work = File.join(root, "build/poly-host")
 lang = ARGV[0].to_s
 skip = lambda { |msg| $stderr.puts "setup-poly-host: #{msg}"; exit 3 }
-unless %w[lua js].include?(lang)
-  $stderr.puts "usage: #{$PROGRAM_NAME} lua|js"
+unless lang == "lua"
+  $stderr.puts "usage: #{$PROGRAM_NAME} lua"
   exit 1
 end
 %w[curl tar gcc g++ ar].each { |t| skip.call("#{t} not found") unless which(t) }
@@ -152,25 +150,6 @@ when "lua"
   run(["mkdir", "-p", "#{dest}/lib", "#{dest}/include"])
   ok = run(["ar", "rcs", "#{dest}/lib/liblua.a", *shell_glob("#{out}/*.o")]) == 0 &&
        run(["cp", "#{src}/lua.h", "#{src}/luaconf.h", "#{src}/lauxlib.h", "#{src}/lualib.h", "#{dest}/include/"]) == 0
-  fail_build.call unless ok
-when "js"
-  pin = "6d46d07d04041b40f4f49eaa7fdebe44c314c699"   # quickjs-ng/quickjs tag v0.17.0
-  src = "#{work}/qjs-src"
-  out = "#{work}/qjs-out"
-  run(["rm", "-rf", src, out])
-  run(["mkdir", "-p", src, out])
-  %w[quickjs.c quickjs.h dtoa.c dtoa.h libregexp.c libregexp.h libregexp-opcode.h libunicode.c libunicode.h libunicode-table.h
-     cutils.h list.h quickjs-atom.h quickjs-opcode.h quickjs-c-atomics.h builtin-array-fromasync.h builtin-iterator-zip-keyed.h
-     builtin-iterator-zip.h].each do |f|
-    skip.call("cannot download QuickJS-NG (#{f})") unless fetch("#{src}/#{f}", "", log, "https://raw.githubusercontent.com/quickjs-ng/quickjs/#{pin}/#{f}")
-  end
-  %w[quickjs dtoa libregexp libunicode].each do |n|
-    fail_build.call unless run(["gcc", "-c", "-O2", "-I#{src}", "#{src}/#{n}.c", "-o", "#{out}/#{n}.o"], out: [log, "a"], err: [:child, :out]) == 0
-  end
-  run(["rm", "-rf", dest])
-  run(["mkdir", "-p", "#{dest}/lib", "#{dest}/include"])
-  ok = run(["ar", "rcs", "#{dest}/lib/libquickjs.a", *shell_glob("#{out}/*.o")]) == 0 &&
-       run(["cp", "#{src}/quickjs.h", "#{dest}/include/"]) == 0
   fail_build.call unless ok
 end
 run(["touch", "#{dest}/.built"])

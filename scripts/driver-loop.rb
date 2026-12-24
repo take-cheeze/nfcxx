@@ -319,6 +319,9 @@ def pathb_option(state, arg)
   elsif arg == "-fno-tree-vectorize"
     # turns the default loop vectorizer off (pathb-cc.rb --no-vectorize)
     state.pbf << "--no-vectorize"
+  elsif arg == "-fno-delete-null-pointer-checks" || arg == "-fdelete-null-pointer-checks"
+    # page 0 can be mapped where the program runs: the null checks stay tests, not faults (pathb-cc.rb)
+    state.pbf << (arg.start_with?("-fno-") ? "--no-null-faults" : "--null-faults")
   elsif arg == "-fassociative-math"
     # the vectorizer may reassociate float sums (qbe -F; pathb-cc.rb --vectorize-assoc): the sum of a loop is then not in
     # source order, so a result can differ in the last bits. Off by default; -fno-associative-math is the default.

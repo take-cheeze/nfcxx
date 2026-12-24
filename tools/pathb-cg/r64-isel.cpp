@@ -441,7 +441,7 @@ struct R64Sel : Sel {
         return out(o);
       }
       case Cmp: return compare(i.to, i.a, i.b, i.acls, i.cc);
-      case Load: return load(i.to, i.cls, i, i.sign);
+      case Load: case Vload: return load(i.to, i.cls, i, i.sign);
       case Ext:
         if (Ins *l = loaded(i.a, p); l && l->size == i.size && !isfp(l->cls)) return load(i.to, i.cls, *l, i.sign || (i.size == 4 && i.cls == W));
         return extend(i.to, i.a, i.cls, i.size, i.sign);

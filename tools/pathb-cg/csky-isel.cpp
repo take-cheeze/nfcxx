@@ -375,7 +375,7 @@ struct CskySel : Sel {
         operands(o, i.a, i.b, i.cc);
         return out(o);
       }
-      case Load: return load(i.to, i, i.sign);
+      case Load: case Vload: return load(i.to, i, i.sign);
       case Ext:
         if (Ins *l = loaded(i.a, p); l && l->size == i.size) return load(i.to, *l, i.sign);
         return extend(i.to, i.a, W, i.size, i.sign);

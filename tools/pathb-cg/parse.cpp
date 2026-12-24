@@ -468,9 +468,9 @@ struct Parser {
     i.b = b;
     i.acls = c;
   }
-  void load(uint8_t c, Ref to, uint8_t size, bool sign) {
+  void load(uint8_t c, Ref to, uint8_t size, bool sign, uint8_t op = Load) {
     Ref a = ref();
-    Ins &i = add(Load, c, to);
+    Ins &i = add(op, c, to);
     i.a = a;
     i.size = size;
     i.sign = sign;
@@ -583,6 +583,13 @@ struct Parser {
       case "xadd"_k: return binary(Xadd, c, to);
       case "cmpxchg0"_k: return binary(Cmpxchg0, c, to);
       case "cmpxchg1"_k: return binary(Cmpxchg1, c, to);
+      case "vloadsb"_k: return load(c, to, 1, true, Vload);
+      case "vloadub"_k: return load(c, to, 1, false, Vload);
+      case "vloadsh"_k: return load(c, to, 2, true, Vload);
+      case "vloaduh"_k: return load(c, to, 2, false, Vload);
+      case "vloadsw"_k: return load(c, to, 4, true, Vload);
+      case "vloaduw"_k: return load(c, to, 4, false, Vload);
+      case "vload"_k: return load(c, to, c == L || c == D ? 8 : 4, false, Vload);
       case "loadsb"_k: return load(c, to, 1, true);
       case "loadub"_k: return load(c, to, 1, false);
       case "loadsh"_k: return load(c, to, 2, true);
