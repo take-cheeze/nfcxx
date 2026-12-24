@@ -4,8 +4,8 @@
 # The driver runs in this process, as if Ruby had been started on it ($0 is its path), rather than in a second Ruby started
 # here: that one cost a Ruby start with RubyGems (about 40 ms) on every compile. A RUBY other than this Ruby still runs it.
 require "rbconfig"
-# "nfcxx nix ...": the user-space Nix (tools/nix, docs/notes/nix.md), no compile
-if ARGV[0] == "nix"
+# "nfcxx nix ..." and "nfcxx nix-shell ...": the user-space Nix (tools/nix, docs/notes/nix.md), no compile
+if ARGV[0] == "nix" || ARGV[0] == "nix-shell"
   load File.join(__dir__, "scripts", "nfcxx-nix.rb")
   exit
 end

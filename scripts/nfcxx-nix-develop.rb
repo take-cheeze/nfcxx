@@ -1,4 +1,4 @@
-# "nfcxx nix develop" and "print-dev-env" (docs/notes/nix.md): the environment that a derivation's builder would have, for an
+# "nfcxx nix develop", "print-dev-env" and "nix-shell" (docs/notes/nix.md): the environment that a derivation's builder would have, for an
 # interactive shell. A copy of the derivation runs scripts/nfcxx-nix-develop-env.bash in place of its builder's script.
 require "json"
 require_relative "nfcxx-nix-host"
@@ -14,10 +14,12 @@ class NixDevelop
   CHECKS = %w[allowedReferences allowedRequisites disallowedReferences disallowedRequisites].freeze
   FIXED = %w[outputHash outputHashAlgo outputHashMode].freeze
 
-  # ARGS: drv, profile (a link to keep the environment with, or ""), json, command (or nil), hostBash (or "")
+  # ARGS: drv, profile (a link to keep the environment with, or ""), json, command (or nil), hostBash (or ""),
+  # phase (or ""), redirects (name, path and dir of each), nixShell (nil, or pure, interactive, command (or nil), shell (or ""))
   def initialize(host, args)
     @host = host
     @args = args
+    @old = args["nixShell"]
     build
   end
 
@@ -38,21 +40,47 @@ class NixDevelop
       retry
     end
     remove = "rm -f #{NixUtil.shell_quote(file)}\n"
-    if @args["command"]
-      words = @args["command"].map { |word| NixUtil.shell_quote(word) }
-      out.write(script + remove + "exec " + words.join(" ") + "\n")
+    last = script_end
+    if last
+      out.write(remove + script + last)
       out.close
-      return { "command" => [@bash, file], "env" => {} }
+      return { "command" => [@old && !@old["shell"].empty? ? @old["shell"] : @bash, file], "env" => {} }
     end
     # the interactive shell is the host's bash when there is one: stdenv's has no line editing
     bash = @args["hostBash"].empty? ? @bash : @args["hostBash"]
-    out.write("[ -n \"$PS1\" ] && [ -e ~/.bashrc ] && source ~/.bashrc\n" + remove + script +
-              "SHELL=#{NixUtil.shell_quote(bash)}\n")
+    bash = @old["shell"] if @old && !@old["shell"].empty?
+    start = @old && @old["pure"] ? "" : "[ -n \"$PS1\" ] && [ -e ~/.bashrc ] && source ~/.bashrc\n"
+    out.write(start + remove + script + "SHELL=#{NixUtil.shell_quote(bash)}\n" + (@old ? prompt : ""))
     out.close
     { "command" => [bash, "--rcfile", file], "env" => { "SHELL" => bash } }
   end
 
   private
+
+  # the last lines of the script that a shell runs which is not interactive, nil for one that is
+  def script_end
+    if @old
+      return nil if @old["interactive"]
+      return @old["command"] ? @old["command"] + "\n" : "exit 0\n"
+    end
+    if @args["command"]
+      words = @args["command"].map { |word| NixUtil.shell_quote(word) }
+      return "exec " + words.join(" ") + "\n"
+    end
+    return nil if @args["phase"].empty?
+    phase = @args["phase"] + "Phase"
+    # stdenv's runHook does nothing for a name that it does not know; the exit code is not the phase's, as in Nix
+    "if ! type runHook >/dev/null 2>&1; then echo 'error: this environment has no phases: it has no runHook' >&2; exit 1; fi\n" \
+      "if ! type #{phase} >/dev/null 2>&1 && [ -z \"${#{phase}-}${#{phase}Hooks-}\" ]; then\n" \
+      "echo \"error: this environment has no phase '#{@args["phase"]}'\" >&2; exit 1; fi\n" \
+      "foundMakefile=1\nrunHook #{phase}\nexit 0\n"
+  end
+
+  # nix-shell's, and its --command: that ends the shell unless it returns
+  def prompt
+    text = "[ -n \"${NIX_SHELL_PRESERVE_PROMPT-}\" ] || PS1='\\n\\[\\e[1;32m\\][nix-shell:\\w]\\$\\[\\e[0m\\] '\n"
+    @old["command"] ? text + @old["command"] + "\nexit\n" : text
+  end
 
   def build
     drv = @host.ask("derivation", { "path" => @args["drv"] })
@@ -79,7 +107,31 @@ class NixDevelop
     text = File.binread(path)
     # a variable may hold any bytes, JSON only UTF-8: then each byte goes through as the character with its number
     @env = text.dup.force_encoding("UTF-8").valid_encoding? ? JSON.parse(text.force_encoding("UTF-8")) : narrow(JSON.parse(text.bytes.pack("U*")))
+    like_nix_shell(drv) if @old
     @host.ask("addRoot", { "link" => @args["profile"], "path" => path }) unless @args["profile"].empty?
+  end
+
+  # nix-shell's environment has the derivation's own name and outputs
+  def like_nix_shell(drv)
+    variables = @env["variables"]
+    variables["name"]["value"] = drv["name"] if variables["name"]
+    variables["IN_NIX_SHELL"]["value"] = @old["pure"] ? "pure" : "impure"
+    @own = drv["outputs"]
+  end
+
+  # a mutable directory in place of each path of --redirect
+  def redirect(text)
+    @args["redirects"].each do |entry|
+      from = entry["path"]
+      if text.include?(from)
+        raise NixError, "cannot redirect to '#{entry["dir"]}': the name has a quote" if entry["dir"].include?("'")
+        NixUtil.log("redirecting '#{from}' to '#{entry["dir"]}'")
+        text = text.gsub(from) { entry["dir"] }
+      else
+        NixUtil.warning("'#{entry["name"]}' (path '#{from}') is not used by this build environment")
+      end
+    end
+    text
   end
 
   def narrow(value)
@@ -110,6 +162,7 @@ class NixDevelop
   # what a shell sources
   def script
     parts = ["unset shellHook\n"]
+    parts << "PATH=\n" if @old && @old["pure"]
     JOINED.each { |name| parts << "#{name}=${#{name}:-}\nnfcxx_saved_#{name}=\"$#{name}\"\n" }
     variables = @env["variables"]
     variables.keys.sort.each { |name| parts << variable(name, variables[name]) unless IGNORED.include?(name) }
@@ -123,9 +176,9 @@ class NixDevelop
       files.keys.sort.each { |name| parts << "printf %s #{NixUtil.shell_quote(files[name])} > \"$NIX_BUILD_TOP/#{name}\"\n" }
       parts << "export NIX_ATTRS_JSON_FILE=\"$NIX_BUILD_TOP/.attrs.json\" NIX_ATTRS_SH_FILE=\"$NIX_BUILD_TOP/.attrs.sh\"\n"
     end
-    text = parts.join
+    text = redirect(parts.join)
     # what a build phase installs goes to ./outputs
-    @outputs.keys.sort.each { |name| text = text.gsub(@outputs[name]) { "#{Dir.pwd}/outputs/#{name}" } }
+    @outputs.keys.sort.each { |name| text = text.gsub(@outputs[name]) { @own ? @own[name] : "#{Dir.pwd}/outputs/#{name}" } }
     # the hook is the last thing: it may replace the shell
     text + "eval \"${shellHook:-}\"\n"
   end

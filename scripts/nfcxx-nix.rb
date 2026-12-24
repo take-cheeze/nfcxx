@@ -1,5 +1,5 @@
 # "nfcxx nix ARGS...": builds build/nfcnix (tools/nix, docs/notes/nix.md) when it is missing or older than its sources, and
-# becomes it. Loaded by ./nfcxx.
+# becomes it; "nfcxx nix-shell ARGS..." is "nfcxx nix nix-shell ARGS...". Loaded by ./nfcxx.
 root = File.expand_path("..", __dir__)
 tool = File.join(root, "build", "nfcnix")
 dir = File.join(root, "tools", "nix")
@@ -26,4 +26,4 @@ if stale.call
   end
 end
 lock&.close
-exec(tool, *ARGV.drop(1))
+exec(tool, *(ARGV[0] == "nix" ? ARGV.drop(1) : ARGV))

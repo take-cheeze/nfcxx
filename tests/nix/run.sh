@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # "nfcxx nix" (tools/nix, docs/notes/nix.md), the user-space Nix.
 #   - offline: the language (lang.nix), store paths that stock Nix computed (drv.nix, drv.expected), sandboxed builds (their
-#     shell is the host's, bound into the sandbox), flakes with Git and path inputs, lock files, develop, run, shell, the
+#     shell is the host's, bound into the sandbox), flakes with Git and path inputs, lock files, develop, nix-shell, run, shell, the
 #     garbage collector, profile, and an unprivileged user (when run as root);
 #   - online (skipped without a network, or with NIX_TEST_OFFLINE=1): nixpkgs from the channel, substitution from
 #     cache.nixos.org, a rebuild compared with the cache's copy, github: inputs, templates;
@@ -173,6 +173,64 @@ eq "enter" "hello e" "$($N enter -- "$($N build --no-link --print-out-paths 2>/d
 o=$($N develop -c bash -c 'echo "[$FOO] $FROM_STDENV $IN_NIX_SHELL $(type -t phase)"' 2>/dev/null)
 eq "develop" $'hook\n[a \'b\' "c"\n\t\\] 1 impure ' "$o"
 eq "print-dev-env" "in-phase 2 3" "$($N print-dev-env > ../env 2>/dev/null; bash -c 'source ../env >/dev/null; echo $(phase) "${arr[1]}"')"
+eq "env shell, set and keep variables" "9 1 none" "$(X=1 Y=2 $N env shell .#hello -i -k X --set-env-var Z 9 -c /bin/sh -c 'echo $Z $X ${Y-none}' 2>/dev/null)"
+eq "unset a variable" "none 2" "$(X=1 Y=2 $N develop --unset-env-var X -c bash -c 'echo ${X-none} $Y' 2>/dev/null | tail -n1)"
+has "unset with -i" "does not make sense with" "$($N run -i -u X . 2>&1)"; has "keep without -i" "does not make sense without" "$($N shell --keep-env-var X .#hello -c true 2>&1)"
+has "set twice" "ambiguous" "$($N run -s X 1 -s X 2 . 2>&1)"; has "set and unset" "cannot unset" "$($N run -s X 1 -u X . 2>&1)"
+
+# --- phases of develop, nix-shell: a nixpkgs with what they use of it -----------------------------------------------------
+mkdir -p $tmp/sh/nixpkgs/stdenv $tmp/sh/empty; cd $tmp/sh
+cat > nixpkgs/stdenv/setup <<'F'
+PATH=
+for i in ${buildInputs-}; do PATH=$PATH$i/bin:; done
+PATH=$PATH/bin
+runHook() { if declare -F "$1" >/dev/null; then $1; else eval "${!1-}"; fi; }
+unpackPhase() { echo unpacked; }
+buildPhase() { echo "made $foundMakefile $out"; }
+checkPhase() { return 4; }
+installPhase() { mkdir -p $out; echo installed > $out/file; }
+F
+cat > nixpkgs/default.nix <<'F'
+{ config ? { }, ... }: let
+  sh = name: args: script: derivation ({ inherit name; system = builtins.currentSystem; builder = "/bin/bash"; PATH = "/bin"; outputs = [ "out" ]; args = [ "-e" "-c" script ]; } // args);
+  pkgs = rec {
+    inherit pkgs; stdenv = "${./stdenv}"; runCommandCC = name: args: sh name ({ inherit stdenv; } // args); mk = args: runCommandCC "mk" args "echo > $out";
+    tool = n: sh n { } "mkdir -p $out/bin; echo 'echo ${n} $*' > $out/bin/${n}; chmod +x $out/bin/${n}"; t1 = tool "t1"; sub.t2 = tool "t2"; named = tool config.name;
+  };
+in pkgs
+F
+cat > shell.nix <<'F'
+{ y ? "d", inNixShell ? false, pkgs ? import <nixpkgs> { } }: pkgs.mk { inherit y inNixShell; e = builtins.getEnv "IN_NIX_SHELL"; t = pkgs.t1; configurePhase = "echo conf"; installCheckPhase = "exit 5"; }
+  // { alt = pkgs.mk { y = "alt"; }; }
+F
+export NIX_PATH=nixpkgs=$tmp/sh/nixpkgs
+d() { $N develop -f shell.nix "$@" 2>/dev/null </dev/null; echo "rc $?"; }
+eq "develop: phases" "unpacked rc 0 conf rc 0 made 1 $PWD/outputs/out rc 0 rc 0 rc 5 rc 0 installed made 1 $PWD/outputs/out rc 0" \
+  "$(echo $(d --unpack; d --configure; d --build; d --check; d --installcheck; d --install; cat outputs/out/file; d --phase build))"
+has "develop: a phase that is not there" "no phase 'nope'" "$($N develop -f shell.nix --phase nope 2>&1)"
+has "develop: a phase and a command" "both '--command' and '--phase'" "$($N develop -f shell.nix --build -c true 2>&1)"; has "phases are develop's" "unrecognised flag" "$($N build --check 2>&1)"
+o=$($N develop -f shell.nix --redirect t ./mine -c bash -c 'echo "t=$t"' 2>&1); has "develop: redirect" "t=$PWD/mine" "$o"; has "develop: redirect says so" "redirecting '/nix/store/" "$o"
+has "print-dev-env: redirect" "t='$PWD/mine'" "$($N print-dev-env -f shell.nix --redirect t mine 2>&1)"
+has "redirect: a path that is not used" "is not used" "$($N print-dev-env -f shell.nix --redirect alt mine 2>&1)"; has "redirect and --json" "does not apply" "$($N print-dev-env -f shell.nix --json --redirect t mine 2>&1)"
+n() { $root/nfcxx nix-shell "$@" </dev/null 2>err || { local rc=$?; cat err; return $rc; }; }   # its messages only when it fails
+eq "nix-shell -p" "t1 a b t2 my" "$(echo $(n -p t1 sub.t2 'tool "my"' --run 't1 a b; t2; my'))"
+eq "nix-shell --arg" "cfg" "$(n -p named --arg config '{ name = "cfg"; }' --run cfg)"
+eq "nix-shell --pure" "pure none 1 /bin 3" "$(X=1 Y=2 n --pure --keep X -p --run 'echo $IN_NIX_SHELL ${Y-none} $X $PATH') $(n -p --run 'exit 3' >/dev/null; echo $?)"
+shells() {
+  for a in '-p "x"|echo $buildInputs $out $name $IN_NIX_SHELL' '|echo $y $inNixShell $e $out' '--argstr y z|echo $y $out' '-A alt shell.nix|echo $y $out' '--pure|echo $e' '-E import(./shell.nix){y="E";}|echo $y'; do
+    "$@" ${a%%|*} --run "${a#*|}" 2>/dev/null </dev/null; echo "rc $?"
+  done
+  "$@" --command 'echo $y; exit 4' 2>/dev/null </dev/null; echo "rc $?"; "$@" --run false 2>/dev/null; echo "rc $?"
+}
+shells $root/nfcxx nix-shell > ours
+eq "nix-shell: files, attributes, expressions" "x shell impure rc 0 d 1 impure rc 0 z rc 0 alt rc 0 pure rc 0 E rc 0 d rc 4 rc 1" "$(echo $(sed 's, */nix/store/[^ ]*,,g' ours))"
+if command -v nix-shell >/dev/null; then eq "stock: nix-shell" "$(shells nix-shell)" "$(cat ours)"; fi
+has "nix-shell: no file" "no 'shell.nix' or 'default.nix'" "$(cd empty; n --run true)"; has "nix-shell: other flags" "unrecognised flag '--json'" "$(n --json)"
+printf '#!/usr/bin/env nix-shell\n' > script; has "nix-shell: a script's interpreter" "not implemented" "$(n script)"
+ln -s $N nix-shell; eq "nix-shell: a link of that name" d "$(./nix-shell --run 'echo $y' 2>/dev/null)"
+if command -v script >/dev/null; then has "nix-shell: a terminal" "in d impure" "$( (echo 'echo in $y $IN_NIX_SHELL'; echo exit; sleep 1) | script -qec "./nix-shell --command 'return'" /dev/null 2>&1)"; fi
+eq "develop, nix-shell: nothing is left" "" "$(ls $NFCXX_NIX_STORE/nix/var/nix/tmp | grep '^rc')"
+unset NIX_PATH; cd $tmp/f
 o=$($N flake show 2>/dev/null); has "flake show" "hello: package 'hello-1.0'" "$o"; has "flake show: templates" "template: a template" "$o"
 has "flake metadata" "Revision:" "$(git commit -qam 2; $N flake metadata 2>&1)"
 eq "flake check" 0 "$($N flake check >/dev/null 2>../err; echo $?)"

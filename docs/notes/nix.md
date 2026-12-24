@@ -9,6 +9,8 @@ and a network. `curl`, `git`, `tar` (and `unzip` for zip files) to run. Linux on
 ```
 nfcxx nix run nixpkgs#hello
 nfcxx nix develop            # the devShell of the flake here; -c CMD runs a command in it
+nfcxx nix develop --build    # a phase of its build; also: --unpack --configure --check --install --installcheck --phase NAME
+nfcxx nix-shell -p dosfstools mtools --run "mkfs.vfat --help"
 nfcxx nix build .#pkg        # ./result
 nfcxx nix flake lock         # also: show metadata update check init new archive prefetch
 nfcxx nix enter -- ./result/bin/prog
@@ -22,7 +24,21 @@ export PATH="$HOME/.local/share/nfcxx/nix/bin:$PATH" # in the shell's start file
 rg pattern
 ```
 
-A link named `nix` to `build/nfcnix` works as the command itself.
+A link named `nix` or `nix-shell` to `build/nfcnix` works as the command itself.
+
+`develop`, `shell` (`env shell`), `run` and `enter` take `--ignore-env` (`-i`) with `--keep-env-var NAME` (`-k`), `--set-env-var NAME VALUE`
+(`-s`) and `--unset-env-var NAME` (`-u`). `develop` and `print-dev-env` take `--redirect INSTALLABLE DIR`: DIR in place of that package's store path.
+
+### `nix-shell`
+
+- `nix-shell -p EXPR...`: packages, as expressions with the attributes of `<nixpkgs>` in scope. `nix-shell [FILE] [-A ATTR]`: the derivation of
+  `shell.nix`, else `default.nix`; `-E EXPR`, a `.drv` file.
+- `--run CMD`, `--command CMD` (stays when CMD ends with `return`), `--pure` with `--keep NAME`, `-I`, `--arg`, `--argstr`.
+  `NIX_BUILD_SHELL` is the shell.
+- `<nixpkgs>` is what `NIX_PATH` or `-I` says. Without a `NIX_PATH` it is the flake registry's `nixpkgs`;
+  channels of `nix-channel` are not looked for.
+- It is `develop` underneath: stdenv's setup runs once in a build, whose result is kept, not in each new shell. The environment has the derivation's
+  own `name` and output paths. Files of `passAsFile` are not there.
 
 ## How it works
 
@@ -111,11 +127,13 @@ packages, byte-equal lock files, `flake show --json`, `derivation show`, and `ni
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
 - **Not implemented** (each is an error): `repl`, `registry`, `search`, `copy`, `why-depends`, `bundle`, the daemon and its
-  protocol, remote builders, the old commands (`nix-build`, `nix-shell`, `nix-env`, `nix-store`); content-addressed and impure derivations, dynamic
-  derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`, `ssh://`); access
+  protocol, remote builders, the old commands (`nix-build`, `nix-env`, `nix-store`), `nix-shell` as the interpreter of a script (`#! nix-shell -i bash`)
+  or with a URL; content-addressed and impure derivations, dynamic derivations, `builtins.fetchMercurial`, `fetchClosure`; dates in TOML; caches other than http(s) and file (`s3://`, `ssh://`); access
   tokens for private `github:` repositories (use `git+ssh://` or `git+https://`, which use Git's credentials).
 - macOS (no namespaces). aarch64 Linux is meant to work and has not been run.
 - `flake = false` added to an input that is locked already takes effect at the next lock; stock Nix waits for an update of that input.
 - A local Git repository without uncommitted changes gives the files of its commit, the same as from a server. Stock Nix takes the work tree:
   without the empty directories of submodules, and with converted line ends and LFS files, so its hash of such a repository can differ.
+- `develop --PHASE` exits with 0 when the phase returns an error, as in Nix; only an `exit` in the phase shows. A phase that the environment does not
+  have is an error here; Nix runs nothing. `print-dev-env --json` refuses `--redirect`, which Nix ignores there.
 - Error messages say the same things in fewer words; `flake metadata` prints no fingerprint.

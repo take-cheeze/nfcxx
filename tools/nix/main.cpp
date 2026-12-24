@@ -13,6 +13,7 @@
 #include "build.hpp"
 #include "flake.hpp"
 #include "helper.hpp"
+#include "shell.hpp"
 
 extern char **environ;
 
@@ -21,6 +22,8 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
 
   build [REF#ATTR[^OUTPUTS]]...     build packages; ./result links to them
   develop [REF#ATTR] [-c CMD...]    a shell with a package's or devShell's build environment
+    --phase NAME, or --unpack --configure --build --check --install --installcheck: run a phase of the build there
+    --redirect REF#ATTR DIR         DIR in place of the package's store path
   run [REF#ATTR] [-- ARGS...]       run an app or a package's main program
   shell REF#ATTR... [-c CMD...]     a shell with packages on the PATH
   eval [REF#ATTR]                   print a value (--json, --raw, --apply F, --expr E, -f FILE)
@@ -29,6 +32,7 @@ const char *usage = R"(usage: nfcxx nix [OPTIONS] COMMAND ...
   fmt [ARGS...]                     run the flake's formatter
   print-dev-env [REF#ATTR]          what develop would source (--json)
   flake show|metadata|lock|update|check|init|new|archive|prefetch
+  nix-shell -p PKG... [--run CMD] [--pure]   a shell with packages of <nixpkgs>; also: nix-shell [FILE] [-A ATTR]
   derivation show, path-info, log, hash file|path|convert, store gc|add|prefetch-file
   enter [-- CMD...]                 a shell or command that sees the private store at /nix/store
 
@@ -47,10 +51,15 @@ struct Args {
   Str olderThan;
   Str outLink = "result", templ, name, flakeRef, profile, hashType = "sha256", hashFormat = "sri";
   Strs keep, unset;
+  StrMap set;
+  Str phase;
+  std::vector<std::pair<Str, Str>> redirects;   // installable, directory
+  NixShell nixShell;
   LockFlags lock;
   std::vector<std::pair<Str, Str>> autoArgs;   // name, expression
 };
 Args A;
+Str command;
 
 Strs attrPathOf(const Str &s) {
   Strs r{""};
@@ -251,6 +260,7 @@ StrMap shellEnv() {
   for (auto &k : A.keep)
     if (all.count(k)) r[k] = all[k];
   for (auto &k : A.unset) r.erase(k);
+  for (auto &[k, v] : A.set) r[k] = v;
   return r;
 }
 Str hostProgram(const Str &name) {
@@ -417,12 +427,14 @@ Json buildCopy(const Json &q) {
 }
 Json developCall(const Str &what) {
   Item i = resolve(A.pos.empty() ? ((A.expr || A.file) ? "" : ".") : A.pos[0], shellPrefixes, shellDefaults);
-  if (i.storePath.empty() && !isDerivation(*i.v)) throw Error("'" + i.attr + "' is not a derivation");
+  if (i.storePath.empty() && !isDerivation(*i.v)) throw Error((i.attr.empty() ? "the expression" : "'" + i.attr + "'") + " is not a derivation");
   helperOps["buildCopy"] = buildCopy;
   helperOps["derivation"] = [](const Json &q) {
     auto &d = store.readDrv(q.str("path"));
-    Json r = Json::object(), env = Json::array();
+    Json r = Json::object(), env = Json::array(), outs = Json::object();
     for (auto &[k, v] : d.env) env.push(Json(k));
+    for (auto &[k, o] : d.outputs) outs[k] = o.path;
+    r["outputs"] = outs;
     r["name"] = d.name, r["builder"] = d.builder, r["env"] = env, r["json"] = d.env.count("__json") ? Json(d.env.at("__json")) : Json();
     return r;
   };
@@ -431,11 +443,53 @@ Json developCall(const Str &what) {
   c["drv"] = i.storePath.empty() ? drvPathOf(*i.v) : endsWith(i.storePath, ".drv") ? i.storePath : store.query(i.storePath)->deriver;
   c["profile"] = A.profile, c["json"] = Json(A.json), c["hostBash"] = hostProgram("bash"), c["command"] = Json();
   for (auto &a : A.command) c["command"].push(Json(a));
+  c["phase"] = A.phase, c["redirects"] = Json::array(), c["nixShell"] = Json();
+  for (auto &[name, dir] : A.redirects) {
+    Built b = target(resolve(name, shellPrefixes, shellDefaults));
+    if (!b.plain.empty()) b.outs[""] = b.plain;
+    for (auto &[k, p] : b.outs) {
+      Json x = Json::object();
+      x["name"] = name, x["path"] = p, x["dir"] = absPath(dir);
+      c["redirects"].push(x);
+    }
+  }
+  if (command == "nix-shell") {
+    auto &s = A.nixShell;
+    Json x = Json::object();
+    x["pure"] = Json(s.pure), x["interactive"] = Json(!s.run && isatty(0) && isatty(2)), x["command"] = s.command ? Json(*s.command) : Json();
+    x["shell"] = getEnv("NIX_BUILD_SHELL");
+    c["nixShell"] = x;
+  }
   return helperCall(what, c);
 }
 int cmdDevelop() {
   Json r = developCall("develop");
   StrMap env = shellEnv();
+  for (auto &[k, v] : r.get("env")->o) env[k] = v.s;
+  Strs cmd;
+  for (auto &a : r.get("command")->a) cmd.push_back(a.s);
+  execInStore(cmd, env);
+}
+// before the builtins are made: they take NIX_PATH
+StrMap nixShellStart;
+void prepareNixShell() {
+  if (!A.command.empty()) throw Error("nix-shell takes a command with '--run' or '--command'");
+  nixShellStart = nixShellEnv(A.nixShell, environment(), A.keep);
+  conf.pure = false;
+  Str path = getEnv("NIX_PATH");
+  Strs l = A.nixShell.include;
+  l.push_back(path.empty() ? "nixpkgs=flake:nixpkgs" : path);   // the registry's
+  setenv("NIX_PATH", joinStr(":", l).c_str(), 1);
+  setenv("IN_NIX_SHELL", A.nixShell.pure ? "pure" : "impure", 1);
+  auto src = nixShellSource(A.nixShell, A.pos);
+  A.expr = src.expr, A.file = src.file;
+  if (!A.nixShell.packages) A.autoArgs.insert(A.autoArgs.begin(), {"inNixShell", "true"});
+  if (!src.drv.empty() && !A.nixShell.attr.empty()) throw Error("'--attr' does not apply to the derivation '" + src.drv + "'");
+  A.pos = {src.drv.empty() ? A.nixShell.attr : src.drv};
+}
+int cmdNixShell() {
+  Json r = developCall("develop");
+  StrMap env = nixShellStart;
   for (auto &[k, v] : r.get("env")->o) env[k] = v.s;
   Strs cmd;
   for (auto &a : r.get("command")->a) cmd.push_back(a.s);
@@ -1087,7 +1141,12 @@ int cmdProfile() {
 }
 
 // --- the command line ---
-Str command;
+void checkEnvFlags() {
+  if (A.ignoreEnv && !A.unset.empty()) throw Error("--unset-env-var does not make sense with --ignore-env");
+  if (!A.ignoreEnv && !A.keep.empty()) throw Error("--keep-env-var does not make sense without --ignore-env");
+  for (auto &k : A.unset)
+    if (A.set.count(k)) throw Error("cannot unset environment variable '" + k + "' that is set with '--set-env-var'");
+}
 void parseArgs(Strs in) {
   size_t i = 0;
   auto val = [&](const Str &f) -> Str {
@@ -1096,6 +1155,8 @@ void parseArgs(Strs in) {
   };
   for (; i < in.size(); i++) {
     const Str a = in[i];
+    if (command == "nix-shell" && a.size() > 1 && a[0] == '-' && a != "--" && nixShellFlag(A.nixShell, a, val)) continue;
+    const bool withEnv = command == "develop" || command == "shell" || command == "env" || command == "run" || command == "enter";
     if (a == "--") {
       A.command.insert(A.command.end(), in.begin() + (long)i + 1, in.end());
       break;
@@ -1137,7 +1198,7 @@ void parseArgs(Strs in) {
     else if (a == "--system") conf.system = val(a);
     else if (a == "--max-jobs" || a == "-j") conf.set("max-jobs", val(a));
     else if (a == "--cores") conf.set("cores", val(a));
-    else if (a == "--keep-going" || (a == "-k" && command != "develop" && command != "shell")) conf.keepGoing = true;
+    else if (a == "--keep-going" || (a == "-k" && !withEnv)) conf.keepGoing = true;
     else if (a == "--keep-failed" || a == "-K") conf.keepFailed = true;
     else if (a == "--fallback") conf.fallback = true;
     else if (a == "--accept-flake-config") conf.acceptFlakeConfig = true;
@@ -1170,9 +1231,23 @@ void parseArgs(Strs in) {
     else if (a == "--print-out-paths") A.printPaths = true;
     else if (a == "--dry-run") A.dryRun = true;
     else if (a == "--rebuild") A.rebuild = true;
-    else if (a == "--ignore-environment" || a == "--ignore-env" || a == "-i") A.ignoreEnv = true;
-    else if (a == "--keep" || a == "-k") A.keep.push_back(val(a));
-    else if (a == "--unset" || a == "-u") A.unset.push_back(val(a));
+    else if (withEnv && (a == "--ignore-environment" || a == "--ignore-env" || a == "-i")) A.ignoreEnv = true;
+    else if ((withEnv && (a == "--keep-env-var" || a == "-k")) || ((withEnv || command == "nix-shell") && a == "--keep")) A.keep.push_back(val(a));
+    else if (withEnv && (a == "--unset-env-var" || a == "--unset" || a == "-u")) A.unset.push_back(val(a));
+    else if (withEnv && (a == "--set-env-var" || a == "-s")) {
+      Str k = val(a);
+      if (k.empty() || k.find('=') != Str::npos) throw Error("'" + k + "' is not the name of an environment variable");
+      if (!A.set.emplace(k, val(a)).second) throw Error("duplicate definition of environment variable '" + k + "' with '--set-env-var' is ambiguous");
+    } else if (command == "develop" && a == "--phase") {
+      A.phase = val(a);
+      if (A.phase.empty() || A.phase.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != Str::npos)
+        throw Error("'" + A.phase + "' is not the name of a phase");
+    } else if (command == "develop" && (a == "--unpack" || a == "--configure" || a == "--build" || a == "--check" || a == "--install")) A.phase = a.substr(2);
+    else if (command == "develop" && a == "--installcheck") A.phase = "installCheck";
+    else if ((command == "develop" || command == "print-dev-env") && a == "--redirect") {
+      Str name = val(a);
+      A.redirects.push_back({name, val(a)});
+    }
     else if (a == "--derivation") A.derivation = true;
     else if (a == "--json-format") {
       if (val(a) != "1") throw Error("only '--json-format 1' is supported");
@@ -1199,6 +1274,14 @@ void parseArgs(Strs in) {
     else if (a == "--format" || a == "--to") A.hashFormat = val(a);
     else throw Error("unrecognised flag '" + a + "'");
   }
+  if (command == "nix-shell") return;
+  checkEnvFlags();
+  if (!A.phase.empty() && !A.command.empty()) throw Error("you cannot use both '--command' and '--phase'");
+  if (A.json && !A.redirects.empty()) throw Error("'--redirect' does not apply to the output of '--json'");
+  if (command == "env") {
+    if (A.pos.empty() || A.pos[0] != "shell") throw Error("'nix env' has one command: 'nix env shell'");
+    A.pos.erase(A.pos.begin()), command = "shell";
+  }
 }
 
 int dispatch() {
@@ -1210,9 +1293,10 @@ int dispatch() {
   if (!conf.pure || A.file || A.expr) {
     if (A.file) conf.pure = false;   // as in Nix, --file reads the file system
   }
+  if (command == "nix-shell") prepareNixShell();
   makeBuiltins();
   registerFetchOps();
-  static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"env", cmdShell}, {"eval", cmdEval}, {"fmt", cmdFmt},
+  static const std::map<Str, int (*)()> cmds{{"build", cmdBuild}, {"develop", cmdDevelop}, {"run", cmdRun}, {"shell", cmdShell}, {"nix-shell", cmdNixShell}, {"eval", cmdEval}, {"fmt", cmdFmt},
                                              {"formatter", cmdFmt}, {"print-dev-env", cmdPrintDevEnv}, {"flake", cmdFlake}, {"derivation", cmdDerivation}, {"path-info", cmdPathInfo},
                                              {"log", cmdLog}, {"hash", cmdHash}, {"enter", cmdEnter}, {"profile", cmdProfile}};
   if (command == "store") return cmdStore(lock);
@@ -1238,6 +1322,7 @@ int guarded(int (*f)()) {
 
 int main(int argc, char **argv) {
   Strs in(argv + 1, argv + argc);
+  if (Str(argv[0]).substr(Str(argv[0]).rfind('/') + 1) == "nix-shell") in.insert(in.begin(), "nix-shell");   // a link of that name
   if (in.empty()) return fputs(usage, stderr), 1;
   signal(SIGPIPE, SIG_IGN);
   storeRoot = getEnv("NFCXX_NIX_STORE");
