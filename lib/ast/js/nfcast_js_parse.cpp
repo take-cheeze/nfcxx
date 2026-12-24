@@ -16,6 +16,8 @@ namespace {
 
 enum TK { TK_EOF, TK_NUM, TK_STR, TK_TEMPLATE, TK_ID, TK_PUNCT, TK_REGEX };
 
+static const std::u16string kNoString;
+
 struct Token {
   TK t = TK_EOF;
   int line = 0;
@@ -27,7 +29,8 @@ struct Token {
   std::uint8_t punct = 0;  // TK_PUNCT: its place in kPuncts, plus one
   // What the token refers to is the source's or the lexer's (Lexer::Pool), so that tokens copy cheaply.
   std::string_view text;  // TK_ID: the name (UTF-8); TK_PUNCT: the punctuator; TK_REGEX: the flags
-  const std::u16string* str = nullptr;  // TK_STR: the value; TK_REGEX: the pattern
+  char head() const { return text.empty() ? '\0' : text[0]; }  // the parser looks on at the end's token after an error
+  const std::u16string* str = &kNoString;  // TK_STR: the value; TK_REGEX: the pattern
   double num = 0;
   struct Template {
     std::vector<std::u16string> strs;                // the text parts
@@ -206,8 +209,8 @@ struct Lexer {
       const Token* q = p;  // for await (
       if (q && q->t == TK_ID && same(q->text, "await") && toks.size() > 1) q = &toks[toks.size() - 2];
       bool dotted = q && q != &toks[0] && (q - 1)->t == TK_PUNCT && same((q - 1)->text, ".");
-      bool of_head = t.text[0] == '(' && q && q->t == TK_ID && !dotted && (same(q->text, "if") || same(q->text, "while") || same(q->text, "for") || same(q->text, "with"));
-      push_open(t.text[0], !of_head, false, 0);
+      bool of_head = t.head() == '(' && q && q->t == TK_ID && !dotted && (same(q->text, "if") || same(q->text, "while") || same(q->text, "for") || same(q->text, "with"));
+      push_open(t.head(), !of_head, false, 0);
     } else if (same(t.text, "{")) {
       std::uint8_t k = 0;
       bool params = p && p->t == TK_PUNCT && (same(p->text, "=>") || (same(p->text, ")") && !head));
@@ -227,7 +230,7 @@ struct Lexer {
       operand_before = true;
       if (!open.empty()) {
         operand_before = open.back().operand;
-        after_head = t.text[0] == ')' && !operand_before;
+        after_head = t.head() == ')' && !operand_before;
         gen_open -= open.back().k & 1;
         async_open -= open.back().k >> 1;
         questions = open.back().questions;
@@ -815,7 +818,7 @@ struct Parser {
   }
 
   std::string_view binding_name() {
-    if (tok().t != TK_ID || reserved(tok().text) || tok().text[0] == '#') {
+    if (tok().t != TK_ID || reserved(tok().text) || tok().head() == '#') {
       unexpected();
       return "_";
     }
@@ -940,7 +943,7 @@ struct Parser {
         if (hi && i + 1 < out.size() && out[i + 1] >= 0xDC00 && out[i + 1] <= 0xDFFF) i++;
         else if (hi || lo) fail("Module export name must be well-formed Unicode");
       }
-    } else if (tok().t == TK_ID && tok().text[0] != '#') {
+    } else if (tok().t == TK_ID && tok().head() != '#') {
       out = utf8_to_utf16(tok().text);
     } else {
       unexpected();
@@ -1669,7 +1672,7 @@ struct Parser {
   // A property name of an object literal or class member into PROP (a: key; PF_COMPUTED).
   void prop_name(Node* prop) {
     Token& t = tok();
-    if (t.t == TK_ID && t.text[0] == '#' && !(prop->flags & PF_PRIVATE)) fail("Unexpected private name: only a class has private members");
+    if (t.t == TK_ID && t.head() == '#' && !(prop->flags & PF_PRIVATE)) fail("Unexpected private name: only a class has private members");
     if (t.t == TK_ID || t.t == TK_STR) {
       Node* k = mk(N_STR);
       k->s = t.t == TK_ID ? utf8_to_utf16(t.text) : *t.str;
@@ -1755,7 +1758,7 @@ struct Parser {
       if (prefix) {
       } else if (modifier("get")) m->op = PK_GET, next();
       else if (modifier("set")) m->op = PK_SET, next();
-      if (tok().t == TK_ID && tok().text[0] == '#') {
+      if (tok().t == TK_ID && tok().head() == '#') {
         if (same(tok().text, "#constructor")) fail("Classes may not have a private field named '#constructor'");
         m->flags |= PF_PRIVATE;
       }
@@ -2073,7 +2076,7 @@ struct Parser {
   }
 
   Node* binary(int minprec) {
-    if (minprec > 8 && tok().t == TK_ID && tok().text[0] == '#') unexpected();  // #x in o is a relational expression
+    if (minprec > 8 && tok().t == TK_ID && tok().head() == '#') unexpected();  // #x in o is a relational expression
     Node* left = unary();
     if (left == last_paren && left->t == N_LOGICAL) left->flags |= 1;  // in parentheses
     int mixed = 0;  // 1 a ?? in this chain, 2 a || or &&, outside parentheses
@@ -2110,7 +2113,7 @@ struct Parser {
       else if (same(t.text, "~")) op = O_BNOT;
       else if (same(t.text, "++") || same(t.text, "--")) {
         Node* n = mk(N_UPDATE);
-        n->op = t.text[0];
+        n->op = t.head();
         n->flags = 1;
         next();
         n->a = unary();
@@ -2152,7 +2155,7 @@ struct Parser {
       if (e->t != N_IDENT && e->t != N_MEMBER && e->t != N_INDEX) fail("Invalid left-hand side expression in postfix operation");
       check_target(e);
       Node* n = mk(N_UPDATE, e->line);
-      n->op = tok().text[0];
+      n->op = tok().head();
       next();
       n->a = e;
       return n;
@@ -2215,7 +2218,7 @@ struct Parser {
             unexpected();
             break;
           }
-          if (tok().text[0] == '#') {
+          if (tok().head() == '#') {
             if (e->t == N_SUPER) fail("Unexpected private field");
             Node* n = mk(N_INDEX, line);
             n->a = e;

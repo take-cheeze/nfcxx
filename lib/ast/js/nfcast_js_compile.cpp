@@ -738,7 +738,7 @@ struct Compiler {
       case OP_SUPER_CALL_SPREAD: case OP_INIT_FIELDS: fall = -in.b; break;
       case OP_FRAME_THIS: fall = -1; break;
       case OP_RETURN: case OP_RETURN_UNDEF: case OP_THROW: case OP_THROW_CONST: terminal = true; break;
-      case OP_NEW_ARRAY: fall = 1 - in.a; break;
+      case OP_NEW_ARRAY: case OP_CONCAT: fall = 1 - in.a; break;
       case OP_MAKE_CLASS: fall = in.a ? 0 : 1; break;
       case OP_TRY_PUSH:
         fall = 0;
@@ -850,6 +850,14 @@ struct Compiler {
       } else if (i + 2 < p->code.size() && x.op == OP_GET_LOCAL && (y.op == OP_GET_LOCAL || y.op == OP_PUSH_INT) && p->code[i + 2].op == OP_JF_LT) {
         x.op = y.op == OP_GET_LOCAL ? OP_LOCALS_JF_LT : OP_LOCAL_INT_JF_LT;
         i += 2;
+        continue;
+      } else if (i + 2 < p->code.size() && x.op == OP_GET_LOCAL && y.op == OP_GET_LOCAL && p->code[i + 2].op == OP_GET_ELEM) {
+        x.op = OP_LOCALS_ELEM;
+        i += 2;
+        continue;
+      } else if (i + 3 < p->code.size() && x.op == OP_GET_LOCAL && y.op == OP_GET_LOCAL && p->code[i + 2].op == OP_IN && p->code[i + 3].op == OP_JMP_F) {
+        x.op = OP_LOCALS_IN_JF;
+        i += 3;
         continue;
       } else if (x.op == OP_GET_LOCAL) {
         if (y.op == OP_GET_LOCAL && x.a < 0x8000 && y.a < 0x8000) to = OP_GET_LOCAL2, x.a |= y.a << 16;
@@ -2271,17 +2279,21 @@ struct Compiler {
         break;
       case N_STR: push_str(n->s); break;
       case N_TEMPLATE:
-        push_str(n->strs[0]);
+      {
+        int parts = 0;  // on the stack: joined in groups, so that a long template does not need a deep one
+        auto part = [&] {
+          if (++parts == 16) emit(OP_CONCAT, parts), parts = 1;
+        };
+        if (!n->strs[0].empty() || n->k.empty()) push_str(n->strs[0]), part();
         for (std::size_t i = 0; i < n->k.size(); i++) {
           expr(n->k[i]);
           emit(OP_TOSTR);
-          emit(OP_ADD);
-          if (!n->strs[i + 1].empty()) {
-            push_str(n->strs[i + 1]);
-            emit(OP_ADD);
-          }
+          part();
+          if (!n->strs[i + 1].empty()) push_str(n->strs[i + 1]), part();
         }
+        if (parts > 1) emit(OP_CONCAT, parts);
         break;
+      }
       case N_IDENT:
         if (n->s == u"arguments" && !(n->flags & ARGS_READ))
           for (FS* f = fs; f; f = f->parent)

@@ -689,6 +689,38 @@ FN(array_isArray) {
   return NRes::ret(Value::boolean(arr));
 }
 
+// SORT_PLAIN: sorts VALS (a dense array of the prelude's own) in place when nobody can observe how: numbers by
+// `(a, b) => a - b` (or the reverse), or strings and numbers with no comparator. False: left as it was.
+FN(sort_plain) {
+  StateImpl& I = *S.I;
+  std::vector<Value>& e = static_cast<Array*>(as_obj(a[0]))->elems;
+  if (a[1].is_undefined()) {
+    std::vector<std::pair<Str*, Value>> keyed;
+    for (const Value& v : e)
+      if (v.t != T_STR && v.t != T_NUM) return NRes::ret(Value::boolean(false));
+    keyed.reserve(e.size());
+    for (const Value& v : e) {
+      Str* s;
+      TRY(I.to_str(v, s));
+      keyed.emplace_back(s, v);
+    }
+    std::stable_sort(keyed.begin(), keyed.end(), [](const std::pair<Str*, Value>& x, const std::pair<Str*, Value>& y) { return x.first->s.compare(y.first->s) < 0; });
+    for (std::size_t i = 0; i < e.size(); i++) e[i] = keyed[i].second;
+    return NRes::ret(Value::boolean(true));
+  }
+  Function* f = a[1].t == T_OBJ && as_obj(a[1])->cls == C_FUNCTION ? static_cast<Function*>(as_obj(a[1])) : nullptr;
+  if (!f || (f->fkind != F_NORMAL && f->fkind != F_ARROW) || !f->code->plain || f->code->nparams != 2) return NRes::ret(Value::boolean(false));
+  const std::vector<Ins>& c = f->code->code;
+  if (c.size() < 4 || c[0].op != OP_GET_LOCAL2 || c[1].op != OP_GET_LOCAL || c[2].op != OP_SUB || c[3].op != OP_RETURN) return NRes::ret(Value::boolean(false));
+  int x = c[0].a & 0xffff, y = c[0].a >> 16;
+  if (x + y != 1) return NRes::ret(Value::boolean(false));
+  for (const Value& v : e)
+    if (v.t != T_NUM || v.n != v.n) return NRes::ret(Value::boolean(false));
+  if (x == 0) std::stable_sort(e.begin(), e.end(), [](const Value& p, const Value& q) { return p.n < q.n; });
+  else std::stable_sort(e.begin(), e.end(), [](const Value& p, const Value& q) { return p.n > q.n; });
+  return NRes::ret(Value::boolean(true));
+}
+
 FN(array_push) {
   if (!plain_array(*S.I, a.this_val)) return generic(S, a, "push");
   Array* t = static_cast<Array*>(as_obj(a.this_val));
@@ -846,6 +878,17 @@ FN(array_join) {
     Value v = t->elems[i];
     if (v.is_uninit() && !I.plain_protos()) TRY(I.get_prop(a.this_val, I.key_index(static_cast<std::uint32_t>(i)), v) >= 0);
     if (v.is_uninit() || v.is_nullish()) continue;
+    std::uint32_t u;
+    if (v.t == T_NUM && is_index_num(v.n, u)) {  // its digits, without a string of their own
+      char16_t digits[10];
+      int at = 10;
+      do {
+        digits[--at] = static_cast<char16_t>(u'0' + u % 10);
+        u /= 10;
+      } while (u);
+      r.append(digits + at, static_cast<std::size_t>(10 - at));
+      continue;
+    }
     Str* s;
     TRY(I.to_str(v, s));
     r += s->s;
@@ -1571,7 +1614,7 @@ static const char kPrelude[] = R"JS((function (def, G, enqueue) {
       var v = o[i];
       if (v === undefined) undef++; else vals.push(v);
     }
-    vals = msort(vals, cmp || byString);
+    if (!G.sortPlain(vals, cmp)) vals = msort(vals, cmp || byString);
     for (i = 0; i < vals.length; i++) o[i] = vals[i];
     for (; undef > 0; undef--) o[i++] = undefined;
     for (; i < n; i++) delete o[i];
@@ -4258,6 +4301,7 @@ void StateImpl::init_lib() {
   init_lib_date(*this);
 
   init_lib_more(*this);
+  set_data(generics, "sortPlain", ov(new_native("sortPlain", sort_plain, 2)));
   set_data(generics, "errorStackGet", ov(new_native("get stack", error_stack_get, 0)));
   // What kind of wrapper object x is ('number', 'string', 'boolean', 'bigint'), and the primitive in it.
   set_data(generics, "boxed", ov(new_native("boxed", [](State& S, const CallArgs& a, void*) {

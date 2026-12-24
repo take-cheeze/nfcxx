@@ -1,4 +1,5 @@
 // nfcast-js: the heap and its collector, strings, properties, conversions, the value API (docs/notes/nfcast-js.md).
+#include <charconv>
 #include <algorithm>
 
 #include "nfcast_js_impl.hpp"
@@ -1367,10 +1368,14 @@ Str* StateImpl::num_to_str(double d) {
     return new_str(std::u16string(digits + at, static_cast<std::size_t>(24 - at)));
   }
   // The shortest digits that read back as D, then ECMAScript's Number::toString layout.
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+  *std::to_chars(buf, buf + sizeof buf - 1, d, std::chars_format::scientific).ptr = '\0';
+#else
   for (int prec = 1; prec <= 17; prec++) {
     snprintf(buf, sizeof buf, "%.*e", prec - 1, d);
     if (strtod(buf, nullptr) == d) break;
   }
+#endif
   std::string digits, out;
   const char* p = buf;
   if (*p == '-') out.push_back('-'), p++;

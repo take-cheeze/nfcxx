@@ -131,7 +131,12 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     } else {
       sp = argv;
       nargs = 0;
-      if (!list.is_nullish()) {
+      Array* plain = list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) ? static_cast<Array*>(as_obj(list)) : nullptr;
+      if (plain && !plain->sparse && !plain->is_proxy) {
+        if (sp + plain->elems.size() + 10 > stack_end) return stack_overflow(*this);
+        for (const Value& e : plain->elems) *sp++ = e.is_uninit() ? Value() : e;
+        nargs = static_cast<int>(plain->elems.size());
+      } else if (!list.is_nullish()) {
         std::vector<Value> items;
         if (list.t == T_OBJ && (as_obj(list)->cls == C_ARRAY || as_obj(list)->cls == C_ARGUMENTS) && !static_cast<Array*>(as_obj(list))->sparse) {
           // an array-like is read by index, never iterated
@@ -1077,6 +1082,41 @@ reload:
         copy_to(*lsp++, x);
         HNEXT;
       }
+      HOT(OP_LOCALS_ELEM) {  // GET_LOCAL; GET_LOCAL; GET_ELEM
+        const Value &x = base[in.a], &y = base[pc->a];
+        if (x.t == T_OBJ && y.t == T_NUM && as_obj(x)->cls == C_ARRAY) {
+          const Array* a = static_cast<const Array*>(as_obj(x));
+          std::uint32_t i;
+          if (is_index_num(y.n, i) && i < a->elems.size() && !a->elems[i].is_uninit()) {
+            copy_to(*lsp++, a->elems[i]);
+            pc += 2;
+            HNEXT;
+          }
+        }
+        if (x.is_uninit()) {
+          tdz(*HS, code, in.b);
+          goto do_throw;
+        }
+        copy_to(*lsp++, x);
+        HNEXT;
+      }
+      HOT(OP_LOCALS_IN_JF) {  // GET_LOCAL; GET_LOCAL; IN; JMP_F
+        const Value &x = base[in.a], &y = base[pc->a];
+        if (x.t == T_NUM && y.t == T_OBJ && as_obj(y)->cls == C_ARRAY && !as_obj(y)->is_proxy) {
+          const Array* a = static_cast<const Array*>(as_obj(y));
+          std::uint32_t i;
+          if (is_index_num(x.n, i) && i < a->elems.size() && !a->elems[i].is_uninit()) {
+            pc += 3;
+            HNEXT;
+          }
+        }
+        if (x.is_uninit()) {
+          tdz(*HS, code, in.b);
+          goto do_throw;
+        }
+        copy_to(*lsp++, x);
+        HNEXT;
+      }
       HOT(OP_LOCAL_INT_JF_LT) {  // GET_LOCAL; PUSH_INT; JF_LT
         const Value& x = base[in.a];
         if (x.t == T_NUM) {
@@ -1695,6 +1735,20 @@ reload:
         HNEXT;
       }
       CASE(OP_TYPEOF) sp[-1] = sv(type_atom(*this, sp[-1])); break;
+      CASE(OP_CONCAT) {  // the strings of a template
+        std::size_t n = 0;
+        for (int i = in.a; i > 0; i--) n += as_str(sp[-i])->s.size();
+        if (n > kMaxStr) {
+          throw_error("RangeError", "Invalid string length");
+          goto do_throw;
+        }
+        std::u16string out;
+        out.reserve(n);
+        for (int i = in.a; i > 0; i--) out += as_str(sp[-i])->s.get();
+        sp -= in.a - 1;
+        sp[-1] = sv(new_str(std::move(out)));
+        break;
+      }
       CASE(OP_TOSTR) {
         Str* s;
         if (sp[-1].t != T_STR) {
