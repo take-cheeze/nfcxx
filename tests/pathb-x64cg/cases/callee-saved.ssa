@@ -1,0 +1,40 @@
+# The operand of the second division goes to a register that the function has not used yet, and is gone behind it: a
+# register that the caller owns is saved then as well.
+
+export function l $f(w %a, l %b, w %e, l %g) {
+@start
+@loop
+	%i =w phi @start 0, @next %j
+	jnz %i, @next, @done
+@next
+	%j =w add %i, 1
+	jmp @loop
+@done
+	%q =l div %b, %b
+	%d =l loadsw $div
+	%o =l div 0, %d
+	%t =l extuw %i
+	%r =l xor %t, %q
+	%r =l xor %r, %o
+	%u =l extuw %a
+	%r =l xor %r, %u
+	%r =l xor %r, %b
+	%v =l extuw %e
+	%r =l xor %r, %v
+	%r =l xor %r, %g
+	ret %r
+}
+
+# >>> driver
+# extern long f(int, long, int, long);
+# int div = 3;
+# int main(void) {
+# 	long a, b, c, d;
+# 	register long rbx __asm__("rbx") = 11, r12 __asm__("r12") = 12, r13 __asm__("r13") = 13, r14 __asm__("r14") = 14;
+# 	__asm__ volatile("" : "+r"(rbx), "+r"(r12), "+r"(r13), "+r"(r14));
+# 	long r = f(1, 2, 4, 8);
+# 	__asm__ volatile("movq %%rbx, %0; movq %%r12, %1; movq %%r13, %2; movq %%r14, %3" : "=r"(a), "=r"(b), "=r"(c), "=r"(d));
+# 	__asm__ volatile("" : "+r"(rbx), "+r"(r12), "+r"(r13), "+r"(r14));
+# 	return r != 14 || a != 11 || b != 12 || c != 13 || d != 14;
+# }
+# <<<
