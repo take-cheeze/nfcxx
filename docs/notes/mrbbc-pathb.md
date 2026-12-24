@@ -1894,6 +1894,14 @@ pattern, no jump lands on the call or the `GETIDX`, no protected region starts t
 exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class body (`mrbbc_lit_run`) stops before such an
 array. The run's own `ARRAY` also makes one allocation (`mrbbc_ary_lit`).
 
+**Temporaries that are not made** (`temp_read`, `core_op` in `lower_irep`). ARY_OPERAND, CHR_EQ, RANGE_INDEX and PIECE below
+are one rewrite: a value that only the operator after it reads is not made, and a runtime form of the operator reads its
+parts; for the receivers that form does not answer for, the value is made and the ordinary code runs. A rule of this kind
+asks `temp_read` whether the operator is all that reads the temporary (the same straight-line code, no other rule's operator,
+no Float left unboxed, no clears in between) and `core_op` for the operator's name, which is empty unless its method is the
+core's (the closed-world condition). `temp_answered` and `temp_ahead` in `lower_insn` emit the jump past the operator, for a
+form tried at the operator or at the instruction before it. A new rule needs only its runtime form and its table of names.
+
 **Literal arrays that are only an operand** (ARY_OPERAND, `ary_operand` in `lower_irep`). The array is a temporary and the
 instruction right after it is `x == [a, b]`, `x != [a, b]`, `x + [a, b]` (`v += [a]`), `h[[a, b]]`, or a blockless `key?`, `has_key?`,
 `include?`, `member?` or `concat` with the array as its one argument. The `ARRAY` emits nothing, so the items stay in their registers, and the
