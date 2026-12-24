@@ -26,6 +26,7 @@
     MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
     MRBBC_BACKEND=c MRBBC_LOWER_FLAGS=--compact bundle exec tests/mrbbc/lower/run.sh
     MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
+    RT_CFLAGS=-DMRBBC_GC_SPLIT=1 MRBBC_LOWER_FLAGS=--gc-split bundle exec tests/mrbbc/lower/run.sh
     bundle exec tests/mrbbc/source_positions/run.sh
     bundle exec tests/mrbbc/rerun/run.sh
     bundle exec tests/mrbbc/backtrace/run.sh
