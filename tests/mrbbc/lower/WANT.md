@@ -46,6 +46,9 @@ two values to select and find too); proc_arity is CRuby's run (the pinned mruby 
 req and has no Method#parameters).
 class_block_return, rterr/class_block_return and hashcat_to_hash are CRuby's run: the pinned mruby ends a class body at a
 return in its block (CRuby raises LocalJumpError) and does not convert `**obj` with to_hash.
+super_blocks, sup_blk2_nil, sup_blk_noblock, zsuper_keywords, zsuper_kw_required, zsuper_rest_kw and endless_def_block are CRuby's run: from a block, the pinned
+mruby's super passes no block; its zsuper passes the keywords' values at the entry, or only the `**` hash, and no block when
+there are keywords; and a def without parentheses keeps no register for its block.
 define_method_super, define_method_block_param, define_method_yield, define_method_break, rterr/define_method_zsuper,
 class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
 define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,

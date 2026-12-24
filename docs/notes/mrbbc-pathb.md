@@ -1896,6 +1896,14 @@ pattern, no jump lands on the call or the `GETIDX`, no protected region starts t
 exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class body (`mrbbc_lit_run`) stops before such an
 array. The run's own `ARRAY` also makes one allocation (`mrbbc_ary_lit`).
 
+**Temporaries that are not made** (`temp_read`, `core_op` in `lower_irep`). ARY_OPERAND, CHR_EQ, RANGE_INDEX and PIECE below
+are one rewrite: a value that only the operator after it reads is not made, and a runtime form of the operator reads its
+parts; for the receivers that form does not answer for, the value is made and the ordinary code runs. A rule of this kind
+asks `temp_read` whether the operator is all that reads the temporary (the same straight-line code, no other rule's operator,
+no Float left unboxed, no clears in between) and `core_op` for the operator's name, which is empty unless its method is the
+core's (the closed-world condition). `temp_answered` and `temp_ahead` in `lower_insn` emit the jump past the operator, for a
+form tried at the operator or at the instruction before it. A new rule needs only its runtime form and its table of names.
+
 **Literal arrays that are only an operand** (ARY_OPERAND, `ary_operand` in `lower_irep`). The array is a temporary and the
 instruction right after it is `x == [a, b]`, `x != [a, b]`, `x + [a, b]` (`v += [a]`), `h[[a, b]]`, or a blockless `key?`, `has_key?`,
 `include?`, `member?` or `concat` with the array as its one argument. The `ARRAY` emits nothing, so the items stay in their registers, and the
@@ -1961,6 +1969,21 @@ For any other receiver or operand the String is made and the ordinary code runs.
 ARY_OPERAND (`ary_operand_core` for `<<`, `chr` and `+`). The jump of an answered site passes over the operator's own code,
 so nothing after it may depend on what that code sets: the sum of a literal is never kept as an unboxed Float (`ary_rhs`),
 whose flag the operator's code would clear.
+
+**Sums that append to their left operand** (OWN_SUM, `own_add` in `lower_irep`). `"(" + x + ")"` copied everything so far at
+each `+`. The String of the `STRING` is new and in a temporary, and until the `ADD` that reads it only registers above it are
+written, in the same straight-line code, so nothing else holds it. A core `+` gives a new String again or raises, and so does
+an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_append_own` for two Strings of one encoding, and
+`mrbbc_append_lit` for a literal (PIECE). For another operand the ordinary code runs. A chain that starts with any other value
+(`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The closed-world condition is that `+` is the
+core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
+
+**Bytes of a String in place** (`emit_str_getbyte`, `emit_ary_size`). `s.getbyte(i)` and `s.bytesize` test the kind of the
+object and load the byte or the length, as `Array#[]` and `size` do: an `MStr` has its length and its bytes' address where an
+`MAry` has its length and its items' (`mrbrt.c` checks it). An index out of range and any other receiver or argument take the
+runtime call, whose own first test this repeats, so there is no closed-world condition: where the program has a method of the
+name, this is the branch in which the lookup did not find it. The byte is widened with `iconv`, which the C emitter takes for an
+unsigned char only.
 
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
@@ -4268,9 +4291,10 @@ R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `su
 - A zsuper of a method with rest, post or keyword parameters is lowered as vm.c's ARGARY builds it: the array is the m1
   values, the elements of the rest (when it holds an Array, `mrbbc_ary_cat_array`), then the m2 post values; with keyword
   parameters (kd) R[a+1] is the method's keyword hash R(len+1) and R[a+2] the block, and the SUPER that follows is
-  `n = 15, k = 15` (the array and the hash). The keyword hash is the one the parameters left: KARG takes each keyword it
-  binds out of it, so the superclass method gets the keywords the method did not name (mruby 4.0's behaviour; CRuby passes
-  the keyword parameters' current values). tests/mrbbc/lower/zsuper_rest_kw.rb and rterr/zsuper_kw_missing.rb. One
+  `n = 15, k = 15` (the array and the hash). With named keywords the hash is a new one, as CRuby's: the `**` parameter's
+  pairs, then each named keyword with its local's current value (`named_keywords`, the method's KARGs); mruby passes the
+  hash that KARG left. mruby also clears the block there, by a LOADNIL that `keep_zsuper_blocks` takes out before the
+  lowering. tests/mrbbc/lower/zsuper_keywords.rb. One
   difference in a message: a zsuper whose keyword hash is empty, to a method without keyword parameters, that is short of
   arguments says "given n" where mruby counts the empty hash (n + 1).
 - A zsuper in a block that a method makes directly (level 1 of the ARGARY) reads the same values from the method's frame
@@ -4284,8 +4308,12 @@ R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `su
   made in (`block_method`, at any depth), so `super` in a block of a block finds the same superclass method. Two limits:
   the zsuper of a block made by a method is lowered (see above), and so is the zsuper of a block that a block of a method
   makes (ARGARY at level 2, which reads the method's parameters and block from the home frame: a block of the method's
-  block passes the real block, as mruby does). A super with no explicit block in such a block passes nil: its implicit
-  block is an upvar of level 2 past the method, which mruby reads as nil (see "Blocks"). Deeper blocks are refused.
+  block passes the real block, as mruby does); a zsuper in a deeper block is refused. A super with arguments and no explicit
+  block passes the method's block at any depth, as CRuby's does. Its implicit block is an upvar of a level past the
+  method, which mruby reads as nil. tests/mrbbc/lower/super_blocks.rb.
+- `def f = expr` (no parentheses) declares no local for the method's block, and its temporaries start at R(1), where a
+  super and the blocks below read the block. `reserve_block_register` moves them up by one before the lowering, which gives
+  the bytecode of `def f() = expr`. tests/mrbbc/lower/endless_def_block.rb.
 - A `super` with a splat (`super(*a)`) or with keyword arguments (`super(a: 1)`, `super(x, k: 1) { }`) is lowered. A splat
   is the array in R[a+1] with count 15 (vm.c's `CALL_MAXARGS`): the producer's `mrbbc_splat_argv` builds the argument
   vector from it and `mrbbc_ary_len` gives the count, so a zsuper (the ARGARY's array) and an explicit splat share the path.
@@ -5508,6 +5536,19 @@ to the heap before the call, as at any site whose branches are not written. A mo
 Two reductions apply without the switch. A test of the method number against more than four numbers (does this method keep its
 arguments?) is a search of a shared table (`mrbbc_id_in`) instead of a comparison each. And `mrbbc_mm_try` is
 `mrbbc_mm_wanted` and `mrbbc_method_missing` in one call.
+
+A size-bound program also gets smaller functions:
+
+- `--no-rt-direct`: `mrbbc_gc_leave_take` is the one exit of a function whose calls are checked. It does `mrbbc_unwind_check` on the
+  record's own frame, then `mrbbc_gc_leave_u`.
+- `--no-enter-inline`: `mrbbc_block_enter_bind4` enters and binds a block, as `mrbbc_method_enter_bind4` does a method.
+- `--no-ic`: an accessor's function is `mrbbc_attr_get_i` or `mrbbc_attr_set_i`; under `--sym-ids`, a Symbol loaded right before
+  `[]` or `==` goes with the call (`mrbbc_getidx_sym_i`, `mrbbc_eq_sym_i`).
+- `--int-inline-in=FILE`: the operators test for small integers in place only in the methods that FILE names (as in
+  `--recv-guards-in`) and their blocks. Elsewhere `mrbbc_binop` does it, unless both operands are proved small.
+
+In every build, a method copies its block to its frame only where something reads it there (`block_slot_read`). A C compiler
+then passes no block to the others.
 
 ### Splitting the C
 

@@ -1152,6 +1152,9 @@ typedef char mrbbc_kind_of_float[GC_FLT == 12 ? 1 : -1];
  * rterr/ary_index_inline_frozen checks it) */
 typedef char mrbbc_kind_of_array[GC_ARY == 2 ? 1 : -1];
 typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) == 2 * sizeof(long) ? 1 : -1];
+/* and String#getbyte and bytesize (emit_str_getbyte) read an MStr's len and p at the same offsets */
+typedef char mrbbc_kind_of_string[GC_STR == 1 && MRBBC_STR == 4 ? 1 : -1];
+typedef char mrbbc_str_fields[offsetof(MStr, len) == 0 && offsetof(MStr, p) == 2 * sizeof(long) ? 1 : -1];
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { rc_fput(dst, flt_value(d)); }
@@ -14955,6 +14958,14 @@ static void str_aref_int(MV *dst, const MV *recv, const MV *idx) {
 }
 /* the common case here, in a small frame (Array#[] of an Integer; getidx_full's other checks are of other receivers) */
 void mrbbc_getidx_at(MV *a) { mrbbc_getidx(a, a, a + 1); }
+void mrbbc_getidx_sym_i(MV *a, int name) {
+  mrbbc_sym_i(a + 1, name);
+  mrbbc_getidx(a, a, a + 1);
+}
+void mrbbc_eq_sym_i(MV *a, int name) {
+  mrbbc_sym_i(a + 1, name);
+  mrbbc_binop(MRBBC_OP_EQ, a, a, a + 1);
+}
 
 /* recv's Array when it is one whose items are boxed (ary_of's test), tested on the header; NULL otherwise */
 /* (an instance of a program's subclass of Array takes getidx_full, which looks for its own []) */
@@ -16449,25 +16460,29 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
 #endif
-  /* !, and size and empty? of a String or an Array, in a small frame, ahead of the tests of the receivers with send0s of their own
-   * (none of which answers these differently); the rest in send0_full */
+  /* !, nil? and the common questions to a String or an Array, in a small frame, ahead of the tests of the receivers with
+   * send0s of their own (none of which answers these differently); the rest in send0_full */
   if (m == MRBBC_M_NOT) {
     *dst = bool_value(tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_FALSE);
     return;
   }
-  if (m == MRBBC_M_SIZE || m == MRBBC_M_LENGTH) {
-    if (is_str(recv)) {
-      mv_fstore(dst, int_value(str_of(recv)->len));
-      return;
+  if (is_str(recv)) {
+    switch (m) {
+      case MRBBC_M_SIZE: case MRBBC_M_LENGTH: case MRBBC_M_BYTESIZE: mv_fstore(dst, int_value(str_of(recv)->len)); return;
+      case MRBBC_M_EMPTY_P: rc_fput(dst, bool_value(str_of(recv)->len == 0)); return;
+      case MRBBC_M_TO_S:
+        if (str_of(recv)->sub) break; /* (a copy) */
+        rc_fput(dst, *recv);
+        return;
+      default: break;
     }
-    if (is_ary(recv)) {
-      mv_fstore(dst, int_value(ary_of(recv)->len));
-      return;
+  } else if (is_ary(recv)) {
+    switch (m) {
+      case MRBBC_M_SIZE: case MRBBC_M_LENGTH: mv_fstore(dst, int_value(ary_of(recv)->len)); return;
+      case MRBBC_M_EMPTY_P: rc_fput(dst, bool_value(ary_of(recv)->len == 0)); return;
+      case MRBBC_M_LAST: rc_fput(dst, ary_of(recv)->len ? ary_of(recv)->items[ary_of(recv)->len - 1] : nil_value()); return;
+      default: break;
     }
-  }
-  if (m == MRBBC_M_EMPTY_P && (is_str(recv) || is_ary(recv))) {
-    mv_fstore(dst, bool_value((is_str(recv) ? str_of(recv)->len : ary_of(recv)->len) == 0));
-    return;
   }
   send0_full(dst, recv, m);
 }
@@ -19871,7 +19886,9 @@ void mrbbc_static_names_init(const char *const *names, long n) {
 typedef struct SendCache { const char *name; long finder; SendIC ic; } SendCache;
 static SendCache send_cache[MRBBC_SEND_CACHE];
 #endif
-int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw) {
+/* (in both entries, so that a send makes one call for its lookup) */
+static inline __attribute__((always_inline)) int find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc,
+                                                             long kw) {
   /* find_ic_from's finders: 0 mrbbc_find's (self), 1 an explicit receiver's, 2 mrbbc_find_any's */
   int f = finder == 0 ? 2 : finder == 1 ? 1 : 0;
   const MV *r = f == 0 ? self : recv;
@@ -19899,15 +19916,20 @@ int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *n
 #endif
 }
 
+int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw) {
+  return find_shared(finder, self, recv, name, argc, kw);
+}
+
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw) {
 #if !MRBBC_NO_SYMTAB
+  const char *name = NULL;
   if (symtab == NULL || sym >= symtab_n) {
     find_sym_override = SYM_STATIC_BASE + sym;
-    return mrbbc_find_shared(finder, self, recv, NULL, argc, kw);
+  } else {
+    name = sel_name = sym_at(sym);
+    sel_idx = sym;
   }
-  sel_name = sym_at(sym);
-  sel_idx = sym;
-  return mrbbc_find_shared(finder, self, recv, sel_name, argc, kw);
+  return find_shared(finder, self, recv, name, argc, kw);
 #else
   (void)finder; (void)self; (void)recv; (void)sym; (void)argc; (void)kw;
   return -1;
@@ -30116,6 +30138,14 @@ int mrbbc_append_lit(MV *a, const char *p, long n) {
   if (n > 0) strcat_bytes(str_of(a), p, n, MRBBC_ENC_UTF8, 0);
   return 1;
 }
+int mrbbc_append_own(MV *a) {
+  const MStr *o;
+  if (!is_str(a + 1) || !append_plain(a)) return 0;
+  o = str_of(a + 1);
+  if (o->enc != str_of(a)->enc || o == str_of(a)) return 0;
+  strcat_bytes(str_of(a), o->p, o->len, o->enc, 1);
+  return 1;
+}
 int mrbbc_append_chr(MV *a) {
   char ch;
   if (tag_of(a + 1) != MRBBC_INT || int_of(a + 1) < 0 || int_of(a + 1) > 127 || !append_plain(a)) return 0;
@@ -33846,7 +33876,9 @@ static __attribute__((noinline)) long method_enter_bind_full(MrbbcGCFrame *f, MV
   return mrbbc_bind(frame + 1, argv, argc, kw, (long)(ud & 0x3fffffUL));
 }
 
-long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc) {
+/* (in both entries: every method makes this call) */
+static inline __attribute__((always_inline)) long method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw,
+                                                                    long desc) {
   unsigned long ud = (unsigned long)desc;
   long n = (long)(ud >> 22);
   /* the common case (mrbbc_bind's): only required parameters, as many as the call gave, and no keywords. Self and the
@@ -33883,8 +33915,20 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
   return method_enter_bind_full(f, frame, argv, argc, kw, desc);
 }
 
+long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc) {
+  return method_enter_bind(f, frame, argv, argc, kw, desc);
+}
+
 long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc) {
-  return mrbbc_method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET), argv, argc_kw >> 2, argc_kw & 3, desc);
+  return method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET), argv, argc_kw >> 2, argc_kw & 3, desc);
+}
+
+long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long desc) {
+  const unsigned long ud = (unsigned long)desc;
+  MV *frame = (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET);
+  mrbbc_gc_enter(f, frame, (long)(ud >> 22));
+  rc_fput(&frame[0], argv[0]);
+  return mrbbc_bind(frame + 1, argv, argc, 0, (long)(ud & 0x3fffffUL));
 }
 
 /* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
@@ -34131,6 +34175,10 @@ int mrbbc_gc_leave_u(MrbbcGCFrame *f) {
   mrbbc_gc_leave(f);
   return unwind_pending;
 }
+int mrbbc_gc_leave_take(MrbbcGCFrame *f, MV *ret) {
+  if (unwind_pending) mrbbc_unwind_take(ret, f->base);
+  return mrbbc_gc_leave_u(f);
+}
 
 /* Closures opened on a frame on the stack (mrb_lower.cpp's iter_open_frame). The other path of a map, select or reject loop
  * gives its block to a call that may keep it (a Lazy's map keeps it in the Enumerator) while the frame of the method or the
@@ -34221,6 +34269,17 @@ void mrbbc_gc_leave_open(MrbbcGCFrame *f) {
 void mrbbc_method_frame(MrbbcGCFrame *f) {
   if (f != NULL) f->alias_owner = pending_alias_owner;
   pending_alias_owner = NULL;
+}
+int mrbbc_attr_get_i(MV *ret, const MV *argv, int name) {
+  mrbbc_method_frame(NULL);
+  mrbbc_getiv_i(ret, argv, name);
+  return 0;
+}
+int mrbbc_attr_set_i(MV *ret, const MV *argv, int name) {
+  mrbbc_method_frame(NULL);
+  mrbbc_setiv_i(argv, name, &argv[1]);
+  rc_fput(ret, argv[1]);
+  return 0;
 }
 
 /* The method-level rescue of the lowering (mrbrt.h). The class of a recorded error is looked up by its name: a nested name

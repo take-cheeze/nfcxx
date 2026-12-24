@@ -33,6 +33,8 @@ eccp:
   -fsanitize=address
   --c_to_obj_option
   -fno-omit-frame-pointer
+  --c_to_obj_option
+  -fno-omit-frame-pointer
   -c
   a.cpp
   -o

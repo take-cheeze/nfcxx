@@ -1,0 +1,1 @@
+- mrbbc's `"(" + x + ")"` appends to the String of the literal (or of an interpolation) in place of a copy at each `+` (OWN_SUM, a closed-world rule; docs/notes/mrbbc-pathb.md).
