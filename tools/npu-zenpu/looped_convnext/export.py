@@ -19,6 +19,7 @@ from onnx import numpy_helper
 EPS = 1e-6
 DPU_NORM = (96, 192)  # block widths whose LayerNorm runs on the DPU; the wider ones lose too much in fp16
 U8_GRN = (384,)  # block widths whose GRN output is worth quantizing
+U8_NORM = (192, 384)  # block widths whose LayerNorm output is worth quantizing
 POOLS = {56: (8, 7), 28: (7, 4), 14: (7, 2), 7: (7,)}  # the mean over an n x n map as strided averages, 8 x 8 at most
 
 
@@ -43,7 +44,7 @@ def load(folder):
 
 class Builder:
     """plain: as PyTorch exports it. int8: weights of the convolutions in int8, one scale an output channel. ranges: from
-    calibrate(), the depthwise convolutions' inputs, and U8_GRN's outputs of GRN, in uint8. probe: a dict that gets {range name: tensor} instead."""
+    calibrate(), the depthwise convolutions' inputs, and the outputs of U8_NORM's LayerNorms and U8_GRN's GRNs, in uint8. probe: a dict that gets {range name: tensor} instead."""
 
     def __init__(self, plain=False, int8=False, ranges=None, probe=None):
         self.plain, self.int8, self.ranges, self.probe = plain, int8, ranges, probe
@@ -114,7 +115,10 @@ class Builder:
         y = self.conv(self.quantized(x, p + "in"), p + "dwconv", w, group=c, pads=[k // 2] * 4)
         if self.plain:
             return self.op("Add", [x, self.plain_tail(y, p, w)])
-        y = self.conv(self.layernorm(y, p + "norm", w, size), p + "pwconv1", w)
+        y = self.layernorm(y, p + "norm", w, size)
+        if c in U8_NORM:
+            y = self.quantized(y, p + "norm")
+        y = self.conv(y, p + "pwconv1", w)
         y = self.op("Gelu", [y])
         # GRN: y + gamma * y * Nx + beta. Nx, a ratio of norms, is the same for root mean squares as for root sums.
         g = self.op("Mul", [y, y])

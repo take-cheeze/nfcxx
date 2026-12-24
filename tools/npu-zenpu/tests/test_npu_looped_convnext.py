@@ -21,6 +21,7 @@ DEPTHS, REPEATS, WIDTHS = [1, 2, 1, 1], [2, 1, 3, 2], [4, 6, 8, 10]
 def widths(monkeypatch):  # the small network's stages 1 and 2 take the forms of the real one's
     monkeypatch.setattr(export, "DPU_NORM", tuple(WIDTHS[:2]))
     monkeypatch.setattr(export, "U8_GRN", (WIDTHS[0], WIDTHS[2]))
+    monkeypatch.setattr(export, "U8_NORM", (WIDTHS[1], WIDTHS[2]))
 
 
 @pytest.fixture(scope="module")
@@ -71,7 +72,7 @@ def test_forms_agree(weights):
     assert np.abs(run(export.classifier(DEPTHS, REPEATS, weights), IMAGE) - plain).max() < 1e-4 * np.abs(plain).max()
     ranges = export.calibrate(DEPTHS, REPEATS, weights, [IMAGE], percentile=100)
     blocks = [d * r for d, r in zip(DEPTHS, REPEATS)]
-    assert len(ranges) == sum(blocks) + blocks[0] + blocks[2]  # one a pass
+    assert len(ranges) == sum(blocks) + blocks[1] + blocks[2] + blocks[0] + blocks[2]  # one a pass
     best = run(export.classifier(DEPTHS, REPEATS, weights, int8=True, ranges=ranges), IMAGE)
     assert 0 < np.abs(best - plain).max() < 0.1 * np.abs(plain).max()
 
