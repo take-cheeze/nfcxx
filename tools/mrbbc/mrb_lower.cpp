@@ -6933,6 +6933,21 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.functions += out.str();
   }
   const std::string fc_sym_ty = sym_send_fn("") == "_i" ? "int" : "(ptr (const char))";
+  if (sh.find_and_call || sh.find_and_call_nb) {
+    // what the finder word asks for when no method is found: nothing, or one of the raises
+    std::ostringstream fc;
+    fc << "(function \"mrbbc_find_fail\" (ret void) (params (param %0 \"finder\" long)"
+       << " (param %1 \"dst\" (ptr (struct \"MV\"))) (param %2 \"sym\" " << fc_sym_ty << "))\n"
+       << "  (let %14 long (and long %0 (const long 6)))\n"
+       << "  (let %15 bool (eq long %14 (const long 2)))\n"
+       << "  (if %15 (then (eval (call void &\"" << sym_send_fn("mrbbc_no_method") << "\" %1 %2))))\n"
+       << "  (let %16 bool (eq long %14 (const long 4)))\n"
+       << "  (if %16 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %1 %2 (const int 0)))))\n"
+       << "  (let %17 bool (eq long %14 (const long 6)))\n"
+       << "  (if %17 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %1 %2 (const int 1)))))\n"
+       << "  (return))\n";
+    sh.functions += fc.str();
+  }
   if (sh.find_and_call) {
     std::ostringstream fc;
     fc << "(function \"mrbbc_find_and_call\" (ret int) (params (param %0 \"finder\" long)"
@@ -6946,13 +6961,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (if %13 (then\n"
        << "    (eval (call void &\"mrbbc_user_call_kw\" %10 %2 %3 %4 %6 %7))\n"
        << "  ) (else\n"
-       << "    (let %14 long (and long %0 (const long 6)))\n"
-       << "    (let %15 bool (eq long %14 (const long 2)))\n"
-       << "    (if %15 (then (eval (call void &\"" << sym_send_fn("mrbbc_no_method") << "\" %2 %5))))\n"
-       << "    (let %16 bool (eq long %14 (const long 4)))\n"
-       << "    (if %16 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %2 %5 (const int 0)))))\n"
-       << "    (let %17 bool (eq long %14 (const long 6)))\n"
-       << "    (if %17 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %2 %5 (const int 1)))))\n"
+       << "    (eval (call void &\"mrbbc_find_fail\" %0 %2 %5))\n"
        << "  ))\n"
        << "  (return %10))\n";
     sh.functions += fc.str();
@@ -7011,7 +7020,13 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (let %7 long (and long %6 (const long 15)))\n"
        << "  (let %8 long (cshr long %0 (const int 4)))\n"
        << "  (let %9 long (and long %8 (const long 3)))\n"
-       << "  (let %10 int (call int &\"mrbbc_find_and_call\" %5 %1 %2 %3 $\"nilb\" %4 %7 %9))\n"
+       // mrbbc_find_and_call's found case in place (most sends take this path); its other cases are the call's
+       << "  (let %25 long (and long %5 (const long 9)))\n"
+       << "  (let %10 int (call int &\"" << sym_send_fn("mrbbc_find_shared") << "\" %25 %1 %3 %4 %7 %9))\n"
+       << "  (let %26 bool (ne int %10 (const int -1)))\n"
+       << "  (if %26 (then\n"
+       << "    (eval (call void &\"mrbbc_user_call_kw\" %10 %2 %3 $\"nilb\" %7 %9))\n"
+       << "  ) (else (eval (call void &\"mrbbc_find_fail\" %5 %2 %4))))\n"
        // NB_SEND0 (bit 11): no method found runs the builtin (meta >> 12) of dst into dst
        << "  (let %16 long (and long %0 (const long 2048)))\n"
        << "  (let %17 bool (ne long %16 (const long 0)))\n"

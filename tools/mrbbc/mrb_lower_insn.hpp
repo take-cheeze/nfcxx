@@ -4251,7 +4251,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
              kwop + " (const long " + std::to_string(shape) + ")))");
     }
-    if (method) c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
+    // (a copy nothing reads is left out: the register stays nil, and a C compiler passes no block to a function that ignores it)
+    if (method && (pr.noblock || g_rc_counts || block_slot_read(irep, insns, static_cast<unsigned>(bslot))))
+      c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
     // a block's &b: the block its yield was handed (`pr.call(args) { }`, mrbbc_call_any_blk), else nil (mrbbc_blk_param)
     if (!method && pr.blk) c.line("(eval (call void &\"mrbbc_blk_param\" " + c.reg(static_cast<unsigned>(bslot)) + "))");
     pblk_entry_prologue(c, irep, kind);  // a second entry reads its block's record (pblk_*)

@@ -2899,6 +2899,38 @@ RegUse reg_use(const mrb::Insn &in) {
   return u;
 }
 
+// Whether anything may read R(slot), the register a method's ENTER copies its block to: an instruction of the method (reg_use),
+// a super (which passes the block on), a call by name that sees the frame, or a block under the method (GETUPVAR, SETUPVAR, a
+// yield, a zsuper).
+bool block_slot_read(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, unsigned slot) {
+  static const std::set<std::string> sees = {"binding", "block_given?", "iterator?", "local_variables", "local_variable_get",
+                                             "local_variable_set", "eval", "instance_eval", "instance_exec", "class_eval",
+                                             "class_exec", "module_eval", "module_exec", "__send__", "send", "public_send"};
+  auto reads = [&](const mrb::Irep &body, const mrb::Insn &in) {
+    switch (in.op) {
+      case mrb::OP_SUPER: case mrb::OP_ARGARY: case mrb::OP_BLKPUSH: return true;
+      case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SEND0: case mrb::OP_SSEND: case mrb::OP_SSENDB: case mrb::OP_SSEND0:
+        return sees.count(sym_at(body, in.args.at(1), in.pc)) != 0;
+      default: return false;
+    }
+  };
+  for (const mrb::Insn &in : insns) {
+    const RegUse u = reg_use(in);
+    if (u.all || std::find(u.use.begin(), u.use.end(), slot) != u.use.end() || reads(irep, in)) return true;
+  }
+  std::function<bool(const mrb::Irep &)> below = [&](const mrb::Irep &body) {
+    for (const mrb::Irep &child : body.reps) {
+      for (const mrb::Insn &in : decode_lowered(child)) {
+        if (reads(child, in)) return true;
+        if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == slot) return true;
+      }
+      if (below(child)) return true;
+    }
+    return false;
+  };
+  return below(irep);
+}
+
 // Loops versioned on their operands' types (docs/notes/mrbbc-pathb.md, "Loops versioned on their operands' types"; MMC's
 // branch refinement, the JIT's guards made once per loop entry). The type facts of a loop whose operands are parameters
 // (`while i < n; s += i * step; i += 1; end`) prove nothing of them, and a counter is an Integer, not a small integer,

@@ -5466,6 +5466,9 @@ A size-bound program also gets smaller functions:
 - `--int-inline-in=FILE`: the operators test for small integers in place only in the methods that FILE names (as in
   `--recv-guards-in`) and their blocks. Elsewhere `mrbbc_binop` does it, unless both operands are proved small.
 
+In every build, a method copies its block to its frame only where something reads it there (`block_slot_read`). A C compiler
+then passes no block to the others.
+
 ### Splitting the C
 
 `scripts/pathb-c-split.rb --cc="gcc -Os ..." FILE.ir DIR` writes the `--stream` C as many files and compiles them in parallel, for

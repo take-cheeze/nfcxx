@@ -18046,7 +18046,9 @@ void mrbbc_static_names_init(const char *const *names, long n) {
 typedef struct SendCache { const char *name; long finder; SendIC ic; } SendCache;
 static SendCache send_cache[MRBBC_SEND_CACHE];
 #endif
-int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw) {
+/* (in both entries, so that a send makes one call for its lookup) */
+static inline __attribute__((always_inline)) int find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc,
+                                                             long kw) {
   /* find_ic_from's finders: 0 mrbbc_find's (self), 1 an explicit receiver's, 2 mrbbc_find_any's */
   int f = finder == 0 ? 2 : finder == 1 ? 1 : 0;
   const MV *r = f == 0 ? self : recv;
@@ -18074,15 +18076,20 @@ int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *n
 #endif
 }
 
+int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw) {
+  return find_shared(finder, self, recv, name, argc, kw);
+}
+
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw) {
 #if !MRBBC_NO_SYMTAB
+  const char *name = NULL;
   if (symtab == NULL || sym >= symtab_n) {
     find_sym_override = SYM_STATIC_BASE + sym;
-    return mrbbc_find_shared(finder, self, recv, NULL, argc, kw);
+  } else {
+    name = sel_name = sym_at(sym);
+    sel_idx = sym;
   }
-  sel_name = sym_at(sym);
-  sel_idx = sym;
-  return mrbbc_find_shared(finder, self, recv, sel_name, argc, kw);
+  return find_shared(finder, self, recv, name, argc, kw);
 #else
   (void)finder; (void)self; (void)recv; (void)sym; (void)argc; (void)kw;
   return -1;
@@ -30653,7 +30660,9 @@ static __attribute__((noinline)) long method_enter_bind_full(MrbbcGCFrame *f, MV
   return mrbbc_bind(frame + 1, argv, argc, kw, (long)(ud & 0x3fffffUL));
 }
 
-long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc) {
+/* (in both entries: every method makes this call) */
+static inline __attribute__((always_inline)) long method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw,
+                                                                    long desc) {
   unsigned long ud = (unsigned long)desc;
   long n = (long)(ud >> 22);
   /* the common case (mrbbc_bind's): only required parameters, as many as the call gave, and no keywords. Self and the
@@ -30690,8 +30699,12 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
   return method_enter_bind_full(f, frame, argv, argc, kw, desc);
 }
 
+long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc) {
+  return method_enter_bind(f, frame, argv, argc, kw, desc);
+}
+
 long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc) {
-  return mrbbc_method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET), argv, argc_kw >> 2, argc_kw & 3, desc);
+  return method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET), argv, argc_kw >> 2, argc_kw & 3, desc);
 }
 
 long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long desc) {
