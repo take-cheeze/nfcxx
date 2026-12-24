@@ -158,6 +158,9 @@ int main(int argc, char **argv) {
     check({9, 7, 13, 11, 3, 3, 2, 2, 1, 1, 1, 1, -5, 2, 3, 9, false}, 128);   // nothing a multiple of 8, stride 2
     check({5, 5, 3, 9, 5, 5, 1, 1, 0, 0, 0, 0, 0, 0, 0, 6, false}, 32);       // one output for each kernel
     check({4, 4, 64, 8, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 14, false}, 128);    // the largest sum
+    // The memories filled to their last elements: nothing may be read behind them.
+    check({8, 8, 64, 64, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 12, false}, 128);   // feature, operand and out
+    check({3, 3, 64, 32, 2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 12, false}, 128);   // weight
     while (cases < count) {
         const int small = pick(0, 1);
         Layer l{pick(1, 12), pick(1, 12), pick(1, small ? 8 : 40), pick(1, small ? 8 : 24), pick(1, 5), pick(1, 5), pick(1, 3), pick(1, 3)};
