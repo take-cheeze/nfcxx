@@ -19,7 +19,10 @@ import plamo3_onnx as X
 import pulsar2_docker as PD
 
 B = os.path.join(K.WORK, "builds")
-OPS = ["FullyConnected", "Mul", "Add", "Div", "Sqrt", "ReduceMean", "Sigmoid", "Softmax", "Concat", "Split", "Neg", "Slice"]
+# Every op type that must see 16-bit inputs. A tensor gets the width of the op that reads it, and what is not listed is 8-bit:
+# Identity names the graph's outputs (the logits, the new K / V slots), Silu is what Mul(x, Sigmoid(x)) is fused to, MatMul is
+# attention. Without those three layer 0's error doubles, and the logits come in steps of 0.34, so close tokens tie.
+OPS = ["Identity", "Silu", "MatMul", "FullyConnected", "Mul", "Add", "Div", "Sqrt", "ReduceMean", "Sigmoid", "Softmax", "Concat", "Split", "Neg", "Slice"]
 EXTRA = json.loads(os.environ.get("EXTRA_LAYER_CONFIGS", "[]"))
 IMAGE = os.environ.get("IMAGE", "pulsar2:7.0-lite")
 KV_SPLIT = os.environ.get("KV_SPLIT") == "1"  # one cache input / new-slot output per KV head (out_layer<L>_kvs)
