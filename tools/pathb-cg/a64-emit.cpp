@@ -404,7 +404,15 @@ struct A64Emit : Emit {
         };
         int32_t x = i.d, y = i.a;
         if (x < 0) std::swap(x, y);
-        if (x < 0 || (y < 0 && !reach(at(slot(y)).disp, 8))) throw Refuse{"an exchange of slots"};
+        if (x < 0 || (y < 0 && !reach(at(slot(y)).disp, 8))) {   // (x17 is for an address: two others, or one, are free once they are saved)
+          int g = x == 10 ? 11 : 10;   // x9, or x10
+          Mem v = slot(y), u = x < 0 ? slot(x) : v;
+          if (leaf) u.disp += 16, v.disp += 16;
+          t(x < 0 ? "\tstp\tx9, x10, [sp, #-16]!\n" : g == 10 ? "\tstr\tx9, [sp, #-16]!\n" : "\tstr\tx10, [sp, #-16]!\n");
+          if (x < 0) load(10, u, 8, false, 8), load(11, v, 8, false, 8), store(10, v, 8), store(11, u, 8), t("\tldp\tx9, x10, [sp], #16\n");
+          else move(g, x, 8), load(x, v, 8, false, 8), store(g, v, 8), t(g == 10 ? "\tldr\tx9, [sp], #16\n" : "\tldr\tx10, [sp], #16\n");
+          return;
+        }
         move(Scratch + 1, x, 8);
         if (y > 0) move(x, y, 8), move(y, Scratch + 1, 8);
         else load(x, slot(y), 8, false, 8), store(Scratch + 1, slot(y), 8);

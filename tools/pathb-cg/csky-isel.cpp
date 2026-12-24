@@ -146,7 +146,7 @@ struct CskySel : Sel {
     o.a = use(d->a, W);
     return true;
   }
-  void select1(MIns &, const Ins &) override { throw Refuse{"a conditional move"}; }
+  void select1(MIns &, const Ins &) override { throw Error{"a conditional move"}; }
 
   // ---- instructions
 
@@ -186,7 +186,6 @@ struct CskySel : Sel {
       }
       if (v >= -4096 && v <= 4096) return withimm(MAdd, 0, i.to, a, v);
     }
-    if (a < 0 && b < 0) throw Refuse{"a sum of symbols"};
     if (a > 0 && b > 0) {   // a + (b << 1, 2 or 3)
       Mem t;
       Ref x = a, y = b;
@@ -304,7 +303,7 @@ struct CskySel : Sel {
     for (auto &a : args) {
       Place p;
       uint32_t size = a.second >= 0 ? m.types[a.second].size : 4, n = (size + 3) / 4, k = 0;
-      if (size > 0x7fff0000) throw Refuse{"an aggregate of that size"};
+      if (size > 0x7fff0000) throw Error{"an aggregate of that size"};
       for (; k < n && w + k < 4; k++) p.add((int)(w + k), L, 4 * k, std::min(size - 4 * k, 4u));
       if (k < n) p.off = (int32_t)(4 * (w + k - 4)), p.rest = 4 * k;
       w += n;
@@ -392,7 +391,7 @@ struct CskySel : Sel {
         return out(o);
       }
     }
-    throw Refuse{"an operation without a selection (" + std::to_string(i.op) + ")"};
+    throw Error{"an operation without a selection (" + std::to_string(i.op) + ")"};
   }
   void load(int32_t to, const Ins &l, bool sign) {
     MIns o = make(MLoad, W, to);

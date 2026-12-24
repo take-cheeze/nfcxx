@@ -73,7 +73,7 @@ struct Sel {
   void constant(int32_t v, const Con &c, uint8_t k) {
     MIns i = make(MImm, k, v);
     if (c.sym >= 0) {
-      if (isfp(k)) throw Refuse{"a symbol as a float"};
+      if (isfp(k)) throw Error{"a symbol as a float"};
       i.sz = 8;
       if (c.thread) i.op = MTls;
       else i.op = MLea;
@@ -98,7 +98,7 @@ struct Sel {
   // r in a register of class k
   int32_t use(Ref r, uint8_t k) {
     if (r > 0) {
-      if (isfp(mf.cls[r]) != isfp(k)) throw Refuse{"an operand of another class"};
+      if (isfp(mf.cls[r]) != isfp(k)) throw Error{"an operand of another class"};
       need[r] = 1;
       return r;
     }
@@ -330,9 +330,9 @@ struct Sel {
       for (const MIns &i : {o, sh, a1, a0}) made.push_back(i);
       return v;
     }
-    if (n != 8 && n != 4 && n != 2 && n != 1) throw Refuse{"an aggregate of an odd size in registers"};
+    if (n != 8 && n != 4 && n != 2 && n != 1) throw Error{"an aggregate of an odd size in registers"};
     uint8_t c = fp ? (n == 8 ? D : S) : n == 8 ? L : W;
-    if (fp && n < 4) throw Refuse{"an aggregate of an odd size in registers"};
+    if (fp && n < 4) throw Error{"an aggregate of an odd size in registers"};
     int32_t v = newv(c);
     MIns ld = make(MLoad, c, v);
     ld.size = (uint8_t)n;
@@ -597,7 +597,7 @@ struct Sel {
     const int64_t unit = mf.mc->arch == CK ? 4 : 16;
     MIns o = make(MAlloca, L, i.to);
     if (rg->shadow) o.clob = bit(RAX);   // (the size is there for the function that touches the pages)
-    if (f.isnum(i.a)) {
+    if (f.isnum(i.a) && i32(f.num(i.a) + unit)) {
       o.hasimm = true;
       o.imm = (f.num(i.a) + unit - 1) & -unit;
       return push(o);
@@ -657,6 +657,7 @@ struct Sel {
     std::vector<int32_t> pos(f.blk.size(), -1);
     for (size_t k = 0; k < nb; k++) pos[f.order[k]] = (int32_t)k;
     ver.resize(f.blk.size());
+    int64_t fixed = 0;                         // the size of the frame's allocs
     std::vector<char> once(f.blk.size(), 0);   // blocks that run once at most: the entry and what only it leads to
     for (int32_t b : f.order) {
       once[b] = b == 0 || (f.blk[b].pred.size() == 1 && once[f.blk[b].pred[0]]);
@@ -678,12 +679,13 @@ struct Sel {
             break;
           case Alloc:
             allocs = true;
-            if (f.isnum(i.a) && (f.num(i.a) < 0 || f.num(i.a) > 0x7fff0000)) throw Refuse{"an object of that size"};
-            if (!once[b] || !f.isnum(i.a)) {
+            // (the offsets in a frame have 32 bits: what is too large for that is memory that rsp moves by)
+            if (!once[b] || !f.isnum(i.a) || f.num(i.a) < 0 || f.num(i.a) > 0x3fff0000 - fixed) {
               mf.dynamic = true;
               f.leaf = false;
               break;
             }
+            fixed += f.num(i.a);
             obj[i.to] = newobj((uint32_t)f.num(i.a), i.size);
             mf.objs[obj[i.to]].alloc = true;
             break;

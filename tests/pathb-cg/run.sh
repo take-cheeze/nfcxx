@@ -1,8 +1,8 @@
 #!/bin/bash
 # tools/pathb-cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-cg.md): QBE's tests and those in cases/
 # through it; random functions (fuzz.rb), whose results have to be QBE's; random
-# signatures (abi.rb), whose callers and callees are QBE's and the C compiler's too; random loops (loops.rb), vectorized; a module of which QBE gets a part; and the
-# driver's switch, NFCXX_PATHB_CODEGEN=own, with and without -g.
+# signatures (abi.rb), whose callers and callees are QBE's and the C compiler's too; random loops (loops.rb), vectorized; input that is not
+# the IL; and the driver's switch, NFCXX_PATHB_CODEGEN=own, with and without -g.
 #   tests/pathb-cg/run.sh   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
@@ -17,8 +17,7 @@ result() { # NAME LOG: ok when the log has no line that starts with FAIL
   else echo "ok $1: $(grep -c '^ok' "$2") pass"; fi
 }
 export repo work cg
-# (a function that fails, and is not one that the tool refuses, is an error)
-printf '#!/bin/sh\nNFCXX_PATHB_CG=strict exec "%s" "--qbe=%s/build/qbe/qbe" "$@"\n' "$cg" "$repo" > "$work/pathb-cg"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$cg" > "$work/pathb-cg"
 chmod +x "$work/pathb-cg"
 
 # QBE's test script writes to one place in /tmp: each test gets its own
@@ -148,22 +147,11 @@ options() {
     "$work/pathb-cg" -N -o "$work/null.s" "$work/null.il" && "$work/pathb-cg" -o "$work/kept.s" "$work/null.il" && grep -q pathb_check "$work/kept.s" &&
       case $f in gone*) ! grep -q pathb_check "$work/null.s" ;; *) grep -q pathb_check "$work/null.s" ;; esac && echo "ok -N $f" || echo "FAIL -N $f"
   done
-  # (values in slots that change places)
-  ruby -e 'n = 24; puts "export function w $main() {\n@s"; n.times { |i| puts "  %a#{i} =l call $id(l #{i})" }
-    puts "@l"; n.times { |i| puts "  %x#{i} =l phi @s %a#{i}, @l %x#{i ^ 1}" }
-    puts "  %i =l phi @s 0, @l %j\n  %j =l add %i, 1\n  %c =w cultl %j, 6\n  jnz %c, @l, @e\n@e\n  %s0 =l copy 0"
-    n.times { |i| puts "  %t#{i} =l mul %s#{i}, 3\n  %s#{i + 1} =l add %t#{i}, %x#{i}" }
-    want = (0...n).reduce(0) { |s, i| (s * 3 + (i ^ 1)) % 2**64 }
-    puts "  %w =w cnel %s#{n}, #{want}\n  ret %w\n}\nexport function l $id(l %x) {\n@s\n  ret %x\n}"' > "$work/opt2.il"
-  "$work/pathb-cg" -n -o "$work/opt.s" "$work/opt2.il" && ! grep -q xmm "$work/opt.s" && grep -q 'popq [-0-9]' "$work/opt.s" &&
-    cc -no-pie -o "$work/opt" "$work/opt.s" && "$work/opt" && echo "ok -n: spilled values" || echo "FAIL -n: spilled values"
 }
 options > "$work/options" 2>&1; result "options" "$work/options"
 
-# QBE is not run when nothing is refused; the data is written as it writes it
+# the data is written as QBE writes it
 data() {
-  local f
-  printf '#!/bin/sh\nexit 9\n' > "$work/noqbe"; chmod +x "$work/noqbe"
   cat > "$work/data.il" <<'EOF'
 data $a = { w 1 -2 s_1.5, d d_-2.25, b "x\"y\n" 0 255, h -1 }
 export thread data $t = align 32 { z 100 }
@@ -172,31 +160,81 @@ common data $c = align 4 { z 12 }
 thread data $u = { l -9223372036854775808 }
 EOF
   build/qbe/qbe "$work/data.il" | grep -v GNU-stack > "$work/data.q"
-  NFCXX_PATHB_CG=strict "$cg" "--qbe=$work/noqbe" "$work/data.il" | grep -v GNU-stack > "$work/data.x"
+  "$cg" "$work/data.il" | grep -v GNU-stack > "$work/data.x"
   cmp "$work/data.q" "$work/data.x" && echo "ok data" || { echo "FAIL data"; diff "$work/data.q" "$work/data.x"; }
 }
 data > "$work/data" 2>&1; result "data" "$work/data"
 
-# a function that is refused is QBE's, its neighbours are ours, and they call each other
-cat > "$work/part.il" <<'EOF'
-export function w $second(w %n, ...) {
-@start
-	%big =l alloc8 5000000000
-	%ap =l alloc8 32
-	vastart %ap
-	%a =w vaarg %ap
-	ret %a
+# forms of the exception tables that the emitter does not write
+pads() {
+  local o
+  for o in "" -U "-G all" -n; do
+    "$cg" $o -o "$work/pads.s" tests/pathb-cg/pads.il && c++ -no-pie -w -o "$work/pads" tests/pathb-cg/pads.cpp "$work/pads.s" &&
+      "$work/pads" > "$work/pads.o" 2>&1; diff "$work/pads.o" tests/pathb-cg/pads.out && echo "ok pads $o" || echo "FAIL pads $o"
+  done
 }
-export function w $main() {
-@start
-	%r =w call $second(w 1, ..., w 42)
-	%c =w cnew %r, 42
-	ret %c
+pads > "$work/pads.log" 2>&1; result "landing pads" "$work/pads.log"
+
+# what is not the IL: a message with the line, and no output. QBE takes none of it either
+bad() { # LINE MESSAGE TEXT (with \n and \t)
+  printf "$3" > "$work/bad.il"; rm -f "$work/bad.s"
+  if "$cg" ${4-} -o "$work/bad.s" "$work/bad.il" 2> "$work/bad.err" || [ -e "$work/bad.s" ] || ! grep -q "^pathb-cg: $work/bad.il:$1: .*$2" "$work/bad.err"; then echo "FAIL $2 ($3): $(cat "$work/bad.err")"
+  elif build/qbe/qbe ${4-} "$work/bad.il" > /dev/null 2>&1; then echo "FAIL $2 ($3): QBE takes it"
+  else echo "ok $2"; fi
 }
-EOF
-if NFCXX_PATHB_CG=strict,stats "$cg" --qbe=build/qbe/qbe -o "$work/part.s" "$work/part.il" 2> "$work/part.err" &&
-   grep -q '1 compiled, 1 refused' "$work/part.err" && cc -o "$work/part" "$work/part.s" && "$work/part"; then echo "ok a part of the module"
-else echo "FAIL a part of the module"; cat "$work/part.err"; fail=1; fi
+{
+  f='function w $f(w %%a, d %%x) {\n@s\n'
+  bad 1 "data, type or function expected" 'dat $a = { w 1 }\n'
+  bad 2 "invalid size specifier q" 'data $a = {\n q 1 }\n'
+  bad 1 "only one section" 'section "a" section "b" data $a = { w 1 }\n'
+  bad 1 "only data and functions" 'export type :a = { w }\n'
+  bad 1 "only data may be thread-local" 'thread function $f() {\n@s\n ret\n}\n'
+  bad 1 "strings only supported" 'data $a = { w "a" }\n'
+  bad 1 "invalid alignment" 'data $a = align 3 { w 1 }\n'
+  bad 1 "unterminated string" 'data $a = { b "a }\n'
+  bad 3 "undefined type :b" 'type :a = { w }\n\nfunction $f(:b %%x) {\n@s\n ret\n}\n'
+  bad 1 "dark types need alignment" 'type :a = { 8 }\n'
+  bad 3 "unknown keyword frob" "$f"' %%b =w frob %%a\n ret %%b\n}\n'
+  bad 3 "%b has no definition" "$f"' ret %%b\n}\n'
+  bad 3 "%x of class d is used as one of class w" "$f"' ret %%x\n}\n'
+  bad 4 "definitions of several classes for %a" "$f"' %%b =w add %%a, 1\n %%a =d copy %%x\n ret %%b\n}\n'
+  bad 3 "rem has no result of class d" "$f"' %%b =d rem %%x, %%x\n ret 0\n}\n'
+  bad 3 "invalid floating point constant" "$f"' %%b =d add %%x, d_1.5e\n ret 0\n}\n'
+  bad 3 "invalid blit size" "$f"' blit $a, $b, -1\n ret 0\n}\n'
+  bad 3 "the end of the line expected" "$f"' ret 0 1\n}\n'
+  bad 4 "a label expected" "$f"' ret 0\n ret 1\n}\n'
+  bad 4 "the last block has no jump" "$f"' %%b =w add %%a, 1\n}\n'
+  bad 3 "@t is not defined" "$f"' jmp @t\n}\n'
+  bad 3 "a jump to the first block" "$f"' jmp @s\n}\n'
+  bad 5 "a block defined twice" "$f"' jmp @t\n@t\n@t\n ret 0\n}\n'
+  bad 4 "a phi that is not at the start" "$f"' %%b =w copy 1\n %%c =w phi\n ret 0\n}\n'
+  bad 5 "a phi without an operand for each" "$f"' jnz %%a, @t, @u\n@t\n %%c =w phi\n ret %%c\n@u\n ret 0\n}\n'
+  bad 5 "for a block that does not jump" "$f"' jmp @t\n@t\n %%c =w phi @t 1\n ret %%c\n}\n'
+  bad 5 "two operands of a phi" "$f"' jmp @t\n@t\n %%c =w phi @s 1, @s 2\n ret %%c\n}\n'
+  bad 3 "a variadic call with an environment" "$f"' call $g(env $a, w 1, ...)\n ret 0\n}\n'
+  bad 3 "environment arguments are not supported on i386" "$f"' call $g(env $a, w 1)\n ret 0\n}\n' "-t i386"
+  bad 4 "a jump to the landing pad @p" "$f"' call $g()\n jmp @p\n@p\n ehpad 1\n ret 0\n}\n'
+  bad 3 "@p, which is no landing pad" "$f"' ehunwind @p\n call $g()\n ret 0\n@p\n ret 1\n}\n'
+  bad 5 "@t is no landing pad" "$f"' jmp @t\n@t\n %%p =l ehptr\n ret 0\n}\n'
+  bad 6 "@eh.lp together with" "$f"' ehnoexcept\n call $g()\n ret 0\n@eh.lp\n ret 0\n}\n'
+  bad 1 "a function without a block" 'function $f() { }\n'
+  bad 5 "} expected" "$f"' ret 0\n@t\n'
+} > "$work/bad" 2>&1; result "errors" "$work/bad"
+usage() { # STATUS PATTERN ARGUMENTS...
+  local st=$1 p=$2; shift 2
+  "$cg" "$@" < /dev/null > "$work/use" 2>&1; [ $? = "$st" ] && grep -q -- "$p" "$work/use" && echo "ok $*" || { echo "FAIL $*"; head -3 "$work/use"; }
+}
+{ usage 0 'amd64_sysv (default)' -h; usage 0 '^amd64_sysv$' -t '?'; usage 1 "unknown target 'vax'" -t vax; usage 1 'unknown option -d' -d P; usage 1 'needs an i386 target' -m16
+  usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
+
+# values that change places, in slots near and far (swap.rb)
+for n in 24 300; do
+  ruby tests/pathb-cg/swap.rb $n > "$work/swap.il"
+  for o in -n ""; do
+    "$cg" $o -o "$work/swap.s" "$work/swap.il" && { [ -z "$o" ] || { ! grep -q xmm "$work/swap.s" && grep -q 'popq [-0-9]' "$work/swap.s"; }; } &&
+      cc -no-pie -o "$work/swap" "$work/swap.s" && "$work/swap" && echo "ok $n $o" || echo "FAIL $n $o"
+  done
+done > "$work/swaps" 2>&1; result "values that change places" "$work/swaps"
 
 # the driver
 if [ -x build/pathb/cmake/bin/cpfe ]; then
@@ -219,7 +257,8 @@ EOF
     NFCXX_PATHB_CODEGEN=$set NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -O2 -S "$work/d.c" -o "$work/w.s" 2> "$work/w.err" || cat "$work/w.err"
     if [ "$(grep -q '\.Lxbb' "$work/w.s" && echo 1 || echo 0)" = "$own" ]; then echo "ok the choice: $name"; else echo "FAIL the choice: $name"; fail=1; fi
   done
-  export NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error QBE=$work/noqbe
+  printf '#!/bin/sh\nexit 9\n' > "$work/noqbe"; chmod +x "$work/noqbe"   # (QBE is not run)
+  export NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_FALLBACK=error QBE=$work/noqbe
   if ./nfcc -O2 -c "$work/d.c" -o "$work/d.o" 2> "$work/d.err" && ./nfcc -O2 -g -c "$work/d.c" -o "$work/dg.o" 2>> "$work/d.err" &&
      cc -o "$work/d" "$work/d.o" && [ "$("$work/d")" = 6789.5 ] && ./nfcc -O2 -S "$work/d.c" -o "$work/d.s" &&
      grep -q '\.Lxbb' "$work/d.s"; then   # (its own labels)

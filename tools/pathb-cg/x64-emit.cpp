@@ -805,9 +805,11 @@ struct X64Emit : Emit {
     }
     auto down = [&](int32_t by) {
       if (win && by >= 4096) {   // (its pages have to be touched in their order)
-        for (const Param &p : f.f->params)
-          if (p.env) throw Refuse{"an environment and a large frame"};
+        bool env = false;   // (it comes in rax; the function keeps the others)
+        for (const Param &p : f.f->params) env = env || p.env;
+        if (env) t("\tmovq %rax, %r11\n");
         t("\tmovl $"), n(by), t(", %eax\n\tcallq ___chkstk_ms\n\tsubq %rax, %rsp\n");
+        if (env) t("\tmovq %r11, %rax\n");
         return;
       }
       if (by) t("\tsub"), t(q), o += '$', n(by), comma(), r(RSP + 1, 8), nl();
@@ -954,15 +956,18 @@ struct X64Emit : Emit {
 void x64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs) { X64Emit(m, f, out, refs, label).run(); }
 
 void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs) {
+  int64_t all = f.outsize;   // (an offset has 32 bits)
+  for (const FrameObj &x : f.objs) all += x.size + x.align;
+  if (all > 0x7fff0000) throw Error{"a frame of 2 GB or more"};
   (f.mc->arch == A64 ? a64_emit : f.mc->arch == R64 ? r64_emit : f.mc->arch == CK ? csky_emit : x64_emit)(m, f, out, labels, refs);
   labels += (int)f.blk.size();
 }
 
 // DW.ref.NAME: a pointer to NAME that the tables reach relative to themselves.
 void emit_ref(const std::string &s, std::string &out, const Options &opt) {
-  std::string d = "DW.ref." + s;
+  std::string d = dwref(s), in = s[0] == '"' ? "\".data.rel.local." + d.substr(1) : ".data.rel.local." + d;
   const bool w = opt.words();
-  out += "\t.hidden " + d + "\n\t.weak " + d + "\n\t.section .data.rel.local." + d + ",\"awG\",@progbits," + d + ",comdat\n\t.p2align " + (w ? "2" : "3") + "\n\t.type " + d +
+  out += "\t.hidden " + d + "\n\t.weak " + d + "\n\t.section " + in + ",\"awG\",@progbits," + d + ",comdat\n\t.p2align " + (w ? "2" : "3") + "\n\t.type " + d +
          ", @object\n\t.size " + d + (w ? ", 4\n" : ", 8\n") + d + (w ? ":\n\t.long " : ":\n\t.quad ") + s + "\n\t.text\n";
 }
 

@@ -5,7 +5,7 @@
 # machine without macOS. clang compiles the C (its calling convention is the one to agree with) and assembles each file as Mach-O, whose
 # result is thrown away: what counts is that it is valid. The same assembly in ELF's terms is then what is linked: other relocation names
 # and sections, no leading underscore, and in the place of the C library's variadic functions those of runtime() below.
-#   apple-cc.rb [-O1 ...] -o OUT FILE.c FILE.s ... [-lm -lstdc++]
+#   apple-cc.rb [-O1 ...] -o OUT FILE.c FILE.cpp FILE.s ... [-lm -lstdc++]
 require "open3"
 require "tmpdir"
 
@@ -61,6 +61,7 @@ class Elf
   end
 
   def dwref(sym)
+    sym = sym.delete("\"")
     @refs |= [sym]
     "DW.ref.#{sym}"
   end
@@ -115,7 +116,7 @@ Dir.mktmpdir do |dir|
     p = "#{dir}/f#{k}"
     if f.end_with?(".s") then text = File.read(f)
     else
-      run(*TARGET, *flags, "-ffreestanding", "-mllvm", "-aarch64-neon-syntax=generic", "-I#{dir}", "-S", "-o", "#{p}.s", f)
+      run(*TARGET, *flags, f.end_with?(".cpp") ? "-fno-builtin" : "-ffreestanding", "-mllvm", "-aarch64-neon-syntax=generic", "-I#{dir}", "-S", "-o", "#{p}.s", f)
       text = File.read("#{p}.s")
     end
     run(*TARGET, "-c", "-o", "#{p}.macho", f) if f.end_with?(".s")

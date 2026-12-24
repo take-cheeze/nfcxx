@@ -8,13 +8,10 @@
 
 namespace cg {
 
-// A function this back end does not compile (it goes to QBE); the text says why.
-struct Refuse {
-  std::string why;
-};
-// Input that is not the IL.
+// Input that is not the IL, or that no machine can have; AT: where, when it is known.
 struct Error {
   std::string why;
+  const char *at = nullptr;
 };
 
 enum Cls : uint8_t { W, L, S, D, X, None };   // X: 16 bytes in an SSE register (block copies, vectors)
@@ -90,6 +87,7 @@ struct Pad {
   bool clean = false;                      // it runs cleanups as well
   std::vector<int32_t> act;                // type ids of its clauses, or -K for the K-th of specs
   std::vector<std::vector<int32_t>> specs; // exception specifications (types that may pass)
+  std::vector<char> given;                 // which of them were there
 };
 
 struct CallInfo {
@@ -174,6 +172,7 @@ struct Fn {
   std::vector<std::pair<int32_t, int32_t>> locs{{0, 0}};
   // exception tables: the typeinfo of each type id (from 1; empty: a catch-all), the function's exception specification
   bool ehtab = false, ehnoexc = false;
+  bool ehc = false;              // its landing pad is @eh.lp: for the personality of C
   std::vector<Pad> pads;
   std::vector<std::string> ehty;
   std::vector<int32_t> ehspec;
@@ -226,7 +225,7 @@ struct Module {
   std::vector<Type> types;
   Options opt;
   int32_t sym(std::string_view s);
-  int32_t findtype(std::string_view s) const;
+  int32_t findtype(std::string_view s) const;   // or -1
 
  private:
   std::vector<int32_t> hash_;
@@ -234,15 +233,15 @@ struct Module {
 };
 
 // parse.cpp
-struct Piece {
+struct Input {
   std::string_view text;
-  bool fn;               // a function, else anything else (types, data, comments)
-  std::string_view name; // the function's
+  size_t at = 0;                   // what has been read
+  const char *fn = nullptr;        // the start of the last function
+  std::vector<std::string> files;  // the source files (dbgfile), and the number of the current one
+  int file = 0;
 };
-std::vector<Piece> split(std::string_view text);
-void parse_type(Module &m, std::string_view text);
-void emit_data(std::string_view text, std::string &out, const Options &opt);   // the text of the data definitions
-Fn parse_function(Module &m, std::string_view text);
+// Reads up to the end of the next function; false: there is none. DATA gets the text of the data definitions before it.
+bool next_function(Module &m, Input &in, std::string &data, Fn &f);
 
 // opt.cpp
 void build_cfg(Fn &f);

@@ -99,9 +99,11 @@ struct R64Emit : Emit {
   Mem guard;                 // where the guard word is
   std::vector<std::pair<int, int32_t>> keep;   // the saved registers and their places
   void keepall(bool store) {
+    int32_t from = 0;   // (above so many outgoing arguments that an offset has no room for them)
+    if (!keep.empty() && keep.back().second > 2040) from = keep[0].second, sum(T6 + 1, SP + 1, from);
     for (auto &x : keep) {
       bool fp = isfreg(x.first);
-      op(store ? fp ? "fsd" : "sd" : fp ? "fld" : "ld"), r(x.first + 1), comma(), n(x.second), t("(sp)\n");
+      op(store ? fp ? "fsd" : "sd" : fp ? "fld" : "ld"), r(x.first + 1), comma(), n(x.second - from), t(from ? "(t6)\n" : "(sp)\n");
     }
   }
   void epilogue(bool state) {
@@ -141,7 +143,7 @@ struct R64Emit : Emit {
           if (i.cc == CcP) threei("xori", d, d, 1);
           return;
       }
-      throw Refuse{"a condition"};
+      throw Error{"a condition"};
     }
     bool u = i.cc == CcB || i.cc == CcBE || i.cc == CcA || i.cc == CcAE;
     const char *lt = u ? "sltu" : "slt";
@@ -160,7 +162,7 @@ struct R64Emit : Emit {
         if (i.cc == CcLE || i.cc == CcBE) threei("xori", d, d, 1);
         return;
     }
-    throw Refuse{"a condition"};
+    throw Error{"a condition"};
   }
   void ins(const MIns &i, bool last) {
     const char *w = i.sz == 4 ? "w" : "", *fs = i.sz == 4 ? ".s" : ".d";
@@ -263,7 +265,10 @@ struct R64Emit : Emit {
         if (c.tail) epilogue(!last);
         if (c.sym >= 0 && !c.tail && !m.syms[c.sym].compare(0, 8, "__pathb_")) {   // the driver's helpers for the frame, which need one with s0
           const std::string &s = m.syms[c.sym];
-          if (s == "__pathb_retaddr") return op("ld"), r(A0 + 1), comma(), n((int64_t)f.outsize), o += '(', r(base), t(")\n");
+          if (s == "__pathb_retaddr") {
+            if (!i12(f.outsize)) return sum(A0 + 1, base, f.outsize), t("\tld\ta0, 0(a0)\n");
+            return op("ld"), r(A0 + 1), comma(), n((int64_t)f.outsize), o += '(', r(base), t(")\n");
+          }
           if (s == "__pathb_frameaddr") return sum(A0 + 1, base, whole);
         }
         bool site = eh && callsite(c.eh, pad);
@@ -290,15 +295,16 @@ struct R64Emit : Emit {
         };
         int32_t x = i.d, y = i.a;
         if (x < 0) std::swap(x, y);
-        if (y < 0 && !i12(at(slot(y)).disp + 16)) throw Refuse{"an exchange of slots"};
-        if (x < 0) {   // (t0 is free only once it is saved)
-          Mem u = slot(x), v = slot(y);
-          if (!i12(at(u).disp + 16)) throw Refuse{"an exchange of slots"};
+        if (x < 0 || (y < 0 && !i12(at(slot(y)).disp))) {   // (t6 may be for an address: t0 and t1, or one of them, are free once they are saved)
+          int g = x == 6 ? 7 : 6;
+          Mem v = slot(y), u = x < 0 ? slot(x) : v;
           if (base == SP + 1) u.disp += 16, v.disp += 16;
-          t("\taddi\tsp, sp, -16\n\tsd\tt0, 0(sp)\n");
-          load(T6 + 1, u, 8, false, 8), load(6, v, 8, false, 8);
-          store(T6 + 1, v, 8), store(6, u, 8);
-          t("\tld\tt0, 0(sp)\n\taddi\tsp, sp, 16\n");
+          t("\taddi\tsp, sp, -16\n\tsd\tt0, 0(sp)\n\tsd\tt1, 8(sp)\n");
+          if (x < 0) load(6, u, 8, false, 8), load(7, v, 8, false, 8), store(6, v, 8), store(7, u, 8);
+          else move(g, x, 8), load(x, v, 8, false, 8), store(g, v, 8);
+          if (x != 6) t("\tld\tt0, 0(sp)\n");
+          if (x != 7) t("\tld\tt1, 8(sp)\n");
+          t("\taddi\tsp, sp, 16\n");
           return;
         }
         move(T6 + 1, x, 8);
@@ -336,7 +342,6 @@ struct R64Emit : Emit {
     if (f.dynamic) keep.emplace_back(S0, to), to += 8, base = S0 + 1;
     for (int g = 0; g < 64; g++)
       if (f.used & f.mc->saved & bit(g)) keep.emplace_back(g, to), to += 8;
-    if (to > 2048) throw Refuse{"so many outgoing arguments"};
     std::vector<int32_t> ord;
     for (size_t k = 0; k < f.objs.size(); k++)
       if (!f.objs[k].incoming) ord.push_back((int32_t)k);
@@ -373,7 +378,7 @@ struct R64Emit : Emit {
       case CcGE: case CcLE: s = "bge"; break;
       case CcB: case CcA: s = "bltu"; break;
       case CcAE: case CcBE: s = "bgeu"; break;
-      default: throw Refuse{"a condition"};
+      default: throw Error{"a condition"};
     }
     op(s), r(a), comma(), r(b), comma(), lab(to), nl();
   }

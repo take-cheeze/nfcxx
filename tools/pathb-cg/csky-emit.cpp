@@ -353,7 +353,7 @@ struct CskyEmit : Emit {
     std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return f.objs[a].size < f.objs[b].size; });
     int64_t sum = to;
     for (int32_t k : ord) sum += (f.objs[k].size + 3) & ~3ll;
-    if (sum > 0x3fffffff) throw Refuse{"a frame of that size"};
+    if (sum > 0x3fffffff) throw Error{"a frame of 1 GB or more"};
     for (int32_t k : ord) {
       FrameObj &x = f.objs[k];
       x.off = to;
@@ -425,8 +425,8 @@ struct CskyEmit : Emit {
         }
         case Jtab: {
           int64_t many = (int64_t)b.tab.size();
-          if (many > 65536) throw Refuse{"a jump table of that size"};
-          twoi("cmphsi", b.jreg, many);
+          if (many <= 65536) twoi("cmphsi", b.jreg, many);
+          else t("\tlrw r13, "), n(many), t("\n\tcmphs "), r(b.jreg), t(", r13\n");
           t("\tjbt "), lab(b.s1), nl();
           std::string l = ".Lxjt" + std::to_string(label) + "_" + std::to_string(tablelabel++);
           t("\tlrw r13, "), o += l, t("\n\tldr.w r13, (r13, "), r(b.jreg), t(" << 2)\n\tjmp r13\n");

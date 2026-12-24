@@ -1,32 +1,34 @@
 # Path B's own code generator, for x86-64 (Linux and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
 
 `tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
-(`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
-`--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
+(`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, and for `--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
 It reads QBE's IL and writes assembly text, as QBE does, so nothing around it changes: the emitter with its lowerings, the driver's
-work on the text, `tools/qbe-as`. That also makes the fallback simple. A function it does not compile is left in the IL that it
-gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts call each other as the ABI
-says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
+work on the text, `tools/qbe-as`. The data is written as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
 `pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
 
-## What goes to QBE
+## What it takes
 
-- objects larger than 2 GB;
-- a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
-- everything, for the targets that it does not have (`amd64_apple`) and for an option of QBE's that it does not know (`-d`).
+All that QBE compiles, for each target; nothing goes to QBE. What QBE's parser refuses is an error here too, with the file and the line (`parse.cpp`): unknown words,
+an operand of another class than its definition, a phi that does not fit the jumps to its block, a remainder of floats, thread-local
+variables or an environment on i386, and so on. An error ends the tool with status 1 and leaves no output. `--qbe=PATH`, which said what gets the rest once, is ignored.
 
-`NFCXX_PATHB_CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
-fails). `NFCXX_PATHB_CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
-`NFCXX_PATHB_CG_ONLY=A,B` compiles only the functions number A+1 to B, to search for one that is wrong.
+Forms that only hand-written IL has, and what becomes of them:
+
+- Memory of the frame beyond 1 GB in all is taken from the stack pointer at run time, as that of `alloca` is: an offset has 32 bits.
+- A temporary with definitions of class `w` and of class `l` is a `w`: each definition as a long is another temporary, whose low half goes to this one.
+- A temporary that is not defined on each way to its use gets a phi, with 0 for the others (`astray` in `opt.cpp`).
+- A symbol where a float is read is the bits of its address.
+- The block `@eh.lp` is the landing pad of all calls outside of it, for libgcc's personality routine (`__gcc_personality_v0`).
+- `-U` leaves the unwind tables of a function with exception tables, which are of no use without them.
 
 ## The stages
 
 One function at a time (`ir.h` has the data):
 
-1. `parse.cpp`: the IL into instructions over numbered temporaries. A `dbgloc` is no instruction: it becomes an attribute of the
+1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
    instructions after it, so `-g` cannot change the code.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
    simplifications; divisions by constants.
@@ -55,11 +57,11 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 - A pad starts with nothing in registers but the exception and the selector (`MEh`: `%rax`, `%rdx`). All else that it reads has a
   slot, stored where the value was made, or is made anew (`entry` in `regalloc.cpp`).
 - Moves for a pad's phis cannot go behind the call. They get a landing pad of their own, which jumps to the shared one. (They
-  come from temporaries that hand-written IL defines more than once; a phi that the IL has in a pad itself is refused.)
+  come from temporaries that hand-written IL defines more than once: the IL itself can have no phi with operands in a pad, as no jump leads there.)
 - What only an exception leads to counts as cold: it goes to the end of the function, and does not keep values in registers.
 - A call of a function that throws nothing (`ehnothrow`) has no edge and no call site. One that has to end in `std::terminate` has
   no call site either, which is how the personality routine knows.
-- `DW.ref.NAME`, the pointers to the typeinfos, are defined once in a file: by QBE if its part has them, else here.
+- `DW.ref.NAME`, the pointers to the typeinfos, are defined once in a file.
 
 ## Variadic functions, `alloca`, `setjmp`
 
@@ -115,8 +117,7 @@ change of the code before the selection, so that no access moves away behind it.
 - `long.cpp`, right behind the SSA form, makes two words of each long: a pair of temporaries, phis, parameters and arguments. A sum's
   carry is a comparison, a product is `mull` with the cross products, a division is a call of libgcc's function, and a shift by a constant
   is moves and shifts. Every later stage sees words only. The second word of a call's result is `Callhi`, behind the call.
-- Floats, thread-local variables, landing pads and atomic operations on longs are refused; QBE, which has none of them there either, then gives
-  its error.
+- Floats, thread-local variables, landing pads and atomic operations on longs are errors, as QBE has none of them there either.
 - Six registers (`%ebp` is always the frame's base) and none for the allocator itself: a move between two slots is a push and a pop, a
   cycle is `xchgl`. `%esi` and `%edi` have no byte registers, so a value whose low byte is read or written prefers the other four, and
   is exchanged with one of them for the instruction where it got none.
@@ -242,17 +243,17 @@ stores under a condition, and elements of two sizes (`int` to `double`). Those s
 ## Checks
 
 `tests/pathb-cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well) through both code generators,
-whose programs have to print the same. Random signatures (`abi.rb`) are compiled by it, by QBE and by the C compiler, and each calls
+whose programs have to print the same. `pads.il` has the forms of the exception tables that the emitter does not write, `swap.rb` makes
+values that change places far away in a frame, and input that is not the IL has to give the line. Random signatures (`abi.rb`) are compiled by it, by QBE and by the C compiler, and each calls
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
 `tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
 random functions that QBE cannot compile are counted apart.
 
-Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed
+Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
-`tests/pathb-qbe` and `tests/pathb-eh-tables` run `$QBE` themselves: there, `QBE` has to be a script that runs `pathb-cg --qbe=/bin/false "$@"`,
-which also shows that QBE has no part in it.
+`tests/pathb-qbe` and `tests/pathb-eh-tables` run `$QBE` themselves: there, `QBE` can be `build/pathb-cg/pathb-cg`.
 
 The random functions found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
 `swap-slots.ssa`, `isel7.ssa`; `i386/slots.ssa` and `i386/ops.ssa`).

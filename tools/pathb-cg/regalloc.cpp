@@ -411,7 +411,7 @@ struct Alloc_ {
             int32_t w = farthest(c, [&](int32_t u) { return stamp[u] == clock && fixed[u] == clock && nu[u] < Inf && !stays(x, u) && gone.end() == std::find(gone.begin(), gone.end(), u); });
             if (w && (!v || nu[w] > nu[v])) gone.push_back(w);
             else if (v) event(i, EvictBefore, v);
-            else throw Refuse{"no registers left"};
+            else throw Error{"no registers left"};
             have--;
           }
         }
@@ -438,7 +438,7 @@ struct Alloc_ {
         }
       }
       if (b.jreg) {
-        if (!inW[b.jreg]) throw Refuse{"the index of a jump table"};
+        if (!inW[b.jreg]) throw Error{"the index of a jump table"};
       }
       q.wexit = inr[0];
       q.wexit.insert(q.wexit.end(), inr[1].begin(), inr[1].end());
@@ -1154,7 +1154,7 @@ struct Alloc_ {
     i.sz = bytes(k);
     i.fp = isfp(k);
     if (c.sym >= 0) {
-      if (i.fp) throw Refuse{"a symbol as a float"};
+      if (i.fp) throw Error{"a symbol as a float"};
       i.sz = 8;
       i.op = c.thread ? MTls : MLea;
       i.mem.on = true;
@@ -1176,7 +1176,7 @@ struct Alloc_ {
   }
 
   void run() {
-    if (!f.blk[0].pred.empty()) throw Refuse{"a jump to the entry block"};
+    if (!f.blk[0].pred.empty()) throw Error{"a jump to the entry block"};
     // what is as cheap to make again as to load
     dead_.assign(nv, 1);
     isphi.assign(nv, 0);

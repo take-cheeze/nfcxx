@@ -49,7 +49,8 @@ echo 'int main(void) { return 0; }' > "$work/m.c"; $cc "$work/m.c" $cxx -o "$wor
 case $arch in i386*) "$work/m" 2> /dev/null || skip "this system runs no 32-bit programs" ;; esac
 if [ "$arch" = amd64_win ]; then mkdir "$WINEPREFIX"; $run "$work/m" > "$work/m.log" 2>&1 || skip "Wine runs no program: $(tail -n1 "$work/m.log")"; fi   # (it makes its prefix)
 [ -x build/qbe/qbe ] || skip "needs scripts/setup-qbe.sh"
-cg="$(ruby scripts/pathb-cg.rb) -t $arch --qbe=$repo/build/qbe/qbe" || exit 1
+tool=$(ruby scripts/pathb-cg.rb) || exit 1
+cg="$tool -t $arch"
 qbe="$repo/build/qbe/qbe -t $arch"
 jobs=${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}
 command -v timeout > /dev/null || { timeout() { shift; "$@"; }; export -f timeout; }   # (macOS has none)
@@ -58,7 +59,7 @@ result() { # NAME LOG: ok when the log has no line that starts with FAIL
   if grep -q '^FAIL' "$2"; then grep -A12 '^FAIL' "$2" | head -40; echo "FAIL $arch $1"; fail=1
   else echo "ok $arch $1: $(grep -c '^ok' "$2") pass$(grep -c '^none' "$2" | sed -n 's/^[1-9].*/, & that QBE cannot compile/p')"; fi
 }
-export arch repo work cg qbe cc cxx run NFCXX_PATHB_CG=strict
+export arch repo work cg qbe cc cxx run
 
 part() { # the text of a test between "# >>> NAME" and "# <<<"
   sed -n "/^# >>> $1/,/^# <<</p" "$2" | sed -e '1d;$d' -e 's/^# //' -e 's/#$//'
@@ -99,13 +100,13 @@ abi() {
 export -f part ssa fuzz abi
 
 case $arch in csky*)
-  { echo "#!/bin/sh"; echo "exec ${cg% -t * --qbe=*} --qbe=$repo/build/qbe/qbe \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
+  { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
   bin=$work/cg CSKY_CC="$CSKY_CC -mcpu=ck803" timeout 300 sh 3rd/qbe/tools/test-csky.sh > "$work/own" 2>&1 < /dev/null
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e '/\[skip\]$/d' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
   result "QBE's tests" "$work/ssa" ;;
 i386*)   # (QBE's tests of it have a runner of their own, for both conventions)
-  { echo "#!/bin/sh"; echo "exec ${cg% -t * --qbe=*} --qbe=$repo/build/qbe/qbe \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
+  { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
   bin=$work/cg timeout 300 sh 3rd/qbe/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
@@ -134,7 +135,21 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   [ "$arch" = arm64_apple ] || [ "$cpu" = x86_64 ] || [ "$cpu" = csky ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O, PE, i386 and csky)
     $cg $o -o "$work/g.s" "$work/g.il" && $cc -o "$work/g" "$work/g.c" "$work/g.s" && $run "$work/g" 24 && ($run "$work/g" 32) 2>&1 | grep -q smashing && echo "ok $o" || echo "FAIL $o"
   done
-} > "$work/more" 2>&1; result "jump tables and the stack guard" "$work/more"
+  # values that change places, in slots near and far, and as many arguments (swap.rb)
+  case $arch in i386* | csky*) ptr=w ;; *) ptr=l ;; esac
+  for n in 24 300; do
+    ruby tests/pathb-cg/swap.rb $n $ptr > "$work/swap.il"
+    for o in -n ""; do $cg $o -o "$work/swap.s" "$work/swap.il" && $cc -o "$work/swap" "$work/swap.s" && $run "$work/swap" && echo "ok swap $n $o" || echo "FAIL swap $n $o"; done
+  done
+  case $arch in i386* | csky*) ;; *)   # forms of the exception tables that the emitter does not write (macOS: without the pad of C's personality; a name in quotes is one of the assembler)
+    if [ "${arch%_apple}" = "$arch" ]; then cp tests/pathb-cg/pads.il "$work/pads.il"; cp tests/pathb-cg/pads.cpp "$work/pads.cpp"; cp tests/pathb-cg/pads.out "$work/pads.want"
+    else sed -e '/^# cproc/,$d' -e 's/$"_/$"__/' tests/pathb-cg/pads.il > "$work/pads.il"; sed '/old(0)/,/shared(4)/d' tests/pathb-cg/pads.cpp > "$work/pads.cpp"; head -n1 tests/pathb-cg/pads.out > "$work/pads.want"; fi
+    for o in "" -U; do
+      $cg $o -o "$work/pads.s" "$work/pads.il" && $cc -w -o "$work/pads" "$work/pads.cpp" "$work/pads.s" $cxx && $run "$work/pads" > "$work/pads.o"
+      diff "$work/pads.o" "$work/pads.want" && echo "ok pads $o" || echo "FAIL pads $o"
+    done ;;
+  esac
+} > "$work/more" 2>&1; result "jump tables, the stack guard, exchanges and landing pads" "$work/more"
 if [ "$arch" = arm64_apple ] && [ -x build/pathb/cmake/bin/cpfe ]; then
   # the emitter's part of the calling convention, against clang
   for c in own qbe; do
