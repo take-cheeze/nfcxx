@@ -1896,6 +1896,14 @@ pattern, no jump lands on the call or the `GETIDX`, no protected region starts t
 exit (`plain_pc`, `pend_leave`). A literal run of the main program or a class body (`mrbbc_lit_run`) stops before such an
 array. The run's own `ARRAY` also makes one allocation (`mrbbc_ary_lit`).
 
+**Temporaries that are not made** (`temp_read`, `core_op` in `lower_irep`). ARY_OPERAND, CHR_EQ, RANGE_INDEX and PIECE below
+are one rewrite: a value that only the operator after it reads is not made, and a runtime form of the operator reads its
+parts; for the receivers that form does not answer for, the value is made and the ordinary code runs. A rule of this kind
+asks `temp_read` whether the operator is all that reads the temporary (the same straight-line code, no other rule's operator,
+no Float left unboxed, no clears in between) and `core_op` for the operator's name, which is empty unless its method is the
+core's (the closed-world condition). `temp_answered` and `temp_ahead` in `lower_insn` emit the jump past the operator, for a
+form tried at the operator or at the instruction before it. A new rule needs only its runtime form and its table of names.
+
 **Literal arrays that are only an operand** (ARY_OPERAND, `ary_operand` in `lower_irep`). The array is a temporary and the
 instruction right after it is `x == [a, b]`, `x != [a, b]`, `x + [a, b]` (`v += [a]`), `h[[a, b]]`, or a blockless `key?`, `has_key?`,
 `include?`, `member?` or `concat` with the array as its one argument. The `ARRAY` emits nothing, so the items stay in their registers, and the
@@ -1961,6 +1969,14 @@ For any other receiver or operand the String is made and the ordinary code runs.
 ARY_OPERAND (`ary_operand_core` for `<<`, `chr` and `+`). The jump of an answered site passes over the operator's own code,
 so nothing after it may depend on what that code sets: the sum of a literal is never kept as an unboxed Float (`ary_rhs`),
 whose flag the operator's code would clear.
+
+**Sums that append to their left operand** (OWN_SUM, `own_add` in `lower_irep`). `"(" + x + ")"` copied everything so far at
+each `+`. The String of the `STRING` is new and in a temporary, and until the `ADD` that reads it only registers above it are
+written, in the same straight-line code, so nothing else holds it. A core `+` gives a new String again or raises, and so does
+an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_append_own` for two Strings of one encoding, and
+`mrbbc_append_lit` for a literal (PIECE). For another operand the ordinary code runs. A chain that starts with any other value
+(`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The closed-world condition is that `+` is the
+core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
 
 **Multiple values returned without an array** (`multi_ret`). Some method bodies give a new literal array of the same n
 values (2 to 16) at every return, for example `def pair(a, b) = [a + b, a - b]`. The conditions are:
