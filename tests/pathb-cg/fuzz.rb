@@ -129,6 +129,7 @@ class Fuzz
 
   def variable(env)
     name, store, loads, cls = pick(@vars)
+    loads = loads.first(2) if @csky && cls == "d"   # (QBE stops at a double's slot that is read as a long there)
     return put("#{store} #{val(env, cls)}, #{name}") if @r.rand < 0.5
 
     load = pick(loads)
