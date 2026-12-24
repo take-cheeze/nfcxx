@@ -4469,6 +4469,49 @@ static void struct_init(const MV *obj, long argc, long kw) {
   }
 }
 
+static long index_long(const MV *idx);
+/* The member a Struct's [] or []= names: an Integer (from the end when negative), a Symbol or a String */
+static const char *struct_member_key(const MV *recv, const MV *idx) {
+  const MClassX *x = cls_xr(obj_of(recv)->cls);
+  char msg[200];
+  long i;
+  const char *name = NULL;
+  size_t len = 0;
+  switch (tag_of(idx)) {
+  case MRBBC_SYM:
+    name = sym_of(idx);
+    len = strlen(name);
+    break;
+  case MRBBC_STR: {
+    const MStr *str = str_of(idx);
+    name = str->p;
+    len = (size_t)str->len;
+    break;
+  }
+  default: break;
+  }
+  if (name != NULL) {
+    for (i = 0; i < x->nsmembers; i++) {
+      const char *key = x->smembers[i] + 1; /* past the @ */
+      if (strlen(key) == len && memcmp(key, name, len) == 0) return x->smembers[i];
+    }
+    snprintf(msg, sizeof msg, "no member '%.*s' in struct", (int)(len < 120 ? len : 120), name);
+    mrbbc_raise("NameError", msg);
+  }
+  if (tag_of(idx) != MRBBC_INT) {
+    if (tag_of(idx) == MRBBC_NIL) mrbbc_raise("TypeError", "no implicit conversion from nil to integer");
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(idx));
+    mrbbc_raise("TypeError", msg);
+  }
+  i = index_long(idx);
+  if (i < 0) i += x->nsmembers;
+  if (i < 0 || i >= x->nsmembers) {
+    snprintf(msg, sizeof msg, "offset %ld too %s for struct(size:%ld)", index_long(idx), i < 0 ? "small" : "large", x->nsmembers);
+    mrbbc_raise("IndexError", msg);
+  }
+  return x->smembers[i];
+}
+
 /* The name of a Struct's or a Data's member i: a Struct keeps "@name" keys, a Data the plain names */
 static const char *member_name(const MClass *c, long i) {
   const char *key = cls_xr(c)->smembers[i];
@@ -10782,6 +10825,10 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
       mrbbc_gc_leave(&vf);
       return;
     }
+    if (HASH_OR_RANGE(recv)) {
+      ENUM_AS_ARRAY(recv, "drop", 0, mrbbc_acc_fn(dst, enum_ary_, args, argc, which));
+      return;
+    }
     if (tag_of(recv) != MRBBC_ARY) no_method("drop", recv);
     if (tag_of(&args[0]) == MRBBC_OBJ && user_method(&args[0], "to_int", 0) >= 0)
       mrbbc_raise("NotImplementedError", "drop to_int coercion is not lowered yet");
@@ -13678,6 +13725,10 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     mrbbc_host_const_send(dst, argv, 1, "[]");
     return;
   }
+  if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls->is_struct) {
+    mrbbc_getiv(dst, recv, struct_member_key(recv, idx));
+    return;
+  }
   if (basic_rooted(recv)) {  /* a proxy's [] (no Object method: method_missing's) */
     MV argv[2], blk = nil_value();
     argv[0] = *recv;
@@ -13734,6 +13785,12 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   }
   if (tag_of(recv) == MRBBC_HASH) {
     mrbbc_hash_set((MV *)recv, idx, v);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls->is_struct) {
+    const char *key = struct_member_key(recv, idx);
+    check_mutable(recv);
+    mrbbc_setiv(recv, key, v);
     return;
   }
   if (tag_of(recv) != MRBBC_ARY) {
@@ -14318,8 +14375,8 @@ static int sort_obj_gt(const MV *prev, const MV *key, int *gt) {
 }
 
 static void send0_more(MV *dst, const MV *recv, int m);
-/* The blockless Array#min (max 0) or Array#max (max 1) of n values: the first of equal ones is kept. It runs no program
- * code and allocates only an exception. */
+/* The blockless Array#min (max 0) or Array#max (max 1) of n values: the first of equal ones is kept. Only a <=> of objects
+ * (or of Arrays that hold them) runs program code. */
 static MV vals_minmax(const MV *items, long n, int max) {
   MV r = n ? items[0] : nil_value();
   long i;
@@ -14334,7 +14391,10 @@ static MV vals_minmax(const MV *items, long n, int max) {
     } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) c = str_order(item, &r);
     else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) c = strcmp(sym_of(item), sym_of(&r));
     else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) c = time_key_cmp(item, &r);
-    else if (tag_of(item) == MRBBC_OBJ && tag_of(&r) == MRBBC_OBJ) {
+    else if (tag_of(item) == MRBBC_ARY && tag_of(&r) == MRBBC_ARY) {
+      c = ary_spaceship(item, &r);
+      if (c == 2) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
+    } else if (tag_of(item) == MRBBC_OBJ && tag_of(&r) == MRBBC_OBJ) {
       /* objects with a <=> (the program's, or a native extension's: Date): the one that is greater (max) or smaller (min) */
       int g = 0, oc = max ? sort_obj_gt(item, &r, &g) : sort_obj_gt(&r, item, &g);
       if (oc == 2) return nil_value();
@@ -14838,7 +14898,16 @@ static void send0_full(MV *dst, const MV *recv, int m) {
   switch (tag_of(recv)) {
     case MRBBC_CPX: if (cpx_send0(dst, recv, m)) return; break;
     case MRBBC_TIME: if (time_send0(dst, recv, m)) return; break;
-    case MRBBC_RANGE: if (range_send0(dst, recv, m)) return; break;
+    case MRBBC_RANGE:
+      if (range_send0(dst, recv, m)) return;
+      /* fall through */
+    case MRBBC_HASH:
+      if (m == MRBBC_M_UNIQ || m == MRBBC_M_TALLY || m == MRBBC_M_MIN || m == MRBBC_M_MAX || m == MRBBC_M_MINMAX ||
+          (m == MRBBC_M_FIRST && tag_of(recv) == MRBBC_HASH)) {
+        ENUM_AS_ARRAY(recv, "each", 0, send0_full(dst, enum_ary_, m));
+        return;
+      }
+      break;
     case MRBBC_OBJ:
       if (is_set(recv) && set_send0(dst, recv, m)) return;
       if (enumobj_value(recv) && enumobj_send0(dst, recv, m)) return;
@@ -23664,6 +23733,26 @@ static void ary_chunk(MV *dst, const MV *recv, const MV *blk) {
 
 static int iter_find_found = 0;
 
+/* Hash#to_h { |key, value| [k, v] }: the block gets two arguments (|x| is the key), and its pairs make the new Hash */
+static void hash_to_h_blk(MV *dst, const MV *recv, const MV *blk) {
+  MV r[7];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 7);
+  rc_fput(&r[0], *recv);
+  rc_fput(&r[1], *blk);
+  rc_fput(&r[2], new_ary_value(hash_of(&r[0])->len));
+  for (i = 0; i < hash_of(&r[0])->len; i++) {
+    rc_fput(&r[5], hash_of(&r[0])->keys[i]);
+    rc_fput(&r[6], hash_of(&r[0])->vals[i]);
+    mrbbc_yield(&r[3], &r[1], &r[4], 2); /* argv: self r[4] (nil), the key, the value */
+    if (mrbbc_unwinding()) break;
+    mrbbc_ary_push(&r[2], &r[3]);
+  }
+  if (!mrbbc_unwinding()) mrbbc_ary_to_h(dst, &r[2]);
+  mrbbc_gc_leave(&frame);
+}
+
 enum { KEEP_REJECT_BANG = -1 }; /* core_keep's which, beside the MRBBC_CM_* */
 static void core_keep(MV *dst, const MV *recv, const MV *blk, int which);
 
@@ -23968,48 +24057,20 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     ary_group_by(dst, recv, blk);
     return;
   }
-  if (method == MRBBC_I_TRANSFORM_VALUES && tag_of(recv) == MRBBC_HASH && tag_of(blk) == MRBBC_BLK) {
+  if (method == MRBBC_I_TRANSFORM_VALUES && tag_of(recv) == MRBBC_HASH && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
     hash_transform_values(dst, recv, blk);
     return;
   }
-  if (tag_of(recv) == MRBBC_HASH &&
-      (method == MRBBC_I_FIND || method == MRBBC_I_ANY || method == MRBBC_I_ALL || method == MRBBC_I_DROP_WHILE ||
-       method == MRBBC_I_SLICE_WHEN || method == MRBBC_I_CHUNK)) {
-    /* Hash#find, any? and all?: the block gets each [key, value] pair, and the Array method decides on those pairs
-     * (find's value is the pair itself, as in Ruby). */
-    MV pairs[3];
-    MrbbcGCFrame pframe;
-    long i;
-    mrbbc_gc_enter(&pframe, pairs, 3);
-    mv_fstore(&pairs[0], *recv);
-    mv_fstore(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
-    for (i = 0; i < hash_of(&pairs[0])->len; i++) {
-      mv_fstore(&pairs[2], new_ary_value(2));
-      mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
-      mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
-      mrbbc_ary_push(&pairs[1], &pairs[2]);
-    }
-    mrbbc_iter(dst, &pairs[1], blk, method);
-    mrbbc_gc_leave(&pframe);
+  if (tag_of(recv) == MRBBC_HASH && method == MRBBC_I_TO_H && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
+    hash_to_h_blk(dst, recv, blk);
     return;
   }
-  if (tag_of(recv) == MRBBC_HASH && method == MRBBC_I_MAP) {
-    /* Hash#map: the block gets each [key, value] pair, as Hash#each gives them, and the value is an Array of the block's
-     * results. The pairs are made first (rooted here), then mapped as an Array. */
-    MV pairs[3];
-    MrbbcGCFrame pframe;
-    long i;
-    mrbbc_gc_enter(&pframe, pairs, 3);
-    mv_fstore(&pairs[0], *recv);
-    mv_fstore(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
-    for (i = 0; i < hash_of(&pairs[0])->len; i++) {
-      mv_fstore(&pairs[2], new_ary_value(2));
-      mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
-      mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
-      mrbbc_ary_push(&pairs[1], &pairs[2]);
-    }
-    mrbbc_iter(dst, &pairs[1], blk, MRBBC_I_MAP);
-    mrbbc_gc_leave(&pframe);
+  if (tag_of(recv) == MRBBC_HASH &&
+      (method == MRBBC_I_MAP || method == MRBBC_I_FIND || method == MRBBC_I_ANY || method == MRBBC_I_ALL ||
+       method == MRBBC_I_TAKE_WHILE || method == MRBBC_I_DROP_WHILE || method == MRBBC_I_SLICE_WHEN || method == MRBBC_I_CHUNK ||
+       method == MRBBC_I_FLAT_MAP || method == MRBBC_I_FILTER_MAP || method == MRBBC_I_GROUP_BY)) {
+    /* Enumerable's: the block gets each [key, value] pair, and the Array method decides on those pairs */
+    ENUM_AS_ARRAY(recv, name, 0, mrbbc_iter(dst, enum_ary_, blk, method));
     return;
   }
   if (bytes ? tag_of(recv) != MRBBC_STR : tag_of(recv) != MRBBC_ARY) {
@@ -25941,6 +26002,10 @@ void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_max_blk(dst, set_ary_, blk));
     return;
   }
+  if (HASH_OR_RANGE(recv)) {
+    ENUM_AS_ARRAY(recv, "max", 0, mrbbc_ary_max_blk(dst, enum_ary_, blk));
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "max");
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Array#max without a block is not lowered here");
   mrbbc_gc_enter(&frame, roots, 8);
@@ -26005,6 +26070,10 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk) {
   int *idx;
   if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_sort_by_blk(dst, set_ary_, blk));
+    return;
+  }
+  if (HASH_OR_RANGE(recv)) {
+    ENUM_AS_ARRAY(recv, "sort_by", 0, mrbbc_ary_sort_by_blk(dst, enum_ary_, blk));
     return;
   }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "sort_by");
@@ -26437,6 +26506,10 @@ void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
   }
   if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_first(dst, set_ary_, count));
+    return;
+  }
+  if (tag_of(recv) == MRBBC_HASH) {
+    ENUM_AS_ARRAY(recv, "first", 0, mrbbc_ary_first(dst, enum_ary_, count));
     return;
   }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "first");
@@ -34646,9 +34719,13 @@ void mrbbc_fiber_transfer(MV *dst, MV *argv, long argc) {
 
 void mrbbc_fiber_yield(MV *dst, MV *argv, long argc) {
   ExecCtx *self, *to;
-  fiber_stack_check();
   self = cur_ctx;
+  if (tag_of(&argv[0]) == MRBBC_BLK && !clo_of(&argv[0])->meth) { /* Proc#yield: call (a Method has none) */
+    mrbbc_blk_call(dst, argv, argc);
+    return;
+  }
   if (tag_of(&argv[0]) != MRBBC_CLS || cls_of(&argv[0]) != builtin_cls(BC_FIBER)) no_method("yield", &argv[0]);
+  fiber_stack_check();
   to = self->resumer;
   if (to == NULL || to->state == FIBER_TRANSFERRED) mrbbc_raise("FiberError", "attempt to yield on a not resumed fiber");
   fiber_pack(&to->xfer, argv, argc);
@@ -35501,6 +35578,16 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
     SET_AS_ARRAY(recv, 0, mrbbc_send1_more(dst, set_ary_, arg, which));
     return;
   }
+  if (which == MRBBC_S1_TAKE && tag_of(recv) == MRBBC_RANGE && tag_of(arg) == MRBBC_INT && int_of(arg) >= 0) {
+    mrbbc_ary_first(dst, recv, arg); /* (an endless Range's too) */
+    return;
+  }
+  if (HASH_OR_RANGE(recv) &&
+      (which == MRBBC_S1_COUNT || which == MRBBC_S1_TAKE || which == MRBBC_S1_EACH_SLICE || which == MRBBC_S1_EACH_CONS)) {
+    ENUM_AS_ARRAY(recv, which == MRBBC_S1_COUNT ? "count" : which == MRBBC_S1_TAKE ? "take" : "each_slice", 0,
+                  mrbbc_send1_more(dst, enum_ary_, arg, which));
+    return;
+  }
   switch (which) {
     case MRBBC_S1_TO_I:
       if (tag_of(recv) != MRBBC_STR) mrbbc_raise("ArgumentError", "wrong number of arguments (given 1, expected 0)");
@@ -36080,6 +36167,10 @@ static void ary_zip(MV *dst, const MV *recv, const MV *args, long nargs, const M
   char msg[160];
   if (enumobj_value(recv)) {
     SET_AS_ARRAY(recv, 0, ary_zip(dst, set_ary_, args, nargs, blk));
+    return;
+  }
+  if (HASH_OR_RANGE(recv)) {
+    ENUM_AS_ARRAY(recv, "zip", 0, ary_zip(dst, enum_ary_, args, nargs, blk));
     return;
   }
   if (tag_of(recv) != MRBBC_ARY) no_method("zip", recv);
@@ -38654,8 +38745,11 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     SET_AS_ARRAY(recv, 0, mrbbc_blk_misc(dst, set_ary_, blk, args, nargs, which));
     return;
   }
-  if (tag_of(recv) == MRBBC_RANGE && (which == MRBBC_B_COUNT || which == MRBBC_B_SUM) && tag_of(blk) == MRBBC_BLK) {
-    RANGE_AS_ARRAY(recv, 0, mrbbc_blk_misc(dst, range_ary_, blk, args, nargs, which));
+  if ((HASH_OR_RANGE(recv) && (which == MRBBC_B_COUNT || which == MRBBC_B_NONE || which == MRBBC_B_SORT || which == MRBBC_B_EACH_CONS ||
+                               which == MRBBC_B_EACH_SLICE || which == MRBBC_B_UNIQ || which == MRBBC_B_ZIP)) ||
+      (tag_of(recv) == MRBBC_RANGE && (which == MRBBC_B_SUM || which == MRBBC_B_PARTITION || which == MRBBC_B_MAX_BY || which == MRBBC_B_MIN_BY))) {
+    ENUM_AS_ARRAY(recv, names[which], which == MRBBC_B_EACH_CONS || which == MRBBC_B_EACH_SLICE,
+                  mrbbc_blk_misc(dst, enum_ary_, blk, args, nargs, which));
     return;
   }
   if (which == MRBBC_B_COUNT || which == MRBBC_B_NONE || which == MRBBC_B_UNIQ) {
@@ -38734,7 +38828,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     else ary_uniq_by(dst, recv, blk, which == MRBBC_B_UNIQ_BANG);
     return;
   }
-  if (tag_of(blk) != MRBBC_BLK) {
+  if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM) {
     char msg[128];
     snprintf(msg, sizeof msg, "%s with a block of this kind is not lowered yet", names[which]);
     mrbbc_raise("NotImplementedError", msg);
