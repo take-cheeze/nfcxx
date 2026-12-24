@@ -70,25 +70,32 @@ fetch() {   # FUNCTION ATTRIBUTES
   } | sed "${names[@]}"
 }
 NIX="$*"
+# cases that only read run four at a time: "later COMMAND" keeps the output, "together" prints all in order
+k=0
+later() { while [ $(jobs -rp | wc -l) -gt 4 ]; do wait -n; done; k=$((k + 1)); "$@" > out.$k 2>&1 & js+=($!); }   # the server is a job too
+together() { wait "${js[@]}"; js=(); for ((i = 1; i <= k; i++)); do cat out.$i; done; k=0; }
 main="url = \"$web/main.git\";" at="url = \"file://$d/main\"; rev = \"$signed\";"
 for f in fetchGit fetchTree; do
   for o in "" "exportIgnore = true;" "exportIgnore = false;" "submodules = true;" "submodules = true; exportIgnore = true;" "shallow = false;" \
       "lfs = true;" "lfs = true; exportIgnore = false;" "name = \"other-name\";" "ref = \"main\"; rev = \"$other\"; allRefs = true;" "ref = \"refs/other/x\";" \
       "unknown = 1;" "lfs = 1;" "publicKey = \"$key1\";" "publicKey = \"$key2\";" "rev = \"$unsigned\"; publicKey = \"$key1\";" \
       "publicKeys = [ { type = \"ssh-ed25519\"; key = \"$key2\"; } { type = \"ssh-ed25519\"; key = \"$key1\"; } ];" \
-      "verifyCommit = true;" "verifyCommit = false; publicKey = \"$key2\";" "keytype = \"ssh-rsa\"; publicKey = \"$key1\";"; do fetch $f "$main $o"; done
-  for o in "" "exportIgnore = true;"; do fetch $f "$at $o"; done
+      "verifyCommit = true;" "verifyCommit = false; publicKey = \"$key2\";" "keytype = \"ssh-rsa\"; publicKey = \"$key1\";"; do later fetch $f "$main $o"; done
+  for o in "" "exportIgnore = true;"; do later fetch $f "$at $o"; done
 done
-fetch fetchGit "url = \"$web/private/main.git\";"; fetch fetchGit "url = \"$web/plain/main.git\";"
+later fetch fetchGit "url = \"$web/private/main.git\";"; later fetch fetchGit "url = \"$web/plain/main.git\";"
 
-for r in "" "?exportIgnore=1" "?submodules=1" "?submodules=0" "?lfs=1" "?allRefs=1&rev=$other" "?shallow=1" "?verifyCommit=1&publicKey=$key1" "?publicKey=$key2"; do
+prefetch() {
+  local r=$1
   { echo "== prefetch $r"; say $NIX flake prefetch --json "git+$web/main.git$r" | python3 -c '
 import json, sys
 t = sys.stdin.read()
 try: d = json.loads(t); print(json.dumps({k: d.get(k) for k in ("hash", "locked")}, sort_keys=True))
 except ValueError: print(t.strip())'
     say $NIX eval --raw --expr "builtins.flakeRefToString (builtins.parseFlakeRef \"git+file:///r$r\")"; } | sed "${names[@]}"
-done
+}
+for r in "" "?exportIgnore=1" "?submodules=1" "?submodules=0" "?lfs=1" "?allRefs=1&rev=$other" "?shallow=1" "?verifyCommit=1&publicKey=$key1" "?publicKey=$key2"; do later prefetch "$r"; done
+together
 
 echo "== references"
 for r in "?name=x" "?verifyCommit=0&publicKey=k" "?lfs=0&shallow=0" "?ref=a&submodules=1&dir=b"; do say $NIX eval --raw --expr "builtins.flakeRefToString (builtins.parseFlakeRef \"git+file:///r$r\")"; done
