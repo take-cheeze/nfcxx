@@ -682,7 +682,7 @@ struct Compiler {
     switch (in.op) {
       case OP_PUSH_CONST: case OP_PUSH_INT: case OP_PUSH_UNDEF: case OP_PUSH_NULL: case OP_PUSH_TRUE: case OP_PUSH_FALSE:
       case OP_PUSH_THIS: case OP_DUP: case OP_PICK: case OP_GET_LOCAL: case OP_GET_CELL: case OP_GET_UPVAL: case OP_GET_GLOBAL: case OP_DELETE_GLOBAL:
-      case OP_TYPEOF_GLOBAL: case OP_GET_METHOD: case OP_GET_SUPER: case OP_NEW_OBJECT: case OP_CLOSURE: case OP_PUSH_NEW_TARGET:
+      case OP_TYPEOF_GLOBAL: case OP_GET_METHOD: case OP_GET_SUPER: case OP_SUPER_BASE: case OP_NEW_OBJECT: case OP_CLOSURE: case OP_PUSH_NEW_TARGET:
         fall = 1;
         break;
       case OP_DUP2: case OP_GET_SUPER_METHOD: fall = 2; break;
@@ -706,11 +706,11 @@ struct Compiler {
         jumps = true;
         break;
       case OP_POP: case OP_INIT_LOCAL: case OP_INIT_CELL: case OP_DEF_GLOBAL: case OP_INIT_LEX: case OP_SET_PROP: case OP_GET_ELEM:
-      case OP_DELETE_ELEM: case OP_SET_SUPER_ELEM: case OP_ARRAY_PUSH: case OP_ARRAY_SPREAD: case OP_INIT_PROP: case OP_OBJ_SPREAD: case OP_SET_PROTO:
+      case OP_DELETE_ELEM: case OP_GET_SUPER_ELEM: case OP_SET_SUPER: case OP_ARRAY_PUSH: case OP_ARRAY_SPREAD: case OP_INIT_PROP: case OP_OBJ_SPREAD: case OP_SET_PROTO:
       case OP_OBJ_REST:
         fall = -1;
         break;
-      case OP_SET_ELEM: case OP_INIT_ELEM: case OP_DEFINE_MEMBER: case OP_CALL_SPREAD: case OP_NEW_SPREAD: fall = -2; break;
+      case OP_SET_ELEM: case OP_SET_SUPER_ELEM: case OP_INIT_ELEM: case OP_DEFINE_MEMBER: case OP_CALL_SPREAD: case OP_NEW_SPREAD: fall = -2; break;
       case OP_JMP:
         jumps = terminal = true;
         break;
@@ -736,8 +736,10 @@ struct Compiler {
         fall = in.a < 0 ? -2 : -(in.a + 1);  // -1: the arguments are in an array
         break;
       case OP_CALL: case OP_NEW: fall = -(in.a + 1); break;
-      case OP_SUPER_CALL: fall = 1 - in.a - in.b; break;
-      case OP_SUPER_CALL_SPREAD: case OP_INIT_FIELDS: fall = -in.b; break;
+      case OP_SUPER_PARENT: fall = 1 - in.b; break;
+      case OP_SUPER_CALL: fall = -in.a; break;
+      case OP_SUPER_CALL_SPREAD: fall = -1; break;
+      case OP_INIT_FIELDS: fall = -in.b; break;
       case OP_FRAME_THIS: fall = -1; break;
       case OP_RETURN: case OP_RETURN_UNDEF: case OP_THROW: case OP_THROW_CONST: terminal = true; break;
       case OP_NEW_ARRAY: case OP_CONCAT: fall = 1 - in.a; break;
@@ -830,7 +832,8 @@ struct Compiler {
     for (int s = 0; s < p->nlocals; s++)
       if (f.captured[s] && f.entry[s]) p->cellvars.push_back(s);
     measure(p);
-    p->plain = !p->is_generator && !p->is_async && p->args_slot < 0 && p->rest_slot < 0 && p->self_slot < 0 && p->cellvars.empty();
+    p->need = p->nlocals + p->max_stack + 12;
+    p->plain = !p->is_generator && !p->is_async && p->args_slot < 0 && p->rest_slot < 0 && p->self_slot < 0 && p->cellvars.empty() && I.realms.empty();
     if (!err.empty()) return;
     if (compile_observer) compile_observer(I, p);
     if (!aot_attach(p)) fuse(p);
@@ -866,6 +869,8 @@ struct Compiler {
         i += 3;
         continue;
       } else if (x.op == OP_GET_LOCAL) {
+        // a, b.c: the pair to join is the second
+        if (i + 2 < p->code.size() && y.op == OP_GET_LOCAL && (p->code[i + 2].op == OP_GET_PROP || p->code[i + 2].op == OP_GET_METHOD)) continue;
         if (y.op == OP_GET_LOCAL && x.a < 0x8000 && y.a < 0x8000) to = OP_GET_LOCAL2, x.a |= y.a << 16;
         else if (y.op == OP_GET_PROP) to = OP_LOCAL_PROP;
         else if (y.op == OP_GET_METHOD) to = OP_LOCAL_METHOD;
@@ -1486,6 +1491,13 @@ struct Compiler {
           line = d->line;
           if (n->op != 'v' && d->a->t == N_IDENT && d->a->s == u"let") return fail("let is disallowed as a lexically bound name", d->line);
           static const std::u16string kDefault = u"default";  // export default (anonymous): named so
+          if (d->b && n->op == 'v' && d->a->t == N_IDENT && ref_needed(d->a->s)) {  // the binding is found before the value is computed
+            ref_push(d->a->s);
+            expr(d->b, &d->a->s);
+            ref_store(d->a->s);
+            emit(OP_POP);
+            continue;
+          }
           if (d->b) expr(d->b, d->a->t != N_IDENT ? nullptr : d->a->s == u"%default" ? &kDefault : &d->a->s);
           else if (n->op == 'v') continue;
           else if (n->op == 'c') return fail("Missing initializer in const declaration", d->line);
@@ -1881,8 +1893,9 @@ struct Compiler {
   // Evaluates the base and key of o.p, o[k], super.p or super[k], for a later destructure(READY); gives the values pushed.
   int target_base(Node* t) {
     int depth = 0;
-    if (t->a->t == N_SUPER) sync_this();
-    else expr(t->a), depth++;
+    if (t->a->t == N_SUPER) super_base();
+    else expr(t->a);
+    depth++;
     if (t->t == N_INDEX) expr(t->b), depth++;
     return depth;
   }
@@ -1891,8 +1904,14 @@ struct Compiler {
     if (!err.empty()) return;
     bool super = (t->t == N_MEMBER || t->t == N_INDEX) && t->a->t == N_SUPER;
     if (super && !kind && !ready) {
-      sync_this();
-      if (t->t == N_INDEX) expr(t->b), emit(OP_SWAP);
+      super_base();
+      if (t->t == N_INDEX) {
+        expr(t->b);
+        emit(OP_ROT3);  // [value, base, key] -> [base, key, value]
+        emit(OP_ROT3);
+      } else {
+        emit(OP_SWAP);
+      }
       ready = true;
     }
     if (ready && t->t != N_ASSIGN) {
@@ -2504,7 +2523,7 @@ struct Compiler {
           if (!prefix) {
             emit(OP_TONUM);
             emit(OP_DUP);
-            if (t->t == N_INDEX) emit(OP_ROT3);
+            emit(t->t == N_INDEX ? OP_ROT4 : OP_ROT3);
           }
           emit(step);
           super_write(t);
@@ -2588,11 +2607,12 @@ struct Compiler {
             if (c->a->s == reads) args_read(n->k[0]);
         if (c->t == N_SUPER) {
           if (!in_derived()) return fail("'super' keyword unexpected here", n->line);
-          bool spread = arguments(n->k);
-          line = n->line;
           bool inside = fs->p->fkind != F_CLASS_DERIVED;  // in an arrow function or eval of the constructor
           if (inside) load_plain(u"%ctor");
-          emit(spread ? OP_SUPER_CALL_SPREAD : OP_SUPER_CALL, static_cast<int>(n->k.size()), inside);
+          emit(OP_SUPER_PARENT, 0, inside);
+          bool spread = arguments(n->k);
+          line = n->line;
+          emit(spread ? OP_SUPER_CALL_SPREAD : OP_SUPER_CALL, static_cast<int>(n->k.size()));
           Ref r = resolve(u"%this");
           emit(OP_INIT_THIS, r.idx, r.k == Ref::UPVAL);
           if (inside) load_plain(u"%ctor");
@@ -2605,6 +2625,14 @@ struct Compiler {
           expr(c->a);
           expr(n->k[0]);
           emit(OP_ARRAY_PUSH);
+          break;
+        }
+        // a.initElem(k, x) defines an element of a. Its value is a.
+        if (I.compiling_prelude && c->t == N_MEMBER && c->s == u"initElem") {
+          expr(c->a);
+          expr(n->k[0]);
+          expr(n->k[1]);
+          emit(OP_INIT_ELEM);
           break;
         }
         // DIRECT_CALL: in the built-ins written in JavaScript, f.call(t, ...) is the call of F itself (no look-up of
@@ -2624,7 +2652,7 @@ struct Compiler {
           sync_this();
           emit(OP_GET_SUPER_METHOD, konst(c->s));
         } else if (c->t == N_INDEX && c->a->t == N_SUPER) {
-          sync_this();
+          super_base();
           expr(c->b);
           emit(OP_GET_SUPER_ELEM);
           load_this();
@@ -2707,7 +2735,7 @@ struct Compiler {
         break;
       case N_INDEX:
         if (n->a->t == N_SUPER) {
-          sync_this();
+          super_base();
           expr(n->b);
           emit(OP_GET_SUPER_ELEM);
           break;
@@ -2854,19 +2882,24 @@ struct Compiler {
     }
   }
 
-  // super.x and super[k] read for an update: [] -> [value] or [key, value].
-  void super_read(Node* t) {
+  // What super.x is looked up on: taken before the key and the value of an assignment are evaluated.
+  void super_base() {
     sync_this();
+    emit(OP_SUPER_BASE);
+  }
+  // super.x and super[k] read for an update: [] -> [base, value] or [base, key, value].
+  void super_read(Node* t) {
+    super_base();
     if (t->t == N_MEMBER) {
       emit(OP_GET_SUPER, konst(t->s));
       return;
     }
     expr(t->b);
-    emit(OP_TO_PROPKEY);
-    emit(OP_DUP);
+    emit(OP_TO_KEY);
+    emit(OP_DUP2);
     emit(OP_GET_SUPER_ELEM);
   }
-  // [value] or [key, value] -> [value]
+  // [base, value] or [base, key, value] -> [value]
   void super_write(Node* t) {
     if (t->t == N_MEMBER) emit(OP_SET_SUPER, konst(t->s));
     else emit(OP_SET_SUPER_ELEM);
@@ -2877,7 +2910,7 @@ struct Compiler {
     int op = n->op;
     if ((t->t == N_MEMBER || t->t == N_INDEX) && t->a->t == N_SUPER) {
       if (op == 0) {
-        sync_this();
+        super_base();
         if (t->t == N_INDEX) expr(t->b);
         expr(n->b);
         super_write(t);
@@ -2890,10 +2923,9 @@ struct Compiler {
         super_write(t);
         int jend = emit(OP_JMP);
         patch(j);
-        if (t->t == N_INDEX) {
-          emit(OP_SWAP);
-          emit(OP_POP);
-        }
+        emit(t->t == N_INDEX ? OP_ROT3 : OP_SWAP);
+        emit(OP_POP);
+        if (t->t == N_INDEX) emit(OP_POP);
         patch(jend);
         return;
       }
@@ -3027,6 +3059,7 @@ struct Compiler {
 void op_effect(const Ins& in, int& fall, int& jump, bool& jumps, bool& terminal) { Compiler::effect(in, fall, jump, jumps, terminal); }
 
 FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site, bool& keep) {
+  want_temporal(src);
   Ast ast;
   ParseContext where;
   where.strict = caller->strict;
@@ -3054,6 +3087,7 @@ FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, cons
 }
 
 bool StateImpl::compile_module(std::string_view src, std::string_view filename, Ast& ast, ModuleCode& out) {
+  want_temporal(src);
   ParseContext where;
   where.module = true;
   where.c_stack = c_stack_room();
@@ -3068,6 +3102,7 @@ bool StateImpl::compile_module(std::string_view src, std::string_view filename, 
 }
 
 FuncProto* StateImpl::compile(std::string_view src, std::string_view filename, bool is_eval) {
+  want_temporal(src);
   Ast ast;
   ParseContext where;
   where.c_stack = c_stack_room();

@@ -6,7 +6,7 @@ and in strict mode (unless its flags say otherwise) and passes only when every r
 
 DRIVER is the built tests/nfcast-js/driver (NFCAST_JS_KEEP=dir tests/nfcast-js/run.sh leaves one in dir). The summary lists
 the share passing per directory; --out writes each file's verdict. A test that needs a host hook the driver has not
-($262.createRealm, $262.agent) is listed apart, as not measurable. Not part of run.sh: test262 is not vendored.
+($262.agent, $262.IsHTMLDDA) is listed apart, as not measurable. Not part of run.sh: test262 is not vendored.
 """
 import argparse, collections, functools, json, multiprocessing, os, re, signal, subprocess, sys, tempfile
 
@@ -54,8 +54,8 @@ def run_one(path):
     meta = meta_of(src)
     flags = meta['flags']
     rel = os.path.relpath(path, os.path.join(root, 'test'))
-    if re.search(r'\$262\.(createRealm|agent|IsHTMLDDA|AbstractModuleSource)', src) or 'CanBlockIsFalse' in flags or 'CanBlockIsTrue' in flags:
-        return rel, 'unmeasurable', '$262'  # the driver's $262 has no other realms or agents
+    if re.search(r'\$262\.(agent|IsHTMLDDA|AbstractModuleSource)', src) or 'CanBlockIsFalse' in flags or 'CanBlockIsTrue' in flags:
+        return rel, 'unmeasurable', '$262'  # the driver's $262 has no agents
     module = 'module' in flags
     harness = []
     if 'raw' not in flags:
