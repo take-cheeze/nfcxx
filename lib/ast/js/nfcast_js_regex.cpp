@@ -2004,7 +2004,9 @@ void init_lib_regex(StateImpl& I) {
     if (l.what == 10) acc->set = fn("set", 14, 1);
     I.add_prop(ctor, I.intern_ascii(l.name), mk(T_OBJ, acc), P_ACCESSOR | P_CONFIG);
   }
-  I.set_data(I.regexp_proto, "exec", ov(I.new_native("exec", regexp_exec, 1)), P_WRITABLE | P_CONFIG);
+  Value exec = ov(I.new_native("exec", regexp_exec, 1));
+  I.set_data(I.regexp_proto, "exec", exec, P_WRITABLE | P_CONFIG);
+  I.set_data(I.generics, "regExec", exec);
   I.set_data(I.regexp_proto, "compile", ov(I.new_native("compile", regexp_compile, 2)), P_WRITABLE | P_CONFIG);
   struct {
     const char* name;

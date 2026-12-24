@@ -1289,7 +1289,7 @@ FN(prelude_def) {
 }
 
 // Built-ins that call back into JavaScript are written in JavaScript: their callbacks are ordinary frames, not nested runs.
-static const char kPrelude[] = R"JS((function (def, G, enqueue, Object, Array, String, Number, Boolean, Symbol, Math, JSON, Reflect, Map, Set, RegExp, Date, Function, Error, TypeError, RangeError, SyntaxError) {
+static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   'use strict';
   // The globals as they are now: a program may replace them.
   var Object = globalThis.Object, Array = globalThis.Array, String = globalThis.String, Number = globalThis.Number, Math = globalThis.Math, Symbol = globalThis.Symbol,
@@ -4568,17 +4568,20 @@ void StateImpl::init_lib() {
     perm.push_back(fp);
     *fk.slot = fp;
   }
-  std::vector<Value> prelude_args{ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
-  // The built-ins the prelude uses by name are its parameters: a program that replaces the global does not change it.
-  for (const char* name : {"Object", "Array", "String", "Number", "Boolean", "Symbol", "Math", "JSON", "Reflect", "Map", "Set", "RegExp", "Date", "Function", "Error", "TypeError", "RangeError", "SyntaxError"})
-    prelude_args.push_back(get_data(global, intern_ascii(name)));
+  Value prelude_args[3] = {ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
   init_lib_proxy(*this);
   init_lib_bigint(*this);
+  init_lib_temporal(*this);
+  set_data(generics, "def", prelude_args[0]);
+  Value date_ctor = get_data(global, intern_ascii("Date"));
+  set_data(generics, "DateCtor", date_ctor);
+  set_data(generics, "getTime", get_data(as_obj(get_data(as_obj(date_ctor), a_prototype)), intern_ascii("getTime")));
   init_lib_module(*this);
   compiling_prelude = true;
   next_priv = 0;
-  bool installed = run_source(*this, kPrelude, "<prelude>", installer) && call(installer, Value(), prelude_args.data(), static_cast<int>(prelude_args.size()), ignored);
+  bool installed = run_source(*this, kPrelude, "<prelude>", installer) && call(installer, Value(), prelude_args, 3, ignored);
   compiling_prelude = false;
+  main_privs = next_priv;
   if (!installed) {
     Result r = error_result();
     fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());

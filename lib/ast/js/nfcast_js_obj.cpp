@@ -1205,6 +1205,7 @@ bool StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
     return true;
   }
   if (o->cls == C_FUNCTION && !static_cast<Function*>(o)->materialized) materialize(static_cast<Function*>(o));
+  if (o == global && !only_enumerable && strings) make_temporal();
   if (strings) {
     char buf[16];
     std::size_t first = out.size();

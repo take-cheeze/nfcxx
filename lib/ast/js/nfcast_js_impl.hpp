@@ -515,6 +515,7 @@ struct U16Hash {
 // REALM: a global object with its own built-ins. StateImpl has those of the running code as its base; the others wait in
 // StateImpl::realms, and entering a function of another realm swaps them (enter_realm).
 struct Intrinsics {
+  bool has_temporal = false;  // see want_temporal
   Object *global = nullptr, *object_proto = nullptr, *function_proto = nullptr, *array_proto = nullptr, *error_proto = nullptr,
          *string_proto = nullptr, *number_proto = nullptr, *boolean_proto = nullptr, *symbol_proto = nullptr, *bigint_proto = nullptr,
          *map_proto = nullptr, *set_proto = nullptr, *iter_proto = nullptr,  // the array iterators'
@@ -657,6 +658,7 @@ struct StateImpl : Intrinsics {
   Symbol* sym_match = nullptr;
   std::vector<Symbol*> prelude_privs;  // the private names of the prelude's classes, every realm's: one knows the others' promises
   std::size_t next_priv = 0;           // while a prelude runs: which is next
+  std::size_t main_privs = 0;          // how many are the main prelude's: Temporal's follow
   std::vector<Symbol*> sym_other;  // the well-known ones without a name here, in init_lib_more's order
   std::vector<Value> jobs;  // the promise job queue
   std::size_t job_head = 0;
@@ -876,6 +878,9 @@ struct StateImpl : Intrinsics {
   // ---- nfcast_js_compile.cpp ----
   // The script's code, or null with the SyntaxError pending.
   FuncProto* compile(std::string_view src, std::string_view filename, bool is_eval = false);
+  // Makes the global Temporal if SRC, about to be compiled, mentions it (Date.prototype.toTemporalInstant too).
+  void want_temporal(std::string_view src);
+  void make_temporal();
   std::vector<Module*> modules;  // every module loaded (nfcast_js_module.cpp), kept for the State's life
   void mark_modules();
   void free_modules();
@@ -931,6 +936,15 @@ bool own_descriptor(StateImpl& I, Object* o, const Key& k, Value& out);
 void init_lib_date(StateImpl& I);
 void init_lib_proxy(StateImpl& I);
 void init_lib_bigint(StateImpl& I);
+void init_lib_temporal(StateImpl& I);
+// Time zones (nfcast_js_tz.cpp). Times are in seconds since the epoch, offsets in seconds east of UTC.
+std::string tz_name(const std::string& name);  // as the database spells it; empty: there is no such zone
+std::string tz_primary(const std::string& name);  // what NAME (a tz_name) is another name of, else NAME
+std::string tz_local();
+std::int64_t tz_local_offset(std::int64_t t);
+std::string tz_local_label(std::int64_t t);  // what to call the local time at T, empty if there is nothing
+std::int64_t tz_offset(const std::string& name, std::int64_t t);
+bool tz_transition(const std::string& name, std::int64_t t, bool next, std::int64_t& out);  // the nearest change of offset after or before T
 void init_lib_module(StateImpl& I);
 // nfcast_js_unicode.cpp: the data of \p{...}, present when built with naraku's tables.
 bool unicode_tables();

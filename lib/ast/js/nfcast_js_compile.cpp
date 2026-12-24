@@ -3048,6 +3048,7 @@ struct Compiler {
 void op_effect(const Ins& in, int& fall, int& jump, bool& jumps, bool& terminal) { Compiler::effect(in, fall, jump, jumps, terminal); }
 
 FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, const FuncProto::EvalSite& site, bool& keep) {
+  want_temporal(src);
   Ast ast;
   ParseContext where;
   where.strict = caller->strict;
@@ -3075,6 +3076,7 @@ FuncProto* StateImpl::compile_eval(std::string_view src, FuncProto* caller, cons
 }
 
 bool StateImpl::compile_module(std::string_view src, std::string_view filename, Ast& ast, ModuleCode& out) {
+  want_temporal(src);
   ParseContext where;
   where.module = true;
   where.c_stack = c_stack_room();
@@ -3089,6 +3091,7 @@ bool StateImpl::compile_module(std::string_view src, std::string_view filename, 
 }
 
 FuncProto* StateImpl::compile(std::string_view src, std::string_view filename, bool is_eval) {
+  want_temporal(src);
   Ast ast;
   ParseContext where;
   where.c_stack = c_stack_room();

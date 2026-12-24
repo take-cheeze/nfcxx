@@ -21,7 +21,7 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 45,663 of 54,110 files (84.4%, with naraku's tables built in), where the quickjs-ng that
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 50,491 of 54,110 files (93.3%, with naraku's tables built in), where the quickjs-ng that
 rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
@@ -40,6 +40,8 @@ rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measure
 | `nfcast_js_regex.cpp` | the regular expression compiler and matcher, RegExp objects |
 | `nfcast_js_typed.cpp` | ArrayBuffer, the typed arrays, DataView |
 | `nfcast_js_date.cpp` | Date |
+| `nfcast_js_temporal.cpp` | Temporal, in JavaScript, compiled when a program first mentions it |
+| `nfcast_js_tz.cpp` | time zones, from the system's TZif files |
 | `nfcast_js_proxy.cpp` | Proxy: where the object model hands an operation to a handler's trap |
 | `nfcast_js_unicode.cpp`, `nfcast_js_unicode_names.inc` | the code points of `\p{...}`: naraku's tables, under the names ECMA-262 allows |
 | `nfcast_js_module.cpp` | modules: loading through the host, linking imports to the exporters' cells, namespace objects |
@@ -306,7 +308,7 @@ the evaluator's: the article's JZ gave `Math.ceil(5 / 2)` as 2 at `-O3`, and onl
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
 - In modules: there is no `import source` declaration; `import.source(x)` rejects (a JavaScript module has no source object).
-- Temporal, Intl.
+- Intl, and in Temporal every calendar but `iso8601`.
 - Without naraku's tables (below): Unicode property escapes (`\p{...}`), the properties of strings of the `v` flag and
   `String.prototype.normalize`. `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` are never there.
 - Some early errors: the common ones are checked (redeclarations, strict-mode names and literals, parameter lists,
@@ -325,7 +327,11 @@ And these differ from the specification on purpose or for now:
 - The weak collections hold their keys strongly (the collector has no weak references): a WeakMap entry lives as long
   as the map, a WeakRef never clears, a FinalizationRegistry never calls back. The matchAll iterators are kept alive by a
   map for the same reason.
-- Date has no time zone database: local time is UTC and `getTimezoneOffset()` is 0.
+- Temporal appears when source text containing the word is compiled: a name put together at run time
+  (`globalThis['Temp' + 'oral']`) finds it only if some source spelled it out before.
+- Time zones come from the system's database (`$TZDIR`, else `/usr/share/zoneinfo`). Where there is none Temporal knows UTC
+  and the offsets only, and Date asks the C library for the local time. The local zone is looked up once a thread.
+- The `toLocaleString` family of Date writes what `en-US` does, whatever locale is asked for; Temporal's is `toString`.
 
 ## The host API, next to the QuickJS calls mruby-mvjs makes
 
@@ -362,8 +368,8 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
    tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (agents, corners of the language); the 14% of the suite that is Temporal and Intl is out of
-scope (QuickJS does not pass it either).
+For test262 what remains is a long tail (agents, corners of the language); the 6% of the suite that is Intl (with
+Temporal's other calendars) is out of scope (QuickJS does not pass it either).
 
 ## Tests
 

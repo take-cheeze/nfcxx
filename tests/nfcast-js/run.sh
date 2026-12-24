@@ -17,6 +17,7 @@
 #   NFCAST_JS_KEEP=DIR     leaves the built driver and host test in DIR
 cd "$(dirname "$0")/../.."
 CXX=${CXX:-c++}
+export TZ=UTC
 flags=(-std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I lib/ast/js)
 read -ra extra <<< "${NFCAST_JS_FLAGS:-}"; flags+=("${extra[@]}")
 # \p{...} in regular expressions takes naraku's Unicode tables: built in when the submodule is checked out.
@@ -120,8 +121,9 @@ for js in tests/nfcast-js/once/*.js; do  # large tables of cases, equal to Node.
   else echo "FAIL nfcast-js $name"; "$tmp/driver" "$js" 2>&1 | diff "tests/nfcast-js/once/$name.out" - | head -10; fail=1; fi
 done
 for stress in 0 1; do  # built-ins the reference Node.js does not have yet: an output checked by hand
-  for name in after_reference shadow_realm; do
-    if ! (cd tests/nfcast-js/newer && NFCAST_JS_GC_STRESS=$stress "$tmp/driver" "$name.js" > "$tmp/newer.$name.$stress.out" 2> "$tmp/newer.$name.$stress.err") ||
+  for name in after_reference shadow_realm temporal date_local; do
+    tz=UTC; [ $name = date_local ] && tz=EST5EDT,M3.2.0,M11.1.0  # a rule of its own: needs no time zone database
+    if ! (cd tests/nfcast-js/newer && TZ=$tz NFCAST_JS_GC_STRESS=$stress "$tmp/driver" "$name.js" > "$tmp/newer.$name.$stress.out" 2> "$tmp/newer.$name.$stress.err") ||
        ! cmp -s "$tmp/newer.$name.$stress.out" "tests/nfcast-js/newer/$name.out"; then
       echo "FAIL nfcast-js newer/$name (gc stress $stress)"; diff "tests/nfcast-js/newer/$name.out" "$tmp/newer.$name.$stress.out" | head -10
       head -5 "$tmp/newer.$name.$stress.err"; fail=1
