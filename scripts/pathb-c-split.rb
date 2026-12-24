@@ -8,7 +8,8 @@
 # and the declarations they need, and data.c, which defines the cells and tables that the files share. A function of
 # --big-bytes of IR or more (1 MB) has a file of its own, bigNNNN.c: an optimizer's time and memory grow faster than its size.
 # With --cc each file is compiled by that command (`-c FILE.c -o FILE.o` added), a bigNNNN.c by --big-cc when given, --jobs
-# at a time (the number of processors); DIR/objects.txt lists the objects, a response file for the link.
+# at a time (the number of processors; fewer while the functions being written would need more memory than the machine has free,
+# at about 90 bytes for a byte of IR); DIR/objects.txt lists the objects, a response file for the link.
 #
 # The files are the --stream C: the same function bodies. What is static there and used across files is a hidden symbol here:
 #   cells (the inline caches) and tables  defined once, in data.c
@@ -155,11 +156,16 @@ def split_main(argv)
   # (the tables stay shared with the workers' processes)
   Process.respond_to?(:warmup) ? Process.warmup : GC.start
   running = {}
+  budget = free_memory * 8 / 10 / BYTES_PER_IR
+  weight = files.to_h { |name, run| [name, run ? run.sum { |_, length| length } : 0] }
   failed = nil
   queue = files.dup
   until (queue.empty? || failed) && running.empty?
     while !failed && !queue.empty? && running.length < [opts["jobs"].to_i, 1].max
-      name, run = queue.shift
+      used = running.sum { |_, n| weight[n] }
+      at = running.empty? ? 0 : queue.index { |n, _| used + weight[n] <= budget }
+      break if at.nil?
+      name, run = queue.delete_at(at)
       pid = fork do
         exit!(split_file(emit, path, File.join(dir, name), run, (name.start_with?("big") && opts["big-cc"]) || opts["cc"]))
       end
@@ -173,6 +179,15 @@ def split_main(argv)
   return failed if failed
   File.write(File.join(dir, "objects.txt"), files.map { |name, _| File.join(dir, name) + ".o\n" }.join) if opts["cc"]
   0
+end
+
+BYTES_PER_IR = 90
+
+# the bytes that new processes can have (Linux's MemAvailable; elsewhere no limit)
+def free_memory
+  File.read("/proc/meminfo")[/^MemAvailable:\s*(\d+)/, 1].to_i * 1024
+rescue SystemCallError
+  1 << 62
 end
 
 def grep?(path, word)

@@ -2061,7 +2061,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           bool builtin = false;  // a call of Kernel's own function: no lookup of self's method was opened
         } kernel_fallback{c, sh, name, {}};
-        if (kernel_fallback_name(name) && (sh.defined.count(name) != 0 || sh.native_names.count(name) != 0)) {
+        // (itself, tap and then take no argument: a call with one is the program's method alone)
+        const bool own_args = (name == "itself" || name == "tap" || name == "then") && (n != 0 || k != 0);
+        if (kernel_fallback_name(name) && !own_args && (sh.defined.count(name) != 0 || sh.native_names.count(name) != 0)) {
           const bool fallback_blk = in.op == mrb::OP_SSENDB;
           kernel_fallback.shadowed = sh.shadow.count(name) != 0;
           if (in.kernel) {
