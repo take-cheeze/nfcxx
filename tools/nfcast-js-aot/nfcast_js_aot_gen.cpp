@@ -884,8 +884,8 @@ struct Lower {
         break;
       case OP_CLOSURE: push(val(), fmt("ov(I.make_closure(f, %d))", static_cast<int>(i.a))); break;
       case OP_FOR_OF_NEXT:  // a built-in's iterator; any other is the evaluator's to call
-        out("{ Value t; bool done; if (as_obj(" + use(top()) + ")->cls != C_ITER) " + bail());
-        out("I.iter_step(static_cast<IterObj*>(as_obj(" + use(top()) + ")), t, done);");
+        out("{ Value t; bool done; IterObj* it = static_cast<IterObj*>(as_obj(" + use(top()) + ")); if (it->mode == IT_USER) " + bail());
+        out("if (!I.iter_step(it, t, done)) " + thrown());
         out("if (done) { " + go(i.a, s) + " }");
         push(val(), "t");
         out("}");

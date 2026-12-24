@@ -21,6 +21,7 @@ from migen import Cat, ClockDomain
 from veryl_litex import add_kernel, registers_in_pads
 
 kind, out, *kernels = sys.argv[1:]
+sram = int(os.environ.get("SRAM", "0x2000"), 0)
 direct = any(kernel.startswith("sdram:") for kernel in kernels)
 if kind == "board":
     from litex_boards.targets.sipeed_tang_nano_20k import BaseSoC
@@ -28,7 +29,7 @@ if kind == "board":
         class BaseSoC(BaseSoC):
             def add_sdram(self, *args, **kwargs):
                 super().add_sdram(*args, **{**kwargs, "l2_cache_size": 0})
-    soc = BaseSoC(toolchain="apicula", with_led_chaser=False, with_buttons=False, integrated_rom_size=0x20000, integrated_sram_size=0x2000)
+    soc = BaseSoC(toolchain="apicula", with_led_chaser=False, with_buttons=False, integrated_rom_size=0x20000, integrated_sram_size=sram)
     if "PADS" in os.environ:
         registers_in_pads(soc.platform, ["serial_tx", "serial_rx", "O_sdram_cke"])
 elif kind == "cpu":
@@ -37,7 +38,7 @@ elif kind == "cpu":
     from litex.soc.integration.soc_core import SoCCore
     pins = [("clk", 0, Pins(1)), ("rst", 0, Pins(1)), ("serial", 0, Subsignal("tx", Pins(1)), Subsignal("rx", Pins(1)))]
     platform = GowinPlatform("GW2AR-LV18QN88C8/I7", pins, devicename="GW2AR-18C", toolchain="apicula")
-    soc = SoCCore(platform, clk_freq=int(48e6), cpu_type="vexriscv", integrated_rom_size=0x20000, integrated_sram_size=0x2000,
+    soc = SoCCore(platform, clk_freq=int(48e6), cpu_type="vexriscv", integrated_rom_size=0x20000, integrated_sram_size=sram,
                   uart_baudrate=3000000)
     soc.cd_sys = ClockDomain()
     soc.comb += [soc.cd_sys.clk.eq(platform.request("clk")), soc.cd_sys.rst.eq(platform.request("rst"))]
@@ -57,10 +58,11 @@ else:
     soc.bus.add_master(name="pins", master=bus)
     soc.bus.io_regions = {"io": SoCIORegion(0x80000000, 0x80000000, cached=False)}
     soc.add_ram("main_ram", 0x40000000, 0x1000)
-added = []
+added, strided = [], {"conv": ("feature", "out")} # by the kernel's file
 for kernel in kernels:
     how, _, path = kernel.rpartition(":")
-    added.append(add_kernel(soc, path, build_dir=f"{out}/kernels", dma={"": False, "dma": True}.get(how, how)))
+    added.append(add_kernel(soc, path, build_dir=f"{out}/kernels", dma={"": False, "dma": True}.get(how, how),
+                            strided=strided.get(os.path.basename(path).removesuffix(".veryl"), ())))
 if direct:
     soc.add_constant("COPIES_FROM_SDRAM") # for firmware.cpp
 if kind == "sim":

@@ -21,8 +21,8 @@ nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js"
 ```
 
 **Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
-`2d7b22ad5277`, each file in sloppy and strict mode) it passes 44,164 of 54,110 files (81.6%, with naraku's tables built in), where the quickjs-ng that
-rpg-maker-clone pins passes 83.2%; `tests/nfcast-js/test262.py` measures it.
+`2d7b22ad5277`, each file in sloppy and strict mode) it passes 45,252 of 54,110 files (83.6%, with naraku's tables built in), where the quickjs-ng that
+rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
 
@@ -142,8 +142,9 @@ State's life.
 
 A pattern is compiled to a small program for a backtracking matcher with an explicit backtrack stack (only a lookaround
 nests a run), so a long match does not use the C stack. A lookbehind is compiled right to left. `RegExp.prototype.exec` and
-the flag getters are native; `test`, `flags`, `toString` and the `Symbol.match` / `matchAll` / `replace` / `search` /
-`split` methods are the specification's algorithms in the prelude, and the String methods dispatch to them.
+`test` and the flag getters are native; `flags`, `toString` and the `Symbol.match` / `matchAll` / `replace` / `search` /
+`split` methods are the specification's algorithms in the prelude (with a native way for the usual case, `PRISTINE`
+below), and the String methods dispatch to them.
 
 `\p{...}` takes its code points from **naraku** (`3rd/naraku`, Unicode 18): `-DNFCAST_JS_NARAKU -I 3rd/naraku` compiles
 naraku's generated tables into `nfcast_js_unicode.cpp` (with them come the strings of `\p{RGI_Emoji}` and the like, the case
@@ -193,14 +194,22 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   formula evaluated again is only run.
 - `REGEX_CACHE`: one compiled program per pattern and flags, so a literal in a loop is compiled once; `FIRST_SET`: a
   search skips the positions where the pattern cannot start; `PRISTINE`: for a RegExp object nobody has changed,
-  `match` and `replace` collect their matches in one native call.
+  `match`, `replace`, `split`, `search` and `test` run in one native call each. `SPAN`: a loop over one character
+  (`\d+`, `[^>]*`, `.*?`) is one instruction that scans ahead and gives characters back by position, not at all when what
+  follows can never match one of them.
 
-On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it is
-1.1 times slower than the quickjs-ng that rpg-maker-clone pins as a geometric mean, and 1.25 times leaving out the repeated
-`eval`, which the cache makes about eight times faster than QuickJS's: level on method calls and float math, ahead on JSON, Map
-and Set, 1.4 to 1.8 times behind on calls, loops, properties and closures, about 2 times on array callbacks, string methods
-and generators, 3 times on regular expressions. (Measured before
-the fused pairs and the remembered positions.) Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
+- `LOCAL_SP`: the hot instructions keep the stack pointer in a register. `POOL`: collected objects of a size are reused
+  from a free list. `Compiler::fuse` also makes one instruction of `a[i]` on two locals, of the prelude's `i in a` tests
+  and of an assignment to a property whose value is not used.
+- `SORT_PLAIN`: `sort` with no comparator over strings and numbers, or with `(a, b) => a - b` over numbers, is one
+  native stable sort: no program can tell.
+- The lexer's tokens refer to the source, and syntax nodes are allocated in chunks: a 435 KB script loads in 20 ms.
+
+On 18 micro-benchmarks (calls, loops, properties, arrays, strings, JSON, regular expressions, typed arrays, `eval`) it
+takes about 0.75 of the time of the quickjs-ng that rpg-maker-clone pins, as a geometric mean: a tenth on repeated
+`eval`, a quarter on Map and Set, 0.5 to 0.8 on calls, methods, allocation and JSON, level on loops, arrays, closures,
+strings and generators, 1.1 to 1.3 on properties of one object, typed arrays, exceptions and regular expressions.
+Start-up (compiling the built-ins written in JavaScript) costs about 15 ms.
 Not there: inline caches keyed on an object's shape (objects have no shapes), and a collection inside a nested run.
 
 `tests/nfcast-js/bench/run.sh` times three programs, each in one style of JavaScript, against Node.js and any other
@@ -296,8 +305,7 @@ the evaluator's: the article's JZ gave `Math.ceil(5 / 2)` as 2 at `-O3`, and onl
 
 Each of these is a `SyntaxError` naming it, or an absent global, not a silent difference:
 
-- In modules: import attributes are read and ignored (no JSON, text or bytes modules), and there is no `import source`
-  declaration; `import.source(x)` rejects (a JavaScript module has no source object).
+- In modules: there is no `import source` declaration; `import.source(x)` rejects (a JavaScript module has no source object).
 - Temporal, Intl, `Atomics.waitAsync`.
 - Without naraku's tables (below): Unicode property escapes (`\p{...}`), the properties of strings of the `v` flag and
   `String.prototype.normalize`. `Bidi_Mirrored` and `Changes_When_NFKC_Casefolded` are never there.
@@ -307,16 +315,8 @@ Each of these is a `SyntaxError` naming it, or an absent global, not a silent di
 
 And these differ from the specification on purpose or for now:
 
-- `Function.prototype.toString` gives the source text of a function, except one written inside a template literal's
-  substitution, which reads as native code.
-- `using` in a `switch` case is rejected, and an `await using` block always awaits once when it is left.
-- A direct `eval` sees and changes the caller's variables, but a `var` or function it declares anew inside a function
-  stays local to the evaluated code (in global code it becomes a global, as specified).
-- An arrow function closes over the value `this` has when it is made: one made before `super()` returns does not see the
-  object, and `super()` cannot be called from an arrow.
-- Array species (`Symbol.species`) is not consulted by `flat` and `flatMap`. An array holds at most 2^26 elements (an index
+- An array holds at most 2^26 elements (an index
   or length past that is a RangeError; there are no sparse arrays) and a string 2^28 units.
-- An `arguments` object is not mapped to the parameters: in sloppy code a write to one does not show in the other.
 - Without naraku's tables `toUpperCase` / `toLowerCase` and case-insensitive matching cover ASCII, Latin-1, Latin
   Extended-A, basic Greek and Cyrillic and the fullwidth forms only. `localeCompare` compares code units.
 - `JSON.stringify` with a replacer writes integer-like keys first, whatever order the replacer array gives.
@@ -356,7 +356,7 @@ and direct `eval` over the caller's scope (damage formulas read locals such as `
 1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
    tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
 
-For test262 what remains is a long tail (other realms, agents, ShadowRealm, immutable buffers, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
+For test262 what remains is a long tail (other realms, agents, ShadowRealm, typed-array corners); the 14% of the suite that is Temporal and Intl is out of
 scope (QuickJS does not pass it either).
 
 ## Tests

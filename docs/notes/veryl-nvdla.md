@@ -1,0 +1,144 @@
+# An NVDLA-style convolution on the Tang Nano 20K
+
+Experimental. It runs in the LiteX SoC of [veryl-fpga.md](veryl-fpga.md) on the board. `tests/veryl/nvdla/conv.cpp` is a direct int8
+convolution with bias, multiplier, shift, ReLU and saturation behind it, on the memory layouts of
+[NVDLA](https://nvdla.org/)'s `nv_small`, made into a module by `scripts/pathb-veryl-emit.rb` ([veryl-hls.md](veryl-hls.md)).
+It is written from NVDLA's public documentation; none of NVIDIA's RTL, headers or C model is in it, and it has not been
+compared with them. It is not register or binary compatible.
+
+NVDLA itself does not fit: a [thesis](https://webthesis.biblio.polito.it/9033) measured `nv_small` (64 multipliers, 128 KiB of
+buffer) at 80,959 LUTs and 100.5 block RAMs of 36 Kbit on a ZCU102. A GW2AR-18 has 20,736 LUT4 and 46 block RAMs of 18 Kbit.
+
+`tests/veryl/nvdla/run.sh` (6 s) compares it with a naive convolution on plain arrays: 3000 random layers for the host's build
+and 1500 for the module in Verilator, each with 1, 2 and 4 kernels at a time. Everything the layouts leave open is
+filled with junk. Twelve changed versions of the source, and a module made of one of them, have to fail.
+
+## What it does
+
+    y = sat8(relu(round(sat32(round(sum / 2**clip) + bias * 2**bias_shift) * multiplier / 2**shift)))
+
+Rounding is to nearest, halves away from zero. Width, height, channels, kernels, kernel size, strides, padding and its value,
+line and surface strides and the shifts are arguments; bias and multiplier are 16 bits for each kernel.
+
+| Layout | Order |
+| --- | --- |
+| Feature cube, input and output | atoms of 8 channels, then width, height, surfaces; gaps between lines and surfaces allowed in the input |
+| Weights | groups of 8 kernels, the last may be smaller; in a group 8 channels, then kernels, width, height, channels / 8 |
+| Bias and multiplier | 16-bit pairs, one for each kernel |
+
+`KERNELS` (1, 2 or 4) kernels are computed at a time, 8 channels each: 8 to 32 products a cycle.
+
+## Cycles
+
+`steps + 13`, checked for each layer of the test, with
+
+    steps = kernels / KERNELS * output width * output height * kernel width * kernel height * ceil(channels / 8)
+
+(kernels rounded up to a multiple of `KERNELS`). With channels and kernels that fill the lanes that is products / (8 * KERNELS),
+the least there can be, plus 13. A 16x16x16 layer with 16 3x3 kernels and "same" padding is 73,741 cycles with 1 kernel at a
+time and 36,877 with 2. Padding costs the same as input. The random layers, which seldom fill the lanes, get 6.2 products a
+cycle of 8, 11.9 of 16 and 20.5 of 32. Filling the memories and reading them is not in this.
+
+## Area
+
+Yosys 0.72 `synth_gowin` for the module alone; the MHz from a nextpnr patched to time multipliers, with 4 KiB of features, 8 KiB
+of weights and 4 KiB of output around it, one seed, asked for 48 MHz. No bitstream was tried.
+
+| Kernels at a time | LUT4 | ALU | Flip-flops | MULT18X18 | MULT9X9 | Block RAMs of the memories | MHz |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 2165 | 897 | 1249 | 3 | 8 | 10 | 79.0 |
+| 2 | 3437 | 1241 | 1857 | 5 | 16 | 14 | 77.1 |
+| 4 | 6042 | 1935 | 3071 | 9 | 32 | 22 | 76.6 |
+
+The weights need 64 bits a cycle for each kernel, which is 4 block RAMs whatever their depth.
+
+## In the SoC
+
+`CONV=N` with `CPU=1` or `TTY=` for `tests/veryl/litex/run.sh` puts the module with N kernels at a time into the LiteX SoC, with the
+copies over the SDRAM's port, and runs `tests/veryl/nvdla/layers.h`: seven layers with a name and 33 random ones, against answers the
+host computed. `tests/veryl/nvdla/driver.h` is what runs a layer. What the memories cannot hold at once it splits, by kernels and by
+lines of the output, the way that copies least. Each surface of a strip of lines is a block of its own in the SDRAM, so the copier
+of `scripts/veryl_litex.py` now does several blocks a fixed distance apart (`strided`).
+
+On the board, all 40 layers right with 2 and with 4 kernels at a time (four runs of the latter, on two placements). Cycles of the 48 MHz clock from the
+SDRAM and back, all but making the plan:
+
+| Layer | 2 kernels | products a cycle | 4 kernels | products a cycle |
+| --- | --- | --- | --- | --- |
+| 16x16, 3x3, 16 to 16 channels | 41,894 | 14.07 | 23,457 | 25.14 |
+| 32x32, 3x3, 32 to 32 | 614,581 | 15.35 | 321,104 | 29.38 |
+| 8x8, 3x3, 64 to 64 | 161,477 | 14.61 | 87,512 | 26.95 |
+| 28x28, 1x1, 64 to 64 | 231,137 | 13.89 | 132,421 | 24.25 |
+| 40x33, 5x3, 13 to 11, stride 2 and 1 | 131,025 | 10.80 | 71,684 | 19.74 |
+| 28x28, 3x3, 1 to 8, stride 2 | 11,057 | 1.27 | 7,521 | 1.87 |
+| 1x1, 512 to 10 (fully connected) | 3,582 | 1.42 | 3,722 | 1.37 |
+
+The most is 16 and 32. A layer with 1 channel uses one of the 8 products of each kernel. A fully connected layer is all copying: each
+weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 cycles for the first layer.
+
+| The SoC with | LUT4 | ALU | Flip-flops | Block RAMs of 46 | MULT18X18 | MULT9X9 | MHz |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2 kernels at a time | 12,292 | 2,414 | 5,155 | 42 | 9 | 16 | 59.6 |
+| 4 kernels at a time | 16,006 | 3,290 | 6,437 | 46 | 13 | 32 | 56.0 |
+
+The MHz are nextpnr's estimate, which leaves the multipliers out. The memories hold 8 KiB of input, 8 KiB of weights for each kernel at a time, 64
+kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
+and the SoC's own RAM 4 instead of 8.
+
+## A network
+
+`CNN=DIR`, with the MNIST files in DIR, trains a small network (`tests/veryl/nvdla/cnn_model.py`, numpy, 20 s), makes it int8 and runs it on
+the SoC, a layer after the other (`tests/veryl/litex/cnn.cpp`): three 3x3 convolutions of stride 2 with 16, 32 and 32 kernels, then 10
+kernels of 4x4. It gets 9889 of the 10000 test images right, 9891 in float32. On the board, with 4 kernels at a time, all outputs of the
+first 1000 images are what exact integer arithmetic gives (987 right). Cycles of the 48 MHz clock for an image:
+
+| | Cycles | Computing | Products |
+| --- | --- | --- | --- |
+| the CPU makes an atom of each pixel | 5,094 | | |
+| 28x28x1 to 14x14x16 | 10,636 | 7,070 | 28,224 |
+| to 7x7x32 | 9,243 | 7,070 | 225,792 |
+| to 4x4x32 | 6,076 | 4,622 | 147,456 |
+| to 10 | 1,304 | 206 | 5,120 |
+| all | 32,354 (0.67 ms) | 18,968 | 406,592 |
+
+A plain C++ convolution on the SoC's CPU takes 12,444,000. In the simulation it is 56,300 cycles with 2 kernels at a time and 94,400 with 1.
+The 21 KB of weights fit into the module's 32 with 4 kernels at a time: they are copied with the first image and stay, since a layer's weights
+may begin at any row (`weight_row`). Layer 0 and the CPU's part take half of the time, for 7 % of the products: it has one channel.
+
+The ONNX model written beside it has the same weights and scales. onnxruntime, which scales in float32, answers 18 of the 10000 images
+with an output that is off by 1.
+
+## Not covered
+
+- Of the convolution: dilation, Winograd, compressed weights, image input, deconvolution, batches, int16 and fp16, the input
+  convertor (offset and scale). The driver does not split a layer's width or its channels: as many lines of the input as the kernel is high
+  have to fit into 8 KiB, and one kernel into the weights.
+- Of the post-processing: bias or multiplier for each element, PReLU, tables, element-wise operations, the output's
+  offset and scale.
+- Pooling (PDP), normalization (CDP), reshaping (Rubik), the bridge DMA, the register interface (CSB) with its two sets of registers,
+  interrupts and the memory interface.
+- NVDLA computes a stripe of outputs for all kernels of a group before the next weights; this goes through one kernel (or 2 or 4)
+  after the other and so needs no buffer of partial sums. The results are the same.
+
+## Where it had to choose
+
+- The format pages describe the full-size NVDLA (atoms of 32 bytes, groups of 32 int8 kernels, 64 channels at a time). The 8s
+  here are from `nv_small`'s parameters and the
+  [scalability page](https://nvdla.org/hw/v2/scalability.html), which names the sizes and not each format.
+- Weights: the documentation does not fill up channels to a whole atom. Here they are filled up with zeros, and kernels to a multiple
+  of `KERNELS`. So the layout is NVDLA's only where the channels are a multiple of 8 and the kernels of `KERNELS`.
+- Truncation is given as `x[msb:lsb]` with `msb = lsb + output_bits`, which is one bit more than the output has. It is taken as
+  a shift by `lsb`, rounded, then saturated.
+- The sum is 34 bits in the documentation for int8, saturated to 32 after the truncation. Here it is 32 bits and cannot
+  overflow below 2**17 weights in a kernel, more than the memories here hold, so that saturation never happens and is left out.
+- The order of the post-processing (bias, then multiplier, then truncation, then ReLU) is that of the batch normalization data
+  format ("add", then "multiple with the result after addition"). Whether the sum of the bias saturates to 32 bits there is not said; here it does.
+- The equation of the convolution pairs the width with `r` and the height with `s`, while the kernel is R high and S wide in the
+  others. Here a kernel's width goes along the input's.
+
+## What the generator lacks
+
+- Registers inside long arithmetic. It puts them around multipliers and in sums only, so the first version, all of the
+  post-processing in one step, was at 36 MHz. The source now carries values over to the next step by hand, for 5 more cycles.
+- Shifts by a variable (written as five constant ones), calls (macros here) and the type `long long`.
+- An index has to be widened to `int` once and used by all lanes; widened for each lane, the loop is silently no pipeline.

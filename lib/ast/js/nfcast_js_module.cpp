@@ -11,7 +11,9 @@ namespace js {
 
 struct Module {
   std::string name;  // what the host's loader calls it: the key it is cached under
-  std::vector<std::u16string> requests;
+  std::string type;  // its `type` import attribute: '' for JavaScript, else 'json', 'text' or 'bytes'
+  Value data;        // the default export of one that is not JavaScript
+  std::vector<std::u16string> requests, types;
   std::vector<ModuleImport> imports;
   std::vector<ModuleExport> exports;
   ModuleCode code;
@@ -28,6 +30,7 @@ void StateImpl::mark_modules() {
     mark_obj(m->code.init);
     mark_obj(m->code.body);
     for (Cell* c : m->cells) mark_obj(c);
+    mark_value(m->data);
     mark_value(m->ns);
     mark_value(m->defer_ns);
     mark_value(m->record);
@@ -193,31 +196,51 @@ FN(mod_defer_ns) {
   return NRes::ret(r);
 }
 
-Module* find(StateImpl& I, const std::string& name) {
+Module* find(StateImpl& I, const std::string& name, const std::string& type) {
   for (Module* m : I.modules)
-    if (m->name == name) return m;
+    if (m->name == name && m->type == type) return m;
   return nullptr;
 }
 
 // Loads SPECIFIER and what it imports. FRESH collects the modules this call added: they go again if one fails.
-Module* load(State& S, const std::string& specifier, const std::string& referrer, std::vector<Module*>& fresh) {
+Module* load(State& S, const std::string& specifier, const std::string& referrer, const std::string& type, std::vector<Module*>& fresh) {
   StateImpl& I = *S.I;
   std::string name, source;
+  if (!type.empty() && type != "json" && type != "text" && type != "bytes") {
+    I.throw_type("Import attribute type '%s' is not supported", type.c_str());
+    return nullptr;
+  }
   if (!S.module_loader || !S.module_loader(specifier, referrer, name, source)) {
     if (!I.has_exc) I.throw_type("Cannot find module '%s'%s%s", specifier.c_str(), referrer.empty() ? "" : " imported from ", referrer.c_str());
     return nullptr;
   }
-  if (Module* m = find(I, name)) return m;
+  if (Module* m = find(I, name, type)) return m;
+  Value data;
+  if (!type.empty()) {
+    std::u16string text;
+    if (type == "bytes") for (unsigned char c : source) text += static_cast<char16_t>(c);
+    else text = utf8_to_utf16(source);
+    Value args[2] = {S.str(type), Value()};
+    args[1] = sv(I.new_str(text));
+    if (!I.call(I.get_data(I.generics, I.intern_ascii("importData")), Value(), args, 2, data)) return nullptr;
+    source = "var data; export { data as default };";
+  }
   Ast ast;
   Module* m = new Module;
   m->name = name;
-  if (!I.compile_module(source, name, ast, m->code)) {
+  m->type = type;
+  m->data = data;
+  int pin = S.pin(data);
+  bool compiled = I.compile_module(source, name, ast, m->code);
+  S.unpin(pin);
+  if (!compiled) {
     delete m;
     return nullptr;
   }
   m->imports = ast.imports;
   m->exports = ast.exports;
   m->requests = ast.requests;
+  m->types = ast.types;
   m->deferred = ast.deferred;
   I.modules.push_back(m);
   fresh.push_back(m);
@@ -232,8 +255,8 @@ Module* load(State& S, const std::string& specifier, const std::string& referrer
   I.set_data(rec, "async", Value::boolean(ast.has_tla));
   I.set_data(rec, "run", ov(I.new_native("run", mod_run, 0, m)));
   I.set_data(rec, "ns", ov(I.new_native("ns", mod_ns, 0, m)));
-  for (auto& r : m->requests) {
-    Module* dep = load(S, utf16_to_utf8(r), name, fresh);
+  for (std::size_t i = 0; i < m->requests.size(); i++) {
+    Module* dep = load(S, utf16_to_utf8(m->requests[i]), name, utf16_to_utf8(m->types[i]), fresh);
     if (!dep) return nullptr;
     m->deps.push_back(dep);
     deps->elems.push_back(dep->record);
@@ -254,12 +277,14 @@ bool link(StateImpl& I, Module* root) {
     m->cells.assign(m->code.names.size(), nullptr);
     for (std::size_t i = 0; i < m->cells.size(); i++) {
       if (m->code.kinds[i] == 2) continue;
-      Cell* c = new Cell;
+      Cell* c = I.pooled<Cell>();
       I.link(c, G_CELL);
       c->v = m->code.kinds[i] == 1 ? Value::uninit() : m->code.kinds[i] == 3 ? ov(I.new_object(nullptr)) : Value();
       m->cells[i] = c;
     }
   }
+  for (Module* m : todo)
+    if (!m->type.empty()) m->cells[slot_of(m, u"data")]->v = m->data;
   bool ok = true;
   auto missing = [&](Module* m, int request, const std::u16string& name, int r, int line) {
     ok = false;
@@ -291,7 +316,7 @@ bool link(StateImpl& I, Module* root) {
         }
       }
       if (f.ns) {
-        Cell* c = new Cell;
+        Cell* c = I.pooled<Cell>();
         I.link(c, G_CELL);
         m->cells[slot] = c;
         if (!name_space(I, f.m, c->v, f.defer)) ok = false;
@@ -315,11 +340,12 @@ bool link(StateImpl& I, Module* root) {
 // modLoad(specifier, referrer): the module, loaded and linked, as its record.
 FN(mod_load) {
   StateImpl& I = *S.I;
-  std::string spec, referrer;
+  std::string spec, referrer, type;
   TRY(S.to_string(a[0], &spec));
   if (!a[1].is_undefined()) TRY(S.to_string(a[1], &referrer));
+  if (!a[2].is_undefined()) TRY(S.to_string(a[2], &type));
   std::vector<Module*> fresh;
-  Module* m = load(S, spec, referrer, fresh);
+  Module* m = load(S, spec, referrer, type, fresh);
   if (!m || !link(I, m)) {
     for (Module* f : fresh) {
       I.modules.erase(std::find(I.modules.begin(), I.modules.end(), f));
@@ -333,7 +359,7 @@ FN(mod_load) {
 
 }  // namespace
 
-void init_lib_module(StateImpl& I) { I.set_data(I.generics, "modLoad", ov(I.new_native("modLoad", mod_load, 2))); }
+void init_lib_module(StateImpl& I) { I.set_data(I.generics, "modLoad", ov(I.new_native("modLoad", mod_load, 3))); }
 
 Result State::exec_module(const std::string& specifier, const std::string& referrer) {
   I->ensure_stack();

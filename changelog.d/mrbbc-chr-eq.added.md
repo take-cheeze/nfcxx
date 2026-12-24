@@ -1,0 +1,1 @@
+- mrbbc does not make a String for a character that is only compared (`s[i] == "c"`, `s[0] != "x"`, `WS.include?(s[i])`): the byte is compared in place, and any other receiver goes the ordinary way (CHR_EQ, a closed-world rule; docs/notes/mrbbc-pathb.md).

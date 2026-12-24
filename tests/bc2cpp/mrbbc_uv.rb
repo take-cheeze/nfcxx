@@ -410,6 +410,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
           File.utime(nil, nil, "s.txt"), File.mtime("s.txt") > Time.at(1_234_567_890)]
     File.write("s.txt", "123")
     r << [File.stat("s.txt").size, File.mtime("s.txt") == File.stat("s.txt").mtime]
+    r << File.open("s.txt", "rb") { |f| [f.mtime.class.to_s, f.mtime == File.mtime("s.txt"), f.atime == File.atime("s.txt")] }
     File.delete("s.txt")
     # File.realpath, ENV (a snapshot of the environment) and the Errno classes by name (rescue Errno::ENOENT)
     FileUtils.mkdir_p("rp/sub")
