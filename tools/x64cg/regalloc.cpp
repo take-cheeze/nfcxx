@@ -614,7 +614,13 @@ struct Alloc_ {
             if (a.v && hint[a.v] != NoReg) hint[p.d] = hint[a.v];
   }
 
+  // (a register that is picked is written to, also when its value is gone behind the instruction)
   int pick(int32_t v, uint32_t no) {
+    int r = choose(v, no);
+    f.used |= bit(r);
+    return r;
+  }
+  int choose(int32_t v, uint32_t no) {
     uint32_t free = Regs[kind(f.cls[v])] & ~busy & ~no;
     if (!free) throw Error{"the register allocation lost count"};
     uint32_t keep = free & CalleeSaved;
@@ -712,8 +718,11 @@ struct Alloc_ {
       else load(t, s.n, isfp(x.cls) ? x.cls : (uint8_t)(t >= 16 ? D : L));
       for (Move &y : m)
         if (y.s == s) y.s = {Loc::R, t};
+      held = t;
     }
+    held = NoReg;
   }
+  int held = NoReg;   // what holds the value that was put aside: what is left then is cycles of registers and slots
   void one(const Move &x) {
     if (x.d.k == Loc::R) {
       if (x.s.k == Loc::R) mov(x.d.n, x.s.n, x.cls);
@@ -738,7 +747,12 @@ struct Alloc_ {
     }
     int t = isfp(x.cls) ? (int)XMM15 : (int)R11;
     if (x.s.k == Loc::C) remake(t, x.s.n);
-    else load(t, x.s.n, isfp(x.cls) ? x.cls : (uint8_t)L);
+    else if (t == held) {   // (through the other one: 8 bytes, whatever they are)
+      t = t == R11 ? (int)XMM15 : (int)R11;
+      uint8_t c = t == R11 ? L : D;
+      load(t, x.s.n, c);
+      return store(x.d.n, t, c);
+    } else load(t, x.s.n, isfp(x.cls) ? x.cls : (uint8_t)L);
     store(x.d.n, t, x.cls);
   }
 
