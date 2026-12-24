@@ -924,6 +924,7 @@ void mrbbc_symtab_extra(long total);
 /* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */
 /* --static-mixins: a computed send of include, extend or prepend is refused */
 void mrbbc_static_mixins(void);
+void mrbbc_core_first_name(const char *name);
 void mrbbc_static_names_init(const char *const *names, long n);
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw);
 int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw);
@@ -1032,6 +1033,16 @@ int mrbbc_vals_key_aref(MV *a, const MV *src, long n);
 int mrbbc_vals_add(MV *a, const MV *src, long n);
 int mrbbc_vals_concat(MV *a, const MV *src, long n);
 int mrbbc_vals_key_p(MV *a, const MV *src, long n, int include);
+/* a[0] = a[0][a[1]..a[2]] (... when exclude) and 1, with no Range made (the lowering's RANGE_INDEX), for a String of no
+ * program class or an Array and bounds that are Integers or nil; else 0 with nothing done. */
+int mrbbc_slice_at(MV *a, int exclude);
+/* A character of a String that is only compared (the lowering's CHR_EQ), left as its byte: that of a[0][a[1]] and s[0], for a
+ * String of no program class and an Integer in range, else -1 with nothing done. mrbbc_chr_include is *a.include? of the
+ * String of the byte ch, the answer in *a, for a String or an Array whose items it can compare; -1: the caller makes the
+ * String and goes on as usual. */
+int mrbbc_chr_at(const MV *a);
+int mrbbc_chr_at0(const MV *s);
+int mrbbc_chr_include(MV *a, int ch);
 /* dst = the array of the n String literals of a packed table, frozen Strings when frozen */
 void mrbbc_strs_ary(MV *dst, const char *tab, long n, int frozen);
 void mrbbc_aref_spread(MV *r, long n);

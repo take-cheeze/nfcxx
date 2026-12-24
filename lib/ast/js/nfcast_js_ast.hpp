@@ -21,7 +21,7 @@ enum NodeType : unsigned char {
   N_UPDATE,    // op: '+' / '-'; flags: 1 = prefix; a
   N_BINARY,    // op: Tok; a, b
   N_LOGICAL,   // op: '&' (&&), '|' (||), '?' (??); a, b
-  N_ASSIGN,    // op: 0 (=), a binary Tok, or '&' '|' '?' (logical assignment); a: target, b: value
+  N_ASSIGN,    // op: 0 (=), a binary Tok, or '&' '|' '?' (logical assignment); a: target, b: value; flags: 1 = the target was in parentheses
   N_COND,      // a ? b : c
   N_CALL,      // a: callee; k: arguments; flags: 1 = optional (?.())
   N_NEW,       // a: callee; k: arguments
@@ -33,7 +33,7 @@ enum NodeType : unsigned char {
   N_NEWTARGET, // new.target
   N_YIELD,     // a: the operand or null; flags: 1 = yield*
   N_AWAIT,     // a
-  N_TAGGED,    // a: the tag; b: N_TEMPLATE (strs: the cooked strings, then the raw ones)
+  N_TAGGED,    // a: the tag; b: N_TEMPLATE (strs: the cooked strings, then the raw ones, then, if any, "x" for each cooked one that is undefined)
   // statements
   N_VAR,       // op: 'v' (var), 'l' (let), 'c' (const); k: N_DECL
   N_DECL,      // a: target; b: init
@@ -53,7 +53,8 @@ enum NodeType : unsigned char {
 enum PropKind { PK_INIT, PK_GET, PK_SET, PK_METHOD, PK_SPREAD, PK_FIELD, PK_STATIC_BLOCK };
 // PF_PRIVATE: the name (a: N_STR "#x") is a private one.
 enum { PF_COMPUTED = 1, PF_STATIC = 2, PF_SHORTHAND = 4, PF_PRIVATE = 8 };
-enum { FF_ARROW = 1, FF_METHOD = 2, FF_EXPR_BODY = 4, FF_CLASS_CTOR = 8, FF_DERIVED = 16, FF_STRICT = 32, FF_GENERATOR = 64, FF_ASYNC = 128 };
+enum { FF_ARROW = 1, FF_METHOD = 2, FF_EXPR_BODY = 4, FF_CLASS_CTOR = 8, FF_DERIVED = 16, FF_STRICT = 32, FF_GENERATOR = 64, FF_ASYNC = 128,
+       FF_EVAL_PARAMS = 256, FF_EVAL_BODY = 512 };  // a call written eval(...) in the parameters' defaults or the body
 
 // Binary and unary operators are numbered by this enum (Node::op).
 enum Tok : int {
@@ -63,7 +64,7 @@ enum Tok : int {
 };
 
 struct Node {
-  NodeType t;
+  NodeType t{};
   int line = 0;
   int op = 0;
   int flags = 0;
@@ -74,6 +75,9 @@ struct Node {
   std::vector<Node*> k;
   std::vector<std::u16string> strs;  // N_TEMPLATE: the text between the substitutions (k)
 };
+
+// The "name" of an import or export that is a module's namespace: not well-formed, as an exported name (which may be "*") must be.
+constexpr const char16_t* kNamespace = u"\xD800";
 
 // A module's imports and exports (nfcast_js_module.cpp links them).
 struct ModuleImport {
@@ -90,10 +94,17 @@ struct ModuleExport {
 };
 
 struct Ast {
-  std::vector<std::unique_ptr<Node>> nodes;
+  static constexpr int kChunk = 128;
+  std::vector<std::unique_ptr<Node[]>> chunks;
+  int used = kChunk;
+  Node* make() {
+    if (used == kChunk) chunks.emplace_back(new Node[kChunk]), used = 0;
+    return &chunks.back()[used++];
+  }
   bool is_module = false, has_tla = false;  // has_tla: the module's body awaits at its top level
   bool has_tagged = false;
   std::vector<std::u16string> requests;
+  std::vector<std::u16string> types;  // by request: its `type` import attribute
   std::vector<bool> deferred;  // by request: `import defer` (the same module imported both ways is two requests)
   std::vector<ModuleImport> imports;
   std::vector<ModuleExport> exports;
@@ -107,7 +118,8 @@ struct Ast {
 struct ParseContext {
   bool strict = false;      // the code around a direct eval is strict
   bool in_function = false; // new.target is allowed
-  bool super_prop = false;  // super.x is allowed
+  bool super_prop = false, super_call = false;  // super.x, super() are allowed
+  bool no_arguments = false;  // in a class field's initializer
   bool module = false;      // module code: strict, import and export declarations, await at the top level
   std::size_t c_stack = 0;  // bytes of C stack the parser may recurse on (0: only the count of nested constructs limits it)
 };

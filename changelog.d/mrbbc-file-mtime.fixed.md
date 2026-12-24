@@ -1,0 +1,1 @@
+- mrbbc: `File#mtime` and `File#atime` of an open file answer its times instead of raising `NotImplementedError`.

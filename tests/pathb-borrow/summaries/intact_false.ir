@@ -1,0 +1,6 @@
+(ir-module "summaries" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "S") 8 4 (field "x" 0 int) (field "y" 4 int))
+(borrow-layout (struct "W") 16 8 (field "n" 0 int) (field "r" 8 (ptr (struct "S"))))
+(call-effects "f" (returns void (intact 0 8)) (nothrow) (noescape) (closed) (args (write (struct "W"))))
+(function "f" (ret void) (params (param %0 "w" (ptr (struct "W"))))
+(decl %0 param) (store int %0 (const int 1)) (zero-fill 8 (offset %0 8)) (return))
