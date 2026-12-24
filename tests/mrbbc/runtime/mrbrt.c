@@ -9609,14 +9609,14 @@ RT_SHARED void ary_reserve(MAry *a, long need) {
 }
 
 RT_SHARED MV new_ary_value(long cap) {
-  MAry *a = gc_alloc(GC_ARY, sizeof(MAry));
-  MV v;
+  /* few items are inline, as a literal's: one allocation, and nothing to free with the Array */
+  const long in = cap > 0 && cap <= ARY_INLINE_MAX ? cap : 0;
+  MAry *a = gc_alloc(GC_ARY, sizeof(MAry) + (size_t)in * sizeof(MV));
   a->len = 0;
-  a->cap = 0;
-  a->items = NULL;
-  ary_reserve(a, cap > 0 ? cap : 0);
-  v = ptr_value(MRBBC_ARY, a);
-  return v;
+  a->cap = in;
+  a->items = in > 0 ? (MV *)(void *)(a + 1) : NULL;
+  if (cap > in) ary_reserve(a, cap);
+  return ptr_value(MRBBC_ARY, a);
 }
 
 void mrbbc_ary_new(MV *dst, long cap) {
