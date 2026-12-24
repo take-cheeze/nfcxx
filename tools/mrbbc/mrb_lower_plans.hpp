@@ -658,6 +658,46 @@ std::string frame_unlink_ir(Ctx &c) {
 // so the frame is every value the function holds, and the function registers it on entry (the runtime sets it to nil) and
 // takes it off before it returns. A use of a slot `$"name"` in the body becomes an address in the frame; every `(return)`
 // jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (gc_frame_slot).
+// A call that names a Symbol's register right after its load makes the Symbol itself: (sym_i R[a+1]) then (getidx_at R[a]) or
+// (binop_at == R[a]) becomes mrbbc_getidx_sym_i or mrbbc_eq_sym_i.
+std::string fuse_symbol_operands(const Ctx &c, const std::string &body) {
+  const std::string load = "  (eval (call void &\"mrbbc_sym_i\" ", idx = "  (eval (call void &\"mrbbc_getidx_at\" ",
+                    eq = "  (eval (call void &\"mrbbc_binop_at\" (const int " + num(kOpEq) + ") ", label = "  (label ", flag = " bool (const bool 0))";
+  std::istringstream in(body);
+  std::ostringstream out;
+  std::string line, held;  // held: a load not written yet
+  while (std::getline(in, line)) {
+    if (line.find_first_not_of(' ') == std::string::npos) continue;  // (between two instructions)
+    // the label of an instruction that no jump lands on is no way past the load
+    if (!held.empty() && line.compare(0, label.size(), label) == 0 &&
+        body.find("(goto " + line.substr(label.size(), line.size() - label.size() - 1) + ")") == std::string::npos)
+      continue;
+    // a comparison's flag (Fused) starts before the load as well as after it
+    if (!held.empty() && line.compare(0, 7, "  (let ") == 0 && line.size() > flag.size() &&
+        line.compare(line.size() - flag.size(), flag.size(), flag) == 0) {
+      out << line << "\n";
+      continue;
+    }
+    const std::string *call = line.compare(0, idx.size(), idx) == 0 ? &idx : line.compare(0, eq.size(), eq) == 0 ? &eq : nullptr;
+    if (!held.empty() && call != nullptr) {
+      const std::string a = line.substr(call->size(), line.size() - call->size() - 2);  // (the line ends "))")
+      const std::size_t sp = held.find(' ', load.size());
+      const int ra = c.reg_index(a);
+      if (ra >= 0 && c.reg_index(held.substr(load.size(), sp - load.size())) == ra + 1) {
+        out << "  (eval (call void &\"" << (call == &idx ? "mrbbc_getidx_sym_i" : "mrbbc_eq_sym_i") << "\" " << a << held.substr(sp) << "\n";
+        held.clear();
+        continue;
+      }
+    }
+    if (!held.empty()) out << held << "\n";
+    held.clear();
+    if (line.compare(0, load.size(), load) == 0) held = line;
+    else out << line << "\n";
+  }
+  if (!held.empty()) out << held << "\n";
+  return out.str();
+}
+
 std::string spec_farg_leave(const Ctx &c);
 bool spec_bind(const Ctx &c);
 std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "", bool errors = false, const std::string &saved_error = "rerr") {
@@ -693,7 +733,9 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   const bool inline_enter = !c.enter_given.empty() && !errors && n_values < 512 && c.enter_shape < (1UL << 22) &&
                             word_layout() && g_enter_inline && ((c.enter_shape >> 6) & 0x3fffUL) == 0 &&
                             (c.enter_shape & 0x3fUL) < n_values && n_values <= kEnterInlineMax;
-  c.frame_in_gcf = !c.heap && c.kind == Kind::Method && region_data.empty() && !c.enter_given.empty() && !errors &&
+  // BLOCK_ENTER: a block's frame is entered and bound by one call too (mrbbc_block_enter_bind4)
+  const bool block_bind = c.kind == Kind::Block && region_data.empty() && !c.enter_given.empty();
+  c.frame_in_gcf = !c.heap && (c.kind == Kind::Method || block_bind) && region_data.empty() && !c.enter_given.empty() && !errors &&
                    n_values < 512 && c.enter_shape < (1UL << 22) && !inline_enter && !c.open_frame;
   // the frame's base: the stack frame, or a heap frame (c.heap) that the record keeps, which the body then names by base
   const std::string base = c.heap || c.frame_in_gcf ? c.fresh() : "$\"frame\"";
@@ -764,6 +806,9 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
             << c.enter_shape << ")))\n";
       }
     }
+  } else if (block_bind && c.frame_in_gcf) {
+    out << "  (let " << c.enter_given << " long (call long &\"mrbbc_block_enter_bind4\" $\"gcf\" %1 %2 (const long "
+        << (c.enter_shape | (static_cast<unsigned long>(n_values) << 22)) << ")))\n";
   } else if (g_enter_inline && g_rt_direct && word_layout() && region_data.empty() && frame_regs + slot_values(c) <= kEnterInlineMax) {
     // mrbbc_gc_enter in place, as ENTER_INLINE does a method's: a block runs it at every yield. Each register is one store
     // of nil's word, then the record.
@@ -808,10 +853,16 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   }
   // (rc_overwrites; the slots after the registers hold counted values too: the argument vectors and temporaries)
   if (g_rc_counts && g_value_bytes != 16) out << "  (rc_body " << base << " " << kV() * (frame_regs + slot_values(c)) << ")\n";
-  std::istringstream in(body);
+  std::istringstream in(g_sym_ids && !g_rc_counts ? fuse_symbol_operands(c, body) : body);
   std::string line;
   const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
   while (std::getline(in, line)) {
+    if (block_bind && line == std::string("  ") + kBlockBindMark) {
+      if (c.frame_in_gcf) continue;  // (bound at the entry)
+      out << "  (copy " << vsize() << " " << c.reg(0) << " %1)\n  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << c.reg(1)
+          << " %1 %2 (const long 0) (const long " << c.enter_shape << ")))\n";
+      continue;
+    }
     // a heap frame (or a frame in the slot "gcf") is named by base in every line of the body
     if (c.heap || c.frame_in_gcf) {
       for (std::size_t at = line.find("$\"frame\""); at != std::string::npos; at = line.find("$\"frame\"", at + base.size())) {
@@ -866,6 +917,11 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     out << "  (eval (call void &\"mrbbc_rc_leave\" $\"gcf\" (const long " << keep << ")))\n";
   }
   const bool flag = c.kind == Kind::Method && region_data.empty();  // (kMethodFlag)
+  if (region_data.empty() && leave_takes_unwind(c)) {
+    const std::string u = c.fresh();
+    out << "  (let " << u << " int (call int &\"mrbbc_gc_leave_take\" $\"gcf\" %0))\n  (return" << (flag ? " " + u : "") << ")\n";
+    return out.str();
+  }
   if (flag && !g_rt_direct && !c.open_frame) {
     const std::string u = c.fresh();
     out << "  (let " << u << " int (call int &\"mrbbc_gc_leave_u\" $\"gcf\"))\n  (return " << u << ")\n";
@@ -2897,6 +2953,49 @@ RegUse reg_use(const mrb::Insn &in) {
   return u;
 }
 
+// Whether anything may read R(slot), the register a method's ENTER copies its block to: an instruction of the method (reg_use),
+// a super (which passes the block on), a call by name that sees the frame, or a block under the method (GETUPVAR, SETUPVAR, a
+// yield, a zsuper).
+bool block_slot_read(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, unsigned slot) {
+  static const std::set<std::string> sees = {"binding", "block_given?", "iterator?", "local_variables", "local_variable_get",
+                                             "local_variable_set", "eval", "instance_eval", "instance_exec", "class_eval",
+                                             "class_exec", "module_eval", "module_exec", "__send__", "send", "public_send"};
+  auto reads = [&](const mrb::Irep &body, const mrb::Insn &in) {
+    switch (in.op) {
+      case mrb::OP_SUPER: case mrb::OP_ARGARY: case mrb::OP_BLKPUSH: return true;
+      case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SEND0: case mrb::OP_SSEND: case mrb::OP_SSENDB: case mrb::OP_SSEND0:
+        return sees.count(sym_at(body, in.args.at(1), in.pc)) != 0;
+      default: return false;
+    }
+  };
+  for (const mrb::Insn &in : insns) {
+    const RegUse u = reg_use(in);
+    if (u.all || std::find(u.use.begin(), u.use.end(), slot) != u.use.end() || reads(irep, in)) return true;
+  }
+  std::function<bool(const mrb::Irep &)> below = [&](const mrb::Irep &body) {
+    for (const mrb::Irep &child : body.reps) {
+      for (const mrb::Insn &in : decode_lowered(child)) {
+        if (reads(child, in)) return true;
+        if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == slot) return true;
+      }
+      if (below(child)) return true;
+    }
+    return false;
+  };
+  return below(irep);
+}
+
+// dst = the symbol of a name
+void emit_symbol(Ctx &c, Shared &sh, const std::string &dst, const std::string &name) {
+  if (word_layout() && !g_no_ic) {
+    const std::string v = sym_word(c, sh, name, dst), p = c.fresh();
+    c.line("(let " + p + " (ptr " + wty() + ") (offset " + dst + " 0))");
+    c.line("(store " + wty() + " " + p + " " + v + ")");
+    return;
+  }
+  c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + dst + " " + sym_str_arg(sh, name) + "))");
+}
+
 // Loops versioned on their operands' types (docs/notes/mrbbc-pathb.md, "Loops versioned on their operands' types"; MMC's
 // branch refinement, the JIT's guards made once per loop entry). The type facts of a loop whose operands are parameters
 // (`while i < n; s += i * step; i += 1; end`) prove nothing of them, and a counter is an Integer, not a small integer,
@@ -4590,6 +4689,8 @@ std::set<std::size_t> clo_reuse_sites(const Shared &sh, const mrb::Irep &irep, c
     for (const mrb::Irep &child : ir.reps) {
       for (const mrb::Insn &in : decode_lowered(child)) {
         if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) bad.insert(in.args.at(1));
+        if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
+          for (unsigned r = 1; r < irep.nlocals; ++r) bad.insert(r);
       }
       upvars(child);
     }
@@ -4993,6 +5094,8 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
       for (const mrb::Irep &child : body.reps) {
         for (const mrb::Insn &in : decode_lowered(child)) {
           if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) < N) clearable[in.args[1]] = false;
+          if (in.op == mrb::OP_ARGARY)  // (a zsuper reads every parameter)
+            for (unsigned r = 1; r < irep.nlocals && r < N; ++r) clearable[r] = false;
         }
         scan(child);
       }
@@ -7176,6 +7279,7 @@ bool spec_farg_param(const mrb::Irep &body, unsigned i) {
     for (const mrb::Irep &child : ir.reps) {
       for (const mrb::Insn &in : decode_lowered(child)) {
         if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == i) ok = false;
+        if (in.op == mrb::OP_ARGARY) ok = false;  // (a zsuper reads every parameter)
       }
       scan(child);
     }

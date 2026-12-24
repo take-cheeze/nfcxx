@@ -716,8 +716,19 @@ void emit_unwind_exit(Ctx &c, const std::string &pending) {
 
 // The end of a body whose checks jump to the unwind exit: there a pending return whose home is this frame is taken into %0
 // (what each check did in place before), and the function returns. The body itself returns before it.
-void close_unwind_exit(Ctx &c) {
+// The function's exit takes it instead (mrbbc_gc_leave_take, root_frame) when leave_takes_unwind holds.
+std::string spec_farg_leave(const Ctx &c);
+bool leave_takes_unwind(const Ctx &c) {
+  return c.unwind_exit && !g_rt_direct && !g_rc_counts && !c.open_frame && c.kind != Kind::Main && spec_farg_leave(c).empty();
+}
+void close_unwind_exit(Ctx &c, bool region = false) {
   if (!c.unwind_exit) return;
+  if (!region && leave_takes_unwind(c)) {
+    c.line("(return)");
+    c.line("(label \"unwind_exit\")");
+    c.line("(return)");
+    return;
+  }
   const char *fn = c.kind == Kind::Main ? "mrbbc_unwind_top_check" : "mrbbc_unwind_check";
   c.line("(return)");
   c.line("(label \"unwind_exit\")");
@@ -840,6 +851,16 @@ std::string module_of_accessor(const Shared &sh, int m);
 // arguments (its hash is argv[argc+1]).
 long accessor_slot(const Shared &sh, int m);  // (defined with the layouts, IVAR_LAYOUT)
 
+// The runtime function that is a whole accessor (mrbbc_attr_get_i, mrbbc_attr_set_i): under --no-ic, for an instance variable
+// passed by its index and with no slot hint; empty otherwise.
+std::string attr_fn(const Shared &sh, int m) {
+  const auto &acc = sh.accessors.at(m);
+  if (!g_no_ic || g_rc_counts || accessor_slot(sh, m) >= 0) return "";
+  if (g_accessor_slot_hints && module_slot_hint(sh, module_of_accessor(sh, m), acc.first) >= 0) return "";
+  const std::string fn = sym_iv_fn(sh, acc.first, acc.second ? "mrbbc_attr_set" : "mrbbc_attr_get");
+  return fn.size() > 2 && fn.compare(fn.size() - 2, 2, "_i") == 0 ? fn : std::string();
+}
+
 // The body of an accessor's branch (Shared::accessors), inlined at the call site, as miura1729/mruby's JIT inlines a method
 // of three instructions whose second is GETIV or SETIV ("アクセサのインライン化"): the instance variable of the receiver
 // (argv[0]) through an inline-cache cell of this site (emit_getiv, mrbbc_setiv_ic) instead of a call of the accessor's
@@ -848,6 +869,11 @@ long accessor_slot(const Shared &sh, int m);  // (defined with the layouts, IVAR
 void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, const std::string &argv, bool give = false) {
   const auto &acc = sh.accessors.at(m);
   const std::string sym = sym_ns_arg(sh, acc.first);
+  const std::string whole = attr_fn(sh, m);
+  if (!whole.empty()) {
+    c.line("(eval (call int &\"" + whole + "\" " + ret + " " + argv + " " + sym_iv_arg(sh, acc.first) + "))");
+    return;
+  }
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
   if (g_no_ic) {
     const std::string name = sym_iv_arg(sh, acc.first);
@@ -5817,22 +5843,28 @@ bool singleton_named(const std::string &name) {
 bool g_recv_guards = true;  // LowerOptions::recv_guards
 bool g_recv_guards_all = true;  // no LowerOptions::recv_guards_in
 
-void guard_body(const mrb::Irep &irep) {
-  if (!g_binding.guarded.insert(&irep).second) return;
-  for (const mrb::Irep &rep : irep.reps) guard_body(rep);
+// The bodies of the methods named (Owner#name, or Owner.name for a singleton method) and their blocks.
+void add_bodies(std::set<const mrb::Irep *> &to, const mrb::Irep &irep) {
+  if (!to.insert(&irep).second) return;
+  for (const mrb::Irep &rep : irep.reps) add_bodies(to, rep);
+}
+std::set<const mrb::Irep *> named_bodies(const Shared &sh, const std::set<std::string> &names) {
+  std::set<const mrb::Irep *> found;
+  if (names.empty()) return found;
+  for (const auto &[body, name] : sh.method_names) {
+    const auto home = sh.lexical.find(body);
+    if (home != sh.lexical.end() && names.count(home->second + "#" + name) != 0) add_bodies(found, *body);
+  }
+  for (const auto &[key, bodies] : g_binding.singletons) {
+    if (names.count(key.first + "." + key.second) == 0) continue;
+    for (const mrb::Irep *body : bodies) add_bodies(found, *body);
+  }
+  return found;
 }
 
 void recv_guards_prepare(Shared &sh, const std::set<std::string> &names) {
   g_recv_guards_all = names.empty();
-  if (g_recv_guards_all) return;
-  for (const auto &[body, name] : sh.method_names) {
-    const auto home = sh.lexical.find(body);
-    if (home != sh.lexical.end() && names.count(home->second + "#" + name) != 0) guard_body(*body);
-  }
-  for (const auto &[key, bodies] : g_binding.singletons) {
-    if (names.count(key.first + "." + key.second) == 0) continue;
-    for (const mrb::Irep *body : bodies) guard_body(*body);
-  }
+  g_binding.guarded = named_bodies(sh, names);
 }
 
 void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) {

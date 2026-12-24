@@ -188,7 +188,8 @@ def parse_args(argv)
     # sanitizer block (the bash's "implemented: undefined, ..." message), so the pre-pass does not see them
     when glob?(a, "-fsanitize=*")
       nil
-    when a == "-fno-omit-frame-pointer", a == "-fomit-frame-pointer" then nil
+    when a == "-fno-omit-frame-pointer", a == "-fomit-frame-pointer",
+         a == "-fno-optimize-sibling-calls", a == "-foptimize-sibling-calls" then nil
     when glob?(a, "--dialect=*"), glob?(a, "--gnu-version=*"), a == "--freestanding", a == "--cosmo",
          glob?(a, "--target=*"), glob?(a, "--module-dir=*")
       nil
