@@ -36,6 +36,13 @@ if ! grep -q '(call int &"decls"' "$out/tiny_on.ir" && grep -q '(call int &"decl
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=1.3 tiers.ir > "$out/tiers_on.ir" || fail=1
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=1.3 --tiers= tiers.ir > "$out/tiers_off.ir" || fail=1
 if ! grep -q '(call int &"mid"' "$out/tiers_on.ir" && grep -q '(call int &"mid"' "$out/tiers_off.ir"; then echo "inline tiers: ok"; else echo "inline tiers: FAIL"; fail=1; fi
+# --max-plain-growth: past it an ordinary function stays a call, and a tiny callee and a C++ inline function or template (weak)
+# still go in; "weak attr" (__attribute__((weak))) is ordinary.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=9 --max-plain-growth=0.5 tiers.ir > "$out/plain_on.ir" 2> "$out/plain_on.err" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=9 tiers.ir > "$out/plain_off.ir" || fail=1
+sed '/^(function "mid"/a\  (weak)' tiers.ir > "$out/tiers_weak.ir"
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=9 --max-plain-growth=0.5 "$out/tiers_weak.ir" > "$out/plain_weak.ir" || fail=1
+if grep -q '(call int &"mid"' "$out/plain_on.ir" && ! grep -q '(call int &"mid"' "$out/plain_off.ir" && ! grep -q '(call int &"mid"' "$out/plain_weak.ir"; then echo "plain growth: ok"; else echo "plain growth: FAIL"; fail=1; fi
 # --device-module: a callee over --max-callee is still inlined where the call passes the address of a local array ("acc" with
 # k's `float sum[4]`, which then can be scalar-replaced), not where it passes another pointer ("acc2"), nor a callee that
 # calls one over the cap itself ("wrap", which calls acc2); without --device-module they all stay calls.

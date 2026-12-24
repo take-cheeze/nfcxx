@@ -658,8 +658,9 @@ def promotable_slots(fn)
   fn.pads&.each { |s| twice = true if scan_slot_uses(s, types, bad) }
   promoted = {}
   types.each { |k, t| promoted["$#{k}"] = t if !bad[k] && scalar_type?(t) }
+  index = {}   # "$name" of a slot promoted leaf by leaf => its pseudo-slots
   # A slot never used bare but only through constant field paths is promoted leaf by leaf (see
-  # docs/notes/pathb-ssa-sroa.md): each leaf is a scalar pseudo-slot "slotvar#NAME.PATH".
+  # docs/notes/pathb-ssa-sroa.md): each leaf is a scalar pseudo-slot "slotvar#NAME#PATH".
   @field_accesses.each do |key, paths|
     next if bad[key[1..]] || promoted.key?(key)
     # Every access must be a whole access of one maximal path: a path that is also read or written
@@ -670,9 +671,10 @@ def promotable_slots(fn)
     # All of the slot's leaves or none: a promoted leaf beside memory the slot still has could
     # read a stale value.
     next unless leaves.values.all? { |t| t && scalar_type?(t) }
-    leaves.each { |path, t| promoted["slotvar##{key[1..]}.#{path.join('.')}"] = t }
+    index[key] = leaves.map { |path, _t| "slotvar##{key[1..]}##{path.join('.')}" }
+    leaves.each { |path, t| promoted["slotvar##{key[1..]}##{path.join('.')}"] = t }
   end
-  [promoted, twice]
+  [promoted, twice, index]
 end
 
 # The IR type at PATH (constant field indices) in the slot type T, or nil.
@@ -802,7 +804,7 @@ class Converter
     @fn = fn
     @void = fn.ret[1] == "void"
     scalarize_word_structs(fn) if $word_structs
-    @promoted, twice = promotable_slots(fn)
+    @promoted, twice, @leaf_index = promotable_slots(fn)
     cfg = Cfg.new.build(fn.body, @void, fn.pads || [], fn.spec_pads || {}, fn_spec_tail(fn))
     @cfg = cfg.blocks
     @succ = @cfg.map { |b| succs(b.term) }
@@ -824,12 +826,14 @@ class Converter
         drop_live_across_setjmp
       end
     end
+    @copied = {}  # registers whose let the jump threading copied: assigned more than once, as by a set
+    thread_jumps unless twice
     # The variables (registers assigned with set, then the promoted slots) are numbered, and the tables of the renaming are
     # arrays by that number or by the block's.
     @var_types = []
     @reg_val = {}    # a register => its variable's number, or the operand it stands for (one bound to a promoted load)
     @slot_var = {}   # a promoted slot's quoted name => its variable's number
-    @leaf_var = {}   # a leaf of a split aggregate ("slotvar#NAME.PATH") => its variable's number
+    @leaf_var = {}   # a leaf of a split aggregate ("slotvar#NAME#PATH") => its variable's number
     @fresh = 0
   end
 
@@ -840,6 +844,7 @@ class Converter
     @stacks = @var_types.map { |t| [zero_of(t)] }
     rename(0)
     simplify
+    direct_dispatch
     verify
     self
   end
@@ -1033,6 +1038,146 @@ class Converter
     x.is_a?(Array) && x.any? { |y| calls_setjmp?(y) }
   end
 
+  # Jump threading, before the variables are renamed. `a && b` and an expression macro that says whether it set its result
+  # (Lua's luaV_tonumber_) come as a variable set to a constant in each arm and tested after the arms join. An arm that jumps to
+  # a block where what it set decides the test jumps to the decided target instead, with a copy of the few statements it
+  # passes: the converter gives what is then assigned twice its phis, as for any variable.
+  # A block that a back edge reaches is never passed, so each loop keeps its one entry and its shape.
+  THREAD_HOPS = 8
+  THREAD_COPIES = 4   # statements copied that are not constants
+
+  def thread_jumps
+    reachable_order
+    header = {}
+    @tpreds = Hash.new { |h, k| h[k] = [] }
+    @rpo.each do |b|
+      @succ[b].each do |s|
+        header[s] = true if @rpo_idx[s] <= @rpo_idx[b]
+        @tpreds[s] << b
+      end
+    end
+    @rpo.each { |b| thread_from(b, header) if @cfg[b].term[0] == "br" }
+  end
+
+  def thread_from(b, header)
+    known = {}     # variable => the constant it holds on this path, or nil
+    copies = []
+    cost = 0
+    at = @cfg[b].term[1]
+    target = nil   # the block of the last decided test, and the copies made up to it
+    taken = 0
+    hops = 0
+    while hops < THREAD_HOPS
+      hops += 1
+      blk = @cfg[at]
+      break if header[at] || blk.eh != @cfg[b].eh
+
+      ok = blk.instrs.all? do |i|
+        r = thread_def(i)
+        if r.nil?
+          head(i) == "loc"
+        else
+          v = thread_value(i, known, b)
+          known[r] = v
+          copies << i
+          cost += 1 unless v
+          cost <= THREAD_COPIES
+        end
+      end
+      break unless ok
+
+      t = blk.term
+      if t[0] == "br"
+        at = t[1]
+      elsif t[0] == "condbr" && (v = thread_operand(t[1], known, b))
+        at = int_lit(v[2]).zero? ? t[3] : t[2]
+        target = at
+        taken = copies.size
+      else
+        break
+      end
+    end
+    return unless target
+
+    copies[0, taken].each do |i|
+      @copied[i[1]] = true if head(i) == "let"
+      @cfg[b].instrs << i
+    end
+    @tpreds[@cfg[b].term[1]].delete(b)
+    @tpreds[target] << b
+    @cfg[b].term = ["br", target]
+    @succ[b] = [target]
+  end
+
+  # The variable that statement i assigns with a value that can be computed again: a register, or a promoted slot. Else nil.
+  def thread_def(i)
+    case head(i)
+    when "let"
+      return nil unless pure_rv?(i[3]) && scalar_type?(i[2])
+      return nil if head(i[3]) == "load" && !(i[3].size == 3 && (k = slot_key(i[3][2])) && @promoted.key?(k))
+
+      i[1]
+    when "set" then i[1]
+    when "store"
+      k = slot_key(i[2])
+      k && @promoted.key?(k) ? k : nil
+    end
+  end
+
+  # The integer constant that statement i assigns, given the constants known on the path that begins at the end of block b.
+  def thread_value(i, known, b)
+    t = head(i) == "let" || head(i) == "store" ? (head(i) == "let" ? i[2] : i[1]) : nil
+    x = head(i) == "set" ? i[2] : i[3]
+    case head(x)
+    when "eq", "ne"
+      l = thread_operand(x[2], known, b)
+      r = l && thread_operand(x[3], known, b)
+      return nil unless r && thread_int?(x[1])
+
+      same = canon(int_lit(l[2]), strip_const(x[1])) == canon(int_lit(r[2]), strip_const(x[1]))
+      ["const", "bool", (head(x) == "eq") == same ? "1" : "0"]
+    when "iconv"
+      v = thread_operand(x[2], known, b)
+      v && thread_int?(t) ? ["const", t, canon(int_lit(v[2]), strip_const(t)).to_s] : nil
+    else thread_operand(x, known, b)
+    end
+  end
+
+  def thread_int?(t) = (t = strip_const(t)).is_a?(String) && INT_TYPES.key?(t)
+
+  # The integer constant that the operand x holds on the path, or nil.
+  def thread_operand(x, known, b)
+    if head(x) == "const"
+      return thread_int?(x[1]) && int_literal?(x[2].to_s) ? x : nil
+    end
+    x = slot_key(x[2]) if head(x) == "load" && x.size == 3
+    return nil unless x.is_a?(String)
+    return known[x] if known.key?(x)
+
+    thread_reaching(x, b)
+  end
+
+  # The constant that x has at the end of block b, looked for in b and up its chain of single predecessors.
+  def thread_reaching(x, b)
+    4.times do
+      @cfg[b].instrs.reverse_each do |i|
+        k = head(i) == "let" || head(i) == "set" ? i[1] : (head(i) == "store" ? slot_key(i[2]) : nil)
+        if head(i) == "life-start"
+          return nil if fresh_vars(i).include?(x)
+        end
+        next unless k == x
+
+        c = head(i) == "set" ? i[2] : i[3]
+        return head(c) == "const" ? thread_operand(c, {}, b) : nil
+      end
+      ps = @tpreds[b]
+      return nil unless ps.size == 1 && ps[0] != b
+
+      b = ps[0]
+    end
+    nil
+  end
+
   def reachable_order
     seen = Array.new(@cfg.size, false)
     post = []
@@ -1108,6 +1253,7 @@ class Converter
   def collect_vars
     reg_sites = {}
     slot_sites = {}
+    fresh_sites = {}   # a leaf of a split aggregate => the blocks where its slot starts anew
     @promoted.each_key { |k| slot_sites[k[1..]] = [] if k.start_with?("$") }
     @rpo.each do |b|
       @cfg[b].instrs.each do |i|
@@ -1117,9 +1263,12 @@ class Converter
         elsif h == "store"
           a = i[2]
           slot_sites[a.raw]&.push(b) if a.is_a?(Ref) && a.sigil == "$"
+        elsif h == "life-start"
+          fresh_vars(i).each { |k| k.start_with?("$") ? slot_sites[k[1..]] << b : (fresh_sites[k] ||= []) << b }
         end
       end
     end
+    @copied.each_key { |r| reg_sites[r] ||= [] }
     sites = []
     unless reg_sites.empty?
       @rpo.each do |b|
@@ -1135,7 +1284,8 @@ class Converter
           @var_types[v] = i[2]
         end
       end
-      reg_sites.each_key { |r| raise Unsupported, "register #{r} is assigned but never declared" unless @reg_val.key?(r) }
+      # (a copied let that no block reached has any more is no variable: every path to it was threaded past it)
+      reg_sites.each { |r, at| raise Unsupported, "register #{r} is assigned but never declared" unless at.empty? || @reg_val.key?(r) }
     end
     @promoted.each do |k, t|
       if k.start_with?("$")
@@ -1143,11 +1293,20 @@ class Converter
         sites << slot_sites[k[1..]]
       else
         @leaf_var[k] = @var_types.size
-        sites << nil
+        sites << fresh_sites[k]
       end
       @var_types << t
     end
     sites
+  end
+
+  # The variables that (life-start $"x") gives a new, indeterminate value: x, or the leaves of a split aggregate. The front end
+  # writes it at the declaration of a scalar with no initializer (be/nfcxx_ir.c ir_decl_fresh), the inliner where it enters a
+  # copied frame: what the variable held before, in an earlier round of a loop around it, is not read after it.
+  def fresh_vars(i)
+    k = slot_key(i[1])
+    return [] unless k
+    @promoted.key?(k) ? [k] : (@leaf_index[k] || []).select { |v| @promoted.key?(v) }
   end
 
   # @phis: the phis of each block (nil: none), in the order of their variables.
@@ -1235,7 +1394,7 @@ class Converter
     # a leaf of a split aggregate
     @slot_types ||= @fn.slots.to_h { |s| ["$#{s[1].raw}", s[2]] }
     sp = slot_path(x, @slot_types)
-    sp && @leaf_var["slotvar##{sp[0][1..]}.#{sp[1].join('.')}"]
+    sp && @leaf_var["slotvar##{sp[0][1..]}##{sp[1].join('.')}"]
   end
 
   # The renaming walk over the dominator tree from b: a block's statements are renamed before its children, in order, and
@@ -1306,6 +1465,12 @@ class Converter
       # (decl $"x" val|ref) at a local's declaration and (scope-end $"x") where its scope ends (NFCXX_IR_SCOPES=1): about a slot in
       # memory, for AddressSanitizer's use after scope (pathb-ssa-qbe.rb); a promoted slot has no memory, so its facts are dropped.
       a = i[1]
+      if i[0] == "life-start"
+        fresh_vars(i).each do |k|
+          v = k.start_with?("$") ? @slot_var[k[1..]] : @leaf_var[k]
+          push(v, zero_of(@var_types[v]), pushed)
+        end
+      end
       out << rw(i) unless a.is_a?(Ref) && a.sigil == "$" && @slot_var.key?(a.raw)
     when "store"
       v = accessed_var(i)
@@ -1397,51 +1562,252 @@ class Converter
         end
       end
     end
-    # A phi or a pure let that nothing uses is removed, and so, in turn, are those only the removed ones used. A worklist
-    # over the use counts: the result is the fixpoint of removing every unused one and counting again (which this loop
-    # did, one pass over the function per round, many rounds in a function with long chains of phis).
-    uses = Hash.new(0)
+    retested_bools
+    checked_pointers
+    # A phi or a pure let is kept when a statement with an effect or a terminator needs it, directly or through others: phis
+    # that only feed each other around a loop go too.
     defs = {}   # a name => the phi or the pure let that defines it
     more = {}   # a name defined twice (verify refuses it if it is used) => its other definitions
+    work = []
     @out.each_value do |blk|
       blk[:instrs].each do |i|
-        if i[0] == "let"
-          count_atoms(i, uses, 2)
-          if pure_rv?(i[3])
-            defs.key?(i[1]) ? (more[i[1]] ||= []) << i : defs[i[1]] = i
-          end
+        if i[0] != "let"
+          atoms(i, work)
+        elsif pure_rv?(i[3])
+          defs.key?(i[1]) ? (more[i[1]] ||= []) << i : defs[i[1]] = i
         else
-          count_atoms(i, uses, 1)
+          atoms(i[3], work)
         end
       end
-      count_atoms(blk[:term], uses, 0)
-      blk[:phis].each do |ph|
-        ph.inc.each_value { |v| count_atom(v, uses) }
-        defs.key?(ph.name) ? (more[ph.name] ||= []) << ph : defs[ph.name] = ph
-      end
+      atoms(blk[:term], work)
+      blk[:phis].each { |ph| defs.key?(ph.name) ? (more[ph.name] ||= []) << ph : defs[ph.name] = ph }
     end
-    dead = {}
-    work = []
-    defs.each_key { |n| work << n if uses[n].zero? }
-    ops = []
+    live = {}
     until work.empty?
       n = work.pop
-      next if dead[n]
+      next if live[n] || !defs.key?(n)
 
-      dead[n] = true
-      ops.clear
-      operand_atoms(defs[n], ops)
-      more[n]&.each { |d| operand_atoms(d, ops) }
-      ops.each do |a|
-        uses[a] -= 1
-        work << a if uses[a].zero? && defs.key?(a) && !dead[a]
-      end
+      live[n] = true
+      operand_atoms(defs[n], work)
+      more[n]&.each { |d| operand_atoms(d, work) }
     end
+    dead = {}
+    defs.each_key { |n| dead[n] = true unless live[n] }
     return if dead.empty?
 
     @out.each_value do |blk|
       blk[:phis].reject! { |ph| dead[ph.name] }
       blk[:instrs].reject! { |i| head(i) == "let" && dead[i[1]] && pure_rv?(i[3]) }
+    end
+  end
+
+  # A truth value tested again: `(ne T (iconv T B) 0)` is B, and so is `(ne bool B 0)` (what __builtin_expect and a condition kept
+  # in an int leave); a branch on `(eq T B 0)` is a branch on B with its targets exchanged. The lets nothing uses then go.
+  def retested_bools
+    lets = {}
+    @out.each_value { |blk| blk[:instrs].each { |i| lets[i[1]] = i if head(i) == "let" && BOOL_STEP.key?(head(i[3])) } }
+    return if lets.empty?
+
+    bools = {}
+    @fn.params[1..].each { |p| bools[p[1]] = true if head(p) == "param" && p[3] == "bool" }
+    @out.each_value do |blk|
+      blk[:phis].each { |ph| bools[ph.name] = true if ph.type == "bool" }
+      blk[:instrs].each { |i| bools[i[1]] = true if head(i) == "let" && i[2] == "bool" }
+    end
+    @bool_regs = bools
+    repl = {}
+    lets.each do |r, i|
+      next unless head(i[3]) == "ne" && i[2] == "bool"
+
+      b = truth_of(i, lets)
+      repl[r] = b if b
+    end
+    @out.each_value do |blk|
+      blk[:instrs] = blk[:instrs].reject { |i| head(i) == "let" && repl.key?(i[1]) }.map { |i| map_atoms(i, repl) } unless repl.empty?
+      blk[:term] = map_atoms(blk[:term], repl) unless repl.empty?
+      blk[:phis].each { |ph| ph.inc.each { |p, v| ph.inc[p] = resolve(v, repl) if v.is_a?(String) && repl.key?(v) } }
+      while blk[:term][0] == "condbr" && (i = lets[blk[:term][1]]) && head(i[3]) == "eq" && (b = truth_of(i, lets))
+        blk[:term] = ["condbr", resolve(b, repl), blk[:term][3], blk[:term][2]]
+      end
+    end
+  end
+
+  BOOL_STEP = { "ne" => true, "eq" => true, "iconv" => true }.freeze
+
+  # The bool register that the comparison i compares with 0, itself or converted to an integer type; nil for any other.
+  def truth_of(i, lets)
+    rv = i[3]
+    return nil unless thread_int?(rv[1]) && rv[2].is_a?(String) && head(rv[3]) == "const" && zero_lit?(rv[3][2])
+
+    x = rv[2]
+    d = lets[x]
+    if d && head(d[3]) == "iconv" && d[3][2].is_a?(String)
+      return nil unless thread_int?(d[2])
+      x = d[3][2]
+    end
+    x if @bool_regs[x]
+  end
+
+  def zero_lit?(v) = int_literal?(v.to_s) && int_lit(v).zero?
+
+  # (nonnull P) goes where P is known not to be null: a check of P dominates it, or P is an address computed from a pointer whose
+  # own check does (P = Q + i). A pointer plus a constant other than 0 is not null either: were the pointer null, the
+  # sum would not be, so that check cannot fail and the one that can is on the pointer itself.
+  # A phi is not null when no value that reaches it is.
+  # The dispatch of an interpreter with a table of label addresses, `goto *table[op]`: a label's address is its number
+  # (docs/notes/pathb-computed-goto.md), so this is a load of the number and a switch on it. When every way to the switch loads
+  # from the same constant table, the switch is on the index: one jump table, not two.
+  def direct_dispatch
+    return if LABEL_TABLES.empty?
+
+    lets = nil
+    @out.each_value do |blk|
+      t = blk[:term]
+      next unless head(t) == "switch" && t[1].is_a?(String) && t[2].size >= 5
+
+      if lets.nil?
+        lets = {}
+        @out.each_value { |b| b[:instrs].each { |i| lets[i[1]] = i if head(i) == "let" } }
+      end
+      v = t[1]
+      v = lets[v][3][2] if lets.key?(v) && head(lets[v][3]) == "iconv" && lets[v][2] == "unsigned_int"
+      ph = blk[:phis].find { |x| x.name == v }
+      next if ph && (uses_of(v) != 1 || uses_of(t[1]) != 1)
+
+      table = nil
+      type = nil
+      inc = {}
+      (ph ? ph.inc : { 0 => v }).each do |p, x|
+        name, index, itype = table_load(x, lets)
+        break if name.nil? || (table && (table != name || type != itype))
+
+        table = name
+        type = itype
+        inc[p] = index
+      end
+      next if inc.size != (ph ? ph.inc.size : 1) || !INDEX_TYPES.key?(type)
+
+      targets = {}
+      t[2].each { |id, b| targets[id] = b }
+      cases = []
+      LABEL_TABLES[table].each { |at, id| cases << [at, targets[id]] if targets.key?(id) }
+      # (a label that the table does not have keeps the switch as it is: its block would have no way in)
+      next unless t[2].all? { |_, b| cases.any? { |_, c| c == b } }
+
+      if ph
+        ph.inc = inc
+        ph.type = type
+        blk[:instrs] = blk[:instrs].reject { |i| i.equal?(lets[t[1]]) }
+      end
+      r = fresh
+      blk[:instrs] << (lets[r] = ["let", r, "unsigned_int", ["iconv", "unsigned_int", ph ? v : inc[0]]])
+      blk[:term] = ["switch", r, cases, t[3]]
+    end
+  end
+  INDEX_TYPES = %w[int unsigned_int short unsigned_short char signed_char unsigned_char].to_h { |t| [t, true] }
+
+  # The number of places that read register r.
+  def uses_of(r)
+    n = 0
+    @out.each_value do |blk|
+      list = []
+      blk[:instrs].each { |i| atoms(head(i) == "let" ? i[3] : i, list) }
+      atoms(blk[:term], list)
+      blk[:phis].each { |ph| ph.inc.each_value { |v| atoms(v, list) } }
+      n += list.count { |x| x == r }
+    end
+    n
+  end
+
+  # v as a load of an element of a table of labels: [the table, the index, the index's type], or nil.
+  def table_load(v, lets)
+    rv = nil
+    while v.is_a?(String) && (i = lets[v])
+      rv = i[3]
+      break unless %w[bitcast p2i].include?(head(rv))
+
+      v = rv[2]
+    end
+    return nil unless head(rv) == "load" && rv[2].is_a?(String) && (i = lets[rv[2]]) && head(i[3]) == "index"
+
+    index = i[3][2]
+    base = i[3][1]
+    base = lets[base][3][2] while base.is_a?(String) && lets[base] && head(lets[base][3]) == "bitcast"
+    return nil unless base.is_a?(Ref) && base.sigil == "@" && LABEL_SIZES[base.raw] == int_lit(i[3][3]) && index.is_a?(String) && lets[index]
+
+    [base.raw, index, lets[index][2]]
+  end
+
+  def checked_pointers
+    checks = {}    # register => the blocks that check it
+    lets = {}
+    phis = {}
+    @rpo.each do |b|
+      blk = @out[b]
+      blk[:phis].each { |ph| phis[ph.name] = ph if head(strip_const(ph.type)) == "ptr" }
+      blk[:instrs].each do |i|
+        if head(i) == "nonnull" then (checks[i[1]] ||= []) << b if i[1].is_a?(String)
+        elsif head(i) == "let" && ADDR_STEP.key?(head(i[3])) then lets[i[1]] = i[3]
+        elsif head(i) == "let" && head(i[3]) == "wneg" && nonzero_const?(i[3][2]) then lets[i[1]] = i[3]   # p - 1
+        end
+      end
+    end
+    return if checks.empty?
+
+    @nn_checks = checks
+    @nn_lets = lets
+    @nn_phis = phis.dup
+    changed = true
+    while changed
+      changed = false
+      phis.each do |name, ph|
+        next unless @nn_phis.key?(name)
+        next if ph.inc.all? { |p, v| nonnull_at?(v, p, 0) }
+
+        @nn_phis.delete(name)
+        changed = true
+      end
+      phis = @nn_phis.dup
+    end
+    @rpo.each do |b|
+      seen = {}
+      @out[b][:instrs].reject! do |i|
+        next false unless head(i) == "nonnull" && i[1].is_a?(String)
+
+        here = nonnull_at?(i[1], b, 0, seen)
+        seen[i[1]] = true
+        here
+      end
+    end
+  end
+
+  ADDR_STEP = { "offset" => true, "index" => true, "bitcast" => true }.freeze
+
+  def nonzero_const?(x) = head(x) == "const" && int_literal?(x[2].to_s) && !int_lit(x[2]).zero?
+
+  # Whether v is not null in block b: at its end, or with seen, after the checks of b in seen.
+  def nonnull_at?(v, b, depth, seen = nil)
+    return v.is_a?(Ref) && v.sigil == "$" unless v.is_a?(String)
+    return false if depth > 8
+    return true if @nn_phis.key?(v)
+    return true if seen ? seen[v] : false
+
+    at = @nn_checks[v]
+    return true if at&.any? { |c| (seen.nil? || c != b) && @enter[c] <= @enter[b] && @enter[b] < @leave[c] }
+
+    rv = @nn_lets[v]
+    case head(rv)
+    when "offset"
+      return true if int_literal?(rv[2].to_s) && !int_lit(rv[2]).zero?
+
+      nonnull_at?(rv[1], b, depth + 1, seen)
+    when "index"   # (an element of no size, GNU C's empty struct, stays where P is)
+      return true if !int_lit(rv[3]).zero? && nonzero_const?(rv[2])
+      return true if !int_lit(rv[3]).zero? && rv[2].is_a?(String) && head(@nn_lets[rv[2]]) == "wneg"
+
+      nonnull_at?(rv[1], b, depth + 1, seen)
+    when "bitcast" then nonnull_at?(rv[2], b, depth + 1, seen)
+    else false
     end
   end
 
@@ -1504,28 +1870,6 @@ class Converter
       y || x
     when String then reg?(x) ? resolve(x, repl) : x
     else x
-    end
-  end
-
-  # The registers in x's elements from the k-th on.
-  def count_atoms(x, uses, k)
-    n = x.size
-    while k < n
-      y = x[k]
-      if y.is_a?(String)
-        uses[y] += 1 if y.getbyte(0) == 37   # %
-      elsif y.is_a?(Array)
-        count_atoms(y, uses, 0)
-      end
-      k += 1
-    end
-  end
-
-  def count_atom(x, uses)
-    if x.is_a?(Array)
-      count_atoms(x, uses, 0)
-    elsif reg?(x)
-      uses[x] += 1
     end
   end
 
@@ -1712,6 +2056,31 @@ def literal(v, type)
   end
 end
 
+# The constant arrays of label addresses (or of null pointers) of the module, `static const void *const t[] = { &&a, ... }`: the
+# name => { the index of an element => the label's number } (Converter#direct_dispatch), and the size of an element.
+LABEL_TABLES = {}
+LABEL_SIZES = {}
+def label_table(g)
+  t = g[2]
+  return unless head(t) == "array" && head(t[2]) == "const" && head(t[2][1]) == "ptr" && g.any? { |x| head(x) == "static" }
+  return if g.any? { |x| head(x) == "thread" } || !(init = g.find { |x| head(x) == "init" })
+
+  size = int_lit(g[3]) / int_lit(t[1])
+  return if size.zero?
+
+  ids = {}
+  init[1..].each do |x|
+    return nil unless head(x) == "scalar" && head(x[3]) == "const" && int_literal?(x[3][2].to_s) && (int_lit(x[1]) % size).zero?
+
+    ids[int_lit(x[1]) / size] = int_lit(x[3][2])
+  end
+  return if ids.empty?
+
+  LABEL_TABLES[g[1].raw] = ids
+  LABEL_SIZES[g[1].raw] = size
+  nil
+end
+
 def install_module(forms)
   FUNCTION_FORMS.clear
   FUNCTION_BLOCKS.clear
@@ -1719,7 +2088,9 @@ def install_module(forms)
   GLOBAL_TABLE.addr.clear
   GLOBAL_TABLE.init.clear
   GLOBAL_TABLE.unsupported.clear
+  LABEL_TABLES.clear
   gs = forms.select { |g| head(g) == "global" }
+  gs.each { |g| label_table(g) }
   top = 1 << 32
   gs.each do |g|
     size = int_lit(g[3])

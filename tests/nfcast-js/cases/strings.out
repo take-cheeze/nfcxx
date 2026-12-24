@@ -15,3 +15,4 @@ a,b,,c a,b a,b,c abc   a,b
 "a" 3 true true true true
 24 "345" "75" 2.5 NaN true true false
 "a%20b"
+RangeError RangeError RangeError a[aXbXc]b[aXbXc]c

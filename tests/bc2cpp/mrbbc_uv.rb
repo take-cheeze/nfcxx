@@ -211,8 +211,10 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     File.open(path, "wb") do |file|
       file.path << ('x' * 2048)
       file.write("bound target")
+      file.write(1, :two)
     end
     $stdout.write(File.read(original))
+    $stdout.write(File.write(original, 34), File.read(original))
   RUBY
   # IO#each_line of a File.open's IO (rpg-maker-clone's ini reader): the lines it has not read, then nothing is left
   file_lines = fixture.call('file_lines', <<~'RUBY')
@@ -333,7 +335,6 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'missing' => ['File.read(ARGV[0])', 'Errno::ENOENT'],
     'missing_binread' => ['File.binread(ARGV[0])', 'Errno::ENOENT'],
     'nul' => ['File.read("bad\x00path")', 'ArgumentError'],
-    'write_type' => ['File.write(ARGV[0], 1)', 'NotImplementedError'],
     'read_stdout' => ['$stdout.read', 'IOError'],
     'write_stdin' => ['$stdin.write("no")', 'IOError'],
     'read_length' => ['$stdin.read(1)', 'NotImplementedError'],
@@ -351,7 +352,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'backtick_missing' => ['`mrbbc-no-such-command`', 'Errno::ENOENT'],
     'wait_none' => ['Process.wait', 'Errno::ECHILD'],
     'system_type' => ['system("echo", 1)', 'TypeError'],
-    'system_option' => ['system("true", in: "/dev/null")', 'NotImplementedError'],
+    'system_option' => ['system("true", pgroup: true)', 'NotImplementedError'],
     'status_other' => ['Object.new.exitstatus', 'NoMethodError']
   }
   # File, Dir and FileUtils class methods (mrbbc_host_const_send) and a File open on its descriptor (a writing mode, open(2)
@@ -491,7 +492,6 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
       File.write(target, 'preserved') unless name.start_with?('missing')
       out, err, result = Open3.capture3(exe, target)
       check.call("#{name} error layout #{value}: #{err}", result.exitstatus == 1 && out.empty? && err.end_with?("(#{error_class})\n"))
-      check.call('invalid write truncated its target', File.read(target) == 'preserved') if name == 'write_type'
     end
     exe = build.call(value, "host_fs#{value}", [host_fs])
     ref = fixture.call("reference_host_fs#{value}", byte_mode + File.read(host_fs))

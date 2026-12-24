@@ -1,0 +1,104 @@
+# A frame of many pages, and an object of many that is made later, both written from their far ends first: Windows gives a stack its pages in
+# their order only. And the values of the C caller, which has more floats than registers that a call may change, are kept by a function that
+# needs all of them.
+
+export
+function w $big(w %x) {
+@start
+	%a =l alloc16 600000
+	%p =l add %a, 16
+	storew %x, %p
+	%q =l add %a, 599000
+	storew 5, %q
+	%u =w loadw %p
+	%v =w loadw %q
+	%r =w add %u, %v
+	ret %r
+}
+
+export
+function w $dyn(l %n, w %x) {
+@start
+	%a =l alloc16 %n
+	storew %x, %a
+	%b =l alloc16 200000
+	storew 3, %b
+	%r0 =w call $big(w %x)
+	%u =w loadw %a
+	%v =w loadw %b
+	%r1 =w add %u, %v
+	%r =w add %r0, %r1
+	ret %r
+}
+
+export
+function d $many(l %p) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%a0 =d phi @start d_0, @loop %b0
+	%a1 =d phi @start d_1, @loop %b1
+	%a2 =d phi @start d_2, @loop %b2
+	%a3 =d phi @start d_3, @loop %b3
+	%a4 =d phi @start d_4, @loop %b4
+	%a5 =d phi @start d_5, @loop %b5
+	%a6 =d phi @start d_6, @loop %b6
+	%a7 =d phi @start d_7, @loop %b7
+	%a8 =d phi @start d_8, @loop %b8
+	%a9 =d phi @start d_9, @loop %b9
+	%a10 =d phi @start d_10, @loop %b10
+	%a11 =d phi @start d_11, @loop %b11
+	%x =d loadd %p
+	%b0 =d add %a1, %x
+	%b1 =d add %a2, %x
+	%b2 =d add %a3, %x
+	%b3 =d add %a4, %x
+	%b4 =d add %a5, %x
+	%b5 =d add %a6, %x
+	%b6 =d add %a7, %x
+	%b7 =d add %a8, %x
+	%b8 =d add %a9, %x
+	%b9 =d add %a10, %x
+	%b10 =d add %a11, %x
+	%b11 =d add %a0, %x
+	%i1 =l add %i, 1
+	%c =w csltl %i1, 5
+	jnz %c, @loop, @end
+@end
+	%s0 =d mul %b0, %b1
+	%s1 =d mul %b2, %b3
+	%s2 =d mul %b4, %b5
+	%s3 =d mul %b6, %b7
+	%s4 =d mul %b8, %b9
+	%s5 =d mul %b10, %b11
+	%t0 =d add %s0, %s1
+	%t1 =d add %s2, %s3
+	%t2 =d add %s4, %s5
+	%t3 =d add %t0, %t1
+	%t4 =d add %t2, %t3
+	ret %t4
+}
+
+# >>> driver
+# #include <stdio.h>
+# extern int big(int), dyn(long, int);
+# extern double many(double *);
+# int main(void) {
+#   double v[12], x = 0.5, w[12];
+#   for (int i = 0; i < 12; i++) v[i] = i * 1.25;
+#   double a = v[0], b = v[1], c = v[2], d = v[3], e = v[4], f = v[5], g = v[6], h = v[7], i = v[8], j = v[9], k = v[10], l = v[11];
+#   double s = 0;
+#   for (int n = 0; n < 3; n++) {
+#     s += many(&x);
+#     a += b, b += c, c += d, d += e, e += f, f += g, g += h, h += i, i += j, j += k, k += l, l += a;
+#   }
+#   printf("%d %d %g\n", big(7), dyn(100000, 9), s);
+#   printf("%g %g %g %g %g %g %g %g %g %g %g %g\n", a, b, c, d, e, f, g, h, i, j, k, l);
+#   return 0;
+# }
+# <<<
+
+# >>> output
+# 12 26 1177.5
+# 15 25 35 45 55 65 75 85 95 91.25 61.25 35
+# <<<

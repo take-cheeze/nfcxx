@@ -63,21 +63,22 @@ encoder() { # ARCH AS OBJCOPY [OPTION...]: ARCH-encode.h without text gives the 
     echo "ok $a encoder: $out"
   else echo "FAIL $a encoder: $out"; grep Error "$e.err" | head; fail=1; fi
 }
-driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the assembler
+driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the assembler and tools/pathb-cg
   local t=$work/tree c=scripts/pathb-cc.rb i pids=() ok=1
   mkdir -p "$t/build" "$t/tools" "$t/no-c++"
-  cp -r scripts "$t/scripts"; cp -r tools/qbe-as "$t/tools/qbe-as"; ln -s "$repo/build/qbe" "$repo/build/pathb" "$t/build/"
+  cp -r scripts "$t/scripts"; cp -r tools/qbe-as tools/pathb-cg "$t/tools/"; ln -s "$repo/build/qbe" "$repo/build/pathb" "$t/build/"
   for i in "$repo"/*; do [ -e "$t/$(basename "$i")" ] || ln -s "$i" "$t/"; done
   export PATHB_CPFE=${PATHB_CPFE:-$repo/build/pathb/cmake/bin/cpfe}
   printf '#!/bin/sh\necho "$0" >> "%s/cxx.log"\nexit 1\n' "$t" > "$t/no-c++/c++"; chmod +x "$t/no-c++/c++"
-  # no C++ compiler: cc assembles, it is tried once, and asking for qbe-as is an error
+  # no C++ compiler: QBE and cc do it, each tool is tried once, and asking for one is an error
   for i in 1 2; do PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err" && [ ! -s "$t/err" ] || ok=0; done
   [ -e "$t/build/qbe-as/qbe-as.failed" ] && [ ! -e "$t/build/qbe-as/qbe-as" ] || ok=0
-  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/qbe-as/*.cpp | wc -l)" ] || ok=0
+  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/qbe-as/*.cpp tools/pathb-cg/*.cpp | wc -l)" ] || ok=0
   NFCXX_PATHB_AS=qbe-as "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0
+  [ "$(uname -m)" != x86_64 ] || { NFCXX_PATHB_CODEGEN=own "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0; }
   [ $ok = 1 ] || { echo "FAIL the driver without a C++ compiler"; cat "$t/err"; fail=1; }
-  # several compiles at once build it once, with c++ and not CXX
-  ok=1; rm "$t/build/qbe-as/qbe-as.failed"
+  # several compiles at once build them once, with c++ and not CXX
+  ok=1; rm -f "$t/build/qbe-as/qbe-as.failed" "$t/build/pathb-cg/pathb-cg.failed"
   for i in 1 2 3 4; do CXX=/nonexistent "$t/$c" -c "$work/a.cc" -o "$t/$i.o" & pids+=($!); done
   for i in "${pids[@]}"; do wait "$i" || ok=0; done
   [ -x "$t/build/qbe-as/qbe-as" ] && ! compgen -G "$t/build/qbe-as/tmp*" > /dev/null || ok=0
@@ -415,13 +416,14 @@ riscv64_tests() {
 \tbeqz a0, 8
 \t.byte 1\n\tnop
 \t.uleb128 a-b
+\t.sleb128 a-b
 \t.data\n\tnop
 \t.short foo
 \t.set ., 4
 \t.globl .L
 .Lx:\t.size .Lx, foo
 x:\tlui a0, %tprel_hi(x)
-f:\t.cfi_startproc\n\t.cfi_endproc
+f:\t.cfi_startproc\n\t.cfi_offset f32, 8\n\t.cfi_endproc
 \t.file 1 "a.c"\n\t.loc 1 1\n\tnop
 L
   [ -x build/qbe/qbe ] || return
@@ -441,10 +443,10 @@ L
   printf '#include <stdio.h>\nint f(int n) { return n < 2 ? n : f(n - 1) + f(n - 2); }\nint main(void) { printf("%%d %%g\\n", f(20), f(3) * 1.5); }\n' > "$work/rv.c"
   mkdir "$work/rvcc"; printf '#!/bin/sh\necho cc >> "%s/rvcc.log"\nexec "%s" "$@"\n' "$work" "$(command -v ${c}gcc)" > "$work/rvcc/cc"; chmod +x "$work/rvcc/cc"
   local ok=1
-  PATHB_QBE_TARGET=rv64 PATH="$work/rvcc:$PATH" NFCXX_PATHB_AS= scripts/pathb-cc.rb -c "$work/rv.c" -o "$work/rvd.o" && [ ! -e "$work/rvcc.log" ] || ok=0
+  PATHB_QBE_TARGET=rv64 PATH="$work/rvcc:$PATH" NFCXX_PATHB_AS= scripts/pathb-cc.rb --keep="$work/rvs" -c "$work/rv.c" -o "$work/rvd.o" && [ ! -e "$work/rvcc.log" ] || ok=0
   PATHB_QBE_TARGET=rv64 PATH="$work/rvcc:$PATH" NFCXX_PATHB_AS=gas scripts/pathb-cc.rb -c "$work/rv.c" -o "$work/rvg.o" && [ -e "$work/rvcc.log" ] || ok=0
-  cmp <(${c}objdump -srd "$work/rvd.o" | tail -n +3) <(${c}objdump -srd "$work/rvg.o" | tail -n +3) &&
-    ${c}gcc "$work/rvd.o" -o "$work/rvd" && [ "$($run "$work/rvd")" = "6765 3" ] || ok=0
+  for f in rvd rvg; do ${c}gcc "$work/$f.o" -o "$work/$f" && [ "$($run "$work/$f")" = "6765 3" ] || ok=0; done
+  check "riscv64 driver's assembly" --arch=riscv64 "$work"/rvs/*.s
   [ $ok = 1 ] && echo "ok riscv64 driver" || { echo "FAIL riscv64 driver"; fail=1; }
 }
 part() { # NAME: its tests, beside the others, in a directory of their own

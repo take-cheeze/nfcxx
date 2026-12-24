@@ -131,7 +131,7 @@ enum Form : uint8_t {
 	F_RS2,     // rd, rs2 (rs1 is x0)
 	F_EXTEND,  // two shifts by `size`
 	F_FP3, F_FP2, F_FPR, F_FPCMP, F_FPCMPSWAP, F_FMA, F_FSAME, F_X_F, F_F_X, F_CVT, F_AMO, F_LR,
-	F_LI, F_LLA, F_LGA, F_CALL, F_TAIL, F_J, F_JAL, F_JR, F_JALR, F_FENCE, F_CSRR, F_CSRW, F_CSR3, F_CSRI, F_RDCSR,
+	F_LI, F_LLA, F_LGA, F_LATLSIE, F_CALL, F_TAIL, F_J, F_JAL, F_JR, F_JALR, F_FENCE, F_CSRR, F_CSRW, F_CSR3, F_CSRI, F_RDCSR,
 };
 
 struct Insn { // (no padding between the fields: the borrow checker reads a copy of it as uninitialized)
@@ -218,7 +218,7 @@ struct Table {
 			{"sgt", F_SWAPPED, 0x2033, 0}, {"sgtu", F_SWAPPED, 0x3033, 0},
 			{"sext.b", F_EXTEND, 0x40005013, 56}, {"sext.h", F_EXTEND, 0x40005013, 48}, {"zext.h", F_EXTEND, 0x5013, 48},
 			{"zext.w", F_EXTEND, 0x5013, 32},
-			{"li", F_LI, 0, 0}, {"lla", F_LLA, 0, 0}, {"lga", F_LGA, 0, 0}, {"call", F_CALL, 0, 0}, {"tail", F_TAIL, 0, 0},
+			{"li", F_LI, 0, 0}, {"lla", F_LLA, 0, 0}, {"lga", F_LGA, 0, 0}, {"la.tls.ie", F_LATLSIE, 0, 0}, {"call", F_CALL, 0, 0}, {"tail", F_TAIL, 0, 0},
 			{"j", F_J, 0x6f, 0}, {"jal", F_JAL, 0x6f, 0}, {"jr", F_JR, 0x67, 0}, {"jalr", F_JALR, 0x67, 0},
 			{"fence", F_FENCE, 0x0f, 0}, {"csrr", F_CSRR, 0x2073, 0}, {"csrw", F_CSRW, 0x1073, 0}, {"csrs", F_CSRW, 0x2073, 0},
 			{"csrc", F_CSRW, 0x3073, 0}, {"csrrw", F_CSR3, 0x1073, 0}, {"csrrs", F_CSR3, 0x2073, 0}, {"csrrc", F_CSR3, 0x3073, 0},
@@ -441,6 +441,7 @@ template <class In> struct Encoder {
 		}
 		case F_LLA:
 		case F_LGA:
+		case F_LATLSIE:
 		case F_CALL:
 		case F_TAIL:
 		case F_J:

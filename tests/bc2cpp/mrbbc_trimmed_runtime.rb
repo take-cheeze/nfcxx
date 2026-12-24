@@ -7,7 +7,8 @@
 # with its trimmed one. patterns.rb (String patterns, which the trimmed runtime matches as literals, and Symbol blocks)
 # prints the same with both; plain.rb and lists.rb too, built as the Wio's (sections the linker collects): only lists.rb, which
 # asks the core classes' method lists by name, links the whole mrbbc_core_methods. responds.rb (--literal-respond-to) prints
-# the same too, with the cut lists; responds_made.rb, whose respond_to? name is made at run time, is refused. regexp.rb,
+# the same too, with the cut lists; responds_made.rb, whose respond_to? name is made at run time, is refused, and responds_def.rb
+# is the lowerer's flag of that name. regexp.rb,
 # uri.rb and dropped.rb (a computed Symbol block of a builtin the program passes nowhere else) run with the whole runtime, and with the trimmed one raise NotImplementedError naming what it left out.
 # Also: the header keeps a code the runtime passes itself, and the script refuses a runtime call whose code it cannot
 # account for.
@@ -100,6 +101,26 @@ Dir.mktmpdir('mrbbc-trimmed') do |work|
   _, err, status = Open3.capture3(trimmed)
   check.call(status.exitstatus == 1 && err =~ /the builtin 'downcase' by its name is not in this build .*\(NotImplementedError\)/,
              "responds_made.rb with its trimmed runtime: exit #{status.exitstatus}, stderr #{err}")
+
+  # the lowerer's --literal-respond-to: the table has no string for a method the program only defs, and a made name is refused
+  src_rb = File.join(dir, 'responds_def.rb')
+  run.call(mrbc, '-o', "#{work}/def.rite", src_rb)
+  [[], ['--literal-respond-to', '--no-private-names']].each do |flags|
+    ir = run.call(lower, '--value=8', '--pointer=8', '--no-sym-names', *flags, "#{work}/def.rite")
+    check.call(ir.include?('"never_asked\\000"') == flags.empty?, "responds_def.rb #{flags}: the string of never_asked")
+    File.write("#{work}/def.ir", ir)
+    File.write("#{work}/def.c", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-c-emit.rb'), "#{work}/def.ir"))
+    run.call(cc, '-std=c99', '-O1', '-w', '-DMRBBC_VALUE=8', "-I#{rt}", '-o', "#{work}/def", "#{work}/def.c", full_rt,
+             File.join(work, 'driver.o'), onig_lib, '-lm')
+    out, err, status = Open3.capture3("#{work}/def")
+    want = "[true, false, false, false, true, true, 1]\n"
+    if flags.empty?
+      check.call(out.start_with?("#{want}true\n") && status.success?, "responds_def.rb: #{out}#{err}")
+    else
+      check.call(out == want && status.exitstatus == 1 && err =~ /respond_to\? of 'never_asked', a name made at run time, .*\(NotImplementedError\)/,
+                 "responds_def.rb #{flags}: exit #{status.exitstatus}, #{out}#{err}")
+    end
+  end
 
   {
     'regexp' => 'Regexp is not in this build of the runtime (MRBBC_NO_REGEXP) (NotImplementedError)',

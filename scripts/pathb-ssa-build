@@ -243,7 +243,7 @@ EXIT_PARTIAL = 3
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--own-codegen] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -263,6 +263,17 @@ $target32 = nil   # --target=i386 or i386_regparm3: the 32-bit QBE target the (3
 
 def qbe_binary
   $qbe_path || ENV.fetch("NFCXX_QBE") { File.expand_path("../build/qbe/qbe", __dir__) }
+end
+
+# --own-codegen: the code of the targets that tools/pathb-cg has comes from it (docs/notes/pathb-cg.md); it gives QBE what it does not
+# compile. Other targets are QBE's, and so is a compile that stores its functions' assembly (NFCXX_ASM_CACHE), which knows QBE's labels.
+$own_codegen = false
+def pathb_cg_binary
+  return nil unless $own_codegen && ENV["NFCXX_ASM_CACHE"].to_s.empty? && %w[amd64_sysv amd64_win arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu].include?(qbe_target)
+
+  exe = File.expand_path("../build/pathb-cg/pathb-cg", __dir__)
+  error_exit("--own-codegen: no #{exe} (scripts/pathb-cg.rb builds it)") unless File.executable?(exe)
+  exe
 end
 
 # The helpers the emitter names in "# pathb-asm NAME" comments, appended to the assembly once each (the same text as
@@ -337,6 +348,22 @@ ARM64_HELPERS = {
   "vasink_d" => ["__pathb_vasink_d", ["ret"]],
 }.freeze
 
+# The riscv64 ones (rv64). tools/pathb-cg writes retaddr and frameaddr in the calling function itself, which keeps no frame pointer; these
+# are for QBE's functions, which do: [s0] the caller's, [s0 + 8] the return address.
+RV64_HELPERS = {
+  "barrier" => ["__pathb_barrier", ["ret"]],
+  "fence" => ["__pathb_fence", ["fence rw, rw", "ret"]],
+  "escape" => ["__pathb_escape", ["ret"]],
+  "retaddr" => ["__pathb_retaddr", ["ld a0, 8(s0)", "ret"]],
+  "frameaddr" => ["__pathb_frameaddr", ["addi a0, s0, 16", "ret"]],
+  "check" => ["pathb_check", ["beqz a0, .Lpathb_check_ok", "tail abort", ".Lpathb_check_ok:", "ret"]],
+  "rdtsc" => ["__pathb_rdtsc", ["rdtime a0", "ret"]],
+  "vasink_w" => ["__pathb_vasink_w", ["ret"]],
+  "vasink_l" => ["__pathb_vasink_l", ["ret"]],
+  "vasink_s" => ["__pathb_vasink_s", ["ret"]],
+  "vasink_d" => ["__pathb_vasink_d", ["ret"]],
+}.freeze
+
 # The QBE target the IL is assembled for: PATHB_QBE_TARGET when set (and passed to QBE with -t), else the host's, which is
 # QBE's default for this host (the same as `uname`: Apple and Linux, arm64 and x86-64).
 def qbe_target
@@ -350,6 +377,8 @@ def host_qbe_target
   apple = pathb_host_config("host_os").include?("darwin")
   if %w[arm64 aarch64].include?(pathb_host_config("host_cpu"))
     apple ? "arm64_apple" : "arm64"
+  elsif pathb_host_config("host_cpu") == "riscv64"
+    "rv64"
   else
     apple ? "amd64_apple" : "amd64_sysv"
   end
@@ -439,6 +468,10 @@ def asm_helper(name, target)
     end
     # (sp: the caller's %rsp is also below the shadow space of this call)
     return lines.map { |l| l.sub("testl %edi, %edi", "testl %ecx, %ecx").sub("subq $8, %rsp", "subq $40, %rsp").sub("leaq 8(%rsp), %rax", "leaq 40(%rsp), %rax") }
+  end
+  if target == "rv64"
+    sym, body = RV64_HELPERS.fetch(name) { error_exit("no riscv64 assembly helper for #{name}") }
+    return ["\t.text", "\t.weak #{sym}", "\t.type #{sym}, @function", "#{sym}:"] + body.map { |l| "\t#{l}" } + ["\t.size #{sym}, .-#{sym}"]
   end
   unless arm64_target?(target)
     lines = ASM_HELPERS.fetch(name) { error_exit("no assembly helper for #{name}") }
@@ -957,7 +990,13 @@ def assemble(il)
   File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?   # debugging: the QBE input
   qbe_args = (ENV.key?("PATHB_QBE_TARGET") || $target_win) && !$target32 ? ["-t", qbe_target] : []
   qbe_args += $qbe_flags
-  asm, err, st = Open3.capture3(qbe_binary, *qbe_args, "-", stdin_data: il)
+  codegen = qbe_binary
+  if (own = pathb_cg_binary)
+    qbe_args.unshift("-t", qbe_target) unless qbe_args[0] == "-t"
+    qbe_args.unshift("--qbe=#{codegen}")
+    codegen = own
+  end
+  asm, err, st = Open3.capture3(codegen, *qbe_args, "-", stdin_data: il)
   return [nil, err] unless st.success?
 
   [$function_sections ? with_table_sections(asm) : asm, nil]
@@ -1085,6 +1124,7 @@ while args.first&.start_with?("-") && args.first != "-"
   case flag
   when "-o" then output = args.shift or usage_exit
   when "--no-opt" then no_opt = true
+  when "--own-codegen" then $own_codegen = true
   when "--no-prune" then no_prune = true
   when /\A--nothrow-exchange=/ then nothrow_exchange = flag.delete_prefix("--nothrow-exchange=")
   when "--long-double=trap" then ld_trap = true
@@ -1096,6 +1136,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--vectorize" then $qbe_flags << "-V"
   when "--vectorize-assoc" then $qbe_flags << "-F"
   when "--avx2" then $qbe_flags << "-Y"
+  when "--null-faults" then $qbe_flags << "-N"
   when "--function-sections" then $function_sections = true
   when "--data-sections" then $data_sections = true
   when "--safe" then safe = true
@@ -1127,19 +1168,20 @@ Qbe.debug_lines = debug_lines
 Qbe.pic = pic
 Qbe.trap_checks = trap_checks
 Qbe.no_pie = no_pie && !pic   # -fPIC wins
-Qbe.darwin = pathb_host_config("host_os").include?("darwin")
+Qbe.darwin = pathb_host_config("host_os").include?("darwin") || arm64_apple?(qbe_target)
 # extern data through the GOT (copy extern): on Darwin (ld64 cannot bind a dylib symbol at a page offset) and on aarch64
 # Linux (a PIE adrp to a symbol in another object or a shared library is out of its range: R_AARCH64_ADR_PREL_PG_HI21)
 # The IL's ABI is the QBE target's (an x86-64 host's PATHB_QBE_TARGET=arm64 makes AArch64 IL, as qbemir's aarch64 tests do).
 Qbe.aarch64 = %w[aarch64 arm64].include?(pathb_host_config("host_cpu")) || arm64_target?(qbe_target)
 # Windows x64: through a .refptr.SYM cell, as MinGW's gcc (win_refptrs): the object may be a DLL's.
 Qbe.win64 = qbe_target == "amd64_win"
-Qbe.got_extern = Qbe.darwin || Qbe.aarch64 || Qbe.win64
+rv64 = qbe_target == "rv64"
+Qbe.got_extern = Qbe.darwin || Qbe.aarch64 || Qbe.win64 || rv64
 # QBE's xadd (a locked add) is amd64 only: the arm64 backend has no op for it, so the atomics go through libatomic there.
-Qbe.xadd = !Qbe.aarch64
-Qbe.cmpxchg = !Qbe.aarch64   # the fork's cmpxchg0/cmpxchg1 pair (3rd/qbe 44b4eb5 or later), amd64 lock cmpxchg
+Qbe.xadd = !Qbe.aarch64 && !rv64
+Qbe.cmpxchg = !Qbe.aarch64 && !rv64   # the fork's cmpxchg0/cmpxchg1 pair (3rd/qbe 44b4eb5 or later), amd64 lock cmpxchg
 # QBE's jtab (a jump table) is amd64 only (the arm64 backend refuses it): other targets keep the decision tree.
-Qbe.jtab = !Qbe.aarch64
+Qbe.jtab = !Qbe.aarch64 && !rv64
 
 file = args.first
 # A 32-bit module (the front end's --target=linux_i686: its layout has (pointer 4)) goes to QBE's i386 targets: pointers are of class w
@@ -1208,6 +1250,8 @@ globals += ir_forms.select { |f| head(f) == "data" }
 phase_lap("globals check")
 name_of = ->(x) { (x.respond_to?(:raw) ? x.raw : x.to_s).delete('"') }
 functions = ssa_forms.select { |f| head(f) == "ssa-function" }
+# A function the converter left as it was (its reason is on stderr) is not emitted either.
+ssa_forms.each { |f| skipped << [f[1].raw.delete('"'), "not converted to SSA"] if head(f) == "function" }
 # The (constructor [PRIO]) and (destructor [PRIO]) functions of the module: their pointers go in the start-up tables.
 startup_markers = functions.flat_map do |f|
   name = Qbe.symbol(name_of.call(f[1]))

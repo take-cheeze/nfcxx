@@ -1021,7 +1021,7 @@ static NRes make_error(State& S, Object* proto, Value message, Value options) {
   if (!proto) return NRes::err();
   Object* e = I.new_error(proto, nullptr);
   int pin = S.pin(ov(e));
-  std::string header;
+  std::u16string text;
   bool ok = true;
   if (!message.is_undefined()) {
     Str* m;
@@ -1038,10 +1038,11 @@ static NRes make_error(State& S, Object* proto, Value message, Value options) {
   ok = ok && I.get(ov(e), I.a_name, name);
   S.unpin(pin);
   TRY(ok);
-  if (name.t == T_STR) header = utf16_to_utf8(as_str(name)->s);
+  if (name.t == T_STR) text = as_str(name)->s;
   Value msg = I.get_data(e, I.a_message);
-  if (msg.t == T_STR && !as_str(msg)->s.empty()) header += ": " + utf16_to_utf8(as_str(msg)->s);
-  I.add_prop(e, I.sym_stack, str_of(I, header + I.stack_trace()), 0);
+  if (msg.t == T_STR && !as_str(msg)->s.empty()) text.append(u": ").append(as_str(msg)->s);
+  I.stack_trace(text);
+  I.add_prop(e, I.sym_stack, sv(I.new_str(std::move(text))), 0);
   return NRes::ret(ov(e));
 }
 

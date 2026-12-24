@@ -11,7 +11,8 @@
 //   load_compiled(id, artifact)      unpack, cache tg_graph_<id>.so, open it on the cDSP and upload the weights once
 //   run_compiled(id, tensors)        ONNX inputs in graph order -> ONNX outputs in graph order (in their program.txt dtypes)
 //                                    a recurrent-state input (program.txt "state") sent empty takes the previous run's output,
-//                                    and that output comes back empty: after the first call the state stays on the phone
+//                                    and that output comes back empty: after the first call the state stays on the phone.
+//                                    In the first call, shape [0, 0] stands for a state of zeros
 //   run_compiled(id, tensors, n)     n (an extra last input, int64 or float) runs of the whole program in one call, the recurrent
 //                                    state looped back on the DSP after each: the non-state outputs come back with a leading
 //                                    dimension n, the state outputs empty (capabilities "run_iterations": the most n)
@@ -369,8 +370,10 @@ Response execute(const Request& request) {
     const int i = p.states[k].second;
     const Tensor& t = request.inputs[static_cast<size_t>(i)];
     if (!t.data.empty() || !t.raw_data.empty()) continue;
-    if (!p.ran) {
-      response.error = "state input " + std::to_string(i) + " sent empty but the program has not run yet: send it in full first";
+    // shape [0, 0] before the first run: all zeros, which is what the skel's regions start as. Nothing is sent or mapped for it
+    // (a decoder's caches three times over, in the DSP's 32-bit address space, are what a large program has no room for)
+    if (!p.ran && t.shape != std::vector<int64_t>{0, 0}) {
+      response.error = "state input " + std::to_string(i) + " sent empty but the program has not run yet: send it in full, or as shape [0, 0] for zeros";
       return response;
     }
     from_resident[static_cast<size_t>(i)] = true;

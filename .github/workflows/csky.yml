@@ -10,6 +10,8 @@ on:
       - "scripts/pathb-lto*"
       - "be/**"
       - "3rd/qbe/csky/**"
+      - "tools/pathb-cg/**"
+      - "tests/pathb-cg/**"
       - ".github/workflows/csky.yml"
   pull_request:
     paths:
@@ -19,6 +21,8 @@ on:
       - "scripts/pathb-lto*"
       - "be/**"
       - "3rd/qbe/csky/**"
+      - "tools/pathb-cg/**"
+      - "tests/pathb-cg/**"
       - ".github/workflows/csky.yml"
   workflow_dispatch:
 
@@ -86,6 +90,13 @@ jobs:
         env:
           CSKY_LTO: ${{ matrix.lto }}
         run: tests/csky/run.sh
+
+      - name: Run the code generator's tests
+        if: matrix.lto == ''
+        run: |
+          export CSKY_CC="${CSKY_PREFIX}gcc" PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=200
+          tests/pathb-cg/cross.sh csky
+          tests/pathb-cg/cross.sh csky_fpu
 
       - name: Run the C-SKY LTO tests
         if: matrix.lto == 'full'

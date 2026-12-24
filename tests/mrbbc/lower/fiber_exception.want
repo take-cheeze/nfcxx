@@ -1,0 +1,1 @@
+[:in_begin, :after, [ArgumentError, "boom"], false, [FiberError, "attempt to resume a terminated fiber"], [:o1, :i1], [:o2, :i2], ["inner", :ensure], "attempt to yield on a not resumed fiber", [FiberError, "attempt to resume the current fiber"], [FiberError, "attempt to resume a resumed fiber (double resume)"]]

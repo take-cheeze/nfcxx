@@ -20,13 +20,16 @@ output. Its selection policy is deliberately narrow:
 | Push to main | Run | Existing Path B selection |
 | Manual run or missing/empty comparison | Run | Run when comparison is unavailable |
 
+The macOS arm64 suites, which were among the general ones, have a rule of their own on pull requests: see "The macOS
+suites on pull requests" below.
+
 Non-Markdown code/patch files under `docs/` retain general coverage. Workflow
 and routing-policy changes also retain it. Deleted paths count; renames report
 both names, so moving compiler code into a documentation tree cannot hide it.
 Paths are NUL-delimited, preserving spaces and newlines. A failed git comparison
 fails the selector instead of authorizing reduced coverage.
 
-The general `test`, `arm-test` and `macos-suites` jobs now wait for this
+The general `test` and `arm-test` jobs and `macos-suites` now wait for this
 selection. Their dependent matrices retain normal dependency behavior. On an
 isolated PR, only the selector and the required aggregation job execute in the
 general CI workflow; the dedicated bc2cpp workflow keeps its existing triggers
@@ -61,6 +64,23 @@ The expected benefit is less runner work and queue pressure. No new elapsed-time
 speedup is claimed before observing hosted runs. General compiler builds now
 wait for the existing selector, so its own queue time can affect those builds;
 this is the tradeoff for selecting coverage before allocating the matrices.
+
+## The macOS suites on pull requests
+
+Measured on 2026-12-24 (the last 24 hours): this repository started 199 macOS jobs or more, 137 of them for pull
+requests; 146 got a runner, for about 22 hours of it, and 51 were cancelled because GitHub had none ("not acquired by
+Runner of type hosted"), which fails the gate of a change that has nothing to do with macOS. 277 of the last 279 merged
+pull requests started them.
+
+A pull request now runs `macos-suites` only for a change to what is particular to macOS there (`CiScope.macos?`, the
+`macos` output): EDG, QBE and their setup, which the job builds; the arm64 part of `tools/pathb-cg`; the driver's host, linking and freestanding code and
+Path B's loader runtime (`MACOS`); the suites the job runs; or a changed line that names macOS in what else it reads
+(`MACOS_WORD`, `MACOS_READS`). Replayed over those pull requests that is about one in nine. Every push to main and
+manual run has the suites, and the gate accepts their absence from a pull request only.
+
+What this gives up: a change that breaks macOS without being about it (a bash 4 construct, a GNU-only option) is found
+on main, not on its pull request. Newer pushes cancel most runs on main, but the macOS legs of 40 of 120 runs finished
+in the two days before, about one an hour. Run the workflow by hand on a branch to have them before merging.
 
 ## The mrbbc job's cross-target legs
 

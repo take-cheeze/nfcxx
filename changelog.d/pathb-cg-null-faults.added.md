@@ -1,0 +1,1 @@
+- Path B: the code generator of our own (`tools/pathb-cg`) leaves null checks to the processor (`--null-faults`) and makes volatile loads in line, as the patched QBE does.

@@ -209,6 +209,8 @@ Limits:
 
 - One call per access, so volatile code is slow (a `movl` becomes a call and a return). Correctness first; an
   inline sequence would need QBE support (an instruction that is not eliminated), which it does not have.
+  (Since 2026-12-24 `scripts/pathb-ssa-qbe.rb` emits volatile loads as such an instruction, `vload`: docs/notes/pathb-ssa-qbe.md.
+  Stores still call the helpers, and so does this emitter.)
 - Volatile is not atomic and not a fence. The helper does one naturally aligned `mov` for sizes up to 8 bytes (x86-64,
   as C++ gives no more); the call is a compiler barrier for escaped memory only.
 - A copy of a whole volatile aggregate (`(copy N DST SRC)`) is not marked; it is a `memmove` call, which is not

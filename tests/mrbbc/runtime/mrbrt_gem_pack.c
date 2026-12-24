@@ -77,11 +77,7 @@ static int pack_next(const MStr *fmt, long *pos, PackDir *d) {
 }
 
 static const MStr *pack_fmt(const MV *fmt) {
-  char msg[160];
-  if (tag_of(fmt) != MRBBC_STR) {
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(fmt));
-    mrbbc_raise("TypeError", msg);
-  }
+  fmt = conv_arg(fmt, MRBBC_STR);
   return str_of(fmt);
 }
 
@@ -112,11 +108,7 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
       long have, width, pad;
       if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
       v = &ary_of(recv)->items[item++];
-      if (tag_of(v) != MRBBC_STR) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
-        mrbbc_raise("TypeError", msg);
-      }
+      v = conv_arg(v, MRBBC_STR);
       have = str_of(v)->len;
       width = d.star ? have + (d.ch == 'Z' ? 1 : 0) : d.count;
       if (have > width) have = width;
@@ -132,11 +124,7 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
       long len, line, i, at = 0;
       if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
       v = &ary_of(recv)->items[item++];
-      if (tag_of(v) != MRBBC_STR) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
-        mrbbc_raise("TypeError", msg);
-      }
+      v = conv_arg(v, MRBBC_STR);
       len = str_of(v)->len;
       line = !d.star && d.count == 0 ? 0 : (d.star || d.count < 3 ? 45 : d.count / 3 * 3);
       while (at < len) {
@@ -164,11 +152,7 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
       long nib, i;
       if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
       v = &ary_of(recv)->items[item++];
-      if (tag_of(v) != MRBBC_STR) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
-        mrbbc_raise("TypeError", msg);
-      }
+      v = conv_arg(v, MRBBC_STR);
       t = str_of(v);
       nib = d.star ? t->len : count;
       for (i = 0; i < nib; i += 2) {
@@ -199,11 +183,7 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
         int64_t cp;
         if (tag_of(v) == MRBBC_FLT) cp = (int64_t)flt_of(v);
         else if (tag_of(v) == MRBBC_INT) cp = int_of(v);
-        else {
-          char msg[160];
-          snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
-          mrbbc_raise("TypeError", msg);
-        }
+        else cp = int_arg(v);
         if (cp < 0 || cp > 0x10ffff) mrbbc_raise("RangeError", "pack(U): value out of range");
         mrbbc_str_append(&out, (const char *)u, utf8_encode(u, cp));
         continue;
@@ -233,11 +213,7 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
         if (tag_of(v) == MRBBC_INT) w = (uint64_t)int_of(v);
         else if (tag_of(v) == MRBBC_FLT) w = (uint64_t)(int64_t)flt_of(v);
         else if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "Array#pack of a Bignum is not lowered yet");
-        else {
-          char msg[160];
-          snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
-          mrbbc_raise("TypeError", msg);
-        }
+        else w = (uint64_t)int_arg(v);
         for (b = 0; b < d.size; b++) buf[d.big ? d.size - 1 - b : b] = (unsigned char)(w >> (8 * b));
       }
       mrbbc_str_append(&out, (const char *)buf, d.size);
@@ -402,7 +378,7 @@ void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt) {
   mrbbc_gc_enter(&frame, roots, 3);
   mv_fstore(&roots[0], *recv);
   mv_fstore(&roots[2], *fmt);
-  pack_fmt(&roots[2]);
+  mv_fstore(&roots[2], *conv_arg(&roots[2], MRBBC_STR));
   mv_fstore(&roots[1], new_ary_value(0));
   unpack_into(&roots[1], str_of(&roots[0]), str_of(&roots[2]), 0, NULL);
   mv_fstore(dst, roots[1]);

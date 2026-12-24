@@ -1,0 +1,1 @@
+[[1, 2], [6, 7], [6, 6, [:@@n], true], [4, 4, 4], ["Qv4", "Qv4"], ["Qv5", "Qv5"], [1, 2], [3], ["Bv8", "C"], ["class variable", nil], "uninitialized class variable @@none in CvA"]

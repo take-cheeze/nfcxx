@@ -38,3 +38,11 @@ var d = new Derived();
 log(d.v, d.other);
 log([...new Proxy([1, 2, 3], {})], Object.entries(new Proxy({ q: 1 }, {})).join(), new Proxy([1, 2, 3], {}).map(function (x) { return x + 1; }));
 log(Reflect.ownKeys(new Proxy({ a: 1, [Symbol.iterator]: 2 }, {})).length, Object.assign({}, new Proxy({ a: 1 }, {})).a);
+// an error's message looks at a proxy's target: no trap runs for it
+(function () {
+  'use strict';
+  var log = [], p = new Proxy({ a: 1 }, { deleteProperty() { return false; }, ownKeys() { log.push('ownKeys'); throw 1; }, getOwnPropertyDescriptor() { log.push('gopd'); } });
+  try { delete p.a; } catch (e) { console.log(e.constructor.name, log.length); }
+  var r = Proxy.revocable({}, {}); r.revoke();
+  console.log(new Proxy({ a: 1, b: [2] }, {}), new Proxy([1, 2], {}), r.proxy);
+})();

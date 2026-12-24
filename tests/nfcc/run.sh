@@ -44,6 +44,10 @@ long f(const struct stat *s) { return (long)s->st_atim.tv_sec; }
 EOF2
 check "gnu99 sees st_atim" pb -std=gnu99 -c "$tmp/st.c" -o "$tmp/st.o"
 check "default mode sees st_atim" pb -c "$tmp/st.c" -o "$tmp/st2.o"
+printf '#ifdef __STRICT_ANSI__\n#error strict\n#endif\n_Static_assert(__STDC_VERSION__ == VER, "version");\n' > "$tmp/ansi.c"
+check "default mode is gnu17 and not strict" pb -DVER=201710L -c "$tmp/ansi.c" -o "$tmp/ansi.o"
+check "gnu99 is not strict" pb -std=gnu99 '-D_Static_assert(a,b)=' -DVER=1 -c "$tmp/ansi.c" -o "$tmp/ansi.o"
+refuses "-std=c17 is strict" "strict" pb -std=c17 -DVER=201710L -c "$tmp/ansi.c" -o "$tmp/ansi.o"
 refuses "-std=c99 hides st_atim (as gcc)" "st_atim" pb -std=c99 -c "$tmp/st.c" -o "$tmp/st3.o"
 # A static function has internal linkage: two objects define `helper`, and the link finds one symbol each (mruby's libmruby has a static
 # inline mrb_type in every unit).
@@ -121,7 +125,7 @@ fi
 
 # gcc's default dialect is gnu17: glibc's _DEFAULT_SOURCE (clock_gettime and CLOCK_MONOTONIC, ssize_t from <stdint.h>-only
 # code, the POSIX.1-2008 declarations) is on without a -D. EDG's C mode defines _POSIX_SOURCE only, which turns the implied
-# default off; nfcc adds -D_DEFAULT_SOURCE for the gnu dialects (ASTro's runtime/precise_gc/gc.h needs both names).
+# default off; the gnu dialects are read without it (scripts/pathb-dump.rb) (ASTro's runtime/precise_gc/gc.h needs both names).
 cat > "$tmp/posix.c" <<'EOF2'
 #include <time.h>
 #include <sys/types.h>
@@ -401,6 +405,28 @@ for o in -ffreestanding -mno-sse -nostdinc; do
   nm "$tmp/chkf.o" | grep -qE '\babort\b|pathb_check' && bad "$o: no abort and no pathb_check" "$(nm "$tmp/chkf.o" | tr '\n' ' ')" || ok "$o: no abort and no pathb_check"
   objdump -d "$tmp/chkf.o" | grep -q ud2 && ok "$o: a failed check is ud2" || bad "$o: a failed check is ud2" "no ud2"
 done
+
+# A null check that the access behind it decides is left to the processor (SIGSEGV); the kernel's option keeps the check, and so
+# does an access that may be past the first page, or that is not made on every way (x86-64 Linux: docs/notes/pathb-ssa-qbe.md).
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+  cat > "$tmp/nul.c" <<'EOF2'
+struct s { int a, b; char far_away[8192]; int c; };
+int near_(struct s *p) { return p->a + p->b; }
+int far_(struct s *p) { return p->c; }
+int store(struct s *p) { p->b = 1; return 0; }
+int main(int c, char **v) {
+  struct s *volatile n = 0;
+  switch (v[1][0]) { case 'n': return near_(n); case 'f': return far_(n); case 's': return store(n); }
+  return 0;
+}
+EOF2
+  for o in "" -fno-delete-null-pointer-checks "-fno-delete-null-pointer-checks -fdelete-null-pointer-checks"; do
+    check "null checks build ($o)" pb -O2 $o "$tmp/nul.c" -o "$tmp/nul"
+    got=$(for a in n f s x; do ("$tmp/nul" $a; echo $?) 2>/dev/null; done | tr '\n' ' ')
+    case $o in -fno-delete-null-pointer-checks) want="134 134 134 0 " ;; *) want="139 134 139 0 " ;; esac
+    [ "$got" = "$want" ] && ok "null checks ($o): $got" || bad "null checks ($o)" "got $got, want $want"
+  done
+fi
 
 # __attribute__((used)) on a static function keeps it though nothing refers to it (the kernel's asm-offsets.c: `static void __used
 # common(void)`, whose asm statements kbuild reads from the assembly), and a weak definition is weak in the object, is kept though

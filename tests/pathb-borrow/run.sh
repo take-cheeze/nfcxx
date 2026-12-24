@@ -1583,4 +1583,7 @@ for src in tests/pathb-borrow/uninit_members/*.cpp; do
   echo "ok   $src (uninitialized members)"
   pass=$((pass + 1))
 done
+# The work grows with the size of a function, not with its square.
+ruby tests/pathb-borrow/scaling.rb || exit 1
+pass=$((pass + 1))
 echo "pass $pass fail 0"

@@ -283,12 +283,37 @@ static void test_realms() {
   S.unpin(pin);
 }
 
+static void test_embedding() {
+  State S;
+  setup(S);
+  Ref o(S, S.object());
+  run(S, "Object.defineProperty(Object.prototype, 'trap', { set() { throw 1 }, configurable: true })");
+  CHECK(S.define(o.get(), "__proto__", Value::number(1)) && S.define(o.get(), "trap", Value::number(2), false) && S.keys(o.get()).size() == 1, "define makes own properties");
+  S.set_global("o", o.get());
+  CHECK(run(S, "delete Object.prototype.trap; o.trap + JSON.stringify(o)") == "2{\"__proto__\":1}", "and they are there");
+  CHECK(run(S, "class P {}; var kinds = [{}, Object.create(null), new P, new Map, new Proxy({}, {}), [], P]; 1") == "1", "kinds");
+  std::string plain;
+  Value kinds = S.get_global("kinds"), v;
+  for (int i = 0; i < 7; i++) plain += S.get_index(kinds, i, &v) && S.plain_object(v) ? '1' : '0';
+  CHECK(plain == "1100000", "plain_object: %s", plain.c_str());
+  Result a = S.exec("1 +"), b = S.exec("new Function('1 +')");
+  CHECK(!a.ok() && a.parse_error && !b.ok() && !b.parse_error && b.exc_type == "SyntaxError", "parse_error");
+  std::string jobs;
+  S.job_error = [&](const Result& r) { jobs += r.exc_type + ";"; };
+  run(S, "queueMicrotask(() => { null.x }); queueMicrotask(() => { throw new RangeError }); 1");
+  CHECK(jobs == "TypeError;RangeError;", "job_error: %s", jobs.c_str());
+  HostClass cls;
+  S.set_global("h", S.host_object(&cls, nullptr, o.get()));
+  CHECK(run(S, "Object.getPrototypeOf(h) === o") == "true", "host_object's prototype");
+}
+
 int main() {
   test_values();
   test_natives();
   test_host_objects();
   test_limits();
   test_realms();
+  test_embedding();
   if (failures) {
     printf("%d of %d checks failed\n", failures, checks);
     return 1;

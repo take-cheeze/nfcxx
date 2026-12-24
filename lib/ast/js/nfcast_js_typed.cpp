@@ -310,7 +310,7 @@ FN(buffer_slice) {
   if (static_cast<double>(r->bytes.size()) < n) return S.error("TypeError", "The species constructor returned a too small ArrayBuffer");
   if (b->detached) return S.error("TypeError", "The ArrayBuffer was detached");
   std::size_t have = b->bytes.size(), f = static_cast<std::size_t>(from);
-  if (f < have) memcpy(r->bytes.data(), b->bytes.data() + f, std::min(static_cast<std::size_t>(n), have - f));
+  if (f < have && n > 0) memcpy(r->bytes.data(), b->bytes.data() + f, std::min(static_cast<std::size_t>(n), have - f));
   return NRes::ret(made);
 }
 
