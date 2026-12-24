@@ -763,8 +763,9 @@ end
 class FlatInline < FlatPass
   attr_accessor :max_callee, :max_growth, :max_caller, :big_caller, :tiers, :tiny, :scope_facts, :max_depth
   # --unit-budgets and --drop-imported: the number of a function's name -> its unit (1 more than the file's), -1 for a copy
-  # of another unit's function; nil without either. budgets: the growth budget is each unit's own.
-  attr_accessor :units, :budgets
+  # of another unit's function, 0 for a function that several units have; nil without either. shares: the number of such a
+  # function's name -> its units. budgets: the growth budget is each unit's own.
+  attr_accessor :units, :shares, :budgets
 
   def initialize(ir)
     super(ir)
@@ -773,6 +774,7 @@ class FlatInline < FlatPass
     @max_caller = 0
     @big_caller = 0
     @units = nil
+    @shares = []
     @budgets = false
     @unit = 0
     @local_only = false
@@ -1296,7 +1298,10 @@ class FlatInline < FlatPass
 
     return false if @max_caller > 0 && @caller_size + g.cost > @max_caller
     # the first phase takes only the calls inside a unit (run)
-    return false if @local_only && (@units[g.sym] || 0) != @unit
+    if @local_only
+      u = @units[g.sym] || 0
+      return false if u != @unit && u != 0
+    end
     # --big-caller: a caller over it takes only tiny callees and those that must be inlined (pathb-ir-opt.rb, $inline_big_caller)
     return false if @big_caller > 0 && @caller_size > @big_caller && g.cost > @tiny && !h.always && !body_facts(g).asm
 
@@ -1975,6 +1980,8 @@ class FlatInline < FlatPass
 
         u = units[f.sym] || 0
         sizes[u] = (sizes[u] || 0) + f.count if u >= 0
+        # a function that several units have is a part of each one's size
+        (@shares[f.sym] || []).each { |v| sizes[v] = (sizes[v] || 0) + f.count }
       end
       sizes.each { |n| limits << (n || 0) * @max_growth }
     end
@@ -3326,7 +3333,16 @@ def flat_main(argv)
       pass.budgets = true
       File.read(a[15..-1]).split("\n").each do |l|
         t = l.index("\t")
-        pass.units[ir.number_of(l[(t + 1)..-1])] = l[0, t].to_i + 1 if t
+        next unless t
+
+        k = ir.number_of(l[(t + 1)..-1])
+        of = l[0, t].split(",").map { |x| x.to_i + 1 }
+        if of.length > 1
+          pass.units[k] = 0
+          pass.shares[k] = of
+        else
+          pass.units[k] = of[0]
+        end
       end
     elsif a == "--report" then report = true
     elsif a.start_with?("--max-depth=") then pass.max_depth = a[12..-1].to_i

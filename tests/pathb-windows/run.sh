@@ -7,8 +7,11 @@
 # status is "as gcc" (a long of 4 bytes, no weak null references ...), and one that g++ does not build is not applicable. What is
 # left must be in tests/pathb-windows/known.txt (NAME, what happens, why) or it fails.
 #
-# Usage: tests/pathb-windows/run.sh [--shared] [NAME ...]     NAME: a part of a case's path
+# Usage: tests/pathb-windows/run.sh [--shared] [--lto=full|parts|thin] [NAME ...]     NAME: a part of a case's path
 #   --shared   link against MinGW's DLLs (libstdc++-6.dll ...) instead of -static
+#   --lto=MODE link-time optimization (docs/notes/pathb-lto.md): the units, and one more so that a program of one unit is
+#              merged too, are compiled with --lto and linked by scripts/pathb-lto.rb --run. A program whose units were not
+#              merged fails.
 #   JOBS=N, WINE=wine, NFCXX_PATHB_AS=gas|qbe-as (scripts/pathb-cc.rb), KEEP=DIR (the objects and logs)
 # SKIP (exit 0) without MinGW-w64 (apt-get install g++-mingw-w64-x86-64-posix), Wine (wine64) or the Path B front end with its
 # mingw64 target. PATHB_WINDOWS_REQUIRE=1 (CI, .github/workflows/pathb-windows.yml): a failure instead.
@@ -26,6 +29,7 @@ for w in wine wine64 /usr/lib/wine/wine64; do [ -n "$wine" ] || ! command -v "$w
 [ -x build/pathb/cmake/bin/cpfe ] && [ -x build/qbe/qbe ] || skip "no Path B front end or QBE (scripts/setup-pathb.sh, scripts/setup-qbe.sh)"
 
 shared=0; [ "${1:-}" = --shared ] && { shared=1; shift; }
+lto=; case "${1:-}" in --lto=full | --lto=parts | --lto=thin) lto=${1#--lto=}; shift ;; --*) echo "run.sh: unknown option $1" >&2; exit 2 ;; esac
 tmp=${KEEP:-$(mktemp -d)}; mkdir -p "$tmp"; tmp=$(cd "$tmp" && pwd)
 prefix=$tmp/wineprefix
 # a minimal environment: see tests/poly/win32.sh
@@ -54,6 +58,14 @@ if [ $shared = 1 ]; then
   done
 fi
 
+cc=(scripts/pathb-cc.rb --target=mingw64) ld=($cxx)
+if [ -n "$lto" ]; then
+  cc+=(--lto); ld=(ruby scripts/pathb-lto.rb --run -- $cxx)
+  export NFCXX_LTO_VERBOSE=1 NFCXX_LTO_PARTITIONS=0
+  [ "$lto" = parts ] && export NFCXX_LTO_PARTITIONS=3 NFCXX_LTO_PART_MIN=1
+  [ "$lto" = thin ] && export NFCXX_LTO_MODE=thin
+fi
+
 known() { awk -F'|' -v n="$1" '!/^#/ && $1 ~ "^" n " *$" { print $2 "|" $3 }' tests/pathb-windows/known.txt; }
 
 # one <case.cpp or directory of units>: prints one result line
@@ -68,8 +80,13 @@ one() {
   for f in "${srcs[@]}"; do
     o=$d/$(basename "$f" .cpp).o; objs+=("$o")
     # shellcheck disable=SC2086
-    scripts/pathb-cc.rb --target=mingw64 $std $fl -c "$f" -o "$o" > "$o.log" 2>&1 || { why="not compiled: $(grep -m1 -iE 'error|refus|cannot' "$o.log" | cut -c1-160)"; break; }
+    "${cc[@]}" $std $fl -c "$f" -o "$o" > "$o.log" 2>&1 || { why="not compiled: $(grep -m1 -iE 'error|refus|cannot' "$o.log" | cut -c1-160)"; break; }
   done
+  if [ -n "$lto" ]; then
+    printf 'extern "C" int nfcxx_lto_other(int x) { return x + 1; }\n' > "$d/lto_other.cpp"; objs+=("$d/lto_other.o")
+    # shellcheck disable=SC2086
+    "${cc[@]}" $std $fl -c "$d/lto_other.cpp" -o "$d/lto_other.o" > "$d/lto_other.log" 2>&1 || why="${why:-the second unit is not compiled}"
+  fi
   # a C unit is the other side of the calling convention: MinGW's gcc compiles it
   if [ -d "$t" ]; then
     for f in "$t"/*.c; do
@@ -79,10 +96,20 @@ one() {
     done
   fi
   if [ -z "$why" ]; then
-    if $cxx "${objs[@]}" ${link[@]+"${link[@]}"} -o "$d/p.exe" "$ldrt" -latomic -lquadmath 2> "$d/ld.log"; then
+    if "${ld[@]}" "${objs[@]}" ${link[@]+"${link[@]}"} -o "$d/p.exe" "$ldrt" -latomic -lquadmath 2> "$d/ld.log"; then
+      # --lto: the units were merged, but for a kind of unit that the merge leaves alone (it links by its own code)
+      if [ -n "$lto" ] && { grep -qE 'did not compile|not done|failed' "$d/ld.log" ||
+         ! grep -qE ': (merged|compiled with its imports)$|left as it is \((a file-scope asm|an ifunc)' "$d/ld.log"; }; then
+        echo "FAIL     $name: not merged: $(grep -m1 -E 'did not compile|not done|failed|left as' "$d/ld.log" | cut -c1-200)"; rm -f "$d"/*.exe; return 0
+      fi
       run_wine "$d/p.exe" > "$d/out" 2> "$d/err"; got=$?
       [ $got = $want ] && { echo "ok       $name"; rm -f "$d"/*.exe; return 0; }
       why="exit $got, EXPECT $want"
+      # --lto: the same objects by their own code are the first thing to compare with
+      if [ -n "$lto" ] && $cxx "${objs[@]}" ${link[@]+"${link[@]}"} -o "$d/plain.exe" "$ldrt" -latomic -lquadmath 2> /dev/null; then
+        run_wine "$d/plain.exe" > "$d/pout" 2>&1; k=$?
+        [ $k = $got ] || { echo "FAIL     $name: $why; the same objects without the link step's optimization give $k"; rm -f "$d"/*.exe; return 0; }
+      fi
     else
       why="link: $(grep -m1 -oE 'undefined reference.*|multiple definition.*' "$d/ld.log")"
     fi
