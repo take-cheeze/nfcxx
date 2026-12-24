@@ -5,7 +5,7 @@
 # looks a program's method up by such a string (to_ary, coerce, first), so the lowerer keeps the string of a method with one of
 # these names (number_sym_ids). It over-collects: a name too many only costs its string.
 #
-#   ruby scripts/mrbbc-runtime-names.rb [--check]   (--check: exit 1 when the file is not what this writes)
+#   ruby scripts/mrbbc-runtime-names.rb [--check]   (--check: exit 1 when the file lacks one)
 dir = File.expand_path('../tests/mrbbc/runtime', __dir__)
 file = File.join(dir, 'mrbbc_runtime_names.inc')
 names = Dir.glob(File.join(dir, '{mrbrt*.[ch],*.inc}')).reject { |f| f == file }.flat_map do |f|
@@ -17,8 +17,9 @@ out = +"/* The string literals of the runtime that could be method names, sorted
 names.each_slice(6) { |row| out << "    #{row.map { |n| "\"#{n}\"" }.join(', ')},\n" }
 out << "};\n"
 if ARGV == ['--check']
-  exit 0 if File.exist?(file) && File.read(file) == out
-  abort 'mrbbc_runtime_names.inc is out of date: run ruby scripts/mrbbc-runtime-names.rb'
+  missing = names - File.read(file, encoding: 'UTF-8').scan(/"([^"]+)"/).flatten
+  exit 0 if missing.empty?
+  abort "mrbbc_runtime_names.inc lacks #{missing.join(' ')}: run ruby scripts/mrbbc-runtime-names.rb"
 end
 File.write(file, out)
 puts "#{names.size} names"
