@@ -4,3 +4,4 @@
   `js_context` and the `JSValue` functions. Script-owned C++ objects are released by a collection, not as soon as nothing
   refers to them; error messages are worded as V8's. nfcast-js gained `State::define`, `State::plain_object`,
   `State::job_error`, `Result::parse_error` and a prototype for `State::host_object`.
+  nfcast-js itself now builds with nfcxx, on both back ends.

@@ -1135,7 +1135,8 @@ None of these is covered by a test unless stated.
 - JavaScript: no sandbox (no time or memory limit), no modules, no timers, no
   `console`, no `Intl`; a script can read the clock (`Date.now()`, `performance`), and `Atomics.wait` is refused (`TypeError`: there
   is nothing to wake it; tested). JavaScript calls do not use the C stack; calls that go through C++ (a bound function that evaluates
-  again) may take 1 MiB of it, counted from where the host entered. Runaway recursion is a `RangeError`, not a crash (tested). Arrays longer than 2^24 elements refuse the deep copy (tested). Unhandled promise
+  again) may take 1 MiB of it, counted from where the host entered (`NFCPOLY_JS_STACK_SIZE`; `tests/poly/run.sh` gives Path B, whose
+  frames are larger, 6 MiB). Runaway recursion is a `RangeError`, not a crash (tested). Arrays longer than 2^24 elements refuse the deep copy (tested). Unhandled promise
   rejections are silent. The `Atomics` operations give the right results for every element size on both back ends (tested); that
   they are atomic between threads is untested (nothing here runs a second thread).
 - Path B (`NFCXX_PATH=b`) was not tried. The Python backend needs the development files of CPython and is skipped without them.

@@ -28,6 +28,12 @@ namespace {
 namespace js = nfcast::js;
 struct JsLang;
 
+// The C stack a script may take through bound functions that evaluate again. A build with larger frames (Path B's QBE gives
+// every spilled value a slot of its own; the sanitizers) needs more for the same nesting.
+#ifndef NFCPOLY_JS_STACK_SIZE
+#define NFCPOLY_JS_STACK_SIZE (1024 * 1024)
+#endif
+
 struct JsObj {  // the data of a bound class instance
   ClassInfo* ci;
   void* p;
@@ -169,7 +175,7 @@ struct JsLang : Lang {
 
   explicit JsLang(Impl* i) : Lang(i), state(new js::State), S(*state) {
     S.jobs_on_return = false;       // see run_jobs
-    S.max_c_stack = 1024 * 1024;    // a bound function may eval again: each nesting takes C stack
+    S.max_c_stack = NFCPOLY_JS_STACK_SIZE;
     js::Result r = S.exec(kBootstrap, "nfcpoly-bootstrap");
     if (!r.ok()) throw Error("nfcpoly: the JavaScript bootstrap failed: " + r.message);
     helpers = js::Ref(S, r.value);

@@ -1038,7 +1038,7 @@ static inline bool elem_from(StateImpl& I, const Value& x, const Value& y, const
 
 bool StateImpl::run() {
 #if defined(__GNUC__)
-  static const void* const kNext[] = {
+  static void* const kNext[] = {
 #define X(n) &&L_OP_##n,
       NFCAST_JS_OPS(X)
 #undef X

@@ -59,6 +59,7 @@ for be in $backends; do
       js)
         # \p{...} in regular expressions takes naraku's tables, when the submodule is checked out
         [ ! -f "$naraku" ] || { defs+=(-DNFCAST_JS_NARAKU); incs+=(-I 3rd/naraku); }
+        [ $be != pathb ] || defs+=(-DNFCPOLY_JS_STACK_SIZE=$((6 * 1024 * 1024)))
         defs+=(-DTEST_JS); incs+=(-I lib/ast/js); srcs+=(lib/poly/nfcpoly_js.cpp lib/ast/js/*.cpp); built+=(js) ;;
       python)
         if command -v python3-config >/dev/null && pyinc=$(python3-config --includes 2>/dev/null) && pylib=$(python3-config --ldflags --embed 2>/dev/null) &&
