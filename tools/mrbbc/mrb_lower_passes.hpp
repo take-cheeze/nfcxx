@@ -301,6 +301,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       }
     }
     if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_SSEND) && sym_at(irep, in.args[1], in.pc) == "URI") sh.uses_uri = true;
+    if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST) && sym_at(irep, in.args[1], in.pc) == "WeakRef") sh.weakref = true;
     if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST) && sym_at(irep, in.args[1], in.pc) == "Enumerable") sh.enumerable = true;
     if (in.op == mrb::OP_GETCONST && sym_at(irep, in.args[1], in.pc) == "Struct") sh.structs = true;
     if (in.op == mrb::OP_GETCONST && sym_at(irep, in.args[1], in.pc) == "Enumerator") sh.enumerator = true;
@@ -3541,6 +3542,9 @@ bool file_io_read(const std::string &name) {
                                               "pos=",    "seek",     "size", "read", "readline", "each_line", "getc"};
   return names.count(name) != 0;
 }
+// Whether the lookup of the name may answer a number of the runtime's own: file_io_read's, or in a program with WeakRefs the call
+// a WeakRef passes to its object (weakref_id, mrbrt.c)
+bool runtime_id(const Shared &sh, const std::string &name) { return sh.weakref || file_io_read(name); }
 
 // A self call of a name in a method of a class binds to the one method of that name in the program
 // with no lookup, when every condition below holds (the proof; the code is the caller's `id` set to the method's number):
@@ -5555,7 +5559,7 @@ std::vector<std::pair<int, std::string>> owner_call_arms(const Shared &sh, const
   if (mruby_builtin_name(name) || core_extra_method(name, n) >= 0) return {};
   if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0 || sh.top.count(name) != 0) return {};
   if (sh.methods_named.count("method_missing") != 0 || sh.native_names.count("method_missing") != 0) return {};
-  if (file_io_read(name)) return {};
+  if (runtime_id(sh, name)) return {};
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return {};
   }

@@ -1385,15 +1385,19 @@ VALUE rb_obj_alloc(VALUE klass) {
   mrbbc_alloc(&dst, &k);
   return val(dst);
 }
-VALUE rb_class_new_instance(int argc, const VALUE *argv, VALUE klass) {
-  VALUE obj = rb_obj_alloc(klass);
-  MV o = mv(obj);
-  if (mrbbc_find_any(&o, "initialize", argc, 0) >= 0 || argc > 0) rb_funcallv(obj, rb_intern("initialize"), argc, argv);
-  return obj;
-}
 void rb_obj_call_init(VALUE obj, int argc, const VALUE *argv) {
   MV o = mv(obj);
+  if (argc == 1 && mrbbc_find_any(&o, "initialize", argc, 0) < 0 && RTEST(rb_obj_is_kind_of(obj, rb_eException))) {
+    MV m = mv(argv[0]); /* Exception#initialize, the runtime's own (as rb_exc_new_str) */
+    mrbbc_setiv(&o, "mesg", &m);
+    return;
+  }
   if (mrbbc_find_any(&o, "initialize", argc, 0) >= 0 || argc > 0) rb_funcallv(obj, rb_intern("initialize"), argc, argv);
+}
+VALUE rb_class_new_instance(int argc, const VALUE *argv, VALUE klass) {
+  VALUE obj = rb_obj_alloc(klass);
+  rb_obj_call_init(obj, argc, argv);
+  return obj;
 }
 VALUE rb_module_new(void) { return rb_class_new_instance(0, NULL, rb_cModule); }
 /* (an anonymous class or module: the id only says what CRuby's caller will name it) */

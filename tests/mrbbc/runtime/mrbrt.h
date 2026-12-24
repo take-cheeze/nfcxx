@@ -381,6 +381,8 @@ void mrbbc_method_missing_kw(MV *ret, const MV *argv, MV *blk, long argc, long k
 #define MRBBC_FILE_IO_ID_BASE (1 << 28)
 /* An alias of a builtin method (mrbbc_alias): the id is this + an index of the runtime's table of the old names. */
 #define MRBBC_ALIAS_ID_BASE ((1 << 28) + (1 << 16))
+/* A call that a WeakRef passes to its object: the id is this + an index of the runtime's table of the names. */
+#define MRBBC_WEAKREF_ID_BASE (1 << 29)
 /* A hook reads its arguments before it writes *ret: ret may be argv[0] (a lowered call passes its registers, R[a] its
  * receiver and its result). */
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);

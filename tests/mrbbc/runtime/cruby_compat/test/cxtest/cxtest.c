@@ -234,6 +234,9 @@ static VALUE counter_make(VALUE klass, VALUE n) {
   return obj;
 }
 
+/* an exception that C makes with its class's new (Oj's parse errors) */
+static VALUE cx_new_error(VALUE self, VALUE klass, VALUE text) { return rb_class_new_instance(1, &text, klass); }
+
 /* ---- a plain class with attributes and constants ---- */
 static VALUE point_init(VALUE self, VALUE x, VALUE y) {
   rb_iv_set(self, "@x", x);
@@ -387,6 +390,7 @@ void Init_cxtest(void) {
   rb_define_module_function(mCx, "block_wrap", cx_block_wrap, 1);
   rb_define_module_function(mCx, "block_raise", cx_block_raise, 1);
   rb_define_module_function(mCx, "iterate", cx_iterate, 1);
+  rb_define_module_function(mCx, "new_error", cx_new_error, 2);
   rb_define_module_function(mCx, "make_proc", cx_make_proc, 1);
   rb_define_module_function(mCx, "catch_it", cx_catch_it, 1);
   rb_define_module_function(mCx, "throw_it", cx_throw_it, 2);

@@ -1486,17 +1486,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.vcall_taken = va != nullptr;
       const std::set<int> *only = c.cf_insn == &in ? &c.cf_keep : nullptr;
       std::set<int> direct_only;
-      if (!only && direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode) {
+      if (!only && direct_m >= 0 && !native && !runtime_id(sh, name) && !g_module_mode) {
         direct_only.insert(direct_m);
         only = &direct_only;
       }
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
                                                        only);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
-      if ((native || file_io_read(name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
+      if ((native || runtime_id(sh, name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
-      } else if (!(direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode &&
+      } else if (!(direct_m >= 0 && !native && !runtime_id(sh, name) && !g_module_mode &&
                    method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }
@@ -1998,7 +1998,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval " + call + ")");
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
-      } else if (!(direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode &&
+      } else if (!(direct_m >= 0 && !native && !runtime_id(sh, name) && !g_module_mode &&
                    method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }
@@ -2026,7 +2026,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       }
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
-      } else if (!(direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode &&
+      } else if (!(direct_m >= 0 && !native && !runtime_id(sh, name) && !g_module_mode &&
                    method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }

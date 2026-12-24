@@ -1914,6 +1914,7 @@ static void gc_list_object(void *p);
 
 /* WeakRef.new(target): dst is a new weak reference to target. A weak reference to a C frame's stack object is refused: the
  * collector never frees one, so nothing would clear the reference. */
+static int weakref_made; /* a WeakRef exists (the method finders look for one only then) */
 void mrbbc_weakref_new(MV *dst, const MV *target) {
   MWeakRef *r = malloc(sizeof *r);
   if (r == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
@@ -1927,6 +1928,7 @@ void mrbbc_weakref_new(MV *dst, const MV *target) {
     free(r);
     mrbbc_raise("ArgumentError", "a WeakRef to an object held by a C frame");
   }
+  weakref_made = 1;
   mrbbc_foreign_new_marked(dst, weak_domain, r, weak_release, weak_mark);
   if (r->weak) {
     void *p = ptr_of(target);
@@ -4833,9 +4835,14 @@ static void kernel_output_run(MV *dst, MV *argv, long argc, long kw, const char 
   if (!mrbbc_unwinding()) rc_fput(dst, nil_value());
 }
 
+static int weakref_id(const MV *recv, const char *name, long argc, long kw);
 static int find_send_from(const MV *caller, const MV *recv, const char *name, long argc, long kw) {
   MDef buf;
   const MDef *d = NULL;
+  if (weakref_made) {
+    const int id = weakref_id(recv, name, argc, kw);
+    if (id >= 0) return id;
+  }
   if (tag_of(recv) == MRBBC_OBJ) {
     d = find_obj_sdef(recv, name, &buf);
     if (d == NULL) d = find_chain_of(recv, obj_of(recv)->cls, name, &buf);
@@ -17860,6 +17867,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         break;
       }
       if (mixin_to_a(dst, recv)) return;
+      if (tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE && tag_of(recv) != MRBBC_TIME && tag_of(recv) != MRBBC_FOREIGN) no_method("to_a", recv);
       if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "to_a is lowered for an Array, a Hash and an Integer Range only");
       mrbbc_gc_enter(&frame, roots, 3);
       rc_fput(&roots[0], *recv);
@@ -17975,6 +17983,8 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         r = int_value(status_raw(recv)); /* Process::Status#to_i: the wait status */
       } else {
         char msg[160];
+        /* (a program rescues this for a value that is no number: ActiveModel's Type::Integer casts with `to_i rescue nil`) */
+        if (tag_of(recv) != MRBBC_CPX && tag_of(recv) != MRBBC_TIME && tag_of(recv) != MRBBC_FOREIGN) no_method("to_i", recv);
         snprintf(msg, sizeof msg, "to_i of %s is not lowered yet", class_name(recv));
         mrbbc_raise("NotImplementedError", msg);
       }
@@ -20320,6 +20330,10 @@ int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
   MDef buf;
   MClass *start = object_cls();
   const MDef *d;
+  if (weakref_made) {
+    const int id = weakref_id(recv, name, argc, kw);
+    if (id >= 0) return id;
+  }
   if (tag_of(recv) == MRBBC_CLS) {
     const MDef *s = find_sdef_chain(cls_of(recv), name, &buf);
     if (s != NULL) return check_arity(s, argc, kw);
@@ -23088,6 +23102,27 @@ static int weakref_forward(MV *ret, MV *argv, MV *blk, long argc, long kw, const
   return 1;
 }
 
+/* The method finders' answer for a WeakRef and a name that the object it refers to answers: a number of the runtime's own (one for
+ * each name), whose call is weakref_forward's. Else -1. A dead reference's call raises its RefError. */
+static const char **weakref_names;
+static int weakref_name_n;
+static int weakref_id(const MV *recv, const char *name, long argc, long kw) {
+  MV target, ref;
+  int i;
+  if (tag_of(recv) != MRBBC_OBJ || name == NULL || obj_of(recv)->cls != builtin_cls(BC_WEAKREF)) return -1;
+  if (argc == 0 && (strcmp(name, "__getobj__") == 0 || strcmp(name, "weakref_alive?") == 0)) return -1;
+  weakref_ref(&ref, recv, name);
+  if (mrbbc_weakref_get(&target, &ref) && mrbbc_find_any(&target, name, argc, kw) < 0 &&
+      (class_of_value(&target) == NULL || core_shape(class_of_value(&target), name) == NULL))
+    return -1;
+  for (i = 0; i < weakref_name_n; i++)
+    if (strcmp(weakref_names[i], name) == 0) return MRBBC_WEAKREF_ID_BASE + i;
+  weakref_names = realloc((void *)weakref_names, sizeof *weakref_names * (size_t)(weakref_name_n + 1));
+  if (weakref_names == NULL) abort();
+  weakref_names[weakref_name_n] = persist_name(name);
+  return MRBBC_WEAKREF_ID_BASE + weakref_name_n++;
+}
+
 /* A send no method and no builtin call of the lowering answers: the core method's __super__ method (closed_world_prelude.rb), else
  * NoMethodError. A __core__ call of the name comes from that method, so it is the error. */
 void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char *name) {
@@ -24676,8 +24711,11 @@ static __attribute__((noinline)) void native_user_call_rest(int id, MV *ret, MV 
     if (module_hook != NULL && id >= 0) module_hook(id, ret, argv, blk, argc, 0);
     return;
   }
+  if (id >= MRBBC_WEAKREF_ID_BASE) {
+    if (weakref_forward(ret, argv, blk, argc, 0, weakref_names[id - MRBBC_WEAKREF_ID_BASE])) return;
+  }
 #if MRBBC_LIBUV
-  if (id >= MRBBC_FILE_IO_ID_BASE && file_io_call(id, ret, argv, blk, argc)) return;
+  if (id >= MRBBC_FILE_IO_ID_BASE && id < MRBBC_WEAKREF_ID_BASE && file_io_call(id, ret, argv, blk, argc)) return;
 #endif
   if (id >= MRBBC_ALIAS_ID_BASE && (size_t)(id - MRBBC_ALIAS_ID_BASE) < alias_n) {
     alias_builtin_call(alias_names[id - MRBBC_ALIAS_ID_BASE], ret, argv, blk, argc);
@@ -24699,6 +24737,7 @@ void mrbbc_native_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, lo
     if (id >= 0) module_hook(id, ret, argv, blk, argc, kw);
     return;
   }
+  if (id >= MRBBC_WEAKREF_ID_BASE && kw && weakref_forward(ret, argv, blk, argc, kw, weakref_names[id - MRBBC_WEAKREF_ID_BASE])) return;
   if (id >= MRBBC_ALIAS_ID_BASE && (size_t)(id - MRBBC_ALIAS_ID_BASE) < alias_n && tag_of(&argv[0]) == MRBBC_CLS &&
       strcmp(alias_names[id - MRBBC_ALIAS_ID_BASE], "new") == 0) {
     class_new_call(ret, argv, blk, argc, kw);  /* initialize takes the keywords */
@@ -31462,7 +31501,7 @@ void mrbbc_concat(MV *dst, const MV *recv, const MV *other) {
   MrbbcGCFrame frame;
   long i, n;
   if (tag_of(recv) == MRBBC_STR) { mrbbc_append(dst, recv, tag_of(other) == MRBBC_INT ? other : conv_arg(other, MRBBC_STR)); return; }
-  if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "concat of this receiver is not lowered yet");
+  if (tag_of(recv) != MRBBC_ARY) no_method("concat", recv);
   other = conv_arg(other, MRBBC_ARY);
   check_mutable(recv);
   mrbbc_gc_enter(&frame, roots, 3);
@@ -41037,6 +41076,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       MV out, slice;
       int mark;
       int64_t k;
+      if (tag_of(recv) == MRBBC_OBJ || tag_of(recv) == MRBBC_CLS) no_method("each_slice", recv);
       if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "each_slice of this receiver is not lowered yet");
       arg = conv_arg(arg, MRBBC_INT);
       k = int_of(arg);
@@ -41061,6 +41101,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       MV out, slice;
       int mark;
       int64_t k;
+      if (tag_of(recv) == MRBBC_OBJ || tag_of(recv) == MRBBC_CLS) no_method("each_cons", recv);
       if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "each_cons of this receiver is not lowered yet");
       arg = conv_arg(arg, MRBBC_INT);
       k = int_of(arg);
@@ -42325,7 +42366,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
         mrbbc_gc_leave(&frame);
         return;
       }
-      mrbbc_raise("NotImplementedError", "concat of this receiver is not lowered yet");
+      no_method("concat", recv);
     }
     case MRBBC_X_EXCEPT:
     case MRBBC_X_SLICE:
@@ -49057,7 +49098,7 @@ void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *na
     /* eql?: a Time's instant; the builtin values' (key_eql: the same class and value, an Array's elements eql?) */
     switch (tag_of(recv)) {
       case MRBBC_TIME: case MRBBC_INT: case MRBBC_FLT: case MRBBC_BIG: case MRBBC_STR: case MRBBC_SYM: case MRBBC_NIL:
-      case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_ARY: case MRBBC_RANGE: case MRBBC_CPX:
+      case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_ARY: case MRBBC_RANGE: case MRBBC_CPX: case MRBBC_HASH: case MRBBC_OBJ: case MRBBC_CLS:
         rc_fput(dst, bool_value(key_eql(recv, &argv[1])));
         return;
       default:

@@ -111,6 +111,12 @@ show('block wrap') { r = []; Cx.block_wrap([1, 2]) { |x| r << x }; r }
 show('block wrap break') { Cx.block_wrap([1, 2, 3]) { |x| break [:out, x] if x == 20 } }
 show('block raise') { Cx.block_raise([1, 2, 3]) }
 show('iterate') { Cx.iterate([3, 1, 2]) }
+class OwnInit < StandardError
+  def initialize(text) = super("own #{text}")
+end
+class NoInit < ArgumentError; end
+show('new error') { [ArgumentError, NoInit, OwnInit].map { |k| e = Cx.new_error(k, 'bad'); [e.class, e.message] } }
+show('raise new error') { raise Cx.new_error(NoInit, 'worse') }
 pr = Cx.make_proc(10)
 show('proc call') { [pr.call(5), pr.call, pr.arity, pr.lambda?] }
 show('proc as block') { [1, 2].map(&pr) }

@@ -662,6 +662,7 @@ struct Shared {
   bool enumerator = false;                       // the program names Enumerator (Enumerator.new(size) { })
   bool enumerator_new = false;                   // inside the other arm of such a new
   bool uses_uri = false;                         // the program reads the constant URI or calls URI(...) (uri_method)
+  bool weakref = false;                        // the program names WeakRef: a WeakRef's call of a name is the runtime's (runtime_id)
   std::map<const mrb::Irep *, const mrb::Irep *> block_method;  // a block body -> the method body it is made in (at any depth)
   std::set<const mrb::Irep *> method_blocks;     // the block bodies a method makes directly (their creator is the method)
   std::map<const mrb::Irep *, int> depth;        // a block body -> the number of blocks it is in (1: made by a non-block)
