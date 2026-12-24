@@ -1,0 +1,626 @@
+// The instruction selection for x86-64 (the walk is isel.h's).
+#include "isel.h"
+
+namespace cg {
+
+namespace {
+
+// (what is this near to a symbol is in reach where the symbol is: the code model's rule)
+inline bool near(int64_t v) { return v > -(1 << 24) && v < (1 << 24); }
+
+constexpr Sel::Regs Sysv{RAX, XMM0, RDI, RAX, {RAX, RDX}, {RDI, RSI}, bit(RDI) | bit(RSI) | bit(RCX), true, 176};
+
+struct X64Sel : Sel {
+  X64Sel(Module &mod, Fn &fn, Pool &p) : Sel(mod, fn, p, &Mx64) { rg = &Sysv; }
+
+  // ---- addresses
+
+  bool addr(Ref r, Mem &a, int scale, int depth, bool low) {
+    if (r < 0) {
+      const Con &c = f.con[~r];
+      if (c.sym < 0) {
+        int64_t v;
+        if (low) v = (int32_t)((uint32_t)a.disp + (uint32_t)c.v * (uint32_t)scale);
+        else if (__builtin_mul_overflow(c.v, (int64_t)scale, &v) || __builtin_add_overflow(v, a.disp, &v) || !i32(v)) return false;
+        a.disp = v;
+        return true;
+      }
+      if (scale != 1 || a.sym >= 0 || a.base || a.index || a.slot >= 0 || c.thread || (c.ext && !m.opt.abs) || !near(a.disp + c.v)) return false;
+      a.sym = c.sym;
+      a.disp += c.v;
+      return true;
+    }
+    if (a.sym >= 0) return false;
+    if (obj[r] >= 0 && scale == 1 && a.slot < 0 && !a.base) {
+      a.slot = obj[r];
+      return true;
+    }
+    Ins *d = obj[r] >= 0 ? nullptr : def(r);
+    if (d && depth < 6 && (low || d->cls == L)) {
+      Mem save = a;
+      int64_t k;
+      if (d->op == Add && (f.isnum(d->b) || foldable(r, d))) {
+        // (the constant first: it needs no room)
+        if (addr(d->b, a, scale, depth + 1, low) && addr(d->a, a, scale, depth + 1, low)) return true;
+        a = save;
+      } else if (d->op == Shl && f.isnum(d->b) && (k = f.num(d->b)) >= 0 && k <= 3 && (scale << k) <= 8 && foldable(r, d)) {
+        if (addr(d->a, a, scale << k, depth + 1, low)) return true;
+        a = save;
+      }
+    }
+    if (scale == 1 && !a.base && a.slot < 0) a.base = r;
+    else if (!a.index && scale <= 8) {
+      a.index = r;
+      a.scale = (uint8_t)scale;
+    } else if (!a.base && a.slot < 0 && a.scale == 1 && scale > 1) {
+      a.base = a.index;
+      a.index = r;
+      a.scale = (uint8_t)scale;
+    } else
+      return false;
+    return true;
+  }
+  Mem address(Ref r, int = 0) override {
+    Mem a;
+    a.on = true;
+    if (!addr(r, a, 1, 0, false)) {
+      a = Mem();
+      a.on = true;
+      a.base = use(r, L);
+      return a;
+    }
+    return commit(a);
+  }
+  Mem commit(Mem a) {
+    if (a.base) need[a.base] = 1;
+    if (a.index) need[a.index] = 1;
+    if (!a.base && !a.index && a.slot < 0 && a.sym < 0) {
+      a.base = use(f.number(a.disp), L);
+      a.disp = 0;
+    }
+    return a;
+  }
+  // ---- comparisons
+
+  // Emits the comparison; returns the condition to test. Nothing that changes the flags comes behind it: the operands that were
+  // pending go before it.
+  uint8_t compare(const Ins &c, int32_t p) {
+    uint8_t cc = c.cc, k = c.acls;
+    Ref a = c.a, b = c.b;
+    twice = f.tmp[c.to].nuse > 1;
+    struct Off { bool &b; ~Off() { b = false; } } off{twice};
+    if (isfp(k)) {
+      if (cc == CcB || cc == CcBE) {   // a < b as b > a: false when they are unordered
+        std::swap(a, b);
+        cc = cc == CcB ? CcA : CcAE;
+      }
+      MIns i = make(MCmp, k);
+      if (Ins *d = loaded(b, p, k)) i.mem = address(d->a);
+      else if (f.isnum(b) && (k == S ? (int32_t)f.num(b) != 0 : f.num(b) != 0)) {
+        i.mem.on = true;
+        i.mem.fcon = pool.get(k == S ? (int64_t)(uint32_t)f.num(b) : f.num(b), k == S ? 4 : 8);
+      } else i.b = use(b, k), i.bmem = true;
+      i.a = use(a, k);
+      out(i);
+      return cc;
+    }
+    int64_t v;
+    bool eq = cc == CcE || cc == CcNE;
+    if (isimm(b, k, &v)) {
+      if (v == 0 && eq)
+        if (Ins *d = def(a); d && d->op == And && d->cls == k && !need[a] && f.tmp[a].blk == cb && f.tmp[a].nuse <= 2) {
+          int64_t w = 0;
+          MIns i = make(MTest, k);
+          if (isimm(d->b, k, &w)) {
+            i.hasimm = true;
+            i.imm = w;
+            Ins *l = f.tmp[a].nuse == 1 ? loaded(d->a, p) : nullptr;
+            if (l && l->cls == k && (l->size == i.sz || (w >= 0 && w < (1ll << (8 * l->size - 1))))) {
+              i.sz = l->size;
+              i.memfirst = true;
+              i.mem = address(l->a);
+              out(i);
+              return cc;
+            }
+          } else
+            i.b = use(d->b, k);
+          i.a = use(d->a, k);
+          if (i.hasimm && w >= 0 && w < 128) i.sz = 1;   // (the low byte is enough)
+          out(i);
+          return cc;
+        }
+      MIns i = make(MCmp, k);
+      i.hasimm = true;
+      i.imm = v;
+      Ins *l = loaded(a, p);
+      if (l && l->cls != L && k == L) l = nullptr;
+      if (l && l->size != i.sz) {
+        // a narrow value against a constant that it can have
+        int n = 8 * l->size;
+        if (l->sign ? v >= -(1ll << (n - 1)) && v < (1ll << (n - 1)) && (eq || cc >= CcL) : v >= 0 && v < (1ll << n)) {
+          if (!l->sign && cc >= CcL) cc = cc == CcL ? CcB : cc == CcGE ? CcAE : cc == CcLE ? CcBE : CcA;
+          i.sz = l->size;
+          if (!l->sign) i.imm = n == 8 ? (int64_t)(int8_t)v : n == 16 ? (int64_t)(int16_t)v : v;
+        } else
+          l = nullptr;
+      }
+      if (l) {
+        i.memfirst = true;
+        i.mem = address(l->a);
+        out(i);
+        return cc;
+      }
+      if (v == 0) {   // test: shorter
+        i.op = MTest;
+        i.hasimm = false;
+        i.a = i.b = use(a, k);
+        out(i);
+        return cc;
+      }
+      i.a = use(a, k);
+      i.amem = true;
+      out(i);
+      return cc;
+    }
+    MIns i = make(MCmp, k);
+    if (Ins *l = loaded(b, p, k)) {
+      i.mem = address(l->a);
+      i.a = use(a, k);
+    } else if (Ins *l2 = loaded(a, p, k)) {
+      i.memfirst = true;
+      i.mem = address(l2->a);
+      i.b = use(b, k);
+    } else {
+      i.a = use(a, k);
+      i.b = use(b, k);
+      i.bmem = true;
+    }
+    out(i);
+    return cc;
+  }
+
+  // Emits what tells whether R is 0; returns the condition for not.
+  uint8_t condition(Ref r, int32_t p) override {
+    Ins *d = def(r);
+    if (d && d->op == Cmp && (f.tmp[r].blk == cb || f.tmp[r].nuse == 1)) return compare(*d, p);
+    MIns o = make(MTest, W);
+    o.a = o.b = use(r, W);
+    out(o);
+    return CcNE;
+  }
+  void select1(MIns &o, const Ins &i) override {
+    o.tied = o.bmem = true;
+    o.a = use(i.b, i.cls);
+    o.b = use(i.a, i.cls);
+  }
+
+  // ---- instructions
+
+  void lea(const Ins &i, Mem a) {
+    MIns o = make(MLea, i.cls, i.to);
+    o.mem = commit(a);
+    out(o);
+  }
+
+  void add(const Ins &i, int32_t p) {
+    if (f.con.size() && i.a < 0 && f.con[~i.a].sym >= 0 && !f.isnum(i.b) && i.b < 0) throw Refuse{"a sum of symbols"};
+    if (Ins *l = loaded(i.b, p, i.cls)) return alu(i, AluAdd, i.a, l);
+    if (Ins *l = loaded(i.a, p, i.cls); l && !f.isnum(i.b)) return alu(i, AluAdd, i.b, l);
+    Mem a;
+    a.on = true;
+    bool low = i.cls == W;
+    if (addr(i.b, a, 1, 1, low) && addr(i.a, a, 1, 1, low)) {
+      if (a.slot >= 0 || a.sym >= 0 || (a.index && (a.scale > 1 || a.disp || !a.base))) return lea(i, a);
+      MIns o = make(MAdd, i.cls, i.to);
+      if (a.base && a.index) {
+        need[a.base] = need[a.index] = 1;
+        o.a = a.base;
+        o.b = a.index;
+        return out(o);
+      }
+      if (a.base) {
+        need[a.base] = 1;
+        o.a = a.base;
+        o.hasimm = true;
+        o.imm = a.disp;
+        return out(o);
+      }
+    }
+    MIns o = make(MAdd, i.cls, i.to);
+    o.b = use(i.b, i.cls);
+    o.a = use(i.a, i.cls);
+    out(o);
+  }
+  void alu(const Ins &i, uint8_t op, Ref a, Ins *load) {
+    MIns o = make(MAlu, i.cls, i.to);
+    o.alu = op;
+    o.tied = true;
+    o.amem = true;
+    o.mem = address(load->a);
+    o.a = use(a, i.cls);
+    out(o);
+  }
+  void binary(const Ins &i, int32_t p, uint8_t op, bool comm) {
+    int64_t v;
+    bool fp = isfp(i.cls);
+    MIns o = make(MAlu, i.cls, i.to);
+    o.alu = op;
+    o.tied = true;
+    o.comm = comm;
+    o.amem = true;
+    if (!fp && isimm(i.b, i.cls, &v)) {
+      o.hasimm = true;
+      o.imm = v;
+    } else if (Ins *l = loaded(i.b, p, i.cls)) return alu(i, op, i.a, l);
+    else if (Ins *l2 = comm ? loaded(i.a, p, i.cls) : nullptr) return alu(i, op, i.b, l2);
+    else if (fp && i.b < 0 && f.isnum(i.b) && f.num(i.b)) {
+      o.mem.on = true;
+      o.mem.fcon = pool.get(i.cls == S ? (int64_t)(uint32_t)f.num(i.b) : f.num(i.b), o.sz);
+    } else {
+      o.b = use(i.b, i.cls);
+      o.bmem = true;
+    }
+    o.a = use(i.a, i.cls);
+    out(o);
+  }
+  void multiply(const Ins &i, int32_t p) {
+    int64_t v;
+    if (isfp(i.cls)) return binary(i, p, AluFmul, true);
+    if (!isimm(i.b, i.cls, &v)) return binary(i, p, AluImul, true);
+    int64_t odd = v;
+    int sh = 0;
+    while (odd && !(odd & 1)) odd >>= 1, sh++;
+    Ins *l = loaded(i.a, p, i.cls);
+    if (!l && (odd == 3 || odd == 5 || odd == 9)) {
+      int32_t t = sh ? newv(i.cls) : i.to;
+      if (sh) shift(i.to, t, i.cls, Shl, sh);
+      MIns o = make(MLea, i.cls, t);
+      o.mem.on = true;
+      o.mem.base = o.mem.index = use(i.a, i.cls);
+      o.mem.scale = (uint8_t)(odd - 1);
+      return out(o);
+    }
+    MIns o = make(MMulImm, i.cls, i.to);
+    o.imm = v;
+    if (l) o.mem = address(l->a);
+    else o.a = use(i.a, i.cls), o.amem = true;
+    out(o);
+  }
+  void divide(const Ins &i, int32_t p) {
+    if (isfp(i.cls)) {
+      if (i.op != Div) throw Refuse{"a remainder of floats"};
+      return binary(i, p, AluFdiv, false);
+    }
+    MIns o = make(MDiv, i.cls, i.to);
+    o.sign = i.op == Div || i.op == Rem;
+    o.fd = i.op == Div || i.op == Udiv ? RAX : RDX;
+    o.fa = RAX;
+    o.early = true;
+    o.clob = bit(RAX) | bit(RDX);
+    if (Ins *l = loaded(i.b, p, i.cls)) o.mem = address(l->a);
+    else o.b = use(i.b, i.cls), o.bmem = true;
+    o.a = use(i.a, i.cls);
+    out(o);
+  }
+  void convert(const Ins &i, int32_t p) {
+    MIns o = make(MCvt, i.cls, i.to);
+    o.afp = isfp(i.acls);
+    o.size = i.acls == L || i.acls == D ? 8 : 4;
+    if (Ins *l = loaded(i.a, p, i.acls)) o.mem = address(l->a);
+    else o.a = use(i.a, i.acls), o.amem = true;
+    out(o);
+  }
+
+  void store(const Ins &i, int32_t p) override {
+    MIns o = make(MStore, i.cls);
+    o.size = i.size;
+    Ref v = i.a;
+    if (!isfp(i.cls)) {
+      // the low bytes of an extended value are those of the value
+      for (Ins *d = def(v); d && !need[v] && ((d->op == Ext && d->size >= i.size) || (d->op == And && f.isnum(d->b) && i.size < 8 && (~f.num(d->b) & ((1ll << (8 * i.size)) - 1)) == 0)) && d->a > 0; d = def(v)) v = d->a;
+      if (rmw(i, p, v)) return;
+    }
+    if (f.isnum(v) && i.size <= 8) {
+      int64_t x = f.num(v);
+      if (i.size == 4) x = (int32_t)x;
+      else if (i.size == 2) x = (int16_t)x;
+      else if (i.size == 1) x = (int8_t)x;
+      if (i32(x)) {
+        o.fp = false;
+        o.hasimm = true;
+        o.imm = x;
+      }
+    }
+    if (!o.hasimm) o.a = use(v, i.cls);
+    o.mem = address(i.b);
+    out(o);
+  }
+  // mem = mem op v
+  bool rmw(const Ins &i, int32_t p, Ref v) {
+    Ins *d = def(v);
+    if (!d || need[v] || f.tmp[v].nuse != 1 || f.tmp[v].blk != cb) return false;
+    uint8_t op;
+    switch (d->op) {
+      case Add: op = AluAdd; break;
+      case Sub: op = AluSub; break;
+      case And: op = AluAnd; break;
+      case Or: op = AluOr; break;
+      case Xor: op = AluXor; break;
+      default: return false;
+    }
+    Ref y = d->b;
+    Ins *l = loaded(d->a, p);
+    if (!l || l->size != i.size || l->a != i.b) {
+      if (d->op == Sub) return false;
+      l = loaded(d->b, p);
+      if (!l || l->size != i.size || l->a != i.b) return false;
+      y = d->a;
+    }
+    MIns o = make(MAluMem, i.cls);
+    o.alu = op;
+    o.size = i.size;
+    int64_t k;
+    if (isimm(y, i.cls, &k)) {
+      if (i.size == 1) k = (int8_t)k;
+      else if (i.size == 2) k = (int16_t)k;
+      o.hasimm = true;
+      o.imm = k;
+    } else {
+      if (y > 0 && need[y] == 0 && def(y) && def(y)->op == Alloc) return false;
+      o.a = use(y, i.cls);
+    }
+    o.mem = address(i.b);
+    out(o);
+    return true;
+  }
+  bool immstore(int64_t) const override { return true; }
+  void copy(const Mem &d, const Mem &s, uint32_t n, std::vector<MIns> &to, bool up) override {
+    struct Piece { uint32_t off; uint8_t size; };
+    std::vector<Piece> parts;
+    uint32_t o = 0;
+    for (uint8_t z : {16, 8, 4, 2, 1})
+      while (n - o >= z && fits(z)) {
+        parts.push_back({o, z});
+        o += z;
+      }
+    if (!up) std::reverse(parts.begin(), parts.end());
+    for (const Piece &p : parts) {
+      uint8_t c = p.size == 16 ? X : p.size == 8 ? L : W;
+      int32_t v = newv(c);
+      MIns st = make(MStore, c), ld = make(MLoad, c, v);
+      st.size = ld.size = p.size;
+      st.a = v;
+      st.mem = d;
+      ld.mem = s;
+      st.mem.disp += p.off;
+      ld.mem.disp += p.off;
+      to.push_back(st);
+      to.push_back(ld);
+    }
+  }
+
+  // System V: up to 6 and 8 registers; an aggregate has each of its eightbytes in one, or all of it is on the stack.
+  static constexpr int8_t intargs[6] = {RDI, RSI, RDX, RCX, R8, R9};
+  bool inmem(const Type &t) const override { return t.inmem; }
+  std::vector<Place> places(const ArgTypes &args, bool hidden, Taken *tk) override {
+    int ni = hidden ? 1 : 0, ns = 0;
+    uint32_t off = 0;
+    std::vector<Place> out;
+    for (auto &a : args) {
+      Place p;
+      if (a.second < 0) {
+        if (isfp(a.first) ? ns < 8 : ni < 6) p.add(isfp(a.first) ? XMM0 + ns++ : intargs[ni++], a.first, 0, 8);
+        else {
+          p.off = (int32_t)off;
+          off += 8;
+        }
+      } else {
+        const Type &t = m.types[a.second];
+        int n = t.size > 8 ? 2 : 1, wi = 0, ws = 0;
+        if (!t.inmem)
+          for (int k = 0; k < n; k++) isfp(t.cls[k]) ? ws++ : wi++;
+        if (!t.inmem && ni + wi <= 6 && ns + ws <= 8) {
+          for (int k = 0; k < n; k++) p.add(isfp(t.cls[k]) ? XMM0 + ns++ : intargs[ni++], t.cls[k], 8 * k, std::min(t.size - 8 * k, 8u));
+        } else {
+          uint32_t al = t.align < 8 ? 8 : t.align > 16 ? 16 : t.align;   // (QBE's, and that of its callers and callees)
+          off = (off + al - 1) & ~(al - 1);
+          p.off = (int32_t)off;
+          off += (t.size + 7) & ~7u;
+        }
+      }
+      out.push_back(p);
+    }
+    *tk = {ni, ns, off};
+    return out;
+  }
+  Place result(const Type &t) override {
+    Place p;
+    int ni = 0, ns = 0;
+    for (uint32_t k = 0; k < (t.size > 8 ? 2 : 1); k++) p.add(isfp(t.cls[k]) ? XMM0 + ns++ : ni++ ? RDX : RAX, t.cls[k], 8 * k, std::min(t.size - 8 * k, 8u));
+    return p;
+  }
+
+  void operation(const Ins &i, int32_t p) override {
+    switch (i.op) {
+      case Xadd: {
+        MIns o = make(MXadd, i.cls, i.to);
+        o.tied = true;
+        o.mem = address(i.a);
+        o.a = use(i.b, i.cls);
+        return out(o);
+      }
+      case Cmpxchg1: {
+        Ins *e = def(i.a);
+        if (!e || e->op != Cmpxchg0) throw Refuse{"cmpxchg1 without its cmpxchg0"};
+        MIns o = make(MCmpxchg, i.cls, i.to);
+        o.fa = RAX;
+        o.fd = RAX;
+        o.clob = bit(RAX);
+        o.a = use(e->b, i.cls);
+        o.b = use(i.b, i.cls);
+        o.mem = address(e->a);
+        return out(o);
+      }
+      case Vastart: {
+        Mem a = address(i.a);
+        std::vector<MIns> made;
+        made.swap(pend);
+        auto put = [&](uint8_t size, int32_t at) {
+          MIns st = make(MStore, size == 8 ? L : W);
+          st.size = size;
+          st.mem = a;
+          st.mem.disp += at;
+          return st;
+        };
+        for (int k = 0; k < 2; k++) {   // the caller's arguments, the save area
+          MIns st = put(8, 8 + 8 * k), la = make(MLea, L, st.a = newv(L));
+          la.mem.on = true;
+          la.mem.slot = k ? mf.vaobj : over;
+          push(st);
+          push(la);
+          MIns o = put(4, 4 * k);
+          o.hasimm = true;
+          o.imm = k ? 48 + 16 * mf.vafp : 8 * mf.vaint;
+          push(o);
+        }
+        pend.swap(made);
+        return flush();
+      }
+      case Add: return isfp(i.cls) ? binary(i, p, AluFadd, true) : add(i, p);
+      case Sub: return binary(i, p, isfp(i.cls) ? AluFsub : AluSub, false);
+      case Mul: return multiply(i, p);
+      case Div: case Rem: case Udiv: case Urem: return divide(i, p);
+      case And:
+        if (int64_t v; f.isnum(i.b) && ((v = f.num(i.b)) == 0xff || v == 0xffff || (i.cls == L && v == 0xffffffffll))) {
+          return extend(i.to, i.a, i.cls, v == 0xff ? 1 : v == 0xffff ? 2 : 4, false);
+        }
+        return binary(i, p, AluAnd, true);
+      case Or: return binary(i, p, AluOr, true);
+      case Xor: return binary(i, p, AluXor, true);
+      case Neg: {
+        if (isfp(i.cls)) {
+          MIns o = make(MAlu, i.cls, i.to);
+          o.alu = AluFxor;
+          o.tied = true;
+          o.mem.on = true;
+          o.mem.fcon = pool.get(i.cls == S ? (int64_t)0x80000000ll : INT64_MIN, 16);
+          o.a = use(i.a, i.cls);
+          return out(o);
+        }
+        MIns o = make(MUn, i.cls, i.to);
+        o.tied = true;
+        o.amem = true;
+        o.a = use(i.a, i.cls);
+        return out(o);
+      }
+      case Shl: case Shr: case Sar: {
+        if (f.isnum(i.b)) return shift(i.to, i.a, i.cls, i.op, f.num(i.b));
+        MIns o = make(MShift, i.cls, i.to);
+        o.alu = i.op;
+        o.tied = true;
+        o.fb = RCX;
+        o.b = use(i.b, W);
+        o.a = use(i.a, i.cls);
+        return out(o);
+      }
+      case Mulh: {
+        MIns o = make(MMulh, i.cls, i.to);
+        o.sign = i.sign;
+        o.fa = RAX;
+        o.fd = RDX;
+        o.clob = bit(RAX) | bit(RDX);
+        o.b = use(i.b, i.cls);
+        o.bmem = true;
+        o.a = use(i.a, i.cls);
+        return out(o);
+      }
+      case Cmp: {
+        MIns o = make(MSet, W, i.to);
+        push(o);
+        size_t at = cur->ins.size() - 1;
+        uint8_t cc = compare(i, p);
+        cur->ins[at].cc = cc;
+        return;
+      }
+      case Load: {
+        MIns o = make(MLoad, i.cls, i.to);
+        o.size = i.size;
+        o.sign = i.sign;
+        o.mem = address(i.a);
+        return out(o);
+      }
+      case Ext: {
+        if (Ins *l = loaded(i.a, p); l && l->size == i.size) {
+          MIns o = make(MLoad, i.cls, i.to);
+          o.size = i.size;
+          o.sign = i.sign;
+          o.mem = address(l->a);
+          return out(o);
+        }
+        return extend(i.to, i.a, i.cls, i.size, i.sign);
+      }
+      case Exts: case Truncd: case Ftosi: case Sitof: return convert(i, p);
+      case Ftoui: {
+        if (i.cls != W) throw Refuse{"a conversion to an unsigned 64-bit integer"};
+        MIns o = make(MCvt, L, i.to);
+        o.afp = true;
+        o.size = i.acls == D ? 8 : 4;
+        o.a = use(i.a, i.acls);
+        return out(o);
+      }
+      case Uitof: {
+        if (i.acls != W) throw Refuse{"a conversion of an unsigned 64-bit integer"};
+        int32_t t = newv(L);
+        MIns o = make(MCvt, i.cls, i.to);
+        o.size = 8;
+        o.a = t;
+        out(o);
+        return extend(t, i.a, L, 4, false);
+      }
+      case Vec: {
+        MIns o = make(MVec, i.cls, i.to);
+        o.cc = i.cc;
+        o.size = i.acls;
+        if (i.cc == VConst) {
+          int64_t lo = f.num(i.a), hi = f.num(i.b);
+          o.op = MImm;
+          if (lo || hi) {
+            o.op = MLoad;
+            o.size = 16;
+            o.mem.on = true;
+            o.mem.fcon = pool.get(lo, 16, hi);
+          }
+          return out(o);
+        }
+        o.a = use(i.a, i.cc == VBcast ? i.acls : (uint8_t)X);
+        if (i.cc < VBcast) {
+          o.tied = true;
+          o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq;
+        }
+        if (i.b) o.b = use(i.b, X);
+        else o.hasimm = true, o.imm = i.aux;
+        return out(o);
+      }
+      case Cast: {
+        MIns o = make(MFmov, i.cls, i.to);
+        o.afp = isfp(i.acls);
+        o.a = use(i.a, i.acls);
+        return out(o);
+      }
+    }
+    throw Refuse{"an operation without a selection (" + std::to_string(i.op) + ")"};
+  }
+};
+
+}  // namespace
+
+std::unique_ptr<Sel> x64_sel(Module &m, Fn &f, Pool &pool) { return std::make_unique<X64Sel>(m, f, pool); }
+
+MFn select(Module &m, Fn &f, Pool &pool) {
+  std::unique_ptr<Sel> s = m.opt.arch == A64 ? a64_sel(m, f, pool) : x64_sel(m, f, pool);
+  s->run();
+  s->mf.locals = s->mf.objs.size();
+  return std::move(s->mf);
+}
+
+}  // namespace cg

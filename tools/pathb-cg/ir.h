@@ -194,6 +194,7 @@ struct Options {
   bool nofp = false;             // -n: no SSE register where the function has no float
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
+  uint8_t arch = 0;              // Arch
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
 
@@ -233,12 +234,28 @@ void count_uses(Fn &f);
 
 // ---- machine code -------------------------------------------------------------------------------------------------------
 
-enum Reg : int8_t { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, XMM0, XMM15 = 31, NoReg = -1 };
-constexpr uint32_t bit(int r) { return 1u << r; }
-constexpr uint32_t CalleeSaved = bit(RBX) | bit(R12) | bit(R13) | bit(R14) | bit(R15);
-constexpr uint32_t IntRegs = 0xffffu & ~(bit(RSP) | bit(RBP) | bit(R11));   // R11 and XMM15 are the moves' own
-constexpr uint32_t FpRegs = 0x7fff0000u;
-constexpr uint32_t CallClobber = (IntRegs & ~CalleeSaved) | FpRegs;
+// Registers: the integer ones from 0, those of floats and vectors from FP0.
+enum Reg : int8_t { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, NoReg = -1 };
+constexpr int8_t FP0 = 32, XMM0 = FP0, V0 = FP0;
+inline bool isfreg(int r) { return r >= FP0; }
+using RegSet = uint64_t;
+constexpr RegSet bit(int r) { return 1ull << r; }
+constexpr RegSet bits(int from, int to) { return (2ull << to) - (1ull << from); }
+
+struct Machine {
+  uint8_t arch;
+  RegSet regs[2];        // what the allocator hands out, by kind
+  int count[2];
+  RegSet saved;          // of those what a call keeps (of a float register 8 bytes)
+  int8_t itmp, ftmp;     // the moves' own; a call's address goes in itmp
+  bool amode;            // instructions read and write memory and slots, and store any constant
+  RegSet clobber() const { return (regs[0] | regs[1]) & ~saved; }
+};
+enum Arch : uint8_t { X64, A64 };
+constexpr Machine Mx64{X64, {bits(0, 15) & ~(bit(RSP) | bit(RBP) | bit(R11)), bits(FP0, FP0 + 14)}, {13, 15},
+                       bit(RBX) | bits(R12, R15), R11, FP0 + 15, true};
+// (x16 is the moves', x17 the emitter's, x18 the platform's)
+constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {26, 31}, bits(19, 28) | bits(FP0 + 8, FP0 + 15), 16, FP0 + 31, false};
 
 enum MOp : uint8_t {
   MMov,        // d = a
@@ -268,15 +285,20 @@ enum MOp : uint8_t {
   MAlloca,     // rsp -= a or imm; d = the memory that is then free above the outgoing arguments
   MVec,        // d = cc (a VOp) of a and b, or imm
   MXchg,      // the places d and a (registers, or slots) exchange 8 bytes
+  MMadd,       // a64: d = mem.base + a * b, or - (alu)
+  MBfx,        // a64: d = the size bits of a from imm on, sign: extended
   MGone,       // (one whose value is made where it is read)
   MRet,        // reads the registers of the result (calls)
 };
 
+// a64: what is done to the operand b before its use, by imm bits (the extended ones after the extension)
+enum Mod : uint8_t { ModNone, ModLsl, ModLsr, ModAsr, ModUxtw, ModSxtw };
 enum Alu : uint8_t { AluAdd, AluOr, AluAnd = 4, AluSub, AluXor, AluImul = 8, AluFadd, AluFsub, AluFmul, AluFdiv, AluFxor, AluFand };
 
 struct Mem {
   int32_t base = 0, index = 0;   // temporaries, after the allocation registers + 1 (0: none)
   uint8_t scale = 1;
+  uint8_t ext = 0;               // a64: the index is the low half of a register: MOp's Mod
   int32_t slot = -1;             // a frame object (MFn::objs)
   int32_t sym = -1;              // Module::syms
   bool thread = false;
@@ -295,11 +317,13 @@ struct MIns {
   bool bmem = false, amem = false;   // b, or a, may be a spill slot
   bool memfirst = false;             // MCmp, MTest: mem is the first operand, not the second
   bool fp = false, afp = false;
+  uint8_t mod = 0;               // Mod
+  bool inv = false;              // a64: and, or, xor of the inverted b
   int8_t fd = NoReg, fd2 = NoReg, fa = NoReg, fb = NoReg;
   int32_t d = 0, d2 = 0, a = 0, b = 0;
   Mem mem;
   int64_t imm = 0;
-  uint32_t clob = 0;
+  RegSet clob = 0;
   int32_t call = -1;             // MFn::calls
   int32_t loc = 0;               // Fn::locs
 };
@@ -311,6 +335,8 @@ struct MCallInfo {
   bool plt = false, variadic = false, tail = false;
   int nfp = 0;
   uint8_t eh = EhThrough;
+  struct Into { int8_t r; int32_t slot, disp; uint8_t size; };
+  std::vector<Into> into;        // the registers of the result that go to a frame object right behind it
 };
 
 struct MPhiArg {
@@ -344,6 +370,7 @@ struct FrameObj {
 
 struct MFn {
   const Fn *f;
+  const Machine *mc = &Mx64;
   std::vector<MBlk> blk;         // in the order of Fn::order
   std::vector<uint8_t> cls;      // of the temporaries
   std::vector<int32_t> home;     // a temporary's frame object when it has one from the start (an incoming argument), or -1
@@ -351,7 +378,8 @@ struct MFn {
   std::vector<FrameObj> objs;
   std::vector<std::pair<int32_t, int8_t>> params;   // the temporaries that arrive in registers
   std::vector<int32_t> layout;   // the order of the blocks in the text
-  uint32_t outsize = 0, used = 0;
+  uint32_t outsize = 0;
+  RegSet used = 0;
   bool hascall = false;
   bool dynamic = false;          // rsp moves (MAlloca)
   bool twice = false;            // it calls a function that returns twice
@@ -376,7 +404,7 @@ struct Pool {                    // float constants of the module: bits and size
   }
 };
 
-MFn select(Module &m, Fn &f, Pool &pool);     // isel.cpp
+MFn select(Module &m, Fn &f, Pool &pool);     // x64-isel.cpp
 void allocate(MFn &f);                        // regalloc.cpp
 // refs: the symbols that the exception tables reach through DW.ref.NAME
 void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs);   // emit.cpp

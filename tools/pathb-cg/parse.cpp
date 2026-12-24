@@ -359,20 +359,21 @@ struct Parser {
   // The next variadic argument: from the registers' save area while the offset is in it, else from the caller's stack.
   void vaarg(uint8_t c, Ref to) {
     Ref ap = ref();
-    bool fp = isfp(c);
-    Ref at = op(Add, L, ap, f.number(fp ? 4 : 0));
+    bool fp = isfp(c), arm = m.opt.arch == A64;   // (its offsets go up to 0 from below, and are of the end of the area)
+    Ref at = op(Add, L, ap, f.number((arm ? 24 : 0) + (fp ? 4 : 0)));
     Ref off = read(L, at, 4);
-    Ref in = op(Cmp, W, off, f.number(fp ? 176 : 48), 0, L);
-    f.blk[cur].ins.back().cc = CcB;
+    f.blk[cur].ins.back().sign = arm;
+    Ref in = op(Cmp, W, off, f.number(arm ? 0 : fp ? 176 : 48), 0, L);
+    f.blk[cur].ins.back().cc = arm ? CcL : CcB;
     int32_t reg = fresh(), stk = fresh(), join = fresh();
     Blk &b = f.blk[cur];
     b.jt = Jnz, b.jarg = in, b.s1 = reg, b.s2 = stk, b.loc = loc;
     cur = reg;
-    Ref r = op(Add, L, read(L, op(Add, L, ap, f.number(16)), 8), off);
+    Ref r = op(Add, L, read(L, op(Add, L, ap, f.number(arm && !fp ? 8 : 16)), 8), off);
     write(op(Add, L, off, f.number(fp ? 16 : 8)), at, 4);
     go(join);
     cur = stk;
-    Ref over = op(Add, L, ap, f.number(8)), s = read(L, over, 8);
+    Ref over = arm ? ap : op(Add, L, ap, f.number(8)), s = read(L, over, 8);
     write(op(Add, L, s, f.number(8)), over, 8);
     go(join);
     enter(join);
@@ -556,12 +557,12 @@ struct Parser {
       case "truncd"_k: return unary(Truncd, c, to, D);
       case "stosi"_k: return unary(Ftosi, c, to, S);
       case "dtosi"_k: return unary(Ftosi, c, to, D);
-      case "stoui"_k: return c == L ? toulong(S, to) : unary(Ftoui, c, to, S);
-      case "dtoui"_k: return c == L ? toulong(D, to) : unary(Ftoui, c, to, D);
+      case "stoui"_k: return c == L && m.opt.arch == X64 ? toulong(S, to) : unary(Ftoui, c, to, S);
+      case "dtoui"_k: return c == L && m.opt.arch == X64 ? toulong(D, to) : unary(Ftoui, c, to, D);
       case "swtof"_k: return unary(Sitof, c, to, W);
       case "sltof"_k: return unary(Sitof, c, to, L);
       case "uwtof"_k: return unary(Uitof, c, to, W);
-      case "ultof"_k: return fromulong(c, to);
+      case "ultof"_k: return m.opt.arch == X64 ? fromulong(c, to) : unary(Uitof, c, to, L);
       case "cast"_k: return unary(Cast, c, to, c == W ? S : c == L ? D : c == S ? W : L);
       case "copy"_k: return unary(Copy, c, to, c);
       case "alloc1"_k: case "alloc2"_k: case "alloc4"_k: return alloc(to, 4);
@@ -885,7 +886,7 @@ void fields(Module &m, Lexer &lx, Type &t, uint32_t &size, uint32_t &align) {
     lx.lines();
     int64_t n = lx.peek() >= '0' && lx.peek() <= '9' ? lx.number() : 1;
     for (int64_t i = 0; i < n; i++, off += s) {
-      if (off >= 16) continue;   // (the classes matter to 16 bytes)
+      if (off >= 40) continue;   // (the classes matter to 16 bytes, on arm64 whether all are up to 4 floats)
       if (sub >= 0)
         for (auto &l : m.types[sub].leaves) t.leaves.push_back({off + l.off, l.size, l.fp});
       else t.leaves.push_back({off, s, fp});

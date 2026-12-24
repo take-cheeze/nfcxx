@@ -5,7 +5,7 @@
 # functions and what they leave in memory: PREFIX.il and PREFIX.c. The functions are defined for every input (shifts
 # below 32, divisors that are not 0 or -1, addresses inside of the 256 bytes of an object, loops of 1 to 8 turns), and
 # they negate no float, so that every NaN is the default one: two code generators have to agree on all of it.
-#   fuzz.rb SEED COUNT PREFIX
+#   fuzz.rb SEED COUNT PREFIX [arm64: without tables of jumps, which QBE has for x86-64 only]
 class Fuzz
   INTS = [0, 1, -1, 2, 3, 5, 7, 8, 9, 10, 12, 16, 24, 31, 32, 63, 64, 100, 127, 128, 255, 256, 1000, 4095, 65_535, 65_536,
           1_000_003, 2**31 - 1, -2**31, -7, -128, -10].freeze
@@ -16,8 +16,9 @@ class Fuzz
   FP_COMPARES = %w[eq ne ge gt le lt o uo].freeze
   PARAMS = [%w[%a w], %w[%b l], %w[%c d], %w[%d s], %w[%e w], %w[%g l]].freeze
 
-  def initialize(random, number)
+  def initialize(random, number, x86)
     @r = random
+    @x86 = x86
     @n = number
     @lines = []
     @tmps = @labels = 0
@@ -145,7 +146,9 @@ class Fuzz
       when 0.89...0.94 then return store(env)
       when 0.94...0.95
         of, cls = pick(%w[s d]), "l"
-        let("l", "#{of}toui #{val(env, of)}")
+        # (what a float out of the range becomes is up to the machine, and QBE's constants have x86-64's)
+        from = @x86 ? val(env, of) : let(of, "ultof #{let("l", "and #{val(env, "l")}, 1099511627775")}")
+        let("l", "#{of}toui #{from}")
       when 0.95...0.96
         cls = "l"
         allocation(env)
@@ -276,7 +279,15 @@ class Fuzz
   def switch(env)
     to = Array.new(@r.rand(2..6)) { label }
     join = label
-    put("jtab #{let("w", "and #{val(env, "w")}, 7")}, #{to.rotate(-1).join(", ")}")
+    index = let("w", "and #{val(env, "w")}, 7")
+    if @x86 then put("jtab #{index}, #{to.rotate(-1).join(", ")}")
+    else
+      to[...-1].each_with_index do |l, i|
+        put("jnz #{let("w", "ceqw #{index}, #{i}")}, #{l}, #{other = label}")
+        @lines << other
+      end
+      put("jmp #{to.last}")
+    end
     from = to.map do |l|
       @lines << l
       e = env.dup
@@ -399,9 +410,9 @@ class Fuzz
 end
 
 if $PROGRAM_NAME == __FILE__
-  seed, count, prefix = ARGV
+  seed, count, prefix, arch = ARGV
   random = Random.new(seed.to_i)
   count = count.to_i
-  File.write("#{prefix}.il", Fuzz::THROW + Array.new(count) { |i| Fuzz.new(random, i).function }.join)
+  File.write("#{prefix}.il", Fuzz::THROW + Array.new(count) { |i| Fuzz.new(random, i, arch != "arm64").function }.join)
   File.write("#{prefix}.c", Fuzz.driver(count))
 end

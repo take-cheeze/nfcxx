@@ -131,7 +131,8 @@ int main(int argc, char **argv) {
     else if (a.compare(0, 2, "-t") == 0 && (a.size() > 2 || i + 1 < argc)) {
       std::string t = a.size() > 2 ? a.substr(2) : argv[++i];
       if (t == "?") return puts("amd64_sysv"), 0;
-      if (t != "amd64_sysv") whole = true;
+      m.opt.arch = t == "arm64" ? A64 : X64;
+      whole = t != "amd64_sysv" && t != "arm64";
       args.push_back("-t");
       args.push_back(t);
     } else if (a == "-U" || a == "-p" || a == "-V" || a == "-F" || a == "-Y" || a == "-R" || a == "-C") {
@@ -152,6 +153,7 @@ int main(int argc, char **argv) {
       } else whole = true;
     }
   }
+  if (m.opt.arch != X64) m.opt.vec = m.opt.abs = false;
   std::string env = getenv("NFCXX_PATHB_CG") ? getenv("NFCXX_PATHB_CG") : "";
   bool strict = env.find("strict") != env.npos, stats = env.find("stats") != env.npos;
   std::string only = getenv("NFCXX_PATHB_CG_ONLY") ? getenv("NFCXX_PATHB_CG_ONLY") : "";   // (for a search: from, to)
