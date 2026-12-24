@@ -64,7 +64,13 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   loops without their body, and a thread finds the first of its part the same way.
 - The step of a loop may be a sum (`i = i - 12 + 2`, `i = 1 - 6 + 7 + i`: `ir_omp_sum`), a call or a volatile variable. It is computed once.
 - Loops over class iterators and ranges are written again in the front end as loops over a number (`nfcxx_omp_rewrite_loop`), when the first
-  value has a class type.
+  value has a class type. The program's variables are set in the innermost loop; with `ordered(n)` after each loop that `collapse` does not
+  name (`nfcxx_omp_put_var`), as the body of such a loop runs also when the next one has no iterations. The counter's name holds the
+  iterator's, by which a `sink` finds it (`ir_omp_sink_names`). A variable that is a member of the object may be written with its class
+  (`T::t`); when no clause names it, the front end adds `private(T::t)` (`nfcxx_omp_member_private`).
+- After a `simd` loop without iterations the variable has its first value, as with GCC: programs go on with `for (; i < n; i++)`.
+- EDG counts a pointer to arrays of variable length in their elements (`p += n`, the size in a variable of its own), and makes `p++`
+  `(t = p, p += n), t`: `ir_omp_increment` and `ir_omp_vla_elems` find the step of one array, which `!=` needs.
 - After `loop` and `simd` the loop's variable has its value after the loop, as with `lastprivate`; for a class iterator the front end adds that
   clause (`nfcxx_omp_last_by_rule`). A `loop` without `bind` belongs to the `teams` or `parallel` that is directly around it in the function,
   else to the thread that meets it (`ir_omp_in_teams`).
@@ -141,11 +147,9 @@ An unsupported directive or clause is `(unsupported openmp "...")` in the IR, so
 (`scripts/pathb-omp.rb` stops at one that is not in a function). With the default backend `nfcxx` then builds the program with the gcc
 backend, where the pragmas have no effect, and the message says so. `nfcc` gives the unit to gcc with `-fopenmp`.
 
-- `lastprivate(conditional:)` on `distribute` and `taskloop`, and of something that is not a scalar; `default(private)` and
-  `default(firstprivate)` on `parallel master` and `parallel masked`; `linear` on `distribute simd` of a variable that is not the loop's;
+- `lastprivate(conditional:)` on `distribute` and `taskloop`, and of something that is not a scalar; `linear` on `distribute simd` of a variable that is not the loop's;
   a reduction of a type that is not arithmetic without a `declare reduction`, one for a base of the item's class with `initializer(omp_priv = X)`
-  (GCC refuses that too) or where several bases have one, loops of a `collapse` with something else between them, a class iterator that is a member of a class, and
-  `ordered(n)` over class iterators.
+  (GCC refuses that too) or where several bases have one, loops of a `collapse` with something else between them.
 - `interop` (GCC 13's `omp.h` has no types for it).
 - `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
   the host); `begin declare variant` around a template or an operator, or a function that has no base outside of it. A call through a pointer
@@ -162,8 +166,8 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 ## GCC's own tests
 
 The programs of GCC 13.3's `libgomp/testsuite` (`libgomp.c`, `libgomp.c++`, `libgomp.c-c++-common`, the last in both languages: 1064 runs)
-are a good check. They are GPL, so they are not here. In December 2026: 964 give the same exit status and output as with GCC, 24 are refused
-(13 of them for GCC's nested functions, which EDG does not have), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
+are a good check. They are GPL, so they are not here. In December 2026: 967 give the same exit status and output as with GCC, 20 are refused
+(13 of them for GCC's nested functions, which EDG does not have), 61 do not build or run with GCC itself here, and 9 print something that changes from run to run.
 Seven stop in Path B's bounds check, rightly: `doacross-1.c` to `-7.c` read past the end of an inner array (`b[i - 3][j + 2][k - 2]` with `j` 6 of
 8). With that condition corrected they pass. No other one fails when it runs.
 

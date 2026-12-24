@@ -3638,7 +3638,14 @@ static ir_val ir_compare(an_expr_operator_kind k, ir_val a, ir_val b)
 {
   const char *suffix = "u";
   const char *op;
-  ir_val x = a, y = b;
+  ir_val x, y;
+  if (a.t == NULL && b.t != NULL) {      /* C: `(i < j) < n` compares two ints, the first of which is a bool here */
+    if (strcmp(b.ty, "bool") != 0) a.s = ir_let(b.ty, ir_fmt("(iconv %s %s)", b.ty, a.s));
+    a.t = b.t;
+    a.ty = b.ty;
+  }
+  x = a;
+  y = b;
   if (ir_is_fobj(a.t)) { /* long double or _Float128: the helper returns 0 or 1 (false for an unordered pair, except !=) */
     const char *nm = k == eok_eq ? "eq" : k == eok_ne ? "ne" : k == eok_lt ? "lt" : k == eok_le ? "le" : k == eok_gt ? "gt" : "ge";
     char *r = ir_fo_ret(a.t, "int", nm, ir_fmt("%s %s", a.s, b.s));

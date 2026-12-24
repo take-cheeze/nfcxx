@@ -495,7 +495,7 @@ static int ir_omp_if(ir_omp_dir *o, const char *which, char **c)
 
 /* ---- private copies ---- */
 
-enum { IR_OMP_PRIVATE = 1, IR_OMP_FIRST = 2, IR_OMP_LAST = 4, IR_OMP_REDUCE = 8, IR_OMP_SECTION = 16 };
+enum { IR_OMP_PRIVATE = 1, IR_OMP_FIRST = 2, IR_OMP_LAST = 4, IR_OMP_REDUCE = 8, IR_OMP_SECTION = 16, IR_OMP_EVEN_NONE = 32 };      /* EVEN_NONE: the value after the loop also when it has no iterations */
 typedef struct ir_omp_copy {
   a_variable_ptr var;
   int slot;                        /* its entry in ir_slots */
@@ -1530,6 +1530,7 @@ static void ir_omp_lasts(ir_omp_copy *mark, const char *flag)
   int d = ir_depth;
   for (c = ir_omp_copies; c != mark; c = c->prev) {
     if (!(c->what & IR_OMP_LAST) || c->last != NULL) continue;
+    if (c->what & IR_OMP_EVEN_NONE) { ir_omp_move(c, c->orig, c->copy); continue; }
     ir_line(d, ir_fmt("(if %s", flag));
     ir_line(d + 1, "(then");
     ir_depth = d + 2;
@@ -2248,9 +2249,21 @@ static a_variable_ptr ir_omp_counts(an_expr_node_ptr e)
   return NULL;
 }
 
+/* The increment of the loop s. That of a pointer to arrays of variable length, `(t = p, p += SIZE), t`, without the old value. */
+static an_expr_node_ptr ir_omp_increment(a_statement_ptr s)
+{
+  an_expr_node_ptr e = s->variant.for_loop.extra_info != NULL ? ir_omp_strip(s->variant.for_loop.extra_info->increment) : NULL, a, t;
+  if (ir_omp_opk(e) != (int)eok_comma) return e;
+  a = ir_omp_strip(ir_operand(e, 0));
+  t = ir_omp_strip(ir_operand(e, 1));
+  if (ir_omp_opk(a) != (int)eok_comma || t == NULL || t->kind != enk_variable || t->variant.variable.ptr->source_corresp.name != NULL) return e;
+  e = ir_omp_strip(ir_operand(a, 0));
+  return ir_omp_opk(e) == (int)eok_assign && ir_omp_is_var(ir_operand(e, 0), t->variant.variable.ptr) ? ir_omp_strip(ir_operand(a, 1)) : e;
+}
+
 static a_variable_ptr ir_omp_loop_var(a_statement_ptr s)
 {
-  an_expr_node_ptr e = s->variant.for_loop.extra_info != NULL ? ir_omp_strip(s->variant.for_loop.extra_info->increment) : NULL;
+  an_expr_node_ptr e = ir_omp_increment(s);
   if (ir_omp_opk(e) == (int)eok_comma) e = ir_omp_strip(ir_operand(e, 1));
   return e != NULL && e->kind == enk_operation ? ir_omp_counts(ir_operand(e, 0)) : NULL;
 }
@@ -2277,12 +2290,26 @@ static int ir_omp_sum(an_expr_node_ptr e, a_variable_ptr v, ir_omp_terms *t)
 }
 
 /* The canonical loop s: its variable, first value, step and number of iterations, computed here. */
+/* Is e the step of a pointer to arrays of variable length, *n of them? EDG counts in their elements: `*n * (the size in a variable of its own)`. */
+static int ir_omp_vla_elems(an_expr_node_ptr e, long long *n)
+{
+  an_expr_node_ptr a, b;
+  e = ir_omp_strip(e);
+  *n = 1;
+  if (ir_omp_opk(e) == (int)eok_multiply) {
+    a = ir_omp_strip(ir_operand(e, 0));
+    b = ir_omp_strip(ir_operand(e, 1));
+    if (ir_osz_const(b, n)) e = a; else if (ir_osz_const(a, n)) e = b; else return 0;
+  }
+  return e != NULL && e->kind == enk_variable && e->variant.variable.ptr->source_corresp.name == NULL;
+}
+
 static int ir_omp_canon(ir_omp_dir *o, a_statement_ptr s, ir_omp_loop *l)
 {
   a_for_loop_ptr extra = s->variant.for_loop.extra_info;
-  an_expr_node_ptr inc = extra != NULL ? ir_omp_strip(extra->increment) : NULL, c = ir_omp_strip(s->expr), by = NULL, lhs, rhs, ube, first = NULL;
+  an_expr_node_ptr inc = ir_omp_increment(s), c = ir_omp_strip(s->expr), by = NULL, lhs, rhs, ube, first = NULL;
   ir_omp_terms sum;
-  int k = ir_omp_opk(inc), sign = 1, ck, up, swapped, pt, d = ir_depth;
+  int k = ir_omp_opk(inc), sign = 1, dir, ck, up, swapped, pt, d = ir_depth;
   ir_val v0, vc, ub, slot;
   char *cond, *A, *B, *m, *diff;
   const char *bad = "the loop is not of the form `for (i = a; i < b; i += c)` with an integer or pointer variable";
@@ -2365,9 +2392,11 @@ static int ir_omp_canon(ir_omp_dir *o, a_statement_ptr s, ir_omp_loop *l)
   }
   ub = ir_rval(ube);
   if (o->bad) return 0;
+  dir = sign;
   vc = pt || strcmp(ir_valtext(lhs->type), v0.ty) == 0 ? v0 : ir_mk_value(ir_cv(ir_valtext(lhs->type), v0.s), lhs->type);
-  if (ck == (int)eok_ne && by != NULL) { ir_omp_refuse(o, "a loop that ends at `!=` with a step other than 1"); return 0; }
-  up = ck == (int)eok_lt || ck == (int)eok_le || (ck == (int)eok_ne && sign > 0);
+  if (ck == (int)eok_ne && by != NULL && pt && sign != 0 && ir_omp_vla_elems(by, &one) && (one == 1 || one == -1)) { if (one < 0) dir = -sign; }
+  else if (ck == (int)eok_ne && by != NULL) { ir_omp_refuse(o, "a loop that ends at `!=` with a step other than 1"); return 0; }
+  up = ck == (int)eok_lt || ck == (int)eok_le || (ck == (int)eok_ne && dir > 0);
   l->unit = by == NULL && ck == (int)eok_lt && sign > 0;
   A = pt ? ir_let("unsigned_long", ir_fmt("(p2i unsigned_long %s)", vc.s)) : ir_cv("unsigned_long", vc.s);
   B = pt ? ir_let("unsigned_long", ir_fmt("(p2i unsigned_long %s)", ub.s)) : ir_cv("unsigned_long", ub.s);
@@ -2414,6 +2443,14 @@ static char *ir_omp_at(ir_omp_loop *l, const char *k)
   return ir_cv(ir_valtext(l->t), ir_let("long", ir_fmt("(wadd long %s %s)", ir_cv("long", l->lb), off)));
 }
 
+/* Is s the front end's `for` that sets a loop's class iterator (nfcxx_omp_put_var)? What is before it in its block is its initialization. */
+static int ir_omp_is_setting(a_statement_ptr s)
+{
+  an_expr_node_ptr e = s->kind == stmk_for ? ir_omp_strip(s->expr) : NULL;
+  const char *n = e != NULL && e->kind == enk_variable ? e->variant.variable.ptr->source_corresp.name : NULL;
+  return n != NULL && strncmp(n, "__nfcxx_omp_o", 13) == 0;
+}
+
 /* The only loop of a body (through blocks): collapse's inner loop. Its blocks' scopes are entered, its variable is made
    private, and the initialization C++ has before the loop is lowered. */
 static a_statement_ptr ir_omp_inner(ir_omp_dir *o, a_statement_ptr s, ir_omp_loop *l)
@@ -2421,9 +2458,12 @@ static a_statement_ptr ir_omp_inner(ir_omp_dir *o, a_statement_ptr s, ir_omp_loo
   a_statement_ptr pre[16], t, only;
   a_variable_ptr v;
   int n = 0, i;
-  while (s != NULL && s->kind == stmk_block) {
+  while (s != NULL && (s->kind == stmk_block || ir_omp_is_setting(s))) {
+    if (s->kind == stmk_for) { s = s->variant.for_loop.statement; continue; }
     only = NULL;
+    for (t = s->variant.block.statements; t != NULL && !ir_omp_is_setting(t); t = t->next) ;
     (void)ir_omp_enter(s->variant.block.extra_info != NULL ? s->variant.block.extra_info->assoc_scope : NULL);
+    if (t != NULL) { s = t; continue; }
     for (t = s->variant.block.statements; t != NULL; t = t->next) {
       if (t->kind == stmk_empty || t->kind == stmk_decl || (t->kind == stmk_label && t->next == NULL)) continue;
       if (only != NULL) {              /* what came before is the initialization, when it is a plain statement */
@@ -2901,6 +2941,18 @@ static void ir_omp_across_join(ir_omp_across *x, char **at)
   for (i = x->nl; i < x->n; i++) at[i - x->nl + 1] = at[i];
 }
 
+/* Is name what the loop l counts? step: NULL, or the step of the iterator name, whose iterations l numbers (nfcxx_omp_rewrite_loop). */
+static int ir_omp_sink_names(ir_omp_loop *l, const char *name, char **step)
+{
+  const char *n = l->var->source_corresp.name;
+  a_variable_ptr s;
+  *step = NULL;
+  if (n == NULL || strncmp(n, "__nfcxx_omp_i", 13) != 0 || n[13] == '\0' || n[14] != '_') return ir_omp_var(name) == l->var;
+  if (strcmp(n + 15, name) != 0) return 0;
+  if ((s = ir_omp_var(ir_fmt("__nfcxx_omp_s%c", n[13]))) != NULL) *step = ir_load(ir_var_addr(s, s->type, 0)).s;
+  return 1;
+}
+
 /* ordered depend(source), ordered depend(sink: i - 1, j) */
 static void ir_omp_order_point(ir_omp_dir *o)
 {
@@ -2939,9 +2991,9 @@ static void ir_omp_order_point(ir_omp_dir *o)
       at[0] = ir_cv("long", v);
       a = c->b;
     } else for (i = 0; i < x->n && !o->bad; i++) {
-      char *ok;
+      char *ok, *by;
       int e, depth = 0;
-      if (a >= c->b || ir_omp_var(o->tok[a]) != x->l[i].var) { ir_omp_refuse(o, "a `sink` that is not `VARIABLE` or `VARIABLE +- N` for each loop"); return; }
+      if (a >= c->b || !ir_omp_sink_names(&x->l[i], o->tok[a], &by)) { ir_omp_refuse(o, "a `sink` that is not `VARIABLE` or `VARIABLE +- N` for each loop"); return; }
       at[i] = ir_omp_iter(&x->l[i]);
       ok = ir_dup("(const int 1)");
       for (e = ++a; e < c->b && (depth > 0 || strcmp(o->tok[e], ",") != 0); e++) depth += strcmp(o->tok[e], "(") == 0 ? 1 : strcmp(o->tok[e], ")") == 0 ? -1 : 0;
@@ -2950,9 +3002,10 @@ static void ir_omp_order_point(ir_omp_dir *o)
         if (strcmp(o->tok[a], "+") != 0 && strcmp(o->tok[a], "-") != 0) { ir_omp_refuse(o, "a `sink` that is not `VARIABLE` or `VARIABLE +- N` for each loop"); return; }
         off = ir_omp_value(o, a, e);
         if (o->bad) return;
+        if (by == NULL) by = x->l[i].step;
         /* no iteration has a value between two steps */
-        ok = ir_cv("int", ir_let("bool", ir_fmt("(eq long %s (const long 0))", ir_o2("crem", "long", off, x->l[i].step))));
-        at[i] = ir_o2("wadd", "long", at[i], ir_o2("cdiv", "long", off, x->l[i].step));
+        ok = ir_cv("int", ir_let("bool", ir_fmt("(eq long %s (const long 0))", ir_o2("crem", "long", off, by))));
+        at[i] = ir_o2("wadd", "long", at[i], ir_o2("cdiv", "long", off, by));
       }
       ok = ir_let("int", ir_fmt("(and int %s %s)", ok, ir_cv("int", ir_let("bool", ir_fmt("(lt.u unsigned_long %s %s)", ir_cv("unsigned_long", at[i]), x->l[i].n)))));
       all = all == NULL ? ok : ir_let("int", ir_fmt("(and int %s %s)", all, ok));
@@ -3299,7 +3352,7 @@ static void ir_omp_for(ir_omp_dir *o, a_statement_ptr s, int share, int combined
     for (c = ir_omp_copies; c != mark && c->var != real[i].var; c = c->prev) ;   /* ir_omp_inner made an inner loop's */
     if (c == mark) c = ir_omp_privatize(o, real[i].var, IR_OMP_PRIVATE);
     /* with `simd` and `loop` the variable has its value after the loops */
-    if (c != NULL && (strstr(o->name, "simd") != NULL || strstr(o->name, "loop") != NULL) && !real[i].own && !ir_omp_named(o, "private", real[i].var)) c->what |= IR_OMP_LAST;
+    if (c != NULL && (strstr(o->name, "simd") != NULL || strstr(o->name, "loop") != NULL) && !real[i].own && !ir_omp_named(o, "private", real[i].var)) c->what |= IR_OMP_LAST | (!share && nreal == 1 && !c->cls ? IR_OMP_EVEN_NONE : 0);
   }
   ir_omp_conds_ok = share != 2 && pf == NULL && nunder == 0;
   ir_omp_data(o, share && !combined ? "|private|firstprivate|lastprivate|reduction|inscan|" : share ? "|lastprivate|inscan|" : "|private|lastprivate|", mark);
@@ -3772,6 +3825,7 @@ static int ir_omp_same(an_expr_node_ptr a, an_expr_node_ptr b)
 {
   an_expr_node_ptr x, y;
   if (a == NULL || b == NULL) return a == b;
+  if (a == b && ir_omp_same_calls) return 1;
   if (a->kind != b->kind) return 0;
   switch (a->kind) {
     case enk_variable: return a->variant.variable.ptr == b->variant.variable.ptr;
@@ -3866,6 +3920,13 @@ static int ir_omp_flat(an_expr_node_ptr e, an_expr_node_ptr *out, int n)
   return ir_omp_flat(ir_operand(x, 1), out, ir_omp_flat(ir_operand(x, 0), out, n));
 }
 
+/* Is e the front end's note of whether a temporary has to be destroyed, `t = 0`? */
+static int ir_omp_is_note(an_expr_node_ptr e)
+{
+  an_expr_node_ptr v = ir_omp_opk(e) == (int)eok_assign ? ir_omp_strip(ir_operand(e, 0)) : NULL, c = v != NULL ? ir_omp_strip(ir_operand(e, 1)) : NULL;
+  return v != NULL && v->kind == enk_variable && v->variant.variable.ptr->source_corresp.name == NULL && c != NULL && c->kind == enk_constant;
+}
+
 static an_expr_node_ptr ir_omp_comma(an_expr_node_ptr e)
 {
   an_expr_node_ptr list[IR_OMP_AFTER];
@@ -3873,7 +3934,7 @@ static an_expr_node_ptr ir_omp_comma(an_expr_node_ptr e)
   if (n == 1 || n > IR_OMP_AFTER) return ir_omp_strip(e);
   for (i = 0; i < n; i++) {
     int k = ir_omp_opk(ir_omp_strip(list[i]));
-    if (k == (int)eok_assign || ir_omp_is_upd(k)) at = i;
+    if ((k == (int)eok_assign || ir_omp_is_upd(k)) && (at < 0 || !ir_omp_is_note(ir_omp_strip(list[i])))) at = i;
   }
   if (at < 0) return ir_omp_strip(e);
   if (at > 0) ir_omp_split = 1;
@@ -4270,10 +4331,6 @@ static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr 
   ir_omp_copy *mark = ir_omp_copies;
   ir_omp_ctx ctx;
   ir_omp_out out;
-  if (in != NULL && (cl = ir_omp_find(o, "default")) != NULL && cl->a < cl->b && strstr(o->tok[cl->a], "private") != NULL) {
-    ir_omp_refuse(o, ir_fmt("`default(%s)` on this directive", o->tok[cl->a]));
-    return;
-  }
   if ((cl = ir_omp_find(o, "num_threads")) != NULL) nth = ir_cv("unsigned_int", ir_omp_value(o, cl->a, cl->b));
   if (ir_omp_if(o, "parallel", &c)) {
     ir_val t = ir_temp(integer_type((an_integer_kind)ik_unsigned_int));
