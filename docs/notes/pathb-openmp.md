@@ -54,10 +54,11 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   `teams`, `distribute`, `target` and its `data`, `enter data`, `exit data` and `update` forms, `threadprivate`, `declare reduction`,
   `declare target`, `declare mapper`, `declare variant`, `depobj`, `scan`, `tile`, `unroll`, `metadirective`, `dispatch`, `allocate`, `error`, `assume`, `nothing`,
   and the combined forms.
-- Clauses: `private`, `firstprivate`, `lastprivate`, `shared`, `default`, `reduction` (`+ - * & | ^ && || min max` and the program's own, on scalars,
+- Clauses: `private`, `firstprivate`, `lastprivate`, `shared`, `default`, `reduction` (`+ - * & | ^ && || min max`, also as `N::operator+`, and the program's own, on scalars, `_Complex`
   objects, arrays and array sections; also `task` and `inscan`), `copyin`, `copyprivate`, `schedule`, `collapse` (over class iterators and
   ranges too), `linear`, `ordered`, `nowait`, `num_threads`, `if`, `allocate`, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`, `detach`.
-- `target` regions run on the host, through libgomp's fallback: nothing is offloaded, and `map` moves nothing. A scalar that no clause names is
+- `target` regions run on the host, through libgomp's fallback: nothing is offloaded, and `map` moves nothing. libgomp gets the numbers of
+  `device` and `if` (`ir_omp_device`), so `OMP_TARGET_OFFLOAD=mandatory` stops the programs that it stops with GCC. A scalar that no clause names is
   `firstprivate` in the region.
 - `collapse` also takes loops whose bounds depend on an outer loop's variable (`ir_omp_skewed`): the iterations are counted by running the
   loops without their body, and a thread finds the first of its part the same way.
@@ -69,6 +70,11 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   else to the thread that meets it (`ir_omp_in_teams`).
 - `ordered(n)` with `collapse(m)`: libgomp counts the m loops as one, so the iteration it is given is that of the m loops together
   (`ir_omp_across_join`). `ordered` alone with `ordered doacross(...)` inside is `ordered(1)`.
+- `declare reduction` is made into functions that are declared where the line stands (`nfcxx_omp_reduction_text`), also when it is the last line of
+  a class, a namespace or the file (`nfcxx_omp_at_end`), and before the type is complete. One for a base of the item's class gets the base in
+  the object, whose other parts are only made and destroyed (`nfcxx_omp_reduction_calls`). On a `_Complex` object the front end writes the
+  operation (`nfcxx_omp_complex`).
+- A loop's variable can be a member of the object (`ir_omp_counts`).
 - Task reductions go through libgomp's registry, so a task in another function finds them: `taskgroup` and `taskloop` register the items
   (`ir_omp_reg_group`), a loop, `sections`, `scope` or `parallel` with `reduction(task, ...)` does with `GOMP_scope_start` (`ir_omp_reg_begin`), and
   `in_reduction` asks for the thread's copy (`GOMP_task_reduction_remap`). A byte after each copy says that it has been made; the thread
@@ -114,7 +120,7 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   that they share. A write through a pointer to `x` or in a function that is called does not count (the standard leaves it undefined).
   With `scan` the two passes over the loop are merged one after the other.
 - `default(private)` and `default(firstprivate)` on `parallel` and `teams` both give each thread the value from before; for `private` it is
-  no defined value anyway. An object of a class with operations of its own needs a clause that names it.
+  no defined value anyway. The front end names the objects of classes in a `private` or `firstprivate` clause (`nfcxx_omp_defaults`).
 - The predefined allocators of `allocate` all give the memory that the variable has anyway, with the alignment asked for. With an
   allocator of the program's in the clause, or none (then it is the default one, which `omp_set_default_allocator` changes), a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
   construct. On a task the copy is made in the task, from the one in its data.
@@ -137,8 +143,8 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 
 - `lastprivate(conditional:)` on `distribute` and `taskloop`, and of something that is not a scalar; `default(private)` and
   `default(firstprivate)` on `parallel master` and `parallel masked`; `linear` on `distribute simd` of a variable that is not the loop's;
-  `declare target enter(...)`, a reduction by an operator that is named with its scope (`N::operator+`), or of a type
-  that is not arithmetic without a `declare reduction`, loops of a `collapse` with something else between them, a member of a class as the loop's variable, and
+  a reduction of a type that is not arithmetic without a `declare reduction`, one for a base of the item's class with `initializer(omp_priv = X)`
+  (GCC refuses that too) or where several bases have one, loops of a `collapse` with something else between them, a class iterator that is a member of a class, and
   `ordered(n)` over class iterators.
 - `interop` (GCC 13's `omp.h` has no types for it).
 - `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
@@ -156,8 +162,8 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 ## GCC's own tests
 
 The programs of GCC 13.3's `libgomp/testsuite` (`libgomp.c`, `libgomp.c++`, `libgomp.c-c++-common`, the last in both languages: 1064 runs)
-are a good check. They are GPL, so they are not here. In December 2026: 924 give the same exit status and output as with GCC, 63 are refused
-(most for the list above), 61 do not build or run with GCC itself here, and 9 print something that changes from run to run.
+are a good check. They are GPL, so they are not here. In December 2026: 958 give the same exit status and output as with GCC, 30 are refused
+(13 of them for GCC's nested functions, which EDG does not have), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
 Seven stop in Path B's bounds check, rightly: `doacross-1.c` to `-7.c` read past the end of an inner array (`b[i - 3][j + 2][k - 2]` with `j` 6 of
 8). With that condition corrected they pass. No other one fails when it runs.
 

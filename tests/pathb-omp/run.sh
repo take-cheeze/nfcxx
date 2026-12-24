@@ -37,7 +37,7 @@ for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cance
          tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp captured.cpp \
          tile3.cpp taskalloc.cpp scan3.cpp meta3.c variant3.cpp variant4.cpp allocate.c \
          vla.c waitreturn.cpp refglobal.cpp allmemory.c taskred2.c simdvar.cpp nonrect.c firstlast.cpp vlaref.cpp macros.cpp \
-         detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c atomicany.cpp atomicbool.c defpriv.cpp lineartask.c allocvla.c; do
+         detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c allocvla.c; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 limit; one regions.c nfcc ./nfcc -O2 -fopenmp &
@@ -50,8 +50,9 @@ limit; one taskred.cpp taskred-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanit
 limit; one sections2.cpp sections2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one captures.cpp captures-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 limit; one cxx.cpp asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
+limit; one udr2.cpp udr2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
 # long double: Path B refuses it on arm64 (docs/notes/pathb-longdouble.md)
-[ "$(uname -m)" = x86_64 ] && for o in 0 2; do limit; one atomiccmpld.c "atomiccmpld-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
+[ "$(uname -m)" = x86_64 ] && for o in 0 2; do for f in atomiccmpld cplxredld; do limit; one $f.c "$f-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done; done
 [ "$(uname -m)" = x86_64 ] && { limit; one cxx.cpp lto ./nfcxx --backend=pathb -O2 -fopenmp -flto & }
 limit; one atomics.c noexcept ./nfcxx --backend=pathb -O2 -fopenmp -fno-exceptions &
 for o in 0 2; do limit; one cancel4.cpp "cancel4-O$o" ./nfcxx --backend=pathb -O$o -fopenmp -fno-exceptions & done

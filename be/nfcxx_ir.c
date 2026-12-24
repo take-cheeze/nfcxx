@@ -10461,11 +10461,14 @@ void nfcxx_ir_back_end(void)
   /* GNU alias attributes: (alias NAME TARGET function|object [weak]), when the target is defined in this unit. */
   for (rout = scope->routines; rout != NULL; rout = rout->next) {
     a_routine_ptr t;
+    int depth;
     if (!has_gnu_routine_supp(rout) || rout->implicit_alias || rout->is_ifunc || rout->is_weakref ||
         rout->function_def_number != NULL_function_def_number) {
       continue;
     }
-    t = gnu_routine_supp(rout)->aliased_routine;
+    for (t = gnu_routine_supp(rout)->aliased_routine, depth = 0;      /* an alias of an alias is one of the function */
+         t != NULL && depth < 64 && t->function_def_number == NULL_function_def_number && has_gnu_routine_supp(t) && !t->is_ifunc && !t->is_weakref &&
+         gnu_routine_supp(t)->aliased_routine != NULL; depth++) t = gnu_routine_supp(t)->aliased_routine;
     if (t == NULL || t->function_def_number == NULL_function_def_number) continue;
     ir_alias(ir_rout_sym(rout), ir_rout_sym(t), "function", rout->is_weak);
   }

@@ -140,9 +140,11 @@ edit.call("statements.c", [
   # the expressions of a statement's directives are scanned before it
   ["  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n",
    "  nfcxx_omp_guard nfcxx_omp_around;\n  nfcxx_omp_prepare();\n  struct_stmt_stack_top().fallthrough_statement = NULL;\n  switch(curr_token) {\n", 1]])
-# the templates that make, copy and destroy objects of a class
+# the templates that make, copy and destroy objects of a class. nfcxx_omp_at_end: lines with no declaration after them
 edit.call("decls.c", [
-  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#{inc}), 1],
+  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#define NFCXX_OMP_LISTS 1\n#{inc}), 1],
+  ["  while ((curr_token != tok_end_of_source &&\n          (is_top_level || curr_token != tok_rbrace)) ||\n",
+   "  while (nfcxx_omp_at_end(), (curr_token != tok_end_of_source &&\n          (is_top_level || curr_token != tok_rbrace)) ||\n", 1],
   ["  } else {\n    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n",
    "  } else {\n    if (nfcxx_openmp_on() && !C_mode())\n" \
    "      insert_string_into_token_stream(nfcxx_omp_prelude(cpp11_mode), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE,\n" \
@@ -157,7 +159,9 @@ edit.call("class_decl.c", [
   ["    wrapup_standard_layout_flag(class_type);\n",
    "    wrapup_standard_layout_flag(class_type);\n" \
    "    if (nfcxx_openmp_on() && !C_mode() && !is_template_dependent_type(class_type))\n" \
-   "      nfcxx_omp_mark_class(class_type);\n", 1]])
+   "      nfcxx_omp_mark_class(class_type);\n", 1],
+  ["      } while (curr_token != tok_rbrace && curr_token != tok_end_of_source);\n      /* Check that a non-empty",
+   "      } while (nfcxx_omp_at_end(), curr_token != tok_rbrace && curr_token != tok_end_of_source);\n      /* Check that a non-empty", 1]])
 edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
