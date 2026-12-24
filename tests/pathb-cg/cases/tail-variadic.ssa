@@ -1,0 +1,22 @@
+# a call in tail position whose last variadic argument is on the stack for rv64, where floats behind the "..." take general registers
+export function w $f(l %b, l %n, l %s, w %a, d %x, l %y, s %z, l %t, d %u) {
+@s
+	%zd =d exts %z
+	%r =w call $snprintf(l %b, l %n, l %s, ..., w %a, d %x, l %y, d %zd, l %t, d %u)
+	ret %r
+}
+
+# >>> driver
+# #include <stdio.h>
+# int f(char *, long, const char *, int, double, long, float, const char *, double);
+# int main(void) {
+#   char b[100];
+#   int n = f(b, sizeof b, "%d %.2f %ld %.1f %s %.3f", 7, 2.25, 100000000000l, .5f, "str", -3.125);
+#   printf("%d %s\n", n, b);
+#   return 0;
+# }
+# <<<
+
+# >>> output
+# 34 7 2.25 100000000000 0.5 str -3.125
+# <<<

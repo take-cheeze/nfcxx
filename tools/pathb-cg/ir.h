@@ -41,8 +41,11 @@ enum Op : uint8_t {
   Vastart,               // a: the va_list
   Vload,                 // a volatile load: made once and in its place, also when nothing uses it
   Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
+  Callhi, Rethi,         // ia32: the high half of the result of the call a (its low half), and of what the function returns
   Select,                // aux (a Ref): the condition; a when it is not 0, else b
+  Tlv,                   // the address of the thread-local variable aux (Module::syms), which Apple's systems have a function for
   Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
+  Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
 };
 // The operations on vectors (class X).
 enum VOp : uint8_t {
@@ -51,6 +54,9 @@ enum VOp : uint8_t {
   VBcast, VShuf, VLow,   // of a scalar; of a; the lane 0 as a scalar
   VConst,                // a and b: its halves
 };
+
+// The operations of csky's FPU: a comparison's result is 0 or 1; the last four convert between words.
+enum FpOp : uint8_t { FpAdd, FpSub, FpMul, FpDiv, FpEq, FpNe, FpLt, FpGe, FpUn, FpOr, FpToi, FpTou, FpOfi, FpOfu };
 
 // Conditions: the codes of the machine's (E = 4 ...), with two for floats that need two flags.
 enum Cc : uint8_t { CcO = 0, CcB = 2, CcAE, CcE, CcNE, CcBE, CcA, CcS, CcNS, CcP, CcNP, CcL, CcGE, CcLE, CcG, CcFE, CcFNE };
@@ -71,6 +77,8 @@ struct Arg {
   uint8_t cls;
   int32_t type;          // an aggregate (Module::types), or -1; r is then its address
   Ref r;
+  int8_t narrow = 0;     // (sb, ub, sh, uh) its bytes, negative when it is signed; 0: those of its class
+  bool pair = false;     // ia32: the low half of a long, whose high half is the next one
 };
 // Where an exception goes that leaves a call: on through the function, to a landing pad (Blk::eh), nowhere (std::terminate: the call is
 // in no call site), or it is known to throw none.
@@ -89,6 +97,7 @@ struct CallInfo {
   std::vector<Arg> args;
   Ref env = 0;
   bool variadic = false;
+  int32_t named = 0;             // of a variadic call: the arguments before the "..."
   int32_t rettype = -1;
 };
 
@@ -124,7 +133,7 @@ struct Blk {
 
 struct Type {
   std::string name;
-  bool dark = false;
+  bool dark = false, uni = false;   // uni: a union, or with one in it
   uint32_t size = 0, align = 1;
   // the classes of its eightbytes when it goes in registers (System V), else inmem
   bool inmem = false;
@@ -138,6 +147,8 @@ struct Param {
   int32_t type;
   Ref r;
   bool env;
+  int8_t narrow = 0;     // Arg::narrow
+  bool pair = false;     // Arg::pair
 };
 
 struct Tmp {
@@ -197,6 +208,16 @@ struct Options {
   bool nofp = false;             // -n: no SSE register where the function has no float
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
+  uint8_t arch = 0;              // Arch
+  bool apple = false;            // arm64_apple: Mach-O, and Apple's calling convention
+  bool win = false;              // amd64_win: PE, and the calling convention of Windows
+  bool ia32 = false;             // i386: words are the only class behind split_longs
+  bool code16 = false;           // i386: real mode, whose code has to be small: no aligned loops
+  bool regparm = false;          // i386_regparm3: gcc's -mregparm=3
+  bool csky = false;             // C-SKY CK803 (ABI v2, little endian): words, no unaligned access
+  bool hardfp = false;           // csky_fpu: an FPU for floats, which are in general registers
+  bool words() const { return ia32 || csky; }
+  uint8_t ptr() const { return words() ? W : L; }   // the class of an address
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
 
@@ -220,13 +241,19 @@ struct Piece {
 };
 std::vector<Piece> split(std::string_view text);
 void parse_type(Module &m, std::string_view text);
-void emit_data(std::string_view text, std::string &out);   // the text of the data definitions
+void emit_data(std::string_view text, std::string &out, const Options &opt);   // the text of the data definitions
 Fn parse_function(Module &m, std::string_view text);
 
 // opt.cpp
 void build_cfg(Fn &f);
 void make_ssa(Fn &f);
 void optimize(Module &m, Fn &f);
+
+// long.cpp
+void split_longs(Module &m, Fn &f);   // of a 32-bit machine
+
+// csky-lower.cpp
+void soften(Module &m, Fn &f);        // csky: floats as words, and what the machine has no instructions for as calls
 
 // vec.cpp
 bool vectorize(Fn &f, const Options &opt);
@@ -236,12 +263,42 @@ void count_uses(Fn &f);
 
 // ---- machine code -------------------------------------------------------------------------------------------------------
 
-enum Reg : int8_t { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, XMM0, XMM15 = 31, NoReg = -1 };
-constexpr uint32_t bit(int r) { return 1u << r; }
-constexpr uint32_t CalleeSaved = bit(RBX) | bit(R12) | bit(R13) | bit(R14) | bit(R15);
-constexpr uint32_t IntRegs = 0xffffu & ~(bit(RSP) | bit(RBP) | bit(R11));   // R11 and XMM15 are the moves' own
-constexpr uint32_t FpRegs = 0x7fff0000u;
-constexpr uint32_t CallClobber = (IntRegs & ~CalleeSaved) | FpRegs;
+// Registers: the integer ones from 0, those of floats and vectors from FP0.
+enum Reg : int8_t { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15, NoReg = -1 };
+constexpr int8_t FP0 = 32, XMM0 = FP0, V0 = FP0;
+inline bool isfreg(int r) { return r >= FP0; }
+using RegSet = uint64_t;
+constexpr RegSet bit(int r) { return 1ull << r; }
+constexpr RegSet bits(int from, int to) { return (2ull << to) - (1ull << from); }
+
+struct Machine {
+  uint8_t arch;
+  RegSet regs[2];        // what the allocator hands out, by kind
+  int count[2];
+  RegSet saved;          // of those what a call keeps (of a float register 8 bytes)
+  int8_t itmp, ftmp;     // the moves' own; a call's address goes in itmp
+  bool amode;            // instructions read and write memory and slots, and store any constant
+  RegSet near = 0;       // those with the shorter instructions, taken first, the highest of them before the others
+  uint8_t word = 8;      // the bytes of a register
+  RegSet byte = 0;       // those whose low byte is a register too, when not all are
+  RegSet clobber() const { return (regs[0] | regs[1]) & ~saved; }
+};
+enum Arch : uint8_t { X64, A64, R64, CK };
+constexpr Machine Mx64{X64, {bits(0, 15) & ~(bit(RSP) | bit(RBP) | bit(R11)), bits(FP0, FP0 + 14)}, {13, 15},
+                       bit(RBX) | bits(R12, R15), R11, FP0 + 15, true};
+// Windows: xmm5 is the moves' own, as a call keeps xmm15 there (and all of the 16 bytes)
+constexpr Machine Mw64{X64, {Mx64.regs[0], bits(FP0, FP0 + 15) & ~bit(FP0 + 5)}, {13, 15}, bit(RBX) | bit(RSI) | bit(RDI) | bits(R12, R15) | bits(FP0 + 6, FP0 + 15), R11, FP0 + 5, true};
+// 32 bits: no register is the moves' own (31 is none). One between two places is a push and a pop, a cycle of them exchanges.
+constexpr Machine Mi32{X64, {bits(0, 7) & ~(bit(RSP) | bit(RBP)), 0}, {6, 0}, bit(RBX) | bit(RSI) | bit(RDI), 31, 31, true, 0, 4, bits(0, 3)};
+// (x16 is the moves', x17 the emitter's, x18 the platform's)
+constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {26, 31}, bits(19, 28) | bits(FP0 + 8, FP0 + 15), 16, FP0 + 31, false};
+// (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
+constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(30), bits(FP0, FP0 + 30)}, {24, 31},
+                       bit(9) | bits(18, 27) | bits(FP0 + 8, FP0 + 9) | bits(FP0 + 18, FP0 + 27), 29, FP0 + 31, false, bits(8, 15) | bits(FP0 + 8, FP0 + 15)};
+
+// (r13 is the emitter's, r8 the frame's when sp moves; no register is the moves' own, as with i386)
+constexpr Machine Mcsky{CK, {bits(0, 12), 0}, {13, 0}, bits(4, 11), 31, 31, false, 0, 4};
+constexpr Machine Mcskyfp{CK, {bits(0, 12) & ~bit(8), 0}, {12, 0}, bits(4, 11), 31, 31, false, 0, 4};
 
 enum MOp : uint8_t {
   MMov,        // d = a
@@ -259,11 +316,12 @@ enum MOp : uint8_t {
   MDiv,        // rax, rdx = a / (b | mem)
   MMulh,       // rdx = the high half of rax * b
   MCmp, MTest, // flags of a, (b | imm | mem)
-  MSet,        // d = cc
+  MSet,        // d = cc (r64, which has no flags: of the comparison of a and b or imm, of size bytes, afp)
   MCmov,       // d = cc ? b : a (tied)
   MFmov,       // d = the bits of a, between the kinds of registers
   MCvt,        // d = converted a or mem
   MSqrt,
+  MFpw,        // csky: d = alu (a FpOp) of a and b
   MCall, MXadd, MCmpxchg,
   MCopyBig,    // rep movsq
   MTls,        // d = the address of a thread-local symbol
@@ -271,15 +329,20 @@ enum MOp : uint8_t {
   MAlloca,     // rsp -= a or imm; d = the memory that is then free above the outgoing arguments
   MVec,        // d = cc (a VOp) of a and b, or imm
   MXchg,      // the places d and a (registers, or slots) exchange 8 bytes
+  MMadd,       // a64: d = mem.base + a * b, or - (alu)
+  MBfx,        // a64: d = the size bits of a from imm on, sign: extended
   MGone,       // (one whose value is made where it is read)
   MRet,        // reads the registers of the result (calls)
 };
 
+// a64: what is done to the operand b before its use, by imm bits (the extended ones after the extension)
+enum Mod : uint8_t { ModNone, ModLsl, ModLsr, ModAsr, ModUxtw, ModSxtw };
 enum Alu : uint8_t { AluAdd, AluOr, AluAnd = 4, AluSub, AluXor, AluImul = 8, AluFadd, AluFsub, AluFmul, AluFdiv, AluFxor, AluFand };
 
 struct Mem {
   int32_t base = 0, index = 0;   // temporaries, after the allocation registers + 1 (0: none)
   uint8_t scale = 1;
+  uint8_t ext = 0;               // a64: the index is the low half of a register: MOp's Mod
   int32_t slot = -1;             // a frame object (MFn::objs)
   int32_t sym = -1;              // Module::syms
   bool thread = false;
@@ -289,6 +352,7 @@ struct Mem {
   bool on = false;
 };
 
+// r64, csky: a MCmp is the last instruction of its block, whose jump compares its operands (b, imm or 0; afp: alu, a FpOp).
 // Before the allocation d, d2, a, b, mem.base and mem.index are temporaries (0: none); after it registers + 1, or for an
 // a or b the spill slot n as -(n + 1).
 struct MIns {
@@ -298,11 +362,14 @@ struct MIns {
   bool bmem = false, amem = false;   // b, or a, may be a spill slot
   bool memfirst = false;             // MCmp, MTest: mem is the first operand, not the second
   bool fp = false, afp = false;
+  uint8_t mod = 0;               // Mod
+  bool inv = false;              // a64: and, or, xor of the inverted b
+  bool vol = false;              // MLoad: a volatile one, which is no half of a pair
   int8_t fd = NoReg, fd2 = NoReg, fa = NoReg, fb = NoReg;
   int32_t d = 0, d2 = 0, a = 0, b = 0;
   Mem mem;
   int64_t imm = 0;
-  uint32_t clob = 0;
+  RegSet clob = 0;
   int32_t call = -1;             // MFn::calls
   int32_t loc = 0;               // Fn::locs
 };
@@ -312,8 +379,11 @@ struct MCallInfo {
   int32_t sym = -1;
   int64_t off = 0;
   bool plt = false, variadic = false, tail = false;
+  bool pop = false;              // ia32: the callee takes the address of the result off the stack
   int nfp = 0;
   uint8_t eh = EhThrough;
+  struct Into { int8_t r; int32_t slot, disp; uint8_t size; };
+  std::vector<Into> into;        // the registers of the result that go to a frame object right behind it
 };
 
 struct MPhiArg {
@@ -348,6 +418,7 @@ struct FrameObj {
 
 struct MFn {
   const Fn *f;
+  const Machine *mc = &Mx64;
   std::vector<MBlk> blk;         // in the order of Fn::order
   std::vector<uint8_t> cls;      // of the temporaries
   std::vector<int32_t> home;     // a temporary's frame object when it has one from the start (an incoming argument), or -1
@@ -355,13 +426,15 @@ struct MFn {
   std::vector<FrameObj> objs;
   std::vector<std::pair<int32_t, int8_t>> params;   // the temporaries that arrive in registers
   std::vector<int32_t> layout;   // the order of the blocks in the text
-  uint32_t outsize = 0, used = 0;
+  uint32_t outsize = 0;
+  RegSet used = 0;
   bool hascall = false;
   bool dynamic = false;          // rsp moves (MAlloca)
   bool twice = false;            // it calls a function that returns twice
   int32_t vaobj = -1;            // where the registers of the variadic arguments are kept, from these on
   int vaint = 0, vafp = 0;
   bool nofp = false, guard = false;
+  bool pop = false;              // MCallInfo::pop, of this function
   size_t locals = 0;             // the objects before the allocator's slots
   // Whether object a is further away from the guard word than b: the values are, then what no pointer of the program is for (a variadic
   // function's registers), and then the allocs as QBE has them, by alignment and in their order: the emitter gives the arrays last.
@@ -387,11 +460,11 @@ struct Pool {                    // float constants of the module: bits and size
   }
 };
 
-MFn select(Module &m, Fn &f, Pool &pool);     // isel.cpp
+MFn select(Module &m, Fn &f, Pool &pool);     // x64-isel.cpp
 void allocate(MFn &f);                        // regalloc.cpp
 // refs: the symbols that the exception tables reach through DW.ref.NAME
 void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs);   // emit.cpp
-void emit_pool(const Pool &pool, std::string &out);
-void emit_ref(const std::string &name, std::string &out);
+void emit_pool(const Pool &pool, std::string &out, const Options &opt);
+void emit_ref(const std::string &name, std::string &out, const Options &opt);
 
 }  // namespace cg

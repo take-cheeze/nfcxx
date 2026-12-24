@@ -39,7 +39,7 @@ end
 $monomir_preload_only = true
 $pathb_ssa_build_preload_only = true
 load File.join(ROOT, "scripts", "monomir-to-pathb.rb")
-%w[monomir-std monomir-scalarize monomir-loops monomir-inline monomir-drops
+%w[monomir-std monomir-iter monomir-scalarize monomir-loops monomir-inline monomir-drops
    monomir-alloc monomir-offset monomir-vector monomir-copies monomir-loads
    monomir-bytes monomir-asm monomir-function-cache].each do |mod|
   require File.join(ROOT, "scripts", mod)

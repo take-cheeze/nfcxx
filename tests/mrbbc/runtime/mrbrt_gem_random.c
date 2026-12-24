@@ -143,11 +143,7 @@ static int64_t seed_arg(const MV *v) {
     return (int64_t)d;
   }
   if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Bignum seed is not lowered yet");
-  if (tag_of(v) != MRBBC_INT) {
-    char msg[160];
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
-    mrbbc_raise("TypeError", msg);
-  }
+  v = conv_arg(v, MRBBC_INT);
   return int_of(v);
 }
 
@@ -232,6 +228,7 @@ static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int ker
     mv_fstore(dst, flt_value(mt_real(m) * max));
     return;
   }
+  if (kernel && tag_of(a) != MRBBC_FLT && tag_of(a) != MRBBC_BIG) a = conv_arg(a, MRBBC_INT);
   if (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT) {
     int64_t n;
     if (tag_of(a) == MRBBC_FLT) {
@@ -251,11 +248,6 @@ static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int ker
     return;
   }
   if (tag_of(a) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Bignum bound of rand is not lowered yet");
-  if (kernel) {
-    char msg[160];
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(a));
-    mrbbc_raise("TypeError", msg);
-  }
   random_invalid(a);
 }
 
@@ -370,12 +362,7 @@ void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV 
         else mv_fstore(dst, a->items[len == 1 ? 0 : rand_upto(m, len)]);
         return;
       }
-      if (tag_of(&args[0]) != MRBBC_INT) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(&args[0]));
-        mrbbc_raise("TypeError", msg);
-      }
-      n = (long)int_of(&args[0]);
+      n = (long)int_arg(&args[0]);
       if (n < 0) mrbbc_raise("ArgumentError", "negative sample number");
       if (n > len) n = len;
       out = new_ary_value(n);

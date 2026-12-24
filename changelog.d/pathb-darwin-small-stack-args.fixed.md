@@ -1,0 +1,1 @@
+- Path B: on arm64 macOS a `char`, `short` or `bool` argument that goes on the stack takes its own size, as clang has it. It took four bytes, so a call between code of Path B and of clang with more than eight integer arguments read wrong values.

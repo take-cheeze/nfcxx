@@ -412,13 +412,14 @@ riscv64_tests() {
 \tbeqz a0, 8
 \t.byte 1\n\tnop
 \t.uleb128 a-b
+\t.sleb128 a-b
 \t.data\n\tnop
 \t.short foo
 \t.set ., 4
 \t.globl .L
 .Lx:\t.size .Lx, foo
 x:\tlui a0, %tprel_hi(x)
-f:\t.cfi_startproc\n\t.cfi_endproc
+f:\t.cfi_startproc\n\t.cfi_offset f32, 8\n\t.cfi_endproc
 \t.file 1 "a.c"\n\t.loc 1 1\n\tnop
 L
   [ -x build/qbe/qbe ] || return
@@ -438,10 +439,10 @@ L
   printf '#include <stdio.h>\nint f(int n) { return n < 2 ? n : f(n - 1) + f(n - 2); }\nint main(void) { printf("%%d %%g\\n", f(20), f(3) * 1.5); }\n' > "$work/rv.c"
   mkdir "$work/rvcc"; printf '#!/bin/sh\necho cc >> "%s/rvcc.log"\nexec "%s" "$@"\n' "$work" "$(command -v ${c}gcc)" > "$work/rvcc/cc"; chmod +x "$work/rvcc/cc"
   local ok=1
-  PATHB_QBE_TARGET=rv64 PATH="$work/rvcc:$PATH" NFCXX_PATHB_AS= scripts/pathb-cc.rb -c "$work/rv.c" -o "$work/rvd.o" && [ ! -e "$work/rvcc.log" ] || ok=0
+  PATHB_QBE_TARGET=rv64 PATH="$work/rvcc:$PATH" NFCXX_PATHB_AS= scripts/pathb-cc.rb --keep="$work/rvs" -c "$work/rv.c" -o "$work/rvd.o" && [ ! -e "$work/rvcc.log" ] || ok=0
   PATHB_QBE_TARGET=rv64 PATH="$work/rvcc:$PATH" NFCXX_PATHB_AS=gas scripts/pathb-cc.rb -c "$work/rv.c" -o "$work/rvg.o" && [ -e "$work/rvcc.log" ] || ok=0
-  cmp <(${c}objdump -srd "$work/rvd.o" | tail -n +3) <(${c}objdump -srd "$work/rvg.o" | tail -n +3) &&
-    ${c}gcc "$work/rvd.o" -o "$work/rvd" && [ "$($run "$work/rvd")" = "6765 3" ] || ok=0
+  for f in rvd rvg; do ${c}gcc "$work/$f.o" -o "$work/$f" && [ "$($run "$work/$f")" = "6765 3" ] || ok=0; done
+  check "riscv64 driver's assembly" --arch=riscv64 "$work"/rvs/*.s
   [ $ok = 1 ] && echo "ok riscv64 driver" || { echo "FAIL riscv64 driver"; fail=1; }
 }
 part() { # NAME: its tests, beside the others, in a directory of their own

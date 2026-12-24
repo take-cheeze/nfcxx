@@ -30,10 +30,11 @@ module CiScope
     be/nfcxx_ldrt\.c\z|nfcxx\z|
     scripts/(?:nfcxx-(?:body|host-cflags|host-libs|gcc-plan|freestanding|freestanding-setup)|gcc-cc|host-sys|
       pathb-(?:ldrt|x87-thunks))\.rb\z|
+    tools/pathb-cg/a64|tests/pathb-cg/apple|
     tests/(?:run\.sh\z|(?:builtins|trace|c|cxx-driver|lib|target)/))}nx
   # Elsewhere in what the job reads, a changed line that names macOS (the Mach-O branch of an emitter, the job itself).
   MACOS_WORD = /darwin|macos|__APPLE__|mach-o/in
-  MACOS_READS = %w[be scripts lib tests/cases .github/workflows/ci.yml].freeze
+  MACOS_READS = %w[be scripts lib tools/pathb-cg tests/cases .github/workflows/ci.yml].freeze
   PATHB_JOBS = %w[pathb-test].freeze
   # The bc2cpp jobs of ci.yml: required whenever bc2cpp_changed is true (or on a manual run).
   BC2CPP_JOBS = %w[mrbc-rb mrbbc-worlds mrbc-snapshot].freeze

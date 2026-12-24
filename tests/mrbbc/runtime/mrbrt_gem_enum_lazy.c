@@ -39,6 +39,16 @@ RT_SHARED void lazy_of(MV *dst, const MV *recv) {
   }
   if (tag_of(recv) == MRBBC_RANGE) {
     const MRange *r = (const MRange *)ptr_of(recv);
+    if (tag_of(&r->first) == MRBBC_INT && tag_of(&r->last) == MRBBC_FLT && flt_of(&r->last) > 1e300) {
+      /* 1..Float::INFINITY has no end, as 1.. */
+      MV none = nil_value();
+      mrbbc_gc_enter(&frame, roots, 1);
+      mv_fstore(&roots[0], none);
+      mrbbc_range_new(&roots[0], &r->first, &none, 0);
+      lazy_of(dst, &roots[0]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     if (tag_of(&r->first) != MRBBC_INT || (tag_of(&r->last) != MRBBC_INT && tag_of(&r->last) != MRBBC_NIL))
       mrbbc_raise("NotImplementedError", "lazy of a Range of non-Integers is not lowered yet");
   } else if (enumobj_value(recv)) {
