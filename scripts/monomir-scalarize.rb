@@ -122,6 +122,35 @@ module MonomirScalarize
     scans
   end
 
+  # A SWITCH whose arms are all one block (what is left of mrustc's drop
+  # of a partly moved enum once its arms turn out to have nothing to do)
+  # is a GOTO, and that block is part of this one if nothing else goes
+  # there. The rewrites below then see the blocks as without the drop.
+  def one_way_switches(functions)
+    functions.each do |fn|
+      body = fn[:body]
+      next unless body && body.match?(/^\t\tSWITCH .+ \{ (\d+)(?:, \1)* \}$/)
+      blocks = body.scan(/^\t(\d+): \{\n(.*?)\n\t\}$/m).to_h
+      uses = Hash.new(0)
+      # (every number of a terminator: a value counted as a block only keeps that block)
+      blocks.each_value { |text| text.lines.last.scan(/(?<![\w@.])\d+\b/).uniq.each { |n| uses[n] += 1 } }
+      blocks.each_key do |id|
+        while (text = blocks[id]) && (m = text.match(/^\t\tSWITCH .+ \{ (\d+)(?:, \1)* \}\z/))
+          target = m[1]
+          rest = blocks[target]
+          alone = rest && target != id && target != "0" && uses[target] == 1
+          joined = m.pre_match + (alone ? rest : "\t\tGOTO #{target}")
+          body = body.sub("\t#{id}: {\n#{text}\n\t}") { "\t#{id}: {\n#{joined}\n\t}" }
+          blocks[id] = joined
+          next unless alone
+          body = body.sub("\t#{target}: {\n#{rest}\n\t}\n") { "" }
+          blocks[target] = nil
+        end
+      end
+      fn[:body] = body
+    end
+  end
+
   # Summarize an enum arm that forwards its second argument to a
   # direct call with a unit tuple. An optional function item is inert.
   # Reject cleanup, side effects, and wrappers with a live old result.

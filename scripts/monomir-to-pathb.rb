@@ -5398,6 +5398,7 @@ enum_glue = []
 # (The rewrites of the MIR see what an ASSIGN or a CALL writes, not what an asm! does: a function with one is not theirs.)
 plain = functions.reject { |fn| fn[:body] && fn[:body].include?("\t\tASM") }
 plain_count = plain.size
+MonomirScalarize.one_way_switches(plain) unless $borrow
 MonomirLoops.specialize(plain, statics, types) unless $borrow
 MonomirInline.fuse(plain, types) unless $borrow
 functions.concat(plain.drop(plain_count))
