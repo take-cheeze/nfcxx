@@ -137,7 +137,7 @@ struct Emit {
   }
 
   // (the saved registers are next to the frame's base, where pushes put them; pops are shorter from two on)
-  bool pops() const { return !leaf && saves.size() > 1; }
+  bool pops() const { return !leaf && !f.dynamic && saves.size() > 1; }
   void epilogue(bool state) {
     bool cfi = m.opt.unwind && !leaf;
     if (cfi && state) t("\t.cfi_remember_state\n");
@@ -401,6 +401,19 @@ struct Emit {
         else t("\txorl %edx, %edx\n");
         op(i.sign ? "idiv" : "div", i.sz);
         src(i, i.b, i.sz);
+        return nl();
+      case MAlloca:
+        t("\tsubq ");
+        if (i.hasimm) o += '$', n(i.imm);
+        else r(i.a, 8);
+        t(", %rsp\n");
+        if (f.outsize) {
+          t("\tleaq ");
+          n((f.outsize + 15) & ~15u);
+          t("(%rsp), ");
+        } else
+          t("\tmovq %rsp, ");
+        r(i.d, 8);
         return nl();
       case MMulh:
         op(i.sign ? "imul" : "mul", i.sz);
@@ -719,7 +732,8 @@ struct Emit {
         at = (at + x.size + x.align - 1) & ~(x.align - 1);
         x.off = -(int32_t)at;
       }
-      frame = (int32_t)((at + low + 15) & ~15u);
+      // (what is allocated later goes between the outgoing arguments and the rest: they have a multiple of 16)
+      frame = (int32_t)((at + (f.dynamic ? (low + 15) & ~15u : low) + 15) & ~15u);
     } else {
       for (int32_t k : ord) {
         FrameObj &x = f.objs[k];
@@ -790,6 +804,16 @@ struct Emit {
       }
     }
     if (!leaf) down(frame - 8 * (int32_t)saves.size());
+    if (f.vaobj >= 0) {   // (%al: whether there are any in the SSE registers)
+      static const int8_t Int[6] = {RDI, RSI, RDX, RCX, R8, R9};
+      int32_t at = f.objs[f.vaobj].off;
+      for (int k = f.vaint; k < 6; k++) t("\tmovq "), r(Int[k] + 1, 8), comma(), n(at + 8 * k), t("(%rbp)\n");
+      if (f.vafp < 8) {
+        t("\ttestb %al, %al\n\tje .Lxva"), n(label), nl();
+        for (int k = f.vafp; k < 8; k++) t("\tmovaps "), r(XMM0 + k + 1, 16), comma(), n(at + 48 + 16 * k), t("(%rbp)\n");
+        t(".Lxva"), n(label), t(":\n");
+      }
+    }
     // the blocks that jumps reach
     size_t nb = f.blk.size();
     std::vector<char> ref(nb, 0), skip(nb, 0);

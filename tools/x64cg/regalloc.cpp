@@ -578,7 +578,8 @@ struct Alloc_ {
         for (const MPhiArg &a : p.arg) {
           if (!a.v || id[a.v] < 0) continue;
           int32_t x = find(id[p.d]), y = find(id[a.v]);
-          if (x == y || meet(seg[x], seg[y])) continue;
+          // (with a function that returns twice, a value may be read again after its last use in the order of the code)
+          if (x == y || f.twice || meet(seg[x], seg[y])) continue;
           join(seg[x], seg[y]);
           rep[y] = x;
         }
@@ -589,7 +590,7 @@ struct Alloc_ {
       size_t o = 0;
       size_t from = objs.size() > 64 ? objs.size() - 64 : 0;
       for (o = from; o < objs.size(); o++)
-        if (!meet(objs[o].second, seg[i])) break;
+        if (!f.twice && !meet(objs[o].second, seg[i])) break;
       if (o == objs.size()) {
         f.objs.push_back({8, 8});
         objs.push_back({(int32_t)f.objs.size() - 1, {}});

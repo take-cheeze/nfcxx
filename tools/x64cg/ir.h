@@ -38,6 +38,7 @@ enum Op : uint8_t {
   Ext,                   // size, sign: a
   Exts, Truncd, Ftosi, Ftoui, Sitof, Uitof,   // acls: the argument's class
   Cast, Copy, Alloc, Call, Blit, Xadd, Cmpxchg0, Cmpxchg1, Mulh,
+  Vastart,               // a: the va_list
   Ehptr, Ehsel,          // the exception and the selector that a landing pad is entered with
   Select,                // aux: Fn::sels: the comparison; a when it holds, else b
 };
@@ -246,6 +247,7 @@ enum MOp : uint8_t {
   MCopyBig,    // rep movsq
   MTls,        // d = the address of a thread-local symbol
   MEh,         // d, d2 = the exception and the selector, at the start of a landing pad
+  MAlloca,     // rsp -= a or imm; d = the memory that is then free above the outgoing arguments
   MGone,       // (one whose value is made where it is read)
   MRet,        // reads the registers of the result (calls)
 };
@@ -331,6 +333,10 @@ struct MFn {
   std::vector<int32_t> layout;   // the order of the blocks in the text
   uint32_t outsize = 0, used = 0;
   bool hascall = false;
+  bool dynamic = false;          // rsp moves (MAlloca)
+  bool twice = false;            // it calls a function that returns twice
+  int32_t vaobj = -1;            // where the registers of the variadic arguments are kept, from these on
+  int vaint = 0, vafp = 0;
 };
 
 struct Pool {                    // float constants of the module: bits and size

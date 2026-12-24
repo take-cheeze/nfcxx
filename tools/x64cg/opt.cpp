@@ -654,7 +654,7 @@ struct Opt {
   bool changed = false;
   static bool pure(uint8_t op) {
     switch (op) {
-      case Nop: case Load: case Store: case Call: case Ehptr: case Ehsel: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
+      case Nop: case Load: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
     }
     return true;
   }

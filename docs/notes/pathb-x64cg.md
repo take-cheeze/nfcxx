@@ -13,11 +13,8 @@ says. QBE is not run when nothing is left for it. The text between it and the as
 
 ## What goes to QBE
 
-- variadic definitions, `vaarg`;
-- conversions between floats and unsigned 64-bit integers;
-- `alloc` outside of the entry block or of a size that is not constant;
-- by value: aggregates that are empty, of an odd size or large;
-- objects aligned on more than 16;
+- objects aligned on more than 16, or larger than 2 GB;
+- a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
 - everything, for another target than `amd64_sysv` and for an option of QBE's that it does not know (`-G`, `-n`, ...).
 
 `NFCXX_X64CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
@@ -62,17 +59,32 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
   no call site either, which is how the personality routine knows.
 - `DW.ref.NAME`, the pointers to the typeinfos, are defined once in a file: by QBE if its part has them, else here.
 
+## Variadic functions, `alloca`, `setjmp`
+
+- `vaarg` is expanded when the IL is read (`parse.cpp`), into the two ways of the ABI: the save area while the offset is in it, or
+  the caller's stack. So are the conversions between floats and unsigned 64-bit integers, as sequences of signed ones.
+- The save area of a variadic function is an object of its frame. The prologue stores the registers that no named parameter has,
+  the SSE ones only if `%al` says that there are any.
+- An `alloc` of a constant size that runs once at most (in the entry block, or in a block that only it leads to) is an object of
+  the frame. Any other moves `%rsp`. The outgoing arguments stay at the bottom, so its result is above them, and such a function
+  restores its registers from the frame rather than with `pop`.
+- A structure of an odd size is loaded into a register with two loads that overlap, which read nothing behind its end. (QBE reads
+  the whole 8 bytes.)
+- In a function that calls `setjmp` or another one that returns twice, no two values or objects share a slot: the second return
+  reads what the code behind the first one has no more use for.
+
 ## Checks
 
 `tests/pathb-x64cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well) through both code generators,
-whose programs have to print the same. `X64CG_FUZZ=3000 X64CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
+whose programs have to print the same. Random signatures (`abi.rb`) are compiled by it, by QBE and by the C compiler, and each calls
+the others' functions: scalars and structures by value, variadic or not. `X64CG_FUZZ=3000 X64CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=x64 NFCXX_X64CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
 
 The random functions found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
-`swap-slots.ssa`).
+`swap-slots.ssa`, `isel7.ssa`).
 
 ## Measured
 
@@ -81,9 +93,9 @@ The random functions found as many faults in QBE as in it. The fixes are in the 
 | | QBE | x64cg | GCC `-O2` |
 |---|---|---|---|
 | code generation (CPU) | 0.89 s | 0.51 s | |
-| functions compiled | all | 1,667 of 1,690 | |
-| `.text` | 1,419,056 | 1,356,112 | 1,033,834 |
-| a benchmark of queries | 2.45 s | 2.21 s | 1.50 s |
+| functions compiled | all | all (1,690) | |
+| `.text` | 1,419,056 | 1,344,028 | 1,033,834 |
+| a benchmark of queries | 2.48 s | 2.21 s | 1.50 s |
 
 19 C++ programs of `tests/pathb-qbe/cases` that throw a lot or use the standard library's containers (854 functions, all compiled):
 `.text` 198,418 with QBE and 196,476 with x64cg.

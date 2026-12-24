@@ -313,6 +313,92 @@ struct Parser {
     lx.lines();
     lx.need('{');
   }
+  // Ends the block cur with a jump on R (to the first when it is not 0) to two new blocks, or without R to one: their numbers
+  // follow each other. The place of the block in the phis of others goes to what `cur` is at the end of the IL's block.
+  std::vector<int32_t> seen, tail;
+  int origin = -1;
+  int32_t fresh() {
+    int32_t b = (int32_t)f.blk.size();
+    f.blk.emplace_back();
+    seen.resize(b + 1);
+    seen[b] = 1;
+    auto from = mode(cur);
+    mode(b) = from;
+    return b;
+  }
+  void go(int32_t to) {
+    f.blk[cur].jt = Jjmp;
+    f.blk[cur].s1 = to;
+    f.blk[cur].loc = loc;
+  }
+  void enter(int32_t b) {
+    cur = b;
+    if ((int32_t)tail.size() <= origin) tail.resize(origin + 1, -1);
+    tail[origin] = b;
+  }
+  Ref op(uint8_t o, uint8_t c, Ref a, Ref b, Ref to = 0, uint8_t acls = None) {
+    if (!to) to = f.newtmp(None);
+    Ins &i = add(o, c, to);
+    i.a = a;
+    i.b = b;
+    i.acls = acls == None ? c : acls;
+    return to;
+  }
+  Ref read(uint8_t c, Ref at, uint8_t size, Ref to = 0) {
+    to = op(Load, c, at, 0, to);
+    f.blk[cur].ins.back().size = size;
+    return to;
+  }
+  void write(Ref v, Ref at, uint8_t size) {
+    Ins &i = add(Store, size == 8 ? L : W, 0);
+    i.a = v;
+    i.b = at;
+    i.size = size;
+  }
+  // The next variadic argument: from the registers' save area while the offset is in it, else from the caller's stack.
+  void vaarg(uint8_t c, Ref to) {
+    Ref ap = ref();
+    bool fp = isfp(c);
+    Ref at = op(Add, L, ap, f.number(fp ? 4 : 0));
+    Ref off = read(L, at, 4);
+    Ref in = op(Cmp, W, off, f.number(fp ? 176 : 48), 0, L);
+    f.blk[cur].ins.back().cc = CcB;
+    int32_t reg = fresh(), stk = fresh(), join = fresh();
+    Blk &b = f.blk[cur];
+    b.jt = Jnz, b.jarg = in, b.s1 = reg, b.s2 = stk, b.loc = loc;
+    cur = reg;
+    Ref r = op(Add, L, read(L, op(Add, L, ap, f.number(16)), 8), off);
+    write(op(Add, L, off, f.number(fp ? 16 : 8)), at, 4);
+    go(join);
+    cur = stk;
+    Ref over = op(Add, L, ap, f.number(8)), s = read(L, over, 8);
+    write(op(Add, L, s, f.number(8)), over, 8);
+    go(join);
+    enter(join);
+    Ref p = f.newtmp(None);
+    define(p, L, cur, -1);
+    f.blk[cur].phi.push_back({p, L, {reg, stk}, {r, s}});
+    read(c, p, c == L || c == D ? 8 : 4, to);
+  }
+  // A float of class k as an unsigned long: what is 2^63 or more does not fit a signed one, whose conversion is then
+  // negative, and has its low bits from that of the difference.
+  void toulong(uint8_t k, Ref to) {
+    Ref x = ref();
+    Ref t = op(Ftosi, L, x, 0, 0, k), over = op(Sar, L, t, f.number(63));
+    Ref less = op(Add, k, x, f.number(k == S ? 0xdf000000ll : (int64_t)0xc3e0000000000000ull));
+    Ref u = op(Ftosi, L, less, 0, 0, k);
+    op(Or, L, op(And, L, u, over), t, to);
+  }
+  // An unsigned long as a float: a large one is halved (its last bit stays, for the rounding), and the exponent goes up by 1.
+  void fromulong(uint8_t c, Ref to) {
+    Ref x = ref();
+    uint8_t k = c == S ? W : L;
+    Ref big = op(Shr, L, x, f.number(63));
+    Ref h = op(Or, L, op(Shr, L, x, big), op(And, L, x, f.number(1)));
+    Ref v = op(Cast, k, op(Sitof, c, h, 0, 0, L), 0, 0, c);
+    op(Cast, c, op(Add, k, v, op(Shl, k, big, f.number(c == S ? 23 : 52))), 0, to, k);
+  }
+
   // (an instruction in block cur)
   int32_t loc = 0;   // of the instructions that follow, up to the end of the block
   Ins &add(uint8_t op, uint8_t c, Ref to) {
@@ -469,19 +555,19 @@ struct Parser {
       case "truncd"_k: return unary(Truncd, c, to, D);
       case "stosi"_k: return unary(Ftosi, c, to, S);
       case "dtosi"_k: return unary(Ftosi, c, to, D);
-      case "stoui"_k: return unary(Ftoui, c, to, S);
-      case "dtoui"_k: return unary(Ftoui, c, to, D);
+      case "stoui"_k: return c == L ? toulong(S, to) : unary(Ftoui, c, to, S);
+      case "dtoui"_k: return c == L ? toulong(D, to) : unary(Ftoui, c, to, D);
       case "swtof"_k: return unary(Sitof, c, to, W);
       case "sltof"_k: return unary(Sitof, c, to, L);
       case "uwtof"_k: return unary(Uitof, c, to, W);
-      case "ultof"_k: return unary(Uitof, c, to, L);
+      case "ultof"_k: return fromulong(c, to);
       case "cast"_k: return unary(Cast, c, to, c == W ? S : c == L ? D : c == S ? W : L);
       case "copy"_k: return unary(Copy, c, to, c);
       case "alloc1"_k: case "alloc2"_k: case "alloc4"_k: return alloc(to, 4);
       case "alloc8"_k: return alloc(to, 8);
       case "alloc16"_k: return alloc(to, 16);
       case "call"_k: return call(c, type, to);
-      case "vaarg"_k: throw Refuse{"vaarg"};
+      case "vaarg"_k: return vaarg(c, to);
       case "ehptr"_k: case "ehsel"_k: {
         // (once in a pad: the registers are read at its start)
         uint8_t op = w == "ehptr" ? Ehptr : Ehsel;
@@ -593,7 +679,13 @@ struct Parser {
         loc = (int32_t)f.locs.size() - 1;
         return;
       }
-      case "vastart"_k: throw Refuse{"variadic"};
+      case "vastart"_k: {
+        if (!f.variadic) lx.fail("vastart outside of a variadic function");
+        f.leaf = false;   // (its frame has the registers' save area)
+        Ref a = ref();
+        add(Vastart, L, 0).a = a;
+        return;
+      }
     }
     if (w.substr(0, 2) == "eh") return tables(w);
     throw Refuse{"instruction " + std::string(w)};
@@ -680,7 +772,7 @@ struct Parser {
       f.blk[b].succs([&](int32_t s) { if (f.blk[s].pad >= 0) throw Refuse{"a jump to a landing pad"}; });
       for (size_t k = 0; k < f.blk[b].ins.size(); k++) {
         const Ins &i = f.blk[b].ins[k];
-        if ((i.op == Ehptr || i.op == Ehsel) && f.blk[b].pad < 0) throw Error{"ehptr outside of a landing pad"};
+        if ((i.op == Ehptr || i.op == Ehsel) && f.blk[b].pad < 0) throw Refuse{"ehptr outside of the start of a landing pad"};
         if (i.op != Call) continue;
         CallInfo &c = f.calls[i.aux];
         c.eh = unwind[b].first == EhThrough && f.ehnoexc ? (uint8_t)EhTerm : unwind[b].first;
@@ -729,8 +821,6 @@ struct Parser {
   void body() {
     f.tmp.emplace_back();   // (no temporary has the number 0)
     header();
-    if (f.variadic) throw Refuse{"variadic"};
-    std::vector<int32_t> seen;
     for (;;) {
       lx.lines();
       if (lx.p >= lx.e) lx.fail("} expected");
@@ -745,7 +835,7 @@ struct Parser {
           f.blk[cur].jt = Jjmp;
           f.blk[cur].s1 = b;
         }
-        cur = b;
+        cur = origin = b;
         loc = 0;
       } else {
         if (cur < 0 || f.blk[cur].jt != Jnone) lx.fail("a label expected");
@@ -758,6 +848,11 @@ struct Parser {
     seen.resize(f.blk.size());
     for (size_t i = 0; i < f.blk.size(); i++)
       if (!seen[i] || f.blk[i].jt == Jnone) throw Error{"a block without a definition or an end in " + f.name};
+    tail.resize(f.blk.size(), -1);
+    for (Blk &b : f.blk)
+      for (Phi &p : b.phi)
+        for (int32_t &x : p.blk)
+          if (tail[x] >= 0) x = tail[x];
     split_calls();
   }
 };

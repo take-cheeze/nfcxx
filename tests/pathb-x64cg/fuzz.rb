@@ -66,7 +66,7 @@ class Fuzz
     when 0...0.5 then let(cls, "#{pick(%w[add sub mul add])} #{val(env, cls)}, #{val(env, cls)}")
     when 0.5...0.6 then let(cls, "sub #{cls}_0, #{val(env, cls)}")
     when 0.6...0.75 then let(cls, "#{pick(%w[swtof uwtof])} #{val(env, "w")}")
-    when 0.75...0.8 then let(cls, "sltof #{val(env, "l")}")
+    when 0.75...0.8 then let(cls, "#{pick(%w[sltof ultof])} #{val(env, "l")}")
     when 0.8...0.9 then let(cls, cls == "d" ? "exts #{val(env, "s")}" : "truncd #{val(env, "d")}")
     else let(cls, "load#{cls} #{address(env)}")
     end
@@ -78,6 +78,16 @@ class Fuzz
 
     by = let(cls, "and #{let(cls, "or #{val(env, cls)}, 1")}, 1048575")
     let(cls, "#{op} #{val(env, cls, 0.05)}, #{by}")
+  end
+
+  # memory that is allocated here, of a size that is known or not: a value goes through its end
+  def allocation(env)
+    size = @r.rand < 0.5 ? @r.rand(1..12) * 8 : let("l", "add #{let("l", "and #{val(env, "l")}, 120")}, 8")
+    at = let("l", "alloc#{pick([8, 16])} #{size}")
+    put("storel #{val(env, "l")}, #{at}")
+    last = let("l", "sub #{let("l", "add #{at}, #{size}")}, 8")
+    put("storel #{val(env, "l")}, #{last}")
+    let("l", "loadl #{at}")
   end
 
   def store(env)
@@ -132,7 +142,13 @@ class Fuzz
         at = address(env)   # a read, an operation and a write of one place
         x = let(cls, "load#{cls} #{at}")
         let(cls, "#{pick(%w[add sub and or xor])} #{x}, #{val(env, cls)}").tap { |y| put("store#{cls} #{y}, #{at}") }
-      when 0.89...0.95 then return store(env)
+      when 0.89...0.94 then return store(env)
+      when 0.94...0.95
+        of, cls = pick(%w[s d]), "l"
+        let("l", "#{of}toui #{val(env, of)}")
+      when 0.95...0.96
+        cls = "l"
+        allocation(env)
       else
         r, cls = call(env, cls)
         r

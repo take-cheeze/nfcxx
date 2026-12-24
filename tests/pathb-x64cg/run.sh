@@ -1,6 +1,7 @@
 #!/bin/bash
 # tools/x64cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-x64cg.md): QBE's tests and those in cases/
-# through it; random functions (fuzz.rb), whose results have to be QBE's; a module of which QBE gets a part; and the
+# through it; random functions (fuzz.rb), whose results have to be QBE's; random
+# signatures (abi.rb), whose callers and callees are QBE's and the C compiler's too; a module of which QBE gets a part; and the
 # driver's switch, NFCXX_PATHB_CODEGEN=x64, with and without -g.
 #   tests/pathb-x64cg/run.sh   (X64CG_FUZZ: random programs of 8 functions, default 200; X64CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
@@ -48,10 +49,26 @@ seq "$from" $((from + ${X64CG_FUZZ:-200} - 1)) |
   xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"
 
-# a variadic definition is QBE's, its neighbours are ours, and they call each other
+# the calling convention: the same signatures compiled by this, by QBE and by the C compiler, which call each other
+abi() {
+  local p=$work/a$1 x
+  ruby tests/pathb-x64cg/abi.rb "$1" 10 "$p" && "$work/x64cg" -o "$p.x1.s" "$p.il" && "$work/x64cg" -o "$p.x2.s" "$p.2.il" &&
+    build/qbe/qbe -o "$p.q2.s" "$p.2.il" || { echo "FAIL seed $1"; return; }
+  for x in x q; do
+    cc -O1 -w -no-pie -o "$p.$x" "$p.c" "$p.x1.s" "$p.${x}2.s" && timeout 20 "$p.$x" > "$p.o" || { echo "FAIL seed $1 ($x)"; head -5 "$p.o"; return; }
+  done
+  echo "ok seed $1"
+  rm -f "$p".*
+}
+export -f abi
+seq "$from" $((from + ${X64CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
+cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
+
+# a function that is refused is QBE's, its neighbours are ours, and they call each other
 cat > "$work/part.il" <<'EOF'
 export function w $second(w %n, ...) {
 @start
+	%big =l alloc8 5000000000
 	%ap =l alloc8 32
 	vastart %ap
 	%a =w vaarg %ap

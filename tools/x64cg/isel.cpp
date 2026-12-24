@@ -46,6 +46,8 @@ struct Sel {
     mf.objs.push_back({size, align});
     return (int32_t)mf.objs.size() - 1;
   }
+  // (an object of whole eightbytes takes them from registers whatever its size is)
+  static uint32_t whole(uint32_t size) { return size ? (size + 7) & ~7u : 8; }
   int32_t loc = 0;   // of what is selected
   void push(const MIns &i) {
     cur->ins.push_back(i);
@@ -590,6 +592,25 @@ struct Sel {
     uint32_t n = t.size - 8 * k;
     if (n > 8) n = 8;
     bool fp = isfp(t.cls[k]);
+    if (!fp && (n == 3 || n > 4) && n != 8) {   // two loads that overlap
+      uint8_t z = n > 4 ? 4 : 2;
+      int32_t v = newv(L), lo = newv(L), hi = newv(L), up = newv(L);
+      MIns o = make(MAlu, L, v), sh = make(MShift, L, up), a0 = make(MLoad, L, lo), a1 = make(MLoad, L, hi);
+      o.alu = AluOr;
+      o.tied = o.comm = true;
+      o.a = lo;
+      o.b = up;
+      sh.alu = Shl;
+      sh.tied = sh.hasimm = true;
+      sh.imm = 8 * (n - z);
+      sh.a = hi;
+      a0.size = a1.size = z;
+      a0.mem = a1.mem = a;
+      a0.mem.disp += 8 * k;
+      a1.mem.disp += 8 * k + n - z;
+      for (const MIns &i : {o, sh, a1, a0}) made.push_back(i);
+      return v;
+    }
     if (n != 8 && n != 4 && n != 2 && n != 1) throw Refuse{"an aggregate of an odd size in registers"};
     uint8_t c = fp ? (n == 8 ? D : S) : n == 8 ? L : W;
     if (fp && n < 4) throw Refuse{"an aggregate of an odd size in registers"};
@@ -605,7 +626,6 @@ struct Sel {
   void call(const Ins &i, bool tail) {
     const CallInfo &c = f.calls[i.aux];
     const Type *rt = c.rettype >= 0 ? &m.types[c.rettype] : nullptr;
-    if (rt && rt->size == 0) throw Refuse{"an empty aggregate"};
     bool hidden = rt && rt->inmem;
     int nfp;
     uint32_t stack;
@@ -620,7 +640,7 @@ struct Sel {
     std::vector<MIns> made, stores;   // (in the order of the reversed code)
     // the result
     if (rt) {
-      int32_t slot = i.to ? obj[i.to] : newobj(rt->size, rt->align);
+      int32_t slot = i.to ? obj[i.to] : newobj(whole(rt->size), rt->align);
       if (i.to && need[i.to]) {
         MIns la = make(MLea, L, i.to);
         la.mem.on = true;
@@ -636,9 +656,7 @@ struct Sel {
           if (k == 0) o.d = v, o.fd = r;
           else o.d2 = v, o.fd2 = r;
           uint32_t sz = rt->size - 8 * k;
-          if (sz > 8) sz = 8;
-          if (sz != 8 && sz != 4 && sz != 2 && sz != 1) throw Refuse{"an aggregate of an odd size in registers"};
-          if (fp && sz < 4) throw Refuse{"an aggregate of an odd size in registers"};
+          if (sz != 4 || !fp) sz = 8;
           MIns st = make(MStore, fp ? D : L);
           st.size = (uint8_t)sz;
           st.a = v;
@@ -680,14 +698,28 @@ struct Sel {
         continue;
       }
       const Type &t = m.types[a.type];
-      if (t.size == 0) throw Refuse{"an empty aggregate"};
       Mem s = address(a.r);
       std::vector<MIns> am;
       am.swap(pend);
       if (p.off < 0) {
         for (int q = 0; q < (t.size > 8 ? 2 : 1); q++) ci.uses.emplace_back(part(t, s, q, made), p.r[q]);
       } else {
-        if (t.size > 256) throw Refuse{"a large aggregate argument"};
+        if (t.size > 256) {
+          int32_t v = newv(L), w = newv(L);
+          MIns o = make(MCopyBig, L), to = make(MLea, L, v), from = make(MLea, L, w);
+          o.fa = RDI;
+          o.fb = RSI;
+          o.imm = t.size;
+          o.clob = bit(RDI) | bit(RSI) | bit(RCX);
+          o.a = v;
+          o.b = w;
+          to.mem.on = true;
+          to.mem.out = p.off;
+          from.mem = s;
+          for (const MIns &x : {o, to, from}) stores.push_back(x);
+          for (MIns &x : am) stores.push_back(x);
+          continue;
+        }
         uint32_t off = 0;
         for (uint8_t z : {16, 8, 4, 2, 1})
           while (t.size - off >= z) {
@@ -707,7 +739,7 @@ struct Sel {
       }
       for (MIns &x : am) (p.off < 0 ? made : stores).push_back(x);
     }
-    if (c.env) ci.uses.emplace_back(use(c.env, L), R10);
+    if (c.env) ci.uses.emplace_back(use(c.env, L), RAX);   // (QBE's)
     ci.variadic = c.variadic;
     ci.eh = c.eh;
     ci.nfp = nfp;
@@ -753,9 +785,53 @@ struct Sel {
         return out(o);
       }
     }
-    if (!need[i.to]) return;
+    if (i.op != Vastart && !need[i.to]) return;
     switch (i.op) {
-      case Alloc: {
+      case Vastart: {
+        Mem a = address(i.a);
+        std::vector<MIns> made;
+        made.swap(pend);
+        auto put = [&](uint8_t size, int32_t at) {
+          MIns st = make(MStore, size == 8 ? L : W);
+          st.size = size;
+          st.mem = a;
+          st.mem.disp += at;
+          return st;
+        };
+        for (int k = 0; k < 2; k++) {   // the caller's arguments, the save area
+          MIns st = put(8, 8 + 8 * k), la = make(MLea, L, st.a = newv(L));
+          la.mem.on = true;
+          la.mem.slot = k ? mf.vaobj : over;
+          push(st);
+          push(la);
+          MIns o = put(4, 4 * k);
+          o.hasimm = true;
+          o.imm = k ? 48 + 16 * mf.vafp : 8 * mf.vaint;
+          push(o);
+        }
+        pend.swap(made);
+        return flush();
+      }
+      case Alloc: if (obj[i.to] < 0) {
+        MIns o = make(MAlloca, L, i.to);
+        if (f.isnum(i.a)) {
+          o.hasimm = true;
+          o.imm = (f.num(i.a) + 15) & ~15ll;
+          return push(o);
+        }
+        int32_t t = newv(L), u = newv(L);   // (rsp stays a multiple of 16)
+        o.a = t;
+        push(o);
+        MIns n = make(MAlu, L, t), p = make(MAdd, L, u);
+        n.alu = AluAnd;
+        n.tied = n.hasimm = p.hasimm = true;
+        n.imm = -16;
+        n.a = u;
+        p.imm = 15;
+        p.a = use(i.a, L);
+        push(n);
+        return out(p);
+      } else {
         MIns o = make(MLea, L, i.to);
         o.mem.on = true;
         o.mem.slot = obj[i.to];
@@ -877,13 +953,25 @@ struct Sel {
     return stack == 0;
   }
 
+  bool returnstwice(Ref r) {
+    if (r >= 0 || f.con[~r].sym < 0) return false;
+    std::string_view s = m.syms[f.con[~r].sym];
+    if (s.size() > 1 && s[0] == '"') s = s.substr(1, s.size() - 2);
+    for (const char *n : {"setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "savectx", "vfork", "getcontext", "__pathb_bsetjmp"})
+      if (s == n) return true;
+    return false;
+  }
+  int32_t over = -1;   // the variadic arguments on the caller's stack
+
   void run() {
     // the frame objects
     size_t nb = f.order.size();
     std::vector<int32_t> pos(f.blk.size(), -1);
     for (size_t k = 0; k < nb; k++) pos[f.order[k]] = (int32_t)k;
     ver.resize(f.blk.size());
+    std::vector<char> once(f.blk.size(), 0);   // blocks that run once at most: the entry and what only it leads to
     for (int32_t b : f.order) {
+      once[b] = b == 0 || (f.blk[b].pred.size() == 1 && once[f.blk[b].pred[0]]);
       std::vector<Ins> &v = f.blk[b].ins;
       int32_t n = 0;
       ver[b].resize(v.size() + 1);
@@ -891,17 +979,23 @@ struct Sel {
         const Ins &i = v[k];
         ver[b][k] = n;
         switch (i.op) {
-          case Store: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: n++; break;
+          case Store: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: n++; break;
           case Call:
             n++;
+            mf.twice = mf.twice || returnstwice(i.a);
             if (int32_t t = f.calls[i.aux].rettype; t >= 0 && i.to) {
               allocs = true;
-              obj[i.to] = newobj(m.types[t].size, m.types[t].align);
+              obj[i.to] = newobj(whole(m.types[t].size), m.types[t].align);
             }
             break;
           case Alloc:
-            if (b != 0 || !f.isnum(i.a) || f.num(i.a) < 0 || f.num(i.a) > 0x7fff0000) throw Refuse{"dynamic alloca"};
             allocs = true;
+            if (f.isnum(i.a) && (f.num(i.a) < 0 || f.num(i.a) > 0x7fff0000)) throw Refuse{"an object of that size"};
+            if (!once[b] || !f.isnum(i.a)) {
+              mf.dynamic = true;
+              f.leaf = false;
+              break;
+            }
             obj[i.to] = newobj((uint32_t)f.num(i.a), i.size);
             break;
         }
@@ -909,7 +1003,6 @@ struct Sel {
       ver[b][v.size()] = n;
     }
     const Type *rt = f.rettype >= 0 ? &m.types[f.rettype] : nullptr;
-    if (rt && rt->size == 0) throw Refuse{"an empty aggregate"};
     int nfp;
     uint32_t stack;
     std::vector<Param> ps;
@@ -918,15 +1011,24 @@ struct Sel {
       if (p.env) env = p.r;
       else ps.push_back(p);
     std::vector<Place> pl = places(ps, rt && rt->inmem, &nfp, &stack);
+    if (f.variadic && !f.leaf) {
+      mf.vafp = nfp;
+      mf.vaint = rt && rt->inmem;
+      for (const Place &p : pl)
+        for (int8_t g : p.r) mf.vaint += g != NoReg && g < 16;
+      mf.vaobj = newobj(176, 16);
+      over = newobj(8, 8);
+      mf.objs[over].incoming = true;
+      mf.objs[over].off = (int32_t)stack;
+    }
     if (rt && rt->inmem) mf.params.emplace_back(sret = newv(L), RDI);
     std::vector<MIns> entry;
     for (size_t k = 0; k < ps.size(); k++) {
       if (ps[k].type < 0) continue;
       const Type &t = m.types[ps[k].type];
-      if (t.size == 0) throw Refuse{"an empty aggregate"};
       allocs = true;
       // (an object of whole eightbytes: they are stored whole)
-      int32_t o = obj[ps[k].r] = newobj((t.size + 7) & ~7u, t.align > 16 ? 16 : t.align);
+      int32_t o = obj[ps[k].r] = newobj(whole(t.size), t.align > 16 ? 16 : t.align);
       if (pl[k].off >= 0) {
         mf.objs[o].incoming = true;
         mf.objs[o].off = pl[k].off;
@@ -1040,7 +1142,7 @@ struct Sel {
       if (k == 0) {
         loc = 0;
         for (MIns &x : entry) push(x);
-        if (env && need[env]) mf.params.emplace_back(env, R10);
+        if (env && need[env]) mf.params.emplace_back(env, RAX);
         for (size_t q = 0; q < ps.size(); q++) {
           if (ps[q].type >= 0) {
             if (need[ps[q].r]) {
