@@ -28,7 +28,7 @@ module PathbProof
   class State
     attr_accessor :path_cond, :regs, :slots, :slot_init, :slot_alive, :globals_val, :addr_meta,
                   :mem_arrays, :scalar_mem, :locks, :lock_order_edges, :resources, :owns,
-                  :engaged, :sizes, :generations, :returned, :broken, :continued, :loc
+                  :engaged, :sizes, :generations, :moved_from, :returned, :broken, :continued, :loc
 
     def initialize
       @path_cond = []
@@ -47,6 +47,7 @@ module PathbProof
       @engaged = {}
       @sizes = {}
       @generations = {}
+      @moved_from = {}
       @returned = false
       @broken = false
       @continued = false
@@ -71,6 +72,7 @@ module PathbProof
       s.engaged = @engaged.dup
       s.sizes = @sizes.dup
       s.generations = @generations.dup
+      s.moved_from = @moved_from.dup
       s.returned = @returned
       s.broken = @broken
       s.continued = @continued
@@ -300,12 +302,12 @@ module PathbProof
       s0 = live[0]
       sig0 = [
         s0.locks, s0.owns, s0.slot_alive, s0.slot_init,
-        s0.resources.transform_values(&:alive), s0.engaged.keys.sort, s0.generations
+        s0.resources.transform_values(&:alive), s0.engaged.keys.sort, s0.generations, s0.moved_from
       ]
       all_compat = live[1..].all? do |st|
         [
           st.locks, st.owns, st.slot_alive, st.slot_init,
-          st.resources.transform_values(&:alive), st.engaged.keys.sort, st.generations
+          st.resources.transform_values(&:alive), st.engaged.keys.sort, st.generations, st.moved_from
         ] == sig0
       end
       return states unless all_compat
@@ -1149,6 +1151,33 @@ module PathbProof
 
       callee = expr[2].name
       arg_vals = expr[3..].map { |a| eval_op(a, st) }
+
+      # Preserve pointer provenance through std::move (modeled after proof_cpp 25-move/after_move).
+      if callee.start_with?("_ZSt4move") && !arg_vals.empty? && arg_vals[0][1]
+        return [arg_vals[0][0], arg_vals[0][1].dup]
+      end
+
+      # Check / clear moved-from state on `this` (arg0).
+      if !arg_vals.empty? && arg_vals[0][1] && st.moved_from.key?(arg_vals[0][1].base_id)
+        bid = arg_vals[0][1].base_id
+        if /D[012]Ev\z/.match?(callee) || /aSE|5clear|5reset|6assign/.match?(callee)
+          st.moved_from.delete(bid)
+        else
+          label = bid.delete_prefix("slot:")
+          add_ob("use after move", "object `#{label}` used after std::move", SymExpr::SBoolVal.new(false), st)
+        end
+      end
+
+      # Move constructor / move assignment marks source (arg1) as moved-from.
+      if (/C[12]EOS/.match?(callee) || /aSEOS/.match?(callee)) && arg_vals.length >= 2 && arg_vals[1][1]
+        src_bid = arg_vals[1][1].base_id
+        if st.moved_from.key?(src_bid)
+          label = src_bid.delete_prefix("slot:")
+          add_ob("use after move", "object `#{label}` moved again after std::move", SymExpr::SBoolVal.new(false), st)
+        end
+        st.moved_from[src_bid] = true
+        st.moved_from.delete(arg_vals[0][1].base_id) if arg_vals[0][1]
+      end
 
       # In-body proof_assert / proof_assume (modeled after proof_cpp 23-assert).
       if callee == "__proof_assert" && !arg_vals.empty?
