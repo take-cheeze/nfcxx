@@ -1,7 +1,7 @@
 """The two small models that keep the logits on the card (run_tree.py), next to a head with draft heads:
 
 - ``out_argmax_<head>``: logits [rows * (1 + K), V] -> the best token of each row;
-- ``out_top4_<head>``: K rows [1, V], one per draft head -> the 4 best tokens of each.
+- ``out_top4_<head>``: K rows [1, V], one per draft head -> the 4 best tokens of each (not for a head without draft heads).
 
 A pass would otherwise read 8 rows of 107520 floats over the card's PCIe 2.0 x2 link, then 2 more. Both are calibrated on
 float logits of the calibration prompts (a range that clipped the largest logits would tie them).
@@ -23,11 +23,11 @@ import common as K
 import pulsar2_docker as PD
 
 HEAD = sys.argv[1] if len(sys.argv) > 1 else "head_r8_d2_npu3"
-HR, DK = (int(re.search(rf"_{x}(\d+)", HEAD)[1]) for x in "rd")
+HR, DK = (int((re.search(rf"_{x}(\d+)", HEAD) or [0, 0])[1]) for x in "rd")  # a head without draft heads: argmax only
 B = os.path.join(K.WORK, "builds")
 m = K.model()
 V = m.c["vocab_size"]
-W, b = K.draft_heads(os.environ["DRAFT_HEADS"], DK)
+W, b = K.draft_heads(os.environ["DRAFT_HEADS"], DK) if DK else ([], [])
 Wl, gain = m.w("lm_head.weight").T, 1.0 + m.w("model.norm.weight")
 
 
@@ -46,8 +46,8 @@ def logits(hid):
 samples = []
 for name in K.CALIB:
     hid = np.load(K.traj_path(name))[f"h_out{m.L - 1}"]
-    for p in sorted({0, len(hid) // 2, len(hid) - HR}):
-        samples.append(logits(hid[p : p + HR]))
+    for p in sorted({0, len(hid) // 2, max(0, len(hid) - HR)}):
+        samples.append(logits(hid[np.minimum(np.arange(p, p + HR), len(hid) - 1)]))  # a prompt shorter than HR repeats its last row
 print("logits range", min(s.min() for s in samples), max(s.max() for s in samples), flush=True)
 
 i64 = lambda name, x: nh.from_array(np.array(x, np.int64), name)  # noqa: E731
@@ -66,7 +66,7 @@ graphs = {
         [i64("k", [4])],
     ),
 }
-for kind, (ins, nodes, outs, inits) in graphs.items():
+for kind, (ins, nodes, outs, inits) in list(graphs.items())[: 2 if DK else 1]:
     name = f"{kind}_{HEAD}"
     g = h.make_graph(nodes, kind, [h.make_tensor_value_info(n, T.FLOAT, s) for n, (s, _) in ins.items()], outs, inits)
     proto = h.make_model(g, opset_imports=[h.make_opsetid("", 17)])
