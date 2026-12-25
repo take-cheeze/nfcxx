@@ -291,6 +291,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
       const std::string cname = sym_at(irep, in.args[1], in.pc);
       sh.const_names.insert(cname);
+      const_string_scan(sh, irep, insns, i, cname);
       std::vector<std::string> elems;
       if (sh.const_string_arrays_bad.count(cname) == 0 && literal_string_array(sh, irep, insns, i, in.args[0], elems) &&
           (sh.const_string_arrays.count(cname) == 0 || sh.const_string_arrays[cname] == elems)) {
@@ -2834,6 +2835,71 @@ bool struct_new_value(const Shared &sh, const mrb::Irep &irep, const std::vector
       if (b.op == mrb::OP_BREAK) return false;
   }
   return true;
+}
+
+// Whether R[reg] at insns[at] is a constant that is always one frozen String literal (const_strings), read in the same
+// straight-line code: a closed-world rule, off with a const_set, remove_const, const_missing or the like (closed_world_consts).
+bool const_string_reg(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing,
+                      std::size_t at, unsigned reg, std::string &out) {
+  if (!sh.closed_world_consts) return false;
+  const std::size_t j = straight_writer(insns, at, reg);
+  if (j >= insns.size() || insns[j].op != mrb::OP_GETCONST) return false;
+  for (std::size_t k = j + 1; k <= at; ++k)
+    if (landing.count(insns[k].pc) != 0) return false;
+  const std::string name = sym_at(irep, insns[j].args.at(1), insns[j].pc);
+  const auto lit = sh.const_strings.find(name);
+  if (lit == sh.const_strings.end()) return false;
+  const CRes r = const_resolve(sh, irep, name);
+  if ((r.kind != CKind::Lexical && r.kind != CKind::Top) || sh.def_nonclass.count(r.def) == 0) return false;
+  out = lit->second;
+  return true;
+}
+
+// STR_CMP_IC: dst = the String literal that is compared with lhs and kept by neither: the site's frozen String when lhs is a
+// String (from the site's cell, once mrbbc_str_new_cmp_ic has filled it), else a new one.
+void emit_str_cmp(Ctx &c, Shared &sh, const std::string &dst, const std::string &lhs, const std::string &item, std::size_t len) {
+  const std::string cell = "mrbbc_fstric" + std::to_string(sh.ivar_ics++), bytes = std::to_string(g_value_bytes), w = wty();
+  sh.data << "(global \"" << cell << "\" (array " << bytes << " char) " << bytes << " " << bytes << " (static) (init (zero 0 " << bytes
+          << ")))\n";
+  const std::string cp = c.fresh(), cv = c.fresh(), nz = c.fresh(), rp = c.fresh(), done = done_label(c);
+  c.line("(let " + cp + " (ptr " + w + ") (offset @\"" + cell + "\" 0))");
+  c.line("(let " + cv + " " + w + " (load " + w + " " + cp + "))");
+  c.line("(let " + nz + " bool (ne " + w + " " + cv + " " + wconst(0) + "))");
+  c.line("(if " + nz + " (then");
+  int opened = 1;
+  open_if_kind(c, lhs, kGcStr, kTagStr, opened);
+  c.line("(let " + rp + " (ptr " + w + ") (offset " + dst + " 0))");
+  c.line(rc_count(cv) + "(store " + w + " " + rp + " " + cv + ")");
+  c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+  c.line("(eval (call void &\"mrbbc_str_new_cmp_ic\" " + dst + " @\"" + item + "\" (const long " + num(static_cast<long long>(len)) + ") " +
+         lhs + " @\"" + cell + "\"))");
+  c.line("(label " + done + ")");
+}
+
+// CHR_SET: the bool register of whether the byte in the int register b (0 to 255) is one of the bytes of set: a bit of the
+// 32-bit mask of its 32 values, for each such range that the set has a byte in (two for white space).
+std::string emit_chr_in(Ctx &c, const std::string &b, const std::string &set) {
+  unsigned masks[8] = {};
+  for (const char ch : set) {
+    const unsigned u = static_cast<unsigned char>(ch);
+    masks[u >> 5] |= 1u << (u & 31);
+  }
+  const std::string got = c.fresh(), hi = c.fresh(), lo = c.fresh(), hit = c.fresh();
+  c.line("(let " + got + " int (const int 0))");
+  c.line("(let " + hi + " int (cshr int " + b + " (const int 5)))");
+  c.line("(let " + lo + " int (and int " + b + " (const int 31)))");
+  for (int k = 0; k < 8; ++k) {
+    if (masks[k] == 0) continue;
+    const std::string in = c.fresh(), s = c.fresh(), bit = c.fresh();
+    c.line("(let " + in + " bool (eq int " + hi + " (const int " + num(k) + ")))");
+    c.line("(if " + in + " (then");
+    c.line("(let " + s + " int (cshr int (const int " + num(static_cast<std::int32_t>(masks[k])) + ") " + lo + "))");
+    c.line("(let " + bit + " int (and int " + s + " (const int 1)))");
+    c.line("(set " + got + " " + bit + ")))");
+  }
+  c.line("(let " + hit + " bool (ne int " + got + " (const int 0)))");
+  return hit;
 }
 
 void closed_const_prepare(Shared &sh, const mrb::Irep &root) {

@@ -2077,6 +2077,30 @@ other receiver or bound the Range is made and the ordinary code runs, so bounds 
 that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
 passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
 
+**Where a temporary's value goes** (`RegFlow`). `temp_read`, `straight` and `passes` see one run of straight-line code. `RegFlow`
+follows the falls, the jumps, `ENTER`'s entries and the raise of a protected instruction to its handler, for one register that no
+block sees, and answers two questions: which instructions read the value that one leaves (`reads`), and whether all that a read
+may get comes from given instructions (`only_from`). It walks from the instruction asked about and stops where the register is
+written, so a question costs what the value's life does (a walk of 4000 instructions is given up). Its users:
+
+- OWN_SUM: in `"[" + (x ? x : "n") + "]"` the left operand is new on every path, so both sums append. The left operand may also
+  be one of several new Strings.
+- PIECE and JOIN_OWN (`far_append`): an arm of `s << (c ? "a" : "b")`, `"#{x ? xs.join : "none"}"` or `sum + (c ? "a" : "b")` is
+  appended where it stands, and the code goes past the operator. Between the arm and the operator there is only a jump, or
+  nothing. Only in a function with no catch table. The literal arms of an interpolation call no method, so they need no closed
+  world, as with PIECE.
+- CHR_LOCAL's `case` (`chr_whens`).
+
+STR_ARG also takes the first literal of `split(sep, limit)` and of `start_with?` and `end_with?` of more than one argument.
+Over the repository's scripts and tests this gives 10% more in-place sums and 11% more shared literal arguments. The scripts that
+profiles are taken of spend little there, so their instruction counts hardly move.
+
+Two uses were left out because nothing here has them. No function with a `rescue` or an `ensure` has a character local that is
+compared with a character, so CHR_LOCAL still asks for no catch table. A slice (`t = s[a..b]`) that is only compared or appended was not found on the paths
+the profiled scripts run: the slices they make are kept. The unboxed Float locals keep their own code for making the value
+(`materialize`): they decide per kind of operator, share boxes between partners and have a pair per protected region, none of
+which a character needs. What the two share is `prepend_body` and the reads that `reg_use` gives.
+
 **Characters kept in a local** (CHR_LOCAL, `ChrLocals`). A scanner's `c = s[i]` is compared on every path and kept on few, so
 "does the String escape" has no useful yes or no. The String is made where it is needed instead. In a function with no catch
 table, for a local that no block reads or sets, an int variable of the function holds the byte and the String's encoding
@@ -2093,16 +2117,64 @@ it is off for 16-byte values and for 8-byte values on a 32-bit target.
 reads it (`chr_whens` follows the jumps, and refuses if another value of the register can get there). `when true` is not such
 a literal, as the register of a byte is `true`. The `GETIDX` of `case s[i]` is taken the same way, with no local.
 
+**The byte of a character in place** (`emit_chr_at`). CHR_EQ and CHR_LOCAL read the byte with the tests of `mrbbc_chr_at`
+written out: the kind of the object, its `sub` byte, a small Integer index, and the length. They decide everything the call
+decides, so there is no call behind them. A program lowered for size (`--compact`) keeps the call.
+
+**A character in a constant set** (CHR_SET, `const_string_reg`, `emit_chr_in`). `WS.include?(c)` of a byte is a bit test when `WS`
+is always one frozen String literal: every assignment of a constant of that name is a `SETCONST` right after an `FSTRING` of
+the same bytes, with no jump between them, and `const_resolve` finds the program's constant from there. The constant is still
+read, so one that is not set yet raises as before. The rule asks for the closed constants (`closed_world_consts`), so a
+`const_set`, `remove_const`, `const_get` or `const_missing` in the program turns it off, as `--no-closed-consts` and `--module`
+do. A literal that is not frozen can change, so it is left to `mrbbc_chr_include`.
+
+**The literal of a comparison** (STR_CMP_IC, `emit_str_cmp`). The literal of `x != "lit"` was looked up in the table of frozen
+literals at each evaluation. The site now keeps it in a cell, as FSTRING_IC does, and loads it when `x` is a String. Any other
+`x` gets a new String as before. This assumes nothing about the program, so `--module` has it too.
+
 **Joins that are only appended** (JOIN_OWN, `join_own`). `"(" + xs.map { ... }.join(" ") + ")"` and `"(#{xs.join(" ")})"` made
 the joined String to copy it once. When the append right after is the join's only reader, and its left operand is a String that
 nothing else holds (an interpolation's, or OWN_SUM's), `mrbbc_join_own` appends the pieces. It does so for an Array of plain
 Strings in the left operand's encoding. Anything else (an item with a `to_s`, a nested Array) joins as before, with nothing done
 first. The Array of the `map` is still made: an item that is not a String has its `to_s` called after the whole `map` ran.
 
-**Literals that are only an argument** (STR_ARG, `str_arg`). The literal of `s.start_with?("x")` or `xs.join(", ")` was a new
-String per call. The methods in `str_arg`'s table do not keep the argument, give it back or pass it to code of the program when
-the receiver is a String, or an Array for `join`, so for such a receiver `mrbbc_str_new_arg` gives the site's one frozen String. For any
-other receiver it makes a new one (`Array#index` and `count` call the items' `==` with the argument). A method belongs in the table only after reading its runtime code for those three things.
+**Literals that a call only reads** (STR_ARG, `str_arg`). The literal of `s.start_with?("x")`, `xs.join(", ")`, `"lit".b` or
+`stmt(x, "  ")` was a new String per call. When the method only reads it, the literal is the site's one frozen String.
+
+**What a method does with an argument** (ARG_USE, `mrb_lower_summ.hpp`). "Only reads" means that no use shows whether the String
+is a new one: it is not kept, given back, changed or passed to code that is not known, and nothing asks for its identity or its
+frozen state. There are two sources:
+
+- the core's methods have a table (`core_use`): what the runtime's code of a name does with a String receiver, with the
+  arguments of a String receiver, and with those of an Array receiver. An entry needs its runtime code read. `s.split(x)` may
+  have a Regexp, which leaves `s` in `$~`, so only its argument is free. `Array#index` and `count` call the items' `==` with the
+  argument, so they are entries for a String receiver only. As the lowering does not know the receiver's class, a literal
+  argument asks for it at run time (`mrbbc_str_new_arg`), and any other receiver gets a new String;
+- the program's methods are read (`scan_param`): a walk over the paths of the body with the set of registers that hold the
+  parameter. An instruction that is not listed is a use, and so is a register that a block names, a `rescue` in the body, a
+  splat, keywords, `super`, `binding` and a key of a `[]`. A parameter passed on has the use of the callee's, so parameters are
+  solved together until none changes, starting from "only reads" (methods may call each other).
+
+A call may run any of the program's methods of its name, so all must only read the argument (`only_program_bodies`). It gives none,
+and the literal stays a new String, when anything else could answer the call: a name of the core or of a gem, an alias, a
+`define_method`, a run-time accessor or a `method_missing`. A closed-world rule, off with `--module`.
+
+The gain is small in the scripts here (0.1% of the instructions of `pathb-c-emit` and `pathb-qbe-emit`): of the Strings that are
+still made from literals, most start a sum or an interpolation, and 3% to 9% are arguments or receivers.
+
+**Hash lookups that repeat a key** (HASH_HINT, `hash_index` in `mrbrt.c`). `h.key?(k) ? h[k] : 0`, `h[k] ||= v` and a run of
+reads of one key asked the index for the same key each time, and computed its code each time. A Hash with an index keeps the
+place its last lookup found (`fl.hint`) and looks at the key there first. A key found there is the key wherever the hint came
+from, since a Hash holds a key once, so deleting, moving or adding keys resets nothing. `compare_by_identity` and Hashes below
+`HASH_INDEX_MIN` keys do not use it; a static Hash (ROM_LIT) has fewer keys and may be in read-only memory, so nothing is
+written to it. A store after a lookup that missed (`mrbbc_hash_set`) puts the key into the index with the code the lookup
+computed (`hash_index_put`); it used to be computed again at the next lookup. This is all in the runtime, so it needs no closed
+world. A slot remembered per site for a literal key was considered and left out: in the three Path B scripts nearly all literal
+keys are Symbols in Hashes of two or three keys, found at the first or second key (`mrbbc_getidx` compares them in place).
+
+**Iterators of a plain Array.** `mrbbc_it_begin` takes `each` and `map` of an Array before anything else, in a frame of its own.
+`mrbbc_enum_wrap`, which a program with an Enumerable class of its own calls before each such send, answers for an Array or a
+Hash from the header's kind.
 
 **Strings that are only appended or added** (PIECE, `piece_next` in `lower_irep`). A String that only the next instruction
 reads, to append it or add it, is not made:
@@ -2120,13 +2192,21 @@ whose flag the operator's code would clear.
 
 **Sums that append to their left operand** (OWN_SUM, `own_add` in `lower_irep`). `"(" + x + ")"` copied everything so far at
 each `+`. The String of the `STRING` is new and in a temporary, and until the `ADD` that reads it only registers above it are
-written, in the same straight-line code, so nothing else holds it. A core `+` gives a new String again or raises, and so does
+written, so nothing else holds it (`RegFlow`, above, over jumps too). A core `+` gives a new String again or raises, and so does
 an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_append_own` for two Strings of one encoding, and
 `mrbbc_append_lit` for a literal (PIECE). For another operand the ordinary code runs. A chain that starts with any other value
 (`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The sums of a literal array,
 `[a] + xs + [b]`, are the same: `mrbbc_append_own` for two Arrays, and `mrbbc_vals_concat` for a literal array on the right
 (ARY_OPERAND), whose items are pushed. A loop of three such sums takes a quarter less time. The closed-world condition is that `+` is the
 core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
+
+**Room for the pieces** (STR_ROOM, `str_room` in `mrb_lower_plans.hpp`). The String that an interpolation or a sum appends to
+starts as its first literal, often empty, so most outgrew the object and paid for a malloc, a copy and a free. The `STRING` now
+asks `mrbbc_str_new_room` for room in the object: the bytes of the literal pieces and 24 for each other piece, at most 127 (8 and
+47 with 32-bit pointers). It is only a guess about size: a String that needs more grows as before, and nothing about the pieces
+or their order changes, so the rule needs no closed world and `--module` has it too. The emitters run 1 to 4% fewer
+instructions. Holding the pieces back to add up their exact lengths was not done: with the room, growing is about 0.1% to 1% of the
+emitters' instructions, and a piece may only wait when no later one can run code that changes it.
 
 **Bytes of a String in place** (`emit_str_getbyte`, `emit_ary_size`). `s.getbyte(i)` and `s.bytesize` test the kind of the
 object and load the byte or the length, as `Array#[]` and `size` do: an `MStr` has its length and its bytes' address where an

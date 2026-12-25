@@ -761,6 +761,7 @@ struct Shared {
   bool dm_dynamic = false;
   int case_eq_core = -1;  // case_eq_is_core's answer (-1: not asked yet)
   std::map<std::string, bool> core_names;  // core_name's answers
+  std::map<std::pair<const mrb::Irep *, unsigned>, unsigned> arg_known, arg_open;  // ARG_USE: a body's parameter -> its ArgUse
   // some class has BasicObject as its superclass: its instances answer no Object/Kernel method (mrbbc_mm_wanted), so a call of one
   // is guarded too (their method_missing's)
   bool basic_object = false;
@@ -770,6 +771,9 @@ struct Shared {
   // constant arrays of literal symbols/strings (SETCONST/SETMCNST of ARRAY/ARRAY2) for resolving `CONST.each { |m| define_method(m) }`
   std::map<std::string, std::vector<std::string>> const_string_arrays;
   std::set<std::string> const_string_arrays_bad;
+  // the constants whose every assignment gives the same frozen String literal (FSTRING right before the SETCONST), and the others
+  std::map<std::string, std::string> const_strings;
+  std::set<std::string> const_strings_bad;
   // block ireps of `[...].each { |m| ... }` where the receiver array is a literal symbol/string array
   std::map<const mrb::Irep *, std::vector<std::string>> block_each_names;
   // define_method sites whose name uses a parameter of the enclosing method: resolved after collect() if all call sites pass literals
@@ -2123,6 +2127,45 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
   else store_int(c, dst, v);
   c.line("(goto " + done + ")");
   close_ifs(c, opened);
+}
+
+// The int register of mrbbc_chr_at(recv, idx) (idx empty: 0), or with enc of mrbbc_chr_enc_at: the byte of a String of no
+// program class at an Integer in range, or -1. The in-place tests decide as the runtime's do, so there is no call; a program
+// that is lowered for size (--compact) keeps the call.
+std::string emit_chr_at(Ctx &c, const std::string &recv, const std::string &idx, bool enc) {
+  const std::string got = c.fresh();
+  if (g_compact || !ary_index_inline()) {
+    c.line("(let " + got + " int (call int &\"" + (enc ? "mrbbc_chr_enc_at" : "mrbbc_chr_at") + (idx.empty() ? "0" : "") + "\" " + recv + "))");
+    return got;
+  }
+  c.line("(let " + got + " int (const int -1))");
+  int opened = 0;
+  const std::string p = open_if_kind(c, recv, kGcStr, kTagStr, opened);
+  auto field = [&](int at) {  // (MStr's enc and sub are the bytes after len, cap and p: mrbrt.c checks it)
+    const std::string fp = c.fresh(), f = c.fresh();
+    c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " " + num(3 * g_pointer_bytes + at) + "))");
+    c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+    return f;
+  };
+  const std::string core = c.fresh();
+  c.line("(let " + core + " bool (eq unsigned_char " + field(1) + " (const unsigned_char 0)))");
+  c.line("(if " + core + " (then");
+  ++opened;
+  const std::string i = idx.empty() ? "(const " + ary_ity() + " 0)" : open_if_index(c, idx, opened);
+  const std::string e = open_if_element(c, p, i, idx.empty(), opened, nullptr, "1"), b = c.fresh(), v = c.fresh();
+  c.line("(let " + b + " unsigned_char (load unsigned_char " + e + "))");
+  c.line("(let " + v + " int (iconv int " + b + "))");
+  if (enc) {
+    const std::string n = c.fresh(), hi = c.fresh(), all = c.fresh();
+    c.line("(let " + n + " int (iconv int " + field(0) + "))");
+    c.line("(let " + hi + " int (wmul int " + n + " (const int 256)))");
+    c.line("(let " + all + " int (or int " + v + " " + hi + "))");
+    c.line("(set " + got + " " + all + ")");
+  } else {
+    c.line("(set " + got + " " + v + ")");
+  }
+  close_ifs(c, opened);
+  return got;
 }
 
 // dst = recv.size (or length) when recv is an Array or a String (kinds 1 and 2, whose objects start with the length; a
@@ -5339,6 +5382,25 @@ bool literal_string_array(const Shared &sh, const mrb::Irep &irep, const std::ve
   return false;
 }
 
+std::set<std::size_t> landing_pcs(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns);
+// const_strings: the constant cname that insns[at] assigns
+void const_string_scan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at, const std::string &cname) {
+  const std::size_t j = before(insns, at);
+  bool ok = j < insns.size() && insns[j].op == mrb::OP_FSTRING && insns[at].op == mrb::OP_SETCONST && insns[j].args.at(0) == insns[at].args.at(0) &&
+            sh.const_strings_bad.count(cname) == 0;
+  if (ok) {
+    const mrb::Pool &k = pool_at(irep, insns[j].args.at(1), insns[j].pc);
+    const auto old = sh.const_strings.find(cname);
+    ok = k.kind == mrb::Pool::Kind::Str && (old == sh.const_strings.end() || old->second == k.s) &&
+         landing_pcs(irep, insns).count(insns[at].pc) == 0;  // (not one side of a `?:` or a ||=)
+    if (ok) sh.const_strings[cname] = k.s;
+  }
+  if (!ok) {
+    sh.const_strings.erase(cname);
+    sh.const_strings_bad.insert(cname);
+  }
+}
+
 // Whether an instruction of the body (or a SETUPVAR of a block in it) may write the parameter's register
 bool param_assigned(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, unsigned reg) {
   for (const mrb::Insn &w : insns) {
@@ -5687,6 +5749,7 @@ bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_low
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
 #include "mrb_lower_type_flow.hpp"
+#include "mrb_lower_summ.hpp"
 #include "mrb_lower_insn.hpp"
 
 // --prune-uncalled (LowerOptions::prune_uncalled): the method bodies whose name nothing can call. A pruned def still
@@ -7190,6 +7253,11 @@ static std::string pack_method_calls(const std::string &text) {
   return out;
 }
 
+// Whether an IR line is `  (let NAME TYPE VALUE`, VALUE its end.
+static bool lets_value(const std::string &l, const std::string &value) {
+  return l.compare(0, 7, "  (let ") == 0 && l.size() > value.size() && l.compare(l.size() - value.size(), value.size(), value) == 0;
+}
+
 // A direct call of a method's function that an unwind check follows (`(eval (call void &"mrb_mN" ...))`, alone or as the one
 // call of an `(if %h (then ...))`, then `(let %p bool (call bool &"mrbbc_unwinding"))`) tests the flag the function returns
 // (kMethodFlag) instead; a branch not taken leaves 0, as nothing ran that could leave an exit pending. Registers %96000 up.
@@ -7205,11 +7273,9 @@ static std::string fold_direct_unwind(const std::string &text) {
   std::string out;
   out.reserve(text.size());
   for (std::size_t i = 0; i < lines.size(); ++i) {
-    const std::string &l = lines[i];
+    const std::string l = std::move(lines[i]);  // (no reference into lines: a fold writes the next one)
     const std::size_t at = l.find(call);
-    const bool next_checks = i + 1 < lines.size() && lines[i + 1].compare(0, 7, "  (let ") == 0 &&
-                             lines[i + 1].size() > check.size() &&
-                             lines[i + 1].compare(lines[i + 1].size() - check.size(), check.size(), check) == 0;
+    const bool next_checks = i + 1 < lines.size() && lets_value(lines[i + 1], check);
     if (at == std::string::npos || !next_checks || l.find(call, at + 1) != std::string::npos) {
       out += l;
       out += '\n';
@@ -7239,10 +7305,8 @@ static std::string fold_direct_unwind(const std::string &text) {
     }
     const std::string inner = l.substr(at + 6, end - at - 6);  // (call void &"mrb_m..." ...)
     const std::string called = "(call int " + inner.substr(11);
-    // (the next line is rewritten through lines[i + 1] once nothing reads this line or that one any more)
-    const std::string &chk = lines[i + 1];
-    const std::size_t p_end = chk.find(" bool ");
-    const std::string p = chk.substr(7, p_end - 7);
+    const std::size_t p_end = lines[i + 1].find(" bool ");
+    const std::string p = lines[i + 1].substr(7, p_end - 7);
     const std::string t = "%" + std::to_string(reg_after(reg, 100000, 4000000));
     if (alone) {
       out += "  (let " + t + " int " + called + ")\n";
