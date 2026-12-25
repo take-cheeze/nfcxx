@@ -111,8 +111,8 @@ which until now only read the C++ front end's:
 
 The two dispatchers are tables, as for C-SKY (`scripts/pathb-csky-dispatch.rb`), and a struct of one word is a scalar
 (`scalarize_word_structs`). A world of 37 MB of IR needs a deep stack in the converter under CRuby
-(`ulimit -s unlimited`, `RUBY_THREAD_VM_STACK_SIZE=1073741824`), and takes 3 min 16 s (`psp-gcc -Os` on the C: 2 min 45 s),
-of which the code generator itself is under 2 s.
+(`ulimit -s unlimited`, `RUBY_THREAD_VM_STACK_SIZE=1073741824`), and takes 2 min 47 s (`psp-gcc -Os` on the C: 2 min 45 s),
+of which the code generator itself is under 2 s (`PATHB_SSA_TIMES=1` lists the phases).
 
 Checked by hand, not by a suite of the tree yet (`tests/mrbbc/lower/run.sh` has no such target):
 
@@ -129,11 +129,13 @@ rpg-maker-clone's RPG Maker 2000/2003 world for the PSP (its size-over-speed low
 | | `.text` | read-only and initialized data | all that is loaded |
 |---|---|---|---|
 | `pathb-c-emit.rb`, `psp-gcc -Os` | 3,360,404 | 295,869 | 3,658,721 |
-| `pathb-ssa-build --target=mips_psp` | 3,146,144 | 307,744 | 3,456,157 |
+| `pathb-ssa-build --target=mips_psp --gc-data` | 3,146,144 | 306,976 | 3,455,389 |
 
 Before the emitter filled delay slots itself and cleared bits with `ins`, the code was 3,350,092 bytes of the lowering of
-that time, against `-Os`'s 3,447,100. The data was 90 KB larger than `psp-gcc`'s: the lowering wrote the name of every
-symbol as a string of its own beside the blob that has them all, and a C compiler drops a static datum that nothing
-reads, which `tools/pathb-cg` does not. The lowering leaves those out now (`without_unused_symbol_data`); what is left
-of the difference is that all the data is in `.data` here, and that `psp-gcc` merges equal strings. With the default
+that time, against `-Os`'s 3,447,100. The data was 90 KB larger than `psp-gcc`'s: the lowering writes the name of every
+symbol as a string of its own beside the blob that has them all, and a C compiler drops a static object that nothing
+reads, which `tools/pathb-cg` does not. `pathb-ssa-build --gc-data` leaves those out of the IL (0.8 s of the world's
+167 s, of which the e-graph pass is 132 s); the lowering's text keeps them, because build scripts read the names there
+(`scripts/wio/mrbbc_names.rb`, rpg-maker-clone's test for `Regexp`). What is left of the difference is that all the data
+is in `.data` here, and that `psp-gcc` merges equal strings. With the default
 lowering the code is larger than `-Os`'s: 13,836 bytes against 12,081 for one small program.

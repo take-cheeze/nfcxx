@@ -245,7 +245,7 @@ EXIT_CODEGEN = 98   # (scripts/pathb-cc.rb passes it on, and the drivers do not 
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--gc-data] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -258,6 +258,7 @@ $qbe_path = nil
 $qbe_flags = []   # --no-fp (qbe -n) and --no-unwind (qbe -U): nfcc's -mno-sse and -fno-asynchronous-unwind-tables
 $function_sections = false   # --function-sections, --data-sections: see with_sections
 $data_sections = false
+$gc_data = false             # --gc-data: see without_unused_data
 $il_path = nil
 $il_only = false   # --il-only: write the IL (--il) and stop, no QBE and no assembly (lib/eval's jit route, docs/notes/eval.md)
 $target_win = false   # --target=amd64_win: Windows x64, as PATHB_QBE_TARGET=amd64_win
@@ -995,6 +996,46 @@ def with_sections(il, functions, data)
   end
 end
 
+# --gc-data: the IL without the objects of the unit's own (no export, no section of its own, not thread-local) that nothing in it
+# names, and those that only such objects name. A C compiler leaves an unreferenced static object out; tools/pathb-cg writes what
+# it is given, and a linker without --gc-sections keeps it (mrbbc's lowering names every symbol in a string of its own beside
+# the blob of all names: 78 KB of rpg-maker-clone's PSP world). A name is counted wherever it stands, also in the text of a
+# string, so more may stay than has to. Only a name of letters, digits, _ and . is looked at.
+UNIT_DATA = /^data \$("[^"\n]+"|[^\s(=]+) =[^\n]*\n/
+IL_NAME = /\$(?:"[^"\n]+"|[A-Za-z0-9_.]+)/
+
+def without_unused_data(il)
+  count = {}
+  il.scan(UNIT_DATA) { |(name)| count[name.delete('"')] = 0 if name.delete('"').match?(/\A[A-Za-z0-9_.]+\z/) }
+  return il if count.empty?
+
+  il.scan(IL_NAME) do |t|
+    name = t.delete('$"')
+    count[name] += 1 if count.key?(name)
+  end
+  dead = count.select { |_, n| n == 1 }
+  return il if dead.empty?
+
+  loop do   # (what a dropped object names is named once less)
+    more = {}
+    il = il.gsub(UNIT_DATA) do |line|
+      own = Regexp.last_match(1).delete('"')
+      next line unless dead.key?(own)
+
+      line.scan(IL_NAME) do |t|
+        name = t.delete('$"')
+        next if name == own || !count.key?(name) || dead.key?(name)
+
+        more[name] = true if (count[name] -= 1) == 1
+      end
+      ""
+    end
+    return il if more.empty?
+
+    dead = more
+  end
+end
+
 # The tables QBE writes after a function (a switch's jump table, the unwinder's call-site table) in one section for the whole unit,
 # each moved to a section of the function's own (.data.rel.ro.NAME, .gcc_except_table.NAME, as gcc's): a table refers to its
 # function, so one table in use would otherwise keep every function that has one.
@@ -1163,6 +1204,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--null-faults" then $qbe_flags << "-N"
   when "--function-sections" then $function_sections = true
   when "--data-sections" then $data_sections = true
+  when "--gc-data" then $gc_data = true
   when "--safe" then safe = true
   when "--asan" then asan = true
   when "--profile" then prof = true   # the profiler hooks (docs/notes/profiler.md, "Path B")
@@ -1394,6 +1436,10 @@ x86_asm = x87_thunks_asm(x87_forms.reject { |f| x87_a64_form?(f) }, il)
 unless x86_asm.empty? || x87_target_x86_64?
   warn "pathb-ssa-build: refused: #{File.basename(file)}: long double ABI thunks (x87) are x86-64 assembly; target is #{x87_target_name}"
   return EXIT_PARTIAL
+end
+if $gc_data
+  il = without_unused_data(il)
+  phase_lap("unused data")
 end
 phase_lap("IL markers")
 # (--il-only: tools/pathb-jit reads it, for which the thunks, appended to the assembly below, are part of the IL)
