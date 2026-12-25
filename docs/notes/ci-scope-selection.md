@@ -29,6 +29,10 @@ both names, so moving compiler code into a documentation tree cannot hide it.
 Paths are NUL-delimited, preserving spaces and newlines. A failed git comparison
 fails the selector instead of authorizing reduced coverage.
 
+A pull request is compared with `HEAD^1`, the main that its checkout was merged into. The event's `base.sha` can be older,
+and a diff from there also holds what others merged in between: it selected the macOS suites for a pull request that had
+nothing about macOS.
+
 The general `test` and `arm-test` jobs and `macos-suites` now wait for this
 selection. Their dependent matrices retain normal dependency behavior. On an
 isolated PR, only the selector and the required aggregation job execute in the

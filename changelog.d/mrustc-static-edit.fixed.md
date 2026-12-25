@@ -1,0 +1,1 @@
+An edit that changes a string literal or another static no longer recompiles every function of the mrustc route's program: only the static and the functions that changed are built again (350 ms to 127 for a `println!` in `main`).

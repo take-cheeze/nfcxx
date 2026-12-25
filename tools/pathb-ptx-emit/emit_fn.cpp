@@ -418,6 +418,7 @@ bool Fn::is_ptx_param(size_t k) const {
 }
 
 std::string Fn::ret_bits(const Ty &t) const {
+  if (t.kind == "int" && t.is_bool) return "b32";  // 0 or 1
   return t.kind == "float" ? "f" + std::to_string(t.size * 8) : bits_type(t);
 }
 
@@ -446,7 +447,8 @@ void Fn::setup() {
       } else if (kernel) {
         throw Refused("kernel " + name_ + " returns a value");
       } else {
-        bool ok = t.kind == "ptr" || (t.kind == "int" && !t.is_bool && (t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8)) ||
+        // a bool is returned as 0 or 1 in 32 bits, as a bool parameter is passed
+        bool ok = t.kind == "ptr" || (t.kind == "int" && (t.is_bool || t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8)) ||
                   (t.kind == "float" && (t.size == 4 || t.size == 8));
         if (!ok) throw Refused("function " + name_ + " returns a " + t.kind + " (scalars only)");
         ret = t;
@@ -1924,6 +1926,11 @@ void Fn::stmt(const Node &s) {
   } else if (h == "bounds") {
     // (bounds IDX N): traps unless 0 <= IDX < N. One unsigned compare does both ends of a signed index.
     i128 n = as_int(&at(s, 2));
+    // a bool index is 0 or 1: only an array of one element needs a test
+    if (at(s, 1).kind == Node::Atom && regs.count(at(s, 1).text) && regs.at(at(s, 1).text).ty.is_bool) {
+      if (g_device_checks && n < 2) emit((n == 1 ? "@" + regs.at(at(s, 1).text).ptx + " " : std::string()) + "trap;");
+      return;
+    }
     // an index checked against one element is 0 where it is used (the struct-slot analysis reads it the same way)
     if (n == 1 && at(s, 1).kind == Node::Atom && regs.count(at(s, 1).text)) const_regs[regs.at(at(s, 1).text).ptx] = 0;
     if (!g_device_checks) return;
@@ -1965,7 +1972,10 @@ void Fn::stmt(const Node &s) {
         if (s.items.size() != 2) throw Refused("return without a value in an inlined function");
         Operand v = operand(at(s, 1));
         expect(*inline_ret_, v.ty);
-        if (!inline_dest_.empty()) emit("mov." + ret_bits(*inline_ret_) + " " + inline_dest_ + ", " + reg_of(v.text, v.ty) + ";");
+        if (!inline_dest_.empty() && inline_ret_->is_bool) {
+          const std::string q = reg_of(v.text, v.ty);
+          emit("or.pred " + inline_dest_ + ", " + q + ", " + q + ";");
+        } else if (!inline_dest_.empty()) emit("mov." + ret_bits(*inline_ret_) + " " + inline_dest_ + ", " + reg_of(v.text, v.ty) + ";");
       } else if (s.items.size() > 1) {
         throw Refused("return with a value in a void function");
       }
@@ -1977,7 +1987,8 @@ void Fn::stmt(const Node &s) {
       if (s.items.size() != 2) throw Refused("return without a value in " + name_);
       Operand v = operand(at(s, 1));
       expect(*ret, v.ty);
-      emit("mov." + ret_bits(*ret) + " %rv, " + reg_of(v.text, v.ty) + ";");
+      if (ret->is_bool) emit("selp.u32 %rv, 1, 0, " + reg_of(v.text, v.ty) + ";");
+      else emit("mov." + ret_bits(*ret) + " %rv, " + reg_of(v.text, v.ty) + ";");
       emit("ret;");
     }
   } else if (h == "eval") {
@@ -2046,12 +2057,25 @@ void Fn::rval(const Node &x, const std::string &dest, const Ty &dty) {
   }
   if (memory(h, x, dest, dty)) return;
   if (arith(h, x, dest, dty)) return;
-  if (h.empty() && !(dty.kind == "int" && dty.is_bool)) {   // a bare operand as a value: a move (RVALUE ::= OPERAND)
+  if (h.empty() && dty.kind == "int" && dty.is_bool) {  // a bool moved: a predicate has no mov
+    Operand o = operand(x);
+    const std::string q = reg_of(o.text, o.ty);
+    emit("or.pred " + dest + ", " + q + ", " + q + ";");
+    return;
+  }
+  if (h.empty()) {   // a bare operand as a value: a move (RVALUE ::= OPERAND)
     Operand o = operand(x);
     emit("mov." + ptx_type(dty) + " " + dest + ", " + o.text + ";");
     return;
   }
   throw Refused("expression " + (h.empty() ? form_text(x) : h));
+}
+
+// The PTX comparison of a __nfcxx_h{gt,lt,ge,le,eq}2_mask builtin, or nullptr.
+static const char *half2_compare(const std::string &name) {
+  for (const char *c : {"gt", "lt", "ge", "le", "eq"})
+    if (name == std::string("__nfcxx_h") + c + "2_mask") return c;
+  return nullptr;
 }
 
 void Fn::call_value(const Node &x, const std::string &dest, const Ty &ty) {
@@ -2102,7 +2126,8 @@ void Fn::call_value(const Node &x, const std::string &dest, const Ty &ty) {
     float_to_int_builtin(name, x, dest, ty);
   } else if (find_entry(HALF_BUILTINS, HALF_BUILTINS_N, name)) {
     half_builtin(name, x, dest, ty);
-  } else if (find_entry(HALF2_BUILTINS, HALF2_BUILTINS_N, name) || name == "__nfcxx_f22h2_rn") {
+  } else if (find_entry(HALF2_BUILTINS, HALF2_BUILTINS_N, name) || name == "__nfcxx_f22h2_rn" ||
+             half2_compare(name)) {
     half2_builtin(name, x, dest, ty);
   } else if (name == "__nfcxx_h2f" || name == "__nfcxx_f2h_rn") {
     half_convert(name, x, dest, ty);
@@ -2238,6 +2263,22 @@ void Fn::half2_builtin(const std::string &name, const Node &x, const std::string
     }
     return;
   }
+  if (const char *cmp = half2_compare(name)) {
+    // __h*2_mask: 0xffff in each lane where the comparison holds (false for a NaN)
+    if (args.size() != 2) throw Refused(name + " takes 2 arguments");
+    std::string rs[2];
+    for (int i = 0; i < 2; i++) {
+      Operand o = operand(args[static_cast<size_t>(i)]);
+      if (!(o.ty.kind == "int" && o.ty.size == 4)) throw Refused(name + ": argument of type " + o.ty.kind);
+      rs[i] = reg_of(o.text, o.ty);
+    }
+    std::string p = fresh("p"), q = fresh("p"), lo = fresh("r"), hi = fresh("r");
+    emit(std::string("setp.") + cmp + ".f16x2 " + p + "|" + q + ", " + rs[0] + ", " + rs[1] + ";");
+    emit("selp.b32 " + lo + ", 65535, 0, " + p + ";");
+    emit("selp.b32 " + hi + ", -65536, 0, " + q + ";");
+    emit("or.b32 " + dest + ", " + lo + ", " + hi + ";");
+    return;
+  }
   const KvOp *e = find_entry(HALF2_BUILTINS, HALF2_BUILTINS_N, name);
   if (static_cast<int>(args.size()) != e->n) throw Refused(name + " takes " + std::to_string(e->n) + " argument(s)");
   std::string list;
@@ -2247,7 +2288,7 @@ void Fn::half2_builtin(const std::string &name, const Node &x, const std::string
     list += (list.empty() ? "" : ", ") + reg_of(o.text, o.ty);
   }
   std::string op = e->op;
-  if (e->n == 2 && !g_fmad) op.insert(op.find('.'), ".rn");
+  if (e->n == 2 && op.compare(0, 3, "min") != 0 && !g_fmad) op.insert(op.find('.'), ".rn");
   emit(op + " " + dest + ", " + list + ";");
 }
 
@@ -2339,6 +2380,13 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     emit("bar.sync 0;");
     return;
   }
+  if (cname == "__nfcxx_threadfence" || cname == "__nfcxx_threadfence_block") {
+    // a memory fence visible to the device (membar.gl) or to the block (membar.cta)
+    if (n != 3) throw Refused(cname + " takes no arguments");
+    if (!dest.empty()) throw Refused(cname + " has no value");
+    emit(cname == "__nfcxx_threadfence" ? "membar.gl;" : "membar.cta;");
+    return;
+  }
   if (cname == "__nfcxx_threadfence_system") {
     // a memory fence visible to the whole system (membar.sys); no operands, no value
     if (n != 3) throw Refused("__nfcxx_threadfence_system takes no arguments");
@@ -2362,18 +2410,23 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     emit("nanosleep.u32 " + reg_of(nv.text, nv.ty) + ";");
     return;
   }
-  if (cname == "__nfcxx_syncthreads_or") {
-    // the block barrier that also ORs a predicate over the block: bar.red.or.pred, then 1 or 0 in the result
-    if (n != 4) throw Refused("__nfcxx_syncthreads_or takes (predicate)");
-    if (dest.empty()) throw Refused("__nfcxx_syncthreads_or has no value");
+  if (cname == "__nfcxx_syncthreads_or" || cname == "__nfcxx_syncthreads_and" || cname == "__nfcxx_syncthreads_count") {
+    // the block barrier that also ORs or ANDs a predicate over the block (bar.red.or.pred, then 1 or 0 in the result), or
+    // counts the threads where it is not 0 (bar.red.popc)
+    if (n != 4) throw Refused(cname + " takes (predicate)");
+    if (dest.empty()) throw Refused(cname + " has no value");
     if (!(ty && ty->kind == "int" && type_size(*ty) == 4))
-      throw Refused("__nfcxx_syncthreads_or returns " + (ty ? ty->kind : std::string()) + ", not a 32-bit integer");
+      throw Refused(cname + " returns " + (ty ? ty->kind : std::string()) + ", not a 32-bit integer");
     Operand pv = operand(at(x, 3));
-    if (!(pv.ty.kind == "int" && pv.ty.size == 4)) throw Refused("__nfcxx_syncthreads_or: predicate of type " + pv.ty.kind);
+    if (!(pv.ty.kind == "int" && pv.ty.size == 4)) throw Refused(cname + ": predicate of type " + pv.ty.kind);
     std::string pr = fresh("p");
     std::string q = fresh("p");
     emit("setp.ne.s32 " + pr + ", " + reg_of(pv.text, pv.ty) + ", 0;");
-    emit("bar.red.or.pred " + q + ", 0, " + pr + ";");
+    if (cname == "__nfcxx_syncthreads_count") {
+      emit("bar.red.popc.u32 " + dest + ", 0, " + pr + ";");
+      return;
+    }
+    emit(std::string(cname == "__nfcxx_syncthreads_or" ? "bar.red.or.pred " : "bar.red.and.pred ") + q + ", 0, " + pr + ";");
     emit("selp.s32 " + dest + ", 1, 0, " + q + ";");
     return;
   }
@@ -2506,6 +2559,10 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
       emit("  ld.param." + piece_load(w) + " " + t + ", [" + c + "_ret+" + std::to_string(off) + "];");
       emit("  st." + piece_store(w) + " [" + regs_[0] + "+" + std::to_string(off) + "], " + t + ";");
     }
+  } else if (!dest.empty() && callee->ret && callee->ret->is_bool) {
+    const std::string b = fresh("r");
+    emit("  call (" + b + "), " + cname + ", (" + list + ");");
+    emit("  setp.ne.u32 " + dest + ", " + b + ", 0;");
   } else if (!dest.empty()) {
     emit("  call (" + dest + "), " + cname + ", (" + list + ");");
   } else {
@@ -2746,7 +2803,14 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   // The callee's pointer slots that carry an alias token stay as they are, and its struct slots are its own (not
   // promoted here): this function's struct slots are not visible to the callee's names.
   AliasFields callee_alias;
-  scan_aliases(body, {}, token_params, inline_depth_ + 1, callee_alias);
+  // one scan for each parameter, as the scans that let the calls take their structs (scan_aliases' call_uses): two
+  // parameters are two objects, whose fields do not overlap
+  for (const std::string &p : token_params) {
+    AliasFields one;
+    scan_aliases(body, {}, {p}, inline_depth_ + 1, one);
+    callee_alias.ok = callee_alias.ok && one.ok;
+    callee_alias.carriers.insert(one.carriers.begin(), one.carriers.end());
+  }
   if (!callee_alias.ok) throw BadIR("inlined " + callee->name() + " takes a struct address outside the alias forms");
   std::set<std::string> caller_sra = std::exchange(sra_slots, {});
   std::set<std::string> caller_carriers = std::exchange(carrier_slots, callee_alias.carriers);

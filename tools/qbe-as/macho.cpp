@@ -474,7 +474,8 @@ std::string Asm::write_macho() {
 		le(out, s.relocs.empty() ? 0 : relocs + table.size(), 4);
 		le(out, s.relocs.size(), 4);
 		le(out, s.macho, 4);
-		le(out, 0, 12);
+		le(out, 0, 8);
+		le(out, 0, 4);
 		for (size_t i = s.relocs.size(); i--;) { // the last one first
 			const Reloc &r = s.relocs[i];
 			le(table, r.off, 4);

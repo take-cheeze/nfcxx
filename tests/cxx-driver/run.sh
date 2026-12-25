@@ -627,5 +627,325 @@ printf '#include "value.h"\nint main() { return VALUE; }\n' > "$f17/m.cpp"; prin
 check "options: -IDIR.c is no source (C++)" sh -c "'$nfcxx' -I'$f17/inc.c' '$f17/m.cpp' -o '$f17/m' && '$f17/m'"
 check "options: -IDIR.c is no source (C)" sh -c "'$nfcxx' -I'$f17/inc.c' '$f17/m.c' -o '$f17/mc' && '$f17/mc'"
 
+# 18. Path B's program is one for this machine: the macros that say which, and the sign of plain char, at run time and in a constant
+# expression, are the host compiler's; -fsigned-char and -funsigned-char change both. So is the sign of wchar_t. (stat: its symbol on macOS depends on the macros)
+if [ "$NFCXX_BACKEND" = pathb ]; then
+  cat > "$tmp/src/host.cpp" <<'EOC'
+#include <climits>
+#include <cstdio>
+#include <cwchar>
+#include <limits>
+#include <sys/stat.h>
+static const char table[2] = {(char)200, 'a'};
+template <class T> bool negative(T x) { return x < 0; }
+int main(int argc, char **) {
+#ifdef __x86_64__
+  std::printf("x86_64 ");
+#endif
+#ifdef __SSE2__
+  std::printf("sse2 ");
+#endif
+#ifdef __aarch64__
+  std::printf("aarch64 ");
+#endif
+#ifdef __arm64__
+  std::printf("arm64 ");
+#endif
+#ifdef __CHAR_UNSIGNED__
+  std::printf("char_unsigned ");
+#endif
+  volatile char v = (char)(199 + argc); constexpr char k = (char)200; struct { char c : 8; } s; s.c = v;
+  std::printf("%d %d %d %d %d %d ", v, k, s.c, table[0], CHAR_MIN, std::numeric_limits<char>::is_signed);
+  std::printf("%d %d %d %.1f ", v / 3, v >> 1, negative((char)v), (double)v);
+  volatile wchar_t w = (wchar_t)-argc; constexpr wchar_t kw = (wchar_t)-1; constexpr __WCHAR_TYPE__ same = L'\xffffffff';
+  std::printf("%d %d %d %.1f %lld ", w < 0, kw < 0, L'\xffffffff' < 0, (double)w, (long long)w);
+  std::printf("%d %lld %lld %d ", std::numeric_limits<wchar_t>::is_signed, (long long)WCHAR_MIN, (long long)WCHAR_MAX, same < 0);
+  struct stat st; std::printf("%d\n", stat("/", &st) == 0 && S_ISDIR(st.st_mode));
+}
+EOC
+  for o in "" -fsigned-char -funsigned-char; do
+    want=$(c++ -std=c++17 -w $o "$tmp/src/host.cpp" -o "$tmp/hostc" && "$tmp/hostc")
+    out=$("$nfcxx" -std=c++17 $o "$tmp/src/host.cpp" -o "$tmp/host" 2>&1); got=$("$tmp/host")
+    if [ -n "$want" ] && [ "$got" = "$want" ] && ! grep -q "unknown option" <<<"$out"; then ok "pathb: the host's macros and plain char ${o:-by default} ($got)"
+    else bad "pathb: the host's macros and plain char ${o:-by default}" "got $got, want $want; $out"; fi
+    rm -f "$tmp/host" "$tmp/hostc"
+  done
+fi
+
+# 19. va_arg of a long double: from registers and from the stack, through a va_list that is copied or passed on
+if [ "$NFCXX_BACKEND" = pathb ] && [ "$(uname -s)" = Linux ]; then
+  cat > "$tmp/src/va1.cpp" <<'EOC'
+#include <cstdarg>
+static void take(va_list a, long double *p) { *p = va_arg(a, long double); }
+int sum(int n, ...) {
+  va_list a, b; va_start(a, n); long double s = 0; int i;
+  for (i = 0; i < n / 2; i++) s += va_arg(a, long double) * (i + 1);
+  va_copy(b, a);
+  for (; i < n; i++) s += va_arg(a, long double) * (i + 1);
+  long double x; take(b, &x); va_end(a); va_end(b);
+  return (int)(s * 10 + x);
+}
+int mixed(int n, ...) {
+  va_list a; va_start(a, n); long s = 0;
+  while (n--) { s = s * 3 + va_arg(a, int); s += (long)va_arg(a, long double); s += (long)va_arg(a, double); }
+  va_end(a); return (int)s;
+}
+EOC
+  cat > "$tmp/src/va2.cpp" <<'EOC'
+#include <cstdio>
+int sum(int n, ...); int mixed(int n, ...);
+int main() {
+  int a = sum(4, 1.0L, 2.0L, 3.0L, 4.0L), b = sum(11, 1.0L, 2.0L, 3.0L, 4.0L, 5.0L, 6.0L, 7.0L, 8.0L, 9.0L, 10.0L, 11.0L);
+  std::printf("%d %d %d\n", a, b, mixed(5, 1, 2.0L, 3.0, 4, 5.0L, 6.0, 7, 8.0L, 9.0, 10, 11.0L, 12.0, 13, 14.0L, 15.0));
+}
+EOC
+  want=$(g++ "$tmp/src/va1.cpp" "$tmp/src/va2.cpp" -o "$tmp/vac" && "$tmp/vac")
+  out=$("$nfcxx" -O2 "$tmp/src/va1.cpp" "$tmp/src/va2.cpp" -o "$tmp/va" 2>&1); got=$("$tmp/va")
+  if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "pathb: va_arg of a long double ($got)"; else bad "pathb: va_arg of a long double" "got $got, want $want; $out"; fi
+fi
+
+# 20. thread_local variables of another unit, between objects of Path B and of the host's compiler. macOS: the unit that defines the
+# variable has its wrapper _ZTW, which clang calls by a convention that keeps the registers. Linux: a weak _ZTH
+if [ "$NFCXX_BACKEND" = pathb ]; then
+  cat > "$tmp/src/tl.h" <<'EOC'
+#include <cmath>
+#include <cstdio>
+#include <thread>
+struct M { int v; M(); ~M(); };
+extern thread_local int plain; extern thread_local M made; extern __thread int c; extern __thread int arr[4]; extern thread_local int &ref;
+extern thread_local double dyn; namespace n { extern thread_local int in; }
+struct S { static thread_local int m; static thread_local M d; };
+template <class T> struct T1 { static thread_local T t; };
+template <class T> thread_local T T1<T>::t = T(5);
+inline thread_local M inl;
+inline thread_local int inz = 3;
+int sum2(); int bump();
+EOC
+  cat > "$tmp/src/tl1.cpp" <<'EOC'
+#include "tl.h"
+static thread_local int own = 2; static thread_local M ownm;
+int sum1() { return plain + made.v + c + arr[2] + ref + n::in + S::m + S::d.v + T1<int>::t + T1<long>::t + inl.v + inz + own + ownm.v; }
+__attribute__((noinline)) double regs(double a, double b, double d, double e, int f, int g, int h, long i, long j) {
+  double s = a * b + d * e, r = a - e, q = b / (d + 1), u = std::fabs(a) + 2; long k = i * j + f, m = i - g, o = j ^ h;
+  double z = dyn; plain++; double y = dyn;
+  return s + r * 3 + q * 5 + u * 7 + z + y + a + b + d + e + k + m * 2 + o * 3 + f + g + h + i + j; }
+int main() {
+  std::printf("%.6f ", regs(1.5, 2.5, 3.5, 4.5, 1, 2, 3, 4, 5));
+  ref += 10; T1<int>::t++; inl.v++; inz++; S::m++; c++; arr[2] = 6; int a = sum1(), b = sum2(), x = 0, y = 0;
+  std::thread([&] { x = sum1(); y = sum2(); }).join();
+  std::printf("%d %d %d %d %d\n", a, b, x, y, bump()); }
+EOC
+  cat > "$tmp/src/tl2.cpp" <<'EOC'
+#include "tl.h"
+M::M() : v(7) {} M::~M() {}
+double make() { double a = std::sin(1.0), b = std::cos(2.0); return std::pow(a, b) * 3 + 14; }
+thread_local double dyn = make(); thread_local int plain = 4; thread_local M made; __thread int c = 9; __thread int arr[4] = {1, 2, 3, 4};
+static thread_local int base = 20; thread_local int &ref = base; namespace n { thread_local int in = made.v * 2; }
+thread_local int S::m; thread_local M S::d;
+int sum2() { return plain + made.v + c + arr[2] + ref + n::in + S::m + S::d.v + T1<int>::t + T1<long>::t + inl.v + inz; }
+int bump() { return ++plain + ++n::in; }
+EOC
+  out=
+  for o in -O0 -O2; do for f in tl1 tl2; do
+    c++ -std=c++17 $o -c "$tmp/src/$f.cpp" -o "$tmp/$f$o.c.o"; out+=$("$nfcxx" -std=c++17 $o -c "$tmp/src/$f.cpp" -o "$tmp/$f$o.p.o" 2>&1); done; done
+  want=$(c++ "$tmp/tl1-O0.c.o" "$tmp/tl2-O0.c.o" -pthread -o "$tmp/tl" && "$tmp/tl")
+  [ "$(uname -s)" = Darwin ] && "$nfcxx" -std=c++17 -O2 -fno-asynchronous-unwind-tables -c "$tmp/src/tl2.cpp" -o "$tmp/tl2-O2.p.o"
+  for o in -O0 -O2; do for p in p.p p.c c.p; do
+    rm -f "$tmp/tl"; got=$({ "$nfcxx" "$tmp/tl1$o.${p%.*}.o" "$tmp/tl2$o.${p#*.}.o" -pthread -o "$tmp/tl" && "$tmp/tl"; } 2>&1)
+    if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "pathb: thread_local of another unit, $p $o"; else bad "pathb: thread_local of another unit, $p $o" "got $got, want $want; $out"; fi
+  done; done
+fi
+
+# 21. long double is the host compiler's: limits, literals and constants to the last bit, <cmath>, <complex>, streams, to_chars (x86-64: x87's
+# format; arm64 Linux: binary128; arm64 macOS: double's). And between the objects of the two compilers: variadic functions with long doubles, and ones that
+# return a class (arm64: the result object's address is in x8, and no argument register is free for it)
+if [ "$NFCXX_BACKEND" = pathb ]; then
+  cat > "$tmp/src/ld.cpp" <<'EOC'
+#include <charconv>
+#include <cmath>
+#include <complex>
+#include <cstdio>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <string>
+constexpr long double third = 1.0L / 3;
+static long double tab[] = {0.1L, 1e4000L, 3.6e-4931L, -0.0L, third * third, 1.0L, 0x1.8p-3L, 123456789012345678901234567890.L};
+static_assert(third * 3 == 1.0L);
+template <class T> void limits() {
+  using L = std::numeric_limits<T>;
+  std::printf("%d %d %d %d %d %d ", L::digits, L::digits10, L::max_digits10, L::max_exponent, L::min_exponent, L::max_exponent10);
+  std::printf("%La %La %La %La\n", (long double)L::epsilon(), (long double)L::max(), (long double)L::min(), (long double)L::denorm_min());
+}
+long double add(long double a, double b, int c, long double d) { return a * b + c - d; }
+int main(int argc, char **) {
+  limits<long double>(); limits<double>(); for (long double x : tab) std::printf("%La %.40Lg\n", x, x);
+  long double n = argc; std::printf("%La %La %La %La\n", n / 3, std::sqrt(n + 1), std::sin(n), add(0.1L, 2.5, 3, 0.7L));
+  long double (*volatile p)(long double, double, int, long double) = add;
+  std::printf("%d %d %d %La\n", __LDBL_MANT_DIG__, __DECIMAL_DIG__, (int)alignof(long double), p(1.1L, 2, 3, 4));
+  std::ostringstream s; s << std::setprecision(36) << 0.1L << " " << std::to_string(2.5L) << " " << std::to_string(1.5); std::puts(s.str().c_str());
+  long double r; std::istringstream("3.14159265358979323846264338327950288") >> r; std::printf("%La %La\n", r, std::stold("1e-300"));
+  std::complex<long double> z(1.5L * n, -2.5L); z *= z; z /= std::complex<long double>(0.3L, n);   // n: gcc folds a division more exactly
+  std::printf("%La %La %La\n", z.real(), z.imag(), std::abs(z));
+  std::printf("%lld %llu %.17g %d\n", (long long)(n * 1e18L), (unsigned long long)(n * 1.8e19L), (double)0.1L, 0.1L == (long double)0.1);
+  volatile long double nan = std::numeric_limits<long double>::quiet_NaN(), inf = std::numeric_limits<long double>::infinity();
+  std::printf("%d %d %Lf %d\n", nan != nan, (int)std::isinf(inf), inf, (int)std::signbit(-0.0L));
+  char b[64]; auto e = std::to_chars(b, b + 64, 0.1L); *e.ptr = 0; std::puts(b);
+}
+EOC
+  # Without <iostream>: nothing else in the link names the functions of libgcc.a that the complex runtime calls
+  printf '#include <complex>\n#include <cstdio>\nint main(int n, char **) { std::complex<long double> z(1.5L * n, -2.5L); z *= z; z /= std::complex<long double>(0.5L, n); std::printf("%%.6Lf %%.6Lf\\n", z.real(), z.imag()); }\n' > "$tmp/src/cx.cpp"
+  out=$("$nfcxx" -std=c++17 -O2 "$tmp/src/cx.cpp" -o "$tmp/cx" 2>&1 && "$tmp/cx")
+  if [ "$out" = "-7.600000 0.200000" ]; then ok "pathb: complex long double without <iostream>"; else bad "pathb: complex long double without <iostream>" "$out"; fi
+  want=$(c++ -w -std=c++17 -O1 "$tmp/src/ld.cpp" -o "$tmp/ldc" && "$tmp/ldc")
+  for o in -O0 -O2; do
+    out=$("$nfcxx" -std=c++17 $o "$tmp/src/ld.cpp" -o "$tmp/ldp" 2>&1); got=$("$tmp/ldp")
+    if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "pathb: long double is the host compiler's $o"; else bad "pathb: long double is the host compiler's $o" "$(diff <(echo "$want") <(echo "$got") | head -5) $out"; fi
+    rm -f "$tmp/ldp"
+  done
+fi
+if [ "$NFCXX_BACKEND" = pathb ]; then
+  cat > "$tmp/src/vr.h" <<'EOC'
+#include <cstdarg>
+#include <string>
+struct Big { long v[3]; };
+struct Self { long x; Self *self; Self() : self(this) {} Self(const Self &o) : x(o.x), self(this) {} ~Self() {} };
+std::string cat(int n, ...);
+Big nine(int, int, int, int, int, int, int, int, int);
+Self mk(double x, ...);
+double sums();
+EOC
+  cat > "$tmp/src/vr1.cpp" <<'EOC'
+#include "vr.h"
+std::string cat(int n, ...) { va_list a; va_start(a, n); std::string s; while (n--) s += va_arg(a, const char *); va_end(a); return s; }
+Big nine(int a, int b, int c, int d, int e, int f, int g, int h, int i) { Big r; r.v[0] = a + b + c + d + e + f + g + h; r.v[1] = i; r.v[2] = h; return r; }
+Self mk(double x, ...) { va_list a; va_start(a, x); Self r; r.x = (long)(va_arg(a, double) + x); r.x = r.x * 10 + va_arg(a, int); va_end(a); return r; }
+static long double vs(int n, va_list a) { long double s = 0; while (n--) s += va_arg(a, long double); return s; }
+static double sum(int n, ...) { va_list a; va_start(a, n); long double s = vs(n, a); va_end(a); return (double)s; }
+template <class T> T sumt(int n, ...) { va_list a; va_start(a, n); long double s = vs(n, a); va_end(a); return (T)s; }
+double sums() { return sum(3, 1.5L, 2.5L, 4.0L) + sumt<double>(10, 1.L, 2.L, 3.L, 4.L, 5.L, 6.L, 7.L, 8.L, 9.L, 10.L) + sumt<float>(1, 0.5L); }
+EOC
+  cat > "$tmp/src/vr2.cpp" <<'EOC'
+#include <cstdio>
+#include "vr.h"
+int main() {
+  std::string s = cat(3, "ab", "cdefghijklmnopqrstuvwxyz", "0"), t = cat(9, "1", "2", "3", "4", "5", "6", "7", "8", "9"), u = cat(1, "x");
+  Big b = nine(1, 2, 3, 4, 5, 6, 7, 8, 9); Self m = mk(1.0, 2.0, 4);
+  std::printf("%s %s %s %ld %ld %ld %ld %d %g\n", s.c_str(), t.c_str(), u.c_str(), b.v[0], b.v[1], b.v[2], m.x, m.self == &m, sums());
+}
+EOC
+  out=; for f in vr1 vr2; do c++ -std=c++17 -c "$tmp/src/$f.cpp" -o "$tmp/$f.c.o"; out+=$("$nfcxx" -std=c++17 -O2 -c "$tmp/src/$f.cpp" -o "$tmp/$f.p.o" 2>&1); done
+  want=$(c++ "$tmp/vr1.c.o" "$tmp/vr2.c.o" -o "$tmp/vr" && "$tmp/vr")
+  for p in p.p p.c c.p; do
+    rm -f "$tmp/vr"; got=$({ "$nfcxx" "$tmp/vr1.${p%.*}.o" "$tmp/vr2.${p#*.}.o" -o "$tmp/vr" && "$tmp/vr"; } 2>&1)
+    if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "pathb: a variadic function that returns a class, $p"; else bad "pathb: a variadic function that returns a class, $p" "got $got, want $want; $out"; fi
+  done
+fi
+
+# 22. The code for an Intel Mac, on an arm64 one (Rosetta): thread_local variables between units of Path B and of clang, whose callers
+# expect most registers to be kept (20). Without headers, which are arm64's here
+if [ "$NFCXX_BACKEND" = pathb ] && [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+  cat > "$tmp/src/in1.cpp" <<'EOC'
+struct M { int v; M(); ~M(); }; M::M() : v(7) {} M::~M() {}
+thread_local int plain = 4; thread_local M made; __thread int c = 9; static thread_local int base = 20; thread_local int &ref = base;
+inline int twice(int x) { static int calls; return calls++ + x * 2; }
+int started; static struct Start { Start() { started = 5; } } start;
+int g(int a, int b) { return made.v + plain + ref + a * b + twice(a); }
+EOC
+  cat > "$tmp/src/in2.cpp" <<'EOC'
+extern "C" int printf(const char *, ...);
+struct M { int v; M(); ~M(); };
+extern thread_local int plain; extern thread_local M made; extern __thread int c; extern thread_local int &ref; extern int started; int g(int, int);
+__attribute__((noinline)) int mix(int a, int b, int d, int e, int f, int h) {
+  int s = plain + made.v + c + ref; return s + a + b * 2 + d * 3 + e * 4 + f * 5 + h * 6; }
+int main() { printf("%d %d %d\n", mix(1, 2, 3, 4, 5, 6), g(3, 4), started); }
+EOC
+  for as in qbe-as gas; do for o in -O0 -O2; do
+    out=; for f in in1 in2; do
+      clang++ -arch x86_64 -std=c++17 $o -c "$tmp/src/$f.cpp" -o "$tmp/$f.c.o"; rm -f "$tmp/$f.p.o"
+      out+=$(PATHB_QBE_TARGET=amd64_apple NFCXX_PATHB_AS=$as scripts/pathb-cc.rb -std=c++17 $o "$tmp/src/$f.cpp" -o "$tmp/$f.p.o" 2>&1)
+    done
+    all=; for p in c.c p.p p.c c.p; do rm -f "$tmp/in"; all+="$(clang++ -arch x86_64 "$tmp/in1.${p%.*}.o" "$tmp/in2.${p#*.}.o" -o "$tmp/in" 2>&1 && arch -x86_64 "$tmp/in");"; done
+    if [ "$all" = "131 49 5;131 49 5;131 49 5;131 49 5;" ]; then ok "pathb: an Intel Mac's code under Rosetta, $as $o"; else bad "pathb: an Intel Mac's code under Rosetta, $as $o" "$all $out"; fi
+  done; done
+fi
+
+# 23. va_list and variadic functions with a long double, a parameter or the result, on arm64 (both hosts): the types and names of the host
+# compiler (std::__va_list on Linux, char * on macOS), and its objects linked with Path B's
+if [ "$NFCXX_BACKEND" = pathb ] && case $(uname -m) in arm64|aarch64) ;; *) false ;; esac; then
+  cat > "$tmp/src/vl.h" <<'EOC'
+#include <cstdarg>
+#include <cstdio>
+#include <string>
+struct Self { long x; Self *self; Self() : self(this) {} Self(const Self &o) : x(o.x), self(this) {} ~Self() {} };
+struct Hold { int a; va_list ap; int b; };
+long double named(long double a, int n, ...);
+long double ret(int n, ...);
+int many(int a, double b, long double c, int d, int e, int f, int g, int h, int i, int j, double k, const char *fmt, ...);
+long double qstack(long double a, long double b, long double c, long double d, long double e, long double f, long double g, long double h, long double i, int n, ...);
+Self mk(long double s, ...);
+Self mk1(long double s);
+double sumv(int n, va_list ap);
+double viaref(int n, va_list &ap);
+double hold(int n, ...);
+const char *text(char *b, const char *f, va_list ap);
+struct V { virtual long double f(int n, ...); virtual double g(int n, va_list ap); };
+V *getv();
+extern long double (*fp)(int, ...);
+extern "C" long double cfn(long double a, ...);
+EOC
+  cat > "$tmp/src/vl1.cpp" <<'EOC'
+#include "vl.h"
+long double named(long double a, int n, ...) { va_list ap; va_start(ap, n); while (n--) a = a * 2 + va_arg(ap, long double) + va_arg(ap, int); va_end(ap); return a; }
+long double ret(int n, ...) { va_list ap, aq; va_start(ap, n); va_copy(aq, ap); long double s = 0; for (int i = 0; i < n; i++) s += va_arg(ap, double); for (int i = 0; i < n; i++) s = s * 3 + va_arg(aq, double); va_end(ap); return s; }
+int many(int a, double b, long double c, int d, int e, int f, int g, int h, int i, int j, double k, const char *fmt, ...) {
+  char buf[200]; va_list ap; va_start(ap, fmt); vsnprintf(buf, 200, fmt, ap); va_end(ap); std::printf("%d %g %Lg %d%d%d%d%d%d%d %g [%s]\n", a, b, c, d, e, f, g, h, i, j, k, buf); return 0; }
+long double qstack(long double a, long double b, long double c, long double d, long double e, long double f, long double g, long double h, long double i, int n, ...) {
+  long double s = a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i; va_list ap; va_start(ap, n); while (n--) { s = s * 2 + va_arg(ap, double); s += va_arg(ap, long); s += va_arg(ap, long double); } va_end(ap); return s; }
+Self mk(long double s, ...) { va_list ap; va_start(ap, s); Self r; r.x = (long)(s * 100 + va_arg(ap, long double) * 10) + va_arg(ap, int); va_end(ap); return r; }
+double sumv(int n, va_list ap) { double s = 0; while (n--) s = s * 2 + va_arg(ap, double) + va_arg(ap, int); return s; }
+double viaref(int n, va_list &ap) { double s = 0; while (n--) s = s * 2 + va_arg(ap, double) + va_arg(ap, int); return s; }
+double hold(int n, ...) { Hold h; h.a = 1; h.b = 2; va_start(h.ap, n); double s = viaref(1, h.ap); s = s * 10 + sumv(n - 1, h.ap); va_end(h.ap); return s * 10 + h.a * h.b; }
+const char *text(char *b, const char *f, va_list ap) { vsnprintf(b, 100, f, ap); return b; }
+long double V::f(int n, ...) { va_list ap; va_start(ap, n); long double s = n; while (n--) s = s * 2 + va_arg(ap, long double); va_end(ap); return s; }
+double V::g(int n, va_list ap) { return sumv(n, ap); }
+static V v; V *getv() { return &v; }
+long double (*fp)(int, ...) = ret;
+extern "C" long double cfn(long double a, ...) { va_list ap; va_start(ap, a); long double r = a / va_arg(ap, long double); va_end(ap); return r; }
+Self mk1(long double s) { Self r; r.x = (long)(s * 2); return r; }
+EOC
+  cat > "$tmp/src/vl2.cpp" <<'EOC'
+#include "vl.h"
+static double fw(int n, ...) { va_list ap; va_start(ap, n); double s = sumv(n, ap); va_end(ap); va_start(ap, n); s += getv()->g(n, ap); va_end(ap); return s; }
+static const char *tx(char *b, const char *f, ...) { va_list ap; va_start(ap, f); text(b, f, ap); va_end(ap); return b; }
+static long double st(long double a, ...) { va_list ap; va_start(ap, a); a += va_arg(ap, int); va_end(ap); return a; }
+template <class T> T tm(T a, int n, ...) { va_list ap; va_start(ap, n); while (n--) a += va_arg(ap, T); va_end(ap); return a; }
+int main() {
+  { Self e = mk1(3.5L); std::printf("%ld %d\n", e.x, e.self == &e); }
+  std::printf("%.30Lg\n", named(0.1L, 3, 1.5L, 1, 2.5L, 2, 0.3L, 3));
+  std::printf("%.30Lg\n", named(0.1L, 9, 1.L, 1, 2.L, 2, 3.L, 3, 4.L, 4, 5.L, 5, 6.L, 6, 7.L, 7, 8.L, 8, 9.1L, 9));
+  std::printf("%Lg %Lg\n", ret(2, 1.5, 2.5), ret(10, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10.));
+  many(1, 2.5, 3.5L, 4, 5, 6, 7, 8, 9, 1, 4.5, "%d %s %g %Lg %d", 7, "str", 1.25, 2.25L, 9);
+  std::printf("%.30Lg\n", qstack(1, 2, 3, 4, 5, 6, 7, 8, 9.1L, 2, 1.5, 7L, 2.5L, 3.5, 8L, 4.5L));
+  Self s = mk(1.5L, 2.5L, 7); std::printf("%ld %d\n", s.x, s.self == &s);
+  std::printf("%g %g %zu %zu\n", fw(3, 1.5, 1, 2.5, 2, 3.5, 3), hold(3, 1.5, 1, 2.5, 2, 3.5, 3), sizeof(va_list), sizeof(Hold));
+  char b[100]; std::printf("%s\n", tx(b, "%d-%s-%.3f-%Lg", 5, "x", 2.5, 3.5L));
+  std::printf("%Lg %Lg %Lg\n", getv()->f(2, 1.5L, 2.5L), fp(2, 1.5, 2.5), fp == ret ? cfn(1, 3.0L) : 0);
+  Self (*volatile mp)(long double) = mk1; Self (*volatile mv)(long double, ...) = mk; Self g = mp(4.5L), k = mv(1.5L, 2.5L, 7); std::printf("%ld %d %ld %d\n", g.x, g.self == &g, k.x, k.self == &k);
+  long double (*volatile q)(long double, ...) = cfn; long double (*volatile w)(long double, ...) = st; std::printf("%Lg %Lg %g %Lg\n", q(1, 8.0L), w(2.5L, 4), tm(1.5, 2, 2.5, 3.5), tm(1.5L, 2, 2.5L, 3.5L));
+}
+EOC
+  for f in vl1 vl2; do c++ -std=c++17 -O1 -c "$tmp/src/$f.cpp" -o "$tmp/$f.c.o"; done
+  want=$(c++ "$tmp/vl1.c.o" "$tmp/vl2.c.o" -o "$tmp/vl" && "$tmp/vl")
+  for o in -O0 -O2; do
+    out=; for f in vl1 vl2; do rm -f "$tmp/$f.p.o"; out+=$("$nfcxx" -std=c++17 $o -c "$tmp/src/$f.cpp" -o "$tmp/$f.p.o" 2>&1); done
+    for p in p.p p.c c.p; do
+      rm -f "$tmp/vl"; got=$({ "$nfcxx" "$tmp/vl1.${p%.*}.o" "$tmp/vl2.${p#*.}.o" -o "$tmp/vl" && "$tmp/vl"; } 2>&1)
+      if [ -n "$want" ] && [ "$got" = "$want" ]; then ok "pathb: va_list and variadic long double, $p $o"; else bad "pathb: va_list and variadic long double, $p $o" "$(diff <(echo "$want") <(echo "$got") | head -5) $out"; fi
+    done
+  done
+fi
+
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]

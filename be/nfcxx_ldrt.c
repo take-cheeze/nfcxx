@@ -289,8 +289,10 @@ u64 __nfcxx_ld_to_u(const ld *a, int bits)
 }
 #endif
 
-/* va_arg(ap, long double): the argument is 16 bytes in the overflow area. AP is the address of the __va_list_tag. */
-void __nfcxx_ld_vaarg(ld *d, va_list ap) { PUT(d, va_arg(ap, ld)); }
+/* va_arg(ap, long double): on x86-64 the argument is 16 bytes in the overflow area. AP is the address of the va_list object.
+   A va_list parameter would be that address on x86-64 only, where the type is an array: on AAPCS64 it is a struct, the callee's
+   own copy, so the caller's list did not move on and each va_arg read the same argument. */
+void __nfcxx_ld_vaarg(ld *d, va_list *ap) { PUT(d, va_arg(*ap, ld)); }
 
 /* __builtin_fpclassify(nan, inf, normal, subnormal, zero, x) with the values of <math.h>'s constants. */
 int __nfcxx_ld_fpclassify(const ld *a) { return fpclassify(*a); }

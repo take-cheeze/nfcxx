@@ -290,7 +290,7 @@ jobs:
           # One leg: the two suites ran about 1 and 5 min, less than a leg's fixed cost each. The only required check is
           # build-and-test, so the leg names are free to change.
           # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
-          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
+          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism, -flto
             run: |
               # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md).
               NFCXX_BACKEND=pathb tests/run.sh
@@ -309,6 +309,7 @@ jobs:
               tests/c/cc-mode.sh
               tests/cxx-driver/run.sh
               tests/determinism/run.sh
+              tests/lto/run.sh   # -flto (docs/notes/pathb-lto.md, "arm64 Linux")
               # the profiler's machine probe: its arm64 loops, on hardware (docs/notes/profiler-model.md)
               tests/prof/machine.sh
     name: arm64 ${{ matrix.name }}
@@ -462,6 +463,7 @@ jobs:
             tests/pathb-cg/cross.sh arm64_apple
             # tests/target only emits C (--emit-c): no back end runs there, so the backend does not change what is tested.
             NFCXX_BACKEND=gcc tests/target/run.sh
+            tests/lto/macos.sh   # -flto (docs/notes/pathb-lto.md, "macOS")
           else
             tests/lib/run.sh
             tests/target/run.sh
@@ -524,6 +526,7 @@ jobs:
       bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
       mrbbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrbbc == 'true' }}
       ocamlbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ocamlbc == 'true' }}
+      mrustc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrustc == 'true' }}
     steps:
       # fetch-depth 0: the change check diffs against the base commit, which a shallow clone does not have.
       - uses: actions/checkout@v7
@@ -548,6 +551,36 @@ jobs:
             - "3rd/naraku"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
+            - "scripts/setup-qbe.sh"
+            - "scripts/qbe-*.patch"
+            - "3rd/qbe"
+            - "scripts/ci-scope.rb"
+            - "tests/ci/scope_check.rb"
+            - ".github/workflows/ci.yml"
+            # The Rust route (scripts/mrustc-monomir.sh): the pinned mrustc and its helpers, the translator, and the SSA step
+            # with its caches. (The emitters the helpers are compiled with have their own suites.)
+            mrustc:
+            - "tests/mrustc/**"
+            - "tests/mrustc-borrow/**"
+            - "tests/rb-migration/setup-fetch/**"
+            - "scripts/mrustc-*"
+            - "scripts/monomir-*"
+            - "scripts/setup-mrustc*"
+            - "scripts/ci/trim-mrustc.sh"
+            - "scripts/pathb-ssa*"
+            - "scripts/pathb-egraph.rb"
+            - "scripts/pathb-nothrow.rb"
+            - "scripts/pathb-a64-thunks.rb"
+            - "scripts/pathb-x87-thunks.rb"
+            - "scripts/pathb-function-cache.rb"
+            - "scripts/pathb-object-cache.rb"
+            - "scripts/pathb-asm-store.rb"
+            - "scripts/pathb-read-memo.rb"
+            - "scripts/pathb-borrowck.rb"
+            - "scripts/mrb.rb"
+            - "scripts/nfcxx-iseq-cache.rb"
+            - "scripts/nfcxx-mrbbc-fresh.sh"
+            - "scripts/nfcxx-mrbbc.rb"
             - "scripts/setup-qbe.sh"
             - "scripts/qbe-*.patch"
             - "3rd/qbe"
@@ -625,7 +658,6 @@ jobs:
             - "tools/lua54bc/**"
             - "tools/squirrelbc/**"
             - "tools/mpy/**"
-            - "tools/quickjs/**"
             - "bc2cpp/**"
             - "tests/bc2cpp/**"
             - "tools/mrbbc/**"
@@ -755,11 +787,13 @@ jobs:
         if: github.event_name != 'schedule'
         run: ruby tests/ci/scope_check.rb
 
+      # A pull request's checkout is its merge into main, so HEAD^1 is the main it was merged into. pull_request.base.sha can be
+      # older than that: the diff would then count what others merged in between as this change (the borrowck-gate too).
       - name: Select CI coverage
         if: github.event_name != 'schedule'
         id: paths
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
           MRBBC_CROSS: ${{ steps.filter.outputs.mrbbc_cross }}
         run: ruby scripts/ci-scope.rb
 
@@ -898,7 +932,7 @@ jobs:
       - name: Files to check
         id: files
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: |
           if [ -z "$BASE" ] || [ -z "${BASE//0/}" ]; then base=; else base=$BASE; fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
@@ -946,7 +980,7 @@ jobs:
     if: always() && github.event_name != 'schedule'
     needs: [test, arm-test, macos-suites, pathb-changes, pathb-test, borrowck-gate,
       mrbc-rb, mrbbc-worlds, mrbc-snapshot, bc2cpp-self-aot,
-      mrbbc, ocamlbc]
+      mrbbc, ocamlbc, mrustc]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -983,6 +1017,98 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
           JOBS_FILE: ${{ runner.temp }}/jobs.json
         run: ruby scripts/ci-scope.rb --gate
+
+  # The Rust route (docs/notes/mrustc-speed.md, mrustc-monomir.md): mrustc's monomorphised MIR through the translator, the SSA
+  # step and QBE, with the caches, the session and the compiled helpers (tests/mrustc/run-all.sh, about 3 minutes). It runs
+  # when a path of the mrustc filter changes, or on a manual run.
+  mrustc:
+    needs: pathb-changes
+    if: needs.pathb-changes.outputs.mrustc_changed == 'true'
+    runs-on: ubuntu-24.04
+    # about 6 minutes, and 15 more when the pinned mrustc has to be built
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Submodules (QBE and the regular expression engine of the compiled helpers)
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/naraku
+
+      # The compiled helpers are built by bc2cpp, which needs the Gemfile's Prism.
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
+      - name: Install the linkers and the libraries of mrustc and the helpers
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends mold lld zlib1g-dev libuv1-dev pkg-config
+
+      - name: Restore QBE
+        id: qbe
+        uses: actions/cache@v6
+        with:
+          path: build/qbe
+          key: qbe-${{ runner.os }}-${{ hashFiles('3rd/qbe', 'scripts/setup-qbe.sh', 'scripts/qbe-*.patch') }}
+
+      - name: Build QBE
+        if: steps.qbe.outputs.cache-hit != 'true'
+        run: scripts/setup-qbe.sh
+
+      # The compiler and the standard library that it compiles take minutes and gigabytes to build; what the suites use of
+      # them is about 70 MB. They depend on the pinned tree alone, which setup-mrustc.rb makes from the forks and the patches.
+      - name: Restore the pinned mrustc and its standard library
+        id: mrustc
+        uses: actions/cache/restore@v6
+        with:
+          path: build/mrustc
+          key: mrustc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-mrustc.rb', 'scripts/mrustc-source.rb', 'scripts/mrustc-*.patch', 'scripts/ci/trim-mrustc.sh') }}
+
+      - name: Build the pinned mrustc and its standard library
+        if: steps.mrustc.outputs.cache-hit != 'true'
+        run: |
+          scripts/setup-mrustc.sh > "$RUNNER_TEMP/mrustc.log" 2>&1 || { tail -60 "$RUNNER_TEMP/mrustc.log"; exit 1; }
+          scripts/ci/trim-mrustc.sh build/mrustc build/mrustc-trimmed
+          rm -rf build/mrustc
+          mv build/mrustc-trimmed build/mrustc
+
+      # Saved before the suites run: a failing suite does not build it again. The helpers below are not in it.
+      - name: Save the pinned mrustc and its standard library
+        if: steps.mrustc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/mrustc
+          key: ${{ steps.mrustc.outputs.cache-primary-key }}
+
+      # The session and snapshot compilers, linked from the restored objects (their sources are this checkout's, so they are not
+      # in the cache). setup-mrustc.sh finds the pinned tree built and makes only these.
+      - name: Link mrustc's helpers
+        run: |
+          find build/mrustc -type f -exec touch {} +
+          scripts/setup-mrustc.sh
+
+      # The SSA step from the test job's cache of the driver's compiled helpers when it has been saved (the same key and paths;
+      # restore only), else built here; the translator, which is not one of the driver's, is built here.
+      - name: Cache key of the driver's compiled helpers
+        id: mrbbc-key
+        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the driver's compiled helpers
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
+            build/mrbbc-naraku/naraku/include
+            build/mrbbc-naraku/naraku/build/libnaraku.a
+          key: ${{ steps.mrbbc-key.outputs.key }}
+
+      - name: Compiled SSA step and translator
+        run: bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-ssa-build --script=monomir-to-pathb
+
+      - name: Suites of the Rust route
+        run: tests/mrustc/run-all.sh
 
   # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
   # through scripts/pathb-qbe-emit.rb and QBE, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and

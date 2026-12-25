@@ -1,0 +1,1 @@
+An edit of a Rust program outside a session no longer translates what the edit left as it was: the scans of the dump and the lines of the types and statics come from the last build's, kept in the cache (`NFCXX_SESSION_MEMO=0` turns it off). An edit of a small function in `tests/mrustc/speed.rs -O` takes about 156 ms instead of 174, one of `main` 190 instead of 207.

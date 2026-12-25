@@ -305,7 +305,7 @@ int aot_call(StateImpl& I, int n, const Value* consts, int what) {
 }
 
 void aot_init_prop(StateImpl& I, Object* o, Str* name, Value v) {
-  if (!I.add_known(o, name, v)) I.set_data(o, name, v, P_ALL);
+  if (!I.add_known(o, name, v)) I.set_data(o, name, v, P_DATA);
 }
 
 bool aot_init_elem(Object* o, Value kv, Value v) {

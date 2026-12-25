@@ -34,6 +34,12 @@ def parts_of(K):
     return next(p for p in range(-(-KB // MAX_TILES), KB + 1) if KB % p == 0)
 
 
+def banded(W, band):
+    """W [K, N] in bands of `band` column blocks, each contiguous: [N / (64 band)][K][band][64]."""
+    K, N = W.shape
+    return np.ascontiguousarray(W.reshape(K, N // 64 // band, band, 64).transpose(1, 0, 2, 3).reshape(-1, band, 64))
+
+
 def blocked(W, cores):
     """W [K, N] -> the constant layout: for part p, core c, block j: K/parts rows of 64 columns, contiguous."""
     K, N = W.shape
@@ -208,9 +214,101 @@ def source(K, N, M, cores, unroll=False, out="float16", split=False, pipe=True, 
             + "\n".join(lines) + "\n")
 
 
+def source_band(K, N, M, band, n_out=None, sx_pad=0):
+    """`source`'s split, piped fp16 program for one core, `band` column blocks an IMC load. The IMC is 4 weight sets of
+    8 x 8 tiles and one instruction multiplies up to 8 x 8 tiles in the 8 cycles its 8 input words take: with 4
+    columns loaded a row's input goes in once for all 4 (one column a load: once each, 1/8 of the array busy).
+    The weights are stored `banded`; K <= 64 tiles, K x band <= 256 tiles."""
+    KB, NB = K // 64, N // 64
+    assert KB <= MAX_TILES and KB * band <= 4 * MAX_TILES and NB % (2 * band) == 0, (K, N, band)
+    # bands a pass of the output buffer: even (two slots), under OUT_L1
+    T = NB // band
+    q = max(d for d in range(2, T + 1, 2) if T % d == 0 and (M * d * band * 128 <= OUT_L1 or d == 2))
+    L = []
+    w = L.append
+    w("@A.ir_module\nclass Gemm:\n    @A.prim_func")
+    w(f'    def main(x: A.Buffer(({2 * M}, {KB}), "int8x64", scope=A.DDR)'
+      + (f', sx: A.Buffer(({M}, {sx_pad}), "float32x64", scope=A.DDR)' if sx_pad else "") + "):")
+    i = "        "
+    # [row, pair of bands, slot, column]: the slot an axis of its own (two blocks writing one buffer index it alike)
+    w(f'{i}o = A.alloc_buffer(({M}, {(n_out or N) // 128 // band}, 2, {band}), "float16x64", scope=A.DDR)')
+    w(f'{i}wt = A.alloc_constant(WVAL, dtype="int8x64", scope=A.DDR)')
+    w(f'{i}s = A.alloc_buffer(({2 * M}, {KB}), "int8x64", scope=A.L1)')
+    w(f"{i}axol.atomic.copy(x, output=s)")
+    if sx_pad:
+        w(f'{i}sxl = A.alloc_buffer(({M}, 1), "float32x64", scope=A.L1)')
+        w(f"{i}axol.atomic.copy(sx[:, 0:1], output=sxl)")
+    one = q == 2  # one pair of bands a pass: no pair axis (a slice of extent 1 loses it)
+    w(f'{i}o_l1 = A.alloc_buffer(({M}, {"" if one else f"{q // 2}, "}2, {band}), "float16x64", scope=A.L1)')
+    for t in "ab":
+        w(f'{i}w_l1{t} = A.alloc_buffer(({K}, {band}), "int8x64", scope=A.L1)')
+    w(f"{i}w_imc = A.alloc_imc(({KB}, {band}))")
+    w(f'{i}axol.atomic.copy(wt[0:{K}, 0:{band}], output=w_l1a, id="wl_first", channel=1)')
+    w(f'{i}A.waits("wl_first")')
+    w(f"{i}for q in A.serial({T // q}):")
+    w(f"{i}    for j2 in A.serial({q // 2}):")
+    j = i + "        "
+    for slot in range(2):
+        nxt = f"A.min(q * {q} + 2 * j2 + {slot + 1}, {T - 1})"
+        w(f"{j}axol.atomic.load_imc(w_l1{'ab'[slot]}, imc=w_imc)")
+        w(f"{j}axol.atomic.copy(wt[{nxt} * {K}:{nxt} * {K} + {K}, 0:{band}], output=w_l1{'ba'[slot]}, "
+          f'id="wl{slot}", channel=1)')
+        w(f"{j}for m in A.serial({M}):")
+        L.extend(band_datapath(j + "    ", KB, band, 2, "s[2 * m + p, kb]", "w_imc", "float16x64",
+                               f"o_l1[m, {'' if one else 'j2, '}{slot}, n]", ("sxl[m, 0]" if sx_pad else None), OUT_SCALE))
+        w(f'{j}A.waits("wl{slot}")')
+    w(f"{i}    axol.atomic.copy(o_l1, output=o[0:{M}, "
+      + ("q" if one else f"q * {q // 2}:q * {q // 2} + {q // 2}") + f", 0:2, 0:{band}])")
+    w(f"{i}A.output(o)")
+    return "\n".join(L) + "\n"
+
+
+def band_datapath(d, KB, band, parts, src, imc, od, dst, sx, scale):
+    """The datapath of one row: its `parts` (hi, lo) input rows by the band's columns; out = (hi + lo / SPLIT_LO) * scale
+    * the row's scale sx (the operations in `source`'s order: the same float18 rounding)."""
+    e, f = d + "    ", d + "        "
+    L = [f"{d}with A.Datapath(kind=A.DP_MVMEXE):",
+         f'{e}ifd_stream = A.decl_stream("int8x64")',
+         f'{e}mvm_stream = A.decl_stream("int32x64")',
+         f'{e}dpu_stream = A.decl_stream("{od}")',
+         f"{e}for p, n, kb in A.grid({parts}, {band}, {KB}):",  # a pass a column; the compiler merges a slice's 4
+         f"{e}    with A.IFD(num=0):",
+         f"{e}        ifd_stream.push({src})",
+         f"{e}for p, n in A.grid({parts}, {band}):",
+         f"{e}    with A.pseudo.MatMul():",
+         f"{e}        acc = A.mvm_accumulator()",
+         f"{e}        A.reset_accumulator(acc)",
+         f"{e}        for kb in A.serial({KB}):",
+         f"{e}            acc += A.mvm_1x1(ifd_stream.pop(), {imc}[kb, n])",
+         f"{e}        mvm_stream.push(acc)"]
+    if sx:
+        L += [f'{e}sx_stream = A.decl_stream("float32x64")',
+              f"{e}with A.IFD(num=1):",
+              f"{e}    sx_stream.push({sx})"]
+    L += [f"{e}with A.DPU():",
+          f'{f}r = A.array("float18x64", size={band})',
+          f'{f}b = A.var("float18x64")']
+    if sx:
+        L += [f'{f}t = A.var("float18x64")', f'{f}t = A.cast(sx_stream.pop(), "float18x64")']
+    for n in range(band):
+        L += [f'{f}r[{n}] = A.cast(mvm_stream.pop(), "float18x64")']
+    for n in range(band):
+        L += [f'{f}b = A.cast(mvm_stream.pop(), "float18x64")',
+              f'{f}b = b * A.cast({1.0 / SPLIT_LO}, "float18x64")',
+              f"{f}b = r[{n}] + b"]
+        if scale != 1:
+            L += [f'{f}b = b * A.cast({scale}, "float18x64")']
+        if sx:
+            L += [f"{f}b = b * t"]
+        L += [f'{f}dpu_stream.push(A.cast(b, "{od}"))']
+    return L + [f"{e}for n in A.serial({band}):",
+                f"{e}    with A.ODR():",
+                f"{e}        {dst} = dpu_stream.pop()"]
+
+
 def build(W, M, out_dir, cores=4, unroll=False, out="float16", split=False, pipe=True, psum=False, n_out=None,
-          sx_pad=0):
-    """Compile the GEMM program for W [K, N] int8 and M rows; returns the .axm path."""
+          sx_pad=0, band=1):
+    """Compile the GEMM program for W [K, N] int8 and M rows; returns the .axm path. band > 1: `source_band`."""
     import axelera.compiler.alto.script as A
     from axelera.compiler.alto import axol
     from axelera.compiler.alto.compiler.config.config import AltoConfig
@@ -221,21 +319,26 @@ def build(W, M, out_dir, cores=4, unroll=False, out="float16", split=False, pipe
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     assert not sx_pad or (split and not (psum and parts_of(K) > 1)), "sx_pad: split, IFD 1 free"
-    src = source(K, N, M, cores, unroll, out, split, pipe, psum, n_out, sx_pad)
+    if band > 1:
+        assert cores == 1 and split and pipe and not unroll and out == "float16" and parts_of(K) == 1, "band"
+        src = source_band(K, N, M, band, n_out, sx_pad)
+    else:
+        src = source(K, N, M, cores, unroll, out, split, pipe, psum, n_out, sx_pad)
     (out_dir / "module_src.py").write_text(src)
-    ns = {"A": A, "axol": axol, "np": np, "WVAL": blocked(W, cores)}
+    ns = {"A": A, "axol": axol, "np": np, "WVAL": banded(W, band) if band > 1 else blocked(W, cores)}
     exec(compile(src, str(out_dir / "module_src.py"), "exec"), ns)
     return alto_compile(ns["Gemm"], AltoConfig(output_dir=out_dir / "build", clean_output_dir=True,
                                                generation=HardwareGeneration.OMEGA, num_cores=cores,
                                                enable_llm_support=True))
 
 
-def core_blobs(W, cores):
+def core_blobs(W, cores, band=1):
     """The per-core constant blobs of W [K, N] for axm_graph.merge_sharded: core c gets columns
     [c N / cores, (c + 1) N / cores), in the blocked layout of a 1-core program for that share."""
     K, N = W.shape
     n = N // cores
-    return [blocked(np.ascontiguousarray(W[:, c * n:(c + 1) * n]), 1).tobytes() for c in range(cores)]
+    lay = (lambda w: banded(w, band)) if band > 1 else (lambda w: blocked(w, 1))
+    return [lay(np.ascontiguousarray(W[:, c * n:(c + 1) * n])).tobytes() for c in range(cores)]
 
 
 class Program:
@@ -273,16 +376,21 @@ def main():
     ap.add_argument("--split", action="store_true", help="hi/lo input rows combined on the card")
     ap.add_argument("--no-pipe", action="store_true", help="no weight prefetch under the compute")
     ap.add_argument("--psum", action="store_true", help="K parts summed on the card")
+    ap.add_argument("--band", type=int, default=1, help="column blocks an IMC load (1 core, --split)")
+    ap.add_argument("--compile-only", metavar="DIR", help="build into DIR, do not run")
+    ap.add_argument("--axm", help="run this program (made with the same options and --compile-only)")
     a = ap.parse_args()
-    from axelera.runtime import Context
-
     rng = np.random.default_rng(0)
     W = rng.integers(-127, 128, (a.K, a.N), dtype=np.int8)
     x = rng.integers(-127, 128, (a.M, a.K), dtype=np.int8)
-    work = Path(tempfile.mkdtemp(prefix="gemm-", dir=os.path.expanduser("~/plamo-metis")))
     t = time.time()
-    axm = build(W, a.M, work, a.cores, a.unroll, a.out, a.split, not a.no_pipe, a.psum)
-    print(f"compile {time.time() - t:.0f}s", flush=True)
+    axm = a.axm or build(W, a.M, a.compile_only or tempfile.mkdtemp(prefix="gemm-", dir=os.path.expanduser(
+        "~/plamo-metis")), a.cores, a.unroll, a.out, a.split, not a.no_pipe, a.psum, band=a.band)
+    print(f"compile {time.time() - t:.0f}s: {axm}", flush=True)
+    if a.compile_only:
+        return
+    from axelera.runtime import Context
+
     ctx = Context()
     conn = ctx.device_connect(None, num_sub_devices=a.cores)
     prog = Program(conn, ctx, axm, a.K, a.N, a.M, a.cores, a.out, a.split, a.psum)

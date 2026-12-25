@@ -318,6 +318,12 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     std::string breg = reg_of(base.text, base.ty);
     Operand idx = operand(at(x, 2));
     std::string ireg = reg_of(idx.text, idx.ty);
+    if (idx.ty.kind == "int" && idx.ty.is_bool) {  // a bool index (`digits[last]`): 0 or 1
+      const std::string b = fresh("r");
+      emit("selp.u32 " + b + ", 1, 0, " + ireg + ";");
+      ireg = b;
+      idx.ty = Ty{"int", 4, true, false};
+    }
     i128 size = as_int(&at(x, 3));
     // The base and the index as sums (add_regs, Lin: emit_fn's value_facts), when either is known as one: the address is
     // the base's W plus the index's W times the size, then each term M * S (mad.wide.s32), then the constants, where

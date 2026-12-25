@@ -1,0 +1,1 @@
+[:own_fork, [:own_fork, 1], [[:worker, 0], [:worker, 2]], [:own, :pipe], [[:own_dump, 1], [:own_load, 2], :own_process, 3], [:other, 4], :reopened, true]

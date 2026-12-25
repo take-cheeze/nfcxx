@@ -17,7 +17,9 @@ with tempfile.TemporaryDirectory() as tmp:
     src = folder / "main.rs"
     binary = folder / "program"
     log = folder / "cache log"
-    env = dict(os.environ, NFCXX_CACHE=str(folder / "cache dir"), NFCXX_CACHE_LOG=str(log))
+    scratch = folder / "scratch"
+    scratch.mkdir()
+    env = dict(os.environ, NFCXX_CACHE=str(folder / "cache dir"), NFCXX_CACHE_LOG=str(log), TMPDIR=str(scratch))
     src.write_text('fn main() { println!("one"); }')
     with subprocess.Popen([root / "scripts/mrustc-session.rb", src, "-o", binary],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as session:
@@ -57,6 +59,53 @@ with tempfile.TemporaryDirectory() as tmp:
             build("failed" if expected is None else "ok")
             if expected is not None:
                 assert output() == expected
+        # The first build of a cache goes through the compiled SSA step, and the worker learns from it: the edits are its.
+        builds = log.read_text().split("mrustc miss ")[1:]
+        assert "mrustc-backend " not in builds[0] and "mrustc-backend " in builds[-1], builds
+        # The session starts the compiler before the driver has looked anything up. A source that was only touched, and an
+        # edit taken back, are hits all the same, and leave no compiler behind.
+        def compilers():
+            found = []
+            for proc in Path("/proc").glob("[0-9]*/cmdline"):
+                try:
+                    if str(src).encode() in proc.read_bytes() and b"codegen-type=monomir" in proc.read_bytes():
+                        found.append(proc)
+                except OSError:
+                    pass
+            return found
+
+        same = src.read_text()
+        time.sleep(0.02)
+        src.write_text(same)
+        build()
+        assert log.read_text().splitlines()[-1].startswith("mrustc hit ") and output() == "hello"
+        src.write_text(same.replace("hello", "bye"))
+        build()
+        assert output() == "bye"
+        src.write_text(same)
+        build()
+        assert log.read_text().splitlines()[-1].startswith("mrustc hit ") and output() == "hello"
+        assert not compilers()
+        # Large edits of one function: the compiled SSA step converts them in a process that was started for them. A small
+        # edit has no use for it, and the next large one gets another. Requests need not wait for the answers.
+        body = "".join(f'    println!("{{}} {{}}", {i}, std::hint::black_box(x + {i}));\n' for i in range(60))
+        large = "#[inline(never)] fn small() -> u32 { 5 }\nfn main() {\n    let x = small();\n" + body + "}\n"
+        src.write_text(large)
+        build()
+        before = log.read_text().count("mrustc-ssa apart")
+        helped = (root / "build/mrbbc-scripts/pathb-ssa-build").is_file()
+        for text, first, apart in [(large.replace("black_box(x + 0)", "black_box(x + 1000)"), "0 1005", 1),
+                                   (large.replace("{ 5 }", "{ 6 }"), "0 6", 1),
+                                   (large.replace("{ 5 }", "{ 7 }"), "0 7", 1),
+                                   (large.replace("black_box(x + 0)", "black_box(x + 2000)"), "0 2005", 2)]:
+            src.write_text(text)
+            build()
+            assert output().splitlines()[0] == first, (first, output().splitlines()[0])
+            if text.startswith("#[inline(never)] fn small() -> u32 { 5 }") and helped:
+                count = log.read_text().count("mrustc-ssa apart") - before
+                assert count >= apart, (count, apart)
+        print("build\nbuild", file=session.stdin, flush=True)
+        assert [session.stdout.readline().strip() for _ in range(2)] == ["ok", "ok"]
         print("session checks passed", flush=True)
 
         if args.trials:
@@ -82,3 +131,27 @@ with tempfile.TemporaryDirectory() as tmp:
                 print(mode, samples, "median ms", statistics.median(samples))
         session.stdin.close()
         assert session.wait(timeout=15) == 0
+
+    # With no cache there is nothing to restore in any build: none is the worker's.
+    log.write_text("")
+    bare = {k: v for k, v in env.items() if k != "NFCXX_CACHE"}
+    with subprocess.Popen([root / "scripts/mrustc-session.rb", src, "-o", binary],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=bare) as session:
+        for source, expected in [('fn main() { println!("a"); }', "a"), ("fn main( {", None),
+                                 ('fn main() { println!("b"); }', "b")]:
+            src.write_text(source)
+            print("build", file=session.stdin, flush=True)
+            assert session.stdout.readline().strip() == ("failed" if expected is None else "ok")
+            if expected is not None:
+                assert subprocess.check_output([binary], text=True).strip() == expected
+        session.stdin.close()
+        assert session.wait(timeout=15) == 0
+    assert "mrustc-backend " not in log.read_text()
+    # A session takes its directories with it. (The work after its first build can go on for a moment.)
+    for _ in range(100):
+        left = [path.name for path in scratch.iterdir()]
+        if not left:
+            break
+        time.sleep(0.1)
+    assert not left, left
+    print("session without a cache passed", flush=True)

@@ -1,0 +1,141 @@
+diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
+index fdc7d877..1ae4a403 100644
+--- a/src/mir/optimise.cpp
++++ b/src/mir/optimise.cpp
+@@ -727,3 +727,4 @@ namespace
+     };
+-    const ::MIR::Function* get_called_mir(const ::MIR::TypeResolve& state, const TransList* list, const ::HIR::Path& path, ParamsSet& params, ::HIR::Function::Markings::Inline* inline_hint = nullptr)
++    // The parameters of the callee's impl and of the callee itself, for a body that is still generic
++    ::StaticTraitResolve::ValuePtr get_called_params(const ::MIR::TypeResolve& state, const ::HIR::Path& path, ParamsSet& params)
+     {
+@@ -737,3 +738,8 @@ namespace
+             ;
+-
++        return e;
++    }
++    // (nfcxx) With a list, `params` is left as it is: the trait lookup is most of this function's time, and most calls
++    // are not inlined. The caller asks get_called_params for the ones that are.
++    const ::MIR::Function* get_called_mir(const ::MIR::TypeResolve& state, const TransList* list, const ::HIR::Path& path, ParamsSet& params, ::HIR::Function::Markings::Inline* inline_hint = nullptr)
++    {
+         // If a TransList is avaliable, then all referenced functions must be in it.
+@@ -752,4 +758,2 @@ namespace
+             DEBUG("Found TransList " << it->first);
+-            DEBUG("impl_params = " << params.impl_params);
+-            DEBUG("fcn_params = " << *params.fcn_params);
+ 
+@@ -780,2 +784,3 @@ namespace
+ 
++        auto e = get_called_params(state, path, params);
+         TU_MATCH_HDRA( (path.m_data), {)
+@@ -1591,2 +1596,4 @@ bool MIR_Optimise_Inlining(::MIR::TypeResolve& state, ::MIR::Function& fcn, bool
+             TRACE_FUNCTION_F("Inline " << path);
++            if( list )
++                get_called_params(state, path, cloner.params);
+ 
+diff --git a/src/trans/enumerate.cpp b/src/trans/enumerate.cpp
+index c4f64dc9..077770a0 100644
+--- a/src/trans/enumerate.cpp
++++ b/src/trans/enumerate.cpp
+@@ -1484,3 +1484,28 @@ namespace {
+         );
++    // (nfcxx) The functions that a path was found to name, with the impl's parameters: the cleanup after the inlining
++    // enumerates the program once more, and a function's impl is still the one it was. (Not what else a path can name:
++    // the impls that are made in between can change what was not found.)
++    struct FoundFunction {
++        const ::HIR::Function*  fcn;
++        ::HIR::PathParams   impl_pp;
++        const ::HIR::GenericParams* impl_def;
++    };
++    ::std::map< ::HIR::Path, FoundFunction>   g_found_functions;
++
++    EntPtr get_ent_fullpath_inner(const Span& sp, const ::HIR::Crate& crate, const ::HIR::Path& path, ::HIR::PathParams& impl_pp, const ::HIR::GenericParams*& impl_def);
+     EntPtr get_ent_fullpath(const Span& sp, const ::HIR::Crate& crate, const ::HIR::Path& path, ::HIR::PathParams& impl_pp, const ::HIR::GenericParams*& impl_def)
++    {
++        auto it = g_found_functions.find(path);
++        if( it != g_found_functions.end() )
++        {
++            impl_pp = it->second.impl_pp.clone();
++            impl_def = it->second.impl_def;
++            return EntPtr { it->second.fcn };
++        }
++        auto rv = get_ent_fullpath_inner(sp, crate, path, impl_pp, impl_def);
++        if( rv.is_Function() )
++            g_found_functions.insert(::std::make_pair( path.clone(), FoundFunction { rv.as_Function(), impl_pp.clone(), impl_def } ));
++        return rv;
++    }
++    EntPtr get_ent_fullpath_inner(const Span& sp, const ::HIR::Crate& crate, const ::HIR::Path& path, ::HIR::PathParams& impl_pp, const ::HIR::GenericParams*& impl_def)
+     {
+diff --git a/src/trans/mangling_v2.cpp b/src/trans/mangling_v2.cpp
+index 357423f3..08cd387e 100644
+--- a/src/trans/mangling_v2.cpp
++++ b/src/trans/mangling_v2.cpp
+@@ -18,8 +18,20 @@
+ 
++// (nfcxx) What a symbol is written to: a string, since a stream costs more for each of a name's pieces than the pieces do
++class SymbolText
++{
++    ::std::string&  m_s;
++public:
++    SymbolText(::std::string& s): m_s(s) {}
++    SymbolText& operator<<(char c) { m_s.push_back(c); return *this; }
++    SymbolText& operator<<(const char* s) { m_s.append(s); return *this; }
++    template<typename T>
++    typename ::std::enable_if< ::std::is_integral<T>::value, SymbolText&>::type operator<<(T v) { m_s.append(::std::to_string(v)); return *this; }
++};
++
+ class Mangler
+ {
+-    ::std::ostream& m_os;
++    SymbolText  m_os;
+     std::vector<RcString>    m_name_cache;
+ public:
+-    Mangler(::std::ostream& os):
++    Mangler(::std::string& os):
+         m_os(os)
+@@ -358,5 +370,12 @@ public:
+ 
++namespace {
++    ::std::string mangle(const ::HIR::Path& p) { ::std::string s = "ZR"; Mangler(s).fmt_path(p); return s; }
++    ::std::string mangle(const ::HIR::SimplePath& p) { ::std::string s = "ZRG"; Mangler(s).fmt_simple_path(p); Mangler(s).fmt_path_params({}); return s; }
++    ::std::string mangle(const ::HIR::GenericPath& p) { ::std::string s = "ZRG"; Mangler(s).fmt_generic_path(p); return s; }
++    ::std::string mangle(const ::HIR::TypeRef& p) { ::std::string s = "ZRT"; Mangler(s).fmt_type(p); return s; }
++}
++
+ ::FmtLambda Trans_ManglePath(const ::HIR::Path& p)
+ {
+-    return FMT_CB(os, os << "ZR"; Mangler(os).fmt_path(p));
++    return FMT_CB(os, os << mangle(p));
+ }
+@@ -364,3 +383,3 @@ public:
+ {
+-    return FMT_CB(os, os << "ZRG"; Mangler(os).fmt_simple_path(p); Mangler(os).fmt_path_params({}););
++    return FMT_CB(os, os << mangle(p));
+ }
+@@ -368,3 +387,3 @@ public:
+ {
+-    return FMT_CB(os, os << "ZRG"; Mangler(os).fmt_generic_path(p));
++    return FMT_CB(os, os << mangle(p));
+ }
+@@ -372,3 +391,3 @@ public:
+ {
+-    return FMT_CB(os, os << "ZRT"; Mangler(os).fmt_type(p));
++    return FMT_CB(os, os << mangle(p));
+ }
+@@ -376,6 +395,3 @@ public:
+ namespace {
+-    ::FmtLambda max_len(::FmtLambda v) {
+-        std::stringstream   ss;
+-        ss << v;
+-        auto s = ss.str();
++    ::FmtLambda max_len(::std::string s) {
+         static const size_t MAX_LEN = 128;
+@@ -383,3 +399,3 @@ namespace {
+             size_t hash = ::std::hash<std::string>()(s);
+-            ss.str("");
++            std::stringstream   ss;
+             ss << s.substr(0, MAX_LEN-9) << "$" << ::std::hex << hash;
+@@ -397,3 +413,3 @@ namespace {
+ #define DO_MANGLE(ty) ::FmtLambda Trans_Mangle(const ::HIR::ty& v) { \
+-    return max_len(Trans_Mangle##ty(v)); \
++    return max_len(mangle(v)); \
+ }

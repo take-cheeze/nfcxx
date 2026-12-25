@@ -137,6 +137,12 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
         externs.set(name, true);
         continue;
       }
+      // a __constant__ variable of the CUDA rewriter (runtime_variable): .const memory that the host writes
+      if (name.rfind("__nfcxx_cvar_", 0) == 0) {
+        auto bi = byte_const_init(init, name, size);
+        consts.set(name, Const{"b8", bi ? bi->body : std::string(), align, size, size});
+        continue;
+      }
       // A constant with a value: a typed .const symbol with its value (scalar_const_init).
       if (head_is(ty, "const")) {
         if (auto c = scalar_const_init(init, name, size)) {
@@ -215,6 +221,7 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
     if (it->second != s.first) alias[s.first] = it->second;
   }
   for (const auto &c : consts.items) {
+    if (host_variable(c.first)) continue;  // an object of its own, which the host writes
     std::string key = c.second.ptype + "|" + (c.second.count ? i128_text(*c.second.count) : "") + "|" +
                       i128_text(c.second.align) + "|" + c.second.lit;
     auto it = first_const.emplace(key, c.first).first;
@@ -259,7 +266,7 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
     d.sym = ptx_sym(g.first);
     d.bytes = 0;
     std::string init = g.second.lit ? " = " + *g.second.lit : "";
-    d.line = ".global .align " + i128_text(data_align(g.second.align, g.second.size)) + " .b8 " + d.sym + "[" + i128_text(g.second.size) + "]" +
+    d.line = std::string(host_variable(g.first) ? ".visible " : "") + ".global .align " + i128_text(data_align(g.second.align, g.second.size)) + " .b8 " + d.sym + "[" + i128_text(g.second.size) + "]" +
              init + ";";
     out.items.push_back(std::move(d));
   }
@@ -270,7 +277,9 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
     d.sym = ptx_sym(c.first);
     d.bytes = static_cast<size_t>(c.second.size);
     std::string dims = c.second.count ? "[" + i128_text(*c.second.count) + "]" : "";
-    d.line = ".const .align " + i128_text(data_align(c.second.align, c.second.size)) + " ." + c.second.ptype + " " + d.sym + dims + " = " +
+    d.line = std::string(host_variable(c.first) ? ".visible " : "") + ".const .align " +
+             i128_text(data_align(c.second.align, c.second.size)) + " ." + c.second.ptype + " " + d.sym + dims +
+             (c.second.lit.empty() ? "" : " = ") +
              c.second.lit + ";";
     out.items.push_back(std::move(d));
   }

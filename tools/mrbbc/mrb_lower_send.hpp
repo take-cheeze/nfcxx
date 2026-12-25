@@ -153,6 +153,8 @@ const SendRow kSendRows[] = {
     {"find detect", 1, 1, 1, "mrbbc_iter2", "rrb1c", 1, 'b'},
     {"reverse_each", 1, 0, 0, "mrbbc_reverse_each", "rrb", 0, 'b'},
     {"key?", 0, 1, 1, "mrbbc_hash_has_key", "rr1", 0, ' '},
+    // (the values' == may run the program)
+    {"value? has_value?", 0, 1, 1, "mrbbc_hash_has_value", "rr1", 0, 'u'},
     // to_h of an Array of [key, value] pairs, or of a Hash
     {"to_h", 0, 0, 0, "mrbbc_ary_to_h", "rr", 0, ' '},
     {"find_index", 1, 0, 0, "mrbbc_find_index_blk", "rrb", 0, 'b'},
@@ -459,10 +461,12 @@ void emit_struct_kwinit(Ctx &c, const Shared &sh, unsigned a) {
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   // (not at a send whose arguments another rule keeps out of their registers: a literal Array argument left virtual for
-  // the callee, a stack site with arguments. A site that asks a program method for an unboxed Float asks in
-  // that method's branch only, so the builtin's arm leaves its value in the register as the lookup's miss does.)
+  // the callee, a stack site with arguments, a specialized site that may hold a Float unboxed. A site that asks a program
+  // method for an unboxed Float asks in that method's branch only, so the builtin's arm leaves its value in the register as
+  // the lookup's miss does.)
   if (!c.core_first && !c.core_first_rest && mode == SendMode::kDirect && c.typed_pc != in.pc && c.recv_pc != in.pc &&
-      c.vcall == nullptr && (n == 0 || !stk_has_site(c)) && c.spec_name != name &&
+      c.vcall == nullptr && (n == 0 || !stk_has_site(c)) &&
+      (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
       (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && core_first_send(sh, name, n, k, has_blk)) {
     // the receiver's kind byte: a value of core_first_kinds takes the builtin's arm
     const std::vector<int> kinds = core_first_kinds(name, n);
@@ -557,11 +561,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.typed_pc = SIZE_MAX;
   }
   // MODULE_SINGLETON and RECV_GUARD: only the plain explicit-receiver call, at a site with nothing else to set up
-  const bool guard_site = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr && !stk_has_site(c) &&
+  const bool arm_site = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr && !stk_has_site(c) &&
                           // (a specialized site may hold Float arguments unboxed, which only the dispatched branches take)
                           (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
-                          c.recv_pc != in.pc && !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
+                          !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
                           (c.kind == Kind::Method || c.kind == Kind::Block);
+  // (recv_direct_prepare's bound sends are the direct call below, except an accessor's, which has no slot of its own there)
+  const bool guard_site = arm_site && c.recv_pc != in.pc;
   const bool plain_site = guard_site && !c.fret_meth && !c.fret_acc;
   const bool plain_recv = plain_site && !esc_has_site(c);
   if (mode == SendMode::kDirect && !has_blk && k == 0 && name == "freeze" && n == 0 && !g_module_mode &&
@@ -612,6 +618,29 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       return;
     }
   }
+  // One arm of a guard: the call of the method m on a receiver known to be an exact instance of one of classes
+  const auto emit_arm = [&](int m, const std::vector<std::string> &classes, const std::string &id) {
+    esc_send_hook(c, "", name, a, n, m);
+    const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + id, c.reg(a), a, n, 0, true);
+    if (sh.accessors.count(m) != 0) {
+      emit_accessor_guarded(c, sh, m, classes, c.reg(a), ca.argv, c.fret_acc && c.fret_name == name);
+      return;
+    }
+    const std::string blk = nil_block(c, "gnil" + std::to_string(in.pc) + id);
+    const std::string args = c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw;
+    const std::string ask = c.fret_meth && c.fret_name == name && fret_target(sh, m) ? fret_ask_ir() + " " : std::string();
+    c.line(sret_ask(c, m, name) + ask + spec_call(c, m, name, ca.argc, args, method_call(sh, m, ca.argv, args)));
+    emit_unwind_check(c);
+  };
+  // PROVEN_ARM: the facts name the receiver's class, so the arm needs no test
+  if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
+    std::vector<std::string> classes;
+    if (const int m = proven_arm(sh, c.send_fact, name, n, classes); m >= 0) {
+      emit_arm(m, classes, sfx);
+      g_direct_sites.insert({&c.irep, in.pc});
+      return;
+    }
+  }
   // with shared dispatch a guard is data (guard_thunk), so every site takes it; an inline one costs code at each site, which
   // only the listed functions pay
   const bool guard_table = guard_table_mode();
@@ -636,20 +665,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
             c.line("(if " + hit + " (then) (else (let " + eq + " bool (eq long " + word + " " + w + ")) (set " + hit + " " + eq + ")))");
           }
         }
-        const int m = arms[i].first;
         c.line("(if " + hit + " (then");
-        esc_send_hook(c, "", name, a, n, m);
-        if (sh.accessors.count(m) != 0) {
-          const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + sfx + std::to_string(i), c.reg(a), a, n, 0, true);
-          emit_accessor_guarded(c, sh, m, arms[i].second, c.reg(a), ca.argv, c.fret_acc && c.fret_name == name);
-        } else {
-          const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + sfx + std::to_string(i), c.reg(a), a, n, 0, true);
-          const std::string blk = nil_block(c, "gnil" + std::to_string(in.pc) + sfx + std::to_string(i));
-          const std::string args = c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw;
-          const std::string ask = c.fret_meth && c.fret_name == name && fret_target(sh, m) ? fret_ask_ir() + " " : std::string();
-          c.line(sret_ask(c, m, name) + ask + spec_call(c, m, name, ca.argc, args, method_call(sh, m, ca.argv, args)));
-          emit_unwind_check(c);
-        }
+        emit_arm(arms[i].first, arms[i].second, sfx + std::to_string(i));
         c.line(") (else");
       }
       c.no_recv_guard = true;

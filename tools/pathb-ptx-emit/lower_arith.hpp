@@ -355,5 +355,5 @@ class FnCtx {
 
  private:
   void device_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
-  void full_mask(const Node &op, const std::string &name);
+  std::string warp_mask(const Node &op, const std::string &name);
 };
