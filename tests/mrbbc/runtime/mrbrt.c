@@ -8522,16 +8522,9 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
     return;
   }
   /* (kslot's self is an object, which has a header) */
-  if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    if (!iv_unset(v)) {
-      ivar_ic_fill(ic, self, v);
-      rc_set_item(v, *val);
-      return;
-    }
-    /* the first set of a new object's variable: its slot needs no name */
-    v = obj_ivar_add_at(self, -1, (long)(ic->kpack & 0xff) - 1);
+  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     ivar_ic_fill(ic, self, v);
-    rc_push_item(v, *val);
+    rc_set_item(v, *val);
     return;
   }
   /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
@@ -8654,13 +8647,10 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
     rc_set_item(ic->node, *val);
     return;
   }
-  /* (kslot's self is an object, which has a header; a new object's variable is unset: mrbbc_setiv_ic) */
-  if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
-    const int unset = iv_unset(v);
-    if (unset) v = obj_ivar_add_at(self, -1, (long)(ic->kpack & 0xff) - 1);
+  /* (kslot's self is an object, which has a header) */
+  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     ivar_ic_fill(ic, self, v);
-    if (unset) rc_push_item(v, *val);
-    else rc_set_item(v, *val);
+    rc_set_item(v, *val);
     return;
   }
   /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
