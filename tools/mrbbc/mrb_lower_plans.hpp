@@ -2824,6 +2824,8 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           const std::string member = sym_at(irep, in.args[1], in.pc);
           if (const auto it = g_const_member.find({base, member}); it != g_const_member.end()) {
             f[a] = ty_cls(fact_class(it->second));
+          } else if (const auto mt = g_const_member_mod.find({base, member}); mt != g_const_member_mod.end()) {
+            f[a] = ty_mod(fact_class(mt->second));
           } else if (kCoreSuper.count(base) == 0) {
             // a value constant of a program's class or module: as a bare read of the name (g_const_val_pool), which the
             // lookup from the base ends at too

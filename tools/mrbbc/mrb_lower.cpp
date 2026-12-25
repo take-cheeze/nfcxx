@@ -1338,6 +1338,7 @@ int g_flow_rounds = 0;
 // when A::M is a program class with an exact chain and M is assigned nowhere (A's own M wins over any ancestor's). A
 // GETMCNST in type_facts threads a cls fact through it from a class or module base fact.
 std::map<std::pair<std::string, std::string>, std::string> g_const_member;
+std::map<std::pair<std::string, std::string>, std::string> g_const_member_mod;  // the same for a nested module
 // A class's included and prepended modules by full name, in the order the class body lists them (type_class_prepare,
 // from sh.mixin_bodies), and the scopes whose mixin list is not statically known (an unresolvable argument or
 // receiver, or an include/prepend outside a class body): chain_method_on refuses through them.

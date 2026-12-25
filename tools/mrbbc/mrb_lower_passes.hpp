@@ -3851,6 +3851,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     e.second += 1;
   }
   g_const_member.clear();
+  g_const_member_mod.clear();
   for (const auto &d : decoded) {
     const std::string scope = scope_of(d.first);
     for (std::size_t i = 0; i < d.second.size(); ++i) {
@@ -3888,6 +3889,15 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     if (module_full.count(full) != 0 || assigned.count(member) != 0 || g_class_chain.count(full) == 0) continue;
     (void)fact_class(full);
     g_const_member[{base, member}] = full;
+  }
+  // and the nested modules: A::M a module of the program (no class of the name, M assigned nowhere)
+  for (const std::string &full : module_full) {
+    const std::size_t p = full.rfind("::");
+    if (p == std::string::npos) continue;
+    const std::string base = full.substr(0, p), member = full.substr(p + 2);
+    if (class_full.count(full) != 0 || setconst_names.count(member) != 0) continue;  // (a module's own name is in assigned)
+    (void)fact_class(full);
+    g_const_member_mod[{base, member}] = full;
   }
   // The mixin lists chain_method_on walks: the include/prepend sends of each class body (sh.mixin_bodies), their
   // arguments resolved as constant paths in straight-line code. An include/prepend anywhere else (a method or block
@@ -5833,6 +5843,7 @@ void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) 
   std::map<std::uint32_t, std::string> made;
   std::set<std::size_t> walked;
   std::set<std::uint32_t> sclass;  // registers an SCLASS left for the EXEC of its body
+  std::set<std::uint32_t> sclass_self;  // those of a `class << self`
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
@@ -5851,14 +5862,44 @@ void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) 
     } else if (in.op == mrb::OP_EXEC) {
       const std::size_t r = in.args.at(1);
       if (sclass.count(in.args.at(0)) != 0) {
-        // a `class << obj` body's defs and accessors are singleton methods this table does not list
-        for (const mrb::Insn &d : decode_lowered(irep.reps.at(r))) {
+        // a `class << obj` body's defs and accessors are singleton methods this table does not list. `class << self` in a
+        // class's or a module's own body: its defs are that class's or module's, as `def self.name` is, when the body
+        // changes no visibility (the lookup would refuse a private one)
+        const std::vector<mrb::Insn> defs = decode_lowered(irep.reps.at(r));
+        bool own = sclass_self.count(in.args.at(0)) != 0 && body && scope != "?";
+        // (a bare `private` or `protected` hides the defs after it, up to a bare `public`; one with arguments, any of them)
+        auto bare = [&](const mrb::Insn &d) {
+          return d.op == mrb::OP_SSEND0 || (d.op == mrb::OP_SSEND && (d.args.at(2) & 0xff) == 0);
+        };
+        for (const mrb::Insn &d : defs) {
+          if (!is_send(d.op)) continue;
+          const std::string name = sym_at(irep.reps[r], d.args.at(1), d.pc);
+          if (((name == "private" || name == "protected" || name == "public") && !bare(d)) || name == "private_class_method" ||
+              name == "module_function" || name == "undef_method" || name == "remove_method" || name == "alias_method" ||
+              name == "define_method")
+            own = false;
+        }
+        for (const mrb::Insn &d : defs) {
+          if (d.op == mrb::OP_ALIAS || d.op == mrb::OP_UNDEF) own = false;
+        }
+        bool hidden = false;
+        for (const mrb::Insn &d : defs) {
+          if (is_send(d.op) && bare(d)) {
+            const std::string vis = sym_at(irep.reps[r], d.args.at(1), d.pc);
+            if (vis == "private" || vis == "protected") hidden = true;
+            if (vis == "public") hidden = false;
+          }
           if (d.op != mrb::OP_TDEF && d.op != mrb::OP_DEF && d.op != mrb::OP_LOADSYM) continue;
           const std::string name = sym_at(irep.reps[r], d.args.at(1), d.pc);
+          if (own && !hidden && d.op == mrb::OP_TDEF && d.args.at(2) < irep.reps[r].reps.size()) {
+            g_binding.singletons[{scope, name}].push_back(&irep.reps[r].reps[d.args.at(2)]);
+            continue;
+          }
           g_binding.foreign_singletons.insert(name);
           g_binding.foreign_singletons.insert(name + "=");
         }
         sclass.erase(in.args[0]);
+        sclass_self.erase(in.args[0]);
       }
       const auto it = made.find(in.args.at(0));
       walked.insert(r);
@@ -5872,6 +5913,10 @@ void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) 
       else g_binding.foreign_singletons.insert(name);
     } else if (in.op == mrb::OP_SCLASS) {
       sclass.insert(in.args.at(0));
+      // (`class << self`: self was copied to R[a] just before)
+      if (i > 0 && insns[i - 1].args.size() >= 1 && insns[i - 1].args[0] == in.args.at(0) &&
+          (insns[i - 1].op == mrb::OP_LOADSELF || (insns[i - 1].op == mrb::OP_MOVE && insns[i - 1].args.at(1) == 0)))
+        sclass_self.insert(in.args.at(0));
     }
   }
   for (std::size_t r = 0; r < irep.reps.size(); ++r) {
