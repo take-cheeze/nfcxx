@@ -1,1 +1,2 @@
 - `tools/axera/plamo3/run_bulk.py`: a text is admitted on its prompt plus half of the new tokens it may get, and the head reads any run of rows (256 paragraphs: 102 -> 117 tokens/s on the AX8850).
+- `tools/axera/axcl_session.py`: `Plan.read(inline=True)` returns up to 1024 bytes in the plan's reply instead of a file on the share (about 2 ms less in the runner); `run_bulk.py` uses it and reports the runner's time by kind.

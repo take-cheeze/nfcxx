@@ -112,18 +112,20 @@ with A.AXSession() as s:
             if g is None or r >= g + HR:
                 g = min(r, R - HR)
                 plan.bind(head, "I", "hidden_m", hid[m.L][0], g * (H - 1) * 4).bind(head, "I", "hidden_c", hid[m.L][1], g * 4)
-                keys[g] = plan.queue(head).queue(argmax).read(best, HR * 4)
+                keys[g] = plan.queue(head).queue(argmax).read(best, HR * 4, inline=True)
             at[r] = g
         exec_us = s.run_plan(plan)[0]
         got = {g: plan.result(k, np.int32) for g, k in keys.items()}
         return {r: int(got[g][r - g]) for r, g in at.items()}, exec_us, len(keys)
 
     def run(order, lanes):
-        t0, us, heads = time.time(), [], []
+        t0, us, heads, spent = time.time(), [], [], {}
 
         def timed(spec, want, base):
             got, exec_us, n = step(spec, want, base)
             us.append(exec_us)
+            for k, v in s.plan_us.items():
+                spent[k] = spent.get(k, 0) + v
             heads.append(n)
             return got
 
@@ -131,7 +133,8 @@ with A.AXSession() as s:
         dt = time.time() - t0
         made = sum(len(o) for o in outs.values())
         return outs, {"lanes": lanes, "texts": len(order), "new_tokens": made, "secs": round(dt, 2), "tokens_per_s": round(made / dt, 1),
-                      **st, "exec_ms_per_pass": round(sum(us) / len(us) / 1000, 1), "heads_per_pass": round(sum(heads) / len(heads), 2), "wall_ms_per_pass": round(dt / len(us) * 1000, 1)}  # fmt: skip
+                      **st, "exec_ms_per_pass": round(sum(us) / len(us) / 1000, 1), "heads_per_pass": round(sum(heads) / len(heads), 2), "wall_ms_per_pass": round(dt / len(us) * 1000, 1),
+                      "runner_ms_per_pass": {k: round(v / len(us) / 1000, 2) for k, v in spent.items()}}  # fmt: skip
 
     alone = None
     if a.alone:

@@ -38,13 +38,15 @@
  *                                      costs one command:
  *        X <id>                        execute model <id>
  *        A <id>                        queue model <id> on the plan's stream and go on: the next
- *                                      queued model starts without a host round trip. Any X, C, W
- *                                      or R, a B or A of a model in flight, and the end of the plan
+ *                                      queued model starts without a host round trip. Any X, C, W,
+ *                                      R or r, a B or A of a model in flight, and the end of the plan
  *                                      wait for the queue first; the wait counts as execute time
  *        B <id> I|O <idx> <buf> <off>  bind (as BIND)
  *        C <dbuf> <doff> <sbuf> <soff> <bytes>   device-to-device copy
  *        W <buf> <off> <bytes> <file>  host file -> device
  *        R <buf> <off> <bytes> <file>  device -> host file
+ *        r <buf> <off> <bytes>         device -> the reply: each r adds one word of hex after
+ *                                      <file us> (at most 1024 bytes a line; its time counts as read)
  *   FREEB <buf>                     -> OK
  *   QUIT
  *
@@ -471,6 +473,9 @@ static void run_plan_file(const char *path) {
   static char ln[4096];
   struct timeval t0, t1, a, b;
   long exec_us = 0, spent[128] = {0}, file_us = 0; /* spent: per op letter; file_us: share files, part of W and R */
+  static char inl[16384]; /* the r lines' bytes, in hex, one word a line */
+  size_t inl_len = 0;
+  inl[0] = 0;
   int lineno = 0;
   gettimeofday(&t0, NULL);
   long mark = 0;
@@ -479,7 +484,7 @@ static void run_plan_file(const char *path) {
     long now = now_us();
     if (last > 0) spent[(int)last] += now - mark;
     mark = now;
-    last = ln[0];
+    last = ln[0] == 'r' ? 'R' : ln[0];
     lineno++;
     ln[strcspn(ln, "\r\n")] = 0;
     char op = ln[0];
@@ -547,6 +552,17 @@ static void run_plan_file(const char *path) {
         if (bad) { fclose(f); printf("ERR plan %d: write %s\n", lineno, file); return; }
       }
       if (e) { fclose(f); printf("ERR plan %d: transfer 0x%x\n", lineno, e); return; }
+    } else if (op == 'r') {
+      int bi; unsigned long long off, n;
+      unsigned char small[1024];
+      if (sscanf(args, "%d %llu %llu", &bi, &off, &n) != 3 || bi < 0 || bi >= MAX_BUFS || !bufs[bi] ||
+          off + n > buf_size[bi] || n == 0 || n > sizeof small || inl_len + 2 * n + 2 > sizeof inl) {
+        fclose(f); printf("ERR plan %d: bad inline read\n", lineno); return;
+      }
+      axclError e = axclrtMemcpy(small, (char *)bufs[bi] + off, n, AXCL_MEMCPY_DEVICE_TO_HOST);
+      if (e) { fclose(f); printf("ERR plan %d: transfer 0x%x\n", lineno, e); return; }
+      inl[inl_len++] = ' ';
+      for (unsigned long long i = 0; i < n; i++) inl_len += sprintf(inl + inl_len, "%02x", small[i]);
     } else {
       fclose(f); printf("ERR plan %d: unknown op %c\n", lineno, op); return;
     }
@@ -556,8 +572,8 @@ static void run_plan_file(const char *path) {
   axclError qe = drain(&exec_us);
   if (qe) { printf("ERR plan: queued execute 0x%x\n", qe); return; }
   gettimeofday(&t1, NULL);
-  printf("OK %ld %ld %ld %ld %ld %ld %ld\n", exec_us, (long)((t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_usec - t0.tv_usec)),
-         spent['B'], spent['C'], spent['W'], spent['R'], file_us);
+  printf("OK %ld %ld %ld %ld %ld %ld %ld%s\n", exec_us, (long)((t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_usec - t0.tv_usec)),
+         spent['B'], spent['C'], spent['W'], spent['R'], file_us, inl);
 }
 
 int main(void) {

@@ -141,6 +141,11 @@ same pass count on these texts, and with outputs 1.6 times the prompts the new r
 (1698 against 1696 for 512 texts, 5 texts started again against 1). A paragraph needs 68 rows, which bounds a pass at 31
 tokens; it reaches 25.
 
+Outside the layers' 200 ms a pass spends about 10 ms (`runner_ms_per_pass` in the report): 5-6 ms to upload the 1 MB of
+embeddings and mask (2-3 ms of it the file on the VM's share), 1.3 ms to read the 32 tokens back, and about 2 ms for
+the command's round trip to the VM. The tokens come back in the plan's reply (`Plan.read(inline=True)`); through a file on
+the share the read took 3.5 ms in the runner and 2.6 ms more on the host. The tokens are the same for all 256 texts.
+
 Checks: each of the 96 later copies of a text gave the tokens of its first copy (copies run next to different texts), and
 6 texts run alone gave the same tokens as in the bulk run. The 64-row and 32-row runs differ in 2 of 32 texts, both
 correct translations (near ties between two quantized builds). `tests/test_axera_plamo3_tree.py` runs the scheduler on a
