@@ -61,7 +61,9 @@ module UopGen
     class Plan
       attr_reader :tasks, :jobs, :loads
 
-      def initialize(depths, repeats, at, stop: nil)
+      # pixels: the input is 8-bit pixels, normalized by the first matrix's weights ("stem8")
+      def initialize(depths, repeats, at, stop: nil, pixels: false)
+        @stem = pixels ? "stem8" : "stem"
         @st = HexagonConvNeXt.stages
         @at = at
         @tasks, @jobs, @loads = [], [], []
@@ -222,12 +224,12 @@ module UopGen
       def stem
         st = @st[0]
         w = kb(WEIGHTS_AT[0][0][1]) - 6 * TILE # (the end of stage 1's area)
-        l = load(@at.fetch("stem.w"), w, 6 * TILE, 0)
+        l = load(@at.fetch("#{@stem}.w"), w, 6 * TILE, 0)
         ids = by_rows(st.h, 8) { |a, b| [task(:stem, 0, [a, b]), a, b] }
         js = (0...st.t).step(14).map do |i|
           rows = [i * 32 / st.w, [(i + 14) * 32, st.np].min]
           need = ids.select { |(_, a, b)| a * st.w < rows[1] && b * st.w > i * 32 }.map(&:first)
-          @jobs << Job.new(kb(A_AT[0]) + i * 2 * TILE, w, kb(R_AT[0]) + i * 3 * TILE, 2, 14, 3, 3, *range(need), l, @at.fetch("stem.b"))
+          @jobs << Job.new(kb(A_AT[0]) + i * 2 * TILE, w, kb(R_AT[0]) + i * 3 * TILE, 2, 14, 3, 3, *range(need), l, @at.fetch("#{@stem}.b"))
           [i, 14, 0, 3, @jobs.size]
         end
         outputs(:stem_out, 0, js, 8)
@@ -356,7 +358,7 @@ module UopGen
       C
     end
 
-    def self.source(plan, stem_gain, stem_offset, trace: false)
+    def self.source(plan, stem_gain, stem_offset, trace: false, pixels: false)
       st = stages
       lut = gelu_tables.map { |c| "{#{Array.new(64) { |i| i.even? && i < 32 ? c[i / 2] : 0 }.join(",")}}" }
       cases = KINDS.map { |k, v| "#define K_#{k.to_s.upcase} #{v}" }.join("\n")
@@ -367,6 +369,7 @@ module UopGen
         #include <hexagon_protos.h>
         #include <hvx_hexagon_protos.h>
         #define TRACE #{trace ? 1 : 0}
+        #define PIXELS #{pixels ? 1 : 0}
         #define BIAS_AT #{BIAS_AT * 1024}
         #define PIECE #{PIECE}
         #define STEM_GAIN #{stem_gain}
@@ -416,7 +419,12 @@ module UopGen
       void g_pool_run(void (*f)(unsigned char**, int), unsigned char** R, int n, void (*h)(unsigned char**), unsigned char** hR);
       static unsigned char* vt;             /* VTCM */
       static const unsigned char* wt;       /* the weights in DDR */
-      static const float* image;
+      #if PIXELS
+      typedef uint8_t pixel_t;              /* 0 .. 255 */
+      #else
+      typedef float pixel_t;                /* normalized */
+      #endif
+      static const pixel_t* image;
       static float* result;
       static V acc[20][96];                 /* GRN: [part of the map][channel block], sums of squares */
       static V factor[24];                  /* GRN: 1 + gamma * nx, a value per channel in two halfwords (stages 1 and 2) */
@@ -796,13 +804,20 @@ module UopGen
           const int y = row_of(0, r);
           for (int x = 0; x < 28; x++) for (int k = 0; k < 2; k++) *tile_row(A_AT[0], 2, k, r * 28 + x) = Q6_V_vzero();
           for (int k = 0; k < 12; k++) {
-            const float* src = image + ((k / 4) * 224 + 4 * y + k % 4) * 224;
+            const pixel_t* src = image + ((k / 4) * 224 + 4 * y + k % 4) * 224;
             uint64_t h[64] __attribute__((aligned(128)));
-            __asm__ volatile("l2fetch(%0, %1)" ::"r"(src + 4 * 224), "r"((128u << 16) | (128u << 8) | 7u));
+            __asm__ volatile("l2fetch(%0, %1)" ::"r"(src + 4 * 224), "r"((128u << 16) | (128u << 8) | (unsigned)(224 * sizeof *src / 128 + (PIXELS ? 1 : 0))));
+            #if PIXELS
+            for (int i = 0; i < 2; i++) {  /* 224 bytes: the second vector takes the last 128 */
+              const W2 d = Q6_Wuh_vunpack_Vub(*(const UV*)(src + 96 * i));
+              *(UV*)((uint16_t*)h + 96 * i) = Q6_Vhf_vcvt_Vuh(Q6_V_lo_W(d)); *(UV*)((uint16_t*)h + 96 * i + 64) = Q6_Vhf_vcvt_Vuh(Q6_V_hi_W(d));
+            }
+            #else
             for (int i = 0; i < 4; i++) {
               W2 d = Q6_W_vdeal_VVR(i < 3 ? *(const UV*)(src + 64 * i + 32) : Q6_V_vzero(), *(const UV*)(src + 64 * i), -4);
               ((V*)h)[i] = hf_of(Q6_V_lo_W(d), Q6_V_hi_W(d));
             }
+            #endif
             for (int x = 0; x < 28; x++) {
               const uint64_t a = h[2 * x], b = h[2 * x + 1], e = Q6_P_shuffeh_PP(b, a), o = Q6_P_shuffoh_PP(b, a);
               uint64_t* t = (uint64_t*)tile_row(A_AT[0], 2, k / 8, r * 28 + x) + 2 * (k % 8);
@@ -945,18 +960,18 @@ module UopGen
       }
     C
 
-    # the program: input [3, 224, 224] fp32, output 1024 fp32 (the logits, then padding), or with `stop` a feature map, and with
+    # the program: input [3, 224, 224] fp32, normalized, or (pixels) uint8; output 1024 fp32 (the logits, then padding), or with `stop` a feature map, and with
     # `trace` the ticks (19.2 MHz) at which each task and job started and ended
-    def self.capture(meta, blob, stop: nil, trace: false)
+    def self.capture(meta, blob, stop: nil, trace: false, pixels: false)
       at = meta.fetch("at")
-      plan = Plan.new(meta.fetch("depths"), meta.fetch("repeats"), at, stop: stop)
+      plan = Plan.new(meta.fetch("depths"), meta.fetch("repeats"), at, stop: stop, pixels: pixels)
       nout = stop ? 56 * 28 * 3 * 128 : 4096
       ntr = trace ? ((plan.tasks.size + plan.jobs.size) * 8 + 127) / 128 * 128 : 0
       name = "looped_convnext"
       ptr = "restrict __attribute__((align_value(128)))"
-      src = source(plan, at.fetch("stem.gain"), at.fetch("stem.offset"), trace: trace)
+      src = source(plan, at.fetch("stem.gain"), at.fetch("stem.offset"), trace: trace, pixels: pixels)
       src += <<~C
-        __attribute__((noinline)) void #{name}(float* #{ptr} data0, float* #{ptr} data1, unsigned char* #{ptr} data2) {
+        __attribute__((noinline)) void #{name}(float* #{ptr} data0, pixel_t* #{ptr} data1, unsigned char* #{ptr} data2) {
           vt = __hmx_vtcm; wt = data2; image = data1; result = data0;
           memset((void*)done, 0, sizeof done);
           jobs_done = next_task = queued = 0;
@@ -966,12 +981,12 @@ module UopGen
           if (TRACE) { memcpy((char*)data0 + #{nout}, trace_t, sizeof trace_t); memcpy((char*)data0 + #{nout} + sizeof trace_t, trace_j, sizeof trace_j); }
         }
       C
-      ni = 3 * 224 * 224 * 4
+      ni = 3 * 224 * 224 * (pixels ? 1 : 4)
       regions = { 0 => DSPGraph::Region.new(nout + ntr, nil), 1 => DSPGraph::Region.new(ni, nil), 2 => DSPGraph::Region.new(blob.bytesize, blob) }
       call = DSPGraph::Call.new(name, src + DSPGraph::BOILER_SPLIT, [[0, 0, nout + ntr], [1, 0, ni], [2, 0, blob.bytesize]], [0], 0)
       env = { "DSP_GRAPH_REUSE" => "1", "DSP_GRAPH_VTCM_KB" => "0", "HMX_VTCM_KB" => VTCM_KB.to_s }
       cap = DSPGraph::Capture.new(regions, [call], [1], [0, 0, nout + ntr], [], env, [0], "v68")
-      lines = ["ncalls 1", "threads 4", "output_bytes #{nout + ntr}", "input 0 1 #{ni} 0", "name 0 #{name}",
+      lines = ["ncalls 1", "threads 4", "output_bytes #{nout + ntr}", "input 0 #{pixels ? 2 : 1} #{ni} 0", "name 0 #{name}",
                "output 1 #{(nout + ntr) / 4} #{(nout + ntr) / 4}"]
       [cap, lines, plan]
     end
