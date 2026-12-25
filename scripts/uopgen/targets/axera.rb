@@ -15,6 +15,7 @@
 #     in axera/fields.rb
 require "json"
 require_relative "../graph"
+require_relative "../stream_plan"
 
 module UopGen
   module Axera
@@ -113,13 +114,8 @@ module UopGen
       sorted.each do |t|
         sz = ((t[:nbytes] + align - 1) / align) * align
         sz = align if sz < 1
-        overlapping = placed.select { |p| !(p[:last_kernel] < t[:first_kernel] || t[:last_kernel] < p[:first_kernel]) }
-                            .sort_by { |p| p[:offset] }
-        cand = 0
-        overlapping.each do |p|
-          break if cand + sz <= p[:offset]
-          cand = p[:offset] + p[:aligned] if p[:offset] + p[:aligned] > cand
-        end
+        live = placed.reject { |p| p[:last_kernel] < t[:first_kernel] || t[:last_kernel] < p[:first_kernel] }
+        cand = Arena.first_fit(live.map { |p| [p[:offset], p[:offset] + p[:aligned]] }, sz)
         offsets[t[:name]] = cand
         placed << t.merge(offset: cand, aligned: sz)
         max_end = cand + sz if cand + sz > max_end

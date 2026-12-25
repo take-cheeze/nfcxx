@@ -4,6 +4,8 @@
 #
 # Ports rn_model.h and rn_load.h's host-side planner from onnxsim/tinygrad
 # (test/external/dsp/hand/hmx/runner/).
+require_relative "../stream_plan"
+
 module UopGen
   module HMXRunner
     class Error < StandardError; end
@@ -74,12 +76,7 @@ module UopGen
       def alloc(len, last_op, now_op)
         aligned = (len + 2047) & ~2047
         @live.reject! { |b| b[:end] < now_op }
-        @live.sort_by! { |b| b[:off] }
-        off = 0
-        @live.each do |b|
-          break if b[:off] >= off + aligned
-          off = b[:off] + b[:len] if b[:off] + b[:len] > off
-        end
+        off = Arena.first_fit(@live.map { |b| [b[:off], b[:off] + b[:len]] }, aligned)
         @live << { off: off, len: aligned, end: last_op }
         @peak = off + aligned if off + aligned > @peak
         off

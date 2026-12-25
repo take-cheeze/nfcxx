@@ -288,7 +288,43 @@ plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64h.axm --batch 64 --rows
 fused_build.py PACKED_GPTQ fused128.axm --act ACT_SCALES.json --rows 128 --groups 2   # 50 graphs, 2.6 GB
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused128.axm --batch 128 --rows 128 --groups 2 --ctx 256
 fused_build.py PACKED_GPTQ fused240q.axm --act ACT_SCALES.json --rows 240 --groups 3 --host-io --band   # the fastest for long queues
+ruby taskstream/fused_build.rb PACKED_GPTQ fused240r.axm --act ACT_SCALES.json --axkernelcc VENV/bin/axkernelcc  # the same, no Python
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused240q.axm --batch 576 --rows 240 --groups 3 --workers 3 --ctx 256
 host_kernels.py      # the native host half against torch, on random data
 layer_kernels.py nq [--mode cat|sum]      # nq alone on one core, against numpy
 ```
+
+## Serving without Python: `plamo3_serve`
+
+`plamo3_serve.cpp` is `plamo3_hybrid.py run` for a `--host-io` model as one C++ program over the SDK's C runtime
+(`libaxruntime.so`): the scheduler, RoPE, the head's rescoring and the transfers, on the same `host_kernels.cpp` and
+`card_dma.cpp`. The card's host needs g++ and the runtime, no venv. `taskstream/fused_build.rb` builds the model without Python too.
+
+```sh
+AXELERA=~/voyager-sdk/venv_1.9.0/lib/python3.12/site-packages/axelera ./build_serve.sh plamo3_serve
+./plamo3_serve run PACKED_GPTQ fused240q.axm EVAL.jsonl --dump out.json     # speed and agreement, as plamo3_hybrid.py run
+./plamo3_serve serve PACKED_GPTQ fused240q.axm --port 39506                 # a worker, until SIGTERM
+./plamo3_serve ask HOST:39506 EVAL.jsonl --clients 8                        # its client
+```
+
+`serve` is an onnx-remote worker (`tools/onnx-remote-workers`): `capabilities`, and `generate(ids, lens, max_new)` ->
+`(ids, lens)`, all INT32 vectors: the prompts' tokens one after another, each prompt's token count and its limit; the answer's
+tokens (greedy, a stop token kept) likewise. Whole requests cross the network rather than graph runs, because a pass is 25
+card calls with the KV cache between them on the host. Requests that arrive together share the passes; the tokens that all
+prompts of one request start with are run once. It listens on every interface without authentication, as the other workers do.
+
+Results on h8 (`fused240q.axm`, 576 slots, 3 workers, one run each):
+
+| | 512 requests | 1024 requests |
+|---|---|---|
+| `plamo3_hybrid.py run` | 404.7 | 487.7, 488.8 tok/s |
+| `plamo3_serve run` | 440.5 | 507.4 |
+| `plamo3_serve ask`, one client | – | 510.5 |
+| `plamo3_serve ask`, 8 clients | 370.1 | – |
+
+All 512 and all 1024 answers are the Python server's, token for token, in each of these. Eight clients are slower than one:
+requests are served in order of arrival, so the longest prompts of all do not start first, and each request runs its shared
+prefix itself. Loading takes 4–9 s.
+
+`test/run.sh` (CI: `tools/onnx-remote-workers/check.sh`) checks it without a card or the SDK, on a small model whose card half
+is `test/fake_card.cpp`: every way of batching gives the tokens of prompts sent one by one.
