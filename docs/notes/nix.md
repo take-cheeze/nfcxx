@@ -1,10 +1,10 @@
 # `nfcxx nix`: a user-space Nix
 
 `nfcxx nix ...` does what the `nix` command does with flakes, without root, without a daemon that must run and without `/nix` on the host. The
-tool is `build/nfcnix` (C++20, `tools/nix`), built by the first run (`scripts/nfcxx-nix.rb`). It needs ninja, a C++20 compiler and the
-development files of libcrypto and liblzma to build. SQLite and zstd are the repository's own bundles (`scripts/setup-sqlite.rb`,
-`scripts/setup-zstd.rb`: pinned releases, compiled with the host's gcc and linked in), so the first build also needs `curl`, `unzip`
-and a network. `curl`, `git`, `tar` (`unzip` for zip files, `hg` for Mercurial) to run. Linux only.
+tool is `build/nfcnix` (C++20, `tools/nix`), built by the first run (`scripts/nfcxx-nix.rb`). It needs ninja, CMake, a C++20 compiler and the
+development files of liblzma to build. SQLite, zstd and libcurl with AWS-LC and nghttp2 are the repository's own bundles (`scripts/setup-sqlite.rb`,
+`scripts/setup-zstd.rb`, `scripts/setup-curl.rb`: pinned releases, compiled with the host's gcc and linked in), so the first build also needs
+`curl`, `unzip` and a network, and takes about a minute and a half. `git`, `tar` (`unzip` for zip files, `hg` for Mercurial) to run. Linux only.
 
 ```
 nfcxx nix run nixpkgs#hello
@@ -72,8 +72,9 @@ A list or set whose only element fails is shown with the error in it; stock Nix 
   `nix/var` inside. The process enters a user and mount namespace, builds a root of bind mounts of the host's directories and binds
   that directory at `/nix`. Store paths, and so derivation hashes and everything in the binary cache, are those of a normal
   `/nix/store`. The layout and the database are Nix's: stock Nix opens it with `--store local?root=DIR`.
-- **Host programs** (curl, git, tar) are run by a second process that stays outside the namespace (`host.cpp`): they see the
+- **Host programs** (git, tar) are run by a second process that stays outside the namespace (`host.cpp`): they see the
   host as it is, with the user's proxy, certificates and Git configuration.
+- **Downloads** are made by one more process outside ("Downloads" below).
 - **A host that has a `/nix/store`** keeps it: programs started by `run`, `shell`, `develop` and `enter` see both.
 - **Evaluator** (`parser.cpp`, `eval.cpp`, `builtins.cpp`): lazy, 16-byte values, variables resolved when parsed, memory never
   freed (one process, one evaluation).
@@ -81,7 +82,7 @@ A list or set whose only element fails is shown with the error in it; stock Nix 
   `hg+...`, `path:`, `tarball+`, `file+`, `http(s)` and registry names; `follows`, relative path inputs, overrides, lock file version 7. A
   GitHub branch is resolved by the commit id in its archive, not by the API: no rate limit, no token. The archives of one flake's inputs
   are downloaded at the same time (`download.cpp`, at most `max-substitution-jobs`) and handled in the order of their names.
-- **Building** (`build.cpp`): narinfos are asked for in one parallel curl per level of the graph; signatures are checked against
+- **Building** (`build.cpp`): narinfos are asked for all at once, for each level of the graph; signatures are checked against
   `trusted-public-keys`. A build runs in namespaces of its own (user, mount, PID, IPC, UTS, network) as uid 1000 with its input
   closure read-only and nothing else of the host; a fixed-output derivation keeps the network. Every build is sandboxed:
   `sandbox = false` is ignored and `__noChroot` refused.
@@ -214,18 +215,37 @@ replaces it. `pin` keeps the `dir` of the reference that it pins to, which stock
 
 `--reference-lock-file FILE` is read, and `--output-lock-file FILE` written, in place of the flake's `flake.lock`.
 
+## Downloads
+
+`web.cpp`: a process that the host agent starts for the first download of a command, with the bundled libcurl. It serves all downloads and uploads
+of the command (caches, flake inputs, S3, `fetchurl`) from one loop, so connections and TLS sessions are kept between them; the program `curl` is
+not run and `~/.curlrc` not read. It ends with the command.
+
+- HTTP/2 where the server has it, TLS 1.2 or later by AWS-LC, which is also this tool's libcrypto. Small files share a connection; an archive has a
+  connection for itself while it comes. Over the proxy of the machine where this was measured, `copy` of the closure of git (87 paths, 103 MiB)
+  took 2.0 s (medians of a time that varies a lot; 3.1 s with processes of `curl`, 4.2 s with all archives on one connection) and half of the CPU
+  time.
+- An archive that breaks off goes on where it was (a range request; from the start when the server knows none). `download-attempts` tries for
+  broken connections, timeouts and the statuses 408, 429, 500, 502, 503, 504, 522 and 524, after 1, 2, 4... seconds or what `Retry-After` says.
+- A reader that is slower than the network pauses its own transfer only.
+- Settings: `http-connections` (25; for the small files and for the archives), `http2`, `connect-timeout`, `netrc-file`, `ssl-cert-file` (else `NIX_SSL_CERT_FILE`,
+  `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, or the system's file). Proxies come from `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`.
+- Not there: internationalised host names in their Unicode form, Kerberos and NTLM.
+- The libraries are pinned in `scripts/setup-curl.rb`, so their security fixes come by moving the pins there. AWS-LC is taken from the
+  archive of its Rust crate, whose files are those of the release (compared for 5.16.0) without 150 MB of test vectors.
+
 ## Private inputs
 
 - `access-tokens` and `extra-access-tokens`, in `nix.conf` (best in a file of mode 600 that it has an `!include` for), `NIX_CONFIG` or on the
   command line: `HOST[/OWNER[/REPO]]=TOKEN ...`, where the longest match counts. For `github:` (the archive then comes from the API),
   `gitlab:` (`OAuth2:TOKEN` or `PAT:TOKEN`) and `sourcehut:`.
-- `netrc-file` (`/etc/nix/netrc`): names and passwords of hosts for all downloads of nfcnix, binary caches too. curl reads it.
+- `netrc-file` (`/etc/nix/netrc`): names and passwords of hosts for all downloads of nfcnix, binary caches too (not S3). libcurl reads it.
 - Git inputs use Git's credentials, and so does `flake clone`.
 
-A token stays in nfcnix (`download.cpp`), which writes it to curl's standard input: it is in no argument, message, lock file, cache or store
+A token stays in nfcnix (`download.cpp`) and its download process: it is in no argument, message, lock file, cache or store
 path, and the Ruby part only learns that there is one. It is sent to the server that it is for, and after a redirect only when scheme, host and port are the
 same; a redirect to something other than https is an error. Stock Nix sends a `PAT` on to the server of the redirect. The entries of the netrc file are
-curl's business: it matches host names, whatever the port.
+libcurl's business: it matches host names, whatever the port.
 
 ## The store's commands
 
@@ -353,14 +373,14 @@ nix copy --to ssh-ng://box ./result     # box starts "nix-daemon --stdio"
 ### S3
 
 `s3://BUCKET?region=&profile=&endpoint=&scheme=&addressing-style=` in `copy` and `substituters` (`webcache.cpp`), with `compression` and
-`secret-key` for `--to`. Requests are signed by curl (`--aws-sigv4`, curl 7.75 or later). `endpoint` is a host, with or without a port, or a
+`secret-key` for `--to`. Requests are signed by libcurl. `endpoint` is a host, with or without a port, or a
 URL (stock Nix wants a URL when there is a port).
 
 - Credentials: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`; else the profile (`profile=`, `AWS_PROFILE`, `default`)
   in `~/.aws/credentials` and `~/.aws/config`, also with a `credential_process`. A profile that uses SSO or a role is an error that says so;
   `aws configure export-credentials --format env` gives what works. The metadata services of EC2 and ECS are not asked. Without any
   credentials requests are not signed, for public buckets.
-- The secret key and the token go to curl on its standard input: they are in no argument, message, log, cache or store path. A redirect is
+- The secret key and the token go to the download process only: they are in no argument, message, log, cache or store path. A redirect is
   not followed (the bucket is in another region, mostly).
 - Objects are written by one PUT each: no multipart uploads, so none above 5 GB. `storage-class`, log and listing files are not supported.
 
@@ -418,8 +438,9 @@ packages, byte-equal lock files, `flake show --json`, `derivation show`, the out
 realisation ids are stock Nix's, and with `nix` there each builds from the other's store and cache.
 `git.sh` does the same for the options of Git inputs, with a web server of its own (`lfs-server.rb`), and `registry.sh` for registries, `--inputs-from`,
 other lock files and `flake clone`. `tokens.sh` shows which secret two servers of its own (`token-server.rb`, TLS) get to see, and looks for
-secrets in curl's arguments, the messages, the lock file and the store. `s3.sh` does the same with a server that checks S3 signatures (`s3-server.rb`), and has
+secrets in the messages, the lock file and the store. `s3.sh` does the same with a server that checks S3 signatures (`s3-server.rb`), and has
 stock Nix read our bucket and us read its.
+`web.sh` downloads from a server that breaks off, is busy, sends us around or says nothing (`web-server.rb`).
 `ssh.sh` has an `ssh` of its own that runs the command on this computer with another store, and a real `sshd` when run as root: copies and
 builds with stock Nix as the client and as the server, the choice of the machine for 26 settings as stock Nix made it, and a server that sends wrong answers.
 `daemon.sh` has our daemon with this tool, stock Nix and `raw.rb`, which sends wrong requests, as clients: by a socket, by an `ssh` as above, not trusted,

@@ -1,0 +1,1 @@
+- mrbbc: a call of a short method with a loop (`v = v[0] while v.is_a?(Array)`) no longer gives C code that does not compile.

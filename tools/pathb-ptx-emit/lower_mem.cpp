@@ -105,6 +105,10 @@ std::string FnCtx::token_rhs(const Node &v) const {
       carrier_slots.count(v.items[2].text)) {
     auto it = carrier_val.find(v.items[2].text);
     if (it == carrier_val.end()) throw BadIR("pointer slot " + v.items[2].text + " is loaded before it is stored");
+    // where the paths here do not agree on the token, every store so far must be of the same one (scan_aliases checked it)
+    if (auto k = slot_consts.find(v.items[2].text); k == slot_consts.end() || k->second.second != kCarrierSize)
+      if (auto all = carrier_vals.find(v.items[2].text); all != carrier_vals.end() && all->second.size() > 1)
+        throw BadIR("pointer slot " + v.items[2].text + " holds one of several addresses");
     return it->second;
   }
   return "";
@@ -522,6 +526,8 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
       std::string v = token_value(at(s, 3));
       if (v.empty()) throw Refused("a pointer slot holds an address that is not an alias");
       carrier_val[at(s, 2).text] = v;
+      carrier_vals[at(s, 2).text].insert(v);
+      slot_consts[at(s, 2).text] = {static_cast<long long>(std::hash<std::string>{}(v)), kCarrierSize};
       return true;
     }
     if (ty.kind == "int" && type_size(ty) == 2) {

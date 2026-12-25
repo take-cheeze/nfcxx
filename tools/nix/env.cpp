@@ -822,7 +822,7 @@ void writeChannels(const StrMap &l) {
   writeFile(tmp, s);
   if (rename(tmp.c_str(), f.c_str()) < 0) sysErr("writing '" + f + "'");
 }
-void checkChannel(const Str &name, const Str &url) {   // the name becomes a file name, the URL an argument of curl
+void checkChannel(const Str &name, const Str &url) {   // the name becomes a file name, the URL is asked for
   static const std::regex names("[a-zA-Z0-9_][a-zA-Z0-9_.-]*"), urls("(file|http|https)://[^ \t\r\n'\"\\\\]+");
   if (!std::regex_match(name, names)) throw Error("invalid channel identifier '" + name + "'");
   if (!std::regex_match(url, urls)) throw Error("invalid channel URL '" + url + "'");

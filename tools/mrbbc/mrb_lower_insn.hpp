@@ -324,6 +324,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &piece_next = std::get<122>(plans);
   auto &piece_clear = std::get<123>(plans);
   auto &own_add = std::get<124>(plans);
+  auto &chrl = std::get<125>(plans);
+  auto &chr_answers = std::get<126>(plans);
+  auto &chr_make = std::get<127>(plans);
+  auto &join_own = std::get<128>(plans);
+  auto &str_arg = std::get<129>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -494,7 +499,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const std::string q = c.fresh(), some = c.fresh();
         c.line("(let " + q + " int (call int &\"mrbbc_chr_include\" " + c.reg(x[0]) + " " + chr.var + "))");
         temp_answered(q, some, -1, opnd_done);
-        if (chr.zero) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(chr.reg) + " " + c.reg(chr.src) + "))");
+        if (chr.local != 0) {
+          chr_make(c, chr.local, chrl.var.at(chr.local));
+          c.line("(copy " + vsize() + " " + c.reg(chr.reg) + " " + c.reg(chr.local) + ")");
+        } else if (chr.zero) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(chr.reg) + " " + c.reg(chr.src) + "))");
         else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(chr.reg) + "))");
       }
       c.line("))");
@@ -506,6 +514,28 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       const std::string none = c.fresh();
       c.line("(let " + none + " bool (eq int " + chr.var + " (const int -1)))");
       c.line("(if " + none + " (then");
+    }
+    // CHR_LOCAL: the String of a local that this instruction may read, or a rule that lowers it with the next two
+    if (!chrl.var.empty() && idx >= def_run_end) {
+      std::set<unsigned> need, set;  // (set: written on the way, so a later read is of the new value)
+      for (std::size_t j = idx; j < insns.size() && j <= idx + 2; ++j) {
+        const mrb::Insn &m = insns[j];
+        if (j > idx && (landing.count(m.pc) != 0 || region_at(m.pc) != here)) break;
+        if (m.op == mrb::OP_JMPIF || m.op == mrb::OP_JMPNOT || m.op == mrb::OP_JMPNIL || m.op == mrb::OP_JMP) break;
+        if (chrl.group.count(j) != 0) continue;
+        const RegUse u = reg_use(m);
+        for (const auto &l : chrl.var) {
+          if ((u.all || m.op == mrb::OP_APOST || reg_in(u.use, l.first)) && set.count(l.first) == 0) need.insert(l.first);
+        }
+        set.insert(u.def.begin(), u.def.end());
+        if (u.all) break;
+      }
+      for (unsigned l : need) chr_make(c, l, chrl.var.at(l));
+      if (idx == 0 || chrl.take.count(idx - 1) == 0) {
+        for (unsigned r : reg_use(in).def) {
+          if (const auto l = chrl.var.find(r); l != chrl.var.end()) c.line("(set " + l->second + " (const int -1))");
+        }
+      }
     }
     // Unboxed Float locals (above): box what this instruction may read
     if (!flt_local.empty()) {
@@ -743,7 +773,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           case_site.skip_end = idx + 3;
           emit_case_word(c, sh, irep, in, c.reg(insns[idx + 1].args[1]), case_site.cmp);
         } else if (when == kCaseStr) {
-          case_site.got = emit_case_str(c, sh, irep, in, c.reg(insns[idx + 1].args[1]));
+          const auto l = chrl.when.find(idx);
+          case_site.got = emit_case_str(c, sh, irep, in, c.reg(insns[idx + 1].args[1]), l != chrl.when.end() ? l->second : std::string());
         } else {
           loadi_value(in, case_site.value);
         }
@@ -759,6 +790,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if (idx == case_site.send && !case_skip) {
       case_site.done = done_label(c);
       emit_case_answer(c, case_site, c.reg(x[0]), c.reg(x[0] + 1));
+    }
+    // JOIN_OWN: a join whose text is only appended to R[a - 1]. When the runtime appended the pieces, the append is passed over
+    if (!lit_skip && !fold_skip && !case_skip && join_own(idx)) {
+      temp_ahead("mrbbc_join_own\" " + c.reg(x[0] - 1) + " (const int " + num(in.op == mrb::OP_SEND && x[2] == 1 ? 1 : 0) + ")");
+      piece.join = true;
     }
     const std::streamoff vmark = c.body.tellp();  // where a fused call's fallback goes (emit_vargs_fallback)
     bool vtaken = false;
@@ -836,6 +872,25 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         break;
       case mrb::OP_MOVE: {
         if (idx < def_run_end) break;  // the self copy of a def self.name in a run (def_run)
+        if (const auto s = chrl.subject.find(idx); s != chrl.subject.end()) c.line("(set " + s->second + " " + chrl.var.at(x[1]) + ")");
+        // (a `when` that CASE_LIT did not take calls === on the String)
+        if (const auto w = idx > 0 ? chrl.when.find(idx - 1) : chrl.when.end();
+            w != chrl.when.end() && !(case_site.kind == kCaseStr && case_site.send == idx + 1))
+          chr_make(c, x[1], w->second);
+        if (chrl.group.count(idx) != 0 && chrl.subject.count(idx) == 0) {
+          // CHR_LOCAL: the byte for the operator that reads this copy (or true for the jump on it)
+          if (ChrSite site = chr_site(idx); site.op != ChrSite::kNone) {
+            const std::string &v = chrl.var.at(x[1]);
+            const std::string has = c.fresh(), b = c.fresh();
+            site.var = c.fresh();
+            c.line("(let " + site.var + " int (const int -1))");
+            c.line("(let " + has + " bool (ne int " + v + " (const int -1)))");
+            c.line("(if " + has + " (then (let " + b + " int (and int " + v + " (const int 255))) (set " + site.var + " " + b + ")))");
+            chr = site;
+          } else if (!chr_answers(idx)) {
+            chr_make(c, x[1], chrl.var.at(x[1]));
+          }
+        }
         c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[1]) + ")");
         // Unboxed Float locals (above): the pair moves with the value
         const auto to = flt_local.find(x[0]), from = flt_local.find(x[1]);
@@ -983,6 +1038,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                  num(static_cast<long long>(k.s.size())) + ") " + c.reg(x[0] - 1) + "))");
           break;
         }
+        if (str_arg(idx)) {  // STR_ARG
+          const std::string cell = "mrbbc_fstric" + std::to_string(sh.ivar_ics++), bytes = std::to_string(g_value_bytes);
+          sh.data << "(global \"" << cell << "\" (array " << bytes << " char) " << bytes << " " << bytes
+                  << " (static) (init (zero 0 " << bytes << ")))\n";
+          c.line("(eval (call void &\"mrbbc_str_new_arg\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
+                 num(static_cast<long long>(k.s.size())) + ") @\"" + cell + "\" (const int " +
+                 (sym_at(irep, insns[idx + 1].args.at(1), insns[idx + 1].pc) == "join" ? "1" : "0") + ")))");
+          break;
+        }
         if (in.op == mrb::OP_FSTRING && word_layout()) {
           // FSTRING_IC: the site's frozen String, made once (mrbbc_str_new_frozen), is kept in a cell of the site's (a zeroed
           // word: no String is the word 0), so every later evaluation is a load. The runtime's table of frozen literals
@@ -1008,7 +1072,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       case mrb::OP_STRCAT:
         // str_cat(R[a], R[a+1]): R[a] is a string; the operand is appended as its to_s (mrb_obj_as_string). The runtime
         // calls a to_s the program defines in the operand's class (mrbbc_strcat)
-        if (piece.at == idx) {  // (PIECE: of the literal of the STRING before, which made nothing)
+        if (piece.at == idx && !piece.join) {  // (PIECE: of the literal of the STRING before, which made nothing)
           c.line("(eval (call void &\"mrbbc_strcat_lit\" " + c.reg(x[0]) + " @\"" + piece.item + "\" (const long " +
                  num(static_cast<long long>(piece.len)) + ")))");
           piece = Piece{};
@@ -1032,7 +1096,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // OWN_SUM: "(" + x and [a] + x (a literal on the right was tried already, PIECE and ARY_OPERAND)
-        if (own_add.count(idx) != 0 && piece.at != idx) {
+        if (own_add.count(idx) != 0 && (piece.at != idx || piece.join)) {
           const std::string got = c.fresh(), some = c.fresh();
           opnd_done = done_label(c);
           c.line("(let " + got + " int (call int &\"mrbbc_append_own\" " + c.reg(x[0]) + "))");
@@ -1401,6 +1465,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // needed by the runtime). An Array with an Integer index in range is read inline (emit_ary_get; see
         // ary_index_plain).
         const bool zero_idx = in.op == mrb::OP_GETIDX0;
+        // CHR_LOCAL: the variable that takes the byte, or empty
+        const std::string take = chrl.take.count(idx) != 0 ? chrl.var.at(chrl.take.at(idx)) : chrl.subject.count(idx) != 0 ? chrl.subject.at(idx) : std::string();
+        if (!take.empty()) c.line("(set " + take + " (const int -1))");
         const bool fgive = fidx_site(idx);  // (Float items of Arrays: the pair first, as every path after it reads it)
         const Unboxed give = fgive ? unboxed_pair(c) : Unboxed{};
         ChrSite site = chr_site(idx);
@@ -1436,8 +1503,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(let " + none + " bool (eq int " + site.var + " (const int -1)))");
           c.line("(if " + none + " (then");
         }
+        if (!take.empty()) {
+          const std::string got = c.fresh(), has = c.fresh();
+          c.line("(let " + got + " int (call int &\"" + (zero_idx ? "mrbbc_chr_enc_at0" : "mrbbc_chr_enc_at") + "\" " +
+                 c.reg(zero_idx ? x[1] : x[0]) + "))");
+          c.line("(set " + take + " " + got + ")");
+          c.line("(let " + has + " bool (ne int " + got + " (const int -1)))");
+          c.line("(if " + has + " (then");
+          store_tag(c, c.reg(x[0]), kTagTrue);
+          c.line(") (else");
+        }
         if (zero_idx) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
         else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
+        if (!take.empty()) c.line("))");
         if (site.op != ChrSite::kNone) {
           c.line("))");
           chr = site;
@@ -5870,6 +5948,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // without a catch table there is no other. (A local may also be read by a block after the return; dead_from asks only
   // of temporaries, which no block sees.)
   std::vector<std::vector<bool>> live;
+  std::vector<std::vector<std::size_t>> succ;  // the instructions after each (empty as `live` is)
   // Float locals of a function with one rescue (flt_catch_mode): the same liveness with each protected pc's edge to its
   // handler, which unbox_local asks of a local at the handler
   const bool flt_catch = flt_catch_mode(irep, kind, rescue && !ensure && !two && !nest && !mixed && host == nullptr &&
@@ -5882,7 +5961,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const std::size_t nr = std::max<std::size_t>(irep.nregs, 1) + kRegSlack;
     std::map<std::size_t, std::size_t> at;
     for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
-    std::vector<std::vector<std::size_t>> succ(n);
+    succ.assign(n, {});
     for (std::size_t i = 0; i < n; ++i) {
       const mrb::Insn &in = insns[i];
       auto edge = [&](std::size_t pc) {
@@ -6523,11 +6602,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // CHR_EQ: the operator that is all that reads the value of the GETIDX or GETIDX0 at idx, a temporary R[b]: `R[b] == lit` or
   // `R[b] != lit` with the literal loaded just before it, or `R[b - 1].include?(R[b])` (temp_read, core_op).
   ChrSite chr;
+  ChrLocals chrl;
   auto chr_site = [&](std::size_t idx) {
     ChrSite s;
     const mrb::Insn &in = insns[idx];
     const unsigned b = in.args.at(0);
-    if ((in.op != mrb::OP_GETIDX && in.op != mrb::OP_GETIDX0) || kind == Kind::Main || kind == Kind::Class) return s;
+    const bool local = in.op == mrb::OP_MOVE && chrl.var.count(in.args.at(1)) != 0;
+    if ((in.op != mrb::OP_GETIDX && in.op != mrb::OP_GETIDX0 && !local) || kind == Kind::Main || kind == Kind::Class) return s;
     if (idx + 1 >= insns.size() || fidx_site(idx) || far_getidx.count(in.pc) != 0 || !ary_operand_core(sh, "[]")) return s;
     if (idx > 0 && (insns[idx - 1].op == mrb::OP_RANGE_INC || insns[idx - 1].op == mrb::OP_RANGE_EXC)) return s;  // (s[a..b])
     const mrb::Insn &lit = insns[idx + 1];
@@ -6548,7 +6629,161 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     s.reg = b;
     s.zero = in.op == mrb::OP_GETIDX0;
     if (s.zero) s.src = in.args.at(1);
+    if (local) s.local = in.args.at(1);
     return s;
+  };
+  // CHR_LOCAL (ChrLocals). chr_answers: the byte's String is asked nothing else by the MOVE of a local at idx, whose copy the
+  // jump right after tests (and nothing reads again, on the side a String takes).
+  auto chr_answers = [&](std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    if (idx + 1 >= insns.size() || in.op != mrb::OP_MOVE || in.args[0] < irep.nlocals || !straight(idx, idx + 1)) return false;
+    const mrb::Insn &m = insns[idx + 1];
+    if ((m.op != mrb::OP_JMPNOT && m.op != mrb::OP_JMPNIL && m.op != mrb::OP_JMPIF) || m.args[0] != in.args[0]) return false;
+    std::size_t to = idx + 2;
+    if (m.op == mrb::OP_JMPIF) {
+      const std::size_t pc = jump_target(m, s16(m.args.at(1)));
+      for (to = 0; to < insns.size() && insns[to].pc != pc;) ++to;
+    }
+    return !live.empty() && to < insns.size() && dead_from(idx, to, in.args[0]);
+  };
+  // The `when`s of String literals that read R[t], which the instruction at `from` sets, when nothing but `when`s of literals
+  // (true aside: it is what the register of a byte holds) reads that value and no other value of R[t] gets there; else none.
+  // one: whether a literal is of one byte (when there are any).
+  auto chr_whens = [&](std::size_t from, unsigned t, bool &one) {
+    const std::size_t n = insns.size();
+    std::vector<std::size_t> lits;
+    if (succ.size() != n || !case_eq_is_core(sh) || !word_layout() || g_no_ic) return lits;
+    std::vector<char> need(n, 0);  // R[t] is read there, or later before it is written
+    std::vector<RegUse> use(n);
+    for (std::size_t i = 0; i < n; ++i) use[i] = reg_use(insns[i]);
+    for (bool more = true; more;) {
+      more = false;
+      for (std::size_t i = n; i-- > 0;) {
+        if (need[i] != 0) continue;
+        bool on = use[i].all || reg_in(use[i].use, t);
+        if (!on && !reg_in(use[i].def, t)) {
+          for (std::size_t k : succ[i]) on = on || need[k] != 0;
+        }
+        if (on) need[i] = 1, more = true;
+      }
+    }
+    std::vector<char> in_it(n, 0);
+    std::vector<std::size_t> todo;
+    auto reach = [&](std::size_t i) {
+      for (std::size_t k : succ[i]) {
+        if (need[k] != 0 && in_it[k] == 0) in_it[k] = 1, todo.push_back(k);
+      }
+    };
+    reach(from);
+    one = false;
+    while (!todo.empty()) {
+      const std::size_t i = todo.back();
+      todo.pop_back();
+      if (use[i].all) return std::vector<std::size_t>();
+      if (reg_in(use[i].use, t)) {
+        const mrb::Insn &mv = insns[i];
+        if (i == 0 || i + 1 >= n || mv.op != mrb::OP_MOVE || !straight(i - 1, i) || !straight(i - 1, i + 1)) return std::vector<std::size_t>();
+        const mrb::Insn &ld = insns[i - 1], &sd = insns[i + 1];
+        const int k = case_lit_kind(irep, ld);
+        if (k == kCaseNone || ld.op == mrb::OP_LOADTRUE || ld.args[0] <= t || mv.args[0] != ld.args[0] + 1 || sd.op != mrb::OP_SEND ||
+            sd.args[0] != ld.args[0] || sd.args[2] != 1 || sym_at(irep, sd.args[1], sd.pc) != "===")
+          return std::vector<std::size_t>();
+        if (k == kCaseStr) {
+          lits.push_back(i - 1);
+          one = one || pool_at(irep, ld.args[1], ld.pc).s.size() == 1;
+        }
+      }
+      if (!reg_in(use[i].def, t)) reach(i);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      if (i == from || in_it[i] != 0) continue;
+      for (std::size_t k : succ[i]) {
+        if (in_it[k] != 0) return std::vector<std::size_t>();
+      }
+    }
+    return lits;
+  };
+  auto chr_make = [&](Ctx &x, unsigned r, const std::string &v) {
+    const std::string has = x.fresh();
+    x.line("(let " + has + " bool (ne int " + v + " (const int -1)))");
+    x.line("(if " + has + " (then (eval (call void &\"mrbbc_chr_make\" " + x.reg(r) + " " + v + ")) (set " + v + " (const int -1))))");
+  };
+  if (local_unbox && irep.catches.empty() && host == nullptr && regions.empty() && (kind == Kind::Method || kind == Kind::Block) &&
+      ary_operand_core(sh, "[]")) {
+    std::map<std::size_t, std::vector<std::size_t>> subjects;  // (a subject with a literal of one byte -> its String literals)
+    for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i], &mv = insns[i + 1];
+      if ((in.op != mrb::OP_GETIDX && in.op != mrb::OP_GETIDX0) || in.args[0] < irep.nlocals || fidx_site(i)) continue;
+      if (i > 0 && (insns[i - 1].op == mrb::OP_RANGE_INC || insns[i - 1].op == mrb::OP_RANGE_EXC || insns[i - 1].op == mrb::OP_LOADSYM ||
+                    insns[i - 1].op == mrb::OP_STRING || insns[i - 1].op == mrb::OP_FSTRING)) continue;
+      bool one = false;
+      if (const auto lits = chr_whens(i, in.args[0], one); one && !lits.empty()) {
+        subjects[i] = lits;
+        continue;
+      }
+      if (mv.op != mrb::OP_MOVE || mv.args[1] != in.args[0] || !straight(i, i + 1) || !dead_from(i, i + 2, in.args[0])) continue;
+      if (!unbox_local(mv.args[0]) || flt_local.count(mv.args[0]) != 0) continue;
+      chrl.take[i] = mv.args[0];
+      chrl.var[mv.args[0]];
+    }
+    std::set<unsigned> useful;  // the locals compared with a character
+    for (std::size_t i = 0; !chrl.var.empty() && i < insns.size(); ++i) {
+      if (insns[i].op != mrb::OP_MOVE || chrl.var.count(insns[i].args[1]) == 0) continue;
+      const ChrSite s = chr_site(i);
+      if (s.op != ChrSite::kNone || chr_answers(i)) chrl.group.insert(i);
+      if (s.op == ChrSite::kInclude || (s.op != ChrSite::kNone && s.lit.size() == 1)) useful.insert(insns[i].args[1]);
+      bool one = false;
+      if (chrl.group.count(i) != 0 || insns[i].args[0] < irep.nlocals) continue;
+      if (const auto lits = chr_whens(i, insns[i].args[0], one); one && !lits.empty()) {
+        subjects[i] = lits;
+        chrl.group.insert(i);
+        useful.insert(insns[i].args[1]);
+      }
+    }
+    std::string vars;
+    for (auto l = chrl.var.begin(); l != chrl.var.end();) {
+      if (useful.count(l->first) == 0) {
+        l = chrl.var.erase(l);
+        continue;
+      }
+      l->second = oc.fresh();
+      vars += "  (let " + l->second + " int (const int -1))\n";
+      ++l;
+    }
+    for (auto t = chrl.take.begin(); t != chrl.take.end();) t = chrl.var.count(t->second) == 0 ? chrl.take.erase(t) : std::next(t);
+    for (auto g = chrl.group.begin(); g != chrl.group.end();) {
+      g = chrl.var.count(insns[*g].args[1]) == 0 ? chrl.group.erase(g) : std::next(g);
+    }
+    for (const auto &subject : subjects) {
+      const std::string v = oc.fresh();
+      vars += "  (let " + v + " int (const int -1))\n";
+      chrl.subject[subject.first] = v;
+      for (std::size_t lit : subject.second) chrl.when[lit] = v;
+    }
+    if (!vars.empty()) {
+      const std::string prologue = oc.body.str();
+      oc.body.str(std::string());
+      oc.body << vars << prologue;
+    }
+  }
+  // JOIN_OWN: the join at idx (of the core, with a separator or none) whose value only the instruction right after reads, which
+  // appends it to R[b - 1], a String nothing else holds: an interpolation's (STRCAT) or a sum's (OWN_SUM)
+  auto join_own = [&](std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    if ((in.op != mrb::OP_SEND0 && in.op != mrb::OP_SEND) || (in.op == mrb::OP_SEND && in.args.at(2) > 1)) return false;
+    if (kind == Kind::Main || kind == Kind::Class || idx + 1 >= insns.size() || sym_at(irep, in.args.at(1), in.pc) != "join") return false;
+    if (insns[idx + 1].op != mrb::OP_STRCAT && own_add.count(idx + 1) == 0) return false;
+    return in.pc != pend_leave && unboxed.empty() && flt_local.empty() && vsites.calls.count(idx) == 0 && far_getidx.count(in.pc) == 0 &&
+           ary_operand_core(sh, "join") && temp_read(idx, in.args.at(0), idx + 1, kTempClears);
+  };
+  // STR_ARG: the STRING at idx is only the argument of the call right after, a core method of String, or Array#join, which keeps
+  // no reference to it, gives none back and runs no program code that sees it. For such a receiver it is the site's one frozen
+  // String (mrbbc_str_new_arg).
+  auto str_arg = [&](std::size_t idx) {
+    static const std::set<std::string> names = {"join", "start_with?", "end_with?", "index", "rindex", "split", "count", "delete",
+                                                "delete_prefix", "delete_suffix"};
+    return insns[idx].op == mrb::OP_STRING && idx + 1 < insns.size() && insns[idx].args.at(0) > 0 && insns[idx + 1].op == mrb::OP_SEND &&
+           names.count(core_op(idx + 1)) != 0 && temp_read(idx, insns[idx].args.at(0), idx + 1, kTempClears);
   };
   auto inc_strs = [&](std::size_t idx) -> std::size_t {
     if (kind == Kind::Main || kind == Kind::Class || !unboxed.empty() || !flt_local.empty()) return SIZE_MAX;
@@ -6657,7 +6892,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return idx;
   };
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

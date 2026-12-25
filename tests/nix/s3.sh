@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # s3.sh TOOL...: binary caches in S3 buckets, and written over HTTP, for tests/nix/run.sh: s3.expected. s3-server.rb checks the signatures.
-# The tool's "curl" keeps its arguments, to look for secrets in them, in the messages, the buckets and the stores. Run in a new, empty
-# directory; needs openssl and Ruby. With STOCK=nix also both ways with stock Nix.
+# Secrets are looked for in the messages, the buckets and the stores; a program "curl", whose arguments others could see, is not to be
+# run. Run in a new, empty directory; needs openssl and Ruby. With STOCK=nix also both ways with stock Nix.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 T=$PWD
-export HOME=$T/h NFCXX_NIX_STORE=$T/store; unset XDG_CONFIG_HOME XDG_CACHE_HOME AWS_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; mkdir h h/.aws bin objects
+export HOME=$T/h NFCXX_NIX_STORE=$T/store; export NIX_CONF_DIR=$T/no-conf; unset XDG_CONFIG_HOME XDG_CACHE_HOME AWS_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; mkdir h h/.aws bin objects
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -out cert.pem -days 30 -subj /CN=localhost \
   -addext subjectAltName=DNS:localhost 2>/dev/null
 touch log
@@ -13,8 +13,8 @@ ruby "$here/s3-server.rb" objects cert.pem key.pem port log & server=$!
 trap 'kill $server' EXIT
 until [ -s port ] || ! kill -0 $server; do sleep 0.05; done
 read -r port other < port
-printf '#!/bin/sh\necho "$@" >> %s\nexec %s "$@"\n' "$T/arguments" "$(command -v curl)" > bin/curl; chmod +x bin/curl
-export PATH=$T/bin:$PATH CURL_CA_BUNDLE=$T/cert.pem NIX_SSL_CERT_FILE=$T/cert.pem
+printf '#!/bin/sh\necho "curl $@" | tee -a %s >&2\nexit 2\n' "$T/arguments" > bin/curl; chmod +x bin/curl; : > arguments
+export PATH=$T/bin:$PATH NIX_SSL_CERT_FILE=$T/cert.pem
 TOOL=$1
 plain() { sed -E "s|$T|DIR|g; s/$port/PORT/g; s/$other/OTHER/g; s/nar\/[0-9a-z]{52}/nar\/FILE/g; s/t-1:[^ ]*/KEY/"; }
 at="region=eu-test-1&endpoint=localhost:$port"

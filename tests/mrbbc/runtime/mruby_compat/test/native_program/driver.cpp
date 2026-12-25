@@ -34,6 +34,20 @@ static mrb_value counter_visit(mrb_state *m, mrb_value self) {
   return mrb_yield(m, blk, counter_value(m, self));
 }
 
+static mrb_value marshal_dump(mrb_state *m, mrb_value) {
+  mrb_value v = counter_value(m, mrb_get_argv(m)[0]);
+  char text[32];
+  snprintf(text, sizeof text, "Counter %ld", (long)mrb_fixnum(v));
+  return mrb_str_new_cstr(m, text);
+}
+
+static mrb_value marshal_load(mrb_state *m, mrb_value) {
+  char *text;
+  mrb_get_args(m, "z", &text);
+  mrb_value start = mrb_fixnum_value(atoi(text));
+  return mrb_obj_new(m, mrb_class_get(m, "Counter"), 1, &start);
+}
+
 /* Holder keeps an Array in a foreign value whose mark callback reads it through the runtime's accessors while the
  * collector marks. The Array is a literal of the lowered code whose Float items it stored unboxed (mrbbc-pathb.md, "Float
  * items of Arrays"): the read must not box them in the middle of a collection, whose sweep would free the boxes. */
@@ -94,6 +108,9 @@ static void entry(MV *ret) {
   mrb_define_method(&M, holder_c, "initialize", holder_init, MRB_ARGS_REQ(1));
   mrb_define_method(&M, holder_c, "collect", holder_collect, MRB_ARGS_NONE());
   mrb_define_method(&M, holder_c, "marked", holder_marked, MRB_ARGS_NONE());
+  RClass *marshal = mrb_define_module(&M, "Marshal");
+  mrb_define_module_function(&M, marshal, "dump", marshal_dump, MRB_ARGS_REQ(1));
+  mrb_define_module_function(&M, marshal, "load", marshal_load, MRB_ARGS_REQ(1));
   mrb_irep_0(ret);
 }
 

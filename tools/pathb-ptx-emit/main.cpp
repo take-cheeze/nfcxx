@@ -163,6 +163,10 @@ int main(int argc, char **argv) {
       g_sm_num = std::atoi(a.c_str() + 5);
     } else if (a.rfind("--kernel=", 0) == 0) {
       kernels.push_back(a.substr(9));
+    } else if (a.rfind("--kernel-ir=", 0) == 0) {
+      kernels.push_back("=" + a.substr(12));  // the IR name itself (emit_impl)
+    } else if (a.rfind("--var=", 0) == 0) {
+      g_device_vars.insert(a.substr(6));  // a device variable's IR name (module_decls.hpp)
     } else if (a.rfind("--groups-dir=", 0) == 0) {
       groups_dir = a.substr(13);
     } else if (a.rfind("--max-const-bytes=", 0) == 0) {

@@ -1,5 +1,5 @@
 // Stores on other machines and binary caches on the web (docs/notes/nix.md, "Other machines"): ssh:// and ssh-ng:// (remote.cpp), what
-// "nix-store --serve" answers (serve.cpp), remote builders (builders.cpp), and curl's arguments for http(s):// and s3:// (webcache.cpp).
+// "nix-store --serve" answers (serve.cpp), remote builders (builders.cpp), and http(s):// and s3:// (webcache.cpp).
 #pragma once
 
 #include "store.hpp"
@@ -90,13 +90,14 @@ bool buildRemotely(const Str &drv, const BuildPlace &p);   // false: the machine
 struct WebCache {
   Str name;     // for messages: no parameters, no password
   Str base;     // the URL that a file's name is added to
-  Strs args;    // for curl
-  Str config;   // for curl's standard input: may have secrets
+  Strs headers; // these and the next two may have secrets
+  Str user, sigv4;
   bool s3 = false;
 };
 // URI: file://, http(s):// or s3://. Parameters that it does not know are put in REST, or are an error without one
 WebCache webCache(const Str &uri, StrMap *rest = nullptr);
-Str curlLine(const Str &option, const Str &value);   // a line of curl's configuration
+struct WebReq;
+WebReq webReq(const WebCache &c, const Str &url);   // with what the cache needs
 void s3Check(const WebCache &c);   // throws when the bucket is not a binary cache that can be read
 StrSet webHas(const WebCache &c, const Strs &names);
 std::optional<Str> webGet(const WebCache &c, const Str &name);   // a small file; nothing when it is not there

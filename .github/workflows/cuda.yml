@@ -14,7 +14,11 @@ on:
       - "tests/cuda/**"
       - "tools/cuda-rewrite/**"
       - "scripts/nfcxx-cuda"
+      - "scripts/nfcxx-cuda-*"
+      - "scripts/gcc-cc.rb"
+      - "tests/gpu/ptx-interp/**"
       - "tools/pathb-ptx-emit/**"
+      - "tools/pathb-amdgpu-emit/**"
       - "scripts/pathb-*"
       - "scripts/setup-pathb.sh"
       - "scripts/fetch-cuda-libs.*"
@@ -34,7 +38,11 @@ on:
       - "tests/cuda/**"
       - "tools/cuda-rewrite/**"
       - "scripts/nfcxx-cuda"
+      - "scripts/nfcxx-cuda-*"
+      - "scripts/gcc-cc.rb"
+      - "tests/gpu/ptx-interp/**"
       - "tools/pathb-ptx-emit/**"
+      - "tools/pathb-amdgpu-emit/**"
       - "scripts/pathb-*"
       - "scripts/setup-pathb.sh"
       - "scripts/fetch-cuda-libs.*"
@@ -88,6 +96,9 @@ jobs:
 
       - name: CUDA driver API through cudart (--cuda-driver=cudart)
         run: tests/cuda/driver/run.sh
+
+      - name: Device code across units (-flto; the values on the PTX interpreter)
+        run: tests/cuda/lto/run.sh
 
       - name: sccache stats
         if: always()

@@ -966,6 +966,41 @@ for form in "chreq:3" "chreq_other:3" "chreq_aref:0" "chreq_eq:1" "chreq_dm:2" "
   fi
 done
 
+# CHR_LOCAL: `c = s[i]` of a local is tried as a byte (mrbbc_chr_enc_at) when some reader compares it with a character. Not when
+# nothing does, a block reads it, the body has a rescue, a core class has a [] of the program's, or with --module; a == of the
+# program's on String leaves the reader none (chr_local*.rb run such programs). The liveness of registers is known only
+# for values of a pointer's size (flt_inline), so there is no such local with any other.
+chrl_on=0
+[ "$VALUE" = "$POINTER" ] && chrl_on=2
+printf 'def o(s, i, l)\n  c = s[i]\n  l << c if c == "a"\n  l\nend\ndef w(s, i)\n  c = s[i]\n  case c\n  when "a" then 1\n  end\nend\ndef n(s, i)\n  c = s[i]\n  c.size\nend\ndef b(s, i)\n  c = s[i]\n  [1].map { c } if c == "a"\nend\ndef r(s, i)\n  c = s[i]\n  c == "a"\nrescue TypeError\n  c\nend\no("a", 0, []) && w("a", 0) && n("a", 0) && b("a", 0) && r("a", 0)\n' > "$work/chrl.rb"
+{ printf 'class Bag\n  def ==(o) = o\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_other.rb"
+{ printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_aref.rb"
+{ printf 'class String\n  def ==(o) = o\n  def ===(o) = o\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_eq.rb"
+for form in "chrl:$chrl_on" "chrl_other:$chrl_on" "chrl_aref:0" "chrl_eq:0" "chrl --module=100,100:0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/chrl.ir" || [ "$(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir")" != "${form#*:}" ]; then
+    echo "FAIL character local: ${form%%:*} tries $(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# JOIN_OWN and STR_ARG: a join that is only appended to a new String appends its pieces, and a literal that is only the argument
+# of a core method is the site's one String. Not a join that is kept or whose left operand is another value, not a literal that a
+# method not known to drop it takes, not when a core class has a method of the name, nor with --module.
+printf 'def i(x) = "<#{x.join(",")}>"\ndef a(x) = "<" + x.join + ">"\ndef k(x)\n  j = x.join\n  "<" + j\nend\ndef o(y, x) = y + x.join\ndef s(y) = y.start_with?("a")\ndef m(y) = y.concat("a")\ni([1]) + a([1]) + k([1]) + o("a", [1]) + s("a").to_s + m("".dup)\n' > "$work/jown.rb"
+{ printf 'class Bag\n  def join(s) = s\n  def start_with?(s) = s\nend\n'; cat "$work/jown.rb"; } > "$work/jown_other.rb"
+{ printf 'class Array\n  def join(s = 1) = "own"\nend\n'; cat "$work/jown.rb"; } > "$work/jown_join.rb"
+{ printf 'class String\n  alias start_with? <<\nend\n'; cat "$work/jown.rb"; } > "$work/jown_sw.rb"
+for form in "jown:2 2" "jown_other:2 2" "jown_join:0 1" "jown_sw:2 1" "jown --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/jown.ir" ||
+    got="$(grep -c '&"mrbbc_join_own" ' "$work/jown.ir") $(grep -c '&"mrbbc_str_new_arg" ' "$work/jown.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL join and literal arguments: ${form%%:*} has [$got], expected [${form#*:}]"
+    fail=1
+  fi
+done
+
 # RANGE_INDEX: s[a..b] is tried without its Range (mrbbc_slice_at); a def or alias of [] in a core class and --module keep the
 # Range, and so does a Range that a local holds (range_index*.rb run such programs).
 printf 'def i(s, a, b) = s[a..b]\ndef e(s, a) = s[a...-1]\ndef v(s, a)\n  r = a..2\n  s[r]\nend\ni("abc", 0, 1) + e("abc", 0) + v("abc", 0)\n' > "$work/rngix.rb"
@@ -1219,6 +1254,37 @@ RUBY
       fail=1
     fi
   done
+fi
+
+# --no-sym-names: the name of a native method (the host's method table is matched by it) and of a method the host calls keep
+# their strings
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ native_name_kept == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/native_name_kept.rb" <<'RUBY'
+module Host
+  def self.source(path)
+    mapped_file(path) || path
+  end
+
+  def self.press(key)
+    key
+  end
+end
+p Host.source("a")
+RUBY
+  echo press > "$work/native_name_kept.names"
+  mrbc -o "$work/native_name_kept.rite" "$work/native_name_kept.rb" > /dev/null 2>&1
+  ir=$("$work/lower" --value="$VALUE" --no-ic --shared-dispatch --flat-dispatch --no-enter-inline --no-sym-names --native-method=mapped_file --prune-uncalled --keep-names="$work/native_name_kept.names" "$work/native_name_kept.rite" 2> /dev/null)
+  for name in mapped_file press; do
+    item=$(sed -n 's/^(data "\(mrbbc_sym[0-9]*\)" .*(string "'$name'.000.*/\1/p' <<< "$ir")
+    if [ -z "$item" ] || ! grep '^(global "mrbbc_symtab" ' <<< "$ir" | grep -qF "@\"$item\""; then
+      echo "FAIL native_name_kept: $name has no string in mrbbc_symtab"
+      fail=1
+    fi
+  done
+  if ! grep -q 'mrbbc_symtab_init" @"mrbbc_symtab" (const long [0-9]*) @"mrbbc_symtab"' <<< "$ir"; then
+    echo "FAIL native_name_kept: the runtime cannot search mrbbc_symtab"
+    fail=1
+  fi
 fi
 
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ untyped_natives_overload == $MRBBC_LOWER_ONLY ]]; then
