@@ -1,0 +1,402 @@
+# skip amd64_win amd64_apple arm64_apple csky csky_fpu (mmap as Linux has it, and 64 bits)
+# Loops of vectors (-V, -V -Y) that may not touch more memory than the scalar ones: arrays that end where the next page has no access, elements
+# that a condition leaves out in memory that is not there or only read, and an index of 32 bits that leaves its range in the loop.
+
+export
+function w $even(l %p, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @latch %i2
+	%s =w phi @start 0, @latch %s2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extsw %i
+	%ao =l mul %ax, 8
+	%a =l add %p, %ao
+	%v =w loadw %a
+	%s2 =w add %s, %v
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret %s
+}
+
+export
+function l $evend(l %p, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @latch %i2
+	%s =l phi @start 0, @latch %s2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extsw %i
+	%ao =l mul %ax, 16
+	%a =l add %p, %ao
+	%v =l loadl %a
+	%s2 =l add %s, %v
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret %s
+}
+
+export
+function w $cplx(l %p, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @latch %i2
+	%s =w phi @start 0, @latch %s2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extsw %i
+	%ao =l mul %ax, 8
+	%a =l add %p, %ao
+	%b =l add %a, 4
+	%v =w loadw %a
+	%u =w loadw %b
+	%t =w mul %u, 3
+	%w =w sub %v, %t
+	%s2 =w add %s, %w
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret %s
+}
+
+export
+function w $bytes(l %p, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @latch %i2
+	%s =w phi @start 0, @latch %s2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extsw %i
+	%ao =l mul %ax, 1
+	%a =l add %p, %ao
+	%v =w loadub %a
+	%s2 =w add %s, %v
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret %s
+}
+
+export
+function l $shorts(l %p, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @latch %i2
+	%s =l phi @start 0, @latch %s2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extsw %i
+	%ao =l mul %ax, 2
+	%a =l add %p, %ao
+	%v =w loadsh %a
+	%x =l extsw %v
+	%s2 =l add %s, %x
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret %s
+}
+
+export
+function w $down(l %p, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start %n, @latch %i2
+	%s =w phi @start 0, @latch %s2
+	%c =w csgtw %i, -1
+	jnz %c, @body, @end
+@body
+	%ax =l extsw %i
+	%ao =l mul %ax, 4
+	%a =l add %p, %ao
+	%v =w loadw %a
+	%t =w mul %v, %i
+	%s2 =w add %s, %t
+	jmp @latch
+@latch
+	%i2 =w sub %i, 1
+	jmp @head
+@end
+	ret %s
+}
+
+export
+function $widen(l %p, l %q, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @latch %i2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extsw %i
+	%ao =l mul %ax, 4
+	%a =l add %p, %ao
+	%bx =l extsw %i
+	%bo =l mul %bx, 8
+	%b =l add %q, %bo
+	%v =w loadw %a
+	%d =d swtof %v
+	stored %d, %b
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret
+}
+
+export
+function $narrow(l %p, l %q, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @latch %i2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extsw %i
+	%ao =l mul %ax, 4
+	%a =l add %p, %ao
+	%bx =l extsw %i
+	%bo =l mul %bx, 1
+	%b =l add %q, %bo
+	%v =w loadw %a
+	storeb %v, %b
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret
+}
+
+export
+function $pick(l %m, l %p, l %q, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @latch %i2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%zx =l extsw %i
+	%zo =l mul %zx, 4
+	%z =l add %m, %zo
+	%ax =l extsw %i
+	%ao =l mul %ax, 4
+	%a =l add %p, %ao
+	%bx =l extsw %i
+	%bo =l mul %bx, 4
+	%b =l add %q, %bo
+	%k =w loadw %z
+	jnz %k, @y, @latch
+@y
+	%v =w loadw %a
+	%w =w add %v, 1
+	storew %w, %b
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret
+}
+
+export
+function $pickd(l %m, l %p, l %q, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start 0, @latch %i2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%zx =l extsw %i
+	%zo =l mul %zx, 8
+	%z =l add %m, %zo
+	%ax =l extsw %i
+	%ao =l mul %ax, 8
+	%a =l add %p, %ao
+	%bx =l extsw %i
+	%bo =l mul %bx, 8
+	%b =l add %q, %bo
+	%k =d loadd %z
+	%j =w cltd %k, d_0
+	jnz %j, @y, @latch
+@y
+	%v =d loadd %a
+	%w =d mul %v, d_3
+	stored %w, %b
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret
+}
+
+export
+function $wraps(l %p, w %f, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start %f, @latch %i2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extuw %i
+	%ao =l mul %ax, 4
+	%a =l add %p, %ao
+	storew %i, %a
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret
+}
+
+export
+function $wrapu(l %p, w %f, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start %f, @latch %i2
+	%c =w cultw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extsw %i
+	%ao =l mul %ax, 4
+	%a =l add %p, %ao
+	storew %i, %a
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret
+}
+
+export
+function $wrapo(l %p, w %f, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start %f, @body %i2
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%j =w sub %i, 9
+	%jx =l extsw %j
+	%jo =l mul %jx, 4
+	%a =l add %p, %jo
+	%v =w loadw %a
+	%w =w add %v, 1
+	%ix =l extsw %i
+	%io =l mul %ix, 4
+	%b =l add %p, %io
+	storew %w, %b
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret
+}
+
+# >>> driver
+# #define _GNU_SOURCE
+# #include <stdio.h>
+# #include <string.h>
+# #include <sys/mman.h>
+# int even(int *, int), cplx(int *, int), bytes(unsigned char *, int), down(int *, int);
+# long evend(long *, int), shorts(short *, int);
+# void widen(int *, double *, int), narrow(int *, char *, int), pick(int *, int *, int *, int), pickd(double *, double *, double *, int);
+# void wrapo(int *, int, int), wraps(int *, int, int), wrapu(int *, unsigned, unsigned);
+# enum { P = 65536 };
+# static char *map(size_t n, int how) { return mmap(0, n, how, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); }
+# static char *end(char fill) { char *p = map(2 * P, PROT_READ | PROT_WRITE); memset(p, fill, P); mprotect(p + P, P, PROT_NONE); return p + P; }
+# static char *begin(char fill) { char *p = map(2 * P, PROT_READ | PROT_WRITE); memset(p + P, fill, P); mprotect(p, P, PROT_NONE); return p + P; }
+# static int bad;
+# #define CK(x) if (!(x)) bad = 1, printf("wrong: %s, n = %d\n", #x, n)
+# int main(void) {
+#   char *e = end(1), *b = begin(1), *q = end(0);
+#   for (int n = 1; n < 70; n++) {
+#     int w = 0x01010101;
+#     CK(even((int *)e - (2 * n - 1), n) == n * w);
+#     CK(evend((long *)e - (2 * n - 1), n) == n * 0x0101010101010101l);
+#     CK(cplx((int *)e - 2 * n, n) == (int)(-2u * n * w));
+#     CK(bytes((unsigned char *)e - n, n) == n);
+#     CK(shorts((short *)e - n, n) == n * 0x101);
+#     CK(down((int *)b, n) == (int)(w * (unsigned)(n * (n + 1) / 2)));
+#     CK(down((int *)e - n - 1, n) == (int)(w * (unsigned)(n * (n + 1) / 2)));
+#     widen((int *)e - n, (double *)q - n, n);
+#     CK(((double *)q)[-1] == w && ((double *)q)[-n] == w);
+#     narrow((int *)e - n, q - n, n);
+#     CK(q[-1] == 1 && q[-n] == 1);
+#   }
+#   int m[100];
+#   double md[100];
+#   /* the first 32 elements are read from a page that is not there and written to one that is only read */
+#   for (int k = 0; k < 100; k++) m[k] = k >= 32 && k % 3 != 0, md[k] = k >= 32 && k % 3 != 0 ? -1 : k % 2 ? 1 : 0.0 / 0.0;
+#   char *from = begin(1), *to = map(2 * P, PROT_READ | PROT_WRITE);
+#   memset(to, 1, 2 * P);
+#   mprotect(to, P, PROT_READ);
+#   for (int n = 33; n < 100; n++) {
+#     pick(m, (int *)from - 32, (int *)(to + P) - 32, n);
+#     for (int k = 0; k < 100; k++) CK(((int *)(to + P))[k - 32] == (m[k] && k < n ? 0x01010102 : 0x01010101));
+#   }
+#   double one = *(double *)from;
+#   for (int n = 33; n < 100; n++) {
+#     memset(to + P, 1, P);
+#     pickd(md, (double *)from - 32, (double *)(to + P) - 32, n);
+#     for (int k = 0; k < 100; k++) CK(((double *)(to + P))[k - 32] == (m[k] && k < n ? one * 3 : one));
+#   }
+#   char *big = map(5ul << 32, PROT_READ | PROT_WRITE);
+#   int n = 0;
+#   if (big != MAP_FAILED) {
+#     int *a = (int *)big;
+#     wraps(a, -20, 20);
+#     CK(a[0] == 0 && a[19] == 19 && a[20] == 0 && a[(1ul << 32) - 1] == -1 && a[(1ul << 32) - 20] == -20 && a[(1ul << 32) - 21] == 0);
+#     wraps(a, -90, -50);   /* all of them are 4 GB on */
+#     for (long k = 50; k <= 90; k++) CK(a[(1ul << 32) - k] == (k > 50 ? -k : 0));
+#     a = (int *)(big + (1ul << 33) + (1ul << 32));
+#     wrapu(a, 0x7ffffff0u, 0x80000010u);
+#     CK(a[0x7fffffff] == 0x7fffffff && a[0x7ffffff0] == 0x7ffffff0 && a[-0x7fffffffl - 1] == (int)0x80000000 && a[-0x7ffffff1l] == (int)0x8000000f && a[-0x7ffffff0l] == 0);
+#     wrapu(a, 0x80000100u, 0x80000140u);
+#     CK(a[-0x80000000l + 0x100] == (int)0x80000100 && a[-0x80000000l + 0x13f] == (int)0x8000013f);
+#     /* i - 9 wraps in the first iterations: from the other end of the array */
+#     wrapo(a, -0x7fffffff - 1, -0x7fffffff + 39);
+#     for (long k = 0; k < 40; k++) CK(a[k - 0x80000000l] == (k < 9 ? a[k - 9 + 0x80000000l] : a[k - 9 - 0x80000000l]) + 1);
+#     for (int k = 0; k < 60; k++) a[k] = k;
+#     wrapo(a, 9, 60);
+#     for (int k = 9; k < 60; k++) CK(a[k] == a[k - 9] + 1);
+#   }
+#   return bad;
+# }
+# <<<

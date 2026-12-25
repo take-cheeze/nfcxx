@@ -1,6 +1,7 @@
 # Local object cache for mrustc-monomir.sh. Cache the link inputs together,
 # leaving the actual link (including the current crate objects) to the driver.
 require "digest"
+require_relative "pathb-cg"
 
 FILES = %w[prog.o crates].freeze
 
@@ -106,12 +107,12 @@ end
 def key(tmp, src, compiler, std, assembler, args, cache = nil)
   return unless %w[MRUSTC_NFCC_KEEP MONOMIR_MIR_PATH PATHB_SSA_KEEP_QBE PATHB_SSA_TIMES
                    PATHB_SSA_REFORM_CHECK].all? { |var| ENV[var].to_s.empty? }
-  qbe = ENV.fetch("NFCXX_QBE", "build/qbe/qbe")
-  return unless File.executable?(qbe)
-  env = ENV.select { |k, _| k.start_with?("MRUSTC_", "PATHB_", "RUBY", "NFCXX_SSA_") }
+  generators = PathbCg.used
+  return unless generators.all? { |file| File.executable?(file) }
+  env = ENV.select { |k, _| k.start_with?("MRUSTC_", "PATHB_", "RUBY", "NFCXX_SSA_", "NFCXX_PATHB_C") }
   digest = SHA256.new
   digest << Marshal.dump([RUBY_DESCRIPTION, Dir.pwd, args, env.sort])
-  files = [assembler, qbe, __FILE__, "scripts/mrustc-monomir.sh",
+  files = [assembler, *generators, __FILE__, "scripts/mrustc-monomir.sh",
            "scripts/monomir-to-pathb.rb", "scripts/monomir-scalarize.rb", "scripts/monomir-loops.rb", "scripts/monomir-inline.rb", "scripts/monomir-drops.rb",
            "scripts/monomir-alloc.rb", "scripts/monomir-offset.rb",
            "scripts/monomir-vector.rb", "scripts/monomir-copies.rb", "scripts/monomir-loads.rb", "scripts/monomir-bytes.rb", "scripts/monomir-asm.rb",

@@ -131,6 +131,10 @@ Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved
 - `Arith/Affine.lean`: two layers `Σ w_k x_k + b` over the same inputs, each followed by `y * s + t` per channel. `near`
   decides whether their outputs are within a tolerance for every input in a box, or for every input (`near_correct`), in
   exact arithmetic. It is what a fusion of BatchNormalization, Mul or Add into a Conv or MatMul has to keep.
+- `Arith/Reach.lean`: how far apart two networks can be. A fact about one tensor of each is the range of its elements,
+  if known, and the greatest difference. `layer_holds` carries it through two layers with different constants, and
+  others through limits (`floorAt_holds`, `ceilAt_holds`), sums, maxima, means and choices of elements. The bound is
+  right (`within_holds`), not the least one: it grows with the weights of each layer.
 - `Arith/Graph.lean`: values of two graphs that are computed the same way. Someone else finds the numbering; `check`
   confirms it, and `same_value` says that values of one number are equal, whatever the operators do.
 - `Arith/Requant.lean`: the rescaling of an accumulator to its output type, `clamp (rint (fl (fl acc * m32)) + zy)`

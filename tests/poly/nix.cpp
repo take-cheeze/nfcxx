@@ -1,6 +1,7 @@
 // nfcpoly nix test: Nix expressions on nfcast-nix (lib/poly/nfcpoly_nix.cpp): values and what stays unevaluated, bound
 // functions, objects and variables, Nix functions called from C++, errors both ways, and (with TEST_AST, TEST_JS, ...) other
 // languages of the same Context. Exit status 0 when every check passes. Run by tests/poly/run.sh when POLY_LANGS has nix.
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <map>
@@ -58,6 +59,37 @@ int Vec3::live = 0;
 struct Oops : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+
+// what Nix no longer has goes while the context is open
+static void collector() {
+  Vec3::live = 0;
+  static int most;
+  most = 0;
+  Context ctx;
+  ctx.def_class<Vec3>("Vec3").ctor<double, double, double>().field("x", &Vec3::x).method("len2", &Vec3::len2);
+  ctx.bind_fn("look", +[](double d) { most = std::max(most, Vec3::live); return d; });
+  ctx.set("mine", Vec3(3, 4, 0));
+  Value f = ctx.eval_value("nix", "let v = Vec3 1 2 2; big = builtins.genList (x: x) 1000; in k: v.len2 null + k + builtins.length big");
+  Value lazy = ctx.eval_value("nix", "[ (Vec3 5 0 0).x (1 + 1) ]");
+  nfcast::nix::State& st = nix_state(ctx);
+  double sum = 0;
+  for (int i = 0; i < 300; i++)
+    sum += ctx.eval<double>("nix", "builtins.foldl' (a: k: look (a + (Vec3 k 0 0).x + builtins.length (builtins.genList (x: x) 100))) 0 (builtins.genList (x: x) 200)");
+  check(sum == 300 * (19900.0 + 20000), "a long loop");
+  check(st.collections > 3, "... was collected");
+  check(most < 60000 / 2, "... with its objects, " + std::to_string(most) + " at most");
+  // the engine clears nothing of the stack, so a few may stay
+  nix_collect(ctx);
+  check(Vec3::live < 100, "nix_collect: " + std::to_string(Vec3::live) + " objects are left");
+  check(st.liveBytes() < (std::size_t{1} << 20), "... and little memory");
+  check(f.execute(1.0).as<double>() == 1010, "a function that is held has its values");
+  check(lazy.as<std::vector<double>>() == std::vector<double>({5, 2}), "... and a list what is not evaluated");
+  check(ctx.eval<double>("nix", "mine.len2 null") == 25, "... and the context its names");
+  Value w = nix_wrap(ctx, nix_value(f));
+  f = Value();
+  nix_collect(ctx);
+  check(w.execute(2.0).as<double>() == 1011, "a value that was wrapped again");
+}
 
 static void values(Context& ctx) {
   check(ctx.eval<int>("nix", "1 + 2 * 3") == 7, "an integer");
@@ -278,6 +310,7 @@ int main() {
     kept = ctx.eval_value("nix", "x: x");
   }
   check(Vec3::live == 0, "the objects went with the context");
+  collector();
   check(error_of([&] { kept.execute(1); }) != "no error", "a function outlives its context, but cannot be called");
   std::printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;

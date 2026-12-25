@@ -2387,16 +2387,17 @@ void Fn::float_builtin(const std::string &name, const Node &x, const std::string
   std::vector<Node> args = tail(x, 3);
   if (dest.empty()) throw Refused(name + " has no value");
   if (static_cast<int>(args.size()) != e->n) throw Refused(name + " takes " + std::to_string(e->n) + " argument(s)");
-  if (!(ty.kind == "float" && type_size(ty) == 4)) throw Refused(name + " returns " + ty.kind + ", not a 32-bit float");
+  std::string op = e->op;
+  const int size = op.size() > 4 && op.compare(op.size() - 4, 4, ".f64") == 0 ? 8 : 4;
+  if (!(ty.kind == "float" && type_size(ty) == size)) throw Refused(name + " returns " + ty.kind + ", not a " + std::to_string(size * 8) + "-bit float");
   std::vector<std::string> regs_;
   for (const Node &a : args) {
     Operand o = operand(a);
-    if (!(o.ty.kind == "float" && o.ty.size == 4)) throw Refused(name + ": argument of type " + o.ty.kind);
+    if (!(o.ty.kind == "float" && o.ty.size == size)) throw Refused(name + ": argument of type " + o.ty.kind);
     regs_.push_back(reg_of(o.text, o.ty));
   }
   // exp and log are two instructions: expf(x) = 2^(x * log2(e)) and logf(x) = log2(x) * ln(2), with the scale in the f32
   // hex form (exact constants)
-  std::string op = e->op;
   const std::string ftz = g_fast_math ? ".ftz" : "";
   if (g_fast_math) {
     // -use_fast_math: the square root is approximate, and the approximate instructions flush subnormals

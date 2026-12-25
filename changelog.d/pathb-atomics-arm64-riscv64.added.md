@@ -1,0 +1,1 @@
+- Path B: on arm64 (Linux and macOS) and riscv64, atomic loads, stores, additions, exchanges and compare-exchanges of 4 and 8 bytes are written in place instead of calls of libatomic (loads and stores of 1 and 2 bytes too), and dense switches become jump tables.

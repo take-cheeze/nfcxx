@@ -7,8 +7,7 @@
 # (i386_regparm3), the one the kernel's real-mode code is built with. A case whose first line is `// NO-RUN` is only built
 # (code for real mode, say). The real-mode build (--m16) of every case is checked to assemble and to be 16-bit code
 # (objdump -m i8086 shows the operand size prefixes of .code16gcc).
-# Needs gcc with -m32 (the compiler only: no 32-bit libc), ld, objdump, the Path B harness (scripts/setup-pathb.sh) and QBE
-# (scripts/setup-qbe.sh). A host that cannot run 32-bit programs (no IA32 emulation) only builds: "skip run".
+# Needs gcc with -m32 (the compiler only: no 32-bit libc), ld, objdump and the Path B harness (scripts/setup-pathb.sh). A host that cannot run 32-bit programs (no IA32 emulation) only builds: "skip run".
 cd "$(dirname "$0")/../.."
 root=$PWD
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT

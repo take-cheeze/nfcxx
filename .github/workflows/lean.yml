@@ -2,9 +2,9 @@ name: lean
 
 # The Lean side of nfcxx (lean/, docs/notes/lean-pathb.md): lake checks the proofs and builds the tools with Lean's own
 # compiler; the Lean front end (lean/LeanPathB, tools/lean) compiles the same sources through Path B IR,
-# scripts/pathb-qbe-emit.rb and QBE; and the suites compare the two. Every suite skips (exit 77, or a SKIP line) when
+# scripts/pathb-qbe-emit.rb and tools/pathb-cg; and the suites compare the two. Every suite skips (exit 77, or a SKIP line) when
 # lean or lake is missing, so nothing ran them until this workflow installed the toolchain.
-# It needs elan (the toolchain is pinned in lean/lean-toolchain), QBE and Ruby, not EDG.
+# It needs elan (the toolchain is pinned in lean/lean-toolchain) and Ruby, not EDG.
 on:
   pull_request:
     paths:
@@ -14,6 +14,8 @@ on:
       - "tests/lean-pathb/**"
       - "scripts/lean-pathb-run.sh"
       - "scripts/pathb-qbe-emit.rb"
+      - "scripts/pathb-cg.rb"
+      - "tools/pathb-cg/**"
       - ".github/workflows/lean.yml"
   workflow_dispatch:
 
@@ -31,9 +33,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodule (QBE)
-        run: git submodule update --init --depth 1 3rd/qbe
-
       - name: Install Ruby, and the cross compilers the portable bundle is checked with
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
@@ -47,9 +46,6 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
           sh elan-init.sh -y --default-toolchain "$(cat lean/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-
-      - name: Build QBE
-        run: scripts/setup-qbe.sh
 
       - name: Proofs and tools (lake)
         working-directory: lean

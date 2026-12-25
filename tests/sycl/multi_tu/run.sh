@@ -17,7 +17,6 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 fail=0
 export EDG_BUILD=${EDG_BUILD:-$root/build/edg} EDG_BASE=${EDG_BASE:-$root/build/edg-base}
-[ -x "$root/build/qbe/qbe" ] || export NFCXX_BACKEND=${NFCXX_BACKEND:-gcc}
 
 # build BACKEND DIR SHIFT_SRC: the three objects of one variant in DIR
 build() {

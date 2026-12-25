@@ -1,0 +1,32 @@
+# When loadopt hoists a load of %dst into a loop preheader (il->type == LLoad),
+# chasing backward through `blit %src, %dst, 8` must not emit a fallback load
+# of %src at il: %src may have been overwritten between the blit and il.
+export function l $f() {
+@start
+	%src =l alloc8 8
+	%dst =l alloc8 8
+	call $set(l %src, l 42)
+	blit %src, %dst, 8
+	call $set(l %src, l 0)
+	jmp @loop
+@loop
+	%sum =l phi @start 0, @body %sum1
+	%v =l loadl %dst
+	%done =w ceql %v, 0
+	jnz %done, @exit, @body
+@body
+	%sum1 =l add %sum, 1
+	%v1 =l sub %v, 1
+	storel %v1, %dst
+	jmp @loop
+@exit
+	ret %sum
+}
+
+# >>> driver
+# extern long f(void);
+# void set(long *p, long v) { *p = v; }
+# int main() {
+#     return f() == 42 ? 0 : 1;
+# }
+# <<<
