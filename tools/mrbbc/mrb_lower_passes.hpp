@@ -4924,9 +4924,28 @@ void emit_case_word(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &
 }
 
 // The int register of mrbbc_case_str(subject, the String literal that `in` makes): 1, 0, or -1 for the call.
-std::string emit_case_str(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const std::string &subject) {
+// chr: the variable of a subject that may be left as its byte (CHR_LOCAL), or empty.
+std::string emit_case_str(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const std::string &subject,
+                          const std::string &chr) {
   const std::string &bytes = pool_at(irep, in.args.at(1), in.pc).s;
   const std::string got = c.fresh();
+  if (!chr.empty()) {
+    const std::string lazy = c.fresh(), call = c.fresh();
+    c.line("(let " + got + " int (const int 0))");
+    c.line("(let " + lazy + " bool (ne int " + chr + " (const int -1)))");
+    c.line("(if " + lazy + " (then");
+    if (bytes.size() == 1) {
+      const std::string b = c.fresh(), hit = c.fresh();
+      c.line("(let " + b + " int (and int " + chr + " (const int 255)))");
+      c.line("(let " + hit + " bool (eq int " + b + " (const int " + num(static_cast<unsigned char>(bytes[0])) + ")))");
+      c.line("(if " + hit + " (then (set " + got + " (const int 1))))");
+    }
+    c.line(") (else");
+    c.line("(let " + call + " int (call int &\"mrbbc_case_str\" " + subject + " @\"" + string_data(sh, bytes) + "\" (const long " +
+           num(static_cast<long long>(bytes.size())) + ")))");
+    c.line("(set " + got + " " + call + ")))");
+    return got;
+  }
   c.line("(let " + got + " int (call int &\"mrbbc_case_str\" " + subject + " @\"" + string_data(sh, bytes) + "\" (const long " +
          num(static_cast<long long>(bytes.size())) + ")))");
   return got;
