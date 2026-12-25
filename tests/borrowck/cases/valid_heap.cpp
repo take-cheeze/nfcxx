@@ -1,4 +1,7 @@
 // Programs that release heap memory and are right: nothing is reported (the walk of --heap-use, docs/notes/pathb-borrowck.md).
+#include <algorithm>
+#include <map>
+#include <string>
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
@@ -137,8 +140,26 @@ static int lists(int n) {
   return s + static_cast<int>(l.size());
 }
 
+// A container reached through a reference into another one, that an erase or insert changes: the reference is still good.
+static int nested(const std::string &k) {
+  std::map<std::string, std::vector<std::string>> m;
+  m[k].push_back(k);
+  std::vector<std::string> &cs = m[k];
+  cs.erase(cs.begin(), cs.end());
+  cs.push_back(k);
+  cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const std::string &c) { return c != k; }), cs.end());
+  cs.push_back(k);
+  std::vector<std::vector<int>> rows(2);
+  std::vector<int> &row = rows[1];
+  row.push_back(1);
+  row.insert(row.begin(), 2);
+  row.erase(row.begin());
+  row.push_back(3);
+  return static_cast<int>(cs.size() * 10 + row.size());
+}
+
 int main() {
   int s = list(4) + again(2) * 3 + owned(1, true) + owned(2, false) + by_reference(5) + member(6) + jumps(3) + unique(1) + through(4) +
-          shared(9) + from_this(3) + thrown(2) + grown(8) + lists(1);
-  return s == 170 ? 0 : 1;
+          shared(9) + from_this(3) + thrown(2) + grown(8) + lists(1) + nested("a");
+  return s == 192 ? 0 : 1;
 }

@@ -7082,10 +7082,22 @@ class LocalLifetime
         next unless roots[loan[0]] && loan[1] != 'addr' && !named[id] && (state['loan:' + id] || []).include?('active')
         ended << id
       end
+      # The container itself may be reached by a reference that holds a loan (`auto &v = m[k]; v.erase(v.begin());`): that loan, of
+      # what holds the container, goes on. Its elements' memory is no place of its own, so an iterator into it holds the same loan,
+      # and a kept one is not reported.
+      receiver = {}
+      resolved.each_with_index do |(m, _t, _places), index|
+        next if m != 'write' || positions.include?(index) || !args[index].is_a?(String)
+        (state['value:' + args[index]] || []).each do |v|
+          b = base_origin(v)
+          id = owned_loan(b) || (b.start_with?('loan:') ? b[5..-1] : nil)
+          ([id] + (@ancestors[id] || [])).each { |l| receiver[l] = true } if id
+        end
+      end
       ended.uniq.each do |id|
         next if contract_loan?(id)
         ([id] + @ancestors[id]).each do |l|
-          next if contract_loan?(l) || !(state['loan:' + l] || []).include?('active')
+          next if receiver[l] || contract_loan?(l) || !(state['loan:' + l] || []).include?('active')
           state['loan:' + l] = state['loan:' + l].map { |t| t == 'active' ? 'inferred-ended' : t }.uniq.sort
           invalidate_pointers(state, ['loan:' + l], 'expired:' + l)
         end

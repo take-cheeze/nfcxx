@@ -4256,7 +4256,9 @@ first-party files none. `tests/borrowck/cases/valid_cxx.cpp` and `opaque_ok.cpp`
   the object (`p = std::string(...).c_str();`), a `std::vector` or `std::string` member that moves or drops the elements (`push_back`,
   `insert`, `reserve`, `assign`, `=` ...), or a `clear()` of any container. A function that also calls `reserve` or `pop_back` may push
   without a move, and reports only its one `reserve`. A pointer kept from before `erase`, `resize`, `swap` or `pop_back`, or across a
-  function of the program that grows the vector, is missed.
+  function of the program that grows the vector, is missed. So
+  is an iterator kept across `erase` or `insert` of a container that is an element of another one (`auto &v = m[k];`): it holds the
+  same loan as the reference, which goes on.
 - **An argument that a callee writes, or may** (`int n; in >> n;`) needs no value before the call. A callee that reads it first is missed.
 - **A struct filled in part** may be passed, and `memcpy` of a struct reads its padding: an error is a struct with no byte set.
 - **A write through a pointer to const** is no lifetime error in C++. The rule still holds while a summary is checked, where it tells a
