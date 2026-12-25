@@ -984,6 +984,8 @@ struct Ctx {
   int recv_m = -1;                 // the method number that send binds to with no lookup
   int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
   int send_maybe = 0;              // NIL_SPLIT: that kind, when the receiver is nil or a value of it (0: no such fact)
+  int send_site = 0;               // ARRAY_ELEMS: 1 when the receiver is an Array the flow follows everywhere, 2 a Hash (type_facts)
+  const std::vector<std::map<std::uint32_t, int>> *site_regs = nullptr;  // type_facts' sites, by instruction
   const std::map<std::uint32_t, int> *site_facts = nullptr;  // the facts at the current send
   const std::vector<std::map<std::uint32_t, int>> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
@@ -1397,6 +1399,9 @@ struct ArraySites {
   // a class's Arrays and Hashes of other sites stored in it, which stay followed while nothing reads its elements (shown)
   std::vector<std::vector<int>> inner;
   std::vector<bool> shown;
+  // a class one of whose Arrays may be where the flow does not follow it (arrs_lose). One that is not has every use of its
+  // Arrays in the flow's view, also when a store of no known kind left elem with nothing.
+  std::vector<bool> escaped;
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> site;
   std::map<const mrb::Irep *, std::vector<std::vector<bool>>> live;  // (type_facts_raw: the registers read later, by instruction)
   // BLOCK_UPVARS: (a block given to a builtin that runs it at once, a register of the body it is in) -> the register's kind
@@ -1404,6 +1409,9 @@ struct ArraySites {
   // time, which hold no site's Array or Hash
   std::map<std::pair<const mrb::Irep *, std::uint32_t>, int> upval;
   std::set<std::pair<const mrb::Irep *, std::uint32_t>> unsafe_regs;
+  // above 0 while a join only works out a fact (flow_result, flow_ivar): a site's Array met with another kind there is not
+  // lost by the join. type_flow_prepare's arrives sees to it, which knows what reads the result.
+  int quiet = 0;
   // a name an alias makes or copies -> the scopes of those aliases ("*": a body that is no class's or module's own)
   std::map<std::string, std::set<std::string>> alias_scopes;
   // MRBBC_FLOW_STATS: where the flow is (a body, a pc, an opcode's name), and where each class was lost first
@@ -1412,6 +1420,7 @@ struct ArraySites {
   long pc = -1;
   std::string op;
   std::map<int, std::tuple<const mrb::Irep *, long, std::string>> why;
+  std::map<int, std::tuple<const mrb::Irep *, long, std::string>> why_escaped;
 };
 ArraySites g_arrs;
 bool g_array_elems = true;  // LowerOptions::array_elems
@@ -1447,6 +1456,7 @@ int arrs_site(const mrb::Irep &irep, std::size_t pc, bool hash = false) {
   g_arrs.hash.push_back(hash);
   g_arrs.inner.emplace_back();
   g_arrs.shown.push_back(false);
+  g_arrs.escaped.push_back(false);
   g_arrs.site[{&irep, pc}] = s;
   return kTyArrS + s;
 }
@@ -1465,6 +1475,11 @@ void arrs_lose(int k) {
   const int c = arrs_class(k);
   if (c < 0 || g_arrs.frozen) return;
   arrs_show(k);
+  if (!g_arrs.escaped[static_cast<std::size_t>(c)]) {
+    g_arrs.escaped[static_cast<std::size_t>(c)] = true;
+    ++g_arrs.changed;
+    if (g_arrs.stats) g_arrs.why_escaped[c] = {g_arrs.at, g_arrs.pc, g_arrs.op};
+  }
   if (g_arrs.elem[static_cast<std::size_t>(c)] == kTyNone) return;
   g_arrs.elem[static_cast<std::size_t>(c)] = kTyNone;
   ++g_arrs.changed;
@@ -1515,19 +1530,23 @@ int arrs_join(int a, int b) {
       std::vector<int> &into = g_arrs.inner[static_cast<std::size_t>(ca)];
       const std::vector<int> from = g_arrs.inner[static_cast<std::size_t>(cb)];
       into.insert(into.end(), from.begin(), from.end());
+      g_arrs.escaped[static_cast<std::size_t>(ca)] = g_arrs.escaped[static_cast<std::size_t>(ca)] || g_arrs.escaped[static_cast<std::size_t>(cb)];
       const bool shown = g_arrs.shown[static_cast<std::size_t>(ca)] || g_arrs.shown[static_cast<std::size_t>(cb)];
       g_arrs.shown[static_cast<std::size_t>(ca)] = false;
       if (shown) arrs_show(kTyArrS + ca);
     }
     if (g_arrs.stats && g_arrs.why.count(cb) != 0 && g_arrs.why.count(ca) == 0) g_arrs.why[ca] = g_arrs.why[cb];
+    if (g_arrs.stats && g_arrs.why_escaped.count(cb) != 0 && g_arrs.why_escaped.count(ca) == 0) g_arrs.why_escaped[ca] = g_arrs.why_escaped[cb];
     g_arrs.elem[static_cast<std::size_t>(ca)] = e;
     ++g_arrs.changed;
     return kTyArrS + ca;
   }
   // (a site's and a plain one of its kind are the plain kind)
   const int pa = ca >= 0 ? arrs_plain(a) : a, pb = cb >= 0 ? arrs_plain(b) : b;
-  arrs_lose(a);
-  arrs_lose(b);
+  if (g_arrs.quiet == 0) {
+    arrs_lose(a);
+    arrs_lose(b);
+  }
   return pa == pb ? pa : static_cast<int>(kTyNone);
 }
 // k without nil: kTyBot for nil itself

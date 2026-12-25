@@ -540,6 +540,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && !x.empty()) {
       const auto &tym = *oc.maybe_facts;
       if (const auto mb = tym[idx].find(x[0]); mb != tym[idx].end()) c.send_maybe = mb->second;
+      const auto &tys = *oc.site_regs;
+      c.send_site = 0;
+      if (const auto st = tys[idx].find(x[0]); st != tys[idx].end()) c.send_site = st->second;
     }
     // Call facts run second: recv_direct binds the one method with no lookup, and facts only narrow a candidate set.
     if (c.recv_pc == SIZE_MAX && c.new_pc == SIZE_MAX) call_facts_send_prepare(c, sh, in, tyf[idx]);
@@ -5662,10 +5665,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
   }
-  TypeFacts tym;
+  TypeFacts tym, tys;
   const TypeFacts tyf =
-      type_facts(irep, insns, no_complex, &ver.facts, sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr, &tym);
+      type_facts(irep, insns, no_complex, &ver.facts, sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr, &tym, &tys);
   oc.maybe_facts = &tym;
+  oc.site_regs = &tys;
   auto ty_of = [&](std::size_t idx, std::uint32_t r) {
     const auto it = tyf[idx].find(r);
     return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;

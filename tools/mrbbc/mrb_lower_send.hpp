@@ -504,12 +504,14 @@ void emit_struct_kwinit(Ctx &c, const Shared &sh, unsigned a) {
 void call_facts_send_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts);
 // Whether a send of name to a value the facts prove of a core class itself is the builtin's alone: a builtin's name that the
 // program or a native defines too (else the send is the builtin's as it is), on no core class
-bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+// site: 1 for an Array, 2 for a Hash every use of which the flow follows (ARRAY_ELEMS): no method was defined on the value
+// itself, and only what is above its class can answer.
+bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk, int site = 0) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || k != 0 || n == 15 || has_blk) return false;
   if (!mruby_builtin_name(name) || sh.top.count(name) != 0) return false;
   const bool native = sh.native_names.count(name) != 0;
   if (native ? !g_no_core_natives || g_no_sym_names : sh.defined.count(name) == 0) return false;
-  return core_program_free(sh, name, native, true);
+  return core_program_free(sh, name, native, true, site == 1 ? "Array" : site == 2 ? "Hash" : nullptr);
 }
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
@@ -517,7 +519,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // result that may be nil). One test of nil, then the send as the kind alone lowers it; nil takes the send as it was.
   if (c.send_maybe != kTyNone && c.site_facts != nullptr && mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 &&
       (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.args.at(0) == a && !g_module_mode && c.vcall == nullptr &&
-      !stk_has_site(c) && !esc_has_site(c) && !c.fret_meth && !c.fret_acc && c.spec_name != name && !c.core_first &&
+      !stk_has_site(c) && !esc_has_site(c) && c.spec_name != name && !c.core_first &&
       !c.core_first_rest && !c.no_recv_guard && c.typed_pc != in.pc && c.recv_pc != in.pc && c.new_pc != in.pc &&
       c.exact_arr_pc != in.pc && (c.kind == Kind::Method || c.kind == Kind::Block)) {
     const int kind = c.send_maybe;
@@ -533,9 +535,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     };
     prepare(with);
     std::vector<std::string> classes;
-    const bool gains = c.recv_pc == in.pc || c.typed_pc == in.pc || c.exact_arr_pc == in.pc ||
-                       (!guard_table_mode() && proven_arm(sh, kind, name, n, classes) >= 0) ||
-                       (ty_exact_core(kind) && exact_core_send(sh, name, n, k, has_blk));
+    // (a site that asks a method of the program for an unboxed Float asks in that method's branch only: the builtin's arm
+    // leaves its value in the register as the lookup's miss does, so only that arm is taken there)
+    const bool fret = c.fret_meth || c.fret_acc;
+    const bool core = ty_exact_core(kind) && exact_core_send(sh, name, n, k, has_blk, c.send_site);
+    const bool gains = core || (!fret && (c.recv_pc == in.pc || c.typed_pc == in.pc || c.exact_arr_pc == in.pc ||
+                                          (!guard_table_mode() && proven_arm(sh, kind, name, n, classes) >= 0)));
     prepare(without);
     if (gains) {
       const std::string nil = is_nil(c, c.reg(a));
@@ -551,11 +556,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       return;
     }
   }
-  const bool plain_send = mode == SendMode::kDirect && !has_blk && k == 0 && n != 15 && !g_module_mode &&
-                          (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.args.at(0) == a && c.vcall == nullptr &&
-                          !stk_has_site(c) && !esc_has_site(c) && !c.fret_meth && !c.fret_acc && c.typed_pc != in.pc &&
-                          c.recv_pc != in.pc && c.new_pc != in.pc && c.exact_arr_pc != in.pc &&
-                          (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0);
+  const bool core_send = mode == SendMode::kDirect && !has_blk && k == 0 && n != 15 && !g_module_mode &&
+                         (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.args.at(0) == a && c.vcall == nullptr &&
+                         !stk_has_site(c) && !esc_has_site(c) && c.typed_pc != in.pc && c.recv_pc != in.pc &&
+                         c.new_pc != in.pc && c.exact_arr_pc != in.pc &&
+                         (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0);
+  const bool plain_send = core_send && !c.fret_meth && !c.fret_acc;
   // the builtin of a name neither the program nor a native defines, in place: nil? of any value, ~ of a small integer
   // (the word of ~v is minus the word of v)
   if (plain_send && n == 0 && word_layout() && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
@@ -580,7 +586,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // EXACT_CORE_SEND: the facts prove the receiver a value of a core class itself (an Array literal's, a String's, an
   // Integer), which no method of the program answers: the builtin, with no lookup. (A form the builtin's lowering refuses
   // stays the send it was.)
-  if (plain_send && !c.core_first && !c.core_first_rest && ty_exact_core(c.send_fact) && exact_core_send(sh, name, n, k, has_blk)) {
+  if (core_send && !c.core_first && !c.core_first_rest && ty_exact_core(c.send_fact) &&
+      exact_core_send(sh, name, n, k, has_blk, c.send_site)) {
     const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
     const bool guard = c.no_recv_guard;
     bool ok = true;

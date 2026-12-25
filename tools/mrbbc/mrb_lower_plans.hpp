@@ -2527,9 +2527,13 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   };
   scan(irep);
   // ARRAY_ELEMS: while the sites' kinds are being found, a kind dropped from a register that is read later loses its site.
-  // (A body with handlers is not followed: every site seen in it is lost, below.)
+  // (MRBBC_FLOW_STATS: which of the rules below lost a site, by its number in this function)
+  auto arrs_lose_in = [&](int k, int rule) {
+    if (g_arrs.stats) g_arrs.op = "facts, rule " + std::to_string(rule);
+    arrs_lose(k);
+  };
   const bool arrs = g_arrs.on && !g_arrs.frozen;
-  const std::vector<std::vector<bool>> *alive = arrs && irep.catches.empty() ? &arrs_liveness(irep, insns) : nullptr;
+  const std::vector<std::vector<bool>> *alive = arrs ? &arrs_liveness(irep, insns) : nullptr;
   auto arrs_live = [&](std::size_t j, std::uint32_t r) {
     return alive == nullptr || r >= (*alive)[j].size() || (*alive)[j][r];
   };
@@ -2612,10 +2616,10 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       // (what the join below does not see: a kind of f the target drops, or never had)
       for (const auto &e : f) {
         if (arrs_class(e.second) >= 0 && arrs_live(j, e.first) && (force || (reached[j] && in_facts[j].count(e.first) == 0)))
-          arrs_lose(e.second);
+          arrs_lose_in(e.second, 1);
       }
       for (const auto &e : in_facts[j]) {
-        if (force && reached[j] && arrs_class(e.second) >= 0 && arrs_live(j, e.first)) arrs_lose(e.second);
+        if (force && reached[j] && arrs_class(e.second) >= 0 && arrs_live(j, e.first)) arrs_lose_in(e.second, 2);
       }
     }
     if (!reached[j]) {
@@ -2648,7 +2652,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       for (std::uint32_t r : captured) f.erase(r);
     };
     auto arrs_lose_all = [&] {
-      for (const auto &e : f) arrs_lose(e.second);
+      for (const auto &e : f) arrs_lose_in(e.second, 3);
     };
     auto forget_from = [&](std::uint32_t r0) {
       f.erase(f.lower_bound(r0), f.end());
@@ -2873,7 +2877,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       }
     } else if (in.op == mrb::OP_KEY_P) {
       f[a] = kTyBool;
-    } else if (in.op == mrb::OP_KEYEND) {
+    } else if (in.op == mrb::OP_KEYEND || in.op == mrb::OP_RAISEIF) {
+    } else if (in.op == mrb::OP_EXCEPT) {
+      f.erase(a);  // (the exception, into R[a])
+    } else if (in.op == mrb::OP_RESCUE) {
+      f[in.args.at(1)] = kTyBool;  // (R[b] = whether the exception R[a] is one of the class R[b])
     } else {
       if (arrs) arrs_lose_all();
       f.clear();
@@ -2927,7 +2935,18 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       shared.insert(it->second);
     for (std::size_t i = 0; i < n; ++i) {
       for (const auto &e : in_facts[i]) {
-        if (arrs_class(e.second) >= 0 && (alive == nullptr || shared.count(e.first) != 0)) arrs_lose(e.second);
+        if (arrs_class(e.second) >= 0 && shared.count(e.first) != 0) arrs_lose_in(e.second, 4);
+      }
+    }
+    // a handler starts with nothing proved: what it may read of the registers of its range holds its Array unseen
+    for (const mrb::Catch &h : irep.catches) {
+      const auto to = index.find(h.target);
+      if (to == index.end()) continue;
+      for (std::size_t i = 0; i < n; ++i) {
+        if (insns[i].pc < h.begin || insns[i].pc >= h.end) continue;
+        for (const auto &e : in_facts[i]) {
+          if (arrs_class(e.second) >= 0 && arrs_live(to->second, e.first)) arrs_lose_in(e.second, 5);
+        }
       }
     }
   }
@@ -2937,11 +2956,22 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
 
 // The facts the lowering reads: no register that may hold nil has one
 // maybe: the kinds of the registers that hold nil or a value of one kind (NIL_SPLIT reads them)
+// sites: the registers that hold (or nil) an Array (1) or a Hash (2) of a site none of whose values left the flow's view
 TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex,
                      const VerFacts *ver = nullptr, const std::map<std::uint32_t, int> *seed = nullptr,
-                     TypeFacts *maybe = nullptr) {
+                     TypeFacts *maybe = nullptr, TypeFacts *sites = nullptr, TypeFacts *raw = nullptr) {
   TypeFacts out = type_facts_raw(irep, insns, no_complex, ver, seed, nullptr);
+  if (raw != nullptr) *raw = out;  // (as type_facts_raw has them: seed_extras)
   if (maybe != nullptr) maybe->assign(out.size(), {});
+  if (sites != nullptr) {
+    sites->assign(out.size(), {});
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      for (const auto &e : out[i]) {
+        const int c = arrs_class(e.second);
+        if (c >= 0 && !g_arrs.escaped[static_cast<std::size_t>(c)]) (*sites)[i][e.first] = arrs_is_hash(e.second) ? 2 : 1;
+      }
+    }
+  }
   for (std::size_t i = 0; i < out.size(); ++i) {
     std::map<std::uint32_t, int> &f = out[i];
     for (auto it = f.begin(); it != f.end();) {
@@ -2957,6 +2987,15 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     }
   }
   return out;
+}
+
+// What a loop's copy starts with beside the facts the lowering reads (seed): the kinds of raw that type_facts leaves out, a
+// value that may be nil and a site's Array or Hash, so that NIL_SPLIT and ARRAY_ELEMS hold in the copy as in the loop
+void seed_extras(std::map<std::uint32_t, int> &seed, const std::map<std::uint32_t, int> &raw) {
+  for (const auto &e : raw) {
+    if (seed.count(e.first) == 0 && e.second != kTyBot && e.second != kTyNone && (ty_has_nil(e.second) || arrs_class(e.second) >= 0))
+      seed[e.first] = e.second;
+  }
 }
 
 // Whether a block of the body returns from it (`xs.each { |x| return x }`): the body's own returns are then not all of them
@@ -3438,6 +3477,24 @@ const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const
     uses[i] = in.op == mrb::OP_JMPUW || in.op == mrb::OP_KARG || in.op == mrb::OP_KEY_P || in.op == mrb::OP_KEYEND ? RegUse{}
                                                                                                                 : reg_use(in);
     if (in.op == mrb::OP_KARG || in.op == mrb::OP_KEY_P) uses[i].def.push_back(in.args.at(0));
+    // (a send to self reads its arguments, not the register its result goes to)
+    if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB)
+      uses[i].use.erase(std::remove(uses[i].use.begin(), uses[i].use.end(), in.args.at(0)), uses[i].use.end());
+    // (the handler's opcodes, which reg_use does not model)
+    if (in.op == mrb::OP_EXCEPT || in.op == mrb::OP_RESCUE || in.op == mrb::OP_RAISEIF) {
+      uses[i] = RegUse{};
+      if (in.op == mrb::OP_EXCEPT) uses[i].def = {in.args.at(0)};
+      if (in.op == mrb::OP_RAISEIF) uses[i].use = {in.args.at(0)};
+      if (in.op == mrb::OP_RESCUE) {
+        uses[i].use = {in.args.at(0), in.args.at(1)};
+        uses[i].def = {in.args.at(1)};
+      }
+    }
+    // (ADDILV's two registers after the local are the working space of the call it stands for: written, not read)
+    if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
+      uses[i].use = {in.args.at(0)};
+      uses[i].def = {in.args.at(0), in.args.at(1), in.args.at(1) + 1};
+    }
     auto edge = [&](std::size_t pc) {
       const auto it = at.find(pc);
       succ[i].push_back(it == at.end() ? n : it->second);
@@ -3456,10 +3513,31 @@ const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const
       succ[i].push_back(i + 1);
     }
   }
+  // (an instruction of a handler's range may go on at the handler)
+  for (const mrb::Catch &h : irep.catches) {
+    const auto to = at.find(h.target);
+    if (to == at.end()) continue;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (insns[i].pc >= h.begin && insns[i].pc < h.end) succ[i].push_back(to->second);
+    }
+  }
+  // (a register a block below reads or sets is read whenever that block runs: live everywhere)
+  std::vector<bool> shared(N, false);
+  std::function<void(const mrb::Irep &, std::uint32_t)> below = [&](const mrb::Irep &at_body, std::uint32_t depth) {
+    for (const mrb::Irep &child : at_body.reps) {
+      for (const mrb::Insn &in : decode_lowered(child)) {
+        if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(2) == depth && in.args.at(1) < N)
+          shared[in.args.at(1)] = true;
+      }
+      below(child, depth + 1);
+    }
+  };
+  below(irep, 0);
+  for (std::size_t i = 0; i <= n; ++i) live[i] = shared;
   for (bool changed = true; changed;) {
     changed = false;
     for (std::size_t i = n; i-- > 0;) {
-      std::vector<bool> s(N, false);
+      std::vector<bool> s = shared;
       for (const std::size_t j : succ[i]) {
         for (std::size_t r = 0; r < N; ++r) s[r] = s[r] || live[j][r];
       }
@@ -3467,7 +3545,7 @@ const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const
         s.assign(N, true);
       } else {
         for (const unsigned r : uses[i].def) {
-          if (r < N) s[r] = false;
+          if (r < N && !shared[r]) s[r] = false;
         }
         for (const unsigned r : uses[i].use) {
           if (r < N) s[r] = true;
@@ -3634,7 +3712,8 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
   for (std::size_t i = 0; i < n0; ++i) index[insns[i].pc] = i;
   // a specialized entry's parameters' facts (spec_call) hold here too
   const std::map<std::uint32_t, int> *pseed = sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr;
-  const TypeFacts gen = type_facts(irep, insns, no_complex, nullptr, pseed);
+  TypeFacts gen_raw;
+  const TypeFacts gen = type_facts(irep, insns, no_complex, nullptr, pseed, nullptr, nullptr, &gen_raw);
   auto fact = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
     const auto it = f.find(r);
     return it == f.end() ? static_cast<int>(kTyNone) : it->second;
@@ -3720,12 +3799,13 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
     }
     // the operator tests the facts at the copy take out (an operand proved a small integer or a Float there, not in the
     // original), with `cand` guarded (register -> kTySmall or kTyFlt)
-    TypeFacts tf;
+    TypeFacts tf, tf_raw;
     auto gain_of = [&](const std::map<std::uint32_t, int> &cand) {
       std::map<std::uint32_t, int> seed = gen[h];
       for (const auto &e : cand) seed[e.first] = e.second;
+      seed_extras(seed, gen_raw[h]);
       vf.seeds[c0] = seed;
-      tf = type_facts(irep, trial, no_complex, &vf, pseed);
+      tf = type_facts(irep, trial, no_complex, &vf, pseed, nullptr, nullptr, &tf_raw);
       int gain = 0;
       for (std::size_t k = h; k <= b; ++k) {
         for (std::uint32_t r : ver_operands(insns[k])) {
@@ -3856,6 +3936,7 @@ VerLoops ver_loops(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::Ins
         // what holds there: the fast copy's facts before the operator, and an Integer in its result (the runtime's
         // result of two Integers)
         std::map<std::uint32_t, int> at = tf[cidx(k)];
+        seed_extras(at, tf_raw[cidx(k)]);
         at[insns[k].args.at(0)] = kTyInt;
         if (insns[k].op == mrb::OP_ADDILV || insns[k].op == mrb::OP_SUBILV) at.erase(insns[k].args.at(1));
         vf.seeds[s0 + (k + 1 - h)] = std::move(at);
@@ -4044,7 +4125,7 @@ struct VerPlan {
   const mrb::Irep &irep;
   bool no_complex = false;
   const std::map<std::uint32_t, int> *pseed = nullptr;
-  TypeFacts gen;
+  TypeFacts gen, gen_raw;  // (gen_raw: as type_facts_raw has them, for seed_extras)
   std::size_t n0 = 0;      // the original instructions
   std::size_t copied = 0;  // the instructions the regions copied, at most 2 * n0 + 64
   std::size_t tried = 0;   // the plans whose facts were computed, at most 64
@@ -4139,12 +4220,13 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
   for (std::size_t k = p; k <= e; ++k) {
     if (ver_math(insns[k].op)) vf.exits.insert(cidx(k));
   }
-  TypeFacts tf;
+  TypeFacts tf, tf_raw;
   auto gain_of = [&](const std::map<std::uint32_t, int> &cand) {
     std::map<std::uint32_t, int> seed = gen[p];
     for (const auto &g : cand) seed[g.first] = g.second;
+    if (p < vp.gen_raw.size()) seed_extras(seed, vp.gen_raw[p]);
     vf.seeds[c0] = seed;
-    tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed);
+    tf = type_facts(irep, trial, vp.no_complex, &vf, vp.pseed, nullptr, nullptr, &tf_raw);
     int gain = 0;
     for (std::size_t k = p; k <= e; ++k) {
       for (std::uint32_t r : ver_operands(insns[k])) {
@@ -4306,6 +4388,7 @@ int ver_version(VerPlan &vp, std::vector<mrb::Insn> &insns, VerLoops &out, std::
       out.exit_to[cidx(k)] = slow[k + 1 - p].pc;
       out.exit_pcs.insert(slow[k + 1 - p].pc);
       std::map<std::uint32_t, int> fs = tf[cidx(k)];
+      seed_extras(fs, tf_raw[cidx(k)]);
       fs[insns[k].args.at(0)] = kTyInt;
       if (insns[k].op == mrb::OP_ADDILV || insns[k].op == mrb::OP_SUBILV) fs.erase(insns[k].args.at(1));
       vf.seeds[s0 + (k + 1 - p)] = std::move(fs);
@@ -4348,7 +4431,7 @@ VerLoops ver_regions(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::I
   }
   bool have_gen = false;
   auto need_gen = [&] {
-    if (!have_gen) vp.gen = type_facts(irep, insns, vp.no_complex, &out.facts, vp.pseed);
+    if (!have_gen) vp.gen = type_facts(irep, insns, vp.no_complex, &out.facts, vp.pseed, nullptr, nullptr, &vp.gen_raw);
     have_gen = true;
   };
   // the second guess of the loops of ver_loops' shape (its first guess is ver_loops')
