@@ -2561,6 +2561,11 @@ bool load_il(State& S, Version* v, std::string* err) {
     *err = v->so + " is not QBE IL (Path B refused the unit)";
     return false;
   }
+  // The generated code calls pow and an identity function through volatile pointers (nfct_pow_p, nfct_opq_p), so that no compiler
+  // evaluates the call. Path B writes their loads as `vload`, an operation of nfcxx's QBE (scripts/pathb-ssa-qbe.rb, VOLATILE_LOADS)
+  // that qbemir's parser does not know. For these two a plain load does the same here: MIR does not look into the data a pointer
+  // is loaded from, so the call stays a call. Any other volatile load is left as it is, and qbemir refuses the unit.
+  for (std::size_t p = il.find(" =l vload $nfct_"); p != std::string::npos; p = il.find(" =l vload $nfct_", p)) il.replace(p, 9, " =l loadl");
   if (!il_functions_return(il)) {
     *err = "a function of the unit never returns (MIR's inliner does not take one)";
     return false;
