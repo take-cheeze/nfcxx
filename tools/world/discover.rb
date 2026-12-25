@@ -22,6 +22,16 @@ module WorldDiscovery
     end
   end
 
+  # What an anonymous class or module finds a constant in, besides Object: the names of its ancestors, and the constants of those that
+  # have no name (itself among them). nil for one with a name, and for an object.
+  def self.anonymous_scope(receiver)
+    return unless Module === receiver && Module.instance_method(:name).bind_call(receiver).nil?
+
+    named, unnamed = Module.instance_method(:ancestors).bind_call(receiver).partition { |mod| Module.instance_method(:name).bind_call(mod) }
+    { 'ancestors' => named.map { |mod| Module.instance_method(:name).bind_call(mod) },
+      'constants' => unnamed.flat_map { |mod| Module.instance_method(:constants).bind_call(mod, false) }.map(&:to_s).uniq }
+  end
+
   # Where a file's load began: the file whose top level (its class and module bodies included) was running, and the lines of the
   # statements it was at, the outermost first (`module A` at 3, a constant that autoloads at 9: [3, 9]). A closed program's source
   # list cuts the file there. nil for the first load.
@@ -48,7 +58,8 @@ module WorldDiscovery
       next unless EVAL_CALLS.include?(event.method_id)
       if event.event == :c_call
         eval_calls << { 'method' => event.method_id, 'path' => event.path, 'line' => event.lineno,
-                        'receiver' => receiver_name(event.self), 'receiver_kind' => event.method_id == :instance_eval ? 'instance' : 'module' }
+                        'receiver' => receiver_name(event.self), 'receiver_kind' => event.method_id == :instance_eval ? 'instance' : 'module',
+                        'receiver_scope' => anonymous_scope(event.self) }
       elsif eval_calls.last && eval_calls.last['method'] == event.method_id
         eval_calls.pop
       end
@@ -67,7 +78,8 @@ module WorldDiscovery
         'text' => generated,
         'within' => generated ? nil : load_site(caller_locations),
         'receiver' => call && call['receiver'],
-        'receiver_kind' => call && call['receiver_kind']
+        'receiver_kind' => call && call['receiver_kind'],
+        'receiver_scope' => call && call['receiver_scope']
       }.compact
     end
     [calls, trace]

@@ -807,6 +807,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   };
   const bool io_open = (name == "popen" && n >= 1) || (name == "pipe" && n <= 2) || (name == "for_fd" && n >= 1 && !has_blk);
   const bool proc_fork = name == "fork" && n == 0 && k == 0;
+  // Process.fork where the program defines a fork on some class (a prelude's Thread.fork): Process's own method of the name when it
+  // has one, else the host's (mrbbc_fork_send)
+  if (mode == SendMode::kDirect && proc_fork && dispatch && (sh.host_const_recv == "Process" || sh.host_const_maybe == "Process")) {
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "ionil" + std::to_string(in.pc) + sfx);
+    c.line("(eval (call void &\"mrbbc_fork_send\" " + c.reg(a) + " " + blk + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
+    return;
+  }
   if (mode == SendMode::kDirect && ((io_open && host_const_is("IO")) || (proc_fork && host_const_is("Process")))) {
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "ionil" + std::to_string(in.pc) + sfx);
     sh.shadow.insert(name);
@@ -1416,7 +1425,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((n == 0 && k == 0 &&
         (name == "success?" || name == "exitstatus" || name == "exited?" || name == "signaled?" || name == "termsig" ||
          name == "stopped?" || name == "stopsig" || name == "coredump?" || name == "pid")) ||
-       (sh.host_const_recv == "Process" &&
+       (host_const_is("Process") &&
         ((name == "last_status" && n == 0 && k == 0) || ((name == "wait" || name == "waitpid" || name == "wait2") && n <= 2 && k == 0) ||
          (name == "spawn" && n >= 1))) ||
        (sh.host_const_recv == "Open3" && (name == "capture2" || name == "capture2e" || name == "capture3") && n >= 1));
@@ -1449,7 +1458,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
        (name == "binwrite" && n == 2) ||
-       (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
+       (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?" || name == "writable?")) ||
        name == "puts" || name == "print" || (name == "flush" && n == 0) || (name == "binmode" && n == 0) ||
        (name == "sync=" && n == 1) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
        // an open File's flock(op), fsync, fileno, tty?, stat, lstat and chmod(mode), and readline of a File.open's IO (not Kernel#readline)

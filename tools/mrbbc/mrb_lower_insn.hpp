@@ -329,6 +329,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &chr_make = std::get<127>(plans);
   auto &join_own = std::get<128>(plans);
   auto &str_arg = std::get<129>(plans);
+  auto &own_match = std::get<130>(plans);
+  auto &match_slot = std::get<131>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -405,6 +407,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       if (const auto lw = sh.lenient_why.find({&irep, in.pc}); lw != sh.lenient_why.end()) throw Refused(lw->second);
     }
     if (oc.esc != nullptr && esc.pre.count(idx) != 0) c.body << esc.pre.at(idx);
+    if (const auto m = own_match.find(in.pc); m != own_match.end() && idx >= lit_run_end && idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc) {
+      c.line("(eval (call void &\"" + std::string(m->second == 1 ? "mrbbc_match_hold" : "mrbbc_match_unhold") + "\" " + c.reg(match_slot) + "))");
+    }
     stk_pre(c, idx);
     // an operator the program defines at the top level is an Object method: the runtime's operator (mrbbc_binop) calls it
     // for the operands whose class has no operator of its own (nil, a Symbol, an object of a class of the program)
@@ -2159,8 +2164,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           bool builtin = false;  // a call of Kernel's own function: no lookup of self's method was opened
         } kernel_fallback{c, sh, name, {}};
-        // (itself, tap and then take no argument: a call with one is the program's method alone)
-        const bool own_args = (name == "itself" || name == "tap" || name == "then") && (n != 0 || k != 0);
+        // (itself, tap, then and fork take no argument, and spawn, system and exec one at least: any other call is the program's
+        // method alone)
+        const bool own_args = ((name == "itself" || name == "tap" || name == "then" || name == "fork") && (n != 0 || k != 0)) ||
+                              ((name == "spawn" || name == "system" || name == "exec") && n == 0);
         if (kernel_fallback_name(name) && !own_args && (sh.defined.count(name) != 0 || sh.native_names.count(name) != 0)) {
           const bool fallback_blk = in.op == mrb::OP_SSENDB;
           kernel_fallback.shadowed = sh.shadow.count(name) != 0;
@@ -2737,7 +2744,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (sh.defined.count(name) == 0 && k == 0 && n == 0 &&
             ((name == "tap") || (self_blk && (name == "then" || name == "yield_self" || name == "loop" || name == "instance_eval")))) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
-          lower_send(c, sh, in, name, x[0], n, k, self_blk);
+          // (loop is a private function of Kernel: a self call reaches it, and only one with a receiver is method_missing's)
+          lower_send(c, sh, in, name, x[0], n, k, self_blk,
+                     name == "loop" && sh.defined.count("method_missing") != 0 ? SendMode::kSelf : SendMode::kDirect);
           break;
         }
         // class_eval and the others of a program that defines a method of the name (CodeGenerator::MethodSet#class_eval): the
@@ -3232,6 +3241,23 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
+        }
+        // a class method of File or Dir (host_class_method) that a singleton method the program adds to the class calls bare
+        // (tmpdir's `def self.mktmpdir ... mkdir(path, 0700)`): the host's call on self, which is NoMethodError for any other
+        // receiver (mrbbc_host_const_send); of a name the program defines too, self's method of it comes first
+        if (!self_blk && k == 0 && home != nullptr && sh.singleton_bodies.count(home) != 0 &&
+            sh.lexical.count(home) != 0 && !g_module_mode) {
+          const std::string &own = sh.lexical.at(home);
+          if ((own == "File" || own == "Dir") && host_class_method(own, name, n, k)) {
+            c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+            const std::string maybe = sh.host_const_maybe, recv = sh.host_const_recv;
+            sh.host_const_recv.clear();
+            sh.host_const_maybe = own;
+            lower_send(c, sh, in, name, x[0], n, k, false, sh.defined.count(name) != 0 ? SendMode::kSelf : SendMode::kDirect);
+            sh.host_const_recv = recv;
+            sh.host_const_maybe = maybe;
+            break;
+          }
         }
         // a module: self's method of a name it defines nowhere is an earlier or later module's, or a native one, looked up at
         // run time as lower_send's calls with a receiver are
@@ -4800,6 +4826,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // a rest parameter that does not escape (vrest_plan): its elements and a call vector's scratch in registers past the others
   VrestPlan vrest = vrest_plan(sh, irep, kind, pr);
   if (vrest.on) vrest.ext = frame_regs, frame_regs += kVrestMax + 2;
+  // OWN_MATCH: the body's last match while its callees run
+  const std::map<std::size_t, int> own_match = match_plan(sh, irep, insns, kind == Kind::Block);
+  const unsigned match_slot = own_match.empty() ? 0 : frame_regs++;
   // --source-positions: the line of the function's last call, in a register past the others (its regions write it too)
   if (g_source_positions) frame_regs += 1;
 
@@ -6900,7 +6929,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return idx;
   };
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, own_match, match_slot);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

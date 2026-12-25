@@ -1,0 +1,1 @@
+- mrbbc: `$~` and `$1` belong to the method that reads them: a method it calls no longer changes them, and `sub`, `gsub` and `scan` without a block set them there.

@@ -18,9 +18,12 @@ rows = File.read(File.join(root, 'tests/mrbbc/eval_templates/rows.rb'))
 code = rows[/^Shop\.singleton_class\.class_eval\("(.*)"\)$/, 1] or raise 'no string of the singleton class'
 # (a method of one string that has a unit, in another place of the string than here, and the others that have none)
 title = "def title=(value);  _write_attribute('title', value);end"
+views = File.read(File.join(root, 'tests/mrbbc/eval_templates/views.rb')).split(/^__END__\n/).first.scan(/<<~'VIEW'.*?\n(.*?)^ *VIEW$/m)
+VIEWS = views.map { |(text)| text.gsub(/^ {4}/, '').sub(/def (\w+)__NAME/) { "def #{$1}" } }
 units = {
   'rows' => [{ kind: 'instance_eval', class: 'Shop', anon: 0, code: code, body: code, sclass: true }, { kind: 'template', template: 'row_reader' }],
-  'attributes' => [{ kind: 'class_eval', class: nil, anon: nil, code: title, body: title }, { kind: 'template', template: 'attribute_methods' }]
+  'attributes' => [{ kind: 'class_eval', class: nil, anon: nil, code: title, body: title }, { kind: 'template', template: 'attribute_methods' }],
+  'views' => [*VIEWS.map { |code| { kind: 'view', class: nil, code: code, body: code } }, { kind: 'template', template: 'view_template' }]
 }
 checks = 0
 Dir.mktmpdir('mrbbc-eval-templates') do |dir|

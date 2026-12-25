@@ -1421,6 +1421,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb
           bundle exec ruby tests/bc2cpp/mrbbc_qbe_stream.rb
           bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
+          bundle exec ruby tests/bc2cpp/pathb_c_share.rb
           bundle exec ruby tests/bc2cpp/mrbbc_many_symbols.rb
           bundle exec ruby tests/bc2cpp/mrbbc_missing_features.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb

@@ -421,6 +421,8 @@ struct Shared {
     long len = 0;
   };
   std::map<int, InlCallee> inl_ok;
+  // OWN_MATCH (match_plan): what a body and its blocks do with the last match, kMatchReads and kMatchSets
+  std::map<const mrb::Irep *, int> match_uses;
   std::set<int> inl_no;
   std::map<int, bool> no_unwind_cache;
   std::map<int, std::string> acc_owners;
@@ -3854,7 +3856,7 @@ bool kernel_method_name(const std::string &name) {
 bool kernel_fallback_name(const std::string &name) {
   static const std::set<std::string> names = {
       "Array", "Complex", "Float", "Hash", "Integer", "Rational", "abort", "at_exit", "block_given?", "catch",
-      "exit", "exit!", "lambda", "loop", "putc", "rand", "sleep", "srand", "throw", "trap",
+      "exec", "exit", "exit!", "fork", "lambda", "loop", "putc", "rand", "sleep", "spawn", "srand", "system", "throw", "trap",
       "instance_variable_get", "instance_variable_set", "instance_variable_defined?", "instance_variables", "itself", "tap", "then",
       // Module's, in a class method
       "const_get", "const_defined?", "const_set", "constants", "ancestors", "superclass", "method_defined?", "instance_method",

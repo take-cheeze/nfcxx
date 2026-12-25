@@ -147,3 +147,5 @@ show('times') do
     [Cx.time_nano(7, 9).nsec]
 end
 show('a time out of range') { Cx.time(0, 0, 90_000) }
+show('a buffer takes an encoding') { [["a", "b"], ["\u2026", "x"], ["x", "\u00e9"], ["\xff".b, "x"]].flat_map { |a, b| Cx.enc_buf(a, b).map { |s| [s.encoding.to_s, s.bytes, s.valid_encoding?] } } }
+show('incompatible bytes') { Cx.enc_buf("\u2026", "\xff".b) }

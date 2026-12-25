@@ -120,6 +120,7 @@ HOST_DEFAULT int mrbbc_uv_readlink(const char *path, char **out) { (void)path; (
 HOST_DEFAULT int mrbbc_uv_fd_flags(int fd) { (void)fd; return NO; }
 HOST_DEFAULT int mrbbc_uv_pipe(int fds[2]) { (void)fds; return NO; }
 HOST_DEFAULT int mrbbc_uv_sock_pipe(int fds[2]) { (void)fds; return NO; }
+HOST_DEFAULT int mrbbc_uv_socketpair(int fds[2]) { (void)fds; return NO; }
 HOST_DEFAULT long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size) { (void)fd; (void)data; (void)size; return NO; }
 HOST_DEFAULT int mrbbc_uv_env_set(const char *name, const char *value) { (void)name; (void)value; return NO; }
 HOST_DEFAULT int mrbbc_uv_fork(void) { return NO; }
@@ -157,6 +158,10 @@ HOST_DEFAULT int mrbbc_uv_errno_known(const char *name) {
 /* TCP client sockets */
 HOST_DEFAULT int mrbbc_uv_resolve(const char *host, char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR]) { (void)host; (void)ips; return -1; }
 HOST_DEFAULT int mrbbc_uv_tcp_connect(const char *ip, int port, double timeout) { (void)ip; (void)port; (void)timeout; return NO; }
+HOST_DEFAULT int mrbbc_uv_unix_listen(const char *path) { (void)path; return NO; }
+HOST_DEFAULT int mrbbc_uv_unix_connect(const char *path, double timeout) { (void)path; (void)timeout; return NO; }
+HOST_DEFAULT int mrbbc_uv_accept(int fd) { (void)fd; return NO; }
+HOST_DEFAULT int mrbbc_uv_shutdown(int fd, int how) { (void)fd; (void)how; return NO; }
 HOST_DEFAULT long mrbbc_uv_recv(int fd, char *data, long size) { (void)fd; (void)data; (void)size; return NO; }
 HOST_DEFAULT long mrbbc_uv_send(int fd, const char *data, long size) { (void)fd; (void)data; (void)size; return NO; }
 HOST_DEFAULT int mrbbc_uv_wait(int fd, int writing, double timeout) { (void)fd; (void)writing; (void)timeout; return NO; }

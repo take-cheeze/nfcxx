@@ -70,6 +70,13 @@ Dir.mktmpdir('world-discovery') do |dir|
   _, _, status = run.call
   assert(status.success? && JSON.parse(File.read(manifest))['compilations'].size == 1, 'a boot without a probe uses the world')
 
+  # a string evaluated in a class without a name: what the class finds constants in
+  File.write(entry, "module Near; IN = 1; end\nklass = Class.new { include Near; const_set(:OWN, 2) }\nklass.class_eval('def a = IN')\nNear.class_eval('def b = IN')\n")
+  _, err, status = run.call
+  scopes = JSON.parse(File.read(manifest))['compilations'].select { |event| event['kind'] == 'eval' }.map { |event| event['receiver_scope'] }
+  assert(status.success? && scopes.size == 2 && scopes[1].nil? && scopes[0]['constants'] == ['OWN'] && scopes[0]['ancestors'].first(2) == %w[Near Object],
+         "the scope of an anonymous class: #{scopes} #{err}")
+
   File.write(entry, <<~'SOURCE')
     unless ENV['DISCOVERY_FIXTURE_RESTARTED']
       ENV['DISCOVERY_FIXTURE_RESTARTED'] = '1'

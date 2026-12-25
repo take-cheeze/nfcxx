@@ -794,6 +794,69 @@ class Rational
   end
 end
 
+module FileUtils
+  # mkdir_p(paths, mode: bits): the new directories have the mode (the runtime's takes a path or a list, and no mode)
+  def self.__super__mkdir_p(paths, mode: nil, noop: nil, verbose: nil)
+    me = self
+    made = []
+    [paths].flatten.each do |path|
+      path = path.to_path if path.respond_to?(:to_path)
+      steps = []
+      until File.directory?(path)
+        steps << path
+        break if File.dirname(path) == path
+        path = File.dirname(path)
+      end
+      made.concat(steps)
+    end
+    me.__core__mkdir_p(paths)
+    made.each { |path| File.chmod(mode, path) } if mode
+    [paths].flatten
+  end
+
+  # Removes a file or a directory with what is in it (tmpdir's, after its block)
+  def self.__super__remove_entry(path, force = false) = force ? FileUtils.rm_rf(path) : FileUtils.rm_r(path)
+  def self.__super__remove_entry_secure(path, force = false) = FileUtils.remove_entry(path, force)
+end
+
+class Random
+  # Bytes of the system's own generator (tmpdir's names)
+  def self.__super__urandom(size) = SecureRandom.random_bytes(size)
+end
+
+class File
+  # What the mode of a file says (the runtime's stat has mode, size and the kinds file?, directory? and symlink?)
+  class Stat
+    def __bits(mask)
+      me = self
+      me.mode & mask
+    end
+
+    def socket? = __bits(0o170000) == 0o140000
+    def blockdev? = __bits(0o170000) == 0o060000
+    def chardev? = __bits(0o170000) == 0o020000
+    def pipe? = __bits(0o170000) == 0o010000
+    def setuid? = __bits(0o4000) != 0
+    def setgid? = __bits(0o2000) != 0
+    def sticky? = __bits(0o1000) != 0
+    def world_readable? = __bits(0o004) == 0 ? nil : __bits(0o777)
+    def world_writable? = __bits(0o002) == 0 ? nil : __bits(0o777)
+
+    def ftype
+      case __bits(0o170000)
+      when 0o100000 then "file"
+      when 0o040000 then "directory"
+      when 0o120000 then "link"
+      when 0o140000 then "socket"
+      when 0o060000 then "blockSpecial"
+      when 0o020000 then "characterSpecial"
+      when 0o010000 then "fifo"
+      else "unknown"
+      end
+    end
+  end
+end
+
 class Dir
   def self.foreach(path, &block)
     return Dir.entries(path).each unless block
@@ -853,7 +916,11 @@ class Exception
 end
 
 class String
-  def to_str = to_s
+  # (the core to_s: a subclass that defines its own, as SafeBuffer does, still answers a plain String here)
+  def to_str
+    me = self
+    me.__core__to_s
+  end
   def byteindex(pattern, offset = 0)
     offset += bytesize if offset < 0
     return nil if offset < 0 || offset > bytesize
@@ -1644,6 +1711,9 @@ class IO
     include WaitWritable
   end
 
+  class TimeoutError < IOError
+  end
+
   EWOULDBLOCKWaitReadable = EAGAINWaitReadable
   EWOULDBLOCKWaitWritable = EAGAINWaitWritable
 end
@@ -1656,13 +1726,47 @@ class File
   def self.__super__read(path, length = nil, offset = nil, **opts) = IO.read(path, length, offset, **opts)
   def __super__external_encoding = Encoding.default_external
 
-  # (of a File read whole; one with a descriptor has the runtime's)
-  def __super__gets(chomp: false)
+  # gets and readline with a separator, a limit or chomp (the runtime's take none)
+  def __super__gets(separator = $/, limit = nil, chomp: false)
     me = self
+    separator, limit = $/, separator if separator.is_a?(Integer)
+    return "" if limit == 0
     return if me.eof?
 
-    line = me.readline
-    chomp ? line.chomp : line
+    if limit.nil? && separator == "\n"
+      line = me.readline
+    elsif limit.nil? && separator.nil?
+      line = me.read
+    else
+      paragraph = separator && separator.empty?
+      mark = paragraph ? "\n\n".b : separator&.b
+      me.getbyte while paragraph && __mrbbc_newline_next?
+      line = "".b
+      until me.eof? || (mark && line.end_with?(mark)) || (limit && line.bytesize >= limit)
+        line << me.getbyte
+      end
+      # (a limit does not cut a character)
+      line.force_encoding(me.external_encoding || Encoding.default_external)
+      line << me.getbyte until line.valid_encoding? || me.eof? || limit.nil? || line.bytesize > limit + 3
+      me.getbyte while paragraph && __mrbbc_newline_next?
+      separator = "\n" if paragraph
+    end
+    chomp && separator ? line.chomp(separator) : line
+  end
+
+  def __mrbbc_newline_next?
+    me = self
+    return false if me.eof?
+
+    at = me.pos
+    byte = me.getbyte
+    me.seek(at)
+    byte == 10
+  end
+  private :__mrbbc_newline_next?
+
+  def __super__readline(separator = $/, limit = nil, chomp: false)
+    __super__gets(separator, limit, chomp: chomp) || raise(EOFError, "end of file reached")
   end
 
   def __super__readlines(chomp: false)
@@ -1680,6 +1784,18 @@ class File
     raise ArgumentError, "path name contains null byte" if name.include?("\0")
 
     name
+  end
+
+  # readlines(path) with a separator or a limit (the runtime's takes a path, and chomp:)
+  def self.__super__readlines(path, separator = $/, limit = nil, chomp: false)
+    me = self
+    lines = []
+    me.open(path) do |file|
+      while (line = file.gets(separator, limit, chomp: chomp))
+        lines << line
+      end
+    end
+    lines
   end
 
   # foreach(path) { |line| }: each line of the file as it is read; without a block an Enumerator
@@ -1705,17 +1821,24 @@ class Addrinfo
     ips.map { |ip| new(ip, service.to_i) }
   end
 
-  def initialize(ip_address, ip_port)
+  # the address of a UNIX domain socket
+  def self.unix(path, _socktype = nil) = new(nil, nil, path)
+
+  def initialize(ip_address, ip_port, unix_path = nil)
     @ip_address = ip_address
     @ip_port = ip_port
+    @unix_path = unix_path
   end
 
-  def afamily = @ip_address.include?(":") ? 10 : 2
+  def unix_path = @unix_path || raise(SocketError, "need AF_UNIX address")
+  def unix? = !@unix_path.nil?
+  def ip? = @unix_path.nil?
+  def afamily = @unix_path ? 1 : @ip_address.include?(":") ? 10 : 2
   def ipv6? = afamily == 10
   def ipv4? = afamily == 2
 
   def connect(timeout: nil)
-    socket = Socket.__open(__mrbbc_sock(1, @ip_address, @ip_port, timeout))
+    socket = Socket.__open(@unix_path ? __mrbbc_sock(12, @unix_path, timeout) : __mrbbc_sock(1, @ip_address, @ip_port, timeout))
     return socket unless block_given?
     begin
       yield socket
@@ -1760,6 +1883,29 @@ class BasicSocket
     @fd = nil
     __mrbbc_sock(4, fd) if @autoclose # (a descriptor that a library owns: libpq's)
     nil
+  end
+
+  # how: 0, 1 or 2, or :SHUT_RD, :SHUT_WR, :SHUT_RDWR (and their short names)
+  def shutdown(how = 2)
+    __check
+    __mrbbc_sock(15, @fd, how.is_a?(Integer) ? how : { "RD" => 0, "WR" => 1, "RDWR" => 2 }.fetch(how.to_s.delete_prefix("SHUT_")))
+  end
+
+  def close_write
+    shutdown(1)
+    nil
+  end
+
+  def close_read
+    shutdown(0)
+    nil
+  end
+
+  # accept of a listening socket (UNIXServer): the descriptor of the next connection, or nil when none waits
+  def __accept
+    __check
+    fd = __mrbbc_sock(13, @fd)
+    fd == :wait ? nil : fd
   end
 
   def __check
@@ -1991,6 +2137,31 @@ class IO::Pipe__ < BasicSocket
 end
 
 class IO
+  # select over sockets and pipes (any other IO is always ready)
+  def self.__super__select(reads, writes = nil, errors = nil, timeout = nil)
+    reads = reads.to_a
+    writes = writes.to_a
+    raise ArgumentError, "time interval must not be negative" if timeout && timeout < 0
+    if reads.size == 1 && writes.empty? && reads[0].to_io.is_a?(BasicSocket)
+      return reads[0].to_io.wait_readable(timeout) ? [reads, [], []] : nil
+    end
+    if writes.size == 1 && reads.empty? && writes[0].to_io.is_a?(BasicSocket)
+      return writes[0].to_io.wait_writable(timeout) ? [[], writes, []] : nil
+    end
+    if reads.empty? && writes.empty?
+      timeout ? sleep(timeout) : sleep
+      return
+    end
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout if timeout
+    loop do
+      ready = [reads.select { |io| (to = io.to_io).is_a?(BasicSocket) ? to.wait_readable(0) : true },
+               writes.select { |io| (to = io.to_io).is_a?(BasicSocket) ? to.wait_writable(0) : true }, []]
+      return ready unless ready[0].empty? && ready[1].empty?
+      return if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+      sleep(0.002)
+    end
+  end
+
   def self.pipe(*_encodings, **_options)
     ends = __mrbbc_sock(7).map { |fd| IO::Pipe__.__open(fd) }
     return ends unless block_given?
@@ -2062,6 +2233,72 @@ module Open3
       mine.each { |io| io.close unless io.closed? }
       waiter.join
     end
+  end
+end
+
+class UNIXSocket < BasicSocket
+  attr_reader :path
+
+  def self.new(path)
+    socket = __open(__mrbbc_sock(12, path, nil))
+    socket.__path("")
+    socket
+  end
+
+  def self.open(path)
+    socket = new(path)
+    return socket unless block_given?
+    begin
+      yield socket
+    ensure
+      socket.close unless socket.closed?
+    end
+  end
+
+  def self.pair(*)
+    ends = __mrbbc_sock(14).map { |fd| UNIXSocket.__open(fd).tap { |socket| socket.__path("") } }
+    return ends unless block_given?
+    begin
+      yield(*ends)
+    ensure
+      ends.each { |socket| socket.close unless socket.closed? }
+    end
+  end
+
+  def self.socketpair(*args, &block) = pair(*args, &block)
+
+  def __path(path)
+    @path = path
+  end
+
+  def addr = ["AF_UNIX", @path]
+end
+
+class UNIXServer < UNIXSocket
+  def self.new(path)
+    server = __open(__mrbbc_sock(11, path))
+    server.__path(path)
+    server
+  end
+
+  def accept
+    wait_readable until (fd = __accept)
+    __connection(fd)
+  end
+
+  def accept_nonblock(exception: true)
+    fd = __accept
+    return __connection(fd) if fd
+    raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - accept(2) would block" if exception
+    :wait_readable
+  end
+
+  def listen(_backlog) = 0
+
+  def __connection(fd)
+    socket = UNIXSocket.__open(fd)
+    socket.__path(@path)
+    socket
   end
 end
 
@@ -3227,11 +3464,13 @@ module Marshal
       value
     end
 
+    # The content of a String, an Array or a Hash goes in by the core's own methods: a subclass's `replace`, `<<` or `[]=`
+    # does not run (ActiveSupport::SafeBuffer#replace escapes).
     def value_of(type, index, ivars, klass, modules)
       case type
       when 0x22
         value = bytes
-        value = klass.allocate.replace(value) if klass
+        value = klass.allocate.__core__replace(value) if klass
         extended(value, modules)
       when 0x66 then to_float(bytes)
       when 0x6c
@@ -3242,7 +3481,7 @@ module Marshal
       when 0x5b
         value = klass ? klass.allocate : []
         @objects[index] = extended(value, modules)
-        long.times { value << read }
+        long.times { value.__core__push(read) }
         value
       when 0x7b, 0x7d
         value = klass && klass != Hash ? klass.allocate : {}
@@ -3250,7 +3489,7 @@ module Marshal
         @objects[index] = extended(value, modules)
         long.times do
           key = read
-          value[key] = read
+          value.__core__store(key, read)
         end
         value.default = read if type == 0x7d
         value
