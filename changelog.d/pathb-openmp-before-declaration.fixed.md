@@ -1,0 +1,1 @@
+- Path B's OpenMP no longer ignores a directive before a declaration: in C++ the declaration is the region of a `parallel`, `single` and the like, as with GCC, and the `allocate` directive there takes effect. In C a directive that needs a statement is refused there, where it had an empty region.

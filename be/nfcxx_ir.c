@@ -9851,7 +9851,7 @@ static void ir_stmt(a_statement_ptr s, int d)
     ir_line(d, "(nil-stmt)");
     return;
   }
-  if (ir_omp && (s->has_associated_pragma || s->kind == stmk_expr || s == ir_omp_last || s == ir_omp_done || ir_omp_inside(s) != NULL) && ir_omp_stmt(s, d)) return;
+  if (ir_omp && (s->has_associated_pragma || s->kind == stmk_expr || s == ir_omp_last || s == ir_omp_done || s == ir_omp_walk_at || ir_omp_inside(s) != NULL) && ir_omp_stmt(s, d)) return;
   if (s->kind != stmk_block && s->kind != stmk_empty && s->kind != stmk_label) ir_loc_stmt(s, d);
   switch (s->kind) {
     case stmk_empty:
@@ -10118,6 +10118,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       /* The declaration point. Storage is per function, so nothing is printed, except the borrow facts (flag only)
          and the zeroing of a local that its initialization does not cover all of (ir_decl_zero). */
       ir_note(1, stmk_decl, 1);
+      ir_omp_declares(s, d);
       ir_fact_decl(s, d);
       ir_decl_used_static(s);
       ir_decl_zero(s);
