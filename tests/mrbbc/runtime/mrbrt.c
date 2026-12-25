@@ -7138,6 +7138,15 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
     rc_set_item(v, *val);
     return;
   }
+  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
+   * variable is added there by the layout's symbol, with no lookup of the name */
+  if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
+    MObj *o = obj_of(self);
+    const long j = (long)((IvSlot *)(void *)v - o->slot);
+    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    rc_push_item(v, *val);
+    return;
+  }
   check_mutable(self);
   mrbbc_setiv(self, name, val);
   if ((v = ivar_ref(self, name)) != NULL) ivar_ic_learn(ic, self, v);
@@ -7253,6 +7262,15 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
   if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     ivar_ic_fill(ic, self, v);
     rc_set_item(v, *val);
+    return;
+  }
+  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
+   * variable is added there by the layout's symbol, with no lookup of the name */
+  if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
+    MObj *o = obj_of(self);
+    const long j = (long)((IvSlot *)(void *)v - o->slot);
+    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    rc_push_item(v, *val);
     return;
   }
   check_mutable(self);

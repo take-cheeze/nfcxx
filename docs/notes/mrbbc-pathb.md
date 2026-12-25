@@ -5975,6 +5975,15 @@ each Array read tests the index's tag, adjusts a negative index, tests the bound
 After the steps since (fields read with no test, `-x` and `!` in place, readers of leaf classes, fast code in the specialized entries) a battle is 2.71 million
 instructions with gcc.
 
+**Unboxed Float pushes: tried, not kept.** `w << x` with x an unboxed Float local was lowered to a call that appends the double to the Array's unboxed items
+(with `[]` literals marked as Arrays that may keep them). The programs were right, and `rollout` made 340 fewer boxes a battle, but the doubles' own buffer is
+allocated and grown beside the items', and the instruction count did not move (+0.2 %). A Float's box is about 80 instructions through the pooled allocator, so
+all 2,300 boxes of a battle are some 3 % of it, not the 5 % first guessed.
+
+**First sets through a site's cache.** `mrbbc_setiv_ic` looked the variable's name up (a string compare in the symbol table) each time the variable was not set
+yet, that is in every `initialize`. When the cell's class has the slot it now takes it by the layout's symbol (`obj_ivar_add_at`): 1.5 % fewer instructions on the
+simulator, and more for programs that make many objects.
+
 **Frame registers for the C backend: tried, not kept.** A pass in `pathb-c-emit.rb` gave each frame word that a function loads or stores a C local, wrote the
 changed words back before each call and loaded the live ones again where ways meet (a forward pass for valid and dirty words, a backward one for liveness). The
 programs were right, with a collection at every allocation too, but slower: 22 % with a reload of every word after every call, 4 % with the lazy scheme (3.6 % more
