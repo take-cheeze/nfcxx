@@ -1093,6 +1093,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const std::string bytes = std::to_string(g_value_bytes), w = wty();
           sh.data << "(global \"" << cell << "\" (array " << bytes << " char) " << bytes << " " << bytes
                   << " (static) (init (zero 0 " << bytes << ")))\n";
+          if (g_compact) {  // (the runtime reads the cell)
+            c.line("(eval (call void &\"mrbbc_fstr_ic\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
+                   num(static_cast<long long>(k.s.size())) + ") @\"" + cell + "\"))");
+            break;
+          }
           const std::string cp = c.fresh(), cv = c.fresh(), nz = c.fresh(), rp = c.fresh();
           c.line("(let " + cp + " (ptr " + w + ") (offset @\"" + cell + "\" 0))");
           c.line("(let " + cv + " " + w + " (load " + w + " " + cp + "))");
@@ -1575,7 +1580,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           emit_ary_set_flt(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), fu->second, done);
           unboxed.erase(fu);
         }
-        if (ary_index_plain(sh, "[]=")) {
+        if (ary_index_plain(sh, "[]=") && !g_compact) {
           if (done.empty()) done = done_label(c);
           emit_ary_set(c, sh, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
         }
@@ -2162,6 +2167,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (sh.defined.count(name) == 0 && !(sh.native_names.count(name) != 0 && (kernel_fallback_name(name) || native_format))) return false;
           const CallArgs ca = emit_call_args(c, "sargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const std::string id = c.fresh();
+          if (compact_sends() && n != 15 && k != 15) {  // COMPACT: the lookup and the call; no method is the builtin's branch
+            emit_send_ic(c, id, 2, 0, false, 0, name, c.reg(x[0]), ca, n, k, blk);
+            const std::string u = c.fresh(), none = c.fresh();
+            c.line("(let " + u + " bool (eq int " + id + " (const int " + num(kSendIcUnwind) + ")))");
+            c.line("(if " + u + " (then");
+            if (emit_blk_site) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+            else if (!(c.kind == Kind::Main && !sh.top_return)) emit_unwind_exit(c, "(const bool 1)");
+            c.line("))");
+            c.line("(let " + none + " bool (eq int " + id + " (const int -1)))");
+            c.line("(if " + none + " (then");
+            return true;
+          }
           if (g_no_ic) {
             c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(0) + " " +
                    sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");

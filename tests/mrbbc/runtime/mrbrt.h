@@ -956,6 +956,7 @@ int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, lon
 void mrbbc_no_method_i(const MV *recv, int sym) __attribute__((noreturn));
 void mrbbc_send_fail_i(const MV *recv, int sym, int pub) __attribute__((noreturn));
 void mrbbc_sym_i(MV *dst, int name);
+void mrbbc_sym_cells(MV *cells, const char *ids, long n); /* the words of the program's Symbol literals */
 void mrbbc_getiv_i(MV *dst, const MV *self, int name);
 void mrbbc_setiv_i(const MV *self, int name, const MV *v);
 /* the same where the lowering expects the name in slot j of self's class's layout (IVAR_LAYOUT) */
@@ -1404,6 +1405,7 @@ void mrbbc_str_reserve(MV *s, long capa);
 void mrbbc_str_set_len(MV *s, long n);
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
 void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell); /* FSTRING, its String kept in the site's cell */
+void mrbbc_fstr_ic(MV *dst, const char *p, long n, MV *cell);          /* the same, which reads the cell first */
 /* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
  * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);

@@ -1755,7 +1755,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     else {
       // SHL_INLINE: two small integers whose shifted value is one too (nothing shifted out of the word) need no call
       std::string done;
-      if (word_layout()) {
+      if (word_layout() && !g_compact) {
         const std::string w = wty();
         done = done_label(c);
         const std::string va = load_word(c, c.reg(a)), vb = load_word(c, c.reg(a + 1));

@@ -6033,6 +6033,8 @@ void esc_prepare(Shared &sh) {
   // numbers start at g_method_base: no summaries, so every object escapes
   if (g_module_mode) return;
   opsend_prepare(sh);  // (the operators a method body defines: opsend_esc_call)
+  // (the flags and the calls after each send cost a compact program more than the instances it would reuse)
+  if (g_compact) return;
   // --no-ic has no summaries either: what they pay for is the simple new's reuse, and its per-site cells (128 bytes of
   // static data each) are what --no-ic keeps out of RAM
   if (g_no_ic) return;
@@ -7625,6 +7627,7 @@ bool spec_useful(Shared &sh, const mrb::Irep &body, const std::vector<int> &tys)
 void spec_site(Ctx &c, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
   c.spec_name.clear();
   c.spec_tys.clear();
+  if (g_compact) return;  // (entries of their own, and a call through them at each site, are what COMPACT saves)
   if (in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND) return;
   const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
   if (n == 0 || n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;

@@ -1,0 +1,1 @@
+[0, 1, 2, 0, 100, 200, false, false, :own, :own, true, false, true, false, true, true, true, true, true, false, false, true, false, true, "raise of [:loud1, 1] 5", :fine, "quiet 2", [:missing, :anything, [1]], [:missing, :anything, [1]], FrozenError, [1, :b, 3, nil, nil, :e], [[1, :b]], [:x, :"a b", :+, :x], true, 2]

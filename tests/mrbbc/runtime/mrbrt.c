@@ -1556,6 +1556,8 @@ static long sel_idx;
 typedef struct SymStaticCache { const char *name; long idx; } SymStaticCache;
 #if MRBBC_SMALL_SYMBOLS
 #define SYM_STATIC_CACHE_SIZE 32
+#elif UINTPTR_MAX > 0xffffffffu
+#define SYM_STATIC_CACHE_SIZE 4096
 #else
 #define SYM_STATIC_CACHE_SIZE 256
 #endif
@@ -1625,6 +1627,8 @@ static void sym_rehash(SymTable *table) {
 #ifndef MRBBC_NO_SYM_CACHE
 #if MRBBC_SMALL_SYMBOLS
 #define SYM_CACHE_SIZE 32
+#elif UINTPTR_MAX > 0xffffffffu
+#define SYM_CACHE_SIZE 4096
 #else
 #define SYM_CACHE_SIZE 256
 #endif
@@ -2344,6 +2348,12 @@ void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell) {
   *cell = *dst;
 }
 
+/* a frozen literal of a compact program: its cell's String, made the first time */
+void mrbbc_fstr_ic(MV *dst, const char *p, long n, MV *cell) {
+  if (is_str(cell)) rc_fput(dst, *cell);
+  else mrbbc_str_new_frozen_ic(dst, p, n, cell);
+}
+
 /* The literals of a large program by their bytes, one for each text (frozen_lit_add's scan is quadratic): made of the table of
  * literals at the FROZEN_TEXT_MIN-th */
 #define FROZEN_TEXT_MIN 2048
@@ -2577,6 +2587,12 @@ void mrbbc_symtab_extra(long total) { symtab_total = total; }
 void mrbbc_sym_i(MV *dst, int name) {
   if (symtab_sorted != NULL || symtab == NULL || name >= symtab_n) rc_push_item(dst, sym_value(sym_static_id(name)));
   else mrbbc_sym(dst, sym_at(name));
+}
+/* The words of a program's Symbol literals: ids holds the index of each name, four bytes, the low one first. */
+void mrbbc_sym_cells(MV *cells, const char *ids, long n) {
+  const unsigned char *e = (const unsigned char *)ids;
+  long i;
+  for (i = 0; i < n; i++, e += 4) mrbbc_sym_i(&cells[i], (int)(e[0] | (unsigned)e[1] << 8 | (unsigned)e[2] << 16 | (unsigned)e[3] << 24));
 }
 void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, sym_at(name)); }
 void mrbbc_getconst_lex_i(MV *dst, int scope, int name) { mrbbc_getconst_lex(dst, sym_at(scope), sym_at(name)); }
@@ -8413,9 +8429,16 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
     return;
   }
   /* (kslot's self is an object, which has a header) */
-  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
+  if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
+    if (!iv_unset(v)) {
+      ivar_ic_fill(ic, self, v);
+      rc_set_item(v, *val);
+      return;
+    }
+    /* the first set of a new object's variable: its slot needs no name */
+    v = obj_ivar_add_at(self, -1, (long)(ic->kpack & 0xff) - 1);
     ivar_ic_fill(ic, self, v);
-    rc_set_item(v, *val);
+    rc_push_item(v, *val);
     return;
   }
   /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
@@ -8538,10 +8561,13 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
     rc_set_item(ic->node, *val);
     return;
   }
-  /* (kslot's self is an object, which has a header) */
-  if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
+  /* (kslot's self is an object, which has a header; a new object's variable is unset: mrbbc_setiv_ic) */
+  if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
+    const int unset = iv_unset(v);
+    if (unset) v = obj_ivar_add_at(self, -1, (long)(ic->kpack & 0xff) - 1);
     ivar_ic_fill(ic, self, v);
-    rc_set_item(v, *val);
+    if (unset) rc_push_item(v, *val);
+    else rc_set_item(v, *val);
     return;
   }
   /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
@@ -20771,6 +20797,7 @@ static inline int plain_core_tag(const MV *v) {
     default: return -1;
   }
 }
+enum { IC_CLASS_MISS = -1, IC_OBJ_MISS = -2 }; /* the row of a kept miss of a class or of a program's object (find_ic_from) */
 static inline int ic_kept_miss(const SendIC *ic, const MV *recv) {
   return ic->def == NULL && ic->row != 0 && ic->epoch == meth_epoch && plain_core_tag(recv) + 1 == ic->row;
 }
@@ -20786,6 +20813,9 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
   if (ic->epoch == meth_epoch && ic->def == NULL) {
     /* a value of a core class (a String, an Array, a Hash...) whose class has no program method of the name: its builtin */
     if (prim && ic->cls == class_of_value(recv)) return -1;
+    /* CLASS_MISS, OBJ_MISS: a class whose own methods have no such name (Foo.new), or a plain instance of the cell's class */
+    if (ic->row == IC_CLASS_MISS && same_value(&ic->recv, recv)) return -1;
+    if (ic->row == IC_OBJ_MISS && plain && ic->cls == obj_of(recv)->cls) return -1;
   } else if (ic->epoch == meth_epoch && plain && ic->cls == obj_of(recv)->cls) {
     ic->recv = *recv;
     if (ic->fast && ic->checked == IC_CALL(argc, kw)) {
@@ -20829,6 +20859,17 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
       ic->checked = IC_CALL(argc, kw);
       ic_fast(ic, finder, d);
     }
+  }
+  if (!prim && id == -1 && !unwind_pending &&
+      (tag_of(recv) == MRBBC_CLS || (plain && obj_of(recv)->cls != builtin_cls(BC_WEAKREF)))) {
+    /* (a def, an extend and a freed class bump the epoch; a WeakRef has its object's methods) */
+    const int of_class = tag_of(recv) == MRBBC_CLS;
+    ic->cls = of_class ? NULL : obj_of(recv)->cls;
+    ic->def = NULL;
+    ic->row = of_class ? IC_CLASS_MISS : IC_OBJ_MISS;
+    ic->epoch = meth_epoch;
+    ic->recv = of_class ? *recv : nil_value();
+    ic->fast = 0;
   }
   if (prim && id < 0) {
     /* Each finder's answer for a value of a core class is its class's (class_of_value) and the name's: no singleton methods. A
@@ -24878,7 +24919,57 @@ static int class_private_has(const MClass *c, const char *name);
 /* respond_to?(name) and respond_to?(name, include_all) (n 1 or 2), of a receiver or of self: mrbbc_reflect's answer, then,
  * as CRuby's, a private or protected method of the program answers false unless include_all is truthy (the pinned mruby
  * counts them either way). */
+#if !MRBBC_SMALL_SYMBOLS
+/* RESPOND_CACHE: the answers for the plain instances of the program's classes, by class and name. In one method epoch neither the
+ * class's methods nor an instance's singleton ones have changed (SendIC), and a class with a respond_to_missing? is left out:
+ * its answer is the program's. */
+typedef struct {
+  const MClass *cls;
+  long sym;
+  unsigned long epoch;
+  int ans;
+} RespondEntry;
+static RespondEntry respond_cache[1024];
+static RespondEntry *respond_entry(const MV *recv, const MV *name) {
+  const MObj *o;
+  if (tag_of(recv) != MRBBC_OBJ || tag_of(name) != MRBBC_SYM) return NULL;
+  o = obj_of(recv);
+  if (obj_sdefs(o) != NULL || obj_ext(o) != NULL) return NULL;
+  return &respond_cache[(((uintptr_t)o->cls >> 5) ^ (uintptr_t)sym_index(name) * 31) & 1023];
+}
+#endif
+static void respond_to_find(MV *dst, const MV *recv, const MV *name, const MV *all, long n);
 void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, long n) {
+#if !MRBBC_SMALL_SYMBOLS
+  if (n == 1 || (n == 2 && (tag_of(all) == MRBBC_NIL || tag_of(all) == MRBBC_FALSE))) {
+    RespondEntry *e = respond_entry(recv, name);
+    if (e != NULL) {
+      const MClass *cls = obj_of(recv)->cls;
+      const long sym = sym_index(name);
+      const unsigned long epoch = meth_epoch;
+      MDef buf;
+      MV ans;
+      if (e->cls == cls && e->sym == sym && e->epoch == epoch) {
+        rc_fput(dst, bool_value(e->ans));
+        return;
+      }
+      if (plain_program_object(recv) && find_chain(obj_of(recv)->cls, "respond_to_missing?", NULL, &buf) == NULL) {
+        respond_to_find(&ans, recv, name, all, n);
+        if (!mrbbc_unwinding() && meth_epoch == epoch) {
+          e->cls = cls;
+          e->sym = sym;
+          e->epoch = epoch;
+          e->ans = tag_of(&ans) == MRBBC_TRUE;
+        }
+        rc_fput(dst, ans);
+        return;
+      }
+    }
+  }
+#endif
+  respond_to_find(dst, recv, name, all, n);
+}
+static void respond_to_find(MV *dst, const MV *recv, const MV *name, const MV *all, long n) {
   MDef buf;
   MV ans, target;
   if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls == builtin_cls(BC_WEAKREF)) {
@@ -30891,12 +30982,53 @@ static int key_order(const MV *a, const MV *b) {
   return c;
 }
 
-/* Array#sort_by { |x| key }: a new Array of the elements in the order of their block values (a stable insertion sort; the
- * keys compare with <, so Integers, Floats and Strings are sorted, and anything else is not lowered). */
+/* Whether key a goes before key b. Array keys compare by <=> element by element (Array has no <). two: two rooted slots, as a <
+ * or <=> of the program may make the Array of keys move. */
+static int key_before(MV *two, const MV *a, const MV *b) {
+  MV lt;
+  if (unwind_pending) return 0;  /* (a comparison of the program left: no more of its code runs) */
+  if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT) return int_of(a) < int_of(b);
+  rc_fput(&two[0], *a);
+  rc_fput(&two[1], *b);
+  if (key_by_spaceship(&two[0], &two[1])) return key_order(&two[0], &two[1]) < 0;
+  mrbbc_binop(MRBBC_OP_LT, &lt, &two[0], &two[1]);
+  return mrbbc_truthy_ptr(&lt);
+}
+/* idx[0, n]: the indices of keys in the order of the keys, equal ones as they were (a merge sort: runs of 8 by insertion, then
+ * merged in tmp, where two that are in order already stay). A key that cannot be compared leaves by longjmp or an unwind; the
+ * order is then of no use to the caller. */
+static void sort_by_order(const MV *keys, MV *two, int *idx, int *tmp, long n) {
+  const long run = 8;
+  long lo, i, j, w;
+#define SORT_KEY(k) (&ary_of(keys)->items[k])
+  for (i = 0; i < n; i++) idx[i] = (int)i;
+  for (lo = 0; lo < n; lo += run) {
+    const long end = n - lo < run ? n : lo + run;
+    for (i = lo + 1; i < end; i++) {
+      const int cur = idx[i];
+      for (j = i; j > lo && key_before(two, SORT_KEY(cur), SORT_KEY(idx[j - 1])); j--) idx[j] = idx[j - 1];
+      idx[j] = cur;
+    }
+  }
+  for (w = run; w < n; w *= 2) {
+    for (lo = 0; n - lo > w; lo += 2 * w) {
+      const long mid = lo + w, end = n - lo < 2 * w ? n : lo + 2 * w;
+      long a = 0, b = mid, k = lo;
+      if (!key_before(two, SORT_KEY(idx[mid]), SORT_KEY(idx[mid - 1]))) continue;
+      memcpy(tmp, idx + lo, (size_t)w * sizeof *tmp);
+      while (a < w && b < end) idx[k++] = key_before(two, SORT_KEY(idx[b]), SORT_KEY(tmp[a])) ? idx[b++] : tmp[a++];
+      while (a < w) idx[k++] = tmp[a++];
+    }
+  }
+#undef SORT_KEY
+}
+
+/* Array#sort_by { |x| key }: a new Array of the elements in the order of their block values (stable; the keys compare with <,
+ * so Integers, Floats and Strings are sorted, and anything else is not lowered). */
 void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk) {
   MV roots[10];
   MrbbcGCFrame frame;
-  long i, j, n;
+  long i, n;
   int *idx;
   if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_sort_by_blk(dst, set_ary_, blk));
@@ -30922,26 +31054,9 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk) {
     if (mrbbc_unwinding()) { rc_fput(dst, nil_value()); mrbbc_gc_leave(&frame); return; }
     mrbbc_ary_push(&roots[2], &roots[6]);
   }
-  idx = malloc((size_t)(n > 0 ? n : 1) * sizeof *idx);
+  idx = malloc((size_t)(n > 0 ? n : 1) * 2 * sizeof *idx);
   if (!idx) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  for (i = 0; i < n; i++) idx[i] = (int)i;
-  for (i = 1; i < n; i++) {
-    int cur = idx[i];
-    for (j = i; j > 0; j--) {
-      MV lt;
-      rc_fput(&roots[6], ary_of(&roots[2])->items[cur]);
-      rc_fput(&roots[7], ary_of(&roots[2])->items[idx[j - 1]]);
-      /* key(cur) < key(previous): move it before. Array keys compare by <=> element by element (Array has no <). */
-      if (key_by_spaceship(&roots[6], &roots[7])) {
-        if (key_order(&roots[6], &roots[7]) >= 0) break;
-      } else {
-        mrbbc_binop(MRBBC_OP_LT, &lt, &roots[6], &roots[7]);
-        if (!mrbbc_truthy_ptr(&lt)) break;
-      }
-      idx[j] = idx[j - 1];
-    }
-    idx[j] = cur;
-  }
+  sort_by_order(&roots[2], &roots[6], idx, idx + n, n);
   rc_fput(&roots[3], new_ary_value(0));
   for (i = 0; i < n; i++) {
     rc_fput(&roots[8], ary_of(&roots[0])->items[idx[i]]);
