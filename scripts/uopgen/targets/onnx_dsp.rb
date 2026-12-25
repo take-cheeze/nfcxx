@@ -11,12 +11,16 @@
 #   - com.microsoft::MatMulNBits, bits 4, block_size 128, no zero points (or all 8), K % 128 == 0, N % 32 == 0, at most 64
 #     rows: the HMX int4 GEMM (hmx_q4.rb's kernel; its weights repacked by pack_matmul_nbits). Values between ops stay fp16 on
 #     the device, as in the fork (GEMM_FP16), with an HVX conversion at the graph's inputs and outputs.
-# The calls, their kernel sources and the regions are what the fork's examples/dsp_graph_onnx.py captures for the same graph
+#   - Conv (any kernel, stride, padding and dilation; one group, or depthwise), Gemm, MaxPool, GlobalAveragePool, Relu and Clip from 0
+#     on one image: onnx_dsp_conv.rb;
+#   - the ops of a decoder layer: onnx_dsp_ops.rb.
+# The int4 GEMM's calls, their kernel sources and the regions are what the fork's examples/dsp_graph_onnx.py captures for the same graph
 # with ONNX_Q4_HMX=1 GEMM_FP16=1 HMX=1 HMX_VTCM_KB=3072 (tests/uop/hexagon_graph/test_onnx_dsp.rb compares them).
 require_relative "onnx_model"
 require_relative "hmx_q4"
 require_relative "dsp_graph"
 require_relative "onnx_dsp_ops"
+require_relative "onnx_dsp_conv"
 
 module UopGen
   module OnnxDSP
@@ -187,9 +191,9 @@ module UopGen
 
     # ***** the graph *****
 
-    Val = Struct.new(:reg, :off, :dtype, :dims) do # dtype :f32 / :f16 / :i64; a view of a region
+    Val = Struct.new(:reg, :off, :dtype, :dims) do # dtype :f32 / :f16 / :i64 / :px16 (a feature map, onnx_dsp_conv.rb); a view of a region
       def n = dims.reduce(1, :*)
-      def bytes = n * { f32: 4, f16: 2, i64: 8, k16: 2, v16: 2 }.fetch(dtype)
+      def bytes = dtype == :px16 ? OnnxDSPConv.geom(dims).bytes : n * { f32: 4, f16: 2, i64: 8, k16: 2, v16: 2 }.fetch(dtype)
       def arg = [reg, off, bytes]
     end
     # an elementwise expression not yet computed (onnx_dsp_ops.rb c_expr's tree over leaves, the computed operands), maybe
@@ -205,6 +209,7 @@ module UopGen
     # kv16: the last two axes of val swapped, for the key cache's write, which reads val itself
     Swapped = Struct.new(:val, :dims)
     OPS = OnnxDSPOps
+    CV = OnnxDSPConv
     EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div, "Max" => :max, "Min" => :min, "Equal" => :eq, "Less" => :lt,
            "LessOrEqual" => :le, "Greater" => :gt, "GreaterOrEqual" => :ge }.freeze
     VIEWS = %w[Identity Reshape Unsqueeze Squeeze Flatten].freeze
@@ -380,6 +385,12 @@ module UopGen
         next v if %i[f32 i64].include?(v.dtype)
         raise Error, "value #{name}: an fp16 cache that something other than the fused attention reads" if %i[k16 v16].include?(v.dtype)
         next vals["#{name}@f32"] if vals["#{name}@f32"]
+        if v.dtype == :px16
+          y = dest.call("#{name}@f32", v.dims, -1)
+          nm, src, nt = CV.from_px(CV.geom(v.dims))
+          call.call(nm, src, [y.arg, v.arg], nt)
+          next vals["#{name}@f32"] = y
+        end
 
         out = add_region.call(v.n * 4)
         nm, code, t = convert_kernel(v.n, false)
@@ -428,11 +439,154 @@ module UopGen
       end
 
       hmx_kb = HMX_VTCM_KB
+      # a value as a feature map (px16), converted on first use
+      px = lambda do |name|
+        materialize.call(name) if lazy.call(name)
+        v = vals[name]
+        next v if v&.dtype == :px16
+        next vals["#{name}@px"] if vals["#{name}@px"]
+
+        v = f32.call(name)
+        nm, src, nt = CV.to_px(CV.geom(v.dims))
+        y = Val.new(nil, 0, :px16, v.dims)
+        y.reg = add_region.call(y.bytes)
+        call.call(nm, src, [y.arg, v.arg], nt)
+        vals["#{name}@px"] = y
+      end
+      # Relu, or a Clip from 0 to a constant: the upper bound's fp16 bits, else nil
+      clamp = lambda do |nd|
+        next nil unless nd.domain.empty?
+        next 0x7C00 if nd.op_type == "Relu"
+        next nil unless nd.op_type == "Clip" && nd.inputs[1] && scalar.call(nd.inputs[1]) == 0.0
+
+        hi = nd.inputs[2].to_s.empty? ? Float::INFINITY : scalar.call(nd.inputs[2])
+        hi && hi.positive? ? (hi > 65_504 ? 0x7C00 : Q4.f16_bits(hi)) : nil
+      end
+      window = lambda do |nd, dims|
+        raise Error, "#{nd.name}: auto_pad #{nd["auto_pad"]}" unless [nil, "NOTSET"].include?(nd["auto_pad"])
+
+        k = nd["kernel_shape"]
+        raise Error, "#{nd.name}: only 2-d windows, got #{k.inspect}" unless k&.size == 2 && dims.size == 4
+        st, dl, pd = nd["strides"] || [1, 1], nd["dilations"] || [1, 1], nd["pads"] || [0] * 4
+        raise Error, "#{nd.name}: ceil_mode" if nd["ceil_mode"].to_i != 0
+        out = (0..1).map { |i| (dims[2 + i] + pd[i] + pd[2 + i] - dl[i] * (k[i] - 1) - 1) / st[i] + 1 }
+        [{ kh: k[0], kw: k[1], sh: st[0], sw: st[1], dh: dl[0], dw: dl[1], pt: pd[0], pl: pd[1] }, out]
+      end
+      fused = {} # nodes a convolution before them has computed
+      conv = lambda do |nd, x, dims, at, w, wshape, b, depthwise: false|
+        # what alone reads the result, while it stays inside the kernel: an Add of a map that is there already, then a Relu
+        name, add, top = nd.outputs[0], nil, nil
+        while top.nil? && !alias_of[name] && readers[name].size == 1
+          r = g.nodes[readers[name][0]]
+          if add.nil? && r.op_type == "Add" && r.domain.empty? && (o = vals[(r.inputs - [name])[0]]) && o.dtype == :px16 && o.dims == dims then add = o
+          elsif (t = clamp.call(r)) then top = t
+          else break
+          end
+          fused[readers[name][0]] = true
+          name = r.outputs[0]
+        end
+        gx, gy = CV.geom(x.dims), CV.geom(dims)
+        taps = at[:kh] * at[:kw]
+        if depthwise
+          nm, src, nt = CV.depthwise(gx, gy, at, add: !add.nil?, top: top)
+          wr = add_region.call(gy.cb * taps * 128, -> { CV.pack_depthwise(w.call, gy.c, taps) })
+          br = add_region.call(gy.cb * 128, CV.pack_depthwise(b, gy.c, 1))
+        else
+          nm, src, nt = CV.conv(gx, gy, at, add: !add.nil?, top: top)
+          wr = add_region.call(gy.cb * taps * gx.cb * CV::TILE, -> { CV.pack_weights(w.call, wshape[0], wshape[1], taps) })
+          br = add_region.call(gy.cb * 256, CV.pack_biases(b, gy.c))
+          hmx_kb = [hmx_kb, CV::VTCM_KB].max
+        end
+        y = Val.new(nil, 0, :px16, dims)
+        y.reg = add_region.call(y.bytes)
+        call.call(nm, src, [y.arg, x.arg, [wr, 0, regions[wr].nbytes], [br, 0, regions[br].nbytes], *(add && [add.arg])], nt)
+        vals[name] = y
+      end
+      floats = lambda do |nd, i|
+        t = inits[nd.inputs[i]] or raise Error, "#{nd.name}: input #{i} must be a constant"
+        raise Error, "#{nd.name}: input #{i} of data type #{t.dtype}" unless t.dtype == OM::FLOAT
+        t
+      end
+
       gemm_weights = {}
       g.nodes.each_with_index do |node, ni|
+        next if fused[ni]
+
         op = node.op_type
         oname = node.outputs[0]
         case [node.domain, op]
+        when ["", "Constant"]
+          t = node["value"] or raise Error, "#{node.name}: a Constant without a tensor"
+          inits[oname] = t
+        when ["", "Conv"]
+          w = floats.call(node, 1)
+          at, hw = window.call(node, dims_of.call(node.inputs[0]))
+          dims = dims_of.call(node.inputs[0])
+          group = node["group"] || 1
+          if group > 1
+            raise Error, "#{node.name}: group #{group} of #{dims[1]} -> #{w.dims[0]} channels: only 1 or one for each channel" unless group == dims[1] && group == w.dims[0]
+
+            conv.call(node, px.call(node.inputs[0]), [1, group, *hw], at, -> { w.data }, w.dims, node.inputs[2].to_s.empty? ? nil : floats.call(node, 2).data, depthwise: true)
+            next
+          end
+          raise Error, "#{node.name}: #{dims[1]} channels, a kernel for #{w.dims[1]}" unless dims[1] == w.dims[1]
+
+          wd, ws = -> { w.data }, w.dims
+          if CV.fold?(CV.geom(dims), at) && !(vals[node.inputs[0]].is_a?(Val) && vals[node.inputs[0]].dtype == :px16)
+            x = f32.call(node.inputs[0])
+            (nm, src, nt), gy, at = CV.fold(CV.geom(dims), hw[1], at)
+            y = Val.new(nil, 0, :px16, [1, gy.c, gy.h, gy.w])
+            y.reg = add_region.call(y.bytes)
+            call.call(nm, src, [y.arg, x.arg], nt)
+            x = y
+            wd = -> { CV.fold_weights(w.data, *w.dims) }
+            ws = [w.dims[0], gy.c]
+          else x = px.call(node.inputs[0])
+          end
+          conv.call(node, x, [1, w.dims[0], *hw], at, wd, ws, node.inputs[2].to_s.empty? ? nil : floats.call(node, 2).data)
+        when ["", "Gemm"]
+          w = floats.call(node, 1)
+          raise Error, "#{node.name}: only x @ W^T + b" unless [node["alpha"] || 1.0, node["beta"] || 1.0, node["transA"] || 0, node["transB"]] == [1.0, 1.0, 0, 1]
+
+          x = px.call(node.inputs[0])
+          raise Error, "#{node.name}: #{x.dims.inspect} @ #{w.dims.inspect}^T" unless x.dims == [1, w.dims[1]]
+
+          b = node.inputs[2].to_s.empty? ? nil : floats.call(node, 2)
+          raise Error, "#{node.name}: a bias of shape #{b.dims.inspect}" unless b.nil? || b.dims == [w.dims[0]]
+
+          conv.call(node, x, [1, w.dims[0]], { kh: 1, kw: 1, sh: 1, sw: 1, dh: 1, dw: 1, pt: 0, pl: 0 }, -> { w.data }, w.dims, b&.data)
+        when ["", "MaxPool"]
+          at, hw = window.call(node, dims_of.call(node.inputs[0]))
+          raise Error, "#{node.name}: MaxPool's indices" if node.outputs.size > 1
+
+          x = px.call(node.inputs[0])
+          y = Val.new(nil, 0, :px16, [1, x.dims[1], *hw])
+          y.reg = add_region.call(y.bytes)
+          nm, src, nt = CV.max_pool(CV.geom(x.dims), CV.geom(y.dims), at)
+          call.call(nm, src, [y.arg, x.arg], nt)
+          vals[oname] = y
+        when ["", "GlobalAveragePool"]
+          x = px.call(node.inputs[0])
+          y = Val.new(nil, 0, :px16, [1, x.dims[1], 1, 1])
+          y.reg = add_region.call(y.bytes)
+          nm, src, nt = CV.mean(CV.geom(x.dims))
+          call.call(nm, src, [y.arg, x.arg], nt)
+          vals[oname] = y
+        when ["", "Relu"], ["", "Clip"]
+          top = clamp.call(node) or raise Error, "#{node.name}: only a Clip from 0"
+          unless (v = vals[node.inputs[0]]).is_a?(Val) && v.dtype == :px16
+            x = f32.call(node.inputs[0])
+            expr = [:max, [:in, 0], [:const, 0.0]]
+            expr = [:min, expr, [:const, scalar.call(node.inputs[2])]] unless top == 0x7C00
+            vals[oname] = Pend.new(expr, [x], nil, x.dims, ni)
+            next
+          end
+          x = px.call(node.inputs[0])
+          y = Val.new(nil, 0, :px16, x.dims)
+          y.reg = add_region.call(y.bytes)
+          nm, src, nt = CV.elementwise(CV.geom(x.dims), top: top)
+          call.call(nm, src, [y.arg, x.arg], nt)
+          vals[oname] = y
         when ["com.microsoft", "MatMulNBits"]
           k, n = node["K"], node["N"]
           raise Error, "#{node.name}: MatMulNBits bits #{node["bits"]}, block_size #{node["block_size"]}: only 4 and 128" \
@@ -508,9 +662,25 @@ module UopGen
                end
           raise Error, "#{node.name}: #{op} #{d.inspect} -> #{nd.inspect}" unless nd.reduce(1, :*) == x.n
 
+          # a feature map of one pixel is the same as [1, C]; anything else is a view of [C, H, W]
+          x = f32.call(node.inputs[0]) if x.dtype == :px16 && nd != d && !(d.drop(2).all?(1) && nd.first(2) == d.first(2) && nd.drop(2).all?(1) && [2, 4].include?(nd.size))
           vals[oname] = Val.new(x.reg, x.off, x.dtype, nd)
         when ["", "Add"], ["", "Sub"], ["", "Mul"], ["", "Div"], ["", "Neg"], ["", "Sigmoid"], ["", "Max"], ["", "Min"], ["", "Equal"],
              ["", "Less"], ["", "LessOrEqual"], ["", "Greater"], ["", "GreaterOrEqual"], ["", "Where"]
+          ab = node.inputs.map { |i| vals[i] }
+          if op == "Add" && ab.all? { |v| v.is_a?(Val) && v.dtype == :px16 } && ab[0].dims == ab[1].dims
+            top = nil
+            name = oname
+            if !alias_of[oname] && readers[oname].size == 1 && (top = clamp.call(g.nodes[readers[oname][0]]))
+              fused[readers[oname][0]] = true
+              name = g.nodes[readers[oname][0]].outputs[0]
+            end
+            y = Val.new(nil, 0, :px16, ab[0].dims)
+            y.reg = add_region.call(y.bytes)
+            nm, src, nt = CV.elementwise(CV.geom(y.dims), add: true, top: top)
+            call.call(nm, src, [y.arg, ab[0].arg, ab[1].arg], nt)
+            next vals[name] = y
+          end
           leaves = []
           mm = nil
           shapes = node.inputs.map { |x| scalar.call(x) ? [] : dims_of.call(x) }
@@ -861,7 +1031,10 @@ module UopGen
         next if v.reg == out_reg && !out_reg.nil? && v.off == out_off[y.name]
 
         o = out_region.call
-        if v.dtype == :f16
+        if v.dtype == :px16
+          nm, src, nt = CV.from_px(CV.geom(v.dims))
+          call.call(nm, src, [[o, out_off[y.name], nb], v.arg], nt)
+        elsif v.dtype == :f16
           nm, code, t = convert_kernel(n, false)
           calls << DG::Call.new(nm, code + DG::BOILER_SPLIT, [[o, out_off[y.name], n * 4], v.arg], [0], t)
         else

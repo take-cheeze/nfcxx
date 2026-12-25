@@ -1,0 +1,489 @@
+# frozen_string_literal: true
+# Convolutions for onnx_dsp.rb: Conv (and Gemm, a 1x1 one) as an fp16 matrix product on the HMX, and the HVX kernels around it.
+#
+# Feature maps [1, C, H, W] between these ops are "px16": fp16 [C / 32][pixels][32], a pixel's 32 channels side by side, pixels in raster
+# order, each plane padded to a multiple of 32 pixels (the padding holds anything) and the region by 128 bytes that a vector load may
+# reach into. A vector is two pixels; an HMX tile is 32 pixels x 32 channels with the rows of two pixels interleaved, one shuffle away.
+#
+# The product: a row of activation tiles is 32 output pixels, and its columns are the kernel's taps x the input's channel blocks.
+# It is done in steps (a block of tile rows with a group of output blocks), in a pipeline: while the graph thread runs step s on the
+# HMX, the pool's other threads bring the operands of step s + 1 into VTCM and write out the results of step s - 1.
+require "digest"
+require_relative "onnx_dsp_ops"
+
+module UopGen
+  module OnnxDSPConv
+    class Error < StandardError; end
+
+    OPS = OnnxDSPOps
+    VTCM_KB = 4096 # for the kernels' operands
+    TILE = 2048
+    TABLES = 8 # tiles for the bias tables
+    PAGE = 256 * 1024 # an HMX read must not cross a page of VTCM's mapping, a multiple of this (hexagon_convnext.rb)
+
+    # c: channels, h x w pixels; cb channel blocks, p pixels a plane
+    Geom = Struct.new(:c, :h, :w) do
+      def cb = (c + 31) / 32
+      def p = (h * w + 31) / 32 * 32
+      def bytes = cb * p * 64 + 128
+    end
+
+    def self.geom(dims)
+      raise Error, "a feature map #{dims.inspect}: [1, C, H, W] or [1, C]" unless [2, 4].include?(dims.size) && dims[0] == 1
+
+      Geom.new(dims[1], dims[2] || 1, dims[3] || 1)
+    end
+
+    # rows: tile rows a step, cols: output blocks a step
+    Plan = Struct.new(:mt, :kt, :nt, :rows, :cols) do
+      def blocks = (mt + rows - 1) / rows
+      def groups = (nt + cols - 1) / cols
+      def steps = blocks * groups
+      def slots(n) = n > 1 ? 2 : 1
+      def tiles = kt * rows * slots(blocks) + kt * cols * slots(groups) + 2 * rows * cols
+      def copied = kt * nt * (groups > 1 ? blocks : 1)
+      # microseconds, roughly: the products, a pipeline's start and end, a step's barriers, weights from DDR
+      def cost = mt * kt * nt * 0.012 * (1 + 2.0 / steps) + 5 * steps + copied * 0.2
+    end
+
+    def self.plan(mt, kt, nt, tiles: VTCM_KB * 1024 / TILE - TABLES)
+      best = nil
+      (1..nt).each do |cols|
+        (1..mt).each do |rows|
+          p = Plan.new(mt, kt, nt, rows, cols)
+          break if kt * rows + kt * cols + 2 * rows * cols > tiles
+
+          best = p if p.tiles <= tiles && (best.nil? || p.cost < best.cost)
+        end
+      end
+      best or raise Error, "a kernel of #{kt} x 32 inputs does not fit VTCM"
+    end
+
+    TYPES = <<~'C'
+      #include <stdint.h>
+      #include <string.h>
+      #include <hexagon_types.h>
+      #include <hexagon_protos.h>
+      #include <hvx_hexagon_protos.h>
+      typedef HVX_Vector V;
+      typedef HVX_VectorPair W2;
+      typedef HVX_Vector __attribute__((aligned(2))) UV;
+      #define INL static inline __attribute__((always_inline))
+      INL V add_hf(V a, V b) { return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a, b)); }
+      INL V low_half(void) { return Q6_V_vand_QR(Q6_Q_vsetq_R(64), -1); }
+      /* a's first 64 bytes, then b's first 64 bytes */
+      INL V halves(V a, V b) { return Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), a, Q6_V_vror_VR(b, 64)); }
+      INL void fetch(const void* p, unsigned width, unsigned rows) { __asm__ volatile("l2fetch(%0, %1)" ::"r"(p), "r"(((unsigned long long)width << 32) | ((unsigned long long)width << 16) | rows)); }
+    C
+
+    HMX = <<~'C'
+      extern unsigned char* __hmx_vtcm;
+      int g_pool_size(void);
+      void g_pool_run(void (*f)(unsigned char**, int), unsigned char** R, int n, void (*h)(unsigned char**), unsigned char** hR);
+      static unsigned char* vt;
+      static const unsigned char *in_, *wt_, *bias_, *add_;
+      static unsigned char* out_;
+      static int phase, nprep_a, nprep_w, nunits, next_unit;
+      #define MIN(a, b) ((a) < (b) ? (a) : (b))
+      INL int rows_of(int s) { return MIN(ROWS, MT - s / GROUPS * ROWS); }
+      INL int cols_of(int s) { return MIN(COLS, NT - s % GROUPS * COLS); }
+      INL unsigned char* slot_a(int s) { return vt + A_AT + (size_t)(BLOCKS > 1 ? s / GROUPS & 1 : 0) * ROWS * KT * 2048; }
+      INL unsigned char* slot_w(int s) { return vt + W_AT + (size_t)(GROUPS > 1 ? s & 1 : 0) * COLS * KT * 2048; }
+      INL unsigned char* slot_b(int s) { return vt + (GROUPS > 1 ? s & 1 : 0) * COLS * 256; }
+      INL unsigned char* slot_o(int s) { return vt + O_AT + (size_t)(s & 1) * ROWS * COLS * 2048; }
+
+      /* tile row t of the map, the taps of kernel row dy: into tile row r of the slot */
+      static void prep_a(unsigned char* a, int r, int t, int dy) {
+        const int first = t * 32;
+        for (int dx = 0; dx < KW; dx++) {
+          int at[32];
+          for (int i = 0, oy = first / WO, ox = first % WO; i < 32; i++) {
+            const int y = oy * SH + dy * DH - PT, x = ox * SW + dx * DW - PL;
+            at[i] = oy < HO && y >= 0 && y < HI && x >= 0 && x < WI ? y * WI + x : -1;
+            if (++ox == WO) ox = 0, oy++;
+          }
+          for (int c = 0; c < CB; c++) {
+            const unsigned char* x = in_ + (size_t)c * PI * 64;
+            V* o = (V*)(a + ((size_t)r * KT + (dy * KW + dx) * CB + c) * 2048);
+            for (int i = 0; i < 16; i++) {
+              const int p = at[2 * i], q = at[2 * i + 1];
+              if (p >= 0 && q == p + 1) { o[i] = Q6_Vh_vshuff_Vh(*(const UV*)(x + p * 64)); continue; }
+              const V u = p < 0 ? Q6_V_vzero() : *(const UV*)(x + p * 64), v = q < 0 ? Q6_V_vzero() : *(const UV*)(x + q * 64);
+              o[i] = Q6_V_lo_W(Q6_W_vshuff_VVR(v, u, -2));
+            }
+          }
+        }
+      }
+      /* output block n's weights and biases */
+      static void prep_w(unsigned char* w, unsigned char* b, int n) {
+        const unsigned char* from = wt_ + (size_t)n * KT * 2048;
+        for (int k = 0; k < KT; k++) {
+          if (k + 2 < KT) fetch(from + (k + 2) * 2048, 128, 16);
+          const V* a = (const V*)(from + k * 2048); V* o = (V*)(w + k * 2048);
+          for (int i = 0; i < 16; i += 4) { const V p = a[i], q = a[i + 1], r = a[i + 2], s = a[i + 3]; o[i] = p; o[i + 1] = q; o[i + 2] = r; o[i + 3] = s; }
+        }
+        *(V*)b = *(const V*)(bias_ + n * 256); *(V*)(b + 128) = Q6_V_vzero();
+      }
+      static void unpack(int s, int n) {
+        const int t0 = s / GROUPS * ROWS, nb = s % GROUPS * COLS + n;
+        const size_t at = ((size_t)nb * PO + t0 * 32) * 64;
+        const V* a = (const V*)(slot_o(s) + (size_t)n * ROWS * 2048);
+        V* y = (V*)(out_ + at);
+        #if ADD
+        const V* e = (const V*)(add_ + at);
+        #endif
+        const V zero = Q6_V_vzero(), top = Q6_Vh_vsplat_R(TOP);
+        for (int i = 0; i < rows_of(s) * 16; i++) {
+          V v = Q6_Vh_vdeal_Vh(a[i]);
+          #if ADD
+          v = add_hf(v, e[i]);
+          #endif
+          #if RELU  /* fp16 bits order as 16-bit integers from 0 up, and every negative is below 0 */
+          v = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(v, zero), top);
+          #endif
+          y[i] = v;
+        }
+        (void)zero; (void)top;
+      }
+      static void unit(int u) {
+        const int s = phase;
+        if (u < nprep_a) { prep_a(slot_a(s), u / KH, s / GROUPS * ROWS + u / KH, u % KH); return; }
+        u -= nprep_a;
+        if (u < nprep_w) { prep_w(slot_w(s) + (size_t)u * KT * 2048, slot_b(s) + u * 256, s % GROUPS * COLS + u); return; }
+        unpack(s - 2, u - nprep_w);
+      }
+      static void work(void) { for (int u; (u = __atomic_fetch_add(&next_unit, 1, __ATOMIC_RELAXED)) < nunits;) unit(u); }
+      static void helper(unsigned char** R, int slice) { (void)R; (void)slice; work(); __asm__ volatile("barrier" ::: "memory"); }
+      /* the accumulators += n activation tiles x n weight tiles, up to 32 a read, none across a page of VTCM */
+      INL void multiply(const unsigned char* a, const unsigned char* w, int n) {
+        for (int k = 0, m; k < n; k += m) {
+          const int pa = (int)((PAGE - ((uintptr_t)(a + k * 2048) & (PAGE - 1))) >> 11), pw = (int)((PAGE - ((uintptr_t)(w + k * 2048) & (PAGE - 1))) >> 11);
+          m = MIN(MIN(n - k, 32), MIN(pa, pw));
+          const int l = m * 2048 - 1;
+          __asm__ volatile("{ activation.hf = mxmem(%0,%1):deep\n weight.hf = mxmem(%2,%3) }" ::"r"(a + k * 2048), "r"(l), "r"(w + k * 2048), "r"(l) : "memory");
+        }
+      }
+      static void matrix(unsigned char** R) {
+        (void)R;
+        const int s = phase - 1;
+        if (s >= 0 && s < BLOCKS * GROUPS)
+          for (int n = 0; n < cols_of(s); n++) {
+            __asm__ volatile("bias = mxmem(%0)" ::"r"(slot_b(s) + n * 256) : "memory");
+            for (int t = 0; t < rows_of(s); t++) {
+              multiply(slot_a(s) + (size_t)t * KT * 2048, slot_w(s) + (size_t)n * KT * 2048, KT);
+              __asm__ volatile("mxmem(%0,%1):after.hf = acc" ::"r"(slot_o(s) + ((size_t)n * ROWS + t) * 2048), "r"(0) : "memory");
+            }
+          }
+        __asm__ volatile("barrier" ::: "memory");
+        work();
+      }
+      static void run(void) {
+        vt = __hmx_vtcm;
+        for (phase = 0; phase < BLOCKS * GROUPS + 2; phase++) {
+          const int s = phase, live = s < BLOCKS * GROUPS;
+          nprep_a = live && s % GROUPS == 0 ? rows_of(s) * KH : 0;
+          nprep_w = live && (GROUPS > 1 || s == 0) ? cols_of(s) : 0;
+          nunits = nprep_a + nprep_w + (s >= 2 ? cols_of(s - 2) : 0);
+          next_unit = 0;
+          __asm__ volatile("barrier" ::: "memory");
+          g_pool_run(helper, 0, g_pool_size() > 1 ? g_pool_size() - 1 : 1, matrix, 0);
+        }
+      }
+    C
+
+    def self.finish(base, src, sig, body, threads)
+      core = "#{src}\n__attribute__((noinline)) void KNAME(#{sig.join(", ")}#{", const int core" if threads.positive?}) {\n#{body}}\n"
+      name = "#{base}_#{Digest::SHA256.hexdigest(core)[0, 8]}"
+      [name, core.sub("KNAME", name), threads]
+    end
+
+    def self.param(type, bytes, j) = "#{type}* restrict __attribute__((align_value(128))) data#{j}_#{bytes / { "float" => 4, "unsigned char" => 1 }.fetch(type)}"
+
+    # out = conv(x) [+ add] [clamped to 0 .. top]: parameters out, x, weights, biases [, add]. at: kh kw sh sw dh dw pt pl; top: nil, or
+    # the upper bound's fp16 bits
+    def self.conv(x, y, at, add: false, top: nil)
+      pl = plan(y.p / 32, at[:kh] * at[:kw] * x.cb, y.cb)
+      a, w = TABLES * TILE, pl.kt * pl.rows * pl.slots(pl.blocks) * TILE
+      defs = { CB: x.cb, HI: x.h, WI: x.w, PI: x.p, NT: y.cb, HO: y.h, WO: y.w, PO: y.p, KT: pl.kt, MT: pl.mt, ROWS: pl.rows, COLS: pl.cols,
+               BLOCKS: pl.blocks, GROUPS: pl.groups, A_AT: a, W_AT: a + w, O_AT: a + w + pl.kt * pl.cols * pl.slots(pl.groups) * TILE,
+               PAGE: PAGE, ADD: add ? 1 : 0, RELU: top ? 1 : 0, TOP: top || 0, KH: at[:kh], KW: at[:kw], SH: at[:sh], SW: at[:sw], DH: at[:dh],
+               DW: at[:dw], PT: at[:pt], PL: at[:pl] }
+      raise Error, "#{pl.cols} output blocks a step: too many bias tables" if 2 * pl.cols * 256 > a
+
+      sizes = [y.bytes, x.bytes, pl.kt * pl.nt * TILE, pl.nt * 256] + (add ? [y.bytes] : [])
+      body = "  out_ = data0_#{sizes[0]}; in_ = data1_#{sizes[1]}; wt_ = data2_#{sizes[2]}; bias_ = data3_#{sizes[3]}; #{"add_ = data4_#{sizes[4]};" if add}\n  run();\n"
+      finish("hmx_conv_#{x.c}x#{x.h}x#{x.w}_#{y.c}_k#{at[:kh]}x#{at[:kw]}", TYPES + defs.map { |k, v| "#define #{k} #{v}\n" }.join + HMX,
+             sizes.each_with_index.map { |n, j| param("unsigned char", n, j) }, body, 0)
+    end
+
+    # [N, C, kh, kw] float32 -> the tiles conv() reads: [output block][tap][input block], tile vector i = inputs 2i and 2i + 1
+    def self.pack_weights(data, n, c, taps)
+      bits = f16(data)
+      cb = (c + 31) / 32
+      zero = [0].pack("v") * 1024
+      out = String.new(capacity: (n + 31) / 32 * taps * cb * TILE, encoding: Encoding::BINARY)
+      (0...n).step(32) do |n0|
+        cols = [32, n - n0].min
+        taps.times do |t|
+          (0...c).step(32) do |c0|
+            tile = Array.new(1024, 0)
+            [32, c - c0].min.times do |i|
+              row = 64 * (i / 2) + i % 2
+              cols.times { |j| tile[row + 2 * j] = bits[((n0 + j) * c + c0 + i) * taps + t] }
+            end
+            out << (tile.any? ? tile.pack("v*") : zero)
+          end
+        end
+      end
+      out
+    end
+
+    # float32 -> an HMX bias table for each 32 outputs: word i's high half is output i's
+    def self.pack_biases(data, n)
+      b = data ? f16(data) : [0] * n
+      (0...n).step(32).map { |i| (Array.new(32) { |j| (b[i + j] || 0) << 16 } + [0] * 32).pack("V*") }.join
+    end
+
+    # float32 bytes -> fp16 bits, rounded to even; past fp16's range: refused
+    def self.f16(data)
+      data.unpack("V*").map do |u|
+        s = u >> 16 & 0x8000
+        e = (u >> 23 & 255) - 112
+        m = u & 0x7FFFFF
+        if e >= 1
+          r = (e << 10 | m >> 13) + ((m & 0x1FFF) + (m >> 13 & 1) > 0x1000 ? 1 : 0)
+          raise Error, "a weight past fp16's range" if r >= 0x7C00
+
+          s | r
+        elsif e < -10 then s
+        else
+          m |= 0x800000
+          k = 14 - e
+          half = 1 << (k - 1)
+          s | ((m >> k) + ((m & (2 * half - 1)) + (m >> k & 1) > half ? 1 : 0))
+        end
+      end
+    end
+
+    # ***** the kernels around it *****
+
+    # w rows of 32 words, transposed: five perfect shuffles
+    TRANSPOSE = <<~'C'
+      INL void transpose(V* v) {
+        V t[32];
+        for (int k = 0; k < 5; k++) {
+          for (int i = 0; i < 16; i++) { const W2 w = Q6_W_vshuff_VVR(v[i + 16], v[i], -4); t[2 * i] = Q6_V_lo_W(w); t[2 * i + 1] = Q6_V_hi_W(w); }
+          for (int i = 0; i < 32; i++) v[i] = t[i];
+        }
+      }
+    C
+
+    def self.hvx(base, defs, more, sizes, types, units, work, body)
+      t = OPS.threads(units, work)
+      range = t.positive? ? "  const int per = (#{units} + #{t - 1}) / #{t}, lo = core * per, hi = lo + per < #{units} ? lo + per : #{units};\n" : "  const int lo = 0, hi = #{units};\n"
+      finish(base, TYPES + defs.map { |k, v| "#define #{k} #{v}\n" }.join + more, sizes.each_with_index.map { |n, j| param(types[j], n, j) },
+             "#{sizes.each_with_index.map { |n, j| "  #{types[j]}* a#{j} = data#{j}_#{n / { "float" => 4, "unsigned char" => 1 }.fetch(types[j])};\n" }.join}#{range}  for (int u = lo; u < hi; u++) {\n#{body}  }\n", t)
+    end
+
+    # float32 [C, H, W] -> px16; units of 32 pixels of a channel block
+    def self.to_px(g)
+      hvx("nx_to_px_#{g.c}x#{g.h}x#{g.w}", { C: g.c, HW: g.h * g.w, P: g.p }, TRANSPOSE, [g.bytes, g.c * g.h * g.w * 4], ["unsigned char", "float"],
+          g.cb * (g.p / 32), g.c * g.h * g.w, <<~'C')
+            const int cb = u / (P / 32), at = u % (P / 32) * 32, n = HW - at < 32 ? HW - at : 32;
+            V v[32];
+            for (int c = 0; c < 32; c++) {
+              const float* x = a1 + (size_t)(cb * 32 + c) * HW + at;
+              if (cb * 32 + c >= C) v[c] = Q6_V_vzero();
+              else if (n == 32) v[c] = *(const UV*)x;
+              else { v[c] = Q6_V_vzero(); memcpy(v + c, x, n * 4); }
+            }
+            transpose(v);
+            V* y = (V*)(a0 + ((size_t)cb * P + at) * 64);
+            const V z = Q6_V_vzero();
+            for (int i = 0; i < 16; i++)
+              y[i] = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(v[2 * i + 1], z), Q6_Vqf32_vadd_VsfVsf(v[2 * i], z))));
+          C
+    end
+
+    # A convolution of few channels: the kernel's columns as channels (dx * C + c) of a map that is as wide as the output, so that a
+    # tile's lanes are used and a (kh, 1) kernel is left. float32 [C, H, W] -> that map; units of a row
+    def self.fold?(x, at) = at[:kw] > 1 && x.c * at[:kw] <= 32 && at[:sw] <= 2
+
+    def self.fold(x, wo, at)
+      y = Geom.new(x.c * at[:kw], x.h, wo)
+      reach = [(wo - 1) * at[:sw] + (at[:kw] - 1) * at[:dw] + 1 - at[:pl], x.w].max
+      nm = hvx("nx_fold_#{x.c}x#{x.h}x#{x.w}_k#{at[:kw]}s#{at[:sw]}", { C: x.c, HI: x.h, WI: x.w, WO: wo, KW: at[:kw], SW: at[:sw], DW: at[:dw], PL: at[:pl], ROW: at[:pl] + reach + 96 },
+               TRANSPOSE, [y.bytes, x.c * x.h * x.w * 4], ["unsigned char", "float"], x.h, y.c * x.h * wo, <<~'C')
+                 float row[C][ROW] __attribute__((aligned(128)));
+                 memset(row, 0, sizeof row);
+                 for (int c = 0; c < C; c++) {
+                   if (u + 2 < hi) fetch(a1 + ((size_t)c * HI + u + 2) * WI, WI * 4, 1);
+                   memcpy(row[c] + PL, a1 + ((size_t)c * HI + u) * WI, WI * 4);
+                 }
+                 const V z = Q6_V_vzero();
+                 for (int ox = 0; ox < WO; ox += 32) {
+                   V v[32];
+                   for (int i = 0; i < 32; i++) v[i] = z;
+                   for (int dx = 0; dx < KW; dx++) for (int c = 0; c < C; c++) {
+                     const float* x = row[c] + ox * SW + dx * DW;
+                     v[dx * C + c] = SW == 1 ? *(const UV*)x : Q6_V_lo_W(Q6_W_vdeal_VVR(*(const UV*)(x + 32), *(const UV*)x, -4));
+                   }
+                   transpose(v);
+                   for (int i = 0; i < 32 && ox + i < WO; i += 2) {
+                     const V o = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(v[i + 1], z), Q6_Vqf32_vadd_VsfVsf(v[i], z))));
+                     unsigned char* y = a0 + ((size_t)u * WO + ox + i) * 64;
+                     if (ox + i + 1 < WO) *(UV*)y = o; else memcpy(y, &o, 64);
+                   }
+                 }
+               C
+      [nm, y, at.merge(kw: 1, sw: 1, dw: 1, pl: 0)]
+    end
+
+    # [N, C, kh, kw] float32 -> the folded kernel's [N, kw * C, kh]
+    def self.fold_weights(data, n, c, kh, kw)
+      w = data.unpack("V*")
+      Array.new(n * c * kh * kw) do |i|
+        dy = i % kh
+        dx, ch = (i / kh % (kw * c)).divmod(c)
+        w[((i / (kh * kw * c) * c + ch) * kh + dy) * kw + dx]
+      end.pack("V*")
+    end
+
+    # px16 -> float32 [C, H, W]
+    def self.from_px(g)
+      hvx("nx_from_px_#{g.c}x#{g.h}x#{g.w}", { C: g.c, HW: g.h * g.w, P: g.p }, TRANSPOSE, [g.c * g.h * g.w * 4, g.bytes], ["float", "unsigned char"],
+          g.cb * (g.p / 32), g.c * g.h * g.w, <<~'C')
+            const int cb = u / (P / 32), at = u % (P / 32) * 32, n = HW - at < 32 ? HW - at : 32;
+            const V* x = (const V*)(a1 + ((size_t)cb * P + at) * 64);
+            const V one = Q6_Vh_vsplat_R(0x3C00);
+            V v[32];
+            for (int i = 0; i < 16; i++) {
+              const W2 w = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(x[i]), one);
+              v[2 * i] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(w)); v[2 * i + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(w));
+            }
+            if (HW == 1) { memcpy(a0 + cb * 32, v, (size_t)(C - cb * 32 < 32 ? C - cb * 32 : 32) * 4); continue; }
+            transpose(v);
+            for (int c = 0; c < 32 && cb * 32 + c < C; c++) {
+              float* y = a0 + (size_t)(cb * 32 + c) * HW + at;
+              if (n == 32) *(UV*)y = v[c]; else memcpy(y, v + c, n * 4);
+            }
+          C
+    end
+
+    # out = a + b, a clamped to 0 .. top (fp16 bits), or both: over whole planes
+    def self.elementwise(g, add: false, top: nil)
+      n = g.cb * g.p / 2
+      hvx("nx_px_ew_#{g.c}x#{g.h}x#{g.w}", { NV: n }, "", [g.bytes] * (add ? 3 : 2), ["unsigned char"] * 3, (n + 255) / 256, n * 64, <<~C)
+        const int end = (u + 1) * 256 < NV ? (u + 1) * 256 : NV;
+        for (int i = u * 256; i < end; i++) {
+          V v = ((const V*)a1)[i];
+          #{"v = add_hf(v, ((const V*)a2)[i]);" if add}
+          #{"v = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(v, Q6_V_vzero()), Q6_Vh_vsplat_R(#{top}));" if top}
+          ((V*)a0)[i] = v;
+        }
+      C
+    end
+
+    # a depthwise convolution [+ add] [clamped]: parameters as conv()'s; sums in qf32; units of an output row of a channel block
+    def self.depthwise(x, y, at, add: false, top: nil)
+      taps = at[:kh] * at[:kw]
+      sizes = [y.bytes, x.bytes, y.cb * taps * 128, y.cb * 128] + (add ? [y.bytes] : [])
+      nm, src, nt = hvx("nx_px_dw_#{x.c}x#{x.h}x#{x.w}_k#{at[:kh]}x#{at[:kw]}",
+                        { HI: x.h, WI: x.w, PI: x.p, HO: y.h, WO: y.w, PO: y.p, KH: at[:kh], KW: at[:kw], SH: at[:sh], SW: at[:sw], DH: at[:dh], DW: at[:dw],
+                          PT: at[:pt], PL: at[:pl] }, <<~'C', sizes, ["unsigned char"] * 5, y.cb * y.h, y.cb * y.h * y.w * taps * 32, <<~D)
+                            static const unsigned char none[WI * 64 + 128] __attribute__((aligned(128)));
+                            INL V pixel(const unsigned char* r, int x) { return x < 0 || x >= WI ? Q6_V_vzero() : *(const UV*)(r + x * 64); }
+                            INL int floor_div(int a, int b) { return a >= 0 ? a / b : -((b - 1 - a) / b); }
+                          C
+                            const int cb = u / HO, oy = u % HO;
+                            const unsigned char *x = a1 + (size_t)cb * PI * 64, *r[KH];
+                            for (int dy = 0; dy < KH; dy++) { const int iy = oy * SH + dy * DH - PT; r[dy] = iy < 0 || iy >= HI ? none : x + (size_t)iy * WI * 64; }
+                            { const int next = (oy + 1) * SH + (KH - 1) * DH - PT; if (next > 0 && next < HI) fetch(x + (size_t)next * WI * 64, WI * 64, 1); }
+                            const V* w = (const V*)a2 + cb * KH * KW;
+                            const V one = Q6_Vh_vsplat_R(0x3C00), zero = Q6_V_vzero(), top = Q6_Vh_vsplat_R(#{top || 0});
+                            const W2 b = Q6_Wqf32_vmpy_VhfVhf(((const V*)a3)[cb], one);
+                            /* pixels first .. last take every tap from inside the row */
+                            const int first = (PL + SW - 1) / SW, last = floor_div(WI - 1 + PL - (KW - 1) * DW, SW);
+                            for (int ox = 0; ox < WO; ox += 2) {
+                              V p = Q6_V_lo_W(b), q = Q6_V_hi_W(b);
+                              const int in = ox >= first && ox + 1 <= last;
+                              for (int dy = 0; dy < KH; dy++) for (int dx = 0; dx < KW; dx++) {
+                                const int ix = ox * SW + dx * DW - PL;
+                                const V v = in ? (SW == 1 ? *(const UV*)(r[dy] + ix * 64) : halves(*(const UV*)(r[dy] + ix * 64), *(const UV*)(r[dy] + (ix + SW) * 64)))
+                                               : halves(pixel(r[dy], ix), pixel(r[dy], ix + SW));
+                                const W2 m = Q6_Wqf32_vmpy_VhfVhf(v, w[dy * KW + dx]);
+                                p = Q6_Vqf32_vadd_Vqf32Vqf32(p, Q6_V_lo_W(m)); q = Q6_Vqf32_vadd_Vqf32Vqf32(q, Q6_V_hi_W(m));
+                              }
+                              V o = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q, p));
+                              const size_t at = ((size_t)cb * PO + oy * WO + ox) * 64;
+                              #{"o = add_hf(o, *(const UV*)(a4 + at));" if add}
+                              #{"o = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(o, zero), top);" if top}
+                              if (ox + 1 < WO) *(UV*)(a0 + at) = o; else memcpy(a0 + at, &o, 64);
+                            }
+                            (void)zero; (void)top;
+                          D
+      [nm, src, nt]
+    end
+
+    # [C, 1, kh, kw] float32 -> [channel block][tap] vectors, both halves the block's 32 channels; and biases the same way
+    def self.pack_depthwise(data, c, taps)
+      bits = data ? f16(data) : [0] * (c * taps)
+      (0...c).step(32).flat_map { |c0| (0...taps).map { |t| (Array.new(32) { |i| c0 + i < c ? bits[(c0 + i) * taps + t] : 0 } * 2).pack("v*") } }.join
+    end
+
+    # the largest of a window's pixels inside the map; units of an output row of a channel block. Fp16 bits are compared as integers
+    # after the negative ones are flipped into two's complement's order
+    def self.max_pool(x, y, at)
+      hvx("nx_px_max_#{x.c}x#{x.h}x#{x.w}", { HI: x.h, WI: x.w, PI: x.p, HO: y.h, WO: y.w, PO: y.p, KH: at[:kh], KW: at[:kw], SH: at[:sh], SW: at[:sw], DH: at[:dh],
+                                              DW: at[:dw], PT: at[:pt], PL: at[:pl] }, <<~'C', [y.bytes, x.bytes], ["unsigned char"] * 2, y.cb * y.h, y.cb * y.h * y.w * at[:kh] * at[:kw] * 32, <<~'D')
+        INL V order(V v) { return Q6_V_vxor_VV(v, Q6_Vuh_vlsr_VuhR(Q6_Vh_vasr_VhR(v, 15), 1)); }
+      C
+        /* the rows' maximum first, then along the row */
+        const int cb = u / HO, oy = u % HO;
+        const unsigned char* x = a1 + (size_t)cb * PI * 64;
+        const V least = Q6_Vh_vsplat_R(-32768);
+        V row[(WI + 1) / 2 + 1];
+        int any = 0;
+        if (oy + 1 < HO) fetch(x + (size_t)((oy + 1) * SH + (KH - 1) * DH - PT - SH + 1 < 0 ? 0 : (oy + 1) * SH + (KH - 1) * DH - PT - SH + 1) * WI * 64, WI * 64, SH);
+        for (int dy = 0; dy < KH; dy++) {
+          const int iy = oy * SH + dy * DH - PT;
+          if (iy < 0 || iy >= HI) continue;
+          const UV* r = (const UV*)(x + (size_t)iy * WI * 64);
+          for (int i = 0; i < (WI + 1) / 2; i++) { const V v = order(r[i]); row[i] = any ? Q6_Vh_vmax_VhVh(row[i], v) : v; }
+          any = 1;
+        }
+        for (int ox = 0; ox < WO; ox++) {
+          V m = least;
+          for (int dx = 0; dx < KW; dx++) {
+            const int ix = ox * SW + dx * DW - PL;
+            if (ix >= 0 && ix < WI) m = Q6_Vh_vmax_VhVh(m, *(const UV*)((const char*)row + ix * 64));
+          }
+          V t = order(m);
+          memcpy(a0 + ((size_t)cb * PO + oy * WO + ox) * 64, &t, 64);
+        }
+      D
+    end
+
+    # the mean over the pixels: px16 of one pixel
+    def self.mean(x)
+      y = Geom.new(x.c, 1, 1)
+      hvx("nx_px_mean_#{x.c}x#{x.h}x#{x.w}", { HW: x.h * x.w, PI: x.p, PO: y.p }, "", [y.bytes, x.bytes], ["unsigned char"] * 2, x.cb, x.cb * x.p * 32, <<~C)
+        const V* x = (const V*)(a1 + (size_t)u * PI * 64);
+        const V one = Q6_Vh_vsplat_R(0x3C00);
+        V p = Q6_V_vzero(), q = p;
+        for (int i = 0; i < (HW + 1) / 2; i++) {
+          V v = x[i];
+          if (2 * i + 1 == HW) v = Q6_V_vand_VV(v, low_half());
+          const W2 w = Q6_Wqf32_vmpy_VhfVhf(v, one);
+          p = Q6_Vqf32_vadd_Vqf32Vqf32(p, Q6_V_lo_W(w)); q = Q6_Vqf32_vadd_Vqf32Vqf32(q, Q6_V_hi_W(w));
+        }
+        union { float f; int i; } c = {#{OPS.fmt(1.0 / (x.h * x.w))}};
+        const V k = Q6_V_vsplat_R(c.i);
+        /* lanes 0 .. 15 are the first pixel's channels, 16 .. 31 the second's */
+        p = Q6_Vqf32_vadd_Vqf32Vqf32(p, Q6_V_vror_VR(p, 64)); q = Q6_Vqf32_vadd_Vqf32Vqf32(q, Q6_V_vror_VR(q, 64));
+        p = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(p), k); q = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(q), k);
+        *(V*)(a0 + (size_t)u * PO * 64) = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q, p));
+      C
+    end
+  end
+end

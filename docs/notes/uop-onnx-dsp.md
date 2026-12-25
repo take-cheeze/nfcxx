@@ -122,6 +122,28 @@ rows; a scatter would write only those).
 `mk_layer_fixture.py`): the kernels it picks, the dataflow, the in-place caches, the output layout and program lines, and
 with `CLANG` set that every kernel compiles for v68 HVX. The values are checked on the board: qemu does not run HVX qf32.
 
+## Convolutional models
+
+`scripts/uopgen/targets/onnx_dsp_conv.rb` (2026-12-25). Models from onnxmodelzoo, simplified by onnxsim and compiled by
+`compile_nfcxx.rb` with nothing written for them, on a Q8B (V68), float32 input, against onnxruntime in float32 on 600 Imagenette images:
+
+| | time on the DSP | same class as float32 | top-1 of 1000, DSP / float32 |
+|---|---:|---:|---:|
+| ResNet-18 | 4.6 ms | 600 of 600 | 461 / 461 |
+| MobileNetV2 1.0 | 4.6 ms | 599 of 600 | 470 / 470 |
+| ResNet-50 | 7.7 ms | 600 of 600 | 516 / 516 |
+
+- **Feature maps** are fp16, a pixel's channels side by side in blocks of 32. Two pixels are a vector, and an HMX tile's rows are one
+  shuffle away.
+- **A convolution is a matrix product**: 32 output pixels a tile, the kernel's taps times the input's channel blocks as its inputs. It
+  runs in steps: while the HMX does one, the other threads bring in the operands of the next and write out the last one's result.
+  A Relu, a Clip from 0 and the Add of a residual are part of the writing.
+- **The first layer** has 3 channels, so its kernel's columns become channels too (7 x 3 = 21): 4.4 -> 1.2 ms for ResNet-18's.
+- **Depthwise convolutions** run on the HVX threads.
+
+`tests/uop/hexagon_graph/test_onnx_dsp_conv.rb` compiles whole programs for the host, with the HVX intrinsics and the HMX written in C, and
+compares them with the ops done plainly.
+
 ## Checked against the fork
 
 The kernels and their sources are written the way the fork's renderer writes them for these ops. For the same model, nfcxx
@@ -153,4 +175,6 @@ while nfcxx passes the product on directly.
 - Matrices whose inputs are not a multiple of 128 (pad the codes and the operand) or are more than 10240 (split the product).
 - Make the rest of the layer faster than the fork's: the attention products on the HMX, a KV cache scatter in place of the
   one-hot write, fp16 values between the GEMMs and the elementwise code.
+- Convolutions: groups other than 1 and depthwise, average pools, batches; buffers planned over the whole graph
+  (`vtcm_plan.rb`), so that maps stay in VTCM between convolutions.
 - Move the QDQ CNN path the same way (`QLinearConv` and a table-lookup op from onnxsim, `hmx_qconv.rb` in nfcxx).
