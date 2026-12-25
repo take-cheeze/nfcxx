@@ -42,7 +42,8 @@ ROOT = File.expand_path("..", __dir__)
 # say who removes what, not what is compiled.
 KEY_ENV_LEFT_OUT = %w[NFCXX_CACHE_LOG NFCXX_CACHE_REMOTE NFCXX_TIME_LOG NFCXX_TRACE NFCXX_TRACE_OWNER NFCXX_TRACE_UNIT
                       NFCXX_TRACE_PENDING NFCXX_TMP_OWNED NFCXX_FALLBACK_MARKER NFCXX_OWNED_CUDATMP NFCXX_OWNED_TMP
-                      NFCXX_OWNED_CTMP NFCXX_OWNED_PTMP NFCXX_OWNED_ECCP NFCXX_LOOP_STATUS NFCXX_LOOP_STATE].freeze
+                      NFCXX_OWNED_CTMP NFCXX_OWNED_PTMP NFCXX_OWNED_ECCP NFCXX_LOOP_STATUS NFCXX_LOOP_STATE
+                      NFCXX_BORROWCK_CACHE NFCXX_BORROWCK_JOBS].freeze
 # the handoff prefixes: the setup records the Ruby driver passes the body (NFCXX_SETUP_*), unset by the body when it reads them
 KEY_ENV_LEFT_OUT_PREFIXES = %w[NFCXX_SETUP_].freeze
 
@@ -129,6 +130,7 @@ def key_inputs(opt, deps)
   edg = "#{env_value('EDG_BUILD', File.join(ROOT, 'build/edg'))}/bin"
   lines = ["nfcxx-cache-1", "argv:" + opt[:args].map { |a| " #{shell_quote(a)}" }.join,
            "cwd: #{opt[:cwd]}", "out: #{realpath_m(opt[:out], opt[:cwd])}", "src: #{realpath_m(opt[:src], opt[:cwd])}"]
+  lines << "SOURCE_DATE_EPOCH=#{ENV["SOURCE_DATE_EPOCH"]}" unless ENV["SOURCE_DATE_EPOCH"].to_s.empty?   # __DATE__, __TIME__
   lines.concat(nfcxx_env_lines)
   lines << sha_line(File.binread(File.join(ROOT, "scripts", "nfcxx-body.rb")))
   lines << sha_line(concat_files(regular_files_under(File.join(ROOT, "scripts"))))

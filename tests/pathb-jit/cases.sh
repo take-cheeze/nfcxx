@@ -27,8 +27,9 @@ one() {
   # (libstdc++'s messages; and the library's variadic functions, called from its headers)
   [ "$jitos.$n" = Linux.eh_libstdcxx_throw ] || [ "$n" != eh_libstdcxx_throw ] || { echo "skip $n: Linux's"; return; }
   if [ "$jitos" != Darwin ] && [ ${#jitexec[@]} -gt 0 ]; then
-    # nfcxx is the host's: its C++ compiler makes the vector helpers, and its front end does not say which results AArch64 returns through x8
-    case $n in vector_ops|qbe_vector_intrinsics) echo "skip $n: the host's"; return ;; esac
+    # nfcxx is the host's: its C++ compiler makes the vector helpers, its front end does not say which results AArch64 returns through x8,
+    # and its long double constants are x87's
+    case $n in vector_ops|qbe_vector_intrinsics|qbe_fp_classify_flags_ld) echo "skip $n: the host's"; return ;; esac
     [ "$jitarch.$n" = aarch64.eh_exception_ptr ] && { echo "skip $n: the host's"; return; }
   fi
   mkdir -p "$d"

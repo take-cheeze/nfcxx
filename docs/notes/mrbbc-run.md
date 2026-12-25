@@ -28,6 +28,7 @@ scripts/mrbbc-run fib.rb 30        # later runs: the cached executable, started 
 | `MRBBC_RUN_CACHE` | The cache directory. Default `${XDG_CACHE_HOME:-~/.cache}/nfcxx-mrbbc-run`. |
 | `MRBBC_RUN_NFCAST_RB` | The nfcast-rb host. Default `build/nfcast-rb/nfcast-rb`. |
 | `MRBBC_RUN_VERBOSE=1` | Say on stderr when a build starts, when a run is interpreted, and why a script runs under CRuby or not in nfcast-rb. |
+| `MRBBC_BACKEND` | `qbe` (default: the code generator behind the QBE IL, `scripts/mrbbc-codegen`) or `c`: the program is emitted as C (`scripts/pathb-c-emit.rb`) and compiled by `$CC` with `MRBBC_C_CFLAGS` (default `-O2`). The code is faster and the first run slower: the battle simulator (`tools/battlesim/rpg2k.rb`) runs 69 % more battles per second with gcc 13. Part of the cache key; `MRBBC_FRAME_REGS` is QBE's only. |
 | `MRBBC_VALUE` | The value layout (8, 4 or 16; part of the cache key). nfcast-rb runs value 8 only. |
 | `NFCAST_RB_CACHE` | nfcast-rb's own cache of compiled code. Default `CACHE/nfcast-rb`. nfcast-rb's other variables (`NFCAST_RB_TIER`, ...) pass through. |
 | `RUBY` | The CRuby that runs scripts mrbbc refused. |
@@ -70,7 +71,7 @@ lowering grows little with the script, the native build more.
 
 ## The cache
 
-An entry is `CACHE/KEY`. KEY is the SHA-256 of the script's real path, this checkout's path and `MRBBC_VALUE`. The launcher
+An entry is `CACHE/KEY`. KEY is the SHA-256 of the script's real path, this checkout's path, `MRBBC_VALUE` and, when it is not `qbe`, `MRBBC_BACKEND`. The launcher
 (`scripts/mrbbc-run`) and `scripts/mrbbc-run.rb` compute the same key. An entry holds:
 
 - `program`: the executable;

@@ -8,8 +8,8 @@
 # For arm64_apple also of bytes and halfwords, whose values are not extended: its callers do that; and structures aligned on 16 bytes.
 # For arm64 also of bytes and halfwords, which the function that takes them extends, and whoever uses a result.
 # For i386 and i386_regparm3 also of bytes and halfwords (which nobody extends in a result of gcc's), without floats, and without longs in structures (which C aligns on 4 there).
-# For csky and csky_fpu also of bytes and halfwords, which whoever passes or returns them extends.
-#   abi.rb SEED COUNT PREFIX [arm64|arm64_apple|i386|i386_regparm3|csky|csky_fpu]
+# For csky, csky_fpu and mips_psp also of bytes and halfwords, which whoever passes or returns them extends.
+#   abi.rb SEED COUNT PREFIX [arm64|arm64_apple|i386|i386_regparm3|csky|csky_fpu|mips_psp]
 class Abi
   FIELDS = { "b" => ["signed char", 1], "h" => ["short", 2], "w" => ["int", 4], "l" => ["long", 8], "s" => ["float", 4],
              "d" => ["double", 8] }.freeze
@@ -20,7 +20,7 @@ class Abi
   def initialize(seed, count, arch)
     narrow = arch == "arm64_apple"
     ia32 = arch.start_with?("i386")
-    csky = arch.start_with?("csky")
+    csky = arch.start_with?("csky", "mips")
     @callee = arch == "arm64"
     @ia32 = ia32
     @words = ia32 || csky

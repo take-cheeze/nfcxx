@@ -1,0 +1,2 @@
+- mrbbc: `UNIXSocket`, `UNIXServer`, `Addrinfo.unix`, `IO.select`, `IO::TimeoutError`, a socket's `shutdown` and `close_write`, and `Process.spawn` with descriptors (`fd => io`), `close_others:` and `pgroup:`, so a closed world program can start a worker and talk to it.
+- mrbbc: `File::Stat`'s questions about the mode (`sticky?`, `world_writable?`, `ftype`, ...), `File.writable?`, `Random.urandom`, `FileUtils.mkdir_p` with `mode:`, `FileUtils.remove_entry`, and the forms of `gets`, `readline` and `File.readlines` with a separator, a limit or `chomp:`.

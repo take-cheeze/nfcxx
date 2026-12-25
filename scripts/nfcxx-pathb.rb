@@ -158,7 +158,7 @@ IR_RT = "nfcxx_ir.c".freeze
 PROF_WRAP = "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".freeze
 CHOICES = %w[default pathb gcc].freeze
 # the environment variables the plan reads (the bash's defaults for the linker and the dialect): their values are the facts'
-PLAN_ENV = %w[NFCXX_LD NFCXX_DIALECT NFCXX_BORROWCK NFCXX_BORROWCK_INIT NFCXX_PROOF].freeze
+PLAN_ENV = %w[NFCXX_LD NFCXX_DIALECT NFCXX_BORROWCK NFCXX_BORROWCK_INIT NFCXX_PROOF NFCXX_PREFIX_MAP NFCXX_PATHB_FALLBACK].freeze
 # the -fsanitize= checks the bash implements (its sanitize block; docs/notes/ubsan.md)
 SANITIZE_CHECKS = %w[undefined signed-integer-overflow integer-divide-by-zero shift bounds null unreachable return
                      float-cast-overflow].freeze
@@ -535,7 +535,7 @@ class Plan
       elsif x.end_with?(".o")
         @files << x
         @nobj += 1
-      elsif x.start_with?("-") || x.end_with?(".a") || x.end_with?(".so")
+      elsif x.start_with?("-") || x.end_with?(".a") || x.match?(/\.so(?:\.[0-9]+)*\z/)
         @files << x
       elsif x.end_with?(".cu") || x.end_with?(".cpp2")
         unported("#{x} (CUDA or cppfront input)")
@@ -593,7 +593,7 @@ class Plan
     unported("the gcc backend (scripts/nfcxx-gcc-plan.rb)") if @choice == "gcc"
     unported("the gcc backend (--target=: scripts/nfcxx-gcc-plan.rb)") unless
       @choice == "pathb" || @safeptr || default_selected?
-    @default_backend = @choice == "default" && default_selected?
+    @default_backend = @choice == "default" && default_selected? && @facts.env_value("NFCXX_PATHB_FALLBACK") != "none"   # (scripts/nfcxx-backend.rb)
     # each check is named as the bash names it (sanitize=, split on commas; a trailing comma is no check)
     unless @sanitize.to_s.empty?
       checks = @sanitize.split(",", -1)
@@ -730,7 +730,7 @@ class Plan
   # -c: one object per C++ file, named as the bash names it (basename without its last suffix, .o; -o names the one object).
   def compile_path
     @files.each do |x|
-      next if x.start_with?("-") || x.end_with?(".o", ".a", ".so")
+      next if x.start_with?("-") || x.end_with?(".o", ".a") || x.match?(/\.so(?:\.[0-9]+)*\z/)
 
       dst = @outset ? @out : "#{File.basename(x).sub(/\.[^.]*\z/, '')}.o"
       check_status(x, pathb_cc(x, dst))
@@ -839,7 +839,7 @@ class Plan
     @files.each do |x|
       next if x.start_with?("-I", "-D", "-U")
 
-      if x.start_with?("-") || x.end_with?(".o", ".a", ".so")
+      if x.start_with?("-") || x.end_with?(".o", ".a") || x.match?(/\.so(?:\.[0-9]+)*\z/)
         plink.concat(link_option(x))
       else
         o = "TMP/p#{n}.o"
@@ -931,7 +931,7 @@ class CompilePlan
     refuse("modules is #{modules}: 0 or 1") unless %w[0 1].include?(modules)
     refuse("modopts without modules") if modules == "0" && !list("modopts").empty?
     list("files").each do |f|
-      next if f.start_with?("-") || f.end_with?(".o", ".a", ".so")
+      next if f.start_with?("-") || f.end_with?(".o", ".a") || f.match?(/\.so(?:\.[0-9]+)*\z/)
 
       dst = scalar("outset") == "1" ? scalar("out") : NfcxxObjname.object_name(f).to_s
       argv = ["#{root}/scripts/pathb-cc.rb", *list("pb_flags"), "-std=#{scalar("std").delete_prefix("--")}",

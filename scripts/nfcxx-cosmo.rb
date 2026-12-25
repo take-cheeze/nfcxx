@@ -186,7 +186,7 @@ def parse(args, st)
     elsif a.end_with?(".o")
       st[:objs] << a
       st[:files] << a
-    elsif !a.start_with?("-") && (a.end_with?(".a") || a.end_with?(".so"))
+    elsif !a.start_with?("-") && (a.end_with?(".a") || a.match?(/\.so(?:\.[0-9]+)*\z/))
       st[:files] << a
     elsif !a.start_with?("-")
       st[:srcs] << a

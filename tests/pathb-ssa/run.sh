@@ -29,6 +29,18 @@ f=tests/pathb-ssa/cases/fresh_local.ir
 with=$(pathb_ssa "$f" | grep -o '(phi ' | wc -l); without=$(pathb_ssa <(sed '/life-start/d' "$f") | grep -o '(phi ' | wc -l)
 if [ "$with" -gt 0 ] && [ "$with" -lt "$without" ]; then echo "ok   life-start ends a value: $without phis, $with with it"
 else echo "FAIL life-start: $without phis without it, $with with it"; fail=1; fi
+# A register that is read on a path that did not define it (mrbbc's lowering, behind a flag that says which path it was) is a
+# variable: the function converts and verifies, with a phi where the paths meet.
+f=tests/pathb-ssa/cases/undominated_let.ir
+if out=$(pathb_ssa "$f" 2>&1) && grep -q '(phi ' <<< "$out"; then echo "ok   undominated_let: a variable"
+else echo "FAIL undominated_let: $(head -n 2 <<< "$out")"; fail=1; fi
+# --gc-data: an object of the unit's own that nothing names is not in the IL; without the option it is.
+f=tests/pathb-ssa/cases/gc_data.ir; il=$(mktemp)
+all=$(scripts/pathb-ssa-build --il="$il" --il-only "$f" && grep -c '^data ' "$il")
+kept=$(scripts/pathb-ssa-build --gc-data --il="$il" --il-only "$f" && grep '^data ' "$il" | cut -d' ' -f2 | tr '\n' ' ')
+rm -f "$il"
+if [ "$all" = 2 ] && [ "$kept" = '$named ' ]; then echo "ok   gc_data: the unnamed object is left out"
+else echo "FAIL gc_data: $all objects without the option (want 2), with it: $kept"; fail=1; fi
 # Jump threading: the arms that set a constant jump over the test it decides (the test left is that of the arm that sets a
 # value), and a truth value is not tested again as a long.
 f=tests/pathb-ssa/cases/thread_jumps.ir

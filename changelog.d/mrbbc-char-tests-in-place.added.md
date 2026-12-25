@@ -1,0 +1,1 @@
+- mrbbc reads the byte of a compared `s[i]` in place, tests `WS.include?(c)` against a constant frozen literal with a bit mask (a closed-world rule), and keeps the literal of `x != "lit"` in a cell of the site (docs/notes/mrbbc-pathb.md).

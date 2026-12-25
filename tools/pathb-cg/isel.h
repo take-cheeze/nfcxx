@@ -278,7 +278,7 @@ struct Sel {
       made.push_back(ld);
       return ld.d;
     }
-    if (!fp && ((mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) || (word == 4 && mf.mc->arch == CK))) {   // (no unaligned loads: of 4, 2 and 1)
+    if (!fp && ((mf.mc->arch == R64 && (n == 3 || n > 4) && n != 8) || (word == 4 && (mf.mc->arch == CK || mf.mc->arch == MP)))) {   // (no unaligned loads: of 4, 2 and 1)
       int32_t v = 0;
       std::vector<MIns> seq;
       for (uint32_t at = 0; at < n;) {
@@ -572,7 +572,7 @@ struct Sel {
     if (i.a < 0 && f.con[~i.a].sym >= 0 && f.con[~i.a].v == 0 && !f.con[~i.a].thread) {
       ci.sym = f.con[~i.a].sym;
       ci.plt = f.con[~i.a].ext;
-    } else if (mf.mc->arch == CK && !c.env)
+    } else if ((mf.mc->arch == CK || mf.mc->arch == MP) && !c.env)
       ci.uses.emplace_back(use(i.a, L), rg->env);
     else if (word == 4)
       o.a = use(i.a, L), o.amem = true;
@@ -607,7 +607,7 @@ struct Sel {
     if (i.op == Vastart || i.op == Maskstore || i.op == Vload || i.op == Xadd || i.op == Cmpxchg1 || need[i.to]) operation(i, p);
   }
   void alloca(const Ins &i) {
-    const int64_t unit = mf.mc->arch == CK ? 4 : 16;
+    const int64_t unit = mf.mc->arch == CK ? 4 : mf.mc->arch == MP ? 8 : 16;
     MIns o = make(MAlloca, L, i.to);
     if (rg->shadow) o.clob = bit(RAX);   // (the size is there for the function that touches the pages)
     if (f.isnum(i.a) && i32(f.num(i.a) + unit)) {
@@ -957,5 +957,6 @@ std::unique_ptr<Sel> x64_sel(Module &m, Fn &f, Pool &pool);
 std::unique_ptr<Sel> a64_sel(Module &m, Fn &f, Pool &pool);
 std::unique_ptr<Sel> r64_sel(Module &m, Fn &f, Pool &pool);
 std::unique_ptr<Sel> csky_sel(Module &m, Fn &f, Pool &pool);
+std::unique_ptr<Sel> mips_sel(Module &m, Fn &f, Pool &pool);
 
 }  // namespace cg

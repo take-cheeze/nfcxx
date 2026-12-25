@@ -103,6 +103,90 @@ static void nf_put_stmt(a_statement_ptr stmt, int depth);
 
 /* ---------------------------------------------------------------- types */
 
+/* The name of a class type in the IR, which knows a type by its name (its shape in calls is (abi-type "NAME" ...)). Types that are
+   not the same can have the same name in the source: classes local to two functions or to two instances of a template, tags of two
+   blocks in C. The first one printed has the name as it is, the others have NAME.2, NAME.3, ... */
+typedef struct nf_type_entry {
+  const void *key;      /* the type, or NULL in the table of names */
+  char *name;           /* the name in the IR, or the source's in the table of names */
+  unsigned count;       /* the table of names: how many types have it */
+} nf_type_entry;
+typedef struct nf_type_table {
+  nf_type_entry *at;
+  size_t size, used;    /* size is a power of 2 */
+} nf_type_table;
+static nf_type_table nf_types, nf_type_names;
+
+static size_t nf_type_hash(const void *key, const char *name)
+{
+  size_t h = 5381;
+  if (key != NULL) return ((size_t)key >> 4) * (size_t)2654435761u;
+  for (; *name != '\0'; name++) h = h * 33 + (unsigned char)*name;
+  return h ^ (h >> 15);
+}
+
+/* The entry of key (or of name, when key is NULL), a new one with name NULL when there is none. */
+static nf_type_entry *nf_type_find(nf_type_table *t, const void *key, const char *name)
+{
+  size_t i;
+  if (t->used * 2 >= t->size) {
+    nf_type_table n;
+    n.size = t->size == 0 ? 1024 : t->size * 2;
+    n.used = t->used;
+    n.at = (nf_type_entry *)calloc(n.size, sizeof *n.at);
+    if (n.at == NULL) { fputs("nfcxx: out of memory\n", stderr); exit(4); }
+    for (i = 0; i < t->size; i++) {
+      size_t j;
+      if (t->at[i].name == NULL) continue;
+      j = nf_type_hash(t->at[i].key, t->at[i].name) & (n.size - 1);
+      while (n.at[j].name != NULL) j = (j + 1) & (n.size - 1);
+      n.at[j] = t->at[i];
+    }
+    free(t->at);
+    *t = n;
+  }
+  i = nf_type_hash(key, name) & (t->size - 1);
+  while (t->at[i].name != NULL && (key != NULL ? t->at[i].key != key : strcmp(t->at[i].name, name) != 0)) i = (i + 1) & (t->size - 1);
+  return &t->at[i];
+}
+
+static char *nf_type_copy(const char *s)
+{
+  char *p = (char *)malloc(strlen(s) + 1);
+  if (p == NULL) { fputs("nfcxx: out of memory\n", stderr); exit(4); }
+  return strcpy(p, s);
+}
+
+static const char *nf_type_name(a_type_ptr type)
+{
+  nf_type_entry *e = nf_type_find(&nf_types, type, NULL), *n;
+  char small[64], *own = NULL;
+  const char *name = type->source_corresp.name, *base;
+  if (e->name != NULL) return e->name;
+  if (name == NULL || name[0] == '\0') {
+    (void)snprintf(small, sizeof(small), "anon%d", nf_anon_id(type));
+    name = small;
+  }
+  base = name;
+  /* while the name is taken: the next number (a name of the source can look like that too) */
+  while (nf_type_find(&nf_type_names, NULL, name)->name != NULL) {
+    unsigned k = ++nf_type_find(&nf_type_names, NULL, base)->count;
+    if (own == NULL) own = (char *)malloc(strlen(base) + 16);
+    if (own == NULL) { fputs("nfcxx: out of memory\n", stderr); exit(4); }
+    sprintf(own, "%s.%u", base, k);
+    name = own;
+  }
+  n = nf_type_find(&nf_type_names, NULL, name);
+  n->name = nf_type_copy(name);
+  n->count = 1;
+  nf_type_names.used++;
+  e->key = type;
+  e->name = nf_type_copy(name);
+  nf_types.used++;
+  free(own);
+  return e->name;
+}
+
 /* Set by the IR back end: a long double is printed as a 16-byte array, not as the type name. */
 int nf_ld_blob;
 
@@ -176,7 +260,12 @@ void nf_put_unqualified_type(a_type_ptr type)
     case tk_struct:
     case tk_union:
       fputs(type->kind == tk_class ? "(class " : type->kind == tk_struct ? "(struct " : "(union ", nf_out);
-      nf_put_name(type->source_corresp.name, type, "anon");
+      if (nf_ld_blob) {   /* IR mode */
+        const char *name = nf_type_name(type);
+        nf_put_quoted(name, strlen(name));
+      } else {
+        nf_put_name(type->source_corresp.name, type, "anon");
+      }
       fputc(')', nf_out);
       break;
     case tk_nullptr:

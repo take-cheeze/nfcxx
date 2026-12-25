@@ -15,6 +15,7 @@ require "rbconfig"
 require "shellwords"
 require "tmpdir"
 require "tempfile"
+require_relative "host-sys"
 require_relative "nfcxx-loop"
 require_relative "nfcxx-isa-macros"
 require_relative "nfcxx-setup-args"
@@ -400,7 +401,7 @@ module NfcxxBody
 
   # the default backend and the sanitizer's options, from the setup planners (their statements, read back here)
   def planned
-    @planned ||= NfcxxSetupArgs.planned_state(@argv, @env) or fail!("nfcxx: the setup could not be planned for these arguments")
+    @planned ||= NfcxxSetupArgs.planned_state(@argv, @env) or fail!("nfcxx: the setup could not be planned for these arguments#{NfcxxSetupArgs.failure && ": #{NfcxxSetupArgs.failure.message}"}")
   end
 
   def setup_default
@@ -829,7 +830,7 @@ module NfcxxBody
           end
           linkf << f
         end
-        ldrt, = capture(*program_cmd("pathb-ldrt.rb"))
+        ldrt = ldrt_archive
         cxx = RbConfig::CONFIG["host_os"] =~ /darwin/ ? ["-lc++"] : ["-lstdc++"]
         atomic = RbConfig::CONFIG["host_os"] =~ /darwin/ ? [] : ["-latomic"]
         st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *PathbStatic.dirs(linkf, ldrt.chomp), *a("cobjs"), *linkf, *cvla,
@@ -849,6 +850,8 @@ module NfcxxBody
   def pb_flags
     flags = a("pb_flags").dup
     flags.unshift("--ir-opt=#{v("ir_opt")}") if flag?("ir_opt_set")
+    debug = @argv.reverse.find { |x| x.match?(/\A-g(gdb)?[0-3]?\z/) }   # the last -g, as scripts/nfcxx-pathb.rb
+    flags << "-g" if debug && !debug.end_with?("0")
     flags.concat(PathbOptions.flags(a("files") + openmp_options + frame_options) - flags)
     flags
   end
@@ -868,6 +871,14 @@ module NfcxxBody
     raise Exit.new(1) if [97, 98].include?(status)   # -fborrowck: the borrow check failed (pathb-cc.rb, check_beside); or no code generator (need_codegen)
     raise Exit.new(status) unless flag?("default_backend")
     raise Fallback, "nfcxx: Path B did not build #{source} (status #{status}); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(openmp_options)}"
+  end
+
+  # scripts/pathb-ldrt.rb's output; its failure ends the run (with nothing in its place, ld would name an empty file)
+  def ldrt_archive
+    out, err, st = capture(*program_cmd("pathb-ldrt.rb"))
+    $stderr.write(err)
+    fail!("nfcxx: scripts/pathb-ldrt.rb failed (status #{st})") unless st == 0 && !out.empty?
+    out
   end
 
   # --- the compile cache ---------------------------------------------------------------------------------------------------
@@ -967,7 +978,7 @@ module NfcxxBody
     end
     cache_check
     a("files").each do |f|
-      next if f.start_with?("-I", "-D", "-U", "-") || f.end_with?(".o", ".a", ".so")
+      next if f.start_with?("-I", "-D", "-U", "-") || f.end_with?(".o", ".a") || f.match?(/\.so(?:\.[0-9]+)*\z/)
       b = File.basename(f)
       dst = b.sub(/\.[^.]*\z/, ".o")
       dst = v("out") if v("outset") == "1"
@@ -1002,7 +1013,7 @@ module NfcxxBody
           plink << cub.chomp if cst == 0 && !cub.chomp.empty?
         end
         plink << f
-      when /\A-/, /\.(o|a|so)\z/ then plink << f
+      when /\A-/, /\.(?:o|a|so(?:\.[0-9]+)*)\z/ then plink << f
       else
         o = File.join(ptmp, "p#{n}.o")
         n += 1
@@ -1052,7 +1063,7 @@ module NfcxxBody
       end
     end
     t = trace_start
-    ldrt, = capture(*program_cmd("pathb-ldrt.rb"))
+    ldrt = ldrt_archive
     darwin = RbConfig::CONFIG["host_os"] =~ /darwin/
     cxx = darwin ? "-lc++" : "-lstdc++ -lgcc_s"
     atomic = darwin ? "" : "-latomic"
@@ -1196,7 +1207,8 @@ module NfcxxBody
     compile_clean(eccp_out) if flag?("compile_only") && v("ncpp").to_i > 0
     run_cmd(*script_cmd("nfcxx-link.rb"), "records-rm", "--", *a("files"), env: @env)
     cache_check
-    envs_hash = envs.to_h { |e| e.split("=", 2) }
+    dirs = a("sysdirs") + a("files").grep(/\A-I./).map { |x| x.delete_prefix("-I") }
+    envs << "NFCXX_FILE_SPELLING=#{HostSys.file_spelling(a("srcs") + a("preinc").select { |f| File.exist?(f) }, dirs)}"
     st = run_cmd(*script_cmd("nfcxx-eccp-run.rb"), *(cd ? ["--cd=#{cd}"] : []), *envs.map { |e| "--env=#{e}" }, "--", *argv,
                  env: @env)
     raise Exit.new(st) unless st == 0

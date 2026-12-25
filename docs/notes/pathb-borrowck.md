@@ -4229,6 +4229,8 @@ first-party files none. `tests/borrowck/cases/valid_cxx.cpp` and `opaque_ok.cpp`
   checker finds the scopes that a label is in and opens their dead slots as uninitialized at the label.
 - **A temporary bound to a reference** (`const int &i = n + 1;`) lives as long as the reference: the front end puts its
   `(scope-end)` at the reference's, not at the end of the full expression.
+- **A handler inside a handler** catches an object of its own, whose end is not that of the outer one. From there on the outer object is
+  not followed, so a pointer into it that outlives the outer handler is missed.
 - **A thrown pointer.** `catch (const char *s)` gets the pointer that was thrown, not the address of the exception object, and may
   return it. The address of a caught object, or of its member, still ends with the handler.
 - **A temporary alive at a `throw`** (`throw std::string(std::string(n, 'x'));` in a loop). The unwind destroys it, but its slot, which
@@ -4327,6 +4329,40 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
 
 A function of more than 20000 statements that has an opaque one is refused (`ASSUME_MAX_NODES`): `infer` of `lib/uop/nfcuop_hir.cpp`,
 47000 statements, took as long as the rest of its file. This is seen before its check where the statement is a call.
+
+#### Kept results
+
+With a compile cache (`--cache=DIR`, `NFCXX_CACHE`) or `NFCXX_BORROWCK_CACHE=DIR` (`0`: none) the checker keeps what it found of each
+function in `borrowck/VERSION` there (its own `--cache DIR`; VERSION is a digest of the checker). An object that the compile cache
+gives back needs no check at all; this is for a file that was edited, whose other functions are as they were.
+
+The key of a function (`BorrowCache`) is a digest of all that its search and check read: its text, what the module says of each name
+that the text reaches (layouts, marks, contracts, the facts of a library function, the call operators of a closure type, the targets of
+a virtual call), and the summaries of the functions among them. A callee's body is not in it: a change that leaves the callee's summary
+as it was leaves its callers' results too. The `(loc ...)` statements are not in it either, so lines may move. Therefore a result with a
+diagnostic, which names a line, is not kept and is found again each time. Neither is one that asked `MayFree`, which looks at the whole
+module. Anything new that the checker reads must be in the key: `tests/borrowck/run.sh` runs programs that use the same names for
+different things on one cache.
+
+Files share few results: the library functions that are searched are mostly instances for a file's own types (nfcast_js_regex and
+nfcuop_hir have 9 functions in common, of 726 and 576).
+
+#### Several processes
+
+`--jobs N` searches and checks functions in up to N forks (`BorrowWorkers`); with less than about 20000 statements and expressions to do
+it starts none. A function is searched once the callees before it in the order of one process are done, so the answer is the same. A
+worker that is gone or fails is noticed, and its functions are done by the checker itself. The driver gives N as the processors that are
+idle when the check starts, at most 4, so the checks of a parallel build stay at one process each; `NFCXX_BORROWCK_JOBS=N` sets it.
+
+| file | one process | `--jobs 4` | all results kept |
+| --- | --- | --- | --- |
+| dwarf | 2.7 | 1.5 | 0.9 |
+| nfcast_js_regex | 5.8 | 4.2 | 1.1 |
+| nfcuop_hir | 5.8 | 3.3 | 1.4 |
+| lean_lower | 18.0 | 8.0 | 2.8 |
+
+(Elapsed seconds of the native checker on 4 processors. Four processes take 1.3 to 1.5 times the CPU time of one.) What is left when all
+is kept is reading the IR and the module's tables.
 
 The native checker (`build/mrbbc-scripts/pathb-borrowck`, built by `scripts/setup-mrbbc-scripts.rb --all`) must be current: a stale or
 missing one is replaced by the Ruby script, which is slower.
@@ -4557,6 +4593,12 @@ general suites and is not gated.
 
 Local check before pushing: `scripts/pathb-borrowck-gate.sh` (needs `build/pathb`). A deliberately dangling local
 (`int* p; { int x = 0; p = &x; } return *p;`) in a touched file fails with `main: use-after-scope: x`.
+
+The gate checks each file a second time as the driver's `-fborrowck` does (`scripts/pathb-borrowck-census.sh -w`: `--assume-calls
+--lenient-init`), which also checks functions that call something without a contract. What only that finds is a `WARN` line, and an
+annotation on GitHub, and fails nothing. Most first-party files are built by the system's compiler, so no build would show it. The suites
+that do build first-party code with `nfcxx` (`tests/ast`, `tests/ffi`, `tests/sqlite`) compile it with `NFCXX_BORROWCK=warn` and print
+what it reports.
 
 ### Census of the files that use `std::optional` (before the optional layout merged)
 

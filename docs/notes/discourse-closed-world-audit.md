@@ -997,12 +997,20 @@ been rebuilt since.
   compiles in about 11 minutes and runs to its end in under a minute; 82 parts fail, against 512 in the build before. 47 of them are
   one cause: Discourse's own attribute types (`:array`, `:symbol`) are registered in `config/initializers/`, which Rails `load`s, so the
   recorder lists those files among its scripts and not among the loaded features, and the world had none of them. Others are models that
-  want a database, and `GitUtils`, which needs child process pipes. No request has been served.
+  want a database, and `GitUtils`, which needs child process pipes.
 - **Files that wait.** `scripts/discourse-world-sources.rb --waiting FILE` follows Rails' order instead: what
   `Rails.application.initialize!` loads (the initializers, the routes, `app/`, `lib/`, the plugins: 6300 parts) is written as `FILE#D`, then
   `config/environment.rb`. The runtime runs such a file at the first use of its constant (`Module#autoload`, which Zeitwerk calls), at its
   `require`, or at each `load`. FILE is a source that names them below the load path (`MRBBC_DEFERRED_FEATURES`). `tests/mrbbc/autoload`
-  covers this; the world has not been built with it yet.
+  covers this, and the world is built this way.
+- **Requests.** The booted world answers Discourse's pages by itself. `worlds/discourse/probe.rb` has the pages; the discovery run with
+  it (`--probe`) records the templates and other strings that a page evaluates, so their units are in the world. Compare each page's
+  headers and body with CRuby's answer from the same database, after taking out what differs between two runs of CRuby too (the CSP
+  nonce, request ids, times). The generator's `meta` has the commit that `git rev-parse HEAD` prints, so take both answers at one commit.
+  - The checkout must be ready for HTML pages: `pnpm install`, the JS bundles and the Ember build, libvips 8.18 or later, and
+    `DISABLE_BOOTSNAP=1`. A request needs `REQUEST_URI`.
+  - Letter avatars are drawn by Discourse's libvips worker, a program of its own: `DiscourseVips::WorkerProcess` spawns `RbConfig.ruby` with
+    a UNIX socket and a pipe, so that part still needs a Ruby on the machine. The native side of the socket is the world's.
 
 Open: `lambda { }` in a program that defines a `lambda` method makes a plain block; `exit` and `abort` cannot be rescued as SystemExit;
 `Kernel#open`, `select`, `pp` and `printf` as functions; `undef_method` of `dup`/`hash` on an object with `method_missing` runs the builtin; reopening Fiber or

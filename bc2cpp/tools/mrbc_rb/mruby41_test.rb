@@ -191,5 +191,10 @@ src = "class B < A\n  def t = 'Row' + super\nend\n"
 check.call(listing.call(on.call(src)).match?(/STRING\s+R2\b.*\n.*MOVE\s+R4\s+R1\b.*\n.*SUPER\s+R3/), 'super after a String in an endless def')
 check.call(listing.call(on.call("def y = 'a' + yield\n")).match?(/STRING\s+R2\b.*\n.*BLKPUSH\s+R3/), 'yield after a String in an endless def')
 
+# /(?<x>..)/ =~ s sets the local x with --mruby41, and is a plain match without it (mrbc's bytes)
+src = "def f(s)\n  /(?<x>.)/ =~ s\n  x\nend\n"
+check.call(listing.call(on.call(src)).include?('$~'), 'named captures set the locals')
+check.call(!listing.call(MrbcRb.compile_files([["def f(s)\n  /(?<x>.)/ =~ s\nend\n", 'a.rb']])).include?('$~'), 'named captures without mruby41')
+
 puts "mrbc_rb mruby41: #{checks} checks, #{failures} failures"
 exit(failures.zero? ? 0 : 1)

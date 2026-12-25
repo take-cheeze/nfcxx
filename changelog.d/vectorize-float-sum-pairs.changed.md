@@ -1,0 +1,1 @@
+- Path B: with `-fassociative-math`, a loop that only sums floats or doubles (no stores) is vectorized two vectors a step with a sum each (`tools/pathb-cg`). The single sum ran at the latency of one add; a dot product of 1024 floats is about 1.7 times as fast, a sum of doubles about 1.8 times (1.2 and 1.6 times with `--avx2`).

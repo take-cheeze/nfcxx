@@ -11,19 +11,25 @@ module KernelC
               ctf_trace_utils.h cfunc_handler.h c2c.h].map { |h| "#include <#{h}>\n" }.join
   POOLS = %i[ddr_input ddr_output l1 ddr_constant].freeze # the order of the pool numbers in the packed addresses
   ARGS = %i[ddr_constant ddr_input ddr_output].freeze # the order of the kernel's arguments
+  L2 = :l2_constant # one more of both, for a kernel with constants in L2
   CPU = '__attribute__((section(".dea_memory_cpu")))'
+
+  def pools(kernel) = POOLS + (kernel.sizes.key?(L2) ? [L2] : [])
+  def args(kernel) = ARGS + (kernel.sizes.key?(L2) ? [L2] : [])
 
   # barrier: the number of cores that all have to arrive before the kernel starts (its input is the others' output)
   def source(name, kernel, barrier: nil)
     base = MetisTasks::L1_TOP - kernel.l1
     raise ArgumentError, "#{name}: #{kernel.l1} bytes of L1" if kernel.l1 > MetisTasks::L1_SIZE - 4096
-    words, chunks = MetisTasks.pack(kernel.tasks, POOLS.to_h { |p| [p, p == :l1 ? base : nil] })
-    pools = POOLS.map do |p|
+    words, chunks = MetisTasks.pack(kernel.tasks, pools(kernel).to_h { |p| [p, p == :l1 ? base : nil] })
+    all = pools(kernel)
+    args = args(kernel)
+    pools = all.map do |p|
       l1 = p == :l1
       "  { .name = #{name}_name_#{p}, .addr = #{l1 ? format("0x%X", base) : "0"}, .size = #{l1 ? kernel.l1 : kernel.sizes.fetch(p)} },\n"
     end
     <<~C
-      #{POOLS.map { |p| "#{CPU} static char #{name}_name_#{p}[] = \"#{name}_#{p}\";" }.join("\n")}
+      #{all.map { |p| "#{CPU} static char #{name}_name_#{p}[] = \"#{name}_#{p}\";" }.join("\n")}
       #{CPU} static mempool_t #{name}_pools[] = {
       #{pools.join}};
       __attribute__((section(".dea_memory"), aligned(64))) static const uint64_t #{name}_words[] = {
@@ -40,10 +46,10 @@ module KernelC
       int #{name}(uint32_t arg_count, uint64_t args[]) {
       #{"  if (c2c_init() != 0) { return -1; }\n  c2c_barrier(#{barrier});" if barrier}
         ecall_dcache_enable();
-        if (arg_count != #{ARGS.size}) { return -1; }
-      #{ARGS.each_with_index.map { |a, i| "  #{name}_pools[#{POOLS.index(a)}].addr = args[#{i}];" }.join("\n")}
+        if (arg_count != #{args.size}) { return -1; }
+      #{args.each_with_index.map { |a, i| "  #{name}_pools[#{all.index(a)}].addr = args[#{i}];" }.join("\n")}
         ctf_trace_utils_init();
-        mempool_init(#{name}_pools, #{POOLS.size});
+        mempool_init(#{name}_pools, #{all.size});
         task_handler_init();
         uint64_t start = read_csr(cycle);
         TRACE_MK_KERNEL_START();

@@ -39,6 +39,9 @@ module NfcxxBackend
     end
   end
 
+  # NFCXX_PATHB_FALLBACK=none: a program that the default Path B does not build is an error, as with --backend=pathb
+  def fallback? = ENV["NFCXX_PATHB_FALLBACK"] != "none"
+
   # the default block alone: no refusals, no override (see the usage above)
   def default_choice(opts)
     flag = ->(k) { opts.fetch(k, "0") == "1" }
@@ -52,7 +55,7 @@ module NfcxxBackend
       if !flag.("backend_explicit") && fs_ok && !flag.("cosmo") && !flag.("emit_c") &&
          opts.fetch("target", "").empty? && !flag.("preprocess")
         backend = "pathb"
-        default_backend = 1
+        default_backend = fallback? ? 1 : 0
       end
     end
     [backend, default_backend, pb_fs]
@@ -79,7 +82,7 @@ module NfcxxBackend
       fs_ok = !freestanding || pb_fs == 1
       if !backend_explicit && fs_ok && !cosmo && !emit_c && target.empty? && !preprocess
         backend = "pathb"
-        default_backend = 1
+        default_backend = fallback? ? 1 : 0
       end
     end
 

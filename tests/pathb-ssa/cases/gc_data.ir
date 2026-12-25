@@ -1,0 +1,6 @@
+(ir-module "gc_data.c" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(data "named" (const (array 3 (const char))) (string "ab\000"))
+(data "left" (const (array 3 (const char))) (string "cd\000"))
+(function "main" (ret int) (params)
+  (eval (call int &"puts" @"named"))
+  (return (const int 0)))

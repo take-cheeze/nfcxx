@@ -11,6 +11,9 @@
 #   -j     files in parallel (default 2)
 # Exit status: 0 nothing to check, or every file checked (gate exit 0) or refused (exit 3);
 #   1 a file has a lifetime error (checker exit 1), malformed IR (exit 2) or a checker crash (any other status).
+# Each file is checked a second time as -fborrowck of the driver does, which also checks functions that call what the checker knows
+# nothing of; what only that finds is a WARN line (an annotation on GitHub), not a failure: these files are built by other compilers
+# too, so no build of theirs would show it.
 # A file that cannot be lowered (the front end fails: a header that is not in the checkout, or a front end defect) or that
 # times out is skipped with a note.
 set -u
@@ -33,8 +36,8 @@ if [ ! -d build/pathb ]; then echo "borrowck gate: build/pathb is missing (run s
 rm -rf "$out"; mkdir -p "$out"; out=$(cd "$out" && pwd)
 echo "borrowck gate: ${#files[@]} file(s) against $base"
 # the census machinery does the lowering and the per-function check; it deletes each IR at once
-scripts/pathb-borrowck-census.sh -j "$jobs" -t "$tmo" -o "$out" "${files[@]}" > "$out/census.log" 2>&1
-status=0; n=0
+scripts/pathb-borrowck-census.sh -w -j "$jobs" -t "$tmo" -o "$out" "${files[@]}" > "$out/census.log" 2>&1
+status=0; n=0; warned=0
 while IFS=$'\t' read -r f drc crc inf ok ref er; do
   n=$((n+1)); name=$(echo "$f" | tr '/' '_')
   if [ "$drc" != 0 ]; then
@@ -51,7 +54,11 @@ while IFS=$'\t' read -r f drc crc inf ok ref er; do
     2) echo "FAIL  $f: malformed IR from the front end (checker exit 2)"; status=1; head -20 "$out/$name.err" | sed 's/^/        /';;
     *) echo "FAIL  $f: the checker crashed (exit $crc)"; status=1; head -30 "$out/$name.err" | sed 's/^/        /';;
   esac
+  if [ "$crc" != 1 ] && [ -s "$out/$name.warn" ]; then
+    warned=$((warned+1)); echo "WARN  $f: -fborrowck reports"; sed 's/^/        /' "$out/$name.warn"
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning file=$f::borrow check: $(head -1 "$out/$name.warn")"
+  fi
 done < "$out/summary.tsv"
 if [ "$n" -ne ${#files[@]} ]; then echo "FAIL  census recorded $n of ${#files[@]} files (see $out/census.log)"; status=1; fi
-[ $status -eq 0 ] && echo "borrowck gate: passed" || echo "borrowck gate: FAILED"
+[ $status -eq 0 ] && echo "borrowck gate: passed ($warned file(s) with a warning)" || echo "borrowck gate: FAILED"
 exit $status

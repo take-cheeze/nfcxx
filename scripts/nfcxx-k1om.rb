@@ -243,7 +243,7 @@ class Driver
       when /\A.*\.o\z/
         @files << a
         @nobj += 1
-      when /\A.*\.(a|so)\z/ then @files << a
+      when /\A.*\.(?:a|so(?:\.[0-9]+)*)\z/ then @files << a
       when /\A.+\.(cc|cpp|cxx)\z/
         @files << a
         @srcs << a

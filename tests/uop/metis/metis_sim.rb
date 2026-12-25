@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 # An interpreter for an AI core's task stream (targets/metis_tasks.rb), with the hardware's rules as measured on the card, for tests
 # without one. It is strict where the hardware is silent: a stream's leftovers, two registers of the DPU's wide file in one
-# instruction and reading what a DMA has not delivered yet are errors.
+# instruction and reading what a DMA has not delivered yet are errors. A step queued behind one that still runs is computed as late as it
+# can be, when its own last write is waited for, the IMC filled as early as it can be: what is overwritten too soon gives wrong outputs.
 require_relative "../../../scripts/uopgen/targets/metis_stream"
 
 class MetisSim
@@ -33,12 +34,13 @@ class MetisSim
     i < 16 ? M.rf18(M.rf18(x * M.rf18(table[16 + i])) + M.rf18(table[32 + i])) : 0.0
   end
 
-  def initialize(kernel, input, consts)
+  def initialize(kernel, input, consts, l2 = "")
     @kernel = kernel
-    @mem = { ddr_input: input, ddr_constant: consts, ddr_output: "\0".b * kernel.sizes[:ddr_output], l1: "\0".b * kernel.l1 }
+    @mem = { l2_constant: l2, ddr_input: input, ddr_constant: consts, ddr_output: "\0".b * kernel.sizes[:ddr_output], l1: "\0".b * kernel.l1 }
     @code = Hash.new { |h, k| h[k] = [] }
     @coming = {} # channel -> transfers under way
-    @queue = Hash.new { |h, k| h[k] = [] }
+    @steps = [new_queue] # queued behind one another
+    @fills = new_queue
     @imc = {}
   end
 
@@ -50,15 +52,36 @@ class MetisSim
         raise "channel #{t[:ch]} is busy" if @coming[t[:ch]]
         @coming[t[:ch]] = t[:transfers].map { |src, dst, n| [read(src[0], src[1], n), dst] }
       when :poll_dma then @coming.delete(t[:ch]).each { |data, (pool, at)| write(pool, at, data) }
-      when :command then @queue[t[:target]] << t
-      when :token then flush
+      when :command then queue(t)
+      when :token then flush(t[:targets])
       end
     end
-    raise "left: #{@queue.transform_values(&:size)}, channels #{@coming.keys}" unless @queue.values.all?(&:empty?) && @coming.empty?
+    raise "left: #{@steps}, #{@fills}, channels #{@coming.keys}" unless [*@steps, @fills].all? { |q| q.values.all?(&:empty?) } && @coming.empty?
     @mem[:ddr_output]
   end
 
   private
+
+  def new_queue = Hash.new { |h, k| h[k] = [] }
+
+  FILL = %i[m_ifd_w m_mvmprg].freeze
+  READERS = %i[m_ifd_0 d_ifd_0 d_ifd_1].freeze
+
+  # A command goes to the last step. What reads L1 after a step's last write has to wait for that with a token.
+  def queue(t)
+    return @fills[t[:target]] << t if FILL.include?(t[:target])
+    waits = t[:consume] & %i[m_odr d_odr]
+    if READERS.include?(t[:target]) && @steps[-1][t[:target]].empty? | waits.any?
+      odr = @steps[-1].values_at(:m_odr, :d_odr).flatten[-1]
+      if odr # the first reader of a new step
+        @before = odr
+        @steps << new_queue
+      end
+      raise "#{t[:target]} does not wait for the step before" if @before && @steps.size > 1 && waits != [@before[:target]]
+      raise "#{t[:target]} waits for a token nobody gives" if waits.any? && !(@before && @before[:produce].include?(t[:target]))
+    end
+    @steps[-1][t[:target]] << t
+  end
 
   def read(pool, at, n)
     raise "#{pool}: #{n} bytes at #{at} of #{@mem[pool].bytesize}" if at.negative? || at + n > @mem[pool].bytesize
@@ -78,8 +101,9 @@ class MetisSim
     end
   end
 
-  # The commands up to a token: the MVM's datapath, then the other one.
-  def flush
+  # What fills the IMC, and the step the core waits for.
+  def flush(targets)
+    @queue = @fills
     weights = @queue[:m_ifd_w].flat_map { |c| words(:m_ifd_w, c) }
     @queue.delete(:m_ifd_w)
     drain(:m_mvmprg) do |c|
@@ -93,6 +117,9 @@ class MetisSim
       end
     end
     raise "weights left" unless weights.empty?
+    @queue = @steps.shift
+    @steps << new_queue if @steps.empty?
+    raise "waits for #{targets}, not the next step" if targets.any? { |o| @queue[o].empty? }
     datapath("m") unless @queue[:m_odr].empty?
     datapath("d") unless @queue[:d_odr].empty?
   end

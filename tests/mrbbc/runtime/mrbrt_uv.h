@@ -38,6 +38,7 @@ int mrbbc_uv_fnmatch(const char *pattern, const char *name);
  * exits. A child's standard stream is the host's (MRBBC_UV_INHERIT), a pipe the parent reads into a buffer
  * (MRBBC_UV_CAPTURE; stderr's MRBBC_UV_TO_OUT: the pipe of stdout), or for stdin a pipe fed with in_data. */
 enum { MRBBC_UV_INHERIT = 0, MRBBC_UV_CAPTURE = 1, MRBBC_UV_TO_OUT = 2, MRBBC_UV_FEED = 3 };
+#define MRBBC_UV_KEEP 16
 typedef struct {
   const char *file;  /* the program: searched in PATH when it has no '/' */
   char **args;       /* argv, NULL-terminated */
@@ -48,6 +49,10 @@ typedef struct {
   size_t in_len;
   int in_fd;            /* the host descriptor the child's stdin is when it is no pipe (0, or a redirection) */
   int out_fd, err_fd; /* the host descriptor an inherited stdout / stderr is (1 and 2, or a redirection: spawn(..., out: $stderr)) */
+  int pgroup;           /* 1: the child has a process group of its own, or the group's number + 1 */
+  int close_others;     /* only the kept descriptors past the standard streams stay open */
+  int keep_n;           /* spawn(..., 5 => io): keep[k][0] is the child's descriptor, keep[k][1] the host's */
+  int keep[MRBBC_UV_KEEP][2];
 } MrbbcUvChildOpts;
 typedef struct {
   char *out, *err; /* malloc'd (the caller frees), or NULL when nothing was read */
@@ -92,6 +97,12 @@ int mrbbc_uv_setsockopt(int fd, int level, int option, int value);
 /* Pipes and a child on them (IO.pipe and Open3.popen3 of closed_world_prelude.rb): recv and send above take a pipe too. The
  * child gets fds[0..2] (-1: the parent's own), and is waited for by its pid: poll gives its raw wait status, or -EAGAIN. */
 int mrbbc_uv_sock_pipe(int fds[2]);
+/* UNIX domain sockets: a listening one, a connection to one, and the next connection of a listening one (-EAGAIN: none yet) */
+int mrbbc_uv_unix_listen(const char *path);
+int mrbbc_uv_unix_connect(const char *path, double timeout);
+int mrbbc_uv_accept(int fd);
+int mrbbc_uv_socketpair(int fds[2]);
+int mrbbc_uv_shutdown(int fd, int how); /* 0 reading, 1 writing, 2 both */
 int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd);
 int mrbbc_uv_waitpid(int pid, int *raw);
 int mrbbc_uv_kill(int pid, int sig);
