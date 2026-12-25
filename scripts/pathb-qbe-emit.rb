@@ -953,6 +953,8 @@ end
 
 # float(v) rounded to single precision, as struct.pack("f") does (it refuses a value that overflows)
 def to_single(v)
+  # A double above FLT_MAX and nearer to it than to 2^128 (the front end's "3.4028235E38") is FLT_MAX: CRuby's pack makes it infinite
+  return v < 0 ? -3.4028234663852886e+38 : 3.4028234663852886e+38 if v.abs > 3.4028234663852886e+38 && v.abs < 3.4028235677973366e+38
   r = [v].pack("e").unpack("e")[0]
   raise "OverflowError: float too large to pack with f format" unless r.finite?
   r
