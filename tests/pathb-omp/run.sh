@@ -38,7 +38,7 @@ for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cance
          tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp captured.cpp \
          tile3.cpp taskalloc.cpp scan3.cpp meta3.c variant3.cpp variant4.cpp allocate.c \
          vla.c waitreturn.cpp refglobal.cpp allmemory.c taskred2.c simdvar.cpp nonrect.c firstlast.cpp vlaref.cpp macros.cpp \
-         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c attributes.cpp variantscore.c varianttmpl.cpp smallclauses.c exprobjects.cpp bitfields.cpp declattr.cpp variantdecl.cpp copyref.cpp allocvla.c nested.c; do
+         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c attributes.cpp variantscore.c varianttmpl.cpp smallclauses.c exprobjects.cpp bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c declattr.cpp variantdecl.cpp copyref.cpp allocvla.c nested.c; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 for o in 0 2; do
@@ -69,7 +69,7 @@ limit; one captured.cpp captured-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsan
 for o in 0 2; do limit; one plain.c "plain-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 for o in 0 2; do limit; one vlathreads.c "vlathreads-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 limit; one vlathreads.c vlathreads-nfcc ./nfcc -O2 -pthread &
-for f in vla.c vlaref.cpp vlathreads.c firstlast.cpp refglobal.cpp detach.c lastcond.cpp allocvla.c iterloop2.cpp vlaptr.c bitfields.cpp declattr.cpp variantdecl.cpp copyref.cpp; do limit; one $f "${f%.*}-asan" ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
+for f in vla.c vlaref.cpp vlathreads.c firstlast.cpp refglobal.cpp detach.c lastcond.cpp allocvla.c iterloop2.cpp vlaptr.c bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c declattr.cpp variantdecl.cpp copyref.cpp; do limit; one $f "${f%.*}-asan" ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
 wait
 
 n=0
@@ -95,14 +95,11 @@ file_refused variant "a variant that the program may" 'int g(int, int);\n#pragma
 file_refused variant-template 'is incompatible' 'template <class T> T v(T x, T y) { return x + y; }\n#pragma omp declare variant(v<T>) match(construct={parallel})\ntemplate <class T> T g(T) { return 0; }\nint main() { return g(0); }\n' &
 file_refused variant-base 'no function `f`' '#pragma omp begin declare variant match(device={kind(host)})\nint f(int x) { return x; }\n#pragma omp end declare variant\nint main() { return 0; }\n' &
 file_refused align 'outside of a function' 'int n;\n#pragma omp allocate(n) align(sizeof(long) * 8)\nint main() { return n; }\n' &
-file_refused variant-instantiation 'not before' 'void v() {}\ntemplate <int N> void f() {}\n#pragma omp declare variant(v) match(construct={parallel})\ntemplate void f<1>();\nint main() { return 0; }\n' &
+file_refused variant-instantiation 'not before' 'void v() {}\ntemplate <int N> struct C { void f() {} };\n#pragma omp declare variant(v) match(construct={parallel})\ntemplate struct C<1>;\nint main() { return 0; }\n' &
+# (gcc refuses these two as well)
+file_refused bitfield-inscan 'the bit-field `a` in this clause' 'struct S {\n  int a : 5, n;\n  void f();\n};\nvoid S::f() {\n#pragma omp parallel for simd reduction(inscan, + : a)\n  for (int i = 0; i < 3; i++) a = i;\n}\nint main() { return 0; }\n' &
+file_refused bitfield-udr 'no `declare reduction(most' '#pragma omp declare reduction(most : int : omp_out = omp_in)\nstruct S {\n  int a : 5;\n  void f() {\n#pragma omp parallel reduction(most : a)\n    a = 1;\n  }\n};\nint main() { S s; s.f(); }\n' &
 wait
-i=0
-for d in 'taskloop lastprivate(a)' 'taskloop reduction(+ : a)' 'parallel for lastprivate(conditional : a)' 'target firstprivate(a)' 'parallel for reduction(task, + : a)' 'parallel for simd reduction(inscan, + : a)'; do
-  i=$((i+1)); limit
-  file_refused bitfield$i 'the bit-field `a` in this clause' "struct S {\n  int a : 5, n;\n  void f();\n};\nvoid S::f() {\n#pragma omp $d\n  for (int i = 0; i < 3; i++) a = i;\n}\nint main() { return 0; }\n" &
-done
-file_refused bitfield-single 'the bit-field `a` in this clause' 'struct S {\n  int a : 5;\n  void f() {\n#pragma omp single copyprivate(a)\n    a = 1;\n  }\n};\nint main() { S s; s.f(); }\n' &
 file_refused error 'not before\|no statement' '#pragma omp error at(execution)\nint main() { return 0; }\n' &
 wait
 

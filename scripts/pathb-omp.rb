@@ -275,8 +275,8 @@ module PathbOmp
         PathbOmp.each_form(c) do |y|
           (y.size - 1).downto(0) do |i|
             z = y[i]
-            next unless z.is_a?(Array) && %w[store store.v copy].include?(z[0]) && flags[z[2]]
-            y.insert(i + 1, ["store", "int", flags[z[2]], %w[const int 1]])
+            next unless z.is_a?(Array) && (to = { "store" => 2, "store.v" => 2, "copy" => 2, "bfstore" => 3, "bfstore.v" => 3 }[z[0]]) && flags[z[to]]
+            y.insert(i + 1, ["store", "int", flags[z[to]], %w[const int 1]])
           end
         end
       end

@@ -913,8 +913,9 @@ void nfcxx_omp_declarator(void)
   }
 }
 
-/* EDG binds no pragma to an explicit specialization or instantiation. keep: a specialization has its `declare variant`; before an
-   instantiation it is refused, not ignored. */
+/* EDG binds no pragma to an explicit specialization or instantiation. keep: a specialization has its `declare variant`; those before an
+   instantiation wait for the function that it names (nfcxx_omp_instantiated), and one that names none is refused, not ignored. */
+a_pending_pragma_list *nfcxx_omp_instance_lines;
 void nfcxx_omp_cannot_bind(int keep)
 {
   a_pending_pragma_list **list = &scope_stack[depth_scope_stack].curr_construct_pragmas, own;
@@ -924,13 +925,24 @@ void nfcxx_omp_cannot_bind(int keep)
     for (a_shared_pending_pragma &spp : all) {
       if (!nfcxx_omp_variant_line(spp.ptr())) { (*list)->push_back(spp); continue; }
       nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, spp->pragma_text)->passed = 1;
-      if (keep) own.push_back(spp);
+      own.push_back(spp);
     }
   }
   cannot_bind_to_curr_construct();
+  if (nfcxx_omp_instance_lines != NULL) nfcxx_omp_instance_lines->clear();
   if (own.is_empty()) return;
+  if (!keep) list = &nfcxx_omp_instance_lines;
   if (*list == NULL) *list = new_fe<a_pending_pragma_list>();
   for (a_shared_pending_pragma &spp : own) (*list)->push_back(spp);
+}
+/* `template int f<1>(int);`: the instance has the variants of the lines before it, and no other instance has them, as with gcc. */
+void nfcxx_omp_instantiated(a_routine_ptr r)
+{
+  if (nfcxx_omp_instance_lines == NULL || r == NULL) return;
+  for (a_shared_pending_pragma &spp : *nfcxx_omp_instance_lines) {
+    nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, spp->pragma_text)->bound = 1;
+    nfcxx_omp_varies((void *)r, spp->id_position.seq, spp->pragma_text);
+  }
 }
 
 /* The declaration of a template has been read: what its declarator had goes to the pragmas of the template. */
@@ -1475,7 +1487,8 @@ static void nfcxx_omp_item_as(const char *clause, const char *op, const char *it
   if (text == item && nfcxx_omp_bit_field(item)) { (void)nfcxx_omp_hide(nfcxx_omp_key("VB:", item), nfcxx_omp_cat("*(long *)0 = (long)(", item, ")", (char *)NULL)); return; }      /* it has no address; its value alone would be dropped */
   if (text == item && nfcxx_omp_vla(item)) {
     if (!C_mode()) (void)nfcxx_omp_hide(nfcxx_omp_key("V:", item), nfcxx_omp_cat("__builtin_addressof(", text, ")", (char *)NULL));
-    if (op == NULL) return;
+    for (t = nfcxx_omp_name_type(item); t->kind == (a_type_kind)tk_array; ) t = skip_typerefs(t->variant.array.element_type);
+    if (op == NULL && (C_mode() || (!is_class_struct_union_type(t) && t->kind != (a_type_kind)tk_template_param))) return;
     text = nfcxx_omp_vla_elem;         /* a template cannot take the array */
   }
   if (C_mode()) {
@@ -1696,7 +1709,8 @@ static void nfcxx_omp_implicit(a_pending_pragma_list *list, int same, int target
   if (!target) (void)nfcxx_omp_hide(nfcxx_omp_cat("implicit:", names, (char *)NULL), "0");
 }
 
-/* default(private) and default(firstprivate) on parallel or teams: the local objects of classes in the statement that no clause names are
+/* default(private) and default(firstprivate) on parallel or teams, default(private) on a task: the local objects of classes and the arrays of
+   variable length in the statement that no clause names are
    named in one, whose operations the front end then finds. A name that is declared there first is left alone. */
 static void nfcxx_omp_defaults(a_pending_pragma *ppp)
 {
@@ -1704,12 +1718,13 @@ static void nfcxx_omp_defaults(a_pending_pragma *ppp)
   const char *p = ppp->pragma_text;
   char *names = nfcxx_omp_cat("", (char *)NULL), *said = nfcxx_omp_cat("|", (char *)NULL), *text, *kind = NULL;
   size_t i, n;
-  int region = 0;
+  int region = 0, task = 0, vla;
   if (strcmp(nfcxx_omp_word(&p), "omp") != 0) return;
   while (*(p += strspn(p, " \t\n,")) != '\0') {
     char *w = nfcxx_omp_word(&p);
     if (w[0] == '\0') return;
     if (strcmp(w, "parallel") == 0 || strcmp(w, "teams") == 0) region = 1;
+    if (strcmp(w, "task") == 0 || strcmp(w, "taskloop") == 0) task = 1;
     p += strspn(p, " \t\n");
     if (*p != '(') continue;
     text = nfcxx_omp_trim(p + 1, nfcxx_omp_upto(p + 1, "", 0));
@@ -1718,7 +1733,7 @@ static void nfcxx_omp_defaults(a_pending_pragma *ppp)
     if (*p != '\0') p++;
     for (const char *q = text; *q != '\0'; ) { char *x = nfcxx_omp_word(&q); if (x[0] != '\0') said = nfcxx_omp_cat(said, x, "|", (char *)NULL); else if (*q != '\0') q++; }
   }
-  if (!region || kind == NULL || (strcmp(kind, "private") != 0 && strcmp(kind, "firstprivate") != 0)) return;
+  if (kind == NULL || !((strcmp(kind, "private") == 0 && (region || task)) || (strcmp(kind, "firstprivate") == 0 && region))) return;      /* (firstprivate of a task: nfcxx_omp_implicit) */
   nfcxx_omp_take_statement(&body);
   n = body.length();
   for (i = 0; i < n; i++) again.append_token(body[i]);
@@ -1743,8 +1758,8 @@ static void nfcxx_omp_defaults(a_pending_pragma *ppp)
     if (sym == NULL || !symbol_is(sym, sk_variable) || (v = variable_for_symbol(sym)) == NULL || v->type == NULL || var_has_static_or_thread_storage_duration(v)) continue;
     t = skip_typerefs(v->type);
     if (is_any_reference_type(t)) t = skip_typerefs(t->variant.pointer.type);
-    while (t->kind == (a_type_kind)tk_array && !is_vla_type(t)) t = skip_typerefs(t->variant.array.element_type);
-    if (!is_class_struct_union_type(t) || is_template_dependent_type(t) || (is_trivially_copyable_type(t) && !type_has_nontrivial_default_constructor(t))) continue;
+    for (vla = 0; t->kind == (a_type_kind)tk_array; t = skip_typerefs(t->variant.array.element_type)) vla |= is_vla_type(t);
+    if (!vla && (!is_class_struct_union_type(t) || is_template_dependent_type(t) || (is_trivially_copyable_type(t) && !type_has_nontrivial_default_constructor(t)))) continue;
     names = nfcxx_omp_cat(names, names[0] != '\0' ? ", " : "", name, (char *)NULL);
   }
   if (names[0] == '\0') return;
@@ -2782,7 +2797,7 @@ static void nfcxx_omp_prepare(void)
       break;
     }
   if (!C_mode() && !again && nfcxx_omp_rewrite_loop(kept)) return;
-  if (!C_mode() && curr_token != tok_rbrace)
+  if (curr_token != tok_rbrace)
     for (a_shared_pending_pragma &spp : *kept)
       if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL && strstr(spp->pragma_text, "default") != NULL) nfcxx_omp_defaults(spp.ptr());
   for (a_shared_pending_pragma &spp : *kept)
@@ -2898,6 +2913,60 @@ END_EDG_NAMESPACE
 
 #ifdef NFCXX_OMP_TEMPLATES
 BEGIN_EDG_NAMESPACE
+/* The variant called name for r, in the scope that is open: x->to. The tokens go before the current one. */
+static void nfcxx_omp_find_to(nfcxx_omp_varied *x, a_routine_ptr r, char *name)
+{
+  a_type_ptr type;
+  a_constant_ptr c;
+  const char *m;
+  char *traits;
+  long score;
+  x->settled = nfcxx_omp_settled(x->text, nfcxx_omp_file_number);
+  m = strstr(x->settled, "match");
+  m = m != NULL ? strchr(m, '(') : NULL;
+  if (m != NULL && nfcxx_omp_matches(nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0)), &traits, &score, NULL, nfcxx_omp_any_construct, NULL) != 0) {
+    type = make_pointer_type(r->type);
+    if (r->source_corresp.is_class_member) {
+      a_type_ptr cls = parent_class_of(r);
+      if (r->type->variant.routine.extra_info->this_class != NULL) type = ptr_to_member_type(r->type, cls, cls);
+      if (strstr(name, "::") == NULL) name = nfcxx_omp_cat(cls->source_corresp.name, "::", name, (char *)NULL);
+    }
+    insert_string_into_token_stream(nfcxx_omp_cat("&", name, " __nfcxx_omp_end", (char *)NULL), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE, /*suspend_caching=*/TRUE, pos_curr_token);
+    c = fs_constant((a_constant_repr_kind)ck_error);
+    scan_template_argument_constant_expression(type, c);
+    while (curr_token != tok_end_of_source && (curr_token != tok_identifier || strcmp(locator_for_curr_id.symbol_header->identifier, "__nfcxx_omp_end") != 0)) (void)get_token();
+    if (curr_token != tok_end_of_source) (void)get_token();
+    if (c->kind == (a_constant_repr_kind)ck_address && c->variant.address.kind == (an_address_base_kind)abk_routine) x->to = (void *)c->variant.address.variant.routine;
+    else if (c->kind == (a_constant_repr_kind)ck_ptr_to_member && c->variant.ptr_to_member.is_function_ptr) x->to = (void *)c->variant.ptr_to_member.variant.routine;
+    if (x->to != NULL) mark_routine_referenced((a_routine_ptr)x->to);
+  }
+}
+
+/* After `template int f<1>(int)`: the variants of the lines before it are looked up here, in the scope of f, and not where the
+   template is, as with gcc. */
+extern a_pending_pragma_list *nfcxx_omp_instance_lines;
+void nfcxx_omp_instance_variants(void)
+{
+  nfcxx_omp_varied *x;
+  if (nfcxx_omp_instance_lines == NULL) return;
+  for (a_shared_pending_pragma &spp : *nfcxx_omp_instance_lines)
+    for (x = *nfcxx_omp_varieds(); x != NULL; x = x->next) {
+      const char *p, *e;
+      if (x->seq != spp->id_position.seq || x->done || (p = strstr(x->text, "variant")) == NULL || (p = strchr(p, '(')) == NULL || *(e = nfcxx_omp_upto(p + 1, "", 0)) != ')') continue;
+      a_routine_ptr r = (a_routine_ptr)x->routine;
+      a_scope_ptr in = r->source_corresp.parent_scope;
+      a_type_ptr cls = r->source_corresp.is_class_member ? parent_class_of(r) : NULL;
+      a_namespace_ptr nsp = cls == NULL && in != NULL && in->kind == (a_scope_kind)sck_namespace ? in->variant.assoc_namespace : NULL;
+      x->done = 1;
+      if (cls != NULL) push_class_reactivation_scope(cls, /*extend_namespace=*/FALSE);
+      if (nsp != NULL) push_namespace_reactivation_scope(nsp);
+      nfcxx_omp_find_to(x, r, nfcxx_omp_trim(p + 1, e));
+      if (nsp != NULL) pop_namespace_reactivation_scope();
+      if (cls != NULL) pop_class_reactivation_scope();
+    }
+  nfcxx_omp_instance_lines->clear();
+}
+
 /* After the instantiations: the variants of the instances that are called and in which nfcxx_omp_name_variants has not named them (no body, or a
    parameter without a name), as
    the arguments of the instance make them. The scope is the one in which an exception specification of the instance would be read. 1 when
@@ -2913,11 +2982,8 @@ static int nfcxx_omp_undefined_variants(void)
     a_symbol_ptr sym = symbol_for(r), tmpl;
     a_template_instance_ptr tip = sym != NULL && is_simple_function_symbol(sym) ? sym->variant.routine.instance_ptr : NULL;
     a_template_cache_ptr cache;
-    a_type_ptr type;
-    a_constant_ptr c;
-    const char *p, *e, *m;
-    char *name, *traits;
-    long score;
+    const char *p, *e;
+    char *name;
     if (x->done || tip == NULL || r->is_prototype_instantiation || !r->source_corresp.referenced || is_template_dependent_type(r->type)) continue;
     x->done = 1;
     if ((p = strstr(x->text, "variant")) == NULL || (p = strchr(p, '(')) == NULL || *(e = nfcxx_omp_upto(p + 1, "", 0)) != ')') continue;
@@ -2929,25 +2995,7 @@ static int nfcxx_omp_undefined_variants(void)
     some = 1;
     (void)push_template_instantiation_scope(cache->decl_info, (a_type_ptr)NULL, r, sym, tip->template_sym, r->template_arg_list, /*push_lex_state=*/TRUE, PS_EXCEPTION_SPEC);
     (void)push_scope((a_scope_kind)sck_func_prototype, NO_SCOPE_NUMBER, r->type, (a_routine_ptr)NULL);
-    x->settled = nfcxx_omp_settled(x->text, nfcxx_omp_file_number);
-    m = strstr(x->settled, "match");
-    m = m != NULL ? strchr(m, '(') : NULL;
-    if (m != NULL && nfcxx_omp_matches(nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0)), &traits, &score, NULL, nfcxx_omp_any_construct, NULL) != 0) {
-      type = make_pointer_type(r->type);
-      if (r->source_corresp.is_class_member) {
-        a_type_ptr cls = parent_class_of(r);
-        if (r->type->variant.routine.extra_info->this_class != NULL) type = ptr_to_member_type(r->type, cls, cls);
-        if (strstr(name, "::") == NULL) name = nfcxx_omp_cat(cls->source_corresp.name, "::", name, (char *)NULL);
-      }
-      insert_string_into_token_stream(nfcxx_omp_cat("&", name, " __nfcxx_omp_end", (char *)NULL), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE, /*suspend_caching=*/TRUE, pos_curr_token);
-      c = fs_constant((a_constant_repr_kind)ck_error);
-      scan_template_argument_constant_expression(type, c);
-      while (curr_token != tok_end_of_source && (curr_token != tok_identifier || strcmp(locator_for_curr_id.symbol_header->identifier, "__nfcxx_omp_end") != 0)) (void)get_token();
-      if (curr_token != tok_end_of_source) (void)get_token();
-      if (c->kind == (a_constant_repr_kind)ck_address && c->variant.address.kind == (an_address_base_kind)abk_routine) x->to = (void *)c->variant.address.variant.routine;
-      else if (c->kind == (a_constant_repr_kind)ck_ptr_to_member && c->variant.ptr_to_member.is_function_ptr) x->to = (void *)c->variant.ptr_to_member.variant.routine;
-      if (x->to != NULL) mark_routine_referenced((a_routine_ptr)x->to);
-    }
+    nfcxx_omp_find_to(x, r, name);
     pop_scope();
     pop_template_instantiation_scope();
   }

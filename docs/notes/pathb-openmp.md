@@ -85,7 +85,8 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   (`ir_omp_reg_group`), a loop, `sections`, `scope` or `parallel` with `reduction(task, ...)` does with `GOMP_scope_start` (`ir_omp_reg_begin`), and
   `in_reduction` asks for the thread's copy (`GOMP_task_reduction_remap`). A byte after each copy says that it has been made; the thread
   itself looks at it too, since it can run tasks of the next loop while it is still in the barrier before that loop.
-- An array of variable length is copied by its elements, in memory from `malloc` (`ir_omp_vla`; the front end writes the count, `VN:ITEM`). A
+- An array of variable length is copied by its elements, in memory from `malloc` (`ir_omp_vla`; the front end writes the count, `VN:ITEM`); objects
+  of a class are made, assigned and destroyed one by one (`ir_omp_class_all`). A
   task's copy is made by the thread that makes the task, and the task frees it.
 - A shared variable that a task only reads, and that nothing takes the address of, is passed by value (`only_read?` in
   `scripts/pathb-omp.rb`) when no task writes it. GCC does the same, and programs rely on it for the variable of the loop that makes the tasks.
@@ -116,7 +117,9 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   tile of one loop, and any other `unroll` leaves the loop as it is.
 - A template's variant is named in the body of each instance, as a hidden call with the function's parameters (`nfcxx_omp_name_variants`), so
   `v<T>` is instantiated and means what it does there. An instance without a body, or with a parameter that has no name, gets its variant
-  after the instantiations (`nfcxx_omp_undefined_variants`). An explicit specialization has only the variants of its own lines. A line with a function whose variant is not known is refused (`ir_omp_unvaried`).
+  after the instantiations (`nfcxx_omp_undefined_variants`). An explicit specialization has only the variants of its own lines.
+  Lines before an explicit instantiation (`template int f<1>(int);`) are for that instance only, and their names are looked up there, in
+  the scope of the function (`nfcxx_omp_instance_variants`). A line with a function whose variant is not known is refused (`ir_omp_unvaried`).
 - `begin declare variant`: when the selector cannot match, the tokens up to the end are left out. Else each function defined there gets a
   name of its own (`nfcxx_omp_between_lines`), and is a variant of the function with the old name and its type.
 - `dispatch` adds its construct to the selectors for its own call only, not for calls in the arguments; `novariants` and `nocontext` turn the
@@ -136,8 +139,12 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   after an iteration the program notes its number. At the end the threads compare theirs under libgomp's lock, with a number in memory
   that they share. A write through a pointer to `x` or in a function that is called does not count (the standard leaves it undefined).
   With `scan` the two passes over the loop are merged one after the other.
-- `default(private)` and `default(firstprivate)` on `parallel` and `teams` both give each thread the value from before; for `private` it is
-  no defined value anyway. The front end names the objects of classes in a `private` or `firstprivate` clause (`nfcxx_omp_defaults`).
+- A bit-field in a clause has a variable of its own for each construct (`ir_omp_object`, `bits`), an object of the declared type whose low bits
+  are the value; `ir_omp_bits_sync` reads and writes the member itself. Tasks find a reduction of it by the address of the variable that the
+  group has registered, so `in_reduction` takes the same one (`held`). A task in another function than its group cannot, with GCC neither.
+- libgomp 13 can hang in a later `parallel` after a `taskgroup` with `task_reduction` outside of any region, with GCC's code too.
+- `default(private)` and `default(firstprivate)` both give each thread or task the value from before; for `private` it is
+  no defined value anyway. The front end names the objects of classes and the arrays of variable length in a `private` or `firstprivate` clause (`nfcxx_omp_defaults`).
 - The predefined allocators of `allocate` all give the memory that the variable has anyway, with the alignment asked for. With an
   allocator of the program's in the clause, or none (then it is the default one, which `omp_set_default_allocator` changes), a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
   construct. On a task the copy is made in the task, from the one in its data.
@@ -171,10 +178,8 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `reduction(inscan, ...)` on `distribute`, with `ordered`, and with an array section, and `linear` of a class iterator: GCC refuses them too.
 - `tile` and `unroll` under a loop with `ordered(n)` or `inscan`, and `tile` of more loops than the `tile` under it makes over its tiles.
 - `novariants` and `nocontext` with something other than a number, in a file with variants.
-- A copy of an array of variable length whose elements are objects of a class.
-- A bit-field in `copyprivate`, in `lastprivate(conditional:)`, in a reduction with `task` or `inscan`, and in the clauses of `taskloop`, of `target`
-  and of task reductions. (GCC takes these.) In the other clauses its copy is a bit-field of the same width, as with GCC (`ir_omp_bits_ok`).
-- `declare variant` before an explicit instantiation (`template void f<1>();`).
+- A bit-field in `reduction(inscan, ...)`, and with a reduction of the program's own. GCC refuses these too.
+- `declare variant` before the explicit instantiation of a class; GCC refuses it too.
 - `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
 
 ## GCC's own tests

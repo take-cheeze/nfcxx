@@ -1,0 +1,45 @@
+copyprivate 1 5 2 7
+conditional 1 60 2 7
+taskloop lastprivate 1 89 2 7
+taskloop both 1 13 2 7
+taskloop reduction 1 41 3 7
+taskloop simd linear 1 23 2 7
+reduction(task) 1 41 2 7
+taskgroup 1 941 8 7
+group of a copy 1 5 2 29
+two groups 1 35 2 7
+target in_reduction 1 35 2 8
+target firstprivate 1 5 2 6
+target private 1 5 2 904
+target reduction 1 41 2 7
+orphaned copyprivate 1 5 2 10
+copyprivate 1 5 2 7
+conditional 1 60 2 7
+taskloop lastprivate 1 89 2 7
+taskloop both 1 13 2 7
+taskloop reduction 1 41 3 7
+taskloop simd linear 1 23 2 7
+reduction(task) 1 41 2 7
+taskgroup 1 941 8 7
+group of a copy 1 5 2 29
+two groups 1 35 2 7
+target in_reduction 1 35 2 8
+target firstprivate 1 5 2 6
+target private 1 5 2 904
+target reduction 1 41 2 7
+orphaned copyprivate 1 5 2 10
+copyprivate 1 5 2 7
+conditional 1 60 2 7
+taskloop lastprivate 1 89 2 7
+taskloop both 1 13 2 7
+taskloop reduction 1 41 3 7
+taskloop simd linear 1 23 2 7
+reduction(task) 1 41 2 7
+taskgroup 1 941 8 7
+group of a copy 1 5 2 29
+two groups 1 35 2 7
+target in_reduction 1 35 2 8
+target firstprivate 1 5 2 6
+target private 1 5 2 904
+target reduction 1 41 2 7
+orphaned copyprivate 1 5 2 10

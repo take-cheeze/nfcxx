@@ -318,7 +318,7 @@ edit.call("class_decl.c", [
   ["}  /* make_va_list_tag_type */\n", "}  /* make_va_list_tag_type */\n#undef target_is_arm_based\n#undef target_is_x86_based\n", 1]], patched: true)
 edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_TEMPLATES 1\n#{inc}\nBEGIN_EDG_NAMESPACE\n) +
-   "void nfcxx_omp_declarator(void);\nvoid nfcxx_omp_template_held(a_pending_pragma_list **bound);\nvoid nfcxx_omp_cannot_bind(int keep);\nEND_EDG_NAMESPACE\n", 1],
+   "void nfcxx_omp_declarator(void);\nvoid nfcxx_omp_template_held(a_pending_pragma_list **bound);\nvoid nfcxx_omp_cannot_bind(int keep);\nvoid nfcxx_omp_instantiated(a_routine_ptr r);\nvoid nfcxx_omp_instance_variants(void);\nEND_EDG_NAMESPACE\n", 1],
   # `declare variant` as an attribute after `template <...>` or after the declarator's name
   ["  state->is_template_rescan = !is_initial_decl;\n  state->prefix_attributes = scan_attributes(al_prefix);\n",
    "  state->is_template_rescan = !is_initial_decl;\n  nfcxx_omp_declarator();\n  state->prefix_attributes = scan_attributes(al_prefix);\n", 1],
@@ -326,6 +326,11 @@ edit.call("templates.c", [
    "  /* Issue a diagnostic if there are any unapplied pragmas at this point. */\n  nfcxx_omp_cannot_bind(1);\n", 1],
   ["  /* Pragmas cannot bind to explicit instantiations. */\n  cannot_bind_to_curr_construct();\n",
    "  /* Pragmas cannot bind to explicit instantiations. */\n  nfcxx_omp_cannot_bind(0);\n", 1],
+  ["  instantiation_mode = saved_instantiation_mode;\n  db_exit();\n}  /* explicit_instantiation */\n",
+   "  instantiation_mode = saved_instantiation_mode;\n  nfcxx_omp_instance_variants();\n  db_exit();\n}  /* explicit_instantiation */\n", 1],
+  ["      if (new_sym != NULL) {\n        dps->sym = new_sym;\n",
+   "      if (new_sym != NULL) {\n        dps->sym = new_sym;\n" \
+   "        if (!is_pragma) nfcxx_omp_instantiated(new_sym->variant.routine.ptr);\n", 1],
   ["    a_boolean	saved_pragmas = FALSE;\n",
    "    a_boolean	saved_pragmas = FALSE;\n    nfcxx_omp_template_held(&decl_state->pragmas_bound_to_template);\n", 1],
   ["      template_and_inline_entity_wrapup_for_trans_unit(/*do_inline=*/TRUE);\n",
