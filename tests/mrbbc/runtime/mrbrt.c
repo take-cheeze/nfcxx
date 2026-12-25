@@ -8396,6 +8396,15 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell)
     rc_set_item(v, *val);
     return;
   }
+  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
+   * variable is added there by the layout's symbol, with no lookup of the name */
+  if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
+    MObj *o = obj_of(self);
+    const long j = (long)((IvSlot *)(void *)v - o->slot);
+    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    rc_push_item(v, *val);
+    return;
+  }
   check_mutable(self);
   mrbbc_setiv(self, name, val);
   if ((v = ivar_ref(self, name)) != NULL) ivar_ic_learn(ic, self, v);
@@ -8511,6 +8520,15 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
   if ((v = ivar_ic_slot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
     ivar_ic_fill(ic, self, v);
     rc_set_item(v, *val);
+    return;
+  }
+  /* a first set (an initialize's): the slot the cell's class names is self's too (ivar_ic_kslot) and not set yet, so the
+   * variable is added there by the layout's symbol, with no lookup of the name */
+  if ((v = ivar_ic_kslot(ic, self)) != NULL && !HDR(ptr_of(self))->frozen) {
+    MObj *o = obj_of(self);
+    const long j = (long)((IvSlot *)(void *)v - o->slot);
+    v = obj_ivar_add_at(self, ivl_sym(o->cls, j), j);
+    rc_push_item(v, *val);
     return;
   }
   check_mutable(self);
@@ -11206,7 +11224,7 @@ static int ary_inline(const MAry *a) { return a->items == (const MV *)(const voi
 RT_SHARED void ary_reserve(MAry *a, long need) {
   if (need <= a->cap) return;
   /* a first buffer of a known size (a slice, a copy, a literal) is that size: only an array that grows gets room to grow */
-  long cap = a->cap ? a->cap : need > 4 ? need : 4;
+  long cap = a->cap ? a->cap : need > 4 ? need : MRBBC_SMALL_SYMBOLS ? 4 : 8;
   MV *items;
   /* by half again on a small target (MRBBC_SMALL_SYMBOLS): a doubled buffer is a quarter unused on average */
   while (cap < need) cap = MRBBC_SMALL_SYMBOLS ? cap + cap / 2 + 1 : cap * 2;

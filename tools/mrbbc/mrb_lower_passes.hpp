@@ -2935,7 +2935,14 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
                                        "Float", "Hash", "Integer", "Kernel", "Module", "NameError", "NilClass",
                                        "NoMethodError", "Numeric", "Object", "Proc", "Range", "StandardError", "String",
                                        "Symbol", "TrueClass"};
-    for (const char *name : core) {
+    // Math too, when its gem is in the build (the runtime defines the module before the program starts)
+    std::vector<std::string> names(std::begin(core), std::end(core));
+    bool math = true;
+    if (sh.gems != nullptr) {
+      for (const std::string &h : sh.gems->hidden_classes()) math = math && h != "Math";
+    }
+    if (math) names.push_back("Math");
+    for (const std::string &name : names) {
       bool assigned = false;
       const std::string tail = std::string("::") + name;
       for (const std::string &full : sh.def_nonclass)
@@ -6371,6 +6378,11 @@ int proven_arm(const Shared &sh, int fact, const std::string &name, unsigned n, 
     return -1;
   const std::string top = g_fact_classes[id];
   if (g_class_chain.count(top) == 0 || kCoreSuper.count(top) != 0) return -1;
+  // An instance of a subclass of Array, String, Hash or an exception is a value of its core class's kind, with nothing of a
+  // plain object's at its address: its accessor's arm would read a layout that is not there.
+  for (const std::string &up : g_class_chain.at(top)) {
+    if (up != "Object" && up != "BasicObject" && kCoreSuper.count(up) != 0) return -1;
+  }
   int found = -1;
   for (const auto &[cls, chain] : g_class_chain) {
     if (exact ? cls != top : std::find(chain.begin(), chain.end(), top) == chain.end()) continue;
