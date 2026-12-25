@@ -952,6 +952,7 @@ fi
 # CHR_EQ: s[i] that is only compared with a literal, or asked for by include?, is tried as a byte (mrbbc_chr_at), once per
 # s[i]. A program that gives a core class the operator, or [], and --module keep the String; a def in the program's own class
 # does not turn the rule off (chr_eq*.rb run such programs). The value of an s[i] that is read otherwise is made.
+# (--compact keeps the call that is counted here: otherwise the byte is read in place, below.)
 printf 'def e(s, i) = s[i] == "a"\ndef n(s, i) = s[i] != "a"\ndef c(l, s, i) = l.include?(s[i])\ndef v(s, i)\n  x = s[i]\n  x == "a"\nend\ne("a", 0) && n("a", 0) && c("a", "a", 0) && v("a", 0)\n' > "$work/chreq.rb"
 { printf 'class Bag\n  def ==(o) = o\n  def !=(o) = o\n  def [](i) = i\n  def include?(x) = x\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_other.rb"
 { printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_aref.rb"
@@ -960,13 +961,13 @@ printf 'def e(s, i) = s[i] == "a"\ndef n(s, i) = s[i] != "a"\ndef c(l, s, i) = l
 { printf 'class String\n  alias include? start_with?\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_alias.rb"
 for form in "chreq:3" "chreq_other:3" "chreq_aref:0" "chreq_eq:1" "chreq_dm:2" "chreq_alias:2" "chreq --module=100,100:0"; do
   # shellcheck disable=SC2086
-  if ! aryinc_ir ${form%%:*} > "$work/chreq.ir" || [ "$(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir")" != "${form#*:}" ]; then
+  if ! aryinc_ir ${form%%:*} --compact > "$work/chreq.ir" || [ "$(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir")" != "${form#*:}" ]; then
     echo "FAIL character compare: ${form%%:*} tries $(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir"), expected ${form#*:}"
     fail=1
   fi
 done
 
-# CHR_LOCAL: `c = s[i]` of a local is tried as a byte (mrbbc_chr_enc_at) when some reader compares it with a character. Not when
+# CHR_LOCAL: `c = s[i]` of a local is tried as a byte (with its encoding times 256) when some reader compares it with a character. Not when
 # nothing does, a block reads it, the body has a rescue, a core class has a [] of the program's, or with --module; a == of the
 # program's on String leaves the reader none (chr_local*.rb run such programs).
 printf 'def o(s, i, l)\n  c = s[i]\n  l << c if c == "a"\n  l\nend\ndef w(s, i)\n  c = s[i]\n  case c\n  when "a" then 1\n  end\nend\ndef n(s, i)\n  c = s[i]\n  c.size\nend\ndef b(s, i)\n  c = s[i]\n  [1].map { c } if c == "a"\nend\ndef r(s, i)\n  c = s[i]\n  c == "a"\nrescue TypeError\n  c\nend\no("a", 0, []) && w("a", 0) && n("a", 0) && b("a", 0) && r("a", 0)\n' > "$work/chrl.rb"
@@ -975,8 +976,27 @@ printf 'def o(s, i, l)\n  c = s[i]\n  l << c if c == "a"\n  l\nend\ndef w(s, i)\
 { printf 'class String\n  def ==(o) = o\n  def ===(o) = o\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_eq.rb"
 for form in "chrl:2" "chrl_other:2" "chrl_aref:0" "chrl_eq:0" "chrl --module=100,100:0"; do
   # shellcheck disable=SC2086
-  if ! aryinc_ir ${form%%:*} > "$work/chrl.ir" || [ "$(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir")" != "${form#*:}" ]; then
-    echo "FAIL character local: ${form%%:*} tries $(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir"), expected ${form#*:}"
+  if ! aryinc_ir ${form%%:*} > "$work/chrl.ir" || [ "$(grep -c ' (const int 256)))$' "$work/chrl.ir")" != "${form#*:}" ]; then
+    echo "FAIL character local: ${form%%:*} tries $(grep -c ' (const int 256)))$' "$work/chrl.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
+# constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
+# with --module (chr_set*.rb run such programs). The byte of s[i] is read with no call.
+printf '# frozen_string_literal: true\nWS = " \\t"\ndef ws(s, i) = WS.include?(s[i])\ndef lc(s, i)\n  c = s[i]\n  c == "a" || WS.include?(c)\nend\nws("a", 0) || lc("a", 0)\n' > "$work/chrset.rb"
+{ printf '# frozen_string_literal: true\nmodule M\n  WS = "x"\nend\n'; sed 1d "$work/chrset.rb"; } > "$work/chrset_two.rb"
+sed 1d "$work/chrset.rb" > "$work/chrset_thawed.rb"
+sed 's/^WS = .*/WS = "abc".size > 2 ? "a" : "b"/' "$work/chrset.rb" > "$work/chrset_pick.rb"
+{ cat "$work/chrset.rb"; printf 'Object.const_set(:WS, "x")\n'; } > "$work/chrset_set.rb"
+{ printf '# frozen_string_literal: true\nclass String\n  def include?(o) = o\nend\n'; sed 1d "$work/chrset.rb"; } > "$work/chrset_own.rb"
+for form in "chrset:0 0" "chrset_two:2 0" "chrset_thawed:2 0" "chrset_pick:2 0" "chrset_set:2 0" "chrset_own:0 0" "chrset --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/chrset.ir" ||
+    got="$(grep -c '&"mrbbc_chr_include" ' "$work/chrset.ir") $(grep -c '&"mrbbc_chr_\(enc_\)\?at0\?" ' "$work/chrset.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL character set: ${form%%:*} has [$got], expected [${form#*:}]"
     fail=1
   fi
 done

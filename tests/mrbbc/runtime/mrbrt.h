@@ -1359,6 +1359,8 @@ void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell); /* FSTRI
 /* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
  * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
+/* mrbbc_str_new_cmp with the site's cell, which keeps the frozen String (as mrbbc_str_new_frozen_ic's) */
+void mrbbc_str_new_cmp_ic(MV *dst, const char *p, long n, const MV *lhs, MV *cell);
 /* EQ of a String literal (`c == "("`), the literal's STRING left to it: a = (a == the n bytes at p). rhs, the literal's
  * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
 void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
