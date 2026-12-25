@@ -361,6 +361,21 @@ def compile_build(fields)
   exit(ssa_rc)
 end
 
+# The first build of a cache directory stores its functions' assembly while it links (warm_ssa_cache in mrustc-monomir.sh), and
+# a little longer: an edit that comes at once takes less with them than without.
+def wait_for_filling(cache)
+  marker = File.join(cache, "mrustc", "filling")
+  200.times do
+    pid = File.read(marker).to_i
+    break unless pid.positive?
+
+    Process.kill(0, pid)
+    sleep 0.002
+  end
+rescue SystemCallError
+  nil   # (no marker, or no process)
+end
+
 LINK_WAIT = 0.1   # (seconds from a session build's answer, or from its relink-ready, to its next request)
 left = nil        # the dump of a build's own worker, to learn once the build has ended
 relink = nil      # the link that a build has announced
@@ -416,6 +431,7 @@ loop do
     cpu = Process.times
     learn&.call
     learn = nil
+    wait_for_filling(fields[2]) if fields[5] == "1"
     drop_spare if $spare && $spare[3] != fields[5]
     if $spare
       rc, used = run_spare(fields)
@@ -445,7 +461,7 @@ loop do
   when "relink-ready"   # (no answer: the driver goes on to the assembler)
     relink&.drop
     require_relative "mrustc-relink"
-    relink = MrustcRelink.new(*fields.first(4), fields.drop(4))
+    relink = MrustcRelink.new(*fields.first(5), fields.drop(5))
     relink.prepare
   when "relink"
     done = relink ? relink.link : "no request"

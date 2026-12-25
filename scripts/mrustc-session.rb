@@ -80,8 +80,9 @@ def with_server(root, server, src, std, flags, dir)
     pipes = { 8 => send_request, 9 => results }
   end
   begin
-    # The backend worker. A build with nothing to restore does without it (session_leave in scripts/mrustc-monomir.sh), so it
-    # starts then when that build is over, not beside it, or when something has been written to it after all.
+    # The backend worker. A build with nothing to restore does without it (session_leave in scripts/mrustc-monomir.sh). With a
+    # cache directory it starts beside such a build all the same, while the frontend is one process: an edit that follows at
+    # once finds it. Without one it starts when something has been written to it after all.
     backend_client, backend_worker = UNIXSocket.pair
     backend_client.nonblock = backend_worker.nonblock = false
     backend_pid = starter = nil
@@ -90,13 +91,13 @@ def with_server(root, server, src, std, flags, dir)
       lock.synchronize do
         next if backend_pid
 
-        backend_pid = spawn(env, "ruby", "--disable-gems", "scripts/mrustc-backend-session.rb",
+        backend_pid = spawn(env, "ruby", "--disable-gems", "-r#{root}/scripts/nfcxx-iseq-cache.rb", "scripts/mrustc-backend-session.rb",
                             chdir: root, in: backend_worker, out: backend_worker)
         starter.kill.join if starter && starter != Thread.current   # (it waits for the socket closed here)
         backend_worker.close
       end
     end
-    if CACHE && File.directory?("#{CACHE}/mrustc/ssa")
+    if CACHE
       start_backend.call
     else
       starter = Thread.new do
@@ -115,7 +116,7 @@ def with_server(root, server, src, std, flags, dir)
       pipes[6] = client
       env["NFCXX_MRUSTC_CACHE_SESSION"] = "1"
     end
-    yield env, pipes, start_backend, backend_client
+    yield env, pipes, backend_client
   ensure
     starter&.kill&.join
     client&.close
@@ -201,7 +202,7 @@ begin
   end
   inputs = snapshot(std)
   loop do
-    with_server(root, server, src, std, flags, dir) do |env, pipes, start_backend, backend|
+    with_server(root, server, src, std, flags, dir) do |env, pipes, backend|
       loop do
         exit unless pending || STDIN.gets
         frontend = first || (start_frontend(root, server, src, out, std, flags, build) if snapshot_compiler)
@@ -237,7 +238,6 @@ begin
           end
           remove(ended) unless File.exist?("#{ended}/taken")
         end
-        start_backend.call if CACHE
         next unless learn
 
         learn = false

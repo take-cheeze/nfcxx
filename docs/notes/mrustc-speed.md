@@ -892,8 +892,8 @@ The linker still does whatever this is not known to do right: another kind of re
 executable stack, a name that a library or a crate has as well, a C library function that the base does not import, or more
 than there is room for. The cache log says which (`mrustc-relink ok`, or the reason). After the last two, and when there is no
 base or its files have changed (the stat stamps of every file that the linker read), a process that starts when the build has
-ended makes a base with twice what the program took. A first build leaves one, in about 0.35 s. `NFCXX_RELINK=0` turns it off. It
-is only for x86-64 Linux.
+ended makes a base with twice what the program took. `NFCXX_RELINK=0` turns it off. It is only for x86-64 Linux. First builds have
+no linker either: "The base that all programs share", below.
 
 The worker copies the base beside the output while `as` runs, so the driver waits for about 3 ms. ext4 writes a file out to the
 disk when a rename puts it in another's place, which took 5 ms: the old output is removed first, here and where the cache
@@ -975,8 +975,8 @@ showed waits, not work:
   the compiler. The session now starts the compiler itself (`start_frontend`), first of all, and gives the driver a descriptor
   for its status; it runs without RubyGems. The rule for when is the driver's own (`frontend_start`), and a compiler that a hit
   has no use for is ended.
-- Its worker loaded beside a first build that does without it. It starts when that build has been answered, or when something
-  is written to it. It learns that build's dump without an answer, so the next request does not wait.
+- Its worker loaded beside a first build that does without it. (It starts beside the frontend again, with the compiled files of
+  Ruby's cache: "An edit that follows a first build".) It learns that build's dump without an answer, so the next request does not wait.
 - The fork of the worker for a build, its first page faults and its exit took 13 ms. The child for the next build is forked
   when the last one has been learned, with the function cache's hooks loaded, and answers through a pipe.
 - The worker learned the dump while the driver waited for it to link. It learns after the link.
@@ -985,8 +985,7 @@ showed waits, not work:
 What an edit in both waited for: the freshness check of the compiled SSA step (asked for while the compiler runs), the loading of the
 function cache's hooks and of the cache helper's `tmpdir` (likewise), the loading of the SSA step for the text of one shim
 (beside the compiled step), and the start of the compiled step itself. That one is now started before there is an IR
-(`PathbSsaApart.prepare`), and reads the names to keep and the IR from pipes. The base of an edit's link is made first of a
-first build's background work, so an edit that follows at once finds it.
+(`PathbSsaApart.prepare`), and reads the names to keep and the IR from pipes.
 
 Two things were real work. `MonomirScalarize.one_way_switches` had a pattern with a back reference, which Ruby cannot match in
 linear time, and split every block of `main` into lines: a tenth of an edit's translation. And an IR over 256 KB went to the
@@ -1026,6 +1025,33 @@ A whole edit, old and new compiler alternating under the same driver, 50 each, b
 (180).
 
 Tried without gain: a profile-guided build of the compiler (GCC, trained on twelve of the tests' programs) was as fast as the plain one.
+
+## The base that all programs share
+
+A base (above) was made for each cache directory after its first build, so that build and an edit within the next 0.3 s ran the
+linker. But the crates, the linker's arguments and what the crates take from a program were the same for all 50 fixtures: a
+base need not depend on a program. There is now one beside the compiler's images (`<MRUSTC_STD>/nfcxx-snapshot/base`;
+`NFCXX_RELINK_SHARED` names another place, or none when empty), with a fixed amount of room and a fixed list of C library functions
+besides those that the crates import. The first build that finds none makes it when it has ended, whatever its program. What the
+shared one refuses is the linker's, and then in the cache directory's own base, which is looked at first.
+
+A build without the backend worker, a first one or one with no cache directory, has the same requests answered by
+`mrustc-relink.rb --serve`, which starts beside the frontend: it has read the index and copied the base when the object comes,
+and the link is about 10 ms of one process where the linker took 70 on all cores.
+
+## An edit that follows a first build
+
+An edit within 0.1 s of a first build took as long as that build: the directory that says "an edit can restore something" was not
+there yet, so it went the first build's way, or the worker of a session was still starting.
+
+- The assembly cache is filled from the compiled helper's output while the driver links. The driver marks that
+  (`mrustc/filling`, the process's number), and the worker of an edit waits for that process, 0.4 s at most.
+- A session's worker started without Ruby's cache of compiled files: 223 ms where it takes 85. It now starts beside the first
+  build's frontend, which costs that build nothing that could be measured.
+
+`speed.rs -O`, medians of 7, alternating with the scripts before, the edit 20 ms after the first build: a session's first build 376 ms
+(432) and the edit 196 (484); the plain driver's 352 (403) and 214 (440). `compare-speed.py`, medians of 8, first build and edit:
+rustc 224 and 220, Relax 679 (until the program runs) and 140, the plain driver 357 and 201, a session 380 and 188.
 
 ## In CI
 

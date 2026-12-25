@@ -9,6 +9,7 @@
 #   NFCXX_SSA_JOBS=N  large SSA builds use up to four processes by default (a first build: the module in N parts), 1 for serial
 #   NFCXX_LD=lld       choose a linker as in nfcxx (empty selects system cc choice; unset: mold, else lld, where installed)
 #   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
+#   NFCXX_RELINK=0     always run the linker; NFCXX_RELINK_SHARED=DIR  where the linked library is that programs are written into
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
 #   scripts/mrustc-monomir.sh prog.rs -o prog [mrustc flags...]
 #   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh; on Linux x86-64
@@ -155,22 +156,44 @@ backend_start() {
   NFCXX_MRUSTC_BACKEND_SESSION=1
 }
 
-# The link of an edit (scripts/mrustc-relink.rb): the worker writes the object into a copy of a program that was linked
-# with room for it. relink_ready lets it make the copy while `as` runs, and has no answer; relink fails when the linker has
-# to do it (the worker then makes a base that the next build can use, once this one has ended). NFCXX_RELINK=0 turns it off.
+# The link without a linker (scripts/mrustc-relink.rb): the object is written into a copy of a program that was linked with
+# room for it. The backend worker does it, or in a build without one a process of its own (relinker_start). relink_ready lets
+# it make the copy while the object is made, and has no answer; relink fails when the linker has to do it (a base that the
+# next build can use is then made, once this one has ended). NFCXX_RELINK=0 turns it off. The base that all programs use is
+# beside the compiler's images (NFCXX_RELINK_SHARED=DIR says where, empty: none), one that a program needs in the cache.
 link_libs=(-lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic)
+relink_shared=${NFCXX_RELINK_SHARED-${NFCXX_MRUSTC_SNAPSHOT_DIR:-$std/nfcxx-snapshot}/base}
+case $relink_shared in ""|/*) ;; *) relink_shared=$start/$relink_shared ;; esac
+relink_in="" relink_out=""
 relink_on() {
-  [ "${NFCXX_RELINK:-}" != 0 ] && [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && [ -n "${cache:-}" ]
+  [ "${NFCXX_RELINK:-}" != 0 ] && [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && [ -n "${cache:-}$relink_shared" ]
 }
+relinker_start() {
+  [ -z "$relink_out" ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] && relink_on || return 0
+  [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] && [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
+  tool_path mkfifo && "$REPLY" "$tmp/relink-in" "$tmp/relink-out" 2>/dev/null || return 0
+  ( [ "$cache_proc" != own ] || exec 4<&- 5>&-
+    [ ! -e "$tmp/translate-in" ] || exec 12>&- 13<&-
+    exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
+      "$root/scripts/mrustc-relink.rb" --serve <"$tmp/relink-in" >"$tmp/relink-out" 2>/dev/null ) &
+  exec 15>"$tmp/relink-in" 16<"$tmp/relink-out" || return 0
+  relink_in=16 relink_out=15
+}
+# relink_ready FILE: the crates are in FILE, the list or the dump.
 relink_ready() {
   relink_on || return 0
   local to=$out
-  case $to in /*) ;; *) to=$PWD/$to ;; esac
-  set -- relink-ready "$cache/mrustc/base" "$tmp/prog.o" "$to" "$tmp/crates" ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} "${link_libs[@]}"
-  printf '%s\0' "$#" "$@" >&"$backend_out" && : >"$tmp/relink" || true
+  if [ "${NFCXX_MRUSTC_BACKEND_SESSION:-}" = 1 ]; then relink_in=$backend_in relink_out=$backend_out; fi
+  [ -n "$relink_out" ] || return 0
+  set -- relink-ready "${cache:+$cache/mrustc/base}" "$relink_shared" "$tmp/prog.o" "$to" "$1" ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} "${link_libs[@]}"
+  ( trap '' PIPE; printf '%s\0' "$#" "$@" >&"$relink_out" ) 2>/dev/null && : >"$tmp/relink" || true
 }
 relink() {
-  [ -f "$tmp/relink" ] && backend_request relink "${NFCXX_CACHE_LOG:-}"
+  local result
+  [ -f "$tmp/relink" ] || return 1
+  if [ "${NFCXX_MRUSTC_BACKEND_SESSION:-}" = 1 ]; then backend_request relink "${NFCXX_CACHE_LOG:-}"; return; fi
+  ( trap '' PIPE; printf '%s\0' 2 relink "${NFCXX_CACHE_LOG:-}" >&"$relink_out" ) 2>/dev/null || return 1
+  IFS= read -r result <&"$relink_in" && [ "$result" = 0 ]
 }
 
 # Any other build (a first one, or one with no cache directory) starts the translator alone before the frontend, for the
@@ -230,6 +253,7 @@ frontend_start() {
     early_frontend=session
     backend_start
     translator_start
+    relinker_start
     return
   fi
   [ -z "${NFCXX_MRUSTC_SESSION_DIR:-}" ] && [ -z "${MRUSTC_NFCC_KEEP:-}" ] || return 0
@@ -241,6 +265,7 @@ frontend_start() {
   [ -n "$cache_proc" ] || cache_start   # (here, not in a substitution's subshell)
   backend_start
   translator_start
+  relinker_start
 }
 frontend_stop() {
   [ -n "$early_frontend" ] && [ "$early_frontend" != session ] || return 0
@@ -262,7 +287,7 @@ compile_frontend() {
   local ok=1 status
   if [ -n "${NFCXX_EARLY_FRONTEND:-}" ]; then
     # (the translator of a build that leaves the session's worker starts beside it, as in frontend_start)
-    [ -n "$early_frontend" ] || { backend_start; translator_start; }
+    [ -n "$early_frontend" ] || { backend_start; translator_start; relinker_start; }
     ssa_helper_find
     IFS= read -r status <&"$NFCXX_EARLY_FRONTEND" && [ "$status" = 0 ] || ok=0
     [ ! -f "$tmp/early/prog.mir" ] || mv "$tmp/early/prog.mir" "$tmp/prog.mir"
@@ -273,6 +298,7 @@ compile_frontend() {
   else
     backend_start
     translator_start
+    relinker_start
     run_mrustc "$tmp" || ok=0
   fi
   [ "$ok" = 1 ] || { cat "$tmp/mrustc.log" >&2; echo "mrustc-monomir: mrustc failed" >&2; exit 1; }
@@ -299,11 +325,11 @@ session_learn() {
 }
 
 cache_state=""
+case ${NFCXX_CACHE_LOG:-} in ""|/*) ;; *) export NFCXX_CACHE_LOG=$start/$NFCXX_CACHE_LOG ;; esac
 [ -n "${NFCXX_CACHE:-}" ] || session_leave
 if [ -n "${NFCXX_CACHE:-}" ]; then
   cache=$NFCXX_CACHE
   case $cache in /*) ;; *) cache=$start/$cache ;; esac
-  case ${NFCXX_CACHE_LOG:-} in ""|/*) ;; *) export NFCXX_CACHE_LOG=$start/$NFCXX_CACHE_LOG ;; esac
   if [[ ${NFCXX_SSA_OBJECT_CACHE:-} == 1 && $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && command -v ld >/dev/null; then
     tool_path as; MRUSTC_AS=$REPLY
     tool_path ld; MRUSTC_PARTIAL_LD=$REPLY
@@ -327,10 +353,25 @@ fi
 warm_ssa_cache() {
   # (asked for here, in the backend's subshell; started by the driver's last step, warm_start)
   [ -n "$ssa_parts" ] || rm -f "$tmp"/prog.ir.part*.s   # (a part failed and the module went through whole)
-  printf '%s\0' "$NFCXX_CACHE" "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" >"$tmp/warm" || true
+  printf '%s\0' "$NFCXX_CACHE" "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" >"$tmp/warm" || return 0
+  # The assembly cache's entries from the helper's own assembly (one file, or one for each part of a build in parts): that
+  # takes a moment, the long run a second, and it runs beside the link, which is one process. An edit may follow at once: it
+  # goes as one does (the directory is there), and its worker waits for the process that `filling` names.
+  [ -f "$tmp/asm-keys" ] || return 0
+  ( [ "$cache_proc" != own ] || exec 4<&- 5>&-
+    [ ! -e "$tmp/translate-in" ] || exec 12>&- 13<&-
+    [ -z "$relink_out" ] || exec 15>&- 16<&-
+    [ -z "${NFCXX_BUILD_TMP:-}" ] || exec 6>&- 7>&-
+    unset NFCXX_CACHE_LOG NFCXX_ASM_CACHE
+    status=0
+    echo "$BASHPID" >"$cache/mrustc/filling" && mkdir -p "$cache/mrustc/ssa"
+    ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" "$root/scripts/pathb-asm-store.rb" "$tmp" "$tmp/prog.ir" "$tmp"/prog*.s || status=$?
+    rm -f "$cache/mrustc/filling"
+    echo $status >"$tmp/asm-stored" ) </dev/null >/dev/null 2>&1 &
+  echo $! >"$tmp/asm-storing"
 }
 # After the link, so that it takes no core from it, and in the build's own directory, which it then removes.
-# (A first build whose SSA step had the cache's hooks has no such run, but leaves the memo and the link's base as well.)
+# (A first build whose SSA step had the cache's hooks has no such run, but leaves the memo as well.)
 warm_start() {
   [ -f "$tmp/warm" ] || { [ -n "$store_key" ] && [ "$cache_state" != hit ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ]; } || return 0
   local dir=$tmp
@@ -344,27 +385,21 @@ warm_start() {
     # (the build's helpers end when the build does, not when this does)
     [ "$cache_proc" != own ] || exec 4<&- 5>&-
     [ ! -e "$dir/translate-in" ] || exec 12>&- 13<&-
+    [ -z "$relink_out" ] || exec 15>&- 16<&-
     [ -z "${NFCXX_BUILD_TMP:-}" ] || exec 6>&- 7>&-
     fields=()
     [ ! -f "$dir/warm" ] || while IFS= read -r -d '' field; do fields+=("$field"); done <"$dir/warm"
     [ ${#fields[@]} = 0 ] || export NFCXX_CACHE="${fields[0]}"
-    # The base for an edit's link (it takes the longest of what the next edit can use, and needs nothing of the rest).
-    if relink_on && [ -f "$dir/prog.o" ] && [ -f "$dir/crates" ]; then
-      nice ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" "$root/scripts/mrustc-relink.rb" \
-        "$cache/mrustc/base" "$dir/prog.o" "$dir/crates" ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} "${link_libs[@]}" &
-    fi
-    if [ -f "$dir/warm" ] && [ -f "$dir/asm-keys" ]; then
-      # The entries from the helper's own assembly first (one file, or one for each part of a build in parts): that
-      # takes a moment, the run below a second. (The run then converts only the functions without an entry; if nothing
-      # was stored, it stores.)
-      ruby --disable-gems "$root/scripts/pathb-asm-store.rb" "$dir" "$dir/prog.ir" "$dir"/prog*.s ||
-        export NFCXX_ASM_CACHE="$dir"
-    fi
-    # An edit may follow at once: it can use what is there (backend_start looks for this directory), and the memo does not
-    # wait for the long run.
+    # (the memo does not wait for the long run, which waits for the entries: it then converts only the functions without
+    # one, and if nothing was stored, it stores)
     mkdir -p "$cache/mrustc/ssa"
     if [ -n "$REPLY" ] && [ -f "$dir/prog.mir" ]; then
       nice ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" "$root/scripts/monomir-memo-learn.rb" "$REPLY" "$dir/prog.mir" &
+    fi
+    if [ -f "$dir/asm-storing" ]; then
+      storing=$(<"$dir/asm-storing")
+      while [ ! -f "$dir/asm-stored" ] && kill -0 "$storing" 2>/dev/null; do sleep 0.01; done
+      [ -f "$dir/asm-stored" ] && [ "$(<"$dir/asm-stored")" = 0 ] || export NFCXX_ASM_CACHE="$dir"
     fi
     [ ! -f "$dir/warm" ] || nice "${fields[@]:1}" -o "$dir/prog.s" "$dir/prog.ir"
     wait
@@ -443,6 +478,8 @@ run_ssa() {
           return 0
         fi
         if "$exe" "$@"; then
+          # Undo QBE's escaping of hashed symbols (before the assembly cache reads it).
+          if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || return 1; fi
           [ -z "$cache_state" ] || [ "$mode" != auto ] || warm_ssa_cache ${backend[@]+"${backend[@]}"}
           return 0
         fi
@@ -500,7 +537,7 @@ compile_backend() {
       { backend_failed "backend session failed"; return; }
     asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }
     # (the worker has undone QBE's escaping of hashed symbols in prog.s and written the crates' list)
-    relink_ready
+    relink_ready "$tmp/crates"
     as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
     shopt -s nullglob
     local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
@@ -517,6 +554,7 @@ compile_backend() {
     [ -f "$tmp/crates" ] || sed -n 's/^crate "\(.*\)\.mir";$/\1.o/p' "$tmp/prog.mir" > "$tmp/crates" || exit 1
     return
   fi
+  relink_ready "$tmp/prog.mir"
   local compiler=(ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb")
   local ssa=("${compiler[@]}") translate=("${compiler[@]}")
   # Reuse per-function SSA/QBE results across edits whenever a cache dir is set.
@@ -661,7 +699,7 @@ if [ -n "$store_key" ]; then
   store_pid=$!
 fi
 # (the object is the cache's after an edit that leaves the dump as it was, a comment's: the worker is there, with no request)
-[ "$cache_state" != hit ] || [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ] || relink_ready
+[ "$cache_state" != hit ] || relink_ready "$tmp/crates"
 link_status=0
 if ! relink; then
   cc ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" "${link_libs[@]}" || link_status=$?

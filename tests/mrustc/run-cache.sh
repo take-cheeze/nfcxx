@@ -329,6 +329,8 @@ NFCXX_BACKEND_WORKER=0 "$driver" --cache=worker --cache-log=cache.log main.rs -o
 [[ $(./program) == 18 ]]
 ! grep -q '^mrustc-backend ' cache.log || { cat cache.log; exit 1; }
 grep -Eq '^mrustc-asm-emit restored=[1-9]' cache.log || { cat cache.log; exit 1; }
+# (The linker makes these programs: one that was patched has another layout, run-relink.sh.)
+export NFCXX_RELINK=0
 # A first build, and one with no cache directory, start the translator before the frontend (scripts/monomir-preload.rb);
 # NFCXX_BACKEND_WORKER=0 starts it after. The program is the same, a failing build ends and leaves no process, and a
 # build whose translator process is gone starts the plain one.
@@ -450,8 +452,6 @@ for _ in $(seq 100); do [ -n "$(ls tmps)" ] || break; sleep 0.1; done
 # An edit's worker starts with what the last build of the source knew of its dump, left in the cache once that build had
 # ended. MONOMIR_MEMO_CHECK=1 computes each such value plainly as well and stops the build if the two differ. A state that is
 # damaged, or another translator's, is not used, and the program is the same with it, without it and with none kept.
-# (The linker makes these programs: one that was patched has another layout, run-relink.sh.)
-export NFCXX_RELINK=0
 mkdir -p learn
 memo_settled() {
   for _ in $(seq 200); do
