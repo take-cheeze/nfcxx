@@ -154,4 +154,13 @@ x = fresh.call
 x.graph.inputs[0].dims = ["batch", 256]
 refused(x, "dynamic shape")
 
+# Softmax(q @ k * 0.125 + m) @ v with a key head for each of 12 query heads (q [12, 1, 8, 64], keys [12, 1, 64, 96]): the fused
+# attention too (the mask's stride along the axis of size 1 does not matter)
+g1 = "CA46hgIKEQoBcQoBaxIBcyIGTWF0TXVsCg4KAXMKAWMSAXQiA011bAoOCgF0CgFtEgF1IgNBZGQKJQoBdRIBcCIHU29mdG1heCoUCgRheGlzGP" \
+     "///////////wGgAQIKEQoBcAoBdhIBeSIGTWF0TXVsEgFnKgsQAUIBY0oEAAAAPlobCgFxEhYKFAgBEhAKAggMCgIIAQoCCAgKAghAWhsKAWsS" \
+     "FgoUCAESEAoCCAwKAggBCgIIQAoCCGBaEwoBbRIOCgwIARIICgIICAoCCGBaGwoBdhIWChQIARIQCgIIDAoCCAEKAghgCgIIQGIbCgF5EhYKFA" \
+     "gBEhAKAggMCgIIAQoCCAgKAghAQgQKABAX"
+names = OD.capture(UopGen::OnnxModel.parse(g1.unpack1("m")))[0].calls.map(&:name)
+check(names.size == 1 && names[0].start_with?("nx_attention_12x8x96x64"), "attention with one query head a key head: #{names}")
+
 puts "test_onnx_dsp: #{$checks} checks passed"

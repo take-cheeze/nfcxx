@@ -38,6 +38,20 @@ ls "$repo"/3rd/qbe/test/vec-*.ssa "$repo"/3rd/qbe/test/{loop,sum,prime,mem1,mem2
   xargs -P "$jobs" -I{} bash -c 'work=$work/v ssa "$1" > "$(mktemp "$work/vssa.XXXXXX")"' _ {}
 cat "$work"/vssa.* > "$work/vssa"; result "QBE's loops, vectorized" "$work/vssa"
 
+# temporaries in memory, as mrbbc's lowering writes them, take no room in the frame once they are values: 4000 of them in a function that
+# is 2000 calls deep would need 64 MB
+awk 'BEGIN {
+  print "export function w $deep(w %n) {\n@start"
+  for (i = 0; i < 4000; i++) print "\t%s" i " =l alloc8 8"
+  print "\t%v0 =l extsw %n"
+  for (i = 0; i < 4000; i++) print "\tstorel %v" i ", %s" i "\n\t%l" i " =l loadl %s" i "\n\t%v" i + 1 " =l add %l" i ", " i % 7
+  print "\tjnz %n, @more, @end\n@more\n\t%m =w sub %n, 1\n\t%r =w call $deep(w %m)\n\tret %r\n@end\n\t%e =w copy %v4000\n\tret %e\n}"
+}' > "$work/deep.ssa"
+echo 'int deep(int); int main(void) { return deep(2000) != 11994; }' > "$work/deep.c"
+if "$work/pathb-cg" -o "$work/deep.s" "$work/deep.ssa" && cc -o "$work/deep" "$work/deep.c" "$work/deep.s" && (ulimit -s 8192; "$work/deep"); then
+  echo "ok temporaries in memory: small frames"
+else echo "FAIL temporaries in memory: large frames"; fail=1; fi
+
 fuzz() {
   local p=$work/f$1 opt   # (every other one with an option that changes frames, addresses or registers)
   case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; 2) opt=-V ;; *) opt= ;; esac
@@ -179,9 +193,14 @@ data > "$work/data" 2>&1; result "data" "$work/data"
 
 # a function that is refused is QBE's, its neighbours are ours, and they call each other
 cat > "$work/part.il" <<'EOF'
+data $hold = { l 0 }
 export function w $second(w %n, ...) {
 @start
+	jnz %n, @small, @large
+@large
 	%big =l alloc8 5000000000
+	storel %big, $hold
+@small
 	%ap =l alloc8 32
 	vastart %ap
 	%a =w vaarg %ap

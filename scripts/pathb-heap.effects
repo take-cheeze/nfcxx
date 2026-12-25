@@ -2,8 +2,8 @@
 ; operator new returns external memory: a fresh allocation, which no local storage reaches. Accesses through it are
 ; not tracked, as for any external memory, and storing a local's address into it is refused (the escape rule).
 ; operator delete takes only an external pointer: deleting a local's storage, or a pointer of unknown provenance, is
-; refused at the call. The heap itself is not modelled, so a use after delete or a double delete is not reported:
-; that is the trust these summaries carry. The allocating forms may throw std::bad_alloc; the nothrow forms return
+; refused at the call. The heap itself is not modelled here, so these summaries report no use after delete or double delete:
+; that is the trust they carry (the walk of --heap-use reports those that are on every path). The allocating forms may throw std::bad_alloc; the nothrow forms return
 ; null instead. std::align_val_t is passed as its underlying unsigned long.
 (call-effects "_Znwm" (returns (ptr void) (external)) (may-throw) (noescape) (closed) (args (value unsigned_long)))
 (call-effects "_Znam" (returns (ptr void) (external)) (may-throw) (noescape) (closed) (args (value unsigned_long)))
@@ -18,7 +18,7 @@
 (call-effects "_ZdlPvmSt11align_val_t" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value unsigned_long)))
 (call-effects "_ZdaPvmSt11align_val_t" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value unsigned_long)))
 ; The C allocator, with the same trust: malloc, calloc and realloc return external memory (or null), and free and
-; realloc take only an external or null pointer. A use after free and a double free are not reported.
+; realloc take only an external or null pointer. A use after free and a double free are --heap-use's to report.
 (call-effects "malloc" (returns (ptr void) (external)) (nothrow) (noescape) (closed) (args (value unsigned_long)))
 (call-effects "calloc" (returns (ptr void) (external)) (nothrow) (noescape) (closed) (args (value unsigned_long) (value unsigned_long)))
 (call-effects "realloc" (returns (ptr void) (external)) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long)))

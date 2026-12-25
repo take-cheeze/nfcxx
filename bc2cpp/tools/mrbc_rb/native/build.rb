@@ -1,16 +1,16 @@
 # frozen_string_literal: true
 # Builds mrbc_rb as a native executable through mrbbc (docs/notes/mrbc-rb-native.md): mrbc_rb's Ruby files, the gem's
 # pure-Ruby Prism (prism_ruby.rb trims it) and prism_shim.rb are one closed program that bc2cpp's mrbbc backend lowers to
-# Path B IR, QBE turns into assembly, and the link adds the mrbbc runtime (with libuv, as the compiled helpers have),
+# Path B IR, scripts/mrbbc-codegen (tools/pathb-cg, or QBE) turns into assembly, and the link adds the mrbbc runtime (with libuv, as the compiled helpers have),
 # Prism's C parser (the installed gem's src/*.c, the Gemfile.lock pin) and prism_native.c, its two native methods.
 #
 #   bundle exec ruby bc2cpp/tools/mrbc_rb/native/build.rb [-o OUTPUT] [--keep DIR] [--main FILE]
 #     OUTPUT defaults to build/mrbc-rb-native/mrbc_rb; --keep DIR keeps the intermediate files (IR, assembly) there; --main FILE
 #     replaces main.rb, the program's last file (its value is the exit status).
-#   Environment: QBE, BC2CPP_MRBBC_LOWER, CC, MRBBC_VALUE (8, 4 or 16) and RT_CFLAGS as for the compiled helpers
+#   Environment: NFCXX_PATHB_CODEGEN, QBE, BC2CPP_MRBBC_LOWER, CC, MRBBC_VALUE (8, 4 or 16) and RT_CFLAGS as for the compiled helpers
 #   (bc2cpp/tools/script_world/mrbbc_build.rb); PRISM_CFLAGS adds flags to Prism's compile (default -O2).
 #
-# The build needs CRuby with the prism gem (bundle exec) and the tools of the compiled helpers (scripts/setup-qbe.sh,
+# The build needs CRuby with the prism gem (bundle exec) and the tools of the compiled helpers (scripts/mrbbc-codegen,
 # scripts/setup-mrbbc.sh, libuv's development files, a C compiler); the executable needs none of them.
 require 'etc'
 require 'fileutils'
@@ -71,13 +71,13 @@ module MrbcRbNative
       mrbc_rb_sources(File.join(dir, 'mrbc_rb_src')) + [main]
   end
 
-  # The assembly of the QBE IL file ssa, as several files: QBE keeps every function of a file in memory to the end, and the
-  # program's IL (about 200 MB) needs more than a usual machine has as one file. The functions are split into parts of about
+  # The assembly of the QBE IL file ssa, as several files, which are compiled at once (and QBE keeps every function of a file in memory to the end; the
+  # program's IL (about 200 MB) needs more than a usual machine has as one file). The functions are split into parts of about
   # CHUNK bytes, each with the file's types, the data definitions go to a part of their own and are exported (a function
   # reads them from another part), and the parts run on QBE_JOBS processes (default: the processors).
   CHUNK = 24 << 20
 
-  def self.qbe_chunks(qbe, ssa, work)
+  def self.codegen_chunks(codegen, ssa, work)
     types = []
     data = []
     chunks = [+'']
@@ -117,21 +117,20 @@ module MrbcRbNative
     Array.new([jobs, inputs.size].min) do
       Thread.new do
         while (path = (queue.pop(true) rescue nil))
-          out, err, status = Open3.capture3(qbe, '-o', path.sub(/\.ssa\z/, '.s'), path)
+          out, err, status = Open3.capture3(codegen, '-o', path.sub(/\.ssa\z/, '.s'), path)
           $stderr.write(out, err)
           failed << path unless status.success?
         end
       end
     end.each(&:join)
-    abort "build command failed: qbe #{failed.join(' ')}" unless failed.empty?
+    abort "build command failed: codegen #{failed.join(' ')}" unless failed.empty?
     inputs.map { |path| path.sub(/\.ssa\z/, '.s') }
   end
 
   def self.build(output:, keep: nil, main: nil)
     value = ENV.fetch('MRBBC_VALUE', '8')
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
-    qbe = ScriptWorldMrbbcBuild.qbe
-    abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
+    codegen = ScriptWorldMrbbcBuild.ensure_codegen
     lower = ScriptWorldMrbbcBuild.ensure_lower
     cap = ScriptWorldMrbbcBuild.method(:capture)
     uv = MrbbcRuntimeCache.host_libraries(cap)
@@ -150,7 +149,7 @@ module MrbcRbNative
                                  "--mrbbc-value=#{value}", *NATIVE_METHODS.map { |m| "--mrbbc-native=#{m}" }, *sources))
       ssa = File.join(work, 'program.ssa')
       File.binwrite(ssa, cap.call(RbConfig.ruby, File.join(ROOT, 'scripts/pathb-qbe-emit.rb'), ir))
-      asm = qbe_chunks(qbe, ssa, work)
+      asm = codegen_chunks(codegen, ssa, work)
 
       cc = ENV.fetch('CC', 'cc')
       runtime = File.join(ROOT, 'tests/mrbbc/runtime')

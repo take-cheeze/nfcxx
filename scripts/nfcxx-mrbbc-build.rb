@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Building a Ruby program into a native executable through mrbbc -> Path B -> QBE (ScriptWorldMrbbcBuild) and writing its
+# Building a Ruby program into a native executable through mrbbc -> Path B -> tools/pathb-cg (ScriptWorldMrbbcBuild) and writing its
 # stamp (scripts/nfcxx-mrbbc.rb: the build's inputs and their digest). Shared by scripts/setup-mrbbc-scripts.rb (the driver's
 # helpers) and scripts/mrbbc-run.rb (any script, cached). Needs bc2cpp's gems (the Gemfile's prism): run under bundle exec.
 require 'open3'
@@ -40,7 +40,7 @@ module NfcxxMrbbcBuild
   # runtime's or defaults')
   def settings(what, runtime: defaults)
     [*what, "value #{runtime[0]}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{runtime[1]}",
-     "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
+     "codegen #{ENV.fetch('NFCXX_PATHB_CODEGEN', '')}", "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
      "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}"]
   end
 
