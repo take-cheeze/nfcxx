@@ -55,7 +55,13 @@ MEMO_DIR = if ENV["NFCXX_SESSION_MEMO"] != "0"
              Dir.mktmpdir("nfcxx-memo-")
            end
 if MEMO_DIR
-  at_exit { FileUtils.rm_rf(MEMO_DIR) if Process.pid == MEMO_OWNER }
+  $finishing = nil   # (the thread that waits for the last build's child, which writes here after its answer)
+  at_exit do
+    if Process.pid == MEMO_OWNER
+      $finishing&.join(5)
+      FileUtils.rm_rf(MEMO_DIR)
+    end
+  end
   MEMO_OWNER = Process.pid
   require_relative "monomir-memo"
   require_relative "pathb-read-memo"
@@ -295,7 +301,7 @@ def run_spare(fields)
   $assembling&.close
   $assembling = answers
   if status
-    Process.detach(pid)
+    $finishing = Process.detach(pid)
   else
     status = Process.wait2(pid)[1].exitstatus
   end

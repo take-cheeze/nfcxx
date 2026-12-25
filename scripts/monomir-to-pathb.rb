@@ -6790,15 +6790,20 @@ if outpath && outpath != "-"
   File.write(outpath, output)
   parts = ENV["MONOMIR_PARTS"].to_i
   File.write("#{outpath}.bytes", "#{output.bytesize}\n") if parts >= 2   # (the driver's limit is by the size)
-  # (a module of some size only: a part is a process)
+  # (a part is a process, whose start takes what 20 KB of functions take: none for less than twice that)
+  count = (output.bytesize / 43_000).clamp(1, [parts, 1].max)
   if parts >= 2 && !$borrow && !$lib && !$linkage
     if !(asm_cache && asm_cache.restored?)
-      monomir_write_parts(lines, outpath, parts) if output.bytesize >= (ENV["MONOMIR_PARTS_MIN"] || 262_144).to_i
+      if ENV["MONOMIR_PARTS_MIN"]
+        monomir_write_parts(lines, outpath, parts) if output.bytesize >= ENV["MONOMIR_PARTS_MIN"].to_i
+      elsif count > 1
+        monomir_write_parts(lines, outpath, count)
+      end
     else
       # (OUT.kept has the restored functions, for the assembler: the parts are what is left, and fewer)
       text, named = asm_cache.kept
       if text
-        monomir_write_parts(lines, outpath, (output.bytesize / 65_536).clamp(1, parts), named.map { |name| name.gsub("$", "__DOLLAR__") })
+        monomir_write_parts(lines, outpath, count, named.map { |name| name.gsub("$", "__DOLLAR__") })
         File.write("#{outpath}.kept", text)
       end
     end

@@ -1215,6 +1215,33 @@ Medians of 11 first builds and their edits, alternating with the scripts before,
 
 An edit does not start the compiled translator, so it is as it was.
 
+## The frontend and the SSA step of a first build
+
+Both profiles are flat (no function above 5%), so what could go was work without a use:
+
+- The frontend (`scripts/mrustc-trace.patch`) prepared its trace messages with tracing off, validated a function's MIR before and after
+  the last clean-up and once more as a phase of its own, wrote the name of a type out at each use, and made a resolver, with its
+  two dozen language items, for each path that it enumerated. `MRUSTC_MIR_CHECK=pass` or `all` has all the checks. Small blocks of the image
+  heap come from their free list inline. The frontend alone, 25 runs alternating, medians: `speed.rs` 35.8 ms (41.1), `threads.rs` 79.8 (89.1).
+- The runtime looked for the text of each new string literal among all the literals before it. It has a table by text now (the scan stays on
+  32-bit targets): an empty module takes the compiled SSA step 5.5 ms (6.3).
+- A module went through the SSA step in parts from 256 KB of IR on, so `speed.rs` (109 KB) was one process beside three idle cores. There is a part for
+  each 43 KB now, four at most: 51.7 ms as one, 35.9 as two, and no less as three or four, since its `main` is 60 KB.
+
+The dumps of the 473 programs of `tests/mrustc` and `tests/mrustc-borrow`, with and without `-O`, are as before. (With either compiler a few dumps in ten
+thousand name a function of the library with `'#local1` for `'static`, by what the instance cache held: lifetimes have no part in the code.)
+
+Medians of 30 first builds, alternating with the commit before, each with its own store of the seed programs, `-O`:
+
+| | first build | rustc |
+|---|---|---|
+| `threads.rs` | 406 ms (425) | 316 |
+| `speed.rs` | 207 ms (219) | 164 |
+
+Tried and left out: a profile-guided build of the compiler takes 6 to 9% off the frontend and four minutes longer to set up; a static or
+fixed-address link of the SSA step gains half a millisecond at most; and the SSA step compiled by itself, through its own optimiser, is up to 5% faster for 100 s of
+compiling.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,

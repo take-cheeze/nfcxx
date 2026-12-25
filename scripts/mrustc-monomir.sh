@@ -492,7 +492,8 @@ run_ssa_parts() {
   fi
   for p in "${part_files[@]}"; do
     # (few parts have a name that QBE escaped: that is looked for while the part is assembled, and then it is again)
-    ( "$exe" ${flags[@]+"${flags[@]}"} --no-prune -o "$p.s" "$p" || exit 1
+    # (no io_uring ring, as for the translator)
+    ( UV_USE_IO_URING=${UV_USE_IO_URING:-0} "$exe" ${flags[@]+"${flags[@]}"} --no-prune -o "$p.s" "$p" || exit 1
       as "$p.s" -o "$p.o" & as_pid=$!
       if grep -q '_x24_' "$p.s"; then
         wait "$as_pid" || true

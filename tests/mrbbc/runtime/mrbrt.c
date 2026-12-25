@@ -2279,6 +2279,25 @@ void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell) {
 }
 
 /* the first use of the literal at p: its String (another address's with the same bytes, or a new one) in the table */
+#if UINTPTR_MAX > 0xffffffffu
+/* the same literals by their bytes, each text once (as large a table as frozen_lits; a small target scans that one instead) */
+#define FROZEN_BY_TEXT 1
+static FrozenLit *frozen_texts;
+static size_t frozen_text_slot(const char *p, long n, size_t mask) {
+  uint64_t h = (uint64_t)n * UINT64_C(0x9E3779B97F4A7C15);
+  for (; n >= 8; p += 8, n -= 8) {
+    uint64_t w;
+    memcpy(&w, p, 8);
+    h = (h ^ w) * UINT64_C(0x9E3779B97F4A7C15);
+    h ^= h >> 32;
+  }
+  for (; n > 0; p++, n--) h = (h ^ (unsigned char)*p) * UINT64_C(0x100000001B3);
+  return (size_t)(h ^ (h >> 32)) & mask;
+}
+#else
+#define FROZEN_BY_TEXT 0
+#endif
+
 static void frozen_lit_add(MV *dst, const char *p, long n) {
   size_t k, mask;
   MV v;
@@ -2286,12 +2305,24 @@ static void frozen_lit_add(MV *dst, const char *p, long n) {
    * object: the same site's data at two addresses (a function of nfcast-rb's compiled object and its interpreted copy, each
    * with its own data items) is then still one object. A miss happens once per address, so the scan is rare. */
   v = nil_value();
+#if FROZEN_BY_TEXT
+  if (frozen_lits_cap != 0) {
+    mask = frozen_lits_cap - 1;
+    for (k = frozen_text_slot(p, n, mask); frozen_texts[k].p != NULL; k = (k + 1) & mask) {
+      if (frozen_texts[k].n == n && memcmp(frozen_texts[k].p, p, (size_t)n) == 0) {
+        v = frozen_texts[k].v;
+        break;
+      }
+    }
+  }
+#else
   for (k = 0; k < frozen_lits_cap; k++) {
     if (frozen_lits[k].p != NULL && frozen_lits[k].n == n && memcmp(frozen_lits[k].p, p, (size_t)n) == 0) {
       v = frozen_lits[k].v;
       break;
     }
   }
+#endif
   if (tag_of(&v) == MRBBC_NIL) {
     v = new_str_value(p, n);
     HDR(ptr_of(&v))->frozen = 1;
@@ -2307,6 +2338,17 @@ static void frozen_lit_add(MV *dst, const char *p, long n) {
     }
     free(frozen_lits);
     frozen_lits = table;
+#if FROZEN_BY_TEXT
+    table = calloc(cap, sizeof *table);
+    if (table == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (i = 0; i < frozen_lits_cap; i++) {
+      if (frozen_texts[i].p == NULL) continue;
+      for (k = frozen_text_slot(frozen_texts[i].p, frozen_texts[i].n, cap - 1); table[k].p != NULL; k = (k + 1) & (cap - 1)) {}
+      table[k] = frozen_texts[i];
+    }
+    free(frozen_texts);
+    frozen_texts = table;
+#endif
     frozen_lits_cap = cap;
   }
   mask = frozen_lits_cap - 1;
@@ -2314,6 +2356,16 @@ static void frozen_lit_add(MV *dst, const char *p, long n) {
   frozen_lits[k].p = p;
   frozen_lits[k].n = n;
   frozen_lits[k].v = v;
+#if FROZEN_BY_TEXT
+  for (k = frozen_text_slot(p, n, mask); frozen_texts[k].p != NULL; k = (k + 1) & mask) {
+    if (frozen_texts[k].n == n && memcmp(frozen_texts[k].p, p, (size_t)n) == 0) break;
+  }
+  if (frozen_texts[k].p == NULL) {
+    frozen_texts[k].p = p;
+    frozen_texts[k].n = n;
+    frozen_texts[k].v = v;
+  }
+#endif
   frozen_lits_n++;
   mrbbc_gc_register(&v);
   rc_fput(dst, v);

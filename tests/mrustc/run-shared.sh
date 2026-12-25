@@ -107,9 +107,9 @@ NFCXX_ASM_SHARED= build two two3.cache
 [ ! -e shared ] || fail "a store was made"
 : >file
 NFCXX_ASM_SHARED=$tmp/file/asm build two two4.cache
-# the version used last and three more stay
+# the version used last and three more stay (its own name, a digest, may start with a 0 too)
 for n in 1 2 3 4 5 6; do d=shared/$(printf '%064d' $n); mkdir -p "$d"; : >"$d/ok"; touch -d "2020-01-0$n" "$d"; done
 mkdir -p shared/other
 build two two5.cache
-[ "$(ls shared | grep -c '^0')" = 3 ] && [ -d "shared/$(printf '%064d' 6)" ] && [ -d shared/other ] || { ls shared; fail "the old versions"; }
+[ "$(ls shared | grep -c '^0\{60\}')" = 3 ] && [ -d "shared/$(printf '%064d' 6)" ] && [ -d shared/other ] || { ls shared; fail "the old versions"; }
 echo "shared store checks passed: $stored entries of one program"

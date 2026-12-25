@@ -279,6 +279,33 @@ void* checked(void* p)
     return p;
 }
 
+// What nearly every call is: a small block of the image heap that was in use before. A free block keeps its header.
+inline void* image_alloc(size_t bytes)
+{
+    if (__builtin_expect(bytes <= SMALL_CLASSES * 16 - 8 && __libc_single_threaded, 1)) {
+        void*& list = heap.free[(bytes + 23) / 16 - 1];
+        if (char* block = static_cast<char*>(list)) {
+            memcpy(&list, block + 8, sizeof(void*));
+            return block + 8;
+        }
+    }
+    return heap_alloc(heap, bytes, false);
+}
+inline void image_free(void* ptr)
+{
+    char* p = static_cast<char*>(ptr);
+    if (__builtin_expect(p >= heap.base && p < heap.limit && compiling && __libc_single_threaded, 1)) {
+        uint64_t header;
+        memcpy(&header, p - 8, 8);
+        if (header < SMALL_CLASSES) {
+            memcpy(p, &heap.free[header], sizeof(void*));
+            heap.free[header] = p - 8;
+            return;
+        }
+    }
+    heap_free(ptr);
+}
+
 } // namespace
 
 extern "C" {
@@ -316,7 +343,7 @@ size_t malloc_usable_size(void* p)
 }
 
 // The same functions as mrustc's objects call them.
-void* nfcxx_snapshot_malloc(size_t n) { return checked(heap_alloc(heap, n, false)); }
+void* nfcxx_snapshot_malloc(size_t n) { return checked(image_alloc(n)); }
 void* nfcxx_snapshot_calloc(size_t n, size_t m)
 {
     size_t total;
@@ -328,7 +355,7 @@ void* nfcxx_snapshot_realloc(void* p, size_t n) { return checked(heap_realloc(he
 
 void* operator new(size_t n)
 {
-    void* p = heap_alloc(heap, n, false);
+    void* p = image_alloc(n);
     if (!p)
         throw std::bad_alloc();
     return p;
@@ -336,12 +363,12 @@ void* operator new(size_t n)
 void* operator new[](size_t n) { return operator new(n); }
 void* operator new(size_t n, const std::nothrow_t&) noexcept { return heap_alloc(heap, n, false); }
 void* operator new[](size_t n, const std::nothrow_t&) noexcept { return heap_alloc(heap, n, false); }
-void operator delete(void* p) noexcept { heap_free(p); }
-void operator delete[](void* p) noexcept { heap_free(p); }
-void operator delete(void* p, size_t) noexcept { heap_free(p); }
-void operator delete[](void* p, size_t) noexcept { heap_free(p); }
-void operator delete(void* p, const std::nothrow_t&) noexcept { heap_free(p); }
-void operator delete[](void* p, const std::nothrow_t&) noexcept { heap_free(p); }
+void operator delete(void* p) noexcept { image_free(p); }
+void operator delete[](void* p) noexcept { image_free(p); }
+void operator delete(void* p, size_t) noexcept { image_free(p); }
+void operator delete[](void* p, size_t) noexcept { image_free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { image_free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { image_free(p); }
 
 // ---------------------------------------------------------------------------
 // The image file.
