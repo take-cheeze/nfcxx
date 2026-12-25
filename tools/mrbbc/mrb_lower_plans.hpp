@@ -2435,7 +2435,8 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   }
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = insns[i];
-    if (in.op == mrb::OP_JMPUW) top.insert(jump_target(in, s16(in.args.at(0))));
+    // (a JMPUW that leaves a handler's range starts its target with nothing proved, as any edge between ranges does: merge.
+    // One that leaves none, a `next` or a `break` of a plain loop, runs no ensure on its way and is a jump)
     if (in.op == mrb::OP_ENTER && !one_entry) {
       for (std::size_t j = i + 1; j < n; ++j) {
         top.insert(insns[j].pc);
@@ -2532,6 +2533,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     };
     long long v = 0;
     bool ends = false;
+    bool enters = false;  // (the body's ENTER, with its parameters' kinds)
     if (ext_prefix(in)) {
     } else if (loadi_value(in, v)) {
       f[a] = kTySmall;
@@ -2660,8 +2662,15 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         const int id = ty_is_cls(bk) ? (bk - kTyObj - 1) / 2 : bk - kTyModBase;
         if (id >= 0 && static_cast<std::size_t>(id) < g_fact_classes.size()) {
           const std::string &base = g_fact_classes[static_cast<std::size_t>(id)];
-          if (const auto it = g_const_member.find({base, sym_at(irep, in.args[1], in.pc)}); it != g_const_member.end())
+          const std::string member = sym_at(irep, in.args[1], in.pc);
+          if (const auto it = g_const_member.find({base, member}); it != g_const_member.end()) {
             f[a] = ty_cls(fact_class(it->second));
+          } else if (kCoreSuper.count(base) == 0) {
+            // a value constant of a program's class or module: as a bare read of the name (g_const_val_pool), which the
+            // lookup from the base ends at too
+            const auto cv = g_const_val_pool.find(member);
+            if (cv != g_const_val_pool.end() && cv->second != kTyNone) f[a] = cv->second;
+          }
         }
       }
     } else if (in.op == mrb::OP_STRCAT) {
@@ -2673,6 +2682,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     } else if (ends_op(in.op)) {
       ends = true;
     } else if (in.op == mrb::OP_ENTER && seed != nullptr && i == 0) {
+      enters = true;
       f = *seed;
       f.insert(entry0.begin(), entry0.end());
       if (flow_params != g_flow.params.end()) {
@@ -2681,12 +2691,18 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         }
       }
     } else if (in.op == mrb::OP_ENTER) {
+      enters = i == 0 && one_entry;
       f = entry0;
       if (flow_params != g_flow.params.end() && i == 0) {
         for (std::size_t p = 0; p < flow_params->second.size(); ++p) {
           if (flow_params->second[p] != kTyNone) f[static_cast<std::uint32_t>(p + 1)] = flow_params->second[p];
         }
       }
+    } else if (in.op == mrb::OP_KARG) {
+      f.erase(a);  // (a keyword's value, taken out of the keywords' Hash)
+    } else if (in.op == mrb::OP_KEY_P) {
+      f[a] = kTyBool;
+    } else if (in.op == mrb::OP_KEYEND) {
     } else {
       f.clear();
     }
@@ -2709,6 +2725,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         not_nil(insns[i - 1].args.at(1));
       merge(in.pc, jump_target(in, s16(in.args.at(1))), g);
     }
+    // (the entries ENTER picks by the count of optional arguments: the jumps after it, and what follows them)
+    for (std::size_t j = i + 1; enters && j < n; ++j) {
+      merge(in.pc, insns[j].pc, f);
+      if (insns[j].op != mrb::OP_JMP) break;
+    }
     if (i + 1 < n) merge(in.pc, insns[i + 1].pc, f);
   }
   for (std::size_t i = 0; i < n; ++i) {
@@ -2720,13 +2741,22 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
 }
 
 // The facts the lowering reads: no register that may hold nil has one
+// maybe: the kinds of the registers that hold nil or a value of one kind (NIL_SPLIT reads them)
 TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex,
-                     const VerFacts *ver = nullptr, const std::map<std::uint32_t, int> *seed = nullptr) {
+                     const VerFacts *ver = nullptr, const std::map<std::uint32_t, int> *seed = nullptr,
+                     TypeFacts *maybe = nullptr) {
   TypeFacts out = type_facts_raw(irep, insns, no_complex, ver, seed, nullptr);
-  for (std::map<std::uint32_t, int> &f : out) {
+  if (maybe != nullptr) maybe->assign(out.size(), {});
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    std::map<std::uint32_t, int> &f = out[i];
     for (auto it = f.begin(); it != f.end();) {
-      if (ty_has_nil(it->second) || it->second == kTyBot) it = f.erase(it);
-      else ++it;
+      if (ty_has_nil(it->second) || it->second == kTyBot) {
+        if (maybe != nullptr && it->second != kTyBot && it->second != kTyNil && ty_strip_nil(it->second) != kTyNone)
+          (*maybe)[i][it->first] = ty_strip_nil(it->second);
+        it = f.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
   return out;
