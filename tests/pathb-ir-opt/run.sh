@@ -204,6 +204,17 @@ printf 'k\nnosuch\n' > "$out/nosuch.kernels"
 if [ "$(grep -oE '^\((function|global) "[^"]+"' "$out/kernel_roots.ir" | tr '\n' ' ')" = '(global "g_table" (function "used_helper" (function "_Z1kPii" ' ] \
    && [ "$(grep -c '^(function' "$out/kernel_roots_all.ir")" = 5 ]; then
   echo "kernel roots: ok"; else echo "kernel roots: FAIL"; fail=1; fi
+# const_flow.ir (--device-module): a const table's element at a constant place is its value, but not at a variable one, nor one
+# the host may set (a section) or a kernel may write; a switch on a constant inside a loop that runs once leaves only the
+# address its case makes, so the struct goes; a struct zeroed by words that has a bool field goes too. For the host none does.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa --device-module const_flow.ir > "$out/const_flow.ir" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa const_flow.ir > "$out/const_flow_host.ir" || fail=1
+cf() { grep "^(function \"$1\"" "$out/const_flow.ir"; }
+if [ "$(cf tables | grep -o '(load float' | wc -l)" = 3 ] && cf tables | grep -q '(const float 2.5)' \
+   && ! cf member | grep -qE '\(switch|\(loop|struct "V"' && ! cf zeroed | grep -q 'struct "S"' \
+   && grep '^(function "member"' "$out/const_flow_host.ir" | grep -q '(switch' \
+   && [ "$(grep '^(function "tables"' "$out/const_flow_host.ir" | grep -o '(load float' | wc -l)" = 4 ]; then
+  echo "constant tables and control flow: ok"; else echo "constant tables and control flow: FAIL"; fail=1; fi
 # --unswitch (with --device-module): flag_loop tests the slot "use", which the loop never writes and whose address is not
 # taken, so the loop becomes two copies under one test before it; the then copy has the if's statements as a block, the
 # else copy an empty block and fresh registers. flag_written stores to "use" in the loop and flag_escapes passes its

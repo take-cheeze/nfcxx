@@ -884,7 +884,9 @@ end
 def slot_arg_call?(call, fn, st)
   return false unless $device_module && st[:fn]
   name = unq(fn[1])
-  small = ($first_costs[name] || SLOT_ARG_MAX_CALLEE) <= $inline_max_callee || closure_call?(name)
+  # a lambda's object is a local of a caller, whichever register or slot its address went through
+  return true if closure_call?(name)
+  small = ($first_costs[name] || SLOT_ARG_MAX_CALLEE) <= $inline_max_callee
   return false unless small || (fn_cost(fn) <= SLOT_ARG_MAX_CALLEE && !$big_callers[name])
   agg = st[:agg_ptrs] ||= fn_fact(st[:fn], :agg) { aggregate_slot_ptrs(st[:fn]) }
   # a struct passed by value or returned is an object in memory on both sides of a call too (InstantGS's helpers take and
@@ -1738,6 +1740,8 @@ def promote_address_slots(children)
           addr[f[1]] = [addr[rv[1]][0], addr[rv[1]][1] + rv[2].to_i]
         elsif head(rv) == "bitcast" && rv.length == 3 && rv[2].is_a?(String) && addr[rv[2]]
           addr[f[1]] = addr[rv[2]].dup
+        elsif $sroa_split && rv.is_a?(String) && addr[rv]   # a copy of an address
+          addr[f[1]] = addr[rv].dup
         end
       end
       i += 1
@@ -2022,7 +2026,6 @@ def split_fields(acc)
       out[part[0][0]] = part[0][2]
       next
     end
-    return nil if part.any? { |a| a[2] == "bool" }
     same = part.all? { |a| a[0] == part[0][0] && a[1] == part[0][1] }
     if same && part.all? { |a| head(a[2]) == "ptr" }
       out[part[0][0]] = ["ptr", "void"]
@@ -2050,6 +2053,11 @@ def split_load(v, t, k, fs, slot_of, fresh, tmp)
   size = scalar_size_of(t).to_i
   return [["let", v, t, ["load", t, slot_of.call(k)]]] if fs[k] == t
   out = []
+  if t == "bool"   # a byte of an integer field (the object was zeroed a word at a time)
+    b = fresh.call
+    out = split_load(b, "unsigned_char", k, fs, slot_of, fresh, tmp)
+    return out << ["let", v, t, ["ne", "unsigned_char", b, ["const", "unsigned_char", "0"]]]
+  end
   if head(t) == "ptr" && head(fs[k]) == "ptr"
     p = fresh.call
     return [["let", p, fs[k], ["load", fs[k], slot_of.call(k)]], ["let", v, t, ["bitcast", t, p]]]
@@ -2100,6 +2108,10 @@ def split_store(v, t, k, fs, slot_of, fresh, tmp)
   if head(t) == "ptr" && head(fs[k]) == "ptr"
     p = fresh.call
     return [["let", p, fs[k], ["bitcast", fs[k], v]], ["store", fs[k], slot_of.call(k), p]]
+  end
+  if t == "bool"
+    b = fresh.call
+    return [["let", b, "unsigned_char", ["iconv", "unsigned_char", v]]] + split_store(b, "unsigned_char", k, fs, slot_of, fresh, tmp)
   end
   out = []
   u = SPLIT_INT[size]
@@ -2693,8 +2705,9 @@ end
 def cprop_function(children)
   scalar = {}
   children.each do |f|
-    next unless head(f) == "slot" && f[2].is_a?(String) && CPROP_SCALARS.include?(f[2])
-    scalar[unq(f[1])] = f[2]
+    next unless head(f) == "slot"
+    t = $sroa_split ? unqualified(f[2]) : f[2]   # a device function's `const int` parameter too, once it is inlined
+    scalar[unq(f[1])] = t if t.is_a?(String) && CPROP_SCALARS.include?(t)
   end
   return children if scalar.empty?
   # one walk: the uses of each slot atom, its plain loads and stores of the slot's type, and the registers assigned with set
@@ -2938,6 +2951,7 @@ def try_unroll(list, i, counter, escaped = {})
   return unroll_no(1) if j.nil?
   prefix = body[0...j]
   suffix = body[(j + 1)..-1]
+  suffix = without_continue(suffix) || suffix if $sroa_split && cf_leaves?(suffix, ["continue"])
   return unroll_no(2) if has_jump?(prefix) || has_jump?(suffix) || has_jump?(step)
   # a label in the body would be defined once per copy (a `goto fail` into the loop from its own error path, QuickJS)
   return unroll_no(2) if has_label?(prefix) || has_label?(suffix) || has_label?(step)
@@ -3046,9 +3060,9 @@ def forward_address_slots(children, roots)
   forms = all_forms(children)
   forms.each do |x|
     x.each { |y| total[y] += 1 if y.is_a?(String) && y.start_with?("$\"") }
-    next unless head(x) == "let" && x.length == 4 && x[3].is_a?(Array)
+    next unless head(x) == "let" && x.length == 4
     e = x[3]
-    base = head(e) == "bitcast" ? e[2] : (%w[offset index].include?(head(e)) ? e[1] : nil)
+    base = e.is_a?(String) ? e : (head(e) == "bitcast" ? e[2] : (%w[offset index].include?(head(e)) ? e[1] : nil))
     from[x[1]] = true if base.is_a?(String) && from[base]
   end
   forms.each { |x| from.delete(x[1]) if head(x) == "set" }   # a register that changes: a load may come after the change
@@ -3256,6 +3270,185 @@ def partial_copies_to_words(children, sizes, counter)
     out
   end
   walk.call(children)
+end
+
+# --device-module: an element of a const global table read at a constant place (`SH_C3[1]` once the index is known) is its
+# initial value: nothing may write a const object. pathb-ptx-emit would load it from constant or global memory, by its
+# generic address. Only tables with a const type, whose every form is known (a __constant__ variable has a mark: the host may
+# set it), and elements with a scalar initial value of the type read.
+$const_tables = {}   # @"name" => { offset => [type, its constant] }
+
+def const_tables(forms)
+  tables = {}
+  forms.each do |f|
+    next unless head(f) == "global" && f.length >= 5 && head(f[2]) == "const"
+    rest = f.drop(5)
+    init = rest.find { |x| head(x) == "init" }
+    next if init.nil? || rest.any? { |x| !%w[static init].include?(head(x)) }
+    fields = {}
+    init.drop(1).each { |x| fields[x[1].to_i] = [unqualified(x[2]), x[3]] if head(x) == "scalar" && x.length == 4 && const_form?(x[3]) }
+    tables["@" + f[1]] = fields unless fields.empty?
+  end
+  tables
+end
+
+def fold_const_tables(children)
+  return children if $const_tables.empty?
+  at = {}     # register => [table, offset]
+  sets = {}
+  forms = all_forms(children)
+  forms.each { |x| sets[x[1]] = true if head(x) == "set" }
+  place = lambda { |a| a.is_a?(String) ? ($const_tables[a] ? [a, 0] : at[a]) : nil }
+  forms.each do |x|
+    next unless head(x) == "let" && x.length == 4 && !sets[x[1]]
+    e = x[3]
+    if e.is_a?(String) || head(e) == "bitcast"
+      b = place.call(e.is_a?(String) ? e : e[2])
+      at[x[1]] = b if b
+    elsif head(e) == "offset" && (b = place.call(e[1]))
+      at[x[1]] = [b[0], b[1] + e[2].to_i]
+    elsif head(e) == "load" && e.length == 3 && (b = place.call(e[2]))
+      v = $const_tables[b[0]][b[1]]
+      x[3] = copy_form(v[1]) if v && v[0] == unqualified(e[1])
+    end
+  end
+  children
+end
+
+# --device-module: control flow that constants decide. A switch on a constant (an inlined `operator[]` that chooses a member by
+# index, called with an unrolled loop's counter) is the statements of its case, an if on a constant is its arm, and a loop
+# whose body runs once and leaves (the inliner's way to return from the middle of a function) is its body. The slots that the
+# other cases address are then no longer addressed there. A switch or a loop whose breaks are not the last statement of the
+# taken path stays, and so does anything whose dropped part has a label.
+CF_LOOPS = %w[loop switch].freeze
+
+# Whether x has a statement of kinds that leaves the loop or switch around x.
+def cf_leaves?(x, kinds)
+  return false unless x.is_a?(Array)
+  return true if kinds.include?(x[0])
+  return false if x[0] == "loop"
+  k = x[0] == "switch" ? kinds - ["break"] : kinds
+  x.any? { |y| cf_leaves?(y, k) }
+end
+
+def cf_has?(x, names)
+  x.is_a?(Array) && (names.include?(x[0]) || x.any? { |y| cf_has?(y, names) })
+end
+
+# The statements of list up to the break that ends them, without it: [statements, whether there was one], or nil.
+def cf_to_break(list)
+  out = []
+  list.each do |x|
+    next if %w[case default].include?(head(x))
+    return [out, true] if head(x) == "break"
+    unless cf_leaves?(x, ["break"])
+      out << x
+      next
+    end
+    return nil unless head(x) == "block"
+    inner = cf_to_break(x.drop(1))
+    return nil if inner.nil?
+    return [out + inner[0], true] if inner[1]
+    return nil
+  end
+  [out, false]
+end
+
+# The statements that x, a statement whose own parts are folded, is; nil when it stays.
+def cf_folded(x)
+  case head(x)
+  when "if"
+    return nil unless const_form?(x[1]) && int_text?(x[1][2])
+    side = x[1][2].to_i == 0 ? "else" : "then"
+    return nil if x.drop(2).any? { |a| head(a) != side && cf_has?(a, %w[label case default]) }
+    arm = x.drop(2).find { |a| head(a) == side }
+    arm ? arm.drop(1) : []
+  when "switch"
+    return nil unless const_form?(x[1]) && int_text?(x[1][2]) && x.length == 3 && head(x[2]) == "body"
+    list = x[2].drop(1)
+    list = list[0].drop(1) while list.length == 1 && head(list[0]) == "block"
+    return nil if cf_has?(list, %w[label])
+    from = nil
+    other = nil
+    list.each_with_index do |y, i|
+      if head(y) == "case"
+        return nil unless y.length == 2 && const_form?(y[1]) && int_text?(y[1][2])
+        from ||= i if y[1][2].to_i == x[1][2].to_i
+      elsif head(y) == "default"
+        other = i
+      elsif cf_case_inside?(y)
+        return nil
+      end
+    end
+    from ||= other
+    return [] if from.nil?
+    got = cf_to_break(list.drop(from))
+    got && got[0]
+  when "loop"
+    body = x.drop(1).find { |y| head(y) == "body" }
+    return nil if body.nil? || cf_has?(x.drop(1).reject { |y| y.equal?(body) }, %w[label])
+    got = cf_to_break(body.drop(1))
+    got && got[1] && !got[0].any? { |y| cf_leaves?(y, %w[break continue]) } ? got[0] : nil
+  end
+end
+
+# --device-module: a loop body's statements list with each `continue` of the loop as structure: what follows an if whose arm
+# ends in a continue goes into the other arm. The copies of an unrolled loop's body then follow each other without a jump.
+# nil when a continue is anywhere else (in a switch, or in an arm that may also fall out of the if).
+def without_continue(list)
+  list.each_with_index do |x, i|
+    next unless cf_leaves?(x, ["continue"])
+    rest = list.drop(i + 1)
+    case head(x)
+    when "continue" then return list.take(i)
+    when "block"
+      got = without_continue(x.drop(1) + rest)
+      return got && list.take(i) + got
+    when "if"
+      arms = %w[then else].map { |s| (x.drop(2).find { |a| head(a) == s } || [s]).drop(1) }
+      ends = arms.map { |a| cf_ends_in_continue?(a) }
+      return nil unless ends[0] || ends[1]
+      arms = arms.each_with_index.map { |a, k| without_continue(ends[k] ? a : a + rest) }
+      return nil if arms.any? { |a| a.nil? }
+      return list.take(i) + [["if", x[1], ["then"] + arms[0], ["else"] + arms[1]]]
+    else return nil
+    end
+  end
+  list
+end
+
+# Whether every path through the statements of list ends in a continue of the loop around it.
+def cf_ends_in_continue?(list)
+  x = list.last
+  case head(x)
+  when "continue" then true
+  when "block" then cf_ends_in_continue?(x.drop(1))
+  when "if" then x.length == 4 && cf_ends_in_continue?(x[2].drop(1)) && cf_ends_in_continue?(x[3].drop(1))
+  else false
+  end
+end
+
+# A case label of the switch around x, inside x.
+def cf_case_inside?(x)
+  return false unless x.is_a?(Array) && head(x) != "switch"
+  %w[case default].include?(head(x)) || x.any? { |y| cf_case_inside?(y) }
+end
+
+def fold_constant_control(x)
+  return x unless x.is_a?(Array)
+  return x if %w[slot params let set store load].include?(head(x))
+  out = []
+  x.each do |y|
+    z = fold_constant_control(y)
+    got = %w[if switch loop].include?(head(z)) ? cf_folded(z) : nil
+    got ? out.concat(got) : out << z
+  end
+  # what follows a statement that leaves the list is not reached
+  at = out.index { |y| %w[break continue return].include?(head(y)) }
+  if at && at + 1 < out.length && !cf_has?(out.drop(at + 1), %w[label case default])
+    out = out.take(at + 1)
+  end
+  out
 end
 
 # --device-module: an address chosen by a branch and read once, right after it (`last_T = cond ? earlier_T : last_T` of a
@@ -3646,6 +3839,8 @@ def sroa_function_form(f)
       children = cprop_function(children) if $pass_cprop
       children = fold_unit_index(children, {}) if $pass_fold_unit
       if $sroa_split
+        children = fold_constant_control(children)
+        children = fold_const_tables(children)
         aggregates = {}
         aligns = {}
         children.each do |c|
@@ -3656,8 +3851,8 @@ def sroa_function_form(f)
         children = forward_address_slots(children, aggregates) unless aggregates.empty?
         children = asm_outputs_to_scalars(children, aggregates, counter) unless aggregates.empty?
         children = merge_lane_stores(children, aggregates, aligns, counter) unless aggregates.empty?
-        children = partial_copies_to_words(children, aggregates, counter) unless aggregates.empty?
         children = value_of_chosen_address(children, counter)
+        children = partial_copies_to_words(children, aggregates, counter) unless aggregates.empty?
         children = select_small_indexes(children, counter)
       end
       cand = sroa_function(children, counter)
@@ -5367,6 +5562,7 @@ def main(argv)
     forms = prune_pass(forms, prune, report) if prune && inline
     forms = shrink_eh_frames_pass(forms, report) if shrink_eh
     $unswitched = nil
+    $const_tables = const_tables(forms) if $device_module
     forms = sroa_pass(forms, jobs, unswitch) if sroa
     # after the scalar replacement has unrolled the loops it unrolls; the workers of pathb-ir-opt-par.rb have done it already
     # when they set $unswitched
