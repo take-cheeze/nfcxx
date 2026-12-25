@@ -1263,6 +1263,82 @@ bool makes_frame_closure(const mrb::Irep &irep) {
   return false;
 }
 
+// OWN_MATCH: CRuby's $~ belongs to a method and its blocks; the runtime has one last match for the program. A method that reads
+// it ($~, $1, $&, Regexp.last_match, in its body or a block of it) keeps its own over the calls it makes, in a register past
+// the others: a call of a name that is not one of the core methods that match takes the last match into the register
+// (mrbbc_match_hold), and the next instruction that matches or reads it, or a block's end, puts it back (mrbbc_match_unhold),
+// so no callee's match reaches the reader. mrbbc_match_unhold also tells a sub, gsub or scan without a block to set the last
+// match, which costs a copy of the subject and is not done where nobody can read it.
+constexpr int kMatchReads = 1, kMatchSets = 2;
+// a core method that sets its caller's last match (a Regexp argument, or a grep's or a case's ===)
+bool match_setter(const std::string &name) {
+  static const std::set<std::string> names = {"=~", "!~", "match", "===", "__case_eqq", "sub", "sub!", "gsub", "gsub!", "scan",
+      "[]", "[]=", "slice", "slice!", "index", "rindex", "byteindex", "byterindex", "partition", "rpartition", "start_with?",
+      "grep", "grep_v", "all?", "any?", "none?", "one?", "slice_before", "slice_after", "slice_when", "chunk_while", "send",
+      "__send__", "public_send"};
+  return names.count(name) != 0;
+}
+int match_insn(const mrb::Irep &irep, const mrb::Insn &in) {
+  switch (in.op) {
+    case mrb::OP_GETSV: case mrb::OP_GETGV: {
+      const std::string &name = sym_at(irep, in.args.at(1), in.pc);
+      return name == "$~" || name == "$&" || name == "$`" || name == "$'" || name == "$+" || numbered_group(name) != -10 ? kMatchReads : 0;
+    }
+    case mrb::OP_GETIDX: case mrb::OP_GETIDX0: case mrb::OP_SETIDX:
+      return kMatchSets;
+    case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB: {
+      const std::string &name = sym_at(irep, in.args.at(1), in.pc);
+      return name == "last_match" ? kMatchReads : match_setter(name) ? kMatchSets : 0;
+    }
+    default:
+      return 0;
+  }
+}
+int match_uses(Shared &sh, const mrb::Irep &irep) {
+  if (const auto it = sh.match_uses.find(&irep); it != sh.match_uses.end()) return it->second;
+  int uses = 0;
+  for (const mrb::Insn &in : decode_lowered(irep)) {
+    uses |= in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA ? match_uses(sh, child_at(irep, in.args[1], in.pc)) : match_insn(irep, in);
+  }
+  return sh.match_uses[&irep] = uses;
+}
+// The instructions of a body before which its last match is taken away (1) or put back (2); empty when its method (the
+// body whose block it is, at any depth) and the method's blocks read none.
+std::map<std::size_t, int> match_plan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool block) {
+  std::map<std::size_t, int> plan;
+  const mrb::Irep *top = &irep;
+  while (sh.block_ids.count(top) != 0 && sh.creator.count(top) != 0) top = sh.creator.at(top);
+  if ((match_uses(sh, *top) & kMatchReads) == 0) return plan;
+  std::vector<int> uses(insns.size(), 0);
+  // a body without a loop needs nothing before its first match and after its last read
+  std::size_t first = insns.size(), last = 0;
+  bool loop = block || !irep.catches.empty();
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    uses[i] = match_insn(irep, in);
+    // a literal block matches and reads for its method
+    if ((in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SUPER) && i > 0 &&
+        (insns[i - 1].op == mrb::OP_BLOCK || insns[i - 1].op == mrb::OP_LAMBDA)) {
+      uses[i] |= match_uses(sh, child_at(irep, insns[i - 1].args[1], insns[i - 1].pc));
+    }
+    if ((uses[i] & kMatchSets) != 0 && first == insns.size()) first = i;
+    if ((uses[i] & kMatchReads) != 0) last = i;
+    if (is_jump_op(in.op) && jump_target(in, s16(in.args.at(cond_jump(in.op) ? 1 : 0))) <= in.pc) loop = true;
+  }
+  if (loop) first = 0, last = insns.size();
+  for (std::size_t i = first; i < insns.size() && i <= last; ++i) {
+    const int op = insns[i].op;
+    const bool call = op == mrb::OP_SEND || op == mrb::OP_SEND0 || op == mrb::OP_SENDB || op == mrb::OP_SSEND || op == mrb::OP_SSEND0 ||
+                      op == mrb::OP_SSENDB || op == mrb::OP_SUPER || op == mrb::OP_CALL || op == mrb::OP_BLKCALL;
+    // (a block's reads need the match as its method left it, which the call's hold leaves in place)
+    const bool reads = (uses[i] & kMatchReads) != 0 && (!call || match_insn(irep, insns[i]) != 0);
+    if (reads || (uses[i] & kMatchSets) != 0) plan[insns[i].pc] = 2;
+    else if (call) plan[insns[i].pc] = 1;
+    else if (block && ends_op(op)) plan[insns[i].pc] = 2;
+  }
+  return plan;
+}
+
 // Whether a lambda body can be a strict closure (mrbbc_lambda): it reads or writes no local, block or RETURN_BLK of its creator,
 // has no catch table, and takes only required and optional parameters.
 bool lambda_is_strict(const mrb::Irep &body) {

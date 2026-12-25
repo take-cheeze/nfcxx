@@ -1188,6 +1188,9 @@ void mrbbc_with_object(MV *dst, const MV *recv, const MV *obj, const MV *blk);
  * which is a group number 0..9 ($& is 0), or one of enum mrbbc_match_global. */
 enum mrbbc_match_global { MRBBC_MG_MATCH = -1, MRBBC_MG_PRE = -2, MRBBC_MG_POST = -3, MRBBC_MG_LAST_GROUP = -4 };
 void mrbbc_match_global(MV *dst, int which);
+/* the last match of a method that reads it, kept in SLOT over the calls the method makes */
+void mrbbc_match_hold(MV *slot);
+void mrbbc_match_unhold(MV *slot);
 
 /* dst = recv.is_a?(arg), recv.respond_to?(arg) or recv.instance_of?(arg) (which: enum mrbbc_reflection). is_a? takes a
  * class or a module (a module is an ancestor when the class or a superclass includes it, see mrbbc_include); respond_to?
@@ -1427,7 +1430,7 @@ void mrbbc_hash_has_value(MV *dst, const MV *recv, const MV *value);
 /* Hash.new with a default block or Fiber.new with a body. */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* new(args) { ... }: NotImplementedError unless cls is a program class (its initialize takes the block) */
-void mrbbc_new_blk_check(const MV *cls);
+void mrbbc_new_blk_check(const MV *cls, const MV *blk);
 /* Zero-argument new with a block. Hash and Fiber retain it directly, while Ruby classes pass it to initialize. */
 void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* Fiber (mrbrt.c, "Fiber"): recv.resume(args), recv.transfer(args) and Fiber.yield(args), argv[0] the receiver and
@@ -1565,6 +1568,7 @@ void mrbbc_child_status(MV *dst);
  * Kernel#fork and Process.fork (recv nil or Process), Kernel#syscall */
 void mrbbc_io_open_send(MV *dst, MV *argv, long argc, long kw, const MV *blk, const char *name);
 void mrbbc_fork(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_fork_send(MV *recv, MV *blk);
 void mrbbc_syscall(MV *dst, MV *argv, long argc);
 /* json_prelude.rb's primitive: argv is self, the operation and its arguments */
 void mrbbc_json(MV *dst, MV *argv, long argc);

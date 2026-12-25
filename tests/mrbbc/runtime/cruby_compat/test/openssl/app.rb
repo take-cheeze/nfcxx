@@ -48,3 +48,5 @@ show('gcm open') do
 end
 show('random') { OpenSSL::Random.random_bytes(16).bytesize }
 show('bad digest') { OpenSSL::Digest.new('NOPE') }
+# (a new String of an extension is ASCII-8BIT; only UTF-8 or binary text of the other encoding would show it)
+show('encodings') { [OpenSSL::HMAC.new('key', 'SHA256').update('a').digest, OpenSSL::Random.random_bytes(4)].map { |s| [s.encoding, (s + "\xff".b).bytesize] }.inspect }

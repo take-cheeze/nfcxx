@@ -1852,7 +1852,7 @@ void emit_native_call(Ctx &c, const std::string &id, const std::string &ret, con
 // initialize runs with the arguments (mrbbc_find_init: none when the class has no initialize, and then no argument is
 // allowed), and the instance is the value.
 // blk: the register of a block given to new (`Klass.new(args) { ... }`), passed to initialize; empty for none. With one, the
-// receiver must be a program class (mrbbc_new_blk_check): a builtin class's new would drop the block.
+// receiver must be a program class or Set (mrbbc_new_blk_check): another builtin class's new would drop the block.
 void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag, const std::string &blk);
 void emit_new(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag, const std::string &blk) {
   // the new of a class whose initialize is a simple one (esc_new_fast) runs without the call, and otherwise as below; a new
@@ -1897,7 +1897,7 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     }
     emit_unwind_check(c);
   };
-  if (!blk.empty()) c.line("(eval (call void &\"mrbbc_new_blk_check\" " + c.reg(a) + "))");
+  if (!blk.empty()) c.line("(eval (call void &\"mrbbc_new_blk_check\" " + c.reg(a) + " " + blk + "))");
   if (n == 15) {
     // new with a splat (`Klass.new(x, *args)`: the arguments are the Array in R[a+1]): the instance is in a slot of its own,
     // and the argument vector is the instance then the elements (mrbbc_splat_argv), passed to initialize as a call's. The
@@ -3526,7 +3526,7 @@ bool set_send_method(const std::string &name, unsigned n, unsigned k, bool has_b
 bool pathname_send_method(const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (has_blk || k != 0 || n == 15) return false;
   if (name == "dirname" || name == "parent" || name == "extname" || name == "realpath" || name == "cleanpath" ||
-      name == "to_path" || name == "exist?" || name == "readable?" ||
+      name == "to_path" || name == "exist?" || name == "readable?" || name == "writable?" ||
       name == "executable?" || name == "delete" || name == "unlink" || name == "mkpath" || name == "absolute?" ||
       name == "relative?" || name == "root?")
     return n == 0;

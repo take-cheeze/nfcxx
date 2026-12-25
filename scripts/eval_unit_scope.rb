@@ -89,11 +89,15 @@ class ConstantScope
   # The string as the body of a block at the top level. name: the class (nil: an anonymous one, whose own scope and ancestors are
   # not known: a constant that is not in the scopes of the call must be one no class of the world has); file, line: the
   # class_eval call
-  def rewrite(code, name, file, line)
+  # ANONYMOUS: what the recorder says of a class without a name ({'ancestors' => names, 'constants' => those of its unnamed ancestors})
+  def rewrite(code, name, file, line, anonymous = nil)
     scopes = [name, *nesting(file, line)].compact.uniq
+    @anonymous = anonymous unless name
     edits = []
     visit(Prism.parse(code).value, name, scopes, edits)
     apply(code, edits)
+  ensure
+    @anonymous = nil
   end
 
   # The string that instance_eval runs with an instance of the class name, as the body of a block that instance_eval runs. The scopes
@@ -262,6 +266,13 @@ class ConstantScope
     owner && "::#{owner}::#{const}"
   end
 
+  # as resolve, for a class without a name: its own constants, the scopes around the call, its ancestors
+  def resolve_anonymous(const, scopes)
+    raise Unsupported, 'reads a constant of an anonymous class' if @anonymous['constants'].include?(const.to_s)
+
+    resolve(const, [nil, *scopes]) || @anonymous['ancestors'].find { |a| a != 'Object' && @constants.key?("#{a}::#{const}") }&.then { |a| "::#{a}::#{const}" }
+  end
+
   def define_visit(node, own, around, edits)
     case node
     when Prism::SourceLineNode, Prism::SourceFileNode then raise Unsupported, 'reads its file or line'
@@ -287,8 +298,8 @@ class ConstantScope
       raise Unsupported, 'assigns a constant'
     when Prism::SourceLineNode, Prism::SourceFileNode then raise Unsupported, 'reads its file or line'
     when Prism::ConstantReadNode
-      full = resolve(node.name, name ? scopes : [nil, *scopes])
-      raise Unsupported, "reads a constant an anonymous class may inherit" if full.nil? && name.nil? && @nested.key?(node.name.to_s)
+      full = name || !@anonymous ? resolve(node.name, name ? scopes : [nil, *scopes]) : resolve_anonymous(node.name, scopes)
+      raise Unsupported, "reads a constant an anonymous class may inherit" if full.nil? && name.nil? && !@anonymous && @nested.key?(node.name.to_s)
 
       edits << [loc.start_offset, loc.end_offset, full] if full
     when Prism::ClassVariableReadNode

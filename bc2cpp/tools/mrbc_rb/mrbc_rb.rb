@@ -365,7 +365,8 @@ module MrbcRb
     nilblk = source.match?(/&nil\b/) && !Prism.parse(source).errors.empty?
     shareable = source.include?('shareable_constant_value')
     # `/(?<x>re)/ =~ s`: Prism declares the named groups as locals (MatchWriteNode); the fork has no such thing, the regexp is
-    # a plain receiver of `=~` and x stays a method call. Parentheses around the literal make it one for Prism too.
+    # a plain receiver of `=~` and x stays a method call. Parentheses around the literal make it one for Prism too. --mruby41
+    # (CRuby programs) sets the locals after the match, as CRuby does.
     matchw = source.include?('(?<') ? match_writes(source) : nil
     return source unless dots || fors || nilblk || shareable || matchw
 
@@ -380,7 +381,15 @@ module MrbcRb
         inserts << [e, ';'] if bytes.byteslice(e..).match?(/\A[ \t]*(#[^\n]*)?\r?\n/n)
       end
     end
-    matchw&.each { |re| inserts << [re.end_offset, ')'] << [re.start_offset, '('] }
+    matchw&.each do |node|
+      re = node.call.receiver.location
+      if options[:mruby41]
+        sets = node.targets.map { |t| "#{t.name} = $~ && $~[:#{t.name}]; " }.join
+        inserts << [node.location.end_offset, "); #{sets}#{MATCH_VALUE})"] << [re.end_offset, ')'] << [re.start_offset, "(#{MATCH_VALUE} = (("]
+      else
+        inserts << [re.end_offset, ')'] << [re.start_offset, '(']
+      end
+    end
     if shareable # the fork ignores `# shareable_constant_value:` (Prism wraps the constant writes): disarm the magic comment, same length
       tokens.each do |t|
         next unless t.type == :COMMENT && (at = t.value.index('shareable_constant_value'))
@@ -424,13 +433,19 @@ module MrbcRb
     out.force_encoding(source.encoding)
   end
 
-  # The locations of the regexp literals that are the left side of a named-capture match (Prism::MatchWriteNode), or nil.
+  MATCH_VALUE = '__mrbbc_match'
+
+  # The named-capture matches (Prism::MatchWriteNode), whose left side is a regexp literal, or nil.
   def self.match_writes(source)
     found = []
     stack = [Prism.parse(source).value]
     until stack.empty?
       n = stack.pop
-      found << n.call.receiver.location if n.is_a?(Prism::MatchWriteNode)
+      if n.is_a?(Prism::MatchWriteNode)
+        raise Unsupported, 'a named-capture match inside another' if options[:mruby41] && found.any? { |f| f.location.end_offset >= n.location.end_offset && f.location.start_offset <= n.location.start_offset }
+
+        found << n
+      end
       stack.concat(n.compact_child_nodes)
     end
     found.empty? ? nil : found

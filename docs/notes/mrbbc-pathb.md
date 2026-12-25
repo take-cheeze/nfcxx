@@ -665,6 +665,11 @@ A file compilation event does not imply that execution of that file completed. E
 not a complete configuration snapshot; arbitrary environment values and generated eval source text are not exported.
 `ruby tests/mrbbc/discovery/run.rb` checks load order, require-once, autoload, eval, input hashes, repeatability, Bundler-style re-exec and failures
 without Discourse dependencies. The generic recorder is also available as `scripts/world-discover.rb --root DIR --output FILE`.
+A string evaluated in a class without a name has `receiver_scope`: the names of the class's ancestors and the constants of those
+that have none, by which `mrbbc-eval-units.rb manifest` decides what a constant in the string is. Action View names a compiled
+template's method after the run (`_app_views_..._erb__HASH_ID`), so its unit (kind `view`) is found without the digits, and an
+`alias_method` gives it the run's name; a computed send may call a method that a run-time `alias_method` made, as it may one that
+`define_method` made.
 A boot alone does not run the code that a request writes as a string (a serializer's attributes) or autoloads, so
 `--probe FILE` runs FILE after the entry and records that too; `discourse-discover.sh` passes `worlds/discourse/probe.rb`
 (`WORLD_PROBE=` for another one, or empty for none). A generated text that no recorded run made has no compiled unit.
@@ -4980,12 +4985,17 @@ nothing matched), and `scan` with a block (each match yields the matched String,
 receiver, so a block that changes the receiver does not move it; each match's MatchData shares that copy, so a gsub with a
 block stays linear in its matches.
 
-The last match: `=~`, `match`, `===` and the block forms above set it (nil when there is no match; `match?` and the blockless
-sub, gsub and scan leave it alone), and `$~`, `$1`..`$9`, `$&`, `` $` ``, `$'` and `$+` read it (`mrbbc_match_global`;
-`$+` is the last group that matched, as CRuby's). It is one state for the whole program, as mruby-onig-regexp's globals
-are, not one per method frame as CRuby's `$~` is: a method called between a match and a read of `$1` that matches again
-changes what the caller reads. `regex_block_forms.rb` checks these against CRuby (`.want`: mruby-onig's `$+` is the last group
-even when it did not match).
+The last match: `=~`, `match`, `===` and the block forms above set it (nil when there is no match; `match?` leaves it alone),
+and `$~`, `$1`..`$9`, `$&`, `` $` ``, `$'` and `$+` read it (`mrbbc_match_global`; `$+` is the last group that matched, as
+CRuby's). The runtime has one last match for the program, where CRuby's `$~` belongs to a method and its blocks, so the
+lowering keeps it for the methods that read it (OWN_MATCH, `match_plan`). Such a method has a slot in its frame. Before a call
+of a name that is none of the core methods that match, `mrbbc_match_hold` takes the last match into the slot, and before the
+next instruction that matches or reads it `mrbbc_match_unhold` puts it back, so nothing a callee matches is seen. In a method
+without a loop, that is only done between its first match and its last read. A sub, gsub or scan without a block sets the last
+match only after an unhold, because the MatchData copies its subject: where no method can read it, it is not made. What is left
+different from CRuby: a callee that matches and then yields to a block that reads `$1` shows the block its own match, and a
+call with a literal block that itself matches is not guarded. `own_match.rb` and `regex_block_forms.rb` check these against
+CRuby (`.want`: mruby has one last match, and mruby-onig's `$+` is the last group even when it did not match).
 
 Lowered String builtins (one runtime entry per family: `mrbbc_str_one`, `mrbbc_str_any`, `mrbbc_str_chomp`, `mrbbc_str_idx`, ...): `include?`, `start_with?` and `end_with?` (any count of String arguments),
 `delete_prefix` and `delete_suffix` (one String), `chomp` (no separator, or one String separator), `strip`, `lstrip` and

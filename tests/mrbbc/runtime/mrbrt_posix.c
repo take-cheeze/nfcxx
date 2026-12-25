@@ -70,6 +70,7 @@ int mrbbc_uv_test(const char *path, const char *method) {
   struct stat st;
   if (strcmp(method, "executable?") == 0) return access(path, X_OK) == 0;
   if (strcmp(method, "readable?") == 0) return access(path, R_OK) == 0;
+  if (strcmp(method, "writable?") == 0) return access(path, W_OK) == 0;
   if (stat(path, &st) != 0) return 0;
   if (strcmp(method, "file?") == 0) return S_ISREG(st.st_mode) ? 1 : 0;
   if (strcmp(method, "directory?") == 0) return S_ISDIR(st.st_mode) ? 1 : 0;
@@ -724,6 +725,11 @@ long mrbbc_uv_recv(int fd, char *data, long size) { (void)fd; (void)data; (void)
 long mrbbc_uv_send(int fd, const char *data, long size) { (void)fd; (void)data; (void)size; return -ENOSYS; }
 int mrbbc_uv_wait(int fd, int writing, double timeout) { (void)fd; (void)writing; (void)timeout; return -ENOSYS; }
 int mrbbc_uv_sock_pipe(int fds[2]) { (void)fds; return -ENOSYS; }
+int mrbbc_uv_unix_listen(const char *path) { (void)path; return -ENOSYS; }
+int mrbbc_uv_unix_connect(const char *path, double timeout) { (void)path; (void)timeout; return -ENOSYS; }
+int mrbbc_uv_accept(int fd) { (void)fd; return -ENOSYS; }
+int mrbbc_uv_socketpair(int fds[2]) { (void)fds; return -ENOSYS; }
+int mrbbc_uv_shutdown(int fd, int how) { (void)fd; (void)how; return -ENOSYS; }
 int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd) {
   (void)argv; (void)env; (void)fds; (void)pgroup; (void)cwd;
   return -ENOSYS;
