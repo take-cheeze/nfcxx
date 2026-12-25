@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 
 # bc2cpp's standalone mrbbc route: actual lowering and runtime execution, plus refusal/CLI isolation.
-# scripts/setup-mrbbc.sh and scripts/setup-qbe.sh build the two tools; no C mrbc or mruby interpreter is needed.
+# scripts/setup-mrbbc.sh and scripts/mrbbc-codegen build the two tools; no C mrbc or mruby interpreter is needed.
 require 'fileutils'
 require 'open3'
 require 'rbconfig'
@@ -16,9 +16,9 @@ abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
 entry = File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb')
 lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(root, 'build/mrbbc/mrbbc_lower'))
-qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
+codegen = File.join(root, 'scripts/mrbbc-codegen')
 abort 'run scripts/setup-mrbbc.sh first' unless File.executable?(lower)
-abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
+abort 'no code generator (above)' unless system(codegen, '--check')
 
 checks = 0
 check = lambda do |message, condition|
@@ -46,7 +46,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     check.call("IR emission failed: #{error}", status.success?)
     ssa_path = File.join(dir, "#{name}.ssa")
     File.write(ssa_path, ssa)
-    asm, error, status = Open3.capture3(qbe, ssa_path)
+    asm, error, status = Open3.capture3(codegen, ssa_path)
     check.call("QBE failed: #{error}", status.success?)
     asm_path = File.join(dir, "#{name}.s")
     File.write(asm_path, asm)
