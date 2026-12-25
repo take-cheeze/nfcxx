@@ -1,23 +1,22 @@
-// Kernels of the fused multi-row chain (rows_design.py): 16 tokens (rows) a launch.  A core holds the accumulators of
-// its rows of a matrix, [group][16 tokens][16 rows] fp32, and its 80 rows of the residual stream in the same layout.
+// Kernels of the fused multi-row chain (rows_design.py): NT (16 or 32) tokens a launch, KC columns a GEMM slice, GA
+// groups of accumulators (-D flags).  A core holds the accumulators of
+// its rows of a matrix, [group][NT tokens][16 rows] fp32, and its 80 rows of the residual stream in the same layout.
 // The GEMMs are bfp16 matrix products (mac_8x8_8x8T, 512 MACs an instruction): int4 codes are exact as mantissas, the
-// bf16 inputs are a hi + lo pair.  A GEMM input comes as [k/8][16 tokens][8 k] bf16.  Each kernel is built alone (-DK_<name>).
+// bf16 inputs are a hi + lo pair.  A GEMM input comes as [k/8][NT tokens][8 k] bf16.  Each kernel is built alone (-DK_<name>).
 #include <aie_api/aie.hpp>
 #include <stdint.h>
 
-#define KC 512
 #define ROWS 16
 #define CODEB (ROWS * KC / 2)
 #define PIECE 512
 #define HID 2560
-#define NT 16
 #define GSZ (ROWS * NT)
-#define XP 288  // fp32 words of a piece's 8 tokens in bfp16: 8 blocks x 2 x 72 bytes
+#define XP (128 / NT * 2 * 72 / 4)  // fp32 words of a piece's 8 tokens in bfp16, hi and lo
 #define XH (8 * XP)  // of a K slice's
 #define GH 5  // groups of a HID vector a core owns
 #define EPS 1e-6f
 // a core's vectors are one buffer (a kernel used on two buffers is linked twice): accumulators, residual stream, gains
-#define M_H (21 * GSZ)
+#define M_H (GA * GSZ)
 #define M_GB (M_H + GH * GSZ)
 #define S_R 0  // state: 1/rms of each token
 
@@ -63,7 +62,7 @@ void pick_c(const float *__restrict p, float *__restrict m, int32_t off, int32_t
 #endif
 
 #ifdef K_LDXS
-// x piece idx (of 8) of a K slice -> [2 x 8 tokens][64 blocks of 8 tokens x 8 k] bfp16 hi, lo
+// x piece idx (of 8) of a K slice -> [NT/8 x 8 tokens][KC/8 blocks of 8 tokens x 8 k] bfp16 hi, lo
 void ldxs_c(const float *__restrict p, float *__restrict x, int32_t idx) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   alignas(64) static const float I[72] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1,
@@ -84,8 +83,8 @@ void ldxs_c(const float *__restrict p, float *__restrict x, int32_t idx) {
 #endif
 
 #ifdef K_GEMMS
-// acc[g] (+)= w . x over slice kc, as [2 x 8 tokens][2 halves of 8 rows][8 tokens][8]; after the last slice, times
-// the row scales, [16 tokens][16 rows].  w: [64][2 halves][8 rows][8 k] int4
+// acc[g] (+)= w . x over slice kc, as [NT/8 x 8 tokens][2 halves of 8 rows][8 tokens][8]; after the last slice, times
+// the row scales, [NT tokens][16 rows].  w: [KC/8][2 halves][8 rows][8 k] int4
 void gemms_c(const uint8_t *__restrict w, const float *__restrict xs, float *__restrict acc, int32_t kc, int32_t nk,
              int32_t g) {
   // the block exponent that makes a mantissa m the value m: 64.0's
@@ -124,11 +123,10 @@ void gemms_c(const uint8_t *__restrict w, const float *__restrict xs, float *__r
 #endif
 
 #ifdef K_PSS
-// the sums of squares of this core's part of a HID vector (at m + off), by token
-void pss_c(const float *__restrict m, float *__restrict o, int32_t off) {
-  const float *__restrict v = m + off;
-  aie::store_v(o, aie::zeros<float, 16>());
-  for (int t = 0; t < NT; t++) {
+// the sums of squares of this core's part of a HID vector (at m + off), by token: tokens 16 idx ..
+void pss_c(const float *__restrict m, float *__restrict o, int32_t off, int32_t idx) {
+  const float *__restrict v = m + off + idx * 16 * ROWS;
+  for (int t = 0; t < 16; t++) {
     a16 a = aie::zeros<accfloat, 16>();
     for (int g = 0; g < GH; g++) {
       sp16 x = split16(aie::load_v<16>(v + g * GSZ + t * ROWS));
@@ -141,18 +139,19 @@ void pss_c(const float *__restrict m, float *__restrict o, int32_t off) {
 
 #ifdef K_RMSI
 // every core's sums ([32][16]) -> 1/rms of each token (invsqrt and two Newton steps)
-void rmsi_c(const float *__restrict p, float *__restrict st) {
+void rmsi_c(const float *__restrict p, float *__restrict st, int32_t idx) {
   v16 s = aie::load_v<16>(p);
   for (int i = 16; i < PIECE; i += 16) s = aie::add(s, aie::load_v<16>(p + i));
   v16 a = aie::add(fmc(s, 1.0f / HID), EPS), y = aie::invsqrt(a);
   for (int k = 0; k < 2; k++) y = fm(y, aie::sub(1.5f, fmc(fm(fm(a, y), y), 0.5f)));
-  aie::store_v(st + S_R, y);
+  aie::store_v(st + S_R + idx * 16, y);
 }
 #endif
 
 #ifdef K_RESR
-// h += o * rms(o)^-1 * gain[gi]
-void resr_c(float *m, const float *st, int32_t gi) {
+// h += o * rms(o)^-1 * gain[2 half]
+void resr_c(float *m, const float *st, int32_t half) {
+  int gi = 2 * half;
   const float *__restrict o = m, *__restrict gb = m + M_GB;
   float *__restrict h = m + M_H;
   for (int g = 0; g < GH; g++) {
@@ -167,8 +166,9 @@ void resr_c(float *m, const float *st, int32_t gi) {
 #endif
 
 #ifdef K_NXR
-// group g of the next matrix's input: h * rms(h)^-1 * gain[gi], bf16 [16 tokens][16] at the start of acc[g]
-void nxr_c(float *m, const float *st, int32_t g, int32_t gi) {
+// group g of the next matrix's input: h * rms(h)^-1 * gain[2 half + 1], bf16 [NT tokens][16] at the start of acc[g]
+void nxr_c(float *m, const float *st, int32_t g, int32_t half) {
+  int gi = 2 * half + 1;
   const float *__restrict h = m + M_H, *__restrict gb = m + M_GB;
   float *__restrict acc = m;
   aie::set_rounding(aie::rounding_mode::conv_even);
@@ -182,34 +182,62 @@ void nxr_c(float *m, const float *st, int32_t g, int32_t gi) {
 #endif
 
 #ifdef K_SILR
-// exp(-|g|) in fp32 (chain.cc)
-static inline v16 exp_neg_abs(v16 g) {
-  v16 y = aie::max(fmc(aie::abs(g), -1.4426950408889634f), -126.0f);
-  aie::vector<int32, 16> n = aie::to_fixed<int32>(y, 0);
-  sp16 t = split16(fmc(aie::sub(y, aie::to_float<float>(n, 0)), 0.6931471805599453f));
-  const float c[9] = {1.0f, 1.0f, 1.0f / 2, 1.0f / 6, 1.0f / 24, 1.0f / 120, 1.0f / 720, 1.0f / 5040, 1.0f / 40320};
-  v16 p = aie::broadcast<float, 16>(c[8]);
-  for (int k = 7; k >= 0; k--) p = aie::add(fms(split16(p), t), c[k]);
-  return fm(p, aie::upshift(aie::add(n, 127), 23).cast_to<float>());
+// d = c + a * b in fp32 (fma3), 64 lanes: the multiplier's width.  A call for each step of silr: inlined, they spill
+static __attribute__((noinline)) void fma64(float *d, const float *a, const float *b, float c) {
+  const aie::vector<bfloat16, 64> one = aie::broadcast<bfloat16, 64>(1.0f);
+  af64 x(aie::load_v<64>(a)), y(aie::load_v<64>(b));
+  aie::vector<bfloat16, 64> xh = x.to_vector<bfloat16>(), yh = y.to_vector<bfloat16>();
+  aie::vector<bfloat16, 64> xl = aie::msc(x, xh, one).to_vector<bfloat16>(), yl = aie::msc(y, yh, one).to_vector<bfloat16>();
+  af64 r(aie::broadcast<float, 64>(c));
+  aie::store_v(d, aie::mac(aie::mac(aie::mac(r, xh, yh), xh, yl), xl, yh).to_vector<float>());
 }
-// silu(gate = acc[g]) * (up = acc[g+1]), bf16 [16 tokens][16] at the start of acc[g]
-void silr_c(float *__restrict acc, int32_t g) {
+// silu(gate = acc[g]) * (up = acc[g+1]), bf16 [NT tokens][16] at the start of acc[g].  sigmoid(-|x|) = e / (1 + e),
+// e = exp(-|x|) = 2^n p(t), p of degree 5 (fitted on |t| <= ln 2, 5e-6): the result is bf16
+void silr_c(float *acc, int32_t g) {
   aie::set_rounding(aie::rounding_mode::conv_even);
-  float *s = acc + g * GSZ;
+  static const float c[5] = {0.0426435843f, 0.166809916f, 0.499833494f, 0.999980986f, 1.00000393f};
+  const float *s = acc + g * GSZ;
   bfloat16 *d = (bfloat16 *)s;
-  for (int t = 0; t < NT; t++) {  // the output (32 B a token) stays behind the input (64 B)
-    v16 x = aie::load_v<16>(s + t * ROWS), e = exp_neg_abs(x), q = aie::add(e, 1.0f), r = aie::inv(q);
-    for (int k = 0; k < 2; k++) r = fm(r, aie::sub(2.0f, fm(q, r)));
-    v16 sg = aie::select(fm(e, r), r, aie::ge(x, 0.0f));
-    aie::store_v(d + t * ROWS, fma3(split16(fm(x, sg)), split16(aie::load_v<16>(s + GSZ + t * ROWS))).to_vector<bfloat16>());
+  alignas(64) float t[64], p[64], n[64], q[64];
+  for (int b = 0; b < NT / 4; b++, s += 64, d += 64) {  // 4 tokens; the output stays behind the input
+    for (int i = 0; i < 64; i += 16) aie::store_v(p + i, aie::broadcast<float, 16>(1.4426950408889634f));
+    fma64(t, s, p, 0.0f);
+    for (int i = 0; i < 64; i += 16) {
+      v16 v = aie::max(aie::sub(aie::zeros<float, 16>(), aie::abs(aie::load_v<16>(t + i))), -126.0f);
+      aie::vector<int32, 16> k = aie::to_fixed<int32>(v, 0);
+      aie::store_v(t + i, aie::sub(v, aie::to_float<float>(k, 0)));
+      aie::store_v(n + i, aie::upshift(aie::add(k, 127), 23).cast_to<float>());
+      aie::store_v(q + i, aie::broadcast<float, 16>(0.6931471805599453f));
+      aie::store_v(p + i, aie::broadcast<float, 16>(0.00819143187f));
+    }
+    fma64(t, t, q, 0.0f);
+    for (int k = 0; k < 5; k++) fma64(p, p, t, c[k]);
+    fma64(p, p, n, 0.0f);  // e
+    for (int i = 0; i < 64; i += 16) {  // 1 / (1 + e) and a Newton step: r (2 - q r)
+      v16 v = aie::add(aie::load_v<16>(p + i), 1.0f);
+      aie::store_v(q + i, v);
+      aie::store_v(t + i, aie::inv(v));
+    }
+    fma64(q, q, t, -2.0f);
+    fma64(q, q, t, 0.0f);  // -r
+    fma64(p, p, q, 0.0f);
+    for (int i = 0; i < 64; i += 16)
+      aie::store_v(p + i, aie::select(aie::load_v<16>(p + i), aie::load_v<16>(q + i), aie::ge(aie::load_v<16>(s + i), 0.0f)));
+    fma64(p, p, s, 0.0f);
+    fma64(p, p, s + GSZ, 0.0f);
+    for (int i = 0; i < 64; i += 16) {
+      a16 a;
+      a.from_vector(aie::sub(aie::zeros<float, 16>(), aie::load_v<16>(p + i)));
+      aie::store_v(d + i, a.to_vector<bfloat16>());
+    }
   }
 }
 #endif
 
 #ifdef K_EMX
-// object j (of 8) of the bf16 group at acc[g], in the GEMMs' input order: [2 k blocks][4 x 4 tokens], [4][8]
+// object j (of NT/2) of the bf16 group at acc[g], in the GEMMs' input order: [2 k blocks][NT/4 x 4 tokens], [4][8]
 void emx_c(const float *__restrict acc, float *__restrict o, int32_t g, int32_t j) {
-  const bfloat16 *__restrict s = (const bfloat16 *)(acc + g * GSZ) + (j & 3) * 4 * ROWS + (j >> 2) * 8;
+  const bfloat16 *__restrict s = (const bfloat16 *)(acc + g * GSZ) + (j & (NT / 4 - 1)) * 4 * ROWS + j / (NT / 4) * 8;
   for (int t = 0; t < 4; t++) aie::store_v((bfloat16 *)o + t * 8, aie::load_v<8>(s + t * ROWS));
 }
 #endif

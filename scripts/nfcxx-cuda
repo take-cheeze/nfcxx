@@ -17,6 +17,9 @@
 #                         go to nfcxx; other -f/-m/-W/-O/-g host flags are dropped (nfcxx ignores most of them)
 #   -arch / -gencode / --generate-code / -code / --gpu-architecture=sm_NN
 #                         the first sm_NN sets NFCXX_SM (the device code is built for that architecture)
+#   -rdc=true, -dlto      nfcxx's -flto, on compiles and links: device code across files (docs/notes/cuda-lto.md).
+#   -dlink                the separate device link: an object with the device images (CMake's CUDA_SEPARABLE_COMPILATION);
+#                         the host link of any compiler takes it with the units' objects
 #   -ccbin X, --compiler-bindir X, --allow-unsupported-compiler, -forward-unknown-to-host-compiler
 #                         dropped (nfcxx is the host compiler)
 #   -o FILE, -c FILE.cu   the object (nfcxx's own rules for -o and the default name)
@@ -58,7 +61,7 @@ done
 # --- compile: map the nvcc command line to nfcxx
 # nvcc puts the toolkit's headers on the include path itself; CMake does not pass them for CUDA sources.
 args=(-I"$root/lib/cuda/host" -I"$cuda/include"); [ -d "$cuda/include/cccl" ] && args+=(-I"$cuda/include/cccl")
-deps=(); inputs=(); out=""; compile=0; warned_openmp=0
+deps=(); inputs=(); out=""; compile=0; dlink=0; warned_openmp=0
 add_host() {  # one host flag from -Xcompiler
   case $1 in
     -I?*|-D?*|-U?*|-std=*|-include|-isystem?*|-pthread|-fPIC|-fpic|-fPIE|-fpie) args+=("$1") ;;
@@ -79,6 +82,14 @@ while [ $# -gt 0 ]; do
     -extended-lambda|--extended-lambda|-lineinfo|--generate-line-info|-compress-mode=*|--compress-mode=*) ;;
     -O|-O[0-3s]|-O[0-3]=*|-g|-G|--device-debug|--debug|-DNDEBUG|-w|--no-host-device-move-forward) ;;   # optimisation/debug level: nfcxx's own
     -Werror) [ "${1:-}" = all-warnings ] && shift ;;   # -Werror all-warnings: warnings do not stop the build
+    -rdc=true|--relocatable-device-code=true|-dlto|--dlink-time-opt|-flto) args+=(-flto) ;;
+    -dlink|--device-link) dlink=1 ;;
+    -L?*|-l?*) inputs+=("$a") ;;
+    -L|-l) inputs+=("$a$1"); shift ;;
+    -shared|--shared) shared=1 ;;
+    -Wno-*) ;;
+    -rdc=false|--relocatable-device-code=false) ;;
+    -rdc|--relocatable-device-code) [ "${1:-}" = true ] && args+=(-flto); shift ;;
     -ccbin|--compiler-bindir) shift ;;
     -ccbin=*|--compiler-bindir=*|--allow-unsupported-compiler|-forward-unknown-to-host-compiler) ;;
     -arch|-gencode|--generate-code|-code|--gpu-architecture|--gpu-code) v=$1; shift
@@ -100,7 +111,9 @@ while [ $# -gt 0 ]; do
 done
 
 # nfcxx compiles .cu inputs (device code into the host object) and links objects, as nfcxx does.
-if [ $compile = 1 ]; then
+if [ $dlink = 1 ]; then
+  exec "${RUBY:-ruby}" "$root/scripts/pathb-lto-cuda.rb" --dlink -o "${out:-a_dlink.o}" ${inputs[@]+"${inputs[@]}"}
+elif [ $compile = 1 ]; then
   for f in "${inputs[@]}"; do
     if [ -n "$out" ]; then
       "$root/nfcxx" ${deps[@]+"${deps[@]}"} "${args[@]}" -c "$f" -o "$out"
@@ -109,5 +122,5 @@ if [ $compile = 1 ]; then
     fi
   done
 else
-  "$root/nfcxx" "${args[@]}" ${inputs[@]+"${inputs[@]}"} ${out:+-o "$out"}
+  "$root/nfcxx" "${args[@]}" ${shared:+-shared} ${inputs[@]+"${inputs[@]}"} ${out:+-o "$out"}
 fi

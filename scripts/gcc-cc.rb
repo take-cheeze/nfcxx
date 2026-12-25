@@ -200,7 +200,13 @@ end
 # -fno-lto (NFCXX_LTO=0): the link takes the objects' own code. gcc would otherwise run the step on such objects whatever the
 # link's options are, as its linker plugin finds the intermediate code.
 if !clang && host == "Linux" && (args & %w[-c -S -E]).empty? && args.any? { |a| a.end_with?(".o") }
-  args = [*args, "-flto=auto"] if ENV["NFCXX_LTO"] == "1"
+  if ENV["NFCXX_LTO"] == "1"
+    # the device code of .cu units that this link compiles (docs/notes/cuda-lto.md)
+    # (a program of its own: this script is also compiled, without the files that step loads)
+    linked = File.join(tmp, "link-args")
+    run!(ENV["RUBY"] || "ruby", File.join(ROOT, "scripts", "pathb-lto-cuda.rb"), "--link-args", linked, File.join(tmp, "lto"), *ccbin, *args)
+    args = [*File.binread(linked).split("\0").drop(ccbin.size), "-flto=auto"]   # (ccbin: ccache gcc, say)
+  end
   args = [*args, "-fno-lto"] if ENV["NFCXX_LTO"] == "0"
 end
 run_and_exit(*ccbin, *args)
