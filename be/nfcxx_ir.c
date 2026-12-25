@@ -5217,9 +5217,10 @@ static char *ir_fpclass_map(an_expr_node_ptr e, char *c)
 }
 
 /* The floating-point classification and comparison built-ins (<cmath>'s isnan, isinf, isfinite, isnormal, signbit, fpclassify,
-   isgreater ...): 1 when NAME is one and its lowering is in *out. x - x is 0 for a finite x and NaN for an infinity or a NaN,
-   which tells them apart without bit tricks; the comparisons are the ordered ones QBE has (false when unordered), which is
-   what isgreater and friends mean (no exception is raised, there is no floating-point environment here). The results are int. */
+   isgreater ...): 1 when NAME is one and its lowering is in *out. A finite x is one from the type's lowest number to its largest,
+   which neither an infinity nor a NaN is: comparisons, as x - x would raise the invalid exception for an infinity and none of these
+   may raise one; the comparisons are the ordered ones QBE has (false when unordered, quiet), which is
+   what isgreater and friends mean. The results are int. */
 static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
 {
   static const char *const cmp[] = { "isgreater", "isgreaterequal", "isless", "islessequal", "islessgreater", "isunordered" };
@@ -5287,9 +5288,15 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
       return 1;
     }
     {
-      char *d = ir_let(t, ir_fmt("(fsub %s %s %s)", t, x.s, x.s));
-      char *isnum = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s %s)", t, x.s, x.s)));        /* not a NaN */
-      char *finite = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s %s)", t, d, d)));           /* neither NaN nor infinite */
+      const char *mx = ir_is_f16(a1->type) ? "65504" : single ? "3.40282346638528859812e+38" : "1.7976931348623157081e+308";
+      char *isnum = NULL, *finite = NULL;
+      if (strcmp(name, "isfinite") != 0 && strcmp(name, "isnormal") != 0)
+        isnum = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s %s)", t, x.s, x.s)));   /* not a NaN */
+      if (strcmp(name, "isnan") != 0) {   /* neither NaN nor infinite */
+        char *below = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s %s (const %s %s))", t, x.s, t, mx)));
+        char *above = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s (const %s -%s) %s)", t, t, mx, x.s)));
+        finite = ir_o2("and", it, below, above);
+      }
       if (strcmp(name, "isnan") == 0) {
         r = ir_o2("xor", it, isnum, ir_k(it, 1));
       } else if (strcmp(name, "isfinite") == 0) {
@@ -5480,9 +5487,18 @@ static ir_val ir_builtin_overflow(an_expr_node_ptr e, int op, int pred)
 /* __builtin_ia32_addcarryx_u32/u64 (CIN, A, B, &OUT) and __builtin_ia32_sbb_u32/u64: the ADC / SBB of the x86 intrinsics
    _addcarry_u64 and _subborrow_u64 ({fmt}'s uint128_fallback::operator+= uses the first). OUT gets A + B + CIN (A - B - CIN)
    wrapped to the type of *OUT; the value is the carry (borrow) out, 0 or 1, as an unsigned char. With R1 = A + B (A - B) the
-   carry out is (R1 < A) | (R1 + CIN < R1), the borrow out (A < B) | (R1 < CIN). Straight-line IR, like the overflow builtins. */
-static int ir_carry_name(const char *n, int *sub)
+   carry out is (R1 < A) | (R1 + CIN < R1), the borrow out (A < B) | (R1 < CIN). Straight-line IR, like the overflow builtins.
+   GCC 14's and clang's __builtin_addc, addcl, addcll (A, B, CIN, &COUT) and subc, subcl, subcll are the same with the result as the
+   value and the carry in *COUT, all of one unsigned type; the carry in is any value (*generic; {fmt} uses __builtin_addcll). */
+static int ir_carry_name(const char *n, int *sub, int *generic)
 {
+  *generic = 0;
+  if (strncmp(n, "addc", 4) == 0 || strncmp(n, "subc", 4) == 0) {
+    if (n[4] != 0 && strcmp(n + 4, "l") != 0 && strcmp(n + 4, "ll") != 0) return 0;
+    *sub = n[0] == 's';
+    *generic = 1;
+    return 1;
+  }
   /* gcc spells them addcarryx and sbb, clang addcarry and subborrow */
   if (strncmp(n, "ia32_", 5) != 0) return 0;
   n += 5;
@@ -5493,7 +5509,7 @@ static int ir_carry_name(const char *n, int *sub)
   return 0;
 }
 
-static ir_val ir_builtin_carry(an_expr_node_ptr e, int sub)
+static ir_val ir_builtin_carry(an_expr_node_ptr e, int sub, int generic)
 {
   an_expr_node_ptr n0 = ir_operand(e, 1), n1 = ir_operand(e, 2), n2 = ir_operand(e, 3), n3 = ir_operand(e, 4);
   a_type_ptr rt;
@@ -5513,8 +5529,14 @@ static ir_val ir_builtin_carry(an_expr_node_ptr e, int sub)
   x = ir_rval(n1);
   y = ir_rval(n2);
   p = ir_rval(n3);
+  if (generic) {
+    ir_val first = c;
+    c = y;
+    y = x;
+    x = first;
+  }
   /* the carry in is any nonzero byte */
-  cin = ir_cv(T, ir_let("bool", ir_fmt("(ne unsigned_char %s %s)", ir_cv("unsigned_char", c.s), ir_k("unsigned_char", 0))));
+  cin = generic ? ir_cv(T, c.s) : ir_cv(T, ir_let("bool", ir_fmt("(ne unsigned_char %s %s)", ir_cv("unsigned_char", c.s), ir_k("unsigned_char", 0))));
   xs = ir_cv(T, x.s);
   ys = ir_cv(T, y.s);
   r1 = ir_o2(sub ? "wsub" : "wadd", T, xs, ys);
@@ -5526,12 +5548,16 @@ static ir_val ir_builtin_carry(an_expr_node_ptr e, int sub)
     b1 = ir_let("bool", ir_fmt("(lt.u %s %s %s)", T, r1, xs));
     b2 = ir_let("bool", ir_fmt("(lt.u %s %s %s)", T, r2, r1));
   }
-  ir_store(rt, p.s, r2, 0);
+  if (!generic) ir_store(rt, p.s, r2, 0);
   /* the two conversions in a fixed order: as arguments of one call their order was the compiler's (gcc's, a clang-built front end's differ) */
   b1 = ir_cv("unsigned_char", b1);
   b2 = ir_cv("unsigned_char", b2);
   carry = ir_o2("or", "unsigned_char", b1, b2);
   ir_note(0, eok_call, 1);
+  if (generic) {
+    ir_store(rt, p.s, ir_cv(T, carry), 0);
+    return ir_mk_value(r2, e->type);
+  }
   return ir_mk_value(carry, e->type);
 }
 
@@ -5887,13 +5913,13 @@ static unsigned long long ir_object_size(an_expr_node_ptr e)
 static int ir_builtin_call(an_expr_node_ptr e, const char *name, ir_val *out)
 {
   an_expr_node_ptr arg = ir_operand(e, 1);
-  int op, pred, bits, kind;
+  int op, pred, bits, kind, generic;
   if (ir_ovf_name(name, &op, &pred)) {
     *out = ir_builtin_overflow(e, op, pred);
     return 1;
   }
-  if (ir_carry_name(name, &op)) {
-    *out = ir_builtin_carry(e, op);
+  if (ir_carry_name(name, &op, &generic)) {
+    *out = ir_builtin_carry(e, op, generic);
     return 1;
   }
   if ((kind = ir_bit_name(name, &bits)) != 0) {

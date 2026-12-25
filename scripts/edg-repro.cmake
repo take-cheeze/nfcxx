@@ -1,5 +1,6 @@
 # scripts/setup-edg.sh: the front end is compiled from the patched copies in NFCXX_REPRO_SRC (scripts/edg-repro.rb) instead of the
 # submodule's. Included by EDG's project(); the sources are exchanged at the end of its CMakeLists.txt, when the target is known.
+# (And one limit of the front end is set here.)
 function(nfcxx_repro_sources)
   get_target_property(sources cpfe SOURCES)
   foreach(file fe_init.c macro.c interpret.c)
@@ -13,6 +14,7 @@ function(nfcxx_repro_sources)
   endforeach()
   set_property(TARGET cpfe PROPERTY SOURCES "${sources}")
   target_include_directories(cpfe PRIVATE "${CMAKE_SOURCE_DIR}/src")
+  target_compile_definitions(cpfe PRIVATE DEFAULT_MAX_PENDING_INSTANTIATIONS=900)   # g++'s -ftemplate-depth, as in setup-pathb.sh
 endfunction()
 if(NOT nfcxx_repro_deferred)   # (this file can be included more than once)
   set(nfcxx_repro_deferred TRUE)

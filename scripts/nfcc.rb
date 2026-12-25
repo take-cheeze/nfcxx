@@ -39,7 +39,7 @@ end
 def front_setup(config)
   env = config[:env]
   maps = ARGV.grep(/\A-f(?:file|macro|debug)-prefix-map=./)   # (as scripts/nfcxx.rb)
-  ENV["NFCXX_PREFIX_MAP"] = maps.join("\n") unless maps.empty?
+  ENV["NFCXX_PREFIX_MAP"] = [*ENV["NFCXX_PREFIX_MAP"].to_s.split("\n"), *maps].join("\n") unless maps.empty?
   uname = Etc.uname
   host = ENV["NFCC_HOST_CC"].to_s
   host = "cc" if host.empty?

@@ -977,7 +977,7 @@ module NfcxxBody
     end
     cache_check
     a("files").each do |f|
-      next if f.start_with?("-I", "-D", "-U", "-") || f.end_with?(".o", ".a", ".so")
+      next if f.start_with?("-I", "-D", "-U", "-") || f.end_with?(".o", ".a") || f.match?(/\.so(?:\.[0-9]+)*\z/)
       b = File.basename(f)
       dst = b.sub(/\.[^.]*\z/, ".o")
       dst = v("out") if v("outset") == "1"
@@ -1012,7 +1012,7 @@ module NfcxxBody
           plink << cub.chomp if cst == 0 && !cub.chomp.empty?
         end
         plink << f
-      when /\A-/, /\.(o|a|so)\z/ then plink << f
+      when /\A-/, /\.(?:o|a|so(?:\.[0-9]+)*)\z/ then plink << f
       else
         o = File.join(ptmp, "p#{n}.o")
         n += 1

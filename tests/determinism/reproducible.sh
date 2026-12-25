@@ -55,6 +55,14 @@ folders() {  # folders NAME DRIVER...: the same object from both directories
   if cmp "$tmp/$id.a.o" "$tmp/$id.b.o" && ! grep -aq "$tmp" "$tmp/$id.a.o"; then echo "ok   folders, $name"; else echo "FAIL folders, $name"; fi
   case $name in *-g*) if readelf -SW "$tmp/$id.a.o" | grep -q '\.debug_line'; then echo "ok   debug lines, $name"; else echo "FAIL debug lines, $name"; fi ;; esac
 }
+variable() {  # NFCXX_PREFIX_MAP: maps for every command (nix/hook.sh); an option of the command line comes after them
+  local driver out
+  for driver in nfcxx nfcc; do
+    out=$(cd "$tmp/a" && export NFCXX_PREFIX_MAP=$'-fmacro-prefix-map=src=ONE\n-fmacro-prefix-map=lib=L\n' &&
+      "$root/$driver" src/c.c -o "../v.$driver" && "../v.$driver" && "$root/$driver" -ffile-prefix-map=src/=TWO/ src/c.c -o "../v.$driver" && "../v.$driver")
+    check "NFCXX_PREFIX_MAP, $driver" $'ONE/c.c\nJan  2 1970 00:00:00\nTWO/c.c\nJan  2 1970 00:00:00' "$out"
+  done
+}
 refusals() {
   local out
   out=$(cd "$tmp/a" && SOURCE_DATE_EPOCH=soon "$root/nfcxx" --backend=pathb -c src/c.c -o ../e.o 2>&1) && echo "FAIL SOURCE_DATE_EPOCH=soon was taken"
@@ -80,10 +88,10 @@ read_only() {
     if [ -e "$HOME" ]; then echo "FAIL a missing HOME was made"; else echo "ok   a missing HOME is left alone"; fi
   '
 }
-export -f check names folders refusals read_only
+export -f check names folders variable refusals read_only
 printf '%s\n' 'names pathb "$root/nfcxx" -std=c++23' 'names gcc "$root/nfcxx" --backend=gcc -std=c++23' 'names nfcc.c "$root/nfcc"' \
   'names pathb.c "$root/nfcxx"' 'folders pathb "$root/nfcxx"' 'folders "pathb -g" "$root/nfcxx" -g' 'folders "pathb -g -flto" "$root/nfcxx" -g -flto' \
-  'folders gcc "$root/nfcxx" --backend=gcc' 'folders "gcc -g" "$root/nfcxx" --backend=gcc -g' refusals read_only |
+  'folders gcc "$root/nfcxx" --backend=gcc' 'folders "gcc -g" "$root/nfcxx" --backend=gcc -g' variable refusals read_only |
   xargs -d '\n' -P "${JOBS:-3}" -I{} bash -c '{ {}; } > "$(mktemp "$tmp/log.XXXXXX")" 2>&1'
 cat "$tmp"/log.* | tee "$tmp/all"
 echo "reproducible: $(grep -c '^ok' "$tmp/all") ok, $(grep -c '^FAIL' "$tmp/all") failed"

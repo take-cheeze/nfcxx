@@ -1,0 +1,38 @@
+name: nix package
+
+# nfcxx as a Nix package and nfcxxStdenv (flake.nix, docs/notes/nix-package.md): tests/nix-package/run.sh builds them with "nfcxx nix".
+# The package is built from the sources in the store, so no job's EDG cache is of use.
+on:
+  pull_request:
+    paths:
+      - "flake.*"
+      - "nix/**"
+      - "tests/nix-package/**"
+      - "scripts/nix-pins.rb"
+      - ".gitmodules"
+      - "3rd/edg"
+      - "scripts/setup-edg.sh"
+      - "scripts/setup-pathb.sh"
+      - "scripts/edg-repro.*"
+      - "scripts/state-dir.rb"
+      - "scripts/pathb-ldrt.rb"
+      - ".github/workflows/nix-package.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build cmake liblzma-dev
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: tests/nix-package/run.sh

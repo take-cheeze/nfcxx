@@ -30,7 +30,7 @@ for headers, `g++` are inputs of the build: Nix pins them.
 patches copies of `fe_init.c`, `macro.c` and `interpret.c`: in `scripts/setup-pathb.sh`'s tree, on top of its other edits, and for
 `scripts/setup-edg.sh` in `build/edg/repro-src`, which `scripts/edg-repro.cmake` compiles in place of the submodule's files.
 
-- `NFCXX_PREFIX_MAP`: the options, one a line. `scripts/nfcxx.rb` and `scripts/nfcc.rb` export it; the front ends, `tools/qbe-as`
+- `NFCXX_PREFIX_MAP`: the options, one a line. A value from outside is for every command, before its own options (`nix/hook.sh`). `scripts/nfcxx.rb` and `scripts/nfcc.rb` export it; the front ends, `tools/qbe-as`
   (the compile directory), gas and `scripts/gcc-cc.rb` read it. It is in the compile cache's key, as is `SOURCE_DATE_EPOCH`.
 - `NFCXX_FILE_SPELLING`: lines "real path, tab, name as given" (`HostSys.file_spelling`), set for each front end call.
 - With `-g` on the gcc backend, `scripts/gcc-cc.rb` also maps the temporary directories of the generated C.

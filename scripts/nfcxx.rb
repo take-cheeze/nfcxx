@@ -152,7 +152,7 @@ ENV["NFCXX_LTO_SLIM"] = slim_flag == "-fno-fat-lto-objects" ? "1" : "0" if slim_
 # host compiler does.
 prefix_maps = ARGV.grep(/\A-f(?:file|macro|debug)-prefix-map=./)
 unless prefix_maps.empty?
-  ENV["NFCXX_PREFIX_MAP"] = prefix_maps.join("\n")
+  ENV["NFCXX_PREFIX_MAP"] = [*ENV["NFCXX_PREFIX_MAP"].to_s.split("\n"), *prefix_maps].join("\n")   # the variable's first: the last match wins
   ARGV.reject! { |a| prefix_maps.include?(a) } unless ARGV.include?("-E")
 end
 proof_flag = ARGV.reverse.find { |a| a == "-fproof" || a == "-fno-proof" }

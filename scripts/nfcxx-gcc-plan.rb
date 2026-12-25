@@ -710,7 +710,7 @@ class Plan
       elsif a.end_with?(".o")
         @files << a
         @nobj += 1
-      elsif a.start_with?("-") || a.end_with?(".a") || a.end_with?(".so")
+      elsif a.start_with?("-") || a.end_with?(".a") || a.match?(/\.so(?:\.[0-9]+)*\z/)
         @files << a
       elsif a.end_with?(".cu", ".cpp2") then unported("CUDA or cppfront input #{a}")
       else

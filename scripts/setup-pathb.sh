@@ -657,6 +657,8 @@ DO_IL_LOWERING=1
 LOWER_VARIABLE_LENGTH_ARRAYS=1
 # The text of `#pragma omp` lines reaches the back end (1c above)
 INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL=1
+# g++'s -ftemplate-depth (EDG: 64). scripts/edg-repro.cmake has the same for the other front end.
+DEFAULT_MAX_PENDING_INSTANTIATIONS=900
 import <support/platform/linux/cpfe>
 import <support/build-type/release/cpfe>
 CFG
@@ -686,9 +688,11 @@ if [ "$emscripten" != 1 ]; then  # native host: SoftFloat from the host C compil
 sf=$root/build/softfloat-native
 sf_commit=497c81c1f5016dc6ef5b3219ece2f3c261d4d8f1; sf_config=${PATHB_SOFTFLOAT_CONFIG:-Linux-x86_64-GCC}
 sf_cc=${CC:-cc}; sf_ar=${AR:-ar}
-if [ ! -f "$sf/build/$sf_config/softfloat.a" ] || [ "$(git -C "$sf" rev-parse HEAD 2>/dev/null)" != $sf_commit ]; then
+# PATHB_SOFTFLOAT_SRC: a source tree of that commit to copy, in place of the clone (nix/package.nix: a build without a network)
+if [ ! -f "$sf/build/$sf_config/softfloat.a" ] ||
+   { [ -z "${PATHB_SOFTFLOAT_SRC:-}" ] && [ "$(git -C "$sf" rev-parse HEAD 2>/dev/null)" != $sf_commit ]; }; then
   command -v "$sf_cc" >/dev/null || { echo "setup-pathb: $sf_cc is not on PATH" >&2; exit 1; }
-  clone_softfloat
+  if [ -n "${PATHB_SOFTFLOAT_SRC:-}" ]; then rm -rf "$sf"; mkdir -p "$sf"; cp -r "$PATHB_SOFTFLOAT_SRC/." "$sf"; chmod -R u+w "$sf"; else clone_softfloat; fi
   make -s -C "$sf/build/$sf_config" -j"${PATHB_JOBS:-4}" MAKELIB="$sf_ar crs \$@" \
     COMPILE_C="$sf_cc -c -Werror-implicit-function-declaration -DSOFTFLOAT_FAST_INT64 \$(SOFTFLOAT_OPTS) \$(C_INCLUDES) -O2 -o \$@"
 fi

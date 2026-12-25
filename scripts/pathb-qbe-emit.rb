@@ -1106,16 +1106,18 @@ end
 # scalars to classify), "memory" (more than 16 bytes), "empty" (no data: not passed) or "unsupported" (why: the reason).
 # QBE classifies the eightbytes of its own aggregate type declarations like the System V x86-64 psABI.
 class AbiType
-  attr_reader :tn, :size, :align, :shape, :why, :ints
+  attr_reader :tn, :size, :align, :shape, :why, :ints, :text
 
+  # text: the form it is read from
   # ints: the integer argument registers the aggregate takes (AArch64), or nil when that is not known
-  def initialize(tn, size, align, shape, why, ints = nil)
+  def initialize(tn, size, align, shape, why, ints = nil, text = nil)
     @tn = tn
     @size = size
     @align = align
     @shape = shape
     @why = why
     @ints = ints
+    @text = text
   end
 end
 
@@ -1139,6 +1141,11 @@ def declare_abi_type(mod, f)
   align = as_int(f[3])
   raise BadIR, "abi-type #{name}: alignment #{align}" unless [1, 2, 4, 8, 16].include?(align)
   spec = f[4]
+  # A name has one shape: a second, other one would give the values of the first type the wrong registers.
+  if mod.abi.key?(name)
+    raise BadIR, "abi-type #{name}: two shapes" if mod.abi[name].text != form_text(f)
+    return
+  end
   tn = ":ty#{mod.abi.length}"
   shape = head_of(spec)
   why = nil
@@ -1177,7 +1184,7 @@ def declare_abi_type(mod, f)
   else
     raise BadIR, "abi-type #{name}: unknown shape #{form_text(spec)}"
   end
-  mod.abi[name] = AbiType.new(tn, size, align, shape, why, ints)
+  mod.abi[name] = AbiType.new(tn, size, align, shape, why, ints, form_text(f))
   mod.out << "type #{tn} = align #{align} { #{fields} }" unless fields.nil?
 end
 
