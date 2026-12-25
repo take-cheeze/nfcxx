@@ -30,7 +30,7 @@ for t in "${tests[@]}"; do
   if grep -qx "$n" <<<"$driver"; then
     host=$root/tests/qbe-mir/${n%.ssa}-host.c
     if ${CC:-cc} -O1 -w -I"$root/tools/qbe-mir" -o "$tmp/host" "$host" "$qmdir/libqbemir.a" \
-         -ldl -lm -lpthread -rdynamic 2> "$tmp/err" && "${qmexec[@]}" "$tmp/host" "$t" 2>> "$tmp/err"; then
+         -ldl -lm -lpthread -rdynamic 2> "$tmp/err" && ${qmexec[@]+"${qmexec[@]}"} "$tmp/host" "$t" 2>> "$tmp/err"; then
       pass=$((pass+1))
     else
       fail=$((fail+1)); echo "FAIL $n (gcc-built host)"; head -5 "$tmp/err"
@@ -41,7 +41,7 @@ for t in "${tests[@]}"; do
   extract output "$t" > "$tmp/out"
   args=()
   [ -s "$tmp/drv.c" ] && args=(--driver "$tmp/drv.c")
-  timeout 60 "${qmexec[@]}" "$run" ${QBE_MIR_FLAGS:-} "${args[@]}" "$t" -- a b c > "$tmp/got" 2> "$tmp/err"
+  timeout 60 ${qmexec[@]+"${qmexec[@]}"} "$run" ${QBE_MIR_FLAGS:-} ${args[@]+"${args[@]}"} "$t" -- a b c > "$tmp/got" 2> "$tmp/err"
   rc=$?
   if [ $rc -eq 3 ] && grep -qx "$n" <<<"$refused"; then
     ref=$((ref+1)); continue

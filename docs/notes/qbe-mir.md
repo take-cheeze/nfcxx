@@ -1251,7 +1251,7 @@ What differs from AArch64 Linux:
 - **Inline asm** is a Mach-O object (names with an underscore), from `tools/qbe-as` or `cc`. Not supported there: common
   symbols, thread-local sections, initializers.
 
-The tests' list is `expected-macos`. Refused: narrow references to thread-local data (`tls_env_narrow.ssa`), which need
+CI's macOS job runs `tests/qbe-mir/smoke.sh`, a part of the suites. The tests' list is `expected-macos`. Refused: narrow references to thread-local data (`tls_env_narrow.ssa`), which need
 memory in the low 2 GiB. `cases.sh` leaves out `eh_libstdcxx_throw`, which checks libstdc++'s messages. `lib/eval` works
 on both routes (`NFCXX_BACKEND=pathb tests/eval/run.sh`).
 

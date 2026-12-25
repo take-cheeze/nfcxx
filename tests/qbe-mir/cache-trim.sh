@@ -10,7 +10,7 @@
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/tests/qbe-mir/arch.sh"
-run=("${qmexec[@]}" "$qmdir/qbemir-run")
+run=(${qmexec[@]+"${qmexec[@]}"} "$qmdir/qbemir-run")
 [ -x "$qmdir/qbemir-run" ] || { echo "qbe-mir cache-trim: ${qmdir#$root/}/qbemir-run is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

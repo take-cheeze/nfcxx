@@ -29,7 +29,7 @@ chmod +x "$d/bin/cc"
 
 il() { # il FILE EXTRA...: main returns 42 through a helper; EXTRA: more lines of its text
   local f=$1; shift
-  { echo "# pathb-text $(printf '%s\n' .text "${head[@]}" "${body[@]}" "${tail[@]}" "$@" | base64 | tr -d '\n')"
+  { echo "# pathb-text $(printf '%s\n' .text "${head[@]}" "${body[@]}" ${tail[@]+"${tail[@]}"} "$@" | base64 | tr -d '\n')"
     printf '%s\n' 'data $counter = { w 30 }' 'export function w $main() {' '@start' '	%r =w call $__pathb_asm_t(w 10)' '	ret %r' '}'
   } > "$d/$f"
 }

@@ -151,11 +151,13 @@ end
 macos = ->(event, paths, full = true, lines = []) { CiScope.macos?(event, paths, full) { lines } }
 %w[3rd/edg 3rd/qbe scripts/setup-qbe.sh scripts/qbe-amd64.patch scripts/nfcxx-host-libs.rb scripts/pathb-ldrt.rb
    be/nfcxx_ldrt.c nfcxx tests/run.sh tests/lib/run.sh tests/c/a.c
-   tools/pathb-cg/a64-isel.cpp tests/pathb-cg/apple/abi.cpp].each do |path|
+   tools/pathb-cg/a64-isel.cpp tests/pathb-cg/apple/abi.cpp
+   3rd/mir scripts/setup-qbe-mir.sh tools/qbe-mir/qbemir.c tools/qbe-mir/qbemir-aarch64.c tests/qbe-mir/smoke.sh].each do |path|
   check.call("macOS on a pull request: #{path}") { macos.call('pull_request', ['docs/a.md', path]) }
 end
 %w[scripts/pathb-borrowck.rb be/nfcxx_ir.c lib/uop/a.cpp tests/cases/a.cpp scripts/setup-mruby.rb nfcc/driver.c
-   .github/workflows/ci.yml tests/lib2/a tests/cpp/run.sh tools/pathb-cg/csky-isel.cpp].each do |path|
+   .github/workflows/ci.yml tests/lib2/a tests/cpp/run.sh tools/pathb-cg/csky-isel.cpp
+   tools/qbe-mir/qbesljit-x86_64.c tools/qbe-mir/qbemir-elf.c].each do |path|
   check.call("no macOS on a pull request: #{path}") { !macos.call('pull_request', [path], true, ["+int x;\n"]) }
 end
 ["+#ifdef __APPLE__\n", "-  if host.darwin?\n", "+    runs-on: macos-15\n", "+// Mach-O \xff\n".b].each do |line|

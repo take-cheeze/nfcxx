@@ -26,7 +26,7 @@ PY
 fail=0
 for k in s d; do
   if "$root/build/qbe/qbe" "$tmp/$k.ssa" >/dev/null 2>"$tmp/err"; then echo "ok   qbe $k"; else echo "FAIL qbe $k: $(head -1 "$tmp/err")"; fail=1; fi
-  "${qmexec[@]}" "$qmdir/qbemir-run" "$tmp/$k.ssa" 2>"$tmp/err"; rc=$?
+  ${qmexec[@]+"${qmexec[@]}"} "$qmdir/qbemir-run" "$tmp/$k.ssa" 2>"$tmp/err"; rc=$?
   if [ $rc = 42 ]; then echo "ok   qbemir $k"; else echo "FAIL qbemir $k: status $rc $(head -1 "$tmp/err")"; fail=1; fi
 done
 exit $fail

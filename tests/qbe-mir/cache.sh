@@ -10,7 +10,7 @@
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/tests/qbe-mir/arch.sh"
-run=("${qmexec[@]}" "$qmdir/qbemir-run")
+run=(${qmexec[@]+"${qmexec[@]}"} "$qmdir/qbemir-run")
 [ -x "$qmdir/qbemir-run" ] || { echo "qbe-mir cache: ${qmdir#$root/}/qbemir-run is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -43,7 +43,7 @@ for t in "${tests[@]}"; do
   [ -s "$tmp/drv.c" ] && args=(--driver "$tmp/drv.c")
   rm -rf "$tmp/c"; mkdir "$tmp/c"
   # shellcheck disable=SC2086
-  go() { "${run[@]}" ${QBE_MIR_FLAGS:-} --time --cache "$tmp/c" "$t" "${args[@]}" -- a b c > "$tmp/out$1" 2> "$tmp/err$1"
+  go() { "${run[@]}" ${QBE_MIR_FLAGS:-} --time --cache "$tmp/c" "$t" ${args[@]+"${args[@]}"} -- a b c > "$tmp/out$1" 2> "$tmp/err$1"
          echo "$?" >> "$tmp/out$1"; }
   go 1; go 2
   for f in "$tmp"/c/*.qmc; do [ -f "$f" ] && python3 -c "$noimage" "$f"; done

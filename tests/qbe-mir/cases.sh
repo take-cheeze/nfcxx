@@ -27,7 +27,7 @@ out=${QBE_MIR_KEEP:-$(mktemp -d)}
 [ -n "${QBE_MIR_KEEP:-}" ] || trap 'rm -rf "$out"' EXIT
 mkdir -p "$out"
 ok=0 refused=0 failed=0 skipped=0
-for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp "${asm[@]}" tests/c/builtin_frame*.c \
+for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp ${asm[@]+"${asm[@]}"} tests/c/builtin_frame*.c \
          tests/c/builtin_extract_return_addr.c tests/c/global_register_sp.c; do
   [ "$qmarch" = x86_64 ] || [ "$f" != tests/qbe-mir/cases/asm_cfi_eh.cpp ] || continue
   n=$(basename "$f") n=${n%.*} d=$out/$n
@@ -44,7 +44,7 @@ for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp "${asm[@]}" tests/c/builtin
   fi
   ssas=()
   for ir in "$d"/*.ir; do
-    if ! env "${qmpb[@]}" scripts/pathb-ssa-build --il="${ir%.ir}.ssa" "${qmil[@]}" -o /dev/null "$ir" >>"$d/err" 2>&1; then
+    if ! env "${qmpb[@]}" scripts/pathb-ssa-build --il="${ir%.ir}.ssa" ${qmil[@]+"${qmil[@]}"} -o /dev/null "$ir" >>"$d/err" 2>&1; then
       echo "FAIL (pathb-ssa-build) $n"; failed=$((failed+1)); continue 2
     fi
     ssas+=("${ir%.ir}.ssa")
@@ -54,8 +54,8 @@ for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp "${asm[@]}" tests/c/builtin
     ${CXX:-g++} -O2 -w -fPIC -shared '-Dvisibility(x)=visibility("default")' -o "$d/libvh.so" "$d/vh.cc" 2>>"$d/err" && vh=(-l "$d/libvh.so")
   fi
   # shellcheck disable=SC2086
-  (cd "$d" && timeout 60 "${qmexec[@]}" "$run" ${QBE_MIR_FLAGS:-} "${cxxlib[@]}" \
-     -l "$qmdir/libnfcxxld.so" "${vh[@]}" "${ssas[@]}" >"$d/out" 2>"$d/qerr"); got=$?
+  (cd "$d" && timeout 60 ${qmexec[@]+"${qmexec[@]}"} "$run" ${QBE_MIR_FLAGS:-} "${cxxlib[@]}" \
+     -l "$qmdir/libnfcxxld.so" ${vh[@]+"${vh[@]}"} "${ssas[@]}" >"$d/out" 2>"$d/qerr"); got=$?
   if grep -q 'not supported' "$d/qerr"; then echo "refused $n: $(head -1 "$d/qerr" | sed 's,.*\.ssa: ,,')"; refused=$((refused+1))
   elif [ $((got & 255)) -eq $((want & 255)) ]; then echo "ok   $n"; ok=$((ok+1))
   else echo "FAIL $n: want $want got $got: $(head -1 "$d/qerr")"; failed=$((failed+1)); fi

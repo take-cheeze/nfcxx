@@ -24,13 +24,14 @@ module CiScope
   FULL_JOBS = %w[test arm-test borrowck-gate].freeze
   # The macOS arm64 suites: with the general suites on main and manual runs; on a pull request only for a change to what is
   # particular to macOS there (macos?), because hosted macOS runners are scarce (docs/notes/ci-scope-selection.md). Paths:
-  # what the job builds (EDG and QBE), the driver's host and platform code, and the suites it runs.
+  # what the job builds (EDG, QBE and the JIT), the driver's host and platform code, and the suites it runs.
   MACOS_JOBS = %w[macos-suites].freeze
-  MACOS = %r{\A(?:3rd/(?:edg|qbe)\z|scripts/setup-(?:edg|qbe|pathb)\.sh\z|scripts/qbe-[^/]*\.patch\z|
+  MACOS = %r{\A(?:3rd/(?:edg|qbe|mir|sljit)\z|scripts/setup-(?:edg|qbe|qbe-mir|pathb)\.sh\z|scripts/qbe-[^/]*\.patch\z|
     be/nfcxx_ldrt\.c\z|nfcxx\z|
     scripts/(?:nfcxx-(?:body|host-cflags|host-libs|gcc-plan|freestanding|freestanding-setup)|gcc-cc|host-sys|
       pathb-(?:ldrt|x87-thunks))\.rb\z|
     tools/pathb-cg/a64|tests/pathb-cg/apple|
+    tools/qbe-mir/(?!.*-(?:x86_64|riscv64|elf)\.)|tests/qbe-mir/|
     tests/(?:run\.sh\z|(?:builtins|trace|c|cxx-driver|lib|target)/))}nx
   # Elsewhere in what the job reads, a changed line that names macOS (the Mach-O branch of an emitter, the job itself).
   MACOS_WORD = /darwin|macos|__APPLE__|mach-o/in

@@ -9,6 +9,7 @@
 #   qmdir        its build directory
 #   qmos         the host system (Linux, Darwin)
 #   qmexec       the words that run one of its programs (empty for the host's, or the emulator)
+#                (bash 3.2, macOS's, takes an empty array for an unset one: ${qmexec[@]+"${qmexec[@]}"})
 #   CC, CXX      its compilers (exported)
 #   qmexp        its list of tests not expected to pass (tests/qbe-mir/expected, or expected-<arch>)
 #   qmpb, qmil   Path B's IL for it: env arguments for nfcxx (the first four words) and pathb-ssa-build, and the
