@@ -9,6 +9,8 @@ frontend (`~/layerprof/mtg` on the Metis host: `lower.py` and the `Emitter` of `
 | `targets/metis_nd.rb` | dense C-order arrays with numpy's dtypes, float32 / float18 rounding, Python float `repr`, the blob files |
 | `targets/metis_lower.rb` | graph -> Metis IR: channel layout (64-channel blocks), swICR stem with the maxpool border, fused residual, offset storage, stem bias, MVM bias row |
 | `targets/metis_emit.rb` | IR -> program: segments by spatial size (batch 1 / B28 / HALF / BB), buffer homes, weight packing (`pack_weight`, swICR stem, block-diagonal depthwise, bias rows, residual identity tiles) |
+| `targets/metis_stream.rb` | IR -> the core's task stream, without AxScript and alto (`--axm`, see "Task streams") |
+| `targets/metis_{tasks,dpu,kernel_c}.rb`, `targets/stored_zip.rb` | what that shares with `tools/metis-llm/plamo3/taskstream`: the stream's words, DPU programs, the C around a stream, the container |
 | `metis_gen.rb` | the CLI (`--compare` checks against the Python generator) |
 
 ## Pipeline
@@ -25,6 +27,46 @@ metis_rb.py OUT [REF.pkl]  <-----------------------
 What stays in Python: model definition, calibration / quantization, tracing (tinygrad, torch), the device op wrappers
 (`fused_conv.py` subclasses SDK compiler classes), compiling (`axelera.compiler`), the runtime, and the bit-exact
 tinygrad executor of the IR (`exec_tg.py`).
+
+## Task streams
+
+    ruby scripts/uopgen/metis_gen.rb DIR OUT --axm=OUT/model.axm --axkernelcc=VENV/bin/axkernelcc
+
+writes the finished model. Of the SDK only `axkernelcc` (a native C compiler) is used: no Python, no alto. `metis_stream.rb` takes the
+same lowered IR, segments and weight packing as the AxScript emitter and differs in what it does with them:
+
+- **No copies.** An operation writes where its result has to be: a residual's slot, a concat's part, an image's place in the
+  next segment's batch. alto's program gathers batches in L2 and copies them back.
+- **Weights ahead.** A step's weights, scales and biases are one blob in the order the core reads them, on its way from DDR while
+  the step before computes. So is the next image.
+- **L1** is allocated from the steps each buffer is live in. Where it is short, the biggest blobs lose their head start; if
+  that is not enough, the smaller batches of `--fallbacks` are tried in turn.
+
+On the card (h8, 2026-12-25, power limiter off, both builds on the same day), all outputs bit-exact with `exec_tg` on the IR
+(8 to 32 images):
+
+| model | us/image (1 core): alto | ours | images/s (4 cores): alto | ours |
+|---|---|---|---|---|
+| ResNet-18 | 872 | 573 | 3631 | 5172 |
+| ResNet-50 | 1902 | 1444 | 1761 | 2090 |
+| MobileNetV2 | 1952 | 1480 | 1858 | 2410 |
+| MobileNetV3-Small | 1347 | 886 | 2299 | 2932 |
+
+Also bit-exact, not timed against alto: TinyNet, UNet, TinyDet, YOLOv8-like, ResNeXt-50 (random weights), and SegNet and RsNet
+without their `resize`. **Not supported:** `resize` by other than integer factors, and `attn`; the generator says so, and
+`net_src.py` with alto is the way for those.
+
+What the hardware does and the SDK does not say:
+
+- An IFD command walks at most 4 dims. A read outside a dim's range gives `pad_val`, but not outside the last (vector) dim's: there
+  it reads whatever is there. The -128 word of an MVM bias row therefore needs a dummy last dim of one word, and a 1x1 kernel's batch
+  has to be folded into its rows.
+- The IAU's registers live from one command to the next, so a sum too long for its memory is a loop between two short programs.
+- DPU opcode 9 is `min`.
+
+`tests/uop/metis/test_metis_stream.rb` runs generated streams in an interpreter with these rules (`metis_sim.rb`) and compares every
+output with the IR evaluated directly. It has no notion of time, and its lookup table is only the same on both sides, not the
+hardware's.
 
 ## Formats
 
