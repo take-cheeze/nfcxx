@@ -7,6 +7,7 @@ changes together with the code generator and runtime it drives:
 |---|---|---|
 | `hexagon/` | `onnx-remote-hexagon-worker` | `tghx-<arch>` programs from `scripts/uopgen/targets/dsp_graph.rb` on a Snapdragon cDSP (FastRPC) |
 | `axcl/` | `onnx-remote-axcl-worker` | `.axmodel` files on an AX8850 card through AXCL |
+| `../metis-llm/plamo3/` | `plamo3_serve serve` | PLaMo 3 on an Axelera Metis: whole requests (`generate`), not graphs (its README) |
 
 **What stays in onnxsim** (onnxsim/onnxsim, `tools/onnx-remote`): the wire protocol and everything that is not one device's —
 the transport, the clients, `onnx-remote-compiler`, the reference / ORT / mock workers, the gRPC, ROS2 and DORA gateways and the
@@ -18,5 +19,6 @@ onnxsim's `python/worker_conformance.py HOST PORT` checks a running worker again
 the onnxsim commit in its `PIN`, and `check.sh` there compares them with that commit. The Python client the scripts here use is
 `tools/hexagon-llm/common/onnx_remote_client.py` (onnxsim's, kept in step).
 
-`check.sh` runs the host checks CI runs (`.github/workflows/hexagon.yml`, uop-hexagon): both workers compile against their SDK
-declaration stubs, the Hexagon stub declares every method of the IDL `dsp_graph.rb` emits, and the transport matches its pin.
+`check.sh` runs the host checks CI runs (`.github/workflows/hexagon.yml`, uop-hexagon): the two workers here compile against their SDK
+declaration stubs, the Hexagon stub declares every method of the IDL `dsp_graph.rb` emits, `plamo3_serve` answers alike however
+its requests are batched (on a fake card), and the transport matches its pin.

@@ -444,12 +444,20 @@ void FnCtx::float_to_int(const std::string &dest, const Ty &ty, const std::strin
 void FnCtx::canon(const std::string &dest, const Ty &t) {
   if (!(t.kind == "int" && (t.size == 1 || t.size == 2) && !t.is_bool)) return;
   int bits = t.size * 8;
+  if (canonical_ == dest) {
+    canonical_.clear();
+    return;
+  }
   // a load of the type's width and signedness extends the value already (ld.s16 of a 2-byte int, say)
   if (!lines.empty()) {
     const std::string &l = lines.back();
     const size_t i = l.find_first_not_of(' ');
     if (i != std::string::npos && l.compare(i, 3, "ld.") == 0 &&
         l.find(std::string(".") + (t.is_signed ? "s" : "u") + std::to_string(bits) + " " + dest + ",") != std::string::npos)
+      return;
+    // so does the conversion of a 16-bit register of its signedness (a half's bits)
+    if (i != std::string::npos && l.compare(i, 4, "cvt.") == 0 &&
+        l.find(std::string("cvt.") + (t.is_signed ? "s32.s16 " : "u32.u16 ") + dest + ",") != std::string::npos && bits == 16)
       return;
   }
   if (t.is_signed) {

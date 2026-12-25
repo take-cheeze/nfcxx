@@ -18,6 +18,7 @@ Launch kinds (one xclbin; core programs read their loop counts from the first pi
   rows_<shape>: one matrix for 8 tokens (prompt and verify passes; see kernels/chain.cc), so that the decoder never
          switches between hardware contexts (~4 ms each way)
 """
+import shutil
 from pathlib import Path
 import numpy as np
 import aie.iron as iron
@@ -456,7 +457,8 @@ def build(bdir, kinds=None):
     patch.npz: the instruction words that encode the cache parameters (KVP0), linear in each"""
     for kind in kinds or list(KINDS) + [f"rows_{s}" for s in SHAPES]:
         out = Path(bdir) / kind
-        out.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(out, ignore_errors=True)  # IRON keeps the kernels' objects there when only their source changed
+        out.mkdir(parents=True)
         chain.specialize(**_spec(kind)).compile(xclbin_path=out / "final.xclbin", inst_path=out / "insts.bin")
         if kind in PATCHED:
             derive_patch(out, kind)

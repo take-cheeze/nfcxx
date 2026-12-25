@@ -427,8 +427,12 @@ module PathbLto
     # A command that is the linker itself (ld -m elf_i386 ..., the 32-bit x86 target's free-standing links) takes the options
     # as they are; a compiler driver passes them on.
     opts = ["--trace", "-Map=#{map}", "--defsym=__nfcxx_slim_object_link_with_flto=0"]
+    # (the device code's symbol, scripts/pathb-lto-cuda.rb: while that step looks for its units, nothing defines it)
+    # The command's compiler can be scripts/gcc-cc.rb, which has that step too: not in this link.
+    device = File.basename(dir) == "cu-trace"
+    opts << "--defsym=__nfcxx_cuda_link_with_flto=0" if device
     opts = opts.map { |o| "-Wl,#{o}" } unless raw_linker?(cmd)
-    text, st = Open3.capture2e(*probe, *opts)
+    text, st = Open3.capture2e(device ? { "NFCXX_LTO_DEVICE" => "0" } : {}, *probe, *opts)
     return nil unless st.success? && File.file?(map)
     files = {}
     text.each_line do |l|
@@ -866,7 +870,16 @@ module PathbLto
     why
   end
 
+  # CMD with the object of the device code that this link compiles (.cu units, docs/notes/cuda-lto.md), or nil when that failed
+  def with_device_code(cmd, dir)
+    require_relative "pathb-lto-cuda"
+    PathbLtoCuda.add(cmd, dir)
+  end
+
   def rewrite(cmd, dir)
+    FileUtils.mkdir_p(dir)
+    cmd = with_device_code(cmd, dir)
+    return nil unless cmd
     @mingw = mingw?(cmd)
     @prefix = cross_prefix(cmd)
     @apple = apple?(cmd)

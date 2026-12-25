@@ -32,6 +32,7 @@ static void fetchClosure(Value **a, Pos p, Value &o) {
     throw EvalError("attribute 'inputAddressed' is set to true, but 'toPath' is also set. Please remove one of them", p);
   if (!startsWith(*url, "http://") && !startsWith(*url, "https://")) throw EvalError("'fetchClosure' only supports http:// and https:// stores", p);
   if (url->find('?') != Str::npos) throw EvalError("'fetchClosure' does not support URL query parameters (in '" + *url + "')", p);
+  checkUri(*url);
   while (endsWith(*url, "/")) url->pop_back();
 
   // the result of rewriting is known by its contents, so it is compared with what the expression says, and nobody's signature is needed

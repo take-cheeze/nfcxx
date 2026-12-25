@@ -13,7 +13,14 @@ def talk(port)
     p s.eof?, s.closed?
   end
   s = TCPSocket.new("localhost", port)
+  p s.wait(IO::READABLE, 5), s.wait(IO::WRITABLE, 1), s.wait(IO::WRITABLE | IO::PRIORITY, 1)
   p s.gets
+  # another socket object of the descriptor, which does not own it (pg's of a libpq connection)
+  other = BasicSocket.for_fd(s.fileno)
+  other.autoclose = false
+  p other.class, other.close, other.closed?
+  p s.gets
+  p s.wait(IO::READABLE, 0.01), s.wait(0.01)
   s.close
   p s.closed?
   begin

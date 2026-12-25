@@ -3306,6 +3306,7 @@ SNIPPETS = [
   "def f(a)\n  return *a\nend",
   "a = [1]\nfor i in a\n  puts i\nend",
   "for i in [1, 2]\n  puts i\nend",
+  "for e in %w[a b\n    c]\n  p e\nend\nfor x in [\"a\", \"b\",\n    \"c\"]\n  p x\nend",
   "def f(a)\n  for i in a\n    foo(i)\n  end\nend",
   "def f(a)\n  s = 0\n  for i in a\n    s += i\n  end\n  s\nend",
   "x = 0\nfor i in 1..3\n  x = x + i\n  y = i * 2\nend\np x, y",

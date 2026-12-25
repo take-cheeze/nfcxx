@@ -7,12 +7,15 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <link.h>
+#include <linux/dma-heap.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 struct xfer {  // the driver's struct dmabuf_xfer (axl-aipu-dmabuf.h)
@@ -88,6 +91,30 @@ uint64_t cd_watched() {
   watching = 0;
   dl_iterate_phdr(patch, (void *)ioctl);
   return watch_phy;
+}
+// The first of the cards' device files (not the links beside them); how many there are.
+int cd_device(char *path, size_t size) {
+  glob_t g;
+  int n = 0;
+  if (glob("/dev/metis-*", 0, nullptr, &g)) return 0;
+  for (size_t k = 0; k < g.gl_pathc; k++) {
+    struct stat st;
+    if (lstat(g.gl_pathv[k], &st) || !S_ISCHR(st.st_mode) || strlen(g.gl_pathv[k]) >= size) continue;
+    if (!n++) strcpy(path, g.gl_pathv[k]);
+  }
+  globfree(&g);
+  return n;
+}
+// A dmabuf of at least `size` bytes (the SDK's DmaBufAllocator), or -errno.
+int cd_alloc(size_t size) {
+  int heap = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
+  if (heap < 0) return -errno;
+  struct dma_heap_allocation_data a = {};
+  a.len = (size + 4095) & ~(size_t)4095;
+  a.fd_flags = O_RDWR | O_CLOEXEC;
+  int r = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &a) < 0 ? -errno : (int)a.fd;
+  close(heap);
+  return r;
 }
 // A device file with the dmabuf attached, or -errno.
 int cd_open(const char *dev, int dmabuf) {

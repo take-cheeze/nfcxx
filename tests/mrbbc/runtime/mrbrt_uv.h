@@ -58,6 +58,7 @@ int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid);
 int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status);
 int mrbbc_uv_getpid(void);
 int mrbbc_uv_symlink(const char *from, const char *to);
+int mrbbc_uv_link(const char *from, const char *to);
 int mrbbc_uv_writable_dir(const char *path);   /* 1: a directory files can be made in */
 int mrbbc_uv_mkdtemp(char *tmpl);              /* mkdtemp(3): the XXXXXX of tmpl is filled in */
 /* this process becomes the command (cwd, out_fd, err_fd, env, file and args of OPTS); returns the error when it cannot */
@@ -88,6 +89,12 @@ long mrbbc_uv_recv(int fd, char *data, long size);
 long mrbbc_uv_send(int fd, const char *data, long size);
 int mrbbc_uv_wait(int fd, int writing, double timeout); /* 1 ready, 0 timed out */
 int mrbbc_uv_setsockopt(int fd, int level, int option, int value);
+/* Pipes and a child on them (IO.pipe and Open3.popen3 of closed_world_prelude.rb): recv and send above take a pipe too. The
+ * child gets fds[0..2] (-1: the parent's own), and is waited for by its pid: poll gives its raw wait status, or -EAGAIN. */
+int mrbbc_uv_sock_pipe(int fds[2]);
+int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd);
+int mrbbc_uv_waitpid(int pid, int *raw);
+int mrbbc_uv_kill(int pid, int sig);
 const char *mrbbc_uv_error_name(int code);
 int mrbbc_uv_errno_known(const char *name);
 #endif

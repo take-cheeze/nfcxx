@@ -185,7 +185,7 @@ struct VSet {
 
 struct RCompiler {
   RegexProg& P;
-  const std::u16string& s;
+  std::u16string_view s;
   std::size_t i = 0;
   bool u;
   bool back = false;
@@ -200,7 +200,7 @@ struct RCompiler {
   int disjunctions = 0;
   int depth = 0;
 
-  RCompiler(RegexProg& p, const std::u16string& pat) : P(p), s(pat), u(p.unicode) {}
+  RCompiler(RegexProg& p, std::u16string_view pat) : P(p), s(pat), u(p.unicode) {}
 
   void fail(const std::string& m) {
     if (err.empty()) err = m;
@@ -1016,13 +1016,13 @@ struct RCompiler {
 
 struct Matcher {
   const RegexProg& P;
-  const std::u16string& s;
+  std::u16string_view s;
   std::vector<int>& caps;
   std::vector<int>&loops, &loop_pos;
   UndoStack& stack;
   long steps = 0;
 
-  Matcher(RegexProg& p, const std::u16string& str, std::vector<int>& c) : P(p), s(str), caps(c), loops(p.loops), loop_pos(p.loop_pos), stack(p.stack) { reset(); }
+  Matcher(RegexProg& p, std::u16string_view str, std::vector<int>& c) : P(p), s(str), caps(c), loops(p.loops), loop_pos(p.loop_pos), stack(p.stack) { reset(); }
   void reset() {
     loops.assign(P.nloops, 0);
     loop_pos.assign(P.nloops, -1);
@@ -1403,7 +1403,7 @@ static void span_follow(RegexProg& p) {
   }
 }
 
-RegexProg* regex_compile(const std::u16string& pattern, const std::u16string& flags, std::string& err) {
+RegexProg* regex_compile(std::u16string_view pattern, std::u16string_view flags, std::string& err) {
   std::unique_ptr<RegexProg> p(new RegexProg);
   bool seen[128] = {false};
   for (char16_t f : flags) {
@@ -1451,8 +1451,8 @@ void regex_free(RegexProg* p) {
 }
 
 // REGEX_CACHE: a literal in a loop, or new RegExp(the same text), is compiled once.
-RegexProg* StateImpl::regex_cached(const std::u16string& pattern, const std::u16string& flags, std::string& err) {
-  std::u16string key = flags;
+RegexProg* StateImpl::regex_cached(std::u16string_view pattern, std::u16string_view flags, std::string& err) {
+  std::u16string key(flags);
   key += u'/';
   key += pattern;
   auto it = regex_cache.find(key);
@@ -1476,7 +1476,7 @@ int regex_groups(const RegexProg* p) { return p->ngroups; }
 const std::vector<std::pair<std::u16string, int>>& regex_names(const RegexProg* p) { return p->names; }
 
 // The first match at or after FROM (at FROM only when STICKY). Positions that FIRST_SET rules out are not tried.
-bool regex_search(RegexProg* p, const std::u16string& s, std::size_t from, bool sticky, std::vector<int>& caps) {
+bool regex_search(RegexProg* p, std::u16string_view s, std::size_t from, bool sticky, std::vector<int>& caps) {
   std::size_t n = s.size();
   caps.assign(p->ngroups * 2, -1);
   Matcher M(*p, s, caps);
@@ -1641,7 +1641,7 @@ static bool exec_find(StateImpl& I, Value rx, RegexObj* r, Str* str, std::vector
   }
   bool global = r->prog->global, sticky = r->prog->sticky;
   if (!global && !sticky) last = 0;
-  const std::u16string& s = str->s;
+  std::u16string_view s = str->s;
   if (r->prog->unicode && last > 0 && last < static_cast<double>(s.size())) {  // inside a pair: the match starts at the pair
     std::size_t at = static_cast<std::size_t>(last);
     if (s[at] >= 0xdc00 && s[at] < 0xe000 && s[at - 1] >= 0xd800 && s[at - 1] < 0xdc00) last--;
@@ -1661,7 +1661,7 @@ static bool exec_find(StateImpl& I, Value rx, RegexObj* r, Str* str, std::vector
 
 // The match array of CAPS.
 static Value exec_result(StateImpl& I, RegexObj* r, Str* str, const std::vector<int>& caps) {
-  const std::u16string& s = str->s;
+  std::u16string_view s = str->s;
   bool indices = r->prog->indices;
   int n = regex_groups(r->prog);
   Array* res = I.new_array(n);
@@ -1729,7 +1729,7 @@ FN(regexp_flag) {
     // The source as it could be written between slashes.
     std::u16string out;
     bool in_class = false;
-    const std::u16string& s = r->source->s;
+    std::u16string_view s = r->source->s;
     for (std::size_t i = 0; i < s.size(); i++) {
       char16_t c = s[i];
       if (c == '\\' && i + 1 < s.size()) {
@@ -1816,7 +1816,7 @@ static RegexObj* pristine(StateImpl& I, Value v) {
 }
 
 // Where the search after an empty match at AT begins: one character on.
-static std::size_t past(const RegexProg* p, const std::u16string& s, std::size_t at) {
+static std::size_t past(const RegexProg* p, std::u16string_view s, std::size_t at) {
   return p->unicode && at + 1 < s.size() && s[at] >= 0xd800 && s[at] < 0xdc00 && s[at + 1] >= 0xdc00 && s[at + 1] < 0xe000 ? at + 2 : at + 1;
 }
 
@@ -1830,7 +1830,7 @@ static bool each_match(StateImpl& I, Value rx, RegexObj* r, Str* str, F each) {
     if (found) each(caps);
     return true;
   }
-  const std::u16string& s = str->s;
+  std::u16string_view s = str->s;
   for (std::size_t at = 0; at <= s.size() && regex_search(r->prog, s, at, r->prog->sticky, caps);) {
     remember(I, str, caps);
     each(caps);
@@ -1842,7 +1842,7 @@ static bool each_match(StateImpl& I, Value rx, RegexObj* r, Str* str, F each) {
 }
 
 // GetSubstitution for the match CAPS, appended to OUT.
-static void substitute(const RegexProg* p, const std::u16string& s, const std::vector<int>& caps, const std::u16string& with, std::u16string& out) {
+static void substitute(const RegexProg* p, std::u16string_view s, const std::vector<int>& caps, std::u16string_view with, std::u16string& out) {
   int m = p->ngroups - 1;
   auto group = [&](int g) {
     if (caps[g * 2] >= 0 && caps[g * 2 + 1] >= 0) out.append(s, caps[g * 2], caps[g * 2 + 1] - caps[g * 2]);
@@ -1870,7 +1870,7 @@ static void substitute(const RegexProg* p, const std::u16string& s, const std::v
         out.push_back('$');
         continue;
       }
-      std::u16string name = with.substr(i + 2, close - i - 2);
+      std::u16string_view name = with.substr(i + 2, close - i - 2);
       for (auto& nm : p->names)
         if (nm.first == name) group(nm.second);
       i = close;
@@ -1889,7 +1889,7 @@ FN(regexp_run) {
   if (!r) return NRes::ret(Value());
   int op = static_cast<int>(a[0].n);
   Str* str = as_str(a[2]);
-  const std::u16string& s = str->s;
+  std::u16string_view s = str->s;
   auto text = [&](const std::vector<int>& caps, int g) { return caps[g * 2] < 0 || caps[g * 2 + 1] < 0 ? Value() : sv(I.new_str(s.substr(caps[g * 2], caps[g * 2 + 1] - caps[g * 2]))); };
   if (op == 0) {
     std::vector<int> caps;
@@ -1903,7 +1903,7 @@ FN(regexp_run) {
     return NRes::ret(out->elems.empty() ? Value::null() : ov(out));
   }
   if (op == 1) {
-    const std::u16string& with = as_str(a[3])->s;
+    std::u16string_view with = as_str(a[3])->s;
     bool plain = with.find(u'$') == std::u16string::npos, any = false, big = false;
     std::u16string out;
     std::size_t next = 0;
@@ -1943,7 +1943,7 @@ FN(regexp_split) {
   RegexObj* r = pristine(I, a[0]);
   if (!r) return NRes::ret(Value());
   Str* str = as_str(a[1]);
-  const std::u16string& s = str->s;
+  std::u16string_view s = str->s;
   double lim = a[2].n;
   Array* out = I.new_array(0);
   std::vector<int> caps;

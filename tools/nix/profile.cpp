@@ -63,6 +63,11 @@ void Profile::switchTo(int number) {
     sysErr("creating symlink '" + path + "'");
   writeCommands();
 }
+void addToProfile(const Str &at, const Str &path) {
+  Profile p(at);
+  PathLock lock(p.path);
+  p.add(path);
+}
 void Profile::add(const Str &storePath) {
   if (exists(path) && !isLink(path)) throw Error("the profile '" + path + "' is not a symbolic link");
   auto all = generations();

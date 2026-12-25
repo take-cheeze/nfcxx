@@ -24,6 +24,7 @@ covers say so.
 | [bc2cpp-migration.md](notes/bc2cpp-migration.md) | Moving rpg-maker-clone's bc2cpp compiler and its checks here: the first step (optcarrot compiled by a pinned bc2cpp, checksum and speedup over the interpreter), how a world such as the mruby scripts is added, and the plan (what moves, the coupling to cut first, phases, risks, open decisions). `tests/bc2cpp/run_optcarrot.sh`. |
 | [bc2cpp-cache-keys.md](notes/bc2cpp-cache-keys.md) | Audit of bc2cpp's cache keys (the scan cache, the decoded-tree cache, the self-generation fingerprint, the singleton table and the stamps) against what changes their results: the table of key, covered inputs, missed inputs and action; the toolchain (Ruby, Prism, RBS) and tool sources now in the keys; the residual in-process memos. `scripts/bc2cpp/scan_cache_check.rb`. |
 | [pathb-lto.md](notes/pathb-lto.md) | `-flto` on Path B: a compile stores the unit's IR in its object, the link merges the units into one module (`scripts/pathb-lto-merge.rb`) and compiles it again, so the inliner works across units; what is merged, what is left out, what is not done (internalization, archives), one measurement. `tests/lto/run.sh`. |
+| [cuda-lto.md](notes/cuda-lto.md) | `-flto` for the device code of `.cu` files: kernels that call `__device__` functions of other units, compiled at the link from the device IR in the objects (`scripts/pathb-lto-cuda.rb`); device variables, archives, the separate device link, the cache, what is not done. `tests/cuda/lto/run.sh`. |
 | [cxx-driver.md](notes/cxx-driver.md) | `nfcxx` as `CXX` for CMake and mruby: the driver options accepted (`find_package(Torch)`'s `--no-as-needed` spans, CMake 4's linker dependency file), and the rpg-maker-clone desktop build's remaining blockers. |
 | [sqlite.md](notes/sqlite.md) | SQLite 3.54.1 built with nfcc (`scripts/setup-sqlite.sh`) and `lib/sqlcache`, a TTL key-value cache on it. `tests/sqlite/run.sh`. |
 | [zstd.md](notes/zstd.md) | zstd 1.5.7 built with nfcc (`scripts/setup-zstd.rb`) into `build/zstd/<backend>`; `nfcxx nix` links the gcc build. |
@@ -217,6 +218,7 @@ These notes moved from onnxsim `docs/` with the device work they describe (Axera
 | [q8b-ort-qnn-hmx-survey.md](notes/q8b-ort-qnn-hmx-survey.md) | ORT-QNN HTP/HMX survey for Radxa Dragon Q8B |
 | [qwen-drive-ax650n-feasibility.md](notes/qwen-drive-ax650n-feasibility.md) | Does Qwen/Qwen-Drive-1.0-4B fit the AX650N? |
 | [tvm-hexagon-conv-transpose-handoff.md](notes/tvm-hexagon-conv-transpose-handoff.md) | TVM Hexagon ConvTranspose handoff |
+| [uop-xdna-chain.md](notes/uop-xdna-chain.md) | Planner of multi-row transformer launches on XDNA2 (op list -> buffers, op table, DDR transfers) |
 | [xdna-runtime-without-iron.md](notes/xdna-runtime-without-iron.md) | Running XDNA artifacts without MLIR-AIE at runtime |
 | [xdna-subgraph-dispatch.md](notes/xdna-subgraph-dispatch.md) | XDNA subgraph dispatch investigation |
 | [xdna-vitis-ai-inspection.md](notes/xdna-vitis-ai-inspection.md) | How Vitis AI / Ryzen AI 1.8 runs the quicktest ResNet-50 on Strix Halo XDNA2 (~1.55 ms) |

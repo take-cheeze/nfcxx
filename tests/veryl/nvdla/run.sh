@@ -30,9 +30,9 @@ module() { # name, kernels at a time, source, layers
 
 # Each changes one thing: name, what, to what.
 changes=(
-  'half|acc##N + round##N|acc##N + 0'
+  'half|whole##N + round##N|whole##N + 0'
   'round|(magnitude##N + 1)|(magnitude##N + 0)'
-  'sign|acc##N < 0 ? half_below|false ? half_below'
+  'sign|whole##N < 0 ? half_below|false ? half_below'
   'padding|inside ? v##L : pad|inside ? v##L : 0'
   'saturate|> 128 ? -128|> 127 ? -127'
   'wide-high|INT32_MIN : INT32_MAX;|INT32_MIN : 0;'
@@ -49,6 +49,17 @@ changes=(
   'first-out|to_surface = first_out|to_surface = 0'
   'weight-row|wt = weight_row|wt = 0'
 )
+wide_changes=( # with 4 kernels at a time
+  'wide-late|high2 ? late##N|false ? late##N'
+  'wide-to|high ? to1 + 4|false ? to1 + 4'
+  'wide-operand|high ? k1 + 4|false ? k1 + 4'
+  'wide-last|done && !high|done'
+  'wide-step|eight ? 1 :|false ? 1 :'
+  'int4|nibbles = eight && !depthwise|nibbles = false'
+  'int4-low|w4##N##L >> 4|w##N##L >> 4'
+  'int4-high|(w##N##L >> 4)|((w##N##L >> 4) & 15)'
+  'wide-rest|rest = kernels - at_once|rest = kernels - KERNELS'
+)
 pids=() names=()
 start() { # name, command...
   local name=$1; shift
@@ -56,13 +67,16 @@ start() { # name, command...
   pids+=($!) names+=("$name")
 }
 for n in 1 2 4; do start host$n host host$n $n "$here/conv.cpp"; done
-for change in "${changes[@]}"; do
-  IFS='|' read -r name from to <<<"$change"
+change_one() { # kernels at a time, change
+  local name from to source
+  IFS='|' read -r name from to <<<"$2"
   source=$(<"$here/conv.cpp")
   printf '%s\n' "${source/"$from"/"$to"}" >"$tmp/$name.cpp"
   ! cmp -s "$here/conv.cpp" "$tmp/$name.cpp" || { echo "FAIL: nothing to change for $name"; exit 1; }
-  start "not-$name" host "not-$name" 1 "$tmp/$name.cpp"
-done
+  start "not-$name" host "not-$name" $1 "$tmp/$name.cpp"
+}
+for change in "${changes[@]}"; do change_one 1 "$change"; done
+for change in "${wide_changes[@]}"; do change_one 4 "$change"; done
 hardware=1
 for need in "$root/build/pathb/cmake/bin/cpfe" "$veryl"; do [ -x "$need" ] || { echo "skip the modules: no $need"; hardware=0; }; done
 command -v verilator >/dev/null || { echo "skip the modules: no verilator"; hardware=0; }
@@ -76,8 +90,8 @@ for i in "${!pids[@]}"; do
   wait "${pids[$i]}" || result=$?
   last=$(tail -n 1 "$tmp/$name.out")
   case $name in
-    not-*) # it has to fail, and by a wrong output
-      if [ $result != 0 ] && [[ $last == "FAIL: "*" is "*", not "* ]]; then echo "ok: $name is found"
+    not-*) # it has to fail, and by a wrong output or one too many
+      if [ $result != 0 ] && [[ $last == "FAIL: "*" is "*", not "* || $last == "FAIL: wrote out["* ]]; then echo "ok: $name is found"
       else echo "FAIL: $name: $last"; status=1; fi ;;
     *) echo "$name: $last"; [ $result = 0 ] || { cat "$tmp/$name.out"; status=1; } ;;
   esac

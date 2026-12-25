@@ -223,13 +223,26 @@ static inline __half __int2half_rn(int i) { return __float2half((float)i); }
 )NFCXX"},
 {"__half2int_rz", R"NFCXX(static inline int __half2int_rz(__half h) { return (int)__half2float(h); }
 )NFCXX"},
-{"__hgt", R"NFCXX(static inline int __hgt(__half a, __half b) { return __half2float(a) > __half2float(b); }
+{"__hgt", R"NFCXX(extern "C" bool __nfcxx_hgt(unsigned short, unsigned short);
+static inline bool __hgt(__half a, __half b) { return __nfcxx_hgt(a.x, b.x); }
 )NFCXX"},
-{"__hlt", R"NFCXX(static inline int __hlt(__half a, __half b) { return __half2float(a) < __half2float(b); }
+{"__hlt", R"NFCXX(extern "C" bool __nfcxx_hlt(unsigned short, unsigned short);
+static inline bool __hlt(__half a, __half b) { return __nfcxx_hlt(a.x, b.x); }
 )NFCXX"},
-{"__hge", R"NFCXX(static inline int __hge(__half a, __half b) { return __half2float(a) >= __half2float(b); }
+{"__hge", R"NFCXX(extern "C" bool __nfcxx_hge(unsigned short, unsigned short);
+static inline bool __hge(__half a, __half b) { return __nfcxx_hge(a.x, b.x); }
 )NFCXX"},
-{"__hle", R"NFCXX(static inline int __hle(__half a, __half b) { return __half2float(a) <= __half2float(b); }
+{"__hle", R"NFCXX(extern "C" bool __nfcxx_hle(unsigned short, unsigned short);
+static inline bool __hle(__half a, __half b) { return __nfcxx_hle(a.x, b.x); }
+)NFCXX"},
+{"__heq", R"NFCXX(extern "C" bool __nfcxx_heq(unsigned short, unsigned short);
+static inline bool __heq(__half a, __half b) { return __nfcxx_heq(a.x, b.x); }
+)NFCXX"},
+{"__hne", R"NFCXX(extern "C" bool __nfcxx_hne(unsigned short, unsigned short);
+static inline bool __hne(__half a, __half b) { return __nfcxx_hne(a.x, b.x); }
+)NFCXX"},
+{"__hmin", R"NFCXX(extern "C" unsigned short __nfcxx_hmin(unsigned short, unsigned short);
+static inline __half __hmin(__half a, __half b) { return __nfcxx_half_from_bits(__nfcxx_hmin(a.x, b.x)); }
 )NFCXX"},
 {"__hmul_rn", R"NFCXX(extern "C" unsigned short __nfcxx_hmul_rn(unsigned short, unsigned short);
 static inline __half __hmul_rn(__half a, __half b) { return __nfcxx_half_from_bits(__nfcxx_hmul_rn(a.x, b.x)); }
@@ -244,9 +257,11 @@ static inline unsigned long atomicExch(unsigned long *p, unsigned long v) { retu
 {"h2rcp", R"NFCXX(static inline float __nfcxx_rcp_approx(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 static inline __half2 h2rcp(__half2 a) { const unsigned u = __nfcxx_h2_bits(a); return __nfcxx_h2_from_bits(__nfcxx_f22h2_rn(__nfcxx_rcp_approx(__nfcxx_h2_lo(u)), __nfcxx_rcp_approx(__nfcxx_h2_hi(u)))); }
 )NFCXX"},
-{"__hneg2", R"NFCXX(static inline __half2 __hneg2(__half2 a) { return __nfcxx_h2_from_bits(__nfcxx_h2_bits(a) ^ 0x80008000u); }
+{"__hneg2", R"NFCXX(extern "C" unsigned __nfcxx_h2neg(unsigned);
+static inline __half2 __hneg2(__half2 a) { return __nfcxx_h2_from_bits(__nfcxx_h2neg(__nfcxx_h2_bits(a))); }
 )NFCXX"},
-{"__habs2", R"NFCXX(static inline __half2 __habs2(__half2 a) { return __nfcxx_h2_from_bits(__nfcxx_h2_bits(a) & 0x7fff7fffu); }
+{"__habs2", R"NFCXX(extern "C" unsigned __nfcxx_h2abs(unsigned);
+static inline __half2 __habs2(__half2 a) { return __nfcxx_h2_from_bits(__nfcxx_h2abs(__nfcxx_h2_bits(a))); }
 )NFCXX"},
 {"__hmin2", R"NFCXX(extern "C" unsigned __nfcxx_h2min(unsigned, unsigned);
 static inline __half2 __hmin2(__half2 a, __half2 b) { return __nfcxx_h2_from_bits(__nfcxx_h2min(__nfcxx_h2_bits(a), __nfcxx_h2_bits(b))); }

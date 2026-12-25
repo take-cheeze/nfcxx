@@ -146,6 +146,9 @@ EDG's `std::bad_alloc::what()` is `""`, libstdc++'s is `"std::bad_alloc"`.
   exception memory block is 256 bytes instead of 8 KB (`EH_INITIAL_MEM_BLOCK_SIZE`; more is allocated and freed as
   needed): a shared object built by QBE reaches its TLS with the initial-exec model, and when it is loaded with `dlopen`
   that TLS comes from the few hundred bytes glibc reserves (`nfcxx -shared`, tests/eval).
+- An exception that `std::current_exception` keeps may live in that 256-byte block, so in the TLS of the thread that threw it: it must not outlive
+  that thread. With a stack from `pthread_attr_setstack` the TLS is on that stack, and unmapping it takes the exception along. Rethrowing it in
+  another thread needs a copy that is made there while the first still runs (`keepThrown` in `lib/ast/nix/nfcast_nix_state.cpp`).
 - Shared objects loaded by a program (`nfcxx -shared`, nfceval snippets) get the shim from the executable, which must be linked by
   `nfcxx` and export its symbols (`-rdynamic`, as nfceval requires); the shared object itself is built without the shim
   (`tests/eval/host.cpp`). A shared object loaded by a program that was not built this way aborts as before.

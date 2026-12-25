@@ -10,8 +10,8 @@
  * Rational has no double; its inspect and its digits past the ninth are NotImplementedError). The zone mode is UTC, a fixed
  * offset (Time.at(x, in: "+09:00"), getlocal("+09:00"): no zone name), or local: the C library's localtime_r and mktime
  * in the process's TZ, the offset and the zone abbreviation read for each instant. Calendar fields of UTC and fixed-offset
- * times are proleptic Gregorian over 64-bit days (days_from_civil). Rational values (subsec, to_r, a Rational argument)
- * are not lowered: the runtime has no Rational. */
+ * times are proleptic Gregorian over 64-bit days (days_from_civil). subsec and to_r are Rationals, and a Rational argument is its
+ * nanoseconds, or an approximation when they are not whole. */
 enum { TM_LOCAL = 0, TM_UTC = 1, TM_FIXED = 2 };
 enum { TF_NS = 0, TF_DY = 1, TF_AP = 2 };
 typedef struct TV { int64_t sec; int32_t nsec; int kind; double fd; } TV;
@@ -173,14 +173,34 @@ static TV tv_of_double(double x) {
   }
 }
 
-/* num_exact: an Integer or a Float as an instant (CRuby's TypeError for anything else) */
+/* a Rational of units of SCALE nanoseconds as an instant */
+static int tv_of_ratio(const MV *v, int64_t scale, TV *out) {
+  int64_t sec = 0;
+  int32_t nsec = 0;
+  double rest = 0;
+  const int k = time_of_ratio(v, scale, &sec, &nsec, &rest);
+  if (k == 0) return 0;
+  if (k < 0) tv_range_fail();
+  *out = tv_ns(sec, nsec);
+  if (k == 2) {
+    *out = tv_approx(sec, (nsec + rest) / 1e9);
+    out->sec = sec;
+    out->nsec = nsec;
+  }
+  return 1;
+}
+
+/* num_exact: an Integer, a Float or a Rational as an instant (CRuby's TypeError for anything else) */
 static TV tv_of_num(const MV *v) {
   char msg[160];
+  TV ratio;
   switch (tag_of(v)) {
     case MRBBC_INT: return tv_ns(int_of(v), 0);
     case MRBBC_FLT: return tv_of_double(flt_of(v));
     case MRBBC_BIG: mrbbc_raise("NotImplementedError", "a Time past 64-bit seconds is not lowered yet");
-    default: break;
+    default:
+      if (tv_of_ratio(v, 1000000000, &ratio)) return ratio;
+      break;
   }
   snprintf(msg, sizeof msg, "can't convert %s into an exact number", class_name(v));
   mrbbc_raise("TypeError", msg);
@@ -449,6 +469,8 @@ static int time_sec_arg(const MV *v, TV *sub) {
 }
 /* the usec argument (Time.utc's seventh): its instant in seconds */
 static TV time_usec_arg(const MV *v) {
+  TV ratio;
+  if (tv_of_ratio(v, 1000, &ratio)) return ratio;
   if (tag_of(v) == MRBBC_STR) return tv_ns(0, time_obj2int64(v) * 1000);
   if (tag_of(v) == MRBBC_INT) {
     int64_t ns;
@@ -600,7 +622,7 @@ static void time_s_at(MV *dst, const MV *argv, long argc, long kw) {
       double ns = flt_of(sub) * (double)scale;
       if (ns == floor(ns) && ns / (double)scale == flt_of(sub) && fabs(ns) < 9e18) s = tv_ns(0, (int64_t)ns);
       else s = tv_of_double(flt_of(sub) * ((double)scale / 1e9));
-    } else {
+    } else if (!tv_of_ratio(sub, scale, &s)) {
       s = tv_of_num(sub);
     }
     v = tv_add(v, s);
@@ -1292,9 +1314,12 @@ RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const c
       if (strcmp(name, "tv_sec") == 0) { mv_fstore(dst, int_value(t->v.sec)); return 1; }
       if (strcmp(name, "subsec") == 0) {
         if (t->v.kind == TF_NS && t->v.nsec == 0) { mv_fstore(dst, int_value(0)); return 1; }
-        mrbbc_raise("NotImplementedError", "Time#subsec is a Rational, which is not lowered yet");
       }
-      if (strcmp(name, "to_r") == 0) mrbbc_raise("NotImplementedError", "Time#to_r is a Rational, which is not lowered yet");
+      if (strcmp(name, "subsec") == 0 || strcmp(name, "to_r") == 0) {
+        if (t->v.kind == TF_AP) mrbbc_raise("NotImplementedError", "the Rational of an inexact Time fraction is not lowered yet");
+        time_ratio(dst, name[0] == 't' ? t->v.sec : 0, t->v.nsec, t->v.kind == TF_DY ? t->v.fd : -1.0);
+        return 1;
+      }
       if (strcmp(name, "utc?") == 0 || strcmp(name, "gmt?") == 0) { mv_fstore(dst, bool_value(t->mode == TM_UTC)); return 1; }
       if (strcmp(name, "to_time") == 0) { mv_fstore(dst, *recv); return 1; }
       if (strcmp(name, "ctime") == 0 || strcmp(name, "asctime") == 0) {

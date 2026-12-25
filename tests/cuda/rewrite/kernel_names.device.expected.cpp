@@ -13,7 +13,7 @@ typedef unsigned long size_t;
 #define __device__
 #define __global__
 #define __host__
-#define __forceinline__
+#define __forceinline__ __attribute__((always_inline))
 #define __align__(n) __attribute__((aligned(n)))
 #define __builtin_align__(n) __attribute__((aligned(n)))
 extern "C" void __nfcxx_syncthreads(void);
@@ -38,10 +38,9 @@ extern "C" unsigned __nfcxx_nctaid_x(void);
 extern "C" unsigned __nfcxx_nctaid_y(void);
 extern "C" unsigned __nfcxx_nctaid_z(void);
 
-#define factor __nfcxx_cvar_e778c3060d3a8d61_factor
-extern "C" {                                                                                                                          
+__attribute__((section(".nv.constant")))                                                                                                                          
                                                                                                              
-int factor;}
+int factor;
 
 namespace a {extern "C" 
 void __nfcxx_k_a_run(int *p) { p[0] = factor; }}

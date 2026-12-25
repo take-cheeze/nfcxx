@@ -1,0 +1,1 @@
+[[:low], [:commands, :low], [:commands, :low], [:base_one, :from_ext, :sub_one], [:sub_one], [:base_one], [:from_ext, :single], [:single], [:single], [], [], [:mine], [:mine], [], false, "the singleton methods of a core class are not lowered yet"]

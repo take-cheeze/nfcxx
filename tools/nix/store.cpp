@@ -1,4 +1,5 @@
 #include "store.hpp"
+#include "storecmd.hpp"
 
 #include <fcntl.h>
 #include <sqlite3.h>
@@ -808,6 +809,14 @@ std::optional<PathInfo> Store::query(const Str &p) {
   return i;
 }
 void Store::registerPaths(const std::vector<PathInfo> &infos, bool again) {
+  static const bool optimise = conf.on("auto-optimise-store");
+  registerAll(infos, again);
+  if (!optimise) return;
+  Strs paths;
+  for (auto &i : infos) paths.push_back(i.path);
+  optimisePaths(paths);
+}
+void Store::registerAll(const std::vector<PathInfo> &infos, bool again) {
   std::lock_guard<std::recursive_mutex> g(mu);
   sql(db, "begin immediate");
   try {
@@ -958,7 +967,12 @@ void installPath(const Str &tmp, const Str &path) {
   struct stat st;
   bool dir = lstat(tmp.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
   if (dir) chmod(tmp.c_str(), 0755);
-  if (rename(tmp.c_str(), path.c_str()) < 0) sysErr("moving '" + tmp + "' to '" + path + "'");
+  if (rename(tmp.c_str(), path.c_str()) < 0) {
+    if (errno != EXDEV) sysErr("moving '" + tmp + "' to '" + path + "'");
+    TmpDir here;   // it was built in the folder that build-dir names
+    copyTree(tmp, here.path + "/x");
+    return installPath(here.path + "/x", path);
+  }
   if (dir) {
     chmod(path.c_str(), 0555);
     timespec t[2] = {{1, 0}, {1, 0}};

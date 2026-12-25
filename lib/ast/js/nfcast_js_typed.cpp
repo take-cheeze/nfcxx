@@ -470,6 +470,12 @@ FN(typed_get) {
   }
 }
 
+bool is_ta_length(Value getter) {
+  if (getter.t != T_OBJ || as_obj(getter)->cls != C_FUNCTION) return false;
+  const Function* f = static_cast<const Function*>(as_obj(getter));
+  return f->fkind == F_NATIVE && f->native == typed_get && which(f->data) == 3;
+}
+
 // The prelude's taLength(x): the length of a typed array that is still in bounds, a TypeError otherwise.
 FN(typed_validate) {
   StateImpl& I = *S.I;

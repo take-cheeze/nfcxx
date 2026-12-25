@@ -77,7 +77,7 @@ AOT_INLINE bool aot_load_int(const Value& v, std::int64_t lo, std::int64_t hi, s
   return static_cast<double>(out) == v.n && (out != 0 || !std::signbit(v.n));
 }
 
-AOT_INLINE bool aot_poll(StateImpl& I) { return !AOT_LIKELY(!(I.gc_pending || I.S.gc_stress)) && I.run_depth == 1; }
+AOT_INLINE bool aot_poll(StateImpl& I) { return !AOT_LIKELY(!I.gc_pending) && I.run_depth == 1; }
 AOT_INLINE Value& aot_cell(Value slot) { return static_cast<Cell*>(slot.p)->v; }
 AOT_INLINE bool aot_seq(StateImpl& I, Value a, Value b) {
   if (a.t != b.t) return false;

@@ -83,8 +83,8 @@ module PathbOmp
     x.each { |y| each_form(y, &blk) }
   end
 
-  # The scope facts of a slot (--ir-scopes) are no use of it.
-  FACTS = %w[decl scope-end].freeze
+  # The scope facts of a slot (--ir-scopes, --ir-fresh) are no use of it.
+  FACTS = %w[decl scope-end life-start life-end].freeze
 
   # without the facts of slots the function does not have
   def drop_facts!(f, code)
@@ -275,8 +275,8 @@ module PathbOmp
         PathbOmp.each_form(c) do |y|
           (y.size - 1).downto(0) do |i|
             z = y[i]
-            next unless z.is_a?(Array) && %w[store store.v copy].include?(z[0]) && flags[z[2]]
-            y.insert(i + 1, ["store", "int", flags[z[2]], %w[const int 1]])
+            next unless z.is_a?(Array) && (to = { "store" => 2, "store.v" => 2, "copy" => 2, "bfstore" => 3, "bfstore.v" => 3 }[z[0]]) && flags[z[to]]
+            y.insert(i + 1, ["store", "int", flags[z[to]], %w[const int 1]])
           end
         end
       end
@@ -406,7 +406,7 @@ module PathbOmp
         else
           s = slots.fetch(a) { raise BadIR, "no slot #{a} in #{f.name}" }
           if elsewhere[a] && !a.start_with?("$\"eh.")
-            return refuse("the variable #{a.delete('$"')} around an OpenMP construct is not in a scope of the function") unless a =~ /\A\$"tmp(\.\d+)?"\z/
+            return refuse("the variable #{a.delete('$"')} around an OpenMP construct is not in a scope of the function") unless a =~ /\A\$"(tmp|__nfcxx_omp_v)(\.\d+)?"\z/
             fields << [a, :copy, s[2], s[3].to_i, s[4].to_i]
           else
             n.slots << s
