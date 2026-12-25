@@ -151,7 +151,8 @@ std::string sig_str(const std::vector<Ty>& sig, Ty ret) {
 // by later declarations, a variable is not), free variables (an upvalue or a global read) and calls through a binding. It holds no
 // pointers into the tree, so everything after its construction can run without the State.
 struct IExpr {
-  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math } k = Const;  // Cond: kids = {c, a, b}; Math: op is a MathOp, kids its arguments
+  // Cond: kids = {c, a, b}; Math: op is a MathOp, kids its arguments; Coal: `a ?? b`, kids = {a, b}
+  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math, Coal } k = Const;
   int id = 0;
   int line = 0;
   int op = 0;
@@ -188,7 +189,9 @@ struct CountSite {
 };
 
 struct FreeVar {
-  int kind;  // 0: upvalue INDEX of the closure, 1: global NAME
+  // 0: upvalue INDEX of the closure, 1: global NAME; of the frame a loop is taken over in, its named vararg `...name`: 3: `name.n`,
+  // 4: `name[INDEX]` (the extra arguments of a frame do not change while it runs, so they are read once, at entry)
+  int kind;
   int idx;
   std::string name;
   Ty ty;     // the type of the value when the unit was built (what the entry guard checks)
@@ -673,6 +676,11 @@ struct Builder {
   }
 
   Value read_binding(int kind, int idx, const std::string& name, bool cell = false) {
+    if (kind == 3 || kind == 4) {  // the named vararg of the frame the loop runs in
+      Frame* fr = U.osr_frame;
+      if (!fr || pi != 0) return Value();
+      return kind == 3 ? Value::integer(fr->nva) : idx >= 1 && idx <= fr->nva ? fr->va[idx - 1] : Value();
+    }
     if (kind == 2) {  // a local of the frame the loop runs in
       Frame* fr = U.osr_frame;
       if (!fr || idx < 0) return Value();
@@ -938,6 +946,45 @@ struct Builder {
         }
         return e;
       }
+      case TV::K_COALESCE: {  // `a ?? b`: a, unless it is nil (only a call that returns nothing is, among what a kernel computes)
+        TierView lv;
+        tier_view(v.kids[0], lv);
+        if (lv.kind != TV::K_CALL) return expr(v.kids[0]);  // a value: b is never evaluated, and need not be something a kernel has
+        IExpr* e = mk_expr(IExpr::Coal, v.line);
+        for (Node* k : v.kids) {
+          IExpr* c = expr(k);
+          if (!c) return nullptr;
+          e->kids.push_back(c);
+        }
+        return e;
+      }
+      case TV::K_TEMP: {  // a hidden slot, bound by a K_BIND before it in the text
+        int var = var_of_slot(v.slot, false, false);
+        if (var < 0) return fail.set("internal: a hidden slot that is not bound"), nullptr;
+        IExpr* e = mk_expr(IExpr::Var, v.line);
+        e->var = var;
+        return e;
+      }
+      case TV::K_BIND:  // (what follows a link is a field, an index or a call of the value: never a kernel's)
+        return fail.set("a link of a safe navigation chain"), nullptr;
+      case TV::K_VAINDEX: {  // `name.n` and `name[k]` of a named vararg: values of the frame, fixed while the loop runs
+        if (!P.osr) return fail.set("a read of a named vararg outside a loop that is taken over"), nullptr;
+        int kind = 3, idx = -1;
+        if (!v.name) {
+          TierView kv;
+          tier_view(v.kids[0], kv);
+          if (kv.kind != TV::K_CONST || kv.k.t != T_INT || kv.k.i < 1 || kv.k.i > 1000000)
+            return fail.set("a read of a named vararg at a key that is not a constant"), nullptr;
+          kind = 4;
+          idx = static_cast<int>(kv.k.i);
+        }
+        Value val = read_binding(kind, idx, std::string());
+        Ty t = free_ty(val, "a vararg");
+        if (t == Y_UNK) return nullptr;
+        IExpr* e = mk_expr(IExpr::Free, v.line);
+        e->fv = free_index(kind, idx, std::string(), t);
+        return e;
+      }
       default: fail.set("an expression the tier does not lower"); return nullptr;
     }
   }
@@ -1062,6 +1109,16 @@ struct Builder {
           if (!e) return nullptr;
           s->exprs.push_back(e);
         }
+        return s;
+      }
+      case TV::K_BIND: {  // as a statement (the key of a compound assignment, evaluated once): a declaration of the hidden slot
+        IStmt* s = mk_stmt(IStmt::Decl, v.line);
+        IExpr* e = expr(v.kids[0]);
+        if (!e) return nullptr;
+        s->exprs.push_back(e);
+        int var = bind_slot(v.slot);
+        if (var < 0) return nullptr;
+        s->vars.push_back(var);
         return s;
       }
       case TV::K_BREAK: return mk_stmt(IStmt::Break, v.line);
@@ -1440,6 +1497,17 @@ struct Infer {
             return Y_UNK;
           default: return Y_F;  // sqrt, sin, cos, tan, asin, acos, atan, exp, log
         }
+      }
+      case IExpr::Coal: {  // `a ?? b`: a value is never nil, so the result is a; a call that returns nothing is nil, and the result b
+        Ty a = ex(I, e->kids[0]), b = ex(I, e->kids[1]);
+        if (a == Y_UNK) return Y_UNK;
+        if (is_val(a)) return a;
+        if (a != Y_V) {
+          bad(I, "the left operand of '??' has no value of a storable type");
+          return Y_UNK;
+        }
+        if (b == Y_UNK || !need_val(I, b, "the right operand of '??'")) return Y_UNK;
+        return b;
       }
       case IExpr::Cond: {  // `c ? a : b`: two numbers (an integer and a float make an N), or two booleans
         cond(I, e->kids[0]);
@@ -1974,6 +2042,11 @@ struct Gen {
         }
       }
       case IExpr::Math: return math(e);
+      case IExpr::Coal: {
+        if (ty(e->kids[0]) != Y_V) return ex(e->kids[0]);  // never nil: the right operand is not evaluated
+        cur += ex(e->kids[0]) + ";\n";  // a call that returns nothing: nil
+        return ex(e->kids[1]);
+      }
       case IExpr::Unary: {
         if (e->op == OPX_NOT) return "(!" + cond(e->kids[0]) + ")";
         std::string a = ex(e->kids[0]);
@@ -3059,6 +3132,11 @@ bool signature(const Value* args, int n, int nparams, std::vector<Ty>& sig) {
 // ================================================================================================================================
 // Reads the binding KIND/IDX/NAME as seen from CL (kind 2: the local in slot IDX of the frame FR, in a Cell if CELL).
 bool lookup(State& S, Closure* cl, Frame* fr, int kind, int idx, const std::string& name, bool cell, Value* out) {
+  if (kind == 3 || kind == 4) {  // the named vararg of the frame: its count, or one of its values (nil past the end)
+    if (!fr) return false;
+    *out = kind == 3 ? Value::integer(fr->nva) : idx >= 1 && idx <= fr->nva ? fr->va[idx - 1] : Value();
+    return true;
+  }
   if (kind == 2) {
     if (!fr || idx < 0) return false;
     const Value& sv = fr->base[idx];
@@ -3137,7 +3215,7 @@ bool bind(State& S, Closure* root, const UnitMeta& m, std::vector<Closure*>& clo
     for (std::size_t j = 0; j < mp.fvs.size(); ++j) {
       const MFree& f = mp.fvs[j];
       Value v;
-      if (!lookup(S, cl, nullptr, f.kind, f.idx, f.name, false, &v) || ty_of_tag(v.t) != f.ty) return false;
+      if (!lookup(S, cl, p == 0 ? fr : nullptr, f.kind, f.idx, f.name, false, &v) || ty_of_tag(v.t) != f.ty) return false;
       nfcr_W* w = &fv[2 * (static_cast<std::size_t>(mp.fvbase) + j)];
       if (f.ty == Y_F) w[0].d = v.d;
       else w[0].i = f.ty == Y_B ? (v.t == T_TRUE ? 1 : 0) : v.i;

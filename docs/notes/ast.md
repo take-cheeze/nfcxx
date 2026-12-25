@@ -410,6 +410,7 @@ A **numeric kernel** is a function whose body has only:
 | reads of upvalues and globals | numbers and booleans, read again at every entry |
 | assignments to upvalues | numbers and booleans; made on copies and written to the upvalues when the run has ended (see "Soundness") |
 | calls of a script function through an upvalue or a global, as an expression or a statement | itself, mutual recursion, other kernels |
+| `x ?? y` (docs/notes/luajit.md) | `x`: a number or a boolean is never nil. `f() ?? y` with `f` returning nothing is the call, then `y` |
 | calls of the math library functions listed in "Native calls" | `math.floor(x)`, `local floor = math.floor ... floor(x)`: run as operations, not as calls |
 
 and nothing else: no tables, strings, closures, varargs, assignments to globals or fields, native functions without a tier
@@ -616,6 +617,9 @@ loop (a function called again, an inner loop run again). Nothing is needed of th
   `#t` or a call of a native function. The test of a `while` is the first thing the compiled loop runs, and a `repeat` starts at its
   body.
 - **What it may contain.** What a kernel may, and a `return` of a number or a boolean (or of nothing) from the function the loop is in.
+  Of a named vararg `...args` of that function: `args.n` and `args[k]` with a constant integer `k`. They are free variables of the
+  loop like an upvalue (`FreeVar` kinds 3 and 4): read from the frame at every takeover, with the kind they had when the loop was
+  compiled as the guard (a nil, past the end, is never compiled).
   A callee may also be a local of the running function (`local function sq`), checked like an upvalue or a global at every entry.
 - **Soundness.** As for a kernel: the compiled loop has no side effects until it ends (it works on copies of the locals and of the
   assigned upvalues), so whatever it assumed and finds untrue is handled by abandoning the run, and **the interpreter goes on from the
@@ -754,6 +758,10 @@ the JIT is off: every loop is refused with the reason "not available on this hos
   or a number as a condition is true or false as Lua says.
 - the math library functions as operations (below, "Math functions"): `math.floor`, `ceil`, `min`, `max`, `abs`, `fmod`,
   `tointeger`, `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log`.
+- the 3.0 syntax (docs/notes/luajit.md, "The tiers"): `x ?? y`; the hidden slot of a compound assignment to a computed key, which is
+  declared where it is bound (a statement) and read as a local; `args.n` and `args[k]` of a named vararg, the second like a table
+  element (`vararg_addr`: the frame is the first word of the run's context, `Frame::va` and `Frame::nva` at offsets taken from the
+  interpreter's layout, as the table's are).
 - statements: `local` with one value for each name, and assignment (also several at once), and the stores of table elements (below).
 - table elements (below): `a[k]` in a condition, and `a[k] = v`, for a table live-in.
 

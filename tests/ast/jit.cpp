@@ -1118,11 +1118,118 @@ static const TabCase tab_cases[] = {
      "for i = 1, 20000 do local k = i % 10 + 1 a[k] += 1 a[1] -= 1 end\n"
      "return a[1], a[2], a[10]",
      TOK},
-    {"compound assignment to an element whose key is computed: the key is bound to a hidden local, which the code does not read",
+    // The hidden slots of the 3.0 syntax (docs/notes/luajit.md, "The tiers"): a compound assignment to a computed key evaluates the
+    // key once into a hidden slot, which the code declares like a local and writes back at a deopt (the interpreter's store reads it).
+    {"compound assignment to an element whose key is computed: the key is bound to a hidden slot",
      "local a = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}\n"
-     "for i = 1, 2000 do a[i % 10 + 1] += 1 end\n"
-     "return a[1], a[10]",
+     "for i = 1, 2000 do a[i % 10 + 1] += 1 a[(i * 7) % 10 + 1] -= i % 3 end\n"
+     "return a[1], a[2], a[10]",
+     TOK},
+    {"a computed key outside the array part: the store is the interpreter's, with the key the code bound",
+     "local a = {0, 0, 0, 0}\n"
+     "for i = 1, 400 do a[i % 6 + 1] = (a[i % 6 + 1] ?? 0) + 1 a[i % 6 + 1] += i end\n"
+     "return a[1], a[4], a[5], a[6]",
+     TDEOPT},
+    {"a compound assignment whose key is a call: the call is made once",
+     "local calls = 0\n"
+     "local function key(i) calls = calls + 1 return i % 4 + 1 end\n"
+     "local a = {0, 0, 0, 0}\n"
+     "local function run() for i = 1, 400 do a[key(i)] += 2 end end\n"
+     "run()\n"
+     "return a[1], a[2], a[3], a[4], calls",
+     TREF},  // (the table is an upvalue of run: not a local of the loop)
+    {"a compound assignment whose key is a call, on a local table",
+     "local calls = 0\n"
+     "local function key(i) calls = calls + 1 return i % 4 + 1 end\n"
+     "local a = {0, 0, 0, 0}\n"
+     "for i = 1, 400 do a[key(i)] += 2 end\n"
+     "return a[1], a[2], a[3], a[4], calls",
+     TOK},
+    // `x ?? y`: a number is never nil, so y is not evaluated; a nil table element gives y (a table with a metatable is left to the
+    // interpreter, whose __index may answer).
+    {"`??` on numbers and on table elements with holes",
+     "local a, n, m, s = {}, 0, 0.0, 0\n"
+     "for i = 1, 100 do a[i] = i end\n"
+     "for i = 7, 100, 7 do a[i] = nil end\n"
+     "for i = 1, 100 do\n"
+     "  if (a[i] ?? 0) > 50 then n = n + 1 end\n"
+     "  if (a[i] ?? -1) < 0 then m = m + 0.5 end\n"
+     "  s = s + (i ?? 1000) + ((i * 2) ?? n)\n"
+     "end\n"
+     "return n, m, s",
+     TOK},
+    {"`??` of float elements, and of keys outside the array part (a deopt)",
+     "local f, c1, c2 = {}, 0, 0\n"
+     "for i = 1, 60 do f[i] = i * 0.25 end\n"
+     "f[30] = nil\n"
+     "for i = 0, 70 do\n"
+     "  if (f[i] ?? 100.5) > 99.0 then c1 = c1 + 1 end\n"
+     "  if (f[i] ?? 7.5) == 7.5 then c2 = c2 + 1 end\n"
+     "end\n"
+     "return c1, c2",
+     TDEOPT},
+    {"`??` of an element of a table with __index: the interpreter answers the nil",
+     "local d = setmetatable({}, {__index = function(t, k) return k * 2 end})\n"
+     "for i = 1, 20 do rawset(d, i, i % 2 == 1 and i or nil) end\n"
+     "local c = 0\n"
+     "for i = 1, 20 do if (d[i] ?? 1000) < 1000 then c = c + (d[i] ?? 1000) end end\n"
+     "return c",
+     TREF},  // (the element read into a local, in the second statement)
+    {"`??` of an element of a table with __index, in conditions only",
+     "local d = setmetatable({1, nil, 3, nil, 5, nil, 7, nil, 9, nil, 11, nil, 13, 14}, {__index = function(t, k) return k * 2 end})\n"
+     "local c = 0\n"
+     "for i = 1, 20 do if (d[i] ?? 1000) < 1000 then c = c + 1 end if (d[i] ?? 0) == i then c = c + 100 end end\n"
+     "return c",
+     TDEOPT},
+    {"`??` whose two values are of different kinds is refused",
+     "local a, c = {1, 2, 3}, 0\n"
+     "for i = 1, 300 do if (a[i % 4 + 1] ?? 0.5) > 1 then c = c + 1 end end\n"
+     "return c",
      TREF},
+    // Reads of a named vararg (`...name`, whose table is never built): `name.n` is the frame's count, `name[k]` an extra argument of
+    // the frame, read like an element (its kind is checked; past the end it is nil).
+    {"a named vararg: its count, its values in comparisons, their truth",
+     "local function sum(n, ...args)\n"
+     "  local s, big = 0, 0\n"
+     "  for i = 1, n do\n"
+     "    if args[i % args.n + 1] > 2 then big = big + 1 end\n"
+     "    if args[i] then s = s + 1 end\n"
+     "    if args[1] > args[2] then s = s + args.n end\n"
+     "    if not args[i % 9] then s = s + 1000 end\n"
+     "  end\n"
+     "  return s, big\n"
+     "end\n"
+     "local a, b = sum(3000, 1, 5, 2, 7, 3)\n"
+     "local c, d = sum(3000, 5.5, 0.5, 2.5)\n"
+     "local e, f = sum(300, 9, 1, 4)\n"
+     "return a, b, c, d, e, f",
+     TOK},
+    {"a named vararg of another kind than the code reads it as: the interpreter's comparison, and its error",
+     "local function sum(n, ...args)\n"
+     "  local big = 0\n"
+     "  for i = 1, n do if args[i % args.n + 1] > 2 then big = big + 1 end end\n"
+     "  return big\n"
+     "end\n"
+     "local a = sum(300, 1, 5, 2.5, 7)\n"
+     "local ok, err = pcall(sum, 300, 1, 5, 'x')\n"
+     "local ok2, err2 = pcall(sum, 300, 1, nil, 3)\n"
+     "return a, ok, err, ok2, err2",
+     TDEOPT},
+    {"`??` of a named vararg: past the end and nil give the other value",
+     "local function pick(n, ...v)\n"
+     "  local c, d = 0, 0.0\n"
+     "  for i = 1, n do\n"
+     "    if (v[i % 5 + 1] ?? 0) > 1 then c = c + 1 end\n"
+     "    if (v[i] ?? 0.5) == 0.5 then d = d + 0.5 end\n"
+     "    if v[2] ~= v[1] then c = c + v.n end\n"
+     "  end\n"
+     "  return c, d\n"
+     "end\n"
+     "local a, b = pick(2000, 1, 2, 3)\n"
+     "local c, d = pick(2000, 4.5, 0.5)\n"
+     "local e, f = pick(2000, 4, nil, 6)\n"
+     "return a, b, c, d, e, f, pick(100)",
+     TOK},
 };
 
 // The table cases: each agrees with the interpreter, and its counters say what the JIT did (see TabExpect).
@@ -1184,7 +1291,23 @@ static std::string gen_tcond(Rng& r) {
     default: return "a[" + gen_tkey(r) + "] < " + std::to_string(r.pick(10)) + ".5";
   }
 }
+// The second batch of table programs (gen_text): a third of the statements use the 3.0 syntax the code lowers, a compound
+// assignment to a computed key (its hidden slot) and `??` on elements and numbers. The first batch is generated as before.
+static bool gen_text = false;
+static std::string gen_xstmt(Rng& r) {
+  static const char* ops[] = {"+=", "-=", "*=", "|=", "//="};
+  std::string k = gen_tkey(r);
+  switch (r.pick(6)) {
+    case 0: return "a[" + k + "] " + ops[r.pick(5)] + " " + std::to_string(1 + r.pick(4)) + "\n";
+    case 1: return "a[" + k + "] += a[" + gen_tkey(r) + "] ?? " + std::to_string(r.pick(3)) + "\n";
+    case 2: return "if (a[" + k + "] ?? " + std::to_string(r.pick(6)) + ") < " + std::to_string(r.pick(8)) + " then c = c + 1 end\n";
+    case 3: return "a[" + k + "] = (a[" + k + "] ?? 0) + 1\n";
+    case 4: return "if (a[" + k + "] ?? 2.5) > " + std::to_string(r.pick(5)) + ".25 then c = c + 2 end\n";
+    default: return "c = c + (k ?? 100) + ((c * 2) ?? k)\n";
+  }
+}
 static std::string gen_tstmt(Rng& r, int depth) {
+  if (gen_text && r.pick(3) == 0) return gen_xstmt(r);
   switch (r.pick(depth > 0 ? 5 : 3)) {
     case 0: return "a[" + gen_tkey(r) + "] = " + gen_tval(r) + "\n";
     case 1: return "if " + gen_tcond(r) + " then c = c + 1 end\n";
@@ -1209,9 +1332,10 @@ static std::string gen_table_program(Rng& r) {
   return fill + loop + "return c, a[1], a[2]";
 }
 
-static void generated_table_section(bool avail) {
+static void generated_table_section(bool avail, bool ext = false) {
   const int kPrograms = 300;
-  Rng r{0x3C6EF372FE94F82BULL};
+  Rng r{ext ? 0x5BE0CD19137E2179ULL : 0x3C6EF372FE94F82BULL};
+  gen_text = ext;
   unsigned long long compiled = 0, entries = 0, refused = 0, bailouts = 0;
   int fails = 0;
   for (int k = 0; k < kPrograms; ++k) {
@@ -1237,8 +1361,9 @@ static void generated_table_section(bool avail) {
   }
   CHECK(fails == 0);
   if (avail) CHECK(compiled >= 1 && entries >= 1);
-  std::printf("%s %d generated table programs: %llu loops compiled, %llu takeovers, %llu refused, %llu bailouts%s\n",
-              fails ? "FAIL" : "ok  ", kPrograms, compiled, entries, refused, bailouts, fails ? " (FAILURES)" : "");
+  gen_text = false;
+  std::printf("%s %d generated table programs%s: %llu loops compiled, %llu takeovers, %llu refused, %llu bailouts%s\n",
+              fails ? "FAIL" : "ok  ", kPrograms, ext ? " with the 3.0 syntax" : "", compiled, entries, refused, bailouts, fails ? " (FAILURES)" : "");
 }
 
 
@@ -2182,6 +2307,7 @@ int main() {
   std::printf("-- table elements\n");
   table_cases_section(avail);
   generated_table_section(avail);
+  generated_table_section(avail, true);
 
   // Generated loops: each must agree with the interpreter, and (on this host) compile without a refusal. The second batch has
   // the bitwise operators and the shifts; the third has floats (gen_float_program); the fourth has integers and floats mixed, float

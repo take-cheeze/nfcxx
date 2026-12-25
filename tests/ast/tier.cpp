@@ -1299,6 +1299,69 @@ int main() {
     CHECK(consistent(O));
   }
 
+  // The 3.0 syntax the tier lowers (docs/notes/luajit.md, "The tiers"): `??` (a kernel's value is never nil, so it is its left
+  // operand; a call that returns nothing is nil), the hidden slot of a compound assignment as a declaration, and in a loop that is
+  // taken over the count and the constant-key reads of a named vararg, which are values of the frame checked at entry.
+  std::printf("-- the 3.0 syntax: ??, hidden slots, named varargs\n");
+  {
+    const char* defs =
+        "calls = 0\n"
+        "function side(x) calls = calls + 1 return x end\n"
+        "function co(x, d) return (x ?? d) + 1 end\n"
+        "function co2(x) return x ?? side(7) end\n"
+        "function nothing() end\n"
+        "function covoid(d) return (nothing() ?? d) * 2 end\n"
+        "function cob(x, y) if (x > y) ?? false then return 1 end return 0 end\n";
+    const char* use = "return co(1, 2), co(1.5, 2), co(0, 2.5), co2(3), co2(-0.0), covoid(4), covoid(1.5), cob(2, 1), cob(1, 2), calls";
+    State plain;
+    plain.open_libs();
+    eval(plain, defs);
+    std::string want = eval(plain, use);
+    State S;
+    S.open_libs();
+    tier_on(S, TierOptions::Sync, 1, cache);
+    eval(S, defs);
+    CHECK(eval(S, use) == want);
+    CHECK(want == "2,2.5,1,3,-0.0,8,3.0,1,0,0");
+    CHECK(S.stats.tier_compiled >= 7 && S.stats.tier_failed == 0 && S.stats.tier_ineligible == 0);
+    {  // co2's right operand calls side, which is not a kernel (it assigns a global): it is never evaluated, and not lowered
+      nfcast::Closure* cl = S.load("return co2", "test", nullptr);
+      Rets o;
+      S.call(Value::function(cl), nullptr, 0, o);
+      CHECK(S.tier_state(o.first()).find("compiled i->i") != std::string::npos);
+    }
+    same(plain, S, "return pcall(co, false, 2), pcall(co, nil, 2), co(nil, 2.5), pcall(co, nil, nil)", "?? of values that are not numbers");
+    CHECK(consistent(S));
+
+    // a named vararg in a loop that is taken over: the count and a constant key; another kind of value at the next call is a guard
+    const char* va =
+        "local function scale(k, ...w)\n"
+        "  local s = 0\n"
+        "  for i = 1, k do s = s + w[1] * i + w.n end\n"
+        "  return s\n"
+        "end\n"
+        "local function first(k, ...w)\n"
+        "  local s = 0\n"
+        "  for i = 1, k do s = s + (w[1] ?? 0) + w[i % 2 + 1] end\n"   // a key that is not a constant: not this tier's
+        "  return s\n"
+        "end\n"
+        "return scale(200, 3, 4), scale(200, 0.5), scale(200, 3, 4, 5), pcall(scale, 200), pcall(scale, 20, 'a'), first(100, 1, 2)";
+    State V;
+    V.open_libs();
+    tier_osr_on(V, TierOptions::Sync, 10, cache, 1000000);
+    CHECK(eval(V, va) == eval_plain(va));
+    // (the kind of a vararg is an entry guard, not part of the loop's signature: the call with a float is interpreted)
+    CHECK(V.stats.tier_compiled >= 1 && V.stats.tier_osr_runs >= 2 && V.stats.tier_osr_bailouts >= 1 && V.stats.tier_failed == 0);
+    CHECK(V.stats.tier_osr_ineligible >= 1);
+    {
+      nfcast::Closure* cl = V.load("local function first(k, ...w) local s = 0 for i = 1, k do s = s + w[i % 2 + 1] end return s end first(100, 1, 2) return first", "test", nullptr);
+      Rets o;
+      V.call(Value::function(cl), nullptr, 0, o);
+      CHECK(V.tier_loops(o.first()).find("a read of a named vararg at a key that is not a constant") != std::string::npos);
+    }
+    CHECK(consistent(V));
+  }
+
   std::printf("-- environment\n");
   {
     State S;

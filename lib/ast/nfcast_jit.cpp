@@ -768,6 +768,19 @@ static TableOffsets table_offsets() {
   return TableOffsets{at(&t->arr), at(&t->asize), at(&t->meta), at(&t->absent)};
 }
 static const TableOffsets kTableOff = table_offsets();
+// The same for the frame's extra arguments (a named vararg read, K_VAINDEX): Frame::va and Frame::nva. The run's context (JitCtx) has
+// the frame's address first.
+struct FrameOffsets {
+  std::int32_t va, nva;
+};
+static FrameOffsets frame_offsets() {
+  alignas(Frame) static unsigned char mem[sizeof(Frame)];
+  Frame* f = reinterpret_cast<Frame*>(mem);
+  const unsigned char* base = mem;
+  auto at = [base](const void* p) { return static_cast<std::int32_t>(static_cast<const unsigned char*>(p) - base); };
+  return FrameOffsets{at(&f->va), at(&f->nva)};
+}
+static const FrameOffsets kFrameOff = frame_offsets();
 
 // The layout of a Value the code reads and writes: 16 bytes, the tag (one byte) at 0 and the payload at 8. Checked, so that the code is
 // refused rather than wrong on a build that lays a Value out otherwise.
@@ -1067,6 +1080,7 @@ struct Gen {
     tier_view(n, v);
     if (v.kind == TierView::K_DECL || v.kind == TierView::K_FOR)
       for (int s : v.slots) declared.insert(s);
+    if (v.kind == TierView::K_BIND) declared.insert(v.slot);  // a hidden slot: a local of the loop, declared where it is bound
     for (Node* k : v.kids) collect(k);
     for (Node* k : v.blocks) collect(k);
     collect(v.els);
@@ -1098,6 +1112,33 @@ struct Gen {
         a.load(RAX, r);
         return is_flt(r) ? TY_FLT : TY_INT;
       }
+      case TierView::K_TEMP: {  // a hidden slot (bound by a K_BIND before it in the text): a local of the loop
+        int r = slot_reg(v.slot, false);
+        if (r < 0) return TY_NONE;
+        if (is_tab(r)) return failt("a table used as a number");
+        a.load(RAX, r);
+        return is_flt(r) ? TY_FLT : TY_INT;
+      }
+      case TierView::K_BIND:  // (what follows a link is a field, an index or a call of the value: not a number)
+        return failt("a link of a safe navigation chain");
+      case TierView::K_COALESCE: {  // `x ?? y`: x unless it is nil
+        TierView lv;
+        tier_view(v.kids[0], lv);
+        // A table element or a vararg can be nil: then the value is y, of the same kind.
+        if (lv.kind == TierView::K_INDEX || (lv.kind == TierView::K_VAINDEX && !lv.name)) return index_value(v.kids[0], expect == TY_FLT, v.kids[1]);
+        // Anything else the code computes is a number, which is never nil: y is not evaluated. (A call whose result is nil is not
+        // the kind the code expects: the interpreter finishes its statement, and evaluates y there.)
+        return expr(v.kids[0], expect);
+      }
+      case TierView::K_VAINDEX:
+        if (v.name) {  // `name.n`: the number of extra arguments of the frame
+          if (ctx_word < 0) ctx_word = new_reg(false);
+          a.load(RDX, ctx_word);
+          a.load64_mem(RDX, RDX, 0);
+          a.load32_mem(RAX, RDX, kFrameOff.nva);
+          return TY_INT;
+        }
+        return index_value(n, expect == TY_FLT);
       case TierView::K_INDEX:
         return index_value(n, false);
       case TierView::K_ARITH:
@@ -1195,19 +1236,64 @@ struct Gen {
     a.add_rr(RCX, R10);
     return true;
   }
-  // A table element read as a number, into RAX: an integer, or a float when FLT. Any other element is a deopt.
-  int index_value(Node* n, bool flt) {
+  // RCX = the address of the vararg at the key in RAX (an integer) of the frame's named vararg (K_VAINDEX: the frame's extra
+  // arguments, 16-byte Values at Frame::va, Frame::nva of them; the frame is the first word of the run's context). A key outside
+  // 1..nva jumps to ABSENT when there is such a label (the value is nil there: no metatable can answer), else it is a deopt.
+  bool vararg_addr(int absent) {
+    if (ctx_word < 0) ctx_word = new_reg(false);
+    a.mov_rr_pub(R10, RAX);
+    a.sub_r_imm8(R10, 1);
+    a.load(RDX, ctx_word);
+    a.load64_mem(RDX, RDX, 0);
+    a.load32_mem(RCX, RDX, kFrameOff.nva);
+    a.cmp_rr(R10, RCX);
+    if (absent >= 0) a.jcc(CC_AE, absent);
+    else if (!tdeopt(CC_AE)) return false;  // unsigned: key-1 >= nva
+    a.load64_mem(RCX, RDX, kFrameOff.va);
+    a.shl_r_imm8(R10, 4);
+    a.add_rr(RCX, R10);
+    return true;
+  }
+  // A table element (K_INDEX) or a vararg (K_VAINDEX with a key) read as a number, into RAX: an integer, or a float when FLT. Any
+  // other element is a deopt. DFLT (`elem ?? dflt`): a nil element gives the value of DFLT instead, which must be of the same kind;
+  // for a table only when it has no metatable (an __index could answer a nil), else that is a deopt too.
+  int index_value(Node* n, bool flt, Node* dflt = nullptr) {
     TierView v;
     tier_view(n, v);
+    const bool va = v.kind == TierView::K_VAINDEX;
     if (!tab_ok) return failt("a table element read into a local, or in an expression outside a condition or a table store");
-    int tr = table_of(v.kids[0]);
-    if (tr < 0) return TY_NONE;
-    if (expr(v.kids[1]) != TY_INT) return failt("a table read at a key that is not an integer expression");
-    if (!elem_addr(tr)) return TY_NONE;
+    int tr = -1;
+    if (!va) {
+      tr = table_of(v.kids[0]);
+      if (tr < 0) return TY_NONE;
+    }
+    if (expr(v.kids[va ? 0 : 1]) != TY_INT) return failt("a table read at a key that is not an integer expression");
+    int nil_l = dflt ? a.label() : -1, have = dflt ? a.label() : -1, end = dflt ? a.label() : -1;
+    if (va ? !vararg_addr(nil_l) : !elem_addr(tr)) return TY_NONE;
+    if (!va) access(sizeof(Value), 0);  // (the interpreter's read of a vararg counts no bytes)
     a.movzx_eax_mem8(RCX);
     a.cmp_eax_imm8(static_cast<std::uint8_t>(flt ? T_FLT : T_INT));
+    if (dflt) {
+      a.jcc(CC_E, have);
+      a.test_eax_eax();
+      if (!tdeopt(CC_NE)) return TY_NONE;  // neither the kind nor nil
+      if (!va) {
+        a.cmp64_mem_imm0(RDX, kTableOff.meta);  // (RDX still holds the table)
+        if (!tdeopt(CC_NE)) return TY_NONE;
+      }
+      a.bind(nil_l);
+      std::size_t at = log.size();
+      int td = expr(dflt, flt ? TY_FLT : TY_INT);
+      if (td == TY_NONE) return TY_NONE;
+      if (td != (flt ? TY_FLT : TY_INT)) return failt("a '??' whose two values are of different kinds (an integer and a float)");
+      if (log.size() > at) unsure();  // the default may not run
+      a.jmp(end);
+      a.bind(have);
+      a.load64_mem(RAX, RCX, 8);
+      a.bind(end);
+      return flt ? TY_FLT : TY_INT;
+    }
     if (!tdeopt(CC_NE)) return TY_NONE;
-    access(sizeof(Value), 0);
     a.load64_mem(RAX, RCX, 8);
     return flt ? TY_FLT : TY_INT;
   }
@@ -1215,7 +1301,12 @@ struct Gen {
   int expr_hint(Node* n, bool flt) {
     TierView v;
     tier_view(n, v);
-    if (v.kind == TierView::K_INDEX) return index_value(n, flt);
+    if (v.kind == TierView::K_INDEX || (v.kind == TierView::K_VAINDEX && !v.name)) return index_value(n, flt);
+    if (v.kind == TierView::K_COALESCE) {
+      TierView lv;
+      tier_view(v.kids[0], lv);
+      if (lv.kind == TierView::K_INDEX || (lv.kind == TierView::K_VAINDEX && !lv.name)) return index_value(v.kids[0], flt, v.kids[1]);
+    }
     return expr(n);
   }
   // A constant float, or a local of the loop or a live-in that holds a float (the kind a table read beside it is taken as).
@@ -1954,6 +2045,26 @@ struct Gen {
         if (truthy == jump_if) a.jmp(target);
         return true;
       }
+      case TierView::K_VAINDEX: {
+        if (v.name) break;  // `name.n`: a number
+        // The truth of a vararg: false for a nil (also past the end: nothing can answer for it) and for false, true otherwise.
+        if (expr(v.kids[0]) != TY_INT) return fail("a vararg read at a key that is not an integer expression");
+        int false_l = a.label(), end = a.label();
+        if (!vararg_addr(false_l)) return false;
+        a.movzx_eax_mem8(RCX);
+        a.cmp_eax_imm8(T_TRUE);
+        if (jump_if) {
+          a.jcc(CC_AE, target);
+        } else {
+          a.jcc(CC_AE, end);
+          a.jmp(target);
+        }
+        a.jmp(end);
+        a.bind(false_l);
+        if (!jump_if) a.jmp(target);
+        a.bind(end);
+        return true;
+      }
       case TierView::K_INDEX: {  // a table element: its truth. A nil (a hole, or a lookup that a metatable could answer) leaves the code
         int tr = table_of(v.kids[0]);
         if (tr < 0) return false;
@@ -2103,6 +2214,27 @@ struct Gen {
         bool saved = tab_ok;
         tab_ok = false;  // a table element read into a local is refused (see index_value)
         bool r = v.kind == TierView::K_DECL ? decl(v) : assign(v);
+        tab_ok = saved;
+        int cont = units.back().cont;
+        pop_unit();
+        a.bind(cont);
+        return r;
+      }
+      case TierView::K_BIND: {  // the key of a compound assignment, evaluated once into its hidden slot: a declaration of that slot
+        push_unit(make_unit(n, U_STMT));
+        units.back().cont = a.label();
+        bool saved = tab_ok;
+        tab_ok = false;
+        bool r = false;
+        int t = expr(v.kids[0], TY_INT);
+        if (t != TY_NONE) {
+          int reg = declare_reg(v.slot, t);
+          if (reg >= 0) {
+            a.store(reg, RAX);
+            seen.insert(v.slot);
+            r = true;
+          }
+        }
         tab_ok = saved;
         int cont = units.back().cont;
         pop_unit();
