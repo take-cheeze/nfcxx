@@ -4214,6 +4214,8 @@ def prune_pass(forms, substr, report)
       roots.concat(hit)
     end
     return forms if missing
+    $kernel_functions = {}
+    roots.each { |n| $kernel_functions[n] = true }
   end
   queue = if substr.is_a?(Array)
             # and every global and data object (the image registers them for the host's symbol calls)
@@ -4712,7 +4714,15 @@ end
 # warp did the four rows one after the other while the block held its registers). A loop with an asm block is left alone,
 # and so is one over UNSWITCH_MAX_NODES nodes or past the function's growth cap. The innermost loop is unswitched
 # first; the test made for it does not unswitch an enclosing loop again. GPU device modules only (--device-module).
+# A loop with an operation between threads (a shuffle, a vote, a barrier) is unswitched only when S has the same value in every
+# thread of the block (us_uniform): else a warp's threads would run it in different copies of the loop, which CUDA leaves
+# undefined for the .sync operations, and ptxas makes each of them wait for the others (InstantGS's fusedssimCUDA tests
+# "this thread's column is in the image": twice the time).
 UNSWITCH_MAX_NODES = 40_000
+US_CROSS_THREAD = /sync|shfl|bar|vote|ballot|match|activemask|lanemask|reduce/
+# the calls that give each thread of a block the same value
+US_UNIFORM_CALLS = /\A&"__nfcxx_(ctaid|ntid|nctaid)(_[xyz])?"\z/
+$kernel_functions = {}   # the kernels' IR names (--kernel-roots): their parameters are the same for every thread
 $unswitch_max_growth = 2.0   # a function grows by unswitching to at most this times its size
 
 def unswitch_pass(forms, report)
@@ -4808,6 +4818,122 @@ def us_resolve(x, regs, side)
   x.map { |y| us_resolve(y, regs, side) }
 end
 
+# Whether x has an operation between threads: such a call or inline asm, or a call of a function that may have one.
+def us_cross_thread?(x)
+  return false unless x.is_a?(Array)
+  case x[0]
+  when "call"
+    n = x[2]
+    return true unless n.is_a?(String) && n.start_with?("&\"__nfcxx_") && !n.start_with?("&\"__nfcxx_k_")
+    return true if n.match?(US_CROSS_THREAD)
+  when "ptx-asm", "asm", "asm-block"
+    return true if x[1].is_a?(String) && x[1].match?(US_CROSS_THREAD)
+  end
+  x.any? { |y| us_cross_thread?(y) }
+end
+
+# The registers and slots of fn that may differ between the threads of a block (a Hash used as a set). A value is the same for
+# all when it is made of constants, a kernel's parameters (a struct's fields too, when it only reads them) and the block's ids and sizes, and, where a register or a slot has
+# several values, when every test that chooses among them is and no goto passes over one of them. Every other load, call and asm result counts as different.
+#
+# The answer is for a place in outer, the outermost loop around it (or nil). A thread that breaks out of that loop is not at
+# the place any more, and one that returns is nowhere, so neither chooses a value there; one that breaks out of an inner loop
+# comes back to it in the outer loop's next round.
+def us_varying(fn, simple, outer)
+  varying = {}
+  writes = Hash.new { |h, k| h[k] = [] }   # register or slot => [the value, the registers tested around it]
+  gotos = []    # [label, its place in the text], and the labels' places: a jump may pass over the writes between the two
+  labels = {}
+  place = 0
+  kernel = $kernel_functions.key?(unq(fn[1]))
+  # the addresses in a kernel's struct parameters: what they hold is the same for every thread, as the other parameters are
+  in_param = {}
+  # the tests that a loop's exits hang on: they decide how many times its body ran
+  exits = lambda do |x, tests, out, kinds|
+    next unless x.is_a?(Array)
+    next if x[0] == "loop"
+    out.concat(tests) if kinds.include?(x[0])
+    inner = x[0] == "if" || x[0] == "switch" ? tests + [x[1]] : tests
+    x.each { |y| exits.call(y, inner, out, kinds) }
+  end
+  walk = lambda do |x, tests|
+    next unless x.is_a?(Array)
+    case x[0]
+    when "param"
+      varying[x[1]] = true unless kernel
+      in_param[x[1]] = true if kernel && head(x[3]) == "byval"
+    when "let"
+      writes[x[1]] << [x[3], tests, place += 1]
+      e = x[3]
+      in_param[x[1]] = true if e.is_a?(Array) && ((e[0] == "bitcast" && in_param.key?(e[2])) || (%w[offset index].include?(e[0]) && in_param.key?(e[1])))
+    when "set" then writes[x[1]] << [x[2], tests, place += 1]
+    when "store" then writes[x[2]] << [x[3], tests, place += 1] if us_slot?(x[2])
+    when "goto" then gotos << [x[1], place += 1]
+    when "label" then labels[x[1]] = (place += 1)
+    end
+    inner = tests
+    if x[0] == "if" || x[0] == "switch"
+      inner = tests + [x[1]]
+    elsif x[0] == "loop"
+      inner = tests.dup
+      kinds = x.equal?(outer) ? ["continue"] : %w[break continue]
+      x.drop(1).each { |y| exits.call(y, [], inner, kinds) }
+    end
+    x.each { |y| walk.call(y, inner) }
+  end
+  fn.each { |x| walk.call(x, []) }
+  differs = lambda do |x|
+    if x.is_a?(String)
+      next true if varying.key?(x)
+      next us_slot?(x) && !simple.key?(x)
+    end
+    next false unless x.is_a?(Array)
+    case x[0]
+    when "const" then next false
+    when "call" then next true unless x[2].is_a?(String) && x[2].match?(US_UNIFORM_CALLS)
+    when "load" then next true unless (us_slot?(x[2]) && simple.key?(x[2])) || in_param.key?(x[2])
+    when "ptx-asm", "asm", "asm-block" then next true
+    end
+    x.drop(1).any? { |y| differs.call(y) }
+  end
+  # a struct parameter that the kernel may write (an address in it is more than read) is a variable like another
+  written = lambda do |x|
+    next false unless x.is_a?(Array)
+    next false if x[0] == "param" || x[0] == "nonnull"
+    e = x[0] == "let" ? x[3] : nil
+    at = case x[0]
+         when "load" then 2
+         when "copy" then 3
+         end
+    if e.is_a?(Array) && in_param.key?(x[1])
+      next e.each_with_index.any? { |y, k| k != (e[0] == "bitcast" ? 2 : 1) && (written.call(y) || (y.is_a?(String) && in_param.key?(y))) }
+    end
+    x.each_with_index.any? do |y, k|
+      next written.call(y) if y.is_a?(Array)
+      k != at && !(x[0] == "let" && k == 1) && y.is_a?(String) && in_param.key?(y)
+    end
+  end
+  in_param = {} if !in_param.empty? && fn.any? { |x| written.call(x) }
+  jumped = lambda do |at|
+    gotos.any? do |l, g|
+      to = labels[l]
+      to.nil? || (g < to ? (g < at && at < to) : (to < at && at < g))
+    end
+  end
+  writes.each { |k, l| varying[k] = true if l.length > 1 && l.any? { |w| jumped.call(w[2]) } }
+  changed = true
+  while changed
+    changed = false
+    writes.each do |k, l|
+      next if varying.key?(k)
+      next unless l.any? { |w| differs.call(w[0]) } || (l.length > 1 && l.any? { |w| w[1].any? { |c| differs.call(c) } })
+      varying[k] = true
+      changed = true
+    end
+  end
+  varying
+end
+
 def us_unroll_marker?(x)
   x.is_a?(Array) && x[0] == "eval" && x.length == 2 && x[1].is_a?(Array) && x[1][0] == "call" &&
     x[1][2] == "&\"__nfcxx_unroll\""
@@ -4847,16 +4973,29 @@ def unswitch_function(fn)
   budget = (node_count(fn) * ($unswitch_max_growth - 1)).to_i
   made = {}
   count = 0
+  varying = nil
   fn_acc = us_new_acc
   fn.each { |x| us_scan(x, fn_acc) if x.is_a?(Array) && x[0] != "slot" }
   fn_gotos = fn_acc[:gotos]
+  outer = nil   # the outermost loop around the place, and us_varying for it
   rewrite = lambda do |x|
     return x unless x.is_a?(Array)
+    if x[0] == "loop" && outer.nil?
+      outer = x
+      varying = nil
+      z = rewrite.(x)
+      outer = nil
+      return z
+    end
     y = x.map { |c| rewrite.(c) }   # nested loops first
     return us_fix_markers(y, made) unless y[0] == "loop"
     cand = us_candidate(y, simple, made, fn_gotos)
     return y unless cand
     slot, type, regs = cand
+    if us_cross_thread?(y)
+      varying = us_varying(fn, simple, outer) if varying.nil?
+      return y if varying.key?(slot)
+    end
     n = node_count(y)
     return y if n > UNSWITCH_MAX_NODES || n > budget
     budget -= n

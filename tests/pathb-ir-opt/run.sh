@@ -217,8 +217,21 @@ if us_fn flag_loop "$out/unswitch.ir" | grep -q '(block (let %24 bool (load bool
    && us_fn flag_loop "$out/unswitch.ir" | grep -q '(let %21 bool (load bool $"use")) (block))' \
    && [ "$(us_fn flag_written "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 1 ] \
    && [ "$(us_fn flag_escapes "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 1 ] \
-   && [ "$(grep -o '(loop' "$out/unswitch_host.ir" | wc -l)" = 3 ]; then
+   && [ "$(grep -o '(loop' "$out/unswitch_host.ir" | wc -l)" = 7 ]; then
   echo "unswitch: ok"; else echo "unswitch: FAIL"; fail=1; fi
+# warp_loop's two loops have a shuffle. As a kernel, the one that tests a parameter becomes two copies and the one that tests
+# the thread's id stays one: the warp's threads would shuffle in different copies. Not known to be a kernel, both stay.
+# A field of a struct parameter is the same for every thread (warp_field) unless the kernel writes it (warp_field_written).
+printf 'warp_loop\nwarp_field\nwarp_field_written\n' > "$out/warp.kernels"
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --kernel-roots="$out/warp.kernels" --device-module --unswitch unswitch.ir > "$out/unswitch_warp.ir" || fail=1
+wl=$(us_fn warp_loop "$out/unswitch_warp.ir")
+if [ "$(grep -o '(loop' <<< "$wl" | wc -l)" = 3 ] \
+   && [ "$(grep -oE '\(load bool \$"(use|edge)"\)\) \(if %[0-9]+ \(then \(loop' <<< "$wl" | grep -c use)" = 1 ] \
+   && ! grep -qE '\(load bool \$"edge"\)\) \(if %[0-9]+ \(then \(loop' <<< "$wl" \
+   && [ "$(us_fn warp_field "$out/unswitch_warp.ir" | grep -o '(loop' | wc -l)" = 2 ] \
+   && [ "$(us_fn warp_field_written "$out/unswitch_warp.ir" | grep -o '(loop' | wc -l)" = 1 ] \
+   && [ "$(us_fn warp_loop "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 2 ]; then
+  echo "unswitch with a shuffle: ok"; else echo "unswitch with a shuffle: FAIL"; fail=1; fi
 # label_loop's goto and label stay in the loop: the else copy's are renamed (sw.end.ius0), and the #pragma unroll marker
 # before its for-block is in both arms, each before a for-block of its own. goto_out jumps out of its loop: one loop.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --device-module --unswitch unswitch_label.ir > "$out/unswitch_label.ir" || fail=1

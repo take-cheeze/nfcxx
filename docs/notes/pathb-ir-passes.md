@@ -178,6 +178,15 @@ made for an inner loop does not unswitch an enclosing one again. A `#pragma unro
 its own, so both copies are unrolled. Only with `--device-module`; the CUDA driver passes it after `--sroa`
 (`NFCXX_CUDA_UNSWITCH=0` turns it off).
 
+A loop with an operation between threads (a shuffle, a vote, a barrier, or a call that may have one) is unswitched only when
+`S` has the same value in every thread of the block (`us_varying`): it is made of
+constants, the parameters of a kernel (`--kernel-roots` names the kernels) and the block's ids and sizes, and so is every
+test that chooses among its values. Otherwise the threads of one warp would reach the operation in different copies of the
+loop, which CUDA leaves undefined for the `.sync` operations, and ptxas makes them wait for each other.
+InstantGS's `fusedssimCUDA` tests "this thread's column is in the image" in its row loop: unswitched it took 207 ms of
+kernel time, now 111 ms (nvcc 112 ms), and its backward `renderCUDA` went from 356 to 304 ms. llama.cpp's `mmvq.cu`, whose
+`use_gate` comes from a kernel parameter, is compiled as before.
+
 Why: llama.cpp's `mul_mat_vec_q` with the fused gate tests `use_gate` between each row's two dot products. The ifs split the
 loop into blocks, and ptxas does not move the gate's loads above them, so the loop issues its loads in four batches and waits
 for memory four times; nvcc's loop is unswitched (two loops, the gate one a single block of 25 loads and then the 16 dp4a). See
