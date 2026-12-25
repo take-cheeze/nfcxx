@@ -5,7 +5,7 @@ tool = File.join(root, "build", "nfcnix")
 dir = File.join(root, "tools", "nix")
 stale = lambda do
   built = File.file?(tool) && File.mtime(tool)
-  !built || [*Dir[File.join(dir, "*.{cpp,hpp,ninja}")], *Dir[File.join(__dir__, "setup-{sqlite,zstd}.rb")]].any? { |f| File.mtime(f) > built }
+  !built || [*Dir[File.join(dir, "*.{cpp,hpp,ninja}")], *Dir[File.join(__dir__, "setup-{sqlite,zstd,curl}.rb")]].any? { |f| File.mtime(f) > built }
 end
 if stale.call
   # one at a time: the others find it built
@@ -20,8 +20,8 @@ if stale.call
   unless ok
     # a failed run again, for its messages
     system("ninja", "-C", dir, out: :err) unless ok.nil?
-    abort "nfcxx nix: cannot build tools/nix: it needs ninja, a C++20 compiler, curl, unzip, a network for the pinned SQLite " \
-          "and zstd, and the development files of OpenSSL and liblzma (Debian and Ubuntu: apt install ninja-build g++ curl unzip libssl-dev " \
+    abort "nfcxx nix: cannot build tools/nix: it needs ninja, CMake, a C++20 compiler, curl, unzip, a network for the pinned SQLite, zstd, " \
+          "AWS-LC, nghttp2 and curl, and the development files of liblzma (Debian and Ubuntu: apt install ninja-build cmake g++ curl unzip " \
           "liblzma-dev)"
   end
 end

@@ -1,0 +1,1 @@
+- `nfcxx nix store gc` keeps the derivations of what it keeps, as stock Nix does by default; `keep-derivations = false` brings the old behaviour.

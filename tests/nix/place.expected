@@ -1,0 +1,149 @@
+cf637eb5450f21e97011ed70ab3d670380562eabe48305d93ab71b2cf999a6e9  a.nar
+10551daed7fa467d0b58826e7eb9a0f2af7d693de319f2ef775fffcda244b9f6  f.nar
+--- nix nar ls a.nar /
+./b
+./f
+./l
+--- nix nar ls a.nar /b -l
+dr-xr-xr-x                    0 ./c
+-r-xr-xr-x                    4 ./x
+--- nix nar ls -R a.nar /
+./b
+./b/c
+./b/c/e
+./b/x
+./f
+./l
+--- nix nar ls -lR a.nar b
+dr-xr-xr-x                    0 ./c
+-r--r--r--                    0 ./c/e
+-r-xr-xr-x                    4 ./x
+--- nix nar ls -d a.nar /b
+.
+--- nix nar ls --json -R a.nar /
+{"entries":{"b":{"entries":{"c":{"entries":{"e":{"narOffset":504,"size":0,"type":"regular"}},"type":"directory"},"x":{"executable":true,"narOffset":752,"size":4,"type":"regular"}},"type":"directory"},"f":{"narOffset":976,"size":3,"type":"regular"},"l":{"target":"f","type":"symlink"}},"type":"directory"}
+--- nix nar ls --json a.nar /
+{"entries":{"b":{},"f":{},"l":{}},"type":"directory"}
+--- nix nar ls --json a.nar /l
+{"target":"f","type":"symlink"}
+--- nix nar ls a.nar /f
+f
+--- nix nar ls -l a.nar /l
+lrwxrwxrwx                    0 l -> f
+--- nix nar ls f.nar /
+--- nix nar ls a.nar /no
+exit 1
+--- nix nar cat a.nar /f
+hi
+--- nix nar cat a.nar /b
+exit 1
+--- nix nar cat a.nar /l
+exit 1
+--- nix nar cat a.nar /l/x
+exit 1
+--- nix nar cat f.nar /
+hi
+--- nix nar ls a.nar
+exit 1
+--- nix path-info --store file://D/cache /nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+/nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+--- nix path-info --store file://D/cache -r /nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+/nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a
+/nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+--- nix path-info --store file://D/cache -rsSh /nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+/nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a	   0.9 KiB	   0.9 KiB
+/nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b	   0.2 KiB	   1.0 KiB
+--- nix path-info --store file://D/cache /nix/store/00000000000000000000000000000000-x
+exit 1
+{"/nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b":{"ca":null,"compression":"none","deriver":"/nix/store/82qlfsn8vfspqdspcavn0dqhd3lqz4aq-b.drv","downloadHash":"sha256-2fjBBX1O1nAes97HfsJaudpmxg45rwfW+dtMq4tPjA8=","downloadSize":160,"narHash":"sha256-2fjBBX1O1nAes97HfsJaudpmxg45rwfW+dtMq4tPjA8=","narSize":160,"references":["/nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a"],"registrationTime":null,"signatures":["k1"],"storeDir":"/nix/store","ultimate":false,"url":"nar/03wc9y5snk6vz7b0gbrr1v36dnmrbb17xiyyncg71mjfgl2w3y6r.nar","version":1}}
+{"/nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b":{"ca":null,"closureDownloadSize":1032,"closureSize":1032,"compression":"none","deriver":"/nix/store/82qlfsn8vfspqdspcavn0dqhd3lqz4aq-b.drv","downloadHash":"sha256-2fjBBX1O1nAes97HfsJaudpmxg45rwfW+dtMq4tPjA8=","downloadSize":160,"narHash":"sha256-2fjBBX1O1nAes97HfsJaudpmxg45rwfW+dtMq4tPjA8=","narSize":160,"references":["/nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a"],"registrationTime":null,"signatures":["k1"],"storeDir":"/nix/store","ultimate":false,"url":"nar/03wc9y5snk6vz7b0gbrr1v36dnmrbb17xiyyncg71mjfgl2w3y6r.nar","version":1}}
+--- nix path-info --store file://D/cache --all
+/nix/store/0xwk64vwr3navq1fxxhrvjragbs0yrs9-a.drv
+/nix/store/82qlfsn8vfspqdspcavn0dqhd3lqz4aq-b.drv
+/nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+/nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a
+--- nix store info --store file://D/cache
+--- nix store info --store file://D/cache --json
+{"trusted":true,"url":"file://D/cache"}
+--- nix store ls --store file://D/cache /nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a
+./bin
+./z
+--- nix store ls -lR --store file://D/cache /nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a
+dr-xr-xr-x                    0 ./bin
+-r-xr-xr-x                    5 ./bin/a
+lrwxrwxrwx                    0 ./bin/l -> a
+-r--r--r--                    2 ./z
+--- nix store ls --json -R --store file://D/cache /nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a/bin
+{"entries":{"a":{"executable":true,"narOffset":400,"size":5,"type":"regular"},"l":{"target":"a","type":"symlink"}},"type":"directory"}
+--- nix store ls --store file://D/cache /nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a/no
+exit 1
+--- nix store ls -l --store file://D/cache /nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a/bin/a
+-r-xr-xr-x                    5 a
+--- nix store cat --store file://D/cache /nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a/bin/a
+aaaa
+--- nix store cat --store file://D/cache /nix/store/vphdwnf0ph0cj9hlfy8l4pcqq2h3zpcp-a/bin
+exit 1
+6203619dc65a75d90fb03ed184b04c90f52a80e6f522c64cc026b11793e28f6a  -
+--- nix store verify --store file://D/cache -r /nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b --no-trust
+--- nix store verify --store file://D/cache -r /nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+exit 2
+--- nix store verify --store file://D/cache -r /nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b --trusted-public-keys k1
+--- nix store copy-sigs -s file://D/cache -r /nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+imported 2 signatures
+--- nix store copy-sigs -s file://D/cache -r /nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+imported 0 signatures
+1
+--- nix store sign --store file://D/cache -k D/k2 /nix/store/lr5cwy4hp3bd4j56fjmcgngvxk4xqm14-b
+added 1 signatures
+1
+--- nix store copy-log --to file://D/cache /nix/store/82qlfsn8vfspqdspcavn0dqhd3lqz4aq-b.drv
+b.drv
+hello from b
+--- nix store copy-log --to file://D/cache /nix/store/00000000000000000000000000000000-x.drv
+exit 1
+--- nix log --store file://D/cache /nix/store/82qlfsn8vfspqdspcavn0dqhd3lqz4aq-b.drv
+hello from b
+--- nix log --store D/two /nix/store/82qlfsn8vfspqdspcavn0dqhd3lqz4aq-b.drv --option substituters 
+exit 1
+--- nix store copy-log --store D/two --from file://D/cache /nix/store/82qlfsn8vfspqdspcavn0dqhd3lqz4aq-b.drv
+--- nix log --store D/two /nix/store/82qlfsn8vfspqdspcavn0dqhd3lqz4aq-b.drv --option substituters 
+hello from b
+--- nix config show cores
+0
+--- nix config show no-such-setting
+exit 1
+--- nix config show --json cores
+exit 1
+--- nix config show substituters --option substituters https://a.example https://b.example
+https://a.example https://b.example
+--- nix config show system-features --option system-features b a
+a b
+--- nix config show timeout --timeout 7
+7
+--- nix config show keep-outputs --option gc-keep-outputs true
+true
+--- nix realisation info -f d.nix ca
+exit 1
+--- nix realisation info -f d.nix ca
+sha256:2e94dfc06fb239ecf52866457941e2826714a461d3b334a98e91bf0020d09fe0!out /nix/store/rvrp274727axahcznf52jlv4hhhzqbhf-caq
+--- nix realisation info --json -f d.nix ca
+[{"dependentRealisations":{},"id":"sha256:2e94dfc06fb239ecf52866457941e2826714a461d3b334a98e91bf0020d09fe0!out","outPath":"rvrp274727axahcznf52jlv4hhhzqbhf-caq","signatures":[]}]
+--- nix build --no-link -f d.nix silent --max-silent-time 1
+exit 1
+timed out after 1 seconds
+--- nix build --no-link -f d.nix slow --timeout 1
+exit 1
+timed out after 1 seconds
+--- nix build --no-link -f d.nix loud --option max-build-log-size 10000
+exit 1
+/nix/store/04f3dz42cdnl8a1c6xnyqzbdjc2mvq6x-a
+a.drv
+/nix/store/g2l7znc6zcfkl0m5kd5zzmyiaf8s4srm-b
+b.drv
+k1: k2:
+--- nix build --no-link -f d.nix b --option post-build-hook D/hook
+exit 1
+there there
+there gone
+there there
+gone there

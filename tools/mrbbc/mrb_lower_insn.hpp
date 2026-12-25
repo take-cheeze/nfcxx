@@ -4722,7 +4722,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (kind == Kind::Main) {
     // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
     // the name says whether the frame records hold source positions (mrbrt.h): a runtime of the other kind does not link
-    c.line(std::string("(eval (call void &\"") + (g_source_positions ? "mrbbc_main_object_srcpos" : "mrbbc_main_object") +
+    c.line(std::string("(eval (call void &\"") + (!g_source_positions ? "mrbbc_main_object" : g_gc_split ? "mrbbc_main_object_srcpos_split" : "mrbbc_main_object_srcpos") +
            "\" " + c.reg(0) + "))");
     const std::string reqkw = reqkw_table(sh);
     if (!reqkw.empty()) {

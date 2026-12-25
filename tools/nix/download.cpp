@@ -1,6 +1,6 @@
-// Downloads by curl, outside of the namespace: with the user's netrc file, the access tokens of github:, gitlab: and sourcehut:
-// inputs (docs/notes/nix.md, "Private inputs"), and ahead of time for several inputs at once. A token leaves this process only on
-// curl's standard input: it is in no argument, file, message, cache key or reply to the Ruby part.
+// Downloads (web.hpp) with the user's netrc file, the access tokens of github:, gitlab: and sourcehut: inputs (docs/notes/nix.md,
+// "Private inputs"), and ahead of time for several inputs at once. A token leaves this process only for the download process: it is in no
+// argument, file, message, cache key or reply to the Ruby part.
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -9,22 +9,21 @@
 
 #include "flake.hpp"
 #include "helper.hpp"
+#include "web.hpp"
 
-Strs curlBase() {
-  Strs c{"curl", "--silent", "--show-error", "--fail", "--location", "--retry", "4", "--retry-connrefused", "--connect-timeout", "20", "--speed-limit", "1",
-         "--speed-time", "120", "--proto", "=https,http,ftp,file", "--user-agent", "nfcxx-nix"};
-  for (auto &x : curlLogin()) c.push_back(x);
-  return c;
-}
-Str downloadFile(const Str &url, const Str &dest, Json *immutable) {
+static WebReq request(const Str &url, const Str &dest) {
   if (conf.offline) throw Error("cannot download '" + url + "' with --offline");
-  Str hdr = dest + ".headers";
-  Strs c = curlBase();
-  for (auto &x : {Str("--output"), hostPath(dest), Str("--dump-header"), hostPath(hdr), Str("--"), url}) c.push_back(x);
-  auto r = hostTry(c);
-  if (r.status) throw Error("unable to download '" + url + "': " + trim(r.err));
-  Str h = exists(hdr) ? readFile(hdr) : "";
-  unlink(hdr.c_str());
+  WebReq r;
+  r.url = url, r.output = dest, r.refused = true;
+  return r;
+}
+Str downloadFile(const Str &url, const Str &dest, Json *immutable, Str *effective) {
+  WebReq q = request(url, dest);
+  q.wantHeaders = true;
+  WebAnswer r = webRun(q);
+  if (r.code) throw Error("unable to download '" + url + "': " + r.error);
+  if (effective) *effective = r.url;
+  const Str &h = r.headers;
   if (immutable) {
     std::smatch m;
     static const std::regex re("link:\\s*<([^>]*)>;\\s*rel=\"immutable\"", std::regex::icase);
@@ -61,27 +60,19 @@ static Str originOf(const Str &url) {
   size_t p = url.find("://");
   return p == Str::npos ? "" : url.substr(0, url.find_first_of("/?#", p + 3));
 }
-static Str configLine(const Str &option, const Str &value) {
-  for (unsigned char c : value)
-    if (c < 32) throw Error("invalid character in a URL");
-  return option + " = \"" + replaceAll(replaceAll(value, "\\", "\\\\"), "\"", "\\\"") + "\"\n";
-}
-// curl takes a header of its user's along to every host that it is sent to, so redirects are followed here: the token stays with the
+// libcurl can take a header of its user's along to other hosts that it is sent to, so redirects are followed here: the token stays with the
 // server that it is for. An address that a forge sends us to can hold a secret of its own and is not shown either.
 static void downloadWithToken(const Str &url, const Str &header, const Str &dest) {
-  if (conf.offline) throw Error("cannot download '" + url + "' with --offline");
   Str at = url;
   bool secret = true;
   for (int n = 0; n < 10; n++) {
-    Strs c = curlBase();
-    std::erase(c, "--location");
-    for (auto &x : {Str("--output"), hostPath(dest), Str("--write-out"), Str("%{http_code} %{redirect_url}"), Str("--config"), Str("-")}) c.push_back(x);
-    RunOpts o;
-    o.input = configLine("url", at) + (secret ? configLine("header", header) : "");
-    auto r = hostTry(c, o);
-    if (r.status) throw Error("unable to download '" + url + "': " + trim(r.err));
-    if (r.out.size() < 5 || r.out[0] != '3') return;
-    Str to = r.out.substr(4);
+    WebReq q = request(url, dest);
+    q.url = at, q.redirects = 0;
+    if (secret) q.headers = {header};
+    WebAnswer r = webRun(q);
+    if (r.code) throw Error("unable to download '" + url + "': " + r.error);
+    if (r.status / 100 != 3 || r.redirect.empty()) return;
+    const Str to = r.redirect;
     if (!startsWith(to, "https://") && !(startsWith(to, "http://") && startsWith(at, "http://")))
       throw Error("unable to download '" + url + "': the server sends us to an address that is not https");
     secret = secret && originOf(to) == originOf(url);
@@ -143,18 +134,10 @@ void registerDownloadOps() {
   o["request"] = [](const Json &q) {   // a download with more to say: null, or what went wrong
     if (conf.offline) return Json("not possible with --offline");
     const Str &dest = q.str("dest");
-    Str headers;
-    for (auto &h : q.get("headers")->a) headers += h.s + "\n";
-    TmpDir t;   // the headers can have secrets, which others could see among the arguments
-    writeFile(t.path + "/headers", headers);
-    Strs c = curlBase();
-    for (auto &x : {Str("--output"), hostPath(dest), Str("--header"), "@" + hostPath(t.path + "/headers")}) c.push_back(x);
-    if (auto *body = q.get("post"); body && body->kind == Json::String) {
-      writeFile(t.path + "/body", body->s);
-      c.push_back("--data-binary"), c.push_back("@" + hostPath(t.path + "/body"));
-    }
-    c.push_back("--"), c.push_back(q.str("url"));
-    auto r = hostTry(c);
-    return r.status ? Json(trim(r.err)) : Json();
+    WebReq r = request(q.str("url"), dest);
+    for (auto &h : q.get("headers")->a) r.headers.push_back(h.s);
+    if (auto *body = q.get("post"); body && body->kind == Json::String) r.post = body->s;
+    WebAnswer a = webRun(r);
+    return a.code ? Json(a.error) : Json();
   };
 }

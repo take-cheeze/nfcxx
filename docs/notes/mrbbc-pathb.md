@@ -5413,6 +5413,8 @@ and integer fast paths:
   Float return's request, given flag and double (`mrbbc_fret_*`).
   - ENTER_INLINE writes the frame record (`frame_link_ir`; mrbrt.c checks the record's layout: a pointer-sized word a
     field) and takes the alias owner; every function's exit but an opened frame's unlinks it (`frame_unlink_ir`).
+  - With `--gc-split` and a runtime with `-DMRBBC_GC_SPLIT=1` it leaves out the four words that only a heap frame, an open
+    closure list or a rescue uses.
   - The check after a call (`emit_unwind_check`, an inline iterator's) loads the pending-exit flag.
   - An ivar cell's hit compares its epoch with `mrbbc_rt_ivar_epoch`. An epoch starts at 1 and only grows, so a zeroed
     cell fails that compare and needs no test of its own (its epoch pointer is null). A send cell's hit reads
@@ -5987,7 +5989,8 @@ singleton, `block in Owner`, `<main>` and `<class:Name>`, the owner being the cl
 frame's self). The frames are the collector's records (`gc_top`), which keep the file and the line of the last call
 (`pos_file`, `pos_line`); a call, an index, an operator or a constant read stores the line, and the lowering puts the
 frame's label (an index into the names that follow the file names in the module's blob, one empty name between them) above
-the file index in the same register, so no frame record grows. A raise (`raise_new`) copies the frames raw (`bt_capture`: no
+the file index in the same register, so no frame record grows. LINE_ONCE (`drop_same_lines`) leaves out a store of the
+word that the register holds already on every path. A raise (`raise_new`) copies the frames raw (`bt_capture`: no
 formatting, as most raises are rescued), and `uncaught_exit` prints the last copy. `MRBBC_BACKTRACE=1` prints the frames of
 every raise as it is raised, rescued or not, with `PROG: raised MESSAGE (CLASS)` before them. Without positions there is
 no per-frame data and nothing changes (the lower rterr tests read the last stderr line, which stays the error's). The

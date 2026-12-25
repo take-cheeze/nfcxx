@@ -1,6 +1,7 @@
 // The client's side of ssh:// (Nix's "serve" protocol, to "nix-store --serve --write") and ssh-ng:// (its worker protocol, to
 // "nix-daemon --stdio"), both through the user's own ssh. What the other side sends is checked: sizes, names of paths, and hashes and
 // signatures where a path is added to this store.
+#include "helper.hpp"
 #include "remote.hpp"
 
 #include <fcntl.h>
@@ -19,7 +20,8 @@ void Wire::read(char *p, size_t n) {
     if (at == rbuf.size()) {
       rbuf.resize(65536), at = 0;
       ssize_t k;
-      while ((k = ::read(in, rbuf.data(), rbuf.size())) < 0 && errno == EINTR) {}
+      if (from) k = (ssize_t)from(rbuf.data(), rbuf.size());
+      else while ((k = ::read(in, rbuf.data(), rbuf.size())) < 0 && errno == EINTR) {}
       rbuf.resize(k > 0 ? (size_t)k : 0);
       if (k <= 0) throw Error(ended ? ended() : "the other side ended the connection");
     }
@@ -37,7 +39,7 @@ uint64_t Wire::num() {
 }
 Str Wire::str(size_t max) {
   uint64_t n = num();
-  if (n > max || (taken += n) > 1u << 30) throw Error("bad answer from the other side: a string of " + std::to_string(n) + " bytes");
+  if (n > max || (taken += n) > 1u << 30) throw Error("bad " + Str(kind) + " from the other side: a string of " + std::to_string(n) + " bytes");
   Str s;
   while (s.size() < n) {   // no memory for what does not come
     size_t k = (size_t)std::min<uint64_t>(n - s.size(), 1 << 20), o = s.size();
@@ -56,7 +58,7 @@ Strs Wire::strs() {
 Str Wire::path(bool mayBeEmpty) {
   Str p = str(4096);
   if (p.empty() && mayBeEmpty) return p;
-  if (p.find('\0') != Str::npos || !isStorePath(p)) throw Error("bad answer from the other side: '" + p + "' is not a store path");
+  if (p.find('\0') != Str::npos || !isStorePath(p)) throw Error("bad " + Str(kind) + " from the other side: '" + p + "' is not a store path");
   return p;
 }
 StrSet Wire::paths() {
@@ -115,7 +117,19 @@ Derivation readDerivation(Wire &w, const Str &name) {
   return d;
 }
 
+void putOutputs(Wire &w, const BuildReply &b) {
+  w.put(b.outputs.size());
+  for (auto &[k, r] : b.outputs) w.put(r.id + "!" + k).put(r.json().dump());
+}
+
 namespace {
+void readOutputs(Wire &w, BuildReply &b) {
+  for (uint64_t n = w.num(); n; n--) {
+    w.str(4096);
+    auto r = Realisation::parse(Json::parse(w.str(1 << 20)));
+    b.outputs[r.out] = r;
+  }
+}
 // --- ssh ---
 // OPTIONS as a shell would split them, without its other expansions
 Strs optionWords(const Str &t) {
@@ -181,6 +195,13 @@ struct Ssh {
   std::unique_ptr<HostPipe> p;
   std::thread logger;
   int status = -1;
+  // the daemon of the host's own Nix, or of a socket: from outside of the namespace, where /nix is the host's
+  Ssh(const UriParts &u, const std::function<void(const Str &)> &log) : name(u.base) {
+    for (auto &[k, v] : u.params) throw Error("parameter '" + k + "' of '" + name + "' is not supported");
+    Str socket = u.base == "daemon" ? getEnv("NIX_DAEMON_SOCKET_PATH", "/nix/var/nix/daemon-socket/socket") : u.base.substr(7);
+    if (socket.empty() || socket[0] != '/') throw Error("the store '" + name + "' needs an absolute path");
+    start({toolPath, "__relay", socket}, log);
+  }
   Ssh(const UriParts &u, const Str &program, const Strs &args, const std::function<void(const Str &)> &log) : name(u.base) {
     SshTarget t(u.base);
     Str prog = program, there;
@@ -214,6 +235,9 @@ struct Ssh {
     for (auto &x : command) x = remoteWord(x);
     c.insert(c.end(), {"--", t.text(), joinStr(" ", command)});
     if (conf.offline) throw Error("cannot connect to '" + name + "' with --offline");
+    start(c, log);
+  }
+  void start(const Strs &c, const std::function<void(const Str &)> &log) {
     int in[2], err[2] = {-1, 2};
     if (pipe2(in, O_CLOEXEC) < 0 || (log && pipe2(err, O_CLOEXEC) < 0)) sysErr("creating a pipe");
     p = std::make_unique<HostPipe>(c, in[0], err[1]);
@@ -243,16 +267,8 @@ struct Ssh {
   }
   ~Ssh() { finish(), errFd >= 0 && close(errFd); }
 };
-// a message of the other side, for this terminal: without its colours and other control characters
 Str why(const Str &e) {
-  Str r;
-  for (size_t i = 0; i < e.size(); i++) {
-    unsigned char c = (unsigned char)e[i];
-    if (c == 27 && i + 1 < e.size() && e[i + 1] == '[')
-      for (i += 2; i < e.size() && !(e[i] >= 64 && e[i] <= 126);) i++;
-    else if (c == '\n' || c == '\t' || (c >= 32 && c != 127)) r += (char)c;
-  }
-  r = trim(r);
+  Str r = printable(e);
   return r.empty() ? "no reason given" : r;
 }
 
@@ -262,14 +278,15 @@ struct Connection : RemoteStore {
   bool up = false, broken = false;
   Connection(const UriParts &u, const Str &program, const Strs &args, const std::function<void(const Str &)> &log) {
     name = u.base;
-    ssh = std::make_unique<Ssh>(u, program, args, log);
+    const bool local = !startsWith(u.base, "ssh");
+    ssh = local ? std::make_unique<Ssh>(u, log) : std::make_unique<Ssh>(u, program, args, log);
     w.in = ssh->p->fd, w.out = ssh->to;
     auto p = u.params.find("remote-program");
-    w.ended = [this, prog = p == u.params.end() ? program : p->second] {
+    w.ended = [this, local, prog = p == u.params.end() ? program : p->second] {
       broken = true;
       int s = ssh->finish();
       Str end = s ? " (exit code " + std::to_string(s) + ")" : "";
-      if (!up) return "cannot connect to '" + name + "'" + (s == 255 ? " by ssh" : ": '" + prog + "' did not answer there") + end;
+      if (!up) return "cannot connect to '" + name + "'" + (local ? "" : s == 255 ? " by ssh" : ": '" + prog + "' did not answer there") + end;
       return "the connection to '" + name + "' ended early" + end;
     };
   }
@@ -309,6 +326,10 @@ struct Serve : Connection {
     if (v >> 8 != 2 || (v & 255) < 5) throw Error("'" + name + "' has an unsupported version of 'nix-store --serve'");
     minor = std::min(v, serveVersion) & 255;
     up = true;
+  }
+  void limits() {   // then: rebuilds, and whether they must agree; keep a failed build's directory
+    w.put(conf.maxSilent).put(conf.timeout).put(conf.maxLog).put((uint64_t)0).put((uint64_t)0);
+    if (minor >= 7) w.put((uint64_t)conf.keepFailed);
   }
   StrSet have(const StrSet &paths, bool substitute) override {
     usable();
@@ -352,23 +373,29 @@ struct Serve : Connection {
     usable();
     w.put((uint64_t)8).put(drv);
     putDerivation(w, d);
-    // no limits: silence, time, the log's size; rebuilds, and whether they must agree; keep a failed build's directory
-    w.put((uint64_t)0).put((uint64_t)0).put((uint64_t)0).put((uint64_t)0).put((uint64_t)0);
-    if (minor >= 7) w.put((uint64_t)conf.keepFailed);
+    limits();
     w.flush();
     BuildReply r;
     r.status = w.num(), r.error = why(w.str());
     for (int i = 0; i < 4; i++) w.num();   // times built, not deterministic, start, stop
-    if (minor >= 6)
-      for (uint64_t n = w.num(); n; n--) w.str(), w.str();
+    if (minor >= 6) readOutputs(w, r);
     return r;
+  }
+  void buildAll(const Strs &want) override {
+    usable();
+    w.put((uint64_t)6).putAll(want);
+    limits();
+    w.flush();
+    if (w.num()) throw Error("'" + name + "' says: " + why(w.str()));
   }
 };
 
-// --- "nix-daemon --stdio" ---
+// --- "nix-daemon --stdio", or a daemon's socket ---
 struct Worker : Connection {
-  static const uint64_t version = 0x122;   // 1.34: before feature sets, and what every Nix since 2.8 speaks
+  static const uint64_t version = 0x123;   // 1.35: before feature sets, and what every Nix since 2.13 speaks
   uint64_t minor = 0;
+  Json said;
+  Json about() override { return said; }
   std::function<void(const Str &)> log;
   Worker(const UriParts &u, const std::function<void(const Str &)> &l) : Connection(u, "nix-daemon", {"--stdio"}, l), log(l) {
     w.put((uint64_t)0x6e697863).flush();
@@ -377,9 +404,21 @@ struct Worker : Connection {
     if (v >> 8 != 1 || (v & 255) < 32) throw Error("the Nix of '" + name + "' is too old for ssh-ng:// here: use ssh://");
     minor = std::min(v, version) & 255;
     w.put(version).put((uint64_t)0).put((uint64_t)0).flush();
-    if (minor >= 33) w.str();
+    Str nix = minor >= 33 ? w.str() : "";
+    uint64_t trusted = minor >= 35 ? w.num() : 0;
+    said = Json::object();
+    if (!nix.empty()) said["version"] = why(nix);
+    if (trusted) said["trusted"] = Json(trusted == 1);
     answer();
     up = true;
+    if (!conf.maxSilent && !conf.timeout && !conf.maxLog) return;
+    // options: keep-failed, keep-going, fallback, verbosity, jobs, silence, (hook), verbose builds, (2 unused), cores, substitute; others by name
+    w.put((uint64_t)19);
+    for (uint64_t x : {(uint64_t)conf.keepFailed, (uint64_t)conf.keepGoing, (uint64_t)conf.fallback, (uint64_t)3, (uint64_t)conf.maxJobs, conf.maxSilent,
+                       (uint64_t)1, (uint64_t)0, (uint64_t)0, (uint64_t)0, (uint64_t)conf.cores, (uint64_t)conf.substitute})
+      w.put(x);
+    w.put((uint64_t)2).put(Str("timeout")).put(std::to_string(conf.timeout)).put(Str("max-build-log-size")).put(std::to_string(conf.maxLog)).flush();
+    answer();
   }
   void fields() {
     for (uint64_t n = w.num(); n; n--)
@@ -392,7 +431,7 @@ struct Worker : Connection {
       w.taken = 0;
       uint64_t m = w.num();
       if (m == 0x616c7473) return;                       // the last
-      if (m == 0x6f6c6d67) tell(trim(w.str()));          // a line of the log
+      if (m == 0x6f6c6d67) tell(printable(w.str()));         // a line of the log
       else if (m == 0x53545254) {                        // an activity starts
         w.num(), w.num(), w.num();
         w.str();
@@ -461,7 +500,7 @@ struct Worker : Connection {
   void put(const PathInfo &i, const std::function<void(const Sink &)> &give) override {
     usable();
     w.put((uint64_t)39).put(i.path).put(i.deriver).put(i.hash.hex()).putAll(i.refs).put((uint64_t)i.time).put(i.narSize).put((uint64_t)0);
-    w.putAll(i.sigs).put(i.ca).put((uint64_t)0).put((uint64_t)!conf.requireSigs);
+    w.putAll(i.sigs).put(i.ca).put((uint64_t)0).put((uint64_t)(noSigs || !conf.requireSigs));
     Str part;   // the archive goes in parts, each after its size
     auto send = [&] {
       w.put((uint64_t)part.size()).raw(part.data(), part.size());
@@ -484,15 +523,52 @@ struct Worker : Connection {
     BuildReply r;
     r.status = w.num(), r.error = why(w.str());
     for (int i = 0; i < 4; i++) w.num();
-    for (uint64_t n = w.num(); n; n--) w.str(), w.str();
+    readOutputs(w, r);
     return r;
+  }
+  void buildAll(const Strs &want) override {
+    usable();
+    w.put((uint64_t)9).putAll(want).put((uint64_t)0).flush();
+    answer(), w.num();
+  }
+  void addSigs(const Str &path, const Strs &sigs) override {
+    usable();
+    w.put((uint64_t)37).put(path).putAll(sigs).flush();
+    answer(), w.num();
+  }
+  void putLog(const Str &drv, const Str &text) override {
+    usable();
+    w.put((uint64_t)45).put(baseName(drv));
+    for (size_t o = 0; o < text.size(); o += 32768) {   // in parts, each after its size
+      size_t n = std::min<size_t>(text.size() - o, 32768);
+      w.put((uint64_t)n).raw(text.data() + o, n);
+    }
+    w.put((uint64_t)0).flush();
+    answer(), w.num();
+  }
+  std::optional<Realisation> realisation(const Str &id, const Str &out) override {
+    usable();
+    w.put((uint64_t)43).put(id + "!" + out).flush();
+    answer();
+    std::optional<Realisation> r;
+    for (uint64_t n = w.num(); n; n--) r = Realisation::parse(Json::parse(w.str(1 << 20)));
+    if (r && (r->id != id || r->out != out)) throw Error("bad answer from '" + name + "': nobody asked for realisation '" + r->id + "!" + r->out + "'");
+    return r;
+  }
+  bool addRealisation(const Realisation &r) override {
+    usable();
+    w.put((uint64_t)42).put(r.json().dump()).flush();
+    answer();
+    return true;
   }
 };
 }  // namespace
 
-bool isRemoteUri(const Str &uri) { return startsWith(uri, "ssh://") || startsWith(uri, "ssh-ng://"); }
+bool isRemoteUri(const Str &uri) {
+  return startsWith(uri, "ssh://") || startsWith(uri, "ssh-ng://") || uri == "daemon" || startsWith(uri, "unix://");
+}
 std::unique_ptr<RemoteStore> connectRemote(const Str &uri, const std::function<void(const Str &)> &log) {
   UriParts u = parseStoreUri(uri);
-  if (startsWith(u.base, "ssh-ng://")) return std::make_unique<Worker>(u, log);
+  if (!startsWith(u.base, "ssh://")) return std::make_unique<Worker>(u, log);
   return std::make_unique<Serve>(u, log);
 }

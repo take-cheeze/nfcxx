@@ -2906,6 +2906,8 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
       if (maybe != nullptr) *maybe = name;
       return "";
     }
+    // a gem's Marshal, whose methods are native, writes objects too: the send finds it at run time
+    if (name == "Marshal" && sh.native_names.count(sym_at(irep, insns[idx].args.at(1), insns[idx].pc)) != 0) return "";
     return name;
   }
   return "";
