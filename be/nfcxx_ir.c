@@ -31,6 +31,9 @@ Anything not lowered prints an (unsupported KIND NAME) marker, counted by NFCXX_
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/types.h>
+#endif
 
 USING_NAMESPACE_EDG
 
@@ -1392,6 +1395,12 @@ static const char *ir_slot_op(const void *key, const char *base, a_type_ptr t, u
 }
 
 static void ir_tmp_note(const char *op);
+static void ir_tmp_zeroed(const char *op);
+static int ir_loop_seq = 0, ir_loop_cur = 0; /* the innermost loop that is being lowered (0: none), a number of its own */
+/* The temporary whose declaration or initialization is lowered as a statement of its own, just before the full expression it is
+   of: the constant part of `{n, 2}`. That is no use of it by another expression: its storage starts there, and ends with the
+   full expression. */
+static a_variable_ptr ir_tmp_init_var = NULL;
 static int ir_fact_var(a_variable_ptr var);
 static int ir_fact_is_open(a_variable_ptr var);
 static void ir_fact_first_use(a_variable_ptr var, const char *op);
@@ -1431,7 +1440,8 @@ static ir_val ir_var_addr(a_variable_ptr var, a_type_ptr t, int vol)
   if (op == NULL) op = ir_slot_op(var, ir_name_or(var->source_corresp.name, "tmp"), var->type, (unsigned long long)alignment_of_variable(var));
   /* a temporary: made by the lowering, or an unnamed object of the front end's (a range-based for's range and iterators) */
   if ((var->lowering_generated || var->source_corresp.name == NULL) && ir_fact_var(var) && !ir_fact_is_open(var)) {
-    ir_tmp_note(op);
+    if (var == ir_tmp_init_var) ir_tmp_zeroed(op);
+    else ir_tmp_note(op);
     if (var->lowering_generated) ir_cl_use(var, op);
   } else {
     ir_fact_first_use(var, op);
@@ -2384,6 +2394,8 @@ typedef struct ir_tmp_use {
   char *op;
   int uses;
   char *ref; /* the local reference that is bound to it (ir_tmp_extend), or NULL */
+  int zeroed; /* its declaration zeroes it before its full expression (ir_tmp_zeroed) */
+  int loop;   /* the loop that this is in (ir_loop_cur) */
   struct ir_tmp_use *next;
 } ir_tmp_use;
 static ir_tmp_use *ir_tmp_uses = NULL, **ir_tmp_uses_end = &ir_tmp_uses;
@@ -2398,10 +2410,26 @@ static ir_tmp_use *ir_tmp_use_of(const char *op)
   u->op = ir_dup(op);
   u->uses = 0;
   u->ref = NULL;
+  u->zeroed = 0;
+  u->loop = 0;
   u->next = NULL;
   *ir_tmp_uses_end = u;
   ir_tmp_uses_end = &u->next;
   return u;
+}
+
+static void ir_tmp_zeroed(const char *op)
+{
+  ir_tmp_use *u;
+  int marking = ir_zero_marking;
+  if (!ir_borrow) return;
+  u = ir_tmp_use_of(op);
+  if (u->zeroed) return;
+  u->zeroed = 1;
+  u->loop = ir_loop_cur;
+  ir_zero_marking = 0;
+  ir_line(2, ir_fmt("\001%s\002(decl %s temp)\002", u->op, u->op));
+  ir_zero_marking = marking;
 }
 
 static void ir_tmp_note(const char *op)
@@ -2411,7 +2439,8 @@ static void ir_tmp_note(const char *op)
   ir_tmp_use *u;
   if (!ir_borrow) return;
   u = ir_tmp_use_of(op);
-  if (t == NULL) {
+  /* (what OpenMP collapses is zeroed before the loops and used inside: it is not made again in each round) */
+  if (t == NULL || (u->zeroed && u->loop != ir_loop_cur)) {
     u->uses = -1;
     return;
   }
@@ -2446,7 +2475,8 @@ static void ir_tmp_flush(ir_tmp_scope *t, int d)
   if (!t->active) return;
   ir_buf_end(&t->buf);
   ir_tmp_cur = t->outer;
-  for (i = 0; i < t->n; i++) ir_line(d, ir_fmt("\001%s\002(decl %s temp)\002", t->ops[i], t->ops[i]));
+  for (i = 0; i < t->n; i++)
+    if (!ir_tmp_use_of(t->ops[i])->zeroed) ir_line(d, ir_fmt("\001%s\002(decl %s temp)\002", t->ops[i], t->ops[i]));
   ir_buf_write(&t->buf, nf_out);
   ir_buf_close(&t->buf);
   free(t->buf.data);
@@ -2471,46 +2501,6 @@ static void ir_tmp_mark(int d, int entry)
   if (ir_borrow) ir_line(d, entry ? "\004" : "\003");
 }
 
-/* The lowering splits one C++ full expression into statements linked by pointer temporaries: `return {j + 1, gt};` stores the
-   address of the materialized `j + 1` in a pointer temporary, in a full expression of its own, and passes the pointer to the
-   constructor in the next. The C++ temporary lives to the end of the whole full expression, so a temporary whose address is
-   stored in a temporary kept for the function (uses -1) is kept for the function too (to a fixed point). */
-static void ir_tmp_widen(const char *data, size_t len)
-{
-  int changed = 1;
-  while (changed) {
-    size_t i = 0;
-    changed = 0;
-    while (i < len) {
-      size_t eol = i, p, e, vb, db;
-      while (eol < len && data[eol] != '\n') eol++;
-      p = i;
-      while (p < eol && data[p] == ' ') p++;
-      i = eol + 1;
-      /* (store (ptr ...) DEST VALUE): VALUE and DEST are the last two tokens */
-      if (eol - p < 12 || strncmp(data + p, "(store (ptr ", 12) != 0 || data[eol - 1] != ')') continue;
-      e = eol - 1;
-      vb = e;
-      while (vb > p && data[vb - 1] != ' ') vb--;
-      if (vb <= p + 1) continue;
-      db = vb - 1;
-      while (db > p && data[db - 1] != ' ') db--;
-      {
-        ir_tmp_use *val = NULL, *dst = NULL, *u;
-        for (u = ir_tmp_uses; u != NULL; u = u->next) {
-          size_t n = strlen(u->op);
-          if (n == e - vb && strncmp(data + vb, u->op, n) == 0) val = u;
-          if (n == vb - 1 - db && strncmp(data + db, u->op, n) == 0) dst = u;
-        }
-        if (val != NULL && dst != NULL && dst->uses == -1 && val->uses != -1) {
-          val->uses = -1;
-          changed = 1;
-        }
-      }
-    }
-  }
-}
-
 static int ir_line_mentions(const char *data, size_t p, size_t eol, const char *op)
 {
   size_t n = strlen(op), k;
@@ -2531,6 +2521,115 @@ static char *ir_tmp_let(const char *data, size_t len, size_t p, const char *reg)
   return ir_fmt("%.*s", (int)(eol - k), data + k);
 }
 
+/* A call of std::initializer_list's constructor on an array: (eval (call void &"_ZNSt16initializer_listI...EC1EPK..." LIST ARRAY LENGTH)) */
+static int ir_tmp_ilist(const char *data, size_t p, size_t eol)
+{
+  return eol - p >= 44 && strncmp(data + p, "(eval (call void &\"_ZNSt16initializer_listI", 43) == 0 && ir_line_mentions(data, p, eol, "EC1EPK");
+}
+
+/* The end of ARRAY in such a line, which is before the length, "(const unsigned_long N)". */
+static size_t ir_tmp_ilist_end(const char *data, size_t p, size_t eol)
+{
+  while (eol > p && data[eol - 1] != '(') eol--;
+  return eol > p + 2 ? eol - 2 : p;
+}
+
+/* The lowering splits one C++ full expression into statements linked by pointer temporaries: `return {j + 1, gt};` stores the
+   address of the materialized `j + 1` in a pointer temporary, in a full expression of its own, and passes the pointer to the
+   constructor in the next. The C++ temporary lives to the end of the whole full expression, so a temporary whose address is
+   stored in a temporary kept for the function (uses -1) is kept for the function too (to a fixed point).
+   So is the array behind an initializer_list that is kept (`for (int x : {n, 4})`), or copied to one that is (the argument of
+   `std::vector<int> v{n, 4};`). */
+static void ir_tmp_widen(const char *data, size_t len)
+{
+  int changed = 1;
+  while (changed) {
+    size_t i = 0;
+    changed = 0;
+    while (i < len) {
+      size_t eol = i, p, e, vb, db;
+      int ilist;
+      while (eol < len && data[eol] != '\n') eol++;
+      p = i;
+      while (p < eol && data[p] == ' ') p++;
+      i = eol + 1;
+      /* (store (ptr ...) DEST VALUE): VALUE and DEST are the last two tokens */
+      ilist = ir_tmp_ilist(data, p, eol);
+      if (ilist) {
+        e = ir_tmp_ilist_end(data, p, eol);
+      } else if (eol - p > 9 && strncmp(data + p, "(copy 16 ", 9) == 0) { /* (copy 16 DEST LIST 8): a list that is passed on */
+        e = eol;
+        while (e > p && data[e - 1] != ' ') e--;
+        e--;
+      } else {
+        if (eol - p < 12 || strncmp(data + p, "(store (ptr ", 12) != 0 || data[eol - 1] != ')') continue;
+        e = eol - 1;
+      }
+      vb = e;
+      while (vb > p && data[vb - 1] != ' ') vb--;
+      if (vb <= p + 1) continue;
+      db = vb - 1;
+      while (db > p && data[db - 1] != ' ') db--;
+      {
+        ir_tmp_use *val = NULL, *dst = NULL, *u;
+        char *value = ir_fmt("%.*s", (int)(e - vb), data + vb), *def;
+        int casts = 0;
+        while (value[0] == '%' && casts++ < 4 && (def = ir_tmp_let(data, len, p, value)) != NULL && strstr(def, ") (bitcast (ptr ") != NULL) {
+          char *at = strrchr(def, ' ') + 1;
+          value = ir_fmt("%.*s", (int)strcspn(at, ")"), at);
+        }
+        for (u = ir_tmp_uses; u != NULL; u = u->next) {
+          size_t n = strlen(u->op);
+          if (strcmp(value, u->op) == 0) val = u;
+          if (n == vb - 1 - db && strncmp(data + db, u->op, n) == 0) dst = u;
+        }
+        if (val != NULL && dst != NULL && dst->uses == -1 && val->uses != -1) {
+          val->uses = -1;
+          changed = 1;
+        }
+      }
+    }
+  }
+}
+
+/* The temporary whose address, or that of a member of it, VALUE is (a temporary or a register set before P), or NULL. *LITERAL is
+   cleared when it is not the address of a compound literal as it is (ir_tmp_extend). */
+static ir_tmp_use *ir_tmp_named(const char *data, size_t len, size_t p, const char *value, int *literal)
+{
+  ir_tmp_use *u, *val = NULL;
+  char *def;
+  int casts = 0;
+  size_t k;
+  if (value[0] != '%') {
+    for (u = ir_tmp_uses; u != NULL; u = u->next)
+      if (strcmp(u->op, value) == 0) val = u;
+    return val;
+  }
+  def = ir_tmp_let(data, len, p, value); /* the register's definition, which comes before */
+  /* a cast of a cast: `const int *p = (int[]){1, 2};` */
+  while (def != NULL && casts++ < 4 && strstr(def, ") (bitcast (ptr ") != NULL && strrchr(def, '%') != NULL && strrchr(def, '%') > strstr(def, "(bitcast"))
+    def = ir_tmp_let(data, len, p, ir_fmt("%.*s", (int)strcspn(strrchr(def, '%'), " )"), strrchr(def, '%')));
+  if (def == NULL) return NULL;
+  k = strlen(def);
+  if (!ir_line_mentions(def, 0, k, ") (bitcast (ptr ") && !ir_line_mentions(def, 0, k, ") (offset $\"")) return NULL;
+  if (ir_line_mentions(def, 0, k, ") (bitcast (ptr (const ") || !ir_line_mentions(def, 0, k, ") (bitcast (ptr ")) *literal = 0;
+  for (u = ir_tmp_uses; u != NULL; u = u->next)
+    if (ir_line_mentions(def, 0, k, ir_fmt(" %s)", u->op)) || ir_line_mentions(def, 0, k, ir_fmt("(offset %s ", u->op))) val = u;
+  return val;
+}
+
+/* Bind the temporary that VALUE names to the scope of DEST, if DEST extends it. */
+static void ir_tmp_bind(const char *data, size_t len, size_t p, const char *value, const char *dest, unsigned long long off, int literal, int ilist)
+{
+  ir_ref_member *m;
+  ir_tmp_use *val = ir_tmp_named(data, len, p, value, &literal);
+  int bound;
+  if (val == NULL || val->uses != 1 || val->ref != NULL) return;
+  bound = (literal || ilist) && ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", dest));
+  for (m = ir_ref_members; m != NULL && !bound; m = m->next) bound = m->off == off && strcmp(m->op, dest) == 0;
+  if (bound || (off == 0 && ir_line_mentions(data, 0, len, ir_fmt("(decl %s ref)", dest)))) val->ref = ir_dup(dest);
+}
+
 /* `const int &i = n + 1;`: the temporary lives as long as the reference bound to it. Its address, or that of a member of it, is
    stored in the slot of a reference ((decl DEST ref)) as it is, not as the result of a call or of a load; the store is
      (store (ptr T) DEST TMP), or the same with a register, (let %N (ptr T) (bitcast (ptr T) TMP)) or (offset TMP OFF), before it.
@@ -2540,23 +2639,30 @@ static char *ir_tmp_let(const char *data, size_t len, size_t p, const char *reg)
    A pointer is not enough: what it is set to dies with the full expression (`const char *p = string("x").c_str();`). The exception is a
    GNU compound literal, `int *p = (int[]){1, 2};`, to which this compiler gives the lifetime of its block (as in C, and as the
    AddressSanitizer facts above have it). It is told by its address, a pointer to non-const that is stored as it is: C++ takes the
-   address of no other temporary, and the array behind a std::initializer_list is const. */
+   address of no other temporary, and the array behind a std::initializer_list is const. `c ? (int[]){n, 1} : (int[]){2, n}` stores a
+   register that each arm sets, (let %N (ptr T) (null (ptr T))) and (set %N VALUE): each is such a value.
+   The array behind a std::initializer_list lives as long as the list that is made of it: a call of the list's constructor on a
+   declared local, or on a reference member of one. `l = {n, 2};` makes a temporary list, and extends nothing. */
 static void ir_tmp_extend(const char *data, size_t len)
 {
   size_t i = 0;
   while (i < len) {
     size_t eol = i, p, vb, db, k;
-    ir_tmp_use *u, *val = NULL;
     char *dest, *value, *def = NULL;
     unsigned long long off = 0;
-    int literal, bound;
+    int literal, ilist;
     while (eol < len && data[eol] != '\n') eol++;
     p = i;
     while (p < eol && data[p] == ' ') p++;
     i = eol + 1;
-    if (eol - p < 12 || strncmp(data + p, "(store (ptr ", 12) != 0) continue;
+    ilist = ir_tmp_ilist(data, p, eol);
+    if (!ilist && (eol - p < 12 || strncmp(data + p, "(store (ptr ", 12) != 0)) continue;
     /* (closing parentheses of the block around the statement may follow it) */
     while (eol > p && data[eol - 1] == ')') eol--;
+    if (ilist) { /* ... LIST ARRAY (const unsigned_long N): what is before the length */
+      eol = ir_tmp_ilist_end(data, p, eol);
+      if (eol == p) continue;
+    }
     vb = eol;
     while (vb > p && data[vb - 1] != ' ') vb--;
     if (vb <= p + 1) continue;
@@ -2575,29 +2681,16 @@ static void ir_tmp_extend(const char *data, size_t len)
       dest = ir_fmt("%.*s", (int)(strchr(at + 11, ' ') - (at + 10)), at + 10);
       literal = 0;
     }
-    if (value[0] == '%') { /* the register's definition, which comes before */
-      int casts = 0;
-      def = ir_tmp_let(data, len, p, value);
-      /* a cast of a cast: `const int *p = (int[]){1, 2};` */
-      while (def != NULL && casts++ < 4 && strstr(def, ") (bitcast (ptr ") != NULL && strrchr(def, '%') != NULL && strrchr(def, '%') > strstr(def, "(bitcast"))
-        def = ir_tmp_let(data, len, p, ir_fmt("%.*s", (int)strcspn(strrchr(def, '%'), " )"), strrchr(def, '%')));
-      if (def == NULL) continue;
-      k = strlen(def);
-      if (!ir_line_mentions(def, 0, k, ") (bitcast (ptr ") && !ir_line_mentions(def, 0, k, ") (offset $\"")) continue;
-      if (ir_line_mentions(def, 0, k, ") (bitcast (ptr (const ") || !ir_line_mentions(def, 0, k, ") (bitcast (ptr ")) literal = 0;
-      for (u = ir_tmp_uses; u != NULL; u = u->next)
-        if (ir_line_mentions(def, 0, k, ir_fmt(" %s)", u->op)) || ir_line_mentions(def, 0, k, ir_fmt("(offset %s ", u->op))) val = u;
-    } else {
-      for (u = ir_tmp_uses; u != NULL; u = u->next)
-        if (strcmp(u->op, value) == 0) val = u;
+    def = value[0] == '%' ? ir_tmp_let(data, len, p, value) : NULL;
+    if (def != NULL && strstr(def, ") (null (ptr ") != NULL) { /* a conditional: what each arm sets */
+      char *set = ir_fmt("(set %s ", value);
+      size_t n = strlen(set);
+      for (k = 0; k + n < p; k++)
+        if (data[k] == '(' && strncmp(data + k, set, n) == 0)
+          ir_tmp_bind(data, len, k, ir_fmt("%.*s", (int)strcspn(data + k + n, " )\n"), data + k + n), dest, off, literal, ilist);
+      continue;
     }
-    if (val == NULL || val->uses != 1 || val->ref != NULL) continue;
-    bound = literal && ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", dest));
-    if (!bound) {
-      ir_ref_member *m;
-      for (m = ir_ref_members; m != NULL && !bound; m = m->next) bound = m->off == off && strcmp(m->op, dest) == 0;
-    }
-    if (bound || (off == 0 && ir_line_mentions(data, 0, len, ir_fmt("(decl %s ref)", dest)))) val->ref = ir_dup(dest);
+    ir_tmp_bind(data, len, p, value, dest, off, literal, ilist);
   }
 }
 
@@ -4725,6 +4818,10 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
     rhs = ir_rval(a1);
     lhs = ir_lval(a0);
     if (ir_is_aggregate(lhs.t)) {
+      /* A temporary that is made of a constant (`c ? f() : std::vector<int>()`): the copy is what makes the object (see ir_obl). */
+      if (ir_borrow && a0->kind == enk_variable && lhs.s[0] == '$' && a0->variant.variable.ptr->source_corresp.name == NULL &&
+          ir_fact_var(a0->variant.variable.ptr) && !ir_fact_seen(a0->variant.variable.ptr))
+        ir_obl_live(a0->variant.variable.ptr, lhs.s, ir_depth);
       ir_copy(lhs.t, lhs.s, rhs.s);
       ir_note(0, eok_assign, 1);
       return want_addr ? lhs : ir_mk_value(lhs.s, lhs.t);
@@ -9565,7 +9662,12 @@ static void ir_decl_zero(a_statement_ptr s)
          (kind == initk_dynamic && var->initializer.dynamic != NULL && var->initializer.dynamic->is_partially_initialized)) &&
         !ir_init_follows(s, var)) {
       ir_zero_marking = ir_borrow && ir_is_class_type(var->type);
-      ir_zero_object(ir_var_addr(var, var->type, ir_is_volatile(var->type)), var->type);
+      ir_tmp_init_var = var;
+      {
+        ir_val at = ir_var_addr(var, var->type, ir_is_volatile(var->type));
+        ir_tmp_init_var = NULL;
+        ir_zero_object(at, var->type);
+      }
       ir_zero_marking = 0;
     }
     /* -ftrivial-auto-var-init=zero: an automatic variable with no initializer is all-bits-zero from its declaration (padding
@@ -9747,6 +9849,7 @@ static void ir_guarded_atexit(an_expr_node_ptr e, int d)
 
 static void ir_stmt(a_statement_ptr s, int d)
 {
+  int loop;
   ir_depth = d;
   if (s == NULL) {
     ir_line(d, "(nil-stmt)");
@@ -9837,6 +9940,8 @@ static void ir_stmt(a_statement_ptr s, int d)
       return;
     case stmk_while:
       ir_note(1, stmk_while, 1);
+      loop = ir_loop_cur;
+      ir_loop_cur = ++ir_loop_seq;
       ir_line(d, "(loop");
       ir_line(d + 1, "(body");
       ir_exit_unless(d + 2, s->expr);
@@ -9846,9 +9951,12 @@ static void ir_stmt(a_statement_ptr s, int d)
       ir_close(1);
       ir_line(d + 1, "(step)");
       ir_close(1);
+      ir_loop_cur = loop;
       return;
     case stmk_end_test_while:
       ir_note(1, stmk_end_test_while, 1);
+      loop = ir_loop_cur;
+      ir_loop_cur = ++ir_loop_seq;
       ir_line(d, "(loop");
       ir_line(d + 1, "(body");
       ir_loop_push(s->variant.loop_statement);
@@ -9860,6 +9968,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       ir_exit_unless(d + 2, s->expr);
       ir_close(1);
       ir_close(1);
+      ir_loop_cur = loop;
       return;
     case stmk_for: {
       a_for_loop_ptr extra = s->variant.for_loop.extra_info;
@@ -9867,6 +9976,8 @@ static void ir_stmt(a_statement_ptr s, int d)
       ir_omp_scope *omp_mark = ir_omp_enter(extra != NULL ? extra->for_init_scope : NULL);
       ir_note(1, stmk_for, 1);
       if (extra != NULL && extra->initialization != NULL) ir_stmt(extra->initialization, d);
+      loop = ir_loop_cur;
+      ir_loop_cur = ++ir_loop_seq;
       ir_line(d, "(loop");
       ir_line(d + 1, "(body");
       if (s->expr != NULL) ir_exit_unless(d + 2, s->expr);
@@ -9886,6 +9997,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       }
       ir_close(1);
       ir_close(1);
+      ir_loop_cur = loop;
       ir_omp_leave(omp_mark);
       ir_cu_close(cu_mark, d, 1);
       return;
@@ -10046,7 +10158,12 @@ static void ir_stmt(a_statement_ptr s, int d)
       /* An initializer is a full expression: its temporaries end after the store or constructor call. */
       ir_tmp_scope tmps;
       ir_tmp_begin(&tmps);
+      {
+        a_variable_ptr var = s->variant.dynamic_init->variable;
+        if (var != NULL && var->lowering_generated && ir_is_aggregate(var->type)) ir_tmp_init_var = var;
+      }
       ir_stmt_init(s, d);
+      ir_tmp_init_var = NULL;
       ir_tmp_flush(&tmps, d);
       ir_tmp_end(&tmps, d);
       return;
@@ -10677,8 +10794,45 @@ static void ir_contracts(a_scope_ptr scope, const char *primary)
   fclose(f);
 }
 
-/* Entry point. Called by back_end() when NFCXX_PATHB_MODE=ir. */
+static void ir_print_module(void);
+
+/* Entry point. Called by back_end() when NFCXX_PATHB_MODE=ir.
+   NFCXX_IR_BORROW_OUT=PATH (pathb-dump.rb --borrow-out): the module is printed twice from the one parse, by two processes: a
+   child writes what `--borrow --ir-loc` prints to PATH (-fborrowck, docs/notes/pathb-borrowck.md, "Speed"), and this one prints the compile's IR as
+   usual. The printer's state is all set below here, so the child's output is that of a run of its own. The child's messages
+   are the compile's own, so they are dropped. This process does not wait for the child, which would hold up the compile: the
+   child writes PATH.part, which becomes PATH once it is whole, and leaves an empty PATH.none when it could not write it (none of
+   these when it crashed). */
 void nfcxx_ir_back_end(void)
+{
+#if !defined(_WIN32)
+  const char *borrow_out = getenv("NFCXX_IR_BORROW_OUT");
+  pid_t child = -1;
+  if (borrow_out != NULL && borrow_out[0] != 0) {
+    fflush(stdout);
+    fflush(stderr);
+    child = fork();
+    if (child == 0) {
+      setenv("NFCXX_PATHB_BORROW", "1", 1);
+      setenv("NFCXX_IR_LOC", "1", 1);
+      unsetenv("NFCXX_IR_FRESH");
+      unsetenv("NFCXX_IR_NOINLINE");
+      unsetenv("NFCXX_IR_VEC_HELPERS");
+      unsetenv("NFCXX_PATHB_STATS");
+      char *part = ir_fmt("%s.part", borrow_out);
+      if (freopen("/dev/null", "r", stdin) != NULL && freopen("/dev/null", "w", stderr) != NULL && freopen(part, "w", stdout) != NULL) {
+        ir_print_module();
+        if (fflush(stdout) == 0 && !ferror(stdout) && rename(part, borrow_out) == 0) _exit(0); /* (not exit: the front end's files are the parent's) */
+      }
+      if (freopen(ir_fmt("%s.none", borrow_out), "w", stdout) == NULL) _exit(EXIT_FAILURE);
+      _exit(EXIT_FAILURE);
+    }
+  }
+#endif
+  ir_print_module();
+}
+
+static void ir_print_module(void)
 {
   a_scope_ptr scope = il_header.primary_scope;
   const char *file_name = il_header.primary_source_file->file_name;

@@ -28,7 +28,7 @@ parser = OptionParser.new do |opts|
   opts.banner = 'usage: setup-mrbbc-scripts.rb [--script=NAME... | --all | --mrb-scripts] [--check | --force | --cache-key] ' \
                 '[--jobs=N] [OUTPUT_DIR]'
   opts.on('--script=NAME', NfcxxMrbbc::BUILDS.keys) { |name| targets << name }
-  opts.on('--all', 'every helper') { targets.concat(NfcxxMrbbc::HELPERS.keys) }
+  opts.on('--all', 'every helper that the driver runs') { targets.concat(NfcxxMrbbc::HELPERS.keys + NfcxxMrbbc::DRIVER_SCRIPTS) }
   opts.on('--mrb-scripts', 'every script of scripts/mrb.rb') { targets.concat(NfcxxMrbbc::MRB_SCRIPT_LIST.map(&:name)) }
   opts.on('--check', 'build nothing; fail when a helper is missing or stale') { mode = :check }
   opts.on('--force', 'rebuild even when the stamp says the inputs are unchanged') { mode = :force }

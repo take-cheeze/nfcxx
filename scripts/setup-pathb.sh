@@ -338,7 +338,6 @@ edit.call("templates.c", [
    "      if (nfcxx_omp_undefined_variants()) additional_instantiation_wrapup_required = tup->additional_instantiation_wrapup_required = TRUE;\n", 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
-# `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
 edit.call("lower_il.c", [
   # the value of a thread_local reference is what its wrapper returns (lower_init.c above)
   ["    new_expr = make_call_node(wrapper, (an_expr_node_ptr)NULL);\n    check_assertion(!new_expr->is_lvalue);\n",
@@ -348,6 +347,7 @@ edit.call("lower_il.c", [
    "      overwrite_node(expr, new_expr);\n" \
    "      return;\n" \
    "    }  /* if */\n", 1],
+  # `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{inc}), 1],
   ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
    "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \

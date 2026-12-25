@@ -67,15 +67,18 @@ def check_plan(depths, repeats, stop: nil)
   size = HC::VTCM_KB * 1024
   check(loads.all? { |x| x.dst >= 0 && x.dst + x.bytes <= size }, "#{what}: a load past the VTCM")
   check(loads.each_cons(2).all? { |a, b| a.jobs <= b.jobs }, "#{what}: loads out of order")
+  ended = 0
   jobs.each_with_index do |x, i|
     dw = x.kt.zero?
     kt, nn = dw ? [21, x.stride] : [x.kt, x.nn]
     bytes = kt * nn * TILE
     src, inputs = of.fetch(x.bias)
     check(inputs == kt, "#{what}: job #{i}: #{kt} input tiles, its bias table's matrix has #{inputs}")
-    # a load that may start before this job has run, and that the job does not wait for, must not touch what the job uses
-    early = loads[x.loads..].take_while { |y| y.jobs <= i }
-    out = [x.o, dw ? (x.nn.zero? ? 4 : 1) * x.stride * TILE : x.nt * x.stride * TILE]
+    # a load that may start before this job has run, and that neither the job nor one before it waited for, must not touch what the
+    # job uses
+    ended = [ended, x.loads].max
+    early = loads[ended..].take_while { |y| y.jobs <= i }
+    out = [x.o, (dw ? (x.nn.zero? ? 4 : 1) * x.stride : (x.nt - 1) * x.stride + x.nn) * TILE]
     used = [[x.w, bytes], out]
     used << [x.a, x.nt * kt * TILE] unless dw
     used.each { |(a, n)| check(early.none? { |y| overlap?(a, n, y.dst, y.bytes) }, "#{what}: job #{i}: a load overwrites what it uses") }
@@ -115,33 +118,23 @@ def check_plan(depths, repeats, stop: nil)
   plan
 end
 
-# what is live at the same time in a stage, and across a downsampling, does not overlap
-def check_areas
-  kb = 1024
+# every kernel's accesses lie in the buffers the planner thinks it uses: sizes from the C side's index arithmetic
+def check_sizes(plan)
   st = HC.stages
-  map = lambda do |s|
-    x = st[s]
-    n = s < 2 ? x.ct * x.h * x.wp : x.ct * (x.h + 6) * 2 * (x.wp + 4)
-    [HC::PLANE_AT[s] * kb, n * 128]
-  end
+  rows = ->(s) { (st[s].nv + 15) / 16 }
   4.times do |s|
     x = st[s]
-    areas = { "bias" => [0, 256 * [x.ct * 4, 96].min], "A" => [HC::A_AT[s] * kb, x.t * x.ct * TILE], "Y" => [HC::Y_AT[s] * kb, x.t * x.ct * 4 * TILE],
-              "map" => map.call(s) }
-    areas["R"] = [HC::R_AT[s] * kb, [x.t * x.ct, s < 2 ? 7 * (s.zero? ? 4 : 1) * x.ct * 4 : 0].max * TILE]
-    areas["blocks"] = [HC::BLOCKS_AT * kb, x.ct * 4 * 13 * (s.zero? ? 6 : 3) * TILE] if s < 2
-    HC::WEIGHTS_AT[s].each_with_index { |(a, b), i| areas["weights #{i}"] = [a * kb, (b - a) * kb] }
-    areas.to_a.combination(2) do |(n, a), (m, b)|
-      check(!overlap?(*a, *b), "stage #{s + 1}: #{n} and #{m} overlap")
-    end
-    check(areas.values.all? { |(a, n)| a + n <= HC::VTCM_KB * kb }, "stage #{s + 1}: past the VTCM")
-    next if s == 3
+    tile = ->(ct) { ((rows.call(s) - 1) * ct + ct) * 16 * 128 } # the end of tile_row(.., ct, ct - 1, 16 * rows - 1)
+    check(plan.map_bytes(:a, s) >= tile.call(s.zero? ? 2 : 2 * x.ct), "stage #{s + 1}: A")
+    check(plan.map_bytes(:y, s) >= tile.call(4 * x.ct), "stage #{s + 1}: Y")
+    check(plan.map_bytes(:r, s) >= tile.call(x.ct), "stage #{s + 1}: R")
+    pair = s < 2 ? ((x.ct - 1) * x.h + x.h - 1) * x.wp + x.wp : (((x.ct - 1) * (x.h + 6) + x.h + 5) * 2 + 1) * (x.wp + 4) + x.wp + 4
+    check(plan.map_bytes(:plane, s) == pair * 128, "stage #{s + 1}: the map")
+    next if s > 1
 
-    down = [HC::A_AT[s + 1] * kb, st[s + 1].t * x.ct * 4 * TILE]
-    made = [HC::R_AT[s + 1] * kb, st[s + 1].t * st[s + 1].ct * TILE]
-    [down, made].each { |a| check(!overlap?(*a, *map.call(s)) && !overlap?(*a, *map.call(s + 1)), "downsampling #{s + 1} works over a map") }
-    check(!overlap?(*map.call(s), *map.call(s + 1)), "the maps of stages #{s + 1} and #{s + 2} overlap")
-    check(!overlap?(*down, *made), "downsampling #{s + 1}'s input and output overlap")
+    n = s.zero? ? 4 : 1 # anchors
+    check(plan.map_bytes(:blocks, s) == (((4 * x.ct - 1) * 13 + 12) * (n + 2) + n + 2) * 16 * 128, "stage #{s + 1}: the blocks")
+    check(plan.map_bytes(:r, s) >= 7 * n * 4 * x.ct * TILE, "stage #{s + 1}: the depthwise convolution's outputs")
   end
 end
 
@@ -165,10 +158,21 @@ def check_gelu
   check(worst < 2.1e-4, "GELU is off by #{worst}")
 end
 
-check_areas
 check_gelu
+check((HC::VTCM_KB * 1024 % HC::PAGE).zero?, "VTCM's last page is smaller than PAGE")
 plan = check_plan([3, 3, 3, 1], [4, 4, 4, 4])
 check(plan.tasks.count { |x| x.kind == :grn } == 40, "40 blocks in LC-U4")
+check_sizes(plan)
+# the layout by hand this replaced kept 4644 and 5808 KB of the streamed stages' weights
+check(plan.kept[2] >= 4644 * 1024 && plan.kept[3] >= 5808 * 1024, "fewer weights stay than by hand: #{plan.kept}")
+small = HC::Plan.new([3, 3, 3, 1], [4, 4, 4, 4], layout([3, 3, 3, 1])[0], limit: 7400 * 1024)
+check(small.kept[2] < plan.kept[2] && small.loads.all? { |x| x.dst + x.bytes <= 7400 * 1024 }, "with less VTCM, fewer weights stay")
+refused = begin
+  HC::Plan.new([3, 3, 3, 1], [1, 1, 1, 1], layout([3, 3, 3, 1])[0], limit: 4096 * 1024)
+rescue HC::Error, UopGen::VTCMPlan::Error
+  true
+end
+check(refused == true, "4 MB of VTCM cannot hold stage 1")
 check_plan([3, 3, 3, 1], [1, 1, 3, 3])
 [1, 2, 13, 14, 15, 27, 28, 40, 41].each { |n| check_plan([3, 3, 3, 1], [4, 4, 4, 4], stop: n) }
 puts "test_plan: #{$checks} checks passed"

@@ -1,0 +1,1 @@
+- `-fborrowck` takes about half the checker time it took: unused library functions are not parsed, library bodies are not checked for errors of their own, and most functions are solved once instead of twice.
