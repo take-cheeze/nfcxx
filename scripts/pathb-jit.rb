@@ -88,7 +88,9 @@ module PathbJit
   def link_mac(tmp, main, objs, lib)
     File.write("#{tmp}/names", "_pathb_jit_*\n___jit_debug_*\n")
     names = "-Wl,-exported_symbols_list,#{tmp}/names"
-    run(*CXX, "-dynamiclib", names, *objs, "-o", "#{tmp}/libpathb-jit.so", "-Wl,-install_name,#{OUT}/libpathb-jit.so")
+    # The library keeps the process's new and delete, as the static one does: libc++ is a library of its own there, which frees with its delete what
+    # code inlined here took with new (a string that grows), and a new of ours that the library does not export is not the one libc++ calls.
+    run(*CXX, "-dynamiclib", names, *lib, "-o", "#{tmp}/libpathb-jit.so", "-Wl,-install_name,#{OUT}/libpathb-jit.so")
     run(*CXX, "-r", "-nostdlib", *lib, "-o", "#{tmp}/all.o") # (which makes the hidden names its own)
     run("ar", "rcs", "#{tmp}/libpathb-jit.a", "#{tmp}/all.o")
     run(*CXX, main, *objs, "-o", "#{tmp}/pathb-jit")

@@ -74,6 +74,8 @@ On Apple silicon the same commands build and test it; the libraries keep their `
 - **Thread-local data** has no descriptors (`cg::Options::plain`): it is reached by the call above, as on Linux.
 - **Calls** follow Apple's convention: arguments on the stack take their own size, and variadic ones are all on the stack.
 - **Inline asm** has Mach-O syntax.
+- **Memory:** the library there has the process's `new` and `delete`, not `alloc.cpp`'s: libc++ is a library of its own, which would free with its `delete` what code inlined in
+  this one took with ours. (On Linux the C++ library is inside.) The `pathb-jit` program has `alloc.cpp`'s, which all of its process uses then.
 
 Not there: data that holds an address in 32 bits (a process has no memory in the first 4 GB), a difference of symbols whose second one is in another section, a debugger's view of the code (LLDB
 does not read ELF objects there), line numbers, and a hardened runtime (untried: it would need the entitlement `allow-unsigned-executable-memory`).
