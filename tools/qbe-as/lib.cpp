@@ -11,8 +11,11 @@ unsigned char *qbe_as_object(const char *text, size_t len, const char *name, siz
 		std::string src(text, len), out;
 		Asm as;
 		as.input = name;
-#ifdef __APPLE__
+#if defined __APPLE__ || defined PATHB_JIT_MACHO
 		as.format = Format::MACHO;
+#endif
+#ifdef PATHB_JIT
+		as.compact_frames = false; // (they are for the linker, which it has not)
 #endif
 		if (!as.assemble(src, out)) {
 			snprintf(err, nerr, "%s", out.c_str());

@@ -17,6 +17,12 @@
 
 namespace {
 
+#if defined __APPLE__
+constexpr char Library[] = ".dylib";
+#else
+constexpr char Library[] = ".so";
+#endif
+
 double now() {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -30,7 +36,7 @@ int usage() {
 }
 
 bool slurp(const char *path, std::string &s) {
-  FILE *f = fopen(path, "rbe");
+  FILE *f = fopen(path, "rb");
   if (!f) return false;
   char b[1 << 16];
   for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) s.append(b, n);
@@ -59,7 +65,7 @@ int main(int argc, char **argv) {
     else if (s == "--threads" && a + 1 < argc) threads = atoi(argv[++a]);
     else if (s.compare(0, 2, "-l") == 0 && (s.size() > 2 || a + 1 < argc)) {   // a library whose symbols the code may use: a name or a file
       std::string l = s.size() > 2 ? s.substr(2) : argv[++a];
-      if (l.find('/') == l.npos && l.find(".so") == l.npos) l = "lib" + l + ".so";
+      if (l.find('/') == l.npos && l.find('.') == l.npos) l = "lib" + l + Library;
       if (!dlopen(l.c_str(), RTLD_NOW | RTLD_GLOBAL)) return fprintf(stderr, "pathb-jit: %s\n", dlerror()), 2;
     } else if (s[0] == '-') return usage();
     else files.push_back(argv[a]);

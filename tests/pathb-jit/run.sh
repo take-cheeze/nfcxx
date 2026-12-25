@@ -22,12 +22,12 @@ one() {
   cmd=("$t")
   if [ -s "$d/drv.c" ]; then
     $CC -O1 -w -fPIC -S -o "$d/drv.s" "$d/drv.c" 2> "$d/err" || { echo "FAIL $n: the driver"; head -5 "$d/err"; return; }
-    echo "# pathb-text $(base64 -w0 "$d/drv.s")" > "$d/drv.ssa"
+    echo "# pathb-text $(b64 < "$d/drv.s")" > "$d/drv.ssa"
     cmd+=("$d/drv.ssa")
   fi
   for how in "--threads 1" "--cache $d/cache --time" "--cache $d/cache --time"; do
     # shellcheck disable=SC2086
-    timeout 60 "${jitexec[@]}" "$jit/pathb-jit" $how "${cmd[@]}" -- a b c > "$d/got" 2> "$d/err"
+    timeout 60 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" ${jitlib[@]+"${jitlib[@]}"} $how "${cmd[@]}" -- a b c > "$d/got" 2> "$d/err"
     rc=$?
     if [ -s "$d/out" ]; then diff <(tr -d '\r' < "$d/got") "$d/out" > "$d/diff"; [ $rc != 3 ] && rc=$?; fi
     [ $rc = 0 ] || { echo "FAIL $n ($how): $rc $(head -3 "$d/err")"; head -5 "$d/diff" 2> /dev/null; return; }
@@ -36,8 +36,8 @@ one() {
   if [ -s "$d/err" ] && ! grep -q 'functions from the cache' "$d/err"; then echo "FAIL $n: not from the cache: $(cat "$d/err")"; else echo "ok $n"; fi
 }
 export -f one extract
-export tmp jit jitqbe exec="${jitexec[*]}"
-printf '%s\0' "${tests[@]}" | xargs -0 -P "$(nproc)" -I{} bash -c 'read -r -a jitexec <<< "$exec"; one "$1"' _ {} > "$tmp/log"
+export tmp jit jitqbe exec="${jitexec[*]-}" libs="${jitlib[*]-}"
+printf '%s\0' "${tests[@]}" | xargs -0 -P "$(nproc)" -I{} bash -c 'read -r -a jitexec <<< "$exec"; read -r -a jitlib <<< "$libs"; one "$1"' _ {} > "$tmp/log"
 grep -v '^ok ' "$tmp/log"
 echo "pathb-jit: $(grep -c '^ok ' "$tmp/log") passed, $(grep -c '^FAIL ' "$tmp/log") failed"
 ! grep -q '^FAIL ' "$tmp/log"

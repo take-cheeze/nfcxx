@@ -487,8 +487,8 @@ void Asm::write_macho_frames() {
 			refuse(".cfi_lsda without .cfi_personality");
 		if (f.lsda.c || f.per.c)
 			refuse("symbol expected");
-		uint32_t e = compact_frame(f, arm);
-		if (e == table || !arm)
+		uint32_t e = compact_frames ? compact_frame(f, arm) : 0;
+		if (e == table || !arm || !compact_frames)
 			left.push_back(&f);
 		if (!e) // (nothing to say)
 			continue;

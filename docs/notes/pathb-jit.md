@@ -62,6 +62,23 @@ first asks, and it is freed when the thread ends, after the destructors of `thre
 Small vectors that are made and dropped took a quarter of the compile time with `malloc`. `tools/pathb-cg/alloc.cpp` has a `new` and `delete` of its own with lists of free blocks by size, without locks,
 for a thread while a `cg::Heap` lives; the `pathb-cg` program uses it too. In `libpathb-jit.a` they are not there, as they would be the host's.
 
+## macOS
+
+On Apple silicon the same commands build and test it; the libraries keep their `.so` names. There is no x86-64 macOS target. What differs from AArch64 Linux:
+
+- **Objects:** `tools/qbe-as` and `cc` write Mach-O. `macho.cpp` makes the ELF object of it that says the same (names without their first underscore, `__eh_frame` as `.eh_frame`,
+  `__mod_init_func` as `.init_array`, macOS's relocations as AArch64 ELF's), so there is one loader, and the code cache has ELF objects there too.
+- **Frames:** the compact unwind tables are for the linker, so qbe-as writes an `__eh_frame` entry for every function here. Apple's `__register_frame` takes one entry at a time.
+- **Thread-local data** has no descriptors (`cg::Options::plain`): it is reached by the call above, as on Linux.
+- **Calls** follow Apple's convention: arguments on the stack take their own size, and variadic ones are all on the stack.
+- **Inline asm** has Mach-O syntax.
+
+Not there: data that holds an address in 32 bits (a process has no memory in the first 4 GB), a difference of symbols whose second one is in another section, a debugger's view of the code (LLDB
+does not read ELF objects there), line numbers, and a hardened runtime (untried: it would need the entitlement `allow-unsigned-executable-memory`).
+
+`PATHB_JIT_ARCH=aarch64 PATHB_JIT_MACHO=1 tests/pathb-jit/all.sh` runs the suites with macOS's objects and calling convention on Linux, with AArch64's cross compiler, clang and qemu. The code under
+`__APPLE__` (the unwinder, the C++ runtime) runs in CI's macOS job only.
+
 ## Code cache
 
 `pathb_jit_cache(j, DIR)` keeps the objects of a context in one file, named by a hash of the units and of the library's build. It is checked against damage, and read, loaded and relocated instead

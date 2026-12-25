@@ -1,7 +1,5 @@
 // The parts of pathb-jit (pathb-jit.h).
 #pragma once
-#include <elf.h>
-
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -9,6 +7,11 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#if defined __APPLE__ && !defined PATHB_JIT_MACHO
+#define PATHB_JIT_MACHO
+#endif
+#include "elf-types.h"
 
 namespace pjit {
 
@@ -45,6 +48,11 @@ struct Marks {
   std::vector<std::pair<uint32_t, std::string>> objects;   // of another compiler
 };
 void marks(const std::vector<Unit> &units, Marks &m);   // may throw Failed, as does the next one
+#if defined PATHB_JIT_MACHO
+std::string elf_of(const std::string &object);   // macho.cpp
+#else
+inline const std::string &elf_of(const std::string &object) { return object; }
+#endif
 std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int threads, size_t *functions);
 
 // ---- tls.cpp: thread-local data. Code asks for its address: the data of a context is one block, which each thread gets when it first asks.

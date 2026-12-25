@@ -8,6 +8,8 @@
 #   build/pathb-jit/pathb-jit         runs IL files
 #   build/pathb-jit/libnfcxxld.so     Path B's support library (be/nfcxx_ldrt.c: long double, __int128) for the code to call
 # A cross compiler as CXX and CC builds for its machine (x86-64, AArch64 or RISC-V) in build/pathb-jit-MACHINE.
+# On macOS (arm64) with the same names, and PATHB_JIT_MACHO=1 with AArch64 Linux's cross compiler is a build for the tests (build/pathb-jit-aarch64-macho):
+# with macOS's objects and calling convention.
 #   --quiet   print nothing
 require "digest"
 require "etc"
@@ -20,7 +22,9 @@ module PathbJit
   CC = (ENV["CC"].to_s.empty? ? "cc" : ENV["CC"]).split
   MACHINE = `#{CXX.join(" ")} -dumpmachine`[/\A[^-]+/].to_s
   HOST = `uname -m`.strip
-  OUT = "#{ROOT}/build/pathb-jit#{MACHINE == HOST ? "" : "-#{MACHINE}"}"
+  MAC = `uname -s`.strip == "Darwin"
+  MACHO = !MAC && ENV["PATHB_JIT_MACHO"] == "1"
+  OUT = "#{ROOT}/build/pathb-jit#{MACHINE == HOST ? "" : "-#{MACHINE}"}#{"-macho" if MACHO}"
   FILES = %w[libpathb-jit.so libpathb-jit.a pathb-jit libnfcxxld.so].map { |f| "#{OUT}/#{f}" }
   SOURCES = Dir.glob("#{ROOT}/tools/{pathb-cg,qbe-as,pathb-jit}/*.{cpp,h,map}").sort
 
@@ -32,7 +36,7 @@ module PathbJit
   end
 
   def build
-    abort "pathb-jit: no loader for #{MACHINE}" unless %w[x86_64 aarch64 riscv64].include?(MACHINE)
+    abort "pathb-jit: no loader for #{MACHINE}" unless (MAC ? %w[arm64 aarch64] : MACHO ? %w[aarch64] : %w[x86_64 aarch64 riscv64]).include?(MACHINE)
     FileUtils.mkdir_p(OUT)
     File.open("#{OUT}/.lock", "w") do |lock|
       lock.flock(File::LOCK_EX)
@@ -56,7 +60,7 @@ module PathbJit
       cache = s.end_with?("/pathb-jit/cache.cpp")
       next if !cache && File.file?(o) && File.mtime(o) > [headers, File.mtime(s)].max
 
-      queue << [*CXX, "-O2", "-g1", "-std=c++17", "-fPIC", "-fvisibility=hidden", *("-DPATHB_JIT_BUILD=\"#{id}\"" if cache), "-c", s, "-o", o]
+      queue << [*CXX, "-O2", "-g1", "-std=c++17", "-fPIC", "-fvisibility=hidden", "-DPATHB_JIT", *("-DPATHB_JIT_MACHO" if MAC || MACHO), *("-DPATHB_JIT_BUILD=\"#{id}\"" if cache), "-c", s, "-o", o]
     end
     keep = "#{OUT}/o/keep-new.o" # (the static library leaves the program's new and delete alone)
     alloc = "#{ROOT}/tools/pathb-cg/alloc.cpp"
@@ -68,20 +72,34 @@ module PathbJit
     objs
   end
 
-  def compile(tmp)
-    objs = objects
-    run(*CC, "-O2", "-w", "-fno-strict-aliasing", "-fPIC", "-shared", "-o", "#{tmp}/libnfcxxld.so", "#{ROOT}/be/nfcxx_ldrt.c", "-lm")
-    main = objs.delete("#{ROOT}/tools/pathb-jit/main.cpp")
-    lib = objs.reject { |s, _| s.end_with?("/alloc.cpp") }.values + ["#{OUT}/o/keep-new.o"]
+  def link(tmp, main, objs, lib)
     # The C++ runtime inside, as neither the host's nor the one of the code is involved; but the unwinder is the process's, which the code's
     # frames are registered with.
-    run(*CXX, "-shared", "-static-libstdc++", "-Wl,--version-script=#{ROOT}/tools/pathb-jit/lib.map", *objs.values, "-o", "#{tmp}/libpathb-jit.so", "-ldl", "-lpthread")
+    run(*CXX, "-shared", "-static-libstdc++", "-Wl,--version-script=#{ROOT}/tools/pathb-jit/lib.map", *objs, "-o", "#{tmp}/libpathb-jit.so", "-ldl", "-lpthread")
     # one object, whose names other than pathb_jit_* are its own
     run(*CXX, "-r", "-nostdlib", "-Wl,--force-group-allocation", *lib, "-o", "#{tmp}/all.o")
     prefix = MACHINE == HOST ? "" : "#{MACHINE}-linux-gnu-"
     run("#{prefix}objcopy", "--wildcard", "--keep-global-symbol=pathb_jit_*", "--keep-global-symbol=__jit_debug_*", "#{tmp}/all.o")
     run("#{prefix}ar", "rcs", "#{tmp}/libpathb-jit.a", "#{tmp}/all.o")
-    run(*CXX, "-static-libstdc++", "-rdynamic", main, *objs.values, "-o", "#{tmp}/pathb-jit", "-ldl", "-lpthread")
+    run(*CXX, "-static-libstdc++", "-rdynamic", main, *objs, "-o", "#{tmp}/pathb-jit", "-ldl", "-lpthread")
+  end
+
+  # (the C++ runtime is the system's)
+  def link_mac(tmp, main, objs, lib)
+    File.write("#{tmp}/names", "_pathb_jit_*\n___jit_debug_*\n")
+    names = "-Wl,-exported_symbols_list,#{tmp}/names"
+    run(*CXX, "-dynamiclib", names, *objs, "-o", "#{tmp}/libpathb-jit.so", "-Wl,-install_name,#{OUT}/libpathb-jit.so")
+    run(*CXX, "-r", "-nostdlib", *lib, "-o", "#{tmp}/all.o") # (which makes the hidden names its own)
+    run("ar", "rcs", "#{tmp}/libpathb-jit.a", "#{tmp}/all.o")
+    run(*CXX, main, *objs, "-o", "#{tmp}/pathb-jit")
+  end
+
+  def compile(tmp)
+    objs = objects
+    run(*CC, "-O2", "-w", "-fno-strict-aliasing", "-fPIC", "-shared", "-o", "#{tmp}/libnfcxxld.so", "#{ROOT}/be/nfcxx_ldrt.c", "-lm")
+    main = objs.delete("#{ROOT}/tools/pathb-jit/main.cpp")
+    lib = objs.reject { |s, _| s.end_with?("/alloc.cpp") }.values + ["#{OUT}/o/keep-new.o"]
+    MAC ? link_mac(tmp, main, objs.values, lib) : link(tmp, main, objs.values, lib)
     FILES.each { |f| File.rename("#{tmp}/#{File.basename(f)}", f) }
   end
 end

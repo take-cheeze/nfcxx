@@ -89,7 +89,7 @@ unsigned char *Region::stub(Target &t) {   // ldr x16, 8; br x16; the address
   return s;
 }
 
-bool wants_got(unsigned t) { return t == R_AARCH64_ADR_GOT_PAGE || t == R_AARCH64_LD64_GOT_LO12_NC; }
+bool wants_got(unsigned t) { return t == R_AARCH64_ADR_GOT_PAGE || t == R_AARCH64_LD64_GOT_LO12_NC || t == R_AARCH64_GOTPCREL32; }
 bool wants_near(unsigned t) { return t == R_AARCH64_ADR_PREL_PG_HI21 || t == R_AARCH64_PREL32; }
 bool wants_low(unsigned t) { return t == R_AARCH64_ABS32; }
 size_t relsize(unsigned t) { return t == R_AARCH64_NONE ? 0 : t == R_AARCH64_ABS64 || t == R_AARCH64_PREL64 ? 8 : 4; }
@@ -121,6 +121,7 @@ void relocate(Region &g, const Relocs &r, const std::string &where) {
         wr<int32_t>(p, (int32_t)v);
         break;
       case R_AARCH64_PREL32: far(31), wr<int32_t>(p, (int32_t)d); break;
+      case R_AARCH64_GOTPCREL32: d = (int64_t)g.gotslot(t.addr) + x.r_addend - P, far(31), wr<int32_t>(p, (int32_t)d); break;
       case R_AARCH64_CALL26: case R_AARCH64_JUMP26:
         if (d < -((int64_t)1 << 27) || d >= (int64_t)1 << 27) d = (int64_t)g.stub(t) - P;
         far(27), put(p, 0x03ffffff, (uint32_t)(d >> 2) & 0x03ffffff);

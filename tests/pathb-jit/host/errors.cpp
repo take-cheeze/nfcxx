@@ -35,7 +35,12 @@ int main() {
     pathb_jit_free(j);
   }
   // Two units with a local function of the same name, an empty one, no end of line at the end, and a text with no 0 behind it.
-  static const char last[] = "section \".x\" \"aw\" data $\"a b\" = align 16 { w 1 2, b \"q\\\"\" 0, z 3, l $f + 4 }\n"
+#if defined PATHB_JIT_MACHO
+#define SECTION "section \"__DATA,__x\""
+#else
+#define SECTION "section \".x\" \"aw\""
+#endif
+  static const char last[] = SECTION " data $\"a b\" = align 16 { w 1 2, b \"q\\\"\" 0, z 3, l $f + 4 }\n"
                              "function w $f() {\n@start\n\tret 5\n}\n"
                              "export\nfunction w $last() {\n@start # a comment\n\t%x =w loadsw $\"a b\"\n\t%y =w call $f()\n\t%x =w add %x, %y\n\tret %x\n}# the end";
   static const char first[] = "function w $f() {\n@start\n\tret 7\n}\nexport function w $first() {\n@start\n\t%y =w call $f()\n\tret %y\n}\n";

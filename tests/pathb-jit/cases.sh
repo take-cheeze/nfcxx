@@ -21,8 +21,12 @@ one() {
   grep -q '^// PATHB-SKIP:' "$f" && { echo "skip $n"; return; }
   if [ "$jitarch" != x86_64 ]; then
     case $n in inline_asm_*|asm_cfi_eh|cpu_supports) echo "skip $n: x86-64's"; return ;; esac
+    grep -q '^// X86-ONLY:' "$f" && { echo "skip $n: x86-64's"; return; }
   fi
-  if [ ${#jitexec[@]} -gt 0 ]; then
+  [ "$jitos" = Linux ] || ! grep -q '^// MACOS-XFAIL-pathb:' "$f" || { echo "skip $n: not on macOS"; return; }
+  # (libstdc++'s messages; and the library's variadic functions, called from its headers)
+  [ "$jitos.$n" = Linux.eh_libstdcxx_throw ] || [ "$n" != eh_libstdcxx_throw ] || { echo "skip $n: Linux's"; return; }
+  if [ "$jitos" != Darwin ] && [ ${#jitexec[@]} -gt 0 ]; then
     # nfcxx is the host's: its C++ compiler makes the vector helpers, and its front end does not say which results AArch64 returns through x8
     case $n in vector_ops|qbe_vector_intrinsics) echo "skip $n: the host's"; return ;; esac
     [ "$jitarch.$n" = aarch64.eh_exception_ptr ] && { echo "skip $n: the host's"; return; }
@@ -31,13 +35,15 @@ one() {
   want=$(sed -n 's,^// EXPECT: *\(-*[0-9]*\).*,\1,p' "$f" | head -1)
   flags=$(sed -n 's,^// NFCXX-FLAGS: *,,p' "$f" | head -1)
   # shellcheck disable=SC2086
-  env "${jitenv[@]}" NFCXX_PATH=b NFCXX_PATHB_IL=1 ./nfcxx $flags -c "$f" -o "$d/$n.ssa" > "$d/err" 2>&1 || { echo "FAIL $n (nfcxx): $(head -1 "$d/err")"; return; }
-  (cd "$d" && timeout 60 "${jitexec[@]}" "$jit/pathb-jit" -l libstdc++.so.6 -l libatomic.so.1 -l "$jit/libnfcxxld.so" "$n.ssa" > out 2> jiterr)
+  env ${jitenv[@]+"${jitenv[@]}"} NFCXX_PATH=b NFCXX_PATHB_IL=1 ./nfcxx $flags -c "$f" -o "$d/$n.ssa" > "$d/err" 2>&1 || { echo "FAIL $n (nfcxx): $(head -1 "$d/err")"; return; }
+  (cd "$d" && timeout 60 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" $libs -l "$jit/libnfcxxld.so" "$n.ssa" > out 2> jiterr)
   got=$?
   if [ $((got & 255)) = $((want & 255)) ]; then echo "ok $n"; else echo "FAIL $n: $got, not $want: $(head -1 "$d/jiterr")"; fi
 }
 export -f one
-export out jit jitarch exec="${jitexec[*]}" envs="${jitenv[*]}"
+libs="${jitlib[*]-} -l libstdc++.so.6 -l libatomic.so.1"
+[ "$jitos" != Darwin ] || libs='-l /usr/lib/libc++.1.dylib'
+export out jit jitarch jitos libs exec="${jitexec[*]-}" envs="${jitenv[*]-}"
 i=0
 for f in "${files[@]}"; do [ $((i++ % ${part#*/})) = "${part%/*}" ] && printf '%s\0' "$f"; done |
   xargs -0 -P "$(nproc)" -I{} bash -c 'read -r -a jitexec <<< "$exec"; read -r -a jitenv <<< "$envs"; one "$1"' _ {} > "$tmp/log"

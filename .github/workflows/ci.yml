@@ -449,12 +449,12 @@ jobs:
             tests/target/run.sh
           fi
 
-      # The in-process JIT (docs/notes/qbe-mir.md, "macOS"): MIR and sljit are built here in a few seconds
-      - name: JIT smoke test
+      # The in-process JIT (docs/notes/pathb-jit.md, "macOS"), and lib/eval, which uses it
+      - name: JIT suites
         if: matrix.backend == 'pathb'
         run: |
-          scripts/setup-qbe-mir.sh
-          tests/qbe-mir/smoke.sh
+          tests/pathb-jit/all.sh
+          tests/eval/run.sh
 
       # The Path B probe (how far Path B gets on macOS arm64; PRs 877 and 883) on the EDG and harness restored above: it
       # was its own job, which built both from scratch. It runs when the Path B selection (pathb-changes) sees a Path B
@@ -818,9 +818,10 @@ jobs:
               tests/pathb-eh-tables/run.sh --all
               tests/qbe-as/run.sh
               tests/pathb-cg/run.sh
-              sudo apt-get install -y -q --no-install-recommends gdb
+              sudo apt-get install -y -q --no-install-recommends gdb clang g++-aarch64-linux-gnu
               tests/pathb-jit/all.sh
               PATHB_JIT_ARCH=riscv64 tests/pathb-jit/all.sh
+              PATHB_JIT_ARCH=aarch64 PATHB_JIT_MACHO=1 tests/pathb-jit/all.sh   # macOS's objects and calling convention
               tests/pathb-cg/no-qbe.sh
               ruby tests/mrustc/check-asm-cut.rb
               tests/pathb-cg/cross.sh arm64

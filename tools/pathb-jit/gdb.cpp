@@ -47,6 +47,9 @@ void tell(Entry *e, uint32_t what) {
 
 // A debugger that comes later finds what is registered by then: PATHB_JIT_GDB=1 is for that.
 bool gdb_wanted() {
+#if defined PATHB_JIT_MACHO   // (LLDB does not read them)
+  return false;
+#else
   if (const char *e = getenv("PATHB_JIT_GDB"); e && *e) return *e != '0';
   bool traced = false;
   if (FILE *f = fopen("/proc/self/status", "r")) {
@@ -59,6 +62,7 @@ bool gdb_wanted() {
     fclose(f);
   }
   return traced;
+#endif
 }
 
 void *gdb_add(std::string elf) {

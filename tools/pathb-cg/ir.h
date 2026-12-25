@@ -234,6 +234,7 @@ struct Options {
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple and amd64_apple: Mach-O; on arm64, Apple's calling convention
+  bool plain = false;            // (with apple, for tools/pathb-jit: no line numbers, and thread-local data without descriptors, whose address stays a constant)
   bool win = false;              // amd64_win: PE, and the calling convention of Windows
   bool ia32 = false;             // i386: words are the only class behind split_longs
   bool code16 = false;           // i386: real mode, whose code has to be small: no aligned loops

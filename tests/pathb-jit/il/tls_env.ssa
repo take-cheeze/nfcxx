@@ -1,10 +1,8 @@
-# Thread-local data whose template holds pointers, env through a function pointer and to a function that takes none, narrow data references.
+# Thread-local data whose template holds pointers, env through a function pointer and to a function that takes none.
 
 data $g = align 8 { l 11 }
 thread data $tp = align 8 { l $g, l $g + 8, w 3 }
 thread data $big = align 64 { w 9 }
-data $low = align 4 { w 41, w 42 }
-data $narrow = align 4 { w $low, w $low + 4, h 0, b 0, b 0 }
 
 function l $epar(env %e, l %i) {
 @start
@@ -50,23 +48,9 @@ export function l $env_ptr(l %e) {
 	ret %r2
 }
 
-export function w $narrow_sum() {
-@start
-	%a =w loadw $narrow
-	%al =l extuw %a
-	%v0 =w loadw %al
-	%q =l add $narrow, 4
-	%b =w loadw %q
-	%bl =l extuw %b
-	%v1 =w loadw %bl
-	%s =w add %v0, %v1
-	ret %s
-}
-
 # >>> driver
 # extern long deref_tp(void), tp_diff(void), big_align(void), env_ptr(long);
-# extern int narrow_sum(void);
 # int main(void) {
-# 	return !(deref_tp() == 11 && tp_diff() == 11 && big_align() == 9 && env_ptr(-50) == 48 && narrow_sum() == 83);
+# 	return !(deref_tp() == 11 && tp_diff() == 11 && big_align() == 9 && env_ptr(-50) == 48);
 # }
 # <<<

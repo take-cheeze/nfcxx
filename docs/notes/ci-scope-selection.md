@@ -77,7 +77,7 @@ Runner of type hosted"), which fails the gate of a change that has nothing to do
 pull requests started them.
 
 A pull request now runs `macos-suites` only for a change to what is particular to macOS there (`CiScope.macos?`, the
-`macos` output): EDG, the JIT (`tools/qbe-mir`, MIR and sljit) and their setup, which the job builds; the arm64 part of `tools/pathb-cg`; the driver's host, linking and freestanding code and
+`macos` output): EDG, the JIT (`tools/pathb-jit`, and the Mach-O part of `tools/qbe-as`) and their setup, which the job builds; the arm64 part of `tools/pathb-cg`; the driver's host, linking and freestanding code and
 Path B's loader runtime (`MACOS`); the suites the job runs; or a changed line that names macOS in what else it reads
 (`MACOS_WORD`, `MACOS_READS`). Replayed over those pull requests that is about one in nine. Every push to main and
 manual run has the suites, and the gate accepts their absence from a pull request only.

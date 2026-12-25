@@ -74,12 +74,16 @@ inline std::string default_lib(const char* anchor_file, const char* compiled_in 
   return "libpathb-jit.so";
 }
 
-// What Path B's code needs at run time besides the host, made global so that dlsym finds it: libstdc++ (a C++ host has it already),
+// What Path B's code needs at run time besides the host, made global so that dlsym finds it: libstdc++, on macOS libc++ (a C++ host has it already),
 // libatomic, and Path B's support library (long double, __int128: libnfcxxld.so next to LIB). Each is optional: code that needs a
 // missing one fails to link with "undefined symbol".
 inline void load_runtime(const std::string& lib) {
+#ifdef __APPLE__
+  ::dlopen("/usr/lib/libc++.1.dylib", RTLD_NOW | RTLD_GLOBAL);
+#else
   ::dlopen("libstdc++.so.6", RTLD_NOW | RTLD_GLOBAL);
   ::dlopen("libatomic.so.1", RTLD_NOW | RTLD_GLOBAL);
+#endif
   std::size_t s = lib.rfind('/');
   std::string ld = (s == std::string::npos ? std::string() : lib.substr(0, s + 1)) + "libnfcxxld.so";
   if (s != std::string::npos && build::file_exists(ld)) ::dlopen(ld.c_str(), RTLD_NOW | RTLD_GLOBAL);

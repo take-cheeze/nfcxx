@@ -44,7 +44,11 @@ uint64_t ticks() {
 }
 // (of the function that calls them)
 extern "C" __attribute__((visibility("hidden"))) void pathb_jit_retaddr(), pathb_jit_frameaddr(), pathb_jit_sp();
+#if defined __APPLE__
+#define FN(name, body) ".p2align 4\n.globl _" #name "\n.private_extern _" #name "\n_" #name ":\n" body
+#else
 #define FN(name, body) ".p2align 4\n.hidden " #name "\n" #name ":\n" body
+#endif
 __asm__(".text\n"
 #if defined __x86_64__
         FN(pathb_jit_retaddr, "\tmovq 8(%rbp), %rax\n\tret\n") FN(pathb_jit_frameaddr, "\tmovq %rbp, %rax\n\tret\n") FN(pathb_jit_sp, "\tleaq 8(%rsp), %rax\n\tret\n")
@@ -66,7 +70,7 @@ const Builtin builtins[] = {
     {"__pathb_retaddr", (void *)pathb_jit_retaddr}, {"__pathb_frameaddr", (void *)pathb_jit_frameaddr}, {"__pathb_sp", (void *)pathb_jit_sp}};
 
 // The imports that register a handler which belongs to no module, or to one thread: __cxa_finalize does not run them.
-constexpr std::string_view keepers[] = {"atexit", "on_exit", "at_quick_exit", "__cxa_thread_atexit", "__cxa_thread_atexit_impl", "pthread_atfork"};
+constexpr std::string_view keepers[] = {"atexit", "on_exit", "at_quick_exit", "__cxa_thread_atexit", "__cxa_thread_atexit_impl", "_tlv_atexit", "pthread_atfork"};
 
 bool starts(std::string_view s, std::string_view with) { return s.compare(0, with.size(), with) == 0; }
 size_t round(size_t v, size_t to) { return (v + to - 1) & ~(to - 1); }
@@ -248,7 +252,11 @@ struct Loader {
           return edges.back().t;
         }
     }
-    void *a = dlsym(RTLD_DEFAULT, std::string(n).c_str());
+    void *a = nullptr;
+#if defined PATHB_JIT_MACHO && !defined __APPLE__   // (the test's: what has other arguments in Apple's convention is in a library of its own)
+    a = dlsym(RTLD_DEFAULT, ("pathb_apple_" + std::string(n)).c_str());
+#endif
+    if (!a) a = dlsym(RTLD_DEFAULT, std::string(n).c_str());
     if (!a && !weak && !marks.weak.count(n)) throw Failed("undefined symbol " + std::string(n));
     return fresh((uint64_t)a);
   }
@@ -467,8 +475,16 @@ void load(Image &im, const std::vector<Object> &all, size_t units, const Marks &
   for (const Loader::Sec &s : l.secs) {
     const Obj &b = l.objs[s.obj];
     if (strcmp(b.name(b.sh[s.sec]), ".eh_frame")) continue;
-    im.frames.push_back(l.region.mem + b.at[s.sec]);
-    __register_frame(im.frames.back());
+    unsigned char *f = l.region.mem + b.at[s.sec];
+#if defined __APPLE__   // one description at a time, where libgcc has a table: they are what is not a CIE, whose second word is 0
+    for (uint32_t w[2]; memcpy(w, f, 4), w[0]; f += 4 + w[0]) {
+      memcpy(w, f, 8);
+      if (w[1]) im.frames.push_back(f), __register_frame(f);
+    }
+#else
+    im.frames.push_back(f);
+    __register_frame(f);
+#endif
   }
   l.start();
   l.names();

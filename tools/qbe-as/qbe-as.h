@@ -178,6 +178,7 @@ struct Asm {
 	Format format = Format::ELF;
 	std::string input, comp_dir;
 	bool relax_relocs = true, noexecstack = false;
+	bool compact_frames = true; // Mach-O: a function whose frame __compact_unwind can say has no entry in __eh_frame
 	bool rvc = false; // riscv64: compressed instructions, and a linker that relaxes (as cc -c has it)
 	bool elf32() const { return arch == Arch::I386; }
 	bool x86() const { return arch == Arch::X86_64 || arch == Arch::I386; }

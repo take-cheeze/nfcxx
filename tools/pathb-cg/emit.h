@@ -43,7 +43,7 @@ struct Emit {
 
   int32_t loc = 0;   // the line that the text is at
   void line(int32_t l) {
-    if (!l || l == loc) return;
+    if (!l || l == loc || m.opt.plain) return;
     loc = l;
     t("\t.loc ");
     n(f.f->file);

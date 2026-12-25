@@ -24,12 +24,15 @@ gen() {   # gen K: a program that returns K
 for k in $(seq 1 $n) $hot; do gen "$k" > "$tmp/p$k.ssa"; done
 ok() { pass=$((pass+1)); }
 bad() { fail=$((fail+1)); echo "FAIL $*"; }
-files() { find "$c" -maxdepth 1 -type f -regextype egrep -regex '.*/[0-9a-f]{32}\.pjc'; }
-total() { files | xargs -r stat -c %s | awk '{ s += $1 } END { print s + 0 }'; }
-count() { files | wc -l; }
+files() { find "$c" -maxdepth 1 -type f | LC_ALL=C grep -E '/[0-9a-f]{32}\.pjc$'; }   # (without what GNU has only)
+bytes() { wc -c < "$1" | tr -d ' '; }
+total() { local s=0 x; while read -r x; do s=$((s + $(bytes "$x"))); done < <(files); echo $s; }
+count() { files | wc -l | tr -d ' '; }
+age() { perl -e '$t = time - 3600 * shift; utime $t, $t, @ARGV' "$@"; }   # age HOURS FILE...
+cut_to() { perl -e 'truncate $ARGV[1], $ARGV[0]' "$@"; }
 go() {   # go K hit|miss: runs program K with the cache
   local rc got=miss
-  "${jitexec[@]}" "$jit/pathb-jit" --time --cache "$c" "$tmp/p$1.ssa" 2> "$tmp/err"
+  ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" --time --cache "$c" "$tmp/p$1.ssa" 2> "$tmp/err"
   rc=$?
   grep -q 'functions from the cache' "$tmp/err" && got=hit
   if [ $rc = "$1" ] && [ $got = "$2" ]; then ok; else bad "p$1 returned $rc, a $got: $(head -1 "$tmp/err")"; fi
@@ -39,14 +42,14 @@ go() {   # go K hit|miss: runs program K with the cache
 go $hot miss
 f=$(files)
 [ -f "$f" ] || { echo "FAIL no cache file"; exit 1; }
-size=$(stat -c %s "$f")
+size=$(bytes "$f")
 for at in 0 20 $((size / 3)) $((size / 2)) $((size - 1)); do
   printf '\125\252\125' | dd of="$f" bs=1 seek="$at" conv=notrunc status=none
   go $hot miss
   go $hot hit
 done
 for at in 0 10 $((size / 2)) $((size - 1)); do
-  truncate -s "$at" "$f"
+  cut_to "$at" "$f"
   go $hot miss
   go $hot hit
 done
@@ -57,14 +60,14 @@ echo x > "$c/0123456789abcdef0123456789abcdef.pjc.bak"
 echo x > "$c/0123456789ABCDEF0123456789ABCDEF.pjc"
 mkdir "$c/00000000000000000000000000000000.pjc"
 echo x > "$c/fedcba9876543210fedcba9876543210.pjc.Ab12cD"
-touch -d '2 days ago' "$c/fedcba9876543210fedcba9876543210.pjc.Ab12cD"
+age 48 "$c/fedcba9876543210fedcba9876543210.pjc.Ab12cD"
 echo x > "$c/fedcba9876543210fedcba9876543210.pjc.eF34gH"
-sums() { (cd "$c" && md5sum notes.txt 0123456789abcdef0123456789abcdef.pjc.bak 0123456789ABCDEF0123456789ABCDEF.pjc); }
+sums() { (cd "$c" && cksum notes.txt 0123456789abcdef0123456789abcdef.pjc.bak 0123456789ABCDEF0123456789ABCDEF.pjc); }
 others=$(sums)
 max=$((5 * size))
 export PATHB_JIT_CACHE_MAX=$max
 for k in $(seq 1 $n); do
-  files | xargs touch -d '2 hours ago'
+  files | tr '\n' '\0' | xargs -0 perl -e '$t = time - 7200; utime $t, $t, @ARGV'
   go $hot hit
   go "$k" miss
   t=$(total)
@@ -77,8 +80,8 @@ go "$n" hit
 [ "$others" = "$(sums)" ] && [ -d "$c/00000000000000000000000000000000.pjc" ] && [ -f "$c/fedcba9876543210fedcba9876543210.pjc.eF34gH" ] \
   && ok || bad "a file that is not the cache's was changed"
 
-PATHB_JIT_CACHE_MAX=1 "${jitexec[@]}" "$jit/pathb-jit" --cache-trim "$c" && [ "$(count)" -eq 0 ] && [ "$others" = "$(sums)" ] && ok || bad "--cache-trim left $(count) files"
-"${jitexec[@]}" "$jit/pathb-jit" --cache-trim "$tmp/none" 2> /dev/null && bad "--cache-trim of a missing directory" || ok
+PATHB_JIT_CACHE_MAX=1 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" --cache-trim "$c" && [ "$(count)" -eq 0 ] && [ "$others" = "$(sums)" ] && ok || bad "--cache-trim left $(count) files"
+${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" --cache-trim "$tmp/none" 2> /dev/null && bad "--cache-trim of a missing directory" || ok
 export PATHB_JIT_CACHE_MAX=0
 for k in $(seq 1 $n); do go "$k" miss; done
 [ "$(count)" -eq "$n" ] && ok || bad "PATHB_JIT_CACHE_MAX=0 kept $(count) of $n files"

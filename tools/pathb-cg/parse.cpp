@@ -278,7 +278,7 @@ struct Parser {
       k.ext = false;   // (the linker has it)
     }
     if (k.thread && m.opt.pic) k.ext = true;
-    Ref r = k.thread && m.opt.apple ? tlv(k.sym) : f.addcon(k);
+    Ref r = k.thread && m.opt.apple && !m.opt.plain ? tlv(k.sym) : f.addcon(k);
     if (!isfp(cls)) return r;
     // (the bits of an address)
     if (cls == S) return op(Cast, S, op(Copy, W, r, 0), 0, 0, W);
@@ -1240,7 +1240,7 @@ void data(Lexer &lx, const Link &link, std::string &o, const Options &opt) {
     o += s;
   };
   auto head = [&](bool bss) {
-    if (apple && thread) {   // the variable is a descriptor; its first value has a name of its own
+    if (apple && thread && !opt.plain) {   // the variable is a descriptor; its first value has a name of its own
       if (name[0] == '"') lx.fail("a thread-local variable with a quoted name");
       o += ".section __DATA,__thread_vars,thread_local_variables\n.p2align 3\n";
       if (exported) o += ".globl ", sym(name), o += '\n';
@@ -1261,7 +1261,7 @@ void data(Lexer &lx, const Link &link, std::string &o, const Options &opt) {
       o += name[0] == '"' ? name.substr(1, name.size() - 2) : name;
       o += bss ? ",\"aw\",@nobits" : ",\"aw\",@progbits";
     } else
-      o += thread ? bss ? ".section .tbss,\"awT\"" : ".section .tdata,\"awT\"" : bss ? ".bss" : ".data";
+      o += thread && apple ? ".section __DATA,__thread_data,thread_local_regular" : thread ? bss ? ".section .tbss,\"awT\"" : ".section .tdata,\"awT\"" : bss ? ".bss" : ".data";
     o += "\n.balign ";
     num(align);
     o += '\n';
@@ -1409,6 +1409,7 @@ bool next_function(Module &m, Input &in, std::string &out, Fn &f) {
       else if (w == "section") {
         if (!k.sec.empty()) lx.fail("only one section allowed", w.data());
         k.sec = lx.quoted();
+        if (m.opt.apple) k.sec = k.sec.substr(1, k.sec.size() - 2);   // (its assembler has SEGMENT,SECTION there and no quotes)
         if (lx.peek() == '"') k.flags = lx.quoted();
       } else {
         if (links && w != "data" && w != "function") lx.fail("only data and functions have linkage", at);

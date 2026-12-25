@@ -24,7 +24,12 @@
 #include "../qbe-as/libqbe-as.h"
 #include "jit.h"
 
+#if defined __APPLE__
+#include <crt_externs.h>
+#define environ (*_NSGetEnviron())   // (a dynamic library has not the name)
+#else
 extern "C" char **environ;
+#endif
 
 namespace pjit {
 
@@ -40,6 +45,9 @@ void options(cg::Options &o) {
   o.arch = cg::A64;
 #elif defined __riscv
   o.arch = cg::R64;
+#endif
+#if defined PATHB_JIT_MACHO
+  o.apple = o.plain = true;
 #endif
 }
 
@@ -118,19 +126,21 @@ bool cc(const std::string &text, std::string &obj, std::string &why) {
   if (!mkdtemp(&dir[0])) return why = "no temporary directory", false;
   const std::string src = dir + "/a.s", to = dir + "/a.o", err = dir + "/err";
   auto slurp = [](const std::string &p, std::string &s) {
-    FILE *f = fopen(p.c_str(), "rbe");
+    FILE *f = fopen(p.c_str(), "rb");
     if (!f) return false;
     char b[4096];
     for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) s.append(b, n);
     return fclose(f) == 0;
   };
   bool ok = false;
-  if (FILE *f = fopen(src.c_str(), "wbe")) {
+  if (FILE *f = fopen(src.c_str(), "wb")) {
     ok = fwrite(text.data(), 1, text.size(), f) == text.size();
     ok = !fclose(f) && ok;
   }
 #if defined __riscv
   std::string cmd = "exec ${CC:-cc} -mno-relax -c -o \"$1\" \"$2\" 2> \"$3\"";
+#elif defined __APPLE__   // (no frames that only the linker's table has)
+  std::string cmd = "exec ${CC:-cc} -femit-dwarf-unwind=always -c -o \"$1\" \"$2\" 2> \"$3\"";
 #else
   std::string cmd = "exec ${CC:-cc} -c -o \"$1\" \"$2\" 2> \"$3\"";   // ($CC may be several words)
 #endif
@@ -333,19 +343,23 @@ void make(const Unit &u, const Scan &s, Part &p) {
   cg::emit_pool(pool, code, m.opt);
   std::string head;
   if (vectors) head = ".option arch, +v\n";
-  for (size_t k = 0; k < in.files.size(); k++) head += ".file " + std::to_string(k + 1) + " " + in.files[k] + "\n";
+  for (size_t k = 0; k < in.files.size() && !m.opt.plain; k++) head += ".file " + std::to_string(k + 1) + " " + in.files[k] + "\n";
   for (const std::string &r : refs) cg::emit_ref(r, code, m.opt);
   if (!head.empty()) out.insert(0, head);
   out += code;
   code = std::string();
   p.o.unit = p.unit;
   if (const char *d = getenv("PATHB_JIT_DUMP"); d && *d) fprintf(stderr, "%s", out.c_str());
-  p.o.elf = assemble(out, u.name, false);
+  p.o.elf = elf_of(assemble(out, u.name, false));
 }
 
 int processors() {
+#if defined __APPLE__
+  return (int)std::max(1L, sysconf(_SC_NPROCESSORS_ONLN));
+#else
   cpu_set_t s;
   return sched_getaffinity(0, sizeof s, &s) ? 1 : CPU_COUNT(&s);
+#endif
 }
 
 }  // namespace
@@ -405,8 +419,8 @@ std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int 
   std::vector<Object> o;
   *functions = 0;
   for (Part &p : parts) o.push_back(std::move(p.o)), *functions += p.functions;
-  for (auto &t : m.texts) o.push_back({assemble(t.second, units[t.first].name + ": inline asm", true), t.first, true});
-  for (auto &x : m.objects) o.push_back({x.second, x.first, true});
+  for (auto &t : m.texts) o.push_back({elf_of(assemble(t.second, units[t.first].name + ": inline asm", true)), t.first, true});
+  for (auto &x : m.objects) o.push_back({elf_of(x.second), x.first, true});
   return o;
 }
 
@@ -430,6 +444,11 @@ std::string base64(std::string_view s) {
 }  // namespace
 
 void marks(const std::vector<Unit> &units, Marks &m) {
+#if defined PATHB_JIT_MACHO
+  const std::string pre = "_";
+#else
+  const std::string pre;
+#endif
   for (uint32_t k = 0; k < units.size(); k++) {
     std::string_view t = units[k].text;
     std::string text;
@@ -465,12 +484,12 @@ void marks(const std::vector<Unit> &units, Marks &m) {
       // (AArch64: a class result's address comes in x8, and the IL has it as an argument: docs/notes/pathb-default.md)
       else if (w[0] == "hidden-entry" && w.size() == 4) {
         const std::string n = word(1);
-        text += "\t.text\n" + (w[3] == "local" ? "" : "\t.globl " + n + "\n") + "\t.type " + n + ", %function\n" + n + ":\n\tmov x" + word(2) + ", x8\n\tb " + n + ".nfcxxhid\n\t.size " + n +
-                ", .-" + n + "\n";
+        text += "\t.text\n" + (w[3] == "local" ? "" : "\t.globl " + pre + n + "\n") + (pre.empty() ? "\t.type " + n + ", %function\n" : "") + pre + n + ":\n\tmov x" + word(2) +
+                ", x8\n\tb " + pre + n + ".nfcxxhid\n" + (pre.empty() ? "\t.size " + n + ", .-" + n + "\n" : "");
       } else if (w[0] == "hidden-thunk" && w.size() == 3)
-        text += "\t.text\n" + word(1) + ".nfcxxx8:\n\tmov x8, x" + word(2) + "\n\tb " + word(1) + "\n";
+        text += "\t.text\n" + pre + word(1) + ".nfcxxx8:\n\tmov x8, x" + word(2) + "\n\tb " + pre + word(1) + "\n";
       else if (w[0] == "hidden-ind" && w.size() == 2)
-        text += "\t.text\nnfcxxx8.ind" + word(1) + ":\n\tmov x8, x" + word(1) + "\n\tmov x16, x" + std::to_string(atoi(word(1).c_str()) + 1) + "\n\tbr x16\n";
+        text += "\t.text\n" + pre + "nfcxxx8.ind" + word(1) + ":\n\tmov x8, x" + word(1) + "\n\tmov x16, x" + std::to_string(atoi(word(1).c_str()) + 1) + "\n\tbr x16\n";
     }
     if (!text.empty()) m.texts.emplace_back(k, std::move(text));
   }

@@ -17,6 +17,12 @@
 #define PATHB_JIT_BUILD __DATE__ __TIME__
 #endif
 
+#if defined __APPLE__
+#define MTIME st_mtimespec
+#else
+#define MTIME st_mtim
+#endif
+
 namespace pjit {
 
 namespace {
@@ -184,7 +190,7 @@ int cache_trim(const char *dir, unsigned long long max, const char *keep) {
       continue;
     }
     total += (uint64_t)st.st_size;
-    if (!temp) files.push_back({std::string(n), (uint64_t)st.st_size, st.st_mtim});
+    if (!temp) files.push_back({std::string(n), (uint64_t)st.st_size, st.MTIME});
   }
   if (total > max) {
     std::sort(files.begin(), files.end(), [](const File &a, const File &b) {
