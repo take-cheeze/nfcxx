@@ -41,6 +41,9 @@ class Checkpoint:
 
     def __init__(self, path):
         m = self.m = llm_reference.Model.load(path, cache_bytes=0)
+        rope = m.cfg.get("rope_parameters") or {}  # the newer configs' place for rope_scaling, which llm_reference refuses
+        assert rope.get("rope_type", "default") == "default" and rope.get("rope_theta", m.rope_theta) == m.rope_theta, \
+            f"rope_parameters {rope}: only the ONNX file has these tables"
         self.L, self.H, self.nh, self.nkv, self.hd, self.vocab = m.L, m.H, m.nh, m.nkv, m.hd, m.vocab
         self.scale, self.window, self.dir, self.weight = m.hd ** -0.5, 0, Path(path), m.weight
         self.spec = self.dir / "config.json"
