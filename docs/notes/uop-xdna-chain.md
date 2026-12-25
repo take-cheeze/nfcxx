@@ -103,5 +103,5 @@ It does not read quantized graphs (`MatMulNBits`), biases, exports with the atte
   ~150 us of synchronisation that dominate a launch with one small matrix.
 
 `tests/uop/xdna/run_chain.sh` checks the sizes, walks the plans of several specs (a transfer may only read what was written,
-the cores take and give exactly what is moved) and what is refused; for ONNX, graphs in both models' form for Gemma's too, and
+the cores take and give exactly what is moved) and what is refused; for ONNX, graphs in the form of Qwen3, Llama and Gemma, and
 about 30 changes to them that must not pass.
