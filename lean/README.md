@@ -102,3 +102,45 @@ instructions. Not there: three spatial axes, training-mode `BatchNormalization`,
 
 The last build is a shared library for a host program (onnxsim): the host calls `leanrt_call_string` with the program
 text and gets the gradient lines back (docs/notes/lean-pathb.md, "Library entry").
+
+## `Arith`: symbolic sizes, integer accumulators and their rescaling, loops, memory and views
+
+Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved definitions are the ones compiled.
+
+- `Arith/Poly.lean`: polynomials with integer coefficients in the sizes of a model (`batch*seq + 1`). For every value of
+  the sizes, `add`, `sub` and `mul` are the operations on the values; `divide a b = some q` means `q * b = a`; `equal`
+  answers "yes" or "no" only when that holds in every run; and, for sizes of at least 1, `nonneg` and `compare` order
+  polynomials as their values are. They may answer "unknown": that they answer whenever they could is not claimed.
+- `Arith/Accum.lean`: the 32-bit accumulator of an integer matrix product or convolution, `b + Σ w_k * d_k`, for sums
+  of any length. `range_sound` and `range_attained`: the least and greatest value over all activations in a box;
+  `noWrap_iff`: the test for wrap-around is true exactly when the wrapping machine is right for every activation. The
+  same with padding and with a zero point chosen at run time, and the longest sum that cannot wrap (`maxDepth_u8s8`:
+  66311 for uint8 by int8 within ±127).
+- `Arith/Loop.lean`: how many passes an ONNX `Loop` makes, when that can be told without running it. `trips_correct`:
+  if `trips` answers `n`, the loop makes exactly `n` passes in int64 arithmetic that wraps around, whatever the values
+  it could not read are.
+- `Arith/Plan.lean`: places of tensors in one block of memory, largest first into the tightest gap, with reuse in
+  place. For every input: each tensor gets one place (`plan_covers`, `plan_member`), two tensors whose lifetimes meet
+  do not overlap (`plan_apart`) unless one took over the place of the other, which then was read for the last time
+  (`plan_handover`), and all fit in the arena (`arena_bounds`). That the arena is the smallest possible is not claimed,
+  and not so.
+- `Arith/View.lean`: a chain of Reshape, Transpose, Expand, Slice and Identity as one operator. `fold_correct`: for
+  every value of the sizes, if the chain runs, its result has the shape given and, element by element, is what the one
+  operator named (`identity`, `reshape`, `transpose`) makes of the input. `none` and `irreducible` claim nothing about
+  the elements. Every axis that is sliced must have fewer than 2^62 elements.
+- `Arith/Affine.lean`: two layers `Σ w_k x_k + b` over the same inputs, each followed by `y * s + t` per channel. `near`
+  decides whether their outputs are within a tolerance for every input in a box, or for every input (`near_correct`), in
+  exact arithmetic. It is what a fusion of BatchNormalization, Mul or Add into a Conv or MatMul has to keep.
+- `Arith/Graph.lean`: values of two graphs that are computed the same way. Someone else finds the numbering; `check`
+  confirms it, and `same_value` says that values of one number are equal, whatever the operators do.
+- `Arith/Requant.lean`: the rescaling of an accumulator to its output type, `clamp (rint (fl (fl acc * m32)) + zy)`
+  with 32-bit floats against the same with exact numbers. `fl` is proved to be the rounding of IEEE 754 to 24 bits:
+  nearest (`fl_nearest`), half to even (`fl_even`). `differ_iff`: `compare` lists exactly the accumulators of a range
+  where the two outputs differ; `within_one_iff`: it says whether any is off by more than one. `product_error`: the
+  relative error of `fl (fl acc * fl s)`. Exponents have no bounds in the model, which the request checks for.
+- `Arith/Text.lean`: the text requests and answers. Not proved. Nor is that the caller hands over the right numbers
+  (for an accumulator, the sums of the positive and of the negative weights; for memory, who reads a tensor last).
+
+      cd lean && lake build Arith proved_arith
+      .lake/build/bin/proved_arith 'arith mul/512 0,3/1 0 1,-2' 'arith range -255 255/100 50 0'
+      ../tests/lean-pathb/arith/run.sh
