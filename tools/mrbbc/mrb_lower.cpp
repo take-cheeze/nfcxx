@@ -1290,7 +1290,12 @@ int ty_mod(int id) { return kTyModBase + id; }
 constexpr int kTyNil = 1 << 28;
 constexpr int kTyMaybe = 1 << 29;
 constexpr int kTyBot = INT_MIN;
-bool ty_is_mod(int k) { return k >= kTyModBase && k < kTyArrS; }
+// CLASS_JOIN: a class object that is the class of this index in g_fact_classes or one below it: what two class objects of
+// one family join to. Inside type_facts_raw and the pools of type_flow_prepare only, as the kinds above.
+constexpr int kTyClsSub = 1 << 26;
+int ty_cls_sub(int id) { return kTyClsSub + id; }
+bool ty_is_cls_sub(int k) { return k >= kTyClsSub && k < kTyArrS; }
+bool ty_is_mod(int k) { return k >= kTyModBase && k < kTyClsSub; }
 // An exact instance fact: the value is an instance of exactly this class (Class#new's result while `new` and
 // `allocate` are the program's own nowhere), by its index in g_fact_classes, encoded below zero so no other kind
 // test takes it. Joins downgrade it to the or-subclass instance fact.
@@ -1557,6 +1562,7 @@ int ty_maybe(int k) {
   if (k == kTyBot) return kTyNil;
   return kTyMaybe + (ty_is_inst_x(k) ? ty_inst(inst_x_id(k)) : k);
 }
+int ty_cls_join(int a, int b);
 int ty_join(int a, int b) {
   if (a == b) return a;
   if (a == kTyBot) return b;
@@ -1568,7 +1574,7 @@ int ty_join(int a, int b) {
   const int ai = ty_is_inst_x(a) ? ty_inst(inst_x_id(a)) : a;
   const int bi = ty_is_inst_x(b) ? ty_inst(inst_x_id(b)) : b;
   if (ty_is_inst(ai) && ty_is_inst(bi)) return ty_inst_join(ai, bi);
-  return static_cast<int>(kTyNone);
+  return ty_cls_join(a, b);
 }
 // The core classes the runtime defines before the program, with their superclass ("" for BasicObject): ClassWorld::NATIVE
 // (class_world.rb). A program may reopen one, or name it as a superclass; any other external superclass is refused.
@@ -1579,6 +1585,17 @@ const std::map<std::string, std::string> kCoreSuper = {
     {"Array", "Object"},       {"Hash", "Object"},          {"Range", "Object"},        {"Struct", "Object"},
     {"Proc", "Object"},        {"Exception", "Object"},     {"StandardError", "Exception"},
     {"RuntimeError", "StandardError"}, {"Enumerator", "Object"}};
+
+// CLASS_JOIN: two class objects whose classes have a program's class above both (or are one class) join to that class or
+// one below it; kTyNone otherwise
+int ty_cls_join(int a, int b) {
+  auto id = [](int k) { return ty_is_cls(k) ? (k - kTyObj - 1) / 2 : ty_is_cls_sub(k) ? k - kTyClsSub : -1; };
+  if (id(a) < 0 || id(b) < 0) return static_cast<int>(kTyNone);
+  const int j = ty_inst_join(ty_inst(id(a)), ty_inst(id(b)));
+  if (!ty_is_inst(j) || kCoreSuper.count(g_fact_classes.at(static_cast<std::size_t>((j - kTyObj) / 2))) != 0)
+    return static_cast<int>(kTyNone);
+  return ty_cls_sub((j - kTyObj) / 2);
+}
 
 // The type facts of the operator being lowered, in c.ty_a and c.ty_b for the scope's life.
 struct TyScope {

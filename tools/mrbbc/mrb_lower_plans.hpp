@@ -2541,8 +2541,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   std::set<std::size_t> top;
   for (const mrb::Catch &h : irep.catches) {
     top.insert(h.target);
-    top.insert(h.begin);
-    top.insert(h.end);
+    // (a rescue's range is entered and left as any code is; an ensure's clause may run on the way out of its own)
+    if (h.type != 0) {
+      top.insert(h.begin);
+      top.insert(h.end);
+    }
   }
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = insns[i];
@@ -2555,11 +2558,12 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       }
     }
   }
-  // the catch ranges a pc is in: an edge between pcs of different ranges starts its target with nothing proved
+  // the ensure ranges a pc is in: an edge between pcs of different ones starts its target with nothing proved (the clause
+  // may run on the way). A rescue's range has no such edge: only a raise leaves it otherwise, to its handler.
   auto ranges = [&](std::size_t pc) {
     std::vector<std::size_t> r;
     for (std::size_t k = 0; k < irep.catches.size(); ++k) {
-      if (irep.catches[k].begin <= pc && pc < irep.catches[k].end) r.push_back(k);
+      if (irep.catches[k].type != 0 && irep.catches[k].begin <= pc && pc < irep.catches[k].end) r.push_back(k);
     }
     return r;
   };
@@ -2739,13 +2743,14 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
     } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && g_new_safe &&
-               ty_is_cls(kind_of(f, a)) && sym_at(irep, in.args[1], in.pc) == "new") {
+               (ty_is_cls(kind_of(f, a)) || ty_is_cls_sub(kind_of(f, a))) && sym_at(irep, in.args[1], in.pc) == "new") {
       // Class#new of a class object: an instance of that class (see type_class_prepare), of exactly it when neither
-      // `new` nor `allocate` is the program's anywhere
-      const int id = (kind_of(f, a) - kTyObj - 1) / 2;
+      // `new` nor `allocate` is the program's anywhere. (CLASS_JOIN: of the class or one below it.)
+      const bool sub = ty_is_cls_sub(kind_of(f, a));
+      const int id = sub ? kind_of(f, a) - kTyClsSub : (kind_of(f, a) - kTyObj - 1) / 2;
       forget_captured();
       forget_from(a);
-      f[a] = g_new_exact ? ty_inst_x(id) : ty_inst(id);
+      f[a] = g_new_exact && !sub ? ty_inst_x(id) : ty_inst(id);
     } else if (is_send(in.op) || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
       const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
       const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
@@ -2884,11 +2889,30 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       }
     } else if (in.op == mrb::OP_KEY_P) {
       f[a] = kTyBool;
-    } else if (in.op == mrb::OP_KEYEND || in.op == mrb::OP_RAISEIF) {
+    } else if (in.op == mrb::OP_KEYEND) {
+    } else if (in.op == mrb::OP_RAISEIF) {
+      f[a] = kTyNil;  // (it goes on only when R[a] holds no exception and no break)
     } else if (in.op == mrb::OP_EXCEPT) {
       f.erase(a);  // (the exception, into R[a])
     } else if (in.op == mrb::OP_RESCUE) {
       f[in.args.at(1)] = kTyBool;  // (R[b] = whether the exception R[a] is one of the class R[b])
+    } else if (in.op == mrb::OP_SUPER || in.op == mrb::OP_BLKCALL) {
+      // (a call of a method above, or of the frame's block: as a send, with a result of no known kind)
+      forget_captured();
+      forget_from(a);
+    } else if (in.op == mrb::OP_BLKPUSH || in.op == mrb::OP_SYMBOL) {
+      f.erase(a);  // (the frame's block, a Symbol: no code runs)
+    } else if (in.op == mrb::OP_ARGARY || in.op == mrb::OP_APOST) {
+      forget_from(a);  // (the frame's arguments and block, the parts of an Array: registers from R[a] on, and no code runs)
+    } else if (in.op == mrb::OP_ARYPUSH) {
+      // (values into the Array R[a] the compiler made: no code runs. type_flow_prepare has the stores and the losses of
+      // these three, as of any instruction)
+    } else if (in.op == mrb::OP_ARYCAT || in.op == mrb::OP_ARYSPLAT) {
+      // R[a] becomes an Array: with the elements of R[a+1] added, or of R[a]'s own. What is no Array is asked to_a.
+      const int src = ty_strip_nil(kind_of(f, in.op == mrb::OP_ARYCAT ? a + 1 : a));
+      if (src != kTyArr && arrs_class(src) < 0) forget_captured();
+      const int old = kind_of(f, a);
+      if (in.op == mrb::OP_ARYSPLAT || (old != kTyArr && (arrs_class(old) < 0 || ty_has_nil(old)))) f[a] = kTyArr;
     } else {
       if (arrs) arrs_lose_all();
       f.clear();
@@ -2982,6 +3006,11 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   for (std::size_t i = 0; i < out.size(); ++i) {
     std::map<std::uint32_t, int> &f = out[i];
     for (auto it = f.begin(); it != f.end();) {
+      // (CLASS_JOIN: the lowering has no use for a class object of one of several classes)
+      if (it->second != kTyBot && ty_is_cls_sub(ty_strip_nil(it->second))) {
+        it = f.erase(it);
+        continue;
+      }
       // (ARRAY_ELEMS: a site's Array is an Array to the lowering)
       if (arrs_class(it->second) >= 0) it->second = (ty_has_nil(it->second) ? kTyMaybe : 0) + arrs_plain(it->second);
       if (ty_has_nil(it->second) || it->second == kTyBot) {

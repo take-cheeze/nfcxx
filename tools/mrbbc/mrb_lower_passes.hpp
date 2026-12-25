@@ -3859,8 +3859,26 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       if (in.op != mrb::OP_GETCONST) continue;
       const std::string name = sym_at(*d.first, in.args[1], in.pc);
       const auto e = ending.find(name);
-      if (e == ending.end() || e->second.second != 1) continue;
-      const std::string &full = e->second.first;
+      if (e == ending.end()) continue;
+      std::string full = e->second.first;
+      const bool lexical = e->second.second != 1;
+      if (lexical) {
+        // LEXICAL_CONST: of several definitions, the one of the innermost enclosing scope that has one. The lookup asks the
+        // scopes the source nests, inside out, before any ancestor's or the top level's. (Not from a scope a constant path
+        // names, `class A::B`, which A does not enclose, nor a `class <<` body.)
+        const auto raw = sh.lexical.find(d.first);
+        if (raw == sh.lexical.end() || raw->second.find('|') != std::string::npos || raw->second.find("<<") != std::string::npos) continue;
+        // (a `class A::Name` somewhere is listed under the scope it stands in, which is not its own)
+        if (g_const_set_names.count(name) != 0) continue;
+        full.clear();
+        for (std::string pre = scope; !pre.empty() && full.empty();) {
+          const std::string at = pre + "::" + name;
+          if (class_full.count(at) != 0 || module_full.count(at) != 0) full = at;
+          const std::size_t q = pre.rfind("::");
+          pre = q == std::string::npos ? std::string() : pre.substr(0, q);
+        }
+        if (full.empty()) continue;
+      }
       // the definition must be reachable lexically from this scope: its base ("" for a top-level name) is the scope
       // itself or one of its enclosing scopes
       const std::size_t p = full.rfind("::");
@@ -3873,8 +3891,9 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         reached = pre == base;
       }
       if (!reached) continue;
-      if (class_full.count(full) != 0 && module_full.count(full) == 0 && assigned.count(name) == 0 &&
-          g_class_chain.count(full) != 0)
+      // (assigned has the last name of a module too: another definition, which the lexical hit is told from by its full name)
+      if (class_full.count(full) != 0 && module_full.count(full) == 0 &&
+          (lexical ? setconst_names.count(name) == 0 : assigned.count(name) == 0) && g_class_chain.count(full) != 0)
         g_const_fact[{d.first, in.pc}] = ty_cls(fact_class(full));
       else if (module_full.count(full) != 0 && class_full.count(full) == 0 && setconst_names.count(name) == 0)
         g_const_fact[{d.first, in.pc}] = ty_mod(fact_class(full));

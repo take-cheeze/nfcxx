@@ -449,8 +449,15 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   std::map<int, std::vector<int> *> params_of_method;
   std::set<int> loose;  // the methods that take more than their required parameters
   std::map<int, std::pair<std::map<std::string, int> *, long>> kw_of_method;  // -> the kinds, and the most positional arguments
+  const char *open_why = std::getenv("MRBBC_FLOW_WHY");  // (with MRBBC_FLOW_STATS: why a name's parameters have no kinds)
   for (const auto &[name, ids] : sh.methods_named) {
-    if (is_open(name)) continue;
+    if (is_open(name)) {
+      if (open_why != nullptr && name == open_why)
+        std::fprintf(stderr, "type_flow: %s is open:%s%s%s%s\n", open_why, open.count(name) != 0 ? " the runtime's or an alias's" : "",
+                     sh.top.count(name) != 0 ? " a top-level def" : "", options.native_names.count(name) != 0 ? " a native's" : "",
+                     mruby_builtin_name(name) ? " a builtin's" : "");
+      continue;
+    }
     for (const int m : ids) {
       if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) continue;
       const mrb::Irep *def = sh.methods[static_cast<std::size_t>(m)];
@@ -570,7 +577,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   for (const auto &m : sh.method_ids) {
     const mrb::Irep *body = m.first;
     if (body == nullptr || sh.pruned.count(body) != 0) continue;
-    fl.ret[m.second] = body->catches.empty() ? kTyBot : static_cast<int>(kTyNone);
+    fl.ret[m.second] = kTyBot;  // (also of a body with handlers: a handler's facts start anew, and its RETURN has them)
   }
 
   for (const auto &w : open_writes) {
@@ -664,7 +671,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
       if (flow_why != nullptr && to[i] == kTyNone && was != kTyNone && name_of.count(m) != 0 && name_of.at(m) == flow_why) {
         const auto home = sh.frame_owner.find(g_arrs.at);
         const auto mn = sh.method_names.find(home == sh.frame_owner.end() ? g_arrs.at : home->second);
-        std::fprintf(stderr, "type_flow: %s parameter %zu: no kind from %s%s pc %ld (given %d, had %d)\n", flow_why, i,
+        const auto own = fl.owner.find(m);
+        std::fprintf(stderr, "type_flow: %s#%s parameter %zu: no kind from %s%s pc %ld (given %d, had %d)\n",
+                     own == fl.owner.end() ? "?" : g_fact_classes.at(static_cast<std::size_t>(own->second)).c_str(), flow_why, i,
                      mn == sh.method_names.end() ? "?" : mn->second.c_str(), home == sh.frame_owner.end() ? "" : " (a block)",
                      g_arrs.pc, known && i < args.size() ? args[i] : -1, was);
       }
@@ -674,7 +683,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   // (apart: in code that holds no object of the covered classes, a receiver nothing is known of has none of their methods)
   auto arrs_results = [&](int recv, const std::string &name, bool apart, const std::function<void(int)> &each) {
     const int id = flow_class(recv);
-    const bool none_covered = apart && id < 0 && !ty_is_cls(recv) && !ty_is_mod(recv);
+    const bool none_covered = apart && id < 0 && !ty_is_cls(recv) && !ty_is_cls_sub(recv) && !ty_is_mod(recv);
     for (const int m : flow_targets(sh, recv, name)) {
       if (const auto own = fl.owner.find(m); none_covered && own != fl.owner.end() && fl.covered.count(own->second) != 0) continue;
       if (const auto acc = sh.accessors.find(m); acc != sh.accessors.end()) {
@@ -743,6 +752,28 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
       }
     };
     scan(ir, 0);
+    return out;
+  };
+  // the parameters of a body that none of its instructions sets after the ENTER
+  std::map<const mrb::Irep *, std::set<std::uint32_t>> fixed_regs;
+  auto regs_fixed = [&](const mrb::Irep &ir, const std::vector<mrb::Insn> &insns) -> const std::set<std::uint32_t> & {
+    const auto have = fixed_regs.find(&ir);
+    if (have != fixed_regs.end()) return have->second;
+    std::set<std::uint32_t> &out = fixed_regs[&ir];
+    Params p;
+    if (insns.empty() || insns[0].op != mrb::OP_ENTER || !body_params(ir, p)) return out;
+    for (std::uint32_t r = 1; r <= static_cast<std::uint32_t>(p.req); ++r) out.insert(r);
+    for (std::size_t i = 1; i < insns.size() && !out.empty(); ++i) {
+      // (what reg_use has no rule for and sets only its own registers, far above the parameters, or none)
+      const int op = insns[i].op;
+      if (op == mrb::OP_BLKPUSH || op == mrb::OP_ARGARY || op == mrb::OP_KARG || op == mrb::OP_KEY_P || op == mrb::OP_KEYEND) {
+        out.erase(insns[i].args.empty() ? 0 : insns[i].args[0]);
+        continue;
+      }
+      const RegUse u = reg_use(insns[i]);
+      if (u.all) out.clear();
+      for (const unsigned r : u.def) out.erase(r);
+    }
     return out;
   };
   auto regs_read_by = [&](const mrb::Irep &block) -> const std::set<std::uint32_t> & {
@@ -1125,7 +1156,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                   const auto rk = tf[at].find(r);
                   add(up, rk == tf[at].end() ? static_cast<int>(kTyNone) : rk->second);
                 } else if (verdict == 0) {
-                  add(up, kTyNone);
+                  // (a register nothing sets after the body's ENTER, a parameter, holds one value whenever the block runs)
+                  const bool fixed = set.count(r) == 0 && arrs_class(kind(r)) < 0 && regs_fixed(irep, b.insns).count(r) != 0;
+                  add(up, fixed ? kind(r) : static_cast<int>(kTyNone));
                   arrs_lose(kind(r));
                   if (g_arrs.unsafe_regs.insert({&irep, r}).second) {
                     changed = true;
@@ -1241,8 +1274,18 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
         else if (method_body && in.op == mrb::OP_RETNIL) give(kTyNil);
         else if (in.op == mrb::OP_SETIV && b.self != kTyNone) {
           const std::string iv = sym_at(irep, in.args.at(1), in.pc);
-          if (fl.ivar_none.count(iv) == 0)
-            add(fl.writes[iv].emplace((b.self - kTyObj) / 2, static_cast<int>(kTyBot)).first->second, kind(in.args.at(0)));
+          if (fl.ivar_none.count(iv) == 0) {
+            int &slot = fl.writes[iv].emplace((b.self - kTyObj) / 2, static_cast<int>(kTyBot)).first->second;
+            // (MRBBC_FLOW_WHY=@name: the store that leaves a variable with no kind)
+            if (flow_why != nullptr && iv == flow_why && slot != kTyNone && ty_join(slot, kind(in.args.at(0))) == kTyNone) {
+              const auto home = sh.frame_owner.find(&irep);
+              const auto mn = sh.method_names.find(home == sh.frame_owner.end() ? &irep : home->second);
+              std::fprintf(stderr, "type_flow: %s of %s: no kind from %s pc %zu (given %d, had %d)\n", flow_why,
+                           g_fact_classes.at(static_cast<std::size_t>((b.self - kTyObj) / 2)).c_str(),
+                           mn == sh.method_names.end() ? "?" : mn->second.c_str(), in.pc, kind(in.args.at(0)), slot);
+            }
+            add(slot, kind(in.args.at(0)));
+          }
         } else if (is_send(in.op) || in.op == mrb::OP_SUPER) {
           const bool sup = in.op == mrb::OP_SUPER, zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
           const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
@@ -1358,7 +1401,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
           }
           if (!sup && name == "new") {
             // Class#new runs initialize: that of the constant's class, else any
-            if (!ty_is_cls(recv) && !self_send && const_known) {
+            if (!ty_is_cls(recv) && !ty_is_cls_sub(recv) && !self_send && const_known) {
               const std::string cn = flow_const_name(irep, b.insns, i, in.args[0]);
               if (!cn.empty() && assigned.count(last_name_segment(cn)) == 0) {
                 for (const int id : const_class[last_name_segment(cn)]) {
@@ -1372,12 +1415,13 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               }
             }
             recv = ty_is_cls(recv)             ? ty_inst_x((recv - kTyObj - 1) / 2)
+                   : ty_is_cls_sub(recv)     ? ty_inst(recv - kTyClsSub)
                    : self_send && b.cls >= 0 ? ty_inst(b.cls)
                                              : static_cast<int>(kTyNone);
             name = "initialize";
           }
           // (code apart holds no object of the covered classes, so a receiver nothing is known of is none)
-          if (b.apart && flow_class(recv) < 0 && !ty_is_cls(recv) && !ty_is_mod(recv)) {
+          if (b.apart && flow_class(recv) < 0 && !ty_is_cls(recv) && !ty_is_cls_sub(recv) && !ty_is_mod(recv)) {
             if (!arrs_args_kept) {
               for (const int v : args) arrs_lose(v);
               for (const auto &kv : kws) arrs_lose(kv.second);
@@ -1466,6 +1510,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
         if (k >= 0 && k < 10) return plain[k];
         if (ty_is_inst_x(k)) return "=" + g_fact_classes.at(static_cast<std::size_t>(inst_x_id(k)));
         if (ty_is_mod(k)) return "mod:" + g_fact_classes.at(static_cast<std::size_t>(k - kTyModBase));
+        if (ty_is_cls_sub(k)) return "class<=:" + g_fact_classes.at(static_cast<std::size_t>(k - kTyClsSub));
         return (ty_is_inst(k) ? "" : "class:") + g_fact_classes.at(static_cast<std::size_t>((k - kTyObj) / 2));
       };
       for (const Body &b : bodies) {
@@ -1473,7 +1518,10 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
         const auto mn = sh.method_names.find(home == sh.frame_owner.end() ? b.irep : home->second);
         if (mn == sh.method_names.end() || mn->second != want) continue;
         const TypeFacts tf = type_facts_raw(*b.irep, b.insns, no_complex, nullptr, nullptr, nullptr);
-        std::fprintf(stderr, "type_flow: %s%s\n", want, home == sh.frame_owner.end() ? "" : " (a block)");
+        const auto mid = method_of.find(b.irep);
+        const auto rk = mid == method_of.end() ? fl.ret.end() : fl.ret.find(mid->second);
+        std::fprintf(stderr, "type_flow: %s%s%s\n", want, home == sh.frame_owner.end() ? "" : " (a block)",
+                     rk == fl.ret.end() ? "" : (" gives " + show(rk->second)).c_str());
         for (std::size_t i = 0; i < b.insns.size(); ++i) {
           std::string line;
           for (const auto &e : tf[i]) line += " r" + std::to_string(e.first) + "=" + show(e.second);
