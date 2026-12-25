@@ -863,7 +863,7 @@ static int nfcxx_omp_has_statement(const char *p)
   if (strcmp(w, "ordered") == 0) return strstr(p, "depend") == NULL && strstr(p, "doacross") == NULL;
   if (strcmp(w, "target") == 0) return !nfcxx_omp_in(nfcxx_omp_word(&q), "|update|enter|exit|");
   return nfcxx_omp_in(w, "|parallel|for|simd|task|taskloop|sections|section|single|master|masked|critical|atomic|taskgroup|teams|distribute|loop|scope|tile|unroll|stripe|"
-                         "reverse|interchange|fuse|assume|scan|dispatch|");
+                         "reverse|interchange|fuse|split|taskgraph|assume|scan|dispatch|");
 }
 END_EDG_NAMESPACE
 #endif
@@ -2097,10 +2097,18 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
         if (strcmp(k, "monotonic") == 0 || strcmp(k, "nonmonotonic") == 0) { a = q + 1; q = nfcxx_omp_upto(a, ",", 0); }
         if (*q == ',') nfcxx_omp_value("E:", nfcxx_omp_trim(q + 1, b));
       }
-    } else if (nfcxx_omp_in(w, "|sizes|partial|")) {
+    } else if (nfcxx_omp_in(w, "|sizes|partial|counts|")) {
       for (q = a; q < b; q = *q == ',' ? q + 1 : b) {
         const char *e = nfcxx_omp_upto(q, ",", 0);
-        nfcxx_omp_value("E:", nfcxx_omp_trim(q, e));
+        char *item = nfcxx_omp_trim(q, e);
+        if (strcmp(item, "omp_fill") != 0) nfcxx_omp_value("E:", item);
+        q = e;
+      }
+    } else if (strcmp(w, "apply") == 0) {      /* the clauses of the directives in it */
+      if (*(q = nfcxx_omp_upto(a, ":", 0)) == ':') a = q + 1;
+      for (q = a; q < b; q = *q == ',' ? q + 1 : b) {
+        const char *e = nfcxx_omp_upto(q, ",", 0);
+        nfcxx_omp_clauses(nfcxx_omp_cat("omp ", nfcxx_omp_trim(q, e), (char *)NULL), line);
         q = e;
       }
     } else if (strcmp(w, "linear") == 0) {
@@ -2488,7 +2496,7 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
     for (;;) {
       char *w = nfcxx_omp_word(&p);
       if (w[0] == '\0') break;
-      if (nfcxx_omp_in(w, "|for|simd|distribute|taskloop|loop|tile|unroll|stripe|reverse|interchange|")) loop = 1;
+      if (nfcxx_omp_in(w, "|for|simd|distribute|taskloop|loop|tile|unroll|stripe|reverse|interchange|split|")) loop = 1;
       if (strcmp(w, "interchange") == 0) { if (nest < 2) nest = 2; if (tight < 2) tight = 2; }
       p += strspn(p, " \t");
       if (*p == '(') {
@@ -2751,15 +2759,37 @@ static char *nfcxx_omp_plainer(const char *text)
   char *dir;
   nfcxx_omp_add(&b, "", 0);
   { const char *q = p; (void)nfcxx_omp_word(&q); dir = nfcxx_omp_word(&q); }
-  if (strcmp(dir, "declare") == 0 || strcmp(dir, "allocate") == 0 || strcmp(dir, "metadirective") == 0 || (strstr(text, "linear") == NULL && strstr(text, "align") == NULL)) return NULL;
+  if (strcmp(dir, "declare") == 0 || strcmp(dir, "allocate") == 0 || strcmp(dir, "metadirective") == 0 || 
+      (strstr(text, "linear") == NULL && strstr(text, "align") == NULL && strstr(text, "original") == NULL && strstr(text, "threadset") == NULL &&
+       strstr(text, "transparent") == NULL && strstr(text, "replayable") == NULL)) return NULL;
   while (*p != '\0') {
     const char *q = p, *a, *z, *c, *e;
     char *w;
     if (strchr(" \t\n,", *p) != NULL || (w = nfcxx_omp_word(&q))[0] == '\0') { nfcxx_omp_add(&b, p, 1); p++; continue; }
     a = q + strspn(q, " \t\n");
+    if (strcmp(w, "replayable") == 0 && *a != '(') { p = q; continue; }
     if (*a != '(' || *(z = nfcxx_omp_upto(a + 1, "", 0)) != ')') { nfcxx_omp_add(&b, p, (size_t)(q - p)); p = q; continue; }
     a++;
     c = nfcxx_omp_upto(a, ":", 0);
+    /* what changes nothing here: the threads of the team may run each task, no task graph is recorded */
+    if ((strcmp(w, "threadset") == 0 && nfcxx_omp_in(nfcxx_omp_trim(a, z), "|omp_team|omp_pool|")) || strcmp(w, "replayable") == 0 ||
+        (strcmp(w, "transparent") == 0 && strcmp(nfcxx_omp_trim(a, z), "omp_not_impex") == 0)) { p = z + 1; continue; }
+    if (*c == ':' && strstr(w, "reduction") != NULL) {      /* original(shared): what it is anyway */
+      nfcxx_omp_add(&b, p, (size_t)(a - p));
+      for (q = a; q < c; q = e + 1) {
+        const char *k = q;
+        e = nfcxx_omp_upto(q, ",:", 0);
+        if (strcmp(nfcxx_omp_word(&k), "original") == 0) {
+          k += strspn(k, " \t\n");
+          if (*k == '(' && *e == ',' && nfcxx_omp_in(nfcxx_omp_trim(k + 1, nfcxx_omp_upto(k + 1, "", 0)), "|shared|default|")) continue;
+        }
+        nfcxx_omp_add(&b, q, (size_t)(e + (*e == ',') - q));
+        if (*e != ',') break;
+      }
+      nfcxx_omp_add(&b, c, (size_t)(z + 1 - c));
+      p = z + 1;
+      continue;
+    }
     if (*c == ':' && strcmp(w, "linear") == 0) {
       char *step = NULL;
       int plain = 0;
