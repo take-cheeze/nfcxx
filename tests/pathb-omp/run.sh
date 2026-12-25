@@ -38,7 +38,7 @@ for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cance
          tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp captured.cpp \
          tile3.cpp taskalloc.cpp scan3.cpp meta3.c variant3.cpp variant4.cpp allocate.c \
          vla.c waitreturn.cpp refglobal.cpp allmemory.c taskred2.c simdvar.cpp nonrect.c firstlast.cpp vlaref.cpp macros.cpp \
-         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c attributes.cpp variantscore.c varianttmpl.cpp smallclauses.c exprobjects.cpp bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c between.cpp betweenc.c reorder.cpp runtime.cpp declattr.cpp variantdecl.cpp copyref.cpp allocvla.c nested.c variantgen.cpp allocobj.cpp looprange.cpp skewbetween.c skewbetween2.cpp declregion.cpp apply.cpp strict.c betweenspec.cpp betweencls.cpp betweenargs.cpp betweenfriend.cpp allocvlaobj.cpp allocvlac.c numthreads.c; do
+         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c attributes.cpp variantscore.c varianttmpl.cpp smallclauses.c exprobjects.cpp bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c between.cpp betweenc.c reorder.cpp runtime.cpp declattr.cpp variantdecl.cpp copyref.cpp allocvla.c nested.c variantgen.cpp allocobj.cpp looprange.cpp skewbetween.c skewbetween2.cpp declregion.cpp apply.cpp strict.c betweenspec.cpp betweencls.cpp betweenargs.cpp betweenfriend.cpp betweenfriend2.cpp cancelcleanup.cpp cancelcleanup2.cpp allocthrow.cpp allocvlaobj.cpp allocvlac.c numthreads.c; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 for o in 0 2; do
@@ -63,6 +63,7 @@ limit; one udr2.cpp udr2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=ad
 [ "$(uname -m)" = x86_64 ] && { limit; one cxx.cpp lto ./nfcxx --backend=pathb -O2 -fopenmp -flto & }
 limit; one atomics.c noexcept ./nfcxx --backend=pathb -O2 -fopenmp -fno-exceptions &
 for o in 0 2; do limit; one cancel4.cpp "cancel4-O$o" ./nfcxx --backend=pathb -O$o -fopenmp -fno-exceptions & done
+limit; one cancelcleanup2.cpp cancelcleanup2-noexcept ./nfcxx --backend=pathb -O2 -fopenmp -fno-exceptions &
 limit; one cancel4.cpp cancel4-asan ./nfcxx --backend=pathb -O1 -fopenmp -fno-exceptions -fsanitize=address &
 # (no AddressSanitizer run of a program with `depend`: libgomp's own table of dependences is reported as a leak in some runs, with gcc too)
 limit; one meta2.cpp meta2-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address &
@@ -71,7 +72,7 @@ limit; one captured.cpp captured-asan ./nfcxx --backend=pathb -O1 -fopenmp -fsan
 for o in 0 2; do limit; one plain.c "plain-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 for o in 0 2; do limit; one vlathreads.c "vlathreads-O$o" ./nfcxx --backend=pathb -O$o -pthread & done
 limit; one vlathreads.c vlathreads-nfcc ./nfcc -O2 -pthread &
-for f in vla.c vlaref.cpp vlathreads.c firstlast.cpp refglobal.cpp detach.c lastcond.cpp allocvla.c iterloop2.cpp vlaptr.c bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c between.cpp betweenc.c reorder.cpp runtime.cpp declattr.cpp variantdecl.cpp copyref.cpp variantgen.cpp allocobj.cpp looprange.cpp skewbetween.c skewbetween2.cpp declregion.cpp apply.cpp betweenspec.cpp betweencls.cpp betweenargs.cpp betweenfriend.cpp allocvlaobj.cpp allocvlac.c; do limit; one $f "${f%.*}-asan" ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
+for f in vla.c vlaref.cpp vlathreads.c firstlast.cpp refglobal.cpp detach.c lastcond.cpp allocvla.c iterloop2.cpp vlaptr.c bitfields.cpp bitfields2.cpp variantinst.cpp vlacls.cpp taskdefault.c between.cpp betweenc.c reorder.cpp runtime.cpp declattr.cpp variantdecl.cpp copyref.cpp variantgen.cpp allocobj.cpp looprange.cpp skewbetween.c skewbetween2.cpp declregion.cpp apply.cpp betweenspec.cpp betweencls.cpp betweenargs.cpp betweenfriend.cpp betweenfriend2.cpp cancelcleanup.cpp cancelcleanup2.cpp allocthrow.cpp allocvlaobj.cpp allocvlac.c; do limit; one $f "${f%.*}-asan" ./nfcxx --backend=pathb -O1 -fopenmp -fsanitize=address & done
 wait
 
 n=0

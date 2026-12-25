@@ -1816,7 +1816,7 @@ static void ir_omp_cond_end(ir_omp_dir *o, ir_omp_copy *mark, const char *b, int
 static int ir_omp_eh_pad(char **label)
 {
 #if IR_EH_TABLES
-  if (ir_eh_on) {
+  if (ir_eh_on && exceptions_enabled) {
     int id = ir_eh_pad_id(ir_eh_region, ir_eh_cur);
     *label = ir_eh_node_label(ir_eh_region == null_eh_region_number && ir_eh_cur != NULL ? ir_eh_cur->entry_region : ir_eh_region, ir_eh_cur);
     return id;
@@ -2229,6 +2229,7 @@ static int ir_omp_unwind(ir_omp_ctx *c, a_variable_ptr v, int write)
     }
     if (f == c->frame) return r == bound && (write || found);
     if (f == NULL || f->action != NULL || f->free_thr) return 0;
+    if (f->cu != NULL && write) ir_cu_call(f->cu, ir_depth);
     r = f->entry_region;
     f = f->parent;
   }
@@ -2321,6 +2322,7 @@ static int ir_omp_unwind_any(ir_omp_dir *o, ir_omp_ctx *c, a_variable_ptr v, int
 static void ir_omp_exit(ir_omp_dir *o, ir_omp_ctx *c, const char *b)
 {
   int d = ir_depth, live = 0;
+  void *was;
   ir_omp_scope *r;
   a_variable_ptr v;
   for (r = ir_omp_scopes; r != NULL && r != c->scopes; r = r->prev)
@@ -2339,10 +2341,11 @@ static void ir_omp_exit(ir_omp_dir *o, ir_omp_ctx *c, const char *b)
   ir_line(d, ir_fmt("(if %s", b));
   ir_line(d + 1, "(then");
   ir_depth = d + 2;
-  ir_cu_run(c->cu, d + 2);
+  was = live && !C_mode() && exceptions_enabled ? NULL : ir_cu_run(c->cu, d + 2);      /* (else ir_omp_unwind runs them) */
   if (live && !ir_omp_unwind_any(o, c, NULL, 1)) ir_omp_refuse(o, "a cleanup that is not supported");
   ir_omp_leave_copies(o, c->copies);
   ir_line(d + 2, ir_fmt("(goto \"omp.cancel.%d\")", c->id));
+  if (was != NULL) ir_cu_back(was);
   ir_close(2);
   ir_depth = d;
 }
@@ -5854,7 +5857,7 @@ static ir_omp_allocd *ir_omp_allocd_of(a_variable_ptr v)
 }
 
 /* `allocate` with an allocator of the program's for the local variable at the tokens [a, e): from the directive on, the variable is memory
-   from libgomp, which is given back where its scope ends (ir_cu_run; ir_omp_allocd_unwound for an object that an exception ends). s: the statement after the directive. */
+   from libgomp, which is given back where its scope ends (ir_cu_run; an exception too). s: the statement after the directive. */
 static int ir_omp_allocd_free(a_variable_ptr v, int d)
 {
   ir_omp_allocd *r;
@@ -6012,16 +6015,11 @@ static void ir_omp_declares_vla(a_statement_ptr s, int d)
   ir_omp_declared(s, a->variant.variable.ptr);
 }
 
-/* In a landing pad: the address of v, and its memory given back. */
+/* In a landing pad: the address of v. */
 static char *ir_omp_allocd_at(a_variable_ptr v)
 {
   ir_omp_allocd *r = ir_omp ? ir_omp_allocd_of(v) : NULL;
   return r == NULL || r->vla ? NULL : ir_let("(ptr void)", ir_fmt("(i2p (ptr void) %s)", ir_omp_u(r->slot)));
-}
-static void ir_omp_allocd_unwound(a_variable_ptr v, int vla)
-{
-  ir_omp_allocd *r = ir_omp ? ir_omp_allocd_of(v) : NULL;
-  if (r != NULL && r->vla == vla) (void)ir_omp_allocd_free(r->mark, ir_depth);
 }
 
 /* The call of a `dispatch` construct. off: nocontext and novariants; when: their values where the program finds them, with a call for each. */

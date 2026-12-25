@@ -146,7 +146,7 @@ inline nfcxx_omp_hidden **nfcxx_omp_hiddens(void)
 
 /* A function defined between `begin declare variant` and its end: it has the name fresh, and is a variant of the function base. */
 typedef struct nfcxx_omp_pair { void *base, *to; struct nfcxx_omp_pair *next; } nfcxx_omp_pair;      /* an instance, and the variant's (NULL: none) */
-typedef struct nfcxx_omp_between { char *base, *fresh, *match; int generic, special, len; unsigned long seq; nfcxx_omp_pair *pairs; struct nfcxx_omp_between *next; } nfcxx_omp_between;
+typedef struct nfcxx_omp_between { char *base, *fresh, *match; int generic, special, friendly, len; unsigned long seq; nfcxx_omp_pair *pairs; struct nfcxx_omp_between *next; } nfcxx_omp_between;
 inline nfcxx_omp_between **nfcxx_omp_betweens(void) { static nfcxx_omp_between *list; return &list; }
 
 /* A `declare variant` that stands before a function (each instance of a template is one). settled: for an instance, its text with the
@@ -1203,7 +1203,7 @@ static int nfcxx_omp_between_lines(a_pending_pragma *ppp)
       continue;
     }
     if (t == tok_class || t == tok_struct || t == tok_union || t == tok_enum) type = 1;
-    if (t == tok_virtual || (t == tok_friend && (tmpl || again)) || t == tok_compl || t == tok_requires) bad = 1;
+    if (t == tok_virtual || (t == tok_friend && tmpl) || t == tok_compl || t == tok_requires) bad = 1;
     if (t == tok_operator && name < 0) {
       name = i++;
       for (op = i; i < n && (in[(size_t)i]->get_kind() != tok_lparen || i == op); i++)
@@ -1275,6 +1275,7 @@ static int nfcxx_omp_between_lines(a_pending_pragma *ppp)
           }
         } else b->fresh = had->fresh;
         b->special = special > 0;
+        for (depth = start; again && depth < name; depth++) b->friendly |= !in[(size_t)depth]->is_pragma() && in[(size_t)depth]->get_kind() == tok_friend;
         b->len = op != 0 ? op - name : 1;
         if (had == NULL) {
           b->next = *nfcxx_omp_betweens();
@@ -3267,13 +3268,25 @@ static int nfcxx_omp_between_instances(nfcxx_omp_between *b, a_scope_ptr scope)
     a_type_ptr type, cls = r->source_corresp.is_class_member ? parent_class_of(r) : NULL;
     a_boolean dependent = FALSE, ambiguous = FALSE;
     an_arg_match_level level;
-    if (!r->is_template_function || r->is_specialized || r->is_prototype_instantiation || !r->source_corresp.referenced || w == NULL || strcmp(w, b->base) != 0 || is_template_dependent_type(r->type)) continue;
+    if ((!r->is_template_function && !b->friendly) || r->is_specialized || r->is_prototype_instantiation || !r->source_corresp.referenced || w == NULL || strcmp(w, b->base) != 0 || is_template_dependent_type(r->type)) continue;
     for (p = b->pairs; p != NULL && p->base != (void *)r; p = p->next) ;
     if (p != NULL) continue;
     if ((p = (nfcxx_omp_pair *)calloc(1, sizeof *p)) == NULL) abort();
     p->base = (void *)r;
     p->next = b->pairs;
     b->pairs = p;
+    if (b->friendly) {      /* no lookup finds a friend that only its class declares */
+      a_routine_ptr f;
+      for (f = scope->routines; f != NULL; f = f->next) {
+        const char *fw = f->source_corresp.name_has_been_mangled ? f->source_corresp.unmangled_name_or_mangled_encoding : f->source_corresp.name;
+        if (fw == NULL || strcmp(fw, b->fresh) != 0 || f->is_prototype_instantiation || !identical_types(f->type, r->type)) continue;
+        p->to = (void *)f;
+        mark_routine_referenced(f);
+        some = 1;
+        break;
+      }
+      continue;
+    }
     clear_locator(&loc, &null_source_position);
     (void)find_symbol(b->fresh, strlen(b->fresh), &loc);
     if (cls != NULL) sym = class_qualified_id_lookup(&loc, cls, IDL_NO_OPTIONS);

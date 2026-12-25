@@ -172,9 +172,9 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   allocator of the program's in the clause, or none (then it is the default one, which `omp_set_default_allocator` changes), a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
   construct. On a task the copy is made in the task, from the one in its data.
   The directive with one makes a local variable such memory from there on (`ir_omp_allocate_var`). It is freed on each way out of the
-  variable's scope, as for the attribute `cleanup`, but not when an exception ends the scope. An object that is made by code has the memory
+  variable's scope, as for the attribute `cleanup` (`docs/notes/pathb-zero-cost-eh.md`), also when an exception ends the scope. An object that is made by code has the memory
   from its declaration on, before the constructor (`ir_omp_declared`), and the program stops (`abort`) when the allocator has another value at
-  the directive. An exception gives its memory back too, unless it comes from the object's own constructor.
+  the directive. An exception gives its memory back too, also one of the object's own constructor.
   An array of variable length is moved (`__vla_move`, and `__vla_bytes` for its size, in `be/nfcxx_vla.c` and `lib/asan/nfcxx_vla_asan.c`).
 - `error` is a message of the compiler, or of libgomp with `at(execution)`. (The default backend then still builds the program with gcc, see
   below; `--backend=pathb` stops.)
@@ -197,8 +197,8 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
   depends on it, or with `inscan`.
 - `interop` (GCC 13's `omp.h` has no types for it).
 - `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
-  the host); `begin declare variant` around an explicit specialization of a member, a conversion function, a virtual function, a friend
-  function in a class template, a constructor or a destructor, or around a function that has no base outside of it. A call through a pointer
+  the host); `begin declare variant` around an explicit specialization of a member, a conversion function, a virtual function,
+  a constructor or a destructor, or around a function that has no base outside of it. A call through a pointer
   or a virtual call chooses no variant.
 - `metadirective` with a selector that is not known.
 - The `allocate` directive with an allocator that is not predefined for a variable that is static or a reference,
