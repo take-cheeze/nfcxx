@@ -11,6 +11,9 @@ unsigned char *qbe_as_object(const char *text, size_t len, const char *name, siz
 		std::string src(text, len), out;
 		Asm as;
 		as.input = name;
+#ifdef __APPLE__
+		as.format = Format::MACHO;
+#endif
 		if (!as.assemble(src, out)) {
 			snprintf(err, nerr, "%s", out.c_str());
 			return nullptr;

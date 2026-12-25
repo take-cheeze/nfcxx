@@ -200,7 +200,8 @@ static int run_tests(int argc, char** argv) {
   try {
     eng.eval<int>("std::vector<int> v(3); (void)v.at(9); return 0;");
   } catch (const nfceval::RuntimeError& e) {
-    got = std::string(e.what()).find("vector::_M_range_check") != std::string::npos;
+    // (libstdc++'s message, or libc++'s: "vector")
+    got = std::string(e.what()).find("vector::_M_range_check") != std::string::npos || std::string(e.what()) == "vector";
   }
   CHECK(got);
 

@@ -37,6 +37,7 @@ MIR is the submodule `3rd/mir`: the fork [take-cheeze/mir](https://github.com/ta
 | `ra-gap-search` | the register allocator's search of live range gaps a bitmap word at a time, and `gap_lr_spill_cost` without regrowing a bitmap: the same code, in less time for a long function (see "Exceptions", cost) |
 | `lazy-gen-lock` | lazy generation one function at a time: two threads' first calls generated at once and broke the generator |
 | `code-hook-lines` (on `code-hook`) | mark insns (`MIR_new_mark_insn(ctx, id)`): no code, kept in place through the optimizations, and their code offsets reported to the code hook (`MIR_gen_frame_t.marks`), for line numbers (see "Debuggers") |
+| `apple-args` (on `nfcxx`) | the stack arguments of Apple's arm64 calling convention (see "macOS") |
 | `nfcxx` | all of them merged: the branch the submodule follows |
 
 The submodule follows `nfcxx` (`branch = nfcxx` in `.gitmodules`). To update MIR, rebase the branches onto upstream,
@@ -135,7 +136,7 @@ qbemir (`undefined symbol __pathb_asm_...`).
 Now `qbemir_add_il` gathers the decoded texts of every unit (each distinct text once: two units with the same asm have
 the same weak helper), and `qbemir_link`, before MIR links, has an assembler make an object of them
 (on x86-64, arm64 and riscv64 `tools/qbe-as` in process, `build/qbe-mir/libqbe-as.so`; for what it refuses, without that library, with
-`QBEMIR_AS=gas` and on other targets `${CC:-cc} -c -x assembler`, one child process per context) and loads that object in process (`qbemir-elf.c`): the
+`QBEMIR_AS=gas` and on other targets `${CC:-cc} -c -x assembler`, one child process per context) and loads that object in process (`qbemir-asm.c`, `qbemir-elf.c`; macOS: `qbemir-macho.c`): the
 sections copied into a mapping, the code part made read and execute, the relocations applied. The object's undefined
 symbols are looked up as an asm operand means them: the IL's definitions, local ones too (`"m"(static_var)`,
 `"i"(&x)`), then the process (`dlsym`). The IL's calls of the helpers then resolve to the object's symbols, and so do
@@ -1227,7 +1228,35 @@ AArch64 Linux, LP64 with AAPCS64, tried under qemu-user (`qemu-aarch64`) with Ub
   `char` signedness, `va_list` and `long double` are the host's too.
 - c2mir cannot read AArch64's `<signal.h>` (`__uint128_t`), hence the gcc-built `conaddr-host.c`.
 - A variadic function in the sljit tier.
-- Not tried on AArch64 hardware (qemu-user does not check the instruction cache).
+
+Since then every suite has also passed in an arm64 Linux virtual machine on Apple silicon (real caches), with an
+AArch64-built nfcxx.
+
+### macOS
+
+Apple silicon (`qbemir-aarch64.c`, `qbesljit-aarch64.c` under `__APPLE__`, `qbemir-os.h`, `qbemir-macho.c`). The same
+commands build and test it; the shared libraries keep their `.so` names. There is no x86-64 macOS target.
+
+What differs from AArch64 Linux:
+- **Stack arguments:** a named argument takes its own size on the stack at its own alignment (a `char` 1 byte, an `int`
+  or a `float` 4, an aggregate of floats its members' size), not 8 bytes. The variadic arguments are all on the stack, 8
+  bytes each, after the named ones, and `va_list` is a pointer to them. MIR has it in `mir-gen-aarch64.c` (branch
+  `apple-args`; its interpreter, which qbemir does not use, still gives each 8 bytes), the sljit tier in `qsl_classify`.
+  `tests/qbe-mir/il/abi_stack.ssa` checks both ways against the C compiler.
+- **Code memory** is `MAP_JIT`: a thread can write it or run it. Writes made here (`qbesljit_put`, the tier-up stubs)
+  are between `qos_codewrite(1)` and `qos_codewrite(0)`; MIR and sljit do it for theirs.
+- **Unwinding:** Apple's `__register_frame` takes one FDE, so `qos_addframes` walks a list.
+- **Thread-local data** is not at a fixed offset from the thread register, so the sljit tier tests for a landed
+  exception by the process-wide count or a call instead (`qsl_tpoff` says no).
+- **Inline asm** is a Mach-O object (names with an underscore), from `tools/qbe-as` or `cc`. Not supported there: common
+  symbols, thread-local sections, initializers.
+
+CI's macOS job runs `tests/qbe-mir/smoke.sh`, a part of the suites. The tests' list is `expected-macos`. Refused: narrow references to thread-local data (`tls_env_narrow.ssa`), which need
+memory in the low 2 GiB. `cases.sh` leaves out `eh_libstdcxx_throw`, which checks libstdc++'s messages. `lib/eval` works
+on both routes (`NFCXX_BACKEND=pathb tests/eval/run.sh`).
+
+Not done: a debugger's view of the code (GDB's JIT interface is a no-op there), a hardened runtime (it needs the
+`allow-jit` and `allow-unsigned-executable-memory` entitlements: not tried).
 
 ## Next
 

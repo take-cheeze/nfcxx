@@ -27,7 +27,7 @@ cg=$(ruby "$root/scripts/pathb-cg.rb") || exit 1
 fail=0
 for k in s d; do
   if "$cg" "$tmp/$k.ssa" >/dev/null 2>"$tmp/err"; then echo "ok   pathb-cg $k"; else echo "FAIL pathb-cg $k: $(head -1 "$tmp/err")"; fail=1; fi
-  "${qmexec[@]}" "$qmdir/qbemir-run" "$tmp/$k.ssa" 2>"$tmp/err"; rc=$?
+  ${qmexec[@]+"${qmexec[@]}"} "$qmdir/qbemir-run" "$tmp/$k.ssa" 2>"$tmp/err"; rc=$?
   if [ $rc = 42 ]; then echo "ok   qbemir $k"; else echo "FAIL qbemir $k: status $rc $(head -1 "$tmp/err")"; fail=1; fi
 done
 exit $fail

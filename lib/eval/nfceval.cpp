@@ -230,7 +230,12 @@ struct Engine::Impl {
     std::string base = cache_dir() + "/nfceval-" + key;
     std::string so = base + ".so";
     if (!file_exists(so)) {
+#ifdef __APPLE__
+      // what the snippet takes from the host is found when it is loaded: ld refuses it otherwise
+      static const char* const extra[] = {"-shared", "-Wl,-undefined,dynamic_lookup", nullptr};
+#else
       static const char* const extra[] = {"-shared", nullptr};
+#endif
       compile_to(base, src, so, extra, nullptr);
     }
     void* sym = nullptr;

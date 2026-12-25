@@ -1,0 +1,83 @@
+# Arguments on the stack between qbemir's code and the C compiler's, both ways (tests/qbe-mir/abi_stack-host.c, listed in
+# tests/qbe-mir/expected*): more integer and floating point arguments than registers, then narrow ones, words, floats and
+# aggregates of floats among them (Apple's arm64 packs them by their own size, others give each 8 bytes), and a variadic
+# function and a variadic call with named arguments on the stack before the variadic ones; by MIR and by the sljit tier.
+
+type :f3 = { s, s, s }
+type :i3 = { w, w, w }
+
+data $f30 = { s s_1.5, s s_2.5, s s_3.5 }
+data $i30 = { w 10, w 20, w 30 }
+
+# the arguments past the registers, each times its own power of two
+export function d $qmix(l %a, l %b, l %c, l %d, l %e, l %f, l %g, l %h, d %p, d %q, d %r, d %s, d %t, d %u, d %v, d %w, sb %i1, sh %i2, w %i3, ub %i4, l %i5, s %f1, :f3 %f2, d %f3, uh %i6, :i3 %i7) {
+@s
+	%x =w copy %i1
+	%y =w mul %i2, 2
+	%x =w add %x, %y
+	%y =w mul %i3, 4
+	%x =w add %x, %y
+	%y =w mul %i4, 8
+	%x =w add %x, %y
+	%z =l extsw %x
+	%y5 =l mul %i5, 16
+	%z =l add %z, %y5
+	%y =w mul %i6, 32
+	%yl =l extsw %y
+	%z =l add %z, %yl
+	%b2 =l add %i7, 8
+	%n =w loadw %b2
+	%n =w mul %n, 64
+	%nl =l extsw %n
+	%z =l add %z, %nl
+	%z =l add %z, %h
+	%dd =d sltof %z
+	%g1 =d exts %f1
+	%dd =d add %dd, %g1
+	%fa =l add %f2, 4
+	%fb =l add %f2, 8
+	%f20 =s loads %f2
+	%f21 =s loads %fa
+	%f22 =s loads %fb
+	%f21 =s mul %f21, s_2
+	%f22 =s mul %f22, s_4
+	%f20 =s add %f20, %f21
+	%f20 =s add %f20, %f22
+	%g2 =d exts %f20
+	%dd =d add %dd, %g2
+	%f3 =d mul %f3, d_8
+	%dd =d add %dd, %f3
+	%dd =d add %dd, %w
+	ret %dd
+}
+
+export function d $qcallmix() {
+@s
+	%r =d call $cmix(l 1, l 2, l 3, l 4, l 5, l 6, l 7, l 8, d d_1, d d_2, d d_3, d d_4, d d_5, d d_6, d d_7, d d_8, sb -3, sh -300, w 70000, ub 200, l 5000000000, s s_0.5, :f3 $f30, d d_2.25, uh 60000, :i3 $i30)
+	ret %r
+}
+
+# the ninth and tenth named arguments, an int and a double after them
+export function d $qva(l %a, l %b, l %c, l %d, l %e, l %f, l %g, l %h, w %i, sb %j, ...) {
+@s
+	%ap =l alloc8 32
+	vastart %ap
+	%x =w vaarg %ap
+	%y =d vaarg %ap
+	%z =l vaarg %ap
+	%i =w mul %i, 1000
+	%j =w mul %j, 100
+	%s =w add %i, %j
+	%s =w add %s, %x
+	%sl =l extsw %s
+	%sl =l add %sl, %z
+	%r =d sltof %sl
+	%r =d add %r, %y
+	ret %r
+}
+
+export function d $qcallva() {
+@s
+	%r =d call $cva(l 1, l 2, l 3, l 4, l 5, l 6, l 7, l 8, w 9, sb -4, ..., w 11, d d_0.25, l 100000)
+	ret %r
+}

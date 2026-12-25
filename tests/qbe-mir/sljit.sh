@@ -14,7 +14,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/tests/qbe-mir/arch.sh"
 lib=$qmdir/libqbemir.a
 [ -f "$lib" ] || { echo "qbe-mir sljit: ${lib#$root/} is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
-x=("${qmexec[@]}")   # runs the programs built here
+x=(${qmexec[@]+"${qmexec[@]}"})   # runs the programs built here
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 d=$root/tests/qbe-mir/sljit
@@ -32,7 +32,7 @@ if [ -f "$d/refused-$qmarch" ]; then
     grep -qx "$(basename "$t")" "$d/refused-$qmarch" || sel+=("$t")
   done
 fi
-r=$(QBEMIR_SLJIT_FORCE=1 QBE_MIR_FLAGS="--sljit ${QBE_MIR_FLAGS:-}" "$root/tests/qbe-mir/run.sh" "${sel[@]}" 2>&1)
+r=$(QBEMIR_SLJIT_FORCE=1 QBE_MIR_FLAGS="--sljit ${QBE_MIR_FLAGS:-}" "$root/tests/qbe-mir/run.sh" ${sel[@]+"${sel[@]}"} 2>&1)
 echo "--sljit, all functions sljit's (QBEMIR_SLJIT_FORCE): $(tail -1 <<<"$r")"
 grep -q ' 0 failed' <<<"$(tail -1 <<<"$r")" || { grep -A2 FAIL <<<"$r"; fail=1; }
 
@@ -44,18 +44,18 @@ done
 echo "frame_chain.ssa with some functions MIR's: done"
 
 ${CXX:-g++} -O2 -I "$root/tools/qbe-mir" "$d/eh-host.cpp" "$lib" -rdynamic -ldl -lm -lpthread -o "$tmp/eh-host" || exit 1
-if "${x[@]}" "$tmp/eh-host" "$d/eh.ssa" sljit; then echo "exceptions through sljit's frames: ok"; else echo "exceptions through sljit's frames: FAIL"; fail=1; fi
+if ${x[@]+"${x[@]}"} "$tmp/eh-host" "$d/eh.ssa" sljit; then echo "exceptions through sljit's frames: ok"; else echo "exceptions through sljit's frames: FAIL"; fail=1; fi
 mkdir "$tmp/ehc"   # the same from qbemir's code cache: filled, then the whole image loaded
-if "${x[@]}" "$tmp/eh-host" "$d/eh.ssa" sljit "$tmp/ehc" >/dev/null && r=$("${x[@]}" "$tmp/eh-host" "$d/eh.ssa" sljit "$tmp/ehc") &&
+if ${x[@]+"${x[@]}"} "$tmp/eh-host" "$d/eh.ssa" sljit "$tmp/ehc" >/dev/null && r=$(${x[@]+"${x[@]}"} "$tmp/eh-host" "$d/eh.ssa" sljit "$tmp/ehc") &&
    grep -q "from the cache's image" <<<"$r"; then echo "exceptions through sljit's frames, from the code cache: ok"
 else echo "exceptions through sljit's frames, from the code cache: FAIL: $r"; fail=1; fi
 
 ${CC:-cc} -O2 -I "$root/tools/qbe-mir" "$d/bench.c" "$lib" -rdynamic -ldl -lm -lpthread -o "$tmp/bench" || exit 1
 for fa in "kdot 50" "kmatmul 2" "kcollatz 5" "kfib 20"; do
   # shellcheck disable=SC2086
-  a=$("${x[@]}" "$tmp/bench" sljit 1 "$d/kernels.ssa" -- $fa | sed 's/.* = \([-0-9]*\) in .*/\1/')
+  a=$(${x[@]+"${x[@]}"} "$tmp/bench" sljit 1 "$d/kernels.ssa" -- $fa | sed 's/.* = \([-0-9]*\) in .*/\1/')
   # shellcheck disable=SC2086
-  b=$("${x[@]}" "$tmp/bench" O2 1 "$d/kernels.ssa" -- $fa | sed 's/.* = \([-0-9]*\) in .*/\1/')
+  b=$(${x[@]+"${x[@]}"} "$tmp/bench" O2 1 "$d/kernels.ssa" -- $fa | sed 's/.* = \([-0-9]*\) in .*/\1/')
   if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "${fa% *}: $a (sljit and MIR agree)"; else echo "${fa% *}: FAIL (sljit $a, MIR $b)"; fail=1; fi
 done
 
@@ -64,9 +64,9 @@ if command -v ruby >/dev/null; then
   bad=0
   for n in $(seq 1 "${QBEMIR_FUZZ:-20}"); do
     ruby "$d/fuzz.rb" "$n" > "$tmp/f.ssa"
-    a=$("${x[@]}" "$qmdir/qbemir-run" --eager -O0 "$tmp/f.ssa" 2>&1)
+    a=$(${x[@]+"${x[@]}"} "$qmdir/qbemir-run" --eager -O0 "$tmp/f.ssa" 2>&1)
     for t in 0 3; do
-      b=$(QBEMIR_TIERUP=$t QBEMIR_SLJIT_FORCE=1 "${x[@]}" "$qmdir/qbemir-run" -O0 --sljit "$tmp/f.ssa" 2>&1)
+      b=$(QBEMIR_TIERUP=$t QBEMIR_SLJIT_FORCE=1 ${x[@]+"${x[@]}"} "$qmdir/qbemir-run" -O0 --sljit "$tmp/f.ssa" 2>&1)
       [ -n "$a" ] && [ "$a" = "$b" ] || { echo "random IL: FAIL seed $n (QBEMIR_TIERUP=$t)"; bad=1 fail=1; }
     done
   done
@@ -86,11 +86,11 @@ if [[ " $* " == *" --bench "* ]]; then
     sed "s/\\\$\\(kdot\\|kmatmul\\|kcollatz\\|kfib\\|fib\\)\\b/\$\\1_$n/g" "$d/kernels.ssa"
   done > "$tmp/big.ssa"
   echo "the code of 500 functions (100 copies of kernels.ssa), best of 10:"
-  for m in sljit O0 O1 O2; do "${x[@]}" "$tmp/bench" $m 10 "$tmp/big.ssa"; done
+  for m in sljit O0 O1 O2; do ${x[@]+"${x[@]}"} "$tmp/bench" $m 10 "$tmp/big.ssa"; done
   echo "the kernels (best of 3 runs):"
   for fa in "kdot 20000" "kmatmul 100" "kcollatz 300" "kfib 32"; do
     # shellcheck disable=SC2086
-    for m in sljit O0 O1 O2; do "${x[@]}" "$tmp/bench" $m 5 "$d/kernels.ssa" -- $fa; done
+    for m in sljit O0 O1 O2; do ${x[@]+"${x[@]}"} "$tmp/bench" $m 5 "$d/kernels.ssa" -- $fa; done
   done
 fi
 [ $fail -eq 0 ]
