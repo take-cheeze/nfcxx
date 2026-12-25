@@ -20,7 +20,15 @@ export MRUSTC_TARGET_VER=1.90
 export NFCXX_MRUSTC_SNAPSHOT_DIR=$tmp/images NFCXX_MRUSTC_SNAPSHOT_LOG=$tmp/log NFCXX_MRUSTC_SNAPSHOT_WAIT=1
 
 pass=0
-fail() { echo "FAIL $1"; [ ! -f "$tmp/log" ] || cat "$tmp/log"; exit 1; }
+fail() {
+  [ ! -f "$tmp/log" ] || cat "$tmp/log"
+  # (why an image was not written or not used: the compiler's message, the files, the room for them)
+  [ ! -f "$tmp/snap.stderr" ] || grep -a '^mrustc-snapshot' "$tmp/snap.stderr" || true
+  ls -li --full-time "$tmp"/images*/*.image* 2>/dev/null | grep -v '\.inst' || true
+  df -m "$tmp" | tail -n 1
+  echo "FAIL $1"
+  exit 1
+}
 ok() { echo "ok   $1"; pass=$((pass + 1)); }
 
 # compile COMPILER DIR OUT SOURCE [flags]: the frontend command of scripts/mrustc-monomir.sh

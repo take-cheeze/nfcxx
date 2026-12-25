@@ -566,6 +566,7 @@ jobs:
             - "scripts/mrustc-*"
             - "scripts/monomir-*"
             - "scripts/setup-mrustc*"
+            - "scripts/seed-mrustc.rb"
             - "scripts/ci/trim-mrustc.sh"
             - "scripts/pathb-ssa*"
             - "scripts/pathb-egraph.rb"
@@ -1067,6 +1068,8 @@ jobs:
 
       - name: Build the pinned mrustc and its standard library
         if: steps.mrustc.outputs.cache-hit != 'true'
+        env:
+          MRUSTC_SEED: "0"
         run: |
           scripts/setup-mrustc.sh > "$RUNNER_TEMP/mrustc.log" 2>&1 || { tail -60 "$RUNNER_TEMP/mrustc.log"; exit 1; }
           scripts/ci/trim-mrustc.sh build/mrustc build/mrustc-trimmed
@@ -1084,6 +1087,8 @@ jobs:
       # The session and snapshot compilers, linked from the restored objects (their sources are this checkout's, so they are not
       # in the cache). setup-mrustc.sh finds the pinned tree built and makes only these.
       - name: Link mrustc's helpers
+        env:
+          MRUSTC_SEED: "0"   # (the suites have stores of their own; run-seed.sh fills one)
         run: |
           find build/mrustc -type f -exec touch {} +
           scripts/setup-mrustc.sh

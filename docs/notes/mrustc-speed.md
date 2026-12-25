@@ -1109,13 +1109,31 @@ The same builds showed that a module of more than 1 MiB of IR went to the Ruby S
 compiled step took the module whole. It is now the limit of a part, and 8 MiB: `hashing.rs` 0.61 s (1.9), `threads.rs` 0.57 (1.4), and
 a program with three kinds of sorts and 5 MiB of IR 1.3 (3.9; a part took 82 MB of memory).
 
+### Filled by the setup
+
+The first build on a machine had an empty store, and made the compiler's image and the library for the link as well: 1.1 s for `speed.rs`,
+or more. `scripts/seed-mrustc.rb`, which `scripts/setup-mrustc.sh` runs last when QBE is there (`MRUSTC_SEED=0`: not), builds 21 small programs
+with everyday uses of the library: vectors and numbers of the usual types, text, maps, threads, files. That takes about 14 s (22 before
+the helpers are compiled), and 0.3 when it was done: a mark in the version's directory says so. After a change of the translator or of its options
+the version is another one, and the script can be run again; else builds fill it as they come. Only `-O` is seeded, for the same Ruby
+and environment as the build's.
+
+- The programs were not made from the fixtures, and 49% of the functions of 49 fixtures (1,530 of 3,101) come from the seed alone.
+- First builds with image and library there, against an empty store, medians of 7, each with its own copy of the seeded store (a build adds its
+  program's functions, so the second one would take them): `speed.rs` 223 ms (275), `strmatch.rs` 224 (329), `threads.rs` 492 (597),
+  `hashing.rs` 418 (665).
+- A source with a macro has no per-function cache, so each is a plain program. Their builds have `NFCXX_CACHE_WARM=0`: they end when the entries
+  are stored and prepare nothing for an edit.
+
+`tests/mrustc/run-seed.sh` fills an empty place and builds a program with it.
+
 `tests/mrustc/run-monomir.sh --shared` builds the fixtures one after another as first builds with one store, and
 `tests/mrustc/run-shared.sh` checks the rules above.
 
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,
-with the output of one that fails (30 suites, under three minutes on four cores). It is an error there when the snapshot
+with the output of one that fails (31 suites, under three minutes on four cores). It is an error there when the snapshot
 compiler, the session or a compiled helper is missing, where a suite alone would check less. The job runs when a path of
 the `mrustc` filter changes and the `build-and-test` gate requires it then; `tests/ci/scope_check.rb` checks that the
 filter covers the scripts that the route names and that `run-all.sh` runs every suite of the directory.

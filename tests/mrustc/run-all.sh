@@ -33,6 +33,7 @@ suites=(
   "run-monomir tests/mrustc/run-monomir.sh"
   "run-monomir-shared tests/mrustc/run-monomir.sh --shared"
   "run-shared tests/mrustc/run-shared.sh"
+  "run-seed tests/mrustc/run-seed.sh"
   "run-cache tests/mrustc/run-cache.sh"
   "run-relink tests/mrustc/run-relink.sh"
   "run-snapshot tests/mrustc/run-snapshot.sh"

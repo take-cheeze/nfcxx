@@ -21,6 +21,7 @@
 #   NFCXX_NO_ASM_CACHE=1  with a cache: lower every function, restore none from its kept assembly
 #   NFCXX_ASM_SHARED=DIR  with a cache: where the assembly that programs share is kept (default <MRUSTC_STD>/nfcxx-snapshot/asm;
 #                     empty: none is)
+#   NFCXX_CACHE_WARM=0  with a cache: a first build prepares nothing for an edit, and ends when its entries are stored
 #   NFCXX_CACHE_ONESHOT=1  with a cache: a helper process per request, not one for the build
 #   MRUSTC_MONOMIR_OWN=1  translate every function of the dump (static), so none comes from the gcc-built std
 # The edition defaults to 2021 (pass --edition to override it; mrustc's own default is 2015).
@@ -388,6 +389,11 @@ warm_ssa_cache() {
 warm_start() {
   [ -f "$tmp/warm" ] || { [ -n "$store_key" ] && [ "$cache_state" != hit ] && [ -z "${NFCXX_MRUSTC_BACKEND_SESSION:-}" ]; } || return 0
   local dir=$tmp
+  if [ "${NFCXX_CACHE_WARM:-}" = 0 ]; then   # (no edit follows: the entries that are being written are all that is wanted)
+    [ -f "$dir/asm-storing" ] || return 0
+    while [ ! -f "$dir/asm-stored" ] && kill -0 "$(<"$dir/asm-storing")" 2>/dev/null; do sleep 0.01; done
+    return 0
+  fi
   memo_path
   if [ -n "${NFCXX_BUILD_TMP:-}" ]; then
     : >"$tmp/taken"   # (the session does not remove it then)
