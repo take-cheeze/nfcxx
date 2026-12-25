@@ -838,6 +838,14 @@ struct Compiler {
     if (!aot_attach(p)) fuse(p);
   }
 
+  // `v++` or `v--` of a local whose value is used, from the instruction I on.
+  static bool post_inc(const FuncProto* p, std::size_t i) {
+    if (i + 5 >= p->code.size()) return false;
+    const Ins* x = &p->code[i];
+    return x[0].op == OP_GET_LOCAL && x[1].op == OP_TONUM && x[2].op == OP_DUP && (x[3].op == OP_INC || x[3].op == OP_DEC) &&
+           x[4].op == OP_SET_LOCAL && x[4].a == x[0].a && x[5].op == OP_POP;
+  }
+
   // Rewrites the first instruction of the commonest pairs to one that does the work of both (the fused instructions of
   // nfcast_js_impl.hpp). Nothing moves: the second instruction stays, for a jump that lands on it and for the cases the
   // fused one leaves to it, so no offset, line or stack depth changes.
@@ -867,7 +875,21 @@ struct Compiler {
         x.op = OP_LOCALS_IN_JF;
         i += 3;
         continue;
+      } else if (post_inc(p, i)) {
+        x.op = OP_POST_INC;
+        p->code[i + 4].op = OP_PUT_LOCAL;
+        i += 5;
+        continue;
+      } else if (x.op == OP_INC_LOCAL && y.op == OP_JMP) {
+        to = OP_INC_JMP;
+      } else if (i + 2 < p->code.size() && x.op == OP_GET_LOCAL && y.op == OP_PUSH_INT && y.a >= 0 && p->code[i + 2].op == OP_GET_ELEM) {
+        x.op = OP_LOCAL_INT_ELEM;
+        i += 2;
+        continue;
+      } else if (x.op == OP_PUSH_THIS && y.op == OP_GET_METHOD) {
+        to = OP_THIS_METHOD;
       } else if (x.op == OP_GET_LOCAL) {
+        if (post_inc(p, i + 1)) continue;
         // a, b.c: the pair to join is the second
         if (i + 2 < p->code.size() && y.op == OP_GET_LOCAL && (p->code[i + 2].op == OP_GET_PROP || p->code[i + 2].op == OP_GET_METHOD)) continue;
         if (y.op == OP_GET_LOCAL && x.a < 0x8000 && y.a < 0x8000) to = OP_GET_LOCAL2, x.a |= y.a << 16;

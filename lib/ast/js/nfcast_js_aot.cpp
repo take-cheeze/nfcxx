@@ -242,7 +242,7 @@ AOT_INLINE int call_direct(StateImpl& I, Function* fn, int n) {
   f->thisv = thisv;
   f->new_target = new_target;
   f->rk = R_NORMAL;
-  f->construct = f->entry = false;
+  f->construct = f->entry = f->is_gen = false;
   f->aux = 0;
   f->gen = nullptr;
   if (aot_poll(I)) I.collect();

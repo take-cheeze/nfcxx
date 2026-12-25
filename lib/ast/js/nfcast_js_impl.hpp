@@ -416,6 +416,7 @@ enum Op : std::uint8_t {
   X(PUT_LOCAL) X(GET_LOCAL2) X(LOCAL_PROP) X(LOCAL_METHOD) X(THIS_PROP)                                                      \
   X(ADD_INT) X(SUB_INT) X(BAND_INT) X(BOR_INT) X(BXOR_INT) X(SHL_INT) X(SHR_INT) X(USHR_INT) X(LT_INT) X(SEQ_INT) \
   X(MUL_INT) X(MOD_INT) X(ADD_PUT) X(LOCALS_JF_LT) X(LOCAL_INT_JF_LT) X(LOCALS_ELEM) X(PUT_PROP) X(LOCALS_IN_JF) \
+  X(INC_JMP) X(POST_INC) X(LOCAL_INT_ELEM) X(THIS_METHOD) \
   X(AOT) /* an entry of the function's lowered code (FuncAot), written over the instruction that was there */
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
@@ -639,6 +640,14 @@ struct Frame {
   RetKind rk;
   bool construct;  // the result is `this` unless the function returns an object
   bool entry;      // the bottom frame of a run(): returning from it returns to C
+  bool is_gen;     // gen is not null
+  // A frame of a plain call, whose result goes on the caller's stack: rk, construct, entry and is_gen, read at once, are 0.
+  bool plain_return() const {
+    static_assert(R_NORMAL == 0 && sizeof(RetKind) == 1 && sizeof(bool) == 1, "plain_return reads four bytes");
+    std::uint32_t all;
+    std::memcpy(&all, &rk, sizeof all);
+    return all == 0;
+  }
   int aux;         // R_FOROF: the loop's exit
   GenObj* gen;     // the generator this frame is the running activation of
 };
@@ -773,7 +782,7 @@ struct StateImpl : Intrinsics {
   };
   std::size_t nobjs = 0, gc_threshold = 20000;
   std::size_t str_bytes = 0;  // of the strings made since the last collection: a few large ones are due one too
-  bool gc_pending = false;
+  bool gc_pending = false;  // a collection is due at the next safe point (always, with S.gc_stress)
   std::unordered_map<std::u16string_view, Str*, U16Hash> atoms;
   Values pins;
   std::vector<int> free_pins;
