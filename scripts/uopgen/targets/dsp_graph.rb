@@ -809,6 +809,7 @@ module UopGen
         static qurt_thread_t g_htid[POOL_MAX];
         static int g_pool_n = 1;  /* participants, the graph thread included */
         static qurt_barrier_t g_go, g_done;
+        static qurt_sem_t g_gate;  /* the helpers wait here until all of them exist */
         static void (*volatile g_fn)(unsigned char**, int);
         static unsigned char** volatile g_fR;
         static volatile int g_fn_n, g_quit;
@@ -818,6 +819,8 @@ module UopGen
 
         static void helper(void* arg) {
           int me = (int)(uintptr_t)arg;
+          qurt_sem_down(&g_gate);
+          if (g_quit) qurt_thread_exit(0);  /* not every helper could be created */
           qurt_hvx_lock(QURT_HVX_MODE_128B);
           for (;;) {
             qurt_barrier_wait(&g_go);
@@ -871,7 +874,7 @@ module UopGen
           g_quit = 1;
           qurt_barrier_wait(&g_go);
           for (int i = 1; i < g_pool_n; i++) { int st; qurt_thread_join(g_htid[i], &st); }
-          qurt_barrier_destroy(&g_go); qurt_barrier_destroy(&g_done);
+          qurt_barrier_destroy(&g_go); qurt_barrier_destroy(&g_done); qurt_sem_destroy(&g_gate);
           g_pool_n = 1, g_quit = 0;
         }
 
@@ -881,14 +884,22 @@ module UopGen
           if (n == g_pool_n) return 0;
           pool_stop();
           if (n == 1) return 0;
-          qurt_barrier_init(&g_go, n); qurt_barrier_init(&g_done, n);
-          g_pool_n = n;
+          qurt_barrier_init(&g_go, n); qurt_barrier_init(&g_done, n); qurt_sem_init_val(&g_gate, 0);
           for (int i = 1; i < n; i++) {
             qurt_thread_attr_t ta; qurt_thread_attr_init(&ta);
             qurt_thread_attr_set_stack_addr(&ta, g_hstack[i]); qurt_thread_attr_set_stack_size(&ta, HELPER_STACK);
             qurt_thread_attr_set_priority(&ta, qurt_thread_get_priority(qurt_thread_get_id()));
-            if (qurt_thread_create(&g_htid[i], &ta, helper, (void*)(uintptr_t)i)) return -1;
+            if (qurt_thread_create(&g_htid[i], &ta, helper, (void*)(uintptr_t)i)) {  /* the DSP process is out of threads */
+              g_quit = 1;
+              if (i > 1) qurt_sem_add(&g_gate, i - 1);
+              for (int k = 1; k < i; k++) { int st; qurt_thread_join(g_htid[k], &st); }
+              qurt_barrier_destroy(&g_go); qurt_barrier_destroy(&g_done); qurt_sem_destroy(&g_gate);
+              g_quit = 0;
+              return -1;
+            }
           }
+          g_pool_n = n;
+          qurt_sem_add(&g_gate, n - 1);
           return 0;
         }
 
@@ -923,7 +934,9 @@ module UopGen
         #define G_PERF()
         #define G_PERF_RELEASE()
         #endif
-        int tg_graph_open(const char* uri, remote_handle64* h) { G_PERF(); *h = (remote_handle64)(uintptr_t)malloc(1); return 0; }
+        static int g_opens;  /* handles on this program: its memory and threads go with the last one */
+        static void release_memory(void);
+        int tg_graph_open(const char* uri, remote_handle64* h) { G_PERF(); g_opens++; *h = (remote_handle64)(uintptr_t)malloc(1); return 0; }
         int tg_graph_close(remote_handle64 h) {
           G_VTCM_RELEASE(); G_PERF_RELEASE();
         #ifdef G_KEEP_HMX
@@ -932,6 +945,7 @@ module UopGen
         #ifdef G_HMX
           if (g_hmx_powered) { HAP_power_destroy(&g_hmx_power_ctx); g_hmx_powered = 0; }
         #endif
+          if (g_opens > 0 && --g_opens == 0) { pool_stop(); release_memory(); }
           free((void*)(uintptr_t)h); return 0;
         }
 
@@ -957,6 +971,16 @@ module UopGen
         #ifdef G_HMX
         static unsigned char *g_gvtcm_ddr, *g_gvtcm_raw;  /* the VTCM regions' DDR fallback, once a larger VTCM request was refused */
         #endif
+        static unsigned char* g_iter_out;  /* the outputs of a call's runs (tg_graph_run flags bits 24-30) */
+        static void release_memory(void) {
+          free(g_blob_raw), g_blob_raw = 0, g_blob = 0, g_blob_total = g_blob_loaded = 0;
+          free(g_raw), g_raw = 0;
+          free(g_iter_out), g_iter_out = 0;
+        #ifdef G_HMX
+          free(g_gvtcm_raw), g_gvtcm_raw = g_gvtcm_ddr = 0;
+        #endif
+        }
+
         static int regions(void) {
           if (g_raw) return 0;
           size_t total = 128;
