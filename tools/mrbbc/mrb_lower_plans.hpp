@@ -29,11 +29,17 @@ bool core_mixin_scope(const Shared &sh, const mrb::Irep &irep) {
   if (sh.hash_subclass_bodies.empty()) return false;
   const auto it = sh.lexical.find(&irep);
   if (it == sh.lexical.end() || it->second.empty()) return false;
-  for (const mrb::Irep *body : sh.module_bodies) {
-    const auto b = sh.lexical.find(body);
-    if (b != sh.lexical.end() && b->second == it->second) return true;
+  ClassIndex &index = sh.class_index;
+  const std::array<std::size_t, 2> made = {sh.module_bodies.size(), sh.lexical.size()};
+  if (index.modules_made != made) {
+    index.modules_made = made;
+    index.modules.clear();
+    for (const mrb::Irep *body : sh.module_bodies) {
+      const auto b = sh.lexical.find(body);
+      if (b != sh.lexical.end()) index.modules.insert(b->second);
+    }
   }
-  return false;
+  return index.modules.count(it->second) != 0;
 }
 
 // Whether a super in the instance method may reach a builtin of Array or Hash: the method is of a program subclass of one, or
@@ -73,35 +79,50 @@ bool super_matches(const std::string &c, const std::string &super) {
   return n.size() >= super.size() + 2 && n.compare(n.size() - super.size() - 2, super.size() + 2, "::" + super) == 0;
 }
 
+// The program's classes by cref (Shared::class_index), made again when a class or a body was recorded since.
+const ClassIndex &class_index(const Shared &sh) {
+  ClassIndex &index = sh.class_index;
+  const std::array<std::size_t, 3> made = {sh.class_super.size(), sh.mixin_bodies.size(), sh.lexical.size()};
+  if (index.made == made) return index;
+  index.mixins.clear();
+  index.supers.clear();
+  index.by_last.clear();
+  index.made = made;
+  for (const mrb::Irep *body : sh.mixin_bodies) index.mixins.insert(body_cref(sh, body));
+  for (const auto &entry : sh.class_super) {
+    const std::string c = body_cref(sh, entry.first);
+    index.supers[c].insert(entry.second);
+    if (c != "?") index.by_last[cref_last(c)].insert(c);
+  }
+  return index;
+}
+
 // class_chain: the classes a class's instances look methods up in, by cref, itself first, through the program's classes to
 // Object. False when a class on it is not known: a superclass that is no program class (or more than one, or an expression),
 // a class with no superclass recorded, a class that includes, prepends or extends a module, or the openings of one class that
 // give different superclasses.
 bool class_chain(const Shared &sh, const std::string &start, std::vector<std::string> &chain) {
+  const ClassIndex &index = class_index(sh);
   std::string cref = start;
   for (;;) {
     if (cref == "?" || std::find(chain.begin(), chain.end(), cref) != chain.end()) return false;
     chain.push_back(cref);
-    for (const mrb::Irep *body : sh.mixin_bodies) {
-      if (body_cref(sh, body) == cref) return false;
-    }
-    std::string super;
-    bool have_super = false;
-    for (const auto &entry : sh.class_super) {
-      if (body_cref(sh, entry.first) != cref) continue;
-      if (have_super && entry.second != super) return false;
-      super = entry.second;
-      have_super = true;
-    }
-    if (!have_super || super == "?") return false;
+    if (index.mixins.count(cref) != 0) return false;
+    const auto own = index.supers.find(cref);
+    if (own == index.supers.end() || own->second.size() != 1) return false;
+    const std::string &super = *own->second.begin();
+    if (super == "?") return false;
     if (super.empty()) return true;  // no superclass: Object
-    std::set<std::string> matches;
-    for (const auto &entry : sh.class_super) {
-      const std::string c = body_cref(sh, entry.first);
-      if (c != "?" && super_matches(c, super)) matches.insert(c);
+    const auto named = index.by_last.find(cref_last(super));
+    if (named == index.by_last.end()) return false;
+    const std::string *match = nullptr;
+    for (const std::string &c : named->second) {
+      if (!super_matches(c, super)) continue;
+      if (match != nullptr) return false;
+      match = &c;
     }
-    if (matches.size() != 1) return false;
-    cref = *matches.begin();
+    if (match == nullptr) return false;
+    cref = *match;
   }
 }
 
@@ -345,20 +366,50 @@ bool owner_chain_clear(const Shared &sh, const mrb::Irep *method, const std::str
   return true;
 }
 
+// whether method is an instance method of a core class whose instances are no objects of the program (Array, String, Integer, ...),
+// or of a subclass of one: a self call may be the builtin
+bool core_self_method(const Shared &sh, const mrb::Irep *method) {
+  static const std::set<std::string> kCore = {"Array", "Hash", "String", "Symbol", "Integer", "Float", "Numeric", "Range", "Proc", "Regexp",
+                                              "MatchData", "Struct", "Data", "Exception", "Time", "Set", "Enumerator", "NilClass", "TrueClass",
+                                              "FalseClass", "Object", "Kernel", "Enumerable", "Comparable", "Method", "Rational", "Complex"};
+  if (sh.const_sdefs.count(method) != 0) return true;  // (def CONST.name: the constant may hold an Array, a String, ...)
+  const auto cls = sh.method_class.find(method);
+  if (cls == sh.method_class.end()) return false;
+  if (sh.sclass_bodies.count(cls->second) != 0 && sh.sclass_self.count(cls->second) == 0) return true;  // class << CONST
+  const std::string owner = sclass_base(body_cref(sh, cls->second));
+  if (kCore.count(owner) != 0) return true;
+  std::vector<std::string> chain;
+  class_chain(sh, owner, chain);
+  return std::any_of(chain.begin(), chain.end(), [&](const std::string &c) { return c != "Object" && c != "Kernel" && kCore.count(c) != 0; });
+}
+
+// whether a class body of the program is Enumerable's or Comparable's: the modules whose methods a core value's lookup passes
+// over for its class's builtin of the name
+bool core_module_body(const Shared &sh, const mrb::Irep *body) {
+  const std::string owner = body_cref(sh, body);
+  return owner == "Enumerable" || owner == "Comparable";
+}
+// whether one of them defines a builtin's name (mrbbc_send_core runs it for a form that no builtin call takes)
+bool core_module_method(const Shared &sh, const std::string &name) {
+  if (sh.defined.count(name) == 0 || !mruby_builtin_name(name)) return false;
+  return std::any_of(sh.class_defined.begin(), sh.class_defined.end(),
+                     [&](const auto &body) { return body.second.count(name) != 0 && core_module_body(sh, body.first); });
+}
+
 bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   SendMode mode = SendMode::kDirect;
   if (send_family(name, mode)) return n >= 1;
-  if (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "const_get" ||
-      name == "remove_const")
-    return n == 1;
+  if (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "remove_const") return n == 1;
+  if (name == "const_get") return n == 1 || n == 2;
   if (name == "instance_variable_set") return n == 2;
   // Exception#message of self, in a program's exception class (JsonApiKit's Tuple::InvalidResult#convert_names); a self
   // that is not an exception raises the NoMethodError at run time
   if (name == "message") return n == 0;
   // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
   const int extra = core_extra_method(name, n);
-  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxPrivateInstanceMethods || extra == kCxInstanceVariables ||
-      extra == kCxConstants || extra == kCxSetBacktrace)
+  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxPrivateInstanceMethods || extra == kCxProtectedInstanceMethods || extra == kCxInstanceVariables ||
+      extra == kCxConstants || extra == kCxSetBacktrace || extra == kCxSingletonMethods || extra == kCxMethods ||
+      (extra >= kCxPublicMethods && extra <= kCxProtectedMethods))
     return true;
   int which = 0;
   if (name == "encode" || name == "encode!") return n <= 2;
@@ -892,18 +943,19 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     // the module's file names, NUL-separated, and the function's line register (mrbrt.h, MrbbcGCFrame's pos_file and
     // pos_line), for mrbbc_source_positions; a region's record keeps them NULL, as the runtime set them. A call's store
     // says which file (the SEND case).
-    std::string file;
-    if (c.sh.dbg_filenames != nullptr)
-      for (const std::string &f : *c.sh.dbg_filenames) file += f + std::string(1, '\0');
-    if (!file.empty()) {
-      // an empty name ends the files; the frame labels follow (Shared::bt_labels)
-      file += std::string(1, '\0');
-      for (const std::string &l : c.sh.bt_labels) file += l + std::string(1, '\0');
-    }
-    if (!file.empty() && mrb::dbg_line(c.irep, 0, nullptr) >= 0) {
+    const bool files = c.sh.dbg_filenames != nullptr && !c.sh.dbg_filenames->empty();
+    if (files && mrb::dbg_line(c.irep, 0, nullptr) >= 0) {
+      if (c.sh.position_names.empty()) {  // (one string for every function, long in a large program)
+        std::string file;
+        for (const std::string &f : *c.sh.dbg_filenames) file += f + std::string(1, '\0');
+        // an empty name ends the files; the frame labels follow (Shared::bt_labels)
+        file += std::string(1, '\0');
+        for (const std::string &l : c.sh.bt_labels) file += l + std::string(1, '\0');
+        c.sh.position_names = symbol_data(c.sh, file);
+      }
       const std::string pf = c.fresh(), pl = c.fresh(), lr = c.fresh();
       out << "  (let " << pf << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << gc_pos_word() * g_pointer_bytes << "))\n";
-      out << "  (store (ptr unsigned_char) " << pf << " @\"" << symbol_data(c.sh, file) << "\")\n";
+      out << "  (store (ptr unsigned_char) " << pf << " @\"" << c.sh.position_names << "\")\n";
       out << "  (let " << lr << " (ptr unsigned_char) (offset " << base << " " << kV() * (frame_regs - 1) << "))\n";
       out << "  (let " << pl << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << (gc_pos_word() + 1) * g_pointer_bytes << "))\n";
       out << "  (store (ptr unsigned_char) " << pl << " " << lr << ")\n";
@@ -2435,7 +2487,8 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
   }
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = insns[i];
-    if (in.op == mrb::OP_JMPUW) top.insert(jump_target(in, s16(in.args.at(0))));
+    // (a JMPUW that leaves a handler's range starts its target with nothing proved, as any edge between ranges does: merge.
+    // One that leaves none, a `next` or a `break` of a plain loop, runs no ensure on its way and is a jump)
     if (in.op == mrb::OP_ENTER && !one_entry) {
       for (std::size_t j = i + 1; j < n; ++j) {
         top.insert(insns[j].pc);
@@ -2532,6 +2585,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     };
     long long v = 0;
     bool ends = false;
+    bool enters = false;  // (the body's ENTER, with its parameters' kinds)
     if (ext_prefix(in)) {
     } else if (loadi_value(in, v)) {
       f[a] = kTySmall;
@@ -2660,8 +2714,15 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         const int id = ty_is_cls(bk) ? (bk - kTyObj - 1) / 2 : bk - kTyModBase;
         if (id >= 0 && static_cast<std::size_t>(id) < g_fact_classes.size()) {
           const std::string &base = g_fact_classes[static_cast<std::size_t>(id)];
-          if (const auto it = g_const_member.find({base, sym_at(irep, in.args[1], in.pc)}); it != g_const_member.end())
+          const std::string member = sym_at(irep, in.args[1], in.pc);
+          if (const auto it = g_const_member.find({base, member}); it != g_const_member.end()) {
             f[a] = ty_cls(fact_class(it->second));
+          } else if (kCoreSuper.count(base) == 0) {
+            // a value constant of a program's class or module: as a bare read of the name (g_const_val_pool), which the
+            // lookup from the base ends at too
+            const auto cv = g_const_val_pool.find(member);
+            if (cv != g_const_val_pool.end() && cv->second != kTyNone) f[a] = cv->second;
+          }
         }
       }
     } else if (in.op == mrb::OP_STRCAT) {
@@ -2673,6 +2734,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     } else if (ends_op(in.op)) {
       ends = true;
     } else if (in.op == mrb::OP_ENTER && seed != nullptr && i == 0) {
+      enters = true;
       f = *seed;
       f.insert(entry0.begin(), entry0.end());
       if (flow_params != g_flow.params.end()) {
@@ -2681,12 +2743,18 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         }
       }
     } else if (in.op == mrb::OP_ENTER) {
+      enters = i == 0 && one_entry;
       f = entry0;
       if (flow_params != g_flow.params.end() && i == 0) {
         for (std::size_t p = 0; p < flow_params->second.size(); ++p) {
           if (flow_params->second[p] != kTyNone) f[static_cast<std::uint32_t>(p + 1)] = flow_params->second[p];
         }
       }
+    } else if (in.op == mrb::OP_KARG) {
+      f.erase(a);  // (a keyword's value, taken out of the keywords' Hash)
+    } else if (in.op == mrb::OP_KEY_P) {
+      f[a] = kTyBool;
+    } else if (in.op == mrb::OP_KEYEND) {
     } else {
       f.clear();
     }
@@ -2709,6 +2777,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         not_nil(insns[i - 1].args.at(1));
       merge(in.pc, jump_target(in, s16(in.args.at(1))), g);
     }
+    // (the entries ENTER picks by the count of optional arguments: the jumps after it, and what follows them)
+    for (std::size_t j = i + 1; enters && j < n; ++j) {
+      merge(in.pc, insns[j].pc, f);
+      if (insns[j].op != mrb::OP_JMP) break;
+    }
     if (i + 1 < n) merge(in.pc, insns[i + 1].pc, f);
   }
   for (std::size_t i = 0; i < n; ++i) {
@@ -2720,13 +2793,22 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
 }
 
 // The facts the lowering reads: no register that may hold nil has one
+// maybe: the kinds of the registers that hold nil or a value of one kind (NIL_SPLIT reads them)
 TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex,
-                     const VerFacts *ver = nullptr, const std::map<std::uint32_t, int> *seed = nullptr) {
+                     const VerFacts *ver = nullptr, const std::map<std::uint32_t, int> *seed = nullptr,
+                     TypeFacts *maybe = nullptr) {
   TypeFacts out = type_facts_raw(irep, insns, no_complex, ver, seed, nullptr);
-  for (std::map<std::uint32_t, int> &f : out) {
+  if (maybe != nullptr) maybe->assign(out.size(), {});
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    std::map<std::uint32_t, int> &f = out[i];
     for (auto it = f.begin(); it != f.end();) {
-      if (ty_has_nil(it->second) || it->second == kTyBot) it = f.erase(it);
-      else ++it;
+      if (ty_has_nil(it->second) || it->second == kTyBot) {
+        if (maybe != nullptr && it->second != kTyBot && it->second != kTyNil && ty_strip_nil(it->second) != kTyNone)
+          (*maybe)[i][it->first] = ty_strip_nil(it->second);
+        it = f.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
   return out;
@@ -4120,8 +4202,8 @@ VerLoops ver_regions(const Shared &sh, const mrb::Irep &irep, std::vector<mrb::I
              op == mrb::OP_RETURN_BLK;
     };
     auto stored = [](const mrb::Insn &in) { return in.args.at(0) + (in.op == mrb::OP_SETIDX ? 2u : 0u); };
-    while (e > p && e + 1 < n0 && takes_unboxed(insns[e + 1].op) && stored(insns[e + 1]) == insns[e].args.at(0) &&
-           ver_math(insns[e].op))
+    while (e > p && e + 1 < n0 && takes_unboxed(insns[e + 1].op) && ver_math(insns[e].op) &&
+           stored(insns[e + 1]) == insns[e].args.at(0))
       --e;
     need_gen();
     // a cheap bound first: two operand tests at least that a fact does not take out already
@@ -5203,20 +5285,43 @@ struct LiveClears {
 // subtree reads or writes (GETUPVAR, SETUPVAR) and the parameters and the block (a block's yield, zsuper's ARGARY and
 // BLKPUSH read those of their method's frame). An irep with a catch table is left alone (its handlers read registers after
 // a raise from any pc of a protected region, and its regions run in functions of their own).
+struct RegSet {  // a set of registers, united a word at a time (the top level of a large program has 10^5 instructions)
+  std::vector<std::uint64_t> words;
+  struct Bit {
+    std::uint64_t &word;
+    std::uint64_t mask;
+    Bit &operator=(bool on) {
+      word = on ? word | mask : word & ~mask;
+      return *this;
+    }
+    operator bool() const { return (word & mask) != 0; }
+  };
+  RegSet() = default;
+  RegSet(std::size_t n, bool on) { assign(n, on); }
+  void assign(std::size_t n, bool on) {
+    words.assign((n + 63) / 64, on ? ~std::uint64_t{0} : 0);
+    if (on && n % 64 != 0) words.back() = (std::uint64_t{1} << (n % 64)) - 1;
+  }
+  Bit operator[](std::size_t i) { return Bit{words[i / 64], std::uint64_t{1} << (i % 64)}; }
+  bool operator[](std::size_t i) const { return (words[i / 64] >> (i % 64) & 1) != 0; }
+  bool operator!=(const RegSet &other) const { return words != other.words; }
+  bool unite(const RegSet &other) {
+    std::uint64_t added = 0;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+      added |= other.words[i] & ~words[i];
+      words[i] |= other.words[i];
+    }
+    return added != 0;
+  }
+};
 LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool heap) {
   LiveClears out;
   if (!g_live_roots || !irep.catches.empty() || insns.empty()) return out;
   const unsigned N = irep.nregs;
   const std::size_t n = insns.size();
   if (N < 2) return out;
-  using Set = std::vector<bool>;
-  auto unite = [](Set &a, const Set &b) {
-    bool changed = false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-      if (b[i] && !a[i]) a[i] = changed = true;
-    }
-    return changed;
-  };
+  using Set = RegSet;
+  auto unite = [](Set &a, const Set &b) { return a.unite(b); };
   std::map<std::size_t, std::size_t> at;  // pc -> index; the iseq end is n
   for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
   at[irep.iseq.size()] = n;
@@ -5710,7 +5815,7 @@ EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) 
     opsend_esc_call(sh, irep, in, f.call[i]);  // (ADD .. DIV of an operator the program defines)
     const EscCall &cl = f.call[i];
     // the sources: a new of a simple initializer's arity, a guarded call of a name with a producer
-    const bool source = (cl.fresh && esc_has_sinit(sh, cl.n)) || (cl.guarded && !esc_producers(sh, cl.name).empty());
+    const bool source = (cl.fresh && esc_has_sinit(sh, cl.n)) || (cl.guarded && (sh.esc_named != nullptr ? sh.esc_named->count(cl.name) != 0 : !esc_producers(sh, cl.name).empty()));
     if (source && next_bit < 64 && cl.a < N) f.bit[i] = static_cast<int>(next_bit++);
     if (f.bit[i] >= 0 && opsend_name(in.op) != nullptr) opbits |= std::uint64_t{1} << f.bit[i];  // (an operator's: opsend_*)
     auto edge = [&](std::size_t pc) {
@@ -5834,12 +5939,46 @@ void esc_prepare(Shared &sh) {
       if (simple_init(*sh.methods[m], si)) sh.sinits[m] = si;
     }
   }
+  // A body's summary depends on the others only by which of the names it calls have a producer (esc_producers): it is made again when
+  // one of them got its first or lost its last since. producers: the names' producers; flips: when a name last changed so.
+  std::map<std::string, std::size_t> producers;
+  std::map<std::string, std::size_t> flips;
+  std::map<const mrb::Irep *, std::vector<const std::string *>> names;  // the names that the body answers, as esc_producers has them
+  for (const auto &named_as : sh.methods_named) {
+    for (int m : named_as.second) {
+      if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[m] == nullptr || sh.accessors.count(m) != 0 ||
+          sh.pruned.count(sh.methods[m]) != 0)
+        continue;
+      names[sh.methods[m]].push_back(&named_as.first);
+    }
+  }
+  struct Seen {
+    std::size_t at = 0;
+    std::vector<std::string> calls;
+  };
+  std::map<const mrb::Irep *, Seen> seen;
+  std::size_t now = 0;
+  sh.esc_named = &producers;
   for (bool changed = true; changed;) {
     changed = false;
     for (const mrb::Irep *body : sh.methods) {
       if (body == nullptr) continue;
+      Seen &last = seen[body];
+      if (last.at != 0 && std::none_of(last.calls.begin(), last.calls.end(), [&](const std::string &name) {
+            const auto flip = flips.find(name);
+            return flip != flips.end() && flip->second > last.at;
+          }))
+        continue;
       const std::uint64_t params = esc_param_bits(*body);
       const EscFlow f = esc_flow(sh, *body, params);
+      if (last.at == 0) {
+        std::set<std::string> calls;
+        for (const EscCall &call : f.call) {
+          if (call.guarded) calls.insert(call.name);
+        }
+        last.calls.assign(calls.begin(), calls.end());
+      }
+      last.at = ++now;
       EscSummary s;
       s.ok = f.ok;
       if (f.ok) {
@@ -5850,9 +5989,20 @@ void esc_prepare(Shared &sh) {
       }
       EscSummary &old = sh.esc[body];
       if (old.ok != s.ok || old.producer != s.producer || old.keeps != s.keeps) changed = true;
+      if ((old.ok && old.producer) != (s.ok && s.producer)) {
+        ++now;
+        const auto of = names.find(body);
+        for (std::size_t i = 0; of != names.end() && i < of->second.size(); ++i) {
+          const std::string &name = *of->second[i];
+          const std::size_t count = s.ok && s.producer ? ++producers[name] : --producers[name];
+          if (count == 0) producers.erase(name);
+          if (count <= 1) flips[name] = now;
+        }
+      }
       old = s;
     }
   }
+  sh.esc_named = nullptr;
 }
 
 // The table of the simple initializers (mrbbc_sinits) that new sites read: per initialize a descriptor "id count i0 i1 ..."

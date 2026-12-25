@@ -29,6 +29,7 @@ NAMES.each do |name|
   expect("#{name}: on worlds-mrbbc.list", worlds.include?(name.tr("-", "_")))
 end
 ENTRIES.each_value { |entry| expect("#{entry} exists", File.file?(File.join(root, entry))) }
+expect("--all builds the scripts that the driver runs: each is one of mrb.rb's", (NfcxxMrbbc::DRIVER_SCRIPTS - NfcxxMrbbc::MRB_SCRIPT_LIST.map(&:name)).empty?)
 expect("--all leaves mrb.rb's scripts out", (NfcxxMrbbc::HELPERS.keys & NfcxxMrbbc::MRB_SCRIPT_LIST.map(&:name)).empty?)
 
 # 2. the backend choice

@@ -62,6 +62,7 @@ tests/ast/run.sh          # nfcast (lib/ast): the self-specializing AST interpre
 tests/nfcast-py/run.sh    # nfcast-py (lib/ast/py): a Python subset on heap frames whose calls a host function can suspend and resume, checked against CPython 3.14 and through its host API (docs/notes/nfcast-py.md)
 tests/nfcast-js/run.sh    # nfcast-js (lib/ast/js): a JavaScript subset on heap frames for rpg-maker-clone's MV / MZ engine, checked against Node.js 22 and through its host API (docs/notes/nfcast-js.md)
 tests/nfcast-cmake/run.sh # nfcast-cmake (lib/ast/cmake): the CMake language with a dependency graph (concurrent processes, inferred from their paths), layered variables and shared properties, checked against CMake 3.28 (docs/notes/nfcast-cmake.md)
+tests/nfcast-nix/run.sh   # nfcast-nix (lib/ast/nix): the Nix language, evaluated lazily, checked through its host API; "nfcxx nix" evaluates with it (docs/notes/nfcast-nix.md)
 scripts/sycl-build.rb prog.cpp -o prog  # SYCL 2020 subset (lib/sycl): kernels to WGSL, run through WebGPU; --cpu for plain loops (docs/notes/sycl-webgpu.md)
 tests/sycl/run.sh         # SYCL programs on the host path and on WebGPU (Chromium/SwiftShader through Playwright), traps and refusals
 scripts/elvm-build.rb prog.cpp -o prog.eir  # C/C++ to ELVM's EIR (Brainfuck, Whitespace, sed, TeX, ... through ELVM's elc); integers only (docs/notes/elvm.md)

@@ -229,6 +229,7 @@ void FnCtx::asm_stmt(const Node &s) {
     Ty ty;
   };
   std::vector<Store> stores;
+  std::vector<std::pair<const RegInfo *, std::string>> slot_outputs;  // an output's promoted slot, the asm's register
   std::vector<std::pair<const RegInfo *, std::string>> field_stores;  // an output's field register, the asm's register
   // An ldmatrix with .shared reads through a 32-bit shared-state address, so its pointer input (a generic address) is
   // converted. Without a state space (llama.cpp's mma.cuh) the address is generic, and the "l" operand is passed as it
@@ -269,6 +270,13 @@ void FnCtx::asm_stmt(const Node &s) {
       if (kind == "inout") emit("mov.b32 " + r + ", " + field_get32(*f) + ";");
       regs.push_back(r);
       field_stores.push_back({f, r});
+    } else if (const RegInfo *p = promoted_slot(arg)) {
+      // a slot in a register (count_slot_uses: a slot of the output's type)
+      std::string r = fresh(asm_class(ty));
+      const bool half = asm_class(ty) == "h";
+      if (kind == "inout") emit((half ? "cvt.u16.u32 " : type_size(ty) == 8 ? "mov.b64 " : "mov.b32 ") + r + ", " + p->ptx + ";");
+      regs.push_back(r);
+      slot_outputs.push_back({p, r});
     } else {
       Operand a = operand(arg);
       std::string r = fresh(asm_class(ty));
@@ -305,4 +313,12 @@ void FnCtx::asm_stmt(const Node &s) {
   }
   for (const Store &st : stores) emit("st." + mem_type(st.ty) + " [" + st.addr + "], " + st.reg + ";");
   for (const auto &[f, r] : field_stores) field_put32(*f, r);
+  for (const auto &[p, r] : slot_outputs) {
+    // a new value of the slot's register, as a store's is (FnCtx::store_stmt)
+    slot_stores[p->ptx]++;
+    if (g_hoist_parts) reg_gen[p->ptx]++;
+    add_regs.erase(p->ptx);
+    if (asm_class(p->ty) == "h") emit(std::string("cvt.") + (p->ty.is_signed ? "s32.s16 " : "u32.u16 ") + p->ptx + ", " + r + ";");
+    else emit((type_size(p->ty) == 8 ? "mov.b64 " : "mov.b32 ") + p->ptx + ", " + r + ";");
+  }
 }

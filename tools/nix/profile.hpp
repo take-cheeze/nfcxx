@@ -11,6 +11,7 @@ struct Generation {
   Str link;
   time_t time;
 };
+void addToProfile(const Str &at, const Str &storePath);   // Profile(AT).add(), and nobody else does at the same time
 struct Profile {
   Str path;
   explicit Profile(const Str &at = "");   // "": the one that is in use for the commands without --profile

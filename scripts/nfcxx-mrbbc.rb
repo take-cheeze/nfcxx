@@ -1,4 +1,4 @@
-# The driver's compiled helpers: some of its Ruby pieces also build as native executables through mrbbc -> Path B -> QBE
+# The driver's compiled helpers: some of its Ruby pieces also build as native executables through mrbbc -> Path B -> tools/pathb-cg
 # (scripts/setup-mrbbc-scripts.rb, into build/mrbbc-scripts; scripts/setup-mrbbc-scripts.sh, which setup-qbe.sh runs, builds
 # them when the prerequisites are there). The driver runs such an executable in place of its in-process Ruby when it is built
 # and fresh; otherwise it keeps the Ruby, so a checkout that never built them behaves as before. The launchers
@@ -8,7 +8,7 @@
 # Fresh means: the executable has a stamp, NAME.stamp next to it, that the build wrote, and no file the stamp lists is newer
 # than the executable or gone. The stamp lists every input of the build: the helper's sources, the compiler's Ruby files that
 # the build actually loaded (bc2cpp, mrbc_rb, script_world, pathb-qbe-emit.rb, this file and the setup script), the runtime's
-# C files, the QBE and mrbbc_lower executables it ran, the mrbbc_lower sources, the Onigmo archive and Gemfile.lock. So an edit
+# C files, the code generator (scripts/mrbbc-codegen, tools/pathb-cg and QBE) and the mrbbc_lower executable it ran, the mrbbc_lower sources, the Onigmo archive and Gemfile.lock. So an edit
 # to the compiler, a rebuilt QBE or a new registry entry makes the helpers stale, and the check stats only the 50-odd files a
 # build reads (not the whole bc2cpp tree), which keeps it cheap on the driver's hot path. The stamp also carries a digest of
 # those files' contents and of the build's settings: the setup script compares it to skip a rebuild whose inputs are the same
@@ -153,9 +153,9 @@ module NfcxxMrbbc
     # (add further helpers here, one entry each)
   ].freeze
 
-  # Further scripts with a native build that the driver does not run: scripts/mrb.rb runs one in place of CRuby
+  # Further scripts with a native build that are not helpers of the driver (but see DRIVER_SCRIPTS): scripts/mrb.rb runs one in place of CRuby
   # when the script it is given is this checkout's own file and the build is fresh (NFCXX_MRB_BACKEND, below). Built on
-  # request (scripts/setup-mrbbc-scripts.rb --script=NAME or --mrb-scripts), not by --all; each is on
+  # request (scripts/setup-mrbbc-scripts.rb --script=NAME or --mrb-scripts), not by --all but for DRIVER_SCRIPTS; each is on
   # tests/bc2cpp/worlds-mrbbc.list (its build matches CRuby) and tests/mrb-mrbbc checks it through mrb.rb. pathb-qbe-emit.rb
   # and pathb-ir-opt.rb are HELPER_LIST's. pathb-ssa.rb is a library as well (other scripts require it), and its
   # `if $0 == __FILE__` main does not run in a native build: it is built with an entry of its own, scripts/pathb-ssa-main.rb.
@@ -168,6 +168,9 @@ module NfcxxMrbbc
     Helper.new(name: "pathb-ssa", var: "NFCXX_PATHB_SSA_BACKEND", build: %w[scripts/pathb-ssa.rb scripts/pathb-ssa-main.rb],
                stale: [], status: true, script: "pathb-ssa.rb"),
   ]).freeze
+
+  # Those of them that the driver runs through scripts/mrb.rb, which --all builds with its helpers: -fborrowck's checker.
+  DRIVER_SCRIPTS = %w[pathb-borrowck].freeze
 
   # Multi-file opt-in native builds (setup-mrbbc-scripts.rb --script=NAME) that are not part of --all or MRB_SCRIPT_LIST
   # (which tests/mrb-mrbbc checks for single-file scripts listed on worlds-mrbbc.list).

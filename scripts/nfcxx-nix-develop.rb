@@ -95,6 +95,7 @@ class NixDevelop
     drv = @host.ask("derivation", { "path" => @args["drv"] })
     @bash = drv["builder"]
     unless File.basename(@bash) == "bash"
+      return without_builder(drv) if @old
       raise NixError, "'nix develop' only works on derivations that use 'bash' as their builder"
     end
     name = drv["name"] + "-env"
@@ -118,6 +119,18 @@ class NixDevelop
     @env = text.dup.force_encoding("UTF-8").valid_encoding? ? JSON.parse(text.force_encoding("UTF-8")) : narrow(JSON.parse(text.bytes.pack("U*")))
     like_nix_shell(drv) if @old
     @host.ask("addToProfile", { "path" => path }) if @args["profile"]
+  end
+
+  # nix-shell takes any builder: the shell then has just what the derivation says
+  def without_builder(drv)
+    @bash = @args["hostBash"]
+    raise NixError, "'nix-shell' needs a 'bash' in PATH for a derivation whose builder is not one" if @bash.empty?
+    values = @host.ask("buildInputs", { "path" => @args["drv"] })
+    variables = { "IN_NIX_SHELL" => { "type" => "exported", "value" => "" }, "NIX_STORE" => { "type" => "exported", "value" => "/nix/store" } }
+    values.keys.sort.each { |key| variables[key] = { "type" => "exported", "value" => values[key] } }
+    @env = { "variables" => variables, "bashFunctions" => {} }
+    @outputs = {}
+    like_nix_shell(drv)
   end
 
   # nix-shell's environment has the derivation's own name and outputs

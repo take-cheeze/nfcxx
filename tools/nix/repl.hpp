@@ -9,6 +9,7 @@ struct ReplHooks {                                  // of main.cpp
   std::function<Str(Value &)> drvPath;
   std::function<void()> forget;                     // the flakes that were read
 };
+extern const ReplHooks *debugHooks;                 // for the debugger, which debugStop() of eval.hpp starts
 int repl(const Strs &installables, bool fileOrExpr, const ReplHooks &h);
 
 // one line from the terminal with editing, history and completion, or from another input as it is; nothing at the end

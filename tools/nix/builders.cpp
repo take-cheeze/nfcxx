@@ -110,7 +110,7 @@ struct Log {   // the build's output: kept as that of a local build, printed wit
     std::lock_guard<std::mutex> g(mu);
     Str t = l + "\n";
     if (fd >= 0 && write(fd, t.data(), t.size()) < 0) {}
-    if (startsWith(l, "@nix ")) return;
+    if (startsWith(l, "@nix ")) return tellPhase(seen.id, l);
     if (watch) watch->line(seen.id, l);
     else if (conf.printLogs) logMsg(name + "> " + l);
     last.push_back(l);
@@ -213,7 +213,7 @@ bool buildRemotely(const Str &drv, const BuildPlace &p) {
   auto fail = [&](const Str &e) {
     Str t = "build of '" + drv + "' on '" + m.name + "' failed: " + e;
     std::lock_guard<std::mutex> g(log.mu);
-    if ((!conf.printLogs || watch) && !log.last.empty() && e.find("log lines:") == Str::npos) {
+    if ((!conf.printLogs || (watch && !watch->shows())) && !log.last.empty() && e.find("log lines:") == Str::npos) {
       t += ";\n       last " + std::to_string(log.last.size()) + " log lines:";
       for (auto &l : log.last) t += "\n       > " + l;
       t += "\n       For full logs, run:\n         nfcxx nix log " + drv;

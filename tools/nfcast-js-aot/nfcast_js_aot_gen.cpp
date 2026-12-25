@@ -1077,7 +1077,7 @@ struct Out {
   bool on = false;
 } result;
 
-std::string comment(const std::u16string& s) {
+std::string comment(std::u16string_view s) {
   std::string r;
   for (char16_t c : s) r += c >= 0x20 && c < 0x7f && c != '\\' && c != '/' && c != '*' ? static_cast<char>(c) : '_';
   return r;

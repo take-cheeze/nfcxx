@@ -596,7 +596,7 @@ FN(function_bind) {
   for (int i = 1; i < a.argc; i++) f->bound_args.push_back(a.argv[i]);
   if (!target->materialized && !target->is_proxy) {
     f->length = std::max(0, target->length - std::max(0, a.argc - 1));
-    f->name = I.new_str(u"bound " + (target->name ? target->name->s.get() : std::u16string()));
+    f->name = I.new_str(u"bound " + (target->name ? target->name->s.str() : std::u16string()));
     return NRes::ret(ov(f));
   }
   double len = 0;
@@ -606,7 +606,7 @@ FN(function_bind) {
   if (have) TRY(I.get(a.this_val, I.a_length, own));
   if (have && own.t == T_NUM && own.n == own.n) len = std::max(0.0, std::trunc(own.n) - std::max(0, a.argc - 1));
   TRY(I.get(a.this_val, I.a_name, name));
-  f->name = I.new_str(u"bound " + (name.t == T_STR ? as_str(name)->s.get() : std::u16string()));
+  f->name = I.new_str(u"bound " + (name.t == T_STR ? as_str(name)->s.str() : std::u16string()));
   I.materialize(f);
   I.set_data(f, "length", Value::number(len), P_CONFIG);
   return NRes::ret(ov(f));

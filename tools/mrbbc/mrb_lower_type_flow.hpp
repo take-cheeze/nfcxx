@@ -438,6 +438,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   const bool new_open = !g_new_safe || open.count("new") != 0;
   std::map<int, std::vector<int>> writer;  // an attr_writer's number -> the kind given it (one element)
   std::map<int, std::vector<int> *> params_of_method;
+  std::set<int> loose;  // the methods that take more than their required parameters
   for (const auto &[name, ids] : sh.methods_named) {
     if (is_open(name)) continue;
     for (const int m : ids) {
@@ -452,7 +453,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
       const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
       if (body == nullptr || sh.pruned.count(body) != 0) continue;
       const Params p = params_of(*body);
-      if (p.req == 0 || p.opt != 0 || p.rest != 0 || p.post != 0 || p.kd != 0) continue;
+      // the leading required parameters take a call's first arguments whatever follows them (optional ones, a rest, keywords)
+      if (p.req == 0 || p.post != 0) continue;
+      if (p.opt != 0 || p.rest != 0 || p.kd != 0 || p.kdict) loose.insert(m);
       if (name == "initialize") {
         const auto own = fl.owner.find(m);
         if (new_open || own == fl.owner.end() || fl.covered.count(own->second) == 0) continue;
@@ -494,9 +497,20 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   for (const std::string &n : options.native_names) {
     if (!n.empty() && n[0] == '@') fl.ivar_none.insert(n);
   }
+  // An attr_writer that code outside the flow may call stores anything: in its class's family when it has one, else (a
+  // module's, which any class may include) in every class's variable of the name. A Struct member is no instance variable.
+  std::vector<std::pair<std::string, int>> open_writes;
   for (const auto &acc : sh.accessors) {
-    if (acc.second.second && writer.count(acc.first) == 0) fl.ivar_none.insert(acc.second.first);
-    if (acc.second.second && fl.owner.count(acc.first) == 0) fl.ivar_none.insert(acc.second.first);
+    if (!acc.second.second) continue;
+    const auto own = fl.owner.find(acc.first);
+    if (own != fl.owner.end()) {
+      if (writer.count(acc.first) == 0) open_writes.push_back({acc.second.first, own->second});
+      continue;
+    }
+    bool member = false;
+    for (const auto &site : sh.struct_sites)
+      for (const auto &mem : site.second) member = member || std::get<1>(mem) == acc.first || std::get<2>(mem) == acc.first;
+    if (!member) fl.ivar_none.insert(acc.second.first);
   }
   for (const mrb::Irep *irep : all) {
     const auto home = sh.frame_owner.find(irep);
@@ -521,8 +535,11 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
       if (sclass && home.size() > 4 && home.compare(home.size() - 4, 4, "::<<") == 0) home.resize(home.size() - 4);
       if (g_class_chain.count(home) != 0) b.cls = fact_class(home);
     }
-    // (a `def obj.name` stores in an instance; a `def self.name` in its class, whose variables no instance reads)
-    if (self == kTyNone && b.cls < 0) {
+    // (a `def obj.name` stores in an instance; a `def self.name`, a method of a `class << self` and a class's or a module's
+    // body in the class or the module itself, whose variables no instance reads)
+    const bool own_block = top == irep || (!sh.block_unsafe_all && sh.block_unsafe.count(irep) == 0);
+    const bool module_self = own_block && (sclass || sdef || std::count(sh.classes.begin(), sh.classes.end(), top) != 0);
+    if (self == kTyNone && b.cls < 0 && !module_self) {
       for (const mrb::Insn &in : b.insns) {
         if (in.op == mrb::OP_SETIV) fl.ivar_none.insert(sym_at(*irep, in.args.at(1), in.pc));
       }
@@ -536,6 +553,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     fl.ret[m.second] = body->catches.empty() ? kTyBot : static_cast<int>(kTyNone);
   }
 
+  for (const auto &w : open_writes) {
+    if (fl.ivar_none.count(w.first) == 0) fl.writes[w.first][w.second] = kTyNone;
+  }
   fl.on = true;
   bool changed = true;
   auto add = [&](int &to, int k) {
@@ -544,12 +564,13 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     to = j;
     changed = true;
   };
-  auto pass = [&](int m, const std::vector<int> &args, bool positional) {
+  // args: the call's positional arguments, when it has no splat (known). With keywords (kw) their Hash may be the next one.
+  auto pass = [&](int m, const std::vector<int> &args, bool known, bool kw) {
     const auto at = params_of_method.find(m);
     if (at == params_of_method.end()) return;
     std::vector<int> &to = *at->second;
-    if (positional && args.size() != to.size()) return;  // (an ArgumentError)
-    for (std::size_t i = 0; i < to.size(); ++i) add(to[i], positional ? args[i] : static_cast<int>(kTyNone));
+    if (known && !kw && (loose.count(m) != 0 ? args.size() < to.size() : args.size() != to.size())) return;  // (an ArgumentError)
+    for (std::size_t i = 0; i < to.size(); ++i) add(to[i], known && i < args.size() ? args[i] : static_cast<int>(kTyNone));
   };
   for (g_flow_rounds = 0;; ++g_flow_rounds) {
     changed = false;
@@ -590,7 +611,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
           const std::uint32_t c = zero ? 0 : sup ? in.args.at(1) : in.args.at(2);
           const unsigned n = c & 0x0f, k = (c >> 4) & 0x0f;
           std::vector<int> args;
-          const bool positional = n < 15 && k == 0;
+          const bool positional = n < 15, kw = k != 0;
           for (unsigned r = 1; positional && r <= n; ++r) args.push_back(kind(in.args[0] + r));
           int recv = sup || self_send ? b.self : kind(in.args[0]);
           std::string name;
@@ -609,7 +630,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               const std::string cn = flow_const_name(irep, b.insns, i, in.args[0]);
               if (!cn.empty() && assigned.count(last_name_segment(cn)) == 0) {
                 for (const int id : const_class[last_name_segment(cn)]) {
-                  for (const int m : flow_targets(sh, ty_inst_x(id), "initialize")) pass(m, args, positional);
+                  for (const int m : flow_targets(sh, ty_inst_x(id), "initialize")) pass(m, args, positional, kw);
                 }
                 continue;
               }
@@ -629,7 +650,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             if (up != g_class_chain.end() && own != fl.owner.end() &&
                 std::count(up->second.begin() + 1, up->second.end(), g_fact_classes[static_cast<std::size_t>(own->second)]) == 0)
               continue;
-            pass(m, args, positional);
+            pass(m, args, positional, kw);
           }
         }
       }

@@ -346,7 +346,7 @@ struct DateParser {
 
 }  // namespace
 
-static double parse_date(const std::u16string& w) {
+static double parse_date(std::u16string_view w) {
   std::string s;
   std::size_t b = 0, e = w.size();
   while (b < e && w[b] == ' ') b++;
@@ -512,7 +512,7 @@ FN(date_toPrimitive) {
   StateImpl& I = *S.I;
   if (a.this_val.t != T_OBJ) return S.error("TypeError", "Date.prototype[Symbol.toPrimitive] called on a non-object");
   if (a[0].t != T_STR) return S.error("TypeError", "Invalid hint");
-  const std::u16string& h = as_str(a[0])->s;
+  std::u16string_view h = as_str(a[0])->s;
   bool number = h == u"number";
   if (!number && h != u"string" && h != u"default") return S.error("TypeError", "Invalid hint: " + utf16_to_utf8(h));
   Str* order[2] = {number ? I.a_valueOf : I.a_toString, number ? I.a_toString : I.a_valueOf};

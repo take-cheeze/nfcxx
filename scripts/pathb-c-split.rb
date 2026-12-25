@@ -2,13 +2,15 @@
 # Path B: the C of scripts/pathb-c-emit.rb as many files instead of one, written (and compiled) in parallel. For a program
 # whose C is too large for an optimizing compiler to take whole (docs/notes/mrbbc-pathb.md, "Splitting the C").
 #
-#   scripts/pathb-c-split.rb [--jobs=N] [--chunk-bytes=N] [--cc="CC FLAGS"] [--big-bytes=N] [--big-cc="CC FLAGS"] FILE.ir DIR
+#   scripts/pathb-c-split.rb [--jobs=N] [--chunk-bytes=N] [--cc="CC FLAGS"] [--big-bytes=N] [--big-cc="CC FLAGS"] [--resume] FILE.ir DIR
 #
 # DIR (made if missing; it must be empty) gets cNNNN.c, each holding a run of functions of about --chunk-bytes of IR (2 MB)
 # and the declarations they need, and data.c, which defines the cells and tables that the files share. A function of
 # --big-bytes of IR or more (1 MB) has a file of its own, bigNNNN.c: an optimizer's time and memory grow faster than its size.
 # With --cc each file is compiled by that command (`-c FILE.c -o FILE.o` added), a bigNNNN.c by --big-cc when given, --jobs
-# at a time (the number of processors); DIR/objects.txt lists the objects, a response file for the link.
+# at a time (the number of processors; fewer while the functions being written would need more memory than the machine has free,
+# at about 90 bytes for a byte of IR); DIR/objects.txt lists the objects, a response file for the link. --resume keeps the
+# objects that a run of the same IR and options left in DIR when it stopped, and does the rest.
 #
 # The files are the --stream C: the same function bodies. What is static there and used across files is a hidden symbol here:
 #   cells (the inline caches) and tables  defined once, in data.c
@@ -112,13 +114,14 @@ def split_main(argv)
     opts[m[1]] = m[2]
     true
   end
+  resume = !argv.delete("--resume").nil?
   if argv.length != 2 || argv.any? { |a| a.start_with?("--") }
-    warn "usage: pathb-c-split.rb [--jobs=N] [--chunk-bytes=N] [--cc=CMD] [--big-bytes=N] [--big-cc=CMD] FILE.ir DIR"
+    warn "usage: pathb-c-split.rb [--jobs=N] [--chunk-bytes=N] [--cc=CMD] [--big-bytes=N] [--big-cc=CMD] [--resume] FILE.ir DIR"
     return 1
   end
   path, dir = argv
   FileUtils.mkdir_p(dir)
-  unless Dir.empty?(dir)
+  unless resume || Dir.empty?(dir)
     warn "error: #{dir} is not empty"
     return 1
   end
@@ -155,11 +158,16 @@ def split_main(argv)
   # (the tables stay shared with the workers' processes)
   Process.respond_to?(:warmup) ? Process.warmup : GC.start
   running = {}
+  budget = free_memory * 8 / 10 / BYTES_PER_IR
+  weight = files.to_h { |name, run| [name, run ? run.sum { |_, length| length } : 0] }
   failed = nil
-  queue = files.dup
+  queue = files.reject { |name, _| resume && opts["cc"] && File.exist?(File.join(dir, "#{name}.o")) }
   until (queue.empty? || failed) && running.empty?
     while !failed && !queue.empty? && running.length < [opts["jobs"].to_i, 1].max
-      name, run = queue.shift
+      used = running.sum { |_, n| weight[n] }
+      at = running.empty? ? 0 : queue.index { |n, _| used + weight[n] <= budget }
+      break if at.nil?
+      name, run = queue.delete_at(at)
       pid = fork do
         exit!(split_file(emit, path, File.join(dir, name), run, (name.start_with?("big") && opts["big-cc"]) || opts["cc"]))
       end
@@ -173,6 +181,15 @@ def split_main(argv)
   return failed if failed
   File.write(File.join(dir, "objects.txt"), files.map { |name, _| File.join(dir, name) + ".o\n" }.join) if opts["cc"]
   0
+end
+
+BYTES_PER_IR = 90
+
+# the bytes that new processes can have (Linux's MemAvailable; elsewhere no limit)
+def free_memory
+  File.read("/proc/meminfo")[/^MemAvailable:\s*(\d+)/, 1].to_i * 1024
+rescue SystemCallError
+  1 << 62
 end
 
 def grep?(path, word)
@@ -194,7 +211,10 @@ def split_file(emit, path, base, run, cc)
     File.binwrite(base + ".c", emit.data_file)
   end
   return 0 if cc.nil?
-  system("#{cc} -c #{Shellwords.escape(base)}.c -o #{Shellwords.escape(base)}.o") ? 0 : 1
+  # (the object appears whole, or a --resume would keep a half of one)
+  return 1 unless system("#{cc} -c #{Shellwords.escape(base)}.c -o #{Shellwords.escape(base)}.part.o")
+  File.rename("#{base}.part.o", "#{base}.o")
+  0
 rescue Refused => e
   warn "refused: #{e.message}"
   3

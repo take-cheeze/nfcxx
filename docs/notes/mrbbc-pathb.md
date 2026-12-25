@@ -35,7 +35,7 @@ tests/mrbbc/reader/run.sh
 tests/mrbbc/lower/run.sh
 ```
 
-Both exit 77 when mrbc, the mruby interpreter or QBE is missing; `MRBC`, `MRUBY` and `QBE` override the paths.
+Both exit 77 when mrbc, the mruby interpreter or a code generator is missing; `MRBC` and `MRUBY` override the paths.
 
 `mrbbc_lower --report-all program.rite` writes no IR and lists every refusal of the program, one per line
 (`<function> (<method>): refused: ...`), instead of stopping at the first, and on stderr how many functions have one; it
@@ -53,11 +53,18 @@ mkdir -p build/ruby-app
 OUT_DIR=build/ruby-app OUT_SYMBOL=app \
   bundle exec scripts/bc2cpp app.rb > build/ruby-app/app.ir
 bundle exec ruby scripts/pathb-qbe-emit.rb build/ruby-app/app.ir > build/ruby-app/app.ssa
-build/qbe/qbe build/ruby-app/app.ssa > build/ruby-app/app.s
+scripts/mrbbc-codegen build/ruby-app/app.ssa > build/ruby-app/app.s
 cc -std=c99 -DMRBBC_VALUE=8 build/ruby-app/app.s \
   tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/driver.c -o build/ruby-app/app
 build/ruby-app/app
 ```
+
+`scripts/mrbbc-codegen` makes the assembly of every native build of mrbbc. It takes QBE's place on the command line and runs
+Path B's own code generator, `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)), which it builds when a source changed. QBE gets the
+functions that pathb-cg refuses (none of the suites' programs has one), and everything on a host that pathb-cg does not have, where
+it cannot be built, and with `NFCXX_PATHB_CODEGEN=qbe`. The tier of nfcast-rb still runs QBE itself. Against QBE, the
+compiled `pathb-ssa`, `pathb-c-emit` and `pathb-qbe-emit` execute 2 to 4% more instructions and take up to 2.5% longer, and
+their code is made in about 60% of the time.
 
 The command writes Path B IR to stdout and keeps `app.mrb` in `OUT_DIR`. With no `OUT_DIR` or `OUT_SYMBOL`, these
 default to the first input's directory and its sanitized basename. Pass multiple Ruby files in load order to compile
@@ -78,9 +85,9 @@ Other unsupported constructs retain mrbbc's `refused:` diagnostic and status 3. 
 stdout, even if an alternate lowerer printed partial output; option errors exit 2 and missing tools or I/O errors
 exit 1. The bytecode artifact may remain after a refusal.
 
-`bundle exec ruby tests/bc2cpp/mrbbc_backend.rb` checks this route, including runtime execution through QBE in all
+`bundle exec ruby tests/bc2cpp/mrbbc_backend.rb` checks this route, including runtime execution in all
 three layouts, multi-file classes and blocks under GC stress, frontend controls and atomic refusal. It requires the
-two setup commands above (or `BC2CPP_MRBBC_LOWER` and `QBE` paths); it uses no C mrbc or reference interpreter.
+two setup commands above (or a `BC2CPP_MRBBC_LOWER` path); it uses no C mrbc or reference interpreter.
 
 ### Other bytecode inputs
 
@@ -660,6 +667,9 @@ A file compilation event does not imply that execution of that file completed. E
 not a complete configuration snapshot; arbitrary environment values and generated eval source text are not exported.
 `ruby tests/mrbbc/discovery/run.rb` checks load order, require-once, autoload, eval, input hashes, repeatability, Bundler-style re-exec and failures
 without Discourse dependencies. The generic recorder is also available as `scripts/world-discover.rb --root DIR --output FILE`.
+A boot alone does not run the code that a request writes as a string (a serializer's attributes) or autoloads, so
+`--probe FILE` runs FILE after the entry and records that too; `discourse-discover.sh` passes `worlds/discourse/probe.rb`
+(`WORLD_PROBE=` for another one, or empty for none). A generated text that no recorded run made has no compiled unit.
 
 Method-level native coverage is available with `bundle exec ruby tests/bc2cpp/mrbbc_discourse.rb`: 36 cases compare
 Git URL normalization, tracking-query filtering and normalized paths from hash-checked snapshots of the pinned
@@ -850,7 +860,7 @@ OUT_DIR=build/driver-state-io OUT_SYMBOL=state \
   bundle exec ruby bc2cpp/tools/bc2cpp/bc2cpp.rb \
   scripts/nfcxx-state.rb tests/mrbbc/nfcxx/state_io_entry.rb > build/driver-state-io/state.ir
 bundle exec ruby scripts/pathb-qbe-emit.rb build/driver-state-io/state.ir > build/driver-state-io/state.ssa
-build/qbe/qbe build/driver-state-io/state.ssa > build/driver-state-io/state.s
+scripts/mrbbc-codegen build/driver-state-io/state.ssa > build/driver-state-io/state.s
 cc -std=c99 -DMRBBC_VALUE=8 -DMRBBC_LIBUV=1 build/driver-state-io/state.s \
   tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mrbrt_uv.c tests/mrbbc/runtime/uv_driver.c \
   $(pkg-config --cflags --libs libuv) -o build/driver-state-io/state
@@ -910,7 +920,7 @@ bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
 
 This needs the same Onigmo submodule and libuv development package as the hosted runtime above. The setup command
 prints the installed executable, defaults to `build/mrbbc-scripts`, and accepts another output directory as its sole
-argument. `MRBBC_VALUE=8|4|16`, `QBE`, `BC2CPP_MRBBC_LOWER`, `CC` and `RT_CFLAGS` select build settings. It installs by
+argument. `MRBBC_VALUE=8|4|16`, `NFCXX_PATHB_CODEGEN`, `QBE`, `BC2CPP_MRBBC_LOWER`, `CC` and `RT_CFLAGS` select build settings. It installs by
 rename only after a successful build, preserving an existing executable if any stage fails.
 
 The launcher `scripts/nfcxx-state-records` prefers the installed executable when fresh and otherwise runs the Ruby
@@ -1192,7 +1202,7 @@ stderr, status and the files written compared.
 #### Built by default
 
 `scripts/setup-mrbbc-scripts.sh` builds every helper of `HELPER_LIST` when the prerequisites are there, and otherwise
-prints one line saying which is missing and succeeds: QBE (`scripts/setup-qbe.sh`), the Gemfile's gems (`bundle install`:
+prints one line saying which is missing and succeeds: a code generator (`scripts/mrbbc-codegen`), the Gemfile's gems (`bundle install`:
 bc2cpp needs Prism 1.9.0), libuv's development files (`pkg-config libuv`), a C and a C++ compiler and the
 `3rd/mruby-onig-regexp` submodule. It builds mrbbc_lower (when it is missing or older than `tools/mrbbc`) and Onigmo itself.
 `scripts/setup-qbe.sh`, a step of the README's setup, runs it at its end, so a normal setup gets the helpers; a build that
@@ -1224,16 +1234,17 @@ scripts/nfcxx-sanitize.rb   (then one input per line: repository-relative, or ab
 
 The inputs are what the build actually read: the helper's sources; every Ruby file the build's Ruby steps loaded (bc2cpp and
 mrbc_rb as the mrbbc backend requires them, `pathb-qbe-emit.rb`, `mrbbc_build.rb`, `scripts/nfcxx-mrbbc.rb` and the setup
-script; `record_features.rb`, loaded with `ruby -r`, lists them at exit); the runtime's C files and headers (`cc -MM`); the QBE
-and mrbbc_lower executables the build ran (wherever `QBE` and `BC2CPP_MRBBC_LOWER` put them); mrbbc_lower's sources; the
+script; `record_features.rb`, loaded with `ruby -r`, lists them at exit); the runtime's C files and headers (`cc -MM`);
+`scripts/mrbbc-codegen`, the sources of `tools/pathb-cg` and the QBE executable; the mrbbc_lower executable (wherever `QBE` and
+`BC2CPP_MRBBC_LOWER` put them); mrbbc_lower's sources; the
 Onigmo archive and header; `Gemfile.lock`. A helper is fresh when it has its stamp and no listed input is newer than it or
-gone. So an edit to a bc2cpp file the build loads, a rebuilt QBE or lowerer, or a new `HELPER_LIST` entry (it edits
+gone. So an edit to a bc2cpp file the build loads, or to `tools/pathb-cg`, a rebuilt QBE or lowerer, or a new `HELPER_LIST` entry (it edits
 `nfcxx-mrbbc.rb`) makes the helpers stale; an edit to one of the bc2cpp files the mrbbc backend never loads
 does not. The check reads the stamp and stats each listed file; `tests/driver-mrbbc/run.rb` prints the
 cost and requires it under 1 ms.
 
 The digest serves the setup. A helper whose stamp's digest equals the digest of its current settings (`MRBBC_VALUE`, `CC`
-and its version, `RT_CFLAGS`, the QBE and lowerer paths, the helper's entry) and of the listed files' current contents is not
+and its version, `RT_CFLAGS`, `NFCXX_PATHB_CODEGEN`, the QBE and lowerer paths, the helper's entry) and of the listed files' current contents is not
 rebuilt: its time is refreshed, which makes it fresh again. That covers a checkout or a cache restore that leaves the inputs
 newer than the executable with the same bytes, and `setup-qbe.sh`'s rebuild of QBE (the same bytes for the same sources and
 directory). `--check` does only that and fails when a helper would have to be built (it needs no gems); `--force` rebuilds.
@@ -1606,6 +1617,22 @@ It is right only while the program's own code is all that calls its methods and 
   never holds an object of those. The lowerer cannot check the last two. A wrong one is a miscompile.
 
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
+
+What a kind covers:
+
+- the leading required parameters of a method, also one with optional parameters, a rest or keywords (not one with required
+  parameters after a rest);
+- a local across a `next` or a `break` of a loop, unless the jump leaves a `rescue` or an `ensure`;
+- a value constant read through its module (`Codes::ADD`), as a bare read of the name;
+- an instance variable of a class whatever a module, a class object or another class stores under the same name. An
+  `attr_writer` that code outside the flow may call gives its own class's variable any kind.
+
+A value that is nil or of one kind has no fact the lowering reads, but its send has: `NIL_SPLIT` tests the receiver for nil, then
+lowers the send as the kind alone would (the class's method, the variable's slot, the builtin). Nil takes the send as written.
+
+`EXACT_CORE_SEND`: a receiver the facts prove a value of a core class itself (an Array literal's, a String, a Hash, an Integer)
+takes the builtin with no lookup, also for a name classes of the program define. Not for a name a module defines while the
+program calls `include`, a top-level method's, or a native's without `--no-core-natives`.
 
 #### Methods specialized by argument types
 
@@ -4135,8 +4162,9 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   (NoMethodError, as CRuby's). Not lowered: a prepend of a module the ancestors have through an include (the class's own or
   a superclass's): CRuby lists it twice (`[M, C, B, M, ...]`), which the lowered `super` (the first place of its owner in the
   ancestors) does not tell apart, so it is a run-time NotImplementedError; a superclass prepending a module after a
-  subclass did has the same ambiguity and is not detected. Refused: `prepend` in a `class << obj` body, and in a program that
-  defines a `prepended` hook (it is not called). (`class_prepend.rb`, `rterr/class_prepend_type.rb`, `_class`, `_cyclic`,
+  subclass did has the same ambiguity and is not detected. Refused: `prepend` in a `class << obj` body.
+  The program's `prepended`, `inherited`, `method_added` and `singleton_method_added` run (`definition_hooks` in `mrb_lower.cpp`;
+  `const_added` does not). (`class_prepend.rb`, `rterr/class_prepend_type.rb`, `_class`, `_cyclic`,
   `_included`.) The singleton-class form is `mrbbc_prepend_singleton` (see "define_method and proc").
 - `extend M` of a class (a self call in its body, or `C.extend(M)`) puts the module's methods among its class methods
   (`MClass.exts`, read by `find_sdef_chain`, inherited by subclasses); `obj.extend(M)` among the object's singleton methods
@@ -4364,6 +4392,8 @@ arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
 
 An Array with an Integer index is read and written inline at GETIDX and SETIDX also in a program that defines `[]` or `[]=`,
 as the runtime never looks one up for it; with `--shared-dispatch` (size builds) only in a program that defines none.
+An instance of a subclass of Array and an Array with singleton methods (`MULTI_SUBCLASS`) may have one of their own, so in
+a program that defines the name the inline code tests that mark and leaves them to the runtime (`ary_index_own`).
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
@@ -5489,7 +5519,7 @@ other receiver (so ActiveSupport's `1.day` compiles and fails at run time, as an
   CRuby's message). `Time.at(Time.at(0), 1)` and other values are `can't convert X into an exact number`.
 - Accessors: `year`, `month`/`mon`, `day`/`mday`, `hour`, `min`, `sec`, `usec`/`tv_usec`, `nsec`/`tv_nsec`, `wday`, `yday`,
   `zone`, `utc_offset`/`gmt_offset`/`gmtoff`, `utc?`/`gmt?`, `dst?`/`isdst`, `sunday?` .. `saturday?`, `to_i`/`tv_sec`,
-  `to_f` (CRuby's nanoseconds over 1e9), `to_a`, `hash`, `subsec` (0 only: a Rational otherwise), `ctime`/`asctime`.
+  `to_f` (CRuby's nanoseconds over 1e9), `to_a`, `hash`, `subsec` and `to_r` (Rationals), `ctime`/`asctime`.
 - Conversion: `utc`/`gmtime` and `localtime([zone])` (in place; FrozenError on a frozen Time), `getutc`/`getgm`,
   `getlocal([zone])`, `iso8601`/`xmlschema([digits])`, `to_s`, `inspect` (CRuby 4.0's subseconds), `strftime` (every
   directive of CRuby's strftime.c, with its flags `-`, `_`, `0`, `^`, `#`, widths, `%:z`, `%::z`, `%:::z`, `%E`/`%O`, an
@@ -5502,7 +5532,7 @@ other receiver (so ActiveSupport's `1.day` compiles and fails at run time, as an
   keys' eql?).
 - `Process.clock_gettime(id, unit)`: `:float_second`, `:float_millisecond`, `:float_microsecond`, `:second`,
   `:millisecond`, `:microsecond`, `:nanosecond`.
-- Not lowered: Rational values (`to_r`, a non-zero `subsec`, a Rational argument or offset), `Time.new` of a String,
+- Not lowered: a Rational offset, the Rational of an inexact fraction, `Time.new` of a String,
   timezone objects and `:dst`/`:std` zones, `Comparable` as a constant, the `time` library (`Time.parse`, `Time.iso8601`,
   `httpdate`) and ActiveSupport's (`Time.current`, `Time.zone`, `ago`, `to_time`). Tests: `time_utc_fields.rb`,
   `time_strftime.rb`, `time_arith.rb` and `time_errors.rb` (CRuby's values: UTC and fixed offsets only),

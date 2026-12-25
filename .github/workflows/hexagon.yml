@@ -35,7 +35,10 @@ on:
       - "tests/uop/hexagon_convnext/**"
       - "tools/hexagon-vision/**"
       - "tests/uop/hmx/**"
+      - "tests/uop/metis/**"
+      - "tests/uop/stream_plan/**"
       - "tools/onnx-remote-workers/**"
+      - "tools/metis-llm/plamo3/**"
       - "3rd/onnx-remote-transport/**"
       - ".github/workflows/hexagon.yml"
   pull_request:
@@ -65,7 +68,10 @@ on:
       - "tests/uop/hexagon_convnext/**"
       - "tools/hexagon-vision/**"
       - "tests/uop/hmx/**"
+      - "tests/uop/metis/**"
+      - "tests/uop/stream_plan/**"
       - "tools/onnx-remote-workers/**"
+      - "tools/metis-llm/plamo3/**"
       - "3rd/onnx-remote-transport/**"
       - ".github/workflows/hexagon.yml"
   workflow_dispatch:
@@ -180,7 +186,9 @@ jobs:
         run: CLANG=clang-19 tests/uop/hexagon_graph/run.sh
 
       - name: Looped ConvNeXt V2's plan (tests/uop/hexagon_convnext)
-        run: ruby tests/uop/hexagon_convnext/test_plan.rb
+        run: |
+          ruby tests/uop/hexagon_convnext/test_plan.rb
+          ruby tests/uop/hexagon_convnext/test_vtcm_plan.rb
 
       # The onnx-remote device workers (tools/onnx-remote-workers) without their SDKs: they compile against the declaration
       # stubs, the Hexagon stub covers every method of the IDL dsp_graph.rb emits, and the vendored transport is the pinned
@@ -190,6 +198,12 @@ jobs:
 
       - name: nfcuop Hexagon programs under qemu-hexagon
         run: UOP_HOST=1 UOP_ONLY=test_hexagon NFCUOP_HEXAGON_CC=clang-19 NFCUOP_HEXAGON_QEMU=qemu-hexagon-static tests/uop/run.sh
+
+      - name: uopgen's planner of copies and local memory (docs/notes/uop-stream-plan.md)
+        run: tests/uop/stream_plan/run.sh
+
+      - name: uopgen's Metis generator, its task streams in an interpreter (docs/notes/uop-metis-gen.md)
+        run: bash tests/uop/metis/run.sh
 
       - name: uopgen's translation validator and auditor (docs/notes/uop-validate.md)
         run: UOPFUZZ_EXEC=1 tests/uop/validate/run.sh

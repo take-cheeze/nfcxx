@@ -2,8 +2,8 @@
 
 `lib/poly` lets a program compiled with nfcxx evaluate source text of **Ruby** (nfcast-rb), **Lua**, **Python** (CPython),
 **JavaScript** (nfcast-js), **Go** (yaegi), **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
-`ast.md`), **PHP** (tools/phpfe's lowering run by nfcast's IR interpreter, "PHP" below) and **CMake** (nfcast-cmake, "CMake"
-below) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
+`ast.md`), **PHP** (tools/phpfe's lowering run by nfcast's IR interpreter, "PHP" below), **CMake** (nfcast-cmake, "CMake"
+below) and **Nix** (nfcast-nix, "Nix" below) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
 version of GraalVM's polyglot `Context.eval(language, source)` with shared bindings, several languages in one `Context`. Unlike
 `nfceval` (`eval.md`) no compiler runs per snippet.
 
@@ -40,18 +40,20 @@ linked in), plus that language's library:
 | Go (`"go"`, `"golang"`) | `nfcpoly_go.cpp` | `build/poly-go/libnfcgo.so`: yaegi and the bridge of `lib/poly/go`, a cgo shared library | `scripts/setup-poly-go.sh` (Go >= 1.24 and the Go module proxy) |
 | PHP (`"php"`) | `nfcpoly_php.cpp`, `nfcpoly_php_shim.c` | `lib/ast/rb/nfcast_rb.cpp` (`-I lib/ast/rb`, built `-std=c++17`) and `build/phpfe/phprt.o` (`-I tools/phpfe/runtime`), linked `-rdynamic` with the runtime's libraries; at run time `build/phpfe/php_lower` and the php CLI with php-ast | `scripts/setup-poly-php.sh` (`apt-get install php-cli php-ast`) |
 | CMake (`"cmake"`) | `nfcpoly_cmake.cpp` (`-I lib/ast/cmake`) | the five `lib/ast/cmake/nfcast_cmake_*.cpp` files | nothing to build |
+| Nix (`"nix"`) | `nfcpoly_nix.cpp` (`-I lib/ast/nix`, `-std=c++20`) | the six `lib/ast/nix/nfcast_nix_*.cpp` files, with `-lpthread` | nothing to build |
 | astro (`"astro"`, `"luastro"`) | `nfcpoly_astro.cpp` | `build/poly-astro/<backend>/lib/libluastro.a`: `nfcpoly_astro_shim.c` and the evaluator ASTroGen generates for ASTro's `sample/luastro`, with `-ldl -lm -lpthread` | `scripts/setup-poly-astro.sh` (`ruby` and GitHub) |
 
 A C program (or Rust, or anything with a C FFI) uses the same contexts through `nfcpoly.h` ("The C API" below). Without
 `nfcpoly_lua.cpp`, `"lua"` runs on the ast backend ("Lua on nfcast").
 
-`tests/poly/run.sh` builds all nine for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
+`tests/poly/run.sh` builds all ten for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
 with a `SKIP` line when `python3-config` or `Python.h` is missing, Go when Go (>= 1.24, from `$GO`, `PATH` or
 `/usr/local/go/bin`), a C compiler for cgo or the Go module proxy is missing, astro when `ruby` or GitHub is missing, and PHP when the php CLI or its php-ast extension is missing.
 `POLY_LANGS="lua js ast go astro"` selects languages. astro is the one language that is not in the shared checks (it has no
 registered classes, see "astro: ASTro's luastro" below); its own part of `host.cpp` is `astro_tests()`. PHP is not either
 (its code is statements over `$variables`, which the shared snippets do not write): `php_tests()`. Nor is CMake (every value
-is a string, and its code is commands): its checks are the program `tests/poly/cmake.cpp`.
+is a string, and its code is commands): its checks are the program `tests/poly/cmake.cpp`. Nor is Nix
+(it has no statements): `tests/poly/nix.cpp`.
 
 Each backend has a header for raw access to its interpreter next to nfcpoly (`nfcpoly_rb.hpp`, `nfcpoly_lua.hpp`,
 `nfcpoly_python.hpp`, `nfcpoly_js.hpp`, `nfcpoly_go.hpp`): the interpreter's state, and a way to get the script value behind a `Value`. For
@@ -1076,6 +1078,28 @@ commands before it are done, and the processes of the script run beside one anot
 a `ScriptError` of class `CMakeError` (a parse error a `SyntaxError`). A C++ exception thrown by a bound function comes back
 unchanged. `tests/poly/cmake.cpp` checks all of this (33 checks; the `TEST_AST` build adds the other languages in one context).
 
+## Nix
+
+`nfcpoly_nix.cpp` evaluates Nix expressions on nfcast-nix (`nfcast-nix.md`), one `nfcast::nix::State` per context
+(`nix_state(ctx)` in `nfcpoly_nix.hpp`; `nix_value(v)` and `nix_wrap(ctx, v)` go between a `Value` and the engine's).
+
+| C++ | Nix |
+| --- | --- |
+| `eval("nix", code)` | the value of the expression, evaluated as far as its outermost list or set. Elements and attributes are evaluated when they are read, so `[ 1 (throw "x") ]` is a value whose second element is an error. Code of the form `a = 1; b = 2;` defines names for the later evaluations of the context |
+| `bind_fn("f", ...)` | a curried function, `f 1 2`, which gets its arguments evaluated. Nix has no call without an argument: one without parameters ignores the one it gets (`f null`), and an optional argument that is left out has to be given as `null` |
+| `set("x", v)`, `bind("n", var)` | a name. A bound variable is read once per evaluation, as a name in Nix has one value; there is no assignment |
+| objects of `def_class<T>` | sets: a property is an attribute, read when it is used and once per evaluation, and a method a function: `v.len2 null`. `T 1 2` constructs |
+| `Value::call(args...)`, `call(name)` | applies a function, or a set's attribute |
+
+Errors are a `ScriptError` whose class is `ThrownError` (`throw`, `assert`), `TypeError`, `NoMethodError` or `EvalError` (a
+parse error is a `SyntaxError`), with the engine's trace as its backtrace. A C++ exception of a bound function comes back
+unchanged, and `builtins.tryEval` does not catch it. An evaluation runs on the caller's stack and ends with "stack overflow"
+where that ends; `Enter in(nix_state(ctx)); nfcast::nix::onEvalStack(...)` around it gives it the engine's large one.
+
+The language is the pure one: no store, so no `derivation`, and a path does not become a string. Files that `import` reads do not see the
+names of the context. nfcast-nix frees nothing before its `State` goes: values, the wrappers of objects and the parsed code (once per
+text) stay until the context is closed, so a long loop belongs in a context of its own. `tests/poly/nix.cpp` checks all of this.
+
 ## Lifetime
 
 - Objects bound by reference must outlive their use in scripts, as with `nfceval`. Closing a `Context` finalizes the objects the
@@ -1182,6 +1206,9 @@ None of these is covered by a test unless stated.
   cannot be subclassed in PHP (untested); the runtime's PHP preludes (SPL's `ArrayIterator`, Reflection, DateTime, ...) are
   not loaded, so only what phprt has in C is there; an uncaught `exit()` or a fatal error of the runtime (a class declared
   twice in a script) ends the process, as in a compiled PHP program; output (`echo`) goes to the process's stdout.
+- Nix: memory is freed with the context only ("Nix").
+- Ruby can keep an object that a context owns after the context is closed (seen while writing `tests/poly/nix.cpp`, which therefore
+  checks the release in a context without Ruby; not looked into).
 - astro: no registered classes, 63-bit integers, no `...` expansion, one `Context` at a time, no bound-function arity count; see
   "astro: ASTro's luastro". luastro is a young sample: besides the `pcall` crash above, `f(x) ~= nil` on a multiple-result call
   returned the call's count instead of a boolean until the shim stopped reading `ret_info` after a call (the shim now takes the

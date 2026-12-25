@@ -34,6 +34,16 @@ const char *help = R"(The following commands are available:
   :doc <expr>                  Say what a function takes
   :?, :help                    This text
 )";
+const char *debugHelp = R"(
+In the debugger:
+
+  :bt, :backtrace              Show the calls that led here
+  :env                         Show the names in scope
+  :st [number]                 Show a call, and go to it: its names are in scope then
+  :c, :continue                Go on, to the next error, breakpoint or end
+  :s, :step                    Go on, to the next call
+  :q, :quit                    End the evaluation
+)";
 
 struct Printer {
   bool colour, deep;
@@ -103,19 +113,69 @@ struct Printer {
 
 struct Repl {
   const ReplHooks &h;
-  LineEditor lines;
+  LineEditor &lines = editor();
+  static LineEditor &editor() {   // one, as it reads more than a line from a pipe
+    static LineEditor e(getEnv("XDG_DATA_HOME", getEnv("HOME") + "/.local/share") + "/nix/repl-history");
+    return e;
+  }
   bool colour = isatty(1) && getEnv("NO_COLOR").empty() && getEnv("TERM") != "dumb";
   std::map<Str, Value *> scope;
   StaticEnv *names = nullptr;   // of the scope as it is, made when it is needed: functions keep the one that they were made with
   Env *env = nullptr;
   std::vector<std::pair<char, Str>> loaded;   // 'f'ile, fla'k'e or 'i'nstallable
   Strs last;
-  explicit Repl(const ReplHooks &hooks) : h(hooks), lines(getEnv("XDG_DATA_HOME", getEnv("HOME") + "/.local/share") + "/nix/repl-history") {}
+  // the debugger: where the evaluation is, and the call that is looked at
+  std::vector<DebugFrame *> frames;
+  size_t frame = 0;
+  EvalError *error = nullptr;
+  bool debugger = false, quit = false;
+  explicit Repl(const ReplHooks &hooks) : h(hooks) {}
+
+  void showFrame(size_t i) {
+    const DebugFrame &f = *frames[i];
+    printf("%zu: %s\n", i, !i && error ? (Str("error: ") + error->what()).c_str() : f.text.empty() ? "while evaluating an expression" : f.text.c_str());
+    if (Str at = posStr(!i && error && error->pos ? error->pos : f.pos); !at.empty()) printf("   at %s\n", at.c_str());
+  }
+  void goTo(size_t i) {
+    frame = i, scope.clear(), names = nullptr;
+  }
+  std::pair<StaticEnv *, Env *> around() const {   // of the call that is looked at, or of the nearest around it whose names are known
+    for (size_t i = frame; i < frames.size(); i++)
+      if (StaticEnv *s = frames[i]->e ? scopeOf(frames[i]->e) : nullptr) return {s, frames[i]->env};
+    return {baseStatic(), baseEnv()};
+  }
+  void showEnv() const {
+    int level = 0;
+    for (StaticEnv *s = around().first; s; s = s->up) {
+      Strs l;
+      for (auto &[k, n] : s->vars)
+        if (const Str &x = symName(k); s != baseStatic() || !startsWith(x, "__")) l.push_back(x);
+      std::sort(l.begin(), l.end());
+      printf("Env level %d%s\n%s\n\n", level++, s->with ? " (a 'with')" : "", joinStr(" ", l).c_str());
+    }
+  }
+  // true: it was one of the debugger's. GO: false to leave
+  bool debugCommand(const Str &c, const Str &arg, bool &go) {
+    if (c == ":bt" || c == ":backtrace")
+      for (size_t i = 0; i < frames.size(); i++) showFrame(i), puts("");
+    else if (c == ":st") {
+      if (!arg.empty()) {
+        if (arg.size() > 6 || arg.find_first_not_of("0123456789") != Str::npos || std::stoul(arg) >= frames.size()) throw Error("there is no call '" + arg + "'; see :bt");
+        goTo(std::stoul(arg));
+      }
+      showFrame(frame);
+    } else if (c == ":env") showEnv();
+    else if (c == ":c" || c == ":continue") go = false;
+    else if (c == ":s" || c == ":step") go = false, nixState().stepping = true;
+    else if (c == ":q" || c == ":quit") go = false, quit = true;
+    else return false;
+    return true;
+  }
 
   void bindScope() {
     if (names) return;
     names = new StaticEnv, env = allocEnv(scope.size());
-    names->up = baseStatic(), env->up = baseEnv();
+    std::tie(names->up, env->up) = around();
     uint32_t n = 0;
     for (auto &[k, v] : scope) names->vars.push_back({intern(k), n}), env->v[n++] = v;
     names->sort();
@@ -260,6 +320,7 @@ struct Repl {
       size_t e = s.find_first_of(" \t\n");
       c = s.substr(0, e), arg = e == Str::npos ? "" : trim(s.substr(e));
     }
+    if (bool go = true; debugger && debugCommand(c, arg, go)) return go;
     if (c.empty()) {
       bool binds = false;
       Expr *x = parse(text, binds);
@@ -271,7 +332,7 @@ struct Repl {
         names = nullptr;
       } else force(v), print(v, false);
     } else if (c == ":q" || c == ":quit") return false;
-    else if (c == ":?" || c == ":help") fputs(help, stdout);
+    else if (c == ":?" || c == ":help") fputs(help, stdout), fputs(debugger ? debugHelp : "", stdout);
     else if (c == ":a" || c == ":add") {
       Value v;
       eval(arg, v), addAll(v);
@@ -349,7 +410,7 @@ struct Repl {
     if (dot == Str::npos) {
       for (auto &[k, v] : scope)
         if (startsWith(k, word)) r.push_back(k);
-      for (auto &[k, n] : baseStatic()->vars)
+      for (StaticEnv *s = around().first; s; s = s->up) for (auto &[k, n] : s->vars)
         if (const Str &s = symName(k); startsWith(s, word) && (!startsWith(s, "__") || startsWith(word, "__"))) r.push_back(s);
     } else try {
         Value v;
@@ -366,8 +427,8 @@ struct Repl {
 };
 }  // namespace
 
-int repl(const Strs &installables, bool fileOrExpr, const ReplHooks &h) {
-  Repl r(h);
+namespace {
+void talk(Repl &r, const Strs &first) {
   auto guard = [&](const std::function<void()> &f) {   // a Control-C from just before F counts
     try {
       f();
@@ -377,13 +438,10 @@ int repl(const Strs &installables, bool fileOrExpr, const ReplHooks &h) {
     interrupted = 0;
     fflush(stdout);
   };
-  struct sigaction a{};
+  struct sigaction a{}, was;
   a.sa_handler = [](int) { interrupted = 1; };
   a.sa_flags = SA_RESTART;
-  sigaction(SIGINT, &a, nullptr);
-  logMsg("Nix (nfcxx) 2.34.6\nType :? for help.");
-  Strs first = installables;
-  if (first.empty() && fileOrExpr) first = {""};
+  sigaction(SIGINT, &a, &was);
   for (auto &x : first) guard([&] { r.remember('i', x), r.load('i', x); });
   r.lines.complete = [&](const Str &w, bool f) {
     Strs l;
@@ -411,5 +469,38 @@ int repl(const Strs &installables, bool fileOrExpr, const ReplHooks &h) {
     text.clear();
     puts(""), fflush(stdout);
   }
-  return 0;
+  sigaction(SIGINT, &was, nullptr);
+}
+}  // namespace
+
+int repl(const Strs &installables, bool fileOrExpr, const ReplHooks &h) {
+  Repl r(h);
+  logMsg("Nix (nfcxx) 2.34.6\nType :? for help.");
+  return talk(r, installables.empty() && fileOrExpr ? Strs{""} : installables), 0;
+}
+
+const ReplHooks *debugHooks = nullptr;
+void debugStop(EvalError *e, const Str &why) {
+  if (!nixState().debugging || !debugHooks || interrupted) return;
+  if (e && nixState().tryDepth && conf.on("ignore-try")) return;
+  Repl r(*debugHooks);
+  r.debugger = true, r.error = e;
+  // what is shown, and first where it is, even if that has no text of its own
+  for (DebugFrame *f = nixState().debugTop; f; f = f->up)
+    if (!f->text.empty() || f == nixState().debugTop) r.frames.push_back(f);
+  if (r.frames.empty()) return;
+  if (e) logMsg("error: " + e->full());
+  if (!why.empty()) logMsg(why);
+  if (e && nixState().tryDepth) logMsg("\nThis exception occurred in a 'tryEval' call. Use '--ignore-try' to skip these.");
+  logMsg("\nNix (nfcxx) 2.34.6 debugger\nType :? for help.");
+  if (nixState().stepping) r.showFrame(0);
+  nixState().stepping = nixState().debugging = false;   // what is typed is not debugged
+  DebugFrame *top = nixState().debugTop;
+  talk(r, {});
+  nixState().debugTop = top;
+  if (!r.quit) return void(nixState().debugging = true);
+  nixState().stepping = false;
+  EvalError end = e ? EvalError(*e) : EvalError(why.empty() ? "the evaluation was ended in the debugger" : "breakpoint reached");
+  end.debugged = true;
+  throw end;
 }

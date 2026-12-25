@@ -1,9 +1,7 @@
 // nfcnix: "nfcxx nix ...", a user-space Nix for flakes (docs/notes/nix.md).
 #include <fcntl.h>
-#include <pthread.h>
 #include <signal.h>
 #include <sys/file.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -57,7 +55,8 @@ The store is in $NFCXX_NIX_STORE, or --store DIR, or ~/.local/share/nfcxx/nix. N
 )";
 
 struct Args {
-  Strs pos, command;
+  Strs pos, command, include;
+  Str logFormat;
   bool haveCommand = false;
   bool json = false, raw = false, noLink = false, printPaths = false, dryRun = false, rebuild = false, ignoreEnv = false, derivation = false, allSystems = false,
        legacy = false, recursive = false, closureSize = false, size = false, noBuild = false;
@@ -328,11 +327,32 @@ Str hostProgram(const Str &name) {
   return "";
 }
 
+Str evalStore;           // --eval-store
+bool buildDir = false;   // then "elsewhere" is a directory
+
 // --- commands ---
-void addToProfile(const Str &path) {
-  Profile p(A.profile);
-  PathLock lock(p.path);
-  p.add(path);
+// With --eval-store this process has the store of the evaluation. What runs a program goes on in the other: the same command there, for ARGS,
+// which are store paths, with the options that are about the environment.
+[[noreturn]] void thereInstead(const Str &cmd, const Strs &args, const Strs &last = {}) {
+  Strs a = toolIn(elsewhere);
+  a.push_back(cmd);
+  a.insert(a.end(), args.begin(), args.end());
+  if (A.ignoreEnv) a.push_back("--ignore-env");
+  for (auto &k : A.keep) a.insert(a.end(), {"--keep-env-var", k});
+  for (auto &k : A.unset) a.insert(a.end(), {"--unset-env-var", k});
+  for (auto &[k, v] : A.set) a.insert(a.end(), {"--set-env-var", k, v});
+  a.insert(a.end(), last.begin(), last.end());
+  leaveStore();
+  execInStore(a, environment());
+}
+void buildThere(const std::vector<Built> &bs) {
+  StrSet want;
+  for (auto &b : bs) want.merge(wantOf(b));
+  buildElsewhere(Strs(want.begin(), want.end()));
+}
+Str knownThere(const Str &path) {   // the evaluation has to know where it is
+  if (inStore(path)) return path;
+  throw Error("'--eval-store' does not work with '" + command + "' for a content-addressed derivation: only its build shows the path");
 }
 int cmdBuild() {
   std::vector<Built> bs;
@@ -343,9 +363,9 @@ int cmdBuild() {
   }
   const bool there = !elsewhere.empty();
   if (there) {
-    if (A.dryRun || A.rebuild) throw Error("'--dry-run' and '--rebuild' do not go with '--store " + elsewhere + "'");
+    if (A.dryRun || A.rebuild) throw Error(Str("'--dry-run' and '--rebuild' do not go with '--") + (buildDir ? "eval-store'" : "store " + elsewhere + "'"));
+    if (!A.profile.empty() && !buildDir) throw Error("'--profile' is for builds in a store in a directory");
     buildElsewhere(Strs(want.begin(), want.end()));
-    A.noLink = true;   // there is nothing here that it could name
   } else realise(want, {A.dryRun, A.rebuild});
   if (A.dryRun && !A.json) return 0;
   if (!A.dryRun && !there)
@@ -355,8 +375,12 @@ int cmdBuild() {
   for (auto &b : bs) {
     Str link = A.outLink + (n ? "-" + std::to_string(n) : "");
     if (!A.noLink && !A.dryRun) {
-      for (auto &[k, p] : b.outs) store.addRoot(link + (k == "out" ? "" : "-" + k), p);
-      if (!b.plain.empty()) store.addRoot(link, b.plain);
+      auto add = [&](const Str &name, const Str &p) {   // on another machine there is nothing that a link here could name
+        if (!there) store.addRoot(name, p);
+        else if (buildDir && !p.empty()) rootElsewhere(absPath(name), p);
+      };
+      for (auto &[k, p] : b.outs) add(link + (k == "out" ? "" : "-" + k), p);
+      if (!b.plain.empty()) add(link, b.plain);
     }
     n++;
     if (A.json) {
@@ -379,7 +403,7 @@ int cmdBuild() {
       if (!b.plain.empty()) all.push_back(b.plain);
     }
     if (all.size() != 1) throw Error("'--profile' requires that the arguments produce a single store path, but there are " + std::to_string(all.size()));
-    addToProfile(all[0]);
+    there ? profileElsewhere(absPath(A.profile), all[0]) : addToProfile(A.profile, all[0]);
   }
   return 0;
 }
@@ -452,16 +476,29 @@ const Strs appPrefixes{"apps.@.", "packages.@.", "legacyPackages.@."},
       if (!p) throw Error("app '" + i.attr + "' lacks attribute 'program'");
       CtxSet c;
       prog = coerceStr(*p, c, 0);
+      if (buildDir) {
+        buildPaths = [](const StrSet &w) { buildElsewhere(Strs(w.begin(), w.end())); };
+        StrSet plain;   // what is here already is not built, but the other store has to have it
+        for (auto &e : c)
+          if (store.valid(e)) plain.insert(e);
+        if (!plain.empty()) buildElsewhere(Strs(plain.begin(), plain.end()));
+      }
       prog = realiseCtx(c, prog);
     } else if (isDerivation(*i.v)) {
       Built b;
       b.drv = drvPathOf(*i.v);
       Str o = Str(forceStr(*member(*i.v, "outputName"), 0));
       b.outs[o] = "";
-      realise(wantOf(b)), paths(b);
+      if (buildDir) b.outs[o] = knownThere(store.outputPath(b.drv, o).value_or("")), buildThere({b});
+      else realise(wantOf(b)), paths(b);
       prog = b.outs[o] + "/bin/" + mainProgram(*i.v);
     } else throw Error("attribute '" + i.attr + "' is neither an app nor a package");
   } else throw Error("cannot run the store path '" + i.storePath + "'");
+  if (buildDir) {
+    Strs last{"--", knownThere(prog)};
+    last.insert(last.end(), args.begin(), args.end());
+    thereInstead("enter", {}, last);
+  }
   if (access(prog.c_str(), X_OK) != 0) throw Error("unable to execute '" + prog + "': " + strerror(errno));
   Strs a{prog};
   a.insert(a.end(), args.begin(), args.end());
@@ -470,7 +507,7 @@ const Strs appPrefixes{"apps.@.", "packages.@.", "legacyPackages.@."},
 int cmdRun() {
   Strs rest(A.pos.begin() + (A.pos.empty() ? 0 : 1), A.pos.end());
   rest.insert(rest.end(), A.command.begin(), A.command.end());
-  runItem(resolve(A.pos.empty() ? "." : A.pos[0], appPrefixes, appDefaults), rest);
+  runItem(resolve(A.pos.empty() ? (A.expr || A.file ? "" : ".") : A.pos[0], appPrefixes, appDefaults), rest);
 }
 int cmdBundle() {
   if (A.pos.size() > 1) throw Error("unexpected argument '" + A.pos[1] + "'");
@@ -533,6 +570,16 @@ int cmdShell() {
     bs.push_back(target(resolve(a, pkgPrefixes, pkgDefaults)));
     want.merge(wantOf(bs.back()));
   }
+  if (buildDir) {
+    buildThere(bs);
+    for (auto &b : bs) {
+      for (auto &[k, p] : b.outs) outs.push_back(knownThere(p));
+      if (!b.plain.empty()) outs.push_back(b.plain);
+    }
+    Strs last = A.command;
+    if (!last.empty()) last.insert(last.begin(), "--command");
+    thereInstead("shell", outs, last);
+  }
   realise(want);
   for (auto &b : bs) {
     for (auto &[k, p] : paths(b).outs) outs.push_back(p);
@@ -585,10 +632,40 @@ Str drvOf(const Item &i, bool build = false) {
   auto q = store.query(i.storePath);
   return q ? q->deriver : store.outputDeriver(i.storePath);
 }
+[[noreturn]] void developThere(const Str &drv) {
+  if (drv.empty()) throw Error("there is no derivation for '" + (A.pos.empty() ? Str(".") : A.pos[0]) + "' in the store of the evaluation");
+  buildElsewhere({drv});   // only copies it
+  Strs args{drv}, last;
+  for (auto &[name, dir] : A.redirects) {
+    Built b = target(resolve(name, shellPrefixes, shellDefaults));
+    buildThere({b});
+    if (!b.plain.empty()) b.outs[""] = b.plain;
+    for (auto &[k, p] : b.outs) args.insert(args.end(), {"--redirect", knownThere(p), dir});
+  }
+  if (!A.phase.empty()) args.insert(args.end(), {"--phase", A.phase});
+  if (!A.profile.empty()) args.insert(args.end(), {"--profile", A.profile});
+  if (A.json) args.push_back("--json");
+  if (!A.command.empty()) last = A.command, last.insert(last.begin(), "--command");
+  if (conf.bashPrompt) args.insert(args.end(), {"--option", "bash-prompt", *conf.bashPrompt});   // the flake may have set it
+  args.insert(args.end(), {"--option", "bash-prompt-prefix", conf.bashPromptPrefix, "--option", "bash-prompt-suffix", conf.bashPromptSuffix});
+  thereInstead(command, args, last);
+}
 Json developCall(const Str &what) {
   Item i = resolve(A.pos.empty() ? ((A.expr || A.file) ? "" : ".") : A.pos[0], shellPrefixes, shellDefaults);
   if (i.storePath.empty() && !isDerivation(*i.v)) throw Error((i.attr.empty() ? "the expression" : "'" + i.attr + "'") + " is not a derivation");
+  if (buildDir) developThere(drvOf(i));
   helperOps["buildCopy"] = buildCopy;
+  helperOps["buildInputs"] = [](const Json &q) {   // and the environment that the derivation gives
+    const Derivation d = store.readDrv(q.str("path"));
+    StrSet want;
+    for (auto &[p, outs] : d.inputDrvs)
+      for (auto &o : outs) want.insert(p + "!" + o);
+    realise(want);
+    Json r = Json::object();
+    r["builder"] = d.builder;
+    for (auto &[k, v] : d.env) r[k] = v;
+    return r;
+  };
   helperOps["derivation"] = [](const Json &q) {
     auto &d = store.readDrv(q.str("path"));
     Json r = Json::object(), env = Json::array(), outs = Json::object();
@@ -598,7 +675,7 @@ Json developCall(const Str &what) {
     r["name"] = d.name, r["builder"] = d.builder, r["env"] = env, r["json"] = d.env.count("__json") ? Json(d.env.at("__json")) : Json();
     return r;
   };
-  helperOps["addToProfile"] = [](const Json &q) { return addToProfile(q.str("path")), Json(); };
+  helperOps["addToProfile"] = [](const Json &q) { return addToProfile(A.profile, q.str("path")), Json(); };
   Json c = Json::object();
   c["drv"] = drvOf(i, true);
   c["prompt"] = conf.bashPrompt ? Json(*conf.bashPrompt) : Json(), c["promptPrefix"] = conf.bashPromptPrefix, c["promptSuffix"] = conf.bashPromptSuffix;
@@ -660,8 +737,7 @@ int cmdNixShell() {
   for (auto &a : r.get("command")->a) cmd.push_back(a.s);
   execInStore(cmd, env);
 }
-int cmdRepl() {
-  helperApart = true;   // Control-C is for the evaluation
+ReplHooks replHooks() {
   ReplHooks h;
   h.installable = [](const Str &s) { return resolve(s, pkgPrefixes, {"outputs"}).v; };
   h.autoCall = [](Value &v) { v = *autoCall(new Value(v)); };
@@ -672,7 +748,11 @@ int cmdRepl() {
   };
   h.drvPath = drvPathOf;
   h.forget = [] { openFlakes.clear(); };
-  return repl(A.pos, A.expr || A.file, h);
+  return h;
+}
+int cmdRepl() {
+  helperApart = true;   // Control-C is for the evaluation
+  return repl(A.pos, A.expr || A.file, replHooks());
 }
 int cmdPrintDevEnv() { return developCall("print-dev-env"), 0; }
 int cmdEnter() {
@@ -987,7 +1067,7 @@ int cmdFlake() {
   A.pos.erase(A.pos.begin());
   if (s == "show") return flakeShow();
   if (s == "metadata" || s == "info") return flakeMetadata();
-  if (s == "lock" || s == "update") A.lock.write = !A.noWriteLock;   // with --override-input too
+  if (s == "lock" || s == "update") A.lock.write = !A.noWriteLock, A.lock.strict = true;   // with --override-input too
   if (s == "lock") return lockArg(refArg()), 0;
   if (s == "clone") return flakeClone(refArg(), A.dest), 0;
   if (s == "prefetch-inputs") return flakePrefetchInputs(lockArg(refArg())), 0;
@@ -1069,7 +1149,7 @@ int cmdDerivation() {
   return 0;
 }
 int cmdLog() {
-  Item i = resolve(A.pos.empty() ? "." : A.pos[0], pkgPrefixes, pkgDefaults);
+  Item i = resolve(A.pos.empty() ? (A.expr || A.file) ? "" : "." : A.pos[0], pkgPrefixes, pkgDefaults);
   Str d = drvOf(i);
   if (!d.empty() && store.valid(d) && store.readDrv(d).needsResolve()) try {
       d = store.resolveDrv(d);   // which was built in its place
@@ -1077,7 +1157,7 @@ int cmdLog() {
     }
   Str l = d.empty() || !elsewhere.empty() ? "" : buildLog(d);
   if (l.empty() && !d.empty()) l = logElsewhere(d).value_or("");
-  if (l.empty()) throw Error("build log of '" + i.text + "' is not available");
+  if (l.empty()) throw Error("build log of '" + (i.text.empty() ? d : i.text) + "' is not available");
   fwrite(l.data(), 1, l.size(), stdout);
   return 0;
 }
@@ -1292,6 +1372,13 @@ void parseArgs(Strs in) {
       for (size_t k = f.size() - 1; k > 1; k--) in.insert(in.begin() + (long)i + 1, Str("-") + f[k]);
     }
     const Str a = in[i];
+    if (a == "--log-format") {
+      static const StrSet formats{"raw", "raw-with-logs", "internal-json", "bar", "bar-with-logs", "multiline", "multiline-with-logs"};
+      A.logFormat = val(a);
+      if (!formats.count(A.logFormat)) throw Error("option 'log-format' has an invalid value '" + A.logFormat + "'");
+      if (endsWith(A.logFormat, "-with-logs")) conf.printLogs = true, A.logFormat.resize(A.logFormat.size() - 10);
+      continue;
+    }
     if (command == "daemon" && daemonFlag(a)) continue;
     if (command == "nix-shell" && a.size() > 1 && a[0] == '-' && a != "--" && nixShellFlag(A.nixShell, a, val)) continue;
     if (oldCommand(command) && a.size() > 1 && a[0] == '-' && a != "--" && oldFlag(command, a, val)) continue;
@@ -1326,7 +1413,9 @@ void parseArgs(Strs in) {
       Str u = val(a);
       if (elsewhere = isRemoteUri(u) || isCache(u) ? u : ""; elsewhere.empty()) storeRoot = storeDirArg(u);
     } else if (a == "--eval-store") {
-      if (Str u = val(a); u != "auto") throw Error("'--eval-store " + u + "' is not supported: evaluations always use the store of this command");
+      const Str u = val(a);
+      if (isRemoteUri(u) || isCache(u)) throw Error("'--eval-store " + u + "' is not supported: it has to be a store in a directory");
+      evalStore = u == "auto" ? "" : storeDirArg(u);
     }
     else if (a == "--option") {
       Str k = val(a);
@@ -1441,9 +1530,15 @@ void parseArgs(Strs in) {
     else if (a == "--sri") A.hashFormat = "sri";
     else if (a == "--base16" || a == "--base32" || a == "--base64") A.hashFormat = a.substr(2);
     else if (a == "--format" || a == "--to") A.hashFormat = val(a);
+    else if (a == "--include" || a == "-I") A.include.push_back(val(a));
+    else if (a == "--repair") repairWanted = true;
+    else if (a == "--debugger") nixState().debugging = true;
+    else if (a == "--debug") verbosity = std::max(verbosity, 4);
+    else if (a == "--no-check-sigs" && command == "flake" && !A.pos.empty() && A.pos[0] == "archive") conf.requireSigs = false;
+    else if (conf.flag(a, [&](const Str &) { return val(a); })) {}
     else throw Error("unrecognised flag '" + a + "'");
   }
-  if (!A.profile.empty() && !StrSet{"build", "develop", "print-dev-env", "profile"}.count(command)) throw Error("unrecognised flag '--profile'");
+  if (!A.profile.empty() && !StrSet{"build", "develop", "print-dev-env", "profile", "copy"}.count(command)) throw Error("unrecognised flag '--profile'");
   if (command == "nix-shell") return;
   if (oldCommand(command)) {
     if (!A.command.empty()) A.pos.insert(A.pos.end(), A.command.begin(), A.command.end()), A.command.clear();   // after "--"
@@ -1460,15 +1555,28 @@ void parseArgs(Strs in) {
 }
 
 int dispatch() {
+  if (command != "daemon" && !serving) {
+    Str f = A.logFormat;
+    if (f.empty() && !oldCommand(command) && isatty(2) && getEnv("TERM", "dumb") != "dumb") f = "bar";
+    showProgress(f == "multiline" ? "bar" : f);
+  }
+  watchCalls();
+  if (nixState().debugging) {
+    static const ReplHooks hooks = replHooks();
+    debugHooks = &hooks;
+  }
   if (command == "daemon") return runDaemon(A.pos);
+  if (command == "store" && A.pos == Strs{"roots-daemon"}) return store.open(), rootsDaemon();
   store.open();
   int lock = open("/nix/var/nix/gc.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (lock < 0) sysErr("opening the garbage collector's lock");
+  if (command == "build" || command == "nix-build" || command == "develop" || command == "nix-shell" || command == "shell" || command == "run") makeRoom(lock);
   buildPaths = [](const StrSet &w) { realise(w); };
   if (!conf.pure || A.file || A.expr) {
     if (A.file) conf.pure = false;   // as in Nix, --file reads the file system
   }
   if (command == "repl") conf.pure = false;
+  if (!A.include.empty()) conf.include = A.include;
   if (command == "nix-shell") prepareNixShell();
   if (oldCommand(command)) conf.pure = O.pure.value_or(false), setSearchPath(O.include);
   makeBuiltins();
@@ -1522,8 +1630,10 @@ int main(int argc, char **argv) {
     Str home = getEnv("XDG_DATA_HOME", getEnv("HOME").empty() ? "" : getEnv("HOME") + "/.local/share");
     storeRoot = home + "/nfcxx/nix";
   }
+  if (in[0] == "nix-build")
+    if (auto i = std::find(in.begin(), in.end(), "--run-env"); i != in.end()) in.erase(i), in[0] = "nix-shell";
   try {
-    conf.load();
+    conf.load(), conf.loaded = true;
     if (in[0] == "nix-shell") nixShellScript(A.nixShell, in);
     const Str here = absPath(".");
     if (Str dir = nixScript(in); !dir.empty()) {   // its relative paths are from there, and what it runs is here
@@ -1533,6 +1643,10 @@ int main(int argc, char **argv) {
     parseArgs(in);
     if (!startDir.empty() && !A.outLink.empty() && A.outLink[0] != '/') A.outLink = here + "/" + A.outLink;
     storeRoot = absPath(storeRoot);
+    if (!evalStore.empty() && evalStore != storeRoot) {   // the evaluation has this store, and what it wants is done in the other
+      if (elsewhere.empty()) elsewhere = storeRoot, buildDir = true;
+      storeRoot = evalStore;
+    }
     if (inStore(storeRoot) || startsWith(storeRoot, "/nix/")) throw Error("the store directory may not be inside /nix");
     toolPath = readLink("/proc/self/exe");
     enterNamespace(argc, argv);
@@ -1541,17 +1655,14 @@ int main(int argc, char **argv) {
     return 1;
   }
   // the evaluator recurses deeply: it gets a stack of its own
-  void *stack = mmap(nullptr, evalStackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
-  pthread_attr_t at;
-  pthread_attr_init(&at);
-  if (stack == MAP_FAILED || pthread_attr_setstack(&at, stack, evalStackSize)) return logMsg("error: cannot allocate the evaluator's stack"), 1;
-  static int rc;
-  pthread_t t;
-  if (pthread_create(&t, &at, [](void *) -> void * {
-        rc = guarded(dispatch);
-        return nullptr;
-      }, nullptr)) return logMsg("error: cannot start the evaluator"), 1;
-  pthread_join(t, nullptr);
+  int rc = 1;
+  try {
+    Enter lang(nixState());
+    onEvalStack([&] { rc = guarded(dispatch), profileDone(); });
+  } catch (std::exception &e) {
+    logMsg(Str("error: ") + e.what());
+    rc = 1;
+  }
   helperEnd();
   fflush(stdout);
   _exit(rc);
