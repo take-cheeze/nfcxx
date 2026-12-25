@@ -101,6 +101,21 @@ The 32 sentences, one at a time, client on the board (2026-12-24, 100 Mbit/s lin
 | draft heads, `--no-drafts` | 0.073 s | 1.00 | 13.7 |
 | draft heads | 0.073-0.074 s | 1.78 | **24.1-24.3** |
 
+Heads that also see the tokens known so far (2026-12-25; `medusa_train.py train --k 3 --blocks 2 --cond 256 --chain --dropout 0.2`,
+about 35 minutes on an 8 GB GPU, then `--draft-heads` with `--draft-k 3`): head 1 sees the token just chosen, heads 2 and 3 also the
+best guesses before theirs. Each takes its own sweep of the LM head, over the 32,768 tokens translations use most. Both builds on
+one worker, whose passes were slower for both than in the table above:
+
+| heads | texts | per pass | tokens a pass | tokens/s |
+|---|---|---|---|---|
+| two, hidden state only | the 32 sentences | 0.0796 s | 1.78 | 22.3 |
+| three, chained | the 32 sentences | 0.0812 s | 1.92 | **23.7** |
+| two, hidden state only | 44 held-out texts | 0.0803 s | 1.61 | 20.0 |
+| three, chained | 44 held-out texts | 0.0814 s | 1.72 | **21.1** |
+
+On the worker of the table above the chained heads ran at 24.7-24.8 tokens/s. The held-out texts are in neither heads' training
+data. 43 of the 44 outputs are the same in both builds; for the other one, the chained build gives its own `--no-drafts` output.
+
 With the prompts' passes counted: 11.6-11.9 tokens/s before, 18.5-18.8 with drafts. All 313 output tokens are the same in every
 run. These rates leave out the prompt, so they do not compare with the 10.8 above. `test_draft_tree.py` checks the tree, the
 masks and the slot reuse on the host with a stand-in model.

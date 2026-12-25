@@ -758,6 +758,14 @@ module UopGen
           idx = vals[node.inputs[1]] || graph_input.call(node.inputs[1])
           raise Error, "#{node.name}: Gather indices #{idx&.dtype}: int64 needed" unless idx && idx.dtype == :i64
           raise Error, "#{node.name}: Gather over axis #{node["axis"]}: only 0" unless (node["axis"] || 0).zero?
+          if (t1 = inits[node.inputs[0]]) && t1.dtype == OM::FLOAT && t1.dims.size == 1 # a list of numbers (token ids) looked up
+            tab = f32.call(node.inputs[0])
+            y = dest.call(oname, idx.dims, ni)
+            nm, src, nt = OPS.gather_floats(idx.n, tab.n)
+            call.call(nm, src, [y.arg, tab.arg, idx.arg], nt)
+            vals[oname] = y
+            next
+          end
           raise Error, "#{node.name}: Gather of a table not from an int8 DequantizeLinear" unless tab.is_a?(Array) && tab[0] == :dq_rows
 
           _, q, sc = tab

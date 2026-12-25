@@ -119,6 +119,8 @@ def shared_prefix(prompts, rows):
 # heads' guesses on its path, (r1, r2) = the second head's r2-th best guess after the first head's r1-th best. In the order they
 # are worth a row, chosen on held-out translations (docs in README.md); a pass takes as many as it has rows left.
 DRAFT_TREE = [(0,), (0, 0), (1,), (2,), (3,), (0, 1), (1, 0)]
+# for three heads trained with --chain, where a head sees the best guesses of the heads before it: only those have children
+CHAIN_TREE = [(0,), (0, 0), (1,), (2,), (0, 0, 0), (0, 1), (3,)]
 
 
 def draft_tree(guesses, room, tree=DRAFT_TREE):
@@ -201,7 +203,7 @@ class TreeDecoder:
         while out[-1] not in eos and len(out) < max_new:
             room = min(self.rows, self.cache_len - len(self.slots), max_new - len(out)) - 1
             assert room >= 0, "the sequence does not fit the cache"
-            tokens, parents = draft_tree(ids[1:, last], room, self.tree)
+            tokens, parents = draft_tree(ids[1:, last], room, CHAIN_TREE if len(ids) == 4 and self.tree is DRAFT_TREE else self.tree)
             tokens, parents = [out[-1]] + tokens, [-1] + parents
             ids, slots = self.feed(tokens, parents)
             self.passes += 1

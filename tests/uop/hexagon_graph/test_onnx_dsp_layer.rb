@@ -265,14 +265,19 @@ gcap = OD.capture(gm)[0]
 gw = gcap.regions.select(&:data)
 check(gw.map(&:bytes) == [tab_q, tab_s] && gw.all? { |r| r.nbytes == r.bytes.bytesize }, "Gather's int8 table and scales as weight regions")
 
-# a norm over more than the L2 keeps fetches its rows ahead
+# a list of floats (the draft heads' token ids) looked up by index, and a norm over more than the L2 keeps, which fetches ahead
+lst = OM::Model.new(9, { "" => 23 }, OM::Graph.new("g", [OM::Node.new("Gather", "", "ga", %w[ids i], ["y"], { "axis" => 0 })],
+                                                   { "ids" => OM::Tensor.new("ids", OM::FLOAT, [300], (0...300).map { |i| 3.0 * i }.pack("e*")) },
+                                                   [OM::Value.new("i", OM::INT64, [8, 4])], [OM::Value.new("y", OM::FLOAT, [8, 4])], {}))
+lc = OD.capture(lst)[0].calls
+check(lc.map(&:name).any? { |n| n.start_with?("nx_gather_32of300") }, "Gather from a float list: #{lc.map(&:name)}")
 ahead = "if (u == lo) __asm__ volatile(\"l2fetch"
 big = [OD::OPS.rms_norm(64, 2560, 1e-6), OD::OPS.rms_norm(1536, 128, 1e-6)]
 check(big.all? { |_, src, _| src.include?(ahead) } && !OD::OPS.rms_norm(8, 2560, 1e-6)[1].include?(ahead),
       "norms over more than 256 KB fetch their rows ahead, small ones do not")
 if (cc = ENV["CLANG"])
   Dir.mktmpdir do |d|
-    big.map { |b| b[1] }.select { |s| s.include?("void nx_") }.each_with_index do |src, i|
+    [*lc.map(&:src), *big.map { |b| b[1] }].select { |s| s.include?("void nx_") }.each_with_index do |src, i|
       File.write(f = File.join(d, "k#{i}.c"), DG.body(src))
       check(system(cc, "--target=hexagon", "-mcpu=hexagonv68", "-mhvx=v68", "-mhvx-length=128b", "-O2", "-ffreestanding", "-Werror",
                    "-Wno-unused-function", "-c", f, "-o", "#{f}.o"), "kernel #{src[/void (nx_\w+)/, 1]} compiles with #{cc}")

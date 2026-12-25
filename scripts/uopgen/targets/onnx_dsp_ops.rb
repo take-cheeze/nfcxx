@@ -999,6 +999,12 @@ module UopGen
     # v68's qf32 add / subtract and the conversion back to IEEE are not exact: x + 0 comes back a unit in the last place off
     # (-1 -> -0.9999999, 1 -> 1.0000001), and truncation would then turn -1 (a padding row's position) into 0 and a token id
     # 59581 into 59580. So a value within 8 units in the last place of an integer is that integer; others truncate.
+    # Gather of single floats from a list of nrow (indices clamped to it, as above)
+    def self.gather_floats(nidx, nrow)
+      unit = "long long i = data2_#{nidx}[u];\ndata0_#{nidx}[u] = data1_#{nrow}[i < 0 ? 0 : i >= #{nrow} ? #{nrow - 1} : i];"
+      kernel("nx_gather_#{nidx}of#{nrow}", [["float", nidx], ["float", nrow], ["long long", nidx]], nidx, unit)
+    end
+
     def self.cast_f32_i64(n)
       kernel("nx_cast_i64_#{n}", [["long long", n], ["float", n]], n, <<~C.chomp)
         const float x = data1_#{n}[u], r = __builtin_rintf(x);
