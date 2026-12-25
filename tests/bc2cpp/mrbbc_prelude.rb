@@ -28,7 +28,7 @@ def check(program, dir)
   %w[8 4].product([nil, '1']).each do |value, threshold|
     exe = File.join(dir, "#{name}-#{value}")
     ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value) unless File.exist?(exe)
-    out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
+    out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold, 'MRBBC_TEST_RUBY' => RbConfig.ruby }, exe)
     raise "layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected
   end.size
 end
