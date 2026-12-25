@@ -469,6 +469,14 @@ jobs:
             tests/target/run.sh
           fi
 
+      # The Metal and Core ML back ends of nfcuop (docs/notes/uop-metal.md, uop-coreml.md), with the system's compiler. What the
+      # runner's machine lacks (a GPU of family Apple7, a Neural Engine) is skipped, and said so.
+      - name: nfcuop on Metal and Core ML
+        if: matrix.backend == 'pathb'
+        run: |
+          tests/uop/metal/run.sh
+          tests/uop/coreml/run.sh
+
       # The Path B probe (how far Path B gets on macOS arm64; PRs 877 and 883) on the EDG, QBE and harness restored above: it
       # was its own job, which built all three from scratch. It runs when the Path B selection (pathb-changes) sees a Path B
       # change and does not gate (continue-on-error). NFCXX_BACKEND is unset, as in that job: the default driver run records

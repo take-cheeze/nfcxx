@@ -151,7 +151,8 @@ end
 macos = ->(event, paths, full = true, lines = []) { CiScope.macos?(event, paths, full) { lines } }
 %w[3rd/edg 3rd/qbe scripts/setup-qbe.sh scripts/qbe-amd64.patch scripts/nfcxx-host-libs.rb scripts/pathb-ldrt.rb
    be/nfcxx_ldrt.c nfcxx tests/run.sh tests/lib/run.sh tests/c/a.c
-   tools/pathb-cg/a64-isel.cpp tests/pathb-cg/apple/abi.cpp].each do |path|
+   tools/pathb-cg/a64-isel.cpp tests/pathb-cg/apple/abi.cpp lib/uop/nfcuop_metal.cpp lib/uop/nfcuop_objc.hpp
+   tests/uop/coreml/run.sh tests/uop/device_cases.hpp].each do |path|
   check.call("macOS on a pull request: #{path}") { macos.call('pull_request', ['docs/a.md', path]) }
 end
 %w[scripts/pathb-borrowck.rb be/nfcxx_ir.c lib/uop/a.cpp tests/cases/a.cpp scripts/setup-mruby.rb nfcc/driver.c

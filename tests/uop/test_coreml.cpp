@@ -1,0 +1,179 @@
+// nfcuop Core ML rendering (nfcuop_coreml.hpp): the cases of device_cases.hpp against the interpreter, in Float32 on the CPU and in
+// Float16 on the units of the ANE; then graphs large enough for Core ML to place them on the ANE, where each must really run (plan())
+// and agree with the interpreter; and what is refused. The rendering is checked anywhere, the runs on macOS 14.4 and later.
+//   test_coreml bench    also times a matmul with constant weights on each compute unit
+#include <cstdio>
+#include <cstring>
+#include <functional>
+
+#include "device_cases.hpp"
+#include "nfcuop_coreml.hpp"
+
+using namespace nfcuop;
+using namespace device_cases;
+using Units = CoreMLModule::Units;
+
+static int checks = 0, failed = 0;
+static void check(bool ok, const std::string& what) {
+  checks++;
+  if (!ok) { failed++; std::printf("FAIL %s\n", what.c_str()); }
+}
+
+// The cases outside what the header says is rendered.
+static bool refused(const std::string& l) {
+  for (const char* k : {"acosh", "asinh", "atan2", "expm1", "log1p", "i32 idiv", "i32 mod", "i32 and", "i32 or", "i32 xor", "i32 shl", "i32 shr",
+                        "i8 arithmetic", "i64 add", "i64 mul", "i64 idiv", "i64 mod", "const root"})
+    if (l == k) return true;
+  return false;
+}
+
+static void run_case(const Case& c, bool here) {
+  for (const bool fp16 : {false, true}) {
+    const std::string who = c.label + (fp16 ? " (fp16)" : " (fp32)");
+    CoreMLOptions o;
+    o.fp16 = fp16;
+    CoreMLProgram p;
+    try {
+      p = render_coreml(c.roots, o);
+    } catch (const Error& e) {
+      check(refused(c.label), who + ": " + e.what());
+      continue;
+    }
+    check(!refused(c.label), who + ": not refused");
+    if (c.matmuls > 0) check(p.matmuls == c.matmuls, who + ": " + std::to_string(p.matmuls) + " matmuls");
+    if (!here || c.label == "max nan") continue;   // (unspecified in Core ML)
+    if (fp16 && c.label == "elementwise and max") continue;   // its max skips NaN
+    try {
+      const auto m = CoreMLModule::build(p, fp16 ? Units::CPUAndANE : Units::CPUOnly);
+      const std::vector<Array> got = m->run(c.feeds);
+      for (size_t k = 0; k < got.size(); k++) {
+        const Array ref = evaluate_array(c.roots[k], c.feeds);
+        const double err = rel_err(got[k], ref);
+        check(got[k].shape == ref.shape && err <= (fp16 ? 1e-2 : c.kind == Exact ? 1e-6 : 1e-5), who + " output " + std::to_string(k) + ": relative error " + std::to_string(err));
+      }
+    } catch (const Error& e) {
+      check(false, who + ": " + e.what());
+    }
+  }
+}
+
+// f(r, q) of two [N, N] products r = x @ w and q = w @ x, which bring the graph to the ANE; w is fed, or constant weights. At most
+// 1% of the elements may be off by more than tol: a comparison of numbers that Float16 makes equal goes either way.
+static void on_ane(const char* label, const char* op, double tol, const std::function<const UOp*(Graph&, const UOp*, const UOp*, const UOp*)>& f) {
+  const int64_t N = 512;
+  static const Array xa = random_array({N, N}, 3), wa = random_array({N, N}, 4, .05);
+  auto product = [&](const Array& a, const Array& b) {   // the interpreter takes minutes for these
+    std::vector<double> z(static_cast<size_t>(N * N), 0);
+    for (int64_t i = 0; i < N; i++)
+      for (int64_t k = 0; k < N; k++)
+        for (int64_t j = 0; j < N; j++) z[static_cast<size_t>(i * N + j)] += a.data[static_cast<size_t>(i * N + k)].f * b.data[static_cast<size_t>(k * N + j)].f;
+    return Array::from_doubles(DType::Float32, {N, N}, z);
+  };
+  static const Array ra = product(xa, wa), qa = product(wa, xa);
+  for (const bool weights : {false, true}) {
+    const std::string who = std::string("on the ANE: ") + label + (weights ? " (weights)" : "");
+    try {
+      Graph g;
+      auto mm = [&](const UOp* a, const UOp* b) {
+        const Shape s{N, N, N};
+        return g.reshape(g.reduce_sum(g.mul(g.expand(g.reshape(a, {N, N, 1}), s), g.expand(g.reshape(b, {1, N, N}), s)), {1}), {N, N});
+      };
+      const UOp *x = g.var("x", DType::Float32, {N, N}), *w = g.var("w", DType::Float32, {N, N});
+      const UOp* root = f(g, mm(x, w), mm(w, x), w);
+      const Array ref = evaluate_array(f(g, g.var("r", DType::Float32, {N, N}), g.var("q", DType::Float32, {N, N}), w), {{"r", ra}, {"q", qa}, {"w", wa}});
+      CoreMLOptions o;
+      if (weights) o.weights["w"] = wa;
+      const auto m = CoreMLModule::build(render_coreml({root}, o));
+      const Array got = m->run({{"x", xa}, {"w", wa}})[0];
+      bool placed = false;
+      std::string where;
+      for (const auto& pl : m->plan())
+        if (pl.op == op || pl.op == std::string("ios16.") + op) { placed |= pl.device == "ANE"; where += " " + pl.device; }
+      check(placed, who + ": " + op + " is planned on" + (where.empty() ? " nothing" : where));
+      size_t bad = 0;
+      for (size_t i = 0; i < ref.data.size(); i++) bad += !(std::fabs(got.data[i].f - ref.data[i].f) <= tol * (1 + std::fabs(ref.data[i].f)));
+      check(got.shape == ref.shape && bad * 100 <= ref.data.size(), who + ": " + std::to_string(bad) + " of " + std::to_string(ref.data.size()) + " elements are wrong");
+    } catch (const Error& e) {
+      check(false, who + ": " + e.what());
+    }
+  }
+}
+
+int main(int argc, char** argv) {
+  std::string why;
+  bool ane = false;
+  const bool here = coreml_available(&why, &ane);
+  Graph g;
+  for (const Case& c : op_cases(g)) run_case(c, here);
+  std::deque<ut::Session> ss;
+  for (const Case& c : net_cases(ss)) run_case(c, here);
+
+  bool threw = false;
+  try { render_coreml({g.neg(g.var("six", DType::Float32, {2, 2, 2, 2, 2, 2}))}); } catch (const Error&) { threw = true; }
+  check(threw, "6 dimensions are refused");
+  threw = false;
+  CoreMLOptions wrong;
+  wrong.weights["none"] = random_array({2}, 1);
+  try { render_coreml({g.neg(g.var("x", DType::Float32, {8}))}, wrong); } catch (const Error&) { threw = true; }
+  check(threw, "weights without a variable are refused");
+
+  if (ane) {
+    using G = Graph;
+    using U = const UOp*;
+    auto c = [](G& g, U like, double v) { return g.fconst(DType::Float32, v, like->shape); };
+    auto num = [](G& g, U b) { return g.cast(b, DType::Float32); };
+    on_ane("r", "matmul", 1e-2, [&](G&, U r, U, U) { return r; });
+    // the ANE compiler computes less(constant, y) as less(y, constant)
+    on_ane("0 < r", "greater", 1e-2, [&](G& g, U r, U, U) { return num(g, g.cmplt(c(g, r, 0), r)); });
+    on_ane("r < 0", "less", 1e-2, [&](G& g, U r, U, U) { return num(g, g.cmplt(r, c(g, r, 0))); });
+    on_ane("r < q", "less", 1e-2, [&](G& g, U r, U q, U) { return num(g, g.cmplt(r, q)); });
+    on_ane("where(0 < r, r, 0)", "select", 1e-2, [&](G& g, U r, U, U) { return g.where(g.cmplt(c(g, r, 0), r), r, c(g, r, 0)); });
+    on_ane("where(w < r, r, q)", "select", 1e-2, [&](G& g, U r, U q, U w) { return g.where(g.cmplt(w, r), r, q); });
+    on_ane("where(2 w < r, r, q)", "select", 1e-2, [&](G& g, U r, U q, U w) { return g.where(g.cmplt(g.add(w, w), r), r, q); });
+    on_ane("round(r) != 1", "not_equal", 1e-2, [&](G& g, U r, U, U) { return num(g, g.cmpne(g.round(r), c(g, r, 1))); });
+    on_ane("2 - r", "sub", 1e-2, [&](G& g, U r, U, U) { return g.sub(c(g, r, 2), r); });
+    on_ane("w - r", "sub", 1e-2, [&](G& g, U r, U, U w) { return g.sub(w, r); });
+    on_ane("2 / (3 + r^2)", "real_div", 1e-2, [&](G& g, U r, U, U) { return g.fdiv(c(g, r, 2), g.add(c(g, r, 3), g.mul(r, r))); });
+    on_ane("w / (3 + r^2)", "real_div", 1e-2, [&](G& g, U r, U, U w) { return g.fdiv(w, g.add(c(g, r, 3), g.mul(r, r))); });
+    on_ane("max(r, 0)", "maximum", 1e-2, [&](G& g, U r, U, U) { return g.max(r, c(g, r, 0)); });
+    on_ane("exp2", "exp2", 1e-2, [&](G& g, U r, U, U) { return g.exp2(r); });
+    on_ane("sin", "sin", 1e-2, [&](G& g, U r, U, U) { return g.alu(Op::Sin, {r}); });
+    on_ane("atan", "atan", 3e-2, [&](G& g, U r, U, U) { return g.alu(Op::Atan, {r}); });
+    on_ane("round", "round", 1e-2, [&](G& g, U r, U, U) { return g.round(r); });
+    on_ane("sqrt", "sqrt", 1e-2, [&](G& g, U r, U, U) { return g.sqrt(g.mul(r, r)); });
+    on_ane("log2", "log", 1e-2, [&](G& g, U r, U, U) { return g.alu(Op::Log2, {g.add(g.mul(r, r), c(g, r, 0.1))}); });
+    on_ane("sum", "reduce_sum", 5e-2,   // 512 terms of both signs, which cancel
+            [&](G& g, U r, U, U) { return g.reduce_sum(r, {1}); });
+    on_ane("max of rows", "reduce_max", 1e-2, [&](G& g, U r, U, U) { return g.reduce_max(r, {1}); });
+    on_ane("pad", "pad", 1e-2, [&](G& g, U r, U, U) { return g.pad(r, {1, 2}, {3, 4}); });
+    on_ane("flip", "reverse", 1e-2, [&](G& g, U r, U, U) { return g.flip(r, {0, 1}); });
+    on_ane("shrink", "slice_by_size", 1e-2, [&](G& g, U r, U, U) { return g.shrink(r, {3, 5}, {501, 500}); });
+    on_ane("softmax", "exp2", 1e-2, [&](G& g, U r, U, U) {
+      U e = g.exp2(g.sub(r, g.expand(g.reduce_max(r, {1}), r->shape)));
+      return g.fdiv(e, g.expand(g.reduce_sum(e, {1}), r->shape));
+    });
+  }
+
+  if (ane && argc > 1 && !std::strcmp(argv[1], "bench")) {
+    const struct { const char* name; Units u; } units[] = {{"CPU", Units::CPUOnly}, {"CPU+GPU", Units::CPUAndGPU}, {"CPU+ANE", Units::CPUAndANE}};
+    for (const int64_t N : {512, 1024, 2048}) {
+      ut::Session s;
+      CoreMLOptions o;
+      o.weights["w"] = random_array({N, N}, 2, .05);
+      const CoreMLProgram p = render_coreml({ut::matmul(s.placeholder("x", {N, N}), s.placeholder("w", {N, N})).uop()}, o);
+      for (const auto& u : units) {
+        const auto m = CoreMLModule::build(p, u.u);
+        m->run({{"x", random_array({N, N}, 1)}});
+        const double ms = m->time_ms(20);
+        std::string where;
+        for (const auto& pl : m->plan()) if (pl.op.find("matmul") != std::string::npos) where = pl.device;
+        std::printf("matmul %lld, %s: %.2f ms, %.2f TFLOPS (the matmul on the %s)\n", static_cast<long long>(N), u.name, ms,
+                    2.0 * static_cast<double>(N * N * N) / ms / 1e9, where.c_str());
+      }
+    }
+  }
+  if (!here) std::printf("SKIP the Core ML runs: %s\n", why.c_str());
+  else if (!ane) std::printf("SKIP the ANE runs: no Neural Engine here\n");
+  std::printf("test_coreml: %d checks, %d failed\n", checks, failed);
+  return failed ? 1 : 0;
+}

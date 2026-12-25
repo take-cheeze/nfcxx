@@ -31,6 +31,7 @@ module CiScope
     scripts/(?:nfcxx-(?:body|host-cflags|host-libs|gcc-plan|freestanding|freestanding-setup)|gcc-cc|host-sys|
       pathb-(?:ldrt|x87-thunks))\.rb\z|
     tools/pathb-cg/a64|tests/pathb-cg/apple|
+    lib/uop/nfcuop_(?:metal|coreml|ane|objc|raw)\.|tests/uop/(?:metal/|coreml/|test_metal|test_coreml|test_ane|device_cases)|
     tests/(?:run\.sh\z|(?:builtins|trace|c|cxx-driver|lib|target)/))}nx
   # Elsewhere in what the job reads, a changed line that names macOS (the Mach-O branch of an emitter, the job itself).
   MACOS_WORD = /darwin|macos|__APPLE__|mach-o/in
