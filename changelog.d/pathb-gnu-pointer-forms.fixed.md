@@ -1,0 +1,1 @@
+- Path B compiles GNU C's forward declarations of parameters, repeated `__extension__` and `int += pointer`, and GNU C++'s `++` and `--` on `void *`; an explicit specialization no longer gets the `declare variant` of its template.

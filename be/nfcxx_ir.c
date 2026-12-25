@@ -2994,6 +2994,7 @@ static char *ir_size_operand(a_type_ptr t)
 /* The SIZE field of index and pdiff: a number, or a register when the element type is a VLA type. */
 static char *ir_size_text(a_type_ptr t)
 {
+  if (ir_is_void(t) || skip_typerefs(t)->kind == tk_routine) return ir_dup("1");      /* GNU arithmetic on such pointers */
   if (!ir_type_is_variable(t)) return ir_fmt("%llu", ir_size_of(t));
   return ir_size_operand(t);
 }
@@ -4747,7 +4748,10 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
       return want_addr ? lhs : ir_mk_value(lhs.s, lhs.t);
     }
     if ((base == eok_padd || base == eok_psubtract) && ir_is_i128(rhs.t)) rhs = ir_mk_value(ir_i128_count(rhs), ir_i64_type(0));
-    if (base == eok_padd || base == eok_psubtract) {
+    if (base == eok_padd && !ir_is_pointer(lhs.t) && ir_is_pointer(rhs.t)) {      /* GNU C: `int += pointer` is the integer of the pointer sum */
+      nv = ir_ptr_add(rhs.s, ir_conv_num(cur, ir_i64_type(0)).s, rhs.t, skip_typerefs(rhs.t)->variant.pointer.type);
+      nv = ir_is_bool(lhs.t) ? ir_mk_value(ir_to_bool(nv), lhs.t) : ir_conv_num(ir_mk_value(ir_let("long", ir_fmt("(p2i long %s)", nv.s)), ir_i64_type(0)), lhs.t);
+    } else if (base == eok_padd || base == eok_psubtract) {
       char *idx = rhs.s;
       a_type_ptr elem = skip_typerefs(lhs.t)->variant.pointer.type;
       if (base == eok_psubtract) idx = ir_neg_index(rhs);
