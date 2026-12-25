@@ -349,8 +349,14 @@ module PathbLtoCuda
     [*cmd[0...at], *objs, *cmd[at..]]
   end
 
-  # nvcc's device link (--dlink): the object alone
+  # nvcc's device link (--dlink): the object alone. --link-args FILE DIR CMD...: add(CMD, DIR) for scripts/gcc-cc.rb, written
+  # to FILE with a NUL after each word.
   def main(argv)
+    if argv.first == "--link-args" && argv.size > 3
+      cmd = add(argv.drop(3), argv[2]) or return 1
+      File.binwrite(argv[1], cmd.map { |a| "#{a}\0" }.join)
+      return 0
+    end
     unless argv.first == "--dlink" && (at = argv.index("-o")) && argv[at + 1]
       warn("usage: pathb-lto-cuda.rb --dlink -o OUT.o FILE.o|LIB.a|-lNAME|-LDIR...")
       return 2

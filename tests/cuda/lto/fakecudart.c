@@ -26,4 +26,6 @@ int cudaMemcpy(void *d, const void *s, size_t n, int k) { return 0; }
 int cudaMemcpyAsync(void *d, const void *s, size_t n, int k, void *q) { return 0; }
 int cudaMemset(void *d, int v, size_t n) { return 0; }
 int cudaDeviceSynchronize(void) { return 0; }
+int cudaGetLastError(void) { return 0; }
+int cudaPeekAtLastError(void) { return 0; }
 const char *cudaGetErrorString(int e) { return "error"; }
