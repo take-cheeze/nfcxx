@@ -703,9 +703,13 @@ bool refers_to_process(const char* from, const char* to)
     return false;
 }
 
+// Set for the process that prepares an image a second time: it writes the image and compiles nothing.
+const char AGAIN[] = "NFCXX_MRUSTC_SNAPSHOT_AGAIN";
+
 // Write the current state to `path`. Runs in a forked child, which sees a frozen copy.
+// `refused`: the state has what looks like an address of this process.
 bool save(const char* path, const char* tmp, uint64_t entry, uint64_t key, const Stamp& exe,
-          const std::vector<std::pair<std::string, Stamp>>& files)
+          const std::vector<std::pair<std::string, Stamp>>& files, bool& refused)
 {
     std::string records;
     for (const auto& f : files) {
@@ -735,12 +739,16 @@ bool save(const char* path, const char* tmp, uint64_t entry, uint64_t key, const
 
     // An image must stand on its own. A pointer out of it would dangle in the next process,
     // so a compiler change that introduces one costs the speedup, not correctness.
+    // (Not each is one. The padding of a copied object keeps what the stack had there, and the upper half of an old stack
+    // address with a 0 or a float below it is 0x7ffc00000000 or 0x7ffc3f800000: when the kernel puts the stack beside one of
+    // these, about once in a thousand processes, it is in the range. Another process has another stack, see __wrap_main.)
     if (refers_to_process(nfcxx_snapshot_data_begin, nfcxx_snapshot_data_end) ||
         refers_to_process(nfcxx_snapshot_bss_begin, nfcxx_snapshot_bss_end) ||
         refers_to_process(heap.base, heap.top)) {
         const char msg[] = "mrustc-snapshot: the prepared state refers to this process, no image written\n";
         ssize_t n = write(2, msg, sizeof msg - 1);
         (void)n;
+        refused = true;
         return false;
     }
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
@@ -885,10 +893,16 @@ extern "C" int __wrap_main(int argc, char** argv)
             usable = usable && snprintf(probe, sizeof probe, "%s/%s", req.dir, name) < int(sizeof probe) &&
                      !access(probe, R_OK);
     }
+    const bool again = getenv(AGAIN) != nullptr;
+    if (again && !usable)
+        return 1;
     if (usable) {
         entry = state_hash();
         const bool restored = restore(path, entry, key, exe);
-        report(restored ? "restored" : "prepared", path);
+        if (again && restored)
+            return 0;   // (another build has made it)
+        if (!again)
+            report(restored ? "restored" : "prepared", path);
         if (!restored) {
             // Run main up to the parser with only the arguments the libraries depend on.
             const time_t started = time(nullptr);
@@ -949,13 +963,20 @@ extern "C" int __wrap_main(int argc, char** argv)
                         dup2(null, fd);
                     for (int fd = 3; fd < 256; fd++)
                         close(fd);
-                    _exit(save(path, tmp, entry, key, exe, files) ? 0 : 1);
+                    bool refused = false;
+                    if (save(path, tmp, entry, key, exe, files, refused))
+                        _exit(0);
+                    if (refused && !again && !setenv(AGAIN, "1", 1))
+                        execv("/proc/self/exe", argv);
+                    _exit(1);
                 }
                 if (child > 0 && wait) {
                     int status;
                     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
                 }
             }
+            if (again)
+                _exit(0);
         }
         pass = Pass::Compile;
         instance_cache(path, restored, exe, entry, argc, argv);

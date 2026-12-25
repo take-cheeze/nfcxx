@@ -145,6 +145,20 @@ cmp -s "$tmp/ref.mir" "$tmp/snap.mir" || fail "changed library: MIR differs"
 compile mrustc-snapshot "$tmp/libs" "$tmp/snap" "$src" && [ "$(how)" = restored ] || fail "changed library, again: $(how)"
 ok "changed library"
 
+# The state that is saved has halves of old stack addresses in it (0x7ffc00000000, and 0x7ffc3f800000 with a float below).
+# A process whose stack is beside one of them takes it for an address of its own and must not write the image: another one does.
+"${CC:-cc}" -O1 -o stack-at "$root/tests/mrustc/stack-at.c"
+compile mrustc "$std" "$tmp/ref" "$src"
+for low in 0 3f800000; do
+  export NFCXX_MRUSTC_SNAPSHOT_DIR=$tmp/images-$low
+  ./stack-at $low "$bin/mrustc-snapshot" "$src" -o "$tmp/snap" -L "$std" --edition 2021 -C codegen-type=monomir >/dev/null 2>snap.stderr ||
+    fail "stack at $low: exit $?"
+  [ "$(how)" = prepared ] && cmp -s "$tmp/ref.mir" "$tmp/snap.mir" || fail "stack at $low: $(how)"
+  # (if the first process is never refused any more, this case has nothing to show)
+  grep -q 'the prepared state refers to this process' snap.stderr || fail "stack at $low: not refused"
+  same "an image after a stack at $low" restored "$src"
+done
+
 # The driver uses the snapshot compiler by default, and the program runs.
 unset NFCXX_MRUSTC_SNAPSHOT_DIR
 export NFCXX_MRUSTC_SNAPSHOT_DIR=$tmp/images
