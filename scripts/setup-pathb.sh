@@ -109,6 +109,42 @@ edit.call("preproc.c", [
   [/(?<=pp_dir_string_buffer\);\n)(?=#if DEBUG\n      if \(db_flag_is_set\("pragma_string"\)\) \{\n        fprintf\(f_debug, "pp-token pragma string)/,
    "      if (nfcxx_openmp_on() && pkdp->kind == (a_pragma_kind)pk_unrecognized)\n" \
    "        nfcxx_omp_retext(id_pos->seq, id_pos->column, ppp->pragma_text);\n", 1]])
+# `[[omp::directive(...)]]` is a pragma on the token after it, and `__has_attribute` knows it
+edit.call("lexical.c", [
+  [%(#include "ms_metadata.h"\n), %(#include "ms_metadata.h"\n#define NFCXX_OMP_LEXER 1\n#{inc}), 1],
+  [/(?<=\n)return_curr_token:\n(?=  return curr_token;\n)/,
+   "return_curr_token:\n  if (curr_token == tok_lbracket && !gotten_from_cache && nfcxx_openmp_on() && !C_mode() && !nfcxx_omp_attributes_busy && !fetch_pp_tokens &&\n" \
+   "      !in_preprocessing_directive && !fetching_tokens_from_insert_string()) return nfcxx_omp_attributes();\n", 1]], patched: false)
+edit.call("macro.c", [
+  # gcc has __has_cpp_attribute in C too
+  ["  if (C_dialect == C_dialect_cplusplus &&\n      define_portable_feature_test_macros) {\n    has_cpp_attribute_symbol",
+   "  if ((C_dialect == C_dialect_cplusplus || gcc_mode) &&\n      define_portable_feature_test_macros) {\n    has_cpp_attribute_symbol", 1],
+  # C has no token `::`: the text has two `:` with a separator between
+  ["    p = macro_arg->expanded_text;\n    end_of_arg = p + macro_arg->expanded_len;\n",
+   "    p = macro_arg->expanded_text;\n    end_of_arg = p + macro_arg->expanded_len;\n" \
+   "    STATIC_THREAD char nfcxx_arg[256];\n" \
+   "    if (ns_id_ptr != NULL && C_mode() && macro_arg->expanded_len < sizeof nfcxx_arg) {\n" \
+   "      char *to = nfcxx_arg;\n      for (; p != end_of_arg; ++p) {\n" \
+   "        if (p[0] == LE_ESCAPE && p + 1 != end_of_arg && p[1] == LE_END_OF_TOKEN) { ++p; continue; }\n        *to++ = *p;\n      }\n" \
+   "      p = nfcxx_arg;\n      end_of_arg = to;\n    }\n", 1],
+  [%(#include "lower_eh.h"\n), %(#include "lower_eh.h"\n#{inc}), 1],
+  ["      a_const_char *attribute_name = clang_feature_test_id(map, NULL,\n" \
+   "                                                           &arg_position);\n      if (attribute_name != NULL &&\n",
+   "      a_const_char *nfcxx_ns = NULL;\n      a_const_char *attribute_name = clang_feature_test_id(map, gnu_mode ? &nfcxx_ns : NULL,\n" \
+   "                                                           &arg_position);\n" \
+   "      if (nfcxx_ns == NULL && attribute_name != NULL && gnu_mode) attribute_name = clang_feature_test_id(map, NULL, &arg_position);\n" \
+   "      if (attribute_name != NULL && nfcxx_ns != NULL) {\n" \
+   "        size_t nfcxx_n;\n        char nfcxx_bare[128];\n" \
+   "        a_boolean nfcxx_gnu = (strncmp(nfcxx_ns, \"gnu\", 3) == 0 && strchr(\"_abcdefghijklmnopqrstuvwxyz0123456789\", nfcxx_ns[3]) == NULL || (strncmp(nfcxx_ns, \"gnu\", 3) == 0 && nfcxx_ns[3] == LE_ESCAPE)) || strncmp(nfcxx_ns, \"__gnu__\", 7) == 0;\n" \
+   "        nfcxx_n = (size_t)strspn(attribute_name, \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_\");\n" \
+   "        if (nfcxx_n >= sizeof nfcxx_bare) nfcxx_n = sizeof nfcxx_bare - 1;\n" \
+   "        if (nfcxx_n > 4 && strncmp(attribute_name, \"__\", 2) == 0 && strncmp(attribute_name + nfcxx_n - 2, \"__\", 2) == 0) { attribute_name += 2; nfcxx_n -= 4; }\n" \
+   "        memcpy(nfcxx_bare, attribute_name, nfcxx_n);\n        nfcxx_bare[nfcxx_n] = '\\0';\n" \
+   "        strcpy(repl_text, nfcxx_omp_has_attribute(nfcxx_ns, nfcxx_bare, C_mode()) || (nfcxx_gnu && attribute_is_supported(nfcxx_bare, NULL, af_gnu)) ? \"1\" : \"0\");\n" \
+   "      } else if (attribute_name != NULL &&\n", 1],
+  ["      if (attribute_name != NULL &&\n          attribute_is_supported(attribute_name, namespace_name,\n",
+   "      if (attribute_name != NULL && nfcxx_omp_has_attribute(namespace_name, attribute_name, C_mode())) {\n        value = \"1\";\n" \
+   "      } else if (attribute_name != NULL &&\n          attribute_is_supported(attribute_name, namespace_name,\n", 1]], patched: false)
 edit.call("pragma.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_PRAGMAS 1\n#{inc}), 1],
   # `declare reduction` becomes functions, declared where it stands
@@ -137,6 +173,7 @@ edit.call("scope_stk.c", [
 edit.call("statements.c", [
   [%(#include "func_def.h"\n), %(#include "func_def.h"\n#define NFCXX_OMP_STATEMENTS 1\n#{inc}), 1],
   ["cannot_bind_to_curr_construct();", "nfcxx_omp_bind_stand_alone(TRUE);", 6],
+  ["prefix_attributes = scan_attributes(al_prefix);", "prefix_attributes = nfcxx_omp_statement_attributes();", 2],
   [/^        \(void\)select_curr_construct_pragmas\(\/\*add_to_list=\*\/FALSE\);\n(?=        if \(struct_stmt_stack_top)/,
    "        (void)select_curr_construct_pragmas(/*add_to_list=*/FALSE);\n        nfcxx_omp_bind_stand_alone(FALSE);\n", 1],
   # the expressions of a statement's directives are scanned before it
@@ -438,7 +475,7 @@ edit.call("lexical.c", [
    "  if (gnu_imaginary_literals_allowed && (ch == 'i' || ch == 'I' || ch == 'j' || ch == 'J') &&\n" \
    "      nfcxx_cint_suffix(possible_start_of_ud_suffix) != 0) {\n    if (prefer_udl_over_imag_suffix) {\n      tentative_udl_lookup = TRUE;\n" \
    "    } else {\n      curr_char_loc = possible_start_of_ud_suffix;\n      goto int_imaginary_suffix;\n    }\n  }\n" \
-   "  if (possible_start_of_ud_suffix == curr_char_loc) {\n    /* No numeric suffix was seen. */\n", 1]])
+   "  if (possible_start_of_ud_suffix == curr_char_loc) {\n    /* No numeric suffix was seen. */\n", 1]], patched: true)
 edit.call("decl_spec.c", [
   [%(#include "ifc_modules.h"\n), %(#include "ifc_modules.h"\n#{cint}), 1],
   ["    if (complex_attr != cxa_none &&\n        basic_type != bt_float && basic_type != bt_double &&\n",

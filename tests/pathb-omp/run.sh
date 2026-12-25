@@ -37,7 +37,7 @@ for f in loops.c regions.c atomics.c tasks.c target.c ordered.c taskloop.c cance
          tile.c tile2.cpp directives.c depend4.c depend5.cpp allocators.c variant.c variant2.cpp meta.c meta2.cpp captured.cpp \
          tile3.cpp taskalloc.cpp scan3.cpp meta3.c variant3.cpp variant4.cpp allocate.c \
          vla.c waitreturn.cpp refglobal.cpp allmemory.c taskred2.c simdvar.cpp nonrect.c firstlast.cpp vlaref.cpp macros.cpp \
-         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c allocvla.c nested.c; do
+         iterloop2.cpp vlaptr.c simdnone.c targetsimd.c detach.c lastcond.cpp lastcondsec.c atomiccmp.c looplast.c loopstep.cpp doacross2.c udr2.cpp cplxred.c cintred.c taskread.c defcls.cpp memloop.cpp atomicany.cpp atomicbool.c defpriv.cpp lineartask.c attributes.cpp variantscore.c varianttmpl.cpp smallclauses.c exprobjects.cpp allocvla.c nested.c; do
   for o in 0 2; do limit; one $f "${f%.*}-O$o" ./nfcxx --backend=pathb -O$o -fopenmp & done
 done
 limit; one regions.c nfcc ./nfcc -O2 -fopenmp &
@@ -90,6 +90,7 @@ file_refused variant "a variant that the program may" 'int g(int, int);\n#pragma
 file_refused variant-template 'a variant that the program may' 'template <class T> T v(T x) { return x; }\n#pragma omp declare variant(v<T>) match(construct={parallel})\ntemplate <class T> T g(T) { return 0; }\nint main() { return g(0); }\n' &
 file_refused variant-base 'no function `f`' '#pragma omp begin declare variant match(device={kind(host)})\nint f(int x) { return x; }\n#pragma omp end declare variant\nint main() { return 0; }\n' &
 file_refused align 'outside of a function' 'int n;\n#pragma omp allocate(n) align(sizeof(long) * 8)\nint main() { return n; }\n' &
+file_refused attribute 'not before' 'int v(int);\nint f [[omp::directive(declare variant(v) match(construct={parallel}))]] (int);\nint main() { return 0; }\n' &
 file_refused error 'not before\|no statement' '#pragma omp error at(execution)\nint main() { return 0; }\n' &
 wait
 
@@ -101,6 +102,11 @@ if [ $r = 3 ]; then echo "ok terminate"; else echo "FAIL terminate: status $r: $
 printf 'int main() {\n  int n = 0;\n#pragma omp parallel num_threads(4)\n  n = n + 1;\n#ifdef _OPENMP\n  n = 9;\n#endif\n  return n;\n}\n' > "$w/off.cpp"
 ./nfcxx --backend=pathb "$w/off.cpp" -o "$w/off" > /dev/null 2>&1; "$w/off"; r=$?
 if [ $r = 1 ]; then echo "ok without -fopenmp"; else echo "FAIL without -fopenmp: status $r"; fi > "$w/off.result"
+# a line that starts with no word of OpenMP: a warning, and nothing else, as with gcc
+printf '#pragma omp no_such_thing(1)\nint n;\nint main() {\n#pragma omp NoSuch parallel\n  n++;\n  return n;\n#pragma omp other\n}\n#pragma omp last\n' > "$w/unknown.cpp"
+./nfcxx --backend=pathb -fopenmp "$w/unknown.cpp" -o "$w/unknown" > "$w/unknown.log" 2>&1; "$w/unknown"; r=$?
+if [ $r = 1 ] && [ "$(tr -d ' \n' < "$w/unknown.log" | grep -o 'whichisnoOpenMPdirective' | wc -l)" = 4 ]; then echo "ok unknown directives"
+else echo "FAIL unknown directives: status $r: $(head -4 "$w/unknown.log")"; fi > "$w/unknown.result"
 ./nfcxx -fopenmp -c "$w/r1.c" -o "$w/fb.o" > "$w/fb.log" 2>&1
 if grep -q 'gcc backend.*`#pragma omp` has no effect there' "$w/fb.log"; then echo "ok fallback message"; else echo "FAIL fallback message: $(tail -2 "$w/fb.log")"; fi > "$w/fb.result"
 

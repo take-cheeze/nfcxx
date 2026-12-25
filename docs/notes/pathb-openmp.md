@@ -98,8 +98,13 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - `depend(iterator(...), ...)`: the front end writes the code that counts the items and fills libgomp's array, a statement expression with
   the iterators as loops (`nfcxx_omp_depend_iterators`). The array is `malloc`'s, freed after the call that takes it.
 - `declare variant(F) match(...)` before a function, also one of a namespace or a class: a direct call of the function calls `F` where the
-  selector matches (`ir_omp_variant_of`, in `ir_call`); the one with the highest score wins. `construct` selectors are matched against the
-  constructs that are around the call in its function. In C++ `F` is the function with that name and the type of the base function; among
+  selector matches (`ir_omp_variant_of`, in `ir_call`), as GCC 13 chooses it: of the selectors that match, one that is a part of another is
+  out, then the highest score wins, and of equal ones the last line (for an instance of a template the first). Constructs, `kind`, `arch` and
+  `isa` have scores of their own (`nfcxx_omp_matches`). `construct` selectors are matched against `target`, `teams`, `parallel`, `for` and
+  `simd` around the call in its function, inside of the innermost `target`; a function between `declare target` and its end is in a
+  `target`, and a variant is in the constructs of its own selector. `isa` is what the function is compiled for, with its `target` attribute.
+  A `kind`, `arch`, `isa`, `vendor` or `extension` that is not known matches nothing. A variant for `construct={simd(CLAUSES)}` is for the
+  vector clones of a function, which are not made, so it is never called (GCC calls it only in those). In C++ `F` is the function with that name and the type of the base function; among
   several, the one that the name means where the directive stands, found by the encoded names (`ir_omp_routine`).
 - A task copies the objects of classes that no clause names and that are not shared, as `firstprivate` would. In a lambda that holds
   for what it captured, by copy or by reference, unless a parallel region of the lambda is around the task (`ir_omp_implicit_firsts`).
@@ -115,6 +120,10 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   name of its own (`nfcxx_omp_between_lines`), and is a variant of the function with the old name and its type.
 - `dispatch` adds its construct to the selectors for its own call only, not for calls in the arguments; `novariants` and `nocontext` turn the
   choice or that off. `adjust_args` changes nothing on the host.
+- `[[omp::directive(D)]]` and `[[omp::sequence(...)]]` (C++, as GCC 13) are made pragmas in the lexer (`nfcxx_omp_attributes`): `get_token`
+  reads a list of attributes that has one ahead, keeps the other attributes, and puts `#pragma omp D` on the token that follows. So they work
+  wherever a pragma works, not after the name in a declarator (refused, except `declare simd`, which has nothing to do).
+- A line whose first word starts no directive of OpenMP is ignored with a warning, as with GCC (`nfcxx_omp_no_directive`).
 - `metadirective` is replaced by the directive it chooses in the front end (`nfcxx_omp_choose`). Selectors: `device={kind, arch}`,
   `isa` (x86: what gcc's macros, such as `__AVX2__`, say), `implementation={vendor}` (`gnu`), `construct={...}` (the constructs around the statement in its function, which the front end tracks
   while it reads statements: `nfcxx_omp_guard`) and `user={condition}`. With a condition that is not constant the statement is written
@@ -154,7 +163,7 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
   the host); `begin declare variant` around a template or an operator, or a function that has no base outside of it. A call through a pointer
   or a virtual call chooses no variant.
-- `metadirective` with a selector that is not known (on arm64 also `isa`); one with a condition that is not constant and no statement after it.
+- `metadirective` with a selector that is not known; one with a condition that is not constant and no statement after it.
 - The `allocate` directive with an allocator that is not predefined for a variable that is static, a reference, an array of variable length or
   an object of a class with a constructor, destructor or copy operation; outside of a function an `align` that is not a number.
 - `reduction(inscan, ...)` on `distribute`, with `ordered`, and with an array section, and `linear` of a class iterator: GCC refuses them too.
@@ -170,6 +179,13 @@ are a good check. They are GPL, so they are not here. In December 2026: 986 give
 (`udr-6.C` and its copy, on purpose), 61 do not build or run with GCC itself here, and 8 print something that changes from run to run.
 Seven stop in Path B's bounds check, rightly: `doacross-1.c` to `-7.c` read past the end of an inner array (`b[i - 3][j + 2][k - 2]` with `j` 6 of
 8). With that condition corrected they pass. No other one fails when it runs.
+
+Its compile-only tests (`gcc.dg/gomp`, `g++.dg/gomp`, `c-c++-common/gomp`) are 919 runs here, without those that check for an error. In December
+2026: 892 compile, 14 do not compile with GCC itself here, 13 do not compile on Path B: a directive after the name in a declarator
+(`attrs-10.C`), templates whose variant is only declared (`declare-variant-7.C`), `linear` of a bit-field (`pr95063.C`, `pr106492.C`), an implicit copy
+of what a constant reference means (`task-1.C`), `taskgroup allocate(align(128): x)` (`allocate-6.c`), a file that is only a line with an unknown directive
+(`pragma-omp-unknown.c`), and four that have nothing to do with OpenMP. The functions that the objects call are the same as in GCC's, but for
+what inlining and vector clones change.
 
 ## Tests
 

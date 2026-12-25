@@ -406,7 +406,7 @@ module PathbOmp
         else
           s = slots.fetch(a) { raise BadIR, "no slot #{a} in #{f.name}" }
           if elsewhere[a] && !a.start_with?("$\"eh.")
-            return refuse("the variable #{a.delete('$"')} around an OpenMP construct is not in a scope of the function") unless a =~ /\A\$"tmp(\.\d+)?"\z/
+            return refuse("the variable #{a.delete('$"')} around an OpenMP construct is not in a scope of the function") unless a =~ /\A\$"(tmp|__nfcxx_omp_v)(\.\d+)?"\z/
             fields << [a, :copy, s[2], s[3].to_i, s[4].to_i]
           else
             n.slots << s
