@@ -102,3 +102,24 @@ instructions. Not there: three spatial axes, training-mode `BatchNormalization`,
 
 The last build is a shared library for a host program (onnxsim): the host calls `leanrt_call_string` with the program
 text and gets the gradient lines back (docs/notes/lean-pathb.md, "Library entry").
+
+## `Arith`: symbolic sizes and integer accumulators
+
+Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved definitions are the ones compiled.
+
+- `Arith/Poly.lean`: polynomials with integer coefficients in the sizes of a model (`batch*seq + 1`). For every value of
+  the sizes, `add`, `sub` and `mul` are the operations on the values; `divide a b = some q` means `q * b = a`; `equal`
+  answers "yes" or "no" only when that holds in every run; and, for sizes of at least 1, `nonneg` and `compare` order
+  polynomials as their values are. They may answer "unknown": that they answer whenever they could is not claimed.
+- `Arith/Accum.lean`: the 32-bit accumulator of an integer matrix product or convolution, `b + Σ w_k * d_k`, for sums
+  of any length. `range_sound` and `range_attained`: the least and greatest value over all activations in a box;
+  `noWrap_iff`: the test for wrap-around is true exactly when the wrapping machine is right for every activation. The
+  same with padding and with a zero point chosen at run time, and the longest sum that cannot wrap (`maxDepth_u8s8`:
+  66311 for uint8 by int8 within ±127).
+- `Arith/Text.lean`: the text requests and answers. Not proved. Nor is that the caller hands over the right numbers
+  (for an accumulator, the sums of the positive and of the negative weights), or anything about floating point: the
+  rescaling of an accumulator to its output type is not here.
+
+      cd lean && lake build Arith proved_arith
+      .lake/build/bin/proved_arith 'arith mul/512 0,3/1 0 1,-2' 'arith range -255 255/100 50 0'
+      ../tests/lean-pathb/arith/run.sh

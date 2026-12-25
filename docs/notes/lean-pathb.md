@@ -617,6 +617,9 @@ assembly calls the runtime directly and addresses its data RIP-relative). `ENTRY
   host.
 - A panic during a call ends the call's thread, not the process: `leanrt_call_string` returns NULL and
   `leanrt_last_panic` gives the message. What the call had allocated is not freed.
+- `leanrt_call_string_here` is the same call on the caller's stack: no thread is started, and a panic comes back by
+  `longjmp`. It is for many small requests whose recursion is known to be shallow (the proved arithmetic, below: 9 us
+  a call against 71 us on a thread). There is no 512 MiB stack behind it.
 - Under the driver the same entry takes the first command-line argument (or the empty string) and prints its result.
 
 `String.toNat?` and `String.toInt?` were compiled only with GMP, so a program using them did not link on a machine
@@ -822,3 +825,18 @@ no static answer changed.
 
 Cases: `sym_next_token`, `sym_first_three`, `sym_last_three`, `sym_pick_first_last`, `sym_gather_some`, `sym_concat`,
 `sym_pad_slice`, `sym_made_up_name`, `unify_shifted`, `err_sym_concat_two`.
+
+## Proved arithmetic (2026-12-25)
+
+`lean/Arith` is the second thing onnxsim runs from here (`lean/README.md`): polynomials in symbolic sizes and the range
+of an integer accumulator. `lean/ArithMain.lean`'s `Nfcxx.provedCall` is the entry of the library that carries both it
+and the autograd: a request that starts with `arith ` goes to the arithmetic, anything else is a program to
+differentiate, as before.
+
+- Without GMP the runtime's `Int` is exact in 64 bits and panics beyond, so a result that does not fit fails the call.
+  It is never wrapped. `Nat` arithmetic does wrap there; `lean/Arith` uses `Nat` for the numbers of the dimensions
+  only.
+- Not lowered yet, and worked around in the source: `min` and `max` on `Int` (`Int.instMax`), and an `Int` literal of
+  more than 62 bits.
+
+Test: `tests/lean-pathb/arith/run.sh`.

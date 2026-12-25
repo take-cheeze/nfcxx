@@ -53,7 +53,7 @@ jobs:
 
       - name: Proofs and tools (lake)
         working-directory: lean
-        run: lake build NfcxxIR LeanPathB Autograd nfcxx_ir onnx_autograd
+        run: lake build NfcxxIR LeanPathB Autograd Arith nfcxx_ir onnx_autograd proved_arith
 
       - name: The IR checker on the goldens
         run: bash tests/lean/run.sh
@@ -69,3 +69,6 @@ jobs:
 
       - name: The proved autograd as a program and as a library
         run: bash tests/lean-pathb/autograd/run.sh
+
+      - name: The proved arithmetic as a library
+        run: bash tests/lean-pathb/arith/run.sh
