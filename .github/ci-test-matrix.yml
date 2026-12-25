@@ -27,6 +27,7 @@
     tests/pathb-i386/run.sh
     tests/pathb-i386/realmode.sh
     tests/determinism/run.sh
+    tests/determinism/reproducible.sh
     tests/float-to-int/run.sh
 - name: driver suites (tests/driver-*, tests/nfcxx-*, tests/pathb-cc, tests/pathb-omp, tests/pathb-nested, tests/pathb-cint; Path B and gcc options)
   pathb: true

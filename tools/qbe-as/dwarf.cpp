@@ -2,6 +2,8 @@
 // once the code's addresses are known, so they hold plain bytes and relocations only.
 #include "qbe-as.h"
 
+#include "../../be/nfcxx_repro.h"
+
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
@@ -941,7 +943,7 @@ void Asm::write_lines() {
 	};
 	const LineFile &f1 = files[1];
 	int64_t unit = add_string(f1.dir ? dirs[(size_t)f1.dir] + "/" + f1.name : f1.name);
-	int64_t dir = add_string(cwd());
+	int64_t dir = add_string(nfcxx_map_name(cwd().c_str(), "debug")); // -fdebug-prefix-map, -ffile-prefix-map
 	int64_t producer = add_string("qbe-as 1.0");
 	std::vector<int64_t> function_names;
 	for (auto &f : functions)

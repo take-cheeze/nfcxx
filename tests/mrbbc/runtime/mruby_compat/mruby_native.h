@@ -508,14 +508,66 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
 #endif
 #endif
 #if NFCX_ARGS_INLINE
-/* The usual calls of mrb_get_args, resolved where they are written (the format is a literal): required o, S, A, H, i and b,
- * with the arguments they ask for. 0 for any other format or argument: nfcx_get_args_v then does it all, errors included. */
-static inline __attribute__((always_inline)) int nfcx_args_direct(const MV *argv, const char *fmt) {
-  (void)argv;
-  return *fmt == 0;
+/* The usual calls of mrb_get_args, resolved where they are written (the format is a literal): o, S, A, H, i, b, f and n with
+ * the arguments they ask for, s with its two, & for the block, and after | the ones the call may leave out (their variables
+ * keep the caller's values). left: the arguments not taken yet. 0 for any other format or argument: nfcx_get_args_v then does
+ * it all, errors included. */
+static inline __attribute__((always_inline)) int nfcx_args_direct(const nfcx_frame *f, const MV *argv, mrb_int left, bool opt,
+                                                                  const char *fmt) {
+  (void)f, (void)argv, (void)opt;
+  if (*fmt == '|') fmt++;
+  return *fmt == 0 && left == 0;
 }
 template <class T, class... R>
-static inline __attribute__((always_inline)) int nfcx_args_direct(const MV *argv, const char *fmt, T *out, R... rest) {
+static inline __attribute__((always_inline)) int nfcx_args_direct(const nfcx_frame *f, const MV *argv, mrb_int left, bool opt,
+                                                                  const char *fmt, T *out, R... rest);
+/* (s: the bytes, as chars or as unsigned ones, and their count) */
+template <class... R>
+static inline __attribute__((always_inline)) int nfcx_args_direct(const nfcx_frame *f, const MV *argv, mrb_int left, bool opt,
+                                                                  const char *fmt, const char **out, mrb_int *len, R... rest) {
+  if (*fmt != 's' || left == 0 || mrbbc_tag(argv) != MRBBC_STR) return 0;
+  {
+    const char *bytes = NULL;
+    long count = 0;
+    mrbbc_str_view(argv, &bytes, &count);
+    *out = bytes;
+    *len = (mrb_int)count;
+  }
+  return nfcx_args_direct(f, argv + 1, left - 1, opt, fmt + 1, rest...);
+}
+template <class... R>
+static inline __attribute__((always_inline)) int nfcx_args_direct(const nfcx_frame *f, const MV *argv, mrb_int left, bool opt,
+                                                                  const char *fmt, const unsigned char **out, mrb_int *len,
+                                                                  R... rest) {
+  if (*fmt != 's' || left == 0 || mrbbc_tag(argv) != MRBBC_STR) return 0;
+  {
+    const char *bytes = NULL;
+    long count = 0;
+    mrbbc_str_view(argv, &bytes, &count);
+    *out = (const unsigned char *)bytes;
+    *len = (mrb_int)count;
+  }
+  return nfcx_args_direct(f, argv + 1, left - 1, opt, fmt + 1, rest...);
+}
+template <class T, class... R>
+static inline __attribute__((always_inline)) int nfcx_args_direct(const nfcx_frame *f, const MV *argv, mrb_int left, bool opt,
+                                                                  const char *fmt, T *out, R... rest) {
+  if (*fmt == '|') {
+    opt = true;
+    fmt++;
+  }
+  if constexpr (std::is_same<T, mrb_value>::value) {
+    if (*fmt == '&') {
+      *out = f->blk;
+      return nfcx_args_direct(f, argv, left, opt, fmt + 1, rest...);
+    }
+  }
+  if (left == 0) {
+    /* nothing left: the rest of the format is what the call may leave out, each letter of a kind that takes one variable */
+    if (!opt) return 0;
+    if (*fmt != 'o' && *fmt != 'S' && *fmt != 'A' && *fmt != 'H' && *fmt != 'i' && *fmt != 'b' && *fmt != 'f' && *fmt != 'n') return 0;
+    return nfcx_args_direct(f, argv, 0, true, fmt + 1, rest...);
+  }
   if constexpr (std::is_same<T, mrb_value>::value) {
     if (*fmt == 'S') {
       if (mrbbc_tag(argv) != MRBBC_STR) return 0;
@@ -527,16 +579,27 @@ static inline __attribute__((always_inline)) int nfcx_args_direct(const MV *argv
       return 0;
     }
     *out = *argv;
-  } else if constexpr (std::is_same<T, mrb_int>::value) {
-    if (*fmt != 'i' || mrbbc_tag(argv) != MRBBC_INT) return 0;
-    *out = mrb_fixnum(*argv);
+  } else if constexpr (std::is_same<T, mrb_int>::value || std::is_same<T, mrb_sym>::value) {
+    /* (mrb_int and mrb_sym may be one type: the letter says which is asked for) */
+    if (*fmt == 'i' && std::is_same<T, mrb_int>::value) {
+      if (mrbbc_tag(argv) != MRBBC_INT) return 0;
+      *out = (T)mrb_fixnum(*argv);
+    } else if (*fmt == 'n' && std::is_same<T, mrb_sym>::value) {
+      if (mrbbc_tag(argv) != MRBBC_SYM) return 0;
+      *out = (T)mrb_symbol(*argv);
+    } else {
+      return 0;
+    }
   } else if constexpr (std::is_same<T, mrb_bool>::value) {
     if (*fmt != 'b') return 0;
     *out = mrb_test(*argv);
+  } else if constexpr (std::is_same<T, double>::value) {
+    if (*fmt != 'f' || mrbbc_tag(argv) != MRBBC_INT) return 0;
+    *out = (double)mrb_fixnum(*argv);
   } else {
     return 0;
   }
-  return nfcx_args_direct(argv + 1, fmt + 1, rest...);
+  return nfcx_args_direct(f, argv + 1, left - 1, opt, fmt + 1, rest...);
 }
 #endif
 static inline mrb_int nfcx_get_args_slow(mrb_state *M, const char *fmt, ...) {
@@ -550,7 +613,7 @@ template <class... T>
 static inline __attribute__((always_inline)) mrb_int mrb_get_args(mrb_state *M, const char *fmt, T... out) {
 #if NFCX_ARGS_INLINE
   const nfcx_frame *f = nfcx_top_frame();
-  if (f->argc == (mrb_int)sizeof...(T) && nfcx_args_direct(f->argv, fmt, out...)) return f->argc;
+  if (f->argc <= (mrb_int)sizeof...(T) && nfcx_args_direct(f, f->argv, f->argc, false, fmt, out...)) return f->argc;
 #endif
   return nfcx_get_args_slow(M, fmt, out...);
 }

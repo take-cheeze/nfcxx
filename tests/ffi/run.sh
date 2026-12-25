@@ -21,9 +21,10 @@ else
   echo "FAIL abi (gcc build)"; head -20 <<<"$out"; fail=1
 fi
 for be in $backends; do
-  if ! out=$(NFCXX_BACKEND=$be ./nfcxx -I lib/ffi -rdynamic tests/ffi/host.cpp lib/ffi/nfcffi.cpp -o "$tmp/host-$be" 2>&1); then
+  if ! out=$(NFCXX_BACKEND=$be NFCXX_BORROWCK=warn ./nfcxx -I lib/ffi -rdynamic tests/ffi/host.cpp lib/ffi/nfcffi.cpp -o "$tmp/host-$be" 2>&1); then
     echo "FAIL $be ffi (host build)"; head -20 <<<"$out"; fail=1; continue
   fi
+  grep -E 'warning: borrow check:$|^[^ "]+: [a-z-]+: .* at .*:[0-9]+$' <<<"$out"
   if out=$(NFCXX_BACKEND=$be NFCFFI_CACHE="$tmp/cache-$be" "$tmp/host-$be" "$root/tests/ffi" 2>&1); then
     echo "ok   $be ffi: $(tail -1 <<<"$out")"
   else

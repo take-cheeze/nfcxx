@@ -213,7 +213,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: matrix.pathb && steps.harness.outputs.cache-hit != 'true'
@@ -310,6 +310,7 @@ jobs:
               tests/c/cc-mode.sh
               tests/cxx-driver/run.sh
               tests/determinism/run.sh
+              tests/determinism/reproducible.sh
               tests/lto/run.sh   # -flto (docs/notes/pathb-lto.md, "arm64 Linux")
               # the profiler's machine probe: its arm64 loops, on hardware (docs/notes/profiler-model.md)
               tests/prof/machine.sh
@@ -339,7 +340,7 @@ jobs:
         with:
           path: build/pathb
           # runner.arch too: the x86-64 jobs cache the same path under the same runner.os, and an x86-64 cpfe does not run here
-          key: pathb-${{ runner.os }}-${{ runner.arch }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ runner.arch }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: steps.harness.outputs.cache-hit != 'true'
@@ -385,8 +386,8 @@ jobs:
       - name: macOS cache keys
         id: mkey
         run: |
-          echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh') }}" >> "$GITHUB_OUTPUT"
-          echo "pathb=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}" >> "$GITHUB_OUTPUT"
+          echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h') }}" >> "$GITHUB_OUTPUT"
+          echo "pathb=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore EDG front end
         id: edg
@@ -414,7 +415,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .ccache
-          key: ccache-macos-arm64-${{ hashFiles('scripts/setup-edg.sh', 'scripts/*.patch') }}-${{ github.run_id }}
+          key: ccache-macos-arm64-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h', 'scripts/*.patch') }}-${{ github.run_id }}
           restore-keys: ccache-macos-arm64-
 
       - name: EDG front end
@@ -448,6 +449,14 @@ jobs:
             tests/lib/run.sh
             tests/target/run.sh
           fi
+
+      # The Metal and Core ML back ends of nfcuop (docs/notes/uop-metal.md, uop-coreml.md), with the system's compiler. What the
+      # runner's machine lacks (a GPU of family Apple7, a Neural Engine) is skipped, and said so.
+      - name: nfcuop on Metal and Core ML
+        if: matrix.backend == 'pathb'
+        run: |
+          tests/uop/metal/run.sh
+          tests/uop/coreml/run.sh
 
       # The in-process JIT (docs/notes/pathb-jit.md, "macOS"), and lib/eval, which uses it
       - name: JIT suites
@@ -879,7 +888,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: steps.harness.outputs.cache-hit != 'true'
@@ -953,7 +962,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: steps.files.outputs.run == 'true' && steps.harness.outputs.cache-hit != 'true'
@@ -1386,6 +1395,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb
           bundle exec ruby tests/bc2cpp/mrbbc_qbe_stream.rb
           bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
+          bundle exec ruby tests/bc2cpp/pathb_c_share.rb
           bundle exec ruby tests/bc2cpp/mrbbc_many_symbols.rb
           bundle exec ruby tests/bc2cpp/mrbbc_missing_features.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb

@@ -1,0 +1,1 @@
+- Compiled Ruby no longer looks an instance variable up by name on its first assignment in each new object (`initialize` is faster).

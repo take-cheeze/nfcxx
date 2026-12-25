@@ -710,7 +710,7 @@ class Plan
       elsif a.end_with?(".o")
         @files << a
         @nobj += 1
-      elsif a.start_with?("-") || a.end_with?(".a") || a.end_with?(".so")
+      elsif a.start_with?("-") || a.end_with?(".a") || a.match?(/\.so(?:\.[0-9]+)*\z/)
         @files << a
       elsif a.end_with?(".cu", ".cpp2") then unported("CUDA or cppfront input #{a}")
       else
@@ -1185,7 +1185,7 @@ class Plan
       "argv" => @argv.join("\x1f"), "cflags" => @cflags.join("\x1f"), "preinc" => @preinc.join("\x1f"),
       "sysdirs" => @sysdirs.join("\x1f")
     }
-    ruby = ENV["RUBY"] || "ruby"
+    ruby = ENV["RUBY"] || (defined?(RbConfig) ? RbConfig.ruby : "ruby")
     out_text, status = Open3.capture2(ruby, File.join(__dir__, "nfcxx-setup.rb"), "cache-opts", *fields.map { |k, v| "#{k}=#{v}" })
     raise NfcxxUnported, "nfcxx-setup.rb cache-opts failed" unless status.success?
 

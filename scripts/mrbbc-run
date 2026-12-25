@@ -13,6 +13,7 @@ mode=${MRBBC_RUN:-auto}
 if [ "$mode" != ruby ] && [ "$mode" != interp ] && [ -f "$1" ] && script=$(realpath "$1" 2>/dev/null); then
   cache=${MRBBC_RUN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/nfcxx-mrbbc-run}
   key_text=$(printf 'mrbbc-run 1\n%s\n%s\n%s\n' "$script" "$root" "${MRBBC_VALUE:-8}")
+  case ${MRBBC_BACKEND:-qbe} in qbe) ;; *) key_text=$(printf '%s\n%s\n' "$key_text" "$MRBBC_BACKEND") ;; esac
   if command -v sha256sum >/dev/null 2>&1; then key=$(printf '%s\n' "$key_text" | sha256sum)
   else key=$(printf '%s\n' "$key_text" | shasum -a 256); fi
   entry=$cache/${key%% *}

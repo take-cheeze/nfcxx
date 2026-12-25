@@ -18,7 +18,7 @@ module NfcxxGnuOpts
     root = opts.fetch("root")
     words =
       if dialect == "clang"
-        cmd = NfcxxMrbbc.script_command("host-sys.rb", ENV["RUBY"] || "ruby", root: root)   # the compiled helper when fresh
+        cmd = NfcxxMrbbc.script_command("host-sys.rb", ENV["RUBY"] || (defined?(RbConfig) ? RbConfig.ruby : "ruby"), root: root)   # the compiled helper when fresh
         cv = IO.popen([*cmd, "host_clang_version"], err: File::NULL, &:read).to_s
         cv = cv.sub(/\n+\z/, "")
         cv.empty? ? [] : ["--clang_version=#{cv}"]
