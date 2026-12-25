@@ -250,6 +250,23 @@ def bulk_decode(step, prompts, order, lanes, rows, slots_seen, new, shared=0):
                   "evictions": evictions}  # fmt: skip
 
 
+def bulk_rows(prompts, choices, slots, new, shared=0, ratio=0.8):
+    """The pass width of ``choices`` ({rows: (ms a pass, texts decoding at once)}) that gets ``prompts`` through
+    bulk_decode soonest, for run_bulk.py --build auto. It runs the scheduler on a stand-in model that gives each text
+    ``ratio`` new tokens for every prompt token of its own: short texts fill a wide pass, long ones are bound by the
+    ``slots`` of the cache and only pay for it."""
+    want = [max(1, min(new, round(ratio * (len(p) - shared)))) for p in prompts]
+
+    def step(spec, rows, base):
+        return {r: STOP[0] if spec[r][1] + 2 - len(prompts[spec[r][2]]) >= want[spec[r][2]] else 0 for r in rows}
+
+    def secs(rows):
+        ms, lanes = choices[rows]
+        return bulk_decode(step, prompts, list(range(len(prompts))), lanes, rows, slots - rows, new, min(shared, rows))[1]["passes"] * ms
+
+    return min(sorted(choices), key=secs)
+
+
 def float_greedy(m, name, ids, new):
     """The float reference's greedy continuation of ``ids`` (WORK/float_<name>_<new>.json caches it)."""
     import json

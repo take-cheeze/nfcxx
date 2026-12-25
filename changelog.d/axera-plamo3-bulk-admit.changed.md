@@ -2,3 +2,4 @@
 - `tools/axera/axcl_session.py`: `Plan.read(inline=True)` returns up to 1024 bytes in the plan's reply instead of a file on the share (about 2 ms less in the runner); `run_bulk.py` uses it and reports the runner's time by kind.
 - `tools/axera/plamo3`: 128-row bulk layers (`ROWS=128`, `run_bulk.py --lanes 64`): 512 short sentences 119 -> 141 tokens/s; paragraphs stay on the 64-row layers.
 - `tools/axera/plamo3`: a 64-row bulk head (`HEAD_ROWS=64`) runs once a pass on the 128-row layers: short sentences 141 -> 147 tokens/s.
+- `tools/axera/plamo3/run_bulk.py --build auto`: picks the 64-row or the 128-row layers from the texts (`common.bulk_rows`).

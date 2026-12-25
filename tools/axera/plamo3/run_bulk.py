@@ -11,6 +11,9 @@ and its argmax model (pick.py head_r32_npu3_u16mm). Builds with another cache le
 
     AXCL_LXD_VM=axcl-vm python run_bulk.py [--texts bulk.txt] [--lanes 32] [--alone 8]
 
+``--build auto`` (with PLAMO_CL=2047 and a 64-row head) takes the 128-row layers for texts short enough to fill them and
+the 64-row layers otherwise (common.bulk_rows).
+
 ``--alone N`` first runs the first N texts one at a time (lanes 1) and compares their tokens with the bulk run.
 """
 
@@ -30,20 +33,17 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--texts", default=os.path.join(K.HERE, "bulk.txt"), help="one 'target-language<TAB>text' a line")
 ap.add_argument("--limit", type=int, default=0, help="only the first N texts")
 ap.add_argument("--repeat", type=int, default=1, help="the texts this many times over (a longer stream, for throughput)")
-ap.add_argument("--build", default="kvs_r32_npu3_u16mm")
+ap.add_argument("--build", default="kvs_r32_npu3_u16mm", help="'auto': 64-row or 128-row layers, whichever suits the texts")
 ap.add_argument("--head", default="head_r32_npu3_u16mm")
-ap.add_argument("--lanes", type=int, nargs="+", default=[32], help="texts decoding at once; several values: one run each")
+ap.add_argument("--lanes", type=int, nargs="+", help="texts decoding at once (default 32); several values: one run each")
 ap.add_argument("--alone", type=int, default=0)
 ap.add_argument("--new", type=int, default=96)
 ap.add_argument("--slots", type=int, default=0, help="let the scheduler use only this many cache slots (a test of slot reuse)")
 ap.add_argument("--no-share", action="store_true", help="every text computes the prompts' common start itself")
 ap.add_argument("--out", default=os.path.join(K.WORK, "bulk.json"))
 a = ap.parse_args()
-R = int(re.search(r"_r(\d+)", a.build)[1])
-HR = int(re.search(r"_r(\d+)", a.head)[1])
-assert R % HR == 0
-assert (f"_c{K.CL}" in a.build) == (K.CL != 1023), f"PLAMO_CL={K.CL} does not match the build {a.build}"
-CL, CACHE = K.CL, K.CL + 1 - R  # a pass sees the first CACHE slots
+# --build auto, 2048 slots: rows -> (layers, ms a pass with the 64-row head, texts decoding at once), measured 2026-12-25
+AUTO = {64: ("kvs_r64_c2047_npu3_u16sc2", 211, 32), 128: ("kvs_r128_c2047_npu3_u16sc2", 325, 64)}
 
 B = os.path.join(K.WORK, "builds")
 keep, C, NKV, HD, H = K.keep_mask(), K.C, K.NKV, K.HD, K.H
@@ -55,6 +55,16 @@ prompts = [tok(K.render([{"role": "user", "content": text}], lang), add_special_
 SHARED = 0  # the tokens every prompt starts with (the chat template's): computed once, seen by every text
 while not a.no_share and all(len(p) > SHARED + 1 and p[SHARED] == prompts[0][SHARED] for p in prompts):
     SHARED += 1
+if a.build == "auto":
+    assert K.CL == 2047, "--build auto needs PLAMO_CL=2047"
+    rows = K.bulk_rows(prompts, {r: v[1:] for r, v in AUTO.items()}, K.CL + 1, a.new, SHARED)
+    a.build, a.lanes = AUTO[rows][0], a.lanes or [AUTO[rows][2]]
+a.lanes = a.lanes or [32]
+R = int(re.search(r"_r(\d+)", a.build)[1])
+HR = int(re.search(r"_r(\d+)", a.head)[1])
+assert R % HR == 0
+assert (f"_c{K.CL}" in a.build) == (K.CL != 1023), f"PLAMO_CL={K.CL} does not match the build {a.build}"
+CL, CACHE = K.CL, K.CL + 1 - R  # a pass sees the first CACHE slots
 report = {"build": a.build, "head": a.head, "cache_len": CL, "texts": len(prompts), "shared_start": SHARED, "runs": []}
 
 with A.AXSession() as s:

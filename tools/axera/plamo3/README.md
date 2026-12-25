@@ -17,7 +17,7 @@ layers and the head.
 | bulk head and its argmax | `HEAD_ROWS=32 NPU_MODE=NPU3 BUILD_MEMORY=12g TAG=u16mm build.py head`, `pick.py head_r32_npu3_u16mm` | `builds/out_head_r32_npu3_u16mm`, `out_argmax_head_r32_npu3_u16mm` |
 | bulk head, 64 rows | `HEAD_ROWS=64 NPU_MODE=NPU3 BUILD_MEMORY=12g TAG=u16mm build.py head`, `pick.py head_r64_npu3_u16mm` | `builds/out_head_r64_npu3_u16mm`, `out_argmax_head_r64_npu3_u16mm` |
 | bulk layers: 128 rows (short texts) | the 64-row command with `ROWS=128` | `builds/out_layer<L>_kvs_r128_c2047_npu3_u16sc2` |
-| many texts at once | `PLAMO_CL=2047 run_bulk.py --build kvs_r64_c2047_npu3_u16sc2 --repeat 4 --alone 6` | `bulk.json` |
+| many texts at once | `PLAMO_CL=2047 run_bulk.py --build auto --head head_r64_npu3_u16mm --repeat 16 --alone 4` | `bulk.json` |
 | a layer with the cache spread out | `PLAMO_CL=2047 slot_check.py layer0_kvs_r64_c2047_npu3_u16sc2` | |
 | decode on the card, one row a pass | `run_card.py tokyo --kvs` | `card_tokyo.json` |
 | one layer's time and error per build | `layer_bench.py layer0_kvs layer0_kvs_r32_npu3` | |
@@ -171,7 +171,12 @@ tokens as on the 64-row layers, all 480 later copies the same as the first, 4 te
 by the cache, so the wider pass only costs more: use the 64-row layers for them. With 64 texts decoding the 32-row head
 runs 1.9 times a pass, about 16 ms a run. A 64-row head (`HEAD_ROWS=64`, `--head head_r64_npu3_u16mm`) costs about as much
 a run as the 32-row one (its weights' bandwidth sets it) and runs once: short sentences **146.5** tokens/s (325 ms a pass),
-paragraphs on the 64-row layers 118.1, the same tokens as with the 32-row head for all 512 and all 256 texts. Layer 0's error is 0.68% (0.71% for 64 rows), the same with the cache spread out
+paragraphs on the 64-row layers 118.1, the same tokens as with the 32-row head for all 512 and all 256 texts.
+
+`run_bulk.py --build auto` picks between the two layer sets: it runs the scheduler on a stand-in model (0.8 new tokens
+for every prompt token) with each set's pass time and takes the one that finishes sooner (`common.bulk_rows`). 128 or
+more short sentences get the 128-row layers, 32 of them or any number of paragraphs the 64-row ones; 512 short sentences
+then run as above (145.0 tokens/s, the same tokens). Layer 0's error is 0.68% (0.71% for 64 rows), the same with the cache spread out
 (`slot_check.py`). The 24 layers build in 25 minutes, four at a time, and take 34 GB (root-owned `out_*`).
 
 A pass is the weights' bandwidth (109 MB of int8 weights a layer). 4-bit weights would halve it, but `pulsar2 build`
