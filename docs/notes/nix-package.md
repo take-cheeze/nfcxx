@@ -38,6 +38,8 @@ code that Path B compiles.
 
 `nix build --rebuild` gives the same output: `docs/notes/reproducible.md`.
 
+`nfcxxIncremental { } PACKAGE` compiles only what a change needs: `docs/notes/nix-incremental.md`.
+
 ## The package
 
 `nix/package.nix` builds both EDG front ends and the C++ tools (`qbe-as`, `pathb-cg`, `cuda-rewrite`, `weak-symbols`) in place, in

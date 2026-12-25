@@ -1,6 +1,7 @@
 name: nix package
 
 # nfcxx as a Nix package and nfcxxStdenv (flake.nix, docs/notes/nix-package.md): tests/nix-package/run.sh builds them with "nfcxx nix".
+# incremental.sh, on the same store, is the test of nfcxxIncremental.
 # The package is built from the sources in the store, so no job's EDG cache is of use.
 on:
   pull_request:
@@ -36,3 +37,4 @@ jobs:
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: tests/nix-package/run.sh
+      - run: tests/nix-package/incremental.sh
