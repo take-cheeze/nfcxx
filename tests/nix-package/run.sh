@@ -15,7 +15,7 @@ if [ -n "${NIX:-}" ]; then N=$NIX; export NIX_CONFIG="${NIX_CONFIG:-}"$'\n''extr
 else ./nfcxx nix --version > /dev/null || exit 1; N=$root/build/nfcnix; fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 if [ -n "${NIXPKGS:-}" ]; then src="import $NIXPKGS { config = { }; overlays = [ (import $root/nix/overlay.nix) ]; }"
-else src="(builtins.getFlake \"git+file://$root\").legacyPackages.x86_64-linux"; fi
+else src="(builtins.getFlake \"git+file://$root?shallow=1\").legacyPackages.x86_64-linux"; fi
 cat > "$tmp/t.nix" <<NIX
 let pkgs = $src; in {
   inherit (pkgs) nfcxx;
