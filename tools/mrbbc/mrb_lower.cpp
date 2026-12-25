@@ -1069,6 +1069,10 @@ bool g_inline_calls = true;
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
 bool g_fast_entry = true;  // FAST_ENTRY (fast_entry_ir)
+extern std::map<int, std::string> g_fe_fns;
+extern std::set<int> g_fe_open;
+extern std::string g_fe_text;
+extern bool g_fe_null;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
@@ -5837,6 +5841,10 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_fast_entry = options.fast_entry;
+  g_fe_fns.clear();
+  g_fe_open.clear();
+  g_fe_text.clear();
+  g_fe_null = false;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;
@@ -6880,6 +6888,10 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_fast_entry = options.fast_entry;
+  g_fe_fns.clear();
+  g_fe_open.clear();
+  g_fe_text.clear();
+  g_fe_null = false;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;
@@ -7284,6 +7296,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.symtab_at.empty()) const_rom_data(sh, root);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
+  sh.functions += g_fe_text;  // (FAST_ENTRY's functions, which name class words too)
   class_cells_data(sh);
   def_rom_fold(sh);
   // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses

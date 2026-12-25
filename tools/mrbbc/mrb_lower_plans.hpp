@@ -663,13 +663,57 @@ bool spec_bind(const Ctx &c);
 // the method starts as if nothing had run. That is sound because nothing has: the fast code writes nothing, calls nothing and
 // allocates nothing, so the method's own code sees what a call of it would. No fact of the program is used but the names it
 // defines (an operator the program defines is a call) and IVAR_DIRECT's layouts, under the guard the body's own reads have.
-// The body: at most kFastEntryMax instructions of register moves, constants, readers of self's variables, comparisons, + and -
-// of small integers, &, | and ^, and forward jumps. An empty string: the method has none.
-constexpr int kFastEntryMax = 48;
-std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail) {
-  if (!g_fast_entry || !g_rt_direct || !word_layout() || g_value_bytes != 8 || g_pointer_bytes != 8 || g_rc_counts || g_rc_heap) return {};
+// The body: at most kFastEntryMax instructions of register moves, constants (closed ones too), readers of self's variables and of
+// other objects', items of Arrays, comparisons, + - * / of small integers, &, |, ^ and >>, jumps, and calls of methods that have
+// fast code themselves (fe_function): that code is as free of effects, so a caller that leaves after it has still done nothing.
+// A word is made a pointer by adding it to a null pointer loaded from mrbbc_fe_null (the IR has no conversion).
+// An empty string: the method has none.
+constexpr int kFastEntryMax = 200;
+// The fast code of the methods that other fast code calls: a function mrb_mN_fe(self, arguments) of words that returns the
+// value, or the word 8 (no value is 8) where the fast code would have left. "" for a method with none.
+std::map<int, std::string> g_fe_fns;
+std::set<int> g_fe_open;       // (being made: a method that calls itself has none)
+std::string g_fe_text;         // their definitions (lower_program appends them)
+bool g_fe_null = false;        // mrbbc_fe_null, eight zero bytes: the base that makes a word a pointer
+std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail);
+std::string fe_function(Shared &sh, int m, unsigned n) {
+  if (const auto it = g_fe_fns.find(m); it != g_fe_fns.end()) return it->second;
+  if (m < g_method_base || static_cast<std::size_t>(m - g_method_base) >= sh.methods.size() || sh.accessors.count(m) != 0 ||
+      !g_fe_open.insert(m).second)
+    return {};
+  std::string name;
+  const mrb::Irep *body = method_body(sh, m);
+  if (body != nullptr && sh.pruned.count(body) == 0 && sh.instance_defs.count(body) != 0) {
+    // (another count of arguments is the method's own error: not this call's fast code, and no word on the method's)
+    std::vector<mrb::Insn> head;
+    try {
+      head = decode_lowered(*body);
+    } catch (const std::exception &) {
+    }
+    if (head.empty() || head[0].op != mrb::OP_ENTER || head[0].args.at(0) != static_cast<std::uint32_t>(n) << 18) {
+      g_fe_open.erase(m);
+      return {};
+    }
+    Ctx fc(sh, *body, Kind::Method, body->nregs);
+    fc.next = std::max(fc.next, static_cast<int>(n) + 2);
+    const std::string text = fast_body(fc, n, true, "(return (const long 8))");
+    if (!text.empty()) {
+      name = "mrb_m" + std::to_string(m) + "_fe";
+      std::ostringstream f;
+      f << "(function \"" << name << "\" (ret long) (params";
+      for (unsigned i = 0; i <= n; ++i) f << " (param %" << i << " \"a" << i << "\" long)";
+      f << ")\n" << text << ")\n";
+      g_fe_text += f.str();
+    }
+  }
+  g_fe_open.erase(m);
+  return g_fe_fns[m] = name;
+}
+
+std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail) {
+    if (!g_fast_entry || !g_rt_direct || !word_layout() || g_value_bytes != 8 || g_pointer_bytes != 8 || g_rc_counts || g_rc_heap) return {};
   const mrb::Irep &irep = c.irep;
-  const Shared &sh = c.sh;
+  Shared &sh = c.sh;
   if (!irep.catches.empty() || !irep.reps.empty() || req + 1 > irep.nregs) return {};
   std::vector<mrb::Insn> insns;
   try {
@@ -681,87 +725,129 @@ std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail) {
   // required parameters only: a block parameter (&b) is a register that ENTER fills
   if (insns[0].args.at(0) != static_cast<std::uint32_t>(req << 18)) return {};
   std::ostringstream o;
-  const std::string w = "long";
   auto fresh = [&] { return c.fresh(); };
   std::vector<std::string> names;  // the registers: a temporary each
   for (std::uint32_t r = 0; r < irep.nregs; ++r) names.push_back(fresh());
   auto reg = [&](std::uint32_t r) { return names.at(r); };
-  auto to_bail = [&](const std::string &ok) { o << "  (if " << ok << " (then) (else (goto " << bail << ")))\n"; };
+  auto to_bail = [&](const std::string &ok) { o << "  (if " << ok << " (then) (else " << bail << "))\n"; };
+  auto let = [&](const std::string &type, const std::string &expr) {
+    const std::string t = fresh();
+    o << "  (let " << t << " " << type << " " << expr << ")\n";
+    return t;
+  };
+  const std::string P = "(ptr unsigned_char)";
   // both words are small integers, or bail
   auto ints = [&](const std::string &a, const std::string &b) {
-    const std::string t = fresh(), m = fresh(), ok = fresh();
-    o << "  (let " << t << " long (and long " << a << " " << b << "))\n";
-    o << "  (let " << m << " long (and long " << t << " (const long 1)))\n";
-    o << "  (let " << ok << " bool (eq long " << m << " (const long 1)))\n";
-    to_bail(ok);
+    const std::string t = a == b ? a : let("long", "(and long " + a + " " + b + ")");
+    const std::string m = let("long", "(and long " + t + " (const long 1))");
+    to_bail(let("bool", "(eq long " + m + " (const long 1))"));
   };
   auto set_bool = [&](std::uint32_t r, const std::string &cond) {
     o << "  (if " << cond << " (then (set " << reg(r) << " (const long 20))) (else (set " << reg(r) << " (const long 0))))\n";
   };
-  auto label = [&](std::size_t pc) { return "\"" + bail.substr(1, bail.size() - 2) + "p" + std::to_string(pc) + "\""; };
+  const std::string tag = c.fresh().substr(1);
+  auto label = [&](std::size_t pc) { return "\"fe" + tag + "p" + std::to_string(pc) + "\""; };
+  auto new_label = [&] { return "\"fe" + tag + "l" + c.fresh().substr(1) + "\""; };
+  // the word w as a pointer; obj: of an object of the collector's kind, or bail
+  std::string null;
+  auto deref = [&](const std::string &w) { return let(P, "(offset " + null + " " + w + ")"); };
+  auto obj = [&](const std::string &w, int kind) {
+    const std::string m = let("long", "(and long " + w + " (const long 7))");
+    to_bail(let("bool", "(eq long " + m + " (const long 0))"));
+    to_bail(let("bool", "(ne long " + w + " (const long 0))"));
+    const std::string p = deref(w), kp = let(P, "(offset " + p + " -" + std::to_string(kKindBeforeObject) + ")");
+    const std::string k = let("unsigned_char", "(load unsigned_char " + kp + ")");
+    to_bail(let("bool", "(eq unsigned_char " + k + " (const unsigned_char " + num(kind) + "))"));
+    return p;
+  };
+  // slot j of the object at p: nil when unset; an unboxed Float bails
+  auto slot = [&](const std::string &p, long j, std::uint32_t dst) {
+    const std::string vp = let("(ptr long)", "(offset " + p + " " + num(kObjSlots + kObjSlotBytes * j) + ")");
+    const std::string val = let("long", "(load long " + vp + ")");
+    to_bail(let("bool", "(ne long " + val + " (const long 8))"));
+    const std::string un = let("bool", "(eq long " + val + " (const long 12))");
+    o << "  (if " << un << " (then (set " << reg(dst) << " (const long 4))) (else (set " << reg(dst) << " " << val << ")))\n";
+  };
+  auto plain_op = [&](const std::string &name) { return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0; };
   std::set<std::size_t> pcs, targets;
   for (const mrb::Insn &in : insns) pcs.insert(in.pc);
-  // IVAR_DIRECT's guard, as the body's own (ivar_direct_guard): self is an object of the family with the slots read
+  // the variables of self that the body reads, by GETIV or by a reader called on self: IVAR_DIRECT's guard, as the body's own
+  // (ivar_direct_guard): self is an object of the family with the slots read
   const auto self_cls = g_ivar_self.find(&irep);
+  std::map<std::size_t, long> self_slot;  // the instruction's pc -> the slot
   long need = 0;
   for (const mrb::Insn &in : insns) {
-    if (in.op != mrb::OP_GETIV) continue;
+    std::string iv;
+    if (in.op == mrb::OP_GETIV) {
+      iv = sym_at(irep, in.args.at(1), in.pc);
+    } else if (in.op == mrb::OP_SSEND0) {
+      const int m = direct_self_target(sh, c, sym_at(irep, in.args.at(1), in.pc), 0, 0, false);
+      const auto acc = sh.accessors.find(m);
+      if (m < 0 || acc == sh.accessors.end()) continue;
+      if (acc->second.second) return {};
+      iv = acc->second.first;
+    } else {
+      continue;
+    }
     if (!ivar_direct_on() || self_cls == g_ivar_self.end() || g_ivar_fam.count(self_cls->second) == 0) return {};
-    const long j = ivar_family_slot(self_cls->second, sym_at(irep, in.args.at(1), in.pc));
+    const long j = ivar_family_slot(self_cls->second, iv);
     if (j < 0) return {};
+    self_slot[in.pc] = j;
     need = std::max(need, j + 1);
   }
-  const std::string argc = fresh(), self = fresh();
-  o << "  (let " << argc << " bool (eq long %5 (const long " << (req << 2) << ")))\n";
-  to_bail(argc);
+  if (!g_fe_null) {
+    g_fe_null = true;
+    sh.data << "(global \"mrbbc_fe_null\" (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
+  }
+  null = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset @\"mrbbc_fe_null\" 0)") + ")");
+  if (!standalone) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
   for (std::uint32_t r = 0; r < irep.nregs; ++r) {
-    if (r <= req) {
-      const std::string p = fresh();
-      o << "  (let " << p << " (ptr long) (offset %1 " << r * 8 << "))\n  (let " << reg(r) << " long (load long " << p << "))\n";
-    } else {
+    if (r > req) {
       o << "  (let " << reg(r) << " long (const long 4))\n";
+    } else if (standalone) {
+      o << "  (let " << reg(r) << " long (and long %" << r << " %" << r << "))\n";
+    } else {
+      const std::string p = let("(ptr long)", "(offset %1 " + num(r * 8) + ")");
+      o << "  (let " << reg(r) << " long (load long " << p << "))\n";
     }
   }
+  std::string self;
   if (need > 0) {
     const IvarFam &f = g_ivar_fam.at(self_cls->second);
-    const std::string pp = fresh(), cp = fresh(), cl = fresh(), fp = fresh(), fam = fresh(), lo = fresh(), hi = fresh(), np = fresh(),
-                      ns = fresh(), few = fresh();
-    if (!self_is_object(irep)) {
-      const std::string m = fresh(), al = fresh(), nz = fresh();
-      o << "  (let " << m << " long (and long " << reg(0) << " (const long 7)))\n  (let " << al << " bool (eq long " << m << " (const long 0)))\n";
-      to_bail(al);
-      o << "  (let " << nz << " bool (ne long " << reg(0) << " (const long 0)))\n";
-      to_bail(nz);
-    }
-    o << "  (let " << pp << " (ptr (ptr unsigned_char)) (offset %1 0))\n  (let " << self << " (ptr unsigned_char) (load (ptr unsigned_char) " << pp << "))\n";
-    if (!self_is_object(irep)) {
-      const std::string kp = fresh(), k = fresh(), isobj = fresh();
-      o << "  (let " << kp << " (ptr unsigned_char) (offset " << self << " -" << kKindBeforeObject << "))\n  (let " << k
-        << " unsigned_char (load unsigned_char " << kp << "))\n  (let " << isobj << " bool (eq unsigned_char " << k
-        << " (const unsigned_char " << kGcObj << ")))\n";
-      to_bail(isobj);
-    }
-    o << "  (let " << cp << " (ptr (ptr unsigned_char)) (offset " << self << " 0))\n  (let " << cl << " (ptr unsigned_char) (load (ptr unsigned_char) " << cp << "))\n";
-    o << "  (let " << fp << " (ptr int) (offset " << cl << " " << kClsFam << "))\n  (let " << fam << " int (load int " << fp << "))\n";
-    o << "  (let " << lo << " bool (le.s int (const int " << f.id << ") " << fam << "))\n";
-    to_bail(lo);
-    o << "  (let " << hi << " bool (le.s int " << fam << " (const int " << f.hi << ")))\n";
-    to_bail(hi);
-    o << "  (let " << np << " (ptr unsigned_char) (offset " << self << " " << kObjNslot << "))\n  (let " << ns << " unsigned_char (load unsigned_char " << np << "))\n";
-    o << "  (let " << few << " bool (le.u unsigned_char (const unsigned_char " << need << ") " << ns << "))\n";
-    to_bail(few);
+    self = self_is_object(irep) ? deref(reg(0)) : obj(reg(0), kGcObj);
+    const std::string cl = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + self + " 0)") + ")");
+    const std::string fam = let("int", "(load int " + let("(ptr int)", "(offset " + cl + " " + num(kClsFam) + ")") + ")");
+    to_bail(let("bool", "(le.s int (const int " + num(f.id) + ") " + fam + ")"));
+    to_bail(let("bool", "(le.s int " + fam + " (const int " + num(f.hi) + "))"));
+    const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + self + " " + num(kObjNslot) + ")") + ")");
+    to_bail(let("bool", "(le.u unsigned_char (const unsigned_char " + num(need) + ") " + ns + ")"));
   }
   auto leave = [&](const std::string &value) {
-    const std::string rp = fresh(), u = fresh();
+    if (standalone) {
+      o << "  (return " << value << ")\n";
+      return;
+    }
     o << "  (store long @\"mrbbc_rt_alias_owner\" (const long 0))\n";  // (as the frame's record takes it: frame_link_ir)
-    o << "  (let " << rp << " (ptr long) (offset %0 0))\n  (store long " << rp << " " << value << ")\n";
-    o << "  (let " << u << " int (load int @\"mrbbc_rt_unwind_pending\"))\n  (return " << u << ")\n";
+    const std::string rp = let("(ptr long)", "(offset %0 0)");
+    o << "  (store long " << rp << " " << value << ")\n";
+    const std::string u = let("int", "(load int @\"mrbbc_rt_unwind_pending\")");
+    o << "  (return " << u << ")\n";
   };
-  // the jumps go forward, to instructions of the body
+  // the fast code of method m with the arguments R[a+1..a+n] and the receiver word recv, its value in R[a]; false: m has none
+  auto call_fe = [&](int m, const std::string &recv, std::uint32_t a, unsigned n) {
+    const std::string fn = fe_function(sh, m, n);
+    if (fn.empty()) return false;
+    std::string args = recv;
+    for (unsigned i = 1; i <= n; ++i) args += " " + reg(a + i);
+    const std::string r = let("long", "(call long &\"" + fn + "\" " + args + ")");
+    to_bail(let("bool", "(ne long " + r + " (const long 8))"));
+    o << "  (set " << reg(a) << " " << r << ")\n";
+    return true;
+  };
   for (const mrb::Insn &in : insns) {
     if (in.op != mrb::OP_JMP && !cond_jump(in.op)) continue;
     const std::size_t t = jump_target(in, s16(in.args.at(in.op == mrb::OP_JMP ? 0 : 1)));
-    if (pcs.count(t) == 0 || t <= in.pc) return {};
+    if (pcs.count(t) == 0) return {};
     targets.insert(t);
   }
   bool returns = false, open = true;  // (open: the instruction is reached by falling in)
@@ -800,66 +886,189 @@ std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail) {
       case mrb::OP_LOADTRUE: o << "  (set " << reg(a) << " (const long 20))\n"; break;
       case mrb::OP_LOADFALSE: o << "  (set " << reg(a) << " (const long 0))\n"; break;
       case mrb::OP_LOADSELF: o << "  (set " << reg(a) << " " << reg(0) << ")\n"; break;
-      case mrb::OP_GETIV: {
-        const long j = ivar_family_slot(self_cls->second, sym_at(irep, x.at(1), in.pc));
-        const std::string vp = fresh(), val = fresh(), flt = fresh(), un = fresh();
-        o << "  (let " << vp << " (ptr long) (offset " << self << " " << kObjSlots + kObjSlotBytes * j << "))\n  (let " << val
-          << " long (load long " << vp << "))\n";
-        o << "  (let " << flt << " bool (ne long " << val << " (const long 8)))\n";  // (an unboxed Float: the body's own read)
-        to_bail(flt);
-        o << "  (let " << un << " bool (eq long " << val << " (const long 12)))\n";
-        o << "  (if " << un << " (then (set " << reg(a) << " (const long 4))) (else (set " << reg(a) << " " << val << ")))\n";
+      case mrb::OP_GETCONST: {
+        // a constant the closed program resolves to an immediate (emit_closed)
+        const ClosedRes cr = closed_const(sh, irep, in.pc, sym_at(irep, x.at(1), in.pc));
+        if (cr.kind == 2) {  // (the global its definition wrote)
+          const std::string v = let("long", "(load long " + let("(ptr long)", "(offset @\"mrbbc_cslots\" " + std::to_string(static_cast<long>(cr.gid) * g_value_bytes) + ")") + ")");
+          o << "  (set " << reg(a) << " " << v << ")\n";
+          break;
+        }
+        if (cr.kind != 1 || (cr.imm_kind == 0 && (cr.word < small_min() || cr.word > small_max()))) return {};
+        o << "  (set " << reg(a) << " (const long " << (cr.imm_kind == 0 ? (cr.word << 1) | 1 : cr.imm_kind == 1 ? 4 : cr.imm_kind == 2 ? 20 : 0)
+          << "))\n";
+        break;
+      }
+      case mrb::OP_GETIV:
+        slot(self, self_slot.at(in.pc), a);
+        break;
+      case mrb::OP_GETIDX: case mrb::OP_GETIDX0: {
+        // an item of an Array in range (emit_ary_get); nil for an index out of it is the body's own
+        const bool zero = in.op == mrb::OP_GETIDX0;
+        if (!ary_index_plain(sh, "[]") || (zero ? x.at(1) >= irep.nregs : a + 1 >= irep.nregs)) return {};
+        const std::string p = obj(reg(zero ? x[1] : a), kGcAry);
+        if (!(g_ary_sub_unknown ? sh.defined.count("[]") == 0 && !sh.dyn_names : g_ary_sub_names.count("[]") == 0)) {
+          const std::string f = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " -" + std::to_string(kFlagsBeforeObject) + ")") + ")");
+          const std::string m = let("unsigned_char", "(and unsigned_char " + f + " (const unsigned_char 12))");
+          to_bail(let("bool", "(ne unsigned_char " + m + " (const unsigned_char 12))"));
+        }
+        std::string j = "(const long 0)";
+        const std::string len = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
+        if (!zero) {
+          ints(reg(a + 1), reg(a + 1));
+          const std::string ix = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
+          const std::string s = let("long", "(cshr long " + ix + " (const long 63))");
+          j = let("long", "(wadd long " + ix + " " + let("long", "(and long " + s + " " + len + ")") + ")");
+        } else {
+          j = let("long", j);
+        }
+        to_bail(let("bool", "(lt.u long " + j + " " + len + ")"));
+        const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
+        const std::string e = let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + j + " (const long 8))") + ")");
+        const std::string val = let("long", "(load long " + e + ")");
+        to_bail(let("bool", "(ne long " + val + " (const long 8))"));  // (an unboxed Float item)
+        o << "  (set " << reg(a) << " " << val << ")\n";
         break;
       }
       case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: {
         if (a + 1 >= irep.nregs) return {};
         ints(reg(a), reg(a + 1));
-        const std::string cnd = fresh();
         const bool swap = in.op == mrb::OP_GT || in.op == mrb::OP_GE;
         const char *cmp = in.op == mrb::OP_EQ ? "eq" : in.op == mrb::OP_LT || in.op == mrb::OP_GT ? "lt.s" : "le.s";
-        o << "  (let " << cnd << " bool (" << cmp << " long " << (swap ? reg(a + 1) + " " + reg(a) : reg(a) + " " + reg(a + 1)) << "))\n";
-        set_bool(a, cnd);
+        set_bool(a, let("bool", std::string("(") + cmp + " long " + (swap ? reg(a + 1) + " " + reg(a) : reg(a) + " " + reg(a + 1)) + ")"));
         break;
       }
-      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_ADDI: case mrb::OP_SUBI: {
+      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_ADDILV: case mrb::OP_SUBILV: {
         // (emit_word_op's: the tagged words are added, and the signs tell an overflow)
-        const bool imm = in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI, add = in.op == mrb::OP_ADD || in.op == mrb::OP_ADDI;
+        // (ADDILV a b c: the local a, working space b, the immediate c)
+        const bool lv = in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV, imm = lv || in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI;
+        const bool add = in.op == mrb::OP_ADD || in.op == mrb::OP_ADDI || in.op == mrb::OP_ADDILV;
         if (!imm && a + 1 >= irep.nregs) return {};
-        const std::string d = fresh(), r = fresh(), t1 = fresh(), t2 = fresh(), t3 = fresh(), ok = fresh();
-        if (imm) {
-          ints(reg(a), reg(a));
-          o << "  (let " << d << " long (const long " << (static_cast<long long>(x.at(1)) << 1) << "))\n";
-        } else {
-          ints(reg(a), reg(a + 1));
-          o << "  (let " << d << " long (wsub long " << reg(a + 1) << " (const long 1)))\n";
-        }
-        o << "  (let " << r << " long (" << (add ? "wadd" : "wsub") << " long " << reg(a) << " " << d << "))\n";
-        o << "  (let " << t1 << " long (xor long " << reg(a) << " " << r << "))\n";
-        o << "  (let " << t2 << " long (xor long " << (add ? d + " " + r : reg(a) + " " + d) << "))\n";
-        o << "  (let " << t3 << " long (and long " << t1 << " " << t2 << "))\n";
-        o << "  (let " << ok << " bool (le.s long (const long 0) " << t3 << "))\n";
-        to_bail(ok);
+        ints(reg(a), imm ? reg(a) : reg(a + 1));
+        const std::string d = imm ? let("long", "(const long " + num(static_cast<long long>(x.at(lv ? 2 : 1)) << 1) + ")")
+                                  : let("long", "(wsub long " + reg(a + 1) + " (const long 1))");
+        const std::string r = let("long", std::string("(") + (add ? "wadd" : "wsub") + " long " + reg(a) + " " + d + ")");
+        const std::string t1 = let("long", "(xor long " + reg(a) + " " + r + ")");
+        const std::string t2 = let("long", "(xor long " + (add ? d + " " + r : reg(a) + " " + d) + ")");
+        const std::string t3 = let("long", "(and long " + t1 + " " + t2 + ")");
+        to_bail(let("bool", "(le.s long (const long 0) " + t3 + ")"));
         o << "  (set " << reg(a) << " " << r << ")\n";
         break;
       }
-      case mrb::OP_SEND: {
-        // an operator of two small integers that the program does not define (lower_send's `binary`)
-        const std::string name = sym_at(irep, x.at(1), in.pc);
-        if (x.at(2) != 1 || a + 1 >= irep.nregs || sh.defined.count(name) != 0 || sh.native_names.count(name) != 0) return {};
-        if (name != "&" && name != "|" && name != "^" && name != "!=") return {};
+      case mrb::OP_MUL: case mrb::OP_DIV: {
+        // factors of at most 31 bits, whose product is a small integer; a quotient of a dividend >= 0 and a divisor > 0
+        if (a + 1 >= irep.nregs) return {};
         ints(reg(a), reg(a + 1));
-        const std::string r = fresh();
-        if (name == "!=") {
-          o << "  (let " << r << " bool (ne long " << reg(a) << " " << reg(a + 1) << "))\n";
-          set_bool(a, r);
-        } else if (name == "^") {
-          const std::string t = fresh();
-          o << "  (let " << t << " long (xor long " << reg(a) << " " << reg(a + 1) << "))\n  (let " << r << " long (or long " << t
-            << " (const long 1)))\n  (set " << reg(a) << " " << r << ")\n";
+        const std::string p = let("long", "(cshr long " + reg(a) + " (const long 1))"), q = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
+        std::string r;
+        if (in.op == mrb::OP_MUL) {
+          for (const std::string &f : {p, q}) {
+            const std::string up = let("long", "(wadd long " + f + " (const long 1073741824))");
+            to_bail(let("bool", "(lt.u long " + up + " (const long 2147483648))"));
+          }
+          r = let("long", "(wmul long " + p + " " + q + ")");
         } else {
-          o << "  (let " << r << " long (" << (name == "&" ? "and" : "or") << " long " << reg(a) << " " << reg(a + 1) << "))\n  (set "
-            << reg(a) << " " << r << ")\n";
+          to_bail(let("bool", "(le.s long (const long 0) " + p + ")"));
+          to_bail(let("bool", "(lt.s long (const long 0) " + q + ")"));
+          r = let("long", "(cdiv long " + p + " " + q + ")");
         }
+        const std::string w = let("long", "(wshl long " + r + " (const long 1))");
+        const std::string tagged = let("long", "(or long " + w + " (const long 1))");
+        o << "  (set " << reg(a) << " " << tagged << ")\n";
+        break;
+      }
+      case mrb::OP_SSEND: case mrb::OP_SSEND0: {
+        // a call of self's method that the program binds (direct_self_target): a reader's slot, or the method's fast code
+        const unsigned n = in.op == mrb::OP_SSEND0 ? 0 : x.at(2);
+        if (n >= 15 || a + n >= irep.nregs) return {};
+        if (const auto sl = self_slot.find(in.pc); sl != self_slot.end()) {
+          slot(self, sl->second, a);
+          break;
+        }
+        const int m = direct_self_target(sh, c, sym_at(irep, x.at(1), in.pc), n, 0, false);
+        if (m < 0 || !call_fe(m, reg(0), a, n)) return {};
+        break;
+      }
+      case mrb::OP_SEND: case mrb::OP_SEND0: {
+        const std::string name = sym_at(irep, x.at(1), in.pc);
+        const unsigned n = in.op == mrb::OP_SEND0 ? 0 : x.at(2);
+        if (n >= 15 || a + n >= irep.nregs) return {};
+        if (n == 0 && name == "!") {
+          if (!plain_op(name)) return {};
+          const std::string t = let("long", "(and long " + reg(a) + " (const long -5))");
+          set_bool(a, let("bool", "(eq long " + t + " (const long 0))"));
+          break;
+        }
+        if (n == 1 && (name == "&" || name == "|" || name == "^" || name == "!=" || name == ">>")) {
+          // an operator of two small integers that the program does not define (lower_send's `binary`)
+          if (!plain_op(name)) return {};
+          ints(reg(a), reg(a + 1));
+          if (name == "!=") {
+            set_bool(a, let("bool", "(ne long " + reg(a) + " " + reg(a + 1) + ")"));
+          } else if (name == ">>") {  // (2i+1 >> k is 2(i >> k) or that plus 1)
+            const std::string k = let("long", "(cshr long " + reg(a + 1) + " (const long 1))");
+            to_bail(let("bool", "(lt.u long " + k + " (const long 63))"));
+            const std::string r = let("long", "(cshr long " + reg(a) + " " + k + ")");
+            const std::string tagged = let("long", "(or long " + r + " (const long 1))");
+            o << "  (set " << reg(a) << " " << tagged << ")\n";
+          } else {
+            const std::string r = let("long", std::string("(") + (name == "&" ? "and" : name == "|" ? "or" : "xor") + " long " + reg(a) + " " + reg(a + 1) + ")");
+            const std::string tagged = name == "^" ? let("long", "(or long " + r + " (const long 1))") : r;
+            o << "  (set " << reg(a) << " " << tagged << ")\n";
+          }
+          break;
+        }
+        // a method of the receiver's class, told by its class word as RECV_GUARD tells it: a reader's slot or the method's
+        // fast code; a receiver of no such class bails
+        const auto arms = recv_guard_arms(sh, name, n);
+        if (arms.empty() || guard_table_mode() || !ivar_direct_on() || g_shared_dispatch) return {};
+        const std::string p = obj(reg(a), kGcObj), done = new_label();
+        const std::string clp = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 0)") + ")");
+        const std::string cl = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
+        bool any = false;
+        for (const auto &arm : arms) {
+          const std::string next = new_label(), here = new_label();
+          for (const std::string &cls : arm.second) {
+            const std::size_t ci = g_binding.cells.emplace(cls, g_binding.cells.size()).first->second;
+            const std::string w = let("long", "(load long " + let("(ptr long)", "(offset @\"mrbbc_clsw\" " + std::to_string(ci * g_pointer_bytes) + ")") + ")");
+            const std::string is = let("bool", "(eq long " + cl + " " + w + ")");
+            o << "  (if " << is << " (then (goto " << here << ")))\n";
+          }
+          o << "  (goto " << next << ")\n  (label " << here << ")\n";
+          const auto acc = sh.accessors.find(arm.first);
+          if (acc != sh.accessors.end()) {
+            long j = acc->second.second || n != 0 ? -1 : 0;
+            for (std::size_t k = 0; k < arm.second.size() && j >= 0; ++k) {  // (emit_accessor_guarded's: one slot in each layout)
+              if (g_ivar_fam.count(arm.second[k]) == 0) {
+                j = -1;
+                break;
+              }
+              const std::vector<std::string> &lay = g_ivar_layout.at(arm.second[k]);
+              const auto at = std::find(lay.begin(), lay.end(), acc->second.first);
+              const long s = at == lay.end() ? -1 : static_cast<long>(at - lay.begin());
+              j = k == 0 || s == j ? s : -1;
+            }
+            if (j < 0) {
+              o << "  " << bail << "\n";
+            } else {
+              const std::string fam = let("int", "(load int " + let("(ptr int)", "(offset " + clp + " " + num(kClsFam) + ")") + ")");
+              to_bail(let("bool", "(ne int " + fam + " (const int 0))"));
+              const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " " + num(kObjNslot) + ")") + ")");
+              to_bail(let("bool", "(lt.u unsigned_char (const unsigned_char " + num(j) + ") " + ns + ")"));
+              slot(p, j, a);
+              o << "  (goto " << done << ")\n";
+              any = true;
+            }
+          } else if (call_fe(arm.first, reg(a), a, n)) {
+            o << "  (goto " << done << ")\n";
+            any = true;
+          } else {
+            o << "  " << bail << "\n";
+          }
+          o << "  (label " << next << ")\n";
+        }
+        if (!any) return {};
+        o << "  " << bail << "\n  (label " << done << ")\n";
         break;
       }
       case mrb::OP_JMP:
@@ -867,16 +1076,18 @@ std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail) {
         open = false;
         break;
       case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL: {
-        const std::string t = fresh(), cnd = fresh(), l = label(jump_target(in, s16(x.at(1))));
+        const std::string l = label(jump_target(in, s16(x.at(1))));
+        std::string cnd;
         if (in.op == mrb::OP_JMPNIL) {
-          o << "  (let " << cnd << " bool (eq long " << reg(a) << " (const long 4)))\n";
+          cnd = let("bool", "(eq long " + reg(a) + " (const long 4))");
         } else {  // (nil is 4 and false 0)
-          o << "  (let " << t << " long (and long " << reg(a) << " (const long -5)))\n";
-          o << "  (let " << cnd << " bool (" << (in.op == mrb::OP_JMPIF ? "ne" : "eq") << " long " << t << " (const long 0)))\n";
+          const std::string t = let("long", "(and long " + reg(a) + " (const long -5))");
+          cnd = let("bool", std::string("(") + (in.op == mrb::OP_JMPIF ? "ne" : "eq") + " long " + t + " (const long 0))");
         }
         o << "  (if " << cnd << " (then (goto " << l << ")))\n";
         break;
       }
+      case mrb::OP_RETURN_BLK:  // (a method's: lower_irep's)
       case mrb::OP_RETURN: leave(reg(a)); returns = true; open = false; break;
       case mrb::OP_RETSELF: leave(reg(0)); returns = true; open = false; break;
       case mrb::OP_RETNIL: leave("(const long 4)"); returns = true; open = false; break;
@@ -890,6 +1101,10 @@ std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail) {
   }
   if (!returns || open) return {};
   return o.str();
+}
+
+std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail) {
+  return fast_body(c, req, false, "(goto " + bail + ")");
 }
 
 std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "", bool errors = false, const std::string &saved_error = "rerr") {
@@ -956,7 +1171,8 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
         out << "  (let " << ok << " bool (const bool 1))\n";  // (an entry's calls give the count, no keywords)
       } else {
       // FAST_ENTRY: the body on the argument words, for a method with no request to take (the takes above come first)
-      if (c.mret.empty() && c.fret.empty() && c.sret.empty() && c.vmask.empty() && !c.heap) {
+      // (a request for an unboxed Float is taken above: the fast code returns words, which is the body's answer for a value that is no Float local)
+      if (c.mret.empty() && c.sret.empty() && c.vmask.empty() && !c.heap) {
         const std::string bail = "\"fe" + c.fresh().substr(1) + "\"";
         const std::string fast = fast_entry_ir(c, req, bail);
         if (!fast.empty()) out << fast << "  (label " << bail << ")\n";

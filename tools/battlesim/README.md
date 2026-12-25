@@ -74,8 +74,8 @@ the sample battle per second, one core of the same machine (gcc 13 -O2, CRuby 3.
 | | per second | slower than C++ |
 |---|---|---|
 | C++ | 36,800 | 1 |
-| mrbbc, C backend, gcc -O2 (`MRBBC_BACKEND=c scripts/mrbbc-run`) | 3,020 | 12 |
-| mrbbc, QBE (what `scripts/mrbbc-run` does) | 2,160 | 17 |
+| mrbbc, C backend, gcc -O2 (`MRBBC_BACKEND=c scripts/mrbbc-run`) | 3,590 | 10 |
+| mrbbc, QBE (what `scripts/mrbbc-run` does) | 2,210 | 17 |
 | CRuby | 500 | 73 |
 
 About 83 % of the compiled program's instructions (4.2 million a battle with gcc, against 0.3 million for the C++) are in the compiled methods

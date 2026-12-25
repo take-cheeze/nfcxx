@@ -5865,21 +5865,33 @@ no unboxed Float), and one that fails jumps to the method's ordinary start.
 That restart is what makes it sound without any fact about the program: the fast code writes nothing, calls nothing and allocates nothing, so the ordinary code
 runs as if the call had just arrived, and raises or dispatches as it always did. Only two things of the program are read, both as the body's own code reads them: the names it
 defines (`&`, `|`, `^` and `!=` are the fast code's only when the program has no method of the name, as in `lower_send`), and the class layouts of `IVAR_DIRECT`, under the
-same guard. The body may hold at most 48 instructions of moves, constants, `GETIV`, comparisons, `+` and `-`, those four operators and forward jumps.
-A method that takes a request from its caller (a Float result, an array argument not made, an object made in the caller's slot) has none.
+same guard.
+
+What a body may hold (`fast_body`; at most 200 instructions, required parameters only):
+
+- moves, constants (a closed constant's immediate or its slot of `mrbbc_cslots`), `GETIV`, comparisons, `+ - * /` of small integers, `&`, `|`, `^`, `>>`, `!`, `!=`, jumps and loops;
+- a reader called on another object and an item of an Array: the object's kind and its class word are tested as `RECV_GUARD` tests them, the item's index is a small
+  integer in range, and anything else leaves (an index out of range, whose answer is nil, too);
+- a call of another method that has fast code, on self (`direct_self_target`) or on a receiver whose class word tells the method. The callee's fast code is then a
+  function of its own, `mrb_mN_fe(self, arguments)`, that returns the value, or the word 8, which no value is, where it would have left; the caller leaves too.
+  That keeps the restart sound: a callee's fast code is as free of effects as the caller's.
+
+A word becomes a pointer by adding it to a null pointer loaded from `mrbbc_fe_null` (the IR has no conversion; gcc folds the load of a static that nothing writes).
+A method that takes a request for an unboxed Float result still has fast code: the request is taken before it, and a word returned without a Float given is the
+body's own answer for a value that is no Float local. A method that takes an array argument not made, or an object made in its caller's slot, has none.
 
 | `rpg2k.rb`, battles/s on one core | `--no-fast-entry` | default |
 | --- | --- | --- |
-| QBE | 2,070 | 2,160 |
-| QBE, `MRBBC_FRAME_REGS=1` | 2,170 | 2,263 |
-| C backend, gcc -O2 | 2,866 | 3,025 |
+| QBE | 2,086 | 2,211 |
+| QBE, `MRBBC_FRAME_REGS=1` | 2,186 | 2,314 |
+| C backend, gcc -O2 | 2,866 | 3,588 |
 
-Five of the simulator's methods have one (`alive`, `dead`, `clamp`, `max`, `min`: 8,000 of a battle's 16,300 calls). The next step is the methods that read
-other objects and call such methods (`stat`, `restriction`, `skill_reaches`): readers and array items of an argument, and a call of another method's fast code that
-gives a word no value has when it would have left, so that the caller leaves too.
+20 of the simulator's methods have fast code (`stat`, `attributes`, `restriction`, `skill_usable`, `skill_reaches`, `clamp`, `alive`, ...), which takes the
+instructions of a battle from 5.2 to 4.65 million under QBE. gcc inlines the `_fe` functions into each other and gains much more than QBE, which calls them.
+What is left are the methods with effects (the random number generator's `step`, and so everything that rolls dice; the writers of state) and the large ones.
 
-The tests are `fast_entry.rb` (each way in and out of the fast code), `fast_entry_open_ops.rb` (a program that defines the operators, and a subclass with another
-layout) and the count of methods with fast code in `run.sh`.
+The tests are `fast_entry.rb` and `fast_entry_calls.rb` (each way in and out of the fast code), `fast_entry_open_ops.rb` and `fast_entry_open_calls.rb` (programs that define the
+operators, override a callee or a reader in a subclass or on one object, or give an Array subclass its own `[]`), and the counts in `run.sh`.
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 
