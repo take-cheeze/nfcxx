@@ -1,0 +1,51 @@
+# one bit against itself (x & 8 == 8) is a test against 0, and two masks are one
+export function w $all(w %x, l %y) {
+@start
+  %a =w and %x, 8
+  %b =w ceqw %a, 8
+  %c =l and %y, 1
+  %d =w ceql %c, 1
+  %e =w shl %d, 1
+  %r =w or %b, %e
+  %g =w and %x, 2147483648
+  %h =w cnew %g, 2147483648
+  %i =w shl %h, 2
+  %r1 =w or %r, %i
+  %j =l and %y, 9223372036854775808
+  %k =w ceql %j, 9223372036854775808
+  %l =w shl %k, 3
+  %r2 =w or %r1, %l
+  %m =l and %y, 19
+  %n =l and %m, 1
+  jnz %n, @odd, @even
+@odd
+  %r3 =w or %r2, 16
+  jmp @last
+@even
+  %r4 =w or %r2, 0
+  jmp @last
+@last
+  %r5 =w phi @odd %r3, @even %r4
+  %o =w and %x, 6
+  %p =w ceqw %o, 2
+  %q =w shl %p, 5
+  %s =w or %r5, %q
+  %t =w and %a, 7
+  %u =w or %s, %t
+  ret %u
+}
+
+# >>> driver
+# int all(unsigned, unsigned long long);
+# static int want(unsigned x, unsigned long long y) {
+#   return (x >> 3 & 1) | (int)(y & 1) << 1 | !(x >> 31) << 2 | (int)(y >> 63) << 3 | (int)(y & 1) << 4 | ((x & 6) == 2) << 5;
+# }
+# int main(void) {
+#   static const unsigned long long v[] = {0, 1, 2, 3, 6, 8, 9, 10, 15, 16, 19, 1ull << 31, (1ull << 31) + 8, 1ull << 32, (1ull << 32) + 1,
+#                                          1ull << 63, (1ull << 63) + 1, ~0ull, ~1ull, ~8ull};
+#   for (unsigned i = 0; i < sizeof v / sizeof *v; i++)
+#     for (unsigned j = 0; j < sizeof v / sizeof *v; j++)
+#       if (all((unsigned)v[i], v[j]) != want((unsigned)v[i], v[j])) return 1;
+#   return 0;
+# }
+# <<<
