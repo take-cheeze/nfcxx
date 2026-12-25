@@ -1,3 +1,4 @@
+// EXPECT: 0
 // `break` out of a range-based for destroys the range and the iterators, once, as the end of the loop, `return` and `goto` do.
 int live;
 struct It { int i; It(int n):i(n){++live;} It(const It&o):i(o.i){++live;} ~It(){--live;} int operator*()const{return i;} It&operator++(){++i;return *this;} bool operator!=(const It&o)const{return i!=o.i;} };
