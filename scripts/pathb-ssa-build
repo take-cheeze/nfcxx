@@ -243,7 +243,7 @@ EXIT_PARTIAL = 3
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--own-codegen] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--own-codegen] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3|csky|csky_fpu|mips_psp] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -269,7 +269,7 @@ end
 # compile. Other targets are QBE's, and so is a compile that stores its functions' assembly (NFCXX_ASM_CACHE), which knows QBE's labels.
 $own_codegen = false
 def pathb_cg_binary
-  return nil unless $own_codegen && ENV["NFCXX_ASM_CACHE"].to_s.empty? && %w[amd64_sysv amd64_win arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu].include?(qbe_target)
+  return nil unless $own_codegen && ENV["NFCXX_ASM_CACHE"].to_s.empty? && %w[amd64_sysv amd64_win arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu mips_psp].include?(qbe_target)
 
   exe = File.expand_path("../build/pathb-cg/pathb-cg", __dir__)
   error_exit("--own-codegen: no #{exe} (scripts/pathb-cg.rb builds it)") unless File.executable?(exe)
@@ -429,6 +429,18 @@ CSKY_HELPERS = {
   "vasink_s" => ["__pathb_vasink_s", ["rts"]],
 }.freeze
 
+# The PSP's: as csky's. (The assembler fills the delay slots.)
+MIPS_HELPERS = {
+  "barrier" => ["__pathb_barrier", ["jr\t$31"]],
+  "escape" => ["__pathb_escape", ["jr\t$31"]],
+  "fence" => ["__pathb_fence", ["jr\t$31"]],
+  "check" => ["__pathb_check", ["beq\t$4, $0, 1f", "j\tabort", "1:", "jr\t$31"]],
+  "vasink_w" => ["__pathb_vasink_w", ["jr\t$31"]],
+  "vasink_l" => ["__pathb_vasink_l", ["jr\t$31"]],
+  "vasink_d" => ["__pathb_vasink_d", ["jr\t$31"]],
+  "vasink_s" => ["__pathb_vasink_s", ["jr\t$31"]],
+}.freeze
+
 # The assembly lines of the helper NAME for TARGET: the x86-64 text of ASM_HELPERS, or the arm64 one (ELF, or Apple's form).
 def asm_helper(name, target)
   if target.start_with?("csky")
@@ -436,6 +448,11 @@ def asm_helper(name, target)
     return [] if name == "retaddr" || name == "frameaddr"
 
     sym, body = CSKY_HELPERS.fetch(name) { error_exit("no assembly helper for #{name} on csky") }
+    return ["\t.section .text.#{sym},\"axG\",@progbits,#{sym},comdat", "\t.weak #{sym}", "\t.type #{sym}, @function", "#{sym}:"] +
+           body.map { |l| l.end_with?(":") ? l : "\t#{l}" } + ["\t.size #{sym}, .-#{sym}"]
+  end
+  if target.start_with?("mips")
+    sym, body = MIPS_HELPERS.fetch(name) { error_exit("no assembly helper for #{name} on mips_psp") }
     return ["\t.section .text.#{sym},\"axG\",@progbits,#{sym},comdat", "\t.weak #{sym}", "\t.type #{sym}, @function", "#{sym}:"] +
            body.map { |l| l.end_with?(":") ? l : "\t#{l}" } + ["\t.size #{sym}, .-#{sym}"]
   end
@@ -1151,7 +1168,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--pic" then pic = true
   when "--no-pie" then no_pie = true   # -fno-PIE: a function address is the symbol, not a cell
   when "--trap-checks" then trap_checks = true   # a failed check is the trap instruction, not a call of abort (no libc)
-  when /\A--target=(i386|i386_regparm3|csky|csky_fpu)\z/ then $target32 = $1
+  when /\A--target=(i386|i386_regparm3|csky|csky_fpu|mips_psp)\z/ then $target32 = $1
   when "--target=amd64_win" then $target_win = true
   when "--m16" then m16 = true
   when /\A--il=(.+)\z/ then $il_path = $1   # keep the QBE IL (debugging)
@@ -1195,8 +1212,10 @@ first_line = ir_text[0, ir_text.index("\n") || ir_text.size]
 $ilp32 = first_line.include?("(pointer 4)")
 $llp64 = first_line.include?("(long 4)") && first_line.include?("(pointer 8)")
 csky = $target32 == "csky" || $target32 == "csky_fpu"
+mips = $target32 == "mips_psp"   # (QBE has no such target: the code is tools/pathb-cg's)
+$own_codegen = true if mips
 $uchar = csky
-$word_structs = csky
+$word_structs = csky || mips
 error_exit("an LLP64 IR (pathb-dump --target=mingw64) is for Windows x64: --target=amd64_win or PATHB_QBE_TARGET=amd64_win") if $llp64 && qbe_target != "amd64_win"
 if $ilp32 != !$target32.nil?
   error_exit($ilp32 ? "a 32-bit IR needs --target=i386 or --target=i386_regparm3" : "--target=#{$target32} needs a 32-bit IR (pathb-dump --target=linux_i686)")
@@ -1209,8 +1228,10 @@ if $ilp32
   $qbe_flags += ["-t", $target32]
   # QBE's csky target has jump tables and unwind tables; CK803 has no atomic instructions, so those are libatomic calls
   Qbe.csky = csky
+  Qbe.mips = mips
   Qbe.hardfp = $target32 == "csky_fpu"
-  Qbe.xadd = Qbe.cmpxchg = false if Qbe.csky
+  Qbe.xadd = Qbe.cmpxchg = false if Qbe.strict
+  Qbe.jtab = true if mips
   $qbe_flags << "-m16" if m16
 end
 # The x87 ABI thunks (`(x87-thunk ...)` forms: long double through the x87 helpers) are generated by scripts/
@@ -1237,7 +1258,7 @@ $qbe_flags << "-A" if head_text
 live = no_prune ? nil : live_names(ir_forms)
 phase_lap("live names")
 direct = !no_opt && !$ssa_form_hooks   # each function is optimized as it is converted
-ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky, direct)
+ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file, !csky && !mips, direct)
 phase_lap("SSA convert", direct ? "egraph" : nil)
 x87_forms = ir_forms.select { |f| head(f) == "x87-thunk" }
 skipped = []
@@ -1270,7 +1291,7 @@ end
 ssa_forms = nil
 # csky: mrbbc's dispatchers as tables (scripts/pathb-csky-dispatch.rb), in place of their functions
 dispatch = {}
-if csky
+if csky || mips
   ir_forms.select { |f| head(f) == "function" }.each do |f|
     name, text = PathbCskyDispatch.il(f, ->(raw) { Qbe.symbol(raw).delete_prefix("$") })
     dispatch[name] = [f, text] if name

@@ -1271,6 +1271,7 @@ class Converter
       end
     end
     @copied.each_key { |r| reg_sites[r] ||= [] }
+    undominated_lets.each { |r| reg_sites[r] ||= [] }
     sites = []
     unless reg_sites.empty?
       @rpo.each do |b|
@@ -1382,6 +1383,64 @@ class Converter
     return r if v.nil?
 
     v.is_a?(Integer) ? @stacks[v].last : v
+  end
+
+  # The registers that a statement reads where their one let does not dominate it. mrbbc's lowering has them, behind a flag that says
+  # whether the path defined the register (a Float's box, made only where the value was unboxed): each is a variable, as an assigned
+  # register is, whose value on the other paths is zero.
+  def undominated_lets
+    n = @cfg.size
+    enter = Array.new(n, -1)
+    leave = Array.new(n, -1)
+    count = 0
+    work = [[0, 0]]
+    enter[0] = 0
+    until work.empty?
+      b, k = work.last
+      kids = @children[b]
+      if kids && k < kids.size
+        work.last[1] = k + 1
+        enter[kids[k]] = (count += 1)
+        work << [kids[k], 0]
+      else
+        leave[b] = count + 1
+        work.pop
+      end
+    end
+    def_block = {}
+    def_index = {}
+    twice = {}
+    @rpo.each do |b|
+      @cfg[b].instrs.each_with_index do |i, k|
+        next unless i[0] == "let"
+
+        twice[i[1]] = true if def_block.key?(i[1])
+        def_block[i[1]] = b
+        def_index[i[1]] = k
+      end
+    end
+    found = {}
+    use = lambda do |x, from, b, at; k, y, db, ok|   # (its own k: the walk above has one)
+      k = from
+      while k < x.size
+        y = x[k]
+        if y.is_a?(String)
+          if y.getbyte(0) == 37 && (db = def_block[y]) && !twice[y] && !found[y]   # %
+            ok = db == b ? def_index[y] < at : enter[db] <= enter[b] && enter[b] < leave[db]
+            found[y] = true unless ok
+          end
+        elsif y.is_a?(Array)
+          use.call(y, 0, b, at)
+        end
+        k += 1
+      end
+    end
+    @rpo.each do |b|
+      @cfg[b].instrs.each_with_index { |i, k| use.call(i, i[0] == "let" ? 3 : i[0] == "set" ? 2 : 1, b, k) }
+      t = @cfg[b].term
+      use.call(t, 1, b, @cfg[b].instrs.size) if t.is_a?(Array)
+    end
+    found.keys
   end
 
   # The variable that the access x (a load or a store) reads or writes whole, or nil.

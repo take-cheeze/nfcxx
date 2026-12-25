@@ -118,7 +118,8 @@ struct MipsSel : Sel {
   uint8_t condition(Ref r, int32_t) override {   // of the jump at the block's end
     Ins *d = def(r);
     MIns o = make(MCmp, W);
-    if (d && d->op == Cmp && (f.tmp[r].blk == cb || f.tmp[r].nuse == 1)) {
+    // (a comparison whose value is in a register anyway is not made twice)
+    if (d && d->op == Cmp && !need[r] && (f.tmp[r].blk == cb || f.tmp[r].nuse == 1)) {
       if (isfp(d->acls)) {
         fcompare(o, *d);
         out(o);

@@ -1,6 +1,6 @@
-# Path B's own code generator, for x86-64 (Linux and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
+# Path B's own code generator, for x86-64 (Linux and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64, C-SKY and the PSP
 
-`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well), bare-metal C-SKY and the PSP's Allegrex. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
 `--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
@@ -10,7 +10,7 @@ gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts c
 says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu` when `NFCXX_ASM_CACHE` is empty, and always for `mips_psp`, which QBE does not have ([pathb-psp.md](pathb-psp.md)). The variable is part of the compile cache's key.
 
 ## What goes to QBE
 
@@ -151,6 +151,12 @@ general registers all the same. [pathb-csky.md](pathb-csky.md) is about the targ
 `cross.sh csky` and `cross.sh csky_fpu` need `CSKY_CC` and `CSKY_QEMU`; `tests/csky/run.sh` runs whole programs. The code and tables
 of 49 of the cases in `tests/c` and `tests/cases` with `-Os`: 51,698 bytes, 62,426 with QBE.
 
+## The PSP
+
+`mips_psp` is the Allegrex under `psp-gcc`'s EABI: [pathb-psp.md](pathb-psp.md) has the calling convention, the code generator's part
+(`mips-isel.cpp`, `mips-emit.cpp`; `soften` and `split_longs` as for C-SKY, with floats of single precision in the FPU's registers) and
+the tests. Nothing goes to QBE: a function that is refused fails the compile.
+
 ## arm64
 
 - `x16` and `v31` are the allocator's own (as `%r11` and `%xmm15` are), `x17` is the emitter's for an address or a number that an
@@ -246,7 +252,7 @@ whose programs have to print the same. Random signatures (`abi.rb`) are compiled
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
 
-`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky`, `cross.sh csky_fpu` and `cross.sh mips_psp` do the same for those, on such a machine or with a cross compiler and an emulator (the PSP's: PPSSPP, and this machine's code for the random functions, as QBE has none). For riscv64 the
 random functions that QBE cannot compile are counted apart.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed

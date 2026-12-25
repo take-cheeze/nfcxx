@@ -171,12 +171,29 @@ struct MipsEmit : Emit {
     op(cc == CcL || cc == CcB || cc == CcG || cc == CcA ? "bne" : "beq"), t("$1, $0, "), lab(to), nl();
   }
 
+  // The numbers that the general registers are known to hold, within a block: one that is there is not made again (the allocator makes a
+  // constant anew at each use, which on this machine is an instruction each time, as for a store).
+  int64_t held[32];
+  uint32_t holds = 0;
   void ins(const MIns &i, bool last) {
+    if (i.op == MImm && !i.fp && i.d > 2 && i.d < T8) {   // (not the emitter's own registers)
+      uint32_t b = 1u << (i.d - 1);
+      if ((holds & b) && held[i.d - 1] == (int32_t)i.imm) return;
+      emit(i, last);
+      holds |= b, held[i.d - 1] = (int32_t)i.imm;
+      return;
+    }
+    emit(i, last);
+    if (i.op == MCall || i.op == MCopyBig || i.op == MXchg || i.op == MEh || i.op == MRet) holds = 0;
+    for (int32_t d : {i.d, i.d2})
+      if (d > 0 && d <= 32) holds &= ~(1u << (d - 1));
+  }
+  void emit(const MIns &i, bool last) {
     if ((i.op == MMov || i.op == MImm || i.op == MLea || i.op == MLoad) && i.d < 0) {   // to a slot, without a register
       MIns x = i;
       x.d = T8;
       x.fp = false;
-      ins(x, last);
+      emit(x, last);
       return store(T8, place(i.d));
     }
     switch (i.op) {
@@ -361,6 +378,7 @@ struct MipsEmit : Emit {
         t(":\n");
       }
       if (b.pad >= 0) mark("p", k), t(":\n");
+      if (reached[k] || b.pad >= 0 || b.pred.size() != 1) holds = 0;
       pad = b.eh;
       bool last = next < 0;
       const MIns *c = nullptr;   // the comparison of the jump

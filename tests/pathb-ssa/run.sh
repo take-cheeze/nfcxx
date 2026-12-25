@@ -29,6 +29,11 @@ f=tests/pathb-ssa/cases/fresh_local.ir
 with=$(pathb_ssa "$f" | grep -o '(phi ' | wc -l); without=$(pathb_ssa <(sed '/life-start/d' "$f") | grep -o '(phi ' | wc -l)
 if [ "$with" -gt 0 ] && [ "$with" -lt "$without" ]; then echo "ok   life-start ends a value: $without phis, $with with it"
 else echo "FAIL life-start: $without phis without it, $with with it"; fail=1; fi
+# A register that is read on a path that did not define it (mrbbc's lowering, behind a flag that says which path it was) is a
+# variable: the function converts and verifies, with a phi where the paths meet.
+f=tests/pathb-ssa/cases/undominated_let.ir
+if out=$(pathb_ssa "$f" 2>&1) && grep -q '(phi ' <<< "$out"; then echo "ok   undominated_let: a variable"
+else echo "FAIL undominated_let: $(head -n 2 <<< "$out")"; fail=1; fi
 # Jump threading: the arms that set a constant jump over the test it decides (the test left is that of the arm that sets a
 # value), and a truth value is not tested again as a long.
 f=tests/pathb-ssa/cases/thread_jumps.ir
