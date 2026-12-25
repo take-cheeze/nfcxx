@@ -4,6 +4,7 @@ import Arith.Affine
 import Arith.Graph
 import Arith.Loop
 import Arith.Plan
+import Arith.Reach
 import Arith.Requant
 import Arith.View
 import Autograd
@@ -58,6 +59,11 @@ Two layers (`Affine.lean`), `affine TOL` or `affine TOL LO HI`, for any input or
 channel: the biases `B B'`; what comes after the first layer, `S T` for each `y * S + T`; the same for the second; and
 `W W'` for each weight. A number here is `M E`, for `M / 2^E`. One line back for each channel: 1 when the outputs are
 within TOL of each other, else 0.
+
+How far apart two networks can be (`Reach.lean`). A fact is a line `M E`, the greatest difference, or `M E M E M E`, with
+the range after it. `reach layer`, with a fact about the input and four lines for each output channel as above;
+`reach max M E` and `reach min M E`, for `max x c` and `min x c`; `reach negate`; `reach add` and `reach join`, with one
+fact or more. The answer is a fact, or `none`. `reach within M E` says whether a fact's difference is at most that.
 
 This file is not proved. It reads the operands, calls the proved functions and prints what they return.
 -/
@@ -389,6 +395,58 @@ def affineOp (args lines : List String) : String := match readInts args [] with
     else "error: bad tolerance or box"
   | _ => "error: expected a tolerance and a box"
 
+/-! ### The difference between networks -/
+
+def showDyad (a : Affine.Dyad) : String := toString a.m ++ " " ++ toString a.e
+
+def showFact : Option Affine.Fact → String
+  | none => "ok\nnone"
+  | some F => match F.box with
+    | some (lo, hi) => "ok\n" ++ showDyad F.err ++ " " ++ showDyad lo ++ " " ++ showDyad hi
+    | none => "ok\n" ++ showDyad F.err
+
+def readFact (l : String) : Option Affine.Fact := match readInts (words l) [] with
+  | some [m, e] => if 0 ≤ e then some ⟨none, ⟨m, e.toNat⟩⟩ else none
+  | some [m, e, a, b, c, d] =>
+    if 0 ≤ e ∧ 0 ≤ b ∧ 0 ≤ d then some ⟨some (⟨a, b.toNat⟩, ⟨c, d.toNat⟩), ⟨m, e.toNat⟩⟩ else none
+  | _ => none
+
+def readChannels : List String → List Affine.Pair → Option (List Affine.Pair)
+  | [], acc => some acc.reverse
+  | b :: p :: p' :: ws :: ls, acc => match readPairsLine b, readPairsLine p, readPairsLine p', readPairsLine ws with
+    | some [(b, b')], some p, some p', some ws =>
+      readChannels ls ({ weights := ws, bias := b, bias' := b', post := p, post' := p' } :: acc)
+    | _, _, _, _ => none
+  | _, _ => none
+
+def reachAll (join : Bool) : List String → Affine.Fact → String
+  | [], F => showFact (some F)
+  | l :: ls, F => match readFact l with
+    | some G => reachAll join ls (if join then Affine.join F G else Affine.add F G)
+    | none => "error: not a fact"
+
+def reachOne (op : String) (c : Affine.Dyad) (F : Affine.Fact) : String :=
+  if op = "max" then showFact (Affine.floorAt c F)
+  else if op = "min" then showFact (Affine.ceilAt c F)
+  else if op = "within" then if Affine.atMost F.err c then "ok\ntrue" else "ok\nfalse"
+  else "error: unknown operation"
+
+def reachOp (args lines : List String) : String := match lines with
+  | [] => "error: expected a fact"
+  | l :: ls => match readFact l with
+    | none => "error: not a fact"
+    | some F => match args with
+      | ["layer"] => match readChannels ls [] with
+        | some ps => showFact (Affine.layer F ps)
+        | none => "error: not a layer"
+      | ["negate"] => showFact (some (Affine.negate F))
+      | ["add"] => reachAll false ls F
+      | ["join"] => reachAll true ls F
+      | [op, m, e] => match m.toInt?, e.toNat? with
+        | some m, some e => reachOne op ⟨m, e⟩ F
+        | _, _ => "error: bad number"
+      | _ => "error: unknown operation"
+
 /-! ### Graphs -/
 
 def readNats : List String → List Nat → Option (List Nat)
@@ -462,11 +520,13 @@ def run (request : String) : String :=
           if op = "trips" then tripsOp a lines
           else if op = "plan" then planOp (if a = "0" then [] else lines)
           else if op = "fold" then foldOp a lines
+          else if op = "reach" then reachOp args lines
           else if op = "requant" then requantOp args lines
           else if op = "product" then productOp args
           else accumOp op args lines
         | _ => if op = "graph" then graphOp args lines
           else if op = "affine" then affineOp args lines
+          else if op = "reach" then reachOp args lines
           else if op = "requant" then requantOp args lines
           else if op = "product" then productOp args
           else accumOp op args lines

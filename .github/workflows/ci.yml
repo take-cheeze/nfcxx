@@ -23,7 +23,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# The gcc backend (EDG's C compiled by gcc) is the slow, redundant half of most suites: Path B and qbe are the backends a change
+# The gcc backend (EDG's C compiled by gcc) is the slow, redundant half of most suites: Path B is the backend a change
 # is judged on. Its runs happen on pushes to main only (GCC_BACKEND=1); a PR runs the same jobs without them, so every selected
 # job still reports success to the build-and-test gate. Steps that run gcc test `env.GCC_BACKEND`; the entries of the test
 # matrix that exist only for gcc (.github/ci-test-matrix.yml, gcc_only: true) are left out of the matrix by scripts/ci-scope.rb
@@ -32,7 +32,7 @@ env:
   GCC_BACKEND: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
 
 jobs:
-  # No build stage before it: each leg restores EDG and QBE through the toolchain action (built there on a miss) and builds the
+  # No build stage before it: each leg restores EDG and tools/pathb-cg through the toolchain action (built there on a miss) and builds the
   # driver's compiled helpers itself on a miss, so the legs do not wait for a second runner slot after pathb-changes.
   test:
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
@@ -80,7 +80,7 @@ jobs:
         id: key
         run: |
           echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
-          echo "toolchain=$(git rev-parse HEAD:3rd/edg)-$(git rev-parse HEAD:3rd/qbe)-${{ hashFiles('scripts/setup-qbe.sh', 'scripts/qbe-*.patch') }}" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('tools/pathb-cg/**') }}" >> "$GITHUB_OUTPUT"
           echo "host=$(gcc -dumpfullversion)-$(g++ -dumpfullversion)-ruby$(ruby -e 'print RUBY_VERSION')" >> "$GITHUB_OUTPUT"
           echo "go=$(go env GOVERSION 2>/dev/null)" >> "$GITHUB_OUTPUT"
 
@@ -213,7 +213,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: matrix.pathb && steps.harness.outputs.cache-hit != 'true'
@@ -221,14 +221,14 @@ jobs:
 
       # The driver's compiled helpers (scripts/nfcxx-mrbbc.rb, docs/notes/mrbbc-pathb.md), with the mrbbc lowerer and Onigmo their
       # stamps name: the entry's tests then run the driver with them, not with its Ruby fallback. The key is a digest of every
-      # file a helper can be built from (setup-mrbbc-scripts.rb --cache-key) and the QBE revision; on a miss the leg builds them
+      # file a helper can be built from (setup-mrbbc-scripts.rb --cache-key) and the compiler's version; on a miss the leg builds them
       # (2-3 min) and saves them. The --check verifies each stamp against this checkout and refreshes the restored times, so a key
       # that missed an input fails there instead of testing a stale helper. The lowerer's stamp (scripts/setup-mrbbc.sh: the
       # digest of its build) comes with it, so a job that runs setup-mrbbc.sh on the restored lowerer does not compile it again.
       - name: Cache key of the driver's compiled helpers
         if: matrix.mrbbc
         id: mrbbc-key
-        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore the driver's compiled helpers
         if: matrix.mrbbc
@@ -278,7 +278,7 @@ jobs:
         run: sccache --show-stats
 
   # Linux arm64 (moved here from arm.yml so that build-and-test can depend on them; check names unchanged).
-  # No arm build stage before it: the toolchain action restores EDG and QBE, or builds them on a miss.
+  # No arm build stage before it: the toolchain action restores EDG and tools/pathb-cg, or builds them on a miss.
   arm-test:
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
     needs: pathb-changes
@@ -294,11 +294,12 @@ jobs:
             run: |
               # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md).
               NFCXX_BACKEND=pathb tests/run.sh
-              # QBE's arm64 exception tables (pads reading x0 and x1, the LSDA), against g++: the EH probes (--all adds
+              # the arm64 exception tables (pads reading x0 and x1, the LSDA), against g++: the EH probes (--all adds
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
               tests/qbe-as/run.sh
               tests/pathb-cg/cross.sh arm64
+              tests/pathb-jit/all.sh
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -309,6 +310,7 @@ jobs:
               tests/c/cc-mode.sh
               tests/cxx-driver/run.sh
               tests/determinism/run.sh
+              tests/determinism/reproducible.sh
               tests/lto/run.sh   # -flto (docs/notes/pathb-lto.md, "arm64 Linux")
               # the profiler's machine probe: its arm64 loops, on hardware (docs/notes/profiler-model.md)
               tests/prof/machine.sh
@@ -338,7 +340,7 @@ jobs:
         with:
           path: build/pathb
           # runner.arch too: the x86-64 jobs cache the same path under the same runner.os, and an x86-64 cpfe does not run here
-          key: pathb-${{ runner.os }}-${{ runner.arch }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ runner.arch }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: steps.harness.outputs.cache-hit != 'true'
@@ -384,9 +386,8 @@ jobs:
       - name: macOS cache keys
         id: mkey
         run: |
-          echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh') }}" >> "$GITHUB_OUTPUT"
-          echo "qbe=$(git rev-parse HEAD:3rd/qbe)-${{ hashFiles('scripts/setup-qbe.sh', 'scripts/qbe-amd64.patch', 'scripts/qbe-uninit-slot.patch', 'scripts/qbe-wflag.patch', 'scripts/qbe-empty-align.patch', 'scripts/pathb-ldrt.rb', 'be/nfcxx_ldrt.c') }}" >> "$GITHUB_OUTPUT"
-          echo "pathb=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}" >> "$GITHUB_OUTPUT"
+          echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h') }}" >> "$GITHUB_OUTPUT"
+          echo "pathb=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore EDG front end
         id: edg
@@ -397,15 +398,6 @@ jobs:
             build/edg-base
           key: edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.mkey.outputs.edg }}
 
-      - name: Restore QBE
-        id: qbe
-        uses: actions/cache@v6
-        with:
-          path: |
-            build/qbe
-            build/pathb-ldrt
-          key: qbe-${{ runner.os }}-${{ runner.arch }}-${{ steps.mkey.outputs.qbe }}
-
       - name: Restore Path B harness
         id: harness
         if: matrix.backend == 'pathb'
@@ -415,22 +407,15 @@ jobs:
           key: pathb-${{ runner.os }}-${{ runner.arch }}-${{ steps.mkey.outputs.pathb }}
 
       - name: Tools
-        if: steps.edg.outputs.cache-hit != 'true' || steps.qbe.outputs.cache-hit != 'true' || (matrix.backend == 'pathb' && steps.harness.outputs.cache-hit != 'true')
+        if: steps.edg.outputs.cache-hit != 'true' || (matrix.backend == 'pathb' && steps.harness.outputs.cache-hit != 'true')
         run: brew install ccache ninja cmake
 
-      - name: Ruby and rake (mruby's bootstrap)
-        if: steps.qbe.outputs.cache-hit != 'true'
-        run: |
-          ruby --version
-          rake --version || gem install rake
-          rake --version
-
       - name: ccache
-        if: steps.edg.outputs.cache-hit != 'true' || steps.qbe.outputs.cache-hit != 'true' || (matrix.backend == 'pathb' && steps.harness.outputs.cache-hit != 'true')
+        if: steps.edg.outputs.cache-hit != 'true' || (matrix.backend == 'pathb' && steps.harness.outputs.cache-hit != 'true')
         uses: actions/cache@v6
         with:
           path: .ccache
-          key: ccache-macos-arm64-${{ hashFiles('scripts/setup-edg.sh', 'scripts/setup-qbe.sh', 'scripts/*.patch') }}-${{ github.run_id }}
+          key: ccache-macos-arm64-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h', 'scripts/*.patch') }}-${{ github.run_id }}
           restore-keys: ccache-macos-arm64-
 
       - name: EDG front end
@@ -442,11 +427,7 @@ jobs:
         run: scripts/setup-pathb.sh
 
       # The freestanding suites (tests/lib, tests/target) run Path B on x86-64 and aarch64 Linux and arm64 macOS
-      # (docs/notes/freestanding.md). tools/pathb-cg is the code generator there, and QBE its fallback.
-      - name: QBE
-        if: steps.qbe.outputs.cache-hit != 'true'
-        run: scripts/setup-qbe.sh
-
+      # (docs/notes/freestanding.md). tools/pathb-cg is the code generator there.
       - name: Test suites
         run: |
           tests/run.sh
@@ -469,8 +450,23 @@ jobs:
             tests/target/run.sh
           fi
 
-      # The Path B probe (how far Path B gets on macOS arm64; PRs 877 and 883) on the EDG, QBE and harness restored above: it
-      # was its own job, which built all three from scratch. It runs when the Path B selection (pathb-changes) sees a Path B
+      # The Metal and Core ML back ends of nfcuop (docs/notes/uop-metal.md, uop-coreml.md), with the system's compiler. What the
+      # runner's machine lacks (a GPU of family Apple7, a Neural Engine) is skipped, and said so.
+      - name: nfcuop on Metal and Core ML
+        if: matrix.backend == 'pathb'
+        run: |
+          tests/uop/metal/run.sh
+          tests/uop/coreml/run.sh
+
+      # The in-process JIT (docs/notes/pathb-jit.md, "macOS"), and lib/eval, which uses it
+      - name: JIT suites
+        if: matrix.backend == 'pathb'
+        run: |
+          tests/pathb-jit/all.sh
+          tests/eval/run.sh
+
+      # The Path B probe (how far Path B gets on macOS arm64; PRs 877 and 883) on the EDG and harness restored above: it
+      # was its own job, which built both from scratch. It runs when the Path B selection (pathb-changes) sees a Path B
       # change and does not gate (continue-on-error). NFCXX_BACKEND is unset, as in that job: the default driver run records
       # whether Path B built the hello program or the gcc fallback did. Each step runs on its own, so the first failure does
       # not hide the next.
@@ -538,7 +534,7 @@ jobs:
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         with:
           filters: |
-            # The OCaml front end and what its suite builds from (the emitter, QBE, the launcher that runs the emitter).
+            # The OCaml front end and what its suite builds from (the emitter, the code generator, the launcher that runs the emitter).
             ocamlbc:
             - "tools/ocamlbc/**"
             - "tests/ocamlbc/**"
@@ -551,9 +547,8 @@ jobs:
             - "3rd/naraku"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
-            - "scripts/setup-qbe.sh"
-            - "scripts/qbe-*.patch"
-            - "3rd/qbe"
+            - "scripts/pathb-cg.rb"
+            - "tools/pathb-cg/**"
             - "scripts/ci-scope.rb"
             - "tests/ci/scope_check.rb"
             - ".github/workflows/ci.yml"
@@ -581,9 +576,8 @@ jobs:
             - "scripts/nfcxx-iseq-cache.rb"
             - "scripts/nfcxx-mrbbc-fresh.sh"
             - "scripts/nfcxx-mrbbc.rb"
-            - "scripts/setup-qbe.sh"
-            - "scripts/qbe-*.patch"
-            - "3rd/qbe"
+            - "scripts/pathb-cg.rb"
+            - "tools/pathb-cg/**"
             - "scripts/ci-scope.rb"
             - "tests/ci/scope_check.rb"
             - ".github/workflows/ci.yml"
@@ -629,8 +623,6 @@ jobs:
             - "3rd/naraku"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
-            - "scripts/setup-qbe.sh"
-            - "3rd/qbe"
             # the code generator of the lowered programs
             - "scripts/mrbbc-codegen"
             - "scripts/pathb-cg.rb"
@@ -769,11 +761,10 @@ jobs:
             - "scripts/build-libclang-edg.*"
             - "scripts/setup-edg.sh"
             # The submodules and scripts the nfcxx-clang-parity job builds from (the toolchain action's cache keys): a bump
-            # of EDG or QBE, or a change to their setup, must re-run the parity check.
+            # of EDG, or a change to the code generator, must re-run the parity check.
             - "3rd/edg"
-            - "3rd/qbe"
-            - "scripts/setup-qbe.sh"
-            - "scripts/qbe-*.patch"
+            - "scripts/pathb-cg*"
+            - "tools/pathb-cg/**"
             # a glob, as the bash name was: scope_check.rb lists plain .rb paths, and this one is not compiled by a bc2cpp world
             - "scripts/pathb-ldrt*"
             - "be/nfcxx_*.h"
@@ -836,11 +827,18 @@ jobs:
               tests/pathb-eh-tables/run.sh --all
               tests/qbe-as/run.sh
               tests/pathb-cg/run.sh
+              sudo apt-get install -y -q --no-install-recommends gdb clang g++-aarch64-linux-gnu
+              tests/pathb-jit/all.sh
+              PATHB_JIT_ARCH=riscv64 tests/pathb-jit/all.sh
+              PATHB_JIT_ARCH=aarch64 PATHB_JIT_MACHO=1 tests/pathb-jit/all.sh   # macOS's objects and calling convention
+              tests/pathb-cg/no-qbe.sh
+              ruby tests/mrustc/check-asm-cut.rb
               tests/pathb-cg/cross.sh arm64
               tests/pathb-cg/cross.sh rv64
               PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386
               PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386_regparm3
               tests/pathb-cg/cross.sh arm64_apple
+              PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh amd64_apple
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
@@ -865,6 +863,8 @@ jobs:
                 tests/uop/wgsl/run.sh
               # The uop OpenCL back end: the runner has no GPU, so this builds it and the bench, and the test prints SKIP.
               tests/uop/opencl/run.sh
+              # The uop CUDA back end: without a GPU, what the renderer fuses and stores is checked, not the runs.
+              tests/uop/cuda/run.sh
     name: ${{ matrix.name }}
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -888,7 +888,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: steps.harness.outputs.cache-hit != 'true'
@@ -962,7 +962,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: steps.files.outputs.run == 'true' && steps.harness.outputs.cache-hit != 'true'
@@ -1023,7 +1023,7 @@ jobs:
         run: ruby scripts/ci-scope.rb --gate
 
   # The Rust route (docs/notes/mrustc-speed.md, mrustc-monomir.md): mrustc's monomorphised MIR through the translator, the SSA
-  # step and QBE, with the caches, the session and the compiled helpers (tests/mrustc/run-all.sh, about 3 minutes). It runs
+  # step and tools/pathb-cg, with the caches, the session and the compiled helpers (tests/mrustc/run-all.sh, about 3 minutes). It runs
   # when a path of the mrustc filter changes, or on a manual run.
   mrustc:
     needs: pathb-changes
@@ -1034,8 +1034,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodules (QBE and the regular expression engine of the compiled helpers)
-        run: git submodule update --init --depth 1 3rd/qbe 3rd/naraku
+      - name: Submodule (the regular expression engine of the compiled helpers)
+        run: git submodule update --init --depth 1 3rd/naraku
 
       # The compiled helpers are built by bc2cpp, which needs the Gemfile's Prism.
       - uses: ruby/setup-ruby@v1
@@ -1047,17 +1047,6 @@ jobs:
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
           sudo apt-get install -y --no-install-recommends mold lld zlib1g-dev libuv1-dev pkg-config
-
-      - name: Restore QBE
-        id: qbe
-        uses: actions/cache@v6
-        with:
-          path: build/qbe
-          key: qbe-${{ runner.os }}-${{ hashFiles('3rd/qbe', 'scripts/setup-qbe.sh', 'scripts/qbe-*.patch') }}
-
-      - name: Build QBE
-        if: steps.qbe.outputs.cache-hit != 'true'
-        run: scripts/setup-qbe.sh
 
       # The compiler and the standard library that it compiles take minutes and gigabytes to build; what the suites use of
       # them is about 70 MB. They depend on the pinned tree alone, which setup-mrustc.rb makes from the forks and the patches.
@@ -1095,7 +1084,7 @@ jobs:
       # restore only), else built here; the translator, which is not one of the driver's, is built here.
       - name: Cache key of the driver's compiled helpers
         id: mrbbc-key
-        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore the driver's compiled helpers
         uses: actions/cache/restore@v6
@@ -1115,8 +1104,8 @@ jobs:
         run: tests/mrustc/run-all.sh
 
   # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
-  # through scripts/pathb-qbe-emit.rb and QBE, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and
-  # compared with ocamlrun (tests/ocamlbc/run.sh). It needs QBE and the Ruby that runs the emitter (scripts/mrb.rb), not EDG. It
+  # through scripts/pathb-qbe-emit.rb and tools/pathb-cg, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and
+  # compared with ocamlrun (tests/ocamlbc/run.sh). It needs the Ruby that runs the emitter (scripts/mrb.rb), not EDG. It
   # runs when a path of the ocamlbc filter changes, or on a manual run. The OxCaml flavor is not run here: OxCaml is
   # built from source (see the note).
   ocamlbc:
@@ -1127,23 +1116,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodules (QBE and the mrbbc gems)
-        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
+      - name: Submodules (the mrbbc gems)
+        run: git submodule update --init --depth 1 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
       - name: Install OCaml 4.14, Ruby and Rake
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
           sudo apt-get install -y --no-install-recommends ocaml-nox ruby rake
 
-      - name: Build QBE
-        run: scripts/setup-qbe.sh
-
       - name: OCaml programs against ocamlrun
         run: tests/ocamlbc/run.sh
 
   # The mrbbc producer (tools/mrbbc: mruby 4.0 bytecode -> Path B IR, docs/notes/mrbbc-pathb.md) and its runtime
   # (tests/mrbbc/runtime): it runs when a path the suites build from changes, or on a manual run. The filter is the producer,
-  # its tests, the tools the suites run (mrbc_rb, the mruby tool and its mrbc, scripts/pathb-qbe-emit.rb, QBE) and their setup.
+  # its tests, the tools the suites run (mrbc_rb, the mruby tool and its mrbc, scripts/pathb-qbe-emit.rb, tools/pathb-cg) and their setup.
   # tests/ci/scope_check.rb keeps the filter in step with the run scripts.
   mrbbc:
     needs: pathb-changes
@@ -1164,8 +1150,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Submodules (QBE and the mruby tool's gems)
-        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/naraku
+      - name: Submodules (the mruby tool's gems)
+        run: git submodule update --init --depth 1 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/naraku
 
       # mrbc_rb (tests/mrbbc/lower/run.sh's compiler) needs the root Gemfile's Prism 1.9.0, so the suite runs under bundle exec.
       - uses: ruby/setup-ruby@v1
@@ -1188,17 +1174,6 @@ jobs:
           command -v ninja || { sudo apt-get update -qq || true; sudo apt-get install -y -qq ninja-build; }
           scripts/setup-mruby.sh
 
-      - name: Restore QBE
-        id: qbe
-        uses: actions/cache@v6
-        with:
-          path: build/qbe
-          key: qbe-${{ runner.os }}-${{ hashFiles('3rd/qbe', 'scripts/setup-qbe.sh', 'scripts/qbe-*.patch') }}
-
-      - name: Build QBE
-        if: steps.qbe.outputs.cache-hit != 'true'
-        run: scripts/setup-qbe.sh
-
       # The native builds of scripts/pathb-qbe-emit.rb and, for MRBBC_BACKEND=c, scripts/pathb-c-emit.rb, which
       # tests/mrbbc/lower/run.sh runs once per program (scripts/mrb.rb --which): about 8 ms against 300 ms under CRuby with
       # Bundler. The QBE emitter is restored from the test job's cache of the driver's compiled helpers when that has been
@@ -1206,7 +1181,7 @@ jobs:
       # here (about 15 s).
       - name: Cache key of the driver's compiled helpers
         id: mrbbc-key
-        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore the driver's compiled helpers
         uses: actions/cache/restore@v6
@@ -1322,7 +1297,6 @@ jobs:
           [ ! -f build/mrbbc/mrbbc_lower ] || touch build/mrbbc/mrbbc_lower
           scripts/setup-mrbbc.sh
           scripts/setup-slot-bytecode.sh
-          scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/naraku.sh > /dev/null  # build the Onigmo library once, before the parallel tests
           # the driver's helpers and scripts/mrb.rb's native builds (tests/mrb-mrbbc, below: the most-run scripts;
           # worlds-mrbbc.list covers the rest), built at once (one process per helper, as many as processors)
@@ -1421,6 +1395,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb
           bundle exec ruby tests/bc2cpp/mrbbc_qbe_stream.rb
           bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
+          bundle exec ruby tests/bc2cpp/pathb_c_share.rb
           bundle exec ruby tests/bc2cpp/mrbbc_many_symbols.rb
           bundle exec ruby tests/bc2cpp/mrbbc_missing_features.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
@@ -1541,12 +1516,11 @@ jobs:
       # scripts/ci/rebalance_worlds.rb) first; the log ends with each world's time.
       - name: Native mrbbc worlds (4 at a time)
         run: |
-          git submodule update --init --depth 1 3rd/qbe 3rd/naraku
+          git submodule update --init --depth 1 3rd/naraku
           rm -rf build/mrbbc-scripts
           scripts/setup-mrbbc.sh
           # up to date by its stamp: newer than the checkout's sources, so a world's build does not ask setup-mrbbc.sh again
           touch build/mrbbc/mrbbc_lower
-          scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/naraku.sh > /dev/null
           bundle exec ruby tests/bc2cpp/run_worlds.rb --jobs 4
 
@@ -1627,7 +1601,7 @@ jobs:
           bundle exec ruby bc2cpp/tools/mrbc_rb/embedded_vars_test.rb
           bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb
 
-  # Self-AOT build of bc2cpp (mrbc_rb + Prism + Bc2cppNative) via mrbbc -> Path B -> QBE.
+  # Self-AOT build of bc2cpp (mrbc_rb + Prism + Bc2cppNative) via mrbbc -> Path B -> tools/pathb-cg.
   bc2cpp-self-aot:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
@@ -1659,9 +1633,8 @@ jobs:
           restore-keys: mrbbc-naraku-${{ runner.os }}-${{ runner.arch }}-
       - name: Build native bc2cpp via mrbbc
         run: |
-          git submodule update --init --depth 1 3rd/qbe 3rd/naraku 3rd/mruby-onig-regexp
+          git submodule update --init --depth 1 3rd/naraku 3rd/mruby-onig-regexp
           scripts/setup-mrbbc.sh
-          scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/naraku.sh > /dev/null
           bundle exec scripts/setup-bc2cpp-native.sh
       - name: Verify native bc2cpp parity

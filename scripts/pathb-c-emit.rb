@@ -38,7 +38,8 @@
 # wshl) is done in the unsigned type and converted back (implementation-defined, two's complement on every compiler the
 # route uses; no signed overflow); the checked forms (cadd, csub, cmul) call abort() on overflow; cshr is an arithmetic
 # shift written without shifting a negative number. Registers are locals declared at the top of their function and
-# initialized, so a goto never skips an initialization and no read is of an indeterminate value.
+# initialized, so a goto never skips an initialization and no read is of an indeterminate value; those never live at once
+# share one (share).
 
 class Refused < StandardError; end   # a form this emitter does not handle (exit status 3)
 class BadIR < StandardError; end     # malformed IR text (exit status 1)
@@ -685,14 +686,15 @@ class CEmit
   # ------------------------------------------------------------ functions
 
   # A dispatcher's branches as one run: the lowering tests the number in halves (`(let %n bool (lt.s int %0 ...)) (if %n (then
-  # LOW) (else HIGH))`, mrbbc_lower without --flat-dispatch), which the table below does not need.
+  # LOW) (else HIGH))`, mrbbc_lower without --flat-dispatch), which the tables below do not need. The number is mrbbc_user_call's
+  # %0 or mrbbc_user_yield's %4.
   def flat_branches(stmts)
     out = []
     i = 0
     while i < stmts.length
       l = stmts[i]
       b = stmts[i + 1]
-      if l.is_a?(Array) && l[0] == "let" && l[2] == "bool" && l[3].is_a?(Array) && l[3][0, 3] == ["lt.s", "int", "%0"] &&
+      if l.is_a?(Array) && l[0] == "let" && l[2] == "bool" && l[3].is_a?(Array) && [["lt.s", "int", "%0"], ["lt.s", "long", "%4"]].include?(l[3][0, 3]) &&
          b.is_a?(Array) && b.length == 4 && b[0] == "if" && b[1] == l[1] && b[2][0] == "then" && b[3][0] == "else"
         out.concat(flat_branches(b[2][1, b[2].length - 1]))
         out.concat(flat_branches(b[3][1, b[3].length - 1]))
@@ -714,6 +716,7 @@ class CEmit
     @slots = {}         # slot name => C identifier
     @labels = {}        # label => C identifier
     @goto_used = {}
+    @shared = {}        # register => the C variable it shares with others (share)
     params = @fns[name][1]
     @params = {}
     params.each { |p| @params[p[1]] = p[3]; @regs[p[1]] = p[3] }
@@ -728,6 +731,7 @@ class CEmit
         stmts << s
       end
     end
+    stmts = flat_branches(stmts) if name == "mrbbc_user_yield"
     if name == "mrbbc_user_yield" && stmts.length >= 5 && (stmts.length - 5).even?
       n_disp = (stmts.length - 5) / 2
       fns = []
@@ -737,7 +741,9 @@ class CEmit
         i_s = stmts[4 + 2 * k + 1]
         if l_s.is_a?(Array) && l_s[0] == "let" && i_s.is_a?(Array) && i_s[0] == "if" &&
            i_s[2].is_a?(Array) && i_s[2][0] == "then"
+          next false unless text_of(l_s[3]) == "(eq long %4 (const long #{k}))"
           then_b = i_s[2]
+          then_b = then_b[0, then_b.length - 1] if then_b.last == ["return"]
           call_stmt = nil
           if then_b.length == 2 && then_b[1].is_a?(Array) && then_b[1][0] == "eval"
             call_stmt = then_b[1][1]
@@ -892,6 +898,7 @@ class CEmit
       end
     end
     scan(stmts)
+    variables = share(stmts)
     lines = []
     stmts.each { |s| stmt(s, lines, "  ") }
     out = [prototype(name) + " {"]
@@ -906,10 +913,11 @@ class CEmit
     end
     @regs.each do |r, t|
       next if @params.key?(r)
-      next unless (@reads[r] || 0) > 0
+      next unless (@reads[r] || 0) > 0 && !@shared.key?(r)
       ct = reg_ctype(t)
       out << "  #{ct}#{ct.end_with?("*") ? "" : " "}r#{r[1, r.length - 1]} = 0;"
     end
+    variables.each { |id, ct| out << "  #{ct}#{ct.end_with?("*") ? "" : " "}#{id} = 0;" }
     params.each do |p|
       r = p[1]
       n = r[1, r.length - 1]
@@ -996,6 +1004,77 @@ class CEmit
     nil
   end
 
+  # Registers that are never live at once share a C variable of their type (v0, v1, ...), [variable, C type] each: a compiler that gives
+  # each variable a place on the stack (tcc, gcc -O0) otherwise makes frames of megabytes from the longest functions. A register
+  # shares when one let sets it, every read follows in the let's own block (or one inside), and no label that a goto names lies
+  # between the let and the last read: nothing outside that stretch of text then runs while the register is live.
+  def share(stmts)
+    pos = 0
+    from = {}
+    last = {}
+    home = {}   # register => the block of its let
+    own = {}    # registers that keep a variable of their own
+    labels = []
+    open = {}.compare_by_identity
+    reads = lambda do |x|
+      if x.is_a?(Array)
+        x.each { |y| reads.call(y) }
+      elsif reg?(x) && !@params.key?(x)
+        open[home[x]] ? last[x] = pos : own[x] = true
+      end
+    end
+    walk = lambda do |block, start|
+      open[block] = true
+      (start...block.length).each do |i|
+        s = block[i]
+        pos += 1
+        case s[0]
+        when "let"
+          next if @dead[s.object_id]
+          reads.call(s[3])
+          own[s[1]] = true if from.key?(s[1])
+          from[s[1]] = pos
+          home[s[1]] = block
+        when "set"
+          own[s[1]] = true
+          reads.call(s[2]) unless @dead[s.object_id]
+        when "if"
+          reads.call(s[1])
+          s[2, s.length - 2].each { |b| walk.call(b, 1) }
+        when "label"
+          labels << pos if @goto_used[s[1].to_s]
+        when "goto"
+          nil
+        else
+          reads.call(s)
+        end
+      end
+      open.delete(block)
+    end
+    walk.call(stmts, 0)
+    ends = {}
+    free = Hash.new { |h, k| h[k] = [] }
+    variables = []
+    done = 0
+    from.each do |r, at|
+      to = last[r]
+      next if own[r] || to.nil?
+      label = labels.bsearch { |l| l > at }
+      next if label && label <= to
+      # (a value that its last reader's statement sets may take the reader's variable: the read comes first)
+      while done < at
+        done += 1
+        ends.delete(done)&.each { |id, ct| free[ct] << id }
+      end
+      ct = reg_ctype(@regs[r])
+      id = free[ct].pop
+      variables << [id = "v#{variables.length}", ct] if id.nil?
+      @shared[r] = id
+      (ends[to] ||= []) << [id, ct]
+    end
+    variables
+  end
+
   def label_id(l)
     raise BadIR, "label #{text_of(l)}" unless l.is_a?(IRStr)
     @labels[l.to_s] ||= "L_" + mangle(l.to_s)
@@ -1003,7 +1082,7 @@ class CEmit
 
   def reg_ref(r)
     raise Refused, "register #{r} is not defined in #{@fname}" unless @regs.key?(r)
-    "r" + r[1, r.length - 1]
+    @shared[r] || "r" + r[1, r.length - 1]
   end
 
   # A register's IR type (for a typed operand).

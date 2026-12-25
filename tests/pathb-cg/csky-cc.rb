@@ -2,14 +2,14 @@
 # frozen_string_literal: true
 
 # csky-elf-gcc (CSKY_CC) as the C compiler and linker of tests/pathb-cg/cross.sh csky and csky_fpu: a static program for qemu's user mode,
-# with newlib on Linux's system calls (3rd/qbe/tools/csky). The tests' C is written for a `long` of 8 bytes, as the IL's l is: here it is
+# with newlib on Linux's system calls (tests/il/tools/csky). The tests' C is written for a `long` of 8 bytes, as the IL's l is: here it is
 # a long long.
 #   csky-cc.rb [-O1 ...] -o OUT FILE.c FILE.s ... [-lm]
 require "shellwords"
 require "tmpdir"
 require_relative "llp64"
 
-here = File.join(__dir__, "../../3rd/qbe/tools/csky")
+here = File.join(__dir__, "../il/tools/csky")
 args = ARGV.reject { |a| a == "-lstdc++" }
 Dir.mktmpdir do |dir|
   args.map!.with_index do |a, k|

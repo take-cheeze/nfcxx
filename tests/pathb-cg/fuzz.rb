@@ -1,14 +1,15 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Random functions in QBE's IL and a C program that calls them and prints what they compute, what they pass to external
+# Random functions in the IL and a C program that calls them and prints what they compute, what they pass to external
 # functions and what they leave in memory: PREFIX.il and PREFIX.c. The functions are defined for every input (shifts
 # below 32, divisors that are not 0 or -1, addresses inside of the 256 bytes of an object, loops of 1 to 8 turns), and
-# they negate no float, so that every NaN is the default one: two code generators have to agree on all of it.
+# they negate no float, so that every NaN is the default one: il-c.rb's C++ and the code generator have to agree on all of it.
 #   fuzz.rb SEED COUNT PREFIX [TARGET]
-# arm64: without tables of jumps, which QBE has for x86-64 only. rv64: also without landing pads, which QBE has not for it, and
-# without floats as unsigned numbers that these cannot hold, as arm64. i386, i386_regparm3: addresses are words, and there are no floats (QBE has
-# none for them), nor landing pads. csky, csky_fpu: addresses are words, and there are no landing pads (tests/csky has them).
+# Not for x86-64 Linux, and its form for the other targets: arm64, rv64: no floats as unsigned numbers that these cannot hold. i386,
+# i386_regparm3: addresses are words, and there are no floats, nor landing pads. csky, csky_fpu: addresses are words, and there are no landing pads (tests/csky has them).
+# mips_psp: as csky, and a float that is not finite becomes 0 where it is made (the driver's fin): a NaN's bits are libgcc's and the
+# emulator's there, not what il-c.rb's reference has.
 class Fuzz
   INTS = [0, 1, -1, 2, 3, 5, 7, 8, 9, 10, 12, 16, 24, 31, 32, 63, 64, 100, 127, 128, 255, 256, 1000, 4095, 65_535, 65_536,
           1_000_003, 2**31 - 1, -2**31, -7, -128, -10].freeze
@@ -23,9 +24,10 @@ class Fuzz
     @r = random
     @x86 = arch.nil?
     @ia32 = arch.to_s.start_with?("i386")
-    @csky = arch.to_s.start_with?("csky")
+    @mips = arch.to_s.start_with?("mips")
+    @csky = arch.to_s.start_with?("csky") || @mips
     @words = @ia32 || @csky
-    @pads = arch != "rv64" && !@words
+    @pads = !@words
     @p = @words ? "w" : "l"   # the class of an address
     @params = PARAMS.map { |v, c| [v, flat(c)] }
     @n = number
@@ -74,15 +76,20 @@ class Fuzz
   end
 
   def float(env, cls)
-    case @r.rand
-    when 0...0.5 then let(cls, "#{pick(%w[add sub mul add])} #{val(env, cls)}, #{val(env, cls)}")
-    when 0.5...0.6 then let(cls, "sub #{cls}_0, #{val(env, cls)}")
-    when 0.6...0.75 then let(cls, "#{pick(%w[swtof uwtof])} #{val(env, "w")}")
-    when 0.75...0.8 then let(cls, "#{pick(%w[sltof ultof])} #{val(env, "l")}")
-    when 0.8...0.9 then let(cls, cls == "d" ? "exts #{val(env, "s")}" : "truncd #{val(env, "d")}")
-    else let(cls, "load#{cls} #{address(env)}")
-    end
+    v =
+      case @r.rand
+      when 0...0.5 then let(cls, "#{pick(%w[add sub mul add])} #{val(env, cls)}, #{val(env, cls)}")
+      when 0.5...0.6 then let(cls, "sub #{cls}_0, #{val(env, cls)}")
+      when 0.6...0.75 then let(cls, "#{pick(%w[swtof uwtof])} #{val(env, "w")}")
+      when 0.75...0.8 then let(cls, "#{pick(%w[sltof ultof])} #{val(env, "l")}")
+      when 0.8...0.9 then let(cls, cls == "d" ? "exts #{val(env, "s")}" : "truncd #{val(env, "d")}")
+      else let(cls, "load#{cls} #{address(env)}")
+      end
+    finite(v, cls)
   end
+
+  # mips_psp: the reference is another machine's, whose NaN has other bits: a float that is not finite becomes 0 (the driver's fin)
+  def finite(v, cls) = @mips && %w[s d].include?(cls) ? let(cls, "call $fin#{cls}(#{cls} #{v})") : v
 
   def division(env, cls)
     op = pick(%w[div rem udiv urem])
@@ -121,7 +128,53 @@ class Fuzz
     [let("l", "call $f#{@r.rand(@n)}(#{args}, #{@p} %pm, w %dep1)"), "l"]
   end
 
+  # variables in slots of their own, which only loads and stores use (promote.cpp makes temporaries of them): name, the store, the loads,
+  # the class
+  VARS = [["%vb", "storeb", %w[loadsb loadub], "w"], ["%vh", "storeh", %w[loadsh loaduh], "w"], ["%vw", "storew", %w[loadw loadw loadsw loaduw], "w"],
+          ["%vl", "storel", %w[loadl], "l"], ["%vd", "stored", %w[loadd loadd loadl], "d"], ["%vs", "stores", %w[loads loads loadw], "s"]].freeze
+
+  def variable(env)
+    name, store, loads, cls = pick(@vars)
+    return put("#{store} #{val(env, cls)}, #{name}") if @r.rand < 0.5
+
+    load = pick(loads)
+    as = case load
+         when "loadl", "loadsw", "loaduw" then "l"
+         when "loads", "loadd" then cls
+         when "loadw" then "w"
+         else pick(%w[w l])
+         end
+    env << [let(as, "#{load} #{name}"), as]
+  end
+
+  # objects of 24 bytes whose parts are stored, read and copied (promote.cpp makes temporaries of some parts; frame.cpp drops the stores that
+  # nothing reads and gives objects a place together): some that are in use here only, and two that any place in the function uses
+  def objects(env)
+    here = Array.new(@r.rand(0..2)) { "%ob#{@objs += 1}" }
+    here.each { |o| [0, 8, 16].each { |at| put("storel #{val(env, "l")}, #{part(o, at)}") } }
+    all = here + (@held ? %w[%oh1 %oh2] : [])
+    return if all.empty?
+
+    @r.rand(2..7).times do
+      o = pick(all)
+      case @r.rand
+      when 0...0.45
+        size = pick([1, 2, 4, 8, 8, 8])
+        put("store#{{1 => "b", 2 => "h", 4 => "w", 8 => "l"}[size]} #{val(env, size == 8 ? "l" : "w")}, #{part(o, @r.rand(24 / size) * size)}")
+      when 0.45...0.6 then (all - [o]).sample(random: @r)&.then { |from| put("blit #{from}, #{o}, 24") }
+      else
+        op, cls, size = pick([%w[loadub w 1], %w[loadsb l 1], %w[loaduh w 2], %w[loadsh l 2], %w[loadw w 4], %w[loadsw l 4], *([%w[loadl l 8]] * 6)])
+        env << [let(cls, "#{op} #{part(o, @r.rand(24 / size.to_i) * size.to_i)}"), cls]
+      end
+    end
+  end
+
+  def part(obj, at) = at.zero? ? obj : let(@p, "add #{obj}, #{at}")
+
   def instruction(env)
+    return variable(env) if @vars && @r.rand < 0.2
+    return objects(env) if @r.rand < 0.1
+
     if @r.rand < 0.15 && !@ia32
       cls = pick(%w[s d])
       env << [float(env, cls), cls]
@@ -161,7 +214,7 @@ class Fuzz
         return store(env) if @ia32
 
         of, cls = pick(%w[s d]), "l"
-        # (what a float out of the range becomes is up to the machine, and QBE's constants have x86-64's)
+        # (what a float out of the range becomes is up to the machine: il-c.rb has x86-64's)
         from = @x86 ? val(env, of) : let(of, "ultof #{let("l", "and #{val(env, "l")}, 1099511627775")}")
         let("l", "#{of}toui #{from}")
       when 0.95...0.96
@@ -175,7 +228,7 @@ class Fuzz
   end
 
   # Structured statements. The lines go on in the block at its end, and env has what is defined there.
-  def body(env, depth, top = false)
+  def body(env, depth)
     @r.rand(1..4).times do
       @r.rand(1..8).times { instruction(env) }
       next if depth <= 0
@@ -184,7 +237,7 @@ class Fuzz
       when 0...0.35 then branch(env, depth)
       when 0.35...0.65 then loop_(env, depth)
       when 0.65...0.75 then switch(env)
-      when 0.75...0.95 then try(env, top)
+      when 0.75...0.95 then try(env)
       end
     end
   end
@@ -241,10 +294,9 @@ class Fuzz
   end
 
   # Calls that may throw an int or a long ($thr does, by its argument, and so do the functions that call it) in a few
-  # blocks with a landing pad: it catches one or both, or cleans up and resumes. QBE knows no way from the calls to the
-  # pad, so that the pad, and what follows both, can only have the entry block's values and what is in memory: the ways
-  # meet again only outside of other statements.
-  def try(env, top)
+  # blocks with a landing pad: it catches one or both, or cleans up and resumes. It has the values from before those blocks and
+  # what is in memory; so does what follows, but for a phi.
+  def try(env)
     return put("storel #{val(env, "l")}, #{address(env)}") unless @pads
 
     pad, join = label, label
@@ -263,7 +315,7 @@ class Fuzz
     put("jmp #{join}")
     clauses = pick([[1], [2], [1, 2], [2, 1], []])
     @lines << pad << "  ehpad #{clauses.empty? ? 1 : @r.rand(2)} #{clauses.join(" ")}"
-    e = @entry.dup
+    e = env.dup
     exception, selector = let("l", "ehptr"), let("l", "ehsel")
     @r.rand(4).times { instruction(e) }
     resume = label
@@ -277,10 +329,9 @@ class Fuzz
       e << [let("l", "loadsw #{let("l", "call $__cxa_begin_catch(l #{exception})")}"), "l"] << [selector, "l"]
       put("call $__cxa_end_catch()")
       @r.rand(4).times { instruction(e) }
-      if top
+      if @r.rand < 0.8
         from << "#{block} #{val(e, cls)}"
         put("jmp #{join}")
-        env.replace(@entry)
       else
         put("ret #{val(e, "l")}")
       end
@@ -297,14 +348,7 @@ class Fuzz
     to = Array.new(@r.rand(2..6)) { label }
     join = label
     index = let("w", "and #{val(env, "w")}, 7")
-    if @x86 || @csky then put("jtab #{index}, #{to.rotate(-1).join(", ")}")
-    else
-      to[...-1].each_with_index do |l, i|
-        put("jnz #{let("w", "ceqw #{index}, #{i}")}, #{l}, #{other = label}")
-        @lines << other
-      end
-      put("jmp #{to.last}")
-    end
+    put("jtab #{index}, #{to.rotate(-1).join(", ")}")
     from = to.map do |l|
       @lines << l
       e = env.dup
@@ -319,15 +363,23 @@ class Fuzz
   def function
     @lines = ["@s", *(["  ehtype 1 $_ZTIi", "  ehtype 2 $_ZTIl", "  ehnothrow $__cxa_begin_catch $__cxa_end_catch"] if @pads),
               "  %fr =#{@p} alloc16 256", "  %dep1 =w sub %dep, 1", "  %over =w cslew %dep, 0"]
+    @vars = (@ia32 ? VARS.reject { |v| %w[%vd %vs].include?(v[0]) } : VARS if @r.rand < 0.5)
+    @vars&.each { |v| @lines << "  #{v[0]} =#{@p} #{%w[l d].include?(v[3]) ? "alloc8 8" : "alloc4 4"}" }
+    @objs = 0
+    @held = @r.rand < 0.5
+    objects = @lines.length
     @entry = @params.map(&:dup)
     8.times do
       cls = flat(pick(%w[w l l d]))
-      @entry << [let(cls, "#{pick(%w[add sub mul])} #{val(@entry, cls)}, #{val(@entry, cls)}"), cls]
+      @entry << [finite(let(cls, "#{pick(%w[add sub mul])} #{val(@entry, cls)}, #{val(@entry, cls)}"), cls), cls]
     end
     @lines.push("  jnz %over, @no, @go", "@no", "  ret %b", "@go")
     (0...256).step(8) { |o| put("storel #{o * 7919}, #{let(@p, "add %fr, #{o}", "%z#{o}")}") }
     env = @entry.dup
-    body(env, pick([0, 1, 2, 2, 3]), true)
+    %w[%oh1 %oh2].each { |o| [0, 8, 16].each { |at| put("storel #{val(env, "l")}, #{part(o, at)}") } } if @held
+    @vars&.each { |v| put("#{v[1]} #{val(env, v[3])}, #{v[0]}") }
+    body(env, pick([0, 1, 2, 2, 3]))
+    @lines.insert(objects, *((1..@objs).map { |n| "%ob#{n}" } + (@held ? %w[%oh1 %oh2] : [])).map { |o| "  #{o} =#{@p} alloc8 24" })
     hash = "0"
     (env.last(14) + env.first(6)).each do |v, cls|
       v = let("w", "cast #{v}") if cls == "s"
@@ -400,6 +452,8 @@ class Fuzz
       static unsigned long h;
       static int calls;
       static void mix(unsigned long x) { h = (h ^ x) * 0x100000001b3ul; }
+      double find(double x) { return x - x == 0 ? x : 0; }
+      float fins(float x) { return x - x == 0 ? x : 0; }
       static unsigned long bits(double d) {
         unsigned long x;
         if (isnan(d)) return 7;
@@ -416,12 +470,12 @@ class Fuzz
       int main(void) {
         for (int i = 0; i < N; i++)
           for (int k = 0; k < 4; k++) {
-            char pm[512];
+            static char pm[512];   // (il-c.rb: an address may be a word)
             for (int j = 0; j < 512; j++) mem[j] = j * 7 + i, pm[j] = j * 3 + k;
             h = 5, calls = 0;
             long r = f[i](k * 1000 - 17, k * 0x123456789l - 3, k * 1.5 - 2, k - .25f, -k * 77, i + k * 5, pm, 3);
             unsigned long m = 0;
-            for (int j = 0; j < 512; j++) m = m * 31 + (unsigned char)mem[j] + pm[j] * 17;
+            for (int j = 0; j < 512; j++) m = m * 31 + (unsigned char)mem[j] + (signed char)pm[j] * 17;
             printf("f%d.%d %lx %lx %lx\\n", i, k, r, h, m);
             fflush(stdout);
           }
@@ -435,7 +489,7 @@ if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
   random = Random.new(seed.to_i)
   count = count.to_i
-  il = (arch == "rv64" || arch.to_s.start_with?("i386", "csky") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
+  il = (arch.to_s.start_with?("i386", "csky", "mips") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
   il.gsub!("(l %e, l $_ZTI", "(l %e, l extern $_ZTI") if arch.to_s.start_with?("arm64")   # (they are in a shared library, which the linker has to know, also for a PIE)
   File.write("#{prefix}.il", il)
   c = Fuzz.driver(count)

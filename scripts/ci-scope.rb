@@ -17,20 +17,22 @@ module CiScope
   SHARED_PREFIXES = %w[tools/mrbbc/ tests/mrbbc/runtime/ bc2cpp/tools/mrbc_rb/].freeze
   # Preserve the Path B selection, including all scripts and runtime code.
   # Byte matching and absolute anchors also handle unusual git filenames.
-  PATHB = %r{\A(?:be/|3rd/(?:edg|qbe)\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
+  PATHB = %r{\A(?:be/|3rd/edg\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
     tests/realworld/|\.github/actions/|
     tests/(?:pathb/|pathb-|vectorize/|wasm/|sycl/|mruby/|cases/|cpp-features/|ehshim/|safeptr/|nfcc/)|nfcc\z|
-    tools/pathb-spirv-emit/|tools/qbe-as/|tools/pathb-cg/|tests/qbe-as/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
+    tools/pathb-spirv-emit/|tools/qbe-as/|tools/pathb-cg/|tools/pathb-jit/|tests/qbe-as/|tests/il/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
   FULL_JOBS = %w[test arm-test borrowck-gate].freeze
   # The macOS arm64 suites: with the general suites on main and manual runs; on a pull request only for a change to what is
   # particular to macOS there (macos?), because hosted macOS runners are scarce (docs/notes/ci-scope-selection.md). Paths:
-  # what the job builds (EDG and QBE), the driver's host and platform code, and the suites it runs.
+  # what the job builds (EDG and the JIT), the driver's host and platform code, and the suites it runs.
   MACOS_JOBS = %w[macos-suites].freeze
-  MACOS = %r{\A(?:3rd/(?:edg|qbe)\z|scripts/setup-(?:edg|qbe|pathb)\.sh\z|scripts/qbe-[^/]*\.patch\z|
+  MACOS = %r{\A(?:3rd/edg\z|scripts/setup-(?:edg|pathb)\.sh\z|
     be/nfcxx_ldrt\.c\z|nfcxx\z|
     scripts/(?:nfcxx-(?:body|host-cflags|host-libs|gcc-plan|freestanding|freestanding-setup)|gcc-cc|host-sys|
-      pathb-(?:ldrt|x87-thunks))\.rb\z|
+      pathb-(?:jit|ldrt|x87-thunks))\.rb\z|
     tools/pathb-cg/a64|tests/pathb-cg/apple|
+    lib/uop/nfcuop_(?:metal|coreml|ane|objc|raw)\.|tests/uop/(?:metal/|coreml/|test_metal|test_coreml|test_ane|device_cases)|
+    tools/pathb-jit/|tests/pathb-jit/|tools/qbe-as/(?:arm64|dwarf|lib|macho)\.cpp\z|
     tests/(?:run\.sh\z|(?:builtins|trace|c|cxx-driver|lib|target)/))}nx
   # Elsewhere in what the job reads, a changed line that names macOS (the Mach-O branch of an emitter, the job itself).
   MACOS_WORD = /darwin|macos|__APPLE__|mach-o/in

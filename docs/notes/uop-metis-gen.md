@@ -37,9 +37,14 @@ same lowered IR, segments and weight packing as the AxScript emitter and differs
 
 - **No copies.** An operation writes where its result has to be: a residual's slot, a concat's part, an image's place in the
   next segment's batch. alto's program gathers batches in L2 and copies them back.
-- **Weights ahead.** A step's weights, scales and biases are one blob in the order the core reads them, on its way from DDR while
-  the step before computes. So is the next image.
-- **L1** is allocated from the steps each buffer is live in. Where it is short, the biggest blobs lose their head start; if
+- **Weights ahead.** A step's weights, scales and biases are one blob in the order the core reads them, on its way into L1 while
+  steps before it compute. So is the next image.
+- **The IMC filled ahead.** The array has 4 sets. A step's weights go into sets the running step does not use, while that computes.
+- **Steps queued behind one another.** A step's commands are issued while the one before runs. Its IFDs wait for that one's ODR with a
+  hardware token, not the core with a software one.
+- **L2.** The blobs that are loaded most often (a batch gathered from smaller ones loads its weights again) stay in L2, up to `--l2=MB`
+  for each core, 7.5 unless told otherwise. The runtime loads no pool above about 8 MB there, and `--l2=0` leaves L2 to other models.
+- **L1** is allocated from the steps each buffer is live in. Where it is short, blobs start later; if
   that is not enough, the smaller batches of `--fallbacks` are tried in turn.
 
 On the card (h8, 2026-12-25, power limiter off, both builds on the same day), all outputs bit-exact with `exec_tg` on the IR
@@ -51,6 +56,36 @@ On the card (h8, 2026-12-25, power limiter off, both builds on the same day), al
 | ResNet-50 | 1902 | 1444 | 1761 | 2090 |
 | MobileNetV2 | 1952 | 1480 | 1858 | 2410 |
 | MobileNetV3-Small | 1347 | 886 | 2299 | 2932 |
+
+That was before the IMC was filled ahead, steps were queued and L2 was used. With those, against the same streams without (h8, the
+same day, all bit-exact on 8 images; images/s vary by some 5% from run to run, here the last run):
+
+| model (224 pixels unless noted) | us/image (1 core): before | now | images/s (4 cores): before | now |
+|---|---|---|---|---|
+| ResNet-18 | 573 | 494 | 5243 | 5811 |
+| ResNet-50 | 1443 | 1179 | 2086 | 2907 |
+| ResNeXt-50 | 1897 | 1540 | 1432 | 1930 |
+| MobileNetV2 | 1480 | 1253 | 2405 | 2860 |
+| MobileNetV3-Small | 886 | 720 | 2826 | 3800 |
+| SegNet, 128 | 572 | 451 | 1898 | 2167 |
+| RsNet, 128 | 648 | 487 | 4026 | 5324 |
+| AttnNet, 112 | 147 | 127 | 17160 | 19546 |
+| TinyNet | 554 | 505 | 5856 | 6309 |
+| TinyDet | 546 | 493 | 5014 | 5360 |
+| YOLOv8-like (256) | 1026 | 919 | 1899 | 2077 |
+| UNet | 1055 | 1008 | 1562 | 1723 |
+
+What each part gave, us/image on one core and images/s on four, added one after another:
+
+| model | before | L2 | + IMC ahead | + queued steps |
+|---|---|---|---|---|
+| ResNet-18 | 573, 5243 | 569, 5592 | 532, 5951 | 503, 5846 |
+| ResNet-50 | 1443, 2086 | 1418, 2437 | 1432, 2393 | 1177, 2876 |
+| MobileNetV2 | 1480, 2405 | 1479, 2452 | 1413, 2547 | 1264, 2851 |
+| MobileNetV3-Small | 886, 2826 | 853, 3460 | 774, 3625 | 719, 3796 |
+
+The last column also has a faster planner and better estimates of the steps' cycles. The rest of a step's cost is still about its
+matrix words; how long the commands take to issue was only inferred from a fit over these four models (some 4,400 cycles a step).
 
 The general bilinear `resize` and `attn` came later that day, so every operation the lowering emits has a stream now. Ours on the
 card, bit-exact on 8 images, next to alto's times of 2026-12-06 (128 images; the power limiter's state then is not recorded):
@@ -83,6 +118,9 @@ What the hardware does and the SDK does not say:
   has to be folded into its rows.
 - The IAU's registers live from one command to the next, so a sum too long for its memory is a loop between two short programs.
 - DPU opcode 9 is `min`.
+- An IMC set can be written while another one computes.
+- An ODR's `produce` token to an IFD comes when its last word is in L1.
+- The runtime refuses a constant pool of no bytes.
 - `vtrsp_mode` 1 transposes 64 words by 64 bytes, but only on an ODR. The IFD that loads the IMC takes the bits and ignores them.
 
 `tests/uop/metis/test_metis_stream.rb` runs generated streams in an interpreter with these rules (`metis_sim.rb`) and compares every

@@ -232,8 +232,10 @@ edit.call("pragma.c", [
   ["    ppp->il_pragma_entry = pp;\n",
    "    ppp->il_pragma_entry = pp;\n" \
    "    if (nfcxx_openmp_on() && entity_kind == iek_routine) nfcxx_omp_varies((void *)entity_ptr, ppp->id_position.seq, ppp->pragma_text);\n" \
-   "    if (nfcxx_openmp_on() && ppp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized)\n" \
-   "      nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->bound = 1;\n", 1],
+   "    if (nfcxx_openmp_on() && ppp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized) {\n" \
+   "      nfcxx_omp_text *line = nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text);\n" \
+   "      if (entity_kind != iek_statement && nfcxx_omp_has_statement(ppp->pragma_text)) line->passed = 1; else line->bound = 1;\n" \
+   "    }\n", 1],
   # reading past the line is no error yet: it may be a look-ahead
   ["      case pbk_next_construct:\n        if (pkdp->error_severity != es_none) {\n",
    "      case pbk_next_construct:\n" \
@@ -317,7 +319,7 @@ edit.call("class_decl.c", [
    "a_type_ptr make_va_list_tag_type(void)\n", 1],
   ["}  /* make_va_list_tag_type */\n", "}  /* make_va_list_tag_type */\n#undef target_is_arm_based\n#undef target_is_x86_based\n", 1]], patched: true)
 edit.call("templates.c", [
-  [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_TEMPLATES 1\n#{inc}\nBEGIN_EDG_NAMESPACE\n) +
+  [%(#include "layout.h"\n), %(#include "layout.h"\n#include "overload.h"\n#define NFCXX_OMP_TEMPLATES 1\n#{inc}\nBEGIN_EDG_NAMESPACE\n) +
    "void nfcxx_omp_declarator(void);\nvoid nfcxx_omp_template_held(a_pending_pragma_list **bound);\nvoid nfcxx_omp_cannot_bind(int keep);\nvoid nfcxx_omp_instantiated(a_routine_ptr r);\nvoid nfcxx_omp_instance_variants(void);\nEND_EDG_NAMESPACE\n", 1],
   # `declare variant` as an attribute after `template <...>` or after the declarator's name
   ["  state->is_template_rescan = !is_initial_decl;\n  state->prefix_attributes = scan_attributes(al_prefix);\n",
@@ -338,7 +340,6 @@ edit.call("templates.c", [
    "      if (nfcxx_omp_undefined_variants()) additional_instantiation_wrapup_required = tup->additional_instantiation_wrapup_required = TRUE;\n", 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
-# `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
 edit.call("lower_il.c", [
   # the value of a thread_local reference is what its wrapper returns (lower_init.c above)
   ["    new_expr = make_call_node(wrapper, (an_expr_node_ptr)NULL);\n    check_assertion(!new_expr->is_lvalue);\n",
@@ -348,6 +349,7 @@ edit.call("lower_il.c", [
    "      overwrite_node(expr, new_expr);\n" \
    "      return;\n" \
    "    }  /* if */\n", 1],
+  # `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{inc}), 1],
   ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
    "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \
@@ -635,6 +637,8 @@ edit.call("lower_c99.c", [
   end,
   ["  real_part->next = imag_part;\n\n  pair = ", "  nfcxx_cint_constant_parts(fkind, constant, real_part, imag_part);\n  real_part->next = imag_part;\n\n  pair = ", 1]])
 RB
+# 1d. The dates and file names of reproducible output (be/nfcxx_repro.h), on top of the edits above
+ruby "$root/scripts/edg-repro.rb" "$src/src" "$tree/src"
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.
 cat > "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" <<'CFG'
@@ -653,9 +657,14 @@ DO_IL_LOWERING=1
 LOWER_VARIABLE_LENGTH_ARRAYS=1
 # The text of `#pragma omp` lines reaches the back end (1c above)
 INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL=1
+# g++'s -ftemplate-depth, 900 (EDG: 64). scripts/edg-repro.cmake has the same for the other front end. 300 in the browser: about
+# 600 levels fill a JavaScript engine's stack, and a recursion without an end has to be an error of the source there too.
+DEFAULT_MAX_PENDING_INSTANTIATIONS=@DEPTH@
 import <support/platform/linux/cpfe>
 import <support/build-type/release/cpfe>
 CFG
+depth=900; [ "$emscripten" != 1 ] || depth=300
+sed -i.bak "s/=@DEPTH@$/=$depth/" "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef" && rm -f "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef.bak"
 # Exception handling (docs/notes/pathb-zero-cost-eh.md). PATHB_EH=tables (the default): zero-cost exception handling,
 # EDG's "partial lowering" EH scheme: try, catch and throw stay in the IL; the cleanups are described by the region table
 # EDG's portable scheme builds (with stack-offset handles), and leck_cleanup_state nodes say which region is current. There
@@ -682,9 +691,11 @@ if [ "$emscripten" != 1 ]; then  # native host: SoftFloat from the host C compil
 sf=$root/build/softfloat-native
 sf_commit=497c81c1f5016dc6ef5b3219ece2f3c261d4d8f1; sf_config=${PATHB_SOFTFLOAT_CONFIG:-Linux-x86_64-GCC}
 sf_cc=${CC:-cc}; sf_ar=${AR:-ar}
-if [ ! -f "$sf/build/$sf_config/softfloat.a" ] || [ "$(git -C "$sf" rev-parse HEAD 2>/dev/null)" != $sf_commit ]; then
+# PATHB_SOFTFLOAT_SRC: a source tree of that commit to copy, in place of the clone (nix/package.nix: a build without a network)
+if [ ! -f "$sf/build/$sf_config/softfloat.a" ] ||
+   { [ -z "${PATHB_SOFTFLOAT_SRC:-}" ] && [ "$(git -C "$sf" rev-parse HEAD 2>/dev/null)" != $sf_commit ]; }; then
   command -v "$sf_cc" >/dev/null || { echo "setup-pathb: $sf_cc is not on PATH" >&2; exit 1; }
-  clone_softfloat
+  if [ -n "${PATHB_SOFTFLOAT_SRC:-}" ]; then rm -rf "$sf"; mkdir -p "$sf"; cp -r "$PATHB_SOFTFLOAT_SRC/." "$sf"; chmod -R u+w "$sf"; else clone_softfloat; fi
   make -s -C "$sf/build/$sf_config" -j"${PATHB_JOBS:-4}" MAKELIB="$sf_ar crs \$@" \
     COMPILE_C="$sf_cc -c -Werror-implicit-function-declaration -DSOFTFLOAT_FAST_INT64 \$(SOFTFLOAT_OPTS) \$(C_INCLUDES) -O2 -o \$@"
 fi
@@ -873,5 +884,5 @@ if [ "$emscripten" = 1 ]; then
 else
   echo "Path B cpfe built: $out/cmake/bin/cpfe (base dir: $base)"
   ruby "$root/scripts/qbe-as.rb" --quiet || echo "setup-pathb: tools/qbe-as not built: cc assembles" >&2   # else on the first compile
-  [ "$(uname -s)" != Linux ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built: QBE makes the code" >&2
+  [ "$(uname -s)" != Linux ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built" >&2
 fi

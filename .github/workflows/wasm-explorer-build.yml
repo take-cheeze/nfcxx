@@ -55,7 +55,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: steps.harness.outputs.cache-hit != 'true'
@@ -106,7 +106,7 @@ jobs:
           path: |
             build/pathb-wasm
             build/softfloat
-          key: pathb-wasm-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh', 'scripts/setup-emsdk.sh', 'scripts/setup-emsdk.rb', 'scripts/setup-common.rb') }}
+          key: pathb-wasm-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh', 'scripts/setup-emsdk.sh', 'scripts/setup-emsdk.rb', 'scripts/setup-common.rb') }}
 
       # The page's own scripts (llvm-to-pathb.rb, pathb-wasm-emit.rb), built for the browser through mrbbc
       # (scripts/setup-mrbbc-wasm.rb): lowered by mrbc_rb, which needs the root Gemfile's Prism, so under bundle exec.

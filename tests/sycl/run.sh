@@ -5,7 +5,7 @@
 #   Level Zero    scripts/sycl-build.rb --backend=level-zero: the same SPIR-V through the Level Zero API (rt_level_zero.hpp).
 #   WebGPU path   scripts/sycl-build.rb compiles the device pass (WGSL) and the host side with nfcxx; the program runs the
 #                 kernels through tests/sycl/server.cjs (Chromium's WebGPU: a GPU, or SwiftShader without one).
-#                 Needs the Path B harness (scripts/setup-pathb.sh), the nfcxx build (setup-edg.sh, setup-qbe.sh), node,
+#                 Needs the Path B harness (scripts/setup-pathb.sh), the nfcxx build (setup-edg.sh), node,
 #                 Playwright and a Chromium with WebGPU. The WebGPU part skips (exit 0) when one is missing.
 # Programs:  pass: prints "NAME ok";  trap: the run fails with exit 71 and says why;  refuse: the device compile exits 3.
 set -uo pipefail
@@ -17,7 +17,7 @@ trap 'rm -rf "$out"' EXIT
 fail=0
 nfcxx=$root/nfcxx
 have_nfcxx=0
-[ -x "$root/build/edg/bin/eccp" ] && [ -x "$root/build/qbe/qbe" ] && have_nfcxx=1
+[ -x "$root/build/edg/bin/eccp" ] && have_nfcxx=1
 
 # The builds dominate the time (a device compile is ~20 s, one core each), so every section builds its programs in parallel
 # first and then runs them one by one in the listed order (the output reads as before). sycl-build.rb keys its intermediates

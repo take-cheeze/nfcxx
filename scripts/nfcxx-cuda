@@ -9,6 +9,7 @@
 #
 # Flags llama.cpp passes (ggml/src/ggml-cuda/CMakeLists.txt) and what they become:
 #   -use_fast_math        NFCXX_CUDA_FAST_MATH=1: f32 subnormals flushed, division and square root approximate
+#   -fmad=false           NFCXX_CUDA_FMAD=0: a * b + c rounds twice
 #   -extended-lambda      ignored: EDG accepts device lambdas as it accepts host lambdas
 #   -lineinfo             ignored: no debug line tables for device code
 #   -compress-mode=*      ignored: the output is an object, not a fatbin
@@ -79,6 +80,8 @@ while [ $# -gt 0 ]; do
     -o) out=$1; shift ;;
     -o?*) out=${a#-o} ;;
     -use_fast_math|--use_fast_math) export NFCXX_CUDA_FAST_MATH=1 ;;
+    -fmad=false|--fmad=false) export NFCXX_CUDA_FMAD=0 ;;
+    -fmad=true|--fmad=true) export NFCXX_CUDA_FMAD=1 ;;
     -extended-lambda|--extended-lambda|-lineinfo|--generate-line-info|-compress-mode=*|--compress-mode=*) ;;
     -O|-O[0-3s]|-O[0-3]=*|-g|-G|--device-debug|--debug|-DNDEBUG|-w|--no-host-device-move-forward) ;;   # optimisation/debug level: nfcxx's own
     -Werror) [ "${1:-}" = all-warnings ] && shift ;;   # -Werror all-warnings: warnings do not stop the build

@@ -10,7 +10,7 @@
 # tensor is taken for the int8 one of values less by 128.
 # The module multiplies by a 16-bit integer / 2**shift, with one shift for a layer, and its bias has 16 bits and one shift for a layer too. What
 # that can change of an output is printed for each layer, in steps of the output.
-# With 4 kernels at a time, a convolution (not of an image, and not depthwise) all of whose weights are from -8 to 7 is stored with 4 bits for each.
+# With 4 kernels at a time the module takes 8 kernels a step where a sum has 2 steps or more, and a row of the weights has 64 bytes (driver.h).
 require "fileutils"
 require_relative "uopgen/targets/onnx_model"
 O = UopGen::OnnxModel
@@ -413,32 +413,31 @@ layers.each_with_index do |l, i|
   elsif !l.depthwise then atoms = (l.c + 7) / 8
   end
   steps = (l.other ? 2 : l.kh) * columns * atoms
-  int4 = kernels == 4 && !l.depthwise && !image && steps > 1 && l.weight.all? { |v| v.between?(-8, 7) }
-  wide = int4 || (kernels == 4 && l.depthwise && steps > 1) # driver.h's
+  wide = kernels == 4 && !image && steps > 1 # driver.h's
   at_once = wide ? 8 : kernels
   rounded = (l.k + at_once - 1) / at_once * at_once
   top, left_, bottom, right = l.pads
   # in the order of driver.h's Layer
   numbers = [l.w, l.h, l.c, l.k, l.kw, l.kh, l.sx, l.sy, left_, right, top, bottom, l.pad, 0, bias_shift, shift]
   from = l.from.map { |f| f ? numbers_of[f] : 0 }
-  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?, int4]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
+  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
   bytes = []
   (0...rounded).step(8) do |group|
     atoms.times do |a|
       (l.other ? 2 : l.kh).times do |r|
         columns.times do |s|
-          (group...(wide ? group + 4 : [group + 8, rounded].min)).each do |slot|
+          in_group = [8, rounded - group].min
+          # driver.h's slots: of a row of 64 bytes, without wide the first 4 are used
+          (0...(kernels == 4 ? (wide ? 8 : in_group * 2) : in_group)).each do |n|
+            slot = group + n
             8.times do |b| # driver.h's weight_at
-              k = wide && l.depthwise ? group + b : slot
+              k = wide && l.depthwise ? group + b : kernels != 4 || wide ? slot : n % 8 < 4 ? group + n / 8 * 4 + n % 8 : -1
+              next bytes << 0 if k < 0
               column, channel, there = if wide && l.depthwise then [s, 0, slot == group]
                                        elsif l.depthwise then [s, 0, b == k % 8]
                                        elsif image then [l.kw - 1 - a * pixels - (7 - b) / l.c, l.c - 1 - (7 - b) % l.c, (7 - b) / l.c < pixels]
                                        else [s, a * 8 + b, a * 8 + b < l.c]
                                        end
-              if int4 # two kernels' in a byte
-                low, high = [k, k + 4].map { |n| there && n < l.k ? l.weight[((n * per_kernel + channel) * l.kh + r) * l.kw + column] : 0 }
-                next bytes << ((low & 15) | (high * 16))
-              end
               there &&= column >= 0 && k < l.k
               bytes << (!there ? 0 : l.other ? [p, q][r] : one ? 1 : l.weight[((k * per_kernel + channel) * l.kh + r) * l.kw + column])
             end

@@ -1,0 +1,1 @@
+- `MRBBC_BACKEND=c scripts/mrbbc-run script.rb` compiles the script through C and the C compiler instead of QBE: a slower first run for faster code (the RPG Maker 2000 simulator runs 38 % more battles per second with gcc).

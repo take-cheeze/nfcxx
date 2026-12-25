@@ -142,6 +142,17 @@ struct ExprCurPos : Expr {
   void eval(Env *, Value &) override;
 };
 
+// --- for the collector (nfcast_nix_gc.cpp) ---
+struct StackPart {   // of a thread that waits: from where it is now to where it began, or null when that is not known
+  char *from, *to;
+  const StackPart *up;
+};
+const std::pair<char *, char *> &threadStack();   // of this thread: from, to
+void spilled(const std::function<void()> &f);
+void withStack(const std::function<void(const StackPart *)> &f);   // F gets the part up to here
+void useStack(const StackPart *up, char *from, char *to);          // this thread runs on that one, for the one of UP
+void *heapAlloc(Heap &h, size_t n, MemKind k);
+
 Expr *parseNix(const Str &text, const Str &file, const Str &baseDir, StaticEnv *senv);
 Expr *parseLine(const Str &text, const Str &dir, StaticEnv *senv, bool &binds);   // for "nix repl"
 void evalArith(int op, Value &a, Value &b, Value &o, Pos p);

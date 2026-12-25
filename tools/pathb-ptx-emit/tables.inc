@@ -133,8 +133,10 @@ static const KvFloatOp FLOAT_BUILTINS[] = {
   {"__nfcxx_fsqrt_rn", "sqrt.rn.f32", false, 1},
   {"__nfcxx_fsqrt_rp", "sqrt.rp.f32", false, 1},
   {"__nfcxx_fsqrt_rm", "sqrt.rm.f32", false, 1},
+  {"__nfcxx_rintf", "cvt.rni.f32.f32", false, 1},
+  {"__nfcxx_sqrt", "sqrt.rn.f64", false, 1},
 };
-static const size_t FLOAT_BUILTINS_N = 31;
+static const size_t FLOAT_BUILTINS_N = 33;
 static const KvAtomic ATOMICS[] = {
   {"__nfcxx_atomic_add_i", "add", "s32"},
   {"__nfcxx_atomic_add_f", "add", "f32"},

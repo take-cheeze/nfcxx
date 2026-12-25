@@ -1,0 +1,1 @@
+- Path B's OpenMP takes `begin declare variant` around templates, operators and member functions, `looprange` on `fuse`, `collapse` over loops that have both other statements between them and bounds that depend on an outer loop, and the `allocate` directive with an allocator of the program's for objects with constructors and destructors.

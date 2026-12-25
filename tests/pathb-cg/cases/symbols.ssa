@@ -1,0 +1,59 @@
+# skip arm64_apple amd64_apple (a word has no room for an address there)
+# Addresses as numbers: the sum and the product of two, and their bits where a float is wanted.
+
+export data $a = { w 1 }
+export data $"b" = { w 2 }
+export function l $sum() {
+@start
+	%s =l add $a, $"b"
+	ret %s
+}
+export function l $sum3(l %i) {
+@start
+	%s =l add $a, $"b"
+	%t =l add %s, %i
+	%u =l mul $a, $"b"
+	%v =l sub %t, %u
+	ret %v
+}
+export function d $bits(w %c) {
+@start
+	jnz %c, @one, @two
+@one
+	%d =d copy $a
+	jmp @two
+@two
+	%r =d phi @start $"b", @one %d
+	ret %r
+}
+export function s $low(l %p, d %x) {
+@start
+	stored $a, %p
+	%q =l add %p, 8
+	stores $"b", %q
+	%s =s copy $a
+	ret %s
+}
+export function l $sym(l %n) {
+@start
+	%r =l call $first(l %n, d $a, ..., d $"b")
+	ret %r
+}
+
+# >>> driver
+# #include <stdarg.h>
+# #include <stdint.h>
+# #include <string.h>
+# extern int a, b;
+# uint64_t sum(void), sum3(int64_t), sym(long); double bits(int); float low(void *, double);
+# static uint64_t of(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }
+# uint64_t first(int64_t n, double x, ...) { va_list v; va_start(v, x); double y = va_arg(v, double); va_end(v); return of(x) * 3 + of(y) + n; }
+# int main(void) {
+#   uint64_t A = (uintptr_t)&a, B = (uintptr_t)&b, m[2] = {0, 0}; uint32_t w, z = (uint32_t)A;
+#   if (sum() != A + B || sum3(5) != A + B + 5 - A * B) return 1;
+#   if (of(bits(1)) != A || of(bits(0)) != B) return 2;
+#   float f = low(m, 0); memcpy(&w, &f, 4);
+#   if (w != z || m[0] != A || m[1] != (uint32_t)B) return 3;
+#   return sym(4) != A * 3 + B + 4 ? 4 : 0;
+# }
+# <<<

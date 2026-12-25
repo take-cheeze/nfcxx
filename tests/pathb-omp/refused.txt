@@ -28,3 +28,21 @@ omp parallel for lastprivate(conditional: a)|which is not a scalar
 omp distribute lastprivate(conditional: s)|lastprivate(conditional
 omp distribute simd linear(s)|which is not the loop's variable
 omp taskloop linear(s)|clause `linear` is not supported
+omp interchange permutation(1, 1)|not a list of the numbers of the loops
+omp interchange|not directly inside each other
+omp fuse|something else than loops
+omp stripe|sizes
+omp reverse foo(1)|clause `foo`
+omp split counts(2, 3)|without `omp_fill`
+omp split counts(omp_fill, 2, omp_fill)|more than one `omp_fill`
+omp split counts(omp_fill, 2) apply(split: tile sizes(2, 2))|`tile` in `apply` for this loop
+omp split counts(omp_fill, 2) apply(split(3): reverse)|more directives than loops
+omp tile sizes(3) apply(reverse)|without the name of a loop
+omp tile sizes(3) apply(reversed: reverse)|which is no loop that it makes
+omp tile sizes(3) apply(grid: parallel for)|this directive in `apply`
+omp tile sizes(3) apply(grid(2): reverse)|more directives than loops
+omp unroll full apply(reverse)|unroll
+omp parallel for num_threads(2, 3)|more than one number
+omp parallel for num_threads(2) severity(low)|not `warning` or `fatal`
+omp parallel for reduction(original(private), +: s)|original
+omp task transparent(omp_impex)|transparent

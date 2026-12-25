@@ -279,9 +279,9 @@ struct Stats {
   std::uint64_t tier_cache_hits = 0;  // versions loaded from the cache without running the driver
   std::uint64_t tier_share_hits = 0;  // versions that took the shared object of an earlier one with the same Merkle hash (TierOptions::share)
   std::uint64_t tier_share_conflicts = 0;  // share == 2: a hash hit whose generated code is not the code of the entry (must stay 0)
-  std::uint64_t tier_qbemir = 0;           // versions whose code qbemir made or loaded in this process (TierOptions::route QbeMir)
-  std::uint64_t tier_qbemir_fallbacks = 0; // versions that route gave to the shared-object route (qbemir not built, a refused unit)
-  std::uint64_t tier_qbemir_upgrades = 0;  // versions that went from qbemir's code to their shared object (TierOptions::upgrade)
+  std::uint64_t tier_jit = 0;           // versions whose code pathb-jit made or loaded in this process (TierOptions::route Jit)
+  std::uint64_t tier_jit_fallbacks = 0; // versions that route gave to the shared-object route (pathb-jit not built, a refused unit)
+  std::uint64_t tier_jit_upgrades = 0;  // versions that went from pathb-jit's code to their shared object (TierOptions::upgrade)
   std::uint64_t tier_ineligible = 0;  // functions that are not numeric kernels (counted once per function)
   std::uint64_t tier_failed = 0;      // versions whose compile failed (no driver, a compiler error, a timeout, a dlopen error)
   std::uint64_t tier_calls = 0;       // calls that ran as native code
@@ -333,19 +333,18 @@ struct TierOptions {
                                     // runs it until then (0: never; NFCAST_JIT_TIERUP=n; docs/notes/ast.md, "JIT tier-up")
   unsigned share = 0;               // 1: versions with the same Merkle hash of their lowered form share one shared object (NFCAST_TIER_SHARE=1;
                                     // docs/notes/astro.md, "lib/ast spike"); 2: the same, but every version is still generated and compared
-  // How the generated C++ becomes code (docs/notes/ast.md, "Compiling"). SharedObject: `nfcxx -shared` and dlopen. QbeMir (opt-in;
-  // NFCAST_TIER_JIT=qbemir in the environment makes it the default): Path B's front half writes the unit's QBE IL in the child
-  // process and qbemir (tools/qbe-mir, MIR) compiles it in this process: no QBE, assembler, linker, shared object or dlopen. A unit
-  // the route cannot take (qbemir not built, a profile build, IL that Path B or MIR refuses) goes the SharedObject way.
-  enum Route { SharedObject, QbeMir };
-  static Route default_route();     // QbeMir when the environment has NFCAST_TIER_JIT=qbemir, else SharedObject
+  // How the generated C++ becomes code (docs/notes/ast.md, "Compiling"). SharedObject: `nfcxx -shared` and dlopen. Jit (opt-in;
+  // NFCAST_TIER_JIT=pathb in the environment makes it the default): Path B's front half writes the unit's QBE IL in the child
+  // process and pathb-jit (tools/pathb-jit) compiles it in this process: no QBE, assembler, linker, shared object or dlopen. A unit
+  // the route cannot take (pathb-jit not built, a profile build, IL that Path B or pathb-jit refuses) goes the SharedObject way.
+  enum Route { SharedObject, Jit };
+  static Route default_route();     // Jit when the environment has NFCAST_TIER_JIT=pathb, else SharedObject
   Route route = default_route();
-  bool direct = true;               // QbeMir: the child is Path B's compiler (scripts/pathb-cc.rb next to the driver), not the whole
+  bool direct = true;               // Jit: the child is Path B's compiler (scripts/pathb-cc.rb next to the driver), not the whole
                                     // driver, when it is there (NFCAST_TIER_DIRECT=0: always the driver)
-  std::string qbemir_lib;           // QbeMir: the library to dlopen; default: $NFCAST_TIER_QBEMIR_LIB, $NFCEVAL_QBEMIR_LIB,
-                                    // build/qbe-mir/libqbemir.so next to the driver or in this source's checkout, "libqbemir.so"
-  int qbemir_opt = 2;               // QbeMir: MIR's optimization level, 0..3 (NFCAST_TIER_QBEMIR_OPT)
-  bool upgrade = false;             // QbeMir: while qbemir's code runs, the unit's shared object is built in the background (in both
+  std::string jit_lib;           // Jit: the library to dlopen; default: $NFCAST_TIER_JIT_LIB, $NFCEVAL_JIT_LIB,
+                                    // build/pathb-jit/libpathb-jit.so next to the driver or in this source's checkout, "libpathb-jit.so"
+  bool upgrade = false;             // Jit: while pathb-jit's code runs, the unit's shared object is built in the background (in both
                                     // modes) and takes the calls once it is loaded; a later run loads it from the cache
                                     // (NFCAST_TIER_UPGRADE=1; not with share)
   bool profile = false;             // the generated C calls __nfcxx_prof_enter / __nfcxx_prof_exit around every function (the profiler

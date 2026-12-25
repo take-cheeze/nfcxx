@@ -111,7 +111,8 @@ end
 #      [key heads, query heads of each, rows, head size, keys, values' size]
 CASES = { "32 rows" => [4, 6, 32, 128, 1120, 128], "48 rows" => [4, 6, 48, 64, 1120, 128], "64 rows" => [4, 6, 64, 128, 1120, 128],
           "64 rows, 4224 keys" => [2, 6, 64, 32, 4224, 64], "an odd vector of values" => [2, 3, 64, 32, 544, 96],
-          "64 rows, 4 rows a tile" => [4, 6, 64, 64, 256, 128], "8 rows, 4 rows a tile" => [4, 6, 8, 64, 256, 128] }.freeze
+          "64 rows, 4 rows a tile" => [4, 6, 64, 64, 256, 128], "8 rows, 4 rows a tile" => [4, 6, 8, 64, 256, 128],
+          "a key head a query head" => [12, 1, 32, 64, 1120, 64], "the same, 4 rows a tile" => [12, 1, 8, 64, 256, 64] }.freeze
 LIMIT = 2e-5
 Dir.mktmpdir do |dir|
   runs = CASES.map.with_index { |(what, c), i| [what, Thread.new { error(dir, "k#{i}", *c) }] }

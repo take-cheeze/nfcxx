@@ -696,7 +696,30 @@ module PathbEgraph
       raise Fail, "after pass #{name}: #{e.message}"
     end
 
-    def visit_dom(b, preds, idom, children, out)
+    # The walk over the dominator tree from ROOT: each block before its children, in order, with the scope of what it learned
+    # open while they are visited. An explicit stack rather than a recursion: the tree of a long straight-line function is
+    # thousands of blocks deep, past the interpreter's call limit.
+    def visit_dom(root, preds, idom, children, out)
+      blocks = [root]
+      marks = [enter_block(root, preds, idom, out)]
+      nexts = [0]
+      until blocks.empty?
+        c = children[blocks.last][nexts.last]
+        if c
+          nexts[-1] += 1
+          blocks << c
+          marks << enter_block(c, preds, idom, out)
+          nexts << 0
+        else
+          blocks.pop
+          nexts.pop
+          pop_scope(marks.pop)
+        end
+      end
+    end
+
+    # Block B of the walk; the mark of the scope that it opens.
+    def enter_block(b, preds, idom, out)
       mark = push_scope
       inherited = preds[b].size == 1 ? @mem_out[preds[b][0]] : merged_memory(preds[b])
       facts = if b == 0
@@ -735,8 +758,7 @@ module PathbEgraph
       @mem_out[b] = @mem
       record_edge_facts(b, out[b][:term])
       snapshot_pred(b) if @need_snapshot[b] && @rc.size <= 256
-      children[b].each { |c| visit_dom(c, preds, idom, children, out) }
-      pop_scope(mark)
+      mark
     end
 
     # What the blocks after a join need of predecessor B: the class of each register known at its end, and the classes' columns

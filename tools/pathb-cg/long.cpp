@@ -16,9 +16,10 @@ struct Split {
   Split(Module &mod, Fn &fn) : m(mod), f(fn) {}
 
   bool islong(Ref r) const { return r > 0 && (size_t)r < lo.size() && lo[r]; }
+  bool single(uint8_t c) const { return m.opt.mips && c == S; }   // (mips: floats of single precision stay, in the FPU's registers)
   Ref half(Ref r, bool high) {
     if (r > 0) {
-      if (!islong(r)) throw Refuse{"a word used as a long"};
+      if (!islong(r)) throw Error{"a word used as a long"};
       return high ? hi[r] : lo[r];
     }
     if (r == 0) throw Error{"a missing operand"};
@@ -158,7 +159,7 @@ struct Split {
       i.a = low(i.a);
       bool two = i.cls == L && c.rettype < 0;
       Ref to = i.to;
-      i.cls = i.acls = W;
+      if (!single(i.cls)) i.cls = i.acls = W;
       if (two && to) i.to = lo[to];
       out.push_back(i);
       if (two && to) put(Callhi, i.to, 0, hi[to]);
@@ -240,7 +241,7 @@ struct Split {
         return set(i.to, l, h);
       }
     }
-    throw Refuse{"an operation on longs (" + std::to_string(i.op) + ")"};
+    throw Error{"an operation on longs (" + std::to_string(i.op) + ")"};
   }
   bool wide(Ref r) {   // a word with its sign extended
     if (r < 0) return f.isnum(r) && f.num(r) == (int32_t)f.num(r);
@@ -253,18 +254,18 @@ struct Split {
     size_t n = f.tmp.size();
     lo.assign(n, 0), hi.assign(n, 0), signs.assign(n, 0);
     for (size_t r = 1; r < n; r++)
-      if (isfp(f.tmp[r].cls) && f.tmp[r].cls != None) throw Refuse{"floating point"};
+      if (isfp(f.tmp[r].cls) && f.tmp[r].cls != None && !single(f.tmp[r].cls)) throw Error{"floating point is not supported on i386"};
     for (const Blk &b : f.blk)
       for (const Ins &i : b.ins) {
-        if (isfp(i.cls) && i.cls != None && i.op != Nop) throw Refuse{"floating point"};
-        if ((i.op == Xadd || i.op == Cmpxchg0 || i.op == Cmpxchg1) && i.cls == L) throw Refuse{"an atomic operation on a long"};
+        if (isfp(i.cls) && i.cls != None && i.op != Nop && !single(i.cls)) throw Error{"floating point is not supported on i386"};
+        if ((i.op == Xadd || i.op == Cmpxchg0 || i.op == Cmpxchg1) && i.cls == L) throw Error{"an atomic operation on a long is not supported on i386"};
         if (i.op == Ext && i.cls == L && i.sign) signs[i.to] = 1;
       }
     for (const CallInfo &c : f.calls)
       for (const Arg &a : c.args)
-        if (a.type < 0 && isfp(a.cls)) throw Refuse{"floating point"};
-    if (isfp(f.ret) && f.ret != None) throw Refuse{"floating point"};
-    if (f.ehtab && !m.opt.csky) throw Refuse{"landing pads"};
+        if (a.type < 0 && isfp(a.cls) && !single(a.cls)) throw Error{"floating point is not supported on i386"};
+    if (isfp(f.ret) && f.ret != None && !single(f.ret)) throw Error{"floating point is not supported on i386"};
+    if (f.ehtab && !m.opt.emutls()) throw Error{"landing pads are not supported on i386"};
     for (size_t r = 1; r < n; r++)
       if (f.tmp[r].cls == L) {
         Ref a = f.newtmp(W), b = f.newtmp(W);

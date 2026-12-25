@@ -424,6 +424,7 @@ typedef struct MHash {
     unsigned idx_off : 1;
     unsigned idx32 : 1;
     unsigned r2k : 1; /* the keywords of a call of a ruby2_keywords method: a splat call passes it as keywords */
+    unsigned hint : 27; /* where the last lookup by the index found its key: a guess, which the next one checks (hash_index) */
   } fl;
 } MHash;
 

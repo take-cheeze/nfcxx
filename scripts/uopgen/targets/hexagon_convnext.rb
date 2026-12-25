@@ -8,6 +8,12 @@
 # finished loads; a job for the same; a load for a count of finished jobs (its destination is free then). Everything a wait names
 # is earlier in program order, so the helpers cannot deadlock.
 #
+# VTCM. The tables name buffers; vtcm_plan.rb gives them addresses once the tables are complete. By stage s: [:a, s], the input of the
+# first linear layer (and of the downsampling into the stage); [:r, s], the outputs of the depthwise convolution (stages 1 and 2), of
+# the second linear layer and of the downsampling; [:y, s], the maps with 4C channels; [:plane, s], the feature map; [:blocks, s],
+# the map regrouped for the depthwise convolution on the HMX (stages 1 and 2). Beside them the weights, and :bias, the job's bias
+# tables. Stages 3 and 4 keep as many weights as there is room for.
+#
 # Layouts. A "pair" vector holds 32 channels of two horizontally adjacent pixels, channel c in halfwords 2c and 2c + 1: two rows
 # of an HMX fp16 tile. Activation tiles hold 32 pixels in raster order (an odd-width map is padded to an even width). A plane
 # holds a feature map for the 7x7 depthwise convolution: [channel block][row + 3][phase][pair + 2], phase 0 the pairs (2i, 2i + 1),
@@ -16,6 +22,7 @@
 # GRN's y * (1 + gamma * nx) is applied to the rows of the second linear layer's weights when a map has more pixels than the
 # layer has outputs (stages 1 and 2), to the activations otherwise.
 require_relative "dsp_graph"
+require_relative "vtcm_plan"
 
 module UopGen
   module HexagonConvNeXt
@@ -23,19 +30,11 @@ module UopGen
 
     VTCM_KB = 7936
     TILE = 2048
-    # VTCM, in KB. BIAS_AT: the job's bias tables. By stage: A, the input of the first linear layer (and of the downsampling into the
-    # stage); R, the outputs of the depthwise convolution (stages 1 and 2), of the second linear layer and of the downsampling; Y, the
-    # maps with 4C channels
-    BIAS_AT = 0
-    A_AT = [64, 64, 64, 64].freeze
-    R_AT = [664, 664, 400, 256].freeze
-    Y_AT = [1336, 1336, 568, 352].freeze
-    # By stage: the feature map, and the areas its weights may use. The next stage's map is written while a downsampling still reads
-    # this stage's, so those two never overlap; everything else of a stage is dead by then. BLOCKS_AT: the map regrouped for the
-    # depthwise convolution on the HMX (stages 1 and 2).
-    PLANE_AT = [5560, 3394, 1240, 7312].freeze
-    BLOCKS_AT = 3688
-    WEIGHTS_AT = [[[6148, 7936]], [[2536, 3394], [5560, 7936]], [[1900, 7312]], [[736, 7312]]].freeze
+    # The runtime maps VTCM with the largest pages that fit: 7936 KB as 4 MB, 3 x 1 MB and 3 x 256 KB (found on a Q8B by single reads
+    # over every 256 KB boundary). All of them are multiples of this as long as VTCM_KB is
+    PAGE = 256 * 1024
+    BIAS = 96 * 256 # the bias tables of the widest matrix
+    KEEP_STEP = 65_536
     GROUP = 192 * 1024 # the weights of a streamed stage move in groups of whole output columns up to this size
     RING = 4 # groups in flight in a stage whose weights don't fit
     DW_STEP = [nil, nil, 1, 2].freeze # channel blocks a depthwise convolution task takes
@@ -47,6 +46,7 @@ module UopGen
     Job = Struct.new(:a, :w, :o, :kt, :nt, :nn, :stride, :lo, :hi, :loads, :bias)
     # kt 0: a depthwise convolution's rows with remainder nt in stage nn
     Load = Struct.new(:src, :dst, :bytes, :jobs)
+    Ref = VTCMPlan::Ref
     Stage = Struct.new(:c, :ct, :h, :w, :wp, :np, :nv, :t) # nv: pair vectors of a map, t: its row tiles
 
     def self.stages
@@ -59,29 +59,111 @@ module UopGen
 
     # tables of a run. at: weight name -> byte offset in the blob (tools/hexagon-vision/looped_convnext/export.py)
     class Plan
-      attr_reader :tasks, :jobs, :loads
+      attr_reader :tasks, :jobs, :loads, :kept
 
       # pixels: the input is 8-bit pixels, normalized by the first matrix's weights ("stem8")
-      def initialize(depths, repeats, at, stop: nil, pixels: false)
+      def initialize(depths, repeats, at, stop: nil, pixels: false, limit: VTCM_KB * 1024)
+        @depths, @repeats = depths, repeats
         @stem = pixels ? "stem8" : "stem"
         @st = HexagonConvNeXt.stages
         @at = at
-        @tasks, @jobs, @loads = [], [], []
-        @steps = 0
         @stop = stop # (for tests: the number of blocks and downsamplings after which the feature map is written out)
+        @limit = limit
+        @kept = { 2 => 0, 3 => 0 } # bytes of weights that stay in VTCM, by streamed stage
+        fits = lambda do |s, n|
+          list(@kept.merge(s => n))
+          place
+        end
+        raise Error, "#{limit >> 10} KB of VTCM are not enough" unless fits.call(2, 0)
+
+        @kept.each_key do |s| # the most that fits, to KEEP_STEP
+          lo, hi = 0, limit / KEEP_STEP + 1
+          lo, hi = fits.call(s, (lo + hi) / 2 * KEEP_STEP) ? [(lo + hi) / 2, hi] : [lo, (lo + hi) / 2] while hi - lo > 1
+          @kept[s] = lo * KEEP_STEP
+        end
+        list(@kept)
+        @where = place
+        resolve
+      end
+
+      # the address of a buffer (nil: this run has none of that name)
+      def address(buf) = @where[buf]
+
+      # the tables, with places in buffers instead of addresses
+      def list(kept)
+        @room = kept
+        @tasks, @jobs, @loads = [], [], []
+        @sizes = {}
+        @steps = 0
+        @next_dw = nil
         catch(:stop) do
-          @area = nil
           stem
-          depths.each_with_index do |d, s|
+          @depths.each_with_index do |d, s|
             down(s) if s.positive?
             weights_for(s, d)
-            (names = (0...d).to_a * repeats[s]).each_with_index { |i, k| block(s, i, names[k + 1] && "s#{s}.#{names[k + 1]}") }
+            (names = (0...d).to_a * @repeats[s]).each_with_index { |i, k| block(s, i, names[k + 1] && "s#{s}.#{names[k + 1]}") }
           end
           head
         end
       end
 
-      def kb(x) = x * 1024
+      # a new buffer for weights
+      def buffer(name, bytes)
+        raise Error, "two buffers named #{name}" if @sizes.key?(name)
+
+        @sizes[name] = bytes
+        Ref.new(name, 0)
+      end
+
+      def map(name, s) = Ref.new([name, s], 0)
+
+      def map_bytes(name, s)
+        st = @st[s]
+        tiles = st.t * st.ct
+        case name
+        when :a then (s.zero? ? 1 : 2) * tiles * TILE
+        when :r then [tiles, s < 2 ? 7 * (s.zero? ? 4 : 1) * st.ct * 4 : 0].max * TILE
+        when :y then 4 * tiles * TILE
+        when :plane then (s < 2 ? st.ct * st.h * st.wp : st.ct * (st.h + 6) * 2 * (st.wp + 4)) * 128
+        when :blocks then st.ct * 4 * 13 * (s.zero? ? 6 : 3) * TILE
+        end
+      end
+
+      # the buffers a task reads or writes: the C side's kernels, by hand
+      def touched(k)
+        s = k.s
+        case k.kind
+        when :stem then [[:a, 0]]
+        when :stem_out, :out, :down_out then [[:r, s], [:plane, s]] + (s < 2 ? [[:blocks, s]] : [])
+        when :norm then s < 2 ? [[:r, s], [:a, s]] : [[:a, s]]
+        when :dw then [[:plane, s], [:a, s]]
+        when :gelu, :scale_y then [[:y, s]]
+        when :grn then []
+        when :scale_w then k.p.grep(Ref).map(&:buf)
+        when :down then [[:plane, s], [:a, s + 1]]
+        when :head then [[:plane, 3], [:a, 3]]
+        when :head_out then [k.p[0] == 1 ? [:plane, s] : [:r, 3]]
+        else raise Error, "what does #{k.kind} touch?"
+        end
+      end
+
+      # {buffer => address}, or nil
+      def place
+        order = VTCMPlan::Order.new(@tasks, @jobs, @loads)
+        uses = Hash.new { |h, b| h[b] = [] }
+        @tasks.each_with_index { |k, i| touched(k).each { |b| uses[b] << order.task(i) } }
+        @jobs.each_with_index { |j, i| [j.a.buf, j.w.buf, j.o.buf, :bias].each { |b| uses[b] << order.job(i) } }
+        @loads.each_with_index { |l, i| uses[l.dst.buf] << order.load(i) }
+        sizes = uses.to_h { |b, _| [b, b == :bias ? BIAS : @sizes[b] || map_bytes(*b)] }
+        VTCMPlan.place(sizes, uses, order, @limit)
+      end
+
+      def resolve
+        at = ->(x) { x.is_a?(Ref) ? @where.fetch(x.buf) + x.off : x }
+        @tasks.each { |k| k.p = k.p.map(&at) }
+        @jobs.each { |j| j.a, j.w, j.o = [j.a, j.w, j.o].map(&at) }
+        @loads.each { |l| l.dst = at.call(l.dst) }
+      end
 
       def task(kind, s, p, after: nil, jobs: 0, loads: 0)
         lo, hi = after ? [after.first, after.last + 1] : [0, 0]
@@ -115,49 +197,42 @@ module UopGen
         (0...n).step(g).map { |x| [x, [g, n - x].min] }
       end
 
-      # the weights' area of stage s: everything the stage multiplies by stays there if it fits; otherwise some groups stay
-      # and the others go through a ring of RING slots. The next downsampling's weights are part of it (its input map and this
-      # area don't overlap; the next stage's area may). The area is free once every job so far has run.
+      # the weights of stage s: everything the stage multiplies by stays in VTCM in stages 1 and 2; in the others some groups stay
+      # and the rest go through a ring of RING slots. The next downsampling's weights are part of it. Loads start once every job so
+      # far has run: what the stage before used is free then.
       def weights_for(s, d)
         st = @st[s]
-        areas = WEIGHTS_AT[s].map { |a| a.map { |x| kb(x) } }
         @free = s.zero? ? 0 : @jobs.size
         @slots, @ring, @loaded = {}, nil, {}
         @whole = s < 2
         if @whole
-          place = lambda do |bytes|
-            a = areas.find { |(x, y)| y - x >= bytes } or raise Error, "stage #{s + 1}'s weights don't fit"
-            (a[0] += bytes) - bytes
-          end
           # one slot each for the depthwise convolution's weights (and, in stage 2, the first linear layer's): the next block's are
           # loaded as soon as this one's have been used, most of a block before they are needed
-          @dw_slot = [place.call(st.ct * 4 * 21 * TILE), @free]
           n4 = st.ct * 4
-          @w1_slot = s.zero? ? nil : [place.call(st.ct * n4 * TILE), @free]
-          @scaled = place.call(st.ct * n4 * TILE)
-          name = "down#{s + 1}"
-          @slots[[name, 0]] = place.call(n4 * @st[s + 1].ct * TILE)
+          @dw_slot = [buffer("s#{s}.dw", n4 * 21 * TILE), @free]
+          @w1_slot = s.zero? ? nil : [buffer("s#{s}.1", st.ct * n4 * TILE), @free]
+          @scaled = buffer("s#{s}.scaled", st.ct * n4 * TILE)
+          keep = ->(name, x, bytes) { @slots[[name, x]] = buffer([name, x], bytes) }
+          keep.call("down#{s + 1}", 0, n4 * @st[s + 1].ct * TILE)
           d.times do |i|
-            @slots[["s#{s}.#{i}.1", 0]] = place.call(st.ct * n4 * TILE) if s.zero?
-            (0...st.ct).step(scale_step(s)) { |x| @slots[["s#{s}.#{i}.2", x]] = place.call(scale_step(s) * n4 * TILE) }
+            keep.call("s#{s}.#{i}.1", 0, st.ct * n4 * TILE) if s.zero?
+            (0...st.ct).step(scale_step(s)) { |x| keep.call("s#{s}.#{i}.2", x, scale_step(s) * n4 * TILE) }
           end
           return
         end
-        lo, hi = areas[0]
+        room = @room.fetch(s)
         use = d.times.flat_map { |i| [["s#{s}.#{i}.1", st.ct, st.ct * 4], ["s#{s}.#{i}.2", st.ct * 4, st.ct]] }
-        pos = lo
-        room = hi - lo - RING * GROUP
         all = use.flat_map { |(name, kt, n)| groups(kt, n).map { |(x, k)| [[name, x], k * kt * TILE] } }
         total = all.sum(&:last)
-        seen = 0
+        seen = kept = 0
         all.each do |(key, bytes)| # those that stay, spread evenly, so that the engine always has the next ones to fetch
           seen += bytes
-          next if (pos - lo + bytes) * total > seen * room || pos - lo + bytes > room
+          next if (kept + bytes) * total > seen * room || kept + bytes > room
 
-          @slots[key] = pos
-          pos += bytes
+          @slots[key] = buffer(key, bytes)
+          kept += bytes
         end
-        @ring = Array.new(RING) { |i| [hi - (RING - i) * GROUP, @free] } # [address, free once this many jobs have run]
+        @ring = Array.new(RING) { |i| [buffer("s#{s}.ring#{i}", GROUP), @free] } # [place, free once this many jobs have run]
         @turn = 0
       end
 
@@ -171,7 +246,7 @@ module UopGen
         [slot[0], n]
       end
 
-      # [VTCM address, loads that must be done] of columns x...x + k of a matrix; the load is listed when the group isn't there yet
+      # [place, loads that must be done] of columns x...x + k of a matrix; the load is listed when the group isn't there yet
       def weight(name, kt, x, k)
         src, bytes = @at.fetch("#{name}.w") + x * kt * TILE, k * kt * TILE
         if (dst = @slots[[name, x]])
@@ -223,13 +298,13 @@ module UopGen
 
       def stem
         st = @st[0]
-        w = kb(WEIGHTS_AT[0][0][1]) - 6 * TILE # (the end of stage 1's area)
+        w = buffer("stem", 6 * TILE)
         l = load(@at.fetch("#{@stem}.w"), w, 6 * TILE, 0)
         ids = by_rows(st.h, 8) { |a, b| [task(:stem, 0, [a, b]), a, b] }
         js = (0...st.t).step(14).map do |i|
           rows = [i * 32 / st.w, [(i + 14) * 32, st.np].min]
           need = ids.select { |(_, a, b)| a * st.w < rows[1] && b * st.w > i * 32 }.map(&:first)
-          @jobs << Job.new(kb(A_AT[0]) + i * 2 * TILE, w, kb(R_AT[0]) + i * 3 * TILE, 2, 14, 3, 3, *range(need), l, @at.fetch("#{@stem}.b"))
+          @jobs << Job.new(map(:a, 0) + i * 2 * TILE, w, map(:r, 0) + i * 3 * TILE, 2, 14, 3, 3, *range(need), l, @at.fetch("#{@stem}.b"))
           [i, 14, 0, 3, @jobs.size]
         end
         outputs(:stem_out, 0, js, 8)
@@ -250,7 +325,7 @@ module UopGen
           w, l = through(@dw_slot, @at.fetch("#{q}.dw.w"), c4 * 21 * TILE, 7)
           from = writers(nil, nil)
           7.times do |y|
-            @jobs << Job.new(kb(BLOCKS_AT), w, kb(R_AT[s]) + y * (s.zero? ? 4 : 1) * c4 * TILE, 0, y, s, c4, from.min, from.max + 1, l, @at.fetch("#{q}.dw.b"))
+            @jobs << Job.new(map(:blocks, s), w, map(:r, s) + y * (s.zero? ? 4 : 1) * c4 * TILE, 0, y, s, c4, from.min, from.max + 1, l, @at.fetch("#{q}.dw.b"))
           end
           n = st.h / 7
           rows = 7.times.flat_map do |y|
@@ -260,7 +335,7 @@ module UopGen
           dw = @next_dw || (0...st.ct).step(DW_STEP[s]).map { |c| depthwise(s, c, q) }
           rows = by_rows(st.h, 7) { |a, b| [task(:norm, s, [a, b], after: dw.min..dw.max), a, b] }
         end
-        js = matmul("#{q}.1", kb(A_AT[s]), st.ct, kb(Y_AT[s]), st.t, c4, s.zero? ? 7 : 5) do |t, k, _, _|
+        js = matmul("#{q}.1", map(:a, s), st.ct, map(:y, s), st.t, c4, s.zero? ? 7 : 5) do |t, k, _, _|
           next (s.zero? ? weight("#{q}.1", st.ct, 0, c4) : through(@w1_slot, @at.fetch("#{q}.1.w"), st.ct * c4 * TILE, 5)) unless t
 
           range(rows.select { |(_, a, b)| a * st.w < (t + k) * 32 && b * st.w > t * 32 }.map(&:first))
@@ -281,11 +356,11 @@ module UopGen
             w, l = weight(w2, c4, x, k)
             task(:scale_w, s, [k, w, @scaled + x * c4 * TILE], after: grn..grn, loads: l)
           end
-          js = matmul(w2, kb(Y_AT[s]), c4, kb(R_AT[s]), st.t, st.ct, s.zero? ? 7 : 5, scaled: @scaled) { range(sc) }
+          js = matmul(w2, map(:y, s), c4, map(:r, s), st.t, st.ct, s.zero? ? 7 : 5, scaled: @scaled) { range(sc) }
           outputs(:out, s, js, [8, 7][s])
         else
           sc = (0...c4).step(c4 / 6).map { |x| task(:scale_y, s, [x, c4 / 6, @at.fetch("#{q}.gamma")], after: grn..grn) }
-          js = matmul(w2, kb(Y_AT[s]), c4, kb(R_AT[s]), st.t, st.ct, st.t) { range(sc) }
+          js = matmul(w2, map(:y, s), c4, map(:r, s), st.t, st.ct, st.t) { range(sc) }
           @out = []
           @next_dw = following && []
           js.each do |(_, _, x, k, done)|
@@ -307,7 +382,7 @@ module UopGen
         from, st = @st[s - 1], @st[s]
         kt = from.ct * 4
         ids = by_rows(st.h, 7) { |a, b| [task(:down, s - 1, [a, b], after: s < 3 ? writers(nil, nil) : writers(2 * a, 2 * b)), a, b] }
-        js = matmul("down#{s}", kb(A_AT[s]), kt, kb(R_AT[s]), st.t, st.ct, 5) do |t, k, _, _|
+        js = matmul("down#{s}", map(:a, s), kt, map(:r, s), st.t, st.ct, 5) do |t, k, _, _|
           next weight("down#{s}", kt, 0, st.ct) unless t
 
           range(ids.select { |(_, a, b)| a * st.w < (t + k) * 32 && b * st.w > t * 32 }.map(&:first))
@@ -319,7 +394,7 @@ module UopGen
       def head
         st = @st[3]
         h = task(:head, 3, [], after: writers(0, st.h))
-        js = matmul("head", kb(A_AT[3]), st.ct, kb(R_AT[3]), 1, 32, 1, whole: false) { [h, h + 1] }
+        js = matmul("head", map(:a, 3), st.ct, map(:r, 3), 1, 32, 1, whole: false) { [h, h + 1] }
         task(:head_out, 3, [0], jobs: js.last.last)
       end
     end
@@ -370,12 +445,12 @@ module UopGen
         #include <hvx_hexagon_protos.h>
         #define TRACE #{trace ? 1 : 0}
         #define PIXELS #{pixels ? 1 : 0}
-        #define BIAS_AT #{BIAS_AT * 1024}
+        #define BIAS_AT #{plan.address(:bias)}
         #define PIECE #{PIECE}
+        #define PAGE #{PAGE}
         #define STEM_GAIN #{stem_gain}
         #define STEM_OFFSET #{stem_offset}
-        #define BLOCKS_AT #{BLOCKS_AT * 1024}
-        #{{ PLANE_AT: PLANE_AT, A_AT: A_AT, R_AT: R_AT, Y_AT: Y_AT }.map { |k, v| "static const int #{k}[4] = {#{v.map { |x| x * 1024 }.join(",")}};" }.join("\n")}
+        #{{ PLANE_AT: :plane, BLOCKS_AT: :blocks, A_AT: :a, R_AT: :r, Y_AT: :y }.map { |k, v| "static const int #{k}[4] = {#{(0..3).map { |i| plan.address([v, i]) || 0 }.join(",")}};" }.join("\n")}
         static const int CT[4] = {#{st.map(&:ct).join(",")}}, H[4] = {#{st.map(&:h).join(",")}}, WP[4] = {#{st.map(&:wp).join(",")}};
         static const int NV[4] = {#{st.map(&:nv).join(",")}};
         static const int16_t GELU[3][64] __attribute__((aligned(128))) = {#{lut.join(",")}};
@@ -574,7 +649,7 @@ module UopGen
       INL int step_of(int s) { return s ? 1 : 4; }
       INL int anchors(int s) { return s ? 1 : 4; }
       INL int per_row(int s) { return s ? 8 : 4; }
-      INL V* block_tile(int s, int g, int y, int b) { return (V*)(vt + BLOCKS_AT) + (size_t)((g * 13 + y + 3) * (anchors(s) + 2) + b + 1) * 16; }
+      INL V* block_tile(int s, int g, int y, int b) { return (V*)(vt + BLOCKS_AT[s]) + (size_t)((g * 13 + y + 3) * (anchors(s) + 2) + b + 1) * 16; }
       /* channel block c of row y of the map (x: its pairs, two zero pairs before them and ten after) into the tiles that hold it */
       INL void spread(const int s, int c, int y, const V* x) {
         const int half = per_row(s) / 2, n = H[s] / 7, st = step_of(s), g = 13 * (anchors(s) + 2) * 16;
@@ -905,12 +980,12 @@ module UopGen
         }
       }
       INL void poll(void) { unsigned st; __asm__ volatile("%0 = dmpoll" : "=r"(st) : : "memory"); (void)st; rest(); }
-      /* the accumulators += a row of n activation tiles * a column of weight tiles, up to 32 tiles a read; a read that crosses a
-       * 1 MB boundary can kill the process (V68) */
+      /* the accumulators += a row of n activation tiles * a column of weight tiles, up to 32 tiles a read. A read that crosses a
+       * page of VTCM's mapping kills the process (V68): PAGE divides them all */
       INL void multiply(const unsigned char* a, const unsigned char* w, int n) {
         for (int k = 0, m; k < n; k += m) {
-          const int pw = (int)((0x100000 - ((uintptr_t)(w + k * 2048) & 0xFFFFF)) >> 11);
-          const int pa = (int)((0x100000 - ((uintptr_t)(a + k * 2048) & 0xFFFFF)) >> 11);
+          const int pw = (int)((PAGE - ((uintptr_t)(w + k * 2048) & (PAGE - 1))) >> 11);
+          const int pa = (int)((PAGE - ((uintptr_t)(a + k * 2048) & (PAGE - 1))) >> 11);
           m = n - k < 32 ? n - k : 32;
           if (m > pw) m = pw;
           if (m > pa) m = pa;

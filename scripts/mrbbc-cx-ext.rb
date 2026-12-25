@@ -16,7 +16,7 @@
 # C sources with `-I cruby_compat` and links them with the runtime, the layer and the driver whose feature table names the
 # extensions. The pins (gem, version, SHA-256, sources, flags) are tests/mrbbc/runtime/cruby_compat/test/gems.txt's rows; a gem
 # is fetched from rubygems.org once (CRUBY_COMPAT_GEMS or build/cruby_compat/gems). Needs what tests/mrbbc/runtime/cruby_compat/test/run.sh
-# needs (scripts/setup-mrbbc.sh and setup-qbe.sh done, a C compiler, the Onigmo library, curl for the gems).
+# needs (scripts/setup-mrbbc.sh done, a C and a C++ compiler, the Onigmo library, curl for the gems).
 require 'etc'
 require 'fileutils'
 require 'open3'

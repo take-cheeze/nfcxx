@@ -11,7 +11,7 @@ Files: `tools/squirrelbc/` (`sq_chunk.{hpp,cpp}` the reader, `sq_dump.cpp` the d
 
 ```
 sq -c (default options)  ->  tools/squirrelbc: load (sq_chunk) -> lower_module (sq_lower)
-   -> IR text, (producer "squirrel-3.2")  -> scripts/mrb.rb scripts/pathb-qbe-emit.rb  -> build/qbe/qbe
+   -> IR text, (producer "squirrel-3.2")  -> scripts/mrb.rb scripts/pathb-qbe-emit.rb  -> build/pathb-cg/pathb-cg
    -> link with tests/squirrelbc/runtime (sqbcrt.c, driver.c)
 ```
 
@@ -298,7 +298,7 @@ code is `sq_fn_N` over the same flat stack, so the call needs no new IR form. Th
   `libsquirrel_static.a`. It loads `.nut` (compile) and `.cnut` (`sq_readclosure`) and prints the result line.
 
 Both scripts need `SQ_BUILD` (a CMake build of the reference tree: `bin/sq`, `lib/libsquirrel_static.a`) and `SQ_SRC` (its
-source tree). Without them they exit 77 (skip). The lowering suite also needs `build/qbe/qbe` and ruby.
+source tree). Without them they exit 77 (skip). The lowering suite also needs ruby.
 
 ## 6. Open questions
 

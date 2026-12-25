@@ -11,7 +11,7 @@
 # compiled in runs on the interpreter (CPython loads it), or is not found (ModuleNotFoundError) when the environment
 # has PYC_STRICT=1. Each module is
 # compiled to a .pyc by python3 (3.13), lowered to Path B IR (cpy_lower), emitted to QBE IL (scripts/pathb-qbe-emit.rb),
-# assembled by QBE, and linked with the runtime (tests/cpython/runtime) and libpython. A module's assembly is kept in
+# compiled by tools/pathb-cg, and linked with the runtime (tests/cpython/runtime) and libpython. A module's assembly is kept in
 # WORKDIR/mod (an object file) under the hash of its source and the tools, so a rebuild only compiles what changed; the
 # modules that are not there are compiled in parallel (PYCC_JOBS at a time, the number of CPUs by default).
 #
@@ -19,7 +19,7 @@
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
 
-# pycc --compile-one NAME FILE OBJ (with PYCC_TOOLS and PYCC_TMP set): one module to an object file (the parallel step).
+# pycc --compile-one NAME FILE OBJ (with PYCC_TOOLS, PYCC_CODEGEN and PYCC_TMP set): one module to an object file (the parallel step).
 if [ "${1:-}" = "--compile-one" ]; then
   name=$2 file=$3 obj=$4
   PY=${PY:-python3}
@@ -31,7 +31,7 @@ if [ "${1:-}" = "--compile-one" ]; then
   [ $st -eq 0 ] || { echo "pycc: $name ($file): $(cat "$t.err")" >&2; exit $st; }
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$t.ir" > "$t.ssa" 2> "$t.err" \
     || { echo "pycc: $name: emitter: $(cat "$t.err")" >&2; exit 1; }
-  "$root/build/qbe/qbe" "$t.ssa" > "$t.s" 2> "$t.err" || { echo "pycc: $name: qbe: $(cat "$t.err")" >&2; exit 1; }
+  "$PYCC_CODEGEN" "$t.ssa" > "$t.s" 2> "$t.err" || { echo "pycc: $name: pathb-cg: $(cat "$t.err")" >&2; exit 1; }
   cc -c -o "$t.o" "$t.s" 2> "$t.err" || { echo "pycc: $name: as: $(cat "$t.err")" >&2; exit 1; }
   mv "$t.o" "$obj"
   rm -f "$t.pyc" "$t.ir" "$t.ssa" "$t.s" "$t.err"
@@ -63,8 +63,9 @@ pylib=$("$PY" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
 pyver=$("$PY" -c 'import sysconfig; print(sysconfig.get_config_var("LDVERSION"))')
 pyhome=$("$PY" -c 'import sys; print(sys.base_prefix)')
 
+codegen=$(ruby "$root/scripts/pathb-cg.rb") || exit 1
 # The tools: cpy_lower and the runtime's objects, rebuilt when their sources change.
-toolhash=$( (echo "$pyhome"; cat "$src"/cpy_*.cpp "$src"/cpy_*.hpp "$src"/cpy_opcodes.inc "$rt"/*.c "$rt"/*.h "$root/scripts/pathb-qbe-emit.rb") \
+toolhash=$( (echo "$pyhome"; cat "$src"/cpy_*.cpp "$src"/cpy_*.hpp "$src"/cpy_opcodes.inc "$rt"/*.c "$rt"/*.h "$root/scripts/pathb-qbe-emit.rb" "$codegen") \
   | sha1sum | cut -c1-16)
 tools=$work/tools-$toolhash
 if [ ! -x "$tools/lower" ]; then
@@ -112,7 +113,7 @@ for arg in "${mods[@]}"; do
 done
 if [ ${#todo[@]} -gt 0 ]; then
   jobs=${PYCC_JOBS:-$(nproc 2>/dev/null || echo 2)}
-  printf '%s\0' "${todo[@]}" | PYCC_TOOLS=$tools PYCC_TMP=$work/tmp PY=$PY \
+  printf '%s\0' "${todo[@]}" | PYCC_TOOLS=$tools PYCC_CODEGEN=$codegen PYCC_TMP=$work/tmp PY=$PY \
     xargs -0 -n 3 -P "$jobs" "$0" --compile-one || exit 1
 fi
 {

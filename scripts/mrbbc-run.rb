@@ -58,7 +58,9 @@ module MrbbcRun
   def key(script)
     value = ENV['MRBBC_VALUE'].to_s
     value = '8' if value.empty?
-    Digest::SHA256.hexdigest("mrbbc-run 1\n#{script}\n#{ROOT}\n#{value}\n")
+    backend = ENV['MRBBC_BACKEND'].to_s  # (qbe's key is the key of an entry made before there was a choice)
+    backend = %w[qbe].include?(backend) || backend.empty? ? '' : "#{backend}\n"
+    Digest::SHA256.hexdigest("mrbbc-run 1\n#{script}\n#{ROOT}\n#{value}\n#{backend}")
   end
 
   # mkdir -p DIR (0700 for what is made here); refuse a directory another user owns or can write to

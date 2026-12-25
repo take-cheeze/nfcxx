@@ -29,6 +29,18 @@ f=tests/pathb-ssa/cases/fresh_local.ir
 with=$(pathb_ssa "$f" | grep -o '(phi ' | wc -l); without=$(pathb_ssa <(sed '/life-start/d' "$f") | grep -o '(phi ' | wc -l)
 if [ "$with" -gt 0 ] && [ "$with" -lt "$without" ]; then echo "ok   life-start ends a value: $without phis, $with with it"
 else echo "FAIL life-start: $without phis without it, $with with it"; fail=1; fi
+# A register that is read on a path that did not define it (mrbbc's lowering, behind a flag that says which path it was) is a
+# variable: the function converts and verifies, with a phi where the paths meet.
+f=tests/pathb-ssa/cases/undominated_let.ir
+if out=$(pathb_ssa "$f" 2>&1) && grep -q '(phi ' <<< "$out"; then echo "ok   undominated_let: a variable"
+else echo "FAIL undominated_let: $(head -n 2 <<< "$out")"; fail=1; fi
+# --gc-data: an object of the unit's own that nothing names is not in the IL; without the option it is.
+f=tests/pathb-ssa/cases/gc_data.ir; il=$(mktemp)
+all=$(scripts/pathb-ssa-build --il="$il" --il-only "$f" && grep -c '^data ' "$il")
+kept=$(scripts/pathb-ssa-build --gc-data --il="$il" --il-only "$f" && grep '^data ' "$il" | cut -d' ' -f2 | tr '\n' ' ')
+rm -f "$il"
+if [ "$all" = 2 ] && [ "$kept" = '$named ' ]; then echo "ok   gc_data: the unnamed object is left out"
+else echo "FAIL gc_data: $all objects without the option (want 2), with it: $kept"; fail=1; fi
 # Jump threading: the arms that set a constant jump over the test it decides (the test left is that of the arm that sets a
 # value), and a truth value is not tested again as a long.
 f=tests/pathb-ssa/cases/thread_jumps.ir
@@ -71,13 +83,11 @@ else
 fi
 # arm64, --no-pie: the address of a weak function that may be absent is read through the GOT (adrp and add do not give 0). The program
 # (`if (w) w(); if (&d) return d; return t != 0;` with weak w, d and `t = w`) is run where there is an arm64 machine for it.
-if [ -x build/qbe/qbe ]; then
-  weak=$(mktemp -d)
-  if ! PATHB_QBE_TARGET=arm64 ruby scripts/pathb-ssa-build --no-pie tests/pathb-ssa/weak_absent.ir > "$weak/w.s" 2> "$weak/err"; then
-    echo "FAIL weak_absent: $(head -3 "$weak/err")"; fail=1
-  elif ! grep -q ':got:w$' "$weak/w.s" || grep -q 'adrp.*[[:space:]]w$' "$weak/w.s"; then echo "FAIL weak_absent: w is not read through the GOT"; fail=1
-  elif [ "$(uname -s)-$(uname -m)" = Linux-aarch64 ] && ! { cc -no-pie "$weak/w.s" -o "$weak/w" && "$weak/w"; }; then echo "FAIL weak_absent: run"; fail=1
-  else echo "ok   weak_absent: an absent weak function is null with --no-pie on arm64"; fi
-  rm -rf "$weak"
-fi
+weak=$(mktemp -d)
+if ! PATHB_QBE_TARGET=arm64 ruby scripts/pathb-ssa-build --no-pie tests/pathb-ssa/weak_absent.ir > "$weak/w.s" 2> "$weak/err"; then
+  echo "FAIL weak_absent: $(head -3 "$weak/err")"; fail=1
+elif ! grep -q ':got:w$' "$weak/w.s" || grep -q 'adrp.*[[:space:]]w$' "$weak/w.s"; then echo "FAIL weak_absent: w is not read through the GOT"; fail=1
+elif [ "$(uname -s)-$(uname -m)" = Linux-aarch64 ] && ! { cc -no-pie "$weak/w.s" -o "$weak/w" && "$weak/w"; }; then echo "FAIL weak_absent: run"; fail=1
+else echo "ok   weak_absent: an absent weak function is null with --no-pie on arm64"; fi
+rm -rf "$weak"
 exit $fail

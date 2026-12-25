@@ -421,7 +421,7 @@ void rb_cx_init(void) {
   /* the standard streams are values of the runtime's host I/O only under MRBBC_LIBUV=1; without it they stay nil */
   rb_stdout = rb_stderr = rb_stdin = Qnil;
   rb_fs = rb_output_fs = rb_output_rs = Qnil;
-  rb_rs = rb_default_rs = rb_str_new_cstr("\n");
+  rb_rs = rb_default_rs = rb_utf8_str_new_cstr("\n");
   rb_gc_register_address(&rb_rs);
   rb_gc_register_address(&rb_default_rs);
   cx_next_hook = mrbbc_native_hook_get();
@@ -527,7 +527,7 @@ void rb_memerror(void) { mrbbc_raise("NoMemoryError", "failed to allocate memory
 /* ALLOCV: the buffer is a String's bytes, so it lives while the VALUE holding it does (and the collector frees it) */
 void *rb_alloc_tmp_buffer(volatile VALUE *store, long len) {
   if (len < 0) rb_raise(rb_eArgError, "negative buffer size (or size too big)");
-  VALUE s = rb_str_new(NULL, len);
+  VALUE s = rb_utf8_str_new(NULL, len);
   *store = s;
   return RSTRING_PTR(s);
 }
@@ -677,7 +677,7 @@ ID rb_sym2id(VALUE sym) {
 }
 VALUE rb_id2str(ID id) {
   const char *n = rb_id2name(id);
-  return n ? rb_str_new_cstr(n) : Qnil;
+  return n ? rb_utf8_str_new_cstr(n) : Qnil;
 }
 VALUE rb_sym2str(VALUE sym) { return rb_id2str(rb_sym2id(sym)); }
 VALUE rb_sym_to_s(VALUE sym) { return rb_sym2str(sym); }
@@ -848,7 +848,7 @@ VALUE rb_Float(VALUE v) {
   mrbbc_kernel_float(&d, argv, 1);
   return val(d);
 }
-VALUE rb_cstr2inum(const char *s, int base) { return rb_str2inum(rb_str_new_cstr(s), base); }
+VALUE rb_cstr2inum(const char *s, int base) { return rb_str2inum(rb_utf8_str_new_cstr(s), base); }
 VALUE rb_str2inum(VALUE s, int base) { return rb_funcall(s, rb_intern("to_i"), 1, INT2FIX(base)); }
 VALUE rb_str_to_inum(VALUE s, int base, int badcheck) {
   if (badcheck) {
@@ -861,8 +861,8 @@ VALUE rb_str_to_inum(VALUE s, int base, int badcheck) {
   }
   return rb_str2inum(s, base);
 }
-VALUE rb_cstr_to_inum(const char *s, int base, int badcheck) { return rb_str_to_inum(rb_str_new_cstr(s), base, badcheck); }
-double rb_cstr_to_dbl(const char *s, int badcheck) { return rb_str_to_dbl(rb_str_new_cstr(s), badcheck); }
+VALUE rb_cstr_to_inum(const char *s, int base, int badcheck) { return rb_str_to_inum(rb_utf8_str_new_cstr(s), base, badcheck); }
+double rb_cstr_to_dbl(const char *s, int badcheck) { return rb_str_to_dbl(rb_utf8_str_new_cstr(s), badcheck); }
 double rb_str_to_dbl(VALUE s, int badcheck) {
   if (badcheck) return rb_float_value(rb_Float(s));
   return rb_float_value(rb_funcall(s, rb_intern("to_f"), 0));
@@ -952,7 +952,7 @@ VALUE rb_integer_unpack(const void *words, size_t numwords, size_t wordsize, siz
   for (size_t i = 0; i < cap; i++) snprintf(hex + 2 * i, 3, "%02x", be[i]);
   free(be);
   if (cap == 0) hex[0] = '0', hex[1] = '\0';
-  r = rb_funcall(rb_str_new_cstr(hex), rb_intern("to_i"), 1, INT2FIX(16));
+  r = rb_funcall(rb_utf8_str_new_cstr(hex), rb_intern("to_i"), 1, INT2FIX(16));
   free(hex);
   if ((flags & INTEGER_PACK_2COMP) && cap > 0) {
     /* a set top bit is the negative value: r - 2**(8*cap) */
@@ -1313,7 +1313,7 @@ VALUE rb_class_superclass(VALUE klass) {
   mrbbc_superclass(&dst, &c);
   return val(dst);
 }
-VALUE rb_class_name(VALUE klass) { return rb_str_new_cstr(rb_class2name(klass)); }
+VALUE rb_class_name(VALUE klass) { return rb_utf8_str_new_cstr(rb_class2name(klass)); }
 VALUE rb_class_path(VALUE klass) { return rb_class_name(klass); }
 VALUE rb_mod_name(VALUE mod) { return rb_class_name(mod); }
 const char *rb_class2name(VALUE klass) {
@@ -2132,7 +2132,7 @@ VALUE rb_eval_string(const char *src) {
   if (id >= 0) {
     MV vec[2];
     vec[0] = main;
-    vec[1] = mv(rb_str_new_cstr(src));
+    vec[1] = mv(rb_utf8_str_new_cstr(src));
     none = mv(Qnil);
     mrbbc_user_call(id, &ret, vec, &none, 1);
     cx_check_unwind();
@@ -2248,7 +2248,7 @@ int rb_get_kwargs(VALUE hash, const ID *table, int required, int optional, VALUE
 /* the formatter of rb_raise, rb_sprintf and rb_warn: printf's conversions, and PRIsVALUE ("%li\v"): the value's to_s, or
  * with the '+' flag its inspect */
 VALUE rb_vsprintf(const char *fmt, va_list ap) {
-  VALUE out = rb_str_new(NULL, 0);
+  VALUE out = rb_utf8_str_new(NULL, 0);
   const char *p = fmt;
   while (*p) {
     const char *q = strchr(p, '%');
@@ -2350,8 +2350,8 @@ VALUE rb_exc_new_str(VALUE klass, VALUE str) {
   mrbbc_setiv(&obj, "mesg", &m);
   return val(obj);
 }
-VALUE rb_exc_new(VALUE klass, const char *ptr, long len) { return rb_exc_new_str(klass, rb_str_new(ptr, len)); }
-VALUE rb_exc_new_cstr(VALUE klass, const char *s) { return rb_exc_new_str(klass, rb_str_new_cstr(s)); }
+VALUE rb_exc_new(VALUE klass, const char *ptr, long len) { return rb_exc_new_str(klass, rb_utf8_str_new(ptr, len)); }
+VALUE rb_exc_new_cstr(VALUE klass, const char *s) { return rb_exc_new_str(klass, rb_utf8_str_new_cstr(s)); }
 void rb_exc_raise(VALUE exc) {
   MV e = mv(exc), nil;
   mrbbc_set_nil(&nil);
@@ -2419,7 +2419,7 @@ VALUE rb_syserr_new(int err, const char *msg) {
     if (mrbbc_const_defined(cls)) k = cx_const_or_nil(cls);
   }
   if (NIL_P(k)) k = NIL_P(rb_eSystemCallError) ? rb_eRuntimeError : rb_eSystemCallError;
-  VALUE text = rb_str_new_cstr(strerror(err));
+  VALUE text = rb_utf8_str_new_cstr(strerror(err));
   if (msg) { rb_str_cat2(text, " - "); rb_str_cat2(text, msg); }
   return rb_exc_new_str(k, text);
 }
@@ -2615,7 +2615,8 @@ long rb_cx_str_len(VALUE str) {
   if (!mrbbc_str_view(&s, &p, &n)) cx_need_str(str);
   return n;
 }
-VALUE rb_str_new(const char *ptr, long len) {
+/* a String as mrbbc makes one: UTF-8 */
+static VALUE cx_str_new(const char *ptr, long len) {
   MV d;
   if (len < 0) rb_raise(rb_eArgError, "negative string size (or size too big)");
   if (ptr != NULL) {
@@ -2627,10 +2628,18 @@ VALUE rb_str_new(const char *ptr, long len) {
   }
   return val(d);
 }
-VALUE rb_str_new_cstr(const char *ptr) {
+static VALUE cx_str_new_cstr(const char *ptr) {
   if (ptr == NULL) rb_raise(rb_eArgError, "NULL pointer given");
-  return rb_str_new(ptr, (long)strlen(ptr));
+  return cx_str_new(ptr, (long)strlen(ptr));
 }
+static VALUE cx_with_enc(VALUE s, int enc) {
+  MV m = mv(s);
+  mrbbc_str_set_enc(&m, enc);
+  return s;
+}
+/* the encoding of CRuby's rb_str_new and its kin is ASCII-8BIT (an extension names another, or calls a rb_utf8_str_new) */
+VALUE rb_str_new(const char *ptr, long len) { return cx_with_enc(cx_str_new(ptr, len), 1); }
+VALUE rb_str_new_cstr(const char *ptr) { return cx_with_enc(cx_str_new_cstr(ptr), 1); }
 VALUE rb_str_new_static(const char *ptr, long len) { return rb_str_new(ptr, len); }
 VALUE rb_str_new_shared(VALUE str) { return rb_str_dup(str); }
 VALUE rb_str_new_frozen(VALUE str) { return rb_str_freeze(rb_str_dup(str)); }
@@ -2638,23 +2647,18 @@ VALUE rb_str_new_with_class(VALUE obj, const char *ptr, long len) {
   (void)obj;
   return rb_str_new(ptr, len);
 }
-static VALUE cx_with_enc(VALUE s, int enc) {
-  MV m = mv(s);
-  mrbbc_str_set_enc(&m, enc);
-  return s;
-}
-VALUE rb_usascii_str_new(const char *ptr, long len) { return cx_with_enc(rb_str_new(ptr, len), 2); }
-VALUE rb_usascii_str_new_cstr(const char *ptr) { return cx_with_enc(rb_str_new_cstr(ptr), 2); }
+VALUE rb_usascii_str_new(const char *ptr, long len) { return cx_with_enc(cx_str_new(ptr, len), 2); }
+VALUE rb_usascii_str_new_cstr(const char *ptr) { return cx_with_enc(cx_str_new_cstr(ptr), 2); }
 VALUE rb_usascii_str_new_static(const char *ptr, long len) { return rb_usascii_str_new(ptr, len); }
-VALUE rb_utf8_str_new(const char *ptr, long len) { return rb_str_new(ptr, len); }
-VALUE rb_utf8_str_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
-VALUE rb_utf8_str_new_static(const char *ptr, long len) { return rb_str_new(ptr, len); }
-VALUE rb_external_str_new(const char *ptr, long len) { return rb_str_new(ptr, len); }
-VALUE rb_external_str_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
-VALUE rb_locale_str_new(const char *ptr, long len) { return rb_str_new(ptr, len); }
-VALUE rb_locale_str_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
-VALUE rb_filesystem_str_new(const char *ptr, long len) { return rb_str_new(ptr, len); }
-VALUE rb_filesystem_str_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
+VALUE rb_utf8_str_new(const char *ptr, long len) { return cx_str_new(ptr, len); }
+VALUE rb_utf8_str_new_cstr(const char *ptr) { return cx_str_new_cstr(ptr); }
+VALUE rb_utf8_str_new_static(const char *ptr, long len) { return cx_str_new(ptr, len); }
+VALUE rb_external_str_new(const char *ptr, long len) { return cx_str_new(ptr, len); }
+VALUE rb_external_str_new_cstr(const char *ptr) { return cx_str_new_cstr(ptr); }
+VALUE rb_locale_str_new(const char *ptr, long len) { return cx_str_new(ptr, len); }
+VALUE rb_locale_str_new_cstr(const char *ptr) { return cx_str_new_cstr(ptr); }
+VALUE rb_filesystem_str_new(const char *ptr, long len) { return cx_str_new(ptr, len); }
+VALUE rb_filesystem_str_new_cstr(const char *ptr) { return cx_str_new_cstr(ptr); }
 VALUE rb_str_buf_new(long capa) {
   VALUE s = rb_str_new("", 0);
   MV m = mv(s);
@@ -2681,6 +2685,12 @@ VALUE rb_str_append(VALUE str, VALUE str2) {
   MV s = mv(str);
   long n = RSTRING_LEN(str2);
   if (n > 0) {
+    /* the encoding of the two (a new buffer is ASCII-8BIT until the first UTF-8 characters); an incompatible pair keeps the first's */
+    MV m = mv(str2);
+    if (mrbbc_str_enc(&s) != mrbbc_str_enc(&m)) {
+      rb_encoding *e = RSTRING_LEN(str) == 0 ? rb_enc_get(str2) : rb_enc_compatible(str, str2);
+      if (e != NULL) rb_enc_associate(str, e);
+    }
     /* the bytes of str2 copied first: str2 may be str itself, whose buffer the append can move */
     char small[256];
     char *tmp = n <= (long)sizeof small ? small : ruby_xmalloc((size_t)n);
@@ -2708,7 +2718,7 @@ VALUE rb_str_plus(VALUE a, VALUE b) { return rb_str_append(rb_str_dup(a), b); }
 VALUE rb_str_times(VALUE str, VALUE times) { return rb_funcall(str, rb_intern("*"), 1, times); }
 VALUE rb_str_dup(VALUE str) {
   cx_need_str(str);
-  VALUE d = rb_str_new(RSTRING_PTR(str), RSTRING_LEN(str));
+  VALUE d = rb_utf8_str_new(RSTRING_PTR(str), RSTRING_LEN(str));
   MV s = mv(str), m = mv(d);
   mrbbc_str_set_enc(&m, mrbbc_str_enc(&s));
   return d;
@@ -2823,7 +2833,7 @@ VALUE rb_str_dump(VALUE str) {
     }
   }
   out[o++] = '"';
-  VALUE r = rb_str_new(out, o);
+  VALUE r = rb_utf8_str_new(out, o);
   free(out);
   rb_enc_copy(r, str);
   return r;
@@ -2832,18 +2842,18 @@ VALUE rb_str_substr(VALUE str, long beg, long len) {
   return rb_funcall(str, rb_intern("[]"), 2, LONG2NUM(beg), LONG2NUM(len));
 }
 VALUE rb_str_subseq(VALUE str, long beg, long len) {
-  VALUE s = rb_str_new(RSTRING_PTR(str) + beg, len);
+  VALUE s = rb_utf8_str_new(RSTRING_PTR(str) + beg, len);
   MV a = mv(str), m = mv(s);
   mrbbc_str_set_enc(&m, mrbbc_str_enc(&a));
   return s;
 }
-VALUE rb_str_split(VALUE str, const char *sep) { return rb_funcall(str, rb_intern("split"), 1, rb_str_new_cstr(sep)); }
+VALUE rb_str_split(VALUE str, const char *sep) { return rb_funcall(str, rb_intern("split"), 1, rb_utf8_str_new_cstr(sep)); }
 VALUE rb_str_length(VALUE str) { return cx_send0(str, MRBBC_M_LENGTH); }
 long rb_str_strlen(VALUE str) { return NUM2LONG(rb_str_length(str)); }
 VALUE rb_str_ellipsize(VALUE str, long len) {
   if (RSTRING_LEN(str) <= len) return str;
-  if (len < 3) return rb_str_new(RSTRING_PTR(str), len);
-  VALUE r = rb_str_new(RSTRING_PTR(str), len - 3);
+  if (len < 3) return rb_utf8_str_new(RSTRING_PTR(str), len);
+  VALUE r = rb_utf8_str_new(RSTRING_PTR(str), len - 3);
   return rb_str_cat_cstr(r, "...");
 }
 int rb_str_comparable(VALUE a, VALUE b) {
@@ -3233,7 +3243,7 @@ void rb_ext_resolve_symbol(const char *feature, const char *symbol) {
   (void)symbol;
 }
 VALUE rb_require(const char *feature) {
-  MV d, f = mv(rb_str_new_cstr(feature));
+  MV d, f = mv(rb_utf8_str_new_cstr(feature));
   mrbbc_require(&d, &f);
   return val(d);
 }
@@ -3314,7 +3324,7 @@ rb_encoding *rb_to_encoding(VALUE enc) {
   return rb_enc_from_index(i);
 }
 VALUE rb_enc_from_encoding(rb_encoding *enc) {
-  VALUE s = rb_str_new_cstr("");
+  VALUE s = rb_utf8_str_new_cstr("");
   rb_enc_associate(s, enc);
   return cx_send0(s, MRBBC_M_ENCODING);
 }
@@ -3342,10 +3352,12 @@ rb_encoding *rb_enc_compatible(VALUE a, VALUE b) {
   if (rb_enc_str_asciionly_p(a)) return rb_enc_from_index(ib);
   return NULL;
 }
+/* an encoding as CRuby's errors name it */
+static const char *enc_error_name(rb_encoding *e) { return strcmp(e->name, "ASCII-8BIT") == 0 ? "BINARY (ASCII-8BIT)" : e->name; }
 rb_encoding *rb_enc_check(VALUE a, VALUE b) {
   rb_encoding *e = rb_enc_compatible(a, b);
   if (e == NULL)
-    rb_raise(rb_eEncCompatError, "incompatible character encodings: %s and %s", rb_enc_get(a)->name, rb_enc_get(b)->name);
+    rb_raise(rb_eEncCompatError, "incompatible character encodings: %s and %s", enc_error_name(rb_enc_get(a)), enc_error_name(rb_enc_get(b)));
   return e;
 }
 static long cx_put_utf8(char *out, unsigned long c) {
@@ -3361,17 +3373,17 @@ static long cx_put_utf8(char *out, unsigned long c) {
 /* ISO-8859-1 or UTF-16LE text as a UTF-8 String; text that is no UTF-16 (a surrogate alone) stays its bytes, a binary String that
  * `encode` refuses as CRuby refuses the UTF-16LE one */
 static VALUE cx_source_text(const unsigned char *p, long len, int utf16) {
-  VALUE out = rb_str_new(NULL, 0);
+  VALUE out = rb_utf8_str_new(NULL, 0);
   char buf[512];
   long i = 0, n = 0;
-  if (utf16 && len % 2 != 0) return rb_enc_associate(rb_str_new((const char *)p, len), rb_ascii8bit_encoding());
+  if (utf16 && len % 2 != 0) return rb_enc_associate(rb_utf8_str_new((const char *)p, len), rb_ascii8bit_encoding());
   while (i < len) {
     unsigned long c = p[i++];
     if (utf16) {
       c |= (unsigned long)p[i++] << 8;
       if (c >= 0xd800 && c < 0xe000) {
         unsigned long low = i < len ? p[i] | (unsigned long)p[i + 1] << 8 : 0;
-        if (c >= 0xdc00 || low < 0xdc00 || low >= 0xe000) return rb_enc_associate(rb_str_new((const char *)p, len), rb_ascii8bit_encoding());
+        if (c >= 0xdc00 || low < 0xdc00 || low >= 0xe000) return rb_enc_associate(rb_utf8_str_new((const char *)p, len), rb_ascii8bit_encoding());
         c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
         i += 2;
       }
@@ -3387,12 +3399,21 @@ static VALUE cx_source_text(const unsigned char *p, long len, int utf16) {
 }
 VALUE rb_enc_str_new(const char *ptr, long len, rb_encoding *enc) {
   if (enc != NULL && enc->index >= 3 && ptr != NULL) return cx_source_text((const unsigned char *)ptr, len, enc->index == 4);
-  return rb_enc_associate(rb_str_new(ptr, len), enc);
+  return rb_enc_associate(rb_utf8_str_new(ptr, len), enc);
 }
-VALUE rb_enc_str_new_cstr(const char *ptr, rb_encoding *enc) { return rb_enc_associate(rb_str_new_cstr(ptr), enc); }
+VALUE rb_enc_str_new_cstr(const char *ptr, rb_encoding *enc) { return rb_enc_associate(rb_utf8_str_new_cstr(ptr), enc); }
 VALUE rb_enc_str_new_static(const char *ptr, long len, rb_encoding *enc) { return rb_enc_str_new(ptr, len, enc); }
 VALUE rb_enc_str_buf_cat(VALUE str, const char *ptr, long len, rb_encoding *enc) {
-  (void)enc;
+  /* (a buffer of ASCII characters takes the encoding of the first bytes that are not, as rb_enc_cr_str_buf_cat) */
+  if (len > 0 && enc != NULL && rb_enc_get(str) != enc) {
+    long i = 0;
+    while (i < len && (unsigned char)ptr[i] < 0x80) i++;
+    if (i < len) {
+      if (!rb_enc_str_asciionly_p(str))
+        rb_raise(rb_eEncCompatError, "incompatible character encodings: %s and %s", enc_error_name(rb_enc_get(str)), enc_error_name(enc));
+      rb_enc_associate(str, enc);
+    }
+  }
   return rb_str_cat(str, ptr, len);
 }
 VALUE rb_external_str_new_with_enc(const char *ptr, long len, rb_encoding *enc) { return rb_enc_str_new(ptr, len, enc); }
@@ -3400,7 +3421,7 @@ VALUE rb_str_export_to_enc(VALUE str, rb_encoding *enc) { return rb_str_conv_enc
 VALUE rb_str_conv_enc(VALUE str, rb_encoding *from, rb_encoding *to) {
   (void)from;
   if (to == NULL || rb_enc_get_index(str) == to->index) return str;
-  return rb_funcall(str, rb_intern("encode"), 1, rb_str_new_cstr(to->name));
+  return rb_funcall(str, rb_intern("encode"), 1, rb_utf8_str_new_cstr(to->name));
 }
 int rb_enc_asciicompat(rb_encoding *enc) {
   (void)enc;
@@ -3711,7 +3732,7 @@ VALUE rb_enumeratorize_with_size(VALUE obj, VALUE meth, int argc, const VALUE *a
 
 /* ---- regular expressions and match data (ruby/re.h): their Ruby methods ---- */
 VALUE rb_reg_new_str(VALUE src, int opts) { return rb_funcall(rb_cRegexp, rb_intern("new"), 2, src, INT2FIX(opts)); }
-VALUE rb_reg_new(const char *src, long len, int opts) { return rb_reg_new_str(rb_str_new(src, len), opts); }
+VALUE rb_reg_new(const char *src, long len, int opts) { return rb_reg_new_str(rb_utf8_str_new(src, len), opts); }
 VALUE rb_reg_regcomp(VALUE str) { return rb_reg_new_str(str, 0); }
 VALUE rb_reg_match(VALUE re, VALUE str) { return rb_funcall(re, rb_intern("=~"), 1, str); }
 VALUE rb_backref_get(void) { return rb_gv_get("$~"); }
@@ -3904,7 +3925,7 @@ static VALUE cx_struct_eq(VALUE self, VALUE other) {
 static VALUE cx_struct_inspect(VALUE self) {
   VALUE members = cx_struct_members_of(rb_obj_class(self)), v = cx_struct_values(self);
   VALUE name = rb_class_name(rb_obj_class(self));
-  VALUE out = rb_str_new_cstr("#<struct ");
+  VALUE out = rb_utf8_str_new_cstr("#<struct ");
   if (!NIL_P(name)) {
     rb_str_append(out, name);
     rb_str_cat_cstr(out, " ");

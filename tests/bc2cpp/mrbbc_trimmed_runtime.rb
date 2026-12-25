@@ -5,8 +5,8 @@
 # compiled with -DMRBBC_NO_REGEXP=1 (no Onigmo) and the header scripts/mrbbc-used-builtins.rb writes from the program's IR
 # (its builtin codes only). Each tests/mrbbc/trimmed program is lowered, emitted as C and linked with the whole runtime and
 # with its trimmed one. patterns.rb (String patterns, which the trimmed runtime matches as literals, and Symbol blocks)
-# prints the same with both; plain.rb and lists.rb too, built as the Wio's (sections the linker collects): only lists.rb, which
-# asks the core classes' method lists by name, links the whole mrbbc_core_methods. responds.rb (--literal-respond-to) prints
+# prints the same with both; plain.rb, lists.rb and instance_names.rb too, built as the Wio's (sections the linker collects): only the last two, which
+# ask the core classes' method lists by name, link the whole mrbbc_core_methods. responds.rb (--literal-respond-to) prints
 # the same too, with the cut lists; responds_made.rb, whose respond_to? name is made at run time, is refused, and responds_def.rb
 # is the lowerer's flag of that name. regexp.rb,
 # uri.rb and dropped.rb (a computed Symbol block of a builtin the program passes nowhere else) run with the whole runtime, and with the trimmed one raise NotImplementedError naming what it left out.
@@ -75,7 +75,7 @@ Dir.mktmpdir('mrbbc-trimmed') do |work|
              'the header of patterns.rb leaves out MRBBC_M_TO_A, which mrbrt.c passes mrbbc_send0 itself')
   check.call(Open3.capture2e('nm', trimmed)[0] !~ /\bonig_/, 'the trimmed patterns binary links Onigmo')
 
-  { 'plain' => false, 'lists' => true }.each do |name, whole|
+  { 'plain' => false, 'lists' => true, 'instance_names' => true }.each do |name, whole|
     full, trimmed = build.call(name, true)
     want = run.call(full)
     got = run.call(trimmed)

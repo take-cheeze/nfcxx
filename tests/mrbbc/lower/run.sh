@@ -62,10 +62,8 @@ mrbc() { "${mrbc_cmd[@]}" "$MRBC" "$@"; }
 # No C mrbc fallback: a program that mrbc_rb cannot compile fails the suite, rather than being compiled by another tool.
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
 MRUBY=${MRUBY:-$root/build/mruby-tool/bin/mruby}
-# The code generator behind the emitter of QBE's IL: tools/pathb-cg, or QBE with NFCXX_PATHB_CODEGEN=qbe. An error of pathb-cg fails
-# the program (strict), which otherwise would get its function from QBE.
+# The code generator behind the emitter of QBE's IL (tools/pathb-cg)
 CODEGEN=$root/scripts/mrbbc-codegen
-export NFCXX_PATHB_CG=${NFCXX_PATHB_CG:-strict}
 # The QBE emitter: its native mrbbc build when one is built and fresh (scripts/setup-mrbbc-scripts.rb
 # --script=pathb-qbe-emit), resolved once here instead of through scripts/mrb.rb's Ruby start for every program; else
 # scripts/mrb.rb, which runs it under CRuby. The native emitter is itself an mrbbc program: the runtime settings meant for the
@@ -223,6 +221,10 @@ build() {
   # shellcheck disable=SC2086
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
+  # a line begins with "(" only where a top-level form does: the emitters' --stream splits the IR there
+  if grep -nvE '^([^(]|$|\((ir-module|producer|abi-type|global|data|function)[ )])' "$work/$base.ir" > "$work/$base.err"; then
+    echo "a form inside a function begins a line: $(head -n 1 "$work/$base.err" | cut -c1-200)"; return 1
+  fi
   if [ "$BACKEND" = nfcast-rb ]; then
     # the program is the interpreter on the IR (its compiled tier off), printing the value the way driver.c does
     printf '#!/bin/sh\nNFCAST_RB_TIER=off NFCAST_RB_PRINT_VALUE=1 exec "%s" "%s" "$@"\n' "$NFCAST_RB" "$work/$base.ir" > "$work/$base"
@@ -955,6 +957,7 @@ fi
 # CHR_EQ: s[i] that is only compared with a literal, or asked for by include?, is tried as a byte (mrbbc_chr_at), once per
 # s[i]. A program that gives a core class the operator, or [], and --module keep the String; a def in the program's own class
 # does not turn the rule off (chr_eq*.rb run such programs). The value of an s[i] that is read otherwise is made.
+# (--compact keeps the call that is counted here: otherwise the byte is read in place, below.)
 printf 'def e(s, i) = s[i] == "a"\ndef n(s, i) = s[i] != "a"\ndef c(l, s, i) = l.include?(s[i])\ndef v(s, i)\n  x = s[i]\n  x == "a"\nend\ne("a", 0) && n("a", 0) && c("a", "a", 0) && v("a", 0)\n' > "$work/chreq.rb"
 { printf 'class Bag\n  def ==(o) = o\n  def !=(o) = o\n  def [](i) = i\n  def include?(x) = x\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_other.rb"
 { printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_aref.rb"
@@ -963,13 +966,13 @@ printf 'def e(s, i) = s[i] == "a"\ndef n(s, i) = s[i] != "a"\ndef c(l, s, i) = l
 { printf 'class String\n  alias include? start_with?\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_alias.rb"
 for form in "chreq:3" "chreq_other:3" "chreq_aref:0" "chreq_eq:1" "chreq_dm:2" "chreq_alias:2" "chreq --module=100,100:0"; do
   # shellcheck disable=SC2086
-  if ! aryinc_ir ${form%%:*} > "$work/chreq.ir" || [ "$(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir")" != "${form#*:}" ]; then
+  if ! aryinc_ir ${form%%:*} --compact > "$work/chreq.ir" || [ "$(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir")" != "${form#*:}" ]; then
     echo "FAIL character compare: ${form%%:*} tries $(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir"), expected ${form#*:}"
     fail=1
   fi
 done
 
-# CHR_LOCAL: `c = s[i]` of a local is tried as a byte (mrbbc_chr_enc_at) when some reader compares it with a character. Not when
+# CHR_LOCAL: `c = s[i]` of a local is tried as a byte (with its encoding times 256) when some reader compares it with a character. Not when
 # nothing does, a block reads it, the body has a rescue, a core class has a [] of the program's, or with --module; a == of the
 # program's on String leaves the reader none (chr_local*.rb run such programs). The liveness of registers is known only
 # for values of a pointer's size (flt_inline), so there is no such local with any other.
@@ -981,8 +984,41 @@ printf 'def o(s, i, l)\n  c = s[i]\n  l << c if c == "a"\n  l\nend\ndef w(s, i)\
 { printf 'class String\n  def ==(o) = o\n  def ===(o) = o\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_eq.rb"
 for form in "chrl:$chrl_on" "chrl_other:$chrl_on" "chrl_aref:0" "chrl_eq:0" "chrl --module=100,100:0"; do
   # shellcheck disable=SC2086
-  if ! aryinc_ir ${form%%:*} > "$work/chrl.ir" || [ "$(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir")" != "${form#*:}" ]; then
-    echo "FAIL character local: ${form%%:*} tries $(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir"), expected ${form#*:}"
+  if ! aryinc_ir ${form%%:*} > "$work/chrl.ir" || [ "$(grep -c ' (const int 256)))$' "$work/chrl.ir")" != "${form#*:}" ]; then
+    echo "FAIL character local: ${form%%:*} tries $(grep -c ' (const int 256)))$' "$work/chrl.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
+# constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
+# with --module (chr_set*.rb run such programs). The byte of s[i] is read with no call.
+printf '# frozen_string_literal: true\nWS = " \\t"\ndef ws(s, i) = WS.include?(s[i])\ndef lc(s, i)\n  c = s[i]\n  c == "a" || WS.include?(c)\nend\nws("a", 0) || lc("a", 0)\n' > "$work/chrset.rb"
+{ printf '# frozen_string_literal: true\nmodule M\n  WS = "x"\nend\n'; sed 1d "$work/chrset.rb"; } > "$work/chrset_two.rb"
+sed 1d "$work/chrset.rb" > "$work/chrset_thawed.rb"
+sed 's/^WS = .*/WS = "abc".size > 2 ? "a" : "b"/' "$work/chrset.rb" > "$work/chrset_pick.rb"
+{ cat "$work/chrset.rb"; printf 'Object.const_set(:WS, "x")\n'; } > "$work/chrset_set.rb"
+{ printf '# frozen_string_literal: true\nclass String\n  def include?(o) = o\nend\n'; sed 1d "$work/chrset.rb"; } > "$work/chrset_own.rb"
+# (with no character locals, chrl_on, the c of lc is made: one site less, and with no byte loads in place that site calls)
+chrset_on="0 0" chrset_off="2 0"
+[ "$VALUE" != 16 ] && [ "$VALUE" != "$POINTER" ] && chrset_on="0 1" chrset_off="1 1"
+for form in "chrset:$chrset_on" "chrset_two:$chrset_off" "chrset_thawed:$chrset_off" "chrset_pick:$chrset_off" "chrset_set:$chrset_off" "chrset_own:0 0" "chrset --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/chrset.ir" ||
+    got="$(grep -c '&"mrbbc_chr_include" ' "$work/chrset.ir") $(grep -c '&"mrbbc_chr_\(enc_\)\?at0\?" ' "$work/chrset.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL character set: ${form%%:*} has [$got], expected [${form#*:}]"
+    fail=1
+  fi
+done
+
+# STR_ROOM: the String that an interpolation or a sum appends to is made with room, a guess that needs no closed world (so
+# --module has it too): past a jump in a piece, but not for a literal that is stored, compared or appended to by <<.
+printf 'def i(x) = "a#{x}b"\ndef j(x) = "#{x ? 1 : 2}!"\ndef s(x) = "<" + x + ">"\ndef k(x)\n  t = "k"\n  t << x\n  t\nend\ndef e(x) = x == "e"\ni(1) + j(2) + s("c") + k("d") + e("f").to_s\n' > "$work/room.rb"
+for form in "room:3" "room --module=100,100:3"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/room.ir" || [ "$(grep -c '&"mrbbc_str_new_room" ' "$work/room.ir")" != "${form#*:}" ]; then
+    echo "FAIL room for the pieces: ${form%%:*} has $(grep -c '&"mrbbc_str_new_room" ' "$work/room.ir"), expected ${form#*:}"
     fail=1
   fi
 done
@@ -1000,6 +1036,43 @@ for form in "jown:2 2" "jown_other:2 2" "jown_join:0 1" "jown_sw:2 1" "jown --mo
     got="$(grep -c '&"mrbbc_join_own" ' "$work/jown.ir") $(grep -c '&"mrbbc_str_new_arg" ' "$work/jown.ir")" &&
     [ "$got" != "${form#*:}" ]; then
     echo "FAIL join and literal arguments: ${form%%:*} has [$got], expected [${form#*:}]"
+    fail=1
+  fi
+done
+
+# ARG_USE: a String literal that a method of the program only reads (itself or through another), and the receiver of String#b, is
+# the site's frozen String (mrbbc_str_new_frozen_ic), not a new one (mrbbc_str_new). One that the method keeps, gives back or
+# changes, or that a block of it names, is new; so are all when a define_method, an alias or a method_missing may take the call,
+# when String has a method of the program's that the reader calls, and with --module (arg_use*.rb run such programs).
+printf 'def r(x) = "<#{x}>"\ndef r2(x) = r(x)\ndef k(x) = @a = x\ndef g(x) = x\ndef c(x) = x << "y"\ndef bl(x) = [1].map { x }\ndef go = [r("a"), r2("b"), "c".b, k("d"), g("e"), c("f"), bl("g")]\ngo\n' > "$work/argu.rb"
+{ printf 'class Bag\n  define_method(:r) { |x| x << "z" }\nend\n'; cat "$work/argu.rb"; } > "$work/argu_dm.rb"
+{ printf 'class Bag\n  def z(x) = x << "z"\n  alias r2 z\nend\n'; cat "$work/argu.rb"; } > "$work/argu_alias.rb"
+{ printf 'class Bag\n  def r(x) = x << "z"\nend\n'; cat "$work/argu.rb"; } > "$work/argu_def.rb"
+{ printf 'class Bag\n  def method_missing(n, *a) = a[0] << "z"\nend\n'; cat "$work/argu.rb"; } > "$work/argu_mm.rb"
+{ printf 'class String\n  def b = self << "z"\n  def to_s = self\nend\n'; cat "$work/argu.rb"; } > "$work/argu_str.rb"
+for form in "argu:3" "argu_dm:1" "argu_alias:2" "argu_def:1" "argu_mm:1" "argu_str:0" "argu --module=100,100:0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/argu.ir" || [ "$(grep -c '&"mrbbc_str_new_frozen\(_ic\)\?" ' "$work/argu.ir")" != "${form#*:}" ]; then
+    echo "FAIL argument use: ${form%%:*} shares $(grep -c '&"mrbbc_str_new_frozen\(_ic\)\?" ' "$work/argu.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# OWN_SUM, PIECE and JOIN_OWN over jumps (RegFlow): a sum whose left operand is a new String on every path appends to it, and a
+# literal or a join that is one arm of the operand of an append is appended there. Not a left operand that some path takes from
+# elsewhere, not when a core class has the operator, nor with --module, but for the literal arms of an interpolation, which
+# calls no method. STR_ARG takes the first literal of split(sep, limit) and of start_with? of two too (flow_append*.rb).
+printf 'def t(x) = "[" + (x ? x : "n") + "]"\ndef o(x) = (x ? x : "n") + "]"\ndef l(x) = (x ? "a" : "b") + x.to_s\ndef a(s, x) = s << (x ? "a" : "b")\ndef i(x) = "#{x ? "a" : "b"}"\ndef j(x) = "(#{x ? x.join : 1})"\ndef s(x) = x.split(",", 2)\ndef w(x) = x.start_with?("a", "b")\nt("a") + o(nil) + l(1) + a("".dup, 1) + i(1) + j([1]) + s("a")[0] + w("a").to_s\n' > "$work/flowap.rb"
+{ printf 'class Bag\n  def +(o) = o\n  def <<(o) = o\n  def join = 1\n  def split(a, b) = a\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_other.rb"
+{ printf 'class String\n  def <<(o) = o\n  def split(a, b) = [a]\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_own.rb"
+{ printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_plus.rb"
+for form in "flowap:2 4 1 3 2" "flowap_other:2 4 1 3 2" "flowap_own:2 2 1 3 1" "flowap_plus:0 2 1 3 2" "flowap --module=100,100:0 0 0 3 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/flowap.ir" || fail=1
+  got=
+  for f in append_own append_lit join_own strcat_lit str_new_arg; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/flowap.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL appends over jumps: ${form%%:*} has$got, expected ${form#*:}"
     fail=1
   fi
 done
@@ -1036,12 +1109,12 @@ for form in "piece:1 1 1 1" "piece_other:1 1 1 1" "piece_app:0 0 1 1" "piece_chr
   fi
 done
 
-# OWN_SUM: the sums of a literal append to it. Not the first sum of another value, not across a jump, and not when a core class
+# OWN_SUM: the sums of a literal append to it. Over a jump too (RegFlow). Not the first sum of another value, and not when a core class
 # may have a + of the program's, nor with --module.
 printf 'def par(x) = "(" + x + ")"\ndef three(x) = "#{x}:" + x + "," + x\ndef first(x, y) = x + y + x\ndef jump(x) = "[" + (x ? x : "n") + "]"\npar("a") + three("b") + first("c", "d") + jump("e")\n' > "$work/own_sum.rb"
 { printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_other.rb"
 { printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_own.rb"
-for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum --module=100,100:0 0 0"; do
+for form in "own_sum:4 4 0" "own_sum_other:4 4 0" "own_sum_own:0 0 0" "own_sum --module=100,100:0 0 0"; do
   # shellcheck disable=SC2086
   aryinc_ir ${form%%:*} > "$work/own_sum.ir" || fail=1
   got=
@@ -1053,12 +1126,12 @@ for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum -
 done
 
 # OWN_SUM of arrays: the sums of a literal array append to it (mrbbc_append_own, and mrbbc_vals_concat for a literal on the
-# right). Not the first sum of another value (mrbbc_vals_add), not across a jump, not one that was stored first, and not when a
+# right). Over a jump too. Not the first sum of another value (mrbbc_vals_add), not one that was stored first, and not when a
 # core class may have a + of the program's, nor with --module.
 printf 'def both(a, x, b) = [a] + x + [b]\ndef blk(x) = [0] + x.map { |y| y }\ndef first(x) = x + [1] + x\ndef jump(x) = [0] + (x ? x : [1])\ndef kept(x)\n  s = [0]\n  s + x\nend\nboth(1, [2], 3) + blk([1]) + first([1]) + jump([2]) + kept([3])\n' > "$work/own_ary.rb"
 { printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_other.rb"
 { printf 'class Array\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_own.rb"
-for form in "own_ary:2 1 1" "own_ary_other:2 1 1" "own_ary_own:0 0 0" "own_ary --module=100,100:0 0 0"; do
+for form in "own_ary:3 1 1" "own_ary_other:3 1 1" "own_ary_own:0 0 0" "own_ary --module=100,100:0 0 0"; do
   # shellcheck disable=SC2086
   aryinc_ir ${form%%:*} > "$work/own_ary.ir" || fail=1
   got=
