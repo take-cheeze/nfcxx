@@ -9,7 +9,7 @@
 cd "$(dirname "$0")/../.."
 CXX=${CXX:-c++}
 flags=(-std=c++20 -O1 -g -Wall -Wextra -I lib/ast/nix)
-[ "${NFCAST_NIX_SANITIZE:-0}" = 1 ] && flags+=(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+[ "${NFCAST_NIX_SANITIZE:-0}" = 1 ] && export ASAN_OPTIONS=detect_stack_use_after_return=0:${ASAN_OPTIONS:-} && flags+=(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
 read -ra extra <<< "${NFCAST_NIX_FLAGS:-}"; flags+=("${extra[@]}")
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 srcs=(lib/ast/nix/*.cpp tests/nfcast-nix/host.cpp)

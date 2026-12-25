@@ -463,7 +463,7 @@ void Asm::map(char state) {
 	s->name = state == 'x' ? "$x" : "$d";
 	if (state == 'x' && arch == Arch::RISCV64 && !cur->said_arch) {
 		cur->said_arch = true;
-		names.push_back(std::string("$x") + riscv_arch(rvc));
+		names.push_back(std::string("$x") + riscv_arch(rvc, rvv));
 		s->name = names.back();
 	}
 	s->mapping = true;

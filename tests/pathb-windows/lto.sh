@@ -18,7 +18,7 @@ command -v $cxx > /dev/null || skip "$cxx not found"
 wine=${WINE:-}
 for w in wine wine64 /usr/lib/wine/wine64; do [ -n "$wine" ] || ! command -v "$w" > /dev/null || wine=$w; done
 [ -n "$wine" ] || skip "wine not found"
-[ -x build/pathb/cmake/bin/cpfe ] && [ -x build/qbe/qbe ] || skip "no Path B front end or QBE"
+[ -x build/pathb/cmake/bin/cpfe ] || skip "no Path B front end"
 tmp=$(mktemp -d)
 run_wine() { env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$tmp" WINEPREFIX="$tmp/wineprefix" WINEDEBUG=-all timeout -k 5 60 "$wine" "$@" 2> /dev/null | tr -d '\r'; }
 cleanup() {

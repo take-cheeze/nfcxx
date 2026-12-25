@@ -43,7 +43,7 @@ report() { # report <ok|fail|skip> message
 }
 
 # ---- 1. weak-symbols ------------------------------------------------------------------------------
-if [ -x "$root/build/edg/bin/cpfe" ] && [ -x "$root/build/qbe/qbe" ]; then
+if [ -x "$root/build/edg/bin/cpfe" ]; then
   # The corpus loop went with qbe-prep (cproc); the hand-made edge cases below stay.
   # Hand-made edge cases for the scanner: attributes with nested parentheses, declarations, no match.
   cat >"$tmp/edge.c" <<'EOF'
@@ -89,7 +89,7 @@ EOF
   if cmp -s "$tmp/edge.s" "$tmp/none.s"; then report ok "weak-symbols no-op leaves the assembly untouched"
   else report fail "weak-symbols no-op changed the assembly"; fi
 else
-  report skip "weak-symbols: needs EDG and QBE (scripts/setup-edg.sh, scripts/setup-qbe.sh)"
+  report skip "weak-symbols: needs EDG (scripts/setup-edg.sh)"
 fi
 
 # ---- 2. flatlink ----------------------------------------------------------------------------------

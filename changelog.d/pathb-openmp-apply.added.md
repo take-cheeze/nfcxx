@@ -1,0 +1,1 @@
+- Path B's OpenMP takes more of OpenMP 6.0: `split counts(...)`, the clause `apply` on the loop transformations, `num_threads(strict: N)` with `message` and `severity`, `taskgraph`, `original(shared)` in reductions, and `threadset`, `replayable` and `transparent(omp_not_impex)` on tasks.

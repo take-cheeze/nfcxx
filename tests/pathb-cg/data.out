@@ -1,0 +1,48 @@
+.data
+.balign 8
+a:
+	.int 1
+	.int 4294967294
+	.int 1069547520
+	.quad -4611123068473966592
+	.ascii "x\"y\n"
+	.byte 0
+	.byte 255
+	.short 65535
+.type a, @object
+.size a, .-a
+/* end data */
+
+.section .tbss,"awT"
+.balign 32
+.globl t
+t:
+	.fill 100,1,0
+.type t, @object
+.size t, 100
+/* end data */
+
+.section "my.sec","aw"
+.balign 8
+s:
+	.quad a+8
+	.quad "q u"+0
+	.fill 3,1,0
+	.fill 5,1,0
+	.byte 255
+	.fill 2,1,0
+.type s, @object
+.size s, .-s
+/* end data */
+
+.comm c,12,4
+/* end data */
+
+.section .tdata,"awT"
+.balign 8
+u:
+	.quad -9223372036854775808
+.type u, @object
+.size u, .-u
+/* end data */
+

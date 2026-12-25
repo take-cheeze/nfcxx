@@ -45,8 +45,8 @@ as elapsed time. Local logs and raw timings are under
 
 ## QBE's own parser (`3rd/qbe/parse.c`)
 
-The IL that `scripts/pathb-ssa-build` writes is read by QBE's parser, in `build/qbe/qbe` and in process in qbemir
-(`docs/notes/qbe-mir.md`, "Translation cost"). Most of that parser's time was bookkeeping, not parsing: on
+The IL that `scripts/pathb-ssa-build` writes was read by QBE's parser, in `build/qbe/qbe` and in process in qbemir, a JIT on MIR and sljit. (Both are gone:
+`tools/pathb-cg` and `tools/pathb-jit` have a reader of their own.) Most of that parser's time was bookkeeping, not parsing: on
 `eh_libstdcxx_throw`'s 400 KB of IL (372 functions), 137M instructions in qbemir, 61M of them `memset`. The fork's
 `qbemir-parse-speed` branch (submodule `3rd/qbe`) removes it:
 
@@ -62,7 +62,7 @@ The IL that `scripts/pathb-ssa-build` writes is read by QBE's parser, in `build/
 | --- | ---: | ---: |
 | `eh_libstdcxx_throw` (400 KB), freed per function as `qbe` does | 9.5 ms | 4.2 ms |
 | the same, kept to the end of the unit as qbemir does | 10.2 ms | 3.5 ms |
-| 500 small functions (360 KB, `tests/qbe-mir/sljit` bench) | 10.3 ms | 2.8 ms |
+| 500 small functions (360 KB, qbemir's bench) | 10.3 ms | 2.8 ms |
 | the same, kept | 16.2 ms | 3.4 ms |
 
 Instructions (callgrind) in qbemir: 137M to 26M on `eh_libstdcxx_throw`, 162M to 28M on the 500 functions.

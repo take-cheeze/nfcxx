@@ -1,5 +1,5 @@
 // EXPECT: 0
-/* Volatile loads are QBE's vload operations (scripts/qbe-amd64.patch): every one is made, in order, and none is merged with
+/* Volatile loads are the IL's vload operations (tools/pathb-cg): every one is made, in order, and none is merged with
    another load or moved. A timer signal changes the objects while the loops wait. */
 #include <signal.h>
 #include <sys/time.h>

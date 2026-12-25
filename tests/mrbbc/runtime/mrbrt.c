@@ -1249,6 +1249,8 @@ typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) 
 /* and String#getbyte and bytesize (emit_str_getbyte) read an MStr's len and p at the same offsets */
 typedef char mrbbc_kind_of_string[GC_STR == 1 && MRBBC_STR == 4 ? 1 : -1];
 typedef char mrbbc_str_fields[offsetof(MStr, len) == 0 && offsetof(MStr, p) == 2 * sizeof(long) ? 1 : -1];
+/* and the bytes after them in place (emit_chr_at) */
+typedef char mrbbc_str_bytes[offsetof(MStr, enc) == 3 * sizeof(long) && offsetof(MStr, sub) == 3 * sizeof(long) + 1 ? 1 : -1];
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { rc_fput(dst, flt_value(d)); }
@@ -1808,6 +1810,21 @@ static MStr *new_str_storage_big(long n) {
   return s;
 }
 
+/* A String of the n bytes at p, in the object with room for cap in all (the lowering's STR_ROOM bounds it). */
+static MStr *new_str_room(const char *p, long n, long cap) {
+  const size_t room = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)(n > cap ? n : cap) + 1 + POOL_G - 1) & ~(POOL_G - 1)) - sizeof(GCHdr) - sizeof(MStr);
+  MStr *s = gc_alloc_dirty(GC_STR, sizeof(MStr) + room);
+  s->enc = MRBBC_ENC_UTF8;
+  s->sub = 0;
+  s->ascii_len = 0;
+  s->cap = room;
+  s->p = s->inline_buf;
+  s->len = n;
+  if (n > 0) memcpy(s->p, p, (size_t)n);
+  s->p[n] = '\0';
+  return s;
+}
+
 /* A String of n bytes at p that it does not copy (p stays valid and unchanged for good: ROM, a mapped file). */
 RT_SHARED MV new_str_static_value(const char *p, long n) {
   MStr *s;
@@ -2284,6 +2301,10 @@ void mrbbc_str_new(MV *dst, const char *p, long n) {
   rc_fput(dst, v);
 }
 
+void mrbbc_str_new_room(MV *dst, const char *p, long n, long cap) {
+  rc_fput(dst, ptr_value(MRBBC_STR, new_str_room(p, n, cap)));
+}
+
 /* A frozen string literal: the same bytes, and a string whose header prevents mutation. A literal site (its bytes' address,
  * one data item per site) makes its String once, as CRuby makes one object of a frozen literal, and the collector keeps it
  * (mrbbc_gc_register): a `x == "name"` of a script under `# frozen_string_literal: true` then allocates nothing. */
@@ -2461,6 +2482,10 @@ int mrbbc_case_str(const MV *v, const char *p, long n) {
 
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
   if (is_str(lhs)) mrbbc_str_new_frozen(dst, p, n);
+  else mrbbc_str_new(dst, p, n);
+}
+void mrbbc_str_new_cmp_ic(MV *dst, const char *p, long n, const MV *lhs, MV *cell) {
+  if (is_str(lhs)) mrbbc_str_new_frozen_ic(dst, p, n, cell);
   else mrbbc_str_new(dst, p, n);
 }
 void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary) {
@@ -11635,11 +11660,12 @@ RT_SHARED void no_conv(const MV *v, int tag) {
 
 /* An argument that must be a value of tag, as CRuby takes it: v itself, a Float truncated for an Integer, or an object
  * converted by its own to_str, to_ary, to_hash or to_int; else no_conv */
-RT_SHARED const MV *conv_arg(const MV *v, int tag) {
+static const MV *conv_arg_made(const MV *v, int tag) __attribute__((noinline));
+RT_SHARED const MV *conv_arg(const MV *v, int tag) { return tag_of(v) == tag ? v : conv_arg_made(v, tag); }
+static const MV *conv_arg_made(const MV *v, int tag) {
   const int k = conv_kind(tag);
   MV made = nil_value();
   MV *slot;
-  if (tag_of(v) == tag) return v;
   if (tag == MRBBC_INT && tag_of(v) == MRBBC_FLT) {
     const double f = flt_of(v);
     if (!(f >= -9223372036854775808.0 && f < 9223372036854775808.0)) {
@@ -12462,7 +12488,7 @@ static void hash_index_remove(MHash *h, long k) {
 /* key_eql of a String key s and the key x */
 static inline int key_is_str(const MV *x, const MStr *s) {
   const MStr *y;
-  if (tag_of(x) != MRBBC_STR) return 0;
+  if (!is_str(x)) return 0;
   y = str_of(x);
   return y->len == s->len && (s->len == 0 || y->p == s->p || (y->p[0] == s->p[0] && memcmp(y->p, s->p, (size_t)s->len) == 0));
 }
@@ -12472,30 +12498,66 @@ static long hash_index_linear(const MHash *h, const MV *key);
 static inline int hash_index_ready(MHash *h) {
   return (h->idx_n == h->len && h->idx != NULL && !h->fl.idx_off) || hash_index_sync(h);
 }
+/* HASH_HINT. h[k] after h.key?(k), h[k] ||= v and a run of reads of one key ask the index for the key it gave last: the pair
+ * at fl.hint is looked at before the key's code is computed. The hint is only a place to look (any key found there is the
+ * key, as a Hash holds a key once), so nothing that moves or removes keys has to reset it. A Hash with no index has none: it
+ * may be a static object in read-only memory (the lowering's ROM_LIT).
+ * hash_miss: the last lookup by an index that found nothing, and its key's code, for the store of that key right after
+ * (hash_index_put). */
+static struct {
+  const MHash *h;
+  uint32_t code;
+} hash_miss;
+static inline long hash_found(MHash *h, long k) {
+  h->fl.hint = (unsigned)k & 0x7ffffffu;
+  return k;
+}
+static inline long hash_missed(const MHash *h, uint64_t c) {
+  hash_miss.h = h;
+  hash_miss.code = (uint32_t)c;
+  return -1;
+}
+/* After the key that hash_index just missed joined h as the last: its place in the index, with no code computed again. An
+ * index that is full, off or behind is left to the next lookup (hash_index_sync). */
+static inline void hash_index_put(MHash *h) {
+  const long k = h->len - 1;
+  size_t m, i;
+  if (h->idx == NULL || h->fl.idx_off || h->idx_n != k || h->idx_cap < 2 * h->len || (h->len > 0xffff && !h->fl.idx32)) return;
+  m = (size_t)h->idx_cap - 1;
+  hash_codes(h)[k] = hash_miss.code;
+  for (i = (size_t)hash_miss.code & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
+  idx_put(h, i, (unsigned long)(k + 1));
+  h->idx_n = h->len;
+  hash_found(h, k);
+}
 RT_SHARED long hash_index(const MHash *ch, const MV *key) {
   MHash *h = (MHash *)ch;
+  hash_miss.h = NULL;
   if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_ready(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
     const int t = tag_of(key);
+    const long at = (long)h->fl.hint;
     /* the common keys with their code and comparison in place (key_code's and key_eql's, which they must equal): a
      * String by its bytes, a Symbol or an Integer in the value by the value itself */
     if (t == MRBBC_STR) {
       const MStr *s = str_of(key);
+      if (at < h->len && key_is_str(&h->keys[at], s)) return at;
       c = mix64(str_key_code(s->p, (size_t)s->len) + (uint64_t)MRBBC_STR * UINT64_C(0x9E3779B97F4A7C15));
       for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
         long k = (long)idx_at(h, i) - 1;
-        if (same_value(&h->keys[k], key) || key_is_str(&h->keys[k], s)) return k;
+        if (same_value(&h->keys[k], key) || key_is_str(&h->keys[k], s)) return hash_found(h, k);
       }
-      return -1;
+      return hash_missed(h, c);
     }
     if (t == MRBBC_SYM || (t == MRBBC_INT && KEY_IMM_INT(key))) {
+      if (at < h->len && same_value(&h->keys[at], key)) return at;
       c = mix64((uint64_t)(t == MRBBC_SYM ? sym_index(key) : int_of(key)) + (uint64_t)t * UINT64_C(0x9E3779B97F4A7C15));
       for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
         long k = (long)idx_at(h, i) - 1;
-        if (same_value(&h->keys[k], key)) return k;
+        if (same_value(&h->keys[k], key)) return hash_found(h, k);
       }
-      return -1;
+      return hash_missed(h, c);
     }
     /* a key with no code equals none of the keys, which all have one */
     if (!key_code(key, &c, 0)) return -1;
@@ -12812,6 +12874,8 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
     rc_push_item(&h->keys[h->len], roots[3]);
     rc_push_item(&h->vals[h->len], roots[2]);
     h->len++;
+    if (hash_miss.h == h) hash_index_put(h);
+    hash_miss.h = NULL;
   } else {
     rc_set_item(&h->vals[k], roots[2]);
   }
@@ -15811,7 +15875,17 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     /* first, as most receivers here are: the lowered code reads an Array in place. getidx_full's Hash#[] of a Hash (no
      * program subclass, so no program [] of its own: user_method's -1) */
     const MHash *h = hash_of(recv);
-    long k = hash_index(h, idx);
+    long k;
+#if MRBBC_VALUE != 16
+    if (h->len < HASH_INDEX_MIN && !h->fl.ident && (idx->w & 3) == 2) {
+      /* a Symbol in a few keys (hash_index_linear): most reads of a record kept in a Hash */
+      const MV *keys = h->keys;
+      const long n = h->len;
+      for (k = 0; k < n && keys[k].w != idx->w; k++) {}
+      if (k == n) k = -1;
+    } else
+#endif
+    k = hash_index(h, idx);
     if (k >= 0) {
       rc_fput(dst, h->vals[k]);
       return;
@@ -16209,7 +16283,7 @@ static void strcat_bytes(MStr *s, const char *p, long n, unsigned char penc, int
   }
   s->ascii_len = 0; /* the String changes (str_ascii_only) */
   if (n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
-  str_reserve(s, (size_t)(s->len + n) + 1);
+  if ((size_t)(s->len + n) >= s->cap) str_reserve(s, (size_t)(s->len + n) + 1); /* (a borrowed String's cap is 0) */
   if (n) memcpy(s->p + s->len, p, (size_t)n);
   s->len += n;
   s->p[s->len] = '\0';
@@ -25924,7 +25998,19 @@ static void enum_wrap(MV *recv, const char *producer) {
   mrbbc_gc_leave(&frame);
 }
 
+static long enum_wrap_obj(MV *recv, const char *name) __attribute__((noinline));
+/* (most receivers are Arrays and Hashes, which this asks nothing more of) */
 long mrbbc_enum_wrap(MV *recv, const char *name) {
+#if MRBBC_VALUE == 16
+  if (recv->tag != MRBBC_OBJ) return 0;
+#else
+  const MRBBC_WORD w = recv->w;
+  if ((w & 3) != 0 || w <= MRBBC_W_TRUE || ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_ARY ||
+      ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_HASH) return 0;
+#endif
+  return enum_wrap_obj(recv, name);
+}
+static long enum_wrap_obj(MV *recv, const char *name) {
   if (!enum_mixin_answers(recv, name)) return 0;
   if (obj_of(recv)->cls->is_struct) {
     /* to_h (with a block) and values are the Hash's, to_a and values_at the Array's */
@@ -29243,7 +29329,22 @@ static inline void it_keep(MV *st, int kind) {
   else mrbbc_ary_push(&st[7], &st[4]);
 }
 
+static long it_begin_any(MV *st, const MV *recv, const MV *args, const MV *self, int kind) __attribute__((noinline));
+/* each and map of an Array first, in a frame of their own: what the general code sets for them */
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind) {
+  const int base = kind & (MRBBC_IT_PAIRS2 - 1);
+  if (base <= MRBBC_IT_MAP && is_ary(recv) && !ARY_MULTI(ptr_of(recv))) {
+    const long n = ary_of(recv)->len;  /* (its items boxed for good: it_ary_step reads them without ary_of) */
+    rc_fset(&st[0], *recv);
+    rc_fset(&st[2], int_value(0));
+    rc_fset(&st[3], *self);
+    rc_fset(&st[9], int_value(base));
+    if (base == MRBBC_IT_MAP) rc_fset(&st[7], new_ary_value(n));
+    return 1;
+  }
+  return it_begin_any(st, recv, args, self, kind);
+}
+static long it_begin_any(MV *st, const MV *recv, const MV *args, const MV *self, int kind) {
   const int pairs2 = (kind & MRBBC_IT_PAIRS2) != 0, tag = tag_of(recv);
   int dyn;
   long argc = 1;
@@ -29363,10 +29464,18 @@ long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int 
 /* The next item of an Array into st[4], 0 when the loop is done (the index is below the Array's length, a small Integer) */
 static inline int it_ary_step(MV *st) {
   const MAry *a = ptr_of(&st[0]);  /* mrbbc_it_begin read it through ary_of, and its fitems bit never comes back */
+#if MRBBC_VALUE != 16
+  /* the index is a small Integer (2i + 1), and so is the next: an Array has fewer items than that holds */
+  const SWord i = (SWord)st[2].w >> 1;
+  if (i >= a->len) return 0;
+  rc_fset(&st[4], a->items[i]);
+  st[2].w += 2;
+#else
   long i = (long)int_of(&st[2]);
   if (i >= a->len) return 0;
   rc_fset(&st[4], a->items[i]);
   rc_fset(&st[2], int_value(i + 1));
+#endif
   return 1;
 }
 
@@ -29576,7 +29685,10 @@ int mrbbc_it_post(MV *st) {
 void mrbbc_it_end(MV *dst, MV *st) {
   const int kind = it_kind(st);
   long k;
-  switch (kind & IT_BASE) {
+  if (kind <= MRBBC_IT_MAP) {
+    /* each and map of an Array */
+    rc_fput(dst, st[kind == MRBBC_IT_MAP ? 7 : 0]);
+  } else switch (kind & IT_BASE) {
     case MRBBC_IT_EACH_WITH_OBJECT:
       rc_fput(dst, (kind & IT_SRC) ? st[7] : st[1]);
       break;

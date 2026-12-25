@@ -74,7 +74,7 @@ bool tier_setup(Tier& t, const std::string& ir_text, const std::string& runtime)
       t.emit_cmd = "{ " + t.emit_cmd + " || " + script_emit + "; }";
     }
   }
-  t.qbe = env_or("QBE", NFCAST_RB_ROOT "/build/qbe/qbe");
+  t.qbe = env_or("QBE", NFCAST_RB_ROOT "/build/pathb-cg/pathb-cg");
   t.cc = env_or("CC", "cc");
   t.as.clear();
 #if (defined(__x86_64__) || defined(__aarch64__)) && defined(__linux__)

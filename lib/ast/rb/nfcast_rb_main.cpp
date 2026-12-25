@@ -16,7 +16,7 @@
 //                          0: at once)
 //   NFCAST_RB_CACHE=DIR    the cache (default ${XDG_CACHE_HOME:-~/.cache}/nfcast-rb), made 0700
 //   NFCAST_RB_EMIT, QBE, NFCAST_RB_AS, CC  the tools of the compile (defaults: the repository's build/mrbbc-scripts/pathb-qbe-emit, or
-//                          scripts/pathb-qbe-emit.rb on scripts/mrb.rb when that is not built, build/qbe/qbe, and cc)
+//                          scripts/pathb-qbe-emit.rb on scripts/mrb.rb when that is not built, build/pathb-cg/pathb-cg, and cc)
 //   NFCAST_RB_SO=PATH      run the module's functions from the shared object PATH where it defines them (no cache)
 //   NFCAST_RB_SO_AFTER=N   with NFCAST_RB_SO: switch to it after N interpreted calls, not at the start (a test of the mixed
 //                          run: interpreted frames below compiled ones and the other way round)

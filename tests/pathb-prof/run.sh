@@ -3,7 +3,7 @@
 # hooks (__nfcxx_prof_enter_addr / __nfcxx_prof_exit_addr, lib/prof/nfcxx_prof_cyg.c) at each function's entry and before
 # each return. The test compiles tests/prof/cprog.c through Path B, checks the hooks are referenced only with --profile,
 # links the runtime, and checks the profile: fib(10) gives 178 enter/exit pairs at 2 sites, and main is named.
-# Needs the Path B harness (scripts/setup-pathb.sh) and QBE (scripts/setup-qbe.sh); built on first use otherwise.
+# Needs the Path B harness (scripts/setup-pathb.sh); built on first use otherwise.
 set -eu
 cd "$(dirname "$0")/../.."
 out=build/pathb-prof

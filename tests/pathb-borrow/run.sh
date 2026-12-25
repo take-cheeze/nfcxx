@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+codegen=${QBE:-$(ruby scripts/pathb-cg.rb)}   # (tools/pathb-cg, or a QBE)
 pass=0
 for src in tests/pathb-borrow/cases/*.ir; do
   want=$(head -1 "${src%.ir}.expect")
@@ -269,7 +270,7 @@ scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/pasted.ir" > "$tmp/pas
 cmp "$tmp/pasted.qbe" "$tmp/pasted-oracle.qbe"
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/inferred0.layout.ir" > "$tmp/inferred.qbe"
 cmp "$tmp/inferred.qbe" "$tmp/pasted.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/inferred.qbe" -o "$tmp/inferred.s"
+"$codegen" "$tmp/inferred.qbe" -o "$tmp/inferred.s"
 cc "$tmp/inferred.s" -o "$tmp/inferred"
 "$tmp/inferred" || { echo "FAIL inferred.cpp runtime: expected 0"; exit 1; }
 echo "ok   inferred summaries for lowered C++ callees, mutant, and native execution"
@@ -296,7 +297,7 @@ rc=0
 scripts/mrb.rb scripts/pathb-borrowck.rb --infer-summaries "$tmp/aliases.ir" > "$tmp/out" 2>&1 || rc=$?
 [ "$rc" = 3 ] || { echo "FAIL $aliases: implicit loans need inference, got $rc"; cat "$tmp/out"; exit 1; }
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/aliases.ir" > "$tmp/aliases.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/aliases.qbe" -o "$tmp/aliases.s"
+"$codegen" "$tmp/aliases.qbe" -o "$tmp/aliases.s"
 cc "$tmp/aliases.s" -o "$tmp/aliases"
 "$tmp/aliases" || { echo "FAIL $aliases runtime: expected 0"; exit 1; }
 echo "ok   implicit returned loans for lowered C++ calls, held-alias mutant, and native execution"
@@ -334,7 +335,7 @@ scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/two_pasted.ir" > "$tmp
 cmp "$tmp/two_pasted.qbe" "$tmp/two_pasted-oracle.qbe"
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/two_sources.ir" > "$tmp/two_sources.qbe"
 cmp "$tmp/two_sources.qbe" "$tmp/two_pasted.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/two_sources.qbe" -o "$tmp/two_sources.s"
+"$codegen" "$tmp/two_sources.qbe" -o "$tmp/two_sources.s"
 cc "$tmp/two_sources.s" -o "$tmp/two_sources"
 "$tmp/two_sources" || { echo "FAIL $two runtime: expected 0"; exit 1; }
 echo "ok   two-source returned aliases for lowered C++ calls, held-source mutants, emitter validation, and native execution"
@@ -356,7 +357,7 @@ scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/lay_bare.ir" > "$tmp/l
 cmp "$tmp/lay.qbe" "$tmp/lay_bare.qbe"
 scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/lay.ir" > "$tmp/lay-oracle.qbe"
 cmp "$tmp/lay.qbe" "$tmp/lay-oracle.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/lay.qbe" -o "$tmp/lay.s"
+"$codegen" "$tmp/lay.qbe" -o "$tmp/lay.s"
 cc "$tmp/lay.s" -o "$tmp/lay"
 "$tmp/lay" || { echo "FAIL $lay runtime: expected 0"; exit 1; }
 NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/contracts/nolayouts.cpp > "$tmp/nolay.ir"
@@ -390,7 +391,7 @@ fi
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/calias_pasted.ir" > "$tmp/calias.qbe"
 scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/calias_pasted.ir" > "$tmp/calias-oracle.qbe"
 cmp "$tmp/calias.qbe" "$tmp/calias-oracle.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/calias.qbe" -o "$tmp/calias.s"
+"$codegen" "$tmp/calias.qbe" -o "$tmp/calias.s"
 cc "$tmp/calias.s" -o "$tmp/calias"
 "$tmp/calias" || { echo "FAIL $calias runtime: expected 0"; exit 1; }
 echo "ok   const pointer results: shared alias summary, held-result mutant, emitter validation, and native execution"
@@ -413,7 +414,7 @@ if [ "$rc" != 1 ] || ! grep -Fq 'main: use-after-scope: g' "$tmp/out"; then
   echo "FAIL $raii using the object after its scope: expected exit 1, got $rc"; cat "$tmp/out"; exit 1
 fi
 scripts/mrb.rb scripts/pathb-qbe-emit.rb "$tmp/raii.ir" > "$tmp/raii.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/raii.qbe" -o "$tmp/raii.s"
+"$codegen" "$tmp/raii.qbe" -o "$tmp/raii.s"
 # EDG's EH runtime (libC.a) defines the exception-stack globals, linked as tests/pathb-qbe/run.sh does.
 edglib=${EDG_LIB:-build/edg/lib}
 if [ -f "$edglib/libC.a" ]; then
@@ -496,7 +497,7 @@ scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/nodrop.ir" > "$tmp/nod
 cmp -s "$tmp/dtor.qbe" "$tmp/nodrop.qbe" || { echo "FAIL drop facts change the QBE"; exit 1; }
 NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/destructors/raii_ok.cpp > "$tmp/dtor.ir"
 scripts/mrb.rb scripts/pathb-qbe-emit.rb "$tmp/dtor.ir" > "$tmp/dtor.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/dtor.qbe" -o "$tmp/dtor.s"
+"$codegen" "$tmp/dtor.qbe" -o "$tmp/dtor.s"
 if [ -f "$edglib/libC.a" ]; then
   cc "$tmp/dtor.s" -o "$tmp/dtor" "$(scripts/pathb-ldrt.rb)" -L"$edglib" -lC -lstdc++ -lgcc_s -lpthread -lm -latomic
   "$tmp/dtor" || { echo "FAIL raii_ok.cpp runtime: expected 0"; exit 1; }
@@ -543,7 +544,7 @@ scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/ld_effects.
 cmp "$tmp/ld.qbe" "$tmp/ld-oracle.qbe"
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/ld.ir" | cmp - "$tmp/ld.qbe"
 ldrt=$(scripts/pathb-ldrt.rb)
-"${QBE:-build/qbe/qbe}" "$tmp/ld.qbe" -o "$tmp/ld.s"
+"$codegen" "$tmp/ld.qbe" -o "$tmp/ld.s"
 cc "$tmp/ld.s" "$ldrt" -lstdc++ -lm -o "$tmp/ld"
 "$tmp/ld" || { echo "FAIL $ldsrc runtime: expected 0"; exit 1; }
 echo "ok   runtime helper effects, uninitialized operand, module precedence, emitter validation, and native execution"
@@ -569,7 +570,7 @@ fi
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/byval_pasted.ir" > "$tmp/byval.qbe"
 scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/byval_pasted.ir" > "$tmp/byval-oracle.qbe"
 cmp "$tmp/byval.qbe" "$tmp/byval-oracle.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/byval.qbe" -o "$tmp/byval.s"
+"$codegen" "$tmp/byval.qbe" -o "$tmp/byval.s"
 cc "$tmp/byval.s" -o "$tmp/byval"
 "$tmp/byval" || { echo "FAIL $bvsrc runtime: expected 0"; exit 1; }
 echo "ok   by-value aggregate arguments: inferred byval summary, uninitialized field, emitter validation, and native execution"
@@ -625,7 +626,7 @@ for name in array_fields longdouble_byval; do
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/$name.pasted.ir" > "$tmp/$name.qbe"
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/$name.pasted.ir" > "$tmp/$name-oracle.qbe"
   cmp "$tmp/$name.qbe" "$tmp/$name-oracle.qbe"
-  "${QBE:-build/qbe/qbe}" "$tmp/$name.qbe" -o "$tmp/$name.s"
+  "$codegen" "$tmp/$name.qbe" -o "$tmp/$name.s"
   cc "$tmp/$name.s" $(scripts/pathb-ldrt.rb) -lstdc++ -lm -o "$tmp/$name"
   "$tmp/$name" || { echo "FAIL $src runtime: expected 0"; exit 1; }
 done
@@ -642,7 +643,7 @@ scripts/mrb.rb scripts/pathb-borrowck.rb --infer-summaries --infer-loan-ends "$t
 scripts/mrb.rb scripts/pathb-borrowck.rb --infer-summaries --infer-loan-ends --effects scripts/pathb-libc.effects "$tmp/libc.ir" > "$tmp/out"
 grep -Fq 'ok: local lifetime checks passed' "$tmp/out" || { echo "FAIL $libsrc"; cat "$tmp/out"; exit 1; }
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/libc.ir" > "$tmp/libc.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/libc.qbe" -o "$tmp/libc.s"
+"$codegen" "$tmp/libc.qbe" -o "$tmp/libc.s"
 cc "$tmp/libc.s" -lm -o "$tmp/libc"
 "$tmp/libc" || { echo "FAIL $libsrc runtime: expected 0"; exit 1; }
 echo "ok   scalar C library summaries (--effects scripts/pathb-libc.effects) and native execution"
@@ -659,7 +660,7 @@ for name in sret int128_return; do
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/$name.pasted.ir" > "$tmp/$name.qbe"
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/$name.pasted.ir" > "$tmp/$name-oracle.qbe"
   cmp "$tmp/$name.qbe" "$tmp/$name-oracle.qbe"
-  "${QBE:-build/qbe/qbe}" "$tmp/$name.qbe" -o "$tmp/$name.s"
+  "$codegen" "$tmp/$name.qbe" -o "$tmp/$name.s"
   cc "$tmp/$name.s" $(scripts/pathb-ldrt.rb) -lstdc++ -lm -o "$tmp/$name"
   "$tmp/$name" || { echo "FAIL $src runtime: expected 0"; exit 1; }
 done
@@ -686,7 +687,7 @@ scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/tc_pasted.i
 cmp "$tmp/tc.qbe" "$tmp/tc-oracle.qbe"
 edglib=${EDG_LIB:-build/edg/lib}
 if [ -f "$edglib/libC.a" ]; then
-  "${QBE:-build/qbe/qbe}" "$tmp/tc.qbe" -o "$tmp/tc.s"
+  "$codegen" "$tmp/tc.qbe" -o "$tmp/tc.s"
   cc "$tmp/tc.s" -o "$tmp/tc" "$(scripts/pathb-ldrt.rb)" -L"$edglib" -lC -lstdc++ -lgcc_s -lpthread -lm -latomic
   "$tmp/tc" || { echo "FAIL $tc runtime: expected 0"; exit 1; }
 else
@@ -741,7 +742,7 @@ for options in --infer-summaries "--infer-summaries --infer-loan-ends"; do
   fi
 done
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/temps.ir" > "$tmp/temps.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/temps.qbe" -o "$tmp/temps.s"
+"$codegen" "$tmp/temps.qbe" -o "$tmp/temps.s"
 cc "$tmp/temps.s" -o "$tmp/temps"
 "$tmp/temps" || { echo "FAIL $temps runtime: expected 0"; exit 1; }
 echo "ok   temporary facts for lowered C++ call arguments, mutant, and native execution"
@@ -757,7 +758,7 @@ cmp "$tmp/loans.qbe" "$tmp/oracle.qbe"
 sed -E 's/\((move-value|copy-value) int (\(offset \$"s" [0-9]+\))\)/\(load int \2\)/g; s/\((move-value|copy-value) int (\$"x")\)/\(load int \2\)/g; s/\(reborrow \(ptr int\) "[^"]+" (shared|exclusive) "[^"]+" (%[0-9]+)\)/\2/g; s/\(borrow \(ptr int\) "[^"]+" (shared|exclusive) (\$"x")\)/\2/g; /\(loan-end /d; /\(drop-(obligation|live|state|state-if-live) /d' "$loan_ir" > "$tmp/plain.ir"
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/plain.ir" > "$tmp/plain.qbe"
 cmp "$tmp/loans.qbe" "$tmp/plain.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/loans.qbe" -o "$tmp/loans.s"
+"$codegen" "$tmp/loans.qbe" -o "$tmp/loans.s"
 cc "$tmp/loans.s" -o "$tmp/loans"
 rc=0
 "$tmp/loans" || rc=$?
@@ -786,7 +787,7 @@ if [ "$rc" != 1 ] || ! grep -Fq 'uninitialized: s' "$tmp/unannotated-check"; the
 fi
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/unannotated.ir" > "$tmp/unannotated.qbe"
 cmp "$tmp/semantic.qbe" "$tmp/unannotated.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/semantic.qbe" -o "$tmp/semantic.s"
+"$codegen" "$tmp/semantic.qbe" -o "$tmp/semantic.s"
 cc "$tmp/semantic.s" -o "$tmp/semantic"
 rc=0
 "$tmp/semantic" || rc=$?
@@ -814,7 +815,7 @@ if [ "$rc" != 3 ] || ! grep -Fq 'calls require lifetime/effect contracts' "$tmp/
 fi
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/uncontracted.ir" > "$tmp/uncontracted.qbe"
 cmp "$tmp/calls.qbe" "$tmp/uncontracted.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/calls.qbe" -o "$tmp/calls.s"
+"$codegen" "$tmp/calls.qbe" -o "$tmp/calls.s"
 cc "$tmp/calls.s" tests/pathb-borrow/native/call_effects.c -o "$tmp/calls"
 rc=0
 "$tmp/calls" || rc=$?
@@ -835,7 +836,7 @@ cmp "$tmp/returned.qbe" "$tmp/returned-oracle.qbe"
 sed -e '/^(call-effects /d' -e 's/(call-borrow (ptr int) "R" root /(call (ptr int) /' "$returned_ir" > "$tmp/returned-plain.ir"
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/returned-plain.ir" > "$tmp/returned-plain.qbe"
 cmp "$tmp/returned.qbe" "$tmp/returned-plain.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/returned.qbe" -o "$tmp/returned.s"
+"$codegen" "$tmp/returned.qbe" -o "$tmp/returned.s"
 cc "$tmp/returned.s" tests/pathb-borrow/native/call_effects.c -o "$tmp/returned"
 rc=0
 "$tmp/returned" || rc=$?
@@ -852,7 +853,7 @@ done
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$verified_ir" > "$tmp/verified.qbe"
 scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$verified_ir" > "$tmp/verified-oracle.qbe"
 cmp "$tmp/verified.qbe" "$tmp/verified-oracle.qbe"
-"${QBE:-build/qbe/qbe}" "$tmp/verified.qbe" -o "$tmp/verified.s"
+"$codegen" "$tmp/verified.qbe" -o "$tmp/verified.s"
 cc "$tmp/verified.s" -o "$tmp/verified"
 rc=0
 "$tmp/verified" || rc=$?

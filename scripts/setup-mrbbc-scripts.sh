@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build the driver's compiled helpers (scripts/nfcxx-mrbbc.rb) into build/mrbbc-scripts when their prerequisites are here,
 # else say in one line why not and succeed: the helpers are optional (the driver runs its Ruby without them), so a setup never
-# fails for want of them. scripts/setup-qbe.sh runs this at its end (not under CI; NFCXX_SETUP_MRBBC_SCRIPTS=0|1 decides).
+# fails for want of them.
 #
 # Up-to-date helpers are not rebuilt (their stamps' digests match), so a rerun takes about a second. A build needs:
-#   a code generator (scripts/mrbbc-codegen: tools/pathb-cg, built here, or QBE, scripts/setup-qbe.sh), the bundler gems (bundle install: bc2cpp needs the Gemfile's prism), libuv's development files
+#   a code generator (scripts/mrbbc-codegen: tools/pathb-cg, built here), the bundler gems (bundle install: bc2cpp needs the Gemfile's prism), libuv's development files
 #   (pkg-config libuv; libuv1-dev), a C and a C++ compiler, and the 3rd/mruby-onig-regexp submodule (its Onigmo tarball).
 #   mrbbc_lower (scripts/setup-mrbbc.sh) and Onigmo (tests/mrbbc/runtime/onigmo.sh) are built here when missing.
 #

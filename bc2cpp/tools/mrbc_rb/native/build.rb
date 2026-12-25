@@ -1,13 +1,13 @@
 # frozen_string_literal: true
 # Builds mrbc_rb as a native executable through mrbbc (docs/notes/mrbc-rb-native.md): mrbc_rb's Ruby files, the gem's
 # pure-Ruby Prism (prism_ruby.rb trims it) and prism_shim.rb are one closed program that bc2cpp's mrbbc backend lowers to
-# Path B IR, scripts/mrbbc-codegen (tools/pathb-cg, or QBE) turns into assembly, and the link adds the mrbbc runtime (with libuv, as the compiled helpers have),
+# Path B IR, scripts/mrbbc-codegen (tools/pathb-cg) turns into assembly, and the link adds the mrbbc runtime (with libuv, as the compiled helpers have),
 # Prism's C parser (the installed gem's src/*.c, the Gemfile.lock pin) and prism_native.c, its two native methods.
 #
 #   bundle exec ruby bc2cpp/tools/mrbc_rb/native/build.rb [-o OUTPUT] [--keep DIR] [--main FILE]
 #     OUTPUT defaults to build/mrbc-rb-native/mrbc_rb; --keep DIR keeps the intermediate files (IR, assembly) there; --main FILE
 #     replaces main.rb, the program's last file (its value is the exit status).
-#   Environment: NFCXX_PATHB_CODEGEN, QBE, BC2CPP_MRBBC_LOWER, CC, MRBBC_VALUE (8, 4 or 16) and RT_CFLAGS as for the compiled helpers
+#   Environment: QBE, BC2CPP_MRBBC_LOWER, CC, MRBBC_VALUE (8, 4 or 16) and RT_CFLAGS as for the compiled helpers
 #   (bc2cpp/tools/script_world/mrbbc_build.rb); PRISM_CFLAGS adds flags to Prism's compile (default -O2).
 #
 # The build needs CRuby with the prism gem (bundle exec) and the tools of the compiled helpers (scripts/mrbbc-codegen,

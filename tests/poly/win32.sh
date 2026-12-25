@@ -7,7 +7,7 @@
 #   WIN32_ARCHS="x86_64 i686"   the targets (default: both). i686 is where WINAPI is __stdcall, so the call passes exactly
 #                               the arguments given; it needs 32-bit Wine to run (a SKIP line when it cannot start)
 #   WIN32_COMPILERS="gcc pathb" the compilers (default: both). pathb is x86_64 only and needs the Path B harness
-#                               (scripts/setup-pathb.sh, with MinGW-w64 installed) and QBE (scripts/setup-qbe.sh); a SKIP line
+#                               (scripts/setup-pathb.sh, with MinGW-w64 installed); a SKIP line
 #                               without them. The metadata table (6 MB of generated C data) is compiled by MinGW's gcc.
 #   NFCXX_JOBS=N                the Path B compilations run N at a time (default: the number of CPUs)
 #   WINE=wine                   the Wine to run the programs with
@@ -100,8 +100,8 @@ for arch in $archs; do
       pathb)
         tag="$arch pathb"
         if [ "$arch" != x86_64 ]; then continue; fi
-        if [ ! -x build/pathb/cmake/bin/cpfe ] || [ ! -x build/qbe/qbe ] || [ ! -f build/pathb/edg-base/lib_mingw64/predefined_macros.txt ]; then
-          echo "SKIP poly win32 $tag: no Path B harness for mingw64 (scripts/setup-pathb.sh with MinGW-w64 installed, scripts/setup-qbe.sh)"
+        if [ ! -x build/pathb/cmake/bin/cpfe ] || [ ! -f build/pathb/edg-base/lib_mingw64/predefined_macros.txt ]; then
+          echo "SKIP poly win32 $tag: no Path B harness for mingw64 (scripts/setup-pathb.sh with MinGW-w64 installed)"
           fail=$((fail | require)); continue
         fi
         if [ $bad = 0 ] && ! pathb_build "$obj"; then bad=1; fi

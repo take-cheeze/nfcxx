@@ -1,0 +1,89 @@
+# rega: temporaries live across calls and around loops, whose
+# registers differ between the blocks that meet: the moves on
+# the edges are permutations
+
+export
+function l $edges(l %a, l %b, l %c, l %n) {
+@start
+@outer
+	%x =l phi @start %a, @latch %y2
+	%y =l phi @start %b, @latch %x2
+	%z =l phi @start %c, @latch %z2
+	%i =l phi @start 0, @latch %i1
+	%k =l and %i, 3
+	jnz %k, @call, @loop
+@call
+	%r =l call $mix(l %y, l %x, l %z)
+	%s =l call $mix(l %z, l %r, l %x)
+	jmp @latch
+@loop
+	%p =l phi @call0 %q, @outer %x
+	%q =l phi @call0 %o, @outer %y
+	%o =l phi @call0 %p1, @outer %z
+	%j =l phi @call0 %j1, @outer 5
+	%p1 =l add %p, %j
+	%j1 =l sub %j, 1
+	%t =l and %j1, 1
+	jnz %t, @odd, @call0
+@odd
+	%u =l call $mix(l %o, l %p1, l %q)
+	storel %u, $sink
+	jmp @call0
+@call0
+	jnz %j1, @loop, @exit
+@exit
+	jmp @latch
+@latch
+	%x2 =l phi @call %r, @exit %q
+	%y2 =l phi @call %s, @exit %o
+	%z2 =l phi @call %x, @exit %p1
+	%i1 =l add %i, 1
+	%d =w csltl %i1, %n
+	jnz %d, @outer, @end
+@end
+	%e =l mul %x2, 31
+	%f =l add %e, %y2
+	%g =l mul %f, 31
+	%h =l add %g, %z2
+	%w =l loadl $sink
+	%v =l add %h, %w
+	ret %v
+}
+
+export data $sink = { l 0 }
+
+# >>> driver
+# #include <stdio.h>
+# extern long long edges(long long, long long, long long, long long);
+# extern long long sink;
+# long long mix(long long a, long long b, long long c) { return (long long)((unsigned long long)a * 7 + (unsigned long long)b * 3 + c) & 0xffffff; }
+# static long long ref(long long x, long long y, long long z, long long n) {
+# 	long long i, x2, y2, z2;
+# 	sink = 0;
+# 	for (i = 0;;) {
+# 		if (i & 3) { x2 = mix(y, x, z); y2 = mix(z, x2, x); z2 = x; }
+# 		else {
+# 			long long p = x, q = y, o = z, j = 5, p1;
+# 			for (;;) {
+# 				p1 = p + j--;
+# 				if (j & 1) sink = mix(o, p1, q);
+# 				if (!j) break;
+# 				p = q; q = o; o = p1;
+# 			}
+# 			x2 = q; y2 = o; z2 = p1;
+# 		}
+# 		i++;
+# 		if (i >= n) return (x2 * 31 + y2) * 31 + z2 + sink;
+# 		z = z2; x = y2; y = x2;
+# 	}
+# }
+# int main() {
+# 	long long i, r;
+# 	for (i = 1; i < 60; i++) {
+# 		r = ref(i, i * 5 + 1, 1000 - i, i % 13 + 1);
+# 		sink = 0;
+# 		if (edges(i, i * 5 + 1, 1000 - i, i % 13 + 1) != r) { printf("differ at %d\n", (int)i); return 1; }
+# 	}
+# 	return 0;
+# }
+# <<<

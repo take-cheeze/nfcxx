@@ -881,6 +881,8 @@ void mrbbc_binop_at(int op, MV *a);
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
 /* dst = a new string of the n bytes at p (a copy). */
 void mrbbc_str_new(MV *dst, const char *p, long n);
+/* the same with room for cap bytes, for a String that is appended to next (the lowering's STR_ROOM) */
+void mrbbc_str_new_room(MV *dst, const char *p, long n, long cap);
 /* dst = a String of the n bytes at p, which it does not copy: p must stay valid and unchanged (ROM, a mapped file). Its first
  * mutation copies the bytes. */
 void mrbbc_str_new_static(MV *dst, const char *p, long n);
@@ -1079,7 +1081,7 @@ int mrbbc_chr_enc_at(const MV *a);
 int mrbbc_chr_enc_at0(const MV *s);
 void mrbbc_chr_make(MV *dst, int ch);
 /* The String literal that is the argument of a core method (the lowering's STR_ARG), whose receiver is dst[-1]: the site's one
- * frozen String, kept in *cell, for an Array (ary: the method is join) or a String of no program class; else a new String. */
+ * frozen String, kept in *cell, for an Array (ary: the method is join or pack) or a String of no program class; else a new String. */
 void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary);
 /* a[1].join(a[2]) (a[1].join unless sep) appended to a[0], a String nothing else holds, and 1, for an Array of Strings of
  * a[0]'s encoding (the lowering's JOIN_OWN); else 0 with nothing done. */
@@ -1403,6 +1405,8 @@ void mrbbc_str_new_frozen_ic(MV *dst, const char *p, long n, MV *cell); /* FSTRI
 /* the string literal that is the right operand of an == or != whose left operand is lhs: the literal's frozen String when
  * lhs is a String (the operator only compares it), else a new String (mrbbc_str_new) */
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
+/* mrbbc_str_new_cmp with the site's cell, which keeps the frozen String (as mrbbc_str_new_frozen_ic's) */
+void mrbbc_str_new_cmp_ic(MV *dst, const char *p, long n, const MV *lhs, MV *cell);
 /* EQ of a String literal (`c == "("`), the literal's STRING left to it: a = (a == the n bytes at p). rhs, the literal's
  * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
 void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
