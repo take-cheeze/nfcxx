@@ -1776,6 +1776,21 @@ static MStr *new_str_storage_big(long n) {
   return s;
 }
 
+/* A String of the n bytes at p, in the object with room for cap in all (the lowering's STR_ROOM bounds it). */
+static MStr *new_str_room(const char *p, long n, long cap) {
+  const size_t room = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)(n > cap ? n : cap) + 1 + POOL_G - 1) & ~(POOL_G - 1)) - sizeof(GCHdr) - sizeof(MStr);
+  MStr *s = gc_alloc_dirty(GC_STR, sizeof(MStr) + room);
+  s->enc = MRBBC_ENC_UTF8;
+  s->sub = 0;
+  s->ascii_len = 0;
+  s->cap = room;
+  s->p = s->inline_buf;
+  s->len = n;
+  if (n > 0) memcpy(s->p, p, (size_t)n);
+  s->p[n] = '\0';
+  return s;
+}
+
 /* A String of n bytes at p that it does not copy (p stays valid and unchanged for good: ROM, a mapped file). */
 RT_SHARED MV new_str_static_value(const char *p, long n) {
   MStr *s;
@@ -2237,6 +2252,10 @@ RT_SHARED void range_other_values(MV *dst, const MV *rv) {
 void mrbbc_str_new(MV *dst, const char *p, long n) {
   MV v = new_str_value(p, n);
   rc_fput(dst, v);
+}
+
+void mrbbc_str_new_room(MV *dst, const char *p, long n, long cap) {
+  rc_fput(dst, ptr_value(MRBBC_STR, new_str_room(p, n, cap)));
 }
 
 /* A frozen string literal: the same bytes, and a string whose header prevents mutation. A literal site (its bytes' address,
@@ -14741,7 +14760,7 @@ static void strcat_bytes(MStr *s, const char *p, long n, unsigned char penc, int
   }
   s->ascii_len = 0; /* the String changes (str_ascii_only) */
   if (n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
-  str_reserve(s, (size_t)(s->len + n) + 1);
+  if ((size_t)(s->len + n) >= s->cap) str_reserve(s, (size_t)(s->len + n) + 1); /* (a borrowed String's cap is 0) */
   if (n) memcpy(s->p + s->len, p, (size_t)n);
   s->len += n;
   s->p[s->len] = '\0';

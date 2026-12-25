@@ -1,0 +1,1 @@
+- mrbbc makes the String of an interpolation or a sum (`"a#{x}b"`, `"(" + x + ")"`) with room for its pieces, so it seldom has to grow (docs/notes/mrbbc-pathb.md).

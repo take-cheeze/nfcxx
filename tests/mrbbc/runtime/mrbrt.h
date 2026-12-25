@@ -867,6 +867,8 @@ void mrbbc_binop_at(int op, MV *a);
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
 /* dst = a new string of the n bytes at p (a copy). */
 void mrbbc_str_new(MV *dst, const char *p, long n);
+/* the same with room for cap bytes, for a String that is appended to next (the lowering's STR_ROOM) */
+void mrbbc_str_new_room(MV *dst, const char *p, long n, long cap);
 /* dst = a String of the n bytes at p, which it does not copy: p must stay valid and unchanged (ROM, a mapped file). Its first
  * mutation copies the bytes. */
 void mrbbc_str_new_static(MV *dst, const char *p, long n);
