@@ -2644,21 +2644,23 @@ RT_SHARED const char *class_name(const MV *v);
 unsigned long ivar_epoch = 1, meth_epoch = 1; /* (mrbbc_rt_ivar_epoch and mrbbc_rt_meth_epoch, RT_DIRECT) */
 /* The method cache's own epoch, METH_CACHE_EPOCH(name): meth_epoch also grows with each constant, and a program that starts
  * by defining thousands of methods and constants would look up every name again after each one. tables_epoch grows with every change
- * that may give any name another answer, and name_epochs with a method defined under a name of that start. Both only grow,
+ * that may give any name another answer, and name_epochs with a method defined, or a module of it included, under a name of that start. Both only grow,
  * so their sum is a number that no earlier state of the two had. */
 #if MRBBC_SMALL_SYMBOLS
 #define METH_TABLES_CHANGED() ((void)meth_epoch++)
 #define METH_NAME_CHANGED(name) ((void)meth_epoch++)
 #define METH_CACHE_EPOCH(name) meth_epoch
 #else
-static unsigned long tables_epoch = 1, name_epochs[1024];
-static inline unsigned long *name_epoch(const char *name) {
+static unsigned long tables_epoch = 1, name_epochs[8192];
+/* a hash of the name's first bytes */
+static inline unsigned name_start(const char *name) {
   const unsigned char *n = (const unsigned char *)name;
   unsigned h = n[0];
   int i;
-  for (i = 1; i < 5 && n[i - 1] != 0; i++) h = h * 37 + n[i];
-  return &name_epochs[(h ^ h >> 10) & 1023];
+  for (i = 1; i < 12 && n[i - 1] != 0; i++) h = h * 37 + n[i];
+  return h ^ h >> 13;
 }
+static inline unsigned long *name_epoch(const char *name) { return &name_epochs[name_start(name) & 8191]; }
 #define METH_TABLES_CHANGED() ((void)(meth_epoch++, tables_epoch++))
 #define METH_NAME_CHANGED(name) ((void)(meth_epoch++, ++*name_epoch(name)))
 #define METH_CACHE_EPOCH(name) (tables_epoch + *name_epoch(name))
@@ -2679,14 +2681,14 @@ typedef struct MethCache {
   char key[24];
 #endif
 } MethCache;
-/* entries (powers of two): 4096 each on a hosted target (about 300 KiB of tables), 64 on a microcontroller, whose SRAM
- * (the Wio Terminal's 192 KiB) they would fill; -DMRBBC_LOOKUP_CACHE=entries sets both */
+/* entries (powers of two): 4096 each on a hosted target (about 300 KiB of tables; 16384 methods on a 64-bit one, about 1 MiB), 64
+ * on a microcontroller, whose SRAM (the Wio Terminal's 192 KiB) they would fill; -DMRBBC_LOOKUP_CACHE=entries sets both */
 #ifdef MRBBC_LOOKUP_CACHE
 #define IVAR_CACHE_SIZE (MRBBC_LOOKUP_CACHE)
 #define METH_CACHE_SIZE (MRBBC_LOOKUP_CACHE)
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define IVAR_CACHE_SIZE 4096
-#define METH_CACHE_SIZE 4096
+#define METH_CACHE_SIZE (UINTPTR_MAX > 0xffffffffu ? 16384 : 4096)
 #elif MRBBC_SMALL_SYMBOLS
 #define IVAR_CACHE_SIZE 32
 #define METH_CACHE_SIZE 32
@@ -2890,6 +2892,7 @@ static inline __attribute__((always_inline)) int row_name_is(const char *n, cons
 
 static MHit find_hit(MDef *d, const char *name, long *sym) {
   MHit h = {NULL, -1};
+  if (d == NULL) return h;
   if (name == NULL) {
     long target_idx = find_sym_override - SYM_STATIC_BASE;
     for (; d != NULL; d = d->next) {
@@ -2981,6 +2984,29 @@ static const MDef *find_def(MDef *d, const char *name, MDef *buf) {
   return find_def_sym(d, name, &sym, buf);
 }
 
+/* The names of a method list's node d, a run's from row from on, were given to a class: the kept lookups of them (METH_CACHE_EPOCH)
+ * end. The caller counts meth_epoch. */
+static void names_changed(const MDef *d, int from) {
+#if MRBBC_SMALL_SYMBOLS
+  (void)d;
+  (void)from;
+#else
+  int i;
+  for (i = is_run(d) ? run_len(d) : 1; i-- > from;) {
+    const char *n = is_run(d) ? run_name(d, i) : d->name;
+    if (n == sym_placeholder) {
+      if (!is_run(d) && d->sym >= 0) n = sym_name(d->sym);
+      else if (HDR(d)->kind == GC_RUN) n = sym_name(SYM_STATIC_BASE + drow_sym(((const MRun *)d)->info + DROW_IDX * (size_t)i));
+      if (n == sym_placeholder) {
+        METH_TABLES_CHANGED();
+        return;
+      }
+    }
+    ++*name_epoch(n);
+  }
+#endif
+}
+
 /* The visibilities of to, the rows from..from + to->n of from (to may be from, whose n is still its old one). */
 static void run_vis(MRun *to, const MRun *from, int first) {
   const int split = from->split > first ? from->split - first : 0;
@@ -3002,6 +3028,7 @@ static void run_vis(MRun *to, const MRun *from, int first) {
  * then a run of the rows before it. r stays in its list, so the new nodes are reachable before the next allocation. */
 static void run_cut(MDef *d, int i, MDef *m) {
   MDef **at = &d->next;
+  METH_TABLES_CHANGED(); /* (the kept lookups of its other rows have their old numbers) */
   if (m != NULL) {
     m->next = d->next;
     d->next = m;
@@ -3660,12 +3687,13 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
         r->split = (uint16_t)r->n;
       }
       r->n += (int)n;
-      METH_TABLES_CHANGED();
+      meth_epoch++;
+      names_changed((MDef *)r, r->n - (int)n);
       return;
     }
   }
   r = gc_alloc(GC_RUN, sizeof *r);
-  METH_TABLES_CHANGED();
+  meth_epoch++;
   r->names = names;
   r->info = info;
   r->n = (int)n;
@@ -3673,6 +3701,7 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
   r->split = 0;
   r->next = *head;
   *head = (MDef *)r;
+  names_changed(*head, 0);
 }
 
 /* Defines n rows of a def table: runs of the names new to the list, and a redefinition (add_def) for a name the list or the
@@ -3908,8 +3937,9 @@ void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, lon
     return;
   }
   def_mutable(target, !(how == 0 || how == 2 || how == 3));
-  METH_TABLES_CHANGED();
+  meth_epoch++;
   *at = (MDef *)(uintptr_t)r;
+  names_changed(*at, 0);
   for (i = 0; i < r->n; i++) set_owner(drow_read(r->names, r->info + rb * (size_t)i).w & 0x3fff, owner, kind);
 }
 
@@ -3992,13 +4022,14 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
     }
     if (i > from) {
       MNRun *r = gc_alloc(GC_NRUN, sizeof *r);
-      METH_TABLES_CHANGED();
+      meth_epoch++;
       r->fmt = fmt;
       r->rows = row + (size_t)from * fmt->stride;
       r->n = (int)(i - from);
       r->id_base = id_base + (int)from;
       r->next = *list;
       *list = (MDef *)r;
+      names_changed(*list, 0);
     }
     if (i < n) {
       long min = 0, max = 0;
@@ -4295,8 +4326,22 @@ static int extends_module(const MV *v, MClass *m) {
   return 0;
 }
 
+/* The names of m and of the modules it includes or prepends: a kept lookup of one may have another answer now, and one of any
+ * other name has not. */
+static void names_changed_of(MClass *m, int depth) {
+  long i;
+  const MDef *d;
+  if (depth > 16) {
+    METH_TABLES_CHANGED();
+    return;
+  }
+  for (d = m->defs; d != NULL; d = d->next) names_changed(d, 0);
+  for (i = 0; i < cls_xr(m)->ninc; i++) names_changed_of(cls_xr(m)->incs[i], depth + 1);
+  for (i = 0; i < cls_xr(m)->npre; i++) names_changed_of(cls_xr(m)->pres[i], depth + 1);
+}
 static void cls_list_add(MClass ***v, long *n, MClass *m) {
-  METH_TABLES_CHANGED(); /* an include or extend changes the method lookup */
+  meth_epoch++;
+  names_changed_of(m, 0); /* an include or extend changes the lookup of the names the module has */
   /* Module lists only grow. At each power of two the next append doubles the allocation. */
   if (*n == 0 || (*n & (*n - 1)) == 0) {
     size_t ncap = *n ? (size_t)*n * 2 : 1;
@@ -4789,7 +4834,7 @@ static void module_sub_new(MV *dst, MClass *cls) {
   c->anon = 1;
   cls_x(c)->anon_id = ++anon_class_seq;
   if (cls != builtin_cls(BC_MODULE)) cls_x(c)->modcls = cls;
-  METH_TABLES_CHANGED();
+  meth_epoch++; /* (no lookup of the new class is kept yet) */
   register_class(c);
   set_obj(dst, MRBBC_CLS, c);
 }
@@ -24959,9 +25004,9 @@ static inline __attribute__((always_inline)) void reflect_full(MV *dst, const MV
       ans = found_m != NULL && found_m->id >= 0;
       undefined = found_m != NULL && found_m->id < 0;
     }
-    /* an object also answers its own singleton methods (def obj.name, define_singleton_method) */
+    /* an object also answers its own singleton methods (def obj.name, define_singleton_method, a module it was extended with) */
     if (!ans && tag_of(&roots[0]) == MRBBC_OBJ) {
-      const MDef *sd = find_def(obj_sdefs(obj_of(&roots[0])), key, &buf);
+      const MDef *sd = find_obj_sdef(&roots[0], key, &buf);
       ans = sd != NULL && sd->id >= 0 && (sd->visibility == 0 || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE));  /* (an undef_method entry has a negative number; a private or protected one is not answered) */
     }
     /* a class or module also answers its singleton methods (its own and its superclasses', and the modules they extend) */
@@ -30386,7 +30431,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   c->name = "Class";
   c->super = sup;
   inherit_members(c, sup);
-  METH_TABLES_CHANGED();
+  meth_epoch++; /* (no lookup of the new class is kept yet) */
   c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
   /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
@@ -30498,7 +30543,7 @@ void mrbbc_data_define(MV *dst, const MV *recv) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->name = "Data";
   c->super = builtin_cls(BC_DATA);
-  METH_TABLES_CHANGED();
+  meth_epoch++; /* (no lookup of the new class is kept yet) */
   c->is_data = 1;
   c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
@@ -33303,7 +33348,7 @@ void mrbbc_struct_new(MV *dst, const MV *recv) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->name = "Struct";
   c->super = cls_of(&base);
-  METH_TABLES_CHANGED();
+  meth_epoch++; /* (no lookup of the new class is kept yet) */
   c->is_struct = 1;
   c->anon = 1;
   cls_x(c)->anon_id = ++anon_class_seq;

@@ -42,4 +42,59 @@ class LkeThree < LkeTwo; end
 lke_out << LkeBase.subclasses.map { |c| c.name } << LkeTwo.subclasses.map { |c| c.name } << LkeThree.subclasses << LkeSub.subclasses
 lke_made = Class.new(LkeThree)
 lke_out << (LkeThree.subclasses == [lke_made])
+# a table of methods that loses one after the other to a redefinition, with a kept lookup of each of the rest
+class LkeRow
+  def lkr_a = "a"
+  def lkr_b = "b"
+  def lkr_c = "c"
+  def lkr_d = "d"
+  def lkr_e = "e"
+  def lkr_f = "f"
+end
+lke_row = LkeRow.new
+lke_rows = lambda { [:lkr_a, :lkr_b, :lkr_c, :lkr_d, :lkr_e, :lkr_f].map { |n| lke_row.respond_to?(n) ? lke_row.public_send(n) : n }.join }
+lke_out << lke_rows.call
+class LkeRow
+  def lkr_b = "B"
+end
+lke_out << lke_rows.call
+class LkeRow
+  def lkr_d = "D"
+end
+lke_out << lke_rows.call
+class LkeRow
+  def lkr_c = "C"
+end
+lke_out << lke_rows.call
+# a module that gets methods, and modules, after a class has included it
+module LkeInner
+  def lke_inner = "inner"
+end
+module LkeOuter; end
+class LkeHost
+  include LkeOuter
+end
+lke_host = LkeHost.new
+lke_see = lambda { |n| lke_host.respond_to?(n) ? lke_host.public_send(n) : :none }
+lke_out << lke_see.call(:lke_inner) << lke_see.call(:lke_outer)
+LkeOuter.include(LkeInner)
+lke_out << lke_see.call(:lke_inner)
+module LkeOuter
+  def lke_outer = "outer"
+end
+lke_out << lke_see.call(:lke_outer)
+module LkeFront
+  def lke_outer
+    "front " + super
+  end
+end
+LkeHost.prepend(LkeFront)
+lke_out << lke_see.call(:lke_outer)
+module LkeSide
+  def lke_side = "side"
+end
+lke_out << LkeHost.respond_to?(:lke_side) << lke_see.call(:lke_side)
+LkeHost.extend(LkeSide)
+lke_host.extend(LkeSide)
+lke_out << LkeHost.respond_to?(:lke_side) << lke_see.call(:lke_side)
 lke_out
