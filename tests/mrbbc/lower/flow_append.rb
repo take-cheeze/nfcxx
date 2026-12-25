@@ -26,10 +26,16 @@ class Vec
   attr_reader :got
 end
 v = Vec.new
-p plus("a", 1), plus("a", nil), (plus(5, 1) rescue $!.class), push([], 1), push([1], nil)
+p plus("a", 1), plus("a", nil), push([], 1), push([1], nil)
 p plus(v, 1).got, push(v, nil), push(v, 1), push(v, nil)
 def frz(s, c) = s << (c ? "s" : "t")
-p((frz("abc".freeze, 1) rescue $!.class))
+def bad(x)
+  yield x
+rescue TypeError, FrozenError => e
+  p e.class
+end
+bad(5) { |x| plus(x, 1) }
+bad("abc".freeze) { |x| frz(x, 1) }
 # a value that something else holds is not appended to
 def held(c, x)
   l = []
@@ -40,7 +46,8 @@ def held(c, x)
 end
 p held(1, "x"), held(nil, "x")
 def kept(c, l)
-  r = (c ? l[0] : "new") + "+" + "tail"
+  tail = "tail"
+  r = (c ? l[0] : "new") + tail + "+"
   [r, l]
 end
 p kept(1, ["old"]), kept(nil, ["old"])
