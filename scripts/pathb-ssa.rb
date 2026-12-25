@@ -827,7 +827,9 @@ class Converter
       end
     end
     @copied = {}  # registers whose let the jump threading copied: assigned more than once, as by a set
-    thread_jumps unless twice
+    # Not for scripts/pathb-veryl-emit.rb (PATHB_SSA_NO_THREADING=1): it makes a multiplexer of an `a && b`, which costs no cycle, and
+    # a state of each block that the threading leaves.
+    thread_jumps unless twice || ENV["PATHB_SSA_NO_THREADING"] == "1"
     # The variables (registers assigned with set, then the promoted slots) are numbered, and the tables of the renaming are
     # arrays by that number or by the block's.
     @var_types = []

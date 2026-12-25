@@ -1,0 +1,37 @@
+private 904
+private 904
+private 1 2 3
+firstprivate 2
+firstprivate 2
+lastprivate 29 2 3
+both 31 2 3
+reduction 35 2 3
+simd linear 41 2 3
+linear 101 2 3
+sections 2 2 3
+task 2 9 3
+private 904
+private 904
+private 1 2 3
+firstprivate 2
+firstprivate 2
+lastprivate 29 2 3
+both 31 2 3
+reduction 35 2 3
+simd linear 41 2 3
+linear 101 2 3
+sections 2 2 3
+task 2 9 3
+private 904
+private 904
+private 1 2 3
+firstprivate 2
+firstprivate 2
+lastprivate 29 2 3
+both 31 2 3
+reduction 35 2 3
+simd linear 41 2 3
+linear 101 2 3
+sections 2 2 3
+task 2 9 3
+-2 64 1 64

@@ -60,7 +60,7 @@ if sys.argv[1] == "run":
 from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
 
 try:
-    from quantize import quantize
+    from quantize import int4, quantize
 except ImportError:
     quantize = None
 
@@ -148,6 +148,11 @@ for name, (shape, layers) in networks.items():
         os.makedirs(f"{out}/{name}-onnxsim")
         onnx.save(quantize(onnx.load(f"{out}/{name}/float.onnx"), x[:40]), f"{out}/{name}-onnxsim/model.onnx")
         answers(f"{out}/{name}-onnxsim/model.onnx", x[40:], f"{out}/{name}-onnxsim")
+    if quantize and name in ("mobile", "residual"): # with 1x1 convolutions
+        os.makedirs(f"{out}/{name}-int4")
+        float32 = onnx.load(f"{out}/{name}/float.onnx")
+        onnx.save(int4(float32, quantize(float32, x[:40]), x[:40]), f"{out}/{name}-int4/model.onnx")
+        answers(f"{out}/{name}-int4/model.onnx", x[40:], f"{out}/{name}-int4")
 
 # What cannot be done has to be said.
 os.makedirs(f"{out}/refused")
