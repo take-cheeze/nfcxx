@@ -150,6 +150,56 @@ def parse_forms(toks)
 end
 
 
+# --emitted-only: the text without the library functions that nothing kept refers to, which are most of a module that includes a few
+# headers. Every top-level form starts a line. A name is taken for a reference wherever it could be one, so what emitted_functions finds
+# in the forms is always here.
+def reached_text(text)
+  chunks = []
+  at = text.index('(')
+  return text unless at
+  while at
+    stop = text.index("\n(", at)
+    chunks << text.byteslice(at, (stop || text.bytesize) - at)
+    at = stop && stop + 1
+  end
+  held = {} # NAME => the library functions of that name, until one is reached
+  work = []
+  keep = Array.new(chunks.length, true)
+  chunks.each_with_index do |c, i|
+    if c.start_with?('(function "') && c.include?("\n  (system)") && (c.include?("\n  (weak)") || c.include?("\n  (static)")) &&
+       !c.include?("\n  (constructor") && !c.include?("\n  (destructor")
+      (held[c.byteslice(11, c.index('"', 11) - 11)] ||= []) << i
+      keep[i] = false
+    else
+      work << i
+    end
+  end
+  until work.empty?
+    c = chunks[work.pop]
+    # (an alias names its target as a plain string)
+    marks = c.start_with?('(function "', '(global "') ? ['&"', '@"'] : [' "', '&"', '@"']
+    marks.each do |mark|
+      i = c.index(mark)
+      while i
+        stop = c.index('"', i + 2)
+        break unless stop
+        name = c.byteslice(i + 2, stop - i - 2)
+        [name, '__nfcxx_ldr_' + name].each do |n|
+          found = held.delete(n)
+          found&.each do |k|
+            keep[k] = true
+            work << k
+          end
+        end
+        i = c.index(mark, i + 2)
+      end
+    end
+  end
+  out = []
+  chunks.each_with_index { |c, i| out << c if keep[i] }
+  out.join("\n")
+end
+
 # A type without its outer const qualifiers.
 def unconst(ty)
   ty = ty[1] while bh(ty) == 'const' && ty.length == 2
@@ -4788,7 +4838,6 @@ class LocalLifetime
         cases = @switch_stack.pop
         targets = cases.map { |_, n| n }
         targets << follow unless cases.any? { |k, _| k == 'default' }
-        raise BadIR, 'switch without a case' if cases.empty?
         follow = node(['condition', x[1]], targets.uniq)
       when 'case', 'default'
         raise BadIR, "#{h} outside a switch" if @switch_stack.empty?
@@ -5210,7 +5259,14 @@ class LocalLifetime
     end
   end
 
-  def diagnostic(code, place)
+  # LOAN: the message is only that this loan is active where the statement starts. While loans do not end yet (infer_needed_loans), it
+  # is kept in @while_active, to be judged when it is known where the loan is needed.
+  def diagnostic(code, place, loan = nil)
+    if loan && @while_active && !contract_loan?(loan)
+      # (made again while a local still holds its previous instance, which a later use reads: only the second solution tells)
+      @while_active << [@at, loan, code == 'loan-already-active' && !holders(loan, @remade_in).empty?]
+      return
+    end
     # (const is no rule of lifetimes in C++, and a contract's (write T) for a forwarded argument may stand for a const reference)
     # The check of a summary needs it: it tells a (read) argument from a (write) one.
     return if code == 'write-through-shared-loan' && !@summary && @layouts.lenient_init && !@layouts.rust
@@ -5232,7 +5288,7 @@ class LocalLifetime
       return unless changes && !@creating_loan && @owned_src_loans[id] && moves_elements?
       return if @report && !loan_held?(id, state)
     end
-    diagnostic('loan-conflict', label + ' (' + id + ')')
+    diagnostic('loan-conflict', label + ' (' + id + ')', id)
   end
 
   # Whether the statement is a call of a member of std::vector or std::string that ends the pointers into it, or a clear(). The other
@@ -5960,7 +6016,8 @@ class LocalLifetime
   # a Rust loop makes them (v.push(&x)).
   def loan_remade(id, state)
     return unless state['loan:' + id].include?('active')
-    diagnostic('loan-already-active', id) unless @deep_borrows && @loans[id][1] == 'shared'
+    @remade_in = state
+    diagnostic('loan-already-active', id, id) unless @deep_borrows && @loans[id][1] == 'shared'
   end
 
   def record_loan_definition(id)
@@ -6627,7 +6684,8 @@ class LocalLifetime
     # const char* by overload, and the C function has one contract.
     # GCC's __atomic builtins take and give an integer of the size in their name, of the sign that the program has, or drop the result.
     unless same_type?(x[1], summary[:result]) || (summary[:unknown] && bh(x[1]) == 'ptr') ||
-           (x[2].name.start_with?('__atomic_') && summary[:declared] && atomic_result?(x[1], summary[:result]))
+           (x[2].name.start_with?('__atomic_') && summary[:declared] && atomic_result?(x[1], summary[:result])) ||
+           (x[1] == 'void' && x[2].name == 'raise') # `__asm__("int $3")`, whose result nothing uses
       raise BadIR, 'call return type disagrees with its effect contract'
     end
     args = x.drop(3)
@@ -7509,7 +7567,8 @@ class LocalLifetime
       raise BorrowRefused, 'returned alias source does not match its declared range'
     end
     record_loan_definition(returned_id)
-    diagnostic('loan-already-active', returned_id) if state['loan:' + returned_id].include?('active')
+    @remade_in = state
+    diagnostic('loan-already-active', returned_id, returned_id) if state['loan:' + returned_id].include?('active')
     diagnostic('exclusive-reborrow-of-shared', returned_id) if parent && loan[1] == 'exclusive' && @loans[parent][1] == 'shared'
     # A loan of an addr source needs no initialized bytes: what the caller reads through it is checked then.
     @creating_loan = true
@@ -7910,6 +7969,11 @@ class LocalLifetime
   ASSUME_MAX_NODES = 20_000 # statements: a larger function that has one is refused
   ASSUMED_FORMS = %w[let set eval condition nonnull bounds store zero-fill copy return bfstore bfstore.v store.v asm-block vastart].freeze
 
+  # The function has a statement that cannot be checked (see step).
+  def refuse_large
+    raise BorrowRefused, 'calls require lifetime/effect contracts' if @nodes.length > ASSUME_MAX_NODES
+  end
+
   def step(x, state)
     return transfer(x, state) unless @assume
     kept = @errors.length
@@ -8174,7 +8238,7 @@ class LocalLifetime
       loans_at(name).each do |id, loan|
         next unless loan[0] == name
         record_loan_definition(id)
-        diagnostic('scope-end-with-loan', id) if state['loan:' + id].include?('active')
+        diagnostic('scope-end-with-loan', id, id) if state['loan:' + id].include?('active')
         origins << 'loan:' + id
         state['loan:' + id] = ['ended']
       end
@@ -8814,6 +8878,7 @@ class LocalLifetime
     slot_uses = {}
     remade = {} # node => [[loan, the locals that hold its previous instance]]
     replay_blocks(incoming, false) do |id, state|
+      @at = id
       @record_uses = []
       @record_defs = []
       if @deep_borrows
@@ -8871,12 +8936,29 @@ class LocalLifetime
     # Each round lists at least one more parent of a reborrow, and there are only so many (adopt_found_parents).
     incoming = solve while adopt_found_parents
     if @infer_loan_ends
+      # A loan that ends only takes conflicts away. So where nothing is reported while every loan lasts (most functions), nothing is
+      # when they end, and the second solution is not needed.
+      kept = @errors.length
+      vague = @vague
+      @report = true
+      @while_active = []
       infer_needed_loans(incoming)
-      incoming = nil # free first pass states before second solve allocates
-      incoming = solve(true)
+      active = @while_active
+      @while_active = nil
+      @report = false
+      again = @errors.length > kept || @vague != vague || active.any? { |at, loan, held| held || @needed[at].include?(loan) }
+      if again
+        @errors = @errors[0, kept]
+        @vague = vague
+        incoming = nil # free first pass states before second solve allocates
+        incoming = solve(true)
+      end
+    end
+    if again || !@infer_loan_ends
+      @report = true
+      replay_blocks(incoming, @infer_loan_ends) { |id, s| @at = id; step(@nodes[id][0], s) }
     end
     @report = true
-    replay_blocks(incoming, @infer_loan_ends) { |id, s| @at = id; step(@nodes[id][0], s) }
     # A summary that says nothrow must not describe a body that calls a throwing callee.
     diagnostic('contract-may-throw', @name) if @summary && @throws && !@summary[:throws]
     # A result that is only ever external memory is not a pointer into any argument: its summary is (external), tried
@@ -8929,7 +9011,10 @@ class SummaryInference
     a == b
   end
 
-  def initialize(functions, layouts, effects, infer_loan_ends, abi_sizes = {})
+  # The candidates tried for a library function, at most, with --assume-calls: a call of one without a summary is opaque there.
+  MAX_TRIES = 32
+
+  def initialize(functions, layouts, effects, infer_loan_ends, abi_sizes = {}, assume_calls = false)
     @abi_sizes = abi_sizes
     @functions = {}
     functions.each { |f| @functions[bname(f[1])] = f }
@@ -8969,8 +9054,19 @@ class SummaryInference
     @functions.each_key { |name| visit.call(name) }
     @errors = []
     @body_sources = [] # the [argument, offset] pairs the last verified body returns (search_modes)
+    called = {}
+    @callees.each_value { |list| list.each { |c| called[c] = true } }
     order.each do |name|
       next if @effects.lookup(name) || name == 'main'
+      # (a summary is for the function's callers, itself included; the check of the function needs none)
+      next if assume_calls && !called[name]
+      # A body that calls a function without a contract has no summary, whatever is tried.
+      missing = assume_calls ? uncontracted_callee(@functions[name]) : nil
+      if missing
+        @unsummarized[name] = missing
+        next
+      end
+      @tries = assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
       form = search(@functions[name])
       next unless form
       # The body returns a borrow of an argument that the signature does not let the result borrow from.
@@ -8985,6 +9081,22 @@ class SummaryInference
       @effects = @effects.with(name, form)
       @inferred << form
     end
+  end
+
+  # A function without a contract that the body of F calls, other than F, or nil. (The names of the C runtime, `__throw`, are left to
+  # the check, which knows some of them, and so is std::terminate, which the landing pad of a destructor calls and nothing may reach.)
+  def uncontracted_callee(f)
+    own = bname(f[1])
+    work = [f]
+    until work.empty?
+      x = work.pop
+      x.each { |y| work << y if y.is_a?(Array) }
+      next unless x[0] == 'call' && x[2].is_a?(IRSym) && x[2].sig == '&'
+      n = x[2].name
+      next if n == own || n == '_ZSt9terminatev' || VIRTUAL_CALLS.key?(n) || (n.start_with?('_') && !n.start_with?('_Z'))
+      return n unless @effects.lookup(n)
+    end
+    nil
   end
 
   # (result-sources %N...) of a function, as parameter indexes; nil without the fact. The fact states what the
@@ -9635,6 +9747,10 @@ class SummaryInference
     kinds = ret == 'bool' ? ['nonzero'] : BorrowCallEffects::STRING_COUNTS.include?(ret) ? %w[nonzero zero] : []
     succ = -1
     while true
+      if @tries
+        return nil if @tries == 0
+        @tries -= 1
+      end
       returns = ['returns', ret]
       args = slots.each_with_index.map { |(_reg, ty, _desc), i| [choices[i][index[i]][0], ty] }
       returns << ['external'] if sources == :external
@@ -11565,7 +11681,8 @@ def main(argv)
   unless args.length == 1
     raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--heap-use] [--assume-calls] [--effects FILE]... FILE.ir'
   end
-  forms = parse_forms(tokenize(File.read(args[0])))
+  text = File.read(args[0])
+  forms = parse_forms(tokenize(emitted_only ? reached_text(text) : text))
   raise BadIR, 'missing ir-module' unless bh(forms[0]) == 'ir-module'
   layout = forms[0].find { |part| bh(part) == 'layout' }
   expected_widths = {'pointer'=>'8', 'short'=>'2', 'int'=>'4', 'long'=>'8', 'long_long'=>'8', 'float'=>'4', 'double'=>'8'}
@@ -11707,7 +11824,7 @@ def main(argv)
   end
   inference = nil
   if summaries
-    inference = SummaryInference.new(functions, semantic_layouts, call_effects, infer, abi_sizes)
+    inference = SummaryInference.new(functions, semantic_layouts, call_effects, infer, abi_sizes, assume_calls)
     call_effects = inference.effects
     inference.inferred.each { |form| puts 'inferred: ' + form_text(form) }
     signature_errors = inference.errors
@@ -11730,10 +11847,13 @@ def main(argv)
     callee = refusal && inference && inference.unsummarized[bname(f[1])]
     next if callee && !assume_calls && !call_effects.lookup(callee)
     next if inference && inference.clean?(bname(f[1]))
+    # (what a template of the library does wrong is not the program's to fix; its use of it is checked where it is called)
+    next if assume_calls && SYSTEM_FUNCTIONS.key?(bname(f[1]))
     begin
       # (a refused type of a local, `volatile`, is raised where the checker is made)
       checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
       checker.gate = true
+      checker.refuse_large if assume_calls && inference && inference.uncontracted_callee(f)
       checker.run
       raise BorrowRefused, 'a loan in a recursive value may be of another part of it' if checker.vague
       errors.concat(checker.errors)

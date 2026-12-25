@@ -79,6 +79,14 @@ static int literals(int n) {
   return s;
 }
 
+// A switch without a case, a debugger break (a call whose result nothing uses), and a function that only itself calls.
+static int no_case(int n) {
+  switch (n) {}
+  if (n < 0) __asm__ volatile("int $3\n" : :);
+  return n;
+}
+int digits(int n) { return n == 0 ? 0 : n % 10 + digits(n / 10); }
+
 int main() {
   int bad = 0;
   bad += filled(1) != 4;
@@ -91,5 +99,6 @@ int main() {
   bad += thrown()[0] != 't' || caught(3) != 5 || again(2) != 6;
   bad += in_aggregate(1) != 5 || literal(3) != 7 || statement(1) != 12 || from_union(9) != 9 || apart(&bad) != bad;
   bad += literals(1) != 10 || literals(3) != 16;
+  bad += no_case(4) != 4;
   return bad;
 }

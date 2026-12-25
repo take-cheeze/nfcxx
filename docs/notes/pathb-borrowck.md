@@ -4302,9 +4302,28 @@ between candidates, does not check a function again that it has verified as clea
 saw the body return. Library contracts are looked up by name instead of matched one by one. CPU seconds of the native checker before and
 after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.4, nfcast_js_regex 7.4 and 6.4, nfcuop_hir 8.7 and 7.0.
 
-`--assume-calls` checks the functions that were refused before, and the checker takes up to three times as long with it: sq_lower 1.4 s and
-3.4 s, nfcast_js_regex 6 s and 11 s. A function of more than 20000 statements that has an opaque one is refused instead
-(`ASSUME_MAX_NODES`): `infer` of `lib/uop/nfcuop_hir.cpp`, 47000 statements, took as long as the rest of its file.
+`--assume-calls` checks the functions that were refused before, which is more work. These keep it down:
+
+- Library functions that nothing kept refers to are cut out of the text before it is parsed (`reached_text`): a fifth to two thirds of it.
+- With `--assume-calls` the bodies of library functions (`(system)`) are not checked for errors of their own, only searched for a
+  summary, with at most 32 candidates each. A function that nothing calls is not searched, nor one that calls a function without a
+  contract (`uncontracted_callee`), which can have no summary.
+- With `--infer-loan-ends` a function is solved twice: with every loan lasting, and with each loan ended where it is last needed. The
+  second is left out where the first reports nothing, which is most functions: ending a loan only takes conflicts away. The messages
+  that only say that a loan is still active are judged by whether it is needed there (`@while_active`). The second solution is kept
+  where a local still holds a pointer of an earlier instance of a loan that is made again.
+
+| file | checker before, after (CPU s) | compile without, with the check (elapsed s) |
+| --- | --- | --- |
+| nfcast_js_proxy | 0.7, 0.3 | 1.5, 1.8 |
+| sq_lower | 4.7, 2.2 | 4.5, 4.9 |
+| dwarf | 5.3, 2.8 | 4.2, 4.2 |
+| nfcast_js_regex | 11.2, 5.6 | 8.7, 8.6 |
+| nfcuop_hir | 10.0, 5.7 | 10.0, 11.6 |
+| lean_lower | 24.7, 19.8 | 16.5, 22.0 |
+
+A function of more than 20000 statements that has an opaque one is refused (`ASSUME_MAX_NODES`): `infer` of `lib/uop/nfcuop_hir.cpp`,
+47000 statements, took as long as the rest of its file. This is seen before its check where the statement is a call.
 
 The native checker (`build/mrbbc-scripts/pathb-borrowck`, built by `scripts/setup-mrbbc-scripts.rb --all`) must be current: a stale or
 missing one is replaced by the Ruby script, which is slower.
