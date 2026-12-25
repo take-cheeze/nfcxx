@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "../eval/nfceval_build.hpp"
+#include "../eval/nfceval_qbemir.hpp"
 #include "nfcast_impl.hpp"
 #include "nfcast_jit.hpp"
 #include "nfcast_jitprof.hpp"
@@ -48,6 +49,7 @@
 namespace nfcast {
 
 namespace bld = nfceval::build;
+namespace qbm = nfceval::jit;  // qbemir, as nfceval loads it (TierOptions::QbeMir)
 
 namespace {
 
@@ -315,6 +317,16 @@ struct Version {
   bld::Child child;
   bool spawned = false;
   void* handle = nullptr;
+  // The qbemir route (TierOptions::QbeMir): SO is then the unit's QBE IL (.ssa), and the code is in a qbemir context.
+  void* qctx = nullptr;  // the context that holds the code (HANDLE is null)
+  bool il = false;       // the child is writing the IL
+  std::string src;       // the source while the IL is made: the shared-object route builds from it when this one gives up
+  long t0 = 0;           // when the build was asked for (now_us), for the note
+  // TierOptions::upgrade: the shared object of the same source, built in the background while qbemir's code runs. UP is that build
+  // (a Version of its own for the child, the files and the handle; OWNER points back); once it is loaded, RUN is its entry point.
+  // The qbemir context stays until the version goes: a run of its code may be on the stack when the switch is made.
+  std::unique_ptr<Version> up;
+  Version* owner = nullptr;
   RunFn run = nullptr;
   std::uint32_t runs = 0, aborts = 0;
   int style = 0;                // on-stack replacement: the TierLoopState::Kind of the loop (its sig is the types of the live locals)
@@ -398,6 +410,11 @@ struct TierState {
   unsigned tick = 0;
   unsigned build_seq = 0;
   std::map<std::uint64_t, std::string> shared;  // TierOptions::share: Merkle hash -> the shared object compiled for it
+  // TierOptions::QbeMir: qbemir's entry points (null: not available, tried once), its code cache (<cache>/qbemir, "" for none), and
+  // Path B's compiler next to the driver with the Ruby options the driver gives its helpers ("": the IL is made by the driver).
+  const qbm::Api* qapi = nullptr;
+  bool qapi_tried = false;
+  std::string qcode, pathb_cc, pathb_rubyopt;
   bool debug = false;
   std::vector<nfcr_W> fvbuf;  // two words for each free variable of a unit: the value, and for an N its kind
   std::vector<Closure*> closbuf;
@@ -436,6 +453,17 @@ Version::~Version() {
       }
   }
   if (handle) ::dlclose(handle);
+  if (qctx) {  // as the dlclose: nothing runs the code any more. A context qbemir will not release stays until the process exits.
+    std::string err;
+    const qbm::Api* a = nullptr;
+    {
+      qbm::Locked l;
+      a = qbm::api(std::string(), &err);  // loaded already: the context came from it
+    }
+    qbm::Unit u;
+    u.ctx = qctx;
+    if (a) qbm::release(*a, &u, &err);
+  }
 }
 
 }  // namespace
@@ -2435,32 +2463,237 @@ void resolve(TierState* T) {
     }
   }
   if (!T->rt_ok) note(T, "cannot find nfcast_tier_rt.h (set TierOptions::rt_dir or NFCAST_TIER_RT)%s", std::string());
+  // The qbemir route's child: Path B's compiler of the driver's checkout, run as the driver runs it (without RubyGems, which its
+  // scripts do not use, and with the driver's cache of compiled Ruby when the checkout has it).
+  T->pathb_cc.clear();
+  if (T->opt.route == TierOptions::QbeMir && T->opt.direct && has_slash(T->driver)) {
+    std::string scripts = dir_of(T->driver) + "/scripts";
+    if (bld::file_exists(scripts + "/pathb-cc.rb", X_OK)) {
+      T->pathb_cc = scripts + "/pathb-cc.rb";
+      T->pathb_rubyopt = "RUBYOPT=--disable=gems";
+      char abs[PATH_MAX];
+      std::string iseq = scripts + "/nfcxx-iseq-cache.rb";
+      if (::realpath(iseq.c_str(), abs) && !std::strpbrk(abs, " \t\n")) T->pathb_rubyopt += std::string(" -r") + abs;
+    }
+  }
+}
+
+long now_us() {
+  struct timespec ts;
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<long>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+}
+
+// The time since T0 (now_us) in milliseconds, with one decimal, for the notes.
+std::string ms_since(long t0) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%.1f", static_cast<double>(now_us() - t0) / 1000.0);
+  return b;
+}
+
+bool is_il(const std::string& path) { return path.size() > 4 && path.compare(path.size() - 4, 4, ".ssa") == 0; }
+
+// qbemir's entry points for T (TierOptions::QbeMir), loaded at the first use; null, with a note, when the library cannot be loaded.
+const qbm::Api* qbemir_api(TierState* T) {
+  if (T->qapi_tried) return T->qapi;
+  T->qapi_tried = true;
+  std::string lib = T->opt.qbemir_lib;
+  if (lib.empty()) {
+    const char* e = std::getenv("NFCAST_TIER_QBEMIR_LIB");
+    std::string by_driver = has_slash(T->driver) ? dir_of(T->driver) + "/build/qbe-mir/libqbemir.so" : std::string();
+    lib = e && *e ? std::string(e) : !std::getenv("NFCEVAL_QBEMIR_LIB") && !by_driver.empty() && bld::file_exists(by_driver) ? by_driver : qbm::default_lib(__FILE__);
+  }
+  std::string err;
+  {
+    qbm::Locked l;
+    T->qapi = qbm::api(lib, &err);
+  }
+  if (!T->qapi) {
+    note(T, "no qbemir, the units are shared objects: %s", err);
+    return nullptr;
+  }
+  T->qcode = T->cache + "/qbemir";
+  err = bld::ensure_cache_dir(T->qcode);
+  if (!err.empty()) {
+    note(T, "no qbemir code cache: %s", err);
+    T->qcode.clear();
+  }
+  return T->qapi;
+}
+
+// Whether every function of the QBE IL text has a `ret`. One without (it ends in a loop or in a call that does not return) makes
+// MIR's inliner read past the end of its instruction list when the function is small enough to be inlined into a caller
+// (process_inlines of 3rd/mir/mir.c looks for the callee's last RET and its assertion is compiled out), which is a crash inside
+// qbemir_link, not an error. tests/ast/tier.cpp has such a unit (`add(1 // a, spin2(0))`, where spin2 never returns).
+bool il_functions_return(const std::string& il) {
+  bool in_fn = false, has_ret = false;
+  for (std::size_t p = 0; p < il.size();) {
+    std::size_t e = il.find('\n', p);
+    if (e == std::string::npos) e = il.size();
+    std::size_t b = p;
+    while (b < e && (il[b] == ' ' || il[b] == '\t')) ++b;
+    if (!in_fn) {
+      if (b == p && e > p && il[e - 1] == '{' && (il.compare(p, 9, "function ") == 0 || il.find(" function ", p) < e)) {
+        in_fn = true;
+        has_ret = false;
+      }
+    } else if (b == p && e == p + 1 && il[p] == '}') {
+      if (!has_ret) return false;
+      in_fn = false;
+    } else if (e - b >= 3 && il.compare(b, 3, "ret") == 0 && (e - b == 3 || il[b + 3] == ' ' || il[b + 3] == '\t')) {
+      has_ret = true;
+    }
+    p = e + 1;
+  }
+  return true;
+}
+
+// The qbemir route's load: the IL in V->so compiled in this process (or its code taken from qbemir's cache), every function at once.
+bool load_il(State& S, Version* v, std::string* err) {
+  TierState* T = S.tier;
+  const qbm::Api* a = qbemir_api(T);
+  if (!a) {
+    *err = "qbemir is not available";
+    return false;
+  }
+  std::string il = bld::read_file(v->so);
+  if (il.empty() || il.compare(0, 4, "\x7f" "ELF") == 0) {  // an object: the driver fell back to another back end
+    *err = v->so + " is not QBE IL (Path B refused the unit)";
+    return false;
+  }
+  if (!il_functions_return(il)) {
+    *err = "a function of the unit never returns (MIR's inliner does not take one)";
+    return false;
+  }
+  void* q = nullptr;
+  void* e = nullptr;
+  long t0 = now_us();
+  {
+    qbm::Locked l;  // QBE's parser has global state (nfceval_qbemir.hpp)
+    q = a->make(T->opt.qbemir_opt < 0 ? 0 : T->opt.qbemir_opt > 3 ? 3 : T->opt.qbemir_opt);
+    if (!q) {
+      *err = "qbemir: MIR could not be set up";
+      return false;
+    }
+    if (!T->qcode.empty()) a->cache(q, T->qcode.c_str());  // refused: the unit is compiled without it
+    if (a->add_il(q, v->so.c_str(), il.data(), il.size()) != 0 || a->link(q, 0) != 0) {
+      *err = std::string("qbemir: ") + a->error(q);
+      a->release(q);
+      return false;
+    }
+    e = a->sym(q, "nfcast_tier_run");
+    if (!e) {
+      *err = "qbemir: " + v->so + " has no nfcast_tier_run";
+      a->release(q);
+      return false;
+    }
+  }
+  a->init(q);  // the generated code has no constructors; if it gets one, it runs as a dlopen would run it
+  v->qctx = q;
+  v->run = reinterpret_cast<RunFn>(e);
+  ++S.stats.tier_qbemir;
+  if (T->debug) {
+    std::size_t loaded = 0, made = 0;
+    a->cache_stats(q, &loaded, &made);
+    note(T, "qbemir: %s ms in this process (%s)", ms_since(t0), std::to_string(il.size()) + " bytes of IL, " + std::to_string(made) + " functions compiled, " + std::to_string(loaded) + " from its cache");
+  }
+  return true;
 }
 
 void fail_version(State& S, Version* v, const std::string& why) {
   v->st = Version::Failed;
   v->why = why;
+  if (v->owner) return note(S.tier, "no shared object to upgrade to: %s", why);  // qbemir's code goes on running
   ++S.stats.tier_failed;
   note(S.tier, "compile failed: %s", why);
 }
 
-// Loads the shared object of V; false (with ERR set) when it cannot be loaded.
+// Loads the shared object of V, or compiles its IL (the qbemir route); false (with ERR set) when it cannot be loaded.
 bool install(State& S, Version* v, bool from_cache, std::string* err) {
-  void* sym = nullptr;
-  void* h = bld::open_so(v->so, "nfcast_tier_run", &sym, err);
-  if (!h) return false;
-  v->handle = h;
-  v->run = reinterpret_cast<RunFn>(sym);
+  if (is_il(v->so)) {
+    if (!load_il(S, v, err)) return false;
+  } else {
+    void* sym = nullptr;
+    void* h = bld::open_so(v->so, "nfcast_tier_run", &sym, err);
+    if (!h) return false;
+    v->handle = h;
+    v->run = reinterpret_cast<RunFn>(sym);
+  }
   v->st = Version::Ready;
+  if (v->owner) {  // TierOptions::upgrade: the calls from now on run the shared object's code
+    v->owner->run = v->run;
+    ++S.stats.tier_qbemir_upgrades;
+    if (S.tier->debug) note(S.tier, "upgraded to %s (%s ms)", v->so, ms_since(v->t0));
+    return true;
+  }
   ++S.stats.tier_compiled;
   if (from_cache) ++S.stats.tier_cache_hits;
   if (v->mkey && S.tier->opt.share) S.tier->shared.emplace(v->mkey, v->so);
-  note(S.tier, from_cache ? "loaded %s from the cache" : "compiled %s", v->so);
+  if (S.tier->debug)  // with the time since the build was asked for: the latency of the tier
+    note(S.tier, from_cache ? "loaded %s from the cache (%s ms)" : "compiled %s (%s ms)", v->so, ms_since(v->t0));
   return true;
+}
+
+void start_so_build(State& S, Version* v, const std::string& src);
+
+// TierOptions::upgrade: V runs qbemir's code; its shared object is built in the background, in both modes.
+void start_upgrade(State& S, Version* v, const std::string& src) {
+  if (!S.tier->opt.upgrade || S.tier->opt.share) return;
+  v->up.reset(new Version());
+  v->up->owner = v;
+  v->up->t0 = now_us();
+  start_so_build(S, v->up.get(), src);
+}
+
+// The child of the qbemir route has ended. Its IL is compiled here; if there is none, or qbemir refuses it, the unit is built again
+// as a shared object, and when the refusal is of the unit (not of this run) a file next to the cache entry says so, so that
+// the next process does not try.
+void finish_il(State& S, Version* v) {
+  TierState* T = S.tier;
+  bool ok = v->child.status == 0 && bld::file_exists(v->tmp);
+  bool refused = v->child.status == 3;  // Path B's status for a unit it does not take
+  std::string out = bld::read_file(v->log);
+  ::unlink(v->log.c_str());
+  std::string base = v->so.substr(0, v->so.size() - 4);
+  std::string why = ok ? std::string() : bld::failure_reason(v->child.status, T->driver, T->opt.timeout) + (out.empty() ? "" : ": " + out.substr(0, 300));
+  if (ok && bld::read_file(v->tmp).compare(0, 4, "\x7f" "ELF") == 0) {
+    ok = false;
+    refused = true;
+    why = "the driver wrote an object, not QBE IL (Path B refused the unit)";
+  }
+  if (ok && ::rename(v->tmp.c_str(), v->so.c_str()) != 0) {
+    ok = false;
+    why = std::string("cannot install ") + v->so + ": " + std::strerror(errno);
+  }
+  if (ok) {
+    ::rename(v->cpp.c_str(), (base + ".cpp").c_str());  // the source stays next to the IL, for a look
+    std::string err;
+    if (install(S, v, false, &err)) {
+      std::string src;
+      src.swap(v->src);
+      v->il = false;
+      return start_upgrade(S, v, src);
+    }
+    ::unlink(v->so.c_str());
+    refused = true;
+    why = err;
+  }
+  ::unlink(v->tmp.c_str());
+  ::unlink(v->cpp.c_str());
+  note(T, "no code from qbemir for %s (%s), building a shared object", base, why);
+  if (refused) bld::write_file(base + ".noil", why + "\n");
+  ++S.stats.tier_qbemir_fallbacks;
+  std::string src;
+  src.swap(v->src);
+  v->il = false;
+  v->spawned = false;
+  v->child = bld::Child();
+  start_so_build(S, v, src);
 }
 
 // The child has ended: look at what it made.
 void finish(State& S, Version* v) {
+  if (v->il) return finish_il(S, v);
   bool ok = v->child.status == 0 && bld::file_exists(v->tmp);
   std::string out = bld::read_file(v->log);
   ::unlink(v->log.c_str());
@@ -2485,9 +2718,24 @@ void finish(State& S, Version* v) {
 // Starts the driver for V (its source is written already); in Sync mode waits for it.
 void launch(State& S, Version* v) {
   TierState* T = S.tier;
-  std::vector<std::string> args;
-  args.push_back(T->driver);
-  args.push_back("-shared");
+  std::vector<std::string> args, env;
+  if (v->il && !T->pathb_cc.empty()) {  // the qbemir route: Path B's compiler writes the unit's IL (NFCXX_PATHB_IL)
+    args.push_back(T->pathb_cc);
+    // Without Path B's IR passes (its inliner above all): MIR inlines the small functions of nfcast_tier_rt.h itself when it links
+    // the unit, the code runs as fast within the noise, and the passes were half of the child's time for a unit of 24 functions
+    // (docs/notes/ast.md, "In process through qbemir").
+    args.push_back("--ir-opt=none");
+    env.push_back(T->pathb_rubyopt);
+    env.push_back("NFCXX_PATHB_IL=1");
+  } else if (v->il) {  // or the driver does, when the compiler is not next to it
+    args.push_back(T->driver);
+    args.push_back("-c");
+    env.push_back("NFCXX_BACKEND=pathb");
+    env.push_back("NFCXX_PATHB_IL=1");
+  } else {
+    args.push_back(T->driver);
+    args.push_back("-shared");
+  }
   args.push_back(v->cpp);
   if (T->opt.profile) {  // the gcc back end, as --profile needs; the runtime is the shared object build_prof_lib made (it has the
                          // allocation wrappers, defined under their plain names, and no -finstrument-functions hooks, which would add a
@@ -2505,14 +2753,15 @@ void launch(State& S, Version* v) {
   // (its Ruby scripts wait for the compilers) then fail: their status is lost and the driver exits 0 with no output. So the child
   // gets the default disposition; the host's own is put back as soon as the fork is done (the child has its copy by then).
   void (*host_chld)(int) = std::signal(SIGCHLD, SIG_DFL);
-  bool started = bld::spawn(v->child, args, v->log);
+  bool started = bld::spawn(v->child, args, v->log, env.empty() ? nullptr : &env);
   std::signal(SIGCHLD, host_chld);
   if (!started) {
     v->spawned = false;
+    v->il = false;
     ::unlink(v->cpp.c_str());
     return fail_version(S, v, "cannot start the driver");
   }
-  if (T->opt.mode == TierOptions::Sync) {
+  if (T->opt.mode == TierOptions::Sync && !v->owner) {
     bld::wait(v->child, true, T->opt.timeout);
     finish(S, v);
   } else {
@@ -2698,17 +2947,19 @@ void export_jit_samples() {
   g_prof_chunk(0xFFFFFFFBu, chunk.data(), static_cast<std::uint32_t>(chunk.size()));
 }
 
-// Starts the build of V from SRC: from the cache if the shared object is there, else by running the driver.
-void start_build(State& S, Version* v, const std::string& src) {
+// Queues or starts the child that builds V (its source is written).
+void enqueue(State& S, Version* v) {
   TierState* T = S.tier;
-  resolve(T);
-  if (!T->rt_ok) return fail_version(S, v, "cannot find nfcast_tier_rt.h");
-  if (!T->cache_ok) return fail_version(S, v, "no usable cache directory");
-  if (T->opt.profile && T->prof_dir.empty()) return fail_version(S, v, "cannot find lib/prof (the profiler runtime)");
-  if (T->opt.profile && T->prof_lib.empty()) {  // built before any object that needs it is loaded (a cached one as well)
-    std::string err;
-    if (!build_prof_lib(T, &err)) return fail_version(S, v, err);
+  if ((T->opt.mode == TierOptions::Async || v->owner) && T->pending.size() >= (T->opt.jobs ? T->opt.jobs : 1u)) {
+    v->T = T;
+    T->queued.push_back(v);
+    return;
   }
+  launch(S, v);
+}
+
+// The cache entry of the shared-object route for SRC, without its suffix.
+std::string so_base(TierState* T, const std::string& src) {
   std::string k = src;
   k += "\n//driver:" + T->driver;
   const char* be = std::getenv("NFCXX_BACKEND");
@@ -2717,8 +2968,81 @@ void start_build(State& S, Version* v, const std::string& src) {
   // path names a hash of its sources, build_prof_lib), so a unit is not taken from the cache with a RUNPATH to an older runtime.
   if (T->opt.profile) k += "\n//profile:gcc+prof-so:" + T->prof_lib;
   if (tier_counts()) k += "\n//counts";  // nor does code that counts, even a unit without a site, whose text is the plain one
-  std::string key = bld::hash_hex(k);
-  std::string base = T->cache + "/nfcast-tier-" + key;
+  return T->cache + "/nfcast-tier-" + bld::hash_hex(k);
+}
+
+// The qbemir route (TierOptions::QbeMir): the build of V from SRC as QBE IL that qbemir compiles in this process; from the cache if
+// the IL is there (qbemir has its own cache of the machine code, T->qcode), else a child writes it. False when the route does not
+// take the unit (no qbemir, or a unit Path B or qbemir refused before): nothing was started.
+bool start_il_build(State& S, Version* v, const std::string& src) {
+  TierState* T = S.tier;
+  if (!qbemir_api(T)) {
+    ++S.stats.tier_qbemir_fallbacks;
+    return false;
+  }
+  std::string k = src;
+  k += "\n//driver:" + T->driver;
+  k += "\n//route:qbemir";  // the IL is always Path B's, whatever NFCXX_BACKEND says
+  if (!T->pathb_cc.empty()) k += "\n//child:pathb-cc --ir-opt=none";  // not the IL the driver's defaults give
+  if (tier_counts()) k += "\n//counts";
+  std::string base = T->cache + "/nfcast-tier-" + bld::hash_hex(k);
+  if (bld::file_exists(base + ".noil")) {
+    ++S.stats.tier_qbemir_fallbacks;
+    return false;
+  }
+  v->so = base + ".ssa";
+  if (v->mkey) {
+    std::map<std::uint64_t, std::string>::iterator it = T->shared.find(v->mkey);
+    if (it != T->shared.end() && it->second != v->so) ++S.stats.tier_share_conflicts;
+  }
+  if (bld::file_exists(v->so)) {
+    std::string err;
+    if (install(S, v, true, &err)) {
+      start_upgrade(S, v, src);  // the IL is there and the shared object is not: the process that made the IL ended before its upgrade
+      return true;
+    }
+    note(T, "unusable cache entry %s: %s", v->so, err);
+    ::unlink(v->so.c_str());
+  }
+  std::string pid = std::to_string(static_cast<long>(::getpid())) + "-" + std::to_string(T->build_seq++);
+  v->cpp = base + "." + pid + ".cpp";
+  v->tmp = base + "." + pid + ".ssa";
+  v->log = base + "." + pid + ".log";
+  if (!bld::write_file(v->cpp, src)) {
+    fail_version(S, v, "cannot write " + v->cpp);
+    return true;
+  }
+  v->il = true;
+  v->src = src;
+  enqueue(S, v);
+  return true;
+}
+
+// Starts the build of V from SRC: from the cache if the code is there, else by running the driver (or, on the qbemir route, Path
+// B's compiler).
+void start_build(State& S, Version* v, const std::string& src) {
+  TierState* T = S.tier;
+  resolve(T);
+  v->t0 = now_us();
+  if (!T->rt_ok) return fail_version(S, v, "cannot find nfcast_tier_rt.h");
+  if (!T->cache_ok) return fail_version(S, v, "no usable cache directory");
+  if (T->opt.profile && T->prof_dir.empty()) return fail_version(S, v, "cannot find lib/prof (the profiler runtime)");
+  if (T->opt.profile && T->prof_lib.empty()) {  // built before any object that needs it is loaded (a cached one as well)
+    std::string err;
+    if (!build_prof_lib(T, &err)) return fail_version(S, v, err);
+  }
+  // A profile build is gcc's and links the profiler runtime: a shared object. With TierOptions::upgrade, so is a unit whose shared
+  // object an earlier run left in the cache: loading it is cheaper than qbemir's cache and its code is the faster one.
+  if (T->opt.route == TierOptions::QbeMir && !T->opt.profile &&
+      !(T->opt.upgrade && !T->opt.share && bld::file_exists(so_base(T, src) + ".so")) && start_il_build(S, v, src))
+    return;
+  start_so_build(S, v, src);
+}
+
+// The shared-object route: from the cache if the shared object is there, else `nfcxx -shared`.
+void start_so_build(State& S, Version* v, const std::string& src) {
+  TierState* T = S.tier;
+  std::string base = so_base(T, src);
   v->so = base + ".so";
   if (v->mkey) {  // share == 2: the entry for this hash must be the code just generated
     std::map<std::uint64_t, std::string>::iterator it = T->shared.find(v->mkey);
@@ -2738,12 +3062,7 @@ void start_build(State& S, Version* v, const std::string& src) {
   v->tmp = base + "." + pid + ".so";
   v->log = base + "." + pid + ".log";
   if (!bld::write_file(v->cpp, src)) return fail_version(S, v, "cannot write " + v->cpp);
-  if (T->opt.mode == TierOptions::Async && T->pending.size() >= (T->opt.jobs ? T->opt.jobs : 1u)) {
-    v->T = T;
-    T->queued.push_back(v);
-    return;
-  }
-  launch(S, v);
+  enqueue(S, v);
 }
 
 // ================================================================================================================================
@@ -3686,6 +4005,9 @@ void tier_init_from_env(State& S) {
   if (const char* sh = std::getenv("NFCAST_TIER_SHARE")) o.share = static_cast<unsigned>(std::atoi(sh));
   if (const char* p = std::getenv("NFCAST_TIER_PROFILE")) o.profile = !(p[0] == '0' && !p[1]);
   if (const char* u = std::getenv("NFCAST_JIT_TIERUP")) o.jit_tierup = static_cast<unsigned>(std::atol(u));
+  if (const char* d = std::getenv("NFCAST_TIER_DIRECT")) o.direct = !(d[0] == '0' && !d[1]);
+  if (const char* q = std::getenv("NFCAST_TIER_QBEMIR_OPT")) o.qbemir_opt = std::atoi(q);
+  if (const char* g = std::getenv("NFCAST_TIER_UPGRADE")) o.upgrade = !(g[0] == '0' && !g[1]);
   S.enable_tier(o);
 }
 
@@ -3698,6 +4020,11 @@ void tier_shutdown(State& S) {
   T->queued.clear();
   delete T;
   S.tier = nullptr;
+}
+
+TierOptions::Route TierOptions::default_route() {
+  const char* e = std::getenv("NFCAST_TIER_JIT");
+  return e && std::strcmp(e, "qbemir") == 0 ? QbeMir : SharedObject;
 }
 
 TierOptions State::tier_options() const {
@@ -3720,6 +4047,7 @@ void State::enable_tier(const TierOptions& opt) {
   bool was_resolved = tier->resolved;
   tier->opt = opt;
   if (was_resolved) tier->resolved = false;  // the driver or the directories may have changed
+  tier->qapi_tried = false;                  // or the library
 }
 
 void State::tier_wait() {

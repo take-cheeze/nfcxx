@@ -29,6 +29,9 @@
 #                            file's bytes are those of a run with no tier, and its Mi the JIT file's instructions
 #   - tests/ast/counts/tier.lua  a count run the C tier takes part in (NFCAST_COUNT_LINES and NFCAST_TIER_COUNT=1, tier.py): the exact
 #                            bytes of every line, with no tier, with the C tier and with the JIT as well; guest.cpp likewise
+#   - tests/ast/tier_qbemir.sh  the tier's qbemir route (NFCAST_TIER_JIT=qbemir: a unit's QBE IL compiled in the host process), with the
+#                            Path B build of the driver; skipped without build/qbe-mir/libqbemir.so. With NFCAST_TIER_JIT=qbemir in the
+#                            environment this whole script runs its tier configurations on that route
 #   - tests/ast/jit.cpp      the machine-code tier for loops (docs/notes/ast.md, "JIT") against the interpreter, with its counters;
 #                            the driver cases also run once with the tier on and --jit (the seventh configuration)
 #   - tests/ast/profile/jit_hot.lua  the driver's --jit-profile report (the sampling profiler of the loops, nfcast_jitprof.hpp) names
@@ -131,6 +134,9 @@ for be in $backends; do
   echo "ok   $be ast: $(tail -1 <<<"$res"); $n programs equal to Lua 5.4 or to the LuaJIT-syntax .out files of tests/ast/luajit (with inlining on, early and off, with the tier at threshold 1 (also with early inlining), and with it compiling in the background)"
   echo "ok   $be ast tier: $(tail -1 <<<"$tres")"
   echo "ok   $be ast jit: $(tail -1 <<<"$jres")"
+  # The tier's qbemir route (docs/notes/ast.md, "In process through qbemir"; tests/ast/tier_qbemir.sh) with this build of the driver:
+  # the IL of each unit compiled in the host by build/qbe-mir/libqbemir.so. It reports a skip where that library is not built.
+  if [ "$be" = pathb ]; then tests/ast/tier_qbemir.sh "$out/driver" || fail=1; fi
   # The profile of the tier (docs/notes/profiler.md, "Next steps", item 4): with NFCAST_TIER_PROFILE=1 the compiled functions call the
   # profiler runtime, and NFCXX_PROFILE gets their enters and exits (tests/prof/check_any.c checks them). Each case compiles one shared
   # object, which carries the runtime, so each writes the profile itself. Without the switch no profile is written.
