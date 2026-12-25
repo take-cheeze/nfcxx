@@ -7227,6 +7227,11 @@ static std::string pack_method_calls(const std::string &text) {
   return out;
 }
 
+// Whether an IR line is `  (let NAME TYPE VALUE`, VALUE its end.
+static bool lets_value(const std::string &l, const std::string &value) {
+  return l.compare(0, 7, "  (let ") == 0 && l.size() > value.size() && l.compare(l.size() - value.size(), value.size(), value) == 0;
+}
+
 // A direct call of a method's function that an unwind check follows (`(eval (call void &"mrb_mN" ...))`, alone or as the one
 // call of an `(if %h (then ...))`, then `(let %p bool (call bool &"mrbbc_unwinding"))`) tests the flag the function returns
 // (kMethodFlag) instead; a branch not taken leaves 0, as nothing ran that could leave an exit pending. Registers %96000 up.
@@ -7242,11 +7247,9 @@ static std::string fold_direct_unwind(const std::string &text) {
   std::string out;
   out.reserve(text.size());
   for (std::size_t i = 0; i < lines.size(); ++i) {
-    std::string &l = lines[i];
+    const std::string l = std::move(lines[i]);  // (no reference into lines: a fold writes the next one)
     const std::size_t at = l.find(call);
-    const bool next_checks = i + 1 < lines.size() && lines[i + 1].compare(0, 7, "  (let ") == 0 &&
-                             lines[i + 1].size() > check.size() &&
-                             lines[i + 1].compare(lines[i + 1].size() - check.size(), check.size(), check) == 0;
+    const bool next_checks = i + 1 < lines.size() && lets_value(lines[i + 1], check);
     if (at == std::string::npos || !next_checks || l.find(call, at + 1) != std::string::npos) {
       out += l;
       out += '\n';
@@ -7276,18 +7279,17 @@ static std::string fold_direct_unwind(const std::string &text) {
     }
     const std::string inner = l.substr(at + 6, end - at - 6);  // (call void &"mrb_m..." ...)
     const std::string called = "(call int " + inner.substr(11);
-    std::string &chk = lines[i + 1];
-    const std::size_t p_end = chk.find(" bool ");
-    const std::string p = chk.substr(7, p_end - 7);
+    const std::size_t p_end = lines[i + 1].find(" bool ");
+    const std::string p = lines[i + 1].substr(7, p_end - 7);
     const std::string t = "%" + std::to_string(reg_after(reg, 100000, 4000000));
     if (alone) {
       out += "  (let " + t + " int " + called + ")\n";
-      chk = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
+      lines[i + 1] = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
     } else {
       const std::string r = "%" + std::to_string(reg_after(reg, 100000, 4000000));
       out += "  (let " + r + " int (const int 0))\n";
       out += l.substr(0, at) + "(let " + t + " int " + called + ") (set " + r + " " + t + ")" + l.substr(end + 1) + "\n";
-      chk = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
+      lines[i + 1] = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
     }
   }
   return out;
