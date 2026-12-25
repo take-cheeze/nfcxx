@@ -104,7 +104,13 @@ int main(int argc, char** argv) {
   bool ane = false;
   const bool here = coreml_available(&why, &ane);
   Graph g;
-  for (const Case& c : op_cases(g)) run_case(c, here);
+  for (Case& c : op_cases(g)) {
+    // Int32 overflow is unspecified in Core ML (macOS 26 wraps, macOS 15 saturates): these run on operands that stay in range
+    if (c.label == "i32 add" || c.label == "i32 mul" || c.label == "i32 neg")
+      for (auto& f : c.feeds)
+        for (Scalar& v : f.second.data) v = Scalar::from_int(DType::Int32, v.i % 30011);
+    run_case(c, here);
+  }
   std::deque<ut::Session> ss;
   for (const Case& c : net_cases(ss)) run_case(c, here);
 

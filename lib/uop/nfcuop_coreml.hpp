@@ -13,7 +13,8 @@
 // Float32 nodes are computed in Float16, which is what the ANE computes in (CoreMLOptions::fp16 = false keeps Float32, and the CPU
 // or the GPU then runs the program). So values are rounded to 11 bits, a value above 65504 is infinite and one below 6e-8 is
 // zero: the results are the interpreter's within Float16's error only.
-// The ANE's own functions can be coarser (Atan: 0.03), its Round takes ties away from zero, and it turns a NaN into an infinity. A Max or ReduceMax over a NaN is unspecified (the interpreter skips NaN).
+// The ANE's own functions can be coarser (Atan: 0.03), its Round takes ties away from zero, and it turns a NaN into an infinity. A Max or ReduceMax over a NaN is unspecified (the interpreter skips NaN), and so
+// is Int32 overflow (macOS 15 saturates).
 //
 // Float32, Int32 and Bool, at most 5 dimensions. A ReduceSum of a product is a matmul operation when each operand has the axes for
 // one. Refused (Error): the other dtypes, integer division, shifts and bit operations, Acosh, Asinh, Atan2, Expm1 and Log1p, a

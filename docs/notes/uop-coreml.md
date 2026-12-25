@@ -41,6 +41,7 @@ generates a program that Core ML compiles for the ANE, and **Core ML decides, pe
 - Float16: 11 bits, infinity above 65504. The tests allow 1e-2.
 - `atan` on the ANE is coarser: up to 0.024 off.
 - `Max` and `ReduceMax` over a NaN are unspecified. The interpreter skips NaN; Core ML returns NaN, or -65504 from `reduce_max`.
+- Int32 overflow is unspecified: Core ML on the CPU wraps on macOS 26, as the interpreter does, and saturates on macOS 15.
 - **`less` with a constant on the left is wrong on the ANE** (macOS 26.5, M4): `less(0, y)` gives `less(y, 0)`. The CPU and the GPU
   are right. The renderer writes `greater(y, 0)` instead. The test runs each operation on the ANE, checks with `plan()` that it did
   run there, and compares every element, which is how this was found.
