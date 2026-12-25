@@ -1,0 +1,1 @@
+a dynamic send to a name the program does not use statically is not supported ('only_from_data') (NotImplementedError)

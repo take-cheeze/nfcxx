@@ -524,6 +524,29 @@ Without the host each of these raises NotImplementedError and `$?` is nil (`rter
 `children` compares backticks, system, spawn, the waits, `$?` and Open3 with CRuby (deterministic commands: `echo`,
 `true`, `false`, `sh -c 'exit 3'`, `kill -9 $$`, a missing command; pids masked), and its `cases` the errors.
 
+**Several processes.** A program can split its work over processes of its own, with the libuv host on a Unix: `fork`, `IO.pipe`
+(both below) and Marshal.
+
+- No `rescue` or `ensure` of the parent sees what the block of a `fork` raises in the child. The child runs the `at_exit` blocks
+  unless it ends by `exit!`. The waits take a forked child as they take a spawned one; `Process.respond_to?(:fork)` says whether
+  the host has it.
+- `Marshal.dump(value[, io])` and `Marshal.load(string or io)`: format 4.8, byte for byte CRuby's, of nil, true, false,
+  Integers, Floats, Symbols, Strings, Arrays and Hashes (with a default value). An object met twice is one again. They
+  need no host. A closed program keeps no table of classes by name, so an object, a Struct, a class, a Regexp or a
+  subclass of a core class is NotImplementedError, in a dump and in a load; damaged data is CRuby's ArgumentError or
+  TypeError, and data nested deeper than 10,000 is an ArgumentError. A Symbol that a load makes counts as one made at run
+  time (the gem rule above). An IO's data comes after what
+  `gets` read ahead of it, and goes to an `IO.popen`'s child.
+
+`Marshal`'s calls are lowered on the core's constant (`host_const_name`); a program's own `fork` or `Marshal` wins
+(`tests/mrbbc/lower/fork_program_defined.rb`). The receiver is followed back over an argument that branches
+(`Marshal.dump([a, b && c])`), as long as no jump from outside lands between. `mrbbc_uv.rb`'s `processes` and `marshal` compare
+with CRuby. `scripts/monomir-parallel.rb`, compiled into the translator, is a user of all of it.
+
+`Digest::SHA256.hexdigest(string)` and `.digest(string)` are the runtime's own (`digest_send` in `mrbrt.c`), with no host.
+Only these two calls on `Digest::SHA256` as written are lowered (`host_const_name`), and only while the program defines no
+`Digest`; a program's own one wins (`tests/mrbbc/lower/digest_program_defined.rb`). There is no `new`, `<<` or `file`.
+
 ### Pipes, ENV and system calls
 
 The hosted runtime (libuv and posix) has, with CRuby's values and errors:
@@ -1562,6 +1585,27 @@ What the operators do with them (`emit_int_op`, `emit_word_op`, `emit_flt_op`, `
 loop, a local made a String or `nil` in one branch, a block (called by `each`, later, and by a program operator) that
 sets a captured local, rescue, retry, ensure with break, optional parameters and the small ranges' edges;
 `reginfo_types_nocomplex.rb` (with `--without-gem=complex`) a Float chain from a parameter and odd right operands.
+
+#### Type flow
+
+The register facts of one body stop at its parameters, its instance variables and what its calls give. `TYPE_FLOW`
+(`mrb_lower_type_flow.hpp`) carries them over the whole program: the kind of each required parameter from every send that may
+reach it, of each instance variable from every store in its class's family (nil too, unless every `initialize` sets it before
+self can be read), and of each method's result from its returns. It is a least fixpoint over all bodies, so a cycle of calls
+does not hide a kind. A send to a proved class then takes the method or the variable's slot with no class test
+(`PROVEN_ARM`).
+
+It is right only while the program's own code is all that calls its methods and stores its variables, so:
+
+- a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
+- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...), has
+  a `method_missing` or loads code has no type flow at all;
+- a program with natives has none either, unless it says what they do: `--native-names=FILE` (every name the natives call, and
+  `@name` for a variable they set), `--native-owners=FILE`, and `--type-flow-in=SCOPE` for each module or class whose instances
+  no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
+  never holds an object of those. The lowerer cannot check the last two. A wrong one is a miscompile.
+
+With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
 #### Methods specialized by argument types
 

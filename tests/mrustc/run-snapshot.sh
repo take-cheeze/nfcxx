@@ -55,6 +55,27 @@ done
 # (beside it, the instance cache of each set of options the image was used with)
 ls "$tmp/images" | grep -q "\.inst$" || fail "an instance cache beside the image"
 
+# Each source has its own: a program finds its instances again after another one was built in between. A new source starts
+# from what the last build left, the number of files has a limit, and no temporary name stays.
+cached() {
+  MRUSTC_INSTANCE_STATS=1 compile mrustc-snapshot "$std" "$tmp/snap" "$@" || return 1
+  sed -n 's/^mrustc-instances .* cached=\([0-9]*\) .*/\1/p' "$tmp/snap.stderr"
+}
+before=$(cached "$root/tests/mrustc/speed.rs" -O)
+other=$(cached "$root/tests/mrustc/bench/hash.rs" -O)
+again=$(cached "$root/tests/mrustc/bench/hash.rs" -O)
+after=$(cached "$root/tests/mrustc/speed.rs" -O)
+[ "${before:-0}" -gt 0 ] && [ "$after" = "$before" ] || fail "instances after another program: $after, before it $before"
+[ "${other:-0}" -gt 0 ] && [ "$again" -gt "$other" ] || fail "a new source's instances: $other, then $again"
+image=$(ls "$tmp/images" | grep "\.image$")
+for i in $(seq 70); do echo x >"$tmp/images/$image.0.$i.inst"; touch -d "2020-01-01 00:00:$((i % 60))" "$tmp/images/$image.0.$i.inst"; done
+cp "$root/tests/mrustc/hello.rs" once.rs
+compile mrustc-snapshot "$std" "$tmp/snap" once.rs
+[ "$(ls "$tmp/images" | grep -c "\.inst$")" -le 65 ] || fail "the number of instance caches"
+[ -z "$(ls "$tmp/images" | grep "\.tmp" || true)" ] || fail "a temporary file beside the image"
+[ "$(cached "$root/tests/mrustc/speed.rs" -O)" = "$before" ] || fail "the newer instance caches stay"
+ok "instances of each source"
+
 # A crate named on the command line could replace one of the library graph, so only core is bound ahead.
 # That is another image.
 getopts=$(ls "$std"/libgetopts-*.rlib | head -n 1)

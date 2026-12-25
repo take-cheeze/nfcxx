@@ -11,7 +11,7 @@
 scripts = __dir__
 $monomir_preload_only = true
 load File.join(scripts, "monomir-to-pathb.rb")
-%w[std scalarize loops inline drops alloc offset vector copies loads bytes parallel].each do |name|
+%w[std scalarize loops inline drops alloc offset vector copies loads bytes asm parallel].each do |name|
   require File.join(scripts, "monomir-#{name}.rb")
 end
 # (the function cache's libraries; the cache itself only when the request names it, since its presence turns it on)

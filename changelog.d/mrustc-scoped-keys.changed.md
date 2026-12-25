@@ -1,0 +1,1 @@
+An edit that adds a function, a type or a new instance of a library generic no longer recompiles every function of the mrustc route's program: a cached function is compiled again only when something it can reach has changed (about 430 ms to 225 for a new function in `tests/mrustc/speed.rs`).

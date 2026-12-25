@@ -12,6 +12,9 @@ layout, every operation is a call of a helper that gcc compiled, and the odd cal
 Decision, as before: there is **no silent `long double` = `double`**. A construct that is not supported is a named refusal
 (section 7), never a wrong value.
 
+This is for x86-64. On arm64 Linux the type is binary128 (section 8); on an arm64 Mac it has `double`'s format, and the front end
+and the IR treat it as `double` (`targ_ldbl_mant_dig` is 53).
+
 ## 1. Representation
 
 A `long double` is an object of 16 bytes, aligned to 16: the 80-bit x87 extended format in the low 10 bytes
@@ -220,22 +223,17 @@ Each is a refusal at compile or link time or a documented difference; none gives
 ## 8. Linux aarch64
 
 On Linux aarch64 `long double` is IEEE binary128 (`__LDBL_MANT_DIG__` 113, 16 bytes, little endian), and the C convention is
-AAPCS64, not the System V one of sections 3 and 7. This section describes the AArch64 path. **It is opt-in**:
-`NFCXX_LONG_DOUBLE_ABI=aarch64` turns it on, and without it a program that needs the C convention is refused by name
-(`(unsupported long double calling convention on aarch64 ...)` in the IR, or the existing x86 form refusal) and the driver
-builds it with gcc, as before. The reason is in 8.6: EDG's long double model is the x86 one, so the opt-in path is not
-gcc-exact yet, and the default must not trade a fallback for silent differences.
+AAPCS64, not the System V one of sections 3 and 7. This section describes the AArch64 path. It was opt-in while EDG used x87's
+model of the type; now it is the default (8.6). `NFCXX_LONG_DOUBLE_ABI=off` turns the convention off: a program that needs it is
+then refused by name (`(unsupported long double calling convention on aarch64 ...)`).
 
-### 8.1 What is always on (no opt-in)
+### 8.1 The representation
 
 - **The representation.** The layout is the target's (16 bytes, binary128 bits in memory). The helpers of `be/nfcxx_ldrt.c`
   already use the full long double on this host (`NFCXX_LD_BYTES` 16), so arithmetic, comparisons and conversions are
   gcc's.
-- **Constants.** EDG hands over a long double constant in its 80-bit x87 form (sign and exponent, a 64-bit significand with
-  the explicit integer bit). `ir_x87_bytes` converts it to binary128 on this target: the same sign and exponent, the integer
-  bit dropped, the 63-bit fraction shifted up by 49. Before this, the 80-bit bytes were stored as if they were binary128,
-  so `long double a[3] = {1.5L, ...}` read back as garbage on Path B (a silent wrong result for every program with a
-  long double constant, with or without a call).
+- **Constants.** EDG hands over a long double constant in its model's format, which is binary128 here (8.6): `ir_x87_bytes` writes
+  the 16 bytes as they are.
 
 ### 8.2 The classes
 
@@ -281,9 +279,21 @@ scalars, aggregates and results it has).
   `to_chars_result` of two words (x0, x1) or an aggregate through x8 works without a class for it.
 - A variadic callee defined elsewhere with a `long double` argument or result (`printf("%Lf", x)`) is called through its
   `callv` thunk, which carries the classes of that call's arguments (`ir_a64_vthunk`).
-- A variadic function **defined here** has no C-convention entry on this target, so a call of it that passes or returns a
-  `long double` through `...` is refused by name (`call of a variadic function defined here with a long double argument`,
-  or `... that returns long double`). The x86 path has no such refusal: its variadic results go through a leading pointer.
+- A variadic function **defined here** without a named `long double` has QBE's own AAPCS64 convention: C code calls it directly, and
+  `long double` arguments through its `...` work in both directions.
+- One with a *named* `long double`, or that returns one, is defined as the non-variadic `__nfcxx_ldr_F` with one more parameter, the
+  address of a `va_list`; `va_start` copies it. The entry thunk `F` (a `.` after the classes) makes that `va_list` over the registers
+  it saved, which have the layout of AAPCS64's save areas. Every call, also from this unit, goes through a thunk of its shape and `F`.
+- A call through a pointer to a variadic function uses the `icall` thunk of the call's shape.
+- A function that returns a class through a hidden pointer gets it in x8. Where the definition is variadic or has no argument
+  register free, the pointer takes QBE's `env` register (x9) between the entry and the body (`pathb-hidden-entry`).
+
+- `va_arg(ap, long double)` in a function defined here goes through the helper `__nfcxx_ld_vaarg`, which takes the address of
+  the `va_list`: AAPCS64's is a struct, so a helper with a `va_list` parameter moved only its own copy on, and each `va_arg`
+  read the same argument.
+
+- `va_list` is `std::__va_list` (32 bytes, passed by its address) on arm64 Linux and `char *` on an arm64 Mac, as with the host's
+  compiler: EDG has both types, and `NFCXX_IR_VA_LIST` (`scripts/pathb-dump.rb`) chooses them, since EDG's target is x86-64 here.
 
 ### 8.5 The pruner and the IR optimizer
 
@@ -292,49 +302,24 @@ calls to a small function are inlined nothing else names it. `prune_pass` (`scri
 these names, so the function a thunk calls survives. This is not AArch64-specific: on x86 it changes only a module that
 would otherwise link with an undefined symbol.
 
-### 8.6 Why it is opt-in: EDG's long double model
+### 8.6 EDG's long double model
 
-EDG is configured with the x86 target model (`linux-gcc-release` for the `nfcxx-pathb` build), so its predefined
-long double macros (`__LDBL_MANT_DIG__` etc.) are the x86 values, and its constant folding keeps long double values with a
-64-bit significand. Measured on aarch64 (the same program through Path B and through gcc):
+`scripts/setup-pathb.sh` configures EDG for the host: `FP_LONG_DOUBLE_IS_BINARY128` on arm64 Linux (constant folding is done with
+Berkeley SoftFloat), `FP_LONG_DOUBLE_IS_BINARY64` and 8 bytes on an arm64 Mac, x87's elsewhere. The macros `__LDBL_*`, `__FLT64X_*`
+and `__DECIMAL_DIG__` are the host compiler's. libstdc++ sees that long double is binary128 and takes its own `_Float128` route.
 
-- `0.1L` prints `0x1.999999999999999ap-4` through Path B and `0x1.999999999999999999999999999ap-4` through gcc;
-- `std::numeric_limits<long double>::epsilon()` is `1.0842021724855044340e-19` (the x87 value; the aarch64 one is
-  `2^-112`), so `tests/pathb-qbe/cases/longdouble_cmath.cpp` passes its EXPECT on Path B and fails 2 checks on gcc;
-- `longdouble_ops`, `longdouble_mem` and `longdouble_random` differ from gcc in the low bits of their literals.
+### 8.7 Tests
 
-Runtime arithmetic on values that are exact (`one / 3.0L` with `3.0L` exact) matches gcc bit for bit. The fix is in EDG's
-target model (`3rd/edg`, not changed here): the binary128 macros and a binary128 constant folder for `linux-aarch64`.
-Until then the opt-in is for checking the convention, not for claiming gcc-exact output.
+`tests/cxx-driver/run.sh`, section 21, on every host: limits, literals, folded constants, `<cmath>`, `<complex>`, streams, `stold`
+and `to_chars` print the same as the host compiler's build, bit for bit; variadic functions with long doubles and ones that return
+a class are linked with the host compiler's objects in both directions. Section 19 has `va_arg` through copied `va_list`s, and
+section 23 variadic functions with a named or returned long double, pointers to them, and the type and mangled name of `va_list`.
 
-### 8.7 Verified on Linux aarch64 (Ubuntu 24.04 in an Apple `container` VM)
-
-Each result was produced by the driver or the test binary in the VM with the opt-in set (`NFCXX_LONG_DOUBLE_ABI=aarch64`), with Path B forced (`NFCXX_PATH=b`, which makes a
-Path B failure an error instead of a gcc fallback) and the C side compiled by gcc (`NFCXX_PATHB_C=gcc`):
-
-- `tests/pathb-qbe/multi/abi_ld` (`a.cpp` by Path B, `c.c` by gcc, both directions: long double with double, float and
-  integer arguments, long double arguments past the six integer registers, `_Complex long double` arguments and results,
-  and `std::complex<long double>` `*` through EDG's runtime): exit 0, 0 failed checks, with
-  `NFCXX_LONG_DOUBLE_ABI=aarch64`. Without it: refused by name, gcc builds it.
-- a minimal Path B/gcc pair with `long double`, `double`, `float`, `int` and pointer arguments and results, a `_Complex`
-  argument and result, and `printf` of a long double: the values reach gcc's callee and come back unchanged.
-- `tests/pathb-qbe/cases/x87_struct.cpp`: output identical to the gcc backend.
-- `tests/pathb-qbe/cases/longdouble_cmath.cpp`: builds and runs (its values differ from gcc, see 8.6).
-- `tests/pathb-qbe/cases/longdouble_call.cpp`: refused by name (a variadic function defined here returns `long double`),
-  so the driver builds it with gcc.
-- `tests/pathb-qbe/cases/longdouble_io.cpp`: refused by name with the opt-in (a variadic function defined here, the
-  `__to_xstring` instance, is called with a `long double` through `...`), and by the gate without it. Its `_Float128`
-  builtins (`nanf128`, `huge_valf128`) are refused on every target by the existing `_Float128` gap, not by this change.
-- `tests/pathb-qbe/cases/longdouble_complex.cpp`: builds and runs (its EXPECT is checked; the gcc backend cannot build it).
-
-The QBE translation-validation harness `tests/pathb-qbe/run.sh` (`scripts/pathb-qbe-emit.rb`, the mruby emitter) does not
-know the AArch64 forms and refuses them (`expected an integer`); it is not used by the driver's SSA route.
+`tests/pathb-qbe/run.sh` uses the other emitter (`scripts/pathb-qbe-emit.rb`), which does not know the AArch64 forms: the suite
+sets `NFCXX_LONG_DOUBLE_ABI=off`, and the programs that need them are refused there. The driver's SSA route does not use it.
 
 ### 8.8 Not done
 
-- EDG's binary128 model (8.6): the largest remaining difference.
-- Variadic functions defined here with a long double return or a named long double parameter: refused at their calls.
-  A C caller of such a function is not checked, since the definition is not refused by itself.
 - Floating aggregates of at most 16 bytes, `_Float128` parameters and results, aggregates of alignment above 8 in a
   thunked signature: refused by name.
 - The `tests/pathb-qbe/run.sh` route (the mruby emitter) and the WebAssembly and CIL emitters: they do not read the AArch64

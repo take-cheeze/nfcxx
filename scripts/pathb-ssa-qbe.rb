@@ -863,11 +863,14 @@ module Qbe
         end
       end
       if @hidden_name
-        raise QbeUnsupported, "hidden result of a variadic function" if @variadic
-        raise QbeUnsupported, "hidden result after an aggregate of an unknown integer size" if @ints_unknown
-        raise QbeUnsupported, "hidden result after #{@ints} integer arguments (x8 entry needs x#{@ints} free)" if @ints > 7
-        sig << "l %p#{@hidden_name}"
-        @hidden_ints = @ints
+        if @variadic || @ints_unknown || @ints > 7
+          # No integer argument register is known to be free: x9, QBE's environment parameter, which is no argument's.
+          sig.unshift("env %p#{@hidden_name}")
+          @hidden_ints = 9
+        else
+          sig << "l %p#{@hidden_name}"
+          @hidden_ints = @ints
+        end
       end
       ret = if @sret && @sret.shape != "empty" then "#{@sret.tn} "
             elsif @sret || @ret[1] == "void" then ""
@@ -1543,6 +1546,9 @@ end
           # The symbol's address goes into the cell although the template names the symbol: the reference keeps a static
           # object that only the asm uses from being pruned.
           @lines << "  store#{kp} #{op(o[:arg])}, #{slot}"
+        elsif o[:size] > 8 && %w[in out inout].include?(o[:kind])
+          # a vector: the cell has the address of the value, which the helper reads and writes itself
+          @lines << "  store#{kp} #{op(o[:arg])}, #{slot}"
         elsif %w[in inout mem].include?(o[:kind])
           v = op(o[:arg])
           val = v
@@ -1578,7 +1584,7 @@ end
       end
       @lines << "  call $#{name}(#{kp} #{blk})"
       ops.each_with_index do |o, i|
-        next unless %w[out inout flag gsel].include?(o[:kind])
+        next unless %w[out inout flag gsel].include?(o[:kind]) && o[:size] <= 8
 
         slot = fresh
         @lines << "  #{slot} =#{kp} add #{blk}, #{ws * i}"
@@ -3601,18 +3607,32 @@ end
         # arguments into x8 and branches to the callee's entry (scripts/pathb-ssa-build assembles it). A call through a
         # pointer goes through a thunk that also takes the pointer (in the register after the result) and branches via x16.
         raise QbeUnsupported, "hidden result with --safe" if Qbe.safe
-        raise QbeUnsupported, "hidden result after an aggregate of an unknown integer size" if ints_unknown
-        raise QbeUnsupported, "hidden result with #{ints} integer arguments" if ints > 7
+        # Without a register that is free for certain it is x9, QBE's environment argument. So for each variadic callee: its calls
+        # share a thunk, and differ in the number of arguments.
         Qbe.hidden_thunks ||= {}
         if f.is_a?(Ref) && f.sigil == "&"
           sym = Qbe.symbol(f.raw)
+          if ints_unknown || ints > 7 || args.include?("...")
+            ints = 9
+            args.unshift("env #{hdest}")
+          else
+            args << "l #{hdest}"
+          end
           Qbe.hidden_thunks[["direct", sym, ints]] = true
-          args << "l #{hdest}"
           callee = "$#{sym}.nfcxxx8"
         else
+          # Apple: what follows the "..." is on the stack, where the thunk does not look. The two go before it: the variadic arguments
+          # take no register, so the callee does not see the difference.
+          at = Qbe.darwin && args.index("...")
+          if at
+            named = args[0...at]
+            ints_unknown = named.any? { |a| a.start_with?(":") }
+            ints = named.count { |a| !a.start_with?("s ", "d ") }
+          end
+          raise QbeUnsupported, "hidden result through a pointer after an aggregate of an unknown integer size" if ints_unknown
           raise QbeUnsupported, "hidden result through a pointer with #{ints} integer arguments" if ints > 6
           Qbe.hidden_thunks[["ind", nil, ints]] = true
-          args << "l #{hdest}" << "l #{callee}"
+          args.insert(at || args.size, "l #{hdest}", "l #{callee}")
           callee = "$nfcxxx8.ind#{ints}"
         end
         sret = nil
@@ -4165,6 +4185,7 @@ end
 
   ASM_FLAG_CONDS = %w[a ae b be c e z g ge l le o p s na nae nb nbe nc ne ng nge nl nle no np ns nz pe po].freeze
   ASM_NOREG = %w[imm sym msym].freeze
+  ASM_HIGH = { "rax" => "ah", "rbx" => "bh", "rcx" => "ch", "rdx" => "dh" }.freeze # the names of the second byte (%h)
 
   # An operand's text in the template: letter is the modifier (b w k q c P n a, or empty).
   def self.asm_operand_text(o, reg, letter)
@@ -4187,7 +4208,10 @@ end
       raise QbeUnsupported, "asm: a flag output named in the template"
     end
     return "(%#{reg})" if o[:code] == "m" || letter == "a"
-    return "%#{reg}" if o[:code] == "x"
+    # (x and t: the 16- and 32-byte names)
+    return letter == "t" || (letter.empty? && o[:size] == 32) ? "%y#{reg[1..]}" : "%#{reg}" if o[:code] == "x"
+    raise QbeUnsupported, "asm: modifier %#{letter} on a general register" if letter == "x" || letter == "t"
+    return "%#{ASM_HIGH.fetch(reg) { raise QbeUnsupported, "asm: no second byte of #{reg}" }}" if letter == "h"
     raise QbeUnsupported, "asm: modifier %#{letter} on a register" if letter == "c" || letter == "P" || letter == "n"
 
     size = { "b" => 1, "w" => 2, "k" => 4, "q" => 8 }.fetch(letter) { o[:size] }
@@ -4517,8 +4541,12 @@ end
     [sym, lines.join("\n") + "\n"]
   end
 
+  # A code may also be a register's own name (r8, xmm3, ymm3: Rust's operands name them), or Q, one of the four registers
+  # that have a name for their second byte. An operand of 16 or 32 bytes is a vector, in a register of code x, and the block
+  # has its address.
   def self.asm_block(hex, ops, clobbers = [], labels = [], section = nil)
     tpl = [hex].pack("H*")
+    codes = ops.map { |o| o[:code] }
     regs = Array.new(ops.size)
     used = {}
     clob = {}
@@ -4529,20 +4557,33 @@ end
       clob[r] = true
     end
     ops.each_with_index do |o, i|
-      next unless (r = ASM_FIXED[o[:code]])
+      if o[:code].start_with?("xmm", "ymm")
+        regs[i] = "x#{o[:code][1..]}"
+        o[:code] = "x"
+      end
+      raise QbeUnsupported, "asm: an operand of #{o[:size]} bytes in a register of code #{o[:code]}" if o[:size] > 8 && (o[:code] != "x" || ![16, 32].include?(o[:size]))
+      next unless (r = ASM_FIXED[o[:code]] || (ASM_REGS.key?(o[:code]) ? o[:code] : nil))
 
       regs[i] = r
       used[r] = true
     end
-    xfree = ASM_XMM.dup
+    xfree = ASM_XMM.reject { |x| regs.include?(x) }
     ops.each_with_index do |o, i|
-      next unless o[:code] == "x"
+      next unless o[:code] == "x" && regs[i].nil?
 
       raise QbeUnsupported, "asm: more SSE operands than registers" if xfree.empty?
 
       regs[i] = xfree.shift
     end
     free = ASM_POOL.reject { |r| used[r] || clob[r] }
+    ops.each_with_index do |o, i|
+      next unless o[:code] == "Q"
+
+      regs[i] = free.find { |r| ASM_HIGH.key?(r) }
+      raise QbeUnsupported, "asm: more operands than registers" if regs[i].nil?
+
+      free.delete(regs[i])
+    end
     ops.each_with_index do |o, i|
       next if regs[i] || tied_code?(o[:code]) || ASM_NOREG.include?(o[:kind])
       raise QbeUnsupported, "asm: more operands than registers" if free.empty?
@@ -4584,7 +4625,7 @@ end
       end
       # %[MODIFIER](DIGITS | [NAME]) at i
       j = i + 1
-      letter = %w[b w k q c P n a l].include?(tpl[j]) ? tpl[j] : ""
+      letter = %w[b h w k q c P n a l x t].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
       idx = nil
       if tpl[j] == "["
@@ -4626,7 +4667,7 @@ end
     end
     parts << body
     flat = parts.map { |x| x.is_a?(Array) ? "<L#{x[0]}>" : x }.join
-    digest = sha1_hex("#{hex}|#{ops.map { |o| [o[:kind], o[:code], o[:size]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}|#{flat}|#{section}")[0, 12]
+    digest = sha1_hex("#{hex}|#{ops.each_with_index.map { |o, k| [o[:kind], codes[k], o[:size]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}|#{flat}|#{section}")[0, 12]
     sym = "__pathb_asm_#{digest}"
     body = parts.map { |x| x.is_a?(Array) ? ".L#{sym}_#{x[0]}" : x }.join
     # Windows x64 (PE): a COMDAT section, no symbol type or size; the block is in %rcx, %rsi and %rdi are the caller's too, and a
@@ -4643,8 +4684,18 @@ end
     saved.each { |r| lines << "\tpushq %#{r}" }
     # 6 pushes (8 on Windows) and the return address leave %rsp 8 mod 16: 24 more bytes make it 16-aligned for a call in the template.
     lines << "\tsubq $#{win ? 56 : 24}, %rsp" << "\tmovq #{win ? "%rcx" : "%rdi"}, #{slot}" << "\tmovq #{slot}, %r11"
+    # A vector is read and written through its address, for which %r11 leaves the block and comes back.
+    vector = lambda do |i, store|
+      name = ops[i][:size] == 32 ? "%y#{regs[i][1..]}" : "%#{regs[i]}"
+      move = ops[i][:size] == 32 ? "vmovups" : "movups"
+      ["\tmovq #{8 * i}(%r11), %r11", store ? "\t#{move} #{name}, (%r11)" : "\t#{move} (%r11), #{name}", "\tmovq #{slot}, %r11"]
+    end
     ops.each_with_index do |o, i|
-      if %w[in inout mem].include?(o[:kind])
+      if o[:size] > 8 && %w[in inout].include?(o[:kind])
+        lines.concat(vector.call(i, false))
+      elsif o[:size] > 8 && o[:kind] == "out"
+        next
+      elsif %w[in inout mem].include?(o[:kind])
         lines << (o[:code] == "x" ? "\t#{o[:size] == 4 ? "movss" : "movsd"} #{8 * i}(%r11), %#{regs[i]}" : "\tmovq #{8 * i}(%r11), %#{regs[i]}")
       end
     end
@@ -4661,6 +4712,8 @@ end
     lines << "\tmovq #{slot}, %r11"
     ops.each_with_index do |o, i|
       next unless %w[out inout flag gsel].include?(o[:kind])
+
+      next lines.concat(vector.call(i, true)) if o[:size] > 8
 
       lines << (o[:code] == "x" ? "\t#{o[:size] == 4 ? "movss" : "movsd"} %#{regs[i]}, #{8 * i}(%r11)" : "\tmovq %#{regs[i]}, #{8 * i}(%r11)")
     end

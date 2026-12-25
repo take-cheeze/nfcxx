@@ -67,6 +67,9 @@ shim=; [ $eh_tables = 1 ] || shim=$(scripts/ehshim.rb) || shim=
 export PATHB_CPFE=$cpfe
 export PATHB_BASE=${PATHB_BASE:-$root/build/pathb/edg-base}
 emit=scripts/pathb-qbe-emit.rb
+# This emitter does not read the thunks of AArch64's long double convention: a program that needs them is refused here. The driver's
+# SSA route has it (tests/cxx-driver/run.sh, 21).
+export NFCXX_LONG_DOUBLE_ABI=off
 # Darwin: extern data through the GOT (pathb-cc does the same; pathb-qbe-emit.rb, --extern-data-got).
 emit_opts=(); { [ "$(uname -s)" = Darwin ] || [ "$(uname -m)" = aarch64 ] || [ "$(uname -m)" = arm64 ]; } && emit_opts=(--extern-data-got)
 # arm64: the AAPCS64 even-register rule for 16-byte aligned aggregates is applied by the emitter (pathb-qbe-emit.rb, even_pad?)

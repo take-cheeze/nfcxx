@@ -6,10 +6,11 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # --session treats successive fixtures as edits of one file. No object
-# cache is required, so every edit can exercise the same compiler parent.
+# cache is required, so every edit can exercise the same compiler parent. A build with no cache leaves the session's
+# worker out (session_leave in the driver) unless the SSA step is asked for in Ruby, as here: its memo is what this checks.
 if [[ ${1:-} == --session ]]; then
   touch "$tmp/main.rs"
-  coproc COMPILER { scripts/mrustc-session.rb "$tmp/main.rs" -o "$tmp/program"; }
+  coproc COMPILER { NFCXX_PATHB_SSA_BUILD_BACKEND=ruby NFCXX_CACHE_LOG="$tmp/session.log" scripts/mrustc-session.rb "$tmp/main.rs" -o "$tmp/program"; }
   compiler_pid=$COMPILER_PID
   compile_test() {
     local reply
@@ -90,12 +91,43 @@ if scripts/mrustc-monomir.sh -O tests/mrustc/masked_sum.rs -o "$tmp/masked_sum" 
 else
   bad masked_sum "optimized slice reduction"
 fi
+# Inline assembly. rustc prints the same for the two that it takes (asm.rs has two operands in one register).
+check asm tests/mrustc/asm.rs "42 0xf2 false true (3, 4) true false 5 6"
+check asm_forms tests/mrustc/asm_forms.rs $'(305419896, 2596069104) 0xab12\n(0, 7) (2.5, 1.5, 4608308318706860032)\n47 88 (77, 42)\n4294967301 0 true\n16 27 [10, 1000] 0x10f69981046f408f'
+if compile_test tests/mrustc/asm_edges.rs "$tmp/asm_edges" >"$tmp/asm.log" 2>&1; then
+  asm_rc=0
+  asm_out=$("$tmp/asm_edges") || asm_rc=$?
+  if [ "$asm_rc" = 17 ] && [ "$asm_out" = $'40 640 ab\n26\ntrue true\n26\n99 1\ntrue\ntrue' ]; then
+    ok asm_edges
+  else
+    bad asm_edges "exit $asm_rc, output '$asm_out'"
+  fi
+else
+  bad asm_edges "build: $(tail -2 "$tmp/asm.log" | tr '\n' ' ')"
+fi
+check asm_vectors tests/mrustc/asm_vectors.rs $'[2, 4, 6, 4294967294] [10.5, 20.5, 30.5, 40.5] 10.5\n42 (304, 22) 5\ntrue'
+# An operand that is not translated (a mask register): the build says so, and the program stops there and prints no wrong
+# result.
+cat >"$tmp/asm_mask.rs" <<'EOF'
+use std::arch::asm;
+#[inline(never)]
+fn mask(x: u16) -> u32 { let r: u32; unsafe { asm!("kmovw {0:e}, {1}", out(reg) r, in(kreg) x) }; r }
+fn main() { println!("{}", mask(3)); }
+EOF
+if scripts/mrustc-monomir.sh "$tmp/asm_mask.rs" -o "$tmp/asm_mask" 2>"$tmp/asm.log" && grep -q 'not translated: asm!' "$tmp/asm.log"; then
+  asm_rc=0
+  asm_out=$( ("$tmp/asm_mask") 2>/dev/null) || asm_rc=$?
+  if [ "$asm_rc" = 134 ] && [ -z "$asm_out" ]; then ok asm_mask; else bad asm_mask "exit $asm_rc, output '$asm_out'"; fi
+else
+  bad asm_mask "the build did not report it: $(tail -2 "$tmp/asm.log" | tr '\n' ' ')"
+fi
 check spinrw tests/mrustc/spinrw.rs $'[Some(3), Some(0), Some(2), Some(0), Some(1), Some(0), None, Some(0)] None 0\n[Some(6), Some(5), Some(7), None, None] 0 0'
 
 if [[ -n ${compiler_pid:-} ]]; then
   writer=${COMPILER[1]}
   exec {writer}>&-
   wait "$compiler_pid" || bad session "compiler exited unexpectedly"
+  [ "$(grep -c '^mrustc-backend ' "$tmp/session.log")" -ge 40 ] || bad session "the builds did not go through the worker"
 fi
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]

@@ -1,0 +1,1 @@
+An edit on the mrustc route builds in about 180 ms in a session (220 before) and with the plain driver (203), and a session's first build takes as long as a plain one (353 ms, 489 before). The session starts the compiler before its driver and keeps a process ready for the next build. An edit of one very large function uses the compiled SSA step.

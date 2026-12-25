@@ -417,8 +417,8 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
 
 Value StateImpl::iter_result(Value v, bool done) {
   Object* r = new_object();
-  add_prop(r, a_value, v, P_ALL);
-  add_prop(r, a_done, Value::boolean(done), P_ALL);
+  add_prop(r, a_value, v, P_DATA);
+  add_prop(r, a_done, Value::boolean(done), P_DATA);
   return ov(r);
 }
 
@@ -939,15 +939,15 @@ bool StateImpl::global_decl(Str* name, int what) {
         remove_prop(global, name);
         global->props.push_front(moved);
       }
-      add_prop(lexicals, name, Value::uninit(), what == GD_LET ? P_ALL : P_ENUM);
+      add_prop(lexicals, name, Value::uninit(), what == GD_LET ? P_DATA : P_ENUM);
       return true;
     case GD_ANNEX_B:
     case GD_EVAL_ANNEX_B:  // a block's function that also is a variable: not when that cannot be
       if (find_own(lexicals, name)) return true;
-      if (!p && global->extensible) add_prop(global, name, Value(), what == GD_ANNEX_B ? P_WRITABLE | P_ENUM : P_ALL);
+      if (!p && global->extensible) add_prop(global, name, Value(), what == GD_ANNEX_B ? P_WRITABLE | P_ENUM : P_DATA);
       return true;
     default:
-      if (!p && global->extensible) add_prop(global, name, Value(), what == GD_VAR ? P_WRITABLE | P_ENUM : P_ALL);
+      if (!p && global->extensible) add_prop(global, name, Value(), what == GD_VAR ? P_WRITABLE | P_ENUM : P_DATA);
       return true;
   }
 }
@@ -1423,8 +1423,8 @@ reload:
       CASE(OP_DEF_GLOBAL) {  // a function declaration of a script (b: of an eval, which leaves it deletable)
         Str* name = as_str(code->consts[in.a]);
         Prop* p = find_own(global, name);
-        if (!p) add_prop(global, name, sp[-1], in.b ? P_ALL : P_WRITABLE | P_ENUM);
-        else if (p->flags & P_CONFIG) p->v = sp[-1], p->flags = in.b ? P_ALL : P_WRITABLE | P_ENUM;
+        if (!p) add_prop(global, name, sp[-1], in.b ? P_DATA : P_WRITABLE | P_ENUM);
+        else if (p->flags & P_CONFIG) p->v = sp[-1], p->flags = in.b ? P_DATA : P_WRITABLE | P_ENUM;
         else p->v = sp[-1];
         sp--;
         break;
@@ -1442,7 +1442,7 @@ reload:
       }
       CASE(OP_DECL_GLOBAL) {
         Str* name = as_str(code->consts[in.a]);
-        if (!find_own(global, name)) add_prop(global, name, Value(), P_ALL);
+        if (!find_own(global, name)) add_prop(global, name, Value(), P_DATA);
         break;
       }
       CASE(OP_TYPEOF_GLOBAL) {
@@ -1770,7 +1770,7 @@ reload:
             std::uint8_t fl = 0;
             int have = get_own(as_obj(f->thisv), k, cur, &fl);
             if (have == 1 && (fl & P_WRITABLE)) CHECK(define_own(as_obj(f->thisv), k, v, fl));
-            else if (!have && as_obj(f->thisv)->extensible) CHECK(define_own(as_obj(f->thisv), k, v, P_ALL));
+            else if (!have && as_obj(f->thisv)->extensible) CHECK(define_own(as_obj(f->thisv), k, v, P_DATA));
             else if (code->strict) {
               throw_type("Cannot assign to a read only property through super");
               goto do_throw;
@@ -2354,7 +2354,7 @@ reload:
       CASE(OP_DECL_EVAR) {
         if (sp[-1].t != T_OBJ) sp[-1] = ov(new_object(nullptr));
         Object* o = as_obj(sp[-1]);
-        if (!find_own(o, as_str(code->consts[in.a]))) add_prop(o, as_str(code->consts[in.a]), Value(), P_ALL);
+        if (!find_own(o, as_str(code->consts[in.a]))) add_prop(o, as_str(code->consts[in.a]), Value(), P_DATA);
         break;
       }
       CASE(OP_FRAME_THIS) f->thisv = *--sp; break;
@@ -2522,7 +2522,7 @@ reload:
         break;
       }
       CASE(OP_INIT_PROP)
-        if (!add_known(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1])) set_data(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1], P_ALL);
+        if (!add_known(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1])) set_data(as_obj(sp[-2]), as_str(code->consts[in.a]), sp[-1], P_DATA);
         sp--;
         break;
       HOT(OP_INIT_ELEM) {
@@ -2541,7 +2541,7 @@ reload:
         CHECK(to_key(sp[-2], k));
         if (in.b) name_value(*this, sp[-1], k);
         CHECK(can_define(*this, as_obj(sp[-3]), k));
-        CHECK(define_own(as_obj(sp[-3]), k, sp[-1], P_ALL));
+        CHECK(define_own(as_obj(sp[-3]), k, sp[-1], P_DATA));
         sp -= 2;
         break;
       }
@@ -2609,7 +2609,7 @@ reload:
               if (!have || !(fl & P_ENUM)) continue;
             }
             CHECK(get_prop(srcv, k, v) >= 0);
-            CHECK(define_own(target, k, v, P_ALL));
+            CHECK(define_own(target, k, v, P_DATA));
           }
         }
         if (rest) sp[-2] = ov(target);
@@ -2835,7 +2835,7 @@ reload:
             Key k;
             CHECK(to_key(sp[-2], k));
             CHECK(can_define(*this, as_obj(ctor), k));
-            CHECK(define_own(as_obj(ctor), k, v, P_ALL));
+            CHECK(define_own(as_obj(ctor), k, v, P_DATA));
           }
           sp--;
         }

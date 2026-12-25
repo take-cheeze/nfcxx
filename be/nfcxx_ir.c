@@ -258,13 +258,14 @@ static int ir_is_pointer(a_type_ptr t)
 
 /* long double (docs/notes/pathb-longdouble.md): QBE has no 80-bit type, so the IR holds one in a 16-byte object and the
    value of an expression of that type is the address of such an object, like an aggregate's. Every operation is a call
-   of a helper in be/nfcxx_ldrt.c. ir_is_float is false for it, so no code path meant for float and double takes it. */
+   of a helper in be/nfcxx_ldrt.c. ir_is_float is false for it, so no code path meant for float and double takes it.
+   Where long double has double's format (targ_ldbl_mant_dig 53: macOS on arm64) it is a double, here and in the IR. */
 static int ir_is_x87(a_type_ptr t)
 {
   a_type_ptr s;
   if (t == NULL) return 0;
   s = skip_typerefs(t);
-  return s->kind == tk_float && s->variant.float_kind == fk_long_double;
+  return s->kind == tk_float && s->variant.float_kind == fk_long_double && targ_ldbl_mant_dig != 53;
 }
 
 /* _Float128 and std::float128_t (docs/notes/pathb-float128.md): a 16-byte object of IEEE binary128 bits, operated on by the
@@ -326,7 +327,7 @@ static int ir_is_complex_x87(a_type_ptr t)
   if (t == NULL) return 0;
   s = skip_typerefs(t);
   return (s->kind == tk_struct || s->kind == tk_class) && s->source_corresp.name != NULL &&
-         strcmp(s->source_corresp.name, "_Complex_long_double") == 0;
+         strcmp(s->source_corresp.name, "_Complex_long_double") == 0 && targ_ldbl_mant_dig != 53;
 }
 
 /* The kind of x87 result of a function returning t: 1 for a long double (st(0)), 2 for a _Complex long double (st(0) and
@@ -429,9 +430,8 @@ static int ir_is_restrict_ro(a_type_ptr t)
   return (get_type_qualifiers(s->variant.pointer.type) & (TQ_CONST | TQ_VOLATILE)) == TQ_CONST;
 }
 
-/* The va_list object. EDG's front end is configured for the x86-64 target, so its __va_list_tag is the System V 24-byte
-   struct. On an aarch64 host the va_start that QBE emits fills the 32-byte AAPCS64 __va_list (__stack, __gr_top, __vr_top,
-   __gr_offs, __vr_offs): a 24-byte slot overlapped the next local (sqlite3_mprintf's StrAccum overwrote gr_offs). */
+/* The size of a va_list object of class type (or an array of one): the System V tag, or the 32-byte AAPCS64 std::__va_list on arm64
+   Linux, which EDG has as its own type (NFCXX_IR_VA_LIST, scripts/setup-pathb.sh). */
 #if defined(__aarch64__)
 #define IR_VA_LIST_SIZE 32ULL
 #else
@@ -726,17 +726,16 @@ static int ir_x87_rout_kind(a_routine_ptr r)
 #define IR_A64_ABI 0
 #endif
 
-/* The thunk-based AArch64 convention is opt-in: NFCXX_LONG_DOUBLE_ABI=aarch64. Until EDG's long double model is the binary128
-   one (its constants, limits and macros are the x86 long double's, see docs/notes/pathb-longdouble.md, "Linux aarch64"), a
-   program that needs it is refused by name and the driver builds it with gcc, instead of running with x87 precision.
-   The constant conversion (ir_x87_bytes) is not gated: it is the layout of the target. */
+/* The thunk-based AArch64 convention, on by default: EDG's long double is binary128 on this host (scripts/setup-pathb.sh). With
+   NFCXX_LONG_DOUBLE_ABI=off a program that needs it is refused by name, and the driver builds it with gcc. */
 static int ir_a64_on(void)
 {
   const char *e = getenv("NFCXX_LONG_DOUBLE_ABI");
-  return IR_A64_ABI && e != NULL && strcmp(e, "aarch64") == 0;
+  return IR_A64_ABI && targ_ldbl_mant_dig == 113 && !(e != NULL && strcmp(e, "off") == 0); /* not for --target=linux_x86_64 */
 }
 
 static int ir_a64_small_int(a_type_ptr t);
+static int ir_makes_first_arg_def(a_type_ptr ft);
 
 /* The class letter of a parameter of type t (C view). 0 for a type the thunks do not describe (_Float128, a floating
    aggregate of at most 16 bytes, an aggregate with alignment above 8: its registers depend on its members). */
@@ -786,7 +785,9 @@ static int ir_a64_sig_ft(a_type_ptr ft, char *cls, size_t cap, char *res)
   if (!ir_a64_res_letter(ft->variant.routine.return_type, res)) return 0;
   cls[0] = '\0';
   if (ft->variant.routine.extra_info != NULL) {
-    for (p = ft->variant.routine.extra_info->param_type_list; p != NULL; p = p->next) {
+    p = ft->variant.routine.extra_info->param_type_list;
+    if (p != NULL && ir_makes_first_arg_def(ft)) p = p->next; /* the result's address, in x8: no argument */
+    for (; p != NULL; p = p->next) {
       if (n + 1 >= cap || !ir_a64_letter(p->type, &c)) return 0;
       cls[n++] = c;
       cls[n] = '\0';
@@ -834,6 +835,8 @@ static int ir_a64_rout(a_routine_ptr r)
   if (ft == NULL || ft->kind != tk_routine) return 0;
   /* EDG's own runtime (__c99_complex_long_double_*, libC.a) is ordinary C on this target: its _Complex_long_double is two
      quads in registers, as gcc passes it (the x86 hidden-pointer rule of ir_x87_rout_kind does not apply) */
+  if (ft->variant.routine.extra_info != NULL && ft->variant.routine.extra_info->has_ellipsis)
+    return r->function_def_number != NULL_function_def_number && ir_a64_refuse_sig(ft); /* ir_a64_va_def */
   return ir_a64_needs(ft);
 }
 
@@ -1044,11 +1047,22 @@ static ir_buf ir_slot_buf;
 static a_routine_ptr ir_weak_decls[IR_WEAK_DECL_MAX];
 static int ir_weak_decl_n;
 static void nf_put_quoted_name(const char *name);
+/* macOS (NFCXX_IR_TLS_WRAPPERS): 1 when r is the wrapper `_ZTW<name>` of a thread_local variable. The unit that defines the
+   variable defines the wrapper for all units, whether the initialization is dynamic or not, as clang does; a unit that only
+   declares the variable calls it. EDG gives each unit a wrapper that tests a weak `_ZTH<name>`: ld64 links no such undefined
+   symbol. */
+static int ir_tls_wrapper(a_routine_ptr r)
+{
+  static int on = -1;
+  if (on < 0) on = getenv("NFCXX_IR_TLS_WRAPPERS") != NULL;
+  return on && r->is_weak && r->source_corresp.name != NULL && strncmp(r->source_corresp.name, "_ZTW", 4) == 0;
+}
 static void ir_weak_decl(a_routine_ptr r)
 {
   int i;
   ir_buf g;
   if (r->is_tls_init_alias && r->storage_class != sc_extern) return; /* defined here by ir_tls_init_alias */
+  if (ir_tls_wrapper(r)) return; /* an ordinary symbol of the unit that defines the variable */
   if (r->function_def_number != NULL_function_def_number || r->is_weakref || ir_weak_decl_n >= IR_WEAK_DECL_MAX) return;
   for (i = 0; i < ir_weak_decl_n; i++)
     if (ir_weak_decls[i] == r) return;
@@ -2184,14 +2198,12 @@ static int ir_is_cdtor_call(an_expr_node_ptr f, int dtor)
   return r->special_kind == (dtor ? sfk_destructor : sfk_constructor) && r->ctor_dtor_kind == cdk_complete;
 }
 
-#if defined(__aarch64__)
 /* 1 for a definition whose first parameter is the hidden result pointer (see ir_makes_first_arg for the calls). */
 static int ir_makes_first_arg_def(a_type_ptr fn_type)
 {
   return fn_type->variant.routine.extra_info != NULL && fn_type->variant.routine.extra_info->value_returned_as_parameter &&
          !fn_type->variant.routine.extra_info->return_value_parameter_follows_this;
 }
-#endif
 
 /* 1 for a call that makes the object its first argument addresses: a complete-object constructor, or a function
    that returns a class through a first parameter (the lowering's, for a class with a non-trivial destructor). */
@@ -3195,10 +3207,10 @@ static void ir_x87_bytes(a_constant_ptr c, unsigned long long *lo, unsigned long
   unsigned long long w[2];
   memset(b, 0, sizeof b);
   /* a _Float128 constant is EDG's __float128 host value: the 16 bytes of the IEEE binary128 format. A long double is the
-     80-bit x87 value in the low 10 bytes (EDG's own format on every host), except on Linux aarch64, where it is binary128 */
-  memcpy(b, c->variant.float_value.bytes, ir_is_f128(c->type) ? 16 : 10);
+     80-bit x87 value in the low 10 bytes, or binary128 where the target's is (targ_ldbl_mant_dig: Linux aarch64) */
+  memcpy(b, c->variant.float_value.bytes, ir_is_f128(c->type) || targ_ldbl_mant_dig == 113 ? 16 : 10);
   memcpy(w, b, sizeof w);
-  if (IR_A64_ABI && !ir_is_f128(c->type)) {
+  if (IR_A64_ABI && targ_ldbl_mant_dig == 64 && !ir_is_f128(c->type)) {
     /* x87 -> binary128: the same sign and exponent (bias 16383), the explicit integer bit dropped, and the 63-bit fraction
        placed in the 112-bit one (the bits above the 15 that go to the high word shift down by 15) */
     unsigned long long frac = w[0] & 0x7FFFFFFFFFFFFFFFULL;
@@ -3382,6 +3394,9 @@ static ir_val ir_lval(an_expr_node_ptr e);
 static ir_val ir_rval_op(an_expr_node_ptr e);
 static ir_val ir_vec_builtin_op(an_expr_node_ptr e);
 static ir_val ir_vaarg_aggregate(an_expr_node_ptr e, const char *ap);
+/* arm64 Linux: the parameter of a variadic function with a long double in its signature that holds the address of the va_list its entry
+   thunk made (ir_function); NULL elsewhere. */
+static char *ir_va_init = NULL;
 #if defined(__aarch64__) && defined(__linux__)
 static ir_val ir_vaarg_aggregate_a64(an_expr_node_ptr e, const char *ap);
 #endif
@@ -4423,7 +4438,8 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
        same layout glibc's v*printf functions use. va_end has nothing to do. An aggregate va_arg is a gap marker. */
     case eok_va_start:
     case eok_va_start_single_operand:
-      ir_emit(ir_fmt("(vastart %s)", ir_valist_addr(a0)));
+      if (ir_va_init != NULL) ir_emit(ir_fmt("(copy %llu %s %s)", IR_VA_LIST_SIZE, ir_valist_addr(a0), ir_va_init));
+      else ir_emit(ir_fmt("(vastart %s)", ir_valist_addr(a0)));
       ir_note(0, k, 1);
       return ir_mk_void();
     case eok_va_end:
@@ -4802,6 +4818,8 @@ static char *ir_valist_addr(an_expr_node_ptr n)
   /* ILP32 (linux_i686): va_list is `char *`, the pointer to the next argument, which vastart, vaarg and va_copy read and write through
      the address of the object that holds it. */
   if (ir_valist_ptr) return ir_lval(n).s;
+  /* AAPCS64's struct std::__va_list, an object */
+  if (n != NULL && n->type != NULL && ir_is_aggregate(n->type) && n->is_lvalue) return ir_lval(n).s;
   return ir_rval(n).s;
 }
 
@@ -6243,14 +6261,16 @@ static void ir_a64_form(const char *kind, const char *name, const char *link, co
 }
 
 /* The class string and result letter of a routine defined here (its scope's parameters). 0 when one is not described. */
-static int ir_a64_sig_scope(a_scope_ptr scope, a_type_ptr ret, char *cls, size_t cap, char *res)
+static int ir_a64_sig_scope(a_scope_ptr scope, a_type_ptr ft, char *cls, size_t cap, char *res)
 {
   a_variable_ptr p;
   size_t n = 0;
   char c;
-  if (!ir_a64_res_letter(ret, res)) return 0;
+  if (!ir_a64_res_letter(ft->variant.routine.return_type, res)) return 0;
   cls[0] = '\0';
-  for (p = scope->variant.routine.parameters; p != NULL; p = p->next) {
+  p = scope->variant.routine.parameters;
+  if (p != NULL && ir_makes_first_arg_def(ft)) p = p->next; /* as in ir_a64_sig_ft */
+  for (; p != NULL; p = p->next) {
     if (n + 1 >= cap || !ir_a64_letter(p->type, &c)) return 0;
     cls[n++] = c;
     cls[n] = '\0';
@@ -6339,11 +6359,11 @@ static const char *ir_x87_entry_why(a_routine_ptr r)
   a_variable_ptr param;
   int ints = 0, sse = 0;
   unsigned long long stack = 0;
-  if (ft->variant.routine.extra_info != NULL && ft->variant.routine.extra_info->has_ellipsis) return "variadic function returning long double";
+  if (!ir_a64_rout(r) && ft->variant.routine.extra_info != NULL && ft->variant.routine.extra_info->has_ellipsis) return "variadic function returning long double";
   if (scope == NULL) return "long double function without a body";
   if (ir_a64_rout(r)) {
     char cls[256], res;
-    return ir_a64_sig_scope(scope, ft->variant.routine.return_type, cls, sizeof cls, &res) ? NULL
+    return ir_a64_sig_scope(scope, ft, cls, sizeof cls, &res) ? NULL
            : "long double function with a small aggregate parameter";
   }
   for (param = scope->variant.routine.parameters; param != NULL; param = param->next) {
@@ -6536,7 +6556,7 @@ static ir_val ir_call_to(an_expr_node_ptr e)
   const char *obj_op = NULL;       /* the first argument, when it is a whole local object of class type (flag only) */
   a_variable_ptr obj_var = NULL;
   if (IR_A64_ABI && !ir_a64_on() && ir_a64_refuse_sig(ir_callee_fn_type(f)))
-    return ir_gap(e->type, "call of a long double function on aarch64 (the C convention is opt-in: NFCXX_LONG_DOUBLE_ABI=aarch64)", 0, (int)eok_call);
+    return ir_gap(e->type, "call of a long double function on aarch64 (NFCXX_LONG_DOUBLE_ABI=off)", 0, (int)eok_call);
   if (f->kind == enk_routine) {
     /* a `__builtin_` name the unit defines itself (mrustc's C defines __builtin_ctz64 and __builtin_clz64) is the
        unit's own function, not a built-in */
@@ -6599,9 +6619,8 @@ static ir_val ir_call_to(an_expr_node_ptr e)
       /* variadic: the result pointer goes first, like (sret ...), since nothing can follow the "..." arguments; there is
          no C-convention entry for such a function, so one defined elsewhere cannot be called */
       if (thunk_sym != NULL) vthunk = 1; /* the call thunk of this call's shape (ir_x87_vthunk) takes the result pointer last */
+      else if (indirect_fp != NULL && ir_a64_on()) vthunk = 1; /* the indirect call thunk of this call's shape */
       else if (indirect_fp != NULL) return ir_gap(e->type, "call through a pointer to a variadic function returning long double", 0, (int)eok_call);
-      else if (ir_a64_on() && f->kind == enk_routine && f->variant.routine.ptr->function_def_number != NULL_function_def_number)
-        return ir_gap(e->type, "call of a variadic function defined here that returns long double (AArch64: no C-convention entry)", 0, (int)eok_call);
       else if (ir_a64_on() && f->kind == enk_routine) {
         /* AArch64: the C convention has the result in q0, so the call goes through the thunk of its shape, as above */
         thunk_sym = ir_name_or(a64_cname, "fn");
@@ -6686,12 +6705,8 @@ static ir_val ir_call_to(an_expr_node_ptr e)
     for (k = 0; k < nrref; k++) ir_emit(ir_fmt("(rref-arg %s)", rref[k]));
     if (ir_a64_on() && a64_ldarg && a64_var) {
       /* a variadic call with a long double argument: its own call thunk (the C convention of every argument) */
-      if (indirect_fp != NULL) return ir_gap(e->type, "call through a pointer to a variadic function with a long double argument", 0, (int)eok_call);
-      if (f->kind == enk_routine && f->variant.routine.ptr->function_def_number != NULL_function_def_number)
-        /* a variadic function defined here (a template instance of a header, say) is not emitted when its only uses are
-           through the thunk; the call is refused rather than linked to a missing symbol */
-        return ir_gap(e->type, "call of a variadic function defined here with a long double argument (AArch64)", 0, (int)eok_call);
-      if (thunk_sym == NULL) thunk_sym = ir_name_or(a64_cname, "fn");
+      /* (a function defined here too: QBE's prologue, or the entry thunk of one with a named long double, saves q0 to q7 for va_arg) */
+      if (indirect_fp == NULL && thunk_sym == NULL) thunk_sym = ir_name_or(a64_cname, "fn");
       vthunk = 1;
     }
     if (ir_a64_on() && a64_thk && thunk_sym == NULL) {
@@ -6718,11 +6733,20 @@ static ir_val ir_call_to(an_expr_node_ptr e)
     }
   }
   if (x87_ret && !x87_first) args = ir_fmt("%s %s", args, ldres.s);
-  if ((x87_ret || (ir_a64_on() && ir_a64_needs(a64_ft))) && indirect_fp != NULL) {
+  if ((x87_ret || (ir_a64_on() && (vthunk || ir_a64_needs(a64_ft)))) && indirect_fp != NULL) {
     /* A pointer's function is the C-convention function: the indirect call thunk takes the pointer after the result
        pointer and calls it (docs/notes/pathb-longdouble.md, "Calling convention"). */
     const char *why = NULL;
-    char *th = ir_x87_icall(ir_callee_fn_type(f), xk == 2, &why);
+    char *th = NULL;
+    if (vthunk) { /* AArch64, variadic: the classes of this call's arguments, as in ir_a64_vthunk */
+      char res, *k64;
+      if (a64_bad || !ir_a64_res_letter(e->type, &res)) return ir_gap(e->type, "call of a function with a long double ABI the thunks do not describe", 0, (int)eok_call);
+      k64 = ir_fmt("A%sR%c", a64_act, res);
+      ir_a64_form("icall", k64, NULL, a64_act, res);
+      th = ir_fmt("__nfcxx_x87i_%s", k64);
+    } else {
+      th = ir_x87_icall(ir_callee_fn_type(f), xk == 2, &why);
+    }
     if (th == NULL) return ir_gap(e->type, why, 0, (int)eok_call);
     callee = ir_fmt("&\"%s\"", th);
     args = ir_fmt("%s %s", args, indirect_fp);
@@ -10148,6 +10172,15 @@ static int ir_is_local_entity(a_routine_ptr rout)
 static int ir_nest_down;                 /* the functions whose nested ones are being lowered */
 
 /* Lower one routine body into the function output. Same selection as the IL dump (stage 1). */
+/* The thread_local variable of a wrapper `_ZTW<name>` */
+static a_variable_ptr ir_tls_wrapper_var(a_routine_ptr rout)
+{
+  a_variable_ptr v;
+  for (v = il_header.primary_scope->variables; v != NULL; v = v->next)
+    if (ir_var_is_thread(v) && v->init_routine.thread.wrapper == rout) return v;
+  return NULL;
+}
+
 static void ir_function(a_routine_ptr rout)
 {
   a_scope_ptr scope;
@@ -10164,11 +10197,14 @@ static void ir_function(a_routine_ptr rout)
   const char *x87_unsupported = NULL; /* a long double function whose C-convention entry thunk cannot be made */
   int x87_ints = 0;
   unsigned long long x87_stack = 0;
+  a_variable_ptr tls_var = NULL;
 
   if (ignore_routine_in_back_end(rout)) return;
   if (rout->function_def_number == NULL_function_def_number) return;
+  if (ir_tls_wrapper(rout)) tls_var = ir_tls_wrapper_var(rout);
+  if (tls_var != NULL && tls_var->storage_class == sc_extern) return; /* the unit that defines the variable has it */
 #if MAINTAIN_NEEDED_FLAGS
-  if (!rout->definition_needed) return;
+  if (!rout->definition_needed && tls_var == NULL) return;
 #endif /* MAINTAIN_NEEDED_FLAGS */
   /* A body kept only for inlining is not a stand-alone definition: a gnu_inline function (definition_for_inlining_only;
      the C library has the real one) is skipped. suppress_inline_body without that flag is an inline member of an
@@ -10198,6 +10234,8 @@ static void ir_function(a_routine_ptr rout)
 
   ir_nreg = 0;
   ir_sret = NULL;
+  ir_va_init = NULL;
+  int a64_va = ir_a64_on() && fn_type->variant.routine.extra_info != NULL && fn_type->variant.routine.extra_info->has_ellipsis && ir_a64_rout(rout);
   ir_ret_type = ret;
   ir_in_main = rout->source_corresp.name != NULL && strcmp(rout->source_corresp.name, "main") == 0;
   ir_cur_rout = rout;
@@ -10222,7 +10260,7 @@ static void ir_function(a_routine_ptr rout)
     else nf_put_type(ret);
     fputc(')', nf_out);
   }
-  if (ir_x87_kind(ret) && fn_type->variant.routine.extra_info != NULL && fn_type->variant.routine.extra_info->has_ellipsis) {
+  if (!a64_va && ir_x87_kind(ret) && fn_type->variant.routine.extra_info != NULL && fn_type->variant.routine.extra_info->has_ellipsis) {
     /* variadic: the result pointer is the first parameter (see ir_call) */
     ir_sret = ir_newreg();
     fprintf(nf_out, " (param %s \"__ldret\" (ptr %s))", ir_sret, ir_capture_type(ret, 0));
@@ -10273,17 +10311,9 @@ static void ir_function(a_routine_ptr rout)
       }
     }
   }
-  if (ir_a64_on() && x87_unsupported == NULL && fn_type->variant.routine.extra_info != NULL &&
-      fn_type->variant.routine.extra_info->has_ellipsis) {
-    /* AArch64: the named parameters of a variadic function are in the C convention, which the thunks of a variadic call
-       do not change; a long double among them is not described */
-    for (param = scope->variant.routine.parameters; param != NULL; param = param->next) {
-      char c = 0;
-      if (ir_a64_letter(param->type, &c) && (c == 'L' || c == 'C')) x87_unsupported = "variadic function with a long double parameter";
-    }
-  } else if (ir_a64_on() && x87_unsupported == NULL && ir_a64_rout(rout)) {
+  if (ir_a64_on() && x87_unsupported == NULL && ir_a64_rout(rout)) {
     char cls[256], res;
-    if (!ir_a64_sig_scope(scope, ret, cls, sizeof cls, &res)) x87_unsupported = "long double function with a small aggregate parameter";
+    if (!ir_a64_sig_scope(scope, fn_type, cls, sizeof cls, &res)) x87_unsupported = "long double function with a small aggregate parameter";
   }
   if (ir_x87_kind(ret) && x87_unsupported == NULL) {
     /* the result of a long double function is written through a trailing pointer (x87 thunks) */
@@ -10293,12 +10323,17 @@ static void ir_function(a_routine_ptr rout)
       int ints = 0, sse = 0;
       unsigned long long stack = 0;
       for (param = scope->variant.routine.parameters; param != NULL; param = param->next)
-        if (!ir_x87_param(param->type, &ints, &sse, &stack)) x87_unsupported = "long double function with a small aggregate parameter";
+        if (!ir_x87_param(param->type, &ints, &sse, &stack) && !ir_a64_on()) x87_unsupported = "long double function with a small aggregate parameter";
       x87_ints = ints;
       x87_stack = stack;
     }
   }
-  if (fn_type->variant.routine.extra_info != NULL && fn_type->variant.routine.extra_info->has_ellipsis) {
+  if (a64_va) {
+    /* AArch64: the body is no variadic function. Its entry thunk (F, "entry" with a "." after the classes) saves the argument registers,
+       makes the va_list that va_start gives, and passes its address last. Every call goes through a thunk that calls F. */
+    ir_va_init = ir_newreg();
+    fprintf(nf_out, " (param %s \"__va_init\" (ptr void))", ir_va_init);
+  } else if (fn_type->variant.routine.extra_info != NULL && fn_type->variant.routine.extra_info->has_ellipsis) {
     fputs(" (ellipsis)", nf_out);
   }
   ir_buf_end(&params);
@@ -10310,7 +10345,7 @@ static void ir_function(a_routine_ptr rout)
   ir_eh_begin(rout);
 #endif
   if (IR_A64_ABI && !ir_a64_on() && ir_a64_refuse_sig(fn_type))
-    ir_emit("(unsupported long double calling convention on aarch64: set NFCXX_LONG_DOUBLE_ABI=aarch64)");
+    ir_emit("(unsupported long double calling convention on aarch64: NFCXX_LONG_DOUBLE_ABI=off)");
   free(ir_loc_file);
   ir_loc_file = NULL;
   if (ir_borrow) {
@@ -10445,6 +10480,8 @@ static void ir_function(a_routine_ptr rout)
   /* An explicit instantiation (template void f<16>(...);) is the one definition the program has for that instance: a
      strong symbol that is a root of pruning, as a plain function is. Its implicit instances in other units stay weak. */
   else if (rout->explicit_instantiation) ;
+  /* one unit defines it, for the others; of an inline or template variable each unit that uses it does (weak, below) */
+  else if (tls_var != NULL && tls_var->comdat_group == NULL && !tls_var->is_weak) ;
   /* Windows x64: libstdc++.a defines std::type_info::operator== as an ordinary symbol, which GNU ld rejects next to the COMDAT copy
      that C++23's inline definition makes (as with MinGW gcc 13 at -O0; later headers say always_inline). It is local to the unit. */
   else if (ir_win64() && ir_rout_sym(rout) != NULL && strcmp(ir_rout_sym(rout), "_ZNKSt9type_infoeqERKS_") == 0) fputs("\n  (static)", nf_out);
@@ -10502,8 +10539,8 @@ static void ir_function(a_routine_ptr rout)
     /* AArch64: the C-convention entry of the routine, which calls __nfcxx_ldr_<symbol> (scripts/pathb-a64-thunks.rb) */
     char cls[256], res;
     int weak = rout->use_comdat || rout->suppress_inline_body || rout->is_weak;
-    if (ir_a64_sig_scope(scope, ret, cls, sizeof cls, &res))
-      ir_a64_form("entry", ir_rout_sym(rout), rout->storage_class == sc_static ? "local" : weak ? "weak" : "global", cls, res);
+    if (ir_a64_sig_scope(scope, fn_type, cls, sizeof cls - 1, &res))
+      ir_a64_form("entry", ir_rout_sym(rout), rout->storage_class == sc_static ? "local" : weak ? "weak" : "global", a64_va ? ir_fmt("%s.", cls) : cls, res);
   }
 }
 

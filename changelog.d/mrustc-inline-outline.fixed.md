@@ -1,0 +1,1 @@
+The Rust route inlines `HashMap::entry` and functions like it again: with callee-first inlining a small function that had taken in what it calls was past the size its callers inline. `tests/mrustc/bench/hash.rs` runs 223 million instructions where it had come to run 365 million. The pinned mrustc tree changes, so `scripts/setup-mrustc.sh` builds it again.

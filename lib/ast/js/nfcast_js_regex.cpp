@@ -1682,8 +1682,8 @@ static Value exec_result(StateImpl& I, RegexObj* r, Str* str, const std::vector<
       ind->elems[g] = ov(pair);
     }
   }
-  I.add_prop(res, I.a_index, Value::number(caps[0]), P_ALL);
-  I.add_prop(res, I.a_input, sv(str), P_ALL);
+  I.add_prop(res, I.a_index, Value::number(caps[0]), P_DATA);
+  I.add_prop(res, I.a_input, sv(str), P_DATA);
   Value groups, igroups;
   auto& names = regex_names(r->prog);
   if (!names.empty()) {
@@ -1692,16 +1692,16 @@ static Value exec_result(StateImpl& I, RegexObj* r, Str* str, const std::vector<
     for (auto& nm : names) {
       Str* key = I.intern(nm.first);
       if (caps[nm.second * 2] < 0 && I.find_own(g, key)) continue;  // of groups with one name, the one that took part
-      I.set_data(g, key, res->elems[nm.second], P_ALL);
-      if (ind) I.set_data(ig, key, ind->elems[nm.second], P_ALL);
+      I.set_data(g, key, res->elems[nm.second], P_DATA);
+      if (ind) I.set_data(ig, key, ind->elems[nm.second], P_DATA);
     }
     groups = ov(g);
     igroups = ov(ig);
   }
-  I.add_prop(res, I.a_groups, groups, P_ALL);
+  I.add_prop(res, I.a_groups, groups, P_DATA);
   if (ind) {
-    I.add_prop(ind, I.a_groups, igroups, P_ALL);
-    I.add_prop(res, I.intern_ascii("indices"), ov(ind), P_ALL);
+    I.add_prop(ind, I.a_groups, igroups, P_DATA);
+    I.add_prop(res, I.intern_ascii("indices"), ov(ind), P_DATA);
   }
   return ov(res);
 }

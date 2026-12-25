@@ -154,6 +154,27 @@ edit.call("decls.c", [
   # a definition after `threadprivate` of its declaration has no `thread_local`
   ["    if (variable_ptr->is_thread_local !=\n", "    if (!nfcxx_omp_thread_marked(variable_ptr, 0) && variable_ptr->is_thread_local !=\n", 1],
   ["      if (var->is_thread_local !=\n", "      if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
+# not OpenMP: EDG defines __x86_64__ itself where TARG_SUPPORTS_X86_64 is set, which it is on every host (below). On an arm64 host
+# the macros are the host's (section 3), and --target=linux_x86_64 has __x86_64__ in its own table.
+edit.call("sys_predef.c", [
+  [/(?<=^  \} else if \(targ_supports_x86_64\) \{\n)/, "#if !defined(__aarch64__) /* nfcxx */\n", 1],
+  [/^(?=  \} else \{\n    \/\* No macro definitions for the default \(32-bit version of the x86\n)/, "#endif /* !defined(__aarch64__) */\n", 1]])
+# macOS (NFCXX_IR_TLS_WRAPPERS, scripts/pathb-dump.rb): each thread_local variable has a wrapper _ZTW, as in EDG's clang mode.
+# The GNU scheme tests a weak undefined _ZTH, which ld64 refuses to link. be/nfcxx_ir.c (ir_tls_wrapper) prints the wrappers.
+edit.call("cmd_line.c", [
+  ["    all_thread_locals_have_wrappers = FALSE;\n",
+   "    all_thread_locals_have_wrappers = getenv(\"NFCXX_IR_TLS_WRAPPERS\") != NULL && !C_mode(); /* nfcxx */\n", 1]])
+# ... whose wrapper of a reference returns the address of the object it refers to (as clang's; EDG's: that of the reference)
+edit.call("lower_init.c", [
+  ["      wrapper_type = make_pointer_type(type_pointed_to(var->type));\n",
+   "      wrapper_type = type_pointed_to(var->type);\n" \
+   "      if (getenv(\"NFCXX_IR_TLS_WRAPPERS\") == NULL) wrapper_type = make_pointer_type(wrapper_type); /* nfcxx */\n", 1],
+  ["      return_stmt->expr = add_cast(return_stmt->expr, wrapper_type);\n",
+   "      if (getenv(\"NFCXX_IR_TLS_WRAPPERS\") != NULL) /* nfcxx */\n" \
+   "        return_stmt->expr = rvalue_expr_for_lvalue(add_indirection_to_node(\n" \
+   "                              add_cast(return_stmt->expr, make_pointer_type(wrapper_type))));\n" \
+   "      else\n" \
+   "        return_stmt->expr = add_cast(return_stmt->expr, wrapper_type);\n", 1]])
 # whether objects of a class are copied by code (nfcxx_omp_class_marked)
 edit.call("class_decl.c", [
   [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#define NFCXX_OMP_CLASSES 1\n#{inc}), 1],
@@ -163,12 +184,35 @@ edit.call("class_decl.c", [
    "      nfcxx_omp_mark_class(class_type);\n", 1],
   ["      } while (curr_token != tok_rbrace && curr_token != tok_end_of_source);\n      /* Check that a non-empty",
    "      } while (nfcxx_omp_at_end(), curr_token != tok_rbrace && curr_token != tok_end_of_source);\n      /* Check that a non-empty", 1]])
+# arm64 hosts (NFCXX_IR_VA_LIST, scripts/pathb-dump.rb): va_list is AAPCS64's struct std::__va_list on Linux, char * on macOS. EDG has
+# both, and chooses by its target, which is x86-64 here.
+edit.call("sys_predef.c", [
+  ["    if (target_is_arm_based() && !ms_compat) {\n",
+   "    const char *nfcxx_va = getenv(\"NFCXX_IR_VA_LIST\");\n" \
+   "    if ((target_is_arm_based() || (nfcxx_va != NULL && strcmp(nfcxx_va, \"aapcs64\") == 0)) && !ms_compat) {\n", 1],
+  ["    } else if (target_is_x86_based() && target_is_64_bits() && !ms_compat &&\n",
+   "    } else if (nfcxx_va == NULL && target_is_x86_based() && target_is_64_bits() && !ms_compat &&\n", 1]], patched: true)
+edit.call("class_decl.c", [
+  ["a_type_ptr make_va_list_tag_type(void)\n",
+   "/* nfcxx: EDG's ARM64 __va_list */\n" \
+   "static a_boolean nfcxx_arm_va_list(void) { return target_is_arm_based() || getenv(\"NFCXX_IR_VA_LIST\") != NULL; }\n" \
+   "#define target_is_arm_based() nfcxx_arm_va_list()\n#define target_is_x86_based() (!nfcxx_arm_va_list())\n" \
+   "a_type_ptr make_va_list_tag_type(void)\n", 1],
+  ["}  /* make_va_list_tag_type */\n", "}  /* make_va_list_tag_type */\n#undef target_is_arm_based\n#undef target_is_x86_based\n", 1]], patched: true)
 edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
 # `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
 edit.call("lower_il.c", [
+  # the value of a thread_local reference is what its wrapper returns (lower_init.c above)
+  ["    new_expr = make_call_node(wrapper, (an_expr_node_ptr)NULL);\n    check_assertion(!new_expr->is_lvalue);\n",
+   "    new_expr = make_call_node(wrapper, (an_expr_node_ptr)NULL);\n    check_assertion(!new_expr->is_lvalue);\n" \
+   "    if (is_reference_type(var->type) && getenv(\"NFCXX_IR_TLS_WRAPPERS\") != NULL) { /* nfcxx */\n" \
+   "      check_assertion(!expr->is_lvalue);\n" \
+   "      overwrite_node(expr, new_expr);\n" \
+   "      return;\n" \
+   "    }  /* if */\n", 1],
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{inc}), 1],
   ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
    "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \
@@ -346,6 +390,26 @@ CFG
   # The largest size_t the front end represents: x86-64's, not the host's ULONG_MAX (targ_def.h's default).
   echo 'TARG_SIZE_T_MAX=18446744073709551615ULL' >> "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef"
 fi
+# arm64 Linux (AAPCS64): wchar_t is unsigned int, not int as on x86-64 and on macOS, and long double is IEEE binary128, not x87's
+# format. On an arm64 Mac long double is double. The macros follow in section 3.
+if [ "$emscripten" != 1 ]; then
+  case "$(uname -s)-$(uname -m)" in
+    Linux-aarch64|Linux-arm64)
+      cat >> "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" <<'CFG' ;;
+TARG_WCHAR_T_INT_KIND=((an_integer_kind)ik_unsigned_int)
+FP_LONG_DOUBLE_IS_80BIT_EXTENDED=0
+FP_LONG_DOUBLE_IS_BINARY128=1
+CFG
+    Darwin-arm64)
+      cat >> "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" <<'CFG' ;;
+FP_LONG_DOUBLE_IS_80BIT_EXTENDED=0
+FP_LONG_DOUBLE_IS_BINARY64=1
+TARG_SIZEOF_LONG_DOUBLE=8
+TARG_ALIGNOF_LONG_DOUBLE=8
+TARG_LONG_DOUBLE_FIELD_ALIGNMENT=8
+CFG
+  esac
+fi
 cat > "$tree/cmake/macro-conf/nfcxx-pathb/cpfe-cp.cmakedef" <<'CFG'
 import <linux-gcc-release/cpfe-cp>
 CFG
@@ -359,6 +423,36 @@ rm -rf "$base"; cp -r "$src/bases/docker/dev-env/gcc" "$base"
 # The base's include/ is a relative symlink into the submodule; cp -r copies the link text, which would dangle
 # from build/pathb. Point it at the submodule absolutely.
 rm -rf "$base/include"; ln -s "$src/include_c++" "$base/include"
+# The base's predefined macros are a dump of an x86-64 GCC. On an arm64 host drop the x86-only ones (__x86_64__, __SSE2__, ...)
+# and take the host compiler's own (__aarch64__, __ARM_*; on macOS __arm64__ too), as setup-edg.sh does for Linux. With the x86
+# ones a program compiled its x86 code, and Apple's headers gave stat the x86-64 symbol stat$INODE64, which arm64 does not have.
+# Not __ARM_NEON and the optional __ARM_FEATURE_* (crypto, dot product, ...): code under them includes <arm_neon.h> or
+# <arm_acle.h>, whose builtin types EDG does not know, and without them it takes its portable path. __CHAR_UNSIGNED__
+# is arm64 Linux's (scripts/pathb-cc.rb has the code follow it); Apple's plain char is signed. On Linux the limits of long double
+# and _Float64x are binary128's.
+case "$emscripten-$(uname -m)" in
+  0-aarch64|0-arm64)
+    pm=$base/lib/predefined_macros.txt
+    x86_names='__FXSR__|__MMX_WITH_SSE__|__MMX__|__SEG_FS|__SEG_GS|__SSE2_MATH__|__SSE2__|__SSE_MATH__|__SSE__|__amd64|__amd64__|__code_model_small__|__k8|__k8__|__x86_64|__x86_64__|__SIZEOF_FLOAT80__|__i386__|__i386|__WCHAR_(TYPE|MAX|MIN)__'
+    fp_names=
+    if [ "$(uname -s)" = Linux ]; then fp_names='|(LDBL|FLT64X)_[A-Z0-9_]*|DECIMAL_DIG__'; x86_names="$x86_names|__(LDBL|FLT64X)_[A-Z0-9_]*|__DECIMAL_DIG__"; fi
+    { grep '^#' "$pm"
+      awk -v x="^($x86_names)\$" '!/^#/ && $3 !~ x' "$pm"
+      cc -dM -E -x c++ /dev/null | grep -E '^#define __(aarch64|AARCH64|arm64|ARM_|ARM64_)[A-Za-z0-9_]* ' |
+        grep -vE '^#define (__ARM_NEON|__ARM_ACLE|__AARCH64_SIMD__|__ARM_STATE_|__ARM_FEATURE_)' | sed 's/^#define /gnu no  /'
+      cc -dM -E -x c++ /dev/null | grep -E '^#define __(ARM_FEATURE_(CLZ|FMA|IDIV|NUMERIC_MAXMIN|UNALIGNED)|CHAR_UNSIGNED__|WCHAR_(TYPE|MAX|MIN)__'"$fp_names"') ' | sed 's/^#define /gnu no  /'
+    } > "$pm.new" && mv "$pm.new" "$pm" ;;
+esac
+# On macOS the program is no Linux one (__linux__, __ELF__, ...), and the limits of long double, the types and limits of <stdint.h>'s
+# types and __USER_LABEL_PREFIX__ are the host compiler's.
+if [ "$emscripten" != 1 ] && [ "$(uname -s)" = Darwin ]; then
+  pm=$base/lib/predefined_macros.txt
+  host_names='__LDBL_[A-Z0-9_]*|__DECIMAL_DIG__|__SIZEOF_LONG_DOUBLE__|__WINT_(TYPE|MAX|WIDTH)__|__U?INT(_FAST|_LEAST)?(8|16|32|64)_(TYPE|MAX|WIDTH)__|__USER_LABEL_PREFIX__'
+  { awk -v x="^(linux|__linux|__linux__|__gnu_linux__|unix|__unix|__unix__|__ELF__|_GNU_SOURCE|_STDC_PREDEF_H|__code_model_small__|$host_names)\$" \
+      '/^#/ || $3 !~ x' "$pm"
+    cc -dM -E -x c++ /dev/null | grep -E "^#define ($host_names)( |\$)" | sed 's/^#define /gnu no  /'
+  } > "$pm.new" && mv "$pm.new" "$pm"
+fi
 # mingw64 (--target=mingw64, Path B for Windows x64): MinGW-w64 gcc's predefined macros (scripts/win-predef.rb), as in
 # scripts/setup-edg.sh; without MinGW the target has no table and pathb-dump refuses it.
 if command -v x86_64-w64-mingw32-gcc >/dev/null; then
