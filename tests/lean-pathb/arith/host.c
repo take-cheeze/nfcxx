@@ -1,6 +1,5 @@
 /* Puts the requests of a file (one a line, `/` for a line end) to the library entry, on the caller's stack and on a
- * thread of its own, and prints the answers. `refused` stands for a call that failed: without GMP a number that does not
- * fit 64 bits ends it. */
+ * thread of its own, and prints the answers. `refused` stands for a call that failed. */
 #include <stdio.h>
 #include <string.h>
 #include "leanrt.h"

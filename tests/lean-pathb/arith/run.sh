@@ -4,8 +4,7 @@
 #
 # Lean's kernel checks the proofs. The answers to cases.txt are computed by Lean's own build of the definitions
 # (proved_arith) and by nfcxx's: LeanPathB -> lean_lower -> QBE, and -> C with and without threads, each through both
-# library calls. They must agree, but for one thing: nfcxx's builds have no numbers beyond 64 bits here, and must refuse
-# where Lean's answer, or a step on the way to it, needs one. Never another answer.
+# library calls. They must agree. nfcxx's builds do without GMP here, with the runtime's own integers.
 #
 # Exit 77 (skip) when lean, lake, ruby, or QBE is not available.
 set -u
@@ -26,7 +25,9 @@ fail=0
 theorems="add_correct sub_correct mul_correct divide_correct equal_correct nonneg_correct compare_correct machine_eq
   range_sound range_attained noWrap_iff padded_sound padded_min_attained padded_max_attained dynamic_sound
   dynamic_attained maxDepth_safe maxDepth_tight maxDepth_u8s8 trips_correct runs_unique plan_covers plan_member
-  plan_handover plan_apart arena_bounds View.fold_correct"
+  plan_handover plan_apart arena_bounds View.fold_correct Requant.rnd_spec
+  Requant.rnd_unique Requant.fl_float Requant.fl_nearest Requant.fl_even Requant.fl_error Requant.product_error
+  Requant.differ_iff Requant.within_one_iff"
 { echo "import Arith"; for t in $theorems; do echo "#print axioms Nfcxx.Arith.$t"; done; } > "$work/Axioms.lean"
 if ! (cd "$root/lean" && lake env lean "$work/Axioms.lean") > "$work/axioms" 2>&1 ||
    sed 's/propext\|Classical.choice\|Quot.sound//g' "$work/axioms" |
@@ -53,27 +54,9 @@ for v in qbe threads nothreads; do
   cc -O1 -I"$root/tests/lean-pathb/runtime" -o "$work/host-$v" "$here/host.c" "$work/$v.so" -Wl,-rpath,"$work" ||
     { fail=1; continue; }
   "$work/host-$v" "$here/cases.txt" > "$work/got-$v" || { tail -n 1 "$work/got-$v"; echo "FAIL: $v"; fail=1; }
-  if ! ruby - "$here/cases.txt" "$work/want" "$work/got-$v" <<'RUBY'
-requests, want = ARGV[0, 2].map { |f| File.readlines(f, chomp: true) }
-got = File.read(ARGV[2])
-bad = refused = 0
-requests.zip(want) do |r, w|
-  w = w.tr('/', "\n")
-  if got.start_with?(w) then got = got[w.size..]
-  elsif got.start_with?("refused\n") && (r + w).scan(/\d+/).any? { |d| d.to_i > 2**31 }
-    got = got["refused\n".size..]
-    refused += 1
-  else
-    warn "#{r}: want #{w.inspect}, got #{got.lines.first(2).join.inspect}"
-    bad += 1
-    break
-  end
-end
-warn "#{got.lines.size} lines too many" if bad.zero? && !got.empty?
-puts "ok: #{requests.size} requests, #{refused} refused for their size" if bad.zero? && got.empty?
-exit(bad.zero? && got.empty? && refused < requests.size / 10)
-RUBY
-  then echo "FAIL: the $v build differs from Lean's"; fail=1; fi
+  tr '\n' '/' < "$work/got-$v" > "$work/flat-$v"
+  if tr -d '\n' < "$work/want" | cmp - "$work/flat-$v"; then echo "ok: ${#requests[@]} requests, $v"
+  else echo "FAIL: the $v build differs from Lean's"; fail=1; fi
 done
 # The build without threads has the caller's stack only, a megabyte on WebAssembly: sums of 2000 terms in 256 kB.
 ruby -e 'p = (0...2000).map { |i| "3 #{i}" }.join(","); puts "arith add/#{p}/#{p}"; puts "arith compare/#{p}/#{p}"' > "$work/long.txt"

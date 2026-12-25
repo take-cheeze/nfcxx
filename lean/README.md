@@ -103,7 +103,7 @@ instructions. Not there: three spatial axes, training-mode `BatchNormalization`,
 The last build is a shared library for a host program (onnxsim): the host calls `leanrt_call_string` with the program
 text and gets the gradient lines back (docs/notes/lean-pathb.md, "Library entry").
 
-## `Arith`: symbolic sizes, integer accumulators, loops, memory and views
+## `Arith`: symbolic sizes, integer accumulators and their rescaling, loops, memory and views
 
 Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved definitions are the ones compiled.
 
@@ -128,9 +128,13 @@ Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved
   every value of the sizes, if the chain runs, its result has the shape given and, element by element, is what the one
   operator named (`identity`, `reshape`, `transpose`) makes of the input. `none` and `irreducible` claim nothing about
   the elements. Every axis that is sliced must have fewer than 2^62 elements.
+- `Arith/Requant.lean`: the rescaling of an accumulator to its output type, `clamp (rint (fl (fl acc * m32)) + zy)`
+  with 32-bit floats against the same with exact numbers. `fl` is proved to be the rounding of IEEE 754 to 24 bits:
+  nearest (`fl_nearest`), half to even (`fl_even`). `differ_iff`: `compare` lists exactly the accumulators of a range
+  where the two outputs differ; `within_one_iff`: it says whether any is off by more than one. `product_error`: the
+  relative error of `fl (fl acc * fl s)`. Exponents have no bounds in the model, which the request checks for.
 - `Arith/Text.lean`: the text requests and answers. Not proved. Nor is that the caller hands over the right numbers
-  (for an accumulator, the sums of the positive and of the negative weights; for memory, who reads a tensor last), or anything about floating point: the
-  rescaling of an accumulator to its output type is not here.
+  (for an accumulator, the sums of the positive and of the negative weights; for memory, who reads a tensor last).
 
       cd lean && lake build Arith proved_arith
       .lake/build/bin/proved_arith 'arith mul/512 0,3/1 0 1,-2' 'arith range -255 255/100 50 0'

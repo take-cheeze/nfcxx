@@ -70,5 +70,8 @@ jobs:
       - name: The proved autograd as a program and as a library
         run: bash tests/lean-pathb/autograd/run.sh
 
+      - name: Integers beyond 64 bits, with GMP and without
+        run: bash tests/lean-pathb/bignum/run.sh
+
       - name: The proved arithmetic as a library
         run: bash tests/lean-pathb/arith/run.sh

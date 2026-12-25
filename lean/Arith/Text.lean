@@ -2,6 +2,7 @@ import Arith.Poly
 import Arith.Accum
 import Arith.Loop
 import Arith.Plan
+import Arith.Requant
 import Arith.View
 import Autograd
 
@@ -27,6 +28,12 @@ its negative ones, and its bias; one line back for each. `W` is 1 when the 32-bi
     padded LO HI      `MIN MAX W A B`; A and B: whether a window inside reaches MIN and MAX
     dynamic TOP Z1 Z2 `MIN Z MAX Z W`; Z: a zero point that gives it
     depth W D         (no lines) the longest sum that cannot wrap with `|w| ≤ W` and `|d| ≤ D`
+
+Rescaling (`Requant.lean`), `requant QMIN QMAX ZY`: a line `M K P Q LO HI` for each output channel: the runtime's
+multiplier is the float `M / K` (from 2^-64 to 2^64), the exact one `P / Q`, and the accumulators are those from `LO` to
+`HI`, 32-bit ones. One line back for each: 1 when no output is off by more than one, else 0, and then `A B` for each
+interval of accumulators, ends included, whose output is not the ideal one. An accumulator can be in two intervals.
+`product TOP`: the relative error `N D`, for `N / D`, of `fl (fl acc * fl s)` for accumulators within ±TOP.
 
 A loop (`Loop.lean`), `trips LIMIT` with `-` for no trip count: a line for the condition before the loop, one for that
 after a pass, and one `FIRST;NEXT` for each carried value. The answer is the number of passes, or `none`. Terms are
@@ -149,6 +156,43 @@ def accumOp (op : String) (args : List String) (lines : List String) : String :=
       | _ => "error: depth takes two bounds"
     else if argsOk as then accumLines op as lines "ok"
     else "error: bad bounds for " ++ op
+
+/-! ### Rescaling -/
+
+/-- The hypotheses of the theorems, and of the model of a float. -/
+def scaleOk (c : Requant.Scale) (lo hi : Int) : Bool :=
+  let most : Int := 4294967296 * 4294967296
+  decide (0 < c.M) && decide (0 < c.K) && decide (0 < c.P) && decide (0 < c.Q) && decide (c.qmin < c.qmax) &&
+    decide (c.K ≤ c.M * most) && decide (c.M ≤ c.K * most) &&
+    decide (int32Min ≤ lo) && decide (lo ≤ hi) && decide (hi ≤ int32Max)
+
+def showGaps : List (Int × Int) → String → String
+  | [], out => out
+  | g :: gs, out => showGaps gs (out ++ " " ++ toString g.1 ++ " " ++ toString g.2)
+
+def requantLines (qmin qmax zy : Int) : List String → String → String
+  | [], out => out
+  | l :: ls, out =>
+    match readInts (words l) [] with
+    | some [m, k, p, q, lo, hi] =>
+      let c : Requant.Scale := ⟨m, k, p, q, zy, qmin, qmax⟩
+      if scaleOk c lo hi then
+        match Requant.compare c lo hi with
+        | (gaps, one) => requantLines qmin qmax zy ls (showGaps gaps (out ++ "\n" ++ (if one then "1" else "0")))
+      else "error: bad bounds for a rescaling: " ++ l
+    | _ => "error: expected `M K P Q LO HI`: " ++ l
+
+def requantOp (args lines : List String) : String :=
+  match readInts args [] with
+  | some [qmin, qmax, zy] => requantLines qmin qmax zy lines "ok"
+  | _ => "error: requant takes QMIN QMAX ZY"
+
+def productOp : List String → String
+  | [w] => match w.toNat? with
+    | some top => match Requant.productError top with
+      | (n, d) => "ok\n" ++ toString n ++ " " ++ toString d
+    | none => "error: product takes a size"
+  | _ => "error: product takes a size"
 
 /-! ### Loops -/
 
@@ -329,8 +373,12 @@ def run (request : String) : String :=
           if op = "trips" then tripsOp a lines
           else if op = "plan" then planOp (if a = "0" then [] else lines)
           else if op = "fold" then foldOp a lines
+          else if op = "requant" then requantOp args lines
+          else if op = "product" then productOp args
           else accumOp op args lines
-        | _ => accumOp op args lines
+        | _ => if op = "requant" then requantOp args lines
+          else if op = "product" then productOp args
+          else accumOp op args lines
     | _ => "error: no operation"
 
 end Nfcxx.Arith
