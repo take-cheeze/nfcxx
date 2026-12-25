@@ -226,8 +226,15 @@ struct QbeMir {
 	pthread_cond_t bgcond;
 	void **bgq;
 	size_t nbgq, bgat;
+	struct QmOsr *osr;   /* on-stack replacement (qbemir-osr.c) */
 	char err[1024];
 };
+
+/* on-stack replacement (qbemir-osr.c): MIR is making a continuation, which the code cache does not keep */
+static int osrmaking;
+static int osron(QbeMir *);
+static void osrinit(QbeMir *), osrsl(QbeMir *), osrfree(QbeMir *);
+static size_t contdirs(const char *, size_t);
 
 /* QBE's parser and the translator keep global state, and MIR's generator one state per context: one unit added, one
    link and (with tiering) one function generated at a time in the process, whichever thread asks (see "tiering") */
@@ -922,8 +929,9 @@ keyfinish(QbeMir *q)
 	char s[256];
 	const char *eh = getenv("QBEMIR_EHSHARED");
 	/* (the sljit tier's code counts for tiering or not, whatever the count; QBEMIR_EHSHARED changes MIR's code) */
-	int n = snprintf(s, sizeof s, "|opt %d|%s|%s|%llu|tier %d|eh %s", q->opt, QBEMIR_BUILD, CACHE_MAGIC,
-	                 (unsigned long long)q->keylen, q->sl && q->tierup ? 1 : 0, eh ? eh : "");
+	int n = snprintf(s, sizeof s, "|opt %d|%s|%s|%llu|tier %d%s|eh %s", q->opt, QBEMIR_BUILD, CACHE_MAGIC,
+	                 (unsigned long long)q->keylen, q->sl && q->tierup ? 1 : 0,
+	                 q->sl && q->tierup && osron(q) ? "|osr" : "", eh ? eh : "");
 	keyadd(q, s, (size_t)n);
 }
 
@@ -1281,7 +1289,7 @@ codehook(MIR_context_t c, MIR_item_t f, uint8_t *code, size_t len, const MIR_gen
 	(void)c;
 	if (q->cachedir && tiercur)   /* a tiered function: saved by its sljit function's unit and number */
 		tiersave1(q, f, code, len, fr);
-	else if (q->cachedir)
+	else if (q->cachedir && !osrmaking)
 		cachesave1(q, f, code, len, fr);
 	size_t f0 = q->nframes;
 	unwind(q, f, code, len, fr);
@@ -3485,6 +3493,7 @@ qbemir_new(int opt)
 	if (q->tierup < 0)
 		q->tierup = 0;
 	q->tierbg = getenv("QBEMIR_TIERBG") && atoi(getenv("QBEMIR_TIERBG")) > 0;
+	osrinit(q);
 	if (getenv("QBEMIR_TIER") && strcmp(getenv("QBEMIR_TIER"), "sljit") == 0)
 		qbemir_sljit(q, 1);
 	return q;
@@ -3524,6 +3533,7 @@ qbemir_sljit(QbeMir *q, int on)
 		return -1;
 	if (on && !q->sl && !(q->sl = qbesljit_new()))
 		return -1;
+	osrsl(q);
 	if (!on) {
 		qbesljit_free(q->sl);
 		q->sl = 0;
@@ -4131,6 +4141,8 @@ qbemir_add_il(QbeMir *q, const char *unit, const char *text, size_t len)
 	return r;
 }
 
+#include "qbemir-osr.c"
+
 /* a unit of IL, number un of the context */
 static int
 addil(QbeMir *q, const char *unit, const char *text, size_t len, int un)
@@ -4182,6 +4194,7 @@ addil(QbeMir *q, const char *unit, const char *text, size_t len, int un)
 	qbemir_parse_errf = 0;
 	free(parsemsg);
 	parsemsg = 0;
+	size_t ndirs = contdirs(text, len);   /* (continuation directives: qbemir-osr.c) */
 	if (q->sl) {   /* the functions sljit takes: compiled now, so that MIR's code can import them by address */
 		slcode = xrealloc(0, (nfn + 1) * sizeof *slcode);
 		if (q->tierup)
@@ -4193,7 +4206,7 @@ addil(QbeMir *q, const char *unit, const char *text, size_t len, int un)
 			if (!slcode[n] && (why = qbesljit_forced(q->sl)))
 				fail("@%s: the sljit tier refuses it (QBEMIR_SLJIT_FORCE): %s", fns[n]->name, why);
 		}
-		if (q->tierup)
+		if (q->tierup && !ndirs)
 			tierunitadd(q, text, len, slcode, un);
 	}
 	inmodule = 1;
@@ -4518,6 +4531,7 @@ qbemir_free(QbeMir *q)
 		pthread_mutex_destroy(&q->bglock);
 	}
 	free(q->bgq);
+	osrfree(q);
 	for (size_t n = 0; n < q->ngdbobj; n++)   /* before the code goes */
 		qbemir_gdb_remove(q->gdbobj[n]);
 	free(q->gdbobj);

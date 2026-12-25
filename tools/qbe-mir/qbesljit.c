@@ -102,6 +102,7 @@ typedef struct {
 typedef struct {
 	int32_t count;
 	int32_t done;
+	int32_t osr;   /* its loop ends ask for a continuation (qbesljit_osr) */
 	struct QbeSljit *s;
 	unsigned char *stub;
 } SHot;
@@ -139,6 +140,8 @@ struct QbeSljit {
 	long tier;
 	void *(*hot)(void *, void *);
 	void *hotarg;
+	void *(*osr)(void *, void *, long, int *);   /* on-stack replacement (qbesljit_osr) */
+	int osreager;
 	unsigned char *stubs;
 	size_t nstubs;
 	void **chunks;
@@ -288,13 +291,51 @@ tierhot(SHot *h)
 {
 	void *to;
 
-	__atomic_store_n(&h->count, INT32_MAX, __ATOMIC_RELAXED);
+	/* (with on-stack replacement the count starts again: the loops of the frames that stay in this code, this one's
+	   too, ask for a continuation when it runs out) */
+	__atomic_store_n(&h->count, h->osr ? (int32_t)h->s->tier : INT32_MAX, __ATOMIC_RELAXED);
 	if (__atomic_load_n(&h->done, __ATOMIC_ACQUIRE))
 		return;
 	to = h->s->hot(h->s->hotarg, h->stub);
 	if (to)
 		__atomic_store_n((void **)(h->stub + qsl_stubto), to, __ATOMIC_RELEASE);
 	__atomic_store_n(&h->done, 1, __ATOMIC_RELEASE);
+}
+
+/* ---- on-stack replacement (qbesljit_osr; docs/notes/qbe-mir.md, "On-stack replacement") ----
+   The count has run out at the end of a loop, at the start of block blk (osrcall made the call, every temporary in
+   its frame slot): the frame gets the function's continuation at blk, if there is one. The function itself is not
+   made then (this call needs it no more, and a function entered once never does): the count is left at 1, so that
+   its next entry asks for it as any hot function's does (tierhot), and so that a loop end of another frame comes here
+   at once. Once the function is made the count starts again at each visit, for the frames still in this code. A
+   block that has no continuation gets the function made as before, and the count is left to run long. */
+void
+qbesljit_osr(QbeSljit *s, void *(*osr)(void *, void *, long, int *), int eager)
+{
+	s->osr = osr;
+	s->osreager = eager;
+}
+
+static void *
+osrhot(SHot *h, sljit_sw blk)
+{
+	QbeSljit *s = h->s;
+	void *code = 0;
+	int again = 0;
+
+	if (s->osreager)
+		tierhot(h);
+	if (s->osr)
+		code = s->osr(s->hotarg, h->stub, (long)blk, &again);
+	if (code)
+		__atomic_store_n(&h->count, __atomic_load_n(&h->done, __ATOMIC_ACQUIRE) ? (int32_t)s->tier : 1, __ATOMIC_RELAXED);
+	else if (again)
+		__atomic_store_n(&h->count, (int32_t)s->tier, __ATOMIC_RELAXED);
+	else {
+		tierhot(h);
+		__atomic_store_n(&h->count, INT32_MAX, __ATOMIC_RELAXED);
+	}
+	return code;
 }
 
 /* ---- dynamic allocs (see dynamic() below) ----
@@ -443,6 +484,7 @@ static int ndyn;     /* the dynamic allocs (dynamic()) */
    (__builtin_frame_address(1)) gets this function's record, then its caller's. When S(qsl_fprec) is one sljit's entry
    would give a parameter, the parameters are read as abipar's are. Elsewhere (qsl_fprec -1) such a function is MIR's. */
 static int pbframe;
+static int pbcalls, hasenvpar;   /* it calls one of the two; an env parameter (no on-stack replacement: osrok) */
 
 /* exception tables: their kind (qbemir.c's ehkind: 1 C++, 2 eh.lp), the pads by index (padof: by block id, -1) */
 static int ehkind, npads, *padof;
@@ -617,6 +659,7 @@ eligible(Fn *f)
 	nalloc = 0;
 	ndyn = 0;
 	pbframe = 0;
+	pbcalls = hasenvpar = 0;
 	if (f->vararg) {
 		if (!qsl_vafn)
 			return refuse("variadic%s", "");
@@ -647,6 +690,7 @@ eligible(Fn *f)
 		if (i->op == Oparc || i->op == Opare)
 			abipar = 1;
 		needtls |= i->op == Opare;
+		hasenvpar |= i->op == Opare;
 	}
 	if (npar > 4) {
 		if (!qsl_abi)
@@ -705,6 +749,7 @@ eligible(Fn *f)
 						if (qsl_fprec == -1)
 							return refuse("a call of %s (it reads the frame pointer)", nm);
 						pbframe = qsl_fprec >= 0;   /* (-2: sljit's frame has one) */
+						pbcalls = 1;
 					}
 				}
 				if (rtype(a->arg[1]) == RType)
@@ -1741,8 +1786,9 @@ ftou64(Opd d, Ref r, int k)
    load and a store on one word (a dependency chain from iteration to iteration); the register's is one instruction.
    The store back may undo decrements made meanwhile by calls of the function from this frame or by other threads;
    the count only needs to run out at some point. */
-static struct { struct sljit_jump *j; struct sljit_label *back; int reload, pos; } *hots;
+static struct { struct sljit_jump *j; struct sljit_label *back; int reload, pos; long osr; } *hots;
 static size_t nhots, chots;
+static int osrok;   /* on-stack replacement at this function's loop ends (qbesljit_osr) */
 
 static void
 hotref(int kind, struct sljit_const *k)
@@ -1779,6 +1825,8 @@ hotcheck(int loop)
 	hots[nhots].j = j;
 	hots[nhots].reload = loop && lcreg;
 	hots[nhots].pos = loop ? bstart[curblk->id] + 1 : EPOS;
+	/* (a landing pad's first instructions read the landed exception, which a continuation does not have) */
+	hots[nhots].osr = loop && osrok && curblk != fn->start && padof[curblk->id] < 0 ? bpos[curblk->id] + 1 : 0;
 	hots[nhots++].back = sljit_emit_label(C);
 	if (!loop && lcreg) {   /* (after the entry's decrement, and after tierhot) */
 		hotcount(SLJIT_R0);
@@ -1810,11 +1858,86 @@ hotfn(void)
 	return qsl_hotcall() ? SLJIT_FUNC_ADDR(qsl_hotcall()) : SLJIT_FUNC_ADDR(tierhot);
 }
 
+/* On-stack replacement, out of line at a loop end whose count ran out (hots[n].osr: its block's number + 1). Every
+   temporary that lives in a register goes to its frame slot, so that the slots (tbase + 8 a temporary) are the buffer
+   a continuation reads (qbecont.h, QBECONT_BYTMP); osrhot gives the continuation, or 0: then back into the loop, the
+   scratch registers loaded again. The continuation's result is the function's: returned as it comes, in the result
+   register, after the dynamic allocs are freed (they and the frame's slots were the continuation's to use until then).
+   With exception tables the call is a call site without a landing pad: an exception that leaves the continuation,
+   whose own pads have run what the function's would, passes through this frame. */
+static void ret(sljit_s32, sljit_s32, sljit_sw);
+
+static void
+osrcall(size_t n)
+{
+	struct sljit_jump *none, *nodyn;
+	struct sljit_label *a;
+	sljit_s32 rt = retop == SLJIT_MOV32 ? SLJIT_ARG_TYPE_32 : retop == SLJIT_MOV ? SLJIT_ARG_TYPE_W
+	               : retop == SLJIT_MOV_F32 ? SLJIT_ARG_TYPE_F32 : retop == SLJIT_MOV_F64 ? SLJIT_ARG_TYPE_F64
+	               : SLJIT_ARG_TYPE_RET_VOID;
+	int isf = retop == SLJIT_MOV_F32 || retop == SLJIT_MOV_F64;
+
+	sljit_set_label(hots[n].j, sljit_emit_label(C));
+	for (int t = Tmp0; t < fn->ntmp; t++)
+		if (treg[t]) {
+			int k = fn->tmp[t].cls;
+			if (k == Ks || k == Kd)
+				sljit_emit_fop1(C, movop(k), SLJIT_MEM1(SLJIT_SP), tslot(t), treg[t], 0);
+			else
+				sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), tslot(t), treg[t], 0);
+		}
+	hotref(QSL_HOT, sljit_emit_const(C, SLJIT_MOV, SLJIT_R0, 0, (sljit_sw)(uintptr_t)curhot));
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, hots[n].osr - 1);
+	hotref(QSL_OSRFN, sljit_emit_const(C, SLJIT_MOV, SLJIT_R4, 0, SLJIT_FUNC_ADDR(osrhot)));
+	sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, W), SLJIT_R4, 0);
+	none = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R4, 0, SLJIT_R0, 0);
+	sljit_get_local_base(C, SLJIT_R0, 0, tbase);
+	a = sljit_emit_label(C);
+	sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARG_RETURN(rt) | SLJIT_ARG_VALUE(SLJIT_ARG_TYPE_P, 1), SLJIT_R4, 0);
+	if (ehkind) {
+		MORE(csites, ncsite, ccsite);
+		csites[ncsite++] = (CSite){a, sljit_emit_label(C), -1};
+	}
+	if (ndyn) {   /* (the result kept in a temporary's slot, all of them dead now, around dynfree) */
+		if (isf)
+			sljit_emit_fop1(C, retop, SLJIT_MEM1(SLJIT_SP), tslot(Tmp0), SLJIT_RETURN_FREG, 0);
+		else if (retop)
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), tslot(Tmp0), SLJIT_RETURN_REG, 0);
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), dynslot);
+		nodyn = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+		hotref(QSL_DYNFREE, sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, SLJIT_FUNC_ADDR(dynfree)));
+		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
+		sljit_set_label(nodyn, sljit_emit_label(C));
+		if (isf)
+			sljit_emit_fop1(C, retop, SLJIT_RETURN_FREG, 0, SLJIT_MEM1(SLJIT_SP), tslot(Tmp0));
+		else if (retop)
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_RETURN_REG, 0, SLJIT_MEM1(SLJIT_SP), tslot(Tmp0));
+	}
+	if (isf)
+		ret(retop, SLJIT_RETURN_FREG, 0);
+	else if (retop)
+		ret(retop, SLJIT_RETURN_REG, 0);
+	else
+		ret(0, 0, 0);
+	sljit_set_label(none, sljit_emit_label(C));
+	scrsave(hots[n].pos, 3, 1);
+	if (hots[n].reload) {
+		hotcount(SLJIT_R0);
+		sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM1(SLJIT_R0), 0);
+	}
+	sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), hots[n].back);
+}
+
 static void
 hotcalls(void)
 {
 	for (size_t n = 0; n < nhots; n++) {
 		int kinds = qsl_hotcall() ? 1 : 3;
+		if (hots[n].osr) {
+			osrcall(n);
+			continue;
+		}
 		sljit_set_label(hots[n].j, sljit_emit_label(C));
 		scrsave(hots[n].pos, kinds, 0);
 		/* (the addresses as patchable constants, so that the code cache can move the code: qbesljit_put) */
@@ -3142,10 +3265,12 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	sf.dyn = ndyn > 0;
 	sf.dynoff = dynslot + SLJIT_LOCALS_OFFSET;   /* (from sp: SLJIT_MEM1(SLJIT_SP) is that much above) */
 	curhot = 0;
+	osrok = s->tier && s->osr && !f->vararg && f->retty < 0 && !pbcalls && !hasenvpar && ehkind != 2;
 	if (s->tier) {   /* tiering: count the entry; loopend[b] when b jumps back (a loop's last block) */
 		curhot = xalloc(sizeof *curhot);
 		curhot->count = (int32_t)s->tier;
 		curhot->s = s;
+		curhot->osr = osrok;
 		sf.hot = curhot;
 		hotcheck(0);
 	}
@@ -3553,6 +3678,7 @@ qbesljit_put(QbeSljit *s, const QslFn *f)
 {
 	SFn sf;
 	QslPrologue g;
+	int osr = 0;
 
 	memset(&sf, 0, sizeof sf);
 	if (!f->len || !qsl_prologue(f->code, f->len, &g) || (f->hot && !s->tier) || (f->ehkind && !qmsl_personality(f->ehkind)))
@@ -3575,6 +3701,7 @@ qbesljit_put(QbeSljit *s, const QslFn *f)
 		x->call = y->kind == QSL_CALL;
 		x->tyid = y->kind == QSL_TYPE ? y->tyid : 0;
 		x->hot = y->kind >= QSL_HOTCOUNT ? y->kind : 0;
+		osr |= y->kind == QSL_OSRFN;
 		x->cell = y->kind == QSL_CELL;
 		if (y->kind == QSL_EHTLS && !tlsflagoff()) {   /* (this process has no fixed offset for the flag) */
 			fnfree(&sf);
@@ -3607,6 +3734,7 @@ qbesljit_put(QbeSljit *s, const QslFn *f)
 		sf.hot = xalloc(sizeof *sf.hot);
 		sf.hot->count = (int32_t)s->tier;
 		sf.hot->s = s;
+		sf.hot->osr = osr;
 		if (!(sf.entry = sf.hot->stub = stubnew(s, sf.code))) {
 			fnfree(&sf);
 			return -1;
@@ -3637,6 +3765,7 @@ qbesljit_putlink(QbeSljit *s, size_t n, const uint64_t *val)
 		case QSL_HOTFN: v = (sljit_uw)hotfn(); break;
 		case QSL_DYNALLOC: v = (sljit_uw)SLJIT_FUNC_ADDR(dynalloc); break;
 		case QSL_DYNFREE: v = (sljit_uw)SLJIT_FUNC_ADDR(dynfree); break;
+		case QSL_OSRFN: v = (sljit_uw)SLJIT_FUNC_ADDR(osrhot); break;
 		case QSL_EHTLS:
 			qsl_tpset((unsigned char *)x->at, ehtlsoff);
 			continue;

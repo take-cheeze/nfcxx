@@ -84,6 +84,14 @@ int qbemir_tierup(QbeMir *, long count);
 int qbemir_tierbg(QbeMir *, int on);
 /* How many functions tiering compiled with MIR so far (in the background: those finished), and its time (ms). */
 void qbemir_tier_stats(QbeMir *, size_t *tiered, double *ms);
+/* On-stack replacement (docs/notes/qbe-mir.md, "On-stack replacement"), with tiering, set before any unit is added:
+   on (1), an sljit frame whose count runs out at the end of a loop calls the function's continuation at that block,
+   made by MIR then, and returns its result, so the rest of that call runs MIR's code. The default is QBEMIR_OSR from
+   the environment at qbemir_new, or off. 0 on success. */
+int qbemir_osr(QbeMir *, int on);
+/* How many continuations on-stack replacement made, how many it refused or failed to make (the frame went on in
+   sljit's code), how many frames entered one, and the time making them took (ms). */
+void qbemir_osr_stats(QbeMir *, size_t *made, size_t *refused, size_t *entered, double *ms);
 /* The MIR text of every module (before qbemir_link). */
 void qbemir_dump(QbeMir *, FILE *);
 const char *qbemir_error(QbeMir *);

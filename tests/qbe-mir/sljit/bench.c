@@ -158,6 +158,10 @@ main(int argc, char **argv)
 			double tms;
 			qbemir_tier_stats(q, &nt, &tms);
 			printf(" (tiered %zu in %.2f ms)", nt, tms);
+			size_t om, orf, oe;
+			qbemir_osr_stats(q, &om, &orf, &oe, &tms);
+			if (om + orf)
+				printf(" (osr: %zu made in %.2f ms, %zu refused, entered %zu)", om, tms, orf, oe);
 		}
 	}
 	printf("\n");

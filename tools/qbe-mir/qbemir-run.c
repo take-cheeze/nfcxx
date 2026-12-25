@@ -202,6 +202,11 @@ main(int argc, char **argv)
 		qbemir_tier_stats(q, &made, &ms);
 		if (made)
 			fprintf(stderr, "qbemir-run: tiering compiled %zu functions with MIR in %.3f ms (in run)\n", made, ms);
+		size_t entered;
+		qbemir_osr_stats(q, &made, &refused, &entered, &ms);
+		if (made + refused)
+			fprintf(stderr, "qbemir-run: on-stack replacement made %zu continuations (%zu refused) in %.3f ms, "
+			        "entered %zu times (in run)\n", made, refused, ms, entered);
 	}
 	/* not qbemir_free: the program's static destructors (atexit, __cxa_atexit) run after this, in its code */
 	exit(rc);
