@@ -64,6 +64,7 @@ def pooled(node, dims)
   pt, pl, pb, pr = node["pads"] || [0] * 4
   _, _, h, w = dims
   oh, ow = (h + pt + pb - dh * (kh - 1) - 1) / sh + 1, (w + pl + pr - dw * (kw - 1) - 1) / sw + 1
+  oh, ow = oh + 1, ow + 1 if node["ceil_mode"] == 1 # (the cases that say so have a window left over)
   at = (0...oh).flat_map do |oy|
     (0...ow).map do |ox|
       (0...kh * kw).filter_map do |t|
@@ -81,29 +82,33 @@ def reference(model, x)
   model.graph.nodes.each do |nd|
     a, b, c = nd.inputs.map(&get)
     dims, x = a
+    images = -> { x.each_slice(x.size / dims[0]) }
+    px = dims[2..].reduce(1, :*)
     v[nd.outputs[0]] =
       case nd.op_type
       when "Conv"
         oh, ow, at = pooled(nd, dims)
         g = nd["group"]
         n, cg, kh, kw = b[0]
-        px = dims[2] * dims[3]
-        out = (0...n).flat_map do |o|
-          c0 = o / (n / g) * cg
-          w = (0...cg).map { |i| b[1][(o * cg + i) * kh * kw, kh * kw] }
-          at.map { |taps| (0...cg).sum { |i| taps.sum { |t, p| w[i][t] * x[(c0 + i) * px + p] } } + (c ? c[1][o] : 0) }
+        out = images.call.flat_map do |im|
+          (0...n).flat_map do |o|
+            c0 = o / (n / g) * cg
+            w = (0...cg).map { |i| b[1][(o * cg + i) * kh * kw, kh * kw] }
+            at.map { |taps| (0...cg).sum { |i| taps.sum { |t, p| w[i][t] * im[(c0 + i) * px + p] } } + (c ? c[1][o] : 0) }
+          end
         end
-        [[1, n, oh, ow], out]
-      when "MaxPool"
+        [[dims[0], n, oh, ow], out]
+      when "MaxPool", "AveragePool"
         oh, ow, at = pooled(nd, dims)
-        px = dims[2] * dims[3]
-        [[1, dims[1], oh, ow], (0...dims[1]).flat_map { |i| at.map { |taps| taps.map { |_, p| x[i * px + p] }.max } }]
-      when "GlobalAveragePool" then [[1, dims[1], 1, 1], x.each_slice(dims[2] * dims[3]).map { |s| s.sum / s.size }]
-      when "Flatten" then [[1, x.size], x]
+        all = nd["kernel_shape"].reduce(:*)
+        pool = ->(e) { nd.op_type == "MaxPool" ? e.max : e.sum / (nd["count_include_pad"] == 1 ? all : e.size) }
+        [[*dims[0, 2], oh, ow], images.call.flat_map { |im| (0...dims[1]).flat_map { |i| at.map { |taps| pool.call(taps.map { |_, p| im[i * px + p] }) } } }]
+      when "GlobalAveragePool" then [[*dims[0, 2], 1, 1], x.each_slice(px).map { |s| s.sum / s.size }]
+      when "Flatten" then [[dims[0], x.size / dims[0]], x]
       when "Relu" then [dims, x.map { |e| [e, 0.0].max }]
       when "Clip" then [dims, x.map { |e| e.clamp(b[1][0], c[1][0]) }]
       when "Add" then [dims, x.zip(b[1]).map(&:sum)]
-      when "Gemm" then [[1, b[0][0]], b[1].each_slice(x.size).with_index.map { |w, i| w.zip(x).sum { |p, q| p * q } + c[1][i] }]
+      when "Gemm" then [[dims[0], b[0][0]], images.call.flat_map { |im| b[1].each_slice(im.size).with_index.map { |w, i| w.zip(im).sum { |p, q| p * q } + c[1][i] } }]
       end
   end
   v
@@ -270,8 +275,8 @@ check(CV.f16([1.0, -2.5, 65_504.0, 1e-7, 6.0e-8, 0.1, 1.0009765625, 1.0004882812
 check((CV.f16([7e4].pack("e")) rescue "no") == "no", "a weight past fp16's range is refused")
 
 # ***** what a graph becomes *****
-def resnet
-  n = Net.new(1, 3, 20, 22)
+def resnet(images = 1)
+  n = Net.new(images, 3, 20, 22)
   a = n.op("MaxPool", [n.relu(n.conv("x", 3, 32, 7, s: 2))], kernel_shape: [3, 3], strides: [2, 2], pads: [1, 1, 1, 1])
   b = n.relu(n.op("Add", [n.conv(n.relu(n.conv(a, 32, 32, 3)), 32, 32, 3), a]))
   c = n.conv(n.relu(n.conv(b, 32, 64, 3, s: 2)), 64, 64, 3)
@@ -283,10 +288,13 @@ net, out = resnet
 names = OD.capture(net.model(out, [1, 10]))[0].calls.map { |c| c.name.sub(/_\d.*/, "") }
 check(names == %w[nx_fold hmx_conv nx_px_max hmx_conv hmx_conv hmx_conv hmx_conv hmx_conv nx_px_mean hmx_conv nx_from_px], "a ResNet's Relus and Adds stay inside its convolutions: #{names}")
 
+# the input blocks an output block of a grouped convolution reads: its own (ResNeXt's 32 groups), or all that its groups touch
+check(CV.spans(128, 128, 32) == [[0, 1, 2, 3], 1], "32 groups of 4")
+check(CV.spans(1024, 512, 32) == [(0..15).map { |b| 2 * b }, 2], "32 groups of 32 -> 16")
+check(CV.spans(240, 240, 3) == [[0, 0, 0, 2, 2, 3, 3, 3], 5], "3 groups of 80: #{CV.spans(240, 240, 3)}")
+check(CV.spans(96, 64, 1) == [[0, 0], 3], "one group reads everything")
 n = Net.new(1, 32, 6, 6)
-check(refused(n, n.conv("x", 32, 32, 3, group: 4), [1, 32, 6, 6])&.include?("group 4"), "a grouped convolution that is not depthwise")
-n = Net.new(2, 32, 6, 6)
-check(refused(n, n.conv("x", 32, 32, 3), [2, 32, 6, 6])&.include?("feature map"), "a batch of 2")
+check(refused(n, n.op("AveragePool", ["x"], kernel_shape: [2, 2], strides: [2, 2], auto_pad: "SOME"), [1, 32, 3, 3])&.include?("auto_pad"), "an unknown auto_pad")
 n = Net.new(1, 32, 6, 6)
 check(refused(n, n.op("Clip", ["x", n.const([], [-1.0]), n.const([], [1.0])]), [1, 32, 6, 6])&.include?("Clip"), "a Clip from below 0")
 
@@ -300,10 +308,11 @@ unless CC
 end
 
 # ***** values *****
-one = lambda do |*dims, &b|
-  n = Net.new(1, *dims)
+some = lambda do |*dims, &b|
+  n = Net.new(*dims)
   [n, b.call(n)]
 end
+one = ->(*dims, &b) { some.(1, *dims, &b) }
 cases = {
   "a ResNet" => resnet,
   "3x3, 40 -> 48 channels, 7x7 pixels" => one.(40, 7, 7) { |k| k.conv("x", 40, 48, 3) },
@@ -318,7 +327,24 @@ cases = {
   "a depthwise residual" => one.(32, 6, 7) { |k| k.op("Add", [k.conv(y = k.conv("x", 32, 32, 1), 32, 32, 3, group: 32), y]) },
   "a max pool of negative values, no padding" => one.(35, 9, 9) { |k| k.op("MaxPool", ["x"], kernel_shape: [2, 3], strides: [2, 2]) },
   "an Add of two convolutions" => one.(32, 5, 5) { |k| k.relu(k.op("Add", [k.conv("x", 32, 32, 1), k.conv("x", 32, 32, 3)])) },
-  "the mean of an odd map" => one.(40, 5, 7) { |k| k.op("GlobalAveragePool", ["x"]) }
+  "the mean of an odd map" => one.(40, 5, 7) { |k| k.op("GlobalAveragePool", ["x"]) },
+  "32 groups of 4 (ResNeXt)" => one.(128, 7, 6) { |k| k.relu(k.conv("x", 128, 128, 3, group: 32)) },
+  "3 groups across channel blocks, stride 2" => one.(120, 6, 7) { |k| k.conv("x", 120, 60, 3, s: 2, group: 3) },
+  "2 groups of an odd width" => one.(70, 5, 5) { |k| k.conv("x", 70, 38, 1, group: 2) },
+  "2 outputs a channel" => one.(40, 5, 6) { |k| k.conv("x", 40, 80, 3, group: 40) },
+  "average pool 2x2 stride 2" => one.(40, 8, 10) { |k| k.op("AveragePool", ["x"], kernel_shape: [2, 2], strides: [2, 2]) },
+  "average pool 3x3, padded, not counted" => one.(33, 7, 9) { |k| k.op("AveragePool", ["x"], kernel_shape: [3, 3], strides: [1, 1], pads: [1, 1, 1, 1]) },
+  "average pool 3x3, padded, counted" => one.(33, 7, 9) { |k| k.op("AveragePool", ["x"], kernel_shape: [3, 3], strides: [2, 2], pads: [1, 1, 1, 1], count_include_pad: 1) },
+  "average pool, ceil_mode" => one.(32, 7, 9) { |k| k.op("AveragePool", ["x"], kernel_shape: [2, 2], strides: [2, 2], ceil_mode: 1) },
+  "max pool, ceil_mode" => one.(32, 8, 10) { |k| k.op("MaxPool", ["x"], kernel_shape: [3, 3], strides: [2, 2], ceil_mode: 1) },
+  "a ResNet, 3 images" => resnet(3),
+  "3 images: 3x3, stride 2, an odd map" => some.(3, 33, 9, 11) { |k| k.conv("x", 33, 20, 3, s: 2) },
+  "5 images: depthwise 5x5, stride 2" => some.(5, 40, 7, 5) { |k| k.conv("x", 40, 40, 5, s: 2, group: 40) },
+  "2 images: 8 groups" => some.(2, 64, 5, 7) { |k| k.conv("x", 64, 64, 3, group: 8) },
+  "3 images: average and max pools" => some.(3, 35, 7, 9) do |k|
+    k.op("AveragePool", [k.op("MaxPool", ["x"], kernel_shape: [3, 3], strides: [2, 2])], kernel_shape: [3, 3], strides: [1, 1], pads: [1, 1, 1, 1])
+  end,
+  "a matrix, 40 rows" => some.(40, 70) { |k| k.op("Gemm", ["x", k.const([50, 70], noise(3500, 0.2)), k.const([50], noise(50))], transB: 1) }
 }
 LIMIT = 6e-3 # fp16's rounding, over the rms
 cases.each do |what, (n, o)|
