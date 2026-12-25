@@ -163,7 +163,7 @@ what it waited for in the other 3.3: for a load in 2.9 of them, for a store in 0
 
 So with 4 kernels at a time the input's memory has 16 KiB and the output's 8 (`run.sh`), and `plan()` has a run's times in its estimate: a
 run takes the longer of its computing and of the copies beside it, the first load and the last store are alone, a word costs 9/8 of a cycle to
-load and 11/8 to store, and it halves the lines of a strip while that makes the estimate less. Where a layer's weights stay in the module only
+load and 11/8 to store (9/8 since the copier reads the runs' registers, below), and it halves the lines of a strip while that makes the estimate less. Where a layer's weights stay in the module only
 a strip's first run loads the input, which the estimate has as well. In simulation, MobileNetV2:
 
 | | Cycles |
@@ -173,10 +173,44 @@ a strip's first run loads the input, which the estimate has as well. In simulati
 | and 8 KiB of output | 9,592,882 |
 | and the new estimate | 9,166,755 |
 
-Twice the operands' memory changed nothing. The CPU reads the registers of each run from a list in the SDRAM, while the copier is at it: with the
-list in the SoC's own RAM ResNet-8 took 276,607 cycles and not 287,763, 67 less a run. Half as many words, with the register in a byte of
-each, were slower: the lite CPU shifts a bit a cycle, and reads a byte from the SDRAM as it does a word. A network of few runs whose list
-fit into the SoC's RAM before and does not with more runs is slower by this: the zoo's MNIST network, 26,115 cycles and not 24,489.
+Twice the operands' memory changed nothing.
+
+### The CPU's reads of the SDRAM
+
+A word took 1.14 cycles to load and 1.37 to store because of the CPU. It read the registers of each run from a list in the SDRAM, two words
+a register, while the copier was at it, and LiteDRAM lets a waiting read in after 32 writes at most: the SDRAM turns around, reads a word
+of another row and turns back, about 10 cycles in which the copier's requests wait. Counters in the copier's store (in simulation, not kept),
+for an image of MobileNetV2: 1,724,194 words in 2,249,958 cycles, with 47,566 such waits of 484,554 cycles together. (With the list in the
+SoC's own RAM ResNet-8 took 276,607 cycles and not 287,763, but only a small network's fits there. Half as many words, with the register in a
+byte of each, were slower: the lite CPU shifts a bit a cycle, and reads a byte from the SDRAM as it does a word.)
+
+So the copier reads the list itself (`list_base` and `list_pairs` in `scripts/veryl_litex.py`): when a run has begun it reads the pairs of
+address and value of the next one in one go, a word a cycle, and writes them to the registers over the CSR bus, in the cycles in which the
+CPU does not; the write of `start` is one of them, and the last pair says how many the run after has. The CPU writes where a layer's list
+begins and waits for the status. The same store then took 1,853,341 cycles, 1.07 a word.
+
+A first version, with a FIFO for the writes and the arguments' registers readable as they were, had 16,008 LUT4, 3,144 ALU and 85 RAM16, and
+nextpnr found no placement for it. Now the arguments' registers can only be written, as the copier's, a write waits in one register (the CPU's
+bridge is never at the registers in two cycles in a row), and where the next run's pairs begin is what the copier's address was left at:
+15,521 LUT4, 3,060 ALU and 9,737 flip-flops, 62 LUT4 less than before it and 98 flip-flops more.
+
+Two smaller things in `plan()` and `prepare()` with it:
+
+- A layer of 1x1 from 960 channels at 7x7 has neither its input nor its weights in the module at once, and needs the whole of the weights'
+  memory for 32 kernels. With `weights_wait` a run that loads weights waits for the module, so it needs no half of that memory, and the
+  runs behind it in that part of the kernels load their input beside the one before: the input is loaded 5 times and not 10.
+- All kernels of a pooling or a sum have the same weights (`Layer::pool`). Only the first part's are loaded, and every part uses them: the
+  average at the end of MobileNetV2 loaded 125,440 words of ones.
+
+In simulation, MobileNetV2:
+
+| | Cycles |
+| --- | --- |
+| with `slide` | 8,278,296 |
+| `weights_wait` | 8,167,716 |
+| the copier reads the list | 7,755,078 |
+| a pooling's weights once | 7,624,926 |
+| a register and not a FIFO for the writes | 7,603,529 |
 
 
 An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empty. With `Layer::image` the input is the plain bytes
@@ -227,11 +261,17 @@ data cache, so 6 block RAMs are free again. Two things came with it:
 - The CPU's own longest path, from the address it adds to the next fetch, is 15 to 18 ns, and so are the SDRAM controller's, by the placement.
   The analyser's figures for all builds with this CPU, in MHz:
 
-  | Asked for | 4 bits, two kernels in a byte | 8 kernels of 8 bits a step | and 16 KiB of input, 8 of output | and `slide` |
-  | --- | --- | --- | --- | --- |
-  | 63 | 62.3, 62.0, 66.2; one seed not routed in 45 minutes | | | |
-  | 60 | 68.0, 65.5, 69.5 | 56.9, 56.9, 57.8 | 62.3, 62.2, 62.7, 60.9 | 63.0, 62.8 |
-  | 54 | | 54.2, 63.3 | 65.9, 61.6 | |
+  | Asked for | 4 bits, two kernels in a byte | 8 kernels of 8 bits a step | and 16 KiB of input, 8 of output | and `slide` | and the list read by the copier |
+  | --- | --- | --- | --- | --- | --- |
+  | 63 | 62.3, 62.0, 66.2; one seed not routed in 45 minutes | | | | |
+  | 60 | 68.0, 65.5, 69.5 | 56.9, 56.9, 57.8 | 62.3, 62.2, 62.7, 60.9 | 63.0, 62.8 | 60.0, 61.6, 58.6, 61.7 (seeds 1 to 4) |
+  | 57 | | | | | 59.8, 55.0 (seeds 1 and 2) |
+  | 54 | | 54.2, 63.3 | 65.9, 61.6 | | |
+
+  The longest path of the last column is the SDRAM controller's in all of them, from a bank's open row through the choice of the next command
+  back to that bank's queue, and how long it is depends on the placement more than on what was asked for: nextpnr does not get to 60 by its
+  own count in any of them (54.8 to 57.5). So `run.sh` asks for 60 and for seed 2 with 4 kernels at a time, which has 61.6, and another
+  version of the SoC wants the analyser's word on its seeds again.
 
   nextpnr's own estimate does not help to choose: it was 53.8 for the build of 69.5 and 61.7 for one of 56.9. So `run.sh` asked for 54 MHz with 4
   kernels at a time. With the larger memories (the last column; "Where the module waits") all four seeds reached 60, which it asks for now
@@ -255,7 +295,10 @@ On the board, all as the host computed:
   on the other;
 - with 16 KiB of input and 8 of output, the two builds for 54 MHz: the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times and
   MobileNetV2 8 images 25 times on one, 50,000 images of digits and MobileNetV2 8 images 25 times on the other; the two for 60 MHz: the same;
-- with `slide`, two builds for 60 MHz: the same.
+- with `slide`, two builds for 60 MHz: the same;
+- with the list read by the copier, seeds 2 and 4 for 60 MHz: the same. (Two builds of the version with the FIFO, which the analyser has at
+  59.7 and 57.5: the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times and MobileNetV2 8 images 25 times on one, 50,000
+  images of digits on the other.)
 
 `run.sh` has Yosys leave out the wide multiplexers (`-nowidelut`): with them it makes shifts by a variable shallower and several times as large,
 7165 LUT4 for the module and not 4548, and one version could not be placed at all.
@@ -371,10 +414,12 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | 8 kernels a step wherever a sum has 2 steps or more | 10,920,395 |
 | for the first layer too; 16 KiB of input and 8 of output; an estimate with the runs' times in it ("Where the module waits") | 9,169,620 |
 | a row of a depthwise kernel of 3x3 a step (`slide`) | 8,253,549 |
+| the copier reads the runs' registers, and what is with it ("The CPU's reads of the SDRAM") | 7,596,090 |
 
-The last is 138 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before it the module computed in 7.2 million cycles, of
-which the depthwise layers were 2.6; they are 1.1 now, and what most of them wait for is the copying of their input and output. 64 products
-in every cycle would be 4.7 million. ResNet-8, which has no such layer, takes 286,769 cycles, 4.8 ms, and the digit network 13,212, 0.22 ms.
+The last is 127 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
+of which the depthwise layers were 2.6; they are 1.1 now, 5.7 in all, and what most of them wait for is the copying of their input and
+output: the network has 3.8 million words to load and 1.7 to store, of which the last layer's weights are 0.32. 64 products in every cycle
+would be 4.7 million. ResNet-8 takes 263,254 cycles, 4.4 ms, and the digit network 10,684, 0.18 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 

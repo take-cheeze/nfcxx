@@ -422,7 +422,7 @@ layers.each_with_index do |l, i|
   # in the order of driver.h's Layer
   numbers = [l.w, l.h, l.c, l.k, l.kw, l.kh, l.sx, l.sy, left_, right, top, bottom, l.pad, 0, bias_shift, shift]
   from = l.from.map { |f| f ? numbers_of[f] : 0 }
-  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
+  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?, one]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
   bytes = []
   (0...rounded).step(8) do |group|
     atoms.times do |a|
