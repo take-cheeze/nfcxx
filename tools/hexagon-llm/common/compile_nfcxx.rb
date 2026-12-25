@@ -53,7 +53,7 @@ begin
                      "weights_bytes" => info[:blob], "scratch_bytes" => info[:scratch] }
     ))
   end
-rescue UopGen::OnnxDSP::Error, UopGen::OnnxModel::Error => e
+rescue UopGen::OnnxDSP::Error, UopGen::OnnxDSPOps::Error, UopGen::OnnxDSPConv::Error, UopGen::OnnxModel::Error => e
   abort "compile_nfcxx: #{e.message}"
 ensure
   FileUtils.rm_rf(work) unless keep
