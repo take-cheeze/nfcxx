@@ -51,7 +51,7 @@ namespace {
     if (!(x)) return NRes::err(); \
   } while (0)
 
-int slot_of(Module* m, const std::u16string& name) {
+int slot_of(Module* m, std::u16string_view name) {
   for (std::size_t i = 0; i < m->code.names.size(); i++)
     if (m->code.names[i] == name) return static_cast<int>(i);
   return -1;
@@ -67,10 +67,10 @@ struct Found {
 typedef std::vector<std::pair<Module*, std::u16string>> Seen;
 
 // ResolveExport: 0 no such export (or a cycle), 1 found, 2 ambiguous among `export *`.
-int resolve(Module* m, const std::u16string& name, Seen& seen, Found& out) {
+int resolve(Module* m, std::u16string_view name, Seen& seen, Found& out) {
   for (auto& s : seen)
     if (s.first == m && s.second == name) return 0;
-  seen.push_back({m, name});
+  seen.push_back({m, std::u16string(name)});
   for (auto& e : m->exports) {
     if (e.exported != name || e.exported.empty()) continue;
     if (e.request >= 0) {
@@ -116,8 +116,8 @@ int resolve(Module* m, const std::u16string& name, Seen& seen, Found& out) {
 void exported_names(Module* m, std::vector<Module*>& visited, std::vector<std::u16string>& out) {
   if (std::find(visited.begin(), visited.end(), m) != visited.end()) return;
   visited.push_back(m);
-  auto add = [&](const std::u16string& n) {
-    if (std::find(out.begin(), out.end(), n) == out.end()) out.push_back(n);
+  auto add = [&](std::u16string_view n) {
+    if (std::find(out.begin(), out.end(), n) == out.end()) out.emplace_back(n);
   };
   for (auto& e : m->exports)
     if (!e.exported.empty()) add(e.exported);
@@ -288,7 +288,7 @@ bool link(StateImpl& I, Module* root) {
   for (Module* m : todo)
     if (!m->type.empty()) m->cells[slot_of(m, u"data")]->v = m->data;
   bool ok = true;
-  auto missing = [&](Module* m, int request, const std::u16string& name, int r, int line) {
+  auto missing = [&](Module* m, int request, std::u16string_view name, int r, int line) {
     ok = false;
     I.throw_error("SyntaxError", "The requested module '%s' %s '%s' (%s:%d)", utf16_to_utf8(m->requests[request]).c_str(),
                   r == 2 ? "provides more than one export named" : "does not provide an export named", utf16_to_utf8(name).c_str(), m->name.c_str(), line);
