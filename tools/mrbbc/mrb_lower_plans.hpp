@@ -2784,6 +2784,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           else if (ty_strip_nil(fk) == kTyBot) f[a] = kTyBot;
         }
       }
+      // freeze of an Array, a String or a Hash itself gives it back (`TABLE = [...].freeze` is then an Array to its readers)
+      if (in.op == mrb::OP_SEND0 && sname == "freeze" && f.count(a) == 0 && g_flow_sh != nullptr &&
+          (recv_k == kTyArr || recv_k == kTyStr || recv_k == kTyHsh) && g_flow_sh->native_names.count("freeze") == 0 &&
+          core_freeze_ok(*g_flow_sh))
+        f[a] = recv_k;
       // ARRAY_ELEMS: the builtin's result on an Array of a site (arrs_use; type_flow_prepare has the stores)
       if (g_arrs.on && !self_send && in.op != mrb::OP_SUPER && arrs_class(recv_k) >= 0 && g_flow_sh != nullptr) {
         const bool zero = in.op == mrb::OP_SEND0;
@@ -3016,6 +3021,7 @@ bool block_returns(const mrb::Irep &body) {
 // - g_ivar_pool: (class_id, ivar) pairs assured by initialize before self escapes and whose SETIVs all agree on a TyK.
 // - g_unique_ret_fact / g_class_ret_fact: return TyK of direct-resolvable program methods.
 void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
+  g_flow_sh = &sh;  // (type_facts_raw asks it of freeze)
   g_ivar_pool.clear();
   g_init_ireps.clear();
   g_const_val_pool.clear();

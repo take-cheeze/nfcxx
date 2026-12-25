@@ -510,6 +510,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     int self;
     bool apart;  // (--type-flow-apart)
     int cls;     // the class id self is, or a subclass of it, in a `def self.name` (-1: not known)
+    bool no_instance = false;  // self is a class or a module itself: its variables are no instance's
   };
   std::vector<Body> bodies;
   for (const std::string &n : options.native_names) {
@@ -562,6 +563,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
         if (in.op == mrb::OP_SETIV) fl.ivar_none.insert(sym_at(*irep, in.args.at(1), in.pc));
       }
     }
+    b.no_instance = module_self;
     if (sh.pruned.count(irep) == 0 && sh.pruned.count(top) == 0) bodies.push_back(std::move(b));
   }
   flow_assured(sh);
@@ -1226,8 +1228,8 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               const int id = ty_is_inst(b.self) ? (b.self - kTyObj) / 2 : -1;
               for (const auto &c : w->second) {
                 if (id < 0 || fl.related[static_cast<std::size_t>(id)].count(c.first) != 0) {
-                  if (id < 0) arrs_lose(c.second);
-                  else arrives(a, c.second);
+                  if (id >= 0) arrives(a, c.second);
+                  else if (!b.no_instance) arrs_lose(c.second);
                 }
               }
             }
