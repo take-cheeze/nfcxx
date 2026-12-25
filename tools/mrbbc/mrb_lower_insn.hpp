@@ -6664,10 +6664,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     o.n = in.args.at(1);
     return o;
   };
-  // the clears of the registers that die before the instruction at idx (live_clears), for a jump past it
+  // the clears of the registers that die before the instruction at idx (live_clears), for a jump past it: whole lines, with the next one's indent (no line
+  // inside a function begins with "(", see the emitters' --stream)
   auto piece_clear = [&](std::size_t idx) {
     const auto lv = live_nil.fall.find(insns[idx].pc);
-    return lv == live_nil.fall.end() || region_at(insns[idx].pc) != nullptr ? std::string() : nil_stores(oc, lv->second) + "\n";
+    return lv == live_nil.fall.end() || region_at(insns[idx].pc) != nullptr ? std::string() : nil_stores(oc, lv->second) + "\n  ";
   };
   // PIECE: the instruction at idx makes a String in a temporary R[b] that only the instruction right after reads, which
   // appends it to R[b - 1] or adds it: a literal of an interpolation (STRCAT, which calls no method for a String), of `<<`

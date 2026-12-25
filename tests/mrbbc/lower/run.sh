@@ -223,6 +223,10 @@ build() {
   # shellcheck disable=SC2086
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
+  # a line begins with "(" only where a top-level form does: the emitters' --stream splits the IR there
+  if grep -nvE '^([^(]|$|\((ir-module|producer|abi-type|global|data|function)[ )])' "$work/$base.ir" > "$work/$base.err"; then
+    echo "a form inside a function begins a line: $(head -n 1 "$work/$base.err" | cut -c1-200)"; return 1
+  fi
   if [ "$BACKEND" = nfcast-rb ]; then
     # the program is the interpreter on the IR (its compiled tier off), printing the value the way driver.c does
     printf '#!/bin/sh\nNFCAST_RB_TIER=off NFCAST_RB_PRINT_VALUE=1 exec "%s" "%s" "$@"\n' "$NFCAST_RB" "$work/$base.ir" > "$work/$base"
