@@ -1768,11 +1768,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_block_nested\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
                  num(number_of(sh.block_ids, body, "block")) + ") " + self_op + " $\"frame\" " + home + " %3 %5 (const long " +
                  num(sh.depth.at(&irep) - 1) + ")))");
-          if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(x[0]) + " (const long " + num(sh.depth.at(&irep) - 1) + ")))");
+          if (c.owns) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(x[0]) + " (const long " + num(sh.depth.at(&irep) - 1) + ")))");
         } else {
           c.line("(eval (call void &\"mrbbc_block\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
                  num(number_of(sh.block_ids, body, "block")) + ") " + self_op + " $\"frame\" " + home + "))");
-          if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(x[0]) + "))");
+          if (c.owns) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(x[0]) + "))");
         }
         if (lam_arity) {
           const long min = lam_params.req + lam_params.post, max = lam_params.rest != 0 ? -1 : lam_params.len();
@@ -4906,6 +4906,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const std::set<std::size_t> clo_reuse = clo_reuse_sites(sh, irep, insns);  // lambdas reused in a loop
   c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, vrest_stack_sites(iter_sites, vrest)) &&
            !iter_open_frame(c, irep, iter_sites);
+  c.owns = c.heap;
   if (!c.heap && !c.open_frame && kind != Kind::Class && iter_open_below(sh, irep)) c.open_frame = true;  // (map frames of blocks)
   if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
   for (unsigned i = 0; i < frame_regs; ++i) {
@@ -5150,6 +5151,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   for (Ctx *rc : {reg1.ctx.get(), reg2.ctx.get(), reg3.ctx.get()}) {
     rc->given = c.given;
     rc->kdict = c.kdict;
+    rc->owns = c.owns;  // (a closure made in a region owns the function's heap frame, as one made outside it)
   }
   std::vector<Region *> regions;  // the regions of this irep, in pc order
   // nested mode: one region per catch; its parent is the smallest region containing it (none: the function), and its depth the
@@ -5170,6 +5172,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
       r->ctx->given = c.given;
       r->ctx->kdict = c.kdict;
+      r->ctx->owns = c.owns;
       owned.push_back(std::move(r));
     }
     for (auto &r : owned) {
@@ -5234,6 +5237,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
       r->ctx->given = c.given;
       r->ctx->kdict = c.kdict;
+      r->ctx->owns = c.owns;
       xs.push_back(r.get());
       owned.push_back(std::move(r));
     }

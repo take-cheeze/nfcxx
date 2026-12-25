@@ -1,0 +1,1 @@
+- mrbbc runtime: a large program starts and runs faster. The method cache survives constants and definitions of other names, `Class#subclasses` and waiting autoloads no longer walk every class or name, a Hash that compares by identity has an index, and a raise finds the file names of its backtrace without walking the table.

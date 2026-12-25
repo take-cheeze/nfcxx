@@ -432,6 +432,7 @@ static MClass *class_registry = NULL;
 static MClass **class_index; /* open addressing, cix_size entries (a power of two); NULL until it is built */
 static size_t cix_size, cix_used, nclasses;
 static void class_index_add(MClass *c);
+static void subclass_forget(void);
 /* The class joins the registry, which it never leaves: registered says so without a walk (program_class). */
 static void register_class(MClass *c) {
   c->next = class_registry;
@@ -477,6 +478,7 @@ static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs);
 static int host_args_ready;
 static int host_constant(MV *dst, const char *name);
 static int autoload_private(const MClass *c, const char *name);
+static unsigned long class_frees; /* the collections that freed classes or methods */
 static long autoloads_waiting; /* the autoloads whose file waits (autoload_fire) */
 static int autoload_fire(MClass *c, const char *name);
 static MClass *host_class(const char *name);
@@ -2640,6 +2642,27 @@ RT_SHARED const char *class_name(const MV *v);
  * epoch that its entries must match: a collection (it may free an object, its ivar nodes, or a class) bumps both, and a
  * change of any method table, include list or superclass bumps the method cache's. */
 unsigned long ivar_epoch = 1, meth_epoch = 1; /* (mrbbc_rt_ivar_epoch and mrbbc_rt_meth_epoch, RT_DIRECT) */
+/* The method cache's own epoch, METH_CACHE_EPOCH(name): meth_epoch also grows with each constant, and a program that starts
+ * by defining thousands of methods and constants would look up every name again after each one. tables_epoch grows with every change
+ * that may give any name another answer, and name_epochs with a method defined under a name of that start. Both only grow,
+ * so their sum is a number that no earlier state of the two had. */
+#if MRBBC_SMALL_SYMBOLS
+#define METH_TABLES_CHANGED() ((void)meth_epoch++)
+#define METH_NAME_CHANGED(name) ((void)meth_epoch++)
+#define METH_CACHE_EPOCH(name) meth_epoch
+#else
+static unsigned long tables_epoch = 1, name_epochs[1024];
+static inline unsigned long *name_epoch(const char *name) {
+  const unsigned char *n = (const unsigned char *)name;
+  unsigned h = n[0];
+  int i;
+  for (i = 1; i < 5 && n[i - 1] != 0; i++) h = h * 37 + n[i];
+  return &name_epochs[(h ^ h >> 10) & 1023];
+}
+#define METH_TABLES_CHANGED() ((void)(meth_epoch++, tables_epoch++))
+#define METH_NAME_CHANGED(name) ((void)(meth_epoch++, ++*name_epoch(name)))
+#define METH_CACHE_EPOCH(name) (tables_epoch + *name_epoch(name))
+#endif
 typedef struct IvarCache { const void *owner; const char *name; struct MIvar *node; unsigned long epoch; } IvarCache;
 /* Where a lookup found a method: an MDef of a list (row -1), or row `row` of a run (MRun) in it. A lookup's caller gets an
  * MDef either way (hit_def): the entry itself, or the row's fields filled into the caller's buffer, which is read, never
@@ -3036,7 +3059,7 @@ static MDef *list_own(MDef **head, MDef *node) {
       m->next = r->next;
       *at = (MDef *)m;
       d = (MDef *)m;
-      meth_epoch++;
+      METH_TABLES_CHANGED();
       if ((const MDef *)r == node) return d;
     } else if (d == node) {
       return d;
@@ -3069,7 +3092,8 @@ static MDef *add_def(MDef **head, const char *name, int id, long min, long max, 
   if (name != NULL) { sym = intern(name); look = sym; }
 #endif
   MHit h;
-  meth_epoch++;
+  if (name != NULL) METH_NAME_CHANGED(name);
+  else METH_TABLES_CHANGED();
   h = find_hit(*head, name, &look);
   if (h.node != NULL && h.row < 0) {
     d = h.node;
@@ -3131,7 +3155,7 @@ static MDef *own_def(MDef **head, const char *name) {
   MHit h = find_hit(*head, name, &sym);
   MDef *d;
   if (h.row < 0) return h.node;
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   if (rom_run(h.node)) h.node = list_own(head, h.node);
 #if !MRBBC_SMALL_SYMBOLS
   if (name != NULL) id = intern(hit_name(h)); /* before gc_alloc: nothing holds d until run_cut links it */
@@ -3340,7 +3364,8 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
   MethCache *e = &meth_cache[lookup_slot(c, name, METH_CACHE_SIZE)];
   MClass *at = NULL;
   MHit h;
-  if (e->cls == c && e->epoch == meth_epoch &&
+  const unsigned long epoch = METH_CACHE_EPOCH(name);
+  if (e->cls == c && e->epoch == epoch &&
       (e->name == name
 #if !MRBBC_SMALL_SYMBOLS
        && e->exact
@@ -3350,7 +3375,7 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
     return e->hit;
   }
 #if !MRBBC_SMALL_SYMBOLS
-  if (e->cls == c && e->epoch == meth_epoch && !e->exact && e->key[0] == name[0] && strcmp(e->key, name) == 0) {
+  if (e->cls == c && e->epoch == epoch && !e->exact && e->key[0] == name[0] && strcmp(e->key, name) == 0) {
     if (where != NULL) *where = e->where;
     return e->hit;
   }
@@ -3361,7 +3386,7 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
     e->name = name;
     e->hit = h;
     e->where = at;
-    e->epoch = meth_epoch;
+    e->epoch = epoch;
 #if !MRBBC_SMALL_SYMBOLS
     e->exact = 1;
 #endif
@@ -3374,7 +3399,7 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
       e->name = name;
       e->hit = h;
       e->where = at;
-      e->epoch = meth_epoch;
+      e->epoch = epoch;
       e->exact = 0;
       memcpy(e->key, name, nlen + 1);
     }
@@ -3635,12 +3660,12 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
         r->split = (uint16_t)r->n;
       }
       r->n += (int)n;
-      meth_epoch++;
+      METH_TABLES_CHANGED();
       return;
     }
   }
   r = gc_alloc(GC_RUN, sizeof *r);
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   r->names = names;
   r->info = info;
   r->n = (int)n;
@@ -3883,7 +3908,7 @@ void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, lon
     return;
   }
   def_mutable(target, !(how == 0 || how == 2 || how == 3));
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   *at = (MDef *)(uintptr_t)r;
   for (i = 0; i < r->n; i++) set_owner(drow_read(r->names, r->info + rb * (size_t)i).w & 0x3fff, owner, kind);
 }
@@ -3967,7 +3992,7 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
     }
     if (i > from) {
       MNRun *r = gc_alloc(GC_NRUN, sizeof *r);
-      meth_epoch++;
+      METH_TABLES_CHANGED();
       r->fmt = fmt;
       r->rows = row + (size_t)from * fmt->stride;
       r->n = (int)(i - from);
@@ -4123,7 +4148,7 @@ void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
       int seen = 0;
       for (i = 0; i < cls_xr(c)->nspre && !seen; i++) seen = cls_xr(c)->spres[i] == m;
       if (!seen) cls_list_add(&cls_x(c)->spres, &cls_x(c)->nspre, m);
-      meth_epoch++;
+      METH_TABLES_CHANGED();
       {
         MV single = nil_value();
         const int mark = gc_protect(&single);
@@ -4170,7 +4195,7 @@ static int remove_def(MDef **head, const char *name) {
   MHit h = find_hit(*head, name, &sym);
   MDef **at = head;
   if (h.node == NULL) return 0;
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   if (h.row >= 0) {
     if (rom_run(h.node)) h.node = list_own(head, h.node);
     run_cut(h.node, h.row, NULL);
@@ -4271,7 +4296,7 @@ static int extends_module(const MV *v, MClass *m) {
 }
 
 static void cls_list_add(MClass ***v, long *n, MClass *m) {
-  meth_epoch++; /* an include or extend changes the method lookup */
+  METH_TABLES_CHANGED(); /* an include or extend changes the method lookup */
   /* Module lists only grow. At each power of two the next append doubles the allocation. */
   if (*n == 0 || (*n & (*n - 1)) == 0) {
     size_t ncap = *n ? (size_t)*n * 2 : 1;
@@ -4307,7 +4332,7 @@ static MClass *enumerable_module(void) {
     m->is_module = 1;
     register_class(m);
     enumerable_mod = m;
-    meth_epoch++;
+    METH_TABLES_CHANGED();
   }
   return enumerable_mod;
 }
@@ -4323,7 +4348,7 @@ static MClass *comparable_module(void) {
     m->is_module = 1;
     register_class(m);
     comparable_mod = m;
-    meth_epoch++;
+    METH_TABLES_CHANGED();
   }
   return comparable_mod;
 }
@@ -4348,7 +4373,7 @@ static MClass *own_class_slot(MClass **slot, MClass *core) {
     *slot = x;
     cls_x(x)->ext_only = 1;
   }
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   return *slot;
 }
 static int extend_ary(const MV *self, MClass *m) {
@@ -4596,14 +4621,15 @@ static MHit find_sdef_cached(MClass *c, const char *name) {
   if (name == NULL) return find_sdef_chain_hit(c, NULL);
   MethCache *e = &meth_cache[lookup_slot(&c->sdefs, name, METH_CACHE_SIZE)];
   MHit h;
-  if (e->cls == &c->sdefs && e->epoch == meth_epoch &&
+  const unsigned long epoch = METH_CACHE_EPOCH(name);
+  if (e->cls == &c->sdefs && e->epoch == epoch &&
       (e->name == name
 #if !MRBBC_SMALL_SYMBOLS
        && e->exact
 #endif
        )) return e->hit;
 #if !MRBBC_SMALL_SYMBOLS
-  if (e->cls == &c->sdefs && e->epoch == meth_epoch && !e->exact && e->key[0] == name[0] && strcmp(e->key, name) == 0)
+  if (e->cls == &c->sdefs && e->epoch == epoch && !e->exact && e->key[0] == name[0] && strcmp(e->key, name) == 0)
     return e->hit;
 #endif
   h = find_sdef_chain_hit(c, name);
@@ -4612,7 +4638,7 @@ static MHit find_sdef_cached(MClass *c, const char *name) {
     e->name = name;
     e->hit = h;
     e->where = NULL;
-    e->epoch = meth_epoch;
+    e->epoch = epoch;
 #if !MRBBC_SMALL_SYMBOLS
     e->exact = 1;
 #endif
@@ -4625,7 +4651,55 @@ static MHit find_sdef_cached(MClass *c, const char *name) {
       e->name = name;
       e->hit = h;
       e->where = NULL;
-      e->epoch = meth_epoch;
+      e->epoch = epoch;
+      e->exact = 0;
+      memcpy(e->key, name, nlen + 1);
+    }
+  }
+#endif
+  return h;
+#endif
+}
+/* the same of the class's own methods, with no superclass or module */
+static MHit find_own_cached(MClass *c, const char *name) {
+  long sym = -2;
+#ifdef MRBBC_NO_METH_CACHE
+  return find_hit(c->defs, name, &sym);
+#else
+  if (name == NULL) return find_hit(c->defs, NULL, &sym);
+  MethCache *e = &meth_cache[lookup_slot(&c->defs, name, METH_CACHE_SIZE)];
+  MHit h;
+  const unsigned long epoch = METH_CACHE_EPOCH(name);
+  if (e->cls == &c->defs && e->epoch == epoch &&
+      (e->name == name
+#if !MRBBC_SMALL_SYMBOLS
+       && e->exact
+#endif
+       )) return e->hit;
+#if !MRBBC_SMALL_SYMBOLS
+  if (e->cls == &c->defs && e->epoch == epoch && !e->exact && e->key[0] == name[0] && strcmp(e->key, name) == 0)
+    return e->hit;
+#endif
+  h = find_hit(c->defs, name, &sym);
+  if (cacheable_hit(h, name)) {
+    e->cls = &c->defs;
+    e->name = name;
+    e->hit = h;
+    e->where = NULL;
+    e->epoch = epoch;
+#if !MRBBC_SMALL_SYMBOLS
+    e->exact = 1;
+#endif
+  }
+#if !MRBBC_SMALL_SYMBOLS
+  else {
+    size_t nlen = strlen(name);
+    if (nlen < sizeof e->key) {
+      e->cls = &c->defs;
+      e->name = name;
+      e->hit = h;
+      e->where = NULL;
+      e->epoch = epoch;
       e->exact = 0;
       memcpy(e->key, name, nlen + 1);
     }
@@ -4715,7 +4789,7 @@ static void module_sub_new(MV *dst, MClass *cls) {
   c->anon = 1;
   cls_x(c)->anon_id = ++anon_class_seq;
   if (cls != builtin_cls(BC_MODULE)) cls_x(c)->modcls = cls;
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   register_class(c);
   set_obj(dst, MRBBC_CLS, c);
 }
@@ -4904,12 +4978,12 @@ static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
   /* an instance of a program subclass of Hash (`class Enum < Hash`), Array or String: the subclasses' methods, then the core's */
   core = value_core(recv);
   if (core != NULL && (d = find_sub(c, core, name, buf)) != NULL) return d;
-  if ((d = find_def(core != NULL ? core->defs : c->defs, name, buf)) != NULL) return d;
+  if ((d = hit_def(find_own_cached(core != NULL ? core : c, name), buf)) != NULL) return d;
   /* a number: a method that the program gives to Numeric, Comparable or Object under a name that is another core class's
    * (ActiveSupport's Numeric#bytes, beside String#bytes) */
-  if ((tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG || tag_of(recv) == MRBBC_FLT) && core_shape(c, name) == NULL &&
-      !object_method_name(name))
-    return find_chain(c, name, NULL, buf);
+  if ((tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG || tag_of(recv) == MRBBC_FLT) &&
+      (d = find_chain(c, name, NULL, buf)) != NULL && core_shape(c, name) == NULL && !object_method_name(name))
+    return d;
   return NULL;
 }
 
@@ -6337,7 +6411,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     c->defs = NULL;
     c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
     if (!is_module) inherit_members(c, sup);
-    meth_epoch++;
+    meth_epoch++; /* (no lookup of the new class is kept yet) */
     c->is_module = is_module;
     c->is_native = 0;
     c->consts = NULL;
@@ -6422,7 +6496,7 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
   }
   c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
   c->is_module = is_module != 0;
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   class_made = c;
   register_class(c);
   set_obj(dst, MRBBC_CLS, c);
@@ -6895,8 +6969,27 @@ void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name, const MV *path
 
 static MConst *autoload_entry(const MClass *c, const char *name) {
   MConst *e;
-  if (autoloads_waiting == 0) return NULL;
+  if (autoloads_waiting == 0 || cls_xr(c)->autoloads == NULL) return NULL;
+#if !MRBBC_SMALL_SYMBOLS
+  {
+    /* AUTOLOAD_CACHE: a list of thousands of names (Zeitwerk's of Object) is asked at each constant that the cells do not
+     * have. An entry is of the list's head, which a new name moves, and of the classes there are (class_frees). */
+    static struct { const MConst *head; MConst *e; long sym; unsigned long frees; } cache[512];
+    const MConst *head = cls_xr(c)->autoloads;
+    const long sym = intern_lookup(name);
+    const size_t at = (((uintptr_t)head >> 4) ^ (uintptr_t)sym * 31) & 511;
+    if (sym < 0) return NULL;
+    if (cache[at].head != head || cache[at].sym != sym || cache[at].frees != class_frees) {
+      cache[at].head = head;
+      cache[at].sym = sym;
+      cache[at].frees = class_frees;
+      cache[at].e = const_find_sym(cls_xr(c)->autoloads, sym);
+    }
+    e = cache[at].e;
+  }
+#else
   e = const_find_in(cls_xr(c)->autoloads, name);
+#endif
   return e != NULL && tag_of(&e->val) == MRBBC_STR ? e : NULL;
 }
 
@@ -7433,7 +7526,7 @@ void mrbbc_gem_tables(const char *const *hidden, long nhidden, const char *const
   gem_layer_names = names;
   gem_layer_tokens = tokens;
   gem_nlayers = nlayers;
-  meth_epoch++;
+  METH_TABLES_CHANGED();
 }
 /* the index of name in a table of n names sorted by strcmp, or -1 */
 static long gem_find(const char *const *v, long n, const char *name) {
@@ -9008,6 +9101,7 @@ void mrbbc_cblock_data(MV *dst, const MV *blk) {
  * use the callee makes of the block. */
 typedef char blk_rec_fits[(sizeof(GCHdr) + sizeof(Clo) <= MRBBC_BLK_REC_BYTES) ? 1 : -1];
 
+static MrbbcGCFrame *own_record(const MV *base);
 void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home) {
   GCHdr *h = rec;
   Clo *c = (Clo *)(h + 1);
@@ -9026,9 +9120,12 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
   c->home = home;
   c->stack = 1;
   /* the owner of the caller's heap frame, which a promotion's closure keeps (as mrbbc_clo_own_top sets it) */
-  if (gc_top != NULL && gcf_has_tail(gc_top) && GCF_TAIL(gc_top)->own != NULL && frame == gc_top->base) {
-    c->frame_o = GCF_TAIL(gc_top)->own;
-    c->home_o = GCF_TAIL(gc_top)->own;
+  {
+    MrbbcGCFrame *f = own_record(frame);
+    if (f != NULL) {
+      c->frame_o = GCF_TAIL(f)->own;
+      c->home_o = GCF_TAIL(f)->own;
+    }
   }
   set_obj(dst, MRBBC_BLK, c);
 }
@@ -12458,6 +12555,20 @@ static inline uint32_t *hash_codes(const MHash *h) {
   return (uint32_t *)(void *)((char *)h->idx + (size_t)h->idx_cap * (h->fl.idx32 ? sizeof(uint32_t) : sizeof(uint16_t)));
 }
 
+/* The code of a key of a Hash that compares by identity (same_value): the value's own word. The collector moves nothing. */
+#if MRBBC_GC_MMTK
+#define HASH_IDENT_INDEX 0
+#else
+#define HASH_IDENT_INDEX 1
+#endif
+static inline uint64_t ident_code(const MV *v) {
+#if MRBBC_VALUE == 16
+  return mix64((uint64_t)v->i * 31 + (uint64_t)v->tag);
+#else
+  return mix64((uint64_t)v->w);
+#endif
+}
+
 /* index keys[idx_n, len): 0 when a key has no code (the index is then off) */
 static int hash_index_sync(MHash *h) {
   long k;
@@ -12491,7 +12602,9 @@ static int hash_index_sync(MHash *h) {
   for (k = h->idx_n; k < h->len; k++) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
-    if (!key_code(&h->keys[k], &c, 0)) {
+    if (h->fl.ident) {
+      c = ident_code(&h->keys[k]);
+    } else if (!key_code(&h->keys[k], &c, 0)) {
       hash_dirty(h);
       h->fl.idx_off = 1;
       return 0;
@@ -12582,6 +12695,18 @@ static inline void hash_index_put(MHash *h) {
 RT_SHARED long hash_index(const MHash *ch, const MV *key) {
   MHash *h = (MHash *)ch;
   hash_miss.h = NULL;
+#if HASH_IDENT_INDEX
+  if (h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_ready(h)) {
+    const uint64_t c = ident_code(key);
+    const size_t m = (size_t)h->idx_cap - 1;
+    size_t i;
+    for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
+      long k = (long)idx_at(h, i) - 1;
+      if (same_value(&h->keys[k], key)) return hash_found(h, k);
+    }
+    return hash_missed(h, c);
+  }
+#endif
   if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_ready(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
@@ -16674,7 +16799,7 @@ RT_SHARED MClass *builtin_cls(int k) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->name = names[k];
   c->super = sup;
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   if (k == BC_MONITOR_MIXIN || k == BC_SIGNAL) c->is_module = 1;
   bcls[k] = c;
   if (k == BC_ENCODING) init_encodings(c);
@@ -18361,7 +18486,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         c->anon = 1;
         cls_x(c)->anon_id = ++anon_class_seq;
         cls_x(c)->kcopy = 1;
-        meth_epoch++;
+        METH_TABLES_CHANGED();
         c->next = class_registry;
         class_registry = c;
         set_obj(&r, MRBBC_CLS, c);
@@ -19240,8 +19365,9 @@ void mrbbc_str_grapheme_clusters(MV *dst, const MV *recv) {
  * constant is a NameError). */
 int mrbbc_const_defined(const char *name);
 static int object_method_name(const char *name);
+static int kernel_function_name(const char *name);
 /* Kernel's functions among Object's methods (puts, raise, ...): private, as module_function makes them */
-static int kernel_function_name(const char *key) {
+static int kernel_function_scan(const char *key) {
   static const char *const names[] = {
       "puts", "print", "p", "pp", "raise", "fail", "format", "sprintf", "printf", "putc", "loop", "lambda", "proc",
       "require", "require_relative", "load", "block_given?", "sleep", "rand", "srand", "catch", "throw", "exit", "exit!",
@@ -20488,7 +20614,7 @@ static int cmp_builtin_name(const void *a, const void *b) {
   return d != 0 ? d : strcmp(x, y);
 }
 
-static int builtin_name(const char *name) {
+static int builtin_name_scan(const char *name) {
   const char *key = name;
   return bsearch(&key, mrbbc_builtin_names, sizeof mrbbc_builtin_names / sizeof mrbbc_builtin_names[0],
                  sizeof mrbbc_builtin_names[0], cmp_builtin_name) != NULL;
@@ -20497,11 +20623,37 @@ static int builtin_name(const char *name) {
 #include "mrbbc_object_names.inc"
 
 /* a name of mrbbc_object_names: a method an instance of a plain program class may have without the program defining it */
-static int object_method_name(const char *name) {
+static int object_method_scan(const char *name) {
   const char *key = name;
   return bsearch(&key, mrbbc_object_names, sizeof mrbbc_object_names / sizeof mrbbc_object_names[0],
                  sizeof mrbbc_object_names[0], cmp_builtin_name) != NULL;
 }
+
+/* NAME_MEMO: which of the fixed tables of names have a name, kept by the name's bytes. A send whose method no cell or cache has asks
+ * these several times, and each table took a binary search or a walk. */
+#if MRBBC_SMALL_SYMBOLS
+#define NAME_KIND(name, bit, scan) scan(name)
+#else
+static struct { char key[31]; uint8_t kinds; } name_memo[1024];
+static uint8_t name_kinds(const char *name) {
+  size_t n = 0;
+  unsigned h = 0;
+  uint8_t k;
+  while (name[n] != '\0' && n < sizeof name_memo[0].key) h = h * 33 + (unsigned char)name[n++];
+  h = (h ^ h >> 10) & 1023;
+  if (n < sizeof name_memo[0].key && n > 0 && memcmp(name_memo[h].key, name, n + 1) == 0) return name_memo[h].kinds;
+  k = (uint8_t)(builtin_name_scan(name) | object_method_scan(name) << 1 | kernel_function_scan(name) << 2);
+  if (n < sizeof name_memo[0].key) {
+    memcpy(name_memo[h].key, name, n + 1);
+    name_memo[h].kinds = k;
+  }
+  return k;
+}
+#define NAME_KIND(name, bit, scan) (name_kinds(name) >> (bit) & 1)
+#endif
+static int builtin_name(const char *name) { return NAME_KIND(name, 0, builtin_name_scan); }
+static int object_method_name(const char *name) { return NAME_KIND(name, 1, object_method_scan); }
+static int kernel_function_name(const char *name) { return NAME_KIND(name, 2, kernel_function_scan); }
 
 /* a builtin class or module of the runtime (Kernel, which Object includes, is not one here: its methods are Object's) */
 static int builtin_class_p(const MClass *c) {
@@ -20968,9 +21120,17 @@ static int computed_def(const MV *recv, const char *name) {
   return d->has_proc || d->alias_owner != NULL || is_native_id(d->id);
 }
 
+/* recv's own method of a rebinder's name (Redis#eval, Socket#send): a def of the program, whose body is lowered as any other, and
+ * not the builtin that rebinds */
+static int own_plain_def(const MV *recv, const char *key) {
+  MDef buf;
+  const MDef *d = dyn_def(recv, key, &buf);
+  return d != NULL && d->id >= 0 && d->alias_owner == NULL && !d->has_proc;
+}
+
 static void static_dyn_check(const MV *recv, const char *key) {
   MDef buf;
-  if (!in_sorted(rebinders, sizeof rebinders / sizeof rebinders[0], key) &&
+  if ((!in_sorted(rebinders, sizeof rebinders / sizeof rebinders[0], key) || own_plain_def(recv, key)) &&
       (builtin_name(key) || (static_nnames > 0 && in_sorted(static_names, (size_t)static_nnames, key)) ||
        (static_nnames == 0 && sym_static_find(key) >= 0) ||
        /* a run-time accessor (`attr_accessor(*names)`): it rebinds nothing, and its variable has no static type. A method that
@@ -23043,6 +23203,7 @@ static void world_restore_main(MV *ret) {
   }
   *tail = NULL;
   class_registry = head;
+  subclass_forget();
   nclasses = 0;
   for (c = head; c != NULL; c = c->next) nclasses++;
   if (class_index != NULL) class_index_build();
@@ -23130,7 +23291,7 @@ static void world_restore_main(MV *ret) {
   world_tab = NULL;
   world_tab_n = 0;
   /* the lookup caches start again (the classes and nodes are new) */
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   ivar_epoch++;
   mrbbc_user_call((int)id, ret, call, &call[argc + 1], argc);
   mrbbc_gc_leave((MrbbcGCFrame *)&frame);
@@ -23280,10 +23441,11 @@ int mrbbc_mm_wanted(const MV *recv, const char *name) {
   /* (Object.instance_method(:is_a?) bound to it: the core method is running) */
   if (core_call_name != NULL && ptr_of(recv) == core_call_recv && basic_rooted(recv) && strcmp(core_call_name, name) == 0) return 0;
   if (basic_rooted(recv)) return !basic_object_name(name) && !(kcopy_included(obj_of(recv)->cls) && kcopy_answers(name));  /* (no Object or Kernel method: the class's method_missing, or NoMethodError) */
-  if (tag_of(recv) != MRBBC_OBJ || !plain_program_object(recv)) return 0;
-  if (object_method_name(name) && !kernel_function_name(name)) return 0;  /* (Kernel's functions are private: a call with a receiver is method_missing's) */
-  if (find_obj_sdef(recv, "method_missing", &buf) != NULL) return 1;
-  return find_chain(obj_of(recv)->cls, "method_missing", NULL, &buf) != NULL;
+  if (tag_of(recv) != MRBBC_OBJ) return 0;
+  /* (first, as most classes have none and the lookup is kept) */
+  if (find_chain(obj_of(recv)->cls, "method_missing", NULL, &buf) == NULL && find_obj_sdef(recv, "method_missing", &buf) == NULL) return 0;
+  if (!plain_program_object(recv)) return 0;
+  return !(object_method_name(name) && !kernel_function_name(name));  /* (Kernel's functions are private: a call with a receiver is method_missing's) */
 }
 
 /* the same for a self call (a private method is callable): only an instance of a class rooted at BasicObject lacks the Kernel
@@ -26853,6 +27015,78 @@ void mrbbc_blockless(MV *ret, MV *argv, long argc, const char *name) {
   mrbbc_gc_leave(&frame);
 }
 
+/* The registered classes by their superclass, for Class#subclasses (a framework asks it of class after class, and a walk of the registry
+ * each time is quadratic). A class joins the registry at its head and never leaves it: a question adds the classes before
+ * the last one seen. */
+typedef struct SubclassList { MClass *super, **v; long n, cap; } SubclassList;
+static SubclassList *subclass_tbl;
+static size_t subclass_cap, subclass_used;
+static MClass *subclass_seen;
+static SubclassList *subclass_slot(SubclassList *t, size_t cap, const MClass *c) {
+  size_t i = (size_t)(((uintptr_t)c >> 4) * (uintptr_t)2654435761u >> 7) & (cap - 1);
+  while (t[i].super != NULL && t[i].super != c) i = (i + 1) & (cap - 1);
+  return &t[i];
+}
+static void subclass_forget(void) { /* the registry was put in another order (a world image's) */
+  size_t i;
+  for (i = 0; i < subclass_cap; i++) free(subclass_tbl[i].v);
+  free(subclass_tbl);
+  subclass_tbl = NULL;
+  subclass_cap = subclass_used = 0;
+  subclass_seen = NULL;
+}
+static void subclass_add(MClass *c) {
+  SubclassList *e;
+  if (c->is_module || c->super == NULL) return;
+  if (2 * (subclass_used + 1) > subclass_cap) {
+    const size_t cap = subclass_cap != 0 ? 2 * subclass_cap : 64;
+    SubclassList *t = calloc(cap, sizeof *t);
+    size_t i;
+    if (t == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (i = 0; i < subclass_cap; i++)
+      if (subclass_tbl[i].super != NULL) *subclass_slot(t, cap, subclass_tbl[i].super) = subclass_tbl[i];
+    free(subclass_tbl);
+    subclass_tbl = t;
+    subclass_cap = cap;
+  }
+  e = subclass_slot(subclass_tbl, subclass_cap, c->super);
+  if (e->super == NULL) {
+    e->super = c->super;
+    subclass_used++;
+  }
+  if (e->n == e->cap) {
+    MClass **v = realloc(e->v, (size_t)(e->cap != 0 ? 2 * e->cap : 4) * sizeof *v);
+    if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    e->v = v;
+    e->cap = e->cap != 0 ? 2 * e->cap : 4;
+  }
+  e->v[e->n++] = c;
+}
+/* the direct subclasses of cls, the newest first (the registry's order) */
+static void subclass_list(MV *dst, const MClass *cls) {
+  MV out;
+  MClass *c;
+  long n = 0, i;
+  for (c = class_registry; c != subclass_seen && c != NULL; c = c->next) n++;
+  if (n > 0) {
+    MClass **fresh = malloc((size_t)n * sizeof *fresh);
+    if (fresh == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (i = 0, c = class_registry; i < n; i++, c = c->next) fresh[i] = c;
+    for (i = n; i-- > 0;) subclass_add(fresh[i]);
+    free(fresh);
+    subclass_seen = class_registry;
+  }
+  out = new_ary_value(0);
+  if (subclass_cap != 0) {
+    const SubclassList *e = subclass_slot(subclass_tbl, subclass_cap, cls);
+    for (i = e->n; i-- > 0;) {
+      MV v = ptr_value(MRBBC_CLS, e->v[i]);
+      mrbbc_ary_push(&out, &v);
+    }
+  }
+  rc_fput(dst, out);
+}
+
 /* the zero-argument methods with no code of their own in mrbbc_send0 */
 void mrbbc_core_named(MV *dst, const MV *recv, const char *name) {
   if (strcmp(name, "itself") == 0) {
@@ -26883,14 +27117,7 @@ void mrbbc_core_named(MV *dst, const MV *recv, const char *name) {
   }
   if (tag_of(recv) == MRBBC_CLS && !cls_of(recv)->is_module && strcmp(name, "subclasses") == 0) {
     /* the direct subclasses, the newest first (the registry's order) */
-    MV out = new_ary_value(0);
-    MClass *c;
-    for (c = class_registry; c != NULL; c = c->next)
-      if (c->super == cls_of(recv) && !c->is_module) {
-        MV v = ptr_value(MRBBC_CLS, c);
-        mrbbc_ary_push(&out, &v);
-      }
-    rc_fput(dst, out);
+    subclass_list(dst, cls_of(recv));
     return;
   }
   if (tag_of(recv) == MRBBC_FLT && strcmp(name, "next_float") == 0) { rc_fput(dst, flt_value(nextafter(flt_of(recv), HUGE_VAL))); return; }
@@ -30133,7 +30360,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   c->name = "Class";
   c->super = sup;
   inherit_members(c, sup);
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
   /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
@@ -30245,7 +30472,7 @@ void mrbbc_data_define(MV *dst, const MV *recv) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->name = "Data";
   c->super = builtin_cls(BC_DATA);
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   c->is_data = 1;
   c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
@@ -32512,7 +32739,7 @@ static MClass *host_class(const char *name) {
     c->name = own;
     c->own_name = 1;
     c->super = sup;
-    meth_epoch++;
+    METH_TABLES_CHANGED();
     register_class(c);
   }
   return c;
@@ -33050,7 +33277,7 @@ void mrbbc_struct_new(MV *dst, const MV *recv) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->name = "Struct";
   c->super = cls_of(&base);
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   c->is_struct = 1;
   c->anon = 1;
   cls_x(c)->anon_id = ++anon_class_seq;
@@ -37347,6 +37574,33 @@ void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
  * name blob above them (20 bits), and the frame's label above that (from 1: the nth NUL-terminated name after the file names
  * and the empty name that ends them; 0: none). */
 static const char *bt_blob_file(const char *blob, long k) {
+  /* (every raise asks for up to 64 of them: the places of a long blob's names, kept for the last blob) */
+  static const char *of = NULL;
+  static uint32_t *at = NULL;
+  static long n = 0;
+  if (k >= 8) {
+    if (of != blob) {
+      const char *p = blob;
+      long cap = 256, i = 0;
+      uint32_t *t = malloc((size_t)cap * sizeof *t);
+      for (; t != NULL && (*p != '\0' || i == 0); p += strlen(p) + 1) {
+        if (i == cap) {
+          uint32_t *more = realloc(t, (size_t)(cap *= 2) * sizeof *t);
+          if (more == NULL) free(t);
+          t = more;
+          if (t == NULL) break;
+        }
+        t[i++] = (uint32_t)(p - blob);
+      }
+      if (t != NULL) {
+        free(at);
+        at = t;
+        n = i;
+        of = blob;
+      }
+    }
+    if (of == blob && k < n) return blob + at[k];
+  }
   for (; k > 0; k--) blob += strlen(blob) + 1;
   return blob;
 }
@@ -37479,14 +37733,22 @@ MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n) {
   return fr;
 }
 
+/* The record of the running function whose frame is base, when that frame is on the heap; NULL when it is not. It is the innermost
+ * record, or an outer one: a rescue or ensure region runs in a function of its own, with a record of its own. */
+static MrbbcGCFrame *own_record(const MV *base) {
+  MrbbcGCFrame *f = gc_top;
+  while (f != NULL && f->base != base) f = f->prev;
+  return f != NULL && gcf_has_tail(f) && GCF_TAIL(f)->own != NULL ? f : NULL;
+}
+
 void mrbbc_clo_own_top(const MV *blk) {
   Clo *c;
+  MrbbcGCFrame *f;
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "no block given (yield)");
-  if (gc_top == NULL || !gcf_has_tail(gc_top) || GCF_TAIL(gc_top)->own == NULL) return;
   c = clo_of(blk);
-  if (c->frame != gc_top->base) return;
-  own_store(&c->frame_o, GCF_TAIL(gc_top)->own);
-  own_store(&c->home_o, GCF_TAIL(gc_top)->own);
+  if ((f = own_record(c->frame)) == NULL) return;
+  own_store(&c->frame_o, GCF_TAIL(f)->own);
+  own_store(&c->home_o, GCF_TAIL(f)->own);
 }
 
 void mrbbc_blk_enter(const MV *blk) {
@@ -37502,14 +37764,13 @@ MV *mrbbc_gc_enter_block(MrbbcGCFrame *f, long n) {
 }
 
 void mrbbc_clo_own_nested(const MV *blk, long nd) {
-  MrbbcGCFrame *f = gc_top;
+  MrbbcGCFrame *f;
   Clo *run, *c;
   long k;
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "no block given (yield)");
   if (nd < 0 || nd + 1 > MRBBC_MAX_DEPTH) mrbbc_raise("ArgumentError", "a block's disp is out of range");
-  if (f == NULL || !gcf_has_tail(f) || GCF_TAIL(f)->own == NULL || GCF_TAIL(f)->clo == NULL) return;
   c = clo_of(blk);
-  if (c->frame != f->base) return;
+  if ((f = own_record(c->frame)) == NULL || GCF_TAIL(f)->clo == NULL) return;
   run = (Clo *)GCF_TAIL(f)->clo;
   own_store(&c->frame_o, GCF_TAIL(f)->own);
   own_store(&c->home_o, run->home_o);
@@ -39179,7 +39440,7 @@ static void gc_collect(void) {
 #if !MRBBC_STABLE_LOOKUP
   if (rc_freed != freed) {
     ivar_epoch++;  /* the caches may name a freed object or node (as after a collection) */
-    meth_epoch++;
+    METH_TABLES_CHANGED();
   }
 #else
   (void)freed;
@@ -39247,7 +39508,7 @@ int mrbbc_mmtk_weak(MmtkVisit visit, void *ctx) {
   gc_runs++;
   gc_account();
   ivar_epoch++;
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   sweep();
   /* the counts of the live objects are the scan's: the list holds only the objects whose sweep frees something */
   for (k = 0; k <= GC_KIND_LIMIT; k++) {
@@ -39606,7 +39867,7 @@ static void gc_collect(void) {
   stable_freed = kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN];
 #else
   ivar_epoch++; /* the collection may free objects, ivar nodes and classes the lookup caches point to */
-  meth_epoch++;
+  METH_TABLES_CHANGED();
 #endif
 #if RC_ZCT_ON
   /* the backup: the drain's pins first (rc_pins, sorted), then the trace, which checks the drain */
@@ -39631,7 +39892,7 @@ static void gc_collect(void) {
 #endif
   sweep();
 #if MRBBC_STABLE_LOOKUP
-  if (stable_freed != kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN]) meth_epoch++;
+  if (stable_freed != kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN]) METH_TABLES_CHANGED(), class_frees++;
 #endif
 #if POOL_REBUILD_ON
   pool_rebuild();
@@ -39991,7 +40252,7 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   e = stk_layout(o);
   if (e->obj != o || e->cls != c || e->names != cell->names) {
     ivar_epoch++;
-    meth_epoch++;
+    METH_TABLES_CHANGED();
     e->obj = o;
     e->cls = c;
     e->names = cell->names;
@@ -46183,7 +46444,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         if (nested_class_value(&v, cls_of(recv), key)) {
           check_mutable(recv);
           class_remove(cls_of(&v), 1);
-          meth_epoch++;
+          METH_TABLES_CHANGED();
           rc_push_item(dst, v);
           return;
         }
@@ -47557,7 +47818,7 @@ static MClass *sys_class(const char *name) {
     c->name = sys_names[i];
     c->is_module = strcmp(name, "Thread") != 0;
     c->super = object_cls();
-    meth_epoch++;
+    METH_TABLES_CHANGED();
     register_class(c);
   }
   return c;
@@ -48969,7 +49230,7 @@ static MClass *uri_make_class(const char *name, MClass *super, int module) {
   c->name = name;
   c->is_module = module;
   c->super = module ? NULL : super;
-  meth_epoch++;
+  METH_TABLES_CHANGED();
   register_class(c);
   return c;
 }
