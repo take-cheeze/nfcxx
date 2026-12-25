@@ -876,7 +876,8 @@ What the code does, and where it deopts:
   key outside the array part, leaves the code; the interpreter runs the statement from its start and the rest of the iteration,
   and the loop is taken over again at the next one. After four of those in one entry of the loop the interpreter keeps that entry
   (`TierLoop::jit_entry_finishes`). The same rules as for any FINISH site apply: not after a call of the same statement, not in
-  the loop's own condition, not in a loop inside the loop.
+  the loop's own condition, not in a loop inside the loop. A count run refuses such a read as before: the interpreter runs the
+  statement again and counts its reads again, and the ones the code made before it left are not set against that.
 - an integer element beside a float operand: in float arithmetic whose other operand is a float local or constant (`w + a[k]`,
   `a[k] * 0.5`), an integer element is as good as a float one. The code takes either and converts the integer, as the
   interpreter converts the integer operand of such an operation. Not in a comparison, which is exact on an integer and a float.
@@ -897,7 +898,7 @@ The bitwise operators do not fail on integers, so they add no deopt and no site.
 
 **Math functions.** The functions of "Native calls" (but `math.ult`: the code has no boolean values) are operations in the machine
 code too, with the same three kinds of callee: a constant bound at load; a local, an upvalue or a global that holds the function when
-the loop is compiled; the field `math.floor` once its node has settled (`K_FIELD`, refused in a count run). A callee that is not a
+the loop is compiled; the field `math.floor` once its node has settled (`K_FIELD`). A callee that is not a
 constant is checked at every takeover (`Code::math_guards` in `entry_ok`: a binding that holds something else is a guard miss, and the
 interpreter runs the loop). A frame at `State::max_depth` is not taken over when the code has one of these (`Code::native_ops`): the
 interpreter's native call raises the stack overflow there.
@@ -916,6 +917,9 @@ interpreter's native call raises the stack overflow there.
   the context's, a float for the functions of floats, and for `min` and `max` the kind of a leaf among the arguments. A last argument
   that may be several values is refused where the function would look at the others (`min`, `max`, `log`, `atan` with one).
 - These calls are not calls for the rules below ("two calls in one statement", the order of a call's operands): their kind is known.
+- In a count run (`NFCAST_JIT_COUNT`, "JIT counts") a function read from a global or from the field stays what it was, a call
+  through the helper or a refusal: the interpreter counts the read of the global and of the field on the line of that node, and
+  the operation would not.
 
 **Counters** (`State::stats`, all zero unless the JIT is on): `jit_compiled` (loops encoded), `jit_entries` (takeovers that ran the loop
 to its end), `jit_guard_misses`, `jit_bailouts` (times compiled code handed a unit back to the interpreter: a guard miss, or a deopt, which

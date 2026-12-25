@@ -1293,6 +1293,9 @@ struct Gen {
       ~Restore() { ref = old; }
     } restore{finish_k, finish_k};
     if (!tab_ok && !finish_k) {
+      // (the interpreter runs the statement again and counts its reads again; the ones the code made before it left are not set
+      // against that here, so a count run keeps to the units whose bytes are accounted for)
+      if (count::enabled()) return failt("a table element read into a local, in a count run");
       finish_k = finish_site();
       if (!finish_k) return TY_NONE;
     }
@@ -1533,6 +1536,9 @@ struct Gen {
     Value cv;
     if (!callee_value(fv, cv)) return 0;
     if (fv.kind == TierView::K_LOCAL && (declared.count(fv.slot) || written.count(fv.slot) || reg_of.count(fv.slot))) return 0;
+    // In a count run a function read from a global or a field stays a call (through the helper, or refused, as it was): the
+    // interpreter counts the read of the global and of the field on the line of that node, which is not the code's to give.
+    if ((fv.kind == TierView::K_GLOBAL || fv.kind == TierView::K_FIELD) && count::enabled()) return 0;
     return native_math_op(cv);
   }
   std::vector<Code::MathGuard> math_guards;
@@ -1577,8 +1583,7 @@ struct Gen {
   int math_call(const TierView& v, int expect) {
     TierView fv;
     tier_view(v.kids[0], fv);
-    Value cv;
-    int op = callee_value(fv, cv) ? native_math_op(cv) : 0;
+    int op = math_op_of(v);
     if (!op) return failt("a call of a library function the code does not lower");
     std::size_t n = v.kids.size() - 1;
     // The number of arguments: the function's own, and a last argument that may be several values (a call) only where the function
@@ -1607,15 +1612,12 @@ struct Gen {
       g.name = fv.name;
       g.op = op;
       if (fv.kind == TierView::K_FIELD) {
-        // (the counts of the two reads the interpreter makes, of the global and of the field, are not the code's to give)
-        if (count::enabled()) return failt("a library function read from a table, in a count run");
         TierView ov;
         tier_view(fv.kids[0], ov);
         g.field = fv.name;
         g.name = ov.name;
       }
       math_guards.push_back(g);
-      if (fv.kind == TierView::K_GLOBAL) access(sizeof(Value), 0);  // the interpreter reads the function from the globals
     }
     native_ops = true;
     // The kind a call among the arguments is expected to give: the context's, else a float for the functions of floats.

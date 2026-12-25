@@ -971,7 +971,9 @@ static void jit_on_tables(State& S) {
 // element outside the array part, a hole, a metatable, a kind other than the one read, or a store that grows the table); TREF, refused
 // (a table element read into a local, a key that is not an integer, a table built in the loop, a number indexed). Each agrees with the
 // interpreter.
-enum TabExpect { TOK, TDEOPT, TREF, TFIN };  // TFIN: compiled, and left for the interpreter (the code need not have ended the loop)
+// TFIN: compiled, and left for the interpreter (the code need not have ended the loop). TLOK, TLDEOPT: as TOK and TDEOPT, for a loop
+// that reads an element into a local; with TFIN, these are refused in a count run (the JIT's own counters, NFCAST_JIT_COUNT).
+enum TabExpect { TOK, TDEOPT, TREF, TFIN, TLOK, TLDEOPT };
 struct TabCase {
   const char* name;
   const char* code;
@@ -1076,7 +1078,7 @@ static const TabCase tab_cases[] = {
      "local s = 0\n"
      "for i = 1, 10 do s = s + a[i] end\n"
      "return s",
-     TOK},
+     TLOK},
     {"sums, a dot product and a maximum over integer and float arrays",
      "local ai, af = {}, {}\n"
      "for i = 1, 200 do ai[i] = (i * 37) % 101 af[i] = i * 0.25 end\n"
@@ -1090,13 +1092,13 @@ static const TabCase tab_cases[] = {
      "  f = f + y / (z + 1)\n"
      "end\n"
      "return s, d, m, f",
-     TOK},
+     TLOK},
     {"an integer element beside a float operand is converted; beside an integer it stays an integer",
      "local a = {1, 2, 9007199254740993, 4, -5}\n"
      "local f, n = 0.5, 0\n"
      "for i = 1, 5 do f = f + a[i] n = n + a[i] * 3 f = f * 1.5 - a[i] / 2 end\n"
      "return f, n",
-     TOK},
+     TLOK},
     {"an element of another kind in the middle: the interpreter finishes the iteration, and the loop is taken over again",
      "local a = {}\n"
      "for i = 1, 300 do a[i] = i end\n"
@@ -1108,7 +1110,7 @@ static const TabCase tab_cases[] = {
      "  s = s + x * 0.5\n"
      "end\n"
      "return s, n",
-     TDEOPT},
+     TLDEOPT},
     {"a hole read into a local: the interpreter raises the error",
      "local a = {}\n"
      "for i = 1, 300 do a[i] = i end\n"
@@ -1116,7 +1118,7 @@ static const TabCase tab_cases[] = {
      "local s = 0\n"
      "for i = 1, 300 do s = s + a[i] end\n"
      "return s",
-     TDEOPT},
+     TLDEOPT},
     {"elements past the array part and of a table with __index, read into locals: after four the loop is the interpreter's",
      "local a = {}\n"
      "for i = 1, 100 do a[i] = i end\n"
@@ -1318,9 +1320,13 @@ static void table_cases_section(bool avail) {
     if (!avail) {
       CHECK(st.jit_compiled == 0 && st.jit_entries == 0 && st.jit_refused >= 1);
     } else {
-      switch (c.want) {
-        case TOK: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0); break;
-        case TDEOPT: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses); break;
+      TabExpect w = c.want;
+      if (nfcast::jit::count::enabled() && (w == TFIN || w == TLOK || w == TLDEOPT)) w = TREF;
+      switch (w) {
+        case TOK: case TLOK: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0); break;
+        case TDEOPT: case TLDEOPT:
+          CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses);
+          break;
         case TREF: CHECK(st.jit_refused >= 1); break;
         case TFIN: CHECK(st.jit_compiled >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses); break;
       }
@@ -1615,8 +1621,8 @@ static void math_section(bool avail) {
     std::string got = eval(S, c.code);
     const nfcast::Stats& st = S.stats;
     bool ok = got == want;
-    // (in a count run the field `math.floor` is not a callee the code takes: only the result is checked there)
-    bool counted_field = nfcast::jit::count::enabled() && !c.bind && std::strstr(c.code, "math.floor(") != nullptr;
+    // (in a count run the field `math.floor` and a global are not callees the code takes: only the result is checked there)
+    bool counted_field = nfcast::jit::count::enabled() && ((!c.bind && std::strstr(c.code, "math.floor(") != nullptr) || std::strstr(c.code, "gmin") != nullptr);
     if (avail && c.expect == COMPILED && !counted_field) ok = ok && st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0;
     if (avail && c.expect == REFUSED) ok = ok && st.jit_refused >= 1 && st.jit_entries == 0;
     if (avail && !counted_field) ok = ok && st.jit_bailouts >= c.min_bailouts;
