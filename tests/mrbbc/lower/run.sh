@@ -1287,6 +1287,37 @@ RUBY
   fi
 fi
 
+# --no-sym-names keeps the heap forms out of RAM: a class's layout is its names' indexes, those the C code names included (a
+# layout of strings gives its instances slots that no set finds), and a literal constant is a static node
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ no_sym_names_ram == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/no_sym_names_ram.rb" <<'RUBY'
+class Point
+  LIMIT = 7
+  NAMES = %w[a b].freeze
+  attr_reader :x
+
+  def initialize(x, y)
+    @x = x
+    @y = y
+  end
+
+  def sum; @x + @y + LIMIT + NAMES.size end
+end
+p Point.new(1, 2).sum
+RUBY
+  echo @x > "$work/no_sym_names_ram.names"
+  mrbc -o "$work/no_sym_names_ram.rite" "$work/no_sym_names_ram.rb" > /dev/null 2>&1
+  ir=$("$work/lower" --value="$VALUE" --no-ic --shared-dispatch --flat-dispatch --no-enter-inline --no-sym-names --keep-names="$work/no_sym_names_ram.names" "$work/no_sym_names_ram.rite" 2> /dev/null)
+  if ! grep -q '&"mrbbc_ivl_static_k"' <<< "$ir" || grep -q '&"mrbbc_ivl_static"' <<< "$ir"; then
+    echo "FAIL no_sym_names_ram: a class layout is not the indexes of its names"
+    fail=1
+  fi
+  if [ "$VALUE" != 16 ] && ! grep -q '^(global "mrbbc_crom" ' <<< "$ir"; then
+    echo "FAIL no_sym_names_ram: the constants are not static nodes"
+    fail=1
+  fi
+fi
+
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ untyped_natives_overload == $MRBBC_LOWER_ONLY ]]; then
   cat > "$work/untyped_natives_overload.txt" <<'EOF'
 Bmp	fill_rect	bmp_fill_rect_2	2	public	-
