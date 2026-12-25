@@ -1254,6 +1254,8 @@ void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind
                     const char *shadow);
 void mrbbc_dyn_attr_call(MV *ret, MV *argv, int writer);
 int mrbbc_dyn_attr_find(const MV *recv, const MV *name, long argc, int pub);
+/* (the top level of a program that computes the name of an attr_* call tells the runtime of the two bodies: mrb_lower.cpp) */
+void mrbbc_dyn_attr_ids(int rid, int wid, const char *shadow);
 void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
 void mrbbc_const_get2(MV *dst, const MV *mod, const MV *name, const MV *inherit);
 /* dst = recv.round(digits) for an Integer or a Float (n is 0 for round with no argument, and digits is then unused; else 1).
