@@ -87,11 +87,16 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 
 ## Memory
 
-An `alloc` in the entry block that only loads and stores of one size use, its address going nowhere else, becomes a temporary first
-(`promote.cpp`), with phis where they are needed; a float's bits read as an integer are a `cast`. The SSA emitter's IL has few of them, but
+The parts of an `alloc` in the entry block (a field of a structure) that only loads and stores of one size use, its address going nowhere
+else, become temporaries first (`promote.cpp`), with phis where they are needed; a float's bits read as an integer are a `cast`. The SSA emitter's IL has few of them, but
 `scripts/pathb-qbe-emit.rb`, which the other languages go through, leaves each variable in a slot: a function of the native `mrbc_rb` with
 12,385 of them had a frame of 86 KB (552 bytes with QBE), and the program ran out of stack. A function that calls `setjmp` is safe because
 the emitters pass the addresses of its slots to a call.
+
+What is left of such allocs is looked at last (`frame.cpp`): a store of bytes that nothing reads any more goes, and allocs that are in use
+at different times, from the first store that is read to the last read in the order of the blocks, share a place, the largest first. An
+aggregate that is passed or returned by value counts as read there. Not in a function that calls `setjmp`.
+`tests/mrustc/hashing.rs` went from 77 KB of text to 60 KB (QBE: 62 KB).
 
 The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
 blocks and joins, not loops. Two symbols may be names of one object (an alias). Stores to an object that nothing reads go.
@@ -215,7 +220,7 @@ QBE has no unwind tables there, and so no exceptions; here they are as elsewhere
 registers after the pushes, the lowest first. Then the frame has a compact form (`__compact_unwind`), which the assembler makes from the order of
 the directives without a look at the offsets.
 
-`cross.sh amd64_apple` is as that of `arm64_apple`; the random functions are compared with QBE's code for Linux.
+`cross.sh amd64_apple` is as that of `arm64_apple`.
 
 ## riscv64
 
@@ -318,23 +323,23 @@ there where the condition does not hold.
 
 ## Checks
 
-`tests/pathb-cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well) through both code generators,
-whose programs have to print the same. `pads.il` has the forms of the exception tables that the emitter does not write, `swap.rb` makes
-values that change places far away in a frame, and input that is not the IL has to give the line. Random signatures (`abi.rb`) are compiled by it, by QBE and by the C compiler, and each calls
+`tests/pathb-cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
+the C++ compiler says: `il-c.rb` writes their IL as C++, which runs on this machine, whatever the target is. It has the target's NaN and, for csky_fpu, 0 for
+a denormal float. `pads.il` has the forms of the exception tables that the emitter does not write, `swap.rb` makes
+values that change places far away in a frame, and input that is not the IL has to give the line. Random signatures (`abi.rb`) are compiled by it, twice, and by the C compiler, and each calls
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
-The random loops (`loops.rb`) run with four kinds of bodies, with and without `-Y` and `-F`, against QBE's scalar code: one size of elements, the same with floats
+The random loops (`loops.rb`) run with four kinds of bodies, with and without `-Y` and `-F`, against `il-c.rb`'s scalar code: one size of elements, the same with floats
 that show each rounding, bodies with several sizes, branches and steps (`mixed`), and straight-line groups over arrays that overlap (`straight`). `cases/vec-edge.ssa`
 has arrays next to pages without access, or that are only read, and indices that wrap.
 
-`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
-random functions that QBE cannot compile are counted apart.
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
 `tests/pathb-qbe` and `tests/pathb-eh-tables` run it themselves, with no QBE to fall back on; `QBE=build/qbe/qbe` runs them with that.
 
-The random functions found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
+The random functions were compared with QBE's code before, and found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
 `swap-slots.ssa`, `isel7.ssa`; `i386/slots.ssa` and `i386/ops.ssa`).
 
 ## Measured

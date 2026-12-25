@@ -1,13 +1,13 @@
 #!/bin/bash
 # tools/pathb-cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-cg.md): QBE's tests and those in cases/
-# through it; random functions (fuzz.rb), whose results have to be QBE's; random
-# signatures (abi.rb), whose callers and callees are QBE's and the C compiler's too; random loops (loops.rb), vectorized; input that is not
+# through it; random functions (fuzz.rb), whose results have to be those of the C++ that il-c.rb makes of them; random
+# signatures (abi.rb), whose callers and callees are the C compiler's too; random loops (loops.rb), vectorized; input that is not
 # the IL; and the driver's switch, NFCXX_PATHB_CODEGEN=own, with and without -g.
 #   tests/pathb-cg/run.sh   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "pathb-cg: skipped (needs x86-64 Linux)"; exit 0; }
-[ -x build/qbe/qbe ] || { echo "pathb-cg: skipped (needs scripts/setup-qbe.sh)"; exit 0; }
+. tests/pathb-cg/ref.sh
 cg=$(ruby scripts/pathb-cg.rb) || exit 1
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 jobs=${JOBS:-$(nproc)}
@@ -44,11 +44,10 @@ done
 fuzz() {
   local p=$work/f$1 opt   # (every other one with an option that changes frames, addresses or registers)
   case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-A ;; 2) opt=-V ;; 6) opt="-V $avx" ;; *) opt= ;; esac
-  ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
-    cc -w -no-pie -o "$p.q" "$p.c" "$p.q.s" -lstdc++ && cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
-  timeout 20 "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
-  timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
-  if cmp -s "$p.qo" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6; fi
+  ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" && reference "$p" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
+    cc -w -no-pie -o "$p.x" "$p.c" "$p.x.s" -lstdc++ || { echo "FAIL seed $1"; return; }
+  timeout 20 "$p.x" > "$p.xo" 2> /dev/null; echo "status $?" >> "$p.xo"
+  if cmp -s "$p.ro" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6; fi
   rm -f "$p".*
 }
 export -f fuzz
@@ -57,14 +56,11 @@ seq "$from" $((from + ${PATHB_CG_FUZZ:-200} - 1)) |
   xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"
 
-# the calling convention: the same signatures compiled by this, by QBE and by the C compiler, which call each other
+# the calling convention: the same signatures compiled by this, twice, and by the C compiler, which call each other
 abi() {
-  local p=$work/a$1 x
+  local p=$work/a$1
   ruby tests/pathb-cg/abi.rb "$1" 10 "$p" && "$work/pathb-cg" -o "$p.x1.s" "$p.il" && "$work/pathb-cg" -o "$p.x2.s" "$p.2.il" &&
-    build/qbe/qbe -o "$p.q2.s" "$p.2.il" || { echo "FAIL seed $1"; return; }
-  for x in x q; do
-    cc -O1 -w -no-pie -o "$p.$x" "$p.c" "$p.x1.s" "$p.${x}2.s" && timeout 20 "$p.$x" > "$p.o" || { echo "FAIL seed $1 ($x)"; head -5 "$p.o"; return; }
-  done
+    cc -O1 -w -no-pie -o "$p.x" "$p.c" "$p.x1.s" "$p.x2.s" && timeout 20 "$p.x" > "$p.o" || { echo "FAIL seed $1"; head -5 "$p.o"; return; }
   echo "ok seed $1"
   rm -f "$p".*
 }
@@ -72,7 +68,7 @@ export -f abi
 seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
 cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
 
-# loops of vectors: what they leave in memory has to be what QBE's scalar loops leave. Most are vectorized. With -Y: behind an
+# loops of vectors: what they leave in memory has to be what il-c.rb's scalar loops leave. Most are vectorized. With -Y: behind an
 # instruction that writes the high half of a register comes vzeroupper before a call, a return or an instruction of SSE.
 cat > "$work/dirty.awk" <<'EOF'
 /^[^ \t.#\/].*:$/ { dirty = 0 }
@@ -86,11 +82,11 @@ export as
 loops() {
   local p=$work/l$1 n opt exact= least=15   # (without -F: the bits of the scalar loop)
   case $(($1 % 8)) in 0) opt="-V -F" ;; 1) opt="-V $avx" exact=exact ;; 2) opt="-V -F $avx" ;; 3) opt=-V exact=exact ;; 4) opt=-V exact=mixed least=4 ;; 5) opt="-V $avx" exact=mixed least=4 ;; 6) opt=-V exact=straight ;; *) opt="-V $avx" exact=straight ;; esac
-  ruby tests/pathb-cg/loops.rb "$1" 40 $exact > "$p.il" && build/qbe/qbe -o "$p.q.s" "$p.il" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
-    cc -no-pie -o "$p.q" "$p.q.s" 2> "$p.w" && cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
-  timeout 20 "$p.q" > "$p.qo"; timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"; echo "status 0" >> "$p.qo"
+  ruby tests/pathb-cg/loops.rb "$1" 40 $exact > "$p.il" && reference "$p" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
+    cc -no-pie -o "$p.x" "$p.x.s" || { echo "FAIL seed $1"; return; }
+  timeout 20 "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
   n=$(grep -c 'movups %[xy]mm\|pshufd \$238\|vpmaskmov' "$p.x.s")
-  if ! cmp -s "$p.qo" "$p.xo"; then echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6
+  if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6
   elif ! awk -f "$work/dirty.awk" "$p.x.s" > "$p.w"; then echo "FAIL seed $1: no vzeroupper"; head -3 "$p.w"
   elif [ -n "$as" ] && ! "$as" -o "$p.o" "$p.x.s" 2> "$p.w"; then echo "FAIL seed $1: qbe-as"; head -3 "$p.w"
   elif [ "$n" -lt "$least" ]; then echo "FAIL seed $1: only $n vector stores and sums"
@@ -168,7 +164,7 @@ options() {
 }
 options > "$work/options" 2>&1; result "options" "$work/options"
 
-# the data is written as QBE writes it
+# the text of data
 data() {
   cat > "$work/data.il" <<'EOF'
 data $a = { w 1 -2 s_1.5, d d_-2.25, b "x\"y\n" 0 255, h -1 }
@@ -177,9 +173,8 @@ section "my.sec" "aw" data $s = { l $a+8 $"q u", z 3, z 5, b -1, z 2 }
 common data $c = align 4 { z 12 }
 thread data $u = { l -9223372036854775808 }
 EOF
-  build/qbe/qbe "$work/data.il" | grep -v GNU-stack > "$work/data.q"
   "$cg" "$work/data.il" | grep -v GNU-stack > "$work/data.x"
-  cmp "$work/data.q" "$work/data.x" && echo "ok data" || { echo "FAIL data"; diff "$work/data.q" "$work/data.x"; }
+  cmp tests/pathb-cg/data.out "$work/data.x" && echo "ok data" || { echo "FAIL data"; diff tests/pathb-cg/data.out "$work/data.x"; }
 }
 data > "$work/data" 2>&1; result "data" "$work/data"
 
@@ -225,11 +220,10 @@ pads() {
 }
 pads > "$work/pads.log" 2>&1; result "landing pads" "$work/pads.log"
 
-# what is not the IL: a message with the line, and no output. QBE takes none of it either
+# what is not the IL: a message with the line, and no output
 bad() { # LINE MESSAGE TEXT (with \n and \t)
   printf "$3" > "$work/bad.il"; rm -f "$work/bad.s"
   if "$cg" ${4-} -o "$work/bad.s" "$work/bad.il" 2> "$work/bad.err" || [ -e "$work/bad.s" ] || ! grep -q "^pathb-cg: $work/bad.il:$1: .*$2" "$work/bad.err"; then echo "FAIL $2 ($3): $(cat "$work/bad.err")"
-  elif [ -z "${QBE_TAKES-}" ] && build/qbe/qbe ${4-} "$work/bad.il" > /dev/null 2>&1; then echo "FAIL $2 ($3): QBE takes it"
   else echo "ok $2"; fi
 }
 {
@@ -243,7 +237,7 @@ bad() { # LINE MESSAGE TEXT (with \n and \t)
   bad 1 "invalid alignment" 'data $a = align 3 { w 1 }\n'
   bad 1 "unterminated string" 'data $a = { b "a }\n'
   bad 3 "undefined type :b" 'type :a = { w }\n\nfunction $f(:b %%x) {\n@s\n ret\n}\n'
-  QBE_TAKES=1 bad 5 "a value of 2 GB or more" 'type :a = align 1 { 9223372036854775807 }\ntype :b = { w, l 9223372036854775807, :a 3 }\nfunction $f(l %%x) {\n@s\n call $g(:b %%x)\n ret\n}\n'   # (a crash of its program)
+  bad 5 "a value of 2 GB or more" 'type :a = align 1 { 9223372036854775807 }\ntype :b = { w, l 9223372036854775807, :a 3 }\nfunction $f(l %%x) {\n@s\n call $g(:b %%x)\n ret\n}\n'
   bad 1 "dark types need alignment" 'type :a = { 8 }\n'
   bad 3 "unknown keyword frob" "$f"' %%b =w frob %%a\n ret %%b\n}\n'
   bad 3 "%b has no definition" "$f"' ret %%b\n}\n'

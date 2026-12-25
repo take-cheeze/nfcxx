@@ -165,7 +165,7 @@ int main(int argc, char **argv) {
       name = f.name;
       build_cfg(f);
       make_ssa(f);
-      promote(f);
+      promote(f, m.opt.ptr());
       if (m.opt.csky) soften(m, f);
       if (m.opt.words()) split_longs(m, f);
       optimize(m, f);

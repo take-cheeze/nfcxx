@@ -267,7 +267,11 @@ void make_ssa(Fn &f);
 void optimize(Module &m, Fn &f);
 
 // promote.cpp
-void promote(Fn &f);       // slots as values
+void promote(Fn &f, uint8_t ptr);       // slots as values
+
+// frame.cpp
+void frame(Module &m, Fn &f);         // the allocs that are left: dead stores, and places in the frame
+bool returnstwice(const Module &m, const Fn &f, Ref r);
 
 // long.cpp
 void split_longs(Module &m, Fn &f);   // of a 32-bit machine

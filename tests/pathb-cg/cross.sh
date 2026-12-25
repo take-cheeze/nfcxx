@@ -1,6 +1,6 @@
 #!/bin/bash
 # tools/pathb-cg for arm64 and riscv64 Linux: QBE's tests and those in cases/, random functions (fuzz.rb) whose results have to be those
-# of QBE's code for the target, random signatures (abi.rb) whose callers and callees are the C compiler's too, jump tables, and the
+# of the C++ that il-c.rb makes of them, random signatures (abi.rb) whose callers and callees are the C compiler's too, jump tables, and the
 # stack guard. On that machine, or on x86-64 with its cross compiler (aarch64-linux-gnu-gcc, riscv64-linux-gnu-gcc) and qemu.
 # arm64_apple and amd64_apple are macOS: there, or on Linux as that processor is, with clang besides (apple-cc.rb).
 # amd64_win is Windows: on x86-64 Linux with MinGW-w64's gcc (win-cc.rb) and Wine (win-run.sh).
@@ -52,19 +52,17 @@ trap finish EXIT
 echo 'int main(void) { return 0; }' > "$work/m.c"; $cc "$work/m.c" $cxx -o "$work/m" 2> /dev/null || skip "${cc%% *} has no libstdc++, or no -m32"
 case $arch in i386*) "$work/m" 2> /dev/null || skip "this system runs no 32-bit programs" ;; esac
 if [ "$arch" = amd64_win ]; then mkdir "$WINEPREFIX"; $run "$work/m" > "$work/m.log" 2>&1 || skip "Wine runs no program: $(tail -n1 "$work/m.log")"; fi   # (it makes its prefix)
-[ -x build/qbe/qbe ] || skip "needs scripts/setup-qbe.sh"
+. tests/pathb-cg/ref.sh
 tool=$(ruby scripts/pathb-cg.rb) || exit 1
 cg="$tool -t $arch"
-qbe="$repo/build/qbe/qbe -t $arch" qcc=$cc
-[ "$arch" != amd64_apple ] || [ "$(uname)" = Darwin ] || qbe="$repo/build/qbe/qbe -t amd64_sysv" qcc="${cpu}-linux-gnu-gcc -static"   # (QBE has no landing pads there; Linux has the same calls)
 jobs=${JOBS:-$(nproc 2> /dev/null || sysctl -n hw.ncpu)}
 command -v timeout > /dev/null || { timeout() { shift; "$@"; }; export -f timeout; }   # (macOS has none)
 fail=0
 result() { # NAME LOG: ok when the log has no line that starts with FAIL
   if grep -q '^FAIL' "$2"; then grep -A12 '^FAIL' "$2" | head -40; echo "FAIL $arch $1"; fail=1
-  else echo "ok $arch $1: $(grep -c '^ok' "$2") pass$(grep -c '^none' "$2" | sed -n 's/^[1-9].*/, & that QBE cannot compile/p')"; fi
+  else echo "ok $arch $1: $(grep -c '^ok' "$2") pass"; fi
 }
-export arch repo work cg qbe cc qcc cxx run
+export arch repo work cg cc cxx run
 
 part() { # the text of a test between "# >>> NAME" and "# <<<"
   sed -n "/^# >>> $1/,/^# <<</p" "$2" | sed -e '1d;$d' -e 's/^# //' -e 's/#$//'
@@ -82,20 +80,12 @@ fuzz() {
   local p=$work/f$1 opt
   case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-F ;; *) opt= ;; esac
   ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" "$arch" || { echo "FAIL seed $1"; return; }
-  if ! { $qbe -o "$p.q.s" "$p.il"; } 2> "$p.err"; then   # (rv64's emitter: no moves between spill slots, or of a constant to one, ...)
-    if grep -q "\(rv64\|csky\)/emit.c:.*\(dying\|failed\)" "$p.err"; then echo "none seed $1"; else echo "FAIL seed $1"; cat "$p.err"; fi
-    rm -f "$p".*
-    return
-  fi
   $cg $opt -o "$p.x.s" "$p.il" &&
-    $qcc -w -o "$p.q" "$p.c" "$p.q.s" $cxx && $cc -w -o "$p.x" "$p.c" "$p.x.s" $cxx || { echo "FAIL seed $1"; return; }
-  timeout 60 $run "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
-  timeout 60 $run "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
-  if cmp -s "$p.qo" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6; fi
+    reference "$p" "$arch" && $cc -w -o "$p.x" "$p.c" "$p.x.s" $cxx || { echo "FAIL seed $1"; return; }
+  timeout 60 $run "$p.x" > "$p.xo" 2> /dev/null; echo "status $?" >> "$p.xo"
+  if cmp -s "$p.ro" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6; fi
   rm -f "$p".*
 }
-# (without QBE, which has a few of the rare cases wrong: arm64's va_start behind an aggregate that is too large for the registers left,
-# rv64's floats in aggregates that take the last registers)
 abi() {
   local p=$work/a$1
   ruby tests/pathb-cg/abi.rb "$1" 10 "$p" "$arch" && $cg -o "$p.1.s" "$p.il" && $cg -o "$p.2.s" "$p.2.il" && $cc -O1 -w -o "$p" "$p.c" "$p.1.s" "$p.2.s" &&
@@ -166,9 +156,8 @@ case $arch in *_apple | arm64 | rv64) if [ -x build/pathb/cmake/bin/cpfe ]; then
   has() { grep -q "$2" "$work/$1/unit.s" && echo "ok $1 has $2" || echo "FAIL $1 has no $2"; }
   hasnt() { grep "$2" "$work/$1/unit.s" | sed "s/^/FAIL $1: /" | grep . || echo "ok $1 has no $2"; }
   case $arch in arm64 | rv64) cxx="$cxx -latomic" ;; esac
-  { case $arch in *_apple) drv own abi tests/pathb-cg/apple/abi.c; drv qbe abi tests/pathb-cg/apple/abi.c ;; esac
+  { case $arch in *_apple) drv own abi tests/pathb-cg/apple/abi.c ;; esac
     drv own unit; hasnt own "__atomic_\(load\|store\|fetch_add\|compare\)"; has own '^[.]*[lL]xjt'
-    case $arch in amd64*) ;; *) has own "__pathb_fence:" ;; esac
-    case $arch in arm64*) drv qbe unit; has qbe "__atomic_load_8"; has qbe "__atomic_store_8" ;; esac; } > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
+    case $arch in amd64*) ;; *) has own "__pathb_fence:" ;; esac } > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
 fi ;; esac
 exit $fail

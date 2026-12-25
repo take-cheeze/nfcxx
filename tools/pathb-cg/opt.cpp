@@ -1410,6 +1410,7 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
+  frame(m, f);
   count_uses(f);
 }
 

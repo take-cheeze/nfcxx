@@ -653,14 +653,6 @@ struct Sel {
     return tk.stack == rg->shadow;
   }
 
-  bool returnstwice(Ref r) {
-    if (r >= 0 || f.con[~r].sym < 0) return false;
-    std::string_view s = m.syms[f.con[~r].sym];
-    if (s.size() > 1 && s[0] == '"') s = s.substr(1, s.size() - 2);
-    for (const char *n : {"setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "savectx", "vfork", "getcontext", "__pathb_bsetjmp"})
-      if (s == n) return true;
-    return false;
-  }
   std::pair<Ref, Ref> upper{0, 0};   // ia32: a call whose result's high half is needed, and that half
   int32_t over = -1;   // the variadic arguments on the caller's stack
 
@@ -684,7 +676,7 @@ struct Sel {
           case Store: case Maskstore: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: n++; break;
           case Call:
             n++;
-            mf.twice = mf.twice || returnstwice(i.a);
+            mf.twice = mf.twice || returnstwice(m, f, i.a);
             if (int32_t t = f.calls[i.aux].rettype; t >= 0 && i.to) {
               allocs = true;
               if (!inmem(m.types[t]) || m.types[t].align <= 16) obj[i.to] = newobj(whole(m.types[t].size), m.types[t].align);
