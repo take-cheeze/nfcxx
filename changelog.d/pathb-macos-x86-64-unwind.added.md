@@ -1,0 +1,1 @@
+- Path B: exceptions on x86-64 macOS: its own code generator writes exception and unwind tables there, and `tools/qbe-as` assembles the `.cfi_*` directives into `__compact_unwind` and `__eh_frame`.

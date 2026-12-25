@@ -1,24 +1,23 @@
 #!/usr/bin/env bash
-# Lean LCNF -> Path B -> QBE end to end (tools/lean/lean_lower), for the lowered subset.
+# Lean LCNF -> Path B end to end (tools/lean/lean_lower), for the lowered subset.
 #
 # Each lower/*.lcnf is lowered to IR, emitted to QBE IL by scripts/pathb-qbe-emit.rb,
-# assembled by 3rd/qbe/qbe, linked with the runtime in tests/lean-pathb/runtime, and run:
+# compiled by tools/pathb-cg, linked with the runtime in tests/lean-pathb/runtime, and run:
 #   lower/*.lcnf      the exit status is 0 and stdout must equal the want file (stderr, where Lean prints its panics, is not compared)
 #   lower/rterr/*.lcnf  a run-time panic: exit 1 and the want line must appear on stderr.
 #   lower/err/*.lcnf   refused: lean_lower must exit 3 with "refused:" on stderr and empty stdout.
 #
-# Exit 77 (skip) when QBE or the emitter cannot run here.
+# Exit 77 (skip) when the emitter cannot run here.
 set -u
 cd "$(dirname "$0")" || exit 2
 root="$(cd ../../.. && pwd)"
 work=${TMPDIR:-/tmp}/lean-pathb-$$
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work" || exit 1
-# QBE: QBE=... wins, then build/qbe/qbe (scripts/setup-qbe.sh, what CI builds), then the submodule's own build.
-qbe=${QBE:-}
-[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
-if ! command -v ruby >/dev/null 2>&1 || [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
-  echo "SKIP tests/lean-pathb: need ruby and QBE (scripts/setup-qbe.sh, or QBE=path)"
+# The code generator: QBE=... wins, else tools/pathb-cg.
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
+if ! command -v ruby >/dev/null 2>&1 || [ ! -x "$qbe" ]; then
+  echo "SKIP tests/lean-pathb: need ruby and a code generator (scripts/pathb-cg.rb, or QBE=path)"
   exit 77
 fi
 if ! c++ -std=c++17 -Wall -Wextra -o "$work/lean_lower" "$root/tools/lean/lean_lower.cpp" "$root/tools/lean/lean_lower_main.cpp"; then

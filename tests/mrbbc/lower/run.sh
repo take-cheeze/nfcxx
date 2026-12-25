@@ -62,10 +62,8 @@ mrbc() { "${mrbc_cmd[@]}" "$MRBC" "$@"; }
 # No C mrbc fallback: a program that mrbc_rb cannot compile fails the suite, rather than being compiled by another tool.
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
 MRUBY=${MRUBY:-$root/build/mruby-tool/bin/mruby}
-# The code generator behind the emitter of QBE's IL: tools/pathb-cg, or QBE with NFCXX_PATHB_CODEGEN=qbe. An error of pathb-cg fails
-# the program (strict), which otherwise would get its function from QBE.
+# The code generator behind the emitter of QBE's IL (tools/pathb-cg)
 CODEGEN=$root/scripts/mrbbc-codegen
-export NFCXX_PATHB_CG=${NFCXX_PATHB_CG:-strict}
 # The QBE emitter: its native mrbbc build when one is built and fresh (scripts/setup-mrbbc-scripts.rb
 # --script=pathb-qbe-emit), resolved once here instead of through scripts/mrb.rb's Ruby start for every program; else
 # scripts/mrb.rb, which runs it under CRuby. The native emitter is itself an mrbbc program: the runtime settings meant for the

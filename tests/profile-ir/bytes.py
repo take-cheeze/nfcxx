@@ -18,7 +18,8 @@ KERNELS = {
     "void saxpy(": [(2 * 4 * N + 16, 4 * N, 16), (3 * 4 * N, 4 * N, 4)],
     "s += a[i * n + k] * b[k * n + j];": (2 * 8 * M**3, 0, 8),
     "c[i * n + j] = s;": (0, 8 * M**2, 8),
-    "void bytes_set(": (0, N, 1),
+    # 16 bytes at a time, and once the vector of ones; or one by one
+    "void bytes_set(": [(16, N, 16), (0, N, 1)],
     "void bulk_copy(": (8 * N, 8 * N, None),
     "void bulk_move(": (N, N, None),
     "void bulk_set(": (0, 3 * N, None),

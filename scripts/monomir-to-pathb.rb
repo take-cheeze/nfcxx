@@ -5656,6 +5656,7 @@ lower_one = lambda do |fn|
     end
     al = 1 if al == 0
     sz = 1 if sz == 0
+    sz = al = 8 if fn_item?(t)   # (its value is lowered as the function's address, which is stored here)
     al = 8 if !$borrow && t == "[u8; 8]" # a repeated byte can use a word store
     slot_lines << "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} #{sz} #{al})"
   end

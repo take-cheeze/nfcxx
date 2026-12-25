@@ -229,9 +229,9 @@ Str flakeFingerprint(const LockedFlake &f) {
 }
 
 void callFlake(const LockedFlake &f, Value &out) {
-  static Value *fn = nullptr, *fetch = nullptr;
-  if (!fn) {
-    evalText(callNix, "/", *(fn = newValue()));
+  static Root fn, fetch;
+  if (!fn.v) {
+    evalText(callNix, "/", *(fn = newValue()).v);
     fetch = newValue();
     fetch->w = tPrimOp;
     fetch->p = new PrimOp{"fetchLockedInput", 1, [](Value **a, Pos p, Value &o) {
@@ -247,6 +247,6 @@ void callFlake(const LockedFlake &f, Value &out) {
   sourceInfo(f.src, b);
   b.into(info);
   dir.mkStr(f.dir);
-  Value *args[4] = {new Value(lock), new Value(info), new Value(dir), fetch};
-  callFn(*fn, 4, args, out, 0);
+  Value *args[4] = {newValue(lock), newValue(info), newValue(dir), fetch};
+  callFn(*fn.v, 4, args, out, 0);
 }

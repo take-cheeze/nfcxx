@@ -1,0 +1,143 @@
+# Parts of an object as values (promote.cpp), and what is left in memory (frame.cpp): stores that nothing reads any more, and objects that
+# are in use at different times and share a place. An object whose address goes to a call keeps its own.
+
+type :pair = { l, l }
+type :three = { l, l, l }
+
+# a structure with fields of three sizes; one of them is read in halves as well and stays in memory
+export function l $parts(w %a, l %b) {
+@start
+	%o =l alloc8 24
+	%o4 =l add %o, 4
+	%o8 =l add %o, 8
+	%o12 =l add %o, 12
+	%o16 =l add %o, 16
+	storew %a, %o
+	storeh 40000, %o4
+	storel %b, %o8
+	storel 0, %o16
+	jnz %a, @loop, @end
+@loop
+	%n =w loadw %o
+	%s =l loadl %o16
+	%s1 =l add %s, 3
+	storel %s1, %o16
+	%n1 =w sub %n, 1
+	storew %n1, %o
+	jnz %n1, @loop, @end
+@end
+	%x =l loadsh %o4
+	%y =l loadsw %o8
+	%z =l loaduw %o12
+	%s2 =l loadl %o16
+	call $show(l %x, l %y, l %z, l %s2)
+	ret 0
+}
+
+# objects of one use after another, passed by value; the first store to each field is dead, that of half a field is not
+export function l $turns(l %a) {
+@start
+	%p =l alloc8 24
+	%q =l alloc8 24
+	%r =l alloc16 24
+	%p1 =l add %p, 8
+	%p2 =l add %p, 16
+	%q1 =l add %q, 8
+	%q2 =l add %q, 16
+	%q4 =l add %q, 4
+	%r1 =l add %r, 8
+	%r2 =l add %r, 16
+	storel 0, %p
+	storel 1, %p
+	storel %a, %p1
+	storel 2, %p2
+	%u =l call $sum(:three %p)
+	storel -1, %q
+	storew 0, %q4
+	storel %u, %q1
+	storel 5, %q2
+	%v =l call $sum(:three %q)
+	blit %q, %r, 24
+	storel %v, %r1
+	%w =l call $sum(:three %r)
+	%k =l loadl %q1
+	call $show(l %u, l %v, l %w, l %k)
+	ret 0
+}
+
+# two objects that are both in use in a loop, one from the iteration before; a third only behind it
+export function l $around(w %n) {
+@start
+	%a =l alloc8 24
+	%b =l alloc8 24
+	%c =l alloc8 24
+	%a1 =l add %a, 8
+	%a2 =l add %a, 16
+	%b1 =l add %b, 8
+	%b2 =l add %b, 16
+	storel 1, %b
+	storel 1, %b1
+	storel 1, %b2
+@loop
+	%i =w phi @start %n, @loop %i1
+	%y =l call $sum(:three %b)
+	storel %y, %a
+	storel 2, %a1
+	storel 3, %a2
+	%x =l call $sum(:three %a)
+	blit %a, %b, 24
+	storel %x, %b2
+	%i1 =w sub %i, 1
+	jnz %i1, @loop, @end
+@end
+	blit %b, %c, 24
+	%z =l call $sum(:three %c)
+	call $show(l %x, l %y, l %z, l 0)
+	ret 0
+}
+
+# an object that is returned, and one whose address a call keeps
+export function :pair $both(l %a) {
+@start
+	%o =l alloc8 16
+	%k =l alloc8 16
+	%k8 =l add %k, 8
+	%o8 =l add %o, 8
+	storel 11, %k
+	storel 12, %k8
+	call $keep(l %k)
+	storel 77, %k8
+	storel %a, %o
+	%s =l call $kept()
+	storel %s, %o8
+	ret %o
+}
+
+# >>> driver
+# #include <stdio.h>
+# typedef struct { long a, b; } pair;
+# typedef struct { long a, b, c; } three;
+# extern long parts(int, long), turns(long), around(int);
+# extern pair both(long);
+# static long *p;
+# void show(long a, long b, long c, long d) { printf("%ld %ld %ld %ld\n", a, b, c, d); }
+# long sum(three t) { return t.a * 100 + t.b * 10 + t.c; }
+# void keep(long *k) { p = k; }
+# long kept(void) { return p[0] * 100 + p[1]; }
+# int main() {
+#   parts(0, -2); parts(3, 0x123456789abcdef);
+#   turns(4);
+#   around(1); around(3);
+#   pair r = both(9);
+#   printf("%ld %ld\n", r.a, r.b);
+# }
+# <<<
+
+# >>> output
+# -25536 -2 4294967295 0
+# -25536 -1985229329 19088743 9
+# 142 429496730925 4724464038755 142
+# 11123 111 22243 0
+# 444864323 4448643 889728643 0
+# 9 1177
+# <<<

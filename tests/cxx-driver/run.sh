@@ -199,7 +199,7 @@ EOT
   check "__attribute__((target(...))) with intrinsics (gcc backend)" sh -c \
     "'$nfcxx' --backend=gcc -O2 '$tmp/src/tgt.cpp' -o '$tmp/tgt' && '$tmp/tgt'"
   # -fPIC: an atomic add and compare-exchange on an element of a global array with a run-time index (QBE wrote the
-  # address as sym(%rip, %reg, 8) for Path B, which the assembler refuses: 3rd/qbe test/atomic_index.ssa)
+  # address as sym(%rip, %reg, 8) for Path B, which the assembler refuses: tests/il/atomic_index.ssa)
   cat > "$tmp/src/atom.cpp" <<'EOT'
 #include <atomic>
 namespace { std::atomic<unsigned long long> hist[8]; std::atomic<int> flags[8]; }

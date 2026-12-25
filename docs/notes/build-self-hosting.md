@@ -11,7 +11,6 @@ Only the setup scripts reach the network, through git submodules (and, for mruby
 | --- | --- | --- |
 | `scripts/setup-edg.sh`, `scripts/setup-pathb.sh` | `3rd/edg` (`https://github.com/edgcpp/compiler`, shallow) | the submodule commit |
 | `scripts/setup-mruby.sh` | `mruby/mruby` at tag 4.0.0 (`831da26b`), shallow, into `build/mruby-tool/src` | the commit |
-| `scripts/setup-qbe.sh` | `3rd/qbe` (`take-cheeze/qbe`, a daily mirror of `c9x.me/git/qbe.git`) and `3rd/cproc` (`take-cheeze/cproc`, a fork of `michaelforney/cproc`, branch `nfcxx-asan-combined`, the pin) | the submodule commits |
 
 The EDG CMake files do not fetch anything (no `FetchContent`, `ExternalProject` or downloads). After a
 checkout with submodules initialised, the build runs without network access.
@@ -48,7 +47,6 @@ cproc) is ours to vendor.
 | Step | External tools beyond gcc/g++ and coreutils | Network |
 | --- | --- | --- |
 | `scripts/setup-edg.sh` (EDG `cpfe`, `eccp`, `edg_prelink`, `libC.a`) | cmake, ninja, git (submodule `3rd/edg`) | submodule fetch only |
-| `scripts/setup-qbe.sh` (QBE and cproc from the fork, and cproc's stage 2 in `build/cproc/stage2`) | make, patch, git (submodules `3rd/qbe`, `3rd/cproc`), libgcc and libstdc++ for the stage-2 link | submodule fetch only |
 | `scripts/setup-mruby.sh` (the mruby interpreter, a test reference only) | ruby, ninja, git, flock | one shallow fetch of `mruby/mruby` at the pinned commit |
 | `scripts/setup-pathb.sh` (Path B harness `cpfe`, `build/pathb`) | cmake, ninja, git (the `3rd/edg` submodule) | submodule fetch only |
 | `scripts/selfhost-cpfe.rb` (cpfe built by nfcxx's qbe backend, `build/selfhost/cpfe`) | ninja (reads the source list from `build/edg`), gcc/g++, after `setup-edg.sh` and `setup-qbe.sh` | none |

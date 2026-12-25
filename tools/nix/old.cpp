@@ -126,7 +126,7 @@ Value *AutoArgs::call(Value *v) {
   for (auto &x : f->formals)
     if (!x.def && !args->find(x.name)) throw Error("cannot evaluate a function that has an argument without a value ('" + symName(x.name) +
         "'): use '--arg' or '--argstr'");
-  auto *a = new Value, *r = new Value;
+  auto *a = newValue(), *r = newValue();
   b.into(*a);
   callFn(*v, *a, *r);
   return call(r);
@@ -287,7 +287,7 @@ int parseOnly(const Strs &pos) {
   return 0;
 }
 Value *fromArg(const Str &p) {
-  auto *v = new Value;
+  auto *v = newValue();
   if (O.exprs && p != "-") evalText(p, absPath("."), *v);
   else evalSource(p, *v);
   return v;

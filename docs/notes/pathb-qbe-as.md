@@ -19,13 +19,14 @@ tried again until a source changes (`build/qbe-as/qbe-as.failed`). `NFCXX_PATHB_
 
 The PHP front end (`scripts/php-build.sh`) uses it the same way, on x86-64 and arm64 Linux.
 
-Two in-process compilers use it by default, with `cc` for what it refuses:
+Two in-process compilers use it:
 
-- on x86-64, arm64 and riscv64, qbemir's inline asm (`docs/notes/qbe-mir.md`, "Inline asm"), through the library below; `QBEMIR_AS=gas` turns it off;
+- on x86-64, arm64 and riscv64, `tools/pathb-jit` ([pathb-jit.md](pathb-jit.md)), which has its sources built in, for all of its code; `cc` gets the inline asm that it refuses, or
+  all of it with `PATHB_JIT_AS=cc`;
 - on x86-64 and arm64, nfcast-rb's compiled tier (`docs/notes/nfcast-rb.md`, "The compile"): `qbe-as` and `ld -shared` in place of
-  `cc -shared`; `NFCAST_RB_AS=cc` turns it off.
+  `cc -shared`, and `cc` for what it refuses; `NFCAST_RB_AS=cc` turns it off.
 
-nfcast's loop JIT uses its encoder without text (below). The sljit and MIR tiers keep their own: the encoder is part of those libraries.
+nfcast's loop JIT uses its encoder without text (below).
 
 ## The library
 
@@ -89,8 +90,8 @@ For Windows (`coff.cpp`) the reference is MinGW's `as` 2.41. It takes `.section`
 reference to a place inside another COMDAT section (GNU as adds the offset twice).
 
 For macOS (`macho.cpp`) the reference is the assembler in LLVM's clang 18, for macOS 11. It takes what QBE's Apple targets write: sections with their types,
-`@PAGE`, `@PAGEOFF`, `@GOTPAGE`, `@TLVPPAGE` and `@GOTPCREL` operands, `.subsections_via_symbols`, `.weak_definition`, `.comm`, `.zerofill`, and on
-arm64 `.cfi_*`, as compact unwind entries and `__eh_frame`. Not: ELF directives, `.cfi_*` on x86-64 (QBE has no exceptions there), `.loc`, literal
+`@PAGE`, `@PAGEOFF`, `@GOTPAGE`, `@TLVPPAGE` and `@GOTPCREL` operands, `.subsections_via_symbols`, `.weak_definition`, `.comm`, `.zerofill`, and
+`.cfi_*`, as compact unwind entries and `__eh_frame`. Not: ELF directives, a frame on x86-64 that saves registers and has no `%rbp`, `.loc`, literal
 pools, AVX-512, and an AVX form whose operands clang exchanges. `pathb-cc.rb` leaves the unit to `cc -c` when `MACOSX_DEPLOYMENT_TARGET` is set, as
 the object names the version. No such object has run on a Mac yet: they are the same as clang's, and `ld64.lld` links them to the same files.
 
@@ -111,11 +112,11 @@ SME, symbols as immediates, LEB128 in code, and alignment after data that is not
 On i386 it takes the same instructions less those of 64-bit mode. Not: the GOT and thread-local operands (QBE's `i386` writes
 none), 16-bit code.
 
-For riscv64 it takes RV64IMAFD with the CSR instructions, the macros QBE and compilers write (`li`, `lla`, `lga`, `la.tls.ie`, `call`, `tail`, a load or
+For riscv64 it takes RV64IMAFD, and behind `.option arch, +v` (before all code) those of the V extension that vectors of integers and floats need, with the CSR instructions, the macros QBE and compilers write (`li`, `lla`, `lga`, `la.tls.ie`, `call`, `tail`, a load or
 store of a symbol), `.cfi_*` and `%hi`, `%lo`, `%pcrel_*`, `%got_pcrel_hi` and `%tprel_*`. Its objects are those of `cc -c` for `rv64gc`: the
 compressed form of an instruction where GNU as takes it, and `R_RISCV_RELAX` and `R_RISCV_ALIGN` for the linker's relaxation. With
 `-mno-relax`, and in the library (for a loader that does not relax), it has neither, as `as -mno-relax` with GNU as's own default
-`-march`. Not: compressed instructions by their names (`c.nop`), vector instructions, `.option`, `la`, `.loc`, and `.sleb128` of symbols.
+`-march`. Not: compressed instructions by their names (`c.nop`), `.option` but for `arch, +v`, `la`, `.loc`, and `.sleb128` of symbols.
 
 The parts for one architecture are `x86.cpp` and `x86-encode.h` (both x86 ones), `arm64.cpp` and `riscv64.cpp`; `parse.cpp`, `object.cpp` and `dwarf.cpp` are shared.
 
@@ -167,7 +168,7 @@ either; not starting the `cc` driver saves another 1.5 ms.
 
 ## Tests
 
-`tests/qbe-as/run.sh` compares objects with GNU as's (for arm64 and riscv64: `aarch64-linux-gnu-as` and `riscv64-linux-gnu-as` on another host) for its cases, every padding length, random sources, QBE's tests and Path
+`tests/qbe-as/run.sh` compares objects with GNU as's (for arm64 and riscv64: `aarch64-linux-gnu-as` and `riscv64-linux-gnu-as` on another host) for its cases, every padding length, random sources, what `tools/pathb-cg` makes of `tests/il`, and Path
 B's output, checks what must be refused, the library (`lib.c`, 8 threads), the encoder without text (`encode-x86.cpp`, `encode-arm64.cpp`, `encode-riscv64.cpp`: every mnemonic with random
 operands), random statements of AVX-512, LSE and SVE, right and wrong (`lines.rb`: it must take what GNU as takes, less some of SVE), random macros (`macros.rb`), random Windows sources (`coff.rb`, against `x86_64-w64-mingw32-as` when it is installed) random macOS sources (`macho.rb`, against clang 18 when it is installed), and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
 qemu-user). `scripts/qbe-as-check.rb FILE.s...` compares the two

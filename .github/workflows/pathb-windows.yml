@@ -1,27 +1,25 @@
 name: Path B Windows
 
 # Path B for Windows x64 (scripts/pathb-cc.rb --target=mingw64, docs/notes/pathb-windows.md): the Path B corpora and the nfcpoly
-# Win32 host, linked by MinGW-w64 and run under Wine. The target lives in three places, nfcxx and the 3rd/edg and 3rd/qbe
-# pins, and a pin bump has dropped its commits before, so a missing piece is a failure here (PATHB_WINDOWS_REQUIRE), not a skip.
+# Win32 host, linked by MinGW-w64 and run under Wine. The target lives in two places, nfcxx and the 3rd/edg
+# pin, and a pin bump has dropped its commits before, so a missing piece is a failure here (PATHB_WINDOWS_REQUIRE), not a skip.
 on:
   push:
     branches: [main]
     paths: &paths
       - "3rd/edg"
-      - "3rd/qbe"
       - "be/**"
       - "lib/ffi/**"
       - "lib/pathb/**"
       - "lib/poly/**"
       - "scripts/host-sys.rb"
       - "scripts/pathb-*"
-      - "scripts/qbe-*.patch"
       - "scripts/setup-pathb.sh"
-      - "scripts/setup-qbe.sh"
       - "scripts/win-predef.rb"
       - "tools/pathb-cg/**"
       - "tools/qbe-as/**"
       - "tests/cases/**"
+      - "tests/il/**"
       - "tests/pathb-cg/**"
       - "tests/pathb-qbe/**"
       - "tests/pathb-windows/**"

@@ -15,10 +15,11 @@ require "tmpdir"
 require "open3"
 require_relative "../../scripts/pathb-egraph"
 require_relative "../../scripts/pathb-ssa-qbe"
+require_relative "../../scripts/pathb-cg"
 require_relative "../pathb-egraph/check"
 require_relative "../../scripts/nfcxx-mrbbc"
 
-QBE = ENV["QBE"] || File.expand_path("../../build/qbe/qbe", __dir__)
+QBE = ENV["QBE"] || PathbCg.path
 
 # The C side of the harness's external functions (see the header comment).
 HARNESS_C = <<~C
@@ -54,7 +55,7 @@ def native_ok(arity, inputs, il, ctypes = nil)
     qbe_file = File.join(dir, "case.qbe")
     File.write(qbe_file, il)
     asm, err, st = Open3.capture3(QBE, qbe_file)
-    return [:fail, "qbe: #{err.lines.first}"] unless st.success?
+    return [:fail, "#{File.basename(QBE)}: #{err.lines.first}"] unless st.success?
 
     # the parameters' C types: each is int unless the case says otherwise (long for the 64-bit cases)
     ctypes ||= Array.new(arity, "int")

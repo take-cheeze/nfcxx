@@ -27,6 +27,7 @@ typedef struct vla_record {
   void *storage;        /* the block a VLA's slot points to */
   uintptr_t frame_marker;   /* an address in the frame of the __vla_alloc call that made the record (an integer: the
                                record outlives the frame, and only its order matters) */
+  void *moved;              /* where the program has the array instead (__vla_move) */
 } vla_record;
 
 static __thread vla_record *records;
@@ -112,8 +113,21 @@ void __vla_alloc(void *ptr, ptrdiff_t n_bytes) {
   }
   ++last;
   records[last].storage = storage;
+  records[last].moved = NULL;
   records[last].frame_marker = (uintptr_t)&here;
   *(void **)ptr = storage;
+}
+
+/* The VLA of the pointer variable at ptr is at `to` from now on: memory that the program gives back (OpenMP's `allocate`). */
+void __vla_move(void *ptr, void *to) {
+  void *slot = *(void **)ptr;
+  ptrdiff_t i = last;
+  while (i >= 0 && records[i].storage != slot) --i;
+  if (i < 0) {
+    fail("__vla_move: no VLA is allocated at this slot");
+  }
+  records[i].moved = to;
+  *(void **)ptr = to;
 }
 
 /* ptr points to the pointer variable of a VLA: free its block, and the blocks of the scopes it left. */
@@ -122,7 +136,7 @@ void __vla_dealloc(void *ptr) {
   ptrdiff_t i = last;
   for (; i >= 0; --i) {
     void *storage = records[i].storage;
-    int match = storage == slot;
+    int match = storage == slot || (records[i].moved != NULL && records[i].moved == slot);
     free(storage);
     if (match) {
       break;

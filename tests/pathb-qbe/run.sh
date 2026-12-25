@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Path B stage 3: translation validation of the IR -> QBE emitter (scripts/pathb-qbe-emit.rb, run by scripts/mrb.rb: its native build or CRuby).
 #
-# For each program: scripts/pathb-dump.rb --ir (the harness) -> scripts/pathb-qbe-emit.rb -> build/qbe/qbe ->
+# For each program: scripts/pathb-dump.rb --ir (the harness) -> scripts/pathb-qbe-emit.rb -> tools/pathb-cg ->
 # cc -c -> link with EDG's runtime the way eccp links (-L build/edg/lib -lC -lstdc++ -lgcc_s -lpthread -lm -latomic; libC.a first, so EDG's EH runtime and operator new/delete win) -> run.
 # The exit code must equal the // EXPECT: value. The gcc backend (NFCXX_BACKEND=gcc ./nfcxx) must agree with it.
 #
@@ -41,7 +41,7 @@
 # failure. Any other problem (front end, emitter error, QBE, assembler, linker, wrong exit code, gcc disagreeing
 # with EXPECT) is a failure, and the script exits 1. Needs the stage 3 harness: PATHB_CPFE and PATHB_BASE must
 # point at a build made by scripts/setup-pathb.sh (see docs/notes/pathb-stage3.md). Exit 2 when the harness or
-# the QBE binary is missing.
+# the code generator is missing.
 # The C++ and atomic libraries of the host (macOS has libc++ and no libstdc++, libgcc_s or libatomic).
 if [ "$(uname -s)" = Darwin ]; then cxx_link_libs="-lc++"; atomic_link_lib=""; else cxx_link_libs="-lstdc++ -lgcc_s"; atomic_link_lib="-latomic"; fi
 # Run-time limit for a test program: timeout(1) where the host has it (macOS does not ship it).
@@ -50,13 +50,13 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
 [ -x "$cpfe" ] || { echo "pathb-qbe: no harness at $cpfe; set PATHB_CPFE and PATHB_BASE (docs/notes/pathb-stage3.md)" >&2; exit 2; }
-qbe=${QBE:-build/qbe/qbe}
+qbe=${QBE:-$(ruby scripts/pathb-cg.rb)}   # (tools/pathb-cg, or a QBE)
 # The QBE target: PATHB_QBE_TARGET (passed to QBE with -t), else the host's, which is QBE's default. The append step takes
 # the arm64 or x86-64 helpers and the Apple or ELF forms from it (scripts/pathb-qbe-emit.rb, asm_helper).
 host_qbe_target() { ruby "$root/scripts/host-sys.rb" host_qbe_target; }
 qbe_t=(); [ -n "${PATHB_QBE_TARGET:-}" ] && qbe_t=(-t "$PATHB_QBE_TARGET")
 qbe_target=${PATHB_QBE_TARGET:-$(host_qbe_target)}
-[ -x "$qbe" ] || { echo "pathb-qbe: no QBE at $qbe; run scripts/setup-qbe.sh" >&2; exit 2; }
+[ -x "$qbe" ] || { echo "pathb-qbe: no code generator (QBE, or scripts/pathb-cg.rb)" >&2; exit 2; }
 libdir=${EDG_LIB:-$root/build/edg/lib}
 # The EH shim (lib/ehshim; exceptions thrown by libstdc++.so, std::exception_ptr) is part of every hosted program the
 # driver links, so it is part of every program linked here. Empty when it cannot be built (NFCXX_EHSHIM=0 too), and with a
@@ -160,7 +160,7 @@ run_one() {
     failed=$((failed + 1)); lines+=("FAIL     $name: emitter: $(head -1 "$tmp/$n.emit")"); return
   fi
   if ! "$qbe" ${qbe_t[@]+"${qbe_t[@]}"} "$ssa" > "$s" 2> "$tmp/$n.qbe"; then
-    failed=$((failed + 1)); lines+=("FAIL     $name: qbe rejected the emitted IL: $(head -1 "$tmp/$n.qbe")"); return
+    failed=$((failed + 1)); lines+=("FAIL     $name: $(basename "$qbe") rejected the emitted IL: $(head -1 "$tmp/$n.qbe")"); return
   fi
   # QBE has no weak linkage: .weak for the IR's (weak) definitions. Status 3: the target's assembler has no form for something
   # in the unit (an ifunc or file-scope asm on Apple), a refusal as an emitter refusal is.
@@ -278,7 +278,7 @@ run_multi() {
     if [ $rc = 3 ]; then refused=$((refused + 1)); lines+=("REFUSED  $name: $(head -1 "$tmp/$b.emit")"); return; fi
     if [ $rc != 0 ]; then failed=$((failed + 1)); lines+=("FAIL     $name: emitter: $(head -1 "$tmp/$b.emit")"); return; fi
     "$qbe" "$tmp/$b.ssa" > "$tmp/$b.s" 2> "$tmp/$b.qbe" || {
-      failed=$((failed + 1)); lines+=("FAIL     $name: qbe rejected the emitted IL: $(head -1 "$tmp/$b.qbe")"); return; }
+      failed=$((failed + 1)); lines+=("FAIL     $name: $(basename "$qbe") rejected the emitted IL: $(head -1 "$tmp/$b.qbe")"); return; }
     "$mrb" "$emit" --append-weak "$tmp/$b.ssa" "$tmp/$b.s" "$qbe_target" 2> "$tmp/$b.aw"; rc=$?
     if [ $rc = 3 ]; then refused=$((refused + 1)); lines+=("REFUSED  $name: $(head -1 "$tmp/$b.aw")"); return; fi
     if [ $rc != 0 ]; then failed=$((failed + 1)); lines+=("FAIL     $name: append-weak: $(head -1 "$tmp/$b.aw")"); return; fi

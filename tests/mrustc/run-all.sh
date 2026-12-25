@@ -2,7 +2,7 @@
 # Every suite of the Rust route: the monomir back end (scripts/mrustc-monomir.sh) and the borrow checker, JOBS at a time (default: the number of
 # processors, at most four): the mrustc job of .github/workflows/ci.yml. A suite's output is printed when it fails.
 #   tests/mrustc/run-all.sh [NAME...]     only the suites named (run-cache, check-loops, ...)
-# Needs scripts/setup-mrustc.sh, scripts/setup-qbe.sh, rustc (run-object-cache.py compares with it) and the compiled
+# Needs scripts/setup-mrustc.sh, rustc (run-object-cache.py compares with it) and the compiled
 # helpers: bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-ssa-build --script=monomir-to-pathb.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -14,7 +14,6 @@ need() { [ -x "$1" ] || { echo "run-all: no $1; run $2" >&2; missing=1; }; }
 need build/mrustc/src/bin/mrustc scripts/setup-mrustc.sh
 need build/mrustc/src/bin/mrustc-snapshot scripts/setup-mrustc-session.sh
 need build/mrustc/src/bin/mrustc-session scripts/setup-mrustc-session.sh
-need build/qbe/qbe scripts/setup-qbe.sh
 . scripts/nfcxx-mrbbc-fresh.sh
 for helper in pathb-ssa-build monomir-to-pathb; do
   nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/$helper" ||

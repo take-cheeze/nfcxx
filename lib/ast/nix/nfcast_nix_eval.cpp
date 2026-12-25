@@ -28,14 +28,14 @@ Attrs *AttrsBuilder::build() {
 
 // --- strings and contexts ---
 StrData *makeStr(std::string_view s, const Ctx *c) {
-  auto *d = (StrData *)allocBytes(sizeof(StrData) + s.size() + 1);
+  auto *d = (StrData *)allocBytes(sizeof(StrData) + s.size() + 1, memStr);
   d->len = s.size(), d->ctx = c;
   if (!s.empty()) memcpy(d->c, s.data(), s.size());
   return d;
 }
 const Ctx *makeCtx(const CtxSet &s) {
   if (s.empty()) return nullptr;
-  auto *c = (Ctx *)allocBytes(sizeof(Ctx) + s.size() * sizeof(Sym));
+  auto *c = (Ctx *)allocBytes(sizeof(Ctx) + s.size() * sizeof(Sym), memBytes);
   for (auto &e : s) c->e[c->n++] = intern(e);
   return c;
 }
@@ -269,7 +269,7 @@ void ExprAttrs::eval(Env *env, Value &o) {
   }
   if (const Attr *ov = rec ? r->find(kOverrides) : nullptr) {   // the old way to change a recursive set from inside
     Attrs *x = forceAttrs(*ov->v, ov->pos);
-    std::map<Sym, Attr> m;
+    std::map<Sym, Attr, std::less<>, GcAlloc<std::pair<const Sym, Attr>>> m;
     for (uint32_t i = 0; i < r->n; i++) m[r->a[i].name] = r->a[i];
     for (uint32_t i = 0; i < x->n; i++) {
       m[x->a[i].name] = x->a[i];

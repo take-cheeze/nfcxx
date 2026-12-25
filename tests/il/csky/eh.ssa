@@ -1,0 +1,244 @@
+# skip csky
+# Landing pads in QBE frames: exceptions thrown by C++ pass through them,
+# (run by tools/test-csky-outline.sh)
+# are caught by type in them, and run their cleanups; values live across
+# the throwing calls are there in the pads.
+
+export data $live = { w 0 }
+
+# recurse %n deep, throw at the bottom; level %k catches and returns the
+# value + 1000 * k + the levels it came back through, the others rethrow
+export
+function w $catchrec(w %n, w %x, w %k) {
+@start
+	ehtype 1 $_ZTIi
+	%z =w ceqw %n, 0
+	jnz %z, @bottom, @deeper
+@bottom
+	%r =w call $thrower(w %x)
+	ret %r
+@deeper
+	ehunwind @pad
+	%m =w sub %n, 1
+	%y =w add %x, 1
+	%r1 =w call $catchrec(w %m, w %y, w %k)
+	%r2 =w add %r1, 1
+	ret %r2
+@pad
+	ehpad 0 1
+	%e =w ehptr
+	%s =w ehsel
+	%c =w ceqw %s, 1
+	jnz %c, @catch, @resume
+@resume
+	call $_Unwind_Resume(w %e)
+	hlt
+@catch
+	ehunwind 0
+	%p =w call $__cxa_begin_catch(w %e)
+	%h =w ceqw %n, %k
+	jnz %h, @here, @again
+@here
+	ehunwind 0
+	%v =w loadw %p
+	call $__cxa_end_catch()
+	%w =w mul %n, 1000
+	%res =w add %v, %w
+	ret %res
+@again
+	ehunwind @endpad
+	call $__cxa_rethrow()
+	hlt
+@endpad
+	ehpad 1
+	%e2 =w ehptr
+	call $__cxa_end_catch()
+	jmp @resume2
+@resume2
+	call $_Unwind_Resume(w %e2)
+	hlt
+}
+
+# the same again, so that the two share code when merged
+export
+function w $catchrec2(w %n, w %x, w %k) {
+@start
+	ehtype 1 $_ZTIi
+	%z =w ceqw %n, 0
+	jnz %z, @bottom, @deeper
+@bottom
+	%r =w call $thrower(w %x)
+	ret %r
+@deeper
+	ehunwind @pad
+	%m =w sub %n, 1
+	%y =w add %x, 1
+	%r1 =w call $catchrec2(w %m, w %y, w %k)
+	%r2 =w add %r1, 1
+	ret %r2
+@pad
+	ehpad 0 1
+	%e =w ehptr
+	%s =w ehsel
+	%c =w ceqw %s, 1
+	jnz %c, @catch, @resume
+@resume
+	call $_Unwind_Resume(w %e)
+	hlt
+@catch
+	ehunwind 0
+	%p =w call $__cxa_begin_catch(w %e)
+	%h =w ceqw %n, %k
+	jnz %h, @here, @again
+@here
+	ehunwind 0
+	%v =w loadw %p
+	call $__cxa_end_catch()
+	%w =w mul %n, 1000
+	%res =w add %v, %w
+	ret %res
+@again
+	ehunwind @endpad
+	call $__cxa_rethrow()
+	hlt
+@endpad
+	ehpad 1
+	%e2 =w ehptr
+	call $__cxa_end_catch()
+	jmp @resume2
+@resume2
+	call $_Unwind_Resume(w %e2)
+	hlt
+}
+
+# two types, a cleanup, and many values live across the throwing call
+export
+function l $many(w %a, l %b, w %which) {
+@start
+	ehtype 1 $_ZTIi
+	ehtype 2 $_ZTIPKc
+	%c1 =w add %a, 1
+	%c2 =w add %a, 2
+	%c3 =w add %a, 3
+	%c4 =w add %a, 4
+	%c5 =w add %a, 5
+	%c6 =w add %a, 6
+	%c7 =w add %a, 7
+	%q =l mul %b, 3
+	%buf =w alloc4 16
+	storew %a, %buf
+	jmp @call
+@call
+	ehunwind @pad
+	call $maybe(w %which, w %c1, w %c2, w %c3, w %c4, w 9)
+	%r0 =w copy 0
+	jmp @out
+@pad
+	ehpad 1 1 2
+	%e =w ehptr
+	%s =w ehsel
+	%n =w loadw $live
+	%n2 =w add %n, 1
+	storew %n2, $live
+	%isint =w ceqw %s, 1
+	jnz %isint, @int, @notint
+@notint
+	%isstr =w ceqw %s, 2
+	jnz %isstr, @str, @other
+@other
+	call $_Unwind_Resume(w %e)
+	hlt
+@int
+	ehunwind 0
+	%p =w call $__cxa_begin_catch(w %e)
+	%r1 =w loadw %p
+	call $__cxa_end_catch()
+	jmp @out
+@str
+	ehunwind 0
+	# of a pointer type: the pointer itself
+	%p2 =w call $__cxa_begin_catch(w %e)
+	%r2 =w loadub %p2
+	call $__cxa_end_catch()
+	jmp @out
+@out
+	%r =w phi @call %r0, @int %r1, @str %r2
+	%t =w add %c1, %c2
+	%t =w add %t, %c3
+	%t =w add %t, %c4
+	%t =w add %t, %c5
+	%t =w add %t, %c6
+	%t =w add %t, %c7
+	%u =w loadw %buf
+	%t =w add %t, %u
+	%t =w add %t, %r
+	%tl =l extsw %t
+	%res =l add %tl, %q
+	ret %res
+}
+
+# and again, for the merger
+export
+function l $many2(w %a, l %b, w %which) {
+@start
+	ehtype 1 $_ZTIi
+	ehtype 2 $_ZTIPKc
+	%c1 =w add %a, 1
+	%c2 =w add %a, 2
+	%c3 =w add %a, 3
+	%c4 =w add %a, 4
+	%c5 =w add %a, 5
+	%c6 =w add %a, 6
+	%c7 =w add %a, 7
+	%q =l mul %b, 3
+	%buf =w alloc4 16
+	storew %a, %buf
+	jmp @call
+@call
+	ehunwind @pad
+	call $maybe(w %which, w %c1, w %c2, w %c3, w %c4, w 9)
+	%r0 =w copy 0
+	jmp @out
+@pad
+	ehpad 1 1 2
+	%e =w ehptr
+	%s =w ehsel
+	%n =w loadw $live
+	%n2 =w add %n, 1
+	storew %n2, $live
+	%isint =w ceqw %s, 1
+	jnz %isint, @int, @notint
+@notint
+	%isstr =w ceqw %s, 2
+	jnz %isstr, @str, @other
+@other
+	call $_Unwind_Resume(w %e)
+	hlt
+@int
+	ehunwind 0
+	%p =w call $__cxa_begin_catch(w %e)
+	%r1 =w loadw %p
+	call $__cxa_end_catch()
+	jmp @out
+@str
+	ehunwind 0
+	# of a pointer type: the pointer itself
+	%p2 =w call $__cxa_begin_catch(w %e)
+	%r2 =w loadub %p2
+	call $__cxa_end_catch()
+	jmp @out
+@out
+	%r =w phi @call %r0, @int %r1, @str %r2
+	%t =w add %c1, %c2
+	%t =w add %t, %c3
+	%t =w add %t, %c4
+	%t =w add %t, %c5
+	%t =w add %t, %c6
+	%t =w add %t, %c7
+	%u =w loadw %buf
+	%t =w add %t, %u
+	%t =w add %t, %r
+	%tl =l extsw %t
+	%res =l add %tl, %q
+	ret %res
+}

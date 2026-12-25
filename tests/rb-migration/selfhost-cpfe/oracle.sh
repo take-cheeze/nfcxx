@@ -7,7 +7,7 @@
 # directory as the cmake build. The objects are then linked by ./nfcxx, which adds libnfcxxld.a (scripts/qbe-cc) and
 # EDG's libC.a. mk_errinfo.c is a host tool, not part of cpfe, and is skipped.
 #
-# Needs build/edg (scripts/setup-edg.sh) and build/qbe, build/cproc (scripts/setup-qbe.sh).
+# Needs build/edg (scripts/setup-edg.sh).
 # Output: build/selfhost/cpfe (the link), build/selfhost/obj/*.o, logs in build/selfhost/run/<name>.log.
 # JOBS: parallel compiles (default 4).
 set -euo pipefail
@@ -18,7 +18,6 @@ out=${SELFHOST_OUT:-$root/build/selfhost}
 jobs=${JOBS:-4}
 
 [ -x "$edg/bin/cpfe" ] || { echo "selfhost-cpfe: $edg/bin/cpfe missing; run scripts/setup-edg.sh" >&2; exit 2; }
-[ -x "$root/build/qbe/qbe" ] || { echo "selfhost-cpfe: QBE missing; run scripts/setup-qbe.sh" >&2; exit 2; }
 
 # FRONT_END=<cpfe>: use that front end in place of EDG's cpfe (stage 2 passes the stage-1 cpfe). nfcxx and eccp find cpfe
 # through EDG_BUILD and build/edg/environment.sh, both with absolute paths, so $out/fe is a symlink copy of build/edg whose

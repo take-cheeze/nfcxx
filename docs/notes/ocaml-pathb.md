@@ -38,7 +38,7 @@ prog.ml --ocamlc 4.14--> prog.byte (a bytecode executable: CODE, DATA, PRIM, DBU
         --tools/ocamlbc/ocaml_lower--> IR modules (part-N.ir, producer "ocaml-4.14-bytecode")
                                      + data.c (the code array, the marshaled globals, the primitive and region tables)
                                      + trailer (the DBUG section)
-        --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly          (in parallel, one per module)
+        --scripts/pathb-qbe-emit.rb--> QBE IL --build/pathb-cg/pathb-cg--> assembly          (in parallel, one per module)
         --cc, with tools/ocamlbc/runtime/ocamlrt.c and libcamlrun.a--> prog, then the trailer appended
 ```
 
