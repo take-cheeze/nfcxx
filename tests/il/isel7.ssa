@@ -1,0 +1,59 @@
+# amd64: the conversions between floats and unsigned longs are expanded to instructions that change the flags: the branch
+# behind one cannot use those of the subtraction before it.
+
+export
+function w $f(w %g, d %c) {
+@start
+	%a =w sub 16, %g
+	%u =l dtoui %c
+	jnz %a, @yes, @no
+@yes
+	call $use(l %u)
+	ret 1
+@no
+	call $use(l %u)
+	ret 0
+}
+
+export
+function w $g(w %g, s %c) {
+@start
+	%a =w sub 16, %g
+	%u =l stoui %c
+	jnz %a, @yes, @no
+@yes
+	call $use(l %u)
+	ret 1
+@no
+	call $use(l %u)
+	ret 0
+}
+
+export
+function w $h(w %g, l %c) {
+@start
+	%a =w sub 16, %g
+	%u =d ultof %c
+	jnz %a, @yes, @no
+@yes
+	call $used(d %u)
+	ret 1
+@no
+	call $used(d %u)
+	ret 0
+}
+
+# >>> driver
+# extern int f(int, double), g(int, float), h(int, unsigned long);
+# static int bad;
+# void use(unsigned long x) { bad += x > 1; }
+# void used(double x) { bad += x > 1; }
+# int main() {
+# 	int i;
+# 	for (i = 0; i < 2; i++) {
+# 		if (f(3, i) != 1 || g(3, i) != 1 || h(3, i) != 1) return 1;
+# 		if (f(16, i) || g(16, i) || h(16, i)) return 2;
+# 	}
+# 	return bad;
+# }
+# <<<

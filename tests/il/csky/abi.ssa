@@ -1,0 +1,355 @@
+# C-SKY ABIv2 against csky-elf-gcc, both directions
+
+type :id = { w, d }
+type :fl = { s, l }
+type :c3 = { b 3 }
+type :i3 = { w 3 }
+type :big = { b 301 }
+
+data $gd = { l 81985529216486895, d d_2.5, s s_1.5, w 7 }
+
+export function l $mix(w %a, l %b, w %c, l %d, sb %e, uh %f) {
+@start
+	%x =l extsw %a
+	%x =l add %x, %b
+	%y =l extsw %c
+	%x =l add %x, %y
+	%x =l add %x, %d
+	%e1 =l extsb %e
+	%x =l add %x, %e1
+	%f1 =l extuh %f
+	%x =l add %x, %f1
+	ret %x
+}
+
+export function l $callmix() {
+@start
+	%r =l call $c_mix(w 1, l 1311768467463790320, w -3, l 81985529216486895, sb -5, uh 65000)
+	ret %r
+}
+
+export function sb $retsb(w %x) {
+@start
+	ret %x
+}
+
+export function w $callsub() {
+@start
+	%r =w call $c_sub(sb 511, ub 511, sh 98303, uh 98303)
+	%s =sb call $c_retsb(w 255)
+	%r =w add %r, %s
+	ret %r
+}
+
+export function :id $mkid(w %i, d %d) {
+@start
+	%p =w alloc4 16
+	storew %i, %p
+	%q =w add %p, 4
+	stored %d, %q
+	ret %p
+}
+
+# struct words split between r3 and the stack
+export function d $sum_split(w %a, w %b, :id %s, :fl %t, :i3 %u, :c3 %v) {
+@start
+	%i =w loadw %s
+	%p =w add %s, 4
+	%d =d loadd %p
+	%f =s loads %t
+	%p =w add %t, 4
+	%l =l loadl %p
+	%r =d swtof %a
+	%x =d swtof %b
+	%r =d add %r, %x
+	%x =d swtof %i
+	%r =d add %r, %x
+	%r =d add %r, %d
+	%x =d exts %f
+	%r =d add %r, %x
+	%x =d sltof %l
+	%r =d add %r, %x
+	%w =w loadw %u
+	%p =w add %u, 8
+	%z =w loadw %p
+	%w =w add %w, %z
+	%p =w add %v, 2
+	%z =w loadub %p
+	%w =w add %w, %z
+	%x =d swtof %w
+	%r =d add %r, %x
+	ret %r
+}
+
+export function d $call_split(w %idp, w %flp, w %i3p, w %c3p) {
+@start
+	%r =d call $c_sum_split(w 1, w 2, :id %idp, :fl %flp, :i3 %i3p, :c3 %c3p)
+	ret %r
+}
+
+export function :c3 $ret_c3(w %p) {
+@start
+	ret %p
+}
+
+export function :i3 $ret_i3(w %p) {
+@start
+	ret %p
+}
+
+# aggregate results from C: 3, 8 and 12 bytes
+export function w $call_ret() {
+@start
+	%a =:c3 call $c_ret_c3(w 10)
+	%b =:id call $c_ret_id(w 20, d d_0.5)
+	%c =:i3 call $c_ret_i3(w 30)
+	%x =w loadub %a
+	%p =w add %a, 2
+	%y =w loadub %p
+	%x =w add %x, %y
+	%y =w loadw %b
+	%x =w add %x, %y
+	%p =w add %b, 4
+	%d =d loadd %p
+	%d =d add %d, %d
+	%y =w dtosi %d
+	%x =w add %x, %y
+	%p =w add %c, 8
+	%y =w loadw %p
+	%x =w add %x, %y
+	ret %x
+}
+
+export function d $vsum(w %n, ...) {
+@start
+	%ap =w alloc4 4
+	vastart %ap
+	%r =d copy d_0
+@loop
+	%c =w csgtw %n, 0
+	jnz %c, @body, @end
+@body
+	%i =w vaarg %ap
+	%l =l vaarg %ap
+	%d =d vaarg %ap
+	%x =d swtof %i
+	%r =d add %r, %x
+	%x =d sltof %l
+	%r =d add %r, %x
+	%r =d add %r, %d
+	%n =w sub %n, 1
+	jmp @loop
+@end
+	ret %r
+}
+
+# named arguments on the stack before the variadic ones
+export function w $vlast(w %a, l %b, l %c, ...) {
+@start
+	%ap =w alloc4 4
+	vastart %ap
+	%x =w vaarg %ap
+	%y =w vaarg %ap
+	%x =w sub %x, %y
+	ret %x
+}
+
+export function d $callva() {
+@start
+	%r =d call $c_vsum(w 2, ..., w 1, l 10000000000, d d_0.25, w 2, l -3, d d_0.5)
+	ret %r
+}
+
+# a copy between buffers of unknown alignment, expanded and not
+export function $copy(w %d, w %s) {
+@start
+	%d1 =w add %d, 1
+	%s1 =w add %s, 3
+	blit %s1, %d1, 30
+	%d2 =w add %d, 40
+	blit %s, %d2, 301
+	%p =w alloc4 16
+	blit %s, %p, 16
+	%d3 =w add %d, 400
+	blit %p, %d3, 16
+	ret
+}
+
+export function :big $retbig(w %p) {
+@start
+	ret %p
+}
+
+export function w $align(w %n) {
+@start
+	%a =w alloc4 4
+	%b =w alloc16 32
+	%c =w alloc8 8
+	%d =w alloc16 %n
+	%x =w and %b, 15
+	%y =w and %d, 15
+	%z =w and %c, 7
+	storew 5, %a
+	storew 6, %b
+	storew 7, %d
+	%r =w call $c_clobber(w %b, w %d)
+	%x =w or %x, %y
+	%x =w or %x, %z
+	%y =w loadw %a
+	%x =w mul %x, 1000
+	%x =w add %x, %y
+	%y =w loadw %b
+	%x =w add %x, %y
+	%y =w loadw %d
+	%x =w add %x, %y
+	ret %x
+}
+
+# offsets past the range of ld.w
+export function w $bigframe(w %i) {
+@start
+	%a =w alloc4 40000
+	%b =w alloc4 8
+	%p =w add %a, 39996
+	storew %i, %p
+	storew 3, %b
+	%x =w loadw %p
+	%y =w loadw %b
+	%x =w add %x, %y
+	ret %x
+}
+
+export function w $ptr(w %f, w %x) {
+@start
+	%r =w call %f(w %x)
+	%q =w add $gd, 20
+	%s =w loadw %q
+	%r =w add %r, %s
+	ret %r
+}
+
+# many live values across calls, of words and longs
+export function l $pressure(w %a, l %b) {
+@start
+	%c =w add %a, 1
+	%d =w add %a, 2
+	%e =w add %a, 3
+	%f =w add %a, 4
+	%g =w add %a, 5
+	%h =w add %a, 6
+	%i =w add %a, 7
+	%j =w add %a, 8
+	%k =w mul %a, 9
+	%m =l add %b, 100
+	%n =l mul %b, %b
+	%o =l shl %b, %a
+	%r =w call $c_id(w %c)
+	%r =w add %r, %d
+	%r =w mul %r, 3
+	%r =w add %r, %e
+	%r =w call $c_id(w %r)
+	%r =w add %r, %f
+	%r =w mul %r, 3
+	%r =w add %r, %g
+	%r =w add %r, %h
+	%r =w mul %r, 3
+	%r =w add %r, %i
+	%r =w add %r, %j
+	%r =w add %r, %k
+	%x =l extsw %r
+	%x =l add %x, %m
+	%x =l add %x, %n
+	%x =l add %x, %o
+	ret %x
+}
+
+# >>> driver
+# #include <stdarg.h>
+# #include <string.h>
+# #include "rt.h"
+# int rt_failed(void);
+# typedef long long ll;
+# typedef struct { int i; double d; } id;
+# typedef struct { float f; ll l; } fl;
+# typedef struct { char c[3]; } c3;
+# typedef struct { int i[3]; } i3;
+# typedef struct { char c[301]; } big;
+# _Static_assert(sizeof(id) == 12 && sizeof(fl) == 12, "layout");
+# extern struct { ll l; double d; float f; int w; } gd;
+# ll mix(int, ll, int, ll, signed char, unsigned short);
+# ll c_mix(int a, ll b, int c, ll d, signed char e, unsigned short f) { return a + b + c + d + e + f; }
+# ll callmix(void); signed char retsb(int); int callsub(void);
+# int c_sub(signed char a, unsigned char b, short c, unsigned short d) { return a + 10 * b + 100 * c + 1000 * d; }
+# signed char c_retsb(int x) { return x; }
+# id mkid(int, double);
+# double sum_split(int, int, id, fl, i3, c3);
+# double c_sum_split(int a, int b, id s, fl t, i3 u, c3 v) { return a + b + s.i + s.d + t.f + t.l + u.i[0] + u.i[2] + (unsigned char)v.c[2]; }
+# double call_split(id *, fl *, i3 *, c3 *);
+# c3 ret_c3(c3 *); i3 ret_i3(i3 *); big retbig(big *);
+# c3 c_ret_c3(int x) { c3 r = {{x, x + 1, x + 2}}; return r; }
+# id c_ret_id(int x, double d) { id r = {x, d}; return r; }
+# i3 c_ret_i3(int x) { i3 r = {{x, x + 1, x + 2}}; return r; }
+# int call_ret(void);
+# double vsum(int, ...);
+# double c_vsum(int n, ...) {
+# 	va_list ap; double r = 0; va_start(ap, n);
+# 	while (n--) { r += va_arg(ap, int); r += va_arg(ap, ll); r += va_arg(ap, double); }
+# 	va_end(ap); return r;
+# }
+# int vlast(int, ll, ll, ...);
+# double callva(void);
+# void copy(char *, char *);
+# int align(int);
+# int c_clobber(int *p, int *q) { return *p + *q; }
+# int bigframe(int);
+# static int twice(int x) { return 2 * x; }
+# int ptr(int (*)(int), int);
+# __attribute__((noinline)) int c_id(int x) { __asm__ volatile("" ::: "r0", "r1", "r2", "r3", "r12", "r13", "memory"); return x; }
+# ll pressure(int, ll);
+# #define CHECK(e) rt_check((e), #e, 0, 1)
+# int main(void) {
+# 	CHECK(mix(1, 0x123456789abcdef0LL, -3, 0x0123456789abcdefLL, -5, 65000) == c_mix(1, 0x123456789abcdef0LL, -3, 0x0123456789abcdefLL, -5, 65000));
+# 	CHECK(callmix() == c_mix(1, 0x123456789abcdef0LL, -3, 0x0123456789abcdefLL, -5, 65000));
+# 	CHECK(retsb(511) == -1);
+# 	CHECK(callsub() == -1 + 10 * 255 + 100 * 32767 + 1000 * 32767 - 1);
+# 	id a = mkid(4, 8.5);
+# 	CHECK(a.i == 4 && a.d == 8.5);
+# 	{
+# 		id s = {3, 0.5}; fl t = {0.25f, 1000000000000LL}; i3 u = {{5, 6, 7}}; c3 v = {{1, 2, (char)200}};
+# 		double want = c_sum_split(1, 2, s, t, u, v);
+# 		CHECK(sum_split(1, 2, s, t, u, v) == want);
+# 		CHECK(call_split(&s, &t, &u, &v) == want);
+# 		c3 v2 = ret_c3(&v); CHECK(!memcmp(&v, &v2, 3));
+# 		i3 u2 = ret_i3(&u); CHECK(!memcmp(&u, &u2, 12));
+# 	}
+# 	CHECK(call_ret() == 10 + 12 + 20 + 1 + 32);
+# 	CHECK(vsum(2, 1, 10000000000LL, 0.25, 2, -3LL, 0.5) == 10000000000.75);
+# 	CHECK(vlast(1, 2, 3, 50, 8) == 42);
+# 	CHECK(callva() == 10000000000.75);
+# 	{
+# 		static char s[512], d[512]; int i;
+# 		for (i = 0; i < 512; i++) s[i] = i * 7;
+# 		copy(d, s);
+# 		CHECK(!memcmp(d + 1, s + 3, 30));
+# 		CHECK(!memcmp(d + 40, s, 301));
+# 		CHECK(!memcmp(d + 400, s, 16));
+# 		big *b = (big *)(s + 1); big r = retbig(b);
+# 		CHECK(!memcmp(&r, b, 301));
+# 	}
+# 	CHECK(align(20) == 18);
+# 	CHECK(bigframe(39) == 42);
+# 	CHECK(ptr(twice, 21) == 49);
+# 	{
+# 		int x = 5; ll b = -0x123456789LL;
+# 		int r = (x + 1) + (x + 2); r *= 3; r += x + 3; r += x + 4; r *= 3; r += x + 5; r += x + 6; r *= 3;
+# 		r += x + 7; r += x + 8; r += x * 9;
+# 		ll want = r + (b + 100) + (ll)((unsigned long long)b * b) + (ll)((unsigned long long)b << x);
+# 		CHECK(pressure(x, b) == want);
+# 	}
+# 	if (rt_failed() == 0) rt_puts("done\n");
+# 	return rt_failed() != 0;
+# }
+# <<<
+# >>> output
+# done
+# <<<

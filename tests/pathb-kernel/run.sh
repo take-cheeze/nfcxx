@@ -2,7 +2,7 @@
 # Reductions of the Linux 6.8 kernel files that nfcc's Path B backend refused (docs/notes/linux-kernel.md, "Path B"):
 # each tests/pathb-kernel/*.c is compiled with the host gcc and with `NFCXX_BACKEND=pathb nfcc -c`; both programs
 # must build, and the Path B one must exit with the status gcc's does (the oracle is gcc, not a number in the file).
-# Needs the Path B harness (scripts/setup-edg.sh, setup-qbe.sh, setup-pathb.sh).
+# Needs the Path B harness (scripts/setup-edg.sh, setup-pathb.sh).
 cd "$(dirname "$0")/../.."
 root=$PWD
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT

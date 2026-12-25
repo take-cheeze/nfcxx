@@ -1,49 +1,27 @@
 #!/bin/sh
-# The code generator of mrbbc's native builds: takes QBE's place in them (scripts/mrbbc-codegen [QBE's options] [-o FILE] FILE).
-# It runs Path B's own one (tools/pathb-cg, docs/notes/pathb-cg.md), as scripts/pathb-cc.rb does, building it when it is missing or
-# older than a source, on the hosts it has: x86-64, arm64 and riscv64 Linux and arm64 macOS. A function that pathb-cg refuses goes to
-# QBE. QBE gets everything on the other hosts and where pathb-cg cannot be built.
-#   NFCXX_PATHB_CODEGEN=qbe   QBE; =own: pathb-cg, an error when it cannot be built
-#   QBE=PATH                  the QBE that is run (default: build/qbe/qbe)
-#   --check                   only say, by the status, whether there is a code generator (builds pathb-cg)
+# The code generator of mrbbc's native builds (scripts/mrbbc-codegen [-o FILE] FILE): Path B's own one (tools/pathb-cg,
+# docs/notes/pathb-cg.md), built when it is missing or older than a source. What it does not compile is an error.
+#   QBE=PATH   another code generator with its command line
+#   --check    only say, by the status, whether there is a code generator (builds pathb-cg)
 root=$(cd "$(dirname "$0")/.." && pwd)
-qbe=${QBE:-$root/build/qbe/qbe}
-mode=${NFCXX_PATHB_CODEGEN:-}
-target=
-case $mode in
-  qbe) ;;
-  '' | own)
-    # (named: pathb-cg makes x86-64 Linux's code without it, QBE that of its own host)
-    case $(uname -sm) in
-      'Linux x86_64') target=amd64_sysv ;;
-      'Linux aarch64') target=arm64 ;;
-      'Linux riscv64') target=rv64 ;;
-      'Darwin arm64') target=arm64_apple ;;
-      *) [ "$mode" = own ] && { echo "mrbbc-codegen: tools/pathb-cg does not have this host ($(uname -sm))" >&2; exit 1; } ;;
-    esac ;;
-  *) echo "mrbbc-codegen: NFCXX_PATHB_CODEGEN=$mode: own or qbe" >&2; exit 2 ;;
+case ${NFCXX_PATHB_CODEGEN:-} in
+  '' | own) ;;   # (it chose between pathb-cg and QBE)
+  *) echo "mrbbc-codegen: NFCXX_PATHB_CODEGEN=$NFCXX_PATHB_CODEGEN: tools/pathb-cg is the only code generator, there is no QBE" >&2; exit 2 ;;
 esac
+exe=${QBE:-$root/build/pathb-cg/pathb-cg}
 
-# whether FILE is there and no source is newer
+# whether the executable is there and no source is newer
 fresh() {
-  [ -f "$1" ] || return 1
+  [ -f "$exe" ] || return 1
   for src in "$root"/tools/pathb-cg/*.cpp "$root"/tools/pathb-cg/*.h; do
-    [ "$src" -nt "$1" ] && return 1
+    [ "$src" -nt "$exe" ] && return 1
   done
   return 0
 }
-if [ -n "$target" ]; then
-  exe=$root/build/pathb-cg/pathb-cg
-  if ! fresh "$exe"; then
-    # a build that failed is not tried again until a source changes
-    { [ "$mode" != own ] && fresh "$exe.failed"; } || CXX=c++ "${RUBY:-ruby}" "$root/scripts/pathb-cg.rb" --quiet >&2
-  fi
-  if fresh "$exe"; then
-    [ "${1:-}" = --check ] && exit 0
-    exec "$exe" "--qbe=$qbe" -t "$target" "$@"
-  fi
-  [ "$mode" = own ] && { echo "mrbbc-codegen: tools/pathb-cg cannot be built (scripts/pathb-cg.rb)" >&2; exit 1; }
+if [ -n "${QBE:-}" ]; then
+  [ -x "$exe" ] || { echo "mrbbc-codegen: no code generator at $exe (QBE)" >&2; exit 1; }
+elif ! fresh; then
+  CXX=c++ "${RUBY:-ruby}" "$root/scripts/pathb-cg.rb" --quiet >&2 || exit 1
 fi
-[ -x "$qbe" ] || { echo "mrbbc-codegen: no QBE at $qbe (scripts/setup-qbe.sh)" >&2; exit 1; }
 [ "${1:-}" = --check ] && exit 0
-exec "$qbe" "$@"
+exec "$exe" "$@"

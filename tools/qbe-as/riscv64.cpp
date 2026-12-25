@@ -1,4 +1,4 @@
-// riscv64 instructions (RV64IMAFD, Zicsr, Zifencei), with the expansions GNU as gives its macros. With Asm::rvc what cc -c makes
+// riscv64 instructions (RV64IMAFD, Zicsr, Zifencei, and of V what vectors of integers and floats need), with the expansions GNU as gives its macros. With Asm::rvc what cc -c makes
 // for rv64gc: compressed instructions, and relocations for a linker that relaxes. Without it neither: `as -mno-relax`'s for its
 // default -march.
 #include "qbe-as.h"
@@ -6,7 +6,10 @@
 
 using namespace qbeas::riscv64;
 
-const char *riscv_arch(bool rvc) {
+const char *riscv_arch(bool rvc, bool rvv) {
+#define VECTORS "_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0"
+	if (rvv)
+		return rvc ? "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_v1p0_zicsr2p0_zifencei2p0_zmmul1p0" VECTORS : "rv64i2p0_m2p0_a2p0_f2p0_d2p0_v1p0_zmmul1p0" VECTORS;
 	return rvc ? "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zmmul1p0" : "rv64i2p0_m2p0_a2p0_f2p0_d2p0_zmmul1p0";
 }
 
@@ -101,6 +104,8 @@ int fpr(std::string_view n) {
 	}
 }
 
+int vr(std::string_view n) { return n.empty() || n[0] != 'v' ? -1 : number(n.substr(1), 31); }
+
 struct Text { // the operands in the source, for Encoder
 	Asm &as;
 	std::string_view name;
@@ -117,10 +122,10 @@ struct Text { // the operands in the source, for Encoder
 		return as.name();
 	}
 
-	bool try_reg(uint32_t &r, bool fp = false) {
+	bool try_reg(uint32_t &r, int kind = 0) {
 		as.ws();
 		const char *p = as.p;
-		int k = fp ? fpr(as.name()) : gpr(as.name());
+		int k = kind == 2 ? vr(as.name()) : kind ? fpr(as.name()) : gpr(as.name());
 		if (k < 0) {
 			as.p = p;
 			return false;
@@ -333,6 +338,8 @@ void Asm::riscv_instruction(std::string_view n) {
 	auto it = table().t.find(std::string(n));
 	if (it == table().t.end())
 		refuse("instruction not supported: " + std::string(n));
+	if (it->second.form >= F_VSET && !rvv)
+		refuse("a vector instruction without .option arch, +v: " + std::string(n));
 	Text in(*this, n);
 	Encoder<Text>(in).run(it->second);
 }

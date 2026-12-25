@@ -7,7 +7,7 @@ not 51 distinct papers. Filenames retain standard, paper and page/anchor so
 multiple rows for the same paper remain separate. Probes are independently
 written; upstream examples are not copied.
 
-Build with `scripts/setup-edg.sh`, `scripts/setup-qbe.sh` and
+Build with `scripts/setup-edg.sh` and
 `scripts/setup-pathb.sh`. Scripts use the repository's mruby interpreter
 (`scripts/mrb.rb`, bootstrapped on demand). GNU `timeout` is required. Then run:
 

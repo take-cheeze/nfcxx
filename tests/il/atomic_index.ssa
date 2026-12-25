@@ -1,0 +1,46 @@
+# a locked add and a compare-and-exchange on an element of a global array with a register index: the address is
+# $tab + 8*%i, which amd64 cannot write as $tab(%rip, %i, 8) (rip-relative addressing takes no index register), so
+# the isel puts the symbol's address in a register first (std::atomic<long> tab[4]; tab[i].fetch_add(...) under -fPIC)
+data $tab = { l 0, l 0, l 0, l 0 }
+
+export function l $bump(l %i, l %d) {
+@start
+	%o =l mul %i, 8
+	%p =l add $tab, %o
+	%old =l xadd %p, %d
+	ret %old
+}
+
+export function l $cas(l %i, l %e, l %d) {
+@start
+	%o =l mul %i, 8
+	%p =l add $tab, %o
+	%h =l cmpxchg0 %p, %e
+	%old =l cmpxchg1 %h, %d
+	ret %old
+}
+
+export function w $main() {
+@start
+	%r1 =l call $bump(l 2, l 5)       # old 0, tab[2] = 5
+	%c1 =w ceql %r1, 0
+	%r2 =l call $bump(l 2, l 3)       # old 5, tab[2] = 8
+	%c2 =w ceql %r2, 5
+	%r3 =l call $cas(l 2, l 8, l 20)  # success: old 8, tab[2] = 20
+	%c3 =w ceql %r3, 8
+	%r4 =l call $cas(l 3, l 1, l 7)   # failure: old 0, tab[3] stays 0
+	%c4 =w ceql %r4, 0
+	%v =l loadl $tab
+	%v2p =l add $tab, 16
+	%v2 =l loadl %v2p
+	%c5 =w ceql %v2, 20
+	%c6 =w ceql %v, 0
+	%a1 =w and %c1, %c2
+	%a2 =w and %c3, %c4
+	%a3 =w and %c5, %c6
+	%a4 =w and %a1, %a2
+	%a5 =w and %a3, %a4
+	%r =w xor %a5, 1
+	ret %r
+}
+

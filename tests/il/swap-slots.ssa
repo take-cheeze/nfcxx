@@ -1,0 +1,478 @@
+# Twenty values, more than there are registers, that change places in pairs in a loop: some of the exchanges are of two
+# spilled ones.
+
+export function d $fd(l %p) {
+@start
+	%q0 =l add %p, 0
+	%a0 =d loadd %q0
+	%q1 =l add %p, 8
+	%a1 =d loadd %q1
+	%q2 =l add %p, 16
+	%a2 =d loadd %q2
+	%q3 =l add %p, 24
+	%a3 =d loadd %q3
+	%q4 =l add %p, 32
+	%a4 =d loadd %q4
+	%q5 =l add %p, 40
+	%a5 =d loadd %q5
+	%q6 =l add %p, 48
+	%a6 =d loadd %q6
+	%q7 =l add %p, 56
+	%a7 =d loadd %q7
+	%q8 =l add %p, 64
+	%a8 =d loadd %q8
+	%q9 =l add %p, 72
+	%a9 =d loadd %q9
+	%q10 =l add %p, 80
+	%a10 =d loadd %q10
+	%q11 =l add %p, 88
+	%a11 =d loadd %q11
+	%q12 =l add %p, 96
+	%a12 =d loadd %q12
+	%q13 =l add %p, 104
+	%a13 =d loadd %q13
+	%q14 =l add %p, 112
+	%a14 =d loadd %q14
+	%q15 =l add %p, 120
+	%a15 =d loadd %q15
+	%q16 =l add %p, 128
+	%a16 =d loadd %q16
+	%q17 =l add %p, 136
+	%a17 =d loadd %q17
+	%q18 =l add %p, 144
+	%a18 =d loadd %q18
+	%q19 =l add %p, 152
+	%a19 =d loadd %q19
+@loop
+	%i =w phi @start 0, @loop %i1
+	%x0 =d phi @start %a0, @loop %x1
+	%x1 =d phi @start %a1, @loop %x0
+	%x2 =d phi @start %a2, @loop %x3
+	%x3 =d phi @start %a3, @loop %x2
+	%x4 =d phi @start %a4, @loop %x5
+	%x5 =d phi @start %a5, @loop %x4
+	%x6 =d phi @start %a6, @loop %x7
+	%x7 =d phi @start %a7, @loop %x6
+	%x8 =d phi @start %a8, @loop %x9
+	%x9 =d phi @start %a9, @loop %x8
+	%x10 =d phi @start %a10, @loop %x11
+	%x11 =d phi @start %a11, @loop %x10
+	%x12 =d phi @start %a12, @loop %x13
+	%x13 =d phi @start %a13, @loop %x12
+	%x14 =d phi @start %a14, @loop %x15
+	%x15 =d phi @start %a15, @loop %x14
+	%x16 =d phi @start %a16, @loop %x17
+	%x17 =d phi @start %a17, @loop %x16
+	%x18 =d phi @start %a18, @loop %x19
+	%x19 =d phi @start %a19, @loop %x18
+	%s0 =d phi @start d_0, @loop %s
+	%t =d mul %s0, d_2
+	%s =d add %t, %x0
+	%i1 =w add %i, 1
+	%c =w csltw %i1, 5
+	jnz %c, @loop, @end
+@end
+	%u0 =d mul %s, d_2
+	%v0 =d add %u0, %x0
+	%u1 =d mul %v0, d_2
+	%v1 =d add %u1, %x1
+	%u2 =d mul %v1, d_2
+	%v2 =d add %u2, %x2
+	%u3 =d mul %v2, d_2
+	%v3 =d add %u3, %x3
+	%u4 =d mul %v3, d_2
+	%v4 =d add %u4, %x4
+	%u5 =d mul %v4, d_2
+	%v5 =d add %u5, %x5
+	%u6 =d mul %v5, d_2
+	%v6 =d add %u6, %x6
+	%u7 =d mul %v6, d_2
+	%v7 =d add %u7, %x7
+	%u8 =d mul %v7, d_2
+	%v8 =d add %u8, %x8
+	%u9 =d mul %v8, d_2
+	%v9 =d add %u9, %x9
+	%u10 =d mul %v9, d_2
+	%v10 =d add %u10, %x10
+	%u11 =d mul %v10, d_2
+	%v11 =d add %u11, %x11
+	%u12 =d mul %v11, d_2
+	%v12 =d add %u12, %x12
+	%u13 =d mul %v12, d_2
+	%v13 =d add %u13, %x13
+	%u14 =d mul %v13, d_2
+	%v14 =d add %u14, %x14
+	%u15 =d mul %v14, d_2
+	%v15 =d add %u15, %x15
+	%u16 =d mul %v15, d_2
+	%v16 =d add %u16, %x16
+	%u17 =d mul %v16, d_2
+	%v17 =d add %u17, %x17
+	%u18 =d mul %v17, d_2
+	%v18 =d add %u18, %x18
+	%u19 =d mul %v18, d_2
+	%v19 =d add %u19, %x19
+	ret %v19
+}
+
+
+export function l $fl(l %p) {
+@start
+	%q0 =l add %p, 0
+	%a0 =l loadl %q0
+	%q1 =l add %p, 8
+	%a1 =l loadl %q1
+	%q2 =l add %p, 16
+	%a2 =l loadl %q2
+	%q3 =l add %p, 24
+	%a3 =l loadl %q3
+	%q4 =l add %p, 32
+	%a4 =l loadl %q4
+	%q5 =l add %p, 40
+	%a5 =l loadl %q5
+	%q6 =l add %p, 48
+	%a6 =l loadl %q6
+	%q7 =l add %p, 56
+	%a7 =l loadl %q7
+	%q8 =l add %p, 64
+	%a8 =l loadl %q8
+	%q9 =l add %p, 72
+	%a9 =l loadl %q9
+	%q10 =l add %p, 80
+	%a10 =l loadl %q10
+	%q11 =l add %p, 88
+	%a11 =l loadl %q11
+	%q12 =l add %p, 96
+	%a12 =l loadl %q12
+	%q13 =l add %p, 104
+	%a13 =l loadl %q13
+	%q14 =l add %p, 112
+	%a14 =l loadl %q14
+	%q15 =l add %p, 120
+	%a15 =l loadl %q15
+	%q16 =l add %p, 128
+	%a16 =l loadl %q16
+	%q17 =l add %p, 136
+	%a17 =l loadl %q17
+	%q18 =l add %p, 144
+	%a18 =l loadl %q18
+	%q19 =l add %p, 152
+	%a19 =l loadl %q19
+@loop
+	%i =w phi @start 0, @loop %i1
+	%x0 =l phi @start %a0, @loop %x1
+	%x1 =l phi @start %a1, @loop %x0
+	%x2 =l phi @start %a2, @loop %x3
+	%x3 =l phi @start %a3, @loop %x2
+	%x4 =l phi @start %a4, @loop %x5
+	%x5 =l phi @start %a5, @loop %x4
+	%x6 =l phi @start %a6, @loop %x7
+	%x7 =l phi @start %a7, @loop %x6
+	%x8 =l phi @start %a8, @loop %x9
+	%x9 =l phi @start %a9, @loop %x8
+	%x10 =l phi @start %a10, @loop %x11
+	%x11 =l phi @start %a11, @loop %x10
+	%x12 =l phi @start %a12, @loop %x13
+	%x13 =l phi @start %a13, @loop %x12
+	%x14 =l phi @start %a14, @loop %x15
+	%x15 =l phi @start %a15, @loop %x14
+	%x16 =l phi @start %a16, @loop %x17
+	%x17 =l phi @start %a17, @loop %x16
+	%x18 =l phi @start %a18, @loop %x19
+	%x19 =l phi @start %a19, @loop %x18
+	%s0 =l phi @start 0, @loop %s
+	%t =l mul %s0, 2
+	%s =l add %t, %x0
+	%i1 =w add %i, 1
+	%c =w csltw %i1, 5
+	jnz %c, @loop, @end
+@end
+	%u0 =l mul %s, 2
+	%v0 =l add %u0, %x0
+	%u1 =l mul %v0, 2
+	%v1 =l add %u1, %x1
+	%u2 =l mul %v1, 2
+	%v2 =l add %u2, %x2
+	%u3 =l mul %v2, 2
+	%v3 =l add %u3, %x3
+	%u4 =l mul %v3, 2
+	%v4 =l add %u4, %x4
+	%u5 =l mul %v4, 2
+	%v5 =l add %u5, %x5
+	%u6 =l mul %v5, 2
+	%v6 =l add %u6, %x6
+	%u7 =l mul %v6, 2
+	%v7 =l add %u7, %x7
+	%u8 =l mul %v7, 2
+	%v8 =l add %u8, %x8
+	%u9 =l mul %v8, 2
+	%v9 =l add %u9, %x9
+	%u10 =l mul %v9, 2
+	%v10 =l add %u10, %x10
+	%u11 =l mul %v10, 2
+	%v11 =l add %u11, %x11
+	%u12 =l mul %v11, 2
+	%v12 =l add %u12, %x12
+	%u13 =l mul %v12, 2
+	%v13 =l add %u13, %x13
+	%u14 =l mul %v13, 2
+	%v14 =l add %u14, %x14
+	%u15 =l mul %v14, 2
+	%v15 =l add %u15, %x15
+	%u16 =l mul %v15, 2
+	%v16 =l add %u16, %x16
+	%u17 =l mul %v16, 2
+	%v17 =l add %u17, %x17
+	%u18 =l mul %v17, 2
+	%v18 =l add %u18, %x18
+	%u19 =l mul %v18, 2
+	%v19 =l add %u19, %x19
+	ret %v19
+}
+
+
+export function s $fs(l %p) {
+@start
+	%q0 =l add %p, 0
+	%a0 =s loads %q0
+	%q1 =l add %p, 4
+	%a1 =s loads %q1
+	%q2 =l add %p, 8
+	%a2 =s loads %q2
+	%q3 =l add %p, 12
+	%a3 =s loads %q3
+	%q4 =l add %p, 16
+	%a4 =s loads %q4
+	%q5 =l add %p, 20
+	%a5 =s loads %q5
+	%q6 =l add %p, 24
+	%a6 =s loads %q6
+	%q7 =l add %p, 28
+	%a7 =s loads %q7
+	%q8 =l add %p, 32
+	%a8 =s loads %q8
+	%q9 =l add %p, 36
+	%a9 =s loads %q9
+	%q10 =l add %p, 40
+	%a10 =s loads %q10
+	%q11 =l add %p, 44
+	%a11 =s loads %q11
+	%q12 =l add %p, 48
+	%a12 =s loads %q12
+	%q13 =l add %p, 52
+	%a13 =s loads %q13
+	%q14 =l add %p, 56
+	%a14 =s loads %q14
+	%q15 =l add %p, 60
+	%a15 =s loads %q15
+	%q16 =l add %p, 64
+	%a16 =s loads %q16
+	%q17 =l add %p, 68
+	%a17 =s loads %q17
+	%q18 =l add %p, 72
+	%a18 =s loads %q18
+	%q19 =l add %p, 76
+	%a19 =s loads %q19
+@loop
+	%i =w phi @start 0, @loop %i1
+	%x0 =s phi @start %a0, @loop %x1
+	%x1 =s phi @start %a1, @loop %x0
+	%x2 =s phi @start %a2, @loop %x3
+	%x3 =s phi @start %a3, @loop %x2
+	%x4 =s phi @start %a4, @loop %x5
+	%x5 =s phi @start %a5, @loop %x4
+	%x6 =s phi @start %a6, @loop %x7
+	%x7 =s phi @start %a7, @loop %x6
+	%x8 =s phi @start %a8, @loop %x9
+	%x9 =s phi @start %a9, @loop %x8
+	%x10 =s phi @start %a10, @loop %x11
+	%x11 =s phi @start %a11, @loop %x10
+	%x12 =s phi @start %a12, @loop %x13
+	%x13 =s phi @start %a13, @loop %x12
+	%x14 =s phi @start %a14, @loop %x15
+	%x15 =s phi @start %a15, @loop %x14
+	%x16 =s phi @start %a16, @loop %x17
+	%x17 =s phi @start %a17, @loop %x16
+	%x18 =s phi @start %a18, @loop %x19
+	%x19 =s phi @start %a19, @loop %x18
+	%s0 =s phi @start s_0, @loop %s
+	%t =s mul %s0, s_2
+	%s =s add %t, %x0
+	%i1 =w add %i, 1
+	%c =w csltw %i1, 5
+	jnz %c, @loop, @end
+@end
+	%u0 =s mul %s, s_2
+	%v0 =s add %u0, %x0
+	%u1 =s mul %v0, s_2
+	%v1 =s add %u1, %x1
+	%u2 =s mul %v1, s_2
+	%v2 =s add %u2, %x2
+	%u3 =s mul %v2, s_2
+	%v3 =s add %u3, %x3
+	%u4 =s mul %v3, s_2
+	%v4 =s add %u4, %x4
+	%u5 =s mul %v4, s_2
+	%v5 =s add %u5, %x5
+	%u6 =s mul %v5, s_2
+	%v6 =s add %u6, %x6
+	%u7 =s mul %v6, s_2
+	%v7 =s add %u7, %x7
+	%u8 =s mul %v7, s_2
+	%v8 =s add %u8, %x8
+	%u9 =s mul %v8, s_2
+	%v9 =s add %u9, %x9
+	%u10 =s mul %v9, s_2
+	%v10 =s add %u10, %x10
+	%u11 =s mul %v10, s_2
+	%v11 =s add %u11, %x11
+	%u12 =s mul %v11, s_2
+	%v12 =s add %u12, %x12
+	%u13 =s mul %v12, s_2
+	%v13 =s add %u13, %x13
+	%u14 =s mul %v13, s_2
+	%v14 =s add %u14, %x14
+	%u15 =s mul %v14, s_2
+	%v15 =s add %u15, %x15
+	%u16 =s mul %v15, s_2
+	%v16 =s add %u16, %x16
+	%u17 =s mul %v16, s_2
+	%v17 =s add %u17, %x17
+	%u18 =s mul %v17, s_2
+	%v18 =s add %u18, %x18
+	%u19 =s mul %v18, s_2
+	%v19 =s add %u19, %x19
+	ret %v19
+}
+
+
+export function w $fw(l %p) {
+@start
+	%q0 =l add %p, 0
+	%a0 =w loadw %q0
+	%q1 =l add %p, 4
+	%a1 =w loadw %q1
+	%q2 =l add %p, 8
+	%a2 =w loadw %q2
+	%q3 =l add %p, 12
+	%a3 =w loadw %q3
+	%q4 =l add %p, 16
+	%a4 =w loadw %q4
+	%q5 =l add %p, 20
+	%a5 =w loadw %q5
+	%q6 =l add %p, 24
+	%a6 =w loadw %q6
+	%q7 =l add %p, 28
+	%a7 =w loadw %q7
+	%q8 =l add %p, 32
+	%a8 =w loadw %q8
+	%q9 =l add %p, 36
+	%a9 =w loadw %q9
+	%q10 =l add %p, 40
+	%a10 =w loadw %q10
+	%q11 =l add %p, 44
+	%a11 =w loadw %q11
+	%q12 =l add %p, 48
+	%a12 =w loadw %q12
+	%q13 =l add %p, 52
+	%a13 =w loadw %q13
+	%q14 =l add %p, 56
+	%a14 =w loadw %q14
+	%q15 =l add %p, 60
+	%a15 =w loadw %q15
+	%q16 =l add %p, 64
+	%a16 =w loadw %q16
+	%q17 =l add %p, 68
+	%a17 =w loadw %q17
+	%q18 =l add %p, 72
+	%a18 =w loadw %q18
+	%q19 =l add %p, 76
+	%a19 =w loadw %q19
+@loop
+	%i =w phi @start 0, @loop %i1
+	%x0 =w phi @start %a0, @loop %x1
+	%x1 =w phi @start %a1, @loop %x0
+	%x2 =w phi @start %a2, @loop %x3
+	%x3 =w phi @start %a3, @loop %x2
+	%x4 =w phi @start %a4, @loop %x5
+	%x5 =w phi @start %a5, @loop %x4
+	%x6 =w phi @start %a6, @loop %x7
+	%x7 =w phi @start %a7, @loop %x6
+	%x8 =w phi @start %a8, @loop %x9
+	%x9 =w phi @start %a9, @loop %x8
+	%x10 =w phi @start %a10, @loop %x11
+	%x11 =w phi @start %a11, @loop %x10
+	%x12 =w phi @start %a12, @loop %x13
+	%x13 =w phi @start %a13, @loop %x12
+	%x14 =w phi @start %a14, @loop %x15
+	%x15 =w phi @start %a15, @loop %x14
+	%x16 =w phi @start %a16, @loop %x17
+	%x17 =w phi @start %a17, @loop %x16
+	%x18 =w phi @start %a18, @loop %x19
+	%x19 =w phi @start %a19, @loop %x18
+	%s0 =w phi @start 0, @loop %s
+	%t =w mul %s0, 2
+	%s =w add %t, %x0
+	%i1 =w add %i, 1
+	%c =w csltw %i1, 5
+	jnz %c, @loop, @end
+@end
+	%u0 =w mul %s, 2
+	%v0 =w add %u0, %x0
+	%u1 =w mul %v0, 2
+	%v1 =w add %u1, %x1
+	%u2 =w mul %v1, 2
+	%v2 =w add %u2, %x2
+	%u3 =w mul %v2, 2
+	%v3 =w add %u3, %x3
+	%u4 =w mul %v3, 2
+	%v4 =w add %u4, %x4
+	%u5 =w mul %v4, 2
+	%v5 =w add %u5, %x5
+	%u6 =w mul %v5, 2
+	%v6 =w add %u6, %x6
+	%u7 =w mul %v6, 2
+	%v7 =w add %u7, %x7
+	%u8 =w mul %v7, 2
+	%v8 =w add %u8, %x8
+	%u9 =w mul %v8, 2
+	%v9 =w add %u9, %x9
+	%u10 =w mul %v9, 2
+	%v10 =w add %u10, %x10
+	%u11 =w mul %v10, 2
+	%v11 =w add %u11, %x11
+	%u12 =w mul %v11, 2
+	%v12 =w add %u12, %x12
+	%u13 =w mul %v12, 2
+	%v13 =w add %u13, %x13
+	%u14 =w mul %v13, 2
+	%v14 =w add %u14, %x14
+	%u15 =w mul %v14, 2
+	%v15 =w add %u15, %x15
+	%u16 =w mul %v15, 2
+	%v16 =w add %u16, %x16
+	%u17 =w mul %v16, 2
+	%v17 =w add %u17, %x17
+	%u18 =w mul %v17, 2
+	%v18 =w add %u18, %x18
+	%u19 =w mul %v18, 2
+	%v19 =w add %u19, %x19
+	ret %v19
+}
+
+
+# >>> driver
+# extern double fd(const double *);
+# extern long fl(const long *);
+# extern float fs(const float *);
+# extern int fw(const int *);
+# int main(void) {
+# 	double d[20];
+# 	long l[20];
+# 	float s[20];
+# 	int w[20];
+# 	for (int i = 0; i < 20; i++)
+# 		d[i] = l[i] = s[i] = w[i] = i;
+# 	return fd(d) != 11534315 || fl(l) != 11534315 || fs(s) != 11534315.0f || fw(w) != 11534315;
+# }
+# <<<

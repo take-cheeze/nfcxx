@@ -8,7 +8,7 @@
 2. `scripts/pathb-egraph.rb` optimizes the SSA (`docs/notes/pathb-egraph.md`). `--no-opt` skips this step.
 3. `scripts/pathb-ssa-qbe.rb` emits QBE IL (`docs/notes/pathb-ssa-qbe.md`). The globals' data is emitted once, and each
    function is emitted on its own.
-4. `build/qbe/qbe` (or `NFCXX_QBE`) assembles the IL. The assembly goes to `-o OUT.s`, or stdout.
+4. `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)), or the executable that `--qbe=` or `NFCXX_QBE` names, turns the IL into assembly. The assembly goes to `-o OUT.s`, or stdout.
 
 The driver does not link. The caller links the assembly with the runtime it needs.
 
@@ -234,7 +234,7 @@ Found with callgrind on the parts of a large module; the output is byte-identica
 
 - **QBE** (the `3rd/qbe` branch): phi placement read the whole function again for each temporary, instruction selection cleared a table
   of all temporaries for each block, and liveness and spilling counted bitsets element by element. On the ILs of parts 0, 13 and 30 it
-  takes 66, 26 and 54 ms, from 102, 29 and 73 ms, at `-O2`; `scripts/setup-qbe.sh` now builds it with `-O3`, which takes some more off.
+  takes 66, 26 and 54 ms, from 102, 29 and 73 ms, at `-O2`.
 - **The e-graph** does not rebuild when nothing was merged since the last rebuild, copies the facts of a predecessor by column and only
   for a join that reads them, and does not apply a fact again that the enclosing scope applied. The dominator tree is shared by the
   passes after it until `fold_control` changes an edge, and `dce` counts the reads once and follows the removed lets with a worklist.
@@ -247,7 +247,7 @@ The stage without QBE, seconds before / after (best of 3, two rounds): part 0 0.
 
 Linking QBE and `qbe-as` into the helper would save little: a process start is about 1 ms, and `qbe-as` takes 4 to 9 ms a part.
 
-To compare two QBE builds or helpers in place, keep the time of `build/qbe/qbe` (`touch -r`): it is an input of every helper's stamp, and
+To compare two builds of the code generator or helpers in place, keep the time of `build/pathb-cg/pathb-cg` (`touch -r`): it is an input of every helper's stamp, and
 a newer one makes the driver run the Ruby scripts instead. `NFCXX_PATHB_CC_BACKEND=mrbbc` reports that.
 
 ### A C port (estimate)
@@ -261,4 +261,4 @@ phase. Estimates for `eh_libstdcxx_throw`:
   Ruby read of its output back (0.2 to 0.3 s): about 5.5 - 2.3 + 0.4, so 3.5 s (1.5x);
 - the conversion and the e-graph in C, from the IR to optimized SSA: the Ruby emitter (0.4 s), its read of the optimized
   module and the start remain: about 1 s (5x from now, 10x from before);
-- the whole driver in C (reader, converter, e-graph, emitter): 0.1 to 0.2 s, the order of qbemir's own compile time.
+- the whole driver in C (reader, converter, e-graph, emitter): 0.1 to 0.2 s, the order of the code generator's own compile time.

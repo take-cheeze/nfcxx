@@ -6,13 +6,14 @@
 #
 #   ruby scripts/pathb-inline-sweep.rb [--min-bytes=N] [--jobs=N] [--out=FILE.json] [--configs=NAME,NAME] [FILE.ir ...]
 #
-# With no files: tests/pathb-ir/*.ir over --min-bytes (default 8000). Needs build/qbe/qbe (scripts/setup-qbe.sh) and cc. The summary
+# With no files: tests/pathb-ir/*.ir over --min-bytes (default 8000). Needs cc and c++ (for tools/pathb-cg). The summary
 # compares every setting with the default (the flags pathb-cc passes) on the code size of the units that emit the same functions.
 require "json"
 require "open3"
 require "optparse"
 require "tmpdir"
 require "fileutils"
+require_relative "pathb-cg"
 
 ROOT = File.expand_path("..", __dir__)
 BASE = %w[--prune-unused --strip-leaf-eh --scope-facts --max-caller=30000 --shrink-eh-frames].freeze
@@ -67,7 +68,7 @@ def run_one(file, name, flags, dir)
   end
   return r.merge(emitted: nil) unless r[:opt_ok]
   s = File.join(dir, "#{tag}.s")
-  (_, err, st), t_ssa = timed { Open3.capture3(File.join(ROOT, "scripts/pathb-ssa-build"), "--qbe=#{ROOT}/build/qbe/qbe", "-o", s, opt) }
+  (_, err, st), t_ssa = timed { Open3.capture3(File.join(ROOT, "scripts/pathb-ssa-build"), "-o", s, opt) }
   r[:t_ssa] = t_ssa
   r[:ssa_ok] = st.success?   # status 3: some functions not emitted, which pathb-cc takes as a refusal (it emits the raw IR instead)
   r[:not_emitted] = err.lines.count { |l| l.include?("not emitted:") }
@@ -121,7 +122,7 @@ if o[:report]
 end
 files = ARGV.empty? ? Dir[File.join(ROOT, "tests/pathb-ir/*.ir")].select { |f| File.size(f) >= o[:min] }.sort : ARGV
 configs = o[:configs] ? CONFIGS.select { |k, _| o[:configs].include?(k) } : CONFIGS
-abort "pathb-inline-sweep: no build/qbe/qbe (scripts/setup-qbe.sh)" unless File.executable?(File.join(ROOT, "build/qbe/qbe"))
+PathbCg.path   # (built once, before the threads)
 work = files.product(configs.keys)
 results = []
 mutex = Mutex.new

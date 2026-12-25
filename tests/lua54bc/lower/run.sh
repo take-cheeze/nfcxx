@@ -25,6 +25,7 @@ if [ -z "${LUA:-}" ] || ! "$LUA" -v 2>&1 | grep -q '^Lua 5\.4\.9\b'; then
   exit 77
 fi
 
+codegen=$(ruby "$root/scripts/pathb-cg.rb") || exit 1
 c++ -std=c++17 -O1 -o "$work/lower" "$root/tools/lua54bc/lua54_chunk.cpp" "$root/tools/lua54bc/lua54_lower.cpp" \
   "$root/tools/lua54bc/lua54_lower_main.cpp" || exit 1
 # shellcheck disable=SC2086
@@ -38,7 +39,7 @@ build() {
   "$work/lower" "$work/$base.luac" > "$work/$base.ir" 2> "$work/$base.err" || { echo "lowering refused: $(cat "$work/$base.err")"; return 1; }
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
-  "$root/build/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
+  "$codegen" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "pathb-cg: $(cat "$work/$base.err")"; return 1; }
   # shellcheck disable=SC2086
   cc -o "$work/$base" "$work/$base.s" "$work/rt.o" "$work/driver.o" ${RT_LIBS:-} -lm || { echo "link"; return 1; }
 }

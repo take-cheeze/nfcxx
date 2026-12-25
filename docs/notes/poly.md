@@ -40,7 +40,7 @@ linked in), plus that language's library:
 | Go (`"go"`, `"golang"`) | `nfcpoly_go.cpp` | `build/poly-go/libnfcgo.so`: yaegi and the bridge of `lib/poly/go`, a cgo shared library | `scripts/setup-poly-go.sh` (Go >= 1.24 and the Go module proxy) |
 | PHP (`"php"`) | `nfcpoly_php.cpp`, `nfcpoly_php_shim.c` | `lib/ast/rb/nfcast_rb.cpp` (`-I lib/ast/rb`, built `-std=c++17`) and `build/phpfe/phprt.o` (`-I tools/phpfe/runtime`), linked `-rdynamic` with the runtime's libraries; at run time `build/phpfe/php_lower` and the php CLI with php-ast | `scripts/setup-poly-php.sh` (`apt-get install php-cli php-ast`) |
 | CMake (`"cmake"`) | `nfcpoly_cmake.cpp` (`-I lib/ast/cmake`) | the five `lib/ast/cmake/nfcast_cmake_*.cpp` files | nothing to build |
-| Nix (`"nix"`) | `nfcpoly_nix.cpp` (`-I lib/ast/nix`, `-std=c++20`) | the six `lib/ast/nix/nfcast_nix_*.cpp` files, with `-lpthread` | nothing to build |
+| Nix (`"nix"`) | `nfcpoly_nix.cpp` (`-I lib/ast/nix`, `-std=c++20`) | the seven `lib/ast/nix/nfcast_nix_*.cpp` files, with `-lpthread` | nothing to build |
 | astro (`"astro"`, `"luastro"`) | `nfcpoly_astro.cpp` | `build/poly-astro/<backend>/lib/libluastro.a`: `nfcpoly_astro_shim.c` and the evaluator ASTroGen generates for ASTro's `sample/luastro`, with `-ldl -lm -lpthread` | `scripts/setup-poly-astro.sh` (`ruby` and GitHub) |
 
 A C program (or Rust, or anything with a C FFI) uses the same contexts through `nfcpoly.h` ("The C API" below). Without
@@ -1097,8 +1097,13 @@ unchanged, and `builtins.tryEval` does not catch it. An evaluation runs on the c
 where that ends; `Enter in(nix_state(ctx)); nfcast::nix::onEvalStack(...)` around it gives it the engine's large one.
 
 The language is the pure one: no store, so no `derivation`, and a path does not become a string. Files that `import` reads do not see the
-names of the context. nfcast-nix frees nothing before its `State` goes: values, the wrappers of objects and the parsed code (once per
-text) stay until the context is closed, so a long loop belongs in a context of its own. `tests/poly/nix.cpp` checks all of this.
+names of the context.
+
+Values are freed by nfcast-nix's collector (`nfcast-nix.md`, "The collector"), which runs after each 8 MB or more; `nix_state(ctx).collectAfter(bytes)`
+changes that. A `Value` in C++, a name of the context and a bound function keep what they hold. An object that only Nix had is released after the
+collection that finds it: when the next bound function is called or the outermost evaluation ends, as its destructor may be the program's code.
+`nix_collect(ctx)` collects and releases at once. The engine's own `Value *` outside of the stack needs an `nfcast::nix::Root`. Only parsed code (once per
+text) stays until the context is closed. `tests/poly/nix.cpp` checks all of this.
 
 ## Lifetime
 
@@ -1206,7 +1211,7 @@ None of these is covered by a test unless stated.
   cannot be subclassed in PHP (untested); the runtime's PHP preludes (SPL's `ArrayIterator`, Reflection, DateTime, ...) are
   not loaded, so only what phprt has in C is there; an uncaught `exit()` or a fatal error of the runtime (a class declared
   twice in a script) ends the process, as in a compiled PHP program; output (`echo`) goes to the process's stdout.
-- Nix: memory is freed with the context only ("Nix").
+- Nix: parsed code is freed with the context only, and an object may outlive its last use, as something on the stack can look like it ("Nix").
 - Ruby can keep an object that a context owns after the context is closed (seen while writing `tests/poly/nix.cpp`, which therefore
   checks the release in a context without Ruby; not looked into).
 - astro: no registered classes, 63-bit integers, no `...` expansion, one `Context` at a time, no bound-function arity count; see

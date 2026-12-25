@@ -317,7 +317,7 @@ static void addPathTo(const Str &path, const Str &name, Value *filter, bool rec,
     f = [&](const Str &q, const char *type) {
       Value x, y, r1;
       x.mkStr(q), y.mkStr(type);
-      Value *xy[2] = {new Value(x), new Value(y)};
+      Value *xy[2] = {newValue(x), newValue(y)};
       callFn(*filter, 2, xy, r1, p);
       return forceBool(r1, p);
     };
@@ -382,7 +382,7 @@ void makeBuiltins() {
       l = conf.include;
       for (auto &x : conf.nixPath.value_or(Strs{channelsProfile})) l.push_back(x);
     }
-    std::vector<Value *> v;
+    Values v;
     for (auto &e : l) {
       if (e.empty()) continue;
       size_t q = e.find('=');

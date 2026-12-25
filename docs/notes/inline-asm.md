@@ -174,9 +174,9 @@ never reach the helper.
 - Still refused, by name: SSE/x87/MMX constraints other than the existing `x` form, a wider-than-8-byte operand, a bit-field
   or other non-lvalue memory operand, clobbers of `bp`, `sp`, x87 or MMX registers, and more than 8 asm goto labels.
 
-Path B's IL run in process by qbemir (`--il`, docs/notes/qbe-mir.md, "Inline asm") keeps the helpers' text as the
-same `# pathb-text` comments; qbemir has the system's assembler make an object of them at link time and loads it
-itself, so the helpers can name the IL's own static data.
+Path B's IL run in process (`--il-only`, docs/notes/pathb-jit.md, "Inline asm") keeps the helpers' text as the
+same `# pathb-text` comments; `tools/qbe-as` makes an object of them, which is loaded with
+the unit's code, so the helpers can name the IL's own static data.
 
 ## Path B: asm goto, constant immediates and `static_cpu_has`
 

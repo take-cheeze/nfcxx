@@ -215,6 +215,12 @@ if [ "$(cf tables | grep -o '(load float' | wc -l)" = 3 ] && cf tables | grep -q
    && grep '^(function "member"' "$out/const_flow_host.ir" | grep -q '(switch' \
    && [ "$(grep '^(function "tables"' "$out/const_flow_host.ir" | grep -o '(load float' | wc -l)" = 4 ]; then
   echo "constant tables and control flow: ok"; else echo "constant tables and control flow: FAIL"; fail=1; fi
+# const_jump.ir: a slot's constant is not known after a label (a goto comes from another place) nor at a case (the switch comes
+# from its head); what the switch does not store still is.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa const_jump.ir > "$out/const_jump.ir" || fail=1
+if grep '^(function "after_label"' "$out/const_jump.ir" | grep -q '(let %2 int (load int $"r"))' \
+   && grep '^(function "into_case"' "$out/const_jump.ir" | grep -q '(let %1 int (load int $"r")).*(wadd int %1 (const int 7))'; then
+  echo "constants across jumps: ok"; else echo "constants across jumps: FAIL"; fail=1; fi
 # --unswitch (with --device-module): flag_loop tests the slot "use", which the loop never writes and whose address is not
 # taken, so the loop becomes two copies under one test before it; the then copy has the if's statements as a block, the
 # else copy an empty block and fresh registers. flag_written stores to "use" in the loop and flag_escapes passes its

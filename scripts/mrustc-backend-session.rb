@@ -5,18 +5,18 @@
 # child per translate/ssa request so per-build state never leaks across builds.
 
 require "fileutils"
+require_relative "pathb-cg"
 
 $stdout.sync = true
 ROOT = File.expand_path("..", __dir__)
 
-# Whether the QBE has `bsf`: a small function is given to it, while this process loads. BSF_PROBE: its pid, nil or false.
+# Whether the code generator (tools/pathb-cg, or the QBE that is asked for) has `xbsf`: a small function is given to it, while this process loads. BSF_PROBE: its pid, nil or false.
 def probe_bsf
   target = ENV["PATHB_QBE_TARGET"].to_s
   target = RUBY_PLATFORM if target.empty?
   return nil unless target.start_with?("amd64", "x86_64")
 
-  qbe = ENV["NFCXX_QBE"].to_s
-  qbe = File.join(ROOT, "build", "qbe", "qbe") if qbe.empty?
+  qbe = PathbCg.used.first
   from, to = IO.pipe
   pid = spawn([qbe, qbe], "-t", "amd64_sysv", "-", in: from, out: File::NULL, err: File::NULL)
   from.close
