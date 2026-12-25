@@ -24,6 +24,7 @@ struct Error : std::runtime_error {
 [[noreturn]] void sysErr(const Str &what);
 
 void logMsg(const Str &m);   // one line on stderr, whole even when several threads log
+extern std::function<void(const Str &)> logSink;   // where they go instead (daemon.cpp)
 extern bool inChild;   // a process that only evaluates (search.cpp): it shares the parent's connections and must not use them
 inline void parentOnly() {
   if (inChild) _exit(1);
@@ -40,6 +41,7 @@ bool startsWith(std::string_view s, std::string_view p);
 bool endsWith(std::string_view s, std::string_view p);
 Str replaceAll(Str s, const Str &from, const Str &to);
 Str shellQuote(const Str &s);
+Str printable(const Str &s);   // another's message for this terminal: without its colours and other control characters
 Str percentDecode(std::string_view s);
 Str percentEncode(std::string_view s, const char *keep = "");
 Str getEnv(const char *n, const Str &def = "");
@@ -151,6 +153,7 @@ Str jsonFloat(double d);
 // --- configuration (nix.conf, NIX_CONFIG, --option) ---
 struct Config {
   Strs substituters{"https://cache.nixos.org"};
+  Strs trustedUsers;   // of the daemon; empty: the user that runs it
   Strs trustedKeys{"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="};
   Str system, flakeRegistry = "https://channels.nixos.org/flake-registry.json";
   int maxJobs = 0, cores = 0, downloads = 16;
@@ -163,17 +166,26 @@ struct Config {
   bool useRegistries = true;
   Str builders = "@/etc/nix/machines";
   bool buildersUseSubstitutes = false;
+  uint64_t timeout = 0, maxSilent = 0, maxLog = 0;   // of a build: seconds, seconds and bytes; 0: no limit
+  int logLines = 25, tarballTtl = 3600, connectTimeout = 15, attempts = 5, connections = 25;
+  bool http2 = true;
+  Str caFile;   // ssl-cert-file
+  bool keepOutputs = false, keepDerivations = true;   // for the garbage collector
+  Strs secretKeys;                                    // files: what is built here is signed with them
+  Str postBuildHook, commitSummary;
+  std::optional<Str> bashPrompt;
+  Str bashPromptPrefix, bashPromptSuffix;
   StrSet features;   // experimental-features: only some change anything here, as flakes are always on
   bool feature(const Str &name) const { return features.count(name) != 0; }
   void set(Str key, const Str &val);
   void load();
+  std::vector<std::pair<Str, Json>> show() const;   // all settings that this program knows, in order; secrets are left out
 };
 extern Config conf;
 void needFeature(const Str &name, const Str &why = "");   // throws when it is not enabled
-Strs curlLogin();   // curl's arguments for netrc-file
 
 // --- the host agent and the namespace ---
-// nfcnix forks before it enters its namespace. The parent stays outside and runs host programs (curl, git, tar, xz) there on
+// nfcnix forks before it enters its namespace. The parent stays outside and runs host programs (git, tar) there on
 // request, so they see the host's own /nix and user ids; the child sees the private store at /nix.
 extern Str storeRoot;       // the host directory that holds nix/store and nix/var
 extern bool hostHasStore;   // the host has a populated /nix/store of its own

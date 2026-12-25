@@ -139,8 +139,9 @@ int main(int argc, char **argv) {
   }
   m.opt.code16 = code16;
   if (code16 && !m.opt.ia32) return fputs("pathb-cg: -m16 needs an i386 target\n", stderr), 1;
-  m.opt.avx = m.opt.avx && m.opt.arch == X64;
-  if (m.opt.arch != X64) m.opt.vec = m.opt.abs = false;
+  m.opt.avx = m.opt.avx && (m.opt.arch == X64 || m.opt.arch == R64);
+  m.opt.rvv = m.opt.avx && m.opt.arch == R64;
+  if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
   if (m.opt.csky) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
   if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
@@ -157,6 +158,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> refs;
   Pool pool;
   int labels = 0;
+  bool vectors = false;   // riscv64: the V extension is used
   Input src;
   src.text = in;
   std::string name;   // of a function that has been read
@@ -170,6 +172,7 @@ int main(int argc, char **argv) {
       if (m.opt.words()) split_longs(m, f);
       optimize(m, f);
       MFn mf = select(m, f, pool);
+      vectors = vectors || mf.vector;
       allocate(mf);
       emit(m, mf, code, labels, refs);
       name.clear();
@@ -182,6 +185,7 @@ int main(int argc, char **argv) {
   emit_pool(pool, code, m.opt);
   std::string out;
   if (code16) out = ".code16gcc\n";
+  if (vectors) out = ".option arch, +v\n";
   for (size_t k = 0; k < src.files.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.files[k] + "\n";
   for (const std::string &r : refs) emit_ref(r, code, m.opt);
   out += data;

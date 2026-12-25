@@ -1,6 +1,6 @@
 #!/bin/bash
 # scripts/nfcxx-backend-env.rb plan must give the NFCXX_CC and the refusals of the bash backend case of nfcxx (copied
-# below), for each backend, freestanding setting and host. The root has no build/qbe: Path B needs none.
+# below), for each backend, freestanding setting and host.
 #   bash tests/driver-backend-env/run.sh
 here=$(cd "$(dirname "$0")" && pwd -P); repo=$(cd "$here/../.." && pwd -P)
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT

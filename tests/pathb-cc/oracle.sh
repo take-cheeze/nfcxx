@@ -26,7 +26,7 @@
 #                    kernel builds its real-mode code; with --m16 the code is for real mode (.code16gcc: gas adds the operand and address
 #                    size prefixes, gcc's -m16). -march=i386 is what QBE's i386 code is. The SSA emitter only; no floating point (QBE's i386
 #                    has none yet), no long double, no thread-local objects, no checks on null, shifts and bounds (a bare target has no runtime
-#                    to trap into: scripts/pathb-ssa-qbe.rb, Qbe.ptr32). docs/notes/nfcc-pathb.md, 3rd/qbe/doc/i386.txt.
+#                    to trap into: scripts/pathb-ssa-qbe.rb, Qbe.ptr32). docs/notes/nfcc-pathb.md, docs/il/i386.txt.
 #   --long-double=trap  (PATHB_LONG_DOUBLE=trap, or NFCXX_LONG_DOUBLE=trap)  a function of a hand-written IR that mentions the scalar type long_double
 #                    becomes a stub that aborts when run. long double itself is supported (docs/notes/pathb-longdouble.md): link the
 #                    object with $(scripts/pathb-ldrt.rb) (the helpers in be/nfcxx_ldrt.c; the driver and the test scripts do)
@@ -78,7 +78,7 @@ while [ $# -gt 0 ]; do
     --as-opt=*) asopt+=("${1#--as-opt=}") ;;   # an option of the assembler step (nfcc's -Wa,*): the host cc assembling QBE's output gets it
     --no-unwind) nounwind=1 ;;  # -fno-asynchronous-unwind-tables: qbe -U, no .cfi directives
     --vectorize) vectorize=1 ;;
-    --avx2) avx2=1 ;;            # with --vectorize: qbe -Y, the 256-bit (AVX2) loops; amd64_sysv, see 3rd/qbe vec.c  # -ftree-vectorize: qbe -V, the loop vectorizer (3rd/qbe vec.c; amd64_sysv only)
+    --avx2) avx2=1 ;;            # with --vectorize: pathb-cg -Y, the 256-bit (AVX2) loops  # -ftree-vectorize: pathb-cg -V, the loop vectorizer
     -funsigned-char|-fno-signed-char) uchar=1; opts+=("$1") ;;   # gcc's options, read by pathb-dump; plain char is then unsigned_char in the IR
     -fsigned-char|-fno-unsigned-char) uchar=0; opts+=("$1") ;;
     -nostdinc|-ffreestanding) trapimp=1; opts+=("$1") ;;
@@ -183,11 +183,11 @@ case $emitter in ssa|mruby) ;; *) echo "pathb-cc: --emitter (NFCXX_PATHB_EMITTER
 rc=0
 [ ${#asan[@]} = 0 ] || [ "$emitter" = ssa ] || { echo "pathb-cc: --asan needs the SSA emitter (--emitter=ssa)" >&2; exit 2; }
 if [ "$emitter" = ssa ]; then
-  tmo "$root/scripts/pathb-ssa-build" --qbe="$qbe" --own-codegen -o "$tmp/$n.s" ${i386opt[@]+"${i386opt[@]}"} ${pic[@]+"${pic[@]}"} ${nopie[@]+"${nopie[@]}"} ${ldopt[@]+"${ldopt[@]}"} ${safe[@]+"${safe[@]}"} ${asan[@]+"${asan[@]}"} "$tmp/$n.ir" 2> "$tmp/$n.emit" || rc=$?
+  tmo "$root/scripts/pathb-ssa-build" --qbe="$qbe" -o "$tmp/$n.s" ${i386opt[@]+"${i386opt[@]}"} ${pic[@]+"${pic[@]}"} ${nopie[@]+"${nopie[@]}"} ${ldopt[@]+"${ldopt[@]}"} ${safe[@]+"${safe[@]}"} ${asan[@]+"${asan[@]}"} "$tmp/$n.ir" 2> "$tmp/$n.emit" || rc=$?
   if [ $rc != 0 ] && [ $rc != 124 ] && [ $rc != 5 ] && [ $raw = 1 ]; then   # the optimized IR is refused: emit the unoptimized one
     echo "pathb-cc: $src: the optimized IR is refused ($(head -1 "$tmp/$n.emit")), using the unoptimized IR" >&2
     cp "$tmp/$n.raw.ir" "$tmp/$n.ir"; rc=0
-    tmo "$root/scripts/pathb-ssa-build" --qbe="$qbe" --own-codegen -o "$tmp/$n.s" ${i386opt[@]+"${i386opt[@]}"} ${pic[@]+"${pic[@]}"} ${nopie[@]+"${nopie[@]}"} ${ldopt[@]+"${ldopt[@]}"} ${safe[@]+"${safe[@]}"} ${asan[@]+"${asan[@]}"} "$tmp/$n.ir" 2> "$tmp/$n.emit" || rc=$?
+    tmo "$root/scripts/pathb-ssa-build" --qbe="$qbe" -o "$tmp/$n.s" ${i386opt[@]+"${i386opt[@]}"} ${pic[@]+"${pic[@]}"} ${nopie[@]+"${nopie[@]}"} ${ldopt[@]+"${ldopt[@]}"} ${safe[@]+"${safe[@]}"} ${asan[@]+"${asan[@]}"} "$tmp/$n.ir" 2> "$tmp/$n.emit" || rc=$?
   fi
   if [ $rc != 0 ]; then
     # A function outside the SSA route's subset refuses the unit (no fallback to the mruby emitter; --emitter=mruby

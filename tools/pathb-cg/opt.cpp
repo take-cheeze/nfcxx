@@ -1242,7 +1242,7 @@ void prune_edges(Fn &f) {
 
 }  // namespace
 
-// The null checks that the processor makes (-N; QBE's nullck, scripts/qbe-amd64.patch): `if (p == 0) pathb_check(1, 5)` goes when each way
+// The null checks that the processor makes (-N; the nullck of our QBE): `if (p == 0) pathb_check(1, 5)` goes when each way
 // on from it comes to a load whose value is needed, or to a store, at p + less than a page, or to the end of the program in another failed
 // check, before anything that is seen from outside. It is the last change of the code, so that no access leaves its place behind it.
 struct NullChecks {

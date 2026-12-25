@@ -44,8 +44,9 @@ enum Op : uint8_t {
   Callhi, Rethi,         // ia32: the high half of the result of the call a (its low half), and of what the function returns
   Select,                // aux (a Ref): the condition; a when it is not 0, else b
   Tlv,                   // the address of the thread-local variable aux (Module::syms), which Apple's systems have a function for
-  Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order
-  Maskload, Maskstore,   // AVX: the elements (of size bytes) at a (at b, of the vector a) whose lane of the mask b (aux) has its high bit
+  Vec,                   // cc: a VOp, acls: what the lanes are, aux: a count or an order; size: how many (0: as many as 16 bytes have; RVV)
+  Maskload, Maskstore,   // AVX, RVV: the elements (of size bytes) at a (at b, of the vector a) whose lane of the mask b (aux) has its high bit
+                         // (RVV: acls lanes; without a mask, each second element from there on)
   Fpw,                   // csky: cc: a FpOp on the bits of floats, which are words here (soften)
 };
 // The operations on vectors (classes X and Y).
@@ -63,6 +64,11 @@ enum VOp : uint8_t {
   VCmpf,                 // cmpps, cmppd: aux the condition
   VCvt,                  // aux: 0 w to d, 1 w to s, 2 d to w, 3 s to w, 4 s to d, 5 d to s (+ 16: a is a Y)
   VMaskload, VMaskstore, // (of the selection: Maskload, Maskstore)
+  // RVV, which has VMovx and VMull as well (VGt: aux 1: without a sign)
+  VMinmax,               // the larger lanes (aux 0), the smaller ones (1), or the same without a sign (2, 3)
+  VNarrow,               // the lanes of a with half the bytes, which acls is
+  VTurn,                 // the lanes of a the other way round
+  VSlide,                // the lanes of a from the one of number aux on
 };
 enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)
 
@@ -225,6 +231,7 @@ struct Options {
   bool abs = false;              // -A: the address of a symbol is an immediate (gcc's kernel model)
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
+  bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple and amd64_apple: Mach-O; on arm64, Apple's calling convention
   bool win = false;              // amd64_win: PE, and the calling convention of Windows
@@ -323,6 +330,8 @@ constexpr Machine Ma64{A64, {bits(0, 15) | bits(19, 28), bits(FP0, FP0 + 30)}, {
 // (the numbers are the machine's: t4 is the moves', t6 the emitter's, s0 the frame's when sp moves)
 constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(30), bits(FP0, FP0 + 30)}, {24, 31},
                        bit(9) | bits(18, 27) | bits(FP0 + 8, FP0 + 9) | bits(FP0 + 18, FP0 + 27), 29, FP0 + 31, false, bits(8, 15) | bits(FP0 + 8, FP0 + 15)};
+// (with vectors, which are in the v register of a float register's number: v0 is for masks and v1 the emitter's)
+constexpr Machine Mr64v{R64, {Mr64.regs[0], bits(FP0 + 2, FP0 + 30)}, {24, 29}, Mr64.saved, 29, FP0 + 31, false, Mr64.near};
 
 // (r13 is the emitter's, r8 the frame's when sp moves; no register is the moves' own, as with i386)
 constexpr Machine Mcsky{CK, {bits(0, 12), 0}, {13, 0}, bits(4, 11), 31, 31, false, 0, 4};
@@ -392,7 +401,7 @@ struct MIns {
   bool bmem = false, amem = false;   // b, or a, may be a spill slot
   bool memfirst = false;             // MCmp, MTest: mem is the first operand, not the second
   bool fp = false, afp = false;
-  uint8_t mod = 0;               // Mod
+  uint8_t mod = 0;               // Mod; r64: MVec: the lanes, of a load or store of 16 bytes or less: the bytes of one (0: 8)
   bool inv = false;              // a64: and, or, xor of the inverted b
   bool vol = false;              // MLoad: a volatile one, which is no half of a pair
   int8_t fd = NoReg, fd2 = NoReg, fa = NoReg, fb = NoReg;
@@ -461,6 +470,7 @@ struct MFn {
   RegSet used = 0;
   bool hascall = false;
   bool dynamic = false;          // rsp moves (MAlloca)
+  bool vector = false;           // r64: it has values in vector registers
   bool twice = false;            // it calls a function that returns twice
   int32_t vaobj = -1;            // where the registers of the variadic arguments are kept, from these on
   int vaint = 0, vafp = 0;

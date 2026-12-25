@@ -48,8 +48,8 @@ end
 
 Dir.mktmpdir("driver-mrbbc") do |tree|
   t0 = Time.at(1_600_000_000)
-  outside = File.join(tree, "outside-tool")          # an input given by absolute path (an overridden QBE)
-  inputs = %w[scripts/a.rb bc2cpp/tools/bc2cpp/b.rb build/qbe/qbe] + [outside]
+  outside = File.join(tree, "outside-tool")          # an input given by absolute path (an overridden code generator)
+  inputs = %w[scripts/a.rb bc2cpp/tools/bc2cpp/b.rb build/pathb-cg/pathb-cg] + [outside]
   inputs.each do |path|
     full = path.start_with?("/") ? path : File.join(tree, path)
     FileUtils.mkdir_p(File.dirname(full))
@@ -66,7 +66,7 @@ Dir.mktmpdir("driver-mrbbc") do |tree|
   agree("built after every input", tree, exe, true)
   expect("stamp lists the inputs", NfcxxMrbbc.stamp_inputs(exe) == inputs)
   [["a newer source", "scripts/a.rb", 20], ["a newer compiler file", "bc2cpp/tools/bc2cpp/b.rb", 20],
-   ["a newer QBE", "build/qbe/qbe", 20], ["a newer input outside the tree", outside, 20],
+   ["a newer code generator", "build/pathb-cg/pathb-cg", 20], ["a newer input outside the tree", outside, 20],
    ["an input newer by a fraction of a second", "scripts/a.rb", 10.25], ["an input as old as the executable", "scripts/a.rb", 10]].each do |label, path, at|
     full = path.start_with?("/") ? path : File.join(tree, path)
     File.utime(t0 + at, t0 + at, full)
@@ -92,8 +92,8 @@ Dir.mktmpdir("driver-mrbbc") do |tree|
   File.utime(t0 + 20, t0 + 20, File.join(tree, "bc2cpp/tools/bc2cpp/b.rb"))
   expect("up_to_date! with the same bytes", NfcxxMrbbc.up_to_date!(exe, ["test"], tree) && NfcxxMrbbc.stamp_fresh?(exe, tree))
   expect("up_to_date! with other settings", !NfcxxMrbbc.up_to_date!(exe, ["other"], tree))
-  File.write(File.join(tree, "build/qbe/qbe"), "another QBE")
-  expect("up_to_date! with another QBE", !NfcxxMrbbc.up_to_date!(exe, ["test"], tree))
+  File.write(File.join(tree, "build/pathb-cg/pathb-cg"), "another one")
+  expect("up_to_date! with another code generator", !NfcxxMrbbc.up_to_date!(exe, ["test"], tree))
 end
 
 # 1b. the real stamps: each built helper's stamp lists its sources and the compiler's inputs, and in a copy of those inputs

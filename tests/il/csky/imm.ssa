@@ -1,0 +1,4314 @@
+# comparisons and masks with constants, as a value and as a branch
+export function w $v0(w %x) {
+@start
+	%r =w ceqw %x, 0
+	ret %r
+}
+export function w $b0(w %x) {
+@start
+	%r =w ceqw %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v1(w %x) {
+@start
+	%r =w ceqw 0, %x
+	ret %r
+}
+export function w $b1(w %x) {
+@start
+	%r =w ceqw 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v2(w %x) {
+@start
+	%r =w ceqw %x, 1
+	ret %r
+}
+export function w $b2(w %x) {
+@start
+	%r =w ceqw %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v3(w %x) {
+@start
+	%r =w ceqw 1, %x
+	ret %r
+}
+export function w $b3(w %x) {
+@start
+	%r =w ceqw 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v4(w %x) {
+@start
+	%r =w ceqw %x, 2
+	ret %r
+}
+export function w $b4(w %x) {
+@start
+	%r =w ceqw %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v5(w %x) {
+@start
+	%r =w ceqw 2, %x
+	ret %r
+}
+export function w $b5(w %x) {
+@start
+	%r =w ceqw 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v6(w %x) {
+@start
+	%r =w ceqw %x, 4095
+	ret %r
+}
+export function w $b6(w %x) {
+@start
+	%r =w ceqw %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v7(w %x) {
+@start
+	%r =w ceqw 4095, %x
+	ret %r
+}
+export function w $b7(w %x) {
+@start
+	%r =w ceqw 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v8(w %x) {
+@start
+	%r =w ceqw %x, 4096
+	ret %r
+}
+export function w $b8(w %x) {
+@start
+	%r =w ceqw %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v9(w %x) {
+@start
+	%r =w ceqw 4096, %x
+	ret %r
+}
+export function w $b9(w %x) {
+@start
+	%r =w ceqw 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v10(w %x) {
+@start
+	%r =w ceqw %x, 65534
+	ret %r
+}
+export function w $b10(w %x) {
+@start
+	%r =w ceqw %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v11(w %x) {
+@start
+	%r =w ceqw 65534, %x
+	ret %r
+}
+export function w $b11(w %x) {
+@start
+	%r =w ceqw 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v12(w %x) {
+@start
+	%r =w ceqw %x, 65535
+	ret %r
+}
+export function w $b12(w %x) {
+@start
+	%r =w ceqw %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v13(w %x) {
+@start
+	%r =w ceqw 65535, %x
+	ret %r
+}
+export function w $b13(w %x) {
+@start
+	%r =w ceqw 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v14(w %x) {
+@start
+	%r =w ceqw %x, 65536
+	ret %r
+}
+export function w $b14(w %x) {
+@start
+	%r =w ceqw %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v15(w %x) {
+@start
+	%r =w ceqw 65536, %x
+	ret %r
+}
+export function w $b15(w %x) {
+@start
+	%r =w ceqw 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v16(w %x) {
+@start
+	%r =w ceqw %x, 65537
+	ret %r
+}
+export function w $b16(w %x) {
+@start
+	%r =w ceqw %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v17(w %x) {
+@start
+	%r =w ceqw 65537, %x
+	ret %r
+}
+export function w $b17(w %x) {
+@start
+	%r =w ceqw 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v18(w %x) {
+@start
+	%r =w ceqw %x, -1
+	ret %r
+}
+export function w $b18(w %x) {
+@start
+	%r =w ceqw %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v19(w %x) {
+@start
+	%r =w ceqw -1, %x
+	ret %r
+}
+export function w $b19(w %x) {
+@start
+	%r =w ceqw -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v20(w %x) {
+@start
+	%r =w ceqw %x, -4096
+	ret %r
+}
+export function w $b20(w %x) {
+@start
+	%r =w ceqw %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v21(w %x) {
+@start
+	%r =w ceqw -4096, %x
+	ret %r
+}
+export function w $b21(w %x) {
+@start
+	%r =w ceqw -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v22(w %x) {
+@start
+	%r =w ceqw %x, 2147483647
+	ret %r
+}
+export function w $b22(w %x) {
+@start
+	%r =w ceqw %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v23(w %x) {
+@start
+	%r =w ceqw 2147483647, %x
+	ret %r
+}
+export function w $b23(w %x) {
+@start
+	%r =w ceqw 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v24(w %x) {
+@start
+	%r =w ceqw %x, -2147483648
+	ret %r
+}
+export function w $b24(w %x) {
+@start
+	%r =w ceqw %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v25(w %x) {
+@start
+	%r =w ceqw -2147483648, %x
+	ret %r
+}
+export function w $b25(w %x) {
+@start
+	%r =w ceqw -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v26(w %x) {
+@start
+	%r =w cnew %x, 0
+	ret %r
+}
+export function w $b26(w %x) {
+@start
+	%r =w cnew %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v27(w %x) {
+@start
+	%r =w cnew 0, %x
+	ret %r
+}
+export function w $b27(w %x) {
+@start
+	%r =w cnew 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v28(w %x) {
+@start
+	%r =w cnew %x, 1
+	ret %r
+}
+export function w $b28(w %x) {
+@start
+	%r =w cnew %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v29(w %x) {
+@start
+	%r =w cnew 1, %x
+	ret %r
+}
+export function w $b29(w %x) {
+@start
+	%r =w cnew 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v30(w %x) {
+@start
+	%r =w cnew %x, 2
+	ret %r
+}
+export function w $b30(w %x) {
+@start
+	%r =w cnew %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v31(w %x) {
+@start
+	%r =w cnew 2, %x
+	ret %r
+}
+export function w $b31(w %x) {
+@start
+	%r =w cnew 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v32(w %x) {
+@start
+	%r =w cnew %x, 4095
+	ret %r
+}
+export function w $b32(w %x) {
+@start
+	%r =w cnew %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v33(w %x) {
+@start
+	%r =w cnew 4095, %x
+	ret %r
+}
+export function w $b33(w %x) {
+@start
+	%r =w cnew 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v34(w %x) {
+@start
+	%r =w cnew %x, 4096
+	ret %r
+}
+export function w $b34(w %x) {
+@start
+	%r =w cnew %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v35(w %x) {
+@start
+	%r =w cnew 4096, %x
+	ret %r
+}
+export function w $b35(w %x) {
+@start
+	%r =w cnew 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v36(w %x) {
+@start
+	%r =w cnew %x, 65534
+	ret %r
+}
+export function w $b36(w %x) {
+@start
+	%r =w cnew %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v37(w %x) {
+@start
+	%r =w cnew 65534, %x
+	ret %r
+}
+export function w $b37(w %x) {
+@start
+	%r =w cnew 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v38(w %x) {
+@start
+	%r =w cnew %x, 65535
+	ret %r
+}
+export function w $b38(w %x) {
+@start
+	%r =w cnew %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v39(w %x) {
+@start
+	%r =w cnew 65535, %x
+	ret %r
+}
+export function w $b39(w %x) {
+@start
+	%r =w cnew 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v40(w %x) {
+@start
+	%r =w cnew %x, 65536
+	ret %r
+}
+export function w $b40(w %x) {
+@start
+	%r =w cnew %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v41(w %x) {
+@start
+	%r =w cnew 65536, %x
+	ret %r
+}
+export function w $b41(w %x) {
+@start
+	%r =w cnew 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v42(w %x) {
+@start
+	%r =w cnew %x, 65537
+	ret %r
+}
+export function w $b42(w %x) {
+@start
+	%r =w cnew %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v43(w %x) {
+@start
+	%r =w cnew 65537, %x
+	ret %r
+}
+export function w $b43(w %x) {
+@start
+	%r =w cnew 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v44(w %x) {
+@start
+	%r =w cnew %x, -1
+	ret %r
+}
+export function w $b44(w %x) {
+@start
+	%r =w cnew %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v45(w %x) {
+@start
+	%r =w cnew -1, %x
+	ret %r
+}
+export function w $b45(w %x) {
+@start
+	%r =w cnew -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v46(w %x) {
+@start
+	%r =w cnew %x, -4096
+	ret %r
+}
+export function w $b46(w %x) {
+@start
+	%r =w cnew %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v47(w %x) {
+@start
+	%r =w cnew -4096, %x
+	ret %r
+}
+export function w $b47(w %x) {
+@start
+	%r =w cnew -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v48(w %x) {
+@start
+	%r =w cnew %x, 2147483647
+	ret %r
+}
+export function w $b48(w %x) {
+@start
+	%r =w cnew %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v49(w %x) {
+@start
+	%r =w cnew 2147483647, %x
+	ret %r
+}
+export function w $b49(w %x) {
+@start
+	%r =w cnew 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v50(w %x) {
+@start
+	%r =w cnew %x, -2147483648
+	ret %r
+}
+export function w $b50(w %x) {
+@start
+	%r =w cnew %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v51(w %x) {
+@start
+	%r =w cnew -2147483648, %x
+	ret %r
+}
+export function w $b51(w %x) {
+@start
+	%r =w cnew -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v52(w %x) {
+@start
+	%r =w csltw %x, 0
+	ret %r
+}
+export function w $b52(w %x) {
+@start
+	%r =w csltw %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v53(w %x) {
+@start
+	%r =w csltw 0, %x
+	ret %r
+}
+export function w $b53(w %x) {
+@start
+	%r =w csltw 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v54(w %x) {
+@start
+	%r =w csltw %x, 1
+	ret %r
+}
+export function w $b54(w %x) {
+@start
+	%r =w csltw %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v55(w %x) {
+@start
+	%r =w csltw 1, %x
+	ret %r
+}
+export function w $b55(w %x) {
+@start
+	%r =w csltw 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v56(w %x) {
+@start
+	%r =w csltw %x, 2
+	ret %r
+}
+export function w $b56(w %x) {
+@start
+	%r =w csltw %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v57(w %x) {
+@start
+	%r =w csltw 2, %x
+	ret %r
+}
+export function w $b57(w %x) {
+@start
+	%r =w csltw 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v58(w %x) {
+@start
+	%r =w csltw %x, 4095
+	ret %r
+}
+export function w $b58(w %x) {
+@start
+	%r =w csltw %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v59(w %x) {
+@start
+	%r =w csltw 4095, %x
+	ret %r
+}
+export function w $b59(w %x) {
+@start
+	%r =w csltw 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v60(w %x) {
+@start
+	%r =w csltw %x, 4096
+	ret %r
+}
+export function w $b60(w %x) {
+@start
+	%r =w csltw %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v61(w %x) {
+@start
+	%r =w csltw 4096, %x
+	ret %r
+}
+export function w $b61(w %x) {
+@start
+	%r =w csltw 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v62(w %x) {
+@start
+	%r =w csltw %x, 65534
+	ret %r
+}
+export function w $b62(w %x) {
+@start
+	%r =w csltw %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v63(w %x) {
+@start
+	%r =w csltw 65534, %x
+	ret %r
+}
+export function w $b63(w %x) {
+@start
+	%r =w csltw 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v64(w %x) {
+@start
+	%r =w csltw %x, 65535
+	ret %r
+}
+export function w $b64(w %x) {
+@start
+	%r =w csltw %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v65(w %x) {
+@start
+	%r =w csltw 65535, %x
+	ret %r
+}
+export function w $b65(w %x) {
+@start
+	%r =w csltw 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v66(w %x) {
+@start
+	%r =w csltw %x, 65536
+	ret %r
+}
+export function w $b66(w %x) {
+@start
+	%r =w csltw %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v67(w %x) {
+@start
+	%r =w csltw 65536, %x
+	ret %r
+}
+export function w $b67(w %x) {
+@start
+	%r =w csltw 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v68(w %x) {
+@start
+	%r =w csltw %x, 65537
+	ret %r
+}
+export function w $b68(w %x) {
+@start
+	%r =w csltw %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v69(w %x) {
+@start
+	%r =w csltw 65537, %x
+	ret %r
+}
+export function w $b69(w %x) {
+@start
+	%r =w csltw 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v70(w %x) {
+@start
+	%r =w csltw %x, -1
+	ret %r
+}
+export function w $b70(w %x) {
+@start
+	%r =w csltw %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v71(w %x) {
+@start
+	%r =w csltw -1, %x
+	ret %r
+}
+export function w $b71(w %x) {
+@start
+	%r =w csltw -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v72(w %x) {
+@start
+	%r =w csltw %x, -4096
+	ret %r
+}
+export function w $b72(w %x) {
+@start
+	%r =w csltw %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v73(w %x) {
+@start
+	%r =w csltw -4096, %x
+	ret %r
+}
+export function w $b73(w %x) {
+@start
+	%r =w csltw -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v74(w %x) {
+@start
+	%r =w csltw %x, 2147483647
+	ret %r
+}
+export function w $b74(w %x) {
+@start
+	%r =w csltw %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v75(w %x) {
+@start
+	%r =w csltw 2147483647, %x
+	ret %r
+}
+export function w $b75(w %x) {
+@start
+	%r =w csltw 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v76(w %x) {
+@start
+	%r =w csltw %x, -2147483648
+	ret %r
+}
+export function w $b76(w %x) {
+@start
+	%r =w csltw %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v77(w %x) {
+@start
+	%r =w csltw -2147483648, %x
+	ret %r
+}
+export function w $b77(w %x) {
+@start
+	%r =w csltw -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v78(w %x) {
+@start
+	%r =w cslew %x, 0
+	ret %r
+}
+export function w $b78(w %x) {
+@start
+	%r =w cslew %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v79(w %x) {
+@start
+	%r =w cslew 0, %x
+	ret %r
+}
+export function w $b79(w %x) {
+@start
+	%r =w cslew 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v80(w %x) {
+@start
+	%r =w cslew %x, 1
+	ret %r
+}
+export function w $b80(w %x) {
+@start
+	%r =w cslew %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v81(w %x) {
+@start
+	%r =w cslew 1, %x
+	ret %r
+}
+export function w $b81(w %x) {
+@start
+	%r =w cslew 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v82(w %x) {
+@start
+	%r =w cslew %x, 2
+	ret %r
+}
+export function w $b82(w %x) {
+@start
+	%r =w cslew %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v83(w %x) {
+@start
+	%r =w cslew 2, %x
+	ret %r
+}
+export function w $b83(w %x) {
+@start
+	%r =w cslew 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v84(w %x) {
+@start
+	%r =w cslew %x, 4095
+	ret %r
+}
+export function w $b84(w %x) {
+@start
+	%r =w cslew %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v85(w %x) {
+@start
+	%r =w cslew 4095, %x
+	ret %r
+}
+export function w $b85(w %x) {
+@start
+	%r =w cslew 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v86(w %x) {
+@start
+	%r =w cslew %x, 4096
+	ret %r
+}
+export function w $b86(w %x) {
+@start
+	%r =w cslew %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v87(w %x) {
+@start
+	%r =w cslew 4096, %x
+	ret %r
+}
+export function w $b87(w %x) {
+@start
+	%r =w cslew 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v88(w %x) {
+@start
+	%r =w cslew %x, 65534
+	ret %r
+}
+export function w $b88(w %x) {
+@start
+	%r =w cslew %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v89(w %x) {
+@start
+	%r =w cslew 65534, %x
+	ret %r
+}
+export function w $b89(w %x) {
+@start
+	%r =w cslew 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v90(w %x) {
+@start
+	%r =w cslew %x, 65535
+	ret %r
+}
+export function w $b90(w %x) {
+@start
+	%r =w cslew %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v91(w %x) {
+@start
+	%r =w cslew 65535, %x
+	ret %r
+}
+export function w $b91(w %x) {
+@start
+	%r =w cslew 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v92(w %x) {
+@start
+	%r =w cslew %x, 65536
+	ret %r
+}
+export function w $b92(w %x) {
+@start
+	%r =w cslew %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v93(w %x) {
+@start
+	%r =w cslew 65536, %x
+	ret %r
+}
+export function w $b93(w %x) {
+@start
+	%r =w cslew 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v94(w %x) {
+@start
+	%r =w cslew %x, 65537
+	ret %r
+}
+export function w $b94(w %x) {
+@start
+	%r =w cslew %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v95(w %x) {
+@start
+	%r =w cslew 65537, %x
+	ret %r
+}
+export function w $b95(w %x) {
+@start
+	%r =w cslew 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v96(w %x) {
+@start
+	%r =w cslew %x, -1
+	ret %r
+}
+export function w $b96(w %x) {
+@start
+	%r =w cslew %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v97(w %x) {
+@start
+	%r =w cslew -1, %x
+	ret %r
+}
+export function w $b97(w %x) {
+@start
+	%r =w cslew -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v98(w %x) {
+@start
+	%r =w cslew %x, -4096
+	ret %r
+}
+export function w $b98(w %x) {
+@start
+	%r =w cslew %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v99(w %x) {
+@start
+	%r =w cslew -4096, %x
+	ret %r
+}
+export function w $b99(w %x) {
+@start
+	%r =w cslew -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v100(w %x) {
+@start
+	%r =w cslew %x, 2147483647
+	ret %r
+}
+export function w $b100(w %x) {
+@start
+	%r =w cslew %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v101(w %x) {
+@start
+	%r =w cslew 2147483647, %x
+	ret %r
+}
+export function w $b101(w %x) {
+@start
+	%r =w cslew 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v102(w %x) {
+@start
+	%r =w cslew %x, -2147483648
+	ret %r
+}
+export function w $b102(w %x) {
+@start
+	%r =w cslew %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v103(w %x) {
+@start
+	%r =w cslew -2147483648, %x
+	ret %r
+}
+export function w $b103(w %x) {
+@start
+	%r =w cslew -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v104(w %x) {
+@start
+	%r =w csgtw %x, 0
+	ret %r
+}
+export function w $b104(w %x) {
+@start
+	%r =w csgtw %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v105(w %x) {
+@start
+	%r =w csgtw 0, %x
+	ret %r
+}
+export function w $b105(w %x) {
+@start
+	%r =w csgtw 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v106(w %x) {
+@start
+	%r =w csgtw %x, 1
+	ret %r
+}
+export function w $b106(w %x) {
+@start
+	%r =w csgtw %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v107(w %x) {
+@start
+	%r =w csgtw 1, %x
+	ret %r
+}
+export function w $b107(w %x) {
+@start
+	%r =w csgtw 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v108(w %x) {
+@start
+	%r =w csgtw %x, 2
+	ret %r
+}
+export function w $b108(w %x) {
+@start
+	%r =w csgtw %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v109(w %x) {
+@start
+	%r =w csgtw 2, %x
+	ret %r
+}
+export function w $b109(w %x) {
+@start
+	%r =w csgtw 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v110(w %x) {
+@start
+	%r =w csgtw %x, 4095
+	ret %r
+}
+export function w $b110(w %x) {
+@start
+	%r =w csgtw %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v111(w %x) {
+@start
+	%r =w csgtw 4095, %x
+	ret %r
+}
+export function w $b111(w %x) {
+@start
+	%r =w csgtw 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v112(w %x) {
+@start
+	%r =w csgtw %x, 4096
+	ret %r
+}
+export function w $b112(w %x) {
+@start
+	%r =w csgtw %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v113(w %x) {
+@start
+	%r =w csgtw 4096, %x
+	ret %r
+}
+export function w $b113(w %x) {
+@start
+	%r =w csgtw 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v114(w %x) {
+@start
+	%r =w csgtw %x, 65534
+	ret %r
+}
+export function w $b114(w %x) {
+@start
+	%r =w csgtw %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v115(w %x) {
+@start
+	%r =w csgtw 65534, %x
+	ret %r
+}
+export function w $b115(w %x) {
+@start
+	%r =w csgtw 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v116(w %x) {
+@start
+	%r =w csgtw %x, 65535
+	ret %r
+}
+export function w $b116(w %x) {
+@start
+	%r =w csgtw %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v117(w %x) {
+@start
+	%r =w csgtw 65535, %x
+	ret %r
+}
+export function w $b117(w %x) {
+@start
+	%r =w csgtw 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v118(w %x) {
+@start
+	%r =w csgtw %x, 65536
+	ret %r
+}
+export function w $b118(w %x) {
+@start
+	%r =w csgtw %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v119(w %x) {
+@start
+	%r =w csgtw 65536, %x
+	ret %r
+}
+export function w $b119(w %x) {
+@start
+	%r =w csgtw 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v120(w %x) {
+@start
+	%r =w csgtw %x, 65537
+	ret %r
+}
+export function w $b120(w %x) {
+@start
+	%r =w csgtw %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v121(w %x) {
+@start
+	%r =w csgtw 65537, %x
+	ret %r
+}
+export function w $b121(w %x) {
+@start
+	%r =w csgtw 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v122(w %x) {
+@start
+	%r =w csgtw %x, -1
+	ret %r
+}
+export function w $b122(w %x) {
+@start
+	%r =w csgtw %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v123(w %x) {
+@start
+	%r =w csgtw -1, %x
+	ret %r
+}
+export function w $b123(w %x) {
+@start
+	%r =w csgtw -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v124(w %x) {
+@start
+	%r =w csgtw %x, -4096
+	ret %r
+}
+export function w $b124(w %x) {
+@start
+	%r =w csgtw %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v125(w %x) {
+@start
+	%r =w csgtw -4096, %x
+	ret %r
+}
+export function w $b125(w %x) {
+@start
+	%r =w csgtw -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v126(w %x) {
+@start
+	%r =w csgtw %x, 2147483647
+	ret %r
+}
+export function w $b126(w %x) {
+@start
+	%r =w csgtw %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v127(w %x) {
+@start
+	%r =w csgtw 2147483647, %x
+	ret %r
+}
+export function w $b127(w %x) {
+@start
+	%r =w csgtw 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v128(w %x) {
+@start
+	%r =w csgtw %x, -2147483648
+	ret %r
+}
+export function w $b128(w %x) {
+@start
+	%r =w csgtw %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v129(w %x) {
+@start
+	%r =w csgtw -2147483648, %x
+	ret %r
+}
+export function w $b129(w %x) {
+@start
+	%r =w csgtw -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v130(w %x) {
+@start
+	%r =w csgew %x, 0
+	ret %r
+}
+export function w $b130(w %x) {
+@start
+	%r =w csgew %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v131(w %x) {
+@start
+	%r =w csgew 0, %x
+	ret %r
+}
+export function w $b131(w %x) {
+@start
+	%r =w csgew 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v132(w %x) {
+@start
+	%r =w csgew %x, 1
+	ret %r
+}
+export function w $b132(w %x) {
+@start
+	%r =w csgew %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v133(w %x) {
+@start
+	%r =w csgew 1, %x
+	ret %r
+}
+export function w $b133(w %x) {
+@start
+	%r =w csgew 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v134(w %x) {
+@start
+	%r =w csgew %x, 2
+	ret %r
+}
+export function w $b134(w %x) {
+@start
+	%r =w csgew %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v135(w %x) {
+@start
+	%r =w csgew 2, %x
+	ret %r
+}
+export function w $b135(w %x) {
+@start
+	%r =w csgew 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v136(w %x) {
+@start
+	%r =w csgew %x, 4095
+	ret %r
+}
+export function w $b136(w %x) {
+@start
+	%r =w csgew %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v137(w %x) {
+@start
+	%r =w csgew 4095, %x
+	ret %r
+}
+export function w $b137(w %x) {
+@start
+	%r =w csgew 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v138(w %x) {
+@start
+	%r =w csgew %x, 4096
+	ret %r
+}
+export function w $b138(w %x) {
+@start
+	%r =w csgew %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v139(w %x) {
+@start
+	%r =w csgew 4096, %x
+	ret %r
+}
+export function w $b139(w %x) {
+@start
+	%r =w csgew 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v140(w %x) {
+@start
+	%r =w csgew %x, 65534
+	ret %r
+}
+export function w $b140(w %x) {
+@start
+	%r =w csgew %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v141(w %x) {
+@start
+	%r =w csgew 65534, %x
+	ret %r
+}
+export function w $b141(w %x) {
+@start
+	%r =w csgew 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v142(w %x) {
+@start
+	%r =w csgew %x, 65535
+	ret %r
+}
+export function w $b142(w %x) {
+@start
+	%r =w csgew %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v143(w %x) {
+@start
+	%r =w csgew 65535, %x
+	ret %r
+}
+export function w $b143(w %x) {
+@start
+	%r =w csgew 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v144(w %x) {
+@start
+	%r =w csgew %x, 65536
+	ret %r
+}
+export function w $b144(w %x) {
+@start
+	%r =w csgew %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v145(w %x) {
+@start
+	%r =w csgew 65536, %x
+	ret %r
+}
+export function w $b145(w %x) {
+@start
+	%r =w csgew 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v146(w %x) {
+@start
+	%r =w csgew %x, 65537
+	ret %r
+}
+export function w $b146(w %x) {
+@start
+	%r =w csgew %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v147(w %x) {
+@start
+	%r =w csgew 65537, %x
+	ret %r
+}
+export function w $b147(w %x) {
+@start
+	%r =w csgew 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v148(w %x) {
+@start
+	%r =w csgew %x, -1
+	ret %r
+}
+export function w $b148(w %x) {
+@start
+	%r =w csgew %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v149(w %x) {
+@start
+	%r =w csgew -1, %x
+	ret %r
+}
+export function w $b149(w %x) {
+@start
+	%r =w csgew -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v150(w %x) {
+@start
+	%r =w csgew %x, -4096
+	ret %r
+}
+export function w $b150(w %x) {
+@start
+	%r =w csgew %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v151(w %x) {
+@start
+	%r =w csgew -4096, %x
+	ret %r
+}
+export function w $b151(w %x) {
+@start
+	%r =w csgew -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v152(w %x) {
+@start
+	%r =w csgew %x, 2147483647
+	ret %r
+}
+export function w $b152(w %x) {
+@start
+	%r =w csgew %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v153(w %x) {
+@start
+	%r =w csgew 2147483647, %x
+	ret %r
+}
+export function w $b153(w %x) {
+@start
+	%r =w csgew 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v154(w %x) {
+@start
+	%r =w csgew %x, -2147483648
+	ret %r
+}
+export function w $b154(w %x) {
+@start
+	%r =w csgew %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v155(w %x) {
+@start
+	%r =w csgew -2147483648, %x
+	ret %r
+}
+export function w $b155(w %x) {
+@start
+	%r =w csgew -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v156(w %x) {
+@start
+	%r =w cultw %x, 0
+	ret %r
+}
+export function w $b156(w %x) {
+@start
+	%r =w cultw %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v157(w %x) {
+@start
+	%r =w cultw 0, %x
+	ret %r
+}
+export function w $b157(w %x) {
+@start
+	%r =w cultw 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v158(w %x) {
+@start
+	%r =w cultw %x, 1
+	ret %r
+}
+export function w $b158(w %x) {
+@start
+	%r =w cultw %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v159(w %x) {
+@start
+	%r =w cultw 1, %x
+	ret %r
+}
+export function w $b159(w %x) {
+@start
+	%r =w cultw 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v160(w %x) {
+@start
+	%r =w cultw %x, 2
+	ret %r
+}
+export function w $b160(w %x) {
+@start
+	%r =w cultw %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v161(w %x) {
+@start
+	%r =w cultw 2, %x
+	ret %r
+}
+export function w $b161(w %x) {
+@start
+	%r =w cultw 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v162(w %x) {
+@start
+	%r =w cultw %x, 4095
+	ret %r
+}
+export function w $b162(w %x) {
+@start
+	%r =w cultw %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v163(w %x) {
+@start
+	%r =w cultw 4095, %x
+	ret %r
+}
+export function w $b163(w %x) {
+@start
+	%r =w cultw 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v164(w %x) {
+@start
+	%r =w cultw %x, 4096
+	ret %r
+}
+export function w $b164(w %x) {
+@start
+	%r =w cultw %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v165(w %x) {
+@start
+	%r =w cultw 4096, %x
+	ret %r
+}
+export function w $b165(w %x) {
+@start
+	%r =w cultw 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v166(w %x) {
+@start
+	%r =w cultw %x, 65534
+	ret %r
+}
+export function w $b166(w %x) {
+@start
+	%r =w cultw %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v167(w %x) {
+@start
+	%r =w cultw 65534, %x
+	ret %r
+}
+export function w $b167(w %x) {
+@start
+	%r =w cultw 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v168(w %x) {
+@start
+	%r =w cultw %x, 65535
+	ret %r
+}
+export function w $b168(w %x) {
+@start
+	%r =w cultw %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v169(w %x) {
+@start
+	%r =w cultw 65535, %x
+	ret %r
+}
+export function w $b169(w %x) {
+@start
+	%r =w cultw 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v170(w %x) {
+@start
+	%r =w cultw %x, 65536
+	ret %r
+}
+export function w $b170(w %x) {
+@start
+	%r =w cultw %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v171(w %x) {
+@start
+	%r =w cultw 65536, %x
+	ret %r
+}
+export function w $b171(w %x) {
+@start
+	%r =w cultw 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v172(w %x) {
+@start
+	%r =w cultw %x, 65537
+	ret %r
+}
+export function w $b172(w %x) {
+@start
+	%r =w cultw %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v173(w %x) {
+@start
+	%r =w cultw 65537, %x
+	ret %r
+}
+export function w $b173(w %x) {
+@start
+	%r =w cultw 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v174(w %x) {
+@start
+	%r =w cultw %x, -1
+	ret %r
+}
+export function w $b174(w %x) {
+@start
+	%r =w cultw %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v175(w %x) {
+@start
+	%r =w cultw -1, %x
+	ret %r
+}
+export function w $b175(w %x) {
+@start
+	%r =w cultw -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v176(w %x) {
+@start
+	%r =w cultw %x, -4096
+	ret %r
+}
+export function w $b176(w %x) {
+@start
+	%r =w cultw %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v177(w %x) {
+@start
+	%r =w cultw -4096, %x
+	ret %r
+}
+export function w $b177(w %x) {
+@start
+	%r =w cultw -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v178(w %x) {
+@start
+	%r =w cultw %x, 2147483647
+	ret %r
+}
+export function w $b178(w %x) {
+@start
+	%r =w cultw %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v179(w %x) {
+@start
+	%r =w cultw 2147483647, %x
+	ret %r
+}
+export function w $b179(w %x) {
+@start
+	%r =w cultw 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v180(w %x) {
+@start
+	%r =w cultw %x, -2147483648
+	ret %r
+}
+export function w $b180(w %x) {
+@start
+	%r =w cultw %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v181(w %x) {
+@start
+	%r =w cultw -2147483648, %x
+	ret %r
+}
+export function w $b181(w %x) {
+@start
+	%r =w cultw -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v182(w %x) {
+@start
+	%r =w culew %x, 0
+	ret %r
+}
+export function w $b182(w %x) {
+@start
+	%r =w culew %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v183(w %x) {
+@start
+	%r =w culew 0, %x
+	ret %r
+}
+export function w $b183(w %x) {
+@start
+	%r =w culew 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v184(w %x) {
+@start
+	%r =w culew %x, 1
+	ret %r
+}
+export function w $b184(w %x) {
+@start
+	%r =w culew %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v185(w %x) {
+@start
+	%r =w culew 1, %x
+	ret %r
+}
+export function w $b185(w %x) {
+@start
+	%r =w culew 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v186(w %x) {
+@start
+	%r =w culew %x, 2
+	ret %r
+}
+export function w $b186(w %x) {
+@start
+	%r =w culew %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v187(w %x) {
+@start
+	%r =w culew 2, %x
+	ret %r
+}
+export function w $b187(w %x) {
+@start
+	%r =w culew 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v188(w %x) {
+@start
+	%r =w culew %x, 4095
+	ret %r
+}
+export function w $b188(w %x) {
+@start
+	%r =w culew %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v189(w %x) {
+@start
+	%r =w culew 4095, %x
+	ret %r
+}
+export function w $b189(w %x) {
+@start
+	%r =w culew 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v190(w %x) {
+@start
+	%r =w culew %x, 4096
+	ret %r
+}
+export function w $b190(w %x) {
+@start
+	%r =w culew %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v191(w %x) {
+@start
+	%r =w culew 4096, %x
+	ret %r
+}
+export function w $b191(w %x) {
+@start
+	%r =w culew 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v192(w %x) {
+@start
+	%r =w culew %x, 65534
+	ret %r
+}
+export function w $b192(w %x) {
+@start
+	%r =w culew %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v193(w %x) {
+@start
+	%r =w culew 65534, %x
+	ret %r
+}
+export function w $b193(w %x) {
+@start
+	%r =w culew 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v194(w %x) {
+@start
+	%r =w culew %x, 65535
+	ret %r
+}
+export function w $b194(w %x) {
+@start
+	%r =w culew %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v195(w %x) {
+@start
+	%r =w culew 65535, %x
+	ret %r
+}
+export function w $b195(w %x) {
+@start
+	%r =w culew 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v196(w %x) {
+@start
+	%r =w culew %x, 65536
+	ret %r
+}
+export function w $b196(w %x) {
+@start
+	%r =w culew %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v197(w %x) {
+@start
+	%r =w culew 65536, %x
+	ret %r
+}
+export function w $b197(w %x) {
+@start
+	%r =w culew 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v198(w %x) {
+@start
+	%r =w culew %x, 65537
+	ret %r
+}
+export function w $b198(w %x) {
+@start
+	%r =w culew %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v199(w %x) {
+@start
+	%r =w culew 65537, %x
+	ret %r
+}
+export function w $b199(w %x) {
+@start
+	%r =w culew 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v200(w %x) {
+@start
+	%r =w culew %x, -1
+	ret %r
+}
+export function w $b200(w %x) {
+@start
+	%r =w culew %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v201(w %x) {
+@start
+	%r =w culew -1, %x
+	ret %r
+}
+export function w $b201(w %x) {
+@start
+	%r =w culew -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v202(w %x) {
+@start
+	%r =w culew %x, -4096
+	ret %r
+}
+export function w $b202(w %x) {
+@start
+	%r =w culew %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v203(w %x) {
+@start
+	%r =w culew -4096, %x
+	ret %r
+}
+export function w $b203(w %x) {
+@start
+	%r =w culew -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v204(w %x) {
+@start
+	%r =w culew %x, 2147483647
+	ret %r
+}
+export function w $b204(w %x) {
+@start
+	%r =w culew %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v205(w %x) {
+@start
+	%r =w culew 2147483647, %x
+	ret %r
+}
+export function w $b205(w %x) {
+@start
+	%r =w culew 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v206(w %x) {
+@start
+	%r =w culew %x, -2147483648
+	ret %r
+}
+export function w $b206(w %x) {
+@start
+	%r =w culew %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v207(w %x) {
+@start
+	%r =w culew -2147483648, %x
+	ret %r
+}
+export function w $b207(w %x) {
+@start
+	%r =w culew -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v208(w %x) {
+@start
+	%r =w cugtw %x, 0
+	ret %r
+}
+export function w $b208(w %x) {
+@start
+	%r =w cugtw %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v209(w %x) {
+@start
+	%r =w cugtw 0, %x
+	ret %r
+}
+export function w $b209(w %x) {
+@start
+	%r =w cugtw 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v210(w %x) {
+@start
+	%r =w cugtw %x, 1
+	ret %r
+}
+export function w $b210(w %x) {
+@start
+	%r =w cugtw %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v211(w %x) {
+@start
+	%r =w cugtw 1, %x
+	ret %r
+}
+export function w $b211(w %x) {
+@start
+	%r =w cugtw 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v212(w %x) {
+@start
+	%r =w cugtw %x, 2
+	ret %r
+}
+export function w $b212(w %x) {
+@start
+	%r =w cugtw %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v213(w %x) {
+@start
+	%r =w cugtw 2, %x
+	ret %r
+}
+export function w $b213(w %x) {
+@start
+	%r =w cugtw 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v214(w %x) {
+@start
+	%r =w cugtw %x, 4095
+	ret %r
+}
+export function w $b214(w %x) {
+@start
+	%r =w cugtw %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v215(w %x) {
+@start
+	%r =w cugtw 4095, %x
+	ret %r
+}
+export function w $b215(w %x) {
+@start
+	%r =w cugtw 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v216(w %x) {
+@start
+	%r =w cugtw %x, 4096
+	ret %r
+}
+export function w $b216(w %x) {
+@start
+	%r =w cugtw %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v217(w %x) {
+@start
+	%r =w cugtw 4096, %x
+	ret %r
+}
+export function w $b217(w %x) {
+@start
+	%r =w cugtw 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v218(w %x) {
+@start
+	%r =w cugtw %x, 65534
+	ret %r
+}
+export function w $b218(w %x) {
+@start
+	%r =w cugtw %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v219(w %x) {
+@start
+	%r =w cugtw 65534, %x
+	ret %r
+}
+export function w $b219(w %x) {
+@start
+	%r =w cugtw 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v220(w %x) {
+@start
+	%r =w cugtw %x, 65535
+	ret %r
+}
+export function w $b220(w %x) {
+@start
+	%r =w cugtw %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v221(w %x) {
+@start
+	%r =w cugtw 65535, %x
+	ret %r
+}
+export function w $b221(w %x) {
+@start
+	%r =w cugtw 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v222(w %x) {
+@start
+	%r =w cugtw %x, 65536
+	ret %r
+}
+export function w $b222(w %x) {
+@start
+	%r =w cugtw %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v223(w %x) {
+@start
+	%r =w cugtw 65536, %x
+	ret %r
+}
+export function w $b223(w %x) {
+@start
+	%r =w cugtw 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v224(w %x) {
+@start
+	%r =w cugtw %x, 65537
+	ret %r
+}
+export function w $b224(w %x) {
+@start
+	%r =w cugtw %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v225(w %x) {
+@start
+	%r =w cugtw 65537, %x
+	ret %r
+}
+export function w $b225(w %x) {
+@start
+	%r =w cugtw 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v226(w %x) {
+@start
+	%r =w cugtw %x, -1
+	ret %r
+}
+export function w $b226(w %x) {
+@start
+	%r =w cugtw %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v227(w %x) {
+@start
+	%r =w cugtw -1, %x
+	ret %r
+}
+export function w $b227(w %x) {
+@start
+	%r =w cugtw -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v228(w %x) {
+@start
+	%r =w cugtw %x, -4096
+	ret %r
+}
+export function w $b228(w %x) {
+@start
+	%r =w cugtw %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v229(w %x) {
+@start
+	%r =w cugtw -4096, %x
+	ret %r
+}
+export function w $b229(w %x) {
+@start
+	%r =w cugtw -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v230(w %x) {
+@start
+	%r =w cugtw %x, 2147483647
+	ret %r
+}
+export function w $b230(w %x) {
+@start
+	%r =w cugtw %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v231(w %x) {
+@start
+	%r =w cugtw 2147483647, %x
+	ret %r
+}
+export function w $b231(w %x) {
+@start
+	%r =w cugtw 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v232(w %x) {
+@start
+	%r =w cugtw %x, -2147483648
+	ret %r
+}
+export function w $b232(w %x) {
+@start
+	%r =w cugtw %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v233(w %x) {
+@start
+	%r =w cugtw -2147483648, %x
+	ret %r
+}
+export function w $b233(w %x) {
+@start
+	%r =w cugtw -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v234(w %x) {
+@start
+	%r =w cugew %x, 0
+	ret %r
+}
+export function w $b234(w %x) {
+@start
+	%r =w cugew %x, 0
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v235(w %x) {
+@start
+	%r =w cugew 0, %x
+	ret %r
+}
+export function w $b235(w %x) {
+@start
+	%r =w cugew 0, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v236(w %x) {
+@start
+	%r =w cugew %x, 1
+	ret %r
+}
+export function w $b236(w %x) {
+@start
+	%r =w cugew %x, 1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v237(w %x) {
+@start
+	%r =w cugew 1, %x
+	ret %r
+}
+export function w $b237(w %x) {
+@start
+	%r =w cugew 1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v238(w %x) {
+@start
+	%r =w cugew %x, 2
+	ret %r
+}
+export function w $b238(w %x) {
+@start
+	%r =w cugew %x, 2
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v239(w %x) {
+@start
+	%r =w cugew 2, %x
+	ret %r
+}
+export function w $b239(w %x) {
+@start
+	%r =w cugew 2, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v240(w %x) {
+@start
+	%r =w cugew %x, 4095
+	ret %r
+}
+export function w $b240(w %x) {
+@start
+	%r =w cugew %x, 4095
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v241(w %x) {
+@start
+	%r =w cugew 4095, %x
+	ret %r
+}
+export function w $b241(w %x) {
+@start
+	%r =w cugew 4095, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v242(w %x) {
+@start
+	%r =w cugew %x, 4096
+	ret %r
+}
+export function w $b242(w %x) {
+@start
+	%r =w cugew %x, 4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v243(w %x) {
+@start
+	%r =w cugew 4096, %x
+	ret %r
+}
+export function w $b243(w %x) {
+@start
+	%r =w cugew 4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v244(w %x) {
+@start
+	%r =w cugew %x, 65534
+	ret %r
+}
+export function w $b244(w %x) {
+@start
+	%r =w cugew %x, 65534
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v245(w %x) {
+@start
+	%r =w cugew 65534, %x
+	ret %r
+}
+export function w $b245(w %x) {
+@start
+	%r =w cugew 65534, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v246(w %x) {
+@start
+	%r =w cugew %x, 65535
+	ret %r
+}
+export function w $b246(w %x) {
+@start
+	%r =w cugew %x, 65535
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v247(w %x) {
+@start
+	%r =w cugew 65535, %x
+	ret %r
+}
+export function w $b247(w %x) {
+@start
+	%r =w cugew 65535, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v248(w %x) {
+@start
+	%r =w cugew %x, 65536
+	ret %r
+}
+export function w $b248(w %x) {
+@start
+	%r =w cugew %x, 65536
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v249(w %x) {
+@start
+	%r =w cugew 65536, %x
+	ret %r
+}
+export function w $b249(w %x) {
+@start
+	%r =w cugew 65536, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v250(w %x) {
+@start
+	%r =w cugew %x, 65537
+	ret %r
+}
+export function w $b250(w %x) {
+@start
+	%r =w cugew %x, 65537
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v251(w %x) {
+@start
+	%r =w cugew 65537, %x
+	ret %r
+}
+export function w $b251(w %x) {
+@start
+	%r =w cugew 65537, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v252(w %x) {
+@start
+	%r =w cugew %x, -1
+	ret %r
+}
+export function w $b252(w %x) {
+@start
+	%r =w cugew %x, -1
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v253(w %x) {
+@start
+	%r =w cugew -1, %x
+	ret %r
+}
+export function w $b253(w %x) {
+@start
+	%r =w cugew -1, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v254(w %x) {
+@start
+	%r =w cugew %x, -4096
+	ret %r
+}
+export function w $b254(w %x) {
+@start
+	%r =w cugew %x, -4096
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v255(w %x) {
+@start
+	%r =w cugew -4096, %x
+	ret %r
+}
+export function w $b255(w %x) {
+@start
+	%r =w cugew -4096, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v256(w %x) {
+@start
+	%r =w cugew %x, 2147483647
+	ret %r
+}
+export function w $b256(w %x) {
+@start
+	%r =w cugew %x, 2147483647
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v257(w %x) {
+@start
+	%r =w cugew 2147483647, %x
+	ret %r
+}
+export function w $b257(w %x) {
+@start
+	%r =w cugew 2147483647, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v258(w %x) {
+@start
+	%r =w cugew %x, -2147483648
+	ret %r
+}
+export function w $b258(w %x) {
+@start
+	%r =w cugew %x, -2147483648
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $v259(w %x) {
+@start
+	%r =w cugew -2147483648, %x
+	ret %r
+}
+export function w $b259(w %x) {
+@start
+	%r =w cugew -2147483648, %x
+	jnz %r, @t, @f
+@t
+	ret 7
+@f
+	ret 3
+}
+export function w $m0(w %x) {
+@start
+	%r =w and %x, -1
+	ret %r
+}
+export function w $k0(w %x) {
+@start
+	%r =w add %x, -1
+	%r =w xor %r, -1
+	ret %r
+}
+export function w $m1(w %x) {
+@start
+	%r =w and %x, -5
+	ret %r
+}
+export function w $k1(w %x) {
+@start
+	%r =w add %x, -5
+	%r =w xor %r, -5
+	ret %r
+}
+export function w $m2(w %x) {
+@start
+	%r =w and %x, -4096
+	ret %r
+}
+export function w $k2(w %x) {
+@start
+	%r =w add %x, -4096
+	%r =w xor %r, -4096
+	ret %r
+}
+export function w $m3(w %x) {
+@start
+	%r =w and %x, -65536
+	ret %r
+}
+export function w $k3(w %x) {
+@start
+	%r =w add %x, -65536
+	%r =w xor %r, -65536
+	ret %r
+}
+export function w $m4(w %x) {
+@start
+	%r =w and %x, -4096
+	ret %r
+}
+export function w $k4(w %x) {
+@start
+	%r =w add %x, -4096
+	%r =w xor %r, -4096
+	ret %r
+}
+export function w $m5(w %x) {
+@start
+	%r =w and %x, 4095
+	ret %r
+}
+export function w $k5(w %x) {
+@start
+	%r =w add %x, 4095
+	%r =w xor %r, 4095
+	ret %r
+}
+export function w $m6(w %x) {
+@start
+	%r =w and %x, 7
+	ret %r
+}
+export function w $k6(w %x) {
+@start
+	%r =w add %x, 7
+	%r =w xor %r, 7
+	ret %r
+}
+export function w $m7(w %x) {
+@start
+	%r =w and %x, 74565
+	ret %r
+}
+export function w $k7(w %x) {
+@start
+	%r =w add %x, 74565
+	%r =w xor %r, 74565
+	ret %r
+}
+export function w $m8(w %x) {
+@start
+	%r =w and %x, -65537
+	ret %r
+}
+export function w $k8(w %x) {
+@start
+	%r =w add %x, -65537
+	%r =w xor %r, -65537
+	ret %r
+}
+
+# >>> driver
+# #include "rt.h"
+# int rt_failed(void);
+# int v0(int), b0(int);
+# int v1(int), b1(int);
+# int v2(int), b2(int);
+# int v3(int), b3(int);
+# int v4(int), b4(int);
+# int v5(int), b5(int);
+# int v6(int), b6(int);
+# int v7(int), b7(int);
+# int v8(int), b8(int);
+# int v9(int), b9(int);
+# int v10(int), b10(int);
+# int v11(int), b11(int);
+# int v12(int), b12(int);
+# int v13(int), b13(int);
+# int v14(int), b14(int);
+# int v15(int), b15(int);
+# int v16(int), b16(int);
+# int v17(int), b17(int);
+# int v18(int), b18(int);
+# int v19(int), b19(int);
+# int v20(int), b20(int);
+# int v21(int), b21(int);
+# int v22(int), b22(int);
+# int v23(int), b23(int);
+# int v24(int), b24(int);
+# int v25(int), b25(int);
+# int v26(int), b26(int);
+# int v27(int), b27(int);
+# int v28(int), b28(int);
+# int v29(int), b29(int);
+# int v30(int), b30(int);
+# int v31(int), b31(int);
+# int v32(int), b32(int);
+# int v33(int), b33(int);
+# int v34(int), b34(int);
+# int v35(int), b35(int);
+# int v36(int), b36(int);
+# int v37(int), b37(int);
+# int v38(int), b38(int);
+# int v39(int), b39(int);
+# int v40(int), b40(int);
+# int v41(int), b41(int);
+# int v42(int), b42(int);
+# int v43(int), b43(int);
+# int v44(int), b44(int);
+# int v45(int), b45(int);
+# int v46(int), b46(int);
+# int v47(int), b47(int);
+# int v48(int), b48(int);
+# int v49(int), b49(int);
+# int v50(int), b50(int);
+# int v51(int), b51(int);
+# int v52(int), b52(int);
+# int v53(int), b53(int);
+# int v54(int), b54(int);
+# int v55(int), b55(int);
+# int v56(int), b56(int);
+# int v57(int), b57(int);
+# int v58(int), b58(int);
+# int v59(int), b59(int);
+# int v60(int), b60(int);
+# int v61(int), b61(int);
+# int v62(int), b62(int);
+# int v63(int), b63(int);
+# int v64(int), b64(int);
+# int v65(int), b65(int);
+# int v66(int), b66(int);
+# int v67(int), b67(int);
+# int v68(int), b68(int);
+# int v69(int), b69(int);
+# int v70(int), b70(int);
+# int v71(int), b71(int);
+# int v72(int), b72(int);
+# int v73(int), b73(int);
+# int v74(int), b74(int);
+# int v75(int), b75(int);
+# int v76(int), b76(int);
+# int v77(int), b77(int);
+# int v78(int), b78(int);
+# int v79(int), b79(int);
+# int v80(int), b80(int);
+# int v81(int), b81(int);
+# int v82(int), b82(int);
+# int v83(int), b83(int);
+# int v84(int), b84(int);
+# int v85(int), b85(int);
+# int v86(int), b86(int);
+# int v87(int), b87(int);
+# int v88(int), b88(int);
+# int v89(int), b89(int);
+# int v90(int), b90(int);
+# int v91(int), b91(int);
+# int v92(int), b92(int);
+# int v93(int), b93(int);
+# int v94(int), b94(int);
+# int v95(int), b95(int);
+# int v96(int), b96(int);
+# int v97(int), b97(int);
+# int v98(int), b98(int);
+# int v99(int), b99(int);
+# int v100(int), b100(int);
+# int v101(int), b101(int);
+# int v102(int), b102(int);
+# int v103(int), b103(int);
+# int v104(int), b104(int);
+# int v105(int), b105(int);
+# int v106(int), b106(int);
+# int v107(int), b107(int);
+# int v108(int), b108(int);
+# int v109(int), b109(int);
+# int v110(int), b110(int);
+# int v111(int), b111(int);
+# int v112(int), b112(int);
+# int v113(int), b113(int);
+# int v114(int), b114(int);
+# int v115(int), b115(int);
+# int v116(int), b116(int);
+# int v117(int), b117(int);
+# int v118(int), b118(int);
+# int v119(int), b119(int);
+# int v120(int), b120(int);
+# int v121(int), b121(int);
+# int v122(int), b122(int);
+# int v123(int), b123(int);
+# int v124(int), b124(int);
+# int v125(int), b125(int);
+# int v126(int), b126(int);
+# int v127(int), b127(int);
+# int v128(int), b128(int);
+# int v129(int), b129(int);
+# int v130(int), b130(int);
+# int v131(int), b131(int);
+# int v132(int), b132(int);
+# int v133(int), b133(int);
+# int v134(int), b134(int);
+# int v135(int), b135(int);
+# int v136(int), b136(int);
+# int v137(int), b137(int);
+# int v138(int), b138(int);
+# int v139(int), b139(int);
+# int v140(int), b140(int);
+# int v141(int), b141(int);
+# int v142(int), b142(int);
+# int v143(int), b143(int);
+# int v144(int), b144(int);
+# int v145(int), b145(int);
+# int v146(int), b146(int);
+# int v147(int), b147(int);
+# int v148(int), b148(int);
+# int v149(int), b149(int);
+# int v150(int), b150(int);
+# int v151(int), b151(int);
+# int v152(int), b152(int);
+# int v153(int), b153(int);
+# int v154(int), b154(int);
+# int v155(int), b155(int);
+# int v156(int), b156(int);
+# int v157(int), b157(int);
+# int v158(int), b158(int);
+# int v159(int), b159(int);
+# int v160(int), b160(int);
+# int v161(int), b161(int);
+# int v162(int), b162(int);
+# int v163(int), b163(int);
+# int v164(int), b164(int);
+# int v165(int), b165(int);
+# int v166(int), b166(int);
+# int v167(int), b167(int);
+# int v168(int), b168(int);
+# int v169(int), b169(int);
+# int v170(int), b170(int);
+# int v171(int), b171(int);
+# int v172(int), b172(int);
+# int v173(int), b173(int);
+# int v174(int), b174(int);
+# int v175(int), b175(int);
+# int v176(int), b176(int);
+# int v177(int), b177(int);
+# int v178(int), b178(int);
+# int v179(int), b179(int);
+# int v180(int), b180(int);
+# int v181(int), b181(int);
+# int v182(int), b182(int);
+# int v183(int), b183(int);
+# int v184(int), b184(int);
+# int v185(int), b185(int);
+# int v186(int), b186(int);
+# int v187(int), b187(int);
+# int v188(int), b188(int);
+# int v189(int), b189(int);
+# int v190(int), b190(int);
+# int v191(int), b191(int);
+# int v192(int), b192(int);
+# int v193(int), b193(int);
+# int v194(int), b194(int);
+# int v195(int), b195(int);
+# int v196(int), b196(int);
+# int v197(int), b197(int);
+# int v198(int), b198(int);
+# int v199(int), b199(int);
+# int v200(int), b200(int);
+# int v201(int), b201(int);
+# int v202(int), b202(int);
+# int v203(int), b203(int);
+# int v204(int), b204(int);
+# int v205(int), b205(int);
+# int v206(int), b206(int);
+# int v207(int), b207(int);
+# int v208(int), b208(int);
+# int v209(int), b209(int);
+# int v210(int), b210(int);
+# int v211(int), b211(int);
+# int v212(int), b212(int);
+# int v213(int), b213(int);
+# int v214(int), b214(int);
+# int v215(int), b215(int);
+# int v216(int), b216(int);
+# int v217(int), b217(int);
+# int v218(int), b218(int);
+# int v219(int), b219(int);
+# int v220(int), b220(int);
+# int v221(int), b221(int);
+# int v222(int), b222(int);
+# int v223(int), b223(int);
+# int v224(int), b224(int);
+# int v225(int), b225(int);
+# int v226(int), b226(int);
+# int v227(int), b227(int);
+# int v228(int), b228(int);
+# int v229(int), b229(int);
+# int v230(int), b230(int);
+# int v231(int), b231(int);
+# int v232(int), b232(int);
+# int v233(int), b233(int);
+# int v234(int), b234(int);
+# int v235(int), b235(int);
+# int v236(int), b236(int);
+# int v237(int), b237(int);
+# int v238(int), b238(int);
+# int v239(int), b239(int);
+# int v240(int), b240(int);
+# int v241(int), b241(int);
+# int v242(int), b242(int);
+# int v243(int), b243(int);
+# int v244(int), b244(int);
+# int v245(int), b245(int);
+# int v246(int), b246(int);
+# int v247(int), b247(int);
+# int v248(int), b248(int);
+# int v249(int), b249(int);
+# int v250(int), b250(int);
+# int v251(int), b251(int);
+# int v252(int), b252(int);
+# int v253(int), b253(int);
+# int v254(int), b254(int);
+# int v255(int), b255(int);
+# int v256(int), b256(int);
+# int v257(int), b257(int);
+# int v258(int), b258(int);
+# int v259(int), b259(int);
+# int m0(int), k0(int);
+# int m1(int), k1(int);
+# int m2(int), k2(int);
+# int m3(int), k3(int);
+# int m4(int), k4(int);
+# int m5(int), k5(int);
+# int m6(int), k6(int);
+# int m7(int), k7(int);
+# int m8(int), k8(int);
+# static void t0(int x) {
+# EQ("v0 ceqw 0 0", v0(x), (x == (int)0u)); EQ("b0 ceqw 0 0", b0(x), (x == (int)0u) ? 7 : 3);
+# EQ("v1 ceqw 0 1", v1(x), ((int)0u == x)); EQ("b1 ceqw 0 1", b1(x), ((int)0u == x) ? 7 : 3);
+# EQ("v2 ceqw 1 0", v2(x), (x == (int)1u)); EQ("b2 ceqw 1 0", b2(x), (x == (int)1u) ? 7 : 3);
+# EQ("v3 ceqw 1 1", v3(x), ((int)1u == x)); EQ("b3 ceqw 1 1", b3(x), ((int)1u == x) ? 7 : 3);
+# EQ("v4 ceqw 2 0", v4(x), (x == (int)2u)); EQ("b4 ceqw 2 0", b4(x), (x == (int)2u) ? 7 : 3);
+# EQ("v5 ceqw 2 1", v5(x), ((int)2u == x)); EQ("b5 ceqw 2 1", b5(x), ((int)2u == x) ? 7 : 3);
+# EQ("v6 ceqw 4095 0", v6(x), (x == (int)4095u)); EQ("b6 ceqw 4095 0", b6(x), (x == (int)4095u) ? 7 : 3);
+# EQ("v7 ceqw 4095 1", v7(x), ((int)4095u == x)); EQ("b7 ceqw 4095 1", b7(x), ((int)4095u == x) ? 7 : 3);
+# EQ("v8 ceqw 4096 0", v8(x), (x == (int)4096u)); EQ("b8 ceqw 4096 0", b8(x), (x == (int)4096u) ? 7 : 3);
+# EQ("v9 ceqw 4096 1", v9(x), ((int)4096u == x)); EQ("b9 ceqw 4096 1", b9(x), ((int)4096u == x) ? 7 : 3);
+# EQ("v10 ceqw 65534 0", v10(x), (x == (int)65534u)); EQ("b10 ceqw 65534 0", b10(x), (x == (int)65534u) ? 7 : 3);
+# EQ("v11 ceqw 65534 1", v11(x), ((int)65534u == x)); EQ("b11 ceqw 65534 1", b11(x), ((int)65534u == x) ? 7 : 3);
+# EQ("v12 ceqw 65535 0", v12(x), (x == (int)65535u)); EQ("b12 ceqw 65535 0", b12(x), (x == (int)65535u) ? 7 : 3);
+# EQ("v13 ceqw 65535 1", v13(x), ((int)65535u == x)); EQ("b13 ceqw 65535 1", b13(x), ((int)65535u == x) ? 7 : 3);
+# EQ("v14 ceqw 65536 0", v14(x), (x == (int)65536u)); EQ("b14 ceqw 65536 0", b14(x), (x == (int)65536u) ? 7 : 3);
+# EQ("v15 ceqw 65536 1", v15(x), ((int)65536u == x)); EQ("b15 ceqw 65536 1", b15(x), ((int)65536u == x) ? 7 : 3);
+# EQ("v16 ceqw 65537 0", v16(x), (x == (int)65537u)); EQ("b16 ceqw 65537 0", b16(x), (x == (int)65537u) ? 7 : 3);
+# EQ("v17 ceqw 65537 1", v17(x), ((int)65537u == x)); EQ("b17 ceqw 65537 1", b17(x), ((int)65537u == x) ? 7 : 3);
+# EQ("v18 ceqw -1 0", v18(x), (x == (int)4294967295u)); EQ("b18 ceqw -1 0", b18(x), (x == (int)4294967295u) ? 7 : 3);
+# EQ("v19 ceqw -1 1", v19(x), ((int)4294967295u == x)); EQ("b19 ceqw -1 1", b19(x), ((int)4294967295u == x) ? 7 : 3);
+# EQ("v20 ceqw -4096 0", v20(x), (x == (int)4294963200u)); EQ("b20 ceqw -4096 0", b20(x), (x == (int)4294963200u) ? 7 : 3);
+# EQ("v21 ceqw -4096 1", v21(x), ((int)4294963200u == x)); EQ("b21 ceqw -4096 1", b21(x), ((int)4294963200u == x) ? 7 : 3);
+# EQ("v22 ceqw 2147483647 0", v22(x), (x == (int)2147483647u)); EQ("b22 ceqw 2147483647 0", b22(x), (x == (int)2147483647u) ? 7 : 3);
+# EQ("v23 ceqw 2147483647 1", v23(x), ((int)2147483647u == x)); EQ("b23 ceqw 2147483647 1", b23(x), ((int)2147483647u == x) ? 7 : 3);
+# EQ("v24 ceqw -2147483648 0", v24(x), (x == (int)2147483648u)); EQ("b24 ceqw -2147483648 0", b24(x), (x == (int)2147483648u) ? 7 : 3);
+# EQ("v25 ceqw -2147483648 1", v25(x), ((int)2147483648u == x)); EQ("b25 ceqw -2147483648 1", b25(x), ((int)2147483648u == x) ? 7 : 3);
+# EQ("v26 cnew 0 0", v26(x), (x != (int)0u)); EQ("b26 cnew 0 0", b26(x), (x != (int)0u) ? 7 : 3);
+# EQ("v27 cnew 0 1", v27(x), ((int)0u != x)); EQ("b27 cnew 0 1", b27(x), ((int)0u != x) ? 7 : 3);
+# EQ("v28 cnew 1 0", v28(x), (x != (int)1u)); EQ("b28 cnew 1 0", b28(x), (x != (int)1u) ? 7 : 3);
+# EQ("v29 cnew 1 1", v29(x), ((int)1u != x)); EQ("b29 cnew 1 1", b29(x), ((int)1u != x) ? 7 : 3);
+# EQ("v30 cnew 2 0", v30(x), (x != (int)2u)); EQ("b30 cnew 2 0", b30(x), (x != (int)2u) ? 7 : 3);
+# EQ("v31 cnew 2 1", v31(x), ((int)2u != x)); EQ("b31 cnew 2 1", b31(x), ((int)2u != x) ? 7 : 3);
+# EQ("v32 cnew 4095 0", v32(x), (x != (int)4095u)); EQ("b32 cnew 4095 0", b32(x), (x != (int)4095u) ? 7 : 3);
+# EQ("v33 cnew 4095 1", v33(x), ((int)4095u != x)); EQ("b33 cnew 4095 1", b33(x), ((int)4095u != x) ? 7 : 3);
+# EQ("v34 cnew 4096 0", v34(x), (x != (int)4096u)); EQ("b34 cnew 4096 0", b34(x), (x != (int)4096u) ? 7 : 3);
+# EQ("v35 cnew 4096 1", v35(x), ((int)4096u != x)); EQ("b35 cnew 4096 1", b35(x), ((int)4096u != x) ? 7 : 3);
+# EQ("v36 cnew 65534 0", v36(x), (x != (int)65534u)); EQ("b36 cnew 65534 0", b36(x), (x != (int)65534u) ? 7 : 3);
+# EQ("v37 cnew 65534 1", v37(x), ((int)65534u != x)); EQ("b37 cnew 65534 1", b37(x), ((int)65534u != x) ? 7 : 3);
+# EQ("v38 cnew 65535 0", v38(x), (x != (int)65535u)); EQ("b38 cnew 65535 0", b38(x), (x != (int)65535u) ? 7 : 3);
+# EQ("v39 cnew 65535 1", v39(x), ((int)65535u != x)); EQ("b39 cnew 65535 1", b39(x), ((int)65535u != x) ? 7 : 3);
+# }
+# static void t40(int x) {
+# EQ("v40 cnew 65536 0", v40(x), (x != (int)65536u)); EQ("b40 cnew 65536 0", b40(x), (x != (int)65536u) ? 7 : 3);
+# EQ("v41 cnew 65536 1", v41(x), ((int)65536u != x)); EQ("b41 cnew 65536 1", b41(x), ((int)65536u != x) ? 7 : 3);
+# EQ("v42 cnew 65537 0", v42(x), (x != (int)65537u)); EQ("b42 cnew 65537 0", b42(x), (x != (int)65537u) ? 7 : 3);
+# EQ("v43 cnew 65537 1", v43(x), ((int)65537u != x)); EQ("b43 cnew 65537 1", b43(x), ((int)65537u != x) ? 7 : 3);
+# EQ("v44 cnew -1 0", v44(x), (x != (int)4294967295u)); EQ("b44 cnew -1 0", b44(x), (x != (int)4294967295u) ? 7 : 3);
+# EQ("v45 cnew -1 1", v45(x), ((int)4294967295u != x)); EQ("b45 cnew -1 1", b45(x), ((int)4294967295u != x) ? 7 : 3);
+# EQ("v46 cnew -4096 0", v46(x), (x != (int)4294963200u)); EQ("b46 cnew -4096 0", b46(x), (x != (int)4294963200u) ? 7 : 3);
+# EQ("v47 cnew -4096 1", v47(x), ((int)4294963200u != x)); EQ("b47 cnew -4096 1", b47(x), ((int)4294963200u != x) ? 7 : 3);
+# EQ("v48 cnew 2147483647 0", v48(x), (x != (int)2147483647u)); EQ("b48 cnew 2147483647 0", b48(x), (x != (int)2147483647u) ? 7 : 3);
+# EQ("v49 cnew 2147483647 1", v49(x), ((int)2147483647u != x)); EQ("b49 cnew 2147483647 1", b49(x), ((int)2147483647u != x) ? 7 : 3);
+# EQ("v50 cnew -2147483648 0", v50(x), (x != (int)2147483648u)); EQ("b50 cnew -2147483648 0", b50(x), (x != (int)2147483648u) ? 7 : 3);
+# EQ("v51 cnew -2147483648 1", v51(x), ((int)2147483648u != x)); EQ("b51 cnew -2147483648 1", b51(x), ((int)2147483648u != x) ? 7 : 3);
+# EQ("v52 csltw 0 0", v52(x), (x < (int)0u)); EQ("b52 csltw 0 0", b52(x), (x < (int)0u) ? 7 : 3);
+# EQ("v53 csltw 0 1", v53(x), ((int)0u < x)); EQ("b53 csltw 0 1", b53(x), ((int)0u < x) ? 7 : 3);
+# EQ("v54 csltw 1 0", v54(x), (x < (int)1u)); EQ("b54 csltw 1 0", b54(x), (x < (int)1u) ? 7 : 3);
+# EQ("v55 csltw 1 1", v55(x), ((int)1u < x)); EQ("b55 csltw 1 1", b55(x), ((int)1u < x) ? 7 : 3);
+# EQ("v56 csltw 2 0", v56(x), (x < (int)2u)); EQ("b56 csltw 2 0", b56(x), (x < (int)2u) ? 7 : 3);
+# EQ("v57 csltw 2 1", v57(x), ((int)2u < x)); EQ("b57 csltw 2 1", b57(x), ((int)2u < x) ? 7 : 3);
+# EQ("v58 csltw 4095 0", v58(x), (x < (int)4095u)); EQ("b58 csltw 4095 0", b58(x), (x < (int)4095u) ? 7 : 3);
+# EQ("v59 csltw 4095 1", v59(x), ((int)4095u < x)); EQ("b59 csltw 4095 1", b59(x), ((int)4095u < x) ? 7 : 3);
+# EQ("v60 csltw 4096 0", v60(x), (x < (int)4096u)); EQ("b60 csltw 4096 0", b60(x), (x < (int)4096u) ? 7 : 3);
+# EQ("v61 csltw 4096 1", v61(x), ((int)4096u < x)); EQ("b61 csltw 4096 1", b61(x), ((int)4096u < x) ? 7 : 3);
+# EQ("v62 csltw 65534 0", v62(x), (x < (int)65534u)); EQ("b62 csltw 65534 0", b62(x), (x < (int)65534u) ? 7 : 3);
+# EQ("v63 csltw 65534 1", v63(x), ((int)65534u < x)); EQ("b63 csltw 65534 1", b63(x), ((int)65534u < x) ? 7 : 3);
+# EQ("v64 csltw 65535 0", v64(x), (x < (int)65535u)); EQ("b64 csltw 65535 0", b64(x), (x < (int)65535u) ? 7 : 3);
+# EQ("v65 csltw 65535 1", v65(x), ((int)65535u < x)); EQ("b65 csltw 65535 1", b65(x), ((int)65535u < x) ? 7 : 3);
+# EQ("v66 csltw 65536 0", v66(x), (x < (int)65536u)); EQ("b66 csltw 65536 0", b66(x), (x < (int)65536u) ? 7 : 3);
+# EQ("v67 csltw 65536 1", v67(x), ((int)65536u < x)); EQ("b67 csltw 65536 1", b67(x), ((int)65536u < x) ? 7 : 3);
+# EQ("v68 csltw 65537 0", v68(x), (x < (int)65537u)); EQ("b68 csltw 65537 0", b68(x), (x < (int)65537u) ? 7 : 3);
+# EQ("v69 csltw 65537 1", v69(x), ((int)65537u < x)); EQ("b69 csltw 65537 1", b69(x), ((int)65537u < x) ? 7 : 3);
+# EQ("v70 csltw -1 0", v70(x), (x < (int)4294967295u)); EQ("b70 csltw -1 0", b70(x), (x < (int)4294967295u) ? 7 : 3);
+# EQ("v71 csltw -1 1", v71(x), ((int)4294967295u < x)); EQ("b71 csltw -1 1", b71(x), ((int)4294967295u < x) ? 7 : 3);
+# EQ("v72 csltw -4096 0", v72(x), (x < (int)4294963200u)); EQ("b72 csltw -4096 0", b72(x), (x < (int)4294963200u) ? 7 : 3);
+# EQ("v73 csltw -4096 1", v73(x), ((int)4294963200u < x)); EQ("b73 csltw -4096 1", b73(x), ((int)4294963200u < x) ? 7 : 3);
+# EQ("v74 csltw 2147483647 0", v74(x), (x < (int)2147483647u)); EQ("b74 csltw 2147483647 0", b74(x), (x < (int)2147483647u) ? 7 : 3);
+# EQ("v75 csltw 2147483647 1", v75(x), ((int)2147483647u < x)); EQ("b75 csltw 2147483647 1", b75(x), ((int)2147483647u < x) ? 7 : 3);
+# EQ("v76 csltw -2147483648 0", v76(x), (x < (int)2147483648u)); EQ("b76 csltw -2147483648 0", b76(x), (x < (int)2147483648u) ? 7 : 3);
+# EQ("v77 csltw -2147483648 1", v77(x), ((int)2147483648u < x)); EQ("b77 csltw -2147483648 1", b77(x), ((int)2147483648u < x) ? 7 : 3);
+# EQ("v78 cslew 0 0", v78(x), (x <= (int)0u)); EQ("b78 cslew 0 0", b78(x), (x <= (int)0u) ? 7 : 3);
+# EQ("v79 cslew 0 1", v79(x), ((int)0u <= x)); EQ("b79 cslew 0 1", b79(x), ((int)0u <= x) ? 7 : 3);
+# }
+# static void t80(int x) {
+# EQ("v80 cslew 1 0", v80(x), (x <= (int)1u)); EQ("b80 cslew 1 0", b80(x), (x <= (int)1u) ? 7 : 3);
+# EQ("v81 cslew 1 1", v81(x), ((int)1u <= x)); EQ("b81 cslew 1 1", b81(x), ((int)1u <= x) ? 7 : 3);
+# EQ("v82 cslew 2 0", v82(x), (x <= (int)2u)); EQ("b82 cslew 2 0", b82(x), (x <= (int)2u) ? 7 : 3);
+# EQ("v83 cslew 2 1", v83(x), ((int)2u <= x)); EQ("b83 cslew 2 1", b83(x), ((int)2u <= x) ? 7 : 3);
+# EQ("v84 cslew 4095 0", v84(x), (x <= (int)4095u)); EQ("b84 cslew 4095 0", b84(x), (x <= (int)4095u) ? 7 : 3);
+# EQ("v85 cslew 4095 1", v85(x), ((int)4095u <= x)); EQ("b85 cslew 4095 1", b85(x), ((int)4095u <= x) ? 7 : 3);
+# EQ("v86 cslew 4096 0", v86(x), (x <= (int)4096u)); EQ("b86 cslew 4096 0", b86(x), (x <= (int)4096u) ? 7 : 3);
+# EQ("v87 cslew 4096 1", v87(x), ((int)4096u <= x)); EQ("b87 cslew 4096 1", b87(x), ((int)4096u <= x) ? 7 : 3);
+# EQ("v88 cslew 65534 0", v88(x), (x <= (int)65534u)); EQ("b88 cslew 65534 0", b88(x), (x <= (int)65534u) ? 7 : 3);
+# EQ("v89 cslew 65534 1", v89(x), ((int)65534u <= x)); EQ("b89 cslew 65534 1", b89(x), ((int)65534u <= x) ? 7 : 3);
+# EQ("v90 cslew 65535 0", v90(x), (x <= (int)65535u)); EQ("b90 cslew 65535 0", b90(x), (x <= (int)65535u) ? 7 : 3);
+# EQ("v91 cslew 65535 1", v91(x), ((int)65535u <= x)); EQ("b91 cslew 65535 1", b91(x), ((int)65535u <= x) ? 7 : 3);
+# EQ("v92 cslew 65536 0", v92(x), (x <= (int)65536u)); EQ("b92 cslew 65536 0", b92(x), (x <= (int)65536u) ? 7 : 3);
+# EQ("v93 cslew 65536 1", v93(x), ((int)65536u <= x)); EQ("b93 cslew 65536 1", b93(x), ((int)65536u <= x) ? 7 : 3);
+# EQ("v94 cslew 65537 0", v94(x), (x <= (int)65537u)); EQ("b94 cslew 65537 0", b94(x), (x <= (int)65537u) ? 7 : 3);
+# EQ("v95 cslew 65537 1", v95(x), ((int)65537u <= x)); EQ("b95 cslew 65537 1", b95(x), ((int)65537u <= x) ? 7 : 3);
+# EQ("v96 cslew -1 0", v96(x), (x <= (int)4294967295u)); EQ("b96 cslew -1 0", b96(x), (x <= (int)4294967295u) ? 7 : 3);
+# EQ("v97 cslew -1 1", v97(x), ((int)4294967295u <= x)); EQ("b97 cslew -1 1", b97(x), ((int)4294967295u <= x) ? 7 : 3);
+# EQ("v98 cslew -4096 0", v98(x), (x <= (int)4294963200u)); EQ("b98 cslew -4096 0", b98(x), (x <= (int)4294963200u) ? 7 : 3);
+# EQ("v99 cslew -4096 1", v99(x), ((int)4294963200u <= x)); EQ("b99 cslew -4096 1", b99(x), ((int)4294963200u <= x) ? 7 : 3);
+# EQ("v100 cslew 2147483647 0", v100(x), (x <= (int)2147483647u)); EQ("b100 cslew 2147483647 0", b100(x), (x <= (int)2147483647u) ? 7 : 3);
+# EQ("v101 cslew 2147483647 1", v101(x), ((int)2147483647u <= x)); EQ("b101 cslew 2147483647 1", b101(x), ((int)2147483647u <= x) ? 7 : 3);
+# EQ("v102 cslew -2147483648 0", v102(x), (x <= (int)2147483648u)); EQ("b102 cslew -2147483648 0", b102(x), (x <= (int)2147483648u) ? 7 : 3);
+# EQ("v103 cslew -2147483648 1", v103(x), ((int)2147483648u <= x)); EQ("b103 cslew -2147483648 1", b103(x), ((int)2147483648u <= x) ? 7 : 3);
+# EQ("v104 csgtw 0 0", v104(x), (x > (int)0u)); EQ("b104 csgtw 0 0", b104(x), (x > (int)0u) ? 7 : 3);
+# EQ("v105 csgtw 0 1", v105(x), ((int)0u > x)); EQ("b105 csgtw 0 1", b105(x), ((int)0u > x) ? 7 : 3);
+# EQ("v106 csgtw 1 0", v106(x), (x > (int)1u)); EQ("b106 csgtw 1 0", b106(x), (x > (int)1u) ? 7 : 3);
+# EQ("v107 csgtw 1 1", v107(x), ((int)1u > x)); EQ("b107 csgtw 1 1", b107(x), ((int)1u > x) ? 7 : 3);
+# EQ("v108 csgtw 2 0", v108(x), (x > (int)2u)); EQ("b108 csgtw 2 0", b108(x), (x > (int)2u) ? 7 : 3);
+# EQ("v109 csgtw 2 1", v109(x), ((int)2u > x)); EQ("b109 csgtw 2 1", b109(x), ((int)2u > x) ? 7 : 3);
+# EQ("v110 csgtw 4095 0", v110(x), (x > (int)4095u)); EQ("b110 csgtw 4095 0", b110(x), (x > (int)4095u) ? 7 : 3);
+# EQ("v111 csgtw 4095 1", v111(x), ((int)4095u > x)); EQ("b111 csgtw 4095 1", b111(x), ((int)4095u > x) ? 7 : 3);
+# EQ("v112 csgtw 4096 0", v112(x), (x > (int)4096u)); EQ("b112 csgtw 4096 0", b112(x), (x > (int)4096u) ? 7 : 3);
+# EQ("v113 csgtw 4096 1", v113(x), ((int)4096u > x)); EQ("b113 csgtw 4096 1", b113(x), ((int)4096u > x) ? 7 : 3);
+# EQ("v114 csgtw 65534 0", v114(x), (x > (int)65534u)); EQ("b114 csgtw 65534 0", b114(x), (x > (int)65534u) ? 7 : 3);
+# EQ("v115 csgtw 65534 1", v115(x), ((int)65534u > x)); EQ("b115 csgtw 65534 1", b115(x), ((int)65534u > x) ? 7 : 3);
+# EQ("v116 csgtw 65535 0", v116(x), (x > (int)65535u)); EQ("b116 csgtw 65535 0", b116(x), (x > (int)65535u) ? 7 : 3);
+# EQ("v117 csgtw 65535 1", v117(x), ((int)65535u > x)); EQ("b117 csgtw 65535 1", b117(x), ((int)65535u > x) ? 7 : 3);
+# EQ("v118 csgtw 65536 0", v118(x), (x > (int)65536u)); EQ("b118 csgtw 65536 0", b118(x), (x > (int)65536u) ? 7 : 3);
+# EQ("v119 csgtw 65536 1", v119(x), ((int)65536u > x)); EQ("b119 csgtw 65536 1", b119(x), ((int)65536u > x) ? 7 : 3);
+# }
+# static void t120(int x) {
+# EQ("v120 csgtw 65537 0", v120(x), (x > (int)65537u)); EQ("b120 csgtw 65537 0", b120(x), (x > (int)65537u) ? 7 : 3);
+# EQ("v121 csgtw 65537 1", v121(x), ((int)65537u > x)); EQ("b121 csgtw 65537 1", b121(x), ((int)65537u > x) ? 7 : 3);
+# EQ("v122 csgtw -1 0", v122(x), (x > (int)4294967295u)); EQ("b122 csgtw -1 0", b122(x), (x > (int)4294967295u) ? 7 : 3);
+# EQ("v123 csgtw -1 1", v123(x), ((int)4294967295u > x)); EQ("b123 csgtw -1 1", b123(x), ((int)4294967295u > x) ? 7 : 3);
+# EQ("v124 csgtw -4096 0", v124(x), (x > (int)4294963200u)); EQ("b124 csgtw -4096 0", b124(x), (x > (int)4294963200u) ? 7 : 3);
+# EQ("v125 csgtw -4096 1", v125(x), ((int)4294963200u > x)); EQ("b125 csgtw -4096 1", b125(x), ((int)4294963200u > x) ? 7 : 3);
+# EQ("v126 csgtw 2147483647 0", v126(x), (x > (int)2147483647u)); EQ("b126 csgtw 2147483647 0", b126(x), (x > (int)2147483647u) ? 7 : 3);
+# EQ("v127 csgtw 2147483647 1", v127(x), ((int)2147483647u > x)); EQ("b127 csgtw 2147483647 1", b127(x), ((int)2147483647u > x) ? 7 : 3);
+# EQ("v128 csgtw -2147483648 0", v128(x), (x > (int)2147483648u)); EQ("b128 csgtw -2147483648 0", b128(x), (x > (int)2147483648u) ? 7 : 3);
+# EQ("v129 csgtw -2147483648 1", v129(x), ((int)2147483648u > x)); EQ("b129 csgtw -2147483648 1", b129(x), ((int)2147483648u > x) ? 7 : 3);
+# EQ("v130 csgew 0 0", v130(x), (x >= (int)0u)); EQ("b130 csgew 0 0", b130(x), (x >= (int)0u) ? 7 : 3);
+# EQ("v131 csgew 0 1", v131(x), ((int)0u >= x)); EQ("b131 csgew 0 1", b131(x), ((int)0u >= x) ? 7 : 3);
+# EQ("v132 csgew 1 0", v132(x), (x >= (int)1u)); EQ("b132 csgew 1 0", b132(x), (x >= (int)1u) ? 7 : 3);
+# EQ("v133 csgew 1 1", v133(x), ((int)1u >= x)); EQ("b133 csgew 1 1", b133(x), ((int)1u >= x) ? 7 : 3);
+# EQ("v134 csgew 2 0", v134(x), (x >= (int)2u)); EQ("b134 csgew 2 0", b134(x), (x >= (int)2u) ? 7 : 3);
+# EQ("v135 csgew 2 1", v135(x), ((int)2u >= x)); EQ("b135 csgew 2 1", b135(x), ((int)2u >= x) ? 7 : 3);
+# EQ("v136 csgew 4095 0", v136(x), (x >= (int)4095u)); EQ("b136 csgew 4095 0", b136(x), (x >= (int)4095u) ? 7 : 3);
+# EQ("v137 csgew 4095 1", v137(x), ((int)4095u >= x)); EQ("b137 csgew 4095 1", b137(x), ((int)4095u >= x) ? 7 : 3);
+# EQ("v138 csgew 4096 0", v138(x), (x >= (int)4096u)); EQ("b138 csgew 4096 0", b138(x), (x >= (int)4096u) ? 7 : 3);
+# EQ("v139 csgew 4096 1", v139(x), ((int)4096u >= x)); EQ("b139 csgew 4096 1", b139(x), ((int)4096u >= x) ? 7 : 3);
+# EQ("v140 csgew 65534 0", v140(x), (x >= (int)65534u)); EQ("b140 csgew 65534 0", b140(x), (x >= (int)65534u) ? 7 : 3);
+# EQ("v141 csgew 65534 1", v141(x), ((int)65534u >= x)); EQ("b141 csgew 65534 1", b141(x), ((int)65534u >= x) ? 7 : 3);
+# EQ("v142 csgew 65535 0", v142(x), (x >= (int)65535u)); EQ("b142 csgew 65535 0", b142(x), (x >= (int)65535u) ? 7 : 3);
+# EQ("v143 csgew 65535 1", v143(x), ((int)65535u >= x)); EQ("b143 csgew 65535 1", b143(x), ((int)65535u >= x) ? 7 : 3);
+# EQ("v144 csgew 65536 0", v144(x), (x >= (int)65536u)); EQ("b144 csgew 65536 0", b144(x), (x >= (int)65536u) ? 7 : 3);
+# EQ("v145 csgew 65536 1", v145(x), ((int)65536u >= x)); EQ("b145 csgew 65536 1", b145(x), ((int)65536u >= x) ? 7 : 3);
+# EQ("v146 csgew 65537 0", v146(x), (x >= (int)65537u)); EQ("b146 csgew 65537 0", b146(x), (x >= (int)65537u) ? 7 : 3);
+# EQ("v147 csgew 65537 1", v147(x), ((int)65537u >= x)); EQ("b147 csgew 65537 1", b147(x), ((int)65537u >= x) ? 7 : 3);
+# EQ("v148 csgew -1 0", v148(x), (x >= (int)4294967295u)); EQ("b148 csgew -1 0", b148(x), (x >= (int)4294967295u) ? 7 : 3);
+# EQ("v149 csgew -1 1", v149(x), ((int)4294967295u >= x)); EQ("b149 csgew -1 1", b149(x), ((int)4294967295u >= x) ? 7 : 3);
+# EQ("v150 csgew -4096 0", v150(x), (x >= (int)4294963200u)); EQ("b150 csgew -4096 0", b150(x), (x >= (int)4294963200u) ? 7 : 3);
+# EQ("v151 csgew -4096 1", v151(x), ((int)4294963200u >= x)); EQ("b151 csgew -4096 1", b151(x), ((int)4294963200u >= x) ? 7 : 3);
+# EQ("v152 csgew 2147483647 0", v152(x), (x >= (int)2147483647u)); EQ("b152 csgew 2147483647 0", b152(x), (x >= (int)2147483647u) ? 7 : 3);
+# EQ("v153 csgew 2147483647 1", v153(x), ((int)2147483647u >= x)); EQ("b153 csgew 2147483647 1", b153(x), ((int)2147483647u >= x) ? 7 : 3);
+# EQ("v154 csgew -2147483648 0", v154(x), (x >= (int)2147483648u)); EQ("b154 csgew -2147483648 0", b154(x), (x >= (int)2147483648u) ? 7 : 3);
+# EQ("v155 csgew -2147483648 1", v155(x), ((int)2147483648u >= x)); EQ("b155 csgew -2147483648 1", b155(x), ((int)2147483648u >= x) ? 7 : 3);
+# EQ("v156 cultw 0 0", v156(x), ((unsigned)x < (unsigned)(int)0u)); EQ("b156 cultw 0 0", b156(x), ((unsigned)x < (unsigned)(int)0u) ? 7 : 3);
+# EQ("v157 cultw 0 1", v157(x), ((unsigned)(int)0u < (unsigned)x)); EQ("b157 cultw 0 1", b157(x), ((unsigned)(int)0u < (unsigned)x) ? 7 : 3);
+# EQ("v158 cultw 1 0", v158(x), ((unsigned)x < (unsigned)(int)1u)); EQ("b158 cultw 1 0", b158(x), ((unsigned)x < (unsigned)(int)1u) ? 7 : 3);
+# EQ("v159 cultw 1 1", v159(x), ((unsigned)(int)1u < (unsigned)x)); EQ("b159 cultw 1 1", b159(x), ((unsigned)(int)1u < (unsigned)x) ? 7 : 3);
+# }
+# static void t160(int x) {
+# EQ("v160 cultw 2 0", v160(x), ((unsigned)x < (unsigned)(int)2u)); EQ("b160 cultw 2 0", b160(x), ((unsigned)x < (unsigned)(int)2u) ? 7 : 3);
+# EQ("v161 cultw 2 1", v161(x), ((unsigned)(int)2u < (unsigned)x)); EQ("b161 cultw 2 1", b161(x), ((unsigned)(int)2u < (unsigned)x) ? 7 : 3);
+# EQ("v162 cultw 4095 0", v162(x), ((unsigned)x < (unsigned)(int)4095u)); EQ("b162 cultw 4095 0", b162(x), ((unsigned)x < (unsigned)(int)4095u) ? 7 : 3);
+# EQ("v163 cultw 4095 1", v163(x), ((unsigned)(int)4095u < (unsigned)x)); EQ("b163 cultw 4095 1", b163(x), ((unsigned)(int)4095u < (unsigned)x) ? 7 : 3);
+# EQ("v164 cultw 4096 0", v164(x), ((unsigned)x < (unsigned)(int)4096u)); EQ("b164 cultw 4096 0", b164(x), ((unsigned)x < (unsigned)(int)4096u) ? 7 : 3);
+# EQ("v165 cultw 4096 1", v165(x), ((unsigned)(int)4096u < (unsigned)x)); EQ("b165 cultw 4096 1", b165(x), ((unsigned)(int)4096u < (unsigned)x) ? 7 : 3);
+# EQ("v166 cultw 65534 0", v166(x), ((unsigned)x < (unsigned)(int)65534u)); EQ("b166 cultw 65534 0", b166(x), ((unsigned)x < (unsigned)(int)65534u) ? 7 : 3);
+# EQ("v167 cultw 65534 1", v167(x), ((unsigned)(int)65534u < (unsigned)x)); EQ("b167 cultw 65534 1", b167(x), ((unsigned)(int)65534u < (unsigned)x) ? 7 : 3);
+# EQ("v168 cultw 65535 0", v168(x), ((unsigned)x < (unsigned)(int)65535u)); EQ("b168 cultw 65535 0", b168(x), ((unsigned)x < (unsigned)(int)65535u) ? 7 : 3);
+# EQ("v169 cultw 65535 1", v169(x), ((unsigned)(int)65535u < (unsigned)x)); EQ("b169 cultw 65535 1", b169(x), ((unsigned)(int)65535u < (unsigned)x) ? 7 : 3);
+# EQ("v170 cultw 65536 0", v170(x), ((unsigned)x < (unsigned)(int)65536u)); EQ("b170 cultw 65536 0", b170(x), ((unsigned)x < (unsigned)(int)65536u) ? 7 : 3);
+# EQ("v171 cultw 65536 1", v171(x), ((unsigned)(int)65536u < (unsigned)x)); EQ("b171 cultw 65536 1", b171(x), ((unsigned)(int)65536u < (unsigned)x) ? 7 : 3);
+# EQ("v172 cultw 65537 0", v172(x), ((unsigned)x < (unsigned)(int)65537u)); EQ("b172 cultw 65537 0", b172(x), ((unsigned)x < (unsigned)(int)65537u) ? 7 : 3);
+# EQ("v173 cultw 65537 1", v173(x), ((unsigned)(int)65537u < (unsigned)x)); EQ("b173 cultw 65537 1", b173(x), ((unsigned)(int)65537u < (unsigned)x) ? 7 : 3);
+# EQ("v174 cultw -1 0", v174(x), ((unsigned)x < (unsigned)(int)4294967295u)); EQ("b174 cultw -1 0", b174(x), ((unsigned)x < (unsigned)(int)4294967295u) ? 7 : 3);
+# EQ("v175 cultw -1 1", v175(x), ((unsigned)(int)4294967295u < (unsigned)x)); EQ("b175 cultw -1 1", b175(x), ((unsigned)(int)4294967295u < (unsigned)x) ? 7 : 3);
+# EQ("v176 cultw -4096 0", v176(x), ((unsigned)x < (unsigned)(int)4294963200u)); EQ("b176 cultw -4096 0", b176(x), ((unsigned)x < (unsigned)(int)4294963200u) ? 7 : 3);
+# EQ("v177 cultw -4096 1", v177(x), ((unsigned)(int)4294963200u < (unsigned)x)); EQ("b177 cultw -4096 1", b177(x), ((unsigned)(int)4294963200u < (unsigned)x) ? 7 : 3);
+# EQ("v178 cultw 2147483647 0", v178(x), ((unsigned)x < (unsigned)(int)2147483647u)); EQ("b178 cultw 2147483647 0", b178(x), ((unsigned)x < (unsigned)(int)2147483647u) ? 7 : 3);
+# EQ("v179 cultw 2147483647 1", v179(x), ((unsigned)(int)2147483647u < (unsigned)x)); EQ("b179 cultw 2147483647 1", b179(x), ((unsigned)(int)2147483647u < (unsigned)x) ? 7 : 3);
+# EQ("v180 cultw -2147483648 0", v180(x), ((unsigned)x < (unsigned)(int)2147483648u)); EQ("b180 cultw -2147483648 0", b180(x), ((unsigned)x < (unsigned)(int)2147483648u) ? 7 : 3);
+# EQ("v181 cultw -2147483648 1", v181(x), ((unsigned)(int)2147483648u < (unsigned)x)); EQ("b181 cultw -2147483648 1", b181(x), ((unsigned)(int)2147483648u < (unsigned)x) ? 7 : 3);
+# EQ("v182 culew 0 0", v182(x), ((unsigned)x <= (unsigned)(int)0u)); EQ("b182 culew 0 0", b182(x), ((unsigned)x <= (unsigned)(int)0u) ? 7 : 3);
+# EQ("v183 culew 0 1", v183(x), ((unsigned)(int)0u <= (unsigned)x)); EQ("b183 culew 0 1", b183(x), ((unsigned)(int)0u <= (unsigned)x) ? 7 : 3);
+# EQ("v184 culew 1 0", v184(x), ((unsigned)x <= (unsigned)(int)1u)); EQ("b184 culew 1 0", b184(x), ((unsigned)x <= (unsigned)(int)1u) ? 7 : 3);
+# EQ("v185 culew 1 1", v185(x), ((unsigned)(int)1u <= (unsigned)x)); EQ("b185 culew 1 1", b185(x), ((unsigned)(int)1u <= (unsigned)x) ? 7 : 3);
+# EQ("v186 culew 2 0", v186(x), ((unsigned)x <= (unsigned)(int)2u)); EQ("b186 culew 2 0", b186(x), ((unsigned)x <= (unsigned)(int)2u) ? 7 : 3);
+# EQ("v187 culew 2 1", v187(x), ((unsigned)(int)2u <= (unsigned)x)); EQ("b187 culew 2 1", b187(x), ((unsigned)(int)2u <= (unsigned)x) ? 7 : 3);
+# EQ("v188 culew 4095 0", v188(x), ((unsigned)x <= (unsigned)(int)4095u)); EQ("b188 culew 4095 0", b188(x), ((unsigned)x <= (unsigned)(int)4095u) ? 7 : 3);
+# EQ("v189 culew 4095 1", v189(x), ((unsigned)(int)4095u <= (unsigned)x)); EQ("b189 culew 4095 1", b189(x), ((unsigned)(int)4095u <= (unsigned)x) ? 7 : 3);
+# EQ("v190 culew 4096 0", v190(x), ((unsigned)x <= (unsigned)(int)4096u)); EQ("b190 culew 4096 0", b190(x), ((unsigned)x <= (unsigned)(int)4096u) ? 7 : 3);
+# EQ("v191 culew 4096 1", v191(x), ((unsigned)(int)4096u <= (unsigned)x)); EQ("b191 culew 4096 1", b191(x), ((unsigned)(int)4096u <= (unsigned)x) ? 7 : 3);
+# EQ("v192 culew 65534 0", v192(x), ((unsigned)x <= (unsigned)(int)65534u)); EQ("b192 culew 65534 0", b192(x), ((unsigned)x <= (unsigned)(int)65534u) ? 7 : 3);
+# EQ("v193 culew 65534 1", v193(x), ((unsigned)(int)65534u <= (unsigned)x)); EQ("b193 culew 65534 1", b193(x), ((unsigned)(int)65534u <= (unsigned)x) ? 7 : 3);
+# EQ("v194 culew 65535 0", v194(x), ((unsigned)x <= (unsigned)(int)65535u)); EQ("b194 culew 65535 0", b194(x), ((unsigned)x <= (unsigned)(int)65535u) ? 7 : 3);
+# EQ("v195 culew 65535 1", v195(x), ((unsigned)(int)65535u <= (unsigned)x)); EQ("b195 culew 65535 1", b195(x), ((unsigned)(int)65535u <= (unsigned)x) ? 7 : 3);
+# EQ("v196 culew 65536 0", v196(x), ((unsigned)x <= (unsigned)(int)65536u)); EQ("b196 culew 65536 0", b196(x), ((unsigned)x <= (unsigned)(int)65536u) ? 7 : 3);
+# EQ("v197 culew 65536 1", v197(x), ((unsigned)(int)65536u <= (unsigned)x)); EQ("b197 culew 65536 1", b197(x), ((unsigned)(int)65536u <= (unsigned)x) ? 7 : 3);
+# EQ("v198 culew 65537 0", v198(x), ((unsigned)x <= (unsigned)(int)65537u)); EQ("b198 culew 65537 0", b198(x), ((unsigned)x <= (unsigned)(int)65537u) ? 7 : 3);
+# EQ("v199 culew 65537 1", v199(x), ((unsigned)(int)65537u <= (unsigned)x)); EQ("b199 culew 65537 1", b199(x), ((unsigned)(int)65537u <= (unsigned)x) ? 7 : 3);
+# }
+# static void t200(int x) {
+# EQ("v200 culew -1 0", v200(x), ((unsigned)x <= (unsigned)(int)4294967295u)); EQ("b200 culew -1 0", b200(x), ((unsigned)x <= (unsigned)(int)4294967295u) ? 7 : 3);
+# EQ("v201 culew -1 1", v201(x), ((unsigned)(int)4294967295u <= (unsigned)x)); EQ("b201 culew -1 1", b201(x), ((unsigned)(int)4294967295u <= (unsigned)x) ? 7 : 3);
+# EQ("v202 culew -4096 0", v202(x), ((unsigned)x <= (unsigned)(int)4294963200u)); EQ("b202 culew -4096 0", b202(x), ((unsigned)x <= (unsigned)(int)4294963200u) ? 7 : 3);
+# EQ("v203 culew -4096 1", v203(x), ((unsigned)(int)4294963200u <= (unsigned)x)); EQ("b203 culew -4096 1", b203(x), ((unsigned)(int)4294963200u <= (unsigned)x) ? 7 : 3);
+# EQ("v204 culew 2147483647 0", v204(x), ((unsigned)x <= (unsigned)(int)2147483647u)); EQ("b204 culew 2147483647 0", b204(x), ((unsigned)x <= (unsigned)(int)2147483647u) ? 7 : 3);
+# EQ("v205 culew 2147483647 1", v205(x), ((unsigned)(int)2147483647u <= (unsigned)x)); EQ("b205 culew 2147483647 1", b205(x), ((unsigned)(int)2147483647u <= (unsigned)x) ? 7 : 3);
+# EQ("v206 culew -2147483648 0", v206(x), ((unsigned)x <= (unsigned)(int)2147483648u)); EQ("b206 culew -2147483648 0", b206(x), ((unsigned)x <= (unsigned)(int)2147483648u) ? 7 : 3);
+# EQ("v207 culew -2147483648 1", v207(x), ((unsigned)(int)2147483648u <= (unsigned)x)); EQ("b207 culew -2147483648 1", b207(x), ((unsigned)(int)2147483648u <= (unsigned)x) ? 7 : 3);
+# EQ("v208 cugtw 0 0", v208(x), ((unsigned)x > (unsigned)(int)0u)); EQ("b208 cugtw 0 0", b208(x), ((unsigned)x > (unsigned)(int)0u) ? 7 : 3);
+# EQ("v209 cugtw 0 1", v209(x), ((unsigned)(int)0u > (unsigned)x)); EQ("b209 cugtw 0 1", b209(x), ((unsigned)(int)0u > (unsigned)x) ? 7 : 3);
+# EQ("v210 cugtw 1 0", v210(x), ((unsigned)x > (unsigned)(int)1u)); EQ("b210 cugtw 1 0", b210(x), ((unsigned)x > (unsigned)(int)1u) ? 7 : 3);
+# EQ("v211 cugtw 1 1", v211(x), ((unsigned)(int)1u > (unsigned)x)); EQ("b211 cugtw 1 1", b211(x), ((unsigned)(int)1u > (unsigned)x) ? 7 : 3);
+# EQ("v212 cugtw 2 0", v212(x), ((unsigned)x > (unsigned)(int)2u)); EQ("b212 cugtw 2 0", b212(x), ((unsigned)x > (unsigned)(int)2u) ? 7 : 3);
+# EQ("v213 cugtw 2 1", v213(x), ((unsigned)(int)2u > (unsigned)x)); EQ("b213 cugtw 2 1", b213(x), ((unsigned)(int)2u > (unsigned)x) ? 7 : 3);
+# EQ("v214 cugtw 4095 0", v214(x), ((unsigned)x > (unsigned)(int)4095u)); EQ("b214 cugtw 4095 0", b214(x), ((unsigned)x > (unsigned)(int)4095u) ? 7 : 3);
+# EQ("v215 cugtw 4095 1", v215(x), ((unsigned)(int)4095u > (unsigned)x)); EQ("b215 cugtw 4095 1", b215(x), ((unsigned)(int)4095u > (unsigned)x) ? 7 : 3);
+# EQ("v216 cugtw 4096 0", v216(x), ((unsigned)x > (unsigned)(int)4096u)); EQ("b216 cugtw 4096 0", b216(x), ((unsigned)x > (unsigned)(int)4096u) ? 7 : 3);
+# EQ("v217 cugtw 4096 1", v217(x), ((unsigned)(int)4096u > (unsigned)x)); EQ("b217 cugtw 4096 1", b217(x), ((unsigned)(int)4096u > (unsigned)x) ? 7 : 3);
+# EQ("v218 cugtw 65534 0", v218(x), ((unsigned)x > (unsigned)(int)65534u)); EQ("b218 cugtw 65534 0", b218(x), ((unsigned)x > (unsigned)(int)65534u) ? 7 : 3);
+# EQ("v219 cugtw 65534 1", v219(x), ((unsigned)(int)65534u > (unsigned)x)); EQ("b219 cugtw 65534 1", b219(x), ((unsigned)(int)65534u > (unsigned)x) ? 7 : 3);
+# EQ("v220 cugtw 65535 0", v220(x), ((unsigned)x > (unsigned)(int)65535u)); EQ("b220 cugtw 65535 0", b220(x), ((unsigned)x > (unsigned)(int)65535u) ? 7 : 3);
+# EQ("v221 cugtw 65535 1", v221(x), ((unsigned)(int)65535u > (unsigned)x)); EQ("b221 cugtw 65535 1", b221(x), ((unsigned)(int)65535u > (unsigned)x) ? 7 : 3);
+# EQ("v222 cugtw 65536 0", v222(x), ((unsigned)x > (unsigned)(int)65536u)); EQ("b222 cugtw 65536 0", b222(x), ((unsigned)x > (unsigned)(int)65536u) ? 7 : 3);
+# EQ("v223 cugtw 65536 1", v223(x), ((unsigned)(int)65536u > (unsigned)x)); EQ("b223 cugtw 65536 1", b223(x), ((unsigned)(int)65536u > (unsigned)x) ? 7 : 3);
+# EQ("v224 cugtw 65537 0", v224(x), ((unsigned)x > (unsigned)(int)65537u)); EQ("b224 cugtw 65537 0", b224(x), ((unsigned)x > (unsigned)(int)65537u) ? 7 : 3);
+# EQ("v225 cugtw 65537 1", v225(x), ((unsigned)(int)65537u > (unsigned)x)); EQ("b225 cugtw 65537 1", b225(x), ((unsigned)(int)65537u > (unsigned)x) ? 7 : 3);
+# EQ("v226 cugtw -1 0", v226(x), ((unsigned)x > (unsigned)(int)4294967295u)); EQ("b226 cugtw -1 0", b226(x), ((unsigned)x > (unsigned)(int)4294967295u) ? 7 : 3);
+# EQ("v227 cugtw -1 1", v227(x), ((unsigned)(int)4294967295u > (unsigned)x)); EQ("b227 cugtw -1 1", b227(x), ((unsigned)(int)4294967295u > (unsigned)x) ? 7 : 3);
+# EQ("v228 cugtw -4096 0", v228(x), ((unsigned)x > (unsigned)(int)4294963200u)); EQ("b228 cugtw -4096 0", b228(x), ((unsigned)x > (unsigned)(int)4294963200u) ? 7 : 3);
+# EQ("v229 cugtw -4096 1", v229(x), ((unsigned)(int)4294963200u > (unsigned)x)); EQ("b229 cugtw -4096 1", b229(x), ((unsigned)(int)4294963200u > (unsigned)x) ? 7 : 3);
+# EQ("v230 cugtw 2147483647 0", v230(x), ((unsigned)x > (unsigned)(int)2147483647u)); EQ("b230 cugtw 2147483647 0", b230(x), ((unsigned)x > (unsigned)(int)2147483647u) ? 7 : 3);
+# EQ("v231 cugtw 2147483647 1", v231(x), ((unsigned)(int)2147483647u > (unsigned)x)); EQ("b231 cugtw 2147483647 1", b231(x), ((unsigned)(int)2147483647u > (unsigned)x) ? 7 : 3);
+# EQ("v232 cugtw -2147483648 0", v232(x), ((unsigned)x > (unsigned)(int)2147483648u)); EQ("b232 cugtw -2147483648 0", b232(x), ((unsigned)x > (unsigned)(int)2147483648u) ? 7 : 3);
+# EQ("v233 cugtw -2147483648 1", v233(x), ((unsigned)(int)2147483648u > (unsigned)x)); EQ("b233 cugtw -2147483648 1", b233(x), ((unsigned)(int)2147483648u > (unsigned)x) ? 7 : 3);
+# EQ("v234 cugew 0 0", v234(x), ((unsigned)x >= (unsigned)(int)0u)); EQ("b234 cugew 0 0", b234(x), ((unsigned)x >= (unsigned)(int)0u) ? 7 : 3);
+# EQ("v235 cugew 0 1", v235(x), ((unsigned)(int)0u >= (unsigned)x)); EQ("b235 cugew 0 1", b235(x), ((unsigned)(int)0u >= (unsigned)x) ? 7 : 3);
+# EQ("v236 cugew 1 0", v236(x), ((unsigned)x >= (unsigned)(int)1u)); EQ("b236 cugew 1 0", b236(x), ((unsigned)x >= (unsigned)(int)1u) ? 7 : 3);
+# EQ("v237 cugew 1 1", v237(x), ((unsigned)(int)1u >= (unsigned)x)); EQ("b237 cugew 1 1", b237(x), ((unsigned)(int)1u >= (unsigned)x) ? 7 : 3);
+# EQ("v238 cugew 2 0", v238(x), ((unsigned)x >= (unsigned)(int)2u)); EQ("b238 cugew 2 0", b238(x), ((unsigned)x >= (unsigned)(int)2u) ? 7 : 3);
+# EQ("v239 cugew 2 1", v239(x), ((unsigned)(int)2u >= (unsigned)x)); EQ("b239 cugew 2 1", b239(x), ((unsigned)(int)2u >= (unsigned)x) ? 7 : 3);
+# }
+# static void t240(int x) {
+# EQ("v240 cugew 4095 0", v240(x), ((unsigned)x >= (unsigned)(int)4095u)); EQ("b240 cugew 4095 0", b240(x), ((unsigned)x >= (unsigned)(int)4095u) ? 7 : 3);
+# EQ("v241 cugew 4095 1", v241(x), ((unsigned)(int)4095u >= (unsigned)x)); EQ("b241 cugew 4095 1", b241(x), ((unsigned)(int)4095u >= (unsigned)x) ? 7 : 3);
+# EQ("v242 cugew 4096 0", v242(x), ((unsigned)x >= (unsigned)(int)4096u)); EQ("b242 cugew 4096 0", b242(x), ((unsigned)x >= (unsigned)(int)4096u) ? 7 : 3);
+# EQ("v243 cugew 4096 1", v243(x), ((unsigned)(int)4096u >= (unsigned)x)); EQ("b243 cugew 4096 1", b243(x), ((unsigned)(int)4096u >= (unsigned)x) ? 7 : 3);
+# EQ("v244 cugew 65534 0", v244(x), ((unsigned)x >= (unsigned)(int)65534u)); EQ("b244 cugew 65534 0", b244(x), ((unsigned)x >= (unsigned)(int)65534u) ? 7 : 3);
+# EQ("v245 cugew 65534 1", v245(x), ((unsigned)(int)65534u >= (unsigned)x)); EQ("b245 cugew 65534 1", b245(x), ((unsigned)(int)65534u >= (unsigned)x) ? 7 : 3);
+# EQ("v246 cugew 65535 0", v246(x), ((unsigned)x >= (unsigned)(int)65535u)); EQ("b246 cugew 65535 0", b246(x), ((unsigned)x >= (unsigned)(int)65535u) ? 7 : 3);
+# EQ("v247 cugew 65535 1", v247(x), ((unsigned)(int)65535u >= (unsigned)x)); EQ("b247 cugew 65535 1", b247(x), ((unsigned)(int)65535u >= (unsigned)x) ? 7 : 3);
+# EQ("v248 cugew 65536 0", v248(x), ((unsigned)x >= (unsigned)(int)65536u)); EQ("b248 cugew 65536 0", b248(x), ((unsigned)x >= (unsigned)(int)65536u) ? 7 : 3);
+# EQ("v249 cugew 65536 1", v249(x), ((unsigned)(int)65536u >= (unsigned)x)); EQ("b249 cugew 65536 1", b249(x), ((unsigned)(int)65536u >= (unsigned)x) ? 7 : 3);
+# EQ("v250 cugew 65537 0", v250(x), ((unsigned)x >= (unsigned)(int)65537u)); EQ("b250 cugew 65537 0", b250(x), ((unsigned)x >= (unsigned)(int)65537u) ? 7 : 3);
+# EQ("v251 cugew 65537 1", v251(x), ((unsigned)(int)65537u >= (unsigned)x)); EQ("b251 cugew 65537 1", b251(x), ((unsigned)(int)65537u >= (unsigned)x) ? 7 : 3);
+# EQ("v252 cugew -1 0", v252(x), ((unsigned)x >= (unsigned)(int)4294967295u)); EQ("b252 cugew -1 0", b252(x), ((unsigned)x >= (unsigned)(int)4294967295u) ? 7 : 3);
+# EQ("v253 cugew -1 1", v253(x), ((unsigned)(int)4294967295u >= (unsigned)x)); EQ("b253 cugew -1 1", b253(x), ((unsigned)(int)4294967295u >= (unsigned)x) ? 7 : 3);
+# EQ("v254 cugew -4096 0", v254(x), ((unsigned)x >= (unsigned)(int)4294963200u)); EQ("b254 cugew -4096 0", b254(x), ((unsigned)x >= (unsigned)(int)4294963200u) ? 7 : 3);
+# EQ("v255 cugew -4096 1", v255(x), ((unsigned)(int)4294963200u >= (unsigned)x)); EQ("b255 cugew -4096 1", b255(x), ((unsigned)(int)4294963200u >= (unsigned)x) ? 7 : 3);
+# EQ("v256 cugew 2147483647 0", v256(x), ((unsigned)x >= (unsigned)(int)2147483647u)); EQ("b256 cugew 2147483647 0", b256(x), ((unsigned)x >= (unsigned)(int)2147483647u) ? 7 : 3);
+# EQ("v257 cugew 2147483647 1", v257(x), ((unsigned)(int)2147483647u >= (unsigned)x)); EQ("b257 cugew 2147483647 1", b257(x), ((unsigned)(int)2147483647u >= (unsigned)x) ? 7 : 3);
+# EQ("v258 cugew -2147483648 0", v258(x), ((unsigned)x >= (unsigned)(int)2147483648u)); EQ("b258 cugew -2147483648 0", b258(x), ((unsigned)x >= (unsigned)(int)2147483648u) ? 7 : 3);
+# EQ("v259 cugew -2147483648 1", v259(x), ((unsigned)(int)2147483648u >= (unsigned)x)); EQ("b259 cugew -2147483648 1", b259(x), ((unsigned)(int)2147483648u >= (unsigned)x) ? 7 : 3);
+# EQ("and -1", m0(x), x & (int)4294967295u); EQ("add -1", k0(x), (int)(((unsigned)x + 4294967295u) ^ 4294967295u));
+# EQ("and -5", m1(x), x & (int)4294967291u); EQ("add -5", k1(x), (int)(((unsigned)x + 4294967291u) ^ 4294967291u));
+# EQ("and -4096", m2(x), x & (int)4294963200u); EQ("add -4096", k2(x), (int)(((unsigned)x + 4294963200u) ^ 4294963200u));
+# EQ("and -65536", m3(x), x & (int)4294901760u); EQ("add -65536", k3(x), (int)(((unsigned)x + 4294901760u) ^ 4294901760u));
+# EQ("and -4096", m4(x), x & (int)4294963200u); EQ("add -4096", k4(x), (int)(((unsigned)x + 4294963200u) ^ 4294963200u));
+# EQ("and 4095", m5(x), x & (int)4095u); EQ("add 4095", k5(x), (int)(((unsigned)x + 4095u) ^ 4095u));
+# EQ("and 7", m6(x), x & (int)7u); EQ("add 7", k6(x), (int)(((unsigned)x + 7u) ^ 7u));
+# EQ("and 74565", m7(x), x & (int)74565u); EQ("add 74565", k7(x), (int)(((unsigned)x + 74565u) ^ 74565u));
+# EQ("and -65537", m8(x), x & (int)4294901759u); EQ("add -65537", k8(x), (int)(((unsigned)x + 4294901759u) ^ 4294901759u));
+# }
+# int main(void) {
+# static const int xs[] = {0, 1, 2, 3, 4094, 4095, 4096, 65533, 65534, 65535, 65536, 65537, 65538, -1, -2, -4096, 0x7ffffffe, 0x7fffffff, -0x7fffffff, -0x7fffffff - 1};
+# for (int i = 0; i < (int)(sizeof xs / sizeof xs[0]); i++) {
+# t0(xs[i]);
+# t40(xs[i]);
+# t80(xs[i]);
+# t120(xs[i]);
+# t160(xs[i]);
+# t200(xs[i]);
+# t240(xs[i]);
+# }
+# if (!rt_failed()) rt_puts("done\n");
+# return rt_failed() != 0;
+# }
+# <<<
+# >>> output
+# done
+# <<<

@@ -28,7 +28,7 @@ done
 # (tests/qbe-mir/sljit/refused-<arch>: the tests with a function the target's sljit tier leaves to MIR by design)
 sel=()
 if [ -f "$d/refused-$qmarch" ]; then
-  for t in "$root"/3rd/qbe/test/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa; do
+  for t in "$root"/tests/il/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa; do
     grep -qx "$(basename "$t")" "$d/refused-$qmarch" || sel+=("$t")
   done
 fi

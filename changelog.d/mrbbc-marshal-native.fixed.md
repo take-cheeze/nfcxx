@@ -1,0 +1,1 @@
+- mrbbc: a program whose `Marshal` is a gem's, given as native methods, calls it again instead of the built-in one, which refuses objects.

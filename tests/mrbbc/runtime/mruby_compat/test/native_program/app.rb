@@ -63,3 +63,6 @@ h.collect
 puts h.marked
 puts held[0] + held[1] + held[2]
 puts held.inspect
+# a native Marshal (mruby-marshal's) comes before the runtime's, which takes plain data only
+puts Marshal.dump(Counter.new(8))
+puts Marshal.load("9").value

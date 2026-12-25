@@ -613,7 +613,7 @@ void Asm::finish() {
 		if (by_name.count(".riscv.attributes"))
 			refuse("a .riscv.attributes section");
 		cur = section(".riscv.attributes", "", 0x70000003, 0, 0);
-		const char *const arch_name = riscv_arch(rvc);
+		const char *const arch_name = riscv_arch(rvc, rvv);
 		const uint32_t tag = 6 + (uint32_t)strlen(arch_name) + 1 + (names_csr ? 4 : 0);
 		byte('A');
 		emit(4 + 6 + tag, 4);

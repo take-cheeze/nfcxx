@@ -19,7 +19,8 @@ namespace {
 
 struct Slp {
   Fn &f;
-  explicit Slp(Fn &fn) : f(fn) {}
+  const bool rvv;
+  Slp(Fn &fn, bool v) : f(fn), rvv(v) {}
 
   struct Term {            // a part of an address: times V, or V extended from 32 bits (1: without its sign, 2: with it)
     Ref v;
@@ -226,6 +227,7 @@ struct Slp {
       Ins i;
       i.op = Load;
       i.size = 16;
+      if (rvv) i.aux = size;
       i.a = def(m.v[0])->a;
       r = put(i, X);
     } else {
@@ -240,7 +242,7 @@ struct Slp {
         case Xor: r = vec(VXor, e, a, b); break;
         case Neg: r = isfp(e) ? vec(VXor, e, a, same(e == S ? 0x80000000u : 1ull << 63)) : vec(VSub, e, same(0), a); break;
         case Mul:
-          if (e != W) r = vec(VMul, e, a, b);
+          if (e != W || rvv) r = vec(e == W ? VMull : VMul, e, a, b);
           else {   // (SSE2 has the products of the lanes 0 and 2)
             Ref even = vec(VMul, W, a, b), odd = vec(VMul, W, vec(VShr, L, a, 0, 32), vec(VShr, L, b, 0, 32));
             r = vec(VUnpk, W, vec(VShuf, W, even, 0, 8), vec(VShuf, W, odd, 0, 8), 4);
@@ -329,6 +331,7 @@ struct Slp {
     s.op = Store;
     s.cls = X;
     s.size = 16;
+    if (rvv) s.aux = size;
     s.a = build(root);
     s.b = ins[g[0]->at].b;
     s.loc = loc;
@@ -456,6 +459,6 @@ struct Slp {
 
 }  // namespace
 
-bool straight(Fn &f, const Options &opt) { return opt.vec && !opt.nofp && Slp(f).run(); }
+bool straight(Fn &f, const Options &opt) { return opt.vec && !opt.nofp && Slp(f, opt.rvv).run(); }
 
 }  // namespace cg

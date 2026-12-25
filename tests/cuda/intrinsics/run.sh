@@ -125,7 +125,16 @@ pass launch_arrow_args.cu "launch arrow args: no error, 0 mismatches"
 pass device_const_scalar.cu "device const scalar: no error, 0 mismatches"
 pass half2_cmp.cu "half2 cmp: no error, 0 mismatches"
 pass device_forms.cu "device forms: no error, 0 mismatches"
+pass member_ref.cu "member ref: no error, 0 mismatches"
 pass cub_device_int.cu "cub device int: no error, 0 mismatches"
+# A shared library with device-wide CUB (a Python extension, say): the archive has to be position-independent.
+for b in pathb gcc; do
+  if NFCXX_BACKEND=$b "$root/nfcxx" -fPIC -shared -I"$root/lib/cuda/host" -I"$cuda/include" cub_device_int.cu -L"$cuda/lib64" -lcudart -o "$out/cub_$b.so" > "$out/cub_so.log" 2>&1; then
+    echo "pass cub_device_int as a shared library ($b)"
+  else
+    echo "FAIL cub_device_int as a shared library ($b)"; grep -E 'error|relocation' "$out/cub_so.log" | head -3; fail=1
+  fi
+done
 refuse refuse_cub.cu "cub::DeviceScan at line"
 refuse refuse_host_static.cu "host variable table read in device code"
 pass static_const_scalar.cu "static const scalar: no error, 0 mismatches"

@@ -2840,6 +2840,8 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
       if (maybe != nullptr) *maybe = name;
       return "";
     }
+    // a gem's Marshal, whose methods are native, writes objects too: the send finds it at run time
+    if (name == "Marshal" && sh.native_names.count(sym_at(irep, insns[idx].args.at(1), insns[idx].pc)) != 0) return "";
     return name;
   }
   return "";
@@ -3552,6 +3554,7 @@ bool static_dyn_computed(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
 
 void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
+  g_const_set_names.clear();
   g_const_fact.clear();
   g_ivar_pool.clear();
   g_init_ireps.clear();
@@ -3657,6 +3660,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         else module_full.insert(full);
         if (!body_seen.insert(full).second) g_reopened.insert(full);
         if (chain || in.op == mrb::OP_MODULE) assigned.insert(name);
+        if (chain) g_const_set_names.insert(name);
         if (in.op == mrb::OP_CLASS) {
           SuperDecl sd{full, scope, std::string(), 1};
           // R[a+1] is the superclass; the nearest write of it in straight-line code (no jump between) names it
@@ -3701,6 +3705,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
         assigned.insert(sym_at(*irep, in.args[1], in.pc));
         setconst_names.insert(sym_at(*irep, in.args[1], in.pc));
+        g_const_set_names.insert(sym_at(*irep, in.args[1], in.pc));
       }
     }
     decoded.emplace_back(irep, std::move(insns));
@@ -3714,7 +3719,17 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   auto resolve = [&](const std::string &name, const std::string &scope) -> std::string {
     if (const std::size_t sep = name.find("::"); sep != std::string::npos) {
       const std::string head_name = name.substr(0, sep), tail = name.substr(sep + 2);
-      if (assigned.count(head_name) != 0) return "?";
+      if (g_const_set_names.count(head_name) != 0 || g_const_set_names.count(last(tail)) != 0) return "?";
+      // a module at the head: no other class or module of the program has its name, which an ancestor's could be
+      if (assigned.count(head_name) != 0) {
+        std::set<std::string> heads;
+        for (const auto *names : {&class_full, &module_full}) {
+          for (const std::string &n : *names) {
+            if (last(n) == head_name) heads.insert(n);
+          }
+        }
+        if (heads.size() != 1) return "?";
+      }
       std::string prefix = scope;
       for (;;) {
         const std::string head = prefix.empty() ? head_name : prefix + "::" + head_name;
@@ -3813,7 +3828,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     if (sh.pruned.count(body) != 0) continue;
     const std::string scope = scope_of(body);
     if (scope.empty() || class_full.count(scope) == 0 || module_full.count(scope) != 0) continue;
-    if (assigned.count(last(scope)) != 0 || g_class_chain.count(scope) == 0) continue;
+    // (a module of the same last name in another scope is no other class of this full name)
+    if (g_const_set_names.count(last(scope)) != 0 || g_class_chain.count(scope) == 0) continue;
     g_self_fact[body] = ty_inst(fact_class(scope));
   }
   // the constants: a name with exactly one definition in the program (by last segment, over class_full and
@@ -4908,9 +4924,28 @@ void emit_case_word(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &
 }
 
 // The int register of mrbbc_case_str(subject, the String literal that `in` makes): 1, 0, or -1 for the call.
-std::string emit_case_str(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const std::string &subject) {
+// chr: the variable of a subject that may be left as its byte (CHR_LOCAL), or empty.
+std::string emit_case_str(Ctx &c, Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const std::string &subject,
+                          const std::string &chr) {
   const std::string &bytes = pool_at(irep, in.args.at(1), in.pc).s;
   const std::string got = c.fresh();
+  if (!chr.empty()) {
+    const std::string lazy = c.fresh(), call = c.fresh();
+    c.line("(let " + got + " int (const int 0))");
+    c.line("(let " + lazy + " bool (ne int " + chr + " (const int -1)))");
+    c.line("(if " + lazy + " (then");
+    if (bytes.size() == 1) {
+      const std::string b = c.fresh(), hit = c.fresh();
+      c.line("(let " + b + " int (and int " + chr + " (const int 255)))");
+      c.line("(let " + hit + " bool (eq int " + b + " (const int " + num(static_cast<unsigned char>(bytes[0])) + ")))");
+      c.line("(if " + hit + " (then (set " + got + " (const int 1))))");
+    }
+    c.line(") (else");
+    c.line("(let " + call + " int (call int &\"mrbbc_case_str\" " + subject + " @\"" + string_data(sh, bytes) + "\" (const long " +
+           num(static_cast<long long>(bytes.size())) + ")))");
+    c.line("(set " + got + " " + call + ")))");
+    return got;
+  }
   c.line("(let " + got + " int (call int &\"mrbbc_case_str\" " + subject + " @\"" + string_data(sh, bytes) + "\" (const long " +
          num(static_cast<long long>(bytes.size())) + ")))");
   return got;
@@ -5502,10 +5537,10 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
       const std::string &name = sym_at(*body, in.args.at(1), in.pc);
       if (name.find('\0') != std::string::npos) return refute();
     }
-    if (in.op == mrb::OP_JMP) {
-      if (pcs.count(jump_target(in, s16(in.args.at(0)))) == 0) return refute();
-    } else if (cond_jump(in.op)) {
-      if (pcs.count(jump_target(in, s16(in.args.at(1)))) == 0) return refute();
+    // a jump forward only: emit_inline_call places a target's label when it comes to it (a loop is a call)
+    if (in.op == mrb::OP_JMP || cond_jump(in.op)) {
+      const std::size_t to = jump_target(in, s16(in.args.at(in.op == mrb::OP_JMP ? 0 : 1)));
+      if (to <= in.pc || pcs.count(to) == 0) return refute();
     }
   }
   if (returns == 0) return refute();
@@ -5551,6 +5586,11 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
     labels.emplace(pc, l);
     return l;
   };
+  // (a loop's jump back comes after its target)
+  for (const mrb::Insn &q : e->insns) {
+    if (q.op == mrb::OP_JMP) label_of(jump_target(q, s16(q.args.at(0))));
+    else if (cond_jump(q.op)) label_of(jump_target(q, s16(q.args.at(1))));
+  }
   const std::string dst = c.reg(a);
   c.regmap = &map;
   const std::size_t synth = static_cast<std::size_t>(in.pc) * 131072 + 1;
@@ -5935,6 +5975,35 @@ std::vector<std::pair<int, std::vector<std::string>>> recv_guard_arms(const Shar
     arms.push_back({m, classes});
   }
   return arms;
+}
+
+// The one program method of name every class a proven instance (kind fact) may be of finds, with those classes, or -1: an arm of
+// recv_guard_arms whose test the fact answers. The tests are the arms' own, without their limit.
+int proven_arm(const Shared &sh, int fact, const std::string &name, unsigned n, std::vector<std::string> &classes) {
+  classes.clear();
+  const bool exact = ty_is_inst_x(fact);
+  if (!exact && !ty_is_inst(fact)) return -1;
+  const std::size_t id = static_cast<std::size_t>(exact ? inst_x_id(fact) : (fact - kTyObj) / 2);
+  if (id >= g_fact_classes.size() || !g_recv_guards || !bindable_name(sh, name, !sh.native_owners.empty()) || g_chain_unknown_global ||
+      g_subclass_unknown || g_binding.foreign_singletons.count(name) != 0)
+    return -1;
+  const std::string top = g_fact_classes[id];
+  if (g_class_chain.count(top) == 0 || kCoreSuper.count(top) != 0) return -1;
+  int found = -1;
+  for (const auto &[cls, chain] : g_class_chain) {
+    if (exact ? cls != top : std::find(chain.begin(), chain.end(), top) == chain.end()) continue;
+    const int m = chain_method_on(sh, cls, name, n, true);
+    if (m < 0 || (found >= 0 && m != found) || !method_bindable(sh, m, n)) return -1;
+    std::string home = method_home_raw(sh, m);
+    for (char &ch : home) {
+      if (ch == '|') ch = ':';
+    }
+    if (home.empty() || g_class_chain.count(home) == 0 || guard_visibility_blocked(sh, cls, name) || !guard_native_free(sh, cls, name, home))
+      return -1;
+    found = m;
+    classes.push_back(cls);
+  }
+  return found;
 }
 
 // The address of cls's word in the module's one table of them (class_cells_data), as a let of c

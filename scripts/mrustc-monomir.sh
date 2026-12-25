@@ -52,11 +52,9 @@ case $out in /*) ;; *) out=$start/$out ;; esac
 [ -x "$mrustc" ] && [ -f "$std/libstd.rlib.o" ] || { echo "mrustc-monomir: no mrustc or standard library; run scripts/setup-mrustc.sh" >&2; exit 1; }
 
 # What turns the IL into assembly (PathbCg.used of scripts/pathb-cg.rb): tools/pathb-cg, built here when it is missing or a source is newer
-# (a look at the times: no Ruby start), or the QBE that NFCXX_QBE or NFCXX_PATHB_CODEGEN=qbe asks for.
+# (a look at the times: no Ruby start), or the one that NFCXX_QBE names.
 codegen=${NFCXX_QBE:-}
-if [ -z "$codegen" ] && [ "${NFCXX_PATHB_CODEGEN:-}" = qbe ]; then
-  codegen=$root/build/qbe/qbe
-elif [ -z "$codegen" ]; then
+if [ -z "$codegen" ]; then
   codegen=$root/build/pathb-cg/pathb-cg
   for f in "$root"/tools/pathb-cg/*.cpp "$root"/tools/pathb-cg/*.h; do
     [ "$f" -nt "$codegen" ] || continue   # (true too when there is no executable)
@@ -558,7 +556,7 @@ compile_backend() {
   # Ruby only consults the bytecode cache for loaded files. Load the entry
   # scripts too, preserving their program name and argument list.
   local entry=(-e 'load($0 = ARGV.shift)' --)
-  # Not every generator has xbsf (tools/pathb-cg, an older NFCXX_QBE).
+  # (an older NFCXX_QBE may have no xbsf)
   local scan=0 target=${PATHB_QBE_TARGET:-$(uname -m)}
   if [[ $target == amd64* || $target == x86_64 ]] &&
      printf '%s\n' 'function l $probe(l %x) {' '@start' ' %n =l xbsf %x' ' ret %n' '}' |

@@ -644,7 +644,7 @@ The shared counters (`tier_compiled`, `tier_compiles`, `tier_cache_hits`, `tier_
   word (a float came back as its integer part). It was found by comparing a small accumulator with real Lua. Root cause: amd64 isel
   of QBE (fixed by `the fork commit 'nfcxx patch: wflag'`, test `tests/cases/qbe_wflag_padding.cpp`, report `docs/notes/qbe-wflag.md`). With the
   patch `nfcr_N`'s flag is a 32-bit `int` again; with a QBE built without it, 4 checks of `tier.cpp` and `tier_kernels.lua` fail on
-  qbe, so re-run `scripts/setup-qbe.sh` after pulling.
+  qbe (`tools/pathb-cg` tests the word alone).
 - A kernel that fails often costs the failed run plus the interpreter's run until it is given up.
 - **A tail call between functions with results of different types is still a C call.** The jump above needs the callee to return the
   same type as the caller (`return g(x)` in `f` where `g` returns a float and `f` an integer is not one). Such a recursion deeper than

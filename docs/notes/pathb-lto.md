@@ -570,7 +570,8 @@ bytes of text and runs the script in 52.4 M instructions: 2.7 times fewer, 1.32 
   own command, `scripts/pathb-lto.rb --dir=TMP -- ld -m elf_i386 -o prog rt.o a.o b.o`, which prints the command to run
   (`tests/lto/run.sh`); its objects are always fat. macOS, Windows x64 and C-SKY have sections above. Not done:
   x86-64 macOS. A compile for it stores no IR and says so only with `NFCXX_LTO_VERBOSE=1`.
-- **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
+- **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image. The device half has its own
+  step (`docs/notes/cuda-lto.md`).
 - **Partitions of the IR passes.** The inliner and the other passes run on the whole module in one process; only the code
   generation after them is cut into parts ("Partitions" above). What that could give was measured, not built: see "The
   inliner: partitions, and what was done instead" below.

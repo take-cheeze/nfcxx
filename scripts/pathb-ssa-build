@@ -16,8 +16,7 @@
 # Exit status: 0 every function emitted; 1 error (conversion, optimization, or QBE failed); 2 usage;
 # 3 some functions not emitted (listed on stderr; the assembly has the others); 98 an error of tools/pathb-cg.
 #
-# --qbe=PATH (or NFCXX_QBE; the flag wins) runs that QBE instead.
-# NFCXX_PATHB_CODEGEN=qbe is build/qbe/qbe under the repository root.
+# --qbe=PATH (or NFCXX_QBE; the flag wins) runs that code generator in place of tools/pathb-cg, with the same arguments.
 
 # YJIT, where the Ruby has it (3.3 or later, built with it): about a quarter less time (docs/notes/pathb-ssa-build.md,
 # "Performance"). PATHB_SSA_NO_YJIT=1 keeps the interpreter. A Ruby without YJIT runs as before.
@@ -246,7 +245,7 @@ EXIT_CODEGEN = 98   # (scripts/pathb-cc.rb passes it on, and the drivers do not 
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--own-codegen] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--no-sibling-calls] [--stack-protector=strong|all] [--vectorize] [--vectorize-assoc] [--avx2] [--function-sections] [--data-sections] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -264,19 +263,10 @@ $il_only = false   # --il-only: write the IL (--il) and stop, no QBE and no asse
 $target_win = false   # --target=amd64_win: Windows x64, as PATHB_QBE_TARGET=amd64_win
 $target32 = nil   # --target=i386 or i386_regparm3: the 32-bit QBE target the (32-bit) IR is emitted for
 
-def qbe_binary
-  $qbe_path || ENV.fetch("NFCXX_QBE") { File.expand_path("../build/qbe/qbe", __dir__) }
-end
-
-# The code of the targets that tools/pathb-cg has comes from it (docs/notes/pathb-cg.md), unless a QBE is asked for and --own-codegen is not;
-# what it does not compile is an error.
-$own_codegen = false
-def own_codegen?
-  $own_codegen || ($qbe_path.nil? && ENV["NFCXX_QBE"].to_s.empty? && ENV["NFCXX_PATHB_CODEGEN"] != "qbe")
-end
-
-def pathb_cg_binary
-  return nil unless own_codegen? && %w[amd64_sysv amd64_apple amd64_win arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu].include?(qbe_target)
+# What turns the IL into assembly: tools/pathb-cg (docs/notes/pathb-cg.md), or the one that --qbe= or NFCXX_QBE names
+def codegen_binary
+  return $qbe_path if $qbe_path
+  return ENV["NFCXX_QBE"] unless ENV["NFCXX_QBE"].to_s.empty?
 
   exe = File.expand_path("../build/pathb-cg/pathb-cg", __dir__)
   # (scripts/pathb-cc.rb has built it and looked at its sources' times)
@@ -602,7 +592,7 @@ def win_comdat!(asm, il)
   done
 end
 
-# Windows x64: QBE reads the address of an extern object from a cell .refptr.SYM (3rd/qbe, amd64/emit.c). The cells of the module,
+# Windows x64: QBE reads the address of an extern object from a cell .refptr.SYM (its amd64/emit.c). The cells of the module,
 # each a COMDAT of its own, as MinGW's gcc writes them.
 def win_refptrs(asm)
   asm.scan(/^\tmovq \.refptr\.([^\s(]+)\(%rip\)/).flatten.uniq.flat_map do |sym|
@@ -1013,12 +1003,8 @@ def assemble(il)
   File.write(ENV["PATHB_SSA_KEEP_QBE"], il) unless ENV["PATHB_SSA_KEEP_QBE"].to_s.empty?   # debugging: the QBE input
   qbe_args = (ENV.key?("PATHB_QBE_TARGET") || $target_win) && !$target32 ? ["-t", qbe_target] : []
   qbe_args += $qbe_flags
-  codegen = qbe_binary
-  if (own = pathb_cg_binary)
-    qbe_args.unshift("-t", qbe_target) unless qbe_args[0] == "-t"
-    codegen = own
-  end
-  asm, err, st = Open3.capture3(codegen, *qbe_args, "-", stdin_data: il)
+  qbe_args.unshift("-t", qbe_target) unless qbe_args[0] == "-t"
+  asm, err, st = Open3.capture3(codegen_binary, *qbe_args, "-", stdin_data: il)
   return [nil, err] unless st.success?
 
   [$function_sections ? with_table_sections(asm) : asm, nil]
@@ -1146,14 +1132,13 @@ while args.first&.start_with?("-") && args.first != "-"
   case flag
   when "-o" then output = args.shift or usage_exit
   when "--no-opt" then no_opt = true
-  when "--own-codegen" then $own_codegen = true
   when "--no-prune" then no_prune = true
   when /\A--keep=(.+)\z/ then File.read($1).split("\n").each { |name| $keep[name] = true }
   when /\A--nothrow-exchange=/ then nothrow_exchange = flag.delete_prefix("--nothrow-exchange=")
   when "--long-double=trap" then ld_trap = true
   when "--no-fp" then no_fp = true; $qbe_flags << "-n"
   when "--no-unwind" then $qbe_flags << "-U"
-  when "--no-sibling-calls" then $qbe_flags << "-S"   # no tail calls (scripts/qbe-amd64.patch)
+  when "--no-sibling-calls" then $qbe_flags << "-S"   # no tail calls (tools/pathb-cg -S)
   when "--stack-protector=strong" then $qbe_flags.push("-G", "strong"); Qbe.guard = true
   when "--stack-protector=all" then $qbe_flags.push("-G", "all"); Qbe.guard = true
   when "--vectorize" then $qbe_flags << "-V"
@@ -1200,11 +1185,10 @@ Qbe.aarch64 = %w[aarch64 arm64].include?(pathb_host_config("host_cpu")) || arm64
 Qbe.win64 = qbe_target == "amd64_win"
 rv64 = qbe_target == "rv64"
 Qbe.got_extern = Qbe.darwin || Qbe.aarch64 || Qbe.win64 || rv64
-# Where a plain load is no acquire and a plain store no release. tools/pathb-cg has atomic operations and jump tables there; QBE has
-# neither: libatomic and the decision tree.
+# Where a plain load is no acquire and a plain store no release
 Qbe.weak_order = arm64_target?(qbe_target) || rv64
 # (--il-only: the JIT of tools/qbe-mir reads it, which does not know the ordered loads and stores)
-Qbe.xadd = Qbe.cmpxchg = Qbe.jtab = !Qbe.weak_order || (!$il_only && !pathb_cg_binary.nil?)
+Qbe.xadd = Qbe.cmpxchg = Qbe.jtab = !Qbe.weak_order || !$il_only
 
 file = args.first
 # A 32-bit module (the front end's --target=linux_i686: its layout has (pointer 4)) goes to QBE's i386 targets: pointers are of class w
@@ -1404,9 +1388,8 @@ end
 asm, qbe_err, il = assemble_split(il, file)
 phase_lap("QBE (process)")
 if asm.nil?
-  own = pathb_cg_binary && !qbe_err.include?("not supported on i386")   # (a refusal: NFCXX_PATHB_FALLBACK=gcc has gcc for it)
-  warn "pathb-ssa-build: #{pathb_cg_binary ? "" : "QBE failed: "}#{qbe_err.lines.first&.strip}"
-  return own ? EXIT_CODEGEN : EXIT_ERROR
+  warn "pathb-ssa-build: #{qbe_err.lines.first&.strip}"
+  return qbe_err.include?("not supported on i386") ? EXIT_ERROR : EXIT_CODEGEN   # (the first is a refusal: NFCXX_PATHB_FALLBACK=gcc has gcc for it)
 end
 # -mno-sse: QBE has no switch to avoid SSE and x87 (-n only keeps integer moves out of %xmm15), so the code it wrote is checked, as
 # scripts/qbe-cc does. The inline asm thunks and the long double helpers appended below are the program's own, as with gcc.

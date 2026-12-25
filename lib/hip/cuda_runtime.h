@@ -25,9 +25,12 @@ typedef hipModule_t cudaLibrary_t;
 typedef hipFunction_t cudaKernel_t;
 typedef hipFuncAttribute cudaFuncAttribute;
 typedef hipFuncAttributes cudaFuncAttributes;
+typedef hipMemcpyKind cudaMemcpyKind;
 
 #define cudaSuccess hipSuccess
 #define cudaErrorNotSupported hipErrorNotSupported
+#define cudaErrorInvalidSymbol hipErrorInvalidSymbol
+#define cudaErrorInvalidValue hipErrorInvalidValue
 #define cudaErrorInvalidDeviceFunction hipErrorInvalidDeviceFunction
 #define cudaErrorCooperativeLaunchTooLarge hipErrorCooperativeLaunchTooLarge
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
@@ -76,6 +79,9 @@ static inline cudaError_t cudaLibraryLoadData(cudaLibrary_t *lib, const void *im
 }
 static inline cudaError_t cudaLibraryGetKernel(cudaKernel_t *kernel, cudaLibrary_t lib, const char *name) {
   return hipModuleGetFunction(kernel, lib, name);
+}
+static inline cudaError_t cudaLibraryGetGlobal(void **address, size_t *bytes, cudaLibrary_t lib, const char *name) {
+  return hipModuleGetGlobal((hipDeviceptr_t *)address, bytes, lib, name);
 }
 static inline cudaError_t cudaLibraryUnload(cudaLibrary_t lib) { return hipModuleUnload(lib); }
 

@@ -2371,7 +2371,16 @@ void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
   if (is_str(lhs)) mrbbc_str_new_frozen(dst, p, n);
   else mrbbc_str_new(dst, p, n);
 }
-
+void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary) {
+  if (ary ? !is_ary(dst - 1) : !is_str(dst - 1) || str_of(dst - 1)->sub) {
+    mrbbc_str_new(dst, p, n);
+    return;
+  }
+  if (!is_str(cell)) {
+    mrbbc_str_new_frozen(cell, p, n);
+  }
+  rc_fput(dst, *cell);
+}
 
 void mrbbc_sym(MV *dst, const char *name) { rc_fput(dst, sym_value(intern(name))); }
 
@@ -15611,6 +15620,18 @@ int mrbbc_chr_at(const MV *a) {
 }
 int mrbbc_chr_at0(const MV *s) {
   return is_str(s) && !str_of(s)->sub && str_of(s)->len > 0 ? (unsigned char)str_of(s)->p[0] : -1;
+}
+int mrbbc_chr_enc_at(const MV *a) {
+  const int ch = mrbbc_chr_at(a);
+  return ch < 0 ? -1 : ch | str_of(a)->enc << 8;
+}
+int mrbbc_chr_enc_at0(const MV *s) {
+  const int ch = mrbbc_chr_at0(s);
+  return ch < 0 ? -1 : ch | str_of(s)->enc << 8;
+}
+void mrbbc_chr_make(MV *dst, int ch) {
+  const char b = (char)(ch & 255);
+  rc_fput(dst, new_str_enc((unsigned char)(ch >> 8), &b, 1));
 }
 int mrbbc_chr_include(MV *a, int ch) {
   int hit = 0;
@@ -28962,6 +28983,29 @@ static int join_strs(MV *dst, const MV *recv, const MStr *sep) {
   return 1;
 }
 
+int mrbbc_join_own(MV *a, int sep) {
+  const MAry *x = plain_ary(a + 1);
+  const MStr *g = NULL;
+  MStr *s;
+  long i;
+  if (x == NULL || !append_plain(a)) return 0;
+  s = str_of(a);
+  if (sep) {
+    if (!is_str(a + 2) || str_of(a + 2)->enc != s->enc) return 0;
+    g = str_of(a + 2);
+  }
+  for (i = 0; i < x->len; i++) {
+    const MV *v = &x->items[i];
+    if (tag_of(v) != MRBBC_STR || str_of(v)->sub || str_of(v)->enc != s->enc || str_of(v) == s) return 0;
+  }
+  for (i = 0; i < x->len; i++) {
+    const MStr *o = str_of(&x->items[i]);
+    if (i > 0 && g != NULL) strcat_bytes(s, g->p, g->len, g->enc, 1);
+    strcat_bytes(s, o->p, o->len, o->enc, 1);
+  }
+  return 1;
+}
+
 static void join_value(MV *dst, const MV *recv) {
   Buf buffer = BUF_INIT;
   JoinEnc je = {MRBBC_ENC_USASCII, 0, 0};
@@ -29952,6 +29996,10 @@ static void file_io_define(MClass *file) {
   size_t i;
   if (done[0] == file || done[1] == file) return;
   done[done[0] != NULL] = file;
+  /* a File read whole may never have these set, and the symbol caches keep no name that is not interned: every read of a byte
+   * asks for both */
+  intern("file_fd");
+  intern("file_closed");
   for (i = 0; i < sizeof file_io_methods / sizeof file_io_methods[0]; i++) {
     if (find_def(file->defs, file_io_methods[i].name, &buf) == NULL)
       add_def(&file->defs, file_io_methods[i].name, MRBBC_FILE_IO_ID_BASE + (int)i, file_io_methods[i].min,
@@ -31288,7 +31336,16 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
     return;
   }
   if (strcmp(cls, "Marshal") == 0) {
-    marshal_send(dst, args, argc, name);
+    /* Marshal's own method of the name comes first: a native gem's (mruby-marshal, which takes objects too) or one another
+     * module's Ruby defines, neither of which the lowering sees. Not Object's private load. */
+    MDef buf;
+    const MDef *d = find_sdef_chain(cls_of(recv), name, &buf);
+    if (d != NULL) {
+      MV blk = nil_value();
+      mrbbc_user_call(visible_arity_from(d, NULL, recv, name, argc, 0), dst, argv, &blk, argc);
+    } else {
+      marshal_send(dst, args, argc, name);
+    }
     return;
   }
   mrbbc_gc_enter(&frame, roots, 3);
@@ -33574,13 +33631,18 @@ long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long de
 /* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
  * every other register) and registers the frame here, as mrbbc_method_enter_bind's common case does. */
 /* RT_DIRECT (mrb_lower.cpp's frame_link_ir) writes a record in place: a pointer-sized word a field, n a long as wide */
+#if MRBBC_GC_SPLIT && MRBBC_SOURCE_POSITIONS
+#define GCF_TAIL_WORD 7
+#else
+#define GCF_TAIL_WORD 5
+#endif
 typedef char gc_frame_words[offsetof(MrbbcGCFrame, base) == sizeof(void *) && offsetof(MrbbcGCFrame, n) == 2 * sizeof(void *) &&
                                     offsetof(MrbbcGCFrame, pin) == 3 * sizeof(void *) &&
                                     offsetof(MrbbcGCFrame, alias_owner) == 4 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrameFull, own) == 5 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrameFull, clo) == 6 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrameFull, error) == 7 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrameFull, saved_error) == 8 * sizeof(void *) && sizeof(long) == sizeof(void *)
+                                    offsetof(MrbbcGCFrameFull, own) == (GCF_TAIL_WORD + 0) * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrameFull, clo) == (GCF_TAIL_WORD + 1) * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrameFull, error) == (GCF_TAIL_WORD + 2) * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrameFull, saved_error) == (GCF_TAIL_WORD + 3) * sizeof(void *) && sizeof(long) == sizeof(void *)
                                 ? 1
                                 : -1];
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
@@ -33714,7 +33776,9 @@ void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *s
   GCF_TAIL(f)->saved_error = saved_error;
 }
 
-void mrbbc_gc_tail(MrbbcGCFrame *f) { gcf_tail_init(f); }
+void mrbbc_gc_tail(MrbbcGCFrame *f) {
+  if (!gcf_has_tail(f)) gcf_tail_init(f); /* (an open frame with a rescue: its errors are in the tail already) */
+}
 
 void mrbbc_error_roots_p(MrbbcGCFrame *f, MrbbcCallError **slot, MrbbcCallError **saved_slot) {
   *slot = *saved_slot = NULL;

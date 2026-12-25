@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# qbemir's code cache (qbemir-run --cache DIR; docs/notes/qbe-mir.md): each of QBE's tests (3rd/qbe/test/*.ssa, with
+# qbemir's code cache (qbemir-run --cache DIR; docs/notes/qbe-mir.md): each of the IL's tests (tests/il/*.ssa, with
 # its C driver; and tests/qbe-mir/il/*.ssa) runs once to fill an empty cache and again from it. The second run must
 # load the whole image (no unit parsed, no function compiled), and print and return what the first did. Then the
 # image section alone is damaged: the third run must take the partial path (the units parsed, MIR's functions from
@@ -20,7 +20,7 @@ extract() {
 }
 
 skip=$(awk '!/^#/ {print $1}' "$qmexp")   # refused, or a driver c2mir gets wrong
-if [ $# -gt 0 ]; then tests=("$@"); else tests=("$root"/3rd/qbe/test/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa); fi
+if [ $# -gt 0 ]; then tests=("$@"); else tests=("$root"/tests/il/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa); fi
 pass=0 fail=0 loaded=0 partial=0
 # damage the image section (type 2) of a cache file: a byte of its body. The file: the magic (20 bytes), the key
 # (16), the number of sections (u32); each section: type u32, length u64, checksum u64, then the body.

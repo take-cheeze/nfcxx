@@ -1,8 +1,8 @@
 #!/bin/bash
 # tools/qbe-as, the x86-64 (Linux, Windows and macOS), i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
-# and cases-*/, code paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; the
-# library; the encoder without text (encode-*.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
-# build/qbe. The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
+# and cases-*/, code paddings of every length, random sources, tests/il through tools/pathb-cg and Path B's output; what it must refuse; the
+# library; the encoder without text (encode-*.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh).
+# The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
 # is run, aarch64-linux-gnu-gcc and qemu-aarch64), and the riscv64 part the same for riscv64. The macOS part needs LLVM's clang 18, for any host
 # (another version may choose other encodings).
 #   tests/qbe-as/run.sh   (QBE_AS_FUZZ: random sources, default 1000; QBE_AS_SEED; JOBS)
@@ -51,10 +51,10 @@ codegen=$(ruby scripts/pathb-cg.rb)
 fuzz() { # ARCH: random sources in $work/fuzz-ARCH
   seq 0 $((jobs - 1)) | xargs -P "$jobs" -I{} sh -c "scripts/qbe-as-fuzz.rb --arch=$1 '$work/fuzz-$1/{}' $(((n + jobs - 1) / jobs)) \$(($seed * 1000 + {}))"
 }
-qbe_tests() { # TARGET: what QBE makes of its tests, in $work/qbe-TARGET (it aborts on a few)
-  mkdir "$work/qbe-$1"
-  { for f in 3rd/qbe/test/*.ssa; do
-    build/qbe/qbe -t "$1" "$f" > "$work/qbe-$1/$(basename "$f").s" 2> /dev/null || rm -f "$work/qbe-$1/$(basename "$f").s"
+il_tests() { # TARGET: what tools/pathb-cg makes of the IL's tests, in $work/il-TARGET (what a target does not take is left out)
+  mkdir "$work/il-$1"
+  { for f in tests/il/*.ssa tests/pathb-cg/cases/*.ssa; do
+    "$codegen" -t "$1" "$f" > "$work/il-$1/$(basename "$f").s" 2> /dev/null || rm -f "$work/il-$1/$(basename "$f").s"
   done; } 2> /dev/null
 }
 encoder() { # ARCH AS OBJCOPY [OPTION...]: ARCH-encode.h without text gives the bytes GNU as gives the same instructions
@@ -67,19 +67,21 @@ encoder() { # ARCH AS OBJCOPY [OPTION...]: ARCH-encode.h without text gives the 
 driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the assembler and tools/pathb-cg
   local t=$work/tree c=scripts/pathb-cc.rb i pids=() ok=1
   mkdir -p "$t/build" "$t/tools" "$t/no-c++"
-  cp -r scripts "$t/scripts"; cp -r tools/qbe-as tools/pathb-cg "$t/tools/"; ln -s "$repo/build/qbe" "$repo/build/pathb" "$t/build/"
+  cp -r scripts "$t/scripts"; cp -r tools/qbe-as tools/pathb-cg "$t/tools/"; ln -s "$repo/build/pathb" "$t/build/"
   for i in "$repo"/*; do [ -e "$t/$(basename "$i")" ] || ln -s "$i" "$t/"; done
   export PATHB_CPFE=${PATHB_CPFE:-$repo/build/pathb/cmake/bin/cpfe}
   printf '#!/bin/sh\necho "$0" >> "%s/cxx.log"\nexit 1\n' "$t" > "$t/no-c++/c++"; chmod +x "$t/no-c++/c++"
-  # no C++ compiler: QBE and cc do it (without a QBE it is an error that says so), each tool is tried once, and asking for one is an error
+  # no C++ compiler: an error that says so; a build that failed is not tried again
   for i in 1 2; do
-    if PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err"; then [ -x build/qbe/qbe ] && [ ! -s "$t/err" ] || ok=0
-    else [ ! -x build/qbe/qbe ] && grep -q "needs a C++17 compiler" "$t/err" || ok=0; fi
+    if PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err" || ! grep -q "needs a C++17 compiler" "$t/err"; then ok=0; fi
   done
-  [ ! -e "$t/build/qbe-as/qbe-as" ] && if [ -x build/qbe/qbe ]; then [ -e "$t/build/qbe-as/qbe-as.failed" ]; else [ -e "$t/build/pathb-cg/pathb-cg.failed" ]; fi || ok=0
-  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/qbe-as/*.cpp tools/pathb-cg/*.cpp | wc -l)" ] || ok=0
+  [ ! -e "$t/build/pathb-cg/pathb-cg" ] && [ -e "$t/build/pathb-cg/pathb-cg.failed" ] || ok=0
+  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/pathb-cg/*.cpp | wc -l)" ] || ok=0
+  # with the code generator, and no compiler for the assembler: cc assembles, but not when qbe-as is asked for
+  cp "$codegen" "$t/build/pathb-cg/"   # (newer than the sources)
+  PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> "$t/err" && [ ! -s "$t/err" ] && [ -e "$t/build/qbe-as/qbe-as.failed" ] || ok=0
   NFCXX_PATHB_AS=qbe-as "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0
-  [ "$(uname -m)" != x86_64 ] || { NFCXX_PATHB_CODEGEN=own "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0; }
+  rm "$t/build/pathb-cg/pathb-cg"
   [ $ok = 1 ] || { echo "FAIL the driver without a C++ compiler"; cat "$t/err"; fail=1; }
   # several compiles at once build them once, with c++ and not CXX
   ok=1; rm -f "$t/build/qbe-as/qbe-as.failed" "$t/build/pathb-cg/pathb-cg.failed"
@@ -187,10 +189,8 @@ arm64_tests() {
 $x:\tnop
 f:\t.cfi_startproc\n\t.cfi_offset r0, 8\n\t.cfi_endproc
 L
-  if [ -x build/qbe/qbe ]; then
-    qbe_tests arm64
-    check "QBE's tests for arm64" --arch=arm64 "$work"/qbe-arm64/*.s
-  fi
+  il_tests arm64
+  check "tests/il for arm64" --arch=arm64 "$work"/il-arm64/*.s
   # a program: exceptions through its tables, thread-local data
   local run=
   if [ -n "$cross" ]; then
@@ -228,11 +228,9 @@ mingw64_tests() { # Windows x64
 \tcall x\n\t.section .text$f,"x"\n\t.linkonce\n\tnop\nx:\tnop
 \t.quad a-b
 L
-  if [ -x build/qbe/qbe ]; then
-    qbe_tests amd64_win
-    sed -i -E '/^\s*\.(type|size)\s/d' "$work"/qbe-amd64_win/*.s # (which scripts/pathb-ssa-build leaves out)
-    check "QBE's tests for mingw64" --arch=mingw64 "$work"/qbe-amd64_win/*.s
-  fi
+  il_tests amd64_win
+  sed -i -E '/^\s*\.(type|size)\s/d' "$work"/il-amd64_win/*.s # (which scripts/pathb-ssa-build leaves out)
+  check "tests/il for mingw64" --arch=mingw64 "$work"/il-amd64_win/*.s
 }
 macos_tests() { # ARCH: Mach-O, against clang's assembler
   local a=$1 f t=arm64_apple cases="agg_union eh_basic tls_dyn alias_attr"
@@ -248,10 +246,8 @@ macos_tests() { # ARCH: Mach-O, against clang's assembler
   lines "macos-$a:$work/lines.txt" clang --subset
   tests/qbe-as/macho.rb $a "$work/macho" "$n" "$seed"
   check "macos $a random sources" --arch=macos-$a --allow-refused "$work/macho"/*.s
-  if [ -x build/qbe/qbe ]; then
-    qbe_tests $t
-    check "QBE's tests for macos $a" --arch=macos-$a "$work/qbe-$t"/*.s
-  fi
+  il_tests $t
+  check "tests/il for macos $a" --arch=macos-$a "$work/il-$t"/*.s
   if [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
     for f in $cases; do
       PATHB_QBE_TARGET=$t NFCXX_PATHB_AS=qbe-as scripts/pathb-cc.rb --keep="$work/pathb/$f" -c "tests/pathb-qbe/cases/$f.cpp" -o "$work/$f.o" 2> "$work/pathb.err" &&
@@ -350,10 +346,8 @@ i386_tests() {
 \t.code64
 \t.quad foo
 L
-  if [ -x build/qbe/qbe ]; then
-    qbe_tests i386
-    check "QBE's tests for i386" --arch=i386 "$work"/qbe-i386/*.s
-  fi
+  il_tests i386
+  check "tests/il for i386" --arch=i386 "$work"/il-i386/*.s
   [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] || return
   local c o=()
   for c in tests/pathb-i386/cases/{basic,calls,misc}.c; do
@@ -386,7 +380,7 @@ compressed() { # every mnemonic that may have a compressed form, with registers 
 riscv64_tests() {
   local c=riscv64-linux-gnu-
   [ "$host" != riscv64 ] || c=
-  encoder riscv64 "${c}as" "${c}objcopy" -march=rv64gc -mno-relax
+  encoder riscv64 "${c}as" "${c}objcopy" -march=rv64gcv -mno-relax
   check "riscv64 cases" --arch=riscv64 tests/qbe-as/cases-riscv64/*.s tests/qbe-as/cases-any/*.s
   check "riscv64 cases without compressed instructions" --arch=riscv64 --as-opt=-mno-relax --allow-refused tests/qbe-as/cases-riscv64/*.s
   fuzz riscv64
@@ -429,11 +423,9 @@ x:\tlui a0, %tprel_hi(x)
 f:\t.cfi_startproc\n\t.cfi_offset f32, 8\n\t.cfi_endproc
 \t.file 1 "a.c"\n\t.loc 1 1\n\tnop
 L
-  if [ -x build/qbe/qbe ]; then
-    qbe_tests rv64
-    rm -f "$work/qbe-rv64/tls.ssa.s" # refused: %tprel_hi(i)+3 has GNU as add i's own offset twice
-    check "QBE's tests for riscv64" --arch=riscv64 "$work"/qbe-rv64/*.s
-  fi
+  il_tests rv64
+  rm -f "$work/il-rv64/tls.ssa.s" # refused: %tprel_hi(i)+3 has GNU as add i's own offset twice
+  check "tests/il for riscv64" --arch=riscv64 "$work"/il-rv64/*.s
   local run= c=
   if [ "$host" != riscv64 ]; then
     c=riscv64-linux-gnu-
@@ -455,7 +447,7 @@ L
 }
 part() { # NAME: its tests, beside the others, in a directory of their own
   mkdir "$work/$1"; cp "$work/p.ssa" "$work/lines" "$work/$1/"
-  (work=$work/$1; "$1_tests"; exit $fail) > "$work/$1.log" 2>&1 & parts+=("$1:$!")
+  (work=$work/$1; "$1_tests"; echo $fail > "$work/status") > "$work/$1.log" 2>&1 & parts+=("$1:$!")
 }
 "${CXX:-g++}" -std=c++20 -O1 -Wall tests/qbe-as/lines.cpp $(ls tools/qbe-as/*.cpp | grep -v '/main\.cpp$\|/lib\.cpp$') -o "$work/lines" || exit 1
 parts=()
@@ -468,7 +460,8 @@ macos=0; clang --version 2> /dev/null | grep -q '^\(Ubuntu \|Debian \)\?clang ve
 [ $macos = 1 ] && { part macos_arm64; part macos_x86_64; } || echo "qbe-as: no clang 18: the macOS part is skipped"
 finish() { # what the parts say
   for i in "${parts[@]}"; do
-    wait "${i#*:}" || fail=1
+    wait "${i#*:}" 2> /dev/null   # (bash forgets a process whose number a later one gets)
+    [ "$(cat "$work/${i%:*}/status")" = 0 ] || fail=1
     cat "$work/${i%:*}.log"
   done
 }
@@ -543,12 +536,8 @@ L
 encoder x86 as objcopy
 library tests/qbe-as/cases/*.s
 
-if [ -x build/qbe/qbe ]; then
-  qbe_tests amd64_sysv
-  check "QBE's tests" "$work"/qbe-amd64_sysv/*.s
-else
-  echo "qbe-as: no build/qbe/qbe: QBE's tests skipped"
-fi
+il_tests amd64_sysv
+check "tests/il" "$work"/il-amd64_sysv/*.s
 
 if [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
   ls tests/cases/*.cpp | awk 'NR % 8 == 0' | xargs -P "$jobs" -I{} sh -c \

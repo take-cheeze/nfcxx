@@ -1,0 +1,27 @@
+The csky target (-t csky)
+
+C-SKY CK803, ABI v2, little endian, soft float; calls, data and
+thread-local objects as csky-elf-gcc's.
+
+What the program or its build must supply:
+
+ - libgcc (soft float, long arithmetic, emulated TLS);
+ - for xadd and cmpxchg, __atomic_fetch_add_{4,8} and
+   __sync_val_compare_and_swap_{4,8}: CK803 has no atomic
+   instructions and the toolchain has no libatomic.  On one core
+   they mask interrupts;
+ - for exceptions, registered unwind tables (.eh_frame).  CFI is
+   written for every function unless -U is given.
+
+Limits:
+
+ - an alloc16 (or alloc8) makes the allocation dynamic: frames are
+   only word aligned;
+ - loads and stores must be aligned;
+ - no vectorizer (-V).
+
+tools/csky-outline.py merges repeated instruction runs of the
+assembly, of QBE or of gcc -S.
+
+Tests: make check-csky, with CSKY_CC, CSKY_PREFIX, CSKY_AS and
+CSKY_QEMU (XuanTie's qemu-cskyv2) set.

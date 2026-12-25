@@ -16,7 +16,7 @@
 # code generator, or IL that tools/pathb-cg does not take): the drivers end the build then, not with gcc; anything else failed.
 # x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and a C++ compiler for tools/pathb-cg, which is built at the first
-# compile. QBE (build/qbe/qbe, or QBE=PATH) is only needed for what pathb-cg does not compile, and for NFCXX_PATHB_CODEGEN=qbe.
+# compile. NFCXX_QBE=PATH: another code generator with its command line, for the SSA route.
 require "fileutils"
 require "open3"
 require "tmpdir"
@@ -100,7 +100,7 @@ def built_tool(name, sources)
 end
 
 # The parts of tools/pathb-cg, Path B's own code generator (docs/notes/pathb-cg.md)
-PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp opt.cpp vec.cpp slp.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
+PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp promote.cpp opt.cpp frame.cpp vec.cpp slp.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
                       r64-isel.cpp r64-emit.cpp long.cpp csky-lower.cpp csky-isel.cpp csky-emit.cpp].freeze
 PATHB_CG_TARGETS = %w[amd64_sysv amd64_apple amd64_win arm64 arm64_apple rv64].freeze   # QBE's names
 
@@ -413,20 +413,17 @@ def ssa_build_status(timeout_s, args, err, size)
   tmo_status(timeout_s, *script, *args, err: err)
 end
 
-# Ends the compile when nothing makes assembly for TARGET. OWN: tools/pathb-cg does (it says itself what it cannot compile without QBE).
-def need_codegen(own, qbe, target, asked)
-  return if own || File.executable?(qbe)
-
-  why = if asked == "qbe" then "NFCXX_PATHB_CODEGEN=qbe"
-        elsif !PATHB_CG_TARGETS.include?(target) then "tools/pathb-cg has no #{target}"
-        else "tools/pathb-cg cannot be built (scripts/pathb-cg.rb; it needs a C++17 compiler)"
+# Ends the compile when nothing makes assembly for TARGET: tools/pathb-cg, which is built here when it has to be.
+def need_codegen(target)
+  asked = ENV["NFCXX_PATHB_CODEGEN"].to_s   # (it chose between pathb-cg and QBE)
+  why = if !["", "own"].include?(asked) then "NFCXX_PATHB_CODEGEN=#{asked}: tools/pathb-cg is the only code generator, there is no QBE"
+        elsif !PATHB_CG_TARGETS.include?(target) then "tools/pathb-cg has no target #{target}"
+        elsif !built_tool("pathb-cg", PATHB_CG_SOURCES) then "tools/pathb-cg cannot be built (scripts/pathb-cg.rb; it needs a C++17 compiler)"
         end
-  die("pathb-cc: no QBE at #{qbe}, and #{why}; scripts/setup-qbe.sh builds QBE", 98)
+  die("pathb-cc: #{why}", 98) if why
 end
 
-qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
 qbe_target_env = ENV["PATHB_QBE_TARGET"].to_s
-qbe_t = qbe_target_env.empty? ? [] : ["-t", qbe_target_env]
 qbe_target = qbe_target_env.empty? ? HostSys.qbe_target : qbe_target_env
 
 # The settings (variables are the defaults, flags override)
@@ -621,18 +618,8 @@ if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && !File.executable?(ENV["PATHB_CPFE
   die("pathb-dump: harness not built; run scripts/setup-pathb.sh")
 end
 
-# What makes the assembly (docs/notes/pathb-cg.md). NFCXX_PATHB_CODEGEN=own: tools/pathb-cg, which scripts/pathb-ssa-build runs in QBE's
-# place; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
-# built, but QBE for --avx2 on riscv64, where it means vectors that only QBE has (RVV).
-codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
-die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: own or qbe") unless ["", "own", "qbe"].include?(codegen)
-if codegen.empty?
-  codegen = "own" if PATHB_CG_TARGETS.include?(qbe_target) && (avx2 == 0 || qbe_target != "rv64") && built_tool("pathb-cg", PATHB_CG_SOURCES)
-elsif codegen == "own" && !built_tool("pathb-cg", PATHB_CG_SOURCES)
-  die("pathb-cc: tools/pathb-cg cannot be built (scripts/pathb-cg.rb)", 98)
-end
-own_codegen = codegen == "own" ? ["--own-codegen"] : []   # (an option: the compiled helper cannot change ENV)
-need_codegen(codegen == "own", qbe, qbe_target, codegen) unless ENV["NFCXX_PATHB_IL"] == "1"   # (which stops at the IL)
+# What makes the assembly (docs/notes/pathb-cg.md); NFCXX_PATHB_IL stops at the IL
+need_codegen(qbe_target) unless ENV["NFCXX_PATHB_IL"] == "1"
 
 exit check_beside(out) if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && borrow_gate == 0 && proof_gate == 0 && csky == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty?
 
@@ -1007,7 +994,7 @@ if il_only
   ldopt.delete("--data-sections")
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
-ssa_args = ["--qbe=#{qbe}", "-o", s_path, *own_codegen, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
+ssa_args = ["-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
 # A large unit: its code is generated in parts, side by side (docs/notes/pathb-lto.md, "Partitions"; scripts/pathb-lto.rb
 # --parts), as a link's merged module is. On sqlite3.c, 30 MB of IR after the passes, the SSA stage and QBE are two thirds of
 # the compile on one processor. From NFCXX_PARTS_MIN_IR bytes of function text after the passes (default 1 MiB; 0: never; the
@@ -1070,12 +1057,8 @@ if emitter == "mruby"
     end
     exit rc
   end
-  if codegen == "own"
-    rc = status_of(File.join(ROOT, "build", "pathb-cg", "pathb-cg"), "--qbe=#{qbe}", "-t", qbe_target, ssa, out: s_path)
-    exit(rc == 1 && !File.executable?(qbe) ? 98 : rc) if rc != 0
-  else
-    run!(qbe, *qbe_t, ssa, out: s_path)
-  end
+  rc = status_of(File.join(ROOT, "build", "pathb-cg", "pathb-cg"), "-t", qbe_target, ssa, out: s_path)
+  exit(rc == 1 ? 98 : rc) if rc != 0
   # QBE has no weak linkage: .weak for the IR's (weak) definitions
   aw_err = File.join(tmp, "#{n}.aw")
   rc = qbe_emit_status("--append-weak", ssa, s_path, qbe_target, err: aw_err)
@@ -1127,7 +1110,7 @@ end
 if LTO[:parted]
   nil   # the parts' objects are joined already
 elsif csky == 1
-  # NFCXX_CSKY_MERGER: QBE's tools/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
+  # NFCXX_CSKY_MERGER: scripts/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
   merger = ENV["NFCXX_CSKY_MERGER"].to_s
   unless merger.empty?
     merged = File.join(tmp, "#{n}.merged.s")

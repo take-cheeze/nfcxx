@@ -1,12 +1,15 @@
 # Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
 
 `tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
-(`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, and for `--avx2` on riscv64 (QBE has vectors of RVV there). `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
+(`scripts/pathb-cg.rb`) at the first compile.
 
-No QBE binary is needed. Where there is none and something does need it (`--avx2` on riscv64, `NFCXX_PATHB_CODEGEN=qbe`),
-the compile fails with a message, as it does for an error of pathb-cg; and `scripts/pathb-cc.rb`
-and `scripts/pathb-ssa-build` with status 98: the drivers end the build then, and do not try gcc, which would hide it.
-`tests/pathb-cg/no-qbe.sh` runs the drivers in a tree without `build/qbe`. A script that turns IL into assembly takes the generator from
+It took the place of [QBE](https://c9x.me/compile/), whose fork `take-cheeze/qbe` was the submodule `3rd/qbe`: that, `scripts/setup-qbe.sh`,
+`scripts/qbe-amd64.patch` and the switch `NFCXX_PATHB_CODEGEN` are gone, and older notes that name them or files of QBE mean that repository. The IL, which QBE's
+documentation describes with the fork's additions, is in [docs/il](../il/il.txt), and its tests are in `tests/il`.
+
+When pathb-cg cannot be built or cannot compile something, the compile fails with a message, and `scripts/pathb-cc.rb`
+and `scripts/pathb-ssa-build` with status 98: the drivers end the build then, and do not try gcc, which would hide it (`tests/pathb-cg/no-qbe.sh`).
+A script that turns IL into assembly takes the generator from
 `ruby scripts/pathb-cg.rb`, which prints the path and builds it when it is missing or old: `qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}`
 in a shell script, `ENV["QBE"] || PathbCg.path` in Ruby. It takes QBE's arguments, and without `-t` it compiles for the host.
 
@@ -14,7 +17,7 @@ It reads QBE's IL and writes assembly text, as QBE does, so nothing around it ch
 work on the text, `tools/qbe-as`. The data is written as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu`, unless `--qbe` or `NFCXX_QBE` names a QBE to run. `NFCXX_PATHB_CODEGEN` is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu`, unless `--qbe=` or `NFCXX_QBE` names another executable with its command line (an older pathb-cg, to compare).
 The assembly cache of the Rust route ([mrustc-speed.md](mrustc-speed.md), "The assembly cache") cuts its output into functions.
 
 ## What it takes
@@ -57,7 +60,7 @@ go through the other.
 
 ## Exceptions
 
-The directives are QBE's (`ehpad`, `ehunwind`, ...; `3rd/qbe/parse.c` describes them), and so is the form of the tables
+The directives are QBE's (`ehpad`, `ehunwind`, ...; [pathb-zero-cost-eh.md](pathb-zero-cost-eh.md) describes them), and so is the form of the tables
 (`emit.h`, `tables`). What is different is that the exception's way is an edge of the control flow graph here. `split_calls`
 (`parse.cpp`) ends a block behind each call that a landing pad may follow, with an edge to the pad next to the one to the rest of
 the block. Dominators, liveness and the slots then need no rules of their own: what a pad reads is live at the end of the call.
@@ -109,7 +112,7 @@ one reads its other memory again each time.
 
 With `-N` (the driver's default on x86-64 Linux) `if (p == 0) pathb_check(1, 5)` goes when the processor makes the check: when each way on
 from it comes to a load that is used or a store at `p` + less than 4096, or to the end of the program in another failed check, before a call or
-anything else that is seen from outside (`NullChecks` in `opt.cpp`; the rule of QBE's `nullck`, `scripts/qbe-amd64.patch`). It is the last
+anything else that is seen from outside (`NullChecks` in `opt.cpp`; the rule of our QBE's `nullck`). It is the last
 change of the code before the selection, so that no access moves away behind it.
 
 ## x86-64 Windows
@@ -236,7 +239,7 @@ the directives without a look at the offsets.
   while the first is in a register. A `va_list` is one pointer.
 - `__builtin_return_address(0)` and `__builtin_frame_address(0)` are written in place, as there is no frame pointer to find them with.
 - Atomic operations as for arm64: loads and stores between `fence`s, `amoadd.aqrl`, a loop of `lr.aqrl` and `sc.rl` (the psABI's mapping,
-  so that they agree with GCC's code). There is no vectorizer.
+  so that they agree with GCC's code). There are vectors with `-V -Y` only (below).
 - `tools/qbe-as` assembles it, unwind tables as well: the linker makes code shorter, so it computes the distances in them.
 
 QBE's `rv64` has no exceptions, and stops at some functions (moves between two spill slots, for one; `sqlite3.c` is among what it does not compile).
@@ -284,6 +287,14 @@ as without `-Y`. The value numbering takes no `Y` from another loop for that rea
 read memory at any address, so loads become operands. The frame stays aligned on 16 bytes. A loop of a known length under one 32-byte vector, or with accesses less than that
 apart, gets 16-byte ones. One that turns out to have fewer iterations than a vector has lanes runs in the scalar code: there is no 16-byte loop between. There is no other effect: no fused multiply-add, no AVX outside of loops.
 
+On riscv64 `-V -Y` (`--vectorize --avx2`) is the V extension, RVV 1.0; `-V` alone does nothing there. The vectorizers are the same, with vectors of 16 bytes
+whatever the length of a register is (each `vsetivli` names the lanes), and what RVV has in place of SSE2's sequences: conversions between all
+sizes, products of ints, comparisons of longs, the least and greatest, loads and stores under a condition, and `vlse`/`vsse` for each second
+element, also of stores with nothing between them. A vector is in the `v` register with the number of the `f` register that the allocator gives it, so
+a function has 29 of them: `v0` holds masks, `v1` belongs to the emitter, and `v31` to the moves. No `v` register survives a call. The emitter keeps
+track of the last `vsetivli` in a block and writes the next only when lanes or sizes change. The text begins with `.option arch, +v`, so the assembler
+needs no `-march`, and the program needs such a processor.
+
 40,000 passes over 4,096 elements, seconds of processor time (the best of 60 parts, on a shared machine). QBE's columns are its `-V` and `-V -Y`, gcc's `-O2`
 and `-O2 -mavx2`:
 
@@ -323,7 +334,7 @@ there where the condition does not hold.
 
 ## Checks
 
-`tests/pathb-cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
+`tests/pathb-cg/run.sh` runs the tests of the IL (`tests/il`, which are QBE's) and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
 the C++ compiler says: `il-c.rb` writes their IL as C++, which runs on this machine, whatever the target is. It has the target's NaN and, for csky_fpu, 0 for
 a denormal float. `pads.il` has the forms of the exception tables that the emitter does not write, `swap.rb` makes
 values that change places far away in a frame, and input that is not the IL has to give the line. Random signatures (`abi.rb`) are compiled by it, twice, and by the C compiler, and each calls
@@ -333,11 +344,11 @@ The random loops (`loops.rb`) run with four kinds of bodies, with and without `-
 that show each rounding, bodies with several sizes, branches and steps (`mixed`), and straight-line groups over arrays that overlap (`straight`). `cases/vec-edge.ssa`
 has arrays next to pages without access, or that are only read, and indices that wrap.
 
-`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu.
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. `cross.sh rv64` has the random loops too, with registers of 128 and 256 bits.
 
-Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_FALLBACK=error` (without the last, a failed
+Any suite can be run with it: `NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
-`tests/pathb-qbe` and `tests/pathb-eh-tables` run it themselves, with no QBE to fall back on; `QBE=build/qbe/qbe` runs them with that.
+`tests/pathb-qbe` and `tests/pathb-eh-tables` run it themselves; `QBE=PATH` runs them with another executable.
 
 The random functions were compared with QBE's code before, and found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
 `swap-slots.ssa`, `isel7.ssa`; `i386/slots.ssa` and `i386/ops.ssa`).

@@ -39,8 +39,9 @@ int serveStore(bool write) {
     uint64_t silence = w.num(), time = w.num(), log = w.num(), repeats = minor >= 3 ? w.num() : 0;
     if (minor >= 3) w.num();
     conf.keepFailed = minor >= 7 && w.num();
-    if (silence || time || log || repeats)
-      warnMsg("limits of a build's time, silence and log, and repeated builds, are not supported by the machine's nfcxx nix");
+    const uint64_t most = 1ull << 40;
+    conf.maxSilent = std::min(silence, most), conf.timeout = std::min(time, most), conf.maxLog = std::min(log, most);
+    if (repeats) warnMsg("repeated builds are not supported by the machine's nfcxx nix");
   };
   if (w.num() != serveMagic1) throw Error("this is not a client of 'nix-store --serve'");
   w.put(serveMagic2).put(serveVersion).flush();
@@ -113,7 +114,7 @@ int serveStore(bool write) {
       BuildReply b = buildFor(drv, d);
       w.put(b.status).put(b.error);
       if (minor >= 3) w.put((uint64_t)(b.status == 0)).put((uint64_t)0).put((uint64_t)0).put((uint64_t)0);
-      if (minor >= 6) w.put((uint64_t)0);   // only content-addressed derivations need to say what their outputs are
+      if (minor >= 6) putOutputs(w, b);
     } else if (op == 9) {
       mayWrite("adding paths");
       PathInfo i;

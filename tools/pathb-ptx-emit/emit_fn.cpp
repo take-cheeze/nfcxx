@@ -19,6 +19,16 @@ static bool fold_int_op(const Node &rhs, const std::function<bool(const Node &, 
 static bool fold_int_cmp(const Node &rhs, const std::function<bool(const Node &, long long &)> &val, long long &out);
 static bool int_literal_of(const Node &rhs, long long &out);
 
+// What taken_path asks about the code before it: the constant of a register or literal, the constant (and size) a slot
+// holds, and whether a slot's address is taken or a register is changed by a set (neither has a known value).
+struct PathFacts {
+  std::function<bool(const Node &, long long &)> reg;
+  std::function<bool(const std::string &, long long &, long long &)> slot;
+  std::function<bool(const std::string &)> taken;
+  std::function<bool(const std::string &)> set_target;
+};
+static bool taken_path(const Node &x, const PathFacts &facts, std::vector<const Node *> &out);
+
 namespace {
 
 // The head atom of a non-empty list, or "" (the Ruby's head_of, which is nil there).
@@ -1005,6 +1015,30 @@ bool Fn::known_int(const Node &o, long long &k) {
   return true;
 }
 
+// A loop or switch whose path is known here (taken_path): the statements on it, with no branch.
+bool Fn::stmt_taken_path(const Node &s) {
+  PathFacts facts;
+  facts.reg = [&](const Node &o, long long &v) { return known_int(o, v); };
+  facts.slot = [&](const std::string &name, long long &v, long long &size) {
+    if (auto c = const_slots.find(name); c != const_slots.end()) {
+      v = c->second;
+      auto t = slot_types_.find(name);
+      size = t == slot_types_.end() ? 4 : type_size(t->second);
+      return true;
+    }
+    auto k = slot_consts.find(name);
+    if (k == slot_consts.end()) return false;
+    std::tie(v, size) = k->second;
+    return true;
+  };
+  facts.taken = [&](const std::string &name) { return slot_taken(name); };
+  facts.set_target = [&](const std::string &reg) { return set_target(reg); };
+  std::vector<const Node *> path;
+  if (!taken_path(s, facts, path)) return false;
+  for (const Node *p : path) stmt(*p);
+  return true;
+}
+
 void Fn::forward_store(const Node &s) {
   if (s.items.size() != 4 || s.items[2].kind != Node::Sym || s.items[2].sig != '$') return;
   const std::string &slot = s.items[2].text;
@@ -1786,6 +1820,7 @@ void Fn::stmt(const Node &s) {
       if (!step_f && head_of(s.items[i]) == "step") step_f = &s.items[i];
     }
     if (!body_f || !step_f) throw BadIR("loop without body and step");
+    if (stmt_taken_path(s)) return;
     std::vector<const Node *> hoisted;
     if (g_check_hoist && g_device_checks && g_addr_space && kernel && inline_depth_ == 0) hoisted = hoist_loop_checks(*body_f);
     for (const Node *c : hoisted) hoisted_checks_.insert(c);
@@ -1812,6 +1847,8 @@ void Fn::stmt(const Node &s) {
     if_heads.pop_back();
     emit("bra " + top + ";");
     label(lab_end);
+  } else if (h == "switch" && stmt_taken_path(s)) {
+    return;
   } else if (h == "switch") {
     // The arms are a flat list with case and default markers (pathb-stage2 section 2). A dispatch chain compares the
     // operand with each case value and branches; the body follows, with C fallthrough between its markers. `break`
@@ -2815,6 +2852,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   std::set<std::string> caller_sra = std::exchange(sra_slots, {});
   std::set<std::string> caller_carriers = std::exchange(carrier_slots, callee_alias.carriers);
   std::map<std::string, std::string> caller_carrier_val = std::exchange(carrier_val, {});
+  auto caller_carrier_vals = std::exchange(carrier_vals, {});
   promote_slots(body, callee->slot_types_);
   // the callee's own struct slots live in registers too: planned as for its own compile (a fresh scope), with the caller's
   // fields and carriers kept (the callee's aliases of the caller's tokens use them)
@@ -2863,6 +2901,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   sra_slots = std::move(caller_sra);
   carrier_slots = std::move(caller_carriers);
   carrier_val = std::move(caller_carrier_val);
+  carrier_vals = std::move(caller_carrier_vals);
   slot_sizes_ = std::move(caller_sizes);
   slot_types_ = std::move(caller_types);
   body_ = std::move(caller_body);
@@ -3378,6 +3417,160 @@ void Fn::value_facts(const Node &rv, const std::string &dest, const Ty &ty) {
   }
 }
 
+// Whether running x may leave it other than at its end: a break or continue of a loop or switch around x, a return, a
+// goto, or a label (a goto may enter there).
+static bool escapes(const Node &x, bool in_loop = false, bool in_switch = false) {
+  const std::string &h = head_of(x);
+  if (h == "return" || h == "goto" || h == "label") return true;
+  if (h == "break") return !in_loop && !in_switch;
+  if (h == "continue") return !in_loop;
+  for (const Node &c : x.items)
+    if (escapes(c, in_loop || h == "loop", in_switch || h == "switch")) return true;
+  return false;
+}
+
+static bool has_switch(const Node &x) {
+  if (head_of(x) == "switch") return true;
+  for (const Node &c : x.items)
+    if (has_switch(c)) return true;
+  return false;
+}
+
+// The statements that run, in order, when x is a switch on a value known here, or a loop whose body runs once because
+// it reaches a break by a path known here. An inlined function that returns from inside a switch is both: `operator[]`
+// of a vector (switch (i) { case 0: return x; case 1: return y; ... }) stores the address it returns in each arm of a
+// switch, in a loop that ends after one turn. With i known only one arm is code, and the address is one field's, so the
+// vector can stay in registers. False (out is not used) when the path is not known. scan_aliases and Fn::stmt both ask
+// this, so they see the same code.
+static bool taken_path(const Node &x, const PathFacts &facts, std::vector<const Node *> &out) {
+  const bool loop = head_of(x) == "loop";
+  if (!loop && head_of(x) != "switch") return false;
+  // what this path puts in slots (the value and its size) and registers; no value: not known
+  std::map<std::string, std::optional<std::pair<long long, long long>>> slots;
+  std::map<std::string, std::optional<long long>> regs;
+  const std::function<bool(const Node &, long long &)> val = [&](const Node &o, long long &v) {
+    if (o.kind == Node::Atom)
+      if (auto r = regs.find(o.text); r != regs.end()) {
+        if (r->second) v = *r->second;
+        return r->second.has_value();
+      }
+    return facts.reg(o, v);
+  };
+  auto type_of = [](const Node &t) {
+    try {
+      return parse_type(&t);
+    } catch (const Refused &) {
+      return Ty{};
+    }
+  };
+  auto bool_literal = [&](const Node &c, long long &v) {
+    i128 lit = 0;
+    if (head_of(c) != "const" || c.items.size() != 3 || !type_of(c.items[1]).is_bool || !literal_int(&c, &lit)) return false;
+    v = lit != 0;
+    return true;
+  };
+  auto is_marker = [](const Node &n) {
+    return head_of(n) == "eval" && n.items.size() == 2 && head_of(n.items[1]) == "call" &&
+           at(n.items[1], 2).kind == Node::Sym && at(n.items[1], 2).text == "__nfcxx_unroll";
+  };
+  enum class Path { End, Break, Unknown };
+  std::function<Path(const std::vector<const Node *> &)> run = [&](const std::vector<const Node *> &list) {
+    for (const Node *n : list) {
+      const std::string &h = head_of(*n);
+      if (h == "break") return Path::Break;
+      if (h == "continue" || h == "goto" || h == "return" || h == "label" || h == "unreachable") return Path::Unknown;
+      long long v = 0;
+      if (h == "block" && (escapes(*n) || has_switch(*n))) {
+        // (the marker of an unrolled loop is for the block's first loop: such a block stays whole)
+        if (!out.empty() && is_marker(*out.back())) return Path::Unknown;
+        std::vector<const Node *> items;
+        for (size_t i = 1; i < n->items.size(); i++) items.push_back(&n->items[i]);
+        if (const Path p = run(items); p != Path::End) return p;
+        continue;
+      }
+      if (h == "if" && n->items.size() >= 3 && escapes(*n)) {
+        if (!val(n->items[1], v)) return Path::Unknown;
+        std::vector<const Node *> items;
+        for (size_t i = 2; i < n->items.size(); i++)
+          if (head_of(n->items[i]) == (v ? "then" : "else"))
+            for (size_t j = 1; j < n->items[i].items.size(); j++) items.push_back(&n->items[i].items[j]);
+        if (const Path p = run(items); p != Path::End) return p;
+        continue;
+      }
+      if (h == "switch" && n->items.size() >= 2 && val(n->items[1], v)) {
+        std::vector<const Node *> items;
+        std::function<void(const Node &)> expand = [&](const Node &f) {
+          if (head_of(f) == "block") {
+            for (size_t i = 1; i < f.items.size(); i++) expand(f.items[i]);
+          } else {
+            items.push_back(&f);
+          }
+        };
+        for (size_t i = 2; i < n->items.size(); i++)
+          if (head_of(n->items[i]) == "body")
+            for (size_t j = 1; j < n->items[i].items.size(); j++) expand(n->items[i].items[j]);
+        size_t start = items.size(), other = items.size();
+        for (size_t i = 0; i < items.size(); i++) {
+          if (head_of(*items[i]) == "default") other = i;
+          if (head_of(*items[i]) != "case") continue;
+          const Node &c = at(*items[i], 1);
+          long long cv = 0;
+          if (head_of(c) != "const" || !int_literal_of(c, cv)) return Path::Unknown;
+          const Ty ct = type_of(c.items[1]);
+          if (start == items.size() && norm_int(cv, ct) == norm_int(v, ct)) start = i;
+        }
+        if (start == items.size()) start = other;
+        std::vector<const Node *> arm;  // with C's fallthrough into the arms after it
+        for (size_t i = start; i < items.size(); i++)
+          if (head_of(*items[i]) != "case" && head_of(*items[i]) != "default") arm.push_back(items[i]);
+        if (run(arm) == Path::Unknown) return Path::Unknown;  // (a break ends the switch)
+        continue;
+      }
+      if (escapes(*n)) return Path::Unknown;
+      // a statement that runs whole
+      if (h == "let" && n->items.size() == 4 && n->items[1].kind == Node::Atom) {
+        const Node &rhs = n->items[3];
+        std::optional<long long> known;
+        if (facts.set_target(n->items[1].text)) {
+        } else if (head_of(rhs) == "load" && rhs.items.size() == 3 && rhs.items[2].kind == Node::Sym && rhs.items[2].sig == '$') {
+          const std::string &name = rhs.items[2].text;
+          const Ty t = type_of(rhs.items[1]);
+          long long size = 0;
+          bool have = t.kind == "int" && !facts.taken(name);
+          if (auto o = slots.find(name); have && o != slots.end()) {
+            have = o->second.has_value();
+            if (have) std::tie(v, size) = *o->second;
+          } else if (have) {
+            have = !t.is_bool && facts.slot(name, v, size);
+          }
+          if (have && size == type_size(t)) known = t.is_bool ? v : norm_int(v, t);
+        } else if (fold_int_op(rhs, val, v) || int_literal_of(rhs, v) || fold_int_cmp(rhs, val, v)) {
+          known = v;
+        }
+        regs[n->items[1].text] = known;
+      } else if (h == "store" && n->items.size() == 4 && n->items[2].kind == Node::Sym && n->items[2].sig == '$') {
+        const Ty t = type_of(n->items[1]);
+        auto &slot = slots[n->items[2].text];
+        slot.reset();
+        if (t.kind == "int" && (t.is_bool ? bool_literal(n->items[3], v) : val(n->items[3], v))) slot = {{v, type_size(t)}};
+      } else {
+        std::unordered_set<std::string> stored;
+        slot_facts(*n, nullptr, &stored);
+        for (const std::string &name : stored) slots[name].reset();
+      }
+      out.push_back(n);
+    }
+    return Path::End;
+  };
+  // (run takes a switch on a value that is not known as one statement: x itself)
+  if (!loop) return run({&x}) == Path::End && !(out.size() == 1 && out[0] == &x);
+  std::vector<const Node *> body;
+  for (const Node &c : x.items)
+    if (head_of(c) == "body")
+      for (size_t i = 1; i < c.items.size(); i++) body.push_back(&c.items[i]);
+  return run(body) == Path::Break;
+}
+
 // The value of an integer operation on constants: (OP T A B) for wadd, wsub, wmul, cdiv, crem, cshl, cshr, and, or and
 // xor, and (iconv T A), with each operand's value from val (a literal, or a register known to hold a constant). The
 // result is T's value (wrapped to its width, with its sign). Used by the struct-slot analysis and by the lowering, which
@@ -3841,7 +4034,15 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
   const std::unordered_set<std::string> &set_targets = facts ? facts->set_targets : own.set_targets;
   // Fn::forward_store's constants of the slots whose address is not taken, with the same joins as Fn::stmt
   const std::unordered_set<std::string> &taken = facts ? facts->taken : own.taken;
+  // (and the offset a carrier holds on this path, with the size kCarrierSize)
   std::map<std::string, std::pair<long long, long long>> slot_known;
+  // A pointer slot's stores, for its loads where the paths that join do not agree on the offset (or a label hides it):
+  // such a load is the alias only when every store of the slot is the same one. Checked after the scan: a store after
+  // the load reaches it in a loop.
+  std::map<std::string, std::set<long long>> carrier_stores;
+  std::set<std::string> other_stores;   // slots stored a pointer that is not an alias
+  std::set<std::string> any_path;       // carriers loaded where no one store is known to reach
+  std::set<std::string> plain_loads;    // pointer slots loaded before any store of an alias to them
   // Fn::set_consts_: the constant a set put in a register, and the set's region; a store of it in that region is the
   // slot's constant (Fn::forward_store)
   std::map<std::string, std::pair<long long, int>> set_const;
@@ -4021,6 +4222,30 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     if (!out.ok) return;
     std::string h = head_of(x);
     long long o = 0;
+    if (h == "loop" || h == "switch") {
+      PathFacts pf;
+      pf.reg = index_const;
+      pf.slot = [&](const std::string &name, long long &v, long long &size) {
+        if (auto c = const_slot.find(name); c != const_slot.end()) {
+          v = c->second;
+          auto t = slot_types_.find(name);
+          size = t == slot_types_.end() ? 4 : type_size(t->second);
+          return true;
+        }
+        auto k = slot_known.find(name);
+        if (k == slot_known.end()) return false;
+        std::tie(v, size) = k->second;
+        return true;
+      };
+      pf.taken = [&](const std::string &name) { return taken.count(name) > 0; };
+      pf.set_target = [&](const std::string &reg) { return set_targets.count(reg) > 0; };
+      std::vector<const Node *> path;
+      if (taken_path(x, pf, path)) {
+        unroll_pending = false;
+        for (const Node *p : path) visit(*p);
+        return;
+      }
+    }
     // a statement takes the marker that came before it, as Fn::stmt does
     const bool marked = std::exchange(unroll_pending, false);
     if (h == "eval" && x.items.size() == 2 && head_of(x.items[1]) == "call" && at(x.items[1], 2).kind == Node::Sym &&
@@ -4112,9 +4337,15 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       } else if (rh == "offset" && rhs.items.size() == 3 && alias_of(rhs.items[1], o)) {
         reg_off[x.items[1].text] = o + static_cast<long long>(as_int(&rhs.items[2]));
       } else if (rh == "load" && rhs.items.size() == 3 && carrier(rhs.items[2])) {
-        reg_off[x.items[1].text] = carrier_off[rhs.items[2].text];
+        const std::string &name = rhs.items[2].text;
+        auto k = slot_known.find(name);
+        const bool one = k != slot_known.end() && k->second.second == kCarrierSize;
+        reg_off[x.items[1].text] = one ? k->second.first : carrier_off[name];
+        if (!one) any_path.insert(name);
       } else if (rh == "load" && rhs.items.size() == 3 && alias_of(rhs.items[2], o)) {
         add_field(o, rhs.items[1]);
+      } else if (rh == "load" && rhs.items.size() == 3 && rhs.items[2].kind == Node::Sym && rhs.items[2].sig == '$') {
+        plain_loads.insert(rhs.items[2].text);
       } else if (rh == "index" && rhs.items.size() == 4 && alias_of(rhs.items[1], o) && index_const(rhs.items[2], k)) {
         // an element of the object, at a constant index
         reg_off[x.items[1].text] = o + k * static_cast<long long>(as_int(&rhs.items[3]));
@@ -4164,6 +4395,7 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       if (addr.kind == Node::Sym && addr.sig == '$' && !seed_slots.count(addr.text)) {
         if (!val_alias) {
           if (carrier(addr) || mentions(val)) sra_fail(out, __LINE__);
+          other_stores.insert(addr.text);
           return;
         }
         if (parse_type(&x.items[1]).kind != "ptr") {
@@ -4171,6 +4403,8 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
           return;
         }
         carrier_off[addr.text] = vo;
+        carrier_stores[addr.text].insert(vo);
+        slot_known[addr.text] = {vo, kCarrierSize};
         out.carriers.insert(addr.text);
         return;
       }
@@ -4354,6 +4588,10 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
   } catch (const Refused &e) {
     sra_fail(out, __LINE__);
   }
+  for (const std::string &name : any_path)
+    if (carrier_stores[name].size() > 1 || other_stores.count(name)) sra_fail(out, __LINE__);
+  for (const std::string &name : plain_loads)
+    if (carrier_stores.count(name)) sra_fail(out, __LINE__);
 }
 
 void Fn::plan_struct_slots() {
@@ -4362,6 +4600,7 @@ void Fn::plan_struct_slots() {
   carrier_slots.clear();
   sra_fields.clear();
   carrier_val.clear();
+  carrier_vals.clear();
   if (!g_struct_slots) return;
   // The candidates: the slots that are not scalars (a scalar is a register already, see promote_slots).
   std::map<std::string, AliasFields> found;

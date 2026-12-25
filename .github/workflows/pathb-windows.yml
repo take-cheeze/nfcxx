@@ -8,20 +8,18 @@ on:
     branches: [main]
     paths: &paths
       - "3rd/edg"
-      - "3rd/qbe"
       - "be/**"
       - "lib/ffi/**"
       - "lib/pathb/**"
       - "lib/poly/**"
       - "scripts/host-sys.rb"
       - "scripts/pathb-*"
-      - "scripts/qbe-*.patch"
       - "scripts/setup-pathb.sh"
-      - "scripts/setup-qbe.sh"
       - "scripts/win-predef.rb"
       - "tools/pathb-cg/**"
       - "tools/qbe-as/**"
       - "tests/cases/**"
+      - "tests/il/**"
       - "tests/pathb-cg/**"
       - "tests/pathb-qbe/**"
       - "tests/pathb-windows/**"
@@ -52,7 +50,6 @@ jobs:
           - name: corpora, static
             run: PATHB_CG_REQUIRE=1 tests/pathb-cg/cross.sh amd64_win && tests/pathb-windows/run.sh
             as: qbe-as
-            qbe: true   # cross.sh compares with it
           - name: corpora, MinGW's DLLs and assembler
             run: tests/pathb-windows/run.sh --shared
             as: gas
@@ -77,7 +74,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           packages: python3 ruby gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix wine64
-          qbe: ${{ matrix.qbe && 'true' || 'false' }}
 
       # Not the cached harness of ci.yml: the mingw64 predefined-macro table is written only where MinGW-w64 is installed.
       - name: Build the Path B harness
