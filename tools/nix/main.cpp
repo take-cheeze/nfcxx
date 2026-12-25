@@ -1362,7 +1362,8 @@ void parseArgs(Strs in) {
       if (from.empty()) throw Error("'' is not a valid flake reference");
       A.registry.push_back({from, val(a)});
     } else if (a == "--no-registries" || a == "--no-use-registries") conf.useRegistries = false;
-    else if (a == "--access-tokens" || a == "--extra-access-tokens" || a == "--netrc-file") conf.set(a.substr(2), val(a));
+    else if (a == "--access-tokens" || a == "--extra-access-tokens" || a == "--netrc-file" || a == "--ssl-cert-file" || a == "--http-connections" ||
+             a == "--connect-timeout" || a == "--download-attempts") conf.set(a.substr(2), val(a));
     else if (command == "registry" && a == "--registry") A.registryFile = val(a);
     else if (command == "flake" && !A.pos.empty() && A.pos[0] == "clone" && (a == "--dest" || a == "-f")) A.dest = val(a);
     else if (a == "--recreate-lock-file") A.lock.recreate = true;
@@ -1392,6 +1393,7 @@ void parseArgs(Strs in) {
     else if (command == "eval" && a == "--read-only") store.noDrvs = true;
     else if (command == "profile" && a == "--regex") A.regex.push_back(val(a));
     else if (a == "--out-link" || a == "-o") A.outLink = val(a);
+    else if (a == "--http2" || a == "--no-http2") conf.set("http2", a == "--http2" ? "true" : "false");
     else if (command == "bundle" && a == "--bundler") A.bundler = val(a);
     else if (a == "--no-link") A.noLink = true;
     else if (a == "--print-out-paths") A.printPaths = true;
