@@ -1,0 +1,73 @@
+# CUDA source on Vulkan
+
+`NFCXX_CUDA_TARGET=vulkan` builds the kernels of a `.cu` file as Vulkan compute shaders, and `lib/vulkan` has the CUDA runtime API that
+launches them. One program then runs on any device with Vulkan 1.3 and subgroups of 32: checked on an NVIDIA RTX 5050 and on an AMD
+Radeon 8060S (RADV, gfx1151). It needs no CUDA toolkit.
+
+    NFCXX_CUDA_TARGET=vulkan nfcxx -Ilib/vulkan prog.cu -Lbuild -lnfcxx_cudart_vk -Wl,-rpath,$PWD/build -o prog
+    NFCXX_VK_DEVICE=RADV ./prog
+
+## The path
+
+1. `tools/cuda-rewrite` and `pathb-dump --cuda-device --ir`, then `pathb-ir-opt`: the same device IR as for PTX and amdgcn.
+2. `tools/pathb-vulkan-emit`: the IR to GLSL, one shader per kernel, and `glslc` to SPIR-V. The image (`NFCXXVK1`, a text header with
+   the kernels, their parameters and the variables, then the SPIR-V) is embedded as a cubin is.
+3. `lib/vulkan/runtime.cpp` (`build/libnfcxx_cudart_vk.so`): devices, memory, copies, launches, events, graphs.
+
+How the model of CUDA maps:
+
+- A block is one line of `x*y*z` invocations and a warp is a subgroup of 32 with full subgroups, so lanes follow the thread index.
+- Global pointers are 64-bit buffer addresses. A pointer that can be in any space has the space in its top four bits.
+- Arguments are push constants, or a buffer when they are longer than the push constants allow.
+- Everything goes to one queue in order. The nodes of a graph that do not depend on each other have no barrier between them.
+- A kernel is known by its `cudaKernel_t` and by the address of its host function, so files of another compiler can launch it.
+
+## Variables of the runtime
+
+| Variable | Effect |
+|---|---|
+| `NFCXX_VK_DEVICE` | the device: its number, or a part of its name or its driver's |
+| `NFCXX_VK_PROFILE=1` | the time of each kernel, at the exit |
+| `NFCXX_VK_TRACE=1` | tells each launch before it runs and waits for it: the last one is the one that failed |
+| `NFCXX_VK_TRACE=2` | tells of a launch that is not done for 5 s; it does not wait, so the timing stays close to the usual one |
+| `NFCXX_VK_VALIDATE=1` | the Khronos validation layer |
+
+With either trace the calls that fail, the launches that are refused and the pipelines that take over 100 ms to compile are told too. The
+validation layer checks every device pointer with these settings (`VK_LAYER_SETTINGS_PATH` names the file):
+
+    khronos_validation.gpuav_enable = true
+    khronos_validation.gpuav_buffer_address_oob = true
+    khronos_validation.gpuav_safe_mode = true
+
+## What the drivers get wrong
+
+- **An index cut from 64 bits (NVIDIA 620.70).** `int64_t(int(x))` of an `x` that came from a 64-bit value makes a wrong address, and the
+  device is lost. The emitter widens an index by its two halves (`sext` in the shader).
+- **A vote and the test after it (NVIDIA 620.70).** `while (any(c)) if (c) …` with one value for both `c` never ends. The source has two
+  comparisons, and spirv-opt's `redundancy-elimination` makes them one. So glslc runs with `-O0`. The drivers optimize for themselves:
+  the SSIM kernel of InstantGS takes the same time either way, on both devices.
+- **`fma` (Mesa).** It may be split into a product and a sum. The runtime turns it into `OpFmaKHR` where `VK_KHR_shader_fma` exists.
+
+A fault is told late or not at all. On NVIDIA it often looks like a hang, with an Xid in the kernel's log some seconds later. On AMD a
+fault resets the queues of other processes too, so try a new kernel on another device first.
+
+## Limits
+
+- Vulkan does not promise that blocks make progress together: an algorithm that waits for another block (a sort or scan with lookback)
+  can hang. `cudaLaunchCooperativeKernel` returns `cudaErrorNotSupported`.
+- Not supported: `printf` in a kernel, function pointers, `cudaGetDeviceProperties`, and some inline PTX (`ldmatrix`, accumulating
+  `mma`, `cvta.to.shared`).
+
+## InstantGS
+
+InstantGS (3D Gaussian splatting) trains through this path. It needs a sort without lookback, and PyTorch on a `PrivateUse1` device. On the
+playroom scene the RTX 5050 gives SSIM 0.9131 and PSNR 30.83 (CUDA, the same GPU: 0.9129 and 30.80). It takes 13 to 16 s where CUDA
+takes 2.0 s.
+
+The port found an error in InstantGS that CUDA has as well: `prepareTileWalk` returns tile bounds without a value for a splat that has no
+tiles, and `walkLargeSplatsCUDA` uses them. nvcc's build of that kernel writes outside its buffers after some hundred launches of one
+captured input. `TileWalkGeometry g = {};` corrects it.
+
+## Tests
+
+`tests/cuda/vulkan/run.sh` builds a program and runs it on the device it finds.
