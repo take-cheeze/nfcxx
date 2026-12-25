@@ -38,6 +38,7 @@
 #include "mrb_gems.hpp"
 #include "../common/pathb_text.hpp"
 
+#include <unordered_map>
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -2713,6 +2714,38 @@ bool bigint_value(const mrb::Pool &k, std::int64_t &out) {
 void add_data(Shared &sh, const std::string &name, const std::string &bytes) {
   sh.data << "(data \"" << name << "\" (const (array " << bytes.size() + 1 << " (const char))) (string \"" << pathb_text::ir_escape(bytes)
           << "\\000\"))\n";
+}
+
+// DATA without the symbol names (symbol_data's mrbbc_symN) that nothing but their own definition names: with the names in
+// one blob (mrbbc_symblob) or stripped, most are left over, and a code generator that keeps a static datum nobody reads
+// (tools/pathb-cg; a C compiler drops it) would carry them.
+std::string without_unused_symbol_data(const std::string &data, const std::string &functions) {
+  static const std::string key = "\"mrbbc_sym";
+  std::unordered_map<unsigned long, unsigned> named;
+  for (const std::string *text : {&data, &functions})
+    for (std::size_t at = text->find(key); at != std::string::npos; at = text->find(key, at + key.size())) {
+      std::size_t e = at + key.size();
+      unsigned long n = 0;
+      while (e < text->size() && (*text)[e] >= '0' && (*text)[e] <= '9') n = n * 10 + static_cast<unsigned long>((*text)[e++] - '0');
+      if (e > at + key.size() && e < text->size() && (*text)[e] == '"') ++named[n];
+    }
+  static const std::string def = "(data \"mrbbc_sym";
+  std::string out;
+  out.reserve(data.size());
+  for (std::size_t at = 0; at < data.size();) {
+    std::size_t e = data.find('\n', at);
+    e = e == std::string::npos ? data.size() : e + 1;
+    bool keep = true;
+    if (data.compare(at, def.size(), def) == 0) {
+      std::size_t d = at + def.size();
+      unsigned long n = 0;
+      while (d < e && data[d] >= '0' && data[d] <= '9') n = n * 10 + static_cast<unsigned long>(data[d++] - '0');
+      if (d > at + def.size() && d < e && data[d] == '"') keep = named[n] > 1;
+    }
+    if (keep) out.append(data, at, e - at);
+    at = e;
+  }
+  return out;
 }
 
 // The world dump's reflective sites (--trace-reflection; docs/notes/mrbbc-world-dump.md): the calls of these names with a
@@ -7784,7 +7817,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       << ") (float 4) (double 8) (long_double " << (g_pointer_bytes == 8 ? 16 : 8) << ")))\n";
   out << "(producer \"mruby-4.0\")\n";
   out << "(abi-type \"MV\" " << kV() << " " << kAlign() << " (memory))\n";
-  out << sh.data.str();
+  out << without_unused_symbol_data(sh.data.str(), sh.functions);
   out << sh.functions;
   return out.str();
 }

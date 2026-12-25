@@ -208,6 +208,8 @@ struct MipsSel : Sel {
           if (int s = (int)f.num(d->b) & 31; s + w <= 32) return field(i.to, d->a, s, w, false);
         return field(i.to, a, 0, w, false);
       }
+      // (all but one run of bits: the emitter clears the run, with ins)
+      if (uint32_t z = ~u; op == AluAnd && z && !((z + (z & -z)) & z)) return withimm(MAlu, op, i.to, a, v);
       if (op == AluXor && v == -1) return binary(MUn, 1, W, i.to, use(a, W), 0);
     }
     int32_t y = use(b, W), x = use(a, W);

@@ -13,8 +13,8 @@ that way, through C and `psp-gcc` so far.
 
 - pspdev ([pspdev/pspdev](https://github.com/pspdev/pspdev), a release's `pspdev-ubuntu-latest-x86_64.tar.gz`): `psp-gcc`
   (15.2 here), whose `psp-as` assembles and whose `psp-gcc` links. Assemble with `psp-gcc -G0 -O2 -c`: `-O2` lets the
-  assembler put the instruction before a jump into its delay slot (about half of the slots; the others are `nop`s), `-G0` is the
-  SDK's (no small data).
+  assembler put the instruction before a jump into its delay slot where the emitter has not written the slot itself
+  (below), `-G0` is the SDK's (no small data).
 - PPSSPP's `ppsspp-headless` runs the programs. It goes by the name of the file (`.elf`), wants an absolute path, and
   shows what a program prints only in its log, so `tests/pathb-cg/psp-run.sh` passes the arguments, the output and the
   status through files on `host0:` (`tests/pathb-cg/psp/main.c` is the main of each test).
@@ -56,9 +56,27 @@ The stages are those of C-SKY ([pathb-cg.md](pathb-cg.md), "C-SKY"), in `csky-lo
 - `$1`, `$24` and `$25` are the emitter's (an address or number that is out of reach, what a jump compares, a move
   between two slots), as `$f10` and `$f11`. `$26` to `$28` are left alone. `$30` is the frame's in a function where
   `sp` moves.
-- The text is for the assembler's `reorder` mode, which fills the delay slots; nothing is one of its macros that take
-  `$at` (each function is in `.set noat`). The emitter does not make a number again in a register that still has it
-  within a block: the allocator makes a constant anew at each use, which costs an instruction here.
+- Nothing is one of the assembler's macros that take `$at` (each function is in `.set noat`). The emitter does not make
+  a number or a symbol's address again in a register that still has it within a block, takes a copy of a register that
+  has one of two instructions, and does not make the high half of an address again in `$1` for the next access of the
+  same place: the allocator makes a constant anew at each use, which costs an instruction or two here.
+- All but one run of bits (`and x, -5`) is `ins` with `$0`, as the low bits and a field are `andi` and `ext`.
+- Delay slots (`slots` in `mips-emit.cpp`, over the function's text, with the registers that are alive at each label):
+  1. a jump reads what the instruction before it wrote (its comparison): an earlier instruction of the block that
+     nothing on the way down depends on goes behind the comparison;
+  2. `if c goto A; x; goto B; A:`, an edge with one move, is `if not c goto B` as a jump that runs its slot only when
+     it is taken (`beql` and the like), with `x` in the slot;
+  3. the instruction before a jump, or before the call of a name, that the jump does not read is written into the
+     slot, between `.set noreorder` and `.set reorder` (the assembler does that only where no label is at the
+     instruction and no slot written here is near);
+  4. a jump that compares and still has nothing takes the instruction behind it when that cannot fault (no load but
+     from the frame, no store) and nothing reads its result where the jump goes;
+  5. what is left takes a copy of the first instruction where it goes and goes behind that, a jump that compares as
+     one that runs its slot only when it is taken. That saves no space, only the `nop`'s time.
+
+  The FPU's instructions, `HI` and `LO`, and a number of two instructions are left to the assembler's `reorder`
+  mode. Of the 40,711 empty slots of the world below, 5,857 are left (`psp-gcc -Os`: 4,299).
+- One copy of a return that restores registers; the others jump to it.
 - Exception tables are as `psp-g++` writes them (the personality and the types indirect and absolute, not relative).
 - No tail calls (as C-SKY), no conditional moves, no `__builtin_return_address`, `__builtin_frame_address`,
   `__builtin_setjmp` or `__builtin_unwind_init` (refused), no inline assembly (`pathb-ssa-build` refuses an asm block).
@@ -93,14 +111,15 @@ which until now only read the C++ front end's:
 
 The two dispatchers are tables, as for C-SKY (`scripts/pathb-csky-dispatch.rb`), and a struct of one word is a scalar
 (`scalarize_word_structs`). A world of 37 MB of IR needs a deep stack in the converter under CRuby
-(`ulimit -s unlimited`, `RUBY_THREAD_VM_STACK_SIZE=1073741824`), and takes 3 min 20 s (`psp-gcc -Os` on the C: 2 min 45 s).
+(`ulimit -s unlimited`, `RUBY_THREAD_VM_STACK_SIZE=1073741824`), and takes 3 min 16 s (`psp-gcc -Os` on the C: 2 min 45 s),
+of which the code generator itself is under 2 s.
 
 Checked by hand, not by a suite of the tree yet (`tests/mrbbc/lower/run.sh` has no such target):
 
 - each program of `tests/mrbbc/lower` compiled both ways (this route, and `scripts/pathb-c-emit.rb` with `psp-gcc -O1`),
-  linked with the runtime that `psp-gcc` compiled (`-DMRBBC_VALUE=4 -DMRBBC_NO_REGEXP=1`) and run under PPSSPP: 1,328 of
-  the 1,332 print the same and end with the same status; the other 4 have flags that name a file, which that loop did
-  not pass on, and were not lowered. This route's objects are 2 % larger in all (11,023,947 bytes against 10,792,090);
+  linked with the runtime that `psp-gcc` compiled (`-DMRBBC_VALUE=4 -DMRBBC_NO_REGEXP=1`) and run under PPSSPP: 1,329 of
+  the 1,333 print the same and end with the same status; the other 4 have flags that name a file, which that loop did
+  not pass on, and were not lowered. This route's objects are 3 % smaller in all (10,446,191 bytes against 10,802,000);
 - rpg-maker-clone's PSP player linked with its world compiled by this route in place of `psp-gcc`'s object: it boots
   under PPSSPP, runs the world's top level (every class and method definition), and with the repository's sample project
   (`data/maix-hello`) reaches and runs `RPG2k::Scene::Title`, with the heap of the `psp-gcc` build.
@@ -109,8 +128,12 @@ rpg-maker-clone's RPG Maker 2000/2003 world for the PSP (its size-over-speed low
 
 | | `.text` | read-only and initialized data | all that is loaded |
 |---|---|---|---|
-| `pathb-c-emit.rb`, `psp-gcc -Os` | 3,447,100 | 295,761 | 3,745,309 |
-| `pathb-ssa-build --target=mips_psp` | 3,350,092 | 386,096 | 3,738,457 |
+| `pathb-c-emit.rb`, `psp-gcc -Os` | 3,360,404 | 295,869 | 3,658,721 |
+| `pathb-ssa-build --target=mips_psp` | 3,146,144 | 307,744 | 3,456,157 |
 
-The data is larger because all of it is in `.data` here, and `psp-gcc` merges equal strings. With the default lowering
-the code is larger than `-Os`'s: 14,736 bytes against 11,824 for one small program.
+Before the emitter filled delay slots itself and cleared bits with `ins`, the code was 3,350,092 bytes of the lowering of
+that time, against `-Os`'s 3,447,100. The data was 90 KB larger than `psp-gcc`'s: the lowering wrote the name of every
+symbol as a string of its own beside the blob that has them all, and a C compiler drops a static datum that nothing
+reads, which `tools/pathb-cg` does not. The lowering leaves those out now (`without_unused_symbol_data`); what is left
+of the difference is that all the data is in `.data` here, and that `psp-gcc` merges equal strings. With the default
+lowering the code is larger than `-Os`'s: 13,836 bytes against 12,081 for one small program.

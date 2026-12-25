@@ -1,0 +1,103 @@
+# what the emitter does with a jump's delay slot, and a run of bits cleared with ins
+export function w $clr(w %x, w %k) {
+@start
+	jnz %k, @a, @z
+@z
+	%r =w and %x, -5
+	ret %r
+@a
+	%c =w ceqw %k, 1
+	jnz %c, @b, @c
+@b
+	%r =w and %x, -16711681
+	ret %r
+@c
+	%c =w ceqw %k, 2
+	jnz %c, @d, @e
+@d
+	%r =w and %x, 2147483647
+	ret %r
+@e
+	%m =w and %x, -2
+	%r =w add %m, %x
+	ret %r
+}
+# an edge with one move: the move is in the slot of a jump that runs it only when it is taken
+export function w $pick(w %x, w %a, w %b) {
+@start
+	%c =w csltw %x, 10
+	jnz %c, @t, @f
+@t
+	%r =w copy %a
+	jmp @join
+@f
+	%r =w add %b, 1
+@join
+	%s =w add %r, %x
+	ret %s
+}
+# calls between jumps: what a slot writes is not what the other way reads
+export function w $walk(w %n, w %a) {
+@start
+	%s =w copy 0
+	%i =w copy 0
+@loop
+	%c =w csltw %i, %n
+	jnz %c, @body, @done
+@body
+	%o =w and %i, 1
+	jnz %o, @odd, @even
+@odd
+	%v =w call $slot_f(w %i, w %a)
+	%s =w add %s, %v
+	jmp @next
+@even
+	%v =w call $slot_f(w %a, w %i)
+	%w =w and %v, -9
+	%s =w sub %s, %w
+	%z =w ceqw %s, 77
+	jnz %z, @done, @next
+@next
+	%i =w add %i, 1
+	jmp @loop
+@done
+	%r =w add %s, %i
+	ret %r
+}
+# >>> driver
+# #include "rt.h"
+# int rt_failed(void);
+# int clr(int, int), pick(int, int, int), walk(int, int);
+# int slot_f(int a, int b) { return a * 3 + b; }
+# static int failed;
+# static void same(int got, int want) { if (got != want) failed = 1, rt_puts("differs\n"); }
+# static int walk_c(int n, int a) {
+#   int s = 0, i = 0;
+#   for (; i < n; i++) {
+#     if (i & 1) s += slot_f(i, a);
+#     else {
+#       s -= slot_f(a, i) & -9;
+#       if (s == 77) break;
+#     }
+#   }
+#   return s + i;
+# }
+# int main(void) {
+#   static const int xs[] = {0, 1, 4, 5, -1, 0x00ff00ff, 0x7fffffff, (int)0x80000000u, 0x12345678, -5, 77, 9};
+#   for (unsigned i = 0; i < sizeof xs / sizeof *xs; i++) {
+#     int x = xs[i];
+#     same(clr(x, 0), x & -5);
+#     same(clr(x, 1), x & (int)0xff00ffffu);
+#     same(clr(x, 2), x & 0x7fffffff);
+#     same(clr(x, 3), (int)((unsigned)(x & -2) + (unsigned)x));
+#     same(pick(x, 3, 8), (x < 10 ? 3 : 9) + x);
+#     same(walk(i, x & 0xffff), walk_c(i, x & 0xffff));
+#     same(walk(40, x & 0xff), walk_c(40, x & 0xff));
+#   }
+#   if (!failed && !rt_failed()) rt_puts("done\n");
+#   return failed || rt_failed() != 0;
+# }
+# <<<
+# >>> output
+# done
+# <<<
