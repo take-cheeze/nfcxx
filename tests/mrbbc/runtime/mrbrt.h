@@ -181,14 +181,12 @@ int mrbbc_tag(const MV *v);
 #endif
 /* MRBBC_GC_SPLIT=1 (with mrbbc_lower --gc-split): a MrbbcGCFrame is its first five words (prev .. alias_owner); only a frame with a
  * heap frame, an open closure list or a rescue has the tail after them (MrbbcGCFrameFull: own .. saved_error), and n says so
- * (MRBBC_GCF_TAIL; mrbbc_gc_enter_heap, mrbbc_gc_tail and mrbbc_error_roots set it). The lowering gives the others five words
+ * (MRBBC_GCF_TAIL; mrbbc_gc_enter_heap, mrbbc_gc_tail and mrbbc_error_roots set it). With source positions their two words come
+ * before the tail. The lowering gives the others five words (seven)
  * and a record that code outside the lowering makes and gives to one of those calls is a MrbbcGCFrameFull. Without it every record
  * has all of its nine words (eleven with source positions). */
 #ifndef MRBBC_GC_SPLIT
 #define MRBBC_GC_SPLIT 0
-#endif
-#if MRBBC_GC_SPLIT && MRBBC_SOURCE_POSITIONS
-#error "MRBBC_GC_SPLIT does not keep source positions"
 #endif
 #define MRBBC_GCF_TAIL (1L << 30)
 typedef struct MrbbcGCFrame {
@@ -201,12 +199,12 @@ typedef struct MrbbcGCFrame {
   void *own;         /* the heap frame's owner (mrbbc_gc_enter_heap), NULL for a frame on the stack */
   void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
   MrbbcCallError *error, *saved_error; /* exception objects held by protected regions */
+#endif
 #if MRBBC_SOURCE_POSITIONS
   /* a lowered function's module's file names (NUL-separated) and the register holding its last call's file index and
    * line (mrbbc_lower --source-positions, see mrbbc_source_positions); NULL for any other record */
   const char *pos_file;
   MV *pos_line;
-#endif
 #endif
 } MrbbcGCFrame;
 #if MRBBC_GC_SPLIT
@@ -229,7 +227,11 @@ long mrbbc_source_positions(const char **files, long *lines, long max);
 /* The frame records differ in size with the flag, so the runtime and the lowered code must agree on it: the top level of a
  * program lowered with --source-positions calls this name instead of mrbbc_main_object, and a runtime with the flag
  * defines only this one, so a mismatch fails to link (or to resolve, for nfcast-rb) rather than corrupting the stack. */
+#if MRBBC_GC_SPLIT
+#define mrbbc_main_object mrbbc_main_object_srcpos_split
+#else
 #define mrbbc_main_object mrbbc_main_object_srcpos
+#endif
 #else
 typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrameFull) == 9 * sizeof(void *) ? 1 : -1];
 #endif

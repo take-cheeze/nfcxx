@@ -1,20 +1,21 @@
-# "nfcxx nix profile" (docs/notes/nix.md): the packages installed for the commands of a normal shell. A part of
-# scripts/nfcxx-nix-helper.rb. A profile is a store path of links with a manifest in Nix's format (version 3), and its commands
-# are scripts in STORE/bin. The requests to nfcnix (tools/nix/main.cpp):
+# "nfcxx nix profile" (docs/notes/nix.md): what adds, removes, upgrades and shows packages. A part of scripts/nfcxx-nix-helper.rb. A
+# profile is a store path of links with a manifest in Nix's format (version 3). Its generations, and the scripts for its commands, are
+# nfcnix's (tools/nix/profile.cpp), which also holds the profile's lock. The requests to nfcnix (tools/nix/main.cpp):
+#   profileInfo      current, the number of the generation in use (0: none), path, its store path (or ""), and generations: number,
+#                    time and path of each
 #   profileMatch     the names that the regular expression matches
 #   profileBuild     items, installables as text (upgrade: false) or as {url, attrPath, outputs} (upgrade: true), are evaluated
 #                    and built; the answer has storePaths, outputs, priority, name and, for a flake's, originalUrl, url and
 #                    attrPath of each
 #   profileInstall   moves the tree at path, whose references are refs, into the store; the answer is its store path
+#   profileSwitch    makes that store path the current generation
+#   profileOldManifest   name and path of each package of a profile that nix-env made
 require "fileutils"
 require "json"
 require_relative "nfcxx-nix-host"
 
 class NixProfile
-  DIR = "/nix/var/nix/profiles"
-  LINK = "/nix/var/nix/profiles/profile"
   STORE = "/nix/store/"
-  MARK = "# Written by \"nfcxx nix profile\", which also removes it.\n"
   # what a profile does not take from its packages
   SKIPPED = ["/nix-support", "/propagated-build-inputs", "/log", "/manifest.json", "/manifest.nix"].freeze
 
@@ -28,19 +29,14 @@ class NixProfile
     end
   end
 
-  # ARGS, the command line: sub, names, regex, all, json, pretty, dryRun, priority, to, olderThan, and tmp, a directory that nfcnix removes
+  # ARGS, the command line: sub, names, regex, all, json, pretty, priority, and tmp, a directory that nfcnix removes
   def initialize(host, args)
     @host = host
     @args = args
-    @store = host.info["store"]
   end
 
   def run
-    FileUtils.mkdir_p(DIR)
-    File.open("#{DIR}/profile.lock", File::RDWR | File::CREAT, 0o600) do |lock|
-      lock.flock(File::LOCK_EX)
-      command
-    end
+    command
     nil
   end
 
@@ -53,8 +49,6 @@ class NixProfile
     when "upgrade" then upgrade
     when "list" then list
     when "history" then history
-    when "rollback" then rollback
-    when "wipe-history" then wipe_history
     else raise NixError, "supported 'nix profile' subcommands: add (install), remove, upgrade, list, history, rollback, wipe-history"
     end
   end
@@ -63,37 +57,30 @@ class NixProfile
 
   def warning(text) = NixUtil.warning(text)
 
-  # --- generations: profile-N-link for each, and profile, which links to the current one ---
-
-  def generation_of(link)
-    m = /\Aprofile-([0-9]{1,8})-link\z/.match(link)
-    m ? m[1].to_i : 0
-  end
-
-  def generation_link(number) = "#{DIR}/profile-#{number}-link"
-
-  # the numbers of the generations in order
-  def generations
-    Dir.children(DIR).map { |name| generation_of(name) }.select { |number| number > 0 }.sort
-  end
-
-  def current
-    File.symlink?(LINK) ? generation_of(File.readlink(LINK)) : 0
-  end
+  # --- manifests ---
 
   def empty_manifest = { "elements" => {}, "version" => 3 }
 
   def manifest_of(path)
+    return empty_manifest if path.empty?
+    return old_manifest(path) unless File.exist?("#{path}/manifest.json")
     manifest = JSON.parse(File.read("#{path}/manifest.json"))
     manifest = empty_manifest unless manifest.is_a?(Hash)
     raise NixError, "the profile '#{path}' has a manifest of an unsupported version" unless manifest["version"] == 3
     manifest
   end
 
-  def current_manifest
-    number = current
-    number == 0 ? empty_manifest : manifest_of(File.readlink(generation_link(number)))
+  # what nix-env left; the profile is one of "nix profile" from the next change on
+  def old_manifest(path)
+    elements = {}
+    @host.ask("profileOldManifest", { "path" => path }).each do |package|
+      element = { "active" => true, "priority" => 5, "storePaths" => [package["path"]] }
+      elements[element_name(package["name"], element, elements)] = element
+    end
+    { "elements" => elements, "version" => 3 }
   end
+
+  def current_manifest = manifest_of(@host.ask("profileInfo", {})["path"])
 
   # the manifest's bytes decide the store path
   def sorted(value) = NixUtil.sorted(value)
@@ -182,60 +169,8 @@ class NixProfile
     @host.ask("profileInstall", { "path" => dest, "refs" => refs.keys })
   end
 
-  # --- the commands: the programs name /nix/store, which only the namespace has, so each gets a script that enters it ---
-
-  def quote(text) = NixUtil.shell_quote(text)
-
-  def commands
-    wanted = {}
-    bin = "#{LINK}/bin"
-    return wanted unless current > 0 && File.directory?(bin)
-    Dir.children(bin).sort.each do |name|
-      path = "#{bin}/#{name}"
-      next unless File.file?(path) && File.executable?(path)
-      wanted[name] = "#!/bin/sh\n#{MARK}exec #{quote(@host.info["tool"])} --store #{quote(@store)} enter -- #{quote(path)} \"$@\"\n"
-    end
-    wanted
-  end
-
-  def write_commands
-    dir = "#{@store}/bin"
-    FileUtils.mkdir_p(dir)
-    wanted = commands
-    Dir.children(dir).sort.each do |name|
-      path = "#{dir}/#{name}"
-      if File.symlink?(path) || !File.file?(path) || !File.binread(path).include?(MARK)
-        warning("'#{path}' is not a file of 'nfcxx nix profile'; it is left as it is") if wanted.delete(name)
-      elsif !wanted.key?(name)
-        File.delete(path)
-      end
-    end
-    wanted.each do |name, text|
-      path = "#{dir}/#{name}"
-      next if File.exist?(path) && File.binread(path) == text.b
-      tmp = "#{dir}/.tmp-#{Process.pid}"
-      File.write(tmp, text)
-      File.chmod(0o755, tmp)
-      File.rename(tmp, path)
-    end
-  end
-
-  def switch_to(number)
-    tmp = "#{DIR}/.tmp-#{Process.pid}"
-    FileUtils.rm_f(tmp)
-    File.symlink(File.basename(generation_link(number)), tmp)
-    File.rename(tmp, LINK)
-    write_commands
-  end
-
   def new_generation(manifest)
-    path = build(manifest)
-    number = current
-    unless number > 0 && File.readlink(generation_link(number)) == path
-      number = (generations.last || 0) + 1
-      File.symlink(path, generation_link(number))
-    end
-    switch_to(number)
+    @host.ask("profileSwitch", { "path" => build(manifest) })
   end
 
   # --- elements ---
@@ -287,7 +222,8 @@ class NixProfile
     elements = manifest["elements"]
     changed = false
     @host.ask("profileBuild", { "upgrade" => false, "items" => @args["names"] }).each do |built|
-      element = { "active" => true, "priority" => @args["priority"] || built["priority"], "outputs" => built["outputs"] }
+      element = { "active" => true, "priority" => @args["priority"] || built["priority"] }
+      element["outputs"] = built["outputs"] if built["originalUrl"]
       fill(element, built)
       twin = elements.keys.sort.find { |name| same_package?(element, elements[name]) }
       if twin
@@ -297,11 +233,7 @@ class NixProfile
         changed = true
       end
     end
-    changed ? new_generation(manifest) : write_commands
-    bin = "#{@store}/bin"
-    return if (ENV["PATH"] || "").split(":").include?(bin)
-    log("the commands of the profile are in '#{bin}'; to have them on your PATH, add this to your shell's start file:\n" \
-        "  export PATH=#{quote(bin)}:$PATH")
+    new_generation(manifest) if changed
   end
 
   # the installed packages that the command line names, or nil when there are none
@@ -387,12 +319,13 @@ class NixProfile
   def history
     before = {}
     last = 0
-    now = current
-    generations.each do |number|
-      link = generation_link(number)
-      elements = manifest_of(File.readlink(link))["elements"]
+    info = @host.ask("profileInfo", {})
+    now = info["current"]
+    info["generations"].each do |generation|
+      number = generation["number"]
+      elements = manifest_of(generation["path"])["elements"]
       puts if last > 0
-      day = File.lstat(link).mtime.strftime("%Y-%m-%d")
+      day = Time.at(generation["time"]).strftime("%Y-%m-%d")
       puts "Version #{number} (#{day})#{last > 0 ? " <- #{last}" : ""}#{number == now ? " (current)" : ""}:"
       changed = (before.keys + elements.keys).uniq.sort.reject do |name|
         before.key?(name) && elements.key?(name) && before[name]["storePaths"] == elements[name]["storePaths"]
@@ -403,36 +336,6 @@ class NixProfile
       puts "  No changes." if changed.empty?
       before = elements
       last = number
-    end
-  end
-
-  def rollback
-    all = generations
-    now = current
-    to = @args["to"]
-    if to
-      raise NixError, "the profile has no version #{to}" unless all.include?(to)
-    else
-      to = all.select { |number| number < now }.last
-      raise NixError, "the profile has no version before the current one (#{now})" if to.nil?
-    end
-    log("switching profile from version #{now} to #{to}")
-    switch_to(to)
-  end
-
-  def wipe_history
-    limit = nil
-    unless @args["olderThan"].empty?
-      days = /\A([0-9]{1,6})d\z/.match(@args["olderThan"])
-      raise NixError, "invalid number of days '#{@args["olderThan"]}': expected a form such as '30d'" unless days
-      limit = Time.now.to_i - days[1].to_i * 86_400
-    end
-    now = current
-    generations.each do |number|
-      link = generation_link(number)
-      next if number == now || (limit && File.lstat(link).mtime.to_i > limit)
-      log("#{@args["dryRun"] ? "would remove" : "removing"} profile version #{number}")
-      File.delete(link) unless @args["dryRun"]
     end
   end
 end

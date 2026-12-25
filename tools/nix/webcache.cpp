@@ -123,7 +123,7 @@ WebCache s3Cache(const UriParts &u, StrMap *rest) {
 }
 
 Strs curlFor(const WebCache &c, const Strs &more) {
-  Strs a{"curl", "--silent", "--show-error", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "120", "--user-agent", "nfcxx-nix",
+  Strs a{"curl", "--silent", "--show-error", "--connect-timeout", std::to_string(conf.connectTimeout), "--speed-limit", "1", "--speed-time", "120", "--user-agent", "nfcxx-nix",
          "--proto", "=https,http,file"};
   a.insert(a.end(), c.args.begin(), c.args.end());
   a.insert(a.end(), more.begin(), more.end());
@@ -176,10 +176,14 @@ static Str curlSaid(const WebCache &c, const RunResult &r) {
 // S3 signs the encoded form of a name, whatever is sent
 static Str urlOf(const WebCache &c, const Str &name) { return c.base + "/" + (c.s3 ? percentEncode(name, "/") : name); }
 std::optional<Str> webGet(const WebCache &c, const Str &name) {
+  if (startsWith(c.base, "file://")) {
+    const Str f = percentDecode(c.base.substr(7)) + "/" + name;
+    return exists(f) ? std::optional<Str>(readFile(f)) : std::nullopt;
+  }
   TmpDir t;
   RunOpts o;
   o.input = c.config + curlLine("url", urlOf(c, name));
-  auto r = hostTry(curlFor(c, {"--retry", "3", "--output", hostPath(t.path + "/f"), "--max-filesize", "10485760", "--write-out", "%{http_code}"}), o);
+  auto r = hostTry(curlFor(c, {"--retry", std::to_string(conf.attempts - 1), "--output", hostPath(t.path + "/f"), "--max-filesize", "10485760", "--write-out", "%{http_code}"}), o);
   Str body = exists(t.path + "/f") ? readFile(t.path + "/f") : "";
   if (webCode(r, "404")) return {};
   if (r.status || !webCode(r, "200")) throw Error("cannot read '" + name + "' of '" + c.name + "': " + (r.status ? curlSaid(c, r) : said(r, body)));
@@ -204,7 +208,7 @@ StrSet webHas(const WebCache &c, const Strs &names) {
   RunOpts o;
   o.input = c.config;
   for (auto &n : names) o.input += curlLine("url", urlOf(c, n)) + curlLine("output", hostPath(t.path + "/f"));
-  auto r = hostTry(curlFor(c, {"--head", "--parallel", "--parallel-max", "32", "--retry", "3", "--write-out",
+  auto r = hostTry(curlFor(c, {"--head", "--parallel", "--parallel-max", "32", "--retry", std::to_string(conf.attempts - 1), "--write-out",
                                "%{http_code} %{exitcode} %{url}\\n"}), o);
   size_t answers = 0;
   for (auto &l : splitStr(r.out, '\n')) {
@@ -223,7 +227,7 @@ void webPut(const WebCache &c, const Str &name, const Str &file, const Str &type
   RunOpts o;
   o.input = c.config + curlLine("url", urlOf(c, name)) + curlLine("upload-file", hostPath(file)) + curlLine("header", "Content-Type: " + type);
   if (c.s3) o.input += curlLine("header", "x-amz-content-sha256: " + hashFile("sha256", file).hex());   // the signature is for these contents
-  auto r = hostTry(curlFor(c, {"--retry", "3", "--output", hostPath(t.path + "/f"), "--write-out", "%{http_code}"}), o);
+  auto r = hostTry(curlFor(c, {"--retry", std::to_string(conf.attempts - 1), "--output", hostPath(t.path + "/f"), "--write-out", "%{http_code}"}), o);
   Str body = exists(t.path + "/f") ? readFile(t.path + "/f") : "";
   if (r.status || !(r.out.size() == 3 && r.out[0] == '2'))
     throw Error("cannot write '" + name + "' to '" + c.name + "': " + (r.status ? curlSaid(c, r) : said(r, body)));

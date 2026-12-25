@@ -114,6 +114,12 @@ const char* const mrbc_position_flags = " -g";
 const char* const position_flags = "";
 const char* const mrbc_position_flags = "";
 #endif
+// (the frame records' other shape, MRBBC_GC_SPLIT)
+#if MRBBC_GC_SPLIT
+const char* const record_flags = " --gc-split";
+#else
+const char* const record_flags = "";
+#endif
 
 // ---- IR_CACHE (PipelineCompiler) ----
 
@@ -183,7 +189,7 @@ PipelineCompiler::PipelineCompiler(std::string mrbc_command, std::string lower_p
   const char* dir = std::getenv("NFCAST_RB_IR_CACHE");
   if (dir && *dir && own_dir(dir)) {
     cache_ = dir;
-    tools_ = tool_identity(mrbc_, lower_) + interpreted_flags + position_flags;
+    tools_ = tool_identity(mrbc_, lower_) + interpreted_flags + position_flags + record_flags;
   }
 }
 
@@ -236,7 +242,7 @@ bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::
     cleanup();
     return false;
   }
-  cmd = quote(lower_) + interpreted_flags + position_flags + " --module=" + std::to_string(req.method_base) + "," + std::to_string(req.block_base) +
+  cmd = quote(lower_) + interpreted_flags + position_flags + record_flags + " --module=" + std::to_string(req.method_base) + "," + std::to_string(req.block_base) +
         " --native-methods=" + quote(names) + " " + quote(rite) + " > " + quote(out) + " 2> " + quote(log);
   st = std::system(cmd.c_str());
   if (st != 0 || !read_file(out, ir)) {

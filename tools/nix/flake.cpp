@@ -161,8 +161,8 @@ static void applyConfig(Value &config) {
       CtxSet c;
       v = coerceStr(*x->v, c, x->pos, true);
     }
-    if (k == "bash-prompt" || k == "bash-prompt-prefix" || k == "bash-prompt-suffix") continue;
-    if (conf.acceptFlakeConfig) conf.set(k, v);
+    static const StrSet harmless{"bash-prompt", "bash-prompt-prefix", "bash-prompt-suffix", "commit-lock-file-summary"};
+    if (harmless.count(k) || conf.acceptFlakeConfig) conf.set(k, v);
     else warnMsg("ignoring untrusted flake configuration setting '" + k + "'. Pass '--accept-flake-config' to trust it");
   }
 }
@@ -181,7 +181,7 @@ LockedFlake lockFlake(const Input &ref, const LockFlags &f) {
   }
   l["update"] = Json(f.update), l["write"] = Json(f.write), l["recreate"] = Json(f.recreate), l["commit"] = Json(f.commit);
   l["updates"] = updates, l["overrides"] = overrides, l["base"] = absPath("."), l["verbose"] = Json(verbosity != 0);
-  l["reference"] = f.reference, l["output"] = f.output;
+  l["summary"] = conf.commitSummary, l["reference"] = f.reference, l["output"] = f.output;
   q["input"] = ref, q["flags"] = l;
   helperOps["readFlake"] = readFlake;
   struct End {
