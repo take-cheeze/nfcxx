@@ -18,9 +18,17 @@ extern "C" void conv(const int8_t *, const int8_t *, const int16_t *, int8_t *, 
 #ifndef KERNELS
 #define KERNELS 1
 #endif
+#define ROW (KERNELS == 4 ? 64 : 8 * KERNELS) // bytes of a row of the weights
 
-static int8_t feature[4096], weight[WEIGHTS], out[4096];
-static int16_t operand[128];
+// With room behind each: a changed conv.cpp may read and write there, and has to be found by its output.
+static struct {
+    int8_t feature[4096], behind_feature[1 << 16], weight[WEIGHTS], behind_weight[1 << 17], out[4096], behind_out[1 << 16];
+    int16_t operand[128], behind_operand[1 << 15];
+} memories;
+static auto &feature = memories.feature;
+static auto &weight = memories.weight;
+static auto &out = memories.out;
+static auto &operand = memories.operand;
 static std::mt19937 rng(1);
 static int pick(int low, int high) { return std::uniform_int_distribution<int>(low, high)(rng); }
 
@@ -32,7 +40,7 @@ struct Layer {
     bool image;                // driver.h's: an atom ends with its pixel and has those before it in the padded line in front
     int first_kernel, first_out, first_atom; // where the operands, the output and the input begin
     bool depthwise, max;       // c == k; the maximum of the products and not their sum
-    bool wide;                 // 8 kernels a step, for sums of at least 2: depthwise, or with weights of 4 bits
+    bool wide;                 // 8 kernels a step, for sums of at least 2
     int pixels() const { return 8 / c; }
     int line() const { return (image ? left + w + right : w) + line_gap; }
     int surface() const { return image ? -pixels() : h * line() + surface_gap; }
@@ -44,16 +52,19 @@ struct Layer {
     int atoms() const { return image ? (kw + pixels() - 1) / pixels() : depthwise ? 1 : (c + 7) / 8; }
     int kernels() const { return (k + at_once() - 1) / at_once() * at_once(); }
     int at_once() const { return wide ? 8 : KERNELS; }
-    int slots(int group) const { return wide ? 4 : std::min(8, kernels() - group); } // of 8 bytes, for each step of a group's kernels
+    int in_group(int group) const { return std::min(8, kernels() - group); }
+    // Of 8 bytes, for each step of a group's kernels. With 4 kernels at a time a row has 8, and without wide the last 4 are not used.
+    int slots(int group) const { return KERNELS == 4 ? (wide ? 8 : in_group(group) * 2) : in_group(group); }
+    int kernel_of(int group, int slot) const { return KERNELS != 4 || wide ? slot : (slot - group) % 8 < 4 ? group + (slot - group) / 8 * 4 + (slot - group) % 8 : -1; }
     long steps() const { return (long)kernels() / at_once() * ow() * oh() * columns() * kh * atoms(); }
     bool fits() const {
         return left + w + right >= kw && top + h + bottom >= kh && (first_atom + feature_atoms()) * 8 <= (int)sizeof feature &&
-               columns() * kh * atoms() * (wide ? 4 : 8) * kernels() + weight_row * 8 * KERNELS <= (int)sizeof weight && first_out + ow() * oh() * ((k + 7) / 8) * 8 <= (int)sizeof out &&
+               columns() * kh * atoms() * (kernels() / at_once()) * ROW + weight_row * ROW <= (int)sizeof weight && first_out + ow() * oh() * ((k + 7) / 8) * 8 <= (int)sizeof out &&
                first_kernel + kernels() <= (int)(sizeof operand / 4) &&
                steps() <= 40000;
     }
 };
-static long seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu, cases, wide_cases, int4_cases, total_steps, total_cycles, total_macs;
+static long seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu, cases, wide_cases, wide8_cases, total_steps, total_cycles, total_macs;
 static long overhead = -1;
 
 // v / 2**n to nearest, halves away from zero.
@@ -88,12 +99,12 @@ static long call(const Layer &l) {
     dut.i_depthwise = l.depthwise, dut.i_max = l.max, dut.i_step_row = l.line() * l.sy, dut.i_corner = l.corner();
     dut.i_first_kernel = l.first_kernel, dut.i_first_out = l.first_out, dut.i_wide = l.wide;
     const long cycles = run(dut, [&] {
-        const int f = dut.o_feature_addr * 8, w = dut.o_weight_addr * 8 * KERNELS, p = dut.o_operand_addr * 2 * KERNELS;
+        const int f = dut.o_feature_addr * 8, w = dut.o_weight_addr * ROW, p = dut.o_operand_addr * 2 * KERNELS;
         for (int n = 0; n < KERNELS; n++)
             if (dut.o_out_we >> n & 1) out[dut.o_out_addr * KERNELS + n] = dut.o_out_wdata >> 8 * n;
         return [=] {
             __builtin_memcpy(&dut.i_feature_rdata, feature + f, 8);
-            __builtin_memcpy(&dut.i_weight_rdata, weight + w, 8 * KERNELS);
+            __builtin_memcpy(&dut.i_weight_rdata, weight + w, ROW);
             __builtin_memcpy(&dut.i_operand_rdata, operand + p, 4 * KERNELS);
         };
     });
@@ -106,9 +117,7 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
     std::vector<int8_t> x(l.c * l.h * l.w), wt(l.k * l.c * l.kh * l.kw);
     std::vector<int> bias(l.k), scale(l.k);
     for (auto &v : x) v = size == 128 && pick(0, 3) ? -128 : pick(-size, size - 1);
-    const bool int4 = l.wide && !l.depthwise;
-    const int least = int4 && size > 8 ? 8 : size;
-    for (auto &v : wt) v = size == 128 && pick(0, 3) ? -least : pick(-least, least - 1);
+    for (auto &v : wt) v = size == 128 && pick(0, 3) ? -size : pick(-size, size - 1);
     const int kind = pick(0, 3);
     for (int k = 0; k < l.k; k++) {
         bias[k] = kind == 3 ? (pick(0, 1) ? 32767 : -32768) : pick(-300, 300);
@@ -128,20 +137,19 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
                 const int j = i - (7 - b) / l.c - l.left, c = l.c - 1 - (7 - b) % l.c;
                 if (j >= -l.left) feature[(l.first_atom + y * l.line() + i) * 8 + b] = j >= 0 && j < l.w ? x[(c * l.h + y) * l.w + j] : l.pad;
             }
-    int8_t *p = weight + l.weight_row * 8 * KERNELS;
+    int8_t *p = weight + l.weight_row * ROW;
     for (int group = 0; group < l.kernels(); group += 8)
         for (int a = 0; a < l.atoms(); a++)
             for (int r = 0; r < l.kh; r++)
                 for (int s = 0; s < l.columns(); s++)
                     for (int slot = group; slot < group + l.slots(group); slot++)
                         for (int b = 0; b < 8; b++) {
-                            const int k = l.wide ? group + b : slot;
+                            const bool packed = l.wide && l.depthwise; // the group's 8 weights of this step in the first slot
+                            const int k = packed ? group + b : l.kernel_of(group, slot);
                             const int c = l.image ? l.c - 1 - (7 - b) % l.c : a * 8 + b, back = (7 - b) / l.c;
                             const int column = l.image ? l.kw - 1 - a * l.pixels() - back : s;
-                            const bool there = k < l.k && (l.image ? back < l.pixels() && column >= 0 : l.wide ? slot == group : l.depthwise ? b == k % 8 : c < l.c);
-                            const auto at = [&](int n) { return n < l.k && c < l.c ? wt[((n * l.c + c) * l.kh + r) * l.kw + s] : 0; };
-                            if (int4) *p++ = (at(slot) & 15) | at(slot + 4) * 16;
-                            else if (l.wide && slot > group) p++; // junk, it is not read
+                            const bool there = k >= 0 && k < l.k && (l.image ? back < l.pixels() && column >= 0 : packed ? slot == group : l.depthwise ? b == k % 8 : c < l.c);
+                            if (k < 0 || (packed && slot > group)) p++; // junk, it is not read
                             else *p++ = there ? wt[((k * l.c + (l.depthwise ? k : c)) * l.kh + r) * l.kw + column] : 0;
                         }
     for (int k = 0; k < l.k; k++) operand[2 * (l.first_kernel + k)] = bias[k], operand[2 * (l.first_kernel + k) + 1] = scale[k];
@@ -181,7 +189,7 @@ static void check(const Layer &l, int size) { // size: of the inputs' values
     }
     if (overhead < 0) overhead = cycles - l.steps() - l.wide;
     if (cycles - l.steps() - l.wide != overhead) std::printf("FAIL: %ld cycles for %ld steps\n", cycles, l.steps()), std::exit(1);
-    cases++, wide_cases += l.wide && l.depthwise, int4_cases += int4, total_steps += l.steps(), total_cycles += cycles, total_macs += (long)l.k * ow * oh * l.kw * l.kh * (l.depthwise ? 1 : l.c);
+    cases++, wide_cases += l.wide && l.depthwise, wide8_cases += l.wide && !l.depthwise, total_steps += l.steps(), total_cycles += cycles, total_macs += (long)l.k * ow * oh * l.kw * l.kh * (l.depthwise ? 1 : l.c);
 }
 
 int main(int argc, char **argv) {
@@ -192,10 +200,14 @@ int main(int argc, char **argv) {
     check({8, 8, 16, 16, 3, 3, 1, 1, 1, 1, 1, 1, 0, 0, 0, 8, true}, 16);      // "same" padding, whole groups
     check({9, 7, 13, 11, 3, 3, 2, 2, 1, 1, 1, 1, -5, 2, 3, 9, false}, 128);   // nothing a multiple of 8, stride 2
     check({5, 5, 3, 9, 5, 5, 1, 1, 0, 0, 0, 0, 0, 0, 0, 6, false}, 32);       // one output for each kernel
-    check({4, 4, 64, 8, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 14, false}, 128);    // the largest sum
+    Layer largest{4, 4, 64, 8, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 14, false};
+    largest.wide = KERNELS == 4; // without, its weights are too many: half of a row is not used
+    check(largest, 128);                                                       // the largest sum
     // The memories filled to their last elements: nothing may be read behind them.
     check({8, 8, 64, 64, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 12, false}, 128);   // feature, operand and out
-    check({3, 3, 64, 32, 2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 12, false}, 128);   // weight
+    Layer full{3, 3, 64, 32, 2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 12, false};
+    full.wide = KERNELS == 4; // without, half of a row is not used
+    check(full, 128);                                                          // weight
     while (cases < count) {
         const int small = pick(0, 1);
         const bool image = pick(0, 3) == 0;
@@ -213,7 +225,7 @@ int main(int argc, char **argv) {
     }
     for (long n : {seen_high, seen_low, seen_tie, seen_negative_tie, seen_wide_high, seen_wide_low, seen_relu})
         if (n < 100) std::puts("FAIL: a case of the arithmetic that hardly came up"), std::exit(1);
-    if (KERNELS == 4 && (wide_cases < 100 || int4_cases < 100)) std::puts("FAIL: too few layers with 8 kernels a step"), std::exit(1);
+    if (KERNELS == 4 && (wide_cases < 100 || wide8_cases < 100)) std::puts("FAIL: too few layers with 8 kernels a step"), std::exit(1);
     std::printf("ok: %ld layers, %ld MACs in %ld cycles, %.2f a cycle (%d at most; %ld cycles more than steps in each)\n", cases,
                 total_macs, total_cycles, (double)total_macs / total_cycles, KERNELS == 4 ? 64 : 8 * KERNELS, overhead);
 }

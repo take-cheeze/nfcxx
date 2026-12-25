@@ -237,7 +237,7 @@
 ;
 ; std::unique_ptr<T> (_ZNSt10unique_ptrI / _ZNKSt10unique_ptrI). The managed object is a heap allocation, which the
 ; checker does not track: get, operator-> and operator* return external memory. The destructor and reset delete it,
-; and take the unique_ptr exclusively. A use of the object after its unique_ptr ends is not detected.
+; and take the unique_ptr exclusively. These contracts do not detect a use of the object after its unique_ptr ends; --heap-use does.
 (system-effects "_ZNKSt10unique_ptrI" "EptEv" (returns (external)) (nothrow) (args read))
 (system-effects "_ZNKSt10unique_ptrI" "EdeEv" (returns (external)) (nothrow) (args read))
 (system-effects "_ZNKSt10unique_ptrI" "E3getEv" (returns (external)) (nothrow) (args read))
@@ -263,15 +263,11 @@
 (system-effects "_ZNSt10unique_ptrI" "NSt9enable_ifIXntsr3std19is_lvalue_referenceIT_EE5valueE" (returns) (nothrow) (args init external copy))
 
 ; std::initializer_list<T>: a pointer to the backing array (_M_array) and a length (_M_len), 16 bytes. begin() and end()
-; return a pointer into the backing array, which lives as long as the list object it was made for: an owned source of
-; the list (owned 0 shared for begin; address-only for end, as vector::end(), so the pair coexists and end is never
-; dereferenced), valid while the list lives, so a pointer used after the list's scope ends is inactive-loan. size()
-; reads the length. Only a list that is a local of the checked function gets this: the list a function receives by
-; value (a parameter) is a byval region with no borrowable place, so begin() and end() on it are refused (owned returned
-; alias requires a borrowed source), and so is a range-based for over a braced list, which reaches the list through
-; a temporary. size() works on both. The array is constant: the pointers are to const T.
-(system-effects "_ZNKSt16initializer_listI" "E5beginEv" (returns (owned 0 shared)) (nothrow) (args read))
-(system-effects "_ZNKSt16initializer_listI" "E3endEv" (returns (owned 0 addr)) (nothrow) (args read))
+; return the pointer that the list holds (loaded 0 0, as string_view::data): what it may name is the array, not the list
+; object, so a copy of a list gives the same pointers, and one read after the array's scope is reported whatever became
+; of the list. size() reads the length. The array is constant: the pointers are to const T.
+(system-effects "_ZNKSt16initializer_listI" "E5beginEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt16initializer_listI" "E3endEv" (returns (loaded 0 0)) (nothrow) (args read))
 (system-effects "_ZNKSt16initializer_listI" "E4sizeEv" (returns) (nothrow) (args read))
 
 ; std::function<R(Args...)> (_ZNSt8functionI / _ZNKSt8functionI). The object holds a callable, which may be a lambda that
@@ -444,7 +440,7 @@
 ; adjust the counts. __shared_count holds the block's pointer: its constructors from another count (copy, move) share the block,
 ; the destructor releases it, and the one from a pointer takes ownership of the managed object, which must be external memory (a new
 ; expression's result), as unique_ptr's. The control block is external, so a use of the managed object after its last owner ends is
-; not detected (as for unique_ptr::get).
+; not detected (as for unique_ptr::get; --heap-use finds some).
 (system-effects "_ZNSt16_Sp_counted_baseI" "10_M_releaseEv" (returns) (nothrow) (args heap))
 (system-effects "_ZNSt16_Sp_counted_baseI" "15_M_add_ref_copyEv" (returns) (nothrow) (args heap))
 (system-effects "_ZNSt16_Sp_counted_baseI" "19_M_release_last_useEv" (returns) (nothrow) (args heap))
