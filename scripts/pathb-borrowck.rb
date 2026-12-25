@@ -232,6 +232,7 @@ class BorrowLayouts
   attr_writer :interior
   attr_reader :rust
   attr_accessor :lenient_init # see LocalLifetime#unset?
+  attr_accessor :assume_calls # see LocalLifetime#step
   attr_writer :rust # Rust's references may refer to references and arrays (held_pointee?)
 
   def interior
@@ -2134,7 +2135,7 @@ class BorrowState
 
   # From here on a write makes a copy of a bucket: others may hold those of now.
   def share
-    return if @own.empty?
+    return if @own_pages.empty? # (put_bucket may leave a page of its own with no bucket of its own)
     @own = {}
     @own_pages = {}
   end
@@ -2329,6 +2330,8 @@ class LocalLifetime
   LAST_FACTS = [nil, nil, nil]
   # The callee without a contract that a call was refused for, or nil.
   attr_reader :no_contract
+  # What the first statement that the check of this function took as opaque was (assume_statement), or nil.
+  attr_reader :assumed
   # Set on the check of a function the gate reports (not a candidate summary's verification: a refusal there would end the search).
   attr_accessor :gate
 
@@ -2437,7 +2440,8 @@ class LocalLifetime
         summary = @call_effects.lookup(x[2].name)
         sources = []
         if summary && x.length - 3 == summary[:args].length
-          @track_syms = true if (summary[:alias] || []).any? { |a| a[:index] }
+          # (It tells two elements of a container apart, which is no question for C++ code: loan_conflict.)
+          @track_syms = true if !(@layouts.lenient_init && !@layouts.rust) && (summary[:alias] || []).any? { |a| a[:index] }
           (summary[:alias] || []).each_with_index { |a, j| sources << [j, a] } if bh(x[1]) == 'ptr'
           summary[:into].each_with_index { |t, k| sources << ['into' + k.to_s, t[:source]] }
           sources = sources.reject { |_j, a| a[:loaded] || a[:external] }
@@ -2509,7 +2513,10 @@ class LocalLifetime
         @params << [p[1], nil, true, ['ptr', p[2]]]
         next
       end
-      raise BorrowRefused, 'variadic functions are unsupported' if bh(p) == 'ellipsis'
+      if bh(p) == 'ellipsis'
+        next if @layouts.assume_calls && !@summary # (va_arg's values are unknown)
+        raise BorrowRefused, 'variadic functions are unsupported'
+      end
       raise BadIR, 'param form' unless bh(p) == 'param' && p.length == 4
       @params << [p[1], bname(p[2]), bh(unconst(p[3])) == 'ptr', unconst(p[3])]
       if bh(p[3]) == 'byval'
@@ -2536,6 +2543,8 @@ class LocalLifetime
       end
     end
     @summary = @call_effects.lookup(@name)
+    @assume = @layouts.assume_calls && !@summary && !@deep_borrows
+    @assumed = nil
     @regions = {}
     @held_regions = {} # [argument region, offset] => the held region of the reference member there
     @pheld = {} # [argument region, offset] => true where that member is a plain pointer (a body may not rebind it)
@@ -4019,6 +4028,7 @@ class LocalLifetime
 
   def reset_storage(root, state, status, clear_pointers = true)
     state.delete(linger_key(root)) if @deep_borrows
+    state.delete(leak_key(root)) if @assume && status != 'dropped'
     drop_all_str_windows(root, state)
     forget_sym(root, 0, @slot_info[root][1], state) if @track_syms
     # A new record of the slot's bytes, shared by all states that have it.
@@ -4095,7 +4105,8 @@ class LocalLifetime
   def check_pending_drops(state, root = nil)
     (root ? drops_at(root) : @drops).each_key do |id|
       flags = state[drop_key(id)]
-      diagnostic('missing-drop', id) if flags.include?('live')
+      # (C++ code has no drop of its own to forget: with --assume-calls this says nothing of the source.)
+      diagnostic('missing-drop', id) if flags.include?('live') && !@assume
       diagnostic('unarmed-drop-value', id) if flags.include?('building')
     end
   end
@@ -4252,7 +4263,7 @@ class LocalLifetime
     drop_all_str_windows(root, state)
     if bh(x) == 'drop-live'
       diagnostic('drop-outside-storage', id) if flags.include?('dead')
-      raise BorrowRefused, 'construction of a C++ object over a live one' if flags.include?('live')
+      raise BorrowRefused, 'construction of a C++ object over a live one' if flags.include?('live') && !@assume
       if flags.include?('dropped')
         keys.each { |k| state[k] = state[k].map { |s| s == 'dropped' ? 'uninitialized' : s }.uniq.sort }
         origins = ['local:' + root]
@@ -4270,8 +4281,8 @@ class LocalLifetime
     end
     diagnostic('drop-outside-storage', id) if flags.include?('dead')
     if bh(x) == 'drop-state'
-      raise BorrowRefused, 'destructor of a C++ object not registered on every path' if flags.include?('vacant')
-      diagnostic('double-drop', id) if flags.include?('dropped')
+      raise BorrowRefused, 'destructor of a C++ object not registered on every path' if flags.include?('vacant') && !@assume
+      diagnostic('double-drop', id) if @assume ? flags == ['dropped'] : flags.include?('dropped')
     end
     return state unless flags.include?('live')
     guarded = state.dup
@@ -4678,6 +4689,13 @@ class LocalLifetime
     names ? node(['enter-scopes'] + names, [follow]) : follow
   end
 
+  # The variables that ARM, of an (if), declares itself and whose scope does not end in it.
+  def left_open(arm)
+    names = arm.select { |x| bh(x) == 'decl' && x[1].is_a?(IRSym) && x[1].sig == '$' }.map { |x| x[1].name }
+    return names if names.empty?
+    names - arm.select { |x| bh(x) == 'scope-end' && x[1].is_a?(IRSym) }.map { |x| x[1].name }
+  end
+
   def sequence(xs, follow, brk, cont)
     xs.reverse_each do |x|
       h = bh(x)
@@ -4703,6 +4721,12 @@ class LocalLifetime
         else
           a = sequence(x[2].drop(1), follow, brk, cont)
           b = x[3] ? sequence(x[3].drop(1), follow, brk, cont) : follow
+          if x[3] && @layouts.lenient_init && !@layouts.rust
+            # `if (std::string s = c ? "" : f(); ...)`: the IR has the (decl) of s in the arm that names it first
+            opened = [x[2], x[3]].map { |arm| left_open(arm) }
+            a = node(['enter-scopes', *opened[1]], [a]) unless opened[1].empty?
+            b = node(['enter-scopes', *opened[0]], [b]) unless opened[0].empty?
+          end
           if (flag = guard_test(x[1]))
             # Each arm of a guard flag's test knows its value (guard_flags_setup).
             a = node(['assume-flag', flag, '1'], [a])
@@ -4717,6 +4741,9 @@ class LocalLifetime
             a = node(['assume-implied', x[1]], [a])
             b = node(['assume-implied-zero', x[1]], [b])
           end
+          nulls = null_arms(x)
+          a = node(['assume-null', *nulls[0]], [a]) unless nulls[0].empty?
+          b = node(['assume-null', *nulls[1]], [b]) unless nulls[1].empty?
           cc = constant_condition(x[1])
           follow = node(['condition', x[1]], cc.nil? ? [a, b] : [cc ? a : b])
         end
@@ -4780,6 +4807,106 @@ class LocalLifetime
       end
     end
     follow
+  end
+
+  # What a test X, (if %R ...), says of pointers: those that are null in its then arm, and in its else arm, each a register or a
+  # local that only plain loads and stores name (`if (!p)`, `while (n-- && !p)`). A null pointer names no place, so what else the
+  # variable may hold on other paths does not count there. For C++ code (--lenient-init).
+  NO_NULLS = [[].freeze, [].freeze].freeze
+  LAST_NULLS = [nil, nil]
+
+  def null_arms(x)
+    return NO_NULLS unless @layouts.lenient_init && !@deep_borrows && x[1].is_a?(String)
+    unless LAST_NULLS[0].equal?(@fn_form)
+      LAST_NULLS[0] = @fn_form
+      LAST_NULLS[1] = null_facts(@fn_form)
+    end
+    facts = LAST_NULLS[1]
+    return NO_NULLS unless facts
+    at = facts[:tests][x.object_id]
+    [true, false].map { |arm| nulls_when(x[1], arm, facts, 0).select { |w, from| !w.is_a?(IRSym) || (facts[:stores][w.name] || []).none? { |s| s > from && s < at } }.map(&:first) }
+  end
+
+  # [[what is null, where it was read] ...] when the bool register REG is ARM.
+  def nulls_when(reg, arm, facts, depth)
+    return [] if depth > 8 || !reg.is_a?(String)
+    e, = facts[:lets][reg]
+    return [] unless e
+    sets = facts[:sets][reg]
+    if sets
+      # A && B: (let %r (const 0)) (if %a (then ... (set %r %b))); A || B: (let %r (const 1)) (if %a (then) (else ... (set %r %b)))
+      return [] unless sets.length == 1 && bh(e) == 'const' && e[2] == (arm ? '0' : '1')
+      cond, side, value = sets[0]
+      return [] unless side == arm
+      return nulls_when(cond, arm, facts, depth + 1) + nulls_when(value, arm, facts, depth + 1)
+    end
+    case bh(e)
+    when 'not'
+      nulls_when(e[-1], !arm, facts, depth + 1)
+    when 'eq', 'ne'
+      return [] unless e.length == 4 && bh(e[1]) == 'ptr' && (bh(e[2]) == 'null' || bh(e[3]) == 'null') && (bh(e) == 'eq') == arm
+      v = bh(e[2]) == 'null' ? e[3] : e[2]
+      return [] unless v.is_a?(String) && facts[:lets][v] && !facts[:sets][v]
+      d, at = facts[:lets][v]
+      found = [[v, at]]
+      found << [d[2], at] if bh(d) == 'load' && d[2].is_a?(IRSym) && d[2].sig == '$' && !facts[:named][d[2].name]
+      found
+    else
+      []
+    end
+  end
+
+  # The facts of the text of F that null_arms needs, or nil when it compares no pointer with null.
+  def null_facts(f)
+    lets = {}
+    sets = {}
+    stores = {}
+    named = {} # the locals named other than by a load or a store of the whole
+    tests = {}
+    n = 0
+    compares = false
+    other = lambda do |x|
+      if x.is_a?(IRSym)
+        named[x.name] = true if x.sig == '$'
+      elsif x.is_a?(Array)
+        x.each { |y| other.call(y) }
+      end
+    end
+    operand = lambda do |e|
+      bh(e) == 'load' && e.length == 3 && e[2].is_a?(IRSym) ? nil : other.call(e)
+    end
+    walk = lambda do |xs, cond, side|
+      xs.each do |x|
+        next unless x.is_a?(Array)
+        n += 1
+        case bh(x)
+        when 'let'
+          lets[x[1]] = [x[-1], n]
+          compares = true if %w[eq ne].include?(bh(x[-1])) && bh(x[-1][1]) == 'ptr' && x[-1].any? { |y| bh(y) == 'null' }
+          operand.call(x[-1])
+        when 'set'
+          (sets[x[1]] ||= []) << [cond, side, x[-1]]
+          operand.call(x[-1])
+        when 'store'
+          if x[2].is_a?(IRSym) && x[2].sig == '$'
+            bh(x[1]) == 'ptr' ? (stores[x[2].name] ||= []) << n : named[x[2].name] = true
+            other.call(x[3])
+          else
+            other.call(x)
+          end
+        when 'if'
+          tests[x.object_id] = n
+          x.drop(2).each { |arm| walk.call(arm.drop(1), x[1], bh(arm) == 'then') }
+        when 'block', 'body', 'step', 'loop', 'switch'
+          walk.call(x.drop(1), cond, side)
+        when 'decl', 'scope-end', 'loc'
+        else
+          other.call(x)
+        end
+      end
+    end
+    walk.call(f.drop(4), nil, nil)
+    compares ? { lets: lets, sets: sets, stores: stores, named: named, tests: tests } : nil
   end
 
   EH_THROWS = %w[__throw __rethrow __cxa_throw __cxa_rethrow].freeze
@@ -4957,6 +5084,7 @@ class LocalLifetime
       return true if EH_THROWS.include?(name)
       summary = @call_effects.lookup(name)
       return true if summary && summary[:throws]
+      return true if @assume && summary.nil? && name.start_with?('_Z') # (a C function throws nothing)
     end
     x.any? { |y| throw_point?(y) }
   end
@@ -5027,12 +5155,21 @@ class LocalLifetime
   # only where a byte is uninitialized on every path: C++ code sets an array in a loop, or a variable under a condition that it
   # tests again before the read, which no state here can tell from a forgotten store. An argument's bytes are its summary's.
   def unset?(name, bytes, off, state)
+    return false if @assume && leaked?(name, state)
     return true unless lenient_init?(name)
     bytes.any? { |i| state[byte_key(name, off + i)] == ['uninitialized'] }
   end
 
+  # The same of a read of a struct, or of memory in one, whose BYTES are those: C++ code may pass a struct that it filled in part, and
+  # a memcpy of one reads its padding.
+  def unset_struct?(name, bytes, off, state)
+    return unset?(name, bytes, off, state) unless %w[struct union].include?(bh(unconst(@slot_info[name][2]))) && lenient_init?(name)
+    bytes.any? && bytes.all? { |i| state[byte_key(name, off + i)] == ['uninitialized'] } && !(@assume && leaked?(name, state))
+  end
+
   # The same of a read at an unknown position of the N bytes of an array at LO: an error where nothing in them was ever set.
   def unset_array?(name, lo, n, state)
+    return false if @assume && leaked?(name, state)
     return true unless lenient_init?(name)
     (0...n).all? { |i| state[byte_key(name, lo + i)] == ['uninitialized'] }
   end
@@ -5052,12 +5189,127 @@ class LocalLifetime
   end
 
   def diagnostic(code, place)
+    # (const is no rule of lifetimes in C++, and a contract's (write T) for a forwarded argument may stand for a const reference)
+    # The check of a summary needs it: it tells a (read) argument from a (write) one.
+    return if code == 'write-through-shared-loan' && !@summary && @layouts.lenient_init && !@layouts.rust
     raise BorrowRefused, 'constructor or destructor call on an object with uninitialized members' if @uninit_refuses && @gate && code == 'uninitialized'
     # A statement about a part of a recursive value, which stands for more than the program names (monomir-recursive.rb).
     @vague = true if @approximate && @report
     msg = "#{@name}: #{code}: #{place}"
     msg += " at #{@cur_loc[0]}:#{@cur_loc[1]}" if @cur_loc
     @errors << msg if @report && !@errors.include?(msg)
+  end
+
+  # The loan ID is needed by a use after this statement, but a loan is known by the place in the text that makes it: the use may be
+  # of the loan that a later round of a loop makes, or of another pointer the variable holds by then. With --lenient-init it is an
+  # error only where a pointer that holds it is there and is itself used again before it is set. And C++ has no rule against two
+  # pointers to one object: what ends a pointer is a change of the object that owns the memory it points into (a push_back while an
+  # iterator is held), not a read of that object, another pointer into it, or a write of an object that a reference names.
+  def loan_conflict(label, id, state, changes)
+    if @layouts.lenient_init && !@layouts.rust
+      return unless changes && !@creating_loan && @owned_src_loans[id] && moves_elements?
+      return if @report && !loan_held?(id, state)
+    end
+    diagnostic('loan-conflict', label + ' (' + id + ')')
+  end
+
+  # Whether the statement is a call of a member of std::vector or std::string that ends the pointers into it, or a clear(). The other
+  # containers keep an element where it is, and what a function of the program does to the elements is not in its summary; pop_back, erase and
+  # resize end only some pointers. A function that calls reserve or pop_back may push without a move.
+  MOVES_ELEMENTS = /\A_ZN(St6vectorI|St7__cxx1112basic_stringI|Ss).*E(9push_back|12emplace_back|6insert|7emplace|7reserve|13shrink_to_fit|6assign|6append|aS|pL)|\A_ZNSt.*E5clearEv\z/.freeze
+  KEEPS_ROOM = /\A_ZN(St6vectorI|St7__cxx1112basic_stringI|Ss).*E(7reserve|8pop_back)/.freeze
+
+  def moves_elements?
+    f = @at && direct_callee(call_in(@nodes[@at][0]))
+    return false unless f && f.match?(MOVES_ELEMENTS)
+    @keeps_room = @nodes.any? { |n| (g = direct_callee(call_in(n[0]))) && g.match?(KEEPS_ROOM) } if @keeps_room.nil?
+    !@keeps_room
+  end
+
+  # The front end gives a call's argument its own statement when another argument needs a cleanup, and keeps its value in a
+  # temporary: a temporary that the value points at then ends, for the facts in the IR, before the call. In the source it lives to
+  # the end of the full expression.
+  def spilled_temporary?(name, state)
+    by = @spilled && @spilled[name]
+    by ? by.any? { |t, _| spilled_roots(t, state).include?(name) } : false
+  end
+
+  # The temporaries that the temporary T, a pointer, points at.
+  def spilled_roots(t, state)
+    slot_pointer_values(t, state).filter_map do |v|
+      a = v == 'external' || v == 'unknown' ? nil : address(v)
+      a && a[0] != t && @temps[a[0]] ? a[0] : nil
+    end
+  end
+
+  # After (store (ptr ...) $T ...) of a temporary T: @spilled[NAME] has T for each temporary NAME it points at.
+  def note_spill(t, state)
+    spilled_roots(t, state).each { |name| ((@spilled ||= {})[name] ||= {})[t] = true }
+  end
+
+  def loan_held?(id, state)
+    holds = lambda do |v|
+      b = base_origin(v)
+      l = b.start_with?('loan:') ? b[5..-1] : owned_loan(b)
+      l && (l == id || (@ancestors[l] || []).include?(id))
+    end
+    @slot_info.each_key do |root|
+      next if state[byte_key(root, 0)] == ['dead']
+      return true if slot_pointer_values(root, state).any?(&holds) && used_again?(IRSym.new('$', root))
+    end
+    state.each_of('value') do |k, values|
+      return true if values.any?(&holds) && used_again?(k[6..-1])
+    end
+    false
+  end
+
+  # Whether the register or local WHAT is used by the statement being reported or by one after it, before it is set.
+  def used_again?(what)
+    return true unless @at
+    work = [@at]
+    seen = {}
+    until work.empty?
+      id = work.pop
+      next if seen[id]
+      x = @nodes[id][0]
+      case bh(x) == 'assume-null' ? nil : what.is_a?(String) ? set_or_use(x, what) : slot_set_or_use(x, what.name)
+      when :use then return true
+      when :set
+        seen[id] = true
+        next
+      end
+      seen[id] = true
+      work.concat(@nodes[id][1])
+      (@exc[id] || []).each { |e| work << e[0] }
+    end
+    false
+  end
+
+  def set_or_use(x, reg)
+    if %w[let set].include?(bh(x))
+      return :use if names_register?(x[-1], reg)
+      return x[1] == reg ? :set : nil
+    end
+    names_register?(x, reg) ? :use : nil
+  end
+
+  def names_register?(x, reg)
+    return x == reg if x.is_a?(String)
+    x.is_a?(Array) && x.any? { |y| names_register?(y, reg) }
+  end
+
+  def slot_set_or_use(x, name)
+    if bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && x[2].name == name
+      return :use if names_slot?(x[3], name)
+      return type_width(x[1]) == @slot_info[name][1] ? :set : nil
+    end
+    return names_slot?(x, name) ? :set : nil if %w[decl scope-end].include?(bh(x))
+    names_slot?(x, name) ? :use : nil
+  end
+
+  def names_slot?(x, name)
+    return x.sig == '$' && x.name == name if x.is_a?(IRSym)
+    x.is_a?(Array) && x.any? { |y| names_slot?(y, name) }
   end
 
   def key(x)
@@ -5162,7 +5414,7 @@ class LocalLifetime
     if required
       status = required.flat_map { |i| state[byte_key(name, off + i)] || ['dead'] }.uniq
     end
-    if read && !copying && !@bytes_unchecked && status.include?('uninitialized') && unset?(name, required || (0...width), off, state)
+    if read && !copying && !@bytes_unchecked && !@maybe_out && status.include?('uninitialized') && unset_struct?(name, required || (0...width).to_a, off, state)
       raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, off, width, state)
       diagnostic('uninitialized', label)
     end
@@ -5182,7 +5434,7 @@ class LocalLifetime
       # a returned alias of it) is a borrow of the header, and conflicts as before.
       next if @header_read && read && @owned_src_loans[id]
       next if read && borrowing != 'exclusive' && @own_range_loans && @own_range_loans[id]
-      diagnostic('loan-conflict', label + ' (' + id + ')') if loan_kind(id, state) == 'exclusive' || !read || borrowing == 'exclusive'
+      loan_conflict(label, id, state, !read || borrowing == 'exclusive') if loan_kind(id, state) == 'exclusive' || !read || borrowing == 'exclusive'
     end
     [name, off, width]
   end
@@ -5244,7 +5496,7 @@ class LocalLifetime
     loans_at(name).each do |id, loan|
       next if id == own || (own && @ancestors[own].include?(id)) || loan[0] != name || !(state['loan:' + id] || []).include?('active')
       next unless overlaps(lo, n, loan[3], loan[4])
-      diagnostic('loan-conflict', label + ' (' + id + ')') if loan_kind(id, state) == 'exclusive' || !read
+      loan_conflict(label, id, state, !read) if loan_kind(id, state) == 'exclusive' || !read
     end
     nil
   end
@@ -5440,6 +5692,8 @@ class LocalLifetime
         pointers << [o - off, 8, ['loan:' + name]]
       end
       bytes = (0...n).map { |i| (state[byte_key(root, off + i)] || ['dead']).map { |b| b == 'dead' ? 'uninitialized' : b }.uniq.sort }
+      # (code that is not checked may have set any byte of a leaked local)
+      bytes = bytes.map { |b| b.map { |v| v == 'uninitialized' ? 'initialized' : v }.uniq } if @assume && leaked?(root, state)
       prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
       state.each_in(prefix) do |key, v|
         parts = key.split(':')
@@ -5923,6 +6177,8 @@ class LocalLifetime
       next unless state[k] == ['initialized'] && before[k] != ['initialized']
       pending[k] = state[k]
       before.key?(k) ? state[k] = before[k] : state.delete(k)
+      # (whether it succeeded may be tested in ways that are not followed: `p && !stat(p, &a) && !stat(q, &b)`)
+      state[k] = %w[initialized uninitialized] if state[k] == ['uninitialized'] && @layouts.lenient_init && !@layouts.rust
     end
     @success_pending = pending
     result
@@ -6818,11 +7074,15 @@ class LocalLifetime
           # A destructor of an object with no initialized byte at all is an error (it was never constructed).
           @uninit_refuses = index == 0 && bh(ty) == 'struct' && member_special_call?(x[2].name) &&
                             (constructor_name?(x[2].name) || (0...width).any? { |k| (state[byte_key(root, off + k)] || []).include?('initialized') })
+          # (In C++ code a reference to a variable that has no value yet may be only written: `int n; in >> n;`.)
+          @maybe_out = !@uninit_refuses && lenient_init?(root)
           begin
             access(origin, state, true, 'exclusive', width, ty)
           ensure
             @uninit_refuses = false
           end
+          maybe_set(root, off, width, state) if @maybe_out
+          @maybe_out = false
           record_memory_loan_values(root, off, width, state)
           # The access is mutable even when its input representation is read.
           if own && @loans[own][1] == 'shared'
@@ -7570,6 +7830,170 @@ class LocalLifetime
                   'let'=>[4], 'set'=>[3, 4], 'store'=>[4], 'return'=>[1,2],
                   'condition'=>[2], 'eval'=>[2], 'nonnull'=>[2], 'bounds'=>[3], 'rref-arg'=>[2], 'loan-end'=>[2], 'zero-fill'=>[3], 'copy'=>[4, 5], 'move'=>[3, 4], 'readonly'=>[2]}.freeze
 
+  # With --assume-calls a statement that the checker cannot follow (a call without a contract, above all) refuses no function: it
+  # is taken as opaque, one that may do anything to the memory it can reach, and the rest of the function is checked. What is
+  # reported then holds whatever the statement did (docs/notes/pathb-borrowck.md, "Calls without a contract").
+  ASSUMED_FORMS = %w[let set eval condition nonnull bounds store zero-fill copy return bfstore bfstore.v store.v asm-block vastart].freeze
+
+  def step(x, state)
+    out = step_checked(x, state)
+    note_spill(x[2].name, out) if bh(x) == 'store' && bh(x[1]) == 'ptr' && x[2].is_a?(IRSym) && @temps[x[2].name] && @layouts.lenient_init && !@layouts.rust
+    out
+  end
+
+  def step_checked(x, state)
+    return transfer(x, state) unless @assume
+    kept = @errors.length
+    begin
+      out = transfer(x, state)
+    rescue BorrowRefused => e
+      raise unless ASSUMED_FORMS.include?(bh(x))
+      @errors = @errors[0, kept]
+      @assumed ||= @no_contract ? "a call of #{@no_contract}, which has no contract" : e.message
+      assume_statement(x, state)
+      return state
+    end
+    @leaks_seen && out ? leaks_after(x, out) : out
+  end
+
+  # A local whose address code that is not checked may hold (leak:SLOT): such code may write it at any later call, so what it holds
+  # is not known after one, and a read of it is no read of an unset variable. Its lifetime is still the declaration's.
+  def leak_key(root)
+    (@leak_keys ||= {})[root] ||= "leak:#{@slot_info[root][0]}".freeze
+  end
+
+  def leaked?(root, state)
+    @leaks_seen && state.key?(leak_key(root))
+  end
+
+  # The call in the statement X, or nil.
+  def call_in(x)
+    return nil unless x.is_a?(Array)
+    return x if bh(x) == 'call' || bh(x) == 'call-borrow'
+    x.each do |y|
+      c = y.is_a?(Array) ? call_in(y) : nil
+      return c if c
+    end
+    nil
+  end
+
+  # The pointer values of the registers and the local addresses that X names.
+  def named_values(x, state, out = [])
+    if x.is_a?(IRSym)
+      out << ('local:' + x.name) if x.sig == '$' && @slot_info[x.name]
+    elsif x.is_a?(String) && !x.is_a?(IRStr)
+      out.concat(state['value:' + x] || []) if x.start_with?('%')
+    elsif x.is_a?(Array)
+      x.each { |y| named_values(y, state, out) }
+    end
+    out
+  end
+
+  def value_root(v)
+    b = base_origin(v)
+    return nil unless b.start_with?('local:', 'loan:', 'owned:')
+    root = storage(b)
+    root && @slot_info[root] ? root.to_s : nil
+  end
+
+  # Marks the ROOTS, and every local that a pointer in one of them may point to, at any depth.
+  def leak(roots, state)
+    work = roots.dup
+    until work.empty?
+      root = work.pop
+      next if leaked?(root, state) && slot_pointer_values(root, state) == UNKNOWN_VAL
+      seen = leaked?(root, state)
+      @leaks_seen = true
+      state[leak_key(root)] = ['$' + root]
+      held = slot_pointer_values(root, state).filter_map { |v| value_root(v) }.uniq
+      work.concat(seen ? held.reject { |r| leaked?(r, state) } : held)
+    end
+  end
+
+  # Code that is not checked ran: it may have written each leaked local.
+  def forget_leaked(state)
+    state.keys_of('leak').each do |key|
+      (state[key] || []).each do |v|
+        next unless v.start_with?('$')
+        root = v[1..-1]
+        width = @slot_info[root][1]
+        drop_str_windows(root, 0, width, state)
+        forget_sym(root, 0, width, state) if @track_syms
+        prefix = ((@ptr_prefixes ||= {})[root] ||= "pointer:#{@slot_info[root][0]}:".freeze)
+        state.keys_in(prefix).each { |k| state[k] = UNKNOWN_VAL }
+      end
+    end
+  end
+
+  # The statement X, which was refused, as opaque: its effects may have been applied in part.
+  def assume_statement(x, state)
+    @creating_loan = @taking_address = @header_read = @bytes_unchecked = @uninit_refuses = false
+    @elem_new = @own_range_loans = @success_pending = nil
+    call = call_in(x)
+    if call
+      args = call.drop(bh(call) == 'call' ? 3 : 5)
+      # a callee that is a value, not a name, is used too
+      callee = bh(call) == 'call' ? call[2] : call[4]
+      values = named_values([callee], state) + args.flat_map { |a| named_values(a, state) }
+      record_loan_values(values)
+      # No callee can use storage that is gone: a call given a pointer to it is an error whatever it does.
+      values.each { |v| diagnostic('use-after-scope', base_origin(v)[6..-1]) if base_origin(v).start_with?('ended:') }
+      roots = values.filter_map { |v| value_root(v) }.uniq
+      leak(roots, state)
+      forget_leaked(state)
+      # It may have made a new object where one was destroyed.
+      roots.each { |r| revive(r, state) if object_slot?(r) }
+      if bh(call) == 'call-borrow' && @loans[bname(call[2])]
+        state['loan:' + bname(call[2])] = ['inferred-ended']
+      end
+    end
+    case bh(x)
+    when 'store', 'zero-fill', 'copy', 'bfstore', 'bfstore.v', 'store.v', 'asm-block', 'vastart'
+      # What it wrote may be any of the places it names, and the pointers it stored may be anywhere.
+      leak(named_values(x.drop(1), state).filter_map { |v| value_root(v) }.uniq, state)
+      forget_leaked(state)
+    when 'let', 'set'
+      pointer = x.length == 4 ? bh(x[2]) == 'ptr' : (@register_types[x[1]] || []).any? { |t| bh(t) == 'ptr' }
+      state['value:' + x[1]] = pointer ? UNKNOWN_VAL : []
+      state.delete('sym:' + x[1]) if @track_syms
+      leak_contents(x[-1], state) if pointer && !call
+    end
+  end
+
+  # A pointer of unknown value came of X: it may be any that the locals X reads hold.
+  def leak_contents(x, state)
+    values = named_values(x, state)
+    held = values.flat_map { |v| (r = value_root(v)) ? slot_pointer_values(r, state) : [] }
+    leak((values.reject { |v| v.start_with?('local:') && bh(x) == 'load' } + held).filter_map { |v| value_root(v) }.uniq, state)
+  end
+
+  def revive(root, state)
+    @slot_info[root][1].times do |i|
+      k = byte_key(root, i)
+      now = state[k]
+      state[k] = now.map { |s| s == 'dropped' ? 'initialized' : s }.uniq.sort if now && now.include?('dropped')
+    end
+  end
+
+  # After a statement that was followed, once a local's address has leaked: whether it may have written that local.
+  def leaks_after(x, state)
+    case bh(x)
+    when 'store', 'copy'
+      return state if bh(x) == 'store' && bh(x[1]) != 'ptr'
+      forget_leaked(state) if outside?(x[2], state)
+    when 'let', 'set', 'eval', 'condition', 'nonnull'
+      return state unless (call = call_in(x))
+      name = direct_callee(call)
+      summary = name && @call_effects.lookup(name)
+      forget_leaked(state) if summary && (summary[:open] || call.drop(3).any? { |a| outside?(a, state) })
+    end
+    state
+  end
+
+  def outside?(x, state)
+    named_values(x, state).any? { |v| v == 'external' || v == 'unknown' }
+  end
+
   def transfer(x, state)
     @cur_loc = @locs[x.object_id]
     sizes = FORM_LENGTHS[bh(x)]
@@ -7592,6 +8016,12 @@ class LocalLifetime
     when 'assume-implied', 'assume-implied-zero'
       flags = state[(bh(x) == 'assume-implied' ? 'implies:' : 'impliesz:') + x[1]]
       flags.each { |flag| guard_assume(flag, '1', state) } if flags && flags != ['#false']
+    when 'assume-null'
+      # The pointers a test found null (null_arms): they name no place here.
+      x.drop(1).each do |s|
+        key = s.is_a?(IRSym) ? pointer_key(s.name, 0, 8) : 'value:' + s
+        state[key] = state[key].select { |v| v == 'external' || v == 'unknown' } if state[key]
+      end
     when 'join', 'unreachable', 'trap', 'barrier', 'fence', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
       # Locations are preserved in input; diagnostics currently identify functions and slots. The exception states of
       # the tables mode are read when the CFG is built (eh_tables_setup).
@@ -7665,6 +8095,7 @@ class LocalLifetime
       raise BadIR, 'scope-end requires a local slot' unless k && k.start_with?('slot:')
       name = k[5..-1]
       raise BadIR, "unknown local slot #{name}" unless @slots[name]
+      return state if spilled_temporary?(name, state)
       check_pending_drops(state, name)
       reset_storage(name, state, 'dead', false)
       reset_drop_flags(name, state, 'dead')
@@ -7703,6 +8134,7 @@ class LocalLifetime
       v = value(x[-1], state)
       raise BadIR, 'register destination' unless x[1].is_a?(String) && x[1].start_with?('%')
       state['value:' + x[1]] = v
+      leak_contents(x[-1], state) if @assume && v.include?('unknown')
       if @track_syms
         sym = sym_value(x[-1], state)
         sym ? state['sym:' + x[1]] = [sym] : state.delete('sym:' + x[1])
@@ -7807,6 +8239,7 @@ class LocalLifetime
       # A C++ rvalue-reference argument is a reference argument like any other: the callee's summary says what it does
       # to the source, which stays a live object that its destructor still ends. It is not an ownership move.
     else
+      return state if @assume && %w[likely unlikely].include?(bh(x))
       raise BorrowRefused, "statement #{bh(x)}"
     end
     state
@@ -7959,6 +8392,7 @@ class LocalLifetime
     # destroys: the checker cannot tell whether it was made inside the try block.
     @drops.each do |id, d|
       next unless d[:object] && @temps[d[:root]] && !slots.include?(d[:root]) && (state[drop_key(id)] || []).include?('live')
+      next if @assume # it stays live: what the unwinding did to it is not known, and nothing is reported of it
       raise BorrowRefused, 'a live C++ temporary at a throw into a handler of the function'
     end
     slots.each do |name|
@@ -8105,7 +8539,7 @@ class LocalLifetime
           before = need_before ? cur.dup : nil
           cur.mark if has_guards
           @shadow_fresh = nil
-          out = transfer(@nodes[nid][0], cur)
+          out = step(@nodes[nid][0], cur)
           break if out.nil? # an arm no path reaches (assume-flag)
           guard_shadow_keep(before, out, out.equal?(cur) ? cur.touched.keys : nil) if has_guards
           if idx == last_idx
@@ -8319,7 +8753,7 @@ class LocalLifetime
         held = made.map { |loan| [loan, holders(loan, state)] }.reject { |_loan, roots| roots.empty? }
         remade[id] = held unless held.empty?
       end
-      out = transfer(@nodes[id][0], state)
+      out = step(@nodes[id][0], state)
       uses[id] = @record_uses
       defs[id] = @record_defs
       slot_uses[id] = @slot_uses
@@ -8372,7 +8806,7 @@ class LocalLifetime
       incoming = solve(true)
     end
     @report = true
-    replay_blocks(incoming, @infer_loan_ends) { |id, s| transfer(@nodes[id][0], s) }
+    replay_blocks(incoming, @infer_loan_ends) { |id, s| @at = id; step(@nodes[id][0], s) }
     # A summary that says nothrow must not describe a body that calls a throwing callee.
     diagnostic('contract-may-throw', @name) if @summary && @throws && !@summary[:throws]
     # A result that is only ever external memory is not a pointer into any argument: its summary is (external), tried
@@ -10312,6 +10746,7 @@ def main(argv)
   summaries = false
   emitted_only = false
   lenient_init = false
+  assume_calls = false
   effect_files = []
   while args[0] && args[0].start_with?('--')
     option = args.shift
@@ -10326,12 +10761,14 @@ def main(argv)
       emitted_only = true
     elsif option == '--lenient-init'
       lenient_init = true
+    elsif option == '--assume-calls'
+      assume_calls = true
     else
       raise BadIR, "unknown option #{option}"
     end
   end
   unless args.length == 1
-    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--effects FILE]... FILE.ir'
+    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--assume-calls] [--effects FILE]... FILE.ir'
   end
   forms = parse_forms(tokenize(File.read(args[0])))
   raise BadIR, 'missing ir-module' unless bh(forms[0]) == 'ir-module'
@@ -10487,10 +10924,14 @@ def main(argv)
   # errors are reported first (exit 1), and a refusal with no error is exit 3.
   errors = signature_errors || []
   refusal = nil
+  # --assume-calls: a statement that cannot be checked is opaque, and refuses no function. The summaries above are of functions
+  # that are checked whole; a call of any other is one without a contract.
+  semantic_layouts.assume_calls = assume_calls
+  partly = []
   functions.each do |f|
     # Refused for a call without a contract, as the search found: only the first refusal is reported.
     callee = refusal && inference && inference.unsummarized[bname(f[1])]
-    next if callee && !call_effects.lookup(callee)
+    next if callee && !assume_calls && !call_effects.lookup(callee)
     next if inference && inference.clean?(bname(f[1]))
     checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
     checker.gate = true
@@ -10498,10 +10939,12 @@ def main(argv)
       checker.run
       raise BorrowRefused, 'a loan in a recursive value may be of another part of it' if checker.vague
       errors.concat(checker.errors)
+      partly << checker.assumed if checker.assumed
     rescue BorrowRefused => e
       refusal ||= e.message
     end
   end
+  $stderr.puts "partly checked: #{partly.length} of #{functions.length} functions, the first for #{partly[0]}" unless partly.empty?
   if !errors.empty?
     errors.each { |e| puts e }
     1
