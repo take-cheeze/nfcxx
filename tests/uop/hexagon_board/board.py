@@ -6,8 +6,8 @@
     board.py all DIR ...                            # both; --only gemm,attention,state,convnext takes some of the cases
 
 DIR gets small programs with random weights and what they must return. Exit status 1 when a case is off. It takes about 20 s a run.
-Restart the worker now and then: each run loads four new programs, and a worker with some 35 of them (seen on a Q8B) fails every
-run of a new one with -2147482112.
+Each run loads four new programs. A worker that runs out of room for them unloads the others by itself; one built before it had
+`unload` fails every run of a new program after some 35, until it is restarted.
 
   gemm       the int4 GEMM (hmx_q4.rb) at 32, 33, 48 and 64 rows, narrow and wide
   attention  nx_attention (onnx_dsp_ops.rb) at 32 and 64 rows of 6 query heads, 4 key heads: a tile per mask row (1120 keys) and per
