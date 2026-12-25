@@ -101,8 +101,7 @@ The 32 sentences, one at a time, client on the board (2026-12-24, 100 Mbit/s lin
 | draft heads, `--no-drafts` | 0.073 s | 1.00 | 13.7 |
 | draft heads | 0.073-0.074 s | 1.78 | **24.1-24.3** |
 
-Heads that also see the tokens known so far (2026-12-25; `medusa_train.py train --k 3 --blocks 2 --cond 256 --chain --dropout 0.2`,
-about 35 minutes on an 8 GB GPU, then `--draft-heads` with `--draft-k 3`): head 1 sees the token just chosen, heads 2 and 3 also the
+Heads that also see the tokens known so far (2026-12-25; trained as below, then `--draft-heads` with `--draft-k 3`): head 1 sees the token just chosen, heads 2 and 3 also the
 best guesses before theirs. Each takes its own sweep of the LM head, over the 32,768 tokens translations use most. Both builds on
 one worker, whose passes were slower for both than in the table above:
 
@@ -115,6 +114,33 @@ one worker, whose passes were slower for both than in the table above:
 
 On the worker of the table above the chained heads ran at 24.7-24.8 tokens/s. The held-out texts are in neither heads' training
 data. 43 of the 44 outputs are the same in both builds; for the other one, the chained build gives its own `--no-drafts` output.
+
+Training them, in `../../npu-zenpu/plamo3` with a CUDA GPU (8 GB is enough; QDIR is `plamo3_gptq.py`'s output, see the README there):
+
+```sh
+S="--wiki-ja wiki-ja.parquet --wiki-en wiki-en.parquet --web-ja web-ja.parquet --web-en web-en.parquet"
+python medusa_train.py --gptq QDIR gen a.jsonl --n 16000 --seed a $S
+python medusa_train.py --gptq QDIR gen b.jsonl --n 24000 --seed b $S
+python medusa_train.py --gptq QDIR gen c.jsonl --n 1200 --seed c $S
+python medusa_train.py holdout c.jsonl a.jsonl,b.jsonl held.jsonl    # the texts of c that a and b do not have
+for x in a b held; do python medusa_train.py --gptq QDIR feats $x.jsonl $x.pt; done
+python medusa_train.py --gptq QDIR train a.pt,b.pt HEADS.npz --k 3 --epochs 4 --blocks 2 --cond 256 --chain --dropout 0.2  # 35 minutes
+python medusa_train.py --gptq QDIR eval held.pt HEADS.npz --trees
+```
+
+| file | Hugging Face dataset | path |
+|---|---|---|
+| wiki-ja | wikimedia/wikipedia | 20231101.ja/train-00001-of-00015.parquet |
+| wiki-en | wikimedia/wikipedia | 20231101.en/train-00001-of-00041.parquet |
+| web-ja | HuggingFaceFW/fineweb-2 | data/jpn_Jpan/test/000_00000.parquet |
+| web-en | HuggingFaceFW/fineweb | sample/10BT/000_00000.parquet |
+
+The heads measured above differ from this in their data, so expect similar numbers, not the same ones:
+- Set a came from an earlier script: Wikipedia only, translated by the bf16 model instead of the int4 one.
+- `gen` goes from short to long prompts and ran out of the GPU's 8 GB near the end: a has 15,888 texts (875 thousand output tokens),
+  b 23,040 (1.08 million). `gen` resumes when it is started again.
+- c was stopped at 256 texts, of which 244 are not in a or b. They are its shortest (at most 35 prompt tokens), so the held-out
+  texts say nothing about long ones.
 
 With the prompts' passes counted: 11.6-11.9 tokens/s before, 18.5-18.8 with drafts. All 313 output tokens are the same in every
 run. These rates leave out the prompt, so they do not compare with the 10.8 above. `test_draft_tree.py` checks the tree, the

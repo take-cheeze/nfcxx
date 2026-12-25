@@ -6,6 +6,7 @@ into a guess of token t + 1 + k. The NPU runs them in the LM head's graph: a pas
 through one sweep of the LM head's weights (16 rows cost what 4 do), so drafts for the next pass come for about 0.2 ms.
 
   medusa_train.py gen OUT.jsonl --n 24000 --wiki-ja P --wiki-en P --web-ja P --web-en P   # the int4 model's translations
+  medusa_train.py holdout OTHER.jsonl OUT.jsonl HELD.jsonl       # OTHER's texts (gen with another --seed) not in OUT
   medusa_train.py feats OUT.jsonl FEATS.pt                       # its hidden states at every output position
   medusa_train.py train FEATS.pt[,FEATS2.pt..] HEADS.npz [--k 3] [--epochs 3] [--blocks 2] [--init HEADS.npz --qat]
                                                                  # the heads (W [K, H, H], b [K, H]; with --blocks N,
@@ -121,6 +122,16 @@ def gen(a):
         f.flush()
         at += len(idx)
         print("%d/%d %d tokens %.0f tokens/s" % (at, len(order), ntok, ntok / (time.time() - t0)), flush=True)
+
+
+def holdout(a):
+    """DATA's texts that no training file has (the same prompt: the text and its direction)."""
+    seen = {tuple(d["ids"][:d["p"]]) for f in a.train.split(",") for d in map(json.loads, open(f))}
+    lines = open(a.data).readlines()
+    keep = [x for x in lines if tuple((d := json.loads(x))["ids"][:d["p"]]) not in seen]
+    with open(a.out, "w") as f:
+        f.writelines(keep)
+    print("%d of %d texts kept, %d are in the training data" % (len(keep), len(lines), len(lines) - len(keep)))
 
 
 def feats(a):
@@ -369,7 +380,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", default=next(iter(glob.glob(os.path.expanduser(
         "~/.cache/huggingface/hub/models--pfnet--plamo-3-translate-2b/snapshots/*"))), None))
-    ap.add_argument("--gptq", required=True, help="plamo3_gptq.py --group 0 --head output directory")
+    ap.add_argument("--gptq", help="(all but holdout) plamo3_gptq.py --group 0 --head output directory")
     sub = ap.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("gen")
     g.add_argument("out")
@@ -377,6 +388,10 @@ def main():
     g.add_argument("--seed", default="b")
     for name in ("wiki-ja", "wiki-en", "web-ja", "web-en"):
         g.add_argument("--" + name, required=True, help="a parquet file with a text column")
+    o = sub.add_parser("holdout")
+    o.add_argument("data")
+    o.add_argument("train", help="the training texts, gen's files separated by commas")
+    o.add_argument("out")
     f = sub.add_parser("feats")
     f.add_argument("data")
     f.add_argument("out")
@@ -400,7 +415,9 @@ def main():
     e.add_argument("--int4", action="store_true", help="the heads' weights as the NPU holds them")
     e.add_argument("--trees", action="store_true", help="also decode the texts with draft trees of several sizes")
     a = ap.parse_args()
-    {"gen": gen, "feats": feats, "train": train, "eval": evaluate}[a.cmd](a)
+    if a.cmd != "holdout" and not a.gptq:
+        ap.error("%s needs --gptq" % a.cmd)
+    {"gen": gen, "holdout": holdout, "feats": feats, "train": train, "eval": evaluate}[a.cmd](a)
 
 
 if __name__ == "__main__":
