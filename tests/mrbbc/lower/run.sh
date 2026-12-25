@@ -1043,14 +1043,15 @@ fi
 # functions of fast code that other fast code calls (mrb_mN_fe). fast_entry_writes.rb's methods that write have an undo log.
 if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry == $MRBBC_LOWER_ONLY ]]; }; then
   fe_count() { "$work/lower" --value="$VALUE" ${3:-} "$work/$1.rite" 2> /dev/null | grep -c "$2"; }
-  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes; do mrbc -o "$work/fe_$name.rite" "$dir/$name.rb" > /dev/null 2>&1; done
+  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct; do mrbc -o "$work/fe_$name.rite" "$dir/$name.rb" > /dev/null 2>&1; done
   on=$(fe_count fe_fast_entry '^  (label "fe[0-9]*")$')
   off=$(fe_count fe_fast_entry 'fe[0-9]*"\|mrbbc_fe_null' --no-fast-entry)
   ops=$(fe_count fe_fast_entry_open_ops '^  (label "fe[0-9]*")$')
   fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
   logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
-  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 3 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ]; then
-    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (3 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected)"
+  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"')  # (a body's own code calls fast code: fe_wrap)
+  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 3 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
+    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (3 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
     fail=1
   fi
 fi

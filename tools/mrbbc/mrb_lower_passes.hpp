@@ -1016,6 +1016,8 @@ void spec_farg_prelude(Ctx &c, const std::string &name, const std::string &id, c
                        const std::vector<int> &ids);
 void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::string> &classes, const std::string &ret,
                            const std::string &argv, bool give);  // (mrb_lower_send.hpp)
+std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
+                    const std::string &call);  // (FAST_ENTRY, mrb_lower_plans.hpp)
 bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw,
                           const std::set<int> *mret = nullptr, const std::string &spread = "",
@@ -1064,7 +1066,10 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
         std::string call = method_call(sh, m, argv, ret + " " + argv + " " + blk + " " + argc + " " + kw);
         call = pblk_call(pb, m, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
+        const std::string plain = call;
         if (pb == nullptr && va == nullptr) call = spec_call(c, m, name, argc, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
+        // FAST_ENTRY: the method's fast code first, where the call is the plain one (its arguments are values in the vector)
+        const bool fe_site = call == plain && pb == nullptr && va == nullptr && mret == nullptr && c.spec_name != name;
         if (mret != nullptr && mret->count(m) != 0) {
           call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
@@ -1083,8 +1088,10 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
             closes.push_back(1);
           }
         } else if (i + 1 == hi) {
+          if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
           c.line("(if " + hit + " (then " + call + "))");
         } else {
+          if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
           c.line("(if " + hit + " (then " + call + ") (else");
           closes.push_back(1);
         }

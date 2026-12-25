@@ -5901,6 +5901,12 @@ the body is, and goes past an instruction only where the body's would have.
 | QBE, `MRBBC_FRAME_REGS=1` | 2,249 | 2,705 |
 | C backend, gcc -O2 | 2,987 | 3,999 |
 
+**Calls from a body's own code.** Where the lowering binds a call to one method with fast code that writes nothing, the caller tries that code first on the words of the
+argument vector (`fe_wrap`) and makes the call it would have made where it leaves. gcc then inlines the callee's fast code into the caller (about 1.5 % on the simulator).
+
+A tool that must see every method start lowers with `--no-fast-entry` (`mrbbc-world-dump.rb`, `mrbbc-world-image.rb`, as they do with `--no-inline-calls`), and under
+`--world-enter` no fast code is called as a function (`g_fe_calls`): the method's own function reports the start, then runs its fast code.
+
 27 of the simulator's methods have fast code and 16 more functions of it are called from fast code (`stat`, `attributes`, `restriction`, `skill_usable`, `clamp`, `alive`,
 the generator's `step`, `range` and `percent`, ...). gcc inlines the `_fe` functions into each other and gains more than QBE, which calls them.
 What is left are the large methods and those with Floats or allocations (`rollout`, `legal`, `skill_worth`, `resolve`).
@@ -5951,6 +5957,12 @@ behind, the large ones 6 to 9. What the instructions are, by kind: 22 % register
    2,300 a battle, each an allocation), the escape plan's count (`mrbbc_esc_bump`, 4,100), and a constant read through `mrbbc_getconst_lex` with a `strcmp` (640).
 6. **Booleans and nil as words.** `x.present && ...` compares with nil and false; a C++ `bool` is tested directly. An item of an Array may be nil (an index out of range), so its
    receiver is tested at each send.
+
+After the fast code (`FAST_ENTRY`, above), a battle is 2.86 million instructions with gcc, 83 % of them in compiled methods. By kind, in the compiled code: 22 % register
+operations, 19 % compares, 18 % conditional branches, 9 % Float instructions, 8 % loads from objects, 7 % stores to the stack, 4 % loads from the stack. So keeping
+the frame's registers in machine registers can now save a tenth of the instructions at most, and the tests are more than a third. The fast code of `stat` still runs 186
+instructions a call against 54 for the C++: each reader tests that the class has a layout and the object the slot, and that the slot holds no unboxed Float and is set;
+each Array read tests the index's tag, adjusts a negative index, tests the bound and the item for an unboxed Float.
 
 `FAST_ENTRY` is the first step against 1 to 3 for the small methods. The typed facts (`PARAM_FACTS`, `ELEM_FACTS`) remove tests of classes, not yet those of integers.
 

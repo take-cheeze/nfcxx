@@ -1069,9 +1069,11 @@ bool g_inline_calls = true;
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
 bool g_fast_entry = true;  // FAST_ENTRY (fast_entry_ir)
+bool g_fe_calls = true;   // fast code may be called as a function (fe_function): not under --world-enter
 extern std::map<int, std::string> g_fe_fns;
 extern std::set<int> g_fe_open;
 extern std::set<int> g_fe_writes;
+extern std::map<int, unsigned> g_fe_args;
 extern std::string g_fe_text;
 extern bool g_fe_null;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
@@ -5842,9 +5844,11 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_fast_entry = options.fast_entry;
+  g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
   g_fe_open.clear();
   g_fe_writes.clear();
+  g_fe_args.clear();
   g_fe_text.clear();
   g_fe_null = false;
   g_send_ic_inline = !options.no_send_ic_inline;
@@ -6890,9 +6894,11 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
   g_fast_entry = options.fast_entry;
+  g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
   g_fe_open.clear();
   g_fe_writes.clear();
+  g_fe_args.clear();
   g_fe_text.clear();
   g_fe_null = false;
   g_send_ic_inline = !options.no_send_ic_inline;

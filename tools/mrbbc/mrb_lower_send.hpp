@@ -651,7 +651,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
           const std::string blk = nil_block(c, "gnil" + std::to_string(in.pc) + sfx + std::to_string(i));
           const std::string args = c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw;
           const std::string ask = c.fret_meth && c.fret_name == name && fret_target(sh, m) ? fret_ask_ir() + " " : std::string();
-          c.line(sret_ask(c, m, name) + ask + spec_call(c, m, name, ca.argc, args, method_call(sh, m, ca.argv, args)));
+          const std::string plain = method_call(sh, m, ca.argv, args), spec = spec_call(c, m, name, ca.argc, args, plain);
+          const std::string call = sret_ask(c, m, name) + ask + spec;
+          // (FAST_ENTRY: the method's fast code first, for the plain call)
+          c.line(spec == plain && c.spec_name != name ? fe_wrap(c, m, c.reg(a), ca.argv, ca.argc, ca.kw, call) : call);
           emit_unwind_check(c);
         }
         c.line(") (else");

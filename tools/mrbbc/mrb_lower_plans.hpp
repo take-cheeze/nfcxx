@@ -2583,8 +2583,11 @@ std::set<int> g_fe_open;       // (being made: a method that calls itself has no
 std::string g_fe_text;         // their definitions (lower_program appends them)
 bool g_fe_null = false;        // mrbbc_fe_null, eight zero bytes: the base that makes a word a pointer
 std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail, const std::string &logp, bool &writes);
+std::map<int, unsigned> g_fe_args;  // (the count of arguments each takes)
+// --world-enter: each method reports its start, so no method's fast code is called but through the method (g_fe_calls false)
 std::string fe_function(Shared &sh, int m, unsigned n) {
-  if (const auto it = g_fe_fns.find(m); it != g_fe_fns.end()) return it->second;
+  if (!g_fe_calls) return {};
+  if (const auto it = g_fe_fns.find(m); it != g_fe_fns.end()) return g_fe_args[m] == n ? it->second : std::string();
   if (m < g_method_base || static_cast<std::size_t>(m - g_method_base) >= sh.methods.size() || sh.accessors.count(m) != 0 ||
       !g_fe_open.insert(m).second)
     return {};
@@ -2619,6 +2622,7 @@ std::string fe_function(Shared &sh, int m, unsigned n) {
     }
   }
   g_fe_open.erase(m);
+  g_fe_args[m] = n;
   return g_fe_fns[m] = name;
 }
 
@@ -3144,6 +3148,29 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   }
   if (!returns || open) return {};
   return o.str();
+}
+
+// A call of method m from a body's own code (its vector at argv, the value to ret): the method's fast code first, on the words of
+// the vector, and `call` (the call as it was, with what it asks of the callee) where that leaves. Only fast code that writes
+// nothing: this caller has no undo log. The value is the one the callee's entry would give, since that entry starts with the
+// same code.
+std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
+                    const std::string &call) {
+  if (!g_fast_entry || kw != "(const long 0)" || argc.compare(0, 12, "(const long ") != 0 || c.sh.accessors.count(m) != 0) return call;
+  const long n = std::atol(argc.c_str() + 12);
+  if (n < 0 || n > 8 || argc != "(const long " + num(n) + ")") return call;
+  const std::string fn = fe_function(c.sh, m, static_cast<unsigned>(n));
+  if (fn.empty() || g_fe_writes.count(m) != 0) return call;
+  std::string s, args;
+  for (long i = 0; i <= n; ++i) {
+    const std::string p = c.fresh(), w = c.fresh();
+    s += "(let " + p + " (ptr long) (offset " + argv + " " + num(i * 8) + "))\n  (let " + w + " long (load long " + p + "))\n  ";
+    args += " " + w;
+  }
+  const std::string r = c.fresh(), ok = c.fresh(), rp = c.fresh();
+  s += "(let " + r + " long (call long &\"" + fn + "\"" + args + "))\n  (let " + ok + " bool (ne long " + r + " (const long 8)))\n  ";
+  s += "(let " + rp + " (ptr long) (offset " + ret + " 0))\n  (if " + ok + " (then (store long " + rp + " " + r + ")) (else " + call + "))";
+  return s;
 }
 
 std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail) {
