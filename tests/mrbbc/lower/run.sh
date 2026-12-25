@@ -998,6 +998,25 @@ for form in "jown:2 2" "jown_other:2 2" "jown_join:0 1" "jown_sw:2 1" "jown --mo
   fi
 done
 
+# OWN_SUM, PIECE and JOIN_OWN over jumps (RegFlow): a sum whose left operand is a new String on every path appends to it, and a
+# literal or a join that is one arm of the operand of an append is appended there. Not a left operand that some path takes from
+# elsewhere, not when a core class has the operator, nor with --module, but for the literal arms of an interpolation, which
+# calls no method. STR_ARG takes the first literal of split(sep, limit) and of start_with? of two too (flow_append*.rb).
+printf 'def t(x) = "[" + (x ? x : "n") + "]"\ndef o(x) = (x ? x : "n") + "]"\ndef l(x) = (x ? "a" : "b") + x.to_s\ndef a(s, x) = s << (x ? "a" : "b")\ndef i(x) = "#{x ? "a" : "b"}"\ndef j(x) = "(#{x ? x.join : 1})"\ndef s(x) = x.split(",", 2)\ndef w(x) = x.start_with?("a", "b")\nt("a") + o(nil) + l(1) + a("".dup, 1) + i(1) + j([1]) + s("a")[0] + w("a").to_s\n' > "$work/flowap.rb"
+{ printf 'class Bag\n  def +(o) = o\n  def <<(o) = o\n  def join = 1\n  def split(a, b) = a\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_other.rb"
+{ printf 'class String\n  def <<(o) = o\n  def split(a, b) = [a]\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_own.rb"
+{ printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_plus.rb"
+for form in "flowap:2 4 1 3 2" "flowap_other:2 4 1 3 2" "flowap_own:2 2 1 3 1" "flowap_plus:0 2 1 3 2" "flowap --module=100,100:0 0 0 3 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/flowap.ir" || fail=1
+  got=
+  for f in append_own append_lit join_own strcat_lit str_new_arg; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/flowap.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL appends over jumps: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # RANGE_INDEX: s[a..b] is tried without its Range (mrbbc_slice_at); a def or alias of [] in a core class and --module keep the
 # Range, and so does a Range that a local holds (range_index*.rb run such programs).
 printf 'def i(s, a, b) = s[a..b]\ndef e(s, a) = s[a...-1]\ndef v(s, a)\n  r = a..2\n  s[r]\nend\ni("abc", 0, 1) + e("abc", 0) + v("abc", 0)\n' > "$work/rngix.rb"

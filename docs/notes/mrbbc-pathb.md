@@ -2044,6 +2044,30 @@ other receiver or bound the Range is made and the ordinary code runs, so bounds 
 that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
 passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
 
+**Where a temporary's value goes** (`RegFlow`). `temp_read`, `straight` and `passes` see one run of straight-line code. `RegFlow`
+follows the falls, the jumps, `ENTER`'s entries and the raise of a protected instruction to its handler, for one register that no
+block sees, and answers two questions: which instructions read the value that one leaves (`reads`), and whether all that a read
+may get comes from given instructions (`only_from`). It walks from the instruction asked about and stops where the register is
+written, so a question costs what the value's life does (a walk of 4000 instructions is given up). Its users:
+
+- OWN_SUM: in `"[" + (x ? x : "n") + "]"` the left operand is new on every path, so both sums append. The left operand may also
+  be one of several new Strings.
+- PIECE and JOIN_OWN (`far_append`): an arm of `s << (c ? "a" : "b")`, `"#{x ? xs.join : "none"}"` or `sum + (c ? "a" : "b")` is
+  appended where it stands, and the code goes past the operator. Between the arm and the operator there is only a jump, or
+  nothing. Only in a function with no catch table. The literal arms of an interpolation call no method, so they need no closed
+  world, as with PIECE.
+- CHR_LOCAL's `case` (`chr_whens`).
+
+STR_ARG also takes the first literal of `split(sep, limit)` and of `start_with?` and `end_with?` of more than one argument.
+Over the repository's scripts and tests this gives 10% more in-place sums and 11% more shared literal arguments. The scripts that
+profiles are taken of spend little there, so their instruction counts hardly move.
+
+Two uses were left out because nothing here has them. No function with a `rescue` or an `ensure` has a character local that is
+compared with a character, so CHR_LOCAL still asks for no catch table. A slice (`t = s[a..b]`) that is only compared or appended was not found on the paths
+the profiled scripts run: the slices they make are kept. The unboxed Float locals keep their own code for making the value
+(`materialize`): they decide per kind of operator, share boxes between partners and have a pair per protected region, none of
+which a character needs. What the two share is `prepend_body` and the reads that `reg_use` gives.
+
 **Characters kept in a local** (CHR_LOCAL, `ChrLocals`). A scanner's `c = s[i]` is compared on every path and kept on few, so
 "does the String escape" has no useful yes or no. The String is made where it is needed instead. In a function with no catch
 table, for a local that no block reads or sets, an int variable of the function holds the byte and the String's encoding
@@ -2085,7 +2109,7 @@ whose flag the operator's code would clear.
 
 **Sums that append to their left operand** (OWN_SUM, `own_add` in `lower_irep`). `"(" + x + ")"` copied everything so far at
 each `+`. The String of the `STRING` is new and in a temporary, and until the `ADD` that reads it only registers above it are
-written, in the same straight-line code, so nothing else holds it. A core `+` gives a new String again or raises, and so does
+written, so nothing else holds it (`RegFlow`, above, over jumps too). A core `+` gives a new String again or raises, and so does
 an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_append_own` for two Strings of one encoding, and
 `mrbbc_append_lit` for a literal (PIECE). For another operand the ordinary code runs. A chain that starts with any other value
 (`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The sums of a literal array,
