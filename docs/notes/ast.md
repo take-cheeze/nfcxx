@@ -412,9 +412,12 @@ A **numeric kernel** is a function whose body has only:
 | reads of upvalues and globals | numbers and booleans, read again at every entry |
 | assignments to upvalues | numbers and booleans; made on copies and written to the upvalues when the run has ended (see "Soundness") |
 | calls of a script function through an upvalue or a global, as an expression or a statement | itself, mutual recursion, other kernels |
+| `t[k]`, a read of a table element | `t` a parameter, an upvalue, a global or a live local of a loop that holds a table, `k` an integer: the array part, read only (see "Table elements in the C tier") |
+| `x ?? y` (docs/notes/luajit.md) | `x`: a number or a boolean is never nil. `f() ?? y` with `f` returning nothing is the call, then `y` |
+| calls of the math library functions listed in "Native calls" | `math.floor(x)`, `local floor = math.floor ... floor(x)`: run as operations, not as calls |
 
-and nothing else: no tables, strings, closures, varargs, assignments to globals or fields, native functions without a tier
-signature (the math library included, but for `math.sqrt` and `math.abs` bound at load by `State::bind_globals`; see "Native calls"), method calls, function values used as values (as arguments, say), several results. A function with any of
+and nothing else: no tables but for those reads (no store, no field, no constructor), no strings, closures, varargs, assignments to globals or fields, native functions without a tier
+signature (but for the math library functions that are run as operations; see "Native calls"), method calls, function values used as values (as arguments, say), several results. A function with any of
 those simply stays interpreted. (A loop that is taken over in the middle of a call may also call a function that a local of the
 running function holds, and read and assign the locals that closures capture: see "Loops".)
 
@@ -556,6 +559,74 @@ The generated code calls a native through `nfcr_Ctx::ncall` with its arguments a
 2 boolean) and gets the result back the same way; a non-zero answer means abandon. `tier_native_calls` counts the calls compiled code
 made, `tier_replays` the calls answered from the queue.
 
+**Math library functions as operations.** A call of one of these is not a native call in compiled code but the operation itself,
+with no record and no call through the engine: `math.floor`, `math.ceil`, `math.min`, `math.max`, `math.abs`, `math.fmod`,
+`math.tointeger`, `math.ult`, `math.sqrt`, `math.sin`, `math.cos`, `math.tan`, `math.asin`, `math.acos`, `math.atan` (one or two
+arguments), `math.exp` and `math.log` (one argument). None of them has an effect or reads anything but its arguments, so a run that is
+abandoned has nothing of theirs to undo. Which native a call names is `native_math_op` (`nfcast_lib.cpp`, a `MathOp`); the callee may be
+
+- a constant, when the field was bound at load (`State::bind_globals`, `NFCAST_BIND=1`): nothing to check;
+- an upvalue, a global, or (in a loop that is taken over) a local of the running function that holds the function when the unit is
+  built (`local floor = math.floor`): the binding is an entry guard, checked like the binding of a called script function, and a
+  binding that holds anything else is `tier_guard_misses` and an interpreted call;
+- the field itself, `math.floor(x)`, read at every call in the interpreter: accepted once the field node has settled on reading a
+  table (`FieldTab`, the only field class `tier_view` shows, as `K_FIELD`; a node that is still collecting feedback makes the function
+  refused this time, and it is looked at again), and only as a callee, with a global as the table. The entry guard reads the global
+  and the field again (a field that is there is read raw, so a metatable does not matter). A field read as a value (`math.pi`
+  without the binding) is still refused.
+
+The results are the interpreter's, the kinds included (`tests/ast/cases/tier_math.lua` against a real Lua 5.4, `tests/ast/tier.cpp`):
+
+| Function | In compiled code |
+| --- | --- |
+| `floor`, `ceil` | an integer stays; a float gives the integer, and a float whose floor is not an integer (beyond 2^63, an infinity, a nan), where the interpreter gives a float, **abandons the run** |
+| `tointeger` | an integer stays; a float with an integer value gives it; any other float (the interpreter gives nil) abandons the run |
+| `min`, `max` | up to 12 arguments. The result is one of the arguments as it is: all integers give an integer, all floats a float, a mix a number of either kind (`n`). Two arguments that are not ordered keep the first (`v < best ? v : best`), so `min(nan, 1)` is nan, `min(1, nan)` is 1 and `min(0.0, -0.0)` is `0.0` |
+| `abs` | keeps the kind; the most negative integer stays |
+| `fmod` | two integers: C's remainder (the sign of the dividend), 0 for a divisor of -1, and a zero divisor abandons the run (the interpreter raises `bad argument #2 to 'fmod' (zero)`); otherwise C's `fmod` on doubles. Not lowered when an argument is a number of either kind |
+| `ult` | two integers, compared unsigned; a boolean |
+| `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log` | the libm function the interpreter calls, through a pointer the C compiler cannot see through (it would fold `sin(0.5)` with its own rounding); `sqrt` and `fabs` are exact and called directly |
+
+A math function is a native call in the interpreter, and a native call at `State::max_depth` raises `stack overflow`. A compiled
+function that has one of these operations therefore abandons its run when it is entered at the limit (one test after the depth is
+counted; a loop that is taken over tests it once), and the interpreter raises the error where it finds it. The helpers
+(`nfct_ffloor`, `nfct_imin`, the pointers to libm) are emitted into a unit only when it uses them, so the text of a unit without
+them is what it was. In a count run (`NFCAST_TIER_COUNT`) a callee that is a global or a field is refused: the interpreter counts the
+read of the global, which the operation does not make. Not lowered: `math.log` with a base, `math.modf` (two results),
+`math.random` (it has state), and any function called with another number of arguments than the table says.
+
+`math.min` and `math.max` themselves were changed to do what Lua 5.4's do: they compare their arguments with `<` (strings, and
+values with `__lt`, included) and return the argument itself; before, they converted strings to numbers and refused everything
+else with `number expected`. The fuzzer found it (`FUZZ_MATH=1 tests/ast/fuzz_tier.sh`: eight of thirty seeds differed from the
+reference in an error message, with the tier off too).
+
+### Table elements in the C tier
+
+A kernel, or a loop that is taken over, may **read** elements of a table: `s = s + t[i]`, `a[i] * b[i]`, `local x = t[k]`. It
+stores nothing into one, which is what keeps the rule of "Soundness": a run that is abandoned has changed nothing, so the
+interpreter can do it again.
+
+- **The table** is a value of type `t` (`Y_T`, the `Table*` as a word): a parameter (`compiled ti->n` in `tier_state`), a live
+  local of the loop, an upvalue or a global. The entry guards are the ones there were: the argument, the local or the free
+  variable holds a table. Nothing else can be done with one: it is not assigned (`local u = t` is refused), returned or
+  compared; it may be passed to another kernel of the unit, which reads it.
+- **The read** is compiled only from the node class a table read with integer keys has settled into (`IndexArr`, the JIT's rule:
+  no feedback is skipped), with an integer key. It is `nfct_idx` (emitted into a unit that uses it, with the offsets of
+  `Table::arr` and `Table::asize` of this build, taken from a probe object as the JIT takes them; a build whose `Value` is not 16
+  bytes with the tag first refuses the read): key `k` is `arr[k - 1]` for `1 <= k <= asize`, read again at every access, since a
+  native the code calls may grow the table.
+- **The value** is a number of either kind (`n`): the element's tag says whether it is an integer or a float, so one compiled
+  function serves arrays of integers, of floats and of both, and `s + t[i]` with a float `s` is a float addition.
+- **Everything else abandons the run**: a key outside the array part (the hash part, or nil), a hole, a boolean, a string or a
+  table as the element. The interpreter then does what it does: the hash lookup, the metatable's `__index`, or the error with its
+  message. A table with a metatable needs no test, because an element that is there is read raw by the interpreter too. A version
+  or a loop that is abandoned in more than a quarter of its runs, after eight, is given up, as always.
+- **Not lowered**: stores (`t[k] = v`, the JIT's part), fields, `#t`, keys that are not integers, and a count run
+  (`NFCAST_TIER_COUNT`: the interpreter counts the bytes of the read on its line).
+
+`tests/ast/cases/tier_tables.lua` (against a real Lua 5.4, every configuration) and a section of `tests/ast/tier.cpp` check the
+results, the abandoned runs and the guards.
+
 ### Loops: on-stack replacement
 
 A function that is called once and runs a hot loop is not helped by compiling the function: the call is over before the code is
@@ -576,6 +647,9 @@ loop (a function called again, an inner loop run again). Nothing is needed of th
   `#t` or a call of a native function. The test of a `while` is the first thing the compiled loop runs, and a `repeat` starts at its
   body.
 - **What it may contain.** What a kernel may, and a `return` of a number or a boolean (or of nothing) from the function the loop is in.
+  Of a named vararg `...args` of that function: `args.n` and `args[k]` with a constant integer `k`. They are free variables of the
+  loop like an upvalue (`FreeVar` kinds 3 and 4): read from the frame at every takeover, with the kind they had when the loop was
+  compiled as the guard (a nil, past the end, is never compiled).
   A callee may also be a local of the running function (`local function sq`), checked like an upvalue or a global at every entry.
 - **Soundness.** As for a kernel: the compiled loop has no side effects until it ends (it works on copies of the locals and of the
   assigned upvalues), so whatever it assumed and finds untrue is handled by abandoning the run, and **the interpreter goes on from the
@@ -585,10 +659,10 @@ loop (a function called again, an inner loop run again). Nothing is needed of th
   anew, and one that is abandoned in more than a quarter of its runs, after eight, is given up. The entry guards (the callees, the types
   of the free variables, the types of the locals, the depth and the stack, and the cells) are checked at every takeover.
   A loop that was not lowerable is looked at again at three growing gaps, then left alone for good.
-- **What is not covered.** Loops whose bodies are not kernels (a table, a string, a closure, a native call, a global write); a
+- **What is not covered.** Loops whose bodies are not kernels (a table store, a string, a closure, a native call without a signature, a global write); a
   `for ... in` loop (`pairs`, `ipairs`, any iterator: nothing is compiled for them, and a `pairs` loop's body that calls such loops
   is ordinary interpreted code around a compiled inner loop); a live local that is nil, a table, a string or a function at the time
-  (a loop is not compiled for locals declared without a value, e.g. `local last` assigned in the loop); goto; more than 24 live
+  (a table is fine when the loop only reads its elements; a loop is not compiled for locals declared without a value, e.g. `local last` assigned in the loop); goto; more than 24 live
   locals; a loop inside an inlined body. A loop taken over from the middle is taken over only at the top of an iteration, not
   inside the body of an iteration.
 
@@ -745,9 +819,12 @@ shared object); `tier_compiles` then counts the runs of Path B's compiler as wel
 ### Limits
 
 - On-stack replacement takes a loop over only at the top of an iteration and only for the shapes above; the list of what it does
-  not cover is in "Loops". A hot loop whose body has a table access or a native call still runs entirely in the interpreter.
-- Only the shapes above. In particular calls of native functions without a tier signature (`math.floor`; `math.sqrt` unless bound at load), tables
-  and function values stay interpreted.
+  not cover is in "Loops". A hot loop whose body stores into a table, or calls a native without a tier signature, still runs
+  entirely in the interpreter unless the JIT takes it; reads of table elements are compiled ("Table elements in the C tier").
+- Only the shapes above. In particular calls of native functions without a tier signature (but for the math library functions of
+  "Native calls"), tables and function values stay interpreted.
+- A math function that abandons the run (`math.floor` of a float beyond the integers, `math.tointeger` of a float with a fraction)
+  costs the run and its redo, like any abandoned run; a kernel or loop that meets such values often is given up by the usual rule.
 - Types are static: a variable is an integer, a float, a boolean or a number of either kind for the whole function; one that is a
   boolean and a number, or a function called with a string or a table, is not compiled. A number of either kind carries its flag and
   tests it in every operation, so it is slower than a plain `double`. At most four versions
@@ -825,8 +902,14 @@ the JIT is off: every loop is refused with the reason "not available on this hos
   which compare an integer beyond 2^53 with a float without rounding the integer) and `raw_equal` for `==` (see "The calls"); `>` and
   `>=` are the `<` and `<=` of the operands swapped, as the interpreter has them. `and`, `or`, `not`; `if` / `elseif` / `else`. A constant
   or a number as a condition is true or false as Lua says.
+- the math library functions as operations (below, "Math functions"): `math.floor`, `ceil`, `min`, `max`, `abs`, `fmod`,
+  `tointeger`, `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log`.
+- the 3.0 syntax (docs/notes/luajit.md, "The tiers"): `x ?? y`; the hidden slot of a compound assignment to a computed key, which is
+  declared where it is bound (a statement) and read as a local; `args.n` and `args[k]` of a named vararg, the second like a table
+  element (`vararg_addr`: the frame is the first word of the run's context, `Frame::va` and `Frame::nva` at offsets taken from the
+  interpreter's layout, as the table's are).
 - statements: `local` with one value for each name, and assignment (also several at once), and the stores of table elements (below).
-- table elements (below): `a[k]` in a condition, and `a[k] = v`, for a table live-in.
+- table elements (below): `a[k]` in a condition, as a number in an expression, and `a[k] = v`, for a table live-in.
 
 
 **Refused at compile time** (the loop is left to the interpreter or the C tier, and `jit_refused` counts it once): a bitwise operator on
@@ -834,8 +917,8 @@ a float, even one with an integer value (the interpreter raises "has no integer 
 does not encode that error); a local that takes the other type in an assignment (an integer in a float local, a float in an integer
 one); a comparison or a logical operator used as a value; a call the subset does not cover (see "The calls to Lua functions"); an
 upvalue or a global read as a value (a callee is read by its call); strings and fields; a table other than a live-in one (a table built
-in the loop, a field, a table as a number or a value); a table element read into a local, or in a value that is not a condition or a
-store to a table (see "Table elements"); an element at a key that is not an integer expression, or of a table node that is not
+in the loop, a field, a table as a number or a value); a table element read into a local after a call of the same statement, in the
+loop's own condition or in a loop inside it (see "Table elements"); an element at a key that is not an integer expression, or of a table node that is not
 specialized to the array part yet; a local captured by a closure; `return`; a numeric `for` whose step is not a numeric constant, or is
 zero (the interpreter reports a zero step), and a table element in its start or limit; a local read before its declaration in the text
 (a slot that an outer local shares). A loop whose layout check fails (`value_layout_ok`) is refused with that reason.
@@ -848,7 +931,8 @@ an integer local that holds a float. A float that the loop adds to an integer lo
 longer a guard failure: the assignment would change the type of `s`, so the loop is refused at compile time.
 
 **Deopt.** The code stops at an operation it cannot finish, and goes back to the interpreter for the unit that holds it. Two kinds of
-operation do: a `//` or `%` by zero, and a table operation that is not in the array part or not of the kind it reads (below). The code
+operation do: a `//` or `%` by zero, and a table operation that is not in the array part or not of the kind it reads (below). (A third
+kind leaves the code for the rest of the iteration: FINISH, after the three below.) The code
 drops the values it has pushed, writes the locals of its site back to the frame (each live-in except a table, and each local the loop
 declares that is in scope at the operation, from its register or from REGS; a frame slot that the parser shares between two blocks of
 the loop has a register per declaration, and the site names the one in scope), stores every allocated register to REGS, and returns the
@@ -868,6 +952,17 @@ interpreter on the frame, and the loop goes on by one of three kinds of site:
 Only the first two are the interpreter's own operation: the unit is run as the interpreter runs it, so a metamethod, an error, a
 hash-part lookup or a grow is what the interpreter does. The locals the code writes back are the frame's, as the interpreter has them at
 that statement. The normal exit writes back only the live-ins the loop assigns, as before.
+- FINISH (an operation whose result is not of the kind the code has it as: `math.floor` of a float beyond the integers, where the
+  interpreter's result is a float, `math.tointeger` of a float with a fraction, where it is nil): the code cannot go on with that
+  value, so it leaves for good at the site, with the locals written back, and `jit::run` has the interpreter run the statement the
+  operation is in from its start, then the rest of the iteration (the site's chain of statements, as for a call whose result was
+  not the kind expected, without the replay of a call), and the loop goes on in the interpreter from the next iteration
+  (`tier_loop` returns 3) until the next takeover. Running the statement again is exact because nothing of it has taken effect: its
+  stores come after its operands, and a site is refused where a call of the statement has already been made (`a = f(x) +
+  math.floor(y)` with `y` a float is refused; `f(math.floor(y))` is not, the call comes after). Such a site needs the statements of
+  the loop's own level, so the operation is refused in the condition of the loop and in a loop inside it. A FINISH counts in
+  `jit_bailouts`. A loop whose code is left this way in more than a quarter of its runs, after eight, is given up
+  (`TierLoop::jit_finishes`; the C tier's rule for a version that is abandoned): the loop goes to the C tier or stays interpreted.
 
 **Table elements.** `a[k]` and `a[k] = v` for a live-in table `a` (a local the loop reads through and does not declare; the entry guard
 checks it holds a table) use the array part of the interpreter's table (`Table` in nfcast.hpp): key `k` is `arr[k-1]` for `1 <= k <=
@@ -891,10 +986,22 @@ What the code does, and where it deopts:
   `tier_view` maps to `K_INDEX` and `K_SETINDEX`), and its success path counts nothing, as the interpreter's does. A node that is still
   collecting feedback, or is generic, makes the loop refused, so no feedback record or generic read is skipped. A deopt counts in
   `jit_bailouts`, and the interpreter's own counters (`deopts`, the metamethod lookups) are updated by the unit it runs.
-- a table element read into a local (`s = s + a[k]`, `local x = a[k]`) is refused. The element's kind is not known to the code, and a deopt
-  there has the interpreter assign the local a value of another kind (a float where an integer is kept, a nil), which the code cannot
-  continue past: the code cannot resume the loop in the interpreter in the middle of its body, and only units that assign no local can be
-  completed by the interpreter. So the sieve and the counting loops (`if a[k] then c = c + 1 end`) are compiled, and a sum of elements is not.
+- a table element read into a local (`s = s + a[k]`, `local x = a[k]`). The element's kind is not known to the code, and the
+  interpreter's value could be of another kind than the local the code keeps (a float where an integer is kept, a nil), which the
+  code cannot continue past. So such a read is a guess with a FINISH site (see "Deopt"): the code reads the kind that the table's
+  first element has when the loop is compiled (`peek_kind`: arrays are mostly of one kind), and an element of another kind, or a
+  key outside the array part, leaves the code; the interpreter runs the statement from its start and the rest of the iteration,
+  and the loop is taken over again at the next one. After four of those in one entry of the loop the interpreter keeps that entry
+  (`TierLoop::jit_entry_finishes`). The same rules as for any FINISH site apply: not after a call of the same statement, not in
+  the loop's own condition, not in a loop inside the loop. A count run refuses such a read as before: the interpreter runs the
+  statement again and counts its reads again, and the ones the code made before it left are not set against that.
+- an integer element beside a float operand: in float arithmetic whose other operand is a float local or constant (`w + a[k]`,
+  `a[k] * 0.5`), an integer element is as good as a float one. The code takes either and converts the integer, as the
+  interpreter converts the integer operand of such an operation. Not in a comparison, which is exact on an integer and a float.
+- the code of a loop is made once, for the kinds its first takeover finds. A function whose loop is run on an array of integers
+  and then on one of floats (`maxof(ai)`, `maxof(af)`) has the first kind compiled; the other calls fail the entry guard (a local
+  of the other kind) or leave at the first elements, and run in the interpreter. The C tier's element is a number of either kind,
+  so it has no such limit, and with the tier-up the loop ends there.
 
 The element kind is checked at each access, not at entry: a table whose elements change kind between two takeovers runs the code with
 the deopts the new kinds need, and gives the interpreter's result (a test in `tests/ast/jit.cpp` changes the elements between entries of
@@ -905,6 +1012,31 @@ The guard still makes the entry safe: the deopt is only ever reached with the gu
 The bitwise operators do not fail on integers, so they add no deopt and no site. A float operation never fails (a zero divisor gives
 `inf` or `nan`), and neither does `^`.
 
+
+**Math functions.** The functions of "Native calls" (but `math.ult`: the code has no boolean values) are operations in the machine
+code too, with the same three kinds of callee: a constant bound at load; a local, an upvalue or a global that holds the function when
+the loop is compiled; the field `math.floor` once its node has settled (`K_FIELD`). A callee that is not a
+constant is checked at every takeover (`Code::math_guards` in `entry_ok`: a binding that holds something else is a guard miss, and the
+interpreter runs the loop). A frame at `State::max_depth` is not taken over when the code has one of these (`Code::native_ops`): the
+interpreter's native call raises the stack overflow there.
+- `floor`, `ceil`, `tointeger` of a float: `cvttsd2si`, which gives the smallest integer for a nan and for a float beyond the
+  integers; that value is a FINISH (the interpreter has the float or the nil; -2^63 itself goes that way too, and comes back the
+  integer). Then floor is one less when the truncation is above the float, ceil one more when it is below; tointeger wants them equal,
+  else FINISH. Of an integer: nothing.
+- `min`, `max`, up to 8 arguments of one kind: `cmp` and `cmovg` / `cmovl` on integers, `minsd` / `maxsd` on floats with the operands
+  placed so that the instruction's rule for an unordered pair (the second operand) is the interpreter's (the first argument stays). An
+  integer and a float together are refused: the result has no static kind.
+- `fmod`: two integers as the interpreter (a zero divisor is a RAISE deopt, -1 gives 0, else `idiv`'s remainder); otherwise the
+  interpreter's `std::fmod` through `jit_cfmod`.
+- `sqrt` is `sqrtsd`, `abs` a negation or a cleared sign bit (as before); `sin`, `cos`, `tan`, `asin`, `acos`, `exp`, `log` (one
+  argument) and `atan` (one or two) call the libm function the interpreter calls, through a wrapper (`jit_sin` ...).
+- A call among the arguments (`math.max(f(i), 2.5)`) is made through the call helper as before; the kind it is expected to give is
+  the context's, a float for the functions of floats, and for `min` and `max` the kind of a leaf among the arguments. A last argument
+  that may be several values is refused where the function would look at the others (`min`, `max`, `log`, `atan` with one).
+- These calls are not calls for the rules below ("two calls in one statement", the order of a call's operands): their kind is known.
+- In a count run (`NFCAST_JIT_COUNT`, "JIT counts") a function read from a global or from the field stays what it was, a call
+  through the helper or a refusal: the interpreter counts the read of the global and of the field on the line of that node, and
+  the operation would not.
 
 **Counters** (`State::stats`, all zero unless the JIT is on): `jit_compiled` (loops encoded), `jit_entries` (takeovers that ran the loop
 to its end), `jit_guard_misses`, `jit_bailouts` (times compiled code handed a unit back to the interpreter: a guard miss, or a deopt, which
@@ -953,8 +1085,8 @@ to the interpreter (the guard refuses the next takeover when a live-in is not of
 
 The refusals of calls (each makes the loop refused, `jit_refused`): a call in a loop inside the loop (the outer loop is refused, and
 the inner loop, a loop of its own, is taken over with its call); a call in the condition of the loop itself; a call among the arguments
-of a call; a callee that is not a global, an upvalue or a local (a library function as a field, `math.abs`, is refused; a copy of it in a
-global is not); more than one call in a statement; a division, or a table element that deopts, after a call in its statement; a call
+of a call; a callee that is not a global, an upvalue or a local (a library function as a field, `string.len`, is refused; a copy of it in a
+global is not; the math functions are operations, see "Math functions"); more than one call in a statement; a division, or a table element that deopts, after a call in its statement; a call
 whose kind is not known (an operand of unary minus, a call as a whole condition, the value of a table store, a table key); more than 16
 arguments; a multiple-value last argument of the call.
 
@@ -1028,6 +1160,9 @@ whiles and wrapping arithmetic; each must give the interpreter's result (the mix
 the counters must say what the case expects (a deopt is one `jit_bailouts`, and the error is the interpreter's), and the generated
 loops must all compile and be taken over. Checks on the verification run (`tests/ast/run.sh`, both back ends, the same counts on each, `LUA` unset so the bytecode part is
 skipped): engine 252, tier 384, jit 208 (before the table elements: jit 179; the tier and engine counts are unchanged).
+With the math functions (below): engine 267, tier 456, jit 394, on both back ends; jit.cpp has a section of twenty explicit cases
+with their counters and 600 generated programs with the functions (bound, as fields, and through locals; 621 loops compiled, 143
+refused, 141 bailouts), each against the interpreter.
 `tests/ast/run.sh`
 runs it, and it also runs every `tests/ast/cases/*.lua` program with the tier on and the JIT on (`--jit`), against the output of a
 real Lua 5.4. In the sandbox this was written in, `tests/ast/tier.cpp` fails two checks of "a host that ignores SIGCHLD" (lines 685 and 691
@@ -2005,6 +2140,43 @@ machine (the tier off, the same engine without and with the new hooks: `intloop`
 and the threshold at 1, a program whose main chunk calls kernels from loops pays for the compile of the loops too (`mandel`: 0.25 s
 interpreted, 0.79 s with an empty cache, 0.02 s with the cache warm: its three loops of the main chunk are each a compile of about 0.2 s); the
 default threshold avoids that for loops that do not run long.
+
+**The math functions as operations** (`tests/ast/bench/mathfn.lua`: a clamp with `floor`, `min`, `max` and `ceil` over 6 million
+iterations and a sum of `sin`, `cos`, `fmod`, `log` and `exp` over 2 million, both in functions called once, and two loops of the
+main chunk, through locals that hold the functions; `mathbind.lua` is the same program with the functions as fields, `math.floor(x)`).
+Seconds of CPU time, best of three, on a machine other jobs were loading (about 20%); the C tier at threshold 1 with the cache warm,
+the JIT alone (`NFCAST_TIER_OSR=0 NFCAST_JIT_TIERUP=0`, default thresholds; `BENCH_JIT=1 tests/ast/bench_tier.sh`):
+
+| Program | back end | interpreter | C tier, cache warm | JIT alone |
+| --- | --- | --- | --- | --- |
+| `mathfn` (locals) | pathb | 2.58 | 0.16 | 0.25 |
+| `mathfn` | gcc | 2.49 | 0.12 | 0.31 |
+| `mathbind` (fields) | pathb | 3.08 | 0.19 | 0.26 |
+| `mathbind` | gcc | 2.38 | 0.15 | 0.29 |
+| `mathbind`, `NFCAST_BIND=1` | pathb | 2.64 | 0.17 | 0.31 |
+| `mathbind`, `NFCAST_BIND=1` | gcc | 2.56 | 0.12 | 0.25 |
+
+Before the change every one of these loops was refused by both tiers (`a call of 'an upvalue', which is not a script function now`;
+`a call of a library function the tier does not lower` with the binding; the JIT's helper call made `min(...) + max(...)` "two calls
+in one operation"), and the tier columns were the interpreter's time plus the looks: 2.99 and 3.78 s for `mathfn` on gcc. The JIT's
+profile of `mathfn` (`--jit-profile`, 80 samples in 0.31 s) has 54% of the samples in the four loops and 46% outside, which is the
+interpreter's first 50000 iterations of each loop and libm (`sin`, `cos`, `log`, `exp` are calls in both tiers): the float loop
+with `floor` has 15 samples, the clamp 13, the integer `min` / `max` loop 10 and the libm loop 5 of its own.
+
+**Table elements read by compiled code** (`tests/ast/bench/tables.lua`: sums, a dot product and a maximum over arrays of 200000
+integers and floats in functions that take the tables, twenty rounds; two loops of the main chunk that read elements into sums;
+a prefix sum that stores). CPU seconds, best of three, the same loaded machine:
+
+| Program | back end | interpreter | C tier, cache warm | JIT alone |
+| --- | --- | --- | --- | --- |
+| `tables` | pathb | 1.14 | 0.41 | 0.49 |
+| `tables` | gcc | 0.93 | 0.23 | 0.29 |
+
+Before, the C tier refused every one of these loops (`an expression the tier does not lower`) and the JIT four of seven (`a table
+element read into a local`): 1.03 s interpreted, 1.35 s and 1.02 s with the tiers on gcc. What is left is the interpreter's: the
+JIT's profile of the run has 5% of its samples in the seven compiled loops and 95% outside. That is the loop that fills the two
+arrays (each store appends, which is a deopt: 400000 of them), the calls the one version of a loop's code does not fit (`dot(ai,
+af)` after `dot(af, af)`, `maxof(af)` after `maxof(ai)`), and in the C tier the prefix sum, which stores.
 
 A **self tail recursion** is a loop in the native code (see "Soundness", Depth). The program `local function loop(n, acc) if n == 0 then
 return acc end return loop(n - 1, acc + 1) end print(loop(1000000, 0)) print(loop(3000000, 0.5))`, qbe, warm cache, best of three on a

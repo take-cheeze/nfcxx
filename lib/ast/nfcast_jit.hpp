@@ -50,6 +50,20 @@ struct Code {
   int state_regs[3] = {-1, -1, -1};  // FOR_INT: the registers of the next value of the variable, the count, and the step; FOR_FLT: the
                                      // registers of the next value, the limit and the step (doubles)
   int ctx_reg = -1;       // the word that holds the address of the run's context (run() stores it; the calls use it), or -1
+  // The math library functions the code runs as operations and reaches through a binding (`local floor = math.floor`): entry_ok checks
+  // that the binding holds the function (native_math_op gives OP). KIND: 0 upvalue IDX of the frame's closure, 1 the global NAME, 2 the
+  // local in slot IDX (in a Cell if CELL), 3 the field FIELD of the table the global NAME holds (`math.floor`).
+  struct MathGuard {
+    int kind = 0, idx = -1;
+    bool cell = false;
+    String* name = nullptr;
+    int op = 0;
+    String* field = nullptr;
+  };
+  std::vector<MathGuard> math_guards;
+  // The code runs a math library function as an operation. In the interpreter that is a native call, which raises a stack overflow at
+  // State::max_depth: entry_ok leaves such a frame to the interpreter.
+  bool native_ops = false;
   Node* until = nullptr;  // REPEAT: its condition, evaluated by the interpreter when a call finishes an iteration (see Site, CALL)
   // Deopt (docs/notes/ast.md, "JIT"). When the code stops at an operation it cannot finish, the locals of the site are written back to
   // the frame (Site::bail_slots and bail_regs) and the code returns the site's number k (1-based). Then the interpreter runs the unit the
@@ -64,17 +78,21 @@ struct Code {
   //    CHAIN in the interpreter, the call returning that value there (the statement the call is in first, then the rest of its block and
   //    of each enclosing block up to the loop's body), and the loop goes on in the interpreter from the next iteration (run() returns
   //    kRunGo, or kRunStop when the loop ended there). The loop's code is not re-entered: a statement may assign a local a value of another kind than the code has it as.
+  //  - FINISH: the code stopped at an operation whose result is not of the kind the code has it as (math.floor of a float beyond the
+  //    integers, a table element or a vararg of another kind than the local it goes to). Nothing of the statement the operation is in
+  //    has taken effect (no call of it has run, its stores come last), so the interpreter runs CHAIN from that statement, and the loop
+  //    goes on in the interpreter from the next iteration, as after a CALL.
   struct LineBytes {  // guest bytes read and written on a line
     int line;
     std::uint32_t lb, sb;
   };
   struct Site {
-    enum Kind { RAISE = 0, STMT = 1, COND = 2, CALL = 3 };
-    Node* node = nullptr;  // RAISE, STMT, COND: the unit; CALL: the call node
+    enum Kind { RAISE = 0, STMT = 1, COND = 2, CALL = 3, FINISH = 4 };
+    Node* node = nullptr;  // RAISE, STMT, COND: the unit; CALL: the call node; FINISH: null
     int kind = RAISE;
     bool stmt = false;  // RAISE: the unit is a statement (exec), else an expression or condition (eval)
     int entry = 0, entry_false = 0;
-    std::vector<Node*> chain;  // CALL: the statements the interpreter runs after the code stopped at the call, in order (see above)
+    std::vector<Node*> chain;  // CALL, FINISH: the statements the interpreter runs after the code stopped here, in order (see above)
     // The locals written back when the code stops here: every frame slot of the loop with its register, as the slot is at this point
     // of the loop (a slot the loop reuses in two blocks has one register per declaration; the live-ins are in every site). Table
     // registers are not written back: the frame holds the table.

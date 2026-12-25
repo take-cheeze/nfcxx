@@ -971,7 +971,9 @@ static void jit_on_tables(State& S) {
 // element outside the array part, a hole, a metatable, a kind other than the one read, or a store that grows the table); TREF, refused
 // (a table element read into a local, a key that is not an integer, a table built in the loop, a number indexed). Each agrees with the
 // interpreter.
-enum TabExpect { TOK, TDEOPT, TREF };
+// TFIN: compiled, and left for the interpreter (the code need not have ended the loop). TLOK, TLDEOPT: as TOK and TDEOPT, for a loop
+// that reads an element into a local; with TFIN, these are refused in a count run (the JIT's own counters, NFCAST_JIT_COUNT).
+enum TabExpect { TOK, TDEOPT, TREF, TFIN, TLOK, TLDEOPT };
 struct TabCase {
   const char* name;
   const char* code;
@@ -1067,12 +1069,79 @@ static const TabCase tab_cases[] = {
      "end\n"
      "return c",
      TDEOPT},
-    {"a read into a local is refused: the element's kind would change the local's type",
+    // An element read into a local: the code reads the kind the table's first element has when the loop is compiled, and an element
+    // of another kind (or a key outside the array part) leaves the code for the rest of the iteration (a FINISH site), which the
+    // interpreter runs from the statement.
+    {"a sum of elements: the read goes to a local",
      "local a = {}\n"
      "for i = 1, 10 do a[i] = i end\n"
      "local s = 0\n"
      "for i = 1, 10 do s = s + a[i] end\n"
      "return s",
+     TLOK},
+    {"sums, a dot product and a maximum over integer and float arrays",
+     "local ai, af = {}, {}\n"
+     "for i = 1, 200 do ai[i] = (i * 37) % 101 af[i] = i * 0.25 end\n"
+     "local s, d, m, f = 0, 0.0, ai[1], 0.0\n"
+     "for i = 1, 200 do\n"
+     "  s = s + ai[i] * ai[201 - i]\n"
+     "  d = d + af[i] * af[i] + ai[i] * 0.5 + af[i] * ai[i]\n"
+     "  local x = ai[i]\n"
+     "  if x > m then m = x end\n"
+     "  local y, z = af[i], ai[i]\n"
+     "  f = f + y / (z + 1)\n"
+     "end\n"
+     "return s, d, m, f",
+     TLOK},
+    {"an integer element beside a float operand is converted; beside an integer it stays an integer",
+     "local a = {1, 2, 9007199254740993, 4, -5}\n"
+     "local f, n = 0.5, 0\n"
+     "for i = 1, 5 do f = f + a[i] n = n + a[i] * 3 f = f * 1.5 - a[i] / 2 end\n"
+     "return f, n",
+     TLOK},
+    {"an element of another kind in the middle: the interpreter finishes the iteration, and the loop is taken over again",
+     "local a = {}\n"
+     "for i = 1, 300 do a[i] = i end\n"
+     "a[100] = 2.5 a[200] = '7'\n"
+     "local s, n = 0.0, 0\n"
+     "for i = 1, 300 do\n"
+     "  local x = a[i]\n"
+     "  if x == i then n = n + 1 end\n"
+     "  s = s + x * 0.5\n"
+     "end\n"
+     "return s, n",
+     TLDEOPT},
+    {"a hole read into a local: the interpreter raises the error",
+     "local a = {}\n"
+     "for i = 1, 300 do a[i] = i end\n"
+     "a[250] = nil\n"
+     "local s = 0\n"
+     "for i = 1, 300 do s = s + a[i] end\n"
+     "return s",
+     TLDEOPT},
+    {"elements past the array part and of a table with __index, read into locals: after four the loop is the interpreter's",
+     "local a = {}\n"
+     "for i = 1, 100 do a[i] = i end\n"
+     "setmetatable(a, {__index = function(t, k) return k * 2 end})\n"
+     "local s = 0\n"
+     "for i = 1, 120 do local x = a[i] s = s + x end\n"
+     "return s",
+     TFIN},
+    {"a float array summed into a local that is an integer when the loop is compiled is refused: the sum would change its kind",
+     "local a = {}\n"
+     "for i = 1, 100 do a[i] = i * 0.5 end\n"
+     "local s, t = 0, 0\n"
+     "for i = 1, 100 do s = s + a[i] if i > 50 then t = t + a[i] end end\n"
+     "return s, t",
+     TREF},
+    {"an element read after a call in its statement is refused; before it, or in the call's arguments, it is not",
+     "local function f(x) return x + 1 end\n"
+     "local a = {}\n"
+     "for i = 1, 100 do a[i] = i end\n"
+     "local s, t = 0, 0\n"
+     "for i = 1, 100 do s = s + f(i) + a[i] end\n"
+     "for i = 1, 100 do t = a[i] + f(a[101 - i]) + t end\n"
+     "return s, t",
      TREF},
     {"a table element at a float key is refused",
      "local a = {}\n"
@@ -1118,11 +1187,117 @@ static const TabCase tab_cases[] = {
      "for i = 1, 20000 do local k = i % 10 + 1 a[k] += 1 a[1] -= 1 end\n"
      "return a[1], a[2], a[10]",
      TOK},
-    {"compound assignment to an element whose key is computed: the key is bound to a hidden local, which the code does not read",
+    // The hidden slots of the 3.0 syntax (docs/notes/luajit.md, "The tiers"): a compound assignment to a computed key evaluates the
+    // key once into a hidden slot, which the code declares like a local and writes back at a deopt (the interpreter's store reads it).
+    {"compound assignment to an element whose key is computed: the key is bound to a hidden slot",
      "local a = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}\n"
-     "for i = 1, 2000 do a[i % 10 + 1] += 1 end\n"
-     "return a[1], a[10]",
+     "for i = 1, 2000 do a[i % 10 + 1] += 1 a[(i * 7) % 10 + 1] -= i % 3 end\n"
+     "return a[1], a[2], a[10]",
+     TOK},
+    {"a computed key outside the array part: the store is the interpreter's, with the key the code bound",
+     "local a = {0, 0, 0, 0}\n"
+     "for i = 1, 400 do a[i % 6 + 1] = (a[i % 6 + 1] ?? 0) + 1 a[i % 6 + 1] += i end\n"
+     "return a[1], a[4], a[5], a[6]",
+     TDEOPT},
+    {"a compound assignment whose key is a call: the call is made once",
+     "local calls = 0\n"
+     "local function key(i) calls = calls + 1 return i % 4 + 1 end\n"
+     "local a = {0, 0, 0, 0}\n"
+     "local function run() for i = 1, 400 do a[key(i)] += 2 end end\n"
+     "run()\n"
+     "return a[1], a[2], a[3], a[4], calls",
+     TREF},  // (the table is an upvalue of run: not a local of the loop)
+    {"a compound assignment whose key is a call, on a local table",
+     "local calls = 0\n"
+     "local function key(i) calls = calls + 1 return i % 4 + 1 end\n"
+     "local a = {0, 0, 0, 0}\n"
+     "for i = 1, 400 do a[key(i)] += 2 end\n"
+     "return a[1], a[2], a[3], a[4], calls",
+     TOK},
+    // `x ?? y`: a number is never nil, so y is not evaluated; a nil table element gives y (a table with a metatable is left to the
+    // interpreter, whose __index may answer).
+    {"`??` on numbers and on table elements with holes",
+     "local a, n, m, s = {}, 0, 0.0, 0\n"
+     "for i = 1, 100 do a[i] = i end\n"
+     "for i = 7, 100, 7 do a[i] = nil end\n"
+     "for i = 1, 100 do\n"
+     "  if (a[i] ?? 0) > 50 then n = n + 1 end\n"
+     "  if (a[i] ?? -1) < 0 then m = m + 0.5 end\n"
+     "  s = s + (i ?? 1000) + ((i * 2) ?? n)\n"
+     "end\n"
+     "return n, m, s",
+     TOK},
+    {"`??` of float elements, and of keys outside the array part (a deopt)",
+     "local f, c1, c2 = {}, 0, 0\n"
+     "for i = 1, 60 do f[i] = i * 0.25 end\n"
+     "f[30] = nil\n"
+     "for i = 0, 70 do\n"
+     "  if (f[i] ?? 100.5) > 99.0 then c1 = c1 + 1 end\n"
+     "  if (f[i] ?? 7.5) == 7.5 then c2 = c2 + 1 end\n"
+     "end\n"
+     "return c1, c2",
+     TDEOPT},
+    {"`??` of an element of a table with __index, read into a local: the interpreter answers the nil",
+     "local d = setmetatable({1, nil, 3, nil, 5, nil, 7, nil, 9, nil, 11, nil, 13, 14}, {__index = function(t, k) return k * 2 end})\n"
+     "local c = 0\n"
+     "for i = 1, 20 do if (d[i] ?? 1000) < 1000 then c = c + (d[i] ?? 1000) end end\n"
+     "return c",
+     TFIN},
+    {"`??` of an element of a table with __index, in conditions only",
+     "local d = setmetatable({1, nil, 3, nil, 5, nil, 7, nil, 9, nil, 11, nil, 13, 14}, {__index = function(t, k) return k * 2 end})\n"
+     "local c = 0\n"
+     "for i = 1, 20 do if (d[i] ?? 1000) < 1000 then c = c + 1 end if (d[i] ?? 0) == i then c = c + 100 end end\n"
+     "return c",
+     TDEOPT},
+    {"`??` whose two values are of different kinds (the array's first element is an integer) is refused",
+     "local a, c = {1, 2, 3}, 0\n"
+     "for i = 1, 300 do if (a[i % 4 + 1] ?? 0.5) > 1 then c = c + 1 end end\n"
+     "return c",
      TREF},
+    // Reads of a named vararg (`...name`, whose table is never built): `name.n` is the frame's count, `name[k]` an extra argument of
+    // the frame, read like an element (its kind is checked; past the end it is nil).
+    {"a named vararg: its count, its values in comparisons, their truth",
+     "local function sum(n, ...args)\n"
+     "  local s, big = 0, 0\n"
+     "  for i = 1, n do\n"
+     "    if args[i % args.n + 1] > 2 then big = big + 1 end\n"
+     "    if args[i] then s = s + 1 end\n"
+     "    if args[1] > args[2] then s = s + args.n end\n"
+     "    if not args[i % 9] then s = s + 1000 end\n"
+     "  end\n"
+     "  return s, big\n"
+     "end\n"
+     "local a, b = sum(3000, 1, 5, 2, 7, 3)\n"
+     "local c, d = sum(3000, 5.5, 0.5, 2.5)\n"
+     "local e, f = sum(300, 9, 1, 4)\n"
+     "return a, b, c, d, e, f",
+     TOK},
+    {"a named vararg of another kind than the code reads it as: the interpreter's comparison, and its error",
+     "local function sum(n, ...args)\n"
+     "  local big = 0\n"
+     "  for i = 1, n do if args[i % args.n + 1] > 2 then big = big + 1 end end\n"
+     "  return big\n"
+     "end\n"
+     "local a = sum(300, 1, 5, 2.5, 7)\n"
+     "local ok, err = pcall(sum, 300, 1, 5, 'x')\n"
+     "local ok2, err2 = pcall(sum, 300, 1, nil, 3)\n"
+     "return a, ok, err, ok2, err2",
+     TDEOPT},
+    {"`??` of a named vararg: past the end and nil give the other value",
+     "local function pick(n, ...v)\n"
+     "  local c, d = 0, 0.0\n"
+     "  for i = 1, n do\n"
+     "    if (v[i % 5 + 1] ?? 0) > 1 then c = c + 1 end\n"
+     "    if (v[i] ?? 7) == 7 then d = d + 0.5 end\n"
+     "    if v[2] ~= v[1] then c = c + v.n end\n"
+     "  end\n"
+     "  return c, d\n"
+     "end\n"
+     "local a, b = pick(2000, 1, 2, 3)\n"
+     "local c, d = pick(2000, 4.5, 0.5)\n"
+     "local e, f = pick(2000, 4, nil, 6)\n"
+     "return a, b, c, d, e, f, pick(100)",
+     TOK},
 };
 
 // The table cases: each agrees with the interpreter, and its counters say what the JIT did (see TabExpect).
@@ -1145,10 +1320,15 @@ static void table_cases_section(bool avail) {
     if (!avail) {
       CHECK(st.jit_compiled == 0 && st.jit_entries == 0 && st.jit_refused >= 1);
     } else {
-      switch (c.want) {
-        case TOK: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0); break;
-        case TDEOPT: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses); break;
+      TabExpect w = c.want;
+      if (nfcast::jit::count::enabled() && (w == TFIN || w == TLOK || w == TLDEOPT)) w = TREF;
+      switch (w) {
+        case TOK: case TLOK: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0); break;
+        case TDEOPT: case TLDEOPT:
+          CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses);
+          break;
         case TREF: CHECK(st.jit_refused >= 1); break;
+        case TFIN: CHECK(st.jit_compiled >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses); break;
       }
     }
     std::printf("%s  %-70.70s %s  (compiled %llu, entries %llu, refused %llu, bailouts %llu)\n", same ? "ok  " : "FAIL", c.name,
@@ -1184,7 +1364,27 @@ static std::string gen_tcond(Rng& r) {
     default: return "a[" + gen_tkey(r) + "] < " + std::to_string(r.pick(10)) + ".5";
   }
 }
+// The second batch of table programs (gen_text): a third of the statements use the 3.0 syntax the code lowers, a compound
+// assignment to a computed key (its hidden slot), `??` on elements and numbers, and elements read into locals. The first batch is
+// generated as before.
+static bool gen_text = false;
+static std::string gen_xstmt(Rng& r) {
+  static const char* ops[] = {"+=", "-=", "*=", "|=", "//="};
+  std::string k = gen_tkey(r);
+  switch (r.pick(9)) {
+    case 6: return "c = c + a[" + k + "]\n";  // an element read into a local (an element that is not a number is the interpreter's error)
+    case 7: return "do local x = a[" + k + "] if x > " + std::to_string(r.pick(6)) + " then c = c + 1 end end\n";
+    case 8: return "do local y = (a[" + k + "] ?? 1) + a[" + gen_tkey(r) + "] c = c + y * 2 end\n";
+    case 0: return "a[" + k + "] " + ops[r.pick(5)] + " " + std::to_string(1 + r.pick(4)) + "\n";
+    case 1: return "a[" + k + "] += a[" + gen_tkey(r) + "] ?? " + std::to_string(r.pick(3)) + "\n";
+    case 2: return "if (a[" + k + "] ?? " + std::to_string(r.pick(6)) + ") < " + std::to_string(r.pick(8)) + " then c = c + 1 end\n";
+    case 3: return "a[" + k + "] = (a[" + k + "] ?? 0) + 1\n";
+    case 4: return "if (a[" + k + "] ?? 2.5) > " + std::to_string(r.pick(5)) + ".25 then c = c + 2 end\n";
+    default: return "c = c + (k ?? 100) + ((c * 2) ?? k)\n";
+  }
+}
 static std::string gen_tstmt(Rng& r, int depth) {
+  if (gen_text && r.pick(3) == 0) return gen_xstmt(r);
   switch (r.pick(depth > 0 ? 5 : 3)) {
     case 0: return "a[" + gen_tkey(r) + "] = " + gen_tval(r) + "\n";
     case 1: return "if " + gen_tcond(r) + " then c = c + 1 end\n";
@@ -1209,9 +1409,10 @@ static std::string gen_table_program(Rng& r) {
   return fill + loop + "return c, a[1], a[2]";
 }
 
-static void generated_table_section(bool avail) {
+static void generated_table_section(bool avail, bool ext = false) {
   const int kPrograms = 300;
-  Rng r{0x3C6EF372FE94F82BULL};
+  Rng r{ext ? 0x5BE0CD19137E2179ULL : 0x3C6EF372FE94F82BULL};
+  gen_text = ext;
   unsigned long long compiled = 0, entries = 0, refused = 0, bailouts = 0;
   int fails = 0;
   for (int k = 0; k < kPrograms; ++k) {
@@ -1237,7 +1438,386 @@ static void generated_table_section(bool avail) {
   }
   CHECK(fails == 0);
   if (avail) CHECK(compiled >= 1 && entries >= 1);
-  std::printf("%s %d generated table programs: %llu loops compiled, %llu takeovers, %llu refused, %llu bailouts%s\n",
+  gen_text = false;
+  std::printf("%s %d generated table programs%s: %llu loops compiled, %llu takeovers, %llu refused, %llu bailouts%s\n",
+              fails ? "FAIL" : "ok  ", kPrograms, ext ? " with the 3.0 syntax" : "", compiled, entries, refused, bailouts, fails ? " (FAILURES)" : "");
+}
+
+
+// ---- the math library functions as operations (docs/notes/ast.md, "Native calls" and "JIT") ----------------------------------------
+// floor, ceil, min, max, fmod, abs, sqrt, tointeger and the libm functions, called as fields bound at load (BIND), as fields read at
+// every call (WARM: the field nodes specialize at their first evaluation, so the loop compiled at its first edge has them), or
+// through locals, upvalues and globals that hold them. Each program must give the interpreter's result; the counters say what the
+// code did.
+struct MathCase {
+  const char* name;
+  const char* code;
+  bool bind;       // State::bind_globals
+  Expect expect;   // COMPILED: compiled and entered, none refused; REFUSED: none entered; ANY: only the result
+  unsigned long long min_bailouts;  // the code left for the interpreter at least this often (a deopt, or a guard that failed)
+};
+static const MathCase math_cases[] = {
+    {"floor and ceil of integers and floats",
+     "local a, b, c = 0, 0, 0\n"
+     "for i = -400, 400 do local x = i * 0.37 a = a + math.floor(x) b = b + math.ceil(x) c = c + math.floor(i) - math.ceil(i * 2) end\n"
+     "return a, b, c, math.floor(-0.0), math.ceil(-0.5)",
+     true, COMPILED, 0},
+    {"min and max of integers",
+     "local a, b = 0, 0\n"
+     "for i = -300, 300 do a = a + math.min(i, 7, -i) + math.max(i % 5, 2) b = b ~ math.max(math.min(i * i, 1000), i, 3) end\n"
+     "return a, b, math.min(math.mininteger, math.maxinteger), math.max(math.mininteger, math.maxinteger)",
+     true, COMPILED, 0},
+    {"min and max of floats keep the first of two that are not ordered",
+     "local nan, z = 0.0 / 0.0, 0.0\n"
+     "local a, n1, n2, z1, z2, z3, z4 = 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0\n"
+     "for i = 1, 300 do\n"
+     "  local x = i * 0.25\n"
+     "  a = a + math.min(x, 30.5) - math.max(x, 12.25, x * 0.5)\n"
+     "  n1 = math.min(nan, x) n2 = math.min(x, nan)\n"
+     "  z1 = math.min(z, -z) z2 = math.min(-z, z) z3 = math.max(z, -z) z4 = math.max(-z, z)\n"
+     "end\n"
+     "return a, n1 ~= n1, n2, 1 / z1, 1 / z2, 1 / z3, 1 / z4, math.max(nan, 1.0) ~= math.max(nan, 1.0), math.max(1.0, nan)",
+     true, COMPILED, 0},
+    {"fmod, abs, sqrt, tointeger",
+     "local a, b, c = 0, 0.0, 0\n"
+     "for i = -300, 300 do\n"
+     "  a = a + math.fmod(i * 7, 5) + math.fmod(i, -1) + math.fmod(-i, 3) + math.abs(i)\n"
+     "  b = b + math.fmod(i * 0.75, 2.5) + math.fmod(i, 0.5) + math.fmod(7.25, i + 0.5) + math.sqrt(math.abs(i * 0.5))\n"
+     "  c = c + math.tointeger(i * 2.0) + math.tointeger(i)\n"
+     "end\n"
+     "return a, b, c, math.fmod(math.mininteger, -1), math.fmod(5, math.mininteger)",
+     true, COMPILED, 0},
+    {"sin, cos, tan, asin, acos, atan, exp, log",
+     "local s, t = 0.0, 0.0\n"
+     "for i = 1, 400 do\n"
+     "  local x = i * 0.0025\n"
+     "  s = s + math.sin(x) * math.cos(i) + math.tan(x) + math.asin(x) - math.acos(x) + math.atan(x) + math.atan(x, i) + math.atan(i, -x)\n"
+     "  t = t + math.exp(x) + math.log(x) + math.log(i) + math.exp(-i)\n"
+     "end\n"
+     "return s, t, math.log(0.0), math.log(-1.0) ~= math.log(-1.0), math.exp(710.0), math.asin(2.0) ~= math.asin(2.0)",
+     true, COMPILED, 0},
+    {"through locals that hold the functions",
+     "local floor, ceil, min, max, fmod, sin = math.floor, math.ceil, math.min, math.max, math.fmod, math.sin\n"
+     "local a, b = 0, 0.0\n"
+     "for i = 1, 500 do a = a + min(floor(i * 0.3), 90) + max(ceil(i * 0.1), 7) + fmod(i, 9) b = b + sin(i * 0.5) + max(0.25, i * 0.001) end\n"
+     "return a, b",
+     false, COMPILED, 0},
+    {"through upvalues and globals",
+     "local floor, max = math.floor, math.max\n"
+     "gmin, gsin = math.min, math.sin\n"
+     "local function f(n) local a, b = 0, 0.0 for i = 1, n do a = a + gmin(floor(i * 0.3), 90) + max(i % 9, 4) b = b + gsin(i * 0.5) end return a, b end\n"
+     "local a, b = f(300)\n"
+     "local c, d = f(200)\n"
+     "return a, b, c, d",
+     false, COMPILED, 0},
+    {"as fields of math, read at every call",
+     "local a, b = 0, 0.0\n"
+     "for i = 1, 500 do a = a + math.min(math.floor(i * 0.3), 90) + math.max(i % 9, 4) b = b + math.sin(i * 0.5) + math.sqrt(i) end\n"
+     "return a, b",
+     false, COMPILED, 0},
+    // A float that floor, ceil and tointeger cannot make an integer of: the code is left at the operation, the interpreter runs the
+    // statement (the result is a float, or nil), and the loop is taken over again at the next iteration (no outer local changed kind).
+    {"floor of a float beyond the integers",
+     "local n1, n2 = 0, 0\n"
+     "for i = 1, 310 do\n"
+     "  local x = i * 1.5\n"
+     "  if i % 100 == 0 then x = x * 1e18 end\n"
+     "  local v = math.floor(x) + math.ceil(x)\n"
+     "  if v % 2 == 0 then n1 = n1 + 1 else n2 = n2 + 1 end\n"
+     "end\n"
+     "return n1, n2",
+     true, COMPILED, 3},
+    {"floor of nan and of the infinities",
+     "local nan, inf = 0.0 / 0.0, 1.0 / 0.0\n"
+     "local n = 0\n"
+     "for i = 1, 60 do\n"
+     "  local x = i * 0.5\n"
+     "  if i == 20 then x = nan elseif i == 30 then x = inf elseif i == 40 then x = -inf elseif i == 50 then x = -2.0 ^ 63 end\n"
+     "  local v = math.floor(x)\n"
+     "  if v == v and v > 5 then n = n + 1 end\n"
+     "end\n"
+     "return n, math.floor(2.0 ^ 62), math.ceil(-2.0 ^ 63), math.floor(2.0 ^ 63)",
+     true, ANY, 4},  // (four in one entry of the loop: the interpreter has the rest of it)
+    {"tointeger of a float with a fraction is nil",
+     "local c1, c2 = 0, 0\n"
+     "for i = 1, 300 do\n"
+     "  local q = math.tointeger(i / 2)\n"
+     "  if q then c1 = c1 + q else c2 = c2 + 1 end\n"
+     "end\n"
+     "return c1, c2",
+     true, ANY, 4},  // every other iteration: after four the interpreter has the rest of the loop
+    {"a result that changes the kind of an outer local leaves the loop to the interpreter",
+     "local acc, last = 0, 0\n"
+     "for i = 1, 300 do\n"
+     "  local x = i * 1.5\n"
+     "  if i >= 200 then x = x * 1e17 end\n"
+     "  last = math.floor(x)\n"
+     "  acc = acc + last % 1000\n"
+     "end\n"
+     "return acc, last",
+     true, ANY, 1},
+    {"fmod of integers by zero is the interpreter's error",
+     "local s = 0\n"
+     "for i = 1, 300 do s = s + math.fmod(1000, 150 - i) end\n"
+     "return s",
+     true, ANY, 1},
+    // The binding is checked at every takeover: a local that holds another function makes the guard fail, and the interpreter runs
+    // the loop with what the local holds.
+    {"a binding that holds another function at the next entry",
+     "local calls = 0\n"
+     "local function twice(x) calls = calls + 1 return x * 2 end\n"
+     "local function run(n, f)\n"
+     "  local s = 0\n"
+     "  for i = 1, n do s = s + f(i + 0.5) end\n"
+     "  return s\n"
+     "end\n"
+     "return run(300, math.floor), run(300, math.ceil), run(300, twice), run(300, math.floor), calls",
+     false, ANY, 2},
+    {"a field of math that is replaced",
+     "local function run(n) local s = 0 for i = 1, n do s = s + math.floor(i * 0.75) end return s end\n"
+     "local a, b = run(300), run(300)\n"
+     "local saved = math.floor\n"
+     "math.floor = math.ceil\n"
+     "local c = run(300)\n"
+     "math.floor = function(x) return 2 end\n"
+     "local d = run(300)\n"
+     "math.floor = saved\n"
+     "local realmath = math\n"
+     "math = {floor = function(x) return 3 end}\n"
+     "local e = run(300)\n"
+     "math = realmath\n"
+     "return a, b, c, d, e, run(300)",
+     false, ANY, 3},
+    // The results of min and max are one of their arguments as it is, so an integer and a float there have no static kind; the code
+    // has no boolean values (math.ult); a statement that would be run again after a call cannot be left at the operation.
+    {"min of an integer and a float is refused",
+     "local s = 0.0\nfor i = 1, 300 do s = s + math.min(i, 150.5) end\nreturn s",
+     true, REFUSED, 0},
+    {"ult is refused",
+     "local s = 0\nfor i = 1, 300 do if math.ult(i, 100) then s = s + 1 end end\nreturn s",
+     true, REFUSED, 0},
+    {"floor of a float after a call in its statement is refused",
+     "local function f(x) return x * 0.5 end\n"
+     "local s = 0\nfor i = 1, 300 do s = s + f(i) + math.floor(i * 0.3) end\nreturn s",
+     true, REFUSED, 0},
+    {"a call among the arguments of floor: its kind is the call's to keep",
+     "local function f(x) if x == 250 then return 7 end return x * 0.5 end\n"
+     "local s = 0\nfor i = 1, 300 do local v = math.max(f(i), 2.5) s = s + math.fmod(v, 2.0) end\nreturn s",
+     true, COMPILED, 0},
+};
+
+static void math_section(bool avail) {
+  std::printf("-- math library functions as operations\n");
+  for (const MathCase& c : math_cases) {
+    State P;
+    P.open_libs();
+    P.bind_globals = c.bind;  // (an error names a bound function 'math.fmod', a field 'fmod')
+    std::string want = eval(P, c.code);
+    State S;
+    S.open_libs();
+    S.bind_globals = c.bind;
+    S.feedback_warm = 1;
+    jit_on(S);
+    std::string got = eval(S, c.code);
+    const nfcast::Stats& st = S.stats;
+    bool ok = got == want;
+    // (in a count run the field `math.floor` and a global are not callees the code takes: only the result is checked there)
+    bool counted_field = nfcast::jit::count::enabled() && ((!c.bind && std::strstr(c.code, "math.floor(") != nullptr) || std::strstr(c.code, "gmin") != nullptr);
+    if (avail && c.expect == COMPILED && !counted_field) ok = ok && st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0;
+    if (avail && c.expect == REFUSED) ok = ok && st.jit_refused >= 1 && st.jit_entries == 0;
+    if (avail && !counted_field) ok = ok && st.jit_bailouts >= c.min_bailouts;
+    CHECK(ok);
+    std::printf("%s math: %s: %s  (compiled %llu, entered %llu, refused %llu, bailouts %llu, guard misses %llu)\n", ok ? "ok  " : "FAIL",
+                c.name, got.c_str(), (unsigned long long)st.jit_compiled, (unsigned long long)st.jit_entries,
+                (unsigned long long)st.jit_refused, (unsigned long long)st.jit_bailouts, (unsigned long long)st.jit_guard_misses);
+    if (got != want) std::printf("  want %s\n", want.c_str());
+  }
+  // The depth limit: a math function is a native call in the interpreter, which raises a stack overflow when the function that
+  // makes it runs at State::max_depth. The code is not entered there, so the error is the interpreter's.
+  {
+    const char* code =
+        "local floor = math.floor\n"
+        "local function deep(n)\n"
+        "  if n > 0 then return deep(n - 1) + 0 end\n"
+        "  local s = 0\n"
+        "  for i = 1, 50 do s = s + floor(i * 0.5) end\n"
+        "  return s\n"
+        "end\n"
+        "local r = ''\n"
+        "for k = 90, 100 do local ok, v = pcall(deep, k) r = r .. (ok and 'y' or 'n') end\n"
+        "return r";
+    State P;
+    P.open_libs();
+    P.max_depth = 100;
+    std::string want = eval(P, code);
+    State S;
+    S.open_libs();
+    S.max_depth = 100;
+    jit_on(S);
+    std::string got = eval(S, code);
+    CHECK(got == want);
+    CHECK(want.find('y') != std::string::npos && want.find('n') != std::string::npos);
+    if (avail) CHECK(S.stats.jit_entries >= 1 && S.stats.jit_guard_misses >= 1);
+    std::printf("ok   math: at the depth limit: %s (want %s)\n", got.c_str(), want.c_str());
+  }
+}
+
+// Generated loops with the math functions: integer and float statements as in the mixed batch, with the functions on operands of
+// both kinds, on nan, the infinities and floats beyond the integers. Each must give the interpreter's result (with the sign of a nan
+// dropped); not every loop compiles (an integer and a float in min or max, an integer local that would take a float).
+static int math_mode = 0;  // how the functions are named: 0 fields bound at load, 1 locals, 2 fields read at every call
+static std::string mfn(const char* name) { return math_mode == 1 ? std::string(name) : std::string("math.") + name; }
+static std::string gen_qflt(Rng& r, int depth);
+static std::string gen_qint(Rng& r, int depth) {
+  static const char* leaves[] = {"a", "b", "i"};
+  if (depth <= 0 || r.pick(4) == 0) {
+    switch (r.pick(3)) {
+      case 0: return leaves[r.pick(3)];
+      case 1: return std::to_string(r.pick(20) - 10);
+      default: return leaves[r.pick(3)];
+    }
+  }
+  switch (r.pick(10)) {
+    case 0: {
+      std::string l = gen_qint(r, depth - 1);
+      static const char* ops[] = {" + ", " - ", " * "};
+      std::string op = ops[r.pick(3)];
+      return "(" + l + op + gen_qint(r, depth - 1) + ")";
+    }
+    case 1: return mfn(r.pick(2) ? "floor" : "ceil") + "(" + gen_qflt(r, depth - 1) + " * 0.125)";
+    case 2: return mfn(r.pick(2) ? "floor" : "ceil") + "(" + gen_qint(r, depth - 1) + ")";
+    case 3:
+    case 4: {
+      std::string l = gen_qint(r, depth - 1);
+      std::string f = mfn(r.pick(2) ? "min" : "max");
+      if (r.pick(3) == 0) return f + "(" + l + ", " + gen_qint(r, depth - 1) + ", " + gen_qint(r, depth - 1) + ")";
+      return f + "(" + l + ", " + gen_qint(r, depth - 1) + ")";
+    }
+    case 5: return mfn("abs") + "(" + gen_qint(r, depth - 1) + ")";
+    case 6: {
+      std::string l = gen_qint(r, depth - 1);
+      static const char* divs[] = {"3", "-4", "-1", "7", "1"};
+      return mfn("fmod") + "(" + l + ", " + divs[r.pick(5)] + ")";
+    }
+    case 7: return mfn("tointeger") + "(" + gen_qint(r, depth - 1) + ")";
+    case 8: return mfn("tointeger") + "(" + gen_qint(r, depth - 1) + " * 2.0)";
+    default: return "(" + gen_qint(r, depth - 1) + " % 1000)";
+  }
+}
+static std::string gen_qflt(Rng& r, int depth) {
+  static const char* leaves[] = {"x", "y", "0.5", "-2.25", "3.0", "-0.0", "0.0", "7.75", "1e300", "nan", "inf"};
+  if (depth <= 0 || r.pick(4) == 0) return leaves[r.pick(r.pick(4) ? 8 : 11)];
+  switch (r.pick(10)) {
+    case 0: {
+      std::string l = gen_qflt(r, depth - 1);
+      static const char* ops[] = {" + ", " - ", " * ", " / "};
+      std::string op = ops[r.pick(4)];
+      return "(" + l + op + gen_qflt(r, depth - 1) + ")";
+    }
+    case 1:
+    case 2: {
+      std::string l = gen_qflt(r, depth - 1);
+      std::string f = mfn(r.pick(2) ? "min" : "max");
+      if (r.pick(3) == 0) return f + "(" + l + ", " + gen_qflt(r, depth - 1) + ", " + gen_qflt(r, depth - 1) + ")";
+      return f + "(" + l + ", " + gen_qflt(r, depth - 1) + ")";
+    }
+    case 3: return mfn("abs") + "(" + gen_qflt(r, depth - 1) + ")";
+    case 4: {
+      std::string l = r.pick(3) ? gen_qflt(r, depth - 1) : gen_qint(r, depth - 1);
+      return mfn("fmod") + "(" + l + ", " + (r.pick(3) ? gen_qflt(r, depth - 1) : gen_qint(r, depth - 1) + " + 0.5") + ")";
+    }
+    case 5: return mfn("sqrt") + "(" + (r.pick(2) ? gen_qflt(r, depth - 1) : gen_qint(r, depth - 1)) + ")";
+    case 6: {
+      static const char* fns[] = {"sin", "cos", "tan", "asin", "acos", "atan", "exp", "log"};
+      return mfn(fns[r.pick(8)]) + "(" + (r.pick(4) ? gen_qflt(r, depth - 1) : gen_qint(r, depth - 1)) + ")";
+    }
+    case 7: {
+      std::string l = gen_qflt(r, depth - 1);
+      return mfn("atan") + "(" + l + ", " + (r.pick(2) ? gen_qflt(r, depth - 1) : gen_qint(r, depth - 1)) + ")";
+    }
+    case 8: return "(" + gen_qint(r, depth - 1) + " * 0.25)";
+    default: return "(-" + gen_qflt(r, depth - 1) + ")";
+  }
+}
+static std::string gen_qstmt(Rng& r, int depth, int& wcount) {
+  switch (depth > 0 ? r.pick(7) : r.pick(4)) {
+    case 0: return "a = " + gen_qint(r, 3) + "\n";
+    case 1: return "x = " + gen_qflt(r, 3) + "\n";
+    case 2: {
+      std::string bi = gen_qint(r, 2);
+      return "b = (b + " + bi + ") % 100000 y = y * 0.5 + " + gen_qflt(r, 2) + "\n";
+    }
+    case 3: {
+      std::string w = "w" + std::to_string(wcount++);
+      std::string e = gen_qint(r, 3);
+      return "do local " + w + " = " + e + " if " + w + " > " + gen_qint(r, 1) + " then n = n + 1 end end\n";
+    }
+    case 4: {
+      static const char* ops[] = {"<", "<=", ">", ">=", "==", "~="};
+      std::string l = r.pick(2) ? gen_qint(r, 2) : gen_qflt(r, 2);
+      std::string op = ops[r.pick(6)];
+      std::string rhs = r.pick(2) ? gen_qint(r, 2) : gen_qflt(r, 2);
+      std::string th = gen_qstmt(r, depth - 1, wcount);
+      return "if " + l + " " + op + " " + rhs + " then " + th + " else " + gen_qstmt(r, depth - 1, wcount) + " end\n";
+    }
+    case 5: {
+      std::string w = "w" + std::to_string(wcount++);
+      return "do local " + w + " = " + gen_qflt(r, 3) + " if " + w + " == " + w + " then n = n + 1 end end\n";
+    }
+    default: return "for j = 1, " + std::to_string(1 + r.pick(3)) + " do " + gen_qstmt(r, depth - 1, wcount) + "end\n";
+  }
+}
+static std::string gen_math_program(Rng& r) {
+  static const char* ints[] = {"0", "7", "-3", "100"};
+  static const char* flts[] = {"0.5", "-0.0", "2.25", "-3.0", "0.0", "1e15"};
+  int wcount = 0;
+  std::string body;
+  int count = 2 + r.pick(3);
+  for (int k = 0; k < count; ++k) body += gen_qstmt(r, 2, wcount);
+  std::string head = math_mode == 1 ? "local floor, ceil, min, max, abs, fmod, tointeger, sqrt = math.floor, math.ceil, math.min, math.max, math.abs, "
+                                      "math.fmod, math.tointeger, math.sqrt\n"
+                                      "local sin, cos, tan, asin, acos, atan, exp, log = math.sin, math.cos, math.tan, math.asin, math.acos, math.atan, "
+                                      "math.exp, math.log\n"
+                                    : "";
+  std::string a0 = ints[r.pick(4)], b0 = ints[r.pick(4)], x0 = flts[r.pick(6)], y0 = flts[r.pick(6)];
+  return head + "local a, b, n = " + a0 + ", " + b0 + ", 0\nlocal x, y = " + x0 + ", " + y0 + "\nlocal nan, inf = 0.0 / 0.0, 1.0 / 0.0\n" +
+         "for i = 1, " + std::to_string(3 + r.pick(30)) + " do\n" + body + "end\nreturn a, b, n, x, y";
+}
+
+static void generated_math_section(bool avail) {
+  const int kPrograms = 600;
+  Rng r{0x1F83D9ABFB41BD6BULL};
+  unsigned long long compiled = 0, entries = 0, refused = 0, bailouts = 0;
+  int fails = 0;
+  for (int k = 0; k < kPrograms; ++k) {
+    math_mode = k % 3;
+    std::string code = gen_math_program(r);
+    State P;
+    P.open_libs();
+    P.bind_globals = math_mode == 0;
+    TierOptions off;
+    off.mode = TierOptions::Off;
+    P.enable_tier(off);
+    std::string want = eval(P, code);
+    State S;
+    S.open_libs();
+    S.bind_globals = math_mode == 0;
+    S.feedback_warm = 1;
+    jit_on(S);
+    std::string got = eval(S, code);
+    compiled += S.stats.jit_compiled;
+    entries += S.stats.jit_entries;
+    refused += S.stats.jit_refused;
+    bailouts += S.stats.jit_bailouts;
+    if (without_nan_sign(got) != without_nan_sign(want)) {
+      ++fails;
+      std::printf("FAIL generated math program %d:\n%s\n  got %s\n  want %s\n", k, code.c_str(), got.c_str(), want.c_str());
+    }
+  }
+  CHECK(fails == 0);
+  // (a third of the programs name the functions as fields, which a count run refuses)
+  if (avail) CHECK(compiled >= static_cast<unsigned long long>(kPrograms * 2 / 3) && entries >= static_cast<unsigned long long>(kPrograms / 2) && bailouts >= 1);
+  std::printf("%s %d generated math programs: %llu loops compiled, %llu takeovers, %llu refused, %llu bailouts%s\n",
               fails ? "FAIL" : "ok  ", kPrograms, compiled, entries, refused, bailouts, fails ? " (FAILURES)" : "");
 }
 
@@ -1561,7 +2141,8 @@ int main() {
   // third call has no zero divisor and runs to its end (in the machine code, or as native code of the C tier once the tier has
   // compiled the function: the counters do not say which, so only the results are checked).
   // State::bind_globals (docs/notes/luajit.md, "Early binding"): `math.sqrt(x)` and `math.abs(x)` have a constant callee, which the code
-  // lowers (sqrtsd; a negation or the sign bit cleared); `math.pi` is a float constant. Any other bound library function is refused.
+  // lowers (sqrtsd; a negation or the sign bit cleared); `math.pi` is a float constant. The other math functions the code runs as
+  // operations are in math_section; a bound library function that is not one of them (math.random) is refused.
   std::printf("-- library functions bound at load\n");
   {
     struct BindCase {
@@ -1579,6 +2160,10 @@ int main() {
          true},
         {"local s = 0\n"
          "for i = 1, 300 do s = s + math.floor(i / 7) end\n"
+         "return s",
+         true},
+        {"local s = 0\n"
+         "for i = 1, 300 do s = s + math.random(1, 1) end\n"
          "return s",
          false},
     };
@@ -1599,6 +2184,9 @@ int main() {
                   (unsigned long long)S.stats.jit_refused);
     }
   }
+
+  math_section(avail);
+  generated_math_section(avail);
 
   std::printf("-- errors under pcall\n");
   {
@@ -1796,6 +2384,7 @@ int main() {
   std::printf("-- table elements\n");
   table_cases_section(avail);
   generated_table_section(avail);
+  generated_table_section(avail, true);
 
   // Generated loops: each must agree with the interpreter, and (on this host) compile without a refusal. The second batch has
   // the bitwise operators and the shifts; the third has floats (gen_float_program); the fourth has integers and floats mixed, float

@@ -12,6 +12,8 @@
 #   LUA=/path/to/lua                 the reference (default: built from build/poly-lua/src like regen.sh does)
 #   NFCXX_BACKEND=gcc|qbe            back end that builds the driver (default gcc)
 #   NFCAST_TIER_CACHE=dir            the tier's cache (default: the library's)
+#   FUZZ_MATH=1                      the kernels also call the math library functions the tier runs as operations (gen_kernel.rb)
+#   FUZZ_JIT=1                       the driver runs with --jit, so the loops go to the machine-code tier first
 cd "$(dirname "$0")/../.."
 seeds=${1:-30}; nf=${2:-10}; first=${3:-1}
 lua=${LUA:-}
@@ -31,7 +33,7 @@ for seed in $(seq "$first" $((first + seeds - 1))); do
   scripts/mrb.rb tests/ast/fuzz/gen_kernel.rb "$seed" "$nf" > "$tmp/p.lua"
   timeout 20 "$lua" "$tmp/p.lua" > "$tmp/ref.raw" 2>&1 || { echo "skip seed $seed: the reference takes too long"; continue; }
   norm "$tmp/ref.raw" > "$tmp/ref.out"
-  NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 timeout 300 "$tmp/driver" --stats "$tmp/p.lua" > "$tmp/tier.raw" 2> "$tmp/tier.err"; norm "$tmp/tier.raw" > "$tmp/tier.out"
+  NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 timeout 300 "$tmp/driver" ${FUZZ_JIT:+--jit} --stats "$tmp/p.lua" > "$tmp/tier.raw" 2> "$tmp/tier.err"; norm "$tmp/tier.raw" > "$tmp/tier.out"
   st=$(grep '^tier:' "$tmp/tier.err")
   c=$(sed -E 's/.*compiled=([0-9]+).*/\1/' <<<"$st"); k=$(sed -E 's/.* calls=([0-9]+).*/\1/' <<<"$st")
   compiled=$((compiled + ${c:-0})); calls=$((calls + ${k:-0}))

@@ -91,7 +91,10 @@ bool tier_counts() {
 // truth (`a and 5` with a boolean a): it may be a condition but not stored, passed or returned. Y_N: a number that is an integer or
 // a float, which the value itself says (an nfcr_N of nfcast_tier_rt.h); a variable that gets both kinds is one, and so is what
 // arithmetic makes of one and an integer.
-enum Ty : unsigned char { Y_UNK = 0, Y_I, Y_F, Y_B, Y_V, Y_Q, Y_N };
+// Y_T: a table (its Table*, as a word), in a parameter, a live local of a loop that is taken over, an upvalue or a global. The only
+// things compiled code does with one are to read an element of its array part (IExpr::Index) and to pass it to another function of
+// the unit; it is never assigned, returned, compared or given to a native.
+enum Ty : unsigned char { Y_UNK = 0, Y_I, Y_F, Y_B, Y_V, Y_Q, Y_N, Y_T };
 
 const char* ty_c(Ty t) {
   switch (t) {
@@ -99,6 +102,7 @@ const char* ty_c(Ty t) {
     case Y_F: return "double";
     case Y_N: return "nfcr_N";
     case Y_V: return "void";
+    case Y_T: return "nfcr_i64";
     default: return "int";
   }
 }
@@ -111,6 +115,7 @@ char ty_ch(Ty t) {
     case Y_V: return 'v';
     case Y_Q: return 'q';
     case Y_N: return 'n';
+    case Y_T: return 't';
     default: return '?';
   }
 }
@@ -136,6 +141,7 @@ Ty ty_of_tag(Tag t) {
     case T_FLT: return Y_F;
     case T_TRUE:
     case T_FALSE: return Y_B;
+    case T_TAB: return Y_T;
     default: return Y_UNK;
   }
 }
@@ -148,12 +154,37 @@ std::string sig_str(const std::vector<Ty>& sig, Ty ret) {
   return s;
 }
 
+// The layout of the interpreter's Table and Value as compiled code reads them (IExpr::Index): the offsets of Table::arr and
+// Table::asize, taken from the addresses of the fields in a probe object, and a Value of 16 bytes with its tag (a byte) first and
+// its payload at 8. A build that lays them out otherwise does not lower table elements.
+struct TableLayout {
+  long arr, asize;
+  bool ok;
+};
+const TableLayout& table_layout() {
+  static const TableLayout L = [] {
+    alignas(Table) static unsigned char tm[sizeof(Table)];
+    Table* t = reinterpret_cast<Table*>(tm);
+    alignas(Value) static unsigned char vm[sizeof(Value)];
+    Value* v = reinterpret_cast<Value*>(vm);
+    TableLayout l;
+    l.arr = static_cast<long>(reinterpret_cast<unsigned char*>(&t->arr) - tm);
+    l.asize = static_cast<long>(reinterpret_cast<unsigned char*>(&t->asize) - tm);
+    l.ok = sizeof(Value) == 16 && reinterpret_cast<unsigned char*>(&v->t) == vm && reinterpret_cast<unsigned char*>(&v->i) == vm + 8 &&
+           sizeof(Tag) == 1 && sizeof(t->asize) == 4 && sizeof(unsigned) == 4;
+    return l;
+  }();
+  return L;
+}
+bool table_layout_ok() { return table_layout().ok; }
+
 // ---- the lowered form ------------------------------------------------------------------------------------------------------------
 // A function as the tier sees it: expressions and statements over numbered variables (a slot of the interpreter's frame is reused
 // by later declarations, a variable is not), free variables (an upvalue or a global read) and calls through a binding. It holds no
 // pointers into the tree, so everything after its construction can run without the State.
 struct IExpr {
-  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math } k = Const;  // Cond: kids = {c, a, b}; Math: op 1 sqrt, 2 abs
+  // Cond: kids = {c, a, b}; Math: op is a MathOp, kids its arguments; Coal: `a ?? b`, kids = {a, b}; Index: `t[k]`, kids = {t, k}
+  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math, Coal, Index } k = Const;
   int id = 0;
   int line = 0;
   int op = 0;
@@ -190,7 +221,9 @@ struct CountSite {
 };
 
 struct FreeVar {
-  int kind;  // 0: upvalue INDEX of the closure, 1: global NAME
+  // 0: upvalue INDEX of the closure, 1: global NAME; of the frame a loop is taken over in, its named vararg `...name`: 3: `name.n`,
+  // 4: `name[INDEX]` (the extra arguments of a frame do not change while it runs, so they are read once, at entry)
+  int kind;
   int idx;
   std::string name;
   Ty ty;     // the type of the value when the unit was built (what the entry guard checks)
@@ -214,8 +247,22 @@ struct NatRef {
   std::string sig;
 };
 
+// A math library function the code runs as an operation (IExpr::Math) and reaches through a binding (`local floor = math.floor`):
+// the entry guard wants the binding to hold that function (native_math_op).
+// KIND 3: the field FIELD of the table the global NAME holds (`math.floor`, read at every call in the interpreter).
+struct MathRef {
+  int kind;
+  int idx;
+  std::string name;
+  bool cell = false;
+  int op = 0;
+  std::string field;
+};
+
 struct ProtoIR {
   std::uint64_t serial = 0;
+  std::vector<MathRef> maths;
+  bool has_math = false;  // it has an IExpr::Math: a native call in the interpreter, which the depth limit applies to
   int nparams = 0, nslots = 0, nvars = 0, line = 0;
   IStmt* body = nullptr;
   std::vector<FreeVar> fvs;
@@ -259,6 +306,7 @@ struct MProto {
   std::vector<MFree> fvs;
   std::vector<MDep> deps;
   std::vector<NatRef> nats;
+  std::vector<MathRef> maths;
   int nbase = 0;
   // TierOptions::profile: the function's site in the profile (tier_site) and the name the host gives it (name_tier_sites), since a
   // hashed site has no symbol for the runtime's dladdr: "nfcast_tier:<chunk>:<line>:<function>", or for the loop a unit starts at
@@ -363,6 +411,11 @@ struct TierLoop {
   // The tier-up (TierOptions::jit_tierup): the machine code's count of iterations reached the threshold, so the C tier was asked for the
   // loop, and a version of it that is ready is run before the machine code is (see tier_loop).
   bool jit_tierup = false;
+  // The machine code left at an operation whose result was not of the kind the code has it as (jit::Code::Site, FINISH): after four
+  // of those in one entry of the loop (JIT_ENTRY_FINISHES) the loop is left to the interpreter until it is entered anew, as after a
+  // guard that failed. A loop that ends that way in more than a quarter of the runs of its code (JIT_RUNS), after eight times
+  // (JIT_FINISHES), is given up, as a version of the C tier that is abandoned that often is.
+  std::uint32_t jit_runs = 0, jit_finishes = 0, jit_entry_finishes = 0;
 };
 
 struct TierProto {
@@ -676,12 +729,17 @@ struct Builder {
     Ty t = ty_of_tag(v.t);
     if (t == Y_UNK) {
       if (v.is_closure()) fail.set(std::string("a function used as a value (") + what + ")");
-      else fail.set(std::string(what) + " is not a number or a boolean");
+      else fail.set(std::string(what) + " is not a number, a boolean or a table");
     }
     return t;
   }
 
   Value read_binding(int kind, int idx, const std::string& name, bool cell = false) {
+    if (kind == 3 || kind == 4) {  // the named vararg of the frame the loop runs in
+      Frame* fr = U.osr_frame;
+      if (!fr || pi != 0) return Value();
+      return kind == 3 ? Value::integer(fr->nva) : idx >= 1 && idx <= fr->nva ? fr->va[idx - 1] : Value();
+    }
     if (kind == 2) {  // a local of the frame the loop runs in
       Frame* fr = U.osr_frame;
       if (!fr || idx < 0) return Value();
@@ -742,14 +800,28 @@ struct Builder {
     return e;
   }
 
-  // A call of a bound math function, which gives one value: `math.sqrt(math.abs(x))` passes one argument.
-  static bool math_value(Node* n) {
-    TierView v;
-    tier_view(n, v);
-    if (v.kind != TierView::K_CALL) return false;
-    TierView fv;
-    tier_view(v.kids[0], fv);
-    return fv.kind == TierView::K_CONST && native_math_op(fv.k) != 0;
+  // A call of a math library function the tier runs as an operation (MathOp): the callee is a constant (a field bound at load,
+  // State::bind_globals) or a binding that holds the function now (the entry guard checks it does at every entry). The arguments are
+  // numbers (the typing checks); a last argument that is a call gives one value, as every call the tier lowers does.
+  IExpr* math_call(const TierView& v, int op) {
+    std::size_t n = v.kids.size() - 1;
+    bool ok;
+    switch (op) {
+      case MO_MIN: case MO_MAX: ok = n >= 1 && n <= 12; break;
+      case MO_FMOD: case MO_ULT: ok = n == 2; break;
+      case MO_ATAN: ok = n == 1 || n == 2; break;
+      default: ok = n == 1; break;
+    }
+    if (!ok) return fail.set(std::string("math.") + math_op_name(op) + " called with a number of arguments the tier does not lower"), nullptr;
+    IExpr* e = mk_expr(IExpr::Math, v.line);
+    e->op = op;
+    for (std::size_t i = 1; i < v.kids.size(); ++i) {
+      IExpr* c = expr(v.kids[i]);
+      if (!c) return nullptr;
+      e->kids.push_back(c);
+    }
+    P.has_math = true;
+    return e;
   }
   IExpr* call(const TierView& v) {
     TierView fv;
@@ -758,17 +830,32 @@ struct Builder {
     if (fv.kind == TierView::K_CONST && fv.k.is_native()) {
       int op = native_math_op(fv.k);
       if (!op) return fail.set("a call of a library function the tier does not lower"), nullptr;
-      if (v.kids.size() != 2 || (v.multi_last && !math_value(v.kids[1]))) return fail.set("a math function called with other than one argument"), nullptr;
-      IExpr* e = mk_expr(IExpr::Math, v.line);
-      e->op = op;
-      IExpr* c = expr(v.kids[1]);
-      if (!c) return nullptr;
-      e->kids.push_back(c);
-      return e;
+      return math_call(v, op);
     }
     int kind, idx = -1;
     bool cell = false;
     std::string name;
+    if (fv.kind == TierView::K_FIELD) {
+      // `math.floor(x)` without early binding: the field of a table in a global, read by a node that has settled on tables. The
+      // operation, when the field holds a math function the tier lowers; the entry guard reads the global and the field again.
+      TierView ov;
+      tier_view(fv.kids[0], ov);
+      Value g = ov.kind == TierView::K_GLOBAL ? S.globals->get_str(ov.name) : Value();
+      int op = g.t == T_TAB ? native_math_op(g.tab()->get_str(fv.name)) : 0;
+      if (!op) return fail.set("a call of a field that is not a math library function the tier lowers"), nullptr;
+      if (tier_counts()) return fail.set("a call of a library function read from a table, in a count run"), nullptr;
+      MathRef r;
+      r.kind = 3;
+      r.idx = -1;
+      r.name = std::string(ov.name->view());
+      r.field = std::string(fv.name->view());
+      r.op = op;
+      bool have = false;
+      for (const MathRef& o : P.maths)
+        if (o.kind == 3 && o.name == r.name && o.field == r.field) have = true;
+      if (!have) P.maths.push_back(r);
+      return math_call(v, op);
+    }
     if (fv.kind == TierView::K_UPVAL) {
       kind = 0;
       idx = fv.index;
@@ -786,6 +873,23 @@ struct Builder {
     }
     Value cv = read_binding(kind, idx, name, cell);
     if (cv.is_native() && cv.native()->tier_sig) return native_call(v, cv.native(), kind, idx, name, cell);
+    if (int op = native_math_op(cv)) {  // `local floor = math.floor`: the operation, with the binding as an entry guard
+      // (a count run counts the read of a global that names the function, which the operation does not make)
+      if (kind == 1 && tier_counts()) return fail.set("a call of '" + name + "', a library function in a global, in a count run"), nullptr;
+      bool have = false;
+      for (const MathRef& r : P.maths)
+        if (r.kind == kind && r.idx == idx && r.name == name) have = true;  // (one binding holds one function while the unit is built)
+      if (!have) {
+        MathRef r;
+        r.kind = kind;
+        r.idx = idx;
+        r.name = name;
+        r.cell = cell;
+        r.op = op;
+        P.maths.push_back(r);
+      }
+      return math_call(v, op);
+    }
     if (!cv.is_closure()) {
       fail.set("a call of '" + (kind == 1 ? name : std::string(kind == 2 ? "a local" : "an upvalue")) + "', which is not a script function now");
       return nullptr;
@@ -899,6 +1003,57 @@ struct Builder {
           if (!c) return nullptr;
           e->kids.push_back(c);
         }
+        return e;
+      }
+      case TV::K_COALESCE: {  // `a ?? b`: a, unless it is nil (only a call that returns nothing is, among what a kernel computes)
+        TierView lv;
+        tier_view(v.kids[0], lv);
+        if (lv.kind != TV::K_CALL) return expr(v.kids[0]);  // a value: b is never evaluated, and need not be something a kernel has
+        IExpr* e = mk_expr(IExpr::Coal, v.line);
+        for (Node* k : v.kids) {
+          IExpr* c = expr(k);
+          if (!c) return nullptr;
+          e->kids.push_back(c);
+        }
+        return e;
+      }
+      case TV::K_INDEX: {  // `t[k]`, a read of the array part (docs/notes/ast.md, "Table elements in the C tier")
+        // (a count run counts the bytes of the read on its line, which the code does not)
+        if (tier_counts()) return fail.set("a table element, in a count run"), nullptr;
+        if (!table_layout_ok()) return fail.set("a table element: the layout of a table or a value is not the one the code reads"), nullptr;
+        IExpr* e = mk_expr(IExpr::Index, v.line);
+        for (Node* k : v.kids) {
+          IExpr* c = expr(k);
+          if (!c) return nullptr;
+          e->kids.push_back(c);
+        }
+        return e;
+      }
+      case TV::K_TEMP: {  // a hidden slot, bound by a K_BIND before it in the text
+        int var = var_of_slot(v.slot, false, false);
+        if (var < 0) return fail.set("internal: a hidden slot that is not bound"), nullptr;
+        IExpr* e = mk_expr(IExpr::Var, v.line);
+        e->var = var;
+        return e;
+      }
+      case TV::K_BIND:  // (what follows a link is a field, an index or a call of the value: never a kernel's)
+        return fail.set("a link of a safe navigation chain"), nullptr;
+      case TV::K_VAINDEX: {  // `name.n` and `name[k]` of a named vararg: values of the frame, fixed while the loop runs
+        if (!P.osr) return fail.set("a read of a named vararg outside a loop that is taken over"), nullptr;
+        int kind = 3, idx = -1;
+        if (!v.name) {
+          TierView kv;
+          tier_view(v.kids[0], kv);
+          if (kv.kind != TV::K_CONST || kv.k.t != T_INT || kv.k.i < 1 || kv.k.i > 1000000)
+            return fail.set("a read of a named vararg at a key that is not a constant"), nullptr;
+          kind = 4;
+          idx = static_cast<int>(kv.k.i);
+        }
+        Value val = read_binding(kind, idx, std::string());
+        Ty t = free_ty(val, "a vararg");
+        if (t == Y_UNK) return nullptr;
+        IExpr* e = mk_expr(IExpr::Free, v.line);
+        e->fv = free_index(kind, idx, std::string(), t);
         return e;
       }
       default: fail.set("an expression the tier does not lower"); return nullptr;
@@ -1025,6 +1180,16 @@ struct Builder {
           if (!e) return nullptr;
           s->exprs.push_back(e);
         }
+        return s;
+      }
+      case TV::K_BIND: {  // as a statement (the key of a compound assignment, evaluated once): a declaration of the hidden slot
+        IStmt* s = mk_stmt(IStmt::Decl, v.line);
+        IExpr* e = expr(v.kids[0]);
+        if (!e) return nullptr;
+        s->exprs.push_back(e);
+        int var = bind_slot(v.slot);
+        if (var < 0) return nullptr;
+        s->vars.push_back(var);
         return s;
       }
       case TV::K_BREAK: return mk_stmt(IStmt::Break, v.line);
@@ -1159,6 +1324,10 @@ std::uint64_t merkle_unit(const Unit& U, const std::vector<Ty>& sig, const UnitM
       h = mix(mix(mix(h, static_cast<std::uint64_t>(d.kind)), static_cast<std::uint64_t>(d.idx)), static_cast<std::uint64_t>(d.callee) * 2 + (d.cell ? 1 : 0));
       h = mix_str(h, d.name);
     }
+    for (const MathRef& r : m.protos[i].maths) {
+      h = mix(mix(mix(h, static_cast<std::uint64_t>(r.kind)), static_cast<std::uint64_t>(r.idx)), static_cast<std::uint64_t>(r.op) * 2 + (r.cell ? 1 : 0));
+      h = mix_str(mix_str(h, r.name), r.field);
+    }
     h = mix(h, p->body ? merkle_stmt(p->body, all) : 0);
   }
   if (all) (*all)[at] = h;
@@ -1284,6 +1453,8 @@ struct Infer {
     return true;
   }
 
+  static Ty ty(const Inst& I, const IExpr* e) { return I.ety[static_cast<std::size_t>(e->id)]; }
+
   Ty ex(Inst& I, IExpr* e) {
     Ty t = ex_(I, e);
     I.ety[static_cast<std::size_t>(e->id)] = t;
@@ -1364,13 +1535,63 @@ struct Infer {
         return Y_Q;
       }
       case IExpr::Math: {
-        Ty a = ex(I, e->kids[0]);
-        if (a == Y_UNK) return Y_UNK;
-        if (a != Y_I && a != Y_F) {
-          bad(I, "a math function of something that is not an integer or a float");
+        bool known = true, all_i = true, all_f = true, any_n = false;
+        for (IExpr* k : e->kids) {
+          Ty t = ex(I, k);
+          if (t == Y_UNK) {
+            known = false;
+            continue;
+          }
+          if (!is_num(t)) {
+            bad(I, std::string("math.") + math_op_name(e->op) + " of something that is not a number");
+            return Y_UNK;
+          }
+          all_i = all_i && t == Y_I;
+          all_f = all_f && t == Y_F;
+          any_n = any_n || t == Y_N;
+        }
+        if (!known) return Y_UNK;
+        switch (e->op) {
+          case MO_ABS: return ty(I, e->kids[0]);  // abs keeps the kind
+          case MO_FLOOR: case MO_CEIL: case MO_TOINTEGER:
+            return Y_I;  // a float with no integer value (out of range, a nan; any fraction for tointeger) abandons the run
+          case MO_MIN: case MO_MAX: return all_i ? Y_I : all_f ? Y_F : Y_N;  // the result is one of the arguments, as it is
+          case MO_FMOD:
+            if (any_n) {
+              bad(I, "math.fmod of a number that is an integer or a float only at run time");
+              return Y_UNK;
+            }
+            return all_i ? Y_I : Y_F;
+          case MO_ULT:
+            if (all_i) return Y_B;
+            bad(I, "math.ult of something that is not an integer");
+            return Y_UNK;
+          default: return Y_F;  // sqrt, sin, cos, tan, asin, acos, atan, exp, log
+        }
+      }
+      case IExpr::Index: {  // an element of the array part: a number, whose kind the element says
+        Ty a = ex(I, e->kids[0]), b = ex(I, e->kids[1]);
+        if (a == Y_UNK || b == Y_UNK) return Y_UNK;
+        if (a != Y_T) {
+          bad(I, "an indexed value that is not a table");
           return Y_UNK;
         }
-        return e->op == 1 ? Y_F : a;  // sqrt gives a float, abs keeps the kind
+        if (b != Y_I) {
+          bad(I, "a table element at a key that is not an integer");
+          return Y_UNK;
+        }
+        return Y_N;
+      }
+      case IExpr::Coal: {  // `a ?? b`: a value is never nil, so the result is a; a call that returns nothing is nil, and the result b
+        Ty a = ex(I, e->kids[0]), b = ex(I, e->kids[1]);
+        if (a == Y_UNK) return Y_UNK;
+        if (is_val(a)) return a;
+        if (a != Y_V) {
+          bad(I, "the left operand of '??' has no value of a storable type");
+          return Y_UNK;
+        }
+        if (b == Y_UNK || !need_val(I, b, "the right operand of '??'")) return Y_UNK;
+        return b;
       }
       case IExpr::Cond: {  // `c ? a : b`: two numbers (an integer and a float make an N), or two booleans
         cond(I, e->kids[0]);
@@ -1387,7 +1608,7 @@ struct Infer {
         for (IExpr* k : e->kids) {
           Ty t = ex(I, k);
           if (t == Y_UNK) known = false;
-          else if (!need_val(I, t, "an argument")) known = false;
+          else if (t != Y_T && !need_val(I, t, "an argument")) known = false;  // (a table is passed on as it is: the callee reads it)
           sig.push_back(t);
         }
         if (!known) return Y_UNK;
@@ -1693,7 +1914,7 @@ struct Gen {
   }
 
   bool impure(const IExpr* e) {
-    if (e->k == IExpr::Call || e->k == IExpr::NCall) return true;
+    if (e->k == IExpr::Call || e->k == IExpr::NCall || e->k == IExpr::Index) return true;  // (an element read can abandon the run)
     if (count && e->site >= 0) return true;  // a global read that is counted: in its place, and not dropped
     if (e->k == IExpr::Arith) {
       if ((e->op == AR_MOD || e->op == AR_IDIV) && ty(e) != Y_F) {  // two integers at run time may divide by zero
@@ -1703,6 +1924,9 @@ struct Gen {
       if (is_bit(e->op) && (ty(e->kids[0]) == Y_N || ty(e->kids[1]) == Y_N)) return true;  // a float without an integer value
     } else if (e->k == IExpr::Unary && e->op == AR_BNOT && ty(e->kids[0]) == Y_N) {
       return true;
+    } else if (e->k == IExpr::Math) {  // the ones that can abandon the run
+      if ((e->op == MO_FLOOR || e->op == MO_CEIL || e->op == MO_TOINTEGER) && ty(e->kids[0]) != Y_I) return true;
+      if (e->op == MO_FMOD && ty(e) == Y_I) return true;
     }
     for (const IExpr* k : e->kids)
       if (impure(k)) return true;
@@ -1769,6 +1993,105 @@ struct Gen {
     return "((void)(" + s + "), 1)";
   }
 
+  // The read of a table element (IExpr::Index): the array part of the interpreter's Table, at the offsets of this build (the text of
+  // a unit that reads one depends on them, and so does its place in the cache). Key K of table T is arr[k - 1] for 1 <= k <= asize;
+  // an integer or a float there is the value, and anything else (a key outside the array part, a nil, a boolean, a string, a
+  // table: a hole, the hash part, a metatable's answer or an error in the interpreter) abandons the run. arr and asize are read at
+  // every access: a native the code calls may grow the table.
+  static std::string index_helper() {
+    const TableLayout& L = table_layout();
+    return "static nfcr_N nfct_idx(nfcr_Ctx* cx, nfcr_i64 t, nfcr_i64 k) {\n"
+           "  const unsigned char* tb = (const unsigned char*)t;\n"
+           "  nfcr_u64 i = (nfcr_u64)k - 1u;\n"
+           "  nfcr_N n;\n  n.w.i = 0;\n  n.f = 0;\n"
+           "  if (i >= (nfcr_u64)*(const unsigned*)(tb + " + num(L.asize) + ")) nfct_bail(cx);\n"
+           "  const unsigned char* e = *(const unsigned char* const*)(tb + " + num(L.arr) + ") + i * 16u;\n"
+           "  if (e[0] == " + num(T_INT) + ") n.w.i = *(const nfcr_i64*)(e + 8);\n"
+           "  else if (e[0] == " + num(T_FLT) + ") { n.w.d = *(const double*)(e + 8); n.f = 1; }\n"
+           "  else nfct_bail(cx);\n"
+           "  return n;\n}\n";
+  }
+
+  // A helper of the math operations, emitted once per unit and only when used (so a unit without them has the text it always had).
+  // The libm functions are called through pointers the C compiler cannot see through: it would fold `sin(0.5)` with its own correctly
+  // rounded result where the interpreter calls the library (as for pow).
+  std::string mh(const std::string& name) {
+    static const struct {
+      const char* name;
+      const char* text;
+    } defs[] = {
+        {"nfct_ffloor", "static nfcr_i64 nfct_ffloor(nfcr_Ctx* cx, double d) { nfcr_i64 r = 0; if (!nfcr_f2i(floor(d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_fceil", "static nfcr_i64 nfct_fceil(nfcr_Ctx* cx, double d) { nfcr_i64 r = 0; if (!nfcr_f2i(ceil(d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_nfloor", "static nfcr_i64 nfct_nfloor(nfcr_Ctx* cx, nfcr_N n) { nfcr_i64 r = n.w.i; if (n.f && !nfcr_f2i(floor(n.w.d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_nceil", "static nfcr_i64 nfct_nceil(nfcr_Ctx* cx, nfcr_N n) { nfcr_i64 r = n.w.i; if (n.f && !nfcr_f2i(ceil(n.w.d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_ftoint", "static nfcr_i64 nfct_ftoint(nfcr_Ctx* cx, double d) { nfcr_i64 r = 0; if (!nfcr_f2i(d, &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_nabs", "static nfcr_N nfct_nabs(nfcr_N n) { return n.f ? nfcr_nf(fabs(n.w.d)) : nfcr_ni(nfcr_iabs(n.w.i)); }\n"},
+        // math.min and math.max keep the first of two arguments that are not ordered (a nan, 0.0 and -0.0): `v < best ? v : best`
+        {"nfct_imin", "static nfcr_i64 nfct_imin(nfcr_i64 a, nfcr_i64 b) { return b < a ? b : a; }\n"},
+        {"nfct_imax", "static nfcr_i64 nfct_imax(nfcr_i64 a, nfcr_i64 b) { return a < b ? b : a; }\n"},
+        {"nfct_fmin", "static double nfct_fmin(double a, double b) { return b < a ? b : a; }\n"},
+        {"nfct_fmax", "static double nfct_fmax(double a, double b) { return a < b ? b : a; }\n"},
+        {"nfct_nmin", "static nfcr_N nfct_nmin(nfcr_N a, nfcr_N b) { return nfcr_nlt(b, a) ? b : a; }\n"},
+        {"nfct_nmax", "static nfcr_N nfct_nmax(nfcr_N a, nfcr_N b) { return nfcr_nlt(a, b) ? b : a; }\n"},
+        // math.fmod of two integers: C's remainder (it takes the sign of the dividend); a zero divisor is the interpreter's error
+        {"nfct_ifmod", "static nfcr_i64 nfct_ifmod(nfcr_Ctx* cx, nfcr_i64 a, nfcr_i64 b) { if ((nfcr_u64)b + 1u <= 1u) { if (b == 0) nfct_bail(cx); return 0; } return a % b; }\n"},
+        {"nfct_sin_p", "extern \"C\" double sin(double);\nstatic double (*volatile nfct_sin_p)(double) = sin;\n"},
+        {"nfct_cos_p", "extern \"C\" double cos(double);\nstatic double (*volatile nfct_cos_p)(double) = cos;\n"},
+        {"nfct_tan_p", "extern \"C\" double tan(double);\nstatic double (*volatile nfct_tan_p)(double) = tan;\n"},
+        {"nfct_asin_p", "extern \"C\" double asin(double);\nstatic double (*volatile nfct_asin_p)(double) = asin;\n"},
+        {"nfct_acos_p", "extern \"C\" double acos(double);\nstatic double (*volatile nfct_acos_p)(double) = acos;\n"},
+        {"nfct_exp_p", "extern \"C\" double exp(double);\nstatic double (*volatile nfct_exp_p)(double) = exp;\n"},
+        {"nfct_log_p", "extern \"C\" double log(double);\nstatic double (*volatile nfct_log_p)(double) = log;\n"},
+        {"nfct_atan2_p", "extern \"C\" double atan2(double, double);\nstatic double (*volatile nfct_atan2_p)(double, double) = atan2;\n"},
+        {"nfct_fmod_p", "static double (*volatile nfct_fmod_p)(double, double) = fmod;\n"},
+    };
+    std::string key = "0math:" + name;  // before the native helpers, in a fixed order
+    if (!nhelpers.count(key))
+      for (const auto& d : defs)
+        if (name == d.name) nhelpers[key] = d.text;
+    return name;
+  }
+
+  // A math library function as an operation (IExpr::Math), with the interpreter's results: nfcast_lib.cpp's m_floor and the others.
+  std::string math(IExpr* e) {
+    std::vector<std::string> o = operands(e->kids);
+    Ty ta = ty(e->kids[0]), rt = ty(e);
+    const std::string& a = o[0];
+    switch (e->op) {
+      case MO_SQRT: return "sqrt(" + D(a, ta) + ")";
+      case MO_ABS: return ta == Y_I ? "nfcr_iabs(" + a + ")" : ta == Y_N ? mh("nfct_nabs") + "(" + a + ")" : "fabs(" + a + ")";
+      case MO_FLOOR:
+      case MO_CEIL: {
+        bool fl = e->op == MO_FLOOR;
+        if (ta == Y_I) return a;
+        return mh(ta == Y_N ? (fl ? "nfct_nfloor" : "nfct_nceil") : (fl ? "nfct_ffloor" : "nfct_fceil")) + "(cx, " + a + ")";
+      }
+      case MO_TOINTEGER: return ta == Y_I ? a : ta == Y_N ? "nfct_ntoi(cx, " + a + ")" : mh("nfct_ftoint") + "(cx, " + a + ")";
+      case MO_MIN:
+      case MO_MAX: {
+        bool mn = e->op == MO_MIN;
+        std::string f = mh(rt == Y_I ? (mn ? "nfct_imin" : "nfct_imax") : rt == Y_F ? (mn ? "nfct_fmin" : "nfct_fmax") : (mn ? "nfct_nmin" : "nfct_nmax"));
+        std::string r = conv(o[0], ta, rt);
+        for (std::size_t i = 1; i < o.size(); ++i) r = f + "(" + r + ", " + conv(o[i], ty(e->kids[i]), rt) + ")";
+        return r;
+      }
+      case MO_FMOD: {
+        Ty tb = ty(e->kids[1]);
+        if (rt == Y_I) return mh("nfct_ifmod") + "(cx, " + a + ", " + o[1] + ")";
+        return mh("nfct_fmod_p") + "(" + D(a, ta) + ", " + D(o[1], tb) + ")";
+      }
+      case MO_ULT: return "((nfcr_u64)" + a + " < (nfcr_u64)" + o[1] + ")";
+      case MO_ATAN: return mh("nfct_atan2_p") + "(" + D(a, ta) + ", " + (o.size() > 1 ? D(o[1], ty(e->kids[1])) : std::string("1.0")) + ")";
+      case MO_SIN: return mh("nfct_sin_p") + "(" + D(a, ta) + ")";
+      case MO_COS: return mh("nfct_cos_p") + "(" + D(a, ta) + ")";
+      case MO_TAN: return mh("nfct_tan_p") + "(" + D(a, ta) + ")";
+      case MO_ASIN: return mh("nfct_asin_p") + "(" + D(a, ta) + ")";
+      case MO_ACOS: return mh("nfct_acos_p") + "(" + D(a, ta) + ")";
+      case MO_EXP: return mh("nfct_exp_p") + "(" + D(a, ta) + ")";
+      default: return mh("nfct_log_p") + "(" + D(a, ta) + ")";  // MO_LOG, one argument
+    }
+  }
+
   std::string ex(IExpr* e) {
     switch (e->k) {
       case IExpr::Const:
@@ -1821,11 +2144,16 @@ struct Gen {
           default: return "nfcr_shr(" + toi(a, ta) + ", " + toi(b, tb) + ")";
         }
       }
-      case IExpr::Math: {
-        std::string a = ex(e->kids[0]);
-        Ty ta = ty(e->kids[0]);
-        if (e->op == 1) return "sqrt(" + D(a, ta) + ")";
-        return ta == Y_I ? "nfcr_iabs(" + a + ")" : "fabs(" + a + ")";
+      case IExpr::Math: return math(e);
+      case IExpr::Index: {
+        std::vector<std::string> o = operands(e->kids);
+        if (!nhelpers.count("0idx")) nhelpers["0idx"] = index_helper();
+        return "nfct_idx(cx, " + o[0] + ", " + o[1] + ")";
+      }
+      case IExpr::Coal: {
+        if (ty(e->kids[0]) != Y_V) return ex(e->kids[0]);  // never nil: the right operand is not evaluated
+        cur += ex(e->kids[0]) + ";\n";  // a call that returns nothing: nil
+        return ex(e->kids[1]);
       }
       case IExpr::Unary: {
         if (e->op == OPX_NOT) return "(!" + cond(e->kids[0]) + ")";
@@ -2311,6 +2639,7 @@ struct Gen {
       std::string init = k >= 0 ? conv("p" + num(k), I.sig[static_cast<std::size_t>(k)], t) : zero(t);
       cur += std::string(ty_c(t)) + " " + vname(v) + " = " + init + ";\n";
     }
+    if (P.has_math) cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n";  // as in function()
     stmt(P.body);
     writeback();
     return head_osr() + " {\n" + cur + leave() + "return 0;\n}\n";
@@ -2355,6 +2684,8 @@ struct Gen {
       cur += std::string(ty_c(t)) + " " + vname(v) + " = " + init + ";\n";
     }
     cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n++cx->depth;\n";
+    // A math function is a native call in the interpreter, which reports a stack overflow at the depth limit: left to it.
+    if (P.has_math) cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n";
     std::size_t top = cur.size();  // after the depth is counted: a self tail call starts the body again without counting it
     top_used = false;
     tick(P.entry_site);
@@ -3099,6 +3430,7 @@ UnitMeta make_meta(const Unit& U) {
     for (const FreeVar& f : p->fvs) mp.fvs.push_back(MFree{f.kind, f.idx, f.name, f.ty, f.written, f.ty});
     for (const Dep& d : p->deps) mp.deps.push_back(MDep{d.kind, d.idx, d.name, d.callee, d.cell});
     mp.nats = p->nats;
+    mp.maths = p->maths;
     mp.nbase = p->nbase;
     if (tier_counts()) {
       for (const CountSite& c : p->sites) mp.counts.push_back(MProto::Count{c.line, c.pass, nullptr});
@@ -3204,6 +3536,11 @@ bool signature(const Value* args, int n, int nparams, std::vector<Ty>& sig) {
 // ================================================================================================================================
 // Reads the binding KIND/IDX/NAME as seen from CL (kind 2: the local in slot IDX of the frame FR, in a Cell if CELL).
 bool lookup(State& S, Closure* cl, Frame* fr, int kind, int idx, const std::string& name, bool cell, Value* out) {
+  if (kind == 3 || kind == 4) {  // the named vararg of the frame: its count, or one of its values (nil past the end)
+    if (!fr) return false;
+    *out = kind == 3 ? Value::integer(fr->nva) : idx >= 1 && idx <= fr->nva ? fr->va[idx - 1] : Value();
+    return true;
+  }
   if (kind == 2) {
     if (!fr || idx < 0) return false;
     const Value& sv = fr->base[idx];
@@ -3268,10 +3605,21 @@ bool bind(State& S, Closure* root, const UnitMeta& m, std::vector<Closure*>& clo
         return false;
       (*nats)[static_cast<std::size_t>(mp.nbase) + j] = v.native();
     }
+    for (const MathRef& r : mp.maths) {
+      Value v;
+      if (r.kind == 3) {  // `math.floor`: the global holds a table whose field is the function (a field that is there is read raw)
+        Value g = S.globals->get_str(S.str(r.name));
+        if (g.t != T_TAB) return false;
+        v = g.tab()->get_str(S.str(r.field));
+      } else if (!lookup(S, cl, p == 0 ? fr : nullptr, r.kind, r.idx, r.name, r.cell, &v)) {
+        return false;
+      }
+      if (native_math_op(v) != r.op) return false;
+    }
     for (std::size_t j = 0; j < mp.fvs.size(); ++j) {
       const MFree& f = mp.fvs[j];
       Value v;
-      if (!lookup(S, cl, nullptr, f.kind, f.idx, f.name, false, &v) || ty_of_tag(v.t) != f.ty) return false;
+      if (!lookup(S, cl, p == 0 ? fr : nullptr, f.kind, f.idx, f.name, false, &v) || ty_of_tag(v.t) != f.ty) return false;
       nfcr_W* w = &fv[2 * (static_cast<std::size_t>(mp.fvbase) + j)];
       if (f.ty == Y_F) w[0].d = v.d;
       else w[0].i = f.ty == Y_B ? (v.t == T_TRUE ? 1 : 0) : v.i;
@@ -3729,6 +4077,7 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
       case Y_I: x = Value::integer(out[2 * k].i); break;
       case Y_F: x = Value::number(out[2 * k].d); break;
       case Y_B: x = Value::boolean(out[2 * k].i != 0); break;
+      case Y_T: break;  // a table: the loop cannot assign the local, and the frame holds it
       default: x = out[2 * k + 1].i ? Value::number(out[2 * k].d) : Value::integer(out[2 * k].i); break;
     }
   }
@@ -3868,7 +4217,18 @@ int jit_enter(State& S, Frame& f, TierLoop* tl, TierLoopState& st) {
     pc.exit = T->prof_exit;
     T->prof_enter(pc.site);
   }
+  std::uint64_t bails = S.stats.jit_bailouts;
   int r = jit::run(f, *tl->jit, st, S.stats.jit_bailouts);
+  ++tl->jit_runs;
+  if ((r == jit::kRunGo || r == jit::kRunStop) && S.stats.jit_bailouts != bails) {  // (a call's mismatch is not a bailout)
+    if (++tl->jit_entry_finishes >= 4) {
+      tl->jit_blocked = true;  // this entry of the loop meets values the code was not made for: the interpreter has the rest of it
+      if (++tl->jit_finishes >= 8 && tl->jit_finishes * 4 > tl->jit_runs) {
+        tl->jit_refused = true;  // jit_take_over leaves the loop alone from now on; the code stays until the function goes
+        note(S.tier, "loop: the machine code is given up: %s", std::string("it was left at an operation in more than a quarter of its runs"));
+      }
+    }
+  }
   if (r == jit::kRunTierUp) {
     // The counter reached the threshold: the C tier is asked for the loop at this edge (tier_loop's OSR path, which counts edges
     // against next_try), and the interpreter runs the iteration ST names. Until a version is ready the machine code runs the loop, and
@@ -3889,12 +4249,16 @@ int jit_enter(State& S, Frame& f, TierLoop* tl, TierLoopState& st) {
 
 int jit_take_over(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bool edge) {
   TierState* T = S.tier;
-  if (!edge) tl->jit_blocked = false;  // a loop that is entered anew is tried again
+  if (!edge) {  // a loop that is entered anew is tried again
+    tl->jit_blocked = false;
+    tl->jit_entry_finishes = 0;
+  }
   if (tl->jit_blocked) return 0;
   // A loop node is an integer loop or a float loop, by the values its start and step have (NumForNode): code compiled for the other
   // kind does not run this entry, which the interpreter goes on with.
+  if (tl->jit_refused) return 0;
   if (tl->jit) return tl->jit->kind == st.kind ? jit_enter(S, f, tl, st) : 0;
-  if (tl->jit_refused || !edge) return 0;
+  if (!edge) return 0;
   if (++tl->jit_edges < T->opt.loop_threshold) return 0;
   std::string why;
   std::unique_ptr<jit::Code> c = jit::compile(loop, st.kind, f, why, T->opt.osr && !jit::count::enabled() ? T->opt.jit_tierup : 0);

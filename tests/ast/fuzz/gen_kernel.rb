@@ -11,6 +11,9 @@
 # The draws come from Rng (mruby-random's Random seeded by SEED), not from Python's random module, so the program for a given seed is not
 # the Python original's; the grammar and the order of the draws are the same. With no SEGMENTS argument the count of segments
 # is drawn, as in the original.
+# FUZZ_MATH=1 in the environment adds calls of the math library functions the tier runs as operations (floor, ceil, min, max, abs,
+# fmod, tointeger, sqrt, sin, cos, exp, log, atan), through upvalues of the chunk and as fields of `math`. It is off by default so
+# that a seed gives the program it always gave (the calls take draws).
 
 # Seeded draws: mruby-random's Random, seeded by SEED. The helpers keep the names the generator calls.
 class Rng
@@ -100,6 +103,39 @@ def vars_of(env, t)
   r
 end
 
+MATH = ENV['FUZZ_MATH'] == '1'
+
+# A math function by its name: an upvalue of the chunk (`mfloor`), or the field (`math.floor`).
+def mname(n)
+  RND.random < 0.3 ? 'math.' + n : 'm' + n
+end
+
+# A call of a math library function whose result is of type T (i or f) when its arguments are what the grammar says; a float beyond
+# the integers in floor, ceil and tointeger gives a float or nil instead, which the compiled code must leave to the interpreter.
+def math_expr(env, t, depth, self_fn)
+  g = lambda { |tt| gen_expr(env, tt, depth - 1, self_fn) }
+  k = RND.random
+  if t == 'i'
+    return format('%s(%s)', mname(RND.choice(['floor', 'ceil'])), g.call('f')) if k < 0.25
+    return format('%s(%s * 0.25)', mname(RND.choice(['floor', 'ceil'])), g.call('i')) if k < 0.35
+    return format('%s(%s, %s)', mname(RND.choice(['min', 'max'])), g.call('i'), g.call('i')) if k < 0.55
+    return format('%s(%s, %s, %s)', mname(RND.choice(['min', 'max'])), g.call('i'), g.call('i'), g.call('i')) if k < 0.65
+    return format('%s(%s)', mname('abs'), g.call('i')) if k < 0.75
+    if k < 0.9
+      d = RND.random < 0.6 ? RND.choice(['3', '7', '-2', '1', '-1']) : g.call('i')
+      return format('%s(%s, %s)', mname('fmod'), g.call('i'), d)
+    end
+    return format('%s(%s)', mname('tointeger'), g.call('i'))
+  end
+  return format('%s(%s, %s)', mname(RND.choice(['min', 'max'])), g.call('f'), g.call('f')) if k < 0.2
+  return format('%s(%s, %s)', mname(RND.choice(['min', 'max'])), g.call('i'), g.call('f')) if k < 0.28
+  return format('%s(%s)', mname('abs'), g.call('f')) if k < 0.36
+  return format('%s(%s, %s)', mname('fmod'), g.call(RND.choice(['f', 'i'])), g.call('f')) if k < 0.48
+  return format('%s(%s)', mname('sqrt'), g.call(RND.choice(['f', 'i']))) if k < 0.58
+  return format('%s(%s, %s)', mname('atan'), g.call('f'), g.call(RND.choice(['f', 'i']))) if k < 0.66
+  format('%s(%s)', mname(RND.choice(['sin', 'cos', 'exp', 'log', 'atan'])), g.call(RND.choice(['f', 'f', 'i'])))
+end
+
 def gen_expr(env, t, depth, self_fn = nil)
   # An expression of static type T (i, f, b, or n: an integer or a float, as it falls).
   if t == 'n'
@@ -109,6 +145,7 @@ def gen_expr(env, t, depth, self_fn = nil)
       return RND.choice(vs) unless vs.empty?
     end
   end
+  return math_expr(env, t, depth, self_fn) if MATH && t != 'b' && depth > 0 && RND.random < 0.22
   leaf = depth <= 0 || RND.random < 0.18
   if t == 'b'
     if leaf
@@ -508,6 +545,10 @@ def mutate_ups
 end
 
 out = ['local function show(...) print(...) end', 'local u1, u2, u3 = 7, 2.5, true', 'g1, g2 = 5, 0.5']
+if MATH
+  out << 'local mfloor, mceil, mmin, mmax, mabs, mfmod, mtointeger = math.floor, math.ceil, math.min, math.max, math.abs, math.fmod, math.tointeger'
+  out << 'local msqrt, msin, mcos, mexp, mlog, matan = math.sqrt, math.sin, math.cos, math.exp, math.log, math.atan'
+end
 NFUNCS.times do |i|
   f, text = gen_func(i)
   text = text.sub('local function', 'function') if RND.random < 0.3  # a global function: called through the globals table
