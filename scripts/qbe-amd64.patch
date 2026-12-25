@@ -142,28 +142,119 @@
 +				emitf("sub%k %1, %=", &i, e);
 +				break;
 +			}
-@@ -1091 +1177 @@
+@@ -996,0 +1083,2 @@
++		if (e->fn->widevec)
++			fputs("\tvzeroupper\n", e->f);	/* the callee's SSE code must not meet ymm registers in use */
+@@ -1079,0 +1168,69 @@
++/* A function with 256-bit vectors (fn->widevec) has all its SSE instructions in their VEX forms. A legacy SSE
++ * instruction that runs while the upper halves of the ymm registers are in use costs a change of state each way on
++ * the processors that track it (some 70 cycles), and the loops' scalar code (the folds of the sums, the constants,
++ * the tails) sits between the 256-bit instructions. The function is emitted to a temporary file and its lines are
++ * rewritten: "op a, x" becomes "vop a, x" for the moves, the compares and the conversions to integers, and
++ * "vop a, x, x" for the ones that change their destination. Lines it does not know (inline assembler) stay. */
++static int
++vexin(char *m, size_t n, char *set)
++{
++	char *p;
++
++	/* set: the mnemonics, each between spaces; one ending in * matches as a prefix */
++	for (p=set; (p=strchr(p, ' ')) && p[1]; ) {
++		char *q = strchr(++p, ' ');
++		size_t l = q - p;
++
++		if (p[l-1] == '*' ? n >= l-1 && strncmp(m, p, l-1) == 0 : n == l && strncmp(m, p, l) == 0)
++			return 1;
++	}
++	return 0;
++}
++
++static void
++vexline(char *ln, FILE *f)
++{
++	static char two[] = " movaps movups movapd movupd movdqa movdqu movd movq pshufd ucomiss ucomisd comiss comisd"
++		" cvtdq2pd cvtdq2ps cvtps2dq cvttps2dq cvtps2pd sqrtps sqrtpd movmskps movmskpd pmovmskb"
++		" cvttss2si* cvttsd2si* cvtss2si* cvtsd2si* ";
++	static char narrow[] = " cvttpd2dq cvtpd2dq cvtpd2ps ";	/* (a memory operand has to say that it is 128 bits) */
++	static char mov[] = " movss movsd movlps movhps movlpd movhpd ";
++	static char three[] = " addss addsd subss subsd mulss mulsd divss divsd minss minsd maxss maxsd sqrtss sqrtsd"
++		" addps addpd subps subpd mulps mulpd divps divpd minps minpd maxps maxpd andps andpd andnps andnpd"
++		" orps orpd xorps xorpd shufps shufpd unpcklps unpckhps unpcklpd unpckhpd cmpps cmppd cmpss cmpsd"
++		" cvtsd2ss cvtss2sd cvtsi2ss* cvtsi2sd* movhlps movlhps paddb paddw paddd paddq psubb psubw psubd psubq"
++		" pand pandn por pxor pmuludq pmulld pmullw pcmpeqb pcmpeqw pcmpeqd pcmpgtb pcmpgtw pcmpgtd punpcklbw"
++		" punpcklwd punpckldq punpcklqdq punpckhbw punpckhwd punpckhdq punpckhqdq psllw pslld psllq psrlw psrld"
++		" psrlq psraw psrad pslldq psrldq ";
++	char *m, *e, *a, *d, *nl;
++	size_t n;
++	int k;
++
++	m = ln + 1;
++	e = ln[0] == '\t' ? strchr(m, ' ') : 0;
++	if (!e || !strstr(e, "%xmm") || !(nl = strchr(e, '\n')))
++		goto Keep;
++	n = e - m;
++	a = e + 1;
++	d = strrchr(a, ',');
++	if (!d)
++		goto Keep;
++	for (d++; *d == ' '; d++)
++		;
++	k = vexin(m, n, two) ? 2 : vexin(m, n, narrow) ? 1 : vexin(m, n, three) ? 3 : vexin(m, n, mov) ? 4 : 0;
++	if (k == 4)	/* between two registers, and to a register's half, the rest of the destination stays */
++		k = strncmp(d, "%xmm", 4) == 0 && (strncmp(a, "%xmm", 4) == 0 || m[3] == 'l' || m[3] == 'h') ? 3 : 2;
++	if (k == 0 || (k == 3 && strncmp(d, "%xmm", 4) != 0))
++		goto Keep;
++	*nl = 0;
++	if (k == 3)
++		fprintf(f, "\tv%.*s %s, %s\n", (int)n, m, a, d);
++	else
++		fprintf(f, "\tv%.*s%s %s\n", (int)n, m, k == 1 && *a != '%' ? "x" : "", a);
++	return;
++Keep:
++	fputs(ln, f);
++}
++
++static void sysv_emitfn(Fn *, FILE *);
++
+@@ -1082,0 +1240,17 @@
++	char ln[1024];
++	FILE *t;
++
++	if (!fn->widevec || !(t = tmpfile())) {
++		sysv_emitfn(fn, f);
++		return;
++	}
++	sysv_emitfn(fn, t);
++	rewind(t);
++	while (fgets(ln, sizeof ln, t))
++		vexline(ln, f);
++	fclose(t);
++}
++
++static void
++sysv_emitfn(Fn *fn, FILE *f)
++{
+@@ -1091 +1265 @@
 -	int *r, c, o, n, lbl, unw;
 +	int *r, c, o, n, lbl, unw, guard;
-@@ -1104 +1190,5 @@
+@@ -1104 +1278,5 @@
 -	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp) {
 +	/* The stack guard (-G): the 16 bytes above every slot (slot offsets count from the top) hold the thread's guard
 +	   word, %fs:40 in glibc and musl. An overflow of a local that reaches the saved %rbp and the return address
 +	   changes it first. */
 +	guard = guardframe(fn);
 +	if (!fn->leaf || fn->vararg || fn->dynalloc || nofp || guard) {
-@@ -1113,0 +1204,2 @@
+@@ -1113,0 +1292,2 @@
 +	if (guard)	/* %r11: no argument and no result is in it */
 +		fprintf(f, "\tmovq %%fs:40, %%r11\n\tmovq %%r11, %d(%%rbp)\n", fn->vararg ? -184 : -8);
-@@ -1149 +1241 @@
+@@ -1149 +1329 @@
 -		last = b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
 +		last = !guard && b->tail && b->jmp.type == Jret0 && b->nins && b->ins[b->nins-1].op == Ocall
-@@ -1150,0 +1243 @@
+@@ -1150,0 +1331 @@
 +		e->zext = 0;
-@@ -1156,0 +1250,2 @@
+@@ -1156,0 +1338,2 @@
 +			if (zextreg(i, e))
 +				continue;
-@@ -1167,0 +1263,11 @@
+@@ -1167,0 +1351,11 @@
 +			if (guard)
 +				fprintf(f,
 +					"\tmovq %d(%%rbp), %%r11\n"
@@ -175,10 +266,10 @@
 +					"%ssg%d:\n",
 +					fn->vararg ? -184 : -8, T.asloc, id0+b->id,
 +					pic ? "@plt" : "", T.asloc, id0+b->id);
-@@ -1293 +1399 @@
+@@ -1293 +1487 @@
 -	uint64_t gsz, o;
 +	uint64_t gsz, o, seh = 240;
-@@ -1334 +1440,7 @@
+@@ -1334 +1528,7 @@
 -		fputs("\t.seh_stackalloc 240\n\t.seh_setframe %rbp, 240\n", f);
 +		{
 +			/* no more than the frame has: the unwinder wants the frames in their order */
@@ -187,15 +278,15 @@
 +				fprintf(f, "\t.seh_stackalloc %"PRIu64"\n", seh);
 +			fprintf(f, "\t.seh_setframe %%rbp, %"PRIu64"\n", seh);
 +		}
-@@ -1341 +1453 @@
+@@ -1341 +1541 @@
 -				fprintf(f, "\t.seh_savereg %%%s, %"PRIu64"\n", rname[*r][0], 240 - o);
 +				fprintf(f, "\t.seh_savereg %%%s, %"PRIu64"\n", rname[*r][0], seh - o);
-@@ -1348 +1460 @@
+@@ -1348 +1548 @@
 -			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xmm[n], 240 - o);
 +			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xmm[n], seh - o);
-@@ -1358,0 +1471 @@
+@@ -1358,0 +1559 @@
 +		e->zext = 0;
-@@ -1362,0 +1476,2 @@
+@@ -1362,0 +1564,2 @@
 +			if (zextreg(i, e))
 +				continue;
 --- a/amd64/isel.c

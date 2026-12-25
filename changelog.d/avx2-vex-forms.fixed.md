@@ -1,0 +1,1 @@
+- Path B `--avx2`: a function with 256-bit vector loops has all its SSE instructions in their VEX forms, and a `vzeroupper` before each call. The legacy forms between the 256-bit instructions (the folds of the sums, constants, the scalar tails) cost a change of state each way: a dot product of 1024 floats took 1.5 s where the SSE build took 0.5 s, and now takes 0.27 s.
