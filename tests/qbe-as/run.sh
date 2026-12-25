@@ -1,8 +1,8 @@
 #!/bin/bash
 # tools/qbe-as, the x86-64 (Linux, Windows and macOS), i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
 # and cases-*/, code paddings of every length, random sources, tests/il through tools/pathb-cg and Path B's output; what it must refuse; the
-# library; the encoder without text (encode-*.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
-# build/qbe. The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
+# library; the encoder without text (encode-*.cpp); and the driver, which uses it unless NFCXX_PATHB_AS=gas. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh).
+# The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
 # is run, aarch64-linux-gnu-gcc and qemu-aarch64), and the riscv64 part the same for riscv64. The macOS part needs LLVM's clang 18, for any host
 # (another version may choose other encodings).
 #   tests/qbe-as/run.sh   (QBE_AS_FUZZ: random sources, default 1000; QBE_AS_SEED; JOBS)
