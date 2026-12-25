@@ -144,6 +144,11 @@ inline nfcxx_omp_hidden **nfcxx_omp_hiddens(void)
   return &list;
 }
 
+/* A function defined between `begin declare variant` and its end: it has the name fresh, and is a variant of the function base. */
+typedef struct nfcxx_omp_pair { void *base, *to; struct nfcxx_omp_pair *next; } nfcxx_omp_pair;      /* an instance, and the variant's (NULL: none) */
+typedef struct nfcxx_omp_between { char *base, *fresh, *match; int generic, special, len; unsigned long seq; nfcxx_omp_pair *pairs; struct nfcxx_omp_between *next; } nfcxx_omp_between;
+inline nfcxx_omp_between **nfcxx_omp_betweens(void) { static nfcxx_omp_between *list; return &list; }
+
 /* A `declare variant` that stands before a function (each instance of a template is one). settled: for an instance, its text with the
    conditions as numbers. to: the variant, when the front end has found it (nfcxx_omp_undefined_variants). */
 typedef struct nfcxx_omp_varied { void *routine, *to; unsigned long seq; char *text, *settled; int done; struct nfcxx_omp_varied *next; } nfcxx_omp_varied;
@@ -152,7 +157,15 @@ inline void nfcxx_omp_varies(void *routine, unsigned long seq, const char *text)
 {
   nfcxx_omp_varied *x;
   size_t n = text != NULL ? strlen(text) : 0;
+  nfcxx_omp_between *b;
   if (routine == NULL || text == NULL || strncmp(text, "omp", 3) != 0 || strstr(text, "variant") == NULL) return;
+  for (b = *nfcxx_omp_betweens(); b != NULL; b = b->next) {      /* an explicit specialization between such lines (nfcxx_omp_between_lines) */
+    const char *at = b->special ? strstr(text, b->fresh) : NULL;
+    if (at == NULL || at[strlen(b->fresh)] != ')') continue;
+    if (b->pairs == NULL && (b->pairs = (nfcxx_omp_pair *)calloc(1, sizeof *b->pairs)) == NULL) abort();
+    b->pairs->base = routine;
+    return;
+  }
   for (x = *nfcxx_omp_varieds(); x != NULL; x = x->next) if (x->routine == routine && x->seq == seq) return;
   if ((x = (nfcxx_omp_varied *)calloc(1, sizeof *x)) == NULL || (x->text = (char *)calloc(1, n + 1)) == NULL) abort();
   memcpy(x->text, text, n);
@@ -161,11 +174,6 @@ inline void nfcxx_omp_varies(void *routine, unsigned long seq, const char *text)
   x->next = *nfcxx_omp_varieds();
   *nfcxx_omp_varieds() = x;
 }
-
-/* A function defined between `begin declare variant` and its end: it has the name fresh, and is a variant of the function base. */
-typedef struct nfcxx_omp_pair { void *base, *to; struct nfcxx_omp_pair *next; } nfcxx_omp_pair;      /* an instance, and the variant's (NULL: none) */
-typedef struct nfcxx_omp_between { char *base, *fresh, *match; int generic; nfcxx_omp_pair *pairs; struct nfcxx_omp_between *next; } nfcxx_omp_between;
-inline nfcxx_omp_between **nfcxx_omp_betweens(void) { static nfcxx_omp_between *list; return &list; }
 
 inline const char *nfcxx_omp_op_name(const char *op)
 {
@@ -1078,14 +1086,54 @@ static void nfcxx_omp_find_isas(void)
   nfcxx_omp_isas() = isas;
 }
 
+static int nfcxx_omp_in_instance(void)      /* of a class template, whose tokens are read again for each one */
+{
+  int n;
+  for (n = depth_scope_stack; n > 0; n--)
+    if (scope_stack[n].kind == (a_scope_kind)sck_template_declaration || scope_stack[n].kind == (a_scope_kind)sck_template_instantiation) return 1;
+  return 0;
+}
+
 /* `begin declare variant match(SELECTOR)`: the declarations up to `end declare variant` are left out when the selector cannot match. Else
    the functions defined there get names of their own. 1 when that was done. */
+static void nfcxx_omp_between_name(a_token_cache *out, const char *fresh, const a_cached_token &was, a_source_position *pos)
+{
+  a_token_cache one;
+  nfcxx_omp_tokens(&one, fresh, pos);
+  a_cached_token token(*one[0]);
+  token.set_seq_number(was.get_starting_seq_number());      /* the front end finds a template's body by these numbers, which go up */
+  token.set_source_position(*was.get_source_position());
+  out->append_token(token);
+}
+/* The end of the name of such a function: from where it stands and its selector. A header's have the same names in each file that has the
+   header, and no two others have the same one: the linker keeps one of the functions of a name that are inline or made from a template. */
+static void nfcxx_omp_between_place(char *out, size_t size, const a_source_position *pos, const char *match, int index)
+{
+  a_const_char *name = NULL, *full = NULL;
+  a_line_number line = 0;
+  a_boolean at_end;
+  char at[80];
+  const char *part[3];
+  unsigned long long h = 14695981039346656037ull;
+  int i;
+  (void)conv_seq_to_file_and_line(pos->seq, &name, &full, &line, &at_end);
+  snprintf(at, sizeof at, "|%lu|%lu|%d|", (unsigned long)line, (unsigned long)pos->column, index);
+  part[0] = full != NULL ? full : name != NULL ? name : "";
+  part[1] = at;
+  part[2] = match;
+  for (i = 0; i < 3; i++) {
+    const char *c;
+    for (c = part[i]; *c != '\0'; c++) h = (h ^ (unsigned char)*c) * 1099511628211ull;
+  }
+  snprintf(out, size, "__nfcxx_ompv%016llx", h);
+}
 static int nfcxx_omp_between_lines(a_pending_pragma *ppp)
 {
   static int count;
   const char *p = ppp->pragma_text;
   char *match, *traits;
   long score;
+  int again = nfcxx_omp_in_instance() || is_template_dependent_context(), special = 0, args = 0, known;
   int k, i, n, done = 0, start, depth, name = -1, bad = 0, put = 0, tmpl = 0, type = 0, op = 0;
   int member = scope_stack_top().kind == (a_scope_kind)sck_class_struct_union;
   a_symbol_header_ptr own = member && scope_stack_top().assoc_type != NULL ? symbol_for(scope_stack_top().assoc_type)->header : NULL;
@@ -1110,7 +1158,8 @@ static int nfcxx_omp_between_lines(a_pending_pragma *ppp)
     (void)get_token_to_be_cached();
   }
   n = (int)in.length();
-  snprintf(num, sizeof num, "struct __nfcxx_omp_none%d;", count++);
+  if (again) snprintf(num, sizeof num, "static_assert(true, \"\");");      /* (the front end looks for the types of a template in its instances) */
+  else snprintf(num, sizeof num, "struct __nfcxx_omp_none%d;", count++);
   nfcxx_omp_tokens(&out, num, &pos);      /* so that something follows the lines before it */
   if (done) {
     a_pending_pragma_list left;
@@ -1125,12 +1174,24 @@ static int nfcxx_omp_between_lines(a_pending_pragma *ppp)
     curr_token_pragmas->clear();
     for (a_shared_pending_pragma &spp : left) curr_token_pragmas->push_back(spp);
   }
-  for (i = start = 0; k > 0 && i < n; i++) {
+  /* an instance of a class template: its functions have no bodies here, so the ones that had one are known from the template */
+  for (i = 0; again && k > 0 && i < n; i++) {
+    nfcxx_omp_between *b = NULL;
+    if (!in[(size_t)i]->is_pragma())
+      for (b = *nfcxx_omp_betweens(); b != NULL && (b->seq == 0 || b->seq != (unsigned long)in[(size_t)i]->get_starting_seq_number()); b = b->next) ;
+    if (b == NULL) continue;
+    for (; put < i; put++) out.append_token(in[(size_t)put]);
+    nfcxx_omp_between_name(&out, b->fresh, *in[(size_t)i], &pos);
+    put = i + b->len;
+  }
+  known = put > 0;
+  for (i = start = 0; k > 0 && !known && i < n; i++) {
     a_token_kind t = in[(size_t)i]->get_kind();
     if (in[(size_t)i]->is_pragma()) continue;
-    if (t == tok_semicolon || t == tok_rbrace) { start = i + 1; name = -1; bad = tmpl = type = op = 0; continue; }
+    if (t == tok_semicolon || t == tok_rbrace) { start = i + 1; name = -1; bad = tmpl = type = op = special = args = 0; continue; }
     if (t == tok_template) {      /* its parameters */
       tmpl = 1;
+      if (i + 2 < n && in[(size_t)i + 1]->get_kind() == tok_lt && in[(size_t)i + 2]->get_kind() == tok_gt) special = i + 3;
       for (depth = 0, k2 = 0, i++; i < n; i++) {
         a_token_kind u = in[(size_t)i]->get_kind();
         if (u == tok_lparen) k2++;
@@ -1142,13 +1203,32 @@ static int nfcxx_omp_between_lines(a_pending_pragma *ppp)
       continue;
     }
     if (t == tok_class || t == tok_struct || t == tok_union || t == tok_enum) type = 1;
-    if (t == tok_virtual || t == tok_friend || t == tok_compl || t == tok_requires) bad = 1;
+    if (t == tok_virtual || (t == tok_friend && (tmpl || again)) || t == tok_compl || t == tok_requires) bad = 1;
     if (t == tok_operator && name < 0) {
       name = i++;
       for (op = i; i < n && (in[(size_t)i]->get_kind() != tok_lparen || i == op); i++)
         if (in[(size_t)i]->get_kind() == tok_identifier || is_keyword_token(in[(size_t)i]->get_kind())) bad = 1;      /* a conversion, new */
       if (op < i && in[(size_t)op]->get_kind() == tok_lparen && i < op + 2) i = op + 2;      /* operator() */
       op = i--;                        /* the end of its name */
+      continue;
+    }
+    if (name < 0 && special > 0 && t == tok_identifier && i + 1 < n && in[(size_t)i + 1]->get_kind() == tok_lt) {      /* f<1>(...); a class in the type has no `(` after it */
+      for (depth = k2 = 0, args = i + 1; args < n; args++) {
+        a_token_kind u = in[(size_t)args]->get_kind();
+        if (u == tok_lparen) k2++;
+        else if (u == tok_rparen) k2--;
+        else if (k2 == 0 && u == tok_lt) depth++;
+        else if (k2 == 0 && u == tok_gt && --depth <= 0) break;
+        else if (k2 == 0 && u == tok_shift_right && (depth -= 2) <= 0) break;
+      }
+      if (args + 1 < n && in[(size_t)args + 1]->get_kind() == tok_lparen) {
+        name = i;
+        if (in[(size_t)i - 1]->get_kind() == tok_colon_colon) bad = 1;
+        i = args;
+      } else {
+        i = args;
+        args = 0;
+      }
       continue;
     }
     if (name < 0 && t == tok_identifier && i + 1 < n && in[(size_t)i + 1]->get_kind() == tok_lparen) {
@@ -1165,33 +1245,82 @@ static int nfcxx_omp_between_lines(a_pending_pragma *ppp)
       continue;
     }
     if (t != tok_lbrace) continue;
-    if (start < i && in[(size_t)start]->get_kind() == tok_namespace) { start = i + 1; name = -1; bad = tmpl = type = op = 0; continue; }
+    if (start < i && in[(size_t)start]->get_kind() == tok_namespace) { start = i + 1; name = -1; bad = tmpl = type = op = special = args = 0; continue; }
     if (start < i && in[(size_t)start]->get_kind() == tok_extern && i == start + 2) { start = i + 1; name = -1; bad = tmpl = type = op = 0; continue; }
-    if (tmpl && name < 0 && !type) bad = 1;      /* template <> int f<1>(int) */
+    if (tmpl && name < 0 && !type) bad = 1;
+    if (special > 0 && (type || member || op != 0)) bad = 1;
     if (bad) break;
     if (name >= 0) {
       nfcxx_omp_between *b = (nfcxx_omp_between *)calloc(1, sizeof *b);
       a_symbol_header_ptr h = op == 0 ? in[(size_t)name]->get_symbol_locator()->symbol_header : NULL;
       if (b == NULL) abort();
-      snprintf(num, sizeof num, "__nfcxx_ompv%d", count++);
+      nfcxx_omp_between_place(num, sizeof num, in[(size_t)name]->get_source_position(), match, name);
       if (h != NULL) b->base = nfcxx_omp_trim(h->identifier, h->identifier + h->identifier_length);
       else for (b->base = nfcxx_omp_cat("operator", (char *)NULL), depth = name + 1; depth < op; depth++) b->base = nfcxx_omp_cat(b->base, token_names[in[(size_t)depth]->get_kind()], (char *)NULL);
       b->fresh = nfcxx_omp_cat(h != NULL ? b->base : "__nfcxx_omp_op", num, (char *)NULL);
-      b->generic = tmpl;
+      if (again) b->seq = (unsigned long)in[(size_t)name]->get_starting_seq_number();
+      b->generic = (tmpl && special == 0) || again;
       b->match = match;
-      b->next = *nfcxx_omp_betweens();
-      *nfcxx_omp_betweens() = b;
+      {
+        nfcxx_omp_between *had = NULL;
+        if (again) for (had = *nfcxx_omp_betweens(); had != NULL && had->seq != b->seq; had = had->next) ;
+        if (had == NULL) {      /* a macro has several at one place */
+          char *first = b->fresh;
+          int same = 1;
+          for (;;) {
+            for (had = *nfcxx_omp_betweens(); had != NULL && strcmp(had->fresh, b->fresh) != 0; had = had->next) ;
+            if (had == NULL) break;
+            snprintf(num, sizeof num, "_%d", ++same);
+            b->fresh = nfcxx_omp_cat(first, num, (char *)NULL);
+          }
+        } else b->fresh = had->fresh;
+        b->special = special > 0;
+        b->len = op != 0 ? op - name : 1;
+        if (had == NULL) {
+          b->next = *nfcxx_omp_betweens();
+          *nfcxx_omp_betweens() = b;
+        }
+      }
+      for (; put < start; put++) out.append_token(in[(size_t)put]);
+      if (special > 0) {      /* template <> int f<1>(int) { ... }: a function, and the specialization again, with a line of its own */
+        nfcxx_omp_tokens(&out, "__attribute__((__unused__))", &pos);
+        for (depth = special; depth < name; depth++) out.append_token(in[(size_t)depth]);
+        nfcxx_omp_tokens(&out, b->fresh, &pos);
+        for (depth = args > 0 ? args + 1 : name + 1; depth < i; depth++) out.append_token(in[(size_t)depth]);
+        for (k2 = 0, depth = i; depth < n; depth++) {
+          a_token_kind u = in[(size_t)depth]->get_kind();
+          out.append_token(in[(size_t)depth]);
+          if (u == tok_lbrace) k2++;
+          else if (u == tok_rbrace && --k2 == 0) break;
+        }
+        for (; put <= (args > 0 ? args : name); put++) out.append_token(in[(size_t)put]);
+        {      /* the line is on the `(` */
+          a_shared_pending_pragma line(pragma_description_for_pragma_kind[(int)pk_unrecognized]);
+          a_pending_pragma_list was(*curr_token_pragmas);
+          line->id_position = line->pragma_position = pos;
+          line->is_function_style_pragma = TRUE;
+          line->pragma_text = copy_string_to_region(file_scope_region_number, nfcxx_omp_cat("omp declare variant(", b->fresh, ") match(", match, ")", (char *)NULL));
+          curr_token_pragmas->clear();
+          curr_token_pragmas->push_back(line);
+          a_token_cache one;
+          cache_curr_token(&one);      /* the line, then the token */
+          if (one.length() > 1) out.append_token(one[0]);
+          curr_token_pragmas->clear();
+          for (a_shared_pending_pragma &spp : was) curr_token_pragmas->push_back(spp);
+        }
+        for (; put < i; put++) out.append_token(in[(size_t)put]);
+        nfcxx_omp_tokens(&out, ";", &pos);
+        put = depth + 1;
+        i = depth;
+        start = i + 1;
+        name = -1;
+        tmpl = type = op = special = args = 0;
+        continue;
+      }
       for (; put < start; put++) out.append_token(in[(size_t)put]);
       if (!tmpl && !member) nfcxx_omp_tokens(&out, "__attribute__((__unused__))", &pos);      /* no message when nothing calls it */
       for (; put < name; put++) out.append_token(in[(size_t)put]);
-      {
-        a_token_cache one;
-        nfcxx_omp_tokens(&one, b->fresh, &pos);
-        a_cached_token token(*one[0]);
-        token.set_seq_number(in[(size_t)name]->get_starting_seq_number());      /* the front end finds a template's body by these numbers, which go up */
-        token.set_source_position(*in[(size_t)name]->get_source_position());
-        out.append_token(token);
-      }
+      nfcxx_omp_between_name(&out, b->fresh, *in[(size_t)name], &pos);
       put = op != 0 ? op : put + 1;
     }
     for (depth = 0; i < n; i++) {
@@ -1201,7 +1330,7 @@ static int nfcxx_omp_between_lines(a_pending_pragma *ppp)
     }
     start = i + 1;
     name = -1;
-    tmpl = type = op = 0;
+    tmpl = type = op = special = args = 0;
   }
   if (k > 0 || !done) for (; put < n; put++) out.append_token(in[(size_t)put]);
   rescan_cached_tokens(&out);
@@ -1230,14 +1359,6 @@ static int nfcxx_omp_no_directive(a_pending_pragma *ppp)
   return 1;
 }
 
-static int nfcxx_omp_in_instance(void)      /* of a class template, whose tokens are read again for each one */
-{
-  int n;
-  for (n = depth_scope_stack; n > 0; n--)
-    if (scope_stack[n].kind == (a_scope_kind)sck_template_declaration || scope_stack[n].kind == (a_scope_kind)sck_template_instantiation) return 1;
-  return 0;
-}
-
 /* A pragma at the start of a declaration or statement: 1 when it was a `declare reduction`, whose functions are declared here now. */
 static int nfcxx_omp_declares(a_pending_pragma *ppp)
 {
@@ -1260,7 +1381,7 @@ static int nfcxx_omp_declares(a_pending_pragma *ppp)
   if (depth_innermost_function_scope == NO_SCOPE_NUMBER) { nfcxx_omp_thread_vars(ppp); nfcxx_omp_align_vars(ppp); }
   if (kind == (a_scope_kind)sck_file && nfcxx_omp_error(ppp->pragma_text, &ppp->id_position)) return 1;
   if ((kind == (a_scope_kind)sck_file || kind == (a_scope_kind)sck_namespace ||
-       (kind == (a_scope_kind)sck_class_struct_union && !is_template_dependent_context() && !nfcxx_omp_in_instance())) && nfcxx_omp_between_lines(ppp)) return 1;
+       kind == (a_scope_kind)sck_class_struct_union) && nfcxx_omp_between_lines(ppp)) return 1;
   if (block || !nfcxx_omp_reduction_parts(ppp->pragma_text, &op, &types, &comb, &init)) return 0;      /* a block's: nfcxx_omp_prepare */
   t = nfcxx_omp_reduction_text(ppp->pragma_text, C_mode(), kind != (a_scope_kind)sck_class_struct_union);
   for (n = 0; t[n] != '\0'; n++) if (t[n] == '\n') t[n] = ' ';
@@ -2085,7 +2206,7 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
         q = e;
         if (*q != ',') break;
       }
-    } else if (nfcxx_omp_in(w, "|num_threads|priority|device|filter|thread_limit|collapse|ordered|grainsize|num_tasks|num_teams|if|final|novariants|nocontext|")) {
+    } else if (nfcxx_omp_in(w, "|priority|device|filter|thread_limit|collapse|ordered|grainsize|num_tasks|num_teams|if|final|novariants|nocontext|")) {
       q = nfcxx_omp_upto(a, ":?", 0);
       if (*q == ':') { if (strcmp(w, "num_teams") == 0) nfcxx_omp_value("E:", nfcxx_omp_trim(a, q)); a = q + 1; }
       nfcxx_omp_value(strcmp(w, "if") == 0 || strcmp(w, "final") == 0 || w[0] == 'n' && w[1] == 'o' ? "I:" : "E:", nfcxx_omp_trim(a, b));
@@ -2097,7 +2218,8 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
         if (strcmp(k, "monotonic") == 0 || strcmp(k, "nonmonotonic") == 0) { a = q + 1; q = nfcxx_omp_upto(a, ",", 0); }
         if (*q == ',') nfcxx_omp_value("E:", nfcxx_omp_trim(q + 1, b));
       }
-    } else if (nfcxx_omp_in(w, "|sizes|partial|counts|")) {
+    } else if (nfcxx_omp_in(w, "|num_threads|sizes|partial|counts|")) {
+      if (strcmp(w, "num_threads") == 0 && *(q = nfcxx_omp_upto(a, ":?,", 0)) == ':') a = q + 1;
       for (q = a; q < b; q = *q == ',' ? q + 1 : b) {
         const char *e = nfcxx_omp_upto(q, ",", 0);
         char *item = nfcxx_omp_trim(q, e);
@@ -3123,6 +3245,7 @@ static int nfcxx_omp_same_template(a_symbol_ptr x, a_symbol_ptr y)
 {
   a_template_instance_ptr i = x != NULL && is_simple_function_symbol(x) ? x->variant.routine.instance_ptr : NULL;
   a_template_instance_ptr j = is_simple_function_symbol(y) ? y->variant.routine.instance_ptr : NULL;
+  if (i != NULL && j != NULL && !symbol_is(i->template_sym, sk_function_template) && !symbol_is(j->template_sym, sk_function_template)) return 1;      /* members of one instance of a class */
   if (i == NULL || j == NULL || !symbol_is(i->template_sym, sk_function_template) || !symbol_is(j->template_sym, sk_function_template)) return 0;
   return identical_types(i->template_sym->variant.template_info->variant.function.routine->type, j->template_sym->variant.template_info->variant.function.routine->type);
 }
@@ -3144,7 +3267,7 @@ static int nfcxx_omp_between_instances(nfcxx_omp_between *b, a_scope_ptr scope)
     a_type_ptr type, cls = r->source_corresp.is_class_member ? parent_class_of(r) : NULL;
     a_boolean dependent = FALSE, ambiguous = FALSE;
     an_arg_match_level level;
-    if (!r->is_template_function || r->is_prototype_instantiation || !r->source_corresp.referenced || w == NULL || strcmp(w, b->base) != 0 || is_template_dependent_type(r->type)) continue;
+    if (!r->is_template_function || r->is_specialized || r->is_prototype_instantiation || !r->source_corresp.referenced || w == NULL || strcmp(w, b->base) != 0 || is_template_dependent_type(r->type)) continue;
     for (p = b->pairs; p != NULL && p->base != (void *)r; p = p->next) ;
     if (p != NULL) continue;
     if ((p = (nfcxx_omp_pair *)calloc(1, sizeof *p)) == NULL) abort();
@@ -3157,6 +3280,21 @@ static int nfcxx_omp_between_instances(nfcxx_omp_between *b, a_scope_ptr scope)
     else if (scope->kind == (a_scope_kind)sck_namespace) sym = namespace_qualified_id_lookup(&loc, scope->variant.assoc_namespace, IDL_NO_OPTIONS);
     else sym = file_scope_id_lookup(scope, &loc, IDL_NO_OPTIONS);
     if (sym == NULL) continue;
+    if (symbol_is(sym, sk_function_template)) {      /* the same arguments, whether the parameters tell them or not: f<1>(int) */
+      a_template_instance_ptr i = symbol_for(r) != NULL ? symbol_for(r)->variant.routine.instance_ptr : NULL;
+      a_template_arg_ptr args;
+      if (i == NULL || !symbol_is(i->template_sym, sk_function_template) ||
+          !identical_types(i->template_sym->variant.template_info->variant.function.routine->type, sym->variant.template_info->variant.function.routine->type)) continue;
+      args = copy_template_arg_list(r->template_arg_list);
+      sym = find_template_function(sym, &args, /*explicit_arg_list_present=*/TRUE, &null_source_position);
+      if (sym == NULL) continue;
+      reduce_projection_symbol_to_fundamental_symbol(sym);
+      if (sym->variant.routine.ptr == NULL || !identical_types(r->type, sym->variant.routine.ptr->type)) continue;
+      p->to = (void *)sym->variant.routine.ptr;
+      mark_routine_referenced((a_routine_ptr)p->to);
+      some = 1;
+      continue;
+    }
     type = cls != NULL && r->type->variant.routine.extra_info->this_class != NULL ? ptr_to_member_type(r->type, cls, cls) : make_pointer_type(r->type);
     sym = find_addr_of_overloaded_function_match(sym, /*is_template_id=*/FALSE, (a_template_arg_ptr)NULL, /*source_is_lvalue=*/FALSE, type, /*is_cast=*/FALSE, /*is_static_cast=*/FALSE,
                                                  &level, (a_std_conv_descr *)NULL, (a_boolean *)NULL, &dependent, &ambiguous);

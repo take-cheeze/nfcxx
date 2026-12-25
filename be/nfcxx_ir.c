@@ -9872,6 +9872,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       (void)ir_rval(s->expr);
       ir_tmp_flush(&tmps, d);
       ir_tmp_end(&tmps, d);
+      ir_omp_declares_vla(s, d);
       return;
     }
 #if IR_EH_TABLES

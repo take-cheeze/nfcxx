@@ -1,0 +1,1 @@
+- Path B's OpenMP takes `begin declare variant` around explicit specializations and friend functions and in class templates, `num_threads(A, B)`, and the `allocate` directive with an allocator of the program's for arrays of variable length in C and of objects.

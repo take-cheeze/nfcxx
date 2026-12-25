@@ -5095,7 +5095,8 @@ static void ir_omp_dir_do(ir_omp_dir *o, a_statement_ptr s, a_pragma_ptr *p, int
 /* in: the rest of a combined directive (parallel master ...), done inside, or NULL */
 static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr s, a_pragma_ptr *p, int n)
 {
-  int teams = ir_omp_in_teams, k, strict = 0, warn = 0;
+  int teams = ir_omp_in_teams, k, strict = 0, warn = 0, inner = 0;
+  char *want = NULL, *next = NULL;
   char *said = NULL;      /* num_threads(strict: N): the message when there are not so many */
   char *nth = ir_dup("(const unsigned_int 0)"), *c = NULL, *from[IR_OMP_COPYIN];
   ir_omp_clause *cl;
@@ -5109,10 +5110,14 @@ static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr 
       a += 2;
     }
     for (i = a; i < cl->b; i++) {
-      if (depth == 0 && strcmp(o->tok[i], ",") == 0) { ir_omp_refuse(o, "`num_threads` with more than one number"); return; }
+      if (depth == 0 && strcmp(o->tok[i], ",") == 0) {      /* the number for the regions inside, which each thread sets for itself: libgomp has no list for more levels */
+        if (inner > 0 || strict) { ir_omp_refuse(o, strict ? "`num_threads(strict: ...)` with a list" : "`num_threads` with more than two numbers"); return; }
+        inner = i;
+      }
       depth += strchr("([{", o->tok[i][0]) != NULL ? 1 : strchr(")]}", o->tok[i][0]) != NULL ? -1 : 0;
     }
-    nth = ir_cv("unsigned_int", ir_omp_value(o, a, cl->b));
+    nth = want = ir_cv("unsigned_int", ir_omp_value(o, a, inner > 0 ? inner : cl->b));
+    if (inner > 0) next = ir_cv("int", ir_omp_value(o, inner + 1, cl->b));
   }
   if ((cl = ir_omp_find(o, "severity")) != NULL) {
     if (cl->a + 1 != cl->b || (strcmp(o->tok[cl->a], "warning") != 0 && strcmp(o->tok[cl->a], "fatal") != 0)) { ir_omp_refuse(o, "`severity` that is not `warning` or `fatal`"); return; }
@@ -5138,7 +5143,7 @@ static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr 
   ir_omp_push(&ctx, IR_OMP_C_PARALLEL);
   if (strict) {      /* no thread goes on before the first one has said so */
     int d = ir_depth;
-    ir_line(d, ir_fmt("(if %s", ir_let("bool", ir_fmt("(ne unsigned_int %s %s)", ir_cv("unsigned_int", ir_let("int", "(call int &\"omp_get_num_threads\")")), nth))));
+    ir_line(d, ir_fmt("(if %s", ir_let("bool", ir_fmt("(ne unsigned_int %s %s)", ir_cv("unsigned_int", ir_let("int", "(call int &\"omp_get_num_threads\")")), want))));
     ir_line(d + 1, "(then");
     ir_line(d + 2, ir_fmt("(if %s", ir_let("bool", ir_fmt("(eq int %s (const int 0))", ir_let("int", "(call int &\"omp_get_thread_num\")")))));
     ir_line(d + 3, "(then");
@@ -5150,6 +5155,7 @@ static void ir_omp_parallel_with(ir_omp_dir *o, ir_omp_dir *in, a_statement_ptr 
     ir_close(2);
     ir_depth = d;
   }
+  if (next != NULL) ir_omp_call("omp_set_num_threads", next);
   if (k > 0) {
     (void)ir_omp_copyin(o, from, 1);
     ir_omp_call("GOMP_barrier", "");
@@ -5834,7 +5840,7 @@ static void ir_omp_do(a_statement_ptr s, a_pragma_ptr *p, int n, int d)
   ir_omp_traits = traits;
 }
 
-typedef struct ir_omp_allocd { a_variable_ptr mark, var; a_routine_ptr in; char *slot, *al; struct ir_omp_allocd *next; } ir_omp_allocd;
+typedef struct ir_omp_allocd { a_variable_ptr mark, var; a_routine_ptr in; int vla; char *slot, *al; struct ir_omp_allocd *next; } ir_omp_allocd;
 static ir_omp_allocd *ir_omp_allocds;
 
 /* `allocate` for an object that is made or copied by code: its memory is there before its constructor runs, so the directive after the
@@ -5872,7 +5878,7 @@ static void ir_omp_allocate_var(ir_omp_dir *o, int a, int e, char *al, a_stateme
   for (x = (ir_omp_scopes != NULL ? ir_omp_scopes->scope : ir_cur_scope)->nonstatic_variables; x != NULL && x != v; x = x->next) ;
   if (v == NULL || x == NULL || v->is_parameter) { ir_omp_refuse(o, ir_fmt("`%s` is not a variable of the block that the directive is in", name)); return; }
   if (ir_is_ref_type(v->type)) { ir_omp_refuse(o, ir_fmt("`%s`, a reference", name)); return; }
-  if (!made && !v->is_vla && ir_omp_copied_by_code(ir_omp_elem(v->type))) {
+  if (!made && ir_omp_copied_by_code(ir_omp_elem(v->is_vla && ir_is_pointer(v->type) ? skip_typerefs(v->type)->variant.pointer.type : v->type))) {
     if ((r = ir_omp_allocd_of(v)) != NULL) {      /* what makes the object has changed the allocator: stop */
       ir_emit(ir_fmt("(if %s (then (eval (call void &\"abort\"))))", ir_let("bool", ir_fmt("(ne unsigned_long %s %s)", ir_omp_u(r->al), al))));
       return;
@@ -5881,14 +5887,12 @@ static void ir_omp_allocate_var(ir_omp_dir *o, int a, int e, char *al, a_stateme
     return;
   }
   if ((r = (ir_omp_allocd *)calloc(1, sizeof *r)) == NULL || (r->mark = (a_variable_ptr)calloc(1, sizeof *r->mark)) == NULL) abort();
-  vla = v->is_vla && v->vla_element_count_variable != NULL && ir_is_pointer(v->type);
+  vla = v->is_vla && ir_is_pointer(v->type);
   if (!vla && (v->is_vla || ir_type_is_variable(v->type))) { ir_omp_refuse(o, ir_fmt("`%s`, an array of variable length of another form", name)); return; }
   if (vla) {                           /* the variable is a pointer to the elements */
     a_type_ptr el = ir_omp_elem(skip_typerefs(v->type)->variant.pointer.type);
-    ir_val count = ir_load(ir_var_addr(v->vla_element_count_variable, v->vla_element_count_variable->type, 0));
-    if (ir_omp_copied_by_code(el)) { ir_omp_refuse(o, ir_fmt("`%s`, an array of objects that are made by code", name)); return; }
-    p = ir_let("(ptr void)", ir_fmt("(call (ptr void) &\"GOMP_alloc\" (const unsigned_long %llu) %s %s)", (unsigned long long)skip_typerefs(el)->alignment,
-                                    ir_o2("wmul", "unsigned_long", ir_cv("unsigned_long", count.s), ir_fmt("(const unsigned_long %llu)", ir_size_of(el))), al));
+    p = ir_let("(ptr void)", ir_fmt("(call (ptr void) &\"GOMP_alloc\" (const unsigned_long %llu) %s %s)", (unsigned long long)(alignment_of_variable(v) > skip_typerefs(el)->alignment ? alignment_of_variable(v) : skip_typerefs(el)->alignment),
+                                    ir_let("unsigned_long", ir_fmt("(call unsigned_long &\"__vla_bytes\" %s)", ir_let("(ptr void)", ir_fmt("(bitcast (ptr void) %s)", ir_var_addr(v, v->type, 0).s)))), al));
   } else
     p = ir_let("(ptr void)", ir_fmt("(call (ptr void) &\"GOMP_alloc\" (const unsigned_long %llu) (const unsigned_long %llu) %s)",
                                     (unsigned long long)alignment_of_variable(v), ir_size_of(v->type), al));
@@ -5898,6 +5902,7 @@ static void ir_omp_allocate_var(ir_omp_dir *o, int a, int e, char *al, a_stateme
   if (made) {
     ir_omp_allocd *old = ir_omp_allocd_of(v);      /* the block is lowered twice: the landing pads are not */
     r->var = v;
+    r->vla = vla;
     r->in = ir_cur_rout;
     if (old != NULL) { r->slot = old->slot; r->al = old->al; }
   }
@@ -5954,7 +5959,8 @@ static void ir_omp_declared(a_statement_ptr s, a_variable_ptr v)
   a_statement_ptr t;
   a_pragma_ptr p[IR_OMP_NEST];
   int i, a, e, n, other = 0;
-  if (v->source_corresp.name == NULL || v->is_vla || ir_is_ref_type(v->type) || !ir_omp_copied_by_code(ir_omp_elem(v->type)) || var_has_static_or_thread_storage_duration(v)) return;
+  if (v->source_corresp.name == NULL || ir_is_ref_type(v->type) || (v->is_vla && !ir_is_pointer(v->type)) ||
+      !ir_omp_copied_by_code(ir_omp_elem(v->is_vla ? skip_typerefs(v->type)->variant.pointer.type : v->type)) || var_has_static_or_thread_storage_duration(v)) return;
   for (t = s->next; t != NULL; t = t->next) {
     if (ir_omp_hidden(t)) continue;
     n = ir_omp_directives(t, p);
@@ -5989,19 +5995,33 @@ static void ir_omp_declares(a_statement_ptr s, int d)
   if (!ir_omp || C_mode()) return;
   ir_depth = d;
   for (entry = s->variant.decl.entities; entry != NULL; entry = entry->next)
-    if (entry->entity.kind == iek_variable) ir_omp_declared(s, (a_variable_ptr)entry->entity.ptr);
+    if (entry->entity.kind == iek_variable && !((a_variable_ptr)entry->entity.ptr)->is_vla) ir_omp_declared(s, (a_variable_ptr)entry->entity.ptr);
+}
+
+/* An array of variable length has its memory after the call that makes it: __vla_alloc(&v, SIZE), the statement s. */
+static void ir_omp_declares_vla(a_statement_ptr s, int d)
+{
+  an_expr_node_ptr e = s->expr, a;
+  const char *w;
+  if (!ir_omp || C_mode() || e == NULL || e->kind != enk_operation || (a = e->variant.operation.operands) == NULL || a->kind != enk_routine) return;
+  w = a->variant.routine.ptr->source_corresp.name;
+  if (w == NULL || strcmp(w, "__vla_alloc") != 0) return;
+  for (a = a->next; a != NULL && a->kind == enk_operation; ) a = a->variant.operation.operands;
+  if (a == NULL || a->kind != enk_variable || !a->variant.variable.ptr->is_vla) return;
+  ir_depth = d;
+  ir_omp_declared(s, a->variant.variable.ptr);
 }
 
 /* In a landing pad: the address of v, and its memory given back. */
 static char *ir_omp_allocd_at(a_variable_ptr v)
 {
   ir_omp_allocd *r = ir_omp ? ir_omp_allocd_of(v) : NULL;
-  return r == NULL ? NULL : ir_let("(ptr void)", ir_fmt("(i2p (ptr void) %s)", ir_omp_u(r->slot)));
+  return r == NULL || r->vla ? NULL : ir_let("(ptr void)", ir_fmt("(i2p (ptr void) %s)", ir_omp_u(r->slot)));
 }
-static void ir_omp_allocd_unwound(a_variable_ptr v)
+static void ir_omp_allocd_unwound(a_variable_ptr v, int vla)
 {
   ir_omp_allocd *r = ir_omp ? ir_omp_allocd_of(v) : NULL;
-  if (r != NULL) (void)ir_omp_allocd_free(r->mark, ir_depth);
+  if (r != NULL && r->vla == vla) (void)ir_omp_allocd_free(r->mark, ir_depth);
 }
 
 /* The call of a `dispatch` construct. off: nocontext and novariants; when: their values where the program finds them, with a call for each. */
@@ -6342,7 +6362,7 @@ static void ir_omp_module(void)
       ir_omp_variant *v;
       nfcxx_omp_pair *of;
       for (of = b->pairs; of != NULL; of = of->next) {      /* the instances of a template */
-        if (of->to == NULL) continue;
+        if (of->to == NULL || b->special) continue;
         if ((v = (ir_omp_variant *)calloc(1, sizeof *v)) == NULL) abort();
         v->base = (a_routine_ptr)of->base;
         v->to = (a_routine_ptr)of->to;
@@ -6358,7 +6378,7 @@ static void ir_omp_module(void)
       ir_omp_routine_n = 0;
       ir_omp_each_scope(il_header.primary_scope, ir_omp_routine_in);
       v->to = ir_omp_routine_found;
-      v->base = ir_omp_routine_n == 1 ? ir_omp_routine(b->base, v->to) : NULL;
+      v->base = b->special ? (b->pairs != NULL ? (a_routine_ptr)b->pairs->base : NULL) : ir_omp_routine_n == 1 ? ir_omp_routine(b->base, v->to) : NULL;
       if (v->base == NULL) { ir_omp_refuse(ir_omp_parse("omp begin declare variant", 0), ir_fmt("no function `%s` of this type outside of it", b->base)); break; }
       v->match = b->match;
       v->next = ir_omp_variants;

@@ -280,7 +280,7 @@ static char *ir_eh_offset(char *base, long long off)
    guard), or with RDF_THIS_PARAM_OFFSET an offset from this (a subobject in a constructor). NULL when it is another
    form. Writes nothing when write is 0 (the check before any code is written). */
 static char *ir_omp_allocd_at(a_variable_ptr v);
-static void ir_omp_allocd_unwound(a_variable_ptr v);
+static void ir_omp_allocd_unwound(a_variable_ptr v, int vla);
 static char *ir_eh_addr_f(a_constant_ptr h, unsigned fl, int write)
 {
   if (h == NULL) return NULL;
@@ -434,7 +434,8 @@ static int ir_eh_cleanup(int i)
     if (h != NULL && h->kind == ck_stack_offset && h->variant.stack_offset.offset == 0) v = h->variant.stack_offset.variable;
     if (v != NULL && (a != NULL ? (unsigned long long)a->count * a->elem_size == ir_size_of(v->type)
                                 : ir_eh_destroys(r->rout, v->type)))
-      ir_omp_allocd_unwound(v);
+      ir_omp_allocd_unwound(v, 0);
+    if (v != NULL && a == NULL && (fl & IR_RDF_NEW_ALLOCATION) && dtor != NULL && strcmp(dtor, "__vla_dealloc_eh") == 0) ir_omp_allocd_unwound(v, 1);
   }
   return 1;
 }

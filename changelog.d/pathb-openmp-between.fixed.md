@@ -1,0 +1,1 @@
+- Path B's OpenMP: `num_threads(strict: N)` reports an error when an `if` clause makes the region serial, a `begin declare variant` template whose parameters do not tell its arguments (`f<1>(x)`) is chosen, and functions of `begin declare variant` lines in two files no longer get one name.
