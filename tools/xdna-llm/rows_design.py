@@ -17,7 +17,7 @@ from chain_design import COLS, CORES, NCORE, PIECE, ROWS
 
 HERE = Path(__file__).parent
 PLANNER = HERE.parents[1] / "scripts/uopgen/targets/xdna_chain.rb"
-FIELDS = "rep nk groups residual rgain norm ngain swiglu output".split()
+FIELDS = "rep nk groups residual rgain add norm ngain swiglu output".split()
 # record r's field i is word 1 + max_recs i + r of the config piece
 
 
@@ -26,7 +26,8 @@ class Plan:
         self.path = str(path)
         p = self.p = json.loads(Path(path).read_text())
         self.NT, self.KC, self.GA, self.GH, self.HID = p["nt"], p["kc"], p["ga"], p["gh"], p["hid"]
-        self.CODEB = ROWS * self.KC // 2
+        self.BITS = p["bits"]
+        self.CODEB = ROWS * self.KC * self.BITS // 8
         self.CHUNKB = self.CODEB + ROWS * 4
         self.HEADB = p["head_words"] * 4  # the weight buffer starts with the config piece and the gains
         self.A_H, self.A_XO, self.A_Y, self.ARENA = p["a_stream"], p["a_input"], p["a_out"], p["arena"]
@@ -36,7 +37,8 @@ class Plan:
         return self.KINDS[kind]["weight_bytes"]
 
     def pack_launch(self, kind, mats, gains):
-        """a launch's weight buffer: mats {name: (int4 codes [n, k], row scales)}, gains {name: [HID]}"""
+        """a launch's weight buffer: mats {name: (int codes [n, k], row scales)} (fewer rows than planned: the
+        rest are 0), gains {name: [HID]}"""
         k, p = self.KINDS[kind], self.p
         cfg = np.zeros(PIECE, np.int32)
         cfg[:p["cfg_words"]] = k["config"]
@@ -46,7 +48,12 @@ class Plan:
         head = np.concatenate([cfg.view(np.float32), g.reshape(p["max_gains"], NCORE, -1).transpose(1, 0, 2).reshape(-1)])
         out = np.zeros((self.HEADB + k["weight_bytes"]), np.uint8)
         out[:head.size * 4] = head.view(np.uint8)
-        w = [self.pack(*mats[m["name"]], self.order(m, j)) for m in k["matrices"] for j in range(m["parts"])]
+        w = []
+        for m in k["matrices"]:
+            q, s = mats[m["name"]]
+            if len(q) < m["n"]:
+                q, s = np.concatenate([q, np.zeros((m["n"] - len(q), m["k"]), q.dtype)]), np.pad(s, (0, m["n"] - len(q)))
+            w += [self.pack(q, s, self.order(m, j)) for j in range(m["parts"])]
         out[self.HEADB:] = np.concatenate(w, 1).reshape(-1)
         return out
 
@@ -60,18 +67,63 @@ class Plan:
         return np.stack([r, r + n // 2], 1).reshape(-1)
 
     def pack(self, q, s, order=None):
-        """int4 codes q [n, k], row scales s -> [col][bytes]: chunks [kc][g][core] of [KC / 8 k blocks][2 halves of 8
-        rows][8 rows][8 k] nibbles and the 16 scales"""
+        """int4 or int8 codes q [n, k], row scales s -> [col][bytes]: chunks [kc][g][core] of [KC / 8 k blocks][2 halves of 8
+        rows][8 rows][8 k] codes and the 16 scales"""
         if order is not None:
             q, s = q[order], s[order]
         n, k = q.shape
         G, NK, KC = n // (NCORE * ROWS), k // self.KC, self.KC
-        u = (q.astype(np.int8) & 15).astype(np.uint8)
-        b = (u[:, 0::2] | (u[:, 1::2] << 4)).reshape(COLS, CORES, G, 2, 8, NK, KC // 8, 4)
+        if self.BITS == 8:
+            b = q.astype(np.int8).view(np.uint8).reshape(COLS, CORES, G, 2, 8, NK, KC // 8, 8)
+        else:
+            u = (q.astype(np.int8) & 15).astype(np.uint8)
+            b = (u[:, 0::2] | (u[:, 1::2] << 4)).reshape(COLS, CORES, G, 2, 8, NK, KC // 8, 4)
         b = b.transpose(0, 5, 2, 1, 6, 3, 4, 7).reshape(COLS, NK, G, CORES, self.CODEB)
         sc = np.ascontiguousarray(s.astype(np.float32)).view(np.uint8).reshape(COLS, CORES, G, ROWS * 4)
         sc = np.broadcast_to(sc.transpose(0, 2, 1, 3)[:, None], (COLS, NK, G, CORES, ROWS * 4))
         return np.concatenate([b, sc], -1).reshape(COLS, -1)
+
+
+class Launches:
+    """a build's launches in a hardware context of their own, an arena a stream; W is a launch's weight buffer (weight()).
+    The host writes the residual stream (kinds that begin with a norm) or the first matmul's input into ar[s] before
+    start(); result() is the output [n / 16][NT][16], and the new stream is synced too if asked"""
+
+    def __init__(self, bdir, streams):
+        import pyxrt
+        from xdna_rt import Runner
+        self.D = D = Plan(Path(bdir) / "plan.json")
+        self.nt, self.dirs, self.done = D.NT, pyxrt.xclBOSyncDirection, pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED
+        self.rt = Runner(Path(bdir) / next(iter(D.KINDS)) / "final.xclbin")
+        for k in D.KINDS:
+            self.rt.add_insts(k, Path(bdir) / k / "insts.bin")
+        self.ar = [self.rt.buf(0, D.ARENA * 4, np.float32) for _ in range(streams)]
+        for b in self.ar:
+            b.a[:] = 0
+            b.to_dev()
+
+    def weight(self, kind, mats, gains):
+        b = self.rt.buf(1, self.D.HEADB + self.D.wbytes(kind))
+        b.a[:] = self.D.pack_launch(kind, mats, gains)
+        b.to_dev()
+        return b
+
+    def start(self, s, name, W):
+        D, b = self.D, self.ar[s]
+        off, n = (D.A_XO, D.p["input"] * D.NT // 2) if D.KINDS[name]["host_input"] else (D.A_H, D.HID * D.NT)
+        b.bo.sync(self.dirs.XCL_BO_SYNC_BO_TO_DEVICE, n * 4, off * 4)
+        return self.rt.start(name, b, W)
+
+    def result(self, s, name, run, stream=False):
+        st = run.wait(60000)
+        if st != self.done:
+            raise RuntimeError(f"{name}: {st}")
+        D, b = self.D, self.ar[s]
+        n = D.KINDS[name]["output"]
+        b.bo.sync(self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE, n * 4, D.A_Y * 4)
+        if stream:
+            b.bo.sync(self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE, D.HID * D.NT * 4, D.A_H * 4)
+        return b.a[D.A_Y:D.A_Y + n]
 
 
 def design(L, kind):
@@ -97,15 +149,17 @@ def design(L, kind):
     def K(name, args):
         return ExternalFunction(f"{name.lower()}_c", source_file=src, arg_types=args,
                                 compile_flags=[f"-DK_{name}", f"-DNT={NT}", f"-DKC={L.KC}", f"-DGA={L.GA}", f"-DGH={GH}",
+                                               f"-DBITS={L.BITS}",
                                                f"-DCFG={P['cfg_words']}"])
 
     kerns = [K("RCFG", [piece_ty, cfg_ty]), K("PICK", [piece_ty, m_ty, i32, i32, i32, i32]),
              K("LDXS", [piece_ty, x_ty, i32]), K("GEMMS", [c_ty, x_ty, m_ty, i32, i32, i32]),
              K("PSS", [m_ty, o_ty, i32, i32]), K("RMSI", [piece_ty, st_ty, i32]), K("RESR", [m_ty, st_ty, i32]),
+             K("ADDR", [m_ty]),
              K("NXR", [m_ty, st_ty, i32, i32]), K("SILR", [m_ty, i32]), K("EMX", [m_ty, o_ty, i32, i32]),
              K("EMR", [m_ty, o_ty, i32])]
 
-    def core_fn(vin, wf, of, cfg, m, x, st, k_cfg, k_pick, k_ldxs, k_gemm, k_pss, k_rms, k_res, k_nx, k_sil, k_emx, k_emr,
+    def core_fn(vin, wf, of, cfg, m, x, st, k_cfg, k_pick, k_ldxs, k_gemm, k_pss, k_rms, k_res, k_add, k_nx, k_sil, k_emx, k_emr,
                 core):
         def pieces(n, fn):
             for i in range_(n):
@@ -138,6 +192,8 @@ def design(L, kind):
                 for _ in range_(f["residual"]):
                     rms(0)
                     k_res(m, st, f["rgain"])
+                for _ in range_(f["add"]):
+                    k_add(m)
                 for _ in range_(f["norm"]):
                     rms(M_H)
                     for g in range_(GH):

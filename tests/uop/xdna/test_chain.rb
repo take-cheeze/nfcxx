@@ -43,7 +43,7 @@ def simulate(plan, kind)
     end
   end
   want << [:out, plan[:gh] * nt * 16]
-  check(chunks * X::NCORE * (16 * plan[:kc] / 2 + 64) == k[:weight_bytes], "#{kind}: the weight stream's length")
+  check(chunks * X::NCORE * (16 * plan[:kc] * plan[:bits] / 8 + 64) == k[:weight_bytes], "#{kind}: the weight stream's length")
 
   ready = [[0, plan[:a_input] + plan[:input] * nt / 2]] # what the host wrote
   got = []
@@ -96,7 +96,16 @@ other = { hid: 1536, input: 1024, gains: 3,
                            [:residual, "g0"], [:norm, "g2"], [:matmul, "gu", 1536, 8192], [:swiglu],
                            [:matmul, "out", 4096, 30_720], [:output]],
                    "b" => [[:norm, "g1"], [:matmul, "out", 1536, 2048], [:output]] } }
-plans = [p16, p32, X.plan(other, 16), X.plan(other, 32)]
+# Qwen3-0.6B, from its config: plain adds, int8 weights, a vocabulary that is padded to whole groups
+qwen = { "hidden_size" => 1024, "intermediate_size" => 3072, "num_attention_heads" => 16, "num_key_value_heads" => 8,
+         "head_dim" => 128, "vocab_size" => 151_936, "hidden_act" => "silu", "rms_norm_eps" => 1e-6 }
+q16 = X.plan(X.decoder(qwen, 8), 16)
+head = q16[:kinds]["rlast"][:matrices].last
+check(head[:n] >= 151_936 && (head[:n] % 512).zero?, "padded vocabulary")
+check(q16[:kinds]["rmid"][:gains] == %w[mlp next], "gains of a pre-norm layer")
+check(q16[:kinds].transform_values { |k| k[:host_input] } == { "rfirst" => false, "rmid" => true, "rlast" => true }, "host input")
+plans = [p16, p32, X.plan(other, 16), X.plan(other, 32), q16, X.plan(X.decoder(qwen, 8), 32),
+         X.plan(X.decoder(qwen.merge("hidden_size" => 2048, "intermediate_size" => 6144), 8), 32)]
 plans.each do |p|
   check(p[:core_bytes] <= X::CORE_BYTES, "fits a core")
   p[:kinds].each_key { |k| simulate(p, k) }
@@ -114,5 +123,11 @@ refused("too many gains", /gains/) { one[(0..4).map { |i| [:norm, "g#{i}"] }] }
 refused("too many records", /records/) { one[Array.new(9) { [:norm, "g"] }] }
 refused("a matmul of a matmul", /nothing takes o's/) { one[[[:matmul, "o", 3072, 2560], [:matmul, "d", 2560, 2560], [:output]]] }
 refused("a dropped result", /nothing takes o's/) { one[[[:matmul, "o", 3072, 2560]]] }
+refused("an add of another width", /an add of/) { one[[[:matmul, "o", 3072, 4096], [:add]]] }
+refused("an add of nothing", /add/) { one[[[:add]]] }
+refused("2-bit weights", /2 bits/) { one[[[:matmul, "o", 3072, 2560], [:output]], bits: 2] }
+refused("a config with gelu", /gelu/) { X.decoder(qwen.merge("hidden_act" => "gelu"), 8) }
+refused("a config with another eps", /eps/) { X.decoder(qwen.merge("rms_norm_eps" => 1e-5), 8) }
+refused("a config with biases", /bias/) { X.decoder(qwen.merge("attention_bias" => true), 8) }
 refused("an unknown op", /unknown op/) { one[[[:gelu]]] }
 puts "xdna chain planner: #{$passed} checks passed"

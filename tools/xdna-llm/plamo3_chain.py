@@ -12,6 +12,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "hexagon-llm" / "common"))  # plamo3_reference, llm_reference
 import chain_design as C
+from rows_design import Launches
 from plamo3_xdna import STOP, prompt, reference_logits, tokenizer_call
 
 
@@ -80,48 +81,14 @@ def rows_dir(bdir, rows):
     return Path(bdir) if rows == 16 else Path(bdir) / f"rows{rows}"
 
 
-class FusedRows:
-    """rows_design.py's launches (an xclbin and hardware context of their own), with ChainRows' interface: an arena a
-    stream; W is a launch's weight buffer.  result() -> (q/k/v or logits [groups][16][16], residual stream)"""
+class FusedRows(Launches):
+    """rows_design.py's launches, with ChainRows' interface"""
 
     def __init__(self, bdir, streams, rows=16):
-        import pyxrt
-        from rows_design import Plan
-        bdir = rows_dir(bdir, rows)
-        D = Plan(bdir / "plan.json")
-        from xdna_rt import Runner
-        self.D, self.nt, self.dirs = D, D.NT, pyxrt.xclBOSyncDirection
-        self.rt = Runner(Path(bdir) / "rmid" / "final.xclbin")
-        for k in D.KINDS:
-            self.rt.add_insts(k, Path(bdir) / k / "insts.bin")
-        self.ar = [self.rt.buf(0, D.ARENA * 4, np.float32) for _ in range(streams)]
-        for b in self.ar:
-            b.a[:] = 0
-            b.to_dev()
-
-    def weight(self, kind, mats, gains):
-        b = self.rt.buf(1, self.D.HEADB + self.D.wbytes(kind))
-        b.a[:] = self.D.pack_launch(kind, mats, gains)
-        b.to_dev()
-        return b
-
-    def start(self, s, name, W):
-        D, b = self.D, self.ar[s]
-        off, n = (D.A_H, C.HID * D.NT) if name == "rfirst" else (D.A_XO, C.ATTN * D.NT // 2)
-        b.bo.sync(self.dirs.XCL_BO_SYNC_BO_TO_DEVICE, n * 4, off * 4)
-        return self.rt.start(name, b, W)
+        super().__init__(rows_dir(bdir, rows), streams)
 
     def result(self, s, name, run):
-        import pyxrt
-        st = run.wait(60000)
-        if st != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
-            raise RuntimeError(f"{name}: {st}")
-        D, b = self.D, self.ar[s]
-        n = (C.VOCAB if name == "rlast" else C.QKV) * D.NT
-        b.bo.sync(self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE, n * 4, D.A_Y * 4)
-        if name == "rlast":
-            b.bo.sync(self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE, C.HID * D.NT * 4, D.A_H * 4)
-        return b.a[D.A_Y:D.A_Y + n]
+        return super().result(s, name, run, stream=name == "rlast")
 
 
 class ChainModel:

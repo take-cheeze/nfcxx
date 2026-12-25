@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define ROWS 16
-#define CODEB (ROWS * KC / 2)
+#define CODEB (ROWS * KC * BITS / 8)
 #define PIECE 512
 #define HID (GH * ROWS * 32)
 #define GSZ (ROWS * NT)
@@ -83,7 +83,7 @@ void ldxs_c(const float *__restrict p, float *__restrict x, int32_t idx) {
 
 #ifdef K_GEMMS
 // acc[g] (+)= w . x over slice kc, as [NT/8 x 8 tokens][2 halves of 8 rows][8 tokens][8]; after the last slice, times
-// the row scales, [NT tokens][16 rows].  w: [KC/8][2 halves][8 rows][8 k] int4
+// the row scales, [NT tokens][16 rows].  w: [KC/8][2 halves][8 rows][8 k], int4 or int8 (BITS)
 void gemms_c(const uint8_t *__restrict w, const float *__restrict xs, float *__restrict acc, int32_t kc, int32_t nk,
              int32_t g) {
   // the block exponent that makes a mantissa m the value m: 64.0's
@@ -101,9 +101,13 @@ void gemms_c(const uint8_t *__restrict w, const float *__restrict xs, float *__r
     for (int k = 0; k < KC / 8; k++) chess_prepare_for_pipelining chess_loop_range(KC / 8, ) {
       bfp64 xh = xi.pop();
       bfp64 xl = xi.pop();
+#if BITS == 8
+      aie::vector<int8, 64> m0 = aie::load_v<64>((const int8 *)wp), m1 = aie::load_v<64>((const int8 *)wp + 64);
+#else
       aie::vector<int8, 64> m0 = aie::load_v<32>(wp).cast_to<int4>().unpack();
       aie::vector<int8, 64> m1 = aie::load_v<32>(wp + 32).cast_to<int4>().unpack();
-      wp += 64;
+#endif
+      wp += 16 * BITS;
       v64bfp16ebs8 w0 = insert(one, (v64int8)m0), w1 = insert(one, (v64int8)m1);
       a0 = mac_8x8_8x8T(xh, w0, a0);
       a1 = mac_8x8_8x8T(xh, w1, a1);
@@ -160,6 +164,15 @@ void resr_c(float *m, const float *st, int32_t gi) {
       aie::store_v(h + i, aie::add(fma3(split16(v), gain), aie::load_v<16>(h + i)).to_vector<float>());
     }
   }
+}
+#endif
+
+#ifdef K_ADDR
+// h += o
+void addr_c(float *m) {
+  const float *__restrict o = m;
+  float *__restrict h = m + M_H;
+  for (int i = 0; i < GH * GSZ; i += 16) aie::store_v(h + i, aie::add(aie::load_v<16>(h + i), aie::load_v<16>(o + i)));
 }
 #endif
 

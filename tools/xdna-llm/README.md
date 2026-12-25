@@ -11,6 +11,7 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 | `rows_design.py`, `kernels/rows_chain.cc` | the fused multi-row chain: a layer's launch for 16 rows (prompt and draft-tree passes) or 32 (bulk), planned by `scripts/uopgen/targets/xdna_chain.rb` |
 | `prefill_design.py`, `kernels/gemm_rows.cc` | the multi-row kernel in an xclbin of its own (its self-test) |
 | `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); one KV cache the NPU and the host share (`--host-attn`: decode attention on the host) |
+| `decoder_xdna.py` | Qwen3 from its Hugging Face checkpoint on the planned multi-row launches (int8): `build`, `run`, `eval`; numbers in `docs/notes/uop-xdna-chain.md` |
 | `hostops.c` | the host's share, built with gcc on first use and called through ctypes: the multi-row passes' attention, norms, bf16 staging, scales, residuals and SwiGLU |
 | `gemv_design.py`, `kernels/gemv_i4.cc`, `plamo3_xdna.py` | the first version: one launch per GEMV, all glue on the host (`--host` runs the same math in NumPy) |
 | `probe_stream.py`, `kernels/probe*.cc` | DDR -> core streaming bandwidth probe |

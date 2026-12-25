@@ -7,12 +7,13 @@
 # A launch runs a list of ops on NT tokens.  Every matrix is split by rows over the 32 cores; a core keeps its own rows of
 # the residual stream; everything else goes through DDR and is broadcast.  The cores' program is the same for every op
 # list: it runs records from the launch's config piece.  A record is
-#   rep x (matmul of `groups` 16-row groups a core over `nk` input slices, then any of: residual, norm, swiglu, output)
+#   rep x (matmul of `groups` 16-row groups a core over `nk` input slices, then any of: residual, add, norm, swiglu, output)
 # in this order; lower() folds the ops into records, layout() fits the buffers in a core's 64 KB, steps() derives the DDR
 # transfers.
 #
-# Ops: [:matmul, name, k, n]  x [k] -> [n], int4 weights
+# Ops: [:matmul, name, k, n]  x [k] -> [n], int4 or int8 weights (the spec's bits)
 #      [:residual, gain]      stream += rmsnorm(x) * gain
+#      [:add]                 stream += x
 #      [:norm, gain]          x = rmsnorm(stream) * gain
 #      [:swiglu]              x = silu(x[0...n/2]) * x[n/2..]
 #      [:output]              x goes to the host
@@ -35,7 +36,7 @@ module UopGen
     FIFO_DEPTH = 2
     # the op table: words of the config piece
     MAX_RECS = 8
-    FIELDS = %i[rep nk groups residual rgain norm ngain swiglu output].freeze
+    FIELDS = %i[rep nk groups residual rgain add norm ngain swiglu output].freeze
     CFG_WORDS = 16 * ((1 + MAX_RECS * FIELDS.size + 15) / 16)
     # time model: the weight stream, and the cores' serial work per token and output element (fitted to
     # tools/xdna-llm's launches)
@@ -44,14 +45,15 @@ module UopGen
 
     class Unplannable < StandardError; end
 
-    Rec = Struct.new(:rep, :nk, :groups, :residual, :rgain, :norm, :ngain, :swiglu, :output, :matrix, :k, :n, :src, :dst,
+    Rec = Struct.new(:rep, :nk, :groups, :residual, :rgain, :add, :norm, :ngain, :swiglu, :output, :matrix, :k, :n, :src, :dst,
                      keyword_init: true)
 
     module_function
 
     def fail!(msg) = raise(Unplannable, msg)
 
-    # spec: {hid:, input: width of the host's input or nil, gains: at most this many a launch, kinds: {name => ops}}
+    # spec: {hid:, input: width of the host's input or nil, gains: at most this many a launch, bits: of a weight (4),
+    # kinds: {name => ops}}
     def lower(spec, kind)
       recs = []
       gains = []
@@ -59,14 +61,15 @@ module UopGen
         gains << g unless gains.include?(g)
         gains.index(g)
       end
-      order = %i[matmul residual norm swiglu output]
+      order = %i[matmul residual add norm swiglu output]
       last = order.size
       width = nil # of x; nil: consumed
       held = nil # the matmul whose result is still only in the accumulators
       add = lambda do |op|
         pos = order.index(op)
         if pos <= last || op == :matmul
-          recs << Rec.new(rep: 1, nk: 0, groups: 0, residual: 0, rgain: 0, norm: 0, ngain: 0, swiglu: 0, output: 0, n: 0)
+          recs << Rec.new(rep: 1, nk: 0, groups: 0, residual: 0, rgain: 0, add: 0, norm: 0, ngain: 0,
+                         swiglu: 0, output: 0, n: 0)
         end
         last = pos
         recs.last
@@ -90,19 +93,25 @@ module UopGen
           fail!("#{kind}: a residual must follow a matmul") unless r.matrix
           r.residual, r.rgain = 1, gain.call(a[0])
           width = nil
+        when :add
+          fail!("#{kind}: an add of #{width.inspect}, the stream has #{spec[:hid]}") unless width == spec[:hid]
+          r = add.call(op)
+          fail!("#{kind}: an add must follow a matmul") unless r.matrix && r.residual.zero?
+          r.add = 1
+          width = nil
         when :norm
           r = add.call(op)
           r.norm, r.ngain = 1, gain.call(a[0])
           width = spec[:hid]
         when :swiglu
           r = add.call(op)
-          fail!("#{kind}: swiglu must follow a matmul") unless r.matrix && r.residual.zero? && r.norm.zero?
+          fail!("#{kind}: swiglu must follow a matmul") unless r.matrix && (r.residual + r.add + r.norm).zero?
           fail!("#{kind}: swiglu of #{r.n} rows: not pairs of groups") unless (r.n % (2 * NCOL)).zero?
           r.swiglu = 1
           width /= 2
         when :output
           r = add.call(op)
-          fail!("#{kind}: output must follow a matmul") unless r.matrix && r.residual + r.norm + r.swiglu == 0
+          fail!("#{kind}: output must follow a matmul") unless r.matrix && (r.residual + r.add + r.norm + r.swiglu).zero?
           r.output = 1
           width = nil
         else fail!("#{kind}: unknown op #{op}")
@@ -117,7 +126,7 @@ module UopGen
     # a core's bytes without the accumulators, for nt tokens and kc-column weight chunks
     def fixed_bytes(spec, nt, kc)
       gh = spec[:hid] / NCOL
-      chunk = ROWS * kc / 2 + ROWS * F32
+      chunk = chunk_bytes(spec, kc)
       slice = kc * nt * 2 * 9 / 8 # the input slice as a hi + lo pair of bfp16
       STACK + RODATA + VIN_DEPTH * PIECE * F32 + FIFO_DEPTH * (chunk + ROWS * F32) + CFG_WORDS * 4 + nt * F32 +
         gh * nt * ROWS * F32 + spec[:gains] * gh * ROWS * F32 + slice
@@ -126,7 +135,7 @@ module UopGen
     # the fewest parts of a matrix (groups a core each) that fit ga groups of accumulators
     def split(rec, ga)
       g = rec.n / NCOL
-      return (g <= ga ? [1, g] : nil) if rec.residual == 1 # the rms needs the whole vector
+      return (g <= ga ? [1, g] : nil) if rec.residual + rec.add == 1 # one step on the whole vector
 
       parts = (1..g).find { |p| (g % p).zero? && g / p <= ga && (rec.swiglu.zero? || (g / p).even?) }
       parts && [parts, g / parts]
@@ -134,6 +143,7 @@ module UopGen
 
     # every way to run the spec with nt tokens, best first: [{kc:, ga:, recs: {kind => [recs, gains]}, time: {kind => s}}]
     def layouts(spec, nt)
+      fail!("weights of #{bits(spec)} bits: 4 or 8") unless [4, 8].include?(bits(spec))
       fail!("the stream's #{spec[:hid]} do not divide among #{NCOL}") unless (spec[:hid] % NCOL).zero?
       # sums are exchanged 16 tokens at a time; an input piece holds whole 8-column blocks of every token
       fail!("#{nt} tokens: 16, 32, 64 or 128") unless [16, 32, 64, 128].include?(nt)
@@ -155,13 +165,14 @@ module UopGen
       end.sort_by { |l| l[:time].values.sum }
     end
 
-    def chunk_bytes(l) = ROWS * l[:kc] / 2 + ROWS * F32
-    def weight_bytes(l, recs) = recs.sum { |r| r.rep * r.groups * r.nk } * NCORE * chunk_bytes(l)
+    def bits(spec) = spec[:bits] || 4
+    def chunk_bytes(spec, kc) = ROWS * kc * bits(spec) / 8 + ROWS * F32
+    def weight_bytes(spec, l, recs) = recs.sum { |r| r.rep * r.groups * r.nk } * NCORE * chunk_bytes(spec, l[:kc])
 
     # seconds: the weights stream in, and stall while the cores do the element-wise work between matmuls
     def time(spec, l, recs)
-      serial = recs.sum { |r| (r.swiglu * r.n) + ((r.residual + r.norm) * spec[:hid]) }
-      weight_bytes(l, recs) / WEIGHT_BW + SERIAL_S * serial / 2 * l[:nt] / 2
+      serial = recs.sum { |r| (r.swiglu * r.n) + ((r.residual + r.add + r.norm) * spec[:hid]) }
+      weight_bytes(spec, l, recs) / WEIGHT_BW + SERIAL_S * serial / 2 * l[:nt] / 2
     end
 
     def config(l, recs)
@@ -254,10 +265,10 @@ module UopGen
         recs, gains = l[:recs][k]
         fixed = groups.map { |g| g.map { |t| t[1].is_a?(Array) ? [t[0], out + t[1][1], *t[2..]] : t } }
         mats = recs.select(&:matrix).map { |r| { name: r.matrix, k: r.k, n: r.n, parts: r.rep, pairs: r.swiglu == 1 } }
-        [k, { config: config(l, recs), gains: gains, matrices: mats, weight_bytes: weight_bytes(l, recs), steps: fixed,
-              output: st[k][2], us: (l[:time][k] * 1e6).round }]
+        [k, { config: config(l, recs), gains: gains, matrices: mats, weight_bytes: weight_bytes(spec, l, recs), steps: fixed,
+              output: st[k][2], host_input: spec[:kinds][k][0][0] == :matmul, us: (l[:time][k] * 1e6).round }]
       end
-      { nt: nt, kc: l[:kc], ga: l[:ga], gh: gh, hid: spec[:hid], input: spec[:input] || 0, max_gains: spec[:gains],
+      { nt: nt, bits: bits(spec), kc: l[:kc], ga: l[:ga], gh: gh, hid: spec[:hid], input: spec[:input] || 0, max_gains: spec[:gains],
         gain_pieces: gain_pieces, head_words: head, stream_pieces: spec[:hid] * nt / PIECE, cfg_words: CFG_WORDS,
         max_recs: MAX_RECS, stack: STACK, core_bytes: fixed_bytes(spec, nt, l[:kc]) + l[:ga] * nt * ROWS * F32,
         a_stream: 0, a_input: arena(spec, l)[:input], a_out: out, arena: out + st.values.map(&:last).max, kinds: kinds }
@@ -274,19 +285,37 @@ module UopGen
     end
     SPECS = { "plamo3" => PLAMO3 }.freeze
 
-    # a named spec, or one from a file: {"hid":, "input":, "gains":, "kinds": {name: [["matmul", name, k, n], ..]}}
+    # a pre-norm decoder (Llama, Qwen3) from its Hugging Face config: the same launches; the vocabulary padded to whole groups
+    def decoder(c, bits)
+      h, i, nh = c.values_at("hidden_size", "intermediate_size", "num_attention_heads")
+      hd = c["head_dim"] || h / nh
+      fail!("hidden_act #{c["hidden_act"]}") unless c["hidden_act"] == "silu"
+      fail!("rms_norm_eps #{c["rms_norm_eps"]}, the kernels have 1e-6") unless c["rms_norm_eps"] == 1e-6
+      fail!("matmuls with a bias") if c["attention_bias"] || c["mlp_bias"]
+      mlp = [[:matmul, "o", nh * hd, h], [:add], [:norm, "mlp"], [:matmul, "gu", h, 2 * i], [:swiglu], [:matmul, "d", i, h],
+             [:add], [:norm, "next"]]
+      qkv = [[:matmul, "qkv", h, (nh + 2 * c["num_key_value_heads"]) * hd], [:output]]
+      vocab = (c["vocab_size"] + NCOL - 1) / NCOL * NCOL
+      { hid: h, input: nh * hd, gains: 2, bits: bits,
+        kinds: { "rfirst" => [[:norm, "next"]] + qkv, "rmid" => mlp + qkv,
+                 "rlast" => mlp + [[:matmul, "head", h, vocab], [:output]] } }
+    end
+
+    # a named spec, a model's config.json (int8 weights), or a file: {"hid":, "input":, "gains":, "bits":, "kinds": {name: [["matmul", name, k, n], ..]}}
     def spec(name)
       return SPECS[name] if SPECS.key?(name)
 
       j = JSON.parse(File.read(name))
-      { hid: j["hid"], input: j["input"], gains: j["gains"],
+      return decoder(j, 8) if j.key?("hidden_size")
+
+      { hid: j["hid"], input: j["input"], gains: j["gains"], bits: j["bits"] || 4,
         kinds: j["kinds"].transform_values { |ops| ops.map { |op, *a| [op.to_sym, *a] } } }
     end
   end
 end
 
 if $PROGRAM_NAME == __FILE__
-  abort "usage: xdna_chain.rb #{UopGen::XdnaChain::SPECS.keys.join("|")}|SPEC.json TOKENS > plan.json" unless ARGV.size == 2
+  abort "usage: xdna_chain.rb #{UopGen::XdnaChain::SPECS.keys.join("|")}|SPEC.json|config.json TOKENS > plan.json" unless ARGV.size == 2
   begin
     puts JSON.generate(UopGen::XdnaChain.plan(UopGen::XdnaChain.spec(ARGV[0]), Integer(ARGV[1])))
   rescue UopGen::XdnaChain::Unplannable => e

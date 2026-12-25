@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""A Hugging Face pre-norm decoder with q/k norms (Qwen3) on the XDNA2 NPU, from its config.json alone:
+scripts/uopgen/targets/xdna_chain.rb plans the launches (int8 weights, a scale a row), rows_design.py builds and runs them,
+the host does the attention between them (hostops.c).
+
+  decoder_xdna.py build CHECKPOINT BUILD [--rows 16]
+  decoder_xdna.py run CHECKPOINT BUILD --prompt "..." [--max-new 64] [--no-spec]
+  decoder_xdna.py eval CHECKPOINT BUILD --text FILE [--tokens 224]    # against the float32 reference, teacher-forced
+
+The tokenizer needs the `tokenizers` package in TOKENIZER_PYTHON (default: this Python)."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+import numpy as np
+import rows_design
+from plamo3_chain import HostBuf, _hostops, lookup
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "hexagon-llm" / "common"))
+import llm_reference  # noqa: E402
+
+KB = 16  # positions of a KV cache block (hostops.c)
+
+
+def quantize(w, bits):
+    """symmetric, a scale a row"""
+    top = 2 ** (bits - 1) - 1
+    s = np.abs(w).max(1) / top
+    s[s == 0] = 1.0
+    return np.clip(np.round(w / s[:, None]), -top, top).astype(np.int8), s.astype(np.float32)
+
+
+class Decoder:
+    def __init__(self, ckpt, bdir, maxlen=1024):
+        m = self.ref = llm_reference.Model.load(ckpt, cache_bytes=0)
+        assert m.qk_norm and m.hd == 128 and m.eps == 1e-6, "hostops.c's attention: q/k norms, heads of 128"
+        self.pre = rows_design.Launches(bdir, 1)
+        D = self.D = self.pre.D
+        assert D.HID == m.H and set(D.KINDS) == {"rfirst", "rmid", "rlast"}, "the build is of another model"
+        self.ops, self.NT, self.nb = _hostops(), D.NT, maxlen // KB + 1
+        self.maxlen, self.qkv = maxlen, (m.nh + 2 * m.nkv) * m.hd
+        t = time.time()
+        W = lambda i, n: m.weight(f"model.layers.{i}.{n}.weight")
+        mat = lambda i, *names: quantize(np.concatenate([W(i, n) for n in names]), D.BITS)
+        norm = lambda i: W(i, "input_layernorm") if i < m.L else m.weight("model.norm.weight")
+        qkv = lambda i: mat(i, *(f"self_attn.{x}_proj" for x in "qkv"))
+        self.wts = [self.pre.weight("rfirst", {"qkv": qkv(0)}, {"next": norm(0)})]
+        for i in range(m.L):
+            last = i + 1 == m.L
+            mats = {"o": mat(i, "self_attn.o_proj"), "gu": mat(i, "mlp.gate_proj", "mlp.up_proj"), "d": mat(i, "mlp.down_proj"),
+                    **({"head": quantize(m.weight(m._head), D.BITS)} if last else {"qkv": qkv(i + 1)})}
+            self.wts.append(self.pre.weight("rlast" if last else "rmid", mats,
+                                            {"mlp": W(i, "post_attention_layernorm"), "next": norm(i + 1)}))
+        print(f"weights packed in {time.time() - t:.1f} s, {sum(w.a.size for w in self.wts) / 1e6:.0f} MB", flush=True)
+        self.embed = np.array(m.weight("model.embed_tokens.weight"))
+        self.qn, self.kn = ([np.array(W(i, f"self_attn.{x}_norm")) for i in range(m.L)] for x in "qk")
+        self.cache = [HostBuf(m.nkv * self.nb * 2 * KB * m.hd // 2) for _ in range(m.L)]  # bf16, two an fp32 word
+        self.pos = 0
+
+    def rows(self, toks):
+        """the next len(toks) <= NT positions -> their logits [n, vocab].  The caller moves pos: a draft's rows past it
+        are overwritten"""
+        m, D, o, n, NT = self.ref, self.D, self.ops, len(toks), self.NT
+        assert 0 < n <= NT and self.pos + n <= self.maxlen, "the context is full"
+        P, a = lambda x: x.ctypes.data, self.pre.ar[0].a
+        h = np.zeros((NT, m.H), np.float32)
+        h[:n] = self.embed[np.asarray(toks)]
+        a[D.A_H:D.A_H + h.size] = h.reshape(NT, -1, 16).transpose(1, 0, 2).reshape(-1)
+        f = np.outer(np.arange(self.pos, self.pos + n), m.inv_freq)
+        c, s = np.cos(f), np.sin(f)
+        cs = np.concatenate([c, c, -s, s], 1).astype(np.float32)
+        zero, one = np.zeros(NT, np.float32), np.ones(max(self.qkv, D.KINDS["rlast"]["output"] // NT), np.float32)
+        qkv, att = np.empty((n, self.qkv), np.float32), np.empty((n, m.qdim), np.uint16)
+        name = "rfirst"
+        for i in range(m.L + 1):
+            raw = self.pre.result(0, name, self.pre.start(0, name, self.wts[i]))
+            if i == m.L:
+                break
+            o.finish_rows(P(raw), self.qkv, NT, n, P(zero), P(one), P(qkv), self.qkv)
+            rc = o.attn_rows(P(qkv), n, m.nh, m.nkv, m.hd, self.pos, 0, P(cs), P(self.qn[i]), P(self.kn[i]),
+                             P(self.cache[i].a), self.nb, m.hd ** -0.5, P(att), None, None)
+            assert rc == 0, "hostops.c: unsupported attention shape"
+            o.stage_blk(P(att), n, NT, m.qdim, P(a) + D.A_XO * 4)
+            name = "rmid" if i + 1 < m.L else "rlast"
+        V = D.KINDS["rlast"]["output"] // NT
+        out = np.empty((n, V), np.float32)
+        o.finish_rows(P(raw), V, NT, n, P(zero), P(one), P(out), V)
+        return out[:, :m.vocab]
+
+    def feed(self, toks):
+        """tokens from pos on -> the logits of all of them"""
+        out = []
+        for j in range(0, len(toks), self.NT):
+            out.append(self.rows(toks[j:j + self.NT]))
+            self.pos += len(out[-1])
+        return np.concatenate(out)
+
+    def generate(self, ids, max_new, spec=True):
+        """greedy; spec: a pass's free rows check tokens looked up in the text so far.  (tokens, passes)"""
+        self.pos = passes = 0
+        out = [int(np.argmax(self.feed(ids)[-1]))]
+        while len(out) < max_new and out[-1] not in self.ref.eos_ids and self.pos < self.maxlen:
+            room = min(self.NT, self.maxlen - self.pos, max_new - len(out)) - 1
+            d = lookup(ids + out, room) if spec and room > 0 else []
+            L = np.argmax(self.rows([out[-1]] + d), 1)
+            passes += 1
+            j = 0
+            while j < len(d) and L[j] == d[j] and d[j] not in self.ref.eos_ids:
+                j += 1
+            self.pos += j + 1
+            out += d[:j] + [int(L[j])]
+        return out, passes
+
+
+def tokenizer(ckpt, what, x):
+    code = ("import json, sys\nfrom tokenizers import Tokenizer\nt = Tokenizer.from_file(sys.argv[1])\nx = json.load(sys.stdin)\n"
+            "print(json.dumps(t.encode(x).ids if sys.argv[2] == 'encode' else t.decode(x)))")
+    r = subprocess.run([os.environ.get("TOKENIZER_PYTHON", sys.executable), "-c", code, str(Path(ckpt) / "tokenizer.json"), what],
+                       input=json.dumps(x), stdout=subprocess.PIPE, text=True, check=True)
+    return json.loads(r.stdout)
+
+
+def cmd_eval(a):
+    ids = tokenizer(a.checkpoint, "encode", Path(a.text).read_text())[:a.tokens]
+    d = Decoder(a.checkpoint, a.bdir)
+    got = d.feed(ids)
+    ref, _ = d.ref.forward_full(ids)
+
+    def ppl(L):
+        L = L[:-1].astype(np.float64)
+        L -= L.max(1, keepdims=True)
+        p = L - np.log(np.exp(L).sum(1, keepdims=True))
+        return float(np.exp(-p[np.arange(len(ids) - 1), ids[1:]].mean()))
+    c = lambda x: x - x.mean(1, keepdims=True)
+    print(f"{len(ids)} tokens: top-1 as float32's {(got.argmax(1) == ref.argmax(1)).mean():.1%}; perplexity {ppl(got):.3f}, "
+          f"float32 {ppl(ref):.3f}; logit rms error {np.sqrt(((c(got) - c(ref)) ** 2).mean()):.3f} of {c(ref).std():.3f}")
+
+
+def cmd_run(a):
+    ids = tokenizer(a.checkpoint, "encode", a.prompt)
+    d = Decoder(a.checkpoint, a.bdir)
+    d.rows([ids[0]])  # the first launches touch the weights' pages
+    t0 = time.perf_counter()
+    d.pos = 0
+    d.feed(ids)
+    t1 = time.perf_counter()
+    out, passes = d.generate(ids, a.max_new, not a.no_spec)
+    dt = time.perf_counter() - t1 - (t1 - t0)
+    print(tokenizer(a.checkpoint, "decode", out))
+    print(f"prompt {len(ids)} tokens in {(t1 - t0) * 1e3:.0f} ms; {len(out)} tokens, {passes} passes of "
+          f"{dt / max(passes, 1) * 1e3:.1f} ms: {dt / max(len(out) - 1, 1) * 1e3:.1f} ms/token")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    for c in ("build", "run", "eval"):
+        p = sp.add_parser(c)
+        p.add_argument("checkpoint")
+        p.add_argument("bdir")
+        if c == "build":
+            p.add_argument("--rows", type=int, default=16)
+        elif c == "run":
+            p.add_argument("--prompt", required=True)
+            p.add_argument("--max-new", type=int, default=64)
+            p.add_argument("--no-spec", action="store_true")
+        else:
+            p.add_argument("--text", required=True)
+            p.add_argument("--tokens", type=int, default=224)
+    a = ap.parse_args()
+    if a.cmd == "build":
+        import aie.iron as iron
+        from aie.iron.device import NPU2
+        iron.set_current_device(NPU2())
+        rows_design.build(a.bdir, a.rows, spec=str(Path(a.checkpoint) / "config.json"))
+    else:
+        (cmd_run if a.cmd == "run" else cmd_eval)(a)
+
+
+if __name__ == "__main__":
+    main()
