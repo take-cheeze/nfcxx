@@ -474,6 +474,7 @@ module NfcxxBody
     if v("cuda_target") == "amdgpu"
       @env["NFCXX_SYSTEM_PATHS"] = "#{ROOT}/lib/hip:#{@env["ROCM"] || "/opt/rocm"}/include"
     end
+    @env["NFCXX_SYSTEM_PATHS"] = "#{ROOT}/lib/vulkan" if v("cuda_target") == "vulkan"   # the runtime's header is there
     st = run_cmd(*script_cmd("nfcxx-ensure-tool.rb"), File.join(ROOT, "tools", "cuda-rewrite"), File.join(ROOT, "build", "cuda-rewrite"))
     fail!("", st) unless st == 0
   end
