@@ -61,8 +61,8 @@ fault resets the queues of other processes too, so try a new kernel on another d
 ## InstantGS
 
 InstantGS (3D Gaussian splatting) trains through this path. It needs a sort without lookback, and PyTorch on a `PrivateUse1` device. On the
-playroom scene the RTX 5050 gives SSIM 0.9131 and PSNR 30.83 (CUDA, the same GPU: 0.9129 and 30.80). It takes 13 to 16 s where CUDA
-takes 2.0 s.
+playroom scene the RTX 5050 gives SSIM 0.9131 and PSNR 30.83, and the Radeon 8060S SSIM 0.9131 and PSNR 30.82 (CUDA on the RTX: 0.9129
+and 30.80). The training takes 12 to 14 s on the Radeon, 8 s of it in kernels; CUDA takes 2.0 s on the RTX.
 
 The port found an error in InstantGS that CUDA has as well: `prepareTileWalk` returns tile bounds without a value for a splat that has no
 tiles, and `walkLargeSplatsCUDA` uses them. nvcc's build of that kernel writes outside its buffers after some hundred launches of one
