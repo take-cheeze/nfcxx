@@ -11,7 +11,9 @@
    --cache DIR keeps the machine
    code in DIR for the next run of the same units (qbemir_cache); --sljit compiles each function sljit can take with
    sljit, the baseline tier (qbemir_sljit; QBEMIR_TIER=sljit in the environment does the same), and hot ones again with
-   MIR (tiering: QBEMIR_TIERUP=N, the count of calls and loop iterations, 0 for none); -l loads a shared library (-lstdc++, or a path) whose
+   MIR (tiering: QBEMIR_TIERUP=N, the count of calls and loop iterations, 0 for none; what the sljit code's profile
+   does at a tier-up: QBEMIR_TIERINLINE=N, QBEMIR_TIERDEVIRT=0, QBEMIR_TIERVALUES=1, see qbemir.h's
+   qbemir_prof_stats); -l loads a shared library (-lstdc++, or a path) whose
    symbols the units then find through dlsym. --cache-trim DIR only trims the cache in DIR to its bound
    (QBEMIR_CACHE_MAX), as every write to it does (qbemir_cache_trim). */
 #include <stdio.h>

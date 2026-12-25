@@ -21,20 +21,30 @@
      differ; MIR's inliner moves them by position);
    - the growth is bounded: INLGROW times tierinl IL instructions for the hot function, tierinl for a copy.
 
-   Guarded devirtualization (QBEMIR_TIERDEVIRT, tierdev). The sljit code records at each indirect call the first
-   target it saw and the calls that went elsewhere (qbesljit_prof). devpick reads them at the tier-up: a site whose
+   Guarded devirtualization (QBEMIR_TIERDEVIRT, tierdev). The sljit code records at each indirect call a target it
+   calls and the calls that went elsewhere (qbesljit_prof). devpick reads them at the tier-up: a site whose
    target is a function of the hot function's unit, with few misses, gets that function's name (devt, by the site's
    number: the hot function's calls of a temporary, in the IL's order, as qbesljit numbers them). call() asks devsplit
    first, which emits for such a site
        if callee == the function's address (its stub): the call, as a direct call of that function
        else: the call as it is
-   by having call() translate the call twice. The direct side is inlined like any direct call when the function has
-   a copy (inlpick asks for one). The guard tests the very value called, so the profile only has to be likely: a
-   wrong or racy target, or sites numbered otherwise, costs a compare and nothing else, and nothing is deoptimized. */
+   by having call() translate the call twice. The direct side is inlined like any direct call (inlpick asks for a
+   copy of the function); a site whose direct side would not be is left as it is. The guard tests the very value
+   called, so the profile only has to be likely: a wrong or racy target, or sites numbered otherwise, costs a compare
+   and nothing else, and nothing is deoptimized.
+
+   Value versions (QBEMIR_TIERVALUES=1, tierval; off by default). The sljit code samples a function's first integer
+   parameters at entries shortly before it is hot (qbesljit_vals). specpick takes the parameters that had one value in every sample
+   and that MIR can fold something for: one compared with a constant, or branched on, in a block on a loop (specfolds).
+   The hot function is then parsed once more, and that copy (NAME [version]) is translated with those parameters set
+   to their values instead of read; the hot function's entry (specentry) tests its arguments against the values and,
+   when all agree, is the copy inlined (MIR_INLAY, then a return), else goes on into its own body. The copy's own
+   calls of the function go through the stub, so through the test. Only a function that can have a copy (inlok) of at
+   most SPECMAX IL instructions has a version. */
 
 typedef struct TFnInfo { char *name; uint32_t size; } TFnInfo;
 
-enum { INLDEPTH = 2, INLMAX = 24, INLHOT = 4, INLGROW = 16, TIERINLINE = 24, DEVMISS = 16 };
+enum { INLDEPTH = 2, INLMAX = 24, INLHOT = 4, INLGROW = 16, TIERINLINE = 24, DEVMISS = 16, SPECMAX = 400 };
 
 static uint32_t
 ilsize(Fn *f)
@@ -121,12 +131,20 @@ static const char *devname;        /* call() is translating the direct side of a
 static int devslow;                /* ... or its indirect side */
 static size_t devsites;
 
+/* value versions: the hot function's parameters with a value to test for (bit k: parameter k) and the values; the
+   function is parsed once more, last (specon), and that copy is the version: specmaking while function() translates
+   it, specitem once it is made; devins2: its indirect call sites, as devins */
+static int specmask, specon, specmaking;
+static int64_t specval[QSL_NARG];
+static MIR_item_t specitem;
+static Ins *devins2[QSL_NSITE];
+
 /* a copy's name: no symbol's (lookup finds functions by name), and not the hot function's own in the same module */
 static char *
 inlname(char *name)
 {
 	name = xrealloc(name, strlen(name) + 16);
-	return strcat(name, " [inlined]");
+	return strcat(name, specmaking ? " [version]" : " [inlined]");
 }
 
 static void
@@ -146,6 +164,8 @@ inlreset(void)
 	devname = 0;
 	devslow = 0;
 	devsites = 0;
+	specmask = specon = specmaking = 0;
+	specitem = 0;
 	if (inlf)
 		fclose(inlf);
 	inlf = 0;
@@ -171,7 +191,7 @@ inlparsetext(char *text, size_t len)
 static void
 inlparse(struct TUnit *u, struct Tier *t, char *volatile *bufp)
 {
-	size_t len = u->ntypes + (u->fn[t->n][1] - u->fn[t->n][0]) + 1, at = 0;
+	size_t len = u->ntypes + 2 * (u->fn[t->n][1] - u->fn[t->n][0] + 1), at = 0;
 	char *b;
 
 	for (size_t n = 0; n < ninlk; n++)
@@ -182,15 +202,15 @@ inlparse(struct TUnit *u, struct Tier *t, char *volatile *bufp)
 	if (u->ntypes)
 		memcpy(b, u->types, u->ntypes);
 	at = u->ntypes;
-	for (size_t n = 0; n <= ninlk; n++) {
-		size_t k = n ? inlk[n - 1] : t->n;
+	for (size_t n = 0; n <= ninlk + (size_t)specon; n++) {   /* (the hot function again, last, for its version) */
+		size_t k = n && n <= ninlk ? inlk[n - 1] : t->n;
 		memcpy(b + at, u->text + u->fn[k][0], u->fn[k][1] - u->fn[k][0]);
 		at += u->fn[k][1] - u->fn[k][0];
 		b[at++] = '\n';
 	}
 	inlparsetext(b, at);
-	if (nfn != 1 + ninlk || ndat)
-		fail("%zu functions and %zu data in the text of %zu functions", nfn, ndat, 1 + ninlk);
+	if (nfn != 1 + ninlk + (size_t)specon || ndat)
+		fail("%zu functions and %zu data in the text of %zu functions", nfn, ndat, 1 + ninlk + (size_t)specon);
 }
 
 /* is function k of the unit worth a copy: small, or hot by its own count and not large */
@@ -238,15 +258,15 @@ devpick(QbeMir *q, struct TUnit *u, struct Tier *t)
 	ndev = n;
 }
 
-/* (the hot function is parsed for good) its indirect call sites, by number */
+/* (the hot function is parsed for good) its indirect call sites, by number; those of its version too */
 static void
-devbind(void)
+devbind(Fn *f, Ins **v)
 {
 	int k = 0;
-	for (Blk *b = fns[0]->start; b; b = b->link)
+	for (Blk *b = f->start; b; b = b->link)
 		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++)
 			if (i->op == Ocall && rtype(i->arg[0]) == RTmp && k < ndev)
-				devins[k++] = i;
+				v[k++] = i;
 	if (k != ndev)
 		ndev = 0;
 }
@@ -264,9 +284,9 @@ devsplit(Ins *i, Ins *a0, Ins *a1)
 	MIR_reg_t r;
 	int k, entry;
 
-	if (!ndev || devname || devslow || inlmaking || rtype(i->arg[0]) != RTmp)
+	if (!ndev || devname || devslow || (inlmaking && !specmaking) || rtype(i->arg[0]) != RTmp)
 		return 0;
-	for (k = 0; k < ndev && devins[k] != i; k++)
+	for (k = 0; k < ndev && (specmaking ? devins2 : devins)[k] != i; k++)
 		;
 	if (k == ndev || !devt[k])
 		return 0;
@@ -290,8 +310,126 @@ devsplit(Ins *i, Ins *a0, Ins *a1)
 	call(i, a0, a1);
 	devslow = 0;
 	MIR_append_insn(ctx, fitem, done);
-	devsites++;
+	devsites += !inlmaking;
 	return 1;
+}
+
+static int inlok(Fn *);
+
+/* does MIR fold something when temporary t of f is a constant: t is compared with a constant, or branched on, in a
+   block on a loop (between a jump back, in the IL's order of blocks, and its target). Elsewhere a folded branch saves
+   about what the entry's test costs. */
+static int
+specfolds(Fn *f, Ref t)
+{
+	int *pos = xrealloc(0, (f->nblk + 1) * sizeof *pos), n = 0, found = 0, k, c;
+	char *loop;
+
+	for (Blk *b = f->start; b; b = b->link)
+		pos[b->id] = n++;
+	loop = xrealloc(0, (size_t)n + 1);
+	memset(loop, 0, (size_t)n + 1);
+	for (Blk *b = f->start; b; b = b->link) {
+		Blk *s[2] = {b->s1, b->s2};
+		for (int e = 0; e < 2; e++)
+			if (s[e] && pos[s[e]->id] <= pos[b->id])
+				memset(loop + pos[s[e]->id], 1, (size_t)(pos[b->id] - pos[s[e]->id] + 1));
+		for (uint e = 0; e < b->ntab; e++)
+			if (pos[b->tab[e]->id] <= pos[b->id])
+				memset(loop + pos[b->tab[e]->id], 1, (size_t)(pos[b->id] - pos[b->tab[e]->id] + 1));
+	}
+	for (Blk *b = f->start; b && !found; b = b->link) {
+		if (!loop[pos[b->id]])
+			continue;
+		if ((b->jmp.type == Jjnz || b->ntab) && req(b->jmp.arg, t))
+			found = 1;
+		for (Ins *i = b->ins; i < &b->ins[b->nins] && !found; i++)
+			if (iscmp(i->op, &k, &c) && k != Ks && k != Kd)
+				found = (req(i->arg[0], t) && rtype(i->arg[1]) == RCon && f->con[i->arg[1].val].type == CBits)
+				     || (req(i->arg[1], t) && rtype(i->arg[0]) == RCon && f->con[i->arg[0].val].type == CBits);
+	}
+	free(pos);
+	free(loop);
+	return found;
+}
+
+/* the hot function's parameters worth a version: an integer that had one value in all the samples of its entries, and
+   that MIR can fold something for */
+static void
+specpick(QbeMir *q, struct TUnit *u, struct Tier *t)
+{
+	Fn *f = fns[0];
+	int wide = 0, m;
+
+	if (!inlok(f) || u->pf[t->n].size > SPECMAX)
+		return;
+	m = qbesljit_argvals(q->sl, t->entry, specval, &wide);
+	for (int k = 0; k < QSL_NARG; k++) {
+		Ins *i = &f->start->ins[k];
+		if (!(m >> k & 1))
+			continue;
+		if (i >= &f->start->ins[f->start->nins] || i->op != Opar || i->cls != (wide >> k & 1 ? Kl : Kw) || !specfolds(f, i->to))
+			continue;
+		if (i->cls == Kw)
+			specval[k] = (int32_t)specval[k];
+		specmask |= 1 << k;
+	}
+	specon = specmask != 0;
+}
+
+/* (function(), the parameters) parameter np's value: its argument a, or in the version the value tested for */
+static MIR_op_t
+specarg(int np, MIR_op_t a)
+{
+	return specmaking && np < QSL_NARG && (specmask >> np & 1) ? MIR_new_int_op(ctx, specval[np]) : a;
+}
+
+static MIR_type_t argty(int, int);
+static MIR_item_t proto(int, size_t, MIR_type_t *, size_t, MIR_var_t *);
+
+/* (function(), after the hot function's parameters) the test of the arguments and the version inlined: when each
+   tested parameter has its value, the function is its version, called with the arguments it got */
+static void
+specentry(Fn *f, int nres, MIR_type_t *rt)
+{
+	MIR_insn_t generic;
+	MIR_var_t *vars;
+	MIR_op_t *ops;
+	MIR_op_t res = IM(0);
+	char (*nm)[16];
+	int npar = 0, nop = 2;
+
+	if (!specitem || inlmaking || f != fns[0])
+		return;
+	for (Ins *i = f->start->ins; i < &f->start->ins[f->start->nins] && ispar(i->op); i++)
+		npar++;
+	generic = MIR_new_label(ctx);
+	vars = xrealloc(0, (npar + 1) * sizeof *vars);
+	ops = xrealloc(0, (npar + 4) * sizeof *ops);
+	nm = xrealloc(0, (npar + 1) * sizeof *nm);
+	for (int k = 0; k < npar; k++)
+		snprintf(nm[k], sizeof nm[k], "a%d", k);
+	for (int k = 0; k < QSL_NARG && k < npar; k++)
+		if (specmask >> k & 1)
+			EMIT(f->start->ins[k].cls == Kl ? MIR_BNE : MIR_BNES, MIR_new_label_op(ctx, generic),
+			     MIR_new_reg_op(ctx, MIR_reg(ctx, nm[k], fitem->u.func)), MIR_new_int_op(ctx, specval[k]));
+	if (nres) {
+		res = MIR_new_reg_op(ctx, newreg(rt[0] == MIR_T_F || rt[0] == MIR_T_D ? rt[0] : MIR_T_I64));
+		ops[nop++] = res;
+	}
+	for (int k = 0; k < npar; k++) {
+		Ins *i = &f->start->ins[k];
+		vars[k] = (MIR_var_t){argty(i->op, i->cls), "a", 0};
+		ops[nop++] = MIR_new_reg_op(ctx, MIR_reg(ctx, nm[k], fitem->u.func));
+	}
+	ops[0] = MIR_new_ref_op(ctx, proto(0, (size_t)nres, rt, (size_t)npar, vars));
+	ops[1] = MIR_new_ref_op(ctx, specitem);
+	emit_(MIR_INLAY, (size_t)nop, ops);
+	emit_(MIR_RET, (size_t)nres, &res);
+	MIR_append_insn(ctx, fitem, generic);
+	free(vars);
+	free(ops);
+	free(nm);
 }
 
 /* (the hot function is parsed, alone) its callees worth a copy, parsed with it: fns[0] is still the hot function,
@@ -313,6 +451,8 @@ inlpick(QbeMir *q, struct TUnit *u, struct Tier *t, char *volatile *bufp)
 	}
 	if (q->tierdev)
 		devpick(q, u, t);
+	if (q->tierval)
+		specpick(q, u, t);
 	inlk = xrealloc(0, INLMAX * sizeof *inlk);
 	for (int k = 0; k < ndev && q->tierinl; k++)   /* a tested target is called from here: a copy when it is not large */
 		if (devt[k] && ninlk < INLMAX && u->pf[devk[k]].size <= (uint32_t)(INLHOT * q->tierinl)) {
@@ -322,11 +462,11 @@ inlpick(QbeMir *q, struct TUnit *u, struct Tier *t, char *volatile *bufp)
 			if (n == ninlk)
 				inlk[ninlk++] = (uint32_t)devk[k];
 		}
-	if (ninlk)
+	if (ninlk || specon)
 		inlparse(u, t, bufp);
 	for (int depth = 0; depth < INLDEPTH && q->tierinl; depth++) {
-		size_t n0 = ninlk, nfn0 = nfn;
-		for (size_t j = from; j < nfn; j++)
+		size_t n0 = ninlk, nfn0 = nfn - (size_t)specon;
+		for (size_t j = from; j < nfn0; j++)
 			for (Blk *b = fns[j]->start; b; b = b->link)
 				for (Ins *i = b->ins; i < &b->ins[b->nins]; i++) {
 					Con *c;
@@ -373,7 +513,7 @@ inlcopies(QbeMir *q)
 {
 	if (nfn > 1)
 		inlc = xrealloc(0, nfn * sizeof *inlc);
-	for (size_t j = nfn; j-- > 1;) {
+	for (size_t j = nfn - (size_t)specon; j-- > 1;) {
 		Fn *f = fns[j];
 		MIR_item_t it;
 		if (!inlok(f))
@@ -387,10 +527,21 @@ inlcopies(QbeMir *q)
 			continue;
 		inlc[ninlc++] = (InlCopy){symname(f->name), f, it, inlsize};
 	}
+	devbind(fns[0], devins);
+	if (specon) {   /* the version: the hot function's text with the tested parameters set, and all it would inline */
+		MIR_item_t it;
+		devbind(fns[nfn - 1], devins2);
+		inlmaking = specmaking = 1;
+		inlsize = ilsize(fns[nfn - 1]);
+		inlcap = inlsize + INLGROW * (uint32_t)q->tierinl;
+		it = function(fns[nfn - 1]);
+		inlmaking = specmaking = 0;
+		if (!it->u.func->first_lref && !it->u.func->jret_p && !it->u.func->vararg_p)
+			specitem = it;
+	}
 	inlsize = ilsize(fns[0]);
 	inlcap = inlsize + INLGROW * (uint32_t)q->tierinl;
 	inlsites = 0;
-	devbind();
 }
 
 /* the copy a direct call i of the function being translated can inline (its arguments: a0 to a1), or 0 */
@@ -451,6 +602,12 @@ inlend(QbeMir *q, int made)
 			fprintf(stderr, "qbemir tier: $%s: %zu calls inlined (%zu callees copied)\n", fns ? fns[0]->name : "?", inlsites,
 			        ninlc);
 	}
+	if (made && specitem) {
+		q->nvalver++;
+		if (getenv("QBEMIR_TIERDEBUG"))
+			fprintf(stderr, "qbemir tier: $%s: a version for its arguments' values (parameters %#x)\n",
+			        fns ? fns[0]->name : "?", specmask);
+	}
 	if (made && devsites) {
 		q->ndevirt += devsites;
 		if (getenv("QBEMIR_TIERDEBUG"))
@@ -466,6 +623,6 @@ qbemir_prof_stats(QbeMir *q, size_t *inlined, size_t *inlfns, size_t *devirt, si
 	*inlined = q->ninlined;
 	*inlfns = q->ninlfn;
 	*devirt = q->ndevirt;
-	*versions = 0;
+	*versions = q->nvalver;
 	pthread_mutex_unlock(&qlock);
 }

@@ -100,6 +100,7 @@ typedef struct {
 
 /* tiering (qbesljit_tier): what a function's code counts down, on entry and on each loop back edge, and its stub */
 enum { PROFSWAP = 16 };   /* (the call-target profile: see profsite) */
+enum { SAMPCHASE = 256 }; /* (the argument profile: see tierhot) */
 typedef struct SHot SHot;
 static void profinit(SHot *, int);
 struct SHot {
@@ -110,6 +111,11 @@ struct SHot {
 	/* the call-target profile (qbesljit_prof): each indirect call site's first target and the calls that went
 	   elsewhere, at their offsets from count (the code addresses them by the count's constant) */
 	int32_t nsite;
+	/* the argument profile (qbesljit_vals): the entry's out-of-line code stores the sampled parameters in arg and
+	   which in entered (bit k: parameter k; bit QSL_NARG + k: it is an l); tierhot keeps the first sample (val), the
+	   parameters equal in all (same), the samples taken, and sets the count to rearm for the next one */
+	int32_t entered, nsamp, same, kinds, rearm, chase, fail;
+	int64_t arg[QSL_NARG], val[QSL_NARG];
 	struct SSite { void *target; uint32_t miss, pad; } site[];
 };
 
@@ -147,6 +153,7 @@ struct QbeSljit {
 	void *(*hot)(void *, void *);
 	void *hotarg;
 	int prof;   /* the call-target profile (qbesljit_prof) */
+	int vals;   /* the argument profile (qbesljit_vals) */
 	unsigned char *stubs;
 	size_t nstubs;
 	void **chunks;
@@ -297,6 +304,59 @@ qbesljit_prof(QbeSljit *s, int on)
 	s->prof = on;
 }
 
+void
+qbesljit_vals(QbeSljit *s, int on)
+{
+	s->vals = on;
+}
+
+int
+qbesljit_argvals(QbeSljit *s, void *entry, int64_t val[QSL_NARG], int *wide)
+{
+	for (size_t n = 0; s->tier && n < s->nfn; n++)
+		if (s->fn[n].entry == entry && s->fn[n].hot) {
+			SHot *h = s->fn[n].hot;
+			if (__atomic_load_n(&h->nsamp, __ATOMIC_RELAXED) < QSL_NSAMP)
+				return 0;
+			for (int k = 0; k < QSL_NARG; k++)
+				val[k] = __atomic_load_n(&h->val[k], __ATOMIC_RELAXED);
+			*wide = h->kinds >> QSL_NARG;
+			return h->same & h->kinds & ((1 << QSL_NARG) - 1);
+		}
+	return 0;
+}
+
+/* the count of a function that samples its arguments (rearm > 0): the last QSL_NSAMP - 1 samples are rearm apart */
+static int32_t
+hotstart(QbeSljit *s, SHot *h, int sampled)
+{
+	h->rearm = s->vals && sampled ? (int32_t)(s->tier / 16) : 0;
+	return (int32_t)s->tier - (QSL_NSAMP - 1) * h->rearm;
+}
+
+/* (tierhot, from the entry's out-of-line code: e is its `entered`) a sample of the arguments; 1 when the count is set
+   again for another */
+static int
+argsample(SHot *h, int e)
+{
+	int n = __atomic_load_n(&h->nsamp, __ATOMIC_RELAXED);
+
+	if (!n) {
+		for (int k = 0; k < QSL_NARG; k++)
+			h->val[k] = h->arg[k];
+		h->kinds = e;
+		h->same = e & ((1 << QSL_NARG) - 1);
+	} else
+		for (int k = 0; k < QSL_NARG; k++)
+			if (e >> (QSL_NARG + k) & 1 ? h->val[k] != h->arg[k] : (int32_t)h->val[k] != (int32_t)h->arg[k])
+				h->same &= ~(1 << k);
+	__atomic_store_n(&h->nsamp, n + 1, __ATOMIC_RELAXED);
+	if (n + 1 >= QSL_NSAMP || h->rearm <= 0)
+		return 0;
+	__atomic_store_n(&h->count, h->rearm, __ATOMIC_RELAXED);
+	return 1;
+}
+
 int
 qbesljit_sites(QbeSljit *s, void *entry, void *target[QSL_NSITE], uint32_t miss[QSL_NSITE])
 {
@@ -329,7 +389,28 @@ static void
 tierhot(SHot *h)
 {
 	void *to;
+	int e = h->entered ? __atomic_exchange_n(&h->entered, 0, __ATOMIC_RELAXED) : 0;
 
+	/* a function that samples its arguments, and has not all its samples yet: the count ran out at an entry, which
+	   stored them (again a little later, for the next sample), or in a loop: then the count is 1 until the next
+	   entry, so that it is that entry's, for SAMPCHASE loop ends at most (a long loop: the count again, once) */
+	if (h->rearm && h->nsamp < QSL_NSAMP && h->fail < 2 && !__atomic_load_n(&h->done, __ATOMIC_ACQUIRE)) {
+		if (e) {
+			h->chase = 0;
+			if (argsample(h, e))
+				return;
+		} else if (h->chase < SAMPCHASE) {
+			h->chase++;
+			__atomic_store_n(&h->count, 1, __ATOMIC_RELAXED);
+			return;
+		} else {
+			h->chase = 0;
+			if (++h->fail < 2) {
+				__atomic_store_n(&h->count, h->rearm, __ATOMIC_RELAXED);
+				return;
+			}
+		}
+	}
 	__atomic_store_n(&h->count, INT32_MAX, __ATOMIC_RELAXED);
 	if (__atomic_load_n(&h->done, __ATOMIC_ACQUIRE))
 		return;
@@ -1899,12 +1980,40 @@ hotfn(void)
 	return qsl_hotcall() ? SLJIT_FUNC_ADDR(qsl_hotcall()) : SLJIT_FUNC_ADDR(tierhot);
 }
 
+/* the argument profile (qbesljit_vals): the function's parameters that are sampled (bit k: parameter k; bit
+   QSL_NARG + k: it is an l) and their temporaries */
+static int sampmask;
+static Ref samp[QSL_NARG];
+
+/* (the entry's out-of-line code, before tierhot) the sampled parameters, which are where the entry left them, into
+   the count's arg, and which into its entered */
+static void
+sampstore(void)
+{
+	hotcount(SLJIT_R0);
+	for (int k = 0; k < QSL_NARG; k++)
+		if (sampmask >> k & 1) {
+			sljit_s32 op = sampmask >> (QSL_NARG + k) & 1 ? SLJIT_MOV : SLJIT_MOV32;
+			sljit_sw off = (sljit_sw)((char *)&curhot->arg[k] - (char *)&curhot->count);
+			Opd s = slot(samp[k]);
+			if (s.a & SLJIT_MEM) {
+				sljit_emit_op1(C, op, SLJIT_R1, 0, s.a, s.w);
+				s = (Opd){SLJIT_R1, 0};
+			}
+			sljit_emit_op1(C, op, SLJIT_MEM1(SLJIT_R0), off, s.a, s.w);
+		}
+	sljit_emit_op1(C, SLJIT_MOV32, SLJIT_MEM1(SLJIT_R0), (sljit_sw)((char *)&curhot->entered - (char *)&curhot->count),
+	               SLJIT_IMM, sampmask);
+}
+
 static void
 hotcalls(void)
 {
 	for (size_t n = 0; n < nhots; n++) {
 		int kinds = qsl_hotcall() ? 1 : 3;
 		sljit_set_label(hots[n].j, sljit_emit_label(C));
+		if (hots[n].pos == EPOS && sampmask && curhot->rearm)
+			sampstore();
 		scrsave(hots[n].pos, kinds, 0);
 		/* (the addresses as patchable constants, so that the code cache can move the code: qbesljit_put) */
 		hotref(QSL_HOT, sljit_emit_const(C, SLJIT_MOV, SLJIT_R0, 0, (sljit_sw)(uintptr_t)curhot));
@@ -3240,7 +3349,14 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 				if (i->op == Ocall && rtype(i->arg[0]) == RTmp && nprofins < QSL_NSITE)
 					profins[nprofins++] = i;
 		curhot = xalloc(sizeof *curhot + (size_t)nprofins * sizeof curhot->site[0]);
-		curhot->count = (int32_t)s->tier;
+		sampmask = 0;
+		for (i = f->start->ins; i < &f->start->ins[f->start->nins] && ispar(i->op) && i - f->start->ins < QSL_NARG; i++)
+			if (i->op == Opar && (i->cls == Kw || i->cls == Kl) && s->vals) {   /* the parameters sampled */
+				int k = (int)(i - f->start->ins);
+				sampmask |= 1 << k | (i->cls == Kl) << (QSL_NARG + k);
+				samp[k] = i->to;
+			}
+		curhot->count = hotstart(s, curhot, sampmask);
 		curhot->s = s;
 		profinit(curhot, nprofins);
 		sf.hot = curhot;
@@ -3703,7 +3819,7 @@ qbesljit_put(QbeSljit *s, const QslFn *f)
 	if (f->hot) {
 		/* (its code may record call targets, at QSL_NSITE sites at most: how many is not saved) */
 		sf.hot = xalloc(sizeof *sf.hot + QSL_NSITE * sizeof sf.hot->site[0]);
-		sf.hot->count = (int32_t)s->tier;
+		sf.hot->count = hotstart(s, sf.hot, 0);   /* (no samples of its arguments: what its code stores is not saved) */
 		sf.hot->s = s;
 		profinit(sf.hot, QSL_NSITE);
 		if (!(sf.entry = sf.hot->stub = stubnew(s, sf.code))) {

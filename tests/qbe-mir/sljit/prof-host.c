@@ -13,7 +13,7 @@
 #include "qbemir.h"
 
 static const struct { const char *name; long arg; } ks[] = {
-	{"kvirt", 7}, {"kfnptr", 5}, {"kinl2", 3}, {"kpfib", 16}, {"kinlrows", 4}, {"kinl", 2},
+	{"kvirt", 7}, {"kfnptr", 5}, {"kinl2", 3}, {"kpfib", 16}, {"kinlrows", 4}, {"kinl", 2}, {"kvalue", 30},
 };
 enum { NK = sizeof ks / sizeof ks[0], NT = 4, ROUNDS = 40 };
 static long (*fn[NK])(long), want[NK];

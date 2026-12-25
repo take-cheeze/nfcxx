@@ -827,8 +827,10 @@ call to another function of the unit, recursion included, is a call through that
 the tier-up inlines it (below).
 
 **Profile-guided tier-up** (`tools/qbe-mir/qbeprof.c`, part of qbemir.c's translation unit). What the sljit tier
-knows when a function gets hot goes to MIR with it. `qbemir_prof_stats` (and `qbemir-run --time`) counts what it did;
-`tests/qbe-mir/tierprof.sh` tests it and `--bench` measures it.
+knows when a function gets hot goes to MIR with it: which callees to inline, what the indirect calls called, and
+(off by default) what values the arguments had. `qbemir_prof_stats` (and `qbemir-run --time`) counts what it did;
+`tests/qbe-mir/tierprof.sh` tests it and `--bench` measures it. With `QBEMIR_TIERINLINE=0 QBEMIR_TIERDEVIRT=0`
+tiering is as it was; without the sljit tier or with `QBEMIR_TIERUP=0` none of it exists.
 
 *Inlining* (`QBEMIR_TIERINLINE=N`, 24 by default, 0 for none: tiering as it was). A hot function's direct calls of its
 unit's own functions are inlined when MIR compiles it. The tier-up parses the hot function, finds the callees worth
@@ -919,6 +921,44 @@ the sljit code 3 instructions an indirect call until the tier-up: `kvirt(2000)` 
 88.11 M instructions against 82.10 M without (7%), `kfnptr` 79.89 against 73.89 M.
 `tierprof.sh` runs `il/prof_devirt.ssa` at counts from 1 to 20000 (20 sites split at 20 and 1000), and
 `sljit/prof-host.c`: the kernels in four threads at once, 960 of 960 runs as MIR's.
+
+*Value versions* (`QBEMIR_TIERVALUES=1`; off by default, for what it measured: below). The sljit code samples the
+plain integer parameters (`w` or `l`) among a function's first four, at four entries before the function is hot, with
+nothing added to the code every call runs: the count starts three sixteenths early (3 times
+`count / 16`), the out-of-line code of an entry whose decrement finds zero stores the parameters after the count
+before it calls `tierhot`, and `tierhot` keeps the first sample, clears the parameters that differ in a later one,
+and sets the count to `count / 16` for the next. When the count runs out in a loop instead, it is set to 1 until the
+next entry, so that the next entry's decrement is the one that finds zero: every loop end goes out of line meanwhile,
+256 at most (a longer loop: the count again, once; then the function tiers without its samples). A count below 16
+samples nothing (the tests at 1, 2 and 5 tier as before), nor does sljit code loaded from the cache.
+
+At the tier-up a parameter is taken when it had one value in all four samples and MIR can fold something for it:
+it is compared with a constant, or branched on, in a block on a loop (`specfolds`; elsewhere a folded branch saves
+what the entry's test costs). The hot function is then parsed once more, and that copy (`NAME [version]`) is
+translated with the parameter set to the value instead of read. The hot function's entry tests its arguments (the
+lower half of a `w`) and, when all agree, is the version, inlined (`inlay`, then a return); else its own body. The
+version's own calls of the function go through the stub, so through the test. Refused: a function that cannot have a
+copy (the rules of inlining) or of more than 400 IL instructions, a parameter past the fourth, a float, a value that
+varied. The test is on the arguments, so a sample that lied (a race, a value that changes after the tier-up:
+`il/prof_values.ssa`'s `changes`) costs a compare.
+
+What MIR folds is the control flow: `kvalue` (a loop that selects one of four operations by a parameter that is
+always 2) executes 10.76 M instructions a call of `kvalue(20000)` with the version against 24.72 M without (MIR `-O2`
+alone 24.22 M, sljit alone 28.58 M). In time that is within the VM's noise: 7.0-7.5 ms against 7.4-7.6 ms for
+`kvalue(100000)` (best of 5 calls, five runs each), and nothing at all when the selected operation is a
+multiplication, whose latency the loop waits for either way: the compares that go away were predicted and off the
+loop's critical path. MIR does not fold arithmetic on a constant operand (a remainder by a parameter that is always 7
+runs as fast as one by the constant 7: 9.3 ms both). Against that, the tier-up of a function with a version costs
+0.7-1.0 ms instead of 0.5 ms, its code is twice the size, and the 500-function test executes 1.1% more instructions
+at start (the parameters' stores in each entry's out-of-line code). So it is off by default: `QBEMIR_TIERVALUES=1`
+turns it on (the cache key holds it). `tierprof.sh` runs `il/prof_values.ssa` (4 versions at counts 20 and 100, none
+without the switch), QBE's tests at 20 and 100 and the threads with it on; Path B's cases pass with it at 20 (1
+version, in `eval_order_calls`).
+
+**What the profile cost at start.** The 500-function test (no tier-up happens), instructions of the whole run
+(callgrind): 70.17 M with tiering as it was, 70.52 M with the names and sizes kept for inlining (+0.5%), 70.62 M with
+the call targets' slots (+0.14%), 71.39 M with the argument samples (+1.1%; off by default); 57.38 M with
+`QBEMIR_TIERUP=0`.
 
 **Frames already running** keep running the sljit code (there is no on-stack replacement). A function called once
 whose loop got hot finishes in sljit, and only its next call runs MIR's code. sljit's code is never freed before
@@ -1061,8 +1101,15 @@ rest, and frames that were already running when their function was tiered.
   sljit. A failure inside MIR's module or link stops tiering for the context.
 - MIR's code calls a function of its unit through a register (`movabs`, `call *r`), where the tier-up does not inline
   the call ("Profile-guided tier-up").
+- The profile is the unit's: a callee or a call target in another unit is called as before (MIR could inline across
+  modules only with that unit's IL in the tier's module too, and its symbols). The inlining decision knows a callee's
+  own count, not the edge's. A function tiered on its first calls has no targets and no samples yet, and nothing
+  tiers it again when they arrive.
 
 **Next.**
+- The profile: a second tier-up of a function whose first one came before its call sites had targets; callees of
+  other units; value versions are only worth their compile where the optimizer folds more than branches (MIR has no
+  division by a constant, no unrolling by a known trip count).
 - Tiering: weigh loop iterations below calls, or add
   on-stack replacement, so that a function called once does not tier for nothing.
 - On-stack replacement at loop headers (a design, not done). The count at a loop end already knows the loop: when it

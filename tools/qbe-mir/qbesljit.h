@@ -56,6 +56,17 @@ int qbesljit_used(QbeSljit *, void *entry);
 enum { QSL_NSITE = 16 };
 void qbesljit_prof(QbeSljit *, int on);
 int qbesljit_sites(QbeSljit *, void *entry, void *target[QSL_NSITE], uint32_t miss[QSL_NSITE]);
+/* The argument profile (with tiering; set before the first qbesljit_fn): on, a function whose first QSL_NARG
+   parameters include plain integers (w or l) samples them at QSL_NSAMP entries before it is hot: the count runs out
+   a little early, the out-of-line code of an entry stores them, and the count is set again for the next sample
+   (nothing is added to the code that runs every call; when the count runs out in a loop it is 1 until the next
+   entry, for 256 loop ends at most). qbesljit_argvals gives, for the function whose entry (stub) is entry, the
+   parameters (bit k: parameter k) that had one value in all QSL_NSAMP samples, the value (val[k]; a w's low half)
+   and which are l (*wide); 0 when fewer samples were taken (loops too long between entries) or tiering's count is
+   below 16. Not exact under threads: a user must test the value it acts on. */
+enum { QSL_NARG = 4, QSL_NSAMP = 4 };
+void qbesljit_vals(QbeSljit *, int on);
+int qbesljit_argvals(QbeSljit *, void *entry, int64_t val[QSL_NARG], int *wide);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 /* GDB's JIT interface (qbemir-elf.h), set before qbesljit_link: each qbesljit_link registers the functions it linked,

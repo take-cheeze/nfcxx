@@ -262,3 +262,60 @@ function l $kfnptr(l %reps) {
 	call $free(l %p)
 	ret %s1
 }
+
+# ---- value versions: a parameter that selects the operation of a loop, the same at every call ----
+# (the operation is two additions: with a multiplication there the loop waits for it, and runs no faster for the
+# compares it no longer makes)
+data $opcell = { l 2 }
+
+function l $vstep(l %op, l %x, l %n) {
+@start
+@loop
+	%i =l phi @start 0, @next %i1
+	%v =l phi @start %x, @next %v1
+	%c0 =w ceql %op, 0
+	jnz %c0, @add, @t1
+@t1
+	%c1 =w ceql %op, 1
+	jnz %c1, @xor, @t2
+@t2
+	%c2 =w ceql %op, 2
+	jnz %c2, @mul, @other
+@add
+	%va =l add %v, %i
+	jmp @next
+@xor
+	%t =l mul %i, 3
+	%vx =l xor %v, %t
+	jmp @next
+@mul
+	%vm0 =l add %v, %v
+	%vm =l add %vm0, %i
+	jmp @next
+@other
+	%vo =l sub %v, %i
+	jmp @next
+@next
+	%v1 =l phi @add %va, @xor %vx, @mul %vm, @other %vo
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %v1
+}
+
+export
+function l $kvalue(l %reps) {
+@start
+@loop
+	%r =l phi @start 0, @loop %r1
+	%s =l phi @start 1, @loop %s2
+	%op =l loadl $opcell
+	%s1 =l call $vstep(l %op, l %s, l 100)
+	%s2 =l and %s1, 1048575
+	%r1 =l add %r, 1
+	%c =w csltl %r1, %reps
+	jnz %c, @loop, @done
+@done
+	ret %s2
+}
