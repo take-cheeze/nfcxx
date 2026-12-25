@@ -690,9 +690,8 @@ elsif ENV["PATHB_IR"].to_s.empty?
   if proof_gate == 0 && borrow_gate == 0
     omp_opt = openmp == 1 ? ["--openmp"] : []
     # (with --openmp the check sees the program without it, so it is another parse)
-    shared_opt = borrow_out.empty? || openmp == 1 ? [] : ["--borrow-out=#{borrow_out}.part"]
+    shared_opt = borrow_out.empty? || openmp == 1 ? [] : ["--borrow-out=#{borrow_out}"]
     frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *shared_opt, *omp_opt, *dump_opts, *opts, src, out: ir)
-    File.rename("#{borrow_out}.part", borrow_out) if frc == 0 && !shared_opt.empty? && File.file?("#{borrow_out}.part")
     warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
     exit frc unless frc == 0
     if openmp == 1   # the code that other threads run becomes functions of its own, before anything else reads the IR

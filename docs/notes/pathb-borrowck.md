@@ -4252,7 +4252,7 @@ without a contract.
 ### Speed
 
 The check runs beside the compile. One parse serves both: with `--borrow-out=FILE` (`NFCXX_IR_BORROW_OUT`) the front end forks before
-it prints, and the child writes the checker's IR to FILE while the parent prints the compile's; the check waits for that file and
+it prints, and the child writes the checker's IR to FILE while the parent prints the compile's and goes on without waiting; the check waits for that file and
 runs the front end itself when there is none (the front end failed, or `-fopenmp`, where the check sees another program).
 
 What is left is mostly the checker, one thread. The search for a summary dominates it. It keeps what it derives from a function's text

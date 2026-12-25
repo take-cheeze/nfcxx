@@ -236,6 +236,7 @@ then ok "-fborrowck=warn says nothing of a refused construct"; else bad "-fborro
 # One parse prints both IRs (pathb-dump.rb --borrow-out): each is what a run of its own prints.
 dump() { scripts/pathb-dump.rb --ir "$@" "$cases/valid_cxx.cpp" 2>/dev/null; }
 dump --ir-fresh --ir-noinline >"$tmp/ir1"; dump --borrow --ir-loc >"$tmp/ir2"; dump --ir-fresh --ir-noinline --borrow-out="$tmp/ir4" >"$tmp/ir3"
+for _ in $(seq 200); do [ -e "$tmp/ir4" ] && break; sleep 0.05; done   # (written beside the compile, which does not wait for it)
 if [ -s "$tmp/ir1" ] && [ -s "$tmp/ir2" ] && cmp -s "$tmp/ir1" "$tmp/ir3" && cmp -s "$tmp/ir2" "$tmp/ir4"
 then ok "one parse prints the compile's IR and the checker's"; else bad "--borrow-out differs from two runs"; fi
 # With -fopenmp the check has a parse of its own.

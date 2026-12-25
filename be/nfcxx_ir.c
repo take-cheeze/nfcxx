@@ -32,9 +32,7 @@ Anything not lowered prints an (unsupported KIND NAME) marker, counted by NFCXX_
 #include <string.h>
 #include <unistd.h>
 #if !defined(_WIN32)
-#include <errno.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #endif
 
 USING_NAMESPACE_EDG
@@ -10682,7 +10680,9 @@ static void ir_print_module(void);
    NFCXX_IR_BORROW_OUT=PATH (pathb-dump.rb --borrow-out): the module is printed twice from the one parse, by two processes: a
    child writes what `--borrow --ir-loc` prints to PATH (-fborrowck, docs/notes/pathb-borrowck.md, "Speed"), and this one prints the compile's IR as
    usual. The printer's state is all set below here, so the child's output is that of a run of its own. The child's messages
-   are the compile's own, so they are dropped. PATH is removed when the child fails. */
+   are the compile's own, so they are dropped. This process does not wait for the child, which would hold up the compile: the
+   child writes PATH.part, which becomes PATH once it is whole, and leaves an empty PATH.none when it could not write it (none of
+   these when it crashed). */
 void nfcxx_ir_back_end(void)
 {
 #if !defined(_WIN32)
@@ -10699,21 +10699,17 @@ void nfcxx_ir_back_end(void)
       unsetenv("NFCXX_IR_NOINLINE");
       unsetenv("NFCXX_IR_VEC_HELPERS");
       unsetenv("NFCXX_PATHB_STATS");
-      if (freopen("/dev/null", "w", stderr) == NULL || freopen(borrow_out, "w", stdout) == NULL) _exit(EXIT_FAILURE);
-      ir_print_module();
-      _exit(fflush(stdout) == 0 && !ferror(stdout) ? 0 : EXIT_FAILURE); /* (not exit: the front end's files are the parent's) */
+      char *part = ir_fmt("%s.part", borrow_out);
+      if (freopen("/dev/null", "r", stdin) != NULL && freopen("/dev/null", "w", stderr) != NULL && freopen(part, "w", stdout) != NULL) {
+        ir_print_module();
+        if (fflush(stdout) == 0 && !ferror(stdout) && rename(part, borrow_out) == 0) _exit(0); /* (not exit: the front end's files are the parent's) */
+      }
+      if (freopen(ir_fmt("%s.none", borrow_out), "w", stdout) == NULL) _exit(EXIT_FAILURE);
+      _exit(EXIT_FAILURE);
     }
   }
 #endif
   ir_print_module();
-#if !defined(_WIN32)
-  if (child > 0) {
-    int status = 0;
-    pid_t got;
-    do got = waitpid(child, &status, 0); while (got < 0 && errno == EINTR);
-    if (got != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) unlink(borrow_out);
-  }
-#endif
 }
 
 static void ir_print_module(void)
