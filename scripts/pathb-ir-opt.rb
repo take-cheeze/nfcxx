@@ -2753,12 +2753,17 @@ def cprop_function(children)
   end
   resolve = lambda { |x| x.is_a?(String) && consts[x] ? consts[x] : x }
   walk = nil
-  walk = lambda do |list, known0|
+  # at_case: what is known at each case of the switch around list, whatever ran before it in the text
+  walk = lambda do |list, known0, at_case|
     known = known0.dup
     list.each do |s|
       next unless s.is_a?(Array)
       h = head(s)
-      if h == "store" && s.length == 4 && s[2].is_a?(String) && s[2].start_with?("$\"") && eligible[unq(s[2])]
+      if h == "label"
+        known = {}   # a goto comes from another place, where the slots may have other values
+      elsif h == "case" || h == "default"
+        known = at_case.dup
+      elsif h == "store" && s.length == 4 && s[2].is_a?(String) && s[2].start_with?("$\"") && eligible[unq(s[2])]
         v = resolve.call(s[3])
         if const_form?(v)
           known[unq(s[2])] = v
@@ -2787,11 +2792,11 @@ def cprop_function(children)
         inner_once = known.dup
         stored_in.call(s).each { |n| known.delete(n) }
         if SROA_CONTAINERS.include?(h)
-          walk.call(s.drop(1), inner_once)
+          walk.call(s.drop(1), inner_once, at_case)
         elsif h == "if"
-          s.drop(1).each { |c| walk.call(c.drop(1), inner_once) if c.is_a?(Array) && SROA_CONTAINERS.include?(head(c)) }
+          s.drop(1).each { |c| walk.call(c.drop(1), inner_once, at_case) if c.is_a?(Array) && SROA_CONTAINERS.include?(head(c)) }
         else
-          s.drop(1).each { |c| walk.call(c.drop(1), known.dup) if c.is_a?(Array) && SROA_CONTAINERS.include?(head(c)) }
+          s.drop(1).each { |c| walk.call(c.drop(1), known.dup, h == "switch" ? known.dup : at_case) if c.is_a?(Array) && SROA_CONTAINERS.include?(head(c)) }
         end
       else
         # a statement with a store inside (none here, but keep the knowledge honest)
@@ -2800,7 +2805,7 @@ def cprop_function(children)
     end
   end
   # the function's statements form the top list (its header forms are not statements)
-  walk.call(children.reject { |f| head(f) == "slot" || head(f) == "params" || head(f) == "ret" }, {})
+  walk.call(children.reject { |f| head(f) == "slot" || head(f) == "params" || head(f) == "ret" }, {}, {})
   return children if consts.empty?
   subst = lambda do |x|
     if x.is_a?(Array)
