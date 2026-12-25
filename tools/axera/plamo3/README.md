@@ -138,6 +138,42 @@ A pass is the weights' bandwidth (109 MB of int8 weights a layer). 4-bit weights
 takes no 4-bit weight type: `weight_data_type` in a layer config accepts `S8`, `U8`, `S16`, `FP16` and `BF16`, and rejects
 `S4`, `U4`, `INT4`, `S2`, `U2`, `S3`, `U3`, `FP8` and `E4M3` (Pulsar2 7.0). Only `pulsar2 llm_build` has `s4`.
 
+### 4-bit weights through `llm_build` (probed, not taken)
+
+Probe: a 2-layer Qwen3-format checkpoint with PLaMo's layer sizes (hidden 2560, MLP 10240, 16 query / 4 KV heads, random
+weights, a 4096-token vocabulary so the post model builds in seconds), `pulsar2 llm_build --weight_type s8` and `s4`,
+`--kv_cache_len 1023`, `--prefill_len` 32 / 64 / 128, three cores. One layer on the card (`../tools/bench_shape_group.c`,
+fastest of 30-40 runs; `axcl_run_model -g` cannot select a group of these files). The 1-row group reads the 1023-slot
+cache; the prefill groups take N rows and no cache:
+
+| rows | s8 (102 MB) | s4 (53 MB) | saved |
+| --- | --- | --- | --- |
+| 1, with the cache | 4.9-5.1 ms | 3.2-3.3 ms | 35% |
+| 32 | 4.8-5.2 | 3.2-3.3 | 34% |
+| 64 | 6.1-6.3 | 5.5-6.0 | 4-10% |
+| 128 | 12.6 | 11.9 | 5% |
+
+- **Past about 32 rows a pass is compute, not weight bandwidth**, so 4-bit gives the 64-row bulk layers next to nothing.
+- **Quality would hold** (float model on a GPU with the weights swapped, bf16 activations, 8-bit head; the 48 texts of
+  `bulk.txt` and `bulk_long.txt`, 884 teacher-forced tokens against bf16): 8-bit layers pick the same token at 99.1%,
+  GPTQ 4-bit (`plamo3_gptq.py --group 0`, one scale per output channel, the card's grid) 93.2%, the same with eight layers
+  in 8-bit 93.9%, 4-bit rounded to nearest 94.2%. 16 to 20 of 48 translations are identical; the others read as paraphrases
+  ("rescheduled" / "moved"). 48 texts do not rank the 4-bit variants.
+- **Our code can write the weights**: `llm_int4_requant`'s encoder put real PLaMo GPTQ codes (k, v, gate, up, down whole;
+  q and o cut to 16 heads) into the probe's s4 layer file. On the card its output is 6-7% (rms) from the numpy model of
+  the same codes, as with the compiler's own codes (5.7-6.6%); the K and V rows are within 0.9% and 1.5%.
+- **No template for a PLaMo layer, though.** Pulsar2's LLM builders are obfuscated, so a 4-bit linear cannot be compiled
+  alone: a template is a whole `llm_build` layer.
+  - The Qwen3 builder refuses 24 / 4 heads (`AssertionError`) and takes 16 / 4, 32 / 8 and 32 / 4 (PLaMo would fit 32 / 4
+    with two unused query heads per KV head), but its layer has no norm after `o_proj` and after `down_proj`.
+  - PLaMo's layer is Gemma 3's, and the Gemma builder (`model_type` `gemma3_text`) fails in Pulsar2 7.0 and 7.0-lite with
+    `KeyError: dtype('float64')` in its `build_layer`: on synthetic checkpoints of every head layout and on the real
+    `gemma-3-270m-it`, with s4, s8 and bf16 weights. (`hidden_act` and `use_qk_norm` in `config.json` are honored.)
+  - `llm_build` layers are one row with the cache or N rows without one: no shape for the draft tree
+    (`--last_kv_cache_len` not tried).
+- So the best case was one token a pass at about 24 x 3.3 ms plus the head, 85-90 ms a token against 104 with the tree,
+  with 6-7% error a layer against 0.7% for the 16-bit layers here. Worth another look when a Pulsar2 release builds Gemma 3.
+
 Traps:
 
 - Pulsar2 7.0 cannot tile the 16-bit attention-times-V MatMul past 32 rows x 1024 slots (`shape=(1, 0, 2048, 128)` in
@@ -165,6 +201,7 @@ Traps:
 - Split and unsplit layers give bit-identical outputs on the card (`kvs_check.py`, layers 0, 6 and 12 over 33 tokens);
   per-layer plan time 9.0 -> 7.4 ms.
 - The decode is weight-bandwidth bound: a 109 MB layer executes in ~6.4 ms (~17 GB/s), the 296 MB head in 13.9 ms.
-  Fewer weight bytes (4-bit, which only `llm_build` offers) is the remaining large lever.
+  Fewer weight bytes would help at up to 32 rows (4-bit, which only `llm_build` offers: probed above, no template for
+  PLaMo's layer).
 - These int8 builds follow the float greedy output for 5 tokens, then paraphrase ("Tokyo is the capital of Japan and has
   one of the world's largest populations..."); the split layers are not the cause (bit-identical above).
