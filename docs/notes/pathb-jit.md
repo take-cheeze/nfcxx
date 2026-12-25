@@ -94,21 +94,25 @@ asm, and lines (`NFCXX_IR_LOC=1 nfcxx -g`, `pathb-ssa-build --debug-lines`). `PA
 
 ## Cost
 
-x86-64, 4 cores, ms; the best of 40 rounds of a new context, its link and its release. `big.ssa` is 500 small functions (360 KB of IL), `eh.ssa` the 372 functions of
-`tests/pathb-ir/eh_libstdcxx_throw` (400 KB). qbemir's columns are its last version's; it compiled in one thread.
+x86-64, 4 cores, ms; the best of 80 to 150 rounds of a new context, its link and its release (MIR: 12). `big.ssa` is 500 small functions (360 KB of IL), `eh.ssa` the 372
+functions of `tests/pathb-ir/eh_libstdcxx_throw` (400 KB), "one function" is `$kdot` alone. qbemir's columns are its last version's, which compiled in one thread; sljit's code had
+counters by default, so that MIR could compile the hot functions again.
 
-| compile | pathb-jit | with 2 threads | with 1 thread | sljit | MIR `-O0` | MIR `-O2` |
-|---|---:|---:|---:|---:|---:|---:|
-| `big.ssa` | 4.8 | 8.6 | 14.5 | 5.4 | 38.6 | 88 |
-| `eh.ssa` | 4.5 | 7.2 | 13.2 | 8.8 | 48.6 | 63.6 |
+| compile | pathb-jit | with 2 threads | with 1 thread | sljit | sljit with counters | MIR `-O0` | MIR `-O2` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `big.ssa` | 4.8 | 8.6 | 14.3 | 3.8 | 5.4 | 41 | 91 |
+| `eh.ssa` | 4.4 | 7.3 | 13.2 | 5.2 | 6.2 | 33 | 66 |
+| one function | 0.05 | 0.05 | 0.05 | 0.07 | | 0.21 | 0.29 |
+| `big.ssa` from the cache | 0.24 | | | 0.51 | | | |
+| `eh.ssa` from the cache | 0.40 | | | 0.78 | | | |
 
-One thread alone needs more time than sljit did, which allocated registers in one pass and optimized nothing, and less than MIR at any level.
+One thread alone needs 2.5 to 4 times sljit's time, which allocated registers in one pass and optimized nothing, and less than MIR at any level.
 
 | run (`tests/pathb-jit/host/kernels.ssa`) | pathb-jit | sljit | MIR `-O2` |
 |---|---:|---:|---:|
-| `kdot` | 10.3 | 17.8 | 13.3 |
-| `kmatmul` | 8.2 | 15.7 | 6.8 |
-| `kcollatz` | 57.8 | 106 | 57 |
-| `kfib` | 8.8 | 11.8 | 19.8 |
+| `kdot` | 10.2 | 10.7 | 10.2 |
+| `kmatmul` | 8.3 | 11.8 | 6.5 |
+| `kcollatz` | 57.7 | 72.7 | 57.2 |
+| `kfib` | 8.8 | 10.6 | 14.3 |
 
 qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link, once.
