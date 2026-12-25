@@ -1407,40 +1407,46 @@ class Converter
         work.pop
       end
     end
-    def_block = {}
-    def_index = {}
-    twice = {}
+    @ul_enter = enter
+    @ul_leave = leave
+    @ul_block = {}
+    @ul_index = {}
+    @ul_twice = {}
     @rpo.each do |b|
       @cfg[b].instrs.each_with_index do |i, k|
         next unless i[0] == "let"
 
-        twice[i[1]] = true if def_block.key?(i[1])
-        def_block[i[1]] = b
-        def_index[i[1]] = k
+        @ul_twice[i[1]] = true if @ul_block.key?(i[1])
+        @ul_block[i[1]] = b
+        @ul_index[i[1]] = k
       end
     end
-    found = {}
-    use = lambda do |x, from, b, at; k, y, db, ok|   # (its own k: the walk above has one)
-      k = from
-      while k < x.size
-        y = x[k]
-        if y.is_a?(String)
-          if y.getbyte(0) == 37 && (db = def_block[y]) && !twice[y] && !found[y]   # %
-            ok = db == b ? def_index[y] < at : enter[db] <= enter[b] && enter[b] < leave[db]
-            found[y] = true unless ok
-          end
-        elsif y.is_a?(Array)
-          use.call(y, 0, b, at)
-        end
-        k += 1
-      end
-    end
+    @ul_found = {}
     @rpo.each do |b|
-      @cfg[b].instrs.each_with_index { |i, k| use.call(i, i[0] == "let" ? 3 : i[0] == "set" ? 2 : 1, b, k) }
+      @cfg[b].instrs.each_with_index { |i, k| undominated_uses(i, i[0] == "let" ? 3 : i[0] == "set" ? 2 : 1, b, k) }
       t = @cfg[b].term
-      use.call(t, 1, b, @cfg[b].instrs.size) if t.is_a?(Array)
+      undominated_uses(t, 1, b, @cfg[b].instrs.size) if t.is_a?(Array)
     end
-    found.keys
+    found = @ul_found.keys
+    @ul_enter = @ul_leave = @ul_block = @ul_index = @ul_twice = @ul_found = nil
+    found
+  end
+
+  # The registers in x's elements from the k-th on are read in block b, at index at.
+  def undominated_uses(x, k, b, at)
+    n = x.size
+    while k < n
+      y = x[k]
+      if y.is_a?(String)
+        if y.getbyte(0) == 37 && (db = @ul_block[y]) && !@ul_twice[y] && !@ul_found[y]   # %
+          ok = db == b ? @ul_index[y] < at : @ul_enter[db] <= @ul_enter[b] && @ul_enter[b] < @ul_leave[db]
+          @ul_found[y] = true unless ok
+        end
+      elsif y.is_a?(Array)
+        undominated_uses(y, 0, b, at)
+      end
+      k += 1
+    end
   end
 
   # The variable that the access x (a load or a store) reads or writes whole, or nil.
