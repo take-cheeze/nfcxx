@@ -229,6 +229,49 @@ translations at once:
     anything is written (`CardGemm._host_io`). This leans on the runtime's one fixed pool and on the driver's ioctl
     ABI (SDK 1.9.0, driver 1.8.6): an update needs a look.
   - S1, D and head are still shared by the groups: right only because the runtime runs one graph at a time.
+- **Several column blocks an IMC load, 240 rows a pass** (2026-12-24; `fused_build.py --band`, `metis_gemm.source_band`,
+  `swiglu_kernel.source(band=)`): past 160 rows the MLP was bound by arithmetic, not by its weights (18-20 us for each
+  further row). The IMC is 4 weight sets of 8 x 8 tiles and one instruction multiplies up to 8 x 8 of them, but with
+  one 64-column block loaded a row's input is streamed again for every block. With 2 blocks loaded (the MLP, qkv, the
+  head) it goes in once for both. The outputs are bit-identical (2-layer models, all graphs; 512 requests, all tokens).
+
+  | us a kernel | rows | o | nq | MLP | nq | qkv | a call, two threads | a row |
+  |---|---|---|---|---|---|---|---|---|
+  | one block a load | 160 | 599 | 302 | 4053 | 414 | 778 | 6.80 ms | 42.5 us |
+  | one block a load | 224 | 779 | 413 | 5198 | 567 | 958 | 8.72 ms | 38.9 us |
+  | `--band` | 240 | 824 | 430 | 4054 | 602 | 977 | 7.90 ms | 32.9 us |
+
+  | tok/s | 512 requests | 1024 requests |
+  |---|---|---|
+  | 160 rows, `--batch 256` | 354.2 | 366.3 |
+  | 240 rows `--band`, `--batch 384` | 407-419 | **442.4** |
+
+  - At 160 rows `--band` alone gains 1%: the weight stream bounds the MLP there. The gain is the 80 rows more. 256 rows
+    miss the 4 MiB of L1 by 2%.
+  - A pass now takes longer than its card calls: a group's host half and transfers are about as long as the other
+    group's call. More host threads do not help (2, 3, 4 workers: 419, 420, 425 tok/s, within the noise): a third
+    group does (below).
+  - 4 blocks a load, in two parts to save L1, came out as zeros: alto programs the whole IMC buffer on every load, the
+    part not given with zeros (a part in other rows does not compile). o in fives was slower than singly.
+- **Three groups, and the norms' copies beside their arithmetic** (2026-12-25; `--groups 3`, `layer_kernels.nq_source(chunks=)`),
+  240 rows `--band --host-io`, 3 workers:
+
+  | tok/s | 512 requests | 1024 requests |
+  |---|---|---|
+  | two groups, `--batch 384` | 406 (2 workers) | 449.2 |
+  | three groups, `--batch 576` | 412.2 | 480.0 |
+  | two groups, nq in chunks | | 453.1 |
+  | three groups, nq in chunks | 404.7 | **487.7, 488.8** |
+
+  - With two groups the card had no call for 18% of a run (512 requests, before nq in chunks), with three 5% (1024,
+    after): the card bounds long queues again. Three groups need more sequences in flight, so a short queue gains nothing (more passes run part full at its
+    end), and more memory (5.8 GB at most, of h8's 7).
+  - nq took all its rows in, computed, and sent all out: about half its time was copies. It now takes a core's rows
+    in 4 chunks through two sets of L1 buffers. A DMA channel takes one copy at a time (a second start waits for the
+    first), so its inputs had to lie side by side in the pool ([O | h], [D | x]) to be one copy. nq after o 434 ->
+    328 us, after the MLP 605 -> 436, a call 7.87 -> 7.41 ms (two threads, a 2-layer model); bit-identical.
+  - What is left of nq is arithmetic (297 us on a core alone, with or without the chunks). Splitting its sums and
+    maxima into 2 or 4 independent chains did not shorten it.
 - Below AxScript: `taskstream/` builds the same card model from task streams of our own (the SDK's ATEX task
   model, packer and C renderer, no alto passes); `taskstream/README.md` writes up what patching the card at each
   level gave and the traps.
@@ -244,8 +287,8 @@ card_build.py PACKED_GPTQ card64h.axm --rows 64 --mlp ACT_SCALES.json --head-gma
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card card64h.axm --batch 64 --rows 64 --groups 2   # on the card host
 fused_build.py PACKED_GPTQ fused128.axm --act ACT_SCALES.json --rows 128 --groups 2   # 50 graphs, 2.6 GB
 plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused128.axm --batch 128 --rows 128 --groups 2 --ctx 256
-fused_build.py PACKED_GPTQ fused160h.axm --act ACT_SCALES.json --rows 160 --groups 2 --host-io   # the fastest for long queues
-plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused160h.axm --batch 256 --rows 160 --groups 2 --ctx 256
+fused_build.py PACKED_GPTQ fused240q.axm --act ACT_SCALES.json --rows 240 --groups 3 --host-io --band   # the fastest for long queues
+plamo3_hybrid.py run PACKED_GPTQ EVAL.jsonl --card fused240q.axm --batch 576 --rows 240 --groups 3 --workers 3 --ctx 256
 host_kernels.py      # the native host half against torch, on random data
 layer_kernels.py nq [--mode cat|sum]      # nq alone on one core, against numpy
 ```

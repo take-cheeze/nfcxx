@@ -194,3 +194,31 @@ Path B (`NFCXX_BACKEND=pathb`, be/nfcxx_ir.c `ir_asm_general`) lowers asm to `(a
 - A `"m"` operand that EDG folded to a constant (a `static const u16 ds = 0x18`) is read from a stack copy.
 
 The plain qbe backend (cproc) does not inline, so the same file stays an `XFAIL-qbe` there.
+
+## Rust's `asm!` (the monomir route)
+
+`scripts/monomir-asm.rb` reads the `ASM2 (...)` statement of mrustc's monomir dump and `emit_asm`
+(`scripts/monomir-to-pathb.rb`) prints it as `(asm-block ...)`, with the same helpers as C's. The program aborts where it
+reaches a form that is not translated, and the build names it (`not translated: asm!`).
+
+- Each operand that is written has a cell of eight bytes: its input is stored there, the block's operand is the cell, and
+  its output is copied to its place after the block. So `inout(reg) a => b`, `=> _` and `out(reg) _` need no form of their own.
+- Classes: `reg`, `reg_abcd` (code `Q`), `reg_byte`, `xmm_reg` and `ymm_reg` of integers, pointers, `f32`, `f64`, vectors of
+  16 and 32 bytes, and `MaybeUninit` of these (moved as bytes); the names of the general registers but `r11`, `rbp` and
+  `rsp`, and `xmm0`-`xmm15` and `ymm0`-`ymm15`. For a vector (an operand of 16 or 32 bytes) the block has the address of the
+  cell, and the helper reads and writes it with `movups` or `vmovups`. A register's own name is a code of the block's
+  (`r8`, `xmm3`), beside C's letters. `out("r11") _`, and a discarded vector or mask register, is a clobber or nothing.
+- An operand without a modifier is the 64-bit register, or the byte of `reg_byte`, whatever its type is, as in rustc; `:e`
+  `:x` `:l` `:h` `:r` are GNU's `k` `w` `b` `h` `q`, and `:x` `:y` of a vector register `x` `t`.
+- The text is Intel's syntax unless `options(att_syntax)`: it stands between `.intel_syntax noprefix` and `.att_syntax
+  prefix`. (The assembler takes the helper's `%rax` in either.) `const` and `sym` operands are bare in both.
+- `options(noreturn)` ends the block in the dump. The other options only allow what a call of a helper does not need.
+- The rewrites of the MIR look for what an `ASSIGN` or a `CALL` writes. A function with an `asm!` is not given to them.
+- mrustc: `sym` paths are resolved, and a `const` operand is evaluated as an inline `const { }` block
+  (`scripts/mrustc-instances.patch`). `clobber_abi` of the C ABI is an output that is discarded for each register that a
+  call changes and no operand names; `options(raw)` leaves the text as it is. It refuses `label` operands.
+- Not translated: `zmm`, `kreg` and x87 operands, `global_asm!` (mrustc stops there) and any target but x86-64. The
+  intrinsics that most of `std::arch`'s vector functions are made of (`simd_*`) are not either, asm or not.
+
+`tests/mrustc/asm.rs`, `asm_forms.rs`, `asm_edges.rs` and `asm_vectors.rs` (`run-monomir.sh`); rustc prints the same for the
+last three.

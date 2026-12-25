@@ -89,7 +89,7 @@
 #                  aborts. -fno-safe-pointers turns it off.
 #   -flto (NFCXX_LTO=1): link-time optimization on Path B. A compile stores the unit's IR in its object (which stays a complete
 #                  object), and a link with -flto compiles the objects that carry IR again as one module, so functions are
-#                  inlined across translation units. -fno-lto undoes it. x86-64 Linux. On the gcc backend it is gcc's -flto.
+#                  inlined across translation units. -fno-lto undoes it. x86-64 and arm64 Linux, arm64 macOS. On the gcc backend it is gcc's -flto.
 #                  -fno-fat-lto-objects (NFCXX_LTO_SLIM=1): the object is the IR alone, about a tenth of the compile's
 #                  time, and only a link with -flto can use it. docs/notes/pathb-lto.md, tests/lto/run.sh.
 #   -fborrowck: the local borrow checker beside each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime

@@ -14,6 +14,16 @@
 Store store;
 
 // --- NAR ---
+static void readAll(const Str &f, const Sink &k) {
+  int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) sysErr("opening file '" + f + "'");
+  char b[65536];
+  ssize_t n;
+  while ((n = read(fd, b, sizeof b)) > 0 || (n < 0 && errno == EINTR))
+    if (n > 0) k(b, (size_t)n);
+  close(fd);
+  if (n < 0) sysErr("reading file '" + f + "'");
+}
 static void narStr(const Sink &k, std::string_view s) {
   char len[8];
   uint64_t n = s.size();
@@ -84,6 +94,40 @@ Hash narHash(const Str &path, uint64_t *size, const PathFilter &filter) {
   Hasher h("sha256");
   narDump(path, [&](const char *p, size_t n) { h.update(p, n); }, filter);
   if (size) *size = h.size;
+  return h.finish();
+}
+Hash gitHash(const Str &path, const Str &algo) {
+  struct stat st;
+  if (lstat(path.c_str(), &st) < 0) sysErr("getting status of '" + path + "'");
+  auto object = [&](const char *type, const Str &data) { return hashString(algo, Str(type) + " " + std::to_string(data.size()) + Str(1, '\0') + data); };
+  if (S_ISLNK(st.st_mode)) return object("blob", readLink(path));
+  if (S_ISREG(st.st_mode)) {
+    Hasher h(algo);
+    Str head = "blob " + std::to_string(st.st_size) + Str(1, '\0');
+    h.update(head.data(), head.size());
+    const uint64_t want = head.size() + (uint64_t)st.st_size;
+    readAll(path, [&](const char *p, size_t n) { h.update(p, n); });
+    if (h.size != want) throw Error("file '" + path + "' changed while it was read");
+    return h.finish();
+  }
+  if (!S_ISDIR(st.st_mode)) throw Error("file '" + path + "' has an unsupported type");
+  StrMap in;   // in Git's order: a folder counts as its name with "/"
+  for (auto &n : listDir(path)) {
+    const Str f = path + "/" + n;
+    if (lstat(f.c_str(), &st) < 0) sysErr("getting status of '" + f + "'");
+    const bool dir = S_ISDIR(st.st_mode);
+    in[dir ? n + "/" : n] = Str(dir ? "40000" : S_ISLNK(st.st_mode) ? "120000" : st.st_mode & S_IXUSR ? "100755" : "100644") + " " + n +
+        Str(1, '\0') + gitHash(f, algo).bytes;
+  }
+  Str all;
+  for (auto &[k, v] : in) all += v;
+  return object("tree", all);
+}
+Hash hashPathBy(const Str &method, const Str &algo, const Str &path) {
+  if (method == "git") return gitHash(path, algo);
+  if (method != "nar") return hashFile(algo, path);
+  Hasher h(algo);
+  narDump(path, [&](const char *p, size_t n) { h.update(p, n); });
   return h.finish();
 }
 namespace {
@@ -255,7 +299,7 @@ Str storeName(const Str &p) { return p.substr(11 + 33); }
 
 Str hashPart(const Str &p) { return p.substr(11, 32); }
 
-static Str folded(const Hash &x) {   // 20 bytes
+Str folded(const Hash &x) {
   Str c(20, '\0');
   for (size_t i = 0; i < x.bytes.size(); i++) c[i % 20] = (char)(c[i % 20] ^ x.bytes[i]);
   return c;
@@ -283,6 +327,11 @@ Str makeCaPath(const Str &method, const Hash &h, const Str &name, const StrSet &
     if (h.algo != "sha256") throw Error("'" + name + "' is content-addressed as a text, so its hash must be SHA-256, not '" + h.algo + "'");
     return makeTextPath(name, h, refs);
   }
+  if (method == "git") {
+    if (h.algo != "sha1" && h.algo != "sha256") throw Error("Git file ingestion must use SHA-1 or SHA-256 hash, but instead using: " + h.algo);
+    if (!refs.empty() || self) throw Error("the output '" + name + "' is not allowed to refer to other store paths or itself, because its hash is Git's");
+    return makeStorePath("output:out", hashString("sha256", "fixed:out:git:" + h.algo + ":" + h.hex() + ":"), name);
+  }
   bool rec = method == "nar";
   if ((!refs.empty() || self) && !(rec && h.algo == "sha256"))
     throw Error("the output '" + name + "' is not allowed to refer to other store paths or itself, because its hash is not that of a NAR by SHA-256"
@@ -290,7 +339,7 @@ Str makeCaPath(const Str &method, const Hash &h, const Str &name, const StrSet &
   return makeFixedPath(rec, h, name, refs, self);
 }
 Str caText(const Str &method, const Hash &h) {
-  return (method == "text" ? "text:" : method == "nar" ? "fixed:r:" : "fixed:") + h.algo + ":" + h.base32();
+  return (method == "text" ? "text:" : method == "nar" ? "fixed:r:" : method == "git" ? "fixed:git:" : "fixed:") + h.algo + ":" + h.base32();
 }
 
 Str placeholder(const Str &out) { return "/" + hashString("sha256", "nix-output:" + out).base32(); }
@@ -320,17 +369,8 @@ void HashRewriter::add(const char *p, size_t n) {
 }
 void HashRewriter::finish() { flush(0); }
 
-static void readAll(const Str &f, const Sink &k) {
-  int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) sysErr("opening file '" + f + "'");
-  char b[65536];
-  ssize_t n;
-  while ((n = read(fd, b, sizeof b)) > 0 || (n < 0 && errno == EINTR))
-    if (n > 0) k(b, (size_t)n);
-  close(fd);
-  if (n < 0) sysErr("reading file '" + f + "'");
-}
 Hash hashModulo(const Str &method, const Str &algo, const Str &f, const Str &self, const StrMap &rewrite) {
+  if (method == "git") return gitHash(f, algo);   // such a path refers to nothing (makeCaPath)
   Hasher h(algo);
   HashRewriter r{rewrite, [&](const char *p, size_t n) { h.update(p, n); }, {}};
   if (!self.empty()) r.map[self] = Str(self.size(), '\0');
@@ -374,9 +414,9 @@ Str PathInfo::fingerprint() const {
 
 // the method and the hash of a "ca"
 static std::pair<Str, Hash> parseCa(const Str &c) {
-  Str m = startsWith(c, "text:") ? "text" : startsWith(c, "fixed:r:") ? "nar" : startsWith(c, "fixed:") ? "flat" : "";
+  Str m = startsWith(c, "text:") ? "text" : startsWith(c, "fixed:r:") ? "nar" : startsWith(c, "fixed:git:") ? "git" : startsWith(c, "fixed:") ? "flat" : "";
   if (m.empty()) throw Error("unknown content address '" + c + "'");
-  return {m, parseHash(c.substr(m == "text" ? 5 : m == "nar" ? 8 : 6))};
+  return {m, parseHash(c.substr(m == "text" ? 5 : m == "nar" ? 8 : m == "git" ? 10 : 6))};
 }
 bool PathInfo::contentAddressed() const {
   if (ca.empty()) return false;
@@ -767,7 +807,7 @@ std::optional<PathInfo> Store::query(const Str &p) {
   while (r.step()) i.refs.insert(r.text(0));
   return i;
 }
-void Store::registerPaths(const std::vector<PathInfo> &infos) {
+void Store::registerPaths(const std::vector<PathInfo> &infos, bool again) {
   std::lock_guard<std::recursive_mutex> g(mu);
   sql(db, "begin immediate");
   try {
@@ -780,6 +820,7 @@ void Store::registerPaths(const std::vector<PathInfo> &infos) {
       return ids[p] = s.num(0);
     };
     for (auto &i : infos) {
+      if (again && valid(i.path)) update(i);
       Stmt s(db, "insert or ignore into ValidPaths (path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca) values (?, ?, ?, ?, ?, ?, ?, ?)");
       s(i.path)("sha256:" + i.hash.hex())((int64_t)time(nullptr)).opt(i.deriver)((int64_t)i.narSize);
       if (i.ultimate) s(1);
@@ -896,6 +937,18 @@ Str Store::outputDeriver(const Str &p) {
   Stmt s(db, "select v.path from DerivationOutputs d join ValidPaths v on d.drv = v.id where d.path = ?");
   return s(p).step() ? s.text(0) : "";
 }
+StrSet Store::derivers(const Str &p) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  Stmt s(db, "select v.path from DerivationOutputs d join ValidPaths v on d.drv = v.id where d.path = ?");
+  StrSet r;
+  for (s(p); s.step();) r.insert(s.text(0));
+  return r;
+}
+Str Store::byHashPart(const Str &h) {
+  std::lock_guard<std::recursive_mutex> g(mu);
+  Stmt s(db, "select path from ValidPaths where path >= ? order by path limit 1");
+  return s(storeDir + "/" + h).step() && startsWith(s.text(0), storeDir + "/" + h) ? s.text(0) : "";
+}
 
 // puts PATH in place from TMP unless another process did
 void installPath(const Str &tmp, const Str &path) {
@@ -949,6 +1002,9 @@ static bool sameFile(const Str &a, const Str &b) {
               " or, for a flake, keep it in a Git repository that does not track the store");
 }
 Str Store::addPath(const Str &name, const Str &src, bool rec, const Str &algo, const PathFilter &filter) {
+  return addPathBy(rec ? "nar" : "flat", name, src, algo, filter);
+}
+Str Store::addPathBy(const Str &method, const Str &name, const Str &src, const Str &algo, const PathFilter &filter) {
   if (!filter) {
     for (Str d = storeRoot + "/nix/store";; d = dirName(d)) {
       if (sameFile(d, src)) storeInside(src);
@@ -960,27 +1016,28 @@ Str Store::addPath(const Str &name, const Str &src, bool rec, const Str &algo, c
       if (!strcmp(type, "directory") && sameFile(p, storeDir)) storeInside(src);
       return true;
     };
-    return addPathOnce(name, src, rec, algo, keep);
+    return addPathOnce(method, name, src, algo, keep);
   }
   // another process may write in the folder, as "nix flake lock" does: tried again
   for (int left = 4; left > 0; left--) try {
-      return addPathOnce(name, src, rec, algo, filter);
+      return addPathOnce(method, name, src, algo, filter);
     } catch (Error &) {
       if (!exists(src)) throw;
       usleep(50000);
     }
-  return addPathOnce(name, src, rec, algo, filter);
+  return addPathOnce(method, name, src, algo, filter);
 }
-Str Store::addPathOnce(const Str &name, const Str &src, bool rec, const Str &algo, const PathFilter &filter) {
+Str Store::addPathOnce(const Str &method, const Str &name, const Str &src, const Str &algo, const PathFilter &filter) {
   // hashed first without a copy: a source that is already in the store costs one read
   PathInfo i;
   Hash nh = narHash(src, &i.narSize, filter);
-  Hash h = !rec ? hashFile(algo, src) : algo == "sha256" ? nh : [&] {
+  const bool rec = method != "flat";
+  Hash h = method != "nar" ? hashPathBy(method, algo, src) : algo == "sha256" ? nh : [&] {
     Hasher x(algo);
     narDump(src, [&](const char *p, size_t n) { x.update(p, n); }, filter);
     return x.finish();
   }();
-  Str p = makeFixedPath(rec, h, name);
+  Str p = makeCaPath(method, h, name, {}, false);
   if (valid(p)) return p;
   PathLock l(p);
   if (valid(p)) return p;
@@ -994,7 +1051,7 @@ Str Store::addPathOnce(const Str &name, const Str &src, bool rec, const Str &alg
   if (rec && !(i.hash == nh)) throw Error("path '" + src + "' changed while it was copied to the store");
   installPath(t.path + "/x", p);
   i.path = p;
-  i.ca = "fixed:" + Str(rec ? "r:" : "") + h.algo + ":" + h.base32();
+  i.ca = caText(method, h);
   registerPaths({i});
   return p;
 }
@@ -1018,6 +1075,7 @@ const Derivation &Store::readDrv(const Str &p) {
   if (d.dynamic()) needFeature("dynamic-derivations");
   for (auto &[k, o] : d.outputs)
     if (o.method() == "text") needFeature("dynamic-derivations", "text-hashed derivation output");
+    else if (o.method() == "git") needFeature("git-hashing");
   return drvs.emplace(p, std::move(d)).first->second;
 }
 static Hash modulo(Store &s, const Derivation &d, bool mask, bool &deferred) {
@@ -1054,6 +1112,29 @@ void Store::fillOutputs(Derivation &d) {
   Hash h = modulo(*this, d, true, deferred);
   if (deferred) return;
   for (auto &[k, o] : d.outputs) d.env[k] = o.path = makeOutputPath(k, h, d.name);
+}
+void Store::checkOutputs(const Derivation &d) {
+  if (d.outputs.empty()) throw Error("derivation '" + d.name + "' has no outputs");
+  const auto &first = d.outputs.begin()->second;
+  bool deferred = false;
+  std::optional<Hash> h;
+  for (auto &[k, o] : d.outputs) {
+    checkName(k);
+    const bool fixed = !o.hash.empty() && o.hash != "impure";
+    if ((o.hashAlgo.empty() && !o.hash.empty()) || (fixed && d.outputs.size() > 1) || o.hashAlgo.empty() != first.hashAlgo.empty() ||
+        (o.hash == "impure") != (first.hash == "impure"))
+      throw Error("derivation '" + d.name + "' has outputs of different kinds");
+    Str want;
+    if (!o.hashAlgo.empty()) hashSize(o.algo());
+    if (fixed) want = makeCaPath(o.method(), parseHash(o.hash, o.algo()), outputName(d.name, k), {}, false);
+    else if (o.hashAlgo.empty()) {
+      if (!h) h = modulo(*this, d, true, deferred);
+      if (!deferred) want = makeOutputPath(k, *h, d.name);
+    }
+    auto e = d.env.find(k);
+    if (o.path != want || (e != d.env.end() && !want.empty() && e->second != want))
+      throw Error("derivation '" + d.name + "' has a wrong path for its output '" + k + "'");
+  }
 }
 Str Store::realisationId(const Str &p, const Str &out) {
   std::lock_guard<std::recursive_mutex> g(mu);

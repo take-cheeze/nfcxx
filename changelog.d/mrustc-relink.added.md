@@ -1,0 +1,1 @@
+An edit of a Rust program is linked without a linker on x86-64 Linux: its object is written into a copy of a program that was linked once with room for it (`scripts/mrustc-relink.rb`), and anything that has no place there still goes to the linker. An edit in `tests/mrustc/speed.rs -O` takes about 25 ms less. `NFCXX_RELINK=0` turns it off.

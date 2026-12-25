@@ -223,12 +223,21 @@ def lto_slim_object(ir_path, out, tmp, extra, vec)
   csky = LTO[:flags].include?("--target=csky")
   helpers << "--target=mingw64" if windows
   helpers << "--target=csky" if csky
+  helpers << "--target=macos" if RUBY_PLATFORM.include?("darwin")
+  helpers << "--target=arm64" if !windows && !csky && RUBY_PLATFORM.match?(/\A(?:aarch64|arm64).*linux/)
   return false unless system(RUBY, File.join(ROOT, "scripts", "pathb-lto-stub.rb"), "-o", stub, "--payload=#{payload}", *helpers, ir_path)
   if csky
     cpu = LTO[:flags].find { |f| f.start_with?("--csky-cpu=") }.to_s.delete_prefix("--csky-cpu=")
     return system("#{ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]}as", "-mcpu=#{cpu.empty? ? "ck803" : cpu}", "-o", out, stub)
   end
   windows ? system("x86_64-w64-mingw32-as", "-o", out, stub) : system("cc", "-c", "-o", out, stub)
+end
+
+# macOS (Mach-O): the assembly lines that store the unit's IR, PAYLOAD.gz, at the end of the
+# unit's own assembly, as Apple has no objcopy. The linker drops the segment __LLVM from every program and library, and ld -r of two
+# or more objects does too.
+def lto_macho_sections(payload)
+  "\t.section __LLVM,__nfcxx_lto\n\t.incbin \"#{payload}\"\n"
 end
 
 # Store the IR in the object OUT. Returns nil, or why it is not stored (the object stays a plain object).
@@ -814,17 +823,26 @@ if proof_gate == 1 || proof_on == 1
   exit 0 if proof_gate == 1
 end
 
-# -funsigned-char: the IR's plain char is renamed unsigned_char, outside the quoted names and strings
+# -funsigned-char: the IR's plain char is renamed unsigned_char, outside the quoted names and strings. arm64 Linux: plain char is
+# unsigned by the ABI (the front end folds constants that way already), unless -fsigned-char. An IR file that is given says what
+# it means: a merged module (--lto-ir) has units of both kinds.
+if qbe_target == "arm64" && RUBY_PLATFORM.match?(/\A(?:aarch64|arm64).*linux/) && i386 == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty? &&
+   !(opts.include?("-fsigned-char") || opts.include?("-fno-unsigned-char"))
+  uchar = 1
+end
 if uchar == 1
   text = File.read(ir)
   text = text.gsub(/"(?:[^"\\]|\\.)*"|(?<![\w:.$&%@])char(?!\w)/) { |m| m == "char" ? "unsigned_char" : m }
   File.write(ir, text)
 end
 
+# (arm64 ELF: on an arm64 host only, whose cc and objcopy the object takes)
+lto_elf = RUBY_PLATFORM.include?("linux") && (qbe_target == "amd64_sysv" || (qbe_target == "arm64" && RUBY_PLATFORM.match?(/\A(?:aarch64|arm64)/)))
+lto_macho = qbe_target == "arm64_apple" && RUBY_PLATFORM.include?("darwin") && mingw == 0 && csky == 0 && i386 == 0
 # --lto --lto-slim: the object is the IR and the unit's symbols, and the compile ends here. Where the IR cannot be stored (the
 # cases of --lto below), or the caller wants the assembly kept, the unit is compiled as usual.
 if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATHB_IR"].to_s.empty? && ENV["NFCXX_PATHB_IL"] != "1" &&
-   (qbe_target == "amd64_sysv" || mingw == 1 || csky == 1) && i386 == 0 && RUBY_PLATFORM.include?("linux")
+   i386 == 0 && (lto_macho || lto_elf || ((mingw == 1 || csky == 1) && RUBY_PLATFORM.include?("linux")))
   exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
 end
 
@@ -835,7 +853,7 @@ uname_m = Open3.capture2("uname", "-m")[0].chomp
 parts_min = mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
 in_parts = parts_min > 0 && emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && mingw == 0 && i386 == 0 &&
            ENV["NFCXX_PATHB_IL"] != "1" && keep.empty? && ir_count.nil? && asan_on == 0 && safe_on == 0 && prof_on == 0 &&
-           ENV["NFCXX_GCC"].to_s.empty? && qbe_target == "amd64_sysv" && uname_s == "Linux"
+           ENV["NFCXX_GCC"].to_s.empty? && lto_elf
 cut = 0   # the number of parts that the IR passes wrote themselves (tmp/parts/u.p0.ir ...), in place of the module
 cutter = []   # the options that asked the passes for them
 flat = nil
@@ -1098,6 +1116,25 @@ unless keep.empty?
   FileUtils.cp(ssa, keep) if File.file?(ssa)
 end
 
+# macOS: the IR (--lto) goes into the object with the assembly, or with the link that joins the vector helpers (lto_sections). And an internal
+# name that crosses a cut of a link's module (FILE.hidden, scripts/pathb-lto.rb own_names) is a hidden symbol where it is defined.
+lto_stored = false
+lto_sections = []
+if lto_macho && LTO[:on] && !LTO[:ir] && !LTO[:off] && ENV["PATHB_IR"].to_s.empty?
+  payload = lto_payload(raw == 1 ? "#{ir}.raw" : ir, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), "1")
+  if payload
+    if vec_obj then lto_sections = ["-sectcreate", "__LLVM", "__nfcxx_lto", payload, "-sectcreate", "__LLVM", "__nfcxx_lto_vh", vec_obj]
+    else File.open(s_path, "a") { |f| f.write(lto_macho_sections(payload)) }
+    end
+    lto_stored = true
+  end
+elsif lto_macho && LTO[:ir] && File.size?("#{LTO[:ir]}.hidden")
+  labels = {}
+  File.read(s_path).split("\n").each { |l| labels[l.delete_prefix("\"").chomp(":").chomp("\"")] = true if l.end_with?(":") }
+  names = File.read("#{LTO[:ir]}.hidden").split("\n").map { |s| "_#{s}" }.select { |s| labels[s] }
+  File.open(s_path, "a") { |f| f.write(names.map { |s| "\t.globl #{s}\n\t.private_extern #{s}\n" }.join) }
+end
+
 if LTO[:parted]
   nil   # the parts' objects are joined already
 elsif csky == 1
@@ -1122,7 +1159,8 @@ elsif own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File
   # done
 else
   asw = asopt.map { |x| "-Wa,#{x}" }
-  run!("cc", *cc32, "-c", *asw, "-o", out, s_path)
+  arch = { "amd64_apple" => %w[-arch x86_64], "arm64_apple" => %w[-arch arm64] }[qbe_target] || []   # (the other Mac's code too)
+  run!("cc", *cc32, *arch, "-c", *asw, "-o", out, s_path)
 end
 
 # the vector helpers join the object (a relocatable link)
@@ -1130,16 +1168,17 @@ if vec_obj
   joined = File.join(tmp, "#{n}.joined.o")
   # (the helpers carry no DSP attribute, which ld refuses to mix: see scripts/nfcxx-csky.rb)
   mix = csky == 1 && csky_cpu.end_with?("803e", "803ef") ? ["--no-warn-mismatch"] : []
-  run!(csky == 1 ? "#{csky_prefix}ld" : mingw == 1 ? "x86_64-w64-mingw32-ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
+  run!(csky == 1 ? "#{csky_prefix}ld" : mingw == 1 ? "x86_64-w64-mingw32-ld" : "ld", *mix, "-r", *lto_sections, "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
   FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
 end
 
 # --lto: the IR as the front end wrote it (before the passes) joins the object, with the unit's GNU vector helpers when it has any
-if LTO[:on] && !LTO[:ir]
+if LTO[:on] && !LTO[:ir] && !lto_stored
   why = LTO[:off] ? "not with #{LTO[:off]}" : nil
-  # (ELF: x86-64, and the 32-bit x86 target's objects, which objcopy and the link step read as well; COFF: Windows x64)
-  why ||= "x86 Linux, Windows x64 and C-SKY only" unless uname_s == "Linux" && (qbe_target == "amd64_sysv" || mingw == 1 || csky == 1)
+  # (ELF: x86-64, arm64, and the 32-bit x86 target's objects, which objcopy and the link step read as well; COFF: Windows x64)
+  why ||= "gzip failed" if lto_macho && ENV["PATHB_IR"].to_s.empty?
+  why ||= "x86 and arm64 Linux, arm64 macOS, Windows x64 and C-SKY only" unless lto_macho || lto_elf || (uname_s == "Linux" && (mingw == 1 || csky == 1))
   why ||= "the IR was given (PATHB_IR)" unless ENV["PATHB_IR"].to_s.empty?
   if why.nil?
     why = lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)

@@ -92,6 +92,7 @@ weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 c
 | 2 kernels at a time | 11,715 | 2,250 | 5,386 | 42 | 8 | 16 | 60.2 |
 | 4 kernels at a time | 14,353 | 2,768 | 6,626 | 46 | 12 | 32 | 53.3 |
 | the same, copying while it computes | 14,507 | 2,780 | 7,498 | 46 | 12 | 32 | 55.7 |
+| the same, at 63 MHz (below) | 14,753 | 2,764 | 7,754 | 46 | 12 | 32 | 69.2 |
 
 The MHz are nextpnr's estimate, which leaves the multipliers out. The memories hold 8 KiB of input, 8 KiB of weights for each kernel at a time, 64
 kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
@@ -128,6 +129,23 @@ for it: the module multiplied two pairs of arguments, and loop logic reached the
 placement without wrong images had the same path and 37 MHz: an estimate for the worst chip.) The driver now passes the products. Since then
 the analyser gives 52 MHz for two placements, and both had 50,000 images right in a row. So `PASSES=1000` with `IMAGES=50` is what
 to run on a new build, not the images once.
+
+The SoC runs at 63 MHz with the module now (`CLOCK=N` for another), 21/16 of the 48 before; the times in milliseconds on this page are for 48 where
+nothing else is said. Two things were in the way:
+
+- The longest path was that of the rounding constant, `(1 << clip) / 2`, computed from the arguments and added to the sum in one step. It is
+  in a register now. The longest ones since are the SDRAM controller's and the CPU's. The analyser gives 67.2 and 64.8 MHz for two placements.
+- The SDRAM's clock left too little time for what is read ([veryl-fpga.md](veryl-fpga.md)). No tool here checks that, and the failure needed
+  busy multipliers and the CPU at the SDRAM at once. So the test of the layers on the board ends with that (`stress()` in `layers.cpp`), 110
+  million cycles.
+
+| An image, 4 kernels at a time | Cycles at 48 MHz | ms | Cycles at 63 MHz | ms |
+| --- | --- | --- | --- | --- |
+| the digit network | 19,876 | 0.41 | 19,917 | 0.32 |
+| ResNet-8 | 495,602 | 10.3 | 497,008 | 7.9 |
+| MobileNetV2 | 16,752,256 | 349 | 16,769,523 | 266 |
+
+All outputs were what the host computed. 2 kernels at a time have not been on the board at 63 MHz.
 
 `run.sh` has Yosys leave out the wide multiplexers (`-nowidelut`): with them it makes shifts by a variable shallower and several times as large,
 7165 LUT4 for the module and not 4548, and one version could not be placed at all.

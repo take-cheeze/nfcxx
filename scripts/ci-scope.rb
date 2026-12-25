@@ -42,6 +42,8 @@ module CiScope
   MRBBC_JOBS = %w[mrbbc].freeze
   # The OCaml front end's suite of ci.yml (tests/ocamlbc): required whenever its filter reports a change (or on a manual run).
   OCAMLBC_JOBS = %w[ocamlbc].freeze
+  # The Rust route's suites of ci.yml (tests/mrustc): required whenever its filter reports a change (or on a manual run).
+  MRUSTC_JOBS = %w[mrustc].freeze
   # The bc2cpp self build: selected like BC2CPP_JOBS, except that a manual run starts it only with its self_aot input.
   SELF_AOT_JOB = 'bc2cpp-self-aot'
 
@@ -160,9 +162,14 @@ module CiScope
     unless %w[true false].include?(ocamlbc_changed)
       raise ArgumentError, 'ocamlbc selection output is missing or invalid'
     end
+    mrustc_changed = outputs['mrustc_changed']
+    unless %w[true false].include?(mrustc_changed)
+      raise ArgumentError, 'mrustc selection output is missing or invalid'
+    end
 
     [[FULL_JOBS, full], [MACOS_JOBS, macos], [PATHB_JOBS, pathb], [BC2CPP_JOBS, bc2cpp_changed],
-     [MRBBC_JOBS, mrbbc_changed], [OCAMLBC_JOBS, ocamlbc_changed]].each do |names, enabled|
+     [MRBBC_JOBS, mrbbc_changed], [OCAMLBC_JOBS, ocamlbc_changed],
+     [MRUSTC_JOBS, mrustc_changed]].each do |names, enabled|
       expected = enabled == 'true' ? 'success' : 'skipped'
       names.each do |name|
         actual = needs.fetch(name, {})['result']

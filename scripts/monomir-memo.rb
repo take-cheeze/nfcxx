@@ -1,8 +1,11 @@
 # frozen_string_literal: true
+require "digest"
+require "fileutils"
+
 # What a build of one dump can take from the build of the dump before it (docs/notes/mrustc-speed.md, "A session's
-# memo"). Only a process that outlives a build has a state: the session's backend worker
-# (scripts/mrustc-backend-session.rb) enables it, learns each dump after the build's child has exited, and the next
-# child inherits the state through fork. Everywhere else `scan` is String#scan and `fetch` runs its block.
+# memo"). The session's backend worker (scripts/mrustc-backend-session.rb) enables it, learns each dump after the
+# build's child has exited, and the next child inherits the state through fork; a build outside a session reads the
+# state that the last one left in a file (load_file). Everywhere else `scan` is String#scan and `fetch` runs its block.
 #
 # scan: a dump after an edit differs from the last one in one region. The matches that end before the first changed
 # byte are the old ones; the scan goes on from there, and once it stands past the last changed byte at a position no
@@ -24,11 +27,39 @@ module MonomirMemo
       @state ||= { src: nil, bytes: nil, scans: {}, content: {} } if "".respond_to?(:byteindex)
     end
 
+    def disable
+      @state = nil
+    end
+
     def active? = !@state.nil?
+
+    # The state in a file, for a process that the next build starts (scripts/monomir-memo-learn.rb writes it). Its values
+    # are what the translator's functions computed from the dump's text (none reads a setting), so it is only for the
+    # same scripts and Ruby; with any other, or a file that is damaged, nothing is known.
+    def load_file(path)
+      return unless @state && File.file?(path)
+
+      data = File.binread(path)
+      body = data.byteslice(64..)
+      return unless body && data.byteslice(0, 32) == version && data.byteslice(32, 32) == Digest::SHA256.digest(body)
+
+      @state = Marshal.load(body)
+    rescue StandardError
+      nil
+    end
+
+    def save_file(path)
+      body = Marshal.dump(@state)
+      staged = "#{path}.#{Process.pid}"
+      FileUtils.mkdir_p(File.dirname(path))
+      File.binwrite(staged, version + Digest::SHA256.digest(body) + body)
+      File.rename(staged, path)
+    end
 
     # The dump of this run: only its own scans are incremental (a pattern is also run over other crates' dumps).
     def begin(src)
       @current = src
+      @scan_keys = {}
       @diff = nil
     end
 
@@ -46,6 +77,13 @@ module MonomirMemo
       values = entries.map(&:value)
       check("scan #{re.inspect}", values, src.scan(re)) if CHECK
       values
+    end
+
+    # A key for `fetch` that stands for all of a scan's result (of this run's dump, with a state): its digest, made once.
+    def scan_key(src, re, breaker = nil)
+      return nil unless @state && src.equal?(@current)
+
+      @scan_keys[re] ||= Digest::SHA256.digest(Marshal.dump(scan(src, re, breaker)))
     end
 
     def fetch(kind, key)
@@ -77,6 +115,15 @@ module MonomirMemo
     end
 
     private
+
+    def version
+      files = Dir[File.join(__dir__, "monomir-*.rb")].sort.map do |path|
+        st = File.stat(path)
+        [path, st.ino, st.size, st.mtime.to_r, st.ctime.to_r]
+      end
+      # (not RUBY_DESCRIPTION: turning YJIT on, as the worker does and monomir-memo-learn.rb does not, adds +YJIT to it)
+      Digest::SHA256.digest(Marshal.dump(["memo-1", RUBY_VERSION, RUBY_REVISION, RUBY_PLATFORM, files]))
+    end
 
     def check(what, got, want)
       return if got == want

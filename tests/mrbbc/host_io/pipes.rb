@@ -44,6 +44,19 @@ show("popen env in argv") { IO.popen([{ "POPEN_Y" => "2" }, "sh", "-c", 'echo "$
 show("popen err") { IO.popen(["sh", "-c", "echo o; echo e >&2"], err: [:child, :out]) { |io| io.read } }
 show("popen chdir") { IO.popen("pwd", chdir: "/", &:read) }
 error("popen missing") { IO.popen(["no-such-command-here"]) }
+# Marshal on an IO: after a line read ahead, and through a child
+r, w = IO.pipe
+w.puts "head"
+Marshal.dump([1, "two"], w)
+Marshal.dump({ three: 3.0 }, w)
+w << "tail"
+w.close
+show("marshal after gets") { [r.gets, Marshal.load(r), Marshal.load(r).to_a, r.read] }
+show("marshal popen") { IO.popen("cat", "r+") { |io| Marshal.dump(%i[a b], io); io.close_write; Marshal.load(io) } }
+r, w = IO.pipe
+r.close
+error("marshal no reader") { Marshal.dump(1, w) }
+
 IO.popen("cat", "r+") do |io|
   io.puts "ping"
   show("r+ gets") { io.gets }

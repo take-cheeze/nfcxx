@@ -549,6 +549,16 @@ bool FnCtx::arith(const std::string &h0, const Node &x, const std::string &dest,
     int_convert(dest, ty, a.text, a.ty);
     return true;
   }
+  if (h == "i2p") {
+    // an integer as a pointer: its 8 bytes are the generic address, a narrower one is widened by its sign
+    Ty ty = parse_type(&at(x, 1));
+    if (ty.kind != "ptr") throw BadIR("i2p to a " + ty.kind);
+    expect(dty, ty);
+    Operand a = operand(at(x, 2));
+    if (a.ty.kind != "int" || a.ty.is_bool) throw Refused("i2p of a " + a.ty.kind);
+    int_convert(dest, Ty{"int", 8, false, false}, a.text, a.ty);
+    return true;
+  }
   if (h == "p2i") {
     // a pointer as an integer: its 8-byte generic address, kept or truncated like an unsigned 8-byte integer
     Ty ty = parse_type(&at(x, 1));

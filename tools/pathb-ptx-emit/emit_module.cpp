@@ -469,6 +469,9 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
       const std::set<std::string> &named = names_in[k];
       std::vector<std::string> &cs = callees[fns[k]->name()];
       cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const std::string &c) { return !named.count(c); }), cs.end());
+      // an inlined callee's own calls are this function's now
+      for (const std::string &c : named)
+        if (std::find(cs.begin(), cs.end(), c) == cs.end()) cs.push_back(c);
     }
     std::vector<std::string> stack;
     for (size_t k = 0; k < fns.size(); k++)

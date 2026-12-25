@@ -1,0 +1,1 @@
+- An edit on the mrustc route outside a session uses what the last build learned of the source again where Ruby has YJIT (3.3 and later): the state was rejected there, because turning YJIT on changes the version string that it was checked against.

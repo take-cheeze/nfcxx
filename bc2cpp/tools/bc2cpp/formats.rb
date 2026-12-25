@@ -9,11 +9,11 @@ module Bc2cppFormats
   # --input's formats and the filename extension of each
   FORMATS = {
     'ruby' => '.rb', 'rite' => '.mrb', 'lua54' => '.luac', 'squirrel' => '.cnut',
-    'mpy' => '.mpy', 'quickjs' => '.qjsbc'
+    'mpy' => '.mpy'
   }.freeze
   # the lowerer executable of each slot bytecode format (scripts/setup-slot-bytecode.sh builds them)
   LOWERERS = {
     'lua54' => 'lua54_lower', 'squirrel' => 'sq_lower',
-    'mpy' => 'mpy_lower', 'quickjs' => 'qjs_lower'
+    'mpy' => 'mpy_lower'
   }.freeze
 end

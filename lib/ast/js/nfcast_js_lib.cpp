@@ -175,7 +175,7 @@ bool define_from_desc(StateImpl& I, Object* o, const Key& k, Value desc, bool* r
   // What the object refuses: a new property when it is not extensible, a change to a non-configurable one.
   bool no = false;
   if (typed) {
-    no = !have || accessor || (fl & P_ALL) != (old & P_ALL);
+    no = !have || accessor || (fl & P_DATA) != (old & P_DATA);
     if (!no && !(old & P_WRITABLE)) no = has_value && !same_value(value, cur);
     else if (!no) return !has_value || ta_put_index(I, o, k.index, value);
     if (!no) return true;
@@ -351,14 +351,14 @@ bool own_descriptor(StateImpl& I, Object* o, const Key& k, Value& out) {
   if (!r) return true;
   Object* d = I.new_object();
   if (r == 2) {
-    I.add_prop(d, I.a_get, static_cast<Accessor*>(v.p)->get, P_ALL);
-    I.add_prop(d, I.a_set, static_cast<Accessor*>(v.p)->set, P_ALL);
+    I.add_prop(d, I.a_get, static_cast<Accessor*>(v.p)->get, P_DATA);
+    I.add_prop(d, I.a_set, static_cast<Accessor*>(v.p)->set, P_DATA);
   } else {
-    I.add_prop(d, I.a_value, v, P_ALL);
-    I.add_prop(d, I.a_writable, Value::boolean(fl & P_WRITABLE), P_ALL);
+    I.add_prop(d, I.a_value, v, P_DATA);
+    I.add_prop(d, I.a_writable, Value::boolean(fl & P_WRITABLE), P_DATA);
   }
-  I.add_prop(d, I.a_enumerable, Value::boolean(fl & P_ENUM), P_ALL);
-  I.add_prop(d, I.a_configurable, Value::boolean(fl & P_CONFIG), P_ALL);
+  I.add_prop(d, I.a_enumerable, Value::boolean(fl & P_ENUM), P_DATA);
+  I.add_prop(d, I.a_configurable, Value::boolean(fl & P_CONFIG), P_DATA);
   out = ov(d);
   return true;
 }
@@ -1007,8 +1007,8 @@ FN(iter_next_fn) {
   bool done;
   TRY(I.iter_step(static_cast<IterObj*>(as_obj(a.this_val)), v, done));
   Object* r = I.new_object();
-  I.add_prop(r, I.a_value, v, P_ALL);
-  I.add_prop(r, I.a_done, Value::boolean(done), P_ALL);
+  I.add_prop(r, I.a_value, v, P_DATA);
+  I.add_prop(r, I.a_done, Value::boolean(done), P_DATA);
   return NRes::ret(ov(r));
 }
 
