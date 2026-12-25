@@ -914,10 +914,16 @@ const std::set<std::string> kRuntimeClasses = {
 // Whether self of the body irep is an object of the runtime's plain kind (GC_OBJ): the body is an instance method of a class
 // (g_self_fact) whose superclasses are the program's up to Object. An Exception's, a String's or a Struct's descendant is none,
 // nor is an instance of a class of the runtime that the program reopens (kRuntimeClasses).
+bool class_is_object(const std::string &scope);
 bool self_is_object(const mrb::Irep &irep) {
   const auto sf = g_self_fact.find(&irep);
   if (!g_param_facts || sf == g_self_fact.end() || !ty_is_inst(sf->second) || g_chain_unknown_global) return false;
-  const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((sf->second - kTyObj) / 2));
+  return class_is_object(g_fact_classes.at(static_cast<std::size_t>((sf->second - kTyObj) / 2)));
+}
+// Whether the instances of the class (as the facts name it) are objects of the plain kind: see self_is_object. An instance of a
+// subclass of Array, String, Hash or Exception is of its core class's kind, with nothing of an object's at its address.
+bool class_is_object(const std::string &scope) {
+  if (!g_param_facts || g_chain_unknown_global) return false;
   const auto chain = g_class_chain.find(scope);
   if (chain == g_class_chain.end() || g_chain_unknown.count(scope) != 0 || kCoreSuper.count(scope) != 0) return false;
   bool rooted = false;
@@ -2486,7 +2492,14 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
                                        "Float", "Hash", "Integer", "Kernel", "Module", "NameError", "NilClass",
                                        "NoMethodError", "Numeric", "Object", "Proc", "Range", "StandardError", "String",
                                        "Symbol", "TrueClass"};
-    for (const char *name : core) {
+    // Math too, when its gem is in the build (the runtime defines the module before the program starts)
+    std::vector<std::string> names(std::begin(core), std::end(core));
+    bool math = true;
+    if (sh.gems != nullptr) {
+      for (const std::string &h : sh.gems->hidden_classes()) math = math && h != "Math";
+    }
+    if (math) names.push_back("Math");
+    for (const std::string &name : names) {
       bool assigned = false;
       const std::string tail = std::string("::") + name;
       for (const std::string &full : sh.def_nonclass)

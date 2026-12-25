@@ -613,7 +613,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       (guard_table || g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
     auto arms = recv_guard_arms(sh, name, n);
     // ELEM_FACTS: an exact instance or nil. The class's own method needs no test but that of nil.
-    const int nil_m = g_recv_guards && !guard_table && c.send_nil_or >= 0 && c.kind == Kind::Method ? exact_direct_target(sh, c.send_nil_or, name, n) : -1;
+    // (of the plain kind: class_is_object. A reader's arm reads the object's layout with no test of its kind)
+    const int nil_m = g_recv_guards && !guard_table && c.send_nil_or >= 0 && c.kind == Kind::Method &&
+                              class_is_object(g_fact_classes.at(static_cast<std::size_t>(c.send_nil_or)))
+                          ? exact_direct_target(sh, c.send_nil_or, name, n)
+                          : -1;
     if (nil_m >= 0) arms = {{nil_m, {g_fact_classes.at(static_cast<std::size_t>(c.send_nil_or))}}};
     if (guard_table) {
       c.guard_arms = arms;
@@ -1388,7 +1392,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         only = &direct_only;
       }
       // (an exact instance needs no class test: IVAR_DIRECT's read or write of the slot, as in a guard's arm)
-      if (g_param_facts && direct_m >= 0 && direct_m == c.recv_m && c.recv_pc == in.pc && ty_is_inst_x(c.send_fact) && sh.accessors.count(direct_m) != 0)
+      if (g_param_facts && direct_m >= 0 && direct_m == c.recv_m && c.recv_pc == in.pc && ty_is_inst_x(c.send_fact) && sh.accessors.count(direct_m) != 0 &&
+          class_is_object(g_fact_classes.at(static_cast<std::size_t>(inst_x_id(c.send_fact)))))
         c.acc_classes = {g_fact_classes.at(static_cast<std::size_t>(inst_x_id(c.send_fact)))};
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
                                                        only);
@@ -1459,7 +1464,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       done = done_label(c);
       emit_ary_size(c, c.reg(a), c.reg(a), done, code == kMBytesize);
     }
-    c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
+    if (code == kMNot && word_layout() && g_value_bytes == g_pointer_bytes) {
+      // ! is mrbbc_send0's first answer, whatever the receiver: true for nil (4) and false (0), in place
+      const std::string w = load_word(c, c.reg(a)), t = c.fresh(), is = c.fresh(), p = c.fresh();
+      c.line("(let " + t + " " + wty() + " (and " + wty() + " " + w + " " + wconst(-5) + "))");
+      c.line("(let " + is + " bool (eq " + wty() + " " + t + " " + wconst(0) + "))");
+      c.line("(let " + p + " (ptr " + wty() + ") (offset " + c.reg(a) + " 0))");
+      c.line("(if " + is + " (then (store " + wty() + " " + p + " " + wconst(word_of_tag(kTagTrue)) + ")) (else (store " + wty() + " " + p + " " +
+             wconst(word_of_tag(kTagFalse)) + ")))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
+    }
     if (!done.empty()) c.line("(label " + done + ")");
     if (code == kMJoin) emit_unwind_check(c);
   } else if (row != nullptr) {

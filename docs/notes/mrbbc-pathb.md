@@ -5841,6 +5841,9 @@ hold become one set (a union-find, `ty_join`). `g_site_elem` is what the Arrays 
   makes too); a writer's call counts only for the class of its receiver where that is known; `x[0]` (`GETIDX0`) and the ops that make a closure no longer drop every fact.
 - An accessor bound to an exact instance reads the slot itself (`Ctx::acc_classes`). It used to go through `mrbbc_getiv_ic`, slower than the guarded send that the proof replaced.
 
+A receiver's proven class is used with no test of the object's kind only when its instances are plain objects (`class_is_object`): an instance of a subclass of Array, String, Hash or an
+exception has its core class's shape, and reading a variable from it as from an object crashed (`param_facts_core_sub.rb`).
+
 It is off for a program that has `class Array` or `class NilClass`, a writer of Array as an alias, a Symbol or a String literal (`inject(:<<)`), or a `class << x` beside a method of such a name,
 and wherever `g_self_fact` is empty (`instance_eval`, `prepend`, `extend`, `const_set`, ...). **A runtime function that puts a value in an Array of the program must be in `kAryWriters`.**
 
@@ -5931,7 +5934,7 @@ behind, the large ones 6 to 9. What the instructions are, by kind: 22 % register
    calls of `clamp` and `max` are in functions with an escape plan for Floats.
 4. **Reads of objects.** An instance variable is a guard of self's layout, the load, and tests for an unboxed Float and an unset variable. An Array item is the object
    test, the kind, the index's tag, the negative index, the bound, the items' pointer and the Float item test: about 15 instructions for one or two.
-5. **Things that are one instruction in C++ and a runtime call here.** `size` of an Array (`mrbbc_send0`, 1,800 a battle), boxing a Float result (`mrbbc_flt_box`,
+5. **Things that are one instruction in C++ and a runtime call here** (`!` and the lookup of `Math` were two more: `!` is now in place, and `Math` is a core constant when its gem is in the build). `size` of an Array (`mrbbc_send0`, 1,800 a battle), boxing a Float result (`mrbbc_flt_box`,
    2,300 a battle, each an allocation), the escape plan's count (`mrbbc_esc_bump`, 4,100), and a constant read through `mrbbc_getconst_lex` with a `strcmp` (640).
 6. **Booleans and nil as words.** `x.present && ...` compares with nil and false; a C++ `bool` is tested directly. An item of an Array may be nil (an index out of range), so its
    receiver is tested at each send.

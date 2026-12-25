@@ -1,0 +1,1 @@
+- Compiled Ruby evaluates `!x` in place and reads `Math` as a core constant instead of looking it up by name on each use.
