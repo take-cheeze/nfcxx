@@ -23,22 +23,29 @@ module UopGen
 
     VTCM_KB = 7936
     TILE = 2048
-    # VTCM, in KB: the job's bias tables, then the matrices' inputs and outputs; Y holds the maps with 4C channels
-    BIAS_AT, AT_AT, R_AT, Y_AT = 0, 64, 664, 1336
+    # VTCM, in KB. BIAS_AT: the job's bias tables. By stage: A, the input of the first linear layer (and of the downsampling into the
+    # stage); R, the outputs of the depthwise convolution (stages 1 and 2), of the second linear layer and of the downsampling; Y, the
+    # maps with 4C channels
+    BIAS_AT = 0
+    A_AT = [64, 64, 64, 64].freeze
+    R_AT = [664, 664, 400, 256].freeze
+    Y_AT = [1336, 1336, 568, 352].freeze
     # By stage: the feature map, and the areas its weights may use. The next stage's map is written while a downsampling still reads
     # this stage's, so those two never overlap; everything else of a stage is dead by then. BLOCKS_AT: the map regrouped for the
     # depthwise convolution on the HMX (stages 1 and 2).
-    PLANE_AT = [5560, 3394, 2008, 7312].freeze
+    PLANE_AT = [5560, 3394, 1240, 7312].freeze
     BLOCKS_AT = 3688
-    WEIGHTS_AT = [[[6148, 7936]], [[2536, 3394], [5560, 7936]], [[2668, 7312]], [[1720, 7312]]].freeze
+    WEIGHTS_AT = [[[6148, 7936]], [[2536, 3394], [5560, 7936]], [[1900, 7312]], [[736, 7312]]].freeze
     GROUP = 192 * 1024 # the weights of a streamed stage move in groups of whole output columns up to this size
     RING = 4 # groups in flight in a stage whose weights don't fit
+    DW_STEP = [nil, nil, 1, 2].freeze # channel blocks a depthwise convolution task takes
     PIECE = 65_536 # bytes a DMA descriptor copies
 
     # what a task does; the C side switches on these
     KINDS = %i[stem stem_out norm dw gelu grn scale_w scale_y out down down_out head head_out].each_with_index.to_h.freeze
     Task = Struct.new(:kind, :s, :p, :lo, :hi, :jobs, :loads) # p: up to 6 integers
-    Job = Struct.new(:a, :w, :o, :kt, :nt, :nn, :stride, :lo, :hi, :loads, :bias) # kt 0: a depthwise convolution's rows nt of stage nn
+    Job = Struct.new(:a, :w, :o, :kt, :nt, :nn, :stride, :lo, :hi, :loads, :bias)
+    # kt 0: a depthwise convolution's rows with remainder nt in stage nn
     Load = Struct.new(:src, :dst, :bytes, :jobs)
     Stage = Struct.new(:c, :ct, :h, :w, :wp, :np, :nv, :t) # nv: pair vectors of a map, t: its row tiles
 
@@ -66,7 +73,7 @@ module UopGen
           depths.each_with_index do |d, s|
             down(s) if s.positive?
             weights_for(s, d)
-            repeats[s].times { d.times { |i| block(s, i) } }
+            (names = (0...d).to_a * repeats[s]).each_with_index { |i, k| block(s, i, names[k + 1] && "s#{s}.#{names[k + 1]}") }
           end
           head
         end
@@ -86,11 +93,9 @@ module UopGen
         (0...n).map { |i| yield(i * h / n, (i + 1) * h / n) }
       end
 
-      # the output tasks (@out: [task, first row, last row + 1]) covering rows a...b of the current map
-      def writers(a, b, all: false)
-        return @out.first[0]..@out.last[0] if all
-
-        ids = @out.select { |(_, x, y)| x < b && y > a }.map(&:first)
+      # the output tasks (@out: [task, its rows, its channel blocks]) covering rows a...b (nil: any) of channel blocks c
+      def writers(a, b, c = nil)
+        ids = @out.select { |(_, y, x)| (!a || (y.begin < b && y.end > a)) && (!c || (x.begin < c.end && x.end > c.begin)) }.map(&:first)
         ids.min..ids.max
       end
 
@@ -204,13 +209,13 @@ module UopGen
 
       def range(ids) = [ids.min, ids.max + 1]
 
-      # the tasks that turn matrix outputs into the next plane: rows a...b need the row tiles they touch
+      # the tasks that turn matrix outputs into the next plane, by rows: rows a...b need the row tiles they touch
       def outputs(kind, s, js, n)
         st = @st[s]
         @out = by_rows(st.h, n) do |a, b|
           last = (b * st.w - 1) / 32
           need = js.select { |(i, _, _, _, _)| i <= last }.map(&:last).max
-          [task(kind, s, [a, b], jobs: need), a, b]
+          [task(kind, s, [a, b, 0, st.ct], jobs: need), a...b, 0...st.ct]
         end
       end
 
@@ -222,7 +227,7 @@ module UopGen
         js = (0...st.t).step(14).map do |i|
           rows = [i * 32 / st.w, [(i + 14) * 32, st.np].min]
           need = ids.select { |(_, a, b)| a * st.w < rows[1] && b * st.w > i * 32 }.map(&:first)
-          @jobs << Job.new(kb(AT_AT) + i * 2 * TILE, w, kb(R_AT) + i * 3 * TILE, 2, 14, 3, 3, *range(need), l, @at.fetch("stem.b"))
+          @jobs << Job.new(kb(A_AT[0]) + i * 2 * TILE, w, kb(R_AT[0]) + i * 3 * TILE, 2, 14, 3, 3, *range(need), l, @at.fetch("stem.b"))
           [i, 14, 0, 3, @jobs.size]
         end
         outputs(:stem_out, 0, js, 8)
@@ -231,25 +236,32 @@ module UopGen
 
       # The rows of the maps of stages 1 and 2 are taken in the order 0, 7, 14, ..., 1, 8, ... (row_of in the C side) in every
       # tile: the depthwise convolution makes the rows with one remainder at a time, from the whole map.
-      def block(s, i)
+      #
+      # In stages 3 and 4 the second linear layer goes column by column (its weights are streamed), and so do the residual and the
+      # next block's depthwise convolution (following: its name, nil after a stage's last block): only the LayerNorm after them mixes
+      # channels.
+      def block(s, i, following)
         st = @st[s]
         q = "s#{s}.#{i}"
         c4 = st.ct * 4
         if s < 2
           w, l = through(@dw_slot, @at.fetch("#{q}.dw.w"), c4 * 21 * TILE, 7)
-          from = writers(0, 0, all: true)
-          dw = 7.times.flat_map do |y|
-            @jobs << Job.new(kb(BLOCKS_AT), w, kb(R_AT) + y * (s.zero? ? 4 : 1) * c4 * TILE, 0, y, s, c4, from.min, from.max + 1, l, @at.fetch("#{q}.dw.b"))
-            n = st.h / 7
-            (s.zero? ? [[0, 4], [4, 8]] : [[0, 4]]).map { |(a, b)| [task(:norm, s, [y * n + a, y * n + b], jobs: @jobs.size), y * n + a, y * n + b] }
+          from = writers(nil, nil)
+          7.times do |y|
+            @jobs << Job.new(kb(BLOCKS_AT), w, kb(R_AT[s]) + y * (s.zero? ? 4 : 1) * c4 * TILE, 0, y, s, c4, from.min, from.max + 1, l, @at.fetch("#{q}.dw.b"))
+          end
+          n = st.h / 7
+          rows = 7.times.flat_map do |y|
+            (s.zero? ? [[0, 4], [4, 8]] : [[0, 4]]).map { |(a, b)| [task(:norm, s, [y * n + a, y * n + b], jobs: @jobs.size - 6 + y), y * n + a, y * n + b] }
           end
         else
-          dw = by_rows(st.h, 7) { |a, b| [task(:dw, s, [a, b, @at.fetch("#{q}.dw")], after: writers(a - 3, b + 3)), a, b] }
+          dw = @next_dw || (0...st.ct).step(DW_STEP[s]).map { |c| depthwise(s, c, q) }
+          rows = by_rows(st.h, 7) { |a, b| [task(:norm, s, [a, b], after: dw.min..dw.max), a, b] }
         end
-        js = matmul("#{q}.1", kb(AT_AT), st.ct, kb(Y_AT), st.t, c4, s.zero? ? 7 : 5) do |t, k, _, _|
+        js = matmul("#{q}.1", kb(A_AT[s]), st.ct, kb(Y_AT[s]), st.t, c4, s.zero? ? 7 : 5) do |t, k, _, _|
           next (s.zero? ? weight("#{q}.1", st.ct, 0, c4) : through(@w1_slot, @at.fetch("#{q}.1.w"), st.ct * c4 * TILE, 5)) unless t
 
-          range(dw.select { |(_, a, b)| a * st.w < (t + k) * 32 && b * st.w > t * 32 }.map(&:first))
+          range(rows.select { |(_, a, b)| a * st.w < (t + k) * 32 && b * st.w > t * 32 }.map(&:first))
         end
         # each task's square sums go to its own row of the table: tasks over the same channels, different pixels
         g = js.each_with_index.flat_map do |(t, k, x, n, done), i1|
@@ -267,20 +279,33 @@ module UopGen
             w, l = weight(w2, c4, x, k)
             task(:scale_w, s, [k, w, @scaled + x * c4 * TILE], after: grn..grn, loads: l)
           end
-          js = matmul(w2, kb(Y_AT), c4, kb(R_AT), st.t, st.ct, s.zero? ? 7 : 5, scaled: @scaled) { range(sc) }
+          js = matmul(w2, kb(Y_AT[s]), c4, kb(R_AT[s]), st.t, st.ct, s.zero? ? 7 : 5, scaled: @scaled) { range(sc) }
+          outputs(:out, s, js, [8, 7][s])
         else
           sc = (0...c4).step(c4 / 6).map { |x| task(:scale_y, s, [x, c4 / 6, @at.fetch("#{q}.gamma")], after: grn..grn) }
-          js = matmul(w2, kb(Y_AT), c4, kb(R_AT), st.t, st.ct, st.t) { range(sc) }
+          js = matmul(w2, kb(Y_AT[s]), c4, kb(R_AT[s]), st.t, st.ct, st.t) { range(sc) }
+          @out = []
+          @next_dw = following && []
+          js.each do |(_, _, x, k, done)|
+            @out << [task(:out, s, [0, st.h, x, x + k], jobs: done), 0...st.h, x...x + k]
+            next unless following
+
+            (c = @next_dw.size * DW_STEP[s]) + DW_STEP[s] <= x + k ? @next_dw << depthwise(s, c, following) : break while true
+          end
         end
-        outputs(:out, s, js, [8, 7, 7, 7][s])
         finish_step(s)
+      end
+
+      # the depthwise convolution of stages 3 and 4 for DW_STEP channel blocks from c on
+      def depthwise(s, c, name)
+        task(:dw, s, [c, c + DW_STEP[s], @at.fetch("#{name}.dw")], after: writers(nil, nil, c...c + DW_STEP[s]))
       end
 
       def down(s)
         from, st = @st[s - 1], @st[s]
         kt = from.ct * 4
-        ids = by_rows(st.h, 7) { |a, b| [task(:down, s - 1, [a, b], after: writers(2 * a, 2 * b, all: s < 3)), a, b] }
-        js = matmul("down#{s}", kb(AT_AT), kt, kb(R_AT), st.t, st.ct, 5) do |t, k, _, _|
+        ids = by_rows(st.h, 7) { |a, b| [task(:down, s - 1, [a, b], after: s < 3 ? writers(nil, nil) : writers(2 * a, 2 * b)), a, b] }
+        js = matmul("down#{s}", kb(A_AT[s]), kt, kb(R_AT[s]), st.t, st.ct, 5) do |t, k, _, _|
           next weight("down#{s}", kt, 0, st.ct) unless t
 
           range(ids.select { |(_, a, b)| a * st.w < (t + k) * 32 && b * st.w > t * 32 }.map(&:first))
@@ -292,18 +317,24 @@ module UopGen
       def head
         st = @st[3]
         h = task(:head, 3, [], after: writers(0, st.h))
-        js = matmul("head", kb(AT_AT), st.ct, kb(R_AT), 1, 32, 1, whole: false) { [h, h + 1] }
+        js = matmul("head", kb(A_AT[3]), st.ct, kb(R_AT[3]), 1, 32, 1, whole: false) { [h, h + 1] }
         task(:head_out, 3, [0], jobs: js.last.last)
       end
     end
 
-    # GELU(x) = max(x, 0) - b(|x|) with b(a) = a * erfc(a / sqrt 2) / 2, which is below 7e-5 past 4: 16 quadratics on [0, 4), in
-    # units of 2^-17, through each segment's three Chebyshev nodes; f in [-1, 1) is the place in the segment
+    # GELU(x) = max(x, 0) - b(|x|) with b(a) = a * erfc(a / sqrt 2) / 2, which is below 2.1e-4 past 3.875 (taken as 0 there): 16
+    # quadratics around 0, 0.25, ..., 3.75, in units of 2^-17, through three Chebyshev nodes each; f in [-1, 1) is the distance from
+    # the segment's middle over 0.125. The first has b(0) = 0 exactly and only f >= 0. None goes below 0.
     def self.gelu_tables
       b = ->(a) { a * Math.erfc(a / Math.sqrt(2)) / 2 * 131_072 }
       x = Math.sqrt(3) / 2
       c = Array.new(16) do |i|
-        lo, mid, hi = [-x, 0, x].map { |f| b.call(0.25 * i + 0.125 * (1 + f)) }
+        if i.zero?
+          u, v = [0.5, 0.93].map { |f| b.call(0.125 * f) / f }
+          k = (v - u) / 0.43
+          next [0, (u - 0.5 * k).round, k.round]
+        end
+        lo, mid, hi = [-x, 0, x].map { |f| b.call(0.25 * i + 0.125 * f) }
         [mid, (hi - lo) / (2 * x), (hi + lo - 2 * mid) / (2 * x * x)].map(&:round)
       end
       c.transpose
@@ -337,14 +368,11 @@ module UopGen
         #include <hvx_hexagon_protos.h>
         #define TRACE #{trace ? 1 : 0}
         #define BIAS_AT #{BIAS_AT * 1024}
-        #define AT_AT #{AT_AT * 1024}
-        #define R_AT #{R_AT * 1024}
-        #define Y_AT #{Y_AT * 1024}
         #define PIECE #{PIECE}
         #define STEM_GAIN #{stem_gain}
         #define STEM_OFFSET #{stem_offset}
         #define BLOCKS_AT #{BLOCKS_AT * 1024}
-        static const int PLANE_AT[4] = {#{PLANE_AT.map { |x| x * 1024 }.join(",")}};
+        #{{ PLANE_AT: PLANE_AT, A_AT: A_AT, R_AT: R_AT, Y_AT: Y_AT }.map { |k, v| "static const int #{k}[4] = {#{v.map { |x| x * 1024 }.join(",")}};" }.join("\n")}
         static const int CT[4] = {#{st.map(&:ct).join(",")}}, H[4] = {#{st.map(&:h).join(",")}}, WP[4] = {#{st.map(&:wp).join(",")}};
         static const int NV[4] = {#{st.map(&:nv).join(",")}};
         static const int16_t GELU[3][64] __attribute__((aligned(128))) = {#{lut.join(",")}};
@@ -354,16 +382,16 @@ module UopGen
           const int s = t->s; const int* p = t->p;
           switch (t->kind) {
             case K_STEM: stem(p[0], p[1]); break;
-            case K_STEM_OUT: plane_out(0, p[0], p[1], 1); break;
-            case K_NORM: if (s == 0) norm_rows(0, p[0], p[1]); else norm_rows(1, p[0], p[1]); break;
+            case K_STEM_OUT: plane_out(0, p[0], p[1], 0, CT[0], 1); break;
+            case K_NORM: if (s == 0) norm_rows(0, p[0], p[1]); else if (s == 1) norm_rows(1, p[0], p[1]); else if (s == 2) norm_after(2, p[0], p[1]); else norm_after(3, p[0], p[1]); break;
             case K_DW: if (s == 2) dw(2, p[0], p[1], p[2]); else dw(3, p[0], p[1], p[2]); break;
             case K_GELU: gelu(s, p[0], p[1], p[2], p[3], p[4]); break;
             case K_GRN: grn(s, p[0], p[1]); break;
             case K_SCALE_W: scale_w(s, p[0], p[1], p[2]); break;
             case K_SCALE_Y: scale_y(s, p[0], p[1], p[2]); break;
-            case K_OUT: #{(0..3).map { |s| "#{"else " if s.positive?}if (s == #{s}) plane_out(#{s}, p[0], p[1], 0);" }.join(" ")} break;
+            case K_OUT: #{(0..3).map { |s| "#{"else " if s.positive?}if (s == #{s}) plane_out(#{s}, p[0], p[1], p[2], p[3], 0);" }.join(" ")} break;
             case K_DOWN: down(s, p[0], p[1]); break;
-            case K_DOWN_OUT: plane_out(s, p[0], p[1], 2); break;
+            case K_DOWN_OUT: plane_out(s, p[0], p[1], 0, CT[s], 2); break;
             case K_HEAD: head(); break;
             case K_HEAD_OUT: if (p[0]) dump_plane(s); else head_out(); break;
           }
@@ -403,7 +431,7 @@ module UopGen
       INL unsigned ticks(void) { unsigned long long t; __asm__ volatile("%0 = c31:30" : "=r"(t)); return (unsigned)t; }
 
       INL V splat(float x) { int i; memcpy(&i, &x, 4); return Q6_V_vsplat_R(i); }
-      INL V add_hf(V a, V b) { return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a, b)); }
+      INL V add_hf(V a, V b) { return Q6_Vhf_vadd_VhfVhf(a, b); }
       INL V sf(V q) { return Q6_Vsf_equals_Vqf32(q); }
       INL V mul_sf(V a, V b) { return sf(Q6_Vqf32_vmpy_VsfVsf(a, b)); }
       INL V sub_sf(V a, V b) { return sf(Q6_Vqf32_vsub_VsfVsf(a, b)); }
@@ -422,6 +450,12 @@ module UopGen
 
       /* the same for neighbouring pairs of words */
       INL V merge2(V a, V b) { W2 d = Q6_W_vdeal_VVR(b, a, -8); return Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(d), Q6_V_hi_W(d)); }
+
+      /* VTCM beside a busy HMX: a thread that turns to it after computing waits some 60 cycles, for one vector or for a hundred. So the
+       * kernels read everything a step needs at once, compute in cached memory, and write everything at once. n: a multiple of 4 */
+      INL void burst(V* restrict o, const V* restrict a, int n) {
+        for (int i = 0; i < n; i += 4) { const V p = a[i], q = a[i + 1], r = a[i + 2], s = a[i + 3]; o[i] = p; o[i + 1] = q; o[i + 2] = r; o[i + 3] = s; }
+      }
 
       /* a map's row in the order its tiles take them */
       INL int row_of(int s, int r) { const int n = H[s] / 7; return s < 2 ? r % n * 7 + r / n : r; }
@@ -464,13 +498,11 @@ module UopGen
           var = Q6_Vsf_vmax_VsfVsf(var, eps);
           V rs = rsqrt(var);
           W2 pm = Q6_W_vdeal_VVR(mu, mu, -4), pr = Q6_W_vdeal_VVR(rs, rs, -4);  /* pixel 0s, pixel 1s */
-          int bm[32] __attribute__((aligned(128))), br[32] __attribute__((aligned(128)));
-          *(V*)bm = hf_of(Q6_V_lo_W(pm), Q6_V_hi_W(pm)); *(V*)br = hf_of(Q6_V_lo_W(pr), Q6_V_hi_W(pr));
-          for (int i = 0; i < 4 && x + i < wp; i++) mean[x + i] = bm[i], scale[x + i] = br[i];
+          *(UV*)(mean + x) = hf_of(Q6_V_lo_W(pm), Q6_V_hi_W(pm)); *(UV*)(scale + x) = hf_of(Q6_V_lo_W(pr), Q6_V_hi_W(pr));  /* (4 words count) */
         }
       }
       INL V normed(V v, int mean, int scale) {
-        return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vsub_VhfVhf(v, Q6_V_vsplat_R(mean)), Q6_V_vsplat_R(scale)));
+        return Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vsub_VhfVhf(v, Q6_V_vsplat_R(mean)), Q6_V_vsplat_R(scale));
       }
 
       /* where row r's pairs are in a map's tiles: vector offsets from the first tile of a channel block */
@@ -482,9 +514,8 @@ module UopGen
           const V m0 = Q6_V_vsplat_R(mean[x]), m1 = Q6_V_vsplat_R(mean[x + two]), s0 = Q6_V_vsplat_R(scale[x]), s1 = Q6_V_vsplat_R(scale[x + two]);
           const V* p = t + x; V *o = to + at[x], *q = to + at[x + two];
           for (int c = 0; c < ct; c++, p += wp, o += 16, q += 16) {
-            const V a = Q6_Vqf16_vsub_VhfVhf(p[0], m0), b = Q6_Vqf16_vsub_VhfVhf(p[two], m1);
-            const V d = Q6_Vqf16_vmpy_Vqf16Vhf(a, s0), e = Q6_Vqf16_vmpy_Vqf16Vhf(b, s1);
-            *o = Q6_Vhf_equals_Vqf16(d); *q = Q6_Vhf_equals_Vqf16(e);
+            const V a = Q6_Vhf_vsub_VhfVhf(p[0], m0), b = Q6_Vhf_vsub_VhfVhf(p[two], m1);
+            *o = Q6_Vhf_vmpy_VhfVhf(a, s0); *q = Q6_Vhf_vmpy_VhfVhf(b, s1);
           }
         }
       }
@@ -501,24 +532,31 @@ module UopGen
         }
         for (int i = 0; i < n; i++) o[i] = Q6_Vhf_equals_Vqf16(a[i]);
       }
-      /* depthwise convolution and LayerNorm (its gain and bias are in the linear layer's weights) of rows y0 .. y1 */
-      INL void dw(const int s, int y0, int y1, int w_at) {
+      /* stages 3 and 4: the depthwise convolution of channel blocks c0 .. c1, into the tiles LayerNorm then works on in place */
+      INL void dw(const int s, int c0, int c1, int w_at) {
         const int ct = CT[s], wp = WP[s];
-        V t[24 * 7 > 6 * 14 ? 24 * 7 : 6 * 14];
-        int mean[32], scale[32];
-        for (int y = y0; y < y1; y++) {
-          for (int c = 0; c < ct; c++) {
-            const V *r0[7], *r1[7], *w = (const V*)(wt + w_at) + c * 50;
+        for (int c = c0; c < c1; c++) {
+          V o[7 * 16];
+          const V* w = (const V*)(wt + w_at) + c * 50;
+          for (int y = 0; y < H[s]; y++) {
+            const V *r0[7], *r1[7];
             for (int i = 0; i < 7; i++) r0[i] = plane(s, c, y + i - 3, 0), r1[i] = plane(s, c, y + i - 3, 1);
             int x = 0;
-            for (; x + 4 <= wp; x += 4) taps(t + c * wp + x, r0, r1, w, x, 4);
-            if ((wp & 3) == 3) taps(t + c * wp + x, r0, r1, w, x, 3);
-            if ((wp & 3) == 2) taps(t + c * wp + x, r0, r1, w, x, 2);
+            for (; x + 4 <= wp; x += 4) taps(o + y * wp + x, r0, r1, w, x, 4);
+            if ((wp & 3) == 3) taps(o + y * wp + x, r0, r1, w, x, 3);
           }
+          for (int q = 0; q < NV[s]; q += 16) burst(tile_row(A_AT[s], ct, c, q), o + q, 16);
+        }
+      }
+      /* LayerNorm (its gain and bias are in the linear layer's weights) of rows y0 .. y1 */
+      INL void norm_after(const int s, int y0, int y1) {
+        const int ct = CT[s], wp = WP[s];
+        V t[24 * 7]; int mean[64], scale[64], at[32];
+        for (int y = y0; y < y1; y++) {
+          for (int c = 0; c < ct; c++) for (int x = 0; x < wp; x++) t[c * wp + x] = *tile_row(A_AT[s], ct, c, y * wp + x);
           row_stats(t, ct, wp, mean, scale);
-          int at[32];
           row_offsets(at, ct, wp, y);
-          normed_row((V*)(vt + AT_AT), t, ct, wp, at, mean, scale);
+          normed_row((V*)(vt + A_AT[s]), t, ct, wp, at, mean, scale);
         }
       }
 
@@ -556,11 +594,11 @@ module UopGen
       /* the convolution's output back to pairs, and LayerNorm: the rows r0 .. r1 of the tile order, all of one remainder */
       INL void norm_rows(const int s, int r0, int r1) {
         const int ct = CT[s], wp = WP[s], n = H[s] / 7, nb = per_row(s);
-        V t[6 * 14], l[36]; int mean[32], scale[32];
+        V t[6 * 14], l[36]; int mean[64], scale[64];
         for (int r = r0; r < r1; r++) {
           const int a = r / n, k = r % n;
           for (int c = 0; c < ct; c++) {
-            const V* o = (const V*)(vt + R_AT) + (size_t)(a * anchors(s) * ct * 4 + 4 * c) * 16 + k * nb / 2;
+            const V* o = (const V*)(vt + R_AT[s]) + (size_t)(a * anchors(s) * ct * 4 + 4 * c) * 16 + k * nb / 2;
             for (int b = 0; b < anchors(s); b++, o += ct * 4 * 16)
               for (int m = 0; m < nb / 2; m++) {
                 V* x = l + 2 * (b + step_of(s) * 2 * m);
@@ -574,46 +612,60 @@ module UopGen
           row_stats(t, ct, wp, mean, scale);
           int at[32];
           row_offsets(at, ct, wp, r);
-          normed_row((V*)(vt + AT_AT), t, ct, wp, at, mean, scale);
+          normed_row((V*)(vt + A_AT[s]), t, ct, wp, at, mean, scale);
         }
       }
 
       INL V root(V x) { x = Q6_Vsf_vmax_VsfVsf(x, splat(1e-20f)); return mul_sf(x, rsqrt(x)); }
       INL V factor_of(V g, V gamma) { const V f = add_sf(mul_sf(mul_sf(g, splat(grn_inv)), gamma), splat(1.0f)); return hf_of(f, f); }
-      /* the first linear layer's outputs: GELU, and the sums of squares for GRN; row tiles t0 .., channel blocks n0 .. (two
-       * vectors at a time, statement by statement: one alone waits for its own latencies) */
+      /* GELU of n = 4 or 2 vectors, and their squares added to sum (statement by statement: one vector alone waits for its own
+       * latencies). A table lookup takes a byte for each lane of two vectors */
+      INL void gelu_step(V* restrict y, V* sum, const V k0, const V k1, const V k2, const int n) {
+        const V top = Q6_Vh_vsplat_R(0x43FF), up = Q6_Vh_vsplat_R(13 << 10), down = Q6_Vh_vsplat_R(17 << 10), absm = Q6_Vh_vsplat_R(0x7FFF), zero = Q6_V_vzero();
+        V x[4], q[4], g[4], f[4], r[4], h[4];
+        #define EACH(e) for (int j = 0; j < n; j++) { e }
+        #define PAIR(e) for (int j = 0; j < n; j += 2) { e }
+        #define LOOKUP(to, k) PAIR(const W2 l = Q6_Wh_vlut16_VbVhR(g[j], k, 0); to[j] = Q6_V_lo_W(l); to[j + 1] = Q6_V_hi_W(l);)
+        EACH(x[j] = y[j];)
+        EACH(q[j] = Q6_Vh_vmin_VhVh(Q6_V_vand_VV(x[j], absm), top);)      /* |x| below 4 */
+        EACH(q[j] = Q6_Vh_vcvt_Vhf(Q6_Vh_vadd_VhVh(q[j], up));)           /* in units of 2^-13 */
+        PAIR(g[j] = Q6_Vb_vadd_VbVb(Q6_Vb_vshuffo_VbVb(q[j + 1], q[j]), Q6_Vb_vsplat_R(4));)
+        PAIR(g[j] = Q6_Vub_vlsr_VubR(g[j], 3);)                           /* the segment: 16 (past 3.875) has no entry, a lookup gives 0 */
+        EACH(f[j] = Q6_Vh_vasl_VhR(q[j], 5);)                             /* the distance from its middle */
+        LOOKUP(r, k2)
+        EACH(r[j] = Q6_Vh_vmpy_VhVh_s1_rnd_sat(f[j], r[j]);)
+        LOOKUP(h, k1)
+        EACH(r[j] = Q6_Vh_vadd_VhVh(r[j], h[j]);)
+        EACH(r[j] = Q6_Vh_vmpy_VhVh_s1_rnd_sat(f[j], r[j]);)
+        LOOKUP(h, k0)
+        EACH(r[j] = Q6_Vh_vadd_VhVh(r[j], h[j]);)
+        EACH(r[j] = Q6_Vuh_vsub_VuhVuh_sat(Q6_Vhf_vcvt_Vh(r[j]), down);)  /* times 2^-17: below 4 units, 0 */
+        EACH(r[j] = Q6_Vhf_vsub_VhfVhf(Q6_Vh_vmax_VhVh(x[j], zero), r[j]);)
+        EACH(y[j] = r[j];)
+        EACH(sum[j] = Q6_Vsf_vdmpyacc_VsfVhfVhf(sum[j], r[j], r[j]);)
+        #undef LOOKUP
+        #undef PAIR
+        #undef EACH
+      }
+      /* the first linear layer's outputs: GELU, and the sums of squares for GRN; row tiles t0 .., channel blocks n0 .. */
       static void gelu(int s, int t0, int nt, int n0, int nn, int part) {
-        const V k0 = *(const V*)GELU[0], k1 = *(const V*)GELU[1], k2 = *(const V*)GELU[2];
-        const V top = Q6_Vh_vsplat_R(0x43FF), up = Q6_Vh_vsplat_R(13 << 10), down = Q6_Vh_vsplat_R(17 << 10), flip = Q6_Vh_vsplat_R(0x8000);
-        const V least = Q6_Vh_vsplat_R(8), absm = Q6_Vh_vsplat_R(0x7FFF), zero = Q6_V_vzero(), even = Q6_V_vsplat_R(0xFFFF);
+        const V k0 = *(const V*)GELU[0], k1 = *(const V*)GELU[1], k2 = *(const V*)GELU[2], even = Q6_V_vsplat_R(0xFFFF);
         for (int n = n0; n < n0 + nn; n++) {
-          V sum0 = zero, sum1 = zero;
+          V sum[4], b[7 * 16];
+          for (int j = 0; j < 4; j++) sum[j] = Q6_V_vzero();
+          for (int t = t0; t < t0 + nt; t++) burst(b + (t - t0) * 16, (V*)(vt + Y_AT[s]) + (size_t)(t * CT[s] * 4 + n) * 16, 16);
           for (int t = t0; t < t0 + nt; t++) {
-            V* restrict y = (V*)(vt + Y_AT) + (size_t)(t * CT[s] * 4 + n) * 16;
+            V* const y = b + (t - t0) * 16;
             const int nv = NV[s] - t * 16 < 16 ? NV[s] - t * 16 : 16;
-            if (s == 3)  /* the padding column: far below 0, where GELU is 0 (6e-5) */
+            if (s == 3)  /* the padding column: far below 0, where GELU is 0 */
               for (int i = 3; i < nv; i += 4) y[i] = Q6_V_vor_VV(Q6_V_vand_VV(y[i], even), Q6_V_vsplat_R((int)0xD0000000u));
-            for (int i = 0; i < nv; i += 2) {
-              V x[2], q[2], g[2], f[2], r[2];
-              #define EACH(e) for (int j = 0; j < 2; j++) e
-              EACH(x[j] = y[i + j];)
-              EACH(q[j] = Q6_Vh_vmin_VhVh(Q6_V_vand_VV(x[j], absm), top);)     /* |x| below 4 */
-              EACH(q[j] = Q6_Vh_vcvt_Vhf(Q6_Vh_vadd_VhVh(q[j], up));)          /* in units of 2^-13 */
-              EACH(g[j] = Q6_Vuh_vlsr_VuhR(q[j], 11);)                         /* the segment, and the place in it */
-              EACH(f[j] = Q6_V_vxor_VV(Q6_Vh_vasl_VhR(q[j], 5), flip);)
-              EACH(r[j] = Q6_Vh_vmpy_VhVh_s1_rnd_sat(f[j], Q6_V_lo_W(Q6_Wh_vlut16_VbVhR(g[j], k2, 0)));)
-              EACH(r[j] = Q6_Vh_vadd_VhVh(r[j], Q6_V_lo_W(Q6_Wh_vlut16_VbVhR(g[j], k1, 0)));)
-              EACH(r[j] = Q6_Vh_vmpy_VhVh_s1_rnd_sat(f[j], r[j]);)
-              EACH(r[j] = Q6_Vh_vadd_VhVh(r[j], Q6_V_lo_W(Q6_Wh_vlut16_VbVhR(g[j], k0, 0)));)
-              EACH(r[j] = Q6_Vh_vsub_VhVh(Q6_Vhf_vcvt_Vh(Q6_Vh_vmax_VhVh(r[j], least)), down);)
-              EACH(r[j] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(Q6_Vh_vmax_VhVh(x[j], zero), r[j]));)
-              EACH(y[i + j] = r[j];)
-              sum0 = Q6_Vsf_vdmpyacc_VsfVhfVhf(sum0, r[0], r[0]); sum1 = Q6_Vsf_vdmpyacc_VsfVhfVhf(sum1, r[1], r[1]);
-              #undef EACH
-            }
+            int i = 0;
+            for (; i + 4 <= nv; i += 4) gelu_step(y + i, sum, k0, k1, k2, 4);
+            if (i < nv) gelu_step(y + i, sum, k0, k1, k2, 2);
           }
-          sum0 = add_sf(sum0, sum1);
-          acc[part][n] = s < 2 ? sum0 : root(sum0);
+          for (int t = t0; t < t0 + nt; t++) burst((V*)(vt + Y_AT[s]) + (size_t)(t * CT[s] * 4 + n) * 16, b + (t - t0) * 16, 16);
+          const V all = add_sf(add_sf(sum[0], sum[1]), add_sf(sum[2], sum[3]));
+          acc[part][n] = s < 2 ? all : root(all);
         }
       }
       static void grn(int s, int parts, int gamma_at) {
@@ -634,7 +686,7 @@ module UopGen
         grn_inv = 1.0f / (m[0] / (32 * n) + 1e-6f);
         if (s < 2) for (int c = 0; c < n; c++) factor[c] = factor_of(g[c], gamma[c]);
       }
-      INL V scaled(V a, V b) { return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a, b)); }
+      INL V scaled(V a, V b) { return Q6_Vhf_vmpy_VhfVhf(a, b); }
       static void scale_w(int s, int nn, int from, int to) {
         const int kt = CT[s] * 4;
         for (int n = 0; n < nn; n++)
@@ -651,7 +703,7 @@ module UopGen
         for (int n = n0; n < n0 + nn; n++) {
           const V f = factor_of(acc[0][n], ((const V*)(wt + gamma_at))[n]);
           for (int q = 0; q < NV[s]; q += 16) {
-            V* y = tile_row(Y_AT, ct, n, q);
+            V* y = tile_row(Y_AT[s], ct, n, q);
             for (int i = 0; i < 16 && q + i < NV[s]; i += 2) { const V a = scaled(y[i], f), b = scaled(y[i + 1], f); y[i] = a; y[i + 1] = b; }
           }
         }
@@ -672,7 +724,7 @@ module UopGen
       }
       /* a matrix's outputs into the map, rows y0 .. y1 of the tile order. mode 0: added to it (a block's residual), 1: the stem (bias, LayerNorm),
        * 2: a downsampling */
-      INL void plane_out(const int s, int y0, int y1, const int mode) {
+      INL void plane_out(const int s, int y0, int y1, int c0, int c1, const int mode) {
         const int ct = CT[s], wp = WP[s];
         const V even = Q6_V_vsplat_R(0xFFFF);
         if (mode && s >= 2) clear_edges(s, y0, y1);
@@ -680,9 +732,9 @@ module UopGen
         for (int r = y0; r < y1; r++) {
           const int y = row_of(s, r);
           if (mode == 1) {
-            V t[3 * 28]; int mean[32], scale[32];
+            V t[3 * 28]; int mean[64], scale[64];
             const V *g = (const V*)(wt + STEM_GAIN), *o = (const V*)(wt + STEM_OFFSET);
-            for (int c = 0; c < ct; c++) for (int x = 0; x < wp; x++) t[c * wp + x] = *tile_row(R_AT, ct, c, r * wp + x);
+            for (int c = 0; c < ct; c++) for (int x = 0; x < wp; x++) t[c * wp + x] = *tile_row(R_AT[s], ct, c, r * wp + x);
             row_stats(t, ct, wp, mean, scale);
             for (int c = 0; c < ct; c++)
               for (int x = 0; x < wp; x++)
@@ -697,20 +749,20 @@ module UopGen
             for (int x = 0; x < 2; x++) l[x] = Q6_V_vzero();
             for (int x = wp + 2; x < wp + 12; x++) l[x] = Q6_V_vzero();
             row_offsets(at, ct, wp, r);
-            for (int c = 0; c < ct; c++) {
-              const V* from = (const V*)(vt + R_AT) + c * 16; V* p = plane(s, c, y, 0);
+            for (int c = c0; c < c1; c++) {
+              const V* from = (const V*)(vt + R_AT[s]) + c * 16; V* p = plane(s, c, y, 0);
               for (int x = 0; x < wp; x += 2) {
                 V u = from[at[x]], v = from[at[x + 1]];
-                if (mode == 0) { u = Q6_Vqf16_vadd_VhfVhf(u, p[x]); v = Q6_Vqf16_vadd_VhfVhf(v, p[x + 1]); u = Q6_Vhf_equals_Vqf16(u); v = Q6_Vhf_equals_Vqf16(v); }
+                if (mode == 0) { u = add_hf(u, p[x]); v = add_hf(v, p[x + 1]); }
                 p[x] = u; p[x + 1] = v; l[2 + x] = u; l[3 + x] = v;
               }
               spread(s, c, y, l + 2);
             }
           } else {
-            for (int c = 0; c < ct; c++) {
+            for (int c = c0; c < c1; c++) {
               V* p = plane(s, c, y, 0);
               for (int x = 0; x < wp; x++) {
-                V v = *tile_row(R_AT, ct, c, r * wp + x);
+                V v = *tile_row(R_AT[s], ct, c, r * wp + x);
                 if (mode == 0) v = add_hf(v, p[x]);
                 if (s == 3 && x == wp - 1) v = Q6_V_vand_VV(v, even);
                 p[x] = v;
@@ -723,7 +775,7 @@ module UopGen
       /* LayerNorm of stage s's map, then each 2x2 patch as one row of the next matrix's input; rows of the smaller map */
       static void down(int s, int y0, int y1) {
         const int ct = CT[s], wp = WP[s], op = WP[s + 1];
-        V t[12 * 14]; int mean[32], scale[32];
+        V t[12 * 14]; int mean[64], scale[64];
         for (int r = y0; r < y1; r++)
           for (int dy = 0; dy < 2; dy++) {
             const int y = row_of(s + 1, r);
@@ -733,8 +785,8 @@ module UopGen
               for (int x = 0; x < op; x++) {
                 const V a = normed(t[c * wp + 2 * x], mean[2 * x], scale[2 * x]);
                 const V b = 2 * x + 1 < wp ? normed(t[c * wp + 2 * x + 1], mean[2 * x + 1], scale[2 * x + 1]) : Q6_V_vzero();
-                *tile_row(AT_AT, 4 * ct, 2 * dy * ct + c, r * op + x) = Q6_Vh_vshuffe_VhVh(b, a);
-                *tile_row(AT_AT, 4 * ct, (2 * dy + 1) * ct + c, r * op + x) = Q6_Vh_vshuffo_VhVh(b, a);
+                *tile_row(A_AT[s + 1], 4 * ct, 2 * dy * ct + c, r * op + x) = Q6_Vh_vshuffe_VhVh(b, a);
+                *tile_row(A_AT[s + 1], 4 * ct, (2 * dy + 1) * ct + c, r * op + x) = Q6_Vh_vshuffo_VhVh(b, a);
               }
           }
       }
@@ -742,7 +794,7 @@ module UopGen
       static void stem(int y0, int y1) {
         for (int r = y0; r < y1; r++) {
           const int y = row_of(0, r);
-          for (int x = 0; x < 28; x++) for (int k = 0; k < 2; k++) *tile_row(AT_AT, 2, k, r * 28 + x) = Q6_V_vzero();
+          for (int x = 0; x < 28; x++) for (int k = 0; k < 2; k++) *tile_row(A_AT[0], 2, k, r * 28 + x) = Q6_V_vzero();
           for (int k = 0; k < 12; k++) {
             const float* src = image + ((k / 4) * 224 + 4 * y + k % 4) * 224;
             uint64_t h[64] __attribute__((aligned(128)));
@@ -753,7 +805,7 @@ module UopGen
             }
             for (int x = 0; x < 28; x++) {
               const uint64_t a = h[2 * x], b = h[2 * x + 1], e = Q6_P_shuffeh_PP(b, a), o = Q6_P_shuffoh_PP(b, a);
-              uint64_t* t = (uint64_t*)tile_row(AT_AT, 2, k / 8, r * 28 + x) + 2 * (k % 8);
+              uint64_t* t = (uint64_t*)tile_row(A_AT[0], 2, k / 8, r * 28 + x) + 2 * (k % 8);
               t[0] = Q6_P_combine_RR((unsigned)o, (unsigned)e);
               t[1] = Q6_P_combine_RR((unsigned)(o >> 32), (unsigned)(e >> 32));
             }
@@ -761,7 +813,7 @@ module UopGen
         }
       }
       static void head(void) {
-        V t[24]; int mean[32], scale[32];
+        V t[24]; int mean[64], scale[64];
         const V one = Q6_Vh_vsplat_R(0x3C00), inv = splat(1.0f / 49), z = Q6_V_vzero();
         for (int c = 0; c < 24; c++) {
           V a = z;
@@ -773,12 +825,12 @@ module UopGen
           t[c] = hf_of(a, a);
         }
         row_stats(t, 24, 1, mean, scale);
-        for (int c = 0; c < 24; c++) *tile_row(AT_AT, 24, c, 0) = normed(t[c], mean[0], scale[0]);
+        for (int c = 0; c < 24; c++) *tile_row(A_AT[3], 24, c, 0) = normed(t[c], mean[0], scale[0]);
       }
       static void head_out(void) {
         const V one = Q6_Vh_vsplat_R(0x3C00);
         for (int n = 0; n < 32; n++)
-          ((UV*)result)[n] = sf(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(*tile_row(R_AT, 32, n, 0), one)));
+          ((UV*)result)[n] = sf(Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(*tile_row(R_AT[3], 32, n, 0), one)));
       }
       static void dump_plane(int s) {  /* (tests) [row][pair][channel block] of the plane */
         for (int y = 0; y < H[s]; y++) for (int x = 0; x < WP[s]; x++) for (int c = 0; c < CT[s]; c++)
@@ -840,15 +892,21 @@ module UopGen
       INL void poll(void) { unsigned st; __asm__ volatile("%0 = dmpoll" : "=r"(st) : : "memory"); (void)st; rest(); }
       /* the accumulators += a row of n activation tiles * a column of weight tiles, up to 32 tiles a read; a read that crosses a
        * 1 MB boundary can kill the process (V68) */
+      #ifndef READ
+      #define READ 32
+      #endif
       INL void multiply(const unsigned char* a, const unsigned char* w, int n) {
         for (int k = 0, m; k < n; k += m) {
           const int pw = (int)((0x100000 - ((uintptr_t)(w + k * 2048) & 0xFFFFF)) >> 11);
           const int pa = (int)((0x100000 - ((uintptr_t)(a + k * 2048) & 0xFFFFF)) >> 11);
-          m = n - k < 32 ? n - k : 32;
-          if (m > pw) m = pw;
+          m = n - k < pw ? n - k : pw;
           if (m > pa) m = pa;
-          const int l = m * 2048 - 1;
-          __asm__ volatile("{ activation.hf = mxmem(%0,%1):deep\n weight.hf = mxmem(%2,%3) }" ::"r"(a + k * 2048), "r"(l), "r"(w + k * 2048), "r"(l) : "memory");
+          const unsigned char *x = a + k * 2048, *y = w + k * 2048;
+          int i = 0;
+          for (; i + READ <= m; i += READ, x += READ * 2048, y += READ * 2048)
+            __asm__ volatile("{ activation.hf = mxmem(%0,%1):deep\n weight.hf = mxmem(%2,%3) }" ::"r"(x), "r"(READ * 2048 - 1), "r"(y), "r"(READ * 2048 - 1) : "memory");
+          if (i < m)
+            __asm__ volatile("{ activation.hf = mxmem(%0,%1):deep\n weight.hf = mxmem(%2,%3) }" ::"r"(x), "r"((m - i) * 2048 - 1), "r"(y), "r"((m - i) * 2048 - 1) : "memory");
         }
       }
       INL void store_tile(unsigned char* o) { __asm__ volatile("mxmem(%0,%1):after.hf = acc" ::"r"(o), "r"(0) : "memory"); }
