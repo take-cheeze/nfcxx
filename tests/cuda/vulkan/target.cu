@@ -1,6 +1,7 @@
 // The Vulkan target's own cases (tests/cuda/vulkan/run.sh). Each kernel is one that was wrong once; the host computes the
 // same values and compares.
 #include <cuda_runtime.h>
+#include <chrono>
 #include <cstdio>
 #include <vector>
 
@@ -53,6 +54,14 @@ __global__ void look_up_changed(Table t, int n) {
   t.base[i % t.count] += i;
   if (i < n) t.out[i] = (int)t.base[i % t.count] + t.step[i % 3] + t.tag[i % 6];
 }
+
+// Work for some milliseconds, and a word for the host to watch.
+__global__ void churn(unsigned *p, int rounds) {
+  unsigned v = p[threadIdx.x];
+  for (int i = 0; i < rounds; i++) v = v * 1664525u + 1013904223u + (v >> 13);
+  p[threadIdx.x] = v;
+}
+__global__ void ring(unsigned *word, unsigned v) { if (threadIdx.x == 0) *word = v; }
 
 // Launched by its address, from a file of another compiler (host.cpp).
 __global__ void put(int *p, int v) { p[blockIdx.x * blockDim.x + threadIdx.x] = v; }
@@ -144,6 +153,23 @@ int main() {
     cudaGetLastError();
     for (int x : down(p, 64)) wrong += x != 7;
     check("a launch from plain C++", wrong);
+  }
+  {
+    // Launches made while the device is busy start without another call of the program (they waited for one).
+    unsigned *busy = up(std::vector<unsigned>(32, 1)), *host = nullptr, *word = nullptr;
+    int *p = up(std::vector<int>(64));
+    cudaHostAlloc(&host, sizeof *host, cudaHostAllocMapped);
+    cudaHostGetDevicePointer((void **)&word, host, 0);
+    churn<<<1, 32>>>(busy, 1);   // (the first launch of a kernel compiles it, which starts what was launched before)
+    put<<<2, 32>>>(p, 3);
+    ring<<<1, 32>>>(word, 1u);
+    cudaDeviceSynchronize();
+    churn<<<1, 32>>>(busy, 2000000);
+    put<<<2, 32>>>(p, 3);
+    ring<<<1, 32>>>(word, 5u);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (*(volatile unsigned *)host != 5u && std::chrono::steady_clock::now() < end) {}
+    check("a word that the host watches", *(volatile unsigned *)host != 5u);
   }
   return failed;
 }

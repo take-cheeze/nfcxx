@@ -68,10 +68,14 @@ playroom scene, 999 steps:
 | | SSIM | PSNR | training |
 |---|---|---|---|
 | RTX 5050, CUDA (nfcxx) | 0.9129 | 30.80 | 2.0 s |
-| RTX 5050, Vulkan | 0.9131 | 30.79 | 8.9 s |
-| Radeon 8060S, Vulkan | 0.9131 | 30.79 | 9.0 to 9.5 s |
+| RTX 5050, Vulkan | 0.9132 | 30.83 | 5.9 s |
+| Radeon 8060S, Vulkan | 0.9133 | 30.85 | 3.5 s |
 
-An empty shader cache adds about 3 s on the Radeon, where the kernels take 6.0 s of the training.
+An empty shader cache adds about 3 s on the Radeon. All kernels of the program, with those before the training, take 3.5 s on the Radeon and 4.9 s on the RTX.
+
+The trainer watches pinned memory for a count that a kernel writes, without a call of the runtime for some milliseconds. Launches are
+submitted in groups, so a thread of the runtime submits what is recorded when the device has done the rest (`Ctx::submitter`). Without
+it the device waited for the next call: 7.5 s on the Radeon and 8.2 s on the RTX, and a program that makes no other call hangs.
 
 The port found an error in InstantGS that CUDA has as well: `prepareTileWalk` returns tile bounds without a value for a splat that has no
 tiles, and `walkLargeSplatsCUDA` uses them. nvcc's build of that kernel writes outside its buffers after some hundred launches of one

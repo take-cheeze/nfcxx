@@ -12,6 +12,7 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -114,6 +115,8 @@ struct Ctx {
   std::mutex mark_lock;
   VkCommandBuffer cmd = VK_NULL_HANDLE;   // the one being recorded, for the submission `submitted + 1`
   uint32_t waiting = 0;
+  std::condition_variable_any recording;  // `cmd` has work that is not submitted
+  bool stop = false;                      // the program ends
   uint64_t submitted = 0;
   std::deque<std::pair<uint64_t, VkCommandBuffer>> flying;
   std::deque<std::pair<uint64_t, Buf>> dying;
@@ -415,6 +418,25 @@ struct Ctx {
   void recorded() {
     waiting++;
     if (waiting >= 64 || ((waiting & (waiting - 1)) == 0 && done() == submitted)) submit();
+    else recording.notify_one();
+  }
+  // What is recorded and not submitted starts when the device has done the rest, also if the program does not call again: on CUDA a
+  // launch needs no other call to run, and a program may watch pinned memory for what the kernel writes.
+  void submitter() {
+    std::unique_lock<std::recursive_mutex> l(g_lock);
+    while (!stop && !lost) {
+      if (!cmd || waiting == 0) { recording.wait(l); continue; }
+      const uint64_t v = submitted;
+      if (done() >= v) { submit(); continue; }
+      l.unlock();
+      VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+      wi.semaphoreCount = 1;
+      wi.pSemaphores = &timeline;
+      wi.pValues = &v;
+      const VkResult w = vkWaitSemaphores(dev, &wi, 100000000);   // not for ever: the end of the program waits for this thread
+      l.lock();
+      if (w != VK_SUCCESS && w != VK_TIMEOUT) return;   // (the next call of the program tells of it)
+    }
   }
   uint64_t now() const { return cmd ? submitted + 1 : submitted; }
   bool wait(uint64_t v) {
@@ -663,6 +685,14 @@ Ctx *ctx() {
   static Ctx *c = [] {
     Ctx *x = new Ctx;
     if (!x->init()) return static_cast<Ctx *>(nullptr);
+    static std::thread t;   // ended before the driver's library is
+    t = std::thread([x] { x->submitter(); });
+    std::atexit([] {
+      Ctx *k = ctx();
+      { Lock g(g_lock); k->stop = true; }
+      k->recording.notify_all();
+      t.join();
+    });
     if (x->profile) std::atexit([] { Lock g(g_lock); if (Ctx *k = ctx()) { k->sync(); report(); } });
     return x;
   }();
