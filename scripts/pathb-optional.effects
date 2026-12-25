@@ -1,0 +1,33 @@
+; Trusted contracts of std::optional<T>'s members, for the build gate (scripts/pathb-cc.rb --borrow-gate) only: they say nothing of an
+; empty optional, whose value operator* and value() must not give, so a check that claims that every read is of an initialized
+; object does without this file and refuses those calls (docs/notes/pathb-borrowck.md, "Spans, optionals and erased iterators").
+;
+; operator*, operator-> and value() return the address of the stored value, inside the object.
+(system-effects "_ZNRSt8optionalI" "EdeEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNOSt8optionalI" "EdeEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNKRSt8optionalI" "EdeEv" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZNSt8optionalI" "EptEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNKSt8optionalI" "EptEv" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZNRSt8optionalI" "E5valueEv" (returns (from-arg 0 0 exclusive)) (may-throw) (args addr))
+(system-effects "_ZNOSt8optionalI" "E5valueEv" (returns (from-arg 0 0 exclusive)) (may-throw) (args addr))
+(system-effects "_ZNKRSt8optionalI" "E5valueEv" (returns (from-arg 0 0 shared)) (may-throw) (args addr))
+; An optional of a pointer holds the pointer it is built from, one of a std::string_view views the string's characters.
+(system-effects "_ZNSt8optionalIP" "EC1IS0_Lb1EEEOT_" (returns (into 0 0 (loaded 1 0 exact))) (nothrow) (args init peek))
+(system-effects "_ZNSt8optionalIP" "EC1IRS0_Lb1EEEOT_" (returns (into 0 0 (loaded 1 0 exact))) (nothrow) (args init peek))
+(system-effects "_ZNSt8optionalISt17basic_string_viewI" "EC1IRNSt7__cxx1112basic_stringI" (returns (into 0 8 (owned 1 shared))) (nothrow) (args init addr))
+(system-effects "_ZNSt8optionalISt17basic_string_viewI" "EC1IRKNSt7__cxx1112basic_stringI" (returns (into 0 8 (owned 1 shared))) (nothrow) (args init read))
+; Any other one holds a copy of its value, which must keep no local address (copy, move). reset(), the assignment of nullopt and the
+; destructor destroy the value.
+(system-effects "_ZNSt8optionalI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt8optionalI" "E5resetEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt8optionalI" "EC1ERKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt8optionalI" "EC1EOS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt8optionalI" "EC1IS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt8optionalI" "EC1IRS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt8optionalI" "EC1IRKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt8optionalI" "EaSERKS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt8optionalI" "EaSEOS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNSt8optionalI" "EaSIS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNSt8optionalI" "EaSIRS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt8optionalI" "EaSIRKS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt8optionalI" "EaSESt9nullopt_t" (returns (from-arg 0 0 exclusive)) (nothrow) (args write (byval "_ZSt9nullopt_t")))

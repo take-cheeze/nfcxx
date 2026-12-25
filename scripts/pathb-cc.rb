@@ -809,7 +809,10 @@ if borrow_gate == 1
   checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
   # A call without a contract is taken as opaque, and the rest of the function is checked. NFCXX_BORROWCK_ASSUME=0: such a function is
   # refused, and named (what the checker's own census does).
-  checker.insert(2, "--assume-calls") unless ENV["NFCXX_BORROWCK_ASSUME"] == "0"
+  # (An empty std::optional read is not refused either: pathb-optional.effects.)
+  unless ENV["NFCXX_BORROWCK_ASSUME"] == "0"
+    checker.insert(2, "--assume-calls", "--effects", File.join(ROOT, "scripts", "pathb-optional.effects"))
+  end
   checker_err = File.join(tmp, "borrowck.err")
   crc = tmo_status(timeout_s, *checker, out: checker_out, err: checker_err)
   if crc == 124

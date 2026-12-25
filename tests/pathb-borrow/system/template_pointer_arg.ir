@@ -6,7 +6,7 @@
 (function "_ZN3BoxIiE3getEv" (ret (ptr int)) (params (param %0 "this" (ptr (struct "BoxI")))) (weak) (system)
 (decl %0 param) (let %1 (ptr int) (load (ptr int) %0)) (return %1))
 (function "_ZN3BoxIiE3putERK4Pair" (ret void) (params (param %0 "this" (ptr (struct "BoxI"))) (param %1 "v" (ptr (const (struct "Pair"))))) (weak) (system)
-(decl %0 param) (decl %1 param) (store (ptr (const int)) %0 %1) (return))
+(decl %0 param) (decl %1 param) (eval (call void &"opaque" %0 %1)) (return))
 (function "main" (ret int) (params)
 (slot "b" (struct "BoxI") 8 8) (slot "x" (struct "Pair") 8 8)
 (decl $"b" val) (store (ptr int) $"b" (null (ptr int)))

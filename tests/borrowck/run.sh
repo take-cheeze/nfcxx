@@ -320,6 +320,17 @@ for ir in tests/pathb-borrow/summaries/*.ir tests/pathb-borrow/inferred/*.ir; do
 done
 [ "$same" -gt 0 ] && ok "shared cache: $same programs have the same answers"
 
+# Objects that keep pointers (constructors that take a view by value, spans, optionals), and iterators around erase(it): the valid
+# programs build and run with no error, and each `// ERROR:` line of the others is reported.
+for src in kept erase; do
+  if $nfcxx -std=c++20 -fborrowck "$cases/${src}_ok.cpp" -o "$tmp/${src}_ok" 2>"$tmp/err" && "$tmp/${src}_ok"; then ok "${src}_ok.cpp: nothing reported"
+  else bad "${src}_ok.cpp"; cat "$tmp/err"; fi
+  if $nfcxx -std=c++20 -fborrowck -c "$cases/${src}_bad.cpp" -o "$tmp/$src.o" 2>"$tmp/err"; then bad "${src}_bad.cpp was built"; fi
+  while IFS= read -r want; do
+    if grep -Fq -- "$want" "$tmp/err"; then ok "${src}_bad.cpp: $want"; else bad "${src}_bad.cpp: no $want"; fi
+  done < <(sed -n 's,^// ERROR: ,,p' "$cases/${src}_bad.cpp")
+done
+
 # Every route of the driver checks: its plan, the general route (which another NFCXX_ variable selects), several sources, an
 # explicit --backend=pathb and --freestanding.
 echo 'int g() { return 0; }' > "$tmp/g.cpp"

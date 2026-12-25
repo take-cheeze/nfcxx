@@ -4,7 +4,7 @@
 (borrow-layout (struct "BoxI") 8 8 (field "p" 0 (ptr int)))
 (borrow-layout (struct "Pair") 8 8 (field "q" 0 (ptr int)))
 (function "_ZN3BoxIiE4takeERK4Pair" (ret void) (params (param %0 "this" (ptr (struct "BoxI"))) (param %1 "v" (ptr (const (struct "Pair"))))) (weak) (system)
-(decl %0 param) (decl %1 param) (store (ptr (const (struct "Pair"))) %0 %1) (return))
+(decl %0 param) (decl %1 param) (eval (call void &"opaque" %0 %1)) (return))
 (function "main" (ret int) (params)
 (slot "b" (struct "BoxI") 8 8) (slot "y" int 4 4) (slot "k" (struct "Pair") 8 8)
 (decl $"b" val) (store (ptr int) $"b" (null (ptr int)))

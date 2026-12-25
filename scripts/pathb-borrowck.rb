@@ -941,7 +941,7 @@ class BorrowCallEffects
       end
       at_member = inner || offset
       unless target && %w[init write advance].include?(target[0]) && target[1] != 'void' &&
-             layouts.field_type(target[1], [])[:pointers].include?(at_member)
+             (layouts.field_type(target[1], [])[:pointers].include?(at_member) || (!@rust && layouts.loaded_pointers(target[1]).key?(at_member))) # (a union's: a std::optional<T *>)
         raise refused, 'into effects require a pointer held by an init, write or advance argument'
       end
       src = form[3]
@@ -2441,7 +2441,8 @@ class LocalLifetime
   attr_reader :touched
   # The held regions (see contract_regions) that the body reaches, and those it writes: summary inference keeps
   # only those, with the modes they need.
-  attr_reader :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used
+  attr_accessor :probe
+  attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
     @infer_loan_ends = infer_loan_ends
@@ -2640,6 +2641,7 @@ class LocalLifetime
     @held_regions = {} # [argument region, offset] => the held region of the reference member there
     @pheld = {} # [argument region, offset] => true where that member is a plain pointer (a body may not rebind it)
     @intact = {} # [argument region, offset] => true for the summary's (intact K OFF) members
+    @escapes = [] # [region, offset, pointer] of the stores into argument memory that no effect of the summary explains
     @into_used = [] # [region, offset, source region] of the into effects a return was seen to need
     @rebound = [] # those a return may find changed
     @pheld_regions = {} # the held regions of those members: the pointee's extent is its type's, no more
@@ -2938,6 +2940,19 @@ class LocalLifetime
   # memory argument's pointee becomes a region named *%N. Read, write, and init
   # arguments are reached through a loan of that name lasting the whole call;
   # consume arguments are owned places with a live obligation of that name.
+  # For a run that only looks at what the body stores (SummaryInference#observed_intos): each pointer that a read or write argument
+  # holds on entry, as a loaded source would name it.
+  def probed_sources
+    out = []
+    @summary[:args].each_with_index do |(mode, ty), i|
+      next unless %w[read write].include?(mode) && bh(ty) == 'struct' && @layouts.lookup(ty)
+      (@layouts.loaded_pointers(ty).keys - @layouts.held_offsets(ty) - @layouts.external_offsets(ty)).sort.first(SummaryInference::LOADED_CANDIDATES).each do |off|
+        out << {arg: i, offset: off}
+      end
+    end
+    out
+  end
+
   def contract_regions
     # A variadic contract describes an external callee (printf): a body cannot be checked against it, since it reads a
     # va_list. An external argument is external memory in the body (see below), and an external result is checked at
@@ -3044,6 +3059,7 @@ class LocalLifetime
     loaded = ((@summary[:alias] || []) + @summary[:into].map { |t| t[:source] }).select { |a| a[:loaded] }
     # A member that is left as it was or set to a source needs a name for what it was.
     loaded += (@summary[:intact] || []).select { |i| @summary[:into].any? { |t| t[:arg] == i[:arg] && t[:offset] == i[:offset] && t[:inner] == i[:inner] } }
+    loaded += probed_sources if @probe
     loaded.each do |a|
       reg = @params[a[:arg]] && @params[a[:arg]][0]
       r = reg && @regions[reg]
@@ -3229,6 +3245,29 @@ class LocalLifetime
     end
   end
 
+  # A store of the pointers VALUES at byte OFF of argument region ROOT.
+  def check_escape(root, off, values)
+    bad = values.reject { |p| escape_ok?(root, off, p) }
+    return if bad.empty?
+    if @report
+      bad.each do |p|
+        entry = [root, off, pointer_source(p)]
+        @escapes << entry unless @escapes.include?(entry)
+      end
+    end
+    diagnostic('contract-escape', root)
+  end
+
+  # What a summary may call the pointer P: [region, offset], the offset nil for the pointer that an argument's member held on
+  # entry; nil for any other pointer.
+  def pointer_source(p)
+    name = storage(p)
+    return [name, nil] if @regions[name] && @regions[name][:loaded]
+    return nil if ranged?(p)
+    a = address(p)
+    a && a[1] && @regions.values.any? { |r| r[:name] == a[0] && !r[:held] } ? [a[0], a[1]] : nil
+  end
+
   # True when pointer P may be stored at byte OFF of argument region ROOT: external memory, or the pointer that an
   # (into ...) effect of the summary puts there.
   def escape_ok?(root, off, p)
@@ -3242,6 +3281,7 @@ class LocalLifetime
     return false if name == 'null'
     if at.nil?
       return storage(p) == name unless exact
+      return false if !@deep_borrows && @moved_loaded && @moved_loaded[name]
       if @deep_borrows
         at_byte = address(p) if storage(p) == name && !ranged?(p)
         ((@loaded_at ||= {})[name] ||= {})[at_byte ? at_byte[1] : nil] = true
@@ -4086,7 +4126,7 @@ class LocalLifetime
       raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if !(@deep_borrows && base_origin(p).start_with?('loan:')) && drops_at(root).values.any? { |d| !d[:object] && d[:root] == root }
       if provenance && @regions.values.any? { |r| r[:name] == root }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if provenance.include?('unknown')
-        diagnostic('contract-escape', root) if provenance.any? { |q| !escape_ok?(root, off, q) }
+        check_escape(root, off, provenance)
       end
       drop_str_windows(root, off, width, state)
       key = pointer_key(root, off, width)
@@ -5909,7 +5949,7 @@ class LocalLifetime
     end
     if @regions.values.any? { |r| r[:name] == root }
       raise BorrowRefused, 'copy of unknown pointer provenance into argument memory' if pointers.any? { |_o, _w, v| v.include?('unknown') }
-      diagnostic('contract-escape', root) if pointers.any? { |o, _w, v| pointer_transfer(v).any? { |p| !escape_ok?(root, off + o, p) } }
+      pointers.each { |o, _w, v| check_escape(root, off + o, pointer_transfer(v)) }
     end
     forget_pointer_values(root, off, n, state)
     drop_str_windows(root, off, n, state)
@@ -6221,8 +6261,8 @@ class LocalLifetime
         update.call(key, 'uninitialized')
       end
     end
-    # Which member of a union the callee set is not known, so with --lenient-init each of its bytes may be set.
-    return unless initialize && lenient_init?(root) && (desc = @layouts.lookup(ty))
+    # Which member of a union the callee set (or a writing one left) is not known, so with --lenient-init each of its bytes may be set.
+    return unless lenient_init?(root) && (desc = @layouts.lookup(ty))
     desc[:unions].each { |i| maybe_set(root, off + i, 1, state) }
   end
 
@@ -7358,7 +7398,7 @@ class LocalLifetime
       values = a[:null] ? [] : a[:external] ? ['external'] : a[:loaded] ? loaded[a.object_id] : source_values(a, resolved, state, implicit['into' + k.to_s])
       if @regions.values.any? { |r| r[:name] == root }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if values.include?('unknown')
-        diagnostic('contract-escape', root) if pointer_transfer(values).any? { |q| !escape_ok?(root, off + at, q) }
+        check_escape(root, off + at, pointer_transfer(values))
       end
       # Several effects for one pointer (std::minmax's `first` may be either argument) say it may point into any of the sources: the union.
       key = pointer_key(root, off + at, 8)
@@ -7442,6 +7482,8 @@ class LocalLifetime
     sources.map do |src|
       b = base_origin(src[0])
       next b if b.start_with?('ended:') || b.start_with?('expired:') || owned_loan(b)
+      # One of several places a reference may name, with no loan of its own (a C++ program): nothing is said of its memory.
+      next 'unknown' if @assume && sources.length > 1 && !b.start_with?('loan:')
       raise BorrowRefused, 'owned returned alias requires a borrowed source' unless b.start_with?('loan:')
       @owned_seen = true
       place = ranged?(src[0]) ? nil : address(src[0])
@@ -7589,7 +7631,7 @@ class LocalLifetime
     # A loaded region's loan (contract_regions): nothing accesses the object, and only which object it is is checked,
     # so the pointer stays as it is.
     if @loaded_regions.key?(storage(p).to_s)
-      (@moved_loaded ||= {})[storage(p).to_s] = true if @deep_borrows # (it is not the pointer itself: see into_value?)
+      (@moved_loaded ||= {})[storage(p).to_s] = true # (it is not the pointer itself: see into_value?)
       return p
     end
     ranged(p)
@@ -8374,7 +8416,7 @@ class LocalLifetime
       check_marked_store(a[0], a[1], width, !zero && bh(x[1]) == 'ptr' ? v : nil)
       if v && @regions.values.any? { |r| r[:name] == a[0] }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if v.include?('unknown')
-        diagnostic('contract-escape', a[0]) if v.any? { |p| !escape_ok?(a[0], a[1], p) }
+        check_escape(a[0], a[1], v)
       end
       track_drop_write(a[0], a[1], width, state, zero ? nil : x[1], dest[0])
       write_memory(a[0], a[1], width, state, !zero && bh(x[1]) == 'ptr' ? v : nil)
@@ -9994,7 +10036,7 @@ class SummaryInference
         form = search_modes(f, name, ret, slots, nil, [], binds)
         return form if form
       end
-      return nil
+      return search_observed(f, name, ret, slots)
     end
     # No single source verifies: try the set of argument ranges the body was seen to return, growing it by what
     # each candidate returns. Every candidate is still verified, so the set only has to be found, not proven.
@@ -10009,6 +10051,60 @@ class SummaryInference
     end
     # Last, a result in external memory only: a fresh allocation the body returns (an allocator's allocate).
     search_modes(f, name, ret, slots, :external, [])
+  end
+
+  # Last, for a function that keeps pointers in an argument in another way (a constructor of a class with a std::string_view member that
+  # takes one, a pair of references to two arguments of one type): the body is run once to see what it stores where, and the summary
+  # that says so is verified like any other.
+  def search_observed(f, name, ret, slots)
+    return nil if @hopeless || f.any? { |x| bh(x) == 'infer-intact' }
+    dests = slots.each_index.select do |k|
+      _r, ty, desc, kind, const = slots[k]
+      desc && !const && kind != 'readonly' && kind != 'byval' && bh(ty) == 'struct' && !@layouts.loaded_pointers(ty).empty?
+    end
+    return nil if dests.empty? || dests.length > LOADED_CANDIDATES
+    dests.each do |k|
+      (slots[k][3] == 'sret' ? ['init'] : %w[init write]).each do |mode|
+        items = observed_intos(f, name, ret, slots, k, mode)
+        next if items.nil? || items.empty? || items.length > LOADED_CANDIDATES
+        form = search_modes(f, name, ret, slots, nil, [], items)
+        return form if form
+      end
+    end
+    nil
+  end
+
+  # The into effects that the stores of a body into argument K need, K being an argument of MODE; nil when no effects say it.
+  def observed_intos(f, name, ret, slots, k, mode)
+    args = slots.each_with_index.map do |(_reg, ty, desc, kind, const), i|
+      next [mode, ty] if i == k
+      m = if kind == 'byval' then 'byval'
+          elsif kind == 'sret' then 'init'
+          elsif desc.nil? then 'value'
+          elsif ty == 'void' then 'addr'
+          else const || kind == 'readonly' ? 'read' : 'write'
+          end
+      [m, ty]
+    end
+    form = ['call-effects', IRStr.new(name), ['returns', ret], ['may-throw'], ['noescape'], ['open'], ['args'] + args]
+    begin
+      checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, form), @abi_sizes)
+      checker.probe = true
+      checker.run
+    rescue BorrowRefused, BadIR
+      return nil
+    end
+    names = slots.map { |s| '*' + s[0] }
+    items = []
+    checker.escapes.each do |root, off, source|
+      return nil unless root == names[k] && source
+      j = names.index(source[1] ? source[0] : source[0][0...source[0].rindex('@')])
+      return nil unless j && j != k
+      src = source[1] ? ['from-arg', j.to_s, source[1].to_s, slots[j][3] == 'readonly' || slots[j][4] ? 'shared' : 'exclusive'] : ['loaded', j.to_s, source[0][(source[0].rindex('@') + 1)..-1]]
+      items << [k, off, j, src]
+    end
+    return nil unless items.map { |i| i[1] }.uniq.length == items.length # a member with several sources: no effect says that
+    items
   end
 
   # The region and offset that an into effect's member O of argument K is, in a body.
@@ -11604,9 +11700,20 @@ class HeapWalk
     @set = {}     # the registers that are assigned more than once
     @epochs = 0
     @members = {}
+    @node_members = {}
+    @stores = {}  # how many times a local is written, or named for more than a load of it
+    @referred = {} # a local reference (`const T &x`, set once): the address that it holds, [SLOT, OFFSET]
     @shared = {}  # the numbers of the objects that one local shared_ptr owns alone
     @params_seen = {}
   end
+
+  # An iterator of a container that keeps each element in a node of its own holds one pointer, to the node; erasing it frees the node.
+  NODE_ITERATORS = %w[St14_List_iteratorI St20_List_const_iteratorI St17_Rb_tree_iteratorI St23_Rb_tree_const_iteratorI
+                      NSt8__detail14_Node_iteratorI NSt8__detail20_Node_const_iteratorI].freeze
+  NODE_CONTAINERS = %w[_ZNSt7__cxx114listI _ZNSt3setI _ZNSt3mapI _ZNSt8multisetI _ZNSt8multimapI _ZNSt13unordered_setI _ZNSt13unordered_mapI
+                       _ZNSt18unordered_multisetI _ZNSt18unordered_multimapI].freeze
+  # The ends of the paths through a loop's body that its step is walked from, one by one.
+  MAX_TAILS = 8
 
   MAKERS = %w[_ZSt11make_uniqueI _ZSt11make_sharedI].freeze
   # The forms that read or write no memory, or that the walk knows.
@@ -11619,6 +11726,7 @@ class HeapWalk
   def run
     body = @form.drop(4).reject { |x| bh(x) == 'eh-pad' }
     assigned(body)
+    body.each { |x| mentions(x) }
     scan(@form)
     return if @bail
     state = {}
@@ -11657,6 +11765,21 @@ class HeapWalk
     x.each { |y| assigned(y) }
   end
 
+  # Counts what @stores tells of each local.
+  def mentions(x)
+    if x.is_a?(IRSym)
+      @stores[x.name] = (@stores[x.name] || 0) + 1 if x.sig == '$'
+      return
+    end
+    return unless x.is_a?(Array) && !%w[slot decl scope-end].include?(bh(x))
+    return if bh(x) == 'let' && bh(x[3]) == 'load' && x[3][2].is_a?(IRSym)
+    if bh(x) == 'store' && x.length == 4 && x[2].is_a?(IRSym) && x[2].sig == '$'
+      @stores[x[2].name] = (@stores[x[2].name] || 0) + 1
+      return mentions(x[3])
+    end
+    x.each { |y| mentions(y) }
+  end
+
   # The locals whose address goes somewhere that this walk does not follow, and how many jumps go to each label.
   def scan(x)
     return unless x.is_a?(Array)
@@ -11669,7 +11792,15 @@ class HeapWalk
         e = x[3]
         return scan_address(x[1], e[2], 0) if bh(e) == 'bitcast' && e.length == 3
         return scan_address(x[1], e[1], number(e[2])) if bh(e) == 'offset' && e.length == 3
-        return if bh(e) == 'load' && address(e[2])
+        if bh(e) == 'load' && address(e[2])
+          to = e[2].is_a?(IRSym) && e[2].sig == '$' ? @referred[e[2].name] : nil
+          if to && @set[x[1]]
+            @escaped[to[0]] = true
+          elsif to
+            @addrs[x[1]] = to
+          end
+          return
+        end
         if bh(e) == 'call' && e.length == 4 && moves?(e[2])
           # the argument's own address again
           return scan_address(x[1], e[3], 0)
@@ -11677,10 +11808,17 @@ class HeapWalk
         if bh(e) == 'call' && e.length == 5 && e[2].is_a?(IRSym) && owner_member(e[2].name) == 'assign'
           return scan_address(x[1], e[3], 0)
         end
+        # (++it gives `it` again)
+        return scan_address(x[1], e[3], 0) if bh(e) == 'call' && e.length == 4 && e[2].is_a?(IRSym) && node_member(e[2].name) == 'step'
       end
     when 'store'
       if x.length == 4 && address(x[2])
-        escape(x[3])
+        to = address(x[3])
+        if to && x[2].is_a?(IRSym) && x[2].sig == '$' && @stores[x[2].name] == 1 && !to[0].start_with?('@')
+          @referred[x[2].name] = to
+        else
+          escape(x[3])
+        end
         return
       end
     when 'copy', 'move', 'zero-fill', 'decl', 'scope-end', 'drop-live', 'drop-state', 'drop-state-if-live', 'slot', 'drop-obligation', 'loc'
@@ -11688,12 +11826,20 @@ class HeapWalk
     when 'call'
       callee = x[2].is_a?(IRSym) && x[2].sig == '&' ? x[2].name : nil
       @bail = true if callee && callee.include?('setjmp')
+      if callee && node_member(callee)
+        # The iterators do not escape; the container does.
+        x.drop(3).each { |y| y.is_a?(Array) ? scan(y) : escape(y) } if node_member(callee) == 'erase'
+        return
+      end
       if callee && (owner_member(callee) || maker?(callee))
         # The object itself, and the one a move takes from, do not escape. What else is passed does (`unique_ptr<T>(&local)`).
         x.drop(%w[take assign].include?(owner_member(callee)) ? 5 : 4).each { |y| y.is_a?(Array) ? scan(y) : escape(y) }
         return
       end
+    when 'byval'
+      return if node_iterator?(x[1]) # the callee's own copy
     when 'sret'
+      return if node_iterator?(x[1])
       # (a unique_ptr that a call returns: the callee does not keep its address)
       return if bh(x[1]) == 'struct' && x[1][1].to_s.start_with?('_ZSt10unique_ptrI')
     when 'asm', 'asm-block', 'label-addr', 'goto-ind', 'igoto'
@@ -11991,10 +12137,39 @@ class HeapWalk
     @continues << []
     body = x.find { |p| bh(p) == 'body' }
     step = x.find { |p| bh(p) == 'step' }
-    last = sequence(body ? body.drop(1) : [], state)
-    last = join_all(@continues.pop + [last])
-    sequence(step.drop(1), last) if step
+    # The step follows each way through the body by itself, so that `if (c) s.erase(it);` before `++it` is seen.
+    lasts = tails(body ? body.drop(1) : [], state)
+    lasts = @continues.pop.compact + lasts
+    lasts = [nil] if lasts.empty?
+    lasts.each { |last| sequence(step.drop(1), last && last.dup) } if step
     join_all(@breaks.pop)
+  end
+
+  # The states after XS, one for each branch of an `if` that ends it, and for each jump to a label there.
+  def tails(xs, state)
+    at = xs.length - 1
+    at -= 1 while at >= 0 && (!xs[at].is_a?(Array) || QUIET.key?(bh(xs[at])) || bh(xs[at]) == 'scope-end')
+    x = at >= 0 ? xs[at] : nil
+    return [sequence(xs, state)].compact unless x && %w[if block label].include?(bh(x))
+    if bh(x) == 'label' # (`continue` in a `for`)
+      out = tails(xs[0, at], state)
+      seen = @jumps[bname(x[1])] || []
+      out = seen.length == (@label_gotos[bname(x[1])] || 0) ? out + seen.compact : [{}]
+    elsif bh(x) == 'block'
+      out = tails(x.drop(1), sequence(xs[0, at], state))
+    else
+      state = sequence(xs[0, at], state)
+      a = b = state
+      if state
+        a = assume(x[1], true, state.dup)
+        b = assume(x[1], false, state.dup)
+      end
+      out = tails(x[2].drop(1), a)
+      out += x[3] ? tails(x[3].drop(1), b) : [b].compact
+    end
+    out = [join_all(out)] if out.length > MAX_TAILS
+    rest = xs.drop(at + 1)
+    out.map { |s| sequence(rest, s.dup) }.compact
   end
 
   # Forget the locals that a loop may write: every one it names but as the place of a load.
@@ -12106,6 +12281,8 @@ class HeapWalk
       @regs[reg] = v if reg && v
       return
     end
+    op = callee && node_member(callee)
+    return node_call(op, args, reg, state) if op
     op = callee && owner_member(callee)
     return owner_call(op, args, reg, state) if op
     args.each { |a| @shared.delete(value(a)[0]) if value(a) } unless @shared.empty?
@@ -12123,6 +12300,7 @@ class HeapWalk
       forget(p[0], nil, 0, state) if p
     end
     forget_reachable(state)
+    args.each { |a| keep(place(a[2]), fresh, state) if bh(a) == 'sret' && node_iterator?(a[1]) && place(a[2]) }
     made = callee && maker?(callee) ? args[0] : nil
     made = made[2] if bh(made) == 'sret'
     return unless made && place(made)
@@ -12130,6 +12308,94 @@ class HeapWalk
     keep(place(made), ['%new' + @epochs.to_s, 0], state)
     # The only owner, while the shared_ptr is named by nothing but its own members and no call is given the object.
     @shared['%new' + @epochs.to_s] = true if callee.start_with?('_ZSt11make_sharedI') && address(made) && !reachable?(address(made)[0])
+  end
+
+  def fresh
+    @epochs += 1
+    ['%new' + @epochs.to_s, 0]
+  end
+
+  def node_iterator?(ty)
+    ty = unconst(ty)
+    return false unless bh(ty) == 'struct' && ty[1].is_a?(IRStr)
+    name = ty[1].to_s
+    NODE_ITERATORS.any? { |n| name.start_with?('_Z' + n) }
+  end
+
+  # What a function does with a node iterator, nil for one that is no member of theirs: 'use' (* and ->), 'step' (++it, --it),
+  # 'post' (it++), 'copy' (a constructor from another iterator), 'compare', or 'erase', a container's erase of one iterator.
+  def node_member(name)
+    @node_members[name] = node_kind(name) unless @node_members.key?(name)
+    @node_members[name]
+  end
+
+  def node_kind(name)
+    return nil unless name.start_with?('_ZN', '_ZSt')
+    return 'erase' if name.include?('5erase') && node_erase?(name)
+    return 'compare' if name.start_with?('_ZNSt8__detaileqERKNS_19_Node_iterator_baseI', '_ZNSt8__detailneERKNS_19_Node_iterator_baseI')
+    return 'compare' if NODE_ITERATORS.any? { |n| name.start_with?('_ZSteqRK' + n, '_ZStneRK' + n) }
+    member = NODE_ITERATORS.any? do |n|
+      n = n[1..-1] if n.start_with?('N')
+      name.start_with?('_ZN' + n, '_ZNK' + n)
+    end
+    return nil unless member
+    return 'use' if name.end_with?('EdeEv', 'EptEv')
+    return 'step' if name.end_with?('EppEv', 'EmmEv')
+    return 'post' if name.end_with?('EppEi', 'EmmEi')
+    return 'copy' if name.include?('EC1ERK') || name.include?('EC1EOS')
+    nil
+  end
+
+  # erase(it), not a range's or a key's: the name ends with one parameter, a node iterator.
+  def node_erase?(name)
+    return false unless NODE_CONTAINERS.any? { |c| name.start_with?(c) }
+    at = nil
+    from = 0
+    while (from = name.index('5erase', from))
+      at = from
+      from += 6
+    end
+    rest = name[(at + 6)..-1]
+    rest = rest[7..-1] if rest.start_with?('B5cxx11')
+    rest.start_with?('E') && NODE_ITERATORS.any? { |n| rest[1..-1].start_with?(n) }
+  end
+
+  def node_call(op, args, reg, state)
+    return if op == 'compare'
+    result = args.find { |a| bh(a) == 'sret' }
+    args = args.reject { |a| bh(a) == 'sret' }
+    if op == 'erase'
+      forget_reachable(state) # (the element's destructor runs)
+      # The one iterator, last (the range's has two).
+      if args.length == 2 && bh(args[1]) == 'byval' && node_iterator?(args[1][1])
+        at = place(args[1][2])
+        v = at && kept(at, state)
+        free(v, state) if v
+      end
+    else
+      from = op == 'copy' ? args[1] : args[0]
+      at = place(from)
+      v = read(at, fresh[0], state, title(from))
+      name = title(from)
+      @names[v[0]] = name if name && (@names[v[0]].nil? || @names[v[0]].start_with?('tmp'))
+      if op == 'copy'
+        to = place(args[0])
+        forget_reachable(state) if to.nil? || reachable?(to[0])
+        keep(to, v, state) if to
+        return
+      end
+      use(v, state)
+      # (the address of the element, or of what is in it)
+      @regs[reg] = [v[0], nil] if op == 'use' && reg
+      if op != 'use'
+        forget_reachable(state) if at.nil? || reachable?(at[0])
+        keep(at, fresh, state) if at
+      end
+    end
+    to = result && place(result[2])
+    return unless to
+    forget_reachable(state) if reachable?(to[0])
+    keep(to, op == 'post' ? v : fresh, state)
   end
 
   # Which member of std::unique_ptr<T> with the default deleter, or of std::shared_ptr<T>, a function is, nil for any other function.

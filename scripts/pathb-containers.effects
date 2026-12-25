@@ -266,7 +266,7 @@
 ; return the pointer that the list holds (loaded 0 0, as string_view::data): what it may name is the array, not the list
 ; object, so a copy of a list gives the same pointers, and one read after the array's scope is reported whatever became
 ; of the list. size() reads the length. The array is constant: the pointers are to const T.
-(system-effects "_ZNKSt16initializer_listI" "E5beginEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt16initializer_listI" "E5beginEv" (returns (loaded 0 0 exact)) (nothrow) (args read))
 (system-effects "_ZNKSt16initializer_listI" "E3endEv" (returns (loaded 0 0)) (nothrow) (args read))
 (system-effects "_ZNKSt16initializer_listI" "E4sizeEv" (returns) (nothrow) (args read))
 
@@ -660,3 +660,20 @@
 (system-effects "_ZNSt4pairIRKfS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
 (system-effects "_ZNSt4pairIRKdS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
 (system-effects "_ZNSt4pairIRKdS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+; std::span<T>: a pointer to elements that something else owns, and a length. One made of a vector or a string points into the
+; elements that the container owns (as begin() does), so a span of a temporary vector, or one that outlives its vector, is reported
+; where it is used. begin(), end() and the subviews hold the span's own pointer (loaded): the span object may go, the elements may
+; not. (The constructors from an array, a std::array or a pointer and a length are inferred from their bodies.)
+(system-effects "_ZNSt4spanIK" "EC1IRKSt6vectorI" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt4spanIK" "EC1IRSt6vectorI" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init addr))
+(system-effects "_ZNSt4spanIK" "EC1ISt6vectorI" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init addr))
+(system-effects "_ZNSt4spanI" "EC1IRSt6vectorI" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNSt4spanIK" "EC1IRKNSt7__cxx1112basic_stringI" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt4spanIK" "EC1IRNSt7__cxx1112basic_stringI" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init addr))
+(system-effects "_ZNSt4spanIK" "EC1INSt7__cxx1112basic_stringI" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init addr))
+(system-effects "_ZNSt4spanI" "EC1IRNSt7__cxx1112basic_stringI" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNKSt4spanI" "E5beginEv" (returns (into 0 0 (loaded 1 0 exact))) (nothrow) (args init read))
+(system-effects "_ZNKSt4spanI" "E3endEv" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZNKSt4spanI" "E7subspanEmm" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value value))
+; A span made of another span (of a mutable T, or of the same T) has its pointer.
+(system-effects "_ZNSt4spanIK" "EERKS_IT_XT0_EE" (returns (into 0 0 (loaded 1 0 exact))) (nothrow) (args init read))

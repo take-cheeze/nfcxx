@@ -573,7 +573,7 @@ no record (`tests/pathb-ir/borrow/optional_layout.cpp`, `Reuse`). This is what g
 it is never the scalar-only union whose bytes are required: the payload is padding to a whole-object borrow, and the
 engaged flag is the only required byte. The layout therefore never claims an optional's value is initialized. Reading it
 (`operator*`, `value()`, `value_or`) still needs a contract, and there are none: those calls are refused
-(`functions/optional_refused.cpp`). Constructing, destroying, copying or moving an optional member also still ends in
+(`functions/optional_refused.cpp`; the build gate has contracts for them, see "Spans, optionals and erased iterators"). Constructing, destroying, copying or moving an optional member also still ends in
 refusal, because the inferred summaries of its members take the object as an external argument, which a local
 cannot pass (`external-only call argument may name local storage`); a contract for `std::optional` is separate work.
 What the layout buys is that every contract naming a struct that holds an optional can be stated, so a
@@ -1198,9 +1198,9 @@ when the first argument's struct is not of the template's class (the prefix with
 only the `result` templates describe the call and the local counts as initialized (`functions/function_aggregate_local_ok.cpp`;
 before, `uninitialized: low` at every such declaration). A pointer result is still refused. The trust is the one stated: no checked code hands a `std::function` that holds a local's address to a callee that may keep it. A closure that captures by reference *is* now accepted in a local that stays in its frame ("Loan-carrying closures" below), which is why the contracts that touch such an object say what they do with the addresses it holds.
 
-`std::pair` and `std::tuple` of scalars (the fields, `std::make_pair`, `std::get`) need no contract. `std::optional` is
-refused: the frontend emits no borrow layout for it (its payload is a union beneath a base class), so a contract over the
-object cannot be stated (`functions/optional_refused.cpp`). `std::string_view` is described under "`std::string_view`" below.
+`std::pair` and `std::tuple` of scalars (the fields, `std::make_pair`, `std::get`) need no contract. The strict
+check refuses `std::optional`'s reads, as its engaged flag is not tracked (`functions/optional_refused.cpp`); the build gate has
+contracts for it ("Spans, optionals and erased iterators"). `std::string_view` is described under "`std::string_view`" below.
 
 A call argument that names the module's constant data directly (`(data "NAME" (const TYPE) ...)`, a string literal)
 is read without an access to external memory, so a body that passes a literal to a `cstr` argument still has a
@@ -1761,7 +1761,8 @@ std::make_shared" below.
   (`known_overaligned_node_accepted.cpp`).
 - The optional payload's default constructor marks the whole union initialized. Reading a disengaged `optional` is not accepted
   through it only because `operator*` / `value()` have no contract and the call is refused (`optional_disengaged_deref_refused.cpp`);
-  a future contract for them must test the engaged flag.
+  a contract for them in the strict check must test the engaged flag (the build gate's, `scripts/pathb-optional.effects`, does not, and
+  is not used there).
 
 **Atomics** (`pathb-libc.effects`, `atomic_counter_ok.cpp`): `__atomic_fetch_add_4/8`, `__atomic_fetch_sub_4`, `__atomic_load_4/8`,
 `__atomic_store_4` and libstdc++'s `__exchange_and_add`, `__atomic_add` and their `_dispatch` forms take the counter as `(external
@@ -2284,7 +2285,8 @@ container, and the checker can prove neither: `m.erase(m.end())`, `s.erase(s.fin
 iterator, and erase of `begin()` of an empty container are all undefined (`erase_other_container_refused.cpp`, `erase_end_refused.cpp`,
 `string_erase_refused.cpp`). `std::string::erase(iterator)` and `erase(first, last)` are refused for the same reason; `erase(key)` is the way
 to write it. `containers/map_erase_iterator.cpp` is the original test again. (A vector's `erase(other.begin())` has the same hole on main,
-`vector::erase`/`insert` are unchanged here.)
+`vector::erase`/`insert` are unchanged here.) The walk over heap memory (`--heap-use`) knows `erase(iterator)` in its own way, see
+"Spans, optionals and erased iterators".
 
 **std::string::insert(const_iterator, char)** (`string_iter_ok.cpp`): the string is taken exclusively and the position is an `ownpos`
 argument (a `position`, plus `check_own_position`): it must be exactly `begin()` or `end()` of **this** string, as a temporary of the call
@@ -3609,7 +3611,8 @@ The search is a verification loop, not a separate analysis:
 A function with no surviving candidate keeps the plain analysis, and calls to it are still refused.
 So inference cannot accept anything the verifier would reject. It can only fail to find a
 summary. Pointee types come from the parameter types with `const` removed; `void` pointees,
-aggregates without semantic layouts, and by-value aggregates are not inferred. A `const` pointer
+and aggregates without semantic layouts are not inferred. What a function with no pointer result keeps of its arguments is inferred
+from its own stores ("Spans, optionals and erased iterators"). A `const` pointer
 result tries only `read`/`shared`, then `write`/`shared`. `consume` is never inferred, because it would assert an ownership policy that the body
 alone does not establish. Mutually recursive functions get no summary and need explicit ones.
 
@@ -4382,8 +4385,41 @@ A call of a function of the program that releases its parameter on each path cou
 A number is released only where it is on every path, and a place keeps its number only while nothing else may write it: a call, or a
 store through a pointer that is not known, forgets each place whose address is known elsewhere, and a loop forgets at its head what it
 writes. So what is reported is wrong whenever the line is reached, and these are missed: a release on some paths only
-(`if (i == 0) delete p;` in a loop), an object that a container owns (`vector<unique_ptr<T>>::clear`), one with two `shared_ptr`s,
+(`if (i == 0) delete p;` in a loop, whose next round is not known to be reached), an object that a container owns (`vector<unique_ptr<T>>::clear`), one with two `shared_ptr`s,
 and a pointer that passes through memory that a call may write.
+
+### Spans, optionals and erased iterators
+
+What the build gate learned from a set of small programs with one lifetime error each (`tests/borrowck/cases/kept_bad.cpp`,
+`erase_bad.cpp`; `kept_ok.cpp` and `erase_ok.cpp` are valid programs of the same shapes, of which nothing may be reported).
+
+**What a function keeps of its arguments.** Inference tries a list of candidate summaries, and no candidate had, say, a constructor that
+keeps two of its arguments in two members. Where the list has none that fits a function without a pointer result
+(`SummaryInference#search_observed`), the body is run once as a probe, which records each pointer stored into argument memory and where
+that pointer came from. Those stores become `(into K OFF ...)` effects, and the summary with them is verified like any candidate: the
+probe proposes, it accepts nothing. A member that is given pointers of several sources gets no effect, and so no summary. A pointer moved
+from the one that was loaded (`p + n`, an `end()`) is not `exact`.
+
+**Spans.** `scripts/pathb-containers.effects` has `std::span`: it holds the pointer of the array, vector or `initializer_list` that it is
+made from, and its iterators and elements give that pointer on. `initializer_list::begin()` is `(loaded 0 0 exact)`.
+
+**Optionals.** `scripts/pathb-optional.effects` is read by the gate only (`scripts/pathb-cc.rb` gives it with `--assume-calls`). An
+optional of a pointer or a `string_view` keeps what it is made from, and `*o`, `o->` and `value()` are the address inside the object. The
+contracts say nothing of the engaged flag, so a read of an empty optional is **not** reported. A check that claims that each read is of an
+initialized object must not use the file, and refuses the calls as before.
+As a union's written member is not known, a callee that writes a union leaves each of its bytes "maybe set": no `uninitialized` then.
+
+**Several places.** A reference that may name one of several places and has no loan of its own is of unknown memory in the gate, where the
+strict check refuses the function.
+
+**Erased iterators.** `HeapWalk` takes the iterator of a `list`, `set`, `map` or their `multi` and `unordered_` forms as
+a pointer to its node. `erase(it)` releases the node, and `*it`, `it->`, `++it` and `--it` use it: `use-after-free: it`. A range's or a
+key's erase releases nothing that the walk can name. The step of a loop is walked by itself after each way through the body (each branch
+of an `if` that ends it, each `continue`; 8 at most), so `if (c) s.erase(it);` before a `++it` in the `for` is reported although the
+other branch keeps the iterator. That is still an error whenever the line is reached.
+
+Not reported: an iterator of a vector's `erase` or of `clear()`, a reference to an element after its iterator was erased by key, a
+reference member that is copied from one object to another's, and an object that a container of `unique_ptr`s released.
 
 ## Census triage: first-party errors
 
