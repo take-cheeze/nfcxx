@@ -1258,8 +1258,13 @@ enum TyK : int {
 bool ty_can_flt(int k) { return k == kTyNone || k == kTyFlt; }
 bool ty_can_int(int k) { return k == kTyNone || k == kTyInt || k == kTySmall; }
 bool ty_num(int k) { return k == kTyInt || k == kTySmall || k == kTyFlt; }
+// ARRAY_ELEMS: an Array of a literal's site, by its number (kTyArrS + number), inside type_facts_raw and type_flow_prepare
+// only: type_facts gives the lowering kTyArr for it. Above every module's kind, below kTyNil.
+constexpr int kTyArrS = 1 << 27;
+bool ty_is_arrs(int k) { return k >= kTyArrS && k < (1 << 28); }
 bool ty_exact_core(int k) {
-  return k == kTyInt || k == kTySmall || k == kTyFlt || k == kTyBool || k == kTyArr || k == kTyStr || k == kTyHsh || k == kTyRng;
+  return k == kTyInt || k == kTySmall || k == kTyFlt || k == kTyBool || k == kTyArr || k == kTyStr || k == kTyHsh || k == kTyRng ||
+         ty_is_arrs(k);
 }
 // The classes of the receiver-class facts, by scope ("A::B"): a fact names one by its index (type_class_prepare).
 std::vector<std::string> g_fact_classes;
@@ -1283,7 +1288,7 @@ int ty_mod(int id) { return kTyModBase + id; }
 constexpr int kTyNil = 1 << 28;
 constexpr int kTyMaybe = 1 << 29;
 constexpr int kTyBot = INT_MIN;
-bool ty_is_mod(int k) { return k >= kTyModBase && k < kTyNil; }
+bool ty_is_mod(int k) { return k >= kTyModBase && k < kTyArrS; }
 // An exact instance fact: the value is an instance of exactly this class (Class#new's result while `new` and
 // `allocate` are the program's own nowhere), by its index in g_fact_classes, encoded below zero so no other kind
 // test takes it. Joins downgrade it to the or-subclass instance fact.
@@ -1377,6 +1382,103 @@ int ty_inst_join(int a, int b) {
 }
 
 bool ty_has_nil(int k) { return k >= kTyNil; }
+int ty_join(int a, int b);
+// ARRAY_ELEMS (docs/notes/mrbbc-pathb.md, "Array elements"): what the Arrays of a literal's site hold. A site is one `[...]`
+// of the program; the sites whose Arrays may be the same value (two kinds that meet in a join) are one class (parent, a
+// union-find), and elem is the join of every value the program stores in an Array of the class. kTyNone: not known, which is
+// also what a class is left with (arrs_lose) once one of its Arrays may be somewhere the flow does not follow. The kinds only go
+// up, so type_flow_prepare's fixpoint ends; after it nothing changes them (frozen).
+struct ArraySites {
+  bool on = false, frozen = false, changed = false;
+  std::vector<int> parent, elem;
+  std::map<std::pair<const mrb::Irep *, std::size_t>, int> site;
+  std::map<const mrb::Irep *, std::vector<std::vector<bool>>> live;  // (type_facts_raw: the registers read later, by instruction)
+  // a name an alias makes or copies -> the scopes of those aliases ("*": a body that is no class's or module's own)
+  std::map<std::string, std::set<std::string>> alias_scopes;
+  // MRBBC_FLOW_STATS: where the flow is (a body, a pc, an opcode's name), and where each class was lost first
+  bool stats = false;
+  const mrb::Irep *at = nullptr;
+  long pc = -1;
+  std::string op;
+  std::map<int, std::tuple<const mrb::Irep *, long, std::string>> why;
+};
+ArraySites g_arrs;
+bool g_array_elems = true;  // LowerOptions::array_elems
+int arrs_find(int s) {
+  while (g_arrs.parent[static_cast<std::size_t>(s)] != s) {
+    const int up = g_arrs.parent[static_cast<std::size_t>(g_arrs.parent[static_cast<std::size_t>(s)])];
+    if (!g_arrs.frozen) g_arrs.parent[static_cast<std::size_t>(s)] = up;
+    s = g_arrs.parent[static_cast<std::size_t>(s)];
+  }
+  return s;
+}
+// The class of a kind (nil or not), or -1
+int arrs_class(int k) {
+  k = k >= kTyMaybe ? k - kTyMaybe : k;
+  return ty_is_arrs(k) ? arrs_find(k - kTyArrS) : -1;
+}
+// The kind of the literal at pc of irep (kTyArr once the fixpoint is over: a body lowered again has no site of its own)
+int arrs_site(const mrb::Irep &irep, std::size_t pc) {
+  if (!g_arrs.on) return kTyArr;
+  const auto it = g_arrs.site.find({&irep, pc});
+  if (it != g_arrs.site.end()) return kTyArrS + arrs_find(it->second);
+  if (g_arrs.frozen) return kTyArr;
+  const int s = static_cast<int>(g_arrs.parent.size());
+  g_arrs.parent.push_back(s);
+  g_arrs.elem.push_back(kTyBot);
+  g_arrs.site[{&irep, pc}] = s;
+  return kTyArrS + s;
+}
+// An Array of k's class may be where the flow does not follow it: nothing is known of what any of them holds
+void arrs_lose(int k) {
+  const int c = arrs_class(k);
+  if (c < 0 || g_arrs.frozen || g_arrs.elem[static_cast<std::size_t>(c)] == kTyNone) return;
+  g_arrs.elem[static_cast<std::size_t>(c)] = kTyNone;
+  g_arrs.changed = true;
+  if (g_arrs.stats && g_arrs.why.count(c) == 0) g_arrs.why[c] = {g_arrs.at, g_arrs.pc, g_arrs.op};
+}
+// A value of kind v is stored in an Array of k's class. (An Array in an Array is not followed.)
+void arrs_store(int k, int v) {
+  const int c = arrs_class(k);
+  if (c < 0 || g_arrs.frozen) return;
+  if (arrs_class(v) >= 0) {
+    arrs_lose(v);
+    v = kTyArr;
+  }
+  v = v >= kTyMaybe ? v - kTyMaybe : v == kTyNil ? static_cast<int>(kTyBot) : v;  // (a read may give nil anyway)
+  int &e = g_arrs.elem[static_cast<std::size_t>(c)];
+  const int j = ty_join(e, v);
+  if (j == e) return;
+  e = j;
+  g_arrs.changed = true;
+  if (g_arrs.stats && j == kTyNone && g_arrs.why.count(c) == 0) g_arrs.why[c] = {g_arrs.at, g_arrs.pc, "(a store of no known kind) " + g_arrs.op};
+}
+// What a read of one element of an Array of kind k gives: nil, or what was stored (kTyNone: anything)
+int arrs_read(int k) {
+  const int c = arrs_class(k);
+  if (c < 0) return kTyNone;
+  const int e = g_arrs.elem[static_cast<std::size_t>(c)];
+  if (e == kTyNone) return kTyNone;
+  if (e == kTyBot) return kTyNil;
+  return kTyMaybe + (e < 0 && e != kTyBot ? kTyObj + 2 * (-1 - e) : e);
+}
+// The join of two kinds of which one is a site's Array: one class when both are, else the Arrays are lost
+int arrs_join(int a, int b) {
+  const int ca = arrs_class(a), cb = arrs_class(b);
+  if (ca >= 0 && cb >= 0) {
+    if (ca == cb) return kTyArrS + ca;
+    if (g_arrs.frozen) return kTyArr;
+    const int e = ty_join(g_arrs.elem[static_cast<std::size_t>(ca)], g_arrs.elem[static_cast<std::size_t>(cb)]);
+    g_arrs.parent[static_cast<std::size_t>(cb)] = ca;
+    if (g_arrs.stats && g_arrs.why.count(cb) != 0 && g_arrs.why.count(ca) == 0) g_arrs.why[ca] = g_arrs.why[cb];
+    g_arrs.elem[static_cast<std::size_t>(ca)] = e;
+    g_arrs.changed = true;
+    return kTyArrS + ca;
+  }
+  arrs_lose(a);
+  arrs_lose(b);
+  return a == kTyArr || b == kTyArr ? static_cast<int>(kTyArr) : static_cast<int>(kTyNone);
+}
 // k without nil: kTyBot for nil itself
 int ty_strip_nil(int k) { return k >= kTyMaybe ? k - kTyMaybe : k == kTyNil ? kTyBot : k; }
 int ty_maybe(int k) {
@@ -1390,6 +1492,7 @@ int ty_join(int a, int b) {
   if (b == kTyBot) return a;
   if (ty_has_nil(a) || ty_has_nil(b)) return ty_maybe(ty_join(ty_strip_nil(a), ty_strip_nil(b)));
   if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
+  if (ty_is_arrs(a) || ty_is_arrs(b)) return arrs_join(a, b);
   // an exact fact meeting anything weaker (or another class) downgrades to the or-subclass instance fact
   const int ai = ty_is_inst_x(a) ? ty_inst(inst_x_id(a)) : a;
   const int bi = ty_is_inst_x(b) ? ty_inst(inst_x_id(b)) : b;
@@ -5923,6 +6026,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
+  g_array_elems = options.array_elems;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -6055,6 +6159,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
+  g_array_elems = options.array_elems;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -6124,6 +6229,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       case kTyRng: return "exact:Range";
       default: break;
     }
+    if (ty_is_arrs(k)) return "site:Array";
     if (ty_is_inst_x(k)) return std::string("instx:") + g_fact_classes.at(static_cast<std::size_t>(inst_x_id(k)));
     if (ty_is_mod(k)) return std::string("mod:") + g_fact_classes.at(static_cast<std::size_t>(k - kTyModBase));
     const int id = ty_is_inst(k) ? (k - kTyObj) / 2 : (k - kTyObj - 1) / 2;
@@ -7006,6 +7112,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
+  g_array_elems = options.array_elems;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;

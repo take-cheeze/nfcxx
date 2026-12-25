@@ -319,7 +319,7 @@ std::vector<int> core_first_kinds(const std::string &name, unsigned n) {
   if (name == "call") return {kGcClo};
   return {};
 }
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false);
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, bool site = false);
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
@@ -331,12 +331,36 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
 // Whether no method of the program answers name on a value of a core class (and with native, no native does: the runtime
 // refuses one of the name on a core class, g_core_first_natives). exact: on a value of the core class itself, which a class
 // of the program is never above; else also on an instance of a subclass, which has the core class's kind byte.
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact) {
-  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_no_bind.count(name) != 0 ||
-      g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global)
-    return false;
-  for (const auto &al : sh.aliases) {
-    if (al.first == name || al.second == name) return false;
+// site: on an Array the flow follows (ARRAY_ELEMS), which no `def array.name` was given: the receiver of one is lost.
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, bool site) {
+  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_chain_unknown_global) return false;
+  // site: what is above Array, and so may give an Array a method: Object, Kernel, BasicObject and the modules any of them
+  // includes or prepends
+  std::set<std::string> above;
+  bool above_known = true;
+  if (site) {
+    std::vector<std::string> todo = {"Array", "Object", "Kernel", "BasicObject"};
+    while (!todo.empty()) {
+      const std::string at = todo.back();
+      todo.pop_back();
+      if (!above.insert(at).second) continue;
+      above_known = above_known && g_chain_unknown.count(at) == 0;
+      for (const auto *lists : {&g_includes, &g_prepends}) {
+        if (const auto it = lists->find(at); it != lists->end()) todo.insert(todo.end(), it->second.begin(), it->second.end());
+      }
+    }
+    if (!above_known) return false;
+    // (an alias in any other class or module makes no method of an Array's)
+    if (const auto al = g_arrs.alias_scopes.find(name); al != g_arrs.alias_scopes.end()) {
+      for (const std::string &scope : al->second) {
+        if (scope == "*" || above.count(scope) != 0) return false;
+      }
+    }
+  } else {
+    if (sh.direct_no_bind.count(name) != 0 || g_binding.foreign_singletons.count(name) != 0) return false;
+    for (const auto &al : sh.aliases) {
+      if (al.first == name || al.second == name) return false;
+    }
   }
   const auto named = sh.methods_named.find(name);
   const std::vector<int> bodies = named == sh.methods_named.end() ? std::vector<int>() : named->second;
@@ -354,20 +378,30 @@ bool core_program_free(const Shared &sh, const std::string &name, bool native, b
     } else if (m >= 0 && static_cast<std::size_t>(m) < sh.methods.size() &&
                sh.singleton_bodies.count(sh.methods[static_cast<std::size_t>(m)]) != 0) {
       continue;  // (a class's or module's own: foreign_singletons has any other object's)
-    } else if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[static_cast<std::size_t>(m)] == nullptr ||
-               sh.instance_defs.count(sh.methods[static_cast<std::size_t>(m)]) == 0) {
+    } else if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[static_cast<std::size_t>(m)] == nullptr) {
+      return false;
+    } else if (sh.instance_defs.count(sh.methods[static_cast<std::size_t>(m)]) == 0) {
+      // (some object's own method: of an Array the flow follows only if it was the receiver of the def, which loses it)
+      if (site) continue;
       return false;
     }
     std::string home = method_home_raw(sh, m);
     for (char &ch : home) {
       if (ch == '|') ch = ':';
     }
+    // (the runtime's Enumerable is for the program's objects: an Array, a Hash or a Range takes its builtin, also when the
+    // program has a module Enumerable with the name. An Array has no Comparable.)
+    if (site && (home == "Enumerable" || home == "Comparable")) continue;
     if (home.empty() || home == "?" || kCoreSuper.count(home) != 0 || home == "Kernel" || home == "Comparable" ||
         home == "Enumerable")
       return false;
     bool module = false;
     for (const mrb::Irep *mb : sh.module_bodies) module = module || body_cref(sh, mb) == home;
     if (module) {
+      if (site) {
+        if (above.count(home) != 0) return false;
+        continue;
+      }
       if (sh.include_calls) return false;
       continue;
     }
