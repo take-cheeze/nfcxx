@@ -112,6 +112,7 @@ osrmake(QbeMir *q, struct Tier *t, long blk)
 		osrmaking = 0;
 		free(buf);
 		free(name);
+		inlend(q, 0);
 		if (stage)   /* a module not finished, or not linked: no more modules in this context */
 			q->tierbroken = 1;
 		if (getenv("QBEMIR_TIERDEBUG"))
@@ -141,6 +142,14 @@ osrmake(QbeMir *q, struct Tier *t, long blk)
 	parsemsg = 0;
 	if (nfn != 1 || ndat)
 		fail("%zu functions and %zu data in a function's text", nfn, ndat);
+	/* what the profile gives a tier-up (qbeprof.c) goes to the continuation too: the callees worth inlining and the
+	   indirect calls' targets. Not a version for the arguments' values: the continuation's parameter is the frame. */
+	if (q->tierinl || q->tierdev) {
+		int val = q->tierval;
+		q->tierval = 0;
+		inlpick(q, u, t, (char *volatile *)&buf);
+		q->tierval = val;
+	}
 	name = xrealloc(0, strlen(fns[0]->name) + 32);
 	sprintf(name, "%s.osr.%ld", fns[0]->name, blk);
 	if (name[0] == '"') {   /* (a quoted name: the suffix inside the quotes) */
@@ -152,6 +161,7 @@ osrmake(QbeMir *q, struct Tier *t, long blk)
 	if (why) {
 		if (getenv("QBEMIR_TIERDEBUG"))
 			fprintf(stderr, "qbemir osr: $%s at block %ld: refused: %s\n", fns[0]->name, blk, why);
+		inlend(q, 0);
 		unitclear();
 		free(buf);
 		free(name);
@@ -165,6 +175,7 @@ osrmake(QbeMir *q, struct Tier *t, long blk)
 	stage = 1;
 	MIR_module_t m = MIR_new_module(ctx, mname);
 	tierunit = u;
+	inlcopies(q);
 	it = function(fns[0]);
 	tierunit = 0;
 	MIR_finish_module(ctx);
@@ -177,6 +188,7 @@ osrmake(QbeMir *q, struct Tier *t, long blk)
 	MIR_gen(ctx, it);
 	osrmaking = 0;
 	code = it->u.func->machine_code;
+	inlend(q, 1);
 	unitclear();
 	free(buf);
 	free(name);

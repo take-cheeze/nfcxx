@@ -13,6 +13,9 @@
    sljit, the baseline tier (qbemir_sljit; QBEMIR_TIER=sljit in the environment does the same), and hot ones again with
    MIR (tiering: QBEMIR_TIERUP=N, the count of calls and loop iterations, 0 for none; QBEMIR_OSR=1: a frame in a hot
    loop goes over to MIR's code within its call); -l loads a shared library (-lstdc++, or a path) whose
+   MIR (tiering: QBEMIR_TIERUP=N, the count of calls and loop iterations, 0 for none; what the sljit code's profile
+   does at a tier-up: QBEMIR_TIERINLINE=N, QBEMIR_TIERDEVIRT=0, QBEMIR_TIERVALUES=1, see qbemir.h's
+   qbemir_prof_stats); -l loads a shared library (-lstdc++, or a path) whose
    symbols the units then find through dlsym. --cache-trim DIR only trims the cache in DIR to its bound
    (QBEMIR_CACHE_MAX), as every write to it does (qbemir_cache_trim). */
 #include <stdio.h>
@@ -208,6 +211,11 @@ main(int argc, char **argv)
 		if (made + refused)
 			fprintf(stderr, "qbemir-run: on-stack replacement made %zu continuations (%zu refused) in %.3f ms, "
 			        "entered %zu times (in run)\n", made, refused, ms, entered);
+		size_t dev, ver;
+		qbemir_prof_stats(q, &made, &refused, &dev, &ver);
+		if (made + dev + ver)
+			fprintf(stderr, "qbemir-run: profile: %zu calls inlined in %zu tiered functions, %zu indirect calls test for "
+			        "their target, %zu versions for an argument's value\n", made, refused, dev, ver);
 	}
 	/* not qbemir_free: the program's static destructors (atexit, __cxa_atexit) run after this, in its code */
 	exit(rc);

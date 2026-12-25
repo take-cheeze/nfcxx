@@ -1,0 +1,321 @@
+# Kernels for the profile-guided tier-up (tests/qbe-mir/tierprof.sh; docs/notes/qbe-mir.md, "Profile-guided tier-up").
+# Each $kNAME(l reps) returns a checksum, as those of kernels.ssa do.
+
+# ---- inlining: a loop whose body is two calls of small functions of the unit ----
+function l $mix(l %x, l %i) {
+@start
+	%a =l mul %x, 31
+	%b =l add %a, %i
+	%c =l shr %b, 7
+	%d =l xor %b, %c
+	ret %d
+}
+
+function l $fold(l %x) {
+@start
+	%c =w csltl %x, 0
+	jnz %c, @neg, @pos
+@neg
+	%n =l neg %x
+	ret %n
+@pos
+	ret %x
+}
+
+export
+function l $kinl(l %reps) {
+@start
+	%lim =l mul %reps, 1000
+@loop
+	%i =l phi @start 0, @loop %i1
+	%x =l phi @start 1, @loop %x2
+	%x1 =l call $mix(l %x, l %i)
+	%x2 =l call $fold(l %x1)
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %lim
+	jnz %c, @loop, @done
+@done
+	ret %x2
+}
+
+# the same loop in a function called once per 1000 iterations (so that calls after the tier-up run the new code)
+function l $inlrow(l %x, l %base) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%y =l phi @start %x, @loop %y2
+	%j =l add %base, %i
+	%y1 =l call $mix(l %y, l %j)
+	%y2 =l call $fold(l %y1)
+	%i1 =l add %i, 1
+	%c =w csltl %i1, 1000
+	jnz %c, @loop, @done
+@done
+	ret %y2
+}
+
+export
+function l $kinlrows(l %reps) {
+@start
+@loop
+	%r =l phi @start 0, @loop %r1
+	%x =l phi @start 1, @loop %x1
+	%base =l mul %r, 1000
+	%x1 =l call $inlrow(l %x, l %base)
+	%r1 =l add %r, 1
+	%c =w csltl %r1, %reps
+	jnz %c, @loop, @done
+@done
+	ret %x1
+}
+
+# two levels: $norm calls $fold, the loop calls $norm; and a callee that calls itself ($gcd)
+function l $norm(l %x, l %m) {
+@start
+	%a =l call $fold(l %x)
+	%r =l and %a, %m
+	ret %r
+}
+
+function l $gcd(l %a, l %b) {
+@start
+	jnz %b, @rec, @base
+@base
+	ret %a
+@rec
+	%r =l urem %a, %b
+	%g =l call $gcd(l %b, l %r)
+	ret %g
+}
+
+export
+function l $kinl2(l %reps) {
+@start
+	%lim =l mul %reps, 1000
+@loop
+	%i =l phi @start 1, @loop %i1
+	%s =l phi @start 0, @loop %s2
+	%t =l mul %i, -7919
+	%n =l call $norm(l %t, l 1023)
+	%n1 =l add %n, 1
+	%g =l call $gcd(l %i, l %n1)
+	%s1 =l add %s, %g
+	%s2 =l add %s1, %n
+	%i1 =l add %i, 1
+	%c =w cslel %i1, %lim
+	jnz %c, @loop, @done
+@done
+	ret %s2
+}
+
+# calls only: naive Fibonacci (kernels.ssa's $kfib, here so that this file measures it too)
+function l $pfib(l %n) {
+@start
+	%c =w csltl %n, 2
+	jnz %c, @base, @rec
+@base
+	ret %n
+@rec
+	%n1 =l sub %n, 1
+	%a =l call $pfib(l %n1)
+	%n2 =l sub %n, 2
+	%b =l call $pfib(l %n2)
+	%r =l add %a, %b
+	ret %r
+}
+
+export
+function l $kpfib(l %reps) {
+@start
+	%r =l call $pfib(l %reps)
+	ret %r
+}
+
+# ---- guarded devirtualization: a call through a table of functions that is nearly always the same function ----
+function l $shape_sq(l %self, l %x) {
+@start
+	%w =l loadl %self
+	%a =l mul %x, %x
+	%r =l add %a, %w
+	ret %r
+}
+
+function l $shape_lin(l %self, l %x) {
+@start
+	%w =l loadl %self
+	%a =l mul %x, 3
+	%r =l sub %a, %w
+	ret %r
+}
+
+data $vt_sq = { l $shape_sq }
+data $vt_lin = { l $shape_lin }
+
+# an object is { l field, l vtable }; one call in 1024 is of the other class
+function l $virow(l %obj, l %other, l %base) {
+@start
+@loop
+	%i =l phi @start 0, @next %i1
+	%s =l phi @start 0, @next %s2
+	%j =l add %base, %i
+	%m =l and %j, 1023
+	jnz %m, @common, @rare
+@rare
+	jmp @go
+@common
+	jmp @go
+@go
+	%o =l phi @rare %other, @common %obj
+	%vp =l add %o, 8
+	%vt =l loadl %vp
+	%f =l loadl %vt
+	%v =l call %f(l %o, l %j)
+	%s1 =l add %s, %v
+	%s2 =l and %s1, 281474976710655
+@next
+	%i1 =l add %i, 1
+	%c =w csltl %i1, 1000
+	jnz %c, @loop, @done
+@done
+	ret %s2
+}
+
+export
+function l $kvirt(l %reps) {
+@start
+	%a =l alloc8 16
+	%b =l alloc8 16
+	storel 5, %a
+	%av =l add %a, 8
+	storel $vt_sq, %av
+	storel 7, %b
+	%bv =l add %b, 8
+	storel $vt_lin, %bv
+@loop
+	%r =l phi @start 0, @loop %r1
+	%s =l phi @start 0, @loop %s2
+	%base =l mul %r, 1000
+	%v =l call $virow(l %a, l %b, l %base)
+	%s1 =l add %s, %v
+	%s2 =l and %s1, 281474976710655
+	%r1 =l add %r, 1
+	%c =w csltl %r1, %reps
+	jnz %c, @loop, @done
+@done
+	ret %s2
+}
+
+# a function pointer argument: the same comparison function at every call ($pmax through $cmp_lt)
+function w $cmp_lt(l %a, l %b) {
+@start
+	%c =w csltl %a, %b
+	ret %c
+}
+
+function l $pmax(l %p, l %n, l %cmp) {
+@start
+	%m0 =l loadl %p
+@loop
+	%i =l phi @start 1, @next %i1
+	%m =l phi @start %m0, @next %m2
+	%o =l mul %i, 8
+	%q =l add %p, %o
+	%v =l loadl %q
+	%lt =w call %cmp(l %m, l %v)
+	jnz %lt, @take, @keep
+@take
+	jmp @next
+@keep
+	jmp @next
+@next
+	%m2 =l phi @take %v, @keep %m
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %m2
+}
+
+export
+function l $kfnptr(l %reps) {
+@start
+	%p =l call $malloc(l 8000)
+@fill
+	%i =l phi @start 0, @fill %i1
+	%x =l mul %i, 7919
+	%y =l and %x, 4095
+	%o =l mul %i, 8
+	%q =l add %p, %o
+	storel %y, %q
+	%i1 =l add %i, 1
+	%c =w csltl %i1, 1000
+	jnz %c, @fill, @loop
+@loop
+	%r =l phi @fill 0, @loop %r1
+	%s =l phi @fill 0, @loop %s1
+	%m =l call $pmax(l %p, l 1000, l $cmp_lt)
+	%s1 =l add %s, %m
+	%r1 =l add %r, 1
+	%cr =w csltl %r1, %reps
+	jnz %cr, @loop, @done
+@done
+	call $free(l %p)
+	ret %s1
+}
+
+# ---- value versions: a parameter that selects the operation of a loop, the same at every call ----
+# (the operation is two additions: with a multiplication there the loop waits for it, and runs no faster for the
+# compares it no longer makes)
+data $opcell = { l 2 }
+
+function l $vstep(l %op, l %x, l %n) {
+@start
+@loop
+	%i =l phi @start 0, @next %i1
+	%v =l phi @start %x, @next %v1
+	%c0 =w ceql %op, 0
+	jnz %c0, @add, @t1
+@t1
+	%c1 =w ceql %op, 1
+	jnz %c1, @xor, @t2
+@t2
+	%c2 =w ceql %op, 2
+	jnz %c2, @mul, @other
+@add
+	%va =l add %v, %i
+	jmp @next
+@xor
+	%t =l mul %i, 3
+	%vx =l xor %v, %t
+	jmp @next
+@mul
+	%vm0 =l add %v, %v
+	%vm =l add %vm0, %i
+	jmp @next
+@other
+	%vo =l sub %v, %i
+	jmp @next
+@next
+	%v1 =l phi @add %va, @xor %vx, @mul %vm, @other %vo
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %v1
+}
+
+export
+function l $kvalue(l %reps) {
+@start
+@loop
+	%r =l phi @start 0, @loop %r1
+	%s =l phi @start 1, @loop %s2
+	%op =l loadl $opcell
+	%s1 =l call $vstep(l %op, l %s, l 100)
+	%s2 =l and %s1, 1048575
+	%r1 =l add %r, 1
+	%c =w csltl %r1, %reps
+	jnz %c, @loop, @done
+@done
+	ret %s2
+}

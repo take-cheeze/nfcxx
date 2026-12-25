@@ -108,6 +108,7 @@ tests/qbe-mir/cache-trim.sh  # the code cache's bound (QBEMIR_CACHE_MAX): least 
 tests/qbe-mir/gdb-jit.sh  # gdb names qbemir's functions in backtraces and breakpoints (GDB's JIT interface; skipped without gdb)
 tests/qbe-mir/tierup.sh   # the sljit tier's hot functions compiled again by MIR while they run (QBEMIR_TIERUP): results, threads, exceptions
 tests/qbe-mir/osr.sh      # on-stack replacement into MIR's code at a hot loop (QBEMIR_OSR=1), continuation functions and mid-function exits
+tests/qbe-mir/tierprof.sh # what the sljit tier's profile gives a tier-up (callees inlined, indirect calls tested for their target, versions for arguments' values; QBEMIR_TIERINLINE, QBEMIR_TIERDEVIRT, QBEMIR_TIERVALUES); --bench measures it
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".

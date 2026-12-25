@@ -162,6 +162,11 @@ main(int argc, char **argv)
 			qbemir_osr_stats(q, &om, &orf, &oe, &tms);
 			if (om + orf)
 				printf(" (osr: %zu made in %.2f ms, %zu refused, entered %zu)", om, tms, orf, oe);
+			size_t dev, ver;
+			qbemir_prof_stats(q, &nt, &made, &dev, &ver);
+			if (nt + dev + ver)
+				printf(" (profile: %zu calls inlined in %zu functions, %zu indirect calls test for their target, %zu "
+				       "versions)", nt, made, dev, ver);
 		}
 	}
 	printf("\n");

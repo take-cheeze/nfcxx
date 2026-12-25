@@ -69,5 +69,7 @@ int main(int argc, char **argv)
 		return 4;
 	printf("sljit %zu, MIR %zu; result %ld; caught %d of 1000; dynamic allocs %ld, caught %d of 1000, malloc grew %ld%s\n",
 	       made, refused, r0, caught, r1, dcaught, grew, whole ? " (from the cache's image)" : "");
+	// (a leak of the blocks is 41 MB; a tier-up of $dynloop in the loop takes MIR some 30-110 KB, more with $mid inlined
+	// and while the background thread is still compiling it)
 	return !(r0 == 8 && caught == 1000 && made == (sl ? 3u : 0u) && r1 == 93 && dcaught == 1000 && grew < 1000000);
 }

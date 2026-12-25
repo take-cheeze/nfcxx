@@ -93,6 +93,13 @@ int qbemir_osr(QbeMir *, int on);
 /* How many continuations on-stack replacement made, how many it refused or failed to make (the frame went on in
    sljit's code), how many frames entered one, and the time making them took (ms). */
 void qbemir_osr_stats(QbeMir *, size_t *made, size_t *refused, size_t *entered, double *ms);
+/* What the sljit tier's profile did in those tier-ups (docs/notes/qbe-mir.md, "Profile-guided tier-up"): the calls of
+   the unit's own functions inlined into hot functions, and the hot functions that had some (QBEMIR_TIERINLINE=N in
+   the environment: a callee of at most N IL instructions is inlined, 0 for none); the indirect calls that test for
+   the target the sljit code saw and inline it (QBEMIR_TIERDEVIRT=0: none, and the sljit code records no targets);
+   the hot functions with a version for the values their integer arguments had, entered through a test of the
+   arguments (only with QBEMIR_TIERVALUES=1: off by default, and the sljit code then samples no arguments). */
+void qbemir_prof_stats(QbeMir *, size_t *inlined, size_t *inlfns, size_t *devirt, size_t *versions);
 /* The MIR text of every module (before qbemir_link). */
 void qbemir_dump(QbeMir *, FILE *);
 const char *qbemir_error(QbeMir *);

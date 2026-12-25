@@ -1,0 +1,264 @@
+# Indirect calls at a tier-up (tests/qbe-mir/tierprof.sh; docs/notes/qbe-mir.md, "Profile-guided tier-up"): the sljit
+# code records each site's target, and the tier-up tests for it and inlines that function. $main prints one line per
+# case; the output is the same with MIR alone, with sljit alone and at any tier-up count.
+
+data $fmt = { b "%s %ld\n", b 0 }
+data $s1 = { b "mono", b 0 }
+data $s2 = { b "poly", b 0 }
+data $s3 = { b "switch", b 0 }
+data $s4 = { b "extern", b 0 }
+data $s5 = { b "mismatch", b 0 }
+data $s7 = { b "self", b 0 }
+data $s8 = { b "many", b 0 }
+data $s9 = { b "void", b 0 }
+data $tab = { l $inc, l $dbl, l $neg1, l $inc }
+data $cell = { l 0 }
+
+function l $inc(l %x) {
+@start
+	%r =l add %x, 1
+	ret %r
+}
+
+function l $dbl(l %x) {
+@start
+	%r =l mul %x, 2
+	ret %r
+}
+
+function l $neg1(l %x) {
+@start
+	%r =l sub 0, %x
+	ret %r
+}
+
+function l $tri(l %x) {
+@start
+	%a =l mul %x, 3
+	%r =l add %a, 1
+	ret %r
+}
+
+function l $two(l %x, l %y) {
+@start
+	%r =l add %x, %y
+	ret %r
+}
+
+function l $sum(l %n, ...) {
+@start
+	%ap =l alloc8 32
+	vastart %ap
+	%a =l vaarg %ap
+	%r =l add %a, %n
+	ret %r
+}
+
+function $note(l %x) {
+@start
+	%v =l loadl $cell
+	%v1 =l add %v, %x
+	storel %v1, $cell
+	ret
+}
+
+# n calls of f, each on the result of the one before (masked)
+function l $apply(l %f, l %x, l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%v =l phi @start %x, @loop %v2
+	%v1 =l call %f(l %v)
+	%v2 =l and %v1, 1048575
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %v2
+}
+
+# the same loop, a function of its own for each case so that each has its own profile
+function l $apply2(l %f, l %x, l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%v =l phi @start %x, @loop %v2
+	%v1 =l call %f(l %v)
+	%v2 =l and %v1, 1048575
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %v2
+}
+
+function l $apply3(l %f, l %x, l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%v =l phi @start %x, @loop %v2
+	%v1 =l call %f(l %v)
+	%v2 =l and %v1, 1048575
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %v2
+}
+
+# a table's functions in turn: no target is the site's
+function l $poly(l %x, l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%v =l phi @start %x, @loop %v2
+	%k =l and %i, 3
+	%o =l mul %k, 8
+	%p =l add $tab, %o
+	%f =l loadl %p
+	%v1 =l call %f(l %v)
+	%v2 =l and %v1, 1048575
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %v2
+}
+
+# called with an argument more than the target takes, and with a variadic target: never inlined
+function l $odd(l %f, l %g, l %x, l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%v =l phi @start %x, @loop %v3
+	%v1 =l call %f(l %v, l 5)
+	%v2 =l call %g(l 1, ..., l %v1)
+	%v3 =l and %v2, 1048575
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %v3
+}
+
+# calls itself through a pointer
+function l $down(l %f, l %n) {
+@start
+	jnz %n, @rec, @base
+@base
+	ret 0
+@rec
+	%m =l sub %n, 1
+	%r =l call %f(l %f, l %m)
+	%r1 =l add %r, %n
+	ret %r1
+}
+
+# 18 indirect calls in one function: the sites past the 16th are not recorded
+function l $many(l %f, l %g, l %x) {
+@start
+	%a1 =l call %f(l %x)
+	%a2 =l call %g(l %a1)
+	%a3 =l call %f(l %a2)
+	%a4 =l call %g(l %a3)
+	%a5 =l call %f(l %a4)
+	%a6 =l call %g(l %a5)
+	%a7 =l call %f(l %a6)
+	%a8 =l call %g(l %a7)
+	%a9 =l call %f(l %a8)
+	%a10 =l call %g(l %a9)
+	%a11 =l call %f(l %a10)
+	%a12 =l call %g(l %a11)
+	%a13 =l call %f(l %a12)
+	%a14 =l call %g(l %a13)
+	%a15 =l call %f(l %a14)
+	%a16 =l call %g(l %a15)
+	%a17 =l call %f(l %a16)
+	%a18 =l call %g(l %a17)
+	%r =l and %a18, 1048575
+	ret %r
+}
+
+function l $manyloop(l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%v =l phi @start 1, @loop %v1
+	%v1 =l call $many(l $inc, l $dbl, l %v)
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %v1
+}
+
+function l $notes(l %f, l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	call %f(l %i)
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	%r =l loadl $cell
+	ret %r
+}
+
+export
+function w $main() {
+@start
+@rep
+	%k =l phi @start 0, @rep %k1
+	%a0 =l phi @start 3, @rep %a
+	%b0 =l phi @start 3, @rep %b
+	%d0 =l phi @start 3, @rep %d
+	%a =l call $apply(l $inc, l %a0, l 500)
+	%b =l call $poly(l %b0, l 500)
+	%d =l call $apply3(l $labs, l %d0, l 500)
+	%e =l call $odd(l $inc, l $sum, l %k, l 200)
+	%g =l call $down(l $down, l 50)
+	%h =l call $manyloop(l 200)
+	%n =l call $notes(l $note, l 100)
+	%k1 =l add %k, 1
+	%ck =w csltl %k1, 40
+	jnz %ck, @rep, @phase
+@phase
+# $apply2's site calls $inc while it tiers up, then $tri and $neg1: the test fails and the call is the indirect one
+	%j =l phi @rep 0, @phase %j1
+	%c0 =l phi @rep 1, @phase %c3
+	%c1 =l call $apply2(l $inc, l %c0, l 300)
+	%j1 =l add %j, 1
+	%cj =w csltl %j1, 40
+	%c3 =l copy %c1
+	jnz %cj, @phase, @phase2
+@phase2
+	%j2 =l phi @phase 0, @phase2 %j3
+	%c4 =l phi @phase %c1, @phase2 %c6
+	%c5 =l call $apply2(l $tri, l %c4, l 30)
+	%c6 =l call $apply2(l $neg1, l %c5, l 31)
+	%j3 =l add %j2, 1
+	%cj2 =w csltl %j3, 40
+	jnz %cj2, @phase2, @out
+@out
+	call $printf(l $fmt, ..., l $s1, l %a)
+	call $printf(l $fmt, ..., l $s2, l %b)
+	call $printf(l $fmt, ..., l $s3, l %c6)
+	call $printf(l $fmt, ..., l $s4, l %d)
+	call $printf(l $fmt, ..., l $s5, l %e)
+	call $printf(l $fmt, ..., l $s7, l %g)
+	call $printf(l $fmt, ..., l $s8, l %h)
+	call $printf(l $fmt, ..., l $s9, l %n)
+	ret 0
+}
+
+# >>> output
+# mono 20003
+# poly 349525
+# switch 226593
+# extern 3
+# mismatch 439
+# self 1275
+# many 1048574
+# void 198000
+# <<<
