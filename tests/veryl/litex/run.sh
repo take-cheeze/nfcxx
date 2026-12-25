@@ -6,8 +6,9 @@
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
-# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48 or with CONV 63. COPIES=dma is for copies over the bus there;
-# sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md).
+# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60. COPIES=dma is for copies over the bus there;
+# sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads
+# and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md). CPU_VARIANT is LiteX's for the VexRiscv, standard or with CONV=4 lite.
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
@@ -49,10 +50,18 @@ if [ -n "${MNIST:-}" ]; then
 fi
 if [ -n "${CNN:-}" ]; then CONV=${CONV:-4}; fi
 if [ -n "${CONV:-}" ]; then
-  export CLOCK=${CLOCK:-63}
   # What 1024 rows of the memories hold. With 4 the chip's 46 block RAMs are all in use, with less for the output and the SoC.
   outs=8192
-  if [ "$CONV" = 4 ]; then outs=4096; export SRAM=0x1000; fi
+  if [ "$CONV" = 4 ]; then
+    outs=4096
+    export SRAM=0x1000
+    # A block of the chip's 24 for multipliers has 2 MULT18X18 or 4 MULT9X9, and nextpnr does not move the former once they have a place. The
+    # module has 64 of the latter, which need 16 blocks, and 8 of the former; with the 4 of the standard CPU they were in too many blocks for 6 of
+    # 8 seeds. The lite one has none. It has no data cache either, and its own longest path is 15 to 16 ns: asked for 63 MHz, one seed of 4
+    # reached them, and one was not routed in 45 minutes. Asked for 60, 3 of 3 reached 65 or more.
+    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-60}
+  fi
+  export CLOCK=${CLOCK:-63}
   sizes=(FEATURES=8192 WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60})
   lanes=feature=8,weight=$((8 * CONV)),operand=$((2 * CONV))
   if [ "$CONV" != 1 ]; then lanes+=,out=$CONV; fi
@@ -137,7 +146,8 @@ simulate() {
     4.times { |b| File.write("#{ARGV[1]}/soc_mem#{"_#{b}" if b > 0}.init", words.each_slice(4).flat_map { |r| (r[b] || []) + [0] * (256 - (r[b] || []).size) }.map { |w| "%08x\n" % w }.join) }' \
     "$dir/$part/demo/demo.bin" "$dir/$part"
   done
-  cpu=$("$python" -c 'import pythondata_cpu_vexriscv as v; print(v.data_location)')/VexRiscv.v
+  cpu=$("$python" -c 'import sys, pythondata_cpu_vexriscv as v; from litex.soc.cores.cpu.vexriscv.core import CPU_VARIANTS as c
+print(f"{v.data_location}/{c[sys.argv[1]]}.v")' "${CPU_VARIANT:-standard}")
   verilator --cc --exe --build -j 8 -O3 -Wno-fatal --top-module soc --Mdir "$dir/obj" -CFLAGS "-O2 -std=c++20" \
     "$dir/soc/gateware/soc.v" "$cpu" "$dir"/soc/kernels/*/target/*.sv "$here/cpu.cpp" >"$dir/log" 2>&1 || { tail -20 "$dir/log"; return 1; }
   for ((part = 0; part < parts; part++)); do (cd "$dir/$part" && "$dir/obj/Vsoc") >"$dir/$part/out" & pids+=($!); done
