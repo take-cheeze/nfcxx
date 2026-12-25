@@ -10,6 +10,14 @@
 
 #include "ir.hpp"
 
+// --var=NAME: the mutable __device__ and __constant__ variables, by IR name. The host reaches one by its symbol
+// (cudaLibraryGetGlobal), so it is a .visible .global (or .const, constant_variable) whatever its linkage in the IR is (a zero static is otherwise a
+// __shared__ object), and it is in the module when no function names it too.
+extern std::set<std::string> g_device_vars;
+// Is the (global ...) form a __constant__ variable? It is a .visible .const, which only the host writes: each module that names it has a
+// copy.
+bool constant_variable(const Node &global);
+
 // The names of the module's data symbols, by the Ruby's @shared, @globals, @consts, @externs and @strings (the keys of
 // the hashes emit_module builds). An operand @name is looked up in them, in that order (see FnCtx::operand).
 struct ModuleSymbols {
@@ -41,6 +49,7 @@ struct DataDecl {
   enum Kind { String, Shared, Global, Const };
   Kind kind = String;
   std::string sym;   // the PTX symbol (string_const_sym or ptx_sym)
+  bool visible = false;  // a device variable (--var): in the module whether or not a function names it
   size_t bytes = 0;  // the constant data's size (String and Const); 0 otherwise
   std::string line;
 };

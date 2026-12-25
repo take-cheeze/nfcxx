@@ -1,0 +1,1 @@
+- mrbbc: with `--no-sym-names`, a call of a host method (`--native-method`), and the host's call of a program method by its name (`--keep-names`), are found again: the names had lost their strings.

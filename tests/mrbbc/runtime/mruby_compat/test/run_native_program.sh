@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A Ruby program calls native methods on the mrbbc runtime: bc2cpp lowers native_program/app.rb (its sends of
-# initialize, add and value are native names, BC2CPP_MRBBC_NATIVE), scripts/mrbbc-codegen generates the assembly, and driver.cpp (C++ against the
+# initialize, add, value and others are native names, BC2CPP_MRBBC_NATIVE), scripts/mrbbc-codegen generates the assembly, and driver.cpp (C++ against the
 # compatibility layer) defines class Counter and runs the program. The output must be native_program/expected.txt.
 # Needs what the mrbbc backend needs: the pinned prism gem (Gemfile; `bundle install`), a C compiler, and the Onigmo library.
 # RUBY_CMD overrides the Ruby command (default `bundle exec ruby`), e.g. RUBY_CMD=ruby with the gems installed elsewhere.
@@ -21,7 +21,7 @@ onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 work=${TMPDIR:-/tmp}/native-program.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
-export BC2CPP_MRBBC_NATIVE=initialize,add,value,visit,collect,marked
+export BC2CPP_MRBBC_NATIVE=initialize,add,value,visit,collect,marked,dump,load
 OUT_DIR=$work OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --mrbbc-value="$value" ${MRBBC_BC2CPP_FLAGS:-} "$here/native_program/app.rb" > "$work/app.ir"
 $ruby_cmd scripts/pathb-qbe-emit.rb "$work/app.ir" > "$work/app.ssa"
 scripts/mrbbc-codegen "$work/app.ssa" > "$work/app.s"

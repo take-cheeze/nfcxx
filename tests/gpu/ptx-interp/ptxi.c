@@ -108,6 +108,8 @@
  * "(.param .align A .b8 func_retval0[N])": their bytes live in the thread's frame, ld.param and st.param of
  * [NAME+OFF] move them, and call copies them by value, as nvcc's struct parameters),
  * mov, cvta, add, sub, mul.lo / mul.wide, mad.lo, shl, and, or, setp, bra, ret, predicates
+ * module-scope ".global .align A .b8 NAME[N]" and .const objects with their initial bytes (each a buffer of its own; mov and cvta take
+ * their address),
  * (@%p, @!%p), atom, red, bar.sync, and the special registers %tid, %ntid, %ctaid, %nctaid (x, y, z).
  *
  * Exit: 0 ran, 2 usage or malformed input, 3 unsupported PTX (refused before running), 4 memory fault, deadlock,
@@ -179,7 +181,7 @@ static uint64_t canon(Ty t, uint64_t v) {
 
 /* ---- operands and instructions ---- */
 
-enum { K_NONE, K_REG, K_IMM, K_SPECIAL, K_SYM, K_MEM, K_PARAM, K_PARR };
+enum { K_NONE, K_REG, K_IMM, K_SPECIAL, K_SYM, K_MEM, K_PARAM, K_PARR, K_GVAR };
 enum {
   SP_TIDX, SP_TIDY, SP_TIDZ, SP_NTIDX, SP_NTIDY, SP_NTIDZ,
   SP_CTAIDX, SP_CTAIDY, SP_CTAIDZ, SP_NCTAIDX, SP_NCTAIDY, SP_NCTAIDZ
@@ -297,6 +299,49 @@ static int param_index(const char *name) {
   return -1;
 }
 
+/* The module's .global objects. */
+#define MAXGVAR 256
+typedef struct {
+  char name[MAXNAME];
+  uint64_t size, addr;
+  uint8_t *init; /* NULL: zero */
+} Gvar;
+static Gvar gvars[MAXGVAR];
+static int ngvars;
+
+static int gvar_index(const char *name) {
+  for (int i = 0; i < ngvars; i++)
+    if (!strcmp(gvars[i].name, name)) return i;
+  return -1;
+}
+
+/* Declarations at the start of a line: [.visible] .global .align A .b8 NAME[N] [= {b0,b1,...}]; */
+static void parse_gvars(const char *text) {
+  for (const char *p = text; p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL) {
+    if (!strncmp(p, ".visible ", 9)) p += 9;
+    if (!strncmp(p, ".global ", 8)) p += 8;
+    else if (!strncmp(p, ".const ", 7) && strstr(p, ".b8 ") && strstr(p, ".b8 ") < p + strcspn(p, "\n")) p += 7;
+    else continue;   /* (a .const of another type: a kernel that names it is refused) */
+    if (ngvars == MAXGVAR) fail(EXIT_UNSUPPORTED, "too many .global objects");
+    Gvar *g = &gvars[ngvars++];
+    unsigned long long size = 0;
+    int at = 0;
+    if (sscanf(p, ".align %*u .b8 %63[A-Za-z0-9_$][%llu]%n", g->name, &size, &at) != 2 || !at)
+      fail(EXIT_UNSUPPORTED, "unsupported .global declaration '%.60s'", p);
+    g->size = size;
+    p += at;
+    if (strncmp(p, " = {", 4)) continue;
+    g->init = calloc(1, size ? size : 1);
+    if (!g->init) fail(EXIT_FAULT, "out of memory");
+    p += 3;
+    for (uint64_t i = 0; i < size && *p != '}'; i++) {
+      char *end;
+      g->init[i] = (uint8_t)strtoul(p + 1, &end, 10);
+      p = end;
+    }
+  }
+}
+
 static int local_index(const char *name) {
   for (int i = 0; i < nlocals; i++)
     if (!strcmp(locals[i].name, name)) return i;
@@ -362,6 +407,11 @@ static Operand parse_operand(const char *tok) {
     return o;
   }
   int s = local_index(tok);
+  if (s < 0 && gvar_index(tok) >= 0) {
+    o.kind = K_GVAR;
+    o.idx = gvar_index(tok);
+    return o;
+  }
   if (s < 0) fail(EXIT_BAD, "unknown symbol '%s'", tok);
   o.kind = K_SYM;
   o.idx = s;
@@ -528,7 +578,7 @@ static void add_inst(char *stmt) {
     else if (!strcmp(m, "local")) in.space = SPACE_LOCAL;
     else if (!strcmp(m, "lo")) ;
     else if (!strcmp(m, "wide")) in.wide = 1;
-    else if (!strcmp(op, "cvta") && !strcmp(m, "to")) ;
+    else if (!strcmp(op, "cvta") && (!strcmp(m, "to") || !strcmp(m, "const"))) ;
     else if (!strcmp(m, "add")) in.aop = AOP_ADD;   /* atom.add, red.add */
     else if (!strcmp(m, "exch")) in.aop = AOP_EXCH; /* atom.exch */
     else if (!strcmp(m, "sync")) ;                  /* bar.sync */
@@ -946,8 +996,8 @@ typedef struct {
   uint64_t ntid[3], nctaid[3];
   uint64_t params[MAXPARAM];
   int nbuf;                  /* global buffers: an access must lie inside one of them */
-  uint64_t bufaddr[MAXPARAM];
-  uint64_t bufsize[MAXPARAM];
+  uint64_t bufaddr[MAXPARAM + MAXGVAR];
+  uint64_t bufsize[MAXPARAM + MAXGVAR];
 } Launch;
 
 /* The kernel arguments, as the command line gave them. */
@@ -1411,6 +1461,7 @@ static uint64_t value(const Launch *l, const uint64_t *r, const uint64_t *tid, c
     case K_IMM: return (uint64_t)o.imm;
     case K_SPECIAL: return special_value(l, tid, ctaid, o.idx);
     case K_SYM: return local_base + locals[o.idx].off;
+    case K_GVAR: return gvars[o.idx].addr;
     default: fail(EXIT_BAD, "operand has no value");
   }
   return 0;
@@ -1823,6 +1874,8 @@ static void init_arena(void) {
     if (A.akind[i] == 0 && A.has_iota[i])
       for (uint64_t k = 0; k < A.acount[i]; k++)
         put_le32(L.arena + A.abuf[i] + 4 * k, (uint32_t)(A.aval[i] + (int64_t)k));
+  for (int i = 0; i < ngvars; i++)
+    if (gvars[i].init) memcpy(L.arena + (gvars[i].addr - ARENA_BASE), gvars[i].init, gvars[i].size);
 }
 
 static void reset_threads(void) {
@@ -2148,6 +2201,7 @@ int main(int argc, char **argv) {
   strip_comments(text);
   Def kd;
   if (!find_def(text, kernel, &kd) || !kd.is_entry) fail(EXIT_BAD, "kernel '%s' not found", kernel);
+  parse_gvars(text);
   parse_function(&kd);
   resolve_calls(text);
   resolve_labels();
@@ -2172,6 +2226,10 @@ int main(int argc, char **argv) {
         fail(EXIT_BAD, "parameter %d is not a byte array of %llu bytes", i, (unsigned long long)A.acount[i]);
     }
   }
+  for (int i = 0; i < ngvars; i++) {
+    gvars[i].addr = ARENA_BASE + cursor;
+    cursor = align16(cursor + gvars[i].size);
+  }
   uint64_t local_start = cursor;
   uint64_t frame = align16(frame_bytes);
   uint64_t total = grid[0] * grid[1] * grid[2] * block[0] * block[1] * block[2];
@@ -2192,6 +2250,10 @@ int main(int argc, char **argv) {
     } else {
       L.params[i] = (uint64_t)A.aval[i];
     }
+  }
+  for (int i = 0; i < ngvars; i++, L.nbuf++) {
+    L.bufaddr[L.nbuf] = gvars[i].addr;
+    L.bufsize[L.nbuf] = gvars[i].size;
   }
   if (l1_bytes) {
     l1_lines = l1_bytes / LINE_BYTES;
