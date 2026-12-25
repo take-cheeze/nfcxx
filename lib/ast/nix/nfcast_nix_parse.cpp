@@ -1,33 +1,57 @@
 // Lexer and parser of the Nix language. The tokens follow Nix's flex rules (the longest match wins, so a/b is a path and x:y a
 // URI), and indented strings are split into the same pieces, since stripping looks at each piece.
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <deque>
 
-#include "eval.hpp"
+#include "nfcast_nix_impl.hpp"
+
+namespace nfcast::nix {
 
 namespace {
-struct SrcText {
-  Str file, text;
-  uint32_t base;
-  std::vector<uint32_t> lines = {};   // where each starts; made by the first posInfo()
-};
-std::vector<SrcText> &sources() {
-  static std::vector<SrcText> s;
-  return s;
-}
-uint32_t nextBase = 1;
-
 enum Tok : int { tkEof = 256, tkId, tkInt, tkFloat, tkPath, tkHPath, tkSPath, tkUri, tkStr, tkInd, tkEq, tkNeq, tkLe, tkGe, tkAnd, tkOr, tkImpl, tkUpdate,
                  tkConcat, tkEllipsis, tkInterp, tkIf, tkThen, tkElse, tkAssert, tkWith, tkLet, tkIn, tkRec, tkInherit, tkOrKw, tkPipeR, tkPipeL };
 struct Token {
   int t = tkEof;
   uint32_t p = 0, end = 0;
-  Str s;
+  std::string_view s;   // in the source
   bool interp = false;   // a path followed by ${
 };
-bool pathCh(char c) { return isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-' || c == '+'; }
-bool idCh(char c) { return isalnum((unsigned char)c) || c == '_' || c == '\'' || c == '-'; }
+// what a byte can be in, from a table: the lexer asks a few times for each byte of a file
+enum : uint8_t { inAlpha = 1, inDigit = 2, inPath = 4, inId = 8, inUri = 16, inScheme = 32 };
+constexpr std::array<uint8_t, 256> classes = [] {
+  std::array<uint8_t, 256> r{};
+  auto add = [&](std::string_view l, uint8_t k) {
+    for (char c : l) r[(unsigned char)c] |= k;
+  };
+  for (int i = 0; i < 26; i++) r[(size_t)('a' + i)] = r[(size_t)('A' + i)] = inAlpha | inPath | inId | inUri | inScheme;
+  for (int i = 0; i < 10; i++) r[(size_t)('0' + i)] = inDigit | inPath | inId | inUri | inScheme;
+  add("._-+", inPath), add("_'-", inId), add("%/?:@&=+$,-_.!~*'", inUri), add("+-.", inScheme);
+  return r;
+}();
+bool is(char c, uint8_t k) { return classes[(unsigned char)c] & k; }
+bool pathCh(char c) { return is(c, inPath); }
+bool idCh(char c) { return is(c, inId); }
+Str home() {
+  const char *h = getenv("HOME");
+  return h ? h : "";
+}
+
+int keyword(std::string_view s) {
+  if (s.size() < 2 || s.size() > 7) return tkId;
+  switch (s[0]) {
+    case 'a': return s == "assert" ? tkAssert : tkId;
+    case 'e': return s == "else" ? tkElse : tkId;
+    case 'i': return s == "in" ? tkIn : s == "if" ? tkIf : s == "inherit" ? tkInherit : tkId;
+    case 'l': return s == "let" ? tkLet : tkId;
+    case 'o': return s == "or" ? tkOrKw : tkId;
+    case 'r': return s == "rec" ? tkRec : tkId;
+    case 't': return s == "then" ? tkThen : tkId;
+    case 'w': return s == "with" ? tkWith : tkId;
+    default: return tkId;
+  }
+}
 
 struct Parser {
   const Str &s;
@@ -38,6 +62,13 @@ struct Parser {
   std::deque<Token> ahead;
 
   Pos at(size_t off) const { return base + (Pos)off; }
+  // the settings lint-WHAT-literals: "ignore", "warn" or "fatal"
+  void lint(const char *setting, const Str &m, size_t off) {
+    const Str how = interp->host.text(setting), text = m + " (" + setting + ")";
+    if (size_t n = text.find("discouraged"); how == "fatal" && n != Str::npos) fail(text.substr(0, n) + "disallowed" + text.substr(n + 11), off);
+    if (how == "fatal") fail(text, off);
+    if (how == "warn") interp->host.log("warning: " + text + "\n       at " + posStr(at(off)));
+  }
   [[noreturn]] void fail(const Str &m, size_t off) { throw EvalError(m, at(off)); }
   [[noreturn]] void unexpected(const Str &want = "") {
     Str got = tok.t == tkEof ? "end of file" : "'" + s.substr(tok.p, std::min<size_t>(tok.end - tok.p, 40)) + "'";
@@ -66,32 +97,32 @@ struct Parser {
     size_t idEnd = p, uriEnd = p, pathEnd = p, numEnd = p;
     bool isFloat = false, trailing = false, interp = false;
     char c = s[p];
-    if (isalpha((unsigned char)c) || c == '_')
+    if (is(c, inAlpha) || c == '_')
       while (idCh(ch(idEnd))) idEnd++;
-    if (isalpha((unsigned char)c)) {
+    if (is(c, inAlpha)) {
       size_t i = p + 1;
-      while (isalnum((unsigned char)ch(i)) || ch(i) == '+' || ch(i) == '-' || ch(i) == '.') i++;
+      while (is(ch(i), inScheme)) i++;
       if (ch(i) == ':') {
         size_t j = i + 1;
-        while (ch(j) && (isalnum((unsigned char)s[j]) || strchr("%/?:@&=+$,-_.!~*'", s[j]))) j++;
+        while (is(ch(j), inUri)) j++;
         if (j > i + 1) uriEnd = j;
       }
     }
-    if (isdigit((unsigned char)c) || (c == '.' && isdigit((unsigned char)ch(p + 1)))) {
+    if (is(c, inDigit) || (c == '.' && is(ch(p + 1), inDigit))) {
       size_t i = p;
-      while (isdigit((unsigned char)ch(i))) i++;
+      while (is(ch(i), inDigit)) i++;
       numEnd = i;
       bool lead = c != '0' && c != '.';   // [1-9][0-9]*\.[0-9]*  or  0?\.[0-9]+
-      if (ch(i) == '.' && (lead || (i - p <= 1 && isdigit((unsigned char)ch(i + 1))))) {
+      if (ch(i) == '.' && (lead || (i - p <= 1 && is(ch(i + 1), inDigit)))) {
         i++;
-        while (isdigit((unsigned char)ch(i))) i++;
+        while (is(ch(i), inDigit)) i++;
         isFloat = true;
         numEnd = i;
         if (ch(i) == 'e' || ch(i) == 'E') {
           size_t j = i + 1;
           if (ch(j) == '+' || ch(j) == '-') j++;
-          if (isdigit((unsigned char)ch(j))) {
-            while (isdigit((unsigned char)ch(j))) j++;
+          if (is(ch(j), inDigit)) {
+            while (is(ch(j), inDigit)) j++;
             numEnd = j;
           }
         }
@@ -121,7 +152,7 @@ struct Parser {
     }
     size_t best = std::max({idEnd, uriEnd, pathEnd, numEnd});
     auto fin = [&](int k, size_t e) {
-      t.t = k, t.end = (uint32_t)e, t.s = s.substr(p, e - p), p = e;
+      t.t = k, t.end = (uint32_t)e, t.s = std::string_view(s).substr(p, e - p), p = e;
       return t;
     };
     if (best > p) {
@@ -132,11 +163,8 @@ struct Parser {
       }
       if (uriEnd == best) return fin(tkUri, best);
       if (idEnd == best) {
-        static const std::map<Str, int> kw = {{"if", tkIf}, {"then", tkThen}, {"else", tkElse}, {"assert", tkAssert}, {"with", tkWith}, {"let", tkLet},
-                                              {"in", tkIn}, {"rec", tkRec}, {"inherit", tkInherit}, {"or", tkOrKw}};
         fin(tkId, best);
-        auto k = kw.find(t.s);
-        if (k != kw.end()) t.t = k->second;
+        t.t = keyword(t.s);
         return t;
       }
       return fin(isFloat ? tkFloat : tkInt, best);
@@ -156,10 +184,23 @@ struct Parser {
       while (ch(j) == ' ') j++;
       return fin(tkInd, ch(j) == '\n' ? j + 1 : i);
     }
-    static const std::pair<const char *, int> ops[] = {{"...", tkEllipsis}, {"==", tkEq}, {"!=", tkNeq}, {"<=", tkLe}, {">=", tkGe}, {"&&", tkAnd}, {"||", tkOr},
-                                                       {"->", tkImpl}, {"//", tkUpdate}, {"++", tkConcat}, {"${", tkInterp}, {"|>", tkPipeR}, {"<|", tkPipeL}};
-    for (auto &[o, k] : ops)
-      if (!s.compare(p, strlen(o), o)) return fin(k, p + strlen(o));
+    auto two = [](char x, char y) { return (unsigned char)x << 8 | (unsigned char)y; };
+    switch (two(c, ch(p + 1))) {
+      case '.' << 8 | '.': if (ch(p + 2) == '.') return fin(tkEllipsis, p + 3); break;
+      case '=' << 8 | '=': return fin(tkEq, p + 2);
+      case '!' << 8 | '=': return fin(tkNeq, p + 2);
+      case '<' << 8 | '=': return fin(tkLe, p + 2);
+      case '>' << 8 | '=': return fin(tkGe, p + 2);
+      case '&' << 8 | '&': return fin(tkAnd, p + 2);
+      case '|' << 8 | '|': return fin(tkOr, p + 2);
+      case '-' << 8 | '>': return fin(tkImpl, p + 2);
+      case '/' << 8 | '/': return fin(tkUpdate, p + 2);
+      case '+' << 8 | '+': return fin(tkConcat, p + 2);
+      case '$' << 8 | '{': return fin(tkInterp, p + 2);
+      case '|' << 8 | '>': return fin(tkPipeR, p + 2);
+      case '<' << 8 | '|': return fin(tkPipeL, p + 2);
+      default: break;
+    }
     return fin((unsigned char)c, p + 1);
   }
   void next() {
@@ -186,7 +227,7 @@ struct Parser {
   }
 
   // after "${": the expression; the lexer is left just after "}"
-  Expr *interp() {
+  Expr *interpolated() {
     next();
     Expr *e = expr();
     if (tok.t != '}') unexpected("'}'");
@@ -209,7 +250,7 @@ struct Parser {
       if (c == '$' && ch(p + 1) == '{') {
         flush();
         p += 2;
-        parts.push_back(interp());
+        parts.push_back(interpolated());
         any = true;
         curAt = p;
       } else if (c == '\\') {
@@ -265,7 +306,7 @@ struct Parser {
       char c = ch(p);
       if (c == '$' && ch(p + 1) == '{') {
         p += 2;
-        ps.push_back({interp(), "", false, o});
+        ps.push_back({interpolated(), "", false, o});
       } else if (c == '$') add("$", false, o), p++;
       else if (ch(p + 1) == '\'') {
         if (ch(p + 2) == '$') add("$", false, o), p += 3;
@@ -343,11 +384,17 @@ struct Parser {
     return e;
   }
   Expr *path() {
-    Token t = tok;
-    if (t.t == tkHPath && conf.pure) fail("the path '" + t.s + "' can not be resolved in pure mode", t.p);
-    Str x = t.t == tkHPath ? getEnv("HOME") + t.s.substr(1) : t.s[0] == '/' ? t.s : dir + "/" + t.s;
+    const Token t = tok;
+    Str x(t.s);
+    if (t.t == tkHPath && interp->host.on("pure-eval")) fail("the path '" + x + "' can not be resolved in pure mode", t.p);
+    if (t.t != tkHPath && x[0] == '/')
+      lint("lint-absolute-path-literals", "absolute path literals are not portable. Consider replacing path literal '" + x + "' by a string, relative path, or parameter", t.p);
+    else if (t.t != tkHPath && x[0] != '.')
+      lint("lint-short-path-literals", "relative path literal '" + x + "' should be prefixed with '.' for clarity: './" + x + "'", t.p);
+    const bool slash = x.back() == '/';
+    x = t.t == tkHPath ? home() + x.substr(1) : x[0] == '/' ? x : dir + "/" + x;
     Str lit = canonPath(x);
-    if (t.s.back() == '/' && lit != "/") lit += "/";
+    if (slash && lit != "/") lit += "/";
     auto *c = mk<ExprConst>(t.p);
     c->v.mkPath(lit);
     if (!t.interp) {
@@ -358,7 +405,7 @@ struct Parser {
     e->e.push_back(c);
     while (ch(p) == '$' && ch(p + 1) == '{') {
       p += 2;
-      e->e.push_back(interp());
+      e->e.push_back(interpolated());
       size_t b = p;
       while (pathCh(ch(p)) || (ch(p) == '/' && (pathCh(ch(p + 1)) || (ch(p + 1) == '$' && ch(p + 2) == '{')))) p++;
       if (p > b) e->e.push_back(str(s.substr(b, p - b), b));
@@ -376,7 +423,7 @@ struct Parser {
       if (auto *c = dynamic_cast<ExprConst *>(e)) n.sym = intern(c->v.sv());
       else n.e = e;
     } else if (tok.t == tkInterp) {
-      Expr *e = interp();
+      Expr *e = interpolated();
       next();
       if (auto *c = dynamic_cast<ExprConst *>(e); c && c->v.tag() == tString) n.sym = intern(c->v.sv());
       else n.e = e;
@@ -487,6 +534,7 @@ struct Parser {
   // --- expressions ---
   Expr *simple() {
     size_t o = tok.p;
+    checkStack(interp, at(o));
     switch (tok.t) {
       case tkId: {
         if (tok.s == "__curPos") {
@@ -502,19 +550,20 @@ struct Parser {
         auto *c = mk<ExprConst>(o);
         int64_t i;
         auto r = std::from_chars(tok.s.data(), tok.s.data() + tok.s.size(), i);
-        if (r.ec != std::errc()) fail("invalid integer '" + tok.s + "'", o);
+        if (r.ec != std::errc()) fail("invalid integer '" + Str(tok.s) + "'", o);
         c->v.mkInt(i);
         next();
         return c;
       }
       case tkFloat: {
         auto *c = mk<ExprConst>(o);
-        c->v.mkFloat(strtod(tok.s.c_str(), nullptr));
+        c->v.mkFloat(strtod(Str(tok.s).c_str(), nullptr));
         next();
         return c;
       }
       case tkUri: {
-        Expr *e = str(tok.s, o);
+        lint("lint-url-literals", "URL literals are discouraged. Consider using a string literal \"" + Str(tok.s) + "\" instead", tok.p);
+        Expr *e = str(Str(tok.s), o);
         next();
         return e;
       }
@@ -527,7 +576,7 @@ struct Parser {
         auto *f = mk<ExprVar>(o), *n = mk<ExprVar>(o);
         f->name = intern("__findFile"), n->name = intern("__nixPath");
         c->f = f;
-        c->args = {n, str(tok.s.substr(1, tok.s.size() - 2), o)};
+        c->args = {n, str(Str(tok.s.substr(1, tok.s.size() - 2)), o)};
         next();
         return c;
       }
@@ -615,6 +664,7 @@ struct Parser {
   // levels, loosest first: 0 pipes, 1 ->, 2 ||, 3 &&, 4 == !=, 5 < >, 6 //, 7 !, 8 + -, 9 * /, 10 ++, 11 ?, 12 unary -
   Expr *op(int min) {
     size_t o = tok.p;
+    checkStack(interp, at(o));
     Expr *l;
     if (tok.t == '!') next(), l = bin(oNot, op(8), nullptr, o);
     else if (tok.t == '-') next(), l = bin(oNeg, op(13), nullptr, o);
@@ -732,6 +782,7 @@ struct Parser {
   }
   Expr *expr() {
     size_t o = tok.p;
+    checkStack(interp, at(o));
     switch (tok.t) {
       case tkId:
         if (peekColon()) {
@@ -822,9 +873,9 @@ struct Parser {
 
 Expr *parseNix(const Str &text, const Str &file, const Str &dir, StaticEnv *senv) {
   if (text.find('\0') != Str::npos) throw EvalError("input" + (file.empty() ? Str() : " '" + file + "'") + " contains a null byte");
-  sources().push_back({file, text, nextBase});
-  uint32_t base = nextBase;
-  nextBase += (uint32_t)text.size() + 2;
+  interp->sources.push_back({file, text, interp->nextBase});
+  uint32_t base = interp->nextBase;
+  interp->nextBase += (uint32_t)text.size() + 2;
   Parser p{text, file, dir, base, 0, {}, {}};
   p.next();
   Expr *e = p.expr();
@@ -836,9 +887,9 @@ Expr *parseNix(const Str &text, const Str &file, const Str &dir, StaticEnv *senv
 // a line of "nix repl": an expression, or bindings "a = 1; b = 2", with or without the last semicolon, as a set (BINDS). Nothing when TEXT is
 // the beginning of one.
 Expr *parseLine(const Str &text, const Str &dir, StaticEnv *senv, bool &binds) {
-  sources().push_back({"", text, nextBase});
-  uint32_t base = nextBase;
-  nextBase += (uint32_t)text.size() + 2;
+  interp->sources.push_back({"", text, interp->nextBase});
+  uint32_t base = interp->nextBase;
+  interp->nextBase += (uint32_t)text.size() + 2;
   std::optional<EvalError> first;
   for (int kind = 0; kind < 3; kind++) {
     const Str t = kind == 1 ? text + "\n;" : text;
@@ -871,9 +922,10 @@ Expr *parseLine(const Str &text, const Str &dir, StaticEnv *senv, bool &binds) {
 }
 
 PosInfo posInfo(Pos p) {
-  auto &v = sources();
+  if (!p || !interp) return {};
+  auto &v = interp->sources;
   auto it = std::upper_bound(v.begin(), v.end(), p, [](Pos x, const SrcText &s) { return x < s.base; });
-  if (!p || it == v.begin()) return {};
+  if (it == v.begin()) return {};
   --it;
   auto &l = it->lines;
   if (l.empty()) {
@@ -889,3 +941,5 @@ Str posStr(Pos p) {
   if (!i.line) return "";
   return (i.file.empty() ? "«string»" : i.file) + ":" + std::to_string(i.line) + ":" + std::to_string(i.col);
 }
+
+}  // namespace nfcast::nix

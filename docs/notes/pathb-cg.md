@@ -11,7 +11,7 @@ When pathb-cg cannot be built or cannot compile something, the compile fails wit
 and `scripts/pathb-ssa-build` with status 98: the drivers end the build then, and do not try gcc, which would hide it (`tests/pathb-cg/no-qbe.sh`).
 A script that turns IL into assembly takes the generator from
 `ruby scripts/pathb-cg.rb`, which prints the path and builds it when it is missing or old: `qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}`
-in a shell script, `ENV["QBE"] || PathbCg.path` in Ruby. It takes QBE's arguments, and without `-t` it compiles for the host.
+in a shell script, `ENV["QBE"] || PathbCg.path` in Ruby. mrbbc's native builds run it through `scripts/mrbbc-codegen` ([mrbbc-pathb.md](mrbbc-pathb.md)). It takes QBE's arguments, and without `-t` it compiles for the host.
 
 It reads QBE's IL and writes assembly text, as QBE does, so nothing around it changes: the emitter with its lowerings, the driver's
 work on the text, `tools/qbe-as`. The data is written as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding

@@ -6,7 +6,7 @@
 # into the test's directory): a first run is interpreted, with CRuby's output, $0 and status, while the native build goes
 # on, and the next run is native; a refused script still runs under CRuby; a host that does not take the IR leaves the run
 # to the native build.
-#   ruby tests/mrbbc-run/run.rb   (needs what scripts/setup-mrbbc-scripts.sh needs; skips with 77 without the gems,
+#   ruby tests/mrbbc-run/run.rb   (needs what scripts/setup-mrbbc-scripts.sh needs; skips with 77 without a code generator or the gems,
 #                                  MRBBC_RUN_TEST_REQUIRE=1 makes that a failure)
 require "fileutils"
 require "open3"
@@ -14,8 +14,9 @@ require "tmpdir"
 
 root = File.expand_path("../..", __dir__)
 RUN = File.join(root, "scripts/mrbbc-run")
-unless system("bundle", "exec", "ruby", "-e", "require 'prism'", chdir: root, out: File::NULL, err: File::NULL)
-  puts "mrbbc-run: skipped (needs the bundler gems)"
+unless system(File.join(root, "scripts/mrbbc-codegen"), "--check") && system("bundle", "exec", "ruby", "-e", "require 'prism'",
+                                                                       chdir: root, out: File::NULL, err: File::NULL)
+  puts "mrbbc-run: skipped (needs a code generator, above, and the bundler gems)"
   exit(ENV["MRBBC_RUN_TEST_REQUIRE"] == "1" ? 1 : 77)
 end
 

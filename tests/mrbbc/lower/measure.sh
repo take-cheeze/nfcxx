@@ -20,7 +20,7 @@ onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 dir=$root/tests/mrbbc/lower
 MRBC=${MRBC:-$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb}
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
-QBE=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
+CODEGEN=$root/scripts/mrbbc-codegen
 LOWER_FLAGS=${LOWER_FLAGS:-}
 RT_FLAGS=${RT_FLAGS:-}
 only=${MEASURE_ONLY:-.}
@@ -28,8 +28,8 @@ work=${TMPDIR:-/tmp}/mrbbc-measure.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
-if [ ! -x "$MRBC" ] || [ ! -x "$QBE" ] || [ ! -x /usr/bin/time ]; then
-  echo "mrbbc-measure: skipped (needs mrbc at $MRBC, a code generator at $QBE and /usr/bin/time)" >&2
+if [ ! -x "$MRBC" ] || ! "$CODEGEN" --check || [ ! -x /usr/bin/time ]; then
+  echo "mrbbc-measure: skipped (needs mrbc at $MRBC, a code generator and /usr/bin/time)" >&2
   exit 77
 fi
 
@@ -52,7 +52,7 @@ for rb in "$dir"/*.rb; do
   # shellcheck disable=SC2086
   "$work/lower" $LOWER_FLAGS "$work/$base.rite" > "$work/$base.ir" || { echo "$base: lowering failed" >&2; exit 1; }
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" || exit 1
-  "$QBE" "$work/$base.ssa" > "$work/$base.s" || exit 1
+  "$CODEGEN" "$work/$base.ssa" > "$work/$base.s" || exit 1
   cc -c -o "$work/$base.o" "$work/$base.s" || exit 1
   cc $wrap -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$work/count.o" "$onig_lib" -lm || exit 1
   MRBBC_GC_STATS=1 /usr/bin/time -f 'rss %M' -o "$work/$base.time" "$work/$base" > /dev/null 2> "$work/$base.err" \

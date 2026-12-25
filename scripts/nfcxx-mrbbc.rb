@@ -8,7 +8,7 @@
 # Fresh means: the executable has a stamp, NAME.stamp next to it, that the build wrote, and no file the stamp lists is newer
 # than the executable or gone. The stamp lists every input of the build: the helper's sources, the compiler's Ruby files that
 # the build actually loaded (bc2cpp, mrbc_rb, script_world, pathb-qbe-emit.rb, this file and the setup script), the runtime's
-# C files, the QBE and mrbbc_lower executables it ran, the mrbbc_lower sources, the Onigmo archive and Gemfile.lock. So an edit
+# C files, the code generator (scripts/mrbbc-codegen, tools/pathb-cg) and the mrbbc_lower executable it ran, the mrbbc_lower sources, the Onigmo archive and Gemfile.lock. So an edit
 # to the compiler, a rebuilt QBE or a new registry entry makes the helpers stale, and the check stats only the 50-odd files a
 # build reads (not the whole bc2cpp tree), which keeps it cheap on the driver's hot path. The stamp also carries a digest of
 # those files' contents and of the build's settings: the setup script compares it to skip a rebuild whose inputs are the same

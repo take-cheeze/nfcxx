@@ -10,15 +10,15 @@ require 'tmpdir'
 require 'fileutils'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
 require_relative '../../bc2cpp/tools/script_world/reference_ruby'
-require_relative '../../scripts/pathb-cg'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/naraku.sh'))
 abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
 lower = File.join(root, 'build/mrbbc/mrbbc_lower')
-qbe = ENV['QBE'] || PathbCg.path
+codegen = File.join(root, 'scripts/mrbbc-codegen')
 abort 'run scripts/setup-mrbbc.sh first' unless File.executable?(lower)
+abort 'no code generator (above)' unless system(codegen, '--check')
 uv, error, status = Open3.capture3('pkg-config', '--cflags', '--libs', 'libuv')
 abort "libuv development files are required (pkg-config libuv): #{error}" unless status.success?
 uv_flags = Shellwords.split(uv)
@@ -49,8 +49,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     check.call("emit #{name}: #{err}", result.success?)
     ssa_path = File.join(dir, "#{name}.ssa")
     File.write(ssa_path, ssa)
-    asm, err, result = Open3.capture3(qbe, ssa_path)
-    check.call("qbe #{name}: #{err}", result.success?)
+    asm, err, result = Open3.capture3(codegen, ssa_path)
+    check.call("codegen #{name}: #{err}", result.success?)
     asm_path = File.join(dir, "#{name}.s")
     File.write(asm_path, asm)
     exe = File.join(dir, name)

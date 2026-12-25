@@ -116,12 +116,117 @@ __host__ __device__ __forceinline__ int keep_index(int i) {
   return t[(i >> 2) & 3] * 7 + t[1];
 }
 
+// A matrix whose columns and components are chosen by a switch (InstantGS's vec3 and mat3), indexed by unrolled loops
+struct V3 {
+  float x, y, z;
+  __host__ __device__ __forceinline__ float &operator[](int i) { switch (i) { default: case 0: return x; case 1: return y; case 2: return z; } }
+  __host__ __device__ __forceinline__ const float &operator[](int i) const { switch (i) { default: case 0: return x; case 1: return y; case 2: return z; } }
+  __host__ __device__ __forceinline__ V3 &operator+=(const V3 &o) { x += o.x; y += o.y; z += o.z; return *this; }
+};
+struct M3 {
+  V3 c[3];
+  __host__ __device__ __forceinline__ V3 &operator[](const int i) { return c[i]; }
+  __host__ __device__ __forceinline__ const V3 &operator[](const int i) const { return c[i]; }
+};
+__host__ __device__ __forceinline__ M3 transposed(const M3 &m) {
+  M3 r;
+  #pragma unroll
+  for (int i = 0; i < 3; i++)
+    #pragma unroll
+    for (int j = 0; j < 3; j++) r[i][j] = m[j][i];
+  return r;
+}
+__host__ __device__ __forceinline__ int by_matrix(int i) {
+  M3 m;
+  #pragma unroll
+  for (int k = 0; k < 3; k++) { m[k][0] = (float)(i + k); m[k][1] = (float)(i * k); m[k][2] = (float)(k - 2 * i); }
+  M3 t = transposed(m);
+  V3 s = {0, 0, 0};
+  #pragma unroll
+  for (int k = 0; k < 3; k++) { t[k] += m[2 - k]; s += t[k]; }
+  return (int)(s.x + 2 * s.y + 3 * s.z);
+}
+// Zeroed a word at a time, with a bool in it, and written only under a condition
+struct Act { V3 scale; float inv; bool clamped; };
+__host__ __device__ __forceinline__ Act activate(int i) { return {{(float)i, (float)(i + 1), (float)(i * 2)}, (float)(i & 7), (i & 3) == 1}; }
+__host__ __device__ __forceinline__ int by_zeroed(int i) {
+  Act a{};
+  if (i & 4) a = activate(i);
+  return (int)(a.scale.x + a.scale.y * a.inv + (a.clamped ? 100.f : a.scale.z)) + (a.clamped ? 7 : 0);
+}
+// A continue in an unrolled loop over local arrays: alone, at the end of a longer arm, in both arms, and in a block
+__host__ __device__ __forceinline__ int by_continue(int i) {
+  bool live[4];
+  int word[4], sum = 0;
+  #pragma unroll
+  for (int k = 0; k < 4; k++) { live[k] = ((i >> k) & 1) != 0; word[k] = 0; if (!live[k]) continue; word[k] = i * k + 1; }
+  #pragma unroll
+  for (int k = 0; k < 4; k++) {
+    if (word[k] > 40) { sum += 1000; { continue; } } else if (!live[k]) { sum += 3; continue; }
+    if (word[k] & 1) sum += word[k]; else { sum -= word[k]; sum += 5; }
+    sum ^= k;
+  }
+  return sum;
+}
+// A continue in an arm that may also reach what follows the if
+__host__ __device__ __forceinline__ int keep_continue(int i) {
+  int word[4], sum = 0;
+  #pragma unroll
+  for (int k = 0; k < 4; k++) word[k] = i * k + 1;
+  #pragma unroll
+  for (int k = 0; k < 4; k++) {
+    if (word[k] & 1) sum += word[k]; else { sum -= word[k]; if (i & 16) continue; sum += 5; }
+    sum ^= k;
+  }
+  return sum;
+}
+// A lambda that reads local structs, called through a function that takes it
+struct Rec { unsigned word; float scale; };
+template <class F> __host__ __device__ __forceinline__ float over(const F &f, int n) { float s = 0; for (int k = 0; k < n; k++) s += f(k); return s; }
+__host__ __device__ __forceinline__ int by_lambda(int i) {
+  Rec r = {(unsigned)i * 2654435761u, 0.5f};
+  float d[3] = {(float)i, (float)(i + 3), (float)(i * i)};
+  auto f = [&](int k) { signed char b = (signed char)(r.word >> (8 * k)); return (float)b * r.scale + d[k]; };
+  return (int)(over(f, 3) * 2.f);
+}
+// One of two structs that functions return, by a condition
+__host__ __device__ __forceinline__ View view_of(int i) { View v = {{(float)i, 2.f}, i & 3}; return v; }
+__host__ __device__ __forceinline__ int by_returned(int i) {
+  const View v[2] = {(i & 1) ? view_of(i) : view_of(3), (i & 2) ? view_of(-i) : view_of(i + 1)};
+  return v[0].get(2) + 3 * v[1].get(i & 7);
+}
+// Switches on constants that are more than one case: fall through, the default in the middle, no case at all, a break in an
+// if, and a loop left from its middle
+__host__ __device__ __forceinline__ int cases(int k, int i) {
+  int r = i;
+  switch (k) { case 0: r += 1; case 1: r *= 3; break; default: r -= 7; case 2: r ^= 5; if (i & 1) break; r += 11; break; case 3: { r = -r; } }
+  switch (k) { case 7: r = 0; }
+  return r;
+}
+__host__ __device__ __forceinline__ int keep_cases(int i) {
+  int s = 0;
+  #pragma unroll
+  for (int k = 0; k < 4; k++) s = s * 5 + cases(k, i);
+  s += cases(9, i);
+  #pragma unroll
+  for (int k = 0; k < 4; k++) { if (((i >> k) & 3) == 3) break; s += k + 1; }
+  do { s += 2; if (i & 8) break; s *= 2; } while (0);
+  return s;
+}
+
 __global__ void k_by_memcpy(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_memcpy(i - 40); }
 __global__ void k_by_union(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_union(i - 40); }
 __global__ void k_by_value(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_value(i - 40); }
 __global__ void k_by_choice(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_choice(i - 40); }
 __global__ void k_by_counter(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_counter(i - 40); }
 __global__ void k_by_index(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_index(i - 40); }
+__global__ void k_by_matrix(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_matrix(i - 40); }
+__global__ void k_by_zeroed(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_zeroed(i - 40); }
+__global__ void k_by_continue(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_continue(i - 40); }
+__global__ void k_by_lambda(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_lambda(i - 40); }
+__global__ void k_by_returned(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = by_returned(i - 40); }
+__global__ void k_keep_continue(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = keep_continue(i - 40); }
+__global__ void k_keep_cases(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = keep_cases(i - 40); }
 __global__ void k_keep_rechosen(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = keep_rechosen(i - 40); }
 __global__ void k_keep_order(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = keep_order(i - 40); }
 __global__ void k_keep_wrap(int *out) { int i = threadIdx.x + blockIdx.x * blockDim.x; out[i] = keep_wrap(i - 40); }
@@ -152,6 +257,13 @@ int main() {
   k_by_choice<<<4, 64>>>(dev_out); bad += check("by_choice", by_choice, 0);
   k_by_counter<<<4, 64>>>(dev_out); bad += check("by_counter", by_counter, 0);
   k_by_index<<<4, 64>>>(dev_out); bad += check("by_index", by_index, 0);
+  k_by_matrix<<<4, 64>>>(dev_out); bad += check("by_matrix", by_matrix, 0);
+  k_by_zeroed<<<4, 64>>>(dev_out); bad += check("by_zeroed", by_zeroed, 0);
+  k_by_continue<<<4, 64>>>(dev_out); bad += check("by_continue", by_continue, 0);
+  k_by_lambda<<<4, 64>>>(dev_out); bad += check("by_lambda", by_lambda, 0);
+  k_by_returned<<<4, 64>>>(dev_out); bad += check("by_returned", by_returned, 0);
+  k_keep_continue<<<4, 64>>>(dev_out); bad += check("keep_continue", keep_continue, 0);
+  k_keep_cases<<<4, 64>>>(dev_out); bad += check("keep_cases", keep_cases, 0);
   k_keep_rechosen<<<4, 64>>>(dev_out); bad += check("keep_rechosen", keep_rechosen, 0);
   k_keep_order<<<4, 64>>>(dev_out); bad += check("keep_order", keep_order, 0);
   k_keep_wrap<<<4, 64>>>(dev_out); bad += check("keep_wrap", keep_wrap, 0);

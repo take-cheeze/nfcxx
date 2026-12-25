@@ -20,14 +20,14 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
-require_relative '../../scripts/pathb-cg'
 
 root = File.expand_path('../..', __dir__)
 dir = File.join(root, 'tests/mrbbc/gem_layers')
 rt = File.join(root, 'tests/mrbbc/runtime')
-qbe = ENV['QBE'] || PathbCg.path
+codegen = File.join(root, 'scripts/mrbbc-codegen')
 lower = File.join(root, 'build/mrbbc/mrbbc_lower')
 abort 'run scripts/setup-mrbbc.sh first' unless File.executable?(lower)
+abort 'no code generator (above)' unless system(codegen, '--check')
 onig, onig_status = Open3.capture2(File.join(rt, 'naraku.sh'))
 abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
@@ -150,7 +150,7 @@ Dir.mktmpdir('mrbbc-gem-layers') do |work|
       end
       File.write("#{base}.ir", ir)
       File.write("#{base}.ssa", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), "#{base}.ir"))
-      File.write("#{base}.s", run.call(qbe, "#{base}.ssa"))
+      File.write("#{base}.s", run.call(codegen, "#{base}.ssa"))
       run.call(cc, "#{base}.s", *runtime[name], driver, onig_lib, *extra, '-lm', '-o', base)
       unless name == 'full'
         # the program has the code of the gem parts its build keeps, and none of a removed gem's

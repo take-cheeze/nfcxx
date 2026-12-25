@@ -449,8 +449,9 @@ end
    scripts/pathb-c-emit.rb 3rd/naraku tools/common/pathb_text.hpp .github/ci-mrbbc-matrix.yml].each do |path|
   check.call("the mrbbc cross filter covers #{path}") { mrbbc_cross_matches.call(path) }
 end
-%w[.github/workflows/ci.yml scripts/ci-scope.rb Gemfile scripts/pathb-cg.rb tools/pathb-cg/main.cpp scripts/pathb-qbe-emit.rb
-   lib/ast/rb/nfcast_rb.cpp tools/qbe-as/main.c scripts/mrbbc-world-dump.rb].each do |path|
+%w[.github/workflows/ci.yml scripts/ci-scope.rb Gemfile scripts/pathb-qbe-emit.rb
+   lib/ast/rb/nfcast_rb.cpp tools/qbe-as/main.c scripts/mrbbc-world-dump.rb scripts/mrbbc-codegen scripts/pathb-cg.rb
+   tools/pathb-cg/opt.cpp].each do |path|
   check.call("the mrbbc cross filter leaves out #{path} (the host legs cover it)") do
     mrbbc_matches.call(path) && !mrbbc_cross_matches.call(path)
   end

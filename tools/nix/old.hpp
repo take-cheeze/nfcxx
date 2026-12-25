@@ -6,7 +6,7 @@
 
 struct OldOpts {
   Strs attrs, include;
-  bool exprs = false, check = false, repair = false, dryRun = false, noLink = false;
+  bool exprs = false, check = false, dryRun = false, noLink = false;
   Str link = "result", root;                                                                         // -o, --add-root
   bool eval = false, strict = false, json = false, raw = false, readWrite = false, findFile = false;   // nix-instantiate
   bool parse = false, xml = false, noLocation = false;

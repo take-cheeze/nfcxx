@@ -11,14 +11,14 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
-require_relative '../../scripts/pathb-cg'
 
 root = File.expand_path('../..', __dir__)
 dir = File.join(root, 'tests/mrbbc/native_kwargs')
 rt = File.join(root, 'tests/mrbbc/runtime')
-qbe = ENV['QBE'] || PathbCg.path
+codegen = File.join(root, 'scripts/mrbbc-codegen')
 lower = File.join(root, 'build/mrbbc/mrbbc_lower')
 abort 'run scripts/setup-mrbbc.sh first' unless File.executable?(lower)
+abort 'no code generator (above)' unless system(codegen, '--check')
 onig, onig_status = Open3.capture2(File.join(rt, 'naraku.sh'))
 abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
@@ -44,7 +44,7 @@ Dir.mktmpdir('mrbbc-native-kwargs') do |work|
     File.write("#{base}.ir", run.call(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                       "--mrbbc-value=#{value}", File.join(dir, 'app.rb')))
     File.write("#{base}.ssa", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), "#{base}.ir"))
-    File.write("#{base}.s", run.call(qbe, "#{base}.ssa"))
+    File.write("#{base}.s", run.call(codegen, "#{base}.ssa"))
     runtime = MrbbcRuntimeCache.object(cc, 'mrbrt.c', ['-std=c99', '-w', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_CONSERVATIVE=1',
                                                       '-DMRBBC_GC_THRESHOLD=1', *extra, "-I#{onig_inc}"])
     run.call(cxx, '-std=c++17', '-w', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_CONSERVATIVE=1', *extra, "-I#{onig_inc}",

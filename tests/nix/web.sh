@@ -47,5 +47,5 @@ NFCXX_NIX_STORE=$T/s1 "$TOOL" store verify --no-trust $p && echo "whole"
 echo "the end"
 # the download process ends with the command, also when that is killed; nothing of it keeps the output open
 timeout 20 "$TOOL" eval --impure --raw --expr "builtins.fetchurl $U/silent" >/dev/null 2>&1 & c=$!
-sleep 1; pkill -KILL -P $c; wait $c 2>/dev/null
+{ sleep 1; pkill -KILL -P $c; wait $c; } 2>/dev/null   # also what bash says of it, which can come before the wait
 sleep 0.3; echo "left: $(pgrep -fc "^$TOOL .*$U/silent")"

@@ -613,6 +613,8 @@ jobs:
             - "3rd/naraku"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
+            # the code generator of the lowered programs
+            - "scripts/mrbbc-codegen"
             - "scripts/pathb-cg.rb"
             - "tools/pathb-cg/**"
             - "scripts/ci-scope.rb"

@@ -361,6 +361,12 @@ void showHostStore() {
   if (hostHasStore && unshare(CLONE_NEWNS) == 0) overlayHostStore();
 }
 
+// /nix is again what the host has there, or nothing, for a program that makes a namespace of its own
+void leaveStore() {
+  const bool bad = hostHasStore ? mount("/.host-nix", "/nix", nullptr, MS_BIND | MS_REC, nullptr) : mount("tmpfs", "/nix", "tmpfs", MS_RDONLY, "size=4k");
+  if (bad) sysErr("leaving the store of the evaluation");
+  hostHasStore = false;   // nothing is to be shown beside it
+}
 Str startDir;
 void execInStore(const Strs &argv, const StrMap &env) {
   helperEnd();

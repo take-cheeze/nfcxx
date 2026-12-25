@@ -4,7 +4,7 @@
 #   - scripts/mrbbc-world-image.rb takes the image of app.rb in nfcast-rb at its entry (Game#main_loop): the boot's output
 #     is the program's, and the run stops when the entry starts;
 #   - restored, the program prints what the booted one prints from the entry on (its whole output less the boot's), and
-#     returns the same value: in nfcast-rb, and compiled (QBE) in each value layout (8 from nfcast-rb's image; 4 and 16 from
+#     returns the same value: in nfcast-rb, and compiled in each value layout (8 from nfcast-rb's image; 4 and 16 from
 #     the image the compiled program lowered with --world-enter takes, and 8 that way too, which is the same image), also
 #     under GC stress (MRBBC_GC_THRESHOLD=1, the restore and the entry collecting at every allocation), and with the image
 #     linked into the program (--embed; MRBBC_WORLD_RESTORE=0 runs the boot instead);
@@ -15,14 +15,14 @@
 #   - a world an image cannot hold is refused when it is taken (status 3, the reason on stderr, no image): refuse/*.rb, each
 #     with its reason in its first line; an entry never called gives no image (status 1); a --sym-ids program is refused;
 #   - the startup of heavy.rb (a boot that computes tables) booted and restored, which it prints.
-# Exit 77 (skip) without mrbc_rb (Prism; run under bundle exec) or the mruby tool.
+# Exit 77 (skip) without mrbc_rb (Prism; run under bundle exec), a code generator or the mruby tool.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 MRBC=${MRBC:-$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb}
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
-QBE=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
-if [ ! -x "$MRBC" ] || [ ! -x "$QBE" ] || [ ! -x "$root/build/mruby-tool/bin/mruby" ]; then
-  echo "mrbbc-world-image: skipped (needs mrbc_rb, a code generator at $QBE and the mruby tool)"
+CODEGEN=$root/scripts/mrbbc-codegen
+if [ ! -x "$MRBC" ] || ! "$CODEGEN" --check || [ ! -x "$root/build/mruby-tool/bin/mruby" ]; then
+  echo "mrbbc-world-image: skipped (needs mrbc_rb, a code generator and the mruby tool)"
   exit 77
 fi
 export MRBC
@@ -53,11 +53,11 @@ for v in 8 4 16; do
   cc -std=c99 -O1 -Wall -Wextra -Werror -DMRBBC_VALUE=$v -I"$onig_inc" -c -o "$work/rt$v.o" "$rt/mrbrt.c" || exit 1
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=$v -c -o "$work/driver$v.o" "$rt/driver.c" || exit 1
 done
-# program IR V OUT [OBJ...]: the IR compiled (QBE) and linked with the runtime of layout V (and the objects OBJ)
+# program IR V OUT [OBJ...]: the IR compiled and linked with the runtime of layout V (and the objects OBJ)
 program() {
   local ir=$1 v=$2 out=$3
   shift 3
-  "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$ir" > "$out.ssa" && "$QBE" "$out.ssa" > "$out.s" &&
+  "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$ir" > "$out.ssa" && "$CODEGEN" "$out.ssa" > "$out.s" &&
     cc -o "$out" "$out.s" "$work/rt$v.o" "$work/driver$v.o" "$@" "$onig_lib" -lm
 }
 # lowered RB V OUT [FLAGS...]: RB lowered for layout V

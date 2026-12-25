@@ -103,11 +103,11 @@ NfcxxMrbbc::HELPERS.each_key do |name|
   exe = NfcxxMrbbc.exe_path(name)
   inputs = NfcxxMrbbc.stamp_inputs(exe)
   next unless inputs && NfcxxMrbbc.fresh?(name)
-  qbe = NfcxxMrbbc.stamp_name(ENV.fetch("QBE", File.join(root, "build/pathb-cg/pathb-cg")))
+  codegen = NfcxxMrbbc.stamp_name(ENV.fetch("QBE", File.join(root, "tools/pathb-cg/main.cpp")))
   missing = NfcxxMrbbc.sources(name) + %w[scripts/nfcxx-mrbbc.rb scripts/setup-mrbbc-scripts.rb bc2cpp/tools/bc2cpp/bc2cpp.rb
                                            bc2cpp/tools/script_world/mrbbc_build.rb scripts/pathb-qbe-emit.rb
                                            tests/mrbbc/runtime/mrbrt.c build/mrbbc/mrbbc_lower tools/mrbbc/mrb_lower.cpp
-                                           Gemfile.lock] + [qbe] - inputs
+                                           Gemfile.lock scripts/mrbbc-codegen] + [codegen] - inputs
   expect("#{name}: stamp lists the build's inputs", missing.empty?, "missing #{missing.inspect}")
   tool = inputs.find { |path| path.start_with?("bc2cpp/tools/bc2cpp/") && path != "bc2cpp/tools/bc2cpp/bc2cpp.rb" }
   unread = Dir.glob("bc2cpp/tools/bc2cpp/*.rb", base: root).sort.find { |path| !inputs.include?(path) }
@@ -119,14 +119,14 @@ NfcxxMrbbc::HELPERS.each_key do |name|
       FileUtils.cp(File.join(root, path), dest, preserve: true)
     end
     (inputs + [unread]).each(&copy)
-    copied_qbe = qbe.start_with?("/") ? nil : File.join(tree, qbe)
+    copied_codegen = codegen.start_with?("/") ? nil : File.join(tree, codegen)
     texe = File.join(tree, "build/mrbbc-scripts", name)
     FileUtils.mkdir_p(File.dirname(texe))
     FileUtils.cp(exe, texe, preserve: true)
     FileUtils.cp(NfcxxMrbbc.stamp_path(exe), NfcxxMrbbc.stamp_path(texe), preserve: true)
     agree("#{name}: untouched", tree, texe, true)
     later = File.mtime(texe) + 1
-    [["a bc2cpp tool source (#{tool})", File.join(tree, tool), false], ["the QBE executable", copied_qbe, false],
+    [["a bc2cpp tool source (#{tool})", File.join(tree, tool), false], ["the code generator", copied_codegen, false],
      ["a bc2cpp file the build did not read (#{unread})", unread && File.join(tree, unread), true]].each do |label, path, want|
       next unless path
       old = File.mtime(path)

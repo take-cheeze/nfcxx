@@ -16,7 +16,7 @@ require 'optparse'
 require_relative 'nfcxx-mrbbc-build'
 
 # a superset of what any helper's build reads (the stamp has the exact list): the cache key of build/mrbbc-scripts in CI
-CACHE_KEY_FILES = %w[bc2cpp/tools/bc2cpp/**/*.rb bc2cpp/tools/mrbc_rb/**/*.rb bc2cpp/tools/script_world/*.rb tools/mrbbc/*
+CACHE_KEY_FILES = %w[bc2cpp/tools/bc2cpp/**/*.rb bc2cpp/tools/mrbc_rb/**/*.rb bc2cpp/tools/script_world/*.rb tools/mrbbc/* tools/pathb-cg/* scripts/mrbbc-codegen
                      tests/mrbbc/runtime/*.{c,h,inc} tests/mrbbc/runtime/naraku.sh scripts/nfcxx-mrbbc.rb scripts/nfcxx-mrbbc-build.rb
                      scripts/setup-mrbbc-scripts.rb scripts/setup-mrbbc-scripts.sh scripts/setup-mrbbc.sh scripts/pathb-*.rb tools/pathb-cg/*
                      Gemfile.lock].freeze
