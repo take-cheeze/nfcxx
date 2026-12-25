@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The proved arithmetic (lean/Arith): polynomials in symbolic sizes, the range of an integer accumulator, the passes of a
-# loop, the places of tensors in memory, chains of reshapes and transposes, equal values of two graphs, and layers whose
-# constants were folded into the weights.
+# loop, the places of tensors in memory, chains of reshapes and transposes, equal values of two graphs, layers whose
+# constants were folded into the weights, and how far apart two networks can be.
 #
 # Lean's kernel checks the proofs. The answers to cases.txt are computed by Lean's own build of the definitions
 # (proved_arith) and by nfcxx's: LeanPathB -> lean_lower -> QBE, and -> C with and without threads, each through both
@@ -29,7 +29,8 @@ theorems="add_correct sub_correct mul_correct divide_correct equal_correct nonne
   plan_handover plan_apart arena_bounds View.fold_correct Requant.rnd_spec
   Requant.rnd_unique Requant.fl_float Requant.fl_nearest Requant.fl_even Requant.fl_error Requant.product_error
   Requant.differ_iff Requant.within_one_iff Graph.same_value
-  Affine.near_correct"
+  Affine.near_correct Affine.layer_holds Affine.floorAt_holds Affine.ceilAt_holds Affine.negate_holds
+  Affine.add_holds Affine.join_holds Affine.max_holds Affine.mean_holds Affine.within_holds"
 { echo "import Arith"; for t in $theorems; do echo "#print axioms Nfcxx.Arith.$t"; done; } > "$work/Axioms.lean"
 if ! (cd "$root/lean" && lake env lean "$work/Axioms.lean") > "$work/axioms" 2>&1 ||
    sed 's/propext\|Classical.choice\|Quot.sound//g' "$work/axioms" |
