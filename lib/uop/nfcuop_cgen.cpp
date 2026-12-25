@@ -13,13 +13,18 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "nfcuop_arena.hpp"
+#include "nfcuop_cuda.hpp"
 #include "nfcuop_opencl.hpp"
 
 namespace nfcuop {
@@ -141,11 +146,76 @@ struct KGen {
   std::vector<std::string> stmts;
   int tmp = 0;
   const char* type = "int64_t";   // the index type (int32_t in Hexagon programs)
-  std::string bind(const std::string& e) {
+  std::string bind(const std::string& e) { return bind(type, e); }
+  // CUDA programs (share): equal expressions share a temporary, and every load is one, guarded by the conditions of the Pads
+  // around it. The taps of a stencil, and the elements a thread computes, then load each element once, and no arithmetic sits
+  // in a branch. For equal indices to be equal text, an index is a base plus a constant (affine), and a base may be known to be
+  // a multiple of something (multiple), which makes / and % of it constants.
+  bool share = false;
+  int loads = 0;
+  std::unordered_map<std::string, std::string> seen;
+  std::unordered_map<std::string, std::pair<std::string, int64_t>> affine;
+  std::unordered_map<std::string, int64_t> multiple;
+  std::vector<std::pair<std::string, std::string>> conds;    // (condition, base of the index it checks): the Pads around the node
+  std::vector<std::pair<std::string, std::string>> inside;   // the same for the element being computed, when it may lie outside
+  std::string bind(const std::string& t, const std::string& e) {
     if (atomic(e)) return e;
+    if (share) {
+      auto it = seen.find(t + " " + e);
+      if (it != seen.end()) return it->second;
+    }
     std::string n = "t" + std::to_string(tmp++);
-    stmts.push_back(std::string("const ") + type + " " + n + " = " + e + ";");
+    stmts.push_back("const " + t + " " + n + " = " + e + ";");
+    if (share) seen[t + " " + e] = n;
     return n;
+  }
+  std::pair<std::string, int64_t> split(const std::string& e) const {
+    auto it = affine.find(e);
+    return it == affine.end() ? std::make_pair(e, int64_t{0}) : it->second;
+  }
+  std::string add(const std::string& e, int64_t c) {
+    const auto [base, k0] = split(e);
+    const int64_t k = k0 + c;
+    if (k == 0) return base;
+    if (base == "0") return std::to_string(k);
+    const std::string n = bind("(" + base + (k < 0 ? " - " : " + ") + std::to_string(k < 0 ? -k : k) + ")");
+    affine[n] = {base, k};
+    return n;
+  }
+  std::string div(const std::string& e, int64_t d) {
+    if (d == 1) return e;
+    const auto [base, k] = split(e);
+    auto m = multiple.find(base);
+    if (m == multiple.end() || m->second % d) return bind("(" + e + " / " + std::to_string(d) + ")");
+    const std::string q = bind("(" + base + " / " + std::to_string(d) + ")");
+    multiple[q] = m->second / d;
+    return add(q, k >= 0 ? k / d : -((-k + d - 1) / d));   // floor: an index below 0 is guarded
+  }
+  std::string mod(const std::string& e, int64_t d) {
+    const auto [base, k] = split(e);
+    auto m = multiple.find(base);
+    if (m == multiple.end() || m->second % d) return bind("(" + e + " % " + std::to_string(d) + ")");
+    return std::to_string((k % d + d) % d);
+  }
+  // the condition that index e lies in [0, n)
+  std::string within(const std::string& e, int64_t n) {
+    const std::string u = std::string(type) == "int32_t" ? "uint32_t" : "uint64_t";
+    return bind("bool", "(" + u + ")" + e + " < " + std::to_string(n) + "u");
+  }
+  std::string load(DType dt, const std::string& e) {
+    if (!share) return e;
+    std::vector<std::string> all;
+    for (const auto& c : conds) if (std::find(all.begin(), all.end(), c.first) == all.end()) all.push_back(c.first);
+    for (const auto& c : inside)   // a Pad's condition on the same base keeps the address inside the buffer already
+      if (std::none_of(conds.begin(), conds.end(), [&](const auto& p) { return p.second == c.second; })) all.push_back(c.first);
+    std::sort(all.begin(), all.end());
+    std::string cond;
+    for (const std::string& c : all) cond += (cond.empty() ? "" : " && ") + c;
+    const std::string T = ctype(dt);
+    const size_t before = stmts.size();
+    const std::string v = bind(T, cond.empty() ? e : "(" + cond + ") ? " + e + " : (" + T + ")0");
+    loads += stmts.size() > before;
+    return v;
   }
 };
 
@@ -515,6 +585,9 @@ class Renderer {
       : dyn_requested_(dynamic_allowed), profile_(profile), hex_(hexagon), ix_(hexagon ? "int32_t" : "int64_t"), cl_(opencl), xmx_(xmx) {}
   CProgram run(const std::vector<const UOp*>& roots);
   OpenCLProgram take_opencl() { return std::move(cl_prog_); }
+  // CUDA (render_cuda) goes the way of an OpenCL program without XMX, with its own kernels (cuda_kernel)
+  void set_cuda() { cuda_ = true; }
+  CudaProgram take_cuda() { return std::move(cuda_prog_); }
 
  private:
   std::vector<const UOp*> order_;
@@ -549,11 +622,12 @@ class Renderer {
   std::string elem(const UOp* n, const Idx& idx, KGen& g);
   std::string elem_op(const UOp* n, const Idx& idx, KGen& g);
   std::string movement(const UOp* n, const Idx& idx, KGen& g);
+  std::optional<double> at_zero(const UOp* x) const;
   Idx src_index(const UOp* n, const Idx& idx, KGen& g, std::string* pad_cond);
   std::string cast(const UOp* n, const std::string& a);
   void kernel(const UOp* n, const std::string& out, const char* ctype_name);
   void point(const UOp* n, const std::string& out, const Idx& idx, const std::vector<Dim>& dn, int depth);
-  KGen kgen() const { KGen g; g.type = ix_; return g; }
+  KGen kgen() const { KGen g; g.type = ix_; g.share = cuda_; return g; }
   // Hexagon vectors: `coef` says, for each dimension of n, whether its index advances with the lane (1) or not (0).
   VExpr vexpr(const UOp* n, const Idx& idx, const std::vector<int>& coef, KGen& g);
   VExpr vexpr_op(const UOp* n, const Idx& idx, const std::vector<int>& coef, KGen& g);
@@ -562,6 +636,34 @@ class Renderer {
   // OpenCL (render_opencl): each loop nest is a __kernel; used_ collects the buffers the kernel being generated names.
   bool cl_;
   bool xmx_;
+  bool cuda_ = false;
+  CudaProgram cuda_prog_;
+  std::vector<std::vector<const UOp*>> cuda_groups_;   // the kernels in order: a stored node, or elementwise nodes fused into one
+  std::unordered_set<const UOp*> unstored_;            // nodes only their own kernel reads: a value in it, no buffer
+  bool light(const UOp* u) const;
+  void cuda_half(const std::vector<const UOp*>& roots, const std::unordered_set<const UOp*>& is_root);
+  void cuda_group(const std::unordered_set<const UOp*>& is_root);
+  void cuda_kernel(const std::vector<const UOp*>& group);
+  void cuda_elementwise(const std::vector<const UOp*>& group);
+  std::string cuda_store(const UOp* m, const Idx& idx, const std::string& v, KGen& g, const std::string& cond = "");
+  void cuda_emit(const std::string& label, const std::string& body, int64_t blocks, int threads = 256);
+  void cuda_through(const std::vector<const UOp*>& roots);
+  std::unordered_map<const UOp*, const UOp*> through_;   // a node stored straight into an output that only moves its elements
+  std::string through_index(const UOp* x, const Idx& idx, KGen& g) const;
+  // A stage: elementwise nodes that one other kernel reads, at constant offsets in the last two axes. That kernel computes them
+  // first, for its block's elements and the ones around them, in the block's shared memory.
+  struct Stage {
+    std::vector<const UOp*> nodes;
+    int64_t lo[2] = {0, 0}, hi[2] = {0, 0};   // how far the kernel reads below and above its own element
+  };
+  std::unordered_map<const UOp*, Stage> stage_of_;       // the first node of a kernel's group -> its stage
+  struct Shared { std::string name, cell; std::string base[2]; int64_t at[2], pitch; const Shape* shape; };
+  std::unordered_map<const UOp*, Shared> shared_;        // while a kernel is generated: its stage's nodes in shared memory
+  std::function<void(const UOp*, const Idx&, KGen&)> probe_;   // set: elem() reports the stored nodes it would load
+  void cuda_stages();
+  std::unordered_set<const UOp*> root_, staged_;         // the outputs; the stages' nodes their kernels read
+  void cuda_finish(const std::vector<const UOp*>& temps, const ArenaPlan& plan, const std::vector<std::pair<const UOp*, int>>& dup,
+                   const std::unordered_map<const UOp*, int>& out_slot);
   MatmulPrecision mm_prec_ = MatmulPrecision::TF32;   // the operands' precision on DPAS
  public:
   void set_matmul_precision(MatmulPrecision p) { mm_prec_ = p; }
@@ -692,13 +794,69 @@ std::string Renderer::elem(const UOp* n, const Idx& idx, KGen& g) {
     auto lv = local_.find(n);
     if (lv != local_.end()) return lv->second;
   }
+  if (probe_ && real_.count(n)) {
+    probe_(n, idx, g);
+    return "0";
+  }
+  auto sm = shared_.find(n);
+  if (sm != shared_.end()) {   // in the block's shared memory, where an element outside the tensor is 0
+    const Shared& s = sm->second;
+    const size_t r = idx.size();
+    int64_t at = 0;
+    const auto saved = g.conds;
+    for (int k = 0; k < 2; k++) {
+      const std::string& e = idx[r - 2 + static_cast<size_t>(k)];
+      at += (g.split(e).second + s.at[k]) * (k == 0 ? s.pitch : 1);
+      const std::string in = g.within(e, (*s.shape)[r - 2 + static_cast<size_t>(k)]);
+      g.conds.erase(std::remove_if(g.conds.begin(), g.conds.end(), [&](const auto& c) { return c.first == in; }), g.conds.end());
+    }
+    const auto inside = std::exchange(g.inside, {});
+    const std::string v = g.load(n->dtype, s.name + "[" + s.cell + (at < 0 ? " - " : " + ") + std::to_string(at < 0 ? -at : at) + "]");
+    g.inside = inside;
+    g.conds = saved;
+    return v;
+  }
   if (real_.count(n)) {
     last_read_[n] = cur_kernel_;   // kernels are generated in order, so this is the last one that reads n
     used_.insert(buf_.at(n));
     if (half_.count(n)) return "nfc_ld16(((__global ushort*)" + buf_.at(n) + ")[" + flat(idx, dims(n)) + "])";   // not expected: only products read it
-    return buf_.at(n) + "[" + flat(idx, dims(n)) + "]";
+    return g.load(n->dtype, buf_.at(n) + "[" + flat(idx, dims(n)) + "]");
   }
-  return elem_op(n, idx, g);
+  const std::string e = elem_op(n, idx, g);
+  if (g.share && n->op != Op::Const && n->op != Op::Var && uses_.at(n) > 1) return g.bind(ctype(n->dtype), e);
+  return e;
+}
+
+// The indices of an element in shape b from its indices in shape a, both with the same elements in row-major order.
+static Idx regroup(const Shape& a, const Idx& idx, const Shape& b, KGen& g) {
+  Idx s(b.size(), "0");
+  size_t i = 0, j = 0;
+  while (i < a.size() || j < b.size()) {
+    std::vector<size_t> ga, gb;   // dimensions above 1 with equal products
+    int64_t pa = 1, pb = 1;
+    do {
+      if (pa <= pb && i < a.size()) { if (a[i] > 1) ga.push_back(i); pa *= a[i++]; }
+      else if (j < b.size()) { if (b[j] > 1) gb.push_back(j); pb *= b[j++]; }
+      else if (i < a.size()) { if (a[i] > 1) ga.push_back(i); pa *= a[i++]; }
+      else break;
+    } while (pa != pb);
+    if (gb.empty()) continue;
+    std::string f;
+    int64_t st = 1;
+    for (size_t k = ga.size(); k-- > 0;) {
+      const std::string t = st == 1 ? idx[ga[k]] : "(" + idx[ga[k]] + ") * " + std::to_string(st);
+      f = f.empty() ? t : t + " + " + f;
+      st *= a[ga[k]];
+    }
+    if (ga.size() > 1) f = g.bind("(" + f + ")");
+    st = 1;
+    for (size_t k = gb.size(); k-- > 0;) {
+      const std::string q = g.div(f, st);
+      s[gb[k]] = k > 0 ? g.mod(q, b[gb[k]]) : q;
+      st *= b[gb[k]];
+    }
+  }
+  return s;
 }
 
 // The index of n's source at index `idx` of n (a movement op). For Pad, *pad_cond is the C condition that the index is inside the
@@ -707,6 +865,11 @@ Idx Renderer::src_index(const UOp* n, const Idx& idx, KGen& g, std::string* pad_
   const UOp* src = n->src[0];
   const size_t r = src->shape.size();
   Idx s(r, "0");
+  if (g.share && n->op == Op::Reshape) return regroup(n->shape, idx, src->shape, g);
+  if (g.share && (n->op == Op::Shrink || n->op == Op::Pad)) {
+    for (size_t k = 0; k < r; k++) s[k] = src->shape[k] == 1 && n->op == Op::Shrink ? "0" : g.add(idx[k], n->op == Op::Pad ? -n->arg[k] : n->arg[k]);
+    return s;
+  }
   switch (n->op) {
     case Op::Reshape: {
       const std::vector<Dim> dn = dims(n), ds = dims(src);
@@ -800,9 +963,58 @@ Idx Renderer::src_index(const UOp* n, const Idx& idx, KGen& g, std::string* pad_
   return s;
 }
 
+// The value of x when everything it loads is 0, for a few operations that keep zeros (none when it is not known).
+std::optional<double> Renderer::at_zero(const UOp* x) const {
+  if (local_.count(x)) return std::nullopt;
+  if (real_.count(x) || x->op == Op::Var) return 0.0;
+  if (x->op == Op::Const) return is_float(x->dtype) ? x->value.f : static_cast<double>(x->value.i);
+  if (is_movement(x->op)) return x->op == Op::Pad && at_zero(x->src[0]) != 0.0 ? std::nullopt : at_zero(x->src[0]);
+  std::vector<double> v;
+  for (const UOp* s : x->src) {
+    const std::optional<double> z = at_zero(s);
+    if (!z || !std::isfinite(*z)) return std::nullopt;
+    v.push_back(*z);
+  }
+  switch (x->op) {
+    case Op::Add: return v[0] + v[1];
+    case Op::Sub: return v[0] - v[1];
+    case Op::Mul: return v[0] * v[1];
+    case Op::Cast: if (v[0] == 0) return x->dtype == DType::Float32 || x->dtype == DType::Float64 ? v[0] : 0.0; break;
+    case Op::And: if (v[0] == 0 || v[1] == 0) return 0.0; break;
+    default: break;
+  }
+  return std::nullopt;
+}
+
 std::string Renderer::movement(const UOp* n, const Idx& idx, KGen& g) {
   std::string cond;
   const Idx s = src_index(n, idx, g, &cond);
+  if (n->op == Op::Pad && g.share) {
+    const size_t outer = g.conds.size();
+    std::string own;
+    for (size_t k = 0; k < idx.size(); k++) {
+      if (n->arg[k] == 0 && n->arg[idx.size() + k] == 0) continue;
+      // A shifted copy (the Pad of a Shrink) is 0 where the element it would load is outside the Shrink's source: said of that
+      // element, the condition is the same for every tap that loads it.
+      std::string at = s[k];
+      int64_t size = n->src[0]->shape[k];
+      const UOp* cut = n->src[0];
+      if (cut->op == Op::Shrink && !real_.count(cut) &&
+          ((n->arg[k] == 0 && cut->arg[k] + size == cut->src[0]->shape[k]) || (n->arg[idx.size() + k] == 0 && cut->arg[k] == 0))) {
+        at = g.add(at, cut->arg[k]);
+        size = cut->src[0]->shape[k];
+      }
+      const std::string in = g.within(at, size);
+      g.conds.push_back({in, g.split(at).first});
+      own += (own.empty() ? "" : " && ") + in;
+    }
+    const std::string v = elem(n->src[0], s, g);
+    g.conds.resize(outer);
+    // outside, the loads give 0: when what is computed from them is then 0 too, there is nothing to choose
+    const std::optional<double> z = at_zero(n->src[0]);
+    if (own.empty() || (z && *z == 0 && !std::signbit(*z))) return v;
+    return "((" + own + ") ? " + v + " : " + lit(Scalar::from_int(n->dtype, 0)) + ")";
+  }
   if (n->op == Op::Pad) return "((" + cond + ") ? " + elem(n->src[0], s, g) + " : " + lit(Scalar::from_int(n->dtype, 0)) + ")";
   return elem(n->src[0], s, g);
 }
@@ -814,8 +1026,8 @@ std::string Renderer::elem_op(const UOp* n, const Idx& idx, KGen& g) {
   if (n->op == Op::Var) {
     const std::string in = "in_" + std::to_string(in_index_.at(n->name));
     used_.insert(in);
-    if (half_.count(n)) return "nfc_ld16(((__global const ushort*)" + in + ")[" + flat(idx, dims(n)) + "])";   // a half input
-    return in + "[" + flat(idx, dims(n)) + "]";
+    if (half_.count(n)) return g.load(n->dtype, std::string(cuda_ ? "nfc_ld16(((const __half*)" : "nfc_ld16(((__global const ushort*)") + in + ")[" + flat(idx, dims(n)) + "])");   // a half input
+    return g.load(n->dtype, in + "[" + flat(idx, dims(n)) + "]");
   }
   if (is_movement(n->op)) return movement(n, idx, g);
   if (is_reduce(n->op)) throw Error("render_c: a reduction must be materialized");
@@ -832,6 +1044,7 @@ std::string Renderer::elem_op(const UOp* n, const Idx& idx, KGen& g) {
       const char* f = libm_name(n->op);
       if (cl_) {   // OpenCL C: rint for nearbyint; a Float32 op in float (sqrt correctly rounded: -cl-fp32-correctly-rounded-divide-sqrt)
         if (n->op == Op::Round) f = "rint";
+        if (cuda_ && dt == DType::Float32) return "((float)" + std::string(f) + "f((float)(" + S(0) + ")))";
         if (dt == DType::Float32) return "((float)" + std::string(f) + "((float)(" + S(0) + ")))";
       }
       return "((" + T + ")" + f + "((double)(" + S(0) + ")))";  // in double, rounded, like the interpreter
@@ -1010,7 +1223,7 @@ void Renderer::point(const UOp* n, const std::string& out, const Idx& idx, const
   std::ostringstream& o = body_;
   auto pad = [&](int d) { return std::string(static_cast<size_t>(d) * 2, ' '); };
   const bool h = half_.count(n) > 0 || half_copy_.count(n) > 0;   // stored in 16 bits
-  const std::string store = h ? "((__global ushort*)" + out + ")[" + flat(idx, dn) + "]" : out + "[" + flat(idx, dn) + "]";
+  const std::string store = h ? std::string(cuda_ ? "((__half*)" : "((__global ushort*)") + out + ")[" + flat(idx, dn) + "]" : out + "[" + flat(idx, dn) + "]";
   auto put = [&](const std::string& v) { return h ? "nfc_st16(" + v + ")" : v; };
   if (!is_reduce(n->op)) {
     KGen g = kgen();
@@ -2078,6 +2291,569 @@ void Renderer::cl_finish(const std::vector<const UOp*>& temps, const ArenaPlan& 
   for (const auto& d : dup) cl_prog_.copies.push_back({out_slot.at(d.first), d.second});
 }
 
+// ---- CUDA ----
+
+// The inputs and outputs in 16 bits (CudaOptions): any kernel converts them as it loads or stores them.
+void Renderer::cuda_half(const std::vector<const UOp*>& roots, const std::unordered_set<const UOp*>& is_root) {
+  for (const std::string& name : half_in_) {
+    auto it = in_index_.find(name);
+    if (it == in_index_.end()) throw Error("render_cuda: half input " + name + " is not an input");
+    if (inputs_[static_cast<size_t>(it->second)].dtype != DType::Float32) throw Error("render_cuda: half input " + name + " is not Float32");
+    inputs_[static_cast<size_t>(it->second)].half = 'h';
+  }
+  for (const UOp* u : order_)
+    if (u->op == Op::Var && half_in_.count(u->name)) {
+      if (is_root.count(u)) throw Error("render_cuda: half input " + u->name + " is also an output");
+      half_.insert(u);
+    }
+  for (int i : half_out_) {
+    if (i < 0 || i >= static_cast<int>(roots.size())) throw Error("render_cuda: half output " + std::to_string(i) + " is not an output");
+    const UOp* r = roots[static_cast<size_t>(i)];
+    if (r->dtype != DType::Float32 || r->op == Op::Var || r->op == Op::Const || uses_.at(r) > 1)
+      throw Error("render_cuda: half output " + std::to_string(i) + " must be a computed Float32 output that nothing else reads, given once");
+    half_.insert(r);
+  }
+}
+
+// Whether u is computed again where it is read rather than stored: at most 8 operations on at most 2 loads. A load of the stored
+// value would cost as much as one of its operands, and storing it a pass over memory.
+bool Renderer::light(const UOp* u) const {
+  int ops = 0, loads = 0;
+  std::unordered_set<const UOp*> seen;
+  std::vector<const UOp*> stack{u};
+  while (!stack.empty()) {
+    const UOp* x = stack.back();
+    stack.pop_back();
+    if (!seen.insert(x).second || x->op == Op::Const) continue;
+    if (real_.count(x) || x->op == Op::Var) {
+      if (++loads > 2) return false;
+      continue;
+    }
+    if (!is_movement(x->op) && ++ops > 8) return false;
+    stack.insert(stack.end(), x->src.begin(), x->src.end());
+  }
+  return true;
+}
+
+// The kernels in order. Elementwise nodes of one shape that read each other, or a common buffer, at their own element are one
+// kernel: the shared values stay in registers, and only what another kernel reads is stored. A node's level is the number of
+// kernels that must run before its own; reading a node at another index (through a movement op) or a reduction puts it after
+// that node's kernel, so the nodes of one level never wait for each other and a group of them has no cycle.
+void Renderer::cuda_group(const std::unordered_set<const UOp*>& is_root) {
+  struct Reads { std::unordered_set<const UOp*> same, other; };
+  std::unordered_map<const UOp*, Reads> reads;
+  std::unordered_map<const UOp*, int> level;
+  std::vector<const UOp*> nodes;   // the stored nodes with a kernel
+  auto fusible = [&](const UOp* u) { return is_alu(u->op) && !rowfuse_.count(u); };
+  for (const UOp* n : order_) {
+    if (!real_.count(n)) continue;
+    Reads& r = reads[n];
+    std::set<std::pair<const UOp*, bool>> seen;
+    std::vector<std::pair<const UOp*, bool>> stack;   // (node, read at n's own index)
+    for (const UOp* s : n->src) stack.push_back({s, is_alu(n->op) && s->shape == n->shape});
+    if (n->op == Op::Var) r.other.insert(n);          // an input given as an output: a copy
+    while (!stack.empty()) {
+      const auto [x, same] = stack.back();
+      stack.pop_back();
+      if (!seen.insert({x, same}).second) continue;
+      if (real_.count(x) || x->op == Op::Var || x->op == Op::Const) {
+        if (x->op != Op::Const) (same ? r.same : r.other).insert(x);
+        continue;
+      }
+      for (const UOp* s : x->src) stack.push_back({s, same && is_alu(x->op) && s->shape == x->shape});
+    }
+    int l = 1;
+    auto of = [&](const UOp* x) { auto it = level.find(x); return it == level.end() || x == n ? 0 : it->second; };   // an input: 0
+    for (const UOp* x : r.other) l = std::max(l, of(x) + 1);
+    for (const UOp* x : r.same) l = std::max(l, of(x) + (fusible(n) && fusible(x) ? 0 : 1));
+    level[n] = l;
+    nodes.push_back(n);
+  }
+  std::unordered_map<const UOp*, const UOp*> up;
+  std::function<const UOp*(const UOp*)> find = [&](const UOp* x) {
+    auto it = up.find(x);
+    if (it == up.end() || it->second == x) return x;
+    return it->second = find(it->second);
+  };
+  std::map<std::tuple<int, Shape, const UOp*>, const UOp*> reader;   // (level, shape, buffer) -> a node that reads it at its element
+  for (const UOp* n : nodes) {
+    if (!fusible(n)) continue;
+    for (const UOp* x : reads[n].same)
+      if (level.count(x) && level[x] == level[n] && x != n) up[find(n)] = find(x);
+    for (const auto* set : {&reads[n].same, &reads[n].other})
+      for (const UOp* x : *set) {
+        auto ins = reader.insert({{level[n], n->shape, x}, n});
+        if (!ins.second && find(n) != find(ins.first->second)) up[find(n)] = find(ins.first->second);
+      }
+  }
+  std::map<int, std::vector<const UOp*>> firsts;
+  std::unordered_map<const UOp*, std::vector<const UOp*>> members;
+  for (const UOp* n : nodes) {
+    if (fused_.count(n)) {   // a row kernel's reduction
+      unstored_.insert(n);
+      continue;
+    }
+    std::vector<const UOp*>& m = members[find(n)];
+    if (m.empty()) firsts[level[n]].push_back(find(n));
+    m.push_back(n);
+  }
+  for (const auto& kv : firsts) for (const UOp* f : kv.second) cuda_groups_.push_back(members[f]);
+  std::unordered_set<const UOp*> outside;   // read by another kernel
+  for (const UOp* n : nodes) {
+    for (const UOp* x : reads[n].other) outside.insert(x);
+    for (const UOp* x : reads[n].same) if (find(x) != find(n)) outside.insert(x);
+  }
+  for (const auto& g : cuda_groups_)
+    for (const UOp* n : g) if (!is_root.count(n) && !outside.count(n)) unstored_.insert(n);   // stored through an output, or a value
+  cuda_stages();
+}
+
+// An output that is a Reshape or Permute of a node nothing else moves: the node's kernel stores its elements at their places in
+// the output, and the output has no kernel of its own.
+void Renderer::cuda_through(const std::vector<const UOp*>& roots) {
+  const std::unordered_set<const UOp*> is_root(roots.begin(), roots.end());
+  for (const UOp* r : is_root) {
+    const UOp* x = r;
+    while ((x->op == Op::Reshape || x->op == Op::Permute) && (x == r || (!is_root.count(x) && uses_.at(x) == 1))) x = x->src[0];
+    if (x == r || x->op == Op::Var || x->op == Op::Const || is_root.count(x) || through_.count(x) || uses_.at(r) > std::count(roots.begin(), roots.end(), r)) continue;
+    for (const UOp* y = r; y != x; y = y->src[0]) real_.erase(y);
+    real_.insert(x);
+    through_[x] = r;
+  }
+}
+
+// The flat index in the output through_[x] of the element of x at idx.
+std::string Renderer::through_index(const UOp* x, const Idx& idx, KGen& g) const {
+  std::vector<const UOp*> path;
+  for (const UOp* y = through_.at(x); y != x; y = y->src[0]) path.push_back(y);
+  Idx at = idx;
+  for (size_t k = path.size(); k-- > 0;) {
+    const UOp* y = path[k];
+    if (y->op == Op::Reshape) {
+      at = regroup(y->src[0]->shape, at, y->shape, g);
+    } else {
+      Idx to(at.size());
+      for (size_t d = 0; d < at.size(); d++) to[d] = at[static_cast<size_t>(y->arg[d])];
+      at = to;
+    }
+  }
+  return flat(at, dims(through_.at(x)));
+}
+
+namespace {
+constexpr int64_t kStageRows = 32, kStageCols = 32, kRun = 8;   // a block computes 32 x 32 elements of a stage, a thread 8 rows
+}
+
+// Finds the stages: of the kernels that read a group's stored nodes there is one, of the same shape, and it reads them at
+// constant offsets of at most 4 in the last two axes and none in the others.
+void Renderer::cuda_stages() {
+  std::unordered_map<const UOp*, size_t> group_of;
+  for (size_t i = 0; i < cuda_groups_.size(); i++) for (const UOp* n : cuda_groups_[i]) group_of[n] = i;
+  auto plain = [&](const std::vector<const UOp*>& g) { return is_alu(g[0]->op) && !rowfuse_.count(g[0]); };
+  struct Read { bool constant = true; int64_t lo[2] = {0, 0}, hi[2] = {0, 0}; };
+  std::vector<std::map<size_t, Read>> reads(cuda_groups_.size());   // a kernel -> how it reads the others
+  std::vector<std::set<size_t>> readers(cuda_groups_.size());
+  for (size_t i = 0; i < cuda_groups_.size(); i++) {
+    const std::vector<const UOp*>& grp = cuda_groups_[i];
+    std::vector<const UOp*> tops = grp;
+    if (rowfuse_.count(grp[0])) for (const UOp* r : rowfuse_.at(grp[0])) tops.push_back(r);
+    for (const UOp* n : tops) {
+      const bool red = is_reduce(n->op);
+      const UOp* x = red ? n->src[0] : n;
+      const size_t r = x->shape.size();
+      Idx idx(r);
+      for (size_t k = 0; k < r; k++) idx[k] = "i" + std::to_string(k);
+      const bool ok = plain(grp) && r >= 2;
+      probe_ = [&](const UOp* m, const Idx& at, KGen& g) {
+        auto it = group_of.find(m);
+        if (it == group_of.end() || it->second == i) return;
+        Read& rd = reads[i][it->second];
+        readers[it->second].insert(i);
+        rd.constant = rd.constant && ok && m->shape == x->shape;
+        for (size_t k = 0; rd.constant && k < r; k++) {
+          const auto [base, c] = g.split(at[k]);
+          rd.constant = base == idx[k] && (c == 0 || k + 2 >= r) && c >= -4 && c <= 4;
+          if (k + 2 >= r) {
+            rd.lo[k + 2 - r] = std::max(rd.lo[k + 2 - r], -c);
+            rd.hi[k + 2 - r] = std::max(rd.hi[k + 2 - r], c);
+          }
+        }
+      };
+      KGen g = kgen();
+      if (red) elem(x, idx, g);
+      else elem_op(n, idx, g);
+      probe_ = nullptr;
+    }
+  }
+  std::vector<bool> gone(cuda_groups_.size(), false), has(cuda_groups_.size(), false);
+  for (size_t i = 0; i < cuda_groups_.size(); i++) {
+    const std::vector<const UOp*>& g = cuda_groups_[i];
+    if (!plain(g) || readers[i].size() != 1) continue;
+    const size_t to = *readers[i].begin();
+    const Read& rd = reads[to].at(i);
+    const Shape& sh = g[0]->shape;
+    if (!rd.constant || !plain(cuda_groups_[to]) || has[to] || has[i] || sh.size() < 2 || sh[sh.size() - 2] < kRun || sh.back() < kRun) continue;
+    if (std::any_of(g.begin(), g.end(), [&](const UOp* n) { return through_.count(n) || (!unstored_.count(n) && uses_.at(n) == 0) || half_.count(n); })) continue;
+    bool root = false;   // an output has to be stored for its own sake
+    for (const UOp* n : g) root = root || root_.count(n);
+    if (root) continue;
+    Stage st;
+    st.nodes = g;
+    for (int k = 0; k < 2; k++) { st.lo[k] = rd.lo[k]; st.hi[k] = rd.hi[k]; }
+    stage_of_[cuda_groups_[to][0]] = st;
+    has[to] = gone[i] = true;
+    for (const UOp* n : g) if (!unstored_.count(n)) { unstored_.insert(n); staged_.insert(n); }
+  }
+  std::vector<std::vector<const UOp*>> left;
+  for (size_t i = 0; i < cuda_groups_.size(); i++) if (!gone[i]) left.push_back(cuda_groups_[i]);
+  cuda_groups_ = std::move(left);
+}
+
+// One kernel. A thread per element, 256 a block, walks a reduction's axes in the interpreter's order. A Float32 reduction along
+// the contiguous axis, at least 64 long, has a warp per output instead, its lanes on adjacent elements ([warp]), and so has a
+// softmax's row with its reductions ([row k]).
+void Renderer::cuda_kernel(const std::vector<const UOp*>& group) {
+  constexpr int64_t kBlock = 256, kWarp = 32;
+  const UOp* n = group[0];
+  cur_kernel_ = prog_.kernels;
+  for (const UOp* m : group) def_[m] = cur_kernel_;
+  used_.clear();
+  bool small = true;   // 32-bit indices when all it touches fits (and the last block's thread numbers)
+  {
+    std::unordered_set<const UOp*> seen;
+    std::vector<const UOp*> stack(group.begin(), group.end());
+    while (small && !stack.empty()) {
+      const UOp* x = stack.back();
+      stack.pop_back();
+      if (!seen.insert(x).second) continue;
+      small = numel(x->shape) <= INT32_MAX - kBlock;
+      if (std::count(group.begin(), group.end(), x) || !real_.count(x) || fused_.count(x) || unstored_.count(x)) stack.insert(stack.end(), x->src.begin(), x->src.end());
+    }
+  }
+  struct RestoreIx { const char*& r; const char* v; ~RestoreIx() { r = v; } } restore{ix_, ix_};
+  ix_ = small ? "int32_t" : "int64_t";
+  const std::string ix = ix_;
+  const std::vector<Dim> dn = dims(n);
+  const size_t R = n->shape.size();
+  const bool row = rowfuse_.count(n) > 0;
+  bool warp = row;
+  if (is_reduce(n->op) && n->dtype == DType::Float32 && n->arg.size() == 1) {
+    const Shape& ss = n->src[0]->shape;
+    size_t last = ss.size();
+    while (last > 0 && ss[last - 1] == 1) last--;
+    warp = last > 0 && n->arg[0] == static_cast<int64_t>(last - 1) && ss[last - 1] >= 64;
+  }
+  const bool plain = !row && !is_reduce(n->op);
+  if (plain) {
+    cuda_elementwise(group);
+    return;
+  }
+  const int64_t count = numel(n->shape) / (row ? n->shape.back() : 1);   // the kernel's outputs: elements, or rows
+  std::ostringstream b;
+  b << "  const " << ix << " gid = (" << ix << ")blockIdx.x * " << (warp ? kBlock / kWarp : kBlock) << " + threadIdx.x" << (warp ? " / 32" : "") << ";\n"
+    << "  if (gid >= " << count << ") return;\n";
+  if (warp) b << "  const int lane = threadIdx.x % 32;\n";
+  Idx idx(R, "0");
+  int64_t st = 1;
+  for (size_t k = row ? R - 1 : R; k-- > 0;) {
+    if (dn[k].one()) continue;
+    idx[k] = "i" + std::to_string(k);
+    b << "  const " << ix << " " << idx[k] << " = gid";
+    if (st > 1) b << " / " << st;
+    if (st * dn[k].val < count) b << " % " << dn[k].val;
+    b << ";\n";
+    st *= dn[k].val;
+  }
+  auto warp_reduce = [&](const UOp* r, const Idx& at, const std::string& acc) {   // r at `at`, in every lane of the warp
+    const std::vector<Dim> ds = dims(r->src[0]);
+    std::vector<size_t> loops;
+    const Idx sidx = reduce_index(r, at, ds, &loops);
+    const std::string rv = "r" + std::to_string(loops.at(0));
+    const bool sum = r->op == Op::ReduceSum;
+    KGen g = kgen();
+    const std::string v = elem(r->src[0], sidx, g);
+    b << "  float " << acc << " = " << (sum ? "0.0f" : "NAN") << ";\n";
+    b << "  for (" << ix << " " << rv << " = lane; " << rv << " < " << ds[loops[0]].val << "; " << rv << " += 32) {\n";
+    for (const std::string& s : g.stmts) b << "    " << s << "\n";
+    b << "    " << acc << " = " << (sum ? acc + " + " + v : "nfc_max_f32(" + acc + ", " + v + ")") << ";\n  }\n";
+    b << "  " << acc << " = nfc_warp_" << (sum ? "sum" : "max") << "(" << acc << ");\n";
+  };
+  std::string label = std::string(name(n->op)) + " " + name(n->dtype) + to_string(n->shape);
+  if (row) {
+    const std::vector<const UOp*>& reds = rowfuse_.at(n);
+    for (size_t j = 0; j < reds.size(); j++) {
+      const std::string acc = "acc" + std::to_string(j);
+      warp_reduce(reds[j], idx, acc);
+      local_[reds[j]] = acc;
+    }
+    idx[R - 1] = "i" + std::to_string(R - 1);
+    b << "  for (" << ix << " " << idx[R - 1] << " = lane; " << idx[R - 1] << " < " << dn[R - 1].val << "; " << idx[R - 1] << " += 32) {\n";
+    KGen g = kgen();
+    const std::string v = g.bind("float", elem_op(n, idx, g));
+    const std::string store = cuda_store(n, idx, v, g);
+    for (const std::string& s : g.stmts) b << "    " << s << "\n";
+    b << store << "  }\n";
+    for (const UOp* r : reds) local_.erase(r);
+    label += " [row " + std::to_string(reds.size()) + "]";
+  } else if (warp) {
+    warp_reduce(n, idx, "acc");
+    KGen g = kgen();
+    const std::string store = cuda_store(n, idx, "acc", g, "lane == 0");
+    for (const std::string& s : g.stmts) b << "  " << s << "\n";
+    b << store;
+    label += " [warp]";
+  } else {   // the reduction in one thread
+    const std::vector<Dim> ds = dims(n->src[0]);
+    std::vector<size_t> loops;
+    const Idx sidx = reduce_index(n, idx, ds, &loops);
+    const std::string T = ctype(n->dtype);
+    KGen g = kgen();
+    const std::string v = elem(n->src[0], sidx, g);
+    b << "  " << T << " acc = 0;\n  int first = 1;\n";
+    for (size_t ax : loops) b << "  for (" << ix << " r" << ax << " = 0; r" << ax << " < " << ds[ax].expr << "; r" << ax << "++) {\n";
+    for (const std::string& s : g.stmts) b << "    " << s << "\n";
+    b << "    const " << T << " v = " << v << ";\n    acc = first ? v : " << alu2(n->op == Op::ReduceSum ? Op::Add : Op::Max, n->dtype, "acc", "v")
+      << ";\n    first = 0;\n";
+    for (size_t k = 0; k < loops.size(); k++) b << "  }\n";
+    KGen gs = kgen();
+    const std::string st2 = cuda_store(n, idx, "acc", gs);
+    for (const std::string& s : gs.stmts) b << "  " << s << "\n";
+    b << st2;
+  }
+  const int64_t per = warp ? kBlock / kWarp : kBlock;
+  cuda_emit(label, b.str(), std::max<int64_t>(1, (count + per - 1) / per));
+}
+
+// The statements that store v as m's element at idx: in its buffer, and in the output it is stored through.
+std::string Renderer::cuda_store(const UOp* m, const Idx& idx, const std::string& v, KGen& g, const std::string& cond) {
+  std::string out;
+  auto put = [&](const UOp* to, const std::string& at) {
+    const std::string& b = buf_.at(to);
+    used_.insert(b);
+    out += "  " + (cond.empty() ? "" : "if (" + cond + ") ") + (half_.count(to) ? "((__half*)" + b + ")[" + at + "] = nfc_st16(" + v + ");\n" : b + "[" + at + "] = " + v + ";\n");
+  };
+  auto th = through_.find(m);
+  if (th != through_.end()) put(th->second, through_index(m, idx, g));
+  if (!unstored_.count(m)) put(m, flat(idx, dims(m)));
+  return out;
+}
+
+// A kernel of elementwise nodes. A thread computes one element, or, when its neighbours load the same elements (a stencil), 8
+// of a column ([run 8]). With a stage, a block computes the stage's nodes for 32 x 32 elements in shared memory, then its own
+// for the ones whose neighbours are among them ([stage ...]).
+void Renderer::cuda_elementwise(const std::vector<const UOp*>& group) {
+  const UOp* n = group[0];
+  const size_t R = n->shape.size();
+  const std::string ix = ix_;
+  const auto sit = stage_of_.find(n);
+  const Stage* stage = sit == stage_of_.end() ? nullptr : &sit->second;
+  std::string label = std::string(name(n->op)) + " " + name(n->dtype) + to_string(n->shape);
+  int stored = 0;
+  for (const UOp* m : group) stored += (through_.count(m) ? 1 : 0) + (unstored_.count(m) ? 0 : 1);
+  if (group.size() > 1) label += " [" + std::to_string(group.size()) + " nodes, " + std::to_string(stored) + " stored]";
+  std::ostringstream b;
+  auto cell = [&](const std::vector<const UOp*>& nodes, const Idx& idx, KGen& g, const std::function<void(const UOp*, const std::string&)>& each) {
+    for (const UOp* m : nodes) {
+      const std::string v = g.bind(ctype(m->dtype), elem_op(m, idx, g));
+      local_[m] = v;
+      each(m, v);
+    }
+    for (const UOp* m : nodes) local_.erase(m);
+  };
+  int64_t blocks = 0;
+  if (!stage) {
+    // the rows a thread computes: 8 when that saves a third of the loads
+    auto generate = [&](int64_t run, std::ostringstream& o, int64_t* threads) {
+      KGen g = kgen();
+      Idx idx(R, "0");
+      int64_t total = 1;
+      for (size_t k = 0; k < R; k++) total *= run > 1 && k == R - 2 ? n->shape[k] / run : n->shape[k];
+      o << "  const " << ix << " gid = (" << ix << ")blockIdx.x * 256 + threadIdx.x;\n  if (gid >= " << total << ") return;\n";
+      int64_t st = 1;
+      for (size_t k = R; k-- > 0;) {
+        const bool tiled = run > 1 && k == R - 2;
+        const int64_t size = tiled ? n->shape[k] / run : n->shape[k];
+        if (n->shape[k] == 1) continue;
+        idx[k] = "i" + std::to_string(k);
+        o << "  const " << ix << " " << idx[k] << " = gid";
+        if (st > 1) o << " / " << st;
+        if (st * size < total) o << " % " << size;
+        if (tiled) o << " * " << run;
+        o << ";\n";
+        if (tiled) g.multiple[idx[k]] = run;
+        st *= size;
+      }
+      std::string stores;
+      for (int64_t c = 0; c < run; c++) {
+        Idx at = idx;
+        if (c) at[R - 2] = g.add(idx[R - 2], c);
+        cell(group, at, g, [&](const UOp* m, const std::string& v) { stores += cuda_store(m, at, v, g); });
+      }
+      for (const std::string& s : g.stmts) o << "  " << s << "\n";
+      o << stores;
+      *threads = total;
+      return g.loads;
+    };
+    std::ostringstream one, eight;
+    int64_t threads = 0, threads8 = 0;
+    const int l1 = generate(1, one, &threads);
+    if (l1 > 2 && R >= 2 && n->shape[R - 2] % kRun == 0 && generate(kRun, eight, &threads8) * 3 <= l1 * kRun * 2) {
+      b << eight.str();
+      threads = threads8;
+      label += " [run 8]";
+    } else {
+      b << one.str();
+    }
+    blocks = (threads + 255) / 256;
+  } else {
+    const int64_t H = n->shape[R - 2], W = n->shape[R - 1];
+    const int64_t bh = kStageRows - stage->lo[0] - stage->hi[0], bw = kStageCols - stage->lo[1] - stage->hi[1];   // a block's own elements
+    const int64_t gh = (H + bh - 1) / bh, gw = (W + bw - 1) / bw, margin = 4, pitch = kStageCols + 2 * margin;
+    const int64_t outer = numel(n->shape) / H / W;
+    blocks = outer * gh * gw;
+    label += " [stage of " + std::to_string(stage->nodes.size()) + " nodes]";
+    KGen g = kgen();
+    Idx idx(R, "0");
+    const std::string y = "i" + std::to_string(R - 2), x = "i" + std::to_string(R - 1);
+    b << "  const int row = threadIdx.x / " << kStageCols << " * " << kRun << ", col = threadIdx.x % " << kStageCols << ";\n";
+    b << "  const " << ix << " " << x << " = (" << ix << ")(blockIdx.x % " << gw << ") * " << bw << " + col;\n";
+    b << "  const " << ix << " " << y << " = (" << ix << ")(blockIdx.x / " << gw << " % " << gh << ") * " << bh << " + row;\n";
+    int64_t st = gw * gh;
+    for (size_t k = R - 2; k-- > 0;) {
+      if (n->shape[k] == 1) continue;
+      idx[k] = "i" + std::to_string(k);
+      b << "  const " << ix << " " << idx[k] << " = (" << ix << ")(blockIdx.x / " << st << " % " << n->shape[k] << ");\n";
+      st *= n->shape[k];
+    }
+    int64_t mult = kRun;
+    while (bh % mult) mult /= 2;
+    g.multiple[y] = mult;
+    b << "  const int cell = (row + " << margin << ") * " << pitch << " + col + " << margin << ";\n";
+    // the element of row c of the thread's run is (y + c - lo, x - lo); its place in shared memory is cell + c * pitch
+    auto at_row = [&](int64_t c) {
+      Idx at = idx;
+      at[R - 2] = g.add(y, c - stage->lo[0]);
+      at[R - 1] = g.add(x, -stage->lo[1]);
+      g.inside = {{g.within(at[R - 2], H), y}, {g.within(at[R - 1], W), x}};
+      return at;
+    };
+    size_t done = 0;
+    auto flush = [&] {
+      for (; done < g.stmts.size(); done++) b << "  " << g.stmts[done] << "\n";
+    };
+    std::map<const UOp*, std::string> names;
+    std::string stores;
+    for (int64_t c = 0; c < kRun; c++) {
+      const Idx at = at_row(c);
+      const std::string in = g.inside[0].first + " && " + g.inside[1].first;
+      cell(stage->nodes, at, g, [&](const UOp* m, const std::string& v) {
+        if (!staged_.count(m)) return;
+        if (!names.count(m)) {
+          const std::string nm = "s" + std::to_string(names.size());
+          names[m] = nm;
+          b << "  __shared__ " << ctype(m->dtype) << " " << nm << "[" << (kStageRows + 2 * margin) * pitch << "];\n";
+        }
+        stores += "  " + names[m] + "[cell + " + std::to_string(c * pitch) + "] = " + in + " ? " + v + " : (" + ctype(m->dtype) + ")0;\n";
+      });
+    }
+    flush();
+    b << stores << "  __syncthreads();\n";
+    for (const auto& nm : names) shared_[nm.first] = Shared{nm.second, "cell", {y, x}, {stage->lo[0], stage->lo[1]}, pitch, &n->shape};
+    stores.clear();
+    for (int64_t c = 0; c < kRun; c++) {
+      const Idx at = at_row(c);
+      // its own elements: inside the tensor, and not of the rows and columns around the block's
+      const std::string own = g.bind("bool", "(uint32_t)(row + " + std::to_string(c - stage->lo[0]) + ") < " + std::to_string(bh) + "u && (uint32_t)(col - " +
+                                                 std::to_string(stage->lo[1]) + ") < " + std::to_string(bw) + "u && " + g.inside[0].first + " && " + g.inside[1].first);
+      cell(group, at, g, [&](const UOp* m, const std::string& v) { stores += cuda_store(m, at, v, g, own); });
+    }
+    flush();
+    b << stores;
+    shared_.clear();
+  }
+  cuda_emit(label, b.str(), std::max<int64_t>(1, blocks), stage ? static_cast<int>(kStageRows / kRun * kStageCols) : 256);
+}
+
+// Adds a kernel with this body: its parameters are the buffers in used_.
+void Renderer::cuda_emit(const std::string& label, const std::string& body, int64_t blocks, int threads) {
+  CudaKernel k;
+  k.name = "k" + std::to_string(cur_kernel_);
+  k.label = label;
+  k.threads = threads;
+  k.blocks = blocks;
+  const int ni = static_cast<int>(inputs_.size()), no = static_cast<int>(prog_.outputs.size());
+  std::vector<std::pair<int, std::string>> params;
+  std::ostringstream decl;
+  bool arena = false;
+  for (const std::string& u : used_) {
+    if (u.rfind("in_", 0) == 0) {
+      const int i = std::stoi(u.substr(3));
+      params.push_back({i, std::string("const ") + ctype(inputs_[static_cast<size_t>(i)].dtype) + "* __restrict__ " + u});
+    } else if (u[0] == 'o') {
+      params.push_back({ni + std::stoi(u.substr(1)), std::string(ctype(buf_dtype_.at(u))) + "* __restrict__ " + u});
+    } else {
+      arena = true;
+      const std::string T = ctype(buf_dtype_.at(u));
+      decl << "  " << T << "* " << u << " = (" << T << "*)(arena + NFC_OFF" << u.substr(3) << ");\n";
+    }
+  }
+  if (arena) params.push_back({ni + no, "uint8_t* __restrict__ arena"});
+  std::sort(params.begin(), params.end());
+  std::string list;
+  for (const auto& pr : params) {
+    list += (list.empty() ? "" : ", ") + pr.second;
+    k.args.push_back(pr.first);
+  }
+  cl_src_ << "__global__ void " << k.name << "(" << list << ") {  /* " << k.label << " */\n" << decl.str() << body << "}\n\n";
+  cuda_prog_.kernels.push_back(k);
+  prog_.kernel_names.push_back(k.label);
+  prog_.kernels++;
+}
+
+void Renderer::cuda_finish(const std::vector<const UOp*>& temps, const ArenaPlan& plan, const std::vector<std::pair<const UOp*, int>>& dup,
+                           const std::unordered_map<const UOp*, int>& out_slot) {
+  const int ni = static_cast<int>(inputs_.size()), no = static_cast<int>(prog_.outputs.size());
+  for (const auto& kv : out_slot) if (half_.count(kv.first)) prog_.outputs[static_cast<size_t>(kv.second)].half = 'h';
+  std::ostringstream src;
+  src << "/* generated by nfcuop (render_cuda): " << prog_.kernels << " kernel(s), " << temps.size() << " intermediate buffer(s) ("
+      << prog_.arena_bytes << " arena byte(s)) */\n"
+      << "#include <cuda_runtime.h>\n#include <math.h>\n#include <stdint.h>\n";
+  const bool half = !half_.empty();
+  if (half) src << "#include <cuda_fp16.h>\n";
+  src << "\n";
+  std::string helpers = c_helpers(std::any_of(order_.begin(), order_.end(), [](const UOp* u) { return u->dtype == DType::Int8; }));
+  const std::string from = "static inline ", to = "static __device__ __forceinline__ ";
+  for (size_t at = 0; (at = helpers.find(from, at)) != std::string::npos; at += to.size()) helpers.replace(at, from.size(), to);
+  src << helpers
+      << to << "float nfc_warp_sum(float v) { for (int d = 16; d > 0; d >>= 1) v = v + __shfl_xor_sync(0xffffffffu, v, d); return v; }\n"
+      << to << "float nfc_warp_max(float v) { for (int d = 16; d > 0; d >>= 1) v = nfc_max_f32(v, __shfl_xor_sync(0xffffffffu, v, d)); return v; }\n";
+  if (half)
+    src << to << "float nfc_ld16(__half h) { return __half2float(h); }\n"
+        << to << "__half nfc_st16(float v) { return __float2half_rn(v); }\n";
+  src << "\n";
+  for (size_t t = 0; t < temps.size(); t++) src << "#define NFC_OFF" << t << " " << plan.offsets.at(planner_name(t)) << "\n";
+  src << "\n" << cl_src_.str();
+  // the host side: nfcuop_cuda_kernel launches one kernel on the buffers b (inputs, outputs, arena)
+  src << "extern \"C\" int nfcuop_cuda_kernel(int k, void* const* b, void* stream) {\n  cudaStream_t s = (cudaStream_t)stream;\n  switch (k) {\n";
+  for (size_t k = 0; k < cuda_prog_.kernels.size(); k++) {
+    const CudaKernel& kn = cuda_prog_.kernels[k];
+    src << "    case " << k << ": " << kn.name << "<<<" << kn.blocks << ", " << kn.threads << ", 0, s>>>(";
+    for (size_t a = 0; a < kn.args.size(); a++) {
+      const int i = kn.args[a];
+      const std::string T = i < ni ? std::string("const ") + ctype(inputs_[static_cast<size_t>(i)].dtype) : i < ni + no ? ctype(prog_.outputs[static_cast<size_t>(i - ni)].dtype) : "uint8_t";
+      src << (a ? ", " : "") << "(" << T << "*)b[" << i << "]";
+    }
+    src << "); break;\n";
+  }
+  src << "    default: return (int)cudaErrorInvalidValue;\n  }\n  return (int)cudaGetLastError();\n}\n";
+  cuda_prog_.source = src.str();
+  cuda_prog_.inputs = inputs_;
+  cuda_prog_.outputs = prog_.outputs;
+  cuda_prog_.arena_bytes = prog_.arena_bytes;
+  cuda_prog_.temporaries = static_cast<int>(temps.size());
+  for (const auto& d : dup) cuda_prog_.copies.push_back({out_slot.at(d.first), d.second});
+}
+
 CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   if (roots.empty()) throw Error("render_c: no outputs");
   // the nodes, sources first, each once
@@ -2233,7 +3009,9 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
     return true;
   };
   // what is stored in a buffer
+  if (cuda_) cuda_half(roots, is_root);
   for (const UOp* u : order_) {
+    if (cuda_ && !is_root.count(u) && !is_reduce(u->op) && u->op != Op::Const && u->op != Op::Var && light(u)) continue;
     if (u->op == Op::Const || u->op == Op::Var) {
       if (is_root.count(u)) real_.insert(u);  // an output that is a leaf is copied into its output buffer
       continue;
@@ -2352,6 +3130,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       order_ = std::move(o2);
     }
   }
+  if (cuda_) cuda_through(roots);
   // OpenCL row fusion (rowfuse_): a softmax's max and sum and its division are one kernel, a sub-group per row. The
   // reductions run their loops as their own kernels did (the same bits), and the row is read again from the cache rather
   // than from memory: the [2, 6, 2048, 2048] scores were read three times.
@@ -2481,6 +3260,10 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
         flash_skip_.insert(f.P);
       }
   }
+  if (cuda_) {
+    root_ = is_root;
+    cuda_group(is_root);
+  }
   // buffers: outputs first (a repeated root is a copy of its first occurrence), then temporaries
   std::unordered_map<const UOp*, int> out_slot;
   std::vector<std::pair<const UOp*, int>> dup;  // (root, output index) that copy another output
@@ -2493,7 +3276,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   // every intermediate is named by its index here; where it lives is decided after the kernels, when they are all known
   std::vector<const UOp*> temps;
   for (const UOp* u : order_) {
-    if (!real_.count(u)) continue;
+    if ((!real_.count(u) && !(cuda_ && root_.count(u))) || unstored_.count(u)) continue;   // (CUDA: an output with no kernel of its own)
     auto os = out_slot.find(u);
     if (os != out_slot.end()) {
       buf_[u] = "o" + std::to_string(os->second);
@@ -2505,8 +3288,9 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   }
   prog_.temporaries = static_cast<int>(temps.size());
   // kernels in order; a leaf output is a copy
+  for (const std::vector<const UOp*>& group : cuda_groups_) cuda_kernel(group);
   for (const UOp* u : order_) {
-    if (!real_.count(u) || dual_.count(u) || fused_.count(u) || flash_skip_.count(u)) continue;
+    if (cuda_ || !real_.count(u) || dual_.count(u) || fused_.count(u) || flash_skip_.count(u)) continue;
     if (u->op == Op::Const || u->op == Op::Var) {
       // elem_op of a leaf is the leaf itself
     }
@@ -2552,6 +3336,10 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       throw Error("render_c: an intermediate of " + to_string(temps[t]->shape) + " needs " + std::to_string(need) + " bytes, its arena slot has " +
                   std::to_string(slot[t]) + " (a symbol bound is below its size, or a symbolic size was inferred wrongly)");
     }
+  }
+  if (cuda_) {
+    cuda_finish(temps, plan, dup, out_slot);
+    return prog_;
   }
   if (cl_) {
     cl_finish(temps, plan, dup, out_slot);
@@ -2686,6 +3474,15 @@ OpenCLProgram render_opencl(const std::vector<const UOp*>& roots, const OpenCLOp
                   (options.xmx && options.matmul != MatmulPrecision::TF32 ? "no such input" : "needs xmx with bf16 or fp16") + ")");
   }
   return p;
+}
+
+CudaProgram render_cuda(const std::vector<const UOp*>& roots, const CudaOptions& options) {
+  Renderer r(false, false, false, true, false);
+  r.set_cuda();
+  r.set_half_inputs(options.half_inputs);
+  r.set_half_outputs(options.half_outputs);
+  r.run(roots);
+  return r.take_cuda();
 }
 
 void CModule::kernel_times(std::vector<double>& begin, std::vector<double>& end) const {

@@ -865,6 +865,8 @@ jobs:
                 tests/uop/wgsl/run.sh
               # The uop OpenCL back end: the runner has no GPU, so this builds it and the bench, and the test prints SKIP.
               tests/uop/opencl/run.sh
+              # The uop CUDA back end: without a GPU, what the renderer fuses and stores is checked, not the runs.
+              tests/uop/cuda/run.sh
     name: ${{ matrix.name }}
     env:
       SCCACHE_GHA_ENABLED: "true"
