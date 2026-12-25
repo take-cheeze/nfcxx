@@ -1,0 +1,1 @@
+mrbbc: `--no-sym-names` takes less RAM: literal constants are static nodes there too (`CONST_ROM`), and a class whose variables C code names keeps its layout by index. By its names' strings, no set found the layout's slots: each object had empty slots and a list of its variables besides.

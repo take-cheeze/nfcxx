@@ -4450,7 +4450,8 @@ void ivar_layout_tables(Shared &sh) {
   for (const auto &[cref, item] : g_ivar_tables) {
     for (const std::string &n : g_ivar_layout.at(cref)) {
       if (g_strip_symtab) {
-        idx = idx && sh.keep_names.count(n) == 0 && sh.symtab_at.count(n) != 0;
+        // (a kept name is set by its string, which only --no-sym-names' table lets the runtime find the index of)
+        idx = idx && (g_no_sym_names || sh.keep_names.count(n) == 0) && sh.symtab_at.count(n) != 0;
       } else {
         idx = idx && sh.symtab_at.count(sh.symbols.at(n)) != 0;
       }

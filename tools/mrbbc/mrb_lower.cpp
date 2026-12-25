@@ -2864,7 +2864,7 @@ bool const_rom_word(long long v, bool is_int, std::uint64_t &w) {
 // Whether a SETCONST in this body can take a static node (CONST_ROM): the constants of a class body (not a `class << self`
 // one) or of the top level, under --sym-ids (the node names its constant by static symbol) and not in module mode.
 bool const_rom_body(const Shared &sh, const mrb::Irep &irep, Kind kind) {
-  if (!g_const_rom || !g_sym_ids || g_strip_symtab || g_module_mode || !word_layout()) return false;
+  if (!g_const_rom || !g_sym_ids || (g_strip_symtab && !g_no_sym_names) || g_module_mode || !word_layout()) return false;
   if (kind == Kind::Main) return true;
   return kind == Kind::Class && sh.sclass_self.count(&irep) == 0 && sh.sclass_bodies.count(&irep) == 0;
 }
