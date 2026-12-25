@@ -8,7 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifdef __x86_64__
 #include <ucontext.h>
+#endif
 #include <unistd.h>
 #include "qbemir.h"
 
@@ -36,7 +38,7 @@ static void
 segv(int s, siginfo_t *i, void *u)
 {
 	char *a = i->si_addr;
-	(void)s;
+	(void)s, (void)u;
 	if (a < page || a >= page + 4096 || n == 64)
 		_exit(9);
 	at[n++] = a - page;
@@ -72,6 +74,7 @@ main(int argc, char **argv)
 	*(double *)(page + 24) = 1;
 	mprotect(page, 4096, PROT_NONE);
 	sigaction(SIGSEGV, &(struct sigaction){.sa_sigaction = segv, .sa_flags = SA_SIGINFO}, 0);
+	sigaction(SIGBUS, &(struct sigaction){.sa_sigaction = segv, .sa_flags = SA_SIGINFO}, 0);   /* (macOS's) */
 	sigaction(SIGTRAP, &(struct sigaction){.sa_sigaction = trap, .sa_flags = SA_SIGINFO}, 0);
 	q = qbemir_new(opt);
 	if (!q || (sl && qbemir_sljit(q, 1)) || qbemir_add_il(q, "vload", il, sizeof il - 1) || qbemir_link(q, lazy)

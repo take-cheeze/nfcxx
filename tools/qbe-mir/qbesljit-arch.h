@@ -33,7 +33,8 @@ extern const int qsl_abi, qsl_nint, qsl_nfp, qsl_valist, qsl_vafn, qsl_hidreg;
    marker). agg: an aggregate, of ncls parts (up to 4: AArch64's HFAs), part n of class cls[n] at offset
    poff[n] of it, in argument register reg[n], or on the stack at off when reg[n] < 0 (an aggregate split between a7
    and the stack). byref: an aggregate passed by reference (the address of a copy, as a scalar of class Kl in reg[0]
-   or on the stack at off). */
+   or on the stack at off). size and align are an aggregate's; of a scalar on the stack that takes less than 8 bytes
+   there (Apple's arm64) size is its bytes. */
 typedef struct {
 	int stk, agg, byref, ncls, cls[4], reg[4];
 	int64_t poff[4];

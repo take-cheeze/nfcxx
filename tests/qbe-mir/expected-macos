@@ -1,0 +1,7 @@
+# tests/qbe-mir/expected on macOS (Apple silicon): NAME, KIND, why.
+abi10.ssa           driver   c2mir passes and returns 128-byte-aligned structs differently from clang (as on x86-64)
+conaddr.ssa         driver   as on aarch64 Linux: checked with the host compiler's driver
+abi_cc.ssa          driver   checked against clang's code (tests/qbe-mir/abi_cc-host.c), as on x86-64
+isel2.ssa           driver   macOS's <math.h> gives c2mir a NAN that calls __nan, which no library defines
+tls_env_narrow.ssa  refused  needs memory in the low 2 GiB, which a macOS process has not (__PAGEZERO)
+abi_stack.ssa  driver   as abi_cc.ssa (tests/qbe-mir/abi_stack-host.c)

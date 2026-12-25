@@ -7,15 +7,19 @@
 # reads /usr/include, the dynamic loader /lib). Sets:
 #   qmarch       the target (x86_64, riscv64, ...); qmqbe: QBE's name for it (amd64_sysv, rv64, ...), for `# skip` lines
 #   qmdir        its build directory
+#   qmos         the host system (Linux, Darwin)
 #   qmexec       the words that run one of its programs (empty for the host's, or the emulator)
 #   CC, CXX      its compilers (exported)
 #   qmexp        its list of tests not expected to pass (tests/qbe-mir/expected, or expected-<arch>)
 #   qmpb, qmil   Path B's IL for it: env arguments for nfcxx (the first four words) and pathb-ssa-build, and the
 #                latter's extra flags. Path B makes x86-64 IL; aarch64's is made for QBE's arm64 (PATHB_QBE_TARGET,
 #                --il-only: nfcxx and pathb-ssa-build stay the host's, without the cross CC and CXX)
-qmarch=${QBEMIR_ARCH:-$(uname -m)}
+qmhost=$(uname -m)
+[ "$qmhost" != arm64 ] || qmhost=aarch64   # (macOS's name for it)
+qmos=$(uname -s)
+qmarch=${QBEMIR_ARCH:-$qmhost}
 qmexec=()
-if [ "$qmarch" = "$(uname -m)" ]; then
+if [ "$qmarch" = "$qmhost" ]; then
   qmdir=$root/build/qbe-mir
 else
   qmdir=$root/build/qbe-mir-$qmarch
@@ -39,7 +43,15 @@ aarch64) qmqbe=arm64 ;;
 esac
 qmpb=() qmil=()
 [ "$qmarch" = aarch64 ] && qmpb=(-u CC -u CXX PATHB_QBE_TARGET=arm64) qmil=(--il-only)
+[ "$qmarch$qmos" = aarch64Darwin ] && qmpb=(-u CC -u CXX PATHB_QBE_TARGET=arm64_apple)
 qmexp=$root/tests/qbe-mir/expected
 [ -f "$root/tests/qbe-mir/expected-$qmarch" ] && qmexp=$root/tests/qbe-mir/expected-$qmarch
+[ "$qmos" = Darwin ] && qmexp=$root/tests/qbe-mir/expected-macos
+# macOS has no timeout(1): perl's alarm (status 142 where timeout has 124)
+command -v timeout >/dev/null ||
+  timeout() { [ "$1" != -k ] || shift 2; perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
+qmsize() { wc -c < "$1" | tr -d ' '; }   # a file's bytes
+# qmage HOURS FILE...: the files as if last written that long ago
+qmage() { perl -e '$t = time - 3600 * shift; utime $t, $t, @ARGV' "$@"; }
 # whether QBE test $1's first line skips this target (# skip arm64 rv64 ...)
 qmskip() { sed -e 1q "$1" | grep -q "skip.* $qmqbe\( .*\)\?$"; }

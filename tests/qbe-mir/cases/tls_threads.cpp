@@ -28,7 +28,15 @@ struct Tracked {
 thread_local Tracked tracked;
 
 static void *addrs[NTHREAD];
-static pthread_barrier_t all;   // every thread alive at once: a block freed at a thread's exit is not reused yet
+// every thread alive at once: a block freed at a thread's exit is not reused yet (macOS has no pthread_barrier_t)
+static pthread_cond_t here = PTHREAD_COND_INITIALIZER;
+static int arrived;
+static void wait_all() {
+  pthread_mutex_lock(&lock);
+  if (++arrived == NTHREAD) pthread_cond_broadcast(&here);
+  while (arrived < NTHREAD) pthread_cond_wait(&here, &lock);
+  pthread_mutex_unlock(&lock);
+}
 
 __attribute__((noinline)) static int bump(int k) {
   counter += k;
@@ -44,7 +52,7 @@ static int check(int me) {
   for (int i = 0; i < 64; i++)
     if (aligned_buf[i] != 0) r |= 4;
   addrs[me] = &counter;
-  pthread_barrier_wait(&all);
+  wait_all();
   long expect = 5;
   for (int i = 1; i <= ROUNDS; i++) {
     expect += i % 7;
@@ -66,7 +74,6 @@ static void *run(void *p) {
 
 int main() {
   pthread_t t[NTHREAD];
-  pthread_barrier_init(&all, 0, NTHREAD);
   for (int i = 1; i < NTHREAD; i++)
     pthread_create(&t[i], 0, run, (void *)(intptr_t)i);
   run((void *)0);

@@ -47,7 +47,15 @@ AsmObj *asmobj_load(const char *text, size_t len, const char *cachedir, void *(*
 void *asmobj_sym(AsmObj *, const char *name);
 void asmobj_free(AsmObj *);
 
+/* ---- for the object loaders (qbemir-asm.c) ---- */
+/* the text's object file, to free(), its size in *n; 0 with a message in err */
+unsigned char *asm_assemble(const char *text, size_t len, const char *cachedir, size_t *n, char *err, size_t nerr);
+void asm_err(char *err, size_t nerr, const char *fmt, ...);
+/* the assembler's own options (in a shell command line; qbemir-<arch>.c) */
+extern const char qarch_asm_cc[];
+
 /* ---- per target (qbemir-<arch>.c, qbemir-arch.h) ---- */
+#ifndef __APPLE__   /* (there qbemir-macho.c has all of the above) */
 #include <elf.h>
 extern const unsigned qarch_elf_machine;   /* e_machine of the debugger's objects and of the assembler's */
 extern const char qarch_elf_name[];        /* for messages */
@@ -56,9 +64,8 @@ size_t qarch_prologue(const uint8_t *code);
 /* the CIE (after its length and id) of the FDEs that describe a function without unwind tables as a leaf */
 extern const unsigned char qarch_leafcie[];
 extern const size_t qarch_leafcielen;
-/* the inline asm object: the bytes of a stub for a far call, the assembler's own options (in a shell command line) */
+/* the inline asm object: the bytes of a stub for a far call */
 extern const size_t qarch_asm_stubsize;
-extern const char qarch_asm_cc[];
 /* the stubs and GOT slots a relocation of this type may need; whether it reaches an (undefined, not function)
    symbol by a 32-bit displacement from the code, so the mapping is asked for near it; the bytes it changes */
 void qarch_asm_count(unsigned type, size_t *nstub, size_t *ngot);
@@ -80,5 +87,6 @@ typedef struct AsmRel {
 	size_t nerr;
 } AsmRel;
 int qarch_asm_reloc(AsmRel *c, size_t r, int64_t S, const char *nm, int func);
+#endif
 
 #endif

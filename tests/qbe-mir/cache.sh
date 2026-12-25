@@ -48,7 +48,7 @@ for t in "${tests[@]}"; do
   go 1; go 2
   for f in "$tmp"/c/*.qmc; do [ -f "$f" ] && python3 -c "$noimage" "$f"; done
   go 3
-  for f in "$tmp"/c/*.qmc; do [ -f "$f" ] && printf 'garbage' | dd of="$f" bs=1 seek=$(( $(stat -c %s "$f") / 2 )) conv=notrunc 2>/dev/null; done
+  for f in "$tmp"/c/*.qmc; do [ -f "$f" ] && printf 'garbage' | dd of="$f" bs=1 seek=$(( $(qmsize "$f") / 2 )) conv=notrunc 2>/dev/null; done
   go 4
   stat=$(grep -o '[0-9]* functions from the cache, [0-9]* compiled, [0-9]* units parsed.*' "$tmp/err2")
   stat3=$(grep -o '[0-9]* functions from the cache, [0-9]* compiled, [0-9]* units parsed.*' "$tmp/err3")

@@ -21,6 +21,8 @@ run=$qmdir/qbemir-run
 asm=(tests/c/inline_asm_*.c)
 [ "$qmarch" = x86_64 ] || asm=()
 xonly=0
+cxxlib=(-l libstdc++.so.6 -l libatomic.so.1)
+[ "$qmos" != Darwin ] || cxxlib=(-l /usr/lib/libc++.1.dylib)
 out=${QBE_MIR_KEEP:-$(mktemp -d)}
 [ -n "${QBE_MIR_KEEP:-}" ] || trap 'rm -rf "$out"' EXIT
 mkdir -p "$out"
@@ -32,6 +34,8 @@ for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp "${asm[@]}" tests/c/builtin
   rm -rf "$d"; mkdir -p "$d"
   if [ -n "$(sed -n 's,^// PATHB-SKIP: *\(.*\),\1,p' "$f" | head -1)" ]; then skipped=$((skipped+1)); continue; fi
   case $qmarch:$n in x86_64:*) ;; *:cpu_supports|*:qbe_vector_intrinsics|*:x86_target_lzcnt_tzcnt|*:global_register_sp) xonly=$((xonly+1)); continue ;; esac
+  # (it checks libstdc++'s messages: macOS has libc++)
+  [ "$qmos:$n" != Darwin:eh_libstdcxx_throw ] || { skipped=$((skipped+1)); continue; }
   want=$(sed -n 's,^// EXPECT: *\(-*[0-9]*\).*,\1,p' "$f" | head -1)
   flags=$(sed -n 's,^// NFCXX-FLAGS: *,,p' "$f" | head -1)
   # shellcheck disable=SC2086
@@ -50,11 +54,11 @@ for f in tests/cases/*.cpp tests/qbe-mir/cases/*.cpp "${asm[@]}" tests/c/builtin
     ${CXX:-g++} -O2 -w -fPIC -shared '-Dvisibility(x)=visibility("default")' -o "$d/libvh.so" "$d/vh.cc" 2>>"$d/err" && vh=(-l "$d/libvh.so")
   fi
   # shellcheck disable=SC2086
-  (cd "$d" && timeout 60 "${qmexec[@]}" "$run" ${QBE_MIR_FLAGS:-} -l libstdc++.so.6 -l libatomic.so.1 \
+  (cd "$d" && timeout 60 "${qmexec[@]}" "$run" ${QBE_MIR_FLAGS:-} "${cxxlib[@]}" \
      -l "$qmdir/libnfcxxld.so" "${vh[@]}" "${ssas[@]}" >"$d/out" 2>"$d/qerr"); got=$?
   if grep -q 'not supported' "$d/qerr"; then echo "refused $n: $(head -1 "$d/qerr" | sed 's,.*\.ssa: ,,')"; refused=$((refused+1))
   elif [ $((got & 255)) -eq $((want & 255)) ]; then echo "ok   $n"; ok=$((ok+1))
   else echo "FAIL $n: want $want got $got: $(head -1 "$d/qerr")"; failed=$((failed+1)); fi
 done
-echo "qbe-mir cases: $ok ok, $refused refused, $failed failed, $skipped skipped (PATHB-SKIP)$([ "$qmarch" = x86_64 ] || echo ", $xonly x86-only")"
+echo "qbe-mir cases: $ok ok, $refused refused, $failed failed, $skipped skipped (PATHB-SKIP$([ "$qmos" != Darwin ] || echo ", libstdc++ only"))$([ "$qmarch" = x86_64 ] || echo ", $xonly x86-only")"
 [ "$failed" -eq 0 ]

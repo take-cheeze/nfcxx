@@ -63,7 +63,7 @@ ok() { pass=$((pass+1)); }
 bad() { fail=$((fail+1)); echo "FAIL $*"; }
 # the cache's files (the names qbemir writes), and their bytes
 files() { local f; for f in $(cd "$c" && ls | LC_ALL=C grep -E '^[0-9a-f]{32}\.qmc$'); do [ -f "$c/$f" ] && echo "$c/$f"; done; }
-total() { local s=0 f; for f in $(files); do s=$((s + $(stat -c %s "$f"))); done; echo "$s"; }
+total() { local s=0 f; for f in $(files); do s=$((s + $(qmsize "$f"))); done; echo "$s"; }
 count() { files | wc -l; }
 # go K WHAT: run program K with the cache; it must return K; WHAT (hit or miss) is what its statistics must say
 go() {
@@ -87,7 +87,7 @@ printf x > "$c/0123456789abcdef0123456789abcdef.qmc.bak"
 printf x > "$c/0123456789ABCDEF0123456789ABCDEF.qmc"
 mkdir "$c/00000000000000000000000000000000.qmc"
 printf x > "$c/fedcba9876543210fedcba9876543210.qmc.99999.tmp"
-touch -d '2 days ago' "$c/fedcba9876543210fedcba9876543210.qmc.99999.tmp"
+qmage 48 "$c/fedcba9876543210fedcba9876543210.qmc.99999.tmp"
 printf x > "$c/fedcba9876543210fedcba9876543210.qmc.99998.tmp"
 others=$(cd "$c" && md5sum notes.txt 0123456789abcdef0123456789abcdef.qmc.bak 0123456789ABCDEF0123456789ABCDEF.qmc)
 
@@ -95,12 +95,12 @@ others=$(cd "$c" && md5sum notes.txt 0123456789abcdef0123456789abcdef.qmc.bak 01
 QBEMIR_CACHE_MAX=0 go $hot miss
 hotf=$(files)
 [ -f "$hotf" ] || { echo "qbe-mir cache-trim: no cache file written"; exit 1; }
-max=$(( 5 * $(stat -c %s "$hotf") ))
+max=$(( 5 * $(qmsize "$hotf") ))
 export QBEMIR_CACHE_MAX=$max
 [ -e "$c/fedcba9876543210fedcba9876543210.qmc.99999.tmp" ] && bad "a day-old temporary file was kept" || ok
 
 for k in $(seq 1 $n); do
-  touch -d '2 hours ago' $(files)   # as if two hours had passed: the next hit refreshes the file
+  qmage 2 $(files)   # as if two hours had passed: the next hit refreshes the file
   go $hot hit
   go "$k" miss
   t=$(total)
