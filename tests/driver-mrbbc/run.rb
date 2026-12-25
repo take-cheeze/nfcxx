@@ -136,11 +136,12 @@ NfcxxMrbbc::HELPERS.each_key do |name|
     agree("#{name}: untouched again", tree, texe, true)
   end
   n = 2000
-  start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  # this process's CPU time (system calls included): the wall time also counts what other jobs of a busy runner take
+  start = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID)
   n.times { NfcxxMrbbc.fresh?(name) }
-  us = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start) * 1e6 / n
+  us = (Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID) - start) * 1e6 / n
   puts format("fresh?(%s): %.1f us (%d inputs)", name, us, inputs.size)
-  # the budget is well under a millisecond; the bound leaves room for a loaded CI runner
+  # the budget is well under a millisecond; the bound leaves room for a slow CI runner
   expect("#{name}: fresh? costs under 1 ms", us < 1000, format("%.1f us", us))
 end
 
