@@ -18,6 +18,21 @@ module ScriptWorldMrbbcBuild
 
   ROOT = File.expand_path('../../..', __dir__)
 
+  # the code generator (tools/pathb-cg, or QBE: scripts/mrbbc-codegen says which)
+  CODEGEN = File.join(ROOT, 'scripts/mrbbc-codegen')
+
+  def self.ensure_codegen
+    system(CODEGEN, '--check') or abort 'no code generator (above)'
+    CODEGEN
+  end
+
+  # what the generator is made of: the script, tools/pathb-cg's sources (which are built when they changed) and, for the functions
+  # that pathb-cg refuses, QBE when it is there
+  def self.codegen_inputs
+    [CODEGEN, File.join(ROOT, 'scripts/pathb-cg.rb'), *Dir[File.join(ROOT, 'tools/pathb-cg/*.{cpp,h}')].sort,
+     *(File.file?(qbe) ? [qbe] : [])]
+  end
+
   # the QBE and the mrbbc lowerer a build runs (QBE and BC2CPP_MRBBC_LOWER override them)
   def self.qbe = ENV.fetch('QBE', File.join(ROOT, 'build/qbe/qbe'))
   def self.lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(ROOT, 'build/mrbbc/mrbbc_lower'))
@@ -92,7 +107,7 @@ module ScriptWorldMrbbcBuild
   end
 
   # inputs: an Array, or nil. When given, the build appends every file it read to it: the Ruby files its Ruby steps loaded
-  # (bc2cpp, pathb-qbe-emit.rb), the runtime's C files, the QBE and lowerer executables and the Onigmo archive
+  # (bc2cpp, pathb-qbe-emit.rb), the runtime's C files, the code generator, the lowerer executable and the Onigmo archive
   # (scripts/setup-mrbbc-scripts.rb writes them into the helper's stamp).
   # ir_output: a path to keep the program's Path B IR at (in OUTPUT's file system), or nil.
   # ir: the program's Path B IR, already lowered (a world image's, scripts/mrbbc-world-image.rb --ir), in place of SOURCES'.
@@ -104,8 +119,7 @@ module ScriptWorldMrbbcBuild
     target = File.basename(output)
     output = File.dirname(output)
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
-    qbe = self.qbe
-    abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
+    codegen = ensure_codegen
     uv = MrbbcRuntimeCache.host_libraries(method(:capture))
     lower = ensure_lower
     onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)
@@ -124,7 +138,7 @@ module ScriptWorldMrbbcBuild
       ruby_env, ruby = self.ruby
       File.binwrite(ssa, capture(ruby_env.merge(record_env), *ruby, *record, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
       asm = File.join(dir, 'program.s')
-      File.binwrite(asm, capture(qbe, ssa))
+      File.binwrite(asm, capture(codegen, ssa))
       runtime = File.join(root, 'tests/mrbbc/runtime')
       exe = File.join(dir, target)
       status_flag = return_status ? ['-DMRBBC_RETURN_STATUS=1'] : []
@@ -160,7 +174,7 @@ module ScriptWorldMrbbcBuild
                       c_dependencies(cc, [*cflags, "-I#{runtime}"],
                                      ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'uv_driver.c'].map { |c| File.join(runtime, c) } +
                                        MrbbcRuntimeCache.host_sources),
-                      [qbe, lower, onig_lib], lower_sources)
+                      codegen_inputs, [lower, onig_lib], lower_sources)
         inputs.concat([JSON_PRELUDE], MrbbcRuntimeCache.includes(JSON_HOST, false)) if json
       end
       File.rename(exe, File.join(output, target))

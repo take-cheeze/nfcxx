@@ -53,13 +53,15 @@
   run: |
     MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
     MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
-- name: lowering (value 4, separate gem parts, and value 16)
+- name: lowering (value 4, separate gem parts, value 16, and QBE)
   run: |
     MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
     MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --sym-ids" bundle exec tests/mrbbc/lower/run.sh
     MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_C_EMIT_FLAGS=--pack-call-names MRBBC_LOWER_FLAGS="--no-ic --shared-dispatch --flat-dispatch --no-flt-inline --no-mul-inline --sym-ids --prune-uncalled" bundle exec tests/mrbbc/lower/run.sh
     MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
     MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
+    # QBE in the place of tools/pathb-cg, which every other leg uses (scripts/mrbbc-codegen)
+    NFCXX_PATHB_CODEGEN=qbe bundle exec tests/mrbbc/lower/run.sh
     MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
 # The runtime on MMTk (tools/mmtk-mrbbc, built with the runner's cargo; docs/notes/mrbbc-mmtk.md): the collector tests, then
 # the lowered programs linked with the binding. Then the Lua runtime's collector test on the same binding
