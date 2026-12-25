@@ -2168,7 +2168,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const CallArgs ca = emit_call_args(c, "sargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const std::string id = c.fresh();
           if (compact_sends() && n != 15 && k != 15) {  // COMPACT: the lookup and the call; no method is the builtin's branch
-            emit_send_ic(c, id, 2, 0, false, 0, name, c.reg(x[0]), ca, n, k, blk);
+            emit_send_ic(c, id, 0, 0, false, 0, name, c.reg(x[0]), ca, n, k, blk);
             const std::string u = c.fresh(), none = c.fresh();
             c.line("(let " + u + " bool (eq int " + id + " (const int " + num(kSendIcUnwind) + ")))");
             c.line("(if " + u + " (then");

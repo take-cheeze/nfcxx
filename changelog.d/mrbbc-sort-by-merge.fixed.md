@@ -1,0 +1,1 @@
+- mrbbc: `Array#sort_by` took quadratic time (4.5 s for 50000 keys). It is a stable merge sort now (5 ms).

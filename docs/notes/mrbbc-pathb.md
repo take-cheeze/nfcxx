@@ -5814,6 +5814,12 @@ of the binary. `mrbbc_lower --compact` (`bc2cpp --mrbbc-compact`) makes a site a
   through `mrbbc_user_call_kw`, `method_missing`, NoMethodError, and the unwind flag as one result. The site keeps its builtins
   for the receivers no program method is for (the result -1). A splat, a `**h`, and a call bound to one method keep their form.
 - an instance variable is `mrbbc_getiv_ic` or `mrbbc_setiv_ic`;
+- `raise` and the other names of self's own that a class of the program defines are the same call; -1 is the builtin's branch;
+- a frozen String literal is `mrbbc_fstr_ic`, which reads its cell itself;
+- a Symbol literal is a load from `mrbbc_symcells`, an array of words that `mrbbc_sym_cells` fills once, right after
+  `mrbbc_symtab_init` (`sym_cells_fill`). The words are no constants: a name a native part interned before keeps its own id;
+- `a[i] = v` is `mrbbc_setidx` with no Array store in place, a send has no entry of its own (`spec_site`), and no instance is
+  reused by the escape tracking (`esc_prepare`);
 - `--no-enter-inline`, `--no-send-ic-inline`, `--no-inline-calls`, `--no-flt-inline`, `--no-mul-inline` and
   `--no-ivar-direct` are implied.
 
@@ -5821,6 +5827,10 @@ It is on by default from 20000 bodies (`kCompactIreps`), and `--no-compact` turn
 the lookup is the one every other site uses. A block record, an array or an object whose place depends on the method found goes
 to the heap before the call, as at any site whose branches are not written. A module (`--module`) is never compact, and
 `--no-ic` and `--no-sym-names` programs keep their sends.
+
+The C compiler matters as much as the lowering: tcc's code for a world is about four times clang's. For a binary to keep, pass
+`scripts/pathb-c-split.rb` `--cc="clang -std=gnu99 -Os -w -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables"`
+and link with `-fuse-ld=lld -Wl,--gc-sections,--icf=safe,-z,pack-relative-relocs`. tcc remains the faster build to try a change with.
 
 Two reductions apply without the switch. A test of the method number against more than four numbers (does this method keep its
 arguments?) is a search of a shared table (`mrbbc_id_in`) instead of a comparison each. And `mrbbc_mm_try` is

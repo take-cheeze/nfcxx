@@ -42,13 +42,13 @@ Dir.mktmpdir('mrbbc-c-stream') do |dir|
   raise '--compact did not shrink the IR' unless File.size(compact) < File.size(ir)
   raise '--compact lowers no send as one call' unless File.binread(compact).include?('mrbbc_send_ic')
 
-  # (small files, and the largest functions in files of their own)
-  { 'default' => ir, 'compact' => compact }.each do |name, file|
+  # (small files, and the largest functions in files of their own; the smaller ones have the shared data in several files too)
+  { 'default' => [ir, 200_000, 'data.c'], 'compact' => [compact, 60_000, 'data0001.c'] }.each do |name, (file, bytes, data)|
     out_dir = File.join(dir, "split-#{name}")
-    B.capture(RbConfig.ruby, File.join(B::ROOT, 'scripts/pathb-c-split.rb'), '--chunk-bytes=200000', '--big-bytes=40000',
+    B.capture(RbConfig.ruby, File.join(B::ROOT, 'scripts/pathb-c-split.rb'), "--chunk-bytes=#{bytes}", '--big-bytes=40000',
               "--cc=#{[cc, *cflags].join(' ')}", file, out_dir)
     files = Dir.children(out_dir).grep(/\.c\z/)
-    raise "one file only: #{files}" unless files.grep(/\Ac/).length > 1 && files.grep(/\Abig/).any? && files.include?('data.c')
+    raise "one file only: #{files}" unless files.grep(/\Ac/).length > 1 && files.grep(/\Abig/).any? && files.include?(data)
 
     exe = File.join(dir, "split-#{name}.exe")
     B.capture(cc, *cflags, "@#{File.join(out_dir, 'objects.txt')}", *objects, File.join(runtime, 'uv_driver.c'), onig_lib,

@@ -126,4 +126,38 @@ a[5] = :e
 $out << a << r.cells
 syms = [:x, :"a b", :+, :x]
 $out << syms << (syms[0].equal?(syms[3])) << { x: 1, "a b": 2 }[:"a b"]
+# a builtin of self's whose name another class defines: self's own method, or the builtin
+class Taker
+  def self.attr_accessor(*names)
+    $out << [:taken, names]
+  end
+  attr_accessor :foo, :bar
+end
+class Plain
+  attr_accessor :foo
+  def rand
+    :own
+  end
+
+  def go
+    [rand, raise_it]
+  end
+
+  def raise_it
+    raise "plain"
+  rescue RuntimeError => e
+    e.message
+  end
+end
+t = Plain.new
+t.foo = 4
+$out << t.foo << t.go
+def top_raise
+  raise IndexError, "top"
+end
+begin
+  top_raise
+rescue IndexError => e
+  $out << e.message
+end
 $out
