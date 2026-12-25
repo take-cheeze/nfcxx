@@ -1533,7 +1533,7 @@ imgload(QbeMir *q)
 			for (size_t i = 0; i < f->nref; i++) {
 				f->ref[i].at = rd64(&r);
 				f->ref[i].kind = rd8(&r);
-				if (f->ref[i].kind > QSL_EHTLS)
+				if (f->ref[i].kind > QSL_OSRFN)
 					r.bad = 1;
 				f->ref[i].tyid = (int)rd32(&r);
 				f->ref[i].off = (int64_t)rd64(&r);

@@ -189,6 +189,62 @@ reach(Fn *f, Blk *from, uint nb)
 	return r;
 }
 
+/* A block of its own just before loop header h, which every entry of the loop from outside goes through: it takes
+   over h's one jump from outside the loop, if it has just one, with the phi arguments of that edge (each phi of h
+   has one in the new block, in the same order, and reads it). New entries are then jumps to this block. (*nb: the
+   next block id; dom is filldom's, on f as it was.) */
+static Blk *
+prehdr(Fn *f, Blk *h, uint *nb)
+{
+	Blk *j = newblk(), *out = 0, **link;
+	Phi **pl = &j->phi;
+	uint nout = 0;
+
+	for (uint q = 0; q < h->npred; q++)
+		if (!dom(h, h->pred[q])) {
+			out = h->pred[q];
+			nout++;
+		}
+	if (nout != 1)
+		out = 0;
+	j->name = strf(PFn, "%s.pre", h->name);
+	j->id = (*nb)++;
+	j->jmp.type = Jjmp;
+	j->s1 = h;
+	for (link = &f->start; *link != h; link = &(*link)->link)
+		;
+	*link = j;
+	j->link = h;
+	if (out)
+		for (uint k = 0; k < nsuccslot(out); k++)
+			if (*succslot(out, k) == h)
+				*succslot(out, k) = j;
+	for (Phi *p = h->phi; p; p = p->link) {
+		Phi *pj = alloc(sizeof *pj);
+		pj->to = newtmp("cont", p->cls, f);
+		pj->cls = p->cls;
+		pj->arg = vnew(1, sizeof pj->arg[0], PFn);
+		pj->blk = vnew(1, sizeof pj->blk[0], PFn);
+		for (uint n = 0; n < p->narg; n++)
+			if (p->blk[n] == out) {
+				pj->arg[0] = p->arg[n];
+				pj->blk[0] = out;
+				pj->narg = 1;
+				p->narg--;
+				p->arg[n] = p->arg[p->narg];
+				p->blk[n] = p->blk[p->narg];
+				break;
+			}
+		vgrow(&p->arg, p->narg + 1);
+		vgrow(&p->blk, p->narg + 1);
+		p->arg[p->narg] = pj->to;
+		p->blk[p->narg++] = j;
+		*pl = pj;
+		pl = &pj->link;
+	}
+	return j;
+}
+
 const char *
 qbecont_make(Fn *f, Blk *b, int layout, const char *name, QbeCont *c)
 {
@@ -196,7 +252,8 @@ qbecont_make(Fn *f, Blk *b, int layout, const char *name, QbeCont *c)
 	char *mark, *wide;
 	int ret, t, *ndef, nlive = 0, ntmp0, multi = 0;
 	uint nb, n;
-	Blk *s, *x, **link;
+	Blk *s, *x, **link, *hm = 0;
+	int bcopy;
 	Ref buf;
 	Ins *ins;
 	uint nins = 0;
@@ -280,14 +337,56 @@ qbecont_make(Fn *f, Blk *b, int layout, const char *name, QbeCont *c)
 	c->size = layout == QBECONT_BYTMP ? 8L * ntmp0 : 8L * (nlive ? nlive : 1);
 	c->ret = ret;
 
-	/* the new start: the buffer, each live temporary loaded (one of b's phis: into a temporary of its own, the phi's
-	   argument from here), then b */
+	/* The way in. The frame stands at b's start, inside the loops around b; what matters to the code MIR makes is
+	   the innermost of them, whose invariants it moves out only when the loop's header has one entry from outside,
+	   from the block laid out just before it (mir-gen.c's find_loop_entry_edge). An edge from the new start
+	   straight to the header would be a second entry (15% on a matrix product's inner loop). So the entry keeps
+	   that shape (prehdr): the header gets a block of its own before it, which takes over its entry from outside
+	   and is where the new start jumps. When b is not the header (it ends an iteration: b is where the count
+	   is), entering b would make it a second way into the loop besides the header, once a loop around it comes
+	   back there; instead a copy of b runs the rest of this iteration and enters the loop as b's jump says, through
+	   that block. The loops further out get a second entry and are not loops to MIR (measured: no loss).
+	   A loop is a jump back to a block that dominates its source; hm, the header of the innermost one with b. */
+	filldom(f);
+	mark = emalloc(nb + 1);
+	{
+		Blk **st = emalloc((nb + 1) * sizeof *st);
+		for (x = f->start; x; x = x->link)
+			for (uint k = 0; k < nsuccslot(x); k++) {
+				Blk *h = *succslot(x, k);
+				uint ns = 0;
+				if (!h || !dom(h, x) || (hm && dom(h, hm)))   /* (not a loop, or not further in than hm) */
+					continue;
+				memset(mark, 0, nb + 1);   /* the loop's blocks: those that reach x without passing h */
+				mark[h->id] = 1;
+				if (!mark[x->id]) {
+					mark[x->id] = 1;
+					st[ns++] = x;
+				}
+				while (ns) {
+					Blk *y = st[--ns];
+					for (uint q = 0; q < y->npred; q++)
+						if (!mark[y->pred[q]->id]) {
+							mark[y->pred[q]->id] = 1;
+							st[ns++] = y->pred[q];
+						}
+				}
+				if (mark[b->id])
+					hm = h;
+			}
+		free(st);
+	}
+	free(mark);
+
+	/* the new start: the buffer, each live temporary loaded (one of b's phis, when b is entered: into a temporary
+	   of its own, the phi's argument on that edge) */
 	s = newblk();
 	s->name = strf(PFn, "cont.start");
-	s->id = nb;
+	s->id = nb++;
 	buf = newtmp("cont", Kl, f);
 	ins = vnew(1 + 2 * (ulong)nlive, sizeof ins[0], PFn);
 	ins[nins++] = (Ins){.op = Opar, .cls = Kl, .to = buf};
+	bcopy = hm && hm != b;
 	for (Phi *p = b->phi; p; p = p->link)
 		p->visit = -1;
 	for (n = 0; n < c->nlive; n++) {
@@ -297,7 +396,7 @@ qbecont_make(Fn *f, Blk *b, int layout, const char *name, QbeCont *c)
 			addr = newtmp("cont", Kl, f);
 			ins[nins++] = (Ins){.op = Oadd, .cls = Kl, .to = addr, .arg = {buf, getcon(l->off, f)}};
 		}
-		for (Phi *p = b->phi; p; p = p->link)
+		for (Phi *p = bcopy ? 0 : b->phi; p; p = p->link)
 			if (req(p->to, TMP(l->tmp))) {
 				to = newtmp("cont", l->cls, f);
 				p->visit = (int)to.val;
@@ -306,20 +405,77 @@ qbecont_make(Fn *f, Blk *b, int layout, const char *name, QbeCont *c)
 	}
 	s->ins = ins;
 	s->nins = nins;
-	for (Phi *p = b->phi; p; p = p->link) {
-		vgrow(&p->arg, p->narg + 1);
-		vgrow(&p->blk, p->narg + 1);
-		p->arg[p->narg] = p->visit >= 0 ? TMP(p->visit) : CON_Z;   /* (a phi nothing reads: any value) */
-		p->blk[p->narg++] = s;
-		p->visit = 0;
-	}
 	s->jmp.type = Jjmp;
-	s->s1 = b;
+	if (bcopy) {   /* b again, without its phis (their values are loaded): what b jumps to has one more predecessor */
+		Blk *bc = newblk();
+		bc->name = strf(PFn, "%s.cont", b->name);
+		bc->id = nb++;
+		vfree(bc->ins);
+		bc->ins = vnew(b->nins, sizeof b->ins[0], PFn);
+		if (b->nins)
+			memcpy(bc->ins, b->ins, b->nins * sizeof b->ins[0]);
+		bc->nins = b->nins;
+		bc->jmp = b->jmp;
+		bc->s1 = b->s1;
+		bc->s2 = b->s2;
+		vfree(bc->tab);
+		bc->tab = vnew(b->ntab, sizeof b->tab[0], PFn);
+		if (b->ntab)
+			memcpy(bc->tab, b->tab, b->ntab * sizeof b->tab[0]);
+		bc->ntab = b->ntab;
+		bc->ehmode = b->ehmode;
+		bc->ehlp = b->ehlp;
+		for (x = f->start; x; x = x->link)
+			for (Phi *p = x->phi; p; p = p->link)
+				for (n = 0; n < p->narg; n++)
+					if (p->blk[n] == b) {
+						vgrow(&p->arg, p->narg + 1);
+						vgrow(&p->blk, p->narg + 1);
+						p->arg[p->narg] = p->arg[n];
+						p->blk[p->narg++] = bc;
+						break;
+					}
+		if (hassucc(bc, hm)) {   /* its entry into the loop: through the header's block before it */
+			x = prehdr(f, hm, &nb);
+			for (uint k = 0; k < nsuccslot(bc); k++)
+				if (*succslot(bc, k) == hm)
+					*succslot(bc, k) = x;
+			for (Phi *p = hm->phi, *pj = x->phi; p; p = p->link, pj = pj->link)
+				for (n = 0; n < p->narg; n++)
+					if (p->blk[n] == bc) {
+						vgrow(&pj->arg, pj->narg + 1);
+						vgrow(&pj->blk, pj->narg + 1);
+						pj->arg[pj->narg] = p->arg[n];
+						pj->blk[pj->narg++] = bc;
+						p->narg--;
+						p->arg[n] = p->arg[p->narg];
+						p->blk[n] = p->blk[p->narg];
+						break;
+					}
+		}
+		s->s1 = bc;
+		bc->link = f->start;
+		f->start = bc;
+	} else {
+		Phi *to = b->phi;
+		s->s1 = b;
+		if (hm) {
+			s->s1 = prehdr(f, b, &nb);
+			to = s->s1->phi;
+		}
+		for (Phi *p = b->phi; p; p = p->link, to = to->link) {
+			vgrow(&to->arg, to->narg + 1);
+			vgrow(&to->blk, to->narg + 1);
+			to->arg[to->narg] = p->visit >= 0 ? TMP(p->visit) : CON_Z;   /* (a phi nothing reads: any value) */
+			to->blk[to->narg++] = s;
+			p->visit = 0;
+		}
+	}
 	s->link = f->start;
 	f->start = s;
 
 	/* what is left of f: the blocks, the pads, the phis' arguments */
-	mark = reach(f, s, nb + 1);
+	mark = reach(f, s, nb);
 	for (x = f->start; x; x = x->link)
 		if (mark[x->id])
 			for (Phi *p = x->phi; p; p = p->link) {
