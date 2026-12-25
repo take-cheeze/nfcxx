@@ -11,10 +11,163 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/rbtree.h>
 #include <unistd.h>
 
 #include "qbemir-elf.h"
 #include "qbemir-os.h"
+
+/* ---- unwind tables ----
+   Apple's unwinder has two ways to know code that no image holds. __register_frame takes one FDE, but such a frame has no
+   Mach-O header, and macOS 15's unw_set_reg, which a personality calls to set a landing pad, reads the header of the
+   frame's image (is it arm64e, whose return addresses are signed?) without a test for none: it crashes. So the other way
+   (macOS 14 and later): the unwinder asks a function of ours for the tables of an address, and gets with them a header,
+   one of plain arm64. It keeps the FDEs it finds, by that header: each registration has its own, to take them back by.
+   Without that interface (macOS before 14) it is __register_frame. */
+struct unw_dynamic_unwind_sections {   /* (libunwind's own header, which the SDK does not have) */
+	uintptr_t dso_base, dwarf_section;
+	size_t dwarf_section_length;
+	uintptr_t compact_unwind_section;
+	size_t compact_unwind_section_length;
+};
+typedef int FindSections(uintptr_t, struct unw_dynamic_unwind_sections *);
+extern int __unw_add_find_dynamic_unwind_sections(FindSections *) __attribute__((weak_import));
+extern int __unw_remove_find_dynamic_unwind_sections(FindSections *) __attribute__((weak_import));
+extern void __unw_remove_dynamic_fde(uintptr_t) __attribute__((weak_import));
+
+typedef struct {
+	struct mach_header_64 h;
+	rb_node_t node;
+	uintptr_t lo, hi;   /* the code */
+	const unsigned char *p;
+	size_t len;
+} Frames;
+
+static int
+framescmp(void *u, const void *a, const void *b)
+{
+	const Frames *x = a, *y = b;
+
+	(void)u;
+	return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+
+static int
+framesat(void *u, const void *a, const void *key)
+{
+	const Frames *x = a;
+	uintptr_t v = *(const uintptr_t *)key;
+
+	(void)u;
+	return x->hi <= v ? -1 : x->lo > v;
+}
+
+/* The unwinder calls findframes with a lock of its own held, which adding and removing findframes takes too: that is done
+   with findlock held, never frameslock. */
+static const rb_tree_ops_t framesops = {framescmp, framesat, offsetof(Frames, node), 0};
+static rb_tree_t frames;
+static int framesinit;
+static pthread_rwlock_t frameslock = PTHREAD_RWLOCK_INITIALIZER;
+static size_t nfind;
+static pthread_mutex_t findlock = PTHREAD_MUTEX_INITIALIZER;
+
+static int
+findframes(uintptr_t pc, struct unw_dynamic_unwind_sections *r)
+{
+	Frames *f;
+
+	pthread_rwlock_rdlock(&frameslock);
+	f = framesinit ? rb_tree_find_node(&frames, &pc) : 0;
+	if (f) {
+		memset(r, 0, sizeof *r);
+		r->dso_base = (uintptr_t)&f->h;
+		r->dwarf_section = (uintptr_t)f->p;
+		r->dwarf_section_length = f->len;
+	}
+	pthread_rwlock_unlock(&frameslock);
+	return f != 0;
+}
+
+static int
+hasfind(void)
+{
+	return __unw_add_find_dynamic_unwind_sections && __unw_remove_find_dynamic_unwind_sections && __unw_remove_dynamic_fde;
+}
+
+static void
+eachfde(const unsigned char *p, void (*f)(const void *))
+{
+	uint32_t n, id;
+
+	for (; memcpy(&n, p, 4), n; p += 4 + n) {
+		memcpy(&id, p + 4, 4);
+		if (id)   /* (0: a CIE) */
+			f(p);
+	}
+}
+
+void
+qos_addframes(void *p, const void *code, size_t len)
+{
+	Frames *f;
+	uint32_t n;
+
+	if (!hasfind()) {
+		eachfde(p, __register_frame);
+		return;
+	}
+	f = calloc(1, sizeof *f);
+	if (!f)
+		abort();
+	f->h.magic = MH_MAGIC_64;
+	f->h.cputype = CPU_TYPE_ARM64;
+	f->h.cpusubtype = CPU_SUBTYPE_ARM64_ALL;
+	f->h.filetype = MH_DYLIB;
+	f->lo = (uintptr_t)code;
+	f->hi = f->lo + len;
+	f->p = p;
+	while (memcpy(&n, f->p + f->len, 4), n)
+		f->len += 4 + n;
+	pthread_mutex_lock(&findlock);
+	if (!nfind++ && __unw_add_find_dynamic_unwind_sections(findframes) != 0) {
+		fprintf(stderr, "qbemir: the unwinder takes no more tables\n");
+		abort();
+	}
+	pthread_mutex_unlock(&findlock);
+	pthread_rwlock_wrlock(&frameslock);
+	if (!framesinit) {
+		rb_tree_init(&frames, &framesops);
+		framesinit = 1;
+	}
+	if (rb_tree_insert_node(&frames, f) != f)
+		abort();   /* (code still registered was freed) */
+	pthread_rwlock_unlock(&frameslock);
+}
+
+void
+qos_delframes(void *p, const void *code)
+{
+	uintptr_t pc = (uintptr_t)code;
+	Frames *f;
+
+	if (!hasfind()) {
+		eachfde(p, __deregister_frame);
+		return;
+	}
+	pthread_rwlock_wrlock(&frameslock);
+	f = rb_tree_find_node(&frames, &pc);
+	if (f)
+		rb_tree_remove_node(&frames, f);
+	pthread_rwlock_unlock(&frameslock);
+	if (!f)
+		return;
+	__unw_remove_dynamic_fde((uintptr_t)&f->h);
+	free(f);
+	pthread_mutex_lock(&findlock);
+	if (!--nfind)   /* (this library may be unloaded) */
+		__unw_remove_find_dynamic_unwind_sections(findframes);
+	pthread_mutex_unlock(&findlock);
+}
 
 int
 qbemir_gdb_wanted(void)
@@ -425,7 +578,7 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 	}
 	if (ehx) {
 		o->ehf = o->mem + l.at[ehx];
-		qos_addframes(o->ehf);
+		qos_addframes(o->ehf, o->mem, o->len);
 	}
 	ok = 1;
 out:
@@ -456,7 +609,7 @@ asmobj_free(AsmObj *o)
 	if (!o)
 		return;
 	if (o->ehf)
-		qos_delframes(o->ehf);
+		qos_delframes(o->ehf, o->mem);
 	if (o->mem)
 		munmap(o->mem, o->len);
 	free(o->sym);
