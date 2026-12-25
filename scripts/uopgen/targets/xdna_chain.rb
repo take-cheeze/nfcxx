@@ -52,8 +52,8 @@ module UopGen
 
     def fail!(msg) = raise(Unplannable, msg)
 
-    # spec: {hid:, input: width of the host's input or nil, gains: at most this many a launch, bits: of a weight (4),
-    # kinds: {name => ops}}
+    # spec: {hid:, input: width of the host's input or nil, gains: at most this many a launch, bits: of a weight (4), eps: of the rmsnorms
+    # (1e-6), kinds: {name => ops}}
     def lower(spec, kind)
       recs = []
       gains = []
@@ -268,10 +268,11 @@ module UopGen
         [k, { config: config(l, recs), gains: gains, matrices: mats, weight_bytes: weight_bytes(spec, l, recs), steps: fixed,
               output: st[k][2], host_input: spec[:kinds][k][0][0] == :matmul, us: (l[:time][k] * 1e6).round }]
       end
-      { nt: nt, bits: bits(spec), kc: l[:kc], ga: l[:ga], gh: gh, hid: spec[:hid], input: spec[:input] || 0, max_gains: spec[:gains],
+      { nt: nt, bits: bits(spec), eps: spec[:eps] || 1e-6, kc: l[:kc], ga: l[:ga], gh: gh, hid: spec[:hid], input: spec[:input] || 0, max_gains: spec[:gains],
         gain_pieces: gain_pieces, head_words: head, stream_pieces: spec[:hid] * nt / PIECE, cfg_words: CFG_WORDS,
         max_recs: MAX_RECS, stack: STACK, core_bytes: fixed_bytes(spec, nt, l[:kc]) + l[:ga] * nt * ROWS * F32,
-        a_stream: 0, a_input: arena(spec, l)[:input], a_out: out, arena: out + st.values.map(&:last).max, kinds: kinds }
+        a_stream: 0, a_input: arena(spec, l)[:input], a_out: out, arena: out + st.values.map(&:last).max, kinds: kinds,
+        **(spec[:model] ? { model: spec[:model] } : {}) }
     end
 
     # PLaMo 3 2B: a launch is a layer after its attention, up to the next layer's queries, keys and values
@@ -285,37 +286,48 @@ module UopGen
     end
     SPECS = { "plamo3" => PLAMO3 }.freeze
 
-    # a pre-norm decoder (Llama, Qwen3) from its Hugging Face config: the same launches; the vocabulary padded to whole groups
+    # a pre-norm decoder's launches (Llama, Qwen3): q, kv, inter: the widths of the queries, of the keys, of the gate; the
+    # vocabulary padded to a multiple of 4 groups a core (251 groups, Llama 3.2's, would only split into 251 parts)
+    def layers_spec(hid:, q:, kv:, inter:, vocab:, bits:, eps:)
+      vocab = (vocab + 4 * NCOL - 1) / (4 * NCOL) * 4 * NCOL
+      mlp = [[:matmul, "o", q, hid], [:add], [:norm, "mlp"], [:matmul, "gu", hid, 2 * inter], [:swiglu],
+             [:matmul, "d", inter, hid], [:add], [:norm, "next"]]
+      qkv = [[:matmul, "qkv", hid, q + 2 * kv], [:output]]
+      { hid: hid, input: q, gains: 2, bits: bits, eps: eps,
+        kinds: { "rfirst" => [[:norm, "next"]] + qkv, "rmid" => mlp + qkv,
+                 "rlast" => mlp + [[:matmul, "head", hid, vocab], [:output]] } }
+    end
+
+    # from its Hugging Face config
     def decoder(c, bits)
       h, i, nh = c.values_at("hidden_size", "intermediate_size", "num_attention_heads")
       hd = c["head_dim"] || h / nh
       fail!("hidden_act #{c["hidden_act"]}") unless c["hidden_act"] == "silu"
-      fail!("rms_norm_eps #{c["rms_norm_eps"]}, the kernels have 1e-6") unless c["rms_norm_eps"] == 1e-6
       fail!("matmuls with a bias") if c["attention_bias"] || c["mlp_bias"]
-      mlp = [[:matmul, "o", nh * hd, h], [:add], [:norm, "mlp"], [:matmul, "gu", h, 2 * i], [:swiglu], [:matmul, "d", i, h],
-             [:add], [:norm, "next"]]
-      qkv = [[:matmul, "qkv", h, (nh + 2 * c["num_key_value_heads"]) * hd], [:output]]
-      vocab = (c["vocab_size"] + NCOL - 1) / NCOL * NCOL
-      { hid: h, input: nh * hd, gains: 2, bits: bits,
-        kinds: { "rfirst" => [[:norm, "next"]] + qkv, "rmid" => mlp + qkv,
-                 "rlast" => mlp + [[:matmul, "head", h, vocab], [:output]] } }
+      layers_spec(hid: h, q: nh * hd, kv: (c["num_key_value_heads"] || nh) * hd, inter: i, vocab: c["vocab_size"], bits: bits,
+                  eps: c["rms_norm_eps"] || 1e-6)
     end
 
-    # a named spec, a model's config.json (int8 weights), or a file: {"hid":, "input":, "gains":, "bits":, "kinds": {name: [["matmul", name, k, n], ..]}}
+    # a named spec, a model's config.json or its ONNX graph (int8 weights), or a file: {"hid":, "input":, "gains":, "bits":, "eps":, "kinds": {name: [["matmul", name, k, n], ..]}}
     def spec(name)
       return SPECS[name] if SPECS.key?(name)
 
+      if name.end_with?(".onnx")
+        require_relative "xdna_chain_onnx"
+        m = XdnaChainOnnx.import(name)
+        return m[:spec].merge(model: m[:model])
+      end
       j = JSON.parse(File.read(name))
       return decoder(j, 8) if j.key?("hidden_size")
 
-      { hid: j["hid"], input: j["input"], gains: j["gains"], bits: j["bits"] || 4,
+      { hid: j["hid"], input: j["input"], gains: j["gains"], bits: j["bits"] || 4, eps: j["eps"] || 1e-6,
         kinds: j["kinds"].transform_values { |ops| ops.map { |op, *a| [op.to_sym, *a] } } }
     end
   end
 end
 
 if $PROGRAM_NAME == __FILE__
-  abort "usage: xdna_chain.rb #{UopGen::XdnaChain::SPECS.keys.join("|")}|SPEC.json|config.json TOKENS > plan.json" unless ARGV.size == 2
+  abort "usage: xdna_chain.rb #{UopGen::XdnaChain::SPECS.keys.join("|")}|SPEC.json|config.json|MODEL.onnx TOKENS > plan.json" unless ARGV.size == 2
   begin
     puts JSON.generate(UopGen::XdnaChain.plan(UopGen::XdnaChain.spec(ARGV[0]), Integer(ARGV[1])))
   rescue UopGen::XdnaChain::Unplannable => e

@@ -564,13 +564,13 @@ class ChainModel:
         return self._result(last)
 
 
-def _hostops():
-    """hostops.c, built on first use (gcc) next to the source"""
+def _hostops(hd=128):
+    """hostops.c for heads of hd, built on first use (gcc) next to the source"""
     import ctypes, subprocess
-    src, so = HERE / "hostops.c", HERE / "hostops.so"
+    src, so = HERE / "hostops.c", HERE / ("hostops.so" if hd == 128 else f"hostops{hd}.so")
     if not so.exists() or so.stat().st_mtime < src.stat().st_mtime:
         subprocess.run(["gcc", "-O3", "-march=native", "-fassociative-math", "-fno-signed-zeros", "-fno-trapping-math",
-                        "-fopenmp", "-shared", "-fPIC", "-o", str(so), str(src), "-lm"], check=True)
+                        "-fopenmp", "-shared", "-fPIC", f"-DHD={hd}", "-o", str(so), str(src), "-lm"], check=True)
     lib = ctypes.CDLL(str(so))
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     sig = {"attn_rows": ([P, I, I, I, I, I, I, P, P, P, P, I, F, P, P, P], I),

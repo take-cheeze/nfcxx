@@ -149,7 +149,7 @@ def design(L, kind):
     def K(name, args):
         return ExternalFunction(f"{name.lower()}_c", source_file=src, arg_types=args,
                                 compile_flags=[f"-DK_{name}", f"-DNT={NT}", f"-DKC={L.KC}", f"-DGA={L.GA}", f"-DGH={GH}",
-                                               f"-DBITS={L.BITS}",
+                                               f"-DBITS={L.BITS}", f"-DEPS={P['eps']!r}f",
                                                f"-DCFG={P['cfg_words']}"])
 
     kerns = [K("RCFG", [piece_ty, cfg_ty]), K("PICK", [piece_ty, m_ty, i32, i32, i32, i32]),

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""A Hugging Face pre-norm decoder with q/k norms (Qwen3) on the XDNA2 NPU, from its config.json alone:
+"""A pre-norm decoder (Qwen3, Llama) on the XDNA2 NPU, from its Hugging Face checkpoint or from its ONNX graph:
 scripts/uopgen/targets/xdna_chain.rb plans the launches (int8 weights, a scale a row), rows_design.py builds and runs them,
-the host does the attention between them (hostops.c).
+the host does the attention between them (hostops.c).  MODEL is a checkpoint directory (config.json and safetensors), or
+the .onnx file that ONNX Runtime GenAI's exporter makes (onnx-community's), tokenizer.json beside it.
 
-  decoder_xdna.py build CHECKPOINT BUILD [--rows 16]
-  decoder_xdna.py run CHECKPOINT BUILD --prompt "..." [--max-new 64] [--no-spec]
-  decoder_xdna.py eval CHECKPOINT BUILD --text FILE [--tokens 224]    # against the float32 reference, teacher-forced
+  decoder_xdna.py build MODEL BUILD [--rows 16]
+  decoder_xdna.py run MODEL BUILD --prompt "..." [--max-new 64] [--no-spec]
+  decoder_xdna.py eval MODEL BUILD --text FILE [--tokens 224]
+      # teacher-forced, against the float32 reference (a checkpoint) or onnxruntime on the CPU (an ONNX file)
 
 The tokenizer needs the `tokenizers` package in TOKENIZER_PYTHON (default: this Python)."""
 import argparse
@@ -33,57 +35,120 @@ def quantize(w, bits):
     return np.clip(np.round(w / s[:, None]), -top, top).astype(np.int8), s.astype(np.float32)
 
 
+class Checkpoint:
+    """a Hugging Face directory's weights and shape.  w(i, name): layer i's matrix [out, in], fp32"""
+    NAMES = {**{x: f"self_attn.{x}_proj" for x in "qkvo"}, **{x: f"mlp.{x}_proj" for x in ("gate", "up", "down")}}
+
+    def __init__(self, path):
+        m = self.m = llm_reference.Model.load(path, cache_bytes=0)
+        self.L, self.H, self.nh, self.nkv, self.hd, self.vocab = m.L, m.H, m.nh, m.nkv, m.hd, m.vocab
+        self.scale, self.window, self.dir, self.weight = m.hd ** -0.5, 0, Path(path), m.weight
+        self.spec = self.dir / "config.json"
+        self.ln = lambda i, n: m.weight(f"model.layers.{i}.{n}.weight")
+        self.w = lambda i, n: self.ln(i, self.NAMES[n])
+        self.norms = lambda i: (self.ln(i, "input_layernorm") if i < m.L else m.weight("model.norm.weight"),
+                                self.ln(i, "post_attention_layernorm") if i < m.L else None)
+        self.qk = lambda i: [np.array(self.ln(i, f"self_attn.{x}_norm")) if m.qk_norm else None for x in "qk"]
+        self.head, self.embed = lambda: m.weight(m._head), lambda: m.weight("model.embed_tokens.weight")
+
+    def cos_sin(self, pos):
+        f = np.outer(pos, self.m.inv_freq)
+        return np.cos(f), np.sin(f)
+
+    def reference(self, ids):
+        return self.m.forward_full(ids)[0]
+
+
+class Onnx:
+    """the same from an ONNX file, by the names that xdna_chain_onnx.rb found in it (the plan's model)"""
+
+    def __init__(self, path, model):
+        import onnx
+        from onnx import numpy_helper
+        g = onnx.load(path).graph  # with its external data
+        init = {t.name: t for t in g.initializer}
+        self.path, self.dir, self.spec, a = path, Path(path).parent, Path(path), model
+        self.L, self.H, self.nh, self.nkv, self.hd = len(a["layers"]), a["hid"], a["nh"], a["nkv"], a["hd"]
+        self.vocab, self.scale, self.window = a["vocab"], a["scale"], a["window"]
+        get = lambda n: numpy_helper.to_array(init[n]).astype(np.float32)
+        mat = lambda w: get(w["name"]).T if w["t"] else get(w["name"])
+        ly = a["layers"]
+        self.w = lambda i, n: mat(ly[i]["mats"][n])
+        self.norms = lambda i: (get(ly[i]["attn_norm"]), get(ly[i]["mlp_norm"])) if i < self.L else (get(a["final_norm"]), None)
+        self.qk = lambda i: [get(ly[i][x]) if ly[i][x] else None for x in ("qn", "kn")]
+        self.head, self.embed = lambda: mat(a["head"]), lambda: get(a["embed"])
+        self.cos, self.sin = get(a["cos"]), get(a["sin"])
+
+    def cos_sin(self, pos):
+        return self.cos[pos], self.sin[pos]
+
+    def reference(self, ids):
+        """onnxruntime's logits for the same file, on the CPU"""
+        import onnxruntime as ort
+        s = ort.InferenceSession(self.path, providers=["CPUExecutionProvider"])
+        T, feed = len(ids), {}
+        for i in s.get_inputs():
+            if i.name == "input_ids":
+                v = np.array([ids], np.int64)
+            elif i.name == "attention_mask":
+                v = np.ones((1, T), np.int64)
+            elif i.name == "position_ids":
+                v = np.arange(T, dtype=np.int64)[None]
+            else:
+                v = np.zeros((1, self.nkv, 0, self.hd), np.float16 if i.type == "tensor(float16)" else np.float32)
+            feed[i.name] = v
+        return s.run(["logits"], feed)[0][0].astype(np.float32)
+
+
 class Decoder:
-    def __init__(self, ckpt, bdir, maxlen=1024):
-        m = self.ref = llm_reference.Model.load(ckpt, cache_bytes=0)
-        assert m.qk_norm and m.hd == 128 and m.eps == 1e-6, "hostops.c's attention: q/k norms, heads of 128"
+    def __init__(self, path, bdir, maxlen=1024):
         self.pre = rows_design.Launches(bdir, 1)
         D = self.D = self.pre.D
-        assert D.HID == m.H and set(D.KINDS) == {"rfirst", "rmid", "rlast"}, "the build is of another model"
-        self.ops, self.NT, self.nb = _hostops(), D.NT, maxlen // KB + 1
-        self.maxlen, self.qkv = maxlen, (m.nh + 2 * m.nkv) * m.hd
         t = time.time()
-        W = lambda i, n: m.weight(f"model.layers.{i}.{n}.weight")
-        mat = lambda i, *names: quantize(np.concatenate([W(i, n) for n in names]), D.BITS)
-        norm = lambda i: W(i, "input_layernorm") if i < m.L else m.weight("model.norm.weight")
-        qkv = lambda i: mat(i, *(f"self_attn.{x}_proj" for x in "qkv"))
-        self.wts = [self.pre.weight("rfirst", {"qkv": qkv(0)}, {"next": norm(0)})]
+        m = self.m = Onnx(path, D.p["model"]) if path.endswith(".onnx") else Checkpoint(path)
+        assert D.HID == m.H and set(D.KINDS) == {"rfirst", "rmid", "rlast"} and D.p["input"] == m.nh * m.hd, "another model's build"
+        self.ops, self.NT, self.nb = _hostops(m.hd), D.NT, maxlen // KB + 1
+        self.maxlen, self.qkv = maxlen, (m.nh + 2 * m.nkv) * m.hd
+        mat = lambda i, *names: quantize(np.concatenate([m.w(i, n) for n in names]), D.BITS)
+        norms = [m.norms(i) for i in range(m.L + 1)]
+        self.wts = [self.pre.weight("rfirst", {"qkv": mat(0, *"qkv")}, {"next": norms[0][0]})]
         for i in range(m.L):
             last = i + 1 == m.L
-            mats = {"o": mat(i, "self_attn.o_proj"), "gu": mat(i, "mlp.gate_proj", "mlp.up_proj"), "d": mat(i, "mlp.down_proj"),
-                    **({"head": quantize(m.weight(m._head), D.BITS)} if last else {"qkv": qkv(i + 1)})}
-            self.wts.append(self.pre.weight("rlast" if last else "rmid", mats,
-                                            {"mlp": W(i, "post_attention_layernorm"), "next": norm(i + 1)}))
+            mats = {"o": mat(i, "o"), "gu": mat(i, "gate", "up"), "d": mat(i, "down"),
+                    **({"head": quantize(m.head(), D.BITS)} if last else {"qkv": mat(i + 1, *"qkv")})}
+            self.wts.append(self.pre.weight("rlast" if last else "rmid", mats, {"mlp": norms[i][1], "next": norms[i + 1][0]}))
         print(f"weights packed in {time.time() - t:.1f} s, {sum(w.a.size for w in self.wts) / 1e6:.0f} MB", flush=True)
-        self.embed = np.array(m.weight("model.embed_tokens.weight"))
-        self.qn, self.kn = ([np.array(W(i, f"self_attn.{x}_norm")) for i in range(m.L)] for x in "qk")
+        self.table = np.array(m.embed())
+        self.qk = [m.qk(i) for i in range(m.L)]
         self.cache = [HostBuf(m.nkv * self.nb * 2 * KB * m.hd // 2) for _ in range(m.L)]  # bf16, two an fp32 word
+        g = m.dir / "generation_config.json"
+        eos = json.loads(g.read_text()).get("eos_token_id", []) if g.exists() else []
+        self.eos = {eos} if isinstance(eos, int) else set(eos or [])
         self.pos = 0
 
     def rows(self, toks):
         """the next len(toks) <= NT positions -> their logits [n, vocab].  The caller moves pos: a draft's rows past it
         are overwritten"""
-        m, D, o, n, NT = self.ref, self.D, self.ops, len(toks), self.NT
+        m, D, o, n, NT = self.m, self.D, self.ops, len(toks), self.NT
         assert 0 < n <= NT and self.pos + n <= self.maxlen, "the context is full"
-        P, a = lambda x: x.ctypes.data, self.pre.ar[0].a
+        P, a = lambda x: None if x is None else x.ctypes.data, self.pre.ar[0].a
         h = np.zeros((NT, m.H), np.float32)
-        h[:n] = self.embed[np.asarray(toks)]
+        h[:n] = self.table[np.asarray(toks)]
         a[D.A_H:D.A_H + h.size] = h.reshape(NT, -1, 16).transpose(1, 0, 2).reshape(-1)
-        f = np.outer(np.arange(self.pos, self.pos + n), m.inv_freq)
-        c, s = np.cos(f), np.sin(f)
+        c, s = m.cos_sin(np.arange(self.pos, self.pos + n))
         cs = np.concatenate([c, c, -s, s], 1).astype(np.float32)
         zero, one = np.zeros(NT, np.float32), np.ones(max(self.qkv, D.KINDS["rlast"]["output"] // NT), np.float32)
-        qkv, att = np.empty((n, self.qkv), np.float32), np.empty((n, m.qdim), np.uint16)
+        qkv, att = np.empty((n, self.qkv), np.float32), np.empty((n, m.nh * m.hd), np.uint16)
         name = "rfirst"
         for i in range(m.L + 1):
             raw = self.pre.result(0, name, self.pre.start(0, name, self.wts[i]))
             if i == m.L:
                 break
             o.finish_rows(P(raw), self.qkv, NT, n, P(zero), P(one), P(qkv), self.qkv)
-            rc = o.attn_rows(P(qkv), n, m.nh, m.nkv, m.hd, self.pos, 0, P(cs), P(self.qn[i]), P(self.kn[i]),
-                             P(self.cache[i].a), self.nb, m.hd ** -0.5, P(att), None, None)
+            rc = o.attn_rows(P(qkv), n, m.nh, m.nkv, m.hd, self.pos, m.window, P(cs), *map(P, self.qk[i]),
+                             P(self.cache[i].a), self.nb, m.scale, P(att), None, None)
             assert rc == 0, "hostops.c: unsupported attention shape"
-            o.stage_blk(P(att), n, NT, m.qdim, P(a) + D.A_XO * 4)
+            o.stage_blk(P(att), n, NT, m.nh * m.hd, P(a) + D.A_XO * 4)
             name = "rmid" if i + 1 < m.L else "rlast"
         V = D.KINDS["rlast"]["output"] // NT
         out = np.empty((n, V), np.float32)
@@ -102,13 +167,13 @@ class Decoder:
         """greedy; spec: a pass's free rows check tokens looked up in the text so far.  (tokens, passes)"""
         self.pos = passes = 0
         out = [int(np.argmax(self.feed(ids)[-1]))]
-        while len(out) < max_new and out[-1] not in self.ref.eos_ids and self.pos < self.maxlen:
+        while len(out) < max_new and out[-1] not in self.eos and self.pos < self.maxlen:
             room = min(self.NT, self.maxlen - self.pos, max_new - len(out)) - 1
             d = lookup(ids + out, room) if spec and room > 0 else []
             L = np.argmax(self.rows([out[-1]] + d), 1)
             passes += 1
             j = 0
-            while j < len(d) and L[j] == d[j] and d[j] not in self.ref.eos_ids:
+            while j < len(d) and L[j] == d[j] and d[j] not in self.eos:
                 j += 1
             self.pos += j + 1
             out += d[:j] + [int(L[j])]
@@ -118,16 +183,16 @@ class Decoder:
 def tokenizer(ckpt, what, x):
     code = ("import json, sys\nfrom tokenizers import Tokenizer\nt = Tokenizer.from_file(sys.argv[1])\nx = json.load(sys.stdin)\n"
             "print(json.dumps(t.encode(x).ids if sys.argv[2] == 'encode' else t.decode(x)))")
-    r = subprocess.run([os.environ.get("TOKENIZER_PYTHON", sys.executable), "-c", code, str(Path(ckpt) / "tokenizer.json"), what],
+    r = subprocess.run([os.environ.get("TOKENIZER_PYTHON", sys.executable), "-c", code, str((Path(ckpt).parent if ckpt.endswith(".onnx") else Path(ckpt)) / "tokenizer.json"), what],
                        input=json.dumps(x), stdout=subprocess.PIPE, text=True, check=True)
     return json.loads(r.stdout)
 
 
 def cmd_eval(a):
-    ids = tokenizer(a.checkpoint, "encode", Path(a.text).read_text())[:a.tokens]
-    d = Decoder(a.checkpoint, a.bdir)
+    ids = tokenizer(a.model, "encode", Path(a.text).read_text())[:a.tokens]
+    d = Decoder(a.model, a.bdir)
     got = d.feed(ids)
-    ref, _ = d.ref.forward_full(ids)
+    ref = d.m.reference(ids)
 
     def ppl(L):
         L = L[:-1].astype(np.float64)
@@ -135,13 +200,13 @@ def cmd_eval(a):
         p = L - np.log(np.exp(L).sum(1, keepdims=True))
         return float(np.exp(-p[np.arange(len(ids) - 1), ids[1:]].mean()))
     c = lambda x: x - x.mean(1, keepdims=True)
-    print(f"{len(ids)} tokens: top-1 as float32's {(got.argmax(1) == ref.argmax(1)).mean():.1%}; perplexity {ppl(got):.3f}, "
-          f"float32 {ppl(ref):.3f}; logit rms error {np.sqrt(((c(got) - c(ref)) ** 2).mean()):.3f} of {c(ref).std():.3f}")
+    print(f"{len(ids)} tokens: top-1 as the reference's {(got.argmax(1) == ref.argmax(1)).mean():.1%}; perplexity {ppl(got):.3f}, "
+          f"the reference's {ppl(ref):.3f}; logit rms error {np.sqrt(((c(got) - c(ref)) ** 2).mean()):.3f} of {c(ref).std():.3f}")
 
 
 def cmd_run(a):
-    ids = tokenizer(a.checkpoint, "encode", a.prompt)
-    d = Decoder(a.checkpoint, a.bdir)
+    ids = tokenizer(a.model, "encode", a.prompt)
+    d = Decoder(a.model, a.bdir)
     d.rows([ids[0]])  # the first launches touch the weights' pages
     t0 = time.perf_counter()
     d.pos = 0
@@ -149,7 +214,7 @@ def cmd_run(a):
     t1 = time.perf_counter()
     out, passes = d.generate(ids, a.max_new, not a.no_spec)
     dt = time.perf_counter() - t1 - (t1 - t0)
-    print(tokenizer(a.checkpoint, "decode", out))
+    print(tokenizer(a.model, "decode", out))
     print(f"prompt {len(ids)} tokens in {(t1 - t0) * 1e3:.0f} ms; {len(out)} tokens, {passes} passes of "
           f"{dt / max(passes, 1) * 1e3:.1f} ms: {dt / max(len(out) - 1, 1) * 1e3:.1f} ms/token")
 
@@ -159,7 +224,7 @@ def main():
     sp = ap.add_subparsers(dest="cmd", required=True)
     for c in ("build", "run", "eval"):
         p = sp.add_parser(c)
-        p.add_argument("checkpoint")
+        p.add_argument("model")
         p.add_argument("bdir")
         if c == "build":
             p.add_argument("--rows", type=int, default=16)
@@ -175,7 +240,7 @@ def main():
         import aie.iron as iron
         from aie.iron.device import NPU2
         iron.set_current_device(NPU2())
-        rows_design.build(a.bdir, a.rows, spec=str(Path(a.checkpoint) / "config.json"))
+        rows_design.build(a.bdir, a.rows, spec=a.model if a.model.endswith(".onnx") else str(Path(a.model) / "config.json"))
     else:
         (cmd_run if a.cmd == "run" else cmd_eval)(a)
 

@@ -13,7 +13,9 @@
 #define GSZ (ROWS * NT)
 #define XP (128 / NT * 2 * 72 / 4)  // fp32 words of a piece's 8 tokens in bfp16, hi and lo
 #define XH (8 * XP)  // of a K slice's
+#ifndef EPS
 #define EPS 1e-6f
+#endif
 // a core's vectors are one buffer (a kernel used on two buffers is linked twice): accumulators, residual stream, gains
 #define M_H (GA * GSZ)
 #define M_GB (M_H + GH * GSZ)

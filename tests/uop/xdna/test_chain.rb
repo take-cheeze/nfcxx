@@ -127,7 +127,7 @@ refused("an add of another width", /an add of/) { one[[[:matmul, "o", 3072, 4096
 refused("an add of nothing", /add/) { one[[[:add]]] }
 refused("2-bit weights", /2 bits/) { one[[[:matmul, "o", 3072, 2560], [:output]], bits: 2] }
 refused("a config with gelu", /gelu/) { X.decoder(qwen.merge("hidden_act" => "gelu"), 8) }
-refused("a config with another eps", /eps/) { X.decoder(qwen.merge("rms_norm_eps" => 1e-5), 8) }
+check(X.plan(X.decoder(qwen.merge("rms_norm_eps" => 1e-5), 8), 16)[:eps] == 1e-5 && p16[:eps] == 1e-6, "eps")
 refused("a config with biases", /bias/) { X.decoder(qwen.merge("attention_bias" => true), 8) }
 refused("an unknown op", /unknown op/) { one[[[:gelu]]] }
 puts "xdna chain planner: #{$passed} checks passed"
