@@ -235,6 +235,8 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     if (const RegInfo *p = promoted_slot(at(x, 2))) {
       if (ty.kind == "int" && ty.is_bool) emit("setp.ne.u32 " + dest + ", " + p->ptx + ", 0;");
       else emit(slot_mov(ty, p->ty) + " " + dest + ", " + p->ptx + ";");
+      if (ty.kind == "int" && !ty.is_bool && p->ty.kind == "int" && !p->ty.is_bool && ty.size == p->ty.size && ty.is_signed == p->ty.is_signed)
+        canonical_ = dest;   // (the slot's register holds canonical values: store_stmt, asm_stmt)
       if (const Lin *a = lin_get(p->ptx)) lin_set(dest, *a);
       // a pointer read from its slot is the slot's register while no store changes it (the store gives the register
       // its next generation): an address part made from it inside an if is the same in the next if and can move up

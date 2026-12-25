@@ -3164,6 +3164,52 @@ def asm_outputs_to_scalars(children, aggregates, counter)
   out[0...first] + new_slots + out[first..-1]
 end
 
+# --device-module: neighbouring stores of constant 16-bit pieces into one aligned word of an aggregate slot are one 32-bit store
+# (EDG zeroes a half2 member lane by lane before its constructor runs). Everything else reads and writes a half2 as its word,
+# so these stores alone would split it into two 16-bit fields (split_fields) for the whole function.
+def merge_lane_stores(children, sizes, aligns, counter)
+  at = {}
+  sizes.each_key { |s| at[s] = [s, 0] }
+  all_forms(children).each do |x|
+    next unless head(x) == "let" && x.length == 4 && x[3].is_a?(Array)
+    e = x[3]
+    b = head(e) == "bitcast" ? at[e[2]] : (head(e) == "offset" ? at[e[1]] : nil)
+    at[x[1]] = [b[0], b[1] + (head(e) == "offset" ? e[2].to_i : 0)] if b
+  end
+  half = lambda do |x|
+    next nil unless head(x) == "store" && x.length == 4 && at[x[2]]
+    t = unqualified(x[1])
+    next nil unless (t == "unsigned_short" || t == "short") && head(x[3]) == "const" && x[3][2].is_a?(String)
+    v = x[3][2]
+    next nil unless v.match?(/\A-?(0x[0-9a-fA-F]+|[0-9]+)\z/)
+    [at[x[2]], (v.include?("0x") ? v.to_i(16) : v.to_i) & 0xffff]
+  end
+  walk = lambda do |l|
+    out = []
+    i = 0
+    while i < l.length
+      x = l[i]
+      a = x.is_a?(Array) ? half.call(x) : nil
+      j = i + 1
+      j += 1 while a && j < l.length && head(l[j]) == "let" && l[j].length == 4 && %w[offset bitcast].include?(head(l[j][3]))
+      b = a && j < l.length ? half.call(l[j]) : nil
+      if b && b[0][0] == a[0][0] && (b[0][1] - a[0][1]).abs == 2 && [a[0][1], b[0][1]].min % 4 == 0 && aligns[a[0][0]].to_i >= 4
+        lo, hi = a[0][1] < b[0][1] ? [a, b] : [b, a]
+        q = "%#{counter[:n] += 1}"
+        out.concat(l[(i + 1)...j])
+        out << ["let", q, ["ptr", "unsigned_int"], ["offset", a[0][0], lo[0][1].to_s]]
+        out << ["store", "unsigned_int", q, ["const", "unsigned_int", (lo[1] | (hi[1] << 16)).to_s]]
+        i = j + 1
+        next
+      end
+      out << (x.is_a?(Array) ? walk.call(x) : x)
+      i += 1
+    end
+    out
+  end
+  walk.call(children)
+end
+
 # --device-module: a copy between memory and a part of a struct slot (a memcpy of a row into a member) is loads and stores of
 # its words, which the scalar replacement splits the object at.
 def partial_copies_to_words(children, sizes, counter)
@@ -3601,9 +3647,15 @@ def sroa_function_form(f)
       children = fold_unit_index(children, {}) if $pass_fold_unit
       if $sroa_split
         aggregates = {}
-        children.each { |c| aggregates["$#{c[1]}"] = c[3].to_i if head(c) == "slot" && %w[struct array].include?(head(unqualified(c[2]))) }
+        aligns = {}
+        children.each do |c|
+          next unless head(c) == "slot" && %w[struct array].include?(head(unqualified(c[2])))
+          aggregates["$#{c[1]}"] = c[3].to_i
+          aligns["$#{c[1]}"] = c[4].to_i
+        end
         children = forward_address_slots(children, aggregates) unless aggregates.empty?
         children = asm_outputs_to_scalars(children, aggregates, counter) unless aggregates.empty?
+        children = merge_lane_stores(children, aggregates, aligns, counter) unless aggregates.empty?
         children = partial_copies_to_words(children, aggregates, counter) unless aggregates.empty?
         children = value_of_chosen_address(children, counter)
         children = select_small_indexes(children, counter)

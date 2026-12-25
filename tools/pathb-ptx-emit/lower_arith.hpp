@@ -344,6 +344,8 @@ class FnCtx {
   void int_convert(const std::string &dest, const Ty &ty, const std::string &a, const Ty &aty);
   void float_to_int(const std::string &dest, const Ty &ty, const std::string &a, const Ty &aty);
   void canon(const std::string &dest, const Ty &t);
+  // the register that rval just gave a value of its type's canonical form (a move of one): canon has nothing to do
+  std::string canonical_;
 
   // The Ruby's rval branches for the memory forms: load, load.v, bitcast (to a pointer), offset and index. Returns false
   // when h is not one of them.
