@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # tokens.sh TOOL...: which server gets which secret of access-tokens and netrc-file, for tests/nix/run.sh: tokens.expected. The requests
-# are what token-server.rb saw. Every tool that is run goes through a "curl" that keeps its arguments, to look for secrets in them, in
-# the messages, the lock file and the store. Run in a new, empty directory; needs openssl and Ruby.
+# are what token-server.rb saw. Secrets are looked for in the messages, the lock file and the store; a program "curl", whose arguments
+# others could see, is not to be run. Run in a new, empty directory; needs openssl and Ruby.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 T=$PWD
-export HOME=$T/h NFCXX_NIX_STORE=$T/store; unset XDG_CONFIG_HOME XDG_CACHE_HOME; mkdir h r bin f g
+export HOME=$T/h NFCXX_NIX_STORE=$T/store; export NIX_CONF_DIR=$T/no-conf; unset XDG_CONFIG_HOME XDG_CACHE_HOME; mkdir h r bin f g
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.org GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.org
 export GIT_AUTHOR_DATE='2024-01-02T03:04:05Z' GIT_COMMITTER_DATE='2024-01-02T03:04:05Z'
 (cd r; git init -q -b main; echo '{ outputs = _: { v = "private"; }; }' > flake.nix; git add .; git commit -qm 1; git archive --format=tar.gz --prefix=r-1/ -o ../r.tar.gz HEAD)
@@ -16,8 +16,8 @@ ruby "$here/token-server.rb" r.tar.gz cert.pem key.pem port log "$(git -C r rev-
 trap 'kill $server' EXIT
 until [ -s port ] || ! kill -0 $server; do sleep 0.05; done
 read -r port other < port
-printf '#!/bin/sh\necho "$@" >> %s\nexec %s "$@"\n' "$T/arguments" "$(command -v curl)" > bin/curl; chmod +x bin/curl
-export PATH=$T/bin:$PATH CURL_CA_BUNDLE=$T/cert.pem
+printf '#!/bin/sh\necho "curl $@" | tee -a %s >&2\nexit 2\n' "$T/arguments" > bin/curl; chmod +x bin/curl; : > arguments
+export PATH=$T/bin:$PATH NIX_SSL_CERT_FILE=$T/cert.pem
 plain() { sed -E "s|$T|DIR|g; s/$port/PORT/g; s/$other/OTHER/g; s/[0-9a-f]{40}/REV/g"; }
 H=localhost:$port
 # TOKENS REFERENCE: ? in it is ?host=
@@ -52,7 +52,7 @@ try "$H=SECRET1" "sourcehut:~o/moved?"
 echo "not entries"
 try "SECRET1 $H=SECRET=2" "github:o/r?"
 echo "hosts"
-one() { : > log; "$TOOL" "$@" 2>&1 | tee -a messages | grep -v "^fetching" | sed "s/ (hash.*//; s/: curl.*//" | plain; plain < log; }
+one() { : > log; "$TOOL" "$@" 2>&1 | tee -a messages | grep -v "^fetching" | sed "s/ (hash.*//" | plain; plain < log; }
 one flake prefetch --access-tokens "github.com=SECRET1 $H=SECRET2" "github:o/r?host=github.com@$H"
 echo "where settings are"
 mkdir -p h/.config/nix; echo "extra-access-tokens = $H=SECRET5" > h/.config/nix/secret.conf; echo "!include secret.conf" > h/.config/nix/nix.conf

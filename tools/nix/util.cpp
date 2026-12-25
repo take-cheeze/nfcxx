@@ -750,6 +750,9 @@ void Config::set(Str k, const Str &v) {
   else if (k == "tarball-ttl") tarballTtl = (int)count(INT32_MAX);
   else if (k == "connect-timeout") connectTimeout = (int)count(86400);
   else if (k == "download-attempts") attempts = std::max(1, (int)count(1000));
+  else if (k == "http-connections") connections = (int)count(1000);
+  else if (k == "http2") http2 = flag();
+  else if (k == "ssl-cert-file") caFile = v;
   else if (k == "keep-outputs") keepOutputs = flag();
   else if (k == "keep-derivations") keepDerivations = flag();
   else if (k == "secret-key-files") list(secretKeys);
@@ -784,11 +787,11 @@ std::vector<std::pair<Str, Json>> Config::show() const {
           {"builders", Json(builders)}, {"builders-use-substitutes", Json(buildersUseSubstitutes)}, {"commit-lock-file-summary", Json(commitSummary)},
           {"connect-timeout", n(connectTimeout)}, {"cores", n(cores)}, {"download-attempts", n(attempts)}, {"experimental-features", list(features)},
           {"extra-platforms", list(StrSet(extraPlatforms.begin(), extraPlatforms.end()))}, {"fallback", Json(fallback)},
-          {"flake-registry", Json(flakeRegistry)}, {"keep-derivations", Json(keepDerivations)}, {"keep-failed", Json(keepFailed)},
+          {"flake-registry", Json(flakeRegistry)}, {"http-connections", n(connections)}, {"http2", Json(http2)}, {"keep-derivations", Json(keepDerivations)}, {"keep-failed", Json(keepFailed)},
           {"keep-going", Json(keepGoing)}, {"keep-outputs", Json(keepOutputs)}, {"log-lines", n(logLines)}, {"max-build-log-size", n(maxLog)},
           {"max-jobs", n(maxJobs)}, {"max-silent-time", n(maxSilent)}, {"max-substitution-jobs", n(downloads)}, {"netrc-file", Json(netrcFile)},
           {"post-build-hook", Json(postBuildHook)}, {"pure-eval", Json(pure)}, {"require-sigs", Json(requireSigs)}, {"sandbox", Json(Str(sandbox ? "true" : "false"))},
-          {"sandbox-paths", list(StrSet(sandboxPaths.begin(), sandboxPaths.end()))}, {"secret-key-files", list(secretKeys)}, {"show-trace", Json(showTrace)},
+          {"sandbox-paths", list(StrSet(sandboxPaths.begin(), sandboxPaths.end()))}, {"secret-key-files", list(secretKeys)}, {"show-trace", Json(showTrace)}, {"ssl-cert-file", Json(caFile)},
           {"substitute", Json(substitute)}, {"substituters", list(substituters)}, {"system", Json(system)}, {"system-features", list(systemFeatures)},
           {"tarball-ttl", n(tarballTtl)}, {"timeout", n(timeout)}, {"trusted-public-keys", list(trustedKeys)}, {"use-registries", Json(useRegistries)},
           {"warn-dirty", Json(warnDirty)}};
@@ -797,7 +800,18 @@ void needFeature(const Str &f, const Str &why) {
   if (!conf.features.count(f)) throw Error("experimental Nix feature '" + f + "' is disabled" + (why.empty() ? "" : " (" + why + ")") +
       "; add '--extra-experimental-features " + f + "' to enable it");
 }
+// the certificates to trust, unless the setting ssl-cert-file names others
+static Str systemCerts() {
+  for (auto *v : {"NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "CURL_CA_BUNDLE"})
+    if (Str f = getEnv(v); !f.empty()) return f;
+  struct stat st;   // of the link itself: one into the host's /nix/store can be followed by the download process only
+  for (auto *f : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem",
+                  "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"})
+    if (lstat(f, &st) == 0) return f;
+  return "";
+}
 void Config::load() {
+  caFile = systemCerts();
   utsname u;
   uname(&u);
   Str m = u.machine;
@@ -821,14 +835,9 @@ void Config::load() {
   };
   Str home = getEnv("HOME");
   // a system file written for a daemon may name stores and users this program does not have: only what set() knows is used
-  for (auto &f : {Str("/etc/nix/nix.conf"), getEnv("XDG_CONFIG_HOME", home + "/.config") + "/nix/nix.conf"})
+  for (auto &f : {getEnv("NIX_CONF_DIR", "/etc/nix") + "/nix.conf", getEnv("XDG_CONFIG_HOME", home + "/.config") + "/nix/nix.conf"})
     if (access(f.c_str(), R_OK) == 0) parse(readFile(f), dirName(f), 0);
   parse(getEnv("NIX_CONFIG"), "", 0);
-}
-
-Strs curlLogin() {
-  if (conf.netrcFile.empty() || access(conf.netrcFile.c_str(), R_OK) != 0) return {};
-  return {"--netrc-optional", "--netrc-file", conf.netrcFile};
 }
 
 void parallelFor(size_t n, int threads, const std::function<void(size_t)> &f) {

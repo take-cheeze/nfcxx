@@ -1,5 +1,6 @@
 #include "build.hpp"
 #include "storecmd.hpp"
+#include "web.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -174,15 +175,7 @@ std::optional<NarInfo> parseNarInfo(const Str &text, const Str &path, const Str 
 // takes those that another machine has out of TODO
 void queryRemote(const Str &cache, Strs &todo);
 
-static Strs withLogin(Strs curl) {
-  for (auto &x : curlLogin()) curl.push_back(x);
-  return curl;
-}
-static Strs withArgs(const Strs &more, Strs curl) {
-  curl.insert(curl.end(), more.begin(), more.end());
-  return curl;
-}
-// asks the caches about PATHS, many in one curl process
+// asks the caches about PATHS, all at the same time
 void queryNarInfos(const StrSet &paths) {
   Strs todo;
   for (auto &p : paths)
@@ -210,34 +203,23 @@ void queryNarInfos(const StrSet &paths) {
     }
     const Str &base = web.base;
     TmpDir t;
-    Str cfg = web.config;
-    for (auto &p : todo) {
-      Str h = p.substr(11, 32);
-      cfg += "url = \"" + base + "/" + h + ".narinfo\"\noutput = \"" + hostPath(t.path) + "/" + h + "\"\n";
-    }
-    RunOpts o;
-    o.input = cfg;
-    auto r = hostTry(withArgs(web.args, {"curl", "--silent", "--fail", "--parallel", "--parallel-max", "64", "--retry", std::to_string(conf.attempts - 1), "--connect-timeout", std::to_string(conf.connectTimeout), "--user-agent",
-                                "nfcxx-nix", "--write-out", "%{http_code} %{exitcode} %{url}\\n", "--config", "-"}), o);
+    std::vector<WebReq> q;
+    for (auto &p : todo) q.push_back(webReq(web, base + "/" + p.substr(11, 32) + ".narinfo")), q.back().output = t.path + "/" + p.substr(11, 32);
+    auto r = webRun(q);
     Strs left;
-    std::unordered_map<Str, Str> code;
-    for (auto &l : splitStr(r.out, '\n')) {
-      auto w = words(l);
-      if (w.size() == 3) code[baseName(w[2]).substr(0, 32)] = w[0] + " " + w[1];
-    }
     Str bad;
-    for (auto &p : todo) {
-      Str h = p.substr(11, 32), f = t.path + "/" + h;
-      auto &c = code[h];
-      if (endsWith(c, " 0") && exists(f)) {
-        if (auto n = parseNarInfo(readFile(f), p, web.s3 ? cache : base)) {
+    for (size_t i = 0; i < todo.size(); i++) {
+      const Str &p = todo[i];
+      const WebAnswer &a = r[i];
+      if (!a.code) {
+        if (auto n = parseNarInfo(readFile(q[i].output), p, web.s3 ? cache : base)) {
           narInfos[p] = n;
           continue;
         }
-      } else if (!startsWith(c, "404") && !startsWith(c, "403") && !startsWith(c, "410") && !(startsWith(base, "file://") && endsWith(c, " 37"))) bad = c;
+      } else if (a.status != 404 && a.status != 403 && a.status != 410 && a.code != 37) bad = a.error;   // 37: no such file
       left.push_back(p);
     }
-    if (!bad.empty()) warnMsg("cannot ask the binary cache '" + web.name + "' about some paths (HTTP status and curl exit code: " + bad + ")");
+    if (!bad.empty()) warnMsg("cannot ask the binary cache '" + web.name + "' about some paths: " + bad);
     todo = left;
   }
   for (auto &p : todo) narInfos[p] = {};
@@ -269,39 +251,32 @@ void queryRealisations(const StrSet &ids) {
         continue;
       }
       if (!startsWith(cache, "http://") && !startsWith(cache, "https://") && !startsWith(cache, "file://") && !startsWith(cache, "s3://")) continue;
-      Str base = cache.substr(0, cache.find('?')), cfg;
       TmpDir t;
-      if (startsWith(cache, "s3://")) {
-        WebCache c = webCache(cache);
-        try {
-          parallelFor(todo.size(), 8, [&](size_t n) {
-            if (auto s = webGet(c, "realisations/" + todo[n] + ".doi")) writeFile(t.path + "/" + std::to_string(n), *s);
-          });
-        } catch (Error &e) {
-          warnMsg(e.what());
+      WebCache web;
+      std::vector<WebAnswer> r;
+      try {
+        StrMap ignored;
+        web = webCache(cache, startsWith(cache, "s3://") ? nullptr : &ignored);
+        std::vector<WebReq> q;
+        for (auto &i : todo) {
+          q.push_back(webReq(web, web.base + "/realisations/" + (web.s3 ? percentEncode(i, "/") : i) + ".doi"));
+          q.back().output = t.path + "/" + std::to_string(q.size() - 1);
         }
+        r = webRun(q);
+      } catch (Error &e) {
+        warnMsg(e.what());
+        continue;
       }
-      for (size_t n = 0; n < todo.size(); n++)
-        cfg += "url = \"" + base + "/realisations/" + todo[n] + ".doi\"\noutput = \"" + hostPath(t.path) + "/" + std::to_string(n) + "\"\n";
-      RunOpts o;
-      o.input = cfg;
-      RunResult r;
-      if (!startsWith(cache, "s3://")) r = hostTry(withLogin({"curl", "--silent", "--location", "--fail", "--parallel", "--parallel-max", "64", "--retry", std::to_string(conf.attempts - 1),
-                                  "--connect-timeout", std::to_string(conf.connectTimeout), "--user-agent", "nfcxx-nix", "--write-out", "%{exitcode} %{url}\\n",
-                                  "--config", "-"}), o);
-      StrSet whole;
-      for (auto &l : splitStr(r.out, '\n'))
-        if (startsWith(l, "0 ")) whole.insert(baseName(l.substr(2)));
       Strs left;
       for (size_t n = 0; n < todo.size(); n++) {
         Str f = t.path + "/" + std::to_string(n);
-        if ((startsWith(cache, "s3://") || whole.count(todo[n] + ".doi")) && exists(f)) try {
+        if (!r[n].code) try {
             auto x = Realisation::parse(Json::parse(readFile(f)));
             if (x.id + "!" + x.out != todo[n]) throw Error("it is for another derivation");
             realisationInfos[todo[n]] = x;
             continue;
           } catch (Error &e) {
-            warnMsg("bad realisation '" + todo[n] + "' in " + base + ": " + e.what());
+            warnMsg("bad realisation '" + todo[n] + "' in " + web.name + ": " + e.what());
           }
         left.push_back(todo[n]);
       }
@@ -369,16 +344,9 @@ void readArchive(const NarInfo &n, const std::function<void(const Source &)> &us
   bool whole = n.url.find("://") != Str::npos;
   if (whole && web.s3) throw Error("the archive of '" + p + "' is said to be at another place than the bucket");
   Str url = whole ? n.url : web.base + "/" + n.url;
-  int in[2];
-  if (pipe2(in, O_CLOEXEC) < 0) sysErr("creating a pipe");
-  Str cfg = web.config + curlLine("url", url);   // may have secrets, so it is no argument
-  bool sent = cfg.size() < 32768 && write(in[1], cfg.data(), cfg.size()) == (ssize_t)cfg.size();   // fits into the pipe
-  close(in[1]);
-  Strs args{"curl", "--silent", "--show-error", "--fail", "--retry", std::to_string(conf.attempts - 1), "--connect-timeout", std::to_string(conf.connectTimeout), "--speed-limit", "1", "--speed-time", "60",
-            "--user-agent", "nfcxx-nix", "--config", "-"};
-  HostPipe c(withArgs(web.args, args), in[0]);
-  close(in[0]);
-  if (!sent) throw Error("the URL of '" + p + "' is too long");
+  WebReq q = webReq(web, url);
+  q.stall = 60;
+  WebPipe c(q);
   FdReader raw(c.fd);
   std::unique_ptr<Reader> dec;
   std::unique_ptr<HostPipe> prog;
@@ -399,8 +367,8 @@ void readArchive(const NarInfo &n, const std::function<void(const Source &)> &us
   } catch (Error &e) {
     bad = e, failed = true;
   }
-  if (int st = c.wait()) throw Error("unable to download '" + (web.s3 || whole ? url : web.name + "/" + n.url) + "' (curl exit code " +
-      std::to_string(st) + ")");
+  if (WebAnswer a = c.wait(); a.code && !(failed && a.code == 23))   // 23: we stopped reading
+    throw Error("unable to download '" + (web.s3 || whole ? url : web.name + "/" + n.url) + "': " + a.error);
   if (failed) throw bad;
   check();
 }
@@ -786,7 +754,9 @@ void fetchurlBuiltin(const Derivation &d, const Str &out, const std::function<vo
   TmpDir t;
   log("downloading '" + url + "'...\n");
   Str f = t.path + "/f";
-  hostRun(withLogin({"curl", "--silent", "--show-error", "--fail", "--location", "--retry", std::to_string(conf.attempts - 1), "--connect-timeout", std::to_string(conf.connectTimeout), "--user-agent", "nfcxx-nix", "--output", hostPath(f), "--url", url}));
+  WebReq q;
+  q.url = url, q.output = f;
+  if (WebAnswer a = webRun(q); a.code) throw Error("unable to download '" + url + "': " + a.error);
   if (d.get("unpack") == "1") {
     int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
     char m[6] = {};
