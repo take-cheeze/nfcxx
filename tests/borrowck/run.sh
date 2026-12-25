@@ -186,6 +186,41 @@ member_temp_past use-after-scope: tmp
 member_ptr_temp use-after-scope: tmp
 LIST
 
+# Heap memory after its release (--heap-use), and values that keep a dead address: each error at its place, and no other.
+for c in valid_heap valid_lists; do
+  if $nfcxx -fborrowck "$cases/$c.cpp" -o "$tmp/$c" 2>"$tmp/err" && "$tmp/$c"; then ok "$c.cpp builds and runs"
+  else bad "$c.cpp did not build and run"; cat "$tmp/err"; fi
+done
+for c in heap_bugs dangling_values; do
+  if $nfcxx -fborrowck -c "$cases/$c.cpp" -o "$tmp/$c.o" 2>"$tmp/err"; then bad "$c.cpp was built"; fi
+  grep -oE '_Z[0-9]+[a-z_]+[^ ]*: [a-z-]+: .* at .*:[0-9]+$' "$tmp/err" | sed -E 's/^_Z[0-9]+([a-z_]+)i: ([a-z-]+): ([^ ]*).*:([0-9]+)$/\1 \2 \3 \4/' | sort >"$tmp/$c.got"
+done
+sort >"$tmp/heap_bugs.want" <<'LIST'
+use use-after-free p 9
+twice double-free p 10
+member use-after-free h 11
+walk use-after-free p 15
+callee use-after-free p 19
+mallocd use-after-free p 20
+moved use-after-move a 21
+unique_scope use-after-free a 22
+unique_reset use-after-free a 23
+shared_temp use-after-free tmp 24
+LIST
+sort >"$tmp/dangling_values.want" <<'LIST'
+list_assigned inactive-loan &_ZNSt16initializer_listIiEC1EPKim#1 7
+partly_constant use-after-scope tmp 8
+in_struct return-local-address k 9
+list_returned return-local-address tmp 10
+by_reference return-local-address k 11
+beside_volatile use-after-scope k 12
+through_call inactive-loan &_ZNSt16initializer_listIiEC1EPKim#1 14
+passed_late inactive-loan &_ZNSt16initializer_listIiEC1EPKim#1 16
+LIST
+for c in heap_bugs dangling_values; do
+  if diff "$tmp/$c.want" "$tmp/$c.got"; then ok "$c.cpp: each error is reported at its place"; else bad "$c.cpp: other errors than the listed"; fi
+done
+
 # A local that only some path to its read sets: an error with -fborrowck-init, not with -fborrowck.
 if $nfcxx -fborrowck "$cases/maybe_uninit.cpp" -o "$tmp/mu" 2>"$tmp/err" && "$tmp/mu"; then ok "a local that may be set builds with -fborrowck"
 else bad "maybe_uninit.cpp did not build and run"; cat "$tmp/err"; fi

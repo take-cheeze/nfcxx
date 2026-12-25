@@ -1163,15 +1163,14 @@ A pointer from `c_str`, `data`, `back` or `operator[]` used after an `insert`, `
 and the reverse iterators, iterator overloads of `insert` and `erase`, and the (`const char*`, `n`) overloads of `insert`
 and `replace`.
 
-`std::initializer_list<T>` (`scripts/pathb-containers.effects`): `size` reads the list, `begin` returns an owned pointer
-into the backing array under a shared loan of the list and `end` an address-only one, as a vector's. For a list that is a
-local of the checked function a pointer used after the list's scope is `inactive-loan`. A list received by value (a
-parameter) is the callee's own copy, a synthetic slot (see "Aggregate copies"), and `begin` and `end` on it borrow that slot
-like any local: the pointer is checked while the copy lives (`initlist_param_begin_ok.cpp`), which is what
-`std::vector`'s constructor from a list does. Its backing array is the caller's, which outlives the call, so a pointer
-that the function returns is not a local address and is not checked either: the function is refused
-(`returning memory that a by-value parameter refers to`, `initlist_param_return_refused.cpp`). A range-based `for` over
-a list is still refused (`initlist_*.cpp`); `size` works anywhere.
+`std::initializer_list<T>` (`scripts/pathb-containers.effects`): `size` reads the list, `begin` and `end` return the pointer that
+the list holds (`(loaded 0 0)`, as `string_view::data`). It names the backing array, not the list, so a copy of the list gives the
+same pointer. The front end ends the array with the list that is declared from it (`auto l = {n, 2};`), and else with the full
+expression: after `l = {n, 2};` a read of the elements is `inactive-loan`. The array behind a list that a function receives by
+value is the caller's, so the function may return a pointer into it (`initlist_param_return_ok.cpp`); its summary says that the
+result is what the argument holds, and a caller that passes `{n, 2}` and reads the result in a later statement gets
+`inactive-loan`. The function may read the elements: a call that passes a list reads the array through it (as a `byval-deep`
+argument), so passing one whose array ended is an error too.
 
 `std::function<R(Args...)>`: the constructor from a callable (a lambda, a function pointer) and the assignment from one
 have no contract, so building a `std::function` from a lambda is refused at the call. The reason is the callable's
@@ -1747,7 +1746,7 @@ control block is `heap`), `_Sp_counted_ptr` and `_Sp_counted_ptr_inplace` dispos
 (`shared_ptr<T>(const shared_ptr<Y> &, T *)`, copy and move owner) store their pointer as is and `get`, `operator*` and `operator->`
 return it as external memory, so the pointer is `external` (a member of the owner's managed object, a global); a local's address is
 refused (`shared_ptr_alias_get_local_refused.cpp`, `shared_ptr_alias_deref_local_refused.cpp`; `shared_ptr_alias_ok.cpp`). The managed object is
-external memory, as for `unique_ptr::get`: a use after the last owner ends is not detected. A pointer to a `shared_ptr` that ended is
+external memory, as for `unique_ptr::get`: a use after the last owner ends is only detected by `--heap-use`, for a sole owner. A pointer to a `shared_ptr` that ended is
 `use-after-scope` at `reset()` (`shared_ptr_dead_conflict.cpp`). `std::make_shared` is described in "std::function from a lambda, and
 std::make_shared" below.
 
@@ -2113,7 +2112,7 @@ What that gives, with the checks that make it sound (all by the existing machine
   `this_throw_refused.cpp`, `this_out_param_refused.cpp`), nor handed to a first-party callee, which could keep it (`this_pass_refused.cpp`: the
   `this` pointer is an argument region of the member function, so the "may keep it" rule applies to it as it does to a local's address). A closure
   struct that holds the address of a local object cannot leave the frame (`this_closure_escape_refused.cpp`,
-  `this_local_escape_refused.cpp`: `[this, &x]` returned), and a local object that ended before the call is `use-after-scope`
+  `this_local_escape.cpp`: `[this, &x]` returned), and a local object that ended before the call is `use-after-scope`
   (`this_scope_refused.cpp`).
 
 **Heap objects.** A closure that holds the `this` of an object that is not known to be a local or the member function's own object could
@@ -2721,8 +2720,8 @@ The global `operator new` forms return external memory, and the `operator delete
 fresh allocation. At a call the result's provenance is external, so its accesses are not tracked, and a store of a
 local's address into it is refused (the escape rule). `(external void)` takes only an external or null pointer, so
 deleting a local, or a pointer of unknown provenance, is refused at the call (`tests/pathb-borrow/heap/*.ir`). The
-heap itself is not modelled: a use after delete, a double delete and a leak are not reported. That is the trust the
-file carries. The gate loads it. `malloc`, `calloc` and `realloc` return external memory with the same trust, and
+heap itself is not modelled: these contracts report no use after delete, double delete or leak. That is the trust the
+file carries (the walk of "Heap memory after its release", below, reports the first two). The gate loads it. `malloc`, `calloc` and `realloc` return external memory with the same trust, and
 `free` and `realloc` take `(external void)`.
 
 A body checked against an `(external)` result must return only external pointers (`contract-return-mismatch:
@@ -4201,8 +4200,8 @@ file as without the flag. It is written beside the output and renamed once the c
   standard error as `unchecked: NAME (not checked: [[nfcxx::unchecked]])`, so the skip is visible in the build. Its
   callers still go through their contracts. Use it only for code the checker cannot yet verify, and keep it in
   the source where a reviewer can see it.
-- Within a program, each function is checked on its own. A refusal in one function no longer hides a lifetime
-  error in another: errors are reported first (exit 1), then refusals (exit 3).
+- Within a program, each function is checked on its own. A refusal in one function (a `volatile` local, too) no longer hides a
+  lifetime error in another: errors are reported first (exit 1), then refusals (exit 3).
 - Not checked: the gcc backend (`--backend=gcc`, `--emit-c`, a program Path B does not build, which is then built by
   gcc unchecked).
 - The compile cache (`--cache`) works with the flag. Its key holds `NFCXX_BORROWCK`, `NFCXX_BORROWCK_INIT` and every file of
@@ -4214,9 +4213,9 @@ and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`
 
 ### Valid C++
 
-A build check must not fail a valid program. Over 835 C++ programs of the test corpus (328 accepted, 355 refused, 150 that the
-front end or the platform does not build) `-fborrowck` reports two, both wrong on purpose, and over the 191 first-party files (170
-compile alone) none. `tests/borrowck/cases/valid_cxx.cpp` holds most of the forms that were once reported:
+A build check must not fail a valid program. Over 835 C++ programs of the test corpus `-fborrowck` reports ten, all wrong on purpose
+(eight of them use heap memory after its release), and over the 191 first-party files (171 compile alone) none.
+`tests/borrowck/cases/valid_cxx.cpp` holds most of the forms that were once reported:
 
 - **A local that some path leaves unset.** `int x; if (c) x = 1; if (c) use(x);` is valid, and the checker does not relate the two
   conditions. With `--lenient-init` a read is an error only where the byte is uninitialized on every path to it. A store at an
@@ -4239,6 +4238,9 @@ compile alone) none. `tests/borrowck/cases/valid_cxx.cpp` holds most of the form
   AddressSanitizer's facts have it; the front end ends it with the pointer it is first stored in, so one that outlives its block
   through a pointer of an outer block is missed. g++ takes no such address. `const P *p = &(P){n, 4};` is still reported: in the
   IR it is the address of any class temporary.
+- **A temporary with constant parts** (`P{n, 2}`, a braced list): the lowering writes the constants in a statement of its own, before
+  the full expression. The storage starts there and ends with the full expression, or with what the temporary is bound to
+  (`tests/borrowck/cases/valid_lists.cpp`).
 - **A class value of a statement expression** (`({ P q; q; })`) is the block's local itself, copied after the block: for the checker
   the block's locals end with the enclosing block.
 - **A union that a callee returns** (with `--lenient-init`): which member is set is not known, so each byte may be.
@@ -4260,6 +4262,24 @@ after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.
 
 The native checker (`build/mrbbc-scripts/pathb-borrowck`, built by `scripts/setup-mrbbc-scripts.rb --all`) must be current: a stale or
 missing one is replaced by the Ruby script, which is slower.
+
+### Heap memory after its release
+
+The checker takes heap memory as external and does not follow it. `--heap-use`, which the gate gives, adds a walk of its own
+(`HeapUse`) over every function, also one that the checker refuses. It numbers the values that places and registers hold, so
+two names of one pointer are the same number, and marks a number as released at `delete`, `free`, the end, `reset` or assignment of a
+`std::unique_ptr` with the default deleter, and the end or `reset` of a `std::shared_ptr` from `make_shared` that is the only owner.
+A call of a function of the program that releases its parameter on each path counts too. It reports
+
+- `use-after-free: NAME`, a load, store or dereference through a released pointer,
+- `double-free: NAME`, and
+- `use-after-move: NAME`, a dereference of a `unique_ptr` that was moved from, released or reset.
+
+A number is released only where it is on every path, and a place keeps its number only while nothing else may write it: a call, or a
+store through a pointer that is not known, forgets each place whose address is known elsewhere, and a loop forgets at its head what it
+writes. So what is reported is wrong whenever the line is reached, and these are missed: a release on some paths only
+(`if (i == 0) delete p;` in a loop), an object that a container owns (`vector<unique_ptr<T>>::clear`), one with two `shared_ptr`s,
+and a pointer that passes through memory that a call may write.
 
 ## Census triage: first-party errors
 
