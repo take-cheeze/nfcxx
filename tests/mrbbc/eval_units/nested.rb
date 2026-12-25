@@ -13,4 +13,4 @@ end
 item = Shop::Item.new(200)
 item.price = 100
 puts r.inspect, item.double, item.with_tax(10), item.with_tip(5)
-puts Shop::Item.private_instance_methods(false).inspect
+puts Shop::Item.private_instance_methods(false).sort.inspect # (their order is not specified)

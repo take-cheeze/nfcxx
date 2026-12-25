@@ -196,5 +196,7 @@ fi
 # 7. Signed arithmetic that does not overflow (NFCXX_CUDA_NSW): results with and without it, the 64-bit row addresses, and
 # a bounds check that still traps (tests/cuda/nsw/run.sh).
 "$root/tests/cuda/nsw/run.sh" || fail=1
+# Small structs in registers: the host's results, and no stack frame (tests/cuda/structs/run.sh).
+"$root/tests/cuda/structs/run.sh" || fail=1
 
 exit $fail

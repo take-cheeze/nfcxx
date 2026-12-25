@@ -27,7 +27,7 @@ module MrbcRbNative
   HERE = __dir__
   MRBC_RB = File.expand_path('..', __dir__)
   # mrbc_rb's files in load order (bin/mrbc_rb's require_relative order), then the entry
-  SOURCES = %w[rite_dump annotations mrbc_rb cdump file_syms codedump cli].map { |n| File.join(MRBC_RB, "#{n}.rb") }.freeze
+  SOURCES = %w[rite_dump annotations mrbc_rb file_part cdump file_syms codedump cli].map { |n| File.join(MRBC_RB, "#{n}.rb") }.freeze
   NATIVE_METHODS = %w[prism_serialize_parse prism_serialize_lex].freeze
 
   def self.gem_root = Gem.loaded_specs.fetch('prism').full_gem_path

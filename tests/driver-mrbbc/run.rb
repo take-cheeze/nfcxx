@@ -136,10 +136,13 @@ NfcxxMrbbc::HELPERS.each_key do |name|
     end
     agree("#{name}: untouched again", tree, texe, true)
   end
-  n = 2000
-  start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  n.times { NfcxxMrbbc.fresh?(name) }
-  us = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start) * 1e6 / n
+  # (the fastest of 20 batches: the other suites of a CI run, which share the processors, only add to a batch's time)
+  n = 100
+  us = Array.new(20) do
+    start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    n.times { NfcxxMrbbc.fresh?(name) }
+    (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start) * 1e6 / n
+  end.min
   puts format("fresh?(%s): %.1f us (%d inputs)", name, us, inputs.size)
   # the budget is well under a millisecond; the bound leaves room for a loaded CI runner
   expect("#{name}: fresh? costs under 1 ms", us < 1000, format("%.1f us", us))

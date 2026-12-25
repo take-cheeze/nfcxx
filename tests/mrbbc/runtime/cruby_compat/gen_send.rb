@@ -1,6 +1,6 @@
 # The program's dispatcher for calls a C extension makes by name (rb_funcall) to methods that are neither the program's nor
 # an extension's: the runtime's builtins have no lookup by name at run time, so this writes a Ruby method that calls each
-# name the extension may use, by argument count (0..3), for the lowerer to lower as ordinary calls (README.md).
+# name the extension may use, by argument count (0..3; `new` 0..8, psych's SyntaxError.new has six), for the lowerer to lower as ordinary calls (README.md).
 # The names: those the sources intern as literals (rb_intern("x"), rb_intern2, CONST_ID, rb_funcall's ID literals), and
 # CORE, the core methods C code commonly calls by name. A name the dispatcher does not have gives :__nfcx_cruby_nosend__, and
 # rb_funcall then raises NoMethodError.
@@ -35,7 +35,7 @@ calls = ->(n, k, blk) do
 end
 # each candidate twice: without a block, and passing the block the C code gave (rb_block_call, rb_funcall_with_block)
 cands = []
-names.each { |n| (0..3).each { |k| [false, true].each { |b| c = calls.(n, k, b); cands << [n, k, b, c] if c } } }
+names.each { |n| (0..(n == 'new' ? 8 : 3)).each { |k| [false, true].each { |b| c = calls.(n, k, b); cands << [n, k, b, c] if c } } }
 probe = File.join(workdir, 'send_probe.rb')
 File.write(probe, cands.each_with_index.map { |(_, _, _, c), i| "def __cx_probe#{i}(recv, args, &blk)\n  #{c}\nend\n" }.join + "nil\n")
 rite = File.join(workdir, 'send_probe.rite')

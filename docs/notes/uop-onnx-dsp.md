@@ -63,6 +63,12 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
     done, and no fetch is started while another still runs (one head ahead: 1.21 ms; this way 0.75, at 1920 slots). A cache
     length that is a power of two puts every key row in the same few L2 sets: 1.45 ms at 2048 slots, 1.05 at 1920 with the
     same kernel. So use another multiple of 32.
+    `--kv16` (`compile(..., kv16: true)`): the caches are states only the fused attention reads and only slot scatters write, so
+    they can take the kernel's own layout: keys `[g, n / 32, k / 2, 32, 2]` and values `[g, n / 2, d, 2]` in fp16, whose pairs
+    `Q6_Vsf_vdmpyacc_VsfVhfVhf` multiplies and adds straight into IEEE float32. 64 rows over 4224 slots: attention 1.93 -> 0.71 ms,
+    the cache writes 0.55 -> 0.15 ms. That instruction needs `hvx-ieee-fp`, which gives the qf32 kernels wrong results when it is
+    set for the whole file: a `#pragma clang attribute` turns it on around this kernel and its helpers only (helpers outside it
+    are not inlined). The compile refuses caches with other readers, fewer than 512 slots, or a host that would have to know the layout.
   - `ScatterElements` (reduction none) and `Expand`, element by element. A scatter that makes a state's next value writes
     only the updated elements into the state's region (the node itself may read the state): a KV cache's new rows instead of
     `past * keep + new @ wsel` over the whole cache (89 us a layer's write for PLaMo 3's 256 slots, 30 us as a scatter).
@@ -74,6 +80,8 @@ tools/hexagon-llm/common/compile_nfcxx.rb model.onnx model.tghx [manifest.json] 
     for the elements at or above the k-th largest (24 x 107520, k = 4: 0.46 ms). `ArgMax` of an fp16 product is its k = 1. `Concat` along the leading axis.
   - The elementwise vector loop unrolls by 4: an exp or reciprocal is a long chain of dependent qf32 ops, and four
     independent vectors interleave (PLaMo 3's SiLU * up over 8 x 10240: 179 -> 95 us).
+  - Norms and elementwise kernels over more than 256 KB fetch their next row (short rows: 8 KB of them) into the L2 while they
+    compute this one. 64 x 2560: rms 270 -> 146 us, residual add 261 -> 136 us, the same bits.
   - `Transpose` and `Split` as copies; `Reshape Unsqueeze Squeeze Flatten Identity` as views.
   - A kernel whose work is at least 8K elements splits its rows over the program's 4-thread pool.
   - HVX has no float division, square root or exp: a reciprocal is a bit estimate and three Newton steps, 1/sqrt the same

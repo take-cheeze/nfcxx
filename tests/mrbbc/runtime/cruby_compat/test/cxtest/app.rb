@@ -69,6 +69,19 @@ show('ensure ok') { Cx.ensure(nil) }
 show('ensure log') { Cx.ensure_log }
 show('ensure fail') { Cx.ensure(7) }
 show('ensure log 2') { Cx.ensure_log }
+def leave_protect(log)
+  Cx.protect_yield(log) { |l| return [:returned, l.size] }
+  :not_left
+end
+def leave_ensure(log)
+  Cx.ensure_yield(log) { |l| return [:returned, l.size] }
+  :not_left
+end
+show('protect yield') { log = []; [Cx.protect_yield(log) { 1 }, log] }
+show('protect return') { log = [5]; [leave_protect(log), log] }
+show('protect break') { log = []; [Cx.protect_yield(log) { break :broken }, log] }
+show('ensure return') { log = [5]; [leave_ensure(log), log] }
+show('ensure break') { log = []; [Cx.ensure_yield(log) { break :broken }, log] }
 
 c = Cx::Counter.new(5, 'hits')
 c.incr
@@ -98,9 +111,39 @@ show('block wrap') { r = []; Cx.block_wrap([1, 2]) { |x| r << x }; r }
 show('block wrap break') { Cx.block_wrap([1, 2, 3]) { |x| break [:out, x] if x == 20 } }
 show('block raise') { Cx.block_raise([1, 2, 3]) }
 show('iterate') { Cx.iterate([3, 1, 2]) }
+class OwnInit < StandardError
+  def initialize(text) = super("own #{text}")
+end
+class NoInit < ArgumentError; end
+show('new error') { [ArgumentError, NoInit, OwnInit].map { |k| e = Cx.new_error(k, 'bad'); [e.class, e.message] } }
+show('raise new error') { raise Cx.new_error(NoInit, 'worse') }
 pr = Cx.make_proc(10)
 show('proc call') { [pr.call(5), pr.call, pr.arity, pr.lambda?] }
 show('proc as block') { [1, 2].map(&pr) }
 show('catch') { [Cx.catch_it(nil), Cx.catch_it(42)] }
 show('throw from C') { catch(:tag) { Cx.throw_it(:tag, 'thrown'); :no } }
 show('gc words') { Cx.gc_words }
+
+class Greeter
+  prepend Cx::Loud
+  def greet(name, mark = nil) = "hi #{name}#{mark}#{yield if block_given?}"
+end
+show('super into Ruby') { [Greeter.new.greet('a'), Greeter.new.greet('b', '?') { ' ok' }] }
+show('super without one') { Greeter.new.missing_super rescue $!.message.sub(/ for .*/, '') }
+show('super into C') { Cx::Counter3.new.incr.count }
+show('super of a singleton') { Cx::Counter4.make(4).count }
+show('Kernel#format beside an extension\'s') { (1..2).map { |x| format('%02d', x) } }
+
+# an accessor made at run time of a name an extension defines (norm1), read by a self call
+KEYS = %i[norm1 other].freeze
+Pair = Struct.new(*KEYS) do
+  def both = [norm1, other]
+end
+show('run-time accessor beside an extension\'s name') { [Pair.new(1, 2).both, Pair.new(3).norm1] }
+# a writer of the extension that only a computed name sends (pg's Coder#initialize)
+show('computed send of a writer') { k = Cx::Counter.new; { step: 4 }.each { |key, value| k.send("#{key}=", value) }; k.count }
+show('times') do
+  [[1_700_000_000, 123_456_789, nil], [1_700_000_000, 5, 32_400], [-1, 0, -3600]].map { |a| t = Cx.time(*a); [t.to_i, t.nsec, t.utc?, t.utc_offset, t.hour] } +
+    [Cx.time_nano(7, 9).nsec]
+end
+show('a time out of range') { Cx.time(0, 0, 90_000) }

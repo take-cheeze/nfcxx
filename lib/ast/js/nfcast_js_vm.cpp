@@ -371,7 +371,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   f->new_target = construct || kind == F_ARROW ? new_target : Value();
   f->rk = rk == R_NORMAL && !realms.empty() ? R_REALMS : rk;
   f->construct = construct;
-  f->entry = false;
+  f->entry = f->is_gen = false;
   f->aux = aux;
   f->gen = nullptr;
   if (p->is_generator || p->is_async) {
@@ -389,6 +389,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
       if (g->agen) g->proto = async_generator_proto;
       g->state = G_RUNNING;
       f->gen = g;
+      f->is_gen = true;
       return true;
     }
     g->stack.assign(argv - 2, sp);
@@ -491,9 +492,10 @@ bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
   f->new_target = g->new_target;
   f->rk = rk;
   f->construct = false;
-  f->entry = false;
+  f->entry = f->is_gen = false;
   f->aux = aux;
   f->gen = g;
+  f->is_gen = true;
   for (auto& h : g->handlers) handlers.push_back(Handler{f, p->code.data() + h.pc, bottom + h.sp, h.finally});
   g->handlers.clear();
   g->stack.clear();
@@ -717,13 +719,10 @@ bool add_slow(StateImpl& I) {
   Value a = I.sp[-2], b = I.sp[-1];
   // short text and a number: built in place
   if ((a.t == T_STR && b.t == T_NUM && as_str(a)->s.size() < 100) || (a.t == T_NUM && b.t == T_STR && as_str(b)->s.size() < 100)) {
-    std::u16string out;
-    const std::u16string& text = as_str(a.t == T_STR ? a : b)->s;
-    out.reserve(text.size() + (text.size() > 2 ? 8 : 5));
-    if (a.t == T_STR) out = text;
-    if (append_int(out, a.t == T_STR ? b.n : a.n)) {
-      if (b.t == T_STR) out += text;
-      I.sp[-2] = sv(I.new_str(std::move(out)));
+    char16_t buf[24];
+    const std::u16string_view text = as_str(a.t == T_STR ? a : b)->s, digits = int_digits(a.t == T_STR ? b.n : a.n, buf);
+    if (!digits.empty()) {
+      I.sp[-2] = sv(a.t == T_STR ? I.new_str(text, digits) : I.new_str(digits, text));
       I.sp--;
       return true;
     }
@@ -734,7 +733,7 @@ bool add_slow(StateImpl& I) {
     if (!I.to_str(a, x) || !I.to_str(b, y)) return false;
     if (x->s.size() + y->s.size() > kMaxStr) return I.throw_error("RangeError", "Invalid string length");
     // long results stay in two halves (ROPE)
-    I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : x->s.size() + y->s.size() >= 128 ? sv(I.new_rope(x, y)) : sv(I.new_str(x->s + y->s));
+    I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : x->s.size() + y->s.size() >= 128 ? sv(I.new_rope(x, y)) : sv(I.new_str(x->s, y->s));
   } else {
     Value x, y;
     if (!I.to_numeric(a, x) || !I.to_numeric(b, y)) return false;
@@ -961,14 +960,15 @@ bool StateImpl::global_decl(Str* name, int what) {
 // faster in its baseline code, which run() stays in until it is entered again.
 #if defined(__GNUC__) && !defined(__wasm__)
 #define NFCAST_JS_THREADED 1
-#define HOT(op) \
-  case op:      \
-  L_##op:
-#define HNEXT            \
-  do {                   \
-    ip = pc++;           \
-    goto* kNext[ip->op]; \
-  } while (0)
+// Only pc is carried from one instruction to the next: ip is made of it again at each label, so that both need not be kept in
+// registers. A `case` is reached with ip set (OP_AOT's is not pc - 1), so HOT_AS skips the label of the case that it shares.
+#define HOT(op)                        \
+  L_##op : ip = pc - 1;                \
+  [[fallthrough]];                     \
+  case op:                             \
+  in_##op : __attribute__((unused));
+#define HOT_AS(op, other) HOT(op) goto in_##other;
+#define HNEXT goto* kNext[(pc++)->op]
 #define NEXT  \
   do {        \
     lsp = sp; \
@@ -976,6 +976,7 @@ bool StateImpl::global_decl(Str* name, int what) {
   } while (0)
 #else
 #define HOT(op) case op:
+#define HOT_AS(op, other) case op:
 #define HNEXT goto next_hot
 #define NEXT break
 #endif
@@ -990,7 +991,7 @@ bool StateImpl::global_decl(Str* name, int what) {
   } while (0)
 #define HGC_POLL()                                    \
   do {                                                \
-    if ((gc_pending || S.gc_stress) && run_depth == 1) HS->collect(); \
+    if (gc_pending && run_depth == 1) HS->collect(); \
   } while (0)
 
 static inline bool truth(StateImpl& I, const Value& v) { return v.t == T_BOOL ? v.b : v.t == T_OBJ || (v.t == T_NUM ? v.n == v.n && v.n != 0 : I.truthy(v)); }
@@ -1010,6 +1011,10 @@ static inline Prop* cached_prop(Object* o, const Str* name, const Ins* site) {
   std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
   return at < o->props.size() && o->props[at].key == name && !o->is_proxy ? &o->props[at] : nullptr;
 }
+// x.length of an array, of a loop's condition mostly (get_named answers it too).
+static inline bool is_array_length(const StateImpl& I, const Object* o, const GcObj* name) {
+  return name == I.a_length && o->cls == C_ARRAY && !o->is_proxy;
+}
 // A value in two parts. A tag and a number are written separately, and a 16-byte load of both would wait for the two
 // stores to reach the cache, so the hot instructions copy with this and not with `=`.
 static inline void copy_to(Value& to, const Value& from) {
@@ -1018,33 +1023,51 @@ static inline void copy_to(Value& to, const Value& from) {
   std::memcpy(&bits, &from.n, sizeof bits);
   std::memcpy(&to.n, &bits, sizeof bits);
 }
-// X[Y] and X[Y] = V where a look at the operands settles it: an element that is there, of an array or a typed array.
-static inline bool elem_to(Value& to, const Value& x, const Value& y) {
-  if (x.t != T_OBJ || y.t != T_NUM) return false;
-  Object* o = as_obj(x);
-  std::uint32_t i;
+// X[I] and X[I] = V where a look at the operands settles it: an element that is there, of an array or a typed array.
+static inline bool elem_at(Value& to, Object* o, std::uint32_t i) {
   if (o->cls == C_ARRAY) {
     const Array* a = static_cast<const Array*>(o);
-    if (!is_index_num(y.n, i) || i >= a->elems.size() || a->elems[i].is_uninit()) return false;
+    if (i >= a->elems.size() || a->elems[i].is_uninit()) return false;
     copy_to(to, a->elems[i]);
     return true;
   }
   double d;
-  if (o->cls != C_TYPEDARRAY || !is_index_num(y.n, i) || !aot_ta_num(static_cast<TypedArrayObj*>(o), i, d)) return false;
+  if (o->cls != C_TYPEDARRAY || !aot_ta_num(static_cast<TypedArrayObj*>(o), i, d)) return false;
   to = Value::number(d);
   return true;
 }
-static inline bool elem_from(StateImpl& I, const Value& x, const Value& y, const Value& v) {
-  if (x.t != T_OBJ || y.t != T_NUM) return false;
-  Object* o = as_obj(x);
-  std::uint32_t i;
+static inline bool elem_put(StateImpl& I, Object* o, std::uint32_t i, const Value& v) {
   if (o->cls == C_ARRAY) {
     Array* a = static_cast<Array*>(o);
-    if (!is_index_num(y.n, i) || i >= a->elems.size() || a->elems[i].is_uninit() || a->frozen) return false;
+    if (i >= a->elems.size() || a->elems[i].is_uninit() || a->frozen) return false;
     copy_to(a->elems[i], v);
     return true;
   }
-  return o->cls == C_TYPEDARRAY && v.t == T_NUM && is_index_num(y.n, i) && aot_ta_store(I, static_cast<TypedArrayObj*>(o), i, v.n);
+  return o->cls == C_TYPEDARRAY && v.t == T_NUM && aot_ta_store(I, static_cast<TypedArrayObj*>(o), i, v.n);
+}
+static inline bool elem_to(Value& to, const Value& x, const Value& y) {
+  std::uint32_t i;
+  return x.t == T_OBJ && y.t == T_NUM && is_index_num(y.n, i) && elem_at(to, as_obj(x), i);
+}
+static inline bool elem_from(StateImpl& I, const Value& x, const Value& y, const Value& v) {
+  std::uint32_t i;
+  return x.t == T_OBJ && y.t == T_NUM && is_index_num(y.n, i) && elem_put(I, as_obj(x), i, v);
+}
+// A hole, or the element just past the end, of an ordinary array (PLAIN_PROTOS: no setter can be in the way).
+static inline bool elem_add(StateImpl& I, Object* o, std::uint32_t i, const Value& v) {
+  if (o->cls != C_ARRAY) return false;
+  Array* a = static_cast<Array*>(o);
+  if (i > a->elems.size() || a->frozen || a->fixed_len || a->sparse || !a->extensible || a->is_proxy || a->proto != I.array_proto || !I.plain_protos()) return false;
+  if (i == a->elems.size()) a->elems.push_back(v);
+  else a->elems[i] = v;
+  return true;
+}
+
+bool State::get_index(Value obj, std::uint32_t i, Value* out) {
+  return (obj.t == T_OBJ && elem_at(*out, as_obj(obj), i)) || I->get_prop(obj, I->key_index(i), *out) >= 0;
+}
+bool State::set_index(Value obj, std::uint32_t i, Value v) {
+  return (obj.t == T_OBJ && (elem_put(*I, as_obj(obj), i, v) || elem_add(*I, as_obj(obj), i, v))) || I->put_prop(obj, I->key_index(i), v) >= 0;
 }
 
 bool StateImpl::run() {
@@ -1057,6 +1080,7 @@ bool StateImpl::run() {
 #endif
   Frame* const entry = fp;
   run_depth++;
+  if (S.gc_stress) gc_pending = true;  // stays set: see collect
   deepest = frames_end - 1 - frames > S.max_depth ? frames + S.max_depth : frames_end - 1;
   Frame* f;
   const Ins* pc;
@@ -1071,7 +1095,7 @@ bool StateImpl::run() {
 // A collection may run where a frame was entered or left and at a jump: every loop and every call passes one.
 #define GC_POLL() \
   do {            \
-    if ((gc_pending || S.gc_stress) && run_depth == 1) collect(); \
+    if (gc_pending && run_depth == 1) collect(); \
   } while (0)
 reload:
   f = fp;
@@ -1178,17 +1202,26 @@ reload:
         }
         HNEXT;
       }
-      HOT(OP_LOCAL_PROP)    // GET_LOCAL; GET_PROP
-      HOT(OP_LOCAL_METHOD)  // GET_LOCAL; GET_METHOD
+      HOT_AS(OP_LOCAL_PROP, OP_LOCAL_METHOD)    // GET_LOCAL; GET_PROP
+      HOT_AS(OP_LOCAL_METHOD, OP_THIS_METHOD)  // GET_LOCAL; GET_METHOD
+      HOT_AS(OP_THIS_METHOD, OP_THIS_PROP)   // PUSH_THIS; GET_METHOD
       HOT(OP_THIS_PROP) {   // PUSH_THIS; GET_PROP
         // An object whose property a look settles (get_named, with the second instruction's cache). Anything else, an
         // uninitialized binding too, is not an object: then this is the first instruction alone.
-        const Value& b = in.op == OP_THIS_PROP ? f->thisv : base[in.a];
+        const bool of_this = in.op == OP_THIS_PROP || in.op == OP_THIS_METHOD, method = in.op == OP_LOCAL_METHOD || in.op == OP_THIS_METHOD;
+        const Value& b = of_this ? f->thisv : base[in.a];
         if (b.t == T_OBJ) {
           const Prop* p = cached_prop(as_obj(b), as_str(code->consts[pc->a]), pc);
           if (p && !(p->flags & P_ACCESSOR)) {
             copy_to(*lsp++, p->v);
-            if (in.op == OP_LOCAL_METHOD) copy_to(*lsp++, b);
+            if (method) copy_to(*lsp++, b);
+            pc++;
+            HNEXT;
+          }
+          if (in.op == OP_LOCAL_PROP && is_array_length(*this, as_obj(b), code->consts[pc->a].p)) {
+            const double n = static_cast<double>(static_cast<const Array*>(as_obj(b))->elems.size());
+            lsp->t = T_NUM;
+            (lsp++)->n = n;
             pc++;
             HNEXT;
           }
@@ -1196,12 +1229,12 @@ reload:
         Value out;
         if (b.t == T_OBJ && get_named(as_obj(b), as_str(code->consts[pc->a]), const_cast<Ins*>(pc), out)) {
           *lsp++ = out;
-          if (in.op == OP_LOCAL_METHOD) *lsp++ = b;
+          if (method) *lsp++ = b;
           pc++;
           HNEXT;
         }
         if (b.is_uninit()) {
-          if (in.op == OP_THIS_PROP) HS->throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+          if (of_this) HS->throw_error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
           else tdz(*HS, code, in.b);
           goto do_throw;
         }
@@ -1230,7 +1263,22 @@ reload:
       NFCAST_JS_INT_OP(OP_SHR_INT, Value::number(num_to_int32(x) >> (in.a & 31)))
       NFCAST_JS_INT_OP(OP_USHR_INT, Value::number(static_cast<std::uint32_t>(num_to_int32(x)) >> (in.a & 31)))
       NFCAST_JS_INT_OP(OP_LT_INT, Value::boolean(x < in.a))
-      NFCAST_JS_INT_OP(OP_SEQ_INT, Value::boolean(x == in.a))
+      HOT(OP_SEQ_INT) { /* PUSH_INT; SEQ, and a JMP_F after them */
+        if (lsp[-1].t == T_NUM) {
+          const bool r = lsp[-1].n == in.a;
+          if (pc[1].op == OP_JMP_F) {
+            lsp--;
+            pc = r ? pc + 2 : code->code.data() + pc[1].a;
+            HGC_POLL();
+            HNEXT;
+          }
+          lsp[-1] = Value::boolean(r);
+          pc++;
+          HNEXT;
+        }
+        *lsp++ = Value::number(in.a);
+        HNEXT;
+      }
 #undef NFCAST_JS_INT_OP
       HOT(OP_ADD_PUT)  // ADD; SET_LOCAL; POP
         if (lsp[-2].t == T_NUM && lsp[-1].t == T_NUM && !base[pc->a].is_uninit()) {
@@ -1260,6 +1308,37 @@ reload:
         if (elem_to(*lsp, x, y)) {
           lsp++;
           pc += 2;
+          HNEXT;
+        }
+        if (x.is_uninit()) {
+          tdz(*HS, code, in.b);
+          goto do_throw;
+        }
+        copy_to(*lsp++, x);
+        HNEXT;
+      }
+      HOT(OP_LOCAL_INT_ELEM) {  // GET_LOCAL; PUSH_INT; GET_ELEM
+        const Value& x = base[in.a];
+        if (x.t == T_OBJ && elem_at(*lsp, as_obj(x), static_cast<std::uint32_t>(pc->a))) {
+          lsp++;
+          pc += 2;
+          HNEXT;
+        }
+        if (x.is_uninit()) {
+          tdz(*HS, code, in.b);
+          goto do_throw;
+        }
+        copy_to(*lsp++, x);
+        HNEXT;
+      }
+      HOT(OP_POST_INC) {  // GET_LOCAL; TONUM; DUP; INC or DEC; SET_LOCAL; POP
+        Value& x = base[in.a];
+        if (x.t == T_NUM) {
+          const double n = x.n;
+          lsp->t = T_NUM;
+          (lsp++)->n = n;
+          x.n = pc[2].op == OP_INC ? n + 1 : n - 1;
+          pc += 5;
           HNEXT;
         }
         if (x.is_uninit()) {
@@ -1468,6 +1547,12 @@ reload:
             copy_to(lsp[-1], p->v);
             HNEXT;
           }
+          if (is_array_length(*this, as_obj(lsp[-1]), code->consts[in.a].p)) {
+            const double n = static_cast<double>(static_cast<const Array*>(as_obj(lsp[-1]))->elems.size());
+            lsp[-1].t = T_NUM;
+            lsp[-1].n = n;
+            HNEXT;
+          }
         }
         Value b = lsp[-1], out, getter;
         if (b.t == T_OBJ && get_named(as_obj(b), as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), out)) {
@@ -1532,7 +1617,7 @@ reload:
             HNEXT;
           }
         }
-        [[fallthrough]];
+        // falls through
       HOT(OP_SET_PROP) {
         Value b = lsp[-2], v = lsp[-1], setter;
         if (b.t == T_OBJ && set_named(as_obj(b), as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), v)) {
@@ -1571,13 +1656,9 @@ reload:
           HNEXT;
         }
         Value b = lsp[-3], kv = lsp[-2], v = lsp[-1], setter;
-        if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_ARRAY) {
-          Array* a = static_cast<Array*>(as_obj(b));
+        if (b.t == T_OBJ && kv.t == T_NUM) {
           std::uint32_t i;
-          // a hole, or the element just past the end, of an ordinary array (PLAIN_PROTOS: no setter can be in the way)
-          if (is_index_num(kv.n, i) && i <= a->elems.size() && !a->frozen && !a->fixed_len && !a->sparse && a->extensible && !a->is_proxy && a->proto == array_proto && plain_protos()) {
-            if (i == a->elems.size()) a->elems.push_back(v);
-            else a->elems[i] = v;
+          if (is_index_num(kv.n, i) && elem_add(*this, as_obj(b), i, v)) {
             lsp[-3] = v;
             lsp -= 2;
             HNEXT;
@@ -1651,7 +1732,7 @@ reload:
         sp[-1] = b;
         NEXT;
       }
-      HOT(OP_DELETE_PROP)
+      HOT_AS(OP_DELETE_PROP, OP_DELETE_ELEM)
       CASE(OP_DELETE_ELEM) {
         Key k;
         Value b;
@@ -1676,7 +1757,7 @@ reload:
         sp[-1] = Value::boolean(ok);
         break;
       }
-      HOT(OP_GET_SUPER)
+      HOT_AS(OP_GET_SUPER, OP_GET_SUPER_METHOD)
       CASE(OP_GET_SUPER_METHOD) {
         Object* home = f->fn->home;
         if (f->thisv.is_uninit()) {
@@ -1717,7 +1798,7 @@ reload:
         sp[-1] = out;
         break;
       }
-      HOT(OP_SET_SUPER)
+      HOT_AS(OP_SET_SUPER, OP_SET_SUPER_ELEM)
       CASE(OP_SET_SUPER_ELEM) {
         // [base, value] or [base, key, value]: a setter found from the base runs on `this`; else `this` gets the value
         Key k;
@@ -1843,7 +1924,7 @@ reload:
       NFCAST_JS_BITOP(OP_SHR, x >> (y & 31))
       NFCAST_JS_BITOP(OP_USHR, static_cast<std::uint32_t>(x) >> (y & 31))
 #undef NFCAST_JS_BITOP
-      HOT(OP_EQ)
+      HOT_AS(OP_EQ, OP_NE)
       HOT(OP_NE) {
         if (lsp[-2].t == T_NUM && lsp[-1].t == T_NUM) {
           lsp[-2] = Value::boolean((lsp[-2].n == lsp[-1].n) == (in.op == OP_EQ));
@@ -1856,19 +1937,23 @@ reload:
         lsp--;
         HNEXT;
       }
-      HOT(OP_SEQ)
+      HOT_AS(OP_SEQ, OP_SNE)
       HOT(OP_SNE)
-        if (lsp[-2].t == T_NUM && lsp[-1].t == T_NUM) {
-          lsp[-2] = Value::boolean((lsp[-2].n == lsp[-1].n) == (in.op == OP_SEQ));
-          lsp--;
+      {
+        const Value &x = lsp[-2], &y = lsp[-1];
+        const bool r = (x.t == T_NUM && y.t == T_NUM ? x.n == y.n : x.t == y.t && (x.t == T_UNDEF || strict_equals(x, y))) == (in.op == OP_SEQ);
+        lsp -= 2;
+        if (pc->op == OP_JMP_F) {
+          pc = r ? pc + 1 : code->code.data() + pc->a;
+          HGC_POLL();
           HNEXT;
         }
-        lsp[-2] = Value::boolean((lsp[-2].t == lsp[-1].t && (lsp[-2].t == T_UNDEF || strict_equals(lsp[-2], lsp[-1]))) == (in.op == OP_SEQ));
-        lsp--;
+        *lsp++ = Value::boolean(r);
         HNEXT;
-      HOT(OP_LT)
-      HOT(OP_LE)
-      HOT(OP_GT)
+      }
+      HOT_AS(OP_LT, OP_LE)
+      HOT_AS(OP_LE, OP_GT)
+      HOT_AS(OP_GT, OP_GE)
       HOT(OP_GE)
         if (lsp[-2].t == T_NUM && lsp[-1].t == T_NUM) {
           double x = lsp[-2].n, y = lsp[-1].n;
@@ -1908,10 +1993,10 @@ reload:
         break;
       }
       HOT(OP_NOT) lsp[-1] = Value::boolean(!truth(*this, lsp[-1])); HNEXT;
-      HOT(OP_NEG)
-      HOT(OP_PLUS)
-      HOT(OP_INC)
-      HOT(OP_DEC)
+      HOT_AS(OP_NEG, OP_PLUS)
+      HOT_AS(OP_PLUS, OP_INC)
+      HOT_AS(OP_INC, OP_DEC)
+      HOT_AS(OP_DEC, OP_TONUM)
       HOT(OP_TONUM) {
         double d;
         if (lsp[-1].t == T_NUM) {
@@ -1989,9 +2074,9 @@ reload:
         HGC_POLL();
         HNEXT;
       }
-      HOT(OP_JF_LT)
-      HOT(OP_JF_LE)
-      HOT(OP_JF_GT)
+      HOT_AS(OP_JF_LT, OP_JF_LE)
+      HOT_AS(OP_JF_LE, OP_JF_GT)
+      HOT_AS(OP_JF_GT, OP_JF_GE)
       HOT(OP_JF_GE) {
         bool r;
         if (lsp[-2].t == T_NUM && lsp[-1].t == T_NUM) {
@@ -2013,9 +2098,23 @@ reload:
           lsp[-1] = key_value(k);
         }
         HNEXT;
-      HOT(OP_INC_LOCAL)
+      HOT(OP_INC_JMP) {  // INC_LOCAL; JMP, back to a loop's condition mostly: `i < n` of two locals is looked at here too
+        Value& slot = base[in.a];
+        if (slot.t == T_NUM) {
+          slot.n += in.b;
+          pc = code->code.data() + pc->a;
+          HGC_POLL();
+          if (pc->op == OP_LOCALS_JF_LT) {
+            const Value &x = base[pc->a], &y = base[pc[1].a];
+            if (x.t == T_NUM && y.t == T_NUM) pc = x.n < y.n ? pc + 3 : code->code.data() + pc[2].a;
+          }
+          HNEXT;
+        }
+      }
+      // falls through
+      HOT_AS(OP_INC_LOCAL, OP_INC_CELL)
       HOT(OP_INC_CELL) {
-        Value& slot = in.op == OP_INC_LOCAL ? base[in.a] : static_cast<Cell*>(base[in.a].p)->v;
+        Value& slot = in.op != OP_INC_CELL ? base[in.a] : static_cast<Cell*>(base[in.a].p)->v;
         if (slot.t == T_NUM) {
           slot.n += in.b;
           HNEXT;
@@ -2024,7 +2123,7 @@ reload:
         HCHECK(to_numeric(slot, nv));
         if (nv.t == T_BIGINT) HCHECK(bigint_unary(in.b > 0 ? OP_INC : OP_DEC, nv, nv));
         else nv = Value::number(nv.n + in.b);
-        (in.op == OP_INC_LOCAL ? base[in.a] : static_cast<Cell*>(base[in.a].p)->v) = nv;
+        (in.op != OP_INC_CELL ? base[in.a] : static_cast<Cell*>(base[in.a].p)->v) = nv;
         HNEXT;
       }
       HOT(OP_JMP_F_KEEP)
@@ -2060,7 +2159,7 @@ reload:
         if (callee.t == T_OBJ && as_obj(callee) == eval_fn && n >= 1 && sp[-n].t == T_STR) {
           FuncProto::EvalSite& site = code->eval_sites[in.b];
           FuncProto* p;
-          auto known = site.cache.find(as_str(sp[-n])->s.get());  // EVAL_CACHE
+          auto known = site.cache.find(as_str(sp[-n])->s.str());  // EVAL_CACHE
           if (known != site.cache.end()) {
             p = known->second;
           } else {
@@ -2111,10 +2210,12 @@ reload:
             nf->code = p;
             nf->pc = p->code.data();
             nf->base = argv;
-            nf->thisv = arrow ? fn->bound_this : p->strict || argv[-1].t == T_OBJ ? argv[-1] : ov(global);
+            if (arrow) nf->thisv = fn->bound_this;
+            else if (p->strict || argv[-1].t == T_OBJ) copy_to(nf->thisv, argv[-1]);
+            else nf->thisv = ov(global);
             nf->new_target = Value();
             nf->rk = R_NORMAL;
-            nf->construct = nf->entry = false;
+            nf->construct = nf->entry = nf->is_gen = false;
             nf->aux = 0;
             nf->gen = nullptr;
             f = nf;
@@ -2129,8 +2230,8 @@ reload:
         sp = lsp;
         goto call_any;
       }
-      HOT(OP_CALL_SPREAD)
-      HOT(OP_NEW_SPREAD)
+      HOT_AS(OP_CALL_SPREAD, OP_NEW_SPREAD)
+      HOT_AS(OP_NEW_SPREAD, OP_NEW)
       CASE(OP_NEW)
       call_any : {
         int n = in.a;
@@ -2154,7 +2255,7 @@ reload:
         *sp++ = ctor->proto ? ov(ctor->proto) : Value::null();
         break;
       }
-      HOT(OP_SUPER_CALL)
+      HOT_AS(OP_SUPER_CALL, OP_SUPER_CALL_SPREAD)
       CASE(OP_SUPER_CALL_SPREAD) {
         int n = in.a;
         if (in.op == OP_SUPER_CALL_SPREAD) {
@@ -2181,10 +2282,10 @@ reload:
         goto do_return_value;
       HOT(OP_RETURN)
       do_return_value : {
-        copy_to(rv, *--lsp);
-        if (f->rk == R_NORMAL && !f->construct && !f->entry && !f->gen) {  // back to the caller's frame, in the loop
-          lsp = base - 2;
-          *lsp++ = rv;
+        --lsp;
+        if (f->plain_return()) {  // back to the caller's frame, in the loop
+          copy_to(base[-2], *lsp);
+          lsp = base - 1;
           f = --fp;
           pc = f->pc;
           base = f->base;
@@ -2192,6 +2293,7 @@ reload:
           HGC_POLL();
           HNEXT;
         }
+        rv = *lsp;
         sp = lsp;
         f->pc = pc;
       }
@@ -2572,7 +2674,7 @@ reload:
         sp -= 2;
         break;
       }
-      HOT(OP_OBJ_SPREAD)
+      HOT_AS(OP_OBJ_SPREAD, OP_OBJ_REST)
       CASE(OP_OBJ_REST) {
         // OBJ_SPREAD: [target, source]; OBJ_REST: [source, excluded keys] makes the target.
         bool rest = in.op == OP_OBJ_REST;
@@ -2690,7 +2792,7 @@ reload:
         *sp++ = mk(T_SYM, y);
         break;
       }
-      HOT(OP_GET_PRIVATE)
+      HOT_AS(OP_GET_PRIVATE, OP_GET_PRIVATE_METHOD)
       CASE(OP_GET_PRIVATE_METHOD) {
         Value b = sp[-2];
         Symbol* y = static_cast<Symbol*>(sp[-1].p);
@@ -2813,7 +2915,7 @@ reload:
         sp--;
         break;
       }
-      HOT(OP_STATIC_FIELD)
+      HOT_AS(OP_STATIC_FIELD, OP_STATIC_BLOCK)
       CASE(OP_STATIC_BLOCK) {
         // [constructor, prototype, (key,) function]: the function runs with the constructor as `this`
         bool field = in.op == OP_STATIC_FIELD;

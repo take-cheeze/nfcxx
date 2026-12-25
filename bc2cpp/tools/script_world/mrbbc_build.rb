@@ -64,7 +64,8 @@ module ScriptWorldMrbbcBuild
 
   # whether SOURCES get it: one of them requires json, one uses it, and none defines a JSON of its own
   def self.json?(sources)
-    texts = sources.map { |path| File.binread(path) }
+    # (a part of a file is PATH#LINES, scripts/mrbbc-split-requires.rb's)
+    texts = sources.map { |path| File.binread(File.file?(path) ? path : path.sub(/#[^#]*\z/, '')) }
     texts.any?(JSON_REQUIRE) && texts.any?(JSON_USE) && texts.none?(JSON_OWN)
   end
 

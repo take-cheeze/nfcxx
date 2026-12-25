@@ -7,7 +7,7 @@ for an uncaught error, its last stderr line after the "file:line: " prefix) inst
 program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
-value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, sclass_object_const_own, sclass_attr_computed, sclass_dyn_attr, module_self_initialize, alias_in_block, method_missing_blocks, builtin_block_forms, each_object, to_enum_splat, sclass_ivar, sclass_body_vars, kernel_hash, format_keywords, lambda_block_return, send_own_method, global_aliases, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, splat_set, regexp_u_flag, ary_splice, format_more,
+value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, sclass_object_const_own, sclass_attr_computed, sclass_dyn_attr, module_self_initialize, alias_in_block, method_missing_blocks, builtin_block_forms, each_object, to_enum_splat, sclass_ivar, sclass_body_vars, kernel_hash, format_keywords, lambda_block_return, send_own_method, global_aliases, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, max_by_array, splat_set, regexp_u_flag, ary_splice, format_more,
 float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, allocate_class, global_variables_defined, setmcnst_colon3, respond_object_methods, object_inspect_default, remove_const_value, visibility_method_defined, cmp_float_array, range_string, range_generic, module_eval_any_receiver, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
@@ -64,6 +64,7 @@ are CRuby's run and error too (instance_exec with keyword arguments), and so are
 rterr/singleton_class_prepend_class (the pinned mruby has no singleton_class).
 rterr/class_prepend_included is the closed world's NotImplementedError (a module prepended that the ancestors already
 have), and rterr/file_stat_unhosted the host's (File.stat without the libuv runtime).
+rterr/sup_mismatch is CRuby's error message ("for class B"; the pinned mruby says "for B").
 core_forms_more, rterr/ary_sample_negative and rterr/cvar_get_bad_name are CRuby's run and errors (the pinned mruby has no
 Array#sample or class_variable_get, and its rand(2.5) is a Float where CRuby's Kernel#rand truncates the limit).
 rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose
@@ -127,7 +128,11 @@ method_defined_core is CRuby's value (the pinned mruby's `method_defined?` count
 compact_sends is CRuby's run (the pinned mruby refuses a protected method with an explicit receiver). string_sub_hash,
 string_subclass_bang and data_instance_method are CRuby's run (a String subclass's own methods, a Hash's default proc in
 gsub, and Data are not in the pinned mruby).
-arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon).
+singleton_methods is CRuby's run (the pinned mruby lists other names), with the closed world's NotImplementedError for the
+list of a core class's singleton methods. cvar_lexical_scope is CRuby's run (the pinned mruby looks a class variable up from self's class). blockless_filters is
+CRuby's run: the pinned mruby lacks the Enumerators of `filter_map`, `reject` and the others without a block.
+visibility_splat is CRuby's run (the pinned mruby has no private of a computed list and no module_function visibility).
+arity_error_messages, define_method_static, send_ic_counts and rterr/new_optional_arity, rest_post_arity, arg_shape_rest_arity, kw_kd_noargs, kw_opt_count, kw_positional_arity, opt_new_many, opt_too_few, opt_too_many, prm_arity_post, vrest_arity, kw_missing, kw_unknown and vrest_kwarg are CRuby's run (the pinned mruby's arity error names the required count only, and its keyword errors name the keyword without the colon); rterr/zsuper_kw_missing is the pinned mruby's error (CRuby raises none) in that wording.
 exception_object_message and rterr/exception_object_message are CRuby's run.
 arity_error_keywords and rterr/arity_required_keywords are CRuby's run (the pinned mruby's arity error names the required count only).
 missing_keywords and rterr/kw_missing_all are CRuby's run (the pinned mruby names the first missing keyword only, without the colon).

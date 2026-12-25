@@ -9,18 +9,23 @@ namespace js {
 
 // ---- UTF-8 / UTF-16 ----
 
-bool append_int(std::u16string& out, double d) {
-  if (!(d > -1e15 && d < 1e15) || d != std::floor(d)) return false;
+std::u16string_view int_digits(double d, char16_t (&digits)[24]) {
+  if (!(d > -1e15 && d < 1e15) || d != std::floor(d)) return {};
   std::uint64_t u = static_cast<std::uint64_t>(std::fabs(d));
-  char16_t digits[24];
   int at = 24;
   do {
     digits[--at] = static_cast<char16_t>(u'0' + u % 10);
     u /= 10;
   } while (u);
   if (d < 0) digits[--at] = u'-';
-  out.append(digits + at, static_cast<std::size_t>(24 - at));
-  return true;
+  return {digits + at, static_cast<std::size_t>(24 - at)};
+}
+
+bool append_int(std::u16string& out, double d) {
+  char16_t buf[24];
+  const std::u16string_view digits = int_digits(d, buf);
+  out += digits;
+  return !digits.empty();
 }
 
 std::u16string utf8_to_utf16(std::string_view s) {
@@ -152,11 +157,11 @@ void StrText::join() const {
       todo.push_back(s->s.left);
       todo.push_back(s->s.right);
     } else {
-      pos -= s->s.v.size();
-      std::copy(s->s.v.begin(), s->s.v.end(), out.begin() + static_cast<std::ptrdiff_t>(pos));
+      pos -= s->s.n;
+      std::memcpy(&out[pos], s->s.p, s->s.n * sizeof(char16_t));
     }
   }
-  v = std::move(out);
+  hold(std::move(out));
   left = right = nullptr;
 }
 
@@ -168,7 +173,7 @@ Str* StateImpl::key_name(const Key& k, const char* prefix) {
     out += num_to_str(k.index)->s.get();
   } else if (k.atom->gk == G_SYM) {
     Symbol* y = static_cast<Symbol*>(k.atom);
-    if (y->desc) out += u"[" + y->desc->s.get() + u"]";
+    if (y->desc) out += u"[" + y->desc->s.str() + u"]";
   } else {
     out += static_cast<Str*>(k.atom)->s.get();
   }
@@ -184,13 +189,41 @@ Str* StateImpl::new_rope(Str* a, Str* b) {
   return r;
 }
 
-Str* StateImpl::new_str(std::u16string s) {
+Str* StateImpl::new_str(std::u16string_view s) { return new_str(s, std::u16string_view()); }
+
+Str* StateImpl::new_str(std::u16string_view a, std::u16string_view b) {
+  const std::size_t n = a.size() + b.size();
+  Str* r = ::new (cell_alloc(Str::cell_size(n))) Str;
+  char16_t* t = reinterpret_cast<char16_t*>(r + 1);
+  std::copy(a.begin(), a.end(), t);
+  std::copy(b.begin(), b.end(), t + a.size());
+  t[n] = 0;
+  r->s.p = t;
+  r->s.n = n;
+  r->inl = true;
+  link(r, G_STR);
+  str_bytes += n * sizeof(char16_t);
+  if (str_bytes > (64u << 20)) gc_pending = true;
+  return r;
+}
+
+Str* StateImpl::new_str(std::u16string&& s) {
+  if (Str::cell_size(s.size()) <= kCellMax) return new_str(std::u16string_view(s));
   Str* r = new Str;
-  r->s = std::move(s);
+  r->s.hold(std::move(s));
   link(r, G_STR);
   str_bytes += r->s.size() * sizeof(char16_t);
   if (str_bytes > (64u << 20)) gc_pending = true;
   return r;
+}
+
+Str* StateImpl::char_str(char16_t c) {
+  if (c >= sizeof char_atoms / sizeof *char_atoms) return new_str(std::u16string_view(&c, 1));
+  if (!char_atoms[c]) {
+    char_atoms[c] = intern(std::u16string_view(&c, 1));
+    perm.push_back(char_atoms[c]);
+  }
+  return char_atoms[c];
 }
 
 Str* StateImpl::new_str_utf8(std::string_view s) { return new_str(utf8_to_utf16(s)); }
@@ -198,7 +231,7 @@ Str* StateImpl::new_str_utf8(std::string_view s) { return new_str(utf8_to_utf16(
 Str* StateImpl::intern(std::u16string_view s) {
   auto it = atoms.find(s);
   if (it != atoms.end()) return it->second;
-  Str* r = new_str(std::u16string(s));
+  Str* r = new_str(s);
   r->atom = true;
   atoms.emplace(std::u16string_view(r->s), r);
   return r;
@@ -368,7 +401,9 @@ void StateImpl::free_obj(GcObj* o) {
     case G_STR: {
       Str* s = static_cast<Str*>(o);
       if (s->atom) atoms.erase(std::u16string_view(s->s));
-      delete s;
+      const std::size_t bytes = s->inl ? Str::cell_size(s->s.n) : sizeof(Str);
+      s->~Str();
+      cell_free(s, bytes);
       break;
     }
     case G_SYM: delete static_cast<Symbol*>(o); break;
@@ -614,7 +649,7 @@ Prop* StateImpl::find_own(Object* o, GcObj* key) {
 
 static inline bool starts_like_number(GcObj* key) {
   if (key->gk != G_STR) return false;
-  const std::u16string& s = static_cast<Str*>(key)->s;
+  std::u16string_view s = static_cast<Str*>(key)->s;
   return !s.empty() && ((s[0] >= u'0' && s[0] <= u'9') || s[0] == u'-' || s[0] == u'I' || s[0] == u'N');
 }
 
@@ -656,6 +691,14 @@ bool StateImpl::get_named(Object* o, Str* name, Ins* site, Value& out) {
     return true;
   }
   if (name == a_length) {
+    if (o->cls == C_TYPEDARRAY && o->props.empty() && !o->is_proxy) {  // %TypedArray%.prototype's getter, unless the program put another in the way
+      const Look* e = look(0, nullptr, o->proto, name);
+      if (!e || e->at < 0) return false;
+      const Prop& p = e->holder->props[static_cast<std::size_t>(e->at)];
+      if (!(p.flags & P_ACCESSOR) || !is_ta_length(static_cast<Accessor*>(p.v.p)->get)) return false;
+      out = Value::number(static_cast<double>(ta_length(o)));
+      return true;
+    }
     if (o->cls != C_ARRAY || o->is_proxy) return false;
     out = Value::number(static_cast<double>(static_cast<Array*>(o)->elems.size()));
     return true;
@@ -742,13 +785,13 @@ const StateImpl::Look* StateImpl::look_fill(std::size_t i, std::uint32_t shape, 
       std::swap(looks[i], looks[i ^ k]);
       return &looks[i];
     }
-  if (name == a_length || starts_like_number(name)) return nullptr;
+  if ((name == a_length && shape) || starts_like_number(name)) return nullptr;
   Object* holder = nullptr;
   Prop* found = shape ? find_plain(o, name) : nullptr;
   std::int32_t at = found ? static_cast<std::int32_t>(found - o->props.data()) : -1;
   if (!found) {
     for (Object* q = proto; q && !found; q = q->proto) {
-      if (not_plain(q, name)) return nullptr;
+      if (not_plain(q, name) || (name == a_length && q->cls != C_OBJECT)) return nullptr;  // (an array's or a string's is not in props)
       if ((found = find_plain(q, name))) holder = q, at = static_cast<std::int32_t>(found - q->props.data());
     }
     for (Object* q = proto; q; q = q->proto) {
@@ -882,7 +925,7 @@ Value StateImpl::get_data(Object* o, Str* key) {
 
 Key StateImpl::key_of(Str* s) {
   Key k;
-  const std::u16string& w = s->s;
+  std::u16string_view w = s->s;
   if (!w.empty() && w.size() <= 10 && w[0] >= '0' && w[0] <= '9' && (w[0] != '0' || w.size() == 1)) {
     std::uint64_t n = 0;
     bool digits = true;
@@ -996,7 +1039,7 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
     if (o->cls == C_STRING) {
       Str* s = as_str(static_cast<Wrapper*>(o)->prim);
       if (k.index < s->s.size()) {
-        out = sv(new_str(std::u16string(1, s->s[k.index])));
+        out = sv(char_str(s->s[k.index]));
         if (flags) *flags = P_ENUM;
         return 1;
       }
@@ -1051,7 +1094,7 @@ int StateImpl::get_prop(Value base, const Key& k, Value& out, Value* getter) {
     Str* s = as_str(base);
     if (k.is_index) {
       if (k.index < s->s.size()) {
-        out = sv(new_str(std::u16string(1, s->s[k.index])));
+        out = sv(char_str(s->s[k.index]));
         return 1;
       }
     } else if (k.atom == a_length) {
@@ -1573,19 +1616,16 @@ Str* StateImpl::num_to_str(double d) {
   if (d != d) return intern_ascii("NaN");
   if (d == INFINITY) return intern_ascii("Infinity");
   if (d == -INFINITY) return intern_ascii("-Infinity");
-  if (d == 0) return intern_ascii("0");
-  char buf[48];
-  if (std::fabs(d) < 9007199254740992.0 && d == std::floor(d)) {  // an integer: its digits, without printf
-    std::uint64_t u = static_cast<std::uint64_t>(std::fabs(d));
-    char16_t digits[24];
-    int at = 24;
-    do {
-      digits[--at] = static_cast<char16_t>(u'0' + u % 10);
-      u /= 10;
-    } while (u);
-    if (d < 0) digits[--at] = u'-';
-    return new_str(std::u16string(digits + at, static_cast<std::size_t>(24 - at)));
+  char16_t ibuf[24];
+  const std::u16string_view whole = int_digits(d, ibuf);
+  if (!whole.empty()) {
+    Key k;
+    k.is_index = d >= 0 && d < static_cast<double>(sizeof int_atoms / sizeof *int_atoms);
+    if (!k.is_index) return new_str(whole);
+    k.index = static_cast<std::uint32_t>(d);
+    return static_cast<Str*>(atom_of(k));
   }
+  char buf[48];
   // The shortest digits that read back as D, then ECMAScript's Number::toString layout.
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
   *std::to_chars(buf, buf + sizeof buf - 1, d, std::chars_format::scientific).ptr = '\0';
@@ -1899,7 +1939,7 @@ bool StateImpl::iter_step(IterObj* it, Value& out, bool& done) {
       return true;
     }
     case IT_STRING: {
-      const std::u16string& s = as_str(it->target)->s;
+      std::u16string_view s = as_str(it->target)->s;
       if (it->pos >= s.size()) break;
       std::size_t n = 1;
       char16_t c = s[it->pos];
@@ -2302,8 +2342,6 @@ bool State::define(Value obj, std::string_view name, Value v, bool enumerable) {
   if (obj.t != T_OBJ) return I->throw_type("Cannot define a property on a value that is not an object");
   return I->define_own(as_obj(obj), I->key_of(I->new_str_utf8(name)), v, P_WRITABLE | P_CONFIG | (enumerable ? P_ENUM : 0));
 }
-bool State::get_index(Value obj, std::uint32_t i, Value* out) { return I->get_prop(obj, I->key_index(i), *out) >= 0; }
-bool State::set_index(Value obj, std::uint32_t i, Value v) { return I->put_prop(obj, I->key_index(i), v) >= 0; }
 bool State::to_string(Value v, std::string* out) {
   Str* s;
   if (!I->to_str(v, s)) return false;

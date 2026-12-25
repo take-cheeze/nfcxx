@@ -189,7 +189,7 @@ module UopGen
 
     Val = Struct.new(:reg, :off, :dtype, :dims) do # dtype :f32 / :f16 / :i64; a view of a region
       def n = dims.reduce(1, :*)
-      def bytes = n * { f32: 4, f16: 2, i64: 8 }.fetch(dtype)
+      def bytes = n * { f32: 4, f16: 2, i64: 8, k16: 2, v16: 2 }.fetch(dtype)
       def arg = [reg, off, bytes]
     end
     # an elementwise expression not yet computed (onnx_dsp_ops.rb c_expr's tree over leaves, the computed operands), maybe
@@ -202,6 +202,8 @@ module UopGen
     Slc = Struct.new(:name, :base, :val, :start, :dims, :ni)
     # int64 indices Expanded from val, which varies along axis only: ScatterElements along that axis reads val itself
     SlotIdx = Struct.new(:val, :axis, :dims)
+    # kv16: the last two axes of val swapped, for the key cache's write, which reads val itself
+    Swapped = Struct.new(:val, :dims)
     OPS = OnnxDSPOps
     EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div, "Max" => :max, "Min" => :min, "Equal" => :eq, "Less" => :lt,
            "LessOrEqual" => :le, "Greater" => :gt, "GreaterOrEqual" => :ge }.freeze
@@ -210,7 +212,9 @@ module UopGen
     # model (OnnxModel::Model) -> [DSPGraph::Capture, program lines]
     # keep_hmx: the program holds VTCM and the HMX context from its first run to close (it must be the only HMX program the
     # worker runs: one HMX context per PD)
-    def self.capture(model, arch: "v68", keep_hmx: false)
+    # kv16: the KV caches (states a ScatterElements updates at slots and the fused attention reads) hold fp16 in the layouts of
+    # OnnxDSPOps.attention_kv16 instead of the model's: for a host that only ever sends them as zeros or leaves them on the device
+    def self.capture(model, arch: "v68", keep_hmx: false, kv16: false)
       g = model.graph
       regions = []
       calls = []
@@ -357,6 +361,7 @@ module UopGen
         y = dest.call(name, p.dims, p.ni)
         if p.mm
           a, b = p.mm
+          raise Error, "#{name}: an fp16 cache read by a MatMul outside the fused attention" unless b.dtype == :f32
           al = { b: (b.off % 128).zero?, out: (y.off % 128).zero? }
           p.leaves.each_with_index { |v, j| al[j] = (v.off % 128).zero? }
           nm, src, nt, = OPS.matmul(a.dims, b.dims, epi: p.expr == [:acc] ? nil : p.expr, epi_ins: p.leaves.map(&:dims), aligned: al)
@@ -373,6 +378,7 @@ module UopGen
         v = vals[name] || graph_input.call(name) || const_val.call(name)
         raise Error, "value #{name}: not computed" unless v
         next v if %i[f32 i64].include?(v.dtype)
+        raise Error, "value #{name}: an fp16 cache that something other than the fused attention reads" if %i[k16 v16].include?(v.dtype)
         next vals["#{name}@f32"] if vals["#{name}@f32"]
 
         out = add_region.call(v.n * 4)
@@ -389,7 +395,7 @@ module UopGen
         next nil unless [-1, p.dims.size - 1].include?(node["axis"] || -1)
 
         a, b = p.mm
-        next nil unless a.dims.size == 4 && b.dims == [a.dims[0], 1, a.dims[3], p.dims[3]] && a.dtype == :f32 && b.dtype == :f32
+        next nil unless a.dims.size == 4 && b.dims == [a.dims[0], 1, a.dims[3], p.dims[3]] && a.dtype == :f32 && %i[f32 k16].include?(b.dtype)
         n = b.dims[3]
         next nil unless (n % 32).zero? && n <= 8192 && ((a.dims[1] * a.dims[2]) % 4).zero?
 
@@ -410,7 +416,19 @@ module UopGen
       end
       dims_of = ->(name) { (vals[name] || graph_input.call(name) || (inits[name] && Val.new(nil, 0, :f32, inits[name].dims))).dims }
 
+      # kv16: the cache a ScatterElements node updates: :k16 (keys [g, k, slots], transposed), :v16 (values [g, slots, d]), or nil
+      kv16_kind = lambda do |nd|
+        next nil unless kv16 && nd.domain.empty? && nd.op_type == "ScatterElements" && in_by_name.key?(nd.inputs[0])
+        next nil unless state_in[alias_of[nd.outputs[0]]] == nd.inputs[0] && readers[nd.inputs[0]].size == 1
+
+        dims = in_by_name[nd.inputs[0]].dims
+        ax = nd["axis"] || 0
+        ax += dims.size if ax.negative?
+        dims.size == 3 ? { 1 => :v16, 2 => :k16 }[ax] : nil
+      end
+
       hmx_kb = HMX_VTCM_KB
+      gemm_weights = {}
       g.nodes.each_with_index do |node, ni|
         op = node.op_type
         oname = node.outputs[0]
@@ -452,8 +470,9 @@ module UopGen
             r
           end
           out = add_region.call(m * n * 2)
-          cr = add_region.call(cb, -> { part.call(0) })
-          sr = add_region.call(sb, -> { part.call(1) })
+          # (weights that several GEMMs name are packed and stored once)
+          cr, sr = gemm_weights[[node.inputs[1], node.inputs[2], k, n]] ||=
+            [add_region.call(cb, -> { part.call(0) }), add_region.call(sb, -> { part.call(1) })]
           nm, code, t = q4_kernel(m, k, n)
           calls << DG::Call.new(nm, code + DG::BOILER_SPLIT,
                                 [[out, 0, m * n * 2], [a.reg, a.off, m * k * 2], [cr, 0, cb], [sr, 0, sb]], [0], t)
@@ -565,15 +584,18 @@ module UopGen
           vals[oname] = y
         when ["", "MatMul"]
           if (at = vals[node.inputs[0]]).is_a?(Attn)
-            v = f32.call(node.inputs[1])
             a, b = at.qk.mm
+            v = b.dtype == :k16 && vals[node.inputs[1]].is_a?(Val) ? vals[node.inputs[1]] : f32.call(node.inputs[1])
+            raise Error, "#{node.name}: keys in an fp16 cache, values not" unless (b.dtype == :k16) == (v.dtype == :v16)
             gq, n, d = a.dims[0], b.dims[3], v.dims[-1]
             if v.dims == [gq, 1, n, d] && (d % 32).zero?
               od = a.dims[0..2] + [d]
               y = dest.call(oname, od, ni)
               al = { b: (b.off % 128).zero? && (n % 32).zero?, v: (v.off % 128).zero? && (d % 32).zero?,
                      mask: (at.mask.off % 128).zero?, out: (y.off % 128).zero? }
-              nm, src, nt = OPS.attention(gq, a.dims[1] * a.dims[2], at.mask.dims[-2], a.dims[3], n, d, at.scale, aligned: al)
+              nm, src, nt = if b.dtype == :k16 then OPS.attention_kv16(gq, a.dims[1] * a.dims[2], at.mask.dims[-2], a.dims[3], n, d, at.scale)
+                            else OPS.attention(gq, a.dims[1] * a.dims[2], at.mask.dims[-2], a.dims[3], n, d, at.scale, aligned: al)
+                            end
               sb = OPS.attention_scratch(gq, a.dims[1] * a.dims[2], at.mask.dims[-2], n) * 4
               call.call(nm, src, [y.arg, a.arg, b.arg, at.mask.arg, v.arg, [add_region.call(sb), 0, sb]], nt, [0, 5])
               vals[oname] = y
@@ -586,7 +608,8 @@ module UopGen
             call.call(nm, src, [sy.arg, x.arg], nt)
             vals[node.inputs[0]] = sy
           end
-          a, b = f32.call(node.inputs[0]), f32.call(node.inputs[1])
+          b = vals[node.inputs[1]]
+          a, b = f32.call(node.inputs[0]), b.is_a?(Val) && b.dtype == :k16 ? b : f32.call(node.inputs[1])
           raise Error, "#{node.name}: MatMul of a 1-d operand" if a.dims.size < 2 || b.dims.size < 2
 
           od = OPS.broadcast(a.dims[0..-3], b.dims[0..-3]) + [a.dims[-2], b.dims[-1]]
@@ -594,6 +617,11 @@ module UopGen
         when ["", "Transpose"]
           x = f32.call(node.inputs[0])
           perm = node["perm"] || (0...x.dims.size).to_a.reverse
+          if kv16 && x.dims.size == 3 && perm == [0, 2, 1] && !alias_of[oname] && readers[oname].size == 1 &&
+             kv16_kind.call(g.nodes[readers[oname][0]]) == :k16 && g.nodes[readers[oname][0]].inputs[2] == oname
+            vals[oname] = Swapped.new(x, perm.map { |p| x.dims[p] })
+            next
+          end
           st = OPS.strides(x.dims)
           od = perm.map { |p| x.dims[p] }
           y = dest.call(oname, od, ni)
@@ -730,6 +758,14 @@ module UopGen
           idx = vals[node.inputs[1]] || graph_input.call(node.inputs[1])
           raise Error, "#{node.name}: Gather indices #{idx&.dtype}: int64 needed" unless idx && idx.dtype == :i64
           raise Error, "#{node.name}: Gather over axis #{node["axis"]}: only 0" unless (node["axis"] || 0).zero?
+          if (t1 = inits[node.inputs[0]]) && t1.dtype == OM::FLOAT && t1.dims.size == 1 # a list of numbers (token ids) looked up
+            tab = f32.call(node.inputs[0])
+            y = dest.call(oname, idx.dims, ni)
+            nm, src, nt = OPS.gather_floats(idx.n, tab.n)
+            call.call(nm, src, [y.arg, tab.arg, idx.arg], nt)
+            vals[oname] = y
+            next
+          end
           raise Error, "#{node.name}: Gather of a table not from an int8 DequantizeLinear" unless tab.is_a?(Array) && tab[0] == :dq_rows
 
           _, q, sc = tab
@@ -759,6 +795,22 @@ module UopGen
           # data with updates written at indices along axis. A state's next value is written into the state input's region
           # (only the updated elements: a KV cache's new rows); otherwise data is copied first
           raise Error, "#{node.name}: ScatterElements reduction #{node["reduction"]}: only none" unless [nil, "none"].include?(node["reduction"])
+
+          if (kind = kv16_kind.call(node))
+            idx, upd = vals[node.inputs[1]], vals[node.inputs[2]]
+            x = graph_input.call(node.inputs[0])
+            y = dest.call(oname, x.dims, ni, self_ok: true)
+            ok = idx.is_a?(SlotIdx) && idx.axis == (kind == :k16 ? 2 : 1) && y.reg == x.reg && y.off == x.off
+            raise Error, "#{node.name}: an fp16 cache needs a write in place at slots" unless ok && (kind == :v16 || upd.is_a?(Swapped))
+
+            upd = kind == :k16 ? upd.val : f32.call(node.inputs[2])
+            y = Val.new(y.reg, y.off, kind, x.dims)
+            gq, ns = x.dims[0], idx.val.n
+            nm, src, nt = kind == :k16 ? OPS.kv16_put_keys(gq, x.dims[1], x.dims[2], ns) : OPS.kv16_put_values(gq, x.dims[1], x.dims[2], ns)
+            call.call(nm, src, [y.arg, idx.val.arg, upd.arg], nt)
+            vals[oname] = y
+            next
+          end
 
           x = f32.call(node.inputs[0])
           idx = vals[node.inputs[1]] || graph_input.call(node.inputs[1])
@@ -841,8 +893,8 @@ module UopGen
     end
 
     # model path -> the tghx artifact (emit, build with HEXAGON_SDK_ROOT / HEXAGON_TOOLCHAIN, pack); returns emit's info
-    def self.compile(onnx_path, artifact_path, workdir, arch: "v68", keep_hmx: false)
-      cap, lines = capture(OM.load(onnx_path), arch: arch, keep_hmx: keep_hmx)
+    def self.compile(onnx_path, artifact_path, workdir, arch: "v68", keep_hmx: false, kv16: false)
+      cap, lines = capture(OM.load(onnx_path), arch: arch, keep_hmx: keep_hmx, kv16: kv16)
       info = DG.emit_capture(workdir, cap, cap.env)
       # the profile names calls in the order the program runs them (emit_capture's schedule), as the fork's program lines do
       order = DG.schedule(cap.calls, cap.env)

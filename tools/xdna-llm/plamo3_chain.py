@@ -12,6 +12,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "hexagon-llm" / "common"))  # plamo3_reference, llm_reference
 import chain_design as C
+from rows_design import Launches
 from plamo3_xdna import STOP, prompt, reference_logits, tokenizer_call
 
 
@@ -80,48 +81,14 @@ def rows_dir(bdir, rows):
     return Path(bdir) if rows == 16 else Path(bdir) / f"rows{rows}"
 
 
-class FusedRows:
-    """rows_design.py's launches (an xclbin and hardware context of their own), with ChainRows' interface: an arena a
-    stream; W is a launch's weight buffer.  result() -> (q/k/v or logits [groups][16][16], residual stream)"""
+class FusedRows(Launches):
+    """rows_design.py's launches, with ChainRows' interface"""
 
     def __init__(self, bdir, streams, rows=16):
-        import pyxrt
-        from rows_design import Layout
-        D, bdir = Layout(rows), rows_dir(bdir, rows)
-        from xdna_rt import Runner
-        self.D, self.nt, self.dirs = D, D.NT, pyxrt.xclBOSyncDirection
-        self.rt = Runner(Path(bdir) / "rmid" / "final.xclbin")
-        for k in D.KINDS:
-            self.rt.add_insts(k, Path(bdir) / k / "insts.bin")
-        self.ar = [self.rt.buf(0, D.ARENA * 4, np.float32) for _ in range(streams)]
-        for b in self.ar:
-            b.a[:] = 0
-            b.to_dev()
-
-    def weight(self, kind, gains, mats):
-        b = self.rt.buf(1, self.D.HEADB + self.D.wbytes(*self.D.KINDS[kind]))
-        b.a[:self.D.HEADB] = self.D.pack_head(kind, gains)
-        b.a[self.D.HEADB:] = np.concatenate(mats, 1).reshape(-1)
-        b.to_dev()
-        return b
-
-    def start(self, s, name, W):
-        D, b = self.D, self.ar[s]
-        off, n = (D.A_H, C.HID * D.NT) if name == "rfirst" else (D.A_XO, C.ATTN * D.NT // 2)
-        b.bo.sync(self.dirs.XCL_BO_SYNC_BO_TO_DEVICE, n * 4, off * 4)
-        return self.rt.start(name, b, W)
+        super().__init__(rows_dir(bdir, rows), streams)
 
     def result(self, s, name, run):
-        import pyxrt
-        st = run.wait(60000)
-        if st != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
-            raise RuntimeError(f"{name}: {st}")
-        D, b = self.D, self.ar[s]
-        n = (C.VOCAB if name == "rlast" else C.QKV) * D.NT
-        b.bo.sync(self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE, n * 4, D.A_Y * 4)
-        if name == "rlast":
-            b.bo.sync(self.dirs.XCL_BO_SYNC_BO_FROM_DEVICE, C.HID * D.NT * 4, D.A_H * 4)
-        return b.a[D.A_Y:D.A_Y + n]
+        return super().result(s, name, run, stream=name == "rlast")
 
 
 class ChainModel:
@@ -246,14 +213,13 @@ class ChainModel:
                                 C.pack_matrix(z["d_q"], z["d_s"].reshape(-1)), last]))
 
     def _fused_weights(self, Z, zh):
-        D, L, zero = self.pre.D, self.R.L, np.zeros(C.HID, np.float32)
-        m = lambda i, k, *o: D.pack(Z[i][k + "_q"], Z[i][k + "_s"].reshape(-1), *o)
-        out = [self.pre.weight("rfirst", (zero, zero, zero, self.g0), [m(0, "qkv")])]
+        L, mat = self.R.L, lambda z, k: (z[k + "q"], z[k + "s"].reshape(-1))
+        out = [self.pre.weight("rfirst", {"qkv": mat(Z[0], "qkv_")}, {"next": self.g0})]
         for i in range(L):
-            hq, hs, hn = zh["q"], zh["s"].reshape(-1), C.VOCAB // D.HEAD_PARTS
-            nxt = [m(i + 1, "qkv")] if i + 1 < L else [D.pack(hq[j:j + hn], hs[j:j + hn]) for j in range(0, C.VOCAB, hn)]
-            out.append(self.pre.weight("rmid" if i + 1 < L else "rlast", self.gains[i],
-                                       [m(i, "o"), *[m(i, "gu", D.gu_order(j)) for j in range(D.GU_PARTS)], m(i, "d")] + nxt))
+            m = {k: mat(Z[i], k + "_") for k in ("o", "gu", "d")}
+            m.update({"qkv": mat(Z[i + 1], "qkv_")} if i + 1 < L else {"head": mat(zh, "")})
+            out.append(self.pre.weight("rmid" if i + 1 < L else "rlast", m,
+                                       dict(zip(("post_mixer", "pre_mlp", "post_mlp", "next"), self.gains[i]))))
         return out
 
     def _pass_fused(self, s, toks, pos, logits, tree=None, segs=None):
@@ -598,13 +564,13 @@ class ChainModel:
         return self._result(last)
 
 
-def _hostops():
-    """hostops.c, built on first use (gcc) next to the source"""
+def _hostops(hd=128):
+    """hostops.c for heads of hd, built on first use (gcc) next to the source"""
     import ctypes, subprocess
-    src, so = HERE / "hostops.c", HERE / "hostops.so"
+    src, so = HERE / "hostops.c", HERE / ("hostops.so" if hd == 128 else f"hostops{hd}.so")
     if not so.exists() or so.stat().st_mtime < src.stat().st_mtime:
         subprocess.run(["gcc", "-O3", "-march=native", "-fassociative-math", "-fno-signed-zeros", "-fno-trapping-math",
-                        "-fopenmp", "-shared", "-fPIC", "-o", str(so), str(src), "-lm"], check=True)
+                        "-fopenmp", "-shared", "-fPIC", f"-DHD={hd}", "-o", str(so), str(src), "-lm"], check=True)
     lib = ctypes.CDLL(str(so))
     P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     sig = {"attn_rows": ([P, I, I, I, I, I, I, P, P, P, P, I, F, P, P, P], I),

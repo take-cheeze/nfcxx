@@ -114,13 +114,24 @@ placeholders, and each device module is registered with the runtime.
 
   | scene | kernels | Gaussians | training | PSNR | SSIM |
   | --- | --- | --- | --- | --- | --- |
-  | db/playroom | nvcc 12.9 | 678,756 | 1.6 s | 30.82 | 0.913 |
-  | db/playroom | nfcxx | 679,012 | 42.9 s | 30.85 | 0.913 |
-  | tandt/truck | nvcc 12.9 | 980,756 | 3.4 s | 25.39 | 0.890 |
-  | tandt/truck | nfcxx | 987,008 | 85.8 s | 25.36 | 0.889 |
+  | db/playroom | nvcc 12.9 | 677,705 | 1.6 s | 30.93 | 0.913 |
+  | db/playroom | nfcxx | 680,586 | 2.3 s (was 42.9 s) | 30.82 | 0.913 |
+  | tandt/truck | nvcc 12.9 | 984,876 | 3.4 s | 25.41 | 0.890 |
+  | tandt/truck | nfcxx | 982,688 | 4.7 s (was 85.8 s) | 25.42 | 0.889 |
 
-  The time is in three files (playroom with one file from nfcxx and the rest from nvcc): `forward.cu` 32.1 s, `backward.cu`
-  7.3 s, `storage_kernels.cu` 5.4 s. Why is not known yet.
+  The first times were 25 times nvcc's because the kernels' structs were in the stack frame, which nvcc has none of:
+  `renderCUDA`'s loop read and wrote local memory where nvcc has registers. The passes that keep them in registers are in
+  `docs/notes/pathb-ir-passes.md` ("Structs of device kernels in registers"); `tests/cuda/structs` has the forms. Playroom with
+  one file from nfcxx and the rest from nvcc (all nvcc: 1.6 s):
+
+  | file | before | now |
+  | --- | --- | --- |
+  | `forward.cu` | 32.1 s | 1.72 s |
+  | `backward.cu` | 7.3 s | 1.75 s |
+  | `storage_kernels.cu` | 5.4 s | 1.59 s |
+  | `backward_step.cu` | 2.85 s | 1.87 s |
+
+  What is left is mostly `forward.cu`'s `renderCUDA`, 0.42 s of kernel time against nvcc's 0.31 s, with no stack frame.
   InstantGS launches through a header that its host `.cpp` files include too, compiled by another compiler: their
   `cudaLaunchKernel`, `cudaGraphAddKernelNode`, `cudaGraphExecKernelNodeSetParams`, `cudaFuncGetAttributes` and
   `cudaOccupancyMaxActiveBlocksPerMultiprocessor` get a host function's address, which the runtime does not know. The link
@@ -431,13 +442,23 @@ placeholders, and each device module is registered with the runtime.
   It follows them as it follows 'G', into the parameters of an inlined callee too. A pointer that may also hold another
   global address (an `if`'s merge with a written pointer) is plain 'G'. A store through an 'R' pointer stays `st.global`,
   though the source's promise makes such a store undefined. `tests/cuda/launch/restrict_nc.cu`.
+- **A scalar `half` operation is one f16 instruction**: `__hadd`, `__hsub`, `__hmul` (and the operators), `__hmax`,
+  `__hmin` and the compares `__hgt`, `__hlt`, `__hge`, `__hle`, `__heq`, `__hne` are `add.f16`, `setp.gt.f16` and so on
+  (`HALF_BUILTINS`), not a conversion to float and back. The results are the same bits (a NaN's payload aside); min and
+  max go through float before sm_80. Three things kept halves in integer code: a half's 32-bit register was masked again
+  at each copy (`FnCtx::canonical_`), a widened f16 result was narrowed again by its reader (`Fn::forward_halves`), and
+  stores of single lanes split a half2 into two fields (`merge_lane_stores` in pathb-ir-opt.rb for EDG's zeroing of a
+  member; `__half2_raw` now converts as a word). InstantGS's forward `renderCUDA`: 853 to 421 ms.
+  `tests/cuda/intrinsics/half_native.cu`.
 - **`half2` is one 32-bit word** (x in the low half). The prelude's half2 operations read and write the word
   (`__nfcxx_h2_bits`, `__nfcxx_h2_from_bits`: a 4-byte load and store of the object), never a lane: `__hadd2`,
   `__hsub2` and `__hmul2` (and the operators) are `__nfcxx_h2add`, `__nfcxx_h2sub` and `__nfcxx_h2mul`, which the
   emitter makes `add.f16x2`, `sub.f16x2` and `mul.f16x2` on the b32 register (`.rn` unless `--fmad=on`, so ptxas
   contracts `acc += v*u` into `HFMA2` as with nvcc's), `__hfma2` is `fma.rn.f16x2`, and `make_half2` and
-  `__float22half2_rn` are `cvt.rn.f16x2.f32` (two `cvt.rn.f16.f32` and a `mov.b32` before sm_80). A lane is a shift of
-  the word (`__half22float2`, `__low2half`, `__half2half2`). Every lane is rounded once, as the conversion to float, the
+  `__float22half2_rn` are `cvt.rn.f16x2.f32` (two `cvt.rn.f16.f32` and a `mov.b32` before sm_80). `__half2half2`
+  and `__half22float2` shift the word; `__low2half`, `__high2half` and `__halves2half2` are `__nfcxx_h2lane0`,
+  `__nfcxx_h2lane1` and `__nfcxx_h2pack`, moves between the b32 register and two b16 ones, which ptxas reads as the half
+  selectors (`.H0_H0`) of the f16 instructions. Every lane is rounded once, as the conversion to float, the
   float operation and the conversion back gave (exact for add, sub and mul); the AMD emitter makes them `<2 x half>`
   operations. The IR passes' scalar replacement then keeps each half2 as one `unsigned_int` field: with the lanes as
   two `unsigned_short` fields (the earlier prelude converted each lane to float and back) every operation was a pack
