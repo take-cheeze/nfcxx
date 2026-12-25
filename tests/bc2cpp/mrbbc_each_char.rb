@@ -51,7 +51,6 @@ Dir.mktmpdir('mrbbc-each-char') do |dir|
     end
     {
       'block' => ['"a".each_char(&1)', 'TypeError'],
-      'nil_block' => ['"a".each_char(&nil)', 'NotImplementedError'],
       'receiver' => ['[1].each_char { |char| char }', 'NoMethodError']
     }.each do |name, (body, error)|
       test = File.join(dir, "#{name}.rb")

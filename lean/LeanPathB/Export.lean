@@ -94,10 +94,11 @@ structure FunSt where
   /-- FVars holding `instBEqOfDecidableEq inst` (1-arg BEq dictionary), mapped to the underlying `DecidableEq` name. -/
   beqInsts : Std.HashMap FVarId Name := {}
   /-- FVars holding `instGetElem?OfGetElemOfDecidable` (the instance behind `a[i]!` / `a[i]?`), and the FVars of its
-  `getElem?` (`proj 1`) and `getElem!` (`proj 2`) fields. -/
-  getElemBang : Std.HashSet FVarId := {}
-  getElemOptFns : Std.HashSet FVarId := {}
-  getElemBangFns : Std.HashSet FVarId := {}
+  `getElem?` (`proj 1`) and `getElem!` (`proj 2`) fields; each with the kind of the collection (`array` or `list`),
+  which names the runtime helper. -/
+  getElemBang : Std.HashMap FVarId String := {}
+  getElemOptFns : Std.HashMap FVarId String := {}
+  getElemBangFns : Std.HashMap FVarId String := {}
   /-- FVars bound to an erased instance constant, by its name: arithmetic picks Nat or Int by it. -/
   instNames : Std.HashMap FVarId Name := {}
   /-- FVars holding `Except.instMonad` and its projected `Applicative`/`bind`/`pure` fields, plus `ForIn`/`MonadExcept`. -/
@@ -647,12 +648,12 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
         markErased fvar
         return #[]
       throwError s!"refused: field {i} of Except Functor not lowered yet"
-    if (← get).getElemBang.contains s then
+    if let some kind := (← get).getElemBang[s]? then
       if i == 1 then
-        modify fun t => { t with getElemOptFns := t.getElemOptFns.insert fvar }
+        modify fun t => { t with getElemOptFns := t.getElemOptFns.insert fvar kind }
         return #[]
       else if i == 2 then
-        modify fun t => { t with getElemBangFns := t.getElemBangFns.insert fvar }
+        modify fun t => { t with getElemBangFns := t.getElemBangFns.insert fvar kind }
         return #[]
       throwError s!"refused: field {i} of the a[i]! instance not lowered yet"
     if (← get).stateTMonads.contains s then
@@ -802,17 +803,17 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
         notNat
         return #[s!"(ctor {d} 1 {sa})"]
       | _ => throwError "refused: Except.pure with an unexpected argument count not lowered yet"
-    else if (← get).getElemOptFns.contains f then
-      -- `a[i]?` (`getElem?` of the instance): (array, index).
+    else if let some kind := (← get).getElemOptFns[f]? then
+      -- `a[i]?` (`getElem?` of the instance): (array or list, index).
       match valueArgs args with
       | #[a, i] =>
         let sa ← useSlot a "a[i]? array"
         let si ← useSlot i "a[i]? index"
         let d ← slotOf fvar
         notNat
-        return #[s!"(extern {d} \"leanrt_array_get_opt\" {sa} {si})"]
+        return #[s!"(extern {d} \"leanrt_{kind}_get_opt\" {sa} {si})"]
       | _ => throwError "refused: a[i]? with an unexpected argument count not lowered yet"
-    else if (← get).getElemBangFns.contains f then
+    else if let some kind := (← get).getElemBangFns[f]? then
       -- `a[i]!` (`getElem!` of the instance): (default, array, index), as Array.get!.
       match valueArgs args with
       | #[inh, a, i] =>
@@ -821,7 +822,7 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
         let sv ← useSlot inh "a[i]! default"
         let d ← slotOf fvar
         notNat
-        return #[s!"(extern {d} \"leanrt_array_get_bang\" {sa} {si} {sv})"]
+        return #[s!"(extern {d} \"leanrt_{kind}_get_bang\" {sa} {si} {sv})"]
       | _ => throwError "refused: a[i]! with an unexpected argument count not lowered yet"
     else
       -- Unknown-function application through the runtime apply switch. Every argument position is passed: an
@@ -1532,8 +1533,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     | _ => throwError "refused: partial or malformed Char.instDecidableLt application not lowered yet"
   else if n == ``instGetElem?OfGetElemOfDecidable then
     -- The `a[i]!` instance: only its `getElem!` field is used (see the `proj` and apply cases). Its arguments
-    -- (the decidable test is a local lambda) are never lowered.
-    modify fun s => { s with getElemBang := s.getElemBang.insert fvar }
+    -- (the decidable test is a local lambda) are never lowered. Which collection it reads is known by the `GetElem`
+    -- instance it wraps: an `Array` and a `List` have nothing in common at run time.
+    let names := (← get).constNames
+    let kind? := fvarArgs.findSome? fun a => match names[a]? with
+      | some ``Array.instGetElemNatLtSize => some "array"
+      | some ``List.instGetElemNatLtLength => some "list"
+      | _ => none
+    match kind? with
+    | some kind => modify fun s => { s with getElemBang := s.getElemBang.insert fvar kind }
+    | none => throwError "refused: a[i]? or a[i]! of a collection other than Array and List not lowered yet"
     return #[]
   else if isErasedInstance n then
     if fvarArgs.isEmpty then

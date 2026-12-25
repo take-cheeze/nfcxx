@@ -137,6 +137,7 @@ class Args
     fallback!("#{@cu.size} .cu inputs (one is planned)") unless @cu.size == 1
     fallback!("#{@cu[0]}: no such file") unless File.file?(@cu[0])
     fallback!("NFCXX_BACKEND is set") if @env.key?("NFCXX_BACKEND")
+    fallback!("-flto") if @env["NFCXX_LTO"] == "1"   # the device IR in the object (docs/notes/cuda-lto.md) is the body's
     REFUSED_ENV.each { |name| fallback!("#{name} is set") unless @env[name].to_s.empty? }
     fallback!("NFCXX_CUDA_TARGET=#{@env["NFCXX_CUDA_TARGET"]}") if @env["NFCXX_CUDA_TARGET"] == "amdgpu"
   end
@@ -251,6 +252,8 @@ def run_compile(argv, env, output)
     # compile's, and this route does not build them; the bash does
     unresolved = File.join(tmp, "#{File.basename(src, ".cu")}.dev.kernels.unresolved")
     fallback!("the unit has kernel instances only the host compile makes (the bash's second pass)") if File.size?(unresolved)
+    vars = File.join(tmp, "#{File.basename(src, ".cu")}.dev.kernels.vars")
+    fallback!("the unit has device variables (docs/notes/cuda-lto.md)") if File.size?(vars)
     unless kernels.empty?
       _, emit = device_lines(env, args, tmp, :emit, kernels: kernels)
       status = run_plan(emit.join("\n") + "\n", tmp, exports, "emit", output)

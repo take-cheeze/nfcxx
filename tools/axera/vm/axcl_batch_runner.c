@@ -32,10 +32,15 @@
  *   BIND <id> I|O <idx> <buf> <off> -> OK; model <id>'s input / output <idx> reads /
  *                                      writes <buf> + <off> bytes directly (no copy);
  *                                      a later plain RUN puts its own buffers back
- *   PLAN <file>                     -> OK <execute us> <total us>: runs the file's
+ *   PLAN <file>                     -> OK <execute us> <total us> <bind us> <copy us>
+ *                                      <write us> <read us> <file us>: runs the file's
  *                                      lines in order, so a whole chain of models
  *                                      costs one command:
  *        X <id>                        execute model <id>
+ *        A <id>                        queue model <id> on the plan's stream and go on: the next
+ *                                      queued model starts without a host round trip. Any X, C, W
+ *                                      or R, a B or A of a model in flight, and the end of the plan
+ *                                      wait for the queue first; the wait counts as execute time
  *        B <id> I|O <idx> <buf> <off>  bind (as BIND)
  *        C <dbuf> <doff> <sbuf> <soff> <bytes>   device-to-device copy
  *        W <buf> <off> <bytes> <file>  host file -> device
@@ -70,6 +75,7 @@ typedef struct {
   int keep_in[MAX_IO];
   int in_bound[MAX_IO]; /* inputs/outputs currently bound to a tensor-store buffer (RUNT) */
   int out_bound[MAX_IO];
+  int queued; /* in flight on the plan's stream */
   int lazy; /* LOADT: own I/O buffers are allocated when a plain RUN first needs them */
 } Model;
 
@@ -411,6 +417,12 @@ static void cmd_buf(const char *args) {
   printf("OK %d\n", b);
 }
 
+static long now_us(void) {
+  struct timeval t;
+  gettimeofday(&t, NULL);
+  return t.tv_sec * 1000000L + t.tv_usec;
+}
+
 /* "<id> I|O <idx> <buf> <off>": 0 or an error text */
 static const char *bind(char *args) {
   int id, idx, b; char io; unsigned long long off;
@@ -432,21 +444,67 @@ static const char *bind(char *args) {
   return 0;
 }
 
+static axclrtStream stream; /* created by the first A */
+static int n_queued;
+
+/* wait for the queued executes */
+static axclError drain(long *us) {
+  if (!n_queued) return 0;
+  long t = now_us();
+  axclError e = axclrtSynchronizeStream(stream);
+  *us += now_us() - t;
+  n_queued = 0;
+  for (int i = 0; i < MAX_MODELS; i++) models[i].queued = 0;
+  return e;
+}
+
+static void run_plan_file(const char *path);
 static void cmd_plan(const char *path) {
+  run_plan_file(path);
+  long us = 0;
+  drain(&us); /* a plan that failed half way leaves nothing in flight */
+}
+
+static void run_plan_file(const char *path) {
   FILE *f = fopen(path, "r");
   if (!f) { printf("ERR open %s\n", path); return; }
   static char ln[4096];
   struct timeval t0, t1, a, b;
-  long exec_us = 0;
+  long exec_us = 0, spent[128] = {0}, file_us = 0; /* spent: per op letter; file_us: share files, part of W and R */
   int lineno = 0;
   gettimeofday(&t0, NULL);
+  long mark = 0;
+  char last = 0;
   while (fgets(ln, sizeof ln, f)) {
+    long now = now_us();
+    if (last > 0) spent[(int)last] += now - mark;
+    mark = now;
+    last = ln[0];
     lineno++;
     ln[strcspn(ln, "\r\n")] = 0;
     char op = ln[0];
     if (!op || op == '#') continue;
     char *args = ln + 1;
-    if (op == 'X') {
+    if (n_queued) {
+      int id = (op == 'A' || op == 'B') ? atoi(args) : -1;
+      if (id < 0 || id >= MAX_MODELS || models[id].queued) {
+        long before = exec_us;
+        axclError e = drain(&exec_us);
+        mark += exec_us - before; /* not this line's own time */
+        if (e) { fclose(f); printf("ERR plan %d: queued execute 0x%x\n", lineno, e); return; }
+      }
+    }
+    if (op == 'A') {
+      int id = atoi(args);
+      if (id < 0 || id >= MAX_MODELS || !models[id].used) { fclose(f); printf("ERR plan %d: bad model\n", lineno); return; }
+      long q = now_us();
+      axclError e = stream ? 0 : axclrtCreateStream(&stream);
+      if (!e) e = axclrtEngineExecuteAsync(models[id].model_id, models[id].ctx_id, 0, models[id].io, stream);
+      exec_us += now_us() - q;
+      if (e) { fclose(f); printf("ERR plan %d: queue 0x%x\n", lineno, e); return; }
+      models[id].queued = 1;
+      n_queued++;
+    } else if (op == 'X') {
       int id = atoi(args);
       if (id < 0 || id >= MAX_MODELS || !models[id].used) { fclose(f); printf("ERR plan %d: bad model\n", lineno); return; }
       gettimeofday(&a, NULL);
@@ -475,12 +533,18 @@ static void cmd_plan(const char *path) {
       void *h = host(n);
       axclError e = 0;
       if (op == 'W') {
-        if (!h || read_file(file, h, n)) { fclose(f); printf("ERR plan %d: read %s\n", lineno, file); return; }
+        long q = now_us();
+        int bad = !h || read_file(file, h, n);
+        file_us += now_us() - q;
+        if (bad) { fclose(f); printf("ERR plan %d: read %s\n", lineno, file); return; }
         e = axclrtMemcpy((char *)bufs[bi] + off, h, n, AXCL_MEMCPY_HOST_TO_DEVICE);
       } else {
         if (!h) { fclose(f); printf("ERR plan %d: host buffer\n", lineno); return; }
         e = axclrtMemcpy(h, (char *)bufs[bi] + off, n, AXCL_MEMCPY_DEVICE_TO_HOST);
-        if (!e && write_file(file, h, n)) { fclose(f); printf("ERR plan %d: write %s\n", lineno, file); return; }
+        long q = now_us();
+        int bad = !e && write_file(file, h, n);
+        file_us += now_us() - q;
+        if (bad) { fclose(f); printf("ERR plan %d: write %s\n", lineno, file); return; }
       }
       if (e) { fclose(f); printf("ERR plan %d: transfer 0x%x\n", lineno, e); return; }
     } else {
@@ -488,8 +552,12 @@ static void cmd_plan(const char *path) {
     }
   }
   fclose(f);
+  if (last > 0) spent[(int)last] += now_us() - mark;
+  axclError qe = drain(&exec_us);
+  if (qe) { printf("ERR plan: queued execute 0x%x\n", qe); return; }
   gettimeofday(&t1, NULL);
-  printf("OK %ld %ld\n", exec_us, (long)((t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_usec - t0.tv_usec)));
+  printf("OK %ld %ld %ld %ld %ld %ld %ld\n", exec_us, (long)((t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_usec - t0.tv_usec)),
+         spent['B'], spent['C'], spent['W'], spent['R'], file_us);
 }
 
 int main(void) {
@@ -543,6 +611,7 @@ int main(void) {
     if (models[i].used) unload(&models[i]);
   for (int i = 0; i < MAX_BUFS; i++)
     if (bufs[i]) axclrtFree(bufs[i]);
+  if (stream) axclrtDestroyStream(stream);
   axclrtEngineFinalize();
   axclrtResetDevice(devs.devices[0]);
   axclFinalize();

@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <tuple>
 #include <unordered_map>
@@ -26,6 +27,11 @@
 #undef __shared__
 #undef __constant__
 #undef __managed__
+#undef __grid_constant__
+#define __grid_constant__
+// Empty: a header after this one may write __attribute__((__noinline__)), which the toolkit's definition would break.
+#undef __noinline__
+#define __noinline__
 #define __global__
 #define __device__
 #define __host__
@@ -60,6 +66,7 @@ inline int __float2int_rn(float f) { return (int)f; }
 inline float __frcp_rn(float x) { return 1.0f / x; }
 inline unsigned long __cvta_generic_to_shared(const void *p) { (void)p; return 0; }
 inline unsigned int __hgt2_mask(unsigned int a, unsigned int b) { (void)a; (void)b; return 0u; }
+inline long long clock64(void) { return 0; }
 // The trap and the warp votes, for the host copy (never run).
 inline void __trap(void) {}
 inline unsigned int __ballot_sync(unsigned int mask, int pred) { (void)mask; (void)pred; return 0u; }
@@ -185,8 +192,8 @@ inline std::vector<std::pair<const void *, cudaKernel_t>> &__nfcxx_registry() {
   return registry;
 }
 
-inline void __nfcxx_cuda_register_module(const unsigned char *image, const __nfcxx_kernel_entry *table,
-                                         std::size_t count) {
+inline cudaLibrary_t __nfcxx_cuda_register_module(const unsigned char *image, const __nfcxx_kernel_entry *table,
+                                                  std::size_t count) {
   cudaLibrary_t lib;
   if (cudaLibraryLoadData(&lib, image, nullptr, nullptr, 0, nullptr, nullptr, 0) != cudaSuccess) {
     std::fprintf(stderr, "nfcxx: cannot load the device image of this file\n");
@@ -200,13 +207,185 @@ inline void __nfcxx_cuda_register_module(const unsigned char *image, const __nfc
     }
     __nfcxx_registry().push_back({table[i].host, kernel});
   }
+  return lib;
 }
 
 struct __nfcxx_module_init {
+  cudaLibrary_t library;
   __nfcxx_module_init(const unsigned char *image, std::size_t size, const __nfcxx_kernel_entry *table,
                       std::size_t count) {
     (void)size;  // cudaLibraryLoadData takes the image as a whole
-    __nfcxx_cuda_register_module(image, table, count);
+    library = __nfcxx_cuda_register_module(image, table, count);
+  }
+};
+
+// The device variables (__device__ and __constant__, not const): the host's object, whose address is the variable's symbol,
+// the library that has it (one of several, when the unit has several images) and its name there.
+struct __nfcxx_var {
+  cudaLibrary_t library;
+  const char *name;
+};
+inline std::unordered_multimap<const void *, __nfcxx_var> &__nfcxx_var_registry() {
+  static std::unordered_multimap<const void *, __nfcxx_var> registry;
+  return registry;
+}
+
+struct __nfcxx_vars_init {
+  __nfcxx_vars_init(const __nfcxx_kernel_entry *vars, std::size_t count, const cudaLibrary_t *const *libraries, std::size_t n) {
+    for (std::size_t i = 0; i < count; i++)
+      for (std::size_t m = 0; m < n; m++) __nfcxx_var_registry().insert({vars[i].host, {*libraries[m], vars[i].entry}});
+  }
+};
+
+// The variable's copies on the current device, COUNT bytes from OFFSET of each. A __device__ variable has one. A __constant__ one
+// has a copy in each image whose kernels read it: only the host writes it, and writes them all.
+inline cudaError_t __nfcxx_find_var(const void *host, std::size_t count, std::size_t offset, std::vector<void *> &copies,
+                                    std::size_t *size = nullptr) {
+  auto range = __nfcxx_var_registry().equal_range(host);
+  for (auto it = range.first; it != range.second; ++it) {
+    void *address = nullptr;
+    std::size_t bytes = 0;
+    // (an image without the variable is no error of the program's, but the runtime keeps it as the last one)
+    const cudaError_t before = (cudaPeekAtLastError)();
+    if (cudaLibraryGetGlobal(&address, &bytes, it->second.library, it->second.name) != cudaSuccess) {
+      if (before == cudaSuccess) (void)(cudaGetLastError)();
+      continue;
+    }
+    if (offset > bytes || count > bytes - offset) return cudaErrorInvalidValue;
+    if (size) *size = bytes;
+    copies.push_back(static_cast<char *>(address) + offset);
+  }
+  return copies.empty() ? cudaErrorInvalidSymbol : cudaSuccess;
+}
+// (one with several copies has no single address)
+template <typename T>
+inline cudaError_t __nfcxx_cudaGetSymbolAddress(void **address, const T &symbol) {
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), 0, 0, copies);
+  if (err != cudaSuccess) return err;
+  if (copies.size() != 1) return cudaErrorInvalidSymbol;
+  *address = copies[0];
+  return cudaSuccess;
+}
+template <typename T>
+inline cudaError_t __nfcxx_cudaGetSymbolSize(std::size_t *size, const T &symbol) {
+  std::vector<void *> copies;
+  return __nfcxx_find_var(__builtin_addressof(symbol), 0, 0, copies, size);
+}
+template <typename T>
+inline cudaError_t __nfcxx_cudaMemcpyToSymbol(const T &symbol, const void *src, std::size_t count, std::size_t offset = 0,
+                                              cudaMemcpyKind kind = cudaMemcpyHostToDevice) {
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), count, offset, copies);
+  for (void *p : copies)
+    if (err == cudaSuccess) err = cudaMemcpy(p, src, count, kind);
+  return err;
+}
+template <typename T>
+inline cudaError_t __nfcxx_cudaMemcpyToSymbolAsync(const T &symbol, const void *src, std::size_t count, std::size_t offset = 0,
+                                                   cudaMemcpyKind kind = cudaMemcpyHostToDevice, cudaStream_t stream = 0) {
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), count, offset, copies);
+  for (void *p : copies)
+    if (err == cudaSuccess) err = cudaMemcpyAsync(p, src, count, kind, stream);
+  return err;
+}
+template <typename T>
+inline cudaError_t __nfcxx_cudaMemcpyFromSymbol(void *dst, const T &symbol, std::size_t count, std::size_t offset = 0,
+                                                cudaMemcpyKind kind = cudaMemcpyDeviceToHost) {
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), count, offset, copies);
+  return err != cudaSuccess ? err : cudaMemcpy(dst, copies[0], count, kind);
+}
+template <typename T>
+inline cudaError_t __nfcxx_cudaMemcpyFromSymbolAsync(void *dst, const T &symbol, std::size_t count, std::size_t offset = 0,
+                                                     cudaMemcpyKind kind = cudaMemcpyDeviceToHost, cudaStream_t stream = 0) {
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), count, offset, copies);
+  return err != cudaSuccess ? err : cudaMemcpyAsync(dst, copies[0], count, kind, stream);
+}
+// (the runtime's own calls know the variables that its fat binaries registered, not these)
+#define cudaGetSymbolAddress(...) __nfcxx_cudaGetSymbolAddress(__VA_ARGS__)
+#define cudaGetSymbolSize(...) __nfcxx_cudaGetSymbolSize(__VA_ARGS__)
+#define cudaMemcpyToSymbol(...) __nfcxx_cudaMemcpyToSymbol(__VA_ARGS__)
+#define cudaMemcpyToSymbolAsync(...) __nfcxx_cudaMemcpyToSymbolAsync(__VA_ARGS__)
+#define cudaMemcpyFromSymbol(...) __nfcxx_cudaMemcpyFromSymbol(__VA_ARGS__)
+#define cudaMemcpyFromSymbolAsync(...) __nfcxx_cudaMemcpyFromSymbolAsync(__VA_ARGS__)
+
+// A unit whose device code the link compiled (-flto, docs/notes/cuda-lto.md): the link's object (scripts/pathb-lto-cuda.rb
+// writes these structures in assembly) has the images, a cudaLibrary_t for each, shared by the units of the image, and for
+// each kernel and each device variable of the unit its name there and its image.
+struct __nfcxx_lto_kernel {
+  const char *entry;      // the name in the unit's own table
+  const char *name;       // the name in the image
+  unsigned long module;   // the index of the image
+};
+struct __nfcxx_lto_unit {
+  const unsigned char *const *images;
+  cudaLibrary_t *libraries;
+  const __nfcxx_lto_kernel *kernels;
+  unsigned long count;
+  const __nfcxx_lto_kernel *vars;
+  unsigned long var_count;
+};
+extern "C" const char __nfcxx_cuda_link_with_flto;   // defined by the link step only: another link of the unit fails by this name
+
+// The library of an image of the link, loaded at its first use
+inline cudaLibrary_t __nfcxx_lto_library(const __nfcxx_lto_unit *unit, unsigned long module) {
+  cudaLibrary_t *lib = &unit->libraries[module];
+  if (*lib == nullptr && cudaLibraryLoadData(lib, unit->images[module], nullptr, nullptr, 0, nullptr, nullptr, 0) != cudaSuccess) {
+    std::fprintf(stderr, "nfcxx: cannot load the device image of this link\n");
+    std::abort();
+  }
+  return *lib;
+}
+[[noreturn]] inline void __nfcxx_lto_missing(const char *entry) {
+  std::fprintf(stderr, "nfcxx: the link has no device code for %s\n", entry);
+  std::abort();
+}
+// The entry of the unit's kernel table, with its library loaded
+inline const __nfcxx_lto_kernel *__nfcxx_lto_find(const __nfcxx_lto_unit *unit, const __nfcxx_lto_kernel *table,
+                                                  std::size_t count, std::size_t i, const char *entry) {
+  // (both tables are in the unit's order, so the first try is the hit unless a kernel has two host addresses)
+  for (std::size_t n = 0; n < count; n++) {
+    const __nfcxx_lto_kernel *k = &table[(i + n) % count];
+    if (std::strcmp(k->entry, entry) != 0) continue;
+    __nfcxx_lto_library(unit, k->module);
+    return k;
+  }
+  __nfcxx_lto_missing(entry);
+}
+
+inline void __nfcxx_cuda_register_lto(const __nfcxx_lto_unit *unit, const __nfcxx_kernel_entry *table, std::size_t count,
+                                      const __nfcxx_kernel_entry *vars, std::size_t var_count) {
+  for (std::size_t i = 0; i < var_count; i++) {
+    bool any = false;
+    // (a __constant__ variable has a line for each image with a copy)
+    for (std::size_t n = 0; unit && n < unit->var_count; n++) {
+      const __nfcxx_lto_kernel &v = unit->vars[n];
+      if (std::strcmp(v.entry, vars[i].entry) != 0) continue;
+      __nfcxx_var_registry().insert({vars[i].host, {__nfcxx_lto_library(unit, v.module), v.name}});
+      any = true;
+    }
+    if (!any) __nfcxx_lto_missing(vars[i].entry);
+  }
+  for (std::size_t i = 0; i < count; i++) {
+    const __nfcxx_lto_kernel *found = __nfcxx_lto_find(unit, unit ? unit->kernels : nullptr, unit ? unit->count : 0, i, table[i].entry);
+    cudaLibrary_t *lib = &unit->libraries[found->module];
+    cudaKernel_t kernel;
+    if (cudaLibraryGetKernel(&kernel, *lib, found->name) != cudaSuccess) {
+      std::fprintf(stderr, "nfcxx: no device kernel %s in the device image\n", found->name);
+      std::abort();
+    }
+    __nfcxx_registry().push_back({table[i].host, kernel});
+  }
+}
+
+struct __nfcxx_lto_init {
+  __nfcxx_lto_init(const __nfcxx_lto_unit *unit, const char *linked, const __nfcxx_kernel_entry *table, std::size_t count,
+                   const __nfcxx_kernel_entry *vars, std::size_t var_count) {
+    if (*linked != 1) std::abort();   // (read, so that the compiler keeps the reference)
+    __nfcxx_cuda_register_lto(unit, table, count, vars, var_count);
   }
 };
 
@@ -354,6 +533,40 @@ inline cudaError_t __nfcxx_cuda_func_get_attributes(cudaFuncAttributes *attr, F 
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor(...) __nfcxx_cuda_occupancy(__VA_ARGS__)
 #define cudaFuncGetAttributes(...) __nfcxx_cuda_func_get_attributes(__VA_ARGS__)
 
+#ifndef NFCXX_HIP_CUDA_RUNTIME_H  // (lib/hip has no graphs)
+// Kernel nodes of a graph name their kernel by its host address: the node gets the loaded kernel. An unknown one is an
+// error, as in a launch.
+inline cudaError_t __nfcxx_graph_params(const cudaKernelNodeParams *in, cudaKernelNodeParams *out) {
+  if (in == nullptr) return cudaErrorInvalidValue;
+  *out = *in;
+  cudaKernel_t kernel = __nfcxx_find_kernel(in->func);
+  if (kernel == nullptr) return __nfcxx_missing_kernel(in->func);
+  out->func = reinterpret_cast<void *>(kernel);
+  return cudaSuccess;
+}
+inline cudaError_t __nfcxx_graph_add_kernel_node(cudaGraphNode_t *node, cudaGraph_t graph,
+                                                 const cudaGraphNode_t *dependencies, std::size_t count,
+                                                 const cudaKernelNodeParams *params) {
+  cudaKernelNodeParams p;
+  const cudaError_t err = __nfcxx_graph_params(params, &p);
+  return err != cudaSuccess ? err : (cudaGraphAddKernelNode)(node, graph, dependencies, count, &p);
+}
+inline cudaError_t __nfcxx_graph_node_set_params(cudaGraphNode_t node, const cudaKernelNodeParams *params) {
+  cudaKernelNodeParams p;
+  const cudaError_t err = __nfcxx_graph_params(params, &p);
+  return err != cudaSuccess ? err : (cudaGraphKernelNodeSetParams)(node, &p);
+}
+inline cudaError_t __nfcxx_graph_exec_node_set_params(cudaGraphExec_t exec, cudaGraphNode_t node,
+                                                      const cudaKernelNodeParams *params) {
+  cudaKernelNodeParams p;
+  const cudaError_t err = __nfcxx_graph_params(params, &p);
+  return err != cudaSuccess ? err : (cudaGraphExecKernelNodeSetParams)(exec, node, &p);
+}
+#define cudaGraphAddKernelNode(...) __nfcxx_graph_add_kernel_node(__VA_ARGS__)
+#define cudaGraphKernelNodeSetParams(...) __nfcxx_graph_node_set_params(__VA_ARGS__)
+#define cudaGraphExecKernelNodeSetParams(...) __nfcxx_graph_exec_node_set_params(__VA_ARGS__)
+#endif
+
 // A cooperative launch: the driver checks that every block is resident (cudaErrorCooperativeLaunchTooLarge otherwise),
 // which the grid barrier of grid_group::sync (scripts/cuda-rewrite.rb's GRID_DEF in the device unit) relies on.
 template <typename F>
@@ -383,9 +596,15 @@ inline cudaError_t __nfcxx_cuda_launch_cooperative(F func, dim3 grid, dim3 block
 #define _COOPERATIVE_GROUPS_H_
 #define _COOPERATIVE_GROUPS_REDUCE_H
 namespace cooperative_groups {
-typedef unsigned int thread_block;
-inline thread_block this_thread_block(void) { return 0u; }
-inline void sync(thread_block) {}
+struct thread_block {
+  void sync(void) const {}
+  unsigned thread_rank(void) const { return 0u; }
+  unsigned size(void) const { return 1u; }
+  uint3 group_index(void) const { return uint3{0u, 0u, 0u}; }
+  uint3 thread_index(void) const { return uint3{0u, 0u, 0u}; }
+};
+inline thread_block this_thread_block(void) { return thread_block(); }
+inline void sync(const thread_block &) {}
 template <unsigned N> struct thread_block_tile {
   unsigned size(void) const { return N; }
   unsigned thread_rank(void) const { return 0u; }
@@ -398,7 +617,8 @@ template <unsigned N> struct thread_block_tile {
 template <unsigned N> thread_block_tile<N> tiled_partition(const thread_block &) { return thread_block_tile<N>(); }
 struct grid_group {
   void sync(void) const {}
-  unsigned thread_rank(void) const { return 0u; }
+  unsigned long long thread_rank(void) const { return 0u; }
+  unsigned long long size(void) const { return 1u; }
 };
 inline grid_group this_grid(void) { return grid_group(); }
 template <typename T> struct plus { T operator()(T a, T b) const { return a + b; } };

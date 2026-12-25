@@ -1,1 +1,0 @@
-- `MRBBC_FRAME_REGS=1` (`scripts/pathb-qbe-frame.rb`): compiled Ruby keeps frame registers in machine registers where that saves memory accesses. Off by default. With a change to QBE's code motion (stack addresses are made again where a call takes them), the RPG Maker 2000 simulator runs 9 % more battles per second and a counting loop 1.45 times faster.

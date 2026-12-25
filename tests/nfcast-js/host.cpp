@@ -57,6 +57,19 @@ static void test_values() {
   Value v;
   CHECK(S.get(S.pinned(pin), "n", &v) && v.n == 7, "get");
   CHECK(S.get_index(S.pinned(pin), 1, &v) && v.is_bool() && v.b, "get_index");
+  // elements by the host: of an array (one there, the next one, one past a gap, a setter in the way) and of a typed array
+  Value arr;
+  CHECK(run(S, "var arr = [1, 2], bytes = new Uint8ClampedArray(2), froze = Object.freeze([1]); 0") == "0", "arrays for set_index");
+  arr = S.get_global("arr");
+  CHECK(S.set_index(arr, 0, Value::number(9)) && S.set_index(arr, 2, S.str("three")) && S.set_index(arr, 5, Value::number(6)), "set_index of an array");
+  CHECK(run(S, "JSON.stringify(arr) + (4 in arr)") == "[9,2,\"three\",null,null,6]false", "the array: %s", run(S, "JSON.stringify(arr) + (4 in arr)").c_str());
+  CHECK(S.get_index(arr, 5, &v) && v.n == 6 && S.get_index(arr, 4, &v) && v.is_undefined() && S.get_index(arr, 99, &v) && v.is_undefined(), "get_index of an array");
+  arr = S.get_global("bytes");
+  CHECK(S.set_index(arr, 0, Value::number(300)) && S.set_index(arr, 1, S.str("7")) && S.set_index(arr, 2, Value::number(1)) && run(S, "bytes.join()") == "255,7", "set_index of a typed array");
+  CHECK(S.get_index(arr, 0, &v) && v.n == 255 && S.get_index(arr, 2, &v) && v.is_undefined(), "get_index of a typed array");
+  S.set_index(S.get_global("froze"), 0, Value::number(2));
+  S.set_index(S.get_global("froze"), 1, Value::number(2));
+  CHECK(run(S, "froze.join()") == "1", "set_index of a frozen array");
   CHECK(S.get(S.pinned(pin), "missing", &v) && v.is_undefined(), "a missing property is undefined");
   std::vector<std::string> keys = S.keys(S.pinned(pin));
   CHECK(keys.size() == 3 && keys[0] == "0" && keys[2] == "n", "keys");
@@ -283,12 +296,37 @@ static void test_realms() {
   S.unpin(pin);
 }
 
+static void test_embedding() {
+  State S;
+  setup(S);
+  Ref o(S, S.object());
+  run(S, "Object.defineProperty(Object.prototype, 'trap', { set() { throw 1 }, configurable: true })");
+  CHECK(S.define(o.get(), "__proto__", Value::number(1)) && S.define(o.get(), "trap", Value::number(2), false) && S.keys(o.get()).size() == 1, "define makes own properties");
+  S.set_global("o", o.get());
+  CHECK(run(S, "delete Object.prototype.trap; o.trap + JSON.stringify(o)") == "2{\"__proto__\":1}", "and they are there");
+  CHECK(run(S, "class P {}; var kinds = [{}, Object.create(null), new P, new Map, new Proxy({}, {}), [], P]; 1") == "1", "kinds");
+  std::string plain;
+  Value kinds = S.get_global("kinds"), v;
+  for (int i = 0; i < 7; i++) plain += S.get_index(kinds, i, &v) && S.plain_object(v) ? '1' : '0';
+  CHECK(plain == "1100000", "plain_object: %s", plain.c_str());
+  Result a = S.exec("1 +"), b = S.exec("new Function('1 +')");
+  CHECK(!a.ok() && a.parse_error && !b.ok() && !b.parse_error && b.exc_type == "SyntaxError", "parse_error");
+  std::string jobs;
+  S.job_error = [&](const Result& r) { jobs += r.exc_type + ";"; };
+  run(S, "queueMicrotask(() => { null.x }); queueMicrotask(() => { throw new RangeError }); 1");
+  CHECK(jobs == "TypeError;RangeError;", "job_error: %s", jobs.c_str());
+  HostClass cls;
+  S.set_global("h", S.host_object(&cls, nullptr, o.get()));
+  CHECK(run(S, "Object.getPrototypeOf(h) === o") == "true", "host_object's prototype");
+}
+
 int main() {
   test_values();
   test_natives();
   test_host_objects();
   test_limits();
   test_realms();
+  test_embedding();
   if (failures) {
     printf("%d of %d checks failed\n", failures, checks);
     return 1;

@@ -1,0 +1,1 @@
+- Path B: on arm64 macOS a structure (or `__int128`) with 16-byte alignment is passed in the general registers that clang uses. After an odd number of integer arguments one register was skipped, as arm64 Linux does, and a function that clang had compiled read the wrong ones.

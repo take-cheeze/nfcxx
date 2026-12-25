@@ -1,0 +1,178 @@
+{ inputs.b.url = "b"; outputs = i: { v = i.b.v; }; }
+$ eval --raw .#v
+bapacaca  b: b b-2
+  b/a: a a-2
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+$ flake lock
+  b: b b-2
+  b/a: a a-2
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+{ inputs.b.url = "b"; inputs.b.inputs.a.url = "a/v0"; outputs = i: { v = i.b.v; }; }
+$ flake lock
+  b: b b-2
+  b/a: a/v0 a-1
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+{ inputs.b.url = "b"; inputs.b.inputs.p.inputs.c.url = "a"; outputs = i: { v = i.b.v; }; }
+$ flake lock
+  b: b b-2
+  b/a: a/v0 a-1
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: a a-2
+{ inputs.b.url = "b"; inputs.b.inputs.p.inputs.q.follows = "b"; outputs = i: { v = i.b.v; }; }
+$ flake lock
+  b: b b-2
+  b/a: a/v0 a-1
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: a a-2
+{ inputs.b.url = "b"; inputs.b.inputs.p.inputs.c.follows = "b/c"; outputs = i: { v = i.b.v; }; }
+$ flake lock
+  b: b b-2
+  b/a: a/v0 a-1
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c -> b/c
+$ eval --raw .#v
+bapacaca  b: b b-2
+  b/a: a/v0 a-1
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c -> b/c
+{ inputs.b.url = "b"; inputs.a.url = "a"; inputs.b.inputs.a.follows = "a"; outputs = i: { v = i.b.v; }; }
+$ flake lock
+  a: a a-2
+  b: b b-2
+  b/a -> a
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c -> b/c
+{ inputs.b.url = "b"; inputs.a.url = "a"; outputs = i: { v = i.b.v; }; }
+$ flake lock
+  a: a a-2
+  b: b b-2
+  b/a: a a-2
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+commit a
+$ flake update a
+  a: a a-3
+  b: b b-2
+  b/a: a a-2
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+$ flake update b/a
+  a: a a-3
+  b: b b-2
+  b/a: a a-3
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+$ flake update b/p/c
+  a: a a-3
+  b: b b-2
+  b/a: a a-3
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+$ flake update
+  a: a a-3
+  b: b b-2
+  b/a: a a-2
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+{ inputs.b.url = "b"; inputs.b.inputs.c.inputs.a.url = "a/v0"; inputs.c.follows = "b/c"; outputs = i: { v = i.b.v + i.c.v; }; }
+$ eval --raw .#v
+bapacacaca  b: b b-2
+  b/a: a a-2
+  b/c: c c-1
+  b/c/a: a/v0 a-1
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+  c -> b/c
+{ inputs.b.url = "b"; inputs.b.inputs.c.follows = "c"; inputs.c.url = "c"; inputs.c.inputs.a.follows = "b/a"; outputs = i: { v = i.b.v + i.c.v; }; }
+$ eval --raw .#v
+bapacacaca  b: b b-2
+  b/a: a a-2
+  b/c -> c
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+  c: c c-1
+  c/a -> b/a
+{ inputs.b.url = "b"; inputs.b.inputs.a.follows = ""; outputs = i: { v = 1; }; }
+$ flake lock
+  b: b b-2
+  b/a -> 
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+{ inputs.b.url = "git+file://DIR/b?dir=sub"; outputs = i: { v = i.b.v; }; }
+$ eval --raw .#v
+paca  b: b b-2
+  b/a: a a-3
+  b/c: c c-1
+  b/c/a: a/v0 a-1
+{ inputs.b.url = "git+file://DIR/b"; inputs.b.inputs.a.inputs.x.url = "a"; outputs = i: { v = i.b.v; }; }
+$ flake lock
+  b: b b-2
+  b/a: a a-2
+  b/c: c c-1
+  b/c/a -> b/a
+  b/p: sub in b
+  b/p/a -> b/a
+  b/p/c: c c-1
+  b/p/c/a: a/v0 a-1
+{ inputs.b.url = "git+file://DIR/b"; inputs.b.flake = false; inputs.a.url = "a"; inputs.a.flake = false; outputs = i: { v = 1; }; }
+$ flake update
+  a: a a-3 (no flake)
+  b: b b-2 (no flake)

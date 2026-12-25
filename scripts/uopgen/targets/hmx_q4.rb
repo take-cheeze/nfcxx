@@ -663,6 +663,46 @@ static void __hmx_q4_gemm(__fp16* C, const __fp16* A, const unsigned char* codes
       C
     end
 
+    ROWS2_VTCM_KB = 3584 # the VTCM the 64-row kernel needs (its buffers end at 3552 KB)
+
+    # hmx_q4.h for 33 to 64 rows: two sets of 32 rows over the same weight tiles. Each expanded chunk is MAC'd with both sets'
+    # activation tiles while it is in the ring, each set has its own partial tiles in a bank, and a block's epilogue runs over both.
+    # The 32-row header (the fork's, kept as it is) with these places changed:
+    def self.emit_hmx_q4_rows2_h
+      h = emit_hmx_q4_h
+      sub = lambda do |from, to|
+        raise "hmx_q4.h: #{h.scan(from).size} places for #{from[0, 60].inspect}" unless h.scan(from).size == 1
+
+        h = h.sub(from) { to }
+      end
+      sub.call("  __q4_epilogue(j->C, j->PS + (size_t)(e % __Q4_B) * j->bank_tiles * 1024, j->OUT + (size_t)(e % __Q4_B) * 1024, j->sc, j->M,\n" \
+               "                j->N, ng, e);\n", <<~C)
+        for (int t = 0; t < 2; t++)
+          __q4_epilogue(j->C + (size_t)t * 32 * j->N, j->PS + ((size_t)(e % __Q4_B) * j->bank_tiles + (size_t)t * ng) * 1024,
+                        j->OUT + (size_t)(e % __Q4_B) * 1024, j->sc, t ? j->M - 32 : 32, j->N, ng, e);
+      C
+      sub.call("      __q4_set_table(j->tbl);\n      __q4_mac(at + (size_t)i * 4096, w + (size_t)i * 4096, 4);\n" \
+               "      __q4_store(ps + (size_t)i * 1024);\n", <<~C)
+        for (int t = 0; t < 2; t++) {
+          __q4_set_table(j->tbl);
+          __q4_mac(at + ((size_t)t * j->ng + i) * 4096, w + (size_t)i * 4096, 4);
+          __q4_store(ps + ((size_t)t * j->ng + i) * 1024);
+        }
+      C
+      sub.call("__hmx_vtcm_size < 2816u * 1024u) {\n    __hmx_q4_gemm1(C, A, codes, sc, M, K, N);\n",
+               "__hmx_vtcm_size < #{ROWS2_VTCM_KB}u * 1024u) {\n    __hmx_q4_gemm1(C, A, codes, sc, 32, K, N);\n" \
+               "    __hmx_q4_gemm1(C + (size_t)32 * N, A + (size_t)32 * K, codes, sc, M - 32, K, N);\n")
+      # At 256 KB (two sets of K / 32 tiles, <= 1280 KB), PS 1536 KB (<= 1280 KB), stage 2816 KB (480 KB), ring 3296 KB (256 KB)
+      sub.call("j->PS = (__fp16*)(vt + 1048576);", "j->PS = (__fp16*)(vt + 1572864);")
+      sub.call("j->stage = vt + 2097152;", "j->stage = vt + 2883584;")
+      sub.call("j->ring = (__fp16*)(vt + 2621440);", "j->ring = (__fp16*)(vt + 3375104);")
+      sub.call("j->bank_tiles = ng;", "j->bank_tiles = 2 * ng;")
+      sub.call("  __q4_pack_a((const uint16_t*)A, M, K, (uint16_t*)j->At);\n#if !__Q4_UDMA",
+               "  for (int t = 0; t < 2; t++)\n" \
+               "    __q4_pack_a((const uint16_t*)A + (size_t)t * 32 * K, t ? M - 32 : 32, K, (uint16_t*)j->At + (size_t)t * ng * 4096);\n#if !__Q4_UDMA")
+      h
+    end
+
     # sim_q4.c: `sim_q4 M K N` on hexagon-sim, the kernel against a double reference on the dequantized weights
     def self.emit_sim_q4_c
       <<~'C'

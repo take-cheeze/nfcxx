@@ -1,1 +1,0 @@
-- The fast start of compiled Ruby methods reads a field without checks when the compiler has proved it is always set to an integer, a flag or an object.

@@ -11,6 +11,7 @@ Tokenizing needs the checkpoint's tokenization_plamo.py (numba, transformers): T
 """
 
 import argparse
+import collections
 import glob
 import hashlib
 import json
@@ -87,6 +88,137 @@ def scatter_inputs(hidden, pos, mask, wsel):
     return hidden, pos, mask, wslot
 
 
+def batch_slot_inputs(emb, spec, rows, cache_len, span, shared=0):
+    """batch_inputs for export_q8b.py --scatter programs: hidden, positions, the mask over the slots after the pass's writes,
+    wslot; padding rows repeat the last real row (scatter_inputs). The first shared positions are the same tokens in every
+    sequence and live once, in sequence 0's slots: a row sees those and its own sequence's from there on. The caches are
+    written before they are read, so rows of the pass that feeds the shared tokens may already use them."""
+    n = len(spec)
+    assert 1 <= n <= rows
+    seq, tok, pos = (np.array(x, np.int64) for x in zip(*spec))
+    assert (pos < span).all() and ((pos >= shared) | (seq == 0)).all()
+    wslot = seq * span + pos
+    mask = np.full((rows, cache_len), -1e9, np.float32)
+    for r in range(n):
+        mask[r, : min(shared, pos[r] + 1)] = 0.0
+        mask[r, seq[r] * span + shared: wslot[r] + 1] = 0.0
+    mask[n:] = mask[n - 1]
+    pad = np.minimum(np.arange(rows), n - 1)
+    return emb[tok[pad]].astype(np.float32), pos[pad], mask, wslot[pad]
+
+
+def shared_prefix(prompts, rows):
+    """how many leading tokens all the prompts share (each keeps a token of its own to feed, and one pass must hold them)"""
+    if len(prompts) < 2:
+        return 0
+    n = min(rows, min(len(p) for p in prompts) - 1)
+    return next((i for i in range(n) if any(p[i] != prompts[0][i] for p in prompts)), n)
+
+
+# The draft tree of a --draft-tree pass (programs exported with export_q8b.py --draft-heads): a node is the ranks of the draft
+# heads' guesses on its path, (r1, r2) = the second head's r2-th best guess after the first head's r1-th best. In the order they
+# are worth a row, chosen on held-out translations (docs in README.md); a pass takes as many as it has rows left.
+DRAFT_TREE = [(0,), (0, 0), (1,), (2,), (3,), (0, 1), (1, 0)]
+# for three heads trained with --chain, where a head sees the best guesses of the heads before it: only those have children
+CHAIN_TREE = [(0,), (0, 0), (1,), (2,), (0, 0, 0), (0, 1), (3,)]
+
+
+def draft_tree(guesses, room, tree=DRAFT_TREE):
+    """guesses [K, topk]: the draft heads' best tokens after the row whose own choice is the next token to feed ->
+    (tokens, parents) of up to `room` draft rows; the fed token is row 0, draft i row i + 1, parents are rows"""
+    row, tokens, parents = {(): 0}, [], []
+    for node in tree:
+        if len(tokens) >= room:
+            break
+        if len(node) > len(guesses) or node[:-1] not in row:
+            continue
+        row[node] = len(tokens) + 1
+        tokens.append(int(guesses[len(node) - 1][node[-1]]))
+        parents.append(row[node[:-1]])
+    return tokens, parents
+
+
+def tree_inputs(emb, tokens, parents, positions, slots, seen, rows, cache_len):
+    """The inputs of an export_q8b.py --scatter program for a pass whose row r feeds tokens[r] at positions[r] into cache slot
+    slots[r] and attends to the slots `seen` (the sequence so far), its ancestors' (parents[r]: a row, or -1) and its own.
+    A padding row repeats the last row, slot and all (it computes and writes the same values)."""
+    n = len(tokens)
+    assert 1 <= n <= rows and len(set(slots)) == n and not set(slots) & set(seen)
+    hidden = np.empty((rows, emb.shape[1]), np.float32)
+    hidden[:n] = emb[np.asarray(tokens)]
+    pos, wslot = np.empty(rows, np.int64), np.empty(rows, np.int64)
+    pos[:n], wslot[:n] = positions, slots
+    mask = np.full((rows, cache_len), -1e9, np.float32)
+    mask[:, seen] = 0.0
+    for r in range(n):
+        q = r
+        while q >= 0:
+            assert q == r or q < r
+            mask[r, slots[q]] = 0.0
+            q = parents[q]
+    for x in (hidden, pos, mask, wslot):
+        x[n:] = x[n - 1]
+    return hidden, pos, mask, wslot
+
+
+class TreeDecoder:
+    """Greedy decoding with draft trees. step(tokens, parents, positions, slots, seen) runs one pass and returns
+    [1 + K, rows, topk] token ids: each row's own best tokens, then each draft head's. A pass feeds the token just chosen and a
+    tree of the draft heads' guesses after it; the rows on the path of greedy choices stay, so the output is greedy
+    decoding's. A sequence's tokens sit in whatever slots were free (self.slots, position by position): the rows of rejected
+    drafts are just not seen again and their slots reused. The tokens a new prompt shares with the start of the previous
+    sequence (the prompt's template) keep their slots and are not fed again."""
+
+    def __init__(self, step, rows, cache_len, tree=DRAFT_TREE):
+        self.step, self.rows, self.cache_len, self.tree = step, rows, cache_len, tree
+        self.seq, self.slots = [], []  # the tokens in the cache and their slots
+        self.passes = self.prefill_passes = self.reused = 0
+
+    def feed(self, tokens, parents):
+        """rows tokens[r] after row parents[r] (-1: after the sequence) -> the pass's token ids, the rows' slots"""
+        used = set(self.slots)
+        free = [c for c in range(self.cache_len) if c not in used][: len(tokens)]
+        assert len(free) == len(tokens), "the sequence does not fit the cache"
+        depth = []
+        for p in parents:
+            depth.append(0 if p < 0 else depth[p] + 1)
+        return self.step(tokens, parents, [len(self.seq) + d for d in depth], free, self.slots), free
+
+    def generate(self, prompt, max_new, eos=(), on_prefill=None):
+        keep = 0
+        while keep < min(len(self.seq), len(prompt) - 1) and self.seq[keep] == prompt[keep]:
+            keep += 1
+        self.reused += keep
+        del self.seq[keep:], self.slots[keep:]
+        while len(self.seq) < len(prompt):
+            blk = prompt[len(self.seq): len(self.seq) + self.rows]
+            ids, slots = self.feed(blk, list(range(-1, len(blk) - 1)))
+            self.seq += blk
+            self.slots += slots
+            self.prefill_passes += 1
+        last = len(blk) - 1
+        out = [int(ids[0, last, 0])]
+        if on_prefill:
+            on_prefill()
+        while out[-1] not in eos and len(out) < max_new:
+            room = min(self.rows, self.cache_len - len(self.slots), max_new - len(out)) - 1
+            assert room >= 0, "the sequence does not fit the cache"
+            tokens, parents = draft_tree(ids[1:, last], room, CHAIN_TREE if len(ids) == 4 and self.tree is DRAFT_TREE else self.tree)
+            tokens, parents = [out[-1]] + tokens, [-1] + parents
+            ids, slots = self.feed(tokens, parents)
+            self.passes += 1
+            last = 0
+            while True:
+                self.seq.append(tokens[last])
+                self.slots.append(slots[last])
+                out.append(int(ids[0, last, 0]))
+                nxt = [r for r in range(1, len(tokens)) if parents[r] == last and tokens[r] == out[-1]]
+                if not nxt or out[-1] in eos:
+                    break
+                last = nxt[0]
+        return out
+
+
 def generate_loop(call, prompt, rows, cache_len, max_new, steps, eos=()):
     """One sequence on a --loop program (export_q8b.py --loop): call(tokens, positions, iterations) runs it and returns token_out
     per run ([iterations, rows]); tokens / positions None = the device's own (its next_tokens / next_position_ids state).
@@ -122,11 +254,12 @@ def generate_loop(call, prompt, rows, cache_len, max_new, steps, eos=()):
     return out, calls
 
 
-def generate_batch(step, prompts, batch, rows, span, max_new, eos=()):
+def generate_batch(step, prompts, batch, rows, span, max_new, eos=(), shared=0):
     """Greedy decoding of several prompts, batch of them at a time, over step(spec) -> the greedy token after each row
     (spec as batch_inputs takes it). Each pass gives every decoding sequence one row first, then fills the rest with
     prompt tokens of sequences still in their prefill; a finished sequence's slots go to the next prompt. A sequence stops
-    at eos, at max_new tokens or when its slots are full. Returns (outputs, passes, rows used)."""
+    at eos, at max_new tokens or when its slots are full. The first shared tokens (shared_prefix; step must use
+    batch_slot_inputs with the same number) are fed once, by the first sequence. Returns (outputs, passes, rows used)."""
     outs = [[] for _ in prompts]
     pending = list(range(len(prompts)))
     live = {}  # slot group -> [prompt index, known tokens, fed count]
@@ -136,7 +269,7 @@ def generate_batch(step, prompts, batch, rows, span, max_new, eos=()):
             if g not in live and pending:
                 i = pending.pop(0)
                 assert len(prompts[i]) < span, f"prompt {i} ({len(prompts[i])} tokens) does not fit {span} slots"
-                live[g] = [i, list(prompts[i]), 0]
+                live[g] = [i, list(prompts[i]), shared if i else 0]
         dec = [g for g, (_, seq, fed) in live.items() if fed >= len(prompts[live[g][0]])]
         pre = [g for g in live if g not in dec]
         spec, take = [], {}
@@ -165,6 +298,65 @@ def generate_batch(step, prompts, batch, rows, span, max_new, eos=()):
     return outs, passes, rows_used
 
 
+def slot_span(slots, batch):
+    """the slots of each of `batch` sequences: whole blocks of 32 keys, the attention kernel's unit"""
+    return slots // batch // 32 * 32
+
+
+def roomy_batch(rows, slots, need):
+    """the most sequences at a time that leave each `need` slots (1 when none does)"""
+    return max([b for b in range(1, rows + 1) if slot_span(slots, b) >= need], default=1)
+
+
+def generate_redo(step_for, prompts, batch, rows, slots, max_new, eos=(), shared=0):
+    """generate_batch, then the sequences whose slots ran out before eos or max_new again, fewer at a time so that they have
+    room. step_for(span) -> the step over groups of that many slots. Returns (outputs, passes, rows used, sequences redone)."""
+    span = slot_span(slots, batch)
+    outs, passes, used = generate_batch(step_for(span), prompts, batch, rows, span, max_new, eos, shared)
+    cut = [i for i, o in enumerate(outs) if len(prompts[i]) + len(o) >= span and len(o) < max_new and o[-1] not in eos]
+    b2 = roomy_batch(rows, slots, max([len(prompts[i]) for i in cut], default=0) + max_new)
+    if not cut or b2 >= batch:
+        return outs, passes, used, 0
+    span = slot_span(slots, b2)
+    more, p2, u2 = generate_batch(step_for(span), [prompts[i] for i in cut], b2, rows, span, max_new, eos, shared)
+    for i, o in zip(cut, more):
+        outs[i] = o
+    return outs, passes + p2, used + u2, len(cut)
+
+
+# seconds a pass of the --kv16 programs, a + b * rows, on the Q8B (README.md): what choose_batch weighs passes with
+PASS_SECONDS = (0.0485, 0.00193)
+
+
+def batch_passes(lengths, outs, batch, rows, span, shared=0):
+    """The passes generate_batch would take for prompts of these lengths and outputs of outs tokens: the scheduler itself, over a
+    stand-in model"""
+    ends = [n + k - 2 for n, k in zip(lengths, outs)]  # the position whose row gives the last token
+    prompts = [[i + 2] * n for i, n in enumerate(lengths)]  # (a row's token says whose it is; 1 is the stop token)
+    return generate_batch(lambda spec: [1 if p >= ends[t - 2] else t for _, t, p in spec], prompts, batch, rows, span,
+                          max(outs), {1}, shared)[1]
+
+
+def choose_batch(lengths, max_new, programs, shared=0, ratio=0.8):
+    """The program (rows, cache slots) and batch that should finish these prompts first -> (seconds, rows, slots, batch).
+    Outputs are taken as `ratio` tokens a prompt token (at most max_new). Two programs do not fit the DSP together (the weights
+    are 1.4 GB each), so this has to be known before loading. Texts expected to run out of slots count twice (generate_redo)."""
+    outs = [max(1, min(max_new, round((n - shared) * ratio))) for n in lengths]
+    best = []
+    for rows, slots in programs:
+        for batch in range(4, rows + 1, 4):
+            span = slot_span(slots, batch)
+            if span > max(lengths):
+                passes = batch_passes(lengths, outs, batch, rows, span, shared)
+                cut = [i for i, n in enumerate(lengths) if n + outs[i] > span]
+                if cut:
+                    b2 = roomy_batch(rows, slots, max(lengths[i] for i in cut) + max_new)
+                    passes += batch_passes([lengths[i] for i in cut], [outs[i] for i in cut], b2, rows, slot_span(slots, b2), shared)
+                best.append((passes * (PASS_SECONDS[0] + PASS_SECONDS[1] * rows), rows, slots, batch))
+    assert best, f"no program has slots for a prompt of {max(lengths)} tokens"
+    return min(best)
+
+
 def prompt(text, target):
     return ("<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>%s"
             "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>%s<|plamo:msg|>" % (text, target))
@@ -185,14 +377,31 @@ def tokenizer_call(checkpoint, what, payload):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+def show_events(events):
+    """A pass's profile events (--detail), its kernels summed by name; also written to last_pass_events.json"""
+    ev = [(e.name, e.detail, e.duration_us) for e in events]
+    json.dump(ev, open("last_pass_events.json", "w"))
+    other = [(n, d, u) for n, d, u in ev if not n.startswith("call_")]
+    for n, d, u in other:
+        print(f"  {n:24s} {u:10.0f} us  {d[:80]}")
+    agg = collections.Counter()
+    for n, d, u in ev:
+        if n.startswith("call_"):
+            agg[d.split()[-1]] += u
+    tot = sum(agg.values())
+    print(f"  kernels total {tot / 1e3:.1f} ms; top:")
+    for k, u in agg.most_common(25):
+        print(f"    {k:40s} {u / 1e3:7.2f} ms")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("checkpoint")
     ap.add_argument("tghx_dir")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=39520)
-    ap.add_argument("--rows", type=int, default=32)
-    ap.add_argument("--cache-len", type=int, default=256, help="KV slots: export_q8b.py's --cache-len")
+    ap.add_argument("--rows", default="32", help="the program's rows; a list with --batch auto")
+    ap.add_argument("--cache-len", default="256", help="KV slots: export_q8b.py's --cache-len; a list with --batch auto")
     ap.add_argument("--text", default="会議は来週の月曜日に変更されました。")
     ap.add_argument("--target", default="English")
     ap.add_argument("--ids", help="prompt token ids, comma separated (instead of --text)")
@@ -209,20 +418,51 @@ def main() -> int:
                     help="compare every step's logits (prompt and output) with the fp32 reference")
     ap.add_argument("--eval-ids", help="teacher-forced top-1 agreement and perplexity over these token ids (.npy or a,b,..)")
     ap.add_argument("--eval-from", type=int, default=0, help="also report top-1 agreement from this position on (the output)")
-    ap.add_argument("--batch", type=int, default=0,
+    ap.add_argument("--no-ref", action="store_true",
+                    help="--eval-ids with --draft-tree: compare with the next ids only, without running the fp32 model")
+    ap.add_argument("--batch", default=0, type=lambda s: s if s == "auto" else int(s),
                     help="decode this many sequences at once (programs exported with export_q8b.py --batch): each owns "
-                         "cache-len / batch slots, a pass packs their rows (one per decoding sequence, prompts fill the rest)")
+                         "cache-len / batch slots, a pass packs their rows (one per decoding sequence, prompts fill the rest). "
+                         "auto: TGHX_DIR, --rows and --cache-len are comma-separated lists of --scatter programs, and the one "
+                         "that should finish these texts first is loaded (choose_batch)")
     ap.add_argument("--block-mask", action="store_true",
                     help="programs exported with --split-scores or --concat-attn: the mask as [rows, cache + rows] (the cache "
                          "before the pass, then the block's rows) instead of over the cache slots after the pass's writes")
+    ap.add_argument("--no-share", action="store_true",
+                    help="--batch with --scatter: every sequence keeps its own copy of the tokens all prompts start with")
     ap.add_argument("--batch-file", help="--batch: one text per line (default: --text)")
     ap.add_argument("--loop", type=int, default=0,
                     help="programs exported with --loop (one program): decode this many tokens per call on the device, the "
                          "texts one at a time (--batch 1)")
     ap.add_argument("--out-ids", help="--batch: write each sequence's output token ids here (JSON)")
     ap.add_argument("--scatter", action="store_true", help="programs exported with export_q8b.py --scatter (wslot inputs)")
+    ap.add_argument("--draft-tree", action="store_true",
+                    help="programs exported with export_q8b.py --draft-heads (one program, --scatter): each pass feeds the next "
+                         "token and a tree of the draft heads' guesses. --text, --ids or --batch-file, one sequence at a time. "
+                         "On a program without draft heads: plain greedy, with the prompts' common start kept")
+    ap.add_argument("--ids-file", help="--draft-tree, --batch: prompts as token ids, a JSON list of lists (no tokenizer needed: a board "
+                                       "with this script, the checkpoint's config.json and its embedding table runs alone)")
+    ap.add_argument("--no-drafts", action="store_true", help="--draft-tree: feed no drafts (plain greedy, for comparison)")
     ap.add_argument("--sim-head-terms", type=int, default=0, help="host LM head quantized like export_q8b's int4 head")
     a = ap.parse_args()
+    a.rows, a.cache_len = ([int(x) for x in v.split(",")] for v in (a.rows, a.cache_len))
+    batch_prompts = None
+    if a.batch:
+        texts = [t for t in open(a.batch_file, encoding="utf-8").read().splitlines() if t.strip()] if a.batch_file \
+            else [a.text]
+        batch_prompts = json.load(open(a.ids_file)) if a.ids_file else \
+            [tokenizer_call(a.checkpoint, "encode", prompt(t, a.target)) for t in texts]
+    auto = a.batch == "auto"
+    if auto:
+        dirs = a.tghx_dir.split(",")
+        assert a.scatter and len(dirs) == len(a.rows) == len(a.cache_len), "--batch auto: as many --rows and --cache-len as --scatter programs"
+        shared = 0 if a.no_share else shared_prefix(batch_prompts, min(a.rows))
+        sec, rows, slots, a.batch = choose_batch([len(p) for p in batch_prompts], a.max_new, list(zip(a.rows, a.cache_len)), shared)
+        i = list(zip(a.rows, a.cache_len)).index((rows, slots))
+        a.tghx_dir, a.rows, a.cache_len = dirs[i], [rows], [slots]
+        print(f"program {a.tghx_dir}: {rows} rows, {a.batch} texts at a time (about {sec:.1f} s)", flush=True)
+    assert len(a.rows) == len(a.cache_len) == 1, "a list of programs needs --batch auto"
+    a.rows, a.cache_len = a.rows[0], a.cache_len[0]
 
     ref = R.Plamo3Reference.from_checkpoint(a.checkpoint)
     vocab = int(R.load_config(a.checkpoint)["vocab_size"])
@@ -253,6 +493,7 @@ def main() -> int:
             lazy["head"] = h
         return lazy["head"]
     nkv, hd, H, L, RW, C_ = ref.nkv, ref.hd, ref.H, ref.L, a.rows, a.cache_len
+    first_state = (0, 0) if a.scatter else (nkv, C_, hd)  # the caches start as zeros: the worker needs none sent (shape [0, 0])
 
     progs, blobs = [], {}
     for path in sorted(glob.glob(os.path.join(a.tghx_dir, "chunk_*.tghx"))):
@@ -282,20 +523,23 @@ def main() -> int:
     all_logits = []
 
     def run(feeds, n):
-        """one pass over the programs with these block inputs -> (logits [n, V] or None, the greedy token of each of the
-        first n rows)"""
-        hidden, pos, mask, wsel, wmask = feeds
-        if not a.block_mask:
-            mask = slot_mask(mask, wsel, wmask)
-        sel = [wsel, wmask]
-        if a.scatter:
-            hidden, pos, mask, wslot = scatter_inputs(hidden, pos, mask, wsel)
-            sel = [wslot]
+        """one pass over the programs with these block inputs (block_inputs' or batch_slot_inputs') -> (logits [n, V] or
+        None, the greedy token of each of the first n rows)"""
+        if len(feeds) == 4:
+            hidden, pos, mask, *sel = feeds
+        else:
+            hidden, pos, mask, wsel, wmask = feeds
+            if not a.block_mask:
+                mask = slot_mask(mask, wsel, wmask)
+            sel = [wsel, wmask]
+            if a.scatter:
+                hidden, pos, mask, wslot = scatter_inputs(hidden, pos, mask, wsel)
+                sel = [wslot]
         last_events.clear()  # this pass's events, every request's (--no-chain sends one per program)
         for name, lo, hi in groups:
             inputs = [hidden, pos, mask, *sel]
             for _ in range(lo, hi + 1):
-                inputs += [np.zeros((0,) if name in ran else (nkv, C_, hd), np.float32)] * 2
+                inputs += [np.zeros((0,) if name in ran else first_state, np.float32)] * 2
             ran.add(name)
             tr = time.time()
             resp = cli.request("run_compiled", inputs, artifact_id=name, profiling=level)
@@ -326,6 +570,67 @@ def main() -> int:
             lg[np.arange(len(toks)), toks] = 1.0
         return lg
 
+    if a.draft_tree:
+        (name, _, _), = groups
+
+        def tree_step(tokens, parents, positions, slots, seen):
+            inputs = [*tree_inputs(emb(), tokens, parents, positions, slots, seen, RW, C_)]
+            inputs += [np.zeros((0,) if name in ran else first_state, np.float32)] * (2 * L)
+            ran.add(name)
+            tr = time.time()
+            resp = cli.request("run_compiled", inputs, artifact_id=name, profiling=level)
+            tm["rpc"] += time.time() - tr
+            last_events[:] = resp.profile
+            tm["device"] += sum(e.duration_us for e in resp.profile if e.name == "hexagon_run") / 1e6
+            out0 = np.asarray(resp.outputs[0])
+            # (a program without draft heads returns one token a row: no drafts, plain greedy)
+            return out0.reshape(-1, RW, 1 if out0.size == RW else out0.shape[-1]).astype(np.int64)
+
+        dec = TreeDecoder(tree_step, RW, C_, [] if a.no_drafts else DRAFT_TREE)
+        if a.eval_ids:  # teacher-forced: the greedy choice after each position against the fp32 model's
+            ev = (np.load(a.eval_ids).tolist() if a.eval_ids.endswith(".npy") else [int(x) for x in a.eval_ids.split(",")])[:C_]
+            got = []
+            for p in range(0, len(ev), RW):
+                blk = ev[p: p + RW]
+                ids_, slots = dec.feed(blk, list(range(-1, len(blk) - 1)))
+                dec.seq += blk
+                dec.slots += slots
+                got += ids_[0, : len(blk), 0].tolist()
+            f = max(a.eval_from - 1, 0)
+            # (ids that end in the fp32 model's own greedy output: its choices are the next ids, no fp32 run needed)
+            print(f"next id: {int((np.array(got)[f:-1] == np.array(ev)[f + 1:]).sum())} of {len(ev) - 1 - f}", flush=True)
+            if a.no_ref:
+                return 0
+            want = ref.logits(np.asarray(ev)).argmax(-1)
+            print(f"output steps: top-1 {int((np.array(got)[f:-1] == want[f:-1]).sum())} of {len(ev) - 1 - f}", flush=True)
+            return 0
+        texts = ([t for t in open(a.batch_file, encoding="utf-8").read().splitlines() if t.strip()] if a.batch_file
+                 else [a.text])
+        prompts = (json.load(open(a.ids_file)) if a.ids_file else [[int(x) for x in a.ids.split(",")]] if a.ids else
+                   [tokenizer_call(a.checkpoint, "encode", prompt(t, a.target)) for t in texts])
+        emb()
+        outs, t_dec, t0 = [], 0.0, time.time()
+        for pr in prompts:
+            t1 = [0.0]
+            outs.append(dec.generate(pr, a.max_new, set(STOP), lambda: t1.__setitem__(0, time.time())))
+            t_dec += time.time() - t1[0]
+        dt = time.time() - t0
+        if a.out_ids:
+            json.dump(outs, open(a.out_ids, "w"))
+        for o in outs[:0 if a.ids_file or a.ids else 4]:
+            print("text:", tokenizer_call(a.checkpoint, "decode", o), flush=True)
+        n_tok, n_dec = sum(len(o) for o in outs), max(1, sum(len(o) - 1 for o in outs))  # (the prefill gives a first token)
+        print(f"{len(outs)} sequences: {n_tok} tokens in {dt:.2f}s ({n_tok / dt:.2f} tokens/s with the prompts); {dec.prefill_passes} "
+              f"prefill passes ({dec.reused} prompt tokens kept from the sequence before), {dec.passes} decode passes, "
+              f"{t_dec / max(1, dec.passes):.4f} s each: {n_dec / max(1, dec.passes):.2f} tokens a pass, "
+              f"{t_dec / n_dec:.4f} s/token ({n_dec / max(t_dec, 1e-9):.2f} tokens/s)", flush=True)
+        if a.profile or a.detail:
+            pp = dec.passes + dec.prefill_passes
+            print(f"per pass: rpc {tm['rpc'] / pp * 1e3:.1f} ms (device {tm['device'] / pp * 1e3:.1f})", flush=True)
+        if a.detail:
+            show_events(last_events)
+        return 0
+
     if a.loop:
         texts = [t for t in open(a.batch_file, encoding="utf-8").read().splitlines() if t.strip()] if a.batch_file \
             else [a.text]
@@ -337,7 +642,7 @@ def main() -> int:
         def call(tokens, positions, iters):
             inputs = [tokens if tokens is not None else np.zeros((0,), np.float32),
                       positions if positions is not None else np.zeros((0,), np.int64)]
-            inputs += [np.zeros((0,) if not cold[0] else (nkv, C_, hd), np.float32)] * nst
+            inputs += [np.zeros((0,) if not cold[0] else first_state, np.float32)] * nst
             cold[0] = False
             if iters > 1:
                 inputs.append(np.array([iters], np.int64))
@@ -370,19 +675,25 @@ def main() -> int:
         return 0
 
     if a.batch:
-        texts = [t for t in open(a.batch_file, encoding="utf-8").read().splitlines() if t.strip()] if a.batch_file \
-            else [a.text]
-        prompts = [tokenizer_call(a.checkpoint, "encode", prompt(t, a.target)) for t in texts]
+        prompts = batch_prompts
         span = C_ // a.batch
+        if a.scatter and span >= 32:  # whole blocks of 32 keys, the attention kernel's unit
+            span -= span % 32
+        shared = shared_prefix(prompts, RW) if a.scatter and not a.no_share else 0
+        emb()
 
-        def step(spec):
-            return run(batch_inputs(emb(), spec, RW, C_, span), len(spec))[1]
+        def step_for(span):
+            return lambda spec: run(batch_slot_inputs(emb(), spec, RW, C_, span, shared) if a.scatter else
+                                    batch_inputs(emb(), spec, RW, C_, span), len(spec))[1]
 
-        t0 = time.time()
-        outs, passes, rows_used = generate_batch(step, prompts, a.batch, RW, span, a.max_new, set(STOP))
+        t0, redone = time.time(), 0
+        if auto:
+            outs, passes, rows_used, redone = generate_redo(step_for, prompts, a.batch, RW, C_, a.max_new, set(STOP), shared)
+        else:
+            outs, passes, rows_used = generate_batch(step_for(span), prompts, a.batch, RW, span, a.max_new, set(STOP), shared)
         dt = time.time() - t0
         n_tok = sum(len(o) for o in outs)
-        for t, o in zip(texts, outs):
+        for t, o in zip([] if a.ids_file else texts, outs):
             try:
                 print(f"{t} -> {tokenizer_call(a.checkpoint, 'decode', o)}", flush=True)
             except Exception as e:  # noqa: BLE001
@@ -390,11 +701,14 @@ def main() -> int:
         if a.out_ids:
             json.dump(outs, open(a.out_ids, "w"))
         print(f"{len(prompts)} sequences, {a.batch} at a time: {n_tok} tokens in {dt:.2f}s ({n_tok / dt:.2f} tokens/s), "
-              f"{passes} passes ({dt / max(1, passes):.3f} s, {rows_used / max(1, passes):.1f} of {RW} rows each)", flush=True)
+              f"{passes} passes ({dt / max(1, passes):.3f} s, {rows_used / max(1, passes):.1f} of {RW} rows each)"
+              + (f", {redone} redone with more slots" if redone else ""), flush=True)
         if a.profile:
             pp = max(1, passes)
             print(f"per pass: rpc {tm['rpc'] / pp:.3f}s (device {tm['device'] / pp:.3f}, transfer+worker "
                   f"{(tm['rpc'] - tm['device']) / pp:.3f}) + head {tm['head'] / pp:.3f}", flush=True)
+        if a.detail:
+            show_events(last_events)
         return 0
 
     if a.eval_ids:
@@ -451,20 +765,7 @@ def main() -> int:
         print("device per program per pass: " + ", ".join(f"{k} {v / pp * 1e3:.0f} ms" for k, v in per_prog.items()),
               flush=True)
     if a.detail:
-        import collections
-        ev = [(e.name, e.detail, e.duration_us) for e in last_events]
-        json.dump(ev, open("last_pass_events.json", "w"))
-        other = [(n, d, u) for n, d, u in ev if not n.startswith("call_")]
-        for n, d, u in other:
-            print(f"  {n:24s} {u:10.0f} us  {d[:80]}")
-        agg = collections.Counter()
-        for n, d, u in ev:
-            if n.startswith("call_"):
-                agg[d.split()[-1]] += u
-        tot = sum(agg.values())
-        print(f"  kernels total {tot / 1e3:.1f} ms; top:")
-        for k, u in agg.most_common(25):
-            print(f"    {k:40s} {u / 1e3:7.2f} ms")
+        show_events(last_events)
     if a.check:
         seq = ids + out
         want = ref.logits(np.asarray(seq[:-1] if out[-1] in STOP else seq))

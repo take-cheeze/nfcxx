@@ -209,6 +209,8 @@ Limits:
 
 - One call per access, so volatile code is slow (a `movl` becomes a call and a return). Correctness first; an
   inline sequence would need QBE support (an instruction that is not eliminated), which it does not have.
+  (Since 2026-12-24 `scripts/pathb-ssa-qbe.rb` emits volatile loads as such an instruction, `vload`: docs/notes/pathb-ssa-qbe.md.
+  Stores still call the helpers, and so does this emitter.)
 - Volatile is not atomic and not a fence. The helper does one naturally aligned `mov` for sizes up to 8 bytes (x86-64,
   as C++ gives no more); the call is a compiler barrier for escaped memory only.
 - A copy of a whole volatile aggregate (`(copy N DST SRC)`) is not marked; it is a `memmove` call, which is not
@@ -277,6 +279,18 @@ lowering gives (checked on the IL and on the path A C output of `tests/pathb-qbe
   thread_local` char) and the `__cxa_thread_atexit` call inside the function, like `__cxa_guard_*` for an ordinary local
   static. An object with constant initialization has no wrapper either, unless it is declared `extern` in a unit that
   does not define it (the wrapper then tests `_ZTH`).
+
+macOS is different: ld64 does not link a weak undefined `_ZTH<name>`, and clang has another scheme, which Path B follows there
+(`NFCXX_IR_TLS_WRAPPERS`, set by `scripts/pathb-dump.rb`; EDG's `all_thread_locals_have_wrappers`):
+
+- The unit that defines a `thread_local` variable defines its wrapper `_ZTW<name>`, whether the initialization is dynamic or not. A unit
+  that only declares the variable calls the wrapper and has none of its own. The wrapper is a strong symbol, or weak for an inline or
+  template variable.
+- The wrapper of a reference returns the address of the object it refers to, as clang's does. (EDG's returns that of the reference.)
+- clang calls `_ZTW` by a convention of its own (LLVM's `cxx_fast_tlscc`): the callee keeps all registers but `x0`, `x9` and `x15` to
+  `x18`. `tls_wrapper_entries` in `scripts/pathb-ssa-build` puts an entry before the wrapper's body that saves them.
+
+`tests/cxx-driver/run.sh` (section 20) links objects of Path B and of clang in every combination.
 
 The IR change (`be/nfcxx_ir.c`, `ir_tls_init_alias`): the `_ZTH` routine is printed as a function of its own,
 `(function "_ZTH.." (ret void) (params) [(static)|(weak)] (eval (call void &"__tls_init")) (return))`; `(static)`

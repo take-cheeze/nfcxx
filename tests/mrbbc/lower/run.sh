@@ -62,7 +62,10 @@ mrbc() { "${mrbc_cmd[@]}" "$MRBC" "$@"; }
 # No C mrbc fallback: a program that mrbc_rb cannot compile fails the suite, rather than being compiled by another tool.
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
 MRUBY=${MRUBY:-$root/build/mruby-tool/bin/mruby}
-QBE=${QBE:-$root/build/qbe/qbe}
+# The code generator behind the emitter of QBE's IL: tools/pathb-cg, or QBE with NFCXX_PATHB_CODEGEN=qbe. An error of pathb-cg fails
+# the program (strict), which otherwise would get its function from QBE.
+CODEGEN=$root/scripts/mrbbc-codegen
+export NFCXX_PATHB_CG=${NFCXX_PATHB_CG:-strict}
 # The QBE emitter: its native mrbbc build when one is built and fresh (scripts/setup-mrbbc-scripts.rb
 # --script=pathb-qbe-emit), resolved once here instead of through scripts/mrb.rb's Ruby start for every program; else
 # scripts/mrb.rb, which runs it under CRuby. The native emitter is itself an mrbbc program: the runtime settings meant for the
@@ -88,8 +91,6 @@ c_emit() {
   fi
 }
 VALUE=${MRBBC_VALUE:-8}
-# MRBBC_FRAME_REGS=1 runs scripts/pathb-qbe-frame.rb on each program's QBE IL (frame registers in temporaries)
-FRAME_REGS=${MRBBC_FRAME_REGS:-0}
 RT_CFLAGS=${RT_CFLAGS:-}
 RT_LIBS=${RT_LIBS:-}
 TARGET=${MRBBC_TARGET:-host}
@@ -148,8 +149,8 @@ work=${TMPDIR:-/tmp}/mrbbc-lower.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
-if [ ! -x "$MRBC" ] || [ ! -x "$MRUBY" ] || { [ "$BACKEND" = qbe ] && [ ! -x "$QBE" ]; }; then
-  echo "mrbbc-lower: skipped (needs mrbc at $MRBC, the mruby interpreter at $MRUBY and QBE at $QBE)"
+if [ ! -x "$MRBC" ] || [ ! -x "$MRUBY" ] || { [ "$BACKEND" = qbe ] && ! "$CODEGEN" --check; }; then
+  echo "mrbbc-lower: skipped (needs mrbc at $MRBC, the mruby interpreter at $MRUBY and a code generator)"
   exit 77
 fi
 
@@ -255,12 +256,7 @@ build() {
   fi
   qbe_emit "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
-  if [ "$FRAME_REGS" = 1 ]; then
-    ruby "$root/scripts/pathb-qbe-frame.rb" "$work/$base.ssa" > "$work/$base.frame.ssa" 2> "$work/$base.err" \
-      || { echo "frame registers: $(head -n 5 "$work/$base.err")"; return 1; }
-    mv "$work/$base.frame.ssa" "$work/$base.ssa"
-  fi
-  "$QBE" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
+  "$CODEGEN" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
   # shellcheck disable=SC2086
   cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
 }
@@ -680,10 +676,10 @@ fi
 # The size-bound form (--no-ic --sym-ids --no-rt-direct --no-enter-inline): one call enters and binds a block, one takes a
 # pending return and leaves, an accessor is one call, and a Symbol goes with the [] or == it is loaded for. --int-inline-in keeps
 # the inline integer path in the methods it names (hot) and out of the others (cold). (The last two at value 4: the wider
-# layouts index an Array in place.)
+# layouts index an Array in place; cold gets Strings too, or TYPE_FLOW proves its operands small integers.)
 printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def cold(x, y) = x + y' \
   '  def find(h) = h.each { |k, v| return v if k == :b }' '  def get(h) = h.dup[:b]' 'end' \
-  'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
+  'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.cold("a", "b"), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
 printf 'C#hot\n' > "$work/small.hot"
 if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-rt-direct --no-enter-inline --shared-dispatch \
@@ -744,6 +740,9 @@ else
   echo "FAIL direct flag: expected the methods to return the unwind flag and the direct call to test it"
   fail=1
 fi
+
+# the lowerer's list of the names the runtime looks up
+ruby "$root/scripts/mrbbc-runtime-names.rb" --check || fail=1
 
 # --sym-ids: a def table's rows name their methods by symbol-table index (the info's two more bytes), with no table of
 # name addresses (mrbbc_defn): the static run (DEF_ROM) has no names table.
@@ -893,6 +892,20 @@ for form in aryinc_own aryinc_mod aryinc_top aryinc_single aryinc_alias aryinc_d
   fi
 done
 
+# ARY_INCLUDE further away: the argument is an instance variable, a constant, a literal, a sum of Strings, or a call with a block.
+# Not one worked out across a jump.
+printf 'K = 1\nclass P\n  def initialize = @v = 1\n  def iv(a) = [a, 2].include?(@v)\nend\ndef k(a) = [a, 2].include?(K)\ndef l(a) = [a, 2].include?("x")\ndef s(x) = %%w[a bb].include?("b" + x)\ndef b(a, x) = [a, 2].include?(x.find { |y| y })\ndef j(a, x) = [a, 2].include?(x ? 1 : a)\nP.new.iv(1) && k(1) && l(1) && s("b") && b(1, [1]) && j(1, 1)\n' > "$work/aryincfar.rb"
+{ printf 'class Array\n  def include?(x) = true\nend\n'; cat "$work/aryincfar.rb"; } > "$work/aryincfar_own.rb"
+for form in "aryincfar:4 1" "aryincfar_own:0 0" "aryincfar --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/aryinc.ir" ||
+    got="$(grep -c '&"mrbbc_vals_include" ' "$work/aryinc.ir") $(grep -c '&"mrbbc_strs_include" ' "$work/aryinc.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL array include: ${form%%:*} has $got further away, expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # ARY_OPERAND: a literal array that is only the right operand of == or !=, the index of a [], or the argument of key? or
 # include? is tried where its items are (mrbbc_vals_eq, mrbbc_strs_eq, mrbbc_vals_key_aref, mrbbc_vals_key_p) and is made only
 # after a try that does not answer: each literal has one try. A program that gives a core class the name (a def, define_method,
@@ -956,6 +969,41 @@ for form in "chreq:3" "chreq_other:3" "chreq_aref:0" "chreq_eq:1" "chreq_dm:2" "
   fi
 done
 
+# CHR_LOCAL: `c = s[i]` of a local is tried as a byte (mrbbc_chr_enc_at) when some reader compares it with a character. Not when
+# nothing does, a block reads it, the body has a rescue, a core class has a [] of the program's, or with --module; a == of the
+# program's on String leaves the reader none (chr_local*.rb run such programs). The liveness of registers is known only
+# for values of a pointer's size (flt_inline), so there is no such local with any other.
+chrl_on=0
+[ "$VALUE" = "$POINTER" ] && chrl_on=2
+printf 'def o(s, i, l)\n  c = s[i]\n  l << c if c == "a"\n  l\nend\ndef w(s, i)\n  c = s[i]\n  case c\n  when "a" then 1\n  end\nend\ndef n(s, i)\n  c = s[i]\n  c.size\nend\ndef b(s, i)\n  c = s[i]\n  [1].map { c } if c == "a"\nend\ndef r(s, i)\n  c = s[i]\n  c == "a"\nrescue TypeError\n  c\nend\no("a", 0, []) && w("a", 0) && n("a", 0) && b("a", 0) && r("a", 0)\n' > "$work/chrl.rb"
+{ printf 'class Bag\n  def ==(o) = o\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_other.rb"
+{ printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_aref.rb"
+{ printf 'class String\n  def ==(o) = o\n  def ===(o) = o\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_eq.rb"
+for form in "chrl:$chrl_on" "chrl_other:$chrl_on" "chrl_aref:0" "chrl_eq:0" "chrl --module=100,100:0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/chrl.ir" || [ "$(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir")" != "${form#*:}" ]; then
+    echo "FAIL character local: ${form%%:*} tries $(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# JOIN_OWN and STR_ARG: a join that is only appended to a new String appends its pieces, and a literal that is only the argument
+# of a core method is the site's one String. Not a join that is kept or whose left operand is another value, not a literal that a
+# method not known to drop it takes, not when a core class has a method of the name, nor with --module.
+printf 'def i(x) = "<#{x.join(",")}>"\ndef a(x) = "<" + x.join + ">"\ndef k(x)\n  j = x.join\n  "<" + j\nend\ndef o(y, x) = y + x.join\ndef s(y) = y.start_with?("a")\ndef m(y) = y.concat("a")\ni([1]) + a([1]) + k([1]) + o("a", [1]) + s("a").to_s + m("".dup)\n' > "$work/jown.rb"
+{ printf 'class Bag\n  def join(s) = s\n  def start_with?(s) = s\nend\n'; cat "$work/jown.rb"; } > "$work/jown_other.rb"
+{ printf 'class Array\n  def join(s = 1) = "own"\nend\n'; cat "$work/jown.rb"; } > "$work/jown_join.rb"
+{ printf 'class String\n  alias start_with? <<\nend\n'; cat "$work/jown.rb"; } > "$work/jown_sw.rb"
+for form in "jown:2 2" "jown_other:2 2" "jown_join:0 1" "jown_sw:2 1" "jown --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/jown.ir" ||
+    got="$(grep -c '&"mrbbc_join_own" ' "$work/jown.ir") $(grep -c '&"mrbbc_str_new_arg" ' "$work/jown.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL join and literal arguments: ${form%%:*} has [$got], expected [${form#*:}]"
+    fail=1
+  fi
+done
+
 # RANGE_INDEX: s[a..b] is tried without its Range (mrbbc_slice_at); a def or alias of [] in a core class and --module keep the
 # Range, and so does a Range that a local holds (range_index*.rb run such programs).
 printf 'def i(s, a, b) = s[a..b]\ndef e(s, a) = s[a...-1]\ndef v(s, a)\n  r = a..2\n  s[r]\nend\ni("abc", 0, 1) + e("abc", 0) + v("abc", 0)\n' > "$work/rngix.rb"
@@ -1004,12 +1052,87 @@ for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum -
   fi
 done
 
+# OWN_SUM of arrays: the sums of a literal array append to it (mrbbc_append_own, and mrbbc_vals_concat for a literal on the
+# right). Not the first sum of another value (mrbbc_vals_add), not across a jump, not one that was stored first, and not when a
+# core class may have a + of the program's, nor with --module.
+printf 'def both(a, x, b) = [a] + x + [b]\ndef blk(x) = [0] + x.map { |y| y }\ndef first(x) = x + [1] + x\ndef jump(x) = [0] + (x ? x : [1])\ndef kept(x)\n  s = [0]\n  s + x\nend\nboth(1, [2], 3) + blk([1]) + first([1]) + jump([2]) + kept([3])\n' > "$work/own_ary.rb"
+{ printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_other.rb"
+{ printf 'class Array\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_own.rb"
+for form in "own_ary:2 1 1" "own_ary_other:2 1 1" "own_ary_own:0 0 0" "own_ary --module=100,100:0 0 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/own_ary.ir" || fail=1
+  got=
+  for f in append_own vals_concat vals_add; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/own_ary.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL own_sum of arrays: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# ISA_INLINE (class_test): x.is_a?(C) and C === x are in place for a core class, reopened or not, and for a class that stands apart
+# from the core ones, a Struct.new's and one read as A::B included. They stay the runtime's for a subclass of a core class, a name
+# also assigned, a superclass that is another expression, a Struct.new whose block breaks or that is one of two choices, a Struct
+# of the program's own, a program that sets constants by name, --module and --no-isa-inline (isa_program_class.rb and class_test*.rb
+# run such programs).
+if [ "$VALUE" = "$POINTER" ] && [ "$VALUE" != 16 ]; then
+  isa_prog() { printf '%s\ndef t(x) = x.is_a?(Node)\nt(1)\n' "$2" > "$work/$1.rb"; }
+  isa_prog isacls 'class Node; end'
+  isa_prog isacls_err 'class Base < StandardError; end
+class Node < Base; end'
+  isa_prog isacls_sub 'class Base < String; end
+class Node < Base; end'
+  isa_prog isacls_assigned 'Node = String'
+  isa_prog isacls_expr 'class Node < Class.new(String); end'
+  isa_prog isacls_struct 'Node = Struct.new(:a, :b)'
+  isa_prog isacls_ssup 'class Node < Struct.new(:a, :b); end'
+  isa_prog isacls_sbreak 'Node = Struct.new(:a) { break String }'
+  isa_prog isacls_schoice 'Node = $x ? String : Struct.new(:a)'
+  isa_prog isacls_sown 'class Struct; end
+module M
+  class Struct
+    def self.new(*a) = String
+  end
+  Node = Struct.new(:a)
+  def self.t(x) = x.is_a?(Node)
+end
+class Node < String; end
+M.t(1)'
+  isa_prog isacls_cset 'class Node; end
+Object.const_set(:Other, 1)'
+  printf 'module M\n  class Node; end\nend\ndef t(x) = x.is_a?(M::Node)\nt(1)\n' > "$work/isacls_path.rb"
+  printf 'class Node; end\ndef t(x)\n  case x\n  when Node then 1\n  end\nend\nt(1)\n' > "$work/isacls_when.rb"
+  printf 'class Node < String; end\ndef t(x)\n  case x\n  when Node then 1\n  end\nend\nt(1)\n' > "$work/isacls_whensub.rb"
+  printf 'class Integer\n  def two = 2\nend\ndef t(x) = x.is_a?(Integer)\nt(1)\n' > "$work/isacls_core.rb"
+  for form in "isacls:1" "isacls_err:1" "isacls_sub:0" "isacls_assigned:0" "isacls_expr:0" "isacls_cset:0" "isacls_core:1" \
+    "isacls_struct:1" "isacls_ssup:1" "isacls_sbreak:0" "isacls_schoice:0" "isacls_sown:0" "isacls_path:1" \
+    "isacls --module=100,100:0" "isacls --no-isa-inline:0"; do
+    # the inline test jumps to a label after the runtime's call and its unwind check
+    # shellcheck disable=SC2086
+    aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
+    got=$(awk '/&"mrbbc_reflect(_u)?"/ { at = NR } /\(label "ok/ && at && NR - at <= 3 { n++ } END { print n + 0 }' "$work/isacls.ir")
+    if [ "$got" != "${form#*:}" ] || ! grep -q '&"mrbbc_reflect' "$work/isacls.ir"; then
+      echo "FAIL program class test: ${form%%:*} has $got in place, expected ${form#*:}"
+      fail=1
+    fi
+  done
+  # a `when Node` in place tests the kind byte of a program object (5), which nothing else in these programs does
+  for form in "isacls_when:1" "isacls_whensub:0" "isacls_when --module=100,100:0" "isacls_when --no-isa-inline:0"; do
+    # shellcheck disable=SC2086
+    aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
+    got=$(grep -c 'bool (eq unsigned_char .*(const unsigned_char 5)' "$work/isacls.ir")
+    if [ "$got" != "${form#*:}" ] || ! grep -q '&"mrbbc_regex_send' "$work/isacls.ir"; then
+      echo "FAIL program class case: ${form%%:*} has $got in place, expected ${form#*:}"
+      fail=1
+    fi
+  done
+fi
+
 # --prune-uncalled leaves out the functions of the pruned bodies and their blocks (prune_uncalled: the 8 bodies and the
 # blocks of unused_helper and top_dead); --prune-uncalled=strict prunes nothing where a send's name is computed.
 # shellcheck disable=SC2086
 prune_fns() {
   mrbc -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
-    "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep '^(function "mrb_[mb][0-9]' | grep -vc '^(function "mrb_m[0-9]*_fe"'  # (not FAST_ENTRY's functions)
+    "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep -c '^(function "mrb_[mb][0-9]'
 }
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
   kept=$(prune_fns all "$dir/prune_uncalled.rb" "") pruned=$(prune_fns some "$dir/prune_uncalled.rb" --prune-uncalled)
@@ -1017,41 +1140,6 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; 
   if [ -z "$kept" ] || [ -z "$pruned" ] || [ $((kept - pruned)) -ne 10 ] || [ "$strict" != 1 ] ||
      ! grep -q 'prunes nothing' "$work/prune_strict.err"; then
     echo "FAIL prune: $kept functions, $pruned with --prune-uncalled (10 fewer expected), $strict with =strict (1 expected)"
-    fail=1
-  fi
-fi
-
-# MRBBC_FRAME_REGS=1 on frame_regs.rb, whatever the suite's own setting: words are kept in temporaries, and the program gives the
-# reference's value, also when each allocation collects.
-if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ frame_regs == $MRBBC_LOWER_ONLY ]]; }; then
-  value_ref "$dir/frame_regs.rb" "$work/frame_regs_ref.rb"
-  "$MRUBY" "$work/frame_regs_ref.rb" > "$work/frame_regs_on.ref"
-  if ! msg=$(FRAME_REGS=1 && build "$dir/frame_regs.rb" frame_regs_on); then
-    echo "FAIL frame_regs with MRBBC_FRAME_REGS=1: $msg"
-    fail=1
-  else
-    for threshold in 1 100000; do
-      MRBBC_GC_THRESHOLD=$threshold "$work/frame_regs_on" 2>&1 | cmp -s - "$work/frame_regs_on.ref" \
-        || { echo "FAIL frame_regs with MRBBC_FRAME_REGS=1, MRBBC_GC_THRESHOLD=$threshold"; fail=1; }
-    done
-    grep -q '^	%f[0-9]* =l alloc8 8' "$work/frame_regs_on.ssa" || { echo "FAIL frame_regs: no word is kept in a temporary"; fail=1; }
-  fi
-fi
-
-# FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
-# fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only, and fast_entry_calls.rb has
-# functions of fast code that other fast code calls (mrb_mN_fe). fast_entry_writes.rb's methods that write have an undo log.
-if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry == $MRBBC_LOWER_ONLY ]]; }; then
-  fe_count() { "$work/lower" --value="$VALUE" ${3:-} "$work/$1.rite" 2> /dev/null | grep -c "$2"; }
-  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct; do mrbc -o "$work/fe_$name.rite" "$dir/$name.rb" > /dev/null 2>&1; done
-  on=$(fe_count fe_fast_entry '^  (label "fe[0-9]*")$')
-  off=$(fe_count fe_fast_entry 'fe[0-9]*"\|mrbbc_fe_null' --no-fast-entry)
-  ops=$(fe_count fe_fast_entry_open_ops '^  (label "fe[0-9]*")$')
-  fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
-  logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
-  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"')  # (a body's own code calls fast code: fe_wrap)
-  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 3 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
-    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (3 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
     fail=1
   fi
 fi
@@ -1088,6 +1176,54 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ include_nested_ambiguous == $MRBBC_LOWER
   fi
 fi
 
+# --type-flow-in: a program with a native has no type flow until it names the scopes no native touches, and a module that is not
+# --type-flow-apart may hand anything to a class it takes from a variable (Away::H's o.new).
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_in == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/type_flow_in.rb" <<'RUBY'
+module In
+  class Pt
+    def tag = 1
+  end
+  class H
+    def initialize(p) = @p = p
+    def go = @p.tag
+  end
+  def self.run = H.new(Pt.new).go
+end
+module Away
+  class Z
+    def tag = 2
+  end
+  class H
+    def go(o) = o.new(Z.new)
+  end
+  class Q < In::Pt
+  end
+end
+host
+In.run
+RUBY
+  echo host > "$work/type_flow_in.names"
+  echo Host > "$work/type_flow_in.owners"
+  mrbc -o "$work/type_flow_in.rite" "$work/type_flow_in.rb" > /dev/null 2>&1
+  named="--native-names=$work/type_flow_in.names --native-owners=$work/type_flow_in.owners"
+  while read -r want opts; do
+    # shellcheck disable=SC2086
+    got=$("$work/lower" --value="$VALUE" --native-method=host $opts --report-facts "$work/type_flow_in.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_in $opts: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<TABLE
+none
+none $named
+none $named --type-flow-in=In
+instx:In::Pt $named --type-flow-in=In --type-flow-apart=Away
+none $named --type-flow-in=In --type-flow-apart=Away --no-type-flow
+none --type-flow-in=In --type-flow-apart=Away
+TABLE
+fi
+
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
 # parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ module_natives == $MRBBC_LOWER_ONLY ]]; then
@@ -1121,6 +1257,68 @@ RUBY
       fail=1
     fi
   done
+fi
+
+# --no-sym-names: the name of a native method (the host's method table is matched by it) and of a method the host calls keep
+# their strings
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ native_name_kept == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/native_name_kept.rb" <<'RUBY'
+module Host
+  def self.source(path)
+    mapped_file(path) || path
+  end
+
+  def self.press(key)
+    key
+  end
+end
+p Host.source("a")
+RUBY
+  echo press > "$work/native_name_kept.names"
+  mrbc -o "$work/native_name_kept.rite" "$work/native_name_kept.rb" > /dev/null 2>&1
+  ir=$("$work/lower" --value="$VALUE" --no-ic --shared-dispatch --flat-dispatch --no-enter-inline --no-sym-names --native-method=mapped_file --prune-uncalled --keep-names="$work/native_name_kept.names" "$work/native_name_kept.rite" 2> /dev/null)
+  for name in mapped_file press; do
+    item=$(sed -n 's/^(data "\(mrbbc_sym[0-9]*\)" .*(string "'$name'.000.*/\1/p' <<< "$ir")
+    if [ -z "$item" ] || ! grep '^(global "mrbbc_symtab" ' <<< "$ir" | grep -qF "@\"$item\""; then
+      echo "FAIL native_name_kept: $name has no string in mrbbc_symtab"
+      fail=1
+    fi
+  done
+  if ! grep -q 'mrbbc_symtab_init" @"mrbbc_symtab" (const long [0-9]*) @"mrbbc_symtab"' <<< "$ir"; then
+    echo "FAIL native_name_kept: the runtime cannot search mrbbc_symtab"
+    fail=1
+  fi
+fi
+
+# --no-sym-names keeps the heap forms out of RAM: a class's layout is its names' indexes, those the C code names included (a
+# layout of strings gives its instances slots that no set finds), and a literal constant is a static node
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ no_sym_names_ram == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/no_sym_names_ram.rb" <<'RUBY'
+class Point
+  LIMIT = 7
+  NAMES = %w[a b].freeze
+  attr_reader :x
+
+  def initialize(x, y)
+    @x = x
+    @y = y
+  end
+
+  def sum; @x + @y + LIMIT + NAMES.size end
+end
+p Point.new(1, 2).sum
+RUBY
+  echo @x > "$work/no_sym_names_ram.names"
+  mrbc -o "$work/no_sym_names_ram.rite" "$work/no_sym_names_ram.rb" > /dev/null 2>&1
+  ir=$("$work/lower" --value="$VALUE" --no-ic --shared-dispatch --flat-dispatch --no-enter-inline --no-sym-names --keep-names="$work/no_sym_names_ram.names" "$work/no_sym_names_ram.rite" 2> /dev/null)
+  if ! grep -q '&"mrbbc_ivl_static_k"' <<< "$ir" || grep -q '&"mrbbc_ivl_static"' <<< "$ir"; then
+    echo "FAIL no_sym_names_ram: a class layout is not the indexes of its names"
+    fail=1
+  fi
+  if [ "$VALUE" != 16 ] && ! grep -q '^(global "mrbbc_crom" ' <<< "$ir"; then
+    echo "FAIL no_sym_names_ram: the constants are not static nodes"
+    fail=1
+  fi
 fi
 
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ untyped_natives_overload == $MRBBC_LOWER_ONLY ]]; then

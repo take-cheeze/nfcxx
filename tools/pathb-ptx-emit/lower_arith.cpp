@@ -444,12 +444,20 @@ void FnCtx::float_to_int(const std::string &dest, const Ty &ty, const std::strin
 void FnCtx::canon(const std::string &dest, const Ty &t) {
   if (!(t.kind == "int" && (t.size == 1 || t.size == 2) && !t.is_bool)) return;
   int bits = t.size * 8;
+  if (canonical_ == dest) {
+    canonical_.clear();
+    return;
+  }
   // a load of the type's width and signedness extends the value already (ld.s16 of a 2-byte int, say)
   if (!lines.empty()) {
     const std::string &l = lines.back();
     const size_t i = l.find_first_not_of(' ');
     if (i != std::string::npos && l.compare(i, 3, "ld.") == 0 &&
         l.find(std::string(".") + (t.is_signed ? "s" : "u") + std::to_string(bits) + " " + dest + ",") != std::string::npos)
+      return;
+    // so does the conversion of a 16-bit register of its signedness (a half's bits)
+    if (i != std::string::npos && l.compare(i, 4, "cvt.") == 0 &&
+        l.find(std::string("cvt.") + (t.is_signed ? "s32.s16 " : "u32.u16 ") + dest + ",") != std::string::npos && bits == 16)
       return;
   }
   if (t.is_signed) {
@@ -547,6 +555,16 @@ bool FnCtx::arith(const std::string &h0, const Node &x, const std::string &dest,
     expect(dty, ty);
     Operand a = operand(at(x, 2));
     int_convert(dest, ty, a.text, a.ty);
+    return true;
+  }
+  if (h == "i2p") {
+    // an integer as a pointer: its 8 bytes are the generic address, a narrower one is widened by its sign
+    Ty ty = parse_type(&at(x, 1));
+    if (ty.kind != "ptr") throw BadIR("i2p to a " + ty.kind);
+    expect(dty, ty);
+    Operand a = operand(at(x, 2));
+    if (a.ty.kind != "int" || a.ty.is_bool) throw Refused("i2p of a " + a.ty.kind);
+    int_convert(dest, Ty{"int", 8, false, false}, a.text, a.ty);
     return true;
   }
   if (h == "p2i") {

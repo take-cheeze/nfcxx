@@ -85,6 +85,17 @@ struct LowerOptions {
   // --native-owners=FILE: every class or module name the natives' C sources mention, so no other class has a native method.
   // RECV_GUARD then binds a name natives define too (`size`) for the classes that are not listed.
   std::vector<std::string> native_owners;
+  // --native-names=FILE: every method name the natives' C sources spell, and every instance variable (with its @) they may
+  // store. TYPE_FLOW needs it in a program with natives: a method the list has may get any argument, an ivar any value.
+  std::set<std::string> native_names;
+  bool native_names_given = false;
+  // --type-flow-in=SCOPE (repeatable): the modules and classes whose instances and methods no code but this program's uses (no
+  // native, no other image, no Marshal.load), with everything nested in them. TYPE_FLOW covers these only; a program with
+  // natives has none without it, any other program has it everywhere.
+  std::vector<std::string> type_flow_in;
+  // --type-flow-apart=SCOPE (repeatable): modules and classes of this program whose code never holds an object of those scopes (it
+  // may name their modules), so its calls on a value nothing is known of are none of theirs.
+  std::vector<std::string> type_flow_apart;
   // mrbgem layers (mrb_gems.hpp): the gems of the program's mruby build. gems_set: only the gems in gems (and their
   // dependencies); without_gems: gems taken out (and the gems that depend on them). The builtins and classes of a gem that
   // is out are not there for the program: a call of one is NoMethodError, a constant of one NameError. Default: every gem.
@@ -131,15 +142,9 @@ struct LowerOptions {
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
   // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On by default; --no-call-facts disables it.
   bool call_facts = true;
-  // Parameter facts (on by default; --no-param-facts turns them off): what every call of a method's name in the program passes
-  // for a parameter, or an attribute writer's calls assign (param_facts_open, class_pools_prepare). Closed world only.
-  bool param_facts = true;
-  // FAST_ENTRY (on by default; --no-fast-entry turns it off): a small method with no writes and no calls starts with its body
-  // on the argument words, with no frame, and takes the method's own code from its start when a test fails (fast_entry_ir).
-  bool fast_entry = true;
-  // Element facts (on by default; --no-elem-facts turns them off): the class of what an Array the program makes holds
-  // (elem_scan, class_pools_prepare). They need the parameter facts.
-  bool elem_facts = true;
+  // TYPE_FLOW (mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the whole program. On by
+  // default; --no-type-flow disables it.
+  bool type_flow = true;
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;
@@ -220,6 +225,15 @@ struct LowerOptions {
   bool sym_ids = true;
   bool strip_symtab = true;
   bool no_sym_names = true;
+  // --literal-respond-to: the program gives respond_to? only names it wrote, whose strings the table keeps, so a name that is no
+  // literal there does not make it keep every method's name. The runtime refuses any other name (MRBBC_RESPOND_WRITTEN).
+  bool literal_respond_to = false;
+  // --no-private-names: a private or protected method keeps no string for its name, so the NoMethodError of a call that may not
+  // reach it shows <sym> in its place.
+  bool private_names = true;
+  // --no-enumerable-mixin: a class of the program that includes Enumerable gets no methods from it (a call by one of their names
+  // is the NoMethodError of an undefined method); it takes the code of mrbbc_enum_wrap out of every such call.
+  bool enumerable_mixin = true;
   // --prune-uncalled: the bodies of the methods whose name nothing can call are left out (prune_uncalled_bodies in
   // mrb_lower.cpp says when that is sound). keep_names are names called from outside the program (the natives' mrb_funcall,
   // MRB_SYM, the runtime's calls by name); prune_strict also refuses to prune when a send-like call has a non-literal name.

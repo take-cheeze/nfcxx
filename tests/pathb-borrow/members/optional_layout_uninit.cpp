@@ -1,7 +1,7 @@
 // A plain member of an optional-holding struct that was never written is still an uninitialized read.
 // EXIT: 1
 // DIAG: uninitialized
-// ALL: 3
+// ALL: 1
 #include <cstring>
 #include <optional>
 #include <string>

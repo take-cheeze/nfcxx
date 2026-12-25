@@ -1,0 +1,1 @@
+A build on the Rust route starts up faster: the frontend is started before the driver's helpers, the compiler no longer sorts its unwind table at each run, it makes fewer trait lookups, and an edit's worker has the translator ready when the frontend ends. Each source keeps its own cache of library instances, so two programs that are built in turn do not drop each other's.

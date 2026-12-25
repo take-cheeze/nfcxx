@@ -2,6 +2,8 @@
 // ordered map here, so the declarations come out in the Ruby's order, and a key set twice keeps its first position.
 #include "module_decls.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <utility>
@@ -78,6 +80,7 @@ struct Shared {
 struct Global {
   i128 size, align;
   std::optional<std::string> lit;
+  bool visible = false;
 };
 struct Const {
   std::string ptype, lit;
@@ -90,7 +93,74 @@ struct ByteInitSrc {
   i128 align, size;
 };
 
+// The initial bytes of a device variable: "{b0,...}", or nullopt when they are all zero. Bytes that no part of the
+// initializer covers (padding) are zero.
+std::optional<std::string> device_var_init(const Node *init, const std::string &name, i128 size, const std::vector<Node> &forms) {
+  std::vector<unsigned> bytes(static_cast<size_t>(size), 0);
+  auto bad = [&](const char *why) { return Refused("device variable " + name + ": " + why); };
+  for (size_t i = 1; i < (init ? len(init) : 0); i++) {
+    const Node *f = at(init, i);
+    if (head_is(f, "zero")) continue;
+    const i128 off = as_int(at(f, 1));
+    if (head_is(f, "bytes") && len(f) == 4 && at(f, 3)->kind == Node::Sym) {
+      const i128 cnt = as_int(at(f, 2));
+      if (off < 0 || cnt < 0 || off + cnt > size) throw bad("initializer out of its object");
+      for (const Node &d : forms)
+        if (head_is(&d, "data") && name_of(at(&d, 1)) == at(f, 3)->text) {
+          const std::string text = name_of(at(at(&d, 3), 1));
+          for (size_t k = 0; k < text.size() && static_cast<i128>(k) < cnt; k++)
+            bytes[static_cast<size_t>(off) + k] = static_cast<unsigned char>(text[k]);
+        }
+      continue;
+    }
+    if (head_is(f, "scalar") && len(f) == 4 && head_is(at(f, 3), "null")) continue;  // a null pointer: zero bytes
+    if (!head_is(f, "scalar") || len(f) != 4 || !head_is(at(f, 3), "const")) throw bad("its initializer is not a constant value");
+    const Ty t = parse_type(at(f, 2));
+    if (!(t.kind == "int" || t.kind == "float") || t.size > 8 || off < 0 || off + t.size > size) throw bad("an initializer of this type is not lowered");
+    const std::string text = name_of(at(at(f, 3), 2));
+    unsigned long long v;
+    if (t.kind == "float") {
+      const std::string lit = float_lit(text, t);  // 0f3F800000, 0d3FF0000000000000 or a decimal
+      if (lit.rfind("0f", 0) == 0 || lit.rfind("0d", 0) == 0) {
+        v = std::stoull(lit.substr(2), nullptr, 16);
+      } else if (t.size == 4) {
+        const float x = std::strtof(text.c_str(), nullptr);
+        unsigned u;
+        std::memcpy(&u, &x, 4);
+        v = u;
+      } else {
+        const double x = std::strtod(text.c_str(), nullptr);
+        std::memcpy(&v, &x, 8);
+      }
+    } else if (t.is_bool) {
+      v = !text.empty() && (text.back() == '1' || text == "true");
+    } else {
+      v = static_cast<unsigned long long>(as_int(at(at(f, 3), 2)));
+    }
+    for (int k = 0; k < t.size; k++) bytes[static_cast<size_t>(off + k)] = (v >> (8 * k)) & 0xff;
+  }
+  bool zero = true;
+  std::string body = "{";
+  for (size_t i = 0; i < bytes.size(); i++) {
+    zero = zero && bytes[i] == 0;
+    body += (i ? "," : "") + std::to_string(bytes[i]);
+  }
+  if (zero) return std::nullopt;
+  return body + "}";
+}
+
 }  // namespace
+
+std::set<std::string> g_device_vars;
+
+// A __constant__ variable: the CUDA rewriter gives it this section
+bool constant_variable(const Node &global) {
+  for (int i = 3; i < len(&global); i++) {
+    const Node *x = at(&global, i);
+    if (head_is(x, "section") && at(x, 1) && at(x, 1)->text == ".nv.constant") return true;
+  }
+  return false;
+}
 
 DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms) {
   OMap<Shared> shared;
@@ -137,6 +207,12 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
         externs.set(name, true);
         continue;
       }
+      if (g_device_vars.count(name)) {
+        const auto lit = device_var_init(init, name, size, forms);
+        if (constant_variable(f)) consts.set(name, Const{"b8", lit.value_or(std::string()), align, size, size});
+        else globals.set(name, Global{size, align, lit, true});
+        continue;
+      }
       // A constant with a value: a typed .const symbol with its value (scalar_const_init).
       if (head_is(ty, "const")) {
         if (auto c = scalar_const_init(init, name, size)) {
@@ -166,7 +242,7 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
           consts.set(name, Const{"b8", bi->body, align, size, size});
           continue;
         }
-        globals.set(name, Global{size, align, bi->body});
+        globals.set(name, Global{size, align, bi->body, false});
         continue;
       }
       // a zero initializer: the zero form, or explicit zero scalars covering the object
@@ -178,7 +254,7 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
       if (linkage == "static" || (linkage == "weak" && name.rfind("_ZZ", 0) == 0)) {
         shared.set(name, Shared{size, align});
       } else {
-        globals.set(name, Global{size, align, std::nullopt});
+        globals.set(name, Global{size, align, std::nullopt, false});
       }
     } else {
       throw Refused("top-level form " + (h ? *h : form_text(f)));
@@ -215,6 +291,7 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
     if (it->second != s.first) alias[s.first] = it->second;
   }
   for (const auto &c : consts.items) {
+    if (g_device_vars.count(c.first)) continue;  // an object of its own, which the host writes
     std::string key = c.second.ptype + "|" + (c.second.count ? i128_text(*c.second.count) : "") + "|" +
                       i128_text(c.second.align) + "|" + c.second.lit;
     auto it = first_const.emplace(key, c.first).first;
@@ -259,7 +336,8 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
     d.sym = ptx_sym(g.first);
     d.bytes = 0;
     std::string init = g.second.lit ? " = " + *g.second.lit : "";
-    d.line = ".global .align " + i128_text(data_align(g.second.align, g.second.size)) + " .b8 " + d.sym + "[" + i128_text(g.second.size) + "]" +
+    d.visible = g.second.visible;
+    d.line = std::string(d.visible ? ".visible " : "") + ".global .align " + i128_text(data_align(g.second.align, g.second.size)) + " .b8 " + d.sym + "[" + i128_text(g.second.size) + "]" +
              init + ";";
     out.items.push_back(std::move(d));
   }
@@ -270,7 +348,10 @@ DataDecls collect_data_decls(const std::vector<Node> &forms, ModuleSymbols *syms
     d.sym = ptx_sym(c.first);
     d.bytes = static_cast<size_t>(c.second.size);
     std::string dims = c.second.count ? "[" + i128_text(*c.second.count) + "]" : "";
-    d.line = ".const .align " + i128_text(data_align(c.second.align, c.second.size)) + " ." + c.second.ptype + " " + d.sym + dims + " = " +
+    d.visible = g_device_vars.count(c.first) != 0;
+    d.line = std::string(d.visible ? ".visible " : "") + ".const .align " +
+             i128_text(data_align(c.second.align, c.second.size)) + " ." + c.second.ptype + " " + d.sym + dims +
+             (c.second.lit.empty() ? "" : " = ") +
              c.second.lit + ";";
     out.items.push_back(std::move(d));
   }

@@ -1,0 +1,1 @@
+- mrbbc: a send to a value the type facts give as nil or of one kind tests for nil once and then calls as the kind alone does (`NIL_SPLIT`), in place of a lookup.

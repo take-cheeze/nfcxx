@@ -71,8 +71,7 @@ module MrbbcWorldImage
 
     dump = MrbbcWorldDump
     lower = dump.lower_tool
-    # (--no-fast-entry: the entry's start is seen only when the method itself is called, not its fast code)
-    flags = ['--no-symtab', '--no-closed-consts', '--no-static-const', '--no-fast-entry', *dump.gem_flags(gems, without)]
+    flags = ['--no-symtab', '--no-closed-consts', '--no-static-const', *dump.gem_flags(gems, without)]
     work = "#{out}.work"
     FileUtils.mkdir_p(work)
     rite = File.join(work, 'program.rite')

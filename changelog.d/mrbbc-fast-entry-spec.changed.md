@@ -1,1 +1,0 @@
-- The fast start of compiled Ruby methods also covers the entries specialized by argument types.

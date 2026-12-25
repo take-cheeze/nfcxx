@@ -1,4 +1,4 @@
-# The driver's compiled helpers: some of its Ruby pieces also build as native executables through mrbbc -> Path B -> QBE
+# The driver's compiled helpers: some of its Ruby pieces also build as native executables through mrbbc -> Path B -> tools/pathb-cg
 # (scripts/setup-mrbbc-scripts.rb, into build/mrbbc-scripts; scripts/setup-mrbbc-scripts.sh, which setup-qbe.sh runs, builds
 # them when the prerequisites are there). The driver runs such an executable in place of its in-process Ruby when it is built
 # and fresh; otherwise it keeps the Ruby, so a checkout that never built them behaves as before. The launchers
@@ -8,7 +8,7 @@
 # Fresh means: the executable has a stamp, NAME.stamp next to it, that the build wrote, and no file the stamp lists is newer
 # than the executable or gone. The stamp lists every input of the build: the helper's sources, the compiler's Ruby files that
 # the build actually loaded (bc2cpp, mrbc_rb, script_world, pathb-qbe-emit.rb, this file and the setup script), the runtime's
-# C files, the QBE and mrbbc_lower executables it ran, the mrbbc_lower sources, the Onigmo archive and Gemfile.lock. So an edit
+# C files, the code generator (scripts/mrbbc-codegen, tools/pathb-cg and QBE) and the mrbbc_lower executable it ran, the mrbbc_lower sources, the Onigmo archive and Gemfile.lock. So an edit
 # to the compiler, a rebuilt QBE or a new registry entry makes the helpers stale, and the check stats only the 50-odd files a
 # build reads (not the whole bc2cpp tree), which keeps it cheap on the driver's hot path. The stamp also carries a digest of
 # those files' contents and of the build's settings: the setup script compares it to skip a rebuild whose inputs are the same
@@ -36,13 +36,14 @@ module NfcxxMrbbc
   # (its Ruby loader). status: true when the entry's last expression is the process status (MRBBC_RETURN_STATUS). script: the
   # Ruby script the driver would otherwise run as a subprocess (NfcxxBody#script_cmd), or nil for a helper the driver calls
   # in-process. For a helper with a large heap (NfcxxMrbbcBuild.runtime): gc_growth: N, a collection once N percent of the live
-  # bytes were allocated instead of 300; small_values: true, values of 4 bytes where the runtime has them.
+  # bytes were allocated instead of 300; gc_first: N, none before N MiB were allocated instead of 16 (for a helper that mostly
+  # ends before it would need one: the memory goes with the process); small_values: true, values of 4 bytes where the runtime has them.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
-    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :small_values
+    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :small_values
 
-    def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, small_values: false)
+    def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, gc_first: nil, small_values: false)
       @name = name
       @var = var
       @build = build
@@ -50,6 +51,7 @@ module NfcxxMrbbc
       @status = status
       @script = script
       @gc_growth = gc_growth
+      @gc_first = gc_first
       @small_values = small_values
     end
   end
@@ -137,17 +139,23 @@ module NfcxxMrbbc
     # converter, the e-graph pass and the QBE emitter, then QBE. Built from its libraries in load order and the script itself.
     # pathb-cc.rb runs the executable for an IR of up to NFCXX_SSA_BUILD_MRBBC_MAX bytes (default 16 MiB; the same note).
     # More frequent collections cost it too much: its live data is the whole module.
-    Helper.new(name: "pathb-ssa-build", var: "NFCXX_PATHB_SSA_BUILD_BACKEND", gc_growth: 150,
+    Helper.new(name: "pathb-ssa-build", var: "NFCXX_PATHB_SSA_BUILD_BACKEND", gc_growth: 150, gc_first: 64,
                build: %w[scripts/pathb-ssa.rb scripts/pathb-nothrow.rb scripts/pathb-egraph.rb scripts/pathb-ssa-qbe.rb
                          scripts/pathb-a64-thunks.rb scripts/pathb-x87-thunks.rb scripts/pathb-ssa-split.rb
                          scripts/pathb-ssa-build],
                stale: [], status: false, script: "pathb-ssa-build"),
+    # the Ruby parts of "nfcxx nix" (docs/notes/nix.md), which build/nfcnix starts through scripts/nfcxx-nix-helper
+    Helper.new(name: "nfcxx-nix-helper", var: "NFCXX_NIX_BACKEND",
+               build: %w[scripts/nfcxx-nix-host.rb scripts/nfcxx-nix-profile.rb scripts/nfcxx-nix-develop.rb
+                         scripts/nfcxx-nix-ref.rb scripts/nfcxx-nix-git.rb scripts/nfcxx-nix-hg.rb scripts/nfcxx-nix-registry.rb
+                         scripts/nfcxx-nix-fetch.rb scripts/nfcxx-nix-lock.rb scripts/nfcxx-nix-helper.rb],
+               stale: [], status: false, script: "nfcxx-nix-helper.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 
-  # Further scripts with a native build that the driver does not run: scripts/mrb.rb runs one in place of CRuby
+  # Further scripts with a native build that are not helpers of the driver (but see DRIVER_SCRIPTS): scripts/mrb.rb runs one in place of CRuby
   # when the script it is given is this checkout's own file and the build is fresh (NFCXX_MRB_BACKEND, below). Built on
-  # request (scripts/setup-mrbbc-scripts.rb --script=NAME or --mrb-scripts), not by --all; each is on
+  # request (scripts/setup-mrbbc-scripts.rb --script=NAME or --mrb-scripts), not by --all but for DRIVER_SCRIPTS; each is on
   # tests/bc2cpp/worlds-mrbbc.list (its build matches CRuby) and tests/mrb-mrbbc checks it through mrb.rb. pathb-qbe-emit.rb
   # and pathb-ir-opt.rb are HELPER_LIST's. pathb-ssa.rb is a library as well (other scripts require it), and its
   # `if $0 == __FILE__` main does not run in a native build: it is built with an entry of its own, scripts/pathb-ssa-main.rb.
@@ -161,16 +169,19 @@ module NfcxxMrbbc
                stale: [], status: true, script: "pathb-ssa.rb"),
   ]).freeze
 
+  # Those of them that the driver runs through scripts/mrb.rb, which --all builds with its helpers: -fborrowck's checker.
+  DRIVER_SCRIPTS = %w[pathb-borrowck].freeze
+
   # Multi-file opt-in native builds (setup-mrbbc-scripts.rb --script=NAME) that are not part of --all or MRB_SCRIPT_LIST
   # (which tests/mrb-mrbbc checks for single-file scripts listed on worlds-mrbbc.list).
   OPT_IN_SCRIPT_LIST = [
     Helper.new(name: "monomir-to-pathb", var: "NFCXX_MONOMIR_TO_PATHB_BACKEND",
-               build: %w[scripts/monomir-no-cache.rb scripts/monomir-std.rb scripts/monomir-scalarize.rb
+               build: %w[scripts/monomir-no-cache.rb scripts/monomir-function-cache.rb scripts/monomir-parallel.rb scripts/monomir-recursive.rb scripts/monomir-std.rb scripts/monomir-iter.rb scripts/monomir-scalarize.rb
                          scripts/monomir-loops.rb scripts/monomir-inline.rb scripts/monomir-drops.rb
                          scripts/monomir-alloc.rb scripts/monomir-offset.rb scripts/monomir-vector.rb
-                         scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb
+                         scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb scripts/monomir-asm.rb
                          scripts/monomir-to-pathb.rb],
-               stale: [], status: false, script: "monomir-to-pathb.rb"),
+               stale: [], status: false, script: "monomir-to-pathb.rb", gc_first: 128),
   ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze

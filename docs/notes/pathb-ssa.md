@@ -34,6 +34,23 @@ listing the slots that were removed. Slots that stay in memory keep their `(slot
 - **Uninitialized reads** of a promoted slot or variable yield zero (`(const T 0)`, `(null T)` for pointers). The IR
   leaves them unspecified (stage 2, item 7), so zero is one allowed choice. Float zero is printed as `0`, which the
   e-graph and the interpreter read as a float literal of that type.
+- **A declaration starts a new value.** `(life-start $"x")` gives a promoted `x` a new, unspecified value (zero, as above).
+  The front end writes it where a scalar with no initializer is declared (`NFCXX_IR_FRESH=1`, which `scripts/pathb-cc.rb`
+  sets; `ir_decl_fresh`), since C makes the object's value indeterminate each time its declaration is reached (C11 6.2.4p6).
+  Without it a variable that a loop's body sets on some paths is carried around the loop: Lua's `luaV_execute` had 29
+  such doubles at the head of its loop beside the 5 values it needs, and moved them all in every bytecode. Not written for a
+  volatile, an aggregate or an array, nor with AddressSanitizer or safe pointers.
+- **Jump threading** (`thread_jumps`), before the variables are renamed. An arm that sets a variable to a constant and jumps
+  to a block where that decides the test (`a && b`; a macro that says whether it set its result) jumps to the decided
+  target, with a copy of the at most 4 statements it passes. A loop's head is never passed, so a loop keeps its one entry.
+  Not in a function that calls `setjmp`.
+- **Truth values are tested once** (`retested_bools`): `(ne long (iconv long B) 0)`, which `__builtin_expect` leaves, is `B`.
+- **Null checks that cannot fail go** (`checked_pointers`): of a pointer that a dominating check covers, of an address made
+  from such a pointer, of a pointer plus a constant other than 0 (a null pointer plus 16 is not null: the check that can
+  fail is on the pointer), and of a phi that only such values reach. The check of an unchecked pointer plus an index stays.
+- **`goto *table[op]` switches on `op`** (`direct_dispatch`): where every way to the switch loads the label's number from the
+  same constant table, the switch has the table's indexes for cases, and the load goes. Not where the ways use different
+  tables, the table can change, or the switch has a label that the table does not.
 - **Structured interpretation is partial.** `--run` interprets integer, float and scalar pointer code (objects at addresses; `offset`, `index`, `addr`, `bounds`, `nonnull`); `goto`, calls, by-value aggregates and `static`/`weak` report
   `structured=unsupported`. A `case` or `default` marker is interpreted only at block level in the switch body (inside
   nested `block`s); a marker inside an `if` or a loop reports `structured=unsupported`, while the SSA form converts it.
@@ -56,6 +73,5 @@ with a switch (`_Z8classifyi`, `_ZN31_INTERNAL_13_bitfield2_cpp_main2swE3Neg`,
 - Only the opt-in SSA-to-QBE build reads the SSA (`scripts/pathb-ssa-qbe.rb`, via `scripts/pathb-ssa-build`). The flat QBE
   emitter (`scripts/pathb-qbe-emit.rb`) relies on QBE's own promotion, so its output does not change. PTX, WebAssembly and
   WGSL emitters need structured control flow; they need a structurizer first.
-- Dead phi cycles (a phi used only by itself) are kept.
 - Verification checks structure, not meaning. Meaning is checked only by `--run` on the hand-written cases in
   `tests/pathb-ssa/cases/`.

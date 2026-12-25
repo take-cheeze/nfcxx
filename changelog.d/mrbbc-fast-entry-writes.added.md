@@ -1,1 +1,0 @@
-- The fast start of small compiled Ruby methods now covers methods that write (an instance variable, a writer on another object, an array item): each write is logged and undone if the method has to fall back. It also uses the classes and integers the compiler has proved, to skip checks. The RPG Maker 2000 simulator runs 9 % more battles per second with gcc and 15 % more with QBE.

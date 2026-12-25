@@ -40,7 +40,7 @@ else
 fi
 # 1c. The device units of a macro named only in a launch's template arguments, and of a launch whose template arguments
 # are block-local constants, keep the macro and name the values in the wrapper.
-for c in macro_wrapper local_targs launch_macro_body using_namespace define_header_skip static_kernel_enum host_member_drop bf16_class launch_bounds; do
+for c in kernel_names macro_wrapper local_targs launch_macro_body using_namespace define_header_skip static_kernel_enum host_member_drop bf16_class launch_bounds; do
   if "$root/build/cuda-rewrite" --device "rewrite/$c.cu" > "$out/$c.device.cpp" \
      && diff -u "rewrite/$c.device.expected.cpp" "$out/$c.device.cpp"; then
     echo "device unit $c: ok"
@@ -196,5 +196,7 @@ fi
 # 7. Signed arithmetic that does not overflow (NFCXX_CUDA_NSW): results with and without it, the 64-bit row addresses, and
 # a bounds check that still traps (tests/cuda/nsw/run.sh).
 "$root/tests/cuda/nsw/run.sh" || fail=1
+# Small structs in registers: the host's results, and no stack frame (tests/cuda/structs/run.sh).
+"$root/tests/cuda/structs/run.sh" || fail=1
 
 exit $fail

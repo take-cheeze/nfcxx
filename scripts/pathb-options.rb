@@ -41,6 +41,16 @@ module PathbOptions
     true
   end
 
+  # EDG's options for a driver standard: --c++NN is strict (__STRICT_ANSI__), and --gnu++NN (-std=gnu++NN) is it with GNU's extensions
+  def edg_std(std)
+    std.start_with?("--gnu") ? ["--c#{std.delete_prefix("--gnu")}", "--no_strict_gnu"] : [std]
+  end
+
+  # EDG defines __STRICT_ANSI__ for a strict standard on Linux only; on macOS the driver does, as clang under -std=c++NN
+  def strict_ansi(std, darwin)
+    darwin && !std.start_with?("--gnu") ? ["-D__STRICT_ANSI__=1"] : []
+  end
+
   # the options of DIAG that a C input compiled by gcc (the gcc back end's) needs to have the C++ side's layout
   def c_options(diag)
     diag.filter_map do |d|
@@ -53,6 +63,9 @@ module PathbOptions
   STACK_PROTECTOR = { "-fstack-protector" => "strong", "-fstack-protector-strong" => "strong", "-fstack-protector-all" => "all",
                       "-fno-stack-protector" => nil }.freeze
   AUTO_INIT = %w[-ftrivial-auto-var-init=zero -ftrivial-auto-var-init=pattern -ftrivial-auto-var-init=uninitialized].freeze
+
+  # whether plain char is signed (without one: the ABI's choice, unsigned on arm64 Linux; scripts/pathb-cc.rb)
+  CHAR_SIGN = %w[-fsigned-char -funsigned-char -fno-signed-char -fno-unsigned-char].freeze
 
   def stack_protector_host?
     `uname -s`.chomp == "Linux" && %w[x86_64 aarch64].include?(`uname -m`.chomp)
@@ -85,8 +98,13 @@ module PathbOptions
     out << "--stack-protector=#{STACK_PROTECTOR[guard]}" if guard && STACK_PROTECTOR[guard] && stack_protector_host?
     init = options.reverse.find { |x| AUTO_INIT.include?(x) }
     out << init if init
+    sign = options.reverse.find { |x| CHAR_SIGN.include?(x) }
+    out << sign if sign
     trapv = options.reverse.find { |x| x == "-ftrapv" || x == "-fno-trapv" }
     out << "--overflow=trap" if trapv == "-ftrapv"
+    # a program for a machine where page 0 can be mapped: the null checks stay tests, not faults (pathb-cc.rb)
+    nulls = options.reverse.find { |x| x == "-fno-delete-null-pointer-checks" || x == "-fdelete-null-pointer-checks" }
+    out << "--no-null-faults" if nulls == "-fno-delete-null-pointer-checks"
     out << "--openmp" if openmp?(options)
     sibling = options.reverse.find { |x| x.end_with?("optimize-sibling-calls") }
     out << "--no-sibling-calls" if sibling == "-fno-optimize-sibling-calls"
@@ -128,7 +146,7 @@ module PathbOptions
   def verdict(option)
     return :ok unless option.start_with?("-f") || option.start_with?("--")
     return :refuse if match?(REFUSED, option)
-    return :ok if AUTO_INIT.include?(option)
+    return :ok if AUTO_INIT.include?(option) || CHAR_SIGN.include?(option)
     return option == "-fno-stack-protector" || stack_protector_host? ? :ok : :ignored if STACK_PROTECTOR.key?(option)
     return :ok if match?(OK, option) || (option == "-fopenmp" && stack_protector_host?)
 

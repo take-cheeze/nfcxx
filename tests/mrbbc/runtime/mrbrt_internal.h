@@ -261,9 +261,10 @@ typedef struct MForeign { const void *domain; void *data; void (*release)(void *
  * (group 0 is the whole match). */
 /* shared: re is the pattern cache's (regex_compile), not this object's to free */
 typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; int shared; } MRegex;
-/* names: the pattern's named groups as they matched, "name\0" then the group's number in decimal and "\0" for each, an
- * empty name last; NULL when the pattern names none (match_names). MatchData#[] of a Symbol or a String reads it. */
-typedef struct MMatch { MV str; long n; long *pos; char *names; } MMatch;
+/* re: the Regexp of the match (nil for a String pattern's). names: the pattern's named groups as they matched, "name\0" then the
+ * group's number in decimal and "\0" for each, an empty name last; NULL when the pattern names none (match_names). MatchData#[] of a
+ * Symbol or a String reads it. */
+typedef struct MMatch { MV str; MV re; long n; long *pos; char *names; } MMatch;
 typedef struct MRange { MV first, last; int exclude; } MRange;
 /* A Complex (the tag MRBBC_CPX): its real and imaginary parts, each an Integer or a Float; frozen, as CRuby's. */
 typedef struct MCpx { MV re, im; } MCpx;
@@ -389,6 +390,7 @@ enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_E
 typedef struct EnumWalk EnumWalk;
 struct EnumWalk {
   int (*fn)(EnumWalk *w, const MV *item);
+  const MV *ret; /* the block's value for the producer (`map.with_index { }`: map collects it), NULL for nil; a rooted value */
   void *ctx;
   MV home; /* the identity of the break (a GC frame of no roots has it as its base) */
   int stopped;
@@ -421,6 +423,7 @@ typedef struct MHash {
     unsigned ident : 1; /* compare_by_identity: the keys are compared by identity, not by eql? */
     unsigned idx_off : 1;
     unsigned idx32 : 1;
+    unsigned r2k : 1; /* the keywords of a call of a ruby2_keywords method: a splat call passes it as keywords */
   } fl;
 } MHash;
 
@@ -580,11 +583,15 @@ typedef struct MClassX {
   /* a copy of Kernel (`::Kernel.dup`, delegate.rb's idiom): a module of the builtin Kernel's methods, which a class that includes it
    * answers (kcopy_included), whichever of them the program's class_eval undefs */
   uint8_t kcopy;
+  uint8_t ext_only;         /* the singleton class an extended Array has as its class (extend_ary): Object#class gives its superclass */
   /* the modules `singleton_class.prepend` put in front of this class's own singleton methods (mrbbc_prepend_singleton), in
    * the order they were added: the last is the first in the lookup of the class's class methods */
   struct MClass **spres;
   long nspre;
   MIvar *ivars;         /* its own instance variables (@x in a class method or body) and class variables */
+  /* the names autoload(name, path) gave it (mrbbc_autoload_note): priv is private_constant's, for the constant when it is set */
+  struct MConst *autoloads;
+  struct MClass *modcls; /* a module made by a program's subclass of Module (`class Mod < Module`): that class, else NULL */
 } MClassX;
 
 typedef struct MClass {
@@ -608,6 +615,7 @@ typedef struct MClass {
   uint8_t ivl_rom : 1;          /* ivl is const two-byte symbol indexes (see ivl) */
   uint8_t registered : 1;       /* linked into the class registry (register_class) */
   uint8_t gone : 1;             /* remove_const took its constant: no lookup by name finds it (class_remove) */
+  uint8_t kwinit : 2;           /* Struct.new's keyword_init: 0 not given (or nil), 1 true, 2 false */
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* IVAR_DIRECT: the number the lowering gave the class's static layout (mrbbc_ivl_family), 0 for a class without one: the
@@ -669,7 +677,9 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
        BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
        BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL, BC_ENUMERATOR,
-       BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_STOP_ITERATION, BC_COUNT };
+       BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_STOP_ITERATION, BC_SIGNAL_EXCEPTION, BC_INTERRUPT,
+       BC_CLOSED_QUEUE_ERROR,
+       BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
@@ -808,6 +818,15 @@ static inline int is_ary(const MV *v) {
   return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_ARY;
 #endif
 }
+/* tag_of(v) == MRBBC_HASH, as is_str */
+static inline int is_hash(const MV *v) {
+#if MRBBC_VALUE == 16
+  return v->tag == MRBBC_HASH;
+#else
+  MRBBC_WORD w = v->w;
+  return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_HASH;
+#endif
+}
 /* whether a and b are both Integers held in the value itself (no boxed one): int_of reads them without a load */
 static inline int both_small_int(const MV *a, const MV *b) {
 #if MRBBC_VALUE == 16
@@ -903,6 +922,8 @@ RT_SHARED void check_mutable(const MV *v);
 RT_SHARED const char *class_name(const MV *v);
 RT_SHARED void cmp_fail(const MV *a, const MV *b);
 RT_SHARED int compare_result(int op, int c);
+RT_SHARED const MV *conv_arg(const MV *v, int tag);
+RT_SHARED int conv_obj(MV *out, const MV *v, const char *m, int tag, const char *cls);
 RT_SHARED void count_set(unsigned char table[256], const MStr *set);
 RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b);
 RT_SHARED void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);
@@ -957,6 +978,10 @@ RT_SHARED MV time_from_ns(int64_t sec, int32_t nsec);
 RT_SHARED void time_binop(int op, MV *dst, const MV *a, const MV *b);
 RT_SHARED int time_class_p(const MV *v);
 RT_SHARED int time_eq_values(const MV *a, const MV *b);
+#if !defined(MRBBC_USED_TIME) || MRBBC_USED_TIME
+RT_SHARED void time_ratio(MV *dst, int64_t sec, int32_t nsec, double fd);
+RT_SHARED int time_of_ratio(const MV *v, int64_t scale, int64_t *sec, int32_t *nsec, double *rest);
+#endif
 RT_SHARED void time_floor_ceil(MV *dst, const MV *recv, int mode);
 RT_SHARED uint64_t time_hash_code(const MV *v);
 RT_SHARED void time_init(const MV *obj, long argc, long kw);
@@ -966,6 +991,7 @@ RT_SHARED int time_responds(const char *name);
 RT_SHARED int time_send0(MV *dst, const MV *recv, int m);
 RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const char *name);
 RT_SHARED MV to_s_string(const MV *v);
+RT_SHARED int int_sqrt(MV *dst, const MV *recv, const char *name, const MV *n);
 RT_SHARED const char *type_text(const MV *v);
 RT_SHARED unsigned long utf8_codepoint(const char *p, long len);
 RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos);

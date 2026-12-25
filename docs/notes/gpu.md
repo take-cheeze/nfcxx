@@ -100,9 +100,53 @@ placeholders, and each device module is registered with the runtime.
 - **Device-wide CUB** (`cub::DeviceReduce::Sum`, `DeviceScan::InclusiveSum` for float and bf16, and the float/int
   `SortPairs` and `SortPairsDescending` of `DeviceRadixSort`, `DeviceSegmentedRadixSort` and `DeviceSegmentedSort`):
   the host shim `lib/cuda/host/cub/cub.cuh` forwards to `lib/cuda/cub/device.cu`, which `scripts/cuda-cub` builds with
-  the driver into `build/cuda-cub/<backend>/libnfcxx_cub.a`; a link that names `-lcudart` takes the archive. The sum and
-  the scan are one block; the sorts are a stable bottom-up merge sort on CUB's radix order of the keys. The other
+  the driver into `build/cuda-cub/<backend>/libnfcxx_cub.a`; a link that names `-lcudart` takes the archive. The float sum
+  and scan are one block; the sorts are a stable bottom-up merge sort on CUB's radix order of the keys. The other
   device-wide algorithms are declared only (a call fails at link time). `tests/cuda/launch/cub_device.cu`.
+  `DeviceScan::InclusiveSum` and `ExclusiveSum` of 4- and 8-byte integers, `DeviceSelect::Flagged` and `If` over a
+  `CountingInputIterator`, and `DeviceRadixSort::SortPairs` of unsigned keys (any bit range) with 4-byte values split the
+  input over up to 1024 blocks: a reduction per block, a scan of the totals, the output pass; the sort takes 4 bits a
+  pass. `DeviceSelect::If`'s predicate is the program's type, so its shim (`cub/device/device_select.cuh`) is inlined
+  into the unit. `tests/cuda/intrinsics/cub_device_int.cu`.
+- **InstantGS's kernels** ([jonggul2/InstantGS](https://github.com/jonggul2/InstantGS), 14 `.cu` files with
+  the viewer's): 13 compile, and **training runs with them** on an RTX 5050 (sm_120, `--backend=gcc`), with nvcc's object for
+  `radix_sort.cu`, which is refused: it instantiates CUB's internal onesweep agents. The viewer has not been run.
+
+  | scene | kernels | Gaussians | training | PSNR | SSIM |
+  | --- | --- | --- | --- | --- | --- |
+  | db/playroom | nvcc 12.9 | 677,705 | 1.6 s | 30.93 | 0.913 |
+  | db/playroom | nfcxx | 680,586 | 2.0 s (was 42.9 s) | 30.83 | 0.913 |
+  | tandt/truck | nvcc 12.9 | 984,876 | 3.4 s | 25.41 | 0.890 |
+  | tandt/truck | nfcxx | 982,688 | 4.3 s (was 85.8 s) | 25.39 | 0.889 |
+
+  The first times were 25 times nvcc's because the kernels' structs were in the stack frame, which nvcc has none of:
+  `renderCUDA`'s loop read and wrote local memory where nvcc has registers. The passes that keep them in registers are in
+  `docs/notes/pathb-ir-passes.md` ("Structs of device kernels in registers"); `tests/cuda/structs` has the forms. Playroom with
+  one file from nfcxx and the rest from nvcc (all nvcc: 1.6 s):
+
+  | file | before | now |
+  | --- | --- | --- |
+  | `forward.cu` | 32.1 s | 1.72 s |
+  | `backward.cu` | 7.3 s | 1.75 s |
+  | `storage_kernels.cu` | 5.4 s | 1.59 s |
+  | `backward_step.cu` | 2.85 s | 1.87 s |
+
+  What is left is mostly `forward.cu`'s `renderCUDA`, 0.42 s of kernel time against nvcc's 0.31 s, with no stack frame.
+  InstantGS launches through a header that its host `.cpp` files include too, compiled by another compiler: their
+  `cudaLaunchKernel`, `cudaGraphAddKernelNode`, `cudaGraphExecKernelNodeSetParams`, `cudaFuncGetAttributes` and
+  `cudaOccupancyMaxActiveBlocksPerMultiprocessor` get a host function's address, which the runtime does not know. The link
+  needed `-Wl,--wrap` of the five, with functions that look the kernel up in nfcxx's table; the driver does not do this.
+  What it took:
+  - A kernel in a namespace, or one that shares its name with another function, is `extern "C" __nfcxx_k_<ns>_<name>` in
+    the device unit. An anonymous namespace is an inline one there.
+  - A `__constant__` or `__device__` variable that the host writes is a `.visible` symbol, which `cudaMemcpyToSymbol`
+    finds (`docs/notes/cuda-lto.md`, "Device variables").
+  - Kernel template arguments that need the compiler (a `decltype`, a constant's member) take the two-pass route: the
+    host object's symbols name the instances. The host copy has no kernel or device-only bodies, as nvcc's has none.
+  - The front end prints every inline asm of a device unit as `ptx-asm`, and a bit-field access as shifts and masks
+    (`NFCXX_IR_DEVICE`, set by `scripts/pathb-dump.rb`).
+  - The emitter: `bool` results and indexes, `atom.*.u64`, warp masks and widths as given, calls that an inlined callee
+    makes, and struct arguments of one call checked each on its own.
 - **Arrays of class objects** (`tile a[2];` when the tile's default constructor converts floats to half2): the front
   end lowers them to `__cxa_vec_ctor` and the constructor zeroes with `memset`. The emitter lowers both: one direct call
   of the constructor per element (count and size constants, no destructor) and byte stores (`vec_ctor.cu`).
@@ -398,13 +442,23 @@ placeholders, and each device module is registered with the runtime.
   It follows them as it follows 'G', into the parameters of an inlined callee too. A pointer that may also hold another
   global address (an `if`'s merge with a written pointer) is plain 'G'. A store through an 'R' pointer stays `st.global`,
   though the source's promise makes such a store undefined. `tests/cuda/launch/restrict_nc.cu`.
+- **A scalar `half` operation is one f16 instruction**: `__hadd`, `__hsub`, `__hmul` (and the operators), `__hmax`,
+  `__hmin` and the compares `__hgt`, `__hlt`, `__hge`, `__hle`, `__heq`, `__hne` are `add.f16`, `setp.gt.f16` and so on
+  (`HALF_BUILTINS`), not a conversion to float and back. The results are the same bits (a NaN's payload aside); min and
+  max go through float before sm_80. Three things kept halves in integer code: a half's 32-bit register was masked again
+  at each copy (`FnCtx::canonical_`), a widened f16 result was narrowed again by its reader (`Fn::forward_halves`), and
+  stores of single lanes split a half2 into two fields (`merge_lane_stores` in pathb-ir-opt.rb for EDG's zeroing of a
+  member; `__half2_raw` now converts as a word). InstantGS's forward `renderCUDA`: 853 to 421 ms.
+  `tests/cuda/intrinsics/half_native.cu`.
 - **`half2` is one 32-bit word** (x in the low half). The prelude's half2 operations read and write the word
   (`__nfcxx_h2_bits`, `__nfcxx_h2_from_bits`: a 4-byte load and store of the object), never a lane: `__hadd2`,
   `__hsub2` and `__hmul2` (and the operators) are `__nfcxx_h2add`, `__nfcxx_h2sub` and `__nfcxx_h2mul`, which the
   emitter makes `add.f16x2`, `sub.f16x2` and `mul.f16x2` on the b32 register (`.rn` unless `--fmad=on`, so ptxas
   contracts `acc += v*u` into `HFMA2` as with nvcc's), `__hfma2` is `fma.rn.f16x2`, and `make_half2` and
-  `__float22half2_rn` are `cvt.rn.f16x2.f32` (two `cvt.rn.f16.f32` and a `mov.b32` before sm_80). A lane is a shift of
-  the word (`__half22float2`, `__low2half`, `__half2half2`). Every lane is rounded once, as the conversion to float, the
+  `__float22half2_rn` are `cvt.rn.f16x2.f32` (two `cvt.rn.f16.f32` and a `mov.b32` before sm_80). `__half2half2`
+  and `__half22float2` shift the word; `__low2half`, `__high2half` and `__halves2half2` are `__nfcxx_h2lane0`,
+  `__nfcxx_h2lane1` and `__nfcxx_h2pack`, moves between the b32 register and two b16 ones, which ptxas reads as the half
+  selectors (`.H0_H0`) of the f16 instructions. Every lane is rounded once, as the conversion to float, the
   float operation and the conversion back gave (exact for add, sub and mul); the AMD emitter makes them `<2 x half>`
   operations. The IR passes' scalar replacement then keeps each half2 as one `unsigned_int` field: with the lanes as
   two `unsigned_short` fields (the earlier prelude converted each lane to float and back) every operation was a pack
@@ -554,6 +608,8 @@ search does not cover the weak outcomes the paper's model admits. The paper's or
 Not done: scalar returns still use `.func (.reg .bNN %rv)` where nvcc uses `.param func_retval0`, so calls across nvcc-compiled
 PTX do not match at the ABI level (struct returns follow nvcc). The emitter still refuses the constructs named above (exit 3),
 and the interpreter has no floating point. Plain `<<<>>>` launches are parsed by EDG (`--cuda`; see "Launch path").
+
+Device code that spans several `.cu` files (`-flto`): `docs/notes/cuda-lto.md`.
 
 ## Kernel name obfuscation
 

@@ -80,21 +80,19 @@ jobs:
         id: key
         run: |
           echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
-          echo "toolchain=$(git rev-parse HEAD:3rd/edg)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$(git rev-parse HEAD:3rd/edg)-$(git rev-parse HEAD:3rd/qbe)-${{ hashFiles('scripts/setup-qbe.sh', 'scripts/qbe-*.patch') }}" >> "$GITHUB_OUTPUT"
           echo "host=$(gcc -dumpfullversion)-$(g++ -dumpfullversion)-ruby$(ruby -e 'print RUBY_VERSION')" >> "$GITHUB_OUTPUT"
           echo "go=$(go env GOVERSION 2>/dev/null)" >> "$GITHUB_OUTPUT"
 
-      # The nfcpoly interpreters (scripts/setup-poly-lua.sh, setup-poly-js.sh) for one back end. Their inputs are
-      # the scripts, the patches and the pins in them, the compiler (nfcxx, nfcc, be/, the runtime files of lib/ that the
+      # The nfcpoly Lua interpreter (scripts/setup-poly-lua.sh) for one back end. Its inputs are
+      # the script, the pin in it, the compiler (nfcxx, nfcc, be/, the runtime files of lib/ that the
       # driver adds) and the toolchain.
-      - name: Restore the nfcpoly interpreters
+      - name: Restore the nfcpoly Lua interpreter
         if: matrix.interp
         uses: actions/cache@v6
         with:
-          path: |
-            build/poly-lua/${{ matrix.backend }}
-            build/poly-js/${{ matrix.backend }}
-          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly-lua*', 'scripts/setup-poly-js*', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          path: build/poly-lua/${{ matrix.backend }}
+          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly-lua*', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # nfcpoly's Ruby engine (scripts/setup-poly-rb.sh: the mrbbc runtime, nfcast-rb and mrbbc_lower in a shared library built
       # by the host's cc and c++, one for both back ends). Its inputs are the script, the runtime, lib/ast/rb and the lowering.
@@ -131,7 +129,7 @@ jobs:
       # says the restored output is built from these inputs, so the restored files are touched to say so.
       - name: Mark the restored outputs as up to date
         run: |
-          for d in build/poly-rb/ build/poly-lua/*/ build/poly-js/*/ build/poly-go/; do
+          for d in build/poly-rb/ build/poly-lua/*/ build/poly-go/; do
             if [ -d "$d" ]; then find "$d" -type f -exec touch {} +; fi
           done
 
@@ -174,7 +172,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'lib/ast/rb/nfcast_rb_capi.h', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'lib/ast/rb/nfcast_rb_capi.h', 'lib/ast/js/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'tests/mrbbc/runtime/mruby_compat/**', 'tests/mrbbc/runtime/mrbrt.h', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'tools/qbe-as/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
 
       - name: Restore the AST front end
         if: matrix.ffi
@@ -292,7 +290,7 @@ jobs:
           # One leg: the two suites ran about 1 and 5 min, less than a leg's fixed cost each. The only required check is
           # build-and-test, so the leg names are free to change.
           # float-to-int checks the x87 helpers of be/nfcxx_ldrt.c, which exist only on x86-64, so it stays off this runner.
-          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism
+          - name: cases, freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism, -flto
             run: |
               # Path B: the default driver is Path B on every host (docs/notes/pathb-default.md).
               NFCXX_BACKEND=pathb tests/run.sh
@@ -300,6 +298,7 @@ jobs:
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
               tests/qbe-as/run.sh
+              tests/pathb-cg/cross.sh arm64
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -310,6 +309,7 @@ jobs:
               tests/c/cc-mode.sh
               tests/cxx-driver/run.sh
               tests/determinism/run.sh
+              tests/lto/run.sh   # -flto (docs/notes/pathb-lto.md, "arm64 Linux")
               # the profiler's machine probe: its arm64 loops, on hardware (docs/notes/profiler-model.md)
               tests/prof/machine.sh
     name: arm64 ${{ matrix.name }}
@@ -361,9 +361,11 @@ jobs:
         run: sccache --show-stats
 
   # macOS arm64, one job per back end (moved here from macos.yml; check names unchanged).
+  # On a pull request only when the change touches what is particular to macOS (scripts/ci-scope.rb, MACOS): hosted macOS
+  # runners are scarce. Every push to main and manual run has it.
   macos-suites:
     needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.macos == 'true'
     name: macOS arm64 (${{ matrix.backend }} backend)
     runs-on: macos-15
     strategy:
@@ -440,7 +442,7 @@ jobs:
         run: scripts/setup-pathb.sh
 
       # The freestanding suites (tests/lib, tests/target) run Path B on x86-64 and aarch64 Linux and arm64 macOS
-      # (docs/notes/freestanding.md); QBE is the code generator of Path B on every host.
+      # (docs/notes/freestanding.md). tools/pathb-cg is the code generator there, and QBE its fallback.
       - name: QBE
         if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
@@ -457,8 +459,11 @@ jobs:
           if [ "$NFCXX_BACKEND" = pathb ]; then
             # Freestanding programs take Path B on arm64 macOS too (docs/notes/freestanding.md, "Path B on macOS").
             tests/lib/run.sh
+            # Path B's own code generator (docs/notes/pathb-cg.md), its calling convention against clang's
+            tests/pathb-cg/cross.sh arm64_apple
             # tests/target only emits C (--emit-c): no back end runs there, so the backend does not change what is tested.
             NFCXX_BACKEND=gcc tests/target/run.sh
+            tests/lto/macos.sh   # -flto (docs/notes/pathb-lto.md, "macOS")
           else
             tests/lib/run.sh
             tests/target/run.sh
@@ -515,11 +520,13 @@ jobs:
     outputs:
       changed: ${{ steps.paths.outputs.changed }}
       full_ci: ${{ steps.paths.outputs.full_ci }}
+      macos: ${{ steps.paths.outputs.macos }}
       test_matrix: ${{ steps.paths.outputs.test_matrix }}
       mrbbc_matrix: ${{ steps.paths.outputs.mrbbc_matrix }}
       bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
       mrbbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrbbc == 'true' }}
       ocamlbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.ocamlbc == 'true' }}
+      mrustc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrustc == 'true' }}
     steps:
       # fetch-depth 0: the change check diffs against the base commit, which a shallow clone does not have.
       - uses: actions/checkout@v7
@@ -544,6 +551,36 @@ jobs:
             - "3rd/naraku"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
+            - "scripts/setup-qbe.sh"
+            - "scripts/qbe-*.patch"
+            - "3rd/qbe"
+            - "scripts/ci-scope.rb"
+            - "tests/ci/scope_check.rb"
+            - ".github/workflows/ci.yml"
+            # The Rust route (scripts/mrustc-monomir.sh): the pinned mrustc and its helpers, the translator, and the SSA step
+            # with its caches. (The emitters the helpers are compiled with have their own suites.)
+            mrustc:
+            - "tests/mrustc/**"
+            - "tests/mrustc-borrow/**"
+            - "tests/rb-migration/setup-fetch/**"
+            - "scripts/mrustc-*"
+            - "scripts/monomir-*"
+            - "scripts/setup-mrustc*"
+            - "scripts/ci/trim-mrustc.sh"
+            - "scripts/pathb-ssa*"
+            - "scripts/pathb-egraph.rb"
+            - "scripts/pathb-nothrow.rb"
+            - "scripts/pathb-a64-thunks.rb"
+            - "scripts/pathb-x87-thunks.rb"
+            - "scripts/pathb-function-cache.rb"
+            - "scripts/pathb-object-cache.rb"
+            - "scripts/pathb-asm-store.rb"
+            - "scripts/pathb-read-memo.rb"
+            - "scripts/pathb-borrowck.rb"
+            - "scripts/mrb.rb"
+            - "scripts/nfcxx-iseq-cache.rb"
+            - "scripts/nfcxx-mrbbc-fresh.sh"
+            - "scripts/nfcxx-mrbbc.rb"
             - "scripts/setup-qbe.sh"
             - "scripts/qbe-*.patch"
             - "3rd/qbe"
@@ -575,6 +612,7 @@ jobs:
             - "scripts/mrbbc-world-dump.rb"
             - "scripts/mrbbc-world-image.rb"
             - "scripts/mrbbc-used-builtins.rb"
+            - "scripts/mrbbc-runtime-names.rb"
             - "tests/bc2cpp/fetch.sh"
             - "bc2cpp/tools/script_world/mrbbc_build.rb"
             - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"
@@ -593,6 +631,10 @@ jobs:
             - "3rd/mruby-json"
             - "scripts/setup-qbe.sh"
             - "3rd/qbe"
+            # the code generator of the lowered programs
+            - "scripts/mrbbc-codegen"
+            - "scripts/pathb-cg.rb"
+            - "tools/pathb-cg/**"
             - "scripts/ci-scope.rb"
             - "tests/ci/scope_check.rb"
             - ".github/workflows/ci.yml"
@@ -620,7 +662,6 @@ jobs:
             - "tools/lua54bc/**"
             - "tools/squirrelbc/**"
             - "tools/mpy/**"
-            - "tools/quickjs/**"
             - "bc2cpp/**"
             - "tests/bc2cpp/**"
             - "tools/mrbbc/**"
@@ -750,11 +791,13 @@ jobs:
         if: github.event_name != 'schedule'
         run: ruby tests/ci/scope_check.rb
 
+      # A pull request's checkout is its merge into main, so HEAD^1 is the main it was merged into. pull_request.base.sha can be
+      # older than that: the diff would then count what others merged in between as this change (the borrowck-gate too).
       - name: Select CI coverage
         if: github.event_name != 'schedule'
         id: paths
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
           MRBBC_CROSS: ${{ steps.filter.outputs.mrbbc_cross }}
         run: ruby scripts/ci-scope.rb
 
@@ -787,9 +830,17 @@ jobs:
               ASAN_BACKEND=pathb tests/asan/run.sh
           - name: Path B stage 3 (IR to QBE translation validation) and hosted Path B (NFCXX_PATH=b)
             run: |
+              # tests/qbe-as and tests/pathb-cg run riscv64 programs with these, and skip them without
+              sudo apt-get install -y -q --no-install-recommends g++-riscv64-linux-gnu qemu-user
               tests/pathb-qbe/run.sh
               tests/pathb-eh-tables/run.sh --all
               tests/qbe-as/run.sh
+              tests/pathb-cg/run.sh
+              tests/pathb-cg/cross.sh arm64
+              tests/pathb-cg/cross.sh rv64
+              PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386
+              PATHB_CG_REQUIRE=1 PATHB_CG_FUZZ=100 tests/pathb-cg/cross.sh i386_regparm3
+              tests/pathb-cg/cross.sh arm64_apple
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
@@ -885,7 +936,7 @@ jobs:
       - name: Files to check
         id: files
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: |
           if [ -z "$BASE" ] || [ -z "${BASE//0/}" ]; then base=; else base=$BASE; fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
@@ -933,7 +984,7 @@ jobs:
     if: always() && github.event_name != 'schedule'
     needs: [test, arm-test, macos-suites, pathb-changes, pathb-test, borrowck-gate,
       mrbc-rb, mrbbc-worlds, mrbc-snapshot, bc2cpp-self-aot,
-      mrbbc, ocamlbc]
+      mrbbc, ocamlbc, mrustc]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -970,6 +1021,98 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
           JOBS_FILE: ${{ runner.temp }}/jobs.json
         run: ruby scripts/ci-scope.rb --gate
+
+  # The Rust route (docs/notes/mrustc-speed.md, mrustc-monomir.md): mrustc's monomorphised MIR through the translator, the SSA
+  # step and QBE, with the caches, the session and the compiled helpers (tests/mrustc/run-all.sh, about 3 minutes). It runs
+  # when a path of the mrustc filter changes, or on a manual run.
+  mrustc:
+    needs: pathb-changes
+    if: needs.pathb-changes.outputs.mrustc_changed == 'true'
+    runs-on: ubuntu-24.04
+    # about 6 minutes, and 15 more when the pinned mrustc has to be built
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Submodules (QBE and the regular expression engine of the compiled helpers)
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/naraku
+
+      # The compiled helpers are built by bc2cpp, which needs the Gemfile's Prism.
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
+      - name: Install the linkers and the libraries of mrustc and the helpers
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends mold lld zlib1g-dev libuv1-dev pkg-config
+
+      - name: Restore QBE
+        id: qbe
+        uses: actions/cache@v6
+        with:
+          path: build/qbe
+          key: qbe-${{ runner.os }}-${{ hashFiles('3rd/qbe', 'scripts/setup-qbe.sh', 'scripts/qbe-*.patch') }}
+
+      - name: Build QBE
+        if: steps.qbe.outputs.cache-hit != 'true'
+        run: scripts/setup-qbe.sh
+
+      # The compiler and the standard library that it compiles take minutes and gigabytes to build; what the suites use of
+      # them is about 70 MB. They depend on the pinned tree alone, which setup-mrustc.rb makes from the forks and the patches.
+      - name: Restore the pinned mrustc and its standard library
+        id: mrustc
+        uses: actions/cache/restore@v6
+        with:
+          path: build/mrustc
+          key: mrustc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-mrustc.rb', 'scripts/mrustc-source.rb', 'scripts/mrustc-*.patch', 'scripts/ci/trim-mrustc.sh') }}
+
+      - name: Build the pinned mrustc and its standard library
+        if: steps.mrustc.outputs.cache-hit != 'true'
+        run: |
+          scripts/setup-mrustc.sh > "$RUNNER_TEMP/mrustc.log" 2>&1 || { tail -60 "$RUNNER_TEMP/mrustc.log"; exit 1; }
+          scripts/ci/trim-mrustc.sh build/mrustc build/mrustc-trimmed
+          rm -rf build/mrustc
+          mv build/mrustc-trimmed build/mrustc
+
+      # Saved before the suites run: a failing suite does not build it again. The helpers below are not in it.
+      - name: Save the pinned mrustc and its standard library
+        if: steps.mrustc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/mrustc
+          key: ${{ steps.mrustc.outputs.cache-primary-key }}
+
+      # The session and snapshot compilers, linked from the restored objects (their sources are this checkout's, so they are not
+      # in the cache). setup-mrustc.sh finds the pinned tree built and makes only these.
+      - name: Link mrustc's helpers
+        run: |
+          find build/mrustc -type f -exec touch {} +
+          scripts/setup-mrustc.sh
+
+      # The SSA step from the test job's cache of the driver's compiled helpers when it has been saved (the same key and paths;
+      # restore only), else built here; the translator, which is not one of the driver's, is built here.
+      - name: Cache key of the driver's compiled helpers
+        id: mrbbc-key
+        run: echo "key=mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-$(ruby scripts/setup-mrbbc-scripts.rb --cache-key)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the driver's compiled helpers
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/mrbbc-scripts
+            build/mrbbc/mrbbc_lower
+            build/mrbbc/mrbbc_lower.stamp
+            build/mrbbc-naraku/naraku/include
+            build/mrbbc-naraku/naraku/build/libnaraku.a
+          key: ${{ steps.mrbbc-key.outputs.key }}
+
+      - name: Compiled SSA step and translator
+        run: bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-ssa-build --script=monomir-to-pathb
+
+      - name: Suites of the Rust route
+        run: tests/mrustc/run-all.sh
 
   # The OCaml front end (tools/ocamlbc, docs/notes/ocaml-pathb.md): ocamlc 4.14 bytecode lowered to Path B IR, emitted
   # through scripts/pathb-qbe-emit.rb and QBE, linked with OCaml's runtime (libcamlrun) and tools/ocamlbc/runtime, and
@@ -1249,7 +1392,15 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_gem_forms.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_scope.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_far_jumps.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_eval_templates.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_forwardable.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_split_requires.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_implicit_namespaces.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_deferred_files.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_autoload.rb
           bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_many_methods.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
@@ -1267,6 +1418,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_string_subclass.rb
           bundle exec ruby tests/bc2cpp/mrbbc_stringio.rb
           bundle exec ruby tests/bc2cpp/mrbbc_socket.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_host_io.rb
           bundle exec ruby tests/bc2cpp/mrbbc_qbe_stream.rb
           bundle exec ruby tests/bc2cpp/mrbbc_c_stream.rb
           bundle exec ruby tests/bc2cpp/mrbbc_many_symbols.rb

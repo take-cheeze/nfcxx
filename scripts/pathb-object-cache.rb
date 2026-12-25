@@ -11,6 +11,8 @@ class RustLeafCache
   SCALAR = /(?:[iu](?:8|16|32|64|size)|bool|f32|f64)/
   WORD = /\A(?:#{SCALAR}|var\d+|arg\d+|let|ASSIGN|BINOP|UNIOP|CAST|as|RETURN|DIVERGE|CALL|goto|else|GOTO|IF|wrapping_(?:mul|add|sub))\z/
 
+  def self.open(tmp) = new(tmp)
+
   def initialize(tmp)
     @tmp = tmp
     @keys = {}
@@ -74,7 +76,7 @@ module PathbObjectCache
 
   def assemble_split(il, file)
     return super unless RUBY_PLATFORM.include?("linux") && qbe_target == "amd64_sysv"
-    return super unless ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? && ($qbe_flags.empty? || $qbe_flags == ["-V"])
+    return super unless ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? && ($qbe_flags - ["-V", "-N"]).empty?
     return super if il.match?(/^# pathb-(?!weak |asm check$)/)
 
     local = il.scan(/^(?:thread )?(?:function (?:\S+ )?|data )\$([^\s(=]+)/).flatten.to_h { |n| [n, true] }

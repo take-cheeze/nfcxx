@@ -63,6 +63,10 @@ const RegInfo *FnCtx::promoted_slot(const Node &addr) const {
 // The move that copies a value of type ty between two registers. A narrow integer's register holds its canonical 32-bit
 // value, so it moves as 32 bits.
 static std::string field_mov(const Ty &ty) { return reg_class(ty) == "r" ? "mov.u32" : "mov." + ptx_type(ty); }
+// The move between a register of type ty and a promoted slot's of type slot: as bits when they are of two kinds.
+static std::string slot_mov(const Ty &ty, const Ty &slot) {
+  return reg_class(ty) == reg_class(slot) ? field_mov(ty) : type_size(ty) == 8 ? "mov.b64" : "mov.b32";
+}
 
 std::string FnCtx::token_value(const Node &x) const {
   if (x.kind == Node::Sym && x.sig == '$')
@@ -105,6 +109,10 @@ std::string FnCtx::token_rhs(const Node &v) const {
       carrier_slots.count(v.items[2].text)) {
     auto it = carrier_val.find(v.items[2].text);
     if (it == carrier_val.end()) throw BadIR("pointer slot " + v.items[2].text + " is loaded before it is stored");
+    // where the paths here do not agree on the token, every store so far must be of the same one (scan_aliases checked it)
+    if (auto k = slot_consts.find(v.items[2].text); k == slot_consts.end() || k->second.second != kCarrierSize)
+      if (auto all = carrier_vals.find(v.items[2].text); all != carrier_vals.end() && all->second.size() > 1)
+        throw BadIR("pointer slot " + v.items[2].text + " holds one of several addresses");
     return it->second;
   }
   return "";
@@ -226,7 +234,9 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     }
     if (const RegInfo *p = promoted_slot(at(x, 2))) {
       if (ty.kind == "int" && ty.is_bool) emit("setp.ne.u32 " + dest + ", " + p->ptx + ", 0;");
-      else emit(field_mov(ty) + " " + dest + ", " + p->ptx + ";");
+      else emit(slot_mov(ty, p->ty) + " " + dest + ", " + p->ptx + ";");
+      if (ty.kind == "int" && !ty.is_bool && p->ty.kind == "int" && !p->ty.is_bool && ty.size == p->ty.size && ty.is_signed == p->ty.is_signed)
+        canonical_ = dest;   // (the slot's register holds canonical values: store_stmt, asm_stmt)
       if (const Lin *a = lin_get(p->ptx)) lin_set(dest, *a);
       // a pointer read from its slot is the slot's register while no store changes it (the store gives the register
       // its next generation): an address part made from it inside an if is the same in the next if and can move up
@@ -318,7 +328,24 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     std::string breg = reg_of(base.text, base.ty);
     Operand idx = operand(at(x, 2));
     std::string ireg = reg_of(idx.text, idx.ty);
+    if (idx.ty.kind == "int" && idx.ty.is_bool) {  // a bool index (`digits[last]`): 0 or 1
+      const std::string b = fresh("r");
+      emit("selp.u32 " + b + ", 1, 0, " + ireg + ";");
+      ireg = b;
+      idx.ty = Ty{"int", 4, true, false};
+    }
     i128 size = as_int(&at(x, 3));
+    if (auto pa = param_addr.find(breg); pa != param_addr.end()) {
+      // an element of an array in a byval kernel parameter read in place: its address in the parameter space
+      const std::pair<std::string, long long> base_at = pa->second;
+      const std::string b = fresh("rd"), off = fresh("rd"), t = fresh("rd");
+      emit("mov.b64 " + b + ", " + base_at.first + ";");
+      emit(std::string(reg_class(idx.ty) == "r" ? "mul.wide.s32 " : "mul.lo.s64 ") + off + ", " + ireg + ", " + i128_text(size) + ";");
+      emit("add.s64 " + t + ", " + b + ", " + off + ";");
+      param_addr[dest] = {t, base_at.second};
+      emit("mov.b64 " + dest + ", " + t + ";");   // (a cast of it copies the register)
+      return true;
+    }
     // The base and the index as sums (add_regs, Lin: emit_fn's value_facts), when either is known as one: the address is
     // the base's W plus the index's W times the size, then each term M * S (mad.wide.s32), then the constants, where
     // ptxas makes them the load's immediate offset. The terms that vary between unrolled copies (x * n's K * n) go last,
@@ -516,6 +543,8 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
       std::string v = token_value(at(s, 3));
       if (v.empty()) throw Refused("a pointer slot holds an address that is not an alias");
       carrier_val[at(s, 2).text] = v;
+      carrier_vals[at(s, 2).text].insert(v);
+      slot_consts[at(s, 2).text] = {static_cast<long long>(std::hash<std::string>{}(v)), kCarrierSize};
       return true;
     }
     if (ty.kind == "int" && type_size(ty) == 2) {
@@ -547,7 +576,7 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
       Operand val = operand(at(s, 3));
       expect(ty, val.ty);
       if (ty.kind == "int" && ty.is_bool) emit("selp.u32 " + p->ptx + ", 1, 0, " + val.text + ";");
-      else emit(field_mov(ty) + " " + p->ptx + ", " + reg_of(val.text, ty) + ";");
+      else emit(slot_mov(ty, p->ty) + " " + p->ptx + ", " + reg_of(val.text, ty) + ";");
       // the slot holds what the value is (a value plus a constant: an inlined callee's index parameter)
       if (const Lin *a = val.text[0] == '%' ? lin_get(reg_of(val.text, ty)) : nullptr) {
         lin_set(p->ptx, *a);

@@ -1,1 +1,0 @@
-- Compiled Ruby methods call the fast start of a method they are bound to directly, which lets the C compiler inline it.

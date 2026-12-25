@@ -7,6 +7,8 @@ run on the Metis 113m (Voyager SDK 1.9.0). Each level has its own section below,
 2. **AxScript kernels compiled by alto.** These are the repo's `metis_gemm.py` and `swiglu_kernel.py`.
 3. **Our own task stream, packed by the SDK.** This is the code in this folder.
 4. **A hand-written C kernel.**
+5. **Our own task stream, packed by us.** `fused_build.rb` builds the whole served model in Ruby; of the SDK it runs only the C
+   compiler (`axkernelcc`, a native program).
 
 Short verdict: levels 1 and 2 carry the model. Level 3 works, matches AxScript digit for digit and builds 20x
 faster, but it is not faster for per-matrix graphs: with 4 cores busy every kernel is bound by card DDR (~21–24 GB/s)
@@ -198,6 +200,51 @@ one graph a layer), not from kernel schedules.
   -O3. An argmax over the vocabulary or an absmax over big activations on the core costs more than sending them
   to the host. Use C for glue only, or as a `function` task inside a stream.
 
+## 5. The fused model in Ruby (`fused_build.rb`)
+
+    ruby taskstream/fused_build.rb PACKED_GPTQ fused240.axm --act ACT_SCALES.json --axkernelcc VENV/bin/axkernelcc
+
+makes what `fused_build.py --rows 240 --groups 3 --host-io --band` makes, without Python, alto or the SDK's packer:
+
+The parts that know nothing of the model are shared with the CNN generator, in `scripts/uopgen/targets/` (its own task streams are in
+`docs/notes/uop-metis-gen.md`):
+
+- **`metis_tasks.rb`:** tasks <-> the 64-bit words of the stream (the layout is in section 3).
+- **`metis_dpu.rb`:** DPU programs over virtual registers, scheduled and allocated. nq's 750 and 910 instructions a row are written
+  with it. They compute the same expressions as alto's (`test/taskstream.rb` compares them symbolically), in another order.
+- **`metis_kernel_c.rb`:** the C around a stream, and its compilation. **`stored_zip.rb`:** the container's zip.
+
+The model's own, here:
+
+- **`metis_kernels.rb`:** the seven kernels as task lists: `gemm` (o, qkv, head), `mlp`, `nq` (nqc, nqs), `gmax`. The schedule is
+  alto's; o, qkv, head, mlp and gmax come out as the very same words.
+- **`constants.rb`:** the constant pools: weights in the IMC's order, scales, the lookup tables.
+- **`fused_build.rb`:** the graphs, `model.json` and the container.
+
+At 240 rows every constant pool, graph and memory pool equals the Python build's. The build takes ~10 s of CPU; the rest is writing
+2.6 GB. On h8 (`plamo3_serve run`, the two models in turns) all 512 and all 1024 answers are the same, token for token, at the same
+speed:
+
+| tok/s | 512 requests | 1024 requests |
+|---|---|---|
+| `fused_build.py` (alto) | 440.2 | 511.6, 508.8 |
+| `fused_build.rb` | 438.2, 440.6 | 510.3, 509.5 |
+
+`../test/taskstream.rb` checks all of this without the SDK, against digests of alto's words.
+
+### The DPU's rules
+
+Read off alto's programs and tested on the card one at a time. Breaking one gives wrong numbers, not an error.
+
+- **Two register files.** 32..39 can be read freely. 64..127 has one read port: an instruction may read only one register of it
+  (the same one twice is fine). There is nothing at 40..63.
+- **A lookup's table counts:** it is a register of 64..127, so the lookup's argument has to be in 32..39. Otherwise the result is 0.
+- **Coefficient pairs** (opcode 1 loads one from two rows, opcode 3 computes `a * pair[0] + pair[1]`) are in a third file.
+- **Operands are interlocked:** any order that keeps the dependences and each stream's order is right. Twenty schedules of nq gave the
+  same bits.
+- **The order still costs time:** nqc on one core took 283k cycles in source order, 237k in alto's and 230k in ours.
+- **A stream's last write in a loop body** has 16 added to its port.
+
 ## Host runtime (axruntime)
 
 - **Fixed cost:** an empty kernel with 64-byte I/O costs 0.43 ms median per `run()`. Calling the C API through
@@ -206,8 +253,9 @@ one graph a layer), not from kernel schedules.
   or queued graph API. Overlap comes from threads instead: a second thread does its host work while the card
   runs the first thread's graph.
 - **`double_buffer=1`:** this instance property cuts the fixed cost to ~0.19 ms, but sync `run()` then returns
-  wrong outputs: 5 of 5 calls with changing inputs were wrong, and not simply the previous call's result. Do not
-  use it.
+  wrong outputs: 5 of 5 calls with changing inputs were wrong, and not simply the previous call's result (the SDK
+  documents a depth-2 pipeline: a call returns the result of the call two before). On the fused graph-type model it
+  saved nothing and failed a DMA transfer. Do not use it.
 - **dmabuf I/O:** the `input_dmabuf`/`output_dmabuf` properties gave nothing on ResNet50 (1155 against 1181
   img/s). They are untested here.
 
@@ -224,8 +272,8 @@ one graph a layer), not from kernel schedules.
   `c2c_barrier(cores)` at the top of a kernel (the SDK's multicore wrapper does the same) makes all cores finish
   their earlier calls first. `post_kernels.py` uses that to sum the cores' partial MLP outputs on the card.
 
-- **More than 16 transfers in one `start_dma`** gave `ZE_RESULT_ERROR_DEVICE_LOST`. alto groups them by 16, and
-  so does `gen_card`. The card recovered for later runs; if it doesn't, use `axdevice --reload-firmware`.
+- **More than 16 transfers in one `start_dma`** gave `ZE_RESULT_ERROR_DEVICE_LOST` in `gen_card`, which groups them by 16. alto
+  itself puts up to 32 small ones (1280 bytes) in a task, and those run. The card recovered for later runs; if it doesn't, use `axdevice --reload-firmware`.
 - **Tokens:** don't leave produced tokens unconsumed; only the last ODR of a kernel produces to software.
 - **DEVICE_LOST** (dmesg "IRQ MSI timeout") also came from an unused L1 buffer and from `A.barrier` inside
   `A.AICore`.

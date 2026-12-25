@@ -104,11 +104,27 @@ HOST_DEFAULT int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *st
   (void)pid; (void)nohang; (void)done_pid; (void)status;
   return -ECHILD;
 }
+HOST_DEFAULT int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd) {
+  (void)argv; (void)env; (void)fds; (void)pgroup; (void)cwd;
+  return NO;
+}
+HOST_DEFAULT int mrbbc_uv_waitpid(int pid, int *raw) { (void)pid; (void)raw; return -ECHILD; }
+HOST_DEFAULT int mrbbc_uv_kill(int pid, int sig) { (void)pid; (void)sig; return NO; }
 HOST_DEFAULT int mrbbc_uv_getpid(void) { return 1; }
 HOST_DEFAULT int mrbbc_uv_symlink(const char *from, const char *to) { (void)from; (void)to; return NO; }
+HOST_DEFAULT int mrbbc_uv_link(const char *from, const char *to) { (void)from; (void)to; return NO; }
 HOST_DEFAULT int mrbbc_uv_writable_dir(const char *path) { (void)path; return 0; }
 HOST_DEFAULT int mrbbc_uv_mkdtemp(char *tmpl) { (void)tmpl; return NO; }
 HOST_DEFAULT int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) { (void)opts; return NO; }
+HOST_DEFAULT int mrbbc_uv_readlink(const char *path, char **out) { (void)path; (void)out; return NO; }
+HOST_DEFAULT int mrbbc_uv_fd_flags(int fd) { (void)fd; return NO; }
+HOST_DEFAULT int mrbbc_uv_pipe(int fds[2]) { (void)fds; return NO; }
+HOST_DEFAULT int mrbbc_uv_sock_pipe(int fds[2]) { (void)fds; return NO; }
+HOST_DEFAULT long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size) { (void)fd; (void)data; (void)size; return NO; }
+HOST_DEFAULT int mrbbc_uv_env_set(const char *name, const char *value) { (void)name; (void)value; return NO; }
+HOST_DEFAULT int mrbbc_uv_fork(void) { return NO; }
+HOST_DEFAULT int mrbbc_uv_can_fork(void) { return 0; }
+HOST_DEFAULT int mrbbc_uv_syscall(const long *args, int n, long *result) { (void)args; (void)n; (void)result; return NO; }
 /* an empty environment */
 HOST_DEFAULT char **mrbbc_uv_env_merge(char *const *names, char *const *values, long n, int clear) {
   (void)names; (void)values; (void)n; (void)clear;

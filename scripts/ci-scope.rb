@@ -20,8 +20,21 @@ module CiScope
   PATHB = %r{\A(?:be/|3rd/(?:edg|qbe)\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
     tests/realworld/|\.github/actions/|
     tests/(?:pathb/|pathb-|vectorize/|wasm/|sycl/|mruby/|cases/|cpp-features/|ehshim/|safeptr/|nfcc/)|nfcc\z|
-    tools/pathb-spirv-emit/|tools/qbe-as/|tests/qbe-as/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
-  FULL_JOBS = %w[test arm-test macos-suites borrowck-gate].freeze
+    tools/pathb-spirv-emit/|tools/qbe-as/|tools/pathb-cg/|tests/qbe-as/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
+  FULL_JOBS = %w[test arm-test borrowck-gate].freeze
+  # The macOS arm64 suites: with the general suites on main and manual runs; on a pull request only for a change to what is
+  # particular to macOS there (macos?), because hosted macOS runners are scarce (docs/notes/ci-scope-selection.md). Paths:
+  # what the job builds (EDG and QBE), the driver's host and platform code, and the suites it runs.
+  MACOS_JOBS = %w[macos-suites].freeze
+  MACOS = %r{\A(?:3rd/(?:edg|qbe)\z|scripts/setup-(?:edg|qbe|pathb)\.sh\z|scripts/qbe-[^/]*\.patch\z|
+    be/nfcxx_ldrt\.c\z|nfcxx\z|
+    scripts/(?:nfcxx-(?:body|host-cflags|host-libs|gcc-plan|freestanding|freestanding-setup)|gcc-cc|host-sys|
+      pathb-(?:ldrt|x87-thunks))\.rb\z|
+    tools/pathb-cg/a64|tests/pathb-cg/apple|
+    tests/(?:run\.sh\z|(?:builtins|trace|c|cxx-driver|lib|target)/))}nx
+  # Elsewhere in what the job reads, a changed line that names macOS (the Mach-O branch of an emitter, the job itself).
+  MACOS_WORD = /darwin|macos|__APPLE__|mach-o/in
+  MACOS_READS = %w[be scripts lib tools/pathb-cg tests/cases .github/workflows/ci.yml].freeze
   PATHB_JOBS = %w[pathb-test].freeze
   # The bc2cpp jobs of ci.yml: required whenever bc2cpp_changed is true (or on a manual run).
   BC2CPP_JOBS = %w[mrbc-rb mrbbc-worlds mrbc-snapshot].freeze
@@ -29,6 +42,8 @@ module CiScope
   MRBBC_JOBS = %w[mrbbc].freeze
   # The OCaml front end's suite of ci.yml (tests/ocamlbc): required whenever its filter reports a change (or on a manual run).
   OCAMLBC_JOBS = %w[ocamlbc].freeze
+  # The Rust route's suites of ci.yml (tests/mrustc): required whenever its filter reports a change (or on a manual run).
+  MRUSTC_JOBS = %w[mrustc].freeze
   # The bc2cpp self build: selected like BC2CPP_JOBS, except that a manual run starts it only with its self_aot input.
   SELF_AOT_JOB = 'bc2cpp-self-aot'
 
@@ -55,6 +70,13 @@ module CiScope
     end
     { 'full_ci' => full.to_s,
       'changed' => (paths.empty? || paths.any? { |path| PATHB.match?(path) }).to_s }
+  end
+
+  # Whether the macOS suites run. `lines` yields the changed lines of MACOS_READS; it is asked only when the paths do not decide.
+  def macos?(event, paths, full)
+    return full if event != 'pull_request' || paths.empty? || !full
+
+    paths.any? { |path| MACOS.match?(path) } || yield.any? { |line| MACOS_WORD.match?(line) }
   end
 
   def test_matrix(entries, gcc)
@@ -98,6 +120,15 @@ module CiScope
     output.split("\0")
   end
 
+  # The added and removed lines under `paths`, without context and file headers.
+  def changed_lines(base, paths)
+    output, error, status = Open3.capture3('git', 'diff', '--no-renames', '--no-color', '--no-ext-diff', '-U0', base, 'HEAD',
+                                          '--', *paths, binmode: true)
+    raise DiffError, error.strip unless status.success?
+
+    output.lines.grep(/\A[+-]/n).grep_v(/\A(?:\+\+\+|---) /n)
+  end
+
   def validate(needs, jobs = nil, event = nil)
     selection = needs.fetch('pathb-changes', {})
     raise ArgumentError, 'CI selection did not succeed' unless selection['result'] == 'success'
@@ -111,6 +142,15 @@ module CiScope
       raise ArgumentError, 'Path B coverage cannot run without general compiler coverage'
     end
 
+    macos = outputs['macos']
+    raise ArgumentError, 'macOS selection output is missing or invalid' unless %w[true false].include?(macos)
+    if full == 'false' && macos == 'true'
+      raise ArgumentError, 'macOS coverage cannot run without general compiler coverage'
+    end
+    if macos != full && event != 'pull_request'
+      raise ArgumentError, 'only a pull request may leave out the macOS suites'
+    end
+
     bc2cpp_changed, mrbbc_changed = outputs.values_at('bc2cpp_changed', 'mrbbc_changed')
     unless %w[true false].include?(bc2cpp_changed)
       raise ArgumentError, 'bc2cpp selection output is missing or invalid'
@@ -122,9 +162,14 @@ module CiScope
     unless %w[true false].include?(ocamlbc_changed)
       raise ArgumentError, 'ocamlbc selection output is missing or invalid'
     end
+    mrustc_changed = outputs['mrustc_changed']
+    unless %w[true false].include?(mrustc_changed)
+      raise ArgumentError, 'mrustc selection output is missing or invalid'
+    end
 
-    [[FULL_JOBS, full], [PATHB_JOBS, pathb], [BC2CPP_JOBS, bc2cpp_changed],
-     [MRBBC_JOBS, mrbbc_changed], [OCAMLBC_JOBS, ocamlbc_changed]].each do |names, enabled|
+    [[FULL_JOBS, full], [MACOS_JOBS, macos], [PATHB_JOBS, pathb], [BC2CPP_JOBS, bc2cpp_changed],
+     [MRBBC_JOBS, mrbbc_changed], [OCAMLBC_JOBS, ocamlbc_changed],
+     [MRUSTC_JOBS, mrustc_changed]].each do |names, enabled|
       expected = enabled == 'true' ? 'success' : 'skipped'
       names.each do |name|
         actual = needs.fetch(name, {})['result']
@@ -200,6 +245,7 @@ module CiScope
       selected['test_matrix'] = JSON.generate(test_matrix(YAML.safe_load_file(TEST_MATRIX), gcc?(env)))
       selected['mrbbc_matrix'] = JSON.generate(mrbbc_matrix(YAML.safe_load_file(MRBBC_MATRIX), mrbbc_cross?(event, paths, env),
                                                            mrbbc_pull?(event, paths)))
+      selected['macos'] = macos?(event, paths, selected['full_ci'] == 'true') { changed_lines(base, MACOS_READS) }.to_s
       text = selected.map { |key, value| "#{key}=#{value}\n" }.join
       print text
       File.open(env.fetch('GITHUB_OUTPUT'), 'a') { |output| output.write(text) }

@@ -8,7 +8,7 @@ quantizes the first's residual), fused into one GEMM where the stacked K fits th
 Inputs and outputs are those of plamo3_onnx.build_block(state=True), so run_phone_spec.py's block_inputs drives them.
 
   export_q8b.py CHECKPOINT OUT_DIR [--chunk 8] [--rows 32] [--cache-len 256] [--terms 1|2|0] [--fuse-terms] [--qdir GPTQ]
-               [--head 1] [--split-scores | --concat-attn] [--batch] [--std [--scatter] [--nbits]]
+               [--head 1] [--split-scores | --concat-attn] [--batch] [--std [--scatter] [--nbits] [--draft-heads HEADS.npz]]
 
 By default each layer writes the block's keys and values into the cache first and attends over the slots alone; attn_mask is
 then [rows, C], the slots after the writes (run_q8b.py slot_mask). --split-scores and --concat-attn build the earlier forms,
@@ -242,6 +242,88 @@ def quant_cols(W, cols=8192):
     return np.concatenate(qs, axis=1), np.concatenate(ss, axis=1)
 
 
+DRAFT_TOPK = 4  # the candidates a row the draft tree (run_q8b.py DRAFT_TREE) takes its nodes from
+
+
+def load_draft_heads(path, n):
+    """The first n Medusa heads of tools/npu-zenpu/plamo3/medusa_train.py's output: W [K, blocks, H, H] (torch's [out, in]),
+    b [K, blocks, H]; one block a head is saved without that axis. Heads trained with --cond add
+    table [V, R], C [K, H, R] (--chain: [K, K, H, R]) and vocab, token ids"""
+    z = np.load(path)
+    W, bias = z["W"], z["b"]
+    if W.ndim == 3:
+        W, bias = W[:, None], bias[:, None]
+    assert 1 <= n <= len(W), f"{path} has {len(W)} draft heads, not {n}"
+    if "table" not in z:
+        return W[:n], bias[:n]
+    C = z["C"][:n, :n] if z["C"].ndim == 4 else z["C"][:n]
+    return W[:n], bias[:n], z["table"], C, z["vocab"]
+
+
+def quant_rows(E):
+    """a table of row vectors as int8 with a scale a row (loop_inputs' embedding, the draft heads' token table)"""
+    sc = np.abs(E).max(axis=1) / 127.0
+    sc[sc == 0] = 1.0
+    return np.clip(np.round(E / sc[:, None]), -127, 127).astype(np.int8), sc.astype(np.float32)
+
+
+def cond_drafts(b, x, chosen, topk, head, W, bias, table, C, vocab=None):
+    """Draft heads that also see the token each row chose (medusa_train.py --cond) -> their rows of token_out, [K * rows, topk].
+    `chosen` [rows] picks its row of `table` [V, R]; head k's first block is y += silu(y @ W^T + table[chosen] @ C^T + b). With
+    C [K, K, H, R] (--chain), head k also takes the table's rows of the best guesses of the heads before it, one after another.
+    The heads start after the rows' own logits, so they take sweeps of the LM head of their own, over the columns `vocab`
+    alone (the tokens translations use most): head = its (codes, scales). vocab's ids come back through a Gather"""
+    q, s = quant_rows(table.astype(np.float32))
+    tab = b.node("DequantizeLinear", [b.const("draft_table_q", q), b.const("draft_table_s", s)], axis=0)
+    chain = C.ndim == 4
+    ids_t = b.const("draft_vocab", vocab.astype(np.float32))
+    names = []
+
+    def logits(y):
+        if not names:
+            z = std_mm(b, y, "draft_head", *head)
+            names.extend(["draft_head_nbits", "draft_head_nbits_scales"])
+            return z
+        return b.node("MatMulNBits", [y, *names], domain="com.microsoft", K=y_len, N=len(vocab), bits=4, block_size=128)
+
+    y_len = W.shape[-1]
+    real = lambda i: b.node("Gather", [ids_t, i], axis=0)  # noqa: E731
+    known, ys, outs = [b.node("Gather", [tab, chosen], axis=0)], [], []
+    for k in range(len(W)):
+        y = x
+        for j in range(W.shape[1]):
+            t = std_mm(b, y, f"draft{k}_{j}", *quant_g128(np.ascontiguousarray(W[k, j].T, np.float32)))
+            for i, c in enumerate(known if j == 0 else []):
+                m = C[k, i] if chain else C[k]
+                t = b.node("Add", [t, std_mm(b, c, f"draft{k}_c{i}", *quant_g128(np.ascontiguousarray(m.T, np.float32)))])
+            t = b.node("Add", [t, b.const(f"draft{k}_{j}_b", bias[k, j].astype(np.float32))])
+            y = b.node("Add", [y, b.node("Mul", [t, b.node("Sigmoid", [t])])])
+        ys.append(y)
+        if chain:
+            lg = logits(y)
+            outs.append(real(topk(lg)))
+            if k + 1 < len(W):
+                best = b.node("Cast", [real(b.node("ArgMax", [lg], axis=-1, keepdims=0))], to=T.INT64)
+                known.append(b.node("Gather", [tab, best], axis=0))
+    if not chain:
+        outs = [real(topk(logits(b.node("Concat", ys, axis=0) if len(ys) > 1 else ys[0])))]
+    return outs
+
+
+def draft_rows(b, x, W, bias):
+    """x [rows, H] (the final norm's output) -> [rows * (1 + K), H]: x, then draft head k's guess rows, y = x, and for each
+    of its blocks y += silu(y @ W^T + b). They all go through one sweep of the LM head's weights, whose time the weights set"""
+    parts = [x]
+    for k in range(len(W)):
+        y = x
+        for j in range(W.shape[1]):
+            q, s = quant_g128(np.ascontiguousarray(W[k, j].T, np.float32))
+            t = b.node("Add", [std_mm(b, y, f"draft{k}_{j}", q, s), b.const(f"draft{k}_{j}_b", bias[k, j].astype(np.float32))])
+            y = b.node("Add", [y, b.node("Mul", [t, b.node("Sigmoid", [t])])])
+        parts.append(y)
+    return b.node("Concat", parts, axis=0)
+
+
 def loop_inputs(b, m, rows, cache_len):
     """--loop: the pass's inputs made on the device from token ids and positions, so a program can run several decode steps
     per call (its next_tokens / next_position_ids outputs feed tokens / position_ids as recurrent state). One sequence: slot =
@@ -257,10 +339,8 @@ def loop_inputs(b, m, rows, cache_len):
     b.nodes.append(h.make_node("Where", [seen, b.const("loop_zero", np.array(0.0, np.float32)),
                                          b.const("loop_neg", np.array(-1e9, np.float32))], ["attn_mask"]))
     E = m.w("model.embed_tokens.weight").astype(np.float32)
-    sc = np.abs(E).max(axis=1) / 127.0
-    sc[sc == 0] = 1.0
-    q = np.clip(np.round(E / sc[:, None]), -127, 127).astype(np.int8)
-    emb = b.node("DequantizeLinear", [b.const("embed_q", q), b.const("embed_s", sc.astype(np.float32))], axis=0)
+    q, sc = quant_rows(E)
+    emb = b.node("DequantizeLinear", [b.const("embed_q", q), b.const("embed_s", sc)], axis=0)
     b.nodes.append(h.make_node("Gather", [emb, b.node("Cast", ["tokens"], to=T.INT64)], ["hidden"], axis=0))
 
 
@@ -277,11 +357,12 @@ def loop_outputs(b, rows):
 
 
 def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_terms=False, head_terms=0, kt_cache=False, split_attn=False,
-                block_mask=False, write_first=False, std=False, loop=False, scatter=False, nbits=False):
+                block_mask=False, write_first=False, std=False, loop=False, scatter=False, nbits=False, drafts=None):
     assert not std or write_first, "--std: the write-first form"
     assert not loop or (std and head_terms and layers[0] == 0), "--loop: --std, every layer and the head in one program"
     assert not scatter or (std and not loop), "--scatter: --std, without --loop"
     assert not nbits or std, "--nbits: --std"
+    assert drafts is None or (std and head_terms == 1 and not loop), "--draft-heads: --std and --head 1, without --loop"
     layers = list(layers)
     b = P._Builder()
     # the int4 weights go to OUT.data as they are made (std_mm): the program is then never all in memory
@@ -360,6 +441,10 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
         # exact below 2^24) instead of the hidden state, so a pass returns 4 bytes a row and the host runs no head
         fg = b.const("final_gain", (1.0 + m.w("model.norm.weight")).astype(np.float32))
         x = b.node("RMSNormalization", [hidden, fg], axis=-1, epsilon=1e-6) if std else b.rms(hidden, fg, c["eps"])
+        cond = drafts is not None and len(drafts) == 5
+        assert not cond or b.nbits, "draft heads that see the chosen token need --nbits (sweeps over one copy of the short LM head)"
+        if drafts is not None and not cond:
+            x = draft_rows(b, x, *drafts)
         W = m.src.f32("lm_head.weight").T  # [H, V] (a view: not kept in m's cache)
         V = W.shape[1]
         lg = None
@@ -369,9 +454,21 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
                 W = W - dequant_g128(q, s)
             pr = std_mm(b, x, f"head_t{t}", q, s) if std else b.node("MatMul", [x, P._qconst4_grouped(b, f"head_t{t}", q, s)])
             lg = pr if lg is None else b.node("Add", [lg, pr])
+            if cond:
+                short = q[:, drafts[4]], s[:, drafts[4]]
             del q, s
         del W
-        if std:  # one ArgMax: nfcxx's kernel does the blocks itself
+        if cond:
+            # the rows' own best tokens, then the draft heads' (each a row's DRAFT_TOPK), as below
+            tk = b.const("topk_k", np.array([DRAFT_TOPK], np.int64))
+            topk = lambda t: b.node_multi("TopK", [t, tk], 2, axis=-1)[1]  # noqa: E731
+            own = b.node("Cast", [topk(lg)], to=T.FLOAT)
+            outs = cond_drafts(b, x, b.node("ArgMax", [lg], axis=-1, keepdims=0), topk, short, *drafts)
+            b.nodes.append(h.make_node("Concat", [own, *outs], ["token_out"], axis=0))
+        elif drafts is not None:
+            # each row's DRAFT_TOPK best tokens: the pass's own rows (whose first is the greedy token), then each draft head's
+            _, ids = b.node_multi("TopK", [lg, b.const("topk_k", np.array([DRAFT_TOPK], np.int64))], 2, axis=-1)
+        elif std:  # one ArgMax: nfcxx's kernel does the blocks itself
             ids = b.node("ArgMax", [lg], axis=-1, keepdims=0)
         else:
             # argmax in two levels: the max of each 128-logit block, the block holding the largest, then the argmax inside it
@@ -386,8 +483,10 @@ def build_block(m, layers, out_path, cache_len, rows, terms=1, qdir=None, fuse_t
             j = b.node("ArgMax", [b.node("GatherElements", [lg3, bi], axis=1)], axis=-1, keepdims=0)  # [rows, 1]
             ids = b.node("Add", [b.node("Mul", [blk, b.const("am_b", np.array(Bk, np.int64))]), j])
             ids = b.node("Reshape", [ids, b.const("am_s1", np.array([rows], np.int64))])
-        b.nodes.append(h.make_node("Cast", [ids], ["token_out"], to=T.FLOAT))
-        outputs.insert(0, h.make_tensor_value_info("token_out", T.FLOAT, [rows]))
+        if not cond:
+            b.nodes.append(h.make_node("Cast", [ids], ["token_out"], to=T.FLOAT))
+        shape = [rows] if drafts is None else [rows * (1 + len(drafts[0])), DRAFT_TOPK]
+        outputs.insert(0, h.make_tensor_value_info("token_out", T.FLOAT, shape))
         if loop:
             outputs += loop_outputs(b, rows)
     else:
@@ -438,7 +537,12 @@ def main() -> int:
     ap.add_argument("--nbits", action="store_true",
                     help="with --std: the int4 matrices as com.microsoft::MatMulNBits, as onnxsim.fuse_dequantize_matmul_nbits "
                          "writes them, so compile_nfcxx.rb takes the export as it is (no fusion step)")
+    ap.add_argument("--draft-heads", metavar="HEADS.npz",
+                    help="with --std --head 1: Medusa draft heads (tools/npu-zenpu/plamo3/medusa_train.py) run with the LM head; "
+                         "token_out is then each row's and each draft head's 4 best tokens (run_q8b.py --draft-tree)")
+    ap.add_argument("--draft-k", type=int, default=2, help="how many of the draft heads (rows * (1 + k) <= 32)")
     a = ap.parse_args()
+    assert not a.draft_heads or a.rows * (1 + a.draft_k) <= 32, "rows * (1 + draft heads) must fit the int4 GEMM's 32 rows"
     m = R.Plamo3Reference.from_checkpoint(a.checkpoint)
     os.makedirs(a.out, exist_ok=True)
     lo, hi = (0, m.L - 1) if a.layers is None else map(int, a.layers.split("-"))
@@ -447,7 +551,8 @@ def main() -> int:
         path = os.path.join(a.out, f"chunk_{start:02d}_{end:02d}.onnx")
         build_block(m, range(start, end + 1), path, a.cache_len, a.rows, a.terms, a.qdir, a.fuse_terms,
                     a.head if end == m.L - 1 else 0, not a.concat_attn, not a.concat_attn, a.batch,
-                    not a.concat_attn and not a.split_scores, a.std, a.loop, a.scatter, a.nbits)
+                    not a.concat_attn and not a.split_scores, a.std, a.loop, a.scatter, a.nbits,
+                    load_draft_heads(a.draft_heads, a.draft_k) if a.draft_heads and end == m.L - 1 else None)
         data = path + ".data"
         size = os.path.getsize(path) + (os.path.getsize(data) if os.path.exists(data) else 0)
         print("chunk", start, end, path, f"{size >> 20} MB", flush=True)

@@ -26,6 +26,7 @@
     MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
     MRBBC_BACKEND=c MRBBC_LOWER_FLAGS=--compact bundle exec tests/mrbbc/lower/run.sh
     MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
+    RT_CFLAGS=-DMRBBC_GC_SPLIT=1 MRBBC_LOWER_FLAGS=--gc-split bundle exec tests/mrbbc/lower/run.sh
     bundle exec tests/mrbbc/source_positions/run.sh
     bundle exec tests/mrbbc/rerun/run.sh
     bundle exec tests/mrbbc/backtrace/run.sh
@@ -41,8 +42,8 @@
     MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
     tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh
     # CRuby C extensions, unmodified, against the CRuby layer: each output must equal CRuby's (this job's Ruby)
-    # (pg and openssl build against the system libpq and libssl)
-    sudo apt-get update -qq || true; sudo apt-get install -y -qq libpq-dev libssl-dev
+    # (pg, openssl, psych and nokogiri build against the system libpq, libssl, libyaml, libxml2 and libxslt)
+    sudo apt-get update -qq || true; sudo apt-get install -y -qq libpq-dev libssl-dev libyaml-dev libxml2-dev libxslt1-dev
     tests/mrbbc/runtime/cruby_compat/test/run.sh
     MRBBC_GC_THRESHOLD=1 tests/mrbbc/runtime/cruby_compat/test/run.sh
 # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem parts");
@@ -52,13 +53,15 @@
   run: |
     MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
     MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
-- name: lowering (value 4, separate gem parts, and value 16)
+- name: lowering (value 4, separate gem parts, value 16, and QBE)
   run: |
     MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
     MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --sym-ids" bundle exec tests/mrbbc/lower/run.sh
     MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_C_EMIT_FLAGS=--pack-call-names MRBBC_LOWER_FLAGS="--no-ic --shared-dispatch --flat-dispatch --no-flt-inline --no-mul-inline --sym-ids --prune-uncalled" bundle exec tests/mrbbc/lower/run.sh
     MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
     MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
+    # QBE in the place of tools/pathb-cg, which every other leg uses (scripts/mrbbc-codegen)
+    NFCXX_PATHB_CODEGEN=qbe bundle exec tests/mrbbc/lower/run.sh
     MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
 # The runtime on MMTk (tools/mmtk-mrbbc, built with the runner's cargo; docs/notes/mrbbc-mmtk.md): the collector tests, then
 # the lowered programs linked with the binding. Then the Lua runtime's collector test on the same binding

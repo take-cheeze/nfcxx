@@ -74,11 +74,11 @@ the sample battle per second, one core of the same machine (gcc 13 -O2, CRuby 3.
 | | per second | slower than C++ |
 |---|---|---|
 | C++ | 36,800 | 1 |
-| mrbbc, C backend, gcc -O2 (`MRBBC_BACKEND=c scripts/mrbbc-run`) | 4,000 | 9 |
-| mrbbc, QBE (what `scripts/mrbbc-run` does) | 2,590 | 14 |
+| mrbbc, C backend, gcc -O2 (`MRBBC_BACKEND=c scripts/mrbbc-run`) | 2,730 | 13 |
+| mrbbc, the default code generator (what `scripts/mrbbc-run` does) | 1,620 | 23 |
 | CRuby | 500 | 73 |
 
-About 83 % of the compiled program's instructions (4.2 million a battle with gcc, against 0.3 million for the C++) are in the compiled methods
+About 83 % of the compiled program's instructions (4.4 million a battle with gcc, against 0.3 million for the C++) are in the compiled methods
 themselves and the rest in the runtime: the cost is tag checks, overflow checks and values kept in the frame's memory, not allocation, and no method
 stands out. A battle makes 16,000 method calls; their frames are about 8 % of the instructions. Both sides use xorshift32 here: the splitmix64
 of the C++ programs multiplies 64-bit words, which leave the fixnum range.

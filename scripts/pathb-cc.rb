@@ -11,7 +11,7 @@
 #   --keep=DIR, --timeout=SEC (NFCXX_PATHB_TIMEOUT, default 300; 0: no limit; a stage over it is stopped with status 124),
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
 #   --lto (NFCXX_LTO=1), --lto-slim (NFCXX_LTO_SLIM=1), --lto-ir=FILE (link-time optimization, docs/notes/pathb-lto.md),
-#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2.
+#   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --no-null-faults.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
 # x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
@@ -39,6 +39,53 @@ def run!(*cmd, **io)
   exit($?.exitstatus || 127)
 end
 
+# The driver's -fborrowck (NFCXX_BORROWCK=1): this command twice at the same time, as the borrow check (--borrow-gate, below) and as
+# the compile. The status is the compile's, or 97 when the check failed: the driver ends the build then, whatever its route, and does
+# not try gcc. The compile writes beside OUT, which its object becomes once the check has passed; what it says is printed after the
+# check's, and not at all when the check failed.
+def check_beside(out)
+  # (an output that is no regular file, /dev/null, is written directly)
+  tmp = File.file?(out) || !File.exist?(out) ? "#{out}.borrowck#{Process.pid}.o" : out
+  dir = Dir.mktmpdir("pathb-cc")
+  said = File.join(dir, "err")
+  cmd = NfcxxMrbbc.script_command("pathb-cc.rb", RUBY)
+  env = { "NFCXX_BORROWCK" => "0" }
+  # One parse serves both: the compile's front end also writes the IR that the check waits for (borrow_ir_from).
+  shared = File.join(dir, "borrow.ir")
+  check = Process.spawn(*cmd, "--borrow-gate", "--borrow-in=#{shared}", *ARGV)
+  build = Process.spawn(env, *cmd, "--borrow-out=#{shared}", *ARGV, "-o", tmp, err: said)
+  status = lambda do |pid|
+    Process.wait(pid)
+    $?.exitstatus || (128 + $?.termsig)
+  end
+  built = status.call(build)
+  File.write("#{shared}.none", "") unless File.file?(shared)
+  checked = status.call(check)
+  checked = 0 if ENV["NFCXX_BORROWCK"] == "warn"   # (whatever became of the check, it stops no build)
+  if checked == 0
+    $stderr.write(File.binread(said))
+    File.rename(tmp, out) if tmp != out && built == 0 && File.file?(tmp)
+  end
+  checked == 0 ? built : 97
+ensure
+  FileUtils.rm_rf(dir) if dir
+  FileUtils.rm_f(tmp) if tmp && tmp != out
+end
+
+# --borrow-in=FILE: waits for the compile beside this check to have written FILE. False when it wrote none (its front end failed, or
+# does not write it), or when the build is gone (its directory, or for an hour): the check then runs the front end itself.
+def borrow_ir_from(file)
+  return false if file.empty?
+
+  720_000.times do
+    return true if File.file?(file)
+    return false if File.file?("#{file}.none") || !File.directory?(File.dirname(file))
+
+    sleep 0.005
+  end
+  false
+end
+
 # NFCXX_CSKY_AS: another assembler with GNU as's command line ("gas": the toolchain's). A method, not top-level locals:
 # the compiled helper refuses the script once the top level uses a few more registers.
 def csky_assembler(prefix)
@@ -56,16 +103,24 @@ QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h arm64-encode.h ris
 # The path of tools/qbe-as's executable, built first when a source is newer, or nil when it cannot be had (no C++ compiler, a
 # tree that cannot be written). A failed build is not tried again until a source changes (build/qbe-as/qbe-as.failed). It is always
 # a build of the host's c++ for this machine: CXX may be a cross compiler, or nfcxx, which would come back here.
-def qbe_as_executable
-  exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
-  srcs = QBE_AS_SOURCES.map { |f| File.join(ROOT, "tools", "qbe-as", f) }.select { |f| File.file?(f) }
+def qbe_as_executable = built_tool("qbe-as", QBE_AS_SOURCES)
+
+# The same for tools/NAME, which scripts/NAME.rb builds as build/NAME/NAME.
+def built_tool(name, sources)
+  exe = File.join(ROOT, "build", name, name)
+  srcs = sources.map { |f| File.join(ROOT, "tools", name, f) }.select { |f| File.file?(f) }
   fresh = ->(path) { File.file?(path) && srcs.none? { |f| File.mtime(f) > File.mtime(path) } }
   return exe if fresh.call(exe)
   return nil if srcs.empty? || fresh.call("#{exe}.failed")
 
-  build = [RUBY, File.join(ROOT, "scripts", "qbe-as.rb"), "--quiet"]
+  build = [RUBY, File.join(ROOT, "scripts", "#{name}.rb"), "--quiet"]
   system({ "CXX" => "c++" }, *build, err: File::NULL) && fresh.call(exe) ? exe : nil
 end
+
+# The parts of tools/pathb-cg, Path B's own code generator (docs/notes/pathb-cg.md)
+PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp opt.cpp vec.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
+                      r64-isel.cpp r64-emit.cpp long.cpp csky-lower.cpp csky-isel.cpp csky-emit.cpp].freeze
+PATHB_CG_TARGETS = %w[amd64_sysv amd64_win arm64 arm64_apple rv64].freeze   # QBE's names
 
 # Assembles x86-64, i386 (--m16 too), arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
 # and Mach-O for macOS 11 and later, as clang's (MACOSX_DEPLOYMENT_TARGET leaves it to "cc -c", which knows it).
@@ -115,7 +170,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -168,12 +223,21 @@ def lto_slim_object(ir_path, out, tmp, extra, vec)
   csky = LTO[:flags].include?("--target=csky")
   helpers << "--target=mingw64" if windows
   helpers << "--target=csky" if csky
+  helpers << "--target=macos" if RUBY_PLATFORM.include?("darwin")
+  helpers << "--target=arm64" if !windows && !csky && RUBY_PLATFORM.match?(/\A(?:aarch64|arm64).*linux/)
   return false unless system(RUBY, File.join(ROOT, "scripts", "pathb-lto-stub.rb"), "-o", stub, "--payload=#{payload}", *helpers, ir_path)
   if csky
     cpu = LTO[:flags].find { |f| f.start_with?("--csky-cpu=") }.to_s.delete_prefix("--csky-cpu=")
     return system("#{ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]}as", "-mcpu=#{cpu.empty? ? "ck803" : cpu}", "-o", out, stub)
   end
   windows ? system("x86_64-w64-mingw32-as", "-o", out, stub) : system("cc", "-c", "-o", out, stub)
+end
+
+# macOS (Mach-O): the assembly lines that store the unit's IR, PAYLOAD.gz, at the end of the
+# unit's own assembly, as Apple has no objcopy. The linker drops the segment __LLVM from every program and library, and ld -r of two
+# or more objects does too.
+def lto_macho_sections(payload)
+  "\t.section __LLVM,__nfcxx_lto\n\t.incbin \"#{payload}\"\n"
 end
 
 # Store the IR in the object OUT. Returns nil, or why it is not stored (the object stays a plain object).
@@ -368,7 +432,6 @@ def ssa_build_status(timeout_s, args, err, size)
 end
 
 qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
-die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless File.executable?(qbe)
 qbe_target_env = ENV["PATHB_QBE_TARGET"].to_s
 qbe_t = qbe_target_env.empty? ? [] : ["-t", qbe_target_env]
 qbe_target = qbe_target_env.empty? ? HostSys.qbe_target : qbe_target_env
@@ -397,6 +460,7 @@ guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 and arm64 Linux)
 vectorize = nil
 fsections = 0   # -ffunction-sections, -fdata-sections: pathb-ssa-build --function-sections, --data-sections
 dsections = 0
+nullfaults = ENV["NFCXX_NULL_FAULTS"] == "0" ? 0 : nil   # --no-null-faults: every null check is a test
 assoc = 0   # --vectorize-assoc: float reductions are vectorized (reassociated), qbe -F
 avx2 = 0
 trapchk = 0
@@ -404,6 +468,8 @@ trapimp = 0
 uchar = 0
 openmp = 0        # --openmp: OpenMP (docs/notes/pathb-openmp.md), hosted x86-64 and arm64 Linux
 borrow_gate = 0   # --borrow-gate
+borrow_in = ""    # --borrow-in=FILE, --borrow-out=FILE: see check_beside
+borrow_out = ""
 proof_gate = 0    # --proof-gate (check with pathb-proof and stop)
 proof_on = 0      # --proof (check with pathb-proof before compiling)
 proof_opts = []
@@ -427,6 +493,8 @@ while !args.empty?
   x = args.shift
   case x
   when "-o" then out = args.shift.to_s
+  when /\A--borrow-in=/ then borrow_in = x.delete_prefix("--borrow-in=")
+  when /\A--borrow-out=/ then borrow_out = x.delete_prefix("--borrow-out=")
   when "--borrow-gate" then borrow_gate = 1   # the driver's -fborrowck gate: check, then stop (no object)
   when "--proof-gate" then proof_gate = 1
   when "--proof" then proof_on = 1
@@ -474,6 +542,8 @@ while !args.empty?
   when "--vectorize" then vectorize = 1
   when "--no-vectorize" then vectorize = 0
   when "--vectorize-assoc" then assoc = 1
+  when "--null-faults" then nullfaults = nil   # the default where the target has them
+  when "--no-null-faults" then nullfaults = 0
   when "--avx2" then avx2 = 1
   when "-ffunction-sections" then fsections = 1   # a section per function, per object: the last of the two forms wins
   when "-fno-function-sections" then fsections = 0
@@ -493,9 +563,9 @@ while !args.empty?
   when "--modules" then opts << "--modules"
   when "--modules_directory", "--create_module_interface" then opts.push(x, args.shift.to_s)
   when "-include" then opts.push("-include", args.shift.to_s)
-  when /\A-[IDU]./, /\A-std=c\+\+/, "-std=c89", "-std=c99", "-std=c11", "-std=c17", "-std=c18", "-std=c23",
+  when /\A-[IDU]./, /\A-std=(c|gnu)\+\+/, /\A-std=(c|gnu)(89|99|11|17|18|23)\z/,
        "--freestanding", "--eh-runtime", "--cuda"
-    proof_std = x.delete_prefix("-std=") if x.start_with?("-std=c++")
+    proof_std = x.delete_prefix("-std=").sub("gnu", "c") if x.include?("++") && x.start_with?("-std=")
     opts << x
   when /\A-/ then nil
   else src = x
@@ -557,6 +627,21 @@ end
 
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
 
+# What makes the assembly (docs/notes/pathb-cg.md). NFCXX_PATHB_CODEGEN=own: tools/pathb-cg, which scripts/pathb-ssa-build runs in QBE's
+# place and which runs QBE for a function that it refuses; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
+# built, but QBE for --avx2, which only QBE's vectorizer has.
+codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
+die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: own or qbe") unless ["", "own", "qbe"].include?(codegen)
+if codegen.empty?
+  codegen = "own" if emitter == "ssa" && PATHB_CG_TARGETS.include?(qbe_target) && avx2 == 0 && built_tool("pathb-cg", PATHB_CG_SOURCES)
+elsif codegen == "own" && !built_tool("pathb-cg", PATHB_CG_SOURCES)
+  die("pathb-cc: tools/pathb-cg cannot be built (scripts/pathb-cg.rb)")
+end
+own_codegen = codegen == "own" ? ["--own-codegen"] : []   # (an option: the compiled helper cannot change ENV)
+die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless (codegen == "own" && emitter == "ssa") || File.executable?(qbe)
+
+exit check_beside(out) if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && borrow_gate == 0 && proof_gate == 0 && csky == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty?
+
 tmp = Dir.mktmpdir("pathb-cc")
 at_exit { FileUtils.rm_rf(tmp) }
 n = stem_of(src)
@@ -608,9 +693,14 @@ if LTO[:ir]
   FileUtils.cp(LTO[:ir], ir)   # the merged module of a link: no front end, then the passes as on a unit
 elsif ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
-  if proof_gate == 0
+  # where a local with no initializer starts anew (be/nfcxx_ir.c ir_decl_fresh). NFCXX_IR_FRESH=0: no such facts. (Not for the borrow
+  # check, whose own facts say so.)
+  dump_opts << "--ir-fresh" if emitter == "ssa" && asan_on == 0 && safe_on == 0 && proof_gate == 0 && borrow_gate == 0 && proof_on == 0 && ENV["NFCXX_IR_FRESH"] != "0"
+  if proof_gate == 0 && borrow_gate == 0
     omp_opt = openmp == 1 ? ["--openmp"] : []
-    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *omp_opt, *dump_opts, *opts, src, out: ir)
+    # (with --openmp the check sees the program without it, so it is another parse)
+    shared_opt = borrow_out.empty? || openmp == 1 ? [] : ["--borrow-out=#{borrow_out}"]
+    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *shared_opt, *omp_opt, *dump_opts, *opts, src, out: ir)
     warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
     exit frc unless frc == 0
     if openmp == 1   # the code that other threads run becomes functions of its own, before anything else reads the IR
@@ -636,14 +726,31 @@ else
 end
 
 # --borrow-gate (the driver's -fborrowck, docs/notes/pathb-borrowck.md): the local borrow checker on the IR the front end
-# writes with the borrow facts, then stop without an object. The driver runs this as its own step before the Path B
-# compile, so a lifetime error ends the build; the compile itself is unchanged. The checker runs in the mode the tally
+# writes with the borrow facts, then stop without an object. It runs beside the Path B
+# compile (check_beside), and a lifetime error ends the build; the compile itself is unchanged. The checker runs in the mode the tally
 # measures (inferred loan ends and summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only). Exit 1: a lifetime
 # error or malformed IR from the front end. Exit 0: the checks passed, or the construct is refused (a note: outside the
 # checked subset, so it is built unchecked).
 if borrow_gate == 1
+  # -fborrowck=warn: a lifetime error is a warning, and what was not checked is not named (NFCXX_BORROWCK_NOTES=1 names it)
+  warn_only = ENV["NFCXX_BORROWCK"] == "warn"
+  not_checked = lambda do |why|
+    warn("pathb-cc: #{src}: borrow check not run: #{why}") if !warn_only || ENV["NFCXX_BORROWCK_NOTES"] == "1"
+  end
   bir = File.join(tmp, "#{n}.borrow.ir")
-  brc = tmo_status(timeout_s, *dump_cmd, "--ir", "--borrow", "--ir-loc", *dump_opts, *opts, src, out: bir)
+  said = File.join(tmp, "borrow.err")   # (its warnings are the compile's, which prints them)
+  shared = borrow_ir_from(borrow_in)
+  bir = borrow_in if shared
+  brc = shared ? 0 : tmo_status(timeout_s, *dump_cmd, "--ir", "--borrow", "--ir-loc", *dump_opts, *opts, src, out: bir, err: said)
+  if brc != 0
+    # A program that the front end does not take without the facts either is the compile's to report, or to build with gcc.
+    frc = tmo_status(timeout_s, *dump_cmd, "--ir", *dump_opts, *opts, src, out: File::NULL, err: File::NULL)
+    if frc != 0
+      not_checked.call("the front end failed (status #{frc})")
+      exit 0
+    end
+    $stderr.write(File.read(said))
+  end
   die("pathb-cc: #{src}: borrow check: the front end with the borrow facts failed (status #{brc})", 1) unless brc == 0
   checker_out = File.join(tmp, "borrowck.out")
   checker = [File.join(ROOT, "scripts", "mrb.rb"), File.join(ROOT, "scripts", "pathb-borrowck.rb"),
@@ -657,11 +764,33 @@ if borrow_gate == 1
              "--effects", File.join(ROOT, "scripts", "pathb-stdio.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-sqlite.effects"),
              "--emitted-only", bir]
-  crc = status_of(*checker, out: checker_out, err: [:child, :out])
-  report = File.file?(checker_out) ? File.read(checker_out) : ""
+  checker.insert(2, "--heap-use")
+  # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
+  checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
+  # A call without a contract is taken as opaque, and the rest of the function is checked. NFCXX_BORROWCK_ASSUME=0: such a function is
+  # refused, and named (what the checker's own census does).
+  checker.insert(2, "--assume-calls") unless ENV["NFCXX_BORROWCK_ASSUME"] == "0"
+  checker_err = File.join(tmp, "borrowck.err")
+  crc = tmo_status(timeout_s, *checker, out: checker_out, err: checker_err)
+  if crc == 124
+    not_checked.call("the checker ran over #{timeout_s} s (--timeout) and was stopped")
+    exit 0
+  end
+  report = [checker_err, checker_out].map { |f| File.file?(f) ? File.read(f) : "" }.join
+  report = report.lines.reject { |l| l.start_with?("inferred:") }.join
   # [[nfcxx::unchecked]] functions are named on standard error, whatever the verdict
   report.lines.select { |l| l.start_with?("unchecked:") }.each { |l| warn("pathb-cc: #{src}: #{l.strip}") }
-  details = report.lines.reject { |l| l.start_with?("unchecked:") || l.start_with?("inferred:") }
+  partly, details = report.lines.reject { |l| l.start_with?("unchecked:") }.partition { |l| l.start_with?("partly checked:") }
+  report = report.lines.reject { |l| l.start_with?("partly checked:") }.join
+  partly.each { |l| warn("pathb-cc: #{src}: borrow check #{l.strip}") } if !warn_only || ENV["NFCXX_BORROWCK_NOTES"] == "1"
+  if warn_only
+    unless crc == 1
+      not_checked.call("status #{crc}: #{details.first.to_s.strip}")
+      exit 0
+    end
+    $stderr.write("pathb-cc: #{src}: warning: borrow check:\n#{details.join}")
+    exit 0
+  end
   case crc
   when 0
     exit 0
@@ -694,17 +823,26 @@ if proof_gate == 1 || proof_on == 1
   exit 0 if proof_gate == 1
 end
 
-# -funsigned-char: the IR's plain char is renamed unsigned_char, outside the quoted names and strings
+# -funsigned-char: the IR's plain char is renamed unsigned_char, outside the quoted names and strings. arm64 Linux: plain char is
+# unsigned by the ABI (the front end folds constants that way already), unless -fsigned-char. An IR file that is given says what
+# it means: a merged module (--lto-ir) has units of both kinds.
+if qbe_target == "arm64" && RUBY_PLATFORM.match?(/\A(?:aarch64|arm64).*linux/) && i386 == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty? &&
+   !(opts.include?("-fsigned-char") || opts.include?("-fno-unsigned-char"))
+  uchar = 1
+end
 if uchar == 1
   text = File.read(ir)
   text = text.gsub(/"(?:[^"\\]|\\.)*"|(?<![\w:.$&%@])char(?!\w)/) { |m| m == "char" ? "unsigned_char" : m }
   File.write(ir, text)
 end
 
+# (arm64 ELF: on an arm64 host only, whose cc and objcopy the object takes)
+lto_elf = RUBY_PLATFORM.include?("linux") && (qbe_target == "amd64_sysv" || (qbe_target == "arm64" && RUBY_PLATFORM.match?(/\A(?:aarch64|arm64)/)))
+lto_macho = qbe_target == "arm64_apple" && RUBY_PLATFORM.include?("darwin") && mingw == 0 && csky == 0 && i386 == 0
 # --lto --lto-slim: the object is the IR and the unit's symbols, and the compile ends here. Where the IR cannot be stored (the
 # cases of --lto below), or the caller wants the assembly kept, the unit is compiled as usual.
 if LTO[:on] && LTO[:slim] && !LTO[:ir] && !LTO[:off] && keep.empty? && ENV["PATHB_IR"].to_s.empty? && ENV["NFCXX_PATHB_IL"] != "1" &&
-   (qbe_target == "amd64_sysv" || mingw == 1 || csky == 1) && i386 == 0 && RUBY_PLATFORM.include?("linux")
+   i386 == 0 && (lto_macho || lto_elf || ((mingw == 1 || csky == 1) && RUBY_PLATFORM.include?("linux")))
   exit 0 if lto_slim_object(ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)
 end
 
@@ -715,7 +853,7 @@ uname_m = Open3.capture2("uname", "-m")[0].chomp
 parts_min = mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
 in_parts = parts_min > 0 && emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && mingw == 0 && i386 == 0 &&
            ENV["NFCXX_PATHB_IL"] != "1" && keep.empty? && ir_count.nil? && asan_on == 0 && safe_on == 0 && prof_on == 0 &&
-           ENV["NFCXX_GCC"].to_s.empty? && qbe_target == "amd64_sysv" && uname_s == "Linux"
+           ENV["NFCXX_GCC"].to_s.empty? && lto_elf
 cut = 0   # the number of parts that the IR passes wrote themselves (tmp/parts/u.p0.ir ...), in place of the module
 cutter = []   # the options that asked the passes for them
 flat = nil
@@ -751,6 +889,12 @@ elsif !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].t
     irpasses << "--max-caller=#{ENV.fetch("NFCXX_INLINE_MAX_CALLER", "30000")}" if passes.include?("inline")
     # A caller over this many nodes takes only tiny callees (pathb-ir-opt --big-caller). NFCXX_INLINE_BIG_CALLER=0: no rule.
     irpasses << "--big-caller=#{ENV.fetch("NFCXX_INLINE_BIG_CALLER", "6000")}" if passes.include?("inline")
+    # Past 1.2 times its size a unit takes in no more ordinary functions (C++ inline functions and templates have the whole budget):
+    # SQLite's code is a quarter smaller and runs 0.6% more instructions, Lua's an eighth smaller and as fast. Not a link's
+    # merged module, whose cross-unit calls are what it is made for. NFCXX_INLINE_PLAIN_GROWTH=0: one budget for all.
+    if passes.include?("inline") && !LTO[:ir]
+      irpasses << "--max-plain-growth=#{ENV.fetch("NFCXX_INLINE_PLAIN_GROWTH", "1.2")}"
+    end
     irpasses << "--shrink-eh-frames" if passes.include?("inline")
     irpasses << thin_drop if thin_drop
     # a link's merged module: the growth budget is each unit's own (NFCXX_LTO_UNIT_BUDGETS=0: one for the module)
@@ -841,6 +985,13 @@ end
 trapimp = 1 if nofp != 0
 # --trap-checks is added when asked, or when the free-standing checks need it (the SSA emitter has the mode)
 ldopt << "--trap-checks" if trapchk == 1 || (trapimp == 1 && emitter == "ssa")
+# A null check right before an access through the pointer is left to the processor (qbe -N): page 0 is not mapped in a Linux
+# process. Not for a unit without an operating system (its checks are trap instructions), not next to the checks that report an
+# error, and not in a Rust build that keeps functions' assembly between builds (its keys do not have the option).
+if nullfaults.nil? && emitter == "ssa" && uname_s == "Linux" && uname_m == "x86_64" && qbe_target == "amd64_sysv" && i386 == 0 &&
+   mingw == 0 && csky == 0 && m16 == 0 && asan_on == 0 && safe_on == 0 && !ldopt.include?("--trap-checks") && ENV["NFCXX_ASM_CACHE"].to_s.empty?
+  ldopt << "--null-faults"
+end
 if nofp == 1 || nounwind == 1 || trapchk == 1 || vectorize == 1
   die("pathb-cc: --no-fp, --no-unwind, --trap-checks and --vectorize need the SSA emitter (--emitter=ssa)") unless emitter == "ssa"
 end
@@ -866,12 +1017,13 @@ if il_only
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
+  ldopt.delete("--null-faults")
   ldopt.delete("--stack-protector=#{guard}")
   ldopt.delete("--function-sections")   # applied to the IL on its way to QBE
   ldopt.delete("--data-sections")
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
-ssa_args = ["--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
+ssa_args = ["--qbe=#{qbe}", "-o", s_path, *own_codegen, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
 # A large unit: its code is generated in parts, side by side (docs/notes/pathb-lto.md, "Partitions"; scripts/pathb-lto.rb
 # --parts), as a link's merged module is. On sqlite3.c, 30 MB of IR after the passes, the SSA stage and QBE are two thirds of
 # the compile on one processor. From NFCXX_PARTS_MIN_IR bytes of function text after the passes (default 1 MiB; 0: never; the
@@ -964,6 +1116,25 @@ unless keep.empty?
   FileUtils.cp(ssa, keep) if File.file?(ssa)
 end
 
+# macOS: the IR (--lto) goes into the object with the assembly, or with the link that joins the vector helpers (lto_sections). And an internal
+# name that crosses a cut of a link's module (FILE.hidden, scripts/pathb-lto.rb own_names) is a hidden symbol where it is defined.
+lto_stored = false
+lto_sections = []
+if lto_macho && LTO[:on] && !LTO[:ir] && !LTO[:off] && ENV["PATHB_IR"].to_s.empty?
+  payload = lto_payload(raw == 1 ? "#{ir}.raw" : ir, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), "1")
+  if payload
+    if vec_obj then lto_sections = ["-sectcreate", "__LLVM", "__nfcxx_lto", payload, "-sectcreate", "__LLVM", "__nfcxx_lto_vh", vec_obj]
+    else File.open(s_path, "a") { |f| f.write(lto_macho_sections(payload)) }
+    end
+    lto_stored = true
+  end
+elsif lto_macho && LTO[:ir] && File.size?("#{LTO[:ir]}.hidden")
+  labels = {}
+  File.read(s_path).split("\n").each { |l| labels[l.delete_prefix("\"").chomp(":").chomp("\"")] = true if l.end_with?(":") }
+  names = File.read("#{LTO[:ir]}.hidden").split("\n").map { |s| "_#{s}" }.select { |s| labels[s] }
+  File.open(s_path, "a") { |f| f.write(names.map { |s| "\t.globl #{s}\n\t.private_extern #{s}\n" }.join) }
+end
+
 if LTO[:parted]
   nil   # the parts' objects are joined already
 elsif csky == 1
@@ -988,7 +1159,8 @@ elsif own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File
   # done
 else
   asw = asopt.map { |x| "-Wa,#{x}" }
-  run!("cc", *cc32, "-c", *asw, "-o", out, s_path)
+  arch = { "amd64_apple" => %w[-arch x86_64], "arm64_apple" => %w[-arch arm64] }[qbe_target] || []   # (the other Mac's code too)
+  run!("cc", *cc32, *arch, "-c", *asw, "-o", out, s_path)
 end
 
 # the vector helpers join the object (a relocatable link)
@@ -996,16 +1168,17 @@ if vec_obj
   joined = File.join(tmp, "#{n}.joined.o")
   # (the helpers carry no DSP attribute, which ld refuses to mix: see scripts/nfcxx-csky.rb)
   mix = csky == 1 && csky_cpu.end_with?("803e", "803ef") ? ["--no-warn-mismatch"] : []
-  run!(csky == 1 ? "#{csky_prefix}ld" : mingw == 1 ? "x86_64-w64-mingw32-ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
+  run!(csky == 1 ? "#{csky_prefix}ld" : mingw == 1 ? "x86_64-w64-mingw32-ld" : "ld", *mix, "-r", *lto_sections, "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
   FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
 end
 
 # --lto: the IR as the front end wrote it (before the passes) joins the object, with the unit's GNU vector helpers when it has any
-if LTO[:on] && !LTO[:ir]
+if LTO[:on] && !LTO[:ir] && !lto_stored
   why = LTO[:off] ? "not with #{LTO[:off]}" : nil
-  # (ELF: x86-64, and the 32-bit x86 target's objects, which objcopy and the link step read as well; COFF: Windows x64)
-  why ||= "x86 Linux, Windows x64 and C-SKY only" unless uname_s == "Linux" && (qbe_target == "amd64_sysv" || mingw == 1 || csky == 1)
+  # (ELF: x86-64, arm64, and the 32-bit x86 target's objects, which objcopy and the link step read as well; COFF: Windows x64)
+  why ||= "gzip failed" if lto_macho && ENV["PATHB_IR"].to_s.empty?
+  why ||= "x86 and arm64 Linux, arm64 macOS, Windows x64 and C-SKY only" unless lto_macho || lto_elf || (uname_s == "Linux" && (mingw == 1 || csky == 1))
   why ||= "the IR was given (PATHB_IR)" unless ENV["PATHB_IR"].to_s.empty?
   if why.nil?
     why = lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp, lto_extra(safe_on, asan_on, prof_on, src, ld_trap), vec_obj)

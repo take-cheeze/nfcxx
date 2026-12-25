@@ -18,7 +18,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "common"))
-from run_q8b import batch_inputs, generate_batch, slot_mask  # noqa: E402
+from run_q8b import batch_inputs, batch_passes, batch_slot_inputs, choose_batch, generate_batch, generate_redo, shared_prefix, slot_mask  # noqa: E402
 
 
 class Model:
@@ -41,6 +41,45 @@ class Model:
             self.slots[c] = spec[r][1]
         assert int(wmask.sum()) == len(spec)
         return np.array(out)
+
+
+class SlotModel(Model):
+    """the same over batch_slot_inputs (--scatter): the pass's tokens written first, then each row reads the slots it sees"""
+
+    def __init__(self, rows, cache_len, span, shared):
+        super().__init__(rows, cache_len, span)
+        self.shared, self.at = shared, {}
+
+    def step(self, spec):
+        hidden, pos, mask, wslot = batch_slot_inputs(self.emb, spec, self.rows, self.cache_len, self.span, self.shared)
+        for r in range(self.rows):
+            self.slots[wslot[r]], self.at[wslot[r]] = int(hidden[r, 0]), pos[r]
+        out = []
+        for r in range(self.rows):
+            cs = np.nonzero(mask[r] == 0)[0]
+            assert [self.at[c] for c in cs] == list(range(pos[r] + 1))  # every earlier position once, in slot order
+            out.append(2 + zlib.crc32(np.array([self.slots[c] for c in cs], np.int64).tobytes()) % (self.vocab - 2))
+        assert out[len(spec):] == [out[len(spec) - 1]] * (self.rows - len(spec))
+        return np.array(out[: len(spec)])
+
+
+def test_shared():
+    """the prompts' common start fed once: the same outputs as each prompt alone, fewer rows, slots reused"""
+    rng = np.random.default_rng(4)
+    head = list(rng.integers(2, 900, 7))
+    prompts = [head + list(rng.integers(2, 900, rng.integers(1, 30))) for _ in range(23)]
+    rows, C = 16, 2048
+    assert shared_prefix(prompts, rows) == 7 and shared_prefix(prompts, 4) == 4 and shared_prefix(prompts[:1], rows) == 0
+    assert shared_prefix([head, head], rows) == 6  # a token of its own left to feed
+    alone = [generate_batch(Model(rows, C, C).step, [p], 1, rows, C, 30, {1})[0][0] for p in prompts]
+    used = {}
+    for shared in (0, 3, 7):
+        for batch in (4, 16):
+            m = SlotModel(rows, C, C // batch, shared)
+            outs, _, used[shared, batch] = generate_batch(m.step, prompts, batch, rows, C // batch, 30, {1}, shared)
+            assert outs == alone, (shared, batch)
+    assert all(used[0, b] - used[7, b] == 7 * 22 for b in (4, 16)), used
+    print("shared prompt start ok")
 
 
 def main():
@@ -173,6 +212,60 @@ def test_nbits():
     print("int4 weights in external data ok (DequantizeLinear and MatMulNBits)")
 
 
+def test_choose():
+    """--batch auto: the passes foretold from lengths alone are the ones the scheduler takes, few texts get the program with fewer
+    rows and many the one with more, and a text whose slots run out is decoded again with room for all of max_new"""
+    rng = np.random.default_rng(5)
+    prompts = [[7, 8, 9, 100 + i] + rng.integers(20, 99, rng.integers(4, 30)).tolist() for i in range(40)]  # token 3 says which
+    outs = rng.integers(1, 20, 40).tolist()
+    for rows, batch, shared in ((48, 24, 3), (64, 40, 3), (32, 16, 0)):
+        owner = {}
+
+        def step(spec):  # the stop token when a text has given its number of tokens
+            out = []
+            for g, t, p in spec:
+                if p == 3:
+                    owner[g] = t - 100
+                i = owner.get(g)
+                out.append(1 if i is not None and p >= 3 and p == len(prompts[i]) + outs[i] - 2 else 5)
+            return out
+
+        got, passes, _ = generate_batch(step, prompts, batch, rows, 64, 30, {1}, shared)
+        assert [len(o) for o in got] == outs
+        assert passes == batch_passes([len(p) for p in prompts], outs, batch, rows, 64, shared), (rows, batch, shared)
+    programs = [(48, 3136), (64, 4224)]
+    assert choose_batch([20] * 16, 32, programs)[1] == 48 and choose_batch([30] * 400, 32, programs)[1] == 64
+    m = {}
+
+    def step_for(span):  # a text gives 5s, then the stop token after outs[i] tokens; spans seen are recorded
+        owner = {}
+        m.setdefault("spans", []).append(span)
+
+        def step(spec):
+            out = []
+            for g, t, p in spec:
+                if p == 3:
+                    owner[g] = t - 100
+                i = owner.get(g)
+                out.append(1 if i is not None and p >= 3 and p == len(prompts[i]) + outs[i] - 2 else 5)
+            return out
+        return step
+
+    outs[7], prompts[7] = 60, prompts[7][:4] + [50] * 20  # 84 slots, where 16 at a time have 64
+    got, _, _, redone = generate_redo(step_for, prompts, 16, 32, 1024, 70, {1}, 3)
+    assert redone == 1 and [len(o) for o in got] == outs and got[7][-1] == 1 and m["spans"][0] == 64 and m["spans"][1] >= 24 + 70
+    m.clear()
+    assert generate_redo(step_for, prompts, 8, 32, 1024, 70, {1}, 3)[3] == 0 and m["spans"] == [128]
+    try:
+        choose_batch([5000], 10, programs)
+        raise SystemExit("a prompt longer than every program's slots was accepted")
+    except AssertionError as e:
+        assert "no program has slots" in str(e)
+    print("program and batch chosen from the prompts' lengths ok")
+
+
 if __name__ == "__main__":
+    test_choose()
+    test_shared()
     test_scatter()
     test_nbits()

@@ -17,6 +17,8 @@
 # The thunks (generated only for the signatures that need them, from the x87 forms of the IR, see x87_thunks_asm in
 # scripts/pathb-x87-thunks.rb):
 #   entry F:  C calls F; the thunk calls __nfcxx_ldr_F with the internal view and returns q0 (and q1).
+#             A "." after the classes: F is variadic. The thunk makes the va_list (32 bytes: __stack, __gr_top, __vr_top, __gr_offs,
+#             __vr_offs) that va_start gives, over the registers it saved, and passes its address after the result pointer.
 #   call F:   Path B calls __nfcxx_x87c_F with the internal view; the thunk calls F with the C view and stores q0 (and
 #             q1) at the result pointer.
 #   icall:    the same with the C-convention callee, a function pointer, after the result pointer (in x16 for the call).
@@ -98,7 +100,7 @@ module A64Thunks
         raise ArgumentError, "a64 thunk: unknown class #{l.inspect}"
       end
     end
-    [locs, up(nsaa, 16)]
+    [locs, up(nsaa, 16), [ngrn, nsrn, up(nsaa, 8)]]
   end
 
   # The internal (QBE arm64) locations of the internal view: a scalar takes the next free register of its kind, else an
@@ -291,12 +293,16 @@ module A64Thunks
 
   # The entry thunk: C calls name with the C view of the parameters, and the internal call takes the internal view.
   def entry(name, linkage, cls, res)
+    variadic = cls.end_with?(".")
+    cls = cls.delete_suffix(".")
     cl = cls.chars
-    c_locs, = alloc_c(cl)
+    c_locs, _, used = alloc_c(cl)
     il = internal_letters(cls)
     il += ["i"] if res_has_slot?(res)
+    il += ["i"] if variadic
     i_locs, i_stack = alloc_i(il)
-    fr = frame(i_stack, cl.count { |l| by_pointer?(l) })
+    ntemps = cl.count { |l| by_pointer?(l) }
+    fr = frame(i_stack, variadic ? ntemps + 1 : ntemps)
     out = [".text", ".balign 16"]
     out << ".globl #{name}" if linkage == "global"
     out << ".weak #{name}" if linkage == "weak"
@@ -321,6 +327,22 @@ module A64Thunks
         out << "\tadd x10, sp, ##{fr.res}"
         out << "\tstr x10, [sp, ##{rl[:off]}]"
       end
+    end
+    if variadic
+      va = fr.tmp + 32 * ntemps
+      out << "\tadd x10, sp, ##{fr.in_stack + used[2]}"    # __stack: after the named arguments
+      out << "\tstr x10, [sp, ##{va}]"
+      out << "\tadd x10, sp, ##{fr.sv + 64}"               # __gr_top, __vr_top: the ends of the saved registers
+      out << "\tstr x10, [sp, ##{va + 8}]"
+      out << "\tadd x10, sp, ##{fr.svq + 128}"
+      out << "\tstr x10, [sp, ##{va + 16}]"
+      out << "\tmov w10, ##{8 * (used[0] - 8)}"           # __gr_offs, __vr_offs: minus the bytes of the registers left
+      out << "\tstr w10, [sp, ##{va + 24}]"
+      out << "\tmov w10, ##{16 * (used[1] - 8)}"
+      out << "\tstr w10, [sp, ##{va + 28}]"
+      vl = i_locs.last
+      out << "\tadd #{vl[:k] == :x ? "x#{vl[:n]}" : "x10"}, sp, ##{va}"
+      out << "\tstr x10, [sp, ##{vl[:off]}]" unless vl[:k] == :x
     end
     out << "\tbl __nfcxx_ldr_#{name}"
     if res == "L"

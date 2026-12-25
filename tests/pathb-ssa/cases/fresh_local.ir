@@ -1,0 +1,17 @@
+(ir-module "fresh_local.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(function "main" (ret int) (params (param %0 "n" int))
+  (slot "i" int 4 4) (slot "s" int 4 4) (slot "x" int 4 4) (slot "y" int 4 4)
+  (store int $"i" (const int 0)) (store int $"s" (const int 0))
+  (loop
+    (body
+      (let %1 int (load int $"i"))
+      (let %2 bool (lt.s int %1 %0))
+      (if %2 (then) (else (break)))
+      (life-start $"x")
+      (let %3 bool (lt.s int %1 (const int 2)))
+      (if %3 (then (store int $"x" (const int 5))) (else (store int $"y" %1)))
+      (if %3 (then (let %4 int (load int $"x")) (let %5 int (load int $"s")) (let %6 int (wadd int %5 %4)) (store int $"s" %6)) (else)))
+    (step
+      (let %7 int (load int $"i")) (let %8 int (wadd int %7 (const int 1))) (store int $"i" %8)))
+  (let %9 int (load int $"s"))
+  (return %9))

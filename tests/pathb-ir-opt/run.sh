@@ -36,6 +36,13 @@ if ! grep -q '(call int &"decls"' "$out/tiny_on.ir" && grep -q '(call int &"decl
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=1.3 tiers.ir > "$out/tiers_on.ir" || fail=1
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=1.3 --tiers= tiers.ir > "$out/tiers_off.ir" || fail=1
 if ! grep -q '(call int &"mid"' "$out/tiers_on.ir" && grep -q '(call int &"mid"' "$out/tiers_off.ir"; then echo "inline tiers: ok"; else echo "inline tiers: FAIL"; fail=1; fi
+# --max-plain-growth: past it an ordinary function stays a call, and a tiny callee and a C++ inline function or template (weak)
+# still go in; "weak attr" (__attribute__((weak))) is ordinary.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=9 --max-plain-growth=0.5 tiers.ir > "$out/plain_on.ir" 2> "$out/plain_on.err" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=9 tiers.ir > "$out/plain_off.ir" || fail=1
+sed '/^(function "mid"/a\  (weak)' tiers.ir > "$out/tiers_weak.ir"
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=9 --max-plain-growth=0.5 "$out/tiers_weak.ir" > "$out/plain_weak.ir" || fail=1
+if grep -q '(call int &"mid"' "$out/plain_on.ir" && ! grep -q '(call int &"mid"' "$out/plain_off.ir" && ! grep -q '(call int &"mid"' "$out/plain_weak.ir"; then echo "plain growth: ok"; else echo "plain growth: FAIL"; fail=1; fi
 # --device-module: a callee over --max-callee is still inlined where the call passes the address of a local array ("acc" with
 # k's `float sum[4]`, which then can be scalar-replaced), not where it passes another pointer ("acc2"), nor a callee that
 # calls one over the cap itself ("wrap", which calls acc2); without --device-module they all stay calls.
@@ -197,6 +204,17 @@ printf 'k\nnosuch\n' > "$out/nosuch.kernels"
 if [ "$(grep -oE '^\((function|global) "[^"]+"' "$out/kernel_roots.ir" | tr '\n' ' ')" = '(global "g_table" (function "used_helper" (function "_Z1kPii" ' ] \
    && [ "$(grep -c '^(function' "$out/kernel_roots_all.ir")" = 5 ]; then
   echo "kernel roots: ok"; else echo "kernel roots: FAIL"; fail=1; fi
+# const_flow.ir (--device-module): a const table's element at a constant place is its value, but not at a variable one, nor one
+# the host may set (a section) or a kernel may write; a switch on a constant inside a loop that runs once leaves only the
+# address its case makes, so the struct goes; a struct zeroed by words that has a bool field goes too. For the host none does.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa --device-module const_flow.ir > "$out/const_flow.ir" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa const_flow.ir > "$out/const_flow_host.ir" || fail=1
+cf() { grep "^(function \"$1\"" "$out/const_flow.ir"; }
+if [ "$(cf tables | grep -o '(load float' | wc -l)" = 3 ] && cf tables | grep -q '(const float 2.5)' \
+   && ! cf member | grep -qE '\(switch|\(loop|struct "V"' && ! cf zeroed | grep -q 'struct "S"' \
+   && grep '^(function "member"' "$out/const_flow_host.ir" | grep -q '(switch' \
+   && [ "$(grep '^(function "tables"' "$out/const_flow_host.ir" | grep -o '(load float' | wc -l)" = 4 ]; then
+  echo "constant tables and control flow: ok"; else echo "constant tables and control flow: FAIL"; fail=1; fi
 # --unswitch (with --device-module): flag_loop tests the slot "use", which the loop never writes and whose address is not
 # taken, so the loop becomes two copies under one test before it; the then copy has the if's statements as a block, the
 # else copy an empty block and fresh registers. flag_written stores to "use" in the loop and flag_escapes passes its
@@ -210,8 +228,21 @@ if us_fn flag_loop "$out/unswitch.ir" | grep -q '(block (let %24 bool (load bool
    && us_fn flag_loop "$out/unswitch.ir" | grep -q '(let %21 bool (load bool $"use")) (block))' \
    && [ "$(us_fn flag_written "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 1 ] \
    && [ "$(us_fn flag_escapes "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 1 ] \
-   && [ "$(grep -o '(loop' "$out/unswitch_host.ir" | wc -l)" = 3 ]; then
+   && [ "$(grep -o '(loop' "$out/unswitch_host.ir" | wc -l)" = 7 ]; then
   echo "unswitch: ok"; else echo "unswitch: FAIL"; fail=1; fi
+# warp_loop's two loops have a shuffle. As a kernel, the one that tests a parameter becomes two copies and the one that tests
+# the thread's id stays one: the warp's threads would shuffle in different copies. Not known to be a kernel, both stay.
+# A field of a struct parameter is the same for every thread (warp_field) unless the kernel writes it (warp_field_written).
+printf 'warp_loop\nwarp_field\nwarp_field_written\n' > "$out/warp.kernels"
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --kernel-roots="$out/warp.kernels" --device-module --unswitch unswitch.ir > "$out/unswitch_warp.ir" || fail=1
+wl=$(us_fn warp_loop "$out/unswitch_warp.ir")
+if [ "$(grep -o '(loop' <<< "$wl" | wc -l)" = 3 ] \
+   && [ "$(grep -oE '\(load bool \$"(use|edge)"\)\) \(if %[0-9]+ \(then \(loop' <<< "$wl" | grep -c use)" = 1 ] \
+   && ! grep -qE '\(load bool \$"edge"\)\) \(if %[0-9]+ \(then \(loop' <<< "$wl" \
+   && [ "$(us_fn warp_field "$out/unswitch_warp.ir" | grep -o '(loop' | wc -l)" = 2 ] \
+   && [ "$(us_fn warp_field_written "$out/unswitch_warp.ir" | grep -o '(loop' | wc -l)" = 1 ] \
+   && [ "$(us_fn warp_loop "$out/unswitch.ir" | grep -o '(loop' | wc -l)" = 2 ]; then
+  echo "unswitch with a shuffle: ok"; else echo "unswitch with a shuffle: FAIL"; fail=1; fi
 # label_loop's goto and label stay in the loop: the else copy's are renamed (sw.end.ius0), and the #pragma unroll marker
 # before its for-block is in both arms, each before a for-block of its own. goto_out jumps out of its loop: one loop.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --device-module --unswitch unswitch_label.ir > "$out/unswitch_label.ir" || fail=1

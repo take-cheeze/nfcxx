@@ -21,6 +21,7 @@ base = ENV["PATHB_BASE"].to_s.empty? ? File.join(ROOT, "build", "pathb", "edg-ba
 die("pathb-dump: harness not built; run scripts/setup-pathb.sh") unless File.executable?(cpfe)
 
 std = ""
+gnu_std = false   # -std=gnu++NN, -std=gnuNN: not EDG's strict mode, which defines __STRICT_ANSI__ and has no 1.0i
 user_gnu = []
 fe_dialect = "g++"
 files = []
@@ -52,8 +53,11 @@ while i < args.size
   when "--stats" then env["NFCXX_PATHB_STATS"] = "1"
   when "--ir-loc" then env["NFCXX_IR_LOC"] = "1"
   when "--ir-scopes" then env["NFCXX_IR_SCOPES"] = "1"
+  when "--ir-fresh" then env["NFCXX_IR_FRESH"] = "1"
   when "--ir-noinline" then env["NFCXX_IR_NOINLINE"] = "1"
   when "--borrow" then env["NFCXX_PATHB_BORROW"] = "1"
+  # --borrow-out=FILE: what --borrow --ir-loc prints goes to FILE besides, from the same parse (be/nfcxx_ir.c nfcxx_ir_back_end)
+  when /\A--borrow-out=/ then env["NFCXX_IR_BORROW_OUT"] = HostSys.abs_path(arg.delete_prefix("--borrow-out="))
   when "--proof"
     env["NFCXX_IR_PROOF"] = "1"
     env["NFCXX_IR_NSW"] = "1"
@@ -77,8 +81,15 @@ while i < args.size
     i += 1
     die("pathb-dump: --target needs a name") unless i < args.size
     target = args[i]
-  when /\A-std=c\+\+/ then std = "--c++#{arg.delete_prefix("-std=c++")}"
-  when "-std=c89", "-std=c99", "-std=c11", "-std=c17", "-std=c18", "-std=c23" then std = "--#{arg.delete_prefix("-std=")}"
+  when /\A-std=(c|gnu)\+\+/
+    std = "--c++#{arg.sub(/\A-std=(c|gnu)\+\+/, "")}"
+    gnu_std = arg.start_with?("-std=gnu")
+  when "-std=gnu89", "-std=gnu99", "-std=gnu11", "-std=gnu17", "-std=gnu18", "-std=gnu23"
+    std = "--c#{arg.delete_prefix("-std=gnu")}"
+    gnu_std = true
+  when "-std=c89", "-std=c99", "-std=c11", "-std=c17", "-std=c18", "-std=c23"
+    std = "--#{arg.delete_prefix("-std=")}"
+    gnu_std = false
   when /\A-std=/ then die("pathb-dump: unknown standard #{arg.delete_prefix("-std=")}")
   when /\A-I./ then user_opts << "-I#{HostSys.abs_path(arg.delete_prefix("-I"))}"
   when /\A-[DU]./ then user_opts << arg
@@ -145,6 +156,19 @@ if fe_dialect == "clang" && lang == "c++"
   clang_opts = ["--clang_version=#{cv}"] if cv
 end
 
+# macOS: another unit's thread_local is reached through the wrapper _ZTW which that unit defines, as with clang
+env["NFCXX_IR_TLS_WRAPPERS"] = "1" if RUBY_PLATFORM.include?("darwin") && target.empty? && lang == "c++"
+
+# arm64 hosts: the ABI's va_list (scripts/setup-pathb.sh). Not for the x86-64 code of an Intel Mac, whose va_list is the System V one
+if target.empty? && !cuda_device && RUBY_PLATFORM.match?(/aarch64|arm64/) && !ENV["PATHB_QBE_TARGET"].to_s.start_with?("amd64")
+  if RUBY_PLATFORM.include?("darwin")
+    env["NFCXX_IR_VA_LIST"] = "pointer"
+    env["NFCXX_IR_VALIST_PTR"] = "1"
+  else
+    env["NFCXX_IR_VA_LIST"] = "aapcs64"
+  end
+end
+
 target_opts = []
 # mingw64 (Windows x64, docs/notes/pathb-windows.md) may be hosted: the headers are MinGW-w64's, as its g++ sees them
 # (NFCXX_CXX / NFCXX_CC default to x86_64-w64-mingw32-g++ / -gcc for the include list and the GNU version).
@@ -177,6 +201,8 @@ gnu_opts = []
 cuda_device_opts = cuda_device ? ["--cuda", "--no_exceptions"] : []
 # a device unit's `const T *__restrict__` parameters are marked (noalias-ro): the PTX emitter reads them with ld.global.nc
 env["NFCXX_IR_RESTRICT"] = "1" if cuda_device
+# a device unit: every inline asm is PTX, and a bit-field access is printed as shifts and masks (be/nfcxx_ir.c)
+env["NFCXX_IR_DEVICE"] = "1" if cuda_device
 # Hosted, or --eh-runtime: the program links EDG's runtime; with per-thread EH state (the eh-tls marker), the EH variables are thread-local
 edg_build = ENV["EDG_BUILD"].to_s.empty? ? File.join(ROOT, "build", "edg") : ENV["EDG_BUILD"]
 eh_tls = []
@@ -210,6 +236,7 @@ end
 uname_s = Open3.capture2("uname", "-s")[0].chomp
 uname_m = Open3.capture2("uname", "-m")[0].chomp
 posix_def = uname_s == "Darwin" ? ["-D_DARWIN_C_SOURCE", "-U__BLOCKS__"] : ["-D_POSIX_SOURCE"]
+posix_def = [] if gnu_std && lang == "c" && uname_s != "Darwin"   # as gcc: glibc gives its default set of names only when none is asked for
 posix_def = ["--preinclude", "#{ROOT}/lib/pathb/mingw64_macros.h"] if mingw
 posix_def = [] if csky   # newlib declares POSIX by default, as under csky-elf-gcc
 posix_def = ["--preinclude", "#{ROOT}/lib/pathb/csky_macros.h"] if csky
@@ -219,6 +246,7 @@ if hosted != "0" && uname_s == "Darwin"
   posix_def = ["-D_DARWIN_C_SOURCE", "-U__BLOCKS__"]
   darwin_opts = ["--preinclude", "#{ROOT}/lib/pathb/clang_macros.h", "-I", "#{ROOT}/lib/pathb/darwin-include"]
   darwin_opts << "-D_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT" if uname_m == "arm64"
+  darwin_opts << "-D__STRICT_ANSI__=1" unless gnu_std   # as clang under -std=c++NN; EDG defines it itself on Linux only
 end
 # Hosted on Linux aarch64: an empty math-vector header stands in for GCC's AdvSIMD/SVE one
 if hosted != "0" && uname_s == "Linux" && (uname_m == "aarch64" || uname_m == "arm64")
@@ -237,7 +265,7 @@ files.each do |file|
       else "#{File.realpath(File.dirname(file))}/#{File.basename(file)}" rescue File.expand_path(file)
       end
   run = lambda do |used|
-    cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, dialect, "--wdir", "/", *gnu_opts, *used, *user_opts,
+    cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, *(gnu_std ? ["--no_strict_gnu"] : []), dialect, "--wdir", "/", *gnu_opts, *used, *user_opts,
            *sys_inc, *target_opts, *cuda_device_opts, *eh_tls, "--sys_include=#{base}/include", f]
     system(env, *cmd, chdir: base)
     $?

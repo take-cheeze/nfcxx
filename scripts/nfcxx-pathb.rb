@@ -99,7 +99,7 @@
 #   exists PATH                PATH (relative to WORK) exists (the SYCL pre-pass test reads an -I directory's header)
 #   pathb-status PATH CODE     scripts/pathb-cc.rb exits with CODE on the source PATH (absent: 0)
 #
-# Read from the environment: NFCXX_LD, NFCXX_DIALECT and NFCXX_BORROWCK (PLAN_ENV: the defaults the bash sets before its arguments).
+# Read from the environment: NFCXX_LD, NFCXX_DIALECT and the -fborrowck variables, which are pathb-cc's (PLAN_ENV: the defaults the bash sets before its arguments).
 # Assumed, not read: the environment (other NFCXX_* variables are not read: the harness runs the bash with none), the
 # repository tools (ensure_tool finds them fresh), the build of pathb-cc itself (its harness is inside pathb-cc: its status
 # is the pathb-status fact), and the host GNU version and dialect (only an explicit --dialect reaches the command line).
@@ -138,17 +138,6 @@ class PlanExec < StandardError
 end
 
 DRIVER = "ROOT/nfcxx".freeze
-# -fborrowck (the driver exports NFCXX_BORROWCK=1): the compile's borrow check runs first, as a gate step (pathb-cc.rb
-# --borrow-gate). A lifetime error ends the plan (CHECK exit), so the Path B compile's gcc fallback cannot build the program
-# anyway. A construct the checker refuses is a note, and the compile goes on.
-def borrowck_gate(lines, argv, on)
-  return unless on
-  gate = argv.dup
-  gate.insert(1, "--borrow-gate")
-  lines << ["RUN", *gate]
-  lines << ["CHECK", "exit"]
-end
-
 def proof_gate(lines, argv, on)
   return unless on
   gate = argv.dup
@@ -170,7 +159,7 @@ IR_RT = "nfcxx_ir.c".freeze
 PROF_WRAP = "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".freeze
 CHOICES = %w[default pathb gcc].freeze
 # the environment variables the plan reads (the bash's defaults for the linker and the dialect): their values are the facts'
-PLAN_ENV = %w[NFCXX_LD NFCXX_DIALECT NFCXX_BORROWCK NFCXX_PROOF].freeze
+PLAN_ENV = %w[NFCXX_LD NFCXX_DIALECT NFCXX_BORROWCK NFCXX_BORROWCK_INIT NFCXX_PROOF].freeze
 # the -fsanitize= checks the bash implements (its sanitize block; docs/notes/ubsan.md)
 SANITIZE_CHECKS = %w[undefined signed-integer-overflow integer-divide-by-zero shift bounds null unreachable return
                      float-cast-overflow].freeze
@@ -310,7 +299,7 @@ class Plan
     @compile_only = false
     @outset = false
     @out = "a.out"
-    @std = "23"
+    @std = "c++23"
     @xlang = ""
     @pic = false
     @shared = false
@@ -446,8 +435,11 @@ class Plan
         @sanitize = ""
       elsif x.start_with?("-fsanitize=")
         # the bash joins the values in order (sanitize=${sanitize:+$sanitize,}VALUE) and checks each name after the loop
-        value = x.delete_prefix("-fsanitize=")
-        @sanitize = @sanitize.to_s.empty? ? value : "#{@sanitize},#{value}"
+        # address among the checks (-fsanitize=address,undefined) is AddressSanitizer beside the others
+        names = x.delete_prefix("-fsanitize=").split(",", -1)
+        @asan = true if names.delete("address")
+        value = names.join(",")
+        @sanitize = @sanitize.to_s.empty? ? value : "#{@sanitize},#{value}" unless value.empty?
       elsif x.start_with?("-fsanitize-")
         refuse("nfcxx: #{x} is not supported (only -fsanitize=address; docs/notes/asan.md)")
       elsif x.start_with?("-fno-sanitize=")
@@ -470,9 +462,9 @@ class Plan
         @outset = true
         i += 1
       elsif x.start_with?("-std=c++")
-        @std = x.delete_prefix("-std=c++")
+        @std = x.delete_prefix("-std=")
       elsif x.start_with?("-std=gnu++")
-        @std = x.delete_prefix("-std=gnu++")
+        @std = x.delete_prefix("-std=")
       elsif x == "-E"
         @preprocess = true
       elsif x == "-P"
@@ -633,7 +625,7 @@ class Plan
   # The -E exec of the bash: g++ preprocesses with the options in its order (-std, -x, -P, the -I/-D/-U, -isystem, -include,
   # the sources, - for stdin, -o). The C sources are not in it (the bash keeps them out of its source list).
   def preprocess_exec
-    argv = ["-E", "-std=c++#{@std}"]
+    argv = ["-E", "-std=#{@std}"]
     argv += ["-x", @xlang] unless @xlang.empty?
     argv += @ppflags
     argv += @cflags
@@ -676,19 +668,13 @@ class Plan
   end
 
   # One pathb-cc call on a C++ source; returns its status (the pathb-status fact).
-  # -fborrowck: the driver exports NFCXX_BORROWCK=1 (PLAN_ENV), read through the facts like the other driver variables
-  def borrowck_on?
-    @facts.env_value("NFCXX_BORROWCK") == "1"
-  end
-
   def proof_on?
     @facts.env_value("NFCXX_PROOF") == "1"
   end
 
   def pathb_cc(source, dst)
     cuda = @cuda_unit ? ["--cuda"] : []   # cuda_opts of the bash: the host copy of a .cu input is compiled with --cuda
-    argv = [PATHB_CC, *@pb_flags, "-std=c++#{@std}", *@cflags, *@pb_pre, *cuda, source, "-o", dst]
-    borrowck_gate(@lines, argv, borrowck_on?)
+    argv = [PATHB_CC, *@pb_flags, "-std=#{@std}", *@cflags, *@pb_pre, *cuda, source, "-o", dst]
     proof_gate(@lines, argv, proof_on?)
     @lines << ["RUN", *argv]
     @facts.status(source)
@@ -727,8 +713,7 @@ class Plan
   def compile_c_files
     @cfiles.each_with_index do |c, n|
       dst = "TMP/#{n}.o"
-      argv = [PATHB_CC, *@pb_flags, "-std=c11", *@cflags, c, "-o", dst]
-      borrowck_gate(@lines, argv, borrowck_on?)
+      argv = [PATHB_CC, *@pb_flags, "-std=gnu17", *@cflags, c, "-o", dst]
       @lines << ["RUN", *argv]
       check_status(c, @facts.status(c))
       @c_objs << dst
@@ -951,9 +936,8 @@ class CompilePlan
       next if f.start_with?("-") || f.end_with?(".o", ".a", ".so")
 
       dst = scalar("outset") == "1" ? scalar("out") : NfcxxObjname.object_name(f).to_s
-      argv = ["#{root}/scripts/pathb-cc.rb", *list("pb_flags"), "-std=c++#{scalar("std").delete_prefix("--c++")}",
+      argv = ["#{root}/scripts/pathb-cc.rb", *list("pb_flags"), "-std=#{scalar("std").delete_prefix("--")}",
               *list("cflags"), *list("pb_pre"), *list("cuda_opts"), *module_opts, f, "-o", dst]
-      borrowck_gate(@lines, argv, borrowck_on?)
       @lines << ["RUN", *argv]
       check(f)
     end
@@ -964,11 +948,6 @@ class CompilePlan
 
   def root
     scalar("root")
-  end
-
-  # -fborrowck: the driver's own environment (NFCXX_BORROWCK=1), as the records route has no facts to read it from
-  def borrowck_on?
-    ENV["NFCXX_BORROWCK"] == "1"
   end
 
   # the module options of the compile: the driver's modopts when the module scan found a module (else none)

@@ -18,6 +18,21 @@ module ScriptWorldMrbbcBuild
 
   ROOT = File.expand_path('../../..', __dir__)
 
+  # the code generator (tools/pathb-cg, or QBE: scripts/mrbbc-codegen says which)
+  CODEGEN = File.join(ROOT, 'scripts/mrbbc-codegen')
+
+  def self.ensure_codegen
+    system(CODEGEN, '--check') or abort 'no code generator (above)'
+    CODEGEN
+  end
+
+  # what the generator is made of: the script, tools/pathb-cg's sources (which are built when they changed) and, for the functions
+  # that pathb-cg refuses, QBE when it is there
+  def self.codegen_inputs
+    [CODEGEN, File.join(ROOT, 'scripts/pathb-cg.rb'), *Dir[File.join(ROOT, 'tools/pathb-cg/*.{cpp,h}')].sort,
+     *(File.file?(qbe) ? [qbe] : [])]
+  end
+
   # the QBE and the mrbbc lowerer a build runs (QBE and BC2CPP_MRBBC_LOWER override them)
   def self.qbe = ENV.fetch('QBE', File.join(ROOT, 'build/qbe/qbe'))
   def self.lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(ROOT, 'build/mrbbc/mrbbc_lower'))
@@ -52,6 +67,22 @@ module ScriptWorldMrbbcBuild
     lower
   end
 
+  # The json library of a compiled program: its Ruby half is compiled before the program (JSON_PRELUDE), and the parser and
+  # the string quoting are nfcpoly's, linked from JSON_HOST (tests/mrbbc/runtime/mrbrt_json.h).
+  JSON_PRELUDE = File.join(ROOT, 'tests/mrbbc/runtime/json_prelude.rb')
+  JSON_HOST = File.join(ROOT, 'tests/mrbbc/runtime/mrbrt_json.cpp')
+  JSON_CXXFLAGS = ['-std=c++17', '-O2'].freeze
+  JSON_REQUIRE = /^\s*require\s*\(?\s*(?:"json"|'json')/
+  JSON_USE = /\bJSON\b|\.to_json\b/
+  JSON_OWN = /^\s*(?:module|class)\s+JSON\b|\bJSON\s*=[^=~]/
+
+  # whether SOURCES get it: one of them requires json, one uses it, and none defines a JSON of its own
+  def self.json?(sources)
+    # (a part of a file is PATH#LINES, scripts/mrbbc-split-requires.rb's)
+    texts = sources.map { |path| File.binread(File.file?(path) ? path : path.sub(/#[^#]*\z/, '')) }
+    texts.any?(JSON_REQUIRE) && texts.any?(JSON_USE) && texts.none?(JSON_OWN)
+  end
+
   # The Path B IR of SOURCES (in load order): bc2cpp's mrbbc backend, mrbc_rb then LOWER, the first step of a build, and what
   # nfcast-rb interprets (scripts/mrbbc-run.rb runs it there while the build goes on). DIR is a scratch directory (bc2cpp's
   # world root). RECORD and RECORD_ENV: the ruby options and environment that make the step list the files it loaded.
@@ -68,6 +99,7 @@ module ScriptWorldMrbbcBuild
     env['BC2CPP_MRBBC_CLOSED_NATIVE'] = closed_native if closed_native
     # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
     env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1
+    sources = [JSON_PRELUDE, *sources] if json?(sources)
     ruby_env, ruby = self.ruby
     # a Ruby script without the .rb extension (scripts/pathb-ssa-build) is still Ruby source
     input = sources.all? { |path| File.extname(path) == '.rb' } ? [] : ['--input=ruby']
@@ -76,7 +108,7 @@ module ScriptWorldMrbbcBuild
   end
 
   # inputs: an Array, or nil. When given, the build appends every file it read to it: the Ruby files its Ruby steps loaded
-  # (bc2cpp, pathb-qbe-emit.rb), the runtime's C files, the QBE and lowerer executables and the Onigmo archive
+  # (bc2cpp, pathb-qbe-emit.rb), the runtime's C files, the code generator, the lowerer executable and the Onigmo archive
   # (scripts/setup-mrbbc-scripts.rb writes them into the helper's stamp).
   # ir_output: a path to keep the program's Path B IR at (in OUTPUT's file system), or nil.
   # ir: the program's Path B IR, already lowered (a world image's, scripts/mrbbc-world-image.rb --ir), in place of SOURCES'.
@@ -96,9 +128,8 @@ module ScriptWorldMrbbcBuild
     target = File.basename(output)
     output = File.dirname(output)
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
-    qbe = self.qbe
     c_backend = backend == 'c'
-    abort 'run scripts/setup-qbe.sh first (or set QBE)' unless c_backend || File.executable?(qbe)
+    codegen = c_backend ? nil : ensure_codegen
     uv = MrbbcRuntimeCache.host_libraries(method(:capture))
     lower = ensure_lower
     onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)
@@ -117,17 +148,9 @@ module ScriptWorldMrbbcBuild
       ruby_env, ruby = self.ruby
       emitter = File.join(root, c_backend ? 'scripts/pathb-c-emit.rb' : 'scripts/pathb-qbe-emit.rb')
       c_file = File.join(dir, 'program.c')
-      File.binwrite(c_file, capture(ruby_env.merge(record_env), *ruby, *record, emitter, ir)) if c_backend
-      c_backend || File.binwrite(ssa, capture(ruby_env.merge(record_env), *ruby, *record, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
-      # MRBBC_FRAME_REGS=1: the registers of the methods' frames in temporaries (its constants are MRBBC_VALUE=8's, and frames
-      # that count references (MRBBC_RC_ROOTS) need every store)
-      frame_regs = !c_backend && ENV['MRBBC_FRAME_REGS'] == '1' && value == '8' && !rt_cflags.include?('MRBBC_RC_ROOTS')
-      if frame_regs
-        require File.join(root, 'scripts/pathb-qbe-frame')
-        File.binwrite(ssa, PathbQbeFrame.run(File.read(ssa)))
-      end
+      File.binwrite(c_backend ? c_file : ssa, capture(ruby_env.merge(record_env), *ruby, *record, emitter, ir))
       asm = File.join(dir, 'program.s')
-      File.binwrite(asm, capture(qbe, ssa)) unless c_backend
+      File.binwrite(asm, capture(codegen, ssa)) unless c_backend
       runtime = File.join(root, 'tests/mrbbc/runtime')
       exe = File.join(dir, target)
       status_flag = return_status ? ['-DMRBBC_RETURN_STATUS=1'] : []
@@ -150,7 +173,15 @@ module ScriptWorldMrbbcBuild
         capture(cc, '-std=c99', '-w', *Shellwords.split(ENV.fetch('MRBBC_C_CFLAGS', '-O2')), "-DMRBBC_VALUE=#{value}",
                 *Shellwords.split(rt_cflags), "-I#{runtime}", '-c', '-o', asm, c_file)
       end
-      capture(cc, *cflags, asm, *objects, *extra_c, File.join(runtime, 'uv_driver.c'), onig_lib, *uv, '-lm', '-o', exe)
+      json = json?(sources)
+      begin
+        cxx = ENV.fetch('CXX', 'c++')
+        objects << MrbbcRuntimeCache.object(cxx, JSON_HOST, JSON_CXXFLAGS) if json
+      rescue MrbbcRuntimeCache::Error => e
+        abort "build command failed: #{e.message}"
+      end
+      capture(cc, *cflags, asm, *objects, *extra_c, File.join(runtime, 'uv_driver.c'), onig_lib, *uv, '-lm',
+              *(json ? ['-lstdc++'] : []), '-o', exe)
       if inputs
         loaded = File.file?(features) ? File.readlines(features, chomp: true) : nil
         # without the list (a step that left through exit!), every Ruby file of the compiler counts
@@ -160,8 +191,8 @@ module ScriptWorldMrbbcBuild
                       c_dependencies(cc, [*cflags, "-I#{runtime}"],
                                      ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'uv_driver.c'].map { |c| File.join(runtime, c) } +
                                        MrbbcRuntimeCache.host_sources),
-                      [*(c_backend ? [] : [qbe]), lower, onig_lib], lower_sources)
-        inputs << File.join(root, 'scripts/pathb-qbe-frame.rb') if frame_regs
+                      (c_backend ? [] : codegen_inputs), [lower, onig_lib], lower_sources)
+        inputs.concat([JSON_PRELUDE], MrbbcRuntimeCache.includes(JSON_HOST, false)) if json
       end
       File.rename(exe, File.join(output, target))
       File.rename(ir, ir_output) if ir_output

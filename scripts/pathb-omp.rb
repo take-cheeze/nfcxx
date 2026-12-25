@@ -7,7 +7,7 @@
 # KIND parallel: args NUM_THREADS; becomes GOMP_parallel(fn, data, NUM_THREADS, 0). KIND task: args IF FLAGS DEPEND PRIORITY; becomes
 # GOMP_task(fn, data, 0, size, align, IF, FLAGS, DEPEND, PRIORITY, 0). KIND taskloop: args FLAGS NUM PRIORITY N RANGE; becomes
 # GOMP_taskloop, whose tasks each run a part of the iterations 0 to N: libgomp puts its bounds at the start of the data, which the code
-# finds in the object RANGE. KIND teams: args NUM_TEAMS THREAD_LIMIT; becomes GOMP_teams_reg. KIND target: args DEPEND [THREAD_LIMIT]; becomes
+# finds in the object RANGE. KIND teams: args NUM_TEAMS THREAD_LIMIT; becomes GOMP_teams_reg. KIND target: args DEPEND DEVICE [THREAD_LIMIT]; becomes
 # GOMP_target_ext without anything mapped, which runs fn on the host. fn is NAME._omp_fn.N, a static function of the unit. data is
 # an object in the frame of the function around the construct (libgomp copies a task's): the address of each shared variable the
 # code uses (MODE shared), the value of each one it gets a copy of (copy; refcopy: of what a reference refers to, whose type, size and
@@ -83,8 +83,8 @@ module PathbOmp
     x.each { |y| each_form(y, &blk) }
   end
 
-  # The scope facts of a slot (--ir-scopes) are no use of it.
-  FACTS = %w[decl scope-end].freeze
+  # The scope facts of a slot (--ir-scopes, --ir-fresh) are no use of it.
+  FACTS = %w[decl scope-end life-start life-end].freeze
 
   # without the facts of slots the function does not have
   def drop_facts!(f, code)
@@ -275,8 +275,8 @@ module PathbOmp
         PathbOmp.each_form(c) do |y|
           (y.size - 1).downto(0) do |i|
             z = y[i]
-            next unless z.is_a?(Array) && %w[store store.v copy].include?(z[0]) && flags[z[2]]
-            y.insert(i + 1, ["store", "int", flags[z[2]], %w[const int 1]])
+            next unless z.is_a?(Array) && (to = { "store" => 2, "store.v" => 2, "copy" => 2, "bfstore" => 3, "bfstore.v" => 3 }[z[0]]) && flags[z[to]]
+            y.insert(i + 1, ["store", "int", flags[z[to]], %w[const int 1]])
           end
         end
       end
@@ -406,7 +406,7 @@ module PathbOmp
         else
           s = slots.fetch(a) { raise BadIR, "no slot #{a} in #{f.name}" }
           if elsewhere[a] && !a.start_with?("$\"eh.")
-            return refuse("the variable #{a.delete('$"')} around an OpenMP construct is not in a scope of the function") unless a =~ /\A\$"tmp(\.\d+)?"\z/
+            return refuse("the variable #{a.delete('$"')} around an OpenMP construct is not in a scope of the function") unless a =~ /\A\$"(tmp|__nfcxx_omp_v)(\.\d+)?"\z/
             fields << [a, :copy, s[2], s[3].to_i, s[4].to_i]
           else
             n.slots << s
@@ -516,12 +516,12 @@ module PathbOmp
              when "teams" then ["GOMP_teams_reg", fn, ptr, args[1], args[2], %w[const unsigned_int 0]]
              when "target"
                none = "\"omp.args.#{@count - 1}\""       # its list of arguments: the thread limit, for any device, and the end
-               limit = args[2] ? [["const", "long", ((2 << 8) | (1 << 7)).to_s], args[2]] : []
+               limit = args[3] ? [["const", "long", ((2 << 8) | (1 << 7)).to_s], args[3]] : []
                f.slots << ["slot", none, ["array", (limit.size + 1).to_s, "long"], (8 * (limit.size + 1)).to_s, "8"]
                [*limit, %w[const long 0]].each_with_index do |v, k|
                  before << ["let", at = id, %w[ptr long], ["offset", "$#{none}", (8 * k).to_s]] << ["store", "long", at, v]
                end
-               ["GOMP_target_ext", %w[const int -1], fn, %w[const unsigned_long 0], ptr, null, null, %w[const unsigned_int 0], args[1], "$#{none}"]
+               ["GOMP_target_ext", args[2], fn, %w[const unsigned_long 0], ptr, null, null, %w[const unsigned_int 0], args[1], "$#{none}"]
              when "taskloop"
                ["GOMP_taskloop", fn, ptr, copier, *ext, args[1], args[2], args[3], %w[const long 0], args[4], %w[const long 1]]
              else ["GOMP_task", fn, ptr, copier, *ext, args[1], args[2], args[3], args[4], event || null]

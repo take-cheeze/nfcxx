@@ -283,7 +283,7 @@ std::u16string to_text(const Big& x, int radix) {
   if (x.neg) out.push_back('-');
   return std::u16string(out.rbegin(), out.rend());
 }
-bool parse_digits(const std::u16string& s, std::size_t from, int radix, Big& out) {
+bool parse_digits(std::u16string_view s, std::size_t from, int radix, Big& out) {
   if (from >= s.size()) return false;
   out = Big();
   for (std::size_t i = from; i < s.size(); i++) {
@@ -300,11 +300,11 @@ bool is_space(char16_t c) {
          c == 0xFEFF;
 }
 // StringToBigInt: white space around, an optional sign before decimal digits, or a 0x / 0o / 0b form; empty is 0.
-bool parse_text(const std::u16string& text, Big& out) {
+bool parse_text(std::u16string_view text, Big& out) {
   std::size_t b = 0, e = text.size();
   while (b < e && is_space(text[b])) b++;
   while (e > b && is_space(text[e - 1])) e--;
-  std::u16string s = text.substr(b, e - b);
+  std::u16string s(text.substr(b, e - b));
   out = Big();
   if (s.empty()) return true;
   if (s.size() > 2 && s[0] == '0') {
@@ -339,7 +339,7 @@ bool make(StateImpl& I, Big b, Value& out) {
 
 }  // namespace
 
-bool StateImpl::bigint_from_text(const std::u16string& text, Value& out) {
+bool StateImpl::bigint_from_text(std::u16string_view text, Value& out) {
   Big b;
   if (!parse_text(text, b)) return false;
   BigIntObj* o = new BigIntObj;

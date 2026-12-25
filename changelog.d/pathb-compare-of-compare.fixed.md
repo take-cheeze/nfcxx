@@ -1,0 +1,1 @@
+- Path B: `(a < b) < c` in C compares as `int`; a negative `c` was taken as a large unsigned number.

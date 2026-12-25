@@ -296,7 +296,7 @@ void Fn::setup() {
         aggs.push_back(std::nullopt);
         is_sret.push_back(false);
       }
-    } else if (h == "static" || h == "weak" || h == "loc") {
+    } else if (h == "static" || h == "weak" || h == "always-inline" || h == "loc") {
     } else if (h == "slot") {
       long long size, align;
       if (f.items.size() == 5) {
@@ -970,6 +970,78 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
     ins(b + " = bitcast half " + f + " to i16");
     return Val{b, *ty};
   }
+  {
+    // the device prelude's operations on a half's bits (an unsigned short): a half operation; min and max return the other
+    // operand for a NaN, a comparison is false for one
+    static const std::map<std::string, std::string> ops = {
+        {"__nfcxx_hadd", "fadd"}, {"__nfcxx_hsub", "fsub"}, {"__nfcxx_hmul", "fmul"}, {"__nfcxx_hmul_rn", "fmul"},
+        {"__nfcxx_hmax", "maxnum"}, {"__nfcxx_hmin", "minnum"}, {"__nfcxx_hgt", "fcmp ogt"}, {"__nfcxx_hlt", "fcmp olt"},
+        {"__nfcxx_hge", "fcmp oge"}, {"__nfcxx_hle", "fcmp ole"}, {"__nfcxx_heq", "fcmp oeq"}, {"__nfcxx_hne", "fcmp one"}};
+    if (auto op = ops.find(name); op != ops.end()) {
+      nargs(2);
+      value();
+      std::string hs[2];
+      for (int i = 0; i < 2; i++) {
+        Val v = operand(*args[i]);
+        std::string t = v.text;
+        if (v.ty.size != 2) {
+          t = tmp();
+          ins(t + " = trunc " + lty(v.ty) + " " + v.text + " to i16");
+        }
+        hs[i] = tmp();
+        ins(hs[i] + " = bitcast i16 " + t + " to half");
+      }
+      const std::string &o = op->second;
+      std::string f = tmp();
+      if (o.compare(0, 4, "fcmp") == 0) {
+        ins(f + " = " + o + " half " + hs[0] + ", " + hs[1]);
+        return Val{f, *ty};
+      }
+      if (o.size() == 6) {
+        m_.declare("declare half @llvm." + o + ".f16(half, half)");
+        ins(f + " = call half @llvm." + o + ".f16(half " + hs[0] + ", half " + hs[1] + ")");
+      } else {
+        ins(f + " = " + o + " half " + hs[0] + ", " + hs[1]);
+      }
+      std::string b = tmp();
+      ins(b + " = bitcast half " + f + " to i16");
+      return Val{b, *ty};
+    }
+  }
+  if (name == "__nfcxx_h2neg" || name == "__nfcxx_h2abs") {
+    // the sign bits of a half2's word
+    nargs(1);
+    value();
+    Val w = operand(*args[0]);
+    std::string r = tmp();
+    if (name == "__nfcxx_h2neg") ins(r + " = xor i32 " + w.text + ", -2147450880");
+    else ins(r + " = and i32 " + w.text + ", 2147450879");
+    return Val{r, *ty};
+  }
+  if (name == "__nfcxx_h2pack") {
+    // the word of two halves, the first in the low 16 bits
+    nargs(2);
+    value();
+    Val lo = operand(*args[0]), hi = operand(*args[1]);
+    std::string a = tmp(), b = tmp(), c = tmp(), r = tmp();
+    ins(a + " = zext i16 " + lo.text + " to i32");
+    ins(b + " = zext i16 " + hi.text + " to i32");
+    ins(c + " = shl i32 " + b + ", 16");
+    ins(r + " = or i32 " + a + ", " + c);
+    return Val{r, *ty};
+  }
+  if (name == "__nfcxx_h2lane0" || name == "__nfcxx_h2lane1") {
+    nargs(1);
+    value();
+    Val w = operand(*args[0]);
+    std::string s = w.text, r = tmp();
+    if (name.back() == '1') {
+      s = tmp();
+      ins(s + " = lshr i32 " + w.text + ", 16");
+    }
+    ins(r + " = trunc i32 " + s + " to i16");
+    return Val{r, *ty};
+  }
   if (name == "__nfcxx_h2add" || name == "__nfcxx_h2sub" || name == "__nfcxx_h2mul" || name == "__nfcxx_h2fma_rn") {
     // the device prelude's half2 operations on the packed word (x in the low 16 bits): a <2 x half> operation
     const bool fma = name == "__nfcxx_h2fma_rn";
@@ -1479,6 +1551,7 @@ std::optional<std::vector<uint8_t>> init_bytes(const Node *init, long long size,
       long long off = static_cast<long long>(as_int(&at(f, 1)));
       Ty t = parse_type(&at(f, 2));
       const Node &c = at(f, 3);
+      if (head_of(c) == "null") continue;  // a null pointer: zero bytes
       if (head_of(c) != "const") return std::nullopt;
       if (off < 0 || off + type_size(t) > size) return std::nullopt;
       uint64_t v = 0;
@@ -1530,6 +1603,8 @@ std::string bytes_init(const std::vector<uint8_t> &b) {
   return s + "\"";
 }
 
+std::set<std::string> device_vars;  // --var=NAME
+
 int run(const std::string &src, const std::vector<std::string> &kernels, bool f2i, std::ostream &out) {
   Module m;
   m.f2i_convert = f2i;
@@ -1573,6 +1648,9 @@ int run(const std::string &src, const std::vector<std::string> &kernels, bool f2
       if (!init && xh == "init") init = &f.items[i];
     }
     if (linkage == "extern") throw Refused("global " + name + " is extern (no definition in this unit)");
+    // --var=NAME, a mutable __device__ or __constant__ variable: the host reads and writes it by its symbol, so its
+    // initial value is not a fact for the optimizer
+    const bool device_var = device_vars.count(name) != 0;
     auto bytes = init_bytes(init, size, strings);
     if (!bytes) throw Refused("global " + name + ": initializer form");
     bool zero = std::all_of(bytes->begin(), bytes->end(), [](uint8_t c) { return c == 0; });
@@ -1580,7 +1658,10 @@ int run(const std::string &src, const std::vector<std::string> &kernels, bool f2
     if (bytes->empty()) bytes->push_back(0);
     std::string al = ", align " + std::to_string(std::max(1LL, align));
     bool is_const = head_of(at(f, 2)) == "const";
-    if (zero && (linkage == "static" || (linkage == "weak" && name.rfind("_ZZ", 0) == 0)) && !is_const) {
+    if (device_var) {
+      m.data[name].as = 1;
+      m.globals.push_back(gname(name) + " = protected addrspace(1) externally_initialized global " + ty + " " + bytes_init(*bytes) + al);
+    } else if (zero && (linkage == "static" || (linkage == "weak" && name.rfind("_ZZ", 0) == 0)) && !is_const) {
       m.data[name].as = 3;
       m.globals.push_back(gname(name) + " = internal addrspace(3) global " + ty + " poison" + al);
     } else if (linkage == "static" && !zero) {
@@ -1618,7 +1699,8 @@ int run(const std::string &src, const std::vector<std::string> &kernels, bool f2
   for (const std::string &k : kernels) {
     std::vector<std::string> hits;
     for (const std::string &n : m.order_hint) {
-      if (n == k || n.rfind("_Z" + std::to_string(k.size()) + k, 0) == 0) hits.push_back(n);
+      // "=NAME": the IR name itself (--kernel-ir)
+      if (k[0] == '=' ? n == k.substr(1) : n == k || n.rfind("_Z" + std::to_string(k.size()) + k, 0) == 0) hits.push_back(n);
     }
     if (hits.empty()) throw BadIR("no function named " + k + " in the IR");
     if (hits.size() > 1) throw BadIR(std::to_string(hits.size()) + " functions named " + k + " in the IR");
@@ -1693,6 +1775,8 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a.rfind("--kernel=", 0) == 0) kernels.push_back(a.substr(9));
+    else if (a.rfind("--kernel-ir=", 0) == 0) kernels.push_back("=" + a.substr(12));
+    else if (a.rfind("--var=", 0) == 0) device_vars.insert(a.substr(6));
     else if (a == "--f2i=convert") f2i = true;
     else if (a == "--emit") {
     } else if (!a.empty() && a[0] == '-' && a != "-") {

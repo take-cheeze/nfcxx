@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
-# Print the path of the device-wide CUB archive (lib/cuda/cub/device.cu: DeviceReduce::Sum, DeviceScan::InclusiveSum
-# and the SortPairs sorts that ggml-cuda calls, behind the host shim lib/cuda/host/cub/cub.cuh), building it first when
+# Print the path of the device-wide CUB archive (lib/cuda/cub/device.cu: DeviceReduce::Sum, DeviceScan, DeviceSelect
+# and the SortPairs sorts, behind the host shim lib/cuda/host/cub/cub.cuh), building it first when
 # it is missing or older than its sources or the tools that build it. The driver adds it to hosted links that name
 # -lcudart; it is an archive, so a program that calls none of these links none of it.
 #   NFCXX_CUDA_CUB=0      print nothing (link without it)
@@ -42,7 +42,7 @@ if stale
   at_exit { FileUtils.rm_rf(tmp) }
   log = File.join(tmp, "log")
   built = system({ "NFCXX_CUDA_CUB" => nil, "TMPDIR" => tmp},
-                 File.join(ROOT, "nfcxx"), "--backend=#{backend}", "-c", "--instantiate=used", "-I#{cuda}/include",
+                 File.join(ROOT, "nfcxx"), "--backend=#{backend}", "-c", "-fPIC", "--instantiate=used", "-I#{ROOT}/lib/cuda/host", "-I#{cuda}/include",
                  src, "-o", File.join(tmp, "device.o"), out: log, err: [:child, :out])
   unless built
     warn "cuda-cub: cannot build #{src}; linking without it:"

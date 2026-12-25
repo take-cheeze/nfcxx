@@ -11,7 +11,7 @@ buffer) at 80,959 LUTs and 100.5 block RAMs of 36 Kbit on a ZCU102. A GW2AR-18 h
 
 `tests/veryl/nvdla/run.sh` (7 s) compares it with a naive convolution on plain arrays: 3000 random layers for the host's build
 and 2500 for the module in Verilator, each with 1, 2 and 4 kernels at a time. Everything the layouts leave open is
-filled with junk. 16 changed versions of the source, and a module made of one of them, have to fail.
+filled with junk. 27 changed versions of the source, and a module made of one of them, have to fail.
 
 ## What it does
 
@@ -31,13 +31,27 @@ line and surface strides and the shifts are arguments; bias and multiplier are 1
 With `depthwise` each group of 8 kernels takes the next surface as its input. A kernel whose only weights that are not 0 are those of its
 own channel is then a depthwise convolution, and with weights of 1 and a multiplier and shift for 1 / (width * height) the average of a
 pooling. With `max` too, the maximum of the products takes the place of their sum: a maximum pooling. All of these compute `KERNELS`
-products a cycle, not 8 times as many.
+products a cycle, not 8 times as many, or with `wide` 8.
+
+### 8 kernels a step
+
+With `KERNELS` 4, `wide` computes the sums of all 8 kernels of a group at once: 64 products a cycle, not 32, with 32 more multipliers. A row
+of the weights' memory then has 64 bytes, 8 channels of each of the 8 kernels, and half as many rows: the same block RAMs. With `depthwise`
+it is 8 products a cycle, not 4, the first kernel's 8 multipliers, and the 8 weights are a row's first bytes. Without `wide` the second half
+of a row is not used.
+
+Only the sums are there 8 times. Rounding, bias, multiplier and the output's memory stay for 4: the last four kernels' sums go through them a step
+behind the first four's, while the next sums begin. So a sum has to take two steps or more; `driver.h` does without `wide` for kernels of 1x1 with
+8 channels or less or depthwise, and for images. A run takes one cycle more.
+
+(Before the rows were wider, `wide` was for weights of 4 bits, two kernels' in a byte. It was as quick as this is with 8 bits, and cost accuracy:
+below.)
 
 ## Cycles
 
 `steps + 13`, checked for each layer of the test, with
 
-    steps = kernels / KERNELS * output width * output height * kernel width * kernel height * ceil(channels / 8)
+    steps = kernels / KERNELS (8 with wide) * output width * output height * kernel width * kernel height * ceil(channels / 8)
 
 (kernels rounded up to a multiple of `KERNELS`). With channels and kernels that fill the lanes that is products / (8 * KERNELS),
 the least there can be, plus 13. A 16x16x16 layer with 16 3x3 kernels and "same" padding is 73,741 cycles with 1 kernel at a
@@ -69,20 +83,20 @@ of `scripts/veryl_litex.py` now does several blocks a fixed distance apart (`str
 On the board, all 60 layers right with 2 and with 4 kernels at a time (the latter on two placements). Cycles of the 48 MHz clock from the
 SDRAM and back, all but making the plan. The registers of a layer's runs are computed in them, too:
 
-| Layer | 2 kernels | products a cycle | 4 kernels | products a cycle |
-| --- | --- | --- | --- | --- |
-| 16x16, 3x3, 16 to 16 channels | 44,089 | 13.37 | 25,658 | 22.98 |
-| 32x32, 3x3, 32 to 32 | 617,098 | 15.29 | 323,947 | 29.13 |
-| 8x8, 3x3, 64 to 64 | 163,684 | 14.41 | 89,442 | 26.37 |
-| 28x28, 1x1, 64 to 64 | 233,787 | 13.73 | 136,244 | 23.56 |
-| 40x33, 5x3, 13 to 11, stride 2 and 1 | 133,236 | 10.62 | 73,848 | 19.17 |
-| 28x28, 3x3, 1 to 8, stride 2 | 13,814 | 1.02 | 10,277 | 1.37 |
-| 28x28, 3x3, image of 1 to 16, stride 2 | 10,066 | 2.80 | 7,734 | 3.64 |
-| 32x32, 3x3, image of 3 to 16 | 61,021 | 7.24 | 37,560 | 11.77 |
-| 27x30, 5x5, image of 1 to 32 | 78,232 | 8.28 | 47,532 | 13.63 |
-| 16x16, 3x3 depthwise, 64 | 87,397 | 1.68 | 51,534 | 2.86 |
-| 28x28, maximum of 2x2, 32 | 25,937 | 0.96 | 19,626 | 1.27 |
-| 1x1, 512 to 10 (fully connected) | 5,254 | 0.97 | 5,422 | 0.94 |
+| Layer | 2 kernels | products a cycle | 4 kernels | products a cycle | 4, copying while it computes | products a cycle |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16x16, 3x3, 16 to 16 channels | 44,089 | 13.37 | 25,658 | 22.98 | 26,458 | 22.29 |
+| 32x32, 3x3, 32 to 32 | 617,098 | 15.29 | 323,947 | 29.13 | 303,252 | 31.11 |
+| 8x8, 3x3, 64 to 64 | 163,684 | 14.41 | 89,442 | 26.37 | 80,179 | 29.42 |
+| 28x28, 1x1, 64 to 64 | 233,787 | 13.73 | 136,244 | 23.56 | 111,781 | 28.72 |
+| 40x33, 5x3, 13 to 11, stride 2 and 1 | 133,236 | 10.62 | 73,848 | 19.17 | 65,451 | 21.62 |
+| 28x28, 3x3, 1 to 8, stride 2 | 13,814 | 1.02 | 10,277 | 1.37 | 11,078 | 1.27 |
+| 28x28, 3x3, image of 1 to 16, stride 2 | 10,066 | 2.80 | 7,734 | 3.64 | 7,217 | 3.91 |
+| 32x32, 3x3, image of 3 to 16 | 61,021 | 7.24 | 37,560 | 11.77 | 30,266 | 14.61 |
+| 27x30, 5x5, image of 1 to 32 | 78,232 | 8.28 | 47,532 | 13.63 | 37,314 | 17.36 |
+| 16x16, 3x3 depthwise, 64 | 87,397 | 1.68 | 51,534 | 2.86 | 43,157 | 3.41 |
+| 28x28, maximum of 2x2, 32 | 25,937 | 0.96 | 19,626 | 1.27 | 14,054 | 1.78 |
+| 1x1, 512 to 10 (fully connected) | 5,254 | 0.97 | 5,422 | 0.94 | 5,956 | 0.85 |
 
 The most is 16 and 32, but 2 and 4 for the depthwise ones. A layer with 1 channel that is no image uses one of the 8 products of each kernel. A fully connected layer is all copying: each
 weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 cycles for the first layer.
@@ -91,12 +105,32 @@ weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 c
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2 kernels at a time | 11,715 | 2,250 | 5,386 | 42 | 8 | 16 | 60.2 |
 | 4 kernels at a time | 14,353 | 2,768 | 6,626 | 46 | 12 | 32 | 53.3 |
+| the same, copying while it computes | 14,507 | 2,780 | 7,498 | 46 | 12 | 32 | 55.7 |
+| the same, at 63 MHz (below) | 14,753 | 2,764 | 7,754 | 46 | 12 | 32 | 69.2 |
+| with `wide` | 16,598 | 3,080 | 8,660 | 46 | 12 | 64 | 60.8 |
+| the same with the lite CPU (below) | 15,963 | 3,020 | 8,337 | 40 | 8 | 64 | |
+| 8 kernels of 8 bits a step, rows of 64 bytes of weights | 16,388 | 3,036 | 8,608 | 40 | 8 | 64 | |
 
 The MHz are nextpnr's estimate, which leaves the multipliers out. The memories hold 8 KiB of input, 8 KiB of weights for each kernel at a time, 64
 kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
 and the SoC's own RAM 4 instead of 8.
 
-## Images
+## Copying while it computes
+
+The copier loads the next run and stores the one before while the module computes (`overlap` of `add_kernel`,
+[veryl-fpga.md](veryl-fpga.md)). Two runs in a row then need different places in the memories. The driver gives them each a half: of the output's
+memory always, and of the others if both runs load them. What stays for several runs stays where it is. The module's arguments `corner`,
+`weight_row`, `first_kernel` and `first_out` say where a run's data begin.
+
+Halves make more runs and copy more lines twice. So `plan()` estimates the time of a layer for each way to split it, with one of
+
+- all copies at the same time as the computing, in halves of the memories; or with all of the input staying, if it fits,
+- the output stored while the next run loads and computes, but loads that wait for the run before, with half the output's memory only,
+- one after the other, with the whole memories,
+
+and takes the least. A layer that needs one run, or few, can be a little slower than before, by what the longer estimate and the wait at its
+end cost: the fully connected one above. The first run of a layer always waits until the layer before is stored, which may be its input.
+
 
 An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empty. With `Layer::image` the input is the plain bytes
 `[row][column][channel]`, and the copier (`window` of `add_kernel` in `scripts/veryl_litex.py`) makes an atom of each pixel of a line and its
@@ -113,6 +147,65 @@ placement without wrong images had the same path and 37 MHz: an estimate for the
 the analyser gives 52 MHz for two placements, and both had 50,000 images right in a row. So `PASSES=1000` with `IMAGES=50` is what
 to run on a new build, not the images once.
 
+The SoC runs at 63 MHz with the module now (`CLOCK=N` for another), 21/16 of the 48 before; the times in milliseconds on this page are for 48 where
+nothing else is said. Two things were in the way:
+
+- The longest path was that of the rounding constant, `(1 << clip) / 2`, computed from the arguments and added to the sum in one step. It is
+  in a register now. The longest ones since are the SDRAM controller's and the CPU's. The analyser gives 67.2 and 64.8 MHz for two placements.
+- The SDRAM's clock left too little time for what is read ([veryl-fpga.md](veryl-fpga.md)). No tool here checks that, and the failure needed
+  busy multipliers and the CPU at the SDRAM at once. So the test of the layers on the board ends with that (`stress()` in `layers.cpp`), 110
+  million cycles.
+
+| An image, 4 kernels at a time | Cycles at 48 MHz | ms | Cycles at 63 MHz | ms |
+| --- | --- | --- | --- | --- |
+| the digit network | 19,876 | 0.41 | 19,917 | 0.32 |
+| ResNet-8 | 495,602 | 10.3 | 497,008 | 7.9 |
+| MobileNetV2 | 16,752,256 | 349 | 16,769,523 | 266 |
+
+All outputs were what the host computed. 2 kernels at a time have not been on the board at 63 MHz.
+
+### The lite CPU and 54 MHz with 4 kernels at a time
+
+With `wide` the SoC could seldom be placed: of 8 seeds, 2. The chip has 24 blocks for multipliers, and one holds 2 MULT18X18 or 4 MULT9X9, not
+both kinds. The 64 MULT9X9 need 16 blocks. The 12 MULT18X18 (8 of the module, 4 of the CPU) fit into 6, but nextpnr puts them where the wires are
+short, often one to a block, and does not move them when the small ones find no place. Giving them places beforehand fails too: it does not
+place the cells that belong to a multiplier with it. 4-bit products of LUTs cost 1,900 LUT4 for half of them.
+
+So `run.sh` takes LiteX's `lite` VexRiscv for 4 kernels at a time (`CPU_VARIANT=standard` for the other): it multiplies with an adder, a bit a
+cycle, which leaves 8 MULT18X18, and then the small ones have their 16 blocks wherever those are. It is 400 LUT4 smaller and has no
+data cache, so 6 block RAMs are free again. Two things came with it:
+
+- Without the data cache the answer of the bus goes through the CPU to its next fetch in the same cycle: 17 to 19 ns with the bus's arbiter and
+  decoder before it. `soc.py` gives the CPU's data bus a register on the way back for this variant, a cycle for each access.
+- The CPU's own longest path, from the address it adds to the next fetch, is 15 to 18 ns, and so are the SDRAM controller's, by the placement.
+  The analyser's figures for all builds with this CPU, in MHz:
+
+  | Asked for | 4 bits, two kernels in a byte | 8 kernels of 8 bits a step |
+  | --- | --- | --- |
+  | 63 | 62.3, 62.0, 66.2; one seed not routed in 45 minutes | |
+  | 60 | 68.0, 65.5, 69.5 | 56.9, 56.9, 57.8 |
+  | 54 | | 54.2, 63.3 |
+
+  nextpnr's own estimate does not help to choose: it was 53.8 for the build of 69.5 and 61.7 for one of 56.9. So `run.sh` asks for 54 MHz with 4
+  kernels at a time (`CLOCK=N` for another). LiteDRAM's `cmd_buffer_buffered` gave 61.9 and 58.2 for 60.
+
+The copier's requests to the SDRAM's port also go through a buffer now (`stream.Buffer`), as the path from LiteDRAM's grant through `ready` back
+into the copier was 17.5 ns in one placement.
+
+The networks do not notice the CPU: it writes registers and waits. MobileNetV2, then with 4 bits in all layers of 1x1, took 10,135,355 cycles an image with it
+and 10,144,226 with the standard one, ResNet-8 490,445 and 490,013. What the CPU computes itself is almost 3 times slower (the first layer of the test in
+plain C++: 47.1 million cycles, not 16.8).
+
+On the board, all as the host computed:
+
+- with 4 bits, the build for 63 MHz that reached them: 60 layers and the test of the SDRAM, ResNet-8 200 images 20 times, MobileNetV2 in three
+  versions 8 images 25 times, 50,000 images of digits; the three for 60 MHz: the layers and the test of the SDRAM on each, and one of the networks
+  on each;
+- with 8 kernels of 8 bits a step, two of the builds for 60 MHz, which the analyser has at 57: the layers and the test of the SDRAM on both,
+  ResNet-8 200 images 20 times on both, MobileNetV2 8 images 25 times on one and 50,000 images of digits on the other; the two for 54 MHz:
+  the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times on one, 50,000 images of digits and MobileNetV2 8 images 25 times
+  on the other.
+
 `run.sh` has Yosys leave out the wide multiplexers (`-nowidelut`): with them it makes shifts by a variable shallower and several times as large,
 7165 LUT4 for the module and not 4548, and one version could not be placed at all.
 
@@ -125,11 +218,11 @@ first 1000 images are what exact integer arithmetic gives (987 right). Cycles of
 
 | | Cycles | Computing | Products |
 | --- | --- | --- | --- |
-| 28x28x1, an image, to 14x14x16 | 4,503 | 2,366 | 28,224 |
-| to 7x7x32 | 8,799 | 7,070 | 225,792 |
-| to 4x4x32 | 5,642 | 4,622 | 147,456 |
-| to 10 | 788 | 206 | 5,120 |
-| all | 19,733 (0.41 ms) | 14,264 | 406,592 |
+| 28x28x1, an image, to 14x14x16 | 4,133 | 2,408 | 28,224 |
+| to 7x7x32 | 8,951 | 7,084 | 225,792 |
+| to 4x4x32 | 5,694 | 4,664 | 147,456 |
+| to 10 | 1,096 | 206 | 5,120 |
+| all | 19,876 (0.41 ms) | 14,362 | 406,592 |
 
 A plain C++ convolution on the SoC's CPU takes 14,353,000. In the simulation it is 39,000 cycles with 2 kernels at a time and 67,700 with 1.
 The 20 KB of weights fit into the module's 32 with 4 kernels at a time: they are copied with the first image and stay, since a layer's weights
@@ -163,9 +256,19 @@ each pixel and channel. That is exact for a maximum; an average is rounded once 
 
 The output's zero point is a part of the bias. The bias has 16 bits and a shift, the scale 16 bits and a shift, and the shifts are for a whole
 layer; the script prints what that can change of an output, for each layer. onnxruntime also scales in float32 and rounds halves to even, not
-away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 28 networks (LeNet, one like MobileNet, one like ResNet and others, each in four ways of
-quantizing) on the host in the module's integers: no output is more than 2 steps from onnxruntime's, or 3 behind averages of 4 pixels, which are
-often halves.
+away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 35 networks (LeNet, one like MobileNet, one like ResNet and others, each in four ways of
+onnxruntime's quantizer and with onnxsim's) on the host in the module's integers: no output is more than 2 steps from onnxruntime's, or 3 behind averages of 4 pixels, which are
+often halves, and from onnxsim. That quantizes a tensor in front of a Relu as well, where onnxruntime rounds once more and the module does not:
+on two of these networks the module's outputs are nearer to the float32 network's than onnxruntime's.
+
+`tests/veryl/nvdla/quantize.py` quantizes a float32 network with [onnxsim](https://github.com/onnxsim/onnxsim) in the form the script takes.
+
+A layer has one shift for all its multipliers and one for its biases, which is little where the kernels' scales are far apart, as in depthwise
+layers. So the script computes the output's zero point in the bias with the rounded multiplier, which then cancels exactly, and gives the few
+kernels whose biases would need a larger shift smaller weights and a larger multiplier. In MobileNetV2 the most that rounding can change of an
+output went from 11 steps to 0.6.
+
+The outputs of the layers share one piece of memory, `NET_BYTES`, in which a place is free again after the last layer that reads it.
 
 The network above goes this way too, and its files are byte for byte what a script of its own made before. `ONNX=FILE` with `CNN=DIR` runs
 another network of digits. The [model zoo](https://github.com/onnx/models)'s `mnist-12-int8.onnx` (5x5 convolutions of 8 and 16 kernels, two
@@ -184,19 +287,69 @@ computed. Over the 10000 test images 97.3 % of the outputs are onnxruntime's and
 ### ResNet-8
 
 MLPerf Tiny's network for image classification, with its published weights (`tests/veryl/nvdla/resnet8.py` makes the ONNX file, quantized to
-int8 by onnxruntime): 14 layers, three of them sums, 12.6 million products, 110 KB of weights, so each layer's are copied when it starts. On the
-board an image of CIFAR-10 takes 547,818 cycles, 11.4 ms at 48 MHz, with 4 kernels at a time; the SoC's CPU alone takes 366 million, 668 times as
-many. 200 images 20 times gave what the host computed. In simulation 1 and 2 kernels take 1,804,000 and 965,000 cycles.
+int8 by onnxsim): 14 layers, three of them sums, 12.6 million products, 110 KB of weights, so each layer's are copied when it starts. On the
+board an image of CIFAR-10 takes 495,602 cycles, 10.3 ms at 48 MHz, with 4 kernels at a time; the SoC's CPU alone takes 368 million, 742 times as
+many. 200 images 20 times gave what the host computed. In simulation 1 and 2 kernels take 1,751,000 and 910,000 cycles.
 
 | 10000 test images | Right |
 | --- | --- |
 | float32, onnxruntime | 87.19 % |
-| int8, onnxruntime | 86.85 % |
-| int8, the module's integers on the host | 87.01 % |
+| int8, onnxruntime | 87.21 % |
+| int8, the module's integers on the host | 87.16 % |
 
-The outputs are up to 10 steps from onnxruntime's, 1.9 in the root mean square, without a bias. That is rounding which grows through the layers:
-with onnxruntime's own tensor as its input no layer is off by more than 1, and at least 99.4 % of its outputs are the same. So `run.sh` takes
-`OFF=10` here, and the accuracy says more.
+The outputs are up to 5 steps from onnxruntime's. That is rounding which grows through the layers: with onnxruntime's own tensor as its input no
+layer was off by more than 1 (looked at with another quantization of this network and of MobileNetV2). So `run.sh` takes `OFF=10` here, and the
+accuracy says more.
+
+### MobileNetV2
+
+The model zoo's `mobilenetv2-12.onnx` for ImageNet, 224x224, quantized by onnxsim (`tests/veryl/nvdla/mobilenet.py`): 64 layers, 301 million
+products, 4.4 MB of weights, 1.7 MB for the layers' outputs. An image takes 16,752,256 cycles on the board, 0.35 s, of which the module
+computes in 14.4 million. 8 images 25 times gave what the host computed. It needs 2 or 4 kernels at a
+time: with 1, the weights' memory is too small for 8 kernels of 1280 channels.
+
+It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What made it quicker:
+
+| | Cycles |
+| --- | --- |
+| the first version | 22,026,177 |
+| a layer whose weights all fit into the module at once goes strip by strip of its input through all its kernels, so the input is copied once and not for each part of the kernels; the firmware writes only the registers that change from a run to the next, from a list it makes once | 20,735,971 |
+| the copies go on while the module computes, as above | 16,752,256 |
+| the SDRAM's clock for 63 MHz, a cycle more for each read | 16,769,523 |
+| 8 depthwise kernels a step | 14,535,067 |
+| 8 kernels a step wherever a sum has 2 steps or more | 10,920,395 |
+
+The last is 202 ms at the 54 MHz that `run.sh` asks for with 4 kernels at a time. Of its cycles the layers of 1x1 take about 6 million, the
+depthwise ones 3.2 million, which the 8 bytes a cycle of the input's memory limit, and the first layer 0.8 million. ResNet-8 takes 299,356
+cycles, 5.5 ms, and the digit network 14,313, 0.27 ms. At 60 MHz, where two builds passed everything on the board but the analyser sees 57,
+MobileNetV2 is 182 ms.
+
+The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
+
+| Of 2825 images | Right |
+| --- | --- |
+| int8, onnxruntime | 78.76 % |
+| int8, the module's integers on the host | 78.65 % |
+
+onnxsim's calibration by the mean square error did best on 1000 other images: 776 right, 778 in float32, 765 with the zoo's own int8 file. Its
+ranges by minimum and maximum gave 749. Its equalization of weights across layers leaves depthwise layers and Relu6 out, so it does nothing here.
+
+Weights of 4 bits were tried for the layers of 1x1, when the module took 8 kernels a step only with them (10,144,226 cycles with all 35 of
+them and 12,917,293 with the 9 that have 60,000 weights or more; that version is in the history of `quantize.py`). onnxsim's quantizer has 8
+bits only, and its methods of rounding are not for convolutions. All layers of 1x1 with 4 bits had 77.13 % of the 2825 images right by
+onnxruntime, 1.6 points less than with 8: 154 images were wrong that had been right, and 114 the other way round. The layers with few weights
+are what it costs, and they are at the front, where the images are large and most of the time goes. The 9 large ones alone showed no loss
+(79.36 %). On the 1000 other images, all layers of 1x1 with 4 bits:
+
+| Rounding | Right of 1000 |
+| --- | --- |
+| to nearest, the scale with the least square error of the weights | 495 |
+| the bias makes up for the mean of the change | 702 |
+| GPTQ: the weights that are still to be rounded make up for the error of those before, by how the inputs go together | 763 |
+| the scale with the least error of the output | 767 |
+| (8 bits, onnxsim) | 776 |
+
+onnxruntime's optimizations change how some layers round, for int8 by 19 of the 2825 images. The table of the 2825 is without them, that of the 1000 with.
 
 ## Not covered
 

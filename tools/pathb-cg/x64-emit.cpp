@@ -1,0 +1,990 @@
+// The text of a function for x86-64, as QBE writes it (the AT&T syntax that scripts/pathb-ssa-build and tools/qbe-as read).
+#include "emit.h"
+
+namespace cg {
+
+namespace {
+
+const char *const Names[16][4] = {
+    {"al", "ax", "eax", "rax"},     {"cl", "cx", "ecx", "rcx"},     {"dl", "dx", "edx", "rdx"},     {"bl", "bx", "ebx", "rbx"},
+    {"spl", "sp", "esp", "rsp"},    {"bpl", "bp", "ebp", "rbp"},    {"sil", "si", "esi", "rsi"},    {"dil", "di", "edi", "rdi"},
+    {"r8b", "r8w", "r8d", "r8"},    {"r9b", "r9w", "r9d", "r9"},    {"r10b", "r10w", "r10d", "r10"}, {"r11b", "r11w", "r11d", "r11"},
+    {"r12b", "r12w", "r12d", "r12"}, {"r13b", "r13w", "r13d", "r13"}, {"r14b", "r14w", "r14d", "r14"}, {"r15b", "r15w", "r15d", "r15"}};
+const char *const Cond[16] = {"o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"};
+
+struct X64Emit : Emit {
+  const bool ia32;
+  const char *const q;   // the suffix of what is as wide as a register
+  X64Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : Emit(mod, fn, s, rf, l), ia32(mod.opt.ia32), q(ia32 ? "l " : "q ") {}
+  void r(int g, int size) {   // a register + 1
+    g--;
+    if (ia32 && size == 8) size = 4;
+    o += '%';
+    if (isfreg(g)) {
+      t("xmm");
+      n(g - XMM0);
+    } else
+      t(Names[g][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3]);
+  }
+  char suf(int size) const { return ia32 && size == 8 ? 'l' : size == 1 ? 'b' : size == 2 ? 'w' : size == 4 ? 'l' : 'q'; }
+  static const char *fsuf(int size) { return size == 4 ? "ss" : "sd"; }
+  void place(int32_t obj, int64_t disp) {
+    const FrameObj &x = f.objs[obj];
+    int64_t d = disp + x.off;
+    if (x.incoming) d += ia32 ? 8 : leaf ? frame + 8 : 16;
+    if (d) n(d);
+    t(ia32 ? "(%ebp" : leaf ? "(%rsp" : "(%rbp");
+  }
+  void mem(const Mem &a) {
+    if (a.fcon >= 0) {
+      t(".Lxfp");
+      n(a.fcon);
+      t("(%rip)");
+      return;
+    }
+    if (a.sym >= 0) {
+      o += m.syms[a.sym];
+      if (a.disp) {
+        if (a.disp > 0) o += '+';
+        n(a.disp);
+      }
+      if (!ia32) t("(%rip)");
+      if (!ia32 || (!a.base && !a.index)) return;
+      o += '(';
+      if (a.base) r(a.base, 8);
+    } else if (a.out >= 0) {
+      if (a.out + a.disp + pushed) n(a.out + a.disp + pushed);
+      t(ia32 ? "(%esp" : "(%rsp");
+    } else if (a.slot >= 0)
+      place(a.slot, a.disp);
+    else {
+      if (a.disp || (!a.base && a.index)) n(a.disp);
+      o += '(';
+      if (a.base) r(a.base, 8);
+    }
+    if (a.index) {
+      t(", ");
+      r(a.index, 8);
+      if (a.scale > 1) {
+        t(", ");
+        n(a.scale);
+      }
+    }
+    o += ')';
+  }
+  int32_t pushed = 0;   // (ia32) the bytes on the stack above where it is
+  void rm(int32_t x, int size) {   // a register or a slot
+    if (x > 0) return r(x, size);
+    place(-x - 1, 0);
+    o += ')';
+  }
+  // the second operand: a register, slot, memory or constant
+  void src(const MIns &i, int32_t x, int size) {
+    if (i.hasimm) {
+      o += '$';
+      n(i.imm);
+    } else if (i.mem.on && !i.memfirst) mem(i.mem);
+    else rm(x, size);
+  }
+  void op(const char *s, int size) {
+    o += '\t';
+    t(s);
+    o += suf(size);
+    o += ' ';
+  }
+  // ia32: a register with a low byte, which the address has no use of
+  static int spare(const Mem &a) {
+    int g = RAX + 1;
+    while (g == a.base || g == a.index) g++;
+    return g;
+  }
+  static bool low(int g) { return g <= RBX + 1; }
+  void swap(int x, int y) { t("\txchgl "), r(x, 4), comma(), r(y, 4), nl(); }
+  // What of ia32 differs from x86-64 by more than the names; false: nothing does. A register without a low byte is exchanged with one that has
+  // it, which leaves the flags.
+  bool ins32(const MIns &i) {
+    switch (i.op) {
+      case MMov:
+        if (i.d > 0 || i.a > 0) return false;
+        t("\tpushl "), rm(i.a, 4), t("\n\tpopl "), rm(i.d, 4), nl();
+        return true;
+      case MImm:
+        if (i.d > 0) return false;
+        t("\tmovl $"), n((int32_t)i.imm), comma(), rm(i.d, 4), nl();
+        return true;
+      case MLea:
+        if (i.mem.sym >= 0 && !i.mem.base && !i.mem.index) {
+          t("\tmovl $"), mem(i.mem), comma(), rm(i.d, 4), nl();
+          return true;
+        }
+        if (i.d > 0) return false;
+        t("\tpushl %eax\n\tleal "), pushed = 4, mem(i.mem), pushed = 0, t(", %eax\n\tmovl %eax, "), rm(i.d, 4), t("\n\tpopl %eax\n");
+        return true;
+      case MXchg:
+        if (i.d <= 0 || i.a <= 0) return false;
+        swap(i.d, i.a);
+        return true;
+      case MStore: case MAluMem: {
+        if (i.size != 1 || i.hasimm || low(i.a)) return false;
+        MIns j = i;
+        j.a = spare(i.mem);
+        if (j.mem.base == i.a) j.mem.base = j.a;
+        if (j.mem.index == i.a) j.mem.index = j.a;
+        swap(j.a, i.a), ins(j, false), swap(j.a, i.a);
+        return true;
+      }
+      case MExt: {
+        if (i.size != 1 || low(i.a)) return false;
+        MIns j = i;
+        if (low(i.d)) j.a = i.d, move(i.d, i.a, 4), ins(j, false);
+        else {
+          move(i.d, i.a, 4);
+          if (!i.sign) op("and", 4), t("$255, "), r(i.d, 4), nl();
+          else
+            for (const char *x : {"shl", "sar"}) op(x, 4), t("$24, "), r(i.d, 4), nl();
+        }
+        return true;
+      }
+      case MSet: {
+        if (low(i.d)) return false;
+        MIns j = i;
+        j.d = RAX + 1;
+        swap(j.d, i.d), ins(j, false), swap(j.d, i.d);
+        return true;
+      }
+      case MTest:   // (the low byte would have been enough)
+        if (i.sz != 1 || i.memfirst || i.a <= 0 || low(i.a)) return false;
+        t("\ttestl $"), n(i.imm), comma(), r(i.a, 4), nl();
+        return true;
+      case MAlloca:
+        t("\tsubl ");
+        if (i.hasimm) o += '$', n(i.imm);
+        else r(i.a, 4);
+        t(", %esp\n");
+        if (f.outsize) t("\tleal "), n((f.outsize + 15) & ~15u), t("(%esp), ");
+        else t("\tmovl %esp, ");
+        r(i.d, 4), nl();
+        return true;
+      case MCopyBig:
+        t("\tmovl $"), n(i.imm >> 2), t(", %ecx\n\trep movsl\n");
+        if (i.imm & 2) t("\tmovsw\n");
+        if (i.imm & 1) t("\tmovsb\n");
+        return true;
+    }
+    return false;
+  }
+  void move(int d, int s, int size) {
+    if (d == s) return;
+    if (isfreg(d - 1)) {
+      t("\tmovaps ");
+      r(s, 16);
+      comma();
+      r(d, 16);
+    } else {
+      op("mov", size);
+      r(s, size);
+      comma();
+      r(d, size);
+    }
+    nl();
+  }
+
+  // (the result of an operation on words has zeros in its high half, which its uses rely on)
+  void narrow(int d, int s, int size) {
+    if (d != s || size != 4 || ia32) return move(d, s, size);
+    t("\tmovl ");
+    r(s, 4);
+    comma();
+    r(d, 4);
+    nl();
+  }
+
+  // (the saved registers are next to the frame's base, where pushes put them; pops are shorter from two on)
+  bool pops() const { return !leaf && !win && !f.dynamic && saves.size() > 1; }
+  int guards = 0;
+  int32_t guard = 0;   // where the guard word is
+  void epilogue(bool state) {
+    if (f.guard) {   // (r11 has no part of a result)
+      std::string l = ".Lxsg" + std::to_string(label) + "_" + std::to_string(guards++);
+      t("\tmovq "), n(guard), t("(%rbp), %r11\n\tsubq %fs:40, %r11\n\tje "), o += l;
+      t("\n\tandq $-16, %rsp\n\tcallq __stack_chk_fail"), t(m.opt.pic ? "@plt\n\tud2\n" : "\n\tud2\n");
+      o += l, t(":\n");
+    }
+    if (cfi && state) t("\t.cfi_remember_state\n");
+    if (pops()) {
+      if (int32_t k = frame - f.mc->word * (int32_t)saves.size()) t("\tadd"), t(q), o += '$', n(k), comma(), r(RSP + 1, 8), nl();
+      for (size_t k = saves.size(); k-- > 0;) t("\tpop"), t(q), r(saves[k].first + 1, 8), nl();
+      t("\tpop"), t(q), r(RBP + 1, 8), nl();
+      if (cfi) t("\t.cfi_def_cfa %rsp, 8\n");
+      return;
+    }
+    for (auto &s : fsaves) t("\tmovaps "), n(s.second), t(leaf ? "(%rsp), " : "(%rbp), "), r(s.first + 1, 16), nl();
+    for (auto &s : saves) {
+      t("\tmov"), t(q);
+      n(s.second);
+      t(ia32 ? "(%ebp), " : leaf ? "(%rsp), " : "(%rbp), ");
+      r(s.first + 1, 8);
+      nl();
+    }
+    if (!leaf) t("\tleave\n");
+    else if (frame) {
+      t("\taddq $");
+      n(frame);
+      t(", %rsp\n");
+    }
+    if (cfi) t("\t.cfi_def_cfa %rsp, 8\n");
+  }
+  void restore(bool state) {
+    if (cfi && state) t("\t.cfi_restore_state\n");
+  }
+
+  void ins(const MIns &i, bool last) {
+    if (ia32 && ins32(i)) return;
+    switch (i.op) {
+      case MMov: return move(i.d, i.a, i.sz);
+      case MFmov:
+        t(i.sz == 8 ? "\tmovq " : "\tmovd ");
+        r(i.a, i.sz);
+        comma();
+        r(i.d, i.sz);
+        return nl();
+      case MImm:
+        if (i.fp) {
+          t("\txorps ");
+          r(i.d, 16);
+          comma();
+          r(i.d, 16);
+          return nl();
+        }
+        if (i.imm == 0 && !keep) {
+          t("\txorl ");
+          r(i.d, 4);
+          comma();
+          r(i.d, 4);
+          return nl();
+        }
+        if (i.sz == 4 || ia32 || (i.imm > 0 && i.imm <= 0xffffffffll)) {
+          t("\tmovl $");
+          n(ia32 ? (int32_t)i.imm : i.imm);
+          comma();
+          r(i.d, 4);
+          return nl();
+        }
+        t(i.imm == (int32_t)i.imm ? "\tmovq $" : "\tmovabsq $");
+        n(i.imm);
+        comma();
+        r(i.d, 8);
+        return nl();
+      case MLea: {
+        const Mem &a = i.mem;
+        if (a.sym >= 0 && m.opt.abs && !ia32) {
+          t("\tmovq $");
+          o += m.syms[a.sym];
+          if (a.disp > 0) o += '+';
+          if (a.disp) n(a.disp);
+          comma();
+          r(i.d, 8);
+          return nl();
+        }
+        if (a.sym >= 0 && a.thread) {
+          t(win ? "\tmovq .refptr." : "\tmovq ");
+          o += m.syms[a.sym];
+          t(win ? "(%rip), " : "@GOTPCREL(%rip), ");
+          r(i.d, 8);
+          nl();
+          if (a.disp) addimm(i.d, a.disp, 8);
+          return;
+        }
+        if (a.sym < 0 && a.slot < 0 && a.base && !a.index) {
+          if (a.base == i.d || !a.disp) {
+            if (!a.disp) return narrow(i.d, a.base, i.sz);
+            move(i.d, a.base, i.sz);
+            if (a.disp) addimm(i.d, a.disp, i.sz);
+            return;
+          }
+        }
+        op("lea", i.sz);
+        mem(a);
+        comma();
+        r(i.d, i.sz);
+        return nl();
+      }
+      case MTls: {
+        const Mem &a = i.mem;
+        if (a.thread) {
+          t("\tmovq ");
+          o += m.syms[a.sym];
+          t("@gottpoff(%rip), ");
+          r(i.d, 8);
+          t("\n\taddq %fs:0, ");
+          r(i.d, 8);
+          nl();
+          if (a.disp) addimm(i.d, a.disp, 8);
+          return;
+        }
+        t("\tmovq %fs:0, ");
+        r(i.d, 8);
+        t("\n\tleaq ");
+        o += m.syms[a.sym];
+        t("@tpoff");
+        if (a.disp > 0) o += '+';
+        if (a.disp) n(a.disp);
+        o += '(';
+        r(i.d, 8);
+        t("), ");
+        r(i.d, 8);
+        return nl();
+      }
+      case MLoad:
+        if (i.fp) t(i.size == 4 ? "\tmovss " : i.size == 8 ? "\tmovsd " : "\tmovups ");
+        else if (i.size == 8) t("\tmovq ");
+        else if (i.size == 4) t(i.sign && i.sz == 8 ? "\tmovslq " : "\tmovl ");
+        else {
+          t(i.sign ? "\tmovs" : "\tmovz");
+          o += suf(i.size);
+          o += i.sign && i.sz == 8 ? 'q' : 'l';
+          o += ' ';
+        }
+        mem(i.mem);
+        comma();
+        r(i.d, i.sign ? i.sz : i.size == 8 ? 8 : 4);
+        return nl();
+      case MStore:
+        if (i.fp && !i.hasimm) t(i.size == 4 ? "\tmovss " : i.size == 8 ? "\tmovsd " : "\tmovups ");
+        else op("mov", i.size);
+        if (i.hasimm) {
+          o += '$';
+          n(i.imm);
+        } else
+          r(i.a, i.size);
+        comma();
+        mem(i.mem);
+        return nl();
+      case MAdd:
+        if (i.hasimm) {
+          if (!i.imm) return narrow(i.d, i.a, i.sz);
+          if (i.a == i.d) return addimm(i.d, i.imm, i.sz);
+          op("lea", i.sz);
+          n(i.imm);
+          o += '(';
+          r(i.a, 8);
+        } else {
+          if (i.a == i.d || i.b == i.d) {
+            op("add", i.sz);
+            r(i.a == i.d ? i.b : i.a, i.sz);
+            comma();
+            r(i.d, i.sz);
+            return nl();
+          }
+          op("lea", i.sz);
+          o += '(';
+          r(i.a, 8);
+          comma();
+          r(i.b, 8);
+        }
+        t("), ");
+        r(i.d, i.sz);
+        return nl();
+      case MAlu: {
+        static const char *const Int[9] = {"add", "or", "", "", "and", "sub", "xor", "", "imul"};
+        if (i.alu >= AluFadd) {
+          if (i.alu >= AluFxor) t(i.alu == AluFxor ? "\txorps " : "\tandps ");
+          else {
+            static const char *const Fp[4] = {"add", "sub", "mul", "div"};
+            o += '\t';
+            t(Fp[i.alu - AluFadd]);
+            t(fsuf(i.sz));
+            o += ' ';
+          }
+          src(i, i.b, 16);
+          comma();
+          r(i.d, 16);
+          return nl();
+        }
+        if (i.alu == AluAdd && i.hasimm) return addimm(i.d, i.imm, i.sz);
+        // (an and with a positive constant, which clears the high half as well)
+        int sz = i.alu == AluAnd && i.hasimm && i.imm >= 0 ? 4 : i.sz;
+        op(Int[i.alu], sz);
+        src(i, i.b, sz);
+        comma();
+        r(i.d, sz);
+        return nl();
+      }
+      case MAluMem: {
+        static const char *const Int[7] = {"add", "or", "", "", "and", "sub", "xor"};
+        op(Int[i.alu], i.size);
+        if (i.hasimm) {
+          o += '$';
+          n(i.imm);
+        } else
+          r(i.a, i.size);
+        comma();
+        mem(i.mem);
+        return nl();
+      }
+      case MShift:
+        if (i.hasimm && i.alu == Shl && i.imm == 1) {
+          op("add", i.sz);
+          r(i.d, i.sz);
+          comma();
+          r(i.d, i.sz);
+          return nl();
+        }
+        op(i.alu == Shl ? "shl" : i.alu == Shr ? "shr" : "sar", i.sz);
+        if (i.hasimm) {
+          o += '$';
+          n(i.imm);
+        } else
+          t("%cl");
+        comma();
+        r(i.d, i.sz);
+        return nl();
+      case MUn:
+        op("neg", i.sz);
+        r(i.d, i.sz);
+        return nl();
+      case MMulImm:
+        op("imul", i.sz);
+        o += '$';
+        n(i.imm);
+        comma();
+        if (i.mem.on) mem(i.mem);
+        else rm(i.a, i.sz);
+        comma();
+        r(i.d, i.sz);
+        return nl();
+      case MExt:
+        if (i.size == 4) t(i.sign ? "\tmovslq " : "\tmovl ");
+        else {
+          t(i.sign ? "\tmovs" : "\tmovz");
+          o += suf(i.size);
+          o += i.sign && i.sz == 8 ? 'q' : 'l';
+          o += ' ';
+        }
+        r(i.a, i.size);
+        comma();
+        r(i.d, i.sign ? i.sz : 4);
+        return nl();
+      case MDiv:
+        if (i.sign) t(i.sz == 8 ? "\tcqto\n" : "\tcltd\n");
+        else t("\txorl %edx, %edx\n");
+        op(i.sign ? "idiv" : "div", i.sz);
+        src(i, i.b, i.sz);
+        return nl();
+      case MAlloca:
+        if (win) {
+          if (i.hasimm) t("\tmovl $"), n(i.imm), t(", %eax\n");
+          t("\tcallq ___chkstk_ms\n");
+        }
+        t("\tsubq ");
+        if (win) t("%rax");
+        else if (i.hasimm) o += '$', n(i.imm);
+        else r(i.a, 8);
+        t(", %rsp\n");
+        if (f.outsize) {
+          t("\tleaq ");
+          n((f.outsize + 15) & ~15u);
+          t("(%rsp), ");
+        } else
+          t("\tmovq %rsp, ");
+        r(i.d, 8);
+        return nl();
+      case MMulh:
+        op(i.sign ? "imul" : "mul", i.sz);
+        src(i, i.b, i.sz);
+        return nl();
+      case MCmp: case MTest:
+        if (i.fp) {
+          t(i.sz == 4 ? "\tucomiss " : "\tucomisd ");
+          src(i, i.b, 16);
+          comma();
+          r(i.a, 16);
+          return nl();
+        }
+        op(i.op == MCmp ? "cmp" : "test", i.sz);
+        src(i, i.b, i.sz);
+        comma();
+        if (i.memfirst) mem(i.mem);
+        else rm(i.a, i.sz);
+        return nl();
+      case MVec: {
+        bool w = i.size == W, ps = i.size == S, fp = isfp(i.size);
+        const char *lane = w ? "d " : "q ";
+        const char *name = nullptr;
+        switch (i.cc) {
+          case VAdd: name = fp ? "add" : "padd"; break;
+          case VSub: name = fp ? "sub" : "psub"; break;
+          case VMul: name = fp ? "mul" : "pmulu"; break;
+          case VDiv: name = "div"; break;
+          case VAnd: name = fp ? "and" : "pand "; break;
+          case VAndn: name = fp ? "andn" : "pandn "; break;
+          case VOr: name = fp ? "or" : "por "; break;
+          case VXor: name = fp ? "xor" : "pxor "; break;
+          case VShl: name = "psll"; break;
+          case VShr: name = "psrl"; break;
+          case VSar: name = "psra"; break;
+          case VEq: name = "pcmpeqd "; break;
+          case VGt: name = "pcmpgtd "; break;
+          case VUnpk: name = "punpckldq "; break;
+          case VBcast:
+            if (!fp) t(w ? "\tmovd " : "\tmovq "), r(i.a, w ? 4 : 8), comma(), r(i.d, 16), nl();
+            t(w || ps ? "\tpshufd $0, " : "\tpshufd $68, ");
+            r(fp ? i.a : i.d, 16);
+            break;
+          case VShuf:
+            t("\tpshufd $"), n(i.imm), comma(), r(i.a, 16);
+            break;
+          case VLow:
+            if (fp && i.a == i.d) return;
+            t(fp ? "\tmovaps " : w ? "\tmovd " : "\tmovq ");
+            r(i.a, 16), comma(), r(i.d, fp ? 16 : w ? 4 : 8);
+            return nl();
+        }
+        if (name) {
+          o += '\t';
+          t(name);
+          if (fp) t(ps ? "ps " : "pd ");
+          else if (i.cc == VMul) t("dq ");
+          else if (o.back() != ' ') t(lane);
+          if (i.hasimm) o += '$', n(i.imm);
+          else r(i.b, 16);
+        }
+        comma();
+        r(i.d, 16);
+        return nl();
+      }
+      case MCmov:
+        t("\tcmov"), t(Cond[i.cc]), o += ' ';
+        src(i, i.b, i.sz);
+        comma();
+        r(i.d, i.sz);
+        return nl();
+      case MSet: {
+        uint8_t cc = i.cc;
+        if (cc >= CcFE) {
+          t(cc == CcFE ? "\tsetnp %r11b\n\tsete " : "\tsetp %r11b\n\tsetne ");
+          r(i.d, 1);
+          t(cc == CcFE ? "\n\tandb %r11b, " : "\n\torb %r11b, ");
+          r(i.d, 1);
+          nl();
+        } else {
+          t("\tset");
+          t(Cond[cc]);
+          o += ' ';
+          r(i.d, 1);
+          nl();
+        }
+        t("\tmovzbl ");
+        r(i.d, 1);
+        comma();
+        r(i.d, 4);
+        return nl();
+      }
+      case MCvt:
+        if (i.fp) {
+          if (i.afp) t(i.size == 4 ? "\tcvtss2sd " : "\tcvtsd2ss ");
+          else {
+            t("\txorps ");
+            r(i.d, 16);
+            comma();
+            r(i.d, 16);
+            t(i.sz == 4 ? "\n\tcvtsi2ss" : "\n\tcvtsi2sd");
+            o += suf(i.size);
+            o += ' ';
+          }
+        } else {
+          t(i.size == 4 ? "\tcvttss2si" : "\tcvttsd2si");
+          o += suf(i.sz);
+          o += ' ';
+        }
+        src(i, i.a, i.afp ? 16 : i.size);
+        comma();
+        r(i.d, i.sz);
+        return nl();
+      case MCall: {
+        const MCallInfo &c = f.calls[i.call];
+        if (c.variadic && !win && !ia32) {
+          t(c.nfp ? "\tmovl $" : "\txorl %eax, %eax\n");
+          if (c.nfp) {
+            n(c.nfp);
+            t(", %eax\n");
+          }
+        }
+        if (c.tail) epilogue(!last);
+        bool site = eh && callsite(c.eh, pad);
+        t(c.tail ? "\tjmp " : ia32 ? "\tcalll " : "\tcallq ");
+        if (c.sym >= 0) {
+          o += m.syms[c.sym];
+          if (c.plt && !win) t("@plt");
+        } else if (ia32)
+          o += '*', rm(i.a, 4);
+        else
+          t("*%r11");
+        nl();
+        if (c.pop) t("\tsubl $4, %esp\n");
+        if (site) mark("e", sites.back().e), t(":\n");
+        if (c.tail) restore(!last);
+        return;
+      }
+      case MXchg:   // (without a register: rare)
+        for (int k = 0; k < 4; k++) {
+          t(k < 2 ? "\tpush" : "\tpop"), t(q);
+          rm(k & 1 ? i.a : i.d, 8);
+          nl();
+        }
+        return;
+      case MRet: case MEh: return;
+      case MXadd:
+        t("\tlock xadd");
+        o += suf(i.sz);
+        o += ' ';
+        r(i.a, i.sz);
+        comma();
+        mem(i.mem);
+        return nl();
+      case MCmpxchg:
+        t("\tlock cmpxchg");
+        o += suf(i.sz);
+        o += ' ';
+        r(i.b, i.sz);
+        comma();
+        mem(i.mem);
+        return nl();
+      case MCopyBig:
+        t("\tmovl $");
+        n(i.imm >> 3);
+        t(", %ecx\n\trep movsq\n");
+        if (i.imm & 4) t("\tmovsl\n");
+        if (i.imm & 2) t("\tmovsw\n");
+        if (i.imm & 1) t("\tmovsb\n");
+        return;
+    }
+    throw Error{"an instruction without a text"};
+  }
+  bool keep = false;   // the flags are of use behind the instruction (the allocator puts moves and constants between)
+  void flags(const MBlk &b, size_t k) {
+    keep = false;
+    uint8_t op = b.ins[k].op;
+    if (op != MImm && op != MLea && op != MTls) return;
+    for (k++; k < b.ins.size(); k++) {
+      op = b.ins[k].op;
+      if (op == MCmov || op == MSet) keep = true;
+      if (op != MMov && op != MFmov && op != MImm && op != MLea && op != MTls && op != MLoad && op != MStore && op != MXchg) return;
+    }
+    keep = b.jt == Jnz;
+  }
+  // Is the instruction Z a test of a value against 0 that the instruction before it has set the flags of?
+  static bool known(const MBlk &b, size_t z) {
+    const MIns &i = b.ins[z], &p = b.ins[z - 1];
+    if (i.op != MTest || i.a <= 0 || i.a != i.b || i.hasimm || i.mem.on || p.d != i.a || p.sz != i.sz) return false;
+    if (p.op == MAlu) {
+      if (p.alu > AluXor) return false;
+    } else if (p.op != MAdd || (p.a != p.d && p.b != p.d) || (p.hasimm && (!p.imm || p.a != p.d)) || p.mem.on)
+      return false;
+    if (p.op == MAlu && p.alu == AluAdd && p.hasimm && !p.imm) return false;
+    auto zero = [](uint8_t cc) { return cc == CcE || cc == CcNE; };
+    for (size_t k = z + 1; k < b.ins.size(); k++) {
+      const MIns &x = b.ins[k];
+      if (x.op == MCmov || x.op == MSet) {
+        if (!zero(x.cc)) return false;
+      } else if (x.op != MMov && x.op != MFmov && x.op != MImm && x.op != MLea && x.op != MTls && x.op != MLoad && x.op != MStore && x.op != MXchg)
+        return true;
+    }
+    return b.jt != Jnz || zero(b.cc);
+  }
+  void addimm(int d, int64_t v, int size) {
+    if (!v) return;
+    if (keep) {
+      op("lea", size), n(v), o += '(', r(d, 8), t("), "), r(d, size);
+      return nl();
+    }
+    if (v == 128) {
+      op("sub", size);
+      t("$-128");
+    } else {
+      op("add", size);
+      o += '$';
+      n(v);
+    }
+    comma();
+    r(d, size);
+    nl();
+  }
+
+  void jump(const char *c, int32_t b) {
+    t("\tj");
+    t(c);
+    o += ' ';
+    lab(b);
+    nl();
+  }
+
+  std::vector<std::pair<int, int32_t>> fsaves;   // Windows: as saves, of the SSE registers
+  // Windows: the unwinder has the frame's base in rbp. The stack pointer that the directives speak of is a multiple of 16 below it, up to 240:
+  // what the frame has, or 240, with the saved registers above it (7 and 10: 224 bytes). It may not be below the real one, as the
+  // unwinder wants the frames in their order.
+  int32_t sehbase() const { return std::min(frame, 240) & ~15; }
+  void sehsave(const char *d, int g, int32_t off, int size) {
+    if (seh) t(d), r(g + 1, size), comma(), n(sehbase() + off), nl();
+  }
+  void layout() {
+    uint32_t low = f.outsize;   // from rsp upwards: the outgoing arguments, the objects, the saved registers
+    uint32_t at = 0;
+    const uint32_t up = ia32 ? 8 : 0;   // from the frame's base to a multiple of 16
+    // the small objects next to the frame's base (short displacements), the largest at its far end
+    std::vector<int32_t> ord;
+    for (size_t k = 0; k < f.objs.size(); k++)
+      if (!f.objs[k].incoming) ord.push_back((int32_t)k);
+    std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return f.objs[a].size < f.objs[b].size; });
+    std::vector<int> cs;
+    for (int g = 0; g < 16; g++)
+      if (f.used & f.mc->saved & bit(g)) cs.push_back(g);
+    std::vector<int> fs;   // (Windows)
+    for (int g = XMM0; g < XMM0 + 16; g++)
+      if (f.used & f.mc->saved & bit(g)) fs.push_back(g);
+    if (!leaf) {
+      for (int g : cs) saves.emplace_back(g, -(int32_t)(at += f.mc->word));
+      if (!fs.empty()) at = (at + 15) & ~15u;
+      for (int g : fs) fsaves.emplace_back(g, -(int32_t)(at += 16));
+      if (f.guard) {   // below it the objects, and then the values: what overflows meets the guard first
+        guard = -(int32_t)(at += 8);
+        std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return f.inner(b, a); });
+      }
+      for (int32_t k : ord) {
+        FrameObj &x = f.objs[k];
+        at = ((at + up + x.size + x.align - 1) & ~(x.align - 1)) - up;
+        x.off = -(int32_t)at;
+      }
+      // (what is allocated later goes between the outgoing arguments and the rest: they have a multiple of 16)
+      frame = (int32_t)(((at + up + (f.dynamic ? (low + 15) & ~15u : low) + 15) & ~15u) - up);
+      if (ia32 && !low && !f.dynamic && at == f.mc->word * (uint32_t)saves.size()) {   // nothing to align the stack for
+        bool calls = false;
+        for (const MBlk &b : f.blk)
+          for (const MIns &i : b.ins) calls = calls || i.op == MCall;
+        if (!calls) frame = (int32_t)at;
+      }
+    } else {
+      for (int32_t k : ord) {
+        FrameObj &x = f.objs[k];
+        at = (at + x.align - 1) & ~(x.align - 1);
+        x.off = (int32_t)at;
+        at += x.size;
+      }
+      at = (at + 7) & ~7u;
+      for (int g : cs) saves.emplace_back(g, (int32_t)at), at += 8;
+      if (!fs.empty()) at = (at + 15) & ~15u;
+      for (int g : fs) fsaves.emplace_back(g, (int32_t)at), at += 16;
+      frame = at ? (int32_t)(((at + 7) & ~15u) + 8) : 0;
+    }
+  }
+
+  void run() {
+    layout();
+    begin(".balign 16\n");
+    if (ia32) {
+      auto eight = [](uint8_t &x) { if (x == 8) x = 4; };
+      for (MBlk &b : f.blk)
+        for (MIns &i : b.ins) eight(i.sz), eight(i.size);
+    } else
+      t("\tendbr64\n");
+    if (win && f.f->variadic && !leaf) {   // (to where the others are)
+      static const int8_t Int[4] = {RCX, RDX, R8, R9};
+      for (int k = f.vaint; k < 4; k++) t("\tmovq "), r(Int[k] + 1, 8), comma(), n(8 + 8 * k), t("(%rsp)\n");
+    }
+    if (ia32) t("\tpushl %ebp\n\tmovl %esp, %ebp\n");
+    else if (!leaf) {
+      t("\tpushq %rbp\n");
+      if (seh) t("\t.seh_pushreg %rbp\n");
+      if (cfi) t("\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n");
+      t("\tmovq %rsp, %rbp\n");
+      if (cfi) t("\t.cfi_def_cfa_register %rbp\n");
+      if (seh) {
+        if (int32_t k = sehbase()) t("\t.seh_stackalloc "), n(k), nl();
+        t("\t.seh_setframe %rbp, "), n(sehbase()), nl();
+      }
+    }
+    auto down = [&](int32_t by) {
+      if (win && by >= 4096) {   // (its pages have to be touched in their order)
+        for (const Param &p : f.f->params)
+          if (p.env) throw Refuse{"an environment and a large frame"};
+        t("\tmovl $"), n(by), t(", %eax\n\tcallq ___chkstk_ms\n\tsubq %rax, %rsp\n");
+        return;
+      }
+      if (by) t("\tsub"), t(q), o += '$', n(by), comma(), r(RSP + 1, 8), nl();
+    };
+    if (leaf) down(frame);
+    for (auto &s : saves) {
+      t(leaf ? "\tmov" : "\tpush"), t(q);
+      r(s.first + 1, 8);
+      if (leaf) {
+        comma();
+        n(s.second);
+        t("(%rsp)");
+      }
+      nl();
+      if (cfi) {
+        t("\t.cfi_offset ");
+        r(s.first + 1, 8);
+        comma();
+        n(s.second - 16);
+        nl();
+      }
+      sehsave("\t.seh_savereg ", s.first, s.second, 8);
+    }
+    if (!leaf) down(frame - f.mc->word * (int32_t)saves.size());
+    for (auto &s : fsaves) {
+      t("\tmovaps "), r(s.first + 1, 16), comma(), n(s.second), t(leaf ? "(%rsp)\n" : "(%rbp)\n");
+      sehsave("\t.seh_savexmm ", s.first, s.second, 16);
+    }
+    if (seh) t("\t.seh_endprologue\n");
+    if (f.guard) t("\tmovq %fs:40, %r11\n\tmovq %r11, "), n(guard), t("(%rbp)\n");
+    if (f.vaobj >= 0) {   // (%al: whether there are any in the SSE registers)
+      static const int8_t Int[6] = {RDI, RSI, RDX, RCX, R8, R9};
+      int32_t at = f.objs[f.vaobj].off;
+      for (int k = f.vaint; k < 6; k++) t("\tmovq "), r(Int[k] + 1, 8), comma(), n(at + 8 * k), t("(%rbp)\n");
+      if (f.vafp < 8 && !m.opt.nofp) {
+        t("\ttestb %al, %al\n\tje .Lxva"), n(label), nl();
+        for (int k = f.vafp; k < 8; k++) t("\tmovaps "), r(XMM0 + k + 1, 16), comma(), n(at + 48 + 16 * k), t("(%rbp)\n");
+        t(".Lxva"), n(label), t(":\n");
+      }
+    }
+    blocks();
+    bool shared = false;
+    for (size_t q = 0; q < ord.size(); q++) {
+      int32_t k = ord[q];
+      MBlk &b = f.blk[k];
+      int32_t next = q + 1 < ord.size() ? ord[q + 1] : -1;
+      if (reached[k]) {
+        if (b.loop == k && !m.opt.code16) t(".p2align 4\n");
+        lab(k);
+        t(":\n");
+      }
+      if (b.pad >= 0) mark("p", k), t(":\n");
+      pad = b.eh;
+      bool last = next < 0;
+      for (size_t z = 0; z < b.ins.size(); z++) {
+        line(b.ins[z].loc);
+        if (z && known(b, z)) continue;
+        flags(b, z);
+        ins(b.ins[z], last);
+      }
+      keep = false;
+      line(b.loc);
+      switch (b.jt) {
+        case Jjmp:
+          if (b.s1 == next) break;
+          if (f.blk[b.s1].ins.empty() && f.blk[b.s1].jt == Jhlt) t("\tud2\n");
+          else jump("mp", b.s1);
+          break;
+        case Jnz: {
+          uint8_t cc = b.cc;
+          int32_t x = b.s1, y = b.s2;
+          if (cc >= CcFE) {
+            if (cc == CcFNE) std::swap(x, y);   // equal and ordered: to x
+            jump("ne", y);
+            jump("p", y);
+            if (x != next) jump("mp", x);
+            break;
+          }
+          if (x == next) std::swap(x, y), cc = invert(cc);
+          jump(Cond[cc], x);
+          if (y != next) jump("mp", y);
+          break;
+        }
+        case Jtab: {
+          int tl = tablelabel++;
+          t("\tcmpl $");
+          n((int64_t)b.tab.size());
+          comma();
+          r(b.jreg, 4);
+          nl();
+          jump("ae", b.s1);
+          if (ia32) {
+            t("\tjmp *.Lxjt"), n(label), o += '_', n(tl), t("(, "), r(b.jreg, 4), t(", 4)\n");
+            jumptables += ".p2align 2\n.Lxjt" + std::to_string(label) + "_" + std::to_string(tl) + ":\n";
+            for (int32_t x : b.tab) jumptables += "\t.int .Lxbb" + std::to_string(label + x) + "\n";
+            break;
+          }
+          t("\tleaq .Lxjt");
+          n(label);
+          o += '_';
+          n(tl);
+          t("(%rip), %r11\n\tjmpq *(%r11, ");
+          r(b.jreg, 8);
+          t(", 8)\n");
+          std::string save;
+          save.swap(o);
+          t(".p2align 3\n.Lxjt");
+          n(label);
+          o += '_';
+          n(tl);
+          t(":\n");
+          for (int32_t x : b.tab) {
+            t("\t.quad ");
+            lab(x);
+            nl();
+          }
+          jumptables += o;
+          o.swap(save);
+          break;
+        }
+        case Jret:
+          if (b.tail) break;
+          if (pops()) {   // (long enough to have it once)
+            if (shared) {
+              t("\tjmp .Lxret"), n(label), nl();
+              break;
+            }
+            shared = true;
+            t(".Lxret"), n(label), t(":\n");
+          }
+          epilogue(!last);
+          t(f.pop ? "\tret $4\n" : "\tret\n");
+          restore(!last);
+          break;
+        case Jhlt: t("\tud2\n"); break;
+      }
+    }
+    finish();
+  }
+};
+
+}  // namespace
+
+void x64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs) { X64Emit(m, f, out, refs, label).run(); }
+
+void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs) {
+  (f.mc->arch == A64 ? a64_emit : f.mc->arch == R64 ? r64_emit : f.mc->arch == CK ? csky_emit : x64_emit)(m, f, out, labels, refs);
+  labels += (int)f.blk.size();
+}
+
+// DW.ref.NAME: a pointer to NAME that the tables reach relative to themselves.
+void emit_ref(const std::string &s, std::string &out, const Options &opt) {
+  std::string d = "DW.ref." + s;
+  const bool w = opt.words();
+  out += "\t.hidden " + d + "\n\t.weak " + d + "\n\t.section .data.rel.local." + d + ",\"awG\",@progbits," + d + ",comdat\n\t.p2align " + (w ? "2" : "3") + "\n\t.type " + d +
+         ", @object\n\t.size " + d + (w ? ", 4\n" : ", 8\n") + d + (w ? ":\n\t.long " : ":\n\t.quad ") + s + "\n\t.text\n";
+}
+
+void emit_pool(const Pool &pool, std::string &out, const Options &opt) {
+  const bool apple = opt.apple;
+  if (pool.v.empty()) return;
+  out += "/* floating point constants */\n";
+  if (!apple) out += opt.win ? ".section .rdata,\"dr\"\n" : ".section .rodata\n";
+  for (int size : {16, 8, 4}) {
+    bool any = false;
+    for (size_t i = 0; i < pool.v.size(); i++) {
+      if (pool.v[i].second != size) continue;
+      if (!any && apple) out += size == 16 ? ".section __TEXT,__literal16,16byte_literals\n" : size == 8 ? ".section __TEXT,__literal8,8byte_literals\n" : ".section __TEXT,__literal4,4byte_literals\n";
+      if (!any) out += size == 16 ? ".p2align 4\n" : size == 8 ? ".p2align 3\n" : ".p2align 2\n";
+      any = true;
+      out += (apple ? "Lxfp" : ".Lxfp") + std::to_string(i) + ":\n";
+      if (size == 4) out += "\t.int " + std::to_string((int32_t)pool.v[i].first) + "\n";
+      else out += "\t.quad " + std::to_string(pool.v[i].first) + "\n";
+      if (size == 16) out += "\t.quad " + std::to_string(pool.v[i].high) + "\n";
+    }
+  }
+}
+
+}  // namespace cg
+

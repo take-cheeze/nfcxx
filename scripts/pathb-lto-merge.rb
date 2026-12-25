@@ -19,11 +19,16 @@
 # refer to): an external definition of the merged module, strong or COMDAT, whose name is not in FILE becomes (static). Then
 # the passes treat it as any internal definition: one that every caller inlined is dropped, one with a single call is inlined
 # whatever its size. Not for a (weak attr) definition, an alias or its target, a function with an x87 entry thunk, a (used)
-# or (section ...) definition, and not at all when a merged unit has an inline asm block (its template may spell a name).
+# or (section ...) definition, one whose name is a word of an inline asm template, and not at all when a template may put a
+# name together (asm_words).
 # The count is the last line of standard output, "internal N".
+# --device: the units are the device IR of .cu files (scripts/pathb-lto-cuda.rb). Without -flto the device code of each unit is
+# a program of its own, so units may define the same function or kernel, strong (a kernel in a header two units include):
+# each keeps its own, internal, under a name of its own (NAME__nfcxx_ltoK). --renames=FILE gets a line "K<tab>NAME<tab>NEW" for
+# each renamed function. The passes over virtual calls and constant parameters do not run (a kernel has no call to look at).
 # A unit is left out when: its layout line differs from the first unit's; it has a top-level form this script does not know;
-# an (abi-type) of its own differs from a merged unit's of the same name; it needs a rename and has an inline asm block (the
-# template may spell the name), or the name belongs to an alias or an x87 thunk.
+# an (abi-type) of its own differs from a merged unit's of the same name; it needs a rename of a name that an
+# inline asm template spells (or may spell: asm_words), or the name belongs to an alias or an x87 thunk.
 
 require_relative "pathb-lto-constparam"
 require_relative "pathb-lto-devirt"
@@ -165,12 +170,75 @@ module PathbLtoMerge
     unit
   end
 
+  # The definition behind an x87 entry thunk F: the long double function's own code, __nfcxx_ldr_F (scripts/pathb-x87-thunks.rb)
+  def thunk_body(name)
+    "\"__nfcxx_ldr_#{name[1..]}"
+  end
+
+  # The symbols of the call thunks that FORMS describe => the function F each one calls, which no reference in the IR names:
+  # __nfcxx_x87c_F, and __nfcxx_x87cv_F_SHAPE for a call of a variadic F (the shape is written as scripts/pathb-x87-thunks.rb does)
+  def thunk_calls(forms)
+    calls = {}
+    forms.each do |f|
+      next unless f.head == "x87-thunk"
+      bare = f.name[1...-1]
+      case f.extra
+      when "call", "callc" then calls["\"__nfcxx_x87c_#{bare}\""] = f.name
+      when "callv", "callvc"
+        rest = f.text[/\A\(x87-thunk \w+ "(?:[^"\\]|\\.)*" ([^\n]*)\)/, 1].to_s
+        shape = rest =~ /\A"([^"]*)" (\S+)\z/ ? "_A#{$1}R#{$2}" : "_I%sS%sV%s" % rest.split
+        calls["\"__nfcxx_x87cv_#{bare}#{shape}\""] = f.name
+      end
+    end
+    calls
+  end
+
+  # The words of the inline asm templates of the forms TEXTS that can be a symbol, quoted as the IR quotes a name (and without a
+  # Mach-O symbol's underscore): {name => true}. nil when a template may spell a name that is not a word of it: an operand
+  # printed next to a letter (sym%c0), an assembler macro, or a text that is not in hex.
+  def asm_words(texts)
+    words = {}
+    texts.each do |text|
+      next unless text.include?("(asm-block ")
+      text.scan(/\(asm-block ("(?:[^"\\]|\\.)*")/) do |(quoted)|
+        hex = quoted[1...-1]
+        return nil unless hex.match?(/\A(?:[0-9a-f]{2})*\z/)
+        code = [hex].pack("H*").delete("\0")
+        return nil if code.include?("\\") || code.match?(/\.(?:macro|irpc?|rept|altmacro|include)\b/)
+        code = code.gsub("%%", " %")
+        return nil if code.match?(/[\w.$]%[a-zA-Z]?[\d\[]|%[a-zA-Z]?(?:\d+|\[\w+\])[A-Za-z_.$]/)
+        code.scan(/[A-Za-z_.$][\w.$]*/) do |w|
+          words["\"#{w}\""] = true
+          words["\"#{w.delete_prefix("_")}\""] = true
+        end
+      end
+    end
+    words
+  end
+
   def internal?(form)
     form.linkage == :static && (form.head == "function" || form.head == "global" || form.head == "data")
   end
 
+  # --device: the strong functions and objects that several units define are internal to each
+  def own_duplicates(units)
+    count = Hash.new(0)
+    strong = ->(f) { f.linkage == :strong && !f.decl && (f.head == "function" || f.head == "global") }
+    units.each { |u| u.forms.select(&strong).map(&:name).uniq.each { |n| count[n] += 1 } unless u.why }
+    units.each do |u|
+      next if u.why
+      u.forms.each do |f|
+        next unless strong.(f) && count[f.name] > 1
+        made = internal_text(f)
+        next unless made   # (the merge then reports two strong definitions)
+        f.text = made
+        f.linkage = :static
+      end
+    end
+  end
+
   # Decide which units join and which internal names each renames. Returns the joined units.
-  def plan(units)
+  def plan(units, suffix = ".lto")
     joined = units.reject(&:why)
     loop do
       break if joined.size < 2
@@ -191,13 +259,13 @@ module PathbLtoMerge
             elsif f.head == "asm-decl"
               u.why = "a file-scope asm block that names an internal symbol" if u.forms.any? { |d| internal?(d) && f.extra.include?(d.name) }
             elsif internal?(f) && mentions[f.name] > 1
-              u.renames[f.name] = "#{f.name[0...-1]}.lto#{u.index}\""
+              u.renames[f.name] = "#{f.name[0...-1]}#{suffix}#{u.index}\""
             end
           end
           unless u.renames.empty? || u.why
-            asm = u.forms.any? { |f| f.head == "function" && f.text.include?("(asm-block ") }
-            objects = u.forms.any? { |f| f.head != "data" && u.renames.key?(f.name) }
-            u.why = "an inline asm block next to an internal name that another unit uses" if asm && objects
+            spelled = asm_words(u.forms.map(&:text))
+            objects = u.forms.any? { |f| f.head != "data" && u.renames.key?(f.name) && (spelled.nil? || spelled[f.name]) }
+            u.why = "an inline asm block next to an internal name that another unit uses" if objects
             u.forms.each do |f|
               next unless f.head == "alias" || f.head == "x87-thunk"
               hit = u.renames.key?(f.name) || (f.extra && u.renames.key?(f.extra))
@@ -245,7 +313,7 @@ module PathbLtoMerge
 
   # The merged module's text, or nil with a message when two units define the same strong symbol.
   # NAMED: nil, or the names that must stay external (--internalize).
-  def merge(joined, named = nil)
+  def merge(joined, named = nil, device = false)
     # the definition kept for each external symbol: [unit index, rank]
     best = {}
     clash = nil
@@ -284,10 +352,15 @@ module PathbLtoMerge
     # --internalize: the names that may not become internal whatever the list says
     pinned = {}
     if named
-      named = nil if joined.any? { |u| u.forms.any? { |f| f.head == "function" && f.text.include?("(asm-block ") } }
+      spelled = asm_words(joined.flat_map { |u| u.forms.map(&:text) })
+      if spelled then pinned.merge!(spelled)
+      else named = nil
+      end
       joined.each do |u|
         u.forms.each do |f|
-          pinned[f.name] = true if f.head == "alias" || (f.head == "x87-thunk" && f.extra.start_with?("entry"))
+          pinned[f.name] = true if f.head == "alias" || f.head == "x87-thunk"
+          # (only the thunk names the body, and another file may name the thunk)
+          pinned[PathbLtoMerge.thunk_body(f.name)] = true if f.head == "x87-thunk" && f.extra.start_with?("entry")
           pinned[f.extra] = true if f.head == "alias"
           f.extra.each { |n| pinned[n] = true } if f.head == "asm-decl"
           pinned[f.name] = true if f.head == "function" && f.text.lines.first(16).any? { |l| l.start_with?("  (used)", "  (section ") }
@@ -311,7 +384,8 @@ module PathbLtoMerge
           seen[[:asm, f.text.strip]] = true
         when "x87-thunk"
           if f.extra.start_with?("entry")
-            next unless best[f.name] && best[f.name][0] == u.index
+            body = best[PathbLtoMerge.thunk_body(f.name)]   # (the thunk of the definition that is kept)
+            next unless body && body[0] == u.index
           else
             next if seen[[:thunk, f.text.strip]]
             seen[[:thunk, f.text.strip]] = true
@@ -349,6 +423,7 @@ module PathbLtoMerge
         out << (text.end_with?("\n") ? text : "#{text}\n")
       end
     end
+    return [out.join, nil, internalized, 0] if device
     PathbLtoDevirt.layout = joined[0].layout
     direct = PathbLtoDevirt.run(out)
     PathbLtoConstParam.run(out)
@@ -372,6 +447,8 @@ module PathbLtoMerge
     out = nil
     named_file = nil
     units_file = nil
+    renames_file = nil
+    device = false
     files = []
     args = argv.dup
     until args.empty?
@@ -379,6 +456,8 @@ module PathbLtoMerge
       case a
       when "-o" then out = args.shift
       when "--report" then nil
+      when "--device" then device = true
+      when /\A--renames=/ then renames_file = a.delete_prefix("--renames=")
       when /\A--internalize=/ then named_file = a.delete_prefix("--internalize=")
       when /\A--units=/ then units_file = a.delete_prefix("--units=")
       when /\A-/ then (warn("pathb-lto-merge: unknown option #{a}"); return 2)
@@ -395,7 +474,8 @@ module PathbLtoMerge
       return 2
     end
     units = files.each_with_index.map { |f, i| parse_unit(f, i) }
-    joined = plan(units)
+    own_duplicates(units) if device
+    joined = device ? plan(units, "__nfcxx_lto") : plan(units)
     named = nil
     if named_file
       unless File.file?(named_file)
@@ -405,7 +485,7 @@ module PathbLtoMerge
       named = {}
       File.foreach(named_file, chomp: true) { |l| named[l] = true unless l.empty? }
     end
-    text, clash, count, direct = joined.size >= 2 ? merge(joined, named) : [nil, nil, 0]
+    text, clash, count, direct = joined.size >= 2 ? merge(joined, named, device) : [nil, nil, 0]
     units.each do |u|
       if u.why then puts "left #{u.path}: #{u.why}"
       elsif text then puts "merged #{u.path}"
@@ -419,6 +499,7 @@ module PathbLtoMerge
     # --units=FILE: the unit each function came from ("UNIT<tab>NAME", the name as the merged module has it), for the
     # inliner's budgets (scripts/pathb-ir-opt.rb --unit-budgets). The first unit that has a COMDAT function owns it.
     File.binwrite(units_file, unit_lines(joined)) if units_file
+    File.binwrite(renames_file, joined.flat_map { |u| u.renames.map { |a, b| "#{u.index}\t#{a[1...-1]}\t#{b[1...-1]}\n" } }.join) if renames_file
     0
   end
 end

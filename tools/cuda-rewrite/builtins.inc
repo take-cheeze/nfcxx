@@ -1,0 +1,455 @@
+// Device builtins that the tables of tables.inc do not have, or have in a form that drops an argument (the shuffles'
+// and votes' masks and widths). X(names, text): the text is emitted once when the unit needs one of the names; an entry
+// here replaces a tables.inc entry of its name. Edit this file by hand.
+{"__shfl_xor_sync", R"NFCXX(extern "C" int __nfcxx_shfl_xor_sync_i(unsigned, int, int);
+extern "C" float __nfcxx_shfl_xor_sync_f(unsigned, float, int);
+extern "C" int __nfcxx_shfl_xor_sync_w(unsigned, int, int, unsigned);
+static inline int __shfl_xor_sync(unsigned m, int v, int l) { return __nfcxx_shfl_xor_sync_i(m, v, l); }
+static inline unsigned __shfl_xor_sync(unsigned m, unsigned v, int l) { return (unsigned)__nfcxx_shfl_xor_sync_i(m, (int)v, l); }
+static inline float __shfl_xor_sync(unsigned m, float v, int l) { return __nfcxx_shfl_xor_sync_f(m, v, l); }
+static inline int __shfl_xor_sync(unsigned m, int v, int l, int w) { return __nfcxx_shfl_xor_sync_w(m, v, l, ((32u - (unsigned)w) << 8) | ((unsigned)w - 1u)); }
+static inline unsigned __shfl_xor_sync(unsigned m, unsigned v, int l, int w) { return (unsigned)__nfcxx_shfl_xor_sync_w(m, (int)v, l, ((32u - (unsigned)w) << 8) | ((unsigned)w - 1u)); }
+static inline float __shfl_xor_sync(unsigned m, float v, int l, int w) { return __nfcxx_bits_float((unsigned)__nfcxx_shfl_xor_sync_w(m, (int)__nfcxx_float_bits(v), l, ((32u - (unsigned)w) << 8) | ((unsigned)w - 1u))); }
+static inline unsigned long long __shfl_xor_sync(unsigned m, unsigned long long v, int l) { unsigned a = __shfl_xor_sync(m, (unsigned)v, l); unsigned b = __shfl_xor_sync(m, (unsigned)(v >> 32), l); return ((unsigned long long)b << 32) | a; }
+static inline long long __shfl_xor_sync(unsigned m, long long v, int l) { return (long long)__shfl_xor_sync(m, (unsigned long long)v, l); }
+static inline unsigned long __shfl_xor_sync(unsigned m, unsigned long v, int l) { return (unsigned long)__shfl_xor_sync(m, (unsigned long long)v, l); }
+static inline long __shfl_xor_sync(unsigned m, long v, int l) { return (long)__shfl_xor_sync(m, (unsigned long long)v, l); }
+)NFCXX"},
+{"__shfl_down_sync", R"NFCXX(extern "C" int __nfcxx_shfl_down_sync_i(unsigned, int, int);
+extern "C" float __nfcxx_shfl_down_sync_f(unsigned, float, int);
+extern "C" int __nfcxx_shfl_down_sync_w(unsigned, int, int, unsigned);
+static inline int __shfl_down_sync(unsigned m, int v, int l) { return __nfcxx_shfl_down_sync_i(m, v, l); }
+static inline unsigned __shfl_down_sync(unsigned m, unsigned v, int l) { return (unsigned)__nfcxx_shfl_down_sync_i(m, (int)v, l); }
+static inline float __shfl_down_sync(unsigned m, float v, int l) { return __nfcxx_shfl_down_sync_f(m, v, l); }
+static inline int __shfl_down_sync(unsigned m, int v, int l, int w) { return __nfcxx_shfl_down_sync_w(m, v, l, ((32u - (unsigned)w) << 8) | ((unsigned)w - 1u)); }
+static inline unsigned __shfl_down_sync(unsigned m, unsigned v, int l, int w) { return (unsigned)__nfcxx_shfl_down_sync_w(m, (int)v, l, ((32u - (unsigned)w) << 8) | ((unsigned)w - 1u)); }
+static inline float __shfl_down_sync(unsigned m, float v, int l, int w) { return __nfcxx_bits_float((unsigned)__nfcxx_shfl_down_sync_w(m, (int)__nfcxx_float_bits(v), l, ((32u - (unsigned)w) << 8) | ((unsigned)w - 1u))); }
+static inline unsigned long long __shfl_down_sync(unsigned m, unsigned long long v, int l) { unsigned a = __shfl_down_sync(m, (unsigned)v, l); unsigned b = __shfl_down_sync(m, (unsigned)(v >> 32), l); return ((unsigned long long)b << 32) | a; }
+static inline long long __shfl_down_sync(unsigned m, long long v, int l) { return (long long)__shfl_down_sync(m, (unsigned long long)v, l); }
+static inline unsigned long __shfl_down_sync(unsigned m, unsigned long v, int l) { return (unsigned long)__shfl_down_sync(m, (unsigned long long)v, l); }
+static inline long __shfl_down_sync(unsigned m, long v, int l) { return (long)__shfl_down_sync(m, (unsigned long long)v, l); }
+)NFCXX"},
+{"__shfl_up_sync", R"NFCXX(extern "C" int __nfcxx_shfl_up_sync_i(unsigned, int, int);
+extern "C" float __nfcxx_shfl_up_sync_f(unsigned, float, int);
+extern "C" int __nfcxx_shfl_up_sync_w(unsigned, int, int, unsigned);
+static inline int __shfl_up_sync(unsigned m, int v, int l) { return __nfcxx_shfl_up_sync_i(m, v, l); }
+static inline unsigned __shfl_up_sync(unsigned m, unsigned v, int l) { return (unsigned)__nfcxx_shfl_up_sync_i(m, (int)v, l); }
+static inline float __shfl_up_sync(unsigned m, float v, int l) { return __nfcxx_shfl_up_sync_f(m, v, l); }
+static inline int __shfl_up_sync(unsigned m, int v, int l, int w) { return __nfcxx_shfl_up_sync_w(m, v, l, ((32u - (unsigned)w) << 8)); }
+static inline unsigned __shfl_up_sync(unsigned m, unsigned v, int l, int w) { return (unsigned)__nfcxx_shfl_up_sync_w(m, (int)v, l, ((32u - (unsigned)w) << 8)); }
+static inline float __shfl_up_sync(unsigned m, float v, int l, int w) { return __nfcxx_bits_float((unsigned)__nfcxx_shfl_up_sync_w(m, (int)__nfcxx_float_bits(v), l, ((32u - (unsigned)w) << 8))); }
+static inline unsigned long long __shfl_up_sync(unsigned m, unsigned long long v, int l) { unsigned a = __shfl_up_sync(m, (unsigned)v, l); unsigned b = __shfl_up_sync(m, (unsigned)(v >> 32), l); return ((unsigned long long)b << 32) | a; }
+static inline long long __shfl_up_sync(unsigned m, long long v, int l) { return (long long)__shfl_up_sync(m, (unsigned long long)v, l); }
+static inline unsigned long __shfl_up_sync(unsigned m, unsigned long v, int l) { return (unsigned long)__shfl_up_sync(m, (unsigned long long)v, l); }
+static inline long __shfl_up_sync(unsigned m, long v, int l) { return (long)__shfl_up_sync(m, (unsigned long long)v, l); }
+)NFCXX"},
+{"__shfl_sync", R"NFCXX(extern "C" int __nfcxx_shfl_sync_i(unsigned, int, int);
+extern "C" float __nfcxx_shfl_sync_f(unsigned, float, int);
+extern "C" int __nfcxx_shfl_sync_w(unsigned, int, int, unsigned);
+static inline int __shfl_sync(unsigned m, int v, int l) { return __nfcxx_shfl_sync_i(m, v, l); }
+static inline unsigned __shfl_sync(unsigned m, unsigned v, int l) { return (unsigned)__nfcxx_shfl_sync_i(m, (int)v, l); }
+static inline float __shfl_sync(unsigned m, float v, int l) { return __nfcxx_shfl_sync_f(m, v, l); }
+static inline int __shfl_sync(unsigned m, int v, int l, int w) { return __nfcxx_shfl_sync_w(m, v, l, ((32u - (unsigned)w) << 8) | ((unsigned)w - 1u)); }
+static inline unsigned __shfl_sync(unsigned m, unsigned v, int l, int w) { return (unsigned)__nfcxx_shfl_sync_w(m, (int)v, l, ((32u - (unsigned)w) << 8) | ((unsigned)w - 1u)); }
+static inline float __shfl_sync(unsigned m, float v, int l, int w) { return __nfcxx_bits_float((unsigned)__nfcxx_shfl_sync_w(m, (int)__nfcxx_float_bits(v), l, ((32u - (unsigned)w) << 8) | ((unsigned)w - 1u))); }
+static inline unsigned long long __shfl_sync(unsigned m, unsigned long long v, int l) { unsigned a = __shfl_sync(m, (unsigned)v, l); unsigned b = __shfl_sync(m, (unsigned)(v >> 32), l); return ((unsigned long long)b << 32) | a; }
+static inline long long __shfl_sync(unsigned m, long long v, int l) { return (long long)__shfl_sync(m, (unsigned long long)v, l); }
+static inline unsigned long __shfl_sync(unsigned m, unsigned long v, int l) { return (unsigned long)__shfl_sync(m, (unsigned long long)v, l); }
+static inline long __shfl_sync(unsigned m, long v, int l) { return (long)__shfl_sync(m, (unsigned long long)v, l); }
+)NFCXX"},
+{"__ballot_sync", R"NFCXX(extern "C" unsigned __nfcxx_ballot_sync(unsigned, int);
+static inline unsigned __ballot_sync(unsigned m, int p) { return __nfcxx_ballot_sync(m, p); }
+)NFCXX"},
+{"__any_sync", R"NFCXX(extern "C" int __nfcxx_any_sync(unsigned, int);
+static inline int __any_sync(unsigned m, int p) { return __nfcxx_any_sync(m, p); }
+)NFCXX"},
+{"__all_sync", R"NFCXX(extern "C" int __nfcxx_all_sync(unsigned, int);
+static inline int __all_sync(unsigned m, int p) { return __nfcxx_all_sync(m, p); }
+)NFCXX"},
+{"__match_any_sync", R"NFCXX(extern "C" unsigned __nfcxx_match_any_sync(unsigned, unsigned);
+static inline unsigned __match_any_sync(unsigned m, unsigned v) { return __nfcxx_match_any_sync(m, v); }
+static inline unsigned __match_any_sync(unsigned m, int v) { return __nfcxx_match_any_sync(m, (unsigned)v); }
+static inline unsigned __match_any_sync(unsigned m, float v) { return __nfcxx_match_any_sync(m, __nfcxx_float_bits(v)); }
+)NFCXX"},
+{"__reduce_add_sync", R"NFCXX(extern "C" unsigned __nfcxx_reduce_add_sync(unsigned, unsigned);
+static inline unsigned __reduce_add_sync(unsigned m, unsigned v) { return __nfcxx_reduce_add_sync(m, v); }
+)NFCXX"},
+{"__reduce_min_sync", R"NFCXX(extern "C" int __nfcxx_reduce_min_sync_s(unsigned, int);
+extern "C" unsigned __nfcxx_reduce_min_sync_u(unsigned, unsigned);
+static inline int __reduce_min_sync(unsigned m, int v) { return __nfcxx_reduce_min_sync_s(m, v); }
+static inline unsigned __reduce_min_sync(unsigned m, unsigned v) { return __nfcxx_reduce_min_sync_u(m, v); }
+)NFCXX"},
+{"__reduce_max_sync", R"NFCXX(extern "C" int __nfcxx_reduce_max_sync_s(unsigned, int);
+extern "C" unsigned __nfcxx_reduce_max_sync_u(unsigned, unsigned);
+static inline int __reduce_max_sync(unsigned m, int v) { return __nfcxx_reduce_max_sync_s(m, v); }
+static inline unsigned __reduce_max_sync(unsigned m, unsigned v) { return __nfcxx_reduce_max_sync_u(m, v); }
+)NFCXX"},
+{"__syncthreads_and", R"NFCXX(extern "C" int __nfcxx_syncthreads_and(int);
+static inline int __syncthreads_and(int p) { return __nfcxx_syncthreads_and(p); }
+)NFCXX"},
+{"__syncthreads_count", R"NFCXX(extern "C" int __nfcxx_syncthreads_count(int);
+static inline int __syncthreads_count(int p) { return __nfcxx_syncthreads_count(p); }
+)NFCXX"},
+{"__threadfence", R"NFCXX(extern "C" void __nfcxx_threadfence(void);
+static inline void __threadfence(void) { __nfcxx_threadfence(); }
+)NFCXX"},
+{"__threadfence_block", R"NFCXX(extern "C" void __nfcxx_threadfence_block(void);
+static inline void __threadfence_block(void) { __nfcxx_threadfence_block(); }
+)NFCXX"},
+{"__fmul_rn", R"NFCXX(extern "C" float __nfcxx_fmul_rn(float, float);
+static inline float __fmul_rn(float a, float b) { return __nfcxx_fmul_rn(a, b); }
+)NFCXX"},
+{"__fadd_rn", R"NFCXX(extern "C" float __nfcxx_fadd_rn(float, float);
+static inline float __fadd_rn(float a, float b) { return __nfcxx_fadd_rn(a, b); }
+)NFCXX"},
+{"__fsub_rn", R"NFCXX(extern "C" float __nfcxx_fsub_rn(float, float);
+static inline float __fsub_rn(float a, float b) { return __nfcxx_fsub_rn(a, b); }
+)NFCXX"},
+{"__fdiv_rn", R"NFCXX(extern "C" float __nfcxx_fdiv_rn(float, float);
+static inline float __fdiv_rn(float a, float b) { return __nfcxx_fdiv_rn(a, b); }
+)NFCXX"},
+{"__fmaf_rn", R"NFCXX(extern "C" float __nfcxx_ffma_rn(float, float, float);
+static inline float __fmaf_rn(float a, float b, float c) { return __nfcxx_ffma_rn(a, b, c); }
+)NFCXX"},
+{"__fmaf_rd", R"NFCXX(extern "C" float __nfcxx_ffma_rm(float, float, float);
+static inline float __fmaf_rd(float a, float b, float c) { return __nfcxx_ffma_rm(a, b, c); }
+)NFCXX"},
+{"__fsub_rd", R"NFCXX(extern "C" float __nfcxx_fsub_rm(float, float);
+static inline float __fsub_rd(float a, float b) { return __nfcxx_fsub_rm(a, b); }
+)NFCXX"},
+{"__fadd_rd", R"NFCXX(extern "C" float __nfcxx_fadd_rm(float, float);
+static inline float __fadd_rd(float a, float b) { return __nfcxx_fadd_rm(a, b); }
+)NFCXX"},
+{"__fadd_ru", R"NFCXX(extern "C" float __nfcxx_fadd_rp(float, float);
+static inline float __fadd_ru(float a, float b) { return __nfcxx_fadd_rp(a, b); }
+)NFCXX"},
+{"__fsub_ru", R"NFCXX(extern "C" float __nfcxx_fsub_rp(float, float);
+static inline float __fsub_ru(float a, float b) { return __nfcxx_fsub_rp(a, b); }
+)NFCXX"},
+{"__fsqrt_rn", R"NFCXX(extern "C" float __nfcxx_fsqrt_rn(float);
+static inline float __fsqrt_rn(float a) { return __nfcxx_fsqrt_rn(a); }
+)NFCXX"},
+{"__fsqrt_ru", R"NFCXX(extern "C" float __nfcxx_fsqrt_rp(float);
+static inline float __fsqrt_ru(float a) { return __nfcxx_fsqrt_rp(a); }
+)NFCXX"},
+{"__fsqrt_rd", R"NFCXX(extern "C" float __nfcxx_fsqrt_rm(float);
+static inline float __fsqrt_rd(float a) { return __nfcxx_fsqrt_rm(a); }
+)NFCXX"},
+{"__uint_as_float", R"NFCXX(static inline float __uint_as_float(unsigned u) { return __nfcxx_bits_float(u); }
+)NFCXX"},
+{"__int_as_float", R"NFCXX(static inline float __int_as_float(int i) { return __nfcxx_bits_float((unsigned)i); }
+)NFCXX"},
+{"__float_as_int", R"NFCXX(static inline int __float_as_int(float f) { return (int)__nfcxx_float_bits(f); }
+)NFCXX"},
+{"__float2int_rz", R"NFCXX(static inline int __float2int_rz(float f) { return (int)f; }
+)NFCXX"},
+{"__float2uint_rz", R"NFCXX(static inline unsigned __float2uint_rz(float f) { return (unsigned)f; }
+)NFCXX"},
+{"__float2ll_rz", R"NFCXX(static inline long long __float2ll_rz(float f) { return (long long)f; }
+)NFCXX"},
+{"__float2uint_rd", R"NFCXX(extern "C" int __nfcxx_rmi_u32(float);
+static inline unsigned __float2uint_rd(float f) { return (unsigned)__nfcxx_rmi_u32(f); }
+)NFCXX"},
+{"__clz", R"NFCXX(extern "C" unsigned __nfcxx_clz(unsigned);
+static inline int __clz(int x) { return (int)__nfcxx_clz((unsigned)x); }
+)NFCXX"},
+{"__ffs", R"NFCXX(extern "C" unsigned __nfcxx_brev(unsigned);
+extern "C" unsigned __nfcxx_bfind_shiftamt(unsigned);
+// bfind.shiftamt of 0 is 0xffffffff, so __ffs(0) is 0
+static inline int __ffs(int x) { return (int)(__nfcxx_bfind_shiftamt(__nfcxx_brev((unsigned)x)) + 1u); }
+)NFCXX"},
+{"__sincosf", R"NFCXX(static inline void __sincosf(float x, float *s, float *c) { *s = sinf(x); *c = cosf(x); }
+)NFCXX"},
+{"atomicMin", R"NFCXX(extern "C" int __nfcxx_atomic_min_i(int *, int);
+extern "C" int __nfcxx_atomic_umin_i(int *, int);
+static inline int atomicMin(int *p, int v) { return __nfcxx_atomic_min_i(p, v); }
+static inline unsigned atomicMin(unsigned *p, unsigned v) { return (unsigned)__nfcxx_atomic_umin_i((int *)p, (int)v); }
+extern "C" long long __nfcxx_atomic_umin_l(long long *, long long);
+static inline unsigned long long atomicMin(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_umin_l((long long *)p, (long long)v); }
+static inline unsigned long atomicMin(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_umin_l((long long *)p, (long long)v); }
+)NFCXX"},
+{"atomicMax", R"NFCXX(extern "C" int __nfcxx_atomic_max_i(int *, int);
+extern "C" int __nfcxx_atomic_umax_i(int *, int);
+static inline int atomicMax(int *p, int v) { return __nfcxx_atomic_max_i(p, v); }
+static inline unsigned atomicMax(unsigned *p, unsigned v) { return (unsigned)__nfcxx_atomic_umax_i((int *)p, (int)v); }
+extern "C" long long __nfcxx_atomic_umax_l(long long *, long long);
+static inline unsigned long long atomicMax(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_umax_l((long long *)p, (long long)v); }
+static inline unsigned long atomicMax(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_umax_l((long long *)p, (long long)v); }
+)NFCXX"},
+{"atomicOr", R"NFCXX(extern "C" int __nfcxx_atomic_or_i(int *, int);
+static inline int atomicOr(int *p, int v) { return __nfcxx_atomic_or_i(p, v); }
+static inline unsigned atomicOr(unsigned *p, unsigned v) { return (unsigned)__nfcxx_atomic_or_i((int *)p, (int)v); }
+extern "C" long long __nfcxx_atomic_or_l(long long *, long long);
+static inline unsigned long long atomicOr(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_or_l((long long *)p, (long long)v); }
+static inline unsigned long atomicOr(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_or_l((long long *)p, (long long)v); }
+)NFCXX"},
+{"atomicAnd", R"NFCXX(extern "C" int __nfcxx_atomic_and_i(int *, int);
+static inline int atomicAnd(int *p, int v) { return __nfcxx_atomic_and_i(p, v); }
+static inline unsigned atomicAnd(unsigned *p, unsigned v) { return (unsigned)__nfcxx_atomic_and_i((int *)p, (int)v); }
+extern "C" long long __nfcxx_atomic_and_l(long long *, long long);
+static inline unsigned long long atomicAnd(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_and_l((long long *)p, (long long)v); }
+static inline unsigned long atomicAnd(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_and_l((long long *)p, (long long)v); }
+)NFCXX"},
+{"atomicCAS", R"NFCXX(extern "C" int __nfcxx_atomic_cas_i(int *, int, int);
+static inline int atomicCAS(int *p, int c, int v) { return __nfcxx_atomic_cas_i(p, c, v); }
+static inline unsigned atomicCAS(unsigned *p, unsigned c, unsigned v) { return (unsigned)__nfcxx_atomic_cas_i((int *)p, (int)c, (int)v); }
+)NFCXX"},
+{"__ldg", R"NFCXX(static inline float __ldg(const float *p) { return *p; }
+static inline int __ldg(const int *p) { return *p; }
+static inline unsigned __ldg(const unsigned *p) { return *p; }
+template <typename T> static inline T __ldg(const T *p) { return *p; }
+)NFCXX"},
+{"__ldcg", R"NFCXX(// ld.cg: the value of the L2 cache (another block's writes are seen); 16 bytes are read by one instruction
+template <typename T> static inline T __ldcg(const T *p) {
+  static_assert(sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16, "__ldcg: size not lowered");
+  union __nfcxx_u { unsigned w[sizeof(T) < 4 ? 1 : sizeof(T) / 4]; unsigned short h; T v; __nfcxx_u() {} } u;
+  if constexpr (sizeof(T) == 2) {
+    unsigned short a; asm volatile("ld.cg.u16 %0, [%1];" : "=h"(a) : "l"(p)); u.h = a;
+  } else if constexpr (sizeof(T) == 4) {
+    unsigned a; asm volatile("ld.cg.u32 %0, [%1];" : "=r"(a) : "l"(p)); u.w[0] = a;
+  } else if constexpr (sizeof(T) == 8) {
+    unsigned a, b; asm volatile("ld.cg.v2.u32 {%0, %1}, [%2];" : "=r"(a), "=r"(b) : "l"(p)); u.w[0] = a; u.w[1] = b;
+  } else {
+    unsigned a, b, c, d; asm volatile("ld.cg.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(p));
+    u.w[0] = a; u.w[1] = b; u.w[2] = c; u.w[3] = d;
+  }
+  return u.v;
+}
+)NFCXX"},
+{"__float2half_rn", R"NFCXX(static inline __half __float2half_rn(float f) { return __float2half(f); }
+)NFCXX"},
+{"__int2half_rn", R"NFCXX(// exact in float below 2^24, and every larger int is an infinite half either way
+static inline __half __int2half_rn(int i) { return __float2half((float)i); }
+)NFCXX"},
+{"__half2int_rz", R"NFCXX(static inline int __half2int_rz(__half h) { return (int)__half2float(h); }
+)NFCXX"},
+{"__hgt", R"NFCXX(extern "C" bool __nfcxx_hgt(unsigned short, unsigned short);
+static inline bool __hgt(__half a, __half b) { return __nfcxx_hgt(a.x, b.x); }
+)NFCXX"},
+{"__hlt", R"NFCXX(extern "C" bool __nfcxx_hlt(unsigned short, unsigned short);
+static inline bool __hlt(__half a, __half b) { return __nfcxx_hlt(a.x, b.x); }
+)NFCXX"},
+{"__hge", R"NFCXX(extern "C" bool __nfcxx_hge(unsigned short, unsigned short);
+static inline bool __hge(__half a, __half b) { return __nfcxx_hge(a.x, b.x); }
+)NFCXX"},
+{"__hle", R"NFCXX(extern "C" bool __nfcxx_hle(unsigned short, unsigned short);
+static inline bool __hle(__half a, __half b) { return __nfcxx_hle(a.x, b.x); }
+)NFCXX"},
+{"__heq", R"NFCXX(extern "C" bool __nfcxx_heq(unsigned short, unsigned short);
+static inline bool __heq(__half a, __half b) { return __nfcxx_heq(a.x, b.x); }
+)NFCXX"},
+{"__hne", R"NFCXX(extern "C" bool __nfcxx_hne(unsigned short, unsigned short);
+static inline bool __hne(__half a, __half b) { return __nfcxx_hne(a.x, b.x); }
+)NFCXX"},
+{"__hmin", R"NFCXX(extern "C" unsigned short __nfcxx_hmin(unsigned short, unsigned short);
+static inline __half __hmin(__half a, __half b) { return __nfcxx_half_from_bits(__nfcxx_hmin(a.x, b.x)); }
+)NFCXX"},
+{"__hmul_rn", R"NFCXX(extern "C" unsigned short __nfcxx_hmul_rn(unsigned short, unsigned short);
+static inline __half __hmul_rn(__half a, __half b) { return __nfcxx_half_from_bits(__nfcxx_hmul_rn(a.x, b.x)); }
+)NFCXX"},
+{"atomicExch", R"NFCXX(extern "C" int __nfcxx_atomic_exch_i(int *, int);
+extern "C" long long __nfcxx_atomic_exch_l(long long *, long long);
+static inline int atomicExch(int *p, int v) { return __nfcxx_atomic_exch_i(p, v); }
+static inline unsigned atomicExch(unsigned *p, unsigned v) { return (unsigned)__nfcxx_atomic_exch_i((int *)p, (int)v); }
+static inline unsigned long long atomicExch(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_exch_l((long long *)p, (long long)v); }
+static inline unsigned long atomicExch(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_exch_l((long long *)p, (long long)v); }
+)NFCXX"},
+{"h2rcp", R"NFCXX(static inline float __nfcxx_rcp_approx(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+static inline __half2 h2rcp(__half2 a) { const unsigned u = __nfcxx_h2_bits(a); return __nfcxx_h2_from_bits(__nfcxx_f22h2_rn(__nfcxx_rcp_approx(__nfcxx_h2_lo(u)), __nfcxx_rcp_approx(__nfcxx_h2_hi(u)))); }
+)NFCXX"},
+{"__hneg2", R"NFCXX(extern "C" unsigned __nfcxx_h2neg(unsigned);
+static inline __half2 __hneg2(__half2 a) { return __nfcxx_h2_from_bits(__nfcxx_h2neg(__nfcxx_h2_bits(a))); }
+)NFCXX"},
+{"__habs2", R"NFCXX(extern "C" unsigned __nfcxx_h2abs(unsigned);
+static inline __half2 __habs2(__half2 a) { return __nfcxx_h2_from_bits(__nfcxx_h2abs(__nfcxx_h2_bits(a))); }
+)NFCXX"},
+{"__hmin2", R"NFCXX(extern "C" unsigned __nfcxx_h2min(unsigned, unsigned);
+static inline __half2 __hmin2(__half2 a, __half2 b) { return __nfcxx_h2_from_bits(__nfcxx_h2min(__nfcxx_h2_bits(a), __nfcxx_h2_bits(b))); }
+)NFCXX"},
+{"__float2half2_rn", R"NFCXX(static inline __half2 __float2half2_rn(float f) { return __nfcxx_h2_from_bits(__nfcxx_f22h2_rn(f, f)); }
+)NFCXX"},
+{"__floats2half2_rn", R"NFCXX(static inline __half2 __floats2half2_rn(float a, float b) { return __nfcxx_h2_from_bits(__nfcxx_f22h2_rn(a, b)); }
+)NFCXX"},
+{"__hgt2_mask", R"NFCXX(extern "C" unsigned __nfcxx_hgt2_mask(unsigned, unsigned);
+static inline unsigned __hgt2_mask(__half2 a, __half2 b) { return __nfcxx_hgt2_mask(__nfcxx_h2_bits(a), __nfcxx_h2_bits(b)); }
+)NFCXX"},
+{"__hlt2_mask", R"NFCXX(extern "C" unsigned __nfcxx_hlt2_mask(unsigned, unsigned);
+static inline unsigned __hlt2_mask(__half2 a, __half2 b) { return __nfcxx_hlt2_mask(__nfcxx_h2_bits(a), __nfcxx_h2_bits(b)); }
+)NFCXX"},
+{"__hge2_mask", R"NFCXX(extern "C" unsigned __nfcxx_hge2_mask(unsigned, unsigned);
+static inline unsigned __hge2_mask(__half2 a, __half2 b) { return __nfcxx_hge2_mask(__nfcxx_h2_bits(a), __nfcxx_h2_bits(b)); }
+)NFCXX"},
+{"__hle2_mask", R"NFCXX(extern "C" unsigned __nfcxx_hle2_mask(unsigned, unsigned);
+static inline unsigned __hle2_mask(__half2 a, __half2 b) { return __nfcxx_hle2_mask(__nfcxx_h2_bits(a), __nfcxx_h2_bits(b)); }
+)NFCXX"},
+{"__heq2_mask", R"NFCXX(extern "C" unsigned __nfcxx_heq2_mask(unsigned, unsigned);
+static inline unsigned __heq2_mask(__half2 a, __half2 b) { return __nfcxx_heq2_mask(__nfcxx_h2_bits(a), __nfcxx_h2_bits(b)); }
+)NFCXX"},
+{"__nv_fp8_storage_t __nv_fp8x2_storage_t __nv_fp8_interpretation_t __nv_saturation_t __NV_E4M3 __NV_E5M2 __NV_SATFINITE __NV_NOSAT", R"NFCXX(typedef unsigned char __nv_fp8_storage_t;
+typedef unsigned short __nv_fp8x2_storage_t;
+enum __nv_fp8_interpretation_t { __NV_E5M2, __NV_E4M3 };
+enum __nv_saturation_t { __NV_NOSAT, __NV_SATFINITE };
+)NFCXX"},
+{"__nv_cvt_fp8x2_to_halfraw2", R"NFCXX(// cuda_fp8.h's conversion where there is no cvt.f16x2.e4m3x2 (below sm_89). e4m3's 7 bits placed at a half's exponent and
+// mantissa are the value over 2^8 (the biases are 15 and 7), subnormals included, so one exact packed multiply gives the
+// half. A NaN is the canonical 0x7fff, without its sign.
+static inline __half2_raw __nv_cvt_fp8x2_to_halfraw2(const __nv_fp8x2_storage_t x, const __nv_fp8_interpretation_t kind) {
+  unsigned lo = x & 0xffu, hi = (unsigned)x >> 8, r;
+  if (kind == __NV_E5M2) {
+    lo <<= 8; hi <<= 8;
+    if ((lo & 0x7fffu) > 0x7c00u) lo = 0x7fffu;
+    if ((hi & 0x7fffu) > 0x7c00u) hi = 0x7fffu;
+    r = lo | (hi << 16);
+  } else {
+    r = __nfcxx_h2mul((((lo & 0x7fu) << 7) | ((hi & 0x7fu) << 23)), 0x5c005c00u) | ((lo & 0x80u) << 8) | ((hi & 0x80u) << 24);
+    if ((lo & 0x7fu) == 0x7fu) r = (r & 0xffff0000u) | 0x7fffu;
+    if ((hi & 0x7fu) == 0x7fu) r = (r & 0xffffu) | 0x7fff0000u;
+  }
+  __half2_raw h; h.x = (unsigned short)r; h.y = (unsigned short)(r >> 16);
+  return h;
+}
+)NFCXX"},
+{"__nv_cvt_float2_to_fp8x2", R"NFCXX(// e4m3 with saturation to 448, the class's own conversion; the other modes are a compile error
+template <typename S, typename K> static inline __nv_fp8x2_storage_t __nfcxx_f2_to_fp8x2(float2 f) {
+  return (__nv_fp8x2_storage_t)(__nv_fp8_e4m3(f.x).__x | ((unsigned)__nv_fp8_e4m3(f.y).__x << 8));
+}
+template <__nv_saturation_t S, __nv_fp8_interpretation_t K> struct __nfcxx_fp8x2_mode { static_assert(S == __NV_SATFINITE && K == __NV_E4M3, "__nv_cvt_float2_to_fp8x2: only (__NV_SATFINITE, __NV_E4M3) is lowered"); };
+#define __nv_cvt_float2_to_fp8x2(f, s, k) __nfcxx_f2_to_fp8x2<__nfcxx_fp8x2_mode<s, k>, __nfcxx_fp8x2_mode<s, k>>(f)
+)NFCXX"},
+{"__pipeline_memcpy_async", R"NFCXX(extern "C" unsigned int __nfcxx_cvta_generic_to_shared(const void *);
+// cuda_pipeline.h: cp.async through L1 for 4 and 8 bytes, around it for 16
+static inline void __pipeline_memcpy_async(void *__restrict__ d, const void *__restrict__ s, size_t n, size_t zfill = 0) {
+  unsigned a = __nfcxx_cvta_generic_to_shared(d);
+  if (zfill != 0) __trap();
+  if (n == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(a), "l"(s));
+  else if (n == 8) asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(a), "l"(s));
+  else if (n == 4) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(a), "l"(s));
+  else __trap();
+}
+)NFCXX"},
+{"__pipeline_commit", R"NFCXX(static inline void __pipeline_commit(void) { asm volatile("cp.async.commit_group;"); }
+)NFCXX"},
+{"__pipeline_wait_prior", R"NFCXX(// Waits for every group when N is not 0 (wait_group takes an immediate): a longer wait, never a shorter one.
+static inline void __pipeline_wait_prior(unsigned) { asm volatile("cp.async.wait_group 0;"); }
+)NFCXX"},
+{"__builtin_assume_aligned", R"NFCXX(#define __builtin_assume_aligned(p, ...) (p)
+)NFCXX"},
+{"__noinline__", R"NFCXX(#define __noinline__ __attribute__((noinline))
+)NFCXX"},
+{"__grid_constant__", R"NFCXX(#define __grid_constant__
+)NFCXX"},
+{"dim3", R"NFCXX(struct dim3 { unsigned x, y, z; constexpr dim3(unsigned a = 1, unsigned b = 1, unsigned c = 1) : x(a), y(b), z(c) {} };
+)NFCXX"},
+{"CUDART_INF_F", R"NFCXX(#define CUDART_INF_F __builtin_huge_valf()
+)NFCXX"},
+{"integral_constant true_type false_type bool_constant", R"NFCXX(namespace std {
+template <class T, T V> struct integral_constant { static constexpr T value = V; typedef T value_type; constexpr operator T() const { return V; } constexpr T operator()() const { return V; } };
+template <bool B> using bool_constant = integral_constant<bool, B>;
+typedef integral_constant<bool, true> true_type;
+typedef integral_constant<bool, false> false_type;
+}
+)NFCXX"},
+{"conditional conditional_t", R"NFCXX(namespace std {
+template <bool B, class A, class C> struct conditional { typedef A type; };
+template <class A, class C> struct conditional<false, A, C> { typedef C type; };
+template <bool B, class A, class C> using conditional_t = typename conditional<B, A, C>::type;
+}
+)NFCXX"},
+{"make_unsigned make_unsigned_t", R"NFCXX(namespace std {
+template <class T> struct make_unsigned;
+template <> struct make_unsigned<signed char> { typedef unsigned char type; };
+template <> struct make_unsigned<char> { typedef unsigned char type; };
+template <> struct make_unsigned<unsigned char> { typedef unsigned char type; };
+template <> struct make_unsigned<short> { typedef unsigned short type; };
+template <> struct make_unsigned<unsigned short> { typedef unsigned short type; };
+template <> struct make_unsigned<int> { typedef unsigned type; };
+template <> struct make_unsigned<unsigned> { typedef unsigned type; };
+template <> struct make_unsigned<long> { typedef unsigned long type; };
+template <> struct make_unsigned<unsigned long> { typedef unsigned long type; };
+template <> struct make_unsigned<long long> { typedef unsigned long long type; };
+template <> struct make_unsigned<unsigned long long> { typedef unsigned long long type; };
+template <class T> using make_unsigned_t = typename make_unsigned<T>::type;
+}
+)NFCXX"},
+{"NAN", R"NFCXX(#define NAN __builtin_nanf("")
+)NFCXX"},
+{"abs", R"NFCXX(static inline int abs(int x) { return x < 0 ? -x : x; }
+static inline float abs(float x) { return fabsf(x); }
+)NFCXX"},
+{"FLT_MIN", R"NFCXX(#define FLT_MIN 1.17549435e-38F
+)NFCXX"},
+{"FLT_EPSILON", R"NFCXX(#define FLT_EPSILON 1.19209290e-7F
+)NFCXX"},
+{"exp2f", R"NFCXX(extern "C" float __nfcxx_exp2_approx(float);
+static inline float exp2f(float x) { return __nfcxx_exp2_approx(x); }
+)NFCXX"},
+{"atomicAdd", R"NFCXX(extern "C" int __nfcxx_atomic_add_i(int *, int);
+extern "C" float __nfcxx_atomic_add_f(float *, float);
+static inline int atomicAdd(int *p, int v) { return __nfcxx_atomic_add_i(p, v); }
+static inline unsigned atomicAdd(unsigned *p, unsigned v) { return (unsigned)__nfcxx_atomic_add_i((int *)p, (int)v); }
+static inline float atomicAdd(float *p, float v) { return __nfcxx_atomic_add_f(p, v); }
+extern "C" long long __nfcxx_atomic_add_l(long long *, long long);
+static inline unsigned long long atomicAdd(unsigned long long *p, unsigned long long v) { return (unsigned long long)__nfcxx_atomic_add_l((long long *)p, (long long)v); }
+static inline unsigned long atomicAdd(unsigned long *p, unsigned long v) { return (unsigned long)__nfcxx_atomic_add_l((long long *)p, (long long)v); }
+)NFCXX"},
+{"atomic_ref", R"NFCXX(// cuda::atomic_ref of <cuda/atomic>, for 4-byte objects: loads, stores and additions. A release fences before the access,
+// an acquire after it, with the fence of the scope.
+namespace cuda {
+enum thread_scope { thread_scope_system, thread_scope_device, thread_scope_block };
+enum memory_order { memory_order_relaxed, memory_order_consume, memory_order_acquire, memory_order_release, memory_order_acq_rel, memory_order_seq_cst };
+template <typename T, thread_scope S = thread_scope_system> class atomic_ref {
+  static_assert(sizeof(T) == 4, "cuda::atomic_ref: only 4-byte objects are lowered");
+  T *p;
+  static void fence() {
+    if constexpr (S == thread_scope_system) __threadfence_system();
+    else if constexpr (S == thread_scope_device) __threadfence();
+    else __threadfence_block();
+  }
+public:
+  explicit atomic_ref(T &x) : p(&x) {}
+  T load(memory_order o = memory_order_seq_cst) const {
+    if (o == memory_order_seq_cst) fence();
+    T v = *(const volatile T *)p;
+    if (o != memory_order_relaxed) fence();
+    return v;
+  }
+  void store(T v, memory_order o = memory_order_seq_cst) const {
+    if (o != memory_order_relaxed) fence();
+    *(volatile T *)p = v;
+    if (o == memory_order_seq_cst) fence();
+  }
+  T fetch_add(T v, memory_order o = memory_order_seq_cst) const {
+    if (o != memory_order_relaxed) fence();
+    T r = atomicAdd(p, v);
+    if (o != memory_order_relaxed) fence();
+    return r;
+  }
+};
+}
+)NFCXX"},
+{"INT8_MIN", R"NFCXX(#define INT8_MIN (-128)
+)NFCXX"},
+{"INT8_MAX", R"NFCXX(#define INT8_MAX 127
+)NFCXX"},
+{"UINT8_MAX", R"NFCXX(#define UINT8_MAX 255
+)NFCXX"},
+{"INT16_MIN", R"NFCXX(#define INT16_MIN (-32768)
+)NFCXX"},
+{"INT16_MAX", R"NFCXX(#define INT16_MAX 32767
+)NFCXX"},
+{"UINT16_MAX", R"NFCXX(#define UINT16_MAX 65535
+)NFCXX"},
+{"INT32_MIN", R"NFCXX(#define INT32_MIN (-2147483647-1)
+)NFCXX"},
+{"INT32_MAX", R"NFCXX(#define INT32_MAX 2147483647
+)NFCXX"},
+{"UINT32_MAX", R"NFCXX(#define UINT32_MAX 4294967295U
+)NFCXX"},
+{"UINT_MAX", R"NFCXX(#define UINT_MAX 4294967295U
+)NFCXX"},
+{"INT64_MAX", R"NFCXX(#define INT64_MAX 9223372036854775807L
+)NFCXX"},
+{"INT64_MIN", R"NFCXX(#define INT64_MIN (-9223372036854775807L-1)
+)NFCXX"},
+{"UINT64_MAX", R"NFCXX(#define UINT64_MAX 18446744073709551615UL
+)NFCXX"},

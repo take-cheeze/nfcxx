@@ -2,6 +2,7 @@
 
 # mruby 4.1's codegen fixes, opt in (MrbcRb.options[:mruby41]: with_options(mruby41: true), `mrbc_rb --mruby41`, run_mrbc's
 # mruby41). Off, the emitter keeps the fork's codegen byte for byte (golden_test.rb); on:
+#   an endless def without parentheses whose body reads its block late, or has local variables, is laid out as `def f()`'s
 #   #6874  a bare `nil?` as an if/unless condition tests self (LOADSELF; the fork loads nil, so it is always true)
 #   #6854  an array literal with a splat has no static length when a pattern matches it (the fork counts `*a` as one element)
 #   #6830  string literal patterns, double-quoted and interpolated (the fork's grammar reads only '...' and %q there)
@@ -167,9 +168,28 @@ check.call(alias_ok.call("alias $a $b\n"), 'top-level global alias')
   check.call(!alias_ok.call(src), "global alias not at the top: #{src.inspect}")
 end
 
+# `def f = xs.each { |x| yield x }` gets the block slot of `def f()` (the fork writes over the block); so does one that yields first
+["def f = [1].each { |x| yield x }", "def f = [yield(1), yield(2)]", "def f = 1 + super", "def f = g && block_given?", "def f = yield 1"].each do |src|
+  check.call(on.call("#{src}\n") == on.call("#{src.sub(' =', '() =')}\n"), "endless def layout: #{src}")
+  check.call(off.call("#{src}\n") != off.call("#{src.sub(' =', '() =')}\n"), "endless def layout without mruby41: #{src}")
+end
+check.call(on.call("def f = (a = 4; a)\n") == on.call("def f() = (a = 4; a)\n"), 'endless def with a local')
+
 # (English.rb ends in an alias: a file that is not the last of several)
 two = [["alias $a $b\n", 'a.rb'], ["p 1\n", 'b.rb']]
 check.call(MrbcRb.with_options(mruby41: true) { MrbcRb.compile_files(two) }.bytesize > 0, 'a file that ends in a global alias')
+
+# (each file of several has its own frozen_string_literal comment, as in CRuby; mrbc's first one is every file's)
+three = [["# frozen_string_literal: true\np 'a'\n", 'a.rb'], ["p 'b'\ndef m = 'c'\n", 'b.rb'], ["# frozen_string_literal: true\np 'd'\n", 'c.rb']]
+literals = ->(image) { listing.call(image).scan(/\b(F?STRING)\s+R\d+.*?;?\s*([abcd])\b/).to_h(&:reverse) }
+own = literals.call(MrbcRb.with_options(mruby41: true) { MrbcRb.compile_files(three) })
+check.call(own == { 'a' => 'FSTRING', 'b' => 'STRING', 'c' => 'STRING', 'd' => 'FSTRING' }, "frozen_string_literal of each file: #{own}")
+check.call(literals.call(MrbcRb.compile_files(three)).values.uniq == ['FSTRING'], "mrbc's frozen_string_literal of several files")
+
+# `def f = expr` keeps the register of its block, which a super or a yield reads (mrbc's gives it to the first temporary)
+src = "class B < A\n  def t = 'Row' + super\nend\n"
+check.call(listing.call(on.call(src)).match?(/STRING\s+R2\b.*\n.*MOVE\s+R4\s+R1\b.*\n.*SUPER\s+R3/), 'super after a String in an endless def')
+check.call(listing.call(on.call("def y = 'a' + yield\n")).match?(/STRING\s+R2\b.*\n.*BLKPUSH\s+R3/), 'yield after a String in an endless def')
 
 puts "mrbc_rb mruby41: #{checks} checks, #{failures} failures"
 exit(failures.zero? ? 0 : 1)

@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Building a Ruby program into a native executable through mrbbc -> Path B -> QBE (ScriptWorldMrbbcBuild) and writing its
+# Building a Ruby program into a native executable through mrbbc -> Path B -> tools/pathb-cg (ScriptWorldMrbbcBuild) and writing its
 # stamp (scripts/nfcxx-mrbbc.rb: the build's inputs and their digest). Shared by scripts/setup-mrbbc-scripts.rb (the driver's
 # helpers) and scripts/mrbbc-run.rb (any script, cached). Needs bc2cpp's gems (the Gemfile's prism): run under bundle exec.
 require 'open3'
@@ -20,13 +20,14 @@ module NfcxxMrbbcBuild
     @cc_version = ''
   end
 
-  # The settings of HELPER, [MRBBC_VALUE, RT_CFLAGS]: its gc_growth and small_values. Only x86-64 Linux has 4-byte values among the
+  # The settings of HELPER, [MRBBC_VALUE, RT_CFLAGS]: its gc_growth, gc_first and small_values. Only x86-64 Linux has 4-byte values among the
   # 64-bit hosts. MRBBC_VALUE and RT_CFLAGS win.
   def runtime(helper)
     host = RbConfig::CONFIG.values_at('host_os', 'host_cpu')
     small = helper.small_values && host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
     growth = helper.gc_growth ? "-DMRBBC_GC_GROWTH_PERCENT=#{helper.gc_growth} " : ''
-    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "#{growth}#{ENV.fetch('RT_CFLAGS', '')}".strip]
+    first = helper.gc_first ? "-DMRBBC_GC_MIN_THRESHOLD=#{helper.gc_first << 20} " : ''
+    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "#{growth}#{first}#{ENV.fetch('RT_CFLAGS', '')}".strip]
   end
 
   # The core constants a helper reads once at its start (`x.is_a?(Array)`, `when String`), not at each use. No helper assigns one.
@@ -39,7 +40,7 @@ module NfcxxMrbbcBuild
   # runtime's or defaults')
   def settings(what, runtime: defaults)
     [*what, "value #{runtime[0]}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{runtime[1]}",
-     "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
+     "codegen #{ENV.fetch('NFCXX_PATHB_CODEGEN', '')}", "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
      "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}",
      *(ScriptWorldMrbbcBuild.backend == 'c' ? ["backend c #{ENV.fetch('MRBBC_C_CFLAGS', '-O2')}"] : [])]
   end

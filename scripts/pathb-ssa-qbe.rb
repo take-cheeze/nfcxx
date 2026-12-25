@@ -174,6 +174,7 @@ module Qbe
            "int" => 4, "unsigned_int" => 4, "long" => 8, "long_long" => 8, "unsigned_long" => 8,
            "unsigned_long_long" => 8, "float" => 4, "double" => 8, "std::float16_t" => 2 }.freeze
   EXT = { "char" => "sb", "signed_char" => "sb", "unsigned_char" => "ub", "short" => "sh", "unsigned_short" => "uh" }.freeze
+  PACKED = EXT.merge("bool" => "ub").freeze
   BIN = { "wadd" => "add", "wsub" => "sub", "wmul" => "mul", "and" => "and", "or" => "or", "xor" => "xor" }.freeze
   CMP = { "eq" => "ceq", "ne" => "cne", "lt.s" => "cslt", "lt.u" => "cult", "le.s" => "csle", "le.u" => "cule" }.freeze
   # Float operations: the comparisons are ordered (false on NaN), as the interpreter's < and <= are.
@@ -250,6 +251,10 @@ module Qbe
 
   # The class of a value as it is passed or returned: s for a _Float16, else its own class.
   def abi_cls(t) = f16?(t) ? "s" : cls(t)
+
+  # The class of a parameter or an argument. Darwin's arm64 convention packs the ones on the stack: a byte or a halfword there
+  # takes its own size, so it has QBE's class of that size (the value is extended in a register, as everywhere).
+  def param_cls(t) = (darwin && aarch64 && t && PACKED[unqual(t)]) || cls(t)
 
   # The QBE class of a scalar type: w for 32-bit and narrower integers, l for 64-bit ones and pointers, s and d for
   # float and double.
@@ -827,6 +832,12 @@ module Qbe
               @params_set[p[1]] = true
               @sp_objs << ["%p#{p[1][1..]}", info.size + Qbe::SP_NOPAD] if Qbe.safe
             end
+          elsif p.drop(4).any? { |x| head(x) == "static-chain" }
+            # the second entry of a nested C function (be/nfcxx_nested_ir.h): QBE's env parameter, in rax (x9 on AArch64)
+            raise QbeUnsupported, "a static chain that is not the first parameter" unless sig.empty?
+            @types[p[1]] = p[3]
+            sig << "env %p#{p[1][1..]}"
+            @params_set[p[1]] = true
           elsif Qbe.f16?(p[3])
             # A _Float16 arrives in the low 16 bits of an SSE register: its pattern is taken from there.
             @types[p[1]] = p[3]
@@ -835,7 +846,7 @@ module Qbe
             @f16_params << p[1][1..]
           else
             @types[p[1]] = p[3]
-            sig << "#{Qbe.cls(p[3])} %p#{p[1][1..]}"
+            sig << "#{Qbe.param_cls(p[3])} %p#{p[1][1..]}"
             @ints += 1 unless %w[s d].include?(Qbe.cls(p[3]))
             @params_set[p[1]] = true
           end
@@ -852,11 +863,14 @@ module Qbe
         end
       end
       if @hidden_name
-        raise QbeUnsupported, "hidden result of a variadic function" if @variadic
-        raise QbeUnsupported, "hidden result after an aggregate of an unknown integer size" if @ints_unknown
-        raise QbeUnsupported, "hidden result after #{@ints} integer arguments (x8 entry needs x#{@ints} free)" if @ints > 7
-        sig << "l %p#{@hidden_name}"
-        @hidden_ints = @ints
+        if @variadic || @ints_unknown || @ints > 7
+          # No integer argument register is known to be free: x9, QBE's environment parameter, which is no argument's.
+          sig.unshift("env %p#{@hidden_name}")
+          @hidden_ints = 9
+        else
+          sig << "l %p#{@hidden_name}"
+          @hidden_ints = @ints
+        end
       end
       ret = if @sret && @sret.shape != "empty" then "#{@sret.tn} "
             elsif @sret || @ret[1] == "void" then ""
@@ -1131,8 +1145,9 @@ module Qbe
     # leaves the skipped register live through the call (spill.c: the register set at a block end is not rglob, an assertion).
     # The emitter takes the skipped register itself instead: a zero integer argument before the aggregate, and an unused
     # integer parameter before it in the definition. The aggregate then starts at the same register AAPCS64 gives it.
+    # Darwin's convention skips none.
     def even_pad?(info, ints)
-      Qbe.aarch64 && info.shape == "leaves" && info.align == 16 && info.ints.to_i > 0 && ints.odd? && ints + info.ints <= 8
+      Qbe.aarch64 && !Qbe.darwin && info.shape == "leaves" && info.align == 16 && info.ints.to_i > 0 && ints.odd? && ints + info.ints <= 8
     end
 
     def allocs
@@ -1249,7 +1264,6 @@ end
       info = @globals[x.raw]
       return false unless info && info[:thread]
       return false if info[:weak] && info[:extern]
-      return false if info[:extern] && Qbe.darwin
 
       true
     end
@@ -1532,6 +1546,9 @@ end
           # The symbol's address goes into the cell although the template names the symbol: the reference keeps a static
           # object that only the asm uses from being pruned.
           @lines << "  store#{kp} #{op(o[:arg])}, #{slot}"
+        elsif o[:size] > 8 && %w[in out inout].include?(o[:kind])
+          # a vector: the cell has the address of the value, which the helper reads and writes itself
+          @lines << "  store#{kp} #{op(o[:arg])}, #{slot}"
         elsif %w[in inout mem].include?(o[:kind])
           v = op(o[:arg])
           val = v
@@ -1567,7 +1584,7 @@ end
       end
       @lines << "  call $#{name}(#{kp} #{blk})"
       ops.each_with_index do |o, i|
-        next unless %w[out inout flag gsel].include?(o[:kind])
+        next unless %w[out inout flag gsel].include?(o[:kind]) && o[:size] <= 8
 
         slot = fresh
         @lines << "  #{slot} =#{kp} add #{blk}, #{ws * i}"
@@ -2184,9 +2201,9 @@ end
           # adrp/add pair to its @page is a relocation ld64 cannot resolve for an imported data symbol ("does not have
           # address"), so its address is read through the GOT, as clang does (QBE's extern on an Apple target).
           # -fPIC: an object that another object of the shared object's process may interpose goes through the GOT as well.
-          # A thread-local extern (the EH shim's __curr_eh_stack_entry) is not read through the GOT off Darwin: its TLS
-          # reference must match the shim's TLS definition, and a GOT copy is a non-TLS reference the linker rejects.
-          if !Qbe.ptr32 && ((info[:extern] && Qbe.got_extern && !(info[:thread] && !Qbe.darwin)) || (Qbe.pic && !info[:static] && !info[:thread]))
+          # Not a thread-local extern: on ELF the linker rejects a non-TLS reference to it, and on Darwin the GOT has the
+          # address of its descriptor, not of the variable (QBE's `extern thread` calls the descriptor's function).
+          if !Qbe.ptr32 && ((info[:extern] && Qbe.got_extern && !info[:thread]) || (Qbe.pic && !info[:static] && !info[:thread]))
             t = fresh
             @lines << "  #{t} =l copy extern $#{Qbe.symbol(x.raw)}"
             return t
@@ -2854,13 +2871,17 @@ end
       x.any? { |y| memory_access?(y) }
     end
 
-    # A volatile load or store: a call of the module's helper for its operation (see Qbe.volatile_helpers).
+    # A volatile load is an operation of its own, a volatile store a call of the module's helper (see Qbe.volatile_helpers).
     def volatile_load_lines(dst, rv)
       op_name = Qbe.load_op(rv[1])
       a = op(rv[2])
       safe_check(rv[2], a, Qbe.size(rv[1]))
       asan_check(rv[2], a, Qbe.size(rv[1]), "load")
-      @lines << "  #{dst} =#{Qbe.cls(rv[1])} call $#{Qbe.volatile_name("ld", op_name)}(#{Qbe.kp} #{a})"
+      if Qbe.volatile_load_call?(op_name)
+        @lines << "  #{dst} =#{Qbe.cls(rv[1])} call $#{Qbe.volatile_name("ld", op_name)}(#{Qbe.kp} #{a})"
+      else
+        @lines << "  #{dst} =#{Qbe.cls(rv[1])} #{Qbe::VOLATILE_LOADS.fetch(op_name)} #{a}"
+      end
     end
 
     def volatile_store_lines(item)
@@ -3216,12 +3237,24 @@ end
       b = op(rv[2])
       d = fresh
       @lines << "  #{d} =#{Qbe.kp} sub #{a}, #{b}"
-      if Qbe.ptr32 && n == 1
-        @lines << "  #{dst} =#{Qbe.kp} copy #{d}"   # no division of a byte count (the image of the real-mode code is size limited)
-      elsif Qbe.ptr32 && n > 0 && (n & (n - 1)).zero?
-        shift = 0
-        shift += 1 while (1 << shift) < n
-        @lines << "  #{dst} =#{Qbe.kp} sar #{d}, #{shift}"   # the difference of two pointers into one object is a multiple of n
+      # The difference of two pointers into one object is a multiple of n: a shift, and a product with the inverse of n's odd part.
+      shift = 0
+      shift += 1 while n > 0 && (n >> shift).even?
+      odd = n >> shift
+      if n == 1
+        @lines << "  #{dst} =#{Qbe.kp} copy #{d}"
+      elsif n > 0 && odd == 1
+        @lines << "  #{dst} =#{Qbe.kp} sar #{d}, #{shift}"
+      elsif n > 0 && !Qbe.ptr32
+        if shift > 0
+          e = fresh
+          @lines << "  #{e} =l sar #{d}, #{shift}"
+          d = e
+        end
+        inv = odd   # Newton's iteration: each step doubles the correct low bits (3 to begin with)
+        5.times { inv = (inv * (2 - odd * inv)) & 0xffff_ffff_ffff_ffff }
+        inv -= 1 << 64 if inv >= 1 << 63
+        @lines << "  #{dst} =l mul #{d}, #{inv}"
       else
         @lines << "  #{dst} =#{Qbe.kp} div #{d}, #{n}"
       end
@@ -3539,9 +3572,7 @@ end
           # An empty class is passed as nothing (its argument is dropped, as the callee does not take it).
           unless info.shape == "empty"
             if even_pad?(info, ints)
-              # the register AAPCS64 skips before the 16-byte aligned aggregate (even_pad?); a variadic call on Darwin passes
-              # the aggregate on the stack (no register is skipped there), so the pad is refused in that case
-              raise QbeUnsupported, "variadic call on Darwin with a 16-byte aligned aggregate after an odd number of integer arguments" if nfixed && Qbe.darwin
+              # the register AAPCS64 skips before the 16-byte aligned aggregate
               pad_slots << args.size
               args << "l 0"
               ints += 1
@@ -3556,6 +3587,7 @@ end
         else
           half = Qbe.f16?(arg_type(a))
           k = arg_cls(a)
+          k = Qbe.param_cls(arg_type(a)) if k == "w" && Qbe.darwin
           args << (half ? f16_to_sse(op(a)) : "#{k} #{op(a)}")
           ints += 1 unless half || k == "s" || k == "d"
         end
@@ -3575,18 +3607,32 @@ end
         # arguments into x8 and branches to the callee's entry (scripts/pathb-ssa-build assembles it). A call through a
         # pointer goes through a thunk that also takes the pointer (in the register after the result) and branches via x16.
         raise QbeUnsupported, "hidden result with --safe" if Qbe.safe
-        raise QbeUnsupported, "hidden result after an aggregate of an unknown integer size" if ints_unknown
-        raise QbeUnsupported, "hidden result with #{ints} integer arguments" if ints > 7
+        # Without a register that is free for certain it is x9, QBE's environment argument. So for each variadic callee: its calls
+        # share a thunk, and differ in the number of arguments.
         Qbe.hidden_thunks ||= {}
         if f.is_a?(Ref) && f.sigil == "&"
           sym = Qbe.symbol(f.raw)
+          if ints_unknown || ints > 7 || args.include?("...")
+            ints = 9
+            args.unshift("env #{hdest}")
+          else
+            args << "l #{hdest}"
+          end
           Qbe.hidden_thunks[["direct", sym, ints]] = true
-          args << "l #{hdest}"
           callee = "$#{sym}.nfcxxx8"
         else
+          # Apple: what follows the "..." is on the stack, where the thunk does not look. The two go before it: the variadic arguments
+          # take no register, so the callee does not see the difference.
+          at = Qbe.darwin && args.index("...")
+          if at
+            named = args[0...at]
+            ints_unknown = named.any? { |a| a.start_with?(":") }
+            ints = named.count { |a| !a.start_with?("s ", "d ") }
+          end
+          raise QbeUnsupported, "hidden result through a pointer after an aggregate of an unknown integer size" if ints_unknown
           raise QbeUnsupported, "hidden result through a pointer with #{ints} integer arguments" if ints > 6
           Qbe.hidden_thunks[["ind", nil, ints]] = true
-          args << "l #{hdest}" << "l #{callee}"
+          args.insert(at || args.size, "l #{hdest}", "l #{callee}")
           callee = "$nfcxxx8.ind#{ints}"
         end
         sret = nil
@@ -4139,6 +4185,7 @@ end
 
   ASM_FLAG_CONDS = %w[a ae b be c e z g ge l le o p s na nae nb nbe nc ne ng nge nl nle no np ns nz pe po].freeze
   ASM_NOREG = %w[imm sym msym].freeze
+  ASM_HIGH = { "rax" => "ah", "rbx" => "bh", "rcx" => "ch", "rdx" => "dh" }.freeze # the names of the second byte (%h)
 
   # An operand's text in the template: letter is the modifier (b w k q c P n a, or empty).
   def self.asm_operand_text(o, reg, letter)
@@ -4161,7 +4208,10 @@ end
       raise QbeUnsupported, "asm: a flag output named in the template"
     end
     return "(%#{reg})" if o[:code] == "m" || letter == "a"
-    return "%#{reg}" if o[:code] == "x"
+    # (x and t: the 16- and 32-byte names)
+    return letter == "t" || (letter.empty? && o[:size] == 32) ? "%y#{reg[1..]}" : "%#{reg}" if o[:code] == "x"
+    raise QbeUnsupported, "asm: modifier %#{letter} on a general register" if letter == "x" || letter == "t"
+    return "%#{ASM_HIGH.fetch(reg) { raise QbeUnsupported, "asm: no second byte of #{reg}" }}" if letter == "h"
     raise QbeUnsupported, "asm: modifier %#{letter} on a register" if letter == "c" || letter == "P" || letter == "n"
 
     size = { "b" => 1, "w" => 2, "k" => 4, "q" => 8 }.fetch(letter) { o[:size] }
@@ -4491,8 +4541,12 @@ end
     [sym, lines.join("\n") + "\n"]
   end
 
+  # A code may also be a register's own name (r8, xmm3, ymm3: Rust's operands name them), or Q, one of the four registers
+  # that have a name for their second byte. An operand of 16 or 32 bytes is a vector, in a register of code x, and the block
+  # has its address.
   def self.asm_block(hex, ops, clobbers = [], labels = [], section = nil)
     tpl = [hex].pack("H*")
+    codes = ops.map { |o| o[:code] }
     regs = Array.new(ops.size)
     used = {}
     clob = {}
@@ -4503,20 +4557,33 @@ end
       clob[r] = true
     end
     ops.each_with_index do |o, i|
-      next unless (r = ASM_FIXED[o[:code]])
+      if o[:code].start_with?("xmm", "ymm")
+        regs[i] = "x#{o[:code][1..]}"
+        o[:code] = "x"
+      end
+      raise QbeUnsupported, "asm: an operand of #{o[:size]} bytes in a register of code #{o[:code]}" if o[:size] > 8 && (o[:code] != "x" || ![16, 32].include?(o[:size]))
+      next unless (r = ASM_FIXED[o[:code]] || (ASM_REGS.key?(o[:code]) ? o[:code] : nil))
 
       regs[i] = r
       used[r] = true
     end
-    xfree = ASM_XMM.dup
+    xfree = ASM_XMM.reject { |x| regs.include?(x) }
     ops.each_with_index do |o, i|
-      next unless o[:code] == "x"
+      next unless o[:code] == "x" && regs[i].nil?
 
       raise QbeUnsupported, "asm: more SSE operands than registers" if xfree.empty?
 
       regs[i] = xfree.shift
     end
     free = ASM_POOL.reject { |r| used[r] || clob[r] }
+    ops.each_with_index do |o, i|
+      next unless o[:code] == "Q"
+
+      regs[i] = free.find { |r| ASM_HIGH.key?(r) }
+      raise QbeUnsupported, "asm: more operands than registers" if regs[i].nil?
+
+      free.delete(regs[i])
+    end
     ops.each_with_index do |o, i|
       next if regs[i] || tied_code?(o[:code]) || ASM_NOREG.include?(o[:kind])
       raise QbeUnsupported, "asm: more operands than registers" if free.empty?
@@ -4558,7 +4625,7 @@ end
       end
       # %[MODIFIER](DIGITS | [NAME]) at i
       j = i + 1
-      letter = %w[b w k q c P n a l].include?(tpl[j]) ? tpl[j] : ""
+      letter = %w[b h w k q c P n a l x t].include?(tpl[j]) ? tpl[j] : ""
       j += letter.size
       idx = nil
       if tpl[j] == "["
@@ -4600,7 +4667,7 @@ end
     end
     parts << body
     flat = parts.map { |x| x.is_a?(Array) ? "<L#{x[0]}>" : x }.join
-    digest = sha1_hex("#{hex}|#{ops.map { |o| [o[:kind], o[:code], o[:size]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}|#{flat}|#{section}")[0, 12]
+    digest = sha1_hex("#{hex}|#{ops.each_with_index.map { |o, k| [o[:kind], codes[k], o[:size]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}|#{flat}|#{section}")[0, 12]
     sym = "__pathb_asm_#{digest}"
     body = parts.map { |x| x.is_a?(Array) ? ".L#{sym}_#{x[0]}" : x }.join
     # Windows x64 (PE): a COMDAT section, no symbol type or size; the block is in %rcx, %rsi and %rdi are the caller's too, and a
@@ -4617,8 +4684,18 @@ end
     saved.each { |r| lines << "\tpushq %#{r}" }
     # 6 pushes (8 on Windows) and the return address leave %rsp 8 mod 16: 24 more bytes make it 16-aligned for a call in the template.
     lines << "\tsubq $#{win ? 56 : 24}, %rsp" << "\tmovq #{win ? "%rcx" : "%rdi"}, #{slot}" << "\tmovq #{slot}, %r11"
+    # A vector is read and written through its address, for which %r11 leaves the block and comes back.
+    vector = lambda do |i, store|
+      name = ops[i][:size] == 32 ? "%y#{regs[i][1..]}" : "%#{regs[i]}"
+      move = ops[i][:size] == 32 ? "vmovups" : "movups"
+      ["\tmovq #{8 * i}(%r11), %r11", store ? "\t#{move} #{name}, (%r11)" : "\t#{move} (%r11), #{name}", "\tmovq #{slot}, %r11"]
+    end
     ops.each_with_index do |o, i|
-      if %w[in inout mem].include?(o[:kind])
+      if o[:size] > 8 && %w[in inout].include?(o[:kind])
+        lines.concat(vector.call(i, false))
+      elsif o[:size] > 8 && o[:kind] == "out"
+        next
+      elsif %w[in inout mem].include?(o[:kind])
         lines << (o[:code] == "x" ? "\t#{o[:size] == 4 ? "movss" : "movsd"} #{8 * i}(%r11), %#{regs[i]}" : "\tmovq #{8 * i}(%r11), %#{regs[i]}")
       end
     end
@@ -4635,6 +4712,8 @@ end
     lines << "\tmovq #{slot}, %r11"
     ops.each_with_index do |o, i|
       next unless %w[out inout flag gsel].include?(o[:kind])
+
+      next lines.concat(vector.call(i, true)) if o[:size] > 8
 
       lines << (o[:code] == "x" ? "\t#{o[:size] == 4 ? "movss" : "movsd"} %#{regs[i]}, #{8 * i}(%r11)" : "\tmovq %#{regs[i]}, #{8 * i}(%r11)")
     end
@@ -4668,10 +4747,16 @@ end
 
   # The part of a module that every function shares: the data of its globals and the references a function may make
   # to them. Built once, so a driver that emits function by function does not redo the globals for each function.
-  # The volatile access helpers: one function per load and store operation. QBE has no volatile, so a volatile access is
-  # a call of one of these (a call is kept in order and neither merged nor removed), as pathb-qbe-emit.rb does.
-  VOLATILE_LOADS = %w[loadub loadsb loadsh loaduh loadw loadsw loaduw loadl loads loadd].freeze
+  # A volatile load is one of our QBE's volatile loads (scripts/qbe-amd64.patch), which no pass merges, moves or removes. A
+  # volatile store is a call of a helper, one function per store operation (a call is kept in order and not removed), and so
+  # is a volatile load of more than a word on a 32-bit target, where QBE takes the two halves apart.
+  VOLATILE_LOADS = {
+    "loadub" => "vloadub", "loadsb" => "vloadsb", "loadsh" => "vloadsh", "loaduh" => "vloaduh", "loadw" => "vloadsw",
+    "loadsw" => "vloadsw", "loaduw" => "vloaduw", "loadl" => "vload", "loads" => "vload", "loadd" => "vload"
+  }.freeze
   VOLATILE_STORES = %w[storeb storeh storew storel stores stored].freeze
+
+  def volatile_load_call?(op_name) = ptr32 && VOLATILE_LOADS[op_name] == "vload"
 
   # The type without its const and volatile qualifiers: they are access properties, not part of the value's class.
   # _Float32x (ISO/IEC TS 18661-3) is an IEEE binary64 type: on x86-64 it is double, so it is emitted as one.
@@ -4692,8 +4777,8 @@ end
   # The helpers' text, emitted once in a module that has a volatile access: those of the operations the module uses.
   # (All of them would put SSE loads of float and double into every unit, which -mno-sse refuses.)
   def volatile_helpers(used)
-    loads = VOLATILE_LOADS.select { |op_name| used.key?("ld " + op_name) && !(ptr32 && !csky && %w[loads loadd].include?(op_name)) }.flat_map do |op_name|
-      cls = { "loadl" => "l", "loads" => "s", "loadd" => "d" }.fetch(op_name, "w")
+    loads = VOLATILE_LOADS.keys.select { |op_name| used.key?("ld " + op_name) && (csky || op_name == "loadl") }.flat_map do |op_name|
+      cls = { "loads" => "s", "loadd" => "d" }.fetch(op_name, "l")
       ["function #{cls} $#{volatile_name("ld", op_name)}(#{kp} %p) {", "@start", "\t%v =#{cls} #{op_name} %p",
        "\tret %v", "}", ""]
     end
@@ -4710,7 +4795,7 @@ end
   FnFacts = Struct.new(:callees, :indirect, :asm_operands, :exception_tables, :lifetimes, :thread_locals)
 
   # What a module's functions share that depends on their forms: the operations of its volatile accesses, as "ld loadl" /
-  # "st storew" (the helpers they call), whether it has one (or a volatile type), the functions it takes the address of and the
+  # "st storew" (those that call helpers), whether it has one (or a volatile type), the functions it takes the address of and the
   # pointer constants that need a cell (module_context). funcs: the functions that need none.
   ModuleFacts = Struct.new(:volatile_ops, :volatile, :cells, :wides, :funcs)
 
@@ -4747,7 +4832,8 @@ end
         if mod
           mod.volatile = true
           begin
-            mod.volatile_ops[kind == 4 ? "ld " + load_op(x[1]) : "st " + store_op(x[1])] = true
+            op_name = kind == 4 ? load_op(x[1]) : store_op(x[1])
+            mod.volatile_ops[kind == 4 ? "ld " + op_name : "st " + op_name] = true if kind == 5 || volatile_load_call?(op_name)
           rescue QbeUnsupported
             nil # the function that has it is refused when it is emitted
           end
@@ -4823,6 +4909,7 @@ end
   # and the parameter classes up to a "...", with an aggregate's ABI type replaced by its size and alignment, then FNV-1a.
   def sp_sig(abi, rcls, classes)
     canon = lambda do |c|
+      next "w" if %w[sb ub sh uh].include?(c)   # (param_cls)
       next c unless c.start_with?(":")
 
       a = abi.values.find { |t| t.tn == c }

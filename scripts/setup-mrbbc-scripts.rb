@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # Build the driver's compiled helpers (scripts/nfcxx-mrbbc.rb, HELPER_LIST) as standalone executables through
-# mrbbc -> Path B -> QBE, into build/mrbbc-scripts, each with its stamp (NAME.stamp: the build's inputs and their digest, which
+# mrbbc -> Path B -> tools/pathb-cg, into build/mrbbc-scripts, each with its stamp (NAME.stamp: the build's inputs and their digest, which
 # the driver's freshness check reads). Runs under bundle exec (bc2cpp needs the Gemfile's prism); scripts/setup-mrbbc-scripts.sh
 # checks the prerequisites first and is the usual way in.
 #
@@ -16,7 +16,7 @@ require 'optparse'
 require_relative 'nfcxx-mrbbc-build'
 
 # a superset of what any helper's build reads (the stamp has the exact list): the cache key of build/mrbbc-scripts in CI
-CACHE_KEY_FILES = %w[bc2cpp/tools/bc2cpp/**/*.rb bc2cpp/tools/mrbc_rb/**/*.rb bc2cpp/tools/script_world/*.rb tools/mrbbc/*
+CACHE_KEY_FILES = %w[bc2cpp/tools/bc2cpp/**/*.rb bc2cpp/tools/mrbc_rb/**/*.rb bc2cpp/tools/script_world/*.rb tools/mrbbc/* tools/pathb-cg/* scripts/mrbbc-codegen
                      tests/mrbbc/runtime/*.{c,h,inc} tests/mrbbc/runtime/naraku.sh scripts/nfcxx-mrbbc.rb scripts/nfcxx-mrbbc-build.rb
                      scripts/setup-mrbbc-scripts.rb scripts/setup-mrbbc-scripts.sh scripts/setup-mrbbc.sh scripts/pathb-*.rb
                      Gemfile.lock].freeze
@@ -28,7 +28,7 @@ parser = OptionParser.new do |opts|
   opts.banner = 'usage: setup-mrbbc-scripts.rb [--script=NAME... | --all | --mrb-scripts] [--check | --force | --cache-key] ' \
                 '[--jobs=N] [OUTPUT_DIR]'
   opts.on('--script=NAME', NfcxxMrbbc::BUILDS.keys) { |name| targets << name }
-  opts.on('--all', 'every helper') { targets.concat(NfcxxMrbbc::HELPERS.keys) }
+  opts.on('--all', 'every helper that the driver runs') { targets.concat(NfcxxMrbbc::HELPERS.keys + NfcxxMrbbc::DRIVER_SCRIPTS) }
   opts.on('--mrb-scripts', 'every script of scripts/mrb.rb') { targets.concat(NfcxxMrbbc::MRB_SCRIPT_LIST.map(&:name)) }
   opts.on('--check', 'build nothing; fail when a helper is missing or stale') { mode = :check }
   opts.on('--force', 'rebuild even when the stamp says the inputs are unchanged') { mode = :force }

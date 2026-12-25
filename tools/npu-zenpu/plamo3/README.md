@@ -353,6 +353,41 @@ Layer 0 now gets the mask and positions, and the chain copies them to the other 
   other: 48 ms of layers plus 3.8 ms of head (int4) take 50-55 ms together; 48 plus 6.7 (int8 head) take 53-55. So
   pipelining two batches can't hide the head.
 
+## Letting texts in by the forecast peak of the slots (`plamo_batch.py`'s scheduler)
+
+A pass of the 32-row build carried only 25 rows on average, and the 1024 slots held about 600 keys: a text was let in
+only if every live text's final need fitted at once. They end at different times, so now `fits()` forecasts the coming
+passes and lets a text in when the peak fits. The forecast takes the length of a translation from the texts already
+finished, and a text is only let in when rows would stay empty. The blobs are the same. 200 FLORES sentences each way, 32 at a time,
+int4 layers and head, old and new scheduler alternated in one process (two rounds, 2026-12-24):
+
+| | passes | ms a pass | tokens/s |
+|---|---|---|---|
+| ja->en, before | 455 | 57.2, 52.9 | 198, 214 |
+| ja->en, now | 402 | 53.5, 54.0 | 240, 237 |
+| en->ja, before | 475 | 58.4, 54.1 | 202, 218 |
+| en->ja, now | 424 | 53.7, 53.8 | 246, 246 |
+
+The time of a pass is the same within its noise; the passes are what fell (11-12 %). 199 and 197 of 200 texts get the
+same tokens (the rest differ by fp16 summation order, as between any two schedules). A batch that fits at once (the
+32 sentences above) takes the same 48 passes as before. By replaying the scheduler with these texts' lengths, texts
+three times as long need 25-28 % fewer passes.
+
+**Other shapes, no gain** (one int4 layer; the passes are the replay's with the new scheduler):
+
+| rows, slots | ms a layer | passes ja->en |
+|---|---|---|
+| **32, 1024** | 1.86 | 402 |
+| 32, 1280 | 2.09 | about 400 |
+| 32, 1536 | 2.30 | about 400 |
+| 40, 1024 | 2.54 | |
+| 48, 1024 | 3.13 | 327-355 |
+| 48, 1536 | 3.52 | about 284 |
+| 64, 1536 | 4.06 | 236-251 |
+
+A head of fewer rows (only 11 rows a pass need logits) saves nothing either: 3.14 ms at 8 or 16 rows, 3.36 at 32.
+Longest texts first needs more passes on most orders tried.
+
 ## An LM head with frequent tokens in int8 and the rest in int4 (`plamo3_head_mix.py`)
 
 The int8 head costs 6.7 ms a pass and int4's 3.8. This head keeps the columns of the tokens the model writes most in

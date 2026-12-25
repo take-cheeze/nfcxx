@@ -1,0 +1,94 @@
+2
+
+{
+  a = 1;
+  b = { ... };
+}
+
+{
+  a = 1;
+  b = {
+    c = [
+      1
+      { e = 1; }
+    ];
+  };
+  s = "a\nb";
+}
+
+[
+  [ 1 ]
+  [
+    1
+    2
+  ]
+]
+
+{
+  a = { ... };
+  b = «repeated»;
+}
+
+{
+  d = «derivation /nix/store/wr1i7p014rsirg48bgmkclzgi393aj0p-n.drv»;
+}
+
+[
+  «lambda @ «string»:1:4»
+  «primop add»
+  «partially applied primop add»
+  null
+  true
+  /x
+  1.5
+  -1
+]
+
+Added 2 variables.
+w, z
+
+7
+
+
+
+2
+
+
+{ b = 1; }
+
+
+3
+
+"s\nt"
+
+1
+
+a function
+
+a string
+
+the built-in function 'add'
+
+Added 2 variables.
+f, x
+
+5
+
+Added 10 variables.
+_type, inputs, lastModified, lastModifiedDate, narHash, outPath, outputs, sourceInfo, t, v
+
+4
+
+showing error traces
+
+not showing error traces
+
+Loading "repl.nix"...
+Added 2 variables.
+f, x
+Loading flake '.'...
+Added 10 variables.
+_type, inputs, lastModified, lastModifiedDate, narHash, outPath, outputs, sourceInfo, t, v
+
+2
+

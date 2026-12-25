@@ -18,6 +18,9 @@ class PathbFunctionCache
   # interior line indented. Leave other layouts to the ordinary reader.
   FUNCTION = /^\(function ("[^"\n]+")(?: .+\)$|\n(?:  [^\n]*\n)*\)$)/
 
+  # A constant array of pointers, which may be a table of label addresses.
+  LABEL_TABLE = /^(\(global "([^"\n]+)" \(array \d+ \(const \(ptr .*?)(?=^\(|\z)/m
+
   def parse(text)
     version = Digest::SHA256.new
     version << (JSON_ERRORS.empty? ? "text" : "json")
@@ -38,9 +41,13 @@ class PathbFunctionCache
     @summaries = {}
     @original = {}
     FileUtils.mkdir_p(dir)
+    tables = {}
+    text.scan(LABEL_TABLE) { |form, name| tables[%(@"#{name}")] = form }
     reduced = text.gsub(FUNCTION) do |body|
       name = Regexp.last_match(1)
-      path = File.join(dir, Digest::SHA256.hexdigest(body))
+      # (the switch of a computed goto is made from the contents of its table: Converter#direct_dispatch)
+      used = tables.empty? ? [] : tables.select { |n, _| body.include?(n) }.values
+      path = File.join(dir, Digest::SHA256.hexdigest(body + used.join))
       @paths[name] = path
       pair = read(path, name)
       next body unless pair
@@ -526,7 +533,7 @@ class PathbAsmCache
 
   def read(key)
     path = File.join(@dir, key)
-    body = $nfcxx_asm_entries && $nfcxx_asm_entries[path]
+    body = ($nfcxx_asm_entries && $nfcxx_asm_entries[path]) || ($nfcxx_asm_read && $nfcxx_asm_read[path])
     unless body
       checksum, body = File.binread(path).split("\n", 2)
       return nil unless body && checksum == Digest::SHA256.hexdigest(body)
@@ -637,6 +644,7 @@ module PathbIncrementalBuild
     end
   end
 
+  # (release cuts the converted entries of the array it is given: prepare's own, and the cache keeps the forms itself)
   def convert(forms, live, *rest)
     return super unless @function_cache
 

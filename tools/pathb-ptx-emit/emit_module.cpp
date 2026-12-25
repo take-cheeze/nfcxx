@@ -262,10 +262,19 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
   if (scan.fns.empty()) throw BadIR("no function in the IR");
 
   // A listed kernel is named as the source names it (cuda-rewrite.rb --kernels writes plain names). A C++ function's IR
-  // name is its Itanium mangled name, so a plain name matches by the rule --embed uses (embed.cpp).
+  // name is its Itanium mangled name, so a plain name matches by the rule --embed uses (embed.cpp). "=NAME" (--kernel-ir)
+  // is the IR name: in the merged module of a link (-flto) the plain names of two units can be the same.
   std::vector<std::string> kernels;
   for (const std::string &k : kernels_in) {
     std::vector<std::string> hits;
+    if (!k.empty() && k[0] == '=') {
+      const std::string exact = k.substr(1);
+      bool found = false;
+      for (const FnRec &fn : scan.fns) found = found || fn.name == exact;
+      if (!found) throw BadIR("no function named " + exact + " in the IR");
+      kernels.push_back(exact);
+      continue;
+    }
     for (const FnRec &fn : scan.fns) {
       const std::string &n = fn.name;
       if (n == k || n.rfind("_Z" + std::to_string(k.size()) + k, 0) == 0) hits.push_back(n);
@@ -469,6 +478,9 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
       const std::set<std::string> &named = names_in[k];
       std::vector<std::string> &cs = callees[fns[k]->name()];
       cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const std::string &c) { return !named.count(c); }), cs.end());
+      // an inlined callee's own calls are this function's now
+      for (const std::string &c : named)
+        if (std::find(cs.begin(), cs.end(), c) == cs.end()) cs.push_back(c);
     }
     std::vector<std::string> stack;
     for (size_t k = 0; k < fns.size(); k++)
@@ -535,7 +547,8 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
   // into modules. A module holds the union of its entries' closures, the data its functions reference, and stays within
   // the budget (PTX lines of its functions, bytes of its constant data). A closure is added whole, or else the entry starts a
   // new module. A helper that two modules need is a .func in both (allowed: .func symbols are not .visible). A .global is
-  // a mutable object, so it cannot be split: a second module that needs one is refused.
+  // a mutable object, so it cannot be split: the entries that reach one go into one module, next to each other. A __constant__ variable (a
+  // .visible .const) has a copy in each module that names it: kernels only read it, and the host writes all the copies.
   const size_t n = fns.size(), nd = dd.items.size();
   std::map<std::string, size_t> index_of;
   for (size_t k = 0; k < n; k++)
@@ -556,6 +569,51 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
       size_t k = index_of.at(kn);
       if (seen_entry.insert(k).second) entries.push_back(k);
     }
+  }
+
+  // The entries that share a .global, directly or through another entry, are a cluster: cluster[i] is the first entry of
+  // entries[i]'s. The clusters keep the order of their first entries, so without a .global nothing moves.
+  std::vector<size_t> cluster(entries.size());
+  for (size_t i = 0; i < entries.size(); i++) cluster[i] = i;
+  bool any_global = false;
+  for (const DataDecl &it : dd.items) any_global = any_global || it.kind == DataDecl::Global;
+  if (any_global) {
+    auto root = [&](size_t i) {
+      while (cluster[i] != i) i = cluster[i];
+      return i;
+    };
+    std::vector<int> first_user(nd, -1);
+    for (size_t i = 0; i < entries.size(); i++) {
+      std::vector<char> reached(n, 0);
+      std::vector<size_t> stack{entries[i]};
+      while (!stack.empty()) {
+        const size_t k = stack.back();
+        stack.pop_back();
+        if (reached[k]) continue;
+        reached[k] = 1;
+        for (size_t c : callee_idx[k]) stack.push_back(c);
+        for (size_t d : refs[k]) {
+          if (!dd.items[d].kind == DataDecl::Global) continue;
+          if (first_user[d] < 0) {
+            first_user[d] = static_cast<int>(i);
+            continue;
+          }
+          const size_t a = root(static_cast<size_t>(first_user[d])), b = root(i);
+          cluster[std::max(a, b)] = std::min(a, b);
+        }
+      }
+    }
+    for (size_t i = 0; i < entries.size(); i++) cluster[i] = root(i);
+    std::vector<size_t> at(entries.size());
+    for (size_t i = 0; i < at.size(); i++) at[i] = i;
+    std::stable_sort(at.begin(), at.end(), [&](size_t a, size_t b) { return cluster[a] < cluster[b]; });
+    std::vector<size_t> moved, moved_cluster;
+    for (size_t i : at) {
+      moved.push_back(entries[i]);
+      moved_cluster.push_back(cluster[i]);
+    }
+    entries.swap(moved);
+    cluster.swap(moved_cluster);
   }
 
   struct Group {
@@ -609,10 +667,16 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
   };
   auto over = [&](const Trial &t) { return t.lines > budget->max_ptx_lines || t.bytes > budget->max_const_bytes; };
   const size_t target = std::min(budget->group_lines, budget->max_ptx_lines);
-  for (size_t e : entries) {
+  for (size_t ei = 0; ei < entries.size(); ei++) {
+    const size_t e = entries[ei];
+    const bool same_module = ei > 0 && cluster[ei] == cluster[ei - 1];
     if (groups.empty()) start_group();
     Trial t = trial(e);
-    if ((over(t) || t.lines > target) && !groups.back().kernels.empty()) {
+    if (same_module && over(t))
+      throw Refused("the kernels that share device variables with " + fns[e]->name() + " need " + std::to_string(t.lines) +
+                    " PTX lines and " + std::to_string(t.bytes) + " bytes of constant data in one module (budget " +
+                    std::to_string(budget->max_ptx_lines) + " lines, " + std::to_string(budget->max_const_bytes) + " bytes)");
+    if (!same_module && (over(t) || t.lines > target) && !groups.back().kernels.empty()) {
       start_group();
       t = trial(e);
     }
@@ -635,6 +699,13 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
     cur_lines = t.lines;
     cur_bytes = t.bytes;
   }
+
+  // a device variable that no kernel uses: the host can still write and read it
+  for (size_t d = 0; d < nd; d++)
+    if (dd.items[d].visible && !groups.empty() && std::none_of(groups.begin(), groups.end(), [&](const Group &g) {
+          return std::find(g.data.begin(), g.data.end(), d) != g.data.end();
+        }))
+      groups[0].data.push_back(d);
 
   // The modules' texts are put together on the emit's threads, and written in their order.
   std::vector<std::string> outs(groups.size());

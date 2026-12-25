@@ -310,7 +310,7 @@ FN(buffer_slice) {
   if (static_cast<double>(r->bytes.size()) < n) return S.error("TypeError", "The species constructor returned a too small ArrayBuffer");
   if (b->detached) return S.error("TypeError", "The ArrayBuffer was detached");
   std::size_t have = b->bytes.size(), f = static_cast<std::size_t>(from);
-  if (f < have) memcpy(r->bytes.data(), b->bytes.data() + f, std::min(static_cast<std::size_t>(n), have - f));
+  if (f < have && n > 0) memcpy(r->bytes.data(), b->bytes.data() + f, std::min(static_cast<std::size_t>(n), have - f));
   return NRes::ret(made);
 }
 
@@ -468,6 +468,12 @@ FN(typed_get) {
     case 3: return NRes::ret(Value::number(static_cast<double>(ta_length(t))));
     default: return NRes::ret(sv(I.intern_ascii(kKinds[t->kind].name)));
   }
+}
+
+bool is_ta_length(Value getter) {
+  if (getter.t != T_OBJ || as_obj(getter)->cls != C_FUNCTION) return false;
+  const Function* f = static_cast<const Function*>(as_obj(getter));
+  return f->fkind == F_NATIVE && f->native == typed_get && which(f->data) == 3;
 }
 
 // The prelude's taLength(x): the length of a typed array that is still in bounds, a TypeError otherwise.

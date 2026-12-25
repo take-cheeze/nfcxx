@@ -388,6 +388,12 @@ int main(int argc, char** argv) {
       options.sym_ids = true;
       options.strip_symtab = true;
       options.no_sym_names = true;
+    } else if (arg == "--no-private-names") {
+      options.private_names = false;
+    } else if (arg == "--no-enumerable-mixin") {
+      options.enumerable_mixin = false;
+    } else if (arg == "--literal-respond-to") {
+      options.literal_respond_to = true;
     } else if (arg == "--no-symtab") {
       options.sym_ids = false;
       options.strip_symtab = false;
@@ -418,12 +424,8 @@ int main(int argc, char** argv) {
       options.recv_guards = false;
     } else if (arg == "--no-call-facts") {
       options.call_facts = false;
-    } else if (arg == "--no-param-facts") {
-      options.param_facts = false;
-    } else if (arg == "--no-fast-entry") {
-      options.fast_entry = false;
-    } else if (arg == "--no-elem-facts") {
-      options.elem_facts = false;
+    } else if (arg == "--no-type-flow") {
+      options.type_flow = false;
     } else if (arg == "--no-static-dynamic-sends") {
       options.static_dynamic_sends = false;
     } else if (arg == "--static-mixins") {
@@ -546,6 +548,20 @@ int main(int argc, char** argv) {
       for (std::string line; std::getline(names, line);)
         if (!line.empty())
           options.native_owners.push_back(line);
+    } else if (arg.compare(0, 15, "--native-names=") == 0) {
+      // the method names and the ivars the natives' sources spell, one per line
+      std::ifstream names(arg.substr(15));
+      if (!names) {
+        std::fprintf(stderr, "%s: cannot open\n", arg.substr(15).c_str());
+        return 1;
+      }
+      for (std::string line; std::getline(names, line);)
+        if (!line.empty()) options.native_names.insert(line);
+      options.native_names_given = true;
+    } else if (arg.compare(0, 18, "--type-flow-apart=") == 0) {
+      options.type_flow_apart.push_back(arg.substr(18));
+    } else if (arg.compare(0, 15, "--type-flow-in=") == 0) {
+      options.type_flow_in.push_back(arg.substr(15));
     } else if (arg.compare(0, 17, "--module-natives=") == 0) {
       // tab-separated: module, method, symbol, arity
       std::ifstream rows(arg.substr(17));
@@ -614,7 +630,7 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--int-inline-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--compact|--no-compact] [--ivar-slot-hints] [--no-ivar-direct] [--no-isa-inline] [--no-core-consts] [--no-core-first] [--no-top-direct] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--literal-respond-to] [--no-private-names] [--no-static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-closed-consts] [--no-recv-guards] [--no-static-mixins] [--recv-guards-in=FILE] [--int-inline-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--compact|--no-compact] [--ivar-slot-hints] [--no-ivar-direct] [--no-isa-inline] [--no-core-consts] [--no-core-first] [--no-top-direct] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module-natives=FILE] [--native-owners=FILE] [--native-names=FILE] [--no-type-flow] [--type-flow-in=SCOPE ...] [--type-flow-apart=SCOPE ...] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]|--no-prune-uncalled] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);

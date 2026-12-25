@@ -1,1 +1,0 @@
-- Compiled Ruby no longer crashes when a reader is called on an instance of a class that inherits from Array, String, Hash or an exception and whose class the closed-world facts prove (a regression of the parameter and array-element facts).

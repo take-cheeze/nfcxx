@@ -1,7 +1,8 @@
 # Path B link-time optimization (`-flto`)
 
 `nfcxx -flto` and `nfcc -flto` on the Path B back end: the inliner and the other IR passes of `scripts/pathb-ir-opt.rb` run on
-all the units of a link at once, not on each unit alone. x86-64 Linux (ELF). Test: `tests/lto/run.sh`. On the gcc backend
+all the units of a link at once, not on each unit alone. x86-64 and arm64 Linux (ELF), and by the sections
+below arm64 macOS, Windows x64 and C-SKY. Test: `tests/lto/run.sh`. On the gcc backend
 the option is gcc's own link-time optimization ("The gcc backend" below). Before, Path B accepted the option and ignored
 it, and `nfcxx --backend=gcc -flto` failed ("eccp: unknown option: -flto").
 
@@ -39,8 +40,7 @@ OPTIONS are the options of `pathb-cc.rb` that change the code and that the compi
 whose checks are IR statements) are not part of it: they are already in the IR. So AddressSanitizer units merge with each
 other and not with plain units, and their module is compiled as they were (no inlining, the checks on every access).
 
-The IR is not stored, with a message, for a `.cu` host unit and for the other targets
-(Mach-O: see "What is not done").
+The IR is not stored, with a message, for a `.cu` host unit and for the other targets.
 
 ## What a link does
 
@@ -90,14 +90,14 @@ so static initializers run in the order of the ordinary link.
 | `(global ... (extern))` in several units, none defines it | one; `(weak) (extern)` only when every unit that declares it does so weak |
 | `(declare "f" (weak))` | dropped when a unit defines `f` or refers to it without the declaration (the reference is then strong, as the link would resolve it); else one |
 | `(abi-type ...)`, `(x87-thunk call ...)` | once |
-| `(x87-thunk entry "f" ...)` | with the definition of `f` that is kept |
+| `(x87-thunk entry "f" ...)` | with the definition of `__nfcxx_ldr_f`, its code, that is kept |
 
 A unit is left out of the merge, and stays the object it was, when
 
 - its `(layout ...)` differs from the first unit's;
 - it has a top-level form the script does not know (a newer front end), or a file-scope asm block with more than `.globl` lines;
 - one of its `(abi-type ...)` differs from a merged unit's of the same name (two C units with different `struct S`);
-- it needs a rename of a function or object and has an inline asm block (the template may spell the name), or the name
+- it needs a rename of a function or object that an inline asm template spells, or may spell (below), or the name
   belongs to an `(alias ...)` or an x87 thunk.
 
 Why the renaming rule is "another unit spells the name", not "another unit defines it": unit A's `static int f()` and unit
@@ -125,7 +125,9 @@ Nothing is made internal
   whose value was a path, `-Wl,--dynamic-list=DIR/FILE`, was once let through unread, and the listed functions were lost);
 - for a `(weak attr)` definition (another file may override it), an alias and its target, a function with an x87 entry
   thunk, and a `(used)` or `(section ...)` definition;
-- when a merged unit has an inline asm block, whose template may spell a name;
+- for a name that is a word of an inline asm template, and for none at all when a template could put a name together: an operand
+  printed next to a letter (`sym%c0`), an assembler macro (`asm_words` in `scripts/pathb-lto-merge.rb`). Any asm block once
+  turned the step off, and macOS's `<libkern/OSByteOrder.h>`, with a `bswap` in it, is in most C++ units there;
 - when the link with the map failed, or `nm` fails on one of the files;
 - with `NFCXX_LTO_INTERNALIZE=0`.
 
@@ -457,6 +459,78 @@ Lua (33 units, linked with `-static`) runs in all three modes. `tests/pathb-wind
 corpora, each program merged with one more unit, and `tests/pathb-windows/lto.sh` has DLLs, archives and names that clash.
 All of it ran under Wine, not on Windows.
 
+## arm64 Linux
+
+The same as x86-64 Linux, on an arm64 host: the sections, the link step, the parts and a large unit's plain compile in parts. Only
+the slim object's undefined symbols are written with other instructions (`:got:`, and `:gottprel:` for a thread-local). `long double` calls
+are opt-in there (`NFCXX_LONG_DOUBLE_ABI=aarch64`, [pathb-longdouble.md](pathb-longdouble.md)): the front end reads the switch, so the
+compile needs it and the link does not. Test: `tests/lto/run.sh`, also in the arm64 job of `ci.yml`.
+
+`tools/qbe-as` (11 C++ units, `-O2`, 8 cores of an Apple `container`). The three programs write the same object for the same input:
+
+| | plain | `-flto` | `-flto=thin` |
+| --- | ---: | ---: | ---: |
+| `.text` | 1,125,140 B | 973,148 B | 1,115,652 B |
+| the program's file | 1,887,536 B | 1,515,792 B | 1,783,944 B |
+| link | 0.1 s | 32.0 s | 7.6 s |
+| run, 36 KB of assembly (median of 31) | 1.32 ms | 1.29 ms | 1.35 ms |
+
+On a Mac, Apple's `container` runs it (Ubuntu 24.04; mount the checkout read-only and build in a copy, for `build/` is the host's).
+
+## macOS
+
+`nfcxx -flto` and `nfcc -flto` on arm64 macOS: the same options, merge, passes, thin mode, slim objects and cache, with Apple's
+tools only (Xcode's command line tools; no GNU binutils and no llvm-objcopy). What differs:
+
+- **The section** is `__LLVM,__nfcxx_lto` (`__nfcxx_lto_vh` for the vector helpers). ld drops that segment from every program and
+  library, as it drops an `SHF_EXCLUDE` section on ELF. It is written with the unit's assembly (`.incbin`), as there is no
+  objcopy. `ld -r` of two or more objects drops it too, so a joined object is linked as it is, without a merge, and one of slim
+  objects fails by `___nfcxx_slim_object_link_with_flto`.
+- **The trial link** asks for a map only. It names every library and object, and the archive members that were taken; ld's `-t`
+  names all members, taken or not. Archives are Apple's: a long member name is in the member's data (`#1/N`).
+- **What a program exports.** On macOS a program exports every external symbol it has, so its export list says nothing about what
+  is wanted. As with Apple's own `-flto`, only `-rdynamic` (`-export_dynamic`) or an export list (`-exported_symbols_list`, ...)
+  keeps them. A program whose plugins look its functions up needs one of these, as on Linux. `-shared` keeps the library's
+  interface, less what an export list leaves out.
+- **What stays external otherwise**: every name of the link's other files, the SDK's `.tbd` files included. So a program's
+  `operator new` stays, which dyld also gives the C++ library. `main` stays by rule: only the linker names it.
+- **Linker options** that name symbols (`-u`, `-e`, `-alias`, `-order_file`, ...) or that are not known turn that step off. An archive
+  that `-force_load` names stays whole.
+- **The parts are not joined by `ld -r`**, as for Windows: the objects go into an archive that the link takes with `-force_load`.
+  An internal name that crosses a cut is renamed in the IR (`X.ltoN.p`) and is a hidden symbol (`.private_extern`), which ld makes
+  local in the program.
+- **Slim objects** have an undefined symbol as a word of data with its address, and a thread-local one as code that loads its
+  descriptor. The entry thunk of an inline `long double` function counts only when something reaches it.
+- **A large unit's plain compile** is not cut into parts here (Linux only), the module of a link is.
+- **`-g`**: a line table alone gives ld no debug map, so a program has no lines with or without `-flto`.
+
+Two things of Path B's plain macOS objects had to change first, because the link step begins with a link of the objects as
+they are:
+
+- **`.subsections_via_symbols`** was missing (`scripts/pathb-ssa-build`). Without it ld takes an object's section as one piece. A
+  static variable of an inline function in two units was a duplicate symbol, so was a strong definition next to a weak one, and
+  `ld -r` mixed up the exception tables (a crash or `terminate()` at the first throw). `-dead_strip` can now drop a single function;
+  one with `__attribute__((used))` gets `.no_dead_strip`.
+- **`extern __thread`** variables were read through the GOT, which has the address of the variable's descriptor. Reads gave
+  garbage. They go through the descriptor now. A module in parts, and thin, make that case of every thread-local in another part.
+
+Not done: `extern thread_local` in C++ still does not link when the variable's unit has no dynamic initializer (`_ZTH...` is a weak
+reference that ld wants defined), with or without `-flto`. x86-64 macOS.
+
+`tools/qbe-as` (11 C++ units, `-O2`, 10 cores; linked with a definition of `stat$INODE64`, the x86-64 name that the front end gives
+`stat` here):
+
+| | plain | `-flto` | `-flto=thin` |
+| --- | ---: | ---: | ---: |
+| `__text` | 1,129,656 B | 1,190,428 B | 1,127,560 B |
+| the program's file | 2,332,328 B | 1,792,600 B | 2,002,664 B |
+| link | 0.4 s | 12.1 s | 10.8 s |
+
+The file is smaller mostly for the definitions made internal (11,205 with `-flto`). There is no speed to report: Path B's build
+of this program aborts when it writes a Mach-O file (`write_macho`), without `-flto` too.
+
+`tests/lto/macos.sh` has all of the above; `tests/lto/run.sh` runs it on a Mac.
+
 ## C-SKY
 
 `nfcxx --target=csky -flto` (and `nfcc`; `-flto=thin`, `-fno-fat-lto-objects`) works as on Linux: the same section in an ELF32
@@ -482,6 +556,9 @@ So `-flto` gains 0.9% of the code and no speed. The distance to gcc is not the l
 `luaV_execute`, where each bytecode copies dozens of stack slots to others (a 6 KB frame, 55 KB of code against gcc's 11 KB), with
 a `switch` as with computed `goto`. The x86-64 code of that function has the same shape (76 KB, a 5.8 KB frame).
 
+Since then (2026-12-24, "The dispatch of an interpreter loop" in docs/notes/pathb-computed-goto.md) the plain build has 240,770
+bytes of text and runs the script in 52.4 M instructions: 2.7 times fewer, 1.32 times gcc's. `-flto` was not measured again.
+
 `tests/csky/run.sh` with `CSKY_LTO=full|parts|thin|slim` runs the corpora, each program merged with one more unit, and
 `tests/csky/lto.sh` has virtual calls, thread-locals, archives, linker scripts and slim objects.
 
@@ -491,10 +568,10 @@ a `switch` as with computed `goto`. The x86-64 code of that function has the sam
   step runs where a driver links with `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. The 32-bit
   target has no driver link (its programs are free-standing, linked by `ld`), so there the step is run on the linker's
   own command, `scripts/pathb-lto.rb --dir=TMP -- ld -m elf_i386 -o prog rt.o a.o b.o`, which prints the command to run
-  (`tests/lto/run.sh`); its objects are always fat. Windows x64 and C-SKY have sections above. Not done: Mach-O
-  (no macOS host at hand). A compile for it stores no IR and says so only with
-  `NFCXX_LTO_VERBOSE=1`.
-- **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image.
+  (`tests/lto/run.sh`); its objects are always fat. macOS, Windows x64 and C-SKY have sections above. Not done:
+  x86-64 macOS. A compile for it stores no IR and says so only with `NFCXX_LTO_VERBOSE=1`.
+- **`.cu` host units** store no IR: the host half of a CUDA unit is tied to its device image. The device half has its own
+  step (`docs/notes/cuda-lto.md`).
 - **Partitions of the IR passes.** The inliner and the other passes run on the whole module in one process; only the code
   generation after them is cut into parts ("Partitions" above). What that could give was measured, not built: see "The
   inliner: partitions, and what was done instead" below.
@@ -607,7 +684,7 @@ while the link generates the merged module's code in 12 parts.
 For scale, gcc 13 at `-O2` on the same sources: Lua's `.text` is 261,559 B and the five benchmarks take 396, 1,055, 420,
 767 and 1,394 ms; SQLite's `.text` is 1,406,962 B and the workload takes 846 ms (856 ms with gcc's `-flto`). The distance
 to gcc is the back end's, not the link's: on the benchmarks that run in the interpreter's loop (`fib`, the Mandelbrot)
-Path B is 6 and 11 times slower with or without `-flto`.
+Path B is 6 and 11 times slower with or without `-flto`. (No longer: docs/notes/pathb-computed-goto.md has the later numbers.)
 
 After the changes of "Compile and link time on these programs" below, on the same machine: the two units of SQLite compile
 in 95 s (175 s), and its `-flto` link takes 65 s (99 s) with the same binary; Lua's units are too small to change (24.9 s,

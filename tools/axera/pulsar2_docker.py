@@ -238,6 +238,25 @@ def make_synthetic_calibration_tar(
     return out_path
 
 
+#: Run in the container before Pulsar2: no transparent huge pages for it and its children (PR_SET_THP_DISABLE survives
+#: exec). With THP=madvise numpy asks for huge pages on every large array; on a host whose memory is fragmented each
+#: request stalls in compaction, and builds spent 50-77% of their CPU time in the kernel.
+_NO_THP_EXEC = (
+    "import ctypes, os, sys; ctypes.CDLL(None).prctl(41, 1, 0, 0, 0); "
+    "os.execvp(sys.argv[1], sys.argv[1:])"
+)
+
+#: numpy's own madvise off, and glibc keeping freed arrays instead of unmapping them (each new mapping is zeroed page by
+#: page). One PLaMo 3 layer: 34 s of kernel time without the malloc settings, 4 s with them.
+_BUILD_ENV = (
+    "NUMPY_MADVISE_HUGEPAGE=0",
+    "MALLOC_MMAP_THRESHOLD_=4294967296",
+    "MALLOC_TRIM_THRESHOLD_=8589934592",
+    "MALLOC_TOP_PAD_=268435456",
+    "MALLOC_ARENA_MAX=2",
+)
+
+
 def build(
     work_dir: str,
     onnx_rel_path: str,
@@ -327,7 +346,12 @@ def build(
         *(["--memory", memory, "--memory-swap", memory] if memory else []),
         "-v",
         f"{work_dir}:/data",
+        *(arg for kv in _BUILD_ENV for arg in ("-e", kv)),
         image,
+        # the image's entrypoint is bash
+        "-c",
+        'exec python3 -c "$0" "$@"',
+        _NO_THP_EXEC,
         "pulsar2",
         "build",
         "--target_hardware",

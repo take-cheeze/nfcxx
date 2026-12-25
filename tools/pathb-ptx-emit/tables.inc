@@ -54,8 +54,12 @@ static const KvStr WARP_SHUFFLES[] = {
   {"__nfcxx_shfl_down_sync_f", "down"},
   {"__nfcxx_shfl_up_sync_i", "up"},
   {"__nfcxx_shfl_up_sync_f", "up"},
+  {"__nfcxx_shfl_sync_w", "idx"},
+  {"__nfcxx_shfl_xor_sync_w", "bfly"},
+  {"__nfcxx_shfl_down_sync_w", "down"},
+  {"__nfcxx_shfl_up_sync_w", "up"},
 };
-static const size_t WARP_SHUFFLES_N = 8;
+static const size_t WARP_SHUFFLES_N = 12;
 static const KvStr WARP_VOTES[] = {
   {"__nfcxx_ballot_sync", "ballot"},
   {"__nfcxx_any_sync", "any"},
@@ -64,26 +68,39 @@ static const KvStr WARP_VOTES[] = {
 static const size_t WARP_VOTES_N = 3;
 static const KvStr FLOAT_TO_INT_BUILTINS[] = {
   {"__nfcxx_rni_s32", "cvt.rni.s32.f32"},
+  {"__nfcxx_rmi_u32", "cvt.rmi.u32.f32"},
 };
-static const size_t FLOAT_TO_INT_BUILTINS_N = 1;
+static const size_t FLOAT_TO_INT_BUILTINS_N = 2;
 static const KvOp SCALAR_U32[] = {
   {"__nfcxx_umulhi", "mul.hi.u32", 2},
   {"__nfcxx_popc", "popc.b32", 1},
   {"__nfcxx_byte_perm", "prmt.b32", 3},
   {"__nfcxx_dp4a", "dp4a.s32.s32", 3},
+  {"__nfcxx_clz", "clz.b32", 1},
+  {"__nfcxx_brev", "brev.b32", 1},
+  {"__nfcxx_bfind_shiftamt", "bfind.shiftamt.u32", 1},
 };
-static const size_t SCALAR_U32_N = 4;
+static const size_t SCALAR_U32_N = 7;
 static const KvOp HALF_BUILTINS[] = {
   {"__nfcxx_hfma_rn", "fma.rn.f16", 3},
+  {"__nfcxx_hmul_rn", "mul.rn.f16", 2},
+  {"__nfcxx_hadd", "add.f16", 2},
+  {"__nfcxx_hsub", "sub.f16", 2},
+  {"__nfcxx_hmul", "mul.f16", 2},
+  {"__nfcxx_hmax", "max.f16", 2},
+  {"__nfcxx_hmin", "min.f16", 2},
 };
-static const size_t HALF_BUILTINS_N = 1;
+static const size_t HALF_BUILTINS_N = 7;
 static const KvOp HALF2_BUILTINS[] = {
   {"__nfcxx_h2add", "add.f16x2", 2},
   {"__nfcxx_h2sub", "sub.f16x2", 2},
   {"__nfcxx_h2mul", "mul.f16x2", 2},
   {"__nfcxx_h2fma_rn", "fma.rn.f16x2", 3},
+  {"__nfcxx_h2min", "min.f16x2", 2},
+  {"__nfcxx_h2neg", "neg.f16x2", 1},
+  {"__nfcxx_h2abs", "abs.f16x2", 1},
 };
-static const size_t HALF2_BUILTINS_N = 4;
+static const size_t HALF2_BUILTINS_N = 7;
 static const KvFloatOp FLOAT_BUILTINS[] = {
   {"__nfcxx_fmaxf", "max.f32", false, 2},
   {"__nfcxx_fminf", "min.f32", false, 2},
@@ -103,12 +120,37 @@ static const KvFloatOp FLOAT_BUILTINS[] = {
   {"__nfcxx_cos_approx", "cos.approx.ftz.f32", false, 1},
   {"__nfcxx_tanh_approx", "tanh.approx.f32", false, 1},
   {"__nfcxx_exp2_approx", "ex2.approx.f32", false, 1},
+  {"__nfcxx_fmul_rn", "mul.rn.f32", false, 2},
+  {"__nfcxx_fadd_rn", "add.rn.f32", false, 2},
+  {"__nfcxx_fsub_rn", "sub.rn.f32", false, 2},
+  {"__nfcxx_fdiv_rn", "div.rn.f32", false, 2},
+  {"__nfcxx_ffma_rn", "fma.rn.f32", false, 3},
+  {"__nfcxx_ffma_rm", "fma.rm.f32", false, 3},
+  {"__nfcxx_fsub_rm", "sub.rm.f32", false, 2},
+  {"__nfcxx_fadd_rm", "add.rm.f32", false, 2},
+  {"__nfcxx_fadd_rp", "add.rp.f32", false, 2},
+  {"__nfcxx_fsub_rp", "sub.rp.f32", false, 2},
+  {"__nfcxx_fsqrt_rn", "sqrt.rn.f32", false, 1},
+  {"__nfcxx_fsqrt_rp", "sqrt.rp.f32", false, 1},
+  {"__nfcxx_fsqrt_rm", "sqrt.rm.f32", false, 1},
 };
-static const size_t FLOAT_BUILTINS_N = 18;
+static const size_t FLOAT_BUILTINS_N = 31;
 static const KvAtomic ATOMICS[] = {
   {"__nfcxx_atomic_add_i", "add", "s32"},
   {"__nfcxx_atomic_add_f", "add", "f32"},
   {"__nfcxx_atomic_max_i", "max", "s32"},
   {"__nfcxx_atomic_cas_i", "cas", "b32"},
+  {"__nfcxx_atomic_min_i", "min", "s32"},
+  {"__nfcxx_atomic_umin_i", "min", "u32"},
+  {"__nfcxx_atomic_umax_i", "max", "u32"},
+  {"__nfcxx_atomic_or_i", "or", "b32"},
+  {"__nfcxx_atomic_and_i", "and", "b32"},
+  {"__nfcxx_atomic_exch_i", "exch", "b32"},
+  {"__nfcxx_atomic_add_l", "add", "u64"},
+  {"__nfcxx_atomic_or_l", "or", "b64"},
+  {"__nfcxx_atomic_and_l", "and", "b64"},
+  {"__nfcxx_atomic_umax_l", "max", "u64"},
+  {"__nfcxx_atomic_umin_l", "min", "u64"},
+  {"__nfcxx_atomic_exch_l", "exch", "b64"},
 };
-static const size_t ATOMICS_N = 4;
+static const size_t ATOMICS_N = 16;

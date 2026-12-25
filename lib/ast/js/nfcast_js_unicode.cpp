@@ -297,7 +297,7 @@ const std::vector<std::pair<std::uint32_t, std::uint32_t>>& regex_case_pairs(boo
   return folded;
 }
 
-static std::uint32_t cp_of(const std::u16string& s, std::size_t& i) {
+static std::uint32_t cp_of(std::u16string_view s, std::size_t& i) {
   std::uint32_t c = s[i++];
   if (c >= 0xd800 && c < 0xdc00 && i < s.size() && s[i] >= 0xdc00 && s[i] < 0xe000) c = 0x10000 + ((c - 0xd800) << 10) + (s[i++] - 0xdc00);
   return c;
@@ -313,7 +313,7 @@ static void put_cp(std::u16string& out, std::uint32_t c) {
 #ifdef NFCAST_JS_NARAKU
 // SpecialCasing's Final_Sigma for the sigma that ends before AFTER and starts at AT: a cased letter before it and none
 // after it, case-ignorable characters aside.
-static bool final_sigma(const std::u16string& s, std::size_t at, std::size_t after) {
+static bool final_sigma(std::u16string_view s, std::size_t at, std::size_t after) {
   bool before = false;
   for (std::size_t i = at; i > 0;) {
     i--;
@@ -334,7 +334,7 @@ static bool final_sigma(const std::u16string& s, std::size_t at, std::size_t aft
 }
 #endif
 
-std::u16string string_to_case(const std::u16string& s, bool upper) {
+std::u16string string_to_case(std::u16string_view s, bool upper) {
   std::u16string out;
   out.reserve(s.size());
   for (std::size_t i = 0; i < s.size();) {
@@ -403,7 +403,7 @@ static std::uint32_t compose(std::uint32_t a, std::uint32_t b) {
 #endif
 
 // String.prototype.normalize; false in a build without the tables.
-bool unicode_normalize(const std::u16string& s, bool compat, bool composed, std::u16string& out) {
+bool unicode_normalize(std::u16string_view s, bool compat, bool composed, std::u16string& out) {
 #ifdef NFCAST_JS_NARAKU
   std::u32string d;
   for (std::size_t i = 0; i < s.size();) decompose(cp_of(s, i), compat, d);

@@ -15,6 +15,7 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
   double x;
   char msg[160];
   if (!sys_is(recv, "Math")) {
+    if (int_sqrt(dst, recv, name, arg)) return;
     if (tag_of(recv) == MRBBC_OBJ) no_method(name, recv);
     snprintf(msg, sizeof msg, "%s of this receiver is not lowered yet", name);
     mrbbc_raise("NotImplementedError", msg);

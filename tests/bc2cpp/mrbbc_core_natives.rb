@@ -34,7 +34,7 @@ end
 Dir.mktmpdir('mrbbc-core-natives') do |work|
   rite = File.join(work, 'app.mrb')
   run.call(RbConfig.ruby, File.join(root, 'bc2cpp/tools/mrbc_rb/bin/mrbc_rb'), '-o', rite, File.join(dir, 'app.rb'))
-  natives = %w[size push late late? mod].map { |n| "--native-method=#{n}" }
+  natives = %w[size push late late? mod dump].map { |n| "--native-method=#{n}" }
   ir = run.call(lower, '--value=8', *natives, '--sym-names', '--no-core-natives', rite)
   check.call('the runtime is not told the names', ir.include?('"mrbbc_core_first_name"'))
   check.call('a native name answers without the flag',

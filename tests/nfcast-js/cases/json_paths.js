@@ -1,0 +1,10 @@
+// JSON: integers, runs of plain characters, known shapes, and the slow cases next to each
+var t = ['0', '-0', '7', '-7', '10', '01', '-01', '-', '00', '123456789012345', '-12345678901234', '999999999999999', '1234567890123456', '12345678901234567890', '1.5', '1.', '.5', '1e3', '1E-2', '0.10', '0e1', '1 ', ' 2', '1x', '--1', '+1', '1-', '[1,2,]', '[1 2]', '[0,-0,1e2,3]',
+  '""', '"a', '"', '"\\', '"a\\"b"', '"\\u0041\\n\\/"', '"a\tb"', '"\\x"', '"é\ud83d\ude00"', '{"a":1,"a":2}', '{"a" :1 , "b": 2}', '{"\\u0061":1,"a":3}', '{"a\\nb":1}', '{"a}', '{"a\n":1}', '{a:1}', '{"":0}', '{"2":1,"1":2,"x":3,"0":4}', '{"__proto__":5,"length":2}', '{"a":1', '{"a":1,}'];
+t.forEach(function (x) { var r; try { r = JSON.parse(x); r = Object.is(r, -0) ? '-0' : JSON.stringify(r) + ' ' + (r && typeof r === 'object' ? Object.keys(r).join() : typeof r); } catch (e) { r = e.name; } console.log(JSON.stringify(x), r); });
+var list = JSON.parse('[' + Array(200).fill(0).map(function (_, i) { return '{"id":' + i + ',"name":"n' + i + '","p":[1,2],"x' + i % 3 + '":null}'; }).join() + ']');
+console.log(list.length, JSON.stringify(list[7]), JSON.stringify(list[8]), Object.keys(list[198]).join()); list[7].id = 'own'; console.log(list[8].id, list[7].id);
+console.log(JSON.stringify([0, -0, 1.5, NaN, 1e21, 1e15, 123456789012345680, -5, , undefined, function () {}, 'a"b\\c\u0001\u2028\ud800x', '\ud83d\ude00\udc00', '']));
+var changing = { a: { toJSON: function () { delete changing.b; changing.z = 1; return 'A'; } }, b: 2, c: 3, get d() { return 'got'; }, 5: 'five', 1: 'one' }; console.log(JSON.stringify(changing), JSON.stringify(changing, null, 1));
+var arr = [{ toJSON: function () { arr.length = 2; return 'cut'; } }, 1, 2, 3]; console.log(JSON.stringify(arr)); Array.prototype[1] = 'up'; console.log(JSON.stringify([1, , 3])); delete Array.prototype[1];
+class Sub extends Array {} var sub = Sub.from([1, 2]); sub.extra = 1; console.log(JSON.stringify(sub), JSON.stringify(new Uint8Array(2)), JSON.stringify(new Proxy([1, 2], {})), JSON.stringify(new Proxy({ q: 1 }, { get: function () { return 'px'; } })));

@@ -10,6 +10,7 @@
 # tensor is taken for the int8 one of values less by 128.
 # The module multiplies by a 16-bit integer / 2**shift, with one shift for a layer, and its bias has 16 bits and one shift for a layer too. What
 # that can change of an output is printed for each layer, in steps of the output.
+# With 4 kernels at a time the module takes 8 kernels a step where a sum has 2 steps or more, and a row of the weights has 64 bytes (driver.h).
 require "fileutils"
 require_relative "uopgen/targets/onnx_model"
 O = UopGen::OnnxModel
@@ -201,9 +202,24 @@ refuse "an input of #{input.dims.inspect}: [batch, channels, rows, columns] only
 in_shape = dims[1..]
 values[input.name] = Value.new(shape: in_shape, flat: false, floating: input.dtype == O::FLOAT)
 in_quant = nil
+shapes = {} # of tensors and what is computed from them: name => whole numbers, for one image at a time
 
 graph.nodes.each do |node|
   op, ins = node.op_type, node.inputs
+  whole = ->(name) { shapes[name] || (INITS.key?(name) ? constant(name).values : refuse("#{op} #{node.name}: #{name} is not known")) }
+  if op == "Shape" && (of = values[ins[0]])
+    refuse "Shape #{node.name} of a part" if node["start"] || node["end"]
+    shapes[node.outputs[0]] = of.flat ? [1, of.shape.reduce(:*)] : [1, *of.shape]
+    next
+  elsif shapes.key?(ins[0]) || (op == "Concat" && ins.any? { |i| shapes.key?(i) })
+    shapes[node.outputs[0]] = case op
+                              when "Gather" then whole.call(ins[1]).map { |i| shapes[ins[0]].fetch(i) }
+                              when "Unsqueeze", "Squeeze", "Cast" then shapes[ins[0]]
+                              when "Concat" then ins.flat_map(&whole)
+                              else refuse "#{op} #{node.name} of a shape"
+                              end
+    next
+  end
   if op == "DequantizeLinear" && INITS.key?(ins[0])
     dequantized[node.outputs[0]] = node
     next
@@ -290,8 +306,8 @@ graph.nodes.each do |node|
         n = v.shape.reduce(:*)
         if op == "Flatten" then refuse "Flatten of axis #{node['axis']}" unless (node["axis"] || 1) == 1
         elsif op == "Reshape"
-          to = constant(ins[1]) or refuse "Reshape to a shape that is not a constant"
-          refuse "Reshape to #{to.values.inspect}: a vector only" unless to.values.size == 2 && [-1, n].include?(to.values[1])
+          to = whole.call(ins[1])
+          refuse "Reshape to #{to.inspect}: a vector only" unless to.size == 2 && [-1, n].include?(to[1])
         end
         v.dup.tap { |same| same.flat = true }
       when "Softmax", "QLinearSoftmax", "ArgMax"
@@ -313,6 +329,23 @@ shape = result.shape
 
 # The integers of each layer.
 FileUtils.mkdir_p(outdir)
+# Where each layer's output goes in one piece of memory: a place is free again after the last layer that reads it.
+numbers_of = {}.compare_by_identity
+layers.each_with_index { |l, i| numbers_of[l] = i + 1 }
+last_use = layers.each_index.map { |i| i }
+layers.each_with_index { |l, i| l.from.compact.each { |f| last_use[numbers_of[f] - 1] = i } }
+used, net_bytes = [], 0 # [from, to, the last layer that reads it]
+places = layers.each_with_index.map do |l, i|
+  h, w = (l.h + l.pads[0] + l.pads[2] - l.kh) / l.sy + 1, (l.w + l.pads[1] + l.pads[3] - l.kw) / l.sx + 1
+  size = (l.k + 7) / 8 * 8 * h * w
+  used.reject! { |_, _, till| till < i }
+  at = 0
+  used.sort.each { |from, to, _| at = to if from < at + size && at < to }
+  used << [at, at + size, last_use[i]]
+  net_bytes = [net_bytes, at + size].max
+  at
+end
+
 weight_file, operand_file, text = "".b, "".b, +""
 layers.each_with_index do |l, i|
   image = l.from[0].nil? && in_shape[0] <= 4
@@ -331,11 +364,6 @@ layers.each_with_index do |l, i|
   end
   ratio = (0...l.k).map { |k| l.input.scale * scale.call(k) / l.out.scale }
   refuse "#{l.name}: scale #{ratio.min}" unless ratio.all? { |r| r.positive? && r.finite? }
-  bias = (0...l.k).map do |k|
-    sum = one ? (l.max ? 1 : size) : l.weight[k * size, size].sum
-    zeros = l.other ? l.input.zero * p + l.other.zero * q : l.input.zero * sum
-    l.bias[k] - zeros + (l.add[k] / (l.input.scale * scale.call(k))) + l.out.zero / ratio[k]
-  end
   relu = false
   at = ->(v) { v.infinite? ? v : (v / l.out.scale).round + l.out.zero }
   low, high = at.call(l.low), at.call(l.high)
@@ -343,11 +371,40 @@ layers.each_with_index do |l, i|
   refuse "#{l.name}: its largest output is stored as #{high}, below 127" if high < 127
   shift = [31, Math.log2(32767 / ratio.max).floor].min
   refuse "#{l.name}: scale #{ratio.max}" if shift.negative?
-  multiplier = ratio.map { |r| (r * 2.0**shift).round }
-  bias_shift = [0, Math.log2([bias.map(&:abs).max / 32767, 1e-9].max).ceil].max
-  refuse "#{l.name}: a bias of #{bias.map(&:abs).max.round}" if bias_shift > 16
-  bias16 = bias.map { |b| (b / 2.0**bias_shift).round.clamp(-32768, 32767) }
-  off = (0...l.k).map { |k| 255 * (multiplier[k] / 2.0**shift / ratio[k] - 1).abs + (bias16[k] * 2.0**bias_shift - bias[k]).abs * ratio[k] }.max
+  sums = (0...l.k).map { |k| l.other ? nil : one ? (l.max ? 1 : size) : l.weight[k * size, size].sum }
+  # A kernel in the module's integers, and what they can change of its output, in steps. Its weights are made smaller by `by` and its multiplier
+  # larger. The multiplier's rounding would change a zero point in the bias too, so the bias has it as that multiplier needs it.
+  integers = ->(k, by, bias_shift) do
+    w = by == 1.0 ? nil : l.weight[k * size, size].map { |v| (v * by).round }
+    m = (ratio[k] / by * 2.0**shift).round.clamp(1, 32767)
+    zeros = l.other ? l.input.zero * p + l.other.zero * q : l.input.zero * (w ? w.sum : sums[k])
+    exact = by * (l.bias[k] + l.add[k] / (l.input.scale * scale.call(k))) - zeros + l.out.zero * 2.0**shift / m
+    stored = (exact / 2.0**bias_shift).round
+    next if stored.abs > 32767
+    largest = l.other ? 255 * (p + q) : one ? 255 * (l.max ? 1 : size) : 255 * l.weight[k * size, size].sum(&:abs)
+    off = [255.0, largest * ratio[k]].min * (m / 2.0**shift / ratio[k] * by - 1).abs + (stored * 2.0**bias_shift - exact).abs * ratio[k] / by
+    off += 255 * ratio[k] * w.each_with_index.sum { |v, i| (v / by - l.weight[k * size + i]).abs } if w
+    [w, stored, m, off]
+  end
+  # The biases of a layer have one shift. A few kernels with small scales, whose biases are large, would make it too coarse for the others.
+  all = nil
+  (0..16).each do |bias_shift|
+    these = (0...l.k).map do |k|
+      found = integers.call(k, 1.0, bias_shift)
+      next found if found || one
+      need = (l.bias[k] + l.add[k] / (l.input.scale * scale.call(k)) - l.input.zero * sums[k] + l.out.zero / ratio[k]).abs
+      by = 32000 * 2.0**bias_shift / need
+      by >= ratio[k] / ratio.max ? integers.call(k, by, bias_shift) : nil
+    end
+    next if these.any?(&:nil?)
+    off = these.map(&:last).max
+    all = [off, bias_shift, these] if all.nil? || off < all[0]
+    break if these.all? { |w, *| w.nil? }
+  end
+  refuse "#{l.name}: its biases are too large" unless all
+  off, bias_shift, these = all
+  bias16, multiplier = these.map { |t| t[1] }, these.map { |t| t[2] }
+  these.each_with_index { |(w, *), k| l.weight[k * size, size] = w if w }
   off += 255 * (p * ratio[0] - l.input.scale / l.out.scale).abs if l.other
 
   atoms, columns = 1, l.kw
@@ -355,20 +412,29 @@ layers.each_with_index do |l, i|
   if image then atoms, columns = (l.kw + pixels - 1) / pixels, 1
   elsif !l.depthwise then atoms = (l.c + 7) / 8
   end
-  rounded = (l.k + kernels - 1) / kernels * kernels
+  steps = (l.other ? 2 : l.kh) * columns * atoms
+  wide = kernels == 4 && !image && steps > 1 # driver.h's
+  at_once = wide ? 8 : kernels
+  rounded = (l.k + at_once - 1) / at_once * at_once
   top, left_, bottom, right = l.pads
   # in the order of driver.h's Layer
   numbers = [l.w, l.h, l.c, l.k, l.kw, l.kh, l.sx, l.sy, left_, right, top, bottom, l.pad, 0, bias_shift, shift]
-  from = l.from.map { |f| f ? layers.index { |x| x.equal?(f) } + 1 : 0 }
-  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
+  from = l.from.map { |f| f ? numbers_of[f] : 0 }
+  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
   bytes = []
   (0...rounded).step(8) do |group|
     atoms.times do |a|
       (l.other ? 2 : l.kh).times do |r|
         columns.times do |s|
-          (group...[group + 8, rounded].min).each do |k|
+          in_group = [8, rounded - group].min
+          # driver.h's slots: of a row of 64 bytes, without wide the first 4 are used
+          (0...(kernels == 4 ? (wide ? 8 : in_group * 2) : in_group)).each do |n|
+            slot = group + n
             8.times do |b| # driver.h's weight_at
-              column, channel, there = if l.depthwise then [s, 0, b == k % 8]
+              k = wide && l.depthwise ? group + b : kernels != 4 || wide ? slot : n % 8 < 4 ? group + n / 8 * 4 + n % 8 : -1
+              next bytes << 0 if k < 0
+              column, channel, there = if wide && l.depthwise then [s, 0, slot == group]
+                                       elsif l.depthwise then [s, 0, b == k % 8]
                                        elsif image then [l.kw - 1 - a * pixels - (7 - b) / l.c, l.c - 1 - (7 - b) % l.c, (7 - b) / l.c < pixels]
                                        else [s, a * 8 + b, a * 8 + b < l.c]
                                        end
@@ -392,10 +458,12 @@ last = layers.last
 File.write("#{outdir}/net.h", <<~H)
   // By scripts/onnx-nvdla.rb from #{File.basename(model_path)} for #{kernels} kernels at a time: each layer, and where its weights and operands
   // begin in the files, in bytes, and whose output its input is (and for a sum the other one): 0 for the network's input, i for net[i - 1].
-  static const struct { Layer l; int weight, operand, from, with; } net[] = {
+  // Its own output is at byte `at` of NET_BYTES for all of them, which later ones take over once nothing needs it any more.
+  static const struct { Layer l; int weight, operand, from, with, at; } net[] = {
   #{text}};
   #define WEIGHT_BYTES #{weight_file.bytesize}
   #define OPERAND_BYTES #{operand_file.bytesize}
+  #define NET_BYTES #{net_bytes}
   #define NET_IN #{in_shape.reduce(:*)}
   // #{in_shape[1]} rows of #{in_shape[2]} columns of #{in_shape[0]} channels
   #define NET_IN_SCALE #{in_quant.scale}

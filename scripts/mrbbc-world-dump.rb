@@ -221,8 +221,7 @@ module MrbbcWorldDump
     run!(mrbc, '-o', rite, script)
     # --no-inline-calls: the run records each method it enters and stops when the entry starts; a callee lowered as its
     # body (CALL_INLINE) is entered nowhere
-    # (every method's start is seen: no call lowered as the callee's body, and none of a method's fast code)
-    File.write(ir, run!(lower, *flags, '--sym-names', '--trace-reflection', '--no-inline-calls', '--no-fast-entry', rite))
+    File.write(ir, run!(lower, *flags, '--sym-names', '--trace-reflection', '--no-inline-calls', rite))
     app_path = File.join(out, 'app.json')
     File.delete(app_path) if File.exist?(app_path)
     env = { 'MRBBC_WORLD_DUMP' => File.expand_path(app_path), 'MRBBC_WORLD_DUMP_AT' => entry || 'exit',

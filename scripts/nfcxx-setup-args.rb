@@ -176,7 +176,7 @@ module NfcxxSetupArgs
       "instantiate" => s["instantiate"], "asan" => s["asan"], "safeptr" => s["safeptr"], "sanitize" => s["sanitize"],
       "asanopts" => arrays.fetch("asanopts", []).join("\x1f"),
       "pic" => s["pic"], "ir_opt" => s["ir_opt"], "ir_opt_set" => s["ir_opt_set"], "gnu_user" => s["gnu_user"],
-      "vec_assoc" => s["vec_assoc"],
+      "vec_assoc" => s["vec_assoc"], "vec_pb" => s["vec_pb"],
       "section_opts" => (arrays.fetch("pie_opts", []) & %w[-ffunction-sections -fdata-sections]).join("\x1f"),
       "diag_opts" => arrays.fetch("diag_opts", []).join("\x1f")
     }
