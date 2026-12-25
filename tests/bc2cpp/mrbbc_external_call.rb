@@ -28,7 +28,7 @@ run = lambda do |*args|
   checks += 1
   out
 end
-qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
+codegen = File.join(root, 'scripts/mrbbc-codegen')
 cc = ENV.fetch('CC', 'cc')
 cxx = ENV.fetch('CXX', 'c++')
 extra = Shellwords.split(ENV.fetch('RT_CFLAGS', ''))
@@ -79,7 +79,7 @@ Dir.mktmpdir('mrbbc-external') do |dir|
                   "--mrbbc-value=#{value}", '--mrbbc-export-i64=sum', '--mrbbc-export-i64=divide', File.join(test_dir, 'library.rb'))
     File.write("#{base}.ir", ir)
     File.write("#{base}.ssa", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), "#{base}.ir"))
-    File.write("#{base}.s", run.call(qbe, "#{base}.ssa"))
+    File.write("#{base}.s", run.call(codegen, "#{base}.ssa"))
     objects = %w[mrbrt mrbrt_call].map do |name|
       object = File.join(dir, "#{name}#{value}.o")
       run.call(cc, '-std=c99', '-O2', '-Wall', '-Wextra', '-Werror', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_THRESHOLD=1',

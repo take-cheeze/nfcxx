@@ -115,9 +115,9 @@ placeholders, and each device module is registered with the runtime.
   | scene | kernels | Gaussians | training | PSNR | SSIM |
   | --- | --- | --- | --- | --- | --- |
   | db/playroom | nvcc 12.9 | 677,705 | 1.6 s | 30.93 | 0.913 |
-  | db/playroom | nfcxx | 680,586 | 2.3 s (was 42.9 s) | 30.82 | 0.913 |
+  | db/playroom | nfcxx | 680,586 | 2.0 s (was 42.9 s) | 30.83 | 0.913 |
   | tandt/truck | nvcc 12.9 | 984,876 | 3.4 s | 25.41 | 0.890 |
-  | tandt/truck | nfcxx | 982,688 | 4.7 s (was 85.8 s) | 25.42 | 0.889 |
+  | tandt/truck | nfcxx | 982,688 | 4.3 s (was 85.8 s) | 25.39 | 0.889 |
 
   The first times were 25 times nvcc's because the kernels' structs were in the stack frame, which nvcc has none of:
   `renderCUDA`'s loop read and wrote local memory where nvcc has registers. The passes that keep them in registers are in

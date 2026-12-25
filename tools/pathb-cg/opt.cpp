@@ -1323,6 +1323,21 @@ struct NullChecks {
   }
 };
 
+// The allocs that nothing uses: their loads became values and their stores went (unread). They would take room in the frame, thousands of
+// words of it where the IL keeps each temporary in memory, as mrbbc's does.
+void unused(Fn &f) {
+  for (size_t k = f.order.size(); k-- > 0;) {
+    std::vector<Ins> &v = f.blk[f.order[k]].ins;
+    for (size_t j = v.size(); j-- > 0;) {
+      Ins &i = v[j];
+      if ((i.op != Alloc && i.op != Add && i.op != Copy) || f.tmp[i.to].nuse) continue;
+      for (Ref r : {i.a, i.b})
+        if (r > 0) f.tmp[r].nuse--;
+      i.op = Nop;
+    }
+  }
+}
+
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
@@ -1368,6 +1383,7 @@ void optimize(Module &m, Fn &f) {
     place(f);
   }
   count_uses(f);
+  unused(f);
 }
 
 }  // namespace cg

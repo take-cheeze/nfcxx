@@ -617,10 +617,13 @@ assembly calls the runtime directly and addresses its data RIP-relative). `ENTRY
   host.
 - A panic during a call ends the call's thread, not the process: `leanrt_call_string` returns NULL and
   `leanrt_last_panic` gives the message. What the call had allocated is not freed.
+- `leanrt_call_string_here` is the same call on the caller's stack: no thread is started, and a panic comes back by
+  `longjmp`. It is for many small requests whose recursion is known to be shallow (the proved arithmetic, below: 9 us
+  a call against 71 us on a thread). There is no 512 MiB stack behind it.
 - Under the driver the same entry takes the first command-line argument (or the empty string) and prints its result.
 
 `String.toNat?` and `String.toInt?` were compiled only with GMP, so a program using them did not link on a machine
-without `gmp.h`. They are now always there; without GMP a number that does not fit a small value reads as `none`.
+without `gmp.h`. They are now always there, and read a number of any size.
 `lean-pathb-run.sh` now prints Lean's output when the export fails (a refusal went to `/dev/null`).
 
 First user: the proved autograd (`lean/Autograd`, `lean/README.md`), `tests/lean-pathb/autograd/run.sh`.
@@ -822,3 +825,27 @@ no static answer changed.
 
 Cases: `sym_next_token`, `sym_first_three`, `sym_last_three`, `sym_pick_first_last`, `sym_gather_some`, `sym_concat`,
 `sym_pad_slice`, `sym_made_up_name`, `unify_shifted`, `err_sym_concat_two`.
+
+## Proved arithmetic (2026-12-25)
+
+`lean/Arith` is the second thing onnxsim runs from here (`lean/README.md`): polynomials in symbolic sizes and the range
+of an integer accumulator. `lean/ArithMain.lean`'s `Nfcxx.provedCall` is the entry of the library that carries both it
+and the autograd: a request that starts with `arith ` goes to the arithmetic, anything else is a program to
+differentiate, as before.
+
+- Without GMP the runtime's `Int` was exact in 64 bits and panicked beyond, and `Nat` wrapped. No proof can see that,
+  so since the same day the runtime has integers of any size of its own there: the few `mpz` functions it uses, on
+  limbs of 32 bits (`leanrt.c`), and one path for both builds. Operands that fit 64 bits, negative ones too, take a
+  short way without them. `tests/lean-pathb/bignum/run.sh` holds both builds to Ruby's integers. The conversion of a
+  big number to a double is now the nearest one in both; GMP's `mpz_get_d` cuts off.
+- Rescaling (`Requant.lean`) needed them: an accumulator times two 24-bit mantissas over a third has about 100 bits.
+- Not lowered yet, and worked around in the source: `min` and `max` on `Int` (`Int.instMax`), and an `Int` literal of
+  more than 62 bits.
+- Passes of a loop, places in memory and chains of views came later the same day (`Loop.lean`, `Plan.lean`,
+  `View.lean`). They found two faults here, both fixed: `l[i]?` and `l[i]!` of a `List` were lowered to the helpers of
+  an `Array`, whose instance wrapper they share (a wrong element or a crash; now `leanrt_list_get_opt`/`_bang` by the
+  `GetElem` instance inside, and any third collection is refused), and `"-9223372036854775808".toInt?` was `none`
+  without GMP.
+- `f` as a bare function value is not lowered for a primitive such as `Int.toNat`: write `fun j => j.toNat`.
+
+Test: `tests/lean-pathb/arith/run.sh`.

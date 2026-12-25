@@ -31,7 +31,10 @@ every task and matrix job, which `trace.py` sums up. The tests (`tests/uop/hexag
 
 `scripts/uopgen/targets/hexagon_convnext.rb` plans a run as static tables of vector tasks, matrix jobs and weight loads with their
 dependencies. The matrix jobs run in order on the HMX; the pool's threads, and the matrix thread while it waits, take the vector
-tasks. What each step gained, LC-U4:
+tasks. Addresses in VTCM come from
+`scripts/uopgen/targets/vtcm_plan.rb`: which buffers can be in use at once follows from those dependencies, the others may share
+memory, and the streamed stages keep as many weights as then fit (5312 and 5888 KB; a layout by hand kept 4644 and 5808, at the same
+speed). What each step gained, LC-U4:
 
 | step | ms |
 |---|---|
@@ -51,7 +54,9 @@ tasks. What each step gained, LC-U4:
 - **Loops help.** Stages 3 and 4 have more weights than fit; what fits stays in VTCM for all passes, the rest is streamed by the
   DMA engine.
 - **HMX fp16 on V68:** 12.1 ns for a 32 x 32 x 32 tile product with the weights in VTCM (2.7 T multiply-adds a second), the same for
-  scattered single tiles. A read that crosses a 1 MB boundary can kill the process; the kernel splits it there.
+  scattered single tiles. A read that crosses a page of VTCM's mapping kills the process, and
+  the pages are not all alike: a grant of 7936 KB is mapped as 4 MB, 3 x 1 MB and 3 x 256 KB. The kernel splits its reads at every
+  256 KB.
 
 - **VTCM beside a busy HMX.** A thread that turns to VTCM after computing waits some 60 cycles there, for one vector or for a hundred.
   GELU therefore copies a column of tiles to cached memory, works there, and copies it back.
