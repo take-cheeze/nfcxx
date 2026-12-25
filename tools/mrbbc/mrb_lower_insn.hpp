@@ -446,6 +446,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       if (chr.op == ChrSite::kNe) {
         emit_chr_eq(c, chr, x[0], true, std::string());
         c.line("(goto " + opnd_done + ")");
+      } else if (std::string set; const_string_reg(sh, irep, insns, landing, idx, x[0], set)) {  // CHR_SET
+        const std::string hit = emit_chr_in(c, chr.var, set);
+        c.line("(if " + hit + " (then");
+        store_tag(c, c.reg(x[0]), kTagTrue);
+        c.line(") (else");
+        store_tag(c, c.reg(x[0]), kTagFalse);
+        c.line("))");
+        c.line("(goto " + opnd_done + ")");
       } else {
         const std::string q = c.fresh(), some = c.fresh();
         c.line("(let " + q + " int (call int &\"mrbbc_chr_include\" " + c.reg(x[0]) + " " + chr.var + "))");
@@ -950,6 +958,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                       sh.defined.count("!=") == 0 && sh.native_names.count("!=") == 0 && !sh.dm_dynamic && !sh.dyn_names;
           }
         }
+        if (cmp_arg && word_layout()) {  // STR_CMP_IC: the site's frozen String from its cell (as FSTRING_IC below)
+          emit_str_cmp(c, sh, c.reg(x[0]), c.reg(x[0] - 1), item, k.s.size());
+          break;
+        }
         if (cmp_arg) {
           c.line("(eval (call void &\"mrbbc_str_new_cmp\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
                  num(static_cast<long long>(k.s.size())) + ") " + c.reg(x[0] - 1) + "))");
@@ -1420,17 +1432,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                        fgive ? &give : nullptr, sh.fitems);
         }
         if (site.op != ChrSite::kNone) {
-          const std::string none = c.fresh(), byte = c.fresh();
-          c.line("(let " + byte + " int (call int &\"" + (zero_idx ? "mrbbc_chr_at0" : "mrbbc_chr_at") + "\" " +
-                 c.reg(zero_idx ? x[1] : x[0]) + "))");
+          const std::string none = c.fresh();
+          const std::string byte = emit_chr_at(c, c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), false);
           c.line("(set " + site.var + " " + byte + ")");
           c.line("(let " + none + " bool (eq int " + site.var + " (const int -1)))");
           c.line("(if " + none + " (then");
         }
         if (!take.empty()) {
-          const std::string got = c.fresh(), has = c.fresh();
-          c.line("(let " + got + " int (call int &\"" + (zero_idx ? "mrbbc_chr_enc_at0" : "mrbbc_chr_enc_at") + "\" " +
-                 c.reg(zero_idx ? x[1] : x[0]) + "))");
+          const std::string has = c.fresh();
+          const std::string got = emit_chr_at(c, c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), true);
           c.line("(set " + take + " " + got + ")");
           c.line("(let " + has + " bool (ne int " + got + " (const int -1)))");
           c.line("(if " + has + " (then");

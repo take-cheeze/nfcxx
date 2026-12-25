@@ -1217,6 +1217,8 @@ typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) 
 /* and String#getbyte and bytesize (emit_str_getbyte) read an MStr's len and p at the same offsets */
 typedef char mrbbc_kind_of_string[GC_STR == 1 && MRBBC_STR == 4 ? 1 : -1];
 typedef char mrbbc_str_fields[offsetof(MStr, len) == 0 && offsetof(MStr, p) == 2 * sizeof(long) ? 1 : -1];
+/* and the bytes after them in place (emit_chr_at) */
+typedef char mrbbc_str_bytes[offsetof(MStr, enc) == 3 * sizeof(long) && offsetof(MStr, sub) == 3 * sizeof(long) + 1 ? 1 : -1];
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
 void mrbbc_flt_box(MV *dst, double d) { rc_fput(dst, flt_value(d)); }
@@ -2388,6 +2390,10 @@ int mrbbc_case_str(const MV *v, const char *p, long n) {
 
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
   if (is_str(lhs)) mrbbc_str_new_frozen(dst, p, n);
+  else mrbbc_str_new(dst, p, n);
+}
+void mrbbc_str_new_cmp_ic(MV *dst, const char *p, long n, const MV *lhs, MV *cell) {
+  if (is_str(lhs)) mrbbc_str_new_frozen_ic(dst, p, n, cell);
   else mrbbc_str_new(dst, p, n);
 }
 void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary) {

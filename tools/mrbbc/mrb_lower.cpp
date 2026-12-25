@@ -712,6 +712,9 @@ struct Shared {
   // constant arrays of literal symbols/strings (SETCONST/SETMCNST of ARRAY/ARRAY2) for resolving `CONST.each { |m| define_method(m) }`
   std::map<std::string, std::vector<std::string>> const_string_arrays;
   std::set<std::string> const_string_arrays_bad;
+  // the constants whose every assignment gives the same frozen String literal (FSTRING right before the SETCONST), and the others
+  std::map<std::string, std::string> const_strings;
+  std::set<std::string> const_strings_bad;
   // block ireps of `[...].each { |m| ... }` where the receiver array is a literal symbol/string array
   std::map<const mrb::Irep *, std::vector<std::string>> block_each_names;
   // define_method sites whose name uses a parameter of the enclosing method: resolved after collect() if all call sites pass literals
@@ -2026,6 +2029,45 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
   else store_int(c, dst, v);
   c.line("(goto " + done + ")");
   close_ifs(c, opened);
+}
+
+// The int register of mrbbc_chr_at(recv, idx) (idx empty: 0), or with enc of mrbbc_chr_enc_at: the byte of a String of no
+// program class at an Integer in range, or -1. The in-place tests decide as the runtime's do, so there is no call; a program
+// that is lowered for size (--compact) keeps the call.
+std::string emit_chr_at(Ctx &c, const std::string &recv, const std::string &idx, bool enc) {
+  const std::string got = c.fresh();
+  if (g_compact || !ary_index_inline()) {
+    c.line("(let " + got + " int (call int &\"" + (enc ? "mrbbc_chr_enc_at" : "mrbbc_chr_at") + (idx.empty() ? "0" : "") + "\" " + recv + "))");
+    return got;
+  }
+  c.line("(let " + got + " int (const int -1))");
+  int opened = 0;
+  const std::string p = open_if_kind(c, recv, kGcStr, kTagStr, opened);
+  auto field = [&](int at) {  // (MStr's enc and sub are the bytes after len, cap and p: mrbrt.c checks it)
+    const std::string fp = c.fresh(), f = c.fresh();
+    c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " " + num(3 * g_pointer_bytes + at) + "))");
+    c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+    return f;
+  };
+  const std::string core = c.fresh();
+  c.line("(let " + core + " bool (eq unsigned_char " + field(1) + " (const unsigned_char 0)))");
+  c.line("(if " + core + " (then");
+  ++opened;
+  const std::string i = idx.empty() ? "(const " + ary_ity() + " 0)" : open_if_index(c, idx, opened);
+  const std::string e = open_if_element(c, p, i, idx.empty(), opened, nullptr, "1"), b = c.fresh(), v = c.fresh();
+  c.line("(let " + b + " unsigned_char (load unsigned_char " + e + "))");
+  c.line("(let " + v + " int (iconv int " + b + "))");
+  if (enc) {
+    const std::string n = c.fresh(), hi = c.fresh(), all = c.fresh();
+    c.line("(let " + n + " int (iconv int " + field(0) + "))");
+    c.line("(let " + hi + " int (wmul int " + n + " (const int 256)))");
+    c.line("(let " + all + " int (or int " + v + " " + hi + "))");
+    c.line("(set " + got + " " + all + ")");
+  } else {
+    c.line("(set " + got + " " + v + ")");
+  }
+  close_ifs(c, opened);
+  return got;
 }
 
 // dst = recv.size (or length) when recv is an Array or a String (kinds 1 and 2, whose objects start with the length; a
@@ -5118,6 +5160,25 @@ bool literal_string_array(const Shared &sh, const mrb::Irep &irep, const std::ve
     return false;
   }
   return false;
+}
+
+std::set<std::size_t> landing_pcs(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns);
+// const_strings: the constant cname that insns[at] assigns
+void const_string_scan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at, const std::string &cname) {
+  const std::size_t j = before(insns, at);
+  bool ok = j < insns.size() && insns[j].op == mrb::OP_FSTRING && insns[at].op == mrb::OP_SETCONST && insns[j].args.at(0) == insns[at].args.at(0) &&
+            sh.const_strings_bad.count(cname) == 0;
+  if (ok) {
+    const mrb::Pool &k = pool_at(irep, insns[j].args.at(1), insns[j].pc);
+    const auto old = sh.const_strings.find(cname);
+    ok = k.kind == mrb::Pool::Kind::Str && (old == sh.const_strings.end() || old->second == k.s) &&
+         landing_pcs(irep, insns).count(insns[at].pc) == 0;  // (not one side of a `?:` or a ||=)
+    if (ok) sh.const_strings[cname] = k.s;
+  }
+  if (!ok) {
+    sh.const_strings.erase(cname);
+    sh.const_strings_bad.insert(cname);
+  }
 }
 
 // If `reg` at `idx` holds parameter `1 <= p <= req` of `irep` (tracing through MOVE with no intervening overwrite), returns `p`, else 0.

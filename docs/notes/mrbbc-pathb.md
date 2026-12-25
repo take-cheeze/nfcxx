@@ -2084,6 +2084,21 @@ it is off for 16-byte values and for 8-byte values on a 32-bit target.
 reads it (`chr_whens` follows the jumps, and refuses if another value of the register can get there). `when true` is not such
 a literal, as the register of a byte is `true`. The `GETIDX` of `case s[i]` is taken the same way, with no local.
 
+**The byte of a character in place** (`emit_chr_at`). CHR_EQ and CHR_LOCAL read the byte with the tests of `mrbbc_chr_at`
+written out: the kind of the object, its `sub` byte, a small Integer index, and the length. They decide everything the call
+decides, so there is no call behind them. A program lowered for size (`--compact`) keeps the call.
+
+**A character in a constant set** (CHR_SET, `const_string_reg`, `emit_chr_in`). `WS.include?(c)` of a byte is a bit test when `WS`
+is always one frozen String literal: every assignment of a constant of that name is a `SETCONST` right after an `FSTRING` of
+the same bytes, with no jump between them, and `const_resolve` finds the program's constant from there. The constant is still
+read, so one that is not set yet raises as before. The rule asks for the closed constants (`closed_world_consts`), so a
+`const_set`, `remove_const`, `const_get` or `const_missing` in the program turns it off, as `--no-closed-consts` and `--module`
+do. A literal that is not frozen can change, so it is left to `mrbbc_chr_include`.
+
+**The literal of a comparison** (STR_CMP_IC, `emit_str_cmp`). The literal of `x != "lit"` was looked up in the table of frozen
+literals at each evaluation. The site now keeps it in a cell, as FSTRING_IC does, and loads it when `x` is a String. Any other
+`x` gets a new String as before. This assumes nothing about the program, so `--module` has it too.
+
 **Joins that are only appended** (JOIN_OWN, `join_own`). `"(" + xs.map { ... }.join(" ") + ")"` and `"(#{xs.join(" ")})"` made
 the joined String to copy it once. When the append right after is the join's only reader, and its left operand is a String that
 nothing else holds (an interpolation's, or OWN_SUM's), `mrbbc_join_own` appends the pieces. It does so for an Array of plain
