@@ -1,5 +1,5 @@
-// Binary caches by curl: file://, http(s):// and s3://. An S3 bucket is a web server whose requests are signed (AWS Signature Version 4,
-// by curl's --aws-sigv4). The secret key goes to curl on its standard input only: it is in no argument, file, message or store path.
+// Binary caches: file://, http(s):// and s3://. An S3 bucket is a web server whose requests are signed (AWS Signature Version 4,
+// by libcurl). The secret key goes to the download process only (web.hpp): it is in no argument, file, message or store path.
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -9,12 +9,7 @@
 
 #include "remote.hpp"
 #include "storecmd.hpp"
-
-Str curlLine(const Str &option, const Str &value) {
-  for (unsigned char c : value)
-    if (c < 32) throw Error("invalid character in a URL or a credential");
-  return option + " = \"" + replaceAll(replaceAll(value, "\\", "\\\\"), "\"", "\\\"") + "\"\n";
-}
+#include "web.hpp"
 
 namespace {
 // --- credentials ---
@@ -109,36 +104,25 @@ WebCache s3Cache(const UriParts &u, StrMap *rest) {
   WebCache c;
   c.name = u.base, c.s3 = true;
   c.base = scheme + "://" + (path ? endpoint + "/" + bucket : bucket + "." + endpoint);
-  // a redirect is an error (another region's bucket, mostly): the session's token would go along to any server
-  c.args = {"--location", "--max-redirs", "0"};
   AwsKeys k = awsKeys(profile == "default" ? "" : profile);
   if (k.id.empty()) return c;   // a public bucket
   for (auto *s : {&k.id, &k.secret, &k.token})
     for (unsigned char x : *s)
       if (x <= 32 || x == 127 || (s == &k.id && x == ':')) throw Error("the AWS credentials for '" + u.base + "' have characters that none can have");
-  c.args.insert(c.args.end(), {"--aws-sigv4", "aws:amz:" + region + ":s3"});
-  c.config = curlLine("user", k.id + ":" + k.secret);
-  if (!k.token.empty()) c.config += curlLine("header", "x-amz-security-token: " + k.token);
+  c.sigv4 = "aws:amz:" + region + ":s3", c.user = k.id + ":" + k.secret;
+  if (!k.token.empty()) c.headers.push_back("x-amz-security-token: " + k.token);
   return c;
 }
 
-Strs curlFor(const WebCache &c, const Strs &more) {
-  Strs a{"curl", "--silent", "--show-error", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "120", "--user-agent", "nfcxx-nix",
-         "--proto", "=https,http,file"};
-  a.insert(a.end(), c.args.begin(), c.args.end());
-  a.insert(a.end(), more.begin(), more.end());
-  a.insert(a.end(), {"--config", "-"});
-  return a;
-}
 // what a server said: S3 has a code in its answer, which can also have parts of the request that are not to be shown
-Str said(const RunResult &r, const Str &body) {
+Str said(const WebCache &c, const WebAnswer &a, const Str &body) {
+  if (a.code) return a.error + (c.s3 && a.code == 47 ? ": it sends us to another place. Is 'region' right?" : "");
   std::smatch m;
   static const std::regex re("<Code>([A-Za-z0-9]{1,60})</Code>");
-  Str t = "HTTP status " + trim(r.out.substr(r.out.rfind('\n') + 1));
+  Str t = "HTTP status " + std::to_string(a.status);
   if (std::regex_search(body, m, re)) t += " " + m[1].str();
   return t;
 }
-bool webCode(const RunResult &r, const char *code) { return endsWith(trim(r.out), code); }
 }  // namespace
 
 WebCache webCache(const Str &uri, StrMap *rest) {
@@ -157,8 +141,6 @@ WebCache webCache(const Str &uri, StrMap *rest) {
       c.name = c.base;
       size_t s = c.name.find("://") + 3, at = c.name.substr(0, c.name.find('/', s)).rfind('@');
       if (at != Str::npos && at > s) c.name.erase(s, at + 1 - s);
-      c.args = {"--location"};
-      for (auto &x : curlLogin()) c.args.push_back(x);
     } else throw Error("the store '" + u.base + "' is not a binary cache");
     it = known.emplace(uri, std::make_pair(c, r)).first;
   }
@@ -170,19 +152,27 @@ WebCache webCache(const Str &uri, StrMap *rest) {
   return it->second.first;
 }
 
-static Str curlSaid(const WebCache &c, const RunResult &r) {
-  return trim(r.err) + (c.s3 && r.status == 47 ? ": it sends us to another place. Is 'region' right?" : "");
+WebReq webReq(const WebCache &c, const Str &url) {
+  WebReq r;
+  r.url = url, r.headers = c.headers, r.user = c.user, r.sigv4 = c.sigv4;
+  // a redirect of a bucket is an error (another region's, mostly): the session's token would go along to any server
+  if (c.s3) r.redirects = 0, r.atRedirects = true, r.netrc = false;
+  return r;
 }
 // S3 signs the encoded form of a name, whatever is sent
 static Str urlOf(const WebCache &c, const Str &name) { return c.base + "/" + (c.s3 ? percentEncode(name, "/") : name); }
 std::optional<Str> webGet(const WebCache &c, const Str &name) {
+  if (startsWith(c.base, "file://")) {
+    const Str f = percentDecode(c.base.substr(7)) + "/" + name;
+    return exists(f) ? std::optional<Str>(readFile(f)) : std::nullopt;
+  }
   TmpDir t;
-  RunOpts o;
-  o.input = c.config + curlLine("url", urlOf(c, name));
-  auto r = hostTry(curlFor(c, {"--retry", "3", "--output", hostPath(t.path + "/f"), "--max-filesize", "10485760", "--write-out", "%{http_code}"}), o);
-  Str body = exists(t.path + "/f") ? readFile(t.path + "/f") : "";
-  if (webCode(r, "404")) return {};
-  if (r.status || !webCode(r, "200")) throw Error("cannot read '" + name + "' of '" + c.name + "': " + (r.status ? curlSaid(c, r) : said(r, body)));
+  WebReq q = webReq(c, urlOf(c, name));
+  q.output = t.path + "/f", q.fail = false, q.maxSize = 10485760;
+  WebAnswer r = webRun(q);
+  Str body = exists(q.output) ? readFile(q.output) : "";
+  if (!r.code && r.status == 404) return {};
+  if (r.code || r.status != 200) throw Error("cannot read '" + name + "' of '" + c.name + "': " + said(c, r, body));
   return body;
 }
 void s3Check(const WebCache &c) {
@@ -199,32 +189,21 @@ void s3Check(const WebCache &c) {
 }
 StrSet webHas(const WebCache &c, const Strs &names) {
   StrSet have;
-  if (names.empty()) return have;
-  TmpDir t;
-  RunOpts o;
-  o.input = c.config;
-  for (auto &n : names) o.input += curlLine("url", urlOf(c, n)) + curlLine("output", hostPath(t.path + "/f"));
-  auto r = hostTry(curlFor(c, {"--head", "--parallel", "--parallel-max", "32", "--retry", "3", "--write-out",
-                               "%{http_code} %{exitcode} %{url}\\n"}), o);
-  size_t answers = 0;
-  for (auto &l : splitStr(r.out, '\n')) {
-    auto w = words(l);
-    if (w.size() != 3) continue;
-    if (w[0] == "200") have.insert(w[2].substr(c.base.size() + 1));
-    else if (w[0] != "404" && w[0] != "403")
-      throw Error("cannot ask '" + c.name + "' what it has: " + (w[0] == "000" ? trim(r.err) : "HTTP status " + w[0]));
-    answers++;
+  std::vector<WebReq> q;
+  for (auto &n : names) q.push_back(webReq(c, urlOf(c, n))), q.back().head = true, q.back().fail = false;
+  auto r = webRun(q);
+  for (size_t n = 0; n < names.size(); n++) {
+    if (r[n].code || (r[n].status != 200 && r[n].status != 404 && r[n].status != 403)) throw Error("cannot ask '" + c.name + "' what it has: " + said(c, r[n], ""));
+    if (r[n].status == 200) have.insert(names[n]);
   }
-  if (answers != names.size()) throw Error("cannot ask '" + c.name + "' what it has: " + trim(r.err));
   return have;
 }
 void webPut(const WebCache &c, const Str &name, const Str &file, const Str &type) {
   TmpDir t;
-  RunOpts o;
-  o.input = c.config + curlLine("url", urlOf(c, name)) + curlLine("upload-file", hostPath(file)) + curlLine("header", "Content-Type: " + type);
-  if (c.s3) o.input += curlLine("header", "x-amz-content-sha256: " + hashFile("sha256", file).hex());   // the signature is for these contents
-  auto r = hostTry(curlFor(c, {"--retry", "3", "--output", hostPath(t.path + "/f"), "--write-out", "%{http_code}"}), o);
-  Str body = exists(t.path + "/f") ? readFile(t.path + "/f") : "";
-  if (r.status || !(r.out.size() == 3 && r.out[0] == '2'))
-    throw Error("cannot write '" + name + "' to '" + c.name + "': " + (r.status ? curlSaid(c, r) : said(r, body)));
+  WebReq q = webReq(c, urlOf(c, name));
+  q.upload = file, q.output = t.path + "/f", q.fail = false, q.headers.push_back("Content-Type: " + type);
+  if (c.s3) q.headers.push_back("x-amz-content-sha256: " + hashFile("sha256", file).hex());   // the signature is for these contents
+  WebAnswer r = webRun(q);
+  Str body = exists(q.output) ? readFile(q.output) : "";
+  if (r.code || r.status / 100 != 2) throw Error("cannot write '" + name + "' to '" + c.name + "': " + said(c, r, body));
 }

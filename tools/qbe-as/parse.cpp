@@ -728,6 +728,20 @@ void Asm::directive(std::string_view d) {
 		refuse("directive not supported: " + str(d));
 	if (d.substr(0, 5) == ".cfi_")
 		return cfi_directive(d);
+	if (arch == Arch::RISCV64 && d == ".option") { // the vector extension, for all of the file
+		ws();
+		const bool named = name() == "arch";
+		if (named)
+			expect(',');
+		ws();
+		if (!named || strncmp(p, "+v", 2) || (p += 2, !at_end()))
+			refuse("option not supported");
+		for (const Section &s : sections)
+			if (s.said_arch)
+				refuse("an option behind code");
+		rvv = true;
+		return;
+	}
 	auto it = directives.find(d);
 	if (it == directives.end() && macro_directive(d))
 		return;

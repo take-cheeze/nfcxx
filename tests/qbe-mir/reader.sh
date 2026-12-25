@@ -2,7 +2,6 @@
 # qbemir's IL reader (tools/qbe-mir/il-parse.c; docs/notes/qbe-mir.md, "The reader"):
 #   - what it refuses, with its messages, and units taken after them (reader-host.c);
 #   - a volatile load is made exactly once, in its place, used or not, by MIR at each level and by sljit (vload-host.c);
-#   - scripts/setup-qbe-mir.sh names nothing of 3rd/qbe.
 #   tests/qbe-mir/reader.sh          build first: scripts/setup-qbe-mir.sh; QBEMIR_ARCH: tests/qbe-mir/arch.sh
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -26,5 +25,4 @@ check "messages, sljit" "$tmp/reader" --sljit
 for o in 0 1 2 3; do check "volatile loads, MIR -O$o" "$tmp/vload" -O $o; done
 check "volatile loads, MIR eager" "$tmp/vload" --eager
 check "volatile loads, sljit" "$tmp/vload" --sljit
-if grep -v '^#' "$root/scripts/setup-qbe-mir.sh" | grep -n '3rd/qbe'; then echo "FAIL setup-qbe-mir.sh uses 3rd/qbe"; fail=1; fi
 exit $fail

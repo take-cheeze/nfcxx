@@ -2,9 +2,6 @@
 	path = 3rd/edg
 	url = https://github.com/take-cheeze/edg-compiler
 	shallow = true
-[submodule "3rd/qbe"]
-	path = 3rd/qbe
-	url = https://github.com/take-cheeze/qbe
 [submodule "3rd/mruby-onig-regexp"]
 	path = 3rd/mruby-onig-regexp
 	url = https://github.com/take-cheeze/mruby-onig-regexp.git

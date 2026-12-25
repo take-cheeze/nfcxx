@@ -1,4 +1,4 @@
-# skip arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu (bsf is x86-64's; QBE has it by scripts/qbe-amd64.patch)
+# skip arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu (bsf is x86-64's)
 export
 function w $f(w %x, l %y) {
 @start

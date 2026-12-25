@@ -1581,6 +1581,27 @@ loop, a local made a String or `nil` in one branch, a block (called by `each`, l
 sets a captured local, rescue, retry, ensure with break, optional parameters and the small ranges' edges;
 `reginfo_types_nocomplex.rb` (with `--without-gem=complex`) a Float chain from a parameter and odd right operands.
 
+#### Type flow
+
+The register facts of one body stop at its parameters, its instance variables and what its calls give. `TYPE_FLOW`
+(`mrb_lower_type_flow.hpp`) carries them over the whole program: the kind of each required parameter from every send that may
+reach it, of each instance variable from every store in its class's family (nil too, unless every `initialize` sets it before
+self can be read), and of each method's result from its returns. It is a least fixpoint over all bodies, so a cycle of calls
+does not hide a kind. A send to a proved class then takes the method or the variable's slot with no class test
+(`PROVEN_ARM`).
+
+It is right only while the program's own code is all that calls its methods and stores its variables, so:
+
+- a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
+- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...), has
+  a `method_missing` or loads code has no type flow at all;
+- a program with natives has none either, unless it says what they do: `--native-names=FILE` (every name the natives call, and
+  `@name` for a variable they set), `--native-owners=FILE`, and `--type-flow-in=SCOPE` for each module or class whose instances
+  no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
+  never holds an object of those. The lowerer cannot check the last two. A wrong one is a miscompile.
+
+With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
+
 #### Methods specialized by argument types
 
 MMC generates each method once per tuple of argument types. mrbbc lowers each method once (`mrb_m<n>`), and inside that
@@ -2017,6 +2038,33 @@ program class or an Array, with bounds that are Integers or nil, it gives the sl
 other receiver or bound the Range is made and the ordinary code runs, so bounds of another class raise as before. A Range
 that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
 passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
+
+**Characters kept in a local** (CHR_LOCAL, `ChrLocals`). A scanner's `c = s[i]` is compared on every path and kept on few, so
+"does the String escape" has no useful yes or no. The String is made where it is needed instead. In a function with no catch
+table, for a local that no block reads or sets, an int variable of the function holds the byte and the String's encoding
+(`mrbbc_chr_enc_at`), or -1 when the register holds the local's value (another receiver or index, nil, or a String already
+made). While it holds a byte the register is `true`, which is what a jump on the local asks. The readers that the byte answers
+are CHR_EQ's (`==`, `!=`, `include?`), a jump, and a `case` whose `when`s are all literals. Every other instruction that may read
+the local makes the String first (`chr_make`) and sets the variable to -1, so all later readers share one object, as they would
+have. That is the scheme of the unboxed Float locals. A rule may lower an instruction together with the next ones and read their
+registers early, so the String is also made for the next two instructions of the same straight-line code, up to the one that
+writes the local. A local that nothing compares with one character is left alone.
+The rule needs the liveness of registers, which is computed only for values of a pointer's size (`flt_inline`), so
+it is off for 16-byte values and for 8-byte values on a 32-bit target.
+`case c` reads a copy of the local in a temporary. The copy gets a variable of its own when nothing but `when`s of literals
+reads it (`chr_whens` follows the jumps, and refuses if another value of the register can get there). `when true` is not such
+a literal, as the register of a byte is `true`. The `GETIDX` of `case s[i]` is taken the same way, with no local.
+
+**Joins that are only appended** (JOIN_OWN, `join_own`). `"(" + xs.map { ... }.join(" ") + ")"` and `"(#{xs.join(" ")})"` made
+the joined String to copy it once. When the append right after is the join's only reader, and its left operand is a String that
+nothing else holds (an interpolation's, or OWN_SUM's), `mrbbc_join_own` appends the pieces. It does so for an Array of plain
+Strings in the left operand's encoding. Anything else (an item with a `to_s`, a nested Array) joins as before, with nothing done
+first. The Array of the `map` is still made: an item that is not a String has its `to_s` called after the whole `map` ran.
+
+**Literals that are only an argument** (STR_ARG, `str_arg`). The literal of `s.start_with?("x")` or `xs.join(", ")` was a new
+String per call. The methods in `str_arg`'s table do not keep the argument, give it back or pass it to code of the program when
+the receiver is a String, or an Array for `join`, so for such a receiver `mrbbc_str_new_arg` gives the site's one frozen String. For any
+other receiver it makes a new one (`Array#index` and `count` call the items' `==` with the argument). A method belongs in the table only after reading its runtime code for those three things.
 
 **Strings that are only appended or added** (PIECE, `piece_next` in `lower_irep`). A String that only the next instruction
 reads, to append it or add it, is not made:
@@ -5280,6 +5328,8 @@ and integer fast paths:
   Float return's request, given flag and double (`mrbbc_fret_*`).
   - ENTER_INLINE writes the frame record (`frame_link_ir`; mrbrt.c checks the record's layout: a pointer-sized word a
     field) and takes the alias owner; every function's exit but an opened frame's unlinks it (`frame_unlink_ir`).
+  - With `--gc-split` and a runtime with `-DMRBBC_GC_SPLIT=1` it leaves out the four words that only a heap frame, an open
+    closure list or a rescue uses.
   - The check after a call (`emit_unwind_check`, an inline iterator's) loads the pending-exit flag.
   - An ivar cell's hit compares its epoch with `mrbbc_rt_ivar_epoch`. An epoch starts at 1 and only grows, so a zeroed
     cell fails that compare and needs no test of its own (its epoch pointer is null). A send cell's hit reads
@@ -5854,7 +5904,8 @@ singleton, `block in Owner`, `<main>` and `<class:Name>`, the owner being the cl
 frame's self). The frames are the collector's records (`gc_top`), which keep the file and the line of the last call
 (`pos_file`, `pos_line`); a call, an index, an operator or a constant read stores the line, and the lowering puts the
 frame's label (an index into the names that follow the file names in the module's blob, one empty name between them) above
-the file index in the same register, so no frame record grows. A raise (`raise_new`) copies the frames raw (`bt_capture`: no
+the file index in the same register, so no frame record grows. LINE_ONCE (`drop_same_lines`) leaves out a store of the
+word that the register holds already on every path. A raise (`raise_new`) copies the frames raw (`bt_capture`: no
 formatting, as most raises are rescued), and `uncaught_exit` prints the last copy. `MRBBC_BACKTRACE=1` prints the frames of
 every raise as it is raised, rescued or not, with `PROG: raised MESSAGE (CLASS)` before them. Without positions there is
 no per-frame data and nothing changes (the lower rterr tests read the last stderr line, which stays the error's). The

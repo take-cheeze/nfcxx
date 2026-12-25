@@ -9,7 +9,7 @@ result. Inline asm is assembled by `tools/qbe-as` in process, or a child `cc` (s
 ```
 scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, libqbemir.so, qbemir-run and libnfcxxld.so (MIR: the submodule 3rd/mir)
 build/qbe-mir/qbemir-run [-O N] [--eager] [--dump] [--time] [-l LIB]... [--driver X.c]... X.ssa... [-- ARGS]
-tests/qbe-mir/run.sh            # QBE's own tests (3rd/qbe/test), and tests/qbe-mir/il, through qbemir
+tests/qbe-mir/run.sh            # the tests of the IL (tests/il), and tests/qbe-mir/il, through qbemir
 tests/qbe-mir/reader.sh         # the IL reader's messages, and that a volatile load is made exactly once
 tests/qbe-mir/cases.sh          # tests/cases/*.cpp: nfcxx (Path B) -> pathb-ssa-build --il -> qbemir-run
 tests/qbe-mir/gdb-jit.sh        # gdb's backtraces and breakpoints in qbemir's code (skipped without gdb)
@@ -610,7 +610,7 @@ check that every function was sljit's.
 
 | | functions sljit takes, before | after |
 |---|---|---|
-| QBE's tests (`3rd/qbe/test`, `tests/qbe-mir/il`) | 160 of 233 | 233 of 233 |
+| QBE's tests (`tests/il`, `tests/qbe-mir/il`) | 160 of 233 | 233 of 233 |
 | Path B's cases (`cases.sh`: 83 programs; 88 with the frame address cases) | 143 of 501 | all |
 | `eh_libstdcxx_throw` | 1 of 83 | 83 of 83 |
 

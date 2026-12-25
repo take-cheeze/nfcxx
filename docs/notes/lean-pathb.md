@@ -3,7 +3,7 @@
 Status, 2026-11-30: working end to end. `tools/lean/lean_lower` lowers the v0 LCNF dump
 (`lean/LeanPathB/Export.lean` documents the format; the real `LCNF.Decl` walk lands there
 when a `lake` toolchain is available) to Path-B IR, through `scripts/pathb-qbe-emit.rb` +
-`3rd/qbe/qbe` + `cc`, and the tier (`leanrt_note_call`/`leanrt_tier_try` in
+`tools/pathb-cg` + `cc`, and the tier (`leanrt_note_call`/`leanrt_tier_try` in
 `tests/lean-pathb/runtime/leanrt.c`) specializes hot functions to cached C. Template:
 `tools/cpython/` + `docs/notes/cpython-pathb.md`.
 
@@ -12,7 +12,7 @@ when a `lake` toolchain is available) to Path-B IR, through `scripts/pathb-qbe-e
 ```
 .lcnf dump -> lean_lower > module.ir   # S-expr dump, see tools/lean/lean_lower.hpp
     -> IR text (producer "lean-lcnf-<toolchain>")
-    -> scripts/pathb-qbe-emit.rb -> QBE IL -> 3rd/qbe/qbe -> assembly
+    -> scripts/pathb-qbe-emit.rb -> QBE IL -> tools/pathb-cg -> assembly
     -> cc -rdynamic with tests/lean-pathb/runtime (leanrt.c helpers, driver.c prints `result`)
 ```
 
@@ -82,7 +82,7 @@ Each refusal names the construct; `tests/lean-pathb/lower/err/*.lcnf` holds one 
 
 ## Tests
 
-`tests/lean-pathb/lower/run.sh` (needs `ruby` + `3rd/qbe/qbe`; GMP when the headers are there):
+`tests/lean-pathb/lower/run.sh` (needs `ruby` + `tools/pathb-cg`; GMP when the headers are there):
 
 - `lower/*.lcnf`: exit 0 and stdout must equal the `.want` file.
 - `lower/rterr/*.lcnf`: exit 1, and the `.want` panic line must appear on stderr.

@@ -1,0 +1,1 @@
+- Path B: `--vectorize --avx2` on riscv64 (the V extension, RVV 1.0) is done by the code generator of our own as well, with all kinds of loops that x86-64 has, and `tools/qbe-as` assembles it (`.option arch, +v`). No target needs QBE any more.

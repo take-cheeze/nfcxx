@@ -92,6 +92,8 @@
 #                  inlined across translation units. -fno-lto undoes it. x86-64 and arm64 Linux, arm64 macOS. On the gcc backend it is gcc's -flto.
 #                  -fno-fat-lto-objects (NFCXX_LTO_SLIM=1): the object is the IR alone, about a tenth of the compile's
 #                  time, and only a link with -flto can use it. docs/notes/pathb-lto.md, tests/lto/run.sh.
+#                  Device code of .cu files, on both back ends: kernels can call __device__ functions of other files
+#                  (docs/notes/cuda-lto.md).
 #   -fborrowck: the local borrow checker beside each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
 #                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
 #                  default. -fborrowck-init also reports a local that some path to a read leaves uninitialized

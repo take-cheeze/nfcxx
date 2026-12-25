@@ -673,10 +673,10 @@ fi
 # The size-bound form (--no-ic --sym-ids --no-rt-direct --no-enter-inline): one call enters and binds a block, one takes a
 # pending return and leaves, an accessor is one call, and a Symbol goes with the [] or == it is loaded for. --int-inline-in keeps
 # the inline integer path in the methods it names (hot) and out of the others (cold). (The last two at value 4: the wider
-# layouts index an Array in place.)
+# layouts index an Array in place; cold gets Strings too, or TYPE_FLOW proves its operands small integers.)
 printf '%s\n' 'class C' '  attr_accessor :a' '  def hot(x, y) = x + y' '  def cold(x, y) = x + y' \
   '  def find(h) = h.each { |k, v| return v if k == :b }' '  def get(h) = h.dup[:b]' 'end' \
-  'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
+  'c = C.new' 'c.a = 1' '[c.a, c.hot(1, 2), c.cold(1, 2), c.cold("a", "b"), c.find({ a: 1, b: 2 }), c.get({ b: 3 })]' > "$work/small.rb"
 printf 'C#hot\n' > "$work/small.hot"
 if "$MRBC" -o "$work/small.rite" "$work/small.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --no-rt-direct --no-enter-inline --shared-dispatch \
@@ -966,6 +966,41 @@ for form in "chreq:3" "chreq_other:3" "chreq_aref:0" "chreq_eq:1" "chreq_dm:2" "
   fi
 done
 
+# CHR_LOCAL: `c = s[i]` of a local is tried as a byte (mrbbc_chr_enc_at) when some reader compares it with a character. Not when
+# nothing does, a block reads it, the body has a rescue, a core class has a [] of the program's, or with --module; a == of the
+# program's on String leaves the reader none (chr_local*.rb run such programs). The liveness of registers is known only
+# for values of a pointer's size (flt_inline), so there is no such local with any other.
+chrl_on=0
+[ "$VALUE" = "$POINTER" ] && chrl_on=2
+printf 'def o(s, i, l)\n  c = s[i]\n  l << c if c == "a"\n  l\nend\ndef w(s, i)\n  c = s[i]\n  case c\n  when "a" then 1\n  end\nend\ndef n(s, i)\n  c = s[i]\n  c.size\nend\ndef b(s, i)\n  c = s[i]\n  [1].map { c } if c == "a"\nend\ndef r(s, i)\n  c = s[i]\n  c == "a"\nrescue TypeError\n  c\nend\no("a", 0, []) && w("a", 0) && n("a", 0) && b("a", 0) && r("a", 0)\n' > "$work/chrl.rb"
+{ printf 'class Bag\n  def ==(o) = o\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_other.rb"
+{ printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_aref.rb"
+{ printf 'class String\n  def ==(o) = o\n  def ===(o) = o\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_eq.rb"
+for form in "chrl:$chrl_on" "chrl_other:$chrl_on" "chrl_aref:0" "chrl_eq:0" "chrl --module=100,100:0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/chrl.ir" || [ "$(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir")" != "${form#*:}" ]; then
+    echo "FAIL character local: ${form%%:*} tries $(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
+# JOIN_OWN and STR_ARG: a join that is only appended to a new String appends its pieces, and a literal that is only the argument
+# of a core method is the site's one String. Not a join that is kept or whose left operand is another value, not a literal that a
+# method not known to drop it takes, not when a core class has a method of the name, nor with --module.
+printf 'def i(x) = "<#{x.join(",")}>"\ndef a(x) = "<" + x.join + ">"\ndef k(x)\n  j = x.join\n  "<" + j\nend\ndef o(y, x) = y + x.join\ndef s(y) = y.start_with?("a")\ndef m(y) = y.concat("a")\ni([1]) + a([1]) + k([1]) + o("a", [1]) + s("a").to_s + m("".dup)\n' > "$work/jown.rb"
+{ printf 'class Bag\n  def join(s) = s\n  def start_with?(s) = s\nend\n'; cat "$work/jown.rb"; } > "$work/jown_other.rb"
+{ printf 'class Array\n  def join(s = 1) = "own"\nend\n'; cat "$work/jown.rb"; } > "$work/jown_join.rb"
+{ printf 'class String\n  alias start_with? <<\nend\n'; cat "$work/jown.rb"; } > "$work/jown_sw.rb"
+for form in "jown:2 2" "jown_other:2 2" "jown_join:0 1" "jown_sw:2 1" "jown --module=100,100:0 0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/jown.ir" ||
+    got="$(grep -c '&"mrbbc_join_own" ' "$work/jown.ir") $(grep -c '&"mrbbc_str_new_arg" ' "$work/jown.ir")" &&
+    [ "$got" != "${form#*:}" ]; then
+    echo "FAIL join and literal arguments: ${form%%:*} has [$got], expected [${form#*:}]"
+    fail=1
+  fi
+done
+
 # RANGE_INDEX: s[a..b] is tried without its Range (mrbbc_slice_at); a def or alias of [] in a core class and --module keep the
 # Range, and so does a Range that a local holds (range_index*.rb run such programs).
 printf 'def i(s, a, b) = s[a..b]\ndef e(s, a) = s[a...-1]\ndef v(s, a)\n  r = a..2\n  s[r]\nend\ni("abc", 0, 1) + e("abc", 0) + v("abc", 0)\n' > "$work/rngix.rb"
@@ -1136,6 +1171,54 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ include_nested_ambiguous == $MRBBC_LOWER
     echo "FAIL include_nested_ambiguous: $on sends bound direct (0 expected: M is defined twice, the include is refused)"
     fail=1
   fi
+fi
+
+# --type-flow-in: a program with a native has no type flow until it names the scopes no native touches, and a module that is not
+# --type-flow-apart may hand anything to a class it takes from a variable (Away::H's o.new).
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_in == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/type_flow_in.rb" <<'RUBY'
+module In
+  class Pt
+    def tag = 1
+  end
+  class H
+    def initialize(p) = @p = p
+    def go = @p.tag
+  end
+  def self.run = H.new(Pt.new).go
+end
+module Away
+  class Z
+    def tag = 2
+  end
+  class H
+    def go(o) = o.new(Z.new)
+  end
+  class Q < In::Pt
+  end
+end
+host
+In.run
+RUBY
+  echo host > "$work/type_flow_in.names"
+  echo Host > "$work/type_flow_in.owners"
+  mrbc -o "$work/type_flow_in.rite" "$work/type_flow_in.rb" > /dev/null 2>&1
+  named="--native-names=$work/type_flow_in.names --native-owners=$work/type_flow_in.owners"
+  while read -r want opts; do
+    # shellcheck disable=SC2086
+    got=$("$work/lower" --value="$VALUE" --native-method=host $opts --report-facts "$work/type_flow_in.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+    if [ "$got" != "$want" ]; then
+      echo "FAIL type_flow_in $opts: the receiver is '$got' ('$want' expected)"
+      fail=1
+    fi
+  done <<TABLE
+none
+none $named
+none $named --type-flow-in=In
+instx:In::Pt $named --type-flow-in=In --type-flow-apart=Away
+none $named --type-flow-in=In --type-flow-apart=Away --no-type-flow
+none --type-flow-in=In --type-flow-apart=Away
+TABLE
 fi
 
 # --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's

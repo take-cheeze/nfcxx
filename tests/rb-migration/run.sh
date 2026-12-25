@@ -31,7 +31,7 @@ stubs_in() {
 setup() {
   local name=$1 sb=$2
   mkdir -p "$sb/scripts" "$sb/bin" "$sb/work" "$sb/tmp" "$sb/build" "$sb/tests/sycl" "$sb/lib/sycl/include" \
-    "$sb/lib/sycl-ggml/stubs" "$sb/3rd/edg/src" "$sb/build/edg-base" "$sb/build/edg/bin" "$sb/build/qbe"
+    "$sb/lib/sycl-ggml/stubs" "$sb/3rd/edg/src" "$sb/build/edg-base" "$sb/build/edg/bin"
   stubs_in "$sb/bin" clang file mktemp cp git ninja ld64.lld spirv-val fakeruby fakecxx
   stubs_in "$sb" nfcxx nfcc
   stubs_in "$sb/scripts" pathb-dump pathb-ir-opt.rb pathb-ssa.rb pathb-egraph.rb pathb-ssa-structurize.rb \
@@ -54,8 +54,6 @@ setup() {
       mkdir -p "$sb/work/q/build"
       stubs_in "$sb/work/q" configure
       stubs_in "$sb/work/q/build" qemu-system-riscv32 ;;
-    selfhost-cpfe)
-      stubs_in "$sb/build/qbe" qbe ;;
     cross-macos-link)
       mkdir -p "$sb/build/macos-rt"
       : > "$sb/build/macos-rt/libnfcxx-darwin-rt.a"; : > "$sb/build/macos-rt/libC-darwin.a"
@@ -74,7 +72,7 @@ setup() {
       : > "$sb/lib/sycl-ggml/stubs/b.cpp" ;;
   esac
   # the qemu and configure stubs of mcu-qemu are executed by the script; the tree is ready for the case
-  chmod +x "$sb"/bin/* "$sb"/scripts/* "$sb/build/edg/bin/cpfe" "$sb/build/qbe/qbe" 2>/dev/null
+  chmod +x "$sb"/bin/* "$sb"/scripts/* "$sb/build/edg/bin/cpfe" 2>/dev/null
   [ "$name" != mcu-qemu ] || chmod +x "$sb/work/q/configure" "$sb/work/q/build/qemu-system-riscv32"
   # the stub's directory tree for the Ruby run: the port's scripts directory holds the port
   :

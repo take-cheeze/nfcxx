@@ -1,0 +1,1 @@
+mrbbc: the kinds of parameters, instance variables and results are inferred over the whole program, and a send to a proved class takes the method or the variable's slot with no class test. A program with natives asks for it with `--native-names`, `--native-owners` and `--type-flow-in` (`--type-flow-apart`); `--no-type-flow` turns it off.

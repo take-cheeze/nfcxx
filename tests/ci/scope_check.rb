@@ -50,8 +50,8 @@ end
   end
 end
 
-%w[scripts/pathb-qbe-emit.rb scripts/new-helper be/a.cpp 3rd/edg 3rd/qbe
-   nfcxx nfcc/driver.c lib/new.c tests/run.sh tests/pathb-ir/a.ir tests/cases/a.cpp
+%w[scripts/pathb-qbe-emit.rb scripts/new-helper be/a.cpp 3rd/edg
+   nfcxx nfcc/driver.c lib/new.c tests/run.sh tests/pathb-ir/a.ir tests/il/a.ssa tests/cases/a.cpp
    tests/mruby/a.sh .github/actions/toolchain/action.yml
    .github/workflows/ci.yml .github/ci-test-matrix.yml].each do |path|
   check.call("Path B dependency: #{path}") do
@@ -149,7 +149,7 @@ end
 
 # macOS: a pull request runs its suites only for what is particular to macOS; everything else that has the general suites has them.
 macos = ->(event, paths, full = true, lines = []) { CiScope.macos?(event, paths, full) { lines } }
-%w[3rd/edg 3rd/qbe scripts/setup-qbe.sh scripts/qbe-amd64.patch scripts/nfcxx-host-libs.rb scripts/pathb-ldrt.rb
+%w[3rd/edg scripts/setup-edg.sh scripts/nfcxx-host-libs.rb scripts/pathb-ldrt.rb
    be/nfcxx_ldrt.c nfcxx tests/run.sh tests/lib/run.sh tests/c/a.c
    tools/pathb-cg/a64-isel.cpp tests/pathb-cg/apple/abi.cpp
    3rd/mir scripts/setup-qbe-mir.sh tools/qbe-mir/qbemir.c tools/qbe-mir/qbemir-aarch64.c tests/qbe-mir/smoke.sh].each do |path|
@@ -298,7 +298,7 @@ mrustc_other = %w[scripts/setup-mrbbc-scripts.sh scripts/setup-mrbbc-scripts.rb 
 check.call('the mrustc scripts name repository paths') { mrustc_read.length > 20 }
 mrustc_missing = mrustc_read.reject(&mrustc_matches) - mrustc_other
 check.call("the mrustc filter covers what the route runs (#{mrustc_missing.join(' ')})") { mrustc_missing.empty? }
-%w[tests/mrustc/speed.rs tests/mrustc/bench/hash.rs scripts/mrustc-instances.patch scripts/pathb-ssa-build 3rd/qbe
+%w[tests/mrustc/speed.rs tests/mrustc/bench/hash.rs scripts/mrustc-instances.patch scripts/pathb-ssa-build
    scripts/ci/trim-mrustc.sh .github/workflows/ci.yml].each do |path|
   check.call("the mrustc filter covers #{path}") { mrustc_matches.call(path) }
 end

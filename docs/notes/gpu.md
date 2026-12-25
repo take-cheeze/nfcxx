@@ -108,14 +108,28 @@ placeholders, and each device module is registered with the runtime.
   input over up to 1024 blocks: a reduction per block, a scan of the totals, the output pass; the sort takes 4 bits a
   pass. `DeviceSelect::If`'s predicate is the program's type, so its shim (`cub/device/device_select.cuh`) is inlined
   into the unit. `tests/cuda/intrinsics/cub_device_int.cu`.
-- **InstantGS's kernels** ([jonggul2/InstantGS](https://github.com/jonggul2/InstantGS), 13 `.cu` files): 12 compile
-  through ptxas (sm_80); **none has run on a GPU yet**, nor have the tests added for them (`intrinsics/device_forms.cu`,
-  `half2_cmp.cu`, `cub_device_int.cu`). `radix_sort.cu` is refused: it instantiates CUB's internal onesweep agents.
+- **InstantGS's kernels** ([jonggul2/InstantGS](https://github.com/jonggul2/InstantGS), 14 `.cu` files with
+  the viewer's): 13 compile, and **training runs with them** on an RTX 5050 (sm_120, `--backend=gcc`), with nvcc's object for
+  `radix_sort.cu`, which is refused: it instantiates CUB's internal onesweep agents. The viewer has not been run.
+
+  | scene | kernels | Gaussians | training | PSNR | SSIM |
+  | --- | --- | --- | --- | --- | --- |
+  | db/playroom | nvcc 12.9 | 678,756 | 1.6 s | 30.82 | 0.913 |
+  | db/playroom | nfcxx | 679,012 | 42.9 s | 30.85 | 0.913 |
+  | tandt/truck | nvcc 12.9 | 980,756 | 3.4 s | 25.39 | 0.890 |
+  | tandt/truck | nfcxx | 987,008 | 85.8 s | 25.36 | 0.889 |
+
+  The time is in three files (playroom with one file from nfcxx and the rest from nvcc): `forward.cu` 32.1 s, `backward.cu`
+  7.3 s, `storage_kernels.cu` 5.4 s. Why is not known yet.
+  InstantGS launches through a header that its host `.cpp` files include too, compiled by another compiler: their
+  `cudaLaunchKernel`, `cudaGraphAddKernelNode`, `cudaGraphExecKernelNodeSetParams`, `cudaFuncGetAttributes` and
+  `cudaOccupancyMaxActiveBlocksPerMultiprocessor` get a host function's address, which the runtime does not know. The link
+  needed `-Wl,--wrap` of the five, with functions that look the kernel up in nfcxx's table; the driver does not do this.
   What it took:
   - A kernel in a namespace, or one that shares its name with another function, is `extern "C" __nfcxx_k_<ns>_<name>` in
     the device unit. An anonymous namespace is an inline one there.
-  - A `__constant__` or `__device__` variable that the host writes is a `.visible` symbol with a name of its unit; the
-    host copy registers it, so `cudaMemcpyToSymbol` finds it.
+  - A `__constant__` or `__device__` variable that the host writes is a `.visible` symbol, which `cudaMemcpyToSymbol`
+    finds (`docs/notes/cuda-lto.md`, "Device variables").
   - Kernel template arguments that need the compiler (a `decltype`, a constant's member) take the two-pass route: the
     host object's symbols name the instances. The host copy has no kernel or device-only bodies, as nvcc's has none.
   - The front end prints every inline asm of a device unit as `ptx-asm`, and a bit-field access as shifts and masks
@@ -573,6 +587,8 @@ search does not cover the weak outcomes the paper's model admits. The paper's or
 Not done: scalar returns still use `.func (.reg .bNN %rv)` where nvcc uses `.param func_retval0`, so calls across nvcc-compiled
 PTX do not match at the ABI level (struct returns follow nvcc). The emitter still refuses the constructs named above (exit 3),
 and the interpreter has no floating point. Plain `<<<>>>` launches are parsed by EDG (`--cuda`; see "Launch path").
+
+Device code that spans several `.cu` files (`-flto`): `docs/notes/cuda-lto.md`.
 
 ## Kernel name obfuscation
 

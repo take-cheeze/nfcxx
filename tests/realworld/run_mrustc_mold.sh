@@ -5,7 +5,7 @@
 # that prints the expected output. Needs scripts/setup-mrustc.sh, cargo (cargo vendor) and network access; a cold run
 # takes about an hour on 4 cores (mold's two crates are most of it). docs/notes/mrustc-frontend.md, "mold 3".
 # With --pipeline, mold is then built again with every crate through nfcxx's pipeline (scripts/mrustc-nfcc.sh, cproc
-# and QBE, the inline asm outlined; about 7 minutes more, needs scripts/setup-qbe.sh),
+# and QBE, the inline asm outlined; about 7 minutes more, needs tools/pathb-cg),
 # and that binary must link the same program, and a C program with compressed debug sections (zlib, zstd).
 #   tests/realworld/run_mrustc_mold.sh [--pipeline]
 set -euo pipefail

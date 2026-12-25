@@ -24,7 +24,7 @@ or Gleam, and it does not specialize an interpreter.
 | Piece | Where it comes from |
 | --- | --- |
 | Parsing, types, pattern-match compilation, optimization, `.beam` files | `erlc`, `elixirc`, `gleam build --target erlang` (which writes `.erl` and calls `erlc`) |
-| IR, QBE IL, assembly | Path B (`scripts/pathb-qbe-emit.rb`, `3rd/qbe`); `ocamlbc` needed no emitter change |
+| IR, QBE IL, assembly | Path B (`scripts/pathb-qbe-emit.rb`, QBE); `ocamlbc` needed no emitter change |
 | Terms, GC, BIFs, scheduler, ports, ets, binaries, the `.beam` loader | OTP's erts, built from a pinned release (OTP-29.2 in the spike), with two small patches |
 | Chunk reader, instruction decoding, lowering to IR, region table, driver | **new** (`tools/beambc`, `scripts/nfcxx-beam.rb`) |
 | Runtime glue: attaching lowered functions to loaded modules, resume stubs, yields | **new** (`tools/beambc/runtime/`; the spike's `beambc_probe.c` is the first sketch) |

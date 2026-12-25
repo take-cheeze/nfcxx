@@ -36,6 +36,7 @@ struct R64Emit : Emit {
   void threei(const char *s, int d, int a, int64_t v) { op(s), r(d), comma(), r(a), comma(), n(v), nl(); }
   void move(int d, int s, int size) {
     if (d == s) return;
+    if (size == 16) return op("vmv1r.v"), v(d), comma(), v(s), nl();
     two(isfreg(d - 1) ? size == 8 ? "fmv.d" : "fmv.s" : "mv", d, s);
   }
   void number(int d, int64_t v) { op("li"), r(d), comma(), n(v), nl(); }
@@ -127,6 +128,141 @@ struct R64Emit : Emit {
     if (cfi && state && whole) t("\t.cfi_restore_state\n");
   }
 
+  // ---- vectors: of 16 bytes at most, in the first ones of a v register, whatever its length is
+
+  void v(int g) { o += 'v', n(g - 1 - FP0); }
+  static constexpr int V0 = FP0 + 1, V1 = FP0 + 2;   // the mask, and what is this file's own
+  int vlanes = 0, vsew = 0;      // what vsetivli was last told here, or 0
+  bool vkeep = false;            // the lanes without a mask bit stay
+  void lanes(int many, int bytes, bool keep = false) {
+    if (vlanes == many && vsew == bytes && vkeep == keep) return;
+    vlanes = many, vsew = bytes, vkeep = keep;
+    const int part = 16 / (many * bytes);
+    t("\tvsetivli\tzero, "), n(many), t(", e"), n(8 * bytes), t(part == 1 ? ", m1, ta, " : part == 2 ? ", mf2, ta, " : part == 4 ? ", mf4, ta, " : ", mf8, ta, "), t(keep ? "mu\n" : "ma\n");
+  }
+  void vloads(int many, int bytes) {   // (a load or store says how large its elements are)
+    if (vlanes != many) lanes(many, bytes);
+  }
+  int vaddress(const Mem &m) {   // in a register
+    if (m.fcon >= 0 || m.sym >= 0) {
+      t("\tlla\tt6, "), symbol(m), nl();
+      return T6 + 1;
+    }
+    At a = at(m);
+    if (!a.disp) return a.base;
+    sum(T6 + 1, a.base, a.disp);
+    return T6 + 1;
+  }
+  void vaccess(const char *s, int g, const Mem &m, int size, int bytes) {
+    if (!bytes) bytes = 8;
+    int x = vaddress(m);
+    vloads(size / bytes, bytes);
+    t(s), n(8 * bytes), t(".v\t"), v(g), t(", ("), r(x), t(")\n");
+  }
+  void vop(const char *s, int d, int a, int b) { op(s), v(d), comma(), v(a), comma(), v(b), nl(); }
+  void vopi(const char *s, int d, int a, int64_t k) { op(s), v(d), comma(), v(a), comma(), n(k), nl(); }
+  void vone(const char *s, int d, int a) { op(s), v(d), comma(), v(a), nl(); }
+  void vector(const MIns &i) {
+    const int cls = i.size, bytes = cls == LaneB ? 1 : cls == LaneH ? 2 : cls == W || cls == S ? 4 : 8, many = i.mod ? i.mod : 16 / bytes;
+    const bool fp = cls == S || cls == D;
+    const int d = i.d, a = i.a, b = i.b;
+    // the lanes of d are ones where v0 has a bit
+    auto ones = [&] { op("vmv.v.i"), v(d), t(", 0\n"), op("vmerge.vim"), v(d), comma(), v(d), t(", -1, v0\n"); };
+    // d must not be a register that the instruction reads
+    auto apart = [&](const char *s) { vone(s, d == a ? V1 : d, a), move(d, d == a ? V1 : d, 16); };
+    switch (i.cc) {
+      case VMaskload: case VMaskstore: {
+        const int size = i.size;
+        const int x = vaddress(i.mem);
+        const bool load = i.cc == VMaskload;
+        if (i.sign) {
+          vloads(i.mod, size);
+          t(load ? "\tvlse" : "\tvsse"), n(8 * size), t(".v\t"), v(load ? d : a), t(", ("), r(x), t("), "), r(load ? a : b);
+          return nl();
+        }
+        lanes(i.mod, size, load);
+        vopi("vmsne.vi", V0, load ? a : b, 0);
+        if (load) op("vmv.v.i"), v(d), t(", 0\n");
+        t(load ? "\tvle" : "\tvse"), n(8 * size), t(".v\t"), v(load ? d : a), t(", ("), r(x), t("), v0.t\n");
+        return;
+      }
+      case VConst: {
+        const int64_t k = i.imm;
+        const bool w = (int32_t)k == k >> 32, h = w && (int16_t)k == (int32_t)k >> 16, q = h && (int8_t)k == (int16_t)k >> 8;
+        const int64_t x = q ? (int8_t)k : h ? (int16_t)k : w ? (int32_t)k : k;
+        lanes(q ? 16 : h ? 8 : w ? 4 : 2, q ? 1 : h ? 2 : w ? 4 : 8);
+        if (x >= -16 && x < 16) return op("vmv.v.i"), v(d), comma(), n(x), nl();
+        number(T6 + 1, x);
+        return op("vmv.v.x"), v(d), t(", t6\n");
+      }
+      case VLow:
+        if (vsew != bytes || !vlanes) lanes(many, bytes);
+        return op(fp ? "vfmv.f.s" : "vmv.x.s"), r(d), comma(), v(a), nl();
+    }
+    lanes(many, bytes);
+    switch (i.cc) {
+      case VBcast: return op(fp ? "vfmv.v.f" : "vmv.v.x"), v(d), comma(), r(a), nl();
+      case VAdd: return vop(fp ? "vfadd.vv" : "vadd.vv", d, a, b);
+      case VSub: return vop(fp ? "vfsub.vv" : "vsub.vv", d, a, b);
+      case VMul: case VMull: return vop(fp ? "vfmul.vv" : "vmul.vv", d, a, b);
+      case VDiv: return vop("vfdiv.vv", d, a, b);
+      case VAnd: return vop("vand.vv", d, a, b);
+      case VOr: return vop("vor.vv", d, a, b);
+      case VXor: return vop("vxor.vv", d, a, b);
+      case VAndn: return vopi("vxor.vi", V1, a, -1), vop("vand.vv", d, V1, b);
+      case VShl: case VShr: case VSar: {
+        const char *s = i.cc == VShl ? "vsll" : i.cc == VShr ? "vsrl" : "vsra";
+        if (i.imm < 32) return op(s, ".vi"), v(d), comma(), v(a), comma(), n(i.imm), nl();
+        number(T6 + 1, i.imm);
+        return op(s, ".vx"), v(d), comma(), v(a), t(", t6\n");
+      }
+      case VEq: return vop("vmseq.vv", V0, a, b), ones();
+      case VGt: return vop(i.imm ? "vmsltu.vv" : "vmslt.vv", V0, b, a), ones();
+      case VCmpf:
+        switch (i.imm) {
+          case 0: vop("vmfeq.vv", V0, a, b); break;
+          case 1: vop("vmflt.vv", V0, a, b); break;
+          case 2: vop("vmfle.vv", V0, a, b); break;
+          case 4: vop("vmfne.vv", V0, a, b); break;
+          default: {   // (3: one of them is no number; 7: both are)
+            const char *s = i.imm == 3 ? "vmfne.vv" : "vmfeq.vv";
+            vop(s, V0, a, a), vop(s, V1, b, b), op(i.imm == 3 ? "vmor.mm" : "vmand.mm"), t("v0, v0, v1\n");
+          }
+        }
+        return ones();
+      case VMinmax: {
+        static const char *const S[] = {"vmax.vv", "vmin.vv", "vmaxu.vv", "vminu.vv"};
+        return vop(S[i.imm], d, a, b);
+      }
+      case VMovx: {
+        const int by = bytes / (int)(i.imm & 15);
+        return apart(i.imm & 16 ? by == 2 ? "vsext.vf2" : "vsext.vf4" : by == 2 ? "vzext.vf2" : "vzext.vf4");
+      }
+      case VNarrow: return vopi("vnsrl.wi", d, a, 0);
+      case VTurn: {
+        const bool safe = d != a;
+        op("vid.v"), t("v1\n"), op("vrsub.vi"), t("v1, v1, "), n(many - 1), nl();
+        vop("vrgather.vv", safe ? d : V0, a, V1);
+        return move(d, safe ? d : V0, 16);
+      }
+      case VSlide: return vopi("vslidedown.vi", d, a, i.imm);
+      case VCvt: {
+        // (the lanes are those of the narrower side)
+        const int from = (int)i.imm & 15;
+        lanes(i.mod ? i.mod : from == 1 || from == 3 ? 4 : 2, 4);
+        switch (from) {
+          case 0: return apart("vfwcvt.f.x.v");
+          case 1: return vone("vfcvt.f.x.v", d, a);
+          case 2: return vone("vfncvt.rtz.x.f.w", d, a);
+          case 3: return vone("vfcvt.rtz.x.f.v", d, a);
+          case 4: return apart("vfwcvt.f.f.v");
+          case 5: return vone("vfncvt.f.f.w", d, a);
+        }
+      }
+    }
+    throw Error{"a vector operation"};
+  }
+
   void set(const MIns &i) {   // d = the comparison: it is written last, or after the last read of a and b
     int d = i.d, a = i.a, b = i.b;
     if (i.afp) {
@@ -200,8 +336,13 @@ struct R64Emit : Emit {
         op("addi"), r(i.d), comma(), r(i.d), t(", %tprel_lo("), symbol(a), t(")\n");
         return;
       }
-      case MLoad: return load(i.d, i.mem, i.size, i.sign, i.sz);
-      case MStore: return store(i.hasimm ? 0 : i.a, i.mem, i.size);
+      case MVec: return vector(i);
+      case MLoad:
+        if (i.sz == 16) return vaccess("\tvle", i.d, i.mem, i.size, i.mod);
+        return load(i.d, i.mem, i.size, i.sign, i.sz);
+      case MStore:
+        if (i.sz == 16) return vaccess("\tvse", i.a, i.mem, i.size, i.mod);
+        return store(i.hasimm ? 0 : i.a, i.mem, i.size);
       case MAdd:
         if (i.hasimm) return sum(i.d, i.a, i.imm, i.sz);
         return three(i.sz == 4 ? "addw" : "add", i.d, i.a, i.b);
@@ -273,6 +414,7 @@ struct R64Emit : Emit {
           }
           if (s == "__pathb_frameaddr") return sum(A0 + 1, base, whole);
         }
+        vlanes = 0;
         bool site = eh && callsite(c.eh, pad);
         if (c.sym >= 0) op(c.tail ? "tail" : "call"), o += m.syms[c.sym];
         else t(c.tail ? "\tjr\tt4" : "\tjalr\tt4");
@@ -437,6 +579,7 @@ struct R64Emit : Emit {
       }
       if (b.pad >= 0) mark("p", k), t(":\n");
       pad = b.eh;
+      vlanes = 0;
       bool last = next < 0;
       const MIns *c = nullptr;   // the comparison of the jump
       for (const MIns &x : b.ins) {

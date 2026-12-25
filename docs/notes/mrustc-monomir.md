@@ -172,7 +172,7 @@ A switch immediately following a known enum move can jump to the selected arm.
 Branches on a freshly negated boolean can swap successors while keeping the
 assignment for later uses. For nonzero `u64` and 64-bit `usize` trailing-zero
 counts, the driver probes the selected code generator for the nonzero bit scan
-`xbsf`. QBE has it (`scripts/qbe-amd64.patch`), `tools/pathb-cg` does not yet. Without it, and for other targets, they isolate the low bit and index
+`xbsf`, which `tools/pathb-cg` has for x86-64. Without it, and for other targets, they isolate the low bit and index
 a 64-byte de Bruijn table.
 In this fallback, when a count is cast to `usize` and divided by eight, a separate table returns
 the byte index directly. This requires single-use temporaries and a single

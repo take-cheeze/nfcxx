@@ -190,6 +190,7 @@ struct Asm {
 	std::unordered_map<int64_t, std::pair<Sym *, Sym *>> numbered; // 1: the last definition, and the next one
 	std::unordered_map<int64_t, int> numbered_count;
 	bool gnu_osabi = false;
+	bool rvv = false; // riscv64: `.option arch, +v`, before all code
 	bool names_csr = false; // riscv64: gas then notes the version of the privileged specification
 	std::vector<std::string_view> file_syms;
 
@@ -363,7 +364,7 @@ bool arm64_field(uint8_t type, int64_t x, uint8_t *p);
 uint32_t arm64_reloc(uint8_t type); // the ELF relocation of an RType
 int arm64_dwarf_register(std::string_view name); // or -1
 
-const char *riscv_arch(bool rvc);
+const char *riscv_arch(bool rvc, bool rvv);
 uint32_t riscv_reloc(uint8_t type);
 int riscv_dwarf_register(std::string_view n); // -1: none
 bool riscv_relaxable(uint8_t type); // the linker may change the instruction

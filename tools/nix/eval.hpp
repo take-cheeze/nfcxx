@@ -312,12 +312,17 @@ Str printName(const Str &s);   // of an attribute, quoted where it must be
 Str printValue(Value &v, int depth = 1000, bool drvAsPath = true);
 Str printName(const Str &s);   // an attribute name, quoted if it has to be
 Json toJson(Value &v, CtxSet &ctx, Pos p, bool copy = true);
+// as builtins.toXML gives it. Without DEEP, what is not evaluated is shown so; PLACES: with the places in the source
+Str toXmlText(Value &v, CtxSet &ctx, Pos p, bool deep, bool places);
 void jsonToValue(const Json &j, Value &v);
 void tomlToValue(const Str &text, Value &v);
 void addPrimOp(AttrsBuilder &b, const Str &name, int arity, std::function<void(Value **, Pos, Value &)> fn);
 void makeBuiltins();
 Value &builtinsValue();
 extern std::function<void(const StrSet &wanted)> buildPaths;   // "drv!out" or paths; set by build.cpp
+int compareVersions(std::string_view a, std::string_view b);   // of packages: -1, 0 or 1
+std::pair<Str, Str> splitName(const Str &s);                    // "NAME-1.2" into its name and version
+Str xmlAttr(std::string_view s);                                // in quotes
 Str locateFile(const Str &path);                                // a directory stands for its default.nix
 const Str *virtualFile(const Str &path);                        // <nix/...>
 inline constexpr size_t evalStackSize = (size_t)4 << 30;

@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/pathb-cg for arm64 and riscv64 Linux: QBE's tests and those in cases/, random functions (fuzz.rb) whose results have to be those
+# tools/pathb-cg for arm64 and riscv64 Linux: the tests of the IL (tests/il) and those in cases/, random functions (fuzz.rb) whose results have to be those
 # of the C++ that il-c.rb makes of them, random signatures (abi.rb) whose callers and callees are the C compiler's too, jump tables, and the
 # stack guard. On that machine, or on x86-64 with its cross compiler (aarch64-linux-gnu-gcc, riscv64-linux-gnu-gcc) and qemu.
 # arm64_apple and amd64_apple are macOS: there, or on Linux as that processor is, with clang besides (apple-cc.rb).
@@ -62,27 +62,50 @@ result() { # NAME LOG: ok when the log has no line that starts with FAIL
   if grep -q '^FAIL' "$2"; then grep -A12 '^FAIL' "$2" | head -40; echo "FAIL $arch $1"; fail=1
   else echo "ok $arch $1: $(grep -c '^ok' "$2") pass"; fi
 }
-export arch repo work cg cc cxx run
+# riscv64 with -Y: the V extension, with registers of 16 bytes and longer ones
+vector=
+if [ "$arch" = rv64 ]; then
+  if [ -n "$run" ]; then for n in 128 256; do vector="$vector$run -cpu rv64,v=true,vext_spec=v1.0,vlen=$n;"; done
+  elif grep -q '^isa.*rv64[a-z]*v' /proc/cpuinfo; then vector="env;"
+  else echo "skipped: loops of vectors (needs the V extension)"; fi
+fi
+export arch repo work cg cc cxx run vector
 
 part() { # the text of a test between "# >>> NAME" and "# <<<"
   sed -n "/^# >>> $1/,/^# <<</p" "$2" | sed -e '1d;$d' -e 's/^# //' -e 's/#$//'
 }
-ssa() {
-  local p=$work/s.$(basename "$1") st
+ssa() { # FILE [OPTIONS]
+  local p=$work/s.$(basename "$1") st run=${3-$run}
   part driver "$1" > "$p.c"; part output "$1" > "$p.want"
   [ -s "$p.c" ] || echo > "$p.c"
-  $cg -o "$p.s" "$1" && $cc -w -o "$p" "$p.c" "$p.s" -lm || { echo "FAIL $1"; return; }
+  $cg $2 -o "$p.s" "$1" && $cc -w -o "$p" "$p.c" "$p.s" -lm || { echo "FAIL $1"; return; }
   timeout 60 $run "$p" a b c > "$p.out"; st=$?
   if [ -s "$p.want" ]; then diff "$p.out" "$p.want"; else [ $st = 0 ]; fi > "$p.diff" && echo "ok $1" || { echo "FAIL $1 (status $st)"; head -6 "$p.diff"; }
   rm -f "$p" "$p".*
 }
+# loops of vectors (loops.rb), against il-c.rb's scalar ones: most are vectorized
+loops() {
+  local p=$work/l$1 opt="-V -Y" kind= least=15 n r
+  case $(($1 % 4)) in 0) opt="-V -Y -F" ;; 1) kind=exact ;; 2) kind=mixed least=10 ;; 3) kind=straight ;; esac
+  ruby tests/pathb-cg/loops.rb "$1" 40 $kind > "$p.il" && reference "$p" "$arch" && $cg $opt -o "$p.x.s" "$p.il" || { echo "FAIL seed $1"; return; }
+  if [ -n "$as" ]; then "$as" --arch=riscv64 -o "$p.o" "$p.x.s"; else $cc -c -o "$p.o" "$p.x.s"; fi && $cc -o "$p.x" "$p.o" || { echo "FAIL seed $1: the assembler"; return; }
+  n=$(grep -c '	vse\|	vsse\|	vslidedown' "$p.x.s")
+  while read -r -d ';' r; do
+    timeout 60 $r "$p.x" > "$p.xo" 2> /dev/null < /dev/null; echo "status $?" >> "$p.xo"
+    if ! cmp -s "$p.ro" "$p.xo"; then echo "FAIL seed $1: $r"; diff "$p.ro" "$p.xo" | head -6; return; fi
+  done <<< "$vector"
+  if [ "$n" -lt "$least" ]; then echo "FAIL seed $1: only $n vector stores and sums"; else echo "ok seed $1"; fi
+  rm -f "$p".*
+}
 fuzz() {
-  local p=$work/f$1 opt
+  local p=$work/f$1 opt st
   case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-F ;; *) opt= ;; esac
   ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" "$arch" || { echo "FAIL seed $1"; return; }
   $cg $opt -o "$p.x.s" "$p.il" &&
     reference "$p" "$arch" && $cc -w -o "$p.x" "$p.c" "$p.x.s" $cxx || { echo "FAIL seed $1"; return; }
-  timeout 60 $run "$p.x" > "$p.xo" 2> /dev/null; echo "status $?" >> "$p.xo"
+  timeout 60 $run "$p.x" > "$p.xo" 2> /dev/null; st=$?
+  [ "$arch $st" != "amd64_win 3" ] || st=134   # (abort()'s status there, of a program that catches no exception)
+  echo "status $st" >> "$p.xo"
   if cmp -s "$p.ro" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6; fi
   rm -f "$p".*
 }
@@ -92,28 +115,37 @@ abi() {
     timeout 60 $run "$p" > "$p.o" && echo "ok seed $1" || { echo "FAIL seed $1"; head -5 "$p.o"; }
   rm -f "$p" "$p".*
 }
-export -f part ssa fuzz abi
+export -f part ssa loops fuzz abi
 
 case $arch in csky*)
   { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
-  bin=$work/cg CSKY_CC="$CSKY_CC -mcpu=ck803" timeout 300 sh 3rd/qbe/tools/test-csky.sh > "$work/own" 2>&1 < /dev/null
+  bin=$work/cg CSKY_CC="$CSKY_CC -mcpu=ck803" timeout 300 sh tests/il/tools/test-csky.sh > "$work/own" 2>&1 < /dev/null
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e '/\[skip\]$/d' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
-  result "QBE's tests" "$work/ssa" ;;
-i386*)   # (QBE's tests of it have a runner of their own, for both conventions)
+  result "tests/il" "$work/ssa" ;;
+i386*)   # (tests/il's of it have a runner of their own, for both conventions)
   { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
-  bin=$work/cg timeout 300 sh 3rd/qbe/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
+  bin=$work/cg timeout 300 sh tests/il/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
-  result "QBE's tests" "$work/ssa" ;;
+  result "tests/il" "$work/ssa" ;;
 *)
 # (what has x86's registers; win-cc.rb has no pthreads; apple-cc.rb has no sigaction)
 skip='callee-saved'; case $arch in amd64_win) skip="$skip|atomic_index|cmpxchg" ;; esac; case $cc in *apple-cc*) skip="$skip|conaddr" ;; esac
-ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/($skip)\.ssa\$" |
+ls "$repo"/tests/il/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/($skip)\.ssa\$" |
   xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
-cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa" ;;
+cat "$work"/ssa.* > "$work/ssa"; result "tests/il and cases/" "$work/ssa" ;;
 esac
 from=${PATHB_CG_SEED:-1} n=${PATHB_CG_FUZZ:-200}
+if [ -n "$vector" ]; then
+  as=$(ruby scripts/qbe-as.rb) || as=
+  export as
+  ls "$repo"/tests/il/vec-*.ssa "$repo"/tests/il/{loop,sum,prime,mem1,mem2,mem3}.ssa "$repo"/tests/pathb-cg/cases/vec-*.ssa | xargs grep -LE "^# skip.* $arch( |\$)" |
+    xargs -P "$jobs" -I{} bash -c 'ssa "$1" "-V -Y -F" "${vector%%;*}" > "$(mktemp "$work/vec.XXXXXX")" 2>&1' _ {}
+  cat "$work"/vec.* > "$work/vec"; result "tests/il's loops, vectorized" "$work/vec"
+  seq "$from" $((from + n / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
+  cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
+fi
 seq "$from" $((from + n - 1)) | xargs -P "$jobs" -I{} bash -c 'fuzz "$1" > "$work/fuzz.$1" 2>&1' _ {}
 cat "$work"/fuzz.* > "$work/fuzz"; result "random functions" "$work/fuzz"
 seq "$from" $((from + n / 2 - 1)) | xargs -P "$jobs" -I{} bash -c 'abi "$1" > "$work/abi.$1" 2>&1' _ {}
@@ -146,11 +178,10 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   esac
 } > "$work/more" 2>&1; result "jump tables, the stack guard, exchanges and landing pads" "$work/more"
 case $arch in *_apple | arm64 | rv64) if [ -x build/pathb/cmake/bin/cpfe ]; then
-  # the emitter's part of the calling convention, against clang; and what the driver adds to a unit (QBE has no landing pads for x86-64
-  # macOS and rv64, and no atomic operations and jump tables but for x86-64)
-  drv() { # CODEGEN NAME [C FILE]
+  # the emitter's part of the calling convention, against clang; and what the driver adds to a unit
+  drv() { # own NAME [C FILE]
     local d=$work/$1; mkdir -p "$d"
-    NFCXX_PATHB_CODEGEN=$1 PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/$2.o" tests/pathb-cg/apple/$2.cpp > "$d/log" 2>&1
+    PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/$2.o" tests/pathb-cg/apple/$2.cpp > "$d/log" 2>&1
     [ -s "$d/$2.s" ] && $cc -O1 -w -o "$d/$2" ${3-} "$d/$2.s" $cxx && $run "$d/$2" > "$d/out" && echo "ok $*" || { echo "FAIL $*"; tail -n3 "$d/log" "$d/out"; }
   }
   has() { grep -q "$2" "$work/$1/unit.s" && echo "ok $1 has $2" || echo "FAIL $1 has no $2"; }
@@ -158,6 +189,11 @@ case $arch in *_apple | arm64 | rv64) if [ -x build/pathb/cmake/bin/cpfe ]; then
   case $arch in arm64 | rv64) cxx="$cxx -latomic" ;; esac
   { case $arch in *_apple) drv own abi tests/pathb-cg/apple/abi.c ;; esac
     drv own unit; hasnt own "__atomic_\(load\|store\|fetch_add\|compare\)"; has own '^[.]*[lL]xjt'
-    case $arch in amd64*) ;; *) has own "__pathb_fence:" ;; esac } > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
+    case $arch in amd64*) ;; *) has own "__pathb_fence:" ;; esac
+    if [ -n "$vector" ]; then
+      printf 'extern "C" int printf(const char *, ...);\nint a[99], b[99];\n__attribute__((noinline)) void f(int *a, int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i] * 3; }\nint main() { int s = 0; for (int i = 0; i < 99; i++) a[i] = i, b[i] = i * i; f(a, b, 99); for (int i = 0; i < 99; i++) s += a[i]; printf("%%d\\n", s); }\n' > "$work/v.cpp"
+      PATHB_QBE_TARGET=$arch scripts/pathb-cc.rb --vectorize --avx2 --keep="$work/v" -c "$work/v.cpp" -o "$work/v.o" && grep -q '	vmul.vv' "$work"/v/*.s &&
+        $cc "$work/v.o" -o "$work/vx" && [ "$(${vector%%;*} "$work/vx")" = 960498 ] && echo "ok --avx2" || echo "FAIL --avx2"
+    fi } > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
 fi ;; esac
 exit $fail

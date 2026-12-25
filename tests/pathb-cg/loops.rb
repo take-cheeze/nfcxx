@@ -454,7 +454,7 @@ end
 
 rng = Random.new(seed)
 SIZE = MIXED ? 6144 : 2048
-puts "data $buf = align 16 { z #{SIZE} }", "data $fmt = { b \"%d %016lx\\n\", b 0 }"
+puts "data $buf = align 16 { z #{SIZE + 64} }", "data $fmt = { b \"%d %016lx\\n\", b 0 }"
 loops = Array.new(count) do |k|
   l = (STRAIGHT ? Straight : MIXED ? Mixed : Loop).new(rng, "f#{k}")
   puts l.function

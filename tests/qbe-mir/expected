@@ -1,4 +1,4 @@
-# QBE tests (3rd/qbe/test) that tests/qbe-mir/run.sh does not expect to pass through c2mir: NAME, KIND, why.
+# Tests of the IL (tests/il) that tests/qbe-mir/run.sh does not expect to pass through c2mir: NAME, KIND, why.
 #   refused  the translator refuses the IL (status 3, with its message)
 #   driver   the C driver, compiled by MIR's c2mir, is wrong; the IL is checked against a gcc-built host instead
 #            (tests/qbe-mir/NAME-host.c, the same calls)

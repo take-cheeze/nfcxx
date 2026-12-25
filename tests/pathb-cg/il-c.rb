@@ -10,11 +10,12 @@ def flags(arch)
   words = arch.to_s.start_with?("i386", "csky")
   ["-O1 -w -U_FORTIFY_SOURCE -fno-strict-aliasing -fwrapv -ffp-contract=off -frounding-math -fsignaling-nans -fno-builtin -fno-tree-vectorize",
    # the sign of the NaN that an operation makes, and whether it takes that of an operand
-   "-DOWN_NAN=#{arch.to_s.match?(/arm64|rv64/) ? 0 : 1} -DKEEP_NAN=#{arch == "rv64" ? 0 : 1} -DFLUSH=#{arch == "csky_fpu" ? 1 : 0}", ("-DWORDS -no-pie" if words)].compact.join(" ")
+   "-DOWN_NAN=#{arch.to_s.match?(/arm64|rv64/) ? 0 : 1} -DKEEP_NAN=#{arch == "rv64" ? 0 : 1} -DFLUSH=#{arch == "csky_fpu" ? 1 : 0} -DSAT=#{arch.to_s.match?(/arm64/) ? 1 : arch == "rv64" ? 2 : 0}", ("-DWORDS -no-pie" if words)].compact.join(" ")
 end
 
 HEAD = <<~C
   #include <exception>
+  #include <limits>
   #include <math.h>
   #include <stdint.h>
   #include <stdlib.h>
@@ -26,9 +27,15 @@ HEAD = <<~C
   template <class T> static inline T get(p at) { T v; memcpy(&v, (void *)at, sizeof v); return v; }
   template <class T> static inline void put(p at, T v) { memcpy((void *)at, &v, sizeof v); }
   template <class T, class F> static inline T bits(F f) { T v; static_assert(sizeof v == sizeof f, ""); memcpy(&v, &f, sizeof v); return v; }
-  static inline int64_t dtosi(double x) { return x >= -0x1p63 && x < 0x1p63 ? (int64_t)x : INT64_MIN; }
-  static inline uint64_t dtoui(double x) { int64_t r = dtosi(x); return r | (dtosi(x - 0x1p63) & r >> 63); }   // (what is out of the range: as x86-64's code)
-  static inline uint32_t dtosiw(double x) { return x > -0x1p31 - 1 && x < 0x1p31 ? (uint32_t)(int32_t)x : 1u << 31; }
+  // (SAT: the nearest number, and of a NaN 0, or 2: the largest)
+  template <class T> static inline T nearest(double x, double lo, double hi) {
+    typedef std::numeric_limits<T> N;
+    return x != x ? SAT == 2 ? N::max() : 0 : x <= lo ? N::min() : x >= hi ? N::max() : (T)x;
+  }
+  static inline int64_t dtosi(double x) { if (SAT) return nearest<int64_t>(x, -0x1p63, 0x1p63); return x >= -0x1p63 && x < 0x1p63 ? (int64_t)x : INT64_MIN; }
+  static inline uint64_t dtoui(double x) { if (SAT) return nearest<uint64_t>(x, 0, 0x1p64); int64_t r = dtosi(x); return r | (dtosi(x - 0x1p63) & r >> 63); }   // (what is out of the range: as x86-64's code)
+  static inline uint32_t dtosiw(double x) { if (SAT) return (uint32_t)nearest<int32_t>(x, -0x1p31, 0x1p31); return x > -0x1p31 - 1 && x < 0x1p31 ? (uint32_t)(int32_t)x : 1u << 31; }
+  static inline uint32_t dtouiw(double x) { return SAT ? nearest<uint32_t>(x, 0, 0x1p32) : (uint32_t)dtoui(x); }
   // a NaN as the machine makes it: its own, or that of an operand (which riscv64 does not keep)
   static inline s own(s) { return bits<s>(OWN_NAN ? 0xffc00000u : 0x7fc00000u); }
   static inline d own(d) { return bits<d>((l)(OWN_NAN ? 0xfff8 : 0x7ff8) << 48); }
@@ -260,7 +267,7 @@ class IlC
     when /\A([wl])tof\z/, /\As([wl])tof\z/ then "(#{c})#{int(a, $1)}"
     when /\Au([wl])tof\z/ then "(#{c})#{val(a, $1)}"
     when /\A([sd])tosi\z/ then c == "w" ? "dtosiw(#{val(a, $1)})" : "(l)dtosi(#{val(a, $1)})"
-    when /\A([sd])toui\z/ then "(#{c})dtoui(#{val(a, $1)})"
+    when /\A([sd])toui\z/ then "(#{c})#{c == "w" ? "dtouiw" : "dtoui"}(#{val(a, $1)})"
     when "ehptr" then "(l)(p)thrown"
     when "ehsel" then "(l)selector"
     when /\Ac(u?)o([sd])\z/ then "#{"!" if $1.empty?}isunordered(#{val(a, $2)}, #{val(b, $2)})"

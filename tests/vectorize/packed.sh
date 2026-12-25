@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Check the optimizer independently of either front end.
+# Stores side by side and masks of packed bytes, straight from IL, with the vectorizers of tools/pathb-cg on: borrows between the lanes, odd
+# numbers of stores, an address that is not aligned, a hole.
 set -euo pipefail
 [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]] || exit 0
 cd "$(dirname "$0")/../.."
-qbe=${NFCXX_QBE:-build/qbe/qbe}
+cg=${NFCXX_QBE:-$(ruby scripts/pathb-cg.rb)}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 ruby > "$tmp/packed.ssa" <<'RB'
@@ -46,15 +47,13 @@ puts <<~IL
   }
 IL
 RB
-"$qbe" -V -R "$tmp/packed.ssa" > "$tmp/packed.s" 2>"$tmp/log"
-[[ $(grep -c 'packed mask vectorized' "$tmp/log") == 3 ]]
-[[ $(grep -c 'consecutive stores vectorized' "$tmp/log") == 1 ]]
-grep -q '12 consecutive stores vectorized' "$tmp/log"
+"$cg" -V "$tmp/packed.ssa" > "$tmp/packed.s"
 cc -O2 "$tmp/packed.s" -x c -o "$tmp/test" - <<'C'
 #include <stdint.h>
 #include <string.h>
 extern uint64_t mask8(uint64_t), mask16(uint64_t), mask32(uint64_t);
-extern void fill(void *, uint64_t);
+extern uint64_t shared(uint64_t);
+extern void fill(void *, uint64_t), gap(void *, uint64_t);
 int main(void) {
     uint64_t x = 0;
     unsigned char data[114];
@@ -70,6 +69,15 @@ int main(void) {
         CHECK(8);
         CHECK(16);
         CHECK(32);
+        uint64_t sub = x - UINT64_C(72340172838076673);
+        if (shared(x) != ((sub & ~x & UINT64_C(0x8080808080808080)) ^ sub)) return 3;
+        memset(data, 0x55, sizeof data);
+        gap(data+1, x);
+        for (int j = 1; j <= 11; j++) {
+            uint64_t v, want = j == 6 ? UINT64_C(0x5555555555555555) : x + (j > 5 ? j-1 : j);
+            memcpy(&v, data+1+8*j, sizeof v);
+            if (v != want) return 4;
+        }
         fill(data+1, x);
         if (data[8] != 0x55 || data[113] != 0x55) return 1;
         for (int j = 1; j <= 13; j++) {
