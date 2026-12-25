@@ -5217,10 +5217,10 @@ static char *ir_fpclass_map(an_expr_node_ptr e, char *c)
 }
 
 /* The floating-point classification and comparison built-ins (<cmath>'s isnan, isinf, isfinite, isnormal, signbit, fpclassify,
-   isgreater ...): 1 when NAME is one and its lowering is in *out. A finite x is one from the type's lowest number to its largest,
-   which neither an infinity nor a NaN is: comparisons, as x - x would raise the invalid exception for an infinity and none of these
-   may raise one; the comparisons are the ordered ones QBE has (false when unordered, quiet), which is
-   what isgreater and friends mean. The results are int. */
+   isgreater ...): 1 when NAME is one and its lowering is in *out. None of the classifications may raise the invalid exception:
+   x - x does for an infinity, and an ordered comparison with a NaN does on arm64 (fcmpe), so they are made of == and !=, which
+   are quiet, and isnormal compares only a finite number. The comparisons are the ordered ones QBE has (false when unordered).
+   The results are int. */
 static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
 {
   static const char *const cmp[] = { "isgreater", "isgreaterequal", "isless", "islessequal", "islessgreater", "isunordered" };
@@ -5288,33 +5288,39 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
       return 1;
     }
     {
-      const char *mx = ir_is_f16(a1->type) ? "65504" : single ? "3.40282346638528859812e+38" : "1.7976931348623157081e+308";
-      char *isnum = NULL, *finite = NULL;
-      if (strcmp(name, "isfinite") != 0 && strcmp(name, "isnormal") != 0)
+      char *isnum = NULL, *plus = NULL, *minus = NULL;
+      int normal = strcmp(name, "isnormal") == 0;
+      if (strcmp(name, "isinf") != 0 && strcmp(name, "isinf_sign") != 0)
         isnum = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s %s)", t, x.s, x.s)));   /* not a NaN */
-      if (strcmp(name, "isnan") != 0) {   /* neither NaN nor infinite */
-        char *below = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s %s (const %s %s))", t, x.s, t, mx)));
-        char *above = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s (const %s -%s) %s)", t, t, mx, x.s)));
-        finite = ir_o2("and", it, below, above);
+      if (strcmp(name, "isnan") != 0) {
+        plus = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s (const %s +Infinity))", t, x.s, t)));
+        minus = ir_cv(it, ir_let("bool", ir_fmt("(eq %s %s (const %s -Infinity))", t, x.s, t)));
       }
       if (strcmp(name, "isnan") == 0) {
         r = ir_o2("xor", it, isnum, ir_k(it, 1));
-      } else if (strcmp(name, "isfinite") == 0) {
-        r = finite;
-      } else if (strcmp(name, "isnormal") == 0) {
-        /* finite and |x| >= the smallest normal number */
-        const char *mn = ir_is_f16(a1->type) ? "6.103515625e-05" : single ? "1.17549435082228750797e-38" : "2.2250738585072013831e-308";
-        char *big = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s (const %s %s) %s)", t, t, mn, x.s)));
-        char *small = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s %s (const %s -%s))", t, x.s, t, mn)));
-        r = ir_o2("and", it, ir_o2("or", it, big, small), finite);
+      } else if (strcmp(name, "isinf") == 0) {
+        r = ir_o2("or", it, plus, minus);
+      } else if (strcmp(name, "isinf_sign") == 0) {
+        r = ir_o2("wsub", it, plus, minus);   /* 1, -1 or 0 */
       } else {
-        char *isinf = ir_o2("and", it, isnum, ir_o2("xor", it, finite, ir_k(it, 1)));   /* a number that is not finite */
-        if (strcmp(name, "isinf") == 0) {
-          r = isinf;
-        } else {
-          char *neg = ir_cv(it, ir_let("bool", ir_fmt("(lt.f %s %s %s)", t, x.s, ir_zero(a1->type))));
-          char *sgn = ir_o2("wsub", it, ir_k(it, 1), ir_o2("wmul", it, neg, ir_k(it, 2)));   /* 1 or -1 */
-          r = ir_o2("wmul", it, isinf, sgn);
+        r = ir_o2("and", it, isnum, ir_o2("xor", it, ir_o2("or", it, plus, minus), ir_k(it, 1)));   /* finite */
+        if (normal) {
+          /* and |x| >= the smallest normal number: compared only when x is finite */
+          const char *mn = ir_is_f16(a1->type) ? "6.103515625e-05" : single ? "1.17549435082228750797e-38" : "2.2250738585072013831e-308";
+          int d = ir_depth;
+          char *finite = ir_let("bool", ir_fmt("(ne %s %s %s)", it, r, ir_k(it, 0)));
+          r = ir_let(it, ir_k(it, 0));
+          ir_line(d, ir_fmt("(if %s", finite));
+          ir_line(d + 1, "(then");
+          ir_depth = d + 2;
+          {
+            char *big = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s (const %s %s) %s)", t, t, mn, x.s)));
+            char *small = ir_cv(it, ir_let("bool", ir_fmt("(le.f %s %s (const %s -%s))", t, x.s, t, mn)));
+            ir_emit(ir_fmt("(set %s %s)", r, ir_o2("or", it, big, small)));
+          }
+          ir_close(1);
+          ir_close(1);
+          ir_depth = d;
         }
       }
     }
