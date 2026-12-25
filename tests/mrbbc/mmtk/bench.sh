@@ -19,7 +19,7 @@ fi
 eval "mrbc_cmd=($(ruby "$root/bc2cpp/tools/script_world/reference_ruby.rb"))" || exit 1
 MRBC=$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb
 export MRBC_FALLBACK=/nonexistent
-QBE=$root/build/qbe/qbe
+CODEGEN=$root/scripts/mrbbc-codegen
 qbe_emit_exe=$("$root/scripts/mrb.rb" --which "$root/scripts/pathb-qbe-emit.rb") || exit 1
 qbe_emit() {
   if [ -n "$qbe_emit_exe" ]; then env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$qbe_emit_exe" "$@"
@@ -62,7 +62,7 @@ for n in "${names[@]}"; do
   rb=$dir/$n.rb
   "${mrbc_cmd[@]}" "$MRBC" -o "$work/$n.rite" "$rb" > /dev/null 2>&1 || { echo "$n: mrbc refused it"; status=1; continue; }
   "$work/lower" --value=8 --pointer=8 --no-closed-consts --no-static-const "$work/$n.rite" > "$work/$n.ir" 2> "$work/$n.err" || { echo "$n: lowering: $(cat "$work/$n.err")"; status=1; continue; }
-  qbe_emit "$work/$n.ir" > "$work/$n.ssa" 2> "$work/$n.err" && "$QBE" "$work/$n.ssa" > "$work/$n.s" 2> "$work/$n.err" ||
+  qbe_emit "$work/$n.ir" > "$work/$n.ssa" 2> "$work/$n.err" && "$CODEGEN" "$work/$n.ssa" > "$work/$n.s" 2> "$work/$n.err" ||
     { echo "$n: emit: $(cat "$work/$n.err")"; status=1; continue; }
   cc -o "$work/$n-own" "$work/$n.s" "$work/mrbrt-own.o" "$work/driver-own.o" "$onig_lib" -lm || { status=1; continue; }
   cc -o "$work/$n-mmtk" "$work/$n.s" "$work/mrbrt-mmtk.o" "$work/driver-mmtk.o" "$onig_lib" -lm "$lib" -lpthread -ldl -latomic ||

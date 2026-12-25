@@ -82,7 +82,7 @@ struct MipsSel : Sel {
       case CcAE: o.alu = 2, std::swap(a, b); break;
       case CcP: o.alu = 3; break;
       case CcNP: o.alu = 3, o.inv = true; break;
-      default: throw Refuse{"a condition"};
+      default: throw Error{"a condition"};
     }
     o.afp = true;
     o.b = use(b, S);
@@ -134,7 +134,7 @@ struct MipsSel : Sel {
     out(o);
     return CcNE;
   }
-  void select1(MIns &, const Ins &) override { throw Refuse{"a conditional move"}; }
+  void select1(MIns &, const Ins &) override { throw Error{"a conditional move"}; }
 
   // ---- instructions
 
@@ -174,7 +174,7 @@ struct MipsSel : Sel {
       }
       if (i16(v)) return withimm(MAdd, 0, i.to, a, v);
     }
-    if (a < 0 && b < 0) throw Refuse{"a sum of symbols"};
+    if (a < 0 && b < 0) throw Error{"a sum of symbols"};
     int32_t y = use(b, W), x = use(a, W);
     binary(MAdd, 0, W, i.to, x, y);
   }
@@ -304,7 +304,7 @@ struct MipsSel : Sel {
     for (auto &a : args) {
       Place p;
       const Type *t = a.second >= 0 ? &m.types[a.second] : nullptr;
-      if (t && t->size > 0x7fff0000) throw Refuse{"an aggregate of that size"};
+      if (t && t->size > 0x7fff0000) throw Error{"an aggregate of that size"};
       if (t && t->size > 4 && !(t->size == 8 && t->align >= 8)) throw Error{"an aggregate that soften has left"};
       if (t && !t->size) {   // (nothing: it takes no place)
         out.push_back(p);
@@ -367,7 +367,7 @@ struct MipsSel : Sel {
       case Mul: return multiply(i);
       case Div: case Rem: case Udiv: case Urem: {
         if (isfp(i.cls)) {
-          if (i.op != Div) throw Refuse{"a remainder of floats"};
+          if (i.op != Div) throw Error{"a remainder of floats"};
           return alu(i, AluFdiv);
         }
         MIns o = make(MDiv, W, i.to);
@@ -421,7 +421,7 @@ struct MipsSel : Sel {
         return out(o);
       }
     }
-    throw Refuse{"an operation without a selection (" + std::to_string(i.op) + ")"};
+    throw Error{"an operation without a selection (" + std::to_string(i.op) + ")"};
   }
   void load(int32_t to, uint8_t cls, const Ins &l, bool sign) {
     MIns o = make(MLoad, cls, to);

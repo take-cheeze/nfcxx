@@ -128,7 +128,7 @@ struct Soften {
         case CcBE: cc = FpGe, std::swap(a, b); break;
         case CcP: cc = FpUn; break;
         case CcNP: cc = FpOr; break;
-        default: throw Refuse{"a condition"};
+        default: throw Error{"a condition"};
       }
       Ref to = i.cls == L ? f.newtmp(W) : i.to;
       put(Fpw, W, a, b, to).cc = cc;
@@ -146,7 +146,7 @@ struct Soften {
       case CcAE: n = "__ge", cc = CcGE; break;
       case CcP: n = "__unord", cc = CcNE; break;
       case CcNP: n = "__unord", cc = CcE; break;
-      default: throw Refuse{"a condition"};
+      default: throw Error{"a condition"};
     }
     uint8_t c = word(i.acls);
     Ref r = f.newtmp(W);
@@ -218,7 +218,7 @@ struct Soften {
         return;
       case Cmpxchg0: pair = i; return;
       case Cmpxchg1:
-        if (i.a != pair.to || !pair.to) throw Refuse{"cmpxchg1 without its cmpxchg0"};
+        if (i.a != pair.to || !pair.to) throw Error{"a cmpxchg1 whose first operand is not the cmpxchg0 before it"};
         call(i.cls == L ? "__sync_val_compare_and_swap_8" : "__sync_val_compare_and_swap_4", i.cls, i.to, {{W, -1, pair.a}, {i.cls, -1, pair.b}, {i.cls, -1, i.b}});
         return;
       case Alloc:   // (sp is a multiple of 4 only: within a larger one)

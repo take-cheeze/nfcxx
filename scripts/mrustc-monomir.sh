@@ -51,6 +51,18 @@ case $src in /*) ;; *) src=$start/$src ;; esac
 case $out in /*) ;; *) out=$start/$out ;; esac
 [ -x "$mrustc" ] && [ -f "$std/libstd.rlib.o" ] || { echo "mrustc-monomir: no mrustc or standard library; run scripts/setup-mrustc.sh" >&2; exit 1; }
 
+# What turns the IL into assembly (PathbCg.used of scripts/pathb-cg.rb): tools/pathb-cg, built here when it is missing or a source is newer
+# (a look at the times: no Ruby start), or the one that NFCXX_QBE names.
+codegen=${NFCXX_QBE:-}
+if [ -z "$codegen" ]; then
+  codegen=$root/build/pathb-cg/pathb-cg
+  for f in "$root"/tools/pathb-cg/*.cpp "$root"/tools/pathb-cg/*.h; do
+    [ "$f" -nt "$codegen" ] || continue   # (true too when there is no executable)
+    ruby scripts/pathb-cg.rb --quiet || exit 1
+    break
+  done
+fi
+
 # The path of a command, as `command -v` gives it for a file, in REPLY: the search is done here, since a command
 # substitution is a fork and this script asks for four of them at every build.
 tool_path() {
@@ -544,11 +556,11 @@ compile_backend() {
   # Ruby only consults the bytecode cache for loaded files. Load the entry
   # scripts too, preserving their program name and argument list.
   local entry=(-e 'load($0 = ARGV.shift)' --)
-  # Existing installations and NFCXX_QBE overrides may predate xbsf.
+  # (an older NFCXX_QBE may have no xbsf)
   local scan=0 target=${PATHB_QBE_TARGET:-$(uname -m)}
   if [[ $target == amd64* || $target == x86_64 ]] &&
      printf '%s\n' 'function l $probe(l %x) {' '@start' ' %n =l xbsf %x' ' ret %n' '}' |
-       "${NFCXX_QBE:-$root/build/qbe/qbe}" -t amd64_sysv - >/dev/null 2>&1; then
+       "$codegen" -t amd64_sysv - >/dev/null 2>&1; then
     scan=1
   fi
   # (a first build with the compiled helper: the module in parts, NFCXX_SSA_JOBS of them, four unless it says)
@@ -581,7 +593,7 @@ compile_backend() {
     fi
   fi
   [ "$tr_status" = 0 ] || { backend_failed "monomir-to-pathb failed"; return; }
-  # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). Dollar placeholders are
+  # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> the IL -> assembly). Dollar placeholders are
   # normalized by monomir-to-pathb, but keep a no-op-safe sed for old intermediate producers.
   if grep -q '__DOLLAR__' "$tmp/prog.ir"; then sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1; fi
   run_ssa ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||

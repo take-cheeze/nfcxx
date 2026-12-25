@@ -1,0 +1,39 @@
+catchrec 1 1: 1006
+catchrec 2 1: 1008
+catchrec 2 2: 2007
+catchrec 3 1: 1010
+catchrec 3 2: 2009
+catchrec 3 3: 3008
+catchrec 4 1: 1012
+catchrec 4 2: 2011
+catchrec 4 3: 3010
+catchrec 4 4: 4009
+catchrec 5 1: 1014
+catchrec 5 2: 2013
+catchrec 5 3: 3012
+catchrec 5 4: 4011
+catchrec 5 5: 5010
+catchrec 6 1: 1016
+catchrec 6 2: 2015
+catchrec 6 3: 3014
+catchrec 6 4: 4013
+catchrec 6 5: 5012
+catchrec 6 6: 6011
+catchrec 7 1: 1018
+catchrec 7 2: 2017
+catchrec 7 3: 3016
+catchrec 7 4: 4015
+catchrec 7 5: 5014
+catchrec 7 6: 6013
+catchrec 7 7: 7012
+catchrec2: 2015 7012
+passed through: 9
+no throw: 107
+many 0: -1294967167
+many 1: -1294967127
+many 2: -1294967070
+many 3 passed: through
+many2 0: 203
+many2 1: 243
+many2 2: 300
+live 9

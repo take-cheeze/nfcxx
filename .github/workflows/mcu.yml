@@ -47,11 +47,11 @@ jobs:
         with:
           submodules: true
 
-      # clang and lld: tests/mcu/run.sh compiles and links for riscv32-unknown-elf with clang. QBE is not needed here.
+      # clang and lld: tests/mcu/run.sh compiles and links for riscv32-unknown-elf with clang. Path B's code generator is not needed here.
       - uses: ./.github/actions/toolchain
         with:
           packages: clang lld
-          qbe: "false"
+          pathb-cg: "false"
 
       # Espressif's QEMU needs glib, pixman, libslirp and libgcrypt (libgcrypt brings the esp32c3 AES device) and meson.
       - name: Install the emulator's build dependencies

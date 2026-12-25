@@ -210,13 +210,12 @@ struct X64Sel : Sel {
   }
 
   void add(const Ins &i, int32_t p) {
-    if (f.con.size() && i.a < 0 && f.con[~i.a].sym >= 0 && !f.isnum(i.b) && i.b < 0) throw Refuse{"a sum of symbols"};
     if (Ins *l = loaded(i.b, p, i.cls)) return alu(i, AluAdd, i.a, l);
     if (Ins *l = loaded(i.a, p, i.cls); l && !f.isnum(i.b)) return alu(i, AluAdd, i.b, l);
     Mem a;
     a.on = true;
     bool low = i.cls == W;
-    if (addr(i.b, a, 1, 1, low) && addr(i.a, a, 1, 1, low)) {
+    if (!(i.a < 0 && i.b < 0) && addr(i.b, a, 1, 1, low) && addr(i.a, a, 1, 1, low)) {   // (two symbols: no address has room for both)
       if (a.slot >= 0 || a.sym >= 0 || (a.index && (a.scale > 1 || a.disp || !a.base))) return lea(i, a);
       MIns o = make(MAdd, i.cls, i.to);
       if (a.base && a.index) {
@@ -295,7 +294,7 @@ struct X64Sel : Sel {
   }
   void divide(const Ins &i, int32_t p) {
     if (isfp(i.cls)) {
-      if (i.op != Div) throw Refuse{"a remainder of floats"};
+      if (i.op != Div) throw Error{"a remainder of floats"};
       return binary(i, p, AluFdiv, false);
     }
     MIns o = make(MDiv, i.cls, i.to);
@@ -513,6 +512,25 @@ struct X64Sel : Sel {
 
   void operation(const Ins &i, int32_t p) override {
     switch (i.op) {
+      case Tlv: {   // the function that the variable's descriptor starts with, called with the descriptor's address
+        MIns o = make(MCall, L, i.to), fn = make(MLoad, L, newv(L)), at = make(MTls, L, newv(L));
+        o.fd = rg->ret;
+        o.call = (int32_t)mf.calls.size();
+        o.clob = mf.mc->clobber();
+        at.mem.on = at.mem.thread = true;
+        at.mem.sym = i.aux;
+        fn.size = 8;
+        fn.mem.on = true;
+        fn.mem.base = at.d;
+        MCallInfo ci;
+        ci.eh = EhNever;
+        ci.uses = {{at.d, (int8_t)RDI}, {fn.d, mf.mc->itmp}};
+        mf.calls.push_back(std::move(ci));
+        mf.hascall = true;
+        push(o);
+        push(fn);
+        return push(at);
+      }
       case Xadd: {
         MIns o = make(MXadd, i.cls, i.to);
         o.tied = true;
@@ -522,7 +540,7 @@ struct X64Sel : Sel {
       }
       case Cmpxchg1: {
         Ins *e = def(i.a);
-        if (!e || e->op != Cmpxchg0) throw Refuse{"cmpxchg1 without its cmpxchg0"};
+        if (!e || e->op != Cmpxchg0) throw Error{"a cmpxchg1 whose first operand is no cmpxchg0"};
         MIns o = make(MCmpxchg, i.cls, i.to);
         o.fa = RAX;
         o.fd = RAX;
@@ -611,6 +629,12 @@ struct X64Sel : Sel {
         o.a = use(i.a, i.cls);
         return out(o);
       }
+      case Bsf: {
+        MIns o = make(MUn, i.cls, i.to);
+        o.alu = Bsf;
+        o.a = use(i.a, i.cls);
+        return out(o);
+      }
       case Mulh: {
         MIns o = make(MMulh, i.cls, i.to);
         o.sign = i.sign;
@@ -649,7 +673,7 @@ struct X64Sel : Sel {
       }
       case Exts: case Truncd: case Ftosi: case Sitof: return convert(i, p);
       case Ftoui: {
-        if (i.cls != W) throw Refuse{"a conversion to an unsigned 64-bit integer"};
+        if (i.cls != W) throw Error{"a conversion to an unsigned 64-bit integer"};
         MIns o = make(MCvt, L, i.to);
         o.afp = true;
         o.size = i.acls == D ? 8 : 4;
@@ -657,7 +681,7 @@ struct X64Sel : Sel {
         return out(o);
       }
       case Uitof: {
-        if (i.acls != W) throw Refuse{"a conversion of an unsigned 64-bit integer"};
+        if (i.acls != W) throw Error{"a conversion of an unsigned 64-bit integer"};
         int32_t t = newv(L);
         MIns o = make(MCvt, i.cls, i.to);
         o.size = 8;
@@ -673,7 +697,7 @@ struct X64Sel : Sel {
           int64_t lo = f.num(i.a), hi = f.num(i.b);
           o.op = MImm;
           if (lo || hi) {
-            o.op = MLoad;
+            o.op = MLoad;   // (a Y: 16 bytes for both halves)
             o.size = 16;
             o.mem.on = true;
             o.mem.fcon = pool.get(lo, 16, hi);
@@ -681,12 +705,37 @@ struct X64Sel : Sel {
           return out(o);
         }
         o.a = use(i.a, i.cc == VBcast ? i.acls : (uint8_t)X);
-        if (i.cc < VBcast) {
-          o.tied = true;
-          o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq;
+        if (i.cc == VHalf && !i.aux) {
+          o.op = MMov;
+          return out(o);
         }
-        if (i.b) o.b = use(i.b, X);
-        else o.hasimm = true, o.imm = i.aux;
+        if (i.cc < VBcast || i.cc == VMull || i.cc == VPack || i.cc == VShuf2 || i.cc == VPerm2 || i.cc == VCmpf) {
+          o.tied = !f.blk[cb].wide;
+          o.comm = i.cc == VAdd || i.cc == VMul || i.cc == VAnd || i.cc == VOr || i.cc == VXor || i.cc == VEq;
+          if (Ref x = i.a, y = i.b; !o.tied && y) {   // (VEX: from any address)
+            Ins *l = loaded(y, p);
+            if (!l && (o.comm || i.cc == VMull)) l = loaded(x, p), std::swap(x, y);
+            if (l && l->cls == i.cls && l->size == o.sz && x != y) {
+              o.mem = address(l->a);
+              o.a = use(x, X);
+              o.imm = i.aux;
+              return out(o);
+            }
+          }
+        }
+        if (i.b) o.b = use(i.b, X), o.bmem = f.blk[cb].wide && !o.tied;
+        else o.hasimm = true;
+        o.imm = i.aux;
+        return out(o);
+      }
+      case Maskload: case Maskstore: {
+        const bool to = i.op == Maskstore;
+        MIns o = make(MVec, i.cls, i.to);
+        o.cc = to ? VMaskstore : VMaskload;
+        o.size = i.size;
+        o.a = use(to ? i.a : i.b, X);
+        if (to) o.b = use(i.aux, X);
+        o.mem = address(to ? i.b : i.a);
         return out(o);
       }
       case Cast: {
@@ -696,7 +745,7 @@ struct X64Sel : Sel {
         return out(o);
       }
     }
-    throw Refuse{"an operation without a selection (" + std::to_string(i.op) + ")"};
+    throw Error{"an operation without a selection (" + std::to_string(i.op) + ")"};
   }
 };
 
@@ -707,6 +756,7 @@ std::unique_ptr<Sel> x64_sel(Module &m, Fn &f, Pool &pool) { return std::make_un
 MFn select(Module &m, Fn &f, Pool &pool) {
   std::unique_ptr<Sel> s = m.opt.arch == A64 ? a64_sel(m, f, pool) : m.opt.arch == R64 ? r64_sel(m, f, pool) : m.opt.arch == CK ? csky_sel(m, f, pool) : m.opt.arch == MP ? mips_sel(m, f, pool) : x64_sel(m, f, pool);
   s->run();
+  if (s->mf.mc->arch == R64 && std::find(s->mf.cls.begin(), s->mf.cls.end(), X) != s->mf.cls.end()) s->mf.mc = &Mr64v, s->mf.vector = true;
   if (s->mf.mc->arch == CK && s->mf.dynamic) s->mf.mc = &Mcskyfp;
   if (s->mf.mc->arch == MP && s->mf.dynamic) s->mf.mc = &Mmipsfp;
   s->mf.locals = s->mf.objs.size();

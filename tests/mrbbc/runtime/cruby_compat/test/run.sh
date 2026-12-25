@@ -16,7 +16,7 @@ ruby_cmd=${RUBY_CMD:-bundle exec ruby}
 cruby=${CRUBY:-ruby}
 cd "$root"
 scripts/setup-mrbbc.sh >/dev/null
-scripts/setup-qbe.sh >/dev/null
+scripts/mrbbc-codegen --check
 onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
@@ -98,7 +98,7 @@ run_one() {
   cat "$app" >> "$w/mrbbc/program.rb"
   MRBBC_CLOSED_REQUIRES=1 BC2CPP_MRBBC_NATIVE=$natives OUT_DIR=$w/mrbbc OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --mrbbc-value=8 "$w/mrbbc/program.rb" > "$w/mrbbc/app.ir"
   $ruby_cmd scripts/pathb-qbe-emit.rb "$w/mrbbc/app.ir" > "$w/mrbbc/app.ssa"
-  build/qbe/qbe "$w/mrbbc/app.ssa" > "$w/mrbbc/app.s"
+  scripts/mrbbc-codegen "$w/mrbbc/app.ssa" > "$w/mrbbc/app.s"
   cc -c -x assembler "$w/mrbbc/app.s" -o "$w/mrbbc/app.o"
   local objs=() link=cc
   # a flag with a quoted string value is written \"..\" for mkmf's Makefile (the shell takes the backslashes out there); the compiler is run

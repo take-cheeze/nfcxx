@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 # scripts/cil-link.{py,rb}: the mruby port must give the same output as the Python original (the oracle in
 # tests/mruby/oracle/cil-link.py) for the fragments the current toolchain writes:
-#   1. every tests/cil/cases/*.c, compiled by nfcc with NFCXX_BACKEND=cil (the qbe2cil.py route);
-#   2. every tests/pathb-cil/cases/*.cpp, through scripts/pathb-dump.rb --ir and scripts/pathb-cil-emit.rb (the Path B route).
+#   every tests/pathb-cil/cases/*.cpp, through scripts/pathb-dump.rb --ir and scripts/pathb-cil-emit.rb (the Path B route).
 # Both versions link the same fragments with the IL kept. Compared: the CIL text, the exit status, and the output of
 # the linked programs (exit status and stdout, against the program's EXPECT line and its .out file when it has them).
 # Then the hand-written fragments of tests/mruby/cil-link: a fragment that makes ilasm fail (OUT.failed.il), 64-bit
 # integers and float bit patterns above 2**63 - 1 (what JSON.parse loses), a main with arguments, and the usage errors.
-# SKIP without python3, ruby or build/cil/ilasm (scripts/setup-cil.sh). Parts 1 and 2 need the front
-# ends (build/edg, build/qbe, build/cproc: scripts/setup-edg.sh, setup-qbe.sh; build/pathb: setup-pathb.sh) and are
-# skipped with a message without them. The programs run only when dotnet is installed.
+# SKIP without python3, ruby or build/cil/ilasm (scripts/setup-cil.sh). The first part needs the
+# front end (build/pathb: setup-pathb.sh) and is skipped with a message without it. The programs run only when dotnet is installed.
 cd "$(dirname "$0")/../.."
 root=$PWD; oracle=$root/tests/mruby/oracle/cil-link.rb; here=$root/tests/mruby/cil-link
 ilasm=${ILASM:-$root/build/cil/ilasm}
@@ -18,7 +16,7 @@ command -v ruby >/dev/null || { echo "SKIP cil-link: no ruby"; exit 0; }
 dotnet=$(command -v dotnet || true)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/frag"
-fail=0; cil_n=0; pb_n=0; runs=0; link_n=0
+fail=0; pb_n=0; runs=0; link_n=0
 
 # same A B: both files are there and equal, or both are missing.
 same() { if [ -e "$1" ] || [ -e "$2" ]; then cmp -s "$1" "$2"; else return 0; fi; }
@@ -72,25 +70,7 @@ usage_cmp() {
   echo "ok   cil-link usage $label"
 }
 
-# ---- 1. the qbe2cil.py route: tests/cil/cases through nfcc -------------------------------------------------------------
-want= ref=
-if [ -x "$root/build/edg/bin/eccp" ] && [ -x "$root/build/qbe/qbe" ] && [ -x "$root/build/cproc/cproc-qbe" ]; then
-  for f in "$root"/tests/cil/cases/*.c; do
-    n=$(basename "$f" .c)
-    if ! NFCXX_BACKEND=cil "$root/nfcc" -c "$f" -o "$tmp/frag/cil-$n.o" 2>"$tmp/frag/cil-$n.err"; then
-      echo "FAIL cil-link: nfcc made no fragment for cil/$n"; head -3 "$tmp/frag/cil-$n.err"; fail=1; continue
-    fi
-    cil_n=$((cil_n + 1))
-    want=$(sed -n 's,^// EXPECT: *\(-*[0-9]*\).*,\1,p' "$f" | head -1)
-    ref=; [ -f "$root/tests/cil/cases/$n.out" ] && ref=$root/tests/cil/cases/$n.out
-    link_cmp "cil-$n" "$tmp/frag/cil-$n.o"
-  done
-  want= ref=
-else
-  echo "skip cil-link: the qbe2cil route needs EDG, QBE and cproc (scripts/setup-edg.sh, setup-qbe.sh)"
-fi
-
-# ---- 2. the Path B route: tests/pathb-cil/cases through pathb-dump and pathb-cil-emit.rb -------------------------------
+# ---- 1. the Path B route: tests/pathb-cil/cases through pathb-dump and pathb-cil-emit.rb -------------------------------
 if [ -x "$root/build/pathb/cmake/bin/cpfe" ]; then
   for f in "$root"/tests/pathb-cil/cases/*.cpp; do
     n=$(basename "$f" .cpp)
@@ -108,10 +88,9 @@ else
   echo "skip cil-link: the Path B route needs the harness (scripts/setup-pathb.sh)"
 fi
 # The comparison must not be vacuous: with a front end present, its fragments were linked.
-if [ -x "$root/build/edg/bin/eccp" ] && [ $cil_n -lt 4 ]; then echo "FAIL cil-link: only $cil_n qbe2cil fragments"; fail=1; fi
 if [ -x "$root/build/pathb/cmake/bin/cpfe" ] && [ $pb_n -lt 4 ]; then echo "FAIL cil-link: only $pb_n Path B fragments"; fail=1; fi
 
-# ---- 3. hand-written fragments --------------------------------------------------------------------------------------
+# ---- 2. hand-written fragments --------------------------------------------------------------------------------------
 link_cmp bigint "$here/bigint.json"
 # The integers must be the same bits the Python original writes (the float64 with the sign bit, the int64 minimum).
 if ! grep -q 'ldc.r8 (00 00 00 00 00 00 00 c0)' "$tmp/link/bigint/rb/prog.il" || ! grep -q 'ldc.i8 -9223372036854775808' "$tmp/link/bigint/rb/prog.il"; then
@@ -125,7 +104,7 @@ fi
 # A main with arguments other than (int, char **).
 usage_cmp bad-main "cil-link: main takes ['int64']; only main(void) and main(int, char **) are supported" -o "$tmp/usage/x" "$here/bad-main.json"
 
-# ---- 4. usage errors -----------------------------------------------------------------------------------------------
+# ---- 3. usage errors -----------------------------------------------------------------------------------------------
 usage_cmp no-o "cil-link: no -o OUT" "$here/bigint.json"
 usage_cmp no-fragments "cil-link: no input fragments" -o "$tmp/usage/x"
 usage_cmp defined-twice "cil-link: function main is defined twice" -o "$tmp/usage/x" "$here/bigint.json" "$here/bigint.json"
@@ -142,5 +121,5 @@ else echo "FAIL cil-link usage no-ilasm: status py=$rcp rb=$rcr"; fail=1; fi
 # The programs run through the same launcher on both sides: a fragment set with no link failure must have run.
 if [ -n "$dotnet" ] && [ $link_n -gt 0 ] && [ $runs -ne $((link_n * 2)) ]; then echo "FAIL cil-link: $runs runs for $link_n programs"; fail=1; fi
 [ $fail -eq 0 ] || exit 1
-echo "cil-link: $link_n programs linked, $cil_n qbe2cil and $pb_n Path B fragments compared"
+echo "cil-link: $link_n programs linked, $pb_n Path B fragments compared"
 exit 0

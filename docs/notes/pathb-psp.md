@@ -3,8 +3,7 @@
 `tools/pathb-cg -t mips_psp` writes the assembly for Sony's PSP: the Allegrex, a little-endian MIPS II core with a few of
 MIPS32's instructions (`seb`, `seh`, `ext`) and an FPU for single precision, under the EABI of pspdev's `psp-gcc`. Its
 objects call and are called by that compiler's. `scripts/pathb-ssa-build --target=mips_psp FILE.ir` takes a 32-bit Path B
-IR to it: QBE has no such target, so the code is always pathb-cg's, and a function that it refuses fails the compile
-(`NFCXX_PATHB_CG=stats` names it).
+IR to it; a function that it cannot compile fails the compile, as for every target.
 
 There is no front end for it yet: `nfcxx` and `nfcc` have no `--target=psp`. What reaches it is IR that is made for
 32 bits already, which is mrbbc's (`mrbbc_lower --value=4 --pointer=4`): rpg-maker-clone's PSP player compiles its Ruby
@@ -69,14 +68,14 @@ The stages are those of C-SKY ([pathb-cg.md](pathb-cg.md), "C-SKY"), in `csky-lo
 `tests/pathb-cg/cross.sh mips_psp`, with `psp-gcc` and `ppsspp-headless` on `PATH` (`PSP_CC`, `PSP_EMU`); it is skipped
 without them:
 
-- those of QBE's tests that take no 64-bit address (the list of `3rd/qbe/tools/test-csky.sh`), and its C-SKY tests of
+- those of `tests/il` that take no 64-bit address (the list of `tests/il/tools/test-csky.sh`), and its C-SKY tests of
   floats, immediates, jump tables and thread-local variables;
-- random functions (`fuzz.rb`). Their results have to be those of the same functions with addresses of class `l`
-  (`PREFIX.ref.il`) compiled for the machine that runs the tests, as there is no QBE to compare with. A NaN's bits are
-  the machine's, so for this target a float that is not finite becomes 0 where it is made (the driver's `find` and
-  `fins`);
+- random functions (`fuzz.rb`), against the C++ that `il-c.rb` makes of them, as for the other targets. That runs on
+  the machine of the tests, whose NaN has other bits than libgcc's and the emulator's, so for this target a float that
+  is not finite becomes 0 where it is made (the driver's `find` and `fins`);
 - random signatures (`abi.rb`) between the IL and `psp-gcc`'s C, both ways: scalars, narrow ones, aggregates, variadic;
-- a jump table, and `3rd/qbe/test/csky/eh.ssa` with its C++ driver: exceptions thrown by `psp-g++`'s code, caught and
+- a jump table, values that change places in near and far slots (`swap.rb`), and `tests/il/csky/eh.ssa` with its C++
+  driver: exceptions thrown by `psp-g++`'s code, caught and
   passed on by landing pads.
 
 1,000 random programs and 500 sets of signatures passed (`PATHB_CG_SEED=1000 PATHB_CG_FUZZ=1000`).

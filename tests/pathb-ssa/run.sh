@@ -76,13 +76,11 @@ else
 fi
 # arm64, --no-pie: the address of a weak function that may be absent is read through the GOT (adrp and add do not give 0). The program
 # (`if (w) w(); if (&d) return d; return t != 0;` with weak w, d and `t = w`) is run where there is an arm64 machine for it.
-if [ -x build/qbe/qbe ]; then
-  weak=$(mktemp -d)
-  if ! PATHB_QBE_TARGET=arm64 ruby scripts/pathb-ssa-build --no-pie tests/pathb-ssa/weak_absent.ir > "$weak/w.s" 2> "$weak/err"; then
-    echo "FAIL weak_absent: $(head -3 "$weak/err")"; fail=1
-  elif ! grep -q ':got:w$' "$weak/w.s" || grep -q 'adrp.*[[:space:]]w$' "$weak/w.s"; then echo "FAIL weak_absent: w is not read through the GOT"; fail=1
-  elif [ "$(uname -s)-$(uname -m)" = Linux-aarch64 ] && ! { cc -no-pie "$weak/w.s" -o "$weak/w" && "$weak/w"; }; then echo "FAIL weak_absent: run"; fail=1
-  else echo "ok   weak_absent: an absent weak function is null with --no-pie on arm64"; fi
-  rm -rf "$weak"
-fi
+weak=$(mktemp -d)
+if ! PATHB_QBE_TARGET=arm64 ruby scripts/pathb-ssa-build --no-pie tests/pathb-ssa/weak_absent.ir > "$weak/w.s" 2> "$weak/err"; then
+  echo "FAIL weak_absent: $(head -3 "$weak/err")"; fail=1
+elif ! grep -q ':got:w$' "$weak/w.s" || grep -q 'adrp.*[[:space:]]w$' "$weak/w.s"; then echo "FAIL weak_absent: w is not read through the GOT"; fail=1
+elif [ "$(uname -s)-$(uname -m)" = Linux-aarch64 ] && ! { cc -no-pie "$weak/w.s" -o "$weak/w" && "$weak/w"; }; then echo "FAIL weak_absent: run"; fail=1
+else echo "ok   weak_absent: an absent weak function is null with --no-pie on arm64"; fi
+rm -rf "$weak"
 exit $fail

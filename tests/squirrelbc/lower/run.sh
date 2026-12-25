@@ -2,7 +2,7 @@
 # Squirrel 3.2 bytecode -> Path B IR (tools/squirrelbc/sq_lower.cpp), end to end, for the lowered subset.
 #
 # Each program is compiled by the reference compiler (`sq -c`, default options), lowered (sq_lower), emitted to QBE IL by
-# scripts/pathb-qbe-emit.rb (run by scripts/mrb.rb), assembled by build/qbe/qbe, linked with the runtime in
+# scripts/pathb-qbe-emit.rb (run by scripts/mrb.rb), compiled by tools/pathb-cg, linked with the runtime in
 # tests/squirrelbc/runtime, and run. Three kinds of program:
 #   lower/*.nut        the printed result (one line) and the exit status (0) must equal the reference's (sqref).
 #   lower/rterr/*.nut  a runtime error: the message line and the exit status (1) must equal the reference's.
@@ -30,6 +30,7 @@ if [ -z "${SQ_BUILD:-}" ] || [ ! -x "$SQ_BUILD/bin/sq" ] || [ -z "${SQ_SRC:-}" ]
 fi
 sq=$SQ_BUILD/bin/sq
 
+codegen=$(ruby "$root/scripts/pathb-cg.rb") || exit 1
 c++ -std=c++17 -O1 -Wall -Wextra -o "$work/lower" "$src/sq_chunk.cpp" "$src/sq_lower.cpp" "$src/sq_lower_main.cpp" || exit 1
 cc -std=c99 -Wall -Wextra -c -o "$work/sqbcrt.o" "$dir/runtime/sqbcrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -c -o "$work/driver.o" "$dir/runtime/driver.c" || exit 1
@@ -42,7 +43,7 @@ build() {
   "$work/lower" "$cnut" > "$work/$base.ir" 2> "$work/$base.err" || { echo "lowering refused: $(cat "$work/$base.err")"; return 1; }
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
-  "$root/build/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
+  "$codegen" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "pathb-cg: $(cat "$work/$base.err")"; return 1; }
   cc -o "$work/$base" "$work/$base.s" "$work/sqbcrt.o" "$work/driver.o" -lm || { echo "link"; return 1; }
 }
 

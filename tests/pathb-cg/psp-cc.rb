@@ -17,8 +17,8 @@ sdk = `#{prefix}config --pspsdk-path`.strip
 abort("psp-cc: no psp-config") if sdk.empty?
 args = ARGV.reject { |a| a == "-lstdc++" }
 out = args[args.index("-o") + 1]
-qbe = File.join(__dir__, "../../3rd/qbe")   # (its tests' rt.h, and that over newlib)
-sources = args.select { |a| a.end_with?(".c", ".s", ".cpp") } + [File.join(qbe, "tools/csky/rt.c")]
+il = File.join(__dir__, "../il")   # (its tests' rt.h, and that over newlib)
+sources = args.select { |a| a.end_with?(".c", ".s", ".cpp") } + [File.join(il, "tools/csky/rt.c")]
 flags = args - sources - ["-o", out]
 libs = flags.select { |a| a.start_with?("-l") }
 flags -= libs
@@ -30,7 +30,7 @@ Dir.mktmpdir do |dir|
       src = File.join(dir, "f#{k}.c")
       File.write(src, llp64(File.read(s)))
     end
-    system(*(s.end_with?(".cpp") ? cxx : cc), "-G0", "-fsigned-char", "-fno-builtin", "-I#{File.dirname(File.expand_path(s))}", "-I#{File.join(qbe, "test/i386")}", *flags, "-c", src, "-o", o) &&
+    system(*(s.end_with?(".cpp") ? cxx : cc), "-G0", "-fsigned-char", "-fno-builtin", "-I#{File.dirname(File.expand_path(s))}", "-I#{File.join(il, "i386")}", *flags, "-c", src, "-o", o) &&
       system("#{prefix}objcopy", "--redefine-sym", "main=pathb_main", o) or exit(1)
     o
   end

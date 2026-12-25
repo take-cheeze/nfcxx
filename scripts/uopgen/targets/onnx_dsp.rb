@@ -8,7 +8,7 @@
 #
 # Supported so far (the rest raises Error, naming the op):
 #   - graph inputs and outputs float32 [M, K]-shaped (any rank; the last dimension is the row);
-#   - com.microsoft::MatMulNBits, bits 4, block_size 128, no zero points (or all 8), K % 128 == 0, N % 32 == 0, at most 32
+#   - com.microsoft::MatMulNBits, bits 4, block_size 128, no zero points (or all 8), K % 128 == 0, N % 32 == 0, at most 64
 #     rows: the HMX int4 GEMM (hmx_q4.rb's kernel; its weights repacked by pack_matmul_nbits). Values between ops stay fp16 on
 #     the device, as in the fork (GEMM_FP16), with an HVX conversion at the graph's inputs and outputs.
 # The calls, their kernel sources and the regions are what the fork's examples/dsp_graph_onnx.py captures for the same graph
@@ -407,7 +407,7 @@ module UopGen
         next nil unless mu[0] == :mul && mu[1] == [:acc] && mu[2].is_a?(Array) && mu[2][0] == :const
         mask = p.leaves[0]
         next nil unless mask.dtype == :f32 && mask.dims.size >= 2 && mask.dims[-2] == a.dims[2] &&
-                        OPS.bstrides(mask.dims, p.dims) == [0, 0, n, 1]
+                        OPS.bstrides(mask.dims, p.dims).each_with_index.map { |x, i| i < 2 && p.dims[i] == 1 ? 0 : x } == [0, 0, n, 1]
         rd = readers[node.outputs[0]]
         next nil unless rd.size == 1 && g.nodes[rd[0]].op_type == "MatMul" && g.nodes[rd[0]].domain.empty? &&
                         g.nodes[rd[0]].inputs[0] == node.outputs[0] && g.nodes[rd[0]].inputs[1] != node.outputs[0]

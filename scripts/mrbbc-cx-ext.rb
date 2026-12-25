@@ -16,7 +16,7 @@
 # C sources with `-I cruby_compat` and links them with the runtime, the layer and the driver whose feature table names the
 # extensions. The pins (gem, version, SHA-256, sources, flags) are tests/mrbbc/runtime/cruby_compat/test/gems.txt's rows; a gem
 # is fetched from rubygems.org once (CRUBY_COMPAT_GEMS or build/cruby_compat/gems). Needs what tests/mrbbc/runtime/cruby_compat/test/run.sh
-# needs (scripts/setup-mrbbc.sh and setup-qbe.sh done, a C compiler, the Onigmo library, curl for the gems).
+# needs (scripts/setup-mrbbc.sh done, a C and a C++ compiler, the Onigmo library, curl for the gems).
 require 'etc'
 require 'fileutils'
 require 'open3'
@@ -317,7 +317,7 @@ module MrbbcCxExt
     env = { 'BC2CPP_MRBBC_NATIVE' => p.natives.join(','), 'OUT_DIR' => work, 'OUT_SYMBOL' => 'app', 'MRBBC_CLOSED_REQUIRES' => '1' }  # (the gems' files are inlined: a require loads nothing)
     File.write(File.join(work, 'app.ir'), run_env(env, *ruby, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), '--mrbbc-value=8', prog))
     File.write(File.join(work, 'app.ssa'), run!(*ruby, File.join(ROOT, 'scripts/pathb-qbe-emit.rb'), File.join(work, 'app.ir')))
-    File.write(File.join(work, 'app.s'), run!(File.join(ROOT, 'build/qbe/qbe'), File.join(work, 'app.ssa')))
+    File.write(File.join(work, 'app.s'), run!(File.join(ROOT, 'scripts/mrbbc-codegen'), File.join(work, 'app.ssa')))
     run!('cc', '-c', '-x', 'assembler', File.join(work, 'app.s'), '-o', File.join(work, 'app.o'))
     run!(p.cxx, p.driver, File.join(work, 'app.o'), *p.objects, p.runtime, File.join(work, 'mrbrt.o'), onig_lib, '-lm', *p.libs,
          '-o', out)

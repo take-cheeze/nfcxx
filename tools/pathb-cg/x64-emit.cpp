@@ -21,10 +21,12 @@ struct X64Emit : Emit {
     if (ia32 && size == 8) size = 4;
     o += '%';
     if (isfreg(g)) {
-      t("xmm");
+      t(size == 32 ? "ymm" : "xmm");
       n(g - XMM0);
-    } else
-      t(Names[g][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3]);
+    } else {
+      const char *s = Names[g][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3];
+      o.append(s, s[2] ? s[3] ? 4 : 3 : 2);   // (two to four letters)
+    }
   }
   char suf(int size) const { return ia32 && size == 8 ? 'l' : size == 1 ? 'b' : size == 2 ? 'w' : size == 4 ? 'l' : 'q'; }
   static const char *fsuf(int size) { return size == 4 ? "ss" : "sd"; }
@@ -37,13 +39,13 @@ struct X64Emit : Emit {
   }
   void mem(const Mem &a) {
     if (a.fcon >= 0) {
-      t(".Lxfp");
+      local("Lxfp");
       n(a.fcon);
       t("(%rip)");
       return;
     }
     if (a.sym >= 0) {
-      o += m.syms[a.sym];
+      sym(m.syms[a.sym]);
       if (a.disp) {
         if (a.disp > 0) o += '+';
         n(a.disp);
@@ -173,13 +175,16 @@ struct X64Emit : Emit {
     }
     return false;
   }
+  bool vex = false;   // in a loop of 32-byte vectors, where an instruction of SSE would wait for the high halves of the registers
+  void v(const char *s) { t(vex ? "\tv" : "\t"), t(s); }
   void move(int d, int s, int size) {
     if (d == s) return;
     if (isfreg(d - 1)) {
-      t("\tmovaps ");
-      r(s, 16);
+      v("movaps ");
+      size = size == 32 ? 32 : 16;
+      r(s, size);
       comma();
-      r(d, 16);
+      r(d, size);
     } else {
       op("mov", size);
       r(s, size);
@@ -210,12 +215,12 @@ struct X64Emit : Emit {
       t("\n\tandq $-16, %rsp\n\tcallq __stack_chk_fail"), t(m.opt.pic ? "@plt\n\tud2\n" : "\n\tud2\n");
       o += l, t(":\n");
     }
-    if (cfi && state) t("\t.cfi_remember_state\n");
+    if (cfi && state && !apple) t("\t.cfi_remember_state\n");   // (its compact form of the tables has the frame only)
     if (pops()) {
       if (int32_t k = frame - f.mc->word * (int32_t)saves.size()) t("\tadd"), t(q), o += '$', n(k), comma(), r(RSP + 1, 8), nl();
       for (size_t k = saves.size(); k-- > 0;) t("\tpop"), t(q), r(saves[k].first + 1, 8), nl();
       t("\tpop"), t(q), r(RBP + 1, 8), nl();
-      if (cfi) t("\t.cfi_def_cfa %rsp, 8\n");
+      if (cfi && !apple) t("\t.cfi_def_cfa %rsp, 8\n");
       return;
     }
     for (auto &s : fsaves) t("\tmovaps "), n(s.second), t(leaf ? "(%rsp), " : "(%rbp), "), r(s.first + 1, 16), nl();
@@ -232,10 +237,59 @@ struct X64Emit : Emit {
       n(frame);
       t(", %rsp\n");
     }
-    if (cfi) t("\t.cfi_def_cfa %rsp, 8\n");
+    if (cfi && !apple) t("\t.cfi_def_cfa %rsp, 8\n");
   }
   void restore(bool state) {
-    if (cfi && state) t("\t.cfi_restore_state\n");
+    if (cfi && state && !apple) t("\t.cfi_restore_state\n");
+  }
+
+  static constexpr const char *Pack[] = {"packssdw ", "packusdw ", "packuswb "};
+  static constexpr const char *Cvt[] = {"cvtdq2pd", "cvtdq2ps", "cvttpd2dq", "cvttps2dq", "cvtps2pd", "cvtpd2ps"};
+  static constexpr const char *Unpk[2][9] = {{"", "lbw ", "lwd ", "", "ldq ", "", "", "", "lqdq "}, {"", "hbw ", "hwd ", "", "hdq ", "", "", "", "hqdq "}};
+  void vector(const MIns &i) {   // MVec in VEX, whose result has a register of its own
+    static const char *const Names[] = {"add", "sub", "mul", "div", "and", "andn", "or", "xor", "sll", "srl", "sra", "cmpeq", "cmpgt", "unpck"};
+    const bool w = i.size == W || i.size == S, fp = i.size == S || i.size == D;
+    const int z = i.sz;
+    switch (i.cc) {
+      case VBcast:
+        if (!fp) t(w ? "\tvmovd " : "\tvmovq "), r(i.a, w ? 4 : 8), comma(), r(i.d, 16), nl();
+        t(!fp ? w ? "\tvpbroadcastd " : "\tvpbroadcastq " : w ? "\tvbroadcastss " : z == 32 ? "\tvbroadcastsd " : "\tvmovddup ");
+        r(fp ? i.a : i.d, 16);
+        break;
+      case VShuf: t("\tvpshufd $"), n(i.imm), comma(), r(i.a, z); break;
+      case VLow:
+        if (fp) return move(i.d, i.a, 16);
+        t(w ? "\tvmovd " : "\tvmovq "), r(i.a, 16), comma(), r(i.d, w ? 4 : 8);
+        return nl();
+      case VHalf: t("\tvextracti128 $1, "), r(i.a, 32); break;
+      case VPair: t("\tvinserti128 $1, "), r(i.b, 16), comma(), r(i.a, 32); break;
+      case VMull: t("\tvpmulld "), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VMovx:
+        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t((i.imm & 15) == 1 ? "bd " : (i.imm & 15) == 2 ? "wd " : "dq "), r(i.a, 16);
+        break;
+      case VPermq: t("\tvpermq $"), n(i.imm), comma(), r(i.a, z); break;
+      case VPerm2: t("\tvperm2i128 $"), n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VShuf2: case VCmpf:
+        t(i.cc == VShuf2 ? "\tvshufps $" : w ? "\tvcmpps $" : "\tvcmppd $");
+        n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z);
+        break;
+      case VPack: t("\tv"), t(Pack[i.imm]), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VCvt: t("\tv"), t(Cvt[i.imm & 15]), o += ' ', r(i.a, i.imm & 16 ? 32 : (i.imm & 1) ? z : 16); break;
+      case VMaskload: t(i.size == 4 ? "\tvpmaskmovd " : "\tvpmaskmovq "), mem(i.mem), comma(), r(i.a, z); break;
+      case VMaskstore:
+        t(i.size == 4 ? "\tvpmaskmovd " : "\tvpmaskmovq "), r(i.a, z), comma(), r(i.b, z), comma(), mem(i.mem);
+        return nl();
+      default:
+        t(fp ? "\tv" : "\tvp"), t(Names[i.cc]);
+        if (fp) t(w ? "ps " : "pd ");
+        else if (i.cc == VUnpk) t(Unpk[i.imm >> 4][i.imm & 15]);
+        else if (i.cc >= VAnd && i.cc <= VXor) o += ' ';
+        else if (i.size >= LaneB) t(i.size == LaneB ? "b " : i.cc == VMul ? "lw " : "w ");
+        else if (i.cc == VMul) t("udq ");
+        else t(w ? "d " : "q ");
+        src(i, i.b, z), comma(), r(i.a, z);
+    }
+    comma(), r(i.d, z), nl();
   }
 
   void ins(const MIns &i, bool last) {
@@ -243,16 +297,15 @@ struct X64Emit : Emit {
     switch (i.op) {
       case MMov: return move(i.d, i.a, i.sz);
       case MFmov:
-        t(i.sz == 8 ? "\tmovq " : "\tmovd ");
+        v(i.sz == 8 ? "movq " : "movd ");
         r(i.a, i.sz);
         comma();
         r(i.d, i.sz);
         return nl();
       case MImm:
         if (i.fp) {
-          t("\txorps ");
-          r(i.d, 16);
-          comma();
+          v("xorps ");
+          for (int k = vex; k >= 0; k--) r(i.d, 16), comma();
           r(i.d, 16);
           return nl();
         }
@@ -277,9 +330,9 @@ struct X64Emit : Emit {
         return nl();
       case MLea: {
         const Mem &a = i.mem;
-        if (a.sym >= 0 && m.opt.abs && !ia32) {
+        if (a.sym >= 0 && m.opt.abs && !ia32 && !apple) {
           t("\tmovq $");
-          o += m.syms[a.sym];
+          sym(m.syms[a.sym]);
           if (a.disp > 0) o += '+';
           if (a.disp) n(a.disp);
           comma();
@@ -288,7 +341,7 @@ struct X64Emit : Emit {
         }
         if (a.sym >= 0 && a.thread) {
           t(win ? "\tmovq .refptr." : "\tmovq ");
-          o += m.syms[a.sym];
+          sym(m.syms[a.sym]);
           t(win ? "(%rip), " : "@GOTPCREL(%rip), ");
           r(i.d, 8);
           nl();
@@ -311,9 +364,13 @@ struct X64Emit : Emit {
       }
       case MTls: {
         const Mem &a = i.mem;
+        if (apple) {   // (of its descriptor)
+          t("\tmovq "), sym(m.syms[a.sym]), t("@tlvp(%rip), "), r(i.d, 8);
+          return nl();
+        }
         if (a.thread) {
           t("\tmovq ");
-          o += m.syms[a.sym];
+          sym(m.syms[a.sym]);
           t("@gottpoff(%rip), ");
           r(i.d, 8);
           t("\n\taddq %fs:0, ");
@@ -325,7 +382,7 @@ struct X64Emit : Emit {
         t("\tmovq %fs:0, ");
         r(i.d, 8);
         t("\n\tleaq ");
-        o += m.syms[a.sym];
+        sym(m.syms[a.sym]);
         t("@tpoff");
         if (a.disp > 0) o += '+';
         if (a.disp) n(a.disp);
@@ -336,7 +393,7 @@ struct X64Emit : Emit {
         return nl();
       }
       case MLoad:
-        if (i.fp) t(i.size == 4 ? "\tmovss " : i.size == 8 ? "\tmovsd " : "\tmovups ");
+        if (i.fp) v(i.size == 4 ? "movss " : i.size == 8 ? "movsd " : i.sz == 32 && i.size == 16 ? "broadcasti128 " : "movups ");
         else if (i.size == 8) t("\tmovq ");
         else if (i.size == 4) t(i.sign && i.sz == 8 ? "\tmovslq " : "\tmovl ");
         else {
@@ -347,10 +404,10 @@ struct X64Emit : Emit {
         }
         mem(i.mem);
         comma();
-        r(i.d, i.sign ? i.sz : i.size == 8 ? 8 : 4);
+        r(i.d, i.fp ? i.sz : i.sign ? i.sz : i.size == 8 ? 8 : 4);
         return nl();
       case MStore:
-        if (i.fp && !i.hasimm) t(i.size == 4 ? "\tmovss " : i.size == 8 ? "\tmovsd " : "\tmovups ");
+        if (i.fp && !i.hasimm) v(i.size == 4 ? "movss " : i.size == 8 ? "movsd " : "movups ");
         else op("mov", i.size);
         if (i.hasimm) {
           o += '$';
@@ -388,16 +445,16 @@ struct X64Emit : Emit {
       case MAlu: {
         static const char *const Int[9] = {"add", "or", "", "", "and", "sub", "xor", "", "imul"};
         if (i.alu >= AluFadd) {
-          if (i.alu >= AluFxor) t(i.alu == AluFxor ? "\txorps " : "\tandps ");
+          if (i.alu >= AluFxor) v(i.alu == AluFxor ? "xorps " : "andps ");
           else {
             static const char *const Fp[4] = {"add", "sub", "mul", "div"};
-            o += '\t';
-            t(Fp[i.alu - AluFadd]);
+            v(Fp[i.alu - AluFadd]);
             t(fsuf(i.sz));
             o += ' ';
           }
           src(i, i.b, 16);
           comma();
+          if (vex) r(i.d, 16), comma();
           r(i.d, 16);
           return nl();
         }
@@ -440,6 +497,13 @@ struct X64Emit : Emit {
         r(i.d, i.sz);
         return nl();
       case MUn:
+        if (i.alu == Bsf) {
+          op("bsf", i.sz);
+          r(i.a, i.sz);
+          comma();
+          r(i.d, i.sz);
+          return nl();
+        }
         op("neg", i.sz);
         r(i.d, i.sz);
         return nl();
@@ -508,13 +572,14 @@ struct X64Emit : Emit {
         else rm(i.a, i.sz);
         return nl();
       case MVec: {
-        bool w = i.size == W, ps = i.size == S, fp = isfp(i.size);
-        const char *lane = w ? "d " : "q ";
+        if (vex) return vector(i);
+        bool w = i.size == W, ps = i.size == S, fp = ps || i.size == D;
+        const char *lane = w ? "d " : i.size == LaneB ? "b " : i.size == LaneH ? "w " : "q ";
         const char *name = nullptr;
         switch (i.cc) {
           case VAdd: name = fp ? "add" : "padd"; break;
           case VSub: name = fp ? "sub" : "psub"; break;
-          case VMul: name = fp ? "mul" : "pmulu"; break;
+          case VMul: name = fp ? "mul" : i.size == LaneH ? "pmullw " : "pmuludq "; break;
           case VDiv: name = "div"; break;
           case VAnd: name = fp ? "and" : "pand "; break;
           case VAndn: name = fp ? "andn" : "pandn "; break;
@@ -525,7 +590,10 @@ struct X64Emit : Emit {
           case VSar: name = "psra"; break;
           case VEq: name = "pcmpeqd "; break;
           case VGt: name = "pcmpgtd "; break;
-          case VUnpk: name = "punpckldq "; break;
+          case VUnpk: t("\tpunpck"), t(Unpk[i.imm >> 4][i.imm & 15]), r(i.b, 16); break;
+          case VPack: o += '\t', t(Pack[i.imm]), r(i.b, 16); break;
+          case VShuf2: case VCmpf: t(i.cc == VShuf2 ? "\tshufps $" : ps ? "\tcmpps $" : "\tcmppd $"), n(i.imm), comma(), r(i.b, 16); break;
+          case VCvt: o += '\t', t(Cvt[i.imm & 15]), o += ' ', r(i.a, 16); break;
           case VBcast:
             if (!fp) t(w ? "\tmovd " : "\tmovq "), r(i.a, w ? 4 : 8), comma(), r(i.d, 16), nl();
             t(w || ps ? "\tpshufd $0, " : "\tpshufd $68, ");
@@ -544,7 +612,6 @@ struct X64Emit : Emit {
           o += '\t';
           t(name);
           if (fp) t(ps ? "ps " : "pd ");
-          else if (i.cc == VMul) t("dq ");
           else if (o.back() != ' ') t(lane);
           if (i.hasimm) o += '$', n(i.imm);
           else r(i.b, 16);
@@ -581,6 +648,7 @@ struct X64Emit : Emit {
         return nl();
       }
       case MCvt:
+        if (vex) throw Error{"a conversion among vectors of 32 bytes"};
         if (i.fp) {
           if (i.afp) t(i.size == 4 ? "\tcvtss2sd " : "\tcvtsd2ss ");
           else {
@@ -614,8 +682,8 @@ struct X64Emit : Emit {
         bool site = eh && callsite(c.eh, pad);
         t(c.tail ? "\tjmp " : ia32 ? "\tcalll " : "\tcallq ");
         if (c.sym >= 0) {
-          o += m.syms[c.sym];
-          if (c.plt && !win) t("@plt");
+          sym(m.syms[c.sym]);
+          if (c.plt && !win && !apple) t("@plt");
         } else if (ia32)
           o += '*', rm(i.a, 4);
         else
@@ -785,7 +853,7 @@ struct X64Emit : Emit {
       auto eight = [](uint8_t &x) { if (x == 8) x = 4; };
       for (MBlk &b : f.blk)
         for (MIns &i : b.ins) eight(i.sz), eight(i.size);
-    } else
+    } else if (!apple)
       t("\tendbr64\n");
     if (win && f.f->variadic && !leaf) {   // (to where the others are)
       static const int8_t Int[4] = {RCX, RDX, R8, R9};
@@ -805,14 +873,17 @@ struct X64Emit : Emit {
     }
     auto down = [&](int32_t by) {
       if (win && by >= 4096) {   // (its pages have to be touched in their order)
-        for (const Param &p : f.f->params)
-          if (p.env) throw Refuse{"an environment and a large frame"};
+        bool env = false;   // (it comes in rax; the function keeps the others)
+        for (const Param &p : f.f->params) env = env || p.env;
+        if (env) t("\tmovq %rax, %r11\n");
         t("\tmovl $"), n(by), t(", %eax\n\tcallq ___chkstk_ms\n\tsubq %rax, %rsp\n");
+        if (env) t("\tmovq %r11, %rax\n");
         return;
       }
       if (by) t("\tsub"), t(q), o += '$', n(by), comma(), r(RSP + 1, 8), nl();
     };
     if (leaf) down(frame);
+    auto place = [&](const std::pair<int, int32_t> &s) { t("\t.cfi_offset "), r(s.first + 1, 8), comma(), n(s.second - 16), nl(); };
     for (auto &s : saves) {
       t(leaf ? "\tmov" : "\tpush"), t(q);
       r(s.first + 1, 8);
@@ -822,15 +893,10 @@ struct X64Emit : Emit {
         t("(%rsp)");
       }
       nl();
-      if (cfi) {
-        t("\t.cfi_offset ");
-        r(s.first + 1, 8);
-        comma();
-        n(s.second - 16);
-        nl();
-      }
+      if (cfi && !apple) place(s);
       sehsave("\t.seh_savereg ", s.first, s.second, 8);
     }
+    for (size_t k = saves.size(); k-- > 0 && cfi && apple;) place(saves[k]);   // (the assembler wants the lowest first)
     if (!leaf) down(frame - f.mc->word * (int32_t)saves.size());
     for (auto &s : fsaves) {
       t("\tmovaps "), r(s.first + 1, 16), comma(), n(s.second), t(leaf ? "(%rsp)\n" : "(%rbp)\n");
@@ -843,9 +909,9 @@ struct X64Emit : Emit {
       int32_t at = f.objs[f.vaobj].off;
       for (int k = f.vaint; k < 6; k++) t("\tmovq "), r(Int[k] + 1, 8), comma(), n(at + 8 * k), t("(%rbp)\n");
       if (f.vafp < 8 && !m.opt.nofp) {
-        t("\ttestb %al, %al\n\tje .Lxva"), n(label), nl();
+        t("\ttestb %al, %al\n\tje "), local("Lxva"), n(label), nl();
         for (int k = f.vafp; k < 8; k++) t("\tmovaps "), r(XMM0 + k + 1, 16), comma(), n(at + 48 + 16 * k), t("(%rbp)\n");
-        t(".Lxva"), n(label), t(":\n");
+        local("Lxva"), n(label), t(":\n");
       }
     }
     blocks();
@@ -861,6 +927,7 @@ struct X64Emit : Emit {
       }
       if (b.pad >= 0) mark("p", k), t(":\n");
       pad = b.eh;
+      vex = b.wide;
       bool last = next < 0;
       for (size_t z = 0; z < b.ins.size(); z++) {
         line(b.ins[z].loc);
@@ -870,6 +937,7 @@ struct X64Emit : Emit {
       }
       keep = false;
       line(b.loc);
+      if (b.zero) t("\tvzeroupper\n");
       switch (b.jt) {
         case Jjmp:
           if (b.s1 == next) break;
@@ -905,16 +973,16 @@ struct X64Emit : Emit {
             for (int32_t x : b.tab) jumptables += "\t.int .Lxbb" + std::to_string(label + x) + "\n";
             break;
           }
-          t("\tleaq .Lxjt");
+          t("\tleaq "), local("Lxjt");
           n(label);
           o += '_';
           n(tl);
           t("(%rip), %r11\n\tjmpq *(%r11, ");
           r(b.jreg, 8);
           t(", 8)\n");
-          std::string save;
+          Text save;
           save.swap(o);
-          t(".p2align 3\n.Lxjt");
+          t(".p2align 3\n"), local("Lxjt");
           n(label);
           o += '_';
           n(tl);
@@ -924,7 +992,7 @@ struct X64Emit : Emit {
             lab(x);
             nl();
           }
-          jumptables += o;
+          jumptables.append(o.data(), o.size());
           o.swap(save);
           break;
         }
@@ -932,11 +1000,11 @@ struct X64Emit : Emit {
           if (b.tail) break;
           if (pops()) {   // (long enough to have it once)
             if (shared) {
-              t("\tjmp .Lxret"), n(label), nl();
+              t("\tjmp "), local("Lxret"), n(label), nl();
               break;
             }
             shared = true;
-            t(".Lxret"), n(label), t(":\n");
+            local("Lxret"), n(label), t(":\n");
           }
           epilogue(!last);
           t(f.pop ? "\tret $4\n" : "\tret\n");
@@ -954,15 +1022,18 @@ struct X64Emit : Emit {
 void x64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs) { X64Emit(m, f, out, refs, label).run(); }
 
 void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs) {
+  int64_t all = f.outsize;   // (an offset has 32 bits)
+  for (const FrameObj &x : f.objs) all += x.size + x.align;
+  if (all > 0x7fff0000) throw Error{"a frame of 2 GB or more"};
   (f.mc->arch == A64 ? a64_emit : f.mc->arch == R64 ? r64_emit : f.mc->arch == CK ? csky_emit : f.mc->arch == MP ? mips_emit : x64_emit)(m, f, out, labels, refs);
   labels += (int)f.blk.size();
 }
 
 // DW.ref.NAME: a pointer to NAME that the tables reach relative to themselves.
 void emit_ref(const std::string &s, std::string &out, const Options &opt) {
-  std::string d = "DW.ref." + s;
+  std::string d = dwref(s), in = s[0] == '"' ? "\".data.rel.local." + d.substr(1) : ".data.rel.local." + d;
   const bool w = opt.words();
-  out += "\t.hidden " + d + "\n\t.weak " + d + "\n\t.section .data.rel.local." + d + ",\"awG\",@progbits," + d + ",comdat\n\t.p2align " + (w ? "2" : "3") + "\n\t.type " + d +
+  out += "\t.hidden " + d + "\n\t.weak " + d + "\n\t.section " + in + ",\"awG\",@progbits," + d + ",comdat\n\t.p2align " + (w ? "2" : "3") + "\n\t.type " + d +
          ", @object\n\t.size " + d + (w ? ", 4\n" : ", 8\n") + d + (w ? ":\n\t.long " : ":\n\t.quad ") + s + "\n\t.text\n";
 }
 

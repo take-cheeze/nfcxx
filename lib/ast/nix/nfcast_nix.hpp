@@ -9,7 +9,7 @@
 //
 // A value is 16 bytes: a tag and what it holds. Three tags are for what is not evaluated yet: a thunk (an expression and its variables), an
 // application, and a blackhole, which is a thunk that is being evaluated. force() puts the result in their place, so nothing is evaluated twice.
-// All memory of a State is freed with it, and none before.
+// All memory of a State is freed with it, and none before, unless the State has a collector: State::collectAfter().
 #pragma once
 #include <csignal>
 #include <cstdint>
@@ -132,8 +132,9 @@ struct StrData {
 StrData *makeStr(std::string_view s, const Ctx *ctx = nullptr);
 const Ctx *makeCtx(const CtxSet &s);
 
+inline constexpr int auxShift = sizeof(void *) == 8 ? 8 : 32;   // where pointers have 32 bits, one is in a word of its own: the collector finds it
 struct Value {
-  uint64_t w = tNull;   // the tag, and 56 bits of a pointer or a size
+  uint64_t w = tNull;   // the tag, and above it a pointer or a size
   union {
     int64_t i;
     double d;
@@ -144,8 +145,8 @@ struct Value {
     Env *env;
   };
   Tag tag() const { return (Tag)(w & 0xff); }
-  uint64_t aux() const { return w >> 8; }
-  void set(Tag t, const void *aux, const void *ptr) { w = (uint64_t)(uintptr_t)aux << 8 | t, p = const_cast<void *>(ptr); }
+  uint64_t aux() const { return w >> auxShift; }
+  void set(Tag t, const void *aux, const void *ptr) { w = (uint64_t)(uintptr_t)aux << auxShift | t, p = const_cast<void *>(ptr); }
   void mkInt(int64_t v) { w = tInt, i = v; }
   void mkFloat(double v) { w = tFloat, d = v; }
   void mkBool(bool v) { w = tBool, i = v; }
@@ -154,7 +155,7 @@ struct Value {
   void mkStr(std::string_view v, const CtxSet &c) { w = tString, s = makeStr(v, c.empty() ? nullptr : makeCtx(c)); }
   void mkPath(std::string_view v) { w = tPath, s = makeStr(v); }
   void mkAttrs(Attrs *a) { w = tAttrs, at = a; }
-  void mkList(Value **v, size_t n) { w = (uint64_t)n << 8 | tList, l = v; }
+  void mkList(Value **v, size_t n) { w = (uint64_t)n << auxShift | tList, l = v; }
   void mkApp(Value *f, Value *a) { set(tApp, f, a); }
   size_t size() const { return aux(); }
   std::string_view sv() const { return s->sv(); }
@@ -193,8 +194,29 @@ struct Env {
 };
 Value *newValue();
 
+// The allocator for a container that holds values, whose elements a collector could not find elsewhere: they are in its memory, where the container
+// itself is on the stack. One that is not (a global, a member of an object from "new") needs a Root for each value.
+struct Heap;
+Heap *heapNow();
+void *heapAny(Heap *h, size_t n);
+template <class T> struct GcAlloc {
+  using value_type = T;
+  using propagate_on_container_copy_assignment = std::true_type;
+  using propagate_on_container_move_assignment = std::true_type;
+  using propagate_on_container_swap = std::true_type;
+  Heap *heap = heapNow();
+  GcAlloc() = default;
+  template <class U> GcAlloc(const GcAlloc<U> &o) : heap(o.heap) {}
+  T *allocate(size_t n) { return (T *)(heap ? heapAny(heap, n * sizeof(T)) : ::operator new(n * sizeof(T))); }
+  void deallocate(T *p, size_t) {
+    if (!heap) ::operator delete(p);
+  }
+  template <class U> bool operator==(const GcAlloc<U> &o) const { return heap == o.heap; }
+};
+using Values = std::vector<Value *, GcAlloc<Value *>>;
+
 struct AttrsBuilder {
-  std::vector<Attr> a;
+  std::vector<Attr, GcAlloc<Attr>> a;
   Value &add(const Str &name) { Value *v = newValue(); v->mkNull(); a.push_back({intern(name), 0, v}); return *v; }
   void add(const Str &name, Value *v, Pos p = 0) { a.push_back({intern(name), p, v}); }
   void add(Sym name, Value *v, Pos p = 0) { a.push_back({name, p, v}); }
@@ -228,8 +250,10 @@ struct Host {
   virtual Str realise(const std::set<Str> &ctx, Str s);   // builds what S refers to and gives S with the paths of that; S
   virtual void fileContext(const Str &path, const Str &contents, std::set<Str> &ctx);   // what the text of a file refers to
   virtual void stopped(EvalError *e, const Str &why);   // the debugger: for an error, or anywhere
+  virtual void marked();   // in a collection, when State::alive() can tell what will go. It may not evaluate anything, or make values
 };
 
+struct State;
 struct Owned {   // made with new, in the memory of the State, and destroyed with it
   Owned *before;
   Owned();
@@ -261,9 +285,32 @@ struct SrcText {
 struct Watch;   // of calls: State::watch()
 [[noreturn]] void stackOverflow(Pos p);
 
+// Keeps a value that is not on a stack of the evaluation, nor in another value: for what a host holds in its own objects.
+struct Root {
+  Value *v = nullptr;
+  Root() = default;
+  Root(Value *x) : v(x) { link(); }
+  Root(const Root &o) : v(o.v) { link(); }
+  Root &operator=(const Root &o) { return *this = o.v; }
+  Root &operator=(Value *x) { return v = x, link(), *this; }
+  ~Root() { unlink(); }
+  operator Value *() const { return v; }
+  Value *operator->() const { return v; }
+
+ private:
+  friend struct State;
+  friend struct Heap;
+  State *s = nullptr;   // the one that was entered when it got its first value; null after that is gone
+  Root *next = nullptr, **before = nullptr;
+  void link();
+  void unlink();
+};
+
 struct State {
   Host &host;
   char *memory = nullptr, *memoryEnd = nullptr;   // the rest of the last chunk
+  char *codeMemory = nullptr, *codeEnd = nullptr; // with a collector, that is this one, for Permanent
+  bool permanent = false;
   bool debugging = false, stepping = false;       // stepping: the next frame that is shown stops the evaluation
   Watch *watching = nullptr;
   int callDepth = 0, maxDepth = 10000;            // of calls, and values in values
@@ -271,6 +318,10 @@ struct State {
   int tryDepth = 0;                               // the calls of tryEval that are running
   DebugFrame *debugTop = nullptr;
   std::vector<std::pair<void *, size_t>> chunks;
+  Heap *heap = nullptr;                           // with a collector: all but the parsed code, which is in the chunks
+  Root *roots = nullptr;
+  uint64_t collections = 0;
+  unsigned stress = 0;                            // for tests: collects at each STRESSth allocation
   Owned *owned = nullptr;
   std::vector<const Str *> names;
   std::unordered_map<std::string_view, Sym> symbols;
@@ -289,6 +340,15 @@ struct State {
   // tells of each call (trace-function-calls), and looks HZ times a second which are running; 0: not
   void watch(bool trace, uint64_t hz);
   std::map<Str, uint64_t> samples() const;        // "OUTER;INNER" and how often it was seen
+  // Starts the collector, which has to be done before setBuiltins(): it runs when BYTES more are in use, or twice as many as were left by the last
+  // time, if that is more. A later call changes BYTES. Values that only C++ knows need a place where it looks: the stack, GcAlloc, or a Root.
+  void collectAfter(size_t bytes);
+  bool collect();                                 // now. False: there is no collector, or this is a coroutine's stack, which it cannot search
+  size_t liveBytes() const;                       // what the last collection left
+  bool alive(const void *p) const;                // in Host::marked()
+
+ private:
+  void endHeap();
 };
 extern constinit thread_local State *interp;   // the one that this thread works with
 struct Enter {
@@ -314,21 +374,38 @@ inline void checkStack(State *s, Pos p) {
 inline constexpr size_t evalStackSize = sizeof(void *) == 8 ? (size_t)(4ull << 30) : (size_t)256 << 20;
 void onEvalStack(const std::function<void()> &f, size_t size = evalStackSize);
 
-void *moreMemory(size_t n);
-inline void *allocBytes(size_t n) {   // zeroed
+enum MemKind : uint8_t { memAny, memBytes, memStr, memValue, memPointers, memAttrs };   // what is in it: memAny is searched for anything like a pointer
+void *moreMemory(size_t n, MemKind k);
+inline void *allocBytes(size_t n, MemKind k = memAny) {   // zeroed
   n = (n + 15) & ~(size_t)15;
   State *s = interp;
-  if ((size_t)(s->memoryEnd - s->memory) < n) [[unlikely]] return moreMemory(n);
+  if ((size_t)(s->memoryEnd - s->memory) < n) [[unlikely]] return moreMemory(n, k);
   void *r = s->memory;
   s->memory += n;
   return r;
 }
-inline void *Owned::operator new(size_t n) { return allocBytes(n); }
+// While it lives, what is allocated stays as long as the State: for parsed code. It may not refer to other values.
+struct Permanent {
+  State *s = interp;
+  const bool was = s->permanent;
+  Permanent() { if (!was) flip(); }
+  ~Permanent() { if (!was) flip(); }
+  Permanent(const Permanent &) = delete;
+
+ private:
+  void flip() {
+    s->permanent = !s->permanent;
+    if (s->heap) std::swap(s->memory, s->codeMemory), std::swap(s->memoryEnd, s->codeEnd);   // the fast path is empty with a collector
+  }
+};
+inline void *Owned::operator new(size_t n) { return Permanent(), allocBytes(n, memAny); }
+inline Heap *heapNow() { return interp ? interp->heap : nullptr; }
 inline Owned::Owned() : before(interp->owned) { interp->owned = this; }
-inline Value *newValue() { return (Value *)allocBytes(sizeof(Value)); }
-inline Attrs *allocAttrs(size_t n) { return (Attrs *)allocBytes(sizeof(Attrs) + n * sizeof(Attr)); }
-inline Env *allocEnv(size_t n) { return (Env *)allocBytes(sizeof(Env) + n * sizeof(Value *)); }
-inline Value **allocList(size_t n) { return n ? (Value **)allocBytes(n * sizeof(Value *)) : nullptr; }
+inline Value *newValue() { return (Value *)allocBytes(sizeof(Value), memValue); }
+inline Value *newValue(const Value &v) { Value *r = newValue(); return *r = v, r; }
+inline Attrs *allocAttrs(size_t n) { return (Attrs *)allocBytes(sizeof(Attrs) + n * sizeof(Attr), memAttrs); }
+inline Env *allocEnv(size_t n) { return (Env *)allocBytes(sizeof(Env) + n * sizeof(Value *), memPointers); }
+inline Value **allocList(size_t n) { return n ? (Value **)allocBytes(n * sizeof(Value *), memPointers) : nullptr; }
 
 // --- the builtins ---
 void addPrimOp(AttrsBuilder &b, const Str &name, int arity, std::function<void(Value **, Pos, Value &)> fn);

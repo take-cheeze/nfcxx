@@ -246,4 +246,17 @@ def headId (l : List HeadInst) : Nat := l.head!.id
 def runHeadBang : Nat :=
   headId [⟨7, 1⟩, ⟨9, 2⟩] + ([3, 4] : List Nat).head! + ([4, 6] : List Nat).getLast! + (#[4, 6] : Array Nat).back!
 
+-- `l[i]?` and `l[i]!` of a list, which share their instance with those of an array.
+def listAt (l : List HeadInst) (i : Nat) : Nat := match l[i]? with
+  | some h => h.id
+  | none => 100
+
+def runListIndex : Nat :=
+  let l : List HeadInst := [⟨7, 1⟩, ⟨9, 2⟩]
+  let ps : List (Nat × Nat) := [(1, 2), (3, 4)]
+  listAt l 0 + listAt l 1 + listAt l 2 + listAt [] 0 + (ps[1]?.getD (0, 0)).2 + ([5, 6] : List Nat)[1]! + l[0]!.w +
+    (#[40, 50] : Array Nat)[1]!
+
+def runListIndexPanic : Nat := ([5, 6] : List Nat)[2]! + 3
+
 def runHeadPanic : Nat := headId [] + 5 + ([] : List Nat).head!

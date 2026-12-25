@@ -141,7 +141,7 @@ struct MipsEmit : Emit {
         if (i.cc == CcLE || i.cc == CcBE) threei("xori", d, d, 1);
         return;
     }
-    throw Refuse{"a condition"};
+    throw Error{"a condition"};
   }
   void jump(const MIns &c, uint8_t cc, int32_t to) {
     if (c.afp) {   // (the selection's condition is CcNE: the comparison holds)
@@ -279,7 +279,7 @@ struct MipsEmit : Emit {
         return sum(i.d, SP, f.outsize);
       case MCall: {
         const MCallInfo &c = f.calls[i.call];
-        if (c.sym >= 0 && !m.syms[c.sym].compare(0, 8, "__pathb_")) throw Refuse{"a helper of the driver's (" + m.syms[c.sym] + ")"};
+        if (c.sym >= 0 && !m.syms[c.sym].compare(0, 8, "__pathb_")) throw Error{"a helper of the driver's (" + m.syms[c.sym] + ")"};
         bool site = eh && callsite(c.eh, pad);
         if (c.sym >= 0) op("jal"), o += m.syms[c.sym], nl();
         else if (i.a < 0) load(T9, place(i.a)), t("\tjalr\t$25\n");
@@ -329,7 +329,7 @@ struct MipsEmit : Emit {
     std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return f.objs[a].size < f.objs[b].size; });
     int64_t sum = to;
     for (int32_t k : ord) sum += ((int64_t)f.objs[k].size + 7) & ~7ll;
-    if (sum > 0x3fffffff) throw Refuse{"a frame of that size"};
+    if (sum > 0x3fffffff) throw Error{"a frame of that size"};
     for (int32_t k : ord) {
       FrameObj &x = f.objs[k];
       int32_t al = x.align >= 8 ? 8 : x.align >= 4 ? 4 : (int32_t)std::max(x.align, 1u);
@@ -406,17 +406,17 @@ struct MipsEmit : Emit {
         }
         case Jtab: {
           int64_t many = (int64_t)b.tab.size();
-          if (many > 32767) throw Refuse{"a jump table of that size"};
+          if (many > 32767) throw Error{"a jump table of that size"};
           threei("sltiu", AT, b.jreg, many);
           t("\tbeq\t$1, $0, "), lab(b.s1), nl();
           std::string l = ".Lxjt" + std::to_string(label) + "_" + std::to_string(tablelabel++);
           threei("sll", AT, b.jreg, 2);
           t("\tlui\t$24, %hi("), o += l, t(")\n\taddu\t$1, $1, $24\n\tlw\t$1, %lo("), o += l, t(")($1)\n\tjr\t$1\n");
-          std::string save;
+          Text save;
           save.swap(o);
           t("\t.balign 4\n"), o += l, t(":\n");
           for (int32_t x : b.tab) t("\t.word "), lab(x), nl();
-          jumptables += o;
+          jumptables.append(o.data(), o.size());
           o.swap(save);
           break;
         }
