@@ -270,7 +270,7 @@ FN(function_hasInstance) {
 
 // ---- URI functions ----
 
-static bool hex2(const std::u16string& s, std::size_t i, int& out) {
+static bool hex2(std::u16string_view s, std::size_t i, int& out) {
   if (i + 1 >= s.size()) return false;
   auto h = [](char16_t c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
   int a = h(s[i]), b = h(s[i + 1]);
@@ -284,7 +284,7 @@ FN(uri_encode) {
   StateImpl& I = *S.I;
   Str* in;
   TRY(I.to_str(a[0], in));
-  const std::u16string& s = in->s;
+  std::u16string_view s = in->s;
   const char* keep = which(data) ? "-_.!~*'()" : "-_.!~*'();/?:@&=+$,#";
   std::u16string r;
   for (std::size_t i = 0; i < s.size(); i++) {
@@ -321,7 +321,7 @@ FN(uri_decode) {
   StateImpl& I = *S.I;
   Str* in;
   TRY(I.to_str(a[0], in));
-  const std::u16string& s = in->s;
+  std::u16string_view s = in->s;
   const char* reserved = which(data) ? "" : ";/?:@&=+$,#";
   std::u16string r;
   for (std::size_t i = 0; i < s.size(); i++) {
@@ -364,7 +364,7 @@ FN(annexb_escape) {
   StateImpl& I = *S.I;
   Str* in;
   TRY(I.to_str(a[0], in));
-  const std::u16string& s = in->s;
+  std::u16string_view s = in->s;
   std::u16string r;
   if (which(data) == 0) {
     for (char16_t c : s) {
