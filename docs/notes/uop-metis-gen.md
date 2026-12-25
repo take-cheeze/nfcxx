@@ -118,8 +118,27 @@ With every default on (real-channel guard, `post`, `halve`), the torchvision mod
 | ResNet-18 | 872 | 3846 | 78.2% | 78.8% | (first real-weight run) |
 | ResNet-34 | 1324 | 2411 | 81.5% | 81.7% | (first real-weight run) |
 | ResNeXt-50 32x4d (B28 = 1, segments <= 4: the L1 fallbacks) | 2766 | 1151 | 87.3% | 88.1% | (first real-weight run) |
+| ResNet-101 (B28 = 2 fallback; 2026-12-24) | 2984 | 1149 | 82.9% | 84.5% | (first real-weight run) |
 
-ResNet-18/34 and ResNeXt-50 use `real_resnet50.py` with `ARCH=` (it now handles basic blocks: the m = 1/K weight scale
+ResNet-101 (2026-12-24): the Ruby IR, program and constants are identical to the Python generator's (19 models now), and
+the compile takes 476 s on the 6 GB host.
+
+Check the card's power limiter before timing anything (`axdevice` prints `power-limit=`). It is saved as `off` on this
+host, but after the 2026-12-24 reboot the card was live at 8.5 W: the saved value had not been applied.
+`axdevice --set-power-limit off` applies it. Switching it 8.5 W / off / 8.5 W / off with unchanged binaries, both
+rounds agreeing within 1% (means):
+
+| model | 8.5 W: us/image, images/s | off: us/image, images/s |
+|---|---|---|
+| ResNet-18 | 909, 3412 | 874, 3721 |
+| ResNet-101 | 3403, 1036 | 2984, 1149 |
+
+The stem and 13 of the 1x1 convs keep the DPU bias add (bias out of range or too coarse for the MVM row).
+
+A reference pickle (`real_resnet50.py quant`) is only valid for the `lower.py` that wrote it. ResNet-18's was older than
+the last edit and differed from the card by up to 1.6; against `exec_tg` on the current IR the card is bit-exact.
+
+ResNet-18/34/101 and ResNeXt-50 use `real_resnet50.py` with `ARCH=` (it now handles basic blocks: the m = 1/K weight scale
 only for a 1x1 branch conv, and the maxpool output on stage 1's shared scale when block l1_0 has no downsample).
 Top-1 differences of 0.6% are 3 images. MobileNetV3 is bound by IMC weight loads, so the extra MVM bias rows do not
 make it faster.
