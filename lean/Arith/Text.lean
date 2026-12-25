@@ -6,6 +6,7 @@ import Arith.Loop
 import Arith.Plan
 import Arith.Reach
 import Arith.Requant
+import Arith.Rounded
 import Arith.View
 import Autograd
 
@@ -64,6 +65,9 @@ How far apart two networks can be (`Reach.lean`). A fact is a line `M E`, the gr
 the range after it. `reach layer`, with a fact about the input and four lines for each output channel as above;
 `reach max M E` and `reach min M E`, for `max x c` and `min x c`; `reach negate`; `reach add` and `reach join`, with one
 fact or more. The answer is a fact, or `none`. `reach within M E` says whether a fact's difference is at most that.
+
+Rounding alone (`Rounded.lean`), `rounded M E`: four lines for each output channel as for `affine`. The answer is `true`
+when no constant of the second layer is further from that of the first than `M / 2^E` times what it is made of.
 
 This file is not proved. It reads the operands, calls the proved functions and prints what they return.
 -/
@@ -447,6 +451,13 @@ def reachOp (args lines : List String) : String := match lines with
         | _, _ => "error: bad number"
       | _ => "error: unknown operation"
 
+def roundedOp (args lines : List String) : String := match readInts args [], readChannels lines [] with
+  | some [m, e], some ps =>
+    if 0 ≤ e then if ps.all (Affine.rounded ⟨m, e.toNat⟩) then "ok\ntrue" else "ok\nfalse"
+    else "error: bad number"
+  | some [_, _], none => "error: not a layer"
+  | _, _ => "error: expected a number"
+
 /-! ### Graphs -/
 
 def readNats : List String → List Nat → Option (List Nat)
@@ -521,12 +532,14 @@ def run (request : String) : String :=
           else if op = "plan" then planOp (if a = "0" then [] else lines)
           else if op = "fold" then foldOp a lines
           else if op = "reach" then reachOp args lines
+          else if op = "rounded" then roundedOp args lines
           else if op = "requant" then requantOp args lines
           else if op = "product" then productOp args
           else accumOp op args lines
         | _ => if op = "graph" then graphOp args lines
           else if op = "affine" then affineOp args lines
           else if op = "reach" then reachOp args lines
+          else if op = "rounded" then roundedOp args lines
           else if op = "requant" then requantOp args lines
           else if op = "product" then productOp args
           else accumOp op args lines

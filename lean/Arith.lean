@@ -6,5 +6,6 @@ import Arith.Loop
 import Arith.Plan
 import Arith.Reach
 import Arith.Requant
+import Arith.Rounded
 import Arith.View
 import Arith.Text

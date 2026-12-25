@@ -135,6 +135,8 @@ Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved
   if known, and the greatest difference. `layer_holds` carries it through two layers with different constants, and
   others through limits (`floorAt_holds`, `ceilAt_holds`), sums, maxima, means and choices of elements. The bound is
   right (`within_holds`), not the least one: it grows with the weights of each layer.
+- `Arith/Rounded.lean`: two layers whose constants differ by rounding alone. `rounded_holds`: on the same input the
+  outputs differ by at most `r` times the sum of the magnitudes of all terms, whatever the input is.
 - `Arith/Graph.lean`: values of two graphs that are computed the same way. Someone else finds the numbering; `check`
   confirms it, and `same_value` says that values of one number are equal, whatever the operators do.
 - `Arith/Requant.lean`: the rescaling of an accumulator to its output type, `clamp (rint (fl (fl acc * m32)) + zy)`
