@@ -7205,7 +7205,7 @@ static std::string fold_direct_unwind(const std::string &text) {
   std::string out;
   out.reserve(text.size());
   for (std::size_t i = 0; i < lines.size(); ++i) {
-    std::string &l = lines[i];
+    const std::string &l = lines[i];
     const std::size_t at = l.find(call);
     const bool next_checks = i + 1 < lines.size() && lines[i + 1].compare(0, 7, "  (let ") == 0 &&
                              lines[i + 1].size() > check.size() &&
@@ -7239,18 +7239,19 @@ static std::string fold_direct_unwind(const std::string &text) {
     }
     const std::string inner = l.substr(at + 6, end - at - 6);  // (call void &"mrb_m..." ...)
     const std::string called = "(call int " + inner.substr(11);
-    std::string &chk = lines[i + 1];
+    // (the next line is rewritten through lines[i + 1] once nothing reads this line or that one any more)
+    const std::string &chk = lines[i + 1];
     const std::size_t p_end = chk.find(" bool ");
     const std::string p = chk.substr(7, p_end - 7);
     const std::string t = "%" + std::to_string(reg_after(reg, 100000, 4000000));
     if (alone) {
       out += "  (let " + t + " int " + called + ")\n";
-      chk = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
+      lines[i + 1] = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
     } else {
       const std::string r = "%" + std::to_string(reg_after(reg, 100000, 4000000));
       out += "  (let " + r + " int (const int 0))\n";
       out += l.substr(0, at) + "(let " + t + " int " + called + ") (set " + r + " " + t + ")" + l.substr(end + 1) + "\n";
-      chk = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
+      lines[i + 1] = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
     }
   }
   return out;

@@ -7477,12 +7477,11 @@ std::string shape_table(const std::vector<std::string> &lines) {
   };
   u32(lines.size());
   for (const std::string &l : lines) {
-    auto it = index.find(l);
-    if (it == index.end()) {
-      it = index.emplace(l, static_cast<unsigned>(index.size())).first;
-      text += l + "\n";
-    }
-    u32(it->second);
+    // (one lookup: no iterator of a find is held across the insertion)
+    const unsigned next = static_cast<unsigned>(index.size());
+    const auto ins = index.emplace(l, next);
+    if (ins.second) text += l + "\n";
+    u32(ins.first->second);
   }
   return head + text;
 }
