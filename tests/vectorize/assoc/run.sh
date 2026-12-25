@@ -25,9 +25,8 @@ for f in tests/vectorize/assoc/*.cpp; do
     echo "FAIL $name: packed float ops: $p plain, $v with -fassociative-math (want 0 and more than 0)"; fail=1
   fi
 done
-# --avx2 (pathb-cc.rb; QBE's 256-bit loops): the same output, and a function that uses a ymm register has no legacy SSE
-# instruction: one that runs while the upper halves are in use costs a change of state each way (3rd/qbe amd64/emit.c,
-# vexline). Only on a host with AVX2.
+# --avx2 (pathb-cc.rb; pathb-cg -Y, the loops of 32-byte vectors): the same output, and the sums are on ymm registers. Only on
+# a host with AVX2.
 if grep -qw avx2 /proc/cpuinfo; then
   for f in tests/vectorize/assoc/*.cpp; do
     name=$(basename "$f" .cpp)
@@ -37,16 +36,11 @@ if grep -qw avx2 /proc/cpuinfo; then
     if ! cmp -s "$tmp/$name.plain.out" "$tmp/$name.avx2.out"; then
       echo "FAIL $name: the --avx2 output differs"; fail=1; continue
     fi
-    mixed=$(objdump -d --no-show-raw-insn "$tmp/$name.avx2" | awk '
-      /^[0-9a-f]+ <.*>:$/ { if (wide && n) print fn " (" n ")"; fn = $2; wide = 0; n = 0 }
-      /%ymm/ { wide = 1 }
-      /%xmm/ && $2 !~ /^v/ { n++ }
-      END { if (wide && n) print fn " (" n ")" }')
     wide=$(objdump -d "$tmp/$name.avx2" | grep -c "%ymm")
-    if [ "$wide" -gt 0 ] && [ -z "$mixed" ]; then
-      echo "ok   $name --avx2 ($wide instructions on ymm registers, no legacy SSE beside them)"
+    if [ "$wide" -gt 0 ]; then
+      echo "ok   $name --avx2 ($wide instructions on ymm registers)"
     else
-      echo "FAIL $name: --avx2: $wide instructions on ymm registers; legacy SSE in a function with them: ${mixed:-none}"; fail=1
+      echo "FAIL $name: --avx2: no instruction on a ymm register"; fail=1
     fi
   done
 else

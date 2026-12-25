@@ -8,6 +8,13 @@
 //   R:  the sums of the lanes; jmp H, with the inductions behind the vt iterations
 //   H:  the scalar loop
 //
+// A sum of floats without stores (-F) has two sums side by side, so that an add does not wait for the one before it:
+//
+//   Q:  ...; jnz (vt2 != 0), V2, M        vt2 = vt down to a multiple of two vectors
+//   V2: V twice, the second copy with sums of its own; jnz (k2 != vt2), V2, M
+//   M:  each pair of sums as one; jnz (vt != vt2), V, R
+//   V:  the vector that is left, once; jmp R
+//
 // The number of iterations is known before the loop, so no comparison in it can overflow. The scalar arithmetic of the addresses is
 // copied as it is, and only its step has to be known: an access is a vector's when its address goes on by the size of an element, back by it, or
 // on by two of them. An index of 32 bits that is extended to 64 has to stay in its range, which C tests where the loop's own test does not say it.
@@ -1242,6 +1249,10 @@ struct Vectorizer {
     bool writes = false;
     for (const Acc &a : acc) writes = writes || a.store;
     if (!writes && red.empty()) return false;
+    // A sum of floats waits for its last add: one vector a step runs at the add's latency, whatever the loads could feed. Such a loop
+    // (without stores) takes two vectors a step, with a sum each (make, V2).
+    pairwise = false;
+    for (const Redn &d : red) pairwise = pairwise || (!writes && !opt.rvv && isfp(d.cls));
     std::vector<int> was;
     for (const Acc &a : acc) was.push_back(a.g);
     const int z = red.empty() ? small() : 4;
@@ -1255,6 +1266,7 @@ struct Vectorizer {
     return false;
   }
 
+  bool pairwise = false;   // two vectors a step
   void make(int32_t H) {
     int32_t N = newblk();
     C = newblk();
@@ -1373,6 +1385,71 @@ struct Vectorizer {
     Ref c2 = op(Add, L, cnt, f.number(-vf));   // (counts down to 0)
     f.blk[V].phi.push_back({cnt, L, {Q, V}, {vt, c2}});
     to(V, test(CcNE, L, c2, f.number(0)), V, R);
+    if (pairwise) {
+      // V2 is V twice. The second copy starts from what the first left, but each has its own sums, which M joins. V then runs once, for
+      // a vector that is left, and R takes what it needs from M or from V.
+      const int32_t V2 = newblk(), M = newblk();
+      f.blk[V2].wide = f.blk[M].wide = f.blk[V].wide;
+      at = C;
+      const Ref vt2 = op(And, L, vt, f.number(-2 * vf));
+      const Ref pairs = test(CcNE, L, vt2, f.number(0)), odd = test(CcNE, L, op(Sub, L, vt, vt2), f.number(0));
+      to(Q, pairs, V2, M);
+      const std::vector<Phi> phis = f.blk[V].phi;
+      const std::vector<Ins> body = f.blk[V].ins;
+      const Ref last = f.blk[V].jarg;
+      const size_t nt = f.tmp.size(), nr = red.size();
+      std::vector<Ref> ma(nt, 0), mb(nt, 0), mm(nt, 0);
+      auto in = [&](const std::vector<Ref> &m, Ref r) { return r > 0 && (size_t)r < nt && m[r] ? m[r] : r; };
+      auto copy = [&](std::vector<Ref> &m, bool test) {
+        for (Ins i : body) {
+          if (i.op == Nop || (i.to == last && !test)) continue;
+          i.a = in(m, i.a), i.b = in(m, i.b);
+          if (i.to > 0) i.to = m[i.to] = f.newtmp(f.tmp[i.to].cls);
+          f.blk[V2].ins.push_back(i);
+        }
+      };
+      for (const Phi &p : phis) ma[p.to] = f.newtmp(p.cls);
+      copy(ma, false);
+      for (size_t k = 0; k < phis.size(); k++) mb[phis[k].to] = k < nr ? f.newtmp(phis[k].cls) : in(ma, phis[k].arg[1]);
+      copy(mb, true);
+      for (size_t k = 0; k < phis.size(); k++) {
+        const Phi &p = phis[k];
+        const Ref init = p.to == cnt ? vt2 : p.arg[0], next = p.arg[1];
+        f.blk[V2].phi.push_back({ma[p.to], p.cls, {Q, V2}, {init, in(k < nr ? ma : mb, next)}});
+        if (k < nr) f.blk[V2].phi.push_back({mb[p.to], p.cls, {Q, V2}, {init, in(mb, next)}});
+      }
+      to(V2, in(mb, last), V2, M);
+      // M
+      at = M;
+      for (size_t k = 0; k < phis.size(); k++) {
+        const Phi &p = phis[k];
+        const Ref a = f.newtmp(p.cls);
+        f.blk[M].phi.push_back({a, p.cls, {Q, V2}, {p.arg[0], in(k < nr ? ma : mb, p.arg[1])}});
+        mm[p.to] = a;
+        if (k >= nr) continue;
+        const Ref b = f.newtmp(p.cls);
+        f.blk[M].phi.push_back({b, p.cls, {Q, V2}, {p.arg[0], in(mb, p.arg[1])}});
+        mm[p.to] = red[k].op >= RedMax ? extreme(red[k].op, a, b, p.cls) : vecx(p.cls, vop(red[k].op), red[k].cls, a, b);
+      }
+      to(M, odd, V, R);
+      // V, once
+      f.blk[V].phi.clear();
+      for (Ins &i : f.blk[V].ins) {
+        if (i.to == last) i = Ins();
+        i.a = in(mm, i.a), i.b = in(mm, i.b);
+      }
+      f.blk[V].jt = Jjmp, f.blk[V].jarg = 0, f.blk[V].s1 = R, f.blk[V].s2 = -1;
+      for (size_t k = 0; k < nr; k++) {
+        const Ref t = f.newtmp(phis[k].cls);
+        f.blk[R].phi.push_back({t, phis[k].cls, {M, V}, {mm[phis[k].to], red[k].v}});
+        red[k].v = t;
+      }
+      for (Ind &d : ind) {
+        const Ref t = f.newtmp(L);
+        f.blk[R].phi.push_back({t, L, {M, V}, {mm[d.x], d.x2}});
+        d.x2 = t;
+      }
+    }
     // R
     at = R;
     for (Redn &d : red) {
