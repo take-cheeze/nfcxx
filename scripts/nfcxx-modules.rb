@@ -120,7 +120,7 @@ def parse(args)
     when PLAIN_FLAG then nil
     when /\A[^-].*\.c\z/ then opt[:cfiles] << a
     when /\.(cu|cpp2)\z/ then raise Unported, "#{a}: CUDA and cpp2 inputs are not ported"
-    when /\.(o|a|so)\z/ then opt[:objs] << a
+    when /\.(?:o|a|so(?:\.[0-9]+)*)\z/ then opt[:objs] << a
     when /\A-/ then raise Unported, "option #{a} is not ported"
     else opt[:srcs] << a
     end
@@ -360,7 +360,7 @@ end
 # A failing step ends the build with its status, as the bash's set -e did.
 def link_only?(a)
   (a.start_with?("-l") && a.length > 2) || (a.start_with?("-L") && a.length > 2) || a.start_with?("-Wl,") ||
-    a.end_with?(".o", ".a", ".so")
+    a.end_with?(".o", ".a") || a.match?(/\.so(?:\.[0-9]+)*\z/)
 end
 
 # the options of each step, split as the bash loop of mod_build_program does: the compile gets everything but the link-only

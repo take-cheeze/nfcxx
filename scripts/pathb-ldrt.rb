@@ -2,7 +2,8 @@
 # Path B long double support library (be/nfcxx_ldrt.c, docs/notes/pathb-longdouble.md). Prints the path of libnfcxxld.a,
 # building it with the host C compiler first when it is missing or older than its source. Every Path B link step adds
 # the archive after its objects: $(scripts/pathb-ldrt.rb) (the archive only pulls in the helpers a program calls).
-# PATHB_LDRT_OUT: build somewhere else (default build/pathb-ldrt).
+# PATHB_LDRT_OUT: build somewhere else (default build/pathb-ldrt). In a tree that cannot be written, build/pathb-ldrt's archives are
+# used when they are there, and what is missing goes to a directory of the user's (scripts/state-dir.rb).
 # NFCXX_LDRT_X86=1: the x86-64 variant of the checked float-to-integer conversions (saturating, as gcc on x86-64, instead of
 # the abort), built into build/pathb-ldrt-x86 unless PATHB_LDRT_OUT is set. Only the stage-2 front end links it
 # (scripts/selfhost-cpfe.sh); user programs keep the trap.
@@ -11,6 +12,7 @@
 # EDG's helpers (EDG_HELPERS below; PATHB_EDG_SRC as in scripts/setup-pathb.sh).
 require "fileutils"
 require "open3"
+require_relative "state-dir"
 
 # A variable that is unset or empty is nil (bash's ${VAR:-default}).
 def env(name)
@@ -55,24 +57,34 @@ def mingw64_archive(root, out)
   lib
 end
 
+# The archive NAME that is there and not older than SOURCES: OUT's, or the tree's when OUT is a directory of the user's in its
+# place (scripts/state-dir.rb); nil when it must be built
+def built_archive(root, out, name, sources)
+  dirs = [out]
+  dirs << "#{root}/build/#{File.basename(out)}" unless env("PATHB_LDRT_OUT")
+  newest = sources.select { |f| File.exist?(f) }.map { |f| File.mtime(f) }.max
+  dirs.map { |d| "#{d}/#{name}" }.find { |f| File.file?(f) && (newest.nil? || File.mtime(f) >= newest) }
+end
+
 root = File.expand_path("..", File.expand_path(File.dirname(__FILE__)))   # (__FILE__ is $0 here; a compiled build has its source's)
-out = env("PATHB_LDRT_OUT") || "#{root}/build/pathb-ldrt"
+out = env("PATHB_LDRT_OUT") || StateDir.for(root, "pathb-ldrt")
 defines = []
 if ENV["NFCXX_LDRT_X86"] == "1"
-  out = env("PATHB_LDRT_OUT") || "#{root}/build/pathb-ldrt-x86"
+  out = env("PATHB_LDRT_OUT") || StateDir.for(root, "pathb-ldrt-x86")
   defines = ["-DNFCXX_FLOAT_TO_INT_X86"]
 end
 if ARGV.include?("--target=mingw64")
-  puts mingw64_archive(root, env("PATHB_LDRT_OUT") || "#{root}/build/pathb-ldrt-mingw64")
+  puts mingw64_archive(root, env("PATHB_LDRT_OUT") || StateDir.for(root, "pathb-ldrt-mingw64"))
   exit
 end
 # NFCXX_GCC names cosmocc with --cosmo: the archive is cosmo's own (build/pathb-ldrt-cosmo), built by that compiler.
 cc_bin = env("NFCXX_GCC") || "cc"
-out = env("PATHB_LDRT_OUT") || "#{root}/build/pathb-ldrt-cosmo" if cc_bin.include?("cosmocc")
+out = env("PATHB_LDRT_OUT") || StateDir.for(root, "pathb-ldrt-cosmo") if cc_bin.include?("cosmocc")
 src = "#{root}/be/nfcxx_ldrt.c"
 vla = "#{root}/be/nfcxx_vla.c" # variable-length arrays: ahead of EDG's allocator, whose one pool threads would share
-lib = "#{out}/libnfcxxld.a"
-if !File.file?(lib) || (File.exist?(src) && File.mtime(src) > File.mtime(lib)) || (File.exist?(vla) && File.mtime(vla) > File.mtime(lib))
+lib = built_archive(root, out, "libnfcxxld.a", [src, vla])
+if lib.nil?
+  lib = "#{out}/libnfcxxld.a"
   FileUtils.mkdir_p(out)
   tmp, st = Open3.capture2("mktemp", "-d", "#{out}/.tmp.XXXXXX")
   exit(st.exitstatus || 1) unless st.success?
@@ -120,7 +132,8 @@ def edg_helpers(root, out)
   return nil unless File.file?(libc)
 
   lib = "#{out}/libnfcxxedg.a"
-  return lib if File.file?(lib) && File.mtime(lib) >= [File.mtime(libc), File.mtime(__FILE__)].max
+  built = built_archive(root, out, "libnfcxxedg.a", [libc, __FILE__])
+  return built if built
 
   members = Open3.capture2("ar", "t", libc)[0].split("\n") & EDG_HELPERS
   return nil if members.empty?
@@ -150,7 +163,8 @@ def edg_runtime(root, out)
   return nil unless File.file?(libc)
 
   lib = "#{out}/libnfcxxedgrt.a"
-  return lib if File.file?(lib) && File.mtime(lib) >= [File.mtime(libc), File.mtime(__FILE__)].max
+  built = built_archive(root, out, "libnfcxxedgrt.a", [libc, __FILE__])
+  return built if built
 
   syms = Open3.capture2("nm", "--defined-only", libc, err: File::NULL)[0].lines.filter_map do |l|
     f = l.split
@@ -201,7 +215,8 @@ unless File.file?(static_stub)
 end
 # -static-libstdc++: the same for -lstdc++, in a directory of its own (libgcc_s stays shared unless -static-libgcc asks too)
 static_cxx = "#{out}/static-cxx/libstdc++.a"
-unless File.file?(static_cxx)
+# (a directory of the user's serves each compiler that runs from there: the script is made again for each link)
+unless File.file?(static_cxx) && out.start_with?("#{root}/")
   system_cxx = Open3.capture2(cc_bin, "-print-file-name=libstdc++.a")[0].chomp
   if system_cxx.start_with?("/") # the bare name: this compiler has none
     FileUtils.mkdir_p("#{out}/static-cxx")

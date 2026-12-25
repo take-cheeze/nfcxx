@@ -4115,10 +4115,17 @@ end
   def abi_types(forms)
     abi = {}
     decls = []
+    texts = {}
     forms.each do |f|
       next unless head(f) == "abi-type"
 
       name = name_of(f[1])
+      # A name has one shape: a second, other one would give the values of the first type the wrong registers.
+      text = f.flatten.map { |x| name_of(x) }.join(" ")
+      raise QbeUnsupported, "abi-type #{name}: two shapes" if texts.key?(name) && texts[name] != text
+      next if texts.key?(name)
+
+      texts[name] = text
       size = int_lit(f[2])
       align = int_lit(f[3])
       tn = ":ty#{abi.size}"

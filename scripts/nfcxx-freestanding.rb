@@ -370,7 +370,7 @@ def parse(argv)
     when /\A-/ then raise Unported, "option #{a}"
     when /\.cu\z/ then o[:cu] << a
     when /\.c\z/ then o[:cfiles] << a
-    when /\.cpp2\z/, /\.o\z/, /\.a\z/, /\.so\z/ then raise Unported, "input #{a}"
+    when /\.cpp2\z/, /\.o\z/, /\.a\z/, /\.so(?:\.[0-9]+)*\z/ then raise Unported, "input #{a}"
     else
       raise Unported, "input #{a} in a directory" if a.include?("/")
       o[:srcs] << a

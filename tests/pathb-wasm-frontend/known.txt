@@ -3,3 +3,7 @@
 #
 # Both builds do their floating point with SoftFloat (setup-pathb.sh), so the _Float16 conversions that used to differ
 # (tests/c/float16_gen.c, tests/c/float16_ops.c) now agree and are no longer listed here.
+#
+# A template recursion of 850 levels: the browser's front end stops at 300 with an error (a JavaScript engine's stack holds about
+# 600), the native one at 900 as g++.
+tests/cases/template_depth.cpp

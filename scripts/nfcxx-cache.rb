@@ -130,6 +130,7 @@ def key_inputs(opt, deps)
   edg = "#{env_value('EDG_BUILD', File.join(ROOT, 'build/edg'))}/bin"
   lines = ["nfcxx-cache-1", "argv:" + opt[:args].map { |a| " #{shell_quote(a)}" }.join,
            "cwd: #{opt[:cwd]}", "out: #{realpath_m(opt[:out], opt[:cwd])}", "src: #{realpath_m(opt[:src], opt[:cwd])}"]
+  lines << "SOURCE_DATE_EPOCH=#{ENV["SOURCE_DATE_EPOCH"]}" unless ENV["SOURCE_DATE_EPOCH"].to_s.empty?   # __DATE__, __TIME__
   lines.concat(nfcxx_env_lines)
   lines << sha_line(File.binread(File.join(ROOT, "scripts", "nfcxx-body.rb")))
   lines << sha_line(concat_files(regular_files_under(File.join(ROOT, "scripts"))))

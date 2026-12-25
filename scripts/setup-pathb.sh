@@ -637,6 +637,8 @@ edit.call("lower_c99.c", [
   end,
   ["  real_part->next = imag_part;\n\n  pair = ", "  nfcxx_cint_constant_parts(fkind, constant, real_part, imag_part);\n  real_part->next = imag_part;\n\n  pair = ", 1]])
 RB
+# 1d. The dates and file names of reproducible output (be/nfcxx_repro.h), on top of the edits above
+ruby "$root/scripts/edg-repro.rb" "$src/src" "$tree/src"
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.
 cat > "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" <<'CFG'
@@ -655,9 +657,14 @@ DO_IL_LOWERING=1
 LOWER_VARIABLE_LENGTH_ARRAYS=1
 # The text of `#pragma omp` lines reaches the back end (1c above)
 INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL=1
+# g++'s -ftemplate-depth, 900 (EDG: 64). scripts/edg-repro.cmake has the same for the other front end. 300 in the browser: about
+# 600 levels fill a JavaScript engine's stack, and a recursion without an end has to be an error of the source there too.
+DEFAULT_MAX_PENDING_INSTANTIATIONS=@DEPTH@
 import <support/platform/linux/cpfe>
 import <support/build-type/release/cpfe>
 CFG
+depth=900; [ "$emscripten" != 1 ] || depth=300
+sed -i.bak "s/=@DEPTH@$/=$depth/" "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef" && rm -f "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef.bak"
 # Exception handling (docs/notes/pathb-zero-cost-eh.md). PATHB_EH=tables (the default): zero-cost exception handling,
 # EDG's "partial lowering" EH scheme: try, catch and throw stay in the IL; the cleanups are described by the region table
 # EDG's portable scheme builds (with stack-offset handles), and leck_cleanup_state nodes say which region is current. There
@@ -684,9 +691,11 @@ if [ "$emscripten" != 1 ]; then  # native host: SoftFloat from the host C compil
 sf=$root/build/softfloat-native
 sf_commit=497c81c1f5016dc6ef5b3219ece2f3c261d4d8f1; sf_config=${PATHB_SOFTFLOAT_CONFIG:-Linux-x86_64-GCC}
 sf_cc=${CC:-cc}; sf_ar=${AR:-ar}
-if [ ! -f "$sf/build/$sf_config/softfloat.a" ] || [ "$(git -C "$sf" rev-parse HEAD 2>/dev/null)" != $sf_commit ]; then
+# PATHB_SOFTFLOAT_SRC: a source tree of that commit to copy, in place of the clone (nix/package.nix: a build without a network)
+if [ ! -f "$sf/build/$sf_config/softfloat.a" ] ||
+   { [ -z "${PATHB_SOFTFLOAT_SRC:-}" ] && [ "$(git -C "$sf" rev-parse HEAD 2>/dev/null)" != $sf_commit ]; }; then
   command -v "$sf_cc" >/dev/null || { echo "setup-pathb: $sf_cc is not on PATH" >&2; exit 1; }
-  clone_softfloat
+  if [ -n "${PATHB_SOFTFLOAT_SRC:-}" ]; then rm -rf "$sf"; mkdir -p "$sf"; cp -r "$PATHB_SOFTFLOAT_SRC/." "$sf"; chmod -R u+w "$sf"; else clone_softfloat; fi
   make -s -C "$sf/build/$sf_config" -j"${PATHB_JOBS:-4}" MAKELIB="$sf_ar crs \$@" \
     COMPILE_C="$sf_cc -c -Werror-implicit-function-declaration -DSOFTFLOAT_FAST_INT64 \$(SOFTFLOAT_OPTS) \$(C_INCLUDES) -O2 -o \$@"
 fi
