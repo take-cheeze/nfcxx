@@ -128,6 +128,9 @@ Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved
   every value of the sizes, if the chain runs, its result has the shape given and, element by element, is what the one
   operator named (`identity`, `reshape`, `transpose`) makes of the input. `none` and `irreducible` claim nothing about
   the elements. Every axis that is sliced must have fewer than 2^62 elements.
+- `Arith/Affine.lean`: two layers `Σ w_k x_k + b` over the same inputs, each followed by `y * s + t` per channel. `near`
+  decides whether their outputs are within a tolerance for every input in a box, or for every input (`near_correct`), in
+  exact arithmetic. It is what a fusion of BatchNormalization, Mul or Add into a Conv or MatMul has to keep.
 - `Arith/Graph.lean`: values of two graphs that are computed the same way. Someone else finds the numbering; `check`
   confirms it, and `same_value` says that values of one number are equal, whatever the operators do.
 - `Arith/Requant.lean`: the rescaling of an accumulator to its output type, `clamp (rint (fl (fl acc * m32)) + zy)`

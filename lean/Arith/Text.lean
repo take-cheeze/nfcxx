@@ -1,5 +1,6 @@
 import Arith.Poly
 import Arith.Accum
+import Arith.Affine
 import Arith.Graph
 import Arith.Loop
 import Arith.Plan
@@ -52,6 +53,11 @@ Values computed the same way (`Graph.lean`), `graph C A`: C lines `OP CLASS...`,
 arguments of each class, which are numbered from 0; then A lines for the values of one graph and the rest for those of the
 other. A value is `CLASS OP VALUE...`, or `CLASS = VALUE` for a copy; values are numbered from 0 in each graph. The
 answer is `true` when every value is what its class says, else `false`.
+
+Two layers (`Affine.lean`), `affine TOL` or `affine TOL LO HI`, for any input or one in a box. Four lines for each output
+channel: the biases `B B'`; what comes after the first layer, `S T` for each `y * S + T`; the same for the second; and
+`W W'` for each weight. A number here is `M E`, for `M / 2^E`. One line back for each channel: 1 when the outputs are
+within TOL of each other, else 0.
 
 This file is not proved. It reads the operands, calls the proved functions and prints what they return.
 -/
@@ -355,6 +361,34 @@ def foldOp (most : String) (lines : List String) : String := match most.toInt?, 
     | _, _ => "error: not a chain"
   | _, _ => "error: not a chain"
 
+/-! ### Layers -/
+
+def readPairs : List Int → List (Affine.Dyad × Affine.Dyad) → Option (List (Affine.Dyad × Affine.Dyad))
+  | [], acc => some acc.reverse
+  | m :: e :: m' :: e' :: rest, acc =>
+    if 0 ≤ e ∧ 0 ≤ e' then readPairs rest ((⟨m, e.toNat⟩, ⟨m', e'.toNat⟩) :: acc) else none
+  | _, _ => none
+
+def readPairsLine (l : String) : Option (List (Affine.Dyad × Affine.Dyad)) := match readInts (words l) [] with
+  | some ns => readPairs ns []
+  | none => none
+
+def nearChannels (tol : Affine.Dyad) (box : Option (Affine.Dyad × Affine.Dyad)) : List String → String → String
+  | [], s => s
+  | b :: p :: p' :: ws :: ls, s => match readPairsLine b, readPairsLine p, readPairsLine p', readPairsLine ws with
+    | some [(b, b')], some p, some p', some ws =>
+      nearChannels tol box ls
+        (s ++ (if Affine.near tol box { weights := ws, bias := b, bias' := b', post := p, post' := p' } then "\n1" else "\n0"))
+    | _, _, _, _ => "error: not a layer"
+  | _, _ => "error: not a layer"
+
+def affineOp (args lines : List String) : String := match readInts args [] with
+  | some [m, e] => if 0 ≤ e then nearChannels ⟨m, e.toNat⟩ none lines "ok" else "error: bad tolerance"
+  | some [m, e, a, b, c, d] =>
+    if 0 ≤ e ∧ 0 ≤ b ∧ 0 ≤ d then nearChannels ⟨m, e.toNat⟩ (some (⟨a, b.toNat⟩, ⟨c, d.toNat⟩)) lines "ok"
+    else "error: bad tolerance or box"
+  | _ => "error: expected a tolerance and a box"
+
 /-! ### Graphs -/
 
 def readNats : List String → List Nat → Option (List Nat)
@@ -432,6 +466,7 @@ def run (request : String) : String :=
           else if op = "product" then productOp args
           else accumOp op args lines
         | _ => if op = "graph" then graphOp args lines
+          else if op = "affine" then affineOp args lines
           else if op = "requant" then requantOp args lines
           else if op = "product" then productOp args
           else accumOp op args lines
