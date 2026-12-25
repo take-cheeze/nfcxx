@@ -5811,8 +5811,8 @@ when a name may be made at run time (`to_sym`, an interpolated Symbol, `methods`
 module mode, and with natives, a world's methods or entry points. **A new runtime function that calls a program's method by a name that is not a builtin's must add the name to `runtime_calls`.**
 A program that calls `allocate`, or that gives a class two `initialize` bodies, has no facts for the variables they leave unset.
 
-An "Integer" fact saves no test: the fast path tests for a small integer and an overflow all the same. The gain is in receivers. Elements of an Array have no fact (`s.unit[t]`), so
-the class word is still tested there.
+An "Integer" fact saves no test: the fast path tests for a small integer and an overflow all the same. The gain is in receivers. An item of an Array has its fact from
+`ELEM_FACTS` (below).
 
 | `rpg2k.rb`, battles/s on one core | `--no-param-facts` | default |
 | --- | --- | --- |
@@ -5822,6 +5822,37 @@ the class word is still tested there.
 The lowered IR is 16 % shorter; lowering it takes 0.66 s instead of 0.50 s.
 
 The tests are `param_facts*.rb` (the `open` ones break the assumption), and `facts/param_facts.rb` and `facts/param_facts_dyn.rb` for what is proved.
+
+### The class of an Array's items (`ELEM_FACTS`, `--no-elem-facts`)
+
+On by default where `PARAM_FACTS` is. No bc2cpp counterpart. In `s.unit[t].hp` the class of `s.unit[t]` is known when the program shows everything that goes into
+the Array. Each literal and `Array.new` is a **site** (`g_sites`), the kind of a value may be "an Array of site k", and two sites that one register, variable or parameter may
+hold become one set (a union-find, `ty_join`). `g_site_elem` is what the Arrays of a set hold: nothing but nil, instances of exactly one class or nil, scalars, any value that is no Array of a site, or not known.
+
+- **Writes** (`elem_scan`): a literal's items, `Array.new`'s value or block, `[]=` and the names of `kAryWriters`. A write whose receiver may be an Array of any site counts for **every**
+  set, so one `x << y` with an unknown `x` ends the proof. The kinds "no Array of a site" (`kTyNoSite`) and "no Range either" (`kTyScalar`) are there to show that
+  it is none: the answer of `+`, `&`, `size` and the like, when the program defines none of them, is never one of the program's Arrays.
+- **Reads**: with an index that is no Range an item is an instance of the class or nil, and the send tests for nil alone (`Ctx::send_nil_or`, an arm of the receiver guard) in place of the
+  tag, the object's kind and its class. Once a method that nil does not answer has returned (`g_nil_lacks`), the local it was called on is not nil.
+- **Guess, then check**: what a set holds depends on the facts and the other way round. `class_pools_prepare` starts with sets that hold nil alone, adds what the known writes
+  put there, and only then counts the writes through unknown receivers, till a whole pass changes nothing. Nothing is sound before that last pass: a new use of
+  `g_site_elem` belongs after it. Two sets are joined only after the pools have settled once without it (`g_site_apart`), as a union is never undone.
+- What it needed beside: a variable that no `initialize` sets is "nil or" what is assigned; the parameters of `initialize` are what `new` passes (not for an exception, which `raise`
+  makes too); a writer's call counts only for the class of its receiver where that is known; `x[0]` (`GETIDX0`) and the ops that make a closure no longer drop every fact.
+- An accessor bound to an exact instance reads the slot itself (`Ctx::acc_classes`). It used to go through `mrbbc_getiv_ic`, slower than the guarded send that the proof replaced.
+
+It is off for a program that has `class Array` or `class NilClass`, a writer of Array as an alias, a Symbol or a String literal (`inject(:<<)`), or a `class << x` beside a method of such a name,
+and wherever `g_self_fact` is empty (`instance_eval`, `prepend`, `extend`, `const_set`, ...). **A runtime function that puts a value in an Array of the program must be in `kAryWriters`.**
+
+| `rpg2k.rb`, battles/s on one core | `--no-elem-facts` | default |
+| --- | --- | --- |
+| default | 1,886 | 2,101 |
+| `MRBBC_FRAME_REGS=1` | 1,977 | 2,213 |
+
+The IR is 15 % shorter. Lowering takes 0.82 s instead of 0.50 s: the pools are run again for each step of the guess and the check.
+
+The tests are `elem_facts*.rb` (the `open` ones break the assumption; `elem_facts_open_alias.rb` fails when the writes through unknown receivers are left out), `facts/elem_facts.rb` and
+`facts/elem_facts_dyn.rb`.
 
 ## Deviations from mruby
 

@@ -16,6 +16,6 @@ main/1/run pc 44 val recv instx:Item
 main/make_item pc 7 new recv cls:Item
 ivar Box @hsh exact:Hash
 ivar Box @item instx:Item
-ivar Box @list exact:Array
+ivar Box @list Array[scalar]
 ivar Box @rng exact:Range
 ivar Box @str exact:String

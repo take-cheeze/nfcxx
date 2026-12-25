@@ -611,15 +611,22 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (an inline arm knows its method, so it tells the site's escape plan and asks for a Float as the dispatched branches do)
   if ((guard_table ? plain_recv : guard_site) && (c.send_fact == kTyNone || ty_is_inst(c.send_fact)) &&
       (guard_table || g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
-    const auto arms = recv_guard_arms(sh, name, n);
+    auto arms = recv_guard_arms(sh, name, n);
+    // ELEM_FACTS: an exact instance or nil. The class's own method needs no test but that of nil.
+    const int nil_m = g_recv_guards && !guard_table && c.send_nil_or >= 0 && c.kind == Kind::Method ? exact_direct_target(sh, c.send_nil_or, name, n) : -1;
+    if (nil_m >= 0) arms = {{nil_m, {g_fact_classes.at(static_cast<std::size_t>(c.send_nil_or))}}};
     if (guard_table) {
       c.guard_arms = arms;
       if (!arms.empty()) g_direct_sites.insert({&c.irep, in.pc});
     } else if (!arms.empty()) {
-      const std::string word = obj_cls_word(c, c.reg(a));
+      const std::string word = nil_m >= 0 ? load_word(c, c.reg(a)) : obj_cls_word(c, c.reg(a));
       for (std::size_t i = 0; i < arms.size(); ++i) {
         std::string hit;
-        for (const std::string &cls : arms[i].second) {
+        if (nil_m >= 0) {
+          hit = c.fresh();
+          c.line("(let " + hit + " bool (ne " + wty() + " " + word + " " + wconst(word_of_tag(kTagNil)) + "))");
+        }
+        for (const std::string &cls : nil_m >= 0 ? std::vector<std::string>() : arms[i].second) {
           const std::string p = class_cell(c, cls), w = c.fresh(), eq = c.fresh();
           c.line("(let " + w + " long (load long " + p + "))");
           if (hit.empty()) {
@@ -1380,8 +1387,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         direct_only.insert(direct_m);
         only = &direct_only;
       }
+      // (an exact instance needs no class test: IVAR_DIRECT's read or write of the slot, as in a guard's arm)
+      if (g_param_facts && direct_m >= 0 && direct_m == c.recv_m && c.recv_pc == in.pc && ty_is_inst_x(c.send_fact) && sh.accessors.count(direct_m) != 0)
+        c.acc_classes = {g_fact_classes.at(static_cast<std::size_t>(inst_x_id(c.send_fact)))};
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
                                                        only);
+      c.acc_classes.clear();
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if ((native || file_io_read(name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {

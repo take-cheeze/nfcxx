@@ -10,7 +10,7 @@ main pc 101 named recv none
 main pc 105 n recv none
 main pc 111 free recv instx:State
 main pc 114 p recv none
-main pc 127 map recv none
+main pc 127 map recv exact:Array
 main pc 131 size recv none
 main pc 134 p recv none
 main/0 pc 3 attr_reader recv none

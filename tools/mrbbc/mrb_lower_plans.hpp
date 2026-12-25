@@ -2174,6 +2174,22 @@ struct VerFacts {
   std::map<std::size_t, std::map<std::uint32_t, int>> seeds;
   std::set<std::size_t> exits;
 };
+bool g_facts_raw = false;  // type_facts gives ELEM_FACTS' kinds as they are (class_pools_prepare)
+// The literal block of an Array.new at insns[i] (a SENDB), nullptr if it is none or may break out of the call.
+const mrb::Irep *ary_new_block(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing,
+                               std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (i == 0 || in.args.at(2) >= 15 || landing.count(in.pc) != 0) return nullptr;
+  const mrb::Insn &b = insns[i - 1];
+  if (b.op != mrb::OP_BLOCK || b.args.at(0) != in.args.at(0) + in.args.at(2) + 1 || b.args.at(1) >= irep.reps.size()) return nullptr;
+  const mrb::Irep *blk = &irep.reps[b.args.at(1)];
+  for (const mrb::Irep *t : irep_tree(*blk)) {
+    for (const mrb::Insn &x : decode_lowered(*t)) {
+      if (x.op == mrb::OP_BREAK) return nullptr;
+    }
+  }
+  return blk;
+}
 // seed: the facts of the parameters after the ENTER of a body with required parameters only (a specialized entry, spec_call):
 // that ENTER's next instruction is then reached from it alone.
 TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, bool no_complex,
@@ -2182,13 +2198,34 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   const std::size_t n = insns.size();
   TypeFacts out(n);
   if (n == 0) return out;
-  if (seed == nullptr) {  // (what every call passes: the ENTER of a body with required parameters only, as a seed's)
-    const auto pf = g_param_fact.find(&irep);
-    if (pf != g_param_fact.end() && insns[0].op == mrb::OP_ENTER) seed = &pf->second;
-  }
   std::map<std::size_t, std::size_t> index;
   for (std::size_t i = 0; i < n; ++i) index[insns[i].pc] = i;
   const std::set<std::size_t> landing = landing_pcs(irep, insns);  // (a MOVE before a send reaches it only on a fallthrough)
+  // (what every call passes: the ENTER of a body with required parameters only, as a seed's; it holds beside a seed's own)
+  std::map<std::uint32_t, int> both;
+  if (const auto pf = g_param_fact.find(&irep); pf != g_param_fact.end() && insns[0].op == mrb::OP_ENTER) {
+    if (seed != nullptr) {
+      both = *seed;
+      for (const auto &e : pf->second) {
+        const auto at = both.emplace(e).first;
+        if (at->second == kTyArr && ty_is_site(e.second)) at->second = kTySite + site_of_kind(e.second);
+      }
+    }
+    seed = seed == nullptr ? &pf->second : &both;
+  }
+  // an Array the instruction makes: its site's (not in a versioned loop's copy, whose instructions are not the body's)
+  const bool sites = g_elem_on && (ver == nullptr || (ver->seeds.empty() && ver->exits.empty()));
+  // the local whose copy a send's receiver R[a] is, or 0: a MOVE into R[a], and after it only the arguments' code (it writes above R[a])
+  auto copied_from = [&](std::size_t i, std::uint32_t a) -> std::uint32_t {
+    for (std::size_t j = i; j-- > 0;) {
+      if (landing.count(insns[j + 1].pc) != 0) return 0;
+      const mrb::Insn &w = insns[j];
+      if (is_jump_op(w.op) || ext_prefix(w) || w.op == mrb::OP_ADDILV || w.op == mrb::OP_SUBILV || w.args.empty()) return 0;
+      if (w.args[0] > a) continue;
+      return w.op == mrb::OP_MOVE && w.args[0] == a && w.args.at(1) < a ? w.args[1] : 0;
+    }
+    return 0;
+  };
   // what every entry of the body starts with: self (register 0) when the body is a class's instance method. Self does not
   // change in a frame, so this holds at a pc that starts with nothing else proved too.
   std::map<std::uint32_t, int> entry0;
@@ -2266,6 +2303,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       if (e.first >= n || reached[e.first]) continue;
       reached[e.first] = true;
       in_facts[e.first] = e.second;
+      in_facts[e.first].erase(in_facts[e.first].lower_bound(kNilOrKey), in_facts[e.first].end());
       work.push_back(e.first);
     }
   }
@@ -2333,6 +2371,8 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       const int k = kind_of(f, in.args.at(1));
       if (k != kTyNone) f[a] = k;
       else f.erase(a);
+    } else if (g_elem_on && (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADSYM)) {
+      f[a] = in.op == mrb::OP_LOADNIL ? kTyNil : kTySym;
     } else if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADSYM || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETGV) {
       f.erase(a);  // runs no program code: only the written register changes
     } else if (in.op == mrb::OP_GETIV) {
@@ -2346,7 +2386,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     } else if (in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING) {
       f[a] = kTyStr;
     } else if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
-      f[a] = kTyArr;  // a fresh literal: exactly class Array (EXACT_CORE_ARMS)
+      f[a] = sites ? site_of(&irep, in.pc) : static_cast<int>(kTyArr);  // a fresh literal: exactly class Array (EXACT_CORE_ARMS)
     } else if (in.op == mrb::OP_HASH) {
       f[a] = kTyHsh;
     } else if (in.op == mrb::OP_RANGE_INC || in.op == mrb::OP_RANGE_EXC) {
@@ -2360,6 +2400,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       const bool math = arith_op(in.op);
       const int r = stays_small(i, A, B) ? kTySmall : math ? arith(A, B) : kTyNone;
       if (r != kTyNone) f[a] = r;
+      else if (g_elem_on && g_no_site_names.count("+") != 0) f[a] = kTyScalar;
       else f.erase(a);
     } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {
       const int A = kind_of(f, a);
@@ -2367,6 +2408,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       if (in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) f.erase(in.args.at(1));
       const int r = stays_small(i, A, kTySmall) ? kTySmall : arith(A, kTySmall);
       if (r != kTyNone) f[a] = r;
+      else if (g_elem_on && g_no_site_names.count("+") != 0) f[a] = kTyScalar;
       else f.erase(a);
     } else if (g_call_facts && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && i > 0 &&
                insns[i - 1].op == mrb::OP_MOVE && insns[i - 1].args.at(0) == a && insns[i - 1].args.at(1) != a &&
@@ -2386,17 +2428,47 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       forget_captured();
       forget_from(a);
       f[a] = g_new_exact ? ty_inst_x(id) : ty_inst(id);
+    } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && kind_of(f, a) == kTyAryCls &&
+               sym_at(irep, in.args[1], in.pc) == "new") {
+      // Array.new: exactly an Array, but for a block that may break
+      const bool lit = in.op != mrb::OP_SENDB || ary_new_block(irep, insns, landing, i) != nullptr;
+      forget_captured();
+      forget_from(a);
+      if (lit) f[a] = sites ? site_of(&irep, in.pc) : static_cast<int>(kTyArr);
+    } else if (in.op == mrb::OP_GETIDX && (kind_of(f, a) == kTyNil || (ty_is_site(kind_of(f, a)) && ty_scalar(kind_of(f, a + 1))))) {
+      // an element of an Array of a site (nil[i] raises: whatever follows holds)
+      const int k = kind_of(f, a);
+      const int e = k == kTyNil ? kTyNil : g_site_elem[static_cast<std::size_t>(site_find(site_of_kind(k)))];
+      forget_captured();
+      forget_from(a);
+      if (e != kTyNone) f[a] = e;
+    } else if (in.op == mrb::OP_GETIDX0) {  // R[a] = R[b][0]
+      const int k = kind_of(f, in.args.at(1));
+      const int e = k == kTyNil ? kTyNil : ty_is_site(k) ? g_site_elem[static_cast<std::size_t>(site_find(site_of_kind(k)))] : static_cast<int>(kTyNone);
+      forget_captured();
+      forget_from(a);
+      if (e != kTyNone) f[a] = e;
     } else if (is_send(in.op) || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
       const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
       const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
-      const int recv_k = self_send ? (g_self_fact.count(&irep) ? g_self_fact.at(&irep) : static_cast<int>(kTyNone))
-                                   : kind_of(f, a);
+      int recv_k = self_send ? (g_self_fact.count(&irep) ? g_self_fact.at(&irep) : static_cast<int>(kTyNone))
+                             : kind_of(f, a);
       const std::string sname =
           (in.op != mrb::OP_GETIDX && in.op != mrb::OP_SETIDX && in.args.at(1) < irep.syms.size())
               ? sym_at(irep, in.args.at(1), in.pc)
               : std::string();
+      // a name nil does not answer: once the call has returned, the receiver was not nil, nor the local it was copied from
+      std::uint32_t from = 0;
+      const bool raises = !self_send && !sname.empty() && (recv_k == kTyNil || ty_is_nil_or(recv_k)) && g_nil_lacks.count(sname) != 0;
+      if (raises && ty_is_nil_or(recv_k)) {
+        recv_k = ty_inst_x(recv_k - kTyNilOr);
+        from = copied_from(i, a);
+        if (captured.count(from) != 0) from = 0;
+      }
       forget_captured();
       forget_from(a);
+      if (from != 0) f[from] = recv_k;
+      if (raises && recv_k == kTyNil) f[a] = kTyNil;  // (it raises: whatever follows holds)
       if (!has_blk && !sname.empty()) {
         if (ty_is_inst(recv_k) || ty_is_inst_x(recv_k)) {
           const int cid = ty_is_inst(recv_k) ? (recv_k - kTyObj) / 2 : inst_x_id(recv_k);
@@ -2406,6 +2478,9 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
         if (f.count(a) == 0) {
           const auto ur = g_unique_ret_fact.find(sname);
           if (ur != g_unique_ret_fact.end() && ur->second != kTyNone) f[a] = ur->second;
+          else if (g_elem_on && g_no_site_names.count(sname) != 0)
+            f[a] = (sname == "%" || sname == "dup" || sname == "clone") && !ty_scalar(recv_k) ? kTyNoSite : kTyScalar;  // (a Range's)
+          if (g_elem_on && self_send && &irep == g_main_irep && g_main_ret.count(sname) != 0) f[a] = g_main_ret.at(sname);
         }
       }
     } else if (in.op == mrb::OP_GETCONST) {
@@ -2416,6 +2491,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       } else if (in.args.at(1) < irep.syms.size()) {
         const auto cv = g_const_val_pool.find(sym_at(irep, in.args.at(1), in.pc));
         if (cv != g_const_val_pool.end() && cv->second != kTyNone) f[a] = cv->second;
+        else if (g_elem_on && sym_at(irep, in.args.at(1), in.pc) == "Array") f[a] = kTyAryCls;
       }
     } else if (in.op == mrb::OP_GETMCNST) {
       // R[a] = R[a]::member: a class or module object of the base threads to the nested class's, when the member
@@ -2434,9 +2510,14 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     } else if (in.op == mrb::OP_STRCAT) {
       forget_captured();
       f[a] = kTyStr;
+    } else if (in.op == mrb::OP_AREF) {
+      f.erase(a);
     } else if (in.op == mrb::OP_GETCV || in.op == mrb::OP_GETSV) {
       forget_captured();
       f.erase(a);
+    } else if (in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA || in.op == mrb::OP_METHOD || in.op == mrb::OP_ARYPUSH || in.op == mrb::OP_HASHADD) {
+      f.erase(f.lower_bound(a), f.end());  // a closure, an item, a literal being built: no program code, but a key's hash and eql?
+      if (in.op == mrb::OP_HASHADD) forget_captured();
     } else if (ends_op(in.op)) {
       ends = true;
     } else if (in.op == mrb::OP_ENTER && seed != nullptr && i == 0) {
@@ -2460,6 +2541,16 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   for (std::size_t i = 0; i < n; ++i) {
     // a forced pc's entry is the body's entry facts (self), the one join it takes: nothing else is proved there
     if (reached[i]) out[i] = in_facts[i];
+    if (!g_elem_on || g_facts_raw) continue;
+    // the callers know the kinds below kTyNil alone
+    const bool explicit_send = insns[i].op == mrb::OP_SEND || insns[i].op == mrb::OP_SEND0;
+    int recv = -1;
+    for (auto it = out[i].begin(); it != out[i].end();) {
+      if (explicit_send && it->first == insns[i].args[0] && ty_is_nil_or(it->second)) recv = it->second - kTyNilOr;
+      if (ty_is_site(it->second) && it->second < kTySiteNil) it->second = kTyArr;
+      it = it->second >= kTyNil ? out[i].erase(it) : std::next(it);
+    }
+    if (recv >= 0) out[i][kNilOrKey + insns[i].args[0]] = recv;
   }
   return out;
 }
@@ -2644,6 +2735,207 @@ bool block_leaves_self(const mrb::Irep &irep) {
   return true;
 }
 
+// ELEM_FACTS (not a bc2cpp rule): what the Arrays a program makes hold. Each literal and Array.new is a site, and the sites whose
+// Arrays one register, variable or parameter may hold are one set (ty_join). An Array of a set holds only nil and what its literal,
+// its block or a write puts there. Another alias of it may write too: a write whose receiver the facts do not prove to be
+// something else than an Array of a site counts for every set. Array's own methods must be the ones that run, and their
+// writers called only where the program's code shows it: no `class Array`, and no alias, Symbol or String of a name of kAryWriters.
+//
+// The facts of the pools depend on the sets' and the other way round. A guess comes first (class_pools_prepare: nothing but nil
+// anywhere, then what each write adds, the writes through unknown receivers left out), and then the check: every write that the facts
+// under the guess do not prove to fit widens it, till none does. Each step of a run then keeps what the steps before it kept.
+const std::set<std::string> kAryWriters = {"[]=", "<<", "push", "append", "unshift", "prepend", "insert", "concat", "replace", "fill",
+                                           "map!", "collect!", "flatten!", "initialize_copy", "initialize"};
+bool elem_facts_open(Shared &sh, const mrb::Irep &root, const ParamSites &ps) {
+  if (!g_elem_wanted || !ps.any || !g_new_exact || g_self_fact.empty()) return false;
+  for (const auto &al : sh.aliases) {
+    if (kAryWriters.count(al.first) != 0 || kAryWriters.count(al.second) != 0) return false;
+  }
+  const bool own = sh.methods_named.count("[]") != 0 ||
+                   std::any_of(kAryWriters.begin(), kAryWriters.end(), [&](const std::string &n) { return n != "initialize" && sh.methods_named.count(n) != 0; });
+  for (const mrb::Irep *irep : irep_tree(root)) {
+    for (const mrb::Insn &in : decode_lowered(*irep)) {
+      std::string name;
+      if (in.op == mrb::OP_SCLASS && own) return false;  // (`class << x` may be an Array's)
+      if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE || in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
+        name = sym_at(*irep, in.args.at(1), in.pc);
+        if (name == "Array" || name == "NilClass") return false;
+      } else if (in.op == mrb::OP_LOADSYM) {
+        if (kAryWriters.count(sym_at(*irep, in.args.at(1), in.pc)) != 0) return false;
+      } else if (in.op == mrb::OP_STRING && in.args.at(1) < irep->pool.size() && irep->pool[in.args[1]].kind == mrb::Pool::Kind::Str) {
+        if (kAryWriters.count(irep->pool[in.args[1]].s) != 0) return false;
+      } else if (in.op == mrb::OP_SDEF) {  // (an Array's own singleton method)
+        name = sym_at(*irep, in.args.at(1), in.pc);
+        if (name == "[]" || name == "new" || kAryWriters.count(name) != 0) return false;
+      }
+    }
+  }
+  return true;
+}
+// The names of the program's methods that nil does not answer: each def is a method of a class of the program that is not one of nil's.
+void nil_lacks_prepare(Shared &sh) {
+  g_nil_lacks.clear();
+  g_no_site_names.clear();
+  // the builtins that answer a number, a flag, a String or an Array of their own (Array's too): all of them or, for the
+  // operators, none (an operator's own instruction asks for "+", and a coerce that the program defines may lead to any of them)
+  static const std::set<std::string> ops = {"+", "-", "*", "/", "%", "**", "&", "|", "^", ">>", "~", "-@", "==", "!=", "<", ">", "<=", ">=", "<=>"};
+  static const std::set<std::string> fresh = {"size", "length", "to_i", "to_f", "to_s", "inspect", "hash", "nil?", "empty?", "include?", "even?",
+                                              "odd?", "zero?", "abs", "floor", "ceil", "round", "bit_length", "dup", "clone", "reverse", "compact",
+                                              "uniq", "join", "chr", "ord", "is_a?", "kind_of?", "frozen?", "object_id", "to_sym", "count", "index"};
+  if (sh.methods_named.count("method_missing") == 0 && sh.dm_id < 0) {
+    auto own = [&](const std::string &name) { return sh.methods_named.count(name) != 0 || sh.defined.count(name) != 0; };
+    if (!own("coerce") && std::none_of(ops.begin(), ops.end(), own)) g_no_site_names = ops;
+    for (const std::string &name : fresh) {
+      if (!own(name)) g_no_site_names.insert(name);
+    }
+    for (const auto &al : sh.aliases) {
+      if (ops.count(al.first) != 0) {
+        g_no_site_names.clear();
+        break;
+      }
+      g_no_site_names.erase(al.first);
+    }
+  }
+  if (g_chain_unknown_global || sh.dm_id >= 0) return;
+  auto lacks = [&](const std::string &name) {
+    if (sh.top.count(name) != 0) return false;
+    const auto ids = sh.methods_named.find(name);
+    if (ids == sh.methods_named.end()) return true;
+    for (const int id : ids->second) {
+      if (id >= 0 && static_cast<std::size_t>(id) < sh.methods.size() && sh.methods[static_cast<std::size_t>(id)] != nullptr &&
+          sh.singleton_bodies.count(sh.methods[static_cast<std::size_t>(id)]) != 0 && !is_foreign_singleton(name))
+        continue;
+      std::string home = method_home_raw(sh, id);
+      for (char &ch : home) {
+        if (ch == '|') ch = ':';
+      }
+      if (home.empty() || g_class_chain.count(home) == 0 || kCoreSuper.count(home) != 0) return false;
+    }
+    return true;
+  };
+  if (!lacks("method_missing")) return;
+  for (const auto &mn : sh.methods_named) {
+    if (!mruby_builtin_name(mn.first) && !mruby_object_method_name(mn.first) && lacks(mn.first)) g_nil_lacks.insert(mn.first);
+  }
+}
+// The sites of the program (g_sites), each with nothing but nil.
+void elem_sites_prepare(const mrb::Irep &root) {
+  g_sites.clear();
+  g_site_up.clear();
+  g_site_elem.clear();
+  for (const mrb::Irep *irep : irep_tree(root)) {
+    for (const mrb::Insn &in : decode_lowered(*irep)) {
+      const bool make = in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2 ||
+                        ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && sym_at(*irep, in.args.at(1), in.pc) == "new");
+      if (!make) continue;
+      const int s = static_cast<int>(g_site_up.size());
+      g_sites[{irep, in.pc}] = s;
+      g_site_up.push_back(s);
+      g_site_elem.push_back(kTyNil);
+    }
+  }
+}
+// One pass over the program's writes to Arrays under the facts at hand: whether one widened a set. wild: those through a
+// receiver not known count too.
+bool elem_scan(Shared &sh, const mrb::Irep &root, bool no_complex, bool wild,
+               const std::function<const std::vector<mrb::Insn> &(const mrb::Irep &)> &code_of) {
+  bool changed = false;
+  auto put = [&](int s, int v) {
+    int &e = g_site_elem[static_cast<std::size_t>(site_find(s))];
+    const int j = elem_join(e, v);
+    if (j != e) {
+      e = j;
+      changed = true;
+    }
+  };
+  auto write = [&](int recv, int v) {
+    if (ty_is_site(recv)) {
+      put(site_of_kind(recv), v);
+    } else if (wild && !ty_no_site(recv)) {
+      for (std::size_t s = 0; s < g_site_up.size(); ++s) {
+        if (g_site_up[s] == static_cast<int>(s)) put(static_cast<int>(s), v);
+      }
+    }
+  };
+  for (const mrb::Irep *irep : irep_tree(root)) {
+    if (sh.pruned.count(irep) != 0) continue;
+    const std::vector<mrb::Insn> &insns = code_of(*irep);
+    const std::set<std::size_t> landing = landing_pcs(*irep, insns);
+    const TypeFacts tf = type_facts(*irep, insns, no_complex);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.args.empty()) continue;
+      const std::uint32_t a = in.args[0];
+      auto kind = [&](std::uint32_t r) {
+        const auto it = tf[i].find(r);
+        return it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
+      };
+      auto all_of = [&](std::uint32_t from, std::uint32_t count) {
+        int v = kTyNil;
+        for (std::uint32_t r = from; r < from + count; ++r) v = elem_join(v, kind(r));
+        return v;
+      };
+      // what x[i] = v writes: an index that may be a Range writes v's items; a String or a Symbol is no index of an Array
+      auto index_write = [&](int recv, int ix, int v) {
+        if (ix != kTyStr && ix != kTySym) write(recv, ty_scalar(ix) ? v : static_cast<int>(kTyNone));
+      };
+      if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
+        const bool two = in.op == mrb::OP_ARRAY2;
+        put(g_sites.at({irep, in.pc}), all_of(two ? in.args.at(1) : a, two ? in.args.at(2) : in.args.at(1)));
+      } else if (in.op == mrb::OP_ARYPUSH || in.op == mrb::OP_ARYCAT) {
+        if (ty_is_site(kind(a))) write(kind(a), kTyNone);  // (the literal being built; its register is no Array of a site from here on)
+      } else if (in.op == mrb::OP_ASET) {
+        write(kind(in.args.at(1)), kind(a));
+      } else if (in.op == mrb::OP_SETIDX) {
+        index_write(kind(a), kind(a + 1), kind(a + 2));
+      } else if (in.op == mrb::OP_SUPER) {
+        // (the method above is not Array's: no class of the program is Array, and a subclass's instance is of no site)
+      } else if (is_send(in.op)) {
+        const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+        const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+        const bool blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
+        const bool self = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
+        const std::uint32_t args = zero ? 0 : in.args.at(2);
+        const int recv = self ? kind(0) : kind(a);
+        if (name == "new" && !self) {
+          const int s = g_sites.at({irep, in.pc});
+          int v = kTyNone;
+          if (recv != kTyAryCls) continue;  // (no Array: the site is no value's)
+          if (blk) {
+            if (const mrb::Irep *b = ary_new_block(*irep, insns, landing, i)) {
+              const std::vector<mrb::Insn> &bi = code_of(*b);
+              const TypeFacts bf = type_facts(*b, bi, no_complex);
+              v = kTyNil;
+              for (std::size_t j = 0; j < bi.size(); ++j) {
+                if (!ends_op(bi[j].op) || bi[j].op == mrb::OP_RETNIL) continue;
+                const auto it = bi[j].op == mrb::OP_RETURN ? bf[j].find(bi[j].args.at(0)) : bf[j].end();
+                v = elem_join(v, it == bf[j].end() ? static_cast<int>(kTyNone) : it->second);
+              }
+            }
+          } else if (args == 0) {
+            v = kTyNil;
+          } else if (args == 1) {
+            v = ty_num(kind(a + 1)) ? kTyNil : static_cast<int>(kTyNone);  // (Array.new(other) copies)
+          } else if (args == 2) {
+            v = kind(a + 2);
+          }
+          put(s, v);
+        } else if (kAryWriters.count(name) != 0 && name != "initialize") {
+          if (args >= 15 || blk) write(recv, kTyNone);
+          else if (name == "[]=" && args == 2) index_write(recv, kind(a + 1), kind(a + 2));
+          else if (name == "<<" || name == "push" || name == "append" || name == "unshift" || name == "prepend") write(recv, all_of(a + 1, args));
+          else if (name == "insert" && args >= 1) write(recv, all_of(a + 2, args - 1));
+          else if (name == "fill" && args >= 1) write(recv, kind(a + 1));
+          else write(recv, kTyNone);
+        } else if (name == "initialize") {
+          write(recv, kTyNone);
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 // Cross-method class and value pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
 // - g_const_val_pool: bare constants assigned by OP_SETCONST whose sites all agree on a TyK.
 // - g_ivar_pool: (class_id, ivar) pairs assured by initialize before self escapes and whose SETIVs all agree on a TyK.
@@ -2750,6 +3042,31 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     }
   }
 
+  const bool elems = elem_facts_open(sh, root, ps);
+  // ELEM_FACTS: a variable that no initialize assures is nil till a write (false here): its fact is joined with nil's
+  if (elems && ivar_safe && !g_subclass_unknown) {
+    auto maybe = [&](const std::string &scope, const std::string &iv) {
+      if (blacklisted_ivars.count(iv) != 0) return;
+      for (std::size_t c = 0; c < g_fact_classes.size(); ++c) {
+        const std::string &cls = g_fact_classes[c];
+        const auto chain = g_class_chain.find(cls);
+        if (chain == g_class_chain.end() || has_subclass.count(cls) != 0) continue;
+        if (std::find(chain->second.begin(), chain->second.end(), scope) != chain->second.end()) assured_ivars.emplace(std::make_pair(static_cast<int>(c), iv), false);
+      }
+    };
+    for (const mrb::Irep *irep : sh.instance_defs) {
+      const auto sf = g_self_fact.find(irep);
+      if (sf == g_self_fact.end()) continue;
+      for (const mrb::Insn &in : decode_lowered(*irep)) {
+        if (in.op == mrb::OP_SETIV) maybe(g_fact_classes.at(static_cast<std::size_t>((sf->second - kTyObj) / 2)), sym_at(*irep, in.args.at(1), in.pc));
+      }
+    }
+    for (const auto &acc : sh.accessors) {
+      const auto own = sh.acc_owners.find(acc.first);
+      if (own != sh.acc_owners.end() && acc.second.first[0] == '@') maybe(own->second, acc.second.first);
+    }
+  }
+
   Shared scratch;
   scratch.static_mixins = sh.static_mixins;
   direct_static_prepare(scratch, root);
@@ -2766,15 +3083,82 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     }
   }
 
+  // ELEM_FACTS: the bodies of initialize, whose parameters are what the sends of `new` pass (a plain object's: an exception's runs
+  // from raise too). None is called by name, and none by super.
+  std::vector<std::pair<const mrb::Irep *, std::string>> init_bodies;
+  std::vector<ParamSites::Site> new_sites;
+  if (elems && !g_subclass_unknown && !g_chain_unknown_global && ps.refused.count("new") == 0) {
+    bool plain = true;
+    for (const mrb::Irep *irep : all) {
+      const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+      for (std::size_t i = 0; i < insns.size(); ++i) {
+        const mrb::Insn &in = insns[i];
+        if (!is_send(in.op)) continue;
+        const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+        if (name == "initialize") plain = false;
+        if (name == "new" && sh.pruned.count(irep) == 0)
+          new_sites.push_back({irep, i, in.args.at(0), in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0 ? 0 : in.args.at(2)});
+      }
+    }
+    for (const auto &mn : sh.method_names) {
+      if (mn.second != "initialize") continue;
+      for (const mrb::Irep *t : irep_tree(*mn.first)) {
+        for (const mrb::Insn &in : decode_lowered(*t)) plain = plain && in.op != mrb::OP_SUPER;
+      }
+    }
+    for (const mrb::Irep *init : g_init_ireps) {
+      const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((g_self_fact.at(init) - kTyObj) / 2));
+      const std::vector<mrb::Insn> insns = decode_lowered(*init);
+      if (!plain || sh.pruned.count(init) != 0 || sh.instance_defs.count(init) == 0 || !self_is_object(*init) || insns.empty() ||
+          insns[0].op != mrb::OP_ENTER)
+        continue;
+      const std::uint32_t spec = insns[0].args.at(0), req = (spec >> 18) & 0x1f;
+      if (req != 0 && spec == req << 18) init_bodies.push_back({init, scope});
+    }
+  }
+
+  // the instructions of a body, which every round reads
+  std::map<const mrb::Irep *, std::vector<mrb::Insn>> codes;
+  const auto code_of = [&](const mrb::Irep &irep) -> const std::vector<mrb::Insn> & {
+    auto it = codes.find(&irep);
+    if (it == codes.end()) it = codes.emplace(&irep, decode_lowered(irep)).first;
+    return it->second;
+  };
+
+  // the pools under the sets of ELEM_FACTS as they are
+  auto run_pools = [&] {
+  g_ivar_pool.clear();
+  g_const_val_pool.clear();
+  g_unique_ret_fact.clear();
+  g_class_ret_fact.clear();
+  g_param_fact.clear();
+  g_main_ret.clear();
+  g_site_apart = elems;
   for (int iter = 0; iter < (ps.any ? 24 : 3); ++iter) {
-    std::map<const mrb::Irep *, TypeFacts> site_tf;  // (this round's facts of the functions with sends that PARAM_FACTS reads)
+    if (iter == 16) g_site_apart = false;
+    std::map<const mrb::Irep *, TypeFacts> round_tf;  // this round's facts
+    auto facts_of = [&](const mrb::Irep &irep) -> const TypeFacts & {
+      auto it = round_tf.find(&irep);
+      if (it == round_tf.end()) it = round_tf.emplace(&irep, type_facts(irep, code_of(irep), no_complex, nullptr, nullptr)).first;
+      return it->second;
+    };
     auto site_facts = [&](const ParamSites::Site &s, unsigned arg) {
-      auto it = site_tf.find(s.irep);
-      if (it == site_tf.end())
-        it = site_tf.emplace(s.irep, type_facts(*s.irep, decode_lowered(*s.irep), no_complex, nullptr, nullptr)).first;
-      const auto &f = it->second[s.idx];
+      const auto &f = facts_of(*s.irep)[s.idx];
       const auto r = f.find(s.base + arg);
       return r == f.end() ? static_cast<int>(kTyNone) : r->second;
+    };
+
+    // The class (its index) a send's explicit receiver is an instance of (cls: is), or -1
+    auto site_class = [&](const ParamSites::Site &s, bool cls) {
+      const mrb::Insn &in = code_of(*s.irep)[s.idx];
+      if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) return -1;
+      const int k = site_facts(s, 0);
+      if (cls) return ty_is_cls(k) ? (k - kTyObj - 1) / 2 : -1;
+      return ty_is_inst(k) ? (k - kTyObj) / 2 : ty_is_inst_x(k) ? inst_x_id(k) : ty_is_nil_or(k) ? k - kTyNilOr : -1;
+    };
+    auto derives = [&](const std::string &cls, const std::string &from) {
+      const auto ch = g_class_chain.find(cls);
+      return ch == g_class_chain.end() || std::find(ch->second.begin(), ch->second.end(), from) != ch->second.end();
     };
 
     // 1. Constant value pools
@@ -2782,8 +3166,9 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     std::set<std::string> bad_consts;
     for (const mrb::Irep *irep : all) {
       if (sh.pruned.count(irep) != 0) continue;
-      const std::vector<mrb::Insn> insns = decode_lowered(*irep);
-      const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
+      const std::vector<mrb::Insn> &insns = code_of(*irep);
+      if (std::none_of(insns.begin(), insns.end(), [](const mrb::Insn &in) { return in.op == mrb::OP_SETCONST; })) continue;
+      const TypeFacts &tf = facts_of(*irep);
       for (std::size_t i = 0; i < insns.size(); ++i) {
         const mrb::Insn &in = insns[i];
         if (in.op != mrb::OP_SETCONST || in.args.at(1) >= irep->syms.size()) continue;
@@ -2822,8 +3207,8 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         if (sh.pruned.count(irep) != 0 || g_self_fact.count(irep) == 0) continue;
         const int cid = (g_self_fact.at(irep) - kTyObj) / 2;
         const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
-        const std::vector<mrb::Insn> insns = decode_lowered(*irep);
-        const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
+        const std::vector<mrb::Insn> &insns = code_of(*irep);
+        const TypeFacts &tf = facts_of(*irep);
         for (std::size_t i = 0; i < insns.size(); ++i) {
           const mrb::Insn &in = insns[i];
           if (in.op != mrb::OP_SETIV || in.args.at(1) >= irep->syms.size()) continue;
@@ -2852,32 +3237,34 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
           }
         }
       }
-      // what the sends of an attribute's writer assign, in every class that has the variable
-      std::map<std::string, int> written;  // (kTyNone: nothing proved)
+      // what the sends of an attribute's writer assign (kTyNone: nothing proved), in every class that has the variable and that
+      // the receiver's class, where the facts have it, is or is above
+      std::map<std::string, std::vector<std::pair<int, int>>> written;
       for (const auto &wn : writer_names) {
-        bool any = false;
-        int joined = kTyNone;
         for (const std::string &name : wn.second) {
           const auto st = ps.sites.find(name);
           if (st == ps.sites.end()) continue;
           for (const ParamSites::Site &s : st->second) {
-            if (s.n != 1) continue;  // (raises)
-            const int k = site_facts(s, 1);
-            joined = any ? ty_join(joined, k) : k;
-            any = true;
+            if (s.n == 1) written[wn.first].push_back({site_class(s, false), site_facts(s, 1)});  // (any other count raises)
           }
         }
-        if (any) written[wn.first] = joined;
       }
-      for (const auto &[key, _] : assured_ivars) {
+      for (const auto &[key, assured] : assured_ivars) {
         const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(key.first));
         const std::string &iv = key.second;
         int joined = kTyNone;
         bool ok = true, any = false;
-        if (const auto w = written.find(iv); w != written.end()) {
-          joined = w->second;
+        if (!assured) {
+          joined = kTyNil;
           any = true;
-          ok = joined != kTyNone;
+        }
+        if (const auto w = written.find(iv); w != written.end()) {
+          for (const auto &[cls, k] : w->second) {
+            if (cls >= 0 && !derives(scope, g_fact_classes.at(static_cast<std::size_t>(cls)))) continue;
+            joined = any ? ty_join(joined, k) : k;
+            any = true;
+            ok = ok && joined != kTyNone;
+          }
         }
         for (const std::string &anc : g_class_chain.at(scope)) {
           const auto akey = std::make_pair(anc, iv);
@@ -2905,8 +3292,8 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     std::map<const mrb::Irep *, int> body_ret;
     for (const mrb::Irep *body : sh.methods) {
       if (body == nullptr || sh.pruned.count(body) != 0 || !body->catches.empty()) continue;
-      const std::vector<mrb::Insn> insns = decode_lowered(*body);
-      const TypeFacts tf = type_facts(*body, insns, no_complex, nullptr, nullptr);
+      const std::vector<mrb::Insn> &insns = code_of(*body);
+      const TypeFacts &tf = facts_of(*body);
       int rty = kTyNone;
       bool any = false, ok = true;
       for (std::size_t i = 0; i < insns.size() && ok; ++i) {
@@ -2921,7 +3308,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         } else if (in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE) {
           k = kTyBool;
         } else if (in.op == mrb::OP_RETNIL) {
-          k = kTyNone;
+          k = g_elem_on ? static_cast<int>(kTyNil) : static_cast<int>(kTyNone);
         } else {
           continue;
         }
@@ -2956,6 +3343,19 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
           if (it != body_ret.end()) next_unique_ret[name] = it->second;
         }
       }
+    }
+    // a self call of the main program finds Object's own method before any builtin of the name (Kernel's or another class's)
+    std::map<std::string, int> next_main_ret;
+    for (const std::string &name : elems ? sh.top : std::set<std::string>()) {
+      const auto ids = sh.methods_named.find(name);
+      if (ids == sh.methods_named.end() || ids->second.size() != 1 || sh.native_names.count(name) != 0 ||
+          mruby_object_method_name(name) || kernel_method_name(name) ||  // (which a call before the def finds)
+          std::any_of(sh.aliases.begin(), sh.aliases.end(), [&](const auto &al) { return al.first == name; }))
+        continue;
+      const int id = ids->second[0];
+      if (id < g_method_base || static_cast<std::size_t>(id - g_method_base) >= sh.methods.size()) continue;
+      const auto it = body_ret.find(sh.methods[static_cast<std::size_t>(id - g_method_base)]);
+      if (it != body_ret.end()) next_main_ret[name] = it->second;
     }
     if (!g_subclass_unknown) {
       for (const mrb::Irep *body : sh.instance_defs) {
@@ -2998,7 +3398,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       const auto st = ps.sites.find(pb.first);
       if (st == ps.sites.end()) continue;
       for (const mrb::Irep *body : pb.second) {
-        const unsigned req = (decode_lowered(*body)[0].args.at(0) >> 18) & 0x1f;
+        const unsigned req = (code_of(*body)[0].args.at(0) >> 18) & 0x1f;
         for (unsigned arg = 1; arg <= req; ++arg) {
           int joined = kTyNone;
           bool any = false;
@@ -3014,15 +3414,60 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       }
     }
 
+    for (const auto &[body, scope] : init_bodies) {
+      const unsigned req = (code_of(*body)[0].args.at(0) >> 18) & 0x1f;
+      std::vector<int> joined(req + 1, kTyNone);
+      bool any = false, all_known = true;
+      for (const ParamSites::Site &s : new_sites) {
+        const int cls = site_class(s, true);
+        if (site_facts(s, 0) == kTyAryCls || (cls >= 0 && !derives(g_fact_classes.at(static_cast<std::size_t>(cls)), scope))) continue;
+        if (s.n >= 15) all_known = false;  // (a splat or keywords)
+        if (s.n != req) continue;
+        for (unsigned arg = 1; arg <= req; ++arg) joined[arg] = any ? ty_join(joined[arg], site_facts(s, arg)) : site_facts(s, arg);
+        any = true;
+      }
+      for (unsigned arg = 1; arg <= req && all_known; ++arg) {
+        if (joined[arg] != kTyNone) next_params[body][arg] = joined[arg];
+      }
+    }
+
     if (next_consts == g_const_val_pool && next_ivars == g_ivar_pool && next_unique_ret == g_unique_ret_fact &&
-        next_class_ret == g_class_ret_fact && next_params == g_param_fact)
-      break;
+        next_class_ret == g_class_ret_fact && next_params == g_param_fact && next_main_ret == g_main_ret) {
+      if (!g_site_apart) break;
+      g_site_apart = false;
+      continue;
+    }
     g_param_fact = std::move(next_params);
     g_const_val_pool = std::move(next_consts);
     g_ivar_pool = std::move(next_ivars);
     g_unique_ret_fact = std::move(next_unique_ret);
     g_class_ret_fact = std::move(next_class_ret);
+    g_main_ret = std::move(next_main_ret);
   }
+  g_site_apart = false;
+  };
+  if (!elems) {
+    run_pools();
+    return;
+  }
+  nil_lacks_prepare(sh);
+  elem_sites_prepare(root);
+  g_elem_on = g_facts_raw = true;
+  g_main_irep = &root;
+  // the guess, then the check (elem_scan); a union of two sets widens too
+  int rounds = 0;
+  for (const bool wild : {false, true}) {
+    for (bool more = true; more;) {
+      g_site_union = false;
+      run_pools();
+      more = elem_scan(sh, root, no_complex, wild, code_of);
+      more = more || g_site_union;
+      if (++rounds == 40) {  // (never seen: nothing is known then, whatever the pools say)
+        std::fill(g_site_elem.begin(), g_site_elem.end(), static_cast<int>(kTyNone));
+      }
+    }
+  }
+  g_facts_raw = false;
 }
 
 // Multiple values returned without an array: a method body whose every return gives a new literal array of the same n

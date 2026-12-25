@@ -900,6 +900,8 @@ struct Ctx {
   std::size_t typed_pc = SIZE_MAX;
   std::size_t recv_pc = SIZE_MAX;  // the send whose explicit receiver the facts prove an instance of a class (recv_direct_prepare)
   int recv_m = -1;                 // the method number that send binds to with no lookup
+  std::vector<std::string> acc_classes;  // the class a directly bound accessor's receiver is proved to be of (emit_method_branches)
+  int send_nil_or = -1;            // the class the receiver is an exact instance of, or nil (ELEM_FACTS)
   int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
   // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
@@ -1195,11 +1197,54 @@ int ty_cls(int id) { return kTyObj + 2 * id + 1; }
 bool ty_is_inst(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 2 == 0; }
 bool ty_is_cls(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 2 == 1; }
 int ty_mod(int id) { return kTyModBase + id; }
-bool ty_is_mod(int k) { return k >= kTyModBase; }
+bool ty_is_mod(int k) { return k >= kTyModBase && k < 2 * kTyModBase; }
 // An exact instance fact: the value is an instance of exactly this class (Class#new's result while `new` and
 // `allocate` are the program's own nowhere), by its index in g_fact_classes, encoded below zero so no other kind
 // test takes it. Joins downgrade it to the or-subclass instance fact.
 int ty_inst_x(int id) { return -1 - id; }
+// The kinds of ELEM_FACTS, known to type_facts and the pools alone (type_facts gives its callers kTyArr for an Array of a
+// site, and a receiver that is nil or an instance under kNilOrKey): nil, a Symbol, the class Array, an exact instance of a
+// class or nil (its index), a value that is no Array of a site (kTyNoSite: any other object, an Array a builtin made too), one
+// that is no Range either (kTyScalar: as an index of an Array it gives an item, nil or an exception), and an
+// Array that one of a set of sites made (the site), or nil under kTySiteNil.
+constexpr int kTyNil = 2 * kTyModBase, kTySym = kTyNil + 1, kTyAryCls = kTyNil + 2, kTyNoSite = kTyNil + 3, kTyScalar = kTyNil + 4,
+              kTyNilOr = 3 * kTyModBase,
+              kTySite = 4 * kTyModBase, kTySiteNil = 5 * kTyModBase;
+int ty_nil_or(int id) { return kTyNilOr + id; }
+bool ty_is_nil_or(int k) { return k >= kTyNilOr && k < kTySite; }
+bool ty_is_site(int k) { return k >= kTySite; }
+int site_of_kind(int k) { return k >= kTySiteNil ? k - kTySiteNil : k - kTySite; }
+constexpr std::uint32_t kNilOrKey = 0x40000000u;  // + a send's receiver register, in its facts: the class's index
+// ELEM_FACTS' state (class_pools_prepare). The sites are a union-find: the sites one register may hold Arrays of are one set, and
+// g_site_elem is what the Arrays of a set hold: kTyNil (nothing but nil), an instance or nil, kTyNoSite, or kTyNone (not known).
+// While g_site_apart, two sets that meet are no set (class_pools_prepare: the rounds before the pools settle know less, and a union stays).
+bool g_elem_wanted = false, g_elem_on = false, g_site_union = false, g_site_apart = false;
+std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_sites;  // the instruction that makes the Array
+std::vector<int> g_site_up, g_site_elem;
+std::set<std::string> g_nil_lacks;  // names of the program's methods that nil does not answer
+const mrb::Irep *g_main_irep = nullptr;  // the main program, and what its self calls of a method that only Object has answer
+std::map<std::string, int> g_main_ret;
+std::set<std::string> g_no_site_names;  // names whose answer is no Array of a site, whatever the receiver (nil_lacks_prepare)
+int site_find(int s) {
+  while (g_site_up[static_cast<std::size_t>(s)] != s) s = g_site_up[static_cast<std::size_t>(s)];
+  return s;
+}
+bool ty_no_site(int k) { return k != kTyNone && k != kTyArr && !ty_is_site(k); }
+bool ty_scalar(int k) {
+  return ty_num(k) || k == kTyFlt || k == kTyBool || k == kTyStr || k == kTyHsh || k == kTyNil || k == kTySym || k == kTyScalar || ty_is_nil_or(k);
+}
+int elem_join(int a, int b) {
+  auto id = [](int k) { return ty_is_nil_or(k) ? k - kTyNilOr : k < 0 ? -1 - k : -1; };
+  if (!ty_no_site(a) || !ty_no_site(b)) return kTyNone;
+  if (a == kTyNil && b == kTyNil) return kTyNil;
+  const int x = id(a), y = id(b);
+  if ((x < 0 && a != kTyNil) || (y < 0 && b != kTyNil) || (x >= 0 && y >= 0 && x != y)) return ty_scalar(a) && ty_scalar(b) ? kTyScalar : kTyNoSite;
+  return ty_nil_or(x >= 0 ? x : y);
+}
+int site_of(const mrb::Irep *irep, std::size_t pc) {
+  const auto it = g_sites.find({irep, pc});
+  return it == g_sites.end() ? static_cast<int>(kTyArr) : kTySite + site_find(it->second);
+}
 bool ty_is_inst_x(int k) { return k < 0; }
 int inst_x_id(int k) { return -1 - k; }
 // The sites whose fact the program proves (type_class_prepare; empty in module mode and when the program may rebind a
@@ -1273,12 +1318,30 @@ int ty_inst_join(int a, int b) {
 
 int ty_join(int a, int b) {
   if (a == b) return a;
+  if (a >= kTyNil || b >= kTyNil) {
+    if (a == kTyNone || b == kTyNone) return kTyNone;
+    if (ty_is_site(a) && ty_is_site(b)) {
+      const int x = site_find(site_of_kind(a)), y = site_find(site_of_kind(b));
+      if (x != y && g_site_apart) return kTyNone;
+      if (x != y) {
+        const int lo = std::min(x, y), hi = std::max(x, y);
+        g_site_up[static_cast<std::size_t>(hi)] = lo;
+        g_site_elem[static_cast<std::size_t>(lo)] = elem_join(g_site_elem[static_cast<std::size_t>(x)], g_site_elem[static_cast<std::size_t>(y)]);
+        g_site_union = true;
+      }
+      return (a >= kTySiteNil || b >= kTySiteNil ? kTySiteNil : kTySite) + std::min(x, y);
+    }
+    if (ty_is_site(a) && b == kTyNil) return kTySiteNil + site_of_kind(a);
+    if (ty_is_site(b) && a == kTyNil) return kTySiteNil + site_of_kind(b);
+    if ((ty_is_site(a) && a < kTySiteNil && b == kTyArr) || (ty_is_site(b) && b < kTySiteNil && a == kTyArr)) return kTyArr;
+    return elem_join(a, b);
+  }
   if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
   // an exact fact meeting anything weaker (or another class) downgrades to the or-subclass instance fact
   const int ai = ty_is_inst_x(a) ? ty_inst(inst_x_id(a)) : a;
   const int bi = ty_is_inst_x(b) ? ty_inst(inst_x_id(b)) : b;
-  if (ty_is_inst(ai) && ty_is_inst(bi)) return ty_inst_join(ai, bi);
-  return static_cast<int>(kTyNone);
+  const int k = ty_is_inst(ai) && ty_is_inst(bi) ? ty_inst_join(ai, bi) : static_cast<int>(kTyNone);
+  return k == kTyNone && g_elem_on && ty_no_site(a) && ty_no_site(b) ? (ty_scalar(a) && ty_scalar(b) ? kTyScalar : kTyNoSite) : k;
 }
 // The core classes the runtime defines before the program, with their superclass ("" for BasicObject): ClassWorld::NATIVE
 // (class_world.rb). A program may reopen one, or name it as a superclass; any other external superclass is refused.
@@ -5758,6 +5821,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_param_facts = param_facts_wanted(options);
+  g_elem_wanted = g_param_facts && options.elem_facts && word_layout();
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
@@ -5887,6 +5951,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_param_facts = param_facts_wanted(options);
+  g_elem_wanted = g_param_facts && options.elem_facts && word_layout();
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
@@ -5938,7 +6003,15 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
   }
-  auto kind_name = [](int k) -> std::string {
+  std::function<std::string(int)> kind_name = [&](int k) -> std::string {
+    if (k == kTyNil) return "nil";
+    if (k == kTySym) return "sym";
+    if (k == kTyAryCls) return "cls:Array";
+    if (k == kTyNoSite) return "other";
+    if (k == kTyScalar) return "scalar";
+    if (ty_is_nil_or(k)) return "nil|" + g_fact_classes.at(static_cast<std::size_t>(k - kTyNilOr));
+    if (ty_is_site(k))
+      return (k >= kTySiteNil ? "nil|Array[" : "Array[") + kind_name(g_site_elem.at(static_cast<std::size_t>(site_find(site_of_kind(k))))) + "]";
     switch (k) {
       case kTyNone: return "none";
       case kTyInt: return "int";
@@ -5969,7 +6042,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       // an SSEND's receiver is self (R0): its codegen loads no register for it
       const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
       const auto it = tf[i].find(self_send ? 0u : in.args[0]);
-      const int k = it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
+      int k = it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
+      if (const auto no = tf[i].find(kNilOrKey + in.args[0]); !self_send && no != tf[i].end()) k = ty_nil_or(no->second);
       out.push_back(label + " pc " + std::to_string(in.pc) + " " + sym_at(irep, in.args[1], in.pc) + " recv " + kind_name(k));
       const int fold = freeze_fold_answer(sh, irep, in, tf[i]);
       if (fold >= 0) out.push_back(label + " pc " + std::to_string(in.pc) + " fold " + (fold != 0 ? "true" : "false"));
@@ -6789,6 +6863,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
   g_param_facts = param_facts_wanted(options);
+  g_elem_wanted = g_param_facts && options.elem_facts && word_layout();
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;

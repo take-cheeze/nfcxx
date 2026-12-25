@@ -1,0 +1,17 @@
+main pc 27 new recv cls:State
+main pc 36 unit recv instx:State
+main pc 45 each recv exact:Array
+main pc 52 unit recv instx:State
+main pc 55 p recv none
+main pc 62 new recv cls:State
+main pc 65 item recv none
+main pc 69 p recv none
+main/0 pc 3 attr_accessor recv none
+main/1 pc 3 attr_accessor recv none
+main/1/initialize pc 9 new recv cls:Unit
+main/item pc 7 unit recv instx:State
+main/item pc 14 hp recv none
+param initialize 1 small
+param item 1 instx:State
+ivar Unit @hp small
+ivar State @unit Array[scalar]

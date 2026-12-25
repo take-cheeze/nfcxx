@@ -24,8 +24,12 @@ main/total pc 19 seen recv instx:State
 main/total pc 22 size recv exact:Array
 main/mixed pc 7 to_s recv none
 main/named pc 7 rng recv none
+param initialize 1 small
+param initialize 1 small
 param total 1 instx:State
 param total 2 small
-ivar Rng @n exact:Array
+param mixed 1 other
+ivar Rng @n Array[scalar]
+ivar State @free scalar
 ivar State @rng instx:Rng
-ivar State @seen exact:Array
+ivar State @seen Array[scalar]

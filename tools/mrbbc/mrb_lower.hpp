@@ -134,6 +134,9 @@ struct LowerOptions {
   // Parameter facts (on by default; --no-param-facts turns them off): what every call of a method's name in the program passes
   // for a parameter, or an attribute writer's calls assign (param_facts_open, class_pools_prepare). Closed world only.
   bool param_facts = true;
+  // Element facts (on by default; --no-elem-facts turns them off): the class of what an Array the program makes holds
+  // (elem_scan, class_pools_prepare). They need the parameter facts.
+  bool elem_facts = true;
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;

@@ -1008,6 +1008,8 @@ bool fret_target(Shared &sh, int m) {
 
 void spec_farg_prelude(Ctx &c, const std::string &name, const std::string &id, const std::string &argv,
                        const std::vector<int> &ids);
+void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::string> &classes, const std::string &ret,
+                           const std::string &argv, bool give);  // (mrb_lower_send.hpp)
 bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw,
                           const std::set<int> *mret = nullptr, const std::string &spread = "",
@@ -1066,7 +1068,8 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         if (c.fret_acc && c.fret_name == name && fret_reader(sh, m)) call = fret_ask_ir() + " " + call;
         if (sh.accessors.count(m) != 0) {
           c.line("(if " + hit + " (then");
-          emit_accessor_inline(c, sh, m, ret, argv, c.fret_acc && c.fret_name == name);
+          if (!c.acc_classes.empty()) emit_accessor_guarded(c, sh, m, c.acc_classes, ret, argv, c.fret_acc && c.fret_name == name);
+          else emit_accessor_inline(c, sh, m, ret, argv, c.fret_acc && c.fret_name == name);
           if (i + 1 == hi) {
             c.line("))");
           } else {
@@ -3386,6 +3389,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_unique_ret_fact.clear();
   g_class_ret_fact.clear();
   g_param_fact.clear();
+  g_elem_on = false;
   g_new_safe = false;
   g_new_exact = false;
   g_includes.clear();
@@ -4443,6 +4447,17 @@ int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const
   return m;
 }
 
+bool direct_visibility_blocked(const Shared &sh, const std::string &scope, const std::string &name);
+// The method an exact instance of the class (its index) runs for an explicit call, bound with no lookup: the one of the name on
+// its class's chain, even when other classes define the name too (chain_method_on). Visibility still gates the call, as
+// recv_direct_target's does. -1: none.
+int exact_direct_target(const Shared &sh, int id, const std::string &name, long n) {
+  if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
+  if (id < 0 || static_cast<std::size_t>(id) >= g_fact_classes.size()) return -1;
+  const std::string &scope = g_fact_classes[static_cast<std::size_t>(id)];
+  return direct_visibility_blocked(sh, scope, name) ? -1 : chain_method_on(sh, scope, name, n);
+}
+
 bool direct_visibility_blocked(const Shared &sh, const std::string &scope, const std::string &name) {
   if (sh.visibility_all || sh.visibility_names.count(name) != 0) return true;
   if (sh.visibility_scopes.empty()) return false;
@@ -4474,8 +4489,10 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const st
   c.new_pc = SIZE_MAX;
   c.new_m = -1;
   c.send_fact = kTyNone;
+  c.send_nil_or = -1;
   if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && !in.args.empty()) {
     if (const auto f = facts.find(in.args.at(0)); f != facts.end()) c.send_fact = f->second;
+    if (const auto f = facts.find(kNilOrKey + in.args.at(0)); f != facts.end()) c.send_nil_or = f->second;
   }
   // A class body (and a block it runs while defining) executes its defs in order: a method defined later in the body
   // does not exist yet at an earlier call there, so no direct bind (rterr/cls_before_def). In the main body the
@@ -4498,16 +4515,8 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const st
     c.new_m = m;
     return;
   }
-  // An exact instance: the one method of the name on its class's chain, even when other classes define the name too
-  // (chain_method_on). Visibility still gates explicit calls, as recv_direct_target's does.
-  if (ty_is_inst_x(rf->second)) {
-      if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0)
-      return;
-    const int id = inst_x_id(rf->second);
-    if (id < 0 || static_cast<std::size_t>(id) >= g_fact_classes.size()) return;
-    const std::string &scope = g_fact_classes[static_cast<std::size_t>(id)];
-    if (direct_visibility_blocked(sh, scope, name)) return;
-    const int m = chain_method_on(sh, scope, name, n);
+  if (ty_is_inst_x(rf->second)) {  // (an exact instance: exact_direct_target)
+    const int m = exact_direct_target(sh, inst_x_id(rf->second), name, n);
     if (m < 0) return;
     c.recv_pc = in.pc;
     c.recv_m = m;

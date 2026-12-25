@@ -1,0 +1,42 @@
+main pc 51 new recv cls:State
+main pc 61 unit recv instx:State
+main pc 69 new recv cls:Unit
+main pc 73 << recv exact:Array
+main pc 83 new recv cls:Other
+main pc 89 late= recv instx:State
+main pc 96 nums recv instx:State
+main pc 110 item recv none
+main pc 119 twice recv none
+main pc 126 mixed_item recv none
+main pc 133 late_item recv none
+main pc 137 p recv none
+main/0 pc 3 attr_accessor recv none
+main/1 pc 3 attr_accessor recv none
+main/2 pc 12 attr_accessor recv none
+main/2/initialize pc 13 new recv none
+main/2/initialize pc 25 new recv cls:Unit
+main/2/initialize pc 32 new recv cls:Other
+main/2/initialize/0 pc 9 new recv cls:Unit
+main/item pc 7 unit recv instx:State
+main/item pc 15 hp recv nil|Unit
+main/twice pc 7 unit recv instx:State
+main/twice pc 23 hp= recv nil|Unit
+main/twice pc 30 hp recv instx:Unit
+main/mixed_item pc 7 mixed recv instx:State
+main/mixed_item pc 14 hp recv none
+main/late_item pc 7 late recv instx:State
+main/late_item pc 14 hp recv nil|Other
+param initialize 1 small
+param initialize 1 small
+param item 1 instx:State
+param item 2 small
+param twice 1 instx:State
+param twice 2 small
+param mixed_item 1 instx:State
+param late_item 1 instx:State
+ivar Unit @hp small
+ivar State @late nil|Array[nil|Other]
+ivar State @mixed Array[other]
+ivar State @nums Array[scalar]
+ivar State @unit Array[nil|Unit]
+ivar Other @hp nil
