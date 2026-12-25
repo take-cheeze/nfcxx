@@ -152,6 +152,12 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   wherever a pragma works, and `declare variant` also after the name in a declarator, where it belongs to that declaration alone
   (`nfcxx_omp_declarator`; a template keeps it for its instances).
 - A line whose first word starts no directive of OpenMP is ignored with a warning, as with GCC (`nfcxx_omp_no_directive`).
+- `induction(step(S), OP : x)` (OpenMP 6.0, 7.6.13) is written anew by the front end (`nfcxx_omp_rewrite_induction`): `x` is `firstprivate` and
+  `lastprivate`, copies of its value and of the step are made before the loop, and the body starts with `x`'s closed form. By default that is
+  computed only where a thread or task goes on with another iteration than the next one, and in between `x` is what the body makes of it; with `strict` it is computed in each. The number
+  of the collapsed iteration comes from the lowering, as a `linear` variable of its own (`ir_omp_is_index`). `*` takes the power by squaring.
+  `declare induction` makes functions as `declare reduction` does: C++ finds one by overload resolution, C with `_Generic`. The body has to do the
+  step itself, as the specification's examples do. GCC 13 and Clang do not have the clause: the tests check it against the serial values.
 - `metadirective` is replaced by the directive it chooses in the front end (`nfcxx_omp_choose`). Selectors: `device={kind, arch}`,
   `isa` (x86: what gcc's macros, such as `__AVX2__`, say), `implementation={vendor}` (`gnu`), `construct={...}` (the constructs around the statement in its function, which the front end tracks
   while it reads statements: `nfcxx_omp_guard`) and `user={condition}`. With a condition that is not constant the statement is written
@@ -211,8 +217,10 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `tile` and the like under a loop with `ordered(n)` or `inscan`, or of more loops than the one under it makes; `looprange` that
   leaves loops out when another directive takes the fused loop, and `split` when another directive would take its loops. In `apply`, a directive
   that is more than `reverse`, `nothing` or a `tile` or `unroll` of one loop for another loop than the first of the outer ones.
-- `num_threads` with more than two numbers, or with a list and `strict`, `transparent` with another value than `omp_not_impex`, `original(private)`, `induction`, `dyn_groupprivate`,
+- `num_threads` with more than two numbers, or with a list and `strict`, `transparent` with another value than `omp_not_impex`, `original(private)`, `dyn_groupprivate`,
   `flatten` and `workdistribute`.
+- `induction` of an array section or element or of an array of objects that are more than their bytes, on `loop`, with `inscan`, and with
+  another directive between it and its loop; in C, a `declare induction` in a block.
 - A bit-field in `reduction(inscan, ...)`, and with a reduction of the program's own. GCC refuses these too.
 - `declare variant` before the explicit instantiation of a class; GCC refuses it too.
 - `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.

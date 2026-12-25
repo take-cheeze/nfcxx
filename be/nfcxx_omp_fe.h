@@ -51,6 +51,25 @@ inline nfcxx_omp_text *nfcxx_omp_note(unsigned long seq, unsigned long column, c
   return *t;
 }
 
+/* OpenMP 6.0 writes a directive of two words with `_` too: `omp declare_reduction`. The rest reads it with spaces. */
+inline void nfcxx_omp_spaced(const char *text)
+{
+  static const char *const names[] = { "declare_induction", "declare_mapper", "declare_reduction", "declare_simd", "declare_target", "declare_variant", "target_data", "target_enter_data",
+    "target_exit_data", "target_update", "cancellation_point", NULL };
+  char *p = (char *)text + strspn(text, " \t");
+  int i;
+  if (strncmp(p, "omp", 3) != 0) return;
+  p += 3 + strspn(p + 3, " \t");
+  if (strncmp(p, "begin", 5) == 0 && strchr(" \t", p[5]) != NULL) p += 5; else if (strncmp(p, "end", 3) == 0 && strchr(" \t", p[3]) != NULL) p += 3;
+  p += strspn(p, " \t");
+  for (i = 0; names[i] != NULL; i++) {
+    size_t n = strlen(names[i]);
+    if (strncmp(p, names[i], n) != 0 || p[n] == '_' || (p[n] >= '0' && p[n] <= '9') || (p[n] >= 'a' && p[n] <= 'z') || (p[n] >= 'A' && p[n] <= 'Z')) continue;
+    for (; n > 0; n--, p++) if (*p == '_') *p = ' ';
+    return;
+  }
+}
+
 /* The text of a line, which its note has as it is written, once its macros are expanded. */
 inline void nfcxx_omp_retext(unsigned long seq, unsigned long column, const char *text)
 {
@@ -301,7 +320,7 @@ inline char *nfcxx_omp_word(const char **p)
 
 /* One declared in a block is found only while the block's scope is open. C++: owner is the local struct with its functions. C: line is
    the directive, whose expressions are scanned where they are used (nfcxx_omp_block_reduction). */
-typedef struct nfcxx_omp_op { char *name, *owner, *line; long scope; struct nfcxx_omp_op *next; } nfcxx_omp_op;
+typedef struct nfcxx_omp_op { char *name, *owner, *line; long scope, serial; struct nfcxx_omp_op *next; } nfcxx_omp_op;
 /* `isa` of a selector: "|avx2|...|", the ones that the code is compiled for (nfcxx_omp_find_isas), or NULL before that is known. The
    lowering has those of the function (its `target` attribute) there while it looks for a variant; "?": they are not known. */
 inline char *&nfcxx_omp_isas(void) { static char *isas; return isas; }
@@ -672,6 +691,66 @@ inline char *nfcxx_omp_reduction_text(const char *line, int c, int outside)
   }
   return out;
 }
+
+/* The parts of `omp declare induction(ID : TYPES) inductor(E) collector(E)`: 1 when the line is one. */
+inline int nfcxx_omp_induction_parts(const char *p, char **op, char **types, char **inductor, char **collector)
+{
+  const char *q;
+  char *w;
+  *inductor = *collector = NULL;
+  if (strcmp(nfcxx_omp_word(&p), "omp") != 0) return 0;
+  if (strcmp(nfcxx_omp_word(&p), "declare") != 0 || strcmp(nfcxx_omp_word(&p), "induction") != 0) return 0;
+  p += strspn(p, " \t");
+  if (*p++ != '(') return 0;
+  q = nfcxx_omp_upto(p, ":", 0); if (*q != ':') return 0;
+  *op = nfcxx_omp_cat("ind_", nfcxx_omp_op_name(nfcxx_omp_key("", nfcxx_omp_trim(p, q))), (char *)NULL);
+  p = q + 1; q = nfcxx_omp_upto(p, "", 0); if (*q != ')') return 0;
+  *types = nfcxx_omp_trim(p, q);
+  for (p = q + 1; (w = nfcxx_omp_word(&p))[0] != '\0'; p = q + 1) {
+    char **to = strcmp(w, "inductor") == 0 ? inductor : strcmp(w, "collector") == 0 ? collector : NULL;
+    p += strspn(p, " \t");
+    if (to == NULL || *to != NULL || *p++ != '(') return 0;
+    q = nfcxx_omp_upto(p, "", 0); if (*q != ')') return 0;
+    *to = nfcxx_omp_trim(p, q);
+  }
+  return *inductor != NULL && *collector != NULL;
+}
+/* The types of the variable and of the step in the next item of a `declare induction`, `T` or `(T, S)`; the text after it. */
+inline const char *nfcxx_omp_induction_types(const char *t, char **var, char **step)
+{
+  const char *q = nfcxx_omp_upto(t, ",", 1), *c;
+  *var = *step = nfcxx_omp_trim(t, q);
+  if ((*var)[0] == '(' && *(c = nfcxx_omp_upto(*var + 1, ",", 1)) == ',') {
+    const char *e = nfcxx_omp_upto(c + 1, "", 1);
+    *step = nfcxx_omp_trim(c + 1, e);
+    *var = nfcxx_omp_trim(*var + 1, c);
+  }
+  return *q == ',' ? q + 1 : q;
+}
+/* `omp declare induction(...)` as functions of the program, or NULL for another line. For each type, __nfcxx_omp_ind_ID(x, s, i) makes x, which
+   has the value from before the loop, what it is at the start of iteration i: the inductor with the collector's step. C has no overloads: the
+   names end in the number *serial and up (nfcxx_omp_induction_call). */
+inline char *nfcxx_omp_induction_text(const char *line, int c, long *serial)
+{
+  static long next;
+  char *op, *types, *inductor, *collector, *out = nfcxx_omp_cat("", (char *)NULL), *var, *step;
+  const char *t;
+  if (!nfcxx_omp_induction_parts(line, &op, &types, &inductor, &collector)) return NULL;
+  *serial = next;
+  for (t = types; *t != '\0'; ) {
+    char num[32] = "";
+    t = nfcxx_omp_induction_types(t, &var, &step);
+    if (c) sprintf(num, "__%ld", next++);
+    if (c)
+      out = nfcxx_omp_cat(out, "static __attribute__((used)) void __nfcxx_omp_", op, num, "(__typeof__(", var, ") *__v, __typeof__(", step, ") __s, long omp_idx) { __typeof__(", step,
+                          ") omp_step = (", nfcxx_omp_renamed(collector, "omp_step", "__s"), "); (void)omp_idx; (void)omp_step; (void)(", nfcxx_omp_renamed(inductor, "omp_var", "(*__v)"), "); } ", (char *)NULL);
+    else
+      out = nfcxx_omp_cat(out, "static inline __attribute__((unused)) ", step, " __nfcxx_omp_col_", op, "(", var, " *, ", step, " omp_step, long omp_idx) { (void)omp_idx; return (", collector, "); } ",
+                          "static inline __attribute__((unused)) void __nfcxx_omp_", op, "(", var, " &omp_var, ", step, " __s, long omp_idx) { ", step, " omp_step(__nfcxx_omp_col_", op, "((", var,
+                          " *)0, __s, omp_idx)); (void)omp_step; (void)(", inductor, "); } ", (char *)NULL);
+  }
+  return out;
+}
 #endif
 
 #if defined(NFCXX_OMP_CLASSES) || defined(NFCXX_OMP_STATEMENTS)
@@ -741,6 +820,7 @@ static int nfcxx_omp_attribute(nfcxx_omp_spelled *t, int a, int b, int bare, a_p
     else if (depth == 0 && strcmp(t[i].text, ",") == 0) continue;
     text = nfcxx_omp_cat(text, " ", t[i].text, (char *)NULL);
   }
+  nfcxx_omp_spaced(text);
   if (strcmp(text, "omp declare simd") == 0 || strncmp(text, "omp declare simd ", 17) == 0) return 1;
   {
     a_shared_pending_pragma ppp(pragma_description_for_pragma_kind[(int)pk_unrecognized]);
@@ -1365,6 +1445,7 @@ static int nfcxx_omp_declares(a_pending_pragma *ppp)
 {
   nfcxx_omp_made *m;
   char *t, *op, *types, *comb, *init;
+  long serial = 0;
   a_scope_kind kind = scope_stack_top().kind;
   int block = depth_innermost_function_scope != NO_SCOPE_NUMBER && kind != (a_scope_kind)sck_class_struct_union, dependent = 0, n;
   if (!nfcxx_openmp_on() || ppp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || ppp->pragma_text == NULL) return 0;
@@ -1383,10 +1464,12 @@ static int nfcxx_omp_declares(a_pending_pragma *ppp)
   if (kind == (a_scope_kind)sck_file && nfcxx_omp_error(ppp->pragma_text, &ppp->id_position)) return 1;
   if ((kind == (a_scope_kind)sck_file || kind == (a_scope_kind)sck_namespace ||
        kind == (a_scope_kind)sck_class_struct_union) && nfcxx_omp_between_lines(ppp)) return 1;
-  if (block || !nfcxx_omp_reduction_parts(ppp->pragma_text, &op, &types, &comb, &init)) return 0;      /* a block's: nfcxx_omp_prepare */
-  t = nfcxx_omp_reduction_text(ppp->pragma_text, C_mode(), kind != (a_scope_kind)sck_class_struct_union);
+  if (block) return 0;      /* nfcxx_omp_prepare */
+  if (nfcxx_omp_induction_parts(ppp->pragma_text, &op, &types, &comb, &init)) t = nfcxx_omp_induction_text(ppp->pragma_text, C_mode(), &serial);
+  else if (nfcxx_omp_reduction_parts(ppp->pragma_text, &op, &types, &comb, &init)) t = nfcxx_omp_reduction_text(ppp->pragma_text, C_mode(), kind != (a_scope_kind)sck_class_struct_union);
+  else return 0;
   for (n = 0; t[n] != '\0'; n++) if (t[n] == '\n') t[n] = ' ';
-  (void)nfcxx_omp_new_op(op, NULL, ppp->pragma_text, -1);
+  nfcxx_omp_new_op(op, NULL, ppp->pragma_text, -1)->serial = serial;
   if (kind == (a_scope_kind)sck_class_struct_union)
     for (n = depth_scope_stack; n > 0; n--)
       if (scope_stack[n].kind == (a_scope_kind)sck_template_declaration || scope_stack[n].kind == (a_scope_kind)sck_template_instantiation) dependent = 1;
@@ -2722,13 +2805,15 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
 static void nfcxx_omp_declare_block(const char *line)
 {
   static int serial;
+  long unused;
   char num[32], *op, *types, *comb, *init, *t;
+  int induction = nfcxx_omp_induction_parts(line, &op, &types, &comb, &init);
   nfcxx_omp_op *o;
-  if (!nfcxx_omp_reduction_parts(line, &op, &types, &comb, &init)) return;
+  if (!induction && !nfcxx_omp_reduction_parts(line, &op, &types, &comb, &init)) return;
   sprintf(num, "%d", ++serial);
   o = nfcxx_omp_new_op(op, C_mode() ? NULL : nfcxx_omp_cat("__nfcxx_omp_red_", num, (char *)NULL), line, (long)scope_stack_top().number);
   if (C_mode()) return;
-  t = nfcxx_omp_cat("struct ", o->owner, " { ", nfcxx_omp_reduction_text(line, 0, 0), "};", (char *)NULL);
+  t = nfcxx_omp_cat("struct ", o->owner, " { ", induction ? nfcxx_omp_induction_text(line, 0, &unused) : nfcxx_omp_reduction_text(line, 0, 0), "};", (char *)NULL);
   for (types = t; *types != '\0'; types++) if (*types == '\n') *types = ' ';
   insert_string_into_token_stream(t, /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE, /*suspend_caching=*/FALSE, pos_curr_token);
   decl_statement(/*marked_as_gnu_extension=*/FALSE, /*p_okay_in_constexpr_body=*/NULL);
@@ -2871,6 +2956,215 @@ static int nfcxx_omp_rewrite_begin(a_pending_pragma_list *list, a_pending_pragma
   }
   if (out.length() > 0) rescan_cached_tokens(&out);
   return done;
+}
+
+/* ---- induction ---- */
+
+/* The statement that makes the object `at` the value which it has at the start of iteration i of the loop, from its value before the loop;
+   NULL: not supported. t: its type (NULL: not known). */
+static char *nfcxx_omp_induction_call(const char *op, const char *at, a_type_ptr t, const char *start, const char *step, const char *i)
+{
+  const char *plain = nfcxx_omp_op_plain(op), *colon = strrchr(op, ':');
+  char *name = nfcxx_omp_cat("ind_", nfcxx_omp_op_name(colon != NULL ? colon + 1 : op), (char *)NULL);
+  int builtin = strcmp(plain, "+") == 0 || strcmp(plain, "*") == 0, own = 0;
+  nfcxx_omp_op *o, *here = NULL;
+  for (o = *nfcxx_omp_ops(); o != NULL; o = o->next) {
+    if (strcmp(o->name, name) != 0) continue;
+    if (o->scope < 0) own = 1; else if (here == NULL && nfcxx_omp_visible(o)) here = o;
+  }
+  if (builtin && ((!own && here == NULL) || (t != NULL && !is_class_struct_union_type(t)))) {
+    if (t != NULL && is_class_struct_union_type(t)) return NULL;
+    if (*plain == '+') return nfcxx_omp_cat(at, " = ", start, " + ", step, " * ", i, ";", (char *)NULL);
+    /* the power, without a square that the product does not need: it could overflow */
+    return nfcxx_omp_cat("{ __typeof__(", start, " * ", step, ") __nfcxx_omp_p = 1, __nfcxx_omp_b = ", step, "; for (long __nfcxx_omp_e = ", i,
+                         "; __nfcxx_omp_e > 0; ) { if (__nfcxx_omp_e & 1) __nfcxx_omp_p *= __nfcxx_omp_b; if (__nfcxx_omp_e >>= 1) __nfcxx_omp_b *= __nfcxx_omp_b; } ", at, " = ", start,
+                         " * __nfcxx_omp_p; }", (char *)NULL);
+  }
+  if (!own && here == NULL) return NULL;
+  if (!C_mode()) {
+    char *scope = here != NULL ? nfcxx_omp_cat(here->owner, "::", (char *)NULL) : colon != NULL ? nfcxx_omp_trim(op, colon + 1) : nfcxx_omp_cat("", (char *)NULL);
+    return nfcxx_omp_cat(at, " = ", start, "; ", scope, "__nfcxx_omp_", name, "(", at, ", ", step, ", ", i, ");", (char *)NULL);
+  }
+  if (here != NULL) return NULL;      /* C has no functions in a block */
+  {
+    char *list = nfcxx_omp_cat("", (char *)NULL);
+    for (o = *nfcxx_omp_ops(); o != NULL; o = o->next) {
+      char *id, *types, *a, *b, *var, *st;
+      const char *q;
+      long n = o->serial;
+      if (strcmp(o->name, name) != 0 || !nfcxx_omp_induction_parts(o->line, &id, &types, &a, &b)) continue;
+      for (q = types; *q != '\0'; n++) {
+        char num[32];
+        q = nfcxx_omp_induction_types(q, &var, &st);
+        sprintf(num, "__%ld", n);
+        list = nfcxx_omp_cat(list, ", void (*)(__typeof__(", var, ") *, __typeof__(", st, ")): __nfcxx_omp_", name, num, (char *)NULL);
+      }
+    }
+    return nfcxx_omp_cat(at, " = ", start, "; _Generic((void (*)(__typeof__(", at, ") *, __typeof__(", step, ")))0", list, ")(&", at, ", ", step, ", ", i, ");", (char *)NULL);
+  }
+}
+
+typedef struct nfcxx_omp_inducing { char *before, *each, *names, *copies; int n; } nfcxx_omp_inducing;      /* names: "x, y"; copies: ", x0, s" */
+
+/* One `induction(MODIFIERS : LIST)`, whose argument is [a, z): what goes before the loop and at the start of its body. 0: not supported. */
+static int nfcxx_omp_induce(nfcxx_omp_inducing *r, const char *a, const char *z, int serial)
+{
+  const char *c = nfcxx_omp_upto(a, ":", 0), *q, *e;
+  char *step = NULL, *op = NULL, num[40], *s, *k, *n;
+  int strict = 0;
+  if (*c != ':') return 0;
+  for (q = a; q < c; q = *e == ',' ? e + 1 : e) {
+    const char *m;
+    char *t, *w;
+    e = nfcxx_omp_upto(q, ",:", 0);
+    t = nfcxx_omp_trim(q, e);
+    m = t;
+    w = nfcxx_omp_word(&m);
+    m += strspn(m, " \t\n");
+    if (strcmp(w, "step") == 0 && *m == '(' && step == NULL) step = nfcxx_omp_trim(m + 1, nfcxx_omp_upto(m + 1, "", 0));
+    else if (strcmp(t, "strict") == 0) strict = 1;
+    else if (strcmp(t, "relaxed") == 0) ;
+    else if (op == NULL && t[0] != '\0') op = nfcxx_omp_key("", t);
+    else return 0;
+  }
+  if (step == NULL || op == NULL) return 0;
+  sprintf(num, "%d", serial);
+  k = nfcxx_omp_cat("__nfcxx_omp_ix", num, (char *)NULL);
+  n = nfcxx_omp_cat("__nfcxx_omp_next", num, (char *)NULL);
+  sprintf(num, "%d_%d", serial, r->n++);
+  s = nfcxx_omp_cat("__nfcxx_omp_by", num, (char *)NULL);
+  r->before = nfcxx_omp_cat(r->before, "__typeof__(", step, ") ", s, " = (", step, "); ", (char *)NULL);
+  r->copies = nfcxx_omp_cat(r->copies, ", ", s, (char *)NULL);
+  if (!strict) r->each = nfcxx_omp_cat(r->each, "if (", k, " != ", n, ") ", (char *)NULL);
+  r->each = nfcxx_omp_cat(r->each, "{ ", (char *)NULL);
+  for (q = c + 1; q < z; q = *e == ',' ? e + 1 : z) {
+    char *item, *x0, *call, *elem;
+    a_type_ptr t;
+    a_symbol_ptr sym;
+    int array = 0;
+    e = nfcxx_omp_upto(q, ",", 0);
+    item = nfcxx_omp_trim(q, e);
+    if ((sym = nfcxx_omp_name_symbol(item)) == NULL) return 0;
+    t = symbol_is(sym, sk_field) ? skip_typerefs(sym->variant.field.ptr->type) : nfcxx_omp_name_type(item);
+    if (t != NULL && is_any_reference_type(t)) t = skip_typerefs(t->variant.pointer.type);
+    if (t == NULL && !symbol_is(sym, sk_field)) return 0;
+    for (elem = item; t->kind == (a_type_kind)tk_array; t = skip_typerefs(t->variant.array.element_type)) { array = 1; elem = nfcxx_omp_cat(elem, "[0]", (char *)NULL); }
+    if (is_template_dependent_type(t)) { if (!array && strcmp(nfcxx_omp_op_plain(op), op) == 0) t = NULL; }
+    else if (array && is_class_struct_union_type(t) && !C_mode() && !is_trivially_copyable_type(t)) return 0;
+    sprintf(num, "%d_%d", serial, r->n++);
+    x0 = nfcxx_omp_cat("__nfcxx_omp_x", num, (char *)NULL);
+    if (array) {
+      r->before = nfcxx_omp_cat(r->before, "__typeof__(", item, ") ", x0, "; __builtin_memcpy(&", x0, ", &", item, ", sizeof ", item, "); ", (char *)NULL);
+      call = nfcxx_omp_induction_call(op, "__nfcxx_omp_v[__nfcxx_omp_j]", t, "__nfcxx_omp_w[__nfcxx_omp_j]", s, k);
+      if (call == NULL) return 0;
+      r->each = nfcxx_omp_cat(r->each, "{ __typeof__(", elem, ") *__nfcxx_omp_v = (__typeof__(", elem, ") *)", item, ", *__nfcxx_omp_w = (__typeof__(", elem, ") *)", x0,
+                              "; for (unsigned long __nfcxx_omp_j = 0; __nfcxx_omp_j < sizeof ", item, " / sizeof *__nfcxx_omp_v; __nfcxx_omp_j++) if (", k,
+                              " == 0) __nfcxx_omp_v[__nfcxx_omp_j] = __nfcxx_omp_w[__nfcxx_omp_j]; else { ", call, " } } ", (char *)NULL);
+    } else {
+      r->before = nfcxx_omp_cat(r->before, "__typeof__(", item, ") ", x0, C_mode() ? " = " : "(", item, C_mode() ? "; " : "); ", (char *)NULL);
+      if ((call = nfcxx_omp_induction_call(op, item, t, x0, s, k)) == NULL) return 0;
+      r->each = nfcxx_omp_cat(r->each, "if (", k, " == 0) ", item, " = ", x0, "; else { ", call, " } ", (char *)NULL);
+    }
+    r->names = nfcxx_omp_cat(r->names, r->names[0] != '\0' ? ", " : "", item, (char *)NULL);
+    r->copies = nfcxx_omp_cat(r->copies, ", ", x0, (char *)NULL);
+  }
+  r->each = nfcxx_omp_cat(r->each, "} ", (char *)NULL);
+  return 1;
+}
+
+/* A loop with `induction(step(S), OP: x)`: x is a copy in each thread or task, which gets its value from the closed form where the thread goes on
+   with another iteration than the next one (with `strict`: in each), and the last iteration's is the program's.
+     { T x0 = x; S s = S; long k = 0, n = -1;
+       #pragma omp D firstprivate(x, x0, s, n) lastprivate(x) linear(k)
+       for (HEAD) { if (k != n) x = x0 OP (s, k times); n = k + 1; BODY } }
+   be/nfcxx_omp.h makes k the number of the (collapsed) iteration on each loop directive (ir_omp_linear). `simd` alone counts: one thread runs
+   its iterations in order. 1 when the statement was written anew. */
+static int nfcxx_omp_rewrite_induction(a_pending_pragma_list *list)
+{
+  static int serial;
+  a_pending_pragma *spp0 = NULL;
+  a_pending_pragma_list *outer = new a_pending_pragma_list(), *inner = new a_pending_pragma_list();
+  nfcxx_omp_inducing r = { NULL, NULL, NULL, NULL, 0 };
+  nfcxx_omp_str b = { NULL, 0, 0 };
+  const char *p;
+  char *text, num[40], *k, *n;
+  int shared = 0, simd = 0, target = 0, name = 1, after = 0, i, loops = 1, body = -1, depth;
+  a_token_cache all, out;
+  a_source_position pos = pos_curr_token;
+  size_t at_block, at_loop;
+  nfcxx_omp_part part;
+  nfcxx_omp_move *m1, *m2;
+  if (curr_token != tok_for) return 0;
+  for (a_shared_pending_pragma &spp : *list) {
+    p = spp->pragma_text;
+    if (spp->descr_ptr->kind != (a_pragma_kind)pk_unrecognized || p == NULL || strcmp(nfcxx_omp_word(&p), "omp") != 0) { (spp0 == NULL ? outer : inner)->push_back(spp); continue; }
+    if (spp0 != NULL) after = 1;
+    { const char *q = p; if (strcmp(nfcxx_omp_word(&q), "declare") != 0 && strstr(p, "induction") != NULL) spp0 = spp.ptr(); }
+    (spp0 == NULL ? outer : inner)->push_back(spp);
+  }
+  if (spp0 == NULL || after || strstr(spp0->pragma_text, "inscan") != NULL) return 0;      /* the lowering refuses the clause */
+  r.before = r.each = r.names = r.copies = nfcxx_omp_cat("", (char *)NULL);
+  serial++;
+  nfcxx_omp_add(&b, "", 0);
+  for (p = spp0->pragma_text; *p != '\0'; ) {
+    const char *q = p, *a, *z;
+    char *w;
+    if (strchr(" \t\n,", *p) != NULL || (w = nfcxx_omp_word(&q))[0] == '\0') { nfcxx_omp_add(&b, p, 1); p++; continue; }
+    a = q + strspn(q, " \t\n");
+    if (name) {
+      if (nfcxx_omp_in(w, "|for|distribute|taskloop|")) shared = 1;
+      else if (strcmp(w, "simd") == 0) simd = 1;
+      else if (strcmp(w, "target") == 0) target = 1;
+      else if (!nfcxx_omp_in(w, "|omp|parallel|teams|master|masked|")) name = 0;
+    }
+    if (*a != '(' || *(z = nfcxx_omp_upto(a + 1, "", 0)) != ')') { nfcxx_omp_add(&b, p, (size_t)(q - p)); p = q; continue; }
+    if (strcmp(w, "induction") == 0) { if (!nfcxx_omp_induce(&r, a + 1, z, serial)) return 0; }
+    else nfcxx_omp_add(&b, p, (size_t)(z + 1 - p));
+    if (strcmp(w, "collapse") == 0) loops = (int)nfcxx_omp_constant(nfcxx_omp_trim(a + 1, z), 0);
+    p = z + 1;
+  }
+  if (r.n == 0 || loops < 1 || (!shared && !simd)) return 0;
+  sprintf(num, "%d", serial);
+  k = nfcxx_omp_cat("__nfcxx_omp_ix", num, (char *)NULL);
+  n = nfcxx_omp_cat("__nfcxx_omp_next", num, (char *)NULL);
+  text = shared ? nfcxx_omp_cat(b.s, " firstprivate(", r.names, r.copies, ", ", n, ") lastprivate(", r.names, ") linear(", k, ")", (char *)NULL)
+         : target ? nfcxx_omp_cat(b.s, " map(tofrom: ", r.names, ")", (char *)NULL) : b.s;
+  nfcxx_omp_take_statement(&all);
+  for (i = 0; i < (int)all.length() && loops > 0; i++) {      /* after the heads of the loops */
+    if (all[(size_t)i]->is_pragma() || all[(size_t)i]->get_kind() != tok_for) continue;
+    while (i < (int)all.length() && !(!all[(size_t)i]->is_pragma() && all[(size_t)i]->get_kind() == tok_lparen)) i++;
+    for (depth = 0; i < (int)all.length(); i++) {
+      if (all[(size_t)i]->is_pragma()) continue;
+      if (all[(size_t)i]->get_kind() == tok_lparen) depth++;
+      else if (all[(size_t)i]->get_kind() == tok_rparen && --depth == 0) break;
+    }
+    if (--loops == 0) body = i + 1;
+  }
+  if (body < 0 || body >= (int)all.length()) { rescan_cached_tokens(&all); return 0; }
+  at_block = out.length();
+  nfcxx_omp_put(&out, nfcxx_omp_cat("{ ", r.before, "long ", k, " = ", shared ? "0" : "-1", ", ", n, " = -1; (void)", n, ";", (char *)NULL), &pos);
+  at_loop = out.length();
+  part.a = 0;
+  part.b = body;
+  nfcxx_omp_put(&out, all, part);
+  nfcxx_omp_put(&out, nfcxx_omp_cat("{ ", shared ? "" : nfcxx_omp_cat(k, "++; ", (char *)NULL), r.each, n, " = ", k, " + 1;", (char *)NULL), &pos);
+  part.a = body;
+  part.b = (int)all.length();
+  nfcxx_omp_put(&out, all, part);
+  nfcxx_omp_put(&out, "} }", &pos);
+  nfcxx_omp_note(spp0->id_position.seq, spp0->id_position.column, text)->text = text;
+  spp0->pragma_text = text;
+  if ((m1 = (nfcxx_omp_move *)calloc(1, sizeof *m1)) == NULL || (m2 = (nfcxx_omp_move *)calloc(1, sizeof *m2)) == NULL) abort();
+  m1->at = out[at_block]->get_starting_seq_number();
+  m1->list = outer;
+  m2->at = out[at_loop]->get_starting_seq_number();
+  m2->list = inner;
+  m1->fresh = m2->fresh = 1;
+  m2->next = nfcxx_omp_moved;
+  m1->next = m2;
+  nfcxx_omp_moved = m1;
+  rescan_cached_tokens(&out);
+  return 1;
 }
 
 /* text with the arguments of some clauses in the form that the rest reads: `linear(x: step(E), val)` is `linear(x: E)`, and the number that
@@ -3050,6 +3344,7 @@ static void nfcxx_omp_prepare(void)
       nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, n)->text = n;
       spp->pragma_text = n;
     }
+  if (!again && nfcxx_omp_rewrite_induction(kept)) { nfcxx_omp_prepare(); return; }
   if (!C_mode() && !again && curr_token == tok_for)
     for (a_shared_pending_pragma &spp : *kept) {
       const char *p = spp->pragma_text;

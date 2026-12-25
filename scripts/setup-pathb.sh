@@ -108,7 +108,7 @@ edit.call("preproc.c", [
   # the note has the text with its macros expanded, as the pragma does
   [/(?<=pp_dir_string_buffer\);\n)(?=#if DEBUG\n      if \(db_flag_is_set\("pragma_string"\)\) \{\n        fprintf\(f_debug, "pp-token pragma string)/,
    "      if (nfcxx_openmp_on() && pkdp->kind == (a_pragma_kind)pk_unrecognized)\n" \
-   "        nfcxx_omp_retext(id_pos->seq, id_pos->column, ppp->pragma_text);\n", 1]])
+   "        nfcxx_omp_spaced(ppp->pragma_text);\n        nfcxx_omp_retext(id_pos->seq, id_pos->column, ppp->pragma_text);\n", 1]])
 # `[[omp::directive(...)]]` is a pragma on the token after it, and `__has_attribute` knows it
 edit.call("lexical.c", [
   [%(#include "ms_metadata.h"\n), %(#include "ms_metadata.h"\n#define NFCXX_OMP_LEXER 1\n#{inc}), 1],
