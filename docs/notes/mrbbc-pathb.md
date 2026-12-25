@@ -6106,7 +6106,8 @@ writes are first sets, which are the body's own to do.
 **Facts.** The body's type facts are used as its own code uses them (`type_facts`, with `TYPE_FLOW`'s kinds): a small integer is not tested, an Array the facts
 prove exact is read with no test of its kind, and a receiver that is an instance of a proven class (or nil, which leaves) runs the one method its classes find with
 no test of its class word (`proven_arm`). A variable the type flow proves set and no Float (`flow_ivar`: an Integer, a flag, a String, an Array, an instance) is read
-from its slot with no test for an unset variable or an unboxed Float. The facts hold in the fast code because it keeps each register as the body would, is entered
+from its slot with no test for an unset variable or an unboxed Float; a site's Array (`ARRAY_ELEMS`) counts as an Array there, and an item of one whose items are
+instances or nil is read with no test for an unboxed Float item. The facts hold in the fast code because it keeps each register as the body would, is entered
 by the calls the body is, and goes past an instruction only where the body's would have.
 
 | `rpg2k.rb`, battles/s on one core | `--no-fast-entry` | default |

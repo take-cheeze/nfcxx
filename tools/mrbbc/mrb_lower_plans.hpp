@@ -3176,8 +3176,9 @@ int flow_ivar(int id, const std::string &iv);
 bool ivar_solid_id(int cid, const std::string &iv) {
   if (!g_flow.on || cid < 0) return false;
   const int k = flow_ivar(cid, iv);
+  // (a site's Array or Hash, ARRAY_ELEMS, is an Array or a Hash)
   return k == kTySmall || k == kTyInt || k == kTyBool || k == kTyStr || k == kTyHsh || k == kTyRng || k == kTyArr || ty_is_inst_x(k) ||
-         ty_is_inst(k);
+         ty_is_inst(k) || (k != kTyBot && !ty_has_nil(k) && arrs_class(k) >= 0);
 }
 // Whether the body's self is a plain object: an instance of a class the type flow covers (its instances are made by the program
 // alone, below Object and through no core class).
@@ -3329,8 +3330,18 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
   }
-  TypeFacts maybe;  // (a register that holds nil or a value of one kind: NIL_SPLIT's facts)
-  const TypeFacts tf = type_facts(irep, insns, no_complex, nullptr, nullptr, &maybe);
+  TypeFacts maybe, raw;  // (a register that holds nil or a value of one kind: NIL_SPLIT's facts; the kinds as the flow has them)
+  const TypeFacts tf = type_facts(irep, insns, no_complex, nullptr, nullptr, &maybe, nullptr, &raw);
+  // ARRAY_ELEMS: the items of the Array in register r are instances (or nil): none is an unboxed Float
+  auto plain_items = [&](std::size_t i, std::uint32_t r) {
+    if (i >= raw.size()) return false;
+    const auto it = raw[i].find(r);
+    if (it == raw[i].end() || it->second == kTyBot || arrs_class(it->second) < 0 || arrs_is_hash(it->second)) return false;
+    const int e = arrs_read(it->second);
+    if (e == kTyNone || e == kTyBot) return false;
+    const int v = ty_strip_nil(e);
+    return v == kTyBot || ty_is_inst(v) || ty_is_inst_x(v);
+  };
   auto kind = [&](std::size_t i, std::uint32_t r) {
     const auto it = tf[i].find(r);
     return it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
@@ -3557,7 +3568,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
         const std::string e = let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + j + " (const long 8))") + ")");
         const std::string val = let("long", "(load long " + e + ")");
-        to_bail(let("bool", "(ne long " + val + " (const long 8))"));  // (an unboxed Float item)
+        if (!plain_items(i, ar)) to_bail(let("bool", "(ne long " + val + " (const long 8))"));  // (an unboxed Float item)
         o << "  (set " << reg(a) << " " << val << ")\n";
         break;
       }
