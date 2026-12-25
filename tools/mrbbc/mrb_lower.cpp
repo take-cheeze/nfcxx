@@ -6910,7 +6910,7 @@ void number_sym_ids(Shared &sh) {
         if (const auto it = at.find(sh.sym_id_items[k]); it != at.end()) index[k] = it->second;
       for (std::size_t k = 0; k < unnamed.size(); ++k) index[unnamed[k]] = named.size() + k;
       for (const auto &[name, item] : sh.symbols)
-        if (at.count(name) == 0) sh.dropped_names.insert(item);
+        if (at.count(name) == 0 && name.find('\0') == std::string::npos) sh.dropped_names.insert(item);
     } else {
       named.clear();
     }
