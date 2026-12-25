@@ -608,7 +608,8 @@ std::string frame_link_ir(Ctx &c, unsigned long n, bool take_alias = true) {
     const std::string z = field(4);
     o << "    (store long " << z << " (const long 0))\n";
   }
-  for (int k = 5; k < gc_frame_words(); ++k) {  // with source positions, pos_file and pos_line too
+  // the tail, which mrbbc_gc_tail or mrbbc_error_roots sets with --gc-split; with source positions, pos_file and pos_line too
+  for (int k = 5; k < gc_frame_words(false); ++k) {
     const std::string fk = field(k);
     o << "    (store long " << fk << " (const long 0))\n";
   }
@@ -666,6 +667,94 @@ std::string fuse_symbol_operands(const Ctx &c, const std::string &body) {
   }
   if (!held.empty()) out << held << "\n";
   return out.str();
+}
+
+// LINE_ONCE: a function's body without the stores of its line register (lower_code's store of a call's line) that write the
+// word the register already holds on every path. One forward pass over the IR's control flow: if/then/else, goto and label;
+// a label with a goto after it (a loop's) and a call that runs a protected region, which writes the register, hold nothing.
+std::string drop_same_lines(const std::string &body, const std::string &reg) {
+  struct Line {
+    bool dead = false;  // (after a goto: the paths that meet decide)
+    std::string word;   // empty: not known
+  };
+  struct Branch {
+    Line entry, then_end;
+    std::size_t depth;
+    bool open_else = false;
+  };
+  auto meet = [](const Line &a, const Line &b) { return a.dead ? b : b.dead ? a : a.word == b.word ? a : Line(); };
+  auto quoted = [&](std::size_t at) { return body.substr(at, body.find(')', at) - at); };
+  auto starts = [&](std::size_t at, const char *what) { return body.compare(at, std::strlen(what), what) == 0; };
+  std::map<std::string, long> gotos;
+  for (std::size_t at = body.find("(goto "); at != std::string::npos; at = body.find("(goto ", at + 1)) ++gotos[quoted(at + 6)];
+  std::map<std::string, Line> arrive;
+  Line now;
+  std::vector<Branch> ifs;
+  std::size_t depth = 0, copied = 0;
+  std::string out;
+  const std::string at_reg = " (ptr " + wty() + ") (offset " + reg + " 0))", store = "  (store " + wty() + " ";
+  for (std::size_t i = 0; i < body.size(); ++i) {
+    const char ch = body[i];
+    if (ch == '"') {
+      i = body.find('"', i + 1);  // (names only: the lowering puts no literal text in a function)
+      if (i == std::string::npos) return body;
+    } else if (ch == '(') {
+      ++depth;
+      if (starts(i, "(if ")) {
+        ifs.push_back({now, Line(), depth});
+      } else if (starts(i, "(else") && !ifs.empty()) {
+        ifs.back().then_end = now;
+        ifs.back().open_else = true;
+        now = ifs.back().entry;
+      } else if (starts(i, "(goto ")) {
+        const std::string l = quoted(i + 6);
+        const auto to = arrive.emplace(l, now);
+        if (!to.second) to.first->second = meet(to.first->second, now);
+        --gotos[l];
+        now.dead = true;
+      } else if (starts(i, "(return")) {
+        now.dead = true;
+      } else if (starts(i, "(label ")) {
+        const std::string l = quoted(i + 7);
+        if (gotos[l] > 0) now = Line();
+        else if (const auto from = arrive.find(l); from != arrive.end()) now = meet(now, from->second);
+        else if (now.dead) now = Line();
+      } else if (starts(i, "(call ")) {
+        const std::string line = body.substr(i, body.find('\n', i) - i);
+        if (line.find("mrbbc_protect") != std::string::npos) now = Line();
+      } else if (starts(i, "(let ")) {
+        // `(let P (ptr W) (offset REG 0))` and, on the next line, `(store W P (const W WORD))`
+        const std::size_t name = i + 5, sp = body.find(' ', name), eol = body.find('\n', i);
+        if (eol != std::string::npos && body.compare(sp, eol - sp, at_reg) == 0) {
+          const std::string head = store + body.substr(name, sp - name) + " (const ";
+          const std::size_t next = eol + 1, next_end = body.find('\n', next);
+          if (body.compare(next, head.size(), head) == 0 && next_end != std::string::npos) {
+            const std::string word = body.substr(next, next_end - next).substr(head.size());
+            if (!now.dead && now.word == word) {
+              const std::size_t bol = body.rfind('\n', i) + 1;  // (npos + 1 is 0)
+              if (body.find_first_not_of(' ', bol) == i) {
+                out.append(body, copied, bol - copied);
+                copied = next_end + 1;
+              }
+            }
+            if (!now.dead) now.word = word;
+            --depth;
+            i = next_end;
+            continue;
+          }
+          now = Line();
+        }
+      }
+    } else if (ch == ')') {
+      if (!ifs.empty() && ifs.back().depth == depth) {
+        now = meet(now, ifs.back().open_else ? ifs.back().then_end : ifs.back().entry);
+        ifs.pop_back();
+      }
+      --depth;
+    }
+  }
+  out.append(body, copied, std::string::npos);
+  return out;
 }
 
 std::string spec_farg_leave(const Ctx &c);
@@ -813,16 +902,18 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     }
     if (!file.empty() && mrb::dbg_line(c.irep, 0, nullptr) >= 0) {
       const std::string pf = c.fresh(), pl = c.fresh(), lr = c.fresh();
-      out << "  (let " << pf << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 9 * g_pointer_bytes << "))\n";
+      out << "  (let " << pf << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << gc_pos_word() * g_pointer_bytes << "))\n";
       out << "  (store (ptr unsigned_char) " << pf << " @\"" << symbol_data(c.sh, file) << "\")\n";
       out << "  (let " << lr << " (ptr unsigned_char) (offset " << base << " " << kV() * (frame_regs - 1) << "))\n";
-      out << "  (let " << pl << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 10 * g_pointer_bytes << "))\n";
+      out << "  (let " << pl << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << (gc_pos_word() + 1) * g_pointer_bytes << "))\n";
       out << "  (store (ptr unsigned_char) " << pl << " " << lr << ")\n";
     }
   }
   // (rc_overwrites; the slots after the registers hold counted values too: the argument vectors and temporaries)
   if (g_rc_counts && g_value_bytes != 16) out << "  (rc_body " << base << " " << kV() * (frame_regs + slot_values(c)) << ")\n";
-  std::istringstream in(g_sym_ids && !g_rc_counts ? fuse_symbol_operands(c, body) : body);
+  std::string code = g_sym_ids && !g_rc_counts ? fuse_symbol_operands(c, body) : body;
+  if (g_source_positions && word_layout() && !g_rc_counts) code = drop_same_lines(code, c.reg(c.nregs - 1));
+  std::istringstream in(code);
   std::string line;
   const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
   while (std::getline(in, line)) {

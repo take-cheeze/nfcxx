@@ -133,6 +133,7 @@ module Bc2cppBackend
     # a runtime with source positions (RT_CFLAGS=-DMRBBC_SOURCE_POSITIONS=1) needs the lowering's: each frame keeps the file and
     # line of its last call and its method's name, for the backtrace of an uncaught error (docs/notes/mrbbc-pathb.md)
     lower_args << '--source-positions' if rt_cflags.match?(/MRBBC_SOURCE_POSITIONS=1/)
+    lower_args << '--gc-split' if rt_cflags.include?('MRBBC_GC_SPLIT=1')
     lower_args << '--shared-dispatch' if options[:shared_dispatch]
     lower_args << options[:compact] if options[:compact]
     lower_args.concat(exports.map { |name| "--export-i64=#{name}" })

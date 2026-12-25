@@ -33578,13 +33578,18 @@ long mrbbc_block_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc, long de
 /* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
  * every other register) and registers the frame here, as mrbbc_method_enter_bind's common case does. */
 /* RT_DIRECT (mrb_lower.cpp's frame_link_ir) writes a record in place: a pointer-sized word a field, n a long as wide */
+#if MRBBC_GC_SPLIT && MRBBC_SOURCE_POSITIONS
+#define GCF_TAIL_WORD 7
+#else
+#define GCF_TAIL_WORD 5
+#endif
 typedef char gc_frame_words[offsetof(MrbbcGCFrame, base) == sizeof(void *) && offsetof(MrbbcGCFrame, n) == 2 * sizeof(void *) &&
                                     offsetof(MrbbcGCFrame, pin) == 3 * sizeof(void *) &&
                                     offsetof(MrbbcGCFrame, alias_owner) == 4 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrameFull, own) == 5 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrameFull, clo) == 6 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrameFull, error) == 7 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrameFull, saved_error) == 8 * sizeof(void *) && sizeof(long) == sizeof(void *)
+                                    offsetof(MrbbcGCFrameFull, own) == (GCF_TAIL_WORD + 0) * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrameFull, clo) == (GCF_TAIL_WORD + 1) * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrameFull, error) == (GCF_TAIL_WORD + 2) * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrameFull, saved_error) == (GCF_TAIL_WORD + 3) * sizeof(void *) && sizeof(long) == sizeof(void *)
                                 ? 1
                                 : -1];
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
@@ -33718,7 +33723,9 @@ void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *s
   GCF_TAIL(f)->saved_error = saved_error;
 }
 
-void mrbbc_gc_tail(MrbbcGCFrame *f) { gcf_tail_init(f); }
+void mrbbc_gc_tail(MrbbcGCFrame *f) {
+  if (!gcf_has_tail(f)) gcf_tail_init(f); /* (an open frame with a rescue: its errors are in the tail already) */
+}
 
 void mrbbc_error_roots_p(MrbbcGCFrame *f, MrbbcCallError **slot, MrbbcCallError **saved_slot) {
   *slot = *saved_slot = NULL;
