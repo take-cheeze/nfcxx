@@ -55,7 +55,7 @@ unroll = Integer(opts.fetch("unroll", "0"))
 assumed = opts.fetch("assume", "").split(",").to_h { |part| part =~ /\A(\w+)=(-?\d+)\z/ ? [$1, $2.to_i] : abort("--assume is ARG=N,...") }
 kept = opts.fetch("keep", "").split(",") # --keep=LABEL,..., which this script gives itself: loops not to flatten
 
-text = IO.popen([RbConfig.ruby, "#{__dir__}/pathb-ssa.rb", file], &:read)
+text = IO.popen([{ "PATHB_SSA_NO_THREADING" => "1" }, RbConfig.ruby, "#{__dir__}/pathb-ssa.rb", file], &:read)
 abort "pathb-veryl-emit: pathb-ssa.rb failed" unless $?.success?
 tokens = text.scan(/\(|\)|[$@&]?"(?:\\.|[^"\\])*"|[^\s()]+/)
 read = lambda do
