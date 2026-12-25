@@ -1221,6 +1221,33 @@ RUBY
   done
 fi
 
+# --no-sym-names: the name of a native method (the host's method table is matched by it) and of a method the host calls keep
+# their strings
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ native_name_kept == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/native_name_kept.rb" <<'RUBY'
+module Host
+  def self.source(path)
+    mapped_file(path) || path
+  end
+
+  def self.press(key)
+    key
+  end
+end
+p Host.source("a")
+RUBY
+  echo press > "$work/native_name_kept.names"
+  mrbc -o "$work/native_name_kept.rite" "$work/native_name_kept.rb" > /dev/null 2>&1
+  ir=$("$work/lower" --value="$VALUE" --no-ic --shared-dispatch --flat-dispatch --no-enter-inline --no-sym-names --native-method=mapped_file --prune-uncalled --keep-names="$work/native_name_kept.names" "$work/native_name_kept.rite" 2> /dev/null)
+  for name in mapped_file press; do
+    item=$(sed -n 's/^(data "\(mrbbc_sym[0-9]*\)" .*(string "'$name'.000.*/\1/p' <<< "$ir")
+    if [ -z "$item" ] || ! grep '^(global "mrbbc_symtab" ' <<< "$ir" | grep -qF "@\"$item\""; then
+      echo "FAIL native_name_kept: $name has no string in mrbbc_symtab"
+      fail=1
+    fi
+  done
+fi
+
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ untyped_natives_overload == $MRBBC_LOWER_ONLY ]]; then
   cat > "$work/untyped_natives_overload.txt" <<'EOF'
 Bmp	fill_rect	bmp_fill_rect_2	2	public	-

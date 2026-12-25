@@ -6524,6 +6524,14 @@ void number_sym_ids(Shared &sh) {
       symbol_data(sh, name);
       sh.str_sym_names.insert(name);
     }
+    // a native method, whose row in the host's method table is matched by its name, and a method the host calls by its name
+    for (const auto *names : {&sh.native_names, &sh.keep_names}) {
+      for (const std::string &name : *names) {
+        if (sh.sym_ids.count(name) == 0) continue;
+        symbol_data(sh, name);
+        sh.str_sym_names.insert(name);
+      }
+    }
     auto it = std::stable_partition(order.begin(), order.end(), [&](std::size_t idx) {
       return sh.str_sym_names.count(sh.sym_id_items[idx]) != 0;
     });
