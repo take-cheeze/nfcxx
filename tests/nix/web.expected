@@ -1,0 +1,76 @@
+$ /good
+downloading 'URL/good'...
+106675dc1490d5cdd6d1f0410731316ce93fc964c6cf6726e2b0d53e19688feb 5
+
+GET /good
+$ /empty
+downloading 'URL/empty'...
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0
+
+GET /empty
+$ /gone
+downloading 'URL/gone'...
+error: unable to download 'URL/gone': HTTP error 404
+
+GET /gone
+$ /to-good
+downloading 'URL/to-good'...
+106675dc1490d5cdd6d1f0410731316ce93fc964c6cf6726e2b0d53e19688feb 5
+
+GET /to-good
+GET /good
+$ /to-file
+downloading 'URL/to-file'...
+error: unable to download 'URL/to-file': Protocol "file" is disabled (in redirect)
+
+GET /to-file
+1 $ /around
+1 downloading 'URL/around'...
+1 error: unable to download 'URL/around': Maximum (50) redirects followed
+1 
+51 GET /around
+again
+$ /busy
+downloading 'URL/busy'...
+106675dc1490d5cdd6d1f0410731316ce93fc964c6cf6726e2b0d53e19688feb 5
+GET /busy
+GET /busy
+GET /busy
+$ /always-busy --download-attempts 2
+downloading 'URL/always-busy'...
+error: unable to download 'URL/always-busy': HTTP error 503
+
+GET /always-busy
+GET /always-busy
+$ /closes
+downloading 'URL/closes'...
+106675dc1490d5cdd6d1f0410731316ce93fc964c6cf6726e2b0d53e19688feb 5
+GET /closes
+GET /closes
+$ /breaks
+downloading 'URL/breaks'...
+2bb7e8fc1087b07a35024efdfae554811b1f5e1ae864c956a773f0b4853430b2 428890
+GET /breaks
+GET /breaks
+GET /breaks
+$ /breaks-no-range
+downloading 'URL/breaks-no-range'...
+2bb7e8fc1087b07a35024efdfae554811b1f5e1ae864c956a773f0b4853430b2 428890
+GET /breaks-no-range
+GET /breaks-no-range
+GET /breaks-no-range
+nobody there
+downloading 'http://127.0.0.1:1/x'...
+error: unable to download 'http://127.0.0.1:1/x': Failed to connect to 127.0.0.1:1 after N ms: Could not connect to server
+no certificates
+downloading 'https://127.0.0.1:PORT/x'...
+error: unable to download 'https://127.0.0.1:PORT/x': error adding trust anchors from locations:  CAfile: DIR/none CApath: none
+archives that break off
+copying 1 paths to 'file://DIR/cache'...
+this path will be fetched (1.2 MiB download, 1.2 MiB unpacked)
+GET /y1h7pji5qwcgkmkfpb5iwcdsv9gg5ag3.narinfo
+GET /nar/FILE.nar
+GET /nar/FILE.nar bytes=N-
+whole
+the end
+left: 0

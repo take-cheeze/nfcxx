@@ -788,7 +788,7 @@ bool StateImpl::set_named(Object* o, Str* name, Ins* site, Value v) {
       if (!e) return false;
       if (e->at < 0 || e->holder) {  // a new property, unless the object takes none or an inherited one decides
         if (!o->extensible || o == object_proto || (e->holder && (e->holder->props[static_cast<std::size_t>(e->at)].flags & (P_ACCESSOR | P_WRITABLE)) != P_WRITABLE)) return false;
-        add_prop(o, name, v, P_ALL);
+        add_prop(o, name, v, P_DATA);
         return true;
       }
       p = &o->props[static_cast<std::size_t>(e->at)];
@@ -810,7 +810,7 @@ bool StateImpl::add_named(Object* o, Str* name, Value v) {
     const Look* e = look(0, nullptr, o->proto, name);
     if (!e || e->at >= 0) return false;
   }
-  add_prop(o, name, v, P_ALL);
+  add_prop(o, name, v, P_DATA);
   return true;
 }
 
@@ -988,7 +988,7 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
       Array* a = static_cast<Array*>(o);
       if (k.index < a->elems.size() && !a->elems[k.index].is_uninit()) {
         out = a->elems[k.index];
-        if (flags) *flags = a->frozen ? P_ENUM : a->sealed ? P_ENUM | P_WRITABLE : P_ALL;
+        if (flags) *flags = a->frozen ? P_ENUM : a->sealed ? P_ENUM | P_WRITABLE : P_DATA;
         return 1;
       }
       if (!a->sparse) return 0;
@@ -1002,7 +1002,7 @@ int StateImpl::get_own(Object* o, const Key& k, Value& out, std::uint8_t* flags)
       }
     }
     if (o->cls == C_TYPEDARRAY) {  // its indices are its elements and nothing else
-      if (flags) *flags = static_cast<TypedArrayObj*>(o)->buf->immutable ? P_ENUM : P_ALL;
+      if (flags) *flags = static_cast<TypedArrayObj*>(o)->buf->immutable ? P_ENUM : P_DATA;
       return ta_get_index(*this, o, k.index, out) ? 1 : 0;
     }
   } else if (k.atom == a_length) {
@@ -1268,7 +1268,7 @@ int StateImpl::put_prop(Value base, const Key& k, Value v, Value* setter) {
   if (!o->extensible) return refused(*this, strict, "Cannot add property %s, object is not extensible", k);
   if (k.is_index && has_elems(o)) return store_elem(*this, static_cast<Array*>(o), k.index, v) ? 1 : -1;
   if (k.is_index && (o == object_proto || o == array_proto)) object_proto_indexed = true;
-  add_prop(o, atom, v, P_ALL);
+  add_prop(o, atom, v, P_DATA);
   return 1;
 }
 
@@ -1349,26 +1349,26 @@ bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags)
     Object* d = new_object();
     Value extra[2] = {key_value(k), ov(d)}, r;
     if (flags & P_ACCESSOR) {
-      add_prop(d, a_get, static_cast<Accessor*>(v.p)->get, P_ALL);
-      add_prop(d, a_set, static_cast<Accessor*>(v.p)->set, P_ALL);
+      add_prop(d, a_get, static_cast<Accessor*>(v.p)->get, P_DATA);
+      add_prop(d, a_set, static_cast<Accessor*>(v.p)->set, P_DATA);
     } else {
-      add_prop(d, a_value, v, P_ALL);
-      add_prop(d, a_writable, Value::boolean(flags & P_WRITABLE), P_ALL);
+      add_prop(d, a_value, v, P_DATA);
+      add_prop(d, a_writable, Value::boolean(flags & P_WRITABLE), P_DATA);
     }
-    add_prop(d, a_enumerable, Value::boolean(flags & P_ENUM), P_ALL);
-    add_prop(d, a_configurable, Value::boolean(flags & P_CONFIG), P_ALL);
+    add_prop(d, a_enumerable, Value::boolean(flags & P_ENUM), P_DATA);
+    add_prop(d, a_configurable, Value::boolean(flags & P_CONFIG), P_DATA);
     if (!px_call(o, "pxDefine", extra, 2, r)) return false;
     return truthy(r) || throw_type("'defineProperty' on proxy: trap returned falsish");
   }
   if (ta_no_element(o, k)) return throw_type("Invalid typed array index");
   if (k.is_index && o->cls == C_TYPEDARRAY) {
     if (k.index >= ta_length(o)) return throw_type("Invalid typed array index");
-    if ((flags & P_ACCESSOR) || (flags & P_ALL) != P_ALL) return throw_type("Cannot redefine a typed array element");
+    if ((flags & P_ACCESSOR) || (flags & P_DATA) != P_DATA) return throw_type("Cannot redefine a typed array element");
     return ta_put_index(*this, o, k.index, v);
   }
   if (k.is_index && has_elems(o)) {
     Array* a = static_cast<Array*>(o);
-    if (flags == P_ALL && !a->sparse) return store_elem(*this, a, k.index, v);
+    if (flags == P_DATA && !a->sparse) return store_elem(*this, a, k.index, v);
     write_through(a, k.index, flags & P_ACCESSOR ? nullptr : &v, (flags & P_ACCESSOR) || !(flags & P_WRITABLE));
     // An element with attributes, or an accessor: kept as a property, with a hole in its place among the elements.
     if (k.index >= a->elems.size()) {
@@ -1376,7 +1376,7 @@ bool StateImpl::define_own(Object* o, const Key& k, Value v, std::uint8_t flags)
     } else {
       a->elems[k.index] = Value::uninit();
     }
-    if (flags == P_ALL) {
+    if (flags == P_DATA) {
       remove_prop(a, atom_of(k));
       a->elems[k.index] = v;
       return true;

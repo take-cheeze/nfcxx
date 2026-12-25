@@ -990,8 +990,8 @@ struct JsonIn {
           i++;
           if (!value(v, sub)) return false;
           Key key = I.key_of(k);
-          if (!I.add_known(o, k, v) && !I.define_own(o, key, v, P_ALL)) return false;
-          if (sub && !I.define_own(as_obj(kids), key, inner, P_ALL)) return false;
+          if (!I.add_known(o, k, v) && !I.define_own(o, key, v, P_DATA)) return false;
+          if (sub && !I.define_own(as_obj(kids), key, inner, P_DATA)) return false;
           ws();
           if (i < s.size() && s[i] == ',') {
             i++;

@@ -2,7 +2,7 @@ $ [] github:open/r?
 Downloaded 'github:open/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
 forge /open/r/archive/HEAD.tar.gz []
 $ [] github:o/r?
-error: unable to download 'https://localhost:PORT/o/r/archive/HEAD.tar.gz': curl: (22) The requested URL returned error: 404
+error: unable to download 'https://localhost:PORT/o/r/archive/HEAD.tar.gz': HTTP error 404
 forge /o/r/archive/HEAD.tar.gz []
 $ [localhost:PORT=SECRET1] github:o/r?
 Downloaded 'github:o/r/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' to '/nix/store/0y65c254xkimfsx0rc096na7lvvr7z3w-source'
@@ -36,7 +36,7 @@ Downloaded 'github:other/r3/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvN
 forge /api/v3/repos/other/r3/tarball/HEAD [Authorization: token SECRET1]
 for others
 $ [localhost=SECRET1 github.com=SECRET2 other.localhost:PORT=SECRET3 localhost:PORT/oth=SECRET4] github:o/r?
-error: unable to download 'https://localhost:PORT/o/r/archive/HEAD.tar.gz': curl: (22) The requested URL returned error: 404
+error: unable to download 'https://localhost:PORT/o/r/archive/HEAD.tar.gz': HTTP error 404
 forge /o/r/archive/HEAD.tar.gz []
 gitlab, sourcehut
 $ [localhost:PORT=OAuth2:SECRET1] gitlab:o/r?
@@ -84,7 +84,7 @@ warning: creating lock file 'DIR/f/flake.lock':
 • Added input 'p':
 • Added input 'q':
 • Added input 't':
-error: unable to download 'https://localhost:PORT/o/r/archive/HEAD.tar.gz'
+error: unable to download 'https://localhost:PORT/o/r/archive/HEAD.tar.gz': HTTP error 404
 forge /o/r/archive/HEAD.tar.gz []
 at the same time: locking, and what is locked
     'github:open/both1/REV?host=localhost:PORT&narHash=sha256-C80cBJY7CdBvNfQNXpFdIiMOgakT%2BdoKgFENQ%2B6VUgs%3D' (2024-01-02)
@@ -106,7 +106,7 @@ downloading 'https://localhost:PORT/o/y'...
 true
 forge /o/y [Authorization: Basic dTpTRUNSRVQ3]
 downloading 'https://localhost:PORT/o/x.tar.gz'...
-error: unable to download 'https://localhost:PORT/o/x.tar.gz'
+error: unable to download 'https://localhost:PORT/o/x.tar.gz': HTTP error 404
 forge /o/x.tar.gz []
 error: setting 'netrc-file' needs an absolute path, not 'netrc'
 secrets elsewhere: 0 0

@@ -1,0 +1,1 @@
+- mrbbc: with `--source-positions`, a call whose line the line register already holds on every path does not store it again.

@@ -1581,6 +1581,27 @@ loop, a local made a String or `nil` in one branch, a block (called by `each`, l
 sets a captured local, rescue, retry, ensure with break, optional parameters and the small ranges' edges;
 `reginfo_types_nocomplex.rb` (with `--without-gem=complex`) a Float chain from a parameter and odd right operands.
 
+#### Type flow
+
+The register facts of one body stop at its parameters, its instance variables and what its calls give. `TYPE_FLOW`
+(`mrb_lower_type_flow.hpp`) carries them over the whole program: the kind of each required parameter from every send that may
+reach it, of each instance variable from every store in its class's family (nil too, unless every `initialize` sets it before
+self can be read), and of each method's result from its returns. It is a least fixpoint over all bodies, so a cycle of calls
+does not hide a kind. A send to a proved class then takes the method or the variable's slot with no class test
+(`PROVEN_ARM`).
+
+It is right only while the program's own code is all that calls its methods and stores its variables, so:
+
+- a name also in a Symbol, an alias, a builtin, a hook or a native gives its parameters no kind;
+- a program that computes a call (`send`, `define_method`, `instance_variable_set`, `inject(sym)` of an unknown Symbol, ...), has
+  a `method_missing` or loads code has no type flow at all;
+- a program with natives has none either, unless it says what they do: `--native-names=FILE` (every name the natives call, and
+  `@name` for a variable they set), `--native-owners=FILE`, and `--type-flow-in=SCOPE` for each module or class whose instances
+  no native, other image or `Marshal.load` makes or changes. `--type-flow-apart=SCOPE` names the program's other modules whose code
+  never holds an object of those. The lowerer cannot check the last two. A wrong one is a miscompile.
+
+With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
+
 #### Methods specialized by argument types
 
 MMC generates each method once per tuple of argument types. mrbbc lowers each method once (`mrb_m<n>`), and inside that
@@ -5280,6 +5301,8 @@ and integer fast paths:
   Float return's request, given flag and double (`mrbbc_fret_*`).
   - ENTER_INLINE writes the frame record (`frame_link_ir`; mrbrt.c checks the record's layout: a pointer-sized word a
     field) and takes the alias owner; every function's exit but an opened frame's unlinks it (`frame_unlink_ir`).
+  - With `--gc-split` and a runtime with `-DMRBBC_GC_SPLIT=1` it leaves out the four words that only a heap frame, an open
+    closure list or a rescue uses.
   - The check after a call (`emit_unwind_check`, an inline iterator's) loads the pending-exit flag.
   - An ivar cell's hit compares its epoch with `mrbbc_rt_ivar_epoch`. An epoch starts at 1 and only grows, so a zeroed
     cell fails that compare and needs no test of its own (its epoch pointer is null). A send cell's hit reads
@@ -5854,7 +5877,8 @@ singleton, `block in Owner`, `<main>` and `<class:Name>`, the owner being the cl
 frame's self). The frames are the collector's records (`gc_top`), which keep the file and the line of the last call
 (`pos_file`, `pos_line`); a call, an index, an operator or a constant read stores the line, and the lowering puts the
 frame's label (an index into the names that follow the file names in the module's blob, one empty name between them) above
-the file index in the same register, so no frame record grows. A raise (`raise_new`) copies the frames raw (`bt_capture`: no
+the file index in the same register, so no frame record grows. LINE_ONCE (`drop_same_lines`) leaves out a store of the
+word that the register holds already on every path. A raise (`raise_new`) copies the frames raw (`bt_capture`: no
 formatting, as most raises are rescued), and `uncaught_exit` prints the last copy. `MRBBC_BACKTRACE=1` prints the frames of
 every raise as it is raised, rescued or not, with `PROG: raised MESSAGE (CLASS)` before them. Without positions there is
 no per-frame data and nothing changes (the lower rterr tests read the last stderr line, which stays the error's). The
