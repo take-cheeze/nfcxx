@@ -11,7 +11,7 @@ require "tmpdir"
 
 root = File.expand_path("..", __dir__)
 lib = ARGV.include?("--lib")
-all = Dir.glob("#{root}/tools/qbe-as/*.{cpp,h}").sort
+all = Dir.glob("#{root}/tools/qbe-as/*.{cpp,h}").sort << "#{root}/be/nfcxx_repro.h"
 out = ARGV.grep(/\A--out=./).last.to_s.delete_prefix("--out=").then { |d| d.empty? ? "#{root}/build/qbe-as" : File.expand_path(d) }
 name = lib ? "libqbe-as.so" : "qbe-as"
 bin = "#{out}/#{name}"

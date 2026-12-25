@@ -100,7 +100,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/pathb
-          key: pathb-${{ runner.os }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+          key: pathb-${{ runner.os }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
 
       - name: Build the Path B harness
         if: matrix.pathb && steps.harness.outputs.cache-hit != 'true'

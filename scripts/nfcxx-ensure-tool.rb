@@ -44,10 +44,18 @@ module NfcxxEnsureTool
     return 0 if fresh?(dir, out)
 
     require "fileutils"
-    FileUtils.mkdir_p(File.dirname(out))
+    begin
+      FileUtils.mkdir_p(File.dirname(out))
+    rescue SystemCallError
+      nil   # reported below
+    end
     lock = "#{out}.lock"
     waited = 0
-    until mkdir_lock(lock)
+    until (locked = mkdir_lock(lock))
+      if locked.nil?
+        warn "nfcxx: #{out} is missing or older than #{dir}, and it cannot be built: #{File.dirname(out)} cannot be written"
+        return 1
+      end
       return 0 if fresh?(dir, out)
 
       sleep 0.2
@@ -69,11 +77,14 @@ module NfcxxEnsureTool
     end
   end
 
+  # true: made; false: another run has it; nil: the directory cannot be written
   def mkdir_lock(lock)
     Dir.mkdir(lock)
     true
   rescue Errno::EEXIST
     false
+  rescue SystemCallError
+    nil
   end
 
   # the command line: DIR OUT; the status

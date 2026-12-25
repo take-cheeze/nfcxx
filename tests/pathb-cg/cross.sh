@@ -6,11 +6,12 @@
 # amd64_win is Windows: on x86-64 Linux with MinGW-w64's gcc (win-cc.rb) and Wine (win-run.sh).
 # i386 and i386_regparm3 are 32-bit x86: on x86-64 Linux with gcc -m32, which needs no 32-bit C library (ia32-cc.rb).
 # csky and csky_fpu are C-SKY's CK803: on Linux with CSKY_CC, a csky-elf-gcc, and CSKY_QEMU, XuanTie's qemu-cskyv2 (csky-cc.rb).
-#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
+# mips_psp is the PSP's Allegrex: on x86-64 Linux with PSP_CC, pspdev's psp-gcc (psp-cc.rb), and PSP_EMU, PPSSPP's ppsspp-headless (psp-run.sh).
+#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu|mips_psp   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 arch=${1:-arm64}
-case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_apple | amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu" >&2; exit 2 ;; esac
+case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_apple | amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; mips_psp) cpu=x86_64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu|mips_psp" >&2; exit 2 ;; esac
 cxx=-lstdc++
 skip() {   # (PATHB_CG_REQUIRE=1: that is a failure)
   echo "pathb-cg $arch: skipped ($1)"; [ "${PATHB_CG_REQUIRE:-0}" = 0 ]; exit
@@ -37,6 +38,9 @@ case "$(uname -sm) $arch" in
     # (its gcc has multiplications for ck803ef that qemu has not: the C is for a ck803)
     if [ "$arch" = csky ]; then run="$CSKY_QEMU -cpu ck803"; else cc="$cc -Wa,-mcpu=ck803ef"; run="$CSKY_QEMU -cpu ck803ef"; fi
     command -v "${CSKY_CC%% *}" > /dev/null || skip "no ${CSKY_CC%% *}" ;;
+  "Linux x86_64 mips_psp")
+    cc="ruby tests/pathb-cg/psp-cc.rb"; run=tests/pathb-cg/psp-run.sh; export PSP_CC=${PSP_CC:-psp-gcc} PSP_EMU=${PSP_EMU:-ppsspp-headless}
+    command -v "${PSP_CC%% *}" > /dev/null && command -v "$PSP_EMU" > /dev/null || skip "no ${PSP_CC%% *} or $PSP_EMU" ;;
   "Linux $cpu $arch") cc=cc; run= ;;
   "Linux x86_64 $arch") cc="$cpu-linux-gnu-gcc -static"; run=qemu-$cpu ;;
   *) skip "needs Linux on $cpu or x86-64" ;;
@@ -123,6 +127,13 @@ case $arch in csky*)
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e '/\[skip\]$/d' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
   result "tests/il" "$work/ssa" ;;
+mips_psp)   # (those of tests/il that take no 64-bit address, as tools/test-csky.sh has them)
+  top="abi7 cmp1 copy cup double eucl flagsink fold1 fpcnv gvn1 gvn2 isel1 isel2 isel3 ivsr-down ivsr-giveup ivsr-outside ivsr-wadd jthread-and ldhoist loadfwd-const loop mandel max philv prime rega1 rotate spill1 vec-slp"
+  # (csky/abi.ssa is of csky's layouts; eh.ssa has a driver in C++, below)
+  { ls "$repo"/tests/il/csky/*.ssa "$repo"/tests/pathb-cg/psp/*.ssa 2> /dev/null | grep -v '/csky/\(abi\|eh\).ssa'; for n in abi extern long mem ops; do echo "$repo/tests/il/i386/$n.ssa"; done
+    for n in $top; do echo "$repo/tests/il/$n.ssa"; done; } |
+    xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
+  cat "$work"/ssa.* > "$work/ssa"; result "tests/il" "$work/ssa" ;;
 i386*)   # (tests/il's of it have a runner of their own, for both conventions)
   { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
   bin=$work/cg timeout 300 sh tests/il/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
@@ -159,16 +170,20 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   # the stack guard stops a function whose array overflows
   printf 'export function w $smash(l %%n) {\n@s\n\t%%a =l alloc8 24\n@l\n\t%%i =l phi @s 0, @l %%j\n\t%%p =l add %%a, %%i\n\tstoreb 65, %%p\n\t%%j =l add %%i, 1\n\t%%c =w cultl %%j, %%n\n\tjnz %%c, @l, @e\n@e\n\t%%r =w loadub %%a\n\tret %%r\n}\n' > "$work/g.il"
   printf '#include <stdlib.h>\nint smash(long);\nint main(int c, char **v) { return smash(atoi(v[1])) != 65; }\n' > "$work/g.c"
-  [ "$arch" = arm64_apple ] || [ "$cpu" = x86_64 ] || [ "$cpu" = csky ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O, PE, i386 and csky)
+  [ "$arch" = arm64_apple ] || [ "$cpu" = x86_64 ] || [ "$cpu" = csky ] || [ "$arch" = mips_psp ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O, PE, i386 and csky)
     $cg $o -o "$work/g.s" "$work/g.il" && $cc -o "$work/g" "$work/g.c" "$work/g.s" && $run "$work/g" 24 && ($run "$work/g" 32) 2>&1 | grep -q smashing && echo "ok $o" || echo "FAIL $o"
   done
   # values that change places, in slots near and far, and as many arguments (swap.rb)
-  case $arch in i386* | csky*) ptr=w ;; *) ptr=l ;; esac
+  case $arch in i386* | csky* | mips*) ptr=w ;; *) ptr=l ;; esac
   for n in 24 300; do
     ruby tests/pathb-cg/swap.rb $n $ptr > "$work/swap.il"
     for o in -n ""; do $cg $o -o "$work/swap.s" "$work/swap.il" && $cc -o "$work/swap" "$work/swap.s" && $run "$work/swap" && echo "ok swap $n $o" || echo "FAIL swap $n $o"; done
   done
-  case $arch in i386* | csky*) ;; *)   # forms of the exception tables that the emitter does not write (macOS: without the pad of C's personality; a name in quotes is one of the assembler)
+  if [ "$arch" = mips_psp ]; then   # exceptions of psp-g++'s code, caught and passed on by landing pads
+    $cg -o "$work/eh.s" tests/il/csky/eh.ssa && $cc -w -Os -o "$work/eh" tests/il/tools/csky/eh-driver.cpp "$work/eh.s" && $run "$work/eh" > "$work/eh.out" &&
+      cmp -s "$work/eh.out" tests/il/tools/csky/eh.out && echo "ok landing pads of C++" || echo "FAIL landing pads of C++"
+  fi
+  case $arch in i386* | csky* | mips*) ;; *)   # forms of the exception tables that the emitter does not write (macOS: without the pad of C's personality; a name in quotes is one of the assembler)
     if [ "${arch%_apple}" = "$arch" ]; then cp tests/pathb-cg/pads.il "$work/pads.il"; cp tests/pathb-cg/pads.cpp "$work/pads.cpp"; cp tests/pathb-cg/pads.out "$work/pads.want"
     else sed -e '/^# cproc/,$d' -e 's/$"_/$"__/' tests/pathb-cg/pads.il > "$work/pads.il"; sed '/old(0)/,/shared(4)/d' tests/pathb-cg/pads.cpp > "$work/pads.cpp"; head -n1 tests/pathb-cg/pads.out > "$work/pads.want"; fi
     for o in "" -U; do

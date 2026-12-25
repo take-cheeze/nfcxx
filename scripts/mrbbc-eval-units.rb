@@ -121,6 +121,12 @@ def generate(units)
     slice.each { |key, body| out << "  MRBBC_EVAL_UNITS[#{key.inspect}] = lambda {\n#{body}\n  }\n" }
     out << "end\n"
   end
+  views, units = units.partition { |u| u['kind'] == 'view' }
+  views.each_slice(UNIT_CHUNK) do |slice|
+    out << "1.times do\n"
+    slice.each { |u| out << "  MRBBC_EVAL_UNITS[#{"v:\0#{u['code']}".inspect}] = lambda { |k|\n    k.class_eval {\n#{u['body']}\n    }\n  }\n" }
+    out << "end\n"
+  end
   units.reject { |u| u['forwarders'] }.each_slice(UNIT_CHUNK) do |slice|
     out << "1.times do\n"
     slice.each do |u|
@@ -196,6 +202,25 @@ end
 # them, a method that the runtime (mrbbc_eval_string) gives a string without a unit]. Each defines the methods that the string's source
 # does, and answers false for any other string.
 TEMPLATES = {
+  # Action View's Template: module_eval of a method for each template, named after the run (VIEW_METHOD). The unit defines it under the
+  # name without the digits, and an alias gives it the name that the run calls.
+  'view_template' => [%r{/actionview-[^/]*/lib/action_view/template\.rb\z}, <<~'RUBY'],
+    class Module
+      def __eval_view_template(source)
+        head = source[/\A\s*def _\w+?__+\d+_\d+(?=\(local_assigns, output_buffer)/]
+        return false unless head
+
+        name = head.lstrip.delete_prefix("def ")
+        plain = name.sub(/__+\d+_\d+\z/, "")
+        body = MRBBC_EVAL_UNITS["v:\0def " + plain + source[head.size..]]
+        return false unless body
+
+        body.call(self)
+        alias_method(name.to_sym, plain.to_sym)
+        true
+      end
+    end
+  RUBY
   # mini_sql's DeserializerCache: instance_eval of one string for each list of columns that a query answers
   'row_reader' => [%r{/mini_sql-[^/]*/lib/mini_sql/postgres/deserializer_cache\.rb\z}, <<~'RUBY'],
     class Module
@@ -264,6 +289,15 @@ TEMPLATES = {
     end
   RUBY
 }.freeze
+
+# The name that Action View gives the method of a compiled template: the template's path, then its String#hash and its object_id, which
+# differ in each run. The unit's method has the path alone (view_code), and TEMPLATES' view_template gives it the run's name.
+VIEW_METHOD = /\A\s*def (_\w+?)__+\d+_\d+(?=\(local_assigns, output_buffer)/
+
+# A compiled template's source without the digits of its method's name, or nil for any other string
+def view_code(code)
+  code.sub(VIEW_METHOD) { "def #{$1}" } if code.match?(VIEW_METHOD)
+end
 
 # The file whose Kernel#eval makes a Proc of a `def` (its self calls are that method's). The strings that other files give to eval have
 # units when they do not depend on the caller (ConstantScope#rewrite_plain).
@@ -377,6 +411,11 @@ def from_manifest(manifest)
     left[reason] += 1
     nil
   end
+  # marks a unit of a class without a name whose string has another BODY in another such class: neither is right for both
+  differs = lambda do |unit, body|
+    unit['differs'] = true if unit['body'] != body
+    nil
+  end
   rows = [*data['recorder_compilations'], *data.fetch('compilations')]
   waiting.each do |file|
     delegate_strings(file).each do |d|
@@ -453,6 +492,16 @@ def from_manifest(manifest)
     end
 
     code = text.(c)
+    if name.nil? && (view = view_code(code))
+      begin
+        body = scope.rewrite(view, nil, file, c.fetch('line'), c['receiver_scope'])
+        next differs.(seen[[:view, view]], body) if seen[[:view, view]]
+
+        next seen[[:view, view]] = { 'kind' => 'view', 'class' => nil, 'code' => view, 'body' => body }
+      rescue ConstantScope::Unsupported => e
+        next skip.(e.message)
+      end
+    end
     # (a string of several methods is a unit for each: mrbrt.c's mrbbc_eval_string finds them in any order)
     # A delegate.rb string is left whole: FORWARDERS.
     (code.gsub(FORWARDER, '').empty? ? [code] : ConstantScope.method_parts(code)).filter_map do |part|
@@ -469,7 +518,13 @@ def from_manifest(manifest)
         body = ConstantScope.with_file(part, from || c.fetch('path'))
         next seen[[kind, name, part]] = { 'kind' => kind, 'class' => nil, 'anon' => nil, 'code' => part, 'body' => body, 'homes' => [home], 'names' => names }
       end
-      next if seen[[kind, name, part]]
+      if (unit = seen[[kind, name, part]])
+        # (another class without a name may find the string's constants elsewhere)
+        if name.nil? && unit.is_a?(Hash) && unit['scope'] != c['receiver_scope']
+          differs.(unit, scope.rewrite(part, name, file, c.fetch('line'), c['receiver_scope']))
+        end
+        next
+      end
 
       seen[[kind, name, part]] = true
       next { 'kind' => kind, 'class' => nil, 'code' => part, 'forwarders' => true } if name.nil? && part.gsub(FORWARDER, '').empty?
@@ -479,7 +534,11 @@ def from_manifest(manifest)
         next { 'kind' => kind, 'class' => name, 'anon' => 0, 'code' => part, 'body' => body, 'open' => open }
       end
 
-      unit = { 'kind' => kind, 'class' => name, 'anon' => name ? 0 : nil, 'code' => part, 'body' => scope.rewrite(part, name, file, c.fetch('line')) }
+      unit = { 'kind' => kind, 'class' => name, 'anon' => name ? 0 : nil, 'code' => part, 'body' => scope.rewrite(part, name, file, c.fetch('line'), c['receiver_scope']) }
+      if name.nil? && c['receiver_scope']
+        unit['scope'] = c['receiver_scope']
+        seen[[kind, name, part]] = unit
+      end
       parts = name.to_s.split('::')
       unit['sclass'] = true if name && kind == 'instance_eval'
       unit['private'] = true if parts.each_index.any? { |i| private_names[parts[i]] || private_paths[parts[0..i].join('::')] }
@@ -488,6 +547,8 @@ def from_manifest(manifest)
       skip.(e.message)
     end
   end.compact
+  units.reject! { |u| u['differs'] && skip.('two classes without a name read it differently').nil? }
+  units.each { |u| u.delete('scope') }
   TEMPLATES.each { |name, (file, _)| units << { 'kind' => 'template', 'template' => name } if compiled.keys.any? { |f| f.match?(file) } }
   [units, left]
 end

@@ -119,6 +119,11 @@ end
 #    standard is set here unless the caller gave one.
 if compile
   args = ["-std=gnu17", *args] unless args.any? { |x| x.start_with?("-std=") }
+  # The debug information (docs/notes/reproducible.md): the prefix maps, and no names of the temporary directories
+  args.concat(ENV["NFCXX_PREFIX_MAP"].to_s.split("\n"))
+  if args.any? { |x| x.match?(/\A-g(gdb)?[1-3]?\z/) }
+    args.concat([ENV["TMPDIR"].to_s, tmp].reject(&:empty?).flat_map { |d| [d, File.realpath(d)] }.uniq.map { |d| "-fdebug-prefix-map=#{d}=tmp" })
+  end
 end
 
 # The output of a `-c ... -o FILE` compile is FILE; without -o, gcc writes the basename.o.
@@ -204,7 +209,7 @@ if !clang && host == "Linux" && (args & %w[-c -S -E]).empty? && args.any? { |a| 
     # the device code of .cu units that this link compiles (docs/notes/cuda-lto.md)
     # (a program of its own: this script is also compiled, without the files that step loads)
     linked = File.join(tmp, "link-args")
-    run!(ENV["RUBY"] || "ruby", File.join(ROOT, "scripts", "pathb-lto-cuda.rb"), "--link-args", linked, File.join(tmp, "lto"), *ccbin, *args)
+    run!(ENV["RUBY"] || (defined?(RbConfig) ? RbConfig.ruby : "ruby"), File.join(ROOT, "scripts", "pathb-lto-cuda.rb"), "--link-args", linked, File.join(tmp, "lto"), *ccbin, *args)
     args = [*File.binread(linked).split("\0").drop(ccbin.size), "-flto=auto"]   # (ccbin: ccache gcc, say)
   end
   args = [*args, "-fno-lto"] if ENV["NFCXX_LTO"] == "0"

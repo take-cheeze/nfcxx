@@ -38,6 +38,8 @@ end
 # nfcc's start: the environment decides the backend, the host's answers are asked when needed (the version, the host preprocessor)
 def front_setup(config)
   env = config[:env]
+  maps = ARGV.grep(/\A-f(?:file|macro|debug)-prefix-map=./)   # (as scripts/nfcxx.rb)
+  ENV["NFCXX_PREFIX_MAP"] = [*ENV["NFCXX_PREFIX_MAP"].to_s.split("\n"), *maps].join("\n") unless maps.empty?
   uname = Etc.uname
   host = ENV["NFCC_HOST_CC"].to_s
   host = "cc" if host.empty?
@@ -64,6 +66,8 @@ def front_setup(config)
       backend = "pathb"
       fallback = "gcc" if fallback.empty?
       ENV["NFCXX_PATHB_FALLBACK"] = fallback
+    elsif fallback == "none"
+      abort("nfcc: NFCXX_PATHB_FALLBACK=none, and Path B is not built (scripts/setup-pathb.sh)")
     else
       backend = "gcc"
     end
@@ -77,6 +81,7 @@ def front_setup(config)
   # the values nfcc asks the host or a helper for, when a command needs them
   env.ldrt = lambda do
     out = IO.popen([File.join(ROOT, "scripts/pathb-ldrt.rb")], &:read)
+    abort("nfcc: scripts/pathb-ldrt.rb failed") if out.empty?
     out.sub(/\n+\z/, "")
   end
   env.dumpfullversion = lambda do

@@ -137,9 +137,13 @@ module NfcxxSetupArgs
     trace_unit = NfcxxSetup.trace_unit_text(arrays.fetch("srcs", []), scalars["out"].to_s)
     { default: default, asan: asan, stage: stage, rest: rest && rest[0, 3], flags: flags,
       backend_env: backend_env, trace_unit: trace_unit }
-  rescue StandardError
+  rescue StandardError => e
+    @failure = e
     nil
   end
+
+  # why the last planned_state gave nil (nil when no error did)
+  def failure = @failure
 
   # the host probes the setup reads: uname, and host-sys.rb's answers
   def uname(flag)

@@ -1,6 +1,11 @@
 // C-SKY's CK803 computes on words alone: floats are the words of their bits, which libgcc's functions work on (or, with an FPU, an Fpw on
 // those of single precision), and atomic operations and thread-local variables are calls too. This runs on the SSA form before split_longs,
 // which turns what is left of class l into pairs of words.
+//
+// mips_psp: the Allegrex's FPU has single precision only. Those floats stay what they are, in its registers; doubles are words as above.
+// The EABI passes an aggregate of more than a word by its address, and the callee copies it: both are done here.
+#include <algorithm>
+
 #include "ir.h"
 
 namespace cg {
@@ -14,11 +19,15 @@ struct Soften {
   std::vector<Ins> out;
   std::vector<std::pair<Con, Ref>> tls;   // of this block
   int32_t loc = 0;
-  Soften(Module &mod, Fn &fn) : m(mod), f(fn) {}
+  const bool fs;               // mips: floats of single precision stay
+  Soften(Module &mod, Fn &fn) : m(mod), f(fn), fs(mod.opt.mips) {}
 
-  static uint8_t word(uint8_t c) { return c == S ? W : c == D ? L : c; }
+  uint8_t word(uint8_t c) const { return c == S ? fs ? S : W : c == D ? L : c; }
   // a constant of class s is kept as a word is, with its sign
-  Ref bits(Ref r, uint8_t c) { return c == S && f.isnum(r) ? f.number((int32_t)f.num(r)) : r; }
+  Ref bits(Ref r, uint8_t c) { return c == S && !fs && f.isnum(r) ? f.number((int32_t)f.num(r)) : r; }
+  // mips: an aggregate that is passed by its address (what has gcc's DImode or DFmode is not)
+  bool byref(int32_t type) const { return fs && type >= 0 && m.types[type].size > 4 && !(m.types[type].size == 8 && m.types[type].align >= 8); }
+  std::vector<std::pair<Ref, uint32_t>> known;   // mips: such parameters and their copies, with the alignment
   Ins &put(uint8_t op, uint8_t cls, Ref a, Ref b, Ref to) {
     Ins i;
     i.op = op;
@@ -72,6 +81,8 @@ struct Soften {
   // R's low two bits are known to be 0: a fixed allocation, and word offsets from it
   bool aligned(Ref r, int depth = 0) const {
     if (r <= 0 || depth > 8) return false;
+    for (auto &k : known)
+      if (k.first == r) return k.second >= 4;
     const Tmp &t = f.tmp[r];
     if (t.ins < 0) {
       for (const Param &p : f.params)
@@ -92,6 +103,7 @@ struct Soften {
 
   void arith(const Ins &i) {
     bool s = i.cls == S;
+    if (s && fs) return out.push_back(i);
     Ref a = bits(i.a, i.cls), b = bits(i.b, i.cls);
     if (s && m.opt.hardfp) {
       put(Fpw, W, a, b, i.to).cc = i.op == Add ? FpAdd : i.op == Sub ? FpSub : i.op == Mul ? FpMul : FpDiv;
@@ -103,6 +115,7 @@ struct Soften {
   }
   void compare(const Ins &i) {
     bool s = i.acls == S;
+    if (s && fs) return out.push_back(i);
     Ref a = bits(i.a, i.acls), b = bits(i.b, i.acls);
     if (s && m.opt.hardfp) {
       uint8_t cc = 0;
@@ -150,6 +163,8 @@ struct Soften {
   void convert(const Ins &i) {
     Ref a = bits(i.a, i.acls);
     bool s = i.cls == S || i.acls == S;
+    // (the FPU converts between a float and a signed word)
+    if (fs && ((i.op == Sitof && i.cls == S && i.acls == W) || (i.op == Ftosi && i.cls == W && i.acls == S))) return out.push_back(i);
     if (m.opt.hardfp && s && (i.cls == W || i.acls == W) && i.op != Exts && i.op != Truncd) {
       put(Fpw, W, a, 0, i.to).cc = i.op == Ftosi ? FpToi : i.op == Ftoui ? FpTou : i.op == Sitof ? FpOfi : FpOfu;
       return;
@@ -172,6 +187,7 @@ struct Soften {
         Arg a = f.calls[i.aux].args[k];
         a.r = a.type >= 0 ? thread(a.r) : thread(bits(a.r, a.cls), a.cls);
         a.cls = word(a.cls);
+        if (byref(a.type)) a.type = -1, a.cls = W;
         f.calls[i.aux].args[k] = a;
       }
       i.a = thread(i.a);
@@ -186,7 +202,7 @@ struct Soften {
         if (isfp(i.cls)) return arith(i);
         break;
       case Neg:
-        if (!isfp(i.cls)) break;
+        if (!isfp(i.cls) || (fs && i.cls == S)) break;
         put(Xor, word(i.cls), bits(i.a, i.cls), i.cls == S ? f.number(INT32_MIN) : f.number(INT64_MIN), i.to);
         return;
       case Cmp:
@@ -194,6 +210,7 @@ struct Soften {
         break;
       case Exts: case Truncd: case Ftosi: case Ftoui: case Sitof: case Uitof: return convert(i);
       case Cast:
+        if (fs && (i.cls == S || i.acls == S)) return out.push_back(i);
         put(Copy, word(i.cls), bits(i.a, i.acls), 0, i.to);
         return;
       case Xadd:
@@ -205,11 +222,11 @@ struct Soften {
         call(i.cls == L ? "__sync_val_compare_and_swap_8" : "__sync_val_compare_and_swap_4", i.cls, i.to, {{W, -1, pair.a}, {i.cls, -1, pair.b}, {i.cls, -1, i.b}});
         return;
       case Alloc:   // (sp is a multiple of 4 only: within a larger one)
-        if (i.size > 4) {
+        if (const int unit = fs ? 8 : 4; i.size > unit) {
           int64_t al = i.size;
-          Ref n = f.isnum(i.a) ? f.number(((f.num(i.a) + 3) & -4) + al - 4) : op(Add, W, i.a, f.number(al - 1));
+          Ref n = f.isnum(i.a) ? f.number(((f.num(i.a) + unit - 1) & -unit) + al - unit) : op(Add, W, i.a, f.number(al - 1));
           i.a = n;
-          i.size = 4;
+          i.size = (uint8_t)unit;
           Ref to = i.to;
           i.to = f.newtmp(W);
           out.push_back(i);
@@ -241,6 +258,18 @@ struct Soften {
       out.clear();
       tls.clear();
       pair = Ins();
+      if (bi == 0)   // mips: the copies of the aggregates whose addresses came
+        for (Param &p : f.params) {
+          if (p.env || !byref(p.type)) continue;
+          const Type &t = m.types[p.type];
+          Ref from = f.newtmp(W);
+          known.emplace_back(from, t.align), known.emplace_back(p.r, t.align);
+          Ins al, cp;
+          al.op = Alloc, al.cls = al.acls = W, al.to = p.r, al.a = f.number(t.size), al.size = (uint8_t)std::min(std::max(t.align, 4u), 16u);
+          cp.op = Blit, cp.a = from, cp.b = p.r, cp.aux = (int32_t)t.size;
+          one(al), one(cp);
+          p.r = from, p.type = -1, p.cls = W;
+        }
       // (what a phi behind it reads is made before the call that ends the block when that may go to a landing pad)
       auto phis = [&]() {
         b.succs([&](int32_t s) {

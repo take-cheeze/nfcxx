@@ -188,7 +188,7 @@ struct Emit {
     mark("L");
     t(":\n\t.byte 0xff\n");           // no LPStart: the pads are offsets from the function
     if (types) {
-      t("\t.byte 0x9b\n");            // the types: indirect, pcrel, sdata4
+      t(m.opt.mips ? "\t.byte 0x80\n" : "\t.byte 0x9b\n");   // the types: indirect, pcrel, sdata4 (mips, as its gcc: indirect and absolute)
       leb("T", -1, "Tb", -1);
       mark("Tb");
       t(":\n");
@@ -256,7 +256,7 @@ struct Emit {
         }
         t("\t.long ");
         o += dwref(fn.ehty[i]);
-        t("-.\n");
+        t(m.opt.mips ? "\n" : "-.\n");
       }
       mark("T");
       t(":\n");
@@ -336,6 +336,8 @@ struct Emit {
       else {
         // (Mach-O: the table's address in full, as clang's, which the linker's compact form of the unwind tables needs)
         t(apple ? ":\n\t.cfi_personality 0x9b, ___gxx_personality_v0\n\t.cfi_lsda 16, "
+          : m.opt.mips ? fn.ehc ? ":\n\t.cfi_personality 0x80, DW.ref.__gcc_personality_v0\n\t.cfi_lsda 0, "
+                                : ":\n\t.cfi_personality 0x80, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0, "
           : fn.ehc ? ":\n\t.cfi_personality 0x9b, DW.ref.__gcc_personality_v0\n\t.cfi_lsda 0x1b, "
                    : ":\n\t.cfi_personality 0x9b, DW.ref.__gxx_personality_v0\n\t.cfi_lsda 0x1b, ");
         mark("L");
@@ -394,7 +396,7 @@ struct Emit {
       t(".type "), o += fn.name, t(", @function\n");
       t(".size "), o += fn.name, t(", .-"), o += fn.name, nl();
     }
-    if (!jumptables.empty() && m.opt.csky) t("\t.section .rodata."), bare(), t(",\"a\"\n"), o += jumptables, t("\t.text\n");
+    if (!jumptables.empty() && (m.opt.csky || m.opt.mips)) t("\t.section .rodata."), bare(), t(",\"a\"\n"), o += jumptables, t("\t.text\n");
     else if (!jumptables.empty()) t(apple ? "\t.section __DATA,__const\n" : "\t.section .data.rel.ro,\"aw\"\n"), o += jumptables, t("\t.text\n");
     if (eh) tables();
     t("/* end function "), o += fn.name, t(" */\n\n");
@@ -406,5 +408,6 @@ void x64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<
 void a64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 void r64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 void csky_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
+void mips_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs);
 
 }  // namespace cg

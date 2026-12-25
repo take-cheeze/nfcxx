@@ -1,12 +1,15 @@
-// Arrays as the raw little-endian buffers of a device (nfcuop_opencl.cpp, nfcuop_cuda.cpp): row-major, a Bool in a byte, and
-// Float32 also in 16 bits (fp16 or bf16).
+// Arrays as the raw little-endian buffers of a device (the OpenCL, CUDA, Metal, Core ML and ANE runtimes): row-major, a Bool in a byte,
+// and Float32 also in 16 bits (fp16 or bf16).
 #pragma once
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <map>
+#include <string>
 #include <vector>
 
 #include "nfcuop.hpp"
+#include "nfcuop_cgen.hpp"
 
 namespace nfcuop {
 
@@ -118,6 +121,19 @@ inline Array array_of(DType d, const Shape& shape, const unsigned char* raw) {
       case DType::Float64: { double v; std::memcpy(&v, p, 8); a.data.push_back(Scalar::from_double(d, v)); break; }
     }
   }
+  return a;
+}
+
+inline uint16_t half_of(float f) { return to16(f, 'h'); }
+inline float float_of_half(uint16_t h) { return from16(h, 'h'); }
+
+// The value fed for an input, checked against its dtype and shape.
+inline const Array& feed_of(const std::map<std::string, Array>& feeds, const CInput& in, const char* who) {
+  const auto it = feeds.find(in.name);
+  if (it == feeds.end()) throw Error(std::string(who) + ": no value for input " + in.name);
+  const Array& a = it->second;
+  if (a.dtype != in.dtype || a.shape != in.shape)
+    throw Error(std::string(who) + ": input " + in.name + " is " + name(in.dtype) + to_string(in.shape) + ", given " + name(a.dtype) + to_string(a.shape));
   return a;
 }
 

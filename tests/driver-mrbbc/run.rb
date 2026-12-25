@@ -65,6 +65,14 @@ Dir.mktmpdir("driver-mrbbc") do |tree|
   NfcxxMrbbc.write_stamp(exe, ["test"], inputs, tree)
   agree("built after every input", tree, exe, true)
   expect("stamp lists the inputs", NfcxxMrbbc.stamp_inputs(exe) == inputs)
+  Dir.mktmpdir("driver-mrbbc-copy") do |dir|   # an installed copy: the executable has the paths of the tree it was built in
+    copy = File.join(dir, "copy")
+    FileUtils.cp_r(tree, copy, preserve: true)
+    agree("in a copy of the tree", copy, File.join(copy, "build/mrbbc-scripts/helper"), false)
+    link = File.join(dir, "link")
+    File.symlink(tree, link)
+    agree("through a link to the tree", link, File.join(link, "build/mrbbc-scripts/helper"), true)
+  end
   [["a newer source", "scripts/a.rb", 20], ["a newer compiler file", "bc2cpp/tools/bc2cpp/b.rb", 20],
    ["a newer code generator", "build/pathb-cg/pathb-cg", 20], ["a newer input outside the tree", outside, 20],
    ["an input newer by a fraction of a second", "scripts/a.rb", 10.25], ["an input as old as the executable", "scripts/a.rb", 10]].each do |label, path, at|
@@ -123,7 +131,8 @@ NfcxxMrbbc::HELPERS.each_key do |name|
     texe = File.join(tree, "build/mrbbc-scripts", name)
     FileUtils.mkdir_p(File.dirname(texe))
     FileUtils.cp(exe, texe, preserve: true)
-    FileUtils.cp(NfcxxMrbbc.stamp_path(exe), NfcxxMrbbc.stamp_path(texe), preserve: true)
+    # (the stamp of a build in TREE)
+    File.write(NfcxxMrbbc.stamp_path(texe), File.read(NfcxxMrbbc.stamp_path(exe)).sub(/ root=.*/) { " root=#{tree}" })
     agree("#{name}: untouched", tree, texe, true)
     later = File.mtime(texe) + 1
     [["a bc2cpp tool source (#{tool})", File.join(tree, tool), false], ["the code generator", copied_codegen, false],

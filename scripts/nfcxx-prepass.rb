@@ -226,7 +226,7 @@ def parse_args(argv)
       raise Stop.new(2, "nfcxx: #{a} needs an argument") if i + 1 >= argv.size
       i += 1
     when glob?(a, "*.o") then st[:nobj] += 1
-    when glob?(a, "-*"), glob?(a, "*.a"), glob?(a, "*.so") then nil
+    when glob?(a, "-*"), glob?(a, "*.a"), a.match?(/\.so(?:\.[0-9]+)*\z/) then nil
     when glob?(a, "*.cu")   # a source (the bash counts it as one); run_driver refuses it: its pre-pass is the CUDA plan
       st[:cu] << a
       st[:srcs] << a

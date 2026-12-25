@@ -83,6 +83,16 @@ static VALUE cx_encoding(VALUE self, VALUE s) {
                               INT2FIX(rb_enc_str_asciionly_p(s)));
 }
 
+/* a buffer that takes the encoding of the first bytes that are not ASCII (rb_enc_str_buf_cat, Nokogiri's HTML5 serializer) */
+static VALUE cx_enc_buf(VALUE self, VALUE s, VALUE more) {
+  VALUE out = rb_str_buf_new(16);
+  rb_enc_str_buf_cat(out, "<", 1, rb_utf8_encoding());
+  VALUE before = rb_str_dup(out);
+  rb_enc_str_buf_cat(out, RSTRING_PTR(s), RSTRING_LEN(s), rb_enc_get(s));
+  rb_enc_str_buf_cat(out, RSTRING_PTR(more), RSTRING_LEN(more), rb_enc_get(more));
+  return rb_ary_new_from_args(2, before, out);
+}
+
 /* ---- arrays and hashes ---- */
 static int cx_pair(VALUE key, VALUE value, VALUE acc) {
   rb_ary_push(acc, rb_ary_new_from_args(2, key, value));
@@ -366,6 +376,7 @@ void Init_cxtest(void) {
   rb_define_module_function(mCx, "str", cx_str, 1);
   rb_define_module_function(mCx, "upcase_in_place", cx_upcase_in_place, 1);
   rb_define_module_function(mCx, "encoding", cx_encoding, 1);
+  rb_define_module_function(mCx, "enc_buf", cx_enc_buf, 2);
   rb_define_module_function(mCx, "collections", cx_collections, 2);
   rb_define_module_function(mCx, "call", cx_call, 3);
   rb_define_module_function(mCx, "each_twice", cx_each_twice, 1);

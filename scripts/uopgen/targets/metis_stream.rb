@@ -23,14 +23,17 @@ module UopGen
       OUT = { "int8" => [:out_i8, 0], "float16" => [:out_f16, 1], "float32" => [:out_f32, 2] }.freeze
       LAST = DpuAsm::LAST
       L1 = MetisTasks::L1_SIZE - 65_536
+      ALL = [[3, 0, 8]].freeze # tiles of a step that may use every set
       SETS = 4 # of the IMC, each 8 input words by 8 output words of 64 x 64 int8
       # Instruction memory we use of each module. The sizes are not documented; alto's largest programs are a little bigger.
       INSTRUCTIONS = { m_ifd_0: 88, m_ifd_1: 8, m_ifd_w: 112, m_odr: 40, d_ifd_0: 88, d_ifd_1: 40, d_odr: 40, m_mvmexe: 48, m_iau: 192,
                        m_dpu: 512, d_iau: 192, d_dpu: 512 }.freeze
 
       # Cycles, roughly: a step's own, and a 64 x 64 tile of weights from DDR.
-      STEP = 300
+      STEP = 1500
       TILE = 160
+      FILL = 45 # the same tile from L1 into the IMC
+      RATE = 12 # bytes a queue brings, with four cores at it
 
       STRAIGHT = 64 # words the IAU reduces without a loop
 
@@ -41,33 +44,55 @@ module UopGen
         def words = WORDS.fetch(dtype)
         def pixel = total * words * PW
       end
-      # StreamPlan's step: loads from DDR addresses, and emit: -> (core) { its commands }
-      Step = Struct.new(:name, :loads, :bufs, :takes, :emit)
+      # StreamPlan's step: loads from DDR or L2 addresses; emit: -> (core, bank) { its commands }; program: the same for its banks, the IMC's
+      # sets, where that is apart.
+      Step = Struct.new(:name, :loads, :bufs, :takes, :cycles, :banks, :fill, :program, :chain, :emit, :bank)
       QUEUES = { weights: [2, 3], input: [0, 1] }.freeze # DMA channels
-      MACHINE = Machine.new(memory: L1, queues: QUEUES.keys, align: PW).freeze
+      MACHINE = Machine.new(memory: L1, queues: QUEUES.keys, align: PW, rate: RATE, banks: SETS).freeze
 
       # ---- the core's side: tasks, and programs that stay in the modules' instruction memories
 
       class Core
         Full = Class.new(StandardError)
+        READERS = %i[m_ifd_0 d_ifd_0 d_ifd_1].freeze # of what a step before wrote (m_ifd_1 reads constants)
         attr_reader :tasks
 
         def initialize
           @tasks = []
           @mem = Hash.new { |h, k| h[k] = [] }
+          @running = [] # the waits for the steps' last commands
         end
 
-        # A step's commands. When a module's memory is full, every one is taken as empty and the step starts over.
-        def step
+        # A step's commands, to wait for with #finish. chain: queued behind the step before, which may still run: the hardware starts what
+        # reads L1 when the last write there is done. When a module's memory is full, every one is taken as empty and the step starts over,
+        # with nothing running.
+        def step(chain, &)
           at = @tasks.size
-          @new = {}
           yield
+          link(at) if chain && @running[-1]
         rescue Full
           raise Error, "a step's programs do not fit the instruction memory" if @mem.empty?
           @tasks.slice!(at..)
+          if chain # its #finish comes now, and does nothing when it is due
+            finish
+            @running << nil
+          end
           @mem.clear
-          @new = {}
           yield
+        ensure
+          @running << (@tasks[-1][:type] == :token ? @tasks.pop : nil)
+        end
+
+        def finish
+          @running.shift&.then { |t| @tasks << t }
+        end
+
+        def link(at)
+          last = @tasks[...at].rindex { |t| t[:type] == :command && %i[m_odr d_odr].include?(t[:target]) }
+          odr = @tasks[last]
+          readers = @tasks[at..].select { |t| t[:type] == :command && READERS.include?(t[:target]) }.uniq { |t| t[:target] }
+          readers.each { |t| t[:consume] += [odr[:target]] }
+          odr[:produce] += readers.map { |t| t[:target] }
         end
 
         def dma(ch, transfers) = @tasks << { type: :start_dma, ch:, transfers: }
@@ -109,9 +134,10 @@ module UopGen
 
       # ---- the program
 
-      attr_reader :consts
+      attr_reader :consts, :l2, :kernel
 
-      def build(bb, half)
+      # l2: bytes of constants to keep in L2 instead of DDR.
+      def build(bb, half, l2: 0)
         @segs = segments(bb, half)
         ok = (bb % @segs[-1][1]).zero? && @segs.each_cons(2).all? { |a, b| (b[1] % a[1]).zero? }
         raise Error, "segment batches #{@segs.map { |s| s[1] }}" unless ok
@@ -130,34 +156,53 @@ module UopGen
           at += @out_at[o][1] * bb
         end
         (0...bb).step(@segs[-1][1]) { |base| segment(@segs.size - 1, base, nil) }
+        @l2 = to_l2(l2)
         plan = StreamPlan.new(MACHINE, @steps)
-        MetisTasks::Kernel.new(tasks(plan), plan.bytes, { ddr_input: bb * @xs.reduce(:*) * PW, ddr_output: at, ddr_constant: @consts.bytesize })
+        sizes = { ddr_input: bb * @xs.reduce(:*) * PW, ddr_output: at, ddr_constant: @consts.bytesize }
+        sizes[KernelC::L2] = @l2.bytesize unless @l2.empty?
+        @kernel = MetisTasks::Kernel.new(tasks(plan), plan.bytes, sizes)
       rescue StreamPlan::Overflow => e
         raise Overflow, "L1: #{e.message}"
+      end
+
+      # Moves the blobs that are loaded most often to a pool in L2, as many as fit; returns that pool.
+      def to_l2(room)
+        loads = @steps.filter_map { |s| s.loads[:weights] }.group_by { |(_, at), *| at }
+        hot = String.new(encoding: Encoding::BINARY)
+        cold = String.new(encoding: Encoding::BINARY)
+        loads.sort_by { |at, l| [-l.size, at] }.each do |at, l|
+          bytes = l[0][2]
+          pool, name = hot.bytesize + bytes <= room ? [hot, KernelC::L2] : [cold, :ddr_constant]
+          l.each { |x| x[0] = [name, pool.bytesize] }
+          pool << @consts.byteslice(at, bytes)
+        end
+        @consts = cold.empty? ? "\0".b * PW : cold # the runtime refuses an empty pool
+        hot
       end
 
       # What the runtime needs: model.json of a "default"-type .axm.
       def model(kernel)
         pool = ->(name, kind, **o) { { name:, size: kernel.sizes[name.to_sym], alignment: 64, memory: "ddr", depth: 1, buffer_types: [kind] }.merge(o) }
+        l2 = kernel.sizes.key?(KernelC::L2) ? [pool.("l2_constant", "constant", memory: "l2", blob_file: "l2_constant.bin")] : []
         { name: "ai_core_kernel_0", type: "default", version: "5.0", generation: "omega",
-          memory_pools: [pool.("ddr_input", "input"), pool.("ddr_output", "output"), pool.("ddr_constant", "constant", blob_file: "ddr_constant.bin")],
+          memory_pools: [pool.("ddr_input", "input"), pool.("ddr_output", "output"), pool.("ddr_constant", "constant", blob_file: "ddr_constant.bin"), *l2],
           inputs: [{ name: "x_0", memory_pool: "ddr_input", offset: 0, size: kernel.sizes[:ddr_input], shape: [@bb, *@xs, 64], dtype: "int8" }],
           outputs: @ir.outputs.each_with_index.map do |o, i|
             t = @ir.t[o]
             { name: "out#{i}_1", memory_pool: "ddr_output", offset: @out_at[o][0], size: @out_at[o][1] * @bb,
               shape: [@bb, t.h, t.w, t.c / 64, 64], dtype: t.dtype }
           end,
-          kernels: [{ name: "ai_core_kernel_0", arguments: KernelC::ARGS.map(&:to_s), pipeline_stage: 0, source_file: "ai_core_kernel_0.c",
+          kernels: [{ name: "ai_core_kernel_0", arguments: KernelC.args(kernel).map(&:to_s), pipeline_stage: 0, source_file: "ai_core_kernel_0.c",
                       functions: {} }] }
       end
 
       # The container the SDK's runtime loads.
-      def write(path, axkernelcc, bb, half)
-        kernel = build(bb, half)
+      def write(path, axkernelcc, bb, half, l2: 0)
+        kernel = build(bb, half, l2:)
         c = KernelC.program({ ai_core_kernel_0: kernel })
         zip = StoredZip.new
         { "ai_core_kernel_0.c" => c, "ai_core_kernel_0.elf" => KernelC.compile(c, axkernelcc), "ddr_constant.bin" => @consts,
-          "model.json" => JSON.pretty_generate(model(kernel)) }.each { |n, d| zip.add(n, d.bytesize, "all") { d } }
+          "model.json" => JSON.pretty_generate(model(kernel)), **(@l2.empty? ? {} : { "l2_constant.bin" => @l2 }) }.each { |n, d| zip.add(n, d.bytesize, "all") { d } }
         zip.write("#{path}.tmp", 1)
         File.rename("#{path}.tmp", path)
         kernel
@@ -175,12 +220,15 @@ module UopGen
 
       def image(v, i) = v.dup.tap { |o| o.n0, o.n = v.n0 + i, 1 }
 
-      def step(name, bufs, loads = {}, takes = [], &emit)
+      # words: what the busiest module handles. tiles: what `program` puts into the IMC; without that, the step programs it itself.
+      def step(name, bufs, loads = {}, takes = [], words: bufs.map(&:bytes).max / PW, tiles: nil, program: nil, chain: !program.nil?, &emit)
         if @image && bufs.include?(@image[1]) # the first use of an image brings it
           loads = loads.merge(input: @image)
           @image = nil
         end
-        @steps << Step.new(name, loads, bufs, takes, emit)
+        banks = tiles ? tiles[-1][0] + 1 : 0
+        fill = program && tiles.sum { |_, _, rows| rows } * program[0] * FILL
+        @steps << Step.new(name, loads, bufs, takes, STEP + words, banks, fill, program&.last, chain, emit)
       end
 
       def blob(name)
@@ -285,7 +333,7 @@ module UopGen
 
       # The elementwise path: a (int8, IFD 0) and maybe b (float, IFD 1) -> out, `program` a word of 64 channels.
       def elementwise(name, a, b, out, program, bcast: false, scale: nil)
-        step(name, [a.buf, b&.buf, out.buf, scale&.at(1)].compact, scale ? { weights: scale } : {}) do |core|
+        step(name, [a.buf, b&.buf, out.buf, scale&.at(1)].compact, scale ? { weights: scale } : {}, chain: true) do |core|
           core.scan(:d_ifd_0, a.buf, *words(a))
           core.cmd(:d_dwpu, :bypass)
           core.cmd(:d_iau, :bypass)
@@ -396,7 +444,7 @@ module UopGen
       end
 
       def maxpool(name, x, out, k, s, p)
-        step(name, [x.buf, out.buf]) do |core|
+        step(name, [x.buf, out.buf], words: k * k * out.n * out.h * out.w * out.c, chain: true) do |core|
           core.scan(:d_ifd_0, x.buf,
                     [[x.n0, x.n0 + x.n, x.h * x.w * x.pixel], [-p, x.h, x.w * x.pixel], [-p, x.w, x.pixel], [x.off, x.off + x.c, PW]],
                     [[[1, 0], [x.n, 1]], [[k, 1], [out.h, s]], [[k, 1], [out.w, s]], [[1, 0], [x.c, 1]]], pad: -128)
@@ -444,7 +492,7 @@ module UopGen
         end
         init = consts.each_index.map { |i| load_reg(32 + i) }
         code = init + dpu.finish
-        step(op.name, [x.buf, out.buf, w[1]], weights: w) do |core|
+        step(op.name, [x.buf, out.buf, w[1]], { weights: w }, chain: true) do |core|
           core.scan(:d_ifd_0, x.buf,
                     [[x.n0, x.n0 + x.n, x.h * x.w * x.pixel], [0, x.h * x.w, x.pixel], [x.off, x.off + x.c, PW]],
                     [[[1, 0], [x.n, 1]], [[x.h * x.w, 1], [1, 0]], [[1, 0], [x.c, 1]]])
@@ -578,10 +626,11 @@ module UopGen
             loops[axis] = [[inner, 1], [count, by]]
             [dims, loops]
           end
-          step("#{name} from #{first}", [x.buf, d.buf, w[1]], weights: w) do |core|
-            tiles = [[0, 0, words]]
-            at = weights(core, w[1], tiles, outs)
-            multiply(core, x.buf, reads, d.buf, writes, tiles, outs, x.n * size[0] * size[1] * x.c, code, 1) { core.linear(:m_ifd_1, w[1], at, 4 * PW) }
+          tiles = [[0, 0, words]]
+          pixels = x.n * size[0] * size[1] * x.c
+          step("#{name} from #{first}", [x.buf, d.buf, w[1]], { weights: w }, words: pixels * [words, outs].max, tiles:,
+                                                                              program: weights(w[1], tiles, outs)) do |core, bank|
+            multiply(core, x.buf, reads, d.buf, writes, in_bank(tiles, bank), outs, pixels, code, 1) { core.linear(:m_ifd_1, w[1], w[2] - 4 * PW, 4 * PW) }
           end
         end
       end
@@ -677,9 +726,9 @@ module UopGen
                 end
               end
               turned = buffer("#{tag} keys from #{c0 * 64}", qb * outs * 4096)
-              step("#{tag} scores from #{c0 * 64}", [qi.buf, ki.buf, turned, scores, w[1]], loads) do |core|
+              step("#{tag} scores from #{c0 * 64}", [qi.buf, ki.buf, turned, scores, w[1]], loads, tiles: ALL) do |core|
                 transpose(core, ki, h * qb, qb, c0, outs, turned)
-                weights(core, turned, tiles, outs)
+                weights(turned, tiles, outs)[1].(core, 0)
                 writes = part.(c0 * 2, outs * 2, words * 2 * PW)
                 multiply(core, qi.buf, pixels(qi, h * qb, qb), scores, writes, tiles, outs, rows, code, init) { constants.(core, :m_ifd_1, names) }
               end
@@ -694,7 +743,7 @@ module UopGen
                 inverse = dpu.mov(:in1_f16)
                 outs.times { |c| dpu.push_op(:mul, :out_i8, dpu.mul(dpu.mul(:mvm, :back), inverse), :"out#{c0 + c}", last: c == outs - 1) }
               end
-              step("#{tag} from #{c0}", [probs, vi.buf, di.buf, w[1]]) do |core|
+              step("#{tag} from #{c0}", [probs, vi.buf, di.buf, w[1]], tiles: ALL) do |core|
                 values(core, vi, h * vb + c0, tiles, outs)
                 reads = part.(0, words, (words + 2) * PW)
                 multiply(core, probs, reads, di.buf, pixels(di, h * vb + c0, outs), tiles, outs, rows, code, init) do
@@ -813,7 +862,8 @@ module UopGen
         ow = -(-(d.w / stride) / k.icr)
         pixels = x.n * oh * ow
         ob = outs / k.icr
-        step(name, [x.buf, d.buf, w[1]], weights: w) do |core|
+        step(name, [x.buf, d.buf, w[1]], { weights: w }, words: pixels * [k.words, tiles.size * outs, outs * d.words, code.size - init].max, tiles:,
+                                                         program: weights(w[1], tiles, outs)) do |core, bank|
           from = x.off + k.from
           pixel_dims, pixel_loops = input_pixels(x, k, oh, ow)
           dims = pixel_dims + [[from, from + k.ci, PW]]
@@ -826,25 +876,27 @@ module UopGen
           writes = [[[d.n0, d.n0 + d.n, d.h * d.w * d.pixel], [py, d.h, d.w * d.pixel], [px, d.w, d.pixel],
                      [(d.off + o0) * dw, (d.off + o0 + ob) * dw, PW]],
                     [[[1, 0], [d.n, 1]], [[1, 0], [oh, stride]], [[k.icr, stride], [ow, k.icr * stride]], [[ob * dw, 1], [1, 0]]]]
-          at = weights(core, w[1], tiles, outs)
-          multiply(core, x.buf, [dims, loops], d.buf, writes, tiles, outs, pixels, code, init, pad: k.bias == 1 ? -128 : k.pad_val) do
-            core.linear(:m_ifd_1, w[1], at, params)
+          multiply(core, x.buf, [dims, loops], d.buf, writes, in_bank(tiles, bank), outs, pixels, code, init, pad: k.bias == 1 ? -128 : k.pad_val) do
+            core.linear(:m_ifd_1, w[1], w[2] - params, params)
           end
         end
       end
 
-      # Fills the IMC's `tiles` (#groups), `outs` output words wide, from the head of buffer w; returns where the weights end.
-      def weights(core, w, tiles, outs)
-        at = 0
-        tiles.each_with_index do |(set, col, rows), g|
-          bytes = rows * outs * 4096
-          core.linear(:m_ifd_w, w, at, bytes)
-          at += bytes
-          core.cmd(:m_mvmprg, :standard, produce: g == tiles.size - 1 ? [:m_mvmexe] : [], a_s: set, a_u_pw: 0, a_t_pw: col, wb_u_pw: rows - 1,
-                                         wb_t_pw: outs - 1)
-        end
-        at
+      # What fills the IMC's `tiles` (#groups), `outs` output words wide, from the head of buffer w: [outs, -> (core, bank)].
+      def weights(w, tiles, outs)
+        [outs, lambda do |core, bank|
+          at = 0
+          tiles.each_with_index do |(set, col, rows), g|
+            bytes = rows * outs * 4096
+            core.linear(:m_ifd_w, w, at, bytes)
+            at += bytes
+            core.cmd(:m_mvmprg, :standard, produce: g == tiles.size - 1 ? [:m_mvmexe] : [], a_s: bank + set, a_u_pw: 0, a_t_pw: col,
+                                           wb_u_pw: rows - 1, wb_t_pw: outs - 1)
+          end
+        end]
       end
+
+      def in_bank(tiles, bank) = tiles.map { |set, col, rows| [bank + set, col, rows] }
 
       # `pixels` times the input words of `reads` through the tiles, then the DPU's program; `yield`: the commands that feed its constants.
       def multiply(core, from, reads, to, writes, tiles, outs, pixels, code, init, pad: 0)
@@ -946,13 +998,20 @@ module UopGen
       def tasks(plan)
         core = Core.new
         busy = {}
+        busy_steps = 0
         plan.each do |event, what, step|
           case event
           when :load
             from, buf, bytes = step.loads[what]
             busy[what] = transfer(core, what, from, [:l1, buf.at], bytes)
           when :wait then busy.delete(what).each { |ch| core.poll(ch) }
-          when :run then core.step { what.emit.(core) }
+          when :fill then what.program.(core, what.bank)
+          when :run
+            core.step(busy_steps.positive?) { what.emit.(core, what.bank) }
+            busy_steps += 1
+          when :finish
+            core.finish
+            busy_steps -= 1
           end
         end
         core.tasks

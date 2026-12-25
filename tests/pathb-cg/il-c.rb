@@ -7,7 +7,7 @@
 # around the calls. Only the operations that those programs use; another one stops it. The program runs on this machine, whatever the target:
 # compile with what `il-c.rb --flags [TARGET]` prints.
 def flags(arch)
-  words = arch.to_s.start_with?("i386", "csky")
+  words = arch.to_s.start_with?("i386", "csky", "mips")
   ["-O1 -w -U_FORTIFY_SOURCE -fno-strict-aliasing -fwrapv -ffp-contract=off -frounding-math -fsignaling-nans -fno-builtin -fno-tree-vectorize",
    # the sign of the NaN that an operation makes, and whether it takes that of an operand
    "-DOWN_NAN=#{arch.to_s.match?(/arm64|rv64/) ? 0 : 1} -DKEEP_NAN=#{arch == "rv64" ? 0 : 1} -DFLUSH=#{arch == "csky_fpu" ? 1 : 0} -DSAT=#{arch.to_s.match?(/arm64/) ? 1 : arch == "rv64" ? 2 : 0}", ("-DWORDS -no-pie" if words)].compact.join(" ")

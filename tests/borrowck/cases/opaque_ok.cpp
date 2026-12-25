@@ -109,6 +109,21 @@ static int large(int n) {
   return seen > n ? buf[0] : 0;
 }
 
+// The end of an inner handler ends the inner exception, not the one that the outer handler holds.
+static int in_handler(int n) {
+  try {
+    if (n) throw std::string("outer");
+  } catch (std::string &t) {
+    try {
+      throw 3;
+    } catch (int &) {
+      n += 1;
+    }
+    return n + (int)t.size();
+  }
+  return 0;
+}
+
 int main() {
   int bad = 0;
   bad += flagged("a*") != '+';
@@ -134,6 +149,7 @@ int main() {
   bad += emplaced({{1, 2.0}, {1, 3.0}, {2, 1.0}}) != 2;
   bad += bits() != 11;
   bad += sum(3, 1, 2, 3) != 6;
+  bad += in_handler(1) != 7;
   bad += large(7) != '7';
   if (bad) printf("bad %d\n", bad);
   return bad;

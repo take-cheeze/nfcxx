@@ -342,7 +342,7 @@ std::vector<int> core_first_kinds(const std::string &name, unsigned n) {
   if (name == "call") return {kGcClo};
   return {};
 }
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false);
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, const char *site = nullptr);
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
@@ -354,12 +354,37 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
 // Whether no method of the program answers name on a value of a core class (and with native, no native does: the runtime
 // refuses one of the name on a core class, g_core_first_natives). exact: on a value of the core class itself, which a class
 // of the program is never above; else also on an instance of a subclass, which has the core class's kind byte.
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact) {
-  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_no_bind.count(name) != 0 ||
-      g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global)
-    return false;
-  for (const auto &al : sh.aliases) {
-    if (al.first == name || al.second == name) return false;
+// site ("Array" or "Hash"): on one the flow follows (ARRAY_ELEMS), which no `def value.name` was given: the receiver of one is
+// lost.
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site) {
+  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_chain_unknown_global) return false;
+  // site: what is above the class, and so may give its value a method: Object, Kernel, BasicObject and the modules any of
+  // them includes or prepends
+  std::set<std::string> above;
+  bool above_known = true;
+  if (site) {
+    std::vector<std::string> todo = {site, "Object", "Kernel", "BasicObject"};
+    while (!todo.empty()) {
+      const std::string at = todo.back();
+      todo.pop_back();
+      if (!above.insert(at).second) continue;
+      above_known = above_known && g_chain_unknown.count(at) == 0;
+      for (const auto *lists : {&g_includes, &g_prepends}) {
+        if (const auto it = lists->find(at); it != lists->end()) todo.insert(todo.end(), it->second.begin(), it->second.end());
+      }
+    }
+    if (!above_known) return false;
+    // (an alias in any other class or module makes no method of an Array's)
+    if (const auto al = g_arrs.alias_scopes.find(name); al != g_arrs.alias_scopes.end()) {
+      for (const std::string &scope : al->second) {
+        if (scope == "*" || above.count(scope) != 0) return false;
+      }
+    }
+  } else {
+    if (sh.direct_no_bind.count(name) != 0 || g_binding.foreign_singletons.count(name) != 0) return false;
+    for (const auto &al : sh.aliases) {
+      if (al.first == name || al.second == name) return false;
+    }
   }
   const auto named = sh.methods_named.find(name);
   const std::vector<int> bodies = named == sh.methods_named.end() ? std::vector<int>() : named->second;
@@ -377,20 +402,30 @@ bool core_program_free(const Shared &sh, const std::string &name, bool native, b
     } else if (m >= 0 && static_cast<std::size_t>(m) < sh.methods.size() &&
                sh.singleton_bodies.count(sh.methods[static_cast<std::size_t>(m)]) != 0) {
       continue;  // (a class's or module's own: foreign_singletons has any other object's)
-    } else if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[static_cast<std::size_t>(m)] == nullptr ||
-               sh.instance_defs.count(sh.methods[static_cast<std::size_t>(m)]) == 0) {
+    } else if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.methods[static_cast<std::size_t>(m)] == nullptr) {
+      return false;
+    } else if (sh.instance_defs.count(sh.methods[static_cast<std::size_t>(m)]) == 0) {
+      // (some object's own method: of an Array the flow follows only if it was the receiver of the def, which loses it)
+      if (site) continue;
       return false;
     }
     std::string home = method_home_raw(sh, m);
     for (char &ch : home) {
       if (ch == '|') ch = ':';
     }
+    // (the runtime's Enumerable is for the program's objects: an Array, a Hash or a Range takes its builtin, also when the
+    // program has a module Enumerable with the name. An Array has no Comparable.)
+    if (site && (home == "Enumerable" || home == "Comparable")) continue;
     if (home.empty() || home == "?" || kCoreSuper.count(home) != 0 || home == "Kernel" || home == "Comparable" ||
         home == "Enumerable")
       return false;
     bool module = false;
     for (const mrb::Irep *mb : sh.module_bodies) module = module || body_cref(sh, mb) == home;
     if (module) {
+      if (site) {
+        if (above.count(home) != 0) return false;
+        continue;
+      }
       if (sh.include_calls) return false;
       continue;
     }
@@ -492,12 +527,14 @@ void emit_struct_kwinit(Ctx &c, const Shared &sh, unsigned a) {
 void call_facts_send_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts);
 // Whether a send of name to a value the facts prove of a core class itself is the builtin's alone: a builtin's name that the
 // program or a native defines too (else the send is the builtin's as it is), on no core class
-bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+// site: 1 for an Array, 2 for a Hash every use of which the flow follows (ARRAY_ELEMS): no method was defined on the value
+// itself, and only what is above its class can answer.
+bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk, int site = 0) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || k != 0 || n == 15 || has_blk) return false;
   if (!mruby_builtin_name(name) || sh.top.count(name) != 0) return false;
   const bool native = sh.native_names.count(name) != 0;
   if (native ? !g_no_core_natives || g_no_sym_names : sh.defined.count(name) == 0) return false;
-  return core_program_free(sh, name, native, true);
+  return core_program_free(sh, name, native, true, site == 1 ? "Array" : site == 2 ? "Hash" : nullptr);
 }
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
@@ -505,7 +542,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // result that may be nil). One test of nil, then the send as the kind alone lowers it; nil takes the send as it was.
   if (c.send_maybe != kTyNone && c.site_facts != nullptr && mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 &&
       (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.args.at(0) == a && !g_module_mode && c.vcall == nullptr &&
-      !stk_has_site(c) && !esc_has_site(c) && !c.fret_meth && !c.fret_acc && c.spec_name != name && !c.core_first &&
+      !stk_has_site(c) && !esc_has_site(c) && c.spec_name != name && !c.core_first &&
       !c.core_first_rest && !c.no_recv_guard && c.typed_pc != in.pc && c.recv_pc != in.pc && c.new_pc != in.pc &&
       c.exact_arr_pc != in.pc && (c.kind == Kind::Method || c.kind == Kind::Block)) {
     const int kind = c.send_maybe;
@@ -521,9 +558,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     };
     prepare(with);
     std::vector<std::string> classes;
-    const bool gains = c.recv_pc == in.pc || c.typed_pc == in.pc || c.exact_arr_pc == in.pc ||
-                       (!guard_table_mode() && proven_arm(sh, kind, name, n, classes) >= 0) ||
-                       (ty_exact_core(kind) && exact_core_send(sh, name, n, k, has_blk));
+    // (a site that asks a method of the program for an unboxed Float asks in that method's branch only: the builtin's arm
+    // leaves its value in the register as the lookup's miss does, so only that arm is taken there)
+    const bool fret = c.fret_meth || c.fret_acc;
+    const bool core = ty_exact_core(kind) && exact_core_send(sh, name, n, k, has_blk, c.send_site);
+    const bool gains = core || (!fret && (c.recv_pc == in.pc || c.typed_pc == in.pc || c.exact_arr_pc == in.pc ||
+                                          (!guard_table_mode() && proven_arm(sh, kind, name, n, classes) >= 0)));
     prepare(without);
     if (gains) {
       const std::string nil = is_nil(c, c.reg(a));
@@ -539,11 +579,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       return;
     }
   }
-  const bool plain_send = mode == SendMode::kDirect && !has_blk && k == 0 && n != 15 && !g_module_mode &&
-                          (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.args.at(0) == a && c.vcall == nullptr &&
-                          !stk_has_site(c) && !esc_has_site(c) && !c.fret_meth && !c.fret_acc && c.typed_pc != in.pc &&
-                          c.recv_pc != in.pc && c.new_pc != in.pc && c.exact_arr_pc != in.pc &&
-                          (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0);
+  const bool core_send = mode == SendMode::kDirect && !has_blk && k == 0 && n != 15 && !g_module_mode &&
+                         (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.args.at(0) == a && c.vcall == nullptr &&
+                         !stk_has_site(c) && !esc_has_site(c) && c.typed_pc != in.pc && c.recv_pc != in.pc &&
+                         c.new_pc != in.pc && c.exact_arr_pc != in.pc &&
+                         (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0);
+  const bool plain_send = core_send && !c.fret_meth && !c.fret_acc;
   // the builtin of a name neither the program nor a native defines, in place: nil? of any value, ~ of a small integer
   // (the word of ~v is minus the word of v)
   if (plain_send && n == 0 && word_layout() && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
@@ -568,7 +609,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // EXACT_CORE_SEND: the facts prove the receiver a value of a core class itself (an Array literal's, a String's, an
   // Integer), which no method of the program answers: the builtin, with no lookup. (A form the builtin's lowering refuses
   // stays the send it was.)
-  if (plain_send && !c.core_first && !c.core_first_rest && ty_exact_core(c.send_fact) && exact_core_send(sh, name, n, k, has_blk)) {
+  if (core_send && !c.core_first && !c.core_first_rest && ty_exact_core(c.send_fact) &&
+      exact_core_send(sh, name, n, k, has_blk, c.send_site)) {
     const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
     const bool guard = c.no_recv_guard;
     bool ok = true;
@@ -729,7 +771,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   }
   // One arm of a guard: the call of the method m on a receiver known to be an exact instance of one of classes
-  const auto emit_arm = [&](int m, const std::vector<std::string> &classes, const std::string &id) {
+  // (alone: the one arm of a site with no test, which CALL_INLINE may lower as the method's body)
+  const auto emit_arm = [&](int m, const std::vector<std::string> &classes, const std::string &id, bool alone = false) {
+    if (alone && !has_blk && k == 0 && n != 15 && sh.accessors.count(m) == 0 && emit_inline_call(c, sh, m, name, a, a, n, in)) return;
     esc_send_hook(c, "", name, a, n, m);
     const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + id, c.reg(a), a, n, 0, true);
     if (sh.accessors.count(m) != 0) {
@@ -749,7 +793,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
     std::vector<std::string> classes;
     if (const int m = proven_arm(sh, c.send_fact, name, n, classes); m >= 0) {
-      emit_arm(m, classes, sfx);
+      emit_arm(m, classes, sfx, true);
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
@@ -810,6 +854,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   };
   const bool io_open = (name == "popen" && n >= 1) || (name == "pipe" && n <= 2) || (name == "for_fd" && n >= 1 && !has_blk);
   const bool proc_fork = name == "fork" && n == 0 && k == 0;
+  // Process.fork where the program defines a fork on some class (a prelude's Thread.fork): Process's own method of the name when it
+  // has one, else the host's (mrbbc_fork_send)
+  if (mode == SendMode::kDirect && proc_fork && dispatch && (sh.host_const_recv == "Process" || sh.host_const_maybe == "Process")) {
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "ionil" + std::to_string(in.pc) + sfx);
+    c.line("(eval (call void &\"mrbbc_fork_send\" " + c.reg(a) + " " + blk + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
+    return;
+  }
   if (mode == SendMode::kDirect && ((io_open && host_const_is("IO")) || (proc_fork && host_const_is("Process")))) {
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "ionil" + std::to_string(in.pc) + sfx);
     sh.shadow.insert(name);
@@ -1419,7 +1472,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((n == 0 && k == 0 &&
         (name == "success?" || name == "exitstatus" || name == "exited?" || name == "signaled?" || name == "termsig" ||
          name == "stopped?" || name == "stopsig" || name == "coredump?" || name == "pid")) ||
-       (sh.host_const_recv == "Process" &&
+       (host_const_is("Process") &&
         ((name == "last_status" && n == 0 && k == 0) || ((name == "wait" || name == "waitpid" || name == "wait2") && n <= 2 && k == 0) ||
          (name == "spawn" && n >= 1))) ||
        (sh.host_const_recv == "Open3" && (name == "capture2" || name == "capture2e" || name == "capture3") && n >= 1));
@@ -1452,7 +1505,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
        (name == "binwrite" && n == 2) ||
-       (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
+       (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?" || name == "writable?")) ||
        name == "puts" || name == "print" || (name == "flush" && n == 0) || (name == "binmode" && n == 0) ||
        (name == "sync=" && n == 1) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
        // an open File's flock(op), fsync, fileno, tty?, stat, lstat and chmod(mode), and readline of a File.open's IO (not Kernel#readline)

@@ -28,21 +28,23 @@ def check(program, dir)
   %w[8 4].product([nil, '1']).each do |value, threshold|
     exe = File.join(dir, "#{name}-#{value}")
     ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value) unless File.exist?(exe)
-    out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
+    out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold, 'MRBBC_TEST_RUBY' => RbConfig.ruby }, exe)
     raise "layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected
   end.size
 end
 
 programs = Dir[File.join(ROOT, 'tests/mrbbc/prelude/*.rb')].sort
 programs.select! { |f| ARGV.include?(File.basename(f, '.rb')) } unless ARGV.empty?
-abort 'no such program' if programs.empty?
+missing = ARGV - programs.map { |f| File.basename(f, '.rb') }
+abort "no such program: #{missing.join(', ')}" unless missing.empty?
 checks = 0
 failed = []
 Dir.mktmpdir('mrbbc-prelude') do |dir|
   # the first alone: it builds the runtime's objects that the others share
   queue = programs.drop(1)
   run = lambda do |program|
-    checks += check(program, dir)
+    done = check(program, dir) # (read after it: the other jobs add to checks meanwhile)
+    checks += done
   rescue StandardError, SystemExit => e # (a failed build aborts)
     failed << File.basename(program, '.rb')
     warn "FAIL #{failed.last}: #{e.message}"

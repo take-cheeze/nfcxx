@@ -48,7 +48,7 @@ runs:
       id: key
       shell: bash
       run: |
-        echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh') }}" >> "$GITHUB_OUTPUT"
+        echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh', 'scripts/edg-repro.*', 'be/nfcxx_repro.h') }}" >> "$GITHUB_OUTPUT"
         # (the compiler too: the drivers' compiled helpers record a digest of the executable)
         echo "cg=$(c++ --version | head -n 1 | tr -cd 'A-Za-z0-9.-')-${{ hashFiles('tools/pathb-cg/**', 'scripts/pathb-cg.rb', 'scripts/pathb-ldrt.rb', 'be/nfcxx_ldrt.c') }}" >> "$GITHUB_OUTPUT"
 

@@ -1,0 +1,1 @@
+- mrbbc: `CALL_INLINE` takes a method of bit operators and closed-world constants (`(@bits >> SHIFT) & 15`), also at a send whose receiver the type facts prove.

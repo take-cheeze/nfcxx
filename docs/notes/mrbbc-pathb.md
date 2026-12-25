@@ -665,6 +665,11 @@ A file compilation event does not imply that execution of that file completed. E
 not a complete configuration snapshot; arbitrary environment values and generated eval source text are not exported.
 `ruby tests/mrbbc/discovery/run.rb` checks load order, require-once, autoload, eval, input hashes, repeatability, Bundler-style re-exec and failures
 without Discourse dependencies. The generic recorder is also available as `scripts/world-discover.rb --root DIR --output FILE`.
+A string evaluated in a class without a name has `receiver_scope`: the names of the class's ancestors and the constants of those
+that have none, by which `mrbbc-eval-units.rb manifest` decides what a constant in the string is. Action View names a compiled
+template's method after the run (`_app_views_..._erb__HASH_ID`), so its unit (kind `view`) is found without the digits, and an
+`alias_method` gives it the run's name; a computed send may call a method that a run-time `alias_method` made, as it may one that
+`define_method` made.
 A boot alone does not run the code that a request writes as a string (a serializer's attributes) or autoloads, so
 `--probe FILE` runs FILE after the entry and records that too; `discourse-discover.sh` passes `worlds/discourse/probe.rb`
 (`WORLD_PROBE=` for another one, or empty for none). A generated text that no recorded run made has no compiled unit.
@@ -1620,6 +1625,25 @@ What a kind covers:
 - a value constant read through its module (`Codes::ADD`), as a bare read of the name;
 - an instance variable of a class whatever a module, a class object or another class stores under the same name. An
   `attr_writer` that code outside the flow may call gives its own class's variable any kind.
+- a local past a `begin`/`rescue` (not an `ensure`), a splat (`f(*xs)`, `[a, *xs]`), a `super` and a `yield`;
+- a module nested in a module (`Game::Tools.on?`), and a method of a `class << self` in a class's or a module's own body: the
+  class's or module's own, as a `def self.name` is, unless the body changes a visibility by name or aliases;
+- a constant several scopes define, read where the source nests it in one of them (`LEXICAL_CONST`): the innermost enclosing
+  scope's. Not from a `class A::B` body, which `A` does not enclose;
+- a parameter given one of several classes of a family: `klass.new` makes an instance of the family, and reaches no other
+  class's `initialize` (`CLASS_JOIN`);
+- a parameter the body never sets again, read in a block: its kind whenever the block runs, kept or not;
+- `freeze` of an Array, a String or a Hash: the receiver's kind.
+
+`ARRAY_ELEMS` follows each Array and Hash literal the program makes (a site): the kinds of what the program stores in it,
+through locals, parameters, instance variables, results, block parameters and a block's reads of its method's locals
+(`BLOCK_UPVARS`), and keyword parameters from the calls that name them. A read of an element then has that kind (or nil), and
+a builtin on the Array or Hash needs no check for a method of that one object. A site is given up, with every kind it had,
+when a value of it reaches code the flow does not follow: a native, a builtin that keeps or hands on its argument, a method a
+Symbol may name, a block kept past its call, `ObjectSpace`. `--no-array-elems` turns it off. `MRBBC_FLOW_STATS=1` prints the
+rounds, the sites kept and where each instance variable's site was lost; `MRBBC_FLOW_BODY=NAME` the kinds before each
+instruction of the methods of a name; `MRBBC_FLOW_WHY=NAME` (or `@name`) the call or store that leaves a parameter or a
+variable without a kind.
 
 A value that is nil or of one kind has no fact the lowering reads, but its send has: `NIL_SPLIT` tests the receiver for nil, then
 lowers the send as the kind alone would (the class's method, the variable's slot, the builtin). Nil takes the send as written.
@@ -4496,6 +4520,12 @@ CALL_INLINE takes two more forms in a callee, which the helpers of s-expression 
 class's constant and the `is_a?` or `kind_of?` after it; the test is inline and any other receiver calls the runtime, with
 the site's unwind check), and the returns of nil, true, false and self (`return nil unless ...`).
 
+It takes the accessors of packed fields too (`(@bits >> SHIFT) & 15`): a send of `&`, `|`, `^`, `>>`, `%` and the other
+operators the runtime answers as it does `+`, when neither the program nor a native defines the name, and a constant the
+closed world resolves. A send whose receiver the type facts prove (`PROVEN_ARM`) is inlined as a direct-bound one is. The
+callee's own locals are nil at each inlined call. `MRBBC_INLINE_WHY=NAME` says where a call of the name is inlined and why one
+is not.
+
 ISA_INLINE (`--no-isa-inline` turns it off): `x.is_a?(Array)`, `x.kind_of?(String)` and `x.is_a?(Hash)`, where the
 argument is the `GETCONST` just before the send and resolves to the core class (no definition of the name the read could
 see), in a closed program with a word layout as wide as a pointer. The lowered code reads the receiver's word and, for a
@@ -4980,12 +5010,17 @@ nothing matched), and `scan` with a block (each match yields the matched String,
 receiver, so a block that changes the receiver does not move it; each match's MatchData shares that copy, so a gsub with a
 block stays linear in its matches.
 
-The last match: `=~`, `match`, `===` and the block forms above set it (nil when there is no match; `match?` and the blockless
-sub, gsub and scan leave it alone), and `$~`, `$1`..`$9`, `$&`, `` $` ``, `$'` and `$+` read it (`mrbbc_match_global`;
-`$+` is the last group that matched, as CRuby's). It is one state for the whole program, as mruby-onig-regexp's globals
-are, not one per method frame as CRuby's `$~` is: a method called between a match and a read of `$1` that matches again
-changes what the caller reads. `regex_block_forms.rb` checks these against CRuby (`.want`: mruby-onig's `$+` is the last group
-even when it did not match).
+The last match: `=~`, `match`, `===` and the block forms above set it (nil when there is no match; `match?` leaves it alone),
+and `$~`, `$1`..`$9`, `$&`, `` $` ``, `$'` and `$+` read it (`mrbbc_match_global`; `$+` is the last group that matched, as
+CRuby's). The runtime has one last match for the program, where CRuby's `$~` belongs to a method and its blocks, so the
+lowering keeps it for the methods that read it (OWN_MATCH, `match_plan`). Such a method has a slot in its frame. Before a call
+of a name that is none of the core methods that match, `mrbbc_match_hold` takes the last match into the slot, and before the
+next instruction that matches or reads it `mrbbc_match_unhold` puts it back, so nothing a callee matches is seen. In a method
+without a loop, that is only done between its first match and its last read. A sub, gsub or scan without a block sets the last
+match only after an unhold, because the MatchData copies its subject: where no method can read it, it is not made. What is left
+different from CRuby: a callee that matches and then yields to a block that reads `$1` shows the block its own match, and a
+call with a literal block that itself matches is not guarded. `own_match.rb` and `regex_block_forms.rb` check these against
+CRuby (`.want`: mruby has one last match, and mruby-onig's `$+` is the last group even when it did not match).
 
 Lowered String builtins (one runtime entry per family: `mrbbc_str_one`, `mrbbc_str_any`, `mrbbc_str_chomp`, `mrbbc_str_idx`, ...): `include?`, `start_with?` and `end_with?` (any count of String arguments),
 `delete_prefix` and `delete_suffix` (one String), `chomp` (no separator, or one String separator), `strip`, `lstrip` and

@@ -145,6 +145,7 @@ struct LowerOptions {
   // TYPE_FLOW (mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the whole program. On by
   // default; --no-type-flow disables it.
   bool type_flow = true;
+  bool array_elems = true;  // ARRAY_ELEMS: what the Arrays of each literal hold (--no-array-elems turns it off)
   // FAST_ENTRY (on by default; --no-fast-entry turns it off): a small method starts with a copy of its body on the argument
   // words, with no frame, and takes the method's own code from its start when a test fails (fast_entry_ir).
   bool fast_entry = true;
