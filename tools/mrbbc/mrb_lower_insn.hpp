@@ -7567,11 +7567,9 @@ std::string shape_table(const std::vector<std::string> &lines) {
   };
   u32(lines.size());
   for (const std::string &l : lines) {
-    auto it = index.find(l);
-    if (it == index.end()) {
-      it = index.emplace(l, static_cast<unsigned>(index.size())).first;
-      text += l + "\n";
-    }
+    const unsigned next = static_cast<unsigned>(index.size());
+    const auto [it, added] = index.emplace(l, next);
+    if (added) text += l + "\n";
     u32(it->second);
   }
   return head + text;
