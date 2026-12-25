@@ -763,7 +763,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   }
   // One arm of a guard: the call of the method m on a receiver known to be an exact instance of one of classes
-  const auto emit_arm = [&](int m, const std::vector<std::string> &classes, const std::string &id) {
+  // (alone: the one arm of a site with no test, which CALL_INLINE may lower as the method's body)
+  const auto emit_arm = [&](int m, const std::vector<std::string> &classes, const std::string &id, bool alone = false) {
+    if (alone && !has_blk && k == 0 && n != 15 && sh.accessors.count(m) == 0 && emit_inline_call(c, sh, m, name, a, a, n, in)) return;
     esc_send_hook(c, "", name, a, n, m);
     const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + id, c.reg(a), a, n, 0, true);
     if (sh.accessors.count(m) != 0) {
@@ -780,7 +782,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (arm_site && !guard_table_mode() && (c.recv_pc != in.pc || sh.accessors.count(c.recv_m) != 0)) {
     std::vector<std::string> classes;
     if (const int m = proven_arm(sh, c.send_fact, name, n, classes); m >= 0) {
-      emit_arm(m, classes, sfx);
+      emit_arm(m, classes, sfx, true);
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }

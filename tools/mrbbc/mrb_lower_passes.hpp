@@ -5499,6 +5499,18 @@ bool method_cannot_unwind(Shared &sh, int m) {
   return cache(true);
 }
 
+// CALL_INLINE: the operator of a send in an inlined body that is the runtime's own as ADD's is (`&`, `|`, `^`, `>>`, `%`, ...:
+// binary_method), one argument, a name neither the program nor a native defines; -1 for any other send.
+int inline_binary(const Shared &sh, const mrb::Irep &body, const mrb::Insn &in) {
+  int op = 0;
+  if (in.op != mrb::OP_SEND || in.args.at(2) != 1) return -1;
+  const std::string name = sym_at(body, in.args.at(1), in.pc);
+  if (!binary_method(name, op) || sh.defined.count(name) != 0 || sh.native_names.count(name) != 0 || sh.top.count(name) != 0 ||
+      g_module_mode)
+    return -1;
+  return op;
+}
+
 // The eligible, decoded body of a method number m, or nullptr. Cached: the decode and the check are done once per method.
 const Shared::InlCallee *inline_callee(Shared &sh, int m) {
   if (sh.inl_no.count(m) != 0) return nullptr;
@@ -5543,12 +5555,16 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
       // common receivers and a call of the runtime for the rest, which the site's unwind check follows.
       case mrb::OP_GETCONST: {
         const ClassTest t = i + 1 < insns.size() ? class_test(sh, *body, insns, landing, i + 1) : ClassTest();
-        if (!t.found() || t.eqq || t.get != i) return refute();
+        if (t.found() && !t.eqq && t.get == i) break;
+        // (a constant the closed world resolves: an immediate, or the slot its definition wrote. No lookup, so no raise.)
+        if (closed_const(sh, *body, in.pc, sym_at(*body, in.args.at(1), in.pc)).kind == 0) return refute();
         break;
       }
-      case mrb::OP_SEND:
+      case mrb::OP_SEND: {
+        if (inline_binary(sh, *body, in) >= 0) break;
         if (const ClassTest t = class_test(sh, *body, insns, landing, i); !t.found() || t.eqq || t.get + 1 != i) return refute();
         break;
+      }
       default:
         return refute();
     }
@@ -5583,14 +5599,21 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
 
 // The direct-bound call lowered as the callee's body: the value goes to R[a]. Returns false when the callee is not a
 // candidate for this call (the call is left to dispatch).
+// MRBBC_INLINE_WHY=NAME (stderr): where a call of the name is inlined, and why one bound direct is not
+long g_inline_sites = 0;
+const char *g_inline_why = std::getenv("MRBBC_INLINE_WHY");
 bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsigned a, unsigned recv, unsigned n,
                       const mrb::Insn &in) {
   if (!g_inline_calls || m < 0) return false;
   const Shared::InlCallee *e = inline_callee(sh, m);
-  if (e == nullptr) return false;
-  if (e->len != static_cast<long>(n)) return false;  // every parameter given (no rest, no keyword, no optional asked)
-  if (c.spec_name == name || c.fret_meth || c.fret_acc) return false;  // the site's convention is not the caller's
-  if (c.esc != nullptr && esc_blocked(*c.esc, c.pc)) return false;  // the escape plan knows this call; leave it to it
+  auto why = [&](const char *reason) {
+    if (g_inline_why != nullptr && name == g_inline_why) std::fprintf(stderr, "call_inline: %s at pc %zu: %s\n", name.c_str(), in.pc, reason);
+    return false;
+  };
+  if (e == nullptr) return why("the body is no candidate");
+  if (e->len != static_cast<long>(n)) return why("not every parameter is given");  // (no rest, no keyword, no optional asked)
+  if (c.spec_name == name || c.fret_meth || c.fret_acc) return why("the site asks a Float");  // the site's convention is not the caller's
+  if (c.esc != nullptr && esc_blocked(*c.esc, c.pc)) return why("the escape plan has the call");  // leave it to it
   const mrb::Irep &body = *e->body;
   const unsigned params = static_cast<unsigned>(e->len);
   const unsigned extras = body.nregs > params + 1 ? static_cast<unsigned>(body.nregs) - params - 1 : 0;
@@ -5620,8 +5643,16 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
     if (q.op == mrb::OP_JMP) label_of(jump_target(q, s16(q.args.at(0))));
     else if (cond_jump(q.op)) label_of(jump_target(q, s16(q.args.at(1))));
   }
+  // the callee's own locals start nil at each call, as a frame's do (`y = 1 if c; y`): the slot has what the last call left
+  for (unsigned j = params + 1; j < body.nlocals && j < body.nregs; ++j) {
+    const std::string local = "%" + std::to_string(map[j] + kFirstReg);
+    store_tag(c, local, kTagNil);
+  }
   const std::string dst = c.reg(a);
+  ++g_inline_sites;
+  if (g_inline_why != nullptr && name == g_inline_why) std::fprintf(stderr, "call_inline: %s inlined at pc %zu\n", name.c_str(), in.pc);
   c.regmap = &map;
+  const std::size_t site_pc = c.pc;  // (the site's own again after the body: an arm of a guard goes on lowering the send)
   const std::size_t synth = static_cast<std::size_t>(in.pc) * 131072 + 1;
   std::size_t synth_i = 0;
   for (std::size_t qi = 0; qi < e->insns.size(); ++qi) {
@@ -5634,9 +5665,19 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
     switch (q.op) {
       case mrb::OP_NOP:
         break;
-      case mrb::OP_GETCONST:
-        break;  // (the type test after it reads the constant, a core class's only in its slow path)
+      case mrb::OP_GETCONST: {
+        // (the type test after it reads the constant, a core class's only in its slow path; any other is a closed one)
+        const std::set<std::size_t> landing = landing_pcs(body, e->insns);
+        const ClassTest t = qi + 1 < e->insns.size() ? class_test(sh, body, e->insns, landing, qi + 1) : ClassTest();
+        if (!(t.found() && !t.eqq && t.get == qi)) emit_closed(c, closed_const(sh, body, q.pc, sym_at(body, x[1], q.pc)), x[0]);
+        break;
+      }
       case mrb::OP_SEND: {
+        if (const int op = inline_binary(sh, body, q); op >= 0) {
+          sh.shadow.insert(sym_at(body, x[1], q.pc));
+          emit_binary(c, op, x[0], x[0] + 1);
+          break;
+        }
         // is_a? or kind_of? of the class the instruction before names (inline_callee checked the pair)
         const mrb::Insn &g = e->insns[qi - 1];
         const ClassTest t = class_test(sh, body, e->insns, landing_pcs(body, e->insns), qi);
@@ -5803,10 +5844,12 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         break;
       default:
         c.regmap = nullptr;
+        c.pc = site_pc;
         return false;
     }
   }
   c.regmap = nullptr;
+  c.pc = site_pc;
   c.line("(label " + done + ")");
   return true;
 }

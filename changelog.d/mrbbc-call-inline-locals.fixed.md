@@ -1,0 +1,1 @@
+- mrbbc: a local of an inlined method that only one path assigns is nil at each call. It kept the value the call before left when the call ran again from the same site.
