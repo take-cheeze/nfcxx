@@ -11,7 +11,7 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 | `rows_design.py`, `kernels/rows_chain.cc` | the fused multi-row chain: a layer's launch for 16 rows (prompt and draft-tree passes) or 32 (bulk), planned by `scripts/uopgen/targets/xdna_chain.rb` |
 | `prefill_design.py`, `kernels/gemm_rows.cc` | the multi-row kernel in an xclbin of its own (its self-test) |
 | `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); one KV cache the NPU and the host share (`--host-attn`: decode attention on the host) |
-| `decoder_xdna.py` | Qwen3 and Llama on the planned multi-row launches (int8), from a Hugging Face checkpoint or an ONNX file: `build`, `run`, `eval`; numbers in `docs/notes/uop-xdna-chain.md` |
+| `decoder_xdna.py` | Qwen3, Llama and Gemma 3 on the planned multi-row launches (int8), from a Hugging Face checkpoint or an ONNX file: `build`, `run`, `eval`; numbers in `docs/notes/uop-xdna-chain.md` |
 | `hostops.c` | the host's share, built with gcc on first use and called through ctypes: the multi-row passes' attention, norms, bf16 staging, scales, residuals and SwiGLU |
 | `gemv_design.py`, `kernels/gemv_i4.cc`, `plamo3_xdna.py` | the first version: one launch per GEMV, all glue on the host (`--host` runs the same math in NumPy) |
 | `probe_stream.py`, `kernels/probe*.cc` | DDR -> core streaming bandwidth probe |
@@ -236,7 +236,7 @@ launch is within 1.7e-3 of float64 math with bf16 GEMM inputs, and a row's resul
 Going back and forth between this xclbin and the one-row chain's costs ~3.6 ms.
 
 These sizes, the DDR transfers and the weights' order come from `scripts/uopgen/targets/xdna_chain.rb` (`build` runs it, so
-it needs Ruby), which plans any list of matmul, residual, norm and SwiGLU ops; the plan is `plan.json` beside the kinds,
+it needs Ruby), which plans any list of matmul, residual, norm and element-wise ops (`xdna_map.rb` makes the kernels of the last); the plan is `plan.json` beside the kinds,
 read again at run time. The cores run the launch's op table, so their program does not depend on the layer.
 `docs/notes/uop-xdna-chain.md` has the ops and limits.
 
