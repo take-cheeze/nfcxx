@@ -102,6 +102,9 @@ cache. A pass writes its rows' K/V to consecutive slots, and the mask lets a row
   use.
 - A text is admitted while the expected sizes of the texts held fit the cache (prompt plus as many new tokens). If no slot
   is free, the text admitted last starts again later.
+- Every prompt starts with the same 8 tokens (the chat template up to the text). A pass of their own computes them once
+  into slots 0-7; every text sees those slots as its first positions and never frees them (`bulk_decode(shared=)`,
+  `--no-share` turns it off). The values are the ones each text would compute itself.
 - The rows whose next token is wanted take the lowest free rows of the pass, so the head (32 rows) mostly runs once a pass;
   it runs again for each further group of 32 rows that holds one. At most 32 texts decode at once.
 
@@ -114,12 +117,18 @@ cache. A pass writes its rows' K/V to consecutive slots, and the mask lets a row
 | 32 rows, 1024 slots | 58.1 | 148 | 30 of 32 | 164 |
 | 64 rows, 2048 slots | 78.8 | 79 | 56 of 64 | 228 |
 | the same, wanted rows first (one head run a pass) | **81.0** | 79 | 56 of 64 | 221 |
+| the same, the prompts' common start computed once | **105.4** | 64 | 53 of 64 | 210 |
 
 `bulk_long.txt`: 16 paragraphs of 2-3 sentences (prompts 43 tokens on average, translations 33), 4 times over, 64-row
 layers: 4.4 tokens/s one at a time, 61.7 with 16 texts decoding at once, **79.9** with 32. A pass then uses 38 of its 64
 rows: the 2048-slot cache holds about 23 such texts at once. 4 texts run alone gave the same tokens as in the bulk run;
 1 of the 48 later copies (4 at 16 texts at once) differed from its first copy, at a near tie (a comma, できます against
 することができます): the rows of a prompt split across passes differently next to different texts.
+
+The shared start, back to back on the 64-row layers (same session, 2026-12-25): short sentences 85.1 -> 105.4 tokens/s
+(79 -> 64 passes; a text needs 8 rows fewer of about 35) with all 128 outputs identical; paragraphs 81.1 -> 83.8 (126 -> 121
+passes, 59 of 64 outputs identical, the others near ties as between copies). Paragraphs are bound by the cache, not by rows:
+a pass uses 36 of 64.
 
 Checks: each of the 96 later copies of a text gave the tokens of its first copy (copies run next to different texts), and
 6 texts run alone gave the same tokens as in the bulk run. The 64-row and 32-row runs differ in 2 of 32 texts, both
