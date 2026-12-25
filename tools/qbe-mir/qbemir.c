@@ -212,12 +212,18 @@ struct QbeMir {
 		size_t (*fn)[2];
 		int cut;
 		size_t unitno;   /* the unit's number in the context */
+		struct TFnInfo *pf;   /* (qbeprof.c) its functions' names and sizes, and their numbers sorted by name */
+		uint32_t *pfidx;
 	} *tunit;
 	size_t ntunit;
 	struct Tier { void *entry; size_t unit, n; void *code; int tried; } *tier;
 	size_t ntier, ntiered;
 	int tierbroken;
 	double tierms;
+	/* the profile's part in a tier-up (qbeprof.c): tierinl, the size of a callee inlined whatever its count (0: no
+	   inlining); the calls inlined and the functions that had some */
+	int tierinl;
+	size_t ninlined, ninlfn;
 	/* tiering in the background (qbemir_tierbg): the helper thread, the hot functions it has to make (their entries,
 	   in order), and its lock and wake-up */
 	int tierbg, bgstarted, bgstop;
@@ -922,8 +928,10 @@ keyfinish(QbeMir *q)
 	char s[256];
 	const char *eh = getenv("QBEMIR_EHSHARED");
 	/* (the sljit tier's code counts for tiering or not, whatever the count; QBEMIR_EHSHARED changes MIR's code) */
-	int n = snprintf(s, sizeof s, "|opt %d|%s|%s|%llu|tier %d|eh %s", q->opt, QBEMIR_BUILD, CACHE_MAGIC,
-	                 (unsigned long long)q->keylen, q->sl && q->tierup ? 1 : 0, eh ? eh : "");
+	/* (what the profile does at a tier-up changes the tiered code the file holds: qbeprof.c) */
+	int n = snprintf(s, sizeof s, "|opt %d|%s|%s|%llu|tier %d|eh %s|prof %d", q->opt, QBEMIR_BUILD, CACHE_MAGIC,
+	                 (unsigned long long)q->keylen, q->sl && q->tierup ? 1 : 0, eh ? eh : "",
+	                 q->sl && q->tierup ? q->tierinl : 0);
 	keyadd(q, s, (size_t)n);
 }
 
@@ -2191,6 +2199,8 @@ nothrowcall(Ins *i)
 	return 0;
 }
 
+#include "qbeprof.c"   /* the profile's part in a tier-up: inlining (one translation unit with this file) */
+
 /* the call site of a call of curblk, as QBE's emitter makes it (emit.c ehcsbegin): *entry when the LSDA lists it (a
    call it does not list makes the personality call std::terminate); the landing pad's index, or -1 for none */
 static int
@@ -2230,6 +2240,9 @@ call(Ins *i, Ins *a0, Ins *a1)
 	int cfpb;
 
 	cf = calleefn(i->arg[0], &cfpb);
+	InlCopy *inl = cf ? 0 : inlcallee(i, a0, a1);   /* a tier-up's copy of the callee, to inline (qbeprof.c) */
+	if (inl)
+		cf = inl->fn;
 	vars = xrealloc(0, (QARCH_MAXCLS * (a1 - a0) + 2) * sizeof vars[0]);   /* (an aggregate may be parts) */
 	ops = xrealloc(0, (QARCH_MAXCLS * (a1 - a0) + 2 + 2 + QARCH_MAXCLS) * sizeof ops[0]);
 	nop = 2;   /* the proto and the callee go first */
@@ -2311,6 +2324,10 @@ call(Ins *i, Ins *a0, Ins *a1)
 	} else
 		ops[1] = opnd(i->arg[0], Kl);
 	Site *st = 0;
+	if (inl && !entry)
+		ops[1] = inluse(inl);
+	else
+		inl = 0;
 	if (entry) {
 		sites = xrealloc(sites, (nsites + 1) * sizeof *sites);
 		st = &sites[nsites++];
@@ -2330,7 +2347,7 @@ call(Ins *i, Ins *a0, Ins *a1)
 		EMIT(MIR_MOV, RG(cell), MM(MIR_T_I64, 0, tlsb));
 		EMIT(MIR_MOV, MM(MIR_T_I64, 0, cell), env);
 	}
-	emit_(MIR_CALL, nop, ops);
+	emit_(inl ? MIR_INLAY : MIR_CALL, nop, ops);
 	if (st) {
 		if (pad >= 0) {   /* an exception landed (rare): to the pad's dispatch, out of line */
 			MIR_reg_t pr = newreg(MIR_T_I64);
@@ -3074,6 +3091,8 @@ function(Fn *f)
 	for (size_t k = 0; k < nfn; k++)
 		if (fns[k] == f)
 			fnline = fnfile[k];
+	if (inlmaking)   /* a tier-up's copy of a callee (qbeprof.c): only inlined, under a name of its own */
+		name = inlname(name), fnline = 0;
 	/* results: the first return found (the IL's returns of a function agree) */
 	if (f->retty >= 0) {
 		typclass(&ac, f->retty);
@@ -3511,6 +3530,9 @@ qbemir_new(int opt)
 	if (q->tierup < 0)
 		q->tierup = 0;
 	q->tierbg = getenv("QBEMIR_TIERBG") && atoi(getenv("QBEMIR_TIERBG")) > 0;
+	q->tierinl = getenv("QBEMIR_TIERINLINE") && *getenv("QBEMIR_TIERINLINE") ? atoi(getenv("QBEMIR_TIERINLINE")) : TIERINLINE;
+	if (q->tierinl < 0)
+		q->tierinl = 0;
 	if (getenv("QBEMIR_TIER") && strcmp(getenv("QBEMIR_TIER"), "sljit") == 0)
 		qbemir_sljit(q, 1);
 	return q;
@@ -3818,6 +3840,8 @@ tierunitadd(QbeMir *q, const char *text, size_t len, void **slcode, int un)
 			q->tier = xrealloc(q->tier, (q->ntier + 1) * sizeof *q->tier);
 			q->tier[q->ntier++] = (struct Tier){slcode[n], q->ntunit, n, 0, 0};
 		}
+	if (q->tierinl)
+		profunit(&u);
 	q->tunit = xrealloc(q->tunit, (q->ntunit + 1) * sizeof *q->tunit);
 	q->tunit[q->ntunit++] = u;   /* (its symbols once the module is made: tiersyms) */
 }
@@ -3883,6 +3907,7 @@ tierfree(QbeMir *q, size_t ntier, size_t ntunit)
 		free(q->tunit[n].types);
 		free(q->tunit[n].text);
 		free(q->tunit[n].fn);
+		proffree(&q->tunit[n]);
 	}
 	q->ntunit = ntunit;
 }
@@ -3949,6 +3974,7 @@ tiermake(QbeMir *q, struct Tier *t)
 		linking = 0;
 		free(buf);
 		tiercur = 0;
+		inlend(q, 0);
 		if (stage)   /* a module not finished, or not linked: no more modules in this context */
 			q->tierbroken = 1;
 		if (getenv("QBEMIR_TIERDEBUG"))
@@ -3977,10 +4003,13 @@ tiermake(QbeMir *q, struct Tier *t)
 	parsemsg = 0;
 	if (nfn != 1 || ndat)
 		fail("%zu functions and %zu data in a function's text", nfn, ndat);
+	if (q->tierinl)   /* with the callees worth inlining (qbeprof.c) */
+		inlpick(q, u, t, (char *volatile *)&buf);
 	snprintf(mname, sizeof mname, "tier%zu", (size_t)(t - q->tier));
 	stage = 1;
 	MIR_module_t m = MIR_new_module(ctx, mname);
 	tierunit = u;
+	inlcopies(q);
 	it = function(fns[0]);
 	tierunit = 0;
 	MIR_finish_module(ctx);
@@ -3993,6 +4022,7 @@ tiermake(QbeMir *q, struct Tier *t)
 	MIR_gen(ctx, it);
 	tiercur = 0;
 	code = it->u.func->machine_code;
+	inlend(q, 1);
 	unitclear();
 	free(buf);
 	failjb = old;

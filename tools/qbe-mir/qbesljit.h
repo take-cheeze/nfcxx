@@ -44,6 +44,9 @@ void qbesljit_tier(QbeSljit *, long count, void *(*hot)(void *arg, void *entry),
 /* Every later entry of the function whose entry (stub) is entry runs code (hot() having returned 0 for it: tiering in
    the background). */
 void qbesljit_retarget(QbeSljit *, void *entry, void *code);
+/* How much of its count the function whose entry (stub) is entry has used, in thousandths (1000: it ran out; 0 for
+   an entry that is not a counting function's). The count is read as it is in memory (a loop's may be in a register). */
+int qbesljit_used(QbeSljit *, void *entry);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 /* GDB's JIT interface (qbemir-elf.h), set before qbesljit_link: each qbesljit_link registers the functions it linked,

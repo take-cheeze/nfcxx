@@ -202,6 +202,9 @@ main(int argc, char **argv)
 		qbemir_tier_stats(q, &made, &ms);
 		if (made)
 			fprintf(stderr, "qbemir-run: tiering compiled %zu functions with MIR in %.3f ms (in run)\n", made, ms);
+		qbemir_prof_stats(q, &made, &refused);
+		if (made)
+			fprintf(stderr, "qbemir-run: profile: %zu calls inlined in %zu tiered functions\n", made, refused);
 	}
 	/* not qbemir_free: the program's static destructors (atexit, __cxa_atexit) run after this, in its code */
 	exit(rc);

@@ -84,6 +84,10 @@ int qbemir_tierup(QbeMir *, long count);
 int qbemir_tierbg(QbeMir *, int on);
 /* How many functions tiering compiled with MIR so far (in the background: those finished), and its time (ms). */
 void qbemir_tier_stats(QbeMir *, size_t *tiered, double *ms);
+/* What the sljit tier's profile did in those tier-ups (docs/notes/qbe-mir.md, "Profile-guided tier-up"): the calls of
+   the unit's own functions inlined into hot functions, and the hot functions that had some (QBEMIR_TIERINLINE=N in
+   the environment: a callee of at most N IL instructions is inlined, 0 for none). */
+void qbemir_prof_stats(QbeMir *, size_t *inlined, size_t *inlfns);
 /* The MIR text of every module (before qbemir_link). */
 void qbemir_dump(QbeMir *, FILE *);
 const char *qbemir_error(QbeMir *);

@@ -283,6 +283,19 @@ qbesljit_retarget(QbeSljit *s, void *entry, void *code)
 		__atomic_store_n((void **)((unsigned char *)entry + qsl_stubto), code, __ATOMIC_RELEASE);
 }
 
+int
+qbesljit_used(QbeSljit *s, void *entry)
+{
+	for (size_t n = 0; s->tier && n < s->nfn; n++)
+		if (s->fn[n].entry == entry && s->fn[n].hot) {
+			int64_t c = __atomic_load_n(&s->fn[n].hot->count, __ATOMIC_RELAXED);
+			if (c > s->tier || c <= 0)   /* (INT32_MAX once it ran out) */
+				return 1000;
+			return (int)((s->tier - c) * 1000 / s->tier);
+		}
+	return 0;
+}
+
 static void
 tierhot(SHot *h)
 {

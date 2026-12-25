@@ -1,0 +1,182 @@
+# Inlining at a tier-up (tests/qbe-mir/tierprof.sh; docs/notes/qbe-mir.md, "Profile-guided tier-up"): calls of the
+# unit's own functions that a tier-up may inline, and calls it must leave alone. $main prints one line per case; the
+# output must be the same with MIR alone, with sljit alone and at any tier-up count.
+
+data $fmt = { b "%s %ld\n", b 0 }
+data $fmtd = { b "%s %.3f\n", b 0 }
+data $s1 = { b "small", b 0 }
+data $s2 = { b "mismatch", b 0 }
+data $s3 = { b "identity", b 0 }
+data $s4 = { b "mutual", b 0 }
+data $s5 = { b "alloc", b 0 }
+data $s6 = { b "float", b 0 }
+data $s7 = { b "self", b 0 }
+data $s8 = { b "void", b 0 }
+data $s9 = { b "nested", b 0 }
+data $cell = { l 0 }
+
+function l $add3(l %a, l %b, l %c) {
+@start
+	%x =l add %a, %b
+	%y =l add %x, %c
+	ret %y
+}
+
+# called with a w where it takes an l, and with an argument too few: not inlined (the upper half and the missing
+# argument are whatever the registers hold, so only what does not depend on them is printed)
+function l $low(l %a, l %b) {
+@start
+	%x =l and %a, 65535
+	ret %x
+}
+
+function l $ident(l %x) {
+@start
+	ret %x
+}
+
+# returns its argument when the pointer it gets is $ident's address, which is the same wherever it is taken
+function l $isident(l %p, l %x) {
+@start
+	%c =w ceql %p, $ident
+	jnz %c, @yes, @no
+@yes
+	%r =l call %p(l %x)
+	ret %r
+@no
+	ret -1
+}
+
+function l $even(l %n) {
+@start
+	jnz %n, @rec, @base
+@base
+	ret 1
+@rec
+	%m =l sub %n, 1
+	%r =l call $odd(l %m)
+	ret %r
+}
+
+function l $odd(l %n) {
+@start
+	jnz %n, @rec, @base
+@base
+	ret 0
+@rec
+	%m =l sub %n, 1
+	%r =l call $even(l %m)
+	ret %r
+}
+
+# a frame slot of its own for each call, and a dynamic one
+function l $slot(l %x, l %n) {
+@start
+	%p =l alloc8 16
+	storel %x, %p
+	%q =l add %p, 8
+	storel %n, %q
+	%d =l alloc16 %n
+	storel %x, %d
+	%a =l loadl %p
+	%b =l loadl %q
+	%c =l loadl %d
+	%r =l add %a, %b
+	%r1 =l add %r, %c
+	ret %r1
+}
+
+function d $scale(d %x, s %y, l %n) {
+@start
+	%yd =d exts %y
+	%nd =d sltof %n
+	%a =d mul %x, %yd
+	%b =d add %a, %nd
+	ret %b
+}
+
+function l $fact(l %n) {
+@start
+	%c =w cslel %n, 1
+	jnz %c, @base, @rec
+@base
+	ret 1
+@rec
+	%m =l sub %n, 1
+	%f =l call $fact(l %m)
+	%r =l mul %f, %n
+	ret %r
+}
+
+function $bump(l %by) {
+@start
+	%v =l loadl $cell
+	%v1 =l add %v, %by
+	storel %v1, $cell
+	ret
+}
+
+function l $twice(l %x) {
+@start
+	%a =l call $add3(l %x, l %x, l 0)
+	%b =l call $ident(l %a)
+	ret %b
+}
+
+function l $loops(l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%s =l phi @start 0, @loop %s9
+	%s1 =l call $add3(l %s, l %i, l 1)
+	%w =w copy 70000
+	%s2 =l call $low(w %w, l 0)
+	%s3 =l call $low(l %i)
+	%s4 =l add %s1, %s2
+	%s5 =l call $isident(l $ident, l %s4)
+	%par =l and %i, 7
+	%s6 =l call $even(l %par)
+	%s7 =l add %s5, %s6
+	%sl =l call $slot(l %i, l 4096)
+	%s8 =l add %s7, %sl
+	call $bump(l 2)
+	%tw =l call $twice(l %i)
+	%sa =l add %s8, %tw
+	%s9 =l and %sa, 1152921504606846975
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %s9
+}
+
+export
+function w $main() {
+@start
+	%a =l call $add3(l 1, l 2, l 3)
+	call $printf(l $fmt, ..., l $s1, l %a)
+	%w =w copy 70000
+	%b =l call $low(w %w, l 0)
+	call $printf(l $fmt, ..., l $s2, l %b)
+	%c =l call $isident(l $ident, l 77)
+	call $printf(l $fmt, ..., l $s3, l %c)
+	%d =l call $even(l 11)
+	call $printf(l $fmt, ..., l $s4, l %d)
+@rep
+	%k =l phi @start 0, @rep %k1
+	%e =l call $loops(l 3000)
+	%k1 =l add %k, 1
+	%ck =w csltl %k1, 40
+	jnz %ck, @rep, @out
+@out
+	call $printf(l $fmt, ..., l $s5, l %e)
+	%f =d call $scale(d d_1.5, s s_2, l 3)
+	call $printf(l $fmtd, ..., l $s6, d %f)
+	%g =l call $fact(l 12)
+	call $printf(l $fmt, ..., l $s7, l %g)
+	%h =l loadl $cell
+	call $printf(l $fmt, ..., l $s8, l %h)
+	%n =l call $twice(l 21)
+	call $printf(l $fmt, ..., l $s9, l %n)
+	ret 0
+}

@@ -158,6 +158,9 @@ main(int argc, char **argv)
 			double tms;
 			qbemir_tier_stats(q, &nt, &tms);
 			printf(" (tiered %zu in %.2f ms)", nt, tms);
+			qbemir_prof_stats(q, &nt, &made);
+			if (nt)
+				printf(" (profile: %zu calls inlined in %zu functions)", nt, made);
 		}
 	}
 	printf("\n");

@@ -823,8 +823,63 @@ and the type definitions). Braces at depth 0 end an item, and comments and strin
 definitions plus the function's own text are parsed again, and the function is translated into a MIR module of its
 own. In that module the unit's symbols are imports of their addresses (`qbemir.mem.<addr>`); other names are imports
 by name, as in the unit. The module is linked with an interface that does nothing, then `MIR_gen` makes its code. So a
-call to another function of the unit, recursion included, is a call through that function's stub or thunk. MIR does
-not bind or inline it.
+call to another function of the unit, recursion included, is a call through that function's stub or thunk, unless
+the tier-up inlines it (below).
+
+**Profile-guided tier-up** (`tools/qbe-mir/qbeprof.c`, part of qbemir.c's translation unit). What the sljit tier
+knows when a function gets hot goes to MIR with it. `qbemir_prof_stats` (and `qbemir-run --time`) counts what it did;
+`tests/qbe-mir/tierprof.sh` tests it and `--bench` measures it.
+
+*Inlining* (`QBEMIR_TIERINLINE=N`, 24 by default, 0 for none: tiering as it was). A hot function's direct calls of its
+unit's own functions are inlined when MIR compiles it. The tier-up parses the hot function, finds the callees worth
+it, and parses it again with their text after it, two levels deep (a callee's callees). A callee is worth it when it
+has at most N IL instructions (each block counts one more), or up to 4 N when its own count says it is hot (it is
+tiered, or half of its count is used: the count is the function's, calls from anywhere and its loop iterations, so
+this is not the edge's weight). Each one is translated into the tier's module as a function of its own (`NAME
+[inlined]`), and the call becomes MIR's `inlay` instruction, which MIR's link always inlines. The copy never has code:
+`MIR_gen` is asked for the hot function only and nothing else refers to the copy. The names and sizes of a unit's
+functions are kept when it is added (0.5% more instructions for the 500-function test); a unit loaded from the cache's
+image is parsed once, at its first tier-up.
+- A hot function that calls itself has a copy too: one level of its recursion is inlined, and the copy's own calls
+  of it go through the stub.
+- A copy inlines only copies made before it, and they are made from the deepest level up, so nothing is inlined
+  into itself. The hot function grows by at most 16 N IL instructions, a copy by N.
+- Everything else goes to the import as before: the callee's address (a pointer to it is its stub, whoever takes it),
+  a call that is not inlined, and the callee's own calls.
+
+It is refused, and the call is the stub's as before, when:
+- the callee is variadic, returns an aggregate, has a parameter that is not a plain scalar (an aggregate, `env`, a
+  sub-word type), has exception tables, or reads its caller's frame (`__pathb_retaddr`, `__pathb_frameaddr`,
+  `__pathb_sp`);
+- the call is one the hot function's LSDA lists (the inlined callee's calls would be outside its call sites), as in a
+  unit MIR compiles alone;
+- the call's arguments are not the callee's parameters one for one in number and class (the IL lets a call pass a `w`
+  for an `l`, or fewer arguments; MIR's inliner moves them by position);
+- the size limits above.
+
+An exception thrown below an inlined callee unwinds the hot function's frame instead of two; a callee tiered later
+gets its own module and code, and the hot function keeps its copy. The code cache's key holds N (the TIER section's
+code differs).
+
+Measured (`tierprof.sh --bench`; the instructions of one call after the tier-ups, callgrind, in millions, since wall
+time on the shared VM moves by 20%):
+
+| kernel | sljit alone | tiered before | tiered, inlining | MIR -O2 alone |
+| --- | ---: | ---: | ---: | ---: |
+| `kdot(500)` | 5.14 | 3.09 | 3.09 | 3.09 |
+| `kmatmul(5)` | 8.49 | 5.14 | 5.14 | 5.14 |
+| `kcollatz(20)` | 20.97 | 17.30 | 17.30 | 17.30 |
+| `kfib(27)` | 10.81 | 12.71 | 8.10 | 14.30 |
+| `kinl(2000)` (a loop of two small calls) | 82.97 | 41.93 | 21.93 | 21.93 |
+| `kinlrows(2000)` (the same, a row per call) | 85.02 | 43.99 | 23.97 | 23.95 |
+| `kinl2(300)` (two levels, and a recursive callee) | 64.60 | 42.53 | 27.02 | 36.29 |
+
+`kfib` was the kernel tiering did not pay for; with one level of `fib` inlined into itself it makes a third of the
+calls for the same result (8.1 ms best of 5 for `kfib(32)`, against 14.5 ms tiered before and 14.0 ms sljit alone).
+`kinl2` beats MIR alone because MIR's own inliner does not take a recursive callee's first level. A tier-up with
+copies costs more: 0.29-0.35 ms against 0.22-0.27 ms for `fib`, 0.47-0.61 against 0.41-0.47 ms for `kinl`.
+QBE's tests at `QBEMIR_TIERUP=1`: 29 calls inlined in 14 functions (31 in 15 with every callee the rules allow,
+`QBEMIR_TIERINLINE=1000`), all 102 as expected.
 
 **Frames already running** keep running the sljit code (there is no on-stack replacement). A function called once
 whose loop got hot finishes in sljit, and only its next call runs MIR's code. sljit's code is never freed before
@@ -965,8 +1020,8 @@ rest, and frames that were already running when their function was tiered.
   which waits (0.1-1 ms for a kernel), unless `QBEMIR_TIERBG=1`; in the background one worker compiles one function at
   a time, and `qbemir_free` waits for the compile in progress. A failed tier-up (none seen) leaves the function in
   sljit. A failure inside MIR's module or link stops tiering for the context.
-- MIR's code calls a function of its unit through a register (`movabs`, `call *r`): a self-recursive function tiered
-  is no faster than sljit's (`kfib`, above), and MIR does not inline within the unit.
+- MIR's code calls a function of its unit through a register (`movabs`, `call *r`), where the tier-up does not inline
+  the call ("Profile-guided tier-up").
 
 **Next.**
 - Tiering: weigh loop iterations below calls, or add
