@@ -421,6 +421,7 @@ typedef struct MHash {
     unsigned ident : 1; /* compare_by_identity: the keys are compared by identity, not by eql? */
     unsigned idx_off : 1;
     unsigned idx32 : 1;
+    unsigned hint : 28; /* where the last lookup by the index found its key: a guess, which the next one checks (hash_index) */
   } fl;
 } MHash;
 

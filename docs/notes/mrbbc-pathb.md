@@ -2069,6 +2069,20 @@ String per call. The methods in `str_arg`'s table do not keep the argument, give
 the receiver is a String, or an Array for `join`, so for such a receiver `mrbbc_str_new_arg` gives the site's one frozen String. For any
 other receiver it makes a new one (`Array#index` and `count` call the items' `==` with the argument). A method belongs in the table only after reading its runtime code for those three things.
 
+**Hash lookups that repeat a key** (HASH_HINT, `hash_index` in `mrbrt.c`). `h.key?(k) ? h[k] : 0`, `h[k] ||= v` and a run of
+reads of one key asked the index for the same key each time, and computed its code each time. A Hash with an index keeps the
+place its last lookup found (`fl.hint`) and looks at the key there first. A key found there is the key wherever the hint came
+from, since a Hash holds a key once, so deleting, moving or adding keys resets nothing. `compare_by_identity` and Hashes below
+`HASH_INDEX_MIN` keys do not use it; a static Hash (ROM_LIT) has fewer keys and may be in read-only memory, so nothing is
+written to it. A store after a lookup that missed (`mrbbc_hash_set`) puts the key into the index with the code the lookup
+computed (`hash_index_put`); it used to be computed again at the next lookup. This is all in the runtime, so it needs no closed
+world. A slot remembered per site for a literal key was considered and left out: in the three Path B scripts nearly all literal
+keys are Symbols in Hashes of two or three keys, found at the first or second key (`mrbbc_getidx` compares them in place).
+
+**Iterators of a plain Array.** `mrbbc_it_begin` takes `each` and `map` of an Array before anything else, in a frame of its own.
+`mrbbc_enum_wrap`, which a program with an Enumerable class of its own calls before each such send, answers for an Array or a
+Hash from the header's kind.
+
 **Strings that are only appended or added** (PIECE, `piece_next` in `lower_irep`). A String that only the next instruction
 reads, to append it or add it, is not made:
 
