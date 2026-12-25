@@ -127,3 +127,13 @@ def test_bulk_decode_with_a_shared_prompt_start(K, lanes, slots, rows):
     assert model.cache[:6] == [(q, start[q], -1) for q in range(6)]  # never freed or overwritten with another text
     if lanes > 1:
         assert st["passes"] < st0["passes"]
+
+
+def test_bulk_rows_takes_the_wide_pass_for_short_texts_only(K):
+    """Sizes of bulk.txt and bulk_long.txt (prompts of 25 and 43 tokens, 8 shared) and the pass times measured on the card."""
+    choices = {64: (211, 32), 128: (325, 64)}
+    short = [[1] * 8 + [2] * (14 + i % 7) for i in range(256)]
+    long_ = [[1] * 8 + [2] * (30 + i % 11) for i in range(128)]
+    assert K.bulk_rows(short, choices, 2048, 96, 8) == 128
+    assert K.bulk_rows(long_, choices, 2048, 96, 8) == 64
+    assert K.bulk_rows(short[:8], choices, 2048, 96, 8) == 64  # too few texts to fill 128 rows
