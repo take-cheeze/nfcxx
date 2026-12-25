@@ -17,6 +17,7 @@
 # x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and a C++ compiler for tools/pathb-cg, which is built at the first
 # compile. NFCXX_QBE=PATH: another code generator with its command line, for the SSA route.
+require "digest"
 require "fileutils"
 require "open3"
 require "tmpdir"
@@ -282,20 +283,51 @@ def unit_parts
   return 0 if ENV["NFCXX_LTO_PARTITIONS"] == "0"
 
   jobs = ENV["NFCXX_LTO_JOBS"].to_i
-  if ENV["NFCXX_LTO_JOBS"].to_s.empty?
-    # (the processors this process may use, as Etc.nprocessors, which a compiled build does not have)
-    line = File.file?("/proc/self/status") ? File.read("/proc/self/status").split("\n").find { |l| l.start_with?("Cpus_allowed:") } : nil
-    line.to_s.delete_prefix("Cpus_allowed:").each_byte do |b|
-      d = b >= 97 ? b - 87 : b - 48    # (a hexadecimal digit; the commas and the tab are below "0")
-      while d > 0
-        jobs += d % 2
-        d /= 2
-      end
-    end
-  end
+  jobs = processors if ENV["NFCXX_LTO_JOBS"].to_s.empty?
   return 0 if jobs < 2
 
   ENV["NFCXX_LTO_PARTITIONS"].to_s.empty? ? [2 * jobs, 8].min : ENV["NFCXX_LTO_PARTITIONS"].to_i
+end
+
+# The processors this process may use, as Etc.nprocessors, which a compiled build does not have; 0 where it cannot be told.
+def processors
+  line = File.file?("/proc/self/status") ? File.read("/proc/self/status").split("\n").find { |l| l.start_with?("Cpus_allowed:") } : nil
+  count = 0
+  line.to_s.delete_prefix("Cpus_allowed:").each_byte do |b|
+    d = b >= 97 ? b - 87 : b - 48    # (a hexadecimal digit; the commas and the tab are below "0")
+    while d > 0
+      count += d % 2
+      d /= 2
+    end
+  end
+  count
+end
+
+# The processes the borrow checker may use (its --jobs): NFCXX_BORROWCK_JOBS, else the processors that nothing runs on now, at most
+# 4, so that a build that keeps the machine busy with compiles gets one for each check.
+def borrowck_jobs
+  given = ENV["NFCXX_BORROWCK_JOBS"].to_i
+  return given if given > 0
+  return 1 unless File.file?("/proc/loadavg")
+
+  running = File.read("/proc/loadavg").split[3].to_i   # ("2/310": the runnable tasks, this one among them)
+  [[processors - running + 1, 4].min, 1].max
+end
+
+# Where the borrow checker keeps what it found of each function (its --cache), or nil: NFCXX_BORROWCK_CACHE=DIR (0: nowhere), else
+# in the compile cache's directory when there is one. A directory for each version of the checker.
+def borrowck_cache(checker)
+  dir = ENV["NFCXX_BORROWCK_CACHE"].to_s
+  return nil if dir == "0"
+
+  dir = File.join(ENV["NFCXX_CACHE"], "borrowck") if dir.empty? && !ENV["NFCXX_CACHE"].to_s.empty?
+  return nil if dir.empty?
+
+  dir = File.join(dir, Digest::SHA256.hexdigest(File.binread(checker))[0, 16])
+  FileUtils.mkdir_p(dir)
+  dir
+rescue SystemCallError
+  nil
 end
 
 # The command of the IR passes on flat arrays (scripts/pathb-ir-flat.rb, docs/notes/pathb-ir-flat.md) for an IR of SIZE bytes: the
@@ -770,6 +802,9 @@ if borrow_gate == 1
              "--effects", File.join(ROOT, "scripts", "pathb-sqlite.effects"),
              "--emitted-only", bir]
   checker.insert(2, "--heap-use")
+  checker.insert(2, "--jobs", borrowck_jobs.to_s)
+  kept = borrowck_cache(checker[1])
+  checker.insert(2, "--cache", kept) if kept
   # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
   checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
   # A call without a contract is taken as opaque, and the rest of the function is checked. NFCXX_BORROWCK_ASSUME=0: such a function is
