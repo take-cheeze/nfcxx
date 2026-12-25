@@ -86,11 +86,13 @@ id get(id dict, const char* key) { return dict ? send(dict, "objectForKey:", obj
 unsigned long count(id array) { return array ? send<unsigned long>(array, "count") : 0; }
 id at(id array, unsigned long k) { return send(array, "objectAtIndex:", k); }
 
-// A buffer of the program: a surface, and the layout the compiler gave it, [N, C, D, H, W] with a stride in bytes for each.
+// A buffer of the program: a surface, and the layout the compiler gave it: [batch, depth, channel, height, width], the order of the axes
+// of a tensor of 5, with a stride in bytes for each.
 struct Buffer {
   id surface = nullptr;
   int64_t dims[5], strides[5];
   long symbol = 0;   // its index among the model's inputs or outputs
+  bool half = false;   // Float16 elements
 };
 
 }  // namespace
@@ -115,7 +117,7 @@ struct ANEModule::Impl {
         if (b.surface) surfaces().release(b.surface);
     objc::remove_tree(dir);
   }
-  // The live input or output `name` of the loaded model, for a tensor of `shape` with elements of 4 bytes.
+  // The live input or output `name` of the loaded model, for a tensor of `shape`: Int32, or Float32 or Float16 as the program declares it.
   Buffer buffer(id attributes, bool input, const std::string& name, const Shape& shape, DType dt) {
     Buffer b;
     const id symbols = get(get(attributes, "ANEFModelDescription"), input ? "kANEFModelInputSymbolsArrayKey" : "kANEFModelOutputSymbolsArrayKey");
@@ -128,16 +130,17 @@ struct ANEModule::Impl {
       const id e = at(list, k);
       if (objc::text(get(e, "Symbol")) != name) continue;
       auto num = [&](const char* key) { const id v = get(e, key); return v ? static_cast<int64_t>(send<long>(v, "longValue")) : 0; };
-      const char* const dim[5] = {"Batches", "Channels", "Depth", "Height", "Width"};
-      const char* const stride[4] = {"BatchStride", "PlaneStride", "DepthStride", "RowStride"};
+      const char* const dim[5] = {"Batches", "Depth", "Channels", "Height", "Width"};
+      const char* const stride[4] = {"BatchStride", "DepthStride", "PlaneStride", "RowStride"};
       int64_t n = 1, bytes = 0;
       for (int d = 0; d < 5; d++) n *= b.dims[d] = num(dim[d]);
       for (int d = 0; d < 4; d++) b.strides[d] = num(stride[d]);
-      b.strides[4] = 4;
-      for (int d = 0; d < 5; d++) bytes += (b.dims[d] - 1) * b.strides[d];
-      bytes = std::max(bytes + 4, b.dims[0] * b.strides[0]);
       const std::string type = objc::text(get(e, "Type"));
-      if (b.symbol < 0 || n != numel(shape) || num("Interleave") != 1 || type != (dt == DType::Float32 ? "Float32" : "Int32"))
+      b.half = dt != DType::Int32 && type == "Float16";
+      b.strides[4] = b.half ? 2 : 4;
+      for (int d = 0; d < 5; d++) bytes += (b.dims[d] - 1) * b.strides[d];
+      bytes = std::max(bytes + b.strides[4], b.dims[0] * b.strides[0]);
+      if (b.symbol < 0 || n != numel(shape) || num("Interleave") != 1 || (!b.half && type != (dt == DType::Float32 ? "Float32" : "Int32")))
         throw Error("ANEModule: " + name + " has a layout that is not known: " + objc::text(send(e, "description")));
       id props = dictionary();
       put(props, "IOSurfaceWidth", number(static_cast<long>(bytes)));
@@ -157,7 +160,7 @@ struct ANEModule::Impl {
     const uint32_t mode = to_surface ? 0 : 1;   // kIOSurfaceLockReadOnly
     surfaces().lock(b.surface, mode, nullptr);
     unsigned char* base = static_cast<unsigned char*>(surfaces().base(b.surface));
-    const size_t row = static_cast<size_t>(b.dims[4]) * 4;
+    const size_t row = static_cast<size_t>(b.dims[4] * b.strides[4]);
     for (int64_t n = 0; n < b.dims[0]; n++)
       for (int64_t c = 0; c < b.dims[1]; c++)
         for (int64_t d = 0; d < b.dims[2]; d++)
@@ -176,6 +179,7 @@ ANEModule::~ANEModule() = default;
 std::shared_ptr<ANEModule> ANEModule::build(const CoreMLProgram& p) {
   std::string why;
   if (!framework(&why)) throw Error("ANEModule: " + why);
+  if (!p.half) throw Error("ANEModule: the program needs Float32 or Bool inputs or outputs, rendered with CoreMLOptions::ane");
   objc::Pool pool;
   std::shared_ptr<ANEModule> m(new ANEModule());
   m->prog_ = p;
@@ -229,7 +233,8 @@ std::shared_ptr<ANEModule> ANEModule::build(const CoreMLProgram& p) {
     add(0, I.in.back());
   }
   for (size_t k = 0; k < p.outputs.size(); k++) {
-    I.out.push_back(I.buffer(attributes, false, "out" + std::to_string(k) + "@output", p.outputs[k].shape, p.outputs[k].dtype));
+    if (p.features[k] != static_cast<int>(I.out.size())) continue;   // an output given before
+    I.out.push_back(I.buffer(attributes, false, "out" + std::to_string(I.out.size()) + "@output", p.outputs[k].shape, p.outputs[k].dtype));
     add(2, I.out.back());
   }
   I.request = objc::retain(send(objc::cls("_ANERequest"), kRequest, lists[0], lists[1], lists[2], lists[3], static_cast<id>(nullptr), static_cast<id>(nullptr), number(0)));
@@ -248,8 +253,20 @@ std::vector<Array> ANEModule::run(const std::map<std::string, Array>& feeds) {
   Impl& I = *impl_;
   for (size_t k = 0; k < prog_.inputs.size(); k++) {
     Array a = feed_of(feeds, prog_.inputs[k], "ANEModule");
-    if (a.dtype == DType::Bool) a.dtype = DType::Int32;
+    if (a.dtype == DType::Bool) {
+      a.dtype = I.in[k].half ? DType::Float32 : DType::Int32;
+      if (I.in[k].half)
+        for (Scalar& v : a.data) v = Scalar::from_double(DType::Float32, v.i ? 1 : 0);
+    }
     std::vector<unsigned char> raw = raw_of(a);
+    if (I.in[k].half) {   // in place: the halves are behind the floats
+      for (size_t j = 0; j < a.data.size(); j++) {
+        float f;
+        std::memcpy(&f, raw.data() + 4 * j, 4);
+        const uint16_t h = half_of(f);
+        std::memcpy(raw.data() + 2 * j, &h, 2);
+      }
+    }
     Impl::copy(I.in[k], raw.data(), true);
   }
   evaluate();
@@ -257,12 +274,20 @@ std::vector<Array> ANEModule::run(const std::map<std::string, Array>& feeds) {
   std::vector<Array> out;
   for (size_t k = 0; k < prog_.outputs.size(); k++) {
     const COutput& o = prog_.outputs[k];
+    const Buffer& from = I.out[static_cast<size_t>(prog_.features[k])];
     std::vector<unsigned char> raw(static_cast<size_t>(numel(o.shape)) * 4);
-    Impl::copy(I.out[k], raw.data(), false);
-    Array a = array_of(o.dtype == DType::Bool ? DType::Int32 : o.dtype, o.shape, raw.data());
+    Impl::copy(from, raw.data(), false);
+    if (from.half)
+      for (size_t j = raw.size() / 4; j-- > 0;) {
+        uint16_t h;
+        std::memcpy(&h, raw.data() + 2 * j, 2);
+        const float f = float_of_half(h);
+        std::memcpy(raw.data() + 4 * j, &f, 4);
+      }
+    Array a = array_of(from.half ? DType::Float32 : o.dtype == DType::Bool ? DType::Int32 : o.dtype, o.shape, raw.data());
     if (o.dtype == DType::Bool) {
       a.dtype = DType::Bool;
-      for (Scalar& v : a.data) v = Scalar::from_int(DType::Bool, v.i);
+      for (Scalar& v : a.data) v = Scalar::from_int(DType::Bool, from.half ? v.f != 0 : v.i != 0);
     }
     out.push_back(std::move(a));
   }

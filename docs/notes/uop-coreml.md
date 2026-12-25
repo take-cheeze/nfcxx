@@ -30,6 +30,13 @@ generates a program that Core ML compiles for the ANE, and **Core ML decides, pe
   where an operation needs the elements.
 - A `ReduceSum` of a `Mul` becomes a `matmul` when every summed axis is in both operands: the axes both have are batch axes, those
   one has are rows or columns.
+- **Products with large weights are split** (Float16 programs). The ANE of an M4 reads weights at some 60 GB/s, but at 23 GB/s when
+  their size is within 256 KB of a multiple of 16 MB (2048 x 4096, 4096 x 4096; 3072 x 4096 is not). With up to 128 rows that is
+  what the product takes, so such weights go in two parts of other sizes, by columns. With more rows it makes no difference.
+- **A sum over 8192 elements or more is a sum of products** of 4096: the ANE's compiler refuses many of the long ones (128 x 8192 by
+  8192 x 128), and Core ML then runs them on the CPU.
+- Chains of transposes and reshapes are one of each at most, and operations nothing uses are not written. This saves no time (Apple's
+  compiler does it too), but it avoids a bug, below.
 - Weights are blobs in `weights/weight.bin`, in Float16.
 - Rendered: Float32, Int32, Bool, up to 5 dimensions. Refused with `Error`: Int8, Int64, Float64; integer division, shifts and bit
   operations; `Acosh`, `Asinh`, `Atan2`, `Expm1`, `Log1p`; Bool reductions; a graph without an input.
@@ -39,7 +46,7 @@ generates a program that Core ML compiles for the ANE, and **Core ML decides, pe
 ## Results against the interpreter
 
 - Float16: 11 bits, infinity above 65504. The tests allow 1e-2.
-- `atan` on the ANE is coarser: up to 0.024 off.
+- `atan` on the ANE is coarser: up to 0.03 off. `CoreMLOptions::ane` has its own.
 - `Max` and `ReduceMax` over a NaN are unspecified. The interpreter skips NaN; Core ML returns NaN, or -65504 from `reduce_max`.
 - Int32 overflow is unspecified: Core ML on the CPU wraps on macOS 26, as the interpreter does, and saturates on macOS 15.
 - **`less` with a constant on the left is wrong on the ANE** (macOS 26.5, M4): `less(0, y)` gives `less(y, 0)`. The CPU and the GPU
@@ -49,35 +56,68 @@ generates a program that Core ML compiles for the ANE, and **Core ML decides, pe
 - The ANE rounds ties away from zero (`round(2.5)` is 3; the interpreter gives 2), and turns a NaN into an infinity. Seen with
   `ANEModule`, where every operation is on the ANE; expect it of Core ML too for what it places there.
 
+### Bugs of the ANE's compiler (macOS 26.5, M4)
+
+Found by comparing random programs on `ANEModule` with the interpreter. Core ML gives its ANE programs to the same compiler, so
+expect them there too (not tested).
+
+- **Several reductions: one can get another's values.** Of random programs with 4 to 7 different reductions 7% were wrong, and 25% of
+  those that return one of four reductions twice; not seen with fewer than four. A program is wrong in every run or in none. Worked
+  around: in Float16 a sum is written -sum(-x) and a maximum -min(-x), which are exact and cost some 12% in a program of reductions
+  only; and a value that several outputs have is one output of the program, which the module copies. Not worked around: with Float32
+  inputs and outputs (without `CoreMLOptions::ane`), 3 of 4500 random programs still had it. With `ane` none of some 15000 had.
+  Not cures: the order of the operations, other shapes for the reduction, one buffer for several outputs.
+- Some programs that compute `v = x + 0.5 * x`, then a function of `v * v`, are refused (an `Error`, no wrong values).
+- A `reshape` to 5 axes and one back to 4 can swap two axes. The renderer writes one reshape.
+- `log(x + 1)` is 0 from x = 32767 on, though `log(x)` is right. `Log1p` below does not use it there.
+
 ## Without Core ML (experimental)
 
 `ANEModule` (`lib/uop/nfcuop_ane.hpp`) gives the same program to the ANE's compiler through macOS's private
 `AppleNeuralEngine.framework`. Nothing uses it unless asked:
 
 ```cpp
+o.ane = true;                                                          // written for the ANE alone
 auto m = nfcuop::ANEModule::build(nfcuop::render_coreml({root}, o));   // Error unless all of it can run on the ANE
 ```
+
+`ANEModule` needs `CoreMLOptions::ane`, and `CoreMLModule` refuses it:
+
+- Inputs and outputs are Float16 in the buffers (Float32 in the `Array`s), so the ANE does not cast them.
+- Bool inputs and outputs, and `And`, `Or`, `Xor` of Bools, which the ANE refuses, go through Float16.
+- What the ANE lacks is composed of what it has: `Tan`, `Asin`, `Acos`, `Atan2`, `Sinh`, `Cosh`, `Asinh`, `Acosh`, `Atanh`, `Expm1`,
+  `Log1p`; also `Atan`, for precision. The largest error over their domains is 0.005 for `Sinh`, `Cosh` and `Expm1` (0.008 for `Cosh`
+  above 11) and 0.002 for the others, relative where the value is above 1.
+- Int32 inputs and outputs are still refused.
 
 - **Unsupported.** Apple documents none of it, may change it in any update, and refuses programs with private frameworks in the App
   Store. The classes and methods are looked up at run time; if one is missing, `ane_available` is false. Only run on macOS 26.5, M4.
 - It is not a lower-level language. The input is MIL text (`CoreMLProgram::text`), and Apple's compiler still chooses tiling,
   scheduling and memory. The register-level format under it is undocumented, and is not used here.
-- What it gives: the whole program is on the ANE, small graphs too, or `build` throws; and a call costs less. Refused on the ANE:
-  Int32 and Bool inputs and outputs, `Acos`, `Asin`, `Atanh`, `Cosh`, `Sinh`, `Tan`. The results are bit for bit Core ML's where
-  Core ML uses the ANE (the matmuls below).
+- What it gives: the whole program is on the ANE, small graphs too, or `build` throws; and a call costs less. The results are bit for
+  bit Core ML's where Core ML uses the ANE (the matmuls below). The ANE's compiler refuses Bool inputs and outputs, `Acos`, `Asin`,
+  `Atanh`, `Cosh`, `Sinh` and `Tan`, which `ane` avoids.
 - How: `_ANEInMemoryModelDescriptor` with the text and the weights; `model.mil` and `weights/weight.bin` written to the model's
   `localModelPath`, without which the compiler only answers `InvalidMILProgram`; compile, load; one IOSurface per input and output,
   laid out as `modelAttributes` says (rows are padded); `_ANERequest`; evaluate. The sequence is from the reverse engineering in
   [maderix/ANE](https://github.com/maderix/ANE).
 - Multi-input programs work. 150 modules built in one process work too.
 
-| `x @ w`, N | `ANEModule` | Core ML |
-| --- | --- | --- |
-| 512 | 0.11 ms | 0.17 ms |
-| 1024 | 0.32 ms | 0.43 ms |
-| 2048 | 1.55 ms (11.1 TFLOPS) | 1.90 ms |
+| `x @ w`, w constant | `ANEModule`, `ane` | Core ML | without the split: `ANEModule` | Core ML |
+| --- | --- | --- | --- | --- |
+| 512 x 512 x 512 | 0.08 ms | 0.14 ms | | |
+| 1024 x 1024 x 1024 | 0.28 ms | 0.39 ms | | |
+| 2048 x 2048 x 2048 | 1.39 ms (12.4 TFLOPS) | 1.86 ms | | |
+| 1 x 4096 x 4096 | 0.61 ms | 0.5 to 0.8 ms | 1.33 ms | 1.32 ms |
+| 32 x 2048 x 4096 | 0.38 ms | 0.38 ms | 0.73 ms | 0.80 ms |
+| 128 x 4096 x 4096 | 0.66 ms | 0.75 ms | 1.47 ms | 1.57 ms |
+| 128 x 8192 x 1024 | 0.43 ms | 0.65 ms | refused | 14.2 ms |
 
 (Evaluation only; Core ML's time includes its handling of the arrays.)
+
+Tried, and not faster on an M4: a 1 x 1 `conv` instead of the `matmul` (in 5 layouts), splitting by rows, more parts than two, and
+`transpose_y`. Not done: Int8 weights, which take another 40% off the products that wait for their weights (4096 x 4096: 0.61 to
+0.37 ms), with an error of 1% on random weights.
 
 ## Measured (Apple M4, macOS 26.5)
 

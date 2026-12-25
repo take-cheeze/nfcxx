@@ -13,12 +13,12 @@
 // Float32 nodes are computed in Float16, which is what the ANE computes in (CoreMLOptions::fp16 = false keeps Float32, and the CPU
 // or the GPU then runs the program). So values are rounded to 11 bits, a value above 65504 is infinite and one below 6e-8 is
 // zero: the results are the interpreter's within Float16's error only.
-// The ANE's own functions can be coarser (Atan: 0.03), its Round takes ties away from zero, and it turns a NaN into an infinity. A Max or ReduceMax over a NaN is unspecified (the interpreter skips NaN), and so
-// is Int32 overflow (macOS 15 saturates).
+// The ANE's own functions can be coarser (Atan: 0.03), its Round takes ties away from zero, and it turns a NaN into an infinity. A Max
+// or ReduceMax over a NaN is unspecified (the interpreter skips NaN), and so is Int32 overflow (macOS 15 saturates).
 //
 // Float32, Int32 and Bool, at most 5 dimensions. A ReduceSum of a product is a matmul operation when each operand has the axes for
 // one. Refused (Error): the other dtypes, integer division, shifts and bit operations, Acosh, Asinh, Atan2, Expm1 and Log1p, a
-// graph with no input. Static shapes only. See docs/notes/uop-coreml.md.
+// graph with no input. (CoreMLOptions::ane has the functions.) Static shapes only. See docs/notes/uop-coreml.md.
 #pragma once
 #include <map>
 #include <memory>
@@ -32,6 +32,10 @@ namespace nfcuop {
 
 struct CoreMLOptions {
   bool fp16 = true;
+  // For ANEModule (nfcuop_ane.hpp), where all of the program must run on the ANE: Float16 inputs and outputs (also for Bools), and
+  // what the ANE has no operation for, or only a coarse one, written with operations it has: Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh,
+  // Asinh, Acosh, Atanh, Expm1, Log1p, and the logic of Bools. Implies fp16.
+  bool ane = false;
   std::map<std::string, Array> weights;   // Vars by name whose values are constants of the model (Float32 ones in weight.bin)
 };
 
@@ -40,7 +44,9 @@ struct CoreMLProgram {
   std::string weights;             // weights/weight.bin, "" for none
   std::string text;                // the same program as MIL text, what CoreMLModule's compiled model holds (ANEModule compiles it)
   std::vector<CInput> inputs;      // sorted by name, without the weights; feature in<k>
-  std::vector<COutput> outputs;    // feature out<k>
+  std::vector<COutput> outputs;
+  std::vector<int> features;       // output k is the feature out<features[k]>, which has the shape of the first output it is
+  bool half = false;               // Float16 features (CoreMLOptions::ane)
   int operations = 0;
   int matmuls = 0;
 };

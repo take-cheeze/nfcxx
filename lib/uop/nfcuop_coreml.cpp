@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -69,6 +70,8 @@ Shape ms(const Shape& s) { return s.empty() ? Shape{1} : s; }   // Core ML's arr
 struct Lit {
   Pb pb;
   std::string s;
+  std::vector<std::string> refs = {};   // the values it names
+  bool list = false;   // pb is a whole argument, of several values
 };
 
 std::string mil_type(MilType t, const Shape& shape) { return std::string("tensor<") + mil_name(t) + ", " + to_string(shape) + ">"; }
@@ -103,7 +106,7 @@ std::string mil_elements(const Shape& shape, const std::vector<std::string>& e) 
 
 class Renderer {
  public:
-  explicit Renderer(const CoreMLOptions& o) : opt_(o), fl_(o.fp16 ? kF16 : kF32) {}
+  explicit Renderer(const CoreMLOptions& o) : opt_(o), fl_(o.fp16 || o.ane ? kF16 : kF32) {}
 
   CoreMLProgram run(const std::vector<const UOp*>& roots) {
     if (roots.empty()) throw Error("render_coreml: no outputs");
@@ -126,26 +129,33 @@ class Renderer {
       const std::string f = "in" + std::to_string(prog_.inputs.size());
       const Shape s = ms(u->shape);
       if (s.size() > 5) refuse(u, "an input of more than 5 dimensions");
-      const MilType t = u->dtype == DType::Float32 ? kF32 : kI32;   // features are Float32 or Int32 (a Bool is an Int32)
+      const MilType t = edge(u->dtype);
       desc.m(1, feature(f, s, t));
       fn.m(1, Pb().s(1, f).m(2, tensor_type(t, s)));
       params += (params.empty() ? "" : ", ") + mil_type(t, s) + " " + f;
       prog_.inputs.push_back(CInput{name, u->dtype, u->shape, {}, {}});
       vals_[u] = convert(Val{f, s, t}, mil(u));
+      prog_.half |= t == kF16;
     }
     if (prog_.inputs.empty()) throw Error("render_coreml: a Core ML model needs an input");
     Pb block;
     std::vector<std::string> outs;
+    std::map<std::string, int> given;   // a value that several outputs have is one feature: twice in a program, the ANE's compiler mixes it up
     for (const UOp* r : roots) {
       const std::string f = "out" + std::to_string(outs.size());
       Val v = full(value(r), ms(r->shape));
-      const MilType t = r->dtype == DType::Float32 ? kF32 : kI32;
+      const MilType t = edge(r->dtype);
+      prog_.outputs.push_back(COutput{r->dtype, r->shape, {}, {}});
+      const auto [same, fresh] = given.insert({elements_of(v) + mil_name(t), static_cast<int>(outs.size())});
+      prog_.features.push_back(same->second);
+      if (!fresh) continue;
+      prog_.half |= t == kF16;
       if (v.t != t) op("cast", {{"x", ref(v)}, {"dtype", text(mil_name(t))}}, v.shape, t, f);
       else op("identity", {{"x", ref(v)}}, v.shape, t, f);
       desc.m(10, feature(f, v.shape, t));
       outs.push_back(f);
-      prog_.outputs.push_back(COutput{r->dtype, r->shape, {}, {}});
     }
+    emit(outs);
     for (const std::string& f : outs) {
       block.s(2, f);
       results += (results.empty() ? "" : ", ") + f;
@@ -180,6 +190,25 @@ class Renderer {
   CoreMLProgram prog_;
   Pb ops_;
   int next_ = 0;
+  // An operation. They are written at the end, without those whose results nothing uses.
+  struct Node {
+    std::string type;
+    Args args;
+    Shape shape;
+    MilType t;
+    std::string out;
+    Lit val;
+    bool has_val;
+    std::function<std::string()> blob;   // the elements of a constant in weight.bin
+  };
+  std::vector<Node> nodes_;
+  // What transposes and reshapes made of another tensor: its axes longer than 1 are the base's axes `order`, in that order. So a
+  // chain of them is one transpose at most.
+  struct View { Val base; std::vector<size_t> order; };
+  std::unordered_map<std::string, View> views_;
+  std::unordered_map<std::string, Val> source_;   // what a reshape reshaped
+  std::map<std::string, Val> made_;   // the views there are, by base, order and shape
+  std::unordered_map<std::string, const Array*> data_;   // the Float32 weights
   std::unordered_map<const UOp*, Val> vals_;
   std::unordered_map<const UOp*, bool> constant_;
   std::string weights_ = std::string(64, '\0');
@@ -198,10 +227,16 @@ class Renderer {
     }
   }
 
+  // The type of an input or output: Float32, or Int32 (also for a Bool). For the ANE alone Float16, which needs no cast.
+  MilType edge(DType d) const {
+    if (opt_.ane && d != DType::Int32) return kF16;
+    return d == DType::Float32 ? kF32 : kI32;
+  }
+
   static Pb feature(const std::string& name, const Shape& s, MilType t) {   // a FeatureDescription of a multi-array
     std::string dims;
     for (int64_t d : s) { Pb v; v.varint(static_cast<uint64_t>(d)); dims += v.b; }
-    return Pb().s(1, name).m(3, Pb().m(5, Pb().s(1, dims).i(2, t == kF32 ? 65568 : 131104)));
+    return Pb().s(1, name).m(3, Pb().m(5, Pb().s(1, dims).i(2, t == kF32 ? 65568 : t == kF16 ? 65552 : 131104)));
   }
 
   // ---- values of parameters ----
@@ -210,7 +245,18 @@ class Renderer {
     return {Pb().m(2, tensor_type(t, shape)).m(3, Pb().m(1, tensor)), mil_type(t, shape) + "(" + elements + ")"};
   }
   static Lit bound(const Lit& value) { return {Pb().m(2, value.pb), value.s}; }
-  static Lit ref(const Val& v) { return {Pb().s(1, v.name), v.name}; }
+  static Lit ref(const Val& v) { return {Pb().s(1, v.name), v.name, {v.name}}; }
+  static Lit refs(const std::vector<Val>& vs) {
+    Lit l;
+    l.list = true;
+    for (const Val& v : vs) {
+      l.pb.m(1, ref(v).pb);
+      l.s += (l.s.empty() ? "(" : ", ") + v.name;
+      l.refs.push_back(v.name);
+    }
+    l.s += ")";
+    return l;
+  }
   static Lit string(const std::string& s) { return immediate(kString, {}, Pb().m(4, Pb().s(1, s)), "\"" + s + "\""); }
   static Lit text(const std::string& s) { return bound(string(s)); }
   static Lit flag(bool b) { return bound(immediate(kBool, {}, Pb().m(3, Pb().s(1, std::string(1, b ? 1 : 0))), b ? "true" : "false")); }
@@ -234,32 +280,122 @@ class Renderer {
   Val op(const std::string& type, const Args& args, const Shape& shape, MilType t, std::string out = "", const Lit* val = nullptr) {
     if (shape.size() > 5) throw Error("render_coreml: " + type + " of " + to_string(shape) + ": Core ML's operations take at most 5 dimensions");
     if (out.empty()) out = "v" + std::to_string(next_++);
+    nodes_.push_back(Node{type, args, shape, t, out, val ? *val : Lit{}, val != nullptr, {}});
+    return Val{out, shape, t};
+  }
+  void emit(const std::vector<std::string>& outs) {
+    std::set<std::string> used(outs.begin(), outs.end());
+    std::vector<bool> live(nodes_.size());
+    for (size_t k = nodes_.size(); k-- > 0;) {
+      if (!used.count(nodes_[k].out)) continue;
+      live[k] = true;
+      for (const auto& a : nodes_[k].args) used.insert(a.second.refs.begin(), a.second.refs.end());
+    }
+    for (size_t k = 0; k < nodes_.size(); k++)
+      if (live[k]) write(nodes_[k]);
+  }
+  void write(Node& n) {
+    if (n.blob) {
+      n.val = blob(n.t, n.shape, n.blob());
+      n.has_val = true;
+    }
     Pb o;
-    o.s(1, type);
+    o.s(1, n.type);
     std::string params;
-    for (const auto& a : args) {
-      o.entry(2, a.first, Pb().m(1, a.second.pb));
+    for (const auto& a : n.args) {
+      o.entry(2, a.first, a.second.list ? a.second.pb : Pb().m(1, a.second.pb));
       params += (params.empty() ? "" : ", ") + a.first + " = " + a.second.s;
     }
-    o.m(3, Pb().s(1, out).m(2, tensor_type(t, shape)));
-    o.entry(5, "name", string(out).pb);
-    if (val) o.entry(5, "val", val->pb);
+    o.m(3, Pb().s(1, n.out).m(2, tensor_type(n.t, n.shape)));
+    o.entry(5, "name", string(n.out).pb);
+    if (n.has_val) o.entry(5, "val", n.val.pb);
     ops_.m(3, o);
     prog_.operations++;
-    prog_.text += "        " + mil_type(t, shape) + " " + out + " = " + type + "(" + params + ")[name = " + string(out).s + (val ? ", val = " + val->s : "") + "];\n";
-    return Val{out, shape, t};
+    prog_.matmuls += n.type == "matmul";
+    prog_.text += "        " + mil_type(n.t, n.shape) + " " + n.out + " = " + n.type + "(" + params + ")[name = " + string(n.out).s + (n.has_val ? ", val = " + n.val.s : "") + "];\n";
   }
   Val constant(MilType t, const Shape& shape, double v) {
     const Lit val = number(t, shape, v);
     return op("const", {}, shape, t, "", &val);
   }
-  Val convert(const Val& v, MilType t) { return v.t == t ? v : op("cast", {{"x", ref(v)}, {"dtype", text(mil_name(t))}}, v.shape, t); }
-  Val reshape(const Val& v, const Shape& s) { return v.shape == s ? v : op("reshape", {{"x", ref(v)}, {"shape", ints(s)}}, s, v.t); }
+  Val convert(const Val& v, MilType t) {
+    if (t == kBool && v.t == kF16) return above(v, 0.5);
+    return v.t == t ? v : op("cast", {{"x", ref(v)}, {"dtype", text(mil_name(t))}}, v.shape, t);
+  }
+  static std::vector<size_t> long_axes(const Shape& s) {
+    std::vector<size_t> r;
+    for (size_t k = 0; k < s.size(); k++) if (s[k] > 1) r.push_back(k);
+    return r;
+  }
+  View view(const Val& v) const {
+    const auto it = views_.find(v.name);
+    return it != views_.end() ? it->second : View{v, long_axes(v.shape)};
+  }
+  Val as(const View& w, const Shape& s) {   // the base's axes w.order at s's axes longer than 1
+    const Val& b = w.base;
+    std::string key = b.name + to_string(s);
+    for (size_t k : w.order) key += "," + std::to_string(k);
+    const auto it = made_.find(key);
+    if (it != made_.end()) return it->second;
+    Val r = b;
+    if (std::is_sorted(w.order.begin(), w.order.end())) {
+      if (b.shape != s) return made_[key] = regroup(b, s, &w);
+    } else {
+      Shape perm, to;
+      std::vector<size_t> ones;
+      for (size_t k = 0; k < b.shape.size(); k++) if (b.shape[k] == 1) ones.push_back(k);
+      size_t next = 0, one = 0;
+      if (s.size() == b.shape.size())
+        for (int64_t d : s) perm.push_back(static_cast<int64_t>(d > 1 ? w.order[next++] : ones[one++]));
+      else {
+        for (size_t k : w.order) perm.push_back(static_cast<int64_t>(k));
+        for (size_t k : ones) perm.push_back(static_cast<int64_t>(k));
+      }
+      for (int64_t k : perm) to.push_back(b.shape[static_cast<size_t>(k)]);
+      r = op("transpose", {{"x", ref(b)}, {"perm", ints(perm)}}, to, b.t);
+      views_[r.name] = w;
+      if (to != s) r = op("reshape", {{"x", ref(r)}, {"shape", ints(s)}}, s, b.t);
+    }
+    if (r.name != b.name) views_[r.name] = w;
+    return made_[key] = r;
+  }
+  Val reshape(const Val& v, const Shape& s) {
+    if (v.shape == s) return v;
+    const View w = view(v);
+    const std::vector<size_t> a = long_axes(v.shape), b = long_axes(s);
+    bool same = a.size() == b.size();
+    for (size_t k = 0; same && k < a.size(); k++) same = v.shape[a[k]] == s[b[k]];
+    if (same) return as(w, s);
+    return regroup(std::is_sorted(w.order.begin(), w.order.end()) ? w.base : v, s, nullptr);
+  }
+  // The name of the tensor that has v's elements in v's order.
+  std::string elements_of(const Val& v) const {
+    const View w = view(v);
+    const std::string& name = std::is_sorted(w.order.begin(), w.order.end()) ? w.base.name : v.name;
+    const auto it = source_.find(name);
+    return it != source_.end() ? it->second.name : name;
+  }
+  // One reshape for a chain of them. (By way of 5 axes and back, the ANE's compiler on macOS 26 can swap two axes.)
+  Val regroup(const Val& v, const Shape& s, const View* w) {
+    const auto it = source_.find(v.name);
+    const Val from = it != source_.end() ? it->second : v;
+    if (from.shape == s) return from;
+    const Val r = op("reshape", {{"x", ref(from)}, {"shape", ints(s)}}, s, v.t);
+    source_[r.name] = from;
+    if (w) views_[r.name] = *w;
+    return r;
+  }
   Val transpose(const Val& v, const Shape& perm) {
+    const View w = view(v);
+    const std::vector<size_t> a = long_axes(v.shape);
+    View to{w.base, {}};
     Shape s;
-    bool same = true;
-    for (size_t k = 0; k < perm.size(); k++) { s.push_back(v.shape[static_cast<size_t>(perm[k])]); same &= perm[k] == static_cast<int64_t>(k); }
-    return same ? v : op("transpose", {{"x", ref(v)}, {"perm", ints(perm)}}, s, v.t);
+    for (int64_t p : perm) {
+      const size_t k = static_cast<size_t>(p);
+      s.push_back(v.shape[k]);
+      if (v.shape[k] > 1) to.order.push_back(w.order[static_cast<size_t>(std::find(a.begin(), a.end(), k) - a.begin())]);
+    }
+    return as(to, s);
   }
   // v with its broadcast axes written out up to `s`
   Val full(const Val& v, const Shape& s) {
@@ -282,36 +418,47 @@ class Renderer {
     const MilType t = mil(u);
     const Shape s = ms(u->shape);
     const size_t n = a.data.size();
-    Lit val;
-    if (t == kF16 || t == kF32) {   // a blob: 64 bytes that describe it, then its data, both at multiples of 64
-      std::string data;
-      if (t == kF16) {
-        std::vector<uint16_t> h(n);
-        for (size_t k = 0; k < n; k++) h[k] = half_of(static_cast<float>(a.data[k].f));
-        data = packed(h);
-      } else {
-        std::vector<float> h(n);
-        for (size_t k = 0; k < n; k++) h[k] = static_cast<float>(a.data[k].f);
-        data = packed(h);
-      }
-      const uint64_t at = weights_.size();
-      struct { uint32_t sentinel, type; uint64_t bytes, offset, reserved[5]; } meta = {0xDEADBEEFu, t == kF16 ? 1u : 2u, data.size(), at + 64, {}};
-      weights_.append(reinterpret_cast<const char*>(&meta), 64);
-      weights_ += data;
-      weights_.resize((weights_.size() + 63) / 64 * 64, '\0');
-      blobs_++;
-      val.pb.m(2, tensor_type(t, s)).m(5, Pb().s(1, kWeights).i(2, static_cast<int64_t>(at)));
-      val.s = mil_type(t, s) + "(BLOBFILE(path = " + string(kWeights).s + ", offset = tensor<uint64, []>(" + std::to_string(at) + ")))";
-    } else {
-      Pb d;
-      std::vector<std::string> e;
-      for (size_t k = 0; k < n; k++) {
-        d.varint(static_cast<uint64_t>(a.data[k].i));
-        e.push_back(mil_number(t, static_cast<double>(a.data[k].i)));
-      }
-      val = immediate(t, s, Pb().m(t == kBool ? 3 : 2, Pb().s(1, d.b)), mil_elements(s, e));
+    if (t == kF16 || t == kF32) {
+      vals_[u] = elements(s, t, [&a, n, t] {
+        return floats(t, n, [&a](size_t k) { return a.data[k].f; });
+      });
+      data_[vals_[u].name] = &a;
+      return;
     }
+    Pb d;
+    std::vector<std::string> e;
+    for (size_t k = 0; k < n; k++) {
+      d.varint(static_cast<uint64_t>(a.data[k].i));
+      e.push_back(mil_number(t, static_cast<double>(a.data[k].i)));
+    }
+    const Lit val = immediate(t, s, Pb().m(t == kBool ? 3 : 2, Pb().s(1, d.b)), mil_elements(s, e));
     vals_[u] = op("const", {}, s, t, "", &val);
+  }
+  Val elements(const Shape& s, MilType t, std::function<std::string()> blob) {   // a constant in weight.bin
+    const Val v = op("const", {}, s, t);
+    nodes_.back().blob = std::move(blob);
+    return v;
+  }
+  template <typename F>
+  static std::string floats(MilType t, size_t n, F at) {
+    if (t == kF16) {
+      std::vector<uint16_t> h(n);
+      for (size_t k = 0; k < n; k++) h[k] = half_of(static_cast<float>(at(k)));
+      return packed(h);
+    }
+    std::vector<float> h(n);
+    for (size_t k = 0; k < n; k++) h[k] = static_cast<float>(at(k));
+    return packed(h);
+  }
+  Lit blob(MilType t, const Shape& s, const std::string& data) {   // 64 bytes that describe it, then its data, both at multiples of 64
+    const uint64_t at = weights_.size();
+    struct { uint32_t sentinel, type; uint64_t bytes, offset, reserved[5]; } meta = {0xDEADBEEFu, t == kF16 ? 1u : 2u, data.size(), at + 64, {}};
+    weights_.append(reinterpret_cast<const char*>(&meta), 64);
+    weights_ += data;
+    weights_.resize((weights_.size() + 63) / 64 * 64, '\0');
+    blobs_++;
+    return {Pb().m(2, tensor_type(t, s)).m(5, Pb().s(1, kWeights).i(2, static_cast<int64_t>(at))),
+            mil_type(t, s) + "(BLOBFILE(path = " + string(kWeights).s + ", offset = tensor<uint64, []>(" + std::to_string(at) + ")))"};
   }
 
   // Whether a node's value is known when the model compiles: it reads no input.
@@ -321,6 +468,90 @@ class Renderer {
     bool c = u->op != Op::Var || opt_.weights.count(u->name) != 0;
     for (const UOp* s : u->src) c = c && is_constant(s);
     return constant_[u] = c;
+  }
+
+  // ---- what the ANE has no operation for (CoreMLOptions::ane) ----
+  // Written with operations it has, to about Float16's precision.
+  Val like(const Val& v, double c) { return constant(v.t, Shape(v.shape.size(), 1), c); }
+  Val plus(const Val& a, double c) { return binary("add", a, like(a, c), a.t); }
+  Val minus(double c, const Val& a) { return binary("sub", like(a, c), a, a.t); }
+  Val add(const Val& a, const Val& b) { return binary("add", a, b, a.t); }
+  Val mul(const Val& a, const Val& b) { return binary("mul", a, b, a.t); }
+  Val div(const Val& a, const Val& b) { return binary("real_div", a, b, a.t); }
+  Val above(const Val& a, double c) { return binary("greater", a, like(a, c), kBool); }
+  Val below(const Val& a, double c) { return binary("less", a, like(a, c), kBool); }
+  Val pick(const Val& c, const Val& x, const Val& y) {
+    Shape s = c.shape;
+    for (size_t k = 0; k < s.size(); k++) s[k] = std::max({s[k], x.shape[k], y.shape[k]});
+    return op("select", {{"cond", ref(full(c, s))}, {"a", ref(full(x, s))}, {"b", ref(full(y, s))}}, s, x.t);
+  }
+  Val signed_as(const Val& r, const Val& x) { return pick(below(x, 0), times(r, -1), r); }   // r >= 0 with the sign of x
+  Val poly(const Val& x, const std::vector<double>& c) {   // c[0] + c[1] x + ...
+    Val r = plus(times(x, c.back()), c[c.size() - 2]);
+    for (size_t k = c.size() - 2; k-- > 0;) r = plus(mul(r, x), c[k]);
+    return r;
+  }
+  Val log(const Val& x) { return op("log", {{"x", ref(x)}, {"epsilon", bound(number(x.t, {}, 0))}}, x.shape, x.t); }
+  Val atan2(const Val& y, const Val& x, bool right) {   // right: x is never below 0
+    const Val ay = unary("abs", y), ax = right ? x : unary("abs", x);
+    const Val hi = binary("maximum", ay, ax, y.t), lo = binary("minimum", ay, ax, y.t);
+    const Val t = div(lo, pick(above(hi, 0), hi, like(hi, 1)));
+    Val r = mul(t, poly(mul(t, t), {0.99997726, -0.33262347, 0.19354346, -0.11643287, 0.05265332, -0.01172120}));   // on [0, 1]
+    r = pick(binary("greater", ay, ax, kBool), minus(M_PI / 2, r), r);
+    if (!right) r = pick(below(x, 0), minus(M_PI, r), r);
+    return signed_as(r, y);
+  }
+  Val log1p(const Val& x) {   // a series near 0
+    const Val s = mul(x, poly(x, {1, -1. / 2, 1. / 3, -1. / 4, 1. / 5, -1. / 6, 1. / 7, -1. / 8}));
+    return pick(below(unary("abs", x), 0.3), s, pick(above(x, 1000), log(x), log(plus(x, 1))));   // (the ANE gives log(x + 1) = 0 from 32767)
+  }
+  Val expm1(const Val& x) {
+    const Val s = mul(x, poly(x, {1, 1. / 2, 1. / 6, 1. / 24, 1. / 120, 1. / 720}));
+    return pick(below(unary("abs", x), 0.7), s, plus(unary("exp", x), -1));
+  }
+  Val half_exp(const Val& x) {   // exp(x) / 2, also where exp(x) is above 65504
+    const Val e = unary("exp", times(x, 0.5));
+    return mul(times(e, 0.5), e);
+  }
+  bool composed(const UOp* u, Val* out) {
+    if (!opt_.ane || u->dtype != DType::Float32) return false;
+    auto X = [&](size_t k = 0) { return value(u->src[k]); };
+    switch (u->op) {
+      case Op::Tan: { const Val x = X(); *out = div(unary("sin", x), unary("cos", x)); return true; }
+      case Op::Atan: { const Val x = X(); *out = atan2(x, like(x, 1), true); return true; }   // (the ANE's atan is up to 0.03 off)
+      case Op::Atan2: { const Val y = X(), x = X(1); *out = atan2(y, x, false); return true; }
+      case Op::Asin: { const Val x = X(); *out = atan2(x, unary("sqrt", mul(minus(1, x), plus(x, 1))), true); return true; }
+      case Op::Acos: { const Val x = X(); *out = times(atan2(unary("sqrt", minus(1, x)), unary("sqrt", plus(x, 1)), true), 2); return true; }
+      case Op::Cosh: { const Val x = X(); *out = add(half_exp(x), half_exp(times(x, -1))); return true; }
+      case Op::Sinh: {   // (e + e / (e + 1)) / 2 with e = exp(|x|) - 1
+        const Val x = X(), a = unary("abs", x), e = expm1(a);
+        const Val small = times(add(e, div(e, plus(e, 1))), 0.5);
+        *out = signed_as(pick(above(a, 5), half_exp(a), small), x);
+        return true;
+      }
+      case Op::Asinh: {
+        const Val x = X(), a = unary("abs", x);
+        const Val small = log1p(add(a, div(mul(a, a), plus(unary("sqrt", plus(mul(a, a), 1)), 1))));
+        *out = signed_as(pick(above(a, 100), plus(log(a), M_LN2), small), x);
+        return true;
+      }
+      case Op::Acosh: {   // log1p(d + sqrt(d (d + 2))) with d = x - 1
+        const Val x = X(), d = plus(x, -1);
+        *out = pick(above(x, 100), plus(log(x), M_LN2), log1p(add(d, unary("sqrt", mul(d, plus(d, 2))))));
+        return true;
+      }
+      case Op::Atanh: { const Val x = X(), a = unary("abs", x); *out = signed_as(times(log1p(div(times(a, 2), minus(1, a))), 0.5), x); return true; }
+      case Op::Log1p: *out = log1p(X()); return true;
+      case Op::Expm1: *out = expm1(X()); return true;
+      default: return false;
+    }
+  }
+  // Two Bools: the ANE has not and select, but no and, or and xor.
+  Val both(const std::string& type, const Val& a, const Val& b) {
+    if (!opt_.ane) return binary(type, a, b, kBool);
+    const Val x = convert(a, kF16), y = convert(b, kF16);
+    if (type == "logical_xor") return binary("not_equal", x, y, kBool);
+    return above(binary(type == "logical_and" ? "minimum" : "maximum", x, y, kF16), 0.5);
   }
 
   // ---- nodes ----
@@ -340,6 +571,9 @@ class Renderer {
     const bool fl = in == DType::Float32, b = in == DType::Bool;
     auto X = [&](size_t k) { return value(u->src[k]); };
     auto two = [&](const char* type) { const Val x = X(0), y = X(1); return binary(type, x, y, t); };
+    auto logical = [&](const char* type) { const Val x = X(0), y = X(1); return both(type, x, y); };
+    Val made;
+    if (composed(u, &made)) return made;
     auto one = [&](const char* type) { return unary(type, X(0)); };
     switch (u->op) {
       case Op::Neg: return times(X(0), -1);
@@ -355,31 +589,27 @@ class Renderer {
       case Op::Tan: return one("tan");
       case Op::Round: return one("round");
       case Op::Log2: case Op::Log10: {
-        const Val x = X(0);
-        const Val l = op("log", {{"x", ref(x)}, {"epsilon", bound(number(t, {}, 0))}}, x.shape, t);
-        return times(l, u->op == Op::Log2 ? 1.4426950408889634 : 0.43429448190325182);
+        return times(log(X(0)), u->op == Op::Log2 ? 1.4426950408889634 : 0.43429448190325182);
       }
       case Op::Add: return two("add");
       case Op::Sub: return two("sub");
       case Op::Mul: return two("mul");
       case Op::FDiv: return two("real_div");
-      case Op::Max: return two(b ? "logical_or" : "maximum");
+      case Op::Max: return b ? logical("logical_or") : two("maximum");
       case Op::CmpLt:
-        if (b) { const Val x = unary("logical_not", X(0)), y = X(1); return binary("logical_and", x, y, t); }
+        if (b) { const Val x = unary("logical_not", X(0)), y = X(1); return both("logical_and", x, y); }
         {
           // The ANE compiler (macOS 26) computes less(c, y) with a constant c as less(y, c): the constant goes second.
           const Val x = X(0), y = X(1);
           return is_constant(u->src[0]) ? binary("greater", y, x, t) : binary("less", x, y, t);
         }
-      case Op::CmpNe: return two(b ? "logical_xor" : "not_equal");
-      case Op::And: if (b) return two("logical_and"); break;
-      case Op::Or: if (b) return two("logical_or"); break;
-      case Op::Xor: if (b) return two("logical_xor"); break;
+      case Op::CmpNe: return b ? logical("logical_xor") : two("not_equal");
+      case Op::And: if (b) return logical("logical_and"); break;
+      case Op::Or: if (b) return logical("logical_or"); break;
+      case Op::Xor: if (b) return logical("logical_xor"); break;
       case Op::Where: {
         const Val c = X(0), x = X(1), y = X(2);
-        Shape s = c.shape;
-        for (size_t k = 0; k < s.size(); k++) s[k] = std::max({s[k], x.shape[k], y.shape[k]});
-        return op("select", {{"cond", ref(full(c, s))}, {"a", ref(full(x, s))}, {"b", ref(full(y, s))}}, s, t);
+        return pick(c, x, y);
       }
       case Op::Cast:
         if (u->dtype == DType::Bool && !b) {   // != 0: a NaN is true
@@ -438,7 +668,7 @@ class Renderer {
         }
         v = full(v, s);
         for (size_t k = 0; k < r; k++) s[k] += pad[2 * k] + pad[2 * k + 1];
-        if (v.t == kBool) v = convert(v, kI32);
+        if (v.t == kBool) v = convert(v, opt_.ane ? kF16 : kI32);
         v = op("pad", {{"x", ref(v)}, {"pad", ints(pad)}, {"mode", text("constant")}, {"constant_val", bound(number(v.t, {}, 0))}}, s, v.t);
         return convert(v, mil(u));
       }
@@ -463,8 +693,42 @@ class Renderer {
       else copies *= static_cast<double>(xs[k]);
       s[k] = 1;
     }
-    if (!axes.empty()) v = op(u->op == Op::ReduceSum ? "reduce_sum" : "reduce_max", {{"x", ref(v)}, {"axes", ints(axes)}, {"keep_dims", flag(true)}}, s, v.t);
+    // In Float16 as -sum(-x) and -min(-x), which are exact. As sum(x) and max(x), the ANE's compiler (macOS 26) gives one reduction
+    // another's values in 7% of the programs with 4 to 7 of them (docs/notes/uop-coreml.md).
+    const bool negate = v.t == kF16 && !axes.empty();
+    if (negate) v = times(v, -1);
+    if (!axes.empty()) v = op(u->op == Op::ReduceSum ? "reduce_sum" : negate ? "reduce_min" : "reduce_max", {{"x", ref(v)}, {"axes", ints(axes)}, {"keep_dims", flag(true)}}, s, v.t);
+    if (negate) v = times(v, -1);
     return u->op == Op::ReduceSum && copies > 1 ? times(v, copies) : v;
+  }
+
+  // `n` in `parts` pieces, of multiples of 64 but for the last.
+  static std::vector<int64_t> pieces(int64_t n, int64_t parts) {
+    const int64_t each = (n + parts - 1) / parts + 63;
+    std::vector<int64_t> r;
+    for (int64_t left = n; left > 0; left -= r.back()) r.push_back(std::min(left, each / 64 * 64));
+    return r;
+  }
+  // The ANE's compiler refuses some products that sum 8192 elements or more: those are sums of products.
+  std::vector<int64_t> split_sum(int64_t k) const {
+    if (fl_ != kF16 || k < 8192) return {k};
+    return pieces(k, (k + 4095) / 4096);
+  }
+  // The ANE (M4) reads weights at some 60 GB/s, but at 23 GB/s when they are within 256 KB of a multiple of 16 MB. With up to 128 rows
+  // that is what the product takes, so such weights go in two parts of other sizes, by columns.
+  std::vector<int64_t> split_weight(const Val& y, int64_t rows, int64_t n, int64_t k, const std::vector<int64_t>& ks) const {
+    auto slow = [](int64_t bytes) {
+      const int64_t whole = 16 << 20, near = 256 << 10, over = bytes % whole;
+      return bytes > whole / 2 && (over < near || over > whole - near);
+    };
+    if (fl_ != kF16 || rows > 128 || y.shape.empty() || !data_.count(view(y).base.name) || numel(y.shape) != n * k) return {n};
+    auto any_slow = [&](int64_t columns) {
+      return std::any_of(ks.begin(), ks.end(), [&](int64_t kk) { return slow(2 * columns * kk); });
+    };
+    if (any_slow(n))
+      for (int64_t first = n / 2 / 64 * 64; first > 0; first -= 64)
+        if (!any_slow(first) && !any_slow(n - first)) return {first, n - first};
+    return {n};
   }
 
   // The sum of x * y as a matmul. An axis both operands have is summed (K) or a batch axis; one that only x has is a row axis (M),
@@ -482,22 +746,90 @@ class Renderer {
     }
     if (K.empty() || (M.empty() && N.empty())) return false;
     auto size = [&](const Shape& axes) { int64_t n = 1; for (int64_t a : axes) n *= s[static_cast<size_t>(a)]; return n; };
-    auto operand = [&](const Val& v, const Shape& p, const Shape& q) {   // [B, p, q]
-      Shape perm = B, rest;
+    auto order_of = [&](const Shape& p, const Shape& q) {   // all axes: B, p, q and those of size 1
+      Shape perm = B;
       perm.insert(perm.end(), p.begin(), p.end());
       perm.insert(perm.end(), q.begin(), q.end());
       for (size_t k = 0; k < s.size(); k++)
-        if (std::find(perm.begin(), perm.end(), static_cast<int64_t>(k)) == perm.end()) rest.push_back(static_cast<int64_t>(k));
-      perm.insert(perm.end(), rest.begin(), rest.end());
+        if (std::find(perm.begin(), perm.end(), static_cast<int64_t>(k)) == perm.end()) perm.push_back(static_cast<int64_t>(k));
+      return perm;
+    };
+    auto operand = [&](const Val& v, const Shape& p, const Shape& q) {   // [B, p, q]
       Shape to{size(p), size(q)};
       if (!B.empty()) to.insert(to.begin(), size(B));
-      return reshape(transpose(v, perm), to);
+      return reshape(transpose(v, order_of(p, q)), to);
     };
-    const Val a = operand(x, M, K), b = operand(y, K, N);
-    Shape zs{size(M), size(N)};
+    const int64_t rows = size(M), cols = size(N), depth = size(K);
+    Shape zs{rows, cols};
     if (!B.empty()) zs.insert(zs.begin(), size(B));
-    Val z = op("matmul", {{"x", ref(a)}, {"y", ref(b)}, {"transpose_x", flag(false)}, {"transpose_y", flag(false)}}, zs, a.t);
-    prog_.matmuls++;
+    const Val a = operand(x, M, K);
+    const std::vector<int64_t> ks = split_sum(depth), ns = split_weight(y, rows * (B.empty() ? 1 : size(B)), cols, depth, ks);
+    auto product = [&](const Val& p, const Val& q, bool tq, int64_t columns) {
+      Shape to = zs;
+      to.back() = columns;
+      return op("matmul", {{"x", ref(p)}, {"y", ref(q)}, {"transpose_x", flag(false)}, {"transpose_y", flag(tq)}}, to, p.t);
+    };
+    Val z;
+    if (ks.size() == 1 && ns.size() == 1) {
+      z = product(a, operand(y, K, N), false, cols);
+    } else {
+      const View w = view(y);
+      const auto data = data_.find(w.base.name);
+      const bool weights = data != data_.end() && B.empty();
+      const Val b = weights ? Val{} : operand(y, K, N);
+      const size_t last = zs.size() - 1;
+      auto part = [&](const Val& v, size_t axis, int64_t from, int64_t count) {
+        if (v.shape[axis] == count) return v;
+        Shape begin(v.shape.size(), 0), to = v.shape;
+        begin[axis] = from;
+        to[axis] = count;
+        return op("slice_by_size", {{"x", ref(v)}, {"begin", ints(begin)}, {"size", ints(to)}}, to, v.t);
+      };
+      // the place of y's element in the weights, as the sum of a place by column and one by row
+      auto places = [&](const Shape& axes) {
+        const std::vector<size_t> mine = long_axes(y.shape);
+        std::vector<int64_t> r{0};
+        for (int64_t axis : axes) {
+          const size_t of = w.order[static_cast<size_t>(std::find(mine.begin(), mine.end(), static_cast<size_t>(axis)) - mine.begin())];
+          int64_t stride = 1;
+          for (size_t d = of + 1; d < w.base.shape.size(); d++) stride *= w.base.shape[d];
+          std::vector<int64_t> more;
+          for (int64_t at : r)
+            for (int64_t j = 0; j < s[static_cast<size_t>(axis)]; j++) more.push_back(at + j * stride);
+          r = std::move(more);
+        }
+        return r;
+      };
+      std::vector<Val> columns;
+      const std::vector<int64_t> pn = weights ? places(N) : std::vector<int64_t>{}, pk = weights ? places(K) : std::vector<int64_t>{};
+      int64_t n0 = 0;
+      for (const int64_t nn : ns) {
+        Val total;
+        int64_t k0 = 0;
+        for (const int64_t kk : ks) {
+          const Val ap = part(a, last, k0, kk);
+          Val bp;
+          if (weights) {
+            const Array* from = data->second;
+            const std::vector<int64_t> cn(pn.begin() + n0, pn.begin() + n0 + nn), ck(pk.begin() + k0, pk.begin() + k0 + kk);
+            const MilType t = y.t;
+            bp = elements({nn, kk}, t, [from, cn, ck, t] {
+              const size_t wide = ck.size();
+              return floats(t, cn.size() * wide, [&](size_t j) { return from->data[static_cast<size_t>(cn[j / wide] + ck[j % wide])].f; });
+            });
+          } else {
+            bp = part(b, last - 1, k0, kk);   // (columns are split for weights only)
+          }
+          const Val q = product(ap, bp, weights, nn);
+          total = k0 ? binary("add", total, q, q.t) : q;
+          k0 += kk;
+        }
+        columns.push_back(total);
+        n0 += nn;
+      }
+      z = columns.size() == 1 ? columns[0]
+                              : op("concat", {{"values", refs(columns)}, {"axis", bound(number(kI32, {}, static_cast<double>(last)))}, {"interleave", flag(false)}}, zs, a.t);
+    }
     // back to the axes of u: those of B, M and N in that order, then the ones of size 1, then permuted
     Shape order = B, mid;
     order.insert(order.end(), M.begin(), M.end());
@@ -607,6 +939,7 @@ std::shared_ptr<CoreMLModule> CoreMLModule::build(const CoreMLProgram& p, Units 
   if (!framework(&why)) throw Error("CoreMLModule: " + why);
   objc::Pool pool;
   std::shared_ptr<CoreMLModule> m(new CoreMLModule());
+  if (p.half) throw Error("CoreMLModule: a program rendered with CoreMLOptions::ane is for ANEModule");
   m->prog_ = p;
   m->impl_.reset(new Impl());
   Impl& I = *m->impl_;
@@ -690,10 +1023,12 @@ std::vector<Array> CoreMLModule::run(const std::map<std::string, Array>& feeds) 
   std::vector<Array> out;
   for (size_t k = 0; k < prog_.outputs.size(); k++) {
     const COutput& o = prog_.outputs[k];
-    id arr = send(send(got, "featureValueForName:", objc::str("out" + std::to_string(k))), "multiArrayValue");
+    const int feature = prog_.features[k];
+    id arr = send(send(got, "featureValueForName:", objc::str("out" + std::to_string(feature))), "multiArrayValue");
     if (!arr) throw Error("CoreMLModule: no output " + std::to_string(k));
     std::vector<unsigned char> raw(static_cast<size_t>(numel(o.shape)) * 4);
-    copy_elements(arr, ms(o.shape), raw.data(), false);
+    const size_t first = static_cast<size_t>(std::find(prog_.features.begin(), prog_.features.end(), feature) - prog_.features.begin());
+    copy_elements(arr, ms(prog_.outputs[first].shape), raw.data(), false);
     Array a = array_of(o.dtype == DType::Bool ? DType::Int32 : o.dtype, o.shape, raw.data());
     if (o.dtype == DType::Bool) {
       a.dtype = DType::Bool;

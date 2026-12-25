@@ -1,6 +1,8 @@
 // EXPERIMENTAL: render_coreml's programs run on the Apple Neural Engine without Core ML, through macOS's private
 // AppleNeuralEngine.framework. CoreMLModule (nfcuop_coreml.hpp) is the supported way; nothing uses this one unless asked.
 //
+//   nfcuop::CoreMLOptions options;
+//   options.ane = true;   // needed: written for the ANE alone
 //   auto m = nfcuop::ANEModule::build(nfcuop::render_coreml({root}, options));
 //   std::vector<nfcuop::Array> out = m->run({{"x", arr}});
 //

@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
     on_ane("log2", "log", 1e-2, [&](G& g, U r, U, U) { return g.alu(Op::Log2, {g.add(g.mul(r, r), c(g, r, 0.1))}); });
     on_ane("sum", "reduce_sum", 5e-2,   // 512 terms of both signs, which cancel
             [&](G& g, U r, U, U) { return g.reduce_sum(r, {1}); });
-    on_ane("max of rows", "reduce_max", 1e-2, [&](G& g, U r, U, U) { return g.reduce_max(r, {1}); });
+    on_ane("max of rows", "reduce_min", 1e-2, [&](G& g, U r, U, U) { return g.reduce_max(r, {1}); });
     on_ane("pad", "pad", 1e-2, [&](G& g, U r, U, U) { return g.pad(r, {1, 2}, {3, 4}); });
     on_ane("flip", "reverse", 1e-2, [&](G& g, U r, U, U) { return g.flip(r, {0, 1}); });
     on_ane("shrink", "slice_by_size", 1e-2, [&](G& g, U r, U, U) { return g.shrink(r, {3, 5}, {501, 500}); });
@@ -160,6 +160,29 @@ int main(int argc, char** argv) {
     });
   }
 
+  // What is split: weights of a size the ANE reads slowly, and long sums; not the same weights with many rows, or in Float32
+  const struct { int64_t m, k, n; bool fp16; int want; } splits[] = {
+      {1, 4096, 2048, true, 2}, {128, 2048, 4096, true, 2}, {129, 2048, 4096, true, 1}, {1, 4096, 2048, false, 1}, {1, 4096, 1536, true, 1}, {128, 8192, 16, true, 2}, {128, 8192, 16, false, 1}};
+  for (const auto& c : splits) {
+    ut::Session s;
+    CoreMLOptions o;
+    o.fp16 = c.fp16;
+    o.weights["w"] = Array::from_doubles(DType::Float32, {c.k, c.n}, std::vector<double>(static_cast<size_t>(c.k * c.n), 0.5));
+    const CoreMLProgram p = render_coreml({ut::matmul(s.placeholder("x", {c.m, c.k}), s.placeholder("w", {c.k, c.n})).uop()}, o);
+    const size_t bytes = static_cast<size_t>(c.k * c.n) * (c.fp16 ? 2 : 4);
+    check(p.matmuls == c.want && p.weights.size() >= bytes && p.weights.size() < bytes + 1024,
+          "split " + std::to_string(c.m) + "x" + std::to_string(c.k) + "x" + std::to_string(c.n) + ": " + std::to_string(p.matmuls) + " matmuls, " + std::to_string(p.weights.size()) + " bytes");
+  }
+  {
+    CoreMLOptions o;
+    o.ane = true;
+    const UOp *x = g.var("t", DType::Float32, {8});
+    const CoreMLProgram p = render_coreml({g.alu(Op::Acosh, {x})}, o);
+    check(p.half && p.text.find("fp32") == std::string::npos, "a program for the ANE alone is Float16");
+    bool refused = false;
+    try { CoreMLModule::build(p); } catch (const Error&) { refused = true; }
+    check(refused, "CoreMLModule refuses a program for the ANE alone");
+  }
   if (ane && argc > 1 && !std::strcmp(argv[1], "bench")) {
     const struct { const char* name; Units u; } units[] = {{"CPU", Units::CPUOnly}, {"CPU+GPU", Units::CPUAndGPU}, {"CPU+ANE", Units::CPUAndANE}};
     for (const int64_t N : {512, 1024, 2048}) {

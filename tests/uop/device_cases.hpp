@@ -126,11 +126,21 @@ inline std::vector<Case> op_cases(Graph& g) {
   cs.push_back({"sum of an expand", {g.reduce_sum(g.expand(V("e", DType::Float32, {1, 3, 1}), {2, 3, 4}), {0, 2})},
                 {{"e", Array::from_doubles(DType::Float32, {1, 3, 1}, {1, 2, 3})}}});
   cs.push_back({"scalar result", {g.reshape(g.reduce_sum(x3, {0, 1, 2}), {})}, fx3});
+  std::vector<double> v5;
+  for (int i = 0; i < 360; i++) v5.push_back(i * 0.25 - 40);
+  const UOp* x5 = V("x5", DType::Float32, {2, 3, 4, 3, 5});
+  cs.push_back({"five axes", {g.neg(x5), g.permute(x5, {4, 2, 0, 3, 1}), g.reshape(x5, {6, 4, 15})}, {{"x5", Array::from_doubles(DType::Float32, {2, 3, 4, 3, 5}, v5)}}});
   // leaves, and an output given twice
   cs.push_back({"var root", {x3}, fx3});
   cs.push_back({"const root", {g.iconst(DType::Int32, -7, {2, 3})}, {}});
   const UOp* twice = g.add(x3, x3);
   cs.push_back({"output twice", {twice, twice, g.neg(twice)}, fx3});
+  // many reductions, some given twice or in two shapes (the ANE's compiler mixed them up)
+  const auto wide = [&](const char* n) { return V(n, DType::Float32, {5, 244}); };
+  const UOp *r1 = wide("r1"), *r2 = wide("r2"), *once = g.reduce_max(r1, {1});
+  const std::map<std::string, Array> fr{{"r1", random_array({5, 244}, 50)}, {"r2", random_array({5, 244}, 51)}}, fr1{{"r1", fr.at("r1")}};
+  cs.push_back({"many reductions", {g.reduce_sum(r1, {0}), g.reduce_sum(r1, {1}), g.reduce_max(r1, {0}), g.reduce_max(r2, {0}), once, g.reduce_sum(r2, {0}), g.reduce_max(r2, {1})}, fr, Reorder});
+  cs.push_back({"reductions given twice", {g.reduce_max(r1, {0}), g.reduce_sum(r1, {0}), once, g.reduce_sum(r1, {1}), once, g.reshape(once, {5})}, fr1, Reorder});
   return cs;
 }
 
@@ -185,6 +195,11 @@ inline std::vector<Case> net_cases(std::deque<ut::Session>& ss) {
     auto B = c.tb ? b.swapaxes(r - 1, r - 2) : b;
     if (c.norm) A = A / ((A * A).sum(r - 1, true) / static_cast<double>(c.k) + 1e-3).sqrt();
     cs.push_back({c.label, {ut::matmul(A, B).uop()}, {{"a", random_array(fa, 10)}, {"b", random_array(fb, 11)}}, Reorder, c.want});
+  }
+  {
+    auto& s = session();
+    auto a = s.placeholder("a", {4, 2, 56, 24}), b = s.placeholder("b", {4, 2, 56, 1});
+    cs.push_back({"mm batches by a column", {ut::matmul(a.swapaxes(2, 3), b).uop()}, {{"a", random_array({4, 2, 56, 24}, 12)}, {"b", random_array({4, 2, 56, 1}, 13)}}, Reorder});
   }
   {   // causal attention, two heads
     auto& s = session();
