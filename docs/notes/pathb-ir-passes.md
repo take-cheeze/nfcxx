@@ -163,6 +163,29 @@ Nested guards (an inlined noexcept body inside another noexcept function) are no
 outer guard instead of the inner one, the runtime unwinds the entries between them first (pass 2 of `__throw`), and with a try
 block there it would be caught instead of terminating. Few functions have such a pair (about 10 of 1700 here), so it is left.
 
+### Control flow and tables that constants decide (2026-12-25)
+
+InstantGS's `preprocessAndStepCUDA` kept 154 structs in a 720-byte stack frame; nvcc has none. What made each of them stay, and
+what `sroa_function_form` does about it on a device:
+
+- `vec3::operator[]` is a `switch` that returns the address of a member. Once an unrolled loop's counter makes its index a
+  constant, `fold_constant_control` leaves only the statements of the case taken: a switch or an if on a constant is the path
+  taken, and a loop whose body runs once and breaks (the inliner's return from the middle of a function) is its body.
+- `if (!live[k]) continue;` in a `#pragma unroll` loop kept it from being unrolled, so its arrays were indexed by a variable.
+  `without_continue` moves what follows the if into the other arm. A `continue` in an arm that may also fall out of the if
+  stays (it would need a second copy of the rest).
+- A struct zeroed a word at a time (`T x{}`) with a `bool` field: `split_fields` now gives the bool a byte field.
+- `const int` parameters of inlined functions were not constants for `cprop_function`.
+- Addresses that go through a copy of a register (`let %a %b`), in `promote_address_slots` and `forward_address_slots`.
+- A `?:` between two structs that functions return: `value_of_chosen_address` runs before the partial copies become words.
+- A lambda past the module's growth budget stayed a call when its object's address came from a pointer slot. A small lambda is
+  now always inlined (`slot_arg_call?`).
+- `fold_const_tables`: an element of a `const` global at a constant place (`SH_C3[1]`) is its initial value. A `__constant__`
+  variable (the host may set it: its global has a section) and one that is not const are still loaded.
+
+The kernel has no frame now and takes 343 ms instead of 422 ms (nvcc 207 ms). What is left is spread over many places: three
+times nvcc's branches, and bytes that are sign-extended by two shifts before their conversion to float.
+
 ## Loop unswitching (`--unswitch`, GPU device modules)
 
 A loop whose body tests a local scalar that the loop never writes becomes two copies of the loop under one test made before it:
@@ -177,6 +200,15 @@ made for an inner loop does not unswitch an enclosing one again. A `#pragma unro
 `(eval (call void &"__nfcxx_unroll")) (block (store $I V) (loop ...))`, is moved into both arms, each before a for-block of
 its own, so both copies are unrolled. Only with `--device-module`; the CUDA driver passes it after `--sroa`
 (`NFCXX_CUDA_UNSWITCH=0` turns it off).
+
+A loop with an operation between threads (a shuffle, a vote, a barrier, or a call that may have one) is unswitched only when
+`S` has the same value in every thread of the block (`us_varying`): it is made of
+constants, the parameters of a kernel (`--kernel-roots` names the kernels) and the block's ids and sizes, and so is every
+test that chooses among its values. Otherwise the threads of one warp would reach the operation in different copies of the
+loop, which CUDA leaves undefined for the `.sync` operations, and ptxas makes them wait for each other.
+InstantGS's `fusedssimCUDA` tests "this thread's column is in the image" in its row loop: unswitched it took 207 ms of
+kernel time, now 111 ms (nvcc 112 ms), and its backward `renderCUDA` went from 356 to 304 ms. llama.cpp's `mmvq.cu`, whose
+`use_gate` comes from a kernel parameter, is compiled as before.
 
 Why: llama.cpp's `mul_mat_vec_q` with the fused gate tests `use_gate` between each row's two dot products. The ifs split the
 loop into blocks, and ptxas does not move the gate's loads above them, so the loop issues its loads in four batches and waits

@@ -317,7 +317,7 @@ module MrbbcCxExt
     env = { 'BC2CPP_MRBBC_NATIVE' => p.natives.join(','), 'OUT_DIR' => work, 'OUT_SYMBOL' => 'app', 'MRBBC_CLOSED_REQUIRES' => '1' }  # (the gems' files are inlined: a require loads nothing)
     File.write(File.join(work, 'app.ir'), run_env(env, *ruby, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), '--mrbbc-value=8', prog))
     File.write(File.join(work, 'app.ssa'), run!(*ruby, File.join(ROOT, 'scripts/pathb-qbe-emit.rb'), File.join(work, 'app.ir')))
-    File.write(File.join(work, 'app.s'), run!(File.join(ROOT, 'build/qbe/qbe'), File.join(work, 'app.ssa')))
+    File.write(File.join(work, 'app.s'), run!(File.join(ROOT, 'scripts/mrbbc-codegen'), File.join(work, 'app.ssa')))
     run!('cc', '-c', '-x', 'assembler', File.join(work, 'app.s'), '-o', File.join(work, 'app.o'))
     run!(p.cxx, p.driver, File.join(work, 'app.o'), *p.objects, p.runtime, File.join(work, 'mrbrt.o'), onig_lib, '-lm', *p.libs,
          '-o', out)

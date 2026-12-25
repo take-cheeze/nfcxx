@@ -4,7 +4,7 @@
 # fails for want of them. scripts/setup-qbe.sh runs this at its end (not under CI; NFCXX_SETUP_MRBBC_SCRIPTS=0|1 decides).
 #
 # Up-to-date helpers are not rebuilt (their stamps' digests match), so a rerun takes about a second. A build needs:
-#   QBE (scripts/setup-qbe.sh), the bundler gems (bundle install: bc2cpp needs the Gemfile's prism), libuv's development files
+#   a code generator (scripts/mrbbc-codegen: tools/pathb-cg, built here, or QBE, scripts/setup-qbe.sh), the bundler gems (bundle install: bc2cpp needs the Gemfile's prism), libuv's development files
 #   (pkg-config libuv; libuv1-dev), a C and a C++ compiler, and the 3rd/mruby-onig-regexp submodule (its Onigmo tarball).
 #   mrbbc_lower (scripts/setup-mrbbc.sh) and Onigmo (tests/mrbbc/runtime/onigmo.sh) are built here when missing.
 #
@@ -28,8 +28,7 @@ if "$ruby" "$root/scripts/setup-mrbbc-scripts.rb" --all --check >/dev/null 2>&1;
   echo "setup-mrbbc-scripts: the compiled helpers are up to date ($root/build/mrbbc-scripts)"
   exit 0
 fi
-qbe=${QBE:-$root/build/qbe/qbe}
-[ -x "$qbe" ] || skip "no QBE at $qbe (scripts/setup-qbe.sh)"
+"$root/scripts/mrbbc-codegen" --check || skip "no code generator (above)"
 command -v "${CC:-cc}" >/dev/null 2>&1 || skip "no C compiler (${CC:-cc})"
 command -v "${CXX:-c++}" >/dev/null 2>&1 || [ -x "$root/build/mrbbc/mrbbc_lower" ] || skip "no C++ compiler for mrbbc_lower (${CXX:-c++})"
 if [ -z "${MRBBC_HOST_BACKEND:-}" ]; then

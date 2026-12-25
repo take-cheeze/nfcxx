@@ -12,8 +12,9 @@ onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/naraku.s
 abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
 lower = File.join(root, 'build/mrbbc/mrbbc_lower')
-qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
-abort 'run scripts/setup-mrbbc.sh and scripts/setup-qbe.sh first' unless [lower, qbe].all? { |p| File.executable?(p) }
+codegen = File.join(root, 'scripts/mrbbc-codegen')
+abort 'run scripts/setup-mrbbc.sh first' unless File.executable?(lower)
+abort 'no code generator (above)' unless system(codegen, '--check')
 entry = File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb')
 source = File.join(root, 'tests/mrbbc/call/library.rb')
 exports = %w[sum divide answer wrong_result failed_join failed_inspect after_error]
@@ -39,7 +40,7 @@ Dir.mktmpdir('mrbbc-call') do |dir|
     path = File.join(dir, "library#{value}")
     File.write("#{path}.ir", ir)
     File.write("#{path}.ssa", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), "#{path}.ir"))
-    File.write("#{path}.s", run.call(qbe, "#{path}.ssa"))
+    File.write("#{path}.s", run.call(codegen, "#{path}.ssa"))
     cc = ENV.fetch('CC', 'cc')
     cflags = ['-std=c99', '-Wall', '-Wextra', '-Werror', '-O2', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_THRESHOLD=1',
               *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}"]
