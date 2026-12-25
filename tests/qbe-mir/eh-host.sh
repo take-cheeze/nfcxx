@@ -23,7 +23,16 @@ check() {   # NAME WANT ARGS...
   shift 2
   out=$(${qmexec[@]+"${qmexec[@]}"} "$d/host" "$d/jit.ssa" "$@" 2>&1); rc=$?
   if [ $rc = 0 ] && [ "$out" = "$want" ]; then echo "qbe-mir eh-host: ok ($n)"
-  else echo "qbe-mir eh-host: FAIL ($n: status $rc, says [$out], not [$want])"; fail=1; fi
+  else echo "qbe-mir eh-host: FAIL ($n: status $rc, says [$out], not [$want])"; fail=1; [ $rc -lt 128 ] || trace "$@"; fi
+}
+# where the first crash is, on macOS (the runner's version of its unwinder is not everybody's)
+traced=0
+trace() {
+  [ $traced = 0 ] && [ "$(uname -s)" = Darwin ] && command -v lldb > /dev/null || return 0
+  traced=1
+  sw_vers -productVersion
+  perl -e 'alarm 120; exec @ARGV' lldb --batch -o run -k 'bt 30' -k 'register read' -k 'disassemble --pc --count 8' -k 'memory read $sp $sp+128' \
+    -- "$d/host" "$d/jit.ssa" "$@" < /dev/null 2>&1 | tail -120
 }
 for t in mir sljit; do
   mkdir "$d/cache-$t"
