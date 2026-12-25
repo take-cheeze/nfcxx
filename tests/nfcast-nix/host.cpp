@@ -1,4 +1,5 @@
 // The API of nfcast-nix (lib/ast/nix, docs/notes/nfcast-nix.md) without "nfcxx nix" around it. Run by run.sh.
+#include <sys/resource.h>
 #include <cstdio>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -107,8 +108,13 @@ static void onThisStack() {
   is("too deep a call", run("let f = n: 1 + f (n + 1); in f 0"), m);
   is("... a chain of thunks", run("builtins.foldl' (a: b: { v = a.v + b; }) { v = 0; } (builtins.genList (x: x) 300000)"), m);
   is("... an expression", run(many), m);
+  // (as many as overflow any stack that is this one's size, whatever a call takes of it: 16 bytes at least)
+  rlimit lim{};
+  getrlimit(RLIMIT_STACK, &lim);
+  const size_t links = lim.rlim_cur == RLIM_INFINITY || lim.rlim_cur > ((size_t)64 << 20) ? 200000 : std::max((size_t)200000, (size_t)lim.rlim_cur / 16);
   Str sum = "1";
-  for (int i = 0; i < 200000; i++) sum += "*1";
+  sum.reserve(2 * links + 1);
+  for (size_t i = 0; i < links; i++) sum += "*1";
   is("... a chain of operators", run(sum), m);
   is("and all is well after it", run("let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 500"), "500");
   interp->maxDepth = was;
