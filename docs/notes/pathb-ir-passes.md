@@ -425,3 +425,33 @@ largest functions, on a 184-function sample of the inlined module, and with the 
   and an inline-only run took 14:55. Now: 8:04 wall (2444 s of CPU across the workers) with a peak RSS of 1.6 GB per process.
   The output is 192 MB. Inline alone over every function (`--no-prune`) takes 7:10, against 13:19 before, and gives the same
   text.
+
+## Structs of device kernels in registers (2026-12-25)
+
+InstantGS's `renderCUDA` kept its small structs in the stack frame (570 local-memory accesses, nvcc 20) and trained 25 times
+slower than with nvcc's kernels. These steps run for device modules only (`--device-module`; splitting fields needs
+`$sroa_split` too), so host output is the same as before:
+
+- **`__forceinline__`** was an empty macro. It is `__attribute__((always_inline))` now, `cuda-rewrite` adds the `inline` that the
+  attribute needs (`inline_forceinline`), and the front end writes `(always-inline)` on the function. A lambda's call operator
+  is inlined up to 4 times `--max-callee`.
+- **memcpy** of a constant size is a `copy` before inlining (`memcpy_to_copy`). Its alignment is that of what the arguments point
+  to before their conversion to `void *`, also through the argument's temporary (`pointer_sources`).
+- **Fields that overlap with different types** (a float read as its bits, a union) are split into unsigned pieces
+  (`split_fields`, `split_load`, `split_store`).
+- **Addresses**: a pointer slot that holds one object's address (`forward_address_slots`), an address chosen by an `if`
+  (`value_of_chosen_address`), an inline asm's output (`asm_outputs_to_scalars`), a copy of part of an object
+  (`partial_copies_to_words`). A register whose value changes after the choice is left alone.
+- **An index known only at run time**, when it is only read and the array has at most 4 elements, is a chain of selects
+  (`select_small_indexes`).
+- **Loops** whose counter is compared after a conversion (`k < sizeof t / sizeof t[0]`) unroll.
+- **The emitter** (`tools/pathb-ptx-emit`) reads a by-value kernel parameter in place when it is indexed or copied from, too, and
+  keeps a slot in a register that an inline asm writes or that is read as another type of the same size.
+
+These still have a frame: a store at a run-time index, a union written a member at a time, a chosen pointer kept in a variable
+that is read several times, a loop with a one-byte counter. `tests/cuda/structs` checks their results.
+
+llama.cpp's units before and after (instructions in all kernels; bytes of stack in all kernels): mmvq 1,703,904 to 1,695,376 and
+17,088 to 9,328; fattn-tile dkq64 37,992 to 38,880 and 3,496 to 2,632; fattn-vec f16-f16 28,536 both and 1,696 to 1,072; mmq
+q4_0, binbcast, norm, rope and conv2d the same. dkq64 compiles in 76 s instead of 61 s; mmq q4_0's time differs
+more between two runs (92 to 149 s) than between the two compilers.

@@ -10472,7 +10472,9 @@ static void ir_function(a_routine_ptr rout)
   if (rout->has_gnu_used_attribute) fputs("\n  (used)", nf_out);
   /* __attribute__((always_inline)): the inliner inlines every call it can, whatever the callee's size and the module's growth (the
      kernel's `static __always_inline __init` helpers read __initdata that an out-of-line copy in .text may not). */
-  if (rout->always_inline && C_mode()) fputs("\n  (always-inline)", nf_out);   /* C only: the C++ library headers keep the size caps */
+  /* C, and the device unit of a .cu file, where it is __forceinline__ (a call there costs a stack frame of its struct arguments and
+     result, in memory); the C++ library headers of a host unit keep the size caps */
+  if (rout->always_inline && (C_mode() || getenv("NFCXX_IR_DEVICE") != NULL)) fputs("\n  (always-inline)", nf_out);
   /* __attribute__((section("S"))): the function goes into section S (the kernel's __init: .init.text; .noinstr.text, .head.text, ...),
      allocated and executable. The inliner does not inline such a function (its body would leave the section). */
   if (has_gnu_routine_supp(rout) && gnu_routine_supp(rout)->section != NULL && gnu_routine_supp(rout)->section[0] != '\0')

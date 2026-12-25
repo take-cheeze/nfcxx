@@ -381,6 +381,42 @@ static bool has_braced_range_for(const std::string &s) {
 // Ruby: DEVICE_QUALIFIERS (line 1521).
 const std::vector<std::string> DEVICE_QUALIFIERS = {"__global__", "__device__", "__host__", "__forceinline__", "__constant__"};
 
+// __forceinline__ in a device function's text: the prelude defines it as the always_inline attribute, which the IR's inliner
+// follows (scripts/pathb-ir-opt.rb), and the front end ignores the attribute on a function that is not inline. So `inline`
+// goes in front of it unless the declaration has it (EDG refuses a second one); on a lambda, which takes no specifier, the
+// word goes.
+std::string inline_forceinline(const std::string &text) {
+  const std::string word = "__forceinline__", t = blank_comments(text);
+  std::string out;
+  size_t done = 0;
+  for (size_t p = t.find(word); p != std::string::npos; p = t.find(word, p + word.size())) {
+    const size_t e = p + word.size();
+    if ((p > 0 && ident_c((unsigned char)t[p - 1])) || (e < t.size() && ident_c((unsigned char)t[e]))) continue;
+    size_t b = p;
+    while (b > 0 && t[b - 1] != ';' && t[b - 1] != '{' && t[b - 1] != '}' && t[b - 1] != ')' && t[b - 1] != ']') b--;
+    out += text.substr(done, p - done);
+    done = p;
+    if (b > 0 && (t[b - 1] == ']' || t[b - 1] == ')') && strip(t.substr(b, p - b)).empty()) {
+      size_t q = b;   // a lambda's `[=]` or `[=](int x)`, not an attribute's `))` or `[[...]]`
+      if (t[q - 1] == ')')
+        for (int depth = 0; q > 0; q--) {
+          if (t[q - 1] == ')') depth++;
+          if (t[q - 1] == '(' && --depth == 0) { q--; break; }
+        }
+      while (q > 0 && white_c((unsigned char)t[q - 1])) q--;
+      if (q > 0 && t[q - 1] == ']' && !(q > 1 && t[q - 2] == ']')) {
+        done = e;
+        continue;
+      }
+    }
+    bool has = false;
+    for (const auto &w : tokens_of(t.substr(b, std::min(t.find('(', e), t.size()) - b)))
+      has = has || w == "inline" || w == "__inline__" || w == "__inline";
+    if (!has) out += "inline ";
+  }
+  return out + text.substr(done);
+}
+
 // The name a parameter declares: for a function pointer `void (*qf)(const float *, T *)` it is the name in `(*qf)`, not the
 // last identifier of the declaration (T). Otherwise the last identifier of the declaration, as before. "" if there is none.
 std::string declared_name(const std::string &part) {
@@ -5816,8 +5852,10 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       // a kernel has external linkage (it is launched from the host): `static __global__ void k()` is not static in the
       // device unit, or the front end drops it when no device code calls it
       std::vector<std::string> words = dq;
+      // __forceinline__ stays (inline_forceinline)
+      words.erase(std::remove(words.begin(), words.end(), "__forceinline__"), words.end());
       if (has_g) words.push_back("static");
-      pc.text = remove_words(pc.text, words);
+      pc.text = inline_forceinline(remove_words(pc.text, words));
       if (!pc.fn) seeds.insert(seeds.end(), pc.toks.begin(), pc.toks.end());
     } else if (str_index(pc.text, "(", 0) >= 0) {
       std::string name = has_tag(pc.toks) || str_index(pc.text, "=", 0) >= 0 || (!pc.toks.empty() && pc.toks.front() == "typedef")

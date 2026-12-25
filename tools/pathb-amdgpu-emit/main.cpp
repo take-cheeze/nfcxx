@@ -296,7 +296,7 @@ void Fn::setup() {
         aggs.push_back(std::nullopt);
         is_sret.push_back(false);
       }
-    } else if (h == "static" || h == "weak" || h == "loc") {
+    } else if (h == "static" || h == "weak" || h == "always-inline" || h == "loc") {
     } else if (h == "slot") {
       long long size, align;
       if (f.items.size() == 5) {
