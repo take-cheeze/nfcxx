@@ -702,6 +702,7 @@ struct Shared {
   bool dm_dynamic = false;
   int case_eq_core = -1;  // case_eq_is_core's answer (-1: not asked yet)
   std::map<std::string, bool> core_names;  // core_name's answers
+  std::map<std::pair<const mrb::Irep *, unsigned>, unsigned> arg_known, arg_open;  // ARG_USE: a body's parameter -> its ArgUse
   // some class has BasicObject as its superclass: its instances answer no Object/Kernel method (mrbbc_mm_wanted), so a call of one
   // is guarded too (their method_missing's)
   bool basic_object = false;
@@ -5450,6 +5451,7 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
 #include "mrb_lower_type_flow.hpp"
+#include "mrb_lower_summ.hpp"
 #include "mrb_lower_insn.hpp"
 
 // --prune-uncalled (LowerOptions::prune_uncalled): the method bodies whose name nothing can call. A pruned def still

@@ -1065,7 +1065,7 @@ int mrbbc_chr_enc_at(const MV *a);
 int mrbbc_chr_enc_at0(const MV *s);
 void mrbbc_chr_make(MV *dst, int ch);
 /* The String literal that is the argument of a core method (the lowering's STR_ARG), whose receiver is dst[-1]: the site's one
- * frozen String, kept in *cell, for an Array (ary: the method is join) or a String of no program class; else a new String. */
+ * frozen String, kept in *cell, for an Array (ary: the method is join or pack) or a String of no program class; else a new String. */
 void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary);
 /* a[1].join(a[2]) (a[1].join unless sep) appended to a[0], a String nothing else holds, and 1, for an Array of Strings of
  * a[0]'s encoding (the lowering's JOIN_OWN); else 0 with nothing done. */

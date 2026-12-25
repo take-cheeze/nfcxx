@@ -998,6 +998,24 @@ for form in "jown:2 2" "jown_other:2 2" "jown_join:0 1" "jown_sw:2 1" "jown --mo
   fi
 done
 
+# ARG_USE: a String literal that a method of the program only reads (itself or through another), and the receiver of String#b, is
+# the site's frozen String (mrbbc_str_new_frozen_ic), not a new one (mrbbc_str_new). One that the method keeps, gives back or
+# changes, or that a block of it names, is new; so are all when a define_method, an alias or a method_missing may take the call,
+# when String has a method of the program's that the reader calls, and with --module (arg_use*.rb run such programs).
+printf 'def r(x) = "<#{x}>"\ndef r2(x) = r(x)\ndef k(x) = @a = x\ndef g(x) = x\ndef c(x) = x << "y"\ndef bl(x) = [1].map { x }\ndef go = [r("a"), r2("b"), "c".b, k("d"), g("e"), c("f"), bl("g")]\ngo\n' > "$work/argu.rb"
+{ printf 'class Bag\n  define_method(:r) { |x| x << "z" }\nend\n'; cat "$work/argu.rb"; } > "$work/argu_dm.rb"
+{ printf 'class Bag\n  def z(x) = x << "z"\n  alias r2 z\nend\n'; cat "$work/argu.rb"; } > "$work/argu_alias.rb"
+{ printf 'class Bag\n  def r(x) = x << "z"\nend\n'; cat "$work/argu.rb"; } > "$work/argu_def.rb"
+{ printf 'class Bag\n  def method_missing(n, *a) = a[0] << "z"\nend\n'; cat "$work/argu.rb"; } > "$work/argu_mm.rb"
+{ printf 'class String\n  def b = self << "z"\n  def to_s = self\nend\n'; cat "$work/argu.rb"; } > "$work/argu_str.rb"
+for form in "argu:3" "argu_dm:1" "argu_alias:2" "argu_def:1" "argu_mm:1" "argu_str:0" "argu --module=100,100:0"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/argu.ir" || [ "$(grep -c '&"mrbbc_str_new_frozen_ic" ' "$work/argu.ir")" != "${form#*:}" ]; then
+    echo "FAIL argument use: ${form%%:*} shares $(grep -c '&"mrbbc_str_new_frozen_ic" ' "$work/argu.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # RANGE_INDEX: s[a..b] is tried without its Range (mrbbc_slice_at); a def or alias of [] in a core class and --module keep the
 # Range, and so does a Range that a local holds (range_index*.rb run such programs).
 printf 'def i(s, a, b) = s[a..b]\ndef e(s, a) = s[a...-1]\ndef v(s, a)\n  r = a..2\n  s[r]\nend\ni("abc", 0, 1) + e("abc", 0) + v("abc", 0)\n' > "$work/rngix.rb"

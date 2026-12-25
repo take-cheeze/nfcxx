@@ -942,16 +942,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                  num(static_cast<long long>(k.s.size())) + ") " + c.reg(x[0] - 1) + "))");
           break;
         }
-        if (str_arg(idx)) {  // STR_ARG
+        const StrArg share = str_arg(idx);  // STR_ARG
+        if (share == kStrRecvStr || share == kStrRecvAry) {
           const std::string cell = "mrbbc_fstric" + std::to_string(sh.ivar_ics++), bytes = std::to_string(g_value_bytes);
           sh.data << "(global \"" << cell << "\" (array " << bytes << " char) " << bytes << " " << bytes
                   << " (static) (init (zero 0 " << bytes << ")))\n";
           c.line("(eval (call void &\"mrbbc_str_new_arg\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
                  num(static_cast<long long>(k.s.size())) + ") @\"" + cell + "\" (const int " +
-                 (sym_at(irep, insns[idx + 1].args.at(1), insns[idx + 1].pc) == "join" ? "1" : "0") + ")))");
+                 (share == kStrRecvAry ? "1" : "0") + ")))");
           break;
         }
-        if (in.op == mrb::OP_FSTRING && word_layout()) {
+        const bool frozen = in.op == mrb::OP_FSTRING || share == kStrShared;
+        if (frozen && word_layout()) {
           // FSTRING_IC: the site's frozen String, made once (mrbbc_str_new_frozen), is kept in a cell of the site's (a zeroed
           // word: no String is the word 0), so every later evaluation is a load. The runtime's table of frozen literals
           // roots the String, and the collector does not move it.
@@ -968,7 +970,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                  "\" (const long " + num(static_cast<long long>(k.s.size())) + ") @\"" + cell + "\"))))");
           break;
         }
-        const char *make = in.op == mrb::OP_FSTRING ? "mrbbc_str_new_frozen" : "mrbbc_str_new";
+        const char *make = frozen ? "mrbbc_str_new_frozen" : "mrbbc_str_new";
         c.line("(eval (call void &\"" + std::string(make) + "\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
                num(static_cast<long long>(k.s.size())) + ")))");
         break;
@@ -6539,14 +6541,33 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return in.pc != pend_leave && unboxed.empty() && flt_local.empty() && vsites.calls.count(idx) == 0 && far_getidx.count(in.pc) == 0 &&
            ary_operand_core(sh, "join") && temp_read(idx, in.args.at(0), idx + 1, kTempClears);
   };
-  // STR_ARG: the STRING at idx is only the argument of the call right after, a core method of String, or Array#join, which keeps
-  // no reference to it, gives none back and runs no program code that sees it. For such a receiver it is the site's one frozen
-  // String (mrbbc_str_new_arg).
-  auto str_arg = [&](std::size_t idx) {
-    static const std::set<std::string> names = {"join", "start_with?", "end_with?", "index", "rindex", "split", "count", "delete",
-                                                "delete_prefix", "delete_suffix"};
-    return insns[idx].op == mrb::OP_STRING && idx + 1 < insns.size() && insns[idx].args.at(0) > 0 && insns[idx + 1].op == mrb::OP_SEND &&
-           names.count(core_op(idx + 1)) != 0 && temp_read(idx, insns[idx].args.at(0), idx + 1, kTempClears);
+  // STR_ARG: the STRING at idx is only read by a call, as its receiver or an argument (ARG_USE), in the same straight-line code.
+  // Then it is the site's one frozen String (kStrShared), or it is for a receiver that the runtime has to look at first
+  // (kStrRecvStr, kStrRecvAry: mrbbc_str_new_arg).
+  auto str_arg = [&](std::size_t idx) -> StrArg {
+    const unsigned b = insns[idx].args.at(0);
+    if (insns[idx].op != mrb::OP_STRING || b < irep.nlocals || g_module_mode) return kStrNew;
+    for (std::size_t j = idx + 1; j < insns.size() && straight(idx, j); ++j) {
+      const mrb::Insn &m = insns[j];
+      const RegUse u = reg_use(m);
+      if (u.all) return kStrNew;
+      if (!reg_in(u.use, b)) {
+        if (reg_in(u.def, b)) return kStrNew;
+        continue;
+      }
+      const bool self = m.op == mrb::OP_SSEND, zero = m.op == mrb::OP_SEND0;
+      if ((m.op != mrb::OP_SEND && !self && !zero) || (!zero && (m.args.at(2) >> 4) != 0)) return kStrNew;
+      const unsigned a = m.args[0], n = zero ? 0 : m.args[2], t = b - a;
+      if (a > b || a < irep.nlocals || n >= 15 || t > n) return kStrNew;
+      const std::string name = sym_at(irep, m.args.at(1), m.pc);
+      if (t == 0) return !self && (core_use(name) & kRecvStr) != 0 && ary_operand_core(sh, name) ? kStrShared : kStrNew;
+      if (!self && j == idx + 1 && n == 1 && (core_use(name) & (kArgStr | kArgAry)) != 0) {
+        if (!ary_operand_core(sh, name) || !temp_read(idx, b, j, kTempClears)) return kStrNew;
+        return (core_use(name) & kArgAry) != 0 ? kStrRecvAry : kStrRecvStr;
+      }
+      return program_only_reads(sh, irep, m, n, t) ? kStrShared : kStrNew;
+    }
+    return kStrNew;
   };
   auto inc_strs = [&](std::size_t idx) -> std::size_t {
     if (kind == Kind::Main || kind == Kind::Class || !unboxed.empty() || !flt_local.empty()) return SIZE_MAX;
