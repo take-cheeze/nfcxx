@@ -51,7 +51,7 @@ mkdir "$d/cache"
 check "code cache" plain.ssa qbe-as -- --cache "$d/cache"
 check "code cache, second run" plain.ssa qbe-as -- --cache "$d/cache"
 # without the library: a copy of qbemir-run that looks for it where there is none
-sed "s,$qm/libqbe-as.so,$(printf '%s' "$qm/libqbe-as.so" | tr c x | tr C X),g" "$qm/qbemir-run" > "$d/run"
+sed "s,$qm/libqbe-as.so,$qm/libqbe-no.so,g" "$qm/qbemir-run" > "$d/run"
 chmod +x "$d/run"
 run=$d/run
 check "no library" plain.ssa cc

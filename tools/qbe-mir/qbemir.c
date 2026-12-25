@@ -3648,11 +3648,14 @@ asmtexts(QbeMir *q, const char *text, size_t len)
 
 static void *lookup(QbeMir *, const char *, int);
 
-/* a symbol the asm text names: any unit's definition, a local one too (an asm operand on a static object) */
+/* a symbol the asm text names: any unit's definition, a local one too (an asm operand on a static object), and also one that
+   only the sljit tier has (AArch64's class-result entries jump to a local NAME.nfcxxhid) */
 static void *
-asmlook(void *q, const char *name)
+asmlook(void *arg, const char *name)
 {
-	return lookup(q, name, 2);
+	QbeMir *q = arg;
+	void *p = lookup(q, name, 2);
+	return p || !q->sl ? p : qbesljit_sym(q->sl, name);
 }
 
 /* the sljit tier: the MIR item of a symbol an sljit function refers to (qbesljit_bind) */

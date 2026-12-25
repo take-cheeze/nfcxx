@@ -833,6 +833,7 @@ centcalls(QbeMir *q, const unsigned char *b, size_t n, size_t *ncall)
 		return 0;
 	r.p += len;
 	rd8(&r);
+	rd64(&r);   /* cfa_off */
 	unsigned ns = rd8(&r);
 	for (unsigned i = 0; i < ns; i++) {
 		rd8(&r);
