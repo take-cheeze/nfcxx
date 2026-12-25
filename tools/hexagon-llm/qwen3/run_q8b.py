@@ -26,6 +26,16 @@ import onnx_remote_client as C  # noqa: E402
 from run_phone_spec import block_inputs, generate  # noqa: E402
 
 
+def slot_inputs(emb, p0, rows, cache_len):
+    """../common/decoder_onnx.py's inputs for one sequence's tokens at p0 (slot = position): hidden, positions, the mask over
+    the slots after the pass's writes, each row's slot. Padding rows repeat the last token."""
+    n = len(emb)
+    assert 1 <= n <= rows and p0 + n <= cache_len
+    pos = p0 + np.minimum(np.arange(rows), n - 1)
+    mask = np.where(np.arange(cache_len) <= pos[:, None], 0.0, -1e9).astype(np.float32)
+    return emb[pos - p0], pos.astype(np.int64), mask, pos.astype(np.int64)
+
+
 def tokenizer(checkpoint):
     try:
         from tokenizers import Tokenizer
@@ -59,6 +69,11 @@ def main() -> int:
     )
     ap.add_argument("--no-chain", action="store_true", help="one request per program")
     ap.add_argument(
+        "--scatter",
+        action="store_true",
+        help="programs of ../common/decoder_onnx.py (compile_nfcxx.rb); with its --head they return tokens, not hidden states",
+    )
+    ap.add_argument(
         "--profile",
         action="store_true",
         help="split a pass into device / transfer / head",
@@ -85,7 +100,7 @@ def main() -> int:
     else:
         assert tok is not None, "pip install tokenizers, or pass --ids"
         ids = tok.encode(a.prompt).ids
-    E = m.E  # [vocab, H] fp32: embedding and the tied head
+    E = np.asarray(m.E)  # [vocab, H] fp32: embedding and the tied head
     gain = m.weight("model.norm.weight")
     head = m.weight("lm_head.weight") if "lm_head.weight" in m._w else E
     nkv, hd, H, RW, C_ = m.nkv, m.hd, m.H, a.rows, a.cache_len
@@ -111,7 +126,7 @@ def main() -> int:
         cli.load_compiled(n, blobs.pop(n))
     print(f"loaded {len(progs)} programs in {time.time() - t0:.1f}s", flush=True)
 
-    chain = not a.no_chain and len({hi - lo for _, lo, hi in progs}) == 1
+    chain = not a.no_chain and not a.scatter and len({hi - lo for _, lo, hi in progs}) == 1
     groups = (
         [("+".join(n for n, _, _ in progs), progs[0][1], progs[0][2])]
         if chain
@@ -124,14 +139,16 @@ def main() -> int:
     first = {}
 
     def block(tokens, p0):
-        hidden, pos, mask, wsel, wmask = block_inputs(E[np.asarray(tokens)], p0, RW, C_)
+        emb = E[np.asarray(tokens)]
+        hidden, *rest = (slot_inputs if a.scatter else block_inputs)(emb, p0, RW, C_)
+        zero = (0, 0) if a.scatter else (nkv, C_, hd)
         for name, lo, hi in groups:
-            inputs = [hidden, pos, mask, wsel, wmask]
+            inputs = [hidden, *rest]
             for _ in range(
                 lo, hi + 1
             ):  # resident caches: zeros on a program's first call, empty after
                 inputs += [
-                    np.zeros((0,) if name in ran else (nkv, C_, hd), np.float32)
+                    np.zeros((0,) if name in ran else zero, np.float32)
                 ] * 2
             ran.add(name)
             tr = time.time()
@@ -144,7 +161,12 @@ def main() -> int:
                     prog = e.detail.split()[0] if chain and e.detail else name
                     tm["device"] += e.duration_us / 1e6
                     per_prog[prog] = per_prog.get(prog, 0.0) + e.duration_us / 1e6
-            hidden = resp.outputs[0].reshape(RW, H).astype(np.float32)
+            out = np.asarray(resp.outputs[0])
+            if out.size == RW:  # the program ran the head: the rows' greedy choices, as one-hot "logits"
+                lg = np.zeros((len(tokens), len(E)), np.float32)
+                lg[np.arange(len(tokens)), out[: len(tokens)].astype(np.int64)] = 1.0
+                return lg
+            hidden = out.reshape(RW, H).astype(np.float32)
         th = time.time()
         lg = R.rmsnorm(hidden[: len(tokens)], gain, m.eps) @ head.T
         tm["head"] += time.time() - th

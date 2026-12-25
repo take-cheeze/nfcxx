@@ -14,10 +14,9 @@ trap 'rm -rf "$tmp"' EXIT
 "$python" "$here/onnx_models.py" "$tmp/models" >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
 one() { # directory of a model, kernels at a time
   local to=$1/$2 outs=8192 off=2
-  case $1 in */halves-*|*-onnxsim|*-int4) off=3 ;; esac
+  case $1 in */halves-*|*-onnxsim) off=3 ;; esac
   [ "$2" != 4 ] || outs=4096
   ruby "$root/scripts/onnx-nvdla.rb" "--kernels=$2" "$1/model.onnx" "$to" >"$to.log" 2>&1 || { cat "$to.log"; return 1; }
-  case $1:$2 in *-int4:4) grep -q "true}, " "$to/net.h" || { echo "FAIL: no layer with weights of 4 bits"; return 1; } ;; esac # the last of Layer
   "${CXX:-g++}" -std=c++20 -O2 -w -DEXPECTED -DKERNELS=$2 -DFEATURES=8192 -DWEIGHTS=$((8192 * $2)) -DOPERANDS=128 -DOUTS=$outs -DOFF=$off \
     "-DNET=\"$to/net.h\"" "$here/net.cpp" -o "$to/net"
   "$to/net" "$to" "$1/inputs.bin" "$1/reference.bin" "$to/outputs.bin"

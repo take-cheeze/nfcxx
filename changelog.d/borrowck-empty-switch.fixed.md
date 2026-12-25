@@ -1,0 +1,1 @@
+- `-fborrowck` no longer rejects a `switch` without a case, or `__asm__("int $3")`, as malformed IR.
