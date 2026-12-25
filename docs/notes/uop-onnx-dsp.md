@@ -125,21 +125,22 @@ with `CLANG` set that every kernel compiles for v68 HVX. The values are checked 
 ## Convolutional models
 
 `scripts/uopgen/targets/onnx_dsp_conv.rb` (2026-12-25). Models from onnxmodelzoo, simplified by onnxsim and compiled by
-`compile_nfcxx.rb` with nothing written for them, on a Q8B (V68), float32 input, against onnxruntime in float32 on 300 or 600 Imagenette images:
+`compile_nfcxx.rb` with nothing written for them, on a Q8B (V68), float32 input, against onnxruntime in float32 on 200 or 300 Imagenette images.
+"First version" is the same path before the work under "What made them faster":
 
-| | time on the DSP | same class as float32 | top-1 of 1000, DSP / float32 |
-|---|---:|---:|---:|
-| ResNet-18 | 4.1 ms | 600 of 600 | 461 / 461 |
-| ResNet-18, a batch of 4 | 12.2 ms | 300 of 300 | 235 / 235 |
-| MobileNetV2 1.0 | 4.6 ms | 599 of 600 | 470 / 470 |
-| ResNet-50 | 7.2 ms | 600 of 600 | 516 / 516 |
-| ResNet-50-D (average pools) | 8.2 ms | 300 of 300 | 261 / 261 |
-| ResNeXt-50-D 32x4d (32 groups) | 9.3 ms | 300 of 300 | 270 / 270 |
-| ShuffleNetV2 1.0 | 2.6 ms | 299 of 300 | 241 / 241 |
-| MobileNetV3-Large 1.0 | 5.2 ms | 300 of 300 | 254 / 254 |
-| EfficientNet-B0 | 9.9 ms | 299 of 300 | 256 / 256 |
-| DenseNet-121 | 11.2 ms | 199 of 200 | 161 / 161 |
-| DeiT-Tiny | 7.7 ms | 200 of 200 | 153 / 153 |
+| | first version | time on the DSP | same class as float32 | top-1 of 1000, DSP / float32 |
+|---|---:|---:|---:|---:|
+| ResNet-18 | 4.1 ms | 2.3 ms | 300 of 300 | 235 / 235 |
+| ResNet-18, a batch of 4 | 12.2 ms | 7.1 ms | 300 of 300 | 235 / 235 |
+| MobileNetV2 1.0 | 4.6 ms | 1.5 ms | 300 of 300 | 240 / 240 |
+| ResNet-50 | 7.2 ms | 4.2 ms | 300 of 300 | 261 / 261 |
+| ResNet-50-D (average pools) | 8.2 ms | 4.7 ms | 200 of 200 | 174 / 174 |
+| ResNeXt-50-D 32x4d (32 groups) | 9.3 ms | 5.3 ms | 200 of 200 | 180 / 180 |
+| ShuffleNetV2 1.0 | 2.6 ms | 1.1 ms | 299 of 300 | 241 / 241 |
+| MobileNetV3-Large 1.0 | 5.2 ms | 1.9 ms | 300 of 300 | 254 / 254 |
+| EfficientNet-B0 | 9.9 ms | 2.9 ms | 300 of 300 | 256 / 256 |
+| DenseNet-121 | 11.2 ms | 5.1 ms | 200 of 200 | 161 / 161 |
+| DeiT-Tiny | 7.7 ms | 2.3 ms | 300 of 300 | 230 / 230 |
 
 - **Feature maps** are fp16, a pixel's channels side by side in blocks of 32. Two pixels are a vector, and an HMX tile's rows are one
   shuffle away.
@@ -157,23 +158,50 @@ with `CLANG` set that every kernel compiles for v68 HVX. The values are checked 
   BatchNormalization and Relu are one kernel. Operands may be maps, a value a channel, or one pixel an image (squeeze and excite).
 - **A transformer's [N, tokens, C]** is a map whose pixels are the tokens. An attention's heads are ranges of its channels, and each head's
   products run on the HMX with one computed matrix as the weights. LayerNormalization and Softmax run over a pixel's channels.
-  2.2 ms of DeiT's 7.7 are the patches: a 16 x 16 kernel of stride 16 reads 256 taps one at a time, and its input is converted first.
+- **Patches** (a stride equal to the kernel, a transformer's first layer): a patch's numbers become one pixel's channels, then a 1x1 product.
+
+### What made them faster
+
+- **Maps in the VTCM between kernels.** `dsp_graph.rb` places regions there by their lifetimes if every kernel that touches one allows it
+  (`/* vtcm-access: .. */`). The HMX's own pool is 3 MB of the 8; 2 to 3.5 MB measure the same.
+- **Results over operands** (`OnnxDSP.in_place`): an elementwise kernel, or a convolution's residual, writes into an operand nothing reads again.
+- **Functions by vgather.** sigmoid, exp, Gelu and expressions with them are a table of all 65536 fp16 values, made once a program and loaded
+  into the VTCM once a run. A table must not cross a 128 KB page (`/* vtcm-page: .. */`). Lanes past a map's last channel all hold the same
+  number, and 64 reads of one bank take as many turns: they get other indices (144 channels: 123 -> 57 us). Without VTCM the kernel computes.
+- **Operands of a product.** Preparing them was index arithmetic, not copying: about 480 cycles a tile. The runs of pixels are now found once
+  a job. Weights come by user DMA (DDR to VTCM 23 GB/s; l2fetch and three threads 14), so the threads have the maps to themselves.
+- **Rows side by side.** A depthwise convolution interleaves two rows of its window (8 bits: four) and multiplies pairs (quadruples) of taps at
+  once, a pixel a vector. A max pool takes the rows' maximum first.
+- **16-bit arithmetic** in Softmax, LayerNormalization and `x * k + b` within bounds (`Maps.linear`: BatchNormalization with its Relu).
+- **Shuffles in registers.** A transpose's five shuffle steps over an array of vectors, stored and loaded again each step, took 20 cycles a shuffle.
+  Three steps of 8 vectors and two of 4 with everything in registers (`OnnxDSPConv.turn`): the first layer's input 250 -> 100 us, a
+  197 x 197 matrix's transpose 50 -> 4 us.
+- **The thread pool polls** for about 50 us before it sleeps on a futex; two qurt barriers cost 4 us a call. Language models and Looped ConvNeXt
+  give the same bits in the same time as before.
+
+Traps: `Q6_Vhf_vcvt_VsfVsf(a, b)` puts a in the even lanes, the opposite of `Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo))`. An emulator
+written from the wrong assumption agreed with the wrong kernel; only the board showed it.
+
+What is left (us a run): DenseNet's 3x3 convolutions of 128 -> 32 channels 2100, EfficientNet's depthwise 900 and maps 800, DeiT's softmax 450
+(36 calls, one a head), squeeze-and-excite's one-pixel products 300-400 (their weights come from the DDR).
 
 ### Quantized to 8 bits
 
 A model with QuantizeLinear / DequantizeLinear pairs (onnxruntime's `quantize_static` with `QuantFormat.QDQ`; uint8 or int8 maps, int8
-weights with one scale or one an output) runs in uint8 (`onnx_dsp_conv8.rb`). Against onnxruntime with the same quantized model, 400 images:
+weights with one scale or one an output) runs in uint8 (`onnx_dsp_conv8.rb`). Against onnxruntime with the same quantized model, 100 to 300 images:
 
-| | time on the DSP | in fp16 | same class | top-1 of 1000, DSP / onnxruntime |
-|---|---:|---:|---:|---:|
-| ResNet-18 | 2.9 ms | 4.1 ms | 395 of 400 | 313 / 313 |
-| MobileNetV2 1.0 (onnxmodelzoo's) | 4.0 ms | 4.6 ms | 366 of 400 | 309 / 309 |
-| ResNet-50 | 5.6 ms | 7.2 ms | 395 of 400 | 342 / 342 |
-| ShuffleNetV2 1.0 | 2.2 ms | 2.6 ms | 194 of 200 | 165 / 164 |
-| MobileNetV3-Large 1.0 | 4.9 ms | 5.2 ms | 179 of 200 | 163 / 161 |
-| DeiT-Tiny | 6.1 ms | 7.7 ms | 178 of 200 | 152 / 149 |
-| EfficientNet-B0 | 8.6 ms | 9.9 ms | 98 of 150 | 53 / 49 |
-| DenseNet-121 | 9.3 ms | 11.2 ms | 51 of 100 | 15 / 14 |
+| | first version | time on the DSP | in fp16 | same class | top-1 of 1000, DSP / onnxruntime |
+|---|---:|---:|---:|---:|---:|
+| ResNet-18 | 2.9 ms | 1.4 ms | 2.3 ms | 296 of 300 | 236 / 238 |
+| MobileNetV2 1.0 (onnxmodelzoo's) | 4.0 ms | 1.0 ms | 1.5 ms | 273 of 300 | 235 / 233 |
+| ResNet-50 | 5.6 ms | 2.5 ms | 4.2 ms | 295 of 300 | 260 / 258 |
+| ShuffleNetV2 1.0 | 2.2 ms | 0.84 ms | 1.1 ms | 287 of 300 | 238 / 242 |
+| MobileNetV3-Large 1.0 | 4.9 ms | 1.8 ms | 1.9 ms | 179 of 200 | 163 / 161 |
+| DeiT-Tiny | 6.1 ms | 2.8 ms | 2.3 ms | 179 of 200 | 148 / 149 |
+| EfficientNet-B0 | 8.6 ms | 3.6 ms | 2.9 ms | 98 of 150 | 53 / 49 |
+| DenseNet-121 | 9.3 ms | 5.6 ms | 5.1 ms | 53 of 100 | 15 / 14 |
+
+The last three are now faster in fp16: their softmax, products of maps and Concats of other scales go through fp16 and back.
 
 onnxruntime with and without its graph optimizations gives this MobileNetV2 the same class for 139 of 150 images (141 for MobileNetV3, 139 for DeiT,
 130 for EfficientNet, 131 for DenseNet): their layers amplify a difference of one step. This quantization also ruins the last two (they are
@@ -223,6 +251,4 @@ while nfcxx passes the product on directly.
 - Matrices whose inputs are not a multiple of 128 (pad the codes and the operand) or are more than 10240 (split the product).
 - Make the rest of the layer faster than the fork's: the attention products on the HMX, a KV cache scatter in place of the
   one-hot write, fp16 values between the GEMMs and the elementwise code.
-- Convolutions: buffers planned over the whole graph (`vtcm_plan.rb`), so that maps stay in VTCM between convolutions.
-- A convolution whose stride is its kernel (a transformer's patches) as a rearrangement of pixels and one 1x1 product.
 - The heads of an attention as one call each for scores, softmax and values, instead of one a head.

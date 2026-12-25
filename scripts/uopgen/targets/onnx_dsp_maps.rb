@@ -47,6 +47,109 @@ module UopGen
       }
     C
 
+    # what an expression is of every fp16 value, in the order of their bits: read by vgather, so that sigmoid, exp and erf cost what
+    # a load does and are rounded once. The region it is in while the program runs has room for the threads' results behind it
+    FUNCTION_BYTES = 65_536 * 2
+    GATHERED = 4 # vectors a thread gathers at a time
+    FUNCTION_REGION = FUNCTION_BYTES + OPS::POOL * GATHERED * 128
+    def self.function?(expr) = !(expr.flatten & %i[sigmoid exp erf]).empty?
+
+    def self.pack_function(expr)
+      vals = Array.new(65_536) do |b|
+        e, m = b >> 10 & 31, b & 1023
+        x = e.zero? ? m * 2.0**-24 : e == 31 ? 65_504.0 : (1024 + m) * 2.0**(e - 25)
+        r = value(expr, b >= 0x8000 ? -x : x)
+        r.nan? ? 0.0 : r.clamp(-65_504.0, 65_504.0)
+      end
+      CV.f16(vals.pack("e*")).pack("v*")
+    end
+
+    # the table from the weights into its region
+    def self.load_function
+      CV.finish("nx_function", CV::TYPES + "/* vtcm-resident: 0=1 */\n", [CV.param("unsigned char", FUNCTION_REGION, 0), CV.param("unsigned char", FUNCTION_BYTES, 1)],
+                "V* y = (V*)data0_#{FUNCTION_REGION}; const V* x = (const V*)data1_#{FUNCTION_BYTES};\nfetch(x, 128, #{FUNCTION_BYTES / 128});\nfor (int i = 0; i < #{FUNCTION_BYTES / 128}; i++) y[i] = x[i];\n", 0)
+    end
+
+    # of(x, y, n, table, core): n <= GATHERED vectors of fp16 through the table. Not in VTCM (the host refused it): one by one
+    def self.function_c(j)
+      <<~C
+        /* vtcm-resident: #{j}=1 */
+        /* vtcm-page: #{j} */
+        int g_in_vtcm(const void*);
+        INL void of(const V* x, V* y, int n, const unsigned char* table, int core) {
+          if (g_in_vtcm(table)) {
+            V* t = (V*)(table + #{FUNCTION_BYTES}) + core * #{GATHERED};
+            for (int i = 0; i < n; i++) {
+              const W2 w = Q6_Wuw_vzxt_Vuh(x[i]); const V lo = Q6_V_lo_W(w), hi = Q6_V_hi_W(w);
+              Q6_vgather_ARMWw(t + i, (int)(uintptr_t)table, #{FUNCTION_BYTES - 1}, Q6_W_vcombine_VV(Q6_Vw_vadd_VwVw(hi, hi), Q6_Vw_vadd_VwVw(lo, lo)));
+            }
+            for (int i = 0; i < n; i++) y[i] = *(volatile V*)(t + i);
+          } else for (int i = 0; i < n * 64; i++) ((unsigned short*)y)[i] = ((const unsigned short*)table)[((const unsigned short*)x)[i]];
+        }
+      C
+    end
+
+    # what an expression is as x * k + b within lo .. hi, x its only map: [k, b, lo, hi], k and b a number for each of n channels; or nil.
+    # leaves: numbers a channel, or nil for the map
+    def self.linear(expr, leaves, n)
+      lo = hi = nil
+      while %i[max min].include?(expr[0]) && expr[2][0] == :const # (from outside in: a bound past an outer one does nothing)
+        if expr[0] == :max then lo = [lo, expr[2][1]].compact.max
+        else hi = [hi, expr[2][1]].compact.min
+        end
+        return nil if lo && hi && lo > hi
+
+        expr = expr[1]
+      end
+      of = lambda do |e|
+        case e[0]
+        when :in then leaves[e[1]] ? [nil, leaves[e[1]]] : [[1.0] * n, [0.0] * n]
+        when :const then [nil, [e[1]] * n]
+        when :neg then of[e[1]]&.then { |k, b| [k&.map(&:-@), b.map(&:-@)] }
+        when :add, :sub, :mul, :div
+          p, q = of[e[1]], of[e[2]]
+          next nil unless p && q
+
+          (ka, a), (kb, b) = p, q
+
+          sum = ->(x, y) { x && y ? x.zip(y).map { |i, j| i.send(e[0] == :add ? :+ : :-, j) } : x || y&.map { |j| e[0] == :add ? j : -j } }
+          case e[0]
+          when :mul
+            next nil if ka && kb
+
+            ka, a, b = kb, b, a if kb
+            [ka&.zip(b)&.map { |i, j| i * j }, a.zip(b).map { |i, j| i * j }]
+          when :div then kb || b.any?(&:zero?) ? nil : [ka&.zip(b)&.map { |i, j| i / j }, a.zip(b).map { |i, j| i / j }]
+          else [sum[ka, kb], sum[a, b]]
+          end
+        end
+      end
+      k, b = of[expr]
+      k && k.size == n && k.all? { |v| v.abs < 65_504 } ? [k, b, lo, hi] : nil
+    end
+
+    # y = x * k + b within lo .. hi: fp16 maps; parameters y, x's regions, then a block's 32 k in fp16, twice, and its b in float32, even and odd channels
+    def self.scaled(y, leaf, lo, hi)
+      sizes = [y.bytes] + (leaf.kind == :select ? leaf.parts.map(&:bytes) : [leaf.geom.bytes]) + [y.cb * 128, y.cb * 256]
+      runs = (y.pixels + 31) / 32
+      n = sizes.size
+      select = leaf.kind == :select
+      bound = ->(v) { "Q6_Vh_vsplat_R(#{CV.f16([v.clamp(-65_504.0, 65_504.0)].pack("e"))[0]})" }
+      CV.hvx("nx_map_#{y}", { PIXELS: y.pixels, RUNS: runs }, select ? select_c(0, leaf) : "", sizes, ["unsigned char"] * n, y.cb * runs, y.cb * runs * 2048, <<~C, shares: select ? [] : [1])
+        const int cb = u / RUNS, run = u % RUNS;
+        const V k = ((const V*)a#{n - 2})[cb], b0 = ((const V*)a#{n - 1})[2 * cb], b1 = ((const V*)a#{n - 1})[2 * cb + 1];
+        #{select ? "const unsigned char* const part0[] = {#{(1..n - 3).map { |j| "a#{j}" }.join(", ")}};" : "const V* x = (const V*)a1 + ((size_t)cb * #{leaf.geom.p} + run * 32) / 2;\nfetch(x + 16, 128, 16);"}
+        V* y = (V*)a0 + ((size_t)cb * #{y.p} + run * 32) / 2;
+        for (int i = 0; i < 16; i++) {
+          const W2 w = Q6_Wqf32_vmpy_VhfVhf(#{select ? "select0(part0, cb, ((size_t)run * 32 + 2 * i) * 64)" : "x[i]"}, k);
+          V v = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(w), b1), Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(w), b0)));
+          #{"v = Q6_Vhf_vmax_VhfVhf(v, #{bound[lo]});" if lo}
+          #{"v = Q6_Vhf_vmin_VhfVhf(v, #{bound[hi]});" if hi}
+          y[i] = v;
+        }
+      C
+    end
+
     # the C that loads vector h of four pixels of selection j: of each source block, the bytes that go to this one
     def self.select_c(j, leaf)
       width = leaf.q ? 1 : 2
@@ -103,17 +206,33 @@ module UopGen
       }
     C
 
+    # for a vgather of a map's last block: the lanes past channel c all hold one number, and 64 reads of one bank of the VTCM take as many
+    # turns (twice the time for a map of 144 channels), so they get numbers that lie side by side in the table
+    def self.apart_c(c)
+      <<~C
+        static const short used[64] __attribute__((aligned(128))) = {#{(Array.new(32) { |i| i <= (c - 1) % 32 ? -1 : 0 } * 2).join(",")}};
+        static const short others[64] __attribute__((aligned(128))) = {#{Array.new(64) { |i| 0x3C00 + i }.join(",")}};
+        INL V apart(V x) { const V k = *(const V*)used; return Q6_V_vor_VV(Q6_V_vand_VV(x, k), Q6_V_vand_VV(*(const V*)others, ~k)); }
+      C
+    end
+
+    # is it an fp16 map's function that is read from a table?
+    def self.function_of?(leaves, expr, quant) = leaves.size == 1 && %i[map select].include?(leaves[0].kind) && quant.nil? && leaves[0].q.nil? && function?(expr)
+
     # y = expr(leaves), of y's pixels; quant: y in 8 bits. Parameters: y, then each leaf's regions
     def self.elementwise(y, leaves, expr, quant = nil)
       width = y.q ? 1 : 2
       alone = leaves.size == 1 && leaves[0].kind != :channel ? leaves[0] : nil
       copied = alone && expr == [:in, 0] && (alone.q == quant || alone.tables)
       table = alone && quant && alone.q && !copied
+      gathered = function_of?(leaves, expr, quant)
       sizes = [y.bytes] + leaves.flat_map { |l| l.kind == :channel ? [y.cb * 256] : l.kind == :select ? l.parts.map(&:bytes) : [l.geom.bytes] }
       sizes << 256 if table
+      sizes << FUNCTION_REGION if gathered
       sizes << 256 * alone.parts.size if copied && alone.tables
       more = +""
-      more << OPS::PRELUDE << FLOATS << (OPS.uses_more(expr)) << (quant ? C8.to_words(*quant) : "") unless copied || table
+      more << OPS::PRELUDE << FLOATS << (OPS.uses_more(expr)) << (quant ? C8.to_words(*quant) : "") unless copied || table || gathered
+      more << function_c(sizes.size - 1) if gathered
       more << TABLE if table || alone&.tables
       head = +""
       arg = 0
@@ -158,8 +277,22 @@ module UopGen
         end
       runs = (y.pixels + 31) / 32
       types = ["unsigned char"] * sizes.size
+      shares = leaves.each_index.select { |j| leaves[j].kind == :map && !leaves[j].q.nil? == !!y.q  && leaves[j].geom.bytes == y.bytes }.map { |j| 1 + leaves[0...j].sum { |l| l.kind == :select ? l.parts.size : 1 } }
+      if gathered
+        more << apart_c(y.c) if y.c % 32 != 0
+        return CV.hvx("nx_map_#{y}", { PIXELS: y.pixels, RUNS: runs, CB: y.cb }, more, sizes, types, y.cb * runs, y.cb * runs * 1024, <<~C, shares: shares)
+          const int cb = u / RUNS, run = u % RUNS, n = PIXELS - run * 32 < 32 ? (PIXELS - run * 32 + 1) / 2 : 16;
+          #{head}
+          V x[#{GATHERED}], *y = (V*)(a0 + ((size_t)cb * #{y.p} + run * 32) * 64);
+          for (int i = 0; i < n; i += #{GATHERED}) {
+            const int px = run * 32 + i * 2, m = n - i < #{GATHERED} ? n - i : #{GATHERED}; (void)px;
+            for (int k = 0; k < m; k++) x[k] = #{alone.kind == :map ? "#{"cb == CB - 1 ? apart(((const V*)in0)[i + k]) : " if y.c % 32 != 0}((const V*)in0)[i + k]" : "select0(part0, cb, ((size_t)px + 2 * k) * 64)"};
+            of(x, y + i, m, a#{sizes.size - 1}, #{OPS.threads(y.cb * runs, y.cb * runs * 1024).positive? ? "core" : "0"});
+          }
+        C
+      end
       CV.hvx("nx_#{table ? "table" : copied ? "select" : "map"}#{"_q8" if y.q}_#{y}", { PIXELS: y.pixels, IMAGES: y.n, HW: y.h * y.w, RUNS: runs }, more, sizes, types,
-             y.cb * runs, y.cb * runs * 1024 * (copied || table ? 1 : 1 + leaves.size), <<~C)
+             y.cb * runs, y.cb * runs * 1024 * (copied || table ? 1 : 1 + leaves.size), <<~C, shares: shares)
                const int cb = u / RUNS, run = u % RUNS;
                #{head}
                V* y = (V*)(a0 + ((size_t)cb * #{y.p} + run * 32) * #{32 * width});
@@ -185,9 +318,8 @@ module UopGen
       vals.each_slice(32).map { |s| [0, 1].map { |o| Array.new(16) { |i| s[2 * i + o] || 0.0 } * 2 }.flatten.pack("e*") }.join
     end
 
-    # over a pixel's channels: f of 16 lanes, each half of a vector on its own; the floats of block cb of two pixels, 0 past channel C
+    # over a pixel's channels: f of 16 lanes, each half of a vector on its own; the lanes of a map's last block that are channels
     def self.lanes(c)
-      keep = [0, 1].map { |o| (Array.new(16) { |i| (c - 1) % 32 >= 2 * i + o ? -1 : 0 } * 2).join(",") }
       <<~C
         #define ACROSS(v, OP) do { \\
             v = OP(v, __builtin_shufflevector(v, v, 8,9,10,11,12,13,14,15,0,1,2,3,4,5,6,7,24,25,26,27,28,29,30,31,16,17,18,19,20,21,22,23)); \\
@@ -195,68 +327,86 @@ module UopGen
             v = OP(v, __builtin_shufflevector(v, v, 2,3,0,1,6,7,4,5,10,11,8,9,14,15,12,13,18,19,16,17,22,23,20,21,26,27,24,25,30,31,28,29)); \\
             v = OP(v, __builtin_shufflevector(v, v, 1,0,3,2,5,4,7,6,9,8,11,10,13,12,15,14,17,16,19,18,21,20,23,22,25,24,27,26,29,28,31,30)); \\
           } while (0)
-        static const int keep[2][32] __attribute__((aligned(128))) = {{#{keep[0]}}, {#{keep[1]}}};
-        INL void block(vf* x, V v, int cb) {
-          const W2 w = Q6_Wqf32_vmpy_VhfVhf(v, Q6_Vh_vsplat_R(0x3C00));
-          x[0] = (vf)s_of(Q6_V_lo_W(w)); x[1] = (vf)s_of(Q6_V_hi_W(w));
-          if (cb == CB - 1) for (int k = 0; k < 2; k++) x[k] = (vf)Q6_V_vand_VV((V)x[k], *(const V*)keep[k]);
-        }
-        INL V halfs(vf e, vf o) { return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q_of((V)o), q_of((V)e))); }
+        static const short keep[64] __attribute__((aligned(128))) = {#{(Array.new(32) { |i| i <= (c - 1) % 32 ? -1 : 0 } * 2).join(",")}};
+        /* the sum of a vector's channels, from the even ones' and the odd ones' sums */
+        INL V total(V even, V odd) { vf v = (vf)s_of(Q6_Vqf32_vadd_Vqf32Vqf32(even, odd)); ACROSS(v, VADD); return (V)v; }
+        INL V half_of(V x) { return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q_of(x), q_of(x))); } /* a pixel's float for all its channels */
       C
     end
 
-    # y = (x - mean) / sqrt(variance + eps) * scale + bias over a pixel's channels: parameters y, x, scale, bias (pack_channels'), fp16 maps
+    # y = (x - mean) / sqrt(variance + eps) * scale + bias over a pixel's channels: parameters y, x, scale, bias (pack_channels'), fp16 maps.
+    # The sums are kept in qf32, everything a value goes through in fp16
     def self.layer_norm(g, eps)
       CV.hvx("nx_px_norm_#{g}", { CB: g.cb, P: g.p, C: g.c }, OPS::PRELUDE + lanes(g.c), [g.bytes, g.bytes, g.cb * 256, g.cb * 256], ["unsigned char"] * 4,
-             (g.pixels + 1) / 2, g.c * g.pixels * 2, <<~C)
-               vf x[CB * 2], sum = vsplat(0.0f), sq = sum;
-               for (int cb = 0; cb < CB; cb++) { block(x + 2 * cb, ((const V*)a1)[cb * (P / 2) + u], cb); sum += x[2 * cb] + x[2 * cb + 1]; }
-               ACROSS(sum, VADD);
-               const vf mean = sum * vsplat(#{OPS.fmt(1.0 / g.c)});
-               for (int k = 0; k < CB * 2; k++) { const vf d = x[k] - mean; sq += d * d; }
-               ACROSS(sq, VADD);
-               /* less what the lanes past C added */
-               const vf r = vrsqrt((sq - vsplat((float)(CB * 32 - C)) * mean * mean) * vsplat(#{OPS.fmt(1.0 / g.c)}) + vsplat(#{OPS.fmt(eps)}));
+             (g.pixels + 1) / 2, g.c * g.pixels * 2, <<~C, shares: [1])
+               const V one = Q6_Vh_vsplat_R(0x3C00), n = qsplat(#{OPS.fmt(1.0 / g.c)});
+               V x[CB], s0 = Q6_V_vzero(), s1 = s0, q0 = s0, q1 = s0;
                for (int cb = 0; cb < CB; cb++) {
-                 const vf *s = (const vf*)a2 + cb * 2, *b = (const vf*)a3 + cb * 2;
-                 ((V*)a0)[cb * (P / 2) + u] = halfs((x[2 * cb] - mean) * r * s[0] + b[0], (x[2 * cb + 1] - mean) * r * s[1] + b[1]);
+                 V v = ((const V*)a1)[cb * (P / 2) + u];
+                 if (cb == CB - 1) v = Q6_V_vand_VV(v, *(const V*)keep);
+                 x[cb] = v;
+                 const W2 a = Q6_Wqf32_vmpy_VhfVhf(v, one), b = Q6_Wqf32_vmpy_VhfVhf(v, v);
+                 s0 = Q6_Vqf32_vadd_Vqf32Vqf32(s0, Q6_V_lo_W(a)); s1 = Q6_Vqf32_vadd_Vqf32Vqf32(s1, Q6_V_hi_W(a));
+                 q0 = Q6_Vqf32_vadd_Vqf32Vqf32(q0, Q6_V_lo_W(b)); q1 = Q6_Vqf32_vadd_Vqf32Vqf32(q1, Q6_V_hi_W(b));
+               }
+               const V mean = s_of(Q6_Vqf32_vmpy_VsfVsf(total(s0, s1), n)), square = s_of(Q6_Vqf32_vmpy_VsfVsf(total(q0, q1), n));
+               const V var = s_of(Q6_Vqf32_vsub_Vqf32Vqf32(q_of(square), Q6_Vqf32_vmpy_VsfVsf(mean, mean)));
+               const V r = half_of((V)vrsqrt(VMAX((vf)var, vsplat(0.0f)) + vsplat(#{OPS.fmt(eps)})));
+               for (int cb = 0; cb < CB; cb++) {
+                 const V *s = (const V*)a2 + cb * 2, *b = (const V*)a3 + cb * 2;
+                 const W2 a = Q6_Wqf32_vmpy_VhfVhf(x[cb], one);
+                 const V d = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vsub_Vqf32Vsf(Q6_V_hi_W(a), mean), Q6_Vqf32_vsub_Vqf32Vsf(Q6_V_lo_W(a), mean)));
+                 const V k = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q_of(s[1]), q_of(s[0])));
+                 const W2 y = Q6_Wqf32_vmpy_VhfVhf(Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(d, r)), k);
+                 ((V*)a0)[cb * (P / 2) + u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(y), b[1]), Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(y), b[0])));
                }
              C
     end
 
-    # over a pixel's channels, fp16 maps
+    # over a pixel's channels, fp16 maps: parameters y, x and exp's table (pack_function)
     def self.softmax(g)
-      CV.hvx("nx_px_softmax_#{g}", { CB: g.cb, P: g.p, C: g.c }, OPS::PRELUDE + lanes(g.c), [g.bytes, g.bytes], ["unsigned char"] * 2, (g.pixels + 1) / 2, g.c * g.pixels * 3, <<~'C')
-        vf x[CB * 2], top = vsplat(-65504.0f), sum = vsplat(0.0f);
-        for (int cb = 0; cb < CB; cb++) {
-          block(x + 2 * cb, ((const V*)a1)[cb * (P / 2) + u], cb);
-          for (int k = 0; k < 2; k++) {
-            if (cb == CB - 1) x[2 * cb + k] = (vf)Q6_V_vor_VV((V)x[2 * cb + k], Q6_V_vand_VV(~*(const V*)keep[k], qsplat(-65504.0f)));
-            top = VMAX(top, x[2 * cb + k]);
-          }
-        }
-        ACROSS(top, VMAX);
-        for (int k = 0; k < CB * 2; k++) { x[k] = (vf)s_of(qexp_s((V)VMAX(x[k] - top, vsplat(-80.0f)))); sum += x[k]; }
-        ACROSS(sum, VADD);
-        const vf r = (vf)s_of(qrecip_q(q_of((V)sum)));
-        for (int cb = 0; cb < CB; cb++) ((V*)a0)[cb * (P / 2) + u] = halfs(x[2 * cb] * r, x[2 * cb + 1] * r);
-      C
+      units, work = (g.pixels + 1) / 2, g.c * g.pixels * 3
+      CV.hvx("nx_px_softmax_#{g}", { CB: g.cb, P: g.p, C: g.c, CORE: OPS.threads(units, work).positive? ? "core" : "0" }, OPS::PRELUDE + lanes(g.c) + function_c(2) + apart_c(g.c), [g.bytes, g.bytes, FUNCTION_REGION],
+             ["unsigned char"] * 3, units, work, <<~C, shares: [1])
+               const V one = Q6_Vh_vsplat_R(0x3C00), least = Q6_Vh_vsplat_R(0xFBFF);
+               V x[CB], e[CB], t = least;
+               for (int cb = 0; cb < CB; cb++) {
+                 V v = ((const V*)a1)[cb * (P / 2) + u];
+                 if (cb == CB - 1) { const V k = *(const V*)keep; v = Q6_V_vor_VV(Q6_V_vand_VV(v, k), Q6_V_vand_VV(least, ~k)); }
+                 x[cb] = v;
+                 t = Q6_Vhf_vmax_VhfVhf(t, v);
+               }
+               const W2 w = Q6_Wqf32_vmpy_VhfVhf(t, one);
+               vf top = VMAX((vf)s_of(Q6_V_lo_W(w)), (vf)s_of(Q6_V_hi_W(w)));
+               ACROSS(top, VMAX);
+               V s0 = Q6_V_vzero(), s1 = s0;
+               for (int cb = 0; cb < CB; cb++) {
+                 const W2 a = Q6_Wqf32_vmpy_VhfVhf(x[cb], one);
+                 x[cb] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vsub_Vqf32Vsf(Q6_V_hi_W(a), (V)top), Q6_Vqf32_vsub_Vqf32Vsf(Q6_V_lo_W(a), (V)top)));
+               }
+               if (C % 32) x[CB - 1] = apart(x[CB - 1]);
+               for (int cb = 0; cb < CB; cb += #{GATHERED}) of(x + cb, e + cb, CB - cb < #{GATHERED} ? CB - cb : #{GATHERED}, a2, CORE);
+               if (C % 32) e[CB - 1] = Q6_V_vand_VV(e[CB - 1], *(const V*)keep);
+               for (int cb = 0; cb < CB; cb++) {
+                 const W2 a = Q6_Wqf32_vmpy_VhfVhf(e[cb], one);
+                 s0 = Q6_Vqf32_vadd_Vqf32Vqf32(s0, Q6_V_lo_W(a)); s1 = Q6_Vqf32_vadd_Vqf32Vqf32(s1, Q6_V_hi_W(a));
+               }
+               const V r = half_of(s_of(qrecip_q(q_of(total(s0, s1)))));
+               for (int cb = 0; cb < CB; cb++) ((V*)a0)[cb * (P / 2) + u] = Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(e[cb], r));
+             C
     end
 
     # an fp16 map's pixels as channels and its channels as pixels; units of a tile of 32 x 32
     def self.transpose(g)
       y = CV::Geom.new(g.pixels, 1, 1, g.c)
-      CV.hvx("nx_px_turn_#{g}", { RUNS: g.p / 32, PI: g.p, PO: y.p }, "", [y.bytes, g.bytes], ["unsigned char"] * 2, g.cb * g.p / 32, g.cb * g.p * 32, <<~'C')
+      CV.hvx("nx_px_turn_#{g}", { RUNS: g.p / 32, PI: g.p, PO: y.p }, CV.turn(4, 2) + CV.turn(8, 2), [y.bytes, g.bytes], ["unsigned char"] * 2, g.cb * g.p / 32, g.cb * g.p * 32, <<~'C')
         const int cb = u / RUNS, run = u % RUNS;
         const V* x = (const V*)a1 + ((size_t)cb * PI + run * 32) / 2;
-        V v[16], t[16];
-        for (int i = 0; i < 16; i++) v[i] = x[i];
-        for (int k = 0; k < 5; k++) { /* each moves a row index's highest bit to the lowest place of a column's */
-          for (int i = 0; i < 8; i++) { const W2 w = Q6_W_vshuff_VVR(v[i + 8], v[i], -2); t[2 * i] = Q6_V_lo_W(w); t[2 * i + 1] = Q6_V_hi_W(w); }
-          for (int i = 0; i < 16; i++) v[i] = t[i];
-        }
+        /* five steps, each moving a row index's highest bit to the lowest place of a column's: three of 8 vectors, two of 4 */
+        V t[16];
+        for (int g = 0; g < 2; g++) turn8(x + g, 2, t + g * 8, 1);
         V* y = (V*)a0 + ((size_t)run * PO + cb * 32) / 2;
-        for (int i = 0; i < 16; i++) y[i] = v[i];
+        for (int g = 0; g < 4; g++) turn4(t + g, 4, y + g * 4, 1);
       C
     end
 

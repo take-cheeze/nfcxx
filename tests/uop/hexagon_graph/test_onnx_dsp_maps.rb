@@ -116,6 +116,16 @@ check(kinds.(n, o) == %w[nx_to_px hmx_conv nx_map nx_px_mean hmx_conv hmx_conv n
 n, o = net(1, 4, 6, 6) { |k| k.op("Mul", [k.conv("x", 4, 1, 1), k.conv("x", 4, 32, 1)]) }
 check(kinds.(n, o).last == "nx_ew", "a map of one channel times others goes by float32: #{kinds.(n, o)}")
 
+# what is x * k + b within bounds, a number a channel, and what is not
+MP = UopGen::OnnxDSPMaps
+x, two = [:in, 0], [:in, 1]
+lin = ->(e) { MP.linear(e, [nil, [2.0, 4.0]], 2) }
+check(lin.([:max, [:add, [:mul, x, two], [:const, 1.0]], [:const, 0.0]]) == [[2.0, 4.0], [1.0, 1.0], 0.0, nil], "x * c + 1, a Relu")
+check(lin.([:sub, two, [:div, x, two]]) == [[-0.5, -0.25], [2.0, 4.0], nil, nil], "c - x / c")
+check(lin.([:min, [:max, [:neg, x], [:const, -1.0]], [:const, 6.0]]) == [[-1.0, -1.0], [0.0, 0.0], -1.0, 6.0], "bounds")
+check(lin.([:add, x, [:mul, x, two]]) == [[3.0, 5.0], [0.0, 0.0], nil, nil], "x twice")
+[[:mul, x, x], [:div, two, x], [:sigmoid, x], [:mul, [:max, x, [:const, 0.0]], two], [:div, x, [:const, 0.0]]].each { |e| check(lin.(e).nil?, "#{e} is not linear") }
+
 unless CC
   puts "test_onnx_dsp_maps: #{$checks} checks passed (CLANG not set: no values)"
   exit

@@ -191,44 +191,65 @@ module UopGen
       C
     end
 
-    # a depthwise convolution: parameters out, x, weights, sums' constants. Four taps at a time: a word is a channel's four pixels times
-    # its four weights
+    # a depthwise convolution: parameters out, x, weights, sums' constants. Four rows of the window side by side, a pixel a vector: a word is
+    # a channel's four pixels of a column, times its four weights
     def self.depthwise(x, y, at, zx, zy, lo, hi)
-      quads = (at[:kh] * at[:kw] + 3) / 4
-      sizes = [y.bytes, x.bytes, y.cb * quads * 128, y.cb * 384]
-      CV.hvx("nx_q8_dw_#{x}_k#{at[:kh]}x#{at[:kw]}", window(x, y, at, zx).merge(QUADS: quads), WINDOW + <<~'C', sizes, ["unsigned char"] * 4, y.cb * y.n * y.h, y.cb * y.pixels * at[:kh] * at[:kw] * 16, <<~D)
-        /* a * m / 2^31, rounded, then the rounding shift that is left */
-        INL V scaled(V a, const V* k) {
-          a = Q6_Vw_vasl_VwVw(a, Q6_V_vand_VV(k[1], Q6_V_vsplat_R(255)));
-          const V p = Q6_Vw_vmpyoacc_VwVwVh_s1_rnd_sat_shift(Q6_Vw_vmpye_VwVuh(a, k[2]), a, k[2]), right = Q6_Vw_vasr_VwVw(k[1], Q6_V_vsplat_R(8));
-          return Q6_Vw_vasr_VwVw(Q6_Vw_vadd_VwVw(p, Q6_Vw_vasl_VwVw(Q6_V_vsplat_R(1), Q6_Vw_vsub_VwVw(right, Q6_V_vsplat_R(1)))), right);
-        }
-      C
-        #{ROWS}
-        const V *w = (const V*)a2 + cb * QUADS, *k = (const V*)a3 + cb * 3;
-        const V zy = Q6_Vh_vsplat_R(#{zy}), lo = Q6_Vb_vsplat_R(#{lo}), hi = Q6_Vb_vsplat_R(#{hi});
-        for (int ox = 0; ox < WO; ox += 4) {
-          V s0 = k[0], s1 = s0, s2 = s0, s3 = s0;
-          const int in = ox >= first && ox + 3 <= last;
-          for (int q = 0; q < QUADS; q++) {
-            V t[4];
-            for (int i = 0; i < 4; i++) { const int j = q * 4 + i; t[i] = j < KH * KW ? four(r[j / KW], ox * SW + j % KW * DW - PL, in) : Q6_V_vzero(); }
-            const W2 a = Q6_W_vshuff_VVR(t[1], t[0], -1), b = Q6_W_vshuff_VVR(t[3], t[2], -1);
+      quads = (at[:kh] + 3) / 4
+      sizes = [y.bytes, x.bytes, y.cb * quads * at[:kw] * 128, y.cb * 384]
+      # pixels of a row that are read: from PL on the map's, the zero point before and after them
+      width = [(y.w + 3) * at[:sw] + (at[:kw] - 1) * at[:dw] + 1, at[:pl] + x.w + 3].max
+      CV.hvx("nx_q8_dw_#{x}_k#{at[:kh]}x#{at[:kw]}", window(x, y, at, zx).merge(QUADS: quads, WIDTH: width), "", sizes, ["unsigned char"] * 4, y.cb * y.n * y.h, y.cb * y.pixels * at[:kh] * at[:kw] * 16, <<~D)
+        const int cb = u / (IMAGES * HO), im = u / HO % IMAGES, oy = u % HO;
+        const unsigned char* x = a1 + ((size_t)cb * PI + (size_t)im * HI * WI) * 32;
+        { const int next = (oy + 1) * SH + (KH - 1) * DH - PT; if (next > 0 && next < HI) fetch(x + (size_t)next * WI * 32, WI * 32, SH); }
+        unsigned char* y = a0 + ((size_t)cb * PO + ((size_t)im * HO + oy) * WO) * 32;
+        const V none = Q6_Vb_vsplat_R(ZX);
+        V z[QUADS][WIDTH];
+        for (int g = 0; g < QUADS; g++) {
+          const UV* r[4]; int in[4];
+          for (int k = 0; k < 4; k++) { const int iy = oy * SH + (4 * g + k) * DH - PT; in[k] = 4 * g + k < KH && iy >= 0 && iy < HI; r[k] = (const UV*)(x + (size_t)(in[k] ? iy : 0) * WI * 32); }
+          for (int i = 0; i < PL; i++) z[g][i] = none;
+          for (int i = 0; i < WI; i += 4) {
+            const V p = in[0] ? r[0][i / 4] : none, q = in[1] ? r[1][i / 4] : none, s = in[2] ? r[2][i / 4] : none, t = in[3] ? r[3][i / 4] : none;
+            const W2 a = Q6_W_vshuff_VVR(q, p, -1), b = Q6_W_vshuff_VVR(t, s, -1);
             const W2 c = Q6_W_vshuff_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -2), d = Q6_W_vshuff_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -2);
-            s0 = Q6_Vw_vrmpyacc_VwVubVb(s0, Q6_V_lo_W(c), w[q]); s1 = Q6_Vw_vrmpyacc_VwVubVb(s1, Q6_V_hi_W(c), w[q]);
-            s2 = Q6_Vw_vrmpyacc_VwVubVb(s2, Q6_V_lo_W(d), w[q]); s3 = Q6_Vw_vrmpyacc_VwVubVb(s3, Q6_V_hi_W(d), w[q]);
+            V* to = z[g] + PL + i;
+            to[0] = Q6_V_lo_W(c); to[1] = Q6_V_hi_W(c); to[2] = Q6_V_lo_W(d); to[3] = Q6_V_hi_W(d);
           }
-          const V p = Q6_Vh_vadd_VhVh(Q6_Vh_vpack_VwVw_sat(scaled(s1, k), scaled(s0, k)), zy), q = Q6_Vh_vadd_VhVh(Q6_Vh_vpack_VwVw_sat(scaled(s3, k), scaled(s2, k)), zy);
-          const V o = Q6_Vub_vmin_VubVub(Q6_Vub_vmax_VubVub(Q6_Vub_vpack_VhVh_sat(q, p), lo), hi);
+          for (int i = PL + WI; i < WIDTH; i++) z[g][i] = none;
+        }
+        const V *w = (const V*)a2 + cb * QUADS * KW, *k = (const V*)a3 + cb * 3;
+        const V zy = Q6_Vh_vsplat_R(#{zy}), lo = Q6_Vb_vsplat_R(#{lo}), hi = Q6_Vb_vsplat_R(#{hi});
+        const V left = Q6_V_vand_VV(k[1], Q6_V_vsplat_R(255)), right = Q6_Vw_vasr_VwVw(k[1], Q6_V_vsplat_R(8)), m = k[2];
+        const V half = Q6_Vw_vasl_VwVw(Q6_V_vsplat_R(1), Q6_Vw_vsub_VwVw(right, Q6_V_vsplat_R(1)));
+        for (int ox = 0; ox < WO; ox += 4) {
+          V p = k[0], q = p, r = p, s = p;
+          #pragma clang loop unroll(full)
+          for (int g = 0; g < QUADS; g++)
+            #pragma clang loop unroll(full)
+            for (int dx = 0; dx < KW; dx++) {
+              const V *v = z[g] + ox * SW + dx * DW, c = w[g * KW + dx];
+              p = Q6_Vw_vrmpyacc_VwVubVb(p, v[0], c); q = Q6_Vw_vrmpyacc_VwVubVb(q, v[SW], c);
+              r = Q6_Vw_vrmpyacc_VwVubVb(r, v[2 * SW], c); s = Q6_Vw_vrmpyacc_VwVubVb(s, v[3 * SW], c);
+            }
+          /* a * m / 2^31, rounded, then the rounding shift that is left */
+          #define SCALE(a) do { a = Q6_Vw_vasl_VwVw(a, left); a = Q6_Vw_vmpyoacc_VwVwVh_s1_rnd_sat_shift(Q6_Vw_vmpye_VwVuh(a, m), a, m); a = Q6_Vw_vasr_VwVw(Q6_Vw_vadd_VwVw(a, half), right); } while (0)
+          SCALE(p); SCALE(q); SCALE(r); SCALE(s);
+          const V e = Q6_Vh_vadd_VhVh(Q6_Vh_vpack_VwVw_sat(q, p), zy), f = Q6_Vh_vadd_VhVh(Q6_Vh_vpack_VwVw_sat(s, r), zy);
+          const V o = Q6_Vub_vmin_VubVub(Q6_Vub_vmax_VubVub(Q6_Vub_vpack_VhVh_sat(f, e), lo), hi);
           if (ox + 3 < WO) *(UV*)(y + ox * 32) = o; else memcpy(y + ox * 32, &o, (WO - ox) * 32);
         }
       D
     end
 
     # w: int8 [C, taps] -> its weights and, for a block of 32 channels, three vectors: the bias, the shifts left | right << 8, the 31-bit multiplier
-    def self.pack_depthwise(w, c, taps, bias, ms, zx)
-      quads = (taps + 3) / 4
-      weights = (0...c).step(32).flat_map { |c0| (0...quads).flat_map { |q| (0...32).flat_map { |i| (0...4).map { |t| c0 + i < c && q * 4 + t < taps ? w[(c0 + i) * taps + q * 4 + t] : 0 } } } }
+    def self.pack_depthwise(w, c, kh, kw, bias, ms, zx)
+      taps = kh * kw
+      weights = (0...c).step(32).flat_map do |c0|
+        (0...(kh + 3) / 4).to_a.product((0...kw).to_a).flat_map do |g, dx|
+          (0...32).flat_map { |i| (0...4).map { |t| c0 + i < c && g * 4 + t < kh ? w[(c0 + i) * taps + (g * 4 + t) * kw + dx] : 0 } }
+        end
+      end
       each = Array.new((c + 31) / 32 * 32) do |j|
         next [0, 1 << 8, 0] if j >= c
 

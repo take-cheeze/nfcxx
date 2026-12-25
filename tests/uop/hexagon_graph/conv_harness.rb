@@ -321,6 +321,20 @@ SHIM = <<~'C'
   S HVX_Vector Q6_Vsf_vmax_VsfVsf(HVX_Vector a, HVX_Vector b) { X2 EACH(32, r.f[i] = x.f[i] > y.f[i] ? x.f[i] : y.f[i]); }
   /* a V68 loses the last bit of a float in such a sum: two here, so that a kernel that relies on it shows */
   S HVX_Vector Q6_Vqf32_vadd_Vqf32Vsf(HVX_Vector a, HVX_Vector b) { X2 U_ r; for (int i = 0; i < 32; i++) r.f[i] = x.f[i] + y.f[i], r.w[i] &= ~3; return r.v; }
+  S HVX_Vector Q6_Vsf_vdmpyacc_VsfVhfVhf(HVX_Vector s, HVX_Vector a, HVX_Vector b) { X2 U_ t = {s}; EACH(32, r.f[i] = t.f[i] + ((float)x.h[2 * i] * y.h[2 * i] + (float)x.h[2 * i + 1] * y.h[2 * i + 1])); }
+  S HVX_Vector Q6_Vhf_vcvt_VsfVsf(HVX_Vector a, HVX_Vector b) { X2 EACH(32, (r.h[2 * i] = x.f[i], r.h[2 * i + 1] = y.f[i])); } /* (as the board does it) */
+  S HVX_Vector Q6_Vhf_vmax_VhfVhf(HVX_Vector a, HVX_Vector b) { X2 EACH(64, r.h[i] = x.h[i] > y.h[i] ? x.h[i] : y.h[i]); }
+  S HVX_Vector Q6_Vhf_vmin_VhfVhf(HVX_Vector a, HVX_Vector b) { X2 EACH(64, r.h[i] = x.h[i] < y.h[i] ? x.h[i] : y.h[i]); }
+  extern int gather_ok;
+  S int g_in_vtcm_(const void* p) { return gather_ok && !((uintptr_t)p & 127); }
+  #define g_in_vtcm g_in_vtcm_
+  S HVX_VectorPair Q6_Wuw_vzxt_Vuh(HVX_Vector a) { U_ x = {a}, p, q; for (int i = 0; i < 32; i++) p.w[i] = x.u[2 * i], q.w[i] = x.u[2 * i + 1]; return (HVX_VectorPair){p.v, q.v}; }
+  #define Q6_vgather_ARMWw(to, from, last, at) gather_(to, table, last, at) /* (the address has 64 bits here) */
+  S void gather_(HVX_Vector* to, const unsigned char* from, int last, HVX_VectorPair at) {
+    U_ x = {at.lo}, y = {at.hi}, r;
+    for (int i = 0; i < 32; i++) { r.s[2 * i] = x.w[i] <= last ? *(const short*)(from + x.w[i]) : 0; r.s[2 * i + 1] = y.w[i] <= last ? *(const short*)(from + y.w[i]) : 0; }
+    *to = r.v;
+  }
   void emu_mac8(const void*, const void*, int, int); void emu_store8(void*);
   void emu_bias(const void*); void emu_mac(const void*, const void*, int); void emu_store(void*);
 C
@@ -386,13 +400,15 @@ MAIN = <<~'C'
 C
 
 # runs a capture's calls in order on input x (floats); the output floats
-def emulate(cap, x, pool: 4, helpers_first: false)
+# gather: does the host grant VTCM, so that the tables are read by vgather
+def emulate(cap, x, pool: 4, helpers_first: false, gather: true)
   Dir.mktmpdir do |dir|
     done = {}
     cap.calls.each do |c|
       next if done[c.name]
 
       src = DG.body(c.src).gsub(/^#include <.*>$/, "")
+      src = src.sub(%r{/\* dma: \*/.*?/\* :dma \*/}m, "static void dma_start(unsigned char* to, const unsigned char* from, size_t n) { memcpy(to, from, n); }\nstatic void dma_wait(void) {}\n")
       src = src.gsub(/__asm__ volatile\("(l2fetch|barrier)[^;]*;/, ";")
                .gsub(/__asm__ volatile\("bias = mxmem\(%0\)" ::"r"\((.*?)\) : "memory"\);/, 'emu_bias(\1);')
                .gsub(/__asm__ volatile\("bias = mxmem2\(%0\)" ::"r"\((.*?)\) : "memory"\);/, 'emu_bias(\1);')
@@ -407,7 +423,7 @@ def emulate(cap, x, pool: 4, helpers_first: false)
     blob = cap.regions.map { |r| (d = r.data.respond_to?(:call) ? r.data.call : r.data) && d }
     File.binwrite(File.join(dir, "blob"), blob.compact.join + x.pack("e*"))
     out, off, n = cap.output
-    main = MAIN + done.keys.map { |k| "void #{k}();\n" }.join + "int main(void) {\n  pool = #{pool}; helpers_first = #{helpers_first ? 1 : 0};\n" \
+    main = MAIN + done.keys.map { |k| "void #{k}();\n" }.join + "int gather_ok = #{gather ? 1 : 0};\nint main(void) {\n  pool = #{pool}; helpers_first = #{helpers_first ? 1 : 0};\n" \
            "  FILE* f = fopen(\"#{dir}/blob\", \"rb\"); unsigned char* R[#{cap.regions.size}]; __hmx_vtcm = guarded(#{Integer(cap.env["HMX_VTCM_KB"]) * 1024});\n"
     cap.regions.each_with_index { |r, i| main += "  R[#{i}] = guarded(#{r.nbytes});\n" }
     blob.each_with_index { |b, i| main += "  if (fread(R[#{i}], 1, #{b.bytesize}, f) != #{b.bytesize}) return 4;\n" if b }

@@ -724,7 +724,7 @@ module UopGen
         gx, gy = CV.geom(xdims, true), CV.geom(dims, true)
         if group > 1 && group == gx.c && group == n
           x = q8.call(xname)
-          wb, kb = C8.pack_depthwise(weights, n, taps, bias, ms, zx)
+          wb, kb = C8.pack_depthwise(weights, n, at[:kh], at[:kw], bias, ms, zx)
           nm, src, nt = C8.depthwise(gx, gy, at, zx, qy[1], lo, hi)
         else
           cols = C8.columns(weights, n, bias, ms, zx, qy[1]) or next false
@@ -736,6 +736,13 @@ module UopGen
             call.call(nm, src, [y.arg, x.arg], nt)
             x = y
             cg, taps = gx.c, at[:kh]
+          elsif group == 1 && dims.size == 4 && CV.patches?(gx, at) && vals[xname].is_a?(Quant)
+            x = f32.call(vals[xname].src)
+            (nm, src, nt), gx, at = CV.patches(gx, dims[2], dims[3], at, vals[xname].q)
+            y = map.call([gx.n, gx.c, gx.h, gx.w], vals[xname].q)
+            call.call(nm, src, [y.arg, x.arg], nt)
+            x = y
+            cg, taps = gx.c, 1
           else x = q8.call(xname)
           end
           wb = -> { C8.pack_weights(weights, n, cg, taps, group, cols) }
@@ -767,8 +774,9 @@ module UopGen
         taps = at[:kh] * at[:kw]
         if depthwise
           nm, src, nt = CV.depthwise(gx, gy, at, add: !add.nil?, top: top)
-          wr = add_region.call(gy.cb * taps * 128, -> { CV.pack_depthwise(w.call, gy.c, taps) })
-          br = add_region.call(gy.cb * 128, CV.pack_depthwise(b, gy.c, 1))
+          wr = add_region.call(gy.cb * ((at[:kh] + 1) / 2) * at[:kw] * 128, -> { CV.pack_depthwise(w.call, gy.c, at[:kh], at[:kw]) })
+          b ||= "\0" * (gy.c * 4)
+          br = add_region.call(gy.cb * 128, b + "\0" * (gy.cb * 128 - b.bytesize))
         else
           nm, src, nt = CV.conv(gx, gy, at, group: group, add: !add.nil?, top: top)
           wr = add_region.call(gy.cb * taps * CV.spans(gx.c, gy.c, group)[1] * CV::TILE, -> { CV.pack_weights(w.call, wshape[0], wshape[1], taps, group) })
@@ -857,6 +865,13 @@ module UopGen
             call.call(nm, src, [y.arg, x.arg], nt)
             x = y
             wd = -> { CV.fold_weights(w.data.unpack("V*"), *w.dims).pack("V*") }
+            ws = [w.dims[0], gy.c]
+          elsif group == 1 && CV.patches?(CV.geom(dims), at) && !(vals[node.inputs[0]].is_a?(Val) && vals[node.inputs[0]].map?)
+            x = f32.call(node.inputs[0])
+            (nm, src, nt), gy, at = CV.patches(CV.geom(dims), *hw, at)
+            y = map.call([gy.n, gy.c, gy.h, gy.w])
+            call.call(nm, src, [y.arg, x.arg], nt)
+            x = y
             ws = [w.dims[0], gy.c]
           else x = px.call(node.inputs[0])
           end
@@ -1103,7 +1118,7 @@ module UopGen
           end
           ax = node["axis"] || -1
           if maps.call(node.inputs[0]) && [-1, dims_of.call(node.inputs[0]).size - 1].include?(ax) &&
-             (y = mp.each_matrix(view_of.call(node.inputs[0])) { |v| map.call(v.dims).tap { |o| mp.run(MP.softmax(CV.geom(v.dims)), o, v) } })
+             (y = mp.each_matrix(view_of.call(node.inputs[0])) { |v| map.call(v.dims).tap { |o| mp.run(MP.softmax(CV.geom(v.dims)), o, v, mp.function([:exp, VW::IT])) } })
             next vals[oname] = y
           end
           x = f32.call(node.inputs[0])
@@ -1504,6 +1519,7 @@ module UopGen
       end
       state.sort_by! { |s| s[1] }
 
+      calls = in_place(calls, regions, input_regions.values + [out_region.call])
       env = { "DSP_GRAPH_REUSE" => "1", "DSP_GRAPH_VTCM_KB" => (8192 - hmx_kb - 72).to_s, "HMX_VTCM_KB" => hmx_kb.to_s }
       env["DSP_GRAPH_KEEP_HMX"] = "1" if keep_hmx
       inputs = g.inputs.map { |x| input_regions.fetch(x.name) { raise Error, "input #{x.name} is not used" } }
@@ -1519,6 +1535,35 @@ module UopGen
       end
       state.each { |s| lines << "state #{out_names.index { |o| out_off[o] == s[1] }} #{s[0]}" }
       [cap, lines]
+    end
+
+    # A kernel that says so (/* in-place: j, .. */) writes its result over operand j when nothing reads that again: less memory, so
+    # more of it is VTCM, and the lines written are there already
+    def self.in_place(calls, regions, pinned)
+      last = {}
+      calls.each_with_index { |c, i| c.args.each { |r, *| last[r] = i } }
+      first = {}
+      calls.each_with_index { |c, i| c.args.each { |r, *| first[r] ||= i } }
+      written = Set.new
+      to = {}
+      calls.each_with_index.map do |c, i|
+        args = c.args.map { |r, off, n| [to[r] || r, off, n] }
+        y, = c.args[0]
+        whole = ->(a) { a[1].zero? && a[2] == regions[a[0]].nbytes }
+        j = DG.listed(c.src, "in-place").find do |k|
+          x, = args[k]
+          last[x] == i && written.include?(x) && !pinned.include?(x) && whole.call(args[k]) && whole.call(c.args[0]) && args.each_with_index.count { |a, l| l.positive? && a[0] == x } == 1 &&
+            regions[x].nbytes == regions[y].nbytes
+        end
+        if j && first[y] == i && !pinned.include?(y) && c.outs == [0]
+          x = args[j][0]
+          to[y] = x
+          last[x] = last[y]
+          args[0] = [x, 0, args[0][2]]
+        end
+        c.outs.each { |o| written << args[o][0] }
+        DG::Call.new(c.name, c.src, args, c.outs, c.nthreads)
+      end
     end
 
     # model path -> the tghx artifact (emit, build with HEXAGON_SDK_ROOT / HEXAGON_TOOLCHAIN, pack); returns emit's info

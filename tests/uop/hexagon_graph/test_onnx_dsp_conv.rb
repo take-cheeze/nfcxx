@@ -42,6 +42,30 @@ n = Net.new(8, 256)
 names = OD.capture(n.model(n.relu6("x"), [8, 256]))[0].calls.map(&:name)
 check(names.size == 1 && names[0].start_with?("nx_ew"), "a Clip of a matrix is an elementwise kernel: #{names}")
 
+# a kernel writes over an operand that nothing reads again, and only then
+n = Net.new(1, 32, 8, 8)
+a = n.conv("x", 32, 32, 1)
+b = n.op("Sigmoid", [a])               # a is read again: kept
+c = n.op("Add", [n.conv(b, 32, 32, 3), a])
+o = n.op("Sigmoid", [n.conv(n.op("Exp", [c]), 32, 32, 1)])
+cap, = OD.capture(n.model(o, [1, 32, 8, 8]))
+at = cap.calls.to_h { |k| [k, k.args.map(&:first)] }
+live = cap.calls.reject { |k| k.name.start_with?("nx_function") }
+sig, exp, sig2 = live.select { |k| k.name.start_with?("nx_map") }
+check(at[sig][0] != at[sig][1], "the first Sigmoid keeps its operand, which the Add reads")
+check([exp, sig2].all? { |k| at[k][0] == at[k][1] }, "Exp and the last Sigmoid write in place: #{at.values}")
+add = live.select { |k| k.name.start_with?("hmx_conv") }[1]
+check(at[add][0] == at[add].last, "the residual's sum is written over its other operand")
+check(cap.calls.count { |k| k.name.start_with?("nx_function") } == 2, "a table a function, loaded once")
+Dir.mktmpdir do |dir| # its table lies in one page of the VTCM: a vgather reads no further
+  DG.emit_capture(dir, cap, cap.env)
+  h = File.read(File.join(dir, "graph.h"))
+  vtcm = h[/G_REG_VTCM\[G_NREG\] = \{(.*?)\}/, 1].split(",").map(&:to_i)
+  bytes = h[/G_REG_BYTES\[G_NREG\] = \{(.*?)\}/, 1].split(",").map(&:to_i)
+  tables = bytes.each_index.select { |i| bytes[i] >= UopGen::OnnxDSPMaps::FUNCTION_REGION && bytes[i] < UopGen::OnnxDSPMaps::FUNCTION_REGION + 512 && vtcm[i] >= 0 }
+  check(tables.size == 2 && tables.all? { |i| (vtcm[i] % 131_072).zero? }, "tables at #{tables.map { |i| vtcm[i] }}")
+end
+
 unless CC
   puts "test_onnx_dsp_conv: #{$checks} checks passed (CLANG not set: no values)"
   exit
@@ -64,6 +88,12 @@ cases = {
   "the first layer, 7x7 stride 2, 35 columns" => one.(3, 13, 35) { |k| k.conv("x", 3, 32, 7, s: 2) },
   "depthwise 3x3" => one.(40, 9, 12) { |k| k.relu6(k.conv("x", 40, 40, 3, group: 40)) },
   "depthwise 5x5 stride 2, an odd map" => one.(32, 13, 11) { |k| k.conv("x", 32, 32, 5, s: 2, group: 32) },
+  "depthwise 4x2, dilated, 3 columns of padding" => one.(33, 11, 7) { |k| k.conv("x", 33, 33, [4, 2], pads: [2, 3, 1, 0], d: 2, group: 33) },
+  "depthwise 7x7 stride 3" => one.(32, 15, 16) { |k| k.conv("x", 32, 32, 7, s: 3, group: 32) },
+  "stride 3, past the last column" => one.(32, 10, 11) { |k| k.conv("x", 32, 32, 2, s: 3, pads: [0, 0, 1, 1]) },
+  "patches of 4x4, a row and a column left over" => one.(3, 13, 21) { |k| k.conv("x", 3, 40, 4, s: 4, pads: [0] * 4) },
+  "patches of 16x16, 2 images" => some.(2, 3, 32, 48) { |k| k.conv("x", 3, 32, 16, s: 16, pads: [0] * 4) },
+  "a max pool, 5x5 stride 1" => one.(40, 7, 9) { |k| k.op("MaxPool", ["x"], kernel_shape: [5, 5], strides: [1, 1], pads: [2, 2, 2, 2]) },
   "a depthwise residual" => one.(32, 6, 7) { |k| k.op("Add", [k.conv(y = k.conv("x", 32, 32, 1), 32, 32, 3, group: 32), y]) },
   "a max pool of negative values, no padding" => one.(35, 9, 9) { |k| k.op("MaxPool", ["x"], kernel_shape: [2, 3], strides: [2, 2]) },
   "an Add of two convolutions" => one.(32, 5, 5) { |k| k.relu(k.op("Add", [k.conv("x", 32, 32, 1), k.conv("x", 32, 32, 3)])) },
@@ -94,6 +124,9 @@ end
 net, out = resnet
 check(compare(net, out, helpers_first: true)[0] < LIMIT, "the helpers before the matrix thread")
 check(compare(net, out, pool: 1)[0] < LIMIT, "one thread")
+n = Net.new(1, 40, 7, 9)
+o = n.op("Mul", [n.op("Sigmoid", ["x"]), "x"])
+check(compare(n, o, gather: false)[0] < LIMIT, "a function without VTCM")
 
 # ***** 8 bits: the kernels are the byte ones, and a result is within one step of the exact one *****
 Q = OM::INT8
@@ -110,6 +143,8 @@ cases8 = {
   "8 bits: 8 groups" => [eight.(1, 64, 5, 7) { |k, x, s| k.conv8(x, s, 64, 64, 3, group: 8) }, %w[nx_to_q8 hmx_q8conv]],
   "8 bits: depthwise 3x3" => [eight.(1, 40, 9, 13, zy: 0) { |k, x, s| k.conv8(x, s, 40, 40, 3, group: 40, dead: true) }, %w[nx_to_q8 nx_q8_dw]],
   "8 bits: depthwise 5x5 stride 2, 3 images" => [eight.(3, 32, 13, 11) { |k, x, s| k.conv8(x, s, 32, 32, 5, s: 2, group: 32) }, %w[nx_to_q8 nx_q8_dw]],
+  "8 bits: depthwise 5x4, stride 1" => [eight.(1, 40, 7, 9) { |k, x, s| k.conv8(x, s, 40, 40, [5, 4], pads: [2, 1, 2, 2], group: 40) }, %w[nx_to_q8 nx_q8_dw]],
+  "8 bits: patches of 5x5, 2 images" => [eight.(2, 3, 16, 25, zy: 100) { |k, x, s| k.conv8(x, s, 3, 40, 5, s: 5, pads: [0] * 4) }, %w[nx_q8patches hmx_q8conv]],
   "8 bits: an Add of two scales, a Relu" => [eight.(1, 35, 6, 7, zy: 9) { |k, x, _| k.relu(k.op("Add", [x, k.q("x", 0.013, 128)])) }, %w[nx_to_q8 nx_to_q8 nx_q8_add]],
   "8 bits: max pool" => [eight.(1, 35, 9, 9, sy: 0.02, zy: 114) { |k, x, _| k.op("MaxPool", [x], kernel_shape: [3, 3], strides: [2, 2], pads: [1, 1, 1, 1]) }, %w[nx_to_q8 nx_q8_max]],
   "8 bits: a MatMul of 3 rows" => [eight.(3, 70) { |k, x, _| k.op("MatMul", [x, k.fixed(OM::INT8, [70, 40], Array.new(2800) { RNG.rand(255) - 127 }, 0.003)]) }, %w[nx_to_q8 hmx_q8conv]],
@@ -119,7 +154,7 @@ cases8 = {
 in_parallel(cases8) { |(n, o, step), _| compare(n, o, step: step) }.each do |what, (e, names)|
   kernels = cases8[what][1]
   puts format("  %-48s within %.2f steps, %.1f %% the same", what, e[0], 100.0 * e[1])
-  check(names.map { |x| x[/\A(hmx_q8conv|hmx_conv|nx_q8fold|nx_to_q8|nx_q8_[a-z]+|nx_px_(?:q8|mean))/] || x } == kernels + %w[nx_q8_px] + [names.last], "#{what}: #{names}")
+  check(names.map { |x| x[/\A(hmx_q8conv|hmx_conv|nx_q8fold|nx_q8patches|nx_to_q8|nx_q8_[a-z]+|nx_px_(?:q8|mean))/] || x } == kernels + %w[nx_q8_px] + [names.last], "#{what}: #{names}")
   check(e[0] < 1.2 && e[1] > 0.9, "#{what}: off by #{e[0]} steps, #{e[1]} the same")
 end
 

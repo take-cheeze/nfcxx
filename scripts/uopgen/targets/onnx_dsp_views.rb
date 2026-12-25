@@ -170,6 +170,8 @@ module UopGen
           to << renumbered(own, views.index(key))
         end
         expr = substitute(expr, to)
+        if quant.nil? && (y = scaled(dims, views, expr)) then return y end
+
         ls = views.map do |kind, v|
           if kind == :channel
             data = MP.pack_channels(v)
@@ -197,8 +199,35 @@ module UopGen
           t = MP.pack_table(expr, l.q, quant)
           args << [@region.call(t.bytesize, t), 0, t.bytesize]
         end
+        args << function(expr) if MP.function_of?(ls, expr, quant)
         run(MP.elementwise(CV.geom(dims, !quant.nil?), ls, expr, quant), y, *args)
         y
+      end
+
+      # an fp16 map times a number a channel and another one added, within bounds (a BatchNormalization, with its Relu), or nil
+      def scaled(dims, views, expr)
+        maps = views.select { |kind, _| kind != :channel }
+        return nil unless expr != IT && maps.size == 1 && maps[0][0] == :map && maps[0][1].parts.all? { |v| v.q.nil? }
+
+        g = CV.geom(dims)
+        k, b, lo, hi = MP.linear(expr, views.map { |kind, v| kind == :channel ? v : nil }, g.c)
+        return nil unless k && (lo.nil? || lo.finite?) && (hi.nil? || hi.finite?)
+
+        l, vals = operand(maps[0][1], :map, nil)
+        ks = CV.f16(k.pack("e*")).each_slice(32).map { |s| ((s + [0] * (32 - s.size)) * 2).pack("v*") }.join
+        y = map(dims)
+        run(MP.scaled(g, l, lo, hi), y, *vals, *[ks, MP.pack_channels(b)].map { |d| [@region.call(d.bytesize, d), 0, d.bytesize] })
+        y
+      end
+
+      # an expression's table of every fp16 value, where the kernels gather from it: loaded once
+      def function(expr)
+        (@functions ||= {})[expr] ||= begin
+          to, from = @region.call(MP::FUNCTION_REGION), @region.call(MP::FUNCTION_BYTES, -> { MP.pack_function(expr) })
+          at = [to, 0, MP::FUNCTION_REGION]
+          run(MP.load_function, at, [from, 0, MP::FUNCTION_BYTES])
+          at
+        end
       end
 
       # the View's elements as the rows of a matrix, whatever its shape, or nil
