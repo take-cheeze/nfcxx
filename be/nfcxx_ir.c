@@ -10006,6 +10006,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       /* The declaration point. Storage is per function, so nothing is printed, except the borrow facts (flag only)
          and the zeroing of a local that its initialization does not cover all of (ir_decl_zero). */
       ir_note(1, stmk_decl, 1);
+      ir_omp_declares(s, d);
       ir_fact_decl(s, d);
       ir_decl_used_static(s);
       ir_decl_zero(s);

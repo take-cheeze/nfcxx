@@ -65,7 +65,9 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - `collapse` takes loops with other statements between them (OpenMP 5.0; GCC 13 does not). The nest is then lowered as loops in each other
   (`ir_omp_walk_loop`), so these statements run once for each iteration of the loop outside, and once more where another thread or chunk goes
   on with that iteration. OpenMP leaves the number open, up to once for each iteration of the innermost loop. The bounds are read before the
-  nest, so one that names a variable made between the loops is refused.
+  nest, so one that names a variable made between the loops is refused. When a bound depends on the variable of a loop outside
+  (`ir_omp_walk_skewed`), the iterations are counted while the nest runs, and an iteration of an outer loop that has none of the thread's is
+  left out with the statements between.
 - The step of a loop may be a sum (`i = i - 12 + 2`, `i = 1 - 6 + 7 + i`: `ir_omp_sum`), a call or a volatile variable. It is computed once.
 - Loops over class iterators and ranges are written again in the front end as loops over a number (`nfcxx_omp_rewrite_loop`), when the first
   value has a class type. The program's variables are set in the innermost loop; with `ordered(n)` after each loop that `collapse` does not
@@ -127,7 +129,9 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   Lines before an explicit instantiation (`template int f<1>(int);`) are for that instance only, and their names are looked up there, in
   the scope of the function (`nfcxx_omp_instance_variants`). A line with a function whose variant is not known is refused (`ir_omp_unvaried`).
 - `begin declare variant`: when the selector cannot match, the tokens up to the end are left out. Else each function defined there gets a
-  name of its own (`nfcxx_omp_between_lines`), and is a variant of the function with the old name and its type.
+  name of its own (`nfcxx_omp_between_lines`), and is a variant of the function with the old name and its type. An operator gets an ordinary name. Of a
+  template, each instance is paired with the variant's instance of the same type after the instantiations (`nfcxx_omp_between_instances`), if the
+  two templates have the same type; an instance without one keeps the base.
 - `dispatch` adds its construct to the selectors for its own call only, not for calls in the arguments; `novariants` and `nocontext` turn the
   choice or that off; when they depend on the running program, the call is written for each value (`ir_omp_dispatch`). `adjust_args` changes
   nothing on the host.
@@ -156,7 +160,9 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   allocator of the program's in the clause, or none (then it is the default one, which `omp_set_default_allocator` changes), a private copy is memory from `GOMP_alloc`, given back with `GOMP_free` at the end of the
   construct. On a task the copy is made in the task, from the one in its data.
   The directive with one makes a local variable such memory from there on (`ir_omp_allocate_var`). It is freed on each way out of the
-  variable's scope, as for the attribute `cleanup`, but not when an exception ends the scope.
+  variable's scope, as for the attribute `cleanup`, but not when an exception ends the scope. An object that is made by code has the memory
+  from its declaration on, before the constructor (`ir_omp_declared`), and the program stops (`abort`) when the allocator has another value at
+  the directive. An exception gives its memory back too, unless it comes from the object's own constructor.
 - `error` is a message of the compiler, or of libgomp with `at(execution)`. (The default backend then still builds the program with gcc, see
   below; `--backend=pathb` stops.)
 - `simd` runs the loop as it is written: it does not ask for vector code.
@@ -175,16 +181,22 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `lastprivate(conditional:)` on `distribute` and `taskloop`, and of something that is not a scalar; `linear` on `distribute simd` of a variable that is not the loop's;
   a reduction of a type that is not arithmetic without a `declare reduction`, one for a base of the item's class with `initializer(omp_priv = X)`
   (GCC refuses that too) or where several bases have one. Loops of a `collapse` with something else between them when a bound
-  depends on it or on an outer loop's variable, or with `inscan`.
+  depends on it, or with `inscan`.
 - `interop` (GCC 13's `omp.h` has no types for it).
 - `declare variant` with `append_args`, with a variant of another type, or with a selector that is not understood (unless it cannot match on
-  the host); `begin declare variant` around a template or an operator, or a function that has no base outside of it. A call through a pointer
+  the host); `begin declare variant` around an explicit specialization, a conversion function, a virtual or friend function, a
+  constructor or a destructor, in a class template, or around a function that has no base outside of it. A call through a pointer
   or a virtual call chooses no variant.
 - `metadirective` with a selector that is not known.
-- The `allocate` directive with an allocator that is not predefined for a variable that is static, a reference or
-  an object of a class with a constructor, destructor or copy operation; an `align` that is not constant.
+- The `allocate` directive with an allocator that is not predefined for a variable that is static or a reference,
+  for an array of variable length of objects with a constructor, destructor or copy operation, and for such an object when something else than
+  declarations of the directive's own variables is between its declaration and the directive (unless the allocator is a constant); an `align` that
+  is not constant.
+- In C, a directive that has a statement (`parallel`, `single`, ...) before a declaration, which is no statement there; GCC refuses it too. In
+  C++ it is one, and is put in a block of its own (`nfcxx_omp_declaration_block`).
 - `reduction(inscan, ...)` on `distribute`, with `ordered`, and with an array section, and `linear` of a class iterator: GCC refuses them too.
-- `tile` and the like under a loop with `ordered(n)` or `inscan`, or of more loops than the one under it makes; `looprange` on `fuse`.
+- `tile` and the like under a loop with `ordered(n)` or `inscan`, or of more loops than the one under it makes; `looprange` that
+  leaves loops out when another directive takes the fused loop.
 - A bit-field in `reduction(inscan, ...)`, and with a reduction of the program's own. GCC refuses these too.
 - `declare variant` before the explicit instantiation of a class; GCC refuses it too.
 - `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
