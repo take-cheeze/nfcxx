@@ -126,6 +126,13 @@ as successors too: for every analysis (the SSA builder's, the e-graph pass's) a 
 block, so no value of the body reaches it and no memory fact flows into it. QBE gets `jmp @BODY`. A promoted slot that is
 live into a pad (read on some path from the pad before it is written) stays in memory, as across a `setjmp`.
 
+A register can be live into a pad too. The front end's own handlers read slots, but the handler of an inlined callee goes on
+into the caller's code after the call: in `f(1) + g(n)`, where `g` has the `try` block, that code reads the register of `f(1)`.
+Such a register is given a slot, stored where it is set and read from in the blocks that a pad reaches
+(`Converter#store_registers_into_pads`, `scripts/pathb-ssa.rb`; `tests/pathb-eh-tables/cases/inline_live_across.cpp`). Without that the
+register's use is not dominated by its definition: the verifier refused the function, and `pathb-cc` compiled the file without the
+optimizer; and once such registers were taken as variables that are zero on the other paths, the value was 0 after the handler.
+
 QBE's own passes must keep the invariant too: its GVN merges equal instructions anywhere and lets GCM place the one
 copy, which put a value shared by the body and a pad where both see it (live into the pad, in a register the allocator
 assigns without the call's location). In a function with pads GVN merges only into a dominating instruction.
