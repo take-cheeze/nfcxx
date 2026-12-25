@@ -135,6 +135,11 @@ with `CLANG` set that every kernel compiles for v68 HVX. The values are checked 
 | ResNet-50 | 7.2 ms | 600 of 600 | 516 / 516 |
 | ResNet-50-D (average pools) | 8.2 ms | 300 of 300 | 261 / 261 |
 | ResNeXt-50-D 32x4d (32 groups) | 9.3 ms | 300 of 300 | 270 / 270 |
+| ShuffleNetV2 1.0 | 2.6 ms | 299 of 300 | 241 / 241 |
+| MobileNetV3-Large 1.0 | 5.2 ms | 300 of 300 | 254 / 254 |
+| EfficientNet-B0 | 9.9 ms | 299 of 300 | 256 / 256 |
+| DenseNet-121 | 11.2 ms | 199 of 200 | 161 / 161 |
+| DeiT-Tiny | 7.7 ms | 200 of 200 | 153 / 153 |
 
 - **Feature maps** are fp16, a pixel's channels side by side in blocks of 32. Two pixels are a vector, and an HMX tile's rows are one
   shuffle away.
@@ -145,6 +150,14 @@ with `CLANG` set that every kernel compiles for v68 HVX. The values are checked 
 - **Depthwise convolutions and pools** run on the HVX threads.
 - **Groups**: an output block (32 channels) reads the input blocks its groups span: one for ResNeXt's.
 - **A batch** is more pixels: a plane holds one image after another, so a tile may span two.
+- **Views** (`onnx_dsp_views.rb`): Reshape, Transpose, Slice, Split, Squeeze, Gather by constants and Concat along the channels only note where
+  a tensor's elements lie in the maps. A channel shuffle is then one selection of channels, and a DenseNet's Concat is read block by block by
+  the kernel that follows it. Only a shape that mixes channels and pixels in one axis goes through float32.
+- **Elementwise ops** (`onnx_dsp_maps.rb`) are joined into one expression and computed when something else reads it: Concat,
+  BatchNormalization and Relu are one kernel. Operands may be maps, a value a channel, or one pixel an image (squeeze and excite).
+- **A transformer's [N, tokens, C]** is a map whose pixels are the tokens. An attention's heads are ranges of its channels, and each head's
+  products run on the HMX with one computed matrix as the weights. LayerNormalization and Softmax run over a pixel's channels.
+  2.2 ms of DeiT's 7.7 are the patches: a 16 x 16 kernel of stride 16 reads 256 taps one at a time, and its input is converted first.
 
 ### Quantized to 8 bits
 
@@ -156,19 +169,28 @@ weights with one scale or one an output) runs in uint8 (`onnx_dsp_conv8.rb`). Ag
 | ResNet-18 | 2.9 ms | 4.1 ms | 395 of 400 | 313 / 313 |
 | MobileNetV2 1.0 (onnxmodelzoo's) | 4.0 ms | 4.6 ms | 366 of 400 | 309 / 309 |
 | ResNet-50 | 5.6 ms | 7.2 ms | 395 of 400 | 342 / 342 |
+| ShuffleNetV2 1.0 | 2.2 ms | 2.6 ms | 194 of 200 | 165 / 164 |
+| MobileNetV3-Large 1.0 | 4.9 ms | 5.2 ms | 179 of 200 | 163 / 161 |
+| DeiT-Tiny | 6.1 ms | 7.7 ms | 178 of 200 | 152 / 149 |
+| EfficientNet-B0 | 8.6 ms | 9.9 ms | 98 of 150 | 53 / 49 |
+| DenseNet-121 | 9.3 ms | 11.2 ms | 51 of 100 | 15 / 14 |
 
-onnxruntime with and without its graph optimizations gives this MobileNetV2 the same class for 139 of 150 images: its layers amplify a
-difference of one step.
+onnxruntime with and without its graph optimizations gives this MobileNetV2 the same class for 139 of 150 images (141 for MobileNetV3, 139 for DeiT,
+130 for EfficientNet, 131 for DenseNet): their layers amplify a difference of one step. This quantization also ruins the last two (they are
+right for about 5 of 6 images in float32), so their rows say nothing about use. Each layer alone, from onnxruntime's inputs, is exact or within
+1 step for the first 22 of both.
 
 - **The HMX** multiplies 64 pixels x 32 uint8 inputs by 32 int8 weights for each of 32 outputs in 8.0 ns (fp16: 32 pixels in 12.1 ns).
   It scales the sums to 8 bits by a table; the scale has 11 bits, so 2 % of the results are off by 1 and none by more.
-- **On the HVX**: depthwise convolutions, Add and MaxPool. The rest (means, average pools, a Relu alone, an Add that something reads
+- **On the HVX**: depthwise convolutions, Add and MaxPool. An expression of one map (sigmoid, hard swish, Gelu) is a table of 256 bytes, a Concat of
+  parts with other scales a table a part; products of maps are computed in float and rounded once. The rest (means, softmax, products of two
+  computed matrices, average pools, a Relu alone, an Add that something reads
   before it is quantized) is done in fp16 between two conversions.
 - **Traps**: a qf32 sum loses the last bit of a float, so rounding to an integer needs fraction bits to spare; the difference of two close
-  fp16 values in qf16 loses its low bits.
+  fp16 values in qf16 loses its low bits. 1 / (1 + exp(-x)) was garbage below x = -87, where the reciprocal's first estimate is negative.
 
-`tests/uop/hexagon_graph/test_onnx_dsp_conv.rb` compiles whole programs for the host, with the HVX intrinsics and the HMX written in C, and
-compares them with the ops done plainly.
+`tests/uop/hexagon_graph/test_onnx_dsp_conv.rb` and `test_onnx_dsp_maps.rb` compile whole programs for the host, with the HVX intrinsics and the HMX written in C, and
+compare them with the ops done plainly.
 
 ## Checked against the fork
 
@@ -202,4 +224,5 @@ while nfcxx passes the product on directly.
 - Make the rest of the layer faster than the fork's: the attention products on the HMX, a KV cache scatter in place of the
   one-hot write, fp16 values between the GEMMs and the elementwise code.
 - Convolutions: buffers planned over the whole graph (`vtcm_plan.rb`), so that maps stay in VTCM between convolutions.
-- Channel shuffles and Concat of maps, 8-bit activation tables (sigmoid, hard swish), 8-bit matrices of transformers.
+- A convolution whose stride is its kernel (a transformer's patches) as a rearrangement of pixels and one 1x1 product.
+- The heads of an attention as one call each for scores, softmax and values, instead of one a head.

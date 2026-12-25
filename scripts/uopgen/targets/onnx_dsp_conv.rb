@@ -35,10 +35,12 @@ module UopGen
       def bytes = cb * p * (q ? 32 : 64) + 128
     end
 
+    # [N, C, H, W], or channels last: [N, C], a transformer's [N, tokens, C]: a pixel each
     def self.geom(dims, q = false)
-      raise Error, "a feature map #{dims.inspect}: [N, C, H, W] or [N, C]" unless [2, 4].include?(dims.size)
+      raise Error, "a feature map of a number" if dims.empty?
+      return Geom.new(dims.last, 1, 1, dims[0..-2].reduce(1, :*), q) unless dims.size == 4
 
-      Geom.new(dims[1], dims[2] || 1, dims[3] || 1, dims[0], q)
+      Geom.new(dims[1], dims[2], dims[3], dims[0], q)
     end
 
     # mt tile rows of ka columns, nt output blocks that read kt of them each; rows: tile rows a step, cols: output blocks a step
@@ -141,6 +143,14 @@ module UopGen
       }
       /* output block n's weights and biases */
       static void prep_w(unsigned char* w, unsigned char* b, int n) {
+        #if WMAP  /* a map of KT * 32 pixels of the outputs' channels: a tile of it is a weight tile. Past its WROWS pixels: 0 */
+        for (int k = 0; k < KT * 16; k++) {
+          V v = *(const V*)(wt_ + ((size_t)n * KT * 32 + 2 * k) * 64);
+          if (2 * k + 1 >= WROWS) v = 2 * k >= WROWS ? Q6_V_vzero() : Q6_V_vand_VV(v, low_half());
+          ((V*)w)[k] = Q6_Vh_vshuff_Vh(v);
+        }
+        *(V*)b = *(V*)(b + 128) = Q6_V_vzero(); (void)bias_;
+        #else
         const unsigned char* from = wt_ + (size_t)n * KT * WT;
         for (int k = 0; k < KT; k++) {
           if (k + 2 < KT) fetch(from + (k + 2) * WT, 128, WT / 128);
@@ -148,6 +158,7 @@ module UopGen
           for (int i = 0; i < WT / 128; i += 4) { const V p = a[i], q = a[i + 1], r = a[i + 2], s = a[i + 3]; o[i] = p; o[i + 1] = q; o[i + 2] = r; o[i + 3] = s; }
         }
         *(V*)b = *(const V*)(bias_ + n * 256); *(V*)(b + 128) = *(const V*)(bias_ + n * 256 + 128);
+        #endif
       }
       static void unpack(int s, int n) {
         const int t0 = s / GROUPS * ROWS, nb = s % GROUPS * COLS + n;
@@ -239,24 +250,25 @@ module UopGen
       [name, core.sub("KNAME", name), threads]
     end
 
-    def self.param(type, bytes, j) = "#{type}* restrict __attribute__((align_value(128))) data#{j}_#{bytes / { "float" => 4, "unsigned char" => 1 }.fetch(type)}"
+    def self.param(type, bytes, j) = "#{type}* restrict __attribute__((align_value(#{type == "float" ? 4 : 128}))) data#{j}_#{bytes / { "float" => 4, "unsigned char" => 1 }.fetch(type)}"
 
     # out = conv(x) [+ add] [clamped to 0 .. top]: parameters out, x, weights, biases [, add]. at: kh kw sh sw dh dw pt pl; top: nil, or
     # the upper bound's fp16 bits. q8 maps: zx, the zero point of x, and the range lo .. hi of the results
-    def self.conv(x, y, at, group: 1, add: false, top: nil, zx: 0, lo: 0, hi: 255)
+    # weights: the map (y's channels, x's channels as its pixels) that is multiplied, instead of constants: a product of two matrices, no biases
+    def self.conv(x, y, at, group: 1, add: false, top: nil, zx: 0, lo: 0, hi: 255, weights: nil)
       taps = at[:kh] * at[:kw]
       from, span = spans(x.c, y.c, group)
       pl = plan(y.p / y.tile, taps * span, y.cb, ka: taps * x.cb, q: x.q)
       wt = x.q ? 1024 : TILE
       a, w = TABLES * TILE, pl.ka * pl.rows * pl.slots(pl.blocks) * TILE
       defs = { CB: x.cb, HI: x.h, WI: x.w, PI: x.p, NT: y.cb, HO: y.h, WO: y.w, PO: y.p, IMAGES: x.n, KA: pl.ka, KT: pl.kt, MT: pl.mt, ROWS: pl.rows, COLS: pl.cols,
-               BLOCKS: pl.blocks, GROUPS: pl.groups, A_AT: a, W_AT: a + w, O_AT: a + w + pl.weights * TILE, Q8: x.q ? 1 : 0, PX: x.tile, WT: wt, ZX: zx, LO: lo, HI8: hi,
+               BLOCKS: pl.blocks, GROUPS: pl.groups, A_AT: a, W_AT: a + w, O_AT: a + w + pl.weights * TILE, Q8: x.q ? 1 : 0, PX: x.tile, WT: wt, ZX: zx, LO: lo, HI8: hi, WMAP: weights ? 1 : 0, WROWS: x.c,
                PAGE: PAGE, ADD: add ? 1 : 0, RELU: top ? 1 : 0, TOP: top || 0, KH: at[:kh], KW: at[:kw], SH: at[:sh], SW: at[:sw], DH: at[:dh],
                DW: at[:dw], PT: at[:pt], PL: at[:pl] }
       raise Error, "#{pl.cols} output blocks a step: too many bias tables" if 2 * pl.cols * 256 > a
 
-      sizes = [y.bytes, x.bytes, pl.kt * pl.nt * wt, pl.nt * 256] + (add ? [y.bytes] : [])
-      body = "  out_ = data0_#{sizes[0]}; in_ = data1_#{sizes[1]}; wt_ = data2_#{sizes[2]}; bias_ = data3_#{sizes[3]}; #{"add_ = data4_#{sizes[4]};" if add}\n  run();\n"
+      sizes = [y.bytes, x.bytes, *(weights ? [weights.bytes] : [pl.kt * pl.nt * wt, pl.nt * 256])] + (add ? [y.bytes] : [])
+      body = "  out_ = data0_#{sizes[0]}; in_ = data1_#{sizes[1]}; wt_ = data2_#{sizes[2]}; #{"bias_ = data3_#{sizes[3]};" unless weights} #{"add_ = data4_#{sizes[4]};" if add}\n  run();\n"
       first = span == x.cb ? "#define FIRST(n) 0\n" : "static const short first_[] = {#{from.map { |b| b * taps }.join(", ")}};\n#define FIRST(n) first_[n]\n"
       finish("hmx_#{"q8" if x.q}conv_#{x}_#{y.c}_k#{at[:kh]}x#{at[:kw]}#{"g#{group}" if group > 1}", TYPES + defs.map { |k, v| "#define #{k} #{v}\n" }.join + first + HMX,
              sizes.each_with_index.map { |n, j| param("unsigned char", n, j) }, body, 0)
