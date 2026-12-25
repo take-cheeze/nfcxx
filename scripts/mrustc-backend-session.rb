@@ -363,6 +363,7 @@ def compile_build(fields)
   # process's work: the compiled step does that in less than half of the time.)
   use_parallel = File.size(ir_file) >= 262_144 && ssa_jobs != "1" &&
                  !(PathbSsaApart.usable?(ssa_helper, ssa_flags) && PathbSsaApart.lopsided?(File.read(ir_file)))
+  PathbSsaApart.begin(ssa_helper, ssa_flags, ir_file) if ssa_fn_cache == "1" && !use_parallel
   # (their methods are looked up when they are called, so the function cache can be there before the SSA step)
   require_relative "pathb-function-cache" if ssa_fn_cache == "1"
   # (a child of run_forked answers with its end: there is nobody then to wait for an assembler)
@@ -375,10 +376,7 @@ def compile_build(fields)
   end
   ENV["NFCXX_READ_MEMO_OUT"] = File.join(MEMO_DIR, "read.ir") if MEMO_DIR
   apart = ssa_fn_cache == "1" && !use_parallel &&
-          PathbSsaApart.run(ssa_helper, ssa_flags, s_file, ir_file, lambda do
-                              load_ssa
-                              asm_helper("check", "amd64_sysv").join("\n") + "\n"
-                            end) { load_ssa }
+          PathbSsaApart.run(s_file)
   load_ssa unless apart
   ssa_rc = apart ? 0 : pathb_ssa_build_main([*ssa_flags, "-o", s_file, ir_file])
   if ssa_rc.zero?
@@ -438,6 +436,9 @@ end
 at_exit { drop_link.call if Process.pid == WORKER }   # (an interrupt too: the copy is beside the program)
 unmade = []       # those that found no base to use
 $served = false   # (a second request is a build that is tried again: that one gets a process of its own)
+# (the compiled SSA step of a build's own worker, which its request then finds started)
+apart_dir, *apart = ENV.delete("NFCXX_SSA_APART_READY").to_s.lines(chomp: true)
+PathbSsaApart.prepare(apart[0], apart.drop(1), apart_dir) if apart[0] && !$stdin.wait_readable(0)
 SSA_PIECES.shift.call until SSA_PIECES.empty? || $stdin.wait_readable(0)
 learn = nil       # what is left to do of the last build
 loop do
@@ -540,12 +541,13 @@ loop do
     learn&.call
     learn = nil
   when "learn"
-    # The dump of a build that this worker did not do (session_learn in mrustc-monomir.sh). It has no answer.
+    # The dump of a build that this worker did not do (session_learn in mrustc-monomir.sh), and what
+    # converts the next one: the compiled SSA step, or an empty name, and its flags. It has no answer.
     mir_text = MEMO_DIR ? (File.read(fields[0]) rescue nil) : nil
     learn = nil
     if mir_text
       memo_learn(mir_text)
-      spare_child("1") { |request| compile_build(request) }
+      spare_child("1", fields[1], fields.drop(2)) { |request| compile_build(request) }
     end
   else
     puts 2
@@ -554,4 +556,5 @@ end
 drop_spare
 drop_link.call
 unmade.each(&:start)
+PathbSsaApart.drop   # (one that no request came for)
 leave_memo(left) if left

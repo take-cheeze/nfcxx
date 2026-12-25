@@ -27,7 +27,9 @@ module PathbSsaApart
   end
 
   # A helper that is started before there is something to convert: its start and its first reads are over then. It reads the
-  # names to keep and the IR from pipes, so it waits, and ends when nobody is left to write to them.
+  # IR and the names to keep from pipes, so it waits, and ends when nobody is left to write to them. It asks for the names
+  # last, once it has converted what is live without them (the edited function, most often): the IR goes to it as soon as the
+  # translator has written it, and the restored entries, which have the names, are read meanwhile.
   class Waiting
     attr_reader :use
 
@@ -47,13 +49,15 @@ module PathbSsaApart
       [names, ir].each(&:close)
     end
 
-    # The assembly, or nil when the helper fails. The block runs beside it.
-    def convert(names, ir)
+    def ir=(text)
+      @ir.write(text)
+      @ir.close
+    end
+
+    # The assembly, or nil when the helper fails.
+    def convert(names)
       @names.write(names)
       @names.close
-      @ir.write(ir)
-      @ir.close
-      yield if block_given?
       ok = Process.wait2(@pid)[1].success?
       @pid = nil
       $stderr.write(File.read(@err))
@@ -92,30 +96,42 @@ module PathbSsaApart
   def drop
     @waiting&.drop
     @waiting = nil
+    @begun = false
   end
 
-  # Writes s_file from ir_file; false, with nothing done, when the helper is not to be used or fails. `check` gives the text
-  # of the pathb_check helper; the block makes that ready, while the helper runs.
-  def run(helper, flags, s_file, ir_file, check, &beside)
-    return false if ENV["NFCXX_ASM_CACHE"].to_s.empty? || !usable?(helper, flags)
+  @begun = false
+
+  # Gives ir_file to the helper, when that is to convert it; `run` does the rest.
+  def begin(helper, flags, ir_file)
+    return if ENV["NFCXX_ASM_CACHE"].to_s.empty? || !usable?(helper, flags)
 
     least = (ENV["NFCXX_SSA_APART_MIN"] || LEAST).to_i
-    return false if File.size(ir_file) < least
+    return if File.size(ir_file) < least
     ir = File.read(ir_file)
-    return false if function_sizes(ir).sum < least
+    return if function_sizes(ir).sum < least
+
+    prepare(helper, flags, File.dirname(ir_file))
+    return unless @waiting
+
+    @waiting.ir = ir
+    @begun = true
+  rescue Errno::EPIPE   # (it ended before it had read everything)
+    drop
+  end
+
+  # Writes s_file from what `begin` was given; false, with nothing done, when the helper is not to be used or fails.
+  def run(s_file)
+    return false unless @begun
 
     cache = PathbAsmCache.open or return false
-    prepare(helper, flags, File.dirname(ir_file))
-    return false unless @waiting
-
-    asm = @waiting.convert(cache.roots.map { |name| "#{name}\n" }.join, ir, &beside)
+    asm = @waiting.convert(cache.roots.map { |name| "#{name}\n" }.join)
     @waiting = nil
     return false unless asm
 
     # (the module's tail, the weak marks and the helpers, starts after QBE's last line)
     at = asm.index("\n.section .note.GNU-stack") or return false
     at = asm.index("\n", at + 1) || asm.size
-    File.write(s_file, asm + cache.finish(asm[0...at], asm[at..] || "", check))
+    File.write(s_file, asm + cache.finish(asm[0...at], asm[at..] || "", -> { "#{PathbAsmEntry::CHECK}\n" }))
     log = ENV["NFCXX_CACHE_LOG"]
     File.open(log, "a") { |f| f.puts "mrustc-ssa apart" } unless log.to_s.empty?
     true

@@ -141,6 +141,17 @@ memo_path() {
   REPLY=$cache/mrustc/memo/$REPLY
 }
 
+# ssa_helper: the compiled SSA step for the worker, which has it convert an edit that leaves much to convert
+# (scripts/pathb-ssa-apart.rb), or empty. Asked for while the frontend runs.
+ssa_helper="" ssa_helper_found=""
+ssa_helper_find() {
+  [ -z "$ssa_helper_found" ] && [ "${NFCXX_MRUSTC_BACKEND_SESSION:-}" = 1 ] || return 0
+  ssa_helper_found=1
+  ssa_helper=$root/build/mrbbc-scripts/pathb-ssa-build
+  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+  [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" = auto ] && nfcxx_mrbbc_fresh "$root" "$ssa_helper" || ssa_helper=""
+}
+
 # A build that will go through the Ruby stages (a cache directory that a build has filled: an edit) starts the session's
 # backend worker for itself, before the frontend: Ruby starts and loads the translator and the SSA step while mrustc
 # runs, and both stages then run in that one process, where they were two started one after the other. It keeps nothing
@@ -150,9 +161,13 @@ backend_start() {
   [ -d "$cache/mrustc/ssa" ] && [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" = auto ] || return 0
   [ -z "${NFCXX_CACHE_ONESHOT:-}" ] && [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${BASH_VERSINFO[0]}" -ge 4 ] || return 0
   tool_path mkfifo && "$REPLY" "$tmp/backend-in" "$tmp/backend-out" 2>/dev/null || return 0
+  # (the compiled SSA step, for the worker to start while the frontend runs: PathbSsaApart.prepare)
+  local ready=""
+  NFCXX_MRUSTC_BACKEND_SESSION=1 ssa_helper_find
+  [ -z "$ssa_helper" ] || printf -v ready '%s\n' "$tmp" "$ssa_helper" ${backend[@]+"${backend[@]}"}
   memo_path
   ( [ "$cache_proc" != own ] || exec 4<&- 5>&-
-    NFCXX_SESSION_MEMO=0 NFCXX_MEMO_FILE=$REPLY exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
+    NFCXX_SESSION_MEMO=0 NFCXX_MEMO_FILE=$REPLY NFCXX_SSA_APART_READY=$ready exec ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb" \
       "$root/scripts/mrustc-backend-session.rb" <"$tmp/backend-in" >"$tmp/backend-out" ) &
   exec 10>"$tmp/backend-in" 11<"$tmp/backend-out" || return 0
   backend_in=11 backend_out=10
@@ -286,6 +301,12 @@ frontend_stop() {
   wait "$early_frontend" 2>/dev/null || true   # (it writes into the directory that the end of this build removes)
   early_frontend=""
 }
+# The early frontend's dump in its place: by the cache helper, which is there and waits, or by mv.
+take_early() {
+  [ -f "$tmp/early/prog.mir" ] || return 0
+  case $cache_proc in ""|none) ;; *) cache_request take "$tmp/early/prog.mir" "$tmp/prog.mir" 2>/dev/null || true ;; esac
+  [ ! -f "$tmp/early/prog.mir" ] || mv "$tmp/early/prog.mir" "$tmp/prog.mir"
+}
 compile_frontend() {
   if [ -n "${NFCXX_MRUSTC_SESSION_DIR:-}" ]; then
     local session=$NFCXX_MRUSTC_SESSION_DIR status
@@ -303,11 +324,11 @@ compile_frontend() {
     [ -n "$early_frontend" ] || { backend_start; translator_start; relinker_start; }
     ssa_helper_find
     IFS= read -r status <&"$NFCXX_EARLY_FRONTEND" && [ "$status" = 0 ] || ok=0
-    [ ! -f "$tmp/early/prog.mir" ] || mv "$tmp/early/prog.mir" "$tmp/prog.mir"
+    take_early
   elif [ -n "$early_frontend" ]; then
     ssa_helper_find
     { [ -n "$early_done" ] && IFS= read -r status <&17 && [ "$status" = 0 ]; } || wait "$early_frontend" || ok=0
-    [ ! -f "$tmp/early/prog.mir" ] || mv "$tmp/early/prog.mir" "$tmp/prog.mir"
+    take_early
   else
     backend_start
     translator_start
@@ -334,7 +355,10 @@ session_leave() {
 }
 session_learn() {
   [ -n "$session_apart" ] && [ -n "${cache:-}" ] && [ -f "$tmp/prog.mir" ] || return 0
-  : >"$tmp/learn"
+  # (the compiled SSA step, which session_leave found fresh, and its flags: the worker starts it for the next build)
+  local helper=$root/build/mrbbc-scripts/pathb-ssa-build
+  [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" = auto ] || helper=""
+  printf '%s\0' "$helper" ${backend[@]+"${backend[@]}"} >"$tmp/learn"
 }
 
 cache_state=""
@@ -524,17 +548,6 @@ run_ssa() {
     ssa+=(-r"$root/scripts/pathb-ssa-parallel.rb")
   fi
   "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@"
-}
-
-# ssa_helper: the compiled SSA step for the worker, which has it convert an edit that leaves much to convert
-# (scripts/pathb-ssa-apart.rb), or empty. Asked for while the frontend runs.
-ssa_helper="" ssa_helper_found=""
-ssa_helper_find() {
-  [ -z "$ssa_helper_found" ] && [ "${NFCXX_MRUSTC_BACKEND_SESSION:-}" = 1 ] || return 0
-  ssa_helper_found=1
-  ssa_helper=$root/build/mrbbc-scripts/pathb-ssa-build
-  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
-  [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" = auto ] && nfcxx_mrbbc_fresh "$root" "$ssa_helper" || ssa_helper=""
 }
 
 compile_backend() {

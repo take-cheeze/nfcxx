@@ -1130,10 +1130,35 @@ and environment as the build's.
 `tests/mrustc/run-monomir.sh --shared` builds the fixtures one after another as first builds with one store, and
 `tests/mrustc/run-shared.sh` checks the rules above.
 
+## What an edit waited for
+
+A trace of an edit of `main` in `speed.rs -O` after all that: the compiled SSA step had everything that it needed except a list of
+names, and between the frontend and the backend the driver did two small things in 8 ms.
+
+- The compiled step got the names to keep first, then the IR. The names come from the restored entries, which the worker reads after it has
+  translated (9 ms in a session; 20 in a build's own worker, which loads the cache's code then too). It now gets the IR as soon as that is written
+  (`PathbSsaApart.begin`) and asks for the names last (`--keep`). What is live without them is not enough to go on: the edited `main` is a
+  static function like any other, that only a restored one names. So it converts the functions that are a quarter of the module's text
+  or more as well, with what they refer to. That is a guess about time only: the prune after the conversion goes by the names, and drops what
+  they do not reach. `tests/mrustc/check-keep.rb` has right and wrong guesses, and names that come late.
+- The worker loaded the Ruby SSA step beside the compiled one for one text, `pathb_check`, which `PathbAsmEntry::CHECK` has.
+- A build's own worker starts the compiled step while the frontend runs, not with the request. A session's did not have it started for the
+  first edit after a first build (7 ms): `session_learn` now says which it is.
+- `probe`, whether a dump was compiled before, took its SHA-256 with Ruby's own code, 4 ms per MB, in a process that has OpenSSL's loaded.
+  And `mv` was a process, for a rename that the cache helper does (`take`): 10.6 ms from the frontend's end to the request, now 5.
+
+`speed.rs -O`, edits of `main` alternating with the scripts before, 40 each: the plain driver 175 ms (195), best quarter 168 (187); a session
+164 (178), best quarter 157 (172). Again an hour later on a faster host, 24 each: 141 (156) and 139 (143). `compare-speed.py`, medians of 8, first
+build and edit: rustc 177 and 194, Relax 574 (until the program runs) and 122, the plain driver 246 and 159, a session 257 and 146.
+
+Tried without enough gain: a rehearsal of the translation after a first build, so that the first edit finds what a second one does (5 ms of one
+edit, for as much work after each first build as an edit is), and QBE started before its input is there (1 ms). The assembly entries' checksums
+are 2 ms with SHA-256; the runtime of the compiled translator, which reads them too, has no CRC.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,
-with the output of one that fails (31 suites, under three minutes on four cores). It is an error there when the snapshot
+with the output of one that fails (32 suites, under three minutes on four cores). It is an error there when the snapshot
 compiler, the session or a compiled helper is missing, where a suite alone would check less. The job runs when a path of
 the `mrustc` filter changes and the `build-and-test` gate requires it then; `tests/ci/scope_check.rb` checks that the
 filter covers the scripts that the route names and that `run-all.sh` runs every suite of the directory.

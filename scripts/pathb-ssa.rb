@@ -2626,23 +2626,37 @@ end
 # emit: nil (the output is text: each form printed), or a lambda called with each form and its Converter (nil for a form
 # printed as it is), whose results are the output (scripts/pathb-ssa-build: forms, so that it does not read the text back).
 # release: a converted function's form is cut to its name in forms, as nothing reads its body again.
-def convert_module(forms, live = nil, emit = nil, release = false)
+# later: a lambda called once live's functions are converted, which returns all that is live: the functions that live did not
+# have are converted then. The output has the module's order either way.
+def convert_module(forms, live = nil, emit = nil, release = false, later = nil)
   install_module(forms)
   converted = 0
   functions = 0
   promoted_total = 0
   main_fn = nil
   main_out = nil
-  output = []
-  fi = 0
-  while fi < forms.size
+  output = []   # (by the forms' numbers, with a nil for each function that is not live)
+  work = (0...forms.size).to_a
+  left = []
+  wi = 0
+  while wi < work.size || (later && !left.empty?)
+    if wi == work.size
+      live = later.call
+      later = nil
+      work = left
+      wi = 0
+    end
+    fi = work[wi]
     form = forms[fi]
-    fi += 1
+    wi += 1
     unless head(form) == "function"
-      output << (emit ? emit.call(form, nil) : sx(form))
+      output[fi] = emit ? emit.call(form, nil) : sx(form)
       next
     end
-    next if live && !live.key?(form[1].raw.delete('"'))
+    if live && !live.key?(form[1].raw.delete('"'))
+      left << fi if later
+      next
+    end
 
     functions += 1
     fn = fn_of(form)
@@ -2650,7 +2664,7 @@ def convert_module(forms, live = nil, emit = nil, release = false)
       conv = Converter.new(fn).run
     rescue Unsupported => e
       $stderr.write(("pathb-ssa: #{sx(fn.name)}: #{e.message}; left unconverted") + "\n")
-      output << (emit ? emit.call(form, nil) : sx(form))
+      output[fi] = emit ? emit.call(form, nil) : sx(form)
       next
     rescue Fail => e
       $stderr.write(("pathb-ssa: VERIFY FAILED in #{sx(fn.name)}: #{e.message}") + "\n")
@@ -2662,10 +2676,10 @@ def convert_module(forms, live = nil, emit = nil, release = false)
       main_fn = fn
       main_out = conv.out
     end
-    output << (emit ? emit.call(form, conv) : conv.render)
-    forms[fi - 1] = ["function", form[1]] if release
+    output[fi] = emit ? emit.call(form, conv) : conv.render
+    forms[fi] = ["function", form[1]] if release
   end
-  [output, functions, converted, promoted_total, main_fn, main_out]
+  [output.compact, functions, converted, promoted_total, main_fn, main_out]
 end
 
 def main(argv)

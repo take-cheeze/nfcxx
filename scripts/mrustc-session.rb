@@ -237,14 +237,14 @@ begin
           if File.exist?("#{ended}/learn") && File.exist?("#{ended}/prog.mir")
             # A build that the worker did not do: it learns its dump (session_learn in the driver).
             File.rename("#{ended}/prog.mir", "#{dir}/learn.mir")
-            learn = true
+            learn = File.read("#{ended}/learn").split("\0", -1)[0...-1]
           end
           remove(ended) unless File.exist?("#{ended}/taken")
         end
         next unless learn
 
-        learn = false
-        fields = ["learn", "#{dir}/learn.mir"]
+        fields = ["learn", "#{dir}/learn.mir", *learn]
+        learn = nil
         # (no answer: a build that asks for nothing of the worker need not wait for it to start)
         backend.write([fields.size, *fields].map { |field| "#{field}\0" }.join)
       end

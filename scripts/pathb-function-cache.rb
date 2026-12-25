@@ -660,7 +660,7 @@ module PathbIncrementalBuild
 
   # The assembly cache: what the restored functions refer to stays in the module (a static only they use would be
   # pruned, and the copy in the assembly would be missing).
-  def live_names(forms)
+  def live_names(forms, *rest)
     live = super
     cache = asm_cache
     return live unless cache&.restored?

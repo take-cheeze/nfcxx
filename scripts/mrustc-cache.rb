@@ -6,7 +6,8 @@ FILES = %w[prog.o crates].freeze
 
 def mir_entry(cache, tmp)
   context = File.read(File.join(tmp, "mir-context"))
-  mir = Digest::SHA256.file(File.join(tmp, "prog.mir")).hexdigest
+  # (a one-shot probe has Ruby's own only, which takes 5 ms for a small program's dump; the other gives the same in 1)
+  mir = (defined?(SHA256) ? SHA256 : Digest::SHA256).file(File.join(tmp, "prog.mir")).hexdigest
   File.join(cache, "mrustc", "mir", context, mir)
 end
 
@@ -269,6 +270,8 @@ end
 
 def request(action, cache, tmp, src = nil, compiler = nil, std = nil, assembler = nil, *args)
   return probe(cache, tmp) ? "hit" : "miss" if action == "probe"
+  # (`take FROM TO`: mv for the driver, which would start a process for it)
+  return File.rename(cache, tmp) && nil if action == "take"
 
   if action == "link-store"
     hash = if compiler.nil? && std.nil? && assembler.nil? && args.empty?
