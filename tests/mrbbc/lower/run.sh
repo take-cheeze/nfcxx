@@ -994,7 +994,10 @@ sed 1d "$work/chrset.rb" > "$work/chrset_thawed.rb"
 sed 's/^WS = .*/WS = "abc".size > 2 ? "a" : "b"/' "$work/chrset.rb" > "$work/chrset_pick.rb"
 { cat "$work/chrset.rb"; printf 'Object.const_set(:WS, "x")\n'; } > "$work/chrset_set.rb"
 { printf '# frozen_string_literal: true\nclass String\n  def include?(o) = o\nend\n'; sed 1d "$work/chrset.rb"; } > "$work/chrset_own.rb"
-for form in "chrset:0 0" "chrset_two:2 0" "chrset_thawed:2 0" "chrset_pick:2 0" "chrset_set:2 0" "chrset_own:0 0" "chrset --module=100,100:0 0"; do
+# (with no character locals, chrl_on, the c of lc is made: one site less, and with no byte loads in place that site calls)
+chrset_on="0 0" chrset_off="2 0"
+[ "$VALUE" != 16 ] && [ "$VALUE" != "$POINTER" ] && chrset_on="0 1" chrset_off="1 1"
+for form in "chrset:$chrset_on" "chrset_two:$chrset_off" "chrset_thawed:$chrset_off" "chrset_pick:$chrset_off" "chrset_set:$chrset_off" "chrset_own:0 0" "chrset --module=100,100:0 0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/chrset.ir" ||
     got="$(grep -c '&"mrbbc_chr_include" ' "$work/chrset.ir") $(grep -c '&"mrbbc_chr_\(enc_\)\?at0\?" ' "$work/chrset.ir")" &&
@@ -1044,8 +1047,8 @@ printf 'def r(x) = "<#{x}>"\ndef r2(x) = r(x)\ndef k(x) = @a = x\ndef g(x) = x\n
 { printf 'class String\n  def b = self << "z"\n  def to_s = self\nend\n'; cat "$work/argu.rb"; } > "$work/argu_str.rb"
 for form in "argu:3" "argu_dm:1" "argu_alias:2" "argu_def:1" "argu_mm:1" "argu_str:0" "argu --module=100,100:0"; do
   # shellcheck disable=SC2086
-  if ! aryinc_ir ${form%%:*} > "$work/argu.ir" || [ "$(grep -c '&"mrbbc_str_new_frozen_ic" ' "$work/argu.ir")" != "${form#*:}" ]; then
-    echo "FAIL argument use: ${form%%:*} shares $(grep -c '&"mrbbc_str_new_frozen_ic" ' "$work/argu.ir"), expected ${form#*:}"
+  if ! aryinc_ir ${form%%:*} > "$work/argu.ir" || [ "$(grep -c '&"mrbbc_str_new_frozen\(_ic\)\?" ' "$work/argu.ir")" != "${form#*:}" ]; then
+    echo "FAIL argument use: ${form%%:*} shares $(grep -c '&"mrbbc_str_new_frozen\(_ic\)\?" ' "$work/argu.ir"), expected ${form#*:}"
     fail=1
   fi
 done

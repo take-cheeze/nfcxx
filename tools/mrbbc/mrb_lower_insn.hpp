@@ -958,7 +958,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                       sh.defined.count("!=") == 0 && sh.native_names.count("!=") == 0 && !sh.dm_dynamic && !sh.dyn_names;
           }
         }
-        if (cmp_arg && word_layout()) {  // STR_CMP_IC: the site's frozen String from its cell (as FSTRING_IC below)
+        if (cmp_arg && word_layout() && ary_index_inline()) {  // STR_CMP_IC: the site's frozen String from its cell (as FSTRING_IC below)
           emit_str_cmp(c, sh, c.reg(x[0]), c.reg(x[0] - 1), item, k.s.size());
           break;
         }
