@@ -779,7 +779,10 @@ struct Opt {
   }
 
   void gvn() {
-    table.assign(1024, -1);
+    size_t all = 64;   // (a power of two; a small function needs no large table)
+    for (const Blk &b : f.blk)
+      while (all < b.ins.size() * 2 && all < 1024) all *= 2;
+    table.assign(all, -1);
     held.assign(f.blk.size(), {});
     locals();
     for (int32_t bi : f.order) {

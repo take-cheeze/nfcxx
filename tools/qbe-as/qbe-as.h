@@ -293,6 +293,16 @@ struct Asm {
 
 	// x86.cpp
 	void instruction(std::string_view name);
+	void encode(std::string_view name);
+	// The bytes of the instructions that name no symbol, by their text: a compiler writes the same few hundred lines again and again.
+	struct KnownInsn {
+		uint64_t hash;
+		uint32_t text, length, bytes, count; // (text and bytes: where in insns_text)
+	};
+	std::vector<KnownInsn> insns;
+	std::vector<uint32_t> insns_at; // a hash table: an index of insns + 1
+	std::vector<char> insns_text;
+	uint64_t lookups = 0; // of symbols by name
 	void branch(uint8_t op, bool call, int cc, Value v, uint8_t rel);
 	bool i386() const { return elf32(); }
 	bool small = false; // after .code16gcc

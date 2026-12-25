@@ -100,13 +100,17 @@ counters by default, so that MIR could compile the hot functions again.
 
 | compile | pathb-jit | with 2 threads | with 1 thread | sljit | sljit with counters | MIR `-O0` | MIR `-O2` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `big.ssa` | 4.8 | 8.6 | 14.3 | 3.8 | 5.4 | 41 | 91 |
-| `eh.ssa` | 4.4 | 7.3 | 13.2 | 5.2 | 6.2 | 33 | 66 |
+| `big.ssa` | 4.2 | 7.6 | 12.4 | 3.8 | 5.4 | 41 | 91 |
+| `eh.ssa` | 4.2 | 6.8 | 12.4 | 5.2 | 6.2 | 33 | 66 |
 | one function | 0.05 | 0.05 | 0.05 | 0.07 | | 0.21 | 0.29 |
 | `big.ssa` from the cache | 0.24 | | | 0.51 | | | |
 | `eh.ssa` from the cache | 0.40 | | | 0.78 | | | |
 
-One thread alone needs 2.5 to 4 times sljit's time, which allocated registers in one pass and optimized nothing, and less than MIR at any level.
+One thread alone needs 2.4 to 3.3 times sljit's time, which allocated registers in one pass and optimized nothing, and less than MIR at any level.
+Of its instructions (callgrind, `big.ssa`), about a quarter each are the register allocation and the assembly text (written by the code generator, read by the
+assembler), a sixth is reading the IL, and no one function has more than 5%. The assembler keeps the bytes of each instruction line that names no symbol, by the line's
+text (`Asm::instruction`): a unit has a few hundred different ones, so nine in ten lines are not parsed. What is left of that quarter needs the code generator to hand
+the assembler instructions and not text.
 
 | run (`tests/pathb-jit/host/kernels.ssa`) | pathb-jit | sljit | MIR `-O2` |
 |---|---:|---:|---:|

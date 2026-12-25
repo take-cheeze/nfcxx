@@ -244,8 +244,10 @@ void scan(std::string_view t, Scan &s) {
           s.names.insert({b, (size_t)(p - b)});
         }
         if (k == Item::Function) {   // its last line begins with }
-          const char *q = (const char *)memmem(p, (size_t)(e - p), "\n}", 2);
-          p = q ? q + 2 : e;
+          // (memchr: the C library's memmem takes several times as long for two bytes)
+          const char *q = p;
+          while ((q = (const char *)memchr(q, '\n', (size_t)(e - q))) && !(++q < e && *q == '}')) {}
+          p = q && q < e ? q + 1 : e;
         } else
           for (int depth = 0; p < e;) {
             if (*p == '"') {

@@ -17,6 +17,7 @@ std::string str(std::string_view s) { return std::string(s); }
 // ---- symbols and sections ----
 
 Sym *Asm::sym(std::string_view n) {
+	lookups++;
 	auto r = symtab.try_emplace(n, nullptr);
 	if (r.second) {
 		syms.emplace_back();
@@ -1121,6 +1122,19 @@ void Asm::run(const char *src) {
 		} else if (quoted)
 			refuse("statement expected");
 		else if (n[0] == '.') {
+			// (a compiler's data is mostly one byte a line: ".byte 115")
+			if (n.size() == 5 && *p == ' ' && p[1] >= '0' && p[1] <= '9' && x86() && format == Format::ELF && !cur->nobits() && !memcmp(n.data(), ".byte", 5)) {
+				const char *q = p + 1;
+				unsigned v = 0;
+				while (*q >= '0' && *q <= '9' && q - p < 5)
+					v = v * 10 + (unsigned)(*q++ - '0');
+				if (*q == '\n' && v < 256 && (p[1] != '0' || q - p == 2)) {
+					cur->after_data = true;
+					cur->data.push_back((uint8_t)v);
+					p = q;
+					continue;
+				}
+			}
 			size_t depth = inputs.size();
 			directive(n);
 			if (inputs.size() > depth)

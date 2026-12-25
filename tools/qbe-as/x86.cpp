@@ -322,6 +322,63 @@ void Asm::instruction(std::string_view name) {
 	}
 	line_insn();
 	cur->after_data = false;
+	// The line as a key, when it is plain: the name and what follows it in the source, with no comment, string or second statement.
+	const char *q = p;
+	bool plain = inputs.empty() && name.data() + name.size() == p;
+	uint64_t h = small ? 0x9e3779b97f4a7c15ull : 0xcbf29ce484222325ull;
+	if (plain) {
+		for (unsigned char c : name)
+			h = (h ^ c) * 0x100000001b3ull;
+		for (unsigned char c; (c = (unsigned char)*q) != '\n' && c; q++) {
+			if (c == ';' || c == '#' || c == '"' || c == '/' || c == '\r' || c == '\\') {
+				plain = false;
+				break;
+			}
+			h = (h ^ c) * 0x100000001b3ull;
+		}
+	}
+	if (!plain)
+		return encode(name);
+	h ^= h >> 29;
+	const uint32_t length = (uint32_t)(q - name.data());
+	if (insns_at.empty())
+		insns_at.assign(1024, 0);
+	for (size_t k = h & (insns_at.size() - 1); insns_at[k]; k = (k + 1) & (insns_at.size() - 1)) {
+		const KnownInsn &x = insns[insns_at[k] - 1];
+		if (x.hash == h && x.length == length && !memcmp(&insns_text[x.text], name.data(), length)) {
+			const uint8_t *b = (const uint8_t *)&insns_text[x.bytes];
+			cur->data.insert(cur->data.end(), b, b + x.count);
+			p = q;
+			return;
+		}
+	}
+	// What the bytes may depend on besides the text: symbols, the place, a prefix that waits for its instruction.
+	Section *const sec = cur;
+	const size_t at = cur->data.size(), fixups = cur->fixups.size(), frags = cur->frags.size(), relocs = cur->relocs.size(), nsyms = syms.size();
+	const uint64_t looked = lookups;
+	encode(name);
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (p != q || cur != sec || cur->after_data || cur->fixups.size() != fixups || cur->frags.size() != frags || cur->relocs.size() != relocs || syms.size() != nsyms ||
+	    lookups != looked || !inputs.empty() || cur->data.size() <= at || cur->data.size() - at > 64)
+		return;
+	const uint32_t count = (uint32_t)(cur->data.size() - at), text = (uint32_t)insns_text.size();
+	insns_text.insert(insns_text.end(), name.data(), name.data() + length);
+	insns_text.insert(insns_text.end(), (const char *)&cur->data[at], (const char *)&cur->data[at] + count);
+	insns.push_back({h, text, length, text + length, count});
+	// (the table may have changed meanwhile: a prefix's instruction is a line of its own)
+	const bool grow = insns.size() * 2 > insns_at.size();
+	if (grow)
+		insns_at.assign(insns_at.size() * 4, 0);
+	for (size_t i = grow ? 0 : insns.size() - 1; i < insns.size(); i++) {
+		size_t j = insns[i].hash & (insns_at.size() - 1);
+		while (insns_at[j])
+			j = (j + 1) & (insns_at.size() - 1);
+		insns_at[j] = (uint32_t)i + 1;
+	}
+}
+
+void Asm::encode(std::string_view name) {
 	TextEncoder e(*this, name);
 	for (;;) {
 		if (*p != ' ' && *p != '\t' && !at_end())

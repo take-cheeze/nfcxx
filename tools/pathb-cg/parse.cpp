@@ -9,9 +9,14 @@
 
 namespace cg {
 
-static bool idc(unsigned char c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$' || c >= 0x80;
-}
+struct IdChars {
+  bool is[256] = {};
+  constexpr IdChars() {
+    for (int c = 0; c < 256; c++) is[c] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$' || c >= 0x80;
+  }
+};
+constexpr IdChars idchars;
+static bool idc(unsigned char c) { return idchars.is[c]; }
 
 static uint32_t hashof(std::string_view s) {
   uint32_t h = 2166136261u;
@@ -54,6 +59,7 @@ struct Lexer {
   explicit Lexer(std::string_view s) : p(s.data()), e(s.data() + s.size()) {}
 
   void blanks() {
+    if (p < e && (unsigned char)*p > ' ' && *p != '#') return;   // (most often)
     while (p < e && (*p == ' ' || *p == '\t')) p++;
     if (p < e && *p == '#')
       while (p < e && *p != '\n') p++;
@@ -89,10 +95,11 @@ struct Lexer {
   }
   std::string_view word() {
     blanks();
-    const char *b = p;
-    while (p < e && idc((unsigned char)*p)) p++;
-    if (b == p) fail("a word expected");
-    return {b, (size_t)(p - b)};
+    const char *b = p, *q = p;
+    while (q < e && idc((unsigned char)*q)) q++;
+    p = q;
+    if (b == q) fail("a word expected");
+    return {b, (size_t)(q - b)};
   }
   std::string_view name() {   // after a sigil: "quoted" with its quotes, or a word
     if (p < e && *p == '"') return quoted();
@@ -163,7 +170,7 @@ constexpr uint32_t key(const char *s, size_t n) {
 constexpr uint32_t operator""_k(const char *s, size_t n) { return key(s, n); }
 
 struct Names {   // the temporaries' or blocks' names of a function
-  std::vector<std::pair<std::string_view, int32_t>> h{256};
+  std::vector<std::pair<std::string_view, int32_t>> h{64};
   size_t n = 0;
   int32_t *find(std::string_view s) {
     if (n * 2 >= h.size()) {
