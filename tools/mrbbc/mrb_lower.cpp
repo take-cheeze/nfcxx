@@ -6562,6 +6562,34 @@ void number_sym_ids(Shared &sh) {
   }
   std::vector<std::size_t> index(n);
   for (std::size_t k = 0; k < n; ++k) index[order[k]] = k;
+  // --no-sym-names: the table is every name the module has a string of, as two such runs, so that a name the program hands
+  // over as a string (an ivar's, a constant's) takes no RAM. The indexes past it have no name.
+  std::vector<std::string> named;
+  std::size_t total_ids = n;
+  if (g_strip_symtab && g_no_sym_names) {
+    std::vector<std::size_t> unnamed;
+    for (const std::size_t id : order) {
+      const std::string &name = sh.sym_id_items[id];
+      if (sh.symbols.count(name) != 0 && name.find('\0') == std::string::npos) named.push_back(name);
+      else unnamed.push_back(id);
+    }
+    const std::set<std::string> indexed(named.begin(), named.end());
+    for (const auto &[name, item] : sh.symbols)
+      if (indexed.count(name) == 0 && name.find('\0') == std::string::npos) named.push_back(name);
+    total_ids = named.size() + unnamed.size();
+    if (total_ids <= 65535) {
+      const auto tail = named.begin() + static_cast<std::ptrdiff_t>(std::min(named.size(), kSymtabHead));
+      std::sort(named.begin(), tail);
+      std::sort(tail, named.end());
+      std::map<std::string, std::size_t> at;
+      for (std::size_t k = 0; k < named.size(); ++k) at.emplace(named[k], k);
+      for (std::size_t k = 0; k < n; ++k)
+        if (const auto it = at.find(sh.sym_id_items[k]); it != at.end()) index[k] = it->second;
+      for (std::size_t k = 0; k < unnamed.size(); ++k) index[unnamed[k]] = named.size() + k;
+    } else {
+      named.clear();
+    }
+  }
   if (runs) {  // a name's index is where its item went
     std::map<std::string, std::size_t> at;
     for (std::size_t k = 0; k < items.size(); ++k) at.emplace(items[k], k);
@@ -6584,7 +6612,15 @@ void number_sym_ids(Shared &sh) {
   body = out.find('\n', body) + 1;
   while (out.compare(body, 8, "  (slot ") == 0) body = out.find('\n', body) + 1;
   if (g_strip_symtab) {
-    if (g_no_sym_names && n_named > 0) {
+    if (!named.empty()) {
+      std::vector<std::string> named_items;
+      named_items.reserve(named.size());
+      for (const std::string &name : named) named_items.push_back(sh.symbols.at(name));
+      emit_name_items(sh, "mrbbc_symtab", named_items);
+      out.insert(body, "  (eval (call void &\"mrbbc_symtab_extra\" (const long " + std::to_string(total_ids) + ")))\n");
+      out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" @\"mrbbc_symtab\" (const long " +
+                           std::to_string(named.size()) + ") @\"mrbbc_symtab\"))\n");
+    } else if (g_no_sym_names && n_named > 0) {
       std::vector<std::string> named_items;
       named_items.reserve(n_named);
       for (std::size_t k = 0; k < n_named; ++k) named_items.push_back(sh.symbols.at(sh.sym_id_items[order[k]]));
@@ -6599,7 +6635,8 @@ void number_sym_ids(Shared &sh) {
                            std::to_string(n) + ") (const long 0)))\n");
     }
     text = std::move(out);
-    for (std::size_t k = 0; k < n; ++k) sh.symtab_at.emplace(sh.sym_id_items[order[k]], k);
+    for (std::size_t k = 0; k < n; ++k) sh.symtab_at.emplace(sh.sym_id_items[k], index[k]);
+    for (std::size_t k = 0; k < named.size(); ++k) sh.symtab_at.emplace(named[k], k);
     return;
   }
   // The table is every symbol name of the module (the ones sym_arg indexes first), so the runtime keeps them in ROM

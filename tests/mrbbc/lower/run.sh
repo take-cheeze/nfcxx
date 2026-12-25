@@ -1246,6 +1246,10 @@ RUBY
       fail=1
     fi
   done
+  if ! grep -q 'mrbbc_symtab_init" @"mrbbc_symtab" (const long [0-9]*) @"mrbbc_symtab"' <<< "$ir"; then
+    echo "FAIL native_name_kept: the runtime cannot search mrbbc_symtab"
+    fail=1
+  fi
 fi
 
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ untyped_natives_overload == $MRBBC_LOWER_ONLY ]]; then
