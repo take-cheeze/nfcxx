@@ -172,7 +172,6 @@ if cxx.empty?
     cxx = File.join(ROOT, "nfcxx")
     ENV["EDG_BUILD"] = edg_build
     ENV["EDG_BASE"] = envd("EDG_BASE", File.join(ROOT, "build/edg-base"))
-    ENV["NFCXX_BACKEND"] = envd("NFCXX_BACKEND", "gcc") unless File.executable?(File.join(ROOT, "build/qbe/qbe"))
   else
     cxx = "g++"
     warn "sycl-build: the host is g++, which names file-local kernel closures differently from the device pass (no kernel for the closure type); build nfcxx's EDG (build/edg, or EDG_BUILD) or pass --cxx" unless mode == "cpu"

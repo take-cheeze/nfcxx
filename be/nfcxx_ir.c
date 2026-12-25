@@ -4864,6 +4864,10 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
         nv = ir_arith(base, ct, lc, rc, ir_nsw_op(ct, a0, a1), &ok);
         if (ok) nv = ir_conv_num(nv, lhs.t);
       } else {
+        /* (the front end converts the right operand to the left one's type, but not in every body that OpenMP has it
+           scan again: `long_bit_field += i` in a loop of a class template's member. An integer of another size is not
+           the value that the operation takes) */
+        if (ct != NULL && ir_is_integer(lhs.t) && ir_is_integer(rhs.t) && ir_size_of(rhs.t) != ir_size_of(lhs.t)) rhs = ir_conv_num(rhs, lhs.t);
         nv = ir_arith(base, lhs.t, cur, rhs, ir_nsw_op(lhs.t, a0, a1), &ok);
       }
       if (!ok) return ir_gap(e->type, "assign-op", 0, (int)k);

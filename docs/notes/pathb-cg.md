@@ -1,33 +1,45 @@
-# Path B's own code generator, for x86-64 (Linux and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
+# Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
 
-`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
-(`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, for the targets it does not have, and for
-`--avx2`. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
-mrbbc's native builds use it through `scripts/mrbbc-codegen`, with the same variable ([mrbbc-pathb.md](mrbbc-pathb.md)).
+`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+(`scripts/pathb-cg.rb`) at the first compile. `tools/pathb-jit` has its sources built in, to compile in process ([pathb-jit.md](pathb-jit.md)).
+
+It took the place of [QBE](https://c9x.me/compile/), whose fork `take-cheeze/qbe` was the submodule `3rd/qbe`: that, `scripts/setup-qbe.sh`,
+`scripts/qbe-amd64.patch` and the switch `NFCXX_PATHB_CODEGEN` are gone, and older notes that name them or files of QBE mean that repository. The IL, which QBE's
+documentation describes with the fork's additions, is in [docs/il](../il/il.txt), and its tests are in `tests/il`.
+
+When pathb-cg cannot be built or cannot compile something, the compile fails with a message, and `scripts/pathb-cc.rb`
+and `scripts/pathb-ssa-build` with status 98: the drivers end the build then, and do not try gcc, which would hide it (`tests/pathb-cg/no-qbe.sh`).
+A script that turns IL into assembly takes the generator from
+`ruby scripts/pathb-cg.rb`, which prints the path and builds it when it is missing or old: `qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}`
+in a shell script, `ENV["QBE"] || PathbCg.path` in Ruby. mrbbc's native builds run it through `scripts/mrbbc-codegen` ([mrbbc-pathb.md](mrbbc-pathb.md)). It takes QBE's arguments, and without `-t` it compiles for the host.
 
 It reads QBE's IL and writes assembly text, as QBE does, so nothing around it changes: the emitter with its lowerings, the driver's
-work on the text, `tools/qbe-as`. That also makes the fallback simple. A function it does not compile is left in the IL that it
-gives to QBE (`--qbe=PATH`), and its own text goes behind QBE's; the two parts call each other as the ABI
-says. QBE is not run when nothing is left for it, and the driver does not ask for its binary then. The data is written here, as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
+work on the text, `tools/qbe-as`. The data is written as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu` when `NFCXX_ASM_CACHE` is empty. The variable is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu`, unless `--qbe=` or `NFCXX_QBE` names another executable with its command line (an older pathb-cg, to compare).
+The assembly cache of the Rust route ([mrustc-speed.md](mrustc-speed.md), "The assembly cache") cuts its output into functions.
 
-## What goes to QBE
+## What it takes
 
-- objects larger than 2 GB;
-- a few forms that only hand-written IL has, such as a phi in a landing pad or a remainder of floats;
-- everything, for the targets that it does not have (`amd64_apple`) and for an option of QBE's that it does not know (`-d`).
+All that QBE compiles, for each target; nothing goes to QBE. What QBE's parser refuses is an error here too, with the file and the line (`parse.cpp`): unknown words,
+an operand of another class than its definition, a phi that does not fit the jumps to its block, a remainder of floats, thread-local
+variables or an environment on i386, and so on. An error ends the tool with status 1 and leaves no output. `--qbe=PATH`, which said what gets the rest once, is ignored.
 
-`NFCXX_PATHB_CG=stats` prints them, with the reason, on the standard error output of the tool (which the driver shows only when it
-fails). `NFCXX_PATHB_CG=strict` makes a failure that is not such a refusal an error; without it, QBE gets that function as well.
-`NFCXX_PATHB_CG_ONLY=A,B` compiles only the functions number A+1 to B, to search for one that is wrong.
+Forms that only hand-written IL has, and what becomes of them:
+
+- Memory of the frame beyond 1 GB in all is taken from the stack pointer at run time, as that of `alloca` is: an offset has 32 bits.
+- A temporary with definitions of class `w` and of class `l` is a `w`: each definition as a long is another temporary, whose low half goes to this one.
+- A temporary that is not defined on each way to its use gets a phi, with 0 for the others (`astray` in `opt.cpp`).
+- A symbol where a float is read is the bits of its address.
+- The block `@eh.lp` is the landing pad of all calls outside of it, for libgcc's personality routine (`__gcc_personality_v0`).
+- `-U` leaves the unwind tables of a function with exception tables, which are of no use without them.
 
 ## The stages
 
 One function at a time (`ir.h` has the data):
 
-1. `parse.cpp`: the IL into instructions over numbered temporaries. A `dbgloc` is no instruction: it becomes an attribute of the
+1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
    instructions after it, so `-g` cannot change the code.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
    simplifications; divisions by constants.
@@ -48,7 +60,7 @@ go through the other.
 
 ## Exceptions
 
-The directives are QBE's (`ehpad`, `ehunwind`, ...; `3rd/qbe/parse.c` describes them), and so is the form of the tables
+The directives are QBE's (`ehpad`, `ehunwind`, ...; [pathb-zero-cost-eh.md](pathb-zero-cost-eh.md) describes them), and so is the form of the tables
 (`emit.h`, `tables`). What is different is that the exception's way is an edge of the control flow graph here. `split_calls`
 (`parse.cpp`) ends a block behind each call that a landing pad may follow, with an edge to the pad next to the one to the rest of
 the block. Dominators, liveness and the slots then need no rules of their own: what a pad reads is live at the end of the call.
@@ -56,11 +68,11 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 - A pad starts with nothing in registers but the exception and the selector (`MEh`: `%rax`, `%rdx`). All else that it reads has a
   slot, stored where the value was made, or is made anew (`entry` in `regalloc.cpp`).
 - Moves for a pad's phis cannot go behind the call. They get a landing pad of their own, which jumps to the shared one. (They
-  come from temporaries that hand-written IL defines more than once; a phi that the IL has in a pad itself is refused.)
+  come from temporaries that hand-written IL defines more than once: the IL itself can have no phi with operands in a pad, as no jump leads there.)
 - What only an exception leads to counts as cold: it goes to the end of the function, and does not keep values in registers.
 - A call of a function that throws nothing (`ehnothrow`) has no edge and no call site. One that has to end in `std::terminate` has
   no call site either, which is how the personality routine knows.
-- `DW.ref.NAME`, the pointers to the typeinfos, are defined once in a file: by QBE if its part has them, else here.
+- `DW.ref.NAME`, the pointers to the typeinfos, are defined once in a file.
 
 ## Variadic functions, `alloca`, `setjmp`
 
@@ -78,6 +90,17 @@ the block. Dominators, liveness and the slots then need no rules of their own: w
 
 ## Memory
 
+The parts of an `alloc` in the entry block (a field of a structure) that only loads and stores of one size use, its address going nowhere
+else, become temporaries first (`promote.cpp`), with phis where they are needed; a float's bits read as an integer are a `cast`. The SSA emitter's IL has few of them, but
+`scripts/pathb-qbe-emit.rb`, which the other languages go through, leaves each variable in a slot: a function of the native `mrbc_rb` with
+12,385 of them had a frame of 86 KB (552 bytes with QBE), and the program ran out of stack. A function that calls `setjmp` is safe because
+the emitters pass the addresses of its slots to a call.
+
+What is left of such allocs is looked at last (`frame.cpp`): a store of bytes that nothing reads any more goes, and allocs that are in use
+at different times, from the first store that is read to the last read in the order of the blocks, share a place, the largest first. An
+aggregate that is passed or returned by value counts as read there. Not in a function that calls `setjmp`.
+`tests/mrustc/hashing.rs` went from 77 KB of text to 60 KB (QBE: 62 KB).
+
 The value numbering (`opt.cpp`) also knows what memory holds: a load of what was just stored or loaded takes the value. It follows
 blocks and joins, not loops. Two symbols may be names of one object (an alias). Stores to an object that nothing reads go.
 
@@ -89,7 +112,7 @@ one reads its other memory again each time.
 
 With `-N` (the driver's default on x86-64 Linux) `if (p == 0) pathb_check(1, 5)` goes when the processor makes the check: when each way on
 from it comes to a load that is used or a store at `p` + less than 4096, or to the end of the program in another failed check, before a call or
-anything else that is seen from outside (`NullChecks` in `opt.cpp`; the rule of QBE's `nullck`, `scripts/qbe-amd64.patch`). It is the last
+anything else that is seen from outside (`NullChecks` in `opt.cpp`; the rule of our QBE's `nullck`). It is the last
 change of the code before the selection, so that no access moves away behind it.
 
 ## x86-64 Windows
@@ -116,8 +139,7 @@ change of the code before the selection, so that no access moves away behind it.
 - `long.cpp`, right behind the SSA form, makes two words of each long: a pair of temporaries, phis, parameters and arguments. A sum's
   carry is a comparison, a product is `mull` with the cross products, a division is a call of libgcc's function, and a shift by a constant
   is moves and shifts. Every later stage sees words only. The second word of a call's result is `Callhi`, behind the call.
-- Floats, thread-local variables, landing pads and atomic operations on longs are refused; QBE, which has none of them there either, then gives
-  its error.
+- Floats, thread-local variables, landing pads and atomic operations on longs are errors, as QBE has none of them there either.
 - Six registers (`%ebp` is always the frame's base) and none for the allocator itself: a move between two slots is a push and a pop, a
   cycle is `xchgl`. `%esi` and `%edi` have no byte registers, so a value whose low byte is read or written prefers the other four, and
   is exchanged with one of them for the instruction where it got none.
@@ -164,8 +186,13 @@ of 49 of the cases in `tests/c` and `tests/cases` with `-Os`: 51,698 bytes, 62,4
 - An aggregate of up to four floats of one size is in as many registers, another of up to 16 bytes in one or two general ones, and a
   larger one is a copy whose address is passed. What an instruction defines is two registers at most, so the registers of such a result
   are stored in its object as a part of the call (`MCallInfo::into`).
-- Jump tables work, but the emitter does not ask for them yet (`Qbe.jtab`): QBE, which gets what is refused, has none for arm64. The
-  same is true of the atomic instructions, which are calls of libatomic. There is no vectorizer: QBE's is not used for arm64 either.
+- Loads and stores have no order here (`Qbe.weak_order`), so the emitter asks for atomic ones: `aloadub`, `aloaduh`, `aloadw`, `aloadl`
+  `%p` and `astoreb`, `astoreh`, `astorew`, `astorel` `%v, %p`, which are this generator's own (arm64 and rv64; to the optimizer they
+  are an `Xadd`, a barrier). They are `ldar` and `stlr`. `xadd` and `cmpxchg` are loops of `ldaxr` and `stlxr`, or `ldaddal` and `casal`
+  for macOS, whose processors all have them. All are sequentially consistent, whatever order was asked for; a relaxed load or store is
+  a plain one. A thread fence is a call of `__pathb_fence` (`dmb ish`). What else is atomic is libatomic's. For QBE, which has no atomic
+  operations and no jump tables on arm64, the emitter leaves all of them to libatomic, and writes decision trees.
+- There is no vectorizer: QBE's is not used for arm64 either.
 - QBE's `va_start` counts a general register as free that an aggregate too large for the rest of them has closed; this one does what
   GCC does (`tests/pathb-cg/cross.sh arm64`, the random signatures).
 
@@ -178,7 +205,8 @@ of 49 of the cases in `tests/c` and `tests/cases` with `-Os`: 51,698 bytes, 62,4
 - What is on the stack has its own size and alignment: a `char` takes one byte, and a structure of floats is packed. The variadic arguments
   are all there, in 8 bytes each, so `va_list` is one pointer and there is no area for the registers. An aggregate that is aligned on
   16 bytes may start at an odd register.
-- The caller extends an argument of 8 or 16 bits to 32 (`sb`, `ub`, `sh`, `uh` in the IL), and the callee its result. The SSA emitter uses
+- The caller extends an argument of 8 or 16 bits to 32 (`sb`, `ub`, `sh`, `uh` in the IL), and the callee its result. (On Linux, AAPCS64, the function
+  that takes it extends it, from the same types of its parameters: `Parser::exts`.) The SSA emitter uses
   those types there (`Qbe.param_cls`); the older one (`--emitter=mruby`) passes a `w`, which is wrong for one on the stack.
 - A thread-local variable is a descriptor, and its address is what the function in there returns (`Tlv`, a call). The value numbering
   leaves one of them where one is enough.
@@ -186,6 +214,17 @@ of 49 of the cases in `tests/c` and `tests/cases` with `-Os`: 51,698 bytes, 62,4
 
 `cross.sh arm64_apple` runs on macOS, and on Linux with clang and `tests/pathb-cg/apple-cc.rb`. That compiles the C parts for macOS, checks
 that clang assembles each file as Mach-O, and then translates the assembly to ELF's terms to run it.
+
+## x86-64 macOS
+
+`amd64_apple` is the x86-64 of Linux in Mach-O's terms: the names, local labels, sections, thread-local variables and exception tables of
+`arm64_apple` (a type is `NAME@GOTPCREL+4` there), no `endbr64`, `@plt` or stack guard. The calling convention is that of Linux.
+
+QBE has no unwind tables there, and so no exceptions; here they are as elsewhere, but without the directives of an epilogue, and with the saved
+registers after the pushes, the lowest first. Then the frame has a compact form (`__compact_unwind`), which the assembler makes from the order of
+the directives without a look at the offsets.
+
+`cross.sh amd64_apple` is as that of `arm64_apple`.
 
 ## riscv64
 
@@ -200,36 +239,90 @@ that clang assembles each file as Mach-O, and then translates the assembly to EL
   aggregate of one or two numbers with a float among them in one register each, and the second half of an aggregate may be on the stack
   while the first is in a register. A `va_list` is one pointer.
 - `__builtin_return_address(0)` and `__builtin_frame_address(0)` are written in place, as there is no frame pointer to find them with.
-- The same as for arm64: no jump tables or atomic instructions are asked for, and there is no vectorizer.
+- Atomic operations as for arm64: loads and stores between `fence`s, `amoadd.aqrl`, a loop of `lr.aqrl` and `sc.rl` (the psABI's mapping,
+  so that they agree with GCC's code). There are vectors with `-V -Y` only (below).
 - `tools/qbe-as` assembles it, unwind tables as well: the linker makes code shorter, so it computes the distances in them.
 
 QBE's `rv64` has no exceptions, and stops at some functions (moves between two spill slots, for one; `sqlite3.c` is among what it does not compile).
 
 ## Loops of vectors
 
-`-V` (the driver's default) turns `vec.cpp` on: a counted loop whose body is one line of blocks (after the small branches have become
-conditional moves) and works on elements of arrays gets a loop of 16-byte vectors (SSE2) in front of it, and the scalar loop does what
-is left. The head of the file has the blocks. Different from QBE's `vec.c`:
+`-V` (the driver's default) turns `vec.cpp` on: a counted loop that works on elements of arrays gets a loop of 16-byte vectors (SSE2) in
+front of it, and the scalar loop does what is left. The head of the file has the blocks. Different from QBE's `vec.c`:
 
-- The number of iterations is computed before the loop, so no comparison in it can overflow, and unsigned, pointer and `!=` tests work.
+- The number of iterations is computed before the loop, so no comparison in it can overflow, and unsigned, pointer and `!=` tests work, up or
+  down, with any step that is a power of two.
 - The addresses are copied as they are; only their step is analysed. Two arrays of which one is written are compared as the exact
-  ranges `[first, first + length)` at run time.
-- A choice between two values is a mask, whether it was a branch or a comparison used as a number.
+  ranges `[first, first + length)` at run time. A 32-bit index whose extension the loop's test does not vouch for (`a[2 * i + 1]`, or an unsigned one
+  in a loop that counts with a sign) has its last value compared before the loop.
+- The body may have branches: it becomes one line of instructions, each with the condition that it is under, and masks choose where the ways meet.
 
-Taken: `w`, `l`, `s` and `d` elements, all of one size; add, sub, mul (not `l`), div of floats, and, or, xor, shifts by constants, neg,
-comparisons of `w`, the index itself as a value, several inductions, and the reductions add, sub, and, or, xor (of floats with `-F`).
+Taken:
 
-What QBE has and this has not: 32-byte vectors (`-Y`), straight-line code as vectors (SLP), loops that count down, steps of two elements,
-stores under a condition, and elements of two sizes (`int` to `double`). Those stay scalar.
+- elements of 1, 2, 4 and 8 bytes, ints and floats. With two sizes in a loop the largest fills a vector and the others are in the low part of one:
+  `char` or `short` to `int`, `int` to `double`, and back. A loop of bytes or shorts only, of which no operation needs the high bits, has them as lanes;
+- add, sub, mul (not of 64 bits), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons (of 64-bit ints with `-Y`),
+  the index itself as a value, several inductions;
+- the reductions add, sub, and, or, xor (of floats with `-F`), the least and the greatest of ints; also under a condition;
+- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written.
 
-40,000 passes over 4,096 elements, seconds (best of several):
+Left scalar, because the vectors would touch memory that the scalar loop does not:
 
-| loop | scalar | QBE | pathb-cg | gcc -O2 |
-|---|---|---|---|---|
-| `a[i] = b[i] + c[i]`, float | 0.068 | 0.024 | 0.012 | 0.040 |
-| `a[i] += b[i] * k`, double | 0.079 | 0.049 | 0.027 | 0.045 |
-| `s += a[i] * 3`, int | 0.084 | 0.031 | 0.030 | (closed form) |
-| `a[i] = min(b[i], m)`, int | 0.057 | 0.050 | 0.015 | 0.043 |
+- a store under a condition with SSE2, unless the other way stores at the same address too. To write the old value back is a write that another
+  thread, or a page that is only read, sees (QBE does it all the same: `tri` in its `vec-if.ssa`, `fguard` in `vec-fif.ssa`). The same for a load under a condition whose address is not read in any case. `-Y` has
+  `vpmaskmov` for elements of 4 and 8 bytes;
+- a store at every other element (QBE writes the ones between back).
+
+And because of a lesser worth: products and signed right shifts of 64 bits, calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
+A loop whose body has a check left (`pathb_check`) has a second exit.
+
+`slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,
+constants, or one value for all. All is done at the place of the last store. Where a load stands behind one of the stores and may read what that wrote, a comparison
+of the addresses chooses between the vectors and the scalar code. There has to be an operation: a mere copy would wait for the smaller
+stores that made it. It is always 16 bytes, and SSE.
+
+With `-Y` (`--avx2`) the vectors have 32 bytes (class `Y`), and the instructions are AVX2's. Only the blocks of the vector loop, the one before it (the
+constants) and the one behind it (the sums) are written in VEX (`Blk::wide`), and the last of them ends with `vzeroupper`: no 32-byte value
+lives longer, so the calls, returns and SSE instructions of the rest never meet a register whose high half is in use, and that code is the same
+as without `-Y`. The value numbering takes no `Y` from another loop for that reason. VEX instructions have a result register of their own and
+read memory at any address, so loads become operands. The frame stays aligned on 16 bytes. A loop of a known length under one 32-byte vector, or with accesses less than that
+apart, gets 16-byte ones. One that turns out to have fewer iterations than a vector has lanes runs in the scalar code: there is no 16-byte loop between. There is no other effect: no fused multiply-add, no AVX outside of loops.
+
+On riscv64 `-V -Y` (`--vectorize --avx2`) is the V extension, RVV 1.0; `-V` alone does nothing there. The vectorizers are the same, with vectors of 16 bytes
+whatever the length of a register is (each `vsetivli` names the lanes), and what RVV has in place of SSE2's sequences: conversions between all
+sizes, products of ints, comparisons of longs, the least and greatest, loads and stores under a condition, and `vlse`/`vsse` for each second
+element, also of stores with nothing between them. A vector is in the `v` register with the number of the `f` register that the allocator gives it, so
+a function has 29 of them: `v0` holds masks, `v1` belongs to the emitter, and `v31` to the moves. No `v` register survives a call. The emitter keeps
+track of the last `vsetivli` in a block and writes the next only when lanes or sizes change. The text begins with `.option arch, +v`, so the assembler
+needs no `-march`, and the program needs such a processor.
+
+40,000 passes over 4,096 elements, seconds of processor time (the best of 60 parts, on a shared machine). QBE's columns are its `-V` and `-V -Y`, gcc's `-O2`
+and `-O2 -mavx2`:
+
+| loop | scalar | QBE | pathb-cg | gcc | QBE `-Y` | pathb-cg `-Y` | gcc `-mavx2` |
+|---|---|---|---|---|---|---|---|
+| `a[i] = b[i] + c[i]`, float | 0.127 | 0.127 | 0.032 | 0.039 | 0.127 | 0.016 | 0.042 |
+| `a[i] += b[i] * k`, double | 0.108 | 0.127 | 0.052 | 0.051 | 0.127 | 0.030 | 0.061 |
+| `s += a[i] * 3`, int | 0.105 | 0.030 | 0.035 | 0.042 | 0.014 | 0.011 | 0.042 |
+| `a[i] = min(b[i], m)`, int | 0.111 | 0.145 | 0.030 | 0.043 | 0.139 | 0.015 | 0.035 |
+| `a[i] = b[i] * c[i] + i`, int | 0.213 | 0.213 | 0.055 | 0.045 | 0.213 | 0.020 | 0.045 |
+| `a[i] = b[i] * 0.5`, int to double | 0.116 | 0.070 | 0.060 | 0.042 | 0.069 | 0.030 | 0.042 |
+| `a[i] = c[i] + m`, signed char to int | 0.099 | 0.071 | 0.029 | 0.035 | 0.071 | 0.012 | 0.035 |
+| `s += u[i]`, unsigned char | 0.084 | 0.063 | 0.019 | 0.042 | 0.066 | 0.007 | 0.042 |
+| `u[i] = v[i] ^ m`, unsigned char | 0.097 | 0.085 | 0.005 | 0.035 | 0.085 | 0.003 | 0.034 |
+| `if (b[i] > m) a[i] = c[i]`, int | 0.148 | 0.132 | 0.148 | 0.101 | 0.149 | 0.017 | 0.132 |
+| `if (b[i] > m) s += c[i]`, int | 0.112 | 0.147 | 0.097 | 0.112 | 0.138 | 0.015 | 0.111 |
+| `a[i]` in 2 to 9, by `if`s, float | 0.107 | 0.085 | 0.043 | 0.065 | 0.086 | 0.022 | 0.064 |
+| `s = max(s, c[i])`, int | 0.085 | 0.043 | 0.034 | 0.083 | 0.043 | 0.017 | 0.047 |
+| `i` from `n - 1` to 0: `a[i] = b[i] + c[i]`, int | 0.127 | 0.127 | 0.032 | 0.041 | 0.125 | 0.015 | 0.041 |
+| pairs (complex numbers), float | 0.128 | 0.127 | 0.022 | 0.032 | 0.128 | 0.019 | 0.028 |
+| `a[i] = b[2 * i] + b[2 * i + 1]`, int | 0.094 | 0.063 | 0.011 | 0.018 | 0.063 | 0.007 | 0.018 |
+| four statements for `i` to `i + 3`, `i += 4`, float | 0.127 | 0.127 | 0.064 | 0.013 | 0.127 | 0.064 | 0.015 |
+| `a[i] = b[i] + m`, 13 at a time | 0.119 | 0.086 | 0.036 | 0.084 | 0.084 | 0.055 | 0.046 |
+| the same, 6 at a time | 0.100 | 0.084 | 0.071 | 0.053 | 0.084 | 0.107 | 0.053 |
+
+The four statements compare the addresses in each iteration, which gcc does once before the loop. The sum under a condition stays scalar without `-Y`, as `c[i]` may not be
+there where the condition does not hold.
 
 ## Options
 
@@ -242,20 +335,23 @@ stores under a condition, and elements of two sizes (`int` to `double`). Those s
 
 ## Checks
 
-`tests/pathb-cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well) through both code generators,
-whose programs have to print the same. Random signatures (`abi.rb`) are compiled by it, by QBE and by the C compiler, and each calls
+`tests/pathb-cg/run.sh` runs the tests of the IL (`tests/il`, which are QBE's) and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
+the C++ compiler says: `il-c.rb` writes their IL as C++, which runs on this machine, whatever the target is. It has the target's NaN and, for csky_fpu, 0 for
+a denormal float. `pads.il` has the forms of the exception tables that the emitter does not write, `swap.rb` makes
+values that change places far away in a frame, and input that is not the IL has to give the line. Random signatures (`abi.rb`) are compiled by it, twice, and by the C compiler, and each calls
 the others' functions: scalars and structures by value, variadic or not. `PATHB_CG_FUZZ=3000 PATHB_CG_SEED=5000` runs others. A NaN's sign may differ, since the order of
 the operands decides it; the random functions have no NaN but the default one.
+The random loops (`loops.rb`) run with four kinds of bodies, with and without `-Y` and `-F`, against `il-c.rb`'s scalar code: one size of elements, the same with floats
+that show each rounding, bodies with several sizes, branches and steps (`mixed`), and straight-line groups over arrays that overlap (`straight`). `cases/vec-edge.ssa`
+has arrays next to pages without access, or that are only read, and indices that wrap.
 
-`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. For riscv64 the
-random functions that QBE cannot compile are counted apart.
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. `cross.sh rv64` has the random loops too, with registers of 128 and 256 bits.
 
-Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_CG=strict NFCXX_PATHB_FALLBACK=error` (without the last, a failed
+Any suite can be run with it: `NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
-`tests/pathb-qbe` and `tests/pathb-eh-tables` run `$QBE` themselves: there, `QBE` has to be a script that runs `pathb-cg --qbe=/bin/false "$@"`,
-which also shows that QBE has no part in it.
+`tests/pathb-qbe` and `tests/pathb-eh-tables` run it themselves; `QBE=PATH` runs them with another executable.
 
-The random functions found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
+The random functions were compared with QBE's code before, and found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
 `swap-slots.ssa`, `isel7.ssa`; `i386/slots.ssa` and `i386/ops.ssa`).
 
 ## Measured

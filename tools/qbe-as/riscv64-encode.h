@@ -132,6 +132,13 @@ enum Form : uint8_t {
 	F_EXTEND,  // two shifts by `size`
 	F_FP3, F_FP2, F_FPR, F_FPCMP, F_FPCMPSWAP, F_FMA, F_FSAME, F_X_F, F_F_X, F_CVT, F_AMO, F_LR,
 	F_LI, F_LLA, F_LGA, F_LATLSIE, F_CALL, F_TAIL, F_J, F_JAL, F_JR, F_JALR, F_FENCE, F_CSRR, F_CSRW, F_CSR3, F_CSRI, F_RDCSR,
+	// vectors (all forms from here on)
+	F_VSET, F_VSETI, F_VLOAD, F_VSTRIDE, // vsetvli, vsetivli; (REG), with a stride
+	F_VV, F_VX, F_VF, F_VI, F_VU,        // vd, vs2, and vs1, a register, or a number (VU: without its sign)
+	F_VUN, F_VV0,                        // vd, vs2; vd
+	F_VMERGE,                            // F_VV and so on by `size`, and v0
+	F_VMV,                               // vd, and a source by `size`
+	F_VXS,                               // a scalar register and vs2
 };
 
 struct Insn { // (no padding between the fields: the borrow checker reads a copy of it as uninitialized)
@@ -159,6 +166,70 @@ struct Table {
 		for (auto &o : order)
 			for (uint32_t d = 0; d < 2; d++)
 				t[n + (d ? ".d" : ".w") + o.suffix] = {f, r(f5 << 2 | o.bits, 2 + d, 0x2f)};
+	}
+
+	// The vector instructions: NAME.FORMS, funct6, and the forms: v, x, f, i or u (vs1, a register, a number); w: the first source is wide
+	void vectors() {
+		const uint32_t opv = 0x57, vm = 1u << 25;
+		t["vsetvli"] = {F_VSET, opv | 7 << 12};
+		t["vsetivli"] = {F_VSETI, opv | 7 << 12 | 3u << 30};
+		for (uint32_t k = 0; k < 4; k++) {
+			const std::string bits = std::to_string(8 << k) + ".v";
+			const uint32_t width = (k ? 4 + k : 0) << 12 | vm;
+			t["vle" + bits] = {F_VLOAD, 0x07 | width};
+			t["vse" + bits] = {F_VLOAD, 0x27 | width};
+			t["vlse" + bits] = {F_VSTRIDE, 0x07 | width | 2u << 26};
+			t["vsse" + bits] = {F_VSTRIDE, 0x27 | width | 2u << 26};
+		}
+		static const struct {
+			const char *n;
+			uint32_t f6;
+			const char *forms;
+		} ops[] = {
+			{"vadd.v", 0, "vxi"}, {"vsub.v", 2, "vx"}, {"vrsub.v", 3, "xi"}, {"vminu.v", 4, "vx"}, {"vmin.v", 5, "vx"}, {"vmaxu.v", 6, "vx"},
+			{"vmax.v", 7, "vx"}, {"vand.v", 9, "vxi"}, {"vor.v", 10, "vxi"}, {"vxor.v", 11, "vxi"}, {"vrgather.v", 12, "vxu"},
+			{"vslideup.v", 14, "xu"}, {"vslidedown.v", 15, "xu"}, {"vmseq.v", 24, "vxi"}, {"vmsne.v", 25, "vxi"}, {"vmsltu.v", 26, "vx"},
+			{"vmslt.v", 27, "vx"}, {"vmsleu.v", 28, "vxi"}, {"vmsle.v", 29, "vxi"}, {"vmsgtu.v", 30, "xi"}, {"vmsgt.v", 31, "xi"},
+			{"vsll.v", 37, "vxu"}, {"vsrl.v", 40, "vxu"}, {"vsra.v", 41, "vxu"}, {"vnsrl.w", 44, "vxu"}, {"vnsra.w", 45, "vxu"},
+			{"vfadd.v", 0, "Vf"}, {"vfsub.v", 2, "Vf"}, {"vfmin.v", 4, "Vf"}, {"vfmax.v", 6, "Vf"}, {"vfdiv.v", 32, "Vf"}, {"vfmul.v", 36, "Vf"},
+			{"vmfeq.v", 24, "Vf"}, {"vmfle.v", 25, "Vf"}, {"vmflt.v", 27, "Vf"}, {"vmfne.v", 28, "Vf"}, {"vmul.v", 37, "MX"},
+			{"vmand.m", 25, "m"}, {"vmor.m", 26, "m"}, {"vmxor.m", 27, "m"},
+		};
+		for (auto &x : ops)
+			for (const char *f = x.forms; *f; f++) {
+				const char c = *f;
+				const uint32_t f3 = c == 'v' ? 0 : c == 'V' ? 1 : c == 'M' || c == 'm' ? 2 : c == 'i' || c == 'u' ? 3 : c == 'x' ? 4 : c == 'f' ? 5 : 6;
+				const Form form = c == 'x' || c == 'X' ? F_VX : c == 'f' ? F_VF : c == 'i' ? F_VI : c == 'u' ? F_VU : F_VV;
+				t[std::string(x.n) + (c == 'u' ? 'i' : c == 'V' || c == 'M' ? 'v' : c == 'X' ? 'x' : c)] = {form, opv | vm | x.f6 << 26 | f3 << 12, (uint8_t)(c == 'm')};
+			}
+		static const struct {
+			const char *n;
+			uint32_t f6, f3, a;
+		} one[] = {
+			{"vzext.vf8", 18, 2, 2}, {"vsext.vf8", 18, 2, 3}, {"vzext.vf4", 18, 2, 4}, {"vsext.vf4", 18, 2, 5}, {"vzext.vf2", 18, 2, 6},
+			{"vsext.vf2", 18, 2, 7}, {"vfcvt.xu.f.v", 18, 1, 0}, {"vfcvt.x.f.v", 18, 1, 1}, {"vfcvt.f.xu.v", 18, 1, 2}, {"vfcvt.f.x.v", 18, 1, 3},
+			{"vfcvt.rtz.xu.f.v", 18, 1, 6}, {"vfcvt.rtz.x.f.v", 18, 1, 7}, {"vfwcvt.f.xu.v", 18, 1, 10}, {"vfwcvt.f.x.v", 18, 1, 11},
+			{"vfwcvt.f.f.v", 18, 1, 12}, {"vfwcvt.rtz.xu.f.v", 18, 1, 14}, {"vfwcvt.rtz.x.f.v", 18, 1, 15}, {"vfncvt.f.xu.w", 18, 1, 18},
+			{"vfncvt.f.x.w", 18, 1, 19}, {"vfncvt.f.f.w", 18, 1, 20}, {"vfncvt.rtz.xu.f.w", 18, 1, 22}, {"vfncvt.rtz.x.f.w", 18, 1, 23},
+			{"vfsqrt.v", 19, 1, 0},
+		};
+		for (auto &x : one)
+			t[x.n] = {F_VUN, opv | vm | x.f6 << 26 | x.f3 << 12 | x.a << 15};
+		t["vid.v"] = {F_VV0, opv | vm | 20u << 26 | 2 << 12 | 17 << 15};
+		t["vmv1r.v"] = {F_VUN, opv | vm | 39u << 26 | 3 << 12, 1};
+		const uint32_t move = opv | 23u << 26;
+		t["vmerge.vvm"] = {F_VMERGE, move, F_VV};
+		t["vmerge.vxm"] = {F_VMERGE, move | 4 << 12, F_VX};
+		t["vmerge.vim"] = {F_VMERGE, move | 3 << 12, F_VI};
+		t["vfmerge.vfm"] = {F_VMERGE, move | 5 << 12, F_VF};
+		t["vmv.v.v"] = {F_VMV, move | vm, F_VV};
+		t["vmv.v.x"] = {F_VMV, move | vm | 4 << 12, F_VX};
+		t["vmv.v.i"] = {F_VMV, move | vm | 3 << 12, F_VI};
+		t["vfmv.v.f"] = {F_VMV, move | vm | 5 << 12, F_VF};
+		t["vmv.s.x"] = {F_VMV, opv | vm | 16u << 26 | 6 << 12, F_VX};
+		t["vfmv.s.f"] = {F_VMV, opv | vm | 16u << 26 | 5 << 12, F_VF};
+		t["vmv.x.s"] = {F_VXS, opv | vm | 16u << 26 | 2 << 12, 0};
+		t["vfmv.f.s"] = {F_VXS, opv | vm | 16u << 26 | 1 << 12, 1};
 	}
 
 	Table() {
@@ -264,6 +335,7 @@ struct Table {
 		}
 		t["fcvt.s.d"] = {F_CVT, r(32, 7, 0x53) | 1 << 20, 3, 0, true};
 		t["fcvt.d.s"] = {F_CVT, r(33, 0, 0x53), 3, 0, false};
+		vectors();
 		t["fmv.x.w"] = {F_X_F, r(112, 0, 0x53)};
 		t["fmv.x.d"] = {F_X_F, r(113, 0, 0x53)};
 		t["fmv.w.x"] = {F_F_X, r(120, 0, 0x53)};
@@ -282,15 +354,15 @@ template <class In> struct Encoder {
 
 	Encoder(In &in) : in(in) {}
 
-	uint32_t reg(bool fp = false) {
+	uint32_t reg(int kind = 0) { // 1: of floats, 2: of vectors
 		uint32_t r;
-		if (!in.try_reg(r, fp))
+		if (!in.try_reg(r, kind))
 			in.bad();
 		return r;
 	}
-	uint32_t next(bool fp = false) {
+	uint32_t next(int kind = 0) {
 		in.comma();
-		return reg(fp);
+		return reg(kind);
 	}
 	static int64_t range(int64_t v, int64_t lo, int64_t hi) {
 		if (v < lo || v > hi)
@@ -345,6 +417,52 @@ template <class In> struct Encoder {
 			if (n == c.n)
 				return c.v;
 		refuse("CSR not supported: " + std::string(n));
+	}
+
+	// the last source of a vector instruction, in its field; v0.t behind it
+	uint32_t source(uint8_t form) {
+		in.comma();
+		if (form == F_VI)
+			return ((uint32_t)imm(-16, 15) & 31) << 15;
+		if (form == F_VU)
+			return (uint32_t)imm(0, 31) << 15;
+		return reg(form == F_VV ? 2 : form == F_VF ? 1 : 0) << 15;
+	}
+	uint32_t masked(uint32_t op) {
+		if (!in.more())
+			return op;
+		if (in.word_name() != "v0.t")
+			in.bad();
+		return op & ~(1u << 25);
+	}
+	uint32_t vtype() { // e32, m1, ta, ma
+		uint32_t v = 8;
+		static const struct {
+			const char *n;
+			uint32_t v;
+		} sizes[] = {{"e8", 0}, {"e16", 1}, {"e32", 2}, {"e64", 3}}, groups[] = {{"m1", 0}, {"m2", 1}, {"m4", 2}, {"m8", 3}, {"mf8", 5}, {"mf4", 6}, {"mf2", 7}};
+		in.comma();
+		std::string_view n = in.word_name();
+		for (auto &x : sizes)
+			if (n == x.n)
+				v = x.v << 3 | 0x100;
+		in.comma();
+		n = in.word_name();
+		bool known = false;
+		for (auto &x : groups)
+			if (n == x.n)
+				v |= x.v, known = true;
+		in.comma();
+		n = in.word_name();
+		known &= n == "ta" || n == "tu";
+		v |= (n == "ta") << 6;
+		in.comma();
+		n = in.word_name();
+		known &= n == "ma" || n == "mu";
+		v |= (n == "ma") << 7;
+		if (!known || !(v & 0x100))
+			in.bad();
+		return (v & 0xff) << 20;
 	}
 
 	void run(const Insn &x) {
@@ -546,6 +664,52 @@ template <class In> struct Encoder {
 			a = next() << 20;
 			in.comma();
 			return word(op | rd | a | in.address());
+		case F_VSET:
+			rd = reg() << 7;
+			a = next() << 15;
+			return word(op | rd | a | vtype());
+		case F_VSETI:
+			rd = reg() << 7;
+			in.comma();
+			a = (uint32_t)imm(0, 31) << 15;
+			return word(op | rd | a | vtype());
+		case F_VLOAD:
+		case F_VSTRIDE:
+			rd = reg(2) << 7;
+			in.comma();
+			a = in.address();
+			if (x.form == F_VSTRIDE)
+				a |= next() << 20;
+			return word(masked(op) | rd | a);
+		case F_VV:
+		case F_VX:
+		case F_VF:
+		case F_VI:
+		case F_VU:
+			rd = reg(2) << 7;
+			rd |= next(2) << 20;
+			a = source(x.form);
+			return word((x.size ? op : masked(op)) | rd | a);
+		case F_VUN:
+			rd = reg(2) << 7;
+			a = next(2) << 20;
+			return word((x.size ? op : masked(op)) | rd | a);
+		case F_VV0:
+			rd = reg(2) << 7;
+			return word(masked(op) | rd);
+		case F_VMERGE:
+			rd = reg(2) << 7;
+			rd |= next(2) << 20;
+			a = source(x.size);
+			if (next(2))
+				in.bad();
+			return word(op | rd | a);
+		case F_VMV:
+			rd = reg(2) << 7;
+			return word(op | rd | source(x.size));
+		case F_VXS:
+			rd = reg(x.size) << 7;
+			return word(op | rd | next(2) << 20);
 		default: in.bad();
 		}
 	}
@@ -561,7 +725,7 @@ template <class In> struct Encoder {
 
 // ---- without text ----
 
-enum Kind : uint8_t { REG, FREG, IMM, MEM, NAME };
+enum Kind : uint8_t { REG, FREG, IMM, MEM, NAME, VREG };
 struct Op {
 	Kind k = IMM;
 	uint8_t r = 0;
@@ -579,9 +743,10 @@ inline Op any(Kind k, int r, int64_t v = 0) {
 }
 inline Op x(int r) { return any(REG, r); }
 inline Op f(int r) { return any(FREG, r); }
+inline Op v(int r) { return any(VREG, r); }
 inline Op mem(int base, int64_t offset = 0) { return any(MEM, base, offset); } // 8(sp) is mem(2, 8)
 inline Op imm(int64_t v) { return any(IMM, 0, v); }
-inline Op name(std::string_view n) { // a rounding mode, a fence's set, a CSR; N must live on
+inline Op name(std::string_view n) { // a rounding mode, a fence's set, a CSR, vsetvli's "e32", the mask "v0.t"; N must live on
 	Op o;
 	o.k = NAME;
 	o.name = n;
@@ -626,8 +791,8 @@ struct Values { // an Encoder's IN
 			bad();
 	}
 	bool none() { return !count; }
-	bool try_reg(uint32_t &r, bool fp = false) {
-		if (at >= count || o[at].k != (fp ? FREG : REG))
+	bool try_reg(uint32_t &r, int kind = 0) {
+		if (at >= count || o[at].k != (kind == 2 ? VREG : kind ? FREG : REG))
 			return false;
 		r = o[at].r;
 		used = at + 1;

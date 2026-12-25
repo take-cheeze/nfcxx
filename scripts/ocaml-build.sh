@@ -8,7 +8,7 @@
 #            --ocamlc-flag F (passed to ocamlc, repeatable)
 #
 # Pipeline: ocamlc -> bytecode executable -> tools/ocamlbc/ocaml_lower (IR modules + data file) ->
-# scripts/pathb-qbe-emit.rb -> build/qbe/qbe -> cc, linked with tools/ocamlbc/runtime/ocamlrt.c (ocamlrt_ox.c for OxCaml) and libcamlrun.a.
+# scripts/pathb-qbe-emit.rb -> tools/pathb-cg -> cc, linked with tools/ocamlbc/runtime/ocamlrt.c (ocamlrt_ox.c for OxCaml) and libcamlrun.a.
 # Exit status: 1 for a compile error of ocamlc (its message on stderr), 3 for a refusal of the front end.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -94,10 +94,11 @@ mkdir -p "$work/ir"
 emit() {
   local ir=$1
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$ir" > "$ir.ssa" || return 1
-  "$root/build/qbe/qbe" "$ir.ssa" > "$ir.s" || return 1
+  "$codegen" "$ir.ssa" > "$ir.s" || return 1
 }
 export -f emit
-export root
+codegen=$(ruby "$root/scripts/pathb-cg.rb")
+export root codegen
 ls "$work"/ir/*.ir | xargs -P "$jobs" -I{} bash -c 'emit {}' || { echo "ocaml-build: emitting the IR failed" >&2; exit 1; }
 cc -o "$work/linked" "$work"/ir/*.ir.s "$work/data.c" "$rt" "$stdlib/libcamlrun.a" "${libs[@]}"
 # The debug events go after the ELF image, in a bytecode trailer the runtime reads from its own executable.

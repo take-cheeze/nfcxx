@@ -41,7 +41,7 @@ into the copied `edg_eccp_config`): `cc -E | cproc-qbe | qbe | cc -c`; the link 
 - **Signed overflow wraps without any flags**: cproc/QBE don't exploit C UB, so `tests/cases/signed_overflow_wraps.cpp`
   passes on the QBE backend without `-fwrapv`. Division by zero, `INT_MIN / -1` and float->int overflow are still
   machine-dependent in QBE and need checks inserted by us (Path B).
-- **Sources**: `3rd/qbe` is [take-cheeze/qbe](https://github.com/take-cheeze/qbe), a daily mirror of upstream
+- **Sources**: `3rd/qbe` was (Path B's code generator is `tools/pathb-cg` now) [take-cheeze/qbe](https://github.com/take-cheeze/qbe), a daily mirror of upstream
   `https://c9x.me/git/qbe.git` (its `master` and tags; sync workflow + `scripts/sync-c9x.sh` live on that repo's `main`).
   Plain `git clone` of c9x.me fails (dumb-HTTP server resets connections), hence the curl-based sync script.
   `3rd/cproc` is the take-cheeze/cproc fork of michaelforney/cproc, branch nfcxx-asan-combined (the pin; needs a QBE new enough to parse `call extern`, i.e. current upstream).

@@ -1,0 +1,1 @@
+- Path B: the vectorizer of `tools/pathb-cg` takes loops with elements of several sizes (`char` to `int`, `int` to `double` and back), branches, loops that count down, steps of two elements, the least or greatest of ints, sums under a condition, stores under a condition (with `--avx2`), and groups of statements for elements side by side without a loop.

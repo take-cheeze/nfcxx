@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # nfcc with NFCXX_BACKEND=pathb: EDG's C front end -> typed IR -> QBE (docs/notes/nfcc-pathb.md). Needs the Path B harness
-# (scripts/setup-edg.sh, setup-qbe.sh, setup-pathb.sh). The default backend is Path B where its harness is built (checked below).
+# (scripts/setup-edg.sh, setup-pathb.sh). The default backend is Path B where its harness is built (checked below).
 cd "$(dirname "$0")/../.."
 root=$PWD; nfcc=$root/nfcc
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
