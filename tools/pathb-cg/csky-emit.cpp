@@ -430,11 +430,11 @@ struct CskyEmit : Emit {
           t("\tjbt "), lab(b.s1), nl();
           std::string l = ".Lxjt" + std::to_string(label) + "_" + std::to_string(tablelabel++);
           t("\tlrw r13, "), o += l, t("\n\tldr.w r13, (r13, "), r(b.jreg), t(" << 2)\n\tjmp r13\n");
-          std::string save;
+          Text save;
           save.swap(o);
           t("\t.balign 4\n"), o += l, t(":\n");
           for (int32_t x : b.tab) t("\t.long "), lab(x), nl();
-          jumptables += o;
+          jumptables.append(o.data(), o.size());
           o.swap(save);
           break;
         }

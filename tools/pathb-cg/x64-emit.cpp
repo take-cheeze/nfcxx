@@ -23,8 +23,10 @@ struct X64Emit : Emit {
     if (isfreg(g)) {
       t(size == 32 ? "ymm" : "xmm");
       n(g - XMM0);
-    } else
-      t(Names[g][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3]);
+    } else {
+      const char *s = Names[g][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3];
+      o.append(s, s[2] ? s[3] ? 4 : 3 : 2);   // (two to four letters)
+    }
   }
   char suf(int size) const { return ia32 && size == 8 ? 'l' : size == 1 ? 'b' : size == 2 ? 'w' : size == 4 ? 'l' : 'q'; }
   static const char *fsuf(int size) { return size == 4 ? "ss" : "sd"; }
@@ -978,7 +980,7 @@ struct X64Emit : Emit {
           t("(%rip), %r11\n\tjmpq *(%r11, ");
           r(b.jreg, 8);
           t(", 8)\n");
-          std::string save;
+          Text save;
           save.swap(o);
           t(".p2align 3\n"), local("Lxjt");
           n(label);
@@ -990,7 +992,7 @@ struct X64Emit : Emit {
             lab(x);
             nl();
           }
-          jumptables += o;
+          jumptables.append(o.data(), o.size());
           o.swap(save);
           break;
         }

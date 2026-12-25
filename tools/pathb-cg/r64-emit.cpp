@@ -610,11 +610,11 @@ struct R64Emit : Emit {
           else number(T6 + 1, many), t("\tbgeu\t"), r(b.jreg), t(", t6, "), lab(b.s1), nl();
           std::string l = ".Lxjt" + std::to_string(label) + "_" + std::to_string(tablelabel++);
           t("\tlla\tt4, "), o += l, t("\n\tslli\tt6, "), r(b.jreg), t(", 3\n\tadd\tt6, t6, t4\n\tld\tt6, 0(t6)\n\tjr\tt6\n");
-          std::string save;
+          Text save;
           save.swap(o);
           t(".p2align 3\n"), o += l, t(":\n");
           for (int32_t x : b.tab) t("\t.quad "), lab(x), nl();
-          jumptables += o;
+          jumptables.append(o.data(), o.size());
           o.swap(save);
           break;
         }

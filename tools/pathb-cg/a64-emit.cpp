@@ -582,11 +582,11 @@ struct A64Emit : Emit {
           if (apple) t("\tadrp\tx17, "), o += l, t("@page\n\tadd\tx17, x17, "), o += l, t("@pageoff");
           else t("\tadrp\tx17, "), o += l, t("\n\tadd\tx17, x17, :lo12:"), o += l;
           t("\n\tldr\tx17, [x17, "), r(b.jreg, 4), t(", uxtw #3]\n\tbr\tx17\n");
-          std::string save;
+          Text save;
           save.swap(o);
           t(".p2align 3\n"), o += l, t(":\n");
           for (int32_t x : b.tab) t("\t.quad "), lab(x), nl();
-          jumptables += o;
+          jumptables.append(o.data(), o.size());
           o.swap(save);
           break;
         }

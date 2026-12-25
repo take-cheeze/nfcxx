@@ -1,6 +1,11 @@
 // What the texts of all targets have in common: names and lines, the order of the blocks, and the exception tables.
 #pragma once
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <string_view>
+#include <type_traits>
 
 #include "ir.h"
 
@@ -8,19 +13,75 @@ namespace cg {
 
 inline std::string dwref(const std::string &s) { return s[0] == '"' ? "\"DW.ref." + s.substr(1) : "DW.ref." + s; }   // (as emit_ref defines it)
 
+// The text of a function while it is written: what the emitters use of a string, inline (std::string's own are calls), with room that
+// is asked for once a piece.
+class Text {
+  char *b = nullptr, *p = nullptr, *e = nullptr;
+  void grow(size_t n) {
+    const size_t at = (size_t)(p - b), cap = std::max((size_t)(e - b) * 2, at + n + 4096);
+    char *q = (char *)realloc(b, cap);
+    if (!q) throw std::bad_alloc();
+    b = q, p = q + at, e = q + cap;
+  }
+
+ public:
+  Text() = default;
+  Text(const Text &) = delete;
+  Text &operator=(const Text &) = delete;
+  ~Text() { free(b); }
+  void room(size_t n) {
+    if ((size_t)(e - p) < n) grow(n);
+  }
+  Text &append(const char *s, size_t n) {
+    room(n);
+    memcpy(p, s, n);
+    p += n;
+    return *this;
+  }
+  Text &append(const std::string &s, size_t at, size_t n) { return append(s.data() + at, n); }
+  Text &operator+=(char c) {
+    room(1);
+    *p++ = c;
+    return *this;
+  }
+  Text &operator+=(const char *s) { return append(s, strlen(s)); }
+  Text &operator+=(const std::string &s) { return append(s.data(), s.size()); }
+  Text &operator+=(std::string_view s) { return append(s.data(), s.size()); }
+  size_t size() const { return (size_t)(p - b); }
+  const char *data() const { return b; }
+  char &back() { return p[-1]; }
+  void resize(size_t n) {   // (to less)
+    p = b + n;
+  }
+  void insert(size_t at, const char *s) {
+    const size_t n = strlen(s);
+    room(n);
+    memmove(b + at + n, b + at, (size_t)(p - b) - at);
+    memcpy(b + at, s, n);
+    p += n;
+  }
+  void swap(Text &x) { std::swap(b, x.b), std::swap(p, x.p), std::swap(e, x.e); }
+};
+
 struct Emit {
   const Module &m;
   MFn &f;
-  std::string &o;
+  Text o;
+  std::string &dest;   // where the text goes at the end
   std::vector<std::string> &refs;
   bool apple, win;           // Mach-O, PE
   int label;                 // the number of the first block's label
   bool leaf;                 // it has no frame pointer
   int32_t frame = 0;         // what is subtracted from rsp
   std::vector<std::pair<int, int32_t>> saves;   // callee-saved registers and their places
-  Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : m(mod), f(fn), o(s), refs(rf), apple(mod.opt.apple), win(mod.opt.win), label(l), leaf(fn.f->leaf) {}
+  Emit(const Module &mod, MFn &fn, std::string &s, std::vector<std::string> &rf, int l) : m(mod), f(fn), dest(s), refs(rf), apple(mod.opt.apple), win(mod.opt.win), label(l), leaf(fn.f->leaf) {}
 
-  void t(const char *s) { o += s; }
+  ~Emit() { dest.append(o.data(), o.size()); }
+
+  // (a literal's length is known where it is written)
+  template <size_t N> void t(const char (&s)[N]) { o.append(s, N - 1); }
+  template <size_t N> void t(char (&s)[N]) { o += (const char *)s; }   // (a buffer, not a literal)
+  template <class T, class = std::enable_if_t<std::is_same_v<T, const char *> || std::is_same_v<T, char *>>> void t(T s) { o += s; }
   void n(int64_t v) {
     char b[24];
     char *p = b + 24;

@@ -1050,7 +1050,21 @@ void Asm::run(const char *src) {
 		text->align = rvc ? 2 : 4;
 	if (format == Format::COFF)
 		text->align = data->align = bss->align = 16;
+	const bool plain = x86();
 	for (;;) {
+		// most lines of a compiler's text: a tab, an instruction's name of small letters and digits, its operands
+		if (*p == '\t' && p[1] >= 'a' && p[1] <= 'z' && plain && macros.empty() && inputs.empty() && !skipping()) { // (a macro's name may be an instruction's)
+			const char *b = p + 1, *q = b + 1;
+			while ((*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9'))
+				q++;
+			if (*q == '\n' || (*q == ' ' && q[1] != '=')) {
+				p = q;
+				instruction({b, (size_t)(q - b)});
+				if (*p != '\n' && !at_end())
+					refuse("junk at the end of the statement: " + str(word()));
+				continue;
+			}
+		}
 		ws();
 		char c = *p;
 		if (c == '\n') {

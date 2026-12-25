@@ -327,20 +327,31 @@ void Asm::instruction(std::string_view name) {
 	bool plain = inputs.empty() && name.data() + name.size() == p;
 	uint64_t h = small ? 0x9e3779b97f4a7c15ull : 0xcbf29ce484222325ull;
 	if (plain) {
-		for (unsigned char c : name)
-			h = (h ^ c) * 0x100000001b3ull;
-		for (unsigned char c; (c = (unsigned char)*q) != '\n' && c; q++) {
-			if (c == ';' || c == '#' || c == '"' || c == '/' || c == '\r' || c == '\\') {
-				plain = false;
-				break;
-			}
-			h = (h ^ c) * 0x100000001b3ull;
-		}
+		static const struct Other {
+			bool is[256] = {};
+			constexpr Other() { is[0] = is[(int)'\n'] = is[(int)';'] = is[(int)'#'] = is[(int)'"'] = is[(int)'/'] = is[(int)'\r'] = is[(int)'\\'] = true; }
+		} other;
+		while (!other.is[(unsigned char)*q])
+			q++;
+		plain = *q == '\n' || !*q;
 	}
 	if (!plain)
 		return encode(name);
-	h ^= h >> 29;
 	const uint32_t length = (uint32_t)(q - name.data());
+	{ // eight bytes at a time
+		const char *b = name.data();
+		size_t n = length;
+		for (; n >= 8; b += 8, n -= 8) {
+			uint64_t w;
+			memcpy(&w, b, 8);
+			h = (h ^ w) * 0x9fb21c651e98df25ull;
+			h ^= h >> 32;
+		}
+		uint64_t w = 0;
+		memcpy(&w, b, n);
+		h = (h ^ w ^ n << 56) * 0x9fb21c651e98df25ull;
+		h ^= h >> 29;
+	}
 	if (insns_at.empty())
 		insns_at.assign(1024, 0);
 	for (size_t k = h & (insns_at.size() - 1); insns_at[k]; k = (k + 1) & (insns_at.size() - 1)) {
