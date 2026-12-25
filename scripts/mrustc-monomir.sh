@@ -226,14 +226,19 @@ translator_ready=""
 # the first one with it (ssa_compiled). It has the function and assembly caches' hooks, not the object cache's, and its keys
 # are Ruby's. (Asked before the frontend ends, so that Ruby does not start for nothing.)
 translator_is_compiled=""
+# Whether the compiled helper NAME is there and fresh. A build asks for the same two in several places: looked at once.
+helpers_fresh=" "
+helper_fresh() {
+  case $helpers_fresh in *" $1 "*) return 0 ;; *" -$1 "*) return 1 ;; esac
+  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+  if nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/$1"; then helpers_fresh+="$1 "; else helpers_fresh+="-$1 "; return 1; fi
+}
 translator_compiled() {
   [ -z "$translator_is_compiled" ] || { [ "$translator_is_compiled" = yes ]; return; }
   translator_is_compiled=no
   [ -z "${NFCXX_CACHE:-}" ] || { [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ ! -d "$cache/mrustc/ssa" ]; } || return 1
   [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" != ruby ] && [ "${NFCXX_SSA_JOBS:-4}" -gt 1 ] 2>/dev/null || return 1
-  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
-  nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/monomir-to-pathb" &&
-    nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build" && tool_path ld || return 1
+  helper_fresh monomir-to-pathb && helper_fresh pathb-ssa-build && tool_path ld || return 1
   translator_is_compiled=yes
 }
 translator_start() {
@@ -348,8 +353,7 @@ session_leave() {
   [ "${NFCXX_MRUSTC_BACKEND_SESSION:-}" = 1 ] && [ ! -d "${cache:+$cache/mrustc/ssa}" ] || return 0
   [ -z "${NFCXX_SSA_OBJECT_CACHE:-}" ] && [ "${NFCXX_SSA_JOBS:-4}" -gt 1 ] 2>/dev/null || return 0
   [ "${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}" != ruby ] && [ "${NFCXX_BACKEND_WORKER:-}" != 0 ] || return 0
-  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
-  nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build" || return 0
+  helper_fresh pathb-ssa-build || return 0
   NFCXX_MRUSTC_BACKEND_SESSION=""
   session_apart=1
 }
@@ -460,7 +464,7 @@ asm_cache_check() {
 backend_failed() {
   if grep -qs '^R ' "$tmp/asm-keys"; then
     echo "mrustc-monomir: $1; compiling again without the assembly cache" >&2
-    rm -f "$tmp/asm-keys" "$tmp/asm-done" "$tmp/assembling" "$tmp"/prog.ir.part* "$tmp"/prog.ir.kept*
+    rm -f "$tmp/asm-keys" "$tmp/asm-done" "$tmp/assembling" "$tmp"/prog.ir.part* "$tmp"/prog.ir.kept* "$tmp/prog.ir.bytes"
     unset NFCXX_ASM_CACHE
     export NFCXX_NO_ASM_CACHE=1
     compile_backend
@@ -487,9 +491,15 @@ run_ssa_parts() {
     objs+=("$tmp/prog.ir.kept.o")
   fi
   for p in "${part_files[@]}"; do
-    ( "$exe" ${flags[@]+"${flags[@]}"} --no-prune -o "$p.s" "$p" &&
-      { ! grep -q '_x24_' "$p.s" || sed -i "s/_x24_/\$/g" "$p.s"; } &&
-      as "$p.s" -o "$p.o" ) &
+    # (few parts have a name that QBE escaped: that is looked for while the part is assembled, and then it is again)
+    ( "$exe" ${flags[@]+"${flags[@]}"} --no-prune -o "$p.s" "$p" || exit 1
+      as "$p.s" -o "$p.o" & as_pid=$!
+      if grep -q '_x24_' "$p.s"; then
+        wait "$as_pid" || true
+        sed "s/_x24_/\$/g" "$p.s" >"$p.s.names" && mv "$p.s.names" "$p.s" && as "$p.s" -o "$p.o"
+      else
+        wait "$as_pid"
+      fi ) &
     pids+=($!)
     objs+=("$p.o")
   done
@@ -502,22 +512,20 @@ run_ssa_parts() {
 ssa_compiled() {
   local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto}
   [ "$mode" != ruby ] && { [ -z "$cache_state" ] || [ "$mode" = mrbbc ] || [ ! -d "$cache/mrustc/ssa" ]; } || return 1
-  . "$root/scripts/nfcxx-mrbbc-fresh.sh"
-  nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build"
+  helper_fresh pathb-ssa-build
 }
 
 run_ssa() {
   local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto} exe=$root/build/mrbbc-scripts/pathb-ssa-build
   local limit=${NFCXX_SSA_BUILD_MRBBC_MAX:-8388608} bytes
-  bytes=$(wc -c < "$tmp/prog.ir") || return 1
+  { read -r bytes <"$tmp/prog.ir.bytes"; } 2>/dev/null || bytes=$(wc -c < "$tmp/prog.ir") || return 1   # (the translator says it)
   case $mode in
     auto|ruby|mrbbc) ;;
     *) echo "NFCXX_PATHB_SSA_BUILD_BACKEND must be auto, ruby or mrbbc" >&2; return 2 ;;
   esac
   if { [ -z "$cache_state" ] || [ "$mode" = mrbbc ] || [ ! -d "$cache/mrustc/ssa" ]; } && [ "$mode" != ruby ] &&
      { [ -f "$tmp/prog.ir.kept" ] || ! grep -qs '^R ' "$tmp/asm-keys"; }; then
-    . "$root/scripts/nfcxx-mrbbc-fresh.sh"
-    if nfcxx_mrbbc_fresh "$root" "$exe"; then
+    if helper_fresh pathb-ssa-build; then
       # (the limit is of one process: a module in parts has as many)
       shopt -s nullglob
       local part_files=("$tmp"/prog.ir.part[0-9] "$tmp"/prog.ir.part[0-9][0-9])
@@ -628,9 +636,11 @@ compile_backend() {
   # scripts too, preserving their program name and argument list.
   local entry=(-e 'load($0 = ARGV.shift)' --)
   # Existing installations and NFCXX_QBE overrides may predate xbsf.
-  local scan=0 target=${PATHB_QBE_TARGET:-$(uname -m)}
-  if [[ $target == amd64* || $target == x86_64 ]] &&
-     printf '%s\n' 'function l $probe(l %x) {' '@start' ' %n =l xbsf %x' ' ret %n' '}' |
+  # (scripts/setup-qbe.sh asks once and leaves the answer beside its QBE)
+  local scan=0 target=${PATHB_QBE_TARGET:-${HOSTTYPE:-$(uname -m)}} qbe=$root/build/qbe/qbe
+  if [[ $target != amd64* && $target != x86_64 ]]; then :
+  elif [ -z "${NFCXX_QBE:-}" ] && [ "$qbe.xbsf" -nt "$qbe" ]; then scan=1
+  elif printf '%s\n' 'function l $probe(l %x) {' '@start' ' %n =l xbsf %x' ' ret %n' '}' |
        "${NFCXX_QBE:-$root/build/qbe/qbe}" -t amd64_sysv - >/dev/null 2>&1; then
     scan=1
   fi
@@ -645,6 +655,8 @@ compile_backend() {
   # (libuv's io_uring ring costs the compiled translator more than its few file operations save: a kernel thread is started
   # for it, and each fork waits for that)
   tr_env+=("UV_USE_IO_URING=${UV_USE_IO_URING:-0}")
+  # (and its heap in huge pages where the kernel gives them on request: a fifth of its time was the faults of the small ones)
+  tr_env+=("GLIBC_TUNABLES=${GLIBC_TUNABLES:-glibc.malloc.hugetlb=1}")
   [ -z "${NFCXX_CACHE:-}" ] || tr_env+=("NFCXX_CACHE=$NFCXX_CACHE")
   [ -z "${NFCXX_ASM_CACHE:-}" ] || tr_env+=("NFCXX_ASM_CACHE=$NFCXX_ASM_CACHE")
   local tr_files=("${translate[@]:${#compiler[@]}}")
@@ -655,9 +667,9 @@ compile_backend() {
   if [ -n "$part_count" ] && translator_compiled &&
      env "${tr_env[@]}" NFCXX_CACHE="$tr_cache" "$root/build/mrbbc-scripts/monomir-to-pathb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" \
        2>"$tmp/translate.err"; then
-    cat "$tmp/translate.err" >&2
+    [ ! -s "$tmp/translate.err" ] || cat "$tmp/translate.err" >&2
   else
-    rm -f "$tmp"/prog.ir "$tmp"/prog.ir.part* "$tmp/prog.ir.kept"   # (what a compiled translator that failed half way wrote)
+    rm -f "$tmp"/prog.ir "$tmp"/prog.ir.part* "$tmp/prog.ir.kept" "$tmp/prog.ir.bytes"   # (what a compiled translator that failed half way wrote)
     translator_run "${backend_err_log:-}" "${tr_env[@]}" -- ${tr_files[@]+"${tr_files[@]#-r}"} -- \
       ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=$?
     if [ "$tr_status" = 2 ]; then
@@ -667,9 +679,7 @@ compile_backend() {
     fi
   fi
   [ "$tr_status" = 0 ] || { backend_failed "monomir-to-pathb failed"; return; }
-  # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). Dollar placeholders are
-  # normalized by monomir-to-pathb, but keep a no-op-safe sed for old intermediate producers.
-  if grep -q '__DOLLAR__' "$tmp/prog.ir"; then sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1; fi
+  # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly).
   run_ssa ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { backend_failed "pathb-ssa-build failed"; return; }
   asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }

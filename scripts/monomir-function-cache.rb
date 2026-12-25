@@ -285,7 +285,8 @@ class MonomirFunctionCache
 
   # Lowering can introduce array layouts and literal data. Only cache a
   # function if it adds neither, and require the same declarations on entry.
-  # Both tables grow monotonically during the loop.
+  # Both tables only grow while the loop runs, so their sizes tell their states apart; where MonomirParallel puts an
+  # earlier state back, the table of arrays is another object.
   def lookup(fn)
     @path = nil
     @misses += 1
@@ -293,8 +294,9 @@ class MonomirFunctionCache
     return if $unknown_intrinsics || fn[:body].include?("fn ")
 
     counts = [$array_types.size, $literal_names.size]
-    if counts != @counts
+    unless counts == @counts && $array_types.equal?(@arrays)
       @counts = counts
+      @arrays = $array_types
       @prefix = MonomirCacheKey.digest([$array_types.keys, $literal_names.values])
     end
     key = MonomirCacheKey.digest([@prefix, fn, @scope.digest(fn[:header], fn[:body])])

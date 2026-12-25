@@ -40,6 +40,9 @@ make -C "$root/build/qbe" -j"$jobs" CC="$cc_wrap" CFLAGS="-std=c99 -O3 -g -Wall 
 if [ -n "$prev" ] && cmp -s "$prev" "$root/build/qbe/qbe"; then
   touch -r "$prev" "$root/build/qbe/qbe"
 fi
+# (whether it has the amd64 bit scan, which scripts/mrustc-monomir.sh would ask at every build; newer than the executable)
+printf '%s\n' 'function l $probe(l %x) {' '@start' ' %n =l xbsf %x' ' ret %n' '}' | "$root/build/qbe/qbe" -t amd64_sysv - >/dev/null 2>&1 &&
+  : >"$root/build/qbe/qbe.xbsf"
 echo "built: $root/build/qbe/qbe"
 # The driver's compiled helpers (scripts/nfcxx-mrbbc.rb) are built with this QBE: build them now when their prerequisites are
 # here. scripts/setup-mrbbc-scripts.sh says in one line why not otherwise, never fails this setup, and only refreshes helpers

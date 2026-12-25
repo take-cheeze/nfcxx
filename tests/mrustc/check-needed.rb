@@ -59,7 +59,8 @@ fn main() {
     MORE
 }
 RS
-Dir.mktmpdir do |dir|
+dir = Dir.mktmpdir
+begin
   rs = "#{dir}/p.rs"
   build = lambda do |source, *cached|
     File.write(rs, source)
@@ -84,4 +85,15 @@ Dir.mktmpdir do |dir|
   # (112 of a program like this one were lowered by every build)
   abort "the edit lowered #{counts[1]} functions" unless counts[1].between?(1, 30)
   puts "ok   lowered by the first build #{counts[0]}, by the edits #{counts.drop(1).join(' ')}"
+ensure
+  # (the last build's own work for the next one can still be writing there: gone when that ends)
+  tries = 0
+  begin
+    FileUtils.remove_entry(dir)
+  rescue Errno::ENOTEMPTY, Errno::ENOENT
+    raise if (tries += 1) > 100
+
+    sleep 0.1
+    retry if File.exist?(dir)
+  end
 end

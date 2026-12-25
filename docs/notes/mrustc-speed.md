@@ -1184,10 +1184,41 @@ Medians of 9 first builds and 18 edits, alternating with the scripts before, eac
 
 `speed.rs` is mostly its own `main`, which has to be lowered: its translator takes 10 ms less, which is lost in the noise of a build.
 
+## Copies, and the steps around the translator
+
+`speed.rs` stayed behind rustc because its `main` holds 60% of the text that is lowered. A count of time by pattern in the compiled translator,
+and of its page faults, showed what the lowering of that and the reading of the dump paid for:
+
+- A MatchData copied the text it was matched against (`new_match` in `tests/mrbbc/runtime/mrbrt.c`): 29% of the 11,000 page faults of `threads.rs`.
+  It shares the bytes now, as a long substring does (`str_part`), and so do its groups, the pieces of `scan` and the subject of a `gsub` or `scan` with
+  a block. A write to either String copies first (`tests/mrbbc/lower/regexp_match_shares_subject.rb`).
+- A String that had been sliced forgot that it was all ASCII, so each `index` or slice at an offset read the whole dump again. The owner of the
+  bytes keeps the answer for all that share them.
+- The records of the dump are cut out with substring searches, where the patterns went through each a character at a time to its end
+  (`MonomirCut`; `tests/mrustc/check-cut.rb` compares the two on made-up texts and on the dumps of the programs), and the type records are asked for once.
+- `scalarize_enums` and `spill_final_borrows` searched the whole function for each candidate, and `clear_sites` walked up the blocks for each use.
+  They look in tables made once.
+- The lowering in processes had four, of which one had the large function and the others little. There are as many as the largest function allows,
+  the first share is lowered by the translator itself, and a child that fails has its share alone lowered again (`tests/mrustc/check-share.rb`).
+- The translator's heap is in huge pages where the kernel gives them on request (`GLIBC_TUNABLES`): 1,400 faults in place of 7,000. The SSA step gains
+  nothing from that.
+
+Between the translator and the SSA step the driver spent 13 ms: it looked twice whether the same helpers are fresh, asked QBE for an instruction (now
+`scripts/setup-qbe.sh` does, once), and ran `cat`, `grep` and `wc` for answers that the translator has. That is under 1 ms.
+
+Medians of 11 first builds and their edits, alternating with the scripts before, as above:
+
+| | first build | first edit | edit | rustc |
+|---|---|---|---|---|
+| `threads.rs` | 469 ms (539) | 289 (285) | 259 (271) | 425 |
+| `speed.rs` | 232 (258) | 167 (166) | 156 (158) | 214 |
+
+An edit does not start the compiled translator, so it is as it was.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,
-with the output of one that fails (33 suites, under three minutes on four cores). It is an error there when the snapshot
+with the output of one that fails (35 suites, under three minutes on four cores). It is an error there when the snapshot
 compiler, the session or a compiled helper is missing, where a suite alone would check less. The job runs when a path of
 the `mrustc` filter changes and the `build-and-test` gate requires it then; `tests/ci/scope_check.rb` checks that the
 filter covers the scripts that the route names and that `run-all.sh` runs every suite of the directory.

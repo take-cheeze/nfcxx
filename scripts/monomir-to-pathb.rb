@@ -3572,7 +3572,7 @@ end
 def parse_type_record(body)
   size = 0; align = 1; fields = []; drop = nil; tag = nil; copy = false; params = []
   # tag encoding block is multiline: @[FIELD, SUB] = { "BYTES" =IDX, ... * =IDX, ... }
-  m = body.match(/@\[(\d+),\s*([^\]]*)\] = \{(.*?)\}/m)
+  m = body.include?("@[") && body.match(/@\[(\d+),\s*([^\]]*)\] = \{(.*?)\}/m)
   if m
     tagfield = m[1].to_i; tagsub = m[2].strip; tagbody = m[3]
     arms = []
@@ -3584,23 +3584,18 @@ def parse_type_record(body)
   end
   body.each_line do |ln|
     ln = ln.strip
-    m = ln.match(/^SIZE (\d+), ALIGN (\d+);/)
-    if m
-      size = m[1].to_i; align = m[2].to_i; next
-    end
-    m = ln.match(/^DROP (\S+);$/)
-    if m
-      drop = m[1].strip; next
-    end
-    if ln == "COPY;"
-      copy = true; next
-    end
-    if ln.start_with?("PARAM ")
-      params << ln[6..].chomp(";").strip; next
-    end
-    m = ln.match(/^(\d+) = (.+);$/)
-    if m
-      fields << {off: m[1].to_i, type: m[2].strip}
+    if ln.start_with?("SIZE ")
+      at = ln.index(", ALIGN ") or next
+      size = ln[5...at].to_i
+      align = ln[at + 8..].to_i
+    elsif ln.start_with?("DROP ")
+      drop = ln[5...-1].strip if ln.end_with?(";")
+    elsif ln == "COPY;"
+      copy = true
+    elsif ln.start_with?("PARAM ")
+      params << ln[6..].chomp(";").strip
+    elsif (at = ln.index(" = ")) && ln.end_with?(";") && ln[0, at].match?(/\A\d+\z/)   # `OFFSET = TYPE;`
+      fields << {off: ln[0, at].to_i, type: ln[at + 3...-1].strip}
     end
   end
   {size: size, align: align, fields: fields, drop: drop, tag: tag, copy: copy, params: params}
@@ -5093,7 +5088,71 @@ MONOMIR_BREAKERS = { MONOMIR_RE_FOREIGN => ";", MONOMIR_RE_FN_EXTERN => "\n", MO
                      MONOMIR_RE_FN_LINE => "\n", MONOMIR_RE_FN_SIG => "\n" }.freeze
 
 def memo_scan(src, re)
-  defined?(MonomirMemo) ? MonomirMemo.scan(src, re, MONOMIR_BREAKERS[re]) : src.scan(re)
+  return MonomirMemo.scan(src, re, MONOMIR_BREAKERS[re]) if defined?(MonomirMemo) && MonomirMemo.active?
+  return MonomirCut.scan(src, re) unless src.equal?($dump_src)
+
+  # (the type records are asked for five times: a result is not to be changed in place, as the memo's is not)
+  ($dump_scans ||= {})[re] ||= MonomirCut.scan(src, re)
+end
+
+# The scans for the records of a dump, by substring searches: the patterns go through each record a character at a time to find its end.
+# The results are the patterns' (tests/mrustc/check-cut.rb).
+module MonomirCut
+  module_function
+
+  def scan(src, re)
+    found = (re == MONOMIR_RE_TYPE ? types(src) : re == MONOMIR_RE_FN_BODY || re == MONOMIR_RE_FN_TYPED ? functions(src, re == MONOMIR_RE_FN_TYPED) : nil) if src.ascii_only?
+    found || src.scan(re)
+  end
+
+  # Where the first line from `from` on that starts with WORD does: `from` is a line's start or a record's end.
+  def line(src, word, from)
+    return from if (from == 0 || src.getbyte(from - 1) == 10) && src[from, word.size] == word
+
+    at = src.index("\n#{word}", from)
+    at && at + 1
+  end
+
+  def types(src)
+    out = []
+    at = 0
+    while (at = line(src, "type ", at))
+      open = src.index(" {\n", at + 6) or break
+      close = src.index("\n}", open + 3) or break
+      out << [src[at + 5...open], src[open + 3...close]]
+      at = close + 2
+    end
+    out
+  end
+
+  # typed: the bodies alone, of the functions whose header has a return type. nil: a header is not on one line.
+  def functions(src, typed)
+    out = []
+    at = 0
+    while (at = line(src, "fn ", at))
+      stop = src.index("\n", at) or break
+      header = src[at...stop]
+      unless header.end_with?("{")
+        after = src.index(/\S/, stop) or break
+        return nil if src[after, 2] == "{\n"
+
+        at = stop
+        next
+      end
+      if typed && !header.match?(/\Afn \S+?\([^\n]*?\)\s*:[^\n]+? \{\z/)
+        at = stop
+        next
+      end
+      close = src.index("\n}", stop + 1) or break
+      name = header[3...-1]
+      name = name[/\A.*[^\s]/].to_s if name.match?(/\s\z/)
+      return nil if name.empty?
+
+      out << (typed ? [src[stop + 1...close]] : [name, src[stop + 1...close]])
+      at = close + 2
+    end
+    out
+  end
 end
 
 # What stands for the scan's result in a key of memo_fetch.
@@ -5121,6 +5180,8 @@ end
 # A function body's `let VAR: fn TYPE;` variables that are assigned a path: [path, TYPE] for each, in order.
 def fn_value_paths(body)
   memo_fetch(:fn_value_paths, body) do
+    next [] unless body.include?(" = fn ")   # (most have none: neither pattern is run)
+
     var_fn_ty = {}
     body.scan(/^\tlet (var\d+): fn (\S+?);$/) { |v, t| var_fn_ty[v] = t }
     out = []
@@ -5134,6 +5195,8 @@ end
 # A function body's indexed copies of a static (`ASSIGN var = =NAME[i];`): [NAME, the variable's type or nil] for each.
 def fn_index_copies(body)
   memo_fetch(:fn_index_copies, body) do
+    next [] unless body.include?("];")
+
     out = []
     body.scan(/^\s*ASSIGN (var\d+) = =(Z[\w$]+)\[\w+\];$/) do |dest, name|
       out << [name, body[/^\tlet #{dest}: (.+);$/, 1]]
@@ -5354,6 +5417,7 @@ if $borrow && src.include?("TWOPHASE ")
   end.join
 end
 $dump_src = src
+$dump_scans = nil
 $mir_src = src
 MonomirMemo.begin(src) if defined?(MonomirMemo)
 require_relative "monomir-std"
@@ -6530,10 +6594,10 @@ unless $lib
 end
 
 # What has an entry is left out first, and what nothing refers to (MonomirNeeded).
-# The other functions are lowered one after another, or, in a first build (MONOMIR_PARTS), in that many processes (scripts/monomir-parallel.rb, which the driver loads: CRuby's): each child lowers its share and sends back, for each function, the lines it added and the array
+# The other functions are lowered one after another, or, in a first build (MONOMIR_PARTS), in that many processes (scripts/monomir-parallel.rb, which the driver loads: CRuby's): this process lowers one share and each child another, which sends back, for each function, the lines it added and the array
 # types it noted, and the parent puts them in the functions' order. A function's text does not depend on the
 # functions before it (a literal's data is named by its bytes and written where it is first used, so a second copy
-# is dropped), so the module is the one the single process writes. If a child fails, the functions are lowered here.
+# is dropped), so the module is the one the single process writes. If a child fails, its functions are lowered here.
 lower_jobs = ENV["MONOMIR_PARTS"].to_i
 bodies = functions.each_index.select { |i| functions[i][:body] }
 lowered_apart = false
@@ -6725,6 +6789,7 @@ output = output.gsub("__DOLLAR__", "$")
 if outpath && outpath != "-"
   File.write(outpath, output)
   parts = ENV["MONOMIR_PARTS"].to_i
+  File.write("#{outpath}.bytes", "#{output.bytesize}\n") if parts >= 2   # (the driver's limit is by the size)
   # (a module of some size only: a part is a process)
   if parts >= 2 && !$borrow && !$lib && !$linkage
     if !(asm_cache && asm_cache.restored?)

@@ -1723,8 +1723,11 @@ static inline MStr *str_view_owner(const MStr *s) { return (MStr *)(uintptr_t)s-
  * String (MStr.ascii_len) until it changes */
 static int str_ascii_only(const MStr *s) {
   long k;
+  const int view = str_is_view(s);
   if (s->len == 0) return 1; /* (with no write: a static String's cache is set already, and cannot be written) */
-  if (!str_is_view(s) && s->ascii_len == s->len) return 1;
+  if (!view && s->ascii_len == s->len) return 1;
+  /* (a view keeps its owner in that word. The owner's bytes never change: it has the answer for all its views) */
+  if (view && str_view_owner(s)->ascii_len == str_view_owner(s)->len) return 1;
   for (k = 0; s->len - k >= 8; k += 8) {
     uint64_t w;
     memcpy(&w, s->p + k, 8);
@@ -1732,12 +1735,14 @@ static int str_ascii_only(const MStr *s) {
   }
   for (; k < s->len; k++)
     if ((unsigned char)s->p[k] >= 0x80) return 0;
-  if (!str_is_view(s)) ((MStr *)s)->ascii_len = s->len;  /* (a view keeps its owner there) */
+  if (!view) ((MStr *)s)->ascii_len = s->len;
+  else if (s->len == str_view_owner(s)->len) str_view_owner(s)->ascii_len = s->len;
   return 1;
 }
 /* whether that is known already, or a few bytes away: for a new String made of others, which can then keep it */
 static int str_ascii_known(const MStr *s) {
-  return (!str_is_view(s) && s->ascii_len == s->len) || (s->len <= 16 && str_ascii_only(s));
+  const MStr *o = str_is_view(s) ? str_view_owner(s) : s;
+  return o->ascii_len == o->len || (s->len <= 16 && str_ascii_only(s));
 }
 
 static MStr *new_str_storage_big(long n) __attribute__((noinline));
@@ -13189,7 +13194,7 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
 
 /* Regexp and MatchData. The pattern is compiled by the initialize of Regexp.new (regex_init, called by mrbbc_find_init with
  * the vector of the arguments after the new object). A match copies the subject (new_match), so a MatchData keeps its
- * groups when the String changes. Positions are byte offsets, as the subject's bytes are (no character indices). */
+ * groups when the String changes (a long subject's bytes are shared until then: str_part). Positions are byte offsets, as the subject's bytes are (no character indices). */
 /* Compiles the pattern of src (len bytes, the Ruby syntax, the options flags) into rx, which keeps a copy of the source.
  * A pattern that does not compile raises RegexpError. RX_NOENC in flags (the n of /.../n, Regexp.new's "n" encoding
  * argument) compiles it for bytes (ASCII-8BIT) instead of UTF-8; the other bits are Onigmo's options. */
@@ -13423,8 +13428,10 @@ static void match_name_of(const MV *v, const char **name, size_t *len) {
   }
 }
 
+static MV str_part(const MStr *s, long off, long n);
+
 static MV new_match(const MV *s, const OnigRegion *region, OnigRegex re) {
-  MV str = new_str_enc(str_of(s)->enc, str_of(s)->p, str_of(s)->len);
+  MV str = str_part(str_of(s), 0, str_of(s)->len);  /* (shares a long one's bytes: a write to the subject copies them first) */
   MMatch *m;
   int mark = gc_protect(&str);
   long k, n = region->num_regs;
@@ -13483,7 +13490,7 @@ static long match_char_offset(const MStr *s, long byte_off) {
 static MV match_group(const MV *m, long k) {
   const MMatch *x = match_of(m);
   if (x->pos[2 * k] < 0) return nil_value();
-  return new_str_enc(str_of(&x->str)->enc, str_of(&x->str)->p + x->pos[2 * k], x->pos[2 * k + 1] - x->pos[2 * k]);
+  return str_part(str_of(&x->str), x->pos[2 * k], x->pos[2 * k + 1] - x->pos[2 * k]);
 }
 
 /* String#[](regexp) and String#[](regexp, n): group n of the first match (the whole match without n), or nil; it sets the last
@@ -14010,7 +14017,7 @@ void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int g
 /* the group k of a match, as a String (nil when it did not match) */
 static MV group_str(const MV *s, const OnigRegion *r, long k) {
   if (r->beg[k] < 0) return nil_value();
-  return new_str_enc(str_of(s)->enc, str_of(s)->p + r->beg[k], r->end[k] - r->beg[k]);
+  return str_part(str_of(s), r->beg[k], r->end[k] - r->beg[k]);
 }
 
 /* scan: the matches of pat in recv, each the matched String, or the array of its groups when the pattern has any */
@@ -14033,7 +14040,7 @@ void mrbbc_str_scan(MV *dst, const MV *recv, const MV *pat) {
     beg = region->beg[0];
     end = region->end[0];
     if (region->num_regs == 1) {
-      item = new_str_enc(str_of(recv)->enc, str_of(recv)->p + beg, end - beg);
+      item = str_part(str_of(recv), beg, end - beg);
     } else {
       int m2;
       item = new_ary_value(region->num_regs - 1);
@@ -18396,7 +18403,7 @@ static MV str_part(const MStr *s, long off, long n) {
       MStr *owner = gc_alloc_dirty(GC_STR, sizeof(MStr));
       owner->enc = s->enc;
       owner->sub = 0;
-      owner->ascii_len = 0;
+      owner->ascii_len = parent->ascii_len;  /* (known already, or 0) */
       owner->cap = parent->cap;
       owner->p = parent->p;
       owner->len = parent->len;
@@ -38944,7 +38951,7 @@ static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl,
   if (blk != NULL && tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "sub or gsub with a block of this kind is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 9);
   rc_fput(&roots[0], *recv);
-  rc_fput(&roots[1], new_str_enc(enc, str_of(recv)->p, str_of(recv)->len));  /* the subject */
+  rc_fput(&roots[1], str_part(str_of(recv), 0, str_of(recv)->len));  /* the subject */
   rc_fput(&roots[2], nil_value());
   rxv = pattern_regexp(pat, &roots[2]);
   if (rxv == pat) mv_fstore(&roots[2], *pat);
@@ -39000,7 +39007,7 @@ static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl,
   if (!matched) {
     buf_release(&b);
     /* sub gives the receiver itself (as mrbbc_str_sub does), gsub a copy, and the bang forms nil */
-    rc_fput(&roots[6], bang ? nil_value() : global ? new_str_enc(enc, str_of(&roots[1])->p, len) : roots[0]);
+    rc_fput(&roots[6], bang ? nil_value() : global ? str_part(str_of(&roots[1]), 0, len) : roots[0]);
   } else {
     buf_put(&b, str_of(&roots[1])->p + last, (size_t)(len - last));
     if (bang) {
@@ -39030,7 +39037,7 @@ static void str_scan_blk(MV *dst, const MV *recv, const MV *pat, const MV *blk) 
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "scan with a block of this kind is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 9);
   rc_fput(&roots[0], *recv);
-  rc_fput(&roots[1], new_str_enc(enc, str_of(recv)->p, str_of(recv)->len));
+  rc_fput(&roots[1], str_part(str_of(recv), 0, str_of(recv)->len));
   rc_fput(&roots[2], nil_value());
   rxv = pattern_regexp(pat, &roots[2]);
   if (rxv == pat) mv_fstore(&roots[2], *pat);
