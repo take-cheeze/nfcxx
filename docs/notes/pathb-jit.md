@@ -68,7 +68,9 @@ On Apple silicon the same commands build and test it; the libraries keep their `
 
 - **Objects:** `tools/qbe-as` and `cc` write Mach-O. `macho.cpp` makes the ELF object of it that says the same (names without their first underscore, `__eh_frame` as `.eh_frame`,
   `__mod_init_func` as `.init_array`, macOS's relocations as AArch64 ELF's), so there is one loader, and the code cache has ELF objects there too.
-- **Frames:** the compact unwind tables are for the linker, so qbe-as writes an `__eh_frame` entry for every function here. Apple's `__register_frame` takes one entry at a time.
+- **Frames:** the compact unwind tables are for the linker, so qbe-as writes an `__eh_frame` entry for every function here. macOS 15's unwinder crashes when an exception lands in code
+  that was registered with `__register_frame` and has no Mach-O header, so `frames.cpp` answers the unwinder's lookups (`__unw_add_find_dynamic_unwind_sections`) with the tables and a
+  header. Before macOS 14, which lacks that, it is `__register_frame` (not tested).
 - **Thread-local data** has no descriptors (`cg::Options::plain`): it is reached by the call above, as on Linux.
 - **Calls** follow Apple's convention: arguments on the stack take their own size, and variadic ones are all on the stack.
 - **Inline asm** has Mach-O syntax.

@@ -11,11 +11,6 @@
 
 #include "jit.h"
 
-extern "C" {
-void __register_frame(void *);
-void __deregister_frame(void *);
-}
-
 namespace pjit {
 
 namespace {
@@ -265,6 +260,7 @@ struct Loader {
 
   Region region{};
   size_t written = 0;   // where what is written starts
+  size_t listed = 0, listsize = 0;   // the frames
 
   void place() {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -283,12 +279,20 @@ struct Loader {
       end = p + size;
       return p;
     };
+    std::vector<const Sec *> frames;
     for (; k < secs.size() && secs[k].kind == 0; k++) {
       Obj &b = objs[secs[k].obj];
       const Elf64_Shdr &s = b.sh[secs[k].sec];
-      const bool frames = !strcmp(b.name(s), ".eh_frame");
-      b.at[secs[k].sec] = put(s.sh_size + (frames ? 4 : 0), frames ? 8 : s.sh_addralign);   // (a zero word ends the frames)
+      if (!strcmp(b.name(s), ".eh_frame")) frames.push_back(&secs[k]);
+      else b.at[secs[k].sec] = put(s.sh_size, s.sh_addralign);
     }
+    // the frames of all objects as one list, which a zero word ends
+    if (!frames.empty()) put(0, 8), listed = end;
+    for (const Sec *f : frames) {
+      Obj &b = objs[f->obj];
+      b.at[f->sec] = put(b.sh[f->sec].sh_size, 4);
+    }
+    if (!frames.empty()) listsize = end - listed, put(4, 4);
     // (each symbol that is not in the memory has a stub and a slot at most)
     region.stubs = put(stubsize * external.size(), 16);
     region.got = put(8 * ngot, 8);
@@ -472,19 +476,10 @@ void load(Image &im, const std::vector<Object> &all, size_t units, const Marks &
   l.fill();
   if (l.written && mprotect(l.region.mem, l.written, PROT_READ | PROT_EXEC)) throw Failed("the memory cannot be made executable");
   __builtin___clear_cache((char *)l.region.mem, (char *)l.region.mem + l.written);
-  for (const Loader::Sec &s : l.secs) {
-    const Obj &b = l.objs[s.obj];
-    if (strcmp(b.name(b.sh[s.sec]), ".eh_frame")) continue;
-    unsigned char *f = l.region.mem + b.at[s.sec];
-#if defined __APPLE__   // one description at a time, where libgcc has a table: they are what is not a CIE, whose second word is 0
-    for (uint32_t w[2]; memcpy(w, f, 4), w[0]; f += 4 + w[0]) {
-      memcpy(w, f, 8);
-      if (w[1]) im.frames.push_back(f), __register_frame(f);
-    }
-#else
-    im.frames.push_back(f);
-    __register_frame(f);
-#endif
+  if (l.listsize) {
+    const Frames f{l.region.mem + l.listed, l.listsize, l.region.mem, l.written};
+    frames_add(f);
+    im.frames = f;
   }
   l.start();
   l.names();
@@ -494,7 +489,7 @@ void load(Image &im, const std::vector<Object> &all, size_t units, const Marks &
 
 Image::~Image() {
   for (void *d : debug) gdb_remove(d);
-  for (unsigned char *f : frames) __deregister_frame(f);
+  if (frames.list) frames_remove(frames);
   if (mem) munmap(mem, len);
   tls_free(tls);
 }

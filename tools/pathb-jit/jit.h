@@ -69,6 +69,17 @@ void *tls_get(const TlsVar *v);
 void tls_free(const Tls &t);   // the calling thread's block
 size_t tls_id();
 
+// ---- frames.cpp
+
+struct Frames {
+  unsigned char *list = nullptr;   // SIZE bytes and a zero word
+  size_t size = 0;
+  unsigned char *code = nullptr;   // what they are of, LENGTH bytes
+  size_t length = 0;
+};
+void frames_add(const Frames &f);
+void frames_remove(const Frames &f);
+
 // ---- load.cpp
 
 struct Target {            // what a symbol of an object stands for
@@ -92,7 +103,7 @@ struct Image {
     void *fn;
   };
   std::vector<Entry> startup;
-  std::vector<unsigned char *> frames;   // registered with the unwinder
+  Frames frames;                         // registered with the unwinder, if there is a list
   std::vector<void *> debug;             // entries of GDB's JIT interface
   std::string keep;                      // an import that registers a handler which cannot run early
   void *dso = nullptr;                   // the context's __dso_handle
