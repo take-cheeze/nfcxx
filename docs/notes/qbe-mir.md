@@ -1245,7 +1245,10 @@ What differs from AArch64 Linux:
   `tests/qbe-mir/il/abi_stack.ssa` checks both ways against the C compiler.
 - **Code memory** is `MAP_JIT`: a thread can write it or run it. Writes made here (`qbesljit_put`, the tier-up stubs)
   are between `qos_codewrite(1)` and `qos_codewrite(0)`; MIR and sljit do it for theirs.
-- **Unwinding:** Apple's `__register_frame` takes one FDE, so `qos_addframes` walks a list.
+- **Unwinding:** `qos_addframes` (`qbemir-macho.c`) answers the unwinder's lookups
+  (`__unw_add_find_dynamic_unwind_sections`, macOS 14 and later) with the tables and a Mach-O header. Code registered with
+  `__register_frame` has no header, and macOS 15's unwinder crashes on that when an exception lands. Before macOS 14 it is
+  still `__register_frame`, one FDE at a time (not tested).
 - **Thread-local data** is not at a fixed offset from the thread register, so the sljit tier tests for a landed
   exception by the process-wide count or a call instead (`qsl_tpoff` says no).
 - **Inline asm** is a Mach-O object (names with an underscore), from `tools/qbe-as` or `cc`. Not supported there: common
