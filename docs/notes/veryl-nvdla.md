@@ -37,12 +37,27 @@ products a cycle, not 8 times as many, or with `wide` 8.
 
 With `KERNELS` 4, `wide` computes the sums of all 8 kernels of a group at once: 64 products a cycle, not 32, with 32 more multipliers. A row
 of the weights' memory then has 64 bytes, 8 channels of each of the 8 kernels, and half as many rows: the same block RAMs. With `depthwise`
-it is 8 products a cycle, not 4, the first kernel's 8 multipliers, and the 8 weights are a row's first bytes. Without `wide` the second half
-of a row is not used.
+it is 8 products a cycle, not 4: the first multiplier of each kernel takes the kernel's own channel of the atom, and its weight is the first
+of the kernel's 8 bytes. Without `wide` the second half of a row is not used.
 
 Only the sums are there 8 times. Rounding, bias, multiplier and the output's memory stay for 4: the last four kernels' sums go through them a step
 behind the first four's, while the next sums begin. So a sum has to take two steps or more; `driver.h` does without `wide` for kernels of 1x1 with
 8 channels or less or depthwise. A run takes one cycle more.
+
+### A row of a depthwise kernel a step
+
+A depthwise layer read 9 atoms for an output of a 3x3 kernel, one a cycle, and used 8 of the 64 multipliers: 2.6 of the 7.2 million cycles
+that the module computed in for MobileNetV2. The memory has one atom a cycle, but with a stride of 1 two of a kernel row's three were read for
+the output before. So with `slide` (its value is the stride along a line; `wide`, `depthwise` and a kernel of 3x3) a step is for a row of the
+kernel: the module goes along the columns of the input, for each through the kernel's 3 rows, and keeps the atoms of the last 6 steps in registers.
+The second and third multiplier of each kernel take the kernel's channel of 3 and 6 steps before, the same line one and two columns to the
+left, so their weights are the second and third byte of the kernel's 8, the last column first. Nothing else is new: `kw` and `sx` are 1 and
+`ow` counts columns of the input, (outputs of a line - 1) * stride + 3, and the output's address goes on only behind a column in which a
+kernel ends. The sum of another column (the first two of a line, and those between two kernels with a stride) is stored where the next one
+goes, which overwrites it. A line of w outputs takes 3 * (w + 2) steps with a stride of 1 and not 9 * w, and 3 * (2 * w + 1) with 2.
+
+`driver.h` takes it for every depthwise convolution or average of 3x3 (`Layer::slide`). The sums of the 8 kernels no longer choose between
+one product and 8: without `slide` the weights of the other two multipliers are 0 as those behind them.
 
 (Before the rows were wider, `wide` was for weights of 4 bits, two kernels' in a byte. It was as quick as this is with 8 bits, and cost accuracy:
 below.)
@@ -53,7 +68,8 @@ below.)
 
     steps = kernels / KERNELS (8 with wide) * output width * output height * kernel width * kernel height * ceil(channels / 8)
 
-(kernels rounded up to a multiple of `KERNELS`). With channels and kernels that fill the lanes that is products / (8 * KERNELS),
+(kernels rounded up to a multiple of `KERNELS`; with `slide` the columns of the input that it goes along take the place of output width *
+kernel width). With channels and kernels that fill the lanes that is products / (8 * KERNELS),
 the least there can be, plus 13. A 16x16x16 layer with 16 3x3 kernels and "same" padding is 73,741 cycles with 1 kernel at a
 time and 36,877 with 2. Padding costs the same as input. The random layers, which seldom fill the lanes, get 5.2 products a
 cycle of 8, 9.4 of 16 and 17.9 of 32. Filling the memories and reading them is not in this.
@@ -115,7 +131,7 @@ The MHz are nextpnr's estimate, which leaves the multipliers out. The memories h
 kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time the output had 4 KiB and the SoC's own RAM 4 instead of 8 for these
 rows; the 6 block RAMs that the lite CPU and the weights' 32-bit pieces left are now 8 KiB more of input, 16 in all, and 4 more of output
 (below), so every block RAM is in use again: nextpnr counts 14,941 LUT4, 3,030 ALU and 9,054 flip-flops with them, and 15,000, 3,032 and 9,042
-before.
+before. `slide` is 635 LUT4 and 581 flip-flops more: 15,583, 3,062 and 9,639.
 
 ## Copying while it computes
 
@@ -211,11 +227,11 @@ data cache, so 6 block RAMs are free again. Two things came with it:
 - The CPU's own longest path, from the address it adds to the next fetch, is 15 to 18 ns, and so are the SDRAM controller's, by the placement.
   The analyser's figures for all builds with this CPU, in MHz:
 
-  | Asked for | 4 bits, two kernels in a byte | 8 kernels of 8 bits a step | and 16 KiB of input, 8 of output |
-  | --- | --- | --- | --- |
-  | 63 | 62.3, 62.0, 66.2; one seed not routed in 45 minutes | | |
-  | 60 | 68.0, 65.5, 69.5 | 56.9, 56.9, 57.8 | 62.3, 62.2, 62.7, 60.9 |
-  | 54 | | 54.2, 63.3 | 65.9, 61.6 |
+  | Asked for | 4 bits, two kernels in a byte | 8 kernels of 8 bits a step | and 16 KiB of input, 8 of output | and `slide` |
+  | --- | --- | --- | --- | --- |
+  | 63 | 62.3, 62.0, 66.2; one seed not routed in 45 minutes | | | |
+  | 60 | 68.0, 65.5, 69.5 | 56.9, 56.9, 57.8 | 62.3, 62.2, 62.7, 60.9 | 63.0, 62.8 |
+  | 54 | | 54.2, 63.3 | 65.9, 61.6 | |
 
   nextpnr's own estimate does not help to choose: it was 53.8 for the build of 69.5 and 61.7 for one of 56.9. So `run.sh` asked for 54 MHz with 4
   kernels at a time. With the larger memories (the last column; "Where the module waits") all four seeds reached 60, which it asks for now
@@ -238,7 +254,8 @@ On the board, all as the host computed:
   the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times on one, 50,000 images of digits and MobileNetV2 8 images 25 times
   on the other;
 - with 16 KiB of input and 8 of output, the two builds for 54 MHz: the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times and
-  MobileNetV2 8 images 25 times on one, 50,000 images of digits and MobileNetV2 8 images 25 times on the other; the two for 60 MHz: the same.
+  MobileNetV2 8 images 25 times on one, 50,000 images of digits and MobileNetV2 8 images 25 times on the other; the two for 60 MHz: the same;
+- with `slide`, two builds for 60 MHz: the same.
 
 `run.sh` has Yosys leave out the wide multiplexers (`-nowidelut`): with them it makes shifts by a variable shallower and several times as large,
 7165 LUT4 for the module and not 4548, and one version could not be placed at all.
@@ -353,10 +370,11 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | 8 depthwise kernels a step | 14,535,067 |
 | 8 kernels a step wherever a sum has 2 steps or more | 10,920,395 |
 | for the first layer too; 16 KiB of input and 8 of output; an estimate with the runs' times in it ("Where the module waits") | 9,169,620 |
+| a row of a depthwise kernel of 3x3 a step (`slide`) | 8,253,549 |
 
-The last is 153 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time (170 ms at 54). The module computes in 7.2 million of
-them, of which the depthwise layers are 2.6, which the 8 bytes a cycle of the input's memory limit; 64 products in every cycle would be 4.7
-million. ResNet-8 takes 287,292 cycles, 4.8 ms, and the digit network 13,040, 0.22 ms.
+The last is 138 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before it the module computed in 7.2 million cycles, of
+which the depthwise layers were 2.6; they are 1.1 now, and what most of them wait for is the copying of their input and output. 64 products
+in every cycle would be 4.7 million. ResNet-8, which has no such layer, takes 286,769 cycles, 4.8 ms, and the digit network 13,212, 0.22 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 

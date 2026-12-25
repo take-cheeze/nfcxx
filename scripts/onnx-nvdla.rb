@@ -409,7 +409,9 @@ layers.each_with_index do |l, i|
 
   atoms, columns = 1, l.kw
   pixels = 8 / l.c if image
+  slide = kernels == 4 && l.depthwise && !l.max && !l.other && l.kw == 3 && l.kh == 3 # driver.h's
   if image then atoms, columns = (l.kw + pixels - 1) / pixels, 1
+  elsif slide then columns = 1
   elsif !l.depthwise then atoms = (l.c + 7) / 8
   end
   steps = (l.other ? 2 : l.kh) * columns * atoms
@@ -431,9 +433,9 @@ layers.each_with_index do |l, i|
           (0...(kernels == 4 ? (wide ? 8 : in_group * 2) : in_group)).each do |n|
             slot = group + n
             8.times do |b| # driver.h's weight_at
-              k = wide && l.depthwise ? group + b : kernels != 4 || wide ? slot : n % 8 < 4 ? group + n / 8 * 4 + n % 8 : -1
+              k = kernels != 4 || wide ? slot : n % 8 < 4 ? group + n / 8 * 4 + n % 8 : -1
               next bytes << 0 if k < 0
-              column, channel, there = if wide && l.depthwise then [s, 0, slot == group]
+              column, channel, there = if wide && l.depthwise then [slide ? 2 - b : s, 0, b < (slide ? 3 : 1)]
                                        elsif l.depthwise then [s, 0, b == k % 8]
                                        elsif image then [l.kw - 1 - a * pixels - (7 - b) / l.c, l.c - 1 - (7 - b) % l.c, (7 - b) / l.c < pixels]
                                        else [s, a * 8 + b, a * 8 + b < l.c]

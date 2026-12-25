@@ -23,14 +23,17 @@ struct Layer {
     int pixels() const { return image ? 8 / c : 1; }
     int atoms() const { return image ? (kw + pixels() - 1) / pixels() : depthwise ? 1 : surfaces(); } // that a step's kernel row or column needs
     int surfaces() const { return (c + 7) / 8; }
-    int columns() const { return image ? 1 : kw; }                                    // steps along a kernel's row, for each of them
+    // conv.cpp's: a step for each row of a depthwise kernel of 3x3, and a sum for each column of the input from the kernel's last one on.
+    bool slide() const { return KERNELS == 4 && depthwise && !max && !sum && kw == 3 && kh == 3; }
+    int sums() const { return slide() ? (ow() - 1) * sx + 3 : ow(); }                 // of a line of the output
+    int columns() const { return image || slide() ? 1 : kw; }                         // steps along a kernel's row, for each of them
     int rows() const { return sum ? 2 : kh; }
     int line() const { return image ? left + w + right : w; }                         // atoms
     int line_bytes(int k) const { return line() * (image ? 1 : depthwise ? k / 8 : surfaces()) * 8; } // in the module's memory, for k kernels
     int taps() const { return columns() * rows() * atoms(); } // steps of a sum
     // With KERNELS 4 the module takes 8 kernels a step where a sum has at least the 2 steps it needs to put them out. A row of
-    // the weights then has 8 channels of each of the 8, or with depthwise, where a kernel has one product a step, their 8 weights and nothing
-    // behind them that is used. Without wide a row's second half is not used.
+    // the weights then has 8 channels of each of the 8, or with depthwise, where a kernel has one product a step, its weight and 7 of 0
+    // (with slide the row's three, the last column first, and 5). Without wide a row's second half is not used.
     bool wide() const { return KERNELS == 4 && taps() > 1; }
     int at_once() const { return wide() ? 8 : KERNELS; }
     int kernels() const { return (k + at_once() - 1) / at_once() * at_once(); }
@@ -46,7 +49,7 @@ struct Layer {
     long macs() const { return (long)k * ow() * oh() * kw * rows() * (depthwise ? 1 : c); }
     // Which weight is at byte `b` of slot `slot` of the group at kernel `group`, of its atom `a` in column `s`: false for none, which has to be 0.
     bool weight_at(int group, int slot, int a, int s, int b, int &column, int &channel) const {
-        if (wide() && depthwise) return column = s, channel = slot + b, slot == group && channel < k;
+        if (wide() && depthwise) return column = slide() ? 2 - b : s, channel = slot, slot < k && b < (slide() ? 3 : 1);
         const int n = kernel_of(group, slot);
         if (n < 0 || n >= k) return false;
         if (depthwise) return column = s, channel = n, b == n % 8;
@@ -73,7 +76,7 @@ struct Plan {
 inline Plan plan(const Layer &l) {
     const int ow = l.ow(), oh = l.oh();
     const long line_cost = l.image ? l.line() * l.c : l.line() * l.surfaces() * 2; // cycles to copy a line of the input
-    const long steps = (long)l.kernels() / l.at_once() * ow * oh * l.taps(), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
+    const long steps = (long)l.kernels() / l.at_once() * l.sums() * oh * l.taps(), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
     const long weights = l.kernels() * l.kernel_bytes() / 4;
     const bool resident = l.weights_fit(), by_strip = resident && !l.depthwise; // prepare()'s
     const int jump = l.w * l.h < 128 ? l.w * l.h / 16 : 8; // cycles from a block of the input to the next: few if both are in a row of the SDRAM
@@ -128,7 +131,8 @@ struct Ran {
     X(arg_kw, ARG_KW) X(arg_kh, ARG_KH) X(arg_sx, ARG_SX) X(arg_sy, ARG_SY) X(arg_left, ARG_LEFT) X(arg_top, ARG_TOP) X(arg_ow, ARG_OW) \
     X(arg_oh, ARG_OH) X(arg_out_surface, ARG_OUT_SURFACE) X(arg_pad, ARG_PAD) X(arg_clip, ARG_CLIP) X(arg_bias_shift, ARG_BIAS_SHIFT) \
     X(arg_shift, ARG_SHIFT) X(arg_relu, ARG_RELU) X(arg_weight_row, ARG_WEIGHT_ROW) X(arg_depthwise, ARG_DEPTHWISE) X(arg_max, ARG_MAX) \
-    X(arg_first_kernel, ARG_FIRST_KERNEL) X(arg_first_out, ARG_FIRST_OUT) X(arg_step_row, ARG_STEP_ROW) X(arg_corner, ARG_CORNER) X(arg_wide, ARG_WIDE) X(dma_feature_base, DMA_FEATURE_BASE) X(dma_feature_load, DMA_FEATURE_LOAD) \
+    X(arg_first_kernel, ARG_FIRST_KERNEL) X(arg_first_out, ARG_FIRST_OUT) X(arg_step_row, ARG_STEP_ROW) X(arg_corner, ARG_CORNER) X(arg_wide, ARG_WIDE) \
+    X(arg_slide, ARG_SLIDE) X(dma_feature_base, DMA_FEATURE_BASE) X(dma_feature_load, DMA_FEATURE_LOAD) \
     X(dma_feature_more, DMA_FEATURE_MORE) X(dma_feature_stride, DMA_FEATURE_STRIDE) X(dma_feature_window, DMA_FEATURE_WINDOW) \
     X(dma_feature_line, DMA_FEATURE_LINE) X(dma_weight_base, DMA_WEIGHT_BASE) X(dma_weight_load, DMA_WEIGHT_LOAD) \
     X(dma_operand_base, DMA_OPERAND_BASE) X(dma_operand_load, DMA_OPERAND_LOAD) X(dma_out_base, DMA_OUT_BASE) \
@@ -166,7 +170,7 @@ inline void execute(const Run &r, Ran &ran) {
 struct Write {
     uint32_t address, value;
 };
-static_assert(sizeof(Run) == 47 * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
+static_assert(sizeof(Run) == 48 * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
 // Writes to `to` what `r` changes after `before`, or all of it if there is none, and `always`, the address of a register, or 0. Returns how many.
 inline int record(const Run *before, const Run &r, Write *to, uint32_t always) {
     const uint32_t *const now = (const uint32_t *)&r, *const then = (const uint32_t *)before;
@@ -195,9 +199,9 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
              bool kept = false, int weight_row = 0, int load = 0, const int8_t *other = nullptr) {
     const int ow = l.ow(), oh = l.oh(), kernels = l.kernels(), line = l.line();
     Run r = {};
-    r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.sx, r.arg_sy = l.sy;
+    r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.slide() ? 1 : l.sx, r.arg_sy = l.sy;
     r.arg_left = l.image ? 1 - l.kw : l.left; // an image's first atom is the one that ends with the kernel's last column
-    r.arg_ow = ow, r.arg_pad = l.pad, r.arg_clip = l.clip, r.arg_bias_shift = l.bias_shift, r.arg_shift = l.shift, r.arg_relu = l.relu;
+    r.arg_ow = l.sums(), r.arg_slide = l.slide() ? l.sx : 0, r.arg_pad = l.pad, r.arg_clip = l.clip, r.arg_bias_shift = l.bias_shift, r.arg_shift = l.shift, r.arg_relu = l.relu;
     r.arg_depthwise = l.depthwise, r.arg_max = l.max, r.arg_step_row = line * l.sy, r.arg_wide = l.wide();
     r.dma_feature_more = l.image ? 0 : l.atoms() - 1, r.dma_feature_stride = l.w * l.h * 8;
     r.dma_feature_line = l.left * l.c | (l.left + l.w) * l.c << 10 | line * l.c << 20;

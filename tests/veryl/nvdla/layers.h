@@ -82,12 +82,14 @@ static void plain(const Layer &l, const int8_t *feature, const int8_t *weight, c
         for (int oy = 0; oy < oh; oy++)
             for (int ox = 0; ox < ow; ox++) {
                 int32_t sum = l.max ? INT32_MIN : 0;
-                const int8_t *w = l.wide() ? weight + group * l.kernel_bytes() + k % 8 : w0 + k % 8; // depthwise: packed, or in its slot
+                // depthwise: the first of its slot with wide, and with slide a row's three there, the last first; else its own in its slot
+                const int8_t *w = l.wide() ? weight + group * l.kernel_bytes() + k % 8 * 8 : w0 + k % 8;
                 for (int r = 0; l.depthwise && r < l.rows(); r++)
-                    for (int s = 0; s < l.kw; s++, w += in_group * 8) {
+                    for (int s = 0; s < l.kw; s++) {
                         const int y = oy * l.sy - l.top + (l.sum ? 0 : r), x = ox * l.sx - l.left + s;
                         const int in = y < 0 || y >= l.h || x < 0 || x >= l.w ? l.pad : (l.sum && r ? other : feature)[((k / 8 * l.h + y) * l.w + x) * 8 + k % 8];
-                        sum = !l.max ? sum + in * *w : in * *w > sum ? in * *w : sum;
+                        const int by = l.slide() ? w[r * in_group * 8 + 2 - s] : w[(r * l.kw + s) * in_group * 8];
+                        sum = !l.max ? sum + in * by : in * by > sum ? in * by : sum;
                     }
                 w = w0;
                 for (int r = 0; l.image && r < l.kh; r++)
