@@ -41,6 +41,7 @@ check() {
 check hello tests/mrustc/hello.rs "Hello, world!"
 check switch_value tests/mrustc/switch_value.rs $'10\n20\n30\n30\n1 2 3 4\n1 2 3 4'
 check vec_sum tests/mrustc/vec_sum.rs "55 10"
+check fn_items tests/mrustc/fn_items.rs "$(< tests/mrustc/fn_items.want)"
 
 # Runtime checks: threads and atomics, file I/O, a child process, a hash map, float formatting,
 # and 128-bit integers, then the clock, loopback networking, a signal handler, dynamic loading, and checked arithmetic.
