@@ -8,7 +8,7 @@ if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
 fi
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # the packed adds and multiplies of the program (its only loop is the sum; main has none)
-packed() { objdump -d "$1" | grep -c "addps\\|mulps"; }
+packed() { objdump -d "$1" | grep -c "addp[sd]\\|subp[sd]\\|mulp[sd]"; }
 for f in tests/vectorize/assoc/*.cpp; do
   name=$(basename "$f" .cpp)
   ./nfcxx --backend=pathb "$f" -o "$tmp/$name.plain" >"$tmp/$name.plain.log" 2>&1 || { echo "FAIL $name: build"; tail -5 "$tmp/$name.plain.log"; fail=1; continue; }

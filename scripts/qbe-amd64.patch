@@ -1043,7 +1043,9 @@
 +}
 --- a/vec.c
 +++ b/vec.c
-@@ -197,0 +198,9 @@
+@@ -144,0 +145 @@
++	int il;	/* a float reduction without stores: an interleaved loop (two vectors a step, two accumulators) runs first */
+@@ -197,0 +199,9 @@
 +/* Inlined loops can use a symbol directly in place of a pointer
 + * parameter. Only admit these bases for read-only loops below. */
 +static int
@@ -1053,40 +1055,174 @@
 +		(rtype(r) == RCon && fn->con[r.val].type == CAddr);
 +}
 +
-@@ -345 +354 @@
+@@ -345 +355 @@
 -		if (isidx(lp, a0) && isinv(fn, lp, a1, Kl)) {
 +		if (isidx(lp, a0) && isbase(fn, lp, a1)) {
-@@ -349 +358 @@
+@@ -349 +359 @@
 -		} else if (isidx(lp, a1) && isinv(fn, lp, a0, Kl)) {
 +		} else if (isidx(lp, a1) && isbase(fn, lp, a0)) {
-@@ -388 +397 @@
+@@ -388 +398 @@
 -	if (ins->op == Oloadsw && ins->cls == Kw) {
 +	if ((ins->op == Oloadsw || ins->op == Oloaduw) && ins->cls == Kw) {
-@@ -490 +499,3 @@
+@@ -490 +500,3 @@
 -		else if (isinv(fn, lp, a[j], k) || (rtype(a[j]) == RCon && conint(fn, a[j], &c)))
 +		else if (isinv(fn, lp, a[j], k) ||
 +		         (k == Kw && isinv(fn, lp, a[j], Kl)) || /* broadcast the low word */
 +		         (rtype(a[j]) == RCon && conint(fn, a[j], &c)))
-@@ -939,0 +951,4 @@
+@@ -634,0 +647 @@
++	int64_t cst2;
+@@ -939,0 +953,4 @@
 +	if (lp->nst)
 +		for (k=0; k<(uint)lp->nbref; k++)
 +			if (rtype(lp->bref[k]) == RCon)
 +				return rej(__LINE__);
-@@ -1513,0 +1529 @@
+@@ -970,0 +988,8 @@
++	/* A float reduction's vector add waits for the one before it: the loop runs one vector per add latency, whatever
++	 * the loads could feed. Two accumulators halve that chain. Only loops without stores (the check of the vector
++	 * loops reads one vector a step), counting up; a constant bound under four vectors has nothing to gain. */
++	if (lp->nred && !lp->nst && !lp->rvv && !lp->idata && !lp->anystrd && lp->ivstep > 0 && lp->cmpop <= 1
++	&& !(rtype(lp->n) == RCon && conint(fn, lp->n, &cst2) && cst2 < 4 * lp->vf))
++		for (k=0; k<(uint)lp->nred; k++)
++			if (lp->redcls[k] != Kw)
++				lp->il = 1;
+@@ -1332,0 +1358,3 @@
++	Blk *Hv2, *Bv2, *M, *E;	/* the interleaved loop (lp->il), and the block that joins its two accumulators */
++	Ref iv2, iv2n, cur, reda[NRED], redb[NRED], redan[NRED], redbn[NRED], redc[NRED];
++	int pass;
+@@ -1350,0 +1379,9 @@
++	Hv2 = Bv2 = M = 0;
++	iv2 = iv2n = R;
++	if (lp->il) {
++		Hv2 = newblk();
++		Bv2 = newblk();
++		M = newblk();
++		iv2 = newtmp("vec", lp->ivcls, fn);
++		iv2n = newtmp("vec", lp->ivcls, fn);
++	}
+@@ -1386,0 +1424,5 @@
++		if (lp->il) {
++			reda[k] = newvec(fn);
++			redb[k] = newvec(fn);
++			redc[k] = newvec(fn);
++		}
+@@ -1438,0 +1481,7 @@
++	if (lp->il) {
++		/* P, [Chk,] Hv2, Bv2, M, Hv, ... */
++		(check ? Chk : P)->link = Hv2;
++		Hv2->link = Bv2;
++		Bv2->link = M;
++		M->link = Hv;
++	}
+@@ -1440 +1489,3 @@
+-	/* the body, on the lanes: Bv */
++	/* the body, on the lanes: Bv. With lp->il it is made three times: on iv2 and on iv2 + VF with an accumulator
++	 * each (Bv2, passes 0 and 1), then on iv (Bv, pass 2: the last vector, when one is left). The broadcasts of
++	 * invariants stay in the map between the passes; each pass defines its lanes before it uses them. */
+@@ -1443,3 +1493,0 @@
+-	lp->map[lp->i.val] = vb;
+-	for (k=0; k<(uint)nred; k++)
+-		lp->map[lp->redph[k]->to.val] = lp->redva[k];
+@@ -1447 +1495,13 @@
+-	if (!req(vb, iv))
++	pass = lp->il ? 0 : 2;
++Body:
++	cur = vb;
++	if (pass == 0)
++		cur = iv2;
++	if (pass == 1) {
++		cur = newtmp("vec", lp->ivcls, fn);
++		push(Oadd, lp->ivcls, cur, iv2, getcon(lp->vf * lp->unit, fn));
++	}
++	lp->map[lp->i.val] = cur;
++	for (k=0; k<(uint)nred; k++)
++		lp->map[lp->redph[k]->to.val] = pass == 0 ? reda[k] : pass == 1 ? redb[k] : lp->redva[k];
++	if (pass == 2 && !req(vb, iv))
+@@ -1501 +1561 @@
+-				push(vecop(ins->op, kind), Kd, t, lp->redva[rk], a1);
++				push(vecop(ins->op, kind), Kd, t, lp->map[lp->redph[rk]->to.val], a1);
+@@ -1513,0 +1574 @@
 +			case Oloaduw:
-@@ -1537 +1553 @@
+@@ -1537 +1598 @@
 -				push(ins->op == Oloadsw && lp->vf == 2 ? Ovecload8 : Ovecload, Kd, t, cloneref(lp, ins->arg[0]), R);
 +				push(ins->cls == Kw && lp->vf == 2 ? Ovecload8 : Ovecload, Kd, t, cloneref(lp, ins->arg[0]), R);
-@@ -2388,0 +2405,5 @@
+@@ -1610,0 +1672,15 @@
++	if (pass < 2) {
++		for (k=0; k<(uint)nred; k++)
++			(pass == 0 ? redan : redbn)[k] = lp->redvn[k];
++		if (pass == 1) {
++			/* iv2n = iv2 + 2*VF; jmp Hv2 */
++			push(Oadd, lp->ivcls, iv2n, iv2, getcon(2 * lp->vf * lp->unit, fn));
++			idup(Bv2, ib, nib);
++			nib = 0;
++			Bv2->jmp.type = Jjmp;
++			Bv2->s1 = Hv2;
++			Bv2->s2 = 0;
++		}
++		pass++;
++		goto Body;
++	}
+@@ -1709 +1785,3 @@
+-	hp = mkphi(iv, lp->ivcls, check ? Chk : P, init, Bv, ivn);
++	/* (after the interleaved loop: from M, with its induction and the joined accumulators) */
++	E = lp->il ? M : check ? Chk : P;
++	hp = mkphi(iv, lp->ivcls, E, lp->il ? iv2 : init, Bv, ivn);
+@@ -1717,2 +1795,2 @@
+-		vp = mkphi(lp->redva[k], Kd, check ? Chk : P, lp->redvi[k], Bv, lp->redvn[k]);
+-		sp = mkphi(lp->redhs[k], lp->redcls[k], check ? Chk : P, lp->redinit[k], Bv, lp->redhs[k]);
++		vp = mkphi(lp->redva[k], Kd, E, lp->il ? redc[k] : lp->redvi[k], Bv, lp->redvn[k]);
++		sp = mkphi(lp->redhs[k], lp->redcls[k], E, lp->redinit[k], Bv, lp->redhs[k]);
+@@ -1722,0 +1801,32 @@
++	if (lp->il) {
++		/* Hv2: iv2 = phi(P or Chk: init, Bv2: iv2n); two accumulators per reduction, both from the identity;
++		 * tt = iv2 + 2*VF; cc = tt <= n; jnz cc, Bv2, M */
++		Ref tt2 = newtmp("vec", lp->ivcls, fn), cc2 = newtmp("vec", Kw, fn);
++
++		E = check ? Chk : P;
++		hp = mkphi(iv2, lp->ivcls, E, init, Bv2, iv2n);
++		Hv2->phi = hp;
++		for (k=0; k<(uint)nred; k++) {
++			vp = mkphi(reda[k], Kd, E, lp->redvi[k], Bv2, redan[k]);
++			sp = mkphi(redb[k], Kd, E, lp->redvi[k], Bv2, redbn[k]);
++			hp->link = vp;
++			vp->link = sp;
++			hp = sp;
++		}
++		nib = 0;
++		push(Oadd, lp->ivcls, tt2, iv2, getcon((lp->cmpop == 0 ? 2 * lp->vf : 2 * lp->vf - 1) * lp->unit, fn));
++		push(lp->ivcls == Kw ? Ocslew : Ocslel, lp->ivcls, cc2, tt2, lp->n);
++		idup(Hv2, ib, nib);
++		Hv2->jmp.type = Jjnz;
++		Hv2->jmp.arg = cc2;
++		Hv2->s1 = Bv2;
++		Hv2->s2 = M;
++		/* M: the two accumulators of each reduction joined by its op, the entry of Hv's one */
++		nib = 0;
++		for (k=0; k<(uint)nred; k++)
++			push(vecop(lp->redop[k], lp->redcls[k] == Kw ? LW : lp->redcls[k] == Ks ? LS : LD), Kd, redc[k], reda[k], redb[k]);
++		idup(M, ib, nib);
++		M->jmp.type = Jjmp;
++		M->s1 = Hv;
++		M->s2 = 0;
++	}
+@@ -1725 +1835 @@
+-		P->s1 = check ? Chk : Hv;
++		P->s1 = check ? Chk : lp->il ? Hv2 : Hv;
+@@ -1727 +1837 @@
+-		P->s2 = check ? Chk : Hv;
++		P->s2 = check ? Chk : lp->il ? Hv2 : Hv;
+@@ -1736 +1846 @@
+-		Chk->s2 = Hv;
++		Chk->s2 = lp->il ? Hv2 : Hv;
+@@ -2388,0 +2499,5 @@
 +	if (rtype(r) == RCon && fn->con[r.val].type == CAddr) {
 +		a.ok = 1;
 +		a.base = r;
 +		return a;
 +	}
-@@ -2409 +2430 @@
+@@ -2409 +2524 @@
 -		if (!x.ok || !y.ok || !req(y.base, R) || (i->op == Oadd && !req(x.base, R) && !req(y.base, R)))
 +		if (!x.ok || !y.ok || (!req(y.base, R) && (i->op == Osub || !req(x.base, R))))
-@@ -2598,0 +2620,157 @@
+@@ -2598,0 +2714,157 @@
 +/* SLP for a run of stores of base + k*step at adjacent addresses.
 + * Only consume private address and value adds, with no intervening
 + * memory operation. Keep any odd tail and the original store order. */
@@ -1244,9 +1380,9 @@
 +	}
 +}
 +
-@@ -2672,0 +2851,5 @@
+@@ -2671,0 +2944,5 @@
++	}
 +	if (!strcmp(T.name, "amd64_sysv")) {
 +		filluse(fn);
 +		for (n=0; n<fn->nblk; n++)
 +			packedblock(fn, fn->rpo[n]);
-+	}

@@ -6,6 +6,13 @@
 //   Q:  the values that do not change, in all lanes
 //   V:  x = phi(x0, x2) ...; the body, on vectors; x2 = x + step * lanes; jnz (k2 != vt), V, R
 //   R:  the sums of the lanes; jmp H, with the inductions behind the vt iterations
+//
+// A sum of floats without stores (-F) has V in two parts, so that two sums go on side by side:
+//
+//   Q:  ...; jnz (vt2 != 0), V2, M        vt2 = vt down to a multiple of two vectors
+//   V2: two vectors a step, the second with sums of its own; jnz (k2 != vt2), V2, M
+//   M:  each pair of sums as one; jnz (vt != vt2), V, R
+//   V:  the vector that is left, once; jmp R
 //   H:  the scalar loop
 //
 // The number of iterations is known before the loop, so no comparison in it can overflow. The scalar arithmetic of the addresses is
@@ -473,6 +480,10 @@ struct Vectorizer {
         if (std::find(pairs.begin(), pairs.end(), p) == pairs.end()) pairs.push_back(p);
       }
     if (pairs.size() > 8) return false;
+    // A sum of floats waits for its last add: one vector a step runs at the add's latency, whatever the loads could feed. Such a loop
+    // (without stores) takes two vectors a step, with a sum each, and one more vector when the count has an odd one left.
+    bool pairwise = false;
+    for (const Redn &d : red) pairwise = pairwise || (!writes && isfp(d.cls));
 
     int64_t vf = 16 / esz;
     int32_t N = newblk(), C = newblk();
@@ -525,30 +536,99 @@ struct Vectorizer {
     size_t was = f.tmp.size();
     mv.assign(was, 0);
     lane.assign(was, 0);
-    for (Ind &d : ind) mv[d.phi] = d.x = f.newtmp(L);
     Ref cnt = f.newtmp(L);
     at = Q;
-    for (Redn &d : red) {
-      d.v0 = d.op == And ? vconst(~0ull, ~0ull) : vconst(0, 0);
-      d.v = f.newtmp(X);
-      f.blk[V].phi.push_back({d.v, X, {Q, V}, {d.v0, 0}});
-    }
-    at = V;
-    for (int32_t b : body)
-      for (size_t i = 0; i < f.blk[b].ins.size(); i++) {
-        Ins x = f.blk[b].ins[i];
-        loc = x.loc;
-        build(x);
+    for (Redn &d : red) d.v0 = d.op == And ? vconst(~0ull, ~0ull) : vconst(0, 0);
+    auto vop = [](uint8_t o) { return o == Add ? VAdd : o == And ? VAnd : o == Or ? VOr : VXor; };
+    // the body once, on the vectors that start at the inductions X, with the sums in the d.v
+    auto lanes_at = [&](const std::vector<Ref> &x) {
+      mv.assign(was, 0);
+      for (size_t i = 0; i < ind.size(); i++) mv[ind[i].phi] = x[i];
+      for (int32_t b : body)
+        for (size_t i = 0; i < f.blk[b].ins.size(); i++) {
+          Ins ins = f.blk[b].ins[i];
+          loc = ins.loc;
+          build(ins);
+        }
+      loc = f.blk[H].loc;
+    };
+    std::vector<Ref> xs(ind.size());
+    if (!pairwise) {
+      for (size_t i = 0; i < ind.size(); i++) xs[i] = ind[i].x = f.newtmp(L);
+      for (Redn &d : red) {
+        d.v = f.newtmp(X);
+        f.blk[V].phi.push_back({d.v, X, {Q, V}, {d.v0, 0}});
       }
-    loc = f.blk[H].loc;
-    for (size_t i = 0; i < red.size(); i++) f.blk[V].phi[i].arg[1] = red[i].v;
-    for (Ind &d : ind) {
-      d.x2 = op(Add, L, d.x, f.number(d.step * vf));
-      f.blk[V].phi.push_back({d.x, L, {Q, V}, {d.x0, d.x2}});
+      at = V;
+      lanes_at(xs);
+      for (size_t i = 0; i < red.size(); i++) f.blk[V].phi[i].arg[1] = red[i].v;
+      for (Ind &d : ind) {
+        d.x2 = op(Add, L, d.x, f.number(d.step * vf));
+        f.blk[V].phi.push_back({d.x, L, {Q, V}, {d.x0, d.x2}});
+      }
+      Ref c2 = op(Add, L, cnt, f.number(-vf));   // (counts down to 0)
+      f.blk[V].phi.push_back({cnt, L, {Q, V}, {vt, c2}});
+      to(V, test(CcNE, L, c2, f.number(0)), V, R);
+    } else {
+      int32_t V2 = newblk(), M = newblk();
+      size_t nr = red.size(), ni = ind.size();
+      at = C;
+      Ref vt2 = op(And, L, vt, f.number(-2 * vf)), rest = op(Sub, L, vt, vt2);
+      at = Q;
+      to(Q, test(CcNE, L, vt2, f.number(0)), V2, M);
+      // V2
+      std::vector<Ref> a(nr), b(nr), an(nr), bn(nr), xm(ni), vm(nr);
+      for (size_t i = 0; i < ni; i++) xs[i] = ind[i].x = f.newtmp(L);
+      for (size_t i = 0; i < nr; i++) a[i] = f.newtmp(X), b[i] = f.newtmp(X);
+      at = V2;
+      for (size_t i = 0; i < nr; i++) red[i].v = a[i];
+      lanes_at(xs);
+      for (size_t i = 0; i < nr; i++) an[i] = red[i].v, red[i].v = b[i];
+      for (size_t i = 0; i < ni; i++) xs[i] = op(Add, L, ind[i].x, f.number(ind[i].step * vf));
+      lanes_at(xs);
+      for (size_t i = 0; i < nr; i++) {
+        bn[i] = red[i].v;
+        f.blk[V2].phi.push_back({a[i], X, {Q, V2}, {red[i].v0, an[i]}});
+        f.blk[V2].phi.push_back({b[i], X, {Q, V2}, {red[i].v0, bn[i]}});
+      }
+      for (Ind &d : ind) {
+        d.x2 = op(Add, L, d.x, f.number(d.step * 2 * vf));
+        f.blk[V2].phi.push_back({d.x, L, {Q, V2}, {d.x0, d.x2}});
+      }
+      Ref c2 = op(Add, L, cnt, f.number(-2 * vf));   // (counts down to 0)
+      f.blk[V2].phi.push_back({cnt, L, {Q, V2}, {vt2, c2}});
+      to(V2, test(CcNE, L, c2, f.number(0)), V2, M);
+      // M
+      at = M;
+      for (size_t i = 0; i < ni; i++) {
+        xm[i] = f.newtmp(L);
+        f.blk[M].phi.push_back({xm[i], L, {Q, V2}, {ind[i].x0, ind[i].x2}});
+      }
+      for (size_t i = 0; i < nr; i++) {
+        Ref ma = f.newtmp(X), mb = f.newtmp(X);
+        f.blk[M].phi.push_back({ma, X, {Q, V2}, {red[i].v0, an[i]}});
+        f.blk[M].phi.push_back({mb, X, {Q, V2}, {red[i].v0, bn[i]}});
+        vm[i] = vec(vop(red[i].op), red[i].cls, ma, mb);
+      }
+      to(M, test(CcNE, L, rest, f.number(0)), V, R);
+      // V, once
+      at = V;
+      for (size_t i = 0; i < nr; i++) red[i].v = vm[i];
+      lanes_at(xm);
+      for (size_t i = 0; i < ni; i++) xs[i] = op(Add, L, xm[i], f.number(ind[i].step * vf));
+      f.blk[V].jt = Jjmp;
+      f.blk[V].s1 = R;
+      // R: after M or V
+      for (size_t i = 0; i < ni; i++) {
+        ind[i].x2 = f.newtmp(L);
+        f.blk[R].phi.push_back({ind[i].x2, L, {M, V}, {xm[i], xs[i]}});
+      }
+      for (size_t i = 0; i < nr; i++) {
+        Ref v = f.newtmp(X);
+        f.blk[R].phi.push_back({v, X, {M, V}, {vm[i], red[i].v}});
+        red[i].v = v;
+      }
     }
-    Ref c2 = op(Add, L, cnt, f.number(-vf));   // (counts down to 0)
-    f.blk[V].phi.push_back({cnt, L, {Q, V}, {vt, c2}});
-    to(V, test(CcNE, L, c2, f.number(0)), V, R);
     // R
     at = R;
     for (Redn &d : red) {
