@@ -758,6 +758,9 @@ if borrow_gate == 1
   checker.insert(2, "--heap-use")
   # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
   checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
+  # A call without a contract is taken as opaque, and the rest of the function is checked. NFCXX_BORROWCK_ASSUME=0: such a function is
+  # refused, and named (what the checker's own census does).
+  checker.insert(2, "--assume-calls") unless ENV["NFCXX_BORROWCK_ASSUME"] == "0"
   checker_err = File.join(tmp, "borrowck.err")
   crc = tmo_status(timeout_s, *checker, out: checker_out, err: checker_err)
   if crc == 124
@@ -768,7 +771,9 @@ if borrow_gate == 1
   report = report.lines.reject { |l| l.start_with?("inferred:") }.join
   # [[nfcxx::unchecked]] functions are named on standard error, whatever the verdict
   report.lines.select { |l| l.start_with?("unchecked:") }.each { |l| warn("pathb-cc: #{src}: #{l.strip}") }
-  details = report.lines.reject { |l| l.start_with?("unchecked:") }
+  partly, details = report.lines.reject { |l| l.start_with?("unchecked:") }.partition { |l| l.start_with?("partly checked:") }
+  report = report.lines.reject { |l| l.start_with?("partly checked:") }.join
+  partly.each { |l| warn("pathb-cc: #{src}: borrow check #{l.strip}") } if !warn_only || ENV["NFCXX_BORROWCK_NOTES"] == "1"
   if warn_only
     unless crc == 1
       not_checked.call("status #{crc}: #{details.first.to_s.strip}")

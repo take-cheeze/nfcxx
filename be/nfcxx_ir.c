@@ -4744,6 +4744,10 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
     rhs = ir_rval(a1);
     lhs = ir_lval(a0);
     if (ir_is_aggregate(lhs.t)) {
+      /* A temporary that is made of a constant (`c ? f() : std::vector<int>()`): the copy is what makes the object (see ir_obl). */
+      if (ir_borrow && a0->kind == enk_variable && lhs.s[0] == '$' && a0->variant.variable.ptr->source_corresp.name == NULL &&
+          ir_fact_var(a0->variant.variable.ptr) && !ir_fact_seen(a0->variant.variable.ptr))
+        ir_obl_live(a0->variant.variable.ptr, lhs.s, ir_depth);
       ir_copy(lhs.t, lhs.s, rhs.s);
       ir_note(0, eok_assign, 1);
       return want_addr ? lhs : ir_mk_value(lhs.s, lhs.t);

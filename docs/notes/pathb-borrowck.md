@@ -4192,8 +4192,11 @@ file as without the flag. It is written beside the output and renamed once the c
 - `-fborrowck=warn` (`NFCXX_BORROWCK=warn`) prints a lifetime error as a warning and builds. What was not checked is not named, unless
   `NFCXX_BORROWCK_NOTES=1`. Whatever becomes of the check, it stops no build. An object that the compile cache gives back repeats no
   warning.
-- A refused construct (exit 3) prints a note and the program is built unchecked. The refusal is not an error, because
-  the checker does not model that construct yet (the largest group is calls with no contract).
+- A call without a contract, or another statement that the checker cannot follow, is taken as opaque (`--assume-calls`, "Calls
+  without a contract", below) and the rest of the function is checked. A note says how many functions were checked in part.
+  `NFCXX_BORROWCK_ASSUME=0` refuses such a function instead, as the census and the CI gate do.
+- A refused function (exit 3: what is left is mostly a value of a type without a layout, or a local over 4096 bytes) prints a note
+  and is built unchecked. The refusal is not an error, because the checker does not model that construct yet.
 - `-c` compiles are checked the same way. Each object is its own gate.
 - `[[nfcxx::unchecked]]` on a function (a C++ attribute, in the `nfcxx` namespace) opts that function out of the
   checker explicitly. The IR carries an `(unchecked)` head on it, the checker skips it, and the gate names it on
@@ -4213,9 +4216,9 @@ and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`
 
 ### Valid C++
 
-A build check must not fail a valid program. Over 835 C++ programs of the test corpus `-fborrowck` reports ten, all wrong on purpose
-(eight of them use heap memory after its release), and over the 191 first-party files (171 compile alone) none.
-`tests/borrowck/cases/valid_cxx.cpp` holds most of the forms that were once reported:
+A build check must not fail a valid program. Over 835 C++ programs of the test corpus (150 that the front end or the platform does not
+build) `-fborrowck` reports twelve, all wrong on purpose (eight of them use heap memory after its release), and over the 191
+first-party files none. `tests/borrowck/cases/valid_cxx.cpp` and `opaque_ok.cpp` hold most of the forms that were once reported:
 
 - **A local that some path leaves unset.** `int x; if (c) x = 1; if (c) use(x);` is valid, and the checker does not relate the two
   conditions. With `--lenient-init` a read is an error only where the byte is uninitialized on every path to it. A store at an
@@ -4246,8 +4249,45 @@ A build check must not fail a valid program. Over 835 C++ programs of the test c
 - **A union that a callee returns** (with `--lenient-init`): which member is set is not known, so each byte may be.
 - Marks for the inliner and the linker (`noinline`, `used`, `section`) and fences and compiler barriers no longer refuse a function.
 
-Not a false error, but not checked: a function that the checker refuses. In most programs some function is, mostly for a call
-without a contract.
+- **A pointer that a test found null** (`if (!hit) { v.push_back(x); hit = &v.back(); }`) names no place in that arm (`assume-null`),
+  whatever the variable may hold on other paths.
+- **Two pointers to one object.** C++ has no rule against them, so with `--lenient-init` a loan conflict is an error only where a
+  pointer into the memory that an object owns is used again, before it is set, after a call that ends such pointers: the destructor of
+  the object (`p = std::string(...).c_str();`), a `std::vector` or `std::string` member that moves or drops the elements (`push_back`,
+  `insert`, `reserve`, `assign`, `=` ...), or a `clear()` of any container. A function that also calls `reserve` or `pop_back` may push
+  without a move, and reports only its one `reserve`. A pointer kept from before `erase`, `resize`, `swap` or `pop_back`, or across a
+  function of the program that grows the vector, is missed.
+- **An argument that a callee writes, or may** (`int n; in >> n;`) needs no value before the call. A callee that reads it first is missed.
+- **A struct filled in part** may be passed, and `memcpy` of a struct reads its padding: an error is a struct with no byte set.
+- **A write through a pointer to const** is no lifetime error in C++. The rule still holds while a summary is checked, where it tells a
+  `(read)` argument from a `(write)` one. Integer index tracking (which tells two elements apart) is off for C++ code.
+- **`if (std::string s = c ? "" : f(); ...)`**: the IR declares `s` in the arm that names it first; the other arm opens it too.
+
+### Calls without a contract
+
+`--assume-calls` (the driver's gate passes it; the census, the CI gate and the tests of the checker do not) changes what a statement that
+the checker cannot follow does. Without it the function is refused. With it the statement is opaque, and what is reported of
+the rest of the function holds whatever the statement did:
+
+- The result is unknown. A pointer of unknown value is never an error to use.
+- Every local that the arguments reach, through pointers stored in them too, is *leaked* (the state entry `leak:SLOT`). Code that is
+  not checked may hold its address and write it at any later call, so its contents are forgotten then and after each later call or
+  store to memory that is not a local's. A read of a leaked local is never `uninitialized`, nor is one of a copy of it.
+- The lifetime of a leaked local is still its declaration's: `use-after-scope` is reported as before. A pointer to a dead local that is passed
+  to an opaque call is an error for any callee.
+- The callee may throw if its name is a C++ one.
+- `missing-drop` is not reported (C++ code has no drop of its own to forget), and `double-drop` only where every path dropped.
+
+The summaries (`--infer-summaries`) are inferred before this, with the strict rules: a function that is checked in part has no
+summary, so a call of it is opaque and no contract rests on an assumption. That also ends the cascades, a function refused because a
+callee was. A run that assumed anything prints `partly checked: N of M functions, the first for REASON` on standard error, and its exit
+status is that of the errors found (0 or 1), or 3 if a function is still refused; without the option nothing is assumed, and 0 means that
+every function was checked whole.
+
+Of the 685 programs of the test corpus that build, 37 have a refused function; without the option 355 do.
+In 31 first-party files it is one function of 6301 (2625 are checked in part). What is assumed is mostly a call without a
+contract; then a function that holds a closure over `this` and calls something that may free an object, and pointers of
+unknown value.
 
 ### Speed
 
@@ -4259,6 +4299,10 @@ What is left is mostly the checker, one thread. The search for a summary dominat
 between candidates, does not check a function again that it has verified as clean, and leaves out the result sources that no earlier run
 saw the body return. Library contracts are looked up by name instead of matched one by one. CPU seconds of the native checker before and
 after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.4, nfcast_js_regex 7.4 and 6.4, nfcuop_hir 8.7 and 7.0.
+
+`--assume-calls` checks the functions that were refused before, and the checker takes up to three times as long with it: sq_lower 1.4 s and
+3.4 s, nfcast_js_regex 6 s and 11 s. A function of more than 20000 statements that has an opaque one is refused instead
+(`ASSUME_MAX_NODES`): `infer` of `lib/uop/nfcuop_hir.cpp`, 47000 statements, took as long as the rest of its file.
 
 The native checker (`build/mrbbc-scripts/pathb-borrowck`, built by `scripts/setup-mrbbc-scripts.rb --all`) must be current: a stale or
 missing one is replaced by the Ruby script, which is slower.
