@@ -478,7 +478,12 @@ static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs);
 static int host_args_ready;
 static int host_constant(MV *dst, const char *name);
 static int autoload_private(const MClass *c, const char *name);
-static unsigned long class_frees; /* the collections that freed classes or methods */
+#if MRBBC_SMALL_SYMBOLS
+#define CLASSES_FREED() ((void)0)
+#else
+static unsigned long class_frees; /* the collections that freed classes or methods, or may have (AUTOLOAD_CACHE) */
+#define CLASSES_FREED() ((void)class_frees++)
+#endif
 static long autoloads_waiting; /* the autoloads whose file waits (autoload_fire) */
 static int autoload_fire(MClass *c, const char *name);
 static MClass *host_class(const char *name);
@@ -39512,6 +39517,7 @@ static void gc_collect(void) {
   if (rc_freed != freed) {
     ivar_epoch++;  /* the caches may name a freed object or node (as after a collection) */
     METH_TABLES_CHANGED();
+    CLASSES_FREED();
   }
 #else
   (void)freed;
@@ -39939,6 +39945,7 @@ static void gc_collect(void) {
 #else
   ivar_epoch++; /* the collection may free objects, ivar nodes and classes the lookup caches point to */
   METH_TABLES_CHANGED();
+  CLASSES_FREED();
 #endif
 #if RC_ZCT_ON
   /* the backup: the drain's pins first (rc_pins, sorted), then the trace, which checks the drain */
@@ -39963,7 +39970,7 @@ static void gc_collect(void) {
 #endif
   sweep();
 #if MRBBC_STABLE_LOOKUP
-  if (stable_freed != kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN]) METH_TABLES_CHANGED(), class_frees++;
+  if (stable_freed != kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN]) METH_TABLES_CHANGED(), CLASSES_FREED();
 #endif
 #if POOL_REBUILD_ON
   pool_rebuild();
