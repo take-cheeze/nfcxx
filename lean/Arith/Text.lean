@@ -30,8 +30,8 @@ its negative ones, and its bias; one line back for each. `W` is 1 when the 32-bi
 
 A loop (`Loop.lean`), `trips LIMIT` with `-` for no trip count: a line for the condition before the loop, one for that
 after a pass, and one `FIRST;NEXT` for each carried value. The answer is the number of passes, or `none`. Terms are
-written operator first: a value is a number, `i` (the pass), `c0`, `c1`... (carried values), `+ A B`, `- A B` or `?`; a
-condition is `true`, `false`, `same`, `< A B`, `<= A B` or `?`.
+written operator first: a value is a number, `i` (the pass), `c0`, `c1`... (carried values), `+ A B`, `- A B` or an
+unknown `?`, `?1`, `?2`...; a condition is `true`, `false`, `same`, `< A B`, `<= A B` or an unknown.
 
 Memory (`Plan.lean`), `plan N`: a line `SIZE FIRST LAST DONOR...` for each of N tensors, which are numbered from 0 in
 this order; donors are such numbers. The answer is the size of the arena and a line `NUMBER OFFSET` for each tensor.
@@ -152,11 +152,15 @@ def accumOp (op : String) (args : List String) (lines : List String) : String :=
 
 /-! ### Loops -/
 
+def unknownNumber (w : String) : Nat := match (w.drop 1).toNat? with
+  | some k => k
+  | none => 0
+
 def readVal : Nat → List String → Option (Val × List String)
   | 0, _ => none
   | _, [] => none
   | n + 1, w :: ws =>
-    if w = "?" then some (.unknown 0, ws)
+    if "?".isPrefixOf w then some (.unknown (unknownNumber w), ws)
     else if w = "i" then some (.iter, ws)
     else if w = "+" then readTwo n ws Val.add
     else if w = "-" then readTwo n ws Val.sub
@@ -191,7 +195,7 @@ def readCond (l : String) : Option Cond := match words l with
     if w = "true" then some (.num true)
     else if w = "false" then some (.num false)
     else if w = "same" then some .same
-    else if w = "?" then some (.unknown 0)
+    else if "?".isPrefixOf w then some (.unknown (unknownNumber w))
     else if w = "<" then readBoth ws Cond.less
     else if w = "<=" then readBoth ws Cond.lessEq
     else none

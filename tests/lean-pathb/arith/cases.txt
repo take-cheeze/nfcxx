@@ -1154,3 +1154,7 @@ arith fold 4194304/4;4/r 16/t 0
 arith fold 4194304/5;3;4;6/r 360;1/e 3;360;2/t 2 1 0/i
 arith fold 4194304/1 1;1 2/r 1 1 2/t 0/r 1;1 1;1 2
 arith fold 4194304/1 2;1 1;1 0/r 1;1;1 0 1 2;1/s 0 -2 3 -1
+arith trips -/true/< c0 5/?1;?2/0;+ c0 1
+arith trips -/true/< c1 5/?1;?2/0;+ c1 1
+arith trips 7/true/?3/0;+ c0 1
+arith trips 7/true/< i + ?12 ?13
