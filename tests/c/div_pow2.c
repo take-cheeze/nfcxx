@@ -1,5 +1,5 @@
 /* Signed division and remainder by a constant power of two, differences of pointers to elements of several sizes, and
-   p - n as an address: shifts and displacements in place of divisions (scripts/qbe-amd64.patch, scripts/pathb-ssa-qbe.rb).
+   p - n as an address: shifts and displacements in place of divisions (tools/pathb-cg, scripts/pathb-ssa-qbe.rb).
    EXPECT: 0 */
 #include <limits.h>
 struct s3 { char c[3]; }; struct s16 { long a, b; }; struct s24 { long a, b, c; }; struct s40 { int a[10]; };

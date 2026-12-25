@@ -19,12 +19,11 @@ work=$(realpath "$(mktemp -d)")
 trap 'rm -rf "$work"' EXIT
 pass=0; fail=0
 
-# the tree under test: a copy without .git and build/ (what is built there, QBE and the compiled helpers, is part of a cache key).
-# The QBE stub is the only build product: its text is hashed.
+# the tree under test: a copy without .git and build/ (what is built there, the compiled helpers, is part of a cache key).
 tree=$work/tree
 mkdir -p "$tree"
 tar --exclude=.git --exclude=./build --exclude=./.claude --exclude=./3rd -C "$repo" -cf - . | tar -C "$tree" -xf -
-mkdir -p "$tree/build/qbe" && printf '#!/bin/sh\nexit 0\n' > "$tree/build/qbe/qbe" && chmod +x "$tree/build/qbe/qbe"
+mkdir -p "$tree/build"
 ln -s "$repo/3rd" "$tree/3rd"
 # the build tool the driver makes on first use is made before the cases (its build prints to stderr)
 ruby "$tree/scripts/nfcxx-ensure-tool.rb" "$tree/tools/cuda-rewrite" "$tree/build/cuda-rewrite" >/dev/null 2>&1 || true

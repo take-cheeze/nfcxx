@@ -54,6 +54,7 @@ check const_enum tests/mrustc/const_enum.rs "2 3 0"
 check iterator_steps tests/mrustc/iterator_steps.rs "8 Some(3)"
 check iterator_bound tests/mrustc/iterator_bound.rs $'9\n4\n[0a, 0f, ff]'
 check rounding tests/mrustc/rounding.rs $'2 2 3 3\n4 4 4 4\n-2 -2 -3 -3\n-4 -4 -4 -4\n0.125 0.125'
+check fn_item_slot tests/mrustc/fn_item_slot.rs '25 170 -493 -252'
 check floats tests/mrustc/floats.rs $'0.3333333333333333 10 0.30000000000000004 1.23456789e5\n3.142 1.4142135623730951'
 check i128 tests/mrustc/i128.rs "3626777458843887524118525 -170141183460469231731687303715884105727 18446744073709551615"
 check time tests/mrustc/time.rs $'slept at least 30ms: true\nunder 5s: true\nmonotonic: true\nafter 2020: true\n1 500 1500\n2.5ms 42ns\n1\n10'

@@ -62,7 +62,8 @@ mrbc() { "${mrbc_cmd[@]}" "$MRBC" "$@"; }
 # No C mrbc fallback: a program that mrbc_rb cannot compile fails the suite, rather than being compiled by another tool.
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
 MRUBY=${MRUBY:-$root/build/mruby-tool/bin/mruby}
-QBE=${QBE:-$root/build/qbe/qbe}
+# The code generator behind the emitter of QBE's IL (tools/pathb-cg)
+CODEGEN=$root/scripts/mrbbc-codegen
 # The QBE emitter: its native mrbbc build when one is built and fresh (scripts/setup-mrbbc-scripts.rb
 # --script=pathb-qbe-emit), resolved once here instead of through scripts/mrb.rb's Ruby start for every program; else
 # scripts/mrb.rb, which runs it under CRuby. The native emitter is itself an mrbbc program: the runtime settings meant for the
@@ -146,8 +147,8 @@ work=${TMPDIR:-/tmp}/mrbbc-lower.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
-if [ ! -x "$MRBC" ] || [ ! -x "$MRUBY" ] || { [ "$BACKEND" = qbe ] && [ ! -x "$QBE" ]; }; then
-  echo "mrbbc-lower: skipped (needs mrbc at $MRBC, the mruby interpreter at $MRUBY and QBE at $QBE)"
+if [ ! -x "$MRBC" ] || [ ! -x "$MRUBY" ] || { [ "$BACKEND" = qbe ] && ! "$CODEGEN" --check; }; then
+  echo "mrbbc-lower: skipped (needs mrbc at $MRBC, the mruby interpreter at $MRUBY and a code generator)"
   exit 77
 fi
 
@@ -253,7 +254,7 @@ build() {
   fi
   qbe_emit "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
-  "$QBE" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
+  "$CODEGEN" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "codegen: $(cat "$work/$base.err")"; return 1; }
   # shellcheck disable=SC2086
   cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS || { echo "link"; return 1; }
 }
@@ -1283,6 +1284,37 @@ RUBY
   done
   if ! grep -q 'mrbbc_symtab_init" @"mrbbc_symtab" (const long [0-9]*) @"mrbbc_symtab"' <<< "$ir"; then
     echo "FAIL native_name_kept: the runtime cannot search mrbbc_symtab"
+    fail=1
+  fi
+fi
+
+# --no-sym-names keeps the heap forms out of RAM: a class's layout is its names' indexes, those the C code names included (a
+# layout of strings gives its instances slots that no set finds), and a literal constant is a static node
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ no_sym_names_ram == $MRBBC_LOWER_ONLY ]]; then
+  cat > "$work/no_sym_names_ram.rb" <<'RUBY'
+class Point
+  LIMIT = 7
+  NAMES = %w[a b].freeze
+  attr_reader :x
+
+  def initialize(x, y)
+    @x = x
+    @y = y
+  end
+
+  def sum; @x + @y + LIMIT + NAMES.size end
+end
+p Point.new(1, 2).sum
+RUBY
+  echo @x > "$work/no_sym_names_ram.names"
+  mrbc -o "$work/no_sym_names_ram.rite" "$work/no_sym_names_ram.rb" > /dev/null 2>&1
+  ir=$("$work/lower" --value="$VALUE" --no-ic --shared-dispatch --flat-dispatch --no-enter-inline --no-sym-names --keep-names="$work/no_sym_names_ram.names" "$work/no_sym_names_ram.rite" 2> /dev/null)
+  if ! grep -q '&"mrbbc_ivl_static_k"' <<< "$ir" || grep -q '&"mrbbc_ivl_static"' <<< "$ir"; then
+    echo "FAIL no_sym_names_ram: a class layout is not the indexes of its names"
+    fail=1
+  fi
+  if [ "$VALUE" != 16 ] && ! grep -q '^(global "mrbbc_crom" ' <<< "$ir"; then
+    echo "FAIL no_sym_names_ram: the constants are not static nodes"
     fail=1
   fi
 fi

@@ -31,12 +31,12 @@
 #
 # Refused, with the bash's status and message: no input files (status 2); the EDG path without EDG built (a C++ source, or an
 # object with no C source: status 2, "EDG not built"); the cosmo backend checks (--backend other than gcc or pathb, status 2);
-# cosmocc not installed (status 2); QBE not built for the Path B backend (status 2); -c with -o and more than one source
+# cosmocc not installed (status 2); -c with -o and more than one source
 # (status 2, after the compiles); any other -fsanitize= or -fno-sanitize= value, and -fsanitize-* (status 2, in the bash's
 # argument loop, so before any other step).
 #
 # Not covered (exit 3, "unported: ..." on stderr): an argument list without --cosmo; the EDG path when EDG is built (a C++
-# source, or an object with C sources: eccp's command lines are not modeled); the Path B C compile when QBE is built (scripts/
+# source, or an object with C sources: eccp's command lines are not modeled); the Path B C compile (scripts/
 # pathb-cc), -fsanitize=address with an object and no -c or -shared (the shim block builds the VLA runtime, scripts/asan-vla.rb),
 # and the Path B cosmo link (ape.lds, fixupobj, apelink), which only runs after the EDG path; -m options without a matching isa-probe fact; NFCXX_* variables other than
 # NFCXX_COSMOCC, NFCXX_GCC, NFCXX_SYS_INCLUDES, NFCXX_PATH and NFCXX_BACKEND; EDG_BUILD; a host other than Linux x86_64 (the bash adds
@@ -44,7 +44,7 @@
 # other files); a relative NFCXX_COSMOCC; and the other options.
 #
 # FILE holds the facts the bash reads from the machine (tests/nfcxx-cosmo/run.sh writes it):
-#   root-exec REL          ROOT/REL is an executable file (the cosmocc stand-in, or the EDG and QBE tools when present); an
+#   root-exec REL          ROOT/REL is an executable file (the cosmocc stand-in, or EDG's when present); an
 #                          absent file is not installed
 #   host-exec PATH         PATH (a file outside ROOT, named as the case names it) is executable
 #   host-file PATH         PATH is a file that is not executable
@@ -81,7 +81,6 @@ NO_EFFECT = %w[-w -pipe -fwrapv -fno-strict-aliasing -fexceptions -pthread -fPIE
                -fvisibility-inlines-hidden].freeze
 ENV_OK = %w[NFCXX_COSMOCC NFCXX_GCC NFCXX_SYS_INCLUDES NFCXX_PATH NFCXX_BACKEND].freeze
 EDG_ECCP = "build/edg/bin/eccp".freeze
-QBE_TOOL = "build/qbe/qbe".freeze
 
 class Facts
   def initialize(path)
@@ -263,11 +262,7 @@ def build(args, env, facts, lines)
     backend = "gcc"
   end
   prog = cosmocc_path(env, facts)
-  if backend == "pathb"
-    raise Failed, "nfcxx: QBE not built; run scripts/setup-qbe.sh" unless facts.root_exec?(QBE_TOOL)
-
-    raise Unported, "Path B C compile (scripts/pathb-cc.rb) with QBE built: not modeled"
-  end
+  raise Unported, "Path B C compile (scripts/pathb-cc.rb): not modeled" if backend == "pathb"
 
   asan_c = st[:asan] ? ["-fsanitize=address", "-fno-omit-frame-pointer", *st[:asanopts]] : []
   # the shim block: with an object and -fsanitize=address, scripts/asan-vla.rb builds the C++ VLA runtime before the link; that

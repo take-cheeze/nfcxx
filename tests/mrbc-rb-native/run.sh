@@ -6,7 +6,7 @@
 #
 #   tests/mrbc-rb-native/run.sh [FILE.rb ...]
 #     The corpus defaults to tests/mrbbc/lower/*.rb and scripts/*.rb. MRBC_RB_NATIVE=PATH tests that executable instead of
-#     building one. Exits 77 when a prerequisite is missing (bundler and the prism gem, QBE, libuv, a C compiler).
+#     building one. Exits 77 when a prerequisite is missing (bundler and the prism gem, a code generator, libuv, a C compiler).
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -22,7 +22,7 @@ trap 'rm -rf "$work"' EXIT
 
 native=${MRBC_RB_NATIVE:-}
 if [ -z "$native" ]; then
-  [ -x "${QBE:-build/qbe/qbe}" ] || skip "QBE is not built (scripts/setup-qbe.sh)"
+  scripts/mrbbc-codegen --check || skip "no code generator (above)"
   native=$work/mrbc_rb
   start=$(date +%s)
   bundle exec ruby bc2cpp/tools/mrbc_rb/native/build.rb -o "$native" >/dev/null || { echo "FAIL: the native build failed" >&2; exit 1; }

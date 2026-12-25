@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Census of the Path B borrow checker over first-party C++ (docs/notes/pathb-borrowck.md, "Broad census").
 # Each file is lowered (NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir), checked function by function in the gate
-# view (--emitted-only, every --effects file, --infer-loan-ends --infer-summaries) and its IR is deleted at once,
+# view (--emitted-only, --heap-use, every --effects file, --infer-loan-ends --infer-summaries) and its IR is deleted at once,
 # so the disk stays small. What would break a build under a default borrow checker is an ERROR (a function reported
 # with a lifetime error; the file's gate exit is 1); a refusal (exit 3) only skips a function.
 # Usage: scripts/pathb-borrowck-census.sh [-j JOBS] [-t SECONDS] [-o OUTDIR] [-l LISTFILE] [FILE.cpp...]
@@ -18,16 +18,6 @@ jobs=4; tmo=900; out=build/borrowck-census; list=""
 while getopts "j:t:o:l:" o; do case $o in j) jobs=$OPTARG;; t) tmo=$OPTARG;; o) out=$OPTARG;; l) list=$OPTARG;; *) exit 2;; esac; done
 shift $((OPTIND-1))
 mkdir -p "$out"; out=$(cd "$out" && pwd)
-ruby - scripts/pathb-borrowck.rb "$out/perfn.rb" <<'RB'
-s = File.read(ARGV[0])
-def rep(s, a, b) = (s.sub!(a, b) or raise "missing: #{a[0, 50]}")
-rep(s, "      refusal ||= e.message\n", "      refusal ||= e.message\n      $stderr.puts \"FNREFUSED\\t\#{bname(f[1])}\\t\#{e.message}\"\n")
-rep(s, "      errors.concat(checker.errors)\n", "      $stderr.puts \"FNDONE\\t\#{bname(f[1])}\"\n      errors.concat(checker.errors)\n      checker.errors.each { |er| $stderr.puts \"FNERROR\\t\#{bname(f[1])}\\t\#{er}\" }\n")
-# (the functions that the check has settled already, in the search for the summaries, are counted all the same)
-rep(s, "    next if callee && !call_effects.lookup(callee)\n", "    if callee && !call_effects.lookup(callee)\n      $stderr.puts \"FNREFUSED\\t\#{bname(f[1])}\\tcalls require lifetime/effect contracts\"\n      next\n    end\n")
-rep(s, "    next if inference && inference.clean?(bname(f[1]))\n", "    if inference && inference.clean?(bname(f[1]))\n      $stderr.puts \"FNDONE\\t\#{bname(f[1])}\"\n      next\n    end\n")
-File.write(ARGV[1], s)
-RB
 if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$out/files.txt"
 elif [ -n "$list" ]; then cp "$list" "$out/files.txt"
 else git ls-files | grep -E '^(lib|tools|src)/.*\.(cpp|cc)$|^[^/]+\.(cpp|cc)$' > "$out/files.txt"; fi
@@ -44,10 +34,10 @@ one() {
     timeout "$tmo" env NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir --max_depth_constexpr_call=1 $inc "$f" > "$ir" 2> "$out/$n.dump.err"; drc=$?
   fi
   if [ $drc -ne 0 ]; then rm -f "$ir"; printf '%s\t%s\t-\t0\t0\t0\t0\n' "$f" "$drc" >> "$out/summary.tsv"; return; fi
-  timeout "$tmo" scripts/mrb.rb "$out/perfn.rb" --infer-loan-ends --infer-summaries \
+  timeout "$tmo" scripts/mrb.rb scripts/pathb-borrowck.rb --per-function --infer-loan-ends --infer-summaries \
     --effects scripts/pathb-runtime.effects --effects scripts/pathb-libc.effects --effects scripts/pathb-string.effects \
     --effects scripts/pathb-heap.effects --effects scripts/pathb-containers.effects --effects scripts/pathb-stdlib.effects \
-    --effects scripts/pathb-stdio.effects --effects scripts/pathb-sqlite.effects --emitted-only "$ir" \
+    --effects scripts/pathb-stdio.effects --effects scripts/pathb-sqlite.effects --heap-use --emitted-only "$ir" \
     > "$out/$n.out" 2> "$out/$n.err"; crc=$?
   rm -f "$ir"
   inf=$(grep -c '^inferred:' "$out/$n.out"); rm -f "$out/$n.out"

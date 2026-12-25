@@ -8,12 +8,17 @@
 #include "flake.hpp"
 #include "helper.hpp"
 
-static int64_t newest(const Str &p, bool dirs) {   // DIRS: count the directories' own times too, as Nix does for path inputs
+// DIRS: count the directories' own times too, as Nix does for path inputs. LISTED: P was in its directory a moment ago; when it is gone by
+// now it does not count (another process that writes the lock file renames a file in the folder).
+static int64_t newest(const Str &p, bool dirs, bool listed = false) {
   struct stat st;
-  if (lstat(p.c_str(), &st) < 0) sysErr("getting status of '" + p + "'");
+  if (lstat(p.c_str(), &st) < 0) {
+    if (listed && errno == ENOENT) return 0;
+    sysErr("getting status of '" + p + "'");
+  }
   int64_t t = S_ISDIR(st.st_mode) && !dirs ? 0 : st.st_mtime;
   if (S_ISDIR(st.st_mode))
-    for (auto &n : listDir(p)) t = std::max(t, newest(p + "/" + n, dirs));
+    for (auto &n : listDir(p)) t = std::max(t, newest(p + "/" + n, dirs, true));
   return t;
 }
 Str unpackArchive(const Str &file, const Str &dir, int64_t *lastModified) {

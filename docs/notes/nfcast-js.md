@@ -2,7 +2,7 @@
 
 `lib/ast/js` is an interpreter for a subset of JavaScript written in plain C++17, a frontend of the nfcast family beside
 `nfcast-rb.md` (Ruby) and `nfcast-py.md` (Python). It is made for one consumer first: rpg-maker-clone's RPG Maker MV / MZ
-engine (`mruby-mvjs`), whose JavaScript runs on QuickJS today. What that consumer needs shapes it:
+engine (`mruby-mvjs`), which ran on QuickJS before. What that consumer needs shapes it:
 
 - The same targets as the rest of rpg-maker-clone: the browser (wasm), the PSP and other 32-bit targets with small C stacks.
   So no C++ exceptions, RTTI, threads or `setjmp`, and JavaScript calls must not recurse on the C stack.
@@ -20,9 +20,9 @@ S.set_global("add", S.native("add", [](nfcast::js::State& S, const nfcast::js::C
 nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js");       // r.value: "11,12,13"
 ```
 
-**Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
+It has replaced QuickJS in rpg-maker-clone; "What is missing" below lists the gaps. On test262 (revision
 `2d7b22ad5277`, each file in sloppy and strict mode) it passes 52,269 of 54,110 files (96.6%, with naraku's tables built in), where the quickjs-ng that
-rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
+rpg-maker-clone used passed 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
 
@@ -386,7 +386,11 @@ And these differ from the specification on purpose or for now:
   of those years.
 - The `toLocaleString` family of Date writes what `en-US` does, whatever locale is asked for; Temporal's is `toString`.
 
+For test262 what remains is a long tail (agents, corners of the language); the 3% of the suite that needs Intl is out of scope (QuickJS does not pass it either).
+
 ## The host API, next to the QuickJS calls mruby-mvjs makes
+
+`mruby-mvjs` still makes these calls: its `src/nfcast/quickjs.h` maps them to nfcast-js.
 
 | QuickJS in `mruby-mvjs/src` | nfcast-js |
 | --- | --- |
@@ -413,16 +417,6 @@ properties are ordinary ones, and its prototype may be given. `State::job_error`
 `State::create_realm` makes another global object with built-ins of its own in the same heap, and `State::enter_realm` picks
 the one the host's calls work in; a function always runs in the realm it was made in. `ShadowRealm` is the same thing from
 JavaScript. A realm costs a start-up (about 10 ms) and lives as long as the `State`; a program with one realm pays nothing.
-
-## The way to mruby-mvjs
-
-Regular expressions, typed arrays with the host's view of their bytes, promises with `async` / `await`, generators, Date
-and direct `eval` over the caller's scope (damage formulas read locals such as `a`, `b`, `v`) are in. Modules are in too. What is left:
-
-1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
-   tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
-
-For test262 what remains is a long tail (agents, corners of the language); the 3% of the suite that needs Intl is out of scope (QuickJS does not pass it either).
 
 ## Tests
 

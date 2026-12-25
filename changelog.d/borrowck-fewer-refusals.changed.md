@@ -1,0 +1,1 @@
+- `-fborrowck` checks functions that have a `volatile` local or one of over 4096 bytes, and one function that it cannot check no longer makes it report the whole file as not checked: the note names that function.

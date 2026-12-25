@@ -148,7 +148,9 @@ while nfcxx passes the product on directly.
 
 ## Next
 
-- The same `--std` form for `qwen3/export_blocks.py`, then drop the fork path (`compile_v69.sh`) from `tools/hexagon-llm`.
+- Qwen3 and Llama compile through `tools/hexagon-llm/common/decoder_onnx.py` (2026-12-25); drop the fork path (`compile_v69.sh`)
+  from `tools/hexagon-llm`.
+- Matrices whose inputs are not a multiple of 128 (pad the codes and the operand) or are more than 10240 (split the product).
 - Make the rest of the layer faster than the fork's: the attention products on the HMX, a KV cache scatter in place of the
   one-hot write, fp16 values between the GEMMs and the elementwise code.
 - Move the QDQ CNN path the same way (`QLinearConv` and a table-lookup op from onnxsim, `hmx_qconv.rb` in nfcxx).

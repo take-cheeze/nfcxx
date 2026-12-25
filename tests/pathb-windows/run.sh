@@ -26,7 +26,7 @@ command -v $cxx > /dev/null || skip "$cxx not found (apt-get install g++-mingw-w
 wine=${WINE:-}
 for w in wine wine64 /usr/lib/wine/wine64; do [ -n "$wine" ] || ! command -v "$w" > /dev/null || wine=$w; done
 [ -n "$wine" ] || skip "wine not found (apt-get install wine64)"
-[ -x build/pathb/cmake/bin/cpfe ] && [ -x build/qbe/qbe ] || skip "no Path B front end or QBE (scripts/setup-pathb.sh, scripts/setup-qbe.sh)"
+[ -x build/pathb/cmake/bin/cpfe ] || skip "no Path B front end (scripts/setup-pathb.sh)"
 
 shared=0; [ "${1:-}" = --shared ] && { shared=1; shift; }
 lto=; case "${1:-}" in --lto=full | --lto=parts | --lto=thin | --lto=slim) lto=${1#--lto=}; shift ;; --*) echo "run.sh: unknown option $1" >&2; exit 2 ;; esac

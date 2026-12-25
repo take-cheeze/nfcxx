@@ -49,8 +49,9 @@ lane() {
       : >log
       "$driver" --cache=on --cache-log=log main.rs -o program -O 2>err || fail "$name: $(tail -3 err)"
       ! grep -q '^mrustc-relink ok' log || break
-      # (a library function that no program before called: the linker's this time, and in the next base)
-      grep -q '^mrustc-relink no ' log || fail "$name: $(grep relink log || echo "no request")"
+      # (a library function that no program before called, or more code than the base has room for: the linker's this time,
+      # and in the next base)
+      grep -Eq '^mrustc-relink (no |\.text of )' log || fail "$name: $(grep relink log || echo "no request")"
       settle on
       echo "// again" >>main.rs
     done

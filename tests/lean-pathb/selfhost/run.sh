@@ -11,15 +11,14 @@
 #   SELFHOST_KEEP=DIR  keep the self-hosted binary as DIR/nfcxx_ir
 #   SELFHOST_TIME=1    also time `check` over every golden with both binaries (best of 3)
 #
-# Exit 77 (skip) when lean, lake, ruby, or QBE is not available.
+# Exit 77 (skip) when lean, lake, or ruby is not available.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-qbe=${QBE:-}
-[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
 if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! command -v ruby >/dev/null 2>&1 ||
-   [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
-  echo "SKIP tests/lean-pathb/selfhost: need lean, lake, ruby, and QBE"
+   [ ! -x "$qbe" ]; then
+  echo "SKIP tests/lean-pathb/selfhost: need lean, lake, and ruby"
   exit 77
 fi
 (cd "$root/lean" && lake build NfcxxIR LeanPathB nfcxx_ir >/dev/null) || { echo "FAIL: lake build"; exit 1; }

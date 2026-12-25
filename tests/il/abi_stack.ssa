@@ -1,0 +1,143 @@
+# skip i386 i386_regparm3 csky csky_fpu amd64_win (long has 4 bytes there)
+# Arguments on the stack between the code and the C compiler's, both ways: more integer and floating point arguments than registers, then narrow
+# ones, words, floats and aggregates of floats among them (Apple's arm64 packs them by their own size, others give each 8 bytes), and a variadic
+# function and a variadic call with named arguments on the stack before the variadic ones. The narrow arguments of $qnarrow are in registers; its caller leaves
+# what it likes above them where the ABI lets it (AAPCS64).
+
+type :f3 = { s, s, s }
+type :i3 = { w, w, w }
+
+data $f30 = { s s_1.5, s s_2.5, s s_3.5 }
+data $i30 = { w 10, w 20, w 30 }
+
+# the arguments past the registers, each times its own power of two
+export function d $qmix(l %a, l %b, l %c, l %d, l %e, l %f, l %g, l %h, d %p, d %q, d %r, d %s, d %t, d %u, d %v, d %w, sb %i1, sh %i2, w %i3, ub %i4, l %i5, s %f1, :f3 %f2, d %f3, uh %i6, :i3 %i7) {
+@s
+	%x =w copy %i1
+	%y =w mul %i2, 2
+	%x =w add %x, %y
+	%y =w mul %i3, 4
+	%x =w add %x, %y
+	%y =w mul %i4, 8
+	%x =w add %x, %y
+	%z =l extsw %x
+	%y5 =l mul %i5, 16
+	%z =l add %z, %y5
+	%y =w mul %i6, 32
+	%yl =l extsw %y
+	%z =l add %z, %yl
+	%b2 =l add %i7, 8
+	%n =w loadw %b2
+	%n =w mul %n, 64
+	%nl =l extsw %n
+	%z =l add %z, %nl
+	%z =l add %z, %h
+	%dd =d sltof %z
+	%g1 =d exts %f1
+	%dd =d add %dd, %g1
+	%fa =l add %f2, 4
+	%fb =l add %f2, 8
+	%f20 =s loads %f2
+	%f21 =s loads %fa
+	%f22 =s loads %fb
+	%f21 =s mul %f21, s_2
+	%f22 =s mul %f22, s_4
+	%f20 =s add %f20, %f21
+	%f20 =s add %f20, %f22
+	%g2 =d exts %f20
+	%dd =d add %dd, %g2
+	%f3 =d mul %f3, d_8
+	%dd =d add %dd, %f3
+	%dd =d add %dd, %w
+	ret %dd
+}
+
+export function w $qnarrow(sb %a, ub %b, sh %c, uh %d) {
+@s
+	%x =w mul %a, 2
+	%x =w add %x, %b
+	%x =w add %x, %c
+	%x =w add %x, %d
+	ret %x
+}
+
+export function d $qcallmix() {
+@s
+	%r =d call $cmix(l 1, l 2, l 3, l 4, l 5, l 6, l 7, l 8, d d_1, d d_2, d d_3, d d_4, d d_5, d d_6, d d_7, d d_8, sb -3, sh -300, w 70000, ub 200, l 5000000000, s s_0.5, :f3 $f30, d d_2.25, uh 60000, :i3 $i30)
+	ret %r
+}
+
+# the ninth and tenth named arguments, an int and a double after them
+export function d $qva(l %a, l %b, l %c, l %d, l %e, l %f, l %g, l %h, w %i, sb %j, ...) {
+@s
+	%ap =l alloc8 32
+	vastart %ap
+	%x =w vaarg %ap
+	%y =d vaarg %ap
+	%z =l vaarg %ap
+	%i =w mul %i, 1000
+	%j =w mul %j, 100
+	%s =w add %i, %j
+	%s =w add %s, %x
+	%sl =l extsw %s
+	%sl =l add %sl, %z
+	%r =d sltof %sl
+	%r =d add %r, %y
+	ret %r
+}
+
+export function d $qcallva() {
+@s
+	%r =d call $cva(l 1, l 2, l 3, l 4, l 5, l 6, l 7, l 8, w 9, sb -4, ..., w 11, d d_0.25, l 100000)
+	ret %r
+}
+
+# >>> driver
+# #include <stdarg.h>
+# #include <stdio.h>
+#
+# typedef struct { float a, b, c; } F3;
+# typedef struct { int a, b, c; } I3;
+#
+# #define MIX long a, long b, long c, long d, long e, long f, long g, long h, double p, double q, double r, double s, double t, \
+# 	double u, double v, double w, signed char i1, short i2, int i3, unsigned char i4, long i5, float f1, F3 f2, double f3, \
+# 	unsigned short i6, I3 i7
+# #define VA long a, long b, long c, long d, long e, long f, long g, long h, int i, signed char j, ...
+#
+# double
+# cmix(MIX)
+# {
+# 	return i1 + i2 * 2 + i3 * 4 + i4 * 8 + i5 * 16 + i6 * 32 + i7.c * 64 + h + (double)f1 + (f2.a + f2.b * 2 + f2.c * 4) + f3 * 8 + w;
+# }
+#
+# double
+# cva(VA)
+# {
+# 	va_list ap;
+# 	va_start(ap, j);
+# 	int x = va_arg(ap, int);
+# 	double y = va_arg(ap, double);
+# 	long z = va_arg(ap, long);
+# 	va_end(ap);
+# 	return i * 1000 + j * 100 + x + z + y;
+# }
+#
+# #define MIXV 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, -3, -300, 70000, 200, 5000000000, 0.5f, (F3){1.5f, 2.5f, 3.5f}, \
+# 	2.25, 60000, (I3){10, 20, 30}
+# #define VAV 1, 2, 3, 4, 5, 6, 7, 8, 9, -4, 11, 0.25, 100000L
+#
+# double qmix(MIX), qva(VA), qcallmix(void), qcallva(void);
+# int qnarrow(signed char, unsigned char, short, unsigned short);
+# __attribute__((noinline)) int cut(int a, int b, int c, int d) { return qnarrow(a, b, c, d); }
+#
+# int
+# main(void)
+# {
+# 	double m = cmix(MIXV), v = cva(VAV), r[4] = {qmix(MIXV), qcallmix(), qva(VAV), qcallva()};
+# 	int k = cut(0x7654ff83, 0x12345684, 0x789a8005, 0x456789ab);
+# 	if (k == -250 + 0x84 - 0x7ffb + 0x89ab && r[0] == m && r[1] == m && r[2] == v && r[3] == v)
+# 		return 0;
+# 	printf("qnarrow %d, qmix %f, qcallmix %f (not %f), qva %f, qcallva %f (not %f)\n", k, r[0], r[1], m, r[2], r[3], v);
+# 	return 1;
+# }
+# <<<

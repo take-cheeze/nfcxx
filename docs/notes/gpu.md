@@ -115,9 +115,9 @@ placeholders, and each device module is registered with the runtime.
   | scene | kernels | Gaussians | training | PSNR | SSIM |
   | --- | --- | --- | --- | --- | --- |
   | db/playroom | nvcc 12.9 | 677,705 | 1.6 s | 30.93 | 0.913 |
-  | db/playroom | nfcxx | 680,586 | 2.3 s (was 42.9 s) | 30.82 | 0.913 |
+  | db/playroom | nfcxx | 680,586 | 2.0 s (was 42.9 s) | 30.83 | 0.913 |
   | tandt/truck | nvcc 12.9 | 984,876 | 3.4 s | 25.41 | 0.890 |
-  | tandt/truck | nfcxx | 982,688 | 4.7 s (was 85.8 s) | 25.42 | 0.889 |
+  | tandt/truck | nfcxx | 982,688 | 4.3 s (was 85.8 s) | 25.39 | 0.889 |
 
   The first times were 25 times nvcc's because the kernels' structs were in the stack frame, which nvcc has none of:
   `renderCUDA`'s loop read and wrote local memory where nvcc has registers. The passes that keep them in registers are in
@@ -654,7 +654,8 @@ The error is `|got - ref| / (1 + |ref|)` against a double-precision reference, o
 the special values (a NaN operand, a zero divisor). The approximate instructions are not correctly rounded, so
 the bounds hold for the tested range only; the PTX ISA is the reference for the general case.
 
-The rounding functions are exact: `floorf` (`cvt.rmi.f32.f32`) and `trunc` (`cvt.rzi.f32.f32`) are one instruction each,
+The rounding functions are exact: `floorf` (`cvt.rmi.f32.f32`), `trunc` and `truncf` (`cvt.rzi.f32.f32`), `rintf` and `nearbyintf`
+(`cvt.rni.f32.f32`) are one instruction each, as is `sqrt` of a double (`sqrt.rn.f64`),
 and `roundf` (halfway away from zero) is `trunc` plus one when the fraction is at least one half. `sinf`, `cosf`,
 `tanhf` and `expm1f` are computed in double and rounded once: `sinf` and `cosf` reduce by the nearest multiple of
 pi/2 (fdlibm's two-part constant) and take the quadrant's Taylor series; `expm1f` is a Taylor series for |x| < 1/32 and

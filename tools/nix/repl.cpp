@@ -119,7 +119,7 @@ struct Repl {
     return e;
   }
   bool colour = isatty(1) && getEnv("NO_COLOR").empty() && getEnv("TERM") != "dumb";
-  std::map<Str, Value *> scope;
+  std::map<Str, Value *, std::less<>, GcAlloc<std::pair<const Str, Value *>>> scope;   // like ENV found by the collector: this is on the stack
   StaticEnv *names = nullptr;   // of the scope as it is, made when it is needed: functions keep the one that they were made with
   Env *env = nullptr;
   std::vector<std::pair<char, Str>> loaded;   // 'f'ile, fla'k'e or 'i'nstallable

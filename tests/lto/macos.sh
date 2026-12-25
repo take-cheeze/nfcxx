@@ -7,7 +7,7 @@ root=$PWD
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; [ -n "${2:-}" ] && echo "$2" | head -10; fail=1; }
-if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ] || [ ! -x build/qbe/qbe ] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
+if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ]; then
   echo "skip: arm64 macOS with the Path B harness and QBE"
   exit 0
 fi

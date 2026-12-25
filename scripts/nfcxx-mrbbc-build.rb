@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# Building a Ruby program into a native executable through mrbbc -> Path B -> QBE (ScriptWorldMrbbcBuild) and writing its
+# Building a Ruby program into a native executable through mrbbc -> Path B -> tools/pathb-cg (ScriptWorldMrbbcBuild) and writing its
 # stamp (scripts/nfcxx-mrbbc.rb: the build's inputs and their digest). Shared by scripts/setup-mrbbc-scripts.rb (the driver's
 # helpers) and scripts/mrbbc-run.rb (any script, cached). Needs bc2cpp's gems (the Gemfile's prism): run under bundle exec.
 require 'open3'
@@ -40,14 +40,14 @@ module NfcxxMrbbcBuild
   # runtime's or defaults')
   def settings(what, runtime: defaults)
     [*what, "value #{runtime[0]}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{runtime[1]}",
-     "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
+     "codegen #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.codegen_exe)}",
      "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}"]
   end
 
   # the stamp's inputs out of PATHS: files of the repository (gems installed under it excluded: Gemfile.lock stands for them),
-  # the QBE and lowerer executables wherever they are, and KEEP (absolute paths kept as they are: a script outside the repository)
+  # the code generator and lowerer executables wherever they are, and KEEP (absolute paths kept as they are: a script outside the repository)
   def stamp_inputs(paths, keep: [])
-    tools = [ScriptWorldMrbbcBuild.qbe, ScriptWorldMrbbcBuild.lower].map { |p| NfcxxMrbbc.stamp_name(p) }
+    tools = [ScriptWorldMrbbcBuild.codegen_exe, ScriptWorldMrbbcBuild.lower].map { |p| NfcxxMrbbc.stamp_name(p) }
     kept = keep.map { |p| NfcxxMrbbc.stamp_name(p) }
     (paths + keep).map { |p| NfcxxMrbbc.stamp_name(p) }.uniq.select do |name|
       tools.include?(name) || kept.include?(name) ||
