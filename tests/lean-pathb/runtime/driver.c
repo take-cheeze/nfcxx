@@ -4,10 +4,6 @@
 
 #include "leanrt.h"
 
-#ifdef LEANRT_HAVE_GMP
-#include <gmp.h>
-#endif
-
 /* Lowered code keeps each frame's register slots on the C stack, so non-tail recursion depth
  * is bounded by the stack size (about 190 bytes per boxed call, 80 per unboxed one). The
  * default 8 MiB main stack gives about 43k boxed frames. leanf_0 therefore runs on a thread
@@ -41,16 +37,6 @@ int main(int argc, char **argv) {
   // Scalars (Nat, Bool and Unit alike) print as their number.
   if (LEANRT_IS_SCALAR(result)) {
     printf("%lld\n", (long long)LEANRT_UNBOX(result));
-#ifdef LEANRT_HAVE_GMP
-  } else if (LEANRT_IS_HEAP(result) && ((const uint16_t *)(uintptr_t)result)[4] == LEANRT_BIGNUM) {
-    const void *z = leanrt_bignum_mpz(&result);
-    if (!z) {
-      printf("<bad bignum>\n");
-    } else {
-      mpz_out_str(stdout, 10, (const __mpz_struct *)z);
-      printf("\n");
-    }
-#endif
   } else {
     leanrt_print_value(result);
     printf("\n");
