@@ -7,14 +7,15 @@
 #include <stdint.h>
 
 #define ROWS 16
-#define CODEB (ROWS * KC / 2)
+#define CODEB (ROWS * KC * BITS / 8)
 #define PIECE 512
-#define HID 2560
+#define HID (GH * ROWS * 32)
 #define GSZ (ROWS * NT)
 #define XP (128 / NT * 2 * 72 / 4)  // fp32 words of a piece's 8 tokens in bfp16, hi and lo
 #define XH (8 * XP)  // of a K slice's
-#define GH 5  // groups of a HID vector a core owns
+#ifndef EPS
 #define EPS 1e-6f
+#endif
 // a core's vectors are one buffer (a kernel used on two buffers is linked twice): accumulators, residual stream, gains
 #define M_H (GA * GSZ)
 #define M_GB (M_H + GH * GSZ)
@@ -47,7 +48,7 @@ extern "C" {
 #ifdef K_RCFG
 void rcfg_c(const float *__restrict p, int32_t *__restrict cfg) {
   aie::set_rounding(aie::rounding_mode::conv_even);  // for every kernel: the mode outlives a launch (first: floor)
-  for (int i = 0; i < 16; i++) cfg[i] = ((const int32_t *)p)[i];
+  for (int i = 0; i < CFG; i++) cfg[i] = ((const int32_t *)p)[i];
 }
 #endif
 
@@ -84,7 +85,7 @@ void ldxs_c(const float *__restrict p, float *__restrict x, int32_t idx) {
 
 #ifdef K_GEMMS
 // acc[g] (+)= w . x over slice kc, as [NT/8 x 8 tokens][2 halves of 8 rows][8 tokens][8]; after the last slice, times
-// the row scales, [NT tokens][16 rows].  w: [KC/8][2 halves][8 rows][8 k] int4
+// the row scales, [NT tokens][16 rows].  w: [KC/8][2 halves][8 rows][8 k], int4 or int8 (BITS)
 void gemms_c(const uint8_t *__restrict w, const float *__restrict xs, float *__restrict acc, int32_t kc, int32_t nk,
              int32_t g) {
   // the block exponent that makes a mantissa m the value m: 64.0's
@@ -102,9 +103,13 @@ void gemms_c(const uint8_t *__restrict w, const float *__restrict xs, float *__r
     for (int k = 0; k < KC / 8; k++) chess_prepare_for_pipelining chess_loop_range(KC / 8, ) {
       bfp64 xh = xi.pop();
       bfp64 xl = xi.pop();
+#if BITS == 8
+      aie::vector<int8, 64> m0 = aie::load_v<64>((const int8 *)wp), m1 = aie::load_v<64>((const int8 *)wp + 64);
+#else
       aie::vector<int8, 64> m0 = aie::load_v<32>(wp).cast_to<int4>().unpack();
       aie::vector<int8, 64> m1 = aie::load_v<32>(wp + 32).cast_to<int4>().unpack();
-      wp += 64;
+#endif
+      wp += 16 * BITS;
       v64bfp16ebs8 w0 = insert(one, (v64int8)m0), w1 = insert(one, (v64int8)m1);
       a0 = mac_8x8_8x8T(xh, w0, a0);
       a1 = mac_8x8_8x8T(xh, w1, a1);
@@ -149,9 +154,8 @@ void rmsi_c(const float *__restrict p, float *__restrict st, int32_t idx) {
 #endif
 
 #ifdef K_RESR
-// h += o * rms(o)^-1 * gain[2 half]
-void resr_c(float *m, const float *st, int32_t half) {
-  int gi = 2 * half;
+// h += o * rms(o)^-1 * gain[gi]
+void resr_c(float *m, const float *st, int32_t gi) {
   const float *__restrict o = m, *__restrict gb = m + M_GB;
   float *__restrict h = m + M_H;
   for (int g = 0; g < GH; g++) {
@@ -165,10 +169,18 @@ void resr_c(float *m, const float *st, int32_t half) {
 }
 #endif
 
+#ifdef K_ADDR
+// h += o
+void addr_c(float *m) {
+  const float *__restrict o = m;
+  float *__restrict h = m + M_H;
+  for (int i = 0; i < GH * GSZ; i += 16) aie::store_v(h + i, aie::add(aie::load_v<16>(h + i), aie::load_v<16>(o + i)));
+}
+#endif
+
 #ifdef K_NXR
-// group g of the next matrix's input: h * rms(h)^-1 * gain[2 half + 1], bf16 [NT tokens][16] at the start of acc[g]
-void nxr_c(float *m, const float *st, int32_t g, int32_t half) {
-  int gi = 2 * half + 1;
+// group g of the next matrix's input: h * rms(h)^-1 * gain[gi], bf16 [NT tokens][16] at the start of acc[g]
+void nxr_c(float *m, const float *st, int32_t g, int32_t gi) {
   const float *__restrict h = m + M_H, *__restrict gb = m + M_GB;
   float *__restrict acc = m;
   aie::set_rounding(aie::rounding_mode::conv_even);

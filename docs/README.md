@@ -218,6 +218,7 @@ These notes moved from onnxsim `docs/` with the device work they describe (Axera
 | [q8b-ort-qnn-hmx-survey.md](notes/q8b-ort-qnn-hmx-survey.md) | ORT-QNN HTP/HMX survey for Radxa Dragon Q8B |
 | [qwen-drive-ax650n-feasibility.md](notes/qwen-drive-ax650n-feasibility.md) | Does Qwen/Qwen-Drive-1.0-4B fit the AX650N? |
 | [tvm-hexagon-conv-transpose-handoff.md](notes/tvm-hexagon-conv-transpose-handoff.md) | TVM Hexagon ConvTranspose handoff |
+| [uop-xdna-chain.md](notes/uop-xdna-chain.md) | Planner of multi-row transformer launches on XDNA2 (op list -> buffers, op table, DDR transfers) |
 | [xdna-runtime-without-iron.md](notes/xdna-runtime-without-iron.md) | Running XDNA artifacts without MLIR-AIE at runtime |
 | [xdna-subgraph-dispatch.md](notes/xdna-subgraph-dispatch.md) | XDNA subgraph dispatch investigation |
 | [xdna-vitis-ai-inspection.md](notes/xdna-vitis-ai-inspection.md) | How Vitis AI / Ryzen AI 1.8 runs the quicktest ResNet-50 on Strix Halo XDNA2 (~1.55 ms) |
