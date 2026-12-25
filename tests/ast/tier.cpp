@@ -1164,6 +1164,92 @@ int main() {
     CHECK(eval(S, "return 1") == "1");
   }
 
+  // The qbemir route (docs/notes/ast.md, "Compiling", "In process through qbemir"): the unit's QBE IL is compiled in this process.
+  // It needs build/qbe-mir/libqbemir.so (scripts/setup-qbe-mir.sh, x86-64); without it every unit goes the shared-object way, which
+  // is all that is checked then.
+  std::printf("-- the qbemir route: code made in process, its caches, a unit it leaves to the driver, the upgrade to the shared object\n");
+  {
+    const char* fib = "local function f(n) if n < 2 then return n end return f(n - 1) + f(n - 2) end return f(20)";
+    TierOptions o;
+    o.mode = TierOptions::Sync;
+    o.threshold = o.loop_threshold = 1;
+    o.cache_dir = temp_dir("cacheq");
+    o.osr = false;
+    o.route = TierOptions::QbeMir;
+    State S;
+    S.open_libs();
+    S.enable_tier(o);
+    CHECK(eval(S, fib) == "6765");
+    CHECK(S.stats.tier_compiled == 1 && S.stats.tier_failed == 0 && S.stats.tier_calls == 1);
+    if (S.stats.tier_qbemir == 0) {
+      CHECK(S.stats.tier_qbemir_fallbacks == 1 && S.stats.tier_compiles == 1);  // the shared object served
+      std::printf("   (no qbemir here: the unit was a shared object, and the rest of the section is skipped)\n");
+    } else {
+      CHECK(S.stats.tier_qbemir == 1 && S.stats.tier_qbemir_fallbacks == 0 && S.stats.tier_compiles == 1);
+      // a run that is abandoned leaves MIR's code by longjmp, as it leaves a shared object's
+      CHECK(eval(S, "local function d(a, b) return a // b end return pcall(d, 1, 0)") == "false,test:1: attempt to divide by zero");
+      CHECK(S.stats.tier_qbemir == 2 && S.stats.tier_aborts == 1);
+      CHECK(consistent(S));
+      {  // a second State: the IL and qbemir's machine code are in the caches, and no child runs
+        State U;
+        U.open_libs();
+        U.enable_tier(o);
+        CHECK(eval(U, fib) == "6765");
+        CHECK(U.stats.tier_compiles == 0 && U.stats.tier_cache_hits == 1 && U.stats.tier_qbemir == 1 && U.stats.tier_calls == 1);
+      }
+      {  // in the background: the child writes the IL, and the call that finds it ended compiles it here
+        State A;
+        A.open_libs();
+        TierOptions a = o;
+        a.mode = TierOptions::Async;
+        A.enable_tier(a);
+        eval(A, "function tri(n) if n == 0 then return 0 end return n + tri(n - 1) end");
+        CHECK(eval(A, "return tri(10)") == "55");
+        A.tier_wait();
+        CHECK(eval(A, "return tri(100)") == "5050");
+        CHECK(A.stats.tier_qbemir == 1 && A.stats.tier_qbemir_fallbacks == 0 && A.stats.tier_calls >= 1 && A.stats.tier_failed == 0);
+      }
+      {  // a unit with a function that never returns is one qbemir does not take (MIR's inliner): the driver builds a shared object,
+         // and a file in the cache says so to the next State, which starts with the shared object
+        const char* spin = "local function spin2(n) while true do n = n + 1 end return n end local function add(x, y) return x + y end "
+                           "function g2(a) return add(1 // a, spin2(0)) end return pcall(g2, 0)";
+        alarm(120);
+        State R;
+        R.open_libs();
+        R.enable_tier(o);
+        CHECK(eval(R, spin) == "false,test:1: attempt to divide by zero");
+        CHECK(R.stats.tier_qbemir == 0 && R.stats.tier_qbemir_fallbacks == 1 && R.stats.tier_compiled == 1 && R.stats.tier_compiles == 2);
+        State R2;
+        R2.open_libs();
+        R2.enable_tier(o);
+        CHECK(eval(R2, spin) == "false,test:1: attempt to divide by zero");
+        CHECK(R2.stats.tier_qbemir == 0 && R2.stats.tier_qbemir_fallbacks == 1 && R2.stats.tier_compiles == 0 && R2.stats.tier_cache_hits == 1);
+        alarm(0);
+      }
+      {  // the upgrade: qbemir's code runs at once, the shared object is built in the background (in Sync mode too) and takes the
+         // calls once it is loaded; the next State finds the shared object and makes no IL
+        TierOptions g = o;
+        g.upgrade = true;
+        g.cache_dir = temp_dir("cacheq2");
+        const char* sum = "function h(n) local s = 0 for i = 1, n do s = s + i end return s end return h(10)";
+        State G;
+        G.open_libs();
+        G.enable_tier(g);
+        CHECK(eval(G, sum) == "55");
+        CHECK(G.stats.tier_qbemir == 1 && G.stats.tier_compiled == 1 && G.stats.tier_calls == 1);
+        G.tier_wait();
+        CHECK(G.stats.tier_qbemir_upgrades == 1 && G.stats.tier_compiled == 1 && G.stats.tier_compiles == 2 && G.stats.tier_failed == 0);
+        CHECK(eval(G, "return h(100)") == "5050");
+        CHECK(G.stats.tier_calls == 2);
+        State H;
+        H.open_libs();
+        H.enable_tier(g);
+        CHECK(eval(H, sum) == "55");
+        CHECK(H.stats.tier_qbemir == 0 && H.stats.tier_qbemir_fallbacks == 0 && H.stats.tier_compiles == 0 && H.stats.tier_cache_hits == 1);
+      }
+    }
+  }
+
   remove_dirs();
   if (failures) std::printf("%d of %d check(s) failed\n", failures, checks);
   else std::printf("all %d checks passed\n", checks);

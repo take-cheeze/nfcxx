@@ -2,9 +2,9 @@
 
 `tools/qbe-mir` compiles QBE IL (what Path B, and any other front end of `3rd/qbe`, writes) to machine code in memory,
 in the calling process, with [MIR](https://github.com/vnmakarov/mir). There is no `.s` file, assembler, linker,
-`dlopen` or child process. It is the first step towards a low-overhead JIT for nfcxx: `lib/eval` can use it (opt-in, see
-"nfceval" below); `lib/ffi` and the numeric tier of `lib/ast` run the whole `nfcxx -shared` pipeline and then `dlopen` the
-result. Inline asm is assembled by `tools/qbe-as` in process, or a child `cc` (see "Inline asm").
+`dlopen` or child process. It is the first step towards a low-overhead JIT for nfcxx: `lib/eval` and the numeric tier of
+`lib/ast` can use it (both opt-in, see "nfceval" and "nfcast" below); by default they, and `lib/ffi` always, run the whole
+`nfcxx -shared` pipeline and then `dlopen` the result. Inline asm is assembled by `tools/qbe-as` in process, or a child `cc` (see "Inline asm").
 
 ```
 scripts/setup-qbe-mir.sh        # build/qbe-mir/libqbemir.a, libqbemir.so, qbemir-run and libnfcxxld.so (MIR: the submodule 3rd/mir)
@@ -532,6 +532,25 @@ with a version script exporting only `qbemir_*`, so a host needs no MIR to build
 tail (QBE, assembler, link: about 0.5 s of 3-4 s, the rest is the front end); warm, it takes 1-6 ms per distinct
 snippet before the image (the IL was translated again before the cached code was used), and 0.5-0.9 ms now (nothing
 parsed or translated: see "Code cache"), against 0.1-0.2 ms for `dlopen`.
+
+## nfcast
+
+The C tier of `lib/ast` has the same route (`TierOptions::QbeMir`, `NFCAST_TIER_JIT=qbemir`; `ast.md`, "In process through
+qbemir"): a hot kernel's generated C++ becomes IL in a child process (`scripts/pathb-cc.rb --ir-opt=none` with
+`NFCXX_PATHB_IL=1`, without the rest of the driver) and code here: `qbemir_cache` on `<cache>/qbemir`, `qbemir_add_il`, an eager
+`qbemir_link`, `qbemir_sym("nfcast_tier_run")`, `qbemir_init`; `qbemir_fini` and `qbemir_free` when the version goes. qbemir's
+part is 2 ms for a unit of one function and 16 ms for one of 24 (70 KB of IL, 30 functions), and 0.2 ms from its cache; the
+whole compile went from 0.7 and 1.5 s to 0.2 and 0.4 s, most of which is the Ruby the route no longer runs, not the back end
+(115 ms of QBE, assembler and link). What the tier found in qbemir and MIR, and works around by building a shared object:
+- `vload` (the volatile load of nfcxx's QBE, `scripts/pathb-ssa-qbe.rb`) is an unknown keyword to the QBE parser here. A third
+  of the fuzzer's units have one (a call of `pow` through a volatile pointer), so for its own two pointers the tier rewrites
+  the load to `loadl` in the text it hands over; a `vload` of anything else is still refused, and the unit is a shared object;
+- a function with no `ret` that is small enough to be inlined makes MIR's `process_inlines` walk off the callee's instruction
+  list (it looks for the last `RET`; the assertion is compiled out): a crash in `qbemir_link`, not an error. The tier checks
+  the IL's text for such a function first;
+- MIR's code for integer loops with `%` or `//` by a constant is 1.9 to 2.4 times slower than QBE's (a division where QBE
+  multiplies), at level 2 and 3 alike; a recursion (`fib`) is as fast. MIR's own inlining of the small operator functions is
+  as good for these units as Path B's IR inliner, which is why the route can skip the IR passes.
 
 ## sljit tier
 

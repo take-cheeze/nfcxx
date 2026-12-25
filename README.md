@@ -59,6 +59,7 @@ scripts/setup-poly-win32meta.sh # downloads Microsoft's Win32 metadata (pinned, 
 tests/poly/win32meta-check.sh   # checks that table against MinGW-w64's headers and import libraries
 POLY_PROGRAMS=sql tests/poly/run.sh # SQL run by nfcast's SQLite bytecode machine from Ruby, Lua, Python, JavaScript, Go and ast (docs/notes/poly.md, "SQL")
 tests/ast/run.sh          # nfcast (lib/ast): the self-specializing AST interpreter with inlining of small functions and a tier for hot numeric kernels, checked against a real Lua 5.4, with the LuaJIT 3.0 syntax (both backends; docs/notes/ast.md, docs/notes/luajit.md)
+tests/ast/tier_qbemir.sh  # nfcast's tier on its qbemir route (NFCAST_TIER_JIT=qbemir: a hot kernel's QBE IL compiled in the host by MIR, no assembler, linker or dlopen); run by tests/ast/run.sh, skipped without build/qbe-mir/libqbemir.so (docs/notes/ast.md, "In process through qbemir")
 tests/nfcast-py/run.sh    # nfcast-py (lib/ast/py): a Python subset on heap frames whose calls a host function can suspend and resume, checked against CPython 3.14 and through its host API (docs/notes/nfcast-py.md)
 tests/nfcast-js/run.sh    # nfcast-js (lib/ast/js): a JavaScript subset on heap frames for rpg-maker-clone's MV / MZ engine, checked against Node.js 22 and through its host API (docs/notes/nfcast-js.md)
 tests/nfcast-cmake/run.sh # nfcast-cmake (lib/ast/cmake): the CMake language with a dependency graph (concurrent processes, inferred from their paths), layered variables and shared properties, checked against CMake 3.28 (docs/notes/nfcast-cmake.md)

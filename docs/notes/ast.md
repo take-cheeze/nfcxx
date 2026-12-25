@@ -378,6 +378,8 @@ For the test drivers the environment does the same when the `State` is created: 
 `NFCAST_TIER_THRESHOLD=n` (calls and loop iterations; the tests use 1), `NFCAST_TIER_CACHE=dir`, `NFCAST_TIER_RT=dir` (where
 `nfcast_tier_rt.h` is, if not next to `nfcast_tier.cpp`), `NFCAST_TIER_DEBUG=1` (what it compiles, loads and refuses, on stderr),
 `NFCAST_TIER_COUNT=1` (take part in a count run: "Counts per line", "The C tier"),
+`NFCAST_TIER_JIT=qbemir` (the units' code is made in the process by qbemir, "In process through qbemir"; with it
+`NFCAST_TIER_DIRECT=0`, `NFCAST_TIER_UPGRADE=1`, `NFCAST_TIER_QBEMIR_OPT=n`, `NFCAST_TIER_QBEMIR_LIB=path`),
 `NFCAST_TIER_PROFILE=1` (the compiled functions call the profiler runtime on entry and exit, the shared objects depend on
 `libnfcxx_prof.so` (built once into the cache from `lib/prof`), the compiles use the gcc back end, and the cache key includes the flag;
 `NFCXX_PROFILE` names the file the records go to. The process has one runtime, so a run that compiles several units writes one profile
@@ -385,7 +387,7 @@ of all of them; `tests/ast/profile/two.lua` checks it);
 the driver is `$NFCXX`, else `<repo>/nfcxx`, else `nfcxx` on `PATH`. `State::tier_state(fn)` says what became of a function
 (`cold`, `compiled ii->i`, `ineligible: why`, `failed ...`), `State::tier_wait()` waits for the compiles that are running. The other
 fields of `TierOptions` are `threshold` and `loop_threshold`, `jobs` (compiles running at once in `Async`), `driver`, `cache_dir`,
-`rt_dir` and `timeout`.
+`rt_dir` and `timeout`, and those of the qbemir route: `route`, `direct`, `upgrade`, `qbemir_lib` and `qbemir_opt`.
 
 ### When, and what
 
@@ -597,7 +599,7 @@ argument types of the call (one instance per combination of argument types, foun
 how a recursion gets its result type); writes C++ with one `static` function per instance on unboxed `long long`, `double` and `nfcr_N` and an entry point `nfcast_tier_run(ctx, args, result)`; pastes `nfcast_tier_rt.h` in front; and hashes the text with the
 driver's path and `NFCXX_BACKEND`. If `<cache>/nfcast-tier-<hash>.so` exists it is loaded (`tier_cache_hits`, no process runs: a
 second `State`, or a second run of the program, compiles nothing); if not, `nfcxx -shared` makes it (`tier_compiles`; about 0.2 s for a
-small unit on either back end) and it is installed with a rename, so that another process building the same code
+small unit on either back end when this was written, 0.7 s on Path B when "In process through qbemir" was measured) and it is installed with a rename, so that another process building the same code
 never sees half a file. The source stays next to it as `.cpp`. The cache directory is created with mode 0700 and refused unless
 the user owns it and nobody else can write to it, because the shared objects in it are executed (nfceval's rule; the cache is
 never cleaned). Nothing generated depends on addresses or on the State: the text of a program's kernels is the same on every run.
@@ -615,6 +617,114 @@ a compile thread would be possible there, macOS still has the global. A State th
 (no driver, the driver exits non-zero, a timeout, a bad `dlopen`) is `tier_failed` and nothing else: the function stays
 interpreted.
 
+### In process through qbemir
+
+An opt-in second route, `TierOptions::route = TierOptions::QbeMir` (or `NFCAST_TIER_JIT=qbemir` in the environment, which makes it
+the default of a `TierOptions`; the name follows nfceval's `NFCEVAL_JIT=qbemir`, `eval.md`): the generated C++ still goes through
+the front end to Path B's QBE IL in a child process, but the IL is compiled in the host by qbemir (`tools/qbe-mir`, MIR;
+`qbe-mir.md`): no QBE, no assembler, no linker, no shared object, no `dlopen`. The default stays `nfcxx -shared`.
+
+**Where the time of a compile was.** One `nfcxx -shared` of a generated unit, Path B, measured before the change (a preload in every
+Ruby process of the driver that logs its start and end; `strace -f -e trace=execve` gives the same picture 2.2 times slower; 4 cores
+that other jobs were using), for the unit of `fib` (one function, 14 KB of C++, of which 12 KB are `nfcast_tier_rt.h`) and for a unit at the limit of 24
+functions (37 KB, each function a call, a `for` and a `while` loop on floats):
+
+| stage (ms) | `fib` | 24 functions |
+| --- | --- | --- |
+| the driver before the compile: Ruby with RubyGems (50), the plan, eleven helper processes, the host probes (`g++ --version`, `g++ -E -v`, each twice) | 410 | 410 |
+| `pathb-cc.rb` itself (its start, `uname`, the `timeout` wrappers) | 90 | 90 |
+| the front end, `pathb-dump.rb`: EDG's `cpfe` (16 to 50 under `strace`) and two more `g++` probes | 53 | 61 |
+| Path B's IR passes (`pathb-ir-flat.rb`, the inliner above all) | 33 | 441 |
+| the IL and the code: `pathb-ssa-build`, `pathb-cg`, `qbe-as` (the last two: 15) | 32 | 361 |
+| the link: `pathb-ldrt.rb`, `gcc-cc.rb`, `cc -shared`, `ld` | 100 | 100 |
+| the whole compile | 728 | 1471 |
+
+So EDG is under 7% of a compile, and what qbemir replaces (QBE, the assembler, the link) is 115 ms: 16% of the small unit, 8% of the
+large one. More than half of a small compile is the driver getting to the compiler, and more than half of a large one is the two
+Ruby stages between the front end and QBE. Precompiling `nfcast_tier_rt.h` or keeping a front-end process alive would buy a few
+tens of milliseconds at most. The route therefore does three things, and the first alone would not have been worth a mode:
+
+1. **The code is made in process.** The child writes the unit's IL (`NFCXX_PATHB_IL=1`, as for nfceval), which is kept in the cache
+   as `nfcast-tier-<hash>.ssa` (the key says `route:qbemir`; the IL is Path B's whatever `NFCXX_BACKEND` is, and a gcc-built host
+   runs it too); the host reads it, and `qbemir_add_il`, `qbemir_link` (eager: every function of a unit is wanted) and
+   `qbemir_sym("nfcast_tier_run")` give the entry point: 2 ms for the unit of `fib`, 16 ms for the 24 functions (MIR at its level 2;
+   `TierOptions::qbemir_opt`, `NFCAST_TIER_QBEMIR_OPT`). qbemir's code cache is `<cache>/qbemir`, so a second process reads the IL
+   and takes the machine code from there: 0.5 to 0.7 ms for the first unit of a process, against 0.1 ms for the `dlopen` of a shared
+   object.
+2. **The child is Path B's compiler, not the driver** (`TierOptions::direct`, default on; `NFCAST_TIER_DIRECT=0` for the driver):
+   `scripts/pathb-cc.rb` next to the driver, when it is there, started as the driver starts it (Ruby without RubyGems, with the
+   driver's cache of compiled Ruby). That is the 410 ms of the first row. With the same options the IL is the one `nfcxx -c`
+   writes, byte for byte (compared on both units before step 3).
+3. **No IR passes in that child** (`--ir-opt=none`): MIR inlines the small functions of `nfcast_tier_rt.h` itself when it links the
+   unit, so Path B's inliner is not needed for the code to be good, and it was 441 of the 1471 ms. The programs of `tests/ast/bench`
+   run as fast either way within the noise (ms, warm, best of five, with the passes and without: `fib` 23 and 29, `intloop` 136 and
+   128, `accum` 162 and 179, `mandel` 10 and 11, `integrate` 31 and 34).
+
+**Latency** (ms from the moment the build is asked for, when the threshold is reached, to the code being installed and callable; the
+figure `NFCAST_TIER_DEBUG=1` prints with each `compiled` and `loaded` line; Path B host, `Sync`; the best of five, in two sessions on
+the 4 cores, which other jobs were using; "warm" is a new process with the caches filled):
+
+| | `fib`, cold | 24 functions, cold | warm |
+| --- | --- | --- | --- |
+| shared object (`nfcxx -shared`, the default) | 661 to 681 | 1347 to 1359 | 0.1 to 0.2 |
+| qbemir, the IL from the driver (step 1 alone; `NFCAST_TIER_DIRECT=0`) | 583 to 632 | 1277 to 1446 | 0.5 to 0.6 |
+| qbemir, the IL from `pathb-cc.rb` with its IR passes (steps 1 and 2; one run, before step 3 was made) | 174 | 921 | |
+| qbemir, the IL from `pathb-cc.rb --ir-opt=none` (the route as it is) | 163 to 168 | 367 to 412 | 0.5 to 0.7 |
+
+So a compile is 4 times faster for a small unit and 3.5 times for the largest; step 1, the in-process back end, is about 50 ms of
+that for the small unit and within the noise for the large one. Warm, the first unit of a process costs 0.5 ms more than a `dlopen`
+(`libqbemir.so` is loaded, the IL read and hashed), later ones 0.3 ms. Whole runs show the same: thirty seeds of
+`tests/ast/fuzz_tier.sh` (443 units) took 7 min 0 s on the default route and 3 min 25 s on this one, and `tests/ast/bench_tier.sh`
+is in "Speed of the tier".
+
+**What the route leaves to the shared-object route**, each counted in `tier_qbemir_fallbacks` (the unit is then built by `nfcxx
+-shared` as before, so the mode never loses a unit):
+- no qbemir: `libqbemir.so` is not built or not found (`TierOptions::qbemir_lib`, `$NFCAST_TIER_QBEMIR_LIB`, `$NFCEVAL_QBEMIR_LIB`,
+  `build/qbe-mir/libqbemir.so` next to the driver or in the checkout, `libqbemir.so` on the loader's path; it is loaded at the first
+  compile, `RTLD_LOCAL`, as nfceval loads it, and a host that never asks for the route never loads it), or the host is not x86-64;
+- a profile build (`TierOptions::profile`): it is the gcc back end's and links the profiler runtime (not counted as a fallback: the
+  route is not tried). A count build (`NFCAST_TIER_COUNT`) is taken: its counters are plain stores through the context;
+- IL that qbemir refuses. One case was common and is handled: `vload`, the volatile load of nfcxx's QBE, which qbemir's parser
+  does not know. The generated code has it where it calls `pow` or the identity function through the volatile pointers
+  `nfct_pow_p` and `nfct_opq_p` (so that no compiler evaluates the call): 3 of the 128 units of `tier_kernels.lua` and 140 of the
+  443 of thirty fuzz seeds. For exactly these two the tier writes the load as a plain `loadl` before qbemir sees the text: MIR does
+  not look into the data a pointer is loaded from, so the call stays a call (the fuzz seeds agree with Lua 5.4 either way). Any
+  other volatile load is left alone and the unit refused;
+- a unit with a function that has no `ret` (a `while true` loop with no way out). MIR's inliner (`process_inlines` in `3rd/mir/mir.c`)
+  looks for the last `RET` of a small callee, and its assertion is compiled out, so such a unit crashed inside `qbemir_link`. The tier
+  looks for it in the IL's text and does not hand the unit over;
+- a unit Path B refuses (its status 3, or an object where the IL should be), and a child that fails.
+For the refusals that are of the unit and not of the run, a file `nfcast-tier-<hash>.noil` next to the cache entry says why, and
+the next process goes to the shared object at once (the file stays until the cache directory is cleared, also when a later qbemir
+would take the unit).
+
+**The code is MIR's, and slower than QBE's on loops**: with the cache warm, `fib` 29 ms against 24, `mandel` 11 against 10,
+`integrate` 29 against 28, but `intloop` 136 against 58, `accum` 153 against 64 and `osr` 255 against 133 (ms, whole process, best
+of five). The integer loops pay for `%` and `//` by a constant, which MIR divides and QBE multiplies; MIR's level 3 is no faster.
+So the route trades the speed of long loops for the latency of the first call. `TierOptions::upgrade` (`NFCAST_TIER_UPGRADE=1`)
+gives the speed back where it can: once qbemir's code is installed, the unit's shared object is built in the background (a child
+process, in `Sync` mode too, within `jobs`), and the calls after it has been loaded run it (`tier_qbemir_upgrades`); a later process
+finds the shared object in the cache and makes no IL. The qbemir context is kept until the version goes, because a run of its code
+may be on the stack when the switch is made. A program of 400 calls of a kernel with a loop of a million `s + i * 3 % 7`, default
+thresholds, `Async`, two runs each, cache empty: 1.5 to 1.7 s on the shared-object route, 1.8 to 2.0 s on qbemir (the loop is what
+the program is, and MIR's is the slow one), 1.4 to 1.5 s with the upgrade (the two shared objects were loaded after 0.8 s); with the
+cache warm 0.7 s, 1.7 to 1.8 s and 0.7 to 0.95 s. The switch happens between runs: a loop that one entry runs
+to its end (the main chunk's loop at threshold 1, which takes the kernel in with it) stays in MIR's code. And a process that ends
+before the build does kills it, as it kills any compile, so nothing is cached for the next one.
+
+Otherwise the route is the tier as it was: the versions, the guards, `tier_state`, the on-stack replacement of loops, the JIT's
+tier-up to this tier and the count builds do not know which route made the code. In `Async` mode the child writes the IL and the
+call that finds it ended compiles it, in the engine's thread: a pause of the 2 to 16 ms above. A version that goes away frees its
+context (`qbemir_fini`, `qbemir_free`), as it closes a shared object. `tests/ast/tier_qbemir.sh` (run by `tests/ast/run.sh` for its
+Path B build, skipped without `libqbemir.so`) runs the tier's cases on the route, and `NFCAST_TIER_JIT=qbemir tests/ast/run.sh` runs
+the whole suite on it; `tests/ast/tier.cpp` has the checks through the API.
+
+What would cut the rest: the child is now 190 ms for a small unit, of which EDG is 16, the `g++` probes of `pathb-dump.rb` 40,
+`pathb-ssa-build` 45 and the starts of four Ruby processes the rest; for the unit of 24 functions `pathb-ssa-build` is 230 of 390.
+None of that is needed for a numeric kernel: the lowered form the tier types (integers, floats, numbers of either kind) could be
+written as QBE IL directly, with the operators of `nfcast_tier_rt.h` compiled to IL once, and then a compile is the 2 to 16 ms
+qbemir takes and no process starts at all.
+
 ### Counters
 
 `State::stats` gets: `tier_compiled` (versions that became callable: compiled or loaded), `tier_compiles` (driver runs),
@@ -628,6 +738,9 @@ that has compiled code went on in the interpreter: a guard failed or a run was a
 cannot be compiled, counted once). `TierOptions::osr` (default true; `NFCAST_TIER_OSR=0`) turns the loops off;
 `State::tier_loops(fn)` says what became of the loops of a function (`line 3: compiled ii; line 9: ineligible: why`).
 The shared counters (`tier_compiled`, `tier_compiles`, `tier_cache_hits`, `tier_failed`) count the versions of loops too.
+The qbemir route ("In process through qbemir") adds `tier_qbemir` (versions whose code qbemir made or loaded in the process),
+`tier_qbemir_fallbacks` (versions it left to the shared-object route) and `tier_qbemir_upgrades` (versions that went on to their
+shared object); `tier_compiles` then counts the runs of Path B's compiler as well as the driver's.
 
 ### Limits
 
@@ -662,6 +775,10 @@ The shared counters (`tier_compiled`, `tier_compiles`, `tier_cache_hits`, `tier_
 - A `for` loop with a NaN start or limit does what Lua's `forprep` does (the body of a float loop runs once; `nfcr_forlimit` takes a
   NaN limit as Lua does), in the generated code as in the interpreter.
 - It needs POSIX (`fork`, `dlopen`), the nfcxx driver and the `lib/ast` directory next to it at run time.
+- A compile is a child process and 0.7 s (a small unit) to 1.5 s (24 functions) on the default route, most of it the driver and
+  Path B's Ruby stages, not the front end or the back end ("In process through qbemir" has the timeline). The qbemir route brings
+  that to 0.2 and 0.4 s, with MIR's code, which is 1.9 to 2.4 times slower than QBE's on the loop benchmarks; x86-64 only; a unit
+  with a function that never returns, and a profile build, still take the default route.
 
 ### JIT: machine code for loops (integers, floats and table elements)
 
@@ -1916,6 +2033,23 @@ other benchmarks of `tests/ast/bench` are where they were within the noise (`fib
 Earlier, when the change was first measured on the same machine at a higher load, the interpreter was 0.68 s and the tier 1.44 s (qbe) and
 0.25 s and 0.81 s (gcc). The fix (`tier_dispatch`'s given-up path, and the jumps) was chosen over making such groups interpreted again:
 refusing to compile them would keep the interpreter's speed, and the jumps give the native speed for the same code, which is the larger gain.
+
+**The qbemir route** ("In process through qbemir"), the same script with `NFCAST_TIER_JIT=qbemir` in the environment, Path B, one
+session, the default route first (seconds):
+
+| Program | interpreter | default route, cache empty | warm | qbemir route, cache empty | warm |
+| --- | --- | --- | --- | --- | --- |
+| `fib` | 0.44 | 0.69 | 0.02 | 0.20 | 0.03 |
+| `intloop` | 1.22 | 1.37 | 0.04 | 0.47 | 0.13 |
+| `accum` | 1.03 | 1.52 | 0.08 | 0.55 | 0.17 |
+| `mandel` | 0.29 | 2.01 | 0.01 | 0.54 | 0.01 |
+| `integrate` | 1.32 | 1.47 | 0.03 | 0.38 | 0.04 |
+| `osr` | 2.63 | 2.11 | 0.13 | 0.82 | 0.25 |
+
+With the cache empty every program is 2.5 to 4 times faster on the route (the compiles are what a first run is), and `mandel`,
+whose three loops of the main chunk made the tier a loss on a first run (2.01 s against 0.29 s interpreted), is close to even. With
+the cache warm the loops are 2 to 3 times slower, MIR's code against QBE's. (`getters` and `helpers` compile nothing or little, and
+their rows only showed the noise of the machine.)
 
 What the tier does not help: a work that is not a kernel (tables, strings, native functions, closures in the hot part), and a loop whose
 iterations are cheap enough that the compile of 0.2 to 0.3 s is not paid back. A tiny kernel called from an interpreted loop
