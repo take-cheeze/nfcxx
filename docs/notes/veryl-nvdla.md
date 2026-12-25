@@ -107,6 +107,7 @@ weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 c
 | the same, copying while it computes | 14,507 | 2,780 | 7,498 | 46 | 12 | 32 | 55.7 |
 | the same, at 63 MHz (below) | 14,753 | 2,764 | 7,754 | 46 | 12 | 32 | 69.2 |
 | with `wide` | 16,598 | 3,080 | 8,660 | 46 | 12 | 64 | 60.8 |
+| the same with the lite CPU, asked for 60 MHz (below) | 15,963 | 3,020 | 8,337 | 40 | 8 | 64 | |
 
 The MHz are nextpnr's estimate, which leaves the multipliers out. The memories hold 8 KiB of input, 8 KiB of weights for each kernel at a time, 64
 kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
@@ -160,6 +161,35 @@ nothing else is said. Two things were in the way:
 | MobileNetV2 | 16,752,256 | 349 | 16,769,523 | 266 |
 
 All outputs were what the host computed. 2 kernels at a time have not been on the board at 63 MHz.
+
+### 60 MHz and the lite CPU with 4 kernels at a time
+
+With `wide` the SoC could seldom be placed: of 8 seeds, 2. The chip has 24 blocks for multipliers, and one holds 2 MULT18X18 or 4 MULT9X9, not
+both kinds. The 64 MULT9X9 need 16 blocks. The 12 MULT18X18 (8 of the module, 4 of the CPU) fit into 6, but nextpnr puts them where the wires are
+short, often one to a block, and does not move them when the small ones find no place. Giving them places beforehand fails too: it does not
+place the cells that belong to a multiplier with it. 4-bit products of LUTs cost 1,900 LUT4 for half of them.
+
+So `run.sh` takes LiteX's `lite` VexRiscv for 4 kernels at a time (`CPU_VARIANT=standard` for the other): it multiplies with an adder, a bit a
+cycle, which leaves 8 MULT18X18, and then the small ones have their 16 blocks wherever those are. It is 400 LUT4 smaller and has no
+data cache, so 6 block RAMs are free again. Two things came with it:
+
+- Without the data cache the answer of the bus goes through the CPU to its next fetch in the same cycle: 17 to 19 ns with the bus's arbiter and
+  decoder before it. `soc.py` gives the CPU's data bus a register on the way back for this variant, a cycle for each access.
+- The CPU's own longest path, from the address it adds to the next fetch, is 15 to 16 ns. Asked for 63 MHz, one seed of 4 reached them by the
+  analyser (66.2; the others 62.3 and 62.0, and one was not routed in 45 minutes). Asked for 60, three of three did: 68.0, 65.5 and 69.5 MHz.
+  So 60 is what `run.sh` asks for with 4 kernels at a time; `CLOCK=63 SEED=4` is the one that reached 63.
+
+The copier's requests to the SDRAM's port also go through a buffer now (`stream.Buffer`), as the path from LiteDRAM's grant through `ready` back
+into the copier was 17.5 ns in one placement.
+
+The networks do not notice the CPU: it writes registers and waits. MobileNetV2 with 4 bits in all layers of 1x1 takes 10,135,355 cycles an image with it
+and 10,144,226 with the standard one, ResNet-8 490,445 and 490,013. What the CPU computes itself is almost 3 times slower (the first layer of the test in
+plain C++: 47.1 million cycles, not 16.8).
+
+On the board, the build for 63 MHz: 60 layers and the test of the SDRAM, ResNet-8 200 images 20 times, MobileNetV2 in its three versions 8
+images 25 times, 50,000 images of digits; all as the host computed. The three for 60 MHz: 60 layers and the test of the SDRAM on each, and ResNet-8 200 images
+20 times on one, 50,000 images of digits on another, MobileNetV2 with 4 bits in all layers of 1x1 8 images 25 times on the third; again all as
+the host computed.
 
 `run.sh` has Yosys leave out the wide multiplexers (`-nowidelut`): with them it makes shifts by a variable shallower and several times as large,
 7165 LUT4 for the module and not 4548, and one version could not be placed at all.
@@ -275,7 +305,7 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | 4 bits for the 9 layers of 1x1 with 60,000 weights or more | 12,917,293 |
 | 4 bits for all 35 layers of 1x1 and the last | 10,144,226 |
 
-At 63 MHz the last three are 231, 205 and 161 ms.
+The last three are 231, 205 and 161 ms at 63 MHz, and 242, 215 and 169 ms at the 60 that `run.sh` now asks for.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 

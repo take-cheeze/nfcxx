@@ -496,14 +496,17 @@ class VerylKernel(LiteXModule):
         else:
             # A request a cycle. What it reads comes later, in order, and cannot be held up: the RAM always takes it. What
             # it writes is taken later: it waits in `data`, deeper than a bank's queue of requests so that this seldom fills.
+            # The requests go through registers, for `ready` too: the controller has it late in a cycle, and the next address of the RAM depends on it.
             self.data = data = stream.SyncFIFO([("data", 32), ("we", 4)], 16)
+            self.requests = requests = stream.Buffer([("we", 1), ("addr", len(port.cmd.addr))], pipe_valid=True, pipe_ready=True)
             inside, asked, waiting = Signal(), Signal(), Signal(max=size // 4 + 1) # words asked for that did not come yet
             size_bits = log2_int(region.size // 4)
             self.comb += [
                 inside.eq(address[size_bits:] == region.origin // 4 >> size_bits),
-                port.cmd.valid.eq(copying & inside & (left != 0) & Mux(storing, data.sink.ready, room)),
-                port.cmd.we.eq(storing), port.cmd.addr.eq(address), port.cmd.last.eq(last),
-                asked.eq(port.cmd.valid & port.cmd.ready),
+                requests.sink.valid.eq(copying & inside & (left != 0) & Mux(storing, data.sink.ready, room)),
+                requests.sink.we.eq(storing), requests.sink.addr.eq(address), requests.sink.last.eq(last),
+                asked.eq(requests.sink.valid & requests.sink.ready),
+                requests.source.connect(port.cmd),
                 stored.eq(storing & asked), loaded.eq(port.rdata.valid), loaded_word.eq(port.rdata.data),
                 port.rdata.ready.eq(1),
                 data.sink.valid.eq(stored), data.sink.data.eq(store_word), data.sink.we.eq(store_bytes),
