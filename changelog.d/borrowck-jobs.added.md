@@ -1,0 +1,1 @@
+- `-fborrowck` checks a large file with up to 4 processes when the machine has idle processors (`NFCXX_BORROWCK_JOBS=N` sets the number): 1.4 to 2.3 times faster.

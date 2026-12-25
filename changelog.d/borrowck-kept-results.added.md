@@ -1,0 +1,1 @@
+- `-fborrowck` keeps what it found of each function in the compile cache (`--cache=DIR`; `NFCXX_BORROWCK_CACHE=DIR` for it alone), so after an edit only the functions that it affects are checked again. With everything kept a check takes 0.9 to 2.8 s instead of 2.7 to 18 s.

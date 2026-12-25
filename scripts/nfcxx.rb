@@ -132,6 +132,11 @@ if borrowck
   ENV["NFCXX_BORROWCK"] = { "-fno-borrowck" => nil, "-fborrowck=warn" => "warn" }.fetch(borrowck, "1")
   ENV["NFCXX_BORROWCK_INIT"] = borrowck == "-fborrowck-init" ? "1" : nil
 end
+# The checker keeps its results beside the compile cache's objects (scripts/pathb-cc.rb, borrowck_cache): --cache=DIR is told here.
+if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && ENV["NFCXX_BORROWCK_CACHE"].to_s.empty?
+  given = ARGV.reverse.find { |a| a.start_with?("--cache=") }.to_s.delete_prefix("--cache=")
+  ENV["NFCXX_BORROWCK_CACHE"] = File.join(File.absolute_path(given), "borrowck") unless given.empty?
+end
 # -flto[=N|auto|jobserver|thin|full] / -fno-lto (the last wins): link-time optimization on Path B (docs/notes/pathb-lto.md).
 # Exported as NFCXX_LTO for scripts/pathb-cc.rb (a compile stores the unit's IR in its object) and for the Path B link, which
 # merges the objects that carry IR (scripts/pathb-lto.rb). The option stays on the command line: the routes accept it, and it

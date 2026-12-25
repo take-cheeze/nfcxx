@@ -2,9 +2,13 @@
 # --infer-loan-ends enables conservative last-use inference; default uses explicit ends.
 # --effects FILE adds trusted call-effects forms for functions the module does not describe.
 # --emitted-only checks only the functions the QBE emitter keeps (emitted_functions).
+# --cache DIR keeps what was found of each function there (BorrowCache); --jobs N uses N processes for a large module (BorrowWorkers).
 # --lenient-init reports a read of a C++ local only where it is uninitialized on every path, not where it may be.
 # Exit 0: supported local checks passed; 1: lifetime error; 2: malformed IR;
 # 3: unsupported analysis. This is not full Rust or C++ borrow checking.
+require 'digest'
+require 'tmpdir'
+
 class BadIR < StandardError; end
 class BorrowRefused < StandardError; end
 
@@ -2053,6 +2057,7 @@ module MayFree
   # at most 8, trivially copyable): otherwise it allocates with operator new (and the destructor deletes), which the program may have replaced. Every callable of
   # the name must be a plain closure of this module (a functor class of the program may have a copy constructor or destructor: refused).
   def self.stdfn_local_storage?(name)
+    @asked = true
     s = name
     found = []
     @closure_names.each_key do |c|
@@ -2093,12 +2098,22 @@ module MayFree
     !str[@pi].nil?
   end
 
+  # Whether anything was asked of the call graph since the last call of this: an answer rests on the whole module, so what was
+  # found with one is not kept for another (BorrowCache).
+  def self.asked!
+    was = @asked
+    @asked = false
+    was
+  end
+
   # Whether the pseudo callee of the std::function calls (or destructors) the module makes may free.
   def self.pseudo_may?(n)
+    @asked = true
     @may[n] || false
   end
 
   def self.call?(n, args = nil)
+    @asked = true
     # A destructor of a program class run at the end of a scope, or on unwinding, may use the closure or this.
     return true if @known[n] && n =~ /D[12]Ev\z/ && !n.include?('Ul')
     return @may[n] || false if @known[n]
@@ -9015,6 +9030,244 @@ def form_text(x)
   out + '"'
 end
 
+# What the search and the check of a function found, kept between runs (--cache DIR, docs/notes/pathb-borrowck.md, "Kept
+# results"). The key of a function is a digest of all that they read: its text without its (loc ...) statements, what the module
+# says of each name that the text reaches (`record`: layouts, marks, contracts, what main noted of a library function), and the
+# summaries inferred so far of the functions among those names. The bodies of other functions are not in it, as the checker reads
+# none. A result that names a line (a diagnostic) or that rests on the whole module (MayFree) is not kept.
+class BorrowCache
+  SEEN = %w[borrow-layout borrow-external borrow-held interior-mutable abi-type call-effects].freeze
+
+  # DIR is one version of the checker's (the driver names it by a digest of this file); OPTIONS are those that change a result.
+  def initialize(dir, options, forms, effects)
+    @dir = dir
+    @options = options
+    @effects = effects
+    @forms = {} # NAME => the module's forms about it
+    @functions = {} # NAME => true, of each function that is not the library's
+    forms.each do |f|
+      next unless f.is_a?(Array)
+      if SEEN.include?(f[0])
+        n = bh(f[1]) == 'struct' ? f[1][1] : f[1]
+        (@forms[n.to_s] ||= []) << f if n.is_a?(IRStr)
+      end
+    end
+    @records = {}
+    @scopes = {}
+    @hits = 0
+    @misses = 0
+  end
+
+  attr_reader :hits, :misses
+
+  # The text of X in OUT, unambiguous and without (loc ...), and the names in it in NAMES.
+  def spell(x, out, names)
+    if x.is_a?(Array)
+      return if x[0] == 'loc'
+      out << '('
+      x.each { |y| spell(y, out, names) }
+      out << ')'
+    elsif x.is_a?(IRStr)
+      s = x.to_s
+      names[s] = true
+      out << '"' << s.bytesize.to_s << ':' << s
+    elsif x.is_a?(IRSym)
+      s = x.name
+      names[s] = true
+      out << x.sig << s.bytesize.to_s << ':' << s
+    else
+      out << ' ' << x.to_s
+    end
+  end
+
+  # [text, names] of what is known of NAME, or nil.
+  def record(name)
+    return @records[name] if @records.key?(name)
+    out = +''
+    names = {}
+    (@forms[name] || []).each { |f| spell(f, out, names) }
+    entry = @effects.entries[name]
+    out << ' open' if entry && entry[:open]
+    out << ' system' if SYSTEM_FUNCTIONS.key?(name)
+    out << ' rodata' if BORROW_RODATA.key?(name)
+    out << ' callable ' << SYSTEM_CALLABLE[name].join(',') if SYSTEM_CALLABLE.key?(name)
+    out << ' lfunctor ' << SYSTEM_LFUNCTOR[name].to_s if SYSTEM_LFUNCTOR.key?(name)
+    out << ' tied ' << SYSTEM_TIED[name].join(',') if SYSTEM_TIED.key?(name)
+    out << ' ownpos ' << SYSTEM_OWNPOS[name].to_s if SYSTEM_OWNPOS.key?(name)
+    out << ' literal ' << SYSTEM_LITERAL[name].join(',') if SYSTEM_LITERAL.key?(name)
+    out << ' same ' << SYSTEM_SAME[name].join(',') if SYSTEM_SAME.key?(name)
+    { 'ops' => CLOSURE_OPS[name], 'virtual' => VIRTUAL_CALLS[name] }.each do |what, list|
+      next unless list
+      out << ' ' << what
+      list.each do |n|
+        names[n] = true
+        out << ' ' << n.bytesize.to_s << ':' << n
+      end
+    end
+    names.delete(name)
+    @records[name] = out.empty? ? nil : [Digest::SHA256.hexdigest(out), names.keys]
+  end
+
+  # [digest, names reached] of F: what of its key no summary changes.
+  def scope(f)
+    own = bname(f[1])
+    @scopes[own] ||= begin
+      out = +''
+      seen = {}
+      spell(f, out, seen)
+      queue = seen.keys
+      at = 0
+      while at < queue.length
+        name = queue[at]
+        at += 1
+        r = record(name)
+        next unless r
+        out << "\n" << name << ' ' << r[0]
+        r[1].each do |n|
+          next if seen[n]
+          seen[n] = true
+          queue << n
+        end
+      end
+      [Digest::SHA256.hexdigest(out), queue]
+    end
+  end
+
+  # The key of WHAT ('search' or 'check') of F, with the summaries INFERRED (name => text).
+  def key(what, f, inferred)
+    digest, names = scope(f)
+    out = "#{what} #{@options} #{digest}"
+    names.each do |n|
+      text = inferred[n]
+      out << "\n" << text if text
+    end
+    Digest::SHA256.hexdigest(out)
+  end
+
+  # The kept text of KEY, or nil.
+  def read(key)
+    path = "#{@dir}/#{key}"
+    @misses += 1
+    return nil unless File.file?(path)
+    text = File.read(path)
+    at = text.index("\n")
+    return nil unless at == 64
+    body = text[65..-1]
+    return nil unless text[0, 64] == Digest::SHA256.hexdigest(key + body)
+    @misses -= 1
+    @hits += 1
+    body
+  rescue SystemCallError
+    nil
+  end
+
+  # An entry is whole or not there: a file of this process's own, renamed. Nothing when the directory cannot be written.
+  def write(key, body)
+    path = "#{@dir}/#{key}"
+    staged = "#{path}.#{Process.pid}"
+    File.write(staged, Digest::SHA256.hexdigest(key + body) + "\n" + body)
+    File.rename(staged, path)
+  rescue SystemCallError
+    nil
+  end
+end
+
+# Processes that search and check functions beside each other (--jobs N). Each is a fork of this one, so it has the module, and is
+# told the summaries found since. A command is a line on a worker's own pipe; its answer is a file, whole once it is there, so that a
+# worker that is gone is noticed rather than waited for (the caller then does the work itself).
+class BorrowWorkers
+  # Those that run, for the end of the program (close_all), whatever ends it.
+  OPEN = []
+
+  def self.close_all
+    OPEN.pop.close until OPEN.empty?
+  end
+
+  # The block answers a command with a text, in the worker.
+  def initialize(count, &answer)
+    OPEN << self
+    @dir = Dir.mktmpdir('borrowck')
+    @pids = []
+    @pipes = []
+    @asked = []
+    count.times do |i|
+      reader, writer = IO.pipe
+      pid = Process.fork do
+        writer.close
+        serve(i, reader, answer)
+        exit!(0)
+      end
+      reader.close
+      @pids << pid
+      @pipes << writer
+      @asked << 0
+    end
+  end
+
+  def serve(i, reader, answer)
+    n = 0
+    while (line = reader.gets)
+      line = line.chomp
+      break if line == 'quit'
+      text = begin
+        answer.call(line)
+      rescue StandardError
+        nil
+      end
+      next if line.start_with?('+')
+      n += 1
+      path = "#{@dir}/#{i}.#{n}"
+      File.write("#{path}.part", text ? '=' + text : '!')
+      File.rename("#{path}.part", path)
+    end
+  end
+
+  def count
+    @pids.length
+  end
+
+  def alive?(i)
+    return false unless @pids[i]
+    return true unless Process.wait2(@pids[i], Process::WNOHANG)
+    @pids[i] = nil
+    false
+  end
+
+  # Tells worker I the lines of NEWS (each starts with `+`), then asks COMMAND.
+  def ask(i, news, command)
+    news.each { |l| @pipes[i].write(l + "\n") }
+    @pipes[i].write(command + "\n")
+    @pipes[i].flush
+    @asked[i] += 1
+  end
+
+  # The answer of worker I: a text, :none while there is none, or nil when it failed or is gone.
+  def answer(i)
+    path = "#{@dir}/#{i}.#{@asked[i]}"
+    here = File.file?(path)
+    unless here
+      return :none if alive?(i)
+      return nil unless File.file?(path) # (it may have answered just before it went)
+    end
+    text = File.read(path)
+    File.unlink(path)
+    text.start_with?('=') ? text[1..-1] : nil
+  end
+
+  def close
+    @pids.each_with_index do |pid, i|
+      next unless pid && alive?(i)
+      @pipes[i].write("quit\n")
+      @pipes[i].flush
+      Process.wait(pid)
+    end
+    @pipes.each { |p| p.close }
+    Dir.rmdir(@dir)
+  rescue SystemCallError
+    nil
+  end
+end
+
 # Opt-in summary inference. Each defined function other than main without a
 # summary gets the first candidate summary its body verifies against, so its
 # callers can be checked without hand-written contracts. Callees are searched first, and a
@@ -9043,7 +9296,18 @@ class SummaryInference
   # The candidates tried for a library function, at most, with --assume-calls: a call of one without a summary is opaque there.
   MAX_TRIES = 32
 
-  def initialize(functions, layouts, effects, infer_loan_ends, abi_sizes = {}, assume_calls = false)
+  # The statements and expressions of the functions still to do, from which workers are worth starting, and in one command to a worker.
+  PARALLEL_FROM = 20_000
+  BATCH = 3_000
+
+  def initialize(functions, layouts, effects, infer_loan_ends, abi_sizes = {}, assume_calls = false, cache = nil, jobs = 1)
+    @cache = cache
+    @jobs = jobs
+    @assume_calls = assume_calls
+    @texts = {} # NAME => the text of its inferred summary
+    @news = [] # the same, in the order found: what a worker is told
+    @weights = {}
+    @checks = {}
     @abi_sizes = abi_sizes
     @functions = {}
     functions.each { |f| @functions[bname(f[1])] = f }
@@ -9051,26 +9315,34 @@ class SummaryInference
     @effects = effects
     @infer_loan_ends = infer_loan_ends
     @inferred = []
-    @clean = {} # NAME => what lookup gave in each run that found nothing (clean?)
+    @clean = {} # NAME => for each run that found nothing, the callees that had no summary then (clean?)
     @unsummarized = {} # NAME => the callee without a contract that its body calls
     @callees = {}
+    @closures = {} # NAME => the call operators of the closure types it names
     @functions.each do |name, f|
       @callees[name] = []
+      @closures[name] = []
+      weight = 0
       collect = lambda do |x|
         if x.is_a?(IRSym) && x.sig == '&' && VIRTUAL_CALLS.key?(x.name)
           VIRTUAL_CALLS[x.name].each { |c| @callees[name] << c if @functions.key?(c) && !@callees[name].include?(c) }
         elsif x.is_a?(IRSym) && x.sig == '&' && @functions.key?(x.name)
           @callees[name] << x.name unless @callees[name].include?(x.name)
         elsif x.is_a?(Array)
+          weight += 1
           # A closure passed by value to a library call that calls it (`callable`): its operators are callees, inferred first.
           cty = x[0] == 'byval' ? x[1] : x[0] == 'slot' ? x[2] : nil
           if cty.is_a?(Array) && cty[0] == 'struct' && cty[1].is_a?(IRStr) && CLOSURE_OPS.key?(cty[1].to_s)
             CLOSURE_OPS[cty[1].to_s].each { |c| @callees[name] << c if @functions.key?(c) && !@callees[name].include?(c) }
           end
           x.each { |y| collect.call(y) }
+        elsif x.is_a?(IRStr) && CLOSURE_OPS.key?(x.to_s)
+          @closures[name].concat(CLOSURE_OPS[x.to_s])
         end
       end
       collect.call(f.drop(4))
+      collect.call(f[3]) unless CLOSURE_OPS.empty?
+      @weights[name] = weight
     end
     order = []
     seen = {}
@@ -9082,34 +9354,308 @@ class SummaryInference
     end
     @functions.each_key { |name| visit.call(name) }
     @errors = []
+    @found = {} # NAME => its inferred summary
+    @signature_errors = {}
+    @names = @functions.keys
+    @index = {}
+    @names.each_with_index { |name, i| @index[name] = i }
+    @workers = nil
+    @left = 0 # the weight of the functions that share has still to do
+    @runs = []
     @body_sources = [] # the [argument, offset] pairs the last verified body returns (search_modes)
     called = {}
     @callees.each_value { |list| list.each { |c| called[c] = true } }
-    order.each do |name|
-      next if @effects.lookup(name) || name == 'main'
-      # (a summary is for the function's callers, itself included; the check of the function needs none)
-      next if assume_calls && !called[name]
-      # A body that calls a function without a contract has no summary, whatever is tried.
-      missing = assume_calls ? uncontracted_callee(@functions[name]) : nil
-      if missing
-        @unsummarized[name] = missing
-        next
+    order = order.reject { |name| @effects.lookup(name) || name == 'main' || (assume_calls && !called[name]) }
+    # (a summary is for the function's callers, itself included; the check of the function needs none)
+    place = {}
+    order.each_with_index { |name, i| place[name] = i }
+    if @jobs > 1 && order.sum { |name| @weights[name] } >= PARALLEL_FROM
+      infer_beside(order, place)
+    else
+      order.each { |name| infer(name) }
+    end
+    @inferred = @found.keys.sort_by { |name| place[name] }.map { |name| @found[name] }
+    @errors = @signature_errors.keys.sort_by { |name| place[name] }.flat_map { |name| @signature_errors[name] }
+  end
+
+  # What is known of the function NAME before a search: nothing to do (true), or false.
+  def unsearchable?(name)
+    # A body that calls a function without a contract has no summary, whatever is tried.
+    missing = @assume_calls ? uncontracted_callee(@functions[name]) : nil
+    @unsummarized[name] = missing if missing
+    missing ? true : false
+  end
+
+  def infer(name)
+    return if unsearchable?(name)
+    key = @cache && @cache.key('search', @functions[name], @texts)
+    text = key && @cache.read(key)
+    take(name, text || search_text(name), text ? nil : key)
+  end
+
+  # The search of NAME, as a text: a line with the summary (or -), the callee without a contract that ended it (or -), for each run
+  # that found nothing to report the names it asked a summary of in vain, and the errors of the signature. The last line says
+  # whether the result may be kept.
+  def search_text(name)
+    MayFree.asked!
+    f = @functions[name]
+    @tries = @assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
+    @runs = []
+    @hopeless = nil
+    form = search(f)
+    errors = []
+    # The body returns a borrow of an argument that the signature does not let the result borrow from.
+    declared = form && declared_sources(f)
+    if declared
+      form[2].each do |g|
+        next unless g.is_a?(Array) && g[0] == 'from-arg' && !declared.include?(g[1].to_i)
+        next unless @body_sources.any? { |i, _off| i == g[1].to_i } # a body that never returns verifies any source
+        errors << "#{name}: lifetime-signature: #{f[3].drop(1)[g[1].to_i][1]}"
       end
-      @tries = assume_calls && SYSTEM_FUNCTIONS.key?(name) ? MAX_TRIES : nil
-      form = search(@functions[name])
-      next unless form
-      # The body returns a borrow of an argument that the signature does not let the result borrow from.
-      declared = declared_sources(@functions[name])
-      if declared
-        form[2].each do |g|
-          next unless g.is_a?(Array) && g[0] == 'from-arg' && !declared.include?(g[1].to_i)
-          next unless @body_sources.any? { |i, _off| i == g[1].to_i } # a body that never returns verifies any source
-          @errors << "#{name}: lifetime-signature: #{@functions[name][3].drop(1)[g[1].to_i][1]}"
+    end
+    out = "summary #{form ? form_text(form) : '-'}\nstopped #{@hopeless || '-'}\n"
+    clean_runs(name, form).each { |names| out << "clean #{names.join(' ')}\n" }
+    errors.each { |e| out << "error #{e}\n" }
+    out << (MayFree.asked! || !errors.empty? ? "once\n" : "kept\n")
+  end
+
+  # The runs of the last search of NAME that found nothing to report, with every contract they asked for as it is now that its
+  # summary is FORM: for each, the names that had none (see clean?). One with none of those is enough.
+  def clean_runs(name, form)
+    return [] if @runs.empty?
+    now = form ? @effects.with(name, form) : @effects
+    runs = @runs.filter_map do |log|
+      next unless log.all? { |callee, entry| entry.nil? || now.lookup(callee) == entry }
+      log.keys.select { |callee| log[callee].nil? }.sort
+    end
+    runs.include?([]) ? [[]] : runs.uniq
+  end
+
+  # Notes what search_text said of NAME; under KEY in the cache too.
+  def take(name, text, key)
+    lines = text.split("\n")
+    @cache.write(key, text) if key && lines[-1] == 'kept'
+    lines.each do |line|
+      at = line.index(' ')
+      next unless at
+      head = line[0...at]
+      rest = line[(at + 1)..-1]
+      case head
+      when 'summary'
+        note(name, rest) unless rest == '-'
+      when 'stopped'
+        @unsummarized[name] = rest unless rest == '-'
+      when 'clean'
+        (@clean[name] ||= []) << rest.split(' ')
+      when 'error'
+        (@signature_errors[name] ||= []) << rest
+      end
+    end
+  end
+
+  # TEXT is the summary of NAME from now on.
+  def note(name, text)
+    form = parse_forms(tokenize(text))[0]
+    @effects = @effects.with(name, form)
+    @found[name] = form
+    @texts[name] = text
+    @news << "+#{@index[name]} #{text}"
+  end
+
+  # The searches on several processes. A function is searched once its callees that come before it are done, as in the order of one
+  # process, so each search sees the summaries that it would see there.
+  def infer_beside(order, place)
+    waits = {}
+    after = {}
+    order.each do |name|
+      before = (@callees[name] + @closures[name]).uniq.select { |c| place[c] && place[c] < place[name] }
+      waits[name] = before.length
+      before.each { |c| (after[c] ||= []) << name }
+    end
+    ready = order.select { |name| waits[name] == 0 }
+    @left = order.sum { |name| @weights[name] }
+    done = lambda do |name|
+      @left -= @weights[name]
+      (after[name] || []).each do |n|
+        waits[n] -= 1
+        ready << n if waits[n] == 0
+      end
+    end
+    keys = {}
+    share('search', ready, lambda { |name, text| take(name, text, keys[name]) }, done) do |name|
+      next true if unsearchable?(name)
+      if @cache
+        keys[name] = @cache.key('search', @functions[name], @texts)
+        text = @cache.read(keys[name])
+        if text
+          take(name, text, nil)
+          next true
         end
       end
-      @effects = @effects.with(name, form)
-      @inferred << form
+      false
     end
+  end
+
+  # Hands the functions of READY (which DONE may add to) to the workers, WHAT ('search' or 'check') to do with each, and gives TAKE
+  # each result. The block is asked first, in this process: true when there is nothing left to do for a function.
+  def share(what, ready, take, done)
+    todo = [] # asked, and to be done
+    at = 0
+    todo_at = 0
+    busy = {}
+    until at == ready.length && todo_at == todo.length && busy.empty?
+      moved = false
+      while at < ready.length
+        name = ready[at]
+        at += 1
+        moved = true
+        yield(name) ? done.call(name) : todo << name
+      end
+      if todo_at < todo.length
+        # The heaviest first: what is left at the end is short.
+        rest = todo.drop(todo_at).sort_by { |name| -@weights[name] }
+        todo = rest
+        todo_at = 0
+        # Few and light, with nothing on the way: this process does them (a worker costs a fork and copies of what it writes to).
+        if @workers.nil? && (@left < PARALLEL_FROM || !start_workers)
+          name = todo[0]
+          todo_at = 1
+          take.call(name, do_here(what, name))
+          done.call(name)
+          next
+        end
+        @workers.count.times do |i|
+          break if todo_at == todo.length
+          next if busy[i] || @gone[i]
+          unless @workers.alive?(i)
+            @gone[i] = true
+            next
+          end
+          batch = []
+          weight = 0
+          while todo_at < todo.length && (batch.empty? || weight + @weights[todo[todo_at]] <= BATCH)
+            batch << todo[todo_at]
+            weight += @weights[todo[todo_at]]
+            todo_at += 1
+          end
+          @workers.ask(i, @news.drop(@told[i]), "#{what} #{batch.map { |name| @index[name] }.join(' ')}")
+          @told[i] = @news.length
+          busy[i] = batch
+          moved = true
+        end
+        if busy.empty? # every worker is gone
+          name = todo[todo_at]
+          todo_at += 1
+          take.call(name, do_here(what, name))
+          done.call(name)
+          next
+        end
+      end
+      busy.keys.each do |i|
+        text = @workers.answer(i)
+        next if text == :none
+        moved = true
+        batch = busy.delete(i)
+        parts = text ? text.split("\f") : []
+        @gone[i] = true unless text
+        batch.each_with_index do |name, k|
+          take.call(name, parts[k] || do_here(what, name))
+          done.call(name)
+        end
+      end
+      sleep 0.001 unless moved
+    end
+  end
+
+  def do_here(what, name)
+    what == 'search' ? search_text(name) : check_text(name)
+  end
+
+  # Whether there are workers now (none without a directory for their answers, or when no process can be made).
+  def start_workers
+    return false if @jobs < 2
+    @gone = {}
+    @workers = BorrowWorkers.new(@jobs) do |line|
+      if line.start_with?('+')
+        at = line.index(' ')
+        note(@names[line[1...at].to_i], line[(at + 1)..-1])
+        nil
+      else
+        what, *which = line.split(' ')
+        which.map { |i| do_here(what, @names[i.to_i]) }.join("\f")
+      end
+    end
+    @told = Array.new(@jobs, @news.length)
+    true
+  rescue SystemCallError, ArgumentError
+    @jobs = 1
+    false
+  end
+
+  # The checks of FUNCTIONS with the summaries found, as check_text has them, name => text: those kept, and with several processes
+  # the others too.
+  def check_all(functions)
+    names = functions.map { |f| bname(f[1]) }.reject { |name| clean?(name) || (@assume_calls && SYSTEM_FUNCTIONS.key?(name)) }
+    names = names.reject { |name| @unsummarized[name] && !@effects.lookup(@unsummarized[name]) } unless @assume_calls
+    keys = {}
+    if @cache
+      names = names.reject do |name|
+        keys[name] = @cache.key('check', @functions[name], @texts)
+        text = @cache.read(keys[name])
+        @checks[name] = text if text
+      end
+    end
+    @check_keys = keys
+    return if @jobs < 2 || names.length < 2 || names.sum { |name| @weights[name] } < PARALLEL_FROM
+    @left = names.sum { |name| @weights[name] }
+    share('check', names, lambda { |name, text| keep_check(name, text) }, lambda { |name| @left -= @weights[name] }) { |_name| false }
+  end
+
+  def keep_check(name, text)
+    @checks[name] = text
+    key = @check_keys && @check_keys[name]
+    @cache.write(key, text) if key && text.end_with?("kept\n")
+  end
+
+  # What the check of NAME found, [refusal or nil, errors, what was assumed or nil].
+  def check(name)
+    keep_check(name, check_text(name)) unless @checks[name]
+    refused = nil
+    errors = []
+    assumed = nil
+    @checks[name].split("\n").each do |line|
+      at = line.index(' ')
+      next unless at
+      rest = line[(at + 1)..-1]
+      case line[0...at]
+      when 'refused' then refused = rest
+      when 'error' then errors << rest
+      when 'assumed' then assumed = rest
+      end
+    end
+    [refused, errors, assumed]
+  end
+
+  def check_text(name)
+    MayFree.asked!
+    f = @functions[name]
+    # --assume-calls: a statement that cannot be checked is opaque, and refuses no function. The summaries are of functions
+    # that are checked whole; a call of any other is one without a contract.
+    @layouts.assume_calls = @assume_calls
+    out = +''
+    begin
+      # (a refused type of a local, `volatile`, is raised where the checker is made)
+      checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects, @abi_sizes)
+      checker.gate = true
+      checker.refuse_large if @assume_calls && uncontracted_callee(f)
+      checker.run
+      raise BorrowRefused, 'a loan in a recursive value may be of another part of it' if checker.vague
+      checker.errors.each { |e| out << "error #{e}\n" }
+      out << "assumed #{checker.assumed}\n" if checker.assumed
+    rescue BorrowRefused => e
+      out = "refused #{e.message}\n"
+    end
+    out << (MayFree.asked! || out.start_with?('error ') ? "once\n" : "kept\n")
   end
 
   # A function without a contract that the body of F calls, other than F, or nil. (The names of the C runtime, `__throw`, are left to
@@ -9700,19 +10246,19 @@ class SummaryInference
     effects.log = {}
     checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, effects, @abi_sizes)
     checker.run
-    note_clean(name, checker, effects)
+    note_clean(checker, effects)
     checker
   end
 
-  def note_clean(name, checker, effects)
-    (@clean[name] ||= []) << effects.log if checker.errors.empty? && !checker.vague
+  def note_clean(checker, effects)
+    @runs << effects.log if checker.errors.empty? && !checker.vague
     effects.log = nil
   end
 
   # Whether a run of the search found nothing to report in the function NAME, with every contract it asked for (its own included) as it
   # is in the end: the check of the function would be that run again.
   def clean?(name)
-    (@clean[name] || []).any? { |log| log.all? { |callee, entry| @effects.lookup(callee) == entry } }
+    (@clean[name] || []).any? { |without| without.none? { |callee| @effects.lookup(callee) } }
   end
 
   # A body that calls a function without a contract is refused whatever its own summary says: once a candidate was refused for that,
@@ -9831,11 +10377,10 @@ class SummaryInference
         candidate.log = {}
         checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, candidate, @abi_sizes)
         checker.run
-        note_clean(name, checker, candidate)
+        note_clean(checker, candidate)
       rescue BorrowRefused, BadIR => e
         if e.is_a?(BorrowRefused) && checker && checker.no_contract
           @hopeless = checker.no_contract
-          @unsummarized[name] = @hopeless
           return nil
         end
         # A candidate the checker refuses blames no argument. One that makes an init argument of a struct with reference
@@ -11686,6 +12231,8 @@ def main(argv)
   heap_use = false
   assume_calls = false
   per_function = false # --per-function: what became of each function, on standard error (scripts/pathb-borrowck-census.sh)
+  cache_dir = nil # --cache DIR: results of functions kept there (BorrowCache)
+  jobs = 1 # --jobs N: processes that check functions beside each other (BorrowWorkers)
   effect_files = []
   while args[0] && args[0].start_with?('--')
     option = args.shift
@@ -11706,12 +12253,18 @@ def main(argv)
       assume_calls = true
     elsif option == '--per-function'
       per_function = true
+    elsif option == '--cache'
+      raise BadIR, '--cache requires a directory' unless args[0]
+      cache_dir = args.shift
+    elsif option == '--jobs'
+      raise BadIR, '--jobs requires a number' unless args[0] && args[0] =~ /\A[1-9][0-9]*\z/
+      jobs = args.shift.to_i
     else
       raise BadIR, "unknown option #{option}"
     end
   end
   unless args.length == 1
-    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--heap-use] [--assume-calls] [--per-function] [--effects FILE]... FILE.ir'
+    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--heap-use] [--assume-calls] [--per-function] [--cache DIR] [--jobs N] [--effects FILE]... FILE.ir'
   end
   text = File.read(args[0])
   forms = parse_forms(tokenize(emitted_only ? reached_text(text) : text))
@@ -11861,7 +12414,12 @@ def main(argv)
   end
   inference = nil
   if summaries
-    inference = SummaryInference.new(functions, semantic_layouts, call_effects, infer, abi_sizes, assume_calls)
+    cache = nil
+    if cache_dir
+      options = "1 #{infer} #{lenient_init} #{assume_calls} #{semantic_layouts.rust}"
+      cache = BorrowCache.new(cache_dir, options, forms + extra, call_effects)
+    end
+    inference = SummaryInference.new(functions, semantic_layouts, call_effects, infer, abi_sizes, assume_calls, cache, jobs)
     call_effects = inference.effects
     inference.inferred.each { |form| puts 'inferred: ' + form_text(form) }
     signature_errors = inference.errors
@@ -11881,6 +12439,7 @@ def main(argv)
   # --assume-calls: a statement that cannot be checked is opaque, and refuses no function. The summaries above are of functions
   # that are checked whole; a call of any other is one without a contract.
   semantic_layouts.assume_calls = assume_calls
+  inference.check_all(functions) if inference
   partly = []
   checked = 0
   skipped = [] # [NAME, REASON]
@@ -11899,18 +12458,23 @@ def main(argv)
     # (what a template of the library does wrong is not the program's to fix; its use of it is checked where it is called)
     next if assume_calls && SYSTEM_FUNCTIONS.key?(bname(f[1]))
     begin
-      # (a refused type of a local, `volatile`, is raised where the checker is made)
-      checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
-      checker.gate = true
-      checker.refuse_large if assume_calls && inference && inference.uncontracted_callee(f)
-      checker.run
-      raise BorrowRefused, 'a loan in a recursive value may be of another part of it' if checker.vague
+      if inference
+        refused, found, assumed = inference.check(bname(f[1]))
+        raise BorrowRefused, refused if refused
+      else
+        checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
+        checker.gate = true
+        checker.run
+        raise BorrowRefused, 'a loan in a recursive value may be of another part of it' if checker.vague
+        found = checker.errors
+        assumed = checker.assumed
+      end
       if per_function
         $stderr.puts "FNDONE\t#{bname(f[1])}"
-        checker.errors.each { |e| $stderr.puts "FNERROR\t#{bname(f[1])}\t#{e}" }
+        found.each { |e| $stderr.puts "FNERROR\t#{bname(f[1])}\t#{e}" }
       end
-      errors.concat(checker.errors)
-      partly << checker.assumed if checker.assumed
+      errors.concat(found)
+      partly << assumed if assumed
       checked += 1
     rescue BorrowRefused => e
       refusal ||= e.message
@@ -11943,4 +12507,5 @@ rescue BadIR => e
 end
 
 rc = main(ARGV)
+BorrowWorkers.close_all
 exit(rc) if rc != 0

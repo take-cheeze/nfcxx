@@ -275,6 +275,51 @@ $nfcxx -fborrowck -c "$cases/dangle.cpp" -o "$tmp/keep/x.o" 2>/dev/null && bad "
 if [ "$(cat "$tmp/keep/x.o")" = old ] && [ "$(ls "$tmp/keep")" = x.o ]; then ok "a failed check leaves the output as it was"
 else bad "a failed check changed the output"; ls -l "$tmp/keep"; fi
 
+# Kept results (--cache=DIR, NFCXX_BORROWCK_CACHE): the caller's text is the same in both programs, what its callee returns is not, so
+# neither may be judged by what was kept of the other. Lines before a function change nothing.
+kept="$tmp/kept"
+caller='int *caller() { int local = 1; return pick(&local); }'
+printf 'int global;\nint *pick(int *p) { return *p ? &global : nullptr; }\n%s\n' "$caller" > "$tmp/keep_ok.cpp"
+printf 'int global;\nint *pick(int *p) { return *p ? p : nullptr; }\n%s\n' "$caller" > "$tmp/keep_bad.cpp"
+for round in cold kept; do
+  if NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_ok.cpp" -o "$tmp/keep.o" 2>"$tmp/err"; then ok "cache ($round): a valid program"
+  else bad "cache ($round): a valid program"; cat "$tmp/err"; fi
+  if NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_bad.cpp" -o "$tmp/keep.o" 2>"$tmp/err"; then bad "cache ($round): a dangling pointer was built"
+  elif grep -q '_Z6callerv: inactive-loan' "$tmp/err"; then ok "cache ($round): the callee's change is seen"; else bad "cache ($round): no diagnostic"; cat "$tmp/err"; fi
+done
+entries=$(find "$kept" -type f | wc -l)
+[ "$entries" -gt 0 ] && ok "cache: results are kept" || bad "cache: nothing was kept"
+sed -i '1i // a line\n// and another' "$tmp/keep_ok.cpp"
+NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_ok.cpp" -o "$tmp/keep.o" 2>"$tmp/err" || bad "cache: moved lines"
+[ "$(find "$kept" -type f | wc -l)" = "$entries" ] && ok "cache: moved lines keep the results" || bad "cache: moved lines made new entries"
+# (a damaged entry is not used)
+find "$kept" -type f -exec sh -c 'for f; do tail -c +2 "$f" > "$f.x"; mv "$f.x" "$f"; done' sh {} +
+NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_bad.cpp" -o "$tmp/keep.o" 2>"$tmp/err" && bad "cache: damaged entries hide an error" || ok "cache: damaged entries are not used"
+
+# The checker gives the same answer with a cache that other programs filled (their functions have the same names) and with several
+# processes (--jobs): a program large enough for them, with one error in it.
+ruby -e 'puts "int sink;"
+500.times { |i| puts "static int *step#{i}(int *p, int n) { int a = n, b = 2; for (int k = 0; k < n; k++) { a += b * k; if (a > *p) b = a - *p; else *p += b; } sink = a; return #{i == 0 ? "p" : "step#{i - 1}(p, a)"}; }" }
+puts "int *last() { int local = 1; return step499(&local, 2); }"' > "$tmp/many.cpp"
+scripts/pathb-dump.rb --ir --borrow -std=c++20 "$tmp/many.cpp" > "$tmp/many.ir" 2> "$tmp/err" || bad "jobs: the front end failed"
+check() { local out=$1 ir=$2 rc=0; shift 2; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends --infer-summaries --assume-calls "$@" "$ir" > "$out" 2> "$out.err" || rc=$?; echo "rc $rc" >> "$out"; }
+mkdir -p "$tmp/shared"
+check "$tmp/one" "$tmp/many.ir"
+check "$tmp/three" "$tmp/many.ir" --jobs 3
+check "$tmp/both" "$tmp/many.ir" --jobs 3 --cache "$tmp/shared"
+check "$tmp/again" "$tmp/many.ir" --jobs 3 --cache "$tmp/shared"
+TMPDIR=/nonexistent check "$tmp/nodir" "$tmp/many.ir" --jobs 3
+grep -q 'rc 1' "$tmp/one" && grep -q '^_Z4lastv: inactive-loan' "$tmp/one" && ok "jobs: the error is found" || { bad "jobs: no error"; tail -3 "$tmp/one"; }
+for how in three both again nodir; do
+  cmp -s "$tmp/one" "$tmp/$how" && cmp -s "$tmp/one.err" "$tmp/$how.err" && ok "jobs: the same answer ($how)" || bad "jobs: another answer ($how)"
+done
+same=0
+for ir in tests/pathb-borrow/summaries/*.ir tests/pathb-borrow/inferred/*.ir; do
+  check "$tmp/plain" "$ir"; check "$tmp/first" "$ir" --cache "$tmp/shared"; check "$tmp/second" "$ir" --cache "$tmp/shared"
+  if cmp -s "$tmp/plain" "$tmp/first" && cmp -s "$tmp/plain" "$tmp/second"; then same=$((same + 1)); else bad "shared cache: $ir"; fi
+done
+[ "$same" -gt 0 ] && ok "shared cache: $same programs have the same answers"
+
 # Every route of the driver checks: its plan, the general route (which another NFCXX_ variable selects), several sources, an
 # explicit --backend=pathb and --freestanding.
 echo 'int g() { return 0; }' > "$tmp/g.cpp"
