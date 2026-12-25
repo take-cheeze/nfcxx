@@ -1,0 +1,1 @@
+- mrbbc finds what a method does with an argument (`tools/mrbbc/mrb_lower_summ.hpp`): a String literal passed to a method of the program that only reads it, itself or through other methods, and the receiver of `"lit".b` and the like, is made once per site (a closed-world rule; docs/notes/mrbbc-pathb.md).

@@ -2066,10 +2066,29 @@ nothing else holds (an interpolation's, or OWN_SUM's), `mrbbc_join_own` appends 
 Strings in the left operand's encoding. Anything else (an item with a `to_s`, a nested Array) joins as before, with nothing done
 first. The Array of the `map` is still made: an item that is not a String has its `to_s` called after the whole `map` ran.
 
-**Literals that are only an argument** (STR_ARG, `str_arg`). The literal of `s.start_with?("x")` or `xs.join(", ")` was a new
-String per call. The methods in `str_arg`'s table do not keep the argument, give it back or pass it to code of the program when
-the receiver is a String, or an Array for `join`, so for such a receiver `mrbbc_str_new_arg` gives the site's one frozen String. For any
-other receiver it makes a new one (`Array#index` and `count` call the items' `==` with the argument). A method belongs in the table only after reading its runtime code for those three things.
+**Literals that a call only reads** (STR_ARG, `str_arg`). The literal of `s.start_with?("x")`, `xs.join(", ")`, `"lit".b` or
+`stmt(x, "  ")` was a new String per call. When the method only reads it, the literal is the site's one frozen String.
+
+**What a method does with an argument** (ARG_USE, `mrb_lower_summ.hpp`). "Only reads" means that no use shows whether the String
+is a new one: it is not kept, given back, changed or passed to code that is not known, and nothing asks for its identity or its
+frozen state. There are two sources:
+
+- the core's methods have a table (`core_use`): what the runtime's code of a name does with a String receiver, with the
+  arguments of a String receiver, and with those of an Array receiver. An entry needs its runtime code read. `s.split(x)` may
+  have a Regexp, which leaves `s` in `$~`, so only its argument is free. `Array#index` and `count` call the items' `==` with the
+  argument, so they are entries for a String receiver only. As the lowering does not know the receiver's class, a literal
+  argument asks for it at run time (`mrbbc_str_new_arg`), and any other receiver gets a new String;
+- the program's methods are read (`scan_param`): a walk over the paths of the body with the set of registers that hold the
+  parameter. An instruction that is not listed is a use, and so is a register that a block names, a `rescue` in the body, a
+  splat, keywords, `super`, `binding` and a key of a `[]`. A parameter passed on has the use of the callee's, so parameters are
+  solved together until none changes, starting from "only reads" (methods may call each other).
+
+A call may run any of the program's methods of its name, so all must only read the argument (`only_program_bodies`). It gives none,
+and the literal stays a new String, when anything else could answer the call: a name of the core or of a gem, an alias, a
+`define_method`, a run-time accessor or a `method_missing`. A closed-world rule, off with `--module`.
+
+The gain is small in the scripts here (0.1% of the instructions of `pathb-c-emit` and `pathb-qbe-emit`): of the Strings that are
+still made from literals, most start a sum or an interpolation, and 3% to 9% are arguments or receivers.
 
 **Hash lookups that repeat a key** (HASH_HINT, `hash_index` in `mrbrt.c`). `h.key?(k) ? h[k] : 0`, `h[k] ||= v` and a run of
 reads of one key asked the index for the same key each time, and computed its code each time. A Hash with an index keeps the
