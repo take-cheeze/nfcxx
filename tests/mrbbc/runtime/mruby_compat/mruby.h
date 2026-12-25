@@ -98,6 +98,28 @@ static inline RObject *nfcx_robject(MV v) {
 static inline struct mrb_context *nfcx_context_none(void);
 
 /* ---- values (nil, booleans, integers, symbols, strings, arrays, hashes) ---- */
+/* The tag and the integer of a value the word holds itself (a small Integer, a Symbol, nil, a boolean), read in place: natives
+ * ask at every argument, and a call costs more than the answer. A heap value's is the runtime's call. */
+#ifdef MRBBC_WORD
+static inline __attribute__((always_inline)) int nfcx_tag(const MV *v) {
+  const MRBBC_WORD w = v->w;
+  if (w & 1) return MRBBC_INT;
+  if ((w & 3) == 2) return MRBBC_SYM;
+  if (w == MRBBC_W_NIL) return MRBBC_NIL;
+  if (w == MRBBC_W_FALSE) return MRBBC_FALSE;
+  if (w == MRBBC_W_TRUE) return MRBBC_TRUE;
+  return (mrbbc_tag)(v);
+}
+static inline __attribute__((always_inline)) int nfcx_int_read(const MV *v, int64_t *out) {
+  if (v->w & 1) {
+    *out = (int64_t)((MRBBC_SWORD)v->w >> 1);
+    return 1;
+  }
+  return (mrbbc_int_read)(v, out);
+}
+#define mrbbc_tag(v) nfcx_tag(v)
+#define mrbbc_int_read(v, out) nfcx_int_read(v, out)
+#endif
 /* A value a runtime call wrote counted into a C local here, handed to native code: the arena's until the native method returns
  * or restores the arena (mrbbc_arena_keep: a root under the precise collector; nothing under the conservative one). */
 static inline mrb_value nfcx_out(mrb_value v) {

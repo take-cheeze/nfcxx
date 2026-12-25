@@ -1,0 +1,1 @@
+- mrbbc: the mruby compatibility layer reads the tag and the value of an immediate in place, and `mrb_get_args` resolves optional arguments (`|`), `n`, `s`, `f` of an Integer and `&` where the call is written, as it did the required `o S A H i b`.
