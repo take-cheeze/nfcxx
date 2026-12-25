@@ -114,13 +114,24 @@ placeholders, and each device module is registered with the runtime.
 
   | scene | kernels | Gaussians | training | PSNR | SSIM |
   | --- | --- | --- | --- | --- | --- |
-  | db/playroom | nvcc 12.9 | 678,756 | 1.6 s | 30.82 | 0.913 |
-  | db/playroom | nfcxx | 679,012 | 42.9 s | 30.85 | 0.913 |
-  | tandt/truck | nvcc 12.9 | 980,756 | 3.4 s | 25.39 | 0.890 |
-  | tandt/truck | nfcxx | 987,008 | 85.8 s | 25.36 | 0.889 |
+  | db/playroom | nvcc 12.9 | 677,705 | 1.6 s | 30.93 | 0.913 |
+  | db/playroom | nfcxx | 680,586 | 2.8 s (was 42.9 s) | 30.89 | 0.913 |
+  | tandt/truck | nvcc 12.9 | 984,876 | 3.4 s | 25.41 | 0.890 |
+  | tandt/truck | nfcxx | 982,688 | 5.6 s (was 85.8 s) | 25.40 | 0.889 |
 
-  The time is in three files (playroom with one file from nfcxx and the rest from nvcc): `forward.cu` 32.1 s, `backward.cu`
-  7.3 s, `storage_kernels.cu` 5.4 s. Why is not known yet.
+  The first times were 25 times nvcc's because the kernels' structs were in the stack frame, which nvcc has none of:
+  `renderCUDA`'s loop read and wrote local memory where nvcc has registers. The passes that keep them in registers are in
+  `docs/notes/pathb-ir-passes.md` ("Structs of device kernels in registers"); `tests/cuda/structs` has the forms. Playroom with
+  one file from nfcxx and the rest from nvcc (all nvcc: 1.6 s):
+
+  | file | before | now |
+  | --- | --- | --- |
+  | `forward.cu` | 32.1 s | 2.14 s |
+  | `backward.cu` | 7.3 s | 1.79 s |
+  | `storage_kernels.cu` | 5.4 s | 1.60 s |
+  | `backward_step.cu` | 2.85 s | 1.87 s |
+
+  What is left is mostly `forward.cu`'s `renderCUDA`, 0.85 s of kernel time against nvcc's 0.31 s, with no stack frame.
   InstantGS launches through a header that its host `.cpp` files include too, compiled by another compiler: their
   `cudaLaunchKernel`, `cudaGraphAddKernelNode`, `cudaGraphExecKernelNodeSetParams`, `cudaFuncGetAttributes` and
   `cudaOccupancyMaxActiveBlocksPerMultiprocessor` get a host function's address, which the runtime does not know. The link

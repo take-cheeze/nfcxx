@@ -206,7 +206,13 @@ class FnCtx {
   std::string load_space_of(const std::string &areg, std::string &at);
   // register => the kernel parameter (its PTX name) and byte offset its address is: a byval parameter read in place, by
   // ld.param, instead of through a frame copy (Fn::compile, byval_param_in_place)
+  // (the name may be a register with the parameter-space address: an element at an index known only when it runs)
   std::map<std::string, std::pair<std::string, long long>> param_addr;
+  // [NAME+OFFSET] of a register in param_addr, K bytes on, or ""
+  std::string param_at(const std::string &areg, long long k) const {
+    auto it = param_addr.find(areg);
+    return it == param_addr.end() ? "" : "[" + it->second.first + "+" + std::to_string(it->second.second + k) + "]";
+  }
   std::string trace_scope;  // the inlined function whose body is being compiled (LOCAL_TRACE): the owner of a slot name
   // register => its value as a sum (Lin), for the element addresses (lower_mem's index): an int that is another plus a
   // constant (S + K), a multiple of one (M * S + M * K), a sum of two (S1 + S2 + K), a product with a register ((r + c) * n:

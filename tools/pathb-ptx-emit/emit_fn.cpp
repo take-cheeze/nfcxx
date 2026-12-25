@@ -165,6 +165,13 @@ bool register_slot_type(const Ty &t) {
 }
 
 // The slot operands ($name) in x, and those that are the whole address of a load or store of the slot's type.
+// Whether the output of type t of an inline asm can be written to the register of a slot of type slot: the same type, not
+// a bool; an integer of 2 bytes is extended to its canonical value there.
+bool asm_output_fits(const Ty &t, const Ty &slot) {
+  return !t.is_bool && t.kind == slot.kind && t.is_bool == slot.is_bool && t.is_signed == slot.is_signed && type_size(t) == type_size(slot) &&
+         type_size(t) >= 2;
+}
+
 void count_slot_uses(const Node &x, std::map<std::string, int> &all, std::map<std::string, int> &whole,
                      const std::map<std::string, Ty> &types) {
   if (x.kind == Node::Sym && x.sig == '$') all[x.text]++;
@@ -175,9 +182,21 @@ void count_slot_uses(const Node &x, std::map<std::string, int> &all, std::map<st
     if (it != types.end()) {
       try {
         Ty t = parse_type(&x.items[1]);
-        if (t.kind == it->second.kind && t.size == it->second.size && t.is_bool == it->second.is_bool) whole[addr.text]++;
+        // (another type of the same 4 or 8 bytes too, a float written and read as its bits: the register moves as bits)
+        const bool bits = type_size(t) == type_size(it->second) && type_size(t) >= 4 && !t.is_bool && !it->second.is_bool &&
+                          register_slot_type(t) && register_slot_type(it->second);
+        if (bits || (t.kind == it->second.kind && t.size == it->second.size && t.is_bool == it->second.is_bool)) whole[addr.text]++;
       } catch (const Refused &) {
         // not the slot's type: the access stays a use of the address, and the slot is not promoted
+      }
+    }
+  }
+  // the output of an inline asm (rcp.approx's result, a select's): a store of the whole slot, after it was read for "+r"
+  if (h == "opnd" && x.items.size() == 4 && x.items[1].text != "in" && x.items[2].kind == Node::Sym && x.items[2].sig == '$') {
+    if (auto it = types.find(x.items[2].text); it != types.end()) {
+      try {
+        if (asm_output_fits(parse_type(&x.items[3]), it->second)) whole[x.items[2].text]++;
+      } catch (const Refused &) {
       }
     }
   }
@@ -501,8 +520,9 @@ void Fn::setup() {
         add_param(t, std::nullopt, 0);
         ro_params.back() = ro && t.kind == "ptr";
       }
-    } else if (h == "static" || h == "weak") {
-      // linkage of the function: no effect on the PTX (the entry or helper is emitted the same way)
+    } else if (h == "static" || h == "weak" || h == "always-inline") {
+      // linkage of the function: no effect on the PTX (the entry or helper is emitted the same way); __forceinline__ is for
+      // the IR's inliner
     } else if (h == "slot") {
       // (slot "x" TYPE) or (slot "x" TYPE SIZE ALIGN): the explicit size and alignment are the ones of the IR's layout
       if (!(f.items.size() == 3 || f.items.size() == 5)) throw Refused("slot form " + form_text(f));
@@ -538,8 +558,9 @@ void Fn::setup() {
 }
 
 // Whether a byval parameter of a kernel can be read in place (ld.param at its offsets) instead of from a frame copy: its
-// register, and every address made from it by an offset or a bitcast, is only the address of a load or the operand of a
-// nonnull. Anything else (a store, a copy, a call argument, an address kept in memory) needs the copy.
+// register, and every address made from it by an offset, an element index or a bitcast, is only the address of a load, the
+// source of a copy or the operand of a nonnull. Anything else (a store, a call argument, an address kept in memory) needs
+// the copy.
 static bool byval_param_in_place(const std::vector<const Node *> &body, const std::string &reg) {
   std::set<std::string> names = {reg};
   std::function<void(const Node &)> derive = [&](const Node &x) {
@@ -548,6 +569,8 @@ static bool byval_param_in_place(const std::vector<const Node *> &body, const st
       std::string vh = head_of(v);
       if (vh == "offset" && v.items.size() == 3 && v.items[1].kind == Node::Atom && names.count(v.items[1].text) &&
           v.items[2].kind == Node::Atom)
+        names.insert(x.items[1].text);
+      if (vh == "index" && v.items.size() == 4 && v.items[1].kind == Node::Atom && names.count(v.items[1].text))
         names.insert(x.items[1].text);
       if (vh == "bitcast" && v.items.size() == 3 && v.items[2].kind == Node::Atom && names.count(v.items[2].text))
         names.insert(x.items[1].text);
@@ -566,10 +589,12 @@ static bool byval_param_in_place(const std::vector<const Node *> &body, const st
     auto named = [&](size_t i) { return x.items.size() > i && x.items[i].kind == Node::Atom && names.count(x.items[i].text); };
     if (h == "load" && x.items.size() == 3 && named(2)) allowed++;
     if (h == "nonnull" && x.items.size() == 2 && named(1)) allowed++;
+    if (h == "copy" && x.items.size() >= 4 && named(3)) allowed++;   // its bytes are read
     if (h == "let" && x.items.size() == 4 && named(1)) {
       allowed++;  // the name it defines
       const Node &v = x.items[3];
       if (head_of(v) == "offset" && v.items.size() == 3 && v.items[1].kind == Node::Atom && names.count(v.items[1].text)) allowed++;
+      if (head_of(v) == "index" && v.items.size() == 4 && v.items[1].kind == Node::Atom && names.count(v.items[1].text)) allowed++;
       if (head_of(v) == "bitcast" && v.items.size() == 3 && v.items[2].kind == Node::Atom && names.count(v.items[2].text)) allowed++;
     }
     for (const Node &c : x.items) count(c);
@@ -741,16 +766,18 @@ void Fn::addr_facts() {
     for (size_t k = 0; k < params.size(); k++)
       if (k < agg_params.size() && agg_params[k] && is_ptx_param(k))
         byval_in_place["%" + std::to_string(k)] = byval_param_in_place(body_, "%" + std::to_string(k));
-  std::function<bool(const Node &, int)> in_kernel_byval = [&](const Node &a, int depth) -> bool {
+  // (elements: an element of an array in it at an index known only when it runs too)
+  std::function<bool(const Node &, int, bool)> in_kernel_byval = [&](const Node &a, int depth, bool elements) -> bool {
     if (depth > 64) return false;
     if (a.kind == Node::Atom) {
       if (auto b = byval_in_place.find(a.text); b != byval_in_place.end()) return b->second;
       auto d = let_of.find(a.text);
-      return d != let_of.end() && in_kernel_byval(*d->second, depth + 1);
+      return d != let_of.end() && in_kernel_byval(*d->second, depth + 1, elements);
     }
     const std::string h = head_of(a);
-    if (h == "offset" && a.items.size() >= 2) return in_kernel_byval(a.items[1], depth + 1);
-    if (h == "bitcast" && a.items.size() == 3) return in_kernel_byval(a.items[2], depth + 1);
+    if (h == "offset" && a.items.size() >= 2) return in_kernel_byval(a.items[1], depth + 1, elements);
+    if (h == "index" && a.items.size() == 4 && elements) return in_kernel_byval(a.items[1], depth + 1, elements);
+    if (h == "bitcast" && a.items.size() == 3) return in_kernel_byval(a.items[2], depth + 1, elements);
     return false;
   };
   solve(space_val, [&](const Node &e) -> char {
@@ -760,7 +787,7 @@ void Fn::addr_facts() {
       return 'X';
     }
     if (head_of(e) == "null") return 0;
-    if (head_of(e) == "load" && e.items.size() == 3 && parse_type(&e.items[1]).kind == "ptr" && in_kernel_byval(e.items[2], 0))
+    if (head_of(e) == "load" && e.items.size() == 3 && parse_type(&e.items[1]).kind == "ptr" && in_kernel_byval(e.items[2], 0, true))
       return 'G';
     return dynshared(e) ? 'S' : 'X';
   });
@@ -792,7 +819,7 @@ void Fn::addr_facts() {
     // it is read, so its register is a root as a parameter is
     for (const auto &[k, e] : defs)
       if (k[0] == '%' && tracked.count(k) && !set_regs.count(k) && head_of(*e) == "load" && e->items.size() == 3 &&
-          parse_type(&e->items[1]).kind == "ptr" && in_kernel_byval(e->items[2], 0))
+          parse_type(&e->items[1]).kind == "ptr" && in_kernel_byval(e->items[2], 0, false))
         root_val[k] = k;
     std::function<std::string(const Node &)> root = [&](const Node &e) -> std::string {
       if (e.kind == Node::Atom) {
@@ -1734,7 +1761,7 @@ void Fn::stmt(const Node &s) {
       auto fits = [&](long long c) { return n % c == 0 && wa >= c && wa % c == 0 && wb >= c && wb % c == 0; };
       long long w = fits(8) ? 8 : fits(4) ? 4 : fits(2) ? 2 : 1;
       // both sides 16-byte aligned: two 8-byte words per vector access (nvcc's int4 copy)
-      const bool vec16 = fits(16);
+      const bool vec16 = fits(16) && !param_addr.count(sr);
       if (vec16) {
         for (long long off = 0; off < n; off += 16) {
           std::string a = fresh("rd"), b = fresh("rd");
@@ -1747,8 +1774,9 @@ void Fn::stmt(const Node &s) {
         const std::string ty = "u" + std::to_string(w * 8);
         if (g_local_trace && frame_origin.count(sr)) emit("// frame " + frame_origin[sr] + " load");
         std::string sa, da;
-        const std::string ss = load_space_of(sr, sa), ds = space_of(dr, da);
-        emit("ld" + ss + "." + ty + " " + t + ", [" + sa.substr(1, sa.size() - 2) + "+" + std::to_string(off) + "];");
+        const std::string ss = param_addr.count(sr) ? "" : load_space_of(sr, sa), ds = space_of(dr, da);
+        if (const std::string pa = param_at(sr, off); !pa.empty()) emit("ld.param." + ty + " " + t + ", " + pa + ";");
+        else emit("ld" + ss + "." + ty + " " + t + ", [" + sa.substr(1, sa.size() - 2) + "+" + std::to_string(off) + "];");
         if (g_local_trace && frame_origin.count(dr)) emit("// frame " + frame_origin[dr] + " store");
         emit("st" + ds + "." + ty + " [" + da.substr(1, da.size() - 2) + "+" + std::to_string(off) + "], " + t + ";");
       }
@@ -1983,6 +2011,9 @@ void Fn::stmt(const Node &s) {
     // the address of a function or of a module object is never null
     if (at(s, 1).kind == Node::Sym && (at(s, 1).sig == '&' || at(s, 1).sig == '@')) return;
     if (!g_device_checks) return;
+    // the address of a parameter read in place, or of an element of one
+    if (at(s, 1).kind == Node::Atom)
+      if (auto r = regs.find(at(s, 1).text); r != regs.end() && param_addr.count(r->second.ptx)) return;
     // a pointer that is never null (Fn::addr_nonnull): the address of a slot or object, or computed from one
     if (g_addr_space && at(s, 1).kind == Node::Atom && addr_nonnull(at(s, 1).text)) return;
     // tested before its loop (hoist_loop_checks)
@@ -2723,7 +2754,7 @@ bool Fn::body_writes_only_slots(const Fn *f, int depth) const {
   }
   for (size_t i = 2; i < form->items.size(); i++) {
     std::string h = head_of(form->items[i]);
-    if (h == "ret" || h == "params" || h == "static" || h == "weak" || h == "slot") continue;
+    if (h == "ret" || h == "params" || h == "static" || h == "weak" || h == "always-inline" || h == "slot") continue;
     if (!writes_only_slots(form->items[i], depth)) return false;
   }
   return true;
@@ -4741,7 +4772,8 @@ void Fn::copy_words(long long n, const Node &dst, const Node &src, long long typ
   // say it, FnCtx::space_of), else generic
   std::string mem_sp, mem_at;
   const std::string &mreg = td.empty() ? dmem : smem;
-  if (!mreg.empty()) {
+  const bool param = ts.empty() && param_addr.count(smem);   // a byval kernel parameter read in place
+  if (!mreg.empty() && !param) {
     if (g_local_trace && frame_origin.count(mreg)) emit("// frame " + frame_origin[mreg] + (td.empty() ? " store" : " load"));
     mem_sp = td.empty() ? space_of(mreg, mem_at) : load_space_of(mreg, mem_at);
     mem_at = mem_at.substr(1, mem_at.size() - 2);
@@ -4753,7 +4785,7 @@ void Fn::copy_words(long long n, const Node &dst, const Node &src, long long typ
   for (long long k = 0; k < n;) {
     const std::string off = std::to_string(k);
     long long vn = 0;
-    if (w == 4 && (td.empty() != ts.empty())) {
+    if (w == 4 && (td.empty() != ts.empty()) && !param) {
       if (mem_align % 16 == 0 && k % 16 == 0 && k + 16 <= n) vn = 4;
       else if (mem_align % 8 == 0 && k % 8 == 0 && k + 8 <= n) vn = 2;
     }
@@ -4793,7 +4825,8 @@ void Fn::copy_words(long long n, const Node &dst, const Node &src, long long typ
       put(td, get(ts));
     } else if (!td.empty()) {
       std::string t = fresh("r");
-      emit(ld + t + ", [" + mem_at + "+" + off + "];");
+      if (param) emit("ld.param" + std::string(w == 4 ? ".b32 " : ".u16 ") + t + ", " + param_at(smem, k) + ";");
+      else emit(ld + t + ", [" + mem_at + "+" + off + "];");
       put(td, t);
     } else {
       std::string t = fresh("r");

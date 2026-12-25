@@ -315,6 +315,8 @@ end
 $inline_once = {}
 $inline_check = RUBY_ENGINE == "ruby" && ENV["PATHB_IR_OPT_CHECK"] == "1"   # (CRuby) inline_pass checks the facts it keeps against walks
 $device_module = false
+$sroa_split = false
+$sroa_split_objects = true
 
 def count_refs(x, counts)
   if x.is_a?(Array)
@@ -868,10 +870,27 @@ def big_callers(fns)
   out
 end
 
+# --device-module: name => the cost of the function as the module came in, before anything was inlined into it. A helper that
+# was small (InstantGS's computeCov2D, of vector operators) is taken at a call that passes an object though the operators
+# inlined into it have made it large: they are inlined code either way.
+$first_costs = {}
+
+# The call operator of a lambda: the variables it captures by reference are in memory while it is called, all of them, so it is
+# inlined up to LOCAL_ARG_CALLEE_FACTOR times --max-callee (as it came in), whatever it calls.
+def closure_call?(name)
+  name.include?("Ul") && name.include?("E_cl") && ($first_costs[name] || SLOT_ARG_MAX_CALLEE) <= $inline_max_callee * LOCAL_ARG_CALLEE_FACTOR
+end
+
 def slot_arg_call?(call, fn, st)
-  return false unless $device_module && st[:fn] && fn_cost(fn) <= SLOT_ARG_MAX_CALLEE && !$big_callers[unq(fn[1])]
+  return false unless $device_module && st[:fn]
+  name = unq(fn[1])
+  small = ($first_costs[name] || SLOT_ARG_MAX_CALLEE) <= $inline_max_callee || closure_call?(name)
+  return false unless small || (fn_cost(fn) <= SLOT_ARG_MAX_CALLEE && !$big_callers[name])
   agg = st[:agg_ptrs] ||= fn_fact(st[:fn], :agg) { aggregate_slot_ptrs(st[:fn]) }
-  call.drop(3).any? { |a| a.is_a?(String) && (agg[:slots][a] || agg[:regs][a]) }
+  # a struct passed by value or returned is an object in memory on both sides of a call too (InstantGS's helpers take and
+  # return float2, float3 and small structs of their own)
+  by_value = small || fn_cost(fn) <= $inline_max_callee * LOCAL_ARG_CALLEE_FACTOR
+  call.drop(3).any? { |a| a.is_a?(String) ? agg[:slots][a] || agg[:regs][a] : by_value && %w[byval sret].include?(head(a)) }
 end
 
 # The caller's slots of an array or struct over 8 bytes ($"name"), and the registers that hold an address into one (a let of
@@ -880,7 +899,7 @@ def aggregate_slot_ptrs(fn)
   slots = {}
   fn.each do |f|
     next unless head(f) == "slot" && f.length >= 4
-    slots["$#{f[1]}"] = true if %w[array struct union].include?(head(f[2])) && f[3].to_i > 8
+    slots["$#{f[1]}"] = true if %w[array struct union].include?(head(unqualified(f[2]))) && f[3].to_i > 8
   end
   regs = {}
   walk = lambda do |x|
@@ -1372,6 +1391,12 @@ def inline_pass(forms, max_depth, report)
   $eh_defs_names = fns
   $eh_bad = forms.any? { |f| head(f) == "function" && f.any? { |x| head(x) == "eh-spec" } } ? throwing_functions(forms) : {}
   $big_callers = $device_module ? big_callers(fns) : {}
+  $first_costs = {}
+  fns.each { |name, f| $first_costs[name] = node_cost(f) } if $device_module
+  # before the unit's own memcpy, a loop of bytes, is inlined
+  $struct_aligns = {}
+  forms.each { |f| collect_struct_aligns(f) } if $device_module
+  forms.each { |f| f.replace(memcpy_to_copy(f)) if head(f) == "function" } if $device_module
   refused = {}
   inlined = 0
   counter = { k: 0 }
@@ -1833,19 +1858,86 @@ def promote_same_address_slots(children)
   drop.call(children)
 end
 
+# memcpy, or the static memcpy that cuda-rewrite defines in a device unit (a loop of bytes): its name is directly in the unit's
+# _INTERNAL_ namespace, _ZN<n>_INTERNAL_<unit>6memcpyEPvPKvm.
+def memcpy_name?(sym)
+  return true if sym == "&\"memcpy\""
+  return false unless $device_module && sym.is_a?(String) && sym.end_with?("6memcpyEPvPKvm\"") && sym.start_with?("&\"_ZN")
+  k = 5
+  n = 0
+  while k < sym.length && sym.getbyte(k) >= 48 && sym.getbyte(k) <= 57
+    n = n * 10 + sym.getbyte(k) - 48
+    k += 1
+  end
+  sym[k, 10] == "_INTERNAL_" && sym[(k + n)..-1] == "6memcpyEPvPKvm\""
+end
+
+$struct_aligns = {}   # --device-module: struct name => its alignment, from the slots and the by-value parameters of the module
+
+def collect_struct_aligns(x)
+  if (head(x) == "slot" || head(x) == "byval") && x.length >= 4
+    t = unqualified(x[head(x) == "slot" ? 2 : 1])
+    $struct_aligns[t[1]] = x[-1].to_i if head(t) == "struct" && int_text?(x[-1])
+  end
+  x.each { |y| collect_struct_aligns(y) if y.is_a?(Array) }
+end
+
+# The registers that are a pointer converted to a pointer to void => the alignment of what the pointer points to; a slot that
+# holds such a pointer, stored once (the argument's temporary), gives it to its loads.
+def pointer_sources(list)
+  type = {}
+  out = {}
+  slot = {}
+  stores = Hash.new(0)
+  forms = all_forms(list)
+  forms.each do |x|
+    slot["$#{x[1]}"] = x[4].to_i if head(x) == "slot" && x.length >= 5
+    stores[x[2]] += 1 if head(x) == "store" && x[2].is_a?(String)
+  end
+  held = {}
+  forms.each do |x|
+    if head(x) == "store" && x.length == 4 && x[2].is_a?(String) && stores[x[2]] == 1 && x[3].is_a?(String) && out[x[3]]
+      held[x[2]] = out[x[3]]
+    end
+    next unless (head(x) == "let" && x.length == 4) || head(x) == "param"
+    type[x[1]] = unqualified(x[head(x) == "let" ? 2 : 3])
+    next unless head(x) == "let" && x[3].is_a?(Array)
+    out[x[1]] = held[x[3][2]] if head(x[3]) == "load" && held[x[3][2]]
+    if head(x[3]) == "offset" && (a = slot[x[3][1]])   # a part of a slot: as far as the slot's alignment and the offset give it
+      a /= 2 while a > 1 && x[3][2].to_i % a != 0
+      slot[x[1]] = a
+    end
+    next unless head(x[3]) == "bitcast"
+    if slot[x[3][2]]
+      out[x[1]] = slot[x[3][2]]
+      next
+    end
+    t = type[x[3][2]]
+    next unless head(t) == "ptr"
+    t = unqualified(t[1])
+    t = unqualified(t[2]) while head(t) == "array"
+    a = head(t) == "struct" ? $struct_aligns[t[1]] : scalar_size_of(t)
+    out[x[1]] = [a.to_i, 1].max
+  end
+  out
+end
+
 # A call of memcpy with a constant size is a copy of that many bytes (alignment 1), which the scalar replacement models (the
 # call would make both objects escape); its result is the destination.
-def memcpy_to_copy(list)
+# --device-module: the alignment is that of the types the two pointers were converted to void * from, as clang takes it.
+def memcpy_to_copy(list, types = nil)
+  types ||= $device_module ? pointer_sources(list) : {}
   out = []
   list.each do |s|
     call = head(s) == "let" ? s[3] : (head(s) == "eval" ? s[1] : nil)
-    if head(call) == "call" && call[2] == "&\"memcpy\"" && call.length == 6 && head(call[5]) == "const" && int_text?(call[5][2]) &&
+    if head(call) == "call" && call.length == 6 && memcpy_name?(call[2]) && head(call[5]) == "const" && int_text?(call[5][2]) &&
        call[3].is_a?(String) && call[4].is_a?(String)
-      out << ["copy", call[5][2], call[3], call[4], "1"]
+      align = [types[call[3]] || 1, types[call[4]] || 1].min
+      out << ["copy", call[5][2], call[3], call[4], align.to_s]
       out << ["let", s[1], s[2], call[3]] if head(s) == "let"
       next
     end
-    out << (s.is_a?(Array) ? memcpy_to_copy(s) : s)
+    out << (s.is_a?(Array) ? memcpy_to_copy(s, types) : s)
   end
   out
 end
@@ -1902,6 +1994,148 @@ def suffix_forms_and_count(list, from, atom)
   [forms, count]
 end
 
+# --device-module: an object accessed as two types at one offset, or by accesses that overlap in part (a half2 read as its 32
+# bits, a union of a uint2 and an unsigned long), is split into unsigned integers at every access's edges, and an access of
+# another type or of several pieces is put together from them (split_load, split_store). In a GPU's thread memory it would cost
+# a memory access each time.
+SPLIT_INT = { 1 => "unsigned_char", 2 => "unsigned_short", 4 => "unsigned_int", 8 => "unsigned_long" }.freeze
+
+# The fields of a group: { offset => type }, from its accesses { offset => { type => true } }; nil when it cannot be split.
+def split_fields(acc)
+  list = []
+  acc.each { |k, ts| ts.each_key { |t| list << [k, scalar_size_of(t).to_i, t] } }
+  return nil if list.any? { |a| a[1] == 0 }
+  list = list.sort_by { |a| [a[0], a[1]] }
+  out = {}
+  i = 0
+  while i < list.length
+    j = i + 1
+    stop = list[i][0] + list[i][1]
+    while j < list.length && list[j][0] < stop
+      e = list[j][0] + list[j][1]
+      stop = e if e > stop
+      j += 1
+    end
+    part = list[i...j]
+    i = j
+    if part.length == 1
+      out[part[0][0]] = part[0][2]
+      next
+    end
+    return nil if part.any? { |a| a[2] == "bool" }
+    same = part.all? { |a| a[0] == part[0][0] && a[1] == part[0][1] }
+    if same && part.all? { |a| head(a[2]) == "ptr" }
+      out[part[0][0]] = ["ptr", "void"]
+      next
+    end
+    cuts = {}
+    part.each { |a| cuts[a[0]] = cuts[a[0] + a[1]] = true }
+    ks = cuts.keys.sort
+    (0...(ks.length - 1)).each do |n|
+      k = ks[n]
+      while k < ks[n + 1]
+        c = [8, 4, 2, 1].find { |z| k % z == 0 && k + z <= ks[n + 1] }
+        out[k] = SPLIT_INT[c]
+        k += c
+      end
+    end
+  end
+  out
+end
+
+# The statements that leave the value of type t at offset k of the object, whose fields are fs, in the register v.
+# slot_of: the field slot's name of an offset; tmp: makes a scalar slot of a type, for a value moved between an integer and
+# a float or a pointer as bits.
+def split_load(v, t, k, fs, slot_of, fresh, tmp)
+  size = scalar_size_of(t).to_i
+  return [["let", v, t, ["load", t, slot_of.call(k)]]] if fs[k] == t
+  out = []
+  if head(t) == "ptr" && head(fs[k]) == "ptr"
+    p = fresh.call
+    return [["let", p, fs[k], ["load", fs[k], slot_of.call(k)]], ["let", v, t, ["bitcast", t, p]]]
+  end
+  u = SPLIT_INT[size]
+  wide = size == 8 ? "unsigned_long" : "unsigned_int"
+  acc = nil
+  pieces = fs.keys.select { |q| q >= k && q < k + size }.sort
+  pieces.each do |q|
+    x = fresh.call
+    out << ["let", x, fs[q], ["load", fs[q], slot_of.call(q)]]
+    un = SPLIT_INT[scalar_size_of(fs[q]).to_i]
+    if fs[q] != un   # a signed field: its own bits, not the sign's copies
+      y = fresh.call
+      out << ["let", y, un, ["iconv", un, x]]
+      x = y
+    end
+    if un != wide
+      y = fresh.call
+      out << ["let", y, wide, ["iconv", wide, x]]
+      x = y
+    end
+    if q > k
+      y = fresh.call
+      out << ["let", y, wide, ["cshl", wide, x, ["const", "int", ((q - k) * 8).to_s]]]
+      x = y
+    end
+    if acc
+      y = fresh.call
+      out << ["let", y, wide, ["or", wide, acc, x]]
+      x = y
+    end
+    acc = x
+  end
+  if UNROLL_INT.key?(t) || SROA_WORD_INTS.include?(t)
+    out << ["let", v, t, t == wide ? acc : ["iconv", t, acc]]
+  else
+    s = tmp.call(t)
+    out << ["store", u, s, acc] << ["let", v, t, ["load", t, s]]
+  end
+  out
+end
+
+# The statements that store the value v of type t at offset k of the object.
+def split_store(v, t, k, fs, slot_of, fresh, tmp)
+  size = scalar_size_of(t).to_i
+  return [["store", t, slot_of.call(k), v]] if fs[k] == t
+  if head(t) == "ptr" && head(fs[k]) == "ptr"
+    p = fresh.call
+    return [["let", p, fs[k], ["bitcast", fs[k], v]], ["store", fs[k], slot_of.call(k), p]]
+  end
+  out = []
+  u = SPLIT_INT[size]
+  wide = size == 8 ? "unsigned_long" : "unsigned_int"
+  if UNROLL_INT.key?(t) || SROA_WORD_INTS.include?(t)
+    bits = v
+    if t != wide
+      bits = fresh.call
+      if size < 4 && t != u   # a signed narrow value: its own bits, not the sign's copies
+        b = fresh.call
+        out << ["let", b, u, ["iconv", u, v]]
+        v = b
+      end
+      out << ["let", bits, wide, ["iconv", wide, v]]
+    end
+  else
+    s = tmp.call(t)
+    bits = fresh.call
+    out << ["store", t, s, v] << ["let", bits, u, ["load", u, s]]
+  end
+  fs.keys.select { |q| q >= k && q < k + size }.sort.each do |q|
+    x = bits
+    if q > k
+      x = fresh.call
+      out << ["let", x, wide, ["cshr", wide, bits, ["const", "int", ((q - k) * 8).to_s]]]
+    end
+    if fs[q] != wide
+      y = fresh.call
+      out << ["let", y, fs[q], ["iconv", fs[q], x]]
+      x = y
+    end
+    out << ["store", fs[q], slot_of.call(q), x]
+  end
+  out
+end
+
 def sroa_function(children, counter)
   children = memcpy_to_copy(children)
   children = promote_address_slots(children)
@@ -1914,7 +2148,7 @@ def sroa_function(children, counter)
     # every use of the address is a modelled one, its accesses become accesses of the field slot, which the back ends
     # keep in a register.
     next unless head(f) == "slot" && !contains_wgs?(f[2])
-    next unless %w[struct array].include?(head(unqualified(f[2]))) || taken[unq(f[1])]
+    next unless %w[struct array].include?(head(unqualified(f[2]))) || taken[unq(f[1])] || ($sroa_split && head(unqualified(f[2])) == "union")
     slots[unq(f[1])] = [f[2], f[3].to_i, f[4].to_i]
   end
   return children if slots.empty?
@@ -1973,6 +2207,7 @@ def sroa_function(children, counter)
   refused = {}
   refuse_names = []   # slots refused before the groups are merged: the refusal goes to their group after the merges
   fields = Hash.new { |h, k| h[k] = {} }   # slot name => { offset => type }
+  accesses = {}   # $sroa_split: slot name => { offset => { type => true } }
   copies = []
   total.each do |a, cnt|
     b = base_of.call(a)
@@ -1989,7 +2224,9 @@ def sroa_function(children, counter)
       b = base_of.call(s[2])
       next unless b
       ty = s[1]
-      if fields[b[0]].key?(b[1]) && fields[b[0]][b[1]] != ty
+      if $sroa_split
+        ((accesses[b[0]] ||= {})[b[1]] ||= {})[unqualified(ty)] = true
+      elsif fields[b[0]].key?(b[1]) && fields[b[0]][b[1]] != ty
         $stderr.write("sroa: #{$sroa_fn} #{b[0]}: field #{b[1]} with two types\n") if $sroa_debug
         refuse_names << b[0]
       else
@@ -2072,7 +2309,48 @@ def sroa_function(children, counter)
       break unless changed
     end
   end
-  project_partials.call
+  if $sroa_split
+    # each group's accesses, and those that partial copies bring from the other side, cut at the copy's edges, until the
+    # fields of both sides agree
+    acc = Hash.new { |h, k| h[k] = {} }
+    accesses.each { |n, ks| ks.each { |k, ts| ts.each_key { |t| (acc[groups.find(n)][k] ||= {})[t] = true } } }
+    rounds = 0
+    loop do
+      changed = false
+      acc.keys.each do |g|
+        fs = split_fields(acc[g])
+        refused[g] = true if fs.nil?
+        group_fields[g] = fs || {}
+      end
+      partials.each do |db, sb, bytes|
+        gd = groups.find(db[0])
+        gs = groups.find(sb[0])
+        [[gs, sb[1], gd, db[1]], [gd, db[1], gs, sb[1]]].each do |ga, oa, gb, ob|
+          group_fields[ga].to_a.each do |k, t|
+            e = k + scalar_size_of(t).to_i
+            next if e <= oa || k >= oa + bytes
+            if k < oa || e > oa + bytes   # cut at the edge: bytes on both sides of it
+              (k...e).each { |q| (acc[ga][q] ||= {})["unsigned_char"] = true }
+              changed = true
+              next
+            end
+            ts = (acc[gb][k - oa + ob] ||= {})
+            next if ts[t]
+            ts[t] = true
+            changed = true
+          end
+        end
+      end
+      break unless changed
+      rounds += 1
+      if rounds > 20
+        partials.each { |db, sb, _| refused[groups.find(db[0])] = refused[groups.find(sb[0])] = true }
+        break
+      end
+    end
+  else
+    project_partials.call
+  end
   group_fields.each do |g, fs|
     fs.each { |k, t| refused[g] = true if scalar_size_of(t).nil? }
     keys = fs.keys.sort
@@ -2149,6 +2427,14 @@ def sroa_function(children, counter)
   fs_of = lambda { |n| group_fields[groups.find(n)] }
   rewritable = lambda { |addr| (b = base_of.call(addr)) && replaced[b[0]] ? b : nil }
 
+  tmp_slots = []
+  tmp = lambda do |t|
+    counter[:n] += 1
+    n = "\"bits.#{counter[:n]}\""
+    tmp_slots << ["slot", n, t, scalar_size_of(t).to_s, scalar_size_of(t).to_s]
+    "$" + n
+  end
+
   # the rewrite: an expression rewrites the accesses of the replaced slots; a statement list expands the copies
   rw_expr = nil
   rw_expr = lambda do |x|
@@ -2172,6 +2458,16 @@ def sroa_function(children, counter)
       h = head(s)
       if h == "let" && s.length == 4 && alias_of.key?(s[1]) && replaced[alias_of[s[1]][0]]
         next
+      elsif $sroa_split && h == "let" && s.length == 4 && head(s[3]) == "load" && s[3].length == 3 && (b = rewritable.call(s[3][2])) &&
+            fs_of.call(b[0])[b[1]] != unqualified(s[3][1])
+        res.concat(split_load(s[1], unqualified(s[3][1]), b[1], fs_of.call(b[0]), lambda { |k| "$" + field_name.call(b[0], k) }, fresh, tmp))
+      elsif $sroa_split && h == "store" && s.length == 4 && (b = rewritable.call(s[2])) && fs_of.call(b[0])[b[1]] != unqualified(s[1])
+        v = s[3]
+        if v.is_a?(Array)
+          v = fresh.call
+          res << ["let", v, s[1], rw_expr.call(s[3])]
+        end
+        res.concat(split_store(v, unqualified(s[1]), b[1], fs_of.call(b[0]), lambda { |k| "$" + field_name.call(b[0], k) }, fresh, tmp))
       elsif h == "nonnull" && s.length == 2 && rewritable.call(s[1])
         next
       elsif h == "copy" && s.length >= 4 && (rewritable.call(s[2]) || rewritable.call(s[3]))
@@ -2269,7 +2565,28 @@ def sroa_function(children, counter)
         out << ["store", t, "$" + field_name.call(db[0], db[1] + k), v]
       end
     else
+      # a copy out to memory of alignment 4 or more stores its integer pieces a word at a time too
+      align = s.length >= 5 ? s[4].to_i : 1
+      done = {}
+      if $sroa_split && align >= 4
+        fs = fs_of.call(sb[0])
+        w = [align, 8].min
+        0.step(bytes.to_i - 1, w) do |base|
+          lo = sb[1] + base
+          inside = fs.keys.select { |k| k >= lo && k < lo + w }
+          next if inside.size < 2
+          covered = 0
+          inside.each { |k| covered += SROA_WORD_INTS.include?(fs[k]) && k + scalar_size_of(fs[k]).to_i <= lo + w ? scalar_size_of(fs[k]).to_i : 100 }
+          next unless covered == w
+          v = fresh.call
+          q = fresh.call
+          out.concat(split_load(v, SPLIT_INT[w], lo, fs, lambda { |k| "$" + field_name.call(sb[0], k) }, fresh, tmp))
+          out << ["let", q, ["ptr", SPLIT_INT[w]], ["offset", s[2], base.to_s]] << ["store", SPLIT_INT[w], q, v]
+          inside.each { |k| done[k] = true }
+        end
+      end
       fs_of.call(sb[0]).each do |k, t|
+        next if done[k]
         v = fresh.call
         q = fresh.call
         out << ["let", v, t, ["load", t, "$" + field_name.call(sb[0], sb[1] + k)]]
@@ -2288,7 +2605,9 @@ def sroa_function(children, counter)
       out << f
     end
   end
-  rw_list.call(out)
+  out = rw_list.call(out)
+  first = out.index { |f| head(f) == "slot" } || 0
+  tmp_slots.empty? ? out : out[0...first] + tmp_slots + out[first..-1]
 end
 
 # A value name %N (a digit after the %). A byte test: the regex it replaces was run on every atom.
@@ -2590,6 +2909,13 @@ def unroll_fit(v, t)
   v >= lo && v <= hi ? v : nil
 end
 
+# v converted to the integer type t.
+def unroll_conv(v, t)
+  bits, signed = UNROLL_INT[t]
+  v &= (1 << bits) - 1
+  signed && v >= (1 << (bits - 1)) ? v - (1 << bits) : v
+end
+
 # The counter's next value: OP of the step on v and the constant c, nil when it leaves the type's range or a shift count is not
 # in [0, width) (a wrap or a trap is left to the loop).
 def unroll_step(op, v, c, t)
@@ -2630,6 +2956,12 @@ def try_unroll(list, i, counter, escaped = {})
     return unroll_no(3)
   end
   xdef = prefix.find { |x| head(x) == "let" && x[1] == xname }
+  # the counter compared in another integer type (`for (int i = 0; i < 3u; i++)`)
+  cty = ty
+  if xdef && xdef.length == 4 && xdef[2] == cty && head(xdef[3]) == "iconv" && xdef[3].length == 3 && xdef[3][1] == cty
+    xdef = prefix.find { |x| head(x) == "let" && x[1] == xdef[3][2] }
+    ty = xdef[2] if xdef && UNROLL_INT.key?(xdef[2])
+  end
   return unroll_no(4) unless xdef && xdef.length == 4 && xdef[2] == ty && head(xdef[3]) == "load" && xdef[3].length == 3 &&
                              xdef[3][1] == ty && xdef[3][2].is_a?(String) && xdef[3][2].start_with?("$\"")
   slot = unq(xdef[3][2])
@@ -2661,7 +2993,7 @@ def try_unroll(list, i, counter, escaped = {})
   # the trips: the counter's values while the test holds
   trip = 0
   v = k0
-  while v.send(cmp, bound)
+  while unroll_conv(v, cty).send(cmp, bound)
     trip += 1
     return unroll_no(10) if trip > UNROLL_MAX
     v = unroll_step(head(sop), v, sc, ty)
@@ -2703,8 +3035,555 @@ end
 # deep nests of the mmvq kernels stopped half unrolled); the rounds end as soon as one changes nothing
 SROA_ROUNDS = 8
 
+# A pointer slot whose stores are all addresses made from one of the registers roots (a reference parameter of an inlined
+# function bound to `plan.views[i]`), and whose every load follows one of the stores in its statement list, before the next
+# (the copies of an unrolled loop store the same slot again): the loads are the addresses.
+def forward_address_slots(children, roots)
+  from = {}
+  roots.each_key { |k| from[k] = true }
+  total = Hash.new(0)
+  good = {}    # slot => every store seen is of such an address
+  forms = all_forms(children)
+  forms.each do |x|
+    x.each { |y| total[y] += 1 if y.is_a?(String) && y.start_with?("$\"") }
+    next unless head(x) == "let" && x.length == 4 && x[3].is_a?(Array)
+    e = x[3]
+    base = head(e) == "bitcast" ? e[2] : (%w[offset index].include?(head(e)) ? e[1] : nil)
+    from[x[1]] = true if base.is_a?(String) && from[base]
+  end
+  forms.each { |x| from.delete(x[1]) if head(x) == "set" }   # a register that changes: a load may come after the change
+  forms.each do |x|
+    next unless head(x) == "store" && x.length == 4 && x[2].is_a?(String) && x[2].start_with?("$\"")
+    ok = x[3].is_a?(String) && from[x[3]] && head(unqualified(x[1])) == "ptr"
+    good[x[2]] = ok && good.fetch(x[2], true) ? true : false
+  end
+  good.delete_if { |_, ok| !ok }
+  return children if good.empty?
+  covered = Hash.new(0)   # slot => its stores, and the loads after them
+  value = {}   # the register of a load's let => the address it is
+  # the loads of the slots in x, and whether x stores one of them
+  loads_in = lambda do |x, loads, stored|
+    x.each do |y|
+      next unless y.is_a?(Array)
+      if head(y) == "let" && y.length == 4 && head(y[3]) == "load" && y[3].length == 3 && good[y[3][2]]
+        loads << [y[1], y[3][2]]
+      elsif head(y) == "store" && good[y[2]]
+        stored[y[2]] = true
+      else
+        loads_in.call(y, loads, stored)
+      end
+    end
+  end
+  memo = IdentityMap.new
+  list_of = lambda do |l|
+    current = {}
+    l.each do |x|
+      next unless x.is_a?(Array)
+      if head(x) == "store" && good[x[2]]
+        current[x[2]] = x[3]
+        covered[x[2]] += 1
+        next
+      end
+      got = memo[x] ||= begin
+        loads = []
+        stored = {}
+        loads_in.call([x], loads, stored)
+        [loads, stored]
+      end
+      got[1].each_key { |slot| current.delete(slot) }
+      got[0].each do |reg, slot|
+        next unless current[slot] && !value.key?(reg)
+        value[reg] = current[slot]
+        covered[slot] += 1
+      end
+      list_of.call(x) unless got[0].empty? && got[1].empty?
+    end
+  end
+  list_of.call(children)
+  good.delete_if { |slot, _| covered[slot] != total[slot] }
+  return children if good.empty?
+  walk = lambda do |x|
+    out = []
+    x.each do |y|
+      if !y.is_a?(Array)
+        out << y
+      elsif head(y) == "let" && y.length == 4 && head(y[3]) == "load" && y[3].length == 3 && good[y[3][2]]
+        out << ["let", y[1], y[2], ["bitcast", y[2], value[y[1]]]]
+      elsif !(head(y) == "store" && good[y[2]])
+        out << walk.call(y)
+      end
+    end
+    out
+  end
+  walk.call(children)
+end
+
+# --device-module: an inline asm whose output is a part of a struct slot (ex2.approx.f16x2 into the word of a half2) writes a
+# scalar slot, which is then stored there: the scalar replacement knows stores, not asm operands.
+def asm_outputs_to_scalars(children, aggregates, counter)
+  return children unless all_forms(children).any? { |x| head(x) == "ptx-asm" }
+  inside = aggregates.dup
+  all_forms(children).each do |x|
+    next unless head(x) == "let" && x.length == 4 && x[3].is_a?(Array)
+    base = head(x[3]) == "bitcast" ? x[3][2] : (head(x[3]) == "offset" ? x[3][1] : nil)
+    inside[x[1]] = true if base.is_a?(String) && inside[base]
+  end
+  new_slots = []
+  walk = lambda do |l|
+    out = []
+    l.each do |x|
+      if !x.is_a?(Array)
+        out << x
+        next
+      elsif head(x) != "ptx-asm"
+        out << walk.call(x)
+        next
+      end
+      after = []
+      asm = x.map do |o|
+        next o unless head(o) == "opnd" && o.length == 4 && o[1] != "in" && inside[o[2]] && (n = scalar_size_of(o[3]))
+        counter[:n] += 2
+        name = "\"asm.#{counter[:n]}\""
+        new_slots << ["slot", name, o[3], n.to_s, n.to_s]
+        if o[1] == "inout"
+          counter[:n] += 1
+          out << ["let", "%#{counter[:n]}", o[3], ["load", o[3], o[2]]] << ["store", o[3], "$" + name, "%#{counter[:n]}"]
+          counter[:n] += 1
+        end
+        after << ["let", "%#{counter[:n]}", o[3], ["load", o[3], "$" + name]] << ["store", o[3], o[2], "%#{counter[:n]}"]
+        ["opnd", o[1], "$" + name, o[3]]
+      end
+      out << asm
+      out.concat(after)
+    end
+    out
+  end
+  out = walk.call(children)
+  return children if new_slots.empty?
+  first = out.index { |f| head(f) == "slot" } || 0
+  out[0...first] + new_slots + out[first..-1]
+end
+
+# --device-module: a copy between memory and a part of a struct slot (a memcpy of a row into a member) is loads and stores of
+# its words, which the scalar replacement splits the object at.
+def partial_copies_to_words(children, sizes, counter)
+  at = {}
+  sizes.each_key { |s| at[s] = [s, 0] }
+  all_forms(children).each do |x|
+    next unless head(x) == "let" && x.length == 4 && x[3].is_a?(Array)
+    e = x[3]
+    b = head(e) == "bitcast" ? at[e[2]] : (head(e) == "offset" ? at[e[1]] : nil)
+    at[x[1]] = [b[0], b[1] + (head(e) == "offset" ? e[2].to_i : 0)] if b
+  end
+  walk = lambda do |l|
+    out = []
+    l.each do |x|
+      if !x.is_a?(Array)
+        out << x
+        next
+      end
+      unless head(x) == "copy" && x.length >= 5
+        out << walk.call(x)
+        next
+      end
+      d = at[x[2]]
+      s = at[x[3]]
+      o = d || s
+      n = x[1].to_i
+      if o.nil? || (d && s) || n == sizes[o[0]] || n > 64 || x[4].to_i < 2
+        out << walk.call(x)
+        next
+      end
+      k = 0
+      while k < n
+        c = [8, 4, 2, 1].find { |z| z <= x[4].to_i && k % z == 0 && k + z <= n }
+        t = SPLIT_INT[c]
+        q = "%#{counter[:n] + 1}"
+        v = "%#{counter[:n] + 2}"
+        w = "%#{counter[:n] + 3}"
+        counter[:n] += 3
+        out << ["let", q, ["ptr", t], ["offset", x[3], k.to_s]] << ["let", v, t, ["load", t, q]]
+        out << ["let", w, ["ptr", t], ["offset", x[2], k.to_s]] << ["store", t, w, v]
+        k += c
+      end
+    end
+    out
+  end
+  walk.call(children)
+end
+
+# --device-module: an address chosen by a branch and read once, right after it (`last_T = cond ? earlier_T : last_T` of a
+# struct: both arms set a pointer register and the struct is copied from it). The arms copy the object into a slot of its own
+# instead, and the read is of that slot, so the objects' addresses are not values and they can live in registers.
+def value_of_chosen_address(children, counter)
+  uses = Hash.new(0)
+  sets = Hash.new(0)
+  types = {}
+  all_forms(children).each do |x|
+    x.each { |y| uses[y] += 1 if y.is_a?(String) && y.start_with?("%") }
+    sets[x[1]] += 1 if head(x) == "set" && x.length == 3 && x[2].is_a?(String)
+    types[x[1]] = unqualified(x[2][1]) if head(x) == "let" && x.length == 4 && head(x[2]) == "ptr" && head(x[3]) == "null"
+  end
+  types.delete_if { |k, t| sets[k] == 0 || uses[k] != sets[k] + 2 || head(t) != "struct" }   # its let, its sets and the copy
+  return children if types.empty?
+  new_slots = []
+  # the sets of register reg that x ends with, on each of its paths: nothing runs after them that could change the object
+  last_sets = lambda do |x, reg|
+    next 0 unless x.is_a?(Array)
+    next 1 if head(x) == "set" && x[1] == reg
+    if head(x) == "if"
+      n = 0
+      x.drop(2).each { |arm| n += last_sets.call(arm.last, reg) if arm.is_a?(Array) }
+      next n
+    end
+    head(x) == "block" ? last_sets.call(x.last, reg) : 0
+  end
+  chosen = {}   # register => [slot atom, size, align]
+  scan = lambda do |l|
+    l.each_with_index do |x, i|
+      next unless x.is_a?(Array)
+      if head(x) == "copy" && x.length >= 5 && types[x[3]]
+        k = i - 1
+        k -= 1 while k > 0 && (head(l[k]) == "nonnull" || (head(l[k]) == "let" && head(l[k][3]) != "call"))
+        if head(l[k]) == "if" && last_sets.call(l[k], x[3]) == sets[x[3]]
+          counter[:n] += 1
+          name = "\"chosen.#{counter[:n]}\""
+          new_slots << ["slot", name, types[x[3]], x[1], x[4]]
+          chosen[x[3]] = ["$" + name, x[1], x[4]]
+        end
+      end
+      scan.call(x)
+    end
+  end
+  scan.call(children)
+  return children if chosen.empty?
+  walk = lambda do |x|
+    out = []
+    x.each do |y|
+      if !y.is_a?(Array)
+        out << (chosen[y] ? chosen[y][0] : y)
+      elsif head(y) == "let" && chosen[y[1]]
+        next
+      elsif head(y) == "set" && chosen[y[1]]
+        c = chosen[y[1]]
+        out << ["copy", c[1], c[0], y[2], c[2]]
+      else
+        out << walk.call(y)
+      end
+    end
+    out
+  end
+  out = walk.call(children)
+  first = out.index { |f| head(f) == "slot" } || 0
+  out[0...first] + new_slots + out[first..-1]
+end
+
+# --device-module: an element of a local array at an index known only when it runs, but one of a few constants (`c[pair]`
+# with pair = (j >> 1) & 1): each of the elements it may be is loaded and the index chooses, so that the array can live in
+# registers. In a GPU's thread memory the one load costs far more. Only for reads; at most INDEX_VALUES values.
+INDEX_VALUES = 4
+
+def select_small_indexes(children, counter)
+  sizes = {}
+  children.each { |f| sizes["$#{f[1]}"] = f[3].to_i if head(f) == "slot" && %w[struct array].include?(head(unqualified(f[2]))) }
+  return children if sizes.empty?
+  forms = all_forms(children)
+  return children unless forms.any? { |x| head(x) == "index" && x[2].is_a?(String) }
+  defs = {}
+  stores = {}
+  odd = {}    # registers that a set changes, and slots with a use that is not a load or a store
+  forms.each do |x|
+    case head(x)
+    when "let" then defs[x[1]] = x if x.length == 4
+    when "set" then odd[x[1]] = true
+    end
+    if head(x) == "store" && x.length == 4 && x[2].is_a?(String) && x[2].start_with?("$\"")
+      (stores[x[2]] ||= []) << x[3]
+    end
+    x.each_with_index { |y, i| odd[y] = true if y.is_a?(String) && y.start_with?("$\"") && !(i == 2 && (head(x) == "load" || head(x) == "store")) }
+  end
+  memo = {}
+  few = lambda { |v| v && (v = v.uniq).length <= INDEX_VALUES ? v : nil }
+  values = nil
+  values = lambda do |a|
+    next (int_text?(a[2]) ? [a[2].to_i] : nil) if const_form?(a)
+    next nil unless a.is_a?(String) && !odd[a]
+    next memo[a] if memo.key?(a)
+    memo[a] = nil   # a value that depends on itself (a loop's counter) is unknown
+    if a.start_with?("$")
+      all = []
+      (stores[a] || []).each { |v| w = all && values.call(v); all = w ? all + w : nil }
+      next memo[a] = all && !all.empty? ? few.call(all) : nil
+    end
+    d = defs[a]
+    next nil unless d && (UNROLL_INT.key?(d[2]) || d[2] == "bool")
+    next memo[a] = [0, 1] if d[2] == "bool"
+    e = d[3]
+    memo[a] =
+      if e.is_a?(String) || const_form?(e)
+        values.call(e)
+      elsif head(e) == "load" && e.length == 3
+        values.call(e[2])
+      elsif head(e) == "iconv" && e.length == 3
+        v = values.call(e[2])
+        v && v.all? { |n| n >= 0 && n < 1 << 31 } ? v : nil
+      elsif e.length == 4 && %w[and or wadd nadd wsub nsub wmul nmul cshl cshr].include?(head(e))
+        x = values.call(e[2])
+        y = values.call(e[3])
+        if head(e) == "and" && (x.nil? || y.nil?)
+          m = x || y
+          m && m.length == 1 && m[0] >= 0 && m[0] < 256 ? few.call((0..m[0]).select { |n| n & m[0] == n }) : nil
+        elsif x && y
+          got = []
+          x.each do |p|
+            y.each do |q|
+              got << case head(e)
+                     when "and" then p & q
+                     when "or" then p | q
+                     when "wadd", "nadd" then p + q
+                     when "wsub", "nsub" then p - q
+                     when "wmul", "nmul" then p * q
+                     when "cshl" then q >= 0 && q < 31 ? p << q : -1
+                     else q >= 0 && q < 31 && p >= 0 ? p >> q : -1
+                     end
+            end
+          end
+          got.all? { |n| n >= 0 && n < 1 << 31 } ? few.call(got) : nil
+        end
+      end
+  end
+  # the addresses into a slot, and those made from a chosen element: register => [slot, offset] or [slot, offset, index]
+  at = {}
+  base_at = lambda { |a| a.is_a?(String) ? (sizes[a] ? [a, 0] : at[a]) : nil }
+  chosen = {}
+  forms.each do |x|
+    next unless head(x) == "let" && x.length == 4 && x[3].is_a?(Array) && !odd[x[1]]
+    e = x[3]
+    case head(e)
+    when "offset"
+      b = base_at.call(e[1])
+      at[x[1]] = [b[0], b[1] + e[2].to_i, b[2]] if b
+    when "bitcast"
+      b = base_at.call(e[2])
+      at[x[1]] = b if b
+    when "index"
+      b = base_at.call(e[1])
+      v = b && b[2].nil? && e[2].is_a?(String) ? values.call(e[2]) : nil
+      if v && v.length > 1 && defs[e[2]] && UNROLL_INT.key?(defs[e[2]][2])
+        chosen[x[1]] = [e[2], defs[e[2]][2], v, e[3].to_i]
+        at[x[1]] = [b[0], b[1], x[1]]
+      end
+    end
+  end
+  return children if chosen.empty?
+  # every use of a chosen address is a load, a nonnull, the source of a copy, or a step to another address
+  bad = {}
+  check = lambda do |x|
+    x.each_with_index do |y, i|
+      if y.is_a?(Array)
+        check.call(y)
+      elsif at[y] && at[y][2]
+        h = head(x)
+        ok = (h == "let" && i == 1) || (h == "load" && x.length == 3 && i == 2) || h == "nonnull" || (h == "offset" && i == 1) ||
+             (h == "bitcast" && i == 2) || (h == "copy" && i == 3 && x.length >= 5 && x[1].to_i <= 32 && sizes[x[2]] == x[1].to_i)
+        bad[at[y][2]] = true unless ok
+      end
+    end
+  end
+  check.call(children)
+  fits = lambda do |b, n|
+    c = b && b[2] && !bad[b[2]] ? chosen[b[2]] : nil
+    c && n > 0 && c[2].all? { |v| b[1] + v * c[3] + n <= sizes[b[0]] } ? c : nil
+  end
+  forms.each do |x|
+    n = head(x) == "load" && x.length == 3 ? scalar_size_of(x[1]).to_i : (head(x) == "copy" ? x[1].to_i : nil)
+    b = n && at[head(x) == "load" ? x[2] : x[3]]
+    bad[b[2]] = true if b && b[2] && !fits.call(b, n)
+  end
+  fresh = lambda do
+    counter[:n] += 1
+    "%#{counter[:n]}"
+  end
+  pick = lambda do |v, t, b, out|   # v = the value of type t at the chosen address b
+    idx, it, vals, size = chosen[b[2]]
+    loaded = vals.map do |n|
+      q = fresh.call
+      x = fresh.call
+      out << ["let", q, ["ptr", t], ["offset", b[0], (b[1] + n * size).to_s]] << ["let", x, t, ["load", t, q]]
+      x
+    end
+    out << ["let", v, t, loaded[0]]
+    (1...vals.length).each do |k|
+      c = fresh.call
+      out << ["let", c, "bool", ["eq", it, idx, ["const", it, vals[k].to_s]]] << ["if", c, ["then", ["set", v, loaded[k]]], ["else"]]
+    end
+  end
+  walk = lambda do |l|
+    out = []
+    l.each do |x|
+      b = nil
+      if !x.is_a?(Array)
+        out << x
+      elsif head(x) == "let" && at[x[1]] && at[x[1]][2] && !bad[at[x[1]][2]]
+        next
+      elsif head(x) == "nonnull" && (b = at[x[1]]) && b[2] && !bad[b[2]]
+        next
+      elsif head(x) == "let" && head(x[3]) == "load" && (b = at[x[3][2]]) && b[2] && !bad[b[2]]
+        pick.call(x[1], unqualified(x[2]), b, out)
+      elsif head(x) == "copy" && (b = at[x[3]]) && b[2] && !bad[b[2]]
+        w = [x[4].to_i, 8].min
+        k = 0
+        while k < x[1].to_i
+          c = [8, 4, 2, 1].find { |z| z <= w && k + z <= x[1].to_i }
+          v = fresh.call
+          q = fresh.call
+          pick.call(v, SPLIT_INT[c], [b[0], b[1] + k, b[2]], out)
+          out << ["let", q, ["ptr", SPLIT_INT[c]], ["offset", x[2], k.to_s]] << ["store", SPLIT_INT[c], q, v]
+          k += c
+        end
+      else
+        out << walk.call(x)
+      end
+    end
+    out
+  end
+  walk.call(children)
+end
+
+# --device-module: a struct slot that is only a copy of a by-value parameter (a kernel's launch arguments copied into the
+# parameter of an inlined function, and that into the next one's) is the parameter itself, when nothing writes to either. What
+# is left after the scalar replacement is an object it could not split, such as an array of structs indexed by a loop's counter:
+# the emitter reads the parameter in place (ld.param), and a copy would be in the thread's stack memory. The addresses made
+# from an object are followed through offset, index and bitcast; a load, a nonnull and the source of a copy only read it.
+def forward_byval_copies(children)
+  params = {}
+  sizes = {}
+  children.each do |c|
+    c.drop(1).each { |p| params[p[1]] = true if head(p) == "param" && head(p[3]) == "byval" } if head(c) == "params"
+    sizes[c[1]] = c[3] if head(c) == "slot" && c.length >= 4   # "name" => its size
+  end
+  return children if params.empty?
+  roots = params.dup
+  all_forms(children).each { |x| roots[x[2]] = true if head(x) == "copy" && x[2].is_a?(String) && x[2].start_with?("$\"") }
+  # a loaded address is stored in the next inlined function's parameter: again until nothing changes
+  8.times do
+    before = children
+    children = forward_address_slots(children, roots)
+    break if children.equal?(before)
+  end
+  slots = {}   # $"name" => "name"
+  sizes.each_key { |n| slots["$#{n}"] = n if head_type_aggregate?(children, n) }
+  return children if slots.empty?
+  base = {}    # a register with an address in an object => [object, offset or nil]
+  params.each_key { |p| base[p] = [p, 0] }
+  slots.each_key { |s| base[s] = [s, 0] }
+  forms = all_forms(children)
+  # the lets come before the uses of their registers, in the order of the text
+  forms.each do |s|
+    next unless head(s) == "let" && s.length == 4 && s[3].is_a?(Array)
+    e = s[3]
+    case head(e)
+    when "offset" then b = base[e[1]] and base[s[1]] = [b[0], b[1] && b[1] + e[2].to_i]
+    when "index" then b = base[e[1]] and base[s[1]] = [b[0], nil]
+    when "bitcast" then b = base[e[2]] and base[s[1]] = b
+    end
+  end
+  written = {}
+  copies = {}   # slot => its copies [size, source]
+  walk = lambda do |x|
+    h = head(x)
+    case h
+    when "param", "slot" then next
+    when "let"
+      e = x[3]
+      if base[x[1]] && e.is_a?(Array)   # an address made from an address: its operand is not a use
+        e.each_with_index { |y, k| walk.call(y) if y.is_a?(Array) && k != 1 }
+        written[base[e[2]][0]] = true if head(e) == "index" && base[e[2]]
+        next
+      end
+      x.each { |y| walk.call(y) if y.is_a?(Array) }
+      written[base[e][0]] = true if e.is_a?(String) && base[e]
+      next
+    when "load"
+      next if x.length == 3 && x[2].is_a?(String)
+    when "nonnull"
+      next if x.length == 2 && x[1].is_a?(String)
+    when "copy"
+      d = base[x[2]]
+      if d
+        if slots[x[2]] && x[1] == sizes[slots[x[2]]] && base[x[3]]
+          (copies[x[2]] ||= []) << base[x[3]]
+        else
+          written[d[0]] = true
+        end
+      end
+      next if x[2].is_a?(String) && x[3].is_a?(String)
+    end
+    x.each do |y|
+      if y.is_a?(Array)
+        walk.call(y)
+      elsif base[y]
+        written[base[y][0]] = true
+      end
+    end
+  end
+  children.each { |c| walk.call(c) if c.is_a?(Array) }
+  # the slots that are parts of a parameter, through other such slots
+  known = {}
+  params.each_key { |p| known[p] = [p, 0] unless written[p] }
+  changed = true
+  while changed
+    changed = false
+    copies.each do |s, from|
+      next if known[s] || written[s] || from.length != 1
+      src = known[from[0][0]]
+      next if src.nil? || from[0][1].nil?
+      known[s] = [src[0], src[1] + from[0][1]]
+      changed = true
+    end
+  end
+  map = {}
+  known.each { |s, at| map[s] = at if slots[s] }
+  return children if map.empty?
+  n = max_id(children)
+  lets = []
+  names = {}
+  map.each do |s, at|
+    if at[1] == 0
+      names[s] = at[0]
+    else
+      n += 1
+      names[s] = "%#{n}"
+      lets << ["let", names[s], ["ptr", "void"], ["offset", at[0], at[1].to_s]]
+    end
+  end
+  ren = lambda do |x|
+    out = []
+    x.each do |y|
+      if y.is_a?(Array)
+        out << ren.call(y) unless head(y) == "copy" && map[y[2]]
+      else
+        out << (names[y] || y)
+      end
+    end
+    out
+  end
+  dropped = {}
+  map.each_key { |s| dropped[slots[s]] = true }
+  kept = ren.call(children.reject { |c| head(c) == "slot" && dropped[c[1]] })
+  first = kept.index { |c| !(c.is_a?(Array) && HEADER_HEADS.include?(head(c))) } || kept.length
+  kept[0...first] + lets + kept[first..-1]
+end
+
+# Whether the slot named by the string n is a struct, a union or an array.
+def head_type_aggregate?(children, n)
+  s = children.find { |c| head(c) == "slot" && c[1] == n }
+  %w[struct union array].include?(head(unqualified(s[2])))
+end
+
 def sroa_function_form(f)
   begin
+    $sroa_split = $device_module && $sroa_split_objects
     counter = { n: max_id(f) }
     $sroa_fn = unq(f[1])
     children = f.drop(2)
@@ -2720,12 +3599,22 @@ def sroa_function_form(f)
       unroll_list!(children, counter, unroll_escaped_slots(children)) if $pass_unroll && ($unroll_in.nil? || unq(f[1]).include?($unroll_in))
       children = cprop_function(children) if $pass_cprop
       children = fold_unit_index(children, {}) if $pass_fold_unit
+      if $sroa_split
+        aggregates = {}
+        children.each { |c| aggregates["$#{c[1]}"] = c[3].to_i if head(c) == "slot" && %w[struct array].include?(head(unqualified(c[2]))) }
+        children = forward_address_slots(children, aggregates) unless aggregates.empty?
+        children = asm_outputs_to_scalars(children, aggregates, counter) unless aggregates.empty?
+        children = partial_copies_to_words(children, aggregates, counter) unless aggregates.empty?
+        children = value_of_chosen_address(children, counter)
+        children = select_small_indexes(children, counter)
+      end
       cand = sroa_function(children, counter)
       break unless defined_values_ok?(cand)
       new_children = cand
       break if same_text?(cand, before)
     end
     if new_children
+      new_children = forward_byval_copies(new_children) if $device_module
       f.take(2) + new_children
     else
       if $sroa_debug
