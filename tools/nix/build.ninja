@@ -1,14 +1,16 @@
 # Builds build/nfcnix, "nfcxx nix" (docs/notes/nix.md). Run: ninja -C tools/nix
-# CXX and CXXFLAGS come from the environment. Needs the development files of OpenSSL's libcrypto and liblzma.
-# SQLite and zstd are the repository's bundles, built here with the host's compiler (downloads, pinned by hash).
+# CXX and CXXFLAGS come from the environment. Needs the development files of liblzma, and CMake for the first build.
+# SQLite, zstd and libcurl with AWS-LC (TLS and libcrypto) are the repository's bundles, built here with the host's compiler (downloads,
+# pinned by hash).
 ninja_required_version = 1.7
 root = ../..
 builddir = $root/build/nfcnix.o
 sqlite = $root/build/sqlite/gcc
 zstd = $root/build/zstd/gcc
+curl = $root/build/curl
 
 rule cxx
-  command = $${CXX:-g++} $${CXXFLAGS:--std=c++20 -O2 -Wall -Wextra} -isystem $sqlite -isystem $zstd -MD -MF $out.d -c -o $out $in
+  command = $${CXX:-g++} $${CXXFLAGS:--std=c++20 -O2 -Wall -Wextra} -isystem $sqlite -isystem $zstd -isystem $curl/include -MD -MF $out.d -c -o $out $in
   description = CXX $out
   depfile = $out.d
   deps = gcc
@@ -16,12 +18,14 @@ rule bundle
   command = NFCXX_BACKEND=gcc $in
   description = BUNDLE $out
 rule link
-  command = $${CXX:-g++} $${LDFLAGS:-} -o $out.tmp $in -lcrypto -llzma -ldl -pthread && mv -f $out.tmp $out
+  command = $${CXX:-g++} $${LDFLAGS:-} -o $out.tmp $in -llzma -ldl -pthread && mv -f $out.tmp $out
   description = LINK $out
 
 build $sqlite/libsqlite3.a | $sqlite/sqlite3.h: bundle $root/scripts/setup-sqlite.rb
 build $zstd/libzstd.a | $zstd/zstd.h: bundle $root/scripts/setup-zstd.rb
-build $builddir/util.o: cxx util.cpp
+build $curl/libcurl.a $curl/libssl.a $curl/libcrypto.a $curl/libnghttp2.a: bundle $root/scripts/setup-curl.rb
+build $builddir/util.o: cxx util.cpp || $curl/libcrypto.a
+build $builddir/web.o: cxx web.cpp || $curl/libcurl.a
 build $builddir/host.o: cxx host.cpp
 build $builddir/store.o: cxx store.cpp || $sqlite/sqlite3.h
 build $builddir/parser.o: cxx parser.cpp
@@ -58,5 +62,6 @@ build $root/build/nfcnix: link $builddir/util.o $builddir/host.o $builddir/store
   $builddir/fetch.o $builddir/flake.o $builddir/download.o $builddir/registry.o $builddir/build.o $builddir/helper.o $builddir/shell.o $
   $builddir/storecmd.o $builddir/copy.o $builddir/remote.o $builddir/elsewhere.o $builddir/serve.o $builddir/daemon.o $builddir/builders.o $
   $builddir/webcache.o $builddir/search.o $builddir/repl.o $builddir/lineedit.o $
-  $builddir/closure.o $builddir/old.o $builddir/nixstore.o $builddir/nixops.o $builddir/show.o $builddir/env.o $builddir/profile.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a
+  $builddir/closure.o $builddir/old.o $builddir/nixstore.o $builddir/nixops.o $builddir/show.o $builddir/env.o $builddir/profile.o $builddir/main.o $sqlite/libsqlite3.a $zstd/libzstd.a $
+  $builddir/web.o $curl/libcurl.a $curl/libssl.a $curl/libcrypto.a $curl/libnghttp2.a
 default $root/build/nfcnix

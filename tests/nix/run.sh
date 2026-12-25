@@ -184,6 +184,7 @@ git add . && git commit -qm 1
 eq "lock files are stock Nix's" "$(cat $t/locks.expected)" "$(mkdir $tmp/locks; cd $tmp/locks; $t/locks.sh $N 2>&1)"
 eq "registries and lock files are stock Nix's" "$(cat $t/registry.expected)" "$(mkdir $tmp/registry; cd $tmp/registry; $t/registry.sh $N 2>&1)"
 eq "access tokens and netrc" "$(cat $t/tokens.expected)" "$(mkdir $tmp/tokens; cd $tmp/tokens; $t/tokens.sh $N 2>&1)"
+eq "downloads from a server that behaves badly" "$(cat $t/web.expected)" "$(mkdir $tmp/web; cd $tmp/web; $t/web.sh $N 2>&1)"
 # other machines and buckets; what stock Nix does is recorded, and with a nix here it is also the other side
 stock=; [ -z "$(command -v nix)" ] || { [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null && stock=1; }
 sshd=; [ "$(id -u)" != 0 ] || sshd=$(PATH=$PATH:/usr/sbin command -v sshd)

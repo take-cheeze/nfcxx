@@ -17,6 +17,7 @@
 #include <cstring>
 
 #include "helper.hpp"
+#include "web.hpp"
 
 extern char **environ;
 Str storeRoot;
@@ -28,12 +29,55 @@ Str hostPath(const Str &p) { return p == "/nix" || startsWith(p, "/nix/") ? stor
 // --- requests: cwd, argv and environment additions as NUL-ended strings with counts; fds: stdin, stdout, stderr, status ---
 static void put(Str &m, const Str &s) { (m += s) += '\0'; }
 
-static void agentHandle(const Str &msg, int *fds) {
+// the download process, started for its first request; the agent never waits for it
+static int webSock = -1;
+static void agentWeb(int agent, int *fds) {
+  for (int tries = 0; tries < 2; tries++) {
+    if (webSock < 0) {
+      int sv[2];
+      if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) return;
+      pid_t parent = getpid(), pid = fork();
+      if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent) _exit(0);
+        close(agent), close(sv[0]);
+        for (int k = 0; k < 4; k++) close(fds[k]);
+        // the terminal's signals are for the command, which ends this process; and who reads the command's output does not wait for it
+        signal(SIGINT, SIG_IGN), signal(SIGQUIT, SIG_IGN);
+        for (int s : {SIGTERM, SIGHUP, SIGUSR1, SIGUSR2}) signal(s, SIG_DFL);
+        int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+        dup2(null, 0), dup2(null, 1);
+        webServe(sv[1]);
+      }
+      close(sv[1]);
+      if (pid < 0) return (void)close(sv[0]);
+      webSock = sv[0];
+    }
+    char c = 0, ctl[CMSG_SPACE(3 * sizeof(int))] = {};
+    iovec io{&c, 1};
+    msghdr h{};
+    h.msg_iov = &io, h.msg_iovlen = 1, h.msg_control = ctl, h.msg_controllen = sizeof ctl;
+    cmsghdr *m = CMSG_FIRSTHDR(&h);
+    m->cmsg_level = SOL_SOCKET, m->cmsg_type = SCM_RIGHTS, m->cmsg_len = CMSG_LEN(3 * sizeof(int));
+    memcpy(CMSG_DATA(m), fds, 3 * sizeof(int));
+    ssize_t r;
+    while ((r = sendmsg(webSock, &h, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
+    if (r > 0) return;
+    close(webSock), webSock = -1;   // it died: a new one
+  }
+}
+
+static void agentHandle(int agent, const Str &msg, int *fds) {
   Strs f = splitStr(msg, '\0');
   size_t i = 0, n = (size_t)std::stoul(f[i++]);
   Str cwd = f[i++];
   Strs argv(f.begin() + (long)i, f.begin() + (long)(i + n));
   i += n;
+  if (argv[0] == webProgram) {
+    agentWeb(agent, fds);
+    for (int k = 0; k < 4; k++) close(fds[k]);
+    return;
+  }
   pid_t pid = fork();
   if (pid == 0) {
     signal(SIGCHLD, SIG_DFL);
@@ -91,11 +135,12 @@ static void agentHandle(const Str &msg, int *fds) {
     cmsghdr *c = CMSG_FIRSTHDR(&m);
     if (!c || c->cmsg_len != CMSG_LEN(sizeof fds)) continue;
     memcpy(fds, CMSG_DATA(c), sizeof fds);
-    agentHandle(Str(buf.data(), (size_t)n), fds);
+    agentHandle(sock, Str(buf.data(), (size_t)n), fds);
     int w;
     for (pid_t p; (p = waitpid(-1, &w, WNOHANG)) > 0;)   // the finished requests' processes
       if (p == child) st = w, ended = true;
   }
+  if (webSock >= 0) close(webSock);
   while (!ended) {
     pid_t p = waitpid(child, &st, 0);
     if (p == child) break;
@@ -141,6 +186,8 @@ static int readStatus(int fd) {
   close(fd);
   return n == sizeof code ? code : 1;
 }
+
+void webStart(int request, int body, int answers) { close(startHost({webProgram}, {}, request, body, answers)); }
 
 RunResult hostTry(const Strs &argv, const RunOpts &o) {
   RunResult r;
@@ -281,7 +328,7 @@ void enterNamespace(int, char **) {
   if (child < 0) sysErr("fork");
   if (child) {
     close(sv[1]);
-    // the profile's commands come last here: they start this tool again, which should work with the host's curl and git
+    // the profile's commands come last here: they start this tool again, which should work with the host's git
     Str bin = storeRoot + "/bin", path = getEnv("PATH");
     Strs l = splitStr(path, ':');
     if (std::erase(l, bin)) l.push_back(bin), setenv("PATH", joinStr(":", l).c_str(), 1);
