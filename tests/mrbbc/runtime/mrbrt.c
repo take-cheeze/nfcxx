@@ -27115,9 +27115,14 @@ static void method_invoke_kw(MV *ret, const MV *m, const MV *blk, MV *argv, long
     }
     if (c->mbuiltin == METHOD_BY_NAME) {
       MV sym;
+      if (tag_of(&argv[0]) == MRBBC_BLK && strcmp(c->mname, "call") == 0) { /* a_proc.method(:call), of any count */
+        mrbbc_yield(ret, &c->self, argv, argc);
+        return;
+      }
       if (method_kernel_call(ret, c->mname, argv, argc)) return;
       mrbbc_sym(&sym, c->mname);
       if (argc == 0 ? mrbbc_send_zero_dyn(ret, &argv[0], &sym) : argc == 1 && mrbbc_send1_dyn(ret, &argv[0], &sym, &argv[1])) return;
+      if (argc == 2 && send2_dyn(ret, argv, c->mname)) return;
       mrbbc_raise("NotImplementedError", "the call of this builtin's Method is not lowered yet");
     } else if (strcmp(c->mname, "clock_gettime") == 0) {
       sys_clock_gettime(ret, &argv[0], &argv[1]);
@@ -33037,6 +33042,10 @@ static void file_io_define(MClass *file) {
   size_t i;
   if (done[0] == file || done[1] == file) return;
   done[done[0] != NULL] = file;
+  /* a File read whole may never have these set, and the symbol caches keep no name that is not interned: every read of a byte
+   * asks for both */
+  intern("file_fd");
+  intern("file_closed");
   for (i = 0; i < sizeof file_io_methods / sizeof file_io_methods[0]; i++) {
     if (find_def(file->defs, file_io_methods[i].name, &buf) == NULL)
       add_def(&file->defs, file_io_methods[i].name, MRBBC_FILE_IO_ID_BASE + (int)i, file_io_methods[i].min,

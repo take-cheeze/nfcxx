@@ -225,7 +225,8 @@ enum Class : std::uint8_t {
   C_PROXY  // a proxy whose target is not callable (a callable one is C_FUNCTION)
 };
 
-enum : std::uint8_t { P_WRITABLE = 1, P_ENUM = 2, P_CONFIG = 4, P_ACCESSOR = 8, P_ALL = 7 };
+// (P_DATA, not P_ALL: <linux/wait.h> defines that, and Android's headers include it)
+enum : std::uint8_t { P_WRITABLE = 1, P_ENUM = 2, P_CONFIG = 4, P_ACCESSOR = 8, P_DATA = 7 };
 
 struct Prop {
   GcObj* key;  // an atom or a Symbol
@@ -831,7 +832,7 @@ struct StateImpl : Intrinsics {
     const ShapeStep& s = shape_steps[mix(o->shape, key, nullptr) & shape_mask];
     if (s.key != key || s.from != o->shape || !o->shape || o->in_chain || o->index || o->props.n == o->props.cap || o->props.n >= kShapeProps) return false;
     o->shape = s.to;
-    o->props.p[o->props.n++] = Prop{key, P_ALL, v};
+    o->props.p[o->props.n++] = Prop{key, P_DATA, v};
     return true;
   }
   // LOOK_CACHE: where a name is for a receiver of a shape and a prototype: in the receiver (HOLDER null), in an object of its
@@ -956,7 +957,7 @@ struct StateImpl : Intrinsics {
   bool add_named(Object* o, Str* name, Value v);
   Prop* add_prop(Object* o, GcObj* key, Value v, std::uint8_t flags);
   void remove_prop(Object* o, GcObj* key);
-  void set_data(Object* o, Str* key, Value v, std::uint8_t flags = P_ALL);  // define or overwrite, for setup code
+  void set_data(Object* o, Str* key, Value v, std::uint8_t flags = P_DATA);  // define or overwrite, for setup code
   void set_data(Object* o, const char* key, Value v, std::uint8_t flags = P_WRITABLE | P_CONFIG);
   void def_native(Object* o, const char* name, NativeFn fn, int length);
   void def_getter(Object* o, const char* name, NativeFn fn);

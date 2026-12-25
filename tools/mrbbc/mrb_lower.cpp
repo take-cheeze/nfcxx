@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -1351,16 +1352,23 @@ int ty_cls(int id) { return kTyObj + 2 * id + 1; }
 bool ty_is_inst(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 2 == 0; }
 bool ty_is_cls(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 2 == 1; }
 int ty_mod(int id) { return kTyModBase + id; }
-bool ty_is_mod(int k) { return k >= kTyModBase; }
+// TYPE_FLOW's kinds above every other one, inside type_facts_raw and the pools of type_flow_prepare only: nil, a kind that may
+// be nil too (kTyMaybe + the kind), and kTyBot for a value no code reached so far gives (the join's identity).
+constexpr int kTyNil = 1 << 28;
+constexpr int kTyMaybe = 1 << 29;
+constexpr int kTyBot = INT_MIN;
+bool ty_is_mod(int k) { return k >= kTyModBase && k < kTyNil; }
 // An exact instance fact: the value is an instance of exactly this class (Class#new's result while `new` and
 // `allocate` are the program's own nowhere), by its index in g_fact_classes, encoded below zero so no other kind
 // test takes it. Joins downgrade it to the or-subclass instance fact.
 int ty_inst_x(int id) { return -1 - id; }
-bool ty_is_inst_x(int k) { return k < 0; }
+bool ty_is_inst_x(int k) { return k < 0 && k != kTyBot; }
 int inst_x_id(int k) { return -1 - k; }
 // The sites whose fact the program proves (type_class_prepare; empty in module mode and when the program may rebind a
 // constant or a method at run time): a method body's self, a GETCONST's class object.
 std::map<const mrb::Irep *, int> g_self_fact;
+// the last names a SETCONST or a `class A::B` gives a class: a body of one may not be of the class its scope spells
+std::set<std::string> g_const_set_names;
 std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
 // Cross-method pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
 // - g_ivar_pool: (class_fact_id, ivar_name) -> joined TyK when all SETIVs agree and initialize assures it before escape.
@@ -1372,6 +1380,26 @@ std::set<const mrb::Irep *> g_init_ireps;
 std::map<std::string, int> g_const_val_pool;
 std::map<std::string, int> g_unique_ret_fact;
 std::map<std::pair<int, std::string>, int> g_class_ret_fact;
+// TYPE_FLOW (type_flow_prepare, mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the
+// whole program. type_facts_raw reads them; on is false for a program they are not proved for.
+struct TypeFlow {
+  bool on = false;
+  std::map<const mrb::Irep *, std::vector<int>> params;        // a method body -> its required parameters' kinds
+  std::map<const mrb::Irep *, int> block_self;                 // a block of an instance method -> its self
+  std::set<const mrb::Irep *> init;                            // the initialize bodies and their blocks
+  std::map<int, int> ret;                                      // a method number -> its result's kind
+  std::map<std::string, std::map<int, int>> writes;            // an ivar -> (class id -> what its methods store there)
+  std::set<std::string> ivar_none;                             // the ivars that code without a known self stores
+  std::set<std::pair<int, std::string>> assured;               // (class id, ivar): set before any other code sees the object
+  std::vector<std::set<int>> related;                          // a class id -> the ids on its chain, its own and its subclasses'
+  std::set<int> covered;                                       // the classes whose instances the program alone makes and handles
+  std::map<int, int> owner;                                    // an instance method's or accessor's number -> its class id
+  std::map<std::string, bool> bindable;                        // a name -> whether its sends run the program's methods alone
+};
+TypeFlow g_flow;
+bool g_type_flow = true;           // LowerOptions::type_flow
+const char *g_flow_off = nullptr;  // why the program has none (flow_refusal)
+int g_flow_rounds = 0;
 // A nested class a GETMCNST of it proves (type_class_prepare): (base full name, member name) -> the member's full name,
 // when A::M is a program class with an exact chain and M is assigned nowhere (A's own M wins over any ancestor's). A
 // GETMCNST in type_facts threads a cls fact through it from a class or module base fact.
@@ -1422,8 +1450,19 @@ int ty_inst_join(int a, int b) {
   return static_cast<int>(kTyNone);
 }
 
+bool ty_has_nil(int k) { return k >= kTyNil; }
+// k without nil: kTyBot for nil itself
+int ty_strip_nil(int k) { return k >= kTyMaybe ? k - kTyMaybe : k == kTyNil ? kTyBot : k; }
+int ty_maybe(int k) {
+  if (k == kTyNone || ty_has_nil(k)) return k;
+  if (k == kTyBot) return kTyNil;
+  return kTyMaybe + (ty_is_inst_x(k) ? ty_inst(inst_x_id(k)) : k);
+}
 int ty_join(int a, int b) {
   if (a == b) return a;
+  if (a == kTyBot) return b;
+  if (b == kTyBot) return a;
+  if (ty_has_nil(a) || ty_has_nil(b)) return ty_maybe(ty_join(ty_strip_nil(a), ty_strip_nil(b)));
   if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
   // an exact fact meeting anything weaker (or another class) downgrades to the or-subclass instance fact
   const int ai = ty_is_inst_x(a) ? ty_inst(inst_x_id(a)) : a;
@@ -5633,6 +5672,7 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
+#include "mrb_lower_type_flow.hpp"
 #include "mrb_lower_insn.hpp"
 
 // --prune-uncalled (LowerOptions::prune_uncalled): the method bodies whose name nothing can call. A pruned def still
@@ -6104,6 +6144,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
+  g_type_flow = options.type_flow;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -6239,6 +6280,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_pointer_bytes = options.pointer_bytes;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
+  g_type_flow = options.type_flow;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -6287,12 +6329,13 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
+  g_binding = SendBinding{};
+  singleton_walk(module.root, "", false);
   ivar_layout_prepare(sh, module.root);
-  if (options.call_facts) {
-    name_methods(sh);
-    call_facts_prepare(sh, module.root);
-  }
+  name_methods(sh);
+  if (options.call_facts) call_facts_prepare(sh, module.root);
   class_pools_prepare(sh, module.root);
+  type_flow_prepare(sh, module.root, options);
   bool no_complex = false;
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
@@ -7172,6 +7215,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
+  g_type_flow = options.type_flow;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -7244,6 +7288,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_int_inline = named_bodies(sh, options.int_inline_in);
   if (options.call_facts) call_facts_prepare(sh, module.root);
   class_pools_prepare(sh, module.root);
+  type_flow_prepare(sh, module.root, options);
   if (options.trace_reflection) trace_reflection_sites(sh);
   esc_prepare(sh);
   stk_prepare(sh, root);
