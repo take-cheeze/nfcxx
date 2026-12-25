@@ -28768,9 +28768,9 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     core_keep(dst, recv, blk, KEEP_REJECT_BANG);
     return;
   }
-  if (method == MRBBC_I_REJECT_BANG && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
-    /* Array#reject! { |x| ... }: the elements whose block result is falsy stay, in order; the result is the Array, or nil when
-     * nothing was rejected. The kept elements are collected first (rooted), then written back. */
+  if (method == MRBBC_I_REJECT_BANG && tag_of(recv) == MRBBC_ARY && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
+    /* Array#reject! { |x| ... } and reject!(&:name): the elements whose block result is falsy stay, in
+     * order; the result is the Array, or nil when nothing was rejected. The kept elements are collected first (rooted), then written back. */
     MV r3[6];
     MrbbcGCFrame f3;
     long i, n, rejected = 0;
