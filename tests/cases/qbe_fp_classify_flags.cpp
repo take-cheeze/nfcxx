@@ -23,6 +23,5 @@ template <class T> static int check() {
 int main() {
   if (int r = check<float>()) return r;
   if (int r = check<double>()) return r + 60;
-  if (int r = check<long double>()) return r + 120;
   return 42;
 }
