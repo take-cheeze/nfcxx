@@ -1,0 +1,1 @@
+- Compiled Ruby no longer crashes when a reader or writer is called on an instance of a class that inherits from Array, String, Hash or an exception and whose class the type flow proves.
