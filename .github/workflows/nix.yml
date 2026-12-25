@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - "tools/nix/**"
+      - "lib/ast/nix/**"
+      - "tests/nfcast-nix/**"
       - "tests/nix/**"
       - "scripts/nfcxx-nix.rb"
       - "scripts/nfcxx-nix-*"
@@ -33,6 +35,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ninja-build cmake liblzma-dev
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: The interpreter of the language alone, with the sanitizers
+        run: NFCAST_NIX_SANITIZE=1 tests/nfcast-nix/run.sh
       - run: git clone -q --depth 1 --branch 2.34.6 https://github.com/NixOS/nix "$RUNNER_TEMP/nix"
       - run: NIX_SRC=$RUNNER_TEMP/nix NFCXX_NIX_BACKEND=ruby tests/nix/run.sh
 

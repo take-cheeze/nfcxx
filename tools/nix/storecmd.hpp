@@ -11,7 +11,7 @@ struct StoreOpts {
   int sigsNeeded = 0;
   std::optional<uint64_t> max;
   Str show;   // gc: "roots", "live" or "dead" are shown and nothing is deleted
-  Str name, mode, hashType, expectedHash, keyFile, keyName, from, to, outLink;
+  Str name, mode, hashType, expectedHash, keyFile, keyName, from, to, outLink, profile;
   Strs exclude, substituters;   // of search; of copy-sigs
 };
 extern StoreOpts S;
@@ -42,6 +42,13 @@ struct Collected {
 };
 Collected collectFor(Collect what, const StrSet &paths, std::optional<uint64_t> max, int lockFd);
 std::map<Str, Str> collectorRoots(int lockFd);
+void optimisePaths(const Strs &paths);   // the setting auto-optimise-store
+std::map<Str, Strs> signaturesFrom(const Str &uri, const StrSet &paths);   // those that the store at URI has
+extern bool askRootsDaemon;   // the store parameter use-roots-daemon
+StrSet runningRoots();        // what running programs use
+Strs rootsOfDaemon();         // daemon.cpp: what a "store roots-daemon" says of them
+int rootsDaemon();
+void makeRoom(int lockFd);          // the settings min-free and max-free
 extern pid_t collectorClient;   // its arguments do not count as a use of what they name, nor those of the processes above it
 std::pair<uint64_t, size_t> optimiseStore();   // the bytes freed, and the files that were linked
 int copyPeer();   // the other local store's side of a copy

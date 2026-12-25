@@ -1,43 +1,14 @@
-#include "eval.hpp"
+// The evaluator of the Nix language (docs/notes/nfcast-nix.md): a lazy tree walker over resolved variables.
+#include "nfcast_nix_impl.hpp"
 
-#include <sys/mman.h>
 #include <sys/stat.h>
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <unordered_map>
 
-// --- memory ---
-void *allocBytes(size_t n) {
-  static char *cur = nullptr, *end = nullptr;
-  n = (n + 15) & ~(size_t)15;
-  if ((size_t)(end - cur) < n) {
-    size_t chunk = std::max<size_t>(n, (size_t)32 << 20);
-    void *m = mmap(nullptr, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (m == MAP_FAILED) throw Error("out of memory");
-    if (n > ((size_t)8 << 20)) return m;   // a large object leaves the current chunk in use
-    cur = (char *)m, end = cur + chunk;
-  }
-  void *r = cur;
-  cur += n;
-  return r;
-}
-Attrs *allocAttrs(size_t n) { return (Attrs *)allocBytes(sizeof(Attrs) + n * sizeof(Attr)); }
-Env *allocEnv(size_t n) { return (Env *)allocBytes(sizeof(Env) + n * sizeof(Value *)); }
-Value **allocList(size_t n) { return n ? (Value **)allocBytes(n * sizeof(Value *)) : nullptr; }
-
-// --- symbols ---
-static std::vector<const Str *> symNames{new Str()};
-Sym intern(std::string_view s) {
-  static std::unordered_map<std::string_view, Sym> m;
-  auto it = m.find(s);
-  if (it != m.end()) return it->second;
-  auto *p = new Str(s);
-  symNames.push_back(p);
-  return m.emplace(*p, (Sym)symNames.size() - 1).first->second;
-}
-const Str &symName(Sym s) { return *symNames[s]; }
-#define SYM(var, text) static const Sym var = intern(text)
+namespace nfcast::nix {
 
 std::vector<const Attr *> Attrs::sorted() const {
   std::vector<const Attr *> r;
@@ -90,7 +61,7 @@ Str EvalError::full() const {
   Str r = what();
   Str p = posStr(pos);
   if (!p.empty()) r += "\n       at " + p;
-  if (conf.showTrace)
+  if (interp && interp->host.on("show-trace"))
     for (auto &t : trace) r += "\n       … " + t;
   else {
     // the innermost contexts written with addErrorContext and the derivations are what locates a mistake in a package set
@@ -123,6 +94,14 @@ Str typeName(Value &v, bool art) {
 }
 
 // --- binding ---
+void noteScope(Expr *e, StaticEnv *s) {
+  checkStack(interp, e->pos);
+  if (interp->debugging) interp->scopes[e] = s;
+}
+StaticEnv *scopeOf(Expr *e) {
+  auto i = interp->scopes.find(e);
+  return i == interp->scopes.end() ? nullptr : i->second;
+}
 const uint32_t *StaticEnv::find(Sym s) const {
   auto it = std::lower_bound(vars.begin(), vars.end(), s, [](auto &x, Sym y) { return x.first < y; });
   return it != vars.end() && it->first == s ? &it->second : nullptr;
@@ -149,7 +128,7 @@ static Value *lookup(const ExprVar *v, Env *e, bool noEval) {
   if (!v->fromWith) return e->v[v->displ];
   for (ExprWith *w = v->fromWith;;) {
     if (noEval && e->v[0]->tag() <= tBlackhole) return nullptr;
-    if (auto *a = forceAttrs(*e->v[0], w->pos, "the first subexpression of a 'with' expression")->find(v->name)) return a->v;
+    if (auto *a = forceAttrs(*e->v[0], w->pos)->find(v->name)) return a->v;
     if (!w->parent) {
       if (noEval) return nullptr;
       throw EvalError("undefined variable '" + symName(v->name) + "'", v->pos);
@@ -180,6 +159,15 @@ static void bindPath(std::vector<AttrName> &p, StaticEnv *s) {
   for (auto &n : p)
     if (n.e) n.e->bind(s);
 }
+// the attribute that N, whose name is S, is of V. A site mostly sees sets of one form, so it looks first where it was found last
+static const Attr *attrOf(AttrName &n, Sym s, const Value &v) {
+  if (v.tag() != tAttrs) return nullptr;
+  const Attrs &at = *v.at;
+  if (n.at < at.n && at.a[n.at].name == s) return &at.a[n.at];
+  const Attr *a = at.find(s);
+  if (a) n.at = (uint32_t)(a - at.a);
+  return a;
+}
 static Sym nameOf(const AttrName &n, Env *e, Pos p) {
   if (!n.e) return n.sym;
   Value v;
@@ -187,6 +175,7 @@ static Sym nameOf(const AttrName &n, Env *e, Pos p) {
   return intern(forceStr(v, p));
 }
 void ExprSelect::bind(StaticEnv *s) {
+  noteScope(this, s);
   e->bind(s);
   if (def) def->bind(s);
   bindPath(path, s);
@@ -200,7 +189,7 @@ void ExprSelect::eval(Env *env, Value &o) {
     for (auto &x : path) {
       n = nameOf(x, env, pos);
       force(*v, pos);
-      const Attr *a = v->tag() == tAttrs ? v->at->find(n) : nullptr;
+      const Attr *a = attrOf(x, n, *v);
       if (!a) {
         if (def) return def->eval(env, o);
         if (v->tag() != tAttrs) typeErr(*v, "a set", pos);
@@ -217,6 +206,7 @@ void ExprSelect::eval(Env *env, Value &o) {
   o = *v;
 }
 void ExprHasAttr::bind(StaticEnv *s) {
+  noteScope(this, s);
   e->bind(s);
   bindPath(path, s);
 }
@@ -225,7 +215,7 @@ void ExprHasAttr::eval(Env *env, Value &o) {
   e->eval(env, tmp);
   for (auto &x : path) {
     force(*v, pos);
-    const Attr *a = v->tag() == tAttrs ? v->at->find(nameOf(x, env, pos)) : nullptr;
+    const Attr *a = v->tag() == tAttrs ? attrOf(x, nameOf(x, env, pos), *v) : nullptr;
     if (!a) return o.mkBool(false);
     v = a->v;
   }
@@ -239,6 +229,7 @@ void ExprAttrs::bindDefs(StaticEnv *outer, StaticEnv *inner) {
   for (auto &d : dyn) d.name->bind(inner), d.value->bind(inner);
 }
 void ExprAttrs::bind(StaticEnv *s) {
+  noteScope(this, s);
   if (!rec) return bindDefs(s, s);
   auto *n = new StaticEnv;
   n->up = s;
@@ -258,8 +249,7 @@ static Env *recEnv(ExprAttrs *x, Env *env) {
   n->up = env;
   Env *f = x->fromEnv(n);
   // __overrides replaces slots after this: "y = x" may not take the value of x's slot now
-  static const Sym sOverrides = intern("__overrides");
-  bool late = x->rec && x->attrs.count(sOverrides);
+  bool late = x->rec && x->attrs.count(kOverrides);
   for (auto &[k, d] : x->attrs) {
     Env *in = d.kind == ExprAttrs::Inherited ? env : d.kind == ExprAttrs::From ? f : n;
     n->v[d.displ] = late ? d.e->Expr::thunk(in) : d.e->thunk(in);
@@ -277,8 +267,7 @@ void ExprAttrs::eval(Env *env, Value &o) {
     Env *f = fromEnv(env);
     for (auto &[k, d] : attrs) r->a[r->n++] = {k, d.pos, d.e->thunk(d.kind == From ? f : env)};
   }
-  static const Sym sOverrides = intern("__overrides");
-  if (const Attr *ov = rec ? r->find(sOverrides) : nullptr) {   // the old way to change a recursive set from inside
+  if (const Attr *ov = rec ? r->find(kOverrides) : nullptr) {   // the old way to change a recursive set from inside
     Attrs *x = forceAttrs(*ov->v, ov->pos);
     std::map<Sym, Attr> m;
     for (uint32_t i = 0; i < r->n; i++) m[r->a[i].name] = r->a[i];
@@ -308,6 +297,7 @@ void ExprAttrs::eval(Env *env, Value &o) {
   o.mkAttrs(r);
 }
 void ExprLet::bind(StaticEnv *s) {
+  noteScope(this, s);
   auto *n = new StaticEnv;
   n->up = s;
   uint32_t i = 0;
@@ -315,13 +305,18 @@ void ExprLet::bind(StaticEnv *s) {
   attrs->bindDefs(s, n);
   body->bind(n);
 }
-void ExprLet::eval(Env *env, Value &o) { body->eval(recEnv(attrs, env), o); }
+void ExprLet::eval(Env *env, Value &o) {
+  Env *in = recEnv(attrs, env);
+  if (interp->debugging) [[unlikely]] return framed(body, in, "while evaluating a 'let' expression", pos, [&] { body->eval(in, o); });
+  body->eval(in, o);
+}
 void ExprList::eval(Env *env, Value &o) {
   Value **l = allocList(e.size());
   for (size_t i = 0; i < e.size(); i++) l[i] = e[i]->thunk(env);
   o.mkList(l, e.size());
 }
 void ExprLambda::bind(StaticEnv *s) {
+  noteScope(this, s);
   auto *n = new StaticEnv;
   n->up = s;
   uint32_t d = 0;
@@ -333,6 +328,7 @@ void ExprLambda::bind(StaticEnv *s) {
   body->bind(n);
 }
 void ExprWith::bind(StaticEnv *s) {
+  noteScope(this, s);
   parent = nullptr;
   uint32_t l = 1;
   for (StaticEnv *e = s; e; e = e->up, l++)
@@ -349,6 +345,7 @@ void ExprWith::eval(Env *env, Value &o) {
   Env *n = allocEnv(1);
   n->up = env;
   n->v[0] = attrs->thunk(env);
+  if (interp->debugging) [[unlikely]] return framed(body, n, "while evaluating a 'with' expression", pos, [&] { body->eval(n, o); });
   body->eval(n, o);
 }
 static bool evalBool(Expr *e, Env *env, Pos p) {
@@ -415,7 +412,23 @@ static void arith(Op op, Value &a, Value &b, Value &o, Pos p) {
   o.mkInt(r);
 }
 void evalArith(int op, Value &a, Value &b, Value &o, Pos p) { arith((Op)op, a, b, o, p); }
+static bool intOp(Op op, int64_t x, int64_t y, Value &o) {   // false: OP is none of these, or it overflows
+  int64_t i;
+  switch (op) {
+    case oAdd: if (__builtin_add_overflow(x, y, &i)) return false; o.mkInt(i); return true;
+    case oSub: if (__builtin_sub_overflow(x, y, &i)) return false; o.mkInt(i); return true;
+    case oMul: if (__builtin_mul_overflow(x, y, &i)) return false; o.mkInt(i); return true;
+    case oEq: o.mkBool(x == y); return true;
+    case oNeq: o.mkBool(x != y); return true;
+    case oLt: o.mkBool(x < y); return true;
+    case oLe: o.mkBool(x <= y); return true;
+    case oGt: o.mkBool(x > y); return true;
+    case oGe: o.mkBool(x >= y); return true;
+    default: return false;
+  }
+}
 void ExprOp::eval(Env *env, Value &o) {
+  checkStack(interp, pos);   // a + b + c is nested, but not where it is parsed
   switch (op) {
     case oNot: return o.mkBool(!evalBool(a, env, pos));
     case oAnd: return o.mkBool(evalBool(a, env, pos) && evalBool(b, env, pos));
@@ -448,6 +461,7 @@ void ExprOp::eval(Env *env, Value &o) {
     return o.mkList(l, x.size() + y.size());
   }
   b->eval(env, y);
+  if (x.tag() == tInt && y.tag() == tInt && intOp(op, x.i, y.i, o)) return;
   switch (op) {
     case oEq: return o.mkBool(eqValues(x, y, pos));
     case oNeq: return o.mkBool(!eqValues(x, y, pos));
@@ -498,21 +512,23 @@ void ExprCall::eval(Env *env, Value &o) {
   f->eval(env, fv);
   Value *small[8], **a = args.size() <= 8 ? small : allocList(args.size());
   for (size_t i = 0; i < args.size(); i++) a[i] = args[i]->thunk(env);
+  if (interp->debugging) [[unlikely]] return framed(this, env, "while calling a function", pos, [&] { callFn(fv, args.size(), a, o, pos); });
   callFn(fv, args.size(), a, o, pos);
 }
 
 // --- calls ---
-static int callDepth = 0;
 volatile sig_atomic_t interrupted = 0;
 struct DepthGuard {
+  State *s = interp;
   explicit DepthGuard(Pos p) {
     if (interrupted) [[unlikely]] throw EvalError("interrupted by the user");
-    if (++callDepth > 10000) {
-      callDepth--;
+    checkStack(s, p);
+    if (++s->callDepth > s->maxDepth) {
+      s->callDepth--;
       throw EvalError("stack overflow; max-call-depth exceeded", p);
     }
   }
-  ~DepthGuard() { callDepth--; }
+  ~DepthGuard() { s->callDepth--; }
 };
 static Str lambdaName(ExprLambda *l) { return l->name ? "'" + symName(l->name) + "'" : "'anonymous lambda'"; }
 static void callLambda(ExprLambda *l, Env *up, Value *arg, Value &o, Pos p) {
@@ -543,14 +559,54 @@ static void callLambda(ExprLambda *l, Env *up, Value *arg, Value &o, Pos p) {
       }
   }
   try {
-    l->body->eval(n, o);
+    if (interp->debugging) [[unlikely]] framed(l->body, n, "while calling " + lambdaName(l), l->pos, [&] { l->body->eval(n, o); });
+    else l->body->eval(n, o);
   } catch (EvalError &x) {
     if (x.trace.size() < 200) x.trace.push_back("while calling " + lambdaName(l) + " at " + posStr(l->pos));
     throw;
   }
 }
+struct Watch {
+  bool trace = false, sample = false;
+  std::vector<Str> stack;
+  std::map<Str, uint64_t> samples;
+  std::chrono::nanoseconds every{0};
+  std::chrono::steady_clock::time_point next;
+};
+void State::watch(bool trace, uint64_t hz) {
+  delete watching;
+  watching = nullptr;
+  if (!trace && !hz) return;
+  watching = new Watch;
+  watching->trace = trace;
+  if (hz) watching->sample = true, watching->every = std::chrono::nanoseconds(1000000000 / hz), watching->next = std::chrono::steady_clock::now() + watching->every;
+}
+std::map<Str, uint64_t> State::samples() const { return watching ? watching->samples : std::map<Str, uint64_t>(); }
+struct CallWatch {   // the call of F at P
+  Watch &w = *interp->watching;
+  Str at;
+  CallWatch(Value &f, Pos p) : at(posStr(p)) {
+    if (w.trace) say("entered");
+    if (!w.sample) return;
+    Value *q = &f;
+    while (q->tag() == tPrimOpApp) q = q->left();
+    if (q->tag() == tPrimOp) at += ":primop " + q->prim()->name;
+    else if (q->tag() == tLambda && q->lambda()->name) at += ":" + symName(q->lambda()->name);
+    w.stack.push_back(at);
+    if (const auto now = std::chrono::steady_clock::now(); now >= w.next) w.samples[joinStr(";", w.stack)]++, w.next = now + w.every;
+  }
+  ~CallWatch() {
+    if (w.trace) say("exited");
+    if (w.sample) w.stack.pop_back();
+  }
+  void say(const char *what) {
+    interp->host.log(Str("function-trace ") + what + " " + at + " at " + std::to_string(std::chrono::system_clock::now().time_since_epoch() / std::chrono::nanoseconds(1)));
+  }
+};
 void callFn(Value &f, size_t n, Value **args, Value &out, Pos p) {
   DepthGuard g(p);
+  std::optional<CallWatch> w;
+  if (interp->watching) [[unlikely]] force(f, p), w.emplace(f, p);
   Value cur = f;
   force(cur, p);
   while (n) {
@@ -562,7 +618,6 @@ void callFn(Value &f, size_t n, Value **args, Value &out, Pos p) {
         break;
       case tPrimOp:
       case tPrimOpApp: {
-        Value *all[8];
         size_t have = 0;
         Value *q = &cur;
         while (q->tag() == tPrimOpApp) have++, q = q->left();
@@ -576,6 +631,7 @@ void callFn(Value &f, size_t n, Value **args, Value &out, Pos p) {
           out = cur;
           return;
         }
+        Value *small[8], **all = ar <= 8 ? small : allocList(ar);
         size_t k = have;
         for (Value *a = &cur; a->tag() == tPrimOpApp; a = a->left()) all[--k] = a->right();
         for (size_t i = have; i < ar; i++) all[i] = args[i - have];
@@ -584,8 +640,7 @@ void callFn(Value &f, size_t n, Value **args, Value &out, Pos p) {
         break;
       }
       case tAttrs: {
-        SYM(sF, "__functor");
-        if (auto *a = cur.at->find(sF)) {
+              if (auto *a = cur.at->find(kFunctor)) {
           Value *self = newValue();
           *self = cur;
           Value *two[2] = {self, args[0]};
@@ -605,6 +660,7 @@ void callFn(Value &f, size_t n, Value **args, Value &out, Pos p) {
 
 // --- forcing ---
 void forceSlow(Value &v, Pos p) {
+  checkStack(interp, p);
   switch (v.tag()) {
     case tThunk: {
       Expr *e = v.expr();
@@ -612,7 +668,8 @@ void forceSlow(Value &v, Pos p) {
       Value save = v;
       v.w = tBlackhole;
       try {
-        e->eval(env, v);
+        if (interp->debugging) [[unlikely]] framed(e, env, "", 0, [&] { e->eval(env, v); });
+        else e->eval(env, v);
       } catch (...) {
         v = save;
         throw;
@@ -638,7 +695,7 @@ void forceSlow(Value &v, Pos p) {
     default: break;
   }
 }
-Attrs *forceAttrs(Value &v, Pos p, const char *) {
+Attrs *forceAttrs(Value &v, Pos p) {
   force(v, p);
   if (v.tag() != tAttrs) typeErr(v, "a set", p);
   return v.at;
@@ -659,8 +716,7 @@ void forceList(Value &v, Pos p) {
 }
 void forceFn(Value &v, Pos p) {
   force(v, p);
-  SYM(sF, "__functor");
-  if (!v.isFn() && !(v.tag() == tAttrs && v.at->find(sF))) typeErr(v, "a function", p);
+  if (!v.isFn() && !(v.tag() == tAttrs && v.at->find(kFunctor))) typeErr(v, "a function", p);
 }
 std::string_view forceStr(Value &v, Pos p) {
   force(v, p);
@@ -697,32 +753,29 @@ void forceDeep(Value &v0) {
 
 // --- coercion ---
 bool isDerivation(Value &v) {
-  SYM(sType, "type");
   if (v.tag() != tAttrs) return false;
-  auto *a = v.at->find(sType);
+  auto *a = v.at->find(kType);
   if (!a) return false;
   force(*a->v, a->pos);
   return a->v->tag() == tString && a->v->sv() == "derivation";
 }
 Str coerceStr(Value &v, CtxSet &ctx, Pos p, bool more, bool copy, bool canon) {
-  SYM(sTS, "__toString");
-  SYM(sOut, "outPath");
   force(v, p);
   switch (v.tag()) {
     case tString: addCtx(ctx, v.s); return Str(v.sv());
     case tPath: {
       if (!copy) return Str(v.sv());
-      Str s = copyToStore(Str(v.sv()));
+      Str s = interp->host.copyPath(Str(v.sv()));
       ctx.insert(s);
       return s;
     }
     case tAttrs: {
-      if (auto *a = v.at->find(sTS)) {
+      if (auto *a = v.at->find(kToString)) {
         Value r;
         callFn(*a->v, v, r, p);
         return coerceStr(r, ctx, p, more, copy, canon);
       }
-      if (auto *a = v.at->find(sOut)) return coerceStr(*a->v, ctx, p, more, copy, canon);
+      if (auto *a = v.at->find(kOutPath)) return coerceStr(*a->v, ctx, p, more, copy, canon);
       break;
     }
     case tInt: if (more) return std::to_string(v.i); break;
@@ -749,33 +802,11 @@ Str coercePath(Value &v, CtxSet &ctx, Pos p) {
   CtxSet c;
   Str s = coerceStr(v, c, p, false, false, true);
   if (s.empty() || s[0] != '/') throw EvalError("string '" + s + "' doesn't represent an absolute path", p);
-  s = realiseCtx(c, s);
+  s = interp->host.realise(c, s);
   ctx.insert(c.begin(), c.end());
   return s;
 }
-void checkAccess(const Str &p) {
-  if (!conf.pure || inStore(p) || p == storeDir || virtualFile(p)) return;
-  throw EvalError("access to absolute path '" + p + "' is forbidden in pure evaluation mode (use '--impure' to override)");
-}
-Str copyToStore(const Str &p) {
-  static std::unordered_map<Str, Str> cache;
-  auto it = cache.find(p);
-  if (it != cache.end()) return it->second;
-  if (endsWith(p, ".drv")) throw EvalError("file names are not allowed to end in '.drv'");
-  Str r;
-  if (auto *f = virtualFile(p)) {
-    TmpDir t;
-    writeFile(t.path + "/x", *f);
-    r = store.addPath(baseName(p), t.path + "/x");
-  } else {
-    checkAccess(p);
-    if (!exists(p)) throw EvalError("path '" + p + "' does not exist");
-    r = store.addPath(baseName(p), p);
-  }
-  return cache[p] = r;
-}
 bool eqValues(Value &a, Value &b, Pos p) {
-  SYM(sOut, "outPath");
   force(a, p), force(b, p);
   if (&a == &b) return true;
   if (a.tag() == tInt && b.tag() == tFloat) return (double)a.i == b.d;
@@ -795,7 +826,7 @@ bool eqValues(Value &a, Value &b, Pos p) {
       return true;
     case tAttrs: {
       if (isDerivation(a) && isDerivation(b)) {
-        auto *x = a.at->find(sOut), *y = b.at->find(sOut);
+        auto *x = a.at->find(kOutPath), *y = b.at->find(kOutPath);
         if (x && y) return eqValues(*x->v, *y->v, p);
       }
       if (a.at->n != b.at->n) return false;
@@ -829,14 +860,14 @@ bool lessValues(Value &a, Value &b, Pos p) {
 // --- files ---
 Str locateFile(const Str &path) {
   Str p = path;
-  for (int i = 0; !virtualFile(p); i++) {
+  for (int i = 0; !interp->host.virtualFile(p); i++) {
     struct stat st;
     if (lstat(p.c_str(), &st) < 0) break;
     if (S_ISLNK(st.st_mode)) {
       if (i > 1000) throw EvalError("too many symbolic links in '" + path + "'");
       Str t = readLink(p);
       p = canonPath(t[0] == '/' ? t : dirName(p) + "/" + t);
-      checkAccess(p);
+      interp->host.checkAccess(p);
       continue;
     }
     if (S_ISDIR(st.st_mode)) p = canonPath(p + "/default.nix");
@@ -844,15 +875,14 @@ Str locateFile(const Str &path) {
   }
   return p;
 }
-static std::unordered_map<Str, Value *> fileCache;
-void forgetFiles() { fileCache.clear(); }
+void forgetFiles() { interp->files.clear(); }
 void evalFile(const Str &path, Value &out) {
-  auto &cache = fileCache;
-  checkAccess(path);
+  auto &cache = interp->files;
+  interp->host.checkAccess(path);
   Str p = locateFile(path);
   auto it = cache.find(p);
   if (it == cache.end()) {
-    auto *v = virtualFile(p);
+    auto *v = interp->host.virtualFile(p);
     if (!v && !exists(p)) throw EvalError("path '" + p + "' does not exist");
     Expr *e = parseNix(v ? *v : readFile(p), p, dirName(p), baseStatic());
     Value *t = newValue();
@@ -860,7 +890,8 @@ void evalFile(const Str &path, Value &out) {
     it = cache.emplace(p, t).first;
   }
   Value *t = it->second;
-  force(*t);
+  if (interp->debugging) [[unlikely]] framed(t->tag() == tThunk ? t->expr() : nullptr, baseEnv(), "while evaluating the file '" + p + "'", 0, [&] { force(*t); });
+  else force(*t);
   out = *t;
 }
 void evalText(const Str &text, const Str &dir, Value &out) { parseNix(text, "", dir, baseStatic())->eval(baseEnv(), out); }
@@ -873,7 +904,7 @@ static bool plainName(const Str &s) {
     if (!isalnum((unsigned char)c) && c != '_' && c != '\'' && c != '-') return false;
   return true;
 }
-static Str quoted(std::string_view s) {
+static Str quotedText(std::string_view s) {
   Str r = "\"";
   for (size_t i = 0; i < s.size(); i++) {
     char c = s[i];
@@ -886,7 +917,7 @@ static Str quoted(std::string_view s) {
   }
   return r + "\"";
 }
-Str printName(const Str &s) { return plainName(s) ? s : quoted(s); }
+Str printName(const Str &s) { return plainName(s) ? s : quotedText(s); }
 static Str printRec(Value &v, int depth, bool drv, std::set<const void *> &seen) {
   switch (v.tag()) {
     case tInt: return std::to_string(v.i);
@@ -897,11 +928,11 @@ static Str printRec(Value &v, int depth, bool drv, std::set<const void *> &seen)
     }
     case tBool: return v.i ? "true" : "false";
     case tNull: return "null";
-    case tString: return quoted(v.sv());
+    case tString: return quotedText(v.sv());
     case tPath: return Str(v.sv());
     case tAttrs: {
       if (drv && isDerivation(v)) {
-        if (auto *a = v.at->find(intern("drvPath"))) {
+        if (auto *a = v.at->find(kDrvPath)) {
           CtxSet c;
           return "«derivation " + coerceStr(*a->v, c, a->pos) + "»";
         }
@@ -952,8 +983,8 @@ Json toJson(Value &v, CtxSet &ctx, Pos p, bool copy) {
       return j;
     }
     case tAttrs: {
-      if (v.at->find(intern("__toString"))) return Json(coerceStr(v, ctx, p, false, copy));
-      if (auto *a = v.at->find(intern("outPath"))) return toJson(*a->v, ctx, a->pos, copy);
+      if (v.at->find(kToString)) return Json(coerceStr(v, ctx, p, false, copy));
+      if (auto *a = v.at->find(kOutPath)) return toJson(*a->v, ctx, a->pos, copy);
       Json j = Json::object();
       for (auto *a : v.at->sorted()) try {
           j.o.emplace(symName(a->name), toJson(*a->v, ctx, a->pos, copy));
@@ -989,3 +1020,5 @@ void jsonToValue(const Json &j, Value &v) {
     }
   }
 }
+
+}  // namespace nfcast::nix

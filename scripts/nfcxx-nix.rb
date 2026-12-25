@@ -1,11 +1,12 @@
-# "nfcxx nix ARGS...": builds build/nfcnix (tools/nix, docs/notes/nix.md) when it is missing or older than its sources, and
+# "nfcxx nix ARGS...": builds build/nfcnix (tools/nix and lib/ast/nix, docs/notes/nix.md) when it is missing or older than its sources, and
 # becomes it; "nfcxx nix-shell ARGS..." is "nfcxx nix nix-shell ARGS...", and so are the other old commands. Loaded by ./nfcxx.
 root = File.expand_path("..", __dir__)
 tool = File.join(root, "build", "nfcnix")
 dir = File.join(root, "tools", "nix")
 stale = lambda do
   built = File.file?(tool) && File.mtime(tool)
-  !built || [*Dir[File.join(dir, "*.{cpp,hpp,ninja}")], *Dir[File.join(__dir__, "setup-{sqlite,zstd,curl}.rb")]].any? { |f| File.mtime(f) > built }
+  !built || [*Dir[File.join(dir, "*.{cpp,hpp,ninja}")], *Dir[File.join(root, "lib/ast/nix/*.{cpp,hpp}")],
+             *Dir[File.join(__dir__, "setup-{sqlite,zstd,curl}.rb")]].any? { |f| File.mtime(f) > built }
 end
 if stale.call
   # one at a time: the others find it built

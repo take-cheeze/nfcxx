@@ -44,7 +44,8 @@ A link named `nix`, `nix-shell`, `nix-build`, `nix-instantiate`, `nix-store`, `n
 - `<nixpkgs>` is what `NIX_PATH` or `-I` says. Without a `NIX_PATH` it is the channel `nixpkgs` of `nix-channel`, else the
   flake registry's `nixpkgs`.
 - It is `develop` underneath: stdenv's setup runs once in a build, whose result is kept, not in each new shell. The environment has the derivation's
-  own `name` and output paths. Files of `passAsFile` are not there.
+  own `name` and output paths. Files of `passAsFile` are not there. When the builder is not a bash, the inputs are built and the shell, the
+  bash of `PATH`, has the derivation's attributes.
 
 ### Scripts
 
@@ -64,7 +65,14 @@ from the script's folder. The program runs in the current folder.
 goes on in the next line; `a = 1; b = 2` gives several names. The line editor is the tool's own (`tools/nix/lineedit.cpp`): Emacs keys, completion
 with Tab (names, attributes, commands, files), search with Control-R, history in `~/.local/share/nix/repl-history`, which stock Nix uses too.
 Control-C stops an evaluation. `:u`, `:sh` and `:i` are the commands `shell`, `develop` and `profile add`, `:doc` of a built-in links to the manual.
-A list or set whose only element fails is shown with the error in it; stock Nix stops there. There is no debugger.
+A list or set whose only element fails is shown with the error in it; stock Nix stops there.
+
+### The debugger
+
+`--debugger`, with any command that evaluates, opens the `repl` where an error is made or `builtins.break` is called, with the names in scope
+there. Its commands are stock Nix's: `:bt` lists the calls, `:st N` goes to one of them, `:env` shows its names, `:s` goes to the next call, `:c`
+goes on and `:q` ends the evaluation. Settings: `ignore-try` (not for errors that `builtins.tryEval` catches), `debugger-on-trace`,
+`debugger-on-warn`. The calls are those of functions, `let`, `with` and files; stock Nix also lists each attribute that is evaluated.
 
 ## How it works
 
@@ -76,8 +84,8 @@ A list or set whose only element fails is shown with the error in it; stock Nix 
   host as it is, with the user's proxy, certificates and Git configuration.
 - **Downloads** are made by one more process outside ("Downloads" below).
 - **A host that has a `/nix/store`** keeps it: programs started by `run`, `shell`, `develop` and `enter` see both.
-- **Evaluator** (`parser.cpp`, `eval.cpp`, `builtins.cpp`): lazy, 16-byte values, variables resolved when parsed, memory never
-  freed (one process, one evaluation).
+- **Evaluator**: nfcast-nix (`lib/ast/nix`, `nfcast-nix.md`), the lazy member of the nfcast family. `builtins.cpp` is its host: the builtins that know
+  the store, the settings, and which files an expression may read.
 - **Flakes** (`scripts/nfcxx-nix-{ref,registry,fetch,git,hg,lock}.rb`, `fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`,
   `hg+...`, `path:`, `tarball+`, `file+`, `http(s)` and registry names; `follows`, relative path inputs, overrides, lock file version 7. A
   GitHub branch is resolved by the commit id in its archive, not by the API: no rate limit, no token. The archives of one flake's inputs
@@ -97,7 +105,7 @@ A list or set whose only element fails is shown with the error in it; stock Nix 
   Ruby runs as a native program compiled by mrbbc when that build is fresh
   (`bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-nix-helper`), else under Ruby, about 20 ms slower for each command;
   `NFCXX_NIX_BACKEND=auto|ruby|mrbbc` picks. Locked inputs that are in the store, and commands without a flake, do not need it.
-- `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read; settings that do not apply are ignored.
+- `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read.
   `config show [NAME] [--json]` prints those that do, with the secrets of `access-tokens` left out (stock Nix shows them); see "Settings".
 
 ## Git
@@ -159,9 +167,9 @@ of links and exit codes are stock Nix's: 100 when a builder failed, 101 when it 
   `urls` there; `mirror://NAME/FILE` uses the list in `<nixpkgs>`, one place after the other (stock Nix tries the first only).
 - `nix-collect-garbage`: `-d`, `--delete-older-than`, `--max-freed`, `--dry-run`.
 - Settings are options of all of them (`--timeout 60`, `--no-keep-outputs`). `timeout`, `max-silent-time` and `max-build-log-size` count in `nix.conf`
-  and for the `nix` commands too, and are sent to `ssh://` builders. `--no-sandbox` has no effect, with a warning; `--restrict-eval` is an error.
+  and for the `nix` commands too, and are sent to `ssh://` builders. `--no-sandbox` has no effect, with a warning.
 - `nix-env`, `nix-channel`: "nix-env and nix-channel".
-- Not there: `nix-build --run-env`.
+- `nix-build --run-env` is `nix-shell`, as in stock Nix.
 
 ## Profiles
 
@@ -274,6 +282,20 @@ libcurl's business: it matches host names, whatever the port.
 - For installables in general: `--stdin`, `--arg-from-file N FILE`, `--arg-from-stdin N`; for JSON `--pretty` and `--no-pretty`;
   `eval --write-to PATH` and `--read-only`; `profile remove|upgrade --regex RE`.
 
+### Programs of other users
+
+The garbage collector finds what running programs use in `/proc`, which shows it all only when it runs as root. Without root it sees no more than the
+command lines of programs outside of its own user namespace, not their mappings and environments. `store roots-daemon`, run by root, tells it the rest: `--store 'local?root=DIR&use-roots-daemon=true'` asks it at `/nix/var/nix/gc-roots-socket/socket` of that store, and is an error
+when nobody answers. The protocol is stock Nix's: each path and a zero byte.
+
+### `--eval-store`
+
+`build --eval-store DIR` evaluates with the store in `DIR`, copies the derivations and their sources to the store of the command and builds there;
+the links name that store. What an evaluation itself has to build is built in `DIR`. `run`, `shell`, `develop` and `print-dev-env` evaluate and copy
+in the same way, and then go on as the same command on the other store: the program sees that store at `/nix`, not `DIR`. Only a content-addressed
+derivation cannot be run like that, as the evaluation does not learn its path. Without it an evaluation always uses the store of this command,
+also when `--store` is another machine: then only what has to be built goes there, which is stock Nix's `--eval-store auto --store ssh-ng://...`.
+
 ### Stores elsewhere
 
 `--store URI` for a store that is not a directory here (`tools/nix/elsewhere.cpp`): another machine (`ssh://`, `ssh-ng://`), a daemon of this host, or
@@ -293,12 +315,32 @@ a binary cache (`file://`, `https://`, `http://`, `s3://`).
 
 ### Settings
 
-Those that `config show` lists have an effect. Besides the usual ones: `timeout`, `max-silent-time` and `max-build-log-size` (a build over
+All of stock Nix's are known (`tools/nix/settings.cpp`), in `nix.conf` and as flags of every command: `--NAME VALUE`, `--NAME` and `--no-NAME` for
+those that are on or off, `--extra-NAME VALUE` for lists. A name that nobody knows is a warning, a value that does not fit an error.
+`config show --json` has the defaults too. Besides the usual ones these have an effect: `timeout`, `max-silent-time` and `max-build-log-size` (a build over
 one of them is stopped, with all that it started), `log-lines`, `secret-key-files` (what is built here is signed), `post-build-hook` (a program of the
 host that gets `DRV_PATH`, `OUT_PATHS` and `NFCXX_NIX_STORE`, so that an `nfcxx nix copy` in it finds the store; its output is shown with `-L` or when it
 fails), `keep-derivations` (on, as in Nix) and `keep-outputs` for the garbage collector, `tarball-ttl`, `connect-timeout`, `download-attempts`,
 `commit-lock-file-summary`, and `bash-prompt`, `bash-prompt-prefix` and `bash-prompt-suffix` for `develop`. A flake's own `nixConfig` may
 set the last four without `--accept-flake-config`. The older names of settings (`build-timeout`, `gc-keep-outputs`, ...) work.
+
+- Evaluation: `restrict-eval` with `allowed-uris` (files only of the search path and the store), `allow-import-from-derivation`,
+  `trace-import-from-derivation`, `eval-system`, `nix-path`, `max-call-depth`, `trace-verbose`, `trace-function-calls`, `abort-on-warn`, the `lint-*`
+  settings, `eval-profiler` with its file and frequency, and those of the debugger.
+- Builds: `repair` as `--repair`, `print-missing`, `keep-build-log`, `sandbox-build-dir`, `sandbox-dev-shm-size`, `build-dir`, `impure-env`,
+  `hashed-mirrors`, `pre-build-hook`, `diff-hook` with `run-diff-hook`, `always-allow-substitutes`, `auto-optimise-store`.
+- `min-free` and `max-free`: garbage is collected when a command that builds starts, not during builds, and only when no other process uses the store.
+- Downloads: `user-agent-suffix`, `stalled-download-timeout`, `download-speed`. Flakes: `use-registries`, `allow-dirty`, `allow-dirty-locks`.
+- Known but without effect, since there is nothing here that they would change: `compress-build-log`, `filter-syscalls`, `use-cgroups`,
+  `auto-allocate-uids`, `fsync-*`, `sync-before-registering`, `narinfo-cache-*`, `eval-cache`, `use-xdg-base-directories`, `plugin-files`,
+  `allowed-users`, `store` in `nix.conf` (use `--store` or `NFCXX_NIX_STORE`).
+
+### Log formats
+
+`--log-format` is `raw`, `bar` or `internal-json`, and `raw-with-logs` or `bar-with-logs` with the lines of builds, as `-L`. `bar`, a line with what
+goes on, is the default of the `nix` commands on a terminal; the old commands print `raw`. `multiline` is `bar`. `internal-json` gives the
+builds, their phases and log lines, copies with how much of them is done, transfers over the network, and messages, as programs like `nom` read
+them. `json-log-path` writes the same to a file.
 
 ## Other machines
 
@@ -405,7 +447,8 @@ As in stock Nix, each needs its feature in `experimental-features` (nix.conf, `N
   turns that off.
 - `build --rebuild` of a content-addressed derivation fails if the second build has other contents; stock Nix says nothing.
 - **`store make-content-addressed [--json]`** copies installables and all they refer to, whose names are then those of their contents, so
-  that another store takes them without signatures. No feature is needed. `--from` and `--to` are errors: use `copy` with the result.
+  that another store takes them without signatures. No feature is needed. `--from` and `--to`
+  take another store or cache; with `--to` the new paths stay in this store too, until garbage is collected.
 - **`__impure = true`**: built anew by each command (once in it), with network access. Only impure and fixed-output derivations may depend on it.
 - **Dynamic derivations**: a build may make a `.drv` (`outputHashMode = "text"`, a name that ends in `.drv`). `builtins.outputOf` gives an output of
   it, `DRV^out^out` names one on the command line, and both nest. `--dry-run` cannot list what is not made yet, and says so.
@@ -440,6 +483,9 @@ realisation ids are stock Nix's, and with `nix` there each builds from the other
 other lock files and `flake clone`. `tokens.sh` shows which secret two servers of its own (`token-server.rb`, TLS) get to see, and looks for
 secrets in the messages, the lock file and the store. `s3.sh` does the same with a server that checks S3 signatures (`s3-server.rb`), and has
 stock Nix read our bucket and us read its.
+`stores.sh` has `--eval-store` (for `run`, `shell` and `develop` too), `copy --profile`, `store make-content-addressed` between stores and the roots daemon.
+`settings.sh` has the settings, log formats, hooks, restricted evaluation and the debugger, whose behaviour was compared with stock Nix by hand;
+`settings.expected` is what this tool prints.
 `web.sh` downloads from a server that breaks off, is busy, sends us around or says nothing (`web-server.rb`).
 `ssh.sh` has an `ssh` of its own that runs the command on this computer with another store, and a real `sshd` when run as root: copies and
 builds with stock Nix as the client and as the server, the choice of the machine for 26 settings as stock Nix made it, and a server that sends wrong answers.
@@ -460,8 +506,8 @@ commands. `env.sh` is for `nix-env`, `nix-channel` and `--profile`; to record wh
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): what "The old commands" names; `copy --profile`; `store roots-daemon`; `flake clone` of a specific commit
-  (stock Nix has none either).
+- **Not implemented** (each is an error): what "The old commands" names; `--eval-store` with a store that is not a directory, or with
+  the old commands; `copy --profile` to a store that is not a directory; `flake clone` of a specific commit (stock Nix has none either).
 - A realisation is not copied to `ssh://` stores, whose protocol has none, with a warning. `ssh-ng://` takes it.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.

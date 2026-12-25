@@ -1,5 +1,6 @@
 // The download process and its clients (web.hpp). Its loop never waits for one transfer: a reader that is slow pauses its own only.
 #include "web.hpp"
+#include "build.hpp"
 
 #include <curl/curl.h>
 #include <fcntl.h>
@@ -55,7 +56,9 @@ struct Unpack {
 struct Settings {
   int connect = 15, attempts = 5, connections = 25;
   bool http2 = true;
-  Str netrc, ca;
+  Str netrc, ca, agent;
+  int stall = 300;            // seconds without a byte
+  uint64_t speed = 0;         // KiB a second of one transfer; 0: no limit
 };
 void put(Pack &p, const WebReq &r) {
   p.put(r.url).put(hostPath(r.output)).put(hostPath(r.upload)).put(r.post ? 1 : 0).put(r.post.value_or("")).put(r.headers).put(r.user).put(r.sigv4);
@@ -178,9 +181,10 @@ struct Server {
     if (!x.h) return finish(x, CURLE_OUT_OF_MEMORY);
     auto set = [&](CURLoption o, auto v) { curl_easy_setopt(x.h, o, v); };
     set(CURLOPT_PRIVATE, &x), set(CURLOPT_ERRORBUFFER, x.err), set(CURLOPT_NOSIGNAL, 1L), set(CURLOPT_URL, r.url.c_str());
-    set(CURLOPT_USERAGENT, "nfcxx-nix"), set(CURLOPT_PROTOCOLS_STR, "http,https,ftp,file"), set(CURLOPT_REDIR_PROTOCOLS_STR, "http,https,ftp");
+    set(CURLOPT_USERAGENT, ("nfcxx-nix" + (s.agent.empty() ? "" : " " + s.agent)).c_str()), set(CURLOPT_PROTOCOLS_STR, "http,https,ftp,file"), set(CURLOPT_REDIR_PROTOCOLS_STR, "http,https,ftp");
     set(CURLOPT_HTTP_VERSION, (long)(s.http2 ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1)), set(CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
-    set(CURLOPT_CONNECTTIMEOUT, (long)s.connect), set(CURLOPT_LOW_SPEED_LIMIT, 1L), set(CURLOPT_LOW_SPEED_TIME, (long)r.stall);
+    set(CURLOPT_CONNECTTIMEOUT, (long)s.connect), set(CURLOPT_LOW_SPEED_LIMIT, 1L), set(CURLOPT_LOW_SPEED_TIME, (long)(r.stall ? r.stall : s.stall));
+    if (s.speed) set(CURLOPT_MAX_RECV_SPEED_LARGE, (curl_off_t)std::min<uint64_t>(s.speed, INT64_MAX >> 10) << 10);
     set(CURLOPT_FAILONERROR, (long)r.fail), set(CURLOPT_FOLLOWLOCATION, (long)(r.redirects > 0 || r.atRedirects)), set(CURLOPT_MAXREDIRS, (long)r.redirects);
     set(CURLOPT_WRITEFUNCTION, onBody), set(CURLOPT_WRITEDATA, &x), set(CURLOPT_BUFFERSIZE, 256L * 1024);
     if (!s.ca.empty()) set(CURLOPT_CAINFO, s.ca.c_str());
@@ -281,6 +285,7 @@ struct Server {
       else fcntl(b->body, F_SETFL, O_NONBLOCK), fcntl(b->body, F_SETPIPE_SZ, 1 << 20);
       Settings &s = b->s;
       s.connect = (int)u.num(), s.attempts = (int)u.num(), s.connections = (int)u.num(), s.http2 = u.num(), s.netrc = u.str(), s.ca = u.str();
+      s.agent = u.str(), s.stall = (int)u.num(), s.speed = u.num();
       for (uint64_t i = u.num(); i; i--) {
         b->all.push_back(std::make_unique<Xfer>());
         b->all.back()->r = getReq(u), b->all.back()->batch = b.get();
@@ -358,8 +363,11 @@ struct Server {
 // asks for REQS; the answers come on the pipe that this gives, the body of the one request on BODY
 int ask(const std::vector<WebReq> &reqs, int body) {
   Pack p;
+  for (unsigned char c : conf.text("user-agent-suffix"))
+    if (c < 32) throw Error("invalid character in 'user-agent-suffix'");
   p.put(body >= 0).put((uint64_t)conf.connectTimeout).put((uint64_t)conf.attempts).put((uint64_t)conf.connections).put(conf.http2);
-  p.put(!conf.netrcFile.empty() && access(conf.netrcFile.c_str(), R_OK) == 0 ? conf.netrcFile : "").put(conf.caFile).put(reqs.size());
+  p.put(!conf.netrcFile.empty() && access(conf.netrcFile.c_str(), R_OK) == 0 ? conf.netrcFile : "").put(conf.caFile);
+  p.put(conf.text("user-agent-suffix")).put(std::min<uint64_t>(conf.num("stalled-download-timeout"), 86400)).put(conf.num("download-speed")).put(reqs.size());
   for (auto &r : reqs) {
     for (auto *s : {&r.url, &r.user})
       for (unsigned char c : *s)
@@ -414,6 +422,10 @@ void webServe(int sock) {
 std::vector<WebAnswer> webRun(const std::vector<WebReq> &reqs) {
   std::vector<WebAnswer> r;
   if (reqs.empty()) return r;
+  std::vector<std::unique_ptr<Watched>> seen;
+  if (watch)
+    for (auto &q : reqs)
+      if (!startsWith(q.url, "file://")) seen.push_back(std::make_unique<Watched>(BuildWatch::transfer, (q.upload.empty() ? "downloading '" : "uploading '") + q.url + "'", Strs{q.url}));
   int fd = ask(reqs, -1);
   Str s = readAll(fd);
   close(fd);
