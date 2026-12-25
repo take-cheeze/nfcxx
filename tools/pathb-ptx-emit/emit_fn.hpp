@@ -179,6 +179,7 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // forward_store records or forgets what a store puts in its slot; known_int is an operand's constant (a literal, or a
   // register known constant that no set changes).
   void forward_store(const Node &s);
+  bool stmt_taken_path(const Node &s);
   bool known_int(const Node &o, long long &k);
   bool slot_taken(const std::string &slot);
   // The state space a pointer register of the body points into: 'S' shared, 'G' global, 'R' global and read-only (a

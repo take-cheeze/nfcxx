@@ -22,6 +22,10 @@
 # or (section ...) definition, one whose name is a word of an inline asm template, and not at all when a template may put a
 # name together (asm_words).
 # The count is the last line of standard output, "internal N".
+# --device: the units are the device IR of .cu files (scripts/pathb-lto-cuda.rb). Without -flto the device code of each unit is
+# a program of its own, so units may define the same function or kernel, strong (a kernel in a header two units include):
+# each keeps its own, internal, under a name of its own (NAME__nfcxx_ltoK). --renames=FILE gets a line "K<tab>NAME<tab>NEW" for
+# each renamed function. The passes over virtual calls and constant parameters do not run (a kernel has no call to look at).
 # A unit is left out when: its layout line differs from the first unit's; it has a top-level form this script does not know;
 # an (abi-type) of its own differs from a merged unit's of the same name; it needs a rename of a name that an
 # inline asm template spells (or may spell: asm_words), or the name belongs to an alias or an x87 thunk.
@@ -216,8 +220,25 @@ module PathbLtoMerge
     form.linkage == :static && (form.head == "function" || form.head == "global" || form.head == "data")
   end
 
+  # --device: the strong functions and objects that several units define are internal to each
+  def own_duplicates(units)
+    count = Hash.new(0)
+    strong = ->(f) { f.linkage == :strong && !f.decl && (f.head == "function" || f.head == "global") }
+    units.each { |u| u.forms.select(&strong).map(&:name).uniq.each { |n| count[n] += 1 } unless u.why }
+    units.each do |u|
+      next if u.why
+      u.forms.each do |f|
+        next unless strong.(f) && count[f.name] > 1
+        made = internal_text(f)
+        next unless made   # (the merge then reports two strong definitions)
+        f.text = made
+        f.linkage = :static
+      end
+    end
+  end
+
   # Decide which units join and which internal names each renames. Returns the joined units.
-  def plan(units)
+  def plan(units, suffix = ".lto")
     joined = units.reject(&:why)
     loop do
       break if joined.size < 2
@@ -238,7 +259,7 @@ module PathbLtoMerge
             elsif f.head == "asm-decl"
               u.why = "a file-scope asm block that names an internal symbol" if u.forms.any? { |d| internal?(d) && f.extra.include?(d.name) }
             elsif internal?(f) && mentions[f.name] > 1
-              u.renames[f.name] = "#{f.name[0...-1]}.lto#{u.index}\""
+              u.renames[f.name] = "#{f.name[0...-1]}#{suffix}#{u.index}\""
             end
           end
           unless u.renames.empty? || u.why
@@ -292,7 +313,7 @@ module PathbLtoMerge
 
   # The merged module's text, or nil with a message when two units define the same strong symbol.
   # NAMED: nil, or the names that must stay external (--internalize).
-  def merge(joined, named = nil)
+  def merge(joined, named = nil, device = false)
     # the definition kept for each external symbol: [unit index, rank]
     best = {}
     clash = nil
@@ -402,6 +423,7 @@ module PathbLtoMerge
         out << (text.end_with?("\n") ? text : "#{text}\n")
       end
     end
+    return [out.join, nil, internalized, 0] if device
     PathbLtoDevirt.layout = joined[0].layout
     direct = PathbLtoDevirt.run(out)
     PathbLtoConstParam.run(out)
@@ -425,6 +447,8 @@ module PathbLtoMerge
     out = nil
     named_file = nil
     units_file = nil
+    renames_file = nil
+    device = false
     files = []
     args = argv.dup
     until args.empty?
@@ -432,6 +456,8 @@ module PathbLtoMerge
       case a
       when "-o" then out = args.shift
       when "--report" then nil
+      when "--device" then device = true
+      when /\A--renames=/ then renames_file = a.delete_prefix("--renames=")
       when /\A--internalize=/ then named_file = a.delete_prefix("--internalize=")
       when /\A--units=/ then units_file = a.delete_prefix("--units=")
       when /\A-/ then (warn("pathb-lto-merge: unknown option #{a}"); return 2)
@@ -448,7 +474,8 @@ module PathbLtoMerge
       return 2
     end
     units = files.each_with_index.map { |f, i| parse_unit(f, i) }
-    joined = plan(units)
+    own_duplicates(units) if device
+    joined = device ? plan(units, "__nfcxx_lto") : plan(units)
     named = nil
     if named_file
       unless File.file?(named_file)
@@ -458,7 +485,7 @@ module PathbLtoMerge
       named = {}
       File.foreach(named_file, chomp: true) { |l| named[l] = true unless l.empty? }
     end
-    text, clash, count, direct = joined.size >= 2 ? merge(joined, named) : [nil, nil, 0]
+    text, clash, count, direct = joined.size >= 2 ? merge(joined, named, device) : [nil, nil, 0]
     units.each do |u|
       if u.why then puts "left #{u.path}: #{u.why}"
       elsif text then puts "merged #{u.path}"
@@ -472,6 +499,7 @@ module PathbLtoMerge
     # --units=FILE: the unit each function came from ("UNIT<tab>NAME", the name as the merged module has it), for the
     # inliner's budgets (scripts/pathb-ir-opt.rb --unit-budgets). The first unit that has a COMDAT function owns it.
     File.binwrite(units_file, unit_lines(joined)) if units_file
+    File.binwrite(renames_file, joined.flat_map { |u| u.renames.map { |a, b| "#{u.index}\t#{a[1...-1]}\t#{b[1...-1]}\n" } }.join) if renames_file
     0
   end
 end

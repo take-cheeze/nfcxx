@@ -2371,7 +2371,16 @@ void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
   if (is_str(lhs)) mrbbc_str_new_frozen(dst, p, n);
   else mrbbc_str_new(dst, p, n);
 }
-
+void mrbbc_str_new_arg(MV *dst, const char *p, long n, MV *cell, int ary) {
+  if (ary ? !is_ary(dst - 1) : !is_str(dst - 1) || str_of(dst - 1)->sub) {
+    mrbbc_str_new(dst, p, n);
+    return;
+  }
+  if (!is_str(cell)) {
+    mrbbc_str_new_frozen(cell, p, n);
+  }
+  rc_fput(dst, *cell);
+}
 
 void mrbbc_sym(MV *dst, const char *name) { rc_fput(dst, sym_value(intern(name))); }
 
@@ -15611,6 +15620,18 @@ int mrbbc_chr_at(const MV *a) {
 }
 int mrbbc_chr_at0(const MV *s) {
   return is_str(s) && !str_of(s)->sub && str_of(s)->len > 0 ? (unsigned char)str_of(s)->p[0] : -1;
+}
+int mrbbc_chr_enc_at(const MV *a) {
+  const int ch = mrbbc_chr_at(a);
+  return ch < 0 ? -1 : ch | str_of(a)->enc << 8;
+}
+int mrbbc_chr_enc_at0(const MV *s) {
+  const int ch = mrbbc_chr_at0(s);
+  return ch < 0 ? -1 : ch | str_of(s)->enc << 8;
+}
+void mrbbc_chr_make(MV *dst, int ch) {
+  const char b = (char)(ch & 255);
+  rc_fput(dst, new_str_enc((unsigned char)(ch >> 8), &b, 1));
 }
 int mrbbc_chr_include(MV *a, int ch) {
   int hit = 0;
@@ -28962,6 +28983,29 @@ static int join_strs(MV *dst, const MV *recv, const MStr *sep) {
   return 1;
 }
 
+int mrbbc_join_own(MV *a, int sep) {
+  const MAry *x = plain_ary(a + 1);
+  const MStr *g = NULL;
+  MStr *s;
+  long i;
+  if (x == NULL || !append_plain(a)) return 0;
+  s = str_of(a);
+  if (sep) {
+    if (!is_str(a + 2) || str_of(a + 2)->enc != s->enc) return 0;
+    g = str_of(a + 2);
+  }
+  for (i = 0; i < x->len; i++) {
+    const MV *v = &x->items[i];
+    if (tag_of(v) != MRBBC_STR || str_of(v)->sub || str_of(v)->enc != s->enc || str_of(v) == s) return 0;
+  }
+  for (i = 0; i < x->len; i++) {
+    const MStr *o = str_of(&x->items[i]);
+    if (i > 0 && g != NULL) strcat_bytes(s, g->p, g->len, g->enc, 1);
+    strcat_bytes(s, o->p, o->len, o->enc, 1);
+  }
+  return 1;
+}
+
 static void join_value(MV *dst, const MV *recv) {
   Buf buffer = BUF_INIT;
   JoinEnc je = {MRBBC_ENC_USASCII, 0, 0};
@@ -31292,7 +31336,16 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
     return;
   }
   if (strcmp(cls, "Marshal") == 0) {
-    marshal_send(dst, args, argc, name);
+    /* Marshal's own method of the name comes first: a native gem's (mruby-marshal, which takes objects too) or one another
+     * module's Ruby defines, neither of which the lowering sees. Not Object's private load. */
+    MDef buf;
+    const MDef *d = find_sdef_chain(cls_of(recv), name, &buf);
+    if (d != NULL) {
+      MV blk = nil_value();
+      mrbbc_user_call(visible_arity_from(d, NULL, recv, name, argc, 0), dst, argv, &blk, argc);
+    } else {
+      marshal_send(dst, args, argc, name);
+    }
     return;
   }
   mrbbc_gc_enter(&frame, roots, 3);

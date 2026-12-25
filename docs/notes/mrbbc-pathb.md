@@ -2039,6 +2039,33 @@ other receiver or bound the Range is made and the ordinary code runs, so bounds 
 that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
 passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
 
+**Characters kept in a local** (CHR_LOCAL, `ChrLocals`). A scanner's `c = s[i]` is compared on every path and kept on few, so
+"does the String escape" has no useful yes or no. The String is made where it is needed instead. In a function with no catch
+table, for a local that no block reads or sets, an int variable of the function holds the byte and the String's encoding
+(`mrbbc_chr_enc_at`), or -1 when the register holds the local's value (another receiver or index, nil, or a String already
+made). While it holds a byte the register is `true`, which is what a jump on the local asks. The readers that the byte answers
+are CHR_EQ's (`==`, `!=`, `include?`), a jump, and a `case` whose `when`s are all literals. Every other instruction that may read
+the local makes the String first (`chr_make`) and sets the variable to -1, so all later readers share one object, as they would
+have. That is the scheme of the unboxed Float locals. A rule may lower an instruction together with the next ones and read their
+registers early, so the String is also made for the next two instructions of the same straight-line code, up to the one that
+writes the local. A local that nothing compares with one character is left alone.
+The rule needs the liveness of registers, which is computed only for values of a pointer's size (`flt_inline`), so
+it is off for 16-byte values and for 8-byte values on a 32-bit target.
+`case c` reads a copy of the local in a temporary. The copy gets a variable of its own when nothing but `when`s of literals
+reads it (`chr_whens` follows the jumps, and refuses if another value of the register can get there). `when true` is not such
+a literal, as the register of a byte is `true`. The `GETIDX` of `case s[i]` is taken the same way, with no local.
+
+**Joins that are only appended** (JOIN_OWN, `join_own`). `"(" + xs.map { ... }.join(" ") + ")"` and `"(#{xs.join(" ")})"` made
+the joined String to copy it once. When the append right after is the join's only reader, and its left operand is a String that
+nothing else holds (an interpolation's, or OWN_SUM's), `mrbbc_join_own` appends the pieces. It does so for an Array of plain
+Strings in the left operand's encoding. Anything else (an item with a `to_s`, a nested Array) joins as before, with nothing done
+first. The Array of the `map` is still made: an item that is not a String has its `to_s` called after the whole `map` ran.
+
+**Literals that are only an argument** (STR_ARG, `str_arg`). The literal of `s.start_with?("x")` or `xs.join(", ")` was a new
+String per call. The methods in `str_arg`'s table do not keep the argument, give it back or pass it to code of the program when
+the receiver is a String, or an Array for `join`, so for such a receiver `mrbbc_str_new_arg` gives the site's one frozen String. For any
+other receiver it makes a new one (`Array#index` and `count` call the items' `==` with the argument). A method belongs in the table only after reading its runtime code for those three things.
+
 **Strings that are only appended or added** (PIECE, `piece_next` in `lower_irep`). A String that only the next instruction
 reads, to append it or add it, is not made:
 

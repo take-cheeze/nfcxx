@@ -12,6 +12,7 @@
 
 #include "ir.hpp"
 #include "lower_types.hpp"
+#include "module_decls.hpp"
 
 // The PTX ISA version for a target: sm_100 and later need PTX 8.7 (CUDA 12.8); earlier targets keep 8.0.
 static std::string ptx_version_for(const std::string &sm) {
@@ -220,10 +221,9 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
         externs[name] = true;
         continue;
       }
-      // a __constant__ variable of the CUDA rewriter (runtime_variable): .const memory that the host writes
-      if (name.rfind("__nfcxx_cvar_", 0) == 0) {
-        std::optional<ByteInit> bi = byte_const_init(init, name, size);
-        consts[name] = ConstRec{"b8", bi ? bi->body : std::string(), align, size};
+      if (g_device_vars.count(name)) {
+        if (constant_variable(f)) consts[name] = ConstRec{"b8", std::string(), align, size};
+        else globals[name] = GlobalRec{size, align, std::nullopt};
         continue;
       }
       // A constant with a value (a static constexpr data member): the front end folds its uses, so the global is read
@@ -384,13 +384,13 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
   for (const auto &entry : globals.items()) {
     const GlobalRec &g = entry.second;
     std::string init = g.lit ? " = " + *g.lit : "";
-    out += std::string(host_variable(entry.first) ? ".visible " : "") + ".global .align " + i128_text(g.align) + " .b8 " + ptx_sym(entry.first) + "[" + i128_text(g.size) + "]" +
+    out += std::string(g_device_vars.count(entry.first) ? ".visible " : "") + ".global .align " + i128_text(g.align) + " .b8 " + ptx_sym(entry.first) + "[" + i128_text(g.size) + "]" +
            init + ";\n";
   }
   for (const auto &entry : consts.items()) {
     const ConstRec &c = entry.second;
     std::string dims = c.count ? "[" + i128_text(*c.count) + "]" : "";
-    out += std::string(host_variable(entry.first) ? ".visible " : "") + ".const .align " + i128_text(c.align) + " ." + c.ptype +
+    out += std::string(g_device_vars.count(entry.first) ? ".visible " : "") + ".const .align " + i128_text(c.align) + " ." + c.ptype +
            " " + ptx_sym(entry.first) + dims + (c.lit.empty() ? "" : " = ") + c.lit +
            ";\n";
   }
