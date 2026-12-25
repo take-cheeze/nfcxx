@@ -7722,6 +7722,7 @@ struct AryIncState {
 struct Piece {
   enum Op { kNone, kStrcat, kAppend, kChr, kAdd };
   std::size_t at = SIZE_MAX;
+  bool join = false;  // JOIN_OWN: the value of a join, which the operator reads when its pieces were not appended
   std::string done, item;
   std::size_t len = 0;
 };
@@ -7736,6 +7737,19 @@ struct ChrSite {
   std::string var;
   bool zero = false;          // a GETIDX0, of R[src]
   unsigned reg = 0, src = 0;  // the GETIDX's register
+  unsigned local = 0;         // CHR_LOCAL: the value is a MOVE of this local, not a GETIDX's
+};
+// CHR_LOCAL: `c = s[i]` of a local c that no block sees, in a function with no catch table. For a String and an Integer in
+// range no String is made: var[c] holds its byte and encoding (mrbbc_chr_enc_at) and the register true, which is what a jump on
+// it asks. An instruction in `group` is answered by the byte (CHR_EQ, a `when` of a literal, a jump). Any other that may read
+// the local makes the String first, once, and var[c] is then -1, as it is when the register holds the local's value.
+struct ChrLocals {
+  std::map<unsigned, std::string> var;
+  std::map<std::size_t, unsigned> take;  // the index of the GETIDX -> the local the MOVE right after it sets
+  std::set<std::size_t> group;           // the MOVEs of a local that the byte answers
+  // `case c`: the copy of the local that only `when`s of literals read, or the GETIDX of `case s[i]` -> the copy's own variable,
+  // and those `when`s' String literals -> the same one
+  std::map<std::size_t, std::string> subject, when;
 };
 // R[r] (and cmp, unless it is empty) = whether the byte of the site is its literal, or is not (neg)
 void emit_chr_eq(Ctx &c, const ChrSite &s, unsigned r, bool neg, const std::string &cmp) {
