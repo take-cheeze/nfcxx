@@ -71,8 +71,7 @@ measurement). `=pattern` (the 0xFE fill) is not: Path B has no pattern fill, so 
 - the front end reads the unit as EDG's `linux_i686` and freestanding (the host's 64-bit headers are not read: the kernel gives
   `-nostdinc -isystem`): `long`, `unsigned long` and pointers are 4 bytes, `long long` 8 and aligned on 4 in a structure, `va_list`
   is `char *` (`NFCXX_IR_VALIST_PTR`, set by `pathb-dump` for `linux_i686`; the other targets keep the System V tag);
-- `scripts/pathb-ssa-build --target=i386|i386_regparm3 [--m16]` emits the module for QBE's i386 targets (the fork's
-  `3rd/qbe/doc/i386.txt`), whose code `tools/pathb-cg` makes ([pathb-cg.md](pathb-cg.md)); `NFCXX_PATHB_CODEGEN=qbe` leaves it to QBE. The module's layout (`(pointer 4)`) selects `Qbe.ptr32`: pointers are of class `w`,
+- `scripts/pathb-ssa-build --target=i386|i386_regparm3 [--m16]` emits the module for QBE's i386 targets ([docs/il/i386.txt](../il/i386.txt)), whose code `tools/pathb-cg` makes ([pathb-cg.md](pathb-cg.md)). The module's layout (`(pointer 4)`) selects `Qbe.ptr32`: pointers are of class `w`,
   and the IR's `long` and `unsigned_long` are read as `int` and `unsigned_int` (a hex literal is brought into its range as a 32-bit type),
   `long long` stays `l` (QBE does it as pairs of words, its divisions are calls of libgcc's `__divdi3`, ...). An aggregate's
   leaves are spelled with words (`l`, `d` on 4 is not a QBE layout). Structures, arguments, results, `-mregparm=3` and variadic

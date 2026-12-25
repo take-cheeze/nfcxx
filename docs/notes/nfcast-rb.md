@@ -102,8 +102,8 @@ interpreter takes it. Its compiled tier:
   | `fib` | 29 ms | 18 ms | 2.9 ms | 2.3 ms |
   | 300 methods | 8.4 s | 5.0 s | 0.21 s | 0.014 s |
 
-  `qbe` took twice that before `scripts/setup-qbe.sh` built it with `-O2`. Loading `qbe-as`'s object in the host without `ld` (as qbemir
-  does for inline asm) would save at most the last column, about 1 ms of it `ld`'s own work and the rest starting it, so it is not done.
+  `qbe` took twice that before `scripts/setup-qbe.sh` built it with `-O2`. Loading `qbe-as`'s object in the host without `ld` (as `tools/pathb-jit`
+  does) would save at most the last column, about 1 ms of it `ld`'s own work and the rest starting it, so it is not done.
 - **The text between the stages** (IR text, QBE's IL, assembly) costs about a fifth to a quarter of the compile, so a binary form of all
   three saves less than that (it is written and read too). Measured with timers in the emitter and in QBE, ms:
 

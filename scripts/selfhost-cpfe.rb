@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-# Self-hosting step 1: compile EDG's cpfe sources with nfcxx's qbe backend and link them into build/selfhost/cpfe.
+# Self-hosting step 1: compile EDG's cpfe sources with nfcxx's gcc backend and link them into build/selfhost/cpfe.
 #
 # EDG's cmake build (scripts/setup-edg.sh) compiles the 75 front-end sources of cpfe with `g++ -x c++`, so each
 # one is also a C++ input here. Each source is linked into build/selfhost/src/<name>.cpp (a symlink into 3rd/edg/src,
@@ -7,7 +7,7 @@
 # directory as the cmake build. The objects are then linked by ./nfcxx, which adds libnfcxxld.a (scripts/qbe-cc) and
 # EDG's libC.a. mk_errinfo.c is a host tool, not part of cpfe, and is skipped.
 #
-# Needs build/edg (scripts/setup-edg.sh) and build/qbe, build/cproc (scripts/setup-qbe.sh).
+# Needs build/edg (scripts/setup-edg.sh).
 # Output: build/selfhost/cpfe (the link), build/selfhost/obj/*.o, logs in build/selfhost/run/<name>.log.
 # JOBS: parallel compiles (default 4).
 require "fileutils"
@@ -38,10 +38,6 @@ end
 
 unless executable?(File.join(edg, "bin/cpfe"))
   warn "selfhost-cpfe: #{edg}/bin/cpfe missing; run scripts/setup-edg.sh"
-  exit 2
-end
-unless executable?(File.join(root, "build/qbe/qbe"))
-  warn "selfhost-cpfe: QBE missing; run scripts/setup-qbe.sh"
   exit 2
 end
 

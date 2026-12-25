@@ -66,6 +66,7 @@ goes on in the next line; `a = 1; b = 2` gives several names. The line editor is
 with Tab (names, attributes, commands, files), search with Control-R, history in `~/.local/share/nix/repl-history`, which stock Nix uses too.
 Control-C stops an evaluation. `:u`, `:sh` and `:i` are the commands `shell`, `develop` and `profile add`, `:doc` of a built-in links to the manual.
 A list or set whose only element fails is shown with the error in it; stock Nix stops there.
+It is the one command that collects garbage while it runs (`nfcast-nix.md`, "The collector"): what no name refers to is freed.
 
 ### The debugger
 

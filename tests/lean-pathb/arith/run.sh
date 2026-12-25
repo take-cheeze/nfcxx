@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # The proved arithmetic (lean/Arith): polynomials in symbolic sizes, the range of an integer accumulator, the passes of a
-# loop, the places of tensors in memory, chains of reshapes and transposes, equal values of two graphs, and layers whose
-# constants were folded into the weights.
+# loop, the places of tensors in memory, chains of reshapes and transposes, equal values of two graphs, layers whose
+# constants were folded into the weights, and how far apart two networks can be.
 #
 # Lean's kernel checks the proofs. The answers to cases.txt are computed by Lean's own build of the definitions
 # (proved_arith) and by nfcxx's: LeanPathB -> lean_lower -> QBE, and -> C with and without threads, each through both
 # library calls. They must agree. nfcxx's builds do without GMP here, with the runtime's own integers.
 #
-# Exit 77 (skip) when lean, lake, ruby, or QBE is not available.
+# Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-qbe=${QBE:-}
-[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
+# The code generator: QBE=... wins, else tools/pathb-cg.
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
 if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! command -v ruby >/dev/null 2>&1 ||
    [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
-  echo "SKIP tests/lean-pathb/arith: need lean, lake, ruby, and QBE"
+  echo "SKIP tests/lean-pathb/arith: need lean, lake, ruby, and a code generator (scripts/pathb-cg.rb, or QBE=path)"
   exit 77
 fi
 (cd "$root/lean" && lake build Arith LeanPathB proved_arith >/dev/null) || { echo "FAIL: lake build"; exit 1; }
@@ -29,7 +29,8 @@ theorems="add_correct sub_correct mul_correct divide_correct equal_correct nonne
   plan_handover plan_apart arena_bounds View.fold_correct Requant.rnd_spec
   Requant.rnd_unique Requant.fl_float Requant.fl_nearest Requant.fl_even Requant.fl_error Requant.product_error
   Requant.differ_iff Requant.within_one_iff Graph.same_value
-  Affine.near_correct"
+  Affine.near_correct Affine.layer_holds Affine.floorAt_holds Affine.ceilAt_holds Affine.negate_holds
+  Affine.add_holds Affine.join_holds Affine.max_holds Affine.mean_holds Affine.within_holds"
 { echo "import Arith"; for t in $theorems; do echo "#print axioms Nfcxx.Arith.$t"; done; } > "$work/Axioms.lean"
 if ! (cd "$root/lean" && lake env lean "$work/Axioms.lean") > "$work/axioms" 2>&1 ||
    sed 's/propext\|Classical.choice\|Quot.sound//g' "$work/axioms" |

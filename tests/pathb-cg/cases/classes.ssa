@@ -1,0 +1,63 @@
+# skip amd64_win (its longs have 32 bits in C)
+# A temporary with definitions of class w and of class l is a w, which has the low half of the others, also of a parameter and a phi. A value
+# that is defined on some ways only is that value there. Blanks and comments may be anywhere, and a definition may start behind another.
+
+type :pair = align 8 { l,
+	l 1 } export data $two = { l 1 } export function w $both(l %x, w %c) { @start
+	jnz %c, @one, @two    # the low half
+@one
+	%x =w add %x, 1
+	jmp @end
+@two
+	%x =l shl 4294967298, 1
+@end
+	%x =w add %x, 0
+	ret %x
+}
+  export function l $phis(w %n) {
+  @start
+  	%s =l copy 0
+  	jmp @loop
+  @loop
+	%i =l phi @start 4294967297, @loop %k
+	%i =w add %i, 1
+	%w =l extuw %i
+	%k =l or %w, 8589934592
+	%s =l add %s, %w
+	%c =w csltw %i, %n
+	jnz %c, @loop, @end
+  @end
+	ret %s
+  }
+export
+function w $some(w %c) {
+@start
+	jnz %c, @set, @join
+@set
+	%v =w mul %c, 3
+	jmp @join
+@join
+	jnz %c, @yes, @no
+@yes
+	ret %v
+@no
+	ret 0
+} export function l $second(:pair %p) {
+@start
+	%q =l add %p, 8
+	%r =l loadl %q
+	ret %r
+}
+
+# >>> driver
+# int both(long, int); long phis(int); int some(int); struct pair { long a, b; }; long second(struct pair);
+# extern long two;
+# int main(void) {
+#   struct pair p = {5, 1l << 40};
+#   if (both((7l << 32) + 41, 1) != 42 || both(9, 0) != 4) return 1;
+#   if (phis(5) != 2 + 3 + 4 + 5) return 2;
+#   if (some(14) != 42 || some(0) != 0) return 3;
+#   if (second(p) != p.b) return 4;
+#   return two != 1;
+# }
+# <<<

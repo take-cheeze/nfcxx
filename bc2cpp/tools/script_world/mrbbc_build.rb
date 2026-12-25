@@ -7,6 +7,7 @@ require 'shellwords'
 require 'tmpdir'
 require_relative 'mrbbc_runtime_cache'
 require_relative 'reference_ruby'
+require_relative '../../../scripts/pathb-cg'
 
 module ScriptWorldMrbbcBuild
   def self.capture(*args, **options)
@@ -18,7 +19,7 @@ module ScriptWorldMrbbcBuild
 
   ROOT = File.expand_path('../../..', __dir__)
 
-  # the code generator (tools/pathb-cg, or QBE: scripts/mrbbc-codegen says which)
+  # the code generator (tools/pathb-cg, or the one that QBE names)
   CODEGEN = File.join(ROOT, 'scripts/mrbbc-codegen')
 
   def self.ensure_codegen
@@ -26,15 +27,15 @@ module ScriptWorldMrbbcBuild
     CODEGEN
   end
 
-  # what the generator is made of: the script, tools/pathb-cg's sources (which are built when they changed) and, for the functions
-  # that pathb-cg refuses, QBE when it is there
+  # what the generator is made of: the script, and tools/pathb-cg's sources (which are built when they changed) or QBE's file
   def self.codegen_inputs
-    [CODEGEN, File.join(ROOT, 'scripts/pathb-cg.rb'), *Dir[File.join(ROOT, 'tools/pathb-cg/*.{cpp,h}')].sort,
-     *(File.file?(qbe) ? [qbe] : [])]
+    return [CODEGEN, codegen_exe] unless ENV['QBE'].to_s.empty?
+
+    [CODEGEN, File.join(ROOT, 'scripts/pathb-cg.rb'), *PathbCg.sources]
   end
 
-  # the QBE and the mrbbc lowerer a build runs (QBE and BC2CPP_MRBBC_LOWER override them)
-  def self.qbe = ENV.fetch('QBE', File.join(ROOT, 'build/qbe/qbe'))
+  # the code generator's executable and the mrbbc lowerer a build runs (QBE and BC2CPP_MRBBC_LOWER override them)
+  def self.codegen_exe = ENV['QBE'].to_s.empty? ? PathbCg::BIN : ENV['QBE']
   def self.lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(ROOT, 'build/mrbbc/mrbbc_lower'))
 
   # The sources of the lowerer (scripts/setup-mrbbc.sh builds them).

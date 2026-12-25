@@ -48,7 +48,6 @@ The same command also accepts existing `.mrb` files and [bytecode from other fro
 
 ```sh
 scripts/setup-mrbbc.sh
-scripts/setup-qbe.sh
 mkdir -p build/ruby-app
 OUT_DIR=build/ruby-app OUT_SYMBOL=app \
   bundle exec scripts/bc2cpp app.rb > build/ruby-app/app.ir
@@ -59,10 +58,9 @@ cc -std=c99 -DMRBBC_VALUE=8 build/ruby-app/app.s \
 build/ruby-app/app
 ```
 
-`scripts/mrbbc-codegen` makes the assembly of every native build of mrbbc. It takes QBE's place on the command line and runs
-Path B's own code generator, `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)), which it builds when a source changed. QBE gets the
-functions that pathb-cg refuses (none of the suites' programs has one), and everything on a host that pathb-cg does not have, where
-it cannot be built, and with `NFCXX_PATHB_CODEGEN=qbe`. The tier of nfcast-rb still runs QBE itself. Against QBE, the
+`scripts/mrbbc-codegen` makes the assembly of every native build of mrbbc. It runs
+Path B's own code generator, `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)), which it builds when a source changed; `QBE=PATH` is another one with its
+command line. A program that it does not compile is an error. Against QBE, which it replaced, the
 compiled `pathb-ssa`, `pathb-c-emit` and `pathb-qbe-emit` execute 2 to 4% more instructions and take up to 2.5% longer, and
 their code is made in about 60% of the time.
 
@@ -911,7 +909,6 @@ explicitly at compile time. No dynamic require or source rewriting is needed.
 
 ```sh
 scripts/setup-mrbbc.sh
-scripts/setup-qbe.sh
 bundle exec ruby scripts/setup-mrbbc-scripts.rb
 scripts/nfcxx-state-records inputs a.cpp b.cpp $'\x1e' > state.bin
 NFCXX_STATE_RECORDS_BACKEND=mrbbc bash tests/driver-state-records/run.sh
@@ -920,7 +917,7 @@ bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
 
 This needs the same Onigmo submodule and libuv development package as the hosted runtime above. The setup command
 prints the installed executable, defaults to `build/mrbbc-scripts`, and accepts another output directory as its sole
-argument. `MRBBC_VALUE=8|4|16`, `NFCXX_PATHB_CODEGEN`, `QBE`, `BC2CPP_MRBBC_LOWER`, `CC` and `RT_CFLAGS` select build settings. It installs by
+argument. `MRBBC_VALUE=8|4|16`, `QBE`, `BC2CPP_MRBBC_LOWER`, `CC` and `RT_CFLAGS` select build settings. It installs by
 rename only after a successful build, preserving an existing executable if any stage fails.
 
 The launcher `scripts/nfcxx-state-records` prefers the installed executable when fresh and otherwise runs the Ruby
@@ -1204,11 +1201,9 @@ stderr, status and the files written compared.
 `scripts/setup-mrbbc-scripts.sh` builds every helper of `HELPER_LIST` when the prerequisites are there, and otherwise
 prints one line saying which is missing and succeeds: a code generator (`scripts/mrbbc-codegen`), the Gemfile's gems (`bundle install`:
 bc2cpp needs Prism 1.9.0), libuv's development files (`pkg-config libuv`), a C and a C++ compiler and the
-`3rd/mruby-onig-regexp` submodule. It builds mrbbc_lower (when it is missing or older than `tools/mrbbc`) and Onigmo itself.
-`scripts/setup-qbe.sh`, a step of the README's setup, runs it at its end, so a normal setup gets the helpers; a build that
-fails is reported and the setup still succeeds, because the helpers are optional. `--require` (or
-`NFCXX_SETUP_MRBBC_SCRIPTS_REQUIRE=1`) makes a skip or a failure an error. Under CI (`CI` set) `setup-qbe.sh` leaves them
-out, since most jobs that build QBE do not run the driver; `NFCXX_SETUP_MRBBC_SCRIPTS=1|0` overrides either default.
+`3rd/mruby-onig-regexp` submodule. It builds mrbbc_lower (when it is missing or older than `tools/mrbbc`), Onigmo and the code generator (`tools/pathb-cg`) itself.
+It is a step of the README's setup; a build that fails is reported and the script still succeeds, because the helpers are
+optional. `--require` (or `NFCXX_SETUP_MRBBC_SCRIPTS_REQUIRE=1`) makes a skip or a failure an error.
 
 The driver does not build them itself. A compile would then block on a build that needs gems and tools a
 compile does not, and parallel compiles (make -j) would race to build the same files; a build that failed would be retried by
@@ -1235,19 +1230,18 @@ scripts/nfcxx-sanitize.rb   (then one input per line: repository-relative, or ab
 The inputs are what the build actually read: the helper's sources; every Ruby file the build's Ruby steps loaded (bc2cpp and
 mrbc_rb as the mrbbc backend requires them, `pathb-qbe-emit.rb`, `mrbbc_build.rb`, `scripts/nfcxx-mrbbc.rb` and the setup
 script; `record_features.rb`, loaded with `ruby -r`, lists them at exit); the runtime's C files and headers (`cc -MM`);
-`scripts/mrbbc-codegen`, the sources of `tools/pathb-cg` and the QBE executable; the mrbbc_lower executable (wherever `QBE` and
+`scripts/mrbbc-codegen` and the sources of `tools/pathb-cg` (or the file that `QBE` names); the mrbbc_lower executable (wherever `QBE` and
 `BC2CPP_MRBBC_LOWER` put them); mrbbc_lower's sources; the
 Onigmo archive and header; `Gemfile.lock`. A helper is fresh when it has its stamp and no listed input is newer than it or
-gone. So an edit to a bc2cpp file the build loads, or to `tools/pathb-cg`, a rebuilt QBE or lowerer, or a new `HELPER_LIST` entry (it edits
+gone. So an edit to a bc2cpp file the build loads, or to `tools/pathb-cg`, a rebuilt lowerer, or a new `HELPER_LIST` entry (it edits
 `nfcxx-mrbbc.rb`) makes the helpers stale; an edit to one of the bc2cpp files the mrbbc backend never loads
 does not. The check reads the stamp and stats each listed file; `tests/driver-mrbbc/run.rb` prints the
 cost and requires it under 1 ms.
 
 The digest serves the setup. A helper whose stamp's digest equals the digest of its current settings (`MRBBC_VALUE`, `CC`
-and its version, `RT_CFLAGS`, `NFCXX_PATHB_CODEGEN`, the QBE and lowerer paths, the helper's entry) and of the listed files' current contents is not
+and its version, `RT_CFLAGS`, the code generator and lowerer paths, the helper's entry) and of the listed files' current contents is not
 rebuilt: its time is refreshed, which makes it fresh again. That covers a checkout or a cache restore that leaves the inputs
-newer than the executable with the same bytes, and `setup-qbe.sh`'s rebuild of QBE (the same bytes for the same sources and
-directory). `--check` does only that and fails when a helper would have to be built (it needs no gems); `--force` rebuilds.
+newer than the executable with the same bytes, and a rebuild of the code generator that gives the same bytes. `--check` does only that and fails when a helper would have to be built (it needs no gems); `--force` rebuilds.
 
 `scripts/nfcxx-mrbbc-fresh.sh` is the same rule in bash 3 for the launchers. `tests/driver-mrbbc/run.rb` checks that every
 launcher uses it for its own executable and that it agrees with `NfcxxMrbbc.stamp_fresh?` on a set of cases (no stamp, a

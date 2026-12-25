@@ -1,5 +1,5 @@
 // EXPECT: 0
-// Path B: an address base + i * size in a loop is a pointer induction (QBE's ivsr, 3rd/qbe licm.c): the pointer starts at
+// Path B: an address base + i * size in a loop is a pointer induction (QBE's ivsr, licm.c): the pointer starts at
 // base + i0 * size and advances by size * step per iteration. The probes below cover a constant start, a variable start,
 // a step of 2 over an int array (a shift scale), two bases of different element sizes, a multiply that is also used as a
 // value (no rewrite), and a negative step. The exit code is the number of wrong results; the references walk pointers,

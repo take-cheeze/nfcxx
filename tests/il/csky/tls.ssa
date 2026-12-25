@@ -1,0 +1,117 @@
+# thread-local objects (gcc's emulated TLS), atomics (libatomic calls)
+# and environment arguments
+
+export thread data $qtv = { w 5 }
+export thread data $qtz = align 16 { z 32 }
+export thread data $qts = { b "tls", b 0, h 7, l 1234567890123 }
+data $plain = { w 100 }
+
+export function w $bump() {
+@start
+	%a =w loadw thread $qtv
+	%a =w add %a, 1
+	storew %a, thread $qtv
+	%b =w loadw thread $cy
+	%r =w add %a, %b
+	ret %r
+}
+
+# addresses as values, with offsets, and as arguments among other ones
+export function w $addrs(w %i) {
+@start
+	%p =w copy thread $qtz
+	%q =w add thread $qtz, 4
+	storew %i, %q
+	%r =w call $sum3(w %i, w thread $qts, w %p)
+	%x =w loadw %q
+	%r =w add %r, %x
+	%s2 =w add thread $qts, 2
+	%y =w loadub %s2
+	%r =w add %r, %y
+	ret %r
+}
+
+export function w $phi(w %c) {
+@start
+	jnz %c, @a, @b
+@a
+	jmp @e
+@b
+	jmp @e
+@e
+	%p =w phi @a thread $qtv, @b $plain
+	%v =w loadw %p
+	ret %v
+}
+
+export function w $xadd(w %p, w %v) {
+@start
+	%old =w xadd %p, %v
+	ret %old
+}
+
+export function l $xaddl(w %p, l %v) {
+@start
+	%old =l xadd %p, %v
+	ret %old
+}
+
+export function w $cas(w %p, w %e, w %d) {
+@start
+	%h =w cmpxchg0 %p, %e
+	%old =w cmpxchg1 %h, %d
+	ret %old
+}
+
+function w $inner(env %e, w %a, w %b, w %c, w %d, w %x) {
+@start
+	%v =w loadw %e
+	%r =w add %v, %a
+	%r =w add %r, %b
+	%r =w add %r, %c
+	%r =w add %r, %d
+	%r =w mul %r, %x
+	ret %r
+}
+
+export function w $env(w %p) {
+@start
+	%r =w call $inner(env %p, w 1, w 2, w 3, w 4, w 5)
+	ret %r
+}
+
+# >>> driver
+# #include <string.h>
+# #include "rt.h"
+# int rt_failed(void);
+# __thread int cy = 9;
+# extern __thread int qtv;
+# extern __thread char qtz[32];
+# extern __thread char qts[];
+# int bump(void), addrs(int), phi(int), xadd(int *, int), cas(int *, int, int), env(int *);
+# long long xaddl(long long *, long long);
+# int sum3(int a, char *s, char *z) { return a + (int)strlen(s) + (z == qtz); }
+# /* libatomic's and __sync's, for this single thread */
+# int fa4(int *, int, int) __asm__("__atomic_fetch_add_4");
+# int fa4(int *p, int v, int m) { int o = *p; *p = o + v; return o + (m != 5); }
+# long long fa8(long long *, long long, int) __asm__("__atomic_fetch_add_8");
+# long long fa8(long long *p, long long v, int m) { long long o = *p; *p = o + v; return o + (m != 5); }
+# int cs4(int *, int, int) __asm__("__sync_val_compare_and_swap_4");
+# int cs4(int *p, int e, int d) { int o = *p; if (o == e) *p = d; return o; }
+# #define CHECK(e) rt_check((e), #e, 0, 1)
+# int main(void) {
+# 	CHECK(bump() == 6 + 9); CHECK(bump() == 7 + 9); CHECK(qtv == 7);
+# 	qtv = 40; CHECK(bump() == 41 + 9);
+# 	CHECK(addrs(20) == 20 + 3 + 1 + 20 + 's'); CHECK(*(int *)(qtz + 4) == 20);
+# 	CHECK(phi(1) == 41); CHECK(phi(0) == 100);
+# 	int x = 5; CHECK(xadd(&x, 3) == 5); CHECK(x == 8);
+# 	long long y = 1LL << 40; CHECK(xaddl(&y, 2) == 1LL << 40); CHECK(y == (1LL << 40) + 2);
+# 	CHECK(cas(&x, 8, 11) == 8); CHECK(x == 11); CHECK(cas(&x, 8, 12) == 11); CHECK(x == 11);
+# 	int ev = 100; CHECK(env(&ev) == 110 * 5);
+# 	if (!rt_failed()) rt_puts("done\n");
+# 	return rt_failed() != 0;
+# }
+# <<<
+# >>> output
+# done
+# <<<

@@ -9,7 +9,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd -P)
 src=$(cd "$here/../.." && pwd -P)
-# a copy of the repository without build/ (the goldens are those of a checkout with no QBE)
+# a copy of the repository without build/ (the goldens are those of a checkout where nothing is built)
 root=$(realpath "$(mktemp -d)") || exit 1
 trap 'rm -rf "$root"' EXIT
 repo=$root/repo

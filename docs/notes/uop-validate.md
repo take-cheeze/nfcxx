@@ -13,10 +13,9 @@ Here that becomes four pieces:
 | uopgen's validator | each program `scripts/uopgen` emits, against the scalar program of the same graph | `scripts/uopgen/validate.rb`, `uopgen.rb --validate` |
 | the auditor | random graphs times option sets, through the validator and optionally run against the scalar program | `scripts/uopgen/fuzz.rb` |
 | the Lean checker | the validator's criterion, proved: a reordering that keeps every conflicting pair in order ends in the same state | `lean/NfcxxIR/Poly.lean`, `nfcxx_ir poly` |
-| QBE's vector loop check | each vector loop `qbe -V` builds: no dependence runs backwards within one vector | `3rd/qbe/vec.c` (`chkloop`), `3rd/qbe/tools/test-vecchk.sh` |
+| QBE's vector loop check | each vector loop `qbe -V` builds: no dependence runs backwards within one vector | the fork `take-cheeze/qbe`: `vec.c` (`chkloop`), `tools/test-vecchk.sh`; not in `tools/pathb-cg`, whose loops are checked by running random ones ([pathb-cg.md](pathb-cg.md)) |
 
-Tests: `tests/uop/validate/run.sh` (the validator and the auditor; the Lean checker too when `lean/` is built), and
-`3rd/qbe/tools/test-vecchk.sh`.
+Tests: `tests/uop/validate/run.sh` (the validator and the auditor; the Lean checker too when `lean/` is built).
 
 ## uopgen's validator
 
@@ -155,7 +154,7 @@ Ruby interpreter) is not; in PolCert, that step (extraction) is proved too. Prov
 emitted C, or the IR, in Lean: `NfcxxIR/Semantics.lean` covers Path B's IR, not uopgen's C. Copies are not instances (they are
 seen through the logical locations), so the traces of every option set are pure reorderings.
 
-## QBE's vector loop check (`3rd/qbe/vec.c`, `chkloop`)
+## QBE's vector loop check (the fork's `vec.c`, `chkloop`)
 
 `qbe -V` vectorizes a loop after checking, in `findloop`, that a store and another access of its base are 0 or at least VF
 elements apart. The new check runs after each loop is built. It reads only the vector loop's own instructions, not `findloop`'s
@@ -179,7 +178,7 @@ named with `-R`, but left alone:
 Accesses that do not move with `iv` are the vectorizer's scratch (the iota buffer) and are skipped. The run-time overlap test
 between different bases is not checked, and neither are the straight-line (SLP) vectors.
 
-On `3rd/qbe/test/vec-*.ssa`, 33 loops are vectorized with `-V`: 32 are verified, and one is unverified (`s2store`, a stride-2
+On `tests/il/vec-*.ssa`, 33 loops are vectorized with `-V`: 32 are verified, and one is unverified (`s2store`, a stride-2
 store). With `-Y` (AVX2) it is 34 and 33. `tools/test-vecchk.sh` builds a qbe with `VEC_FAULT`, which drops `findloop`'s distance
 test, and checks that the vector check stops every loop with a dependence inside one vector (`a[i+d] = a[i]` for d = 1..3, and
 `a[i] = a[i+d]` for d = -3..-1). It also checks that the regular build compiles them, by refusing to vectorize them.

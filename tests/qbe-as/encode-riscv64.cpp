@@ -9,6 +9,7 @@ static std::string text(const Op &o, bool distance) {
 	switch (o.k) {
 	case REG: return "x" + std::to_string(o.r);
 	case FREG: return "f" + std::to_string(o.r);
+	case VREG: return "v" + std::to_string(o.r);
 	case IMM: return (distance ? ".+" : "") + std::to_string(o.v);
 	case MEM: return std::to_string(o.v) + "(x" + std::to_string(o.r) + ")";
 	default: return std::string(o.name);
@@ -64,6 +65,34 @@ int main(int argc, char **argv) {
 					o = {x(low ? 8 + same % 8 : pick(32)), x(8 + same % 8), imm(pick(70))};
 				if (control && pick(2))
 					o = {x(pick(32)), pick(2) ? word() : imm(pick(4097)), form == F_CSRI ? imm(pick(33)) : x(pick(32))};
+				if (form >= F_VSET) { // (GNU as warns of what it knows to be reserved, no more)
+					static const char *types[][4] = {{"e32", "m1", "ta", "ma"}, {"e8", "mf8", "tu", "mu"}, {"e16", "mf4", "ta", "mu"}, {"e64", "m8", "tu", "ma"}, {"e32", "mf2", "ta", "ma"}, {"e8", "m4", "ta", "ma"}};
+					const uint8_t size = mnemonic.insn->size;
+					const int d = 1 + pick(15), last = 16 + pick(16);
+					auto source = [&](int f) { return f == F_VV ? v(last) : f == F_VX ? x(pick(32)) : f == F_VF ? qbeas::riscv64::f(pick(32)) : imm(pick(50) - 17); };
+					if (form == F_VSET || form == F_VSETI) {
+						o = {x(pick(32)), form == F_VSET ? x(pick(32)) : imm(pick(33))};
+						for (const char *t : types[pick(6)])
+							o.push_back(name(t));
+					} else if (form == F_VLOAD || form == F_VSTRIDE) {
+						o = {v(d), mem(pick(32))};
+						if (form == F_VSTRIDE)
+							o.push_back(x(pick(32)));
+					} else if (form == F_VUN)
+						o = {v(d), v(last)};
+					else if (form == F_VV0)
+						o = {v(d)};
+					else if (form == F_VMERGE)
+						o = {v(d), v(16 + pick(16)), source(size), v(0)};
+					else if (form == F_VMV)
+						o = {v(d), source(size)};
+					else if (form == F_VXS)
+						o = {size ? f(pick(32)) : x(pick(32)), v(last)};
+					else
+						o = {v(d), v(16 + pick(16)), source(form)};
+					if (form != F_VSET && form != F_VSETI && form != F_VMERGE && form != F_VMV && form != F_VXS && !(size && (form == F_VV || form == F_VUN)) && pick(2))
+						o.push_back(name("v0.t"));
+				}
 				const size_t at = code.size();
 				try {
 					encode(code, mnemonic, o, rvc);

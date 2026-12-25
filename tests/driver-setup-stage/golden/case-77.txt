@@ -2,7 +2,9 @@
 -- status: 2
 -- stdout
 -- stderr
-nfcxx: QBE not built; run scripts/setup-qbe.sh
+pathb-dump: harness not built; run scripts/setup-pathb.sh
+nfcxx: Path B did not build a.cpp (status 2); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)
+pathb-dump: harness not built; run scripts/setup-pathb.sh
 -- eccp
 (none)
 -- files

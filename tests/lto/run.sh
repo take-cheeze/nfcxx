@@ -101,9 +101,9 @@ else bad "merge: the entry thunk of a long double function" "$out $(cat "$tmp/ld
 
 # --- the drivers --------------------------------------------------------------------------------------------------------
 if [ "$(uname -s)" = Darwin ]; then tests/lto/macos.sh || fail=1; exit $fail; fi   # (Mach-O: a script of its own)
-if [ "$(uname -s)" != Linux ] || ! [[ "$(uname -m)" =~ ^(x86_64|aarch64)$ ]] || [ ! -x build/qbe/qbe ] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] ||
+if [ "$(uname -s)" != Linux ] || ! [[ "$(uname -m)" =~ ^(x86_64|aarch64)$ ]] || [ ! -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] ||
    ! command -v objcopy >/dev/null; then
-  echo "skip the driver tests: x86-64 or arm64 Linux with the Path B harness, QBE and objcopy"
+  echo "skip the driver tests: x86-64 or arm64 Linux with the Path B harness and objcopy"
   exit $fail
 fi
 export NFCXX_BACKEND=pathb

@@ -279,6 +279,8 @@ static char *ir_eh_offset(char *base, long long off)
 /* The address a handle names: a stack offset (a variable and an offset), the address of a static (a local static's
    guard), or with RDF_THIS_PARAM_OFFSET an offset from this (a subobject in a constructor). NULL when it is another
    form. Writes nothing when write is 0 (the check before any code is written). */
+static char *ir_omp_allocd_at(a_variable_ptr v);
+static void ir_omp_allocd_unwound(a_variable_ptr v);
 static char *ir_eh_addr_f(a_constant_ptr h, unsigned fl, int write)
 {
   if (h == NULL) return NULL;
@@ -294,13 +296,17 @@ static char *ir_eh_addr_f(a_constant_ptr h, unsigned fl, int write)
     return ir_eh_offset(ir_let("(ptr void)", ir_fmt("(load (ptr void) %s)", ir_eh_thr_slot())), ir_eh_int(h));
   }
   if (h->kind == ck_stack_offset && h->variant.stack_offset.variable != NULL) {
+    char *at;
     if (!write) return "";
+    if ((at = ir_omp_allocd_at(h->variant.stack_offset.variable)) != NULL) return ir_eh_offset(at, (long long)h->variant.stack_offset.offset);
     return ir_eh_offset(ir_var_addr(h->variant.stack_offset.variable, h->variant.stack_offset.variable->type, 0).s,
                         (long long)h->variant.stack_offset.offset);
   }
   if (h->kind == ck_address && h->variant.address.kind == abk_variable && h->variant.address.variant.variable != NULL) {
     a_variable_ptr v = h->variant.address.variant.variable;
+    char *at;
     if (!write) return "";
+    if ((at = ir_omp_allocd_at(v)) != NULL) return ir_eh_offset(at, (long long)h->variant.address.offset);
     return ir_eh_offset(ir_var_addr(v, v->type, 0).s, (long long)h->variant.address.offset);
   }
   return NULL;
@@ -318,6 +324,14 @@ static char *ir_eh_rout_op(a_routine_ptr r)
 static int ir_eh_is_destroy_exc(a_routine_ptr r)
 {
   return r != NULL && r->source_corresp.name != NULL && strcmp(r->source_corresp.name, "__destroy_exception_object") == 0;
+}
+
+/* Is r, a lowered destructor, the one of the class t? */
+static int ir_eh_destroys(a_routine_ptr r, a_type_ptr t)
+{
+  a_param_type_ptr p = r != NULL && skip_typerefs(r->type)->variant.routine.extra_info != NULL ? skip_typerefs(r->type)->variant.routine.extra_info->param_type_list : NULL;
+  a_type_ptr of = p != NULL ? skip_typerefs(p->type) : NULL;
+  return of != NULL && of->kind == tk_pointer && skip_typerefs(of->variant.pointer.type) == skip_typerefs(t);
 }
 
 /* The cleanup of region table entry i (lib_src/throw.c, cleanup()). Returns 0 when it cannot be written. */
@@ -411,6 +425,16 @@ static int ir_eh_cleanup(int i)
   if (flag != NULL) {
     ir_close(2);
     ir_depth = d;
+  }
+  {
+    /* the whole object, not a member of one that is not complete */
+    a_constant_ptr h = a != NULL ? a->handle : (fl & IR_RDF_ARRAY) ? NULL : r->handle;
+    a_variable_ptr v = NULL;
+    if (h != NULL && h->kind == ck_address && h->variant.address.kind == abk_variable && h->variant.address.offset == 0) v = h->variant.address.variant.variable;
+    if (h != NULL && h->kind == ck_stack_offset && h->variant.stack_offset.offset == 0) v = h->variant.stack_offset.variable;
+    if (v != NULL && (a != NULL ? (unsigned long long)a->count * a->elem_size == ir_size_of(v->type)
+                                : ir_eh_destroys(r->rout, v->type)))
+      ir_omp_allocd_unwound(v);
   }
   return 1;
 }

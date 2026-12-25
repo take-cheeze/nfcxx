@@ -1,0 +1,1 @@
+- Path B: `--avx2` (32-byte vectors for loops) is done by the code generator of our own (`tools/pathb-cg -Y`) in place of QBE: integers of 32 and 64 bits, floats and doubles, with index values, choices and reductions, with `vzeroupper` behind each such loop.
