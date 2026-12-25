@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A pre-norm decoder (Qwen3, Llama) on the XDNA2 NPU, from its Hugging Face checkpoint or from its ONNX graph:
+"""A pre-norm decoder (Qwen3, Llama, Gemma 3) on the XDNA2 NPU, from its Hugging Face checkpoint or from its ONNX graph:
 scripts/uopgen/targets/xdna_chain.rb plans the launches (int8 weights, a scale a row), rows_design.py builds and runs them,
 the host does the attention between them (hostops.c).  MODEL is a checkpoint directory (config.json and safetensors), or
 the .onnx file that ONNX Runtime GenAI's exporter makes (onnx-community's), tokenizer.json beside it.
@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 import numpy as np
@@ -45,7 +46,8 @@ class Checkpoint:
         assert rope.get("rope_type", "default") == "default" and rope.get("rope_theta", m.rope_theta) == m.rope_theta, \
             f"rope_parameters {rope}: only the ONNX file has these tables"
         self.L, self.H, self.nh, self.nkv, self.hd, self.vocab = m.L, m.H, m.nh, m.nkv, m.hd, m.vocab
-        self.scale, self.window, self.dir, self.weight = m.hd ** -0.5, 0, Path(path), m.weight
+        self.scale, self.dir, self.weight, self.embed_scale = m.hd ** -0.5, Path(path), m.weight, 1.0
+        self.window, self.rope, self.post = (lambda i: 0), (lambda i: 0), lambda i: {}
         self.spec = self.dir / "config.json"
         self.ln = lambda i, n: m.weight(f"model.layers.{i}.{n}.weight")
         self.w = lambda i, n: self.ln(i, self.NAMES[n])
@@ -54,7 +56,8 @@ class Checkpoint:
         self.qk = lambda i: [np.array(self.ln(i, f"self_attn.{x}_norm")) if m.qk_norm else None for x in "qk"]
         self.head, self.embed = lambda: m.weight(m._head), lambda: m.weight("model.embed_tokens.weight")
 
-    def cos_sin(self, pos):
+    def cos_sin(self, rope, pos):
+        """the rotation tables' rows for the positions; rope(i) is layer i's rope"""
         f = np.outer(pos, self.m.inv_freq)
         return np.cos(f), np.sin(f)
 
@@ -72,23 +75,55 @@ class Onnx:
         init = {t.name: t for t in g.initializer}
         self.path, self.dir, self.spec, a = path, Path(path).parent, Path(path), model
         self.L, self.H, self.nh, self.nkv, self.hd = len(a["layers"]), a["hid"], a["nh"], a["nkv"], a["hd"]
-        self.vocab, self.scale, self.window = a["vocab"], a["scale"], a["window"]
+        self.vocab, self.scale, self.embed_scale = a["vocab"], a["scale"], a["embed_scale"]
         get = lambda n: numpy_helper.to_array(init[n]).astype(np.float32)
         mat = lambda w: get(w["name"]).T if w["t"] else get(w["name"])
         ly = a["layers"]
-        self.w = lambda i, n: mat(ly[i]["mats"][n])
+        self.w = lambda i, n: mat(ly[i]["mats"][n]) if n in ly[i]["mats"] else np.zeros((0, self.H), np.float32)
+        self.window, self.rope = lambda i: ly[i]["window"], lambda i: (ly[i]["cos"], ly[i]["sin"])
+        self.post = lambda i: {n: get(ly[i][n]) for n in ("post_attn", "post_mlp") if ly[i][n]}
         self.norms = lambda i: (get(ly[i]["attn_norm"]), get(ly[i]["mlp_norm"])) if i < self.L else (get(a["final_norm"]), None)
         self.qk = lambda i: [get(ly[i][x]) if ly[i][x] else None for x in ("qn", "kn")]
         self.head, self.embed = lambda: mat(a["head"]), lambda: get(a["embed"])
-        self.cos, self.sin = get(a["cos"]), get(a["sin"])
+        self.tables = {r: tuple(map(get, r)) for r in {self.rope(i) for i in range(self.L)}}
 
-    def cos_sin(self, pos):
-        return self.cos[pos], self.sin[pos]
+    def cos_sin(self, rope, pos):
+        return tuple(t[pos] for t in self.tables[rope])
+
+    def session(self):
+        """onnxruntime on the CPU: the file as it is, but if it clips the stream to fp16's range (Gemma 3's leaves it at the
+        first token: 1e5) a copy in fp32 without the clips, which neither the original model nor the NPU has"""
+        import onnx
+        import onnxruntime as ort
+        from onnx import numpy_helper
+        cpu = {"providers": ["CPUExecutionProvider"]}
+        m = onnx.load(self.path, load_external_data=False)
+        if not any(n.op_type == "Clip" for n in m.graph.node):
+            return ort.InferenceSession(self.path, **cpu)
+        m = onnx.load(self.path)
+        g, half, full = m.graph, onnx.TensorProto.FLOAT16, onnx.TensorProto.FLOAT
+        widen = lambda t: t.CopyFrom(numpy_helper.from_array(numpy_helper.to_array(t).astype(np.float32), t.name))
+        for t in g.initializer:
+            if t.data_type == half:
+                widen(t)
+        for n in g.node:
+            for a in n.attribute:
+                if n.op_type == "Cast" and a.name == "to" and a.i == half:
+                    a.i = full
+                if a.type == onnx.AttributeProto.TENSOR and a.t.data_type == half:
+                    widen(a.t)
+            if n.op_type == "Clip":
+                n.op_type = "Identity"
+                del n.input[1:]
+        for v in [*g.input, *g.output, *g.value_info]:
+            if v.type.tensor_type.elem_type == half:
+                v.type.tensor_type.elem_type = full
+        with tempfile.TemporaryDirectory(dir=self.dir) as d:  # beside the model: as large as two of it
+            onnx.save(m, f"{d}/m.onnx", save_as_external_data=True, location="weights")
+            return ort.InferenceSession(f"{d}/m.onnx", **cpu)
 
     def reference(self, ids):
-        """onnxruntime's logits for the same file, on the CPU"""
-        import onnxruntime as ort
-        s = ort.InferenceSession(self.path, providers=["CPUExecutionProvider"])
+        s = self.session()
         T, feed = len(ids), {}
         for i in s.get_inputs():
             if i.name == "input_ids":
@@ -109,7 +144,7 @@ class Decoder:
         D = self.D = self.pre.D
         t = time.time()
         m = self.m = Onnx(path, D.p["model"]) if path.endswith(".onnx") else Checkpoint(path)
-        assert D.HID == m.H and set(D.KINDS) == {"rfirst", "rmid", "rlast"} and D.p["input"] == m.nh * m.hd, "another model's build"
+        assert D.p["width"] == m.H and set(D.KINDS) == {"rfirst", "rmid", "rlast"} and D.p["input"] >= m.nh * m.hd, "another model's build"
         self.ops, self.NT, self.nb = _hostops(m.hd), D.NT, maxlen // KB + 1
         self.maxlen, self.qkv = maxlen, (m.nh + 2 * m.nkv) * m.hd
         mat = lambda i, *names: quantize(np.concatenate([m.w(i, n) for n in names]), D.BITS)
@@ -119,9 +154,10 @@ class Decoder:
             last = i + 1 == m.L
             mats = {"o": mat(i, "o"), "gu": mat(i, "gate", "up"), "d": mat(i, "down"),
                     **({"head": quantize(m.head(), D.BITS)} if last else {"qkv": mat(i + 1, *"qkv")})}
-            self.wts.append(self.pre.weight("rlast" if last else "rmid", mats, {"mlp": norms[i][1], "next": norms[i + 1][0]}))
+            self.wts.append(self.pre.weight("rlast" if last else "rmid", mats, {"mlp": norms[i][1], "next": norms[i + 1][0], **m.post(i)}))
         print(f"weights packed in {time.time() - t:.1f} s, {sum(w.a.size for w in self.wts) / 1e6:.0f} MB", flush=True)
-        self.table = np.array(m.embed())
+        self.table = np.array(m.embed()) * np.float32(m.embed_scale)
+        assert self.qkv % 16 == 0
         self.qk = [m.qk(i) for i in range(m.L)]
         self.cache = [HostBuf(m.nkv * self.nb * 2 * KB * m.hd // 2) for _ in range(m.L)]  # bf16, two an fp32 word
         g = m.dir / "generation_config.json"
@@ -135,11 +171,13 @@ class Decoder:
         m, D, o, n, NT = self.m, self.D, self.ops, len(toks), self.NT
         assert 0 < n <= NT and self.pos + n <= self.maxlen, "the context is full"
         P, a = lambda x: None if x is None else x.ctypes.data, self.pre.ar[0].a
-        h = np.zeros((NT, m.H), np.float32)
-        h[:n] = self.table[np.asarray(toks)]
+        h = np.zeros((NT, D.HID), np.float32)
+        h[:n, :m.H] = self.table[np.asarray(toks)]
         a[D.A_H:D.A_H + h.size] = h.reshape(NT, -1, 16).transpose(1, 0, 2).reshape(-1)
-        c, s = m.cos_sin(np.arange(self.pos, self.pos + n))
-        cs = np.concatenate([c, c, -s, s], 1).astype(np.float32)
+        cs = {}
+        for r in {m.rope(i) for i in range(m.L)}:
+            c, s = m.cos_sin(r, np.arange(self.pos, self.pos + n))
+            cs[r] = np.concatenate([c, c, -s, s], 1).astype(np.float32)
         zero, one = np.zeros(NT, np.float32), np.ones(max(self.qkv, D.KINDS["rlast"]["output"] // NT), np.float32)
         qkv, att = np.empty((n, self.qkv), np.float32), np.empty((n, m.nh * m.hd), np.uint16)
         name = "rfirst"
@@ -148,7 +186,7 @@ class Decoder:
             if i == m.L:
                 break
             o.finish_rows(P(raw), self.qkv, NT, n, P(zero), P(one), P(qkv), self.qkv)
-            rc = o.attn_rows(P(qkv), n, m.nh, m.nkv, m.hd, self.pos, m.window, P(cs), *map(P, self.qk[i]),
+            rc = o.attn_rows(P(qkv), n, m.nh, m.nkv, m.hd, self.pos, m.window(i), P(cs[m.rope(i)]), *map(P, self.qk[i]),
                              P(self.cache[i].a), self.nb, m.scale, P(att), None, None)
             assert rc == 0, "hostops.c: unsupported attention shape"
             o.stage_blk(P(att), n, NT, m.nh * m.hd, P(a) + D.A_XO * 4)

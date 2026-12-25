@@ -1,5 +1,5 @@
 // Kernels of the fused multi-row chain (rows_design.py): NT (16 or 32) tokens a launch, KC columns a GEMM slice, GA
-// groups of accumulators (-D flags).  A core holds the accumulators of
+// groups of accumulators (-D flags), WIDTH the stream's own width (the rest of GH groups on 32 cores is padding).  A core holds the accumulators of
 // its rows of a matrix, [group][NT tokens][16 rows] fp32, and its 80 rows of the residual stream in the same layout.
 // The GEMMs are bfp16 matrix products (mac_8x8_8x8T, 512 MACs an instruction): int4 codes are exact as mantissas, the
 // bf16 inputs are a hi + lo pair.  A GEMM input comes as [k/8][NT tokens][8 k] bf16.  Each kernel is built alone (-DK_<name>).
@@ -9,10 +9,9 @@
 #define ROWS 16
 #define CODEB (ROWS * KC * BITS / 8)
 #define PIECE 512
-#define HID (GH * ROWS * 32)
 #define GSZ (ROWS * NT)
 #define XP (128 / NT * 2 * 72 / 4)  // fp32 words of a piece's 8 tokens in bfp16, hi and lo
-#define XH (8 * XP)  // of a K slice's
+#define XH (KC / 8 * 2 * 72 / 4)  // of a K slice's
 #ifndef EPS
 #define EPS 1e-6f
 #endif
@@ -63,7 +62,7 @@ void pick_c(const float *__restrict p, float *__restrict m, int32_t off, int32_t
 #endif
 
 #ifdef K_LDXS
-// x piece idx (of 8) of a K slice -> [NT/8 x 8 tokens][KC/8 blocks of 8 tokens x 8 k] bfp16 hi, lo
+// x piece idx (of KC NT / 1024) of a K slice -> [NT/8 x 8 tokens][KC/8 blocks of 8 tokens x 8 k] bfp16 hi, lo
 void ldxs_c(const float *__restrict p, float *__restrict x, int32_t idx) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   alignas(64) static const float I[72] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1,
@@ -147,7 +146,7 @@ void pss_c(const float *__restrict m, float *__restrict o, int32_t off, int32_t 
 void rmsi_c(const float *__restrict p, float *__restrict st, int32_t idx) {
   v16 s = aie::load_v<16>(p);
   for (int i = 16; i < PIECE; i += 16) s = aie::add(s, aie::load_v<16>(p + i));
-  v16 a = aie::add(fmc(s, 1.0f / HID), EPS), y = aie::invsqrt(a);
+  v16 a = aie::add(fmc(s, 1.0f / WIDTH), EPS), y = aie::invsqrt(a);
   for (int k = 0; k < 2; k++) y = fm(y, aie::sub(1.5f, fmc(fm(fm(a, y), y), 0.5f)));
   aie::store_v(st + S_R + idx * 16, y);
 }
@@ -193,8 +192,8 @@ void nxr_c(float *m, const float *st, int32_t g, int32_t gi) {
 }
 #endif
 
-#ifdef K_SILR
-// d = c + a * b in fp32 (fma3), 64 lanes: the multiplier's width.  A call for each step of silr: inlined, they spill
+#ifdef K_MAPR
+// d = c + a * b in fp32 (fma3), 64 lanes: the multiplier's width.  A call for each step of a map: inlined, they spill
 static __attribute__((noinline)) void fma64(float *d, const float *a, const float *b, float c) {
   const aie::vector<bfloat16, 64> one = aie::broadcast<bfloat16, 64>(1.0f);
   af64 x(aie::load_v<64>(a)), y(aie::load_v<64>(b));
@@ -203,46 +202,12 @@ static __attribute__((noinline)) void fma64(float *d, const float *a, const floa
   af64 r(aie::broadcast<float, 64>(c));
   aie::store_v(d, aie::mac(aie::mac(aie::mac(r, xh, yh), xh, yl), xl, yh).to_vector<float>());
 }
-// silu(gate = acc[g]) * (up = acc[g+1]), bf16 [NT tokens][16] at the start of acc[g].  sigmoid(-|x|) = e / (1 + e),
-// e = exp(-|x|) = 2^n p(t), p of degree 5 (fitted on |t| <= ln 2, 5e-6): the result is bf16
-void silr_c(float *acc, int32_t g) {
+#include "maps.h"  // the plan's element-wise functions (scripts/uopgen/targets/xdna_map.rb)
+// function fn of a = acc[g] (and b = acc[g+1]), bf16 [NT tokens][16] at the start of acc[g]
+void mapr_c(float *acc, int32_t g, int32_t fn) {
   aie::set_rounding(aie::rounding_mode::conv_even);
-  static const float c[5] = {0.0426435843f, 0.166809916f, 0.499833494f, 0.999980986f, 1.00000393f};
-  const float *s = acc + g * GSZ;
-  bfloat16 *d = (bfloat16 *)s;
-  alignas(64) float t[64], p[64], n[64], q[64];
-  for (int b = 0; b < NT / 4; b++, s += 64, d += 64) {  // 4 tokens; the output stays behind the input
-    for (int i = 0; i < 64; i += 16) aie::store_v(p + i, aie::broadcast<float, 16>(1.4426950408889634f));
-    fma64(t, s, p, 0.0f);
-    for (int i = 0; i < 64; i += 16) {
-      v16 v = aie::max(aie::sub(aie::zeros<float, 16>(), aie::abs(aie::load_v<16>(t + i))), -126.0f);
-      aie::vector<int32, 16> k = aie::to_fixed<int32>(v, 0);
-      aie::store_v(t + i, aie::sub(v, aie::to_float<float>(k, 0)));
-      aie::store_v(n + i, aie::upshift(aie::add(k, 127), 23).cast_to<float>());
-      aie::store_v(q + i, aie::broadcast<float, 16>(0.6931471805599453f));
-      aie::store_v(p + i, aie::broadcast<float, 16>(0.00819143187f));
-    }
-    fma64(t, t, q, 0.0f);
-    for (int k = 0; k < 5; k++) fma64(p, p, t, c[k]);
-    fma64(p, p, n, 0.0f);  // e
-    for (int i = 0; i < 64; i += 16) {  // 1 / (1 + e) and a Newton step: r (2 - q r)
-      v16 v = aie::add(aie::load_v<16>(p + i), 1.0f);
-      aie::store_v(q + i, v);
-      aie::store_v(t + i, aie::inv(v));
-    }
-    fma64(q, q, t, -2.0f);
-    fma64(q, q, t, 0.0f);  // -r
-    fma64(p, p, q, 0.0f);
-    for (int i = 0; i < 64; i += 16)
-      aie::store_v(p + i, aie::select(aie::load_v<16>(p + i), aie::load_v<16>(q + i), aie::ge(aie::load_v<16>(s + i), 0.0f)));
-    fma64(p, p, s, 0.0f);
-    fma64(p, p, s + GSZ, 0.0f);
-    for (int i = 0; i < 64; i += 16) {
-      a16 a;
-      a.from_vector(aie::sub(aie::zeros<float, 16>(), aie::load_v<16>(p + i)));
-      aie::store_v(d + i, a.to_vector<bfloat16>());
-    }
-  }
+  float *s = acc + g * GSZ;
+  MAP_CALL(fn, s, (bfloat16 *)s)
 }
 #endif
 
