@@ -123,6 +123,7 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   void half_convert(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void half_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void half2_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
+  void half2_lanes(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   std::string ret_bits(const Ty &t) const;
   void label(const std::string &l);
   std::string named_label(const std::string &name);
@@ -191,6 +192,7 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // makes a frame or module address (or a constant offset or copy of one): the IR's (nonnull) of a slot's address that
   // reached the check through a struct's field registers (a lambda's by-reference captures), where addr_nonnull cannot
   // follow it.
+  void forward_halves();
   void drop_frame_null_checks();
   // Merges the traps of the checks (@P trap;) in each run of lines without side effects: the first P starts the run's
   // condition, each later one is or-ed into it, and one @C trap; comes before the line that ends the run (a store, an

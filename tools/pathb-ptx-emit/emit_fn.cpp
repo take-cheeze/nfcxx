@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 #include "tables.inc"
@@ -1145,6 +1147,7 @@ void Fn::compile() {
   if (g_range_fold) fold_ranges(lines, prologue_, kernel ? maxntid_ : 0);
   if (g_device_checks && g_check_prove) prove_checks(lines, prologue_, kernel ? maxntid_ : 0, kernel, [this](const std::string &c) { return fresh(c); });
   if (g_device_checks && g_check_merge) merge_check_traps();
+  forward_halves();
   if (g_dead_frame) drop_dead_frame();
 }
 
@@ -1394,6 +1397,153 @@ void Fn::merge_check_traps() {
   lines = std::move(out);
 }
 
+// A half lives in a 32-bit register between the instructions that use it (canonical, see canon), so an f16 instruction's
+// result is widened and the next one narrows it again; ptxas does not cancel the pair once it went through a few moves, and
+// neither the split and the packing of a half2. Along each straight line of code (from a label to the next) the reader takes
+// the 16-bit register, or the word, that the value came from.
+void Fn::forward_halves() {
+  if (count["h"] == 0) return;
+  struct Fact {
+    char kind;            // 'r': the register's value is src; 'h': the zero extension of src (16 bits); 'w': the word {src, src2};
+    std::string src, src2; // '0', '1': the low or high half of src
+    int v, v2;             // the versions of src and src2 it was made from
+  };
+  std::unordered_map<std::string, Fact> facts;
+  std::unordered_map<std::string, int> version;
+  auto ver = [&](const std::string &r) {
+    auto it = version.find(r);
+    return it == version.end() ? 0 : it->second;
+  };
+  auto fact = [&](const std::string &r) -> const Fact * {
+    auto it = facts.find(r);
+    if (it == facts.end() || ver(it->second.src) != it->second.v) return nullptr;
+    if (!it->second.src2.empty() && ver(it->second.src2) != it->second.v2) return nullptr;
+    return &it->second;
+  };
+  auto root = [&](const std::string &r) {
+    const Fact *f = fact(r);
+    return f && f->kind == 'r' ? f->src : r;
+  };
+  auto def = [&](const std::string &r) {
+    version[r]++;
+    facts.erase(r);
+  };
+  auto note = [&](const std::string &r, char kind, const std::string &src, const std::string &src2 = "") {
+    if (r == src || r == src2) return;
+    facts[r] = Fact{kind, src, src2, ver(src), src2.empty() ? 0 : ver(src2)};
+  };
+  auto trim = [](const std::string &s) {
+    const size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' ');
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+  };
+  auto is_reg = [](const std::string &s, const char *cls) {
+    const size_t n = std::strlen(cls);
+    return s.size() > n + 1 && s[0] == '%' && s.compare(1, n, cls) == 0 &&
+           s.find_first_not_of("0123456789", n + 1) == std::string::npos;
+  };
+  std::vector<std::pair<size_t, std::string>> extra;   // (a line, the line to put after it)
+  for (std::string &l : lines) {
+    const size_t o = l.find_first_not_of(' ');
+    if (o == std::string::npos || l.compare(o, 2, "//") == 0 || l.compare(o, 4, ".loc") == 0) continue;
+    if (l.back() != ';' || l.find(';') != l.size() - 1 || l.find('(') != std::string::npos || l[o] == '{' || l[o] == '.' ||
+        l.find('\n') != std::string::npos) {
+      facts.clear();   // a label, a call, a declaration or text of an asm statement
+      continue;
+    }
+    size_t p = o;
+    const bool pred = l[p] == '@';
+    if (pred) p = l.find_first_not_of(' ', std::min(l.find(' ', p), l.size() - 1));
+    const size_t sp_ = l.find(' ', p);
+    if (sp_ == std::string::npos) continue;   // no operand
+    const std::string op = l.substr(p, sp_ - p);
+    const std::string rest = trim(l.substr(sp_, l.size() - 1 - sp_));
+    const bool group = rest[0] == '{';
+    const size_t cut = group ? rest.find('}') : rest.find(',');
+    const std::string dst = group ? rest.substr(1, cut - 1) : rest.substr(0, cut);
+    size_t c = cut == std::string::npos ? cut : rest.find(',', cut);
+    const std::string src = c == std::string::npos ? "" : trim(rest.substr(c + 1));
+    const std::string ind = l.substr(0, o);
+    if (!pred && !group && is_reg(dst, "r")) {
+      if ((op == "mov.u32" || op == "mov.b32") && is_reg(src, "r")) {
+        const Fact *f = fact(src);
+        const Fact keep = f ? *f : Fact{'r', src, "", ver(src), 0};
+        def(dst);
+        if (keep.src != dst && keep.src2 != dst) facts[dst] = keep;
+        continue;
+      }
+      if (op == "cvt.u32.u16" && is_reg(src, "h")) {
+        def(dst);
+        note(dst, 'h', root(src));
+        continue;
+      }
+      if (op == "mov.b32" && src[0] == '{') {
+        const size_t k = src.find(',');
+        std::string a = trim(src.substr(1, k - 1)), b = trim(src.substr(k + 1, src.size() - k - 2));
+        if (is_reg(a, "h") && is_reg(b, "h")) {
+          a = root(a), b = root(b);
+          const Fact *fa = fact(a), *fb = fact(b);
+          std::string word;
+          if (fa && fb && fa->kind == '0' && fb->kind == '1' && fa->src == fb->src) word = fa->src;
+          def(dst);
+          if (!word.empty() && word != dst) {
+            l = ind + "mov.b32 " + dst + ", " + word + ";";
+            note(dst, 'r', word);
+          } else {
+            l = ind + "mov.b32 " + dst + ", {" + a + ", " + b + "};";
+            note(dst, 'w', a, b);
+          }
+          continue;
+        }
+      }
+    }
+    if (!pred && !group && op == "cvt.u16.u32" && is_reg(dst, "h") && is_reg(src, "r")) {
+      const Fact *f = fact(src);
+      const std::string h = f && f->kind == 'h' && f->src != dst ? f->src : "";
+      def(dst);
+      if (!h.empty()) {
+        l = ind + "mov.u16 " + dst + ", " + h + ";";
+        note(dst, 'r', h);
+      }
+      continue;
+    }
+    if (!pred && group && op == "mov.b32" && is_reg(src, "r")) {
+      const size_t k = dst.find(',');
+      const std::string a = trim(dst.substr(0, k)), b = k == std::string::npos ? "" : trim(dst.substr(k + 1));
+      if (is_reg(a, "h") && is_reg(b, "h")) {
+        const Fact *f = fact(src);
+        const Fact w = f ? *f : Fact{'r', src, "", 0, 0};
+        def(a);
+        def(b);
+        if (w.kind == 'w' && w.src != a && w.src != b && w.src2 != a && w.src2 != b) {
+          l = ind + "mov.u16 " + a + ", " + w.src + ";";
+          extra.emplace_back(&l - lines.data(), ind + "mov.u16 " + b + ", " + w.src2 + ";");
+          note(a, 'r', w.src);
+          note(b, 'r', w.src2);
+        } else {
+          const std::string s = w.kind == 'r' ? w.src : src;
+          note(a, '0', s);
+          note(b, '1', s);
+        }
+        continue;
+      }
+    }
+    // any other instruction writes its first operand (a register, {several}, or p|q)
+    for (size_t i = dst.find('%'); i != std::string::npos; i = dst.find('%', i + 1)) {
+      const size_t e = dst.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_", i + 1);
+      def(dst.substr(i, e == std::string::npos ? e : e - i));
+    }
+  }
+  if (extra.empty()) return;
+  std::vector<std::string> out;
+  out.reserve(lines.size() + extra.size());
+  size_t n = 0;
+  for (size_t i = 0; i < lines.size(); i++) {
+    out.push_back(std::move(lines[i]));
+    for (; n < extra.size() && extra[n].first == i; n++) out.push_back(std::move(extra[n].second));
+  }
+  lines = std::move(out);
+}
+
 void Fn::drop_frame_null_checks() {
   // each 64-bit register => its definitions: 'Y' a frame or module address, 'X' anything else, or the registers it is a
   // copy or constant offset of
@@ -1627,6 +1777,7 @@ void Fn::stmt(const Node &s) {
     ub_regs.erase(dest);
     local_regs.erase(dest);
     shared_twin.erase(dest);
+    canonical_.clear();
     rval(at(s, 3), dest, ty);
     canon(dest, ty);
     if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && shared_regs.count(regs.at(at(s, 3).text).ptx))
@@ -2134,6 +2285,7 @@ void Fn::rval(const Node &x, const std::string &dest, const Ty &dty) {
   if (h.empty()) {   // a bare operand as a value: a move (RVALUE ::= OPERAND)
     Operand o = operand(x);
     emit("mov." + ptx_type(dty) + " " + dest + ", " + o.text + ";");
+    if (o.text[0] == '%' && o.ty.kind == "int" && !o.ty.is_bool && o.ty.size == dty.size && o.ty.is_signed == dty.is_signed) canonical_ = dest;
     return;
   }
   throw Refused("expression " + (h.empty() ? form_text(x) : h));
@@ -2143,6 +2295,13 @@ void Fn::rval(const Node &x, const std::string &dest, const Ty &dty) {
 static const char *half2_compare(const std::string &name) {
   for (const char *c : {"gt", "lt", "ge", "le", "eq"})
     if (name == std::string("__nfcxx_h") + c + "2_mask") return c;
+  return nullptr;
+}
+
+// The PTX comparison of a __nfcxx_h{gt,lt,ge,le,eq,ne} builtin (two halves, false for a NaN), or nullptr.
+static const char *half_compare(const std::string &name) {
+  for (const char *c : {"gt", "lt", "ge", "le", "eq", "ne"})
+    if (name == std::string("__nfcxx_h") + c) return c;
   return nullptr;
 }
 
@@ -2192,7 +2351,9 @@ void Fn::call_value(const Node &x, const std::string &dest, const Ty &ty) {
     float_builtin(name, x, dest, ty);
   } else if (find_entry(FLOAT_TO_INT_BUILTINS, FLOAT_TO_INT_BUILTINS_N, name)) {
     float_to_int_builtin(name, x, dest, ty);
-  } else if (find_entry(HALF_BUILTINS, HALF_BUILTINS_N, name)) {
+  } else if (name == "__nfcxx_h2pack" || name == "__nfcxx_h2lane0" || name == "__nfcxx_h2lane1") {
+    half2_lanes(name, x, dest, ty);
+  } else if (find_entry(HALF_BUILTINS, HALF_BUILTINS_N, name) || half_compare(name)) {
     half_builtin(name, x, dest, ty);
   } else if (find_entry(HALF2_BUILTINS, HALF2_BUILTINS_N, name) || name == "__nfcxx_f22h2_rn" ||
              half2_compare(name)) {
@@ -2282,13 +2443,18 @@ void Fn::float_to_int_builtin(const std::string &name, const Node &x, const std:
   emit(std::string(e->value) + " " + dest + ", " + reg_of(v.text, v.ty) + ";");
 }
 
+// The device prelude's operations on a half, its 16 bits in an unsigned short: one f16 instruction. add, sub and mul are
+// .rn unless --fmad=on (then ptxas may contract them, as with nvcc's __hmul and __hadd). min and max are sm_80 instructions
+// (min.f32 and max.f32 of the two values before, which treat a NaN and the zeros the same).
 void Fn::half_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty) {
-  const KvOp *e = find_entry(HALF_BUILTINS, HALF_BUILTINS_N, name);
+  const char *cmp = half_compare(name);
+  const KvOp *e = cmp ? nullptr : find_entry(HALF_BUILTINS, HALF_BUILTINS_N, name);
+  const int n = cmp ? 2 : e->n;
   std::vector<Node> args = tail(x, 3);
   if (dest.empty()) throw Refused(name + " has no value");
-  if (static_cast<int>(args.size()) != e->n) throw Refused(name + " takes " + std::to_string(e->n) + " argument(s)");
-  if (!(ty.kind == "int" && !ty.is_signed && type_size(ty) == 2))
-    throw Refused(name + " returns " + ty.kind + ", not a 16-bit unsigned integer");
+  if (static_cast<int>(args.size()) != n) throw Refused(name + " takes " + std::to_string(n) + " argument(s)");
+  if (cmp ? !(ty.kind == "int" && ty.is_bool) : !(ty.kind == "int" && !ty.is_signed && type_size(ty) == 2))
+    throw Refused(name + " returns " + ty.kind + (cmp ? ", not a bool" : ", not a 16-bit unsigned integer"));
   std::vector<std::string> regs_;
   for (const Node &a : args) {
     Operand o = operand(a);
@@ -2297,11 +2463,52 @@ void Fn::half_builtin(const std::string &name, const Node &x, const std::string 
     emit("cvt.u16.u32 " + t + ", " + reg_of(o.text, o.ty) + ";");
     regs_.push_back(t);
   }
-  std::string r = fresh("h");
+  if (cmp) {
+    emit(std::string("setp.") + cmp + ".f16 " + dest + ", " + regs_[0] + ", " + regs_[1] + ";");
+    return;
+  }
+  std::string r = fresh("h"), op = e->op;
+  const bool minmax = op.compare(0, 3, "min") == 0 || op.compare(0, 3, "max") == 0;
+  if (minmax && g_sm_num < 80) {
+    std::string a = fresh("f"), b = fresh("f"), c = fresh("f");
+    emit("cvt.f32.f16 " + a + ", " + regs_[0] + ";");
+    emit("cvt.f32.f16 " + b + ", " + regs_[1] + ";");
+    emit(op.substr(0, 3) + ".f32 " + c + ", " + a + ", " + b + ";");
+    emit("cvt.rn.f16.f32 " + r + ", " + c + ";");
+    emit("cvt.u32.u16 " + dest + ", " + r + ";");
+    return;
+  }
+  if (!minmax && op.find(".rn") == std::string::npos && !g_fmad) op.insert(op.find('.'), ".rn");
   std::string list;
   for (size_t i = 0; i < regs_.size(); i++) list += (i ? ", " : "") + regs_[i];
-  emit(std::string(e->op) + " " + r + ", " + list + ";");
+  emit(op + " " + r + ", " + list + ";");
   emit("cvt.u32.u16 " + dest + ", " + r + ";");
+}
+
+// The device prelude's lanes of a half2's word: __nfcxx_h2pack(lo, hi) is the word of two halves, __nfcxx_h2lane0 and 1 are
+// the halves of a word. Moves between a 32-bit register and two 16-bit ones, which ptxas reads as half selectors of the
+// f16 instructions (shifts and masks are integer instructions to it).
+void Fn::half2_lanes(const std::string &name, const Node &x, const std::string &dest, const Ty &ty) {
+  const bool pack = name == "__nfcxx_h2pack";
+  std::vector<Node> args = tail(x, 3);
+  if (dest.empty()) throw Refused(name + " has no value");
+  if (args.size() != (pack ? 2u : 1u)) throw Refused(name + " takes " + (pack ? "2 arguments" : "1 argument"));
+  if (!(ty.kind == "int" && !ty.is_signed && !ty.is_bool && type_size(ty) == (pack ? 4 : 2))) throw Refused(name + " returns " + ty.kind);
+  std::vector<std::string> rs;
+  for (const Node &a : args) {
+    Operand o = operand(a);
+    if (!(o.ty.kind == "int" && o.ty.size == (pack ? 2 : 4))) throw Refused(name + ": argument of type " + o.ty.kind);
+    rs.push_back(reg_of(o.text, o.ty));
+  }
+  std::string lo = fresh("h"), hi = fresh("h");
+  if (pack) {
+    emit("cvt.u16.u32 " + lo + ", " + rs[0] + ";");
+    emit("cvt.u16.u32 " + hi + ", " + rs[1] + ";");
+    emit("mov.b32 " + dest + ", {" + lo + ", " + hi + "};");
+  } else {
+    emit("mov.b32 {" + lo + ", " + hi + "}, " + rs[0] + ";");
+    emit("cvt.u32.u16 " + dest + ", " + (name.back() == '0' ? lo : hi) + ";");
+  }
 }
 
 // The device prelude's half2 operations on the packed word (a 32-bit unsigned, x in the low half): add, sub and mul are

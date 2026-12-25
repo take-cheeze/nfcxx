@@ -84,16 +84,23 @@ static const size_t SCALAR_U32_N = 7;
 static const KvOp HALF_BUILTINS[] = {
   {"__nfcxx_hfma_rn", "fma.rn.f16", 3},
   {"__nfcxx_hmul_rn", "mul.rn.f16", 2},
+  {"__nfcxx_hadd", "add.f16", 2},
+  {"__nfcxx_hsub", "sub.f16", 2},
+  {"__nfcxx_hmul", "mul.f16", 2},
+  {"__nfcxx_hmax", "max.f16", 2},
+  {"__nfcxx_hmin", "min.f16", 2},
 };
-static const size_t HALF_BUILTINS_N = 2;
+static const size_t HALF_BUILTINS_N = 7;
 static const KvOp HALF2_BUILTINS[] = {
   {"__nfcxx_h2add", "add.f16x2", 2},
   {"__nfcxx_h2sub", "sub.f16x2", 2},
   {"__nfcxx_h2mul", "mul.f16x2", 2},
   {"__nfcxx_h2fma_rn", "fma.rn.f16x2", 3},
   {"__nfcxx_h2min", "min.f16x2", 2},
+  {"__nfcxx_h2neg", "neg.f16x2", 1},
+  {"__nfcxx_h2abs", "abs.f16x2", 1},
 };
-static const size_t HALF2_BUILTINS_N = 5;
+static const size_t HALF2_BUILTINS_N = 7;
 static const KvFloatOp FLOAT_BUILTINS[] = {
   {"__nfcxx_fmaxf", "max.f32", false, 2},
   {"__nfcxx_fminf", "min.f32", false, 2},
