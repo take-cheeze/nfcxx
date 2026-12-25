@@ -5759,7 +5759,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const mrb::Insn &call = insns[i];
     if (call.op != mrb::OP_SSEND || sh.attr_sites.count({&irep, call.pc}) == 0) continue;
     const std::string called = sym_at(irep, call.args.at(1), call.pc);
-    if (called.compare(0, 5, "attr_") != 0 || !attr_value_dead(sh.root, irep, insns, i)) continue;
+    // (a method of the program's own by that name reads them)
+    if (called.compare(0, 5, "attr_") != 0 || own_attr_call(sh) || !attr_value_dead(sh.root, irep, insns, i)) continue;
     std::vector<std::size_t> pcs;
     std::size_t k = i;
     for (std::uint32_t arg = call.args.at(2) & 0xff; arg > 0; --arg) {
