@@ -669,7 +669,7 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 	}
 	if (ehx) {   /* (the zero word after it: the mapping's own zeros) */
 		o->ehf = o->mem + at[ehx];
-		qos_addframes(o->ehf);
+		qos_addframes(o->ehf, o->mem, o->len);
 	}
 	if (gdb) {   /* the helpers' names; their prologue (x86-64: push %rbp; mov %rsp,%rbp) is one GDB analyses itself */
 		const char **nm = calloc(o->nsym + 1, sizeof *nm);
@@ -726,7 +726,7 @@ asmobj_free(AsmObj *o)
 		return;
 	qbemir_gdb_remove(o->gdb);
 	if (o->ehf)
-		qos_delframes(o->ehf);
+		qos_delframes(o->ehf, o->mem);
 	if (o->mem)
 		munmap(o->mem, o->len);
 	for (size_t i = 0; i < o->nsec; i++)

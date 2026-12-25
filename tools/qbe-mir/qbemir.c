@@ -722,7 +722,7 @@ unwind2(QbeMir *q, uint8_t *code, size_t len, const MIR_gen_frame_t *fr, unsigne
 	n32 = (uint32_t)(x.n - fde - 4);
 	memcpy(x.b + fde, &n32, 4);
 	bu32(&x, 0);   /* the end of the list */
-	qos_addframes(x.b);
+	qos_addframes(x.b, code, len);
 	q->frames = realloc(q->frames, (q->nframes + 1) * sizeof *q->frames);
 	q->frames[q->nframes++] = x.b;
 	if (lsda) {
@@ -4476,7 +4476,7 @@ qbemir_free(QbeMir *q)
 		free(q->cent[n].b);
 	free(q->cent);
 	for (size_t n = 0; n < q->nframes; n++) {
-		qos_delframes(q->frames[n]);
+		qos_delframes(q->frames[n], framepc(q->frames[n]));
 		free(q->frames[n]);
 	}
 	free(q->frames);

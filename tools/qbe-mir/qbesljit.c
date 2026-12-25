@@ -172,7 +172,7 @@ fnfree(SFn *f)
 	if (f->dyn && f->frame)
 		dynunreg(f);
 	if (f->frame) {
-		qos_delframes(f->frame);
+		qos_delframes(f->frame, f->code);
 		free(f->frame);
 	}
 	if (f->code && f->put)
@@ -3293,7 +3293,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		sljit_set_const(frcfaat, SLJIT_MOV, (sljit_sw)g.cfa, sf.xoff);
 	if (!sf.eh) {   /* (with exception tables: in qbesljit_link, when the typeinfos have addresses) */
 		sf.frame = frame(sf.code, sf.len, &g, dynreg(&sf, 0), 0);
-		qos_addframes(sf.frame);
+		qos_addframes(sf.frame, sf.code, sf.len);
 	}
 	sf.name = plainname(f->name);
 	s->fn = realloc(s->fn, (s->nfn + 1) * sizeof *s->fn);
@@ -3358,7 +3358,7 @@ ehlink(SFn *f)
 	memset(&g, 0, sizeof g);
 	qsl_prologue(f->code, f->len, &g);
 	f->frame = frame(f->code, f->len, &g, dynreg(f, e->pers), e->lsda);
-	qos_addframes(f->frame);
+	qos_addframes(f->frame, f->code, f->len);
 }
 
 void
@@ -3685,7 +3685,7 @@ qbesljit_putlink(QbeSljit *s, size_t n, const uint64_t *val)
 		f->frame = frame(f->code, f->len, &g, dynreg(f, 0), 0);
 	free(ty);
 	SLJIT_CACHE_FLUSH((char *)f->code, (char *)f->code + f->len);
-	qos_addframes(f->frame);
+	qos_addframes(f->frame, f->code, f->len);
 	f->bound = f->linked = 1;
 }
 
