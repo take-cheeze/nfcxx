@@ -968,12 +968,15 @@ done
 
 # CHR_LOCAL: `c = s[i]` of a local is tried as a byte (mrbbc_chr_enc_at) when some reader compares it with a character. Not when
 # nothing does, a block reads it, the body has a rescue, a core class has a [] of the program's, or with --module; a == of the
-# program's on String leaves the reader none (chr_local*.rb run such programs).
+# program's on String leaves the reader none (chr_local*.rb run such programs). The liveness of registers is known only
+# for values of a pointer's size (flt_inline), so there is no such local with any other.
+chrl_on=0
+[ "$VALUE" = "$POINTER" ] && chrl_on=2
 printf 'def o(s, i, l)\n  c = s[i]\n  l << c if c == "a"\n  l\nend\ndef w(s, i)\n  c = s[i]\n  case c\n  when "a" then 1\n  end\nend\ndef n(s, i)\n  c = s[i]\n  c.size\nend\ndef b(s, i)\n  c = s[i]\n  [1].map { c } if c == "a"\nend\ndef r(s, i)\n  c = s[i]\n  c == "a"\nrescue TypeError\n  c\nend\no("a", 0, []) && w("a", 0) && n("a", 0) && b("a", 0) && r("a", 0)\n' > "$work/chrl.rb"
 { printf 'class Bag\n  def ==(o) = o\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_other.rb"
 { printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_aref.rb"
 { printf 'class String\n  def ==(o) = o\n  def ===(o) = o\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_eq.rb"
-for form in "chrl:2" "chrl_other:2" "chrl_aref:0" "chrl_eq:0" "chrl --module=100,100:0"; do
+for form in "chrl:$chrl_on" "chrl_other:$chrl_on" "chrl_aref:0" "chrl_eq:0" "chrl --module=100,100:0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/chrl.ir" || [ "$(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir")" != "${form#*:}" ]; then
     echo "FAIL character local: ${form%%:*} tries $(grep -c '&"mrbbc_chr_enc_at" ' "$work/chrl.ir"), expected ${form#*:}"

@@ -2054,6 +2054,8 @@ the local makes the String first (`chr_make`) and sets the variable to -1, so al
 have. That is the scheme of the unboxed Float locals. A rule may lower an instruction together with the next ones and read their
 registers early, so the String is also made for the next two instructions of the same straight-line code, up to the one that
 writes the local. A local that nothing compares with one character is left alone.
+The rule needs the liveness of registers, which is computed only for values of a pointer's size (`flt_inline`), so
+it is off for 16-byte values and for 8-byte values on a 32-bit target.
 `case c` reads a copy of the local in a temporary. The copy gets a variable of its own when nothing but `when`s of literals
 reads it (`chr_whens` follows the jumps, and refuses if another value of the register can get there). `when true` is not such
 a literal, as the register of a byte is `true`. The `GETIDX` of `case s[i]` is taken the same way, with no local.
