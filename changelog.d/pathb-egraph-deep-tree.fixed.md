@@ -1,0 +1,1 @@
+- A function with a chain of thousands of blocks no longer overflows the stack of the Ruby build of the SSA step, which then compiled the file unoptimized.

@@ -50,4 +50,17 @@ else
   echo "FAIL rebuild_keeps_consts: $(ruby scripts/pathb-egraph.rb --stats "$tmp/consts.ssa" 2>&1 > /dev/null)"; fail=1
 fi
 
+# A chain of blocks thousands deep in the dominator tree: the walk over it must not recurse, or the interpreter's stack is too small.
+ruby -e 'n = 5000
+puts "(ir-module \"t.cpp\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))"
+puts "(function \"main\"\n  (ret int)\n  (params (param %0 \"a\" int))"
+n.times { |i| puts "  (let %#{2 * i + 1} bool (eq int %0 (const int #{i})))\n  (if %#{2 * i + 1} (then (return (const int #{i * 2}))))" }
+puts "  (return %0))"' > "$tmp/deep.ir"
+if pathb_ssa "$tmp/deep.ir" > "$tmp/deep.ssa" 2> "$tmp/deep.err" && ruby scripts/pathb-egraph.rb "$tmp/deep.ssa" > "$tmp/deep.opt" 2>> "$tmp/deep.err" &&
+   ruby scripts/pathb-egraph.rb --check "$tmp/deep.opt" > /dev/null 2>> "$tmp/deep.err"; then
+  echo "ok   deep: a dominator tree of 5000 levels"
+else
+  echo "FAIL deep: $(head -c 300 "$tmp/deep.err")"; fail=1
+fi
+
 exit $fail
