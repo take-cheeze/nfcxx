@@ -657,6 +657,241 @@ std::string fuse_symbol_operands(const Ctx &c, const std::string &body) {
 
 std::string spec_farg_leave(const Ctx &c);
 bool spec_bind(const Ctx &c);
+
+// FAST_ENTRY (not a bc2cpp rule): the start of a method that only reads. Its registers are words in temporaries (no frame, no
+// record for the collector), and every test the body's own code makes is made here too: one that fails goes to `bail`, where
+// the method starts as if nothing had run. That is sound because nothing has: the fast code writes nothing, calls nothing and
+// allocates nothing, so the method's own code sees what a call of it would. No fact of the program is used but the names it
+// defines (an operator the program defines is a call) and IVAR_DIRECT's layouts, under the guard the body's own reads have.
+// The body: at most kFastEntryMax instructions of register moves, constants, readers of self's variables, comparisons, + and -
+// of small integers, &, | and ^, and forward jumps. An empty string: the method has none.
+constexpr int kFastEntryMax = 48;
+std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail) {
+  if (!g_fast_entry || !g_rt_direct || !word_layout() || g_value_bytes != 8 || g_pointer_bytes != 8 || g_rc_counts || g_rc_heap) return {};
+  const mrb::Irep &irep = c.irep;
+  const Shared &sh = c.sh;
+  if (!irep.catches.empty() || !irep.reps.empty() || req + 1 > irep.nregs) return {};
+  std::vector<mrb::Insn> insns;
+  try {
+    insns = decode_lowered(irep);
+  } catch (const std::exception &) {
+    return {};
+  }
+  if (insns.empty() || insns[0].op != mrb::OP_ENTER || static_cast<int>(insns.size()) > kFastEntryMax) return {};
+  // required parameters only: a block parameter (&b) is a register that ENTER fills
+  if (insns[0].args.at(0) != static_cast<std::uint32_t>(req << 18)) return {};
+  std::ostringstream o;
+  const std::string w = "long";
+  auto fresh = [&] { return c.fresh(); };
+  std::vector<std::string> names;  // the registers: a temporary each
+  for (std::uint32_t r = 0; r < irep.nregs; ++r) names.push_back(fresh());
+  auto reg = [&](std::uint32_t r) { return names.at(r); };
+  auto to_bail = [&](const std::string &ok) { o << "  (if " << ok << " (then) (else (goto " << bail << ")))\n"; };
+  // both words are small integers, or bail
+  auto ints = [&](const std::string &a, const std::string &b) {
+    const std::string t = fresh(), m = fresh(), ok = fresh();
+    o << "  (let " << t << " long (and long " << a << " " << b << "))\n";
+    o << "  (let " << m << " long (and long " << t << " (const long 1)))\n";
+    o << "  (let " << ok << " bool (eq long " << m << " (const long 1)))\n";
+    to_bail(ok);
+  };
+  auto set_bool = [&](std::uint32_t r, const std::string &cond) {
+    o << "  (if " << cond << " (then (set " << reg(r) << " (const long 20))) (else (set " << reg(r) << " (const long 0))))\n";
+  };
+  auto label = [&](std::size_t pc) { return "\"" + bail.substr(1, bail.size() - 2) + "p" + std::to_string(pc) + "\""; };
+  std::set<std::size_t> pcs, targets;
+  for (const mrb::Insn &in : insns) pcs.insert(in.pc);
+  // IVAR_DIRECT's guard, as the body's own (ivar_direct_guard): self is an object of the family with the slots read
+  const auto self_cls = g_ivar_self.find(&irep);
+  long need = 0;
+  for (const mrb::Insn &in : insns) {
+    if (in.op != mrb::OP_GETIV) continue;
+    if (!ivar_direct_on() || self_cls == g_ivar_self.end() || g_ivar_fam.count(self_cls->second) == 0) return {};
+    const long j = ivar_family_slot(self_cls->second, sym_at(irep, in.args.at(1), in.pc));
+    if (j < 0) return {};
+    need = std::max(need, j + 1);
+  }
+  const std::string argc = fresh(), self = fresh();
+  o << "  (let " << argc << " bool (eq long %5 (const long " << (req << 2) << ")))\n";
+  to_bail(argc);
+  for (std::uint32_t r = 0; r < irep.nregs; ++r) {
+    if (r <= req) {
+      const std::string p = fresh();
+      o << "  (let " << p << " (ptr long) (offset %1 " << r * 8 << "))\n  (let " << reg(r) << " long (load long " << p << "))\n";
+    } else {
+      o << "  (let " << reg(r) << " long (const long 4))\n";
+    }
+  }
+  if (need > 0) {
+    const IvarFam &f = g_ivar_fam.at(self_cls->second);
+    const std::string pp = fresh(), cp = fresh(), cl = fresh(), fp = fresh(), fam = fresh(), lo = fresh(), hi = fresh(), np = fresh(),
+                      ns = fresh(), few = fresh();
+    if (!self_is_object(irep)) {
+      const std::string m = fresh(), al = fresh(), nz = fresh();
+      o << "  (let " << m << " long (and long " << reg(0) << " (const long 7)))\n  (let " << al << " bool (eq long " << m << " (const long 0)))\n";
+      to_bail(al);
+      o << "  (let " << nz << " bool (ne long " << reg(0) << " (const long 0)))\n";
+      to_bail(nz);
+    }
+    o << "  (let " << pp << " (ptr (ptr unsigned_char)) (offset %1 0))\n  (let " << self << " (ptr unsigned_char) (load (ptr unsigned_char) " << pp << "))\n";
+    if (!self_is_object(irep)) {
+      const std::string kp = fresh(), k = fresh(), isobj = fresh();
+      o << "  (let " << kp << " (ptr unsigned_char) (offset " << self << " -" << kKindBeforeObject << "))\n  (let " << k
+        << " unsigned_char (load unsigned_char " << kp << "))\n  (let " << isobj << " bool (eq unsigned_char " << k
+        << " (const unsigned_char " << kGcObj << ")))\n";
+      to_bail(isobj);
+    }
+    o << "  (let " << cp << " (ptr (ptr unsigned_char)) (offset " << self << " 0))\n  (let " << cl << " (ptr unsigned_char) (load (ptr unsigned_char) " << cp << "))\n";
+    o << "  (let " << fp << " (ptr int) (offset " << cl << " " << kClsFam << "))\n  (let " << fam << " int (load int " << fp << "))\n";
+    o << "  (let " << lo << " bool (le.s int (const int " << f.id << ") " << fam << "))\n";
+    to_bail(lo);
+    o << "  (let " << hi << " bool (le.s int " << fam << " (const int " << f.hi << ")))\n";
+    to_bail(hi);
+    o << "  (let " << np << " (ptr unsigned_char) (offset " << self << " " << kObjNslot << "))\n  (let " << ns << " unsigned_char (load unsigned_char " << np << "))\n";
+    o << "  (let " << few << " bool (le.u unsigned_char (const unsigned_char " << need << ") " << ns << "))\n";
+    to_bail(few);
+  }
+  auto leave = [&](const std::string &value) {
+    const std::string rp = fresh(), u = fresh();
+    o << "  (store long @\"mrbbc_rt_alias_owner\" (const long 0))\n";  // (as the frame's record takes it: frame_link_ir)
+    o << "  (let " << rp << " (ptr long) (offset %0 0))\n  (store long " << rp << " " << value << ")\n";
+    o << "  (let " << u << " int (load int @\"mrbbc_rt_unwind_pending\"))\n  (return " << u << ")\n";
+  };
+  // the jumps go forward, to instructions of the body
+  for (const mrb::Insn &in : insns) {
+    if (in.op != mrb::OP_JMP && !cond_jump(in.op)) continue;
+    const std::size_t t = jump_target(in, s16(in.args.at(in.op == mrb::OP_JMP ? 0 : 1)));
+    if (pcs.count(t) == 0 || t <= in.pc) return {};
+    targets.insert(t);
+  }
+  bool returns = false, open = true;  // (open: the instruction is reached by falling in)
+  for (std::size_t i = 1; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    const auto &x = in.args;
+    if (targets.count(in.pc) != 0) {
+      o << "  (label " << label(in.pc) << ")\n";
+      open = true;
+    }
+    if (!open && in.op != mrb::OP_STOP) continue;  // (after a return or a jump, with no label)
+    const std::uint32_t a = x.empty() ? 0 : x[0];
+    if (!x.empty() && in.op != mrb::OP_JMP && a >= irep.nregs) return {};
+    long long v = 0;
+    if (loadi_value(in, v) || in.op == mrb::OP_LOADI8 || in.op == mrb::OP_LOADINEG || in.op == mrb::OP_LOADI16) {
+      if (in.op == mrb::OP_LOADI8) v = x.at(1);
+      else if (in.op == mrb::OP_LOADINEG) v = -static_cast<long long>(x.at(1));
+      else if (in.op == mrb::OP_LOADI16) v = s16(x.at(1));
+      o << "  (set " << reg(a) << " (const long " << ((v << 1) | 1) << "))\n";
+      continue;
+    }
+    switch (in.op) {
+      case mrb::OP_NOP:
+        break;
+      case mrb::OP_MOVE:
+        if (x.at(1) >= irep.nregs) return {};
+        o << "  (set " << reg(a) << " " << reg(x[1]) << ")\n";
+        break;
+      case mrb::OP_LOADL: {
+        const mrb::Pool &k = pool_at(irep, x.at(1), in.pc);
+        if (k.kind != mrb::Pool::Kind::Int || k.i < small_min() || k.i > small_max()) return {};
+        o << "  (set " << reg(a) << " (const long " << ((k.i << 1) | 1) << "))\n";
+        break;
+      }
+      case mrb::OP_LOADNIL: o << "  (set " << reg(a) << " (const long 4))\n"; break;
+      case mrb::OP_LOADTRUE: o << "  (set " << reg(a) << " (const long 20))\n"; break;
+      case mrb::OP_LOADFALSE: o << "  (set " << reg(a) << " (const long 0))\n"; break;
+      case mrb::OP_LOADSELF: o << "  (set " << reg(a) << " " << reg(0) << ")\n"; break;
+      case mrb::OP_GETIV: {
+        const long j = ivar_family_slot(self_cls->second, sym_at(irep, x.at(1), in.pc));
+        const std::string vp = fresh(), val = fresh(), flt = fresh(), un = fresh();
+        o << "  (let " << vp << " (ptr long) (offset " << self << " " << kObjSlots + kObjSlotBytes * j << "))\n  (let " << val
+          << " long (load long " << vp << "))\n";
+        o << "  (let " << flt << " bool (ne long " << val << " (const long 8)))\n";  // (an unboxed Float: the body's own read)
+        to_bail(flt);
+        o << "  (let " << un << " bool (eq long " << val << " (const long 12)))\n";
+        o << "  (if " << un << " (then (set " << reg(a) << " (const long 4))) (else (set " << reg(a) << " " << val << ")))\n";
+        break;
+      }
+      case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: {
+        if (a + 1 >= irep.nregs) return {};
+        ints(reg(a), reg(a + 1));
+        const std::string cnd = fresh();
+        const bool swap = in.op == mrb::OP_GT || in.op == mrb::OP_GE;
+        const char *cmp = in.op == mrb::OP_EQ ? "eq" : in.op == mrb::OP_LT || in.op == mrb::OP_GT ? "lt.s" : "le.s";
+        o << "  (let " << cnd << " bool (" << cmp << " long " << (swap ? reg(a + 1) + " " + reg(a) : reg(a) + " " + reg(a + 1)) << "))\n";
+        set_bool(a, cnd);
+        break;
+      }
+      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_ADDI: case mrb::OP_SUBI: {
+        // (emit_word_op's: the tagged words are added, and the signs tell an overflow)
+        const bool imm = in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI, add = in.op == mrb::OP_ADD || in.op == mrb::OP_ADDI;
+        if (!imm && a + 1 >= irep.nregs) return {};
+        const std::string d = fresh(), r = fresh(), t1 = fresh(), t2 = fresh(), t3 = fresh(), ok = fresh();
+        if (imm) {
+          ints(reg(a), reg(a));
+          o << "  (let " << d << " long (const long " << (static_cast<long long>(x.at(1)) << 1) << "))\n";
+        } else {
+          ints(reg(a), reg(a + 1));
+          o << "  (let " << d << " long (wsub long " << reg(a + 1) << " (const long 1)))\n";
+        }
+        o << "  (let " << r << " long (" << (add ? "wadd" : "wsub") << " long " << reg(a) << " " << d << "))\n";
+        o << "  (let " << t1 << " long (xor long " << reg(a) << " " << r << "))\n";
+        o << "  (let " << t2 << " long (xor long " << (add ? d + " " + r : reg(a) + " " + d) << "))\n";
+        o << "  (let " << t3 << " long (and long " << t1 << " " << t2 << "))\n";
+        o << "  (let " << ok << " bool (le.s long (const long 0) " << t3 << "))\n";
+        to_bail(ok);
+        o << "  (set " << reg(a) << " " << r << ")\n";
+        break;
+      }
+      case mrb::OP_SEND: {
+        // an operator of two small integers that the program does not define (lower_send's `binary`)
+        const std::string name = sym_at(irep, x.at(1), in.pc);
+        if (x.at(2) != 1 || a + 1 >= irep.nregs || sh.defined.count(name) != 0 || sh.native_names.count(name) != 0) return {};
+        if (name != "&" && name != "|" && name != "^" && name != "!=") return {};
+        ints(reg(a), reg(a + 1));
+        const std::string r = fresh();
+        if (name == "!=") {
+          o << "  (let " << r << " bool (ne long " << reg(a) << " " << reg(a + 1) << "))\n";
+          set_bool(a, r);
+        } else if (name == "^") {
+          const std::string t = fresh();
+          o << "  (let " << t << " long (xor long " << reg(a) << " " << reg(a + 1) << "))\n  (let " << r << " long (or long " << t
+            << " (const long 1)))\n  (set " << reg(a) << " " << r << ")\n";
+        } else {
+          o << "  (let " << r << " long (" << (name == "&" ? "and" : "or") << " long " << reg(a) << " " << reg(a + 1) << "))\n  (set "
+            << reg(a) << " " << r << ")\n";
+        }
+        break;
+      }
+      case mrb::OP_JMP:
+        o << "  (goto " << label(jump_target(in, s16(x.at(0)))) << ")\n";
+        open = false;
+        break;
+      case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL: {
+        const std::string t = fresh(), cnd = fresh(), l = label(jump_target(in, s16(x.at(1))));
+        if (in.op == mrb::OP_JMPNIL) {
+          o << "  (let " << cnd << " bool (eq long " << reg(a) << " (const long 4)))\n";
+        } else {  // (nil is 4 and false 0)
+          o << "  (let " << t << " long (and long " << reg(a) << " (const long -5)))\n";
+          o << "  (let " << cnd << " bool (" << (in.op == mrb::OP_JMPIF ? "ne" : "eq") << " long " << t << " (const long 0)))\n";
+        }
+        o << "  (if " << cnd << " (then (goto " << l << ")))\n";
+        break;
+      }
+      case mrb::OP_RETURN: leave(reg(a)); returns = true; open = false; break;
+      case mrb::OP_RETSELF: leave(reg(0)); returns = true; open = false; break;
+      case mrb::OP_RETNIL: leave("(const long 4)"); returns = true; open = false; break;
+      case mrb::OP_RETTRUE: leave("(const long 20)"); returns = true; open = false; break;
+      case mrb::OP_RETFALSE: leave("(const long 0)"); returns = true; open = false; break;
+      case mrb::OP_STOP:
+        break;
+      default:
+        return {};
+    }
+  }
+  if (!returns || open) return {};
+  return o.str();
+}
+
 std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "", bool errors = false, const std::string &saved_error = "rerr") {
   std::map<std::string, std::size_t> where;  // a slot's name, as the body names it ($"name"), and its offset in the frame
   std::size_t off = kV() * frame_regs;
@@ -720,6 +955,12 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       if (spec_bind(c)) {
         out << "  (let " << ok << " bool (const bool 1))\n";  // (an entry's calls give the count, no keywords)
       } else {
+      // FAST_ENTRY: the body on the argument words, for a method with no request to take (the takes above come first)
+      if (c.mret.empty() && c.fret.empty() && c.sret.empty() && c.vmask.empty() && !c.heap) {
+        const std::string bail = "\"fe" + c.fresh().substr(1) + "\"";
+        const std::string fast = fast_entry_ir(c, req, bail);
+        if (!fast.empty()) out << fast << "  (label " << bail << ")\n";
+      }
       out << "  (let " << ok << " bool (const bool 0))\n";
       out << "  (let " << kz << " bool (eq long %4 (const long 0)))\n";
       out << "  (if " << kz << " (then (let " << same << " bool (eq long %3 (const long " << req << "))) (set " << ok << " " << same << ")))\n";

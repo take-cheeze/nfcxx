@@ -1038,6 +1038,20 @@ if [ "$BACKEND" = qbe ] && [ "$VALUE" = 8 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   fi
 fi
 
+# FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none, and
+# fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only.
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/fast_entry_on.rite" "$dir/fast_entry.rb" > /dev/null 2>&1
+  mrbc -o "$work/fast_entry_ops.rite" "$dir/fast_entry_open_ops.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/fast_entry_on.rite" 2> /dev/null | grep -c '^  (label "fe[0-9]*")$')
+  off=$("$work/lower" --value="$VALUE" --no-fast-entry "$work/fast_entry_on.rite" 2> /dev/null | grep -c '^  (label "fe[0-9]*")$')
+  ops=$("$work/lower" --value="$VALUE" "$work/fast_entry_ops.rite" 2> /dev/null | grep -c '^  (label "fe[0-9]*")$')
+  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 2 ]; then
+    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (2 expected)"
+    fail=1
+  fi
+fi
+
 # direct_static_target is on by default: a self call of a name the program defines once binds direct (the stderr count);
 # --no-direct-static-sends turns it off, and then no count is printed.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONLY ]]; then

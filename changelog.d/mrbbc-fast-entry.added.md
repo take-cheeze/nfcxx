@@ -1,0 +1,1 @@
+- Compiled Ruby gives small methods that only read (`def alive = @present && (@mask & 1) == 0`, `clamp`, `max`) a fast start that keeps their values in registers and sets up no frame; it falls back to the method's ordinary code when a value is not a small integer (`--no-fast-entry` turns it off). The RPG Maker 2000 simulator runs 4 % more battles per second.

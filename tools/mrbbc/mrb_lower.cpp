@@ -1068,6 +1068,7 @@ bool g_inline_calls = true;
 // frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
+bool g_fast_entry = true;  // FAST_ENTRY (fast_entry_ir)
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
@@ -5835,6 +5836,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
+  g_fast_entry = options.fast_entry;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;
@@ -6877,6 +6879,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_core_first_natives.clear();
   g_top_direct = !options.no_top_direct;
   g_enter_inline = !options.no_enter_inline;
+  g_fast_entry = options.fast_entry;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;

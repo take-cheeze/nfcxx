@@ -134,6 +134,9 @@ struct LowerOptions {
   // Parameter facts (on by default; --no-param-facts turns them off): what every call of a method's name in the program passes
   // for a parameter, or an attribute writer's calls assign (param_facts_open, class_pools_prepare). Closed world only.
   bool param_facts = true;
+  // FAST_ENTRY (on by default; --no-fast-entry turns it off): a small method with no writes and no calls starts with its body
+  // on the argument words, with no frame, and takes the method's own code from its start when a test fails (fast_entry_ir).
+  bool fast_entry = true;
   // Element facts (on by default; --no-elem-facts turns them off): the class of what an Array the program makes holds
   // (elem_scan, class_pools_prepare). They need the parameter facts.
   bool elem_facts = true;

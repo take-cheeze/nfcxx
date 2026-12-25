@@ -5854,6 +5854,78 @@ The IR is 15 % shorter. Lowering takes 0.82 s instead of 0.50 s: the pools are r
 The tests are `elem_facts*.rb` (the `open` ones break the assumption; `elem_facts_open_alias.rb` fails when the writes through unknown receivers are left out), `facts/elem_facts.rb` and
 `facts/elem_facts_dyn.rb`.
 
+### A fast entry for small methods that only read (`FAST_ENTRY`, `--no-fast-entry`)
+
+On by default (layout 8, `fast_entry_ir`). No bc2cpp counterpart. A method such as `def alive = @present && (@mask & 1) == 0` cost about 80 instructions a
+call, nearly all of them the frame: ten registers set to nil, the nine-word record for the collector, the arguments copied in, and every
+operation through the frame's memory. Such a method now starts with a second copy of its body that keeps the registers as words in temporaries, with no
+frame and no record (only for a method with required parameters alone: a `&block` parameter is a register that the entry fills). Each test the body's own code makes is made there too (a small integer, no overflow, self of the layout `IVAR_DIRECT` knows, a variable that is
+no unboxed Float), and one that fails jumps to the method's ordinary start.
+
+That restart is what makes it sound without any fact about the program: the fast code writes nothing, calls nothing and allocates nothing, so the ordinary code
+runs as if the call had just arrived, and raises or dispatches as it always did. Only two things of the program are read, both as the body's own code reads them: the names it
+defines (`&`, `|`, `^` and `!=` are the fast code's only when the program has no method of the name, as in `lower_send`), and the class layouts of `IVAR_DIRECT`, under the
+same guard. The body may hold at most 48 instructions of moves, constants, `GETIV`, comparisons, `+` and `-`, those four operators and forward jumps.
+A method that takes a request from its caller (a Float result, an array argument not made, an object made in the caller's slot) has none.
+
+| `rpg2k.rb`, battles/s on one core | `--no-fast-entry` | default |
+| --- | --- | --- |
+| QBE | 2,070 | 2,160 |
+| QBE, `MRBBC_FRAME_REGS=1` | 2,170 | 2,263 |
+| C backend, gcc -O2 | 2,866 | 3,025 |
+
+Five of the simulator's methods have one (`alive`, `dead`, `clamp`, `max`, `min`: 8,000 of a battle's 16,300 calls). The next step is the methods that read
+other objects and call such methods (`stat`, `restriction`, `skill_reaches`): readers and array items of an argument, and a call of another method's fast code that
+gives a word no value has when it would have left, so that the caller leaves too.
+
+The tests are `fast_entry.rb` (each way in and out of the fast code), `fast_entry_open_ops.rb` (a program that defines the operators, and a subclass with another
+layout) and the count of methods with fast code in `run.sh`.
+
+### Where the compiled code is behind gcc's C++ (the battle simulator)
+
+`tools/battlesim/rpg2k.rb` is `rpg2k.hpp` statement for statement, so the two can be compared method by method (callgrind; the Ruby through the C backend and
+gcc -O2, the C++ with `-fno-inline` so that its methods can be told apart). A battle is 4.2 million instructions of compiled Ruby, 0.61 million of C++ without
+inlining and 0.30 million with it.
+
+| Method | calls a battle | Ruby, instructions a call | C++, not inlined |
+| --- | --- | --- | --- |
+| `Unit#alive` | 2,171 | 81 | 4 |
+| `clamp` | 1,744 | 82 | 8 |
+| `max` | 682 | 61 | 6 |
+| `skill_reaches` | 627 | 138 | 10 |
+| `skill_cost` | 464 | 143 | 9 |
+| `Rng#step` | 509 | 148 | 14 |
+| `restriction` | 348 | 148 | 19 |
+| `stat` | 1,478 | 387 | 54 |
+| `skill_usable` | 221 | 351 | 42 |
+| `attributes` | 411 | 233 | 43 |
+| `skill_base` | 286 | 457 | 76 |
+| `physical_hit` | 137 | 594 | 91 |
+| `check_end` | 91 | 955 | 171 |
+| `legal` | 69 | 2,397 | 369 |
+| `resolve` | 18 | 5,031 | 582 |
+
+No method stands out (the largest share is 10 %), and 83 % of the instructions are in compiled methods, not the runtime. The small methods are 10 to 20 times
+behind, the large ones 6 to 9. What the instructions are, by kind: 22 % register operations, 17 % stores to the stack, 15 % conditional branches, 13 % compares,
+10 % Float instructions, 7 % loads from objects, 6 % loads from the stack, 6 % globals. The causes, in the order of what they cost:
+
+1. **Values live in the frame's memory.** A method's registers are slots of a frame whose address the collector's record holds, so the C compiler cannot keep them
+   in machine registers or fold one operation into the next. Each operation loads its operands and stores its result. (`MRBBC_FRAME_REGS` moves them to temporaries
+   for QBE only.)
+2. **Every operand is tested.** `a < b` is two loads, the test of both tag bits, the compare, a store of the true or false word, and then the branch tests that word
+   again; `+` and `-` add an overflow test. C++ has a compare and a branch. Behind each such operation sits the Float and the runtime path, which is most of the code's size.
+3. **Calls.** 16,300 a battle, where gcc inlines every small one of the C++. A call writes its arguments to memory, the callee sets its frame and its record
+   (about 45 instructions before the body), and the caller reads `mrbbc_rt_unwind_pending` after it. `CALL_INLINE` takes none of the hot ones: `alive` has a `&`, and the
+   calls of `clamp` and `max` are in functions with an escape plan for Floats.
+4. **Reads of objects.** An instance variable is a guard of self's layout, the load, and tests for an unboxed Float and an unset variable. An Array item is the object
+   test, the kind, the index's tag, the negative index, the bound, the items' pointer and the Float item test: about 15 instructions for one or two.
+5. **Things that are one instruction in C++ and a runtime call here.** `size` of an Array (`mrbbc_send0`, 1,800 a battle), boxing a Float result (`mrbbc_flt_box`,
+   2,300 a battle, each an allocation), the escape plan's count (`mrbbc_esc_bump`, 4,100), and a constant read through `mrbbc_getconst_lex` with a `strcmp` (640).
+6. **Booleans and nil as words.** `x.present && ...` compares with nil and false; a C++ `bool` is tested directly. An item of an Array may be nil (an index out of range), so its
+   receiver is tested at each send.
+
+`FAST_ENTRY` is the first step against 1 to 3 for the small methods. The typed facts (`PARAM_FACTS`, `ELEM_FACTS`) remove tests of classes, not yet those of integers.
+
 ## Deviations from mruby
 
 - **Integer overflow.** mruby promotes an integer past 64 bits (an overflowing `+ - *`, `INT_MIN / -1`) to a Bignum, and so

@@ -420,6 +420,8 @@ int main(int argc, char** argv) {
       options.call_facts = false;
     } else if (arg == "--no-param-facts") {
       options.param_facts = false;
+    } else if (arg == "--no-fast-entry") {
+      options.fast_entry = false;
     } else if (arg == "--no-elem-facts") {
       options.elem_facts = false;
     } else if (arg == "--no-static-dynamic-sends") {

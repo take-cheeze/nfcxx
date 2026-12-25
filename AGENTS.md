@@ -12,7 +12,7 @@ that assumption sound.
   and friends) and `rescue` modifiers. Each one must be refused, guarded by a receiver test, or left to the
   dynamic path, never silently assumed away.
 - The switches that turn the static paths off are `--no-direct-static-sends`, `--no-recv-guards`,
-  `--no-const-rom`, `--no-def-rom`, `--no-inline-calls`, `--no-isa-inline`, `--no-core-consts`, `--no-core-first`, `--no-top-direct`, `--no-param-facts`, `--no-elem-facts` and the static-const flags. Module mode (`--module`)
+  `--no-const-rom`, `--no-def-rom`, `--no-inline-calls`, `--no-isa-inline`, `--no-core-consts`, `--no-core-first`, `--no-top-direct`, `--no-param-facts`, `--no-elem-facts`, `--no-fast-entry` and the static-const flags. Module mode (`--module`)
   turns the closed-world-only rules (CALL_FACTS and the others that depend on the whole program) off.
 - A new static rule needs a test that checks both the static path and a program that breaks the assumption
   (see `tests/mrbbc/lower/typed/` and `tests/mrbbc/lower/ivar_static.rb`).
