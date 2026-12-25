@@ -74,16 +74,16 @@ the sample battle per second, one core of the same machine (gcc 13 -O2, CRuby 3.
 | | per second | slower than C++ |
 |---|---|---|
 | C++ | 36,800 | 1 |
-| mrbbc, C backend, gcc -O2 | 2,430 | 15 |
-| mrbbc, C backend, gcc -O1 | 2,310 | 16 |
-| mrbbc, QBE (what `scripts/mrbbc-run` does) | 1,620 | 23 |
+| mrbbc, C backend, gcc -O2 (`MRBBC_BACKEND=c scripts/mrbbc-run`) | 2,880 | 13 |
+| mrbbc, QBE (what `scripts/mrbbc-run` does) | 2,080 | 18 |
 | CRuby | 500 | 73 |
 
-About 84 % of the compiled program's instructions are in the compiled methods themselves, 11 % in the runtime's helpers and 5 % in the garbage
-collector: the cost is tag checks, overflow checks and loads through objects, not allocation. Both sides use xorshift32 here: the splitmix64
+About 83 % of the compiled program's instructions (4.2 million a battle with gcc, against 0.3 million for the C++) are in the compiled methods
+themselves and the rest in the runtime: the cost is tag checks, overflow checks and values kept in the frame's memory, not allocation, and no method
+stands out. A battle makes 16,000 method calls; their frames are about 8 % of the instructions. Both sides use xorshift32 here: the splitmix64
 of the C++ programs multiplies 64-bit words, which leave the fixnum range.
 
 ```
 c++ -std=c++17 -O2 -DBATTLESIM_XORSHIFT32 tools/battlesim/rpg2k_bench.cpp -o bench && ./bench 60000
-MRBBC_RUN=mrbbc scripts/mrbbc-run tools/battlesim/rpg2k.rb 6000
+MRBBC_RUN=mrbbc MRBBC_BACKEND=c scripts/mrbbc-run tools/battlesim/rpg2k.rb 6000
 ```

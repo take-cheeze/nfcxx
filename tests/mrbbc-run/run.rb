@@ -60,6 +60,16 @@ Dir.mktmpdir("mrbbc-run-test") do |dir|
          File.binread(File.join(e, "program"), 4) == "\x7FELF".b)
   expect("cache directories are private", e && (File.stat(cache).mode & 0o077).zero? && (File.stat(e).mode & 0o077).zero?)
 
+  # 1b. MRBBC_BACKEND=c: the program compiled as C, in an entry of its own, with the same output
+  cenv = { "MRBBC_BACKEND" => "c" }
+  viac = run.call(prog, "20", "4", "x y", stdin: "a b c", extra: cenv)
+  expect("the C backend matches CRuby", viac == first, viac.inspect)
+  expect("the C backend has its own entry", entries.call.size == 2 && File.executable?(File.join(e, "program")))
+  hitc = run.call(prog, "15", stdin: "", extra: cenv.merge("RUBY" => "/bin/false"))
+  expect("the C backend's hit runs without Ruby", hitc == ["fib(15) = 610; 0 words; []\n", "", 0], hitc.inspect)
+  bad = run.call(prog, "1", extra: { "MRBBC_BACKEND" => "llvm", "MRBBC_RUN" => "mrbbc" })
+  expect("an unknown backend is an error", bad[2] != 0 && bad[1].include?("MRBBC_BACKEND"), bad.inspect)
+
   # 2. cache hit: the launcher runs the program itself (a Ruby start would fail with RUBY=/bin/false)
   hit = run.call(prog, "15", stdin: "", extra: { "RUBY" => "/bin/false" })
   expect("hit runs without Ruby", hit == ["fib(15) = 610; 0 words; []\n", "", 0], hit.inspect)

@@ -40,7 +40,8 @@ module NfcxxMrbbcBuild
   def settings(what, runtime: defaults)
     [*what, "value #{runtime[0]}", "cc #{cc}", "cc-version #{cc_version}", "rt-cflags #{runtime[1]}",
      "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
-     "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}"]
+     "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}",
+     *(ScriptWorldMrbbcBuild.backend == 'c' ? ["backend c #{ENV.fetch('MRBBC_C_CFLAGS', '-O2')}"] : [])]
   end
 
   # the stamp's inputs out of PATHS: files of the repository (gems installed under it excluded: Gemfile.lock stands for them),
