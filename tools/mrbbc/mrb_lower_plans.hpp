@@ -2688,9 +2688,13 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     return p;
   };
   // slot j of the object at p: nil when unset; an unboxed Float bails
-  auto slot = [&](const std::string &p, long j, std::uint32_t dst) {
+  auto slot = [&](const std::string &p, long j, std::uint32_t dst, bool is_solid = false) {
     const std::string vp = let("(ptr long)", "(offset " + p + " " + num(kObjSlots + kObjSlotBytes * j) + ")");
     const std::string val = let("long", "(load long " + vp + ")");
+    if (is_solid) {
+      o << "  (set " << names.at(dst) << " " << val << ")\n";
+      return;
+    }
     to_bail(let("bool", "(ne long " + val + " (const long 8))"));
     const std::string un = let("bool", "(eq long " + val + " (const long 12))");
     o << "  (if " << un << " (then (set " << reg(dst) << " (const long 4))) (else (set " << reg(dst) << " " << val << ")))\n";
@@ -2702,11 +2706,33 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
   }
+  // (with ELEM_FACTS' own kinds, as the pools read them: an Array of a set of sites, an instance or nil)
+  const bool raw_before = g_facts_raw;
+  g_facts_raw = g_elem_on;
   const TypeFacts tf = type_facts(irep, insns, no_complex);
+  g_facts_raw = raw_before;
   auto kind = [&](std::size_t i, std::uint32_t r) {
     const auto it = tf[i].find(r);
     return it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
   };
+  auto is_ary = [](int k) { return k == kTyArr || (ty_is_site(k) && k < kTySiteNil); };  // exactly an Array
+  // an Array whose items are nil or instances: none is an unboxed Float
+  auto plain_items = [](int k) {
+    if (!ty_is_site(k)) return false;
+    const int e = g_site_elem[static_cast<std::size_t>(site_find(site_of_kind(k)))];
+    return e == kTyNil || ty_is_nil_or(e);
+  };
+  // A variable of the class (its index) that the pools prove set, and no Float: an Integer, a flag, a String, an Array, an
+  // instance. Its slot is read with no test for an unset variable or an unboxed Float.
+  auto solid = [](int cid, const std::string &iv) {
+    const auto it = g_ivar_pool.find({cid, iv});
+    if (it == g_ivar_pool.end()) return false;
+    const int k = it->second;
+    return k == kTySmall || k == kTyInt || k == kTyBool || k == kTyStr || k == kTyHsh || k == kTyRng || k == kTyArr || ty_is_inst_x(k) ||
+           ty_is_inst(k) || (ty_is_site(k) && k < kTySiteNil);
+  };
+  const auto self_fact = g_self_fact.find(&irep);
+  const int self_cid = self_fact != g_self_fact.end() && ty_is_inst(self_fact->second) ? (self_fact->second - kTyObj) / 2 : -1;
   // The undo log: its count, then an address and the word it held for each write. A write that would not fit leaves first.
   // Leaving undoes them all, last first (fast_entry_ir), so the body's own code starts from what the call found.
   auto put = [&](const std::string &addr, const std::string &word) {
@@ -2868,7 +2894,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         break;
       }
       case mrb::OP_GETIV:
-        slot(self, self_slot.at(in.pc), a);
+        slot(self, self_slot.at(in.pc), a, self_cid >= 0 && solid(self_cid, sym_at(irep, x.at(1), in.pc)));
         break;
       case mrb::OP_SETIV:
         set_slot(self, self_slot.at(in.pc), reg(a));
@@ -2876,7 +2902,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       case mrb::OP_SETIDX: {
         // an item in range of an Array that is not frozen (emit_ary_set); the value is left in R[a]
         if (!ary_index_plain(sh, "[]=") || a + 2 >= irep.nregs) return {};
-        const bool exact = kind(i, a) == kTyArr;
+        const bool exact = is_ary(kind(i, a));
         const std::string p = exact ? deref(reg(a)) : obj(reg(a), kGcAry);
         const std::string f = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " -" + std::to_string(kFlagsBeforeObject) + ")") + ")");
         if (!exact && !(g_ary_sub_unknown ? sh.defined.count("[]=") == 0 && !sh.dyn_names : g_ary_sub_names.count("[]=") == 0)) {
@@ -2900,7 +2926,10 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         // an item of an Array in range (emit_ary_get); nil for an index out of it is the body's own
         const bool zero = in.op == mrb::OP_GETIDX0;
         if (!ary_index_plain(sh, "[]") || (zero ? x.at(1) >= irep.nregs : a + 1 >= irep.nregs)) return {};
-        const bool exact = kind(i, zero ? x[1] : a) == kTyArr;  // (exactly an Array: no test of its kind or of a subclass's [])
+        const int ak = kind(i, zero ? x[1] : a);
+        const bool maybe_nil = ty_is_site(ak) && ak >= kTySiteNil;  // (an Array or nil: nil leaves)
+        const bool exact = is_ary(ak) || maybe_nil;  // (exactly an Array: no test of its kind or of a subclass's [])
+        if (maybe_nil) to_bail(let("bool", "(ne long " + reg(zero ? x[1] : a) + " (const long 4))"));
         const std::string p = exact ? deref(reg(zero ? x[1] : a)) : obj(reg(zero ? x[1] : a), kGcAry);
         if (!exact && !(g_ary_sub_unknown ? sh.defined.count("[]") == 0 && !sh.dyn_names : g_ary_sub_names.count("[]") == 0)) {
           const std::string f = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " -" + std::to_string(kFlagsBeforeObject) + ")") + ")");
@@ -2921,7 +2950,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         const std::string items = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 16)") + ")");
         const std::string e = let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + j + " (const long 8))") + ")");
         const std::string val = let("long", "(load long " + e + ")");
-        to_bail(let("bool", "(ne long " + val + " (const long 8))"));  // (an unboxed Float item)
+        if (!plain_items(ak)) to_bail(let("bool", "(ne long " + val + " (const long 8))"));  // (an unboxed Float item)
         o << "  (set " << reg(a) << " " << val << ")\n";
         break;
       }
@@ -2985,7 +3014,8 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         const unsigned n = in.op == mrb::OP_SSEND0 ? 0 : x.at(2);
         if (n >= 15 || a + n >= irep.nregs) return {};
         if (const auto sl = self_slot.find(in.pc); sl != self_slot.end()) {
-          slot(self, sl->second, a);
+          const auto acc = sh.accessors.find(direct_self_target(sh, c, sym_at(irep, x.at(1), in.pc), 0, 0, false));
+          slot(self, sl->second, a, self_cid >= 0 && acc != sh.accessors.end() && solid(self_cid, acc->second.first));
           break;
         }
         const int m = direct_self_target(sh, c, sym_at(irep, x.at(1), in.pc), n, 0, false);
@@ -3047,7 +3077,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           return j;
         };
         // method m on the object at p (its class's pointer clp): a reader's or a writer's slot, or the method's fast code
-        auto run = [&](int m, const std::string &p, const std::string &clp, const std::vector<std::string> &classes) {
+        auto run = [&](int m, const std::string &p, const std::string &clp, const std::vector<std::string> &classes, int cid = -1) {
           const auto acc = sh.accessors.find(m);
           if (acc == sh.accessors.end()) return call_fe(m, reg(a), a, n);
           const long j = n != (acc->second.second ? 1u : 0u) ? -1 : acc_slot(acc->second, classes);
@@ -3060,7 +3090,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
             set_slot(p, j, reg(a + 1));
             o << "  (set " << reg(a) << " " << reg(a + 1) << ")\n";
           } else {
-            slot(p, j, a);
+            slot(p, j, a, cid >= 0 && solid(cid, acc->second.first));
           }
           return true;
         };
@@ -3069,7 +3099,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         {
           const int k = kind(i, a);
           const auto nil_or = tf[i].find(kNilOrKey + a);
-          const int cid = ty_is_inst_x(k) ? inst_x_id(k) : nil_or != tf[i].end() ? nil_or->second : -1;
+          const int cid = ty_is_inst_x(k) ? inst_x_id(k) : ty_is_nil_or(k) ? k - kTyNilOr : nil_or != tf[i].end() ? nil_or->second : -1;
           if (cid >= 0 && class_is_object(g_fact_classes.at(static_cast<std::size_t>(cid)))) {
             const int m = exact_direct_target(sh, cid, name, n);
             // (a method with fast code, or an accessor with a slot: tried on a copy of the text, kept only when it is made)
@@ -3079,7 +3109,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
               if (!ty_is_inst_x(k)) to_bail(let("bool", "(ne long " + reg(a) + " (const long 4))"));
               const std::string p = deref(reg(a));
               const std::string clp = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 0)") + ")");
-              if (run(m, p, clp, {g_fact_classes.at(static_cast<std::size_t>(cid))})) break;
+              if (run(m, p, clp, {g_fact_classes.at(static_cast<std::size_t>(cid))}, cid)) break;
               o.str(before);
               o.seekp(0, std::ios_base::end);
               writes = was;

@@ -5904,6 +5904,11 @@ the body is, and goes past an instruction only where the body's would have.
 **Calls from a body's own code.** Where the lowering binds a call to one method with fast code that writes nothing, the caller tries that code first on the words of the
 argument vector (`fe_wrap`) and makes the call it would have made where it leaves. gcc then inlines the callee's fast code into the caller (about 1.5 % on the simulator).
 
+A variable that the pools prove set and no Float (an Integer, a flag, a String, an Array, an instance: `solid`) is read from its slot with no test for an unset
+variable or an unboxed Float, and an item of an Array whose items are nil or instances with none for an unboxed Float. The facts are read in the pools' own
+form there (`g_facts_raw`), so an Array of a set of sites and "an instance or nil" are told apart. On the simulator: 2.6 % fewer instructions, 3.6 % more
+battles a second with QBE and about 1 % with gcc.
+
 A tool that must see every method start lowers with `--no-fast-entry` (`mrbbc-world-dump.rb`, `mrbbc-world-image.rb`, as they do with `--no-inline-calls`), and under
 `--world-enter` no fast code is called as a function (`g_fe_calls`): the method's own function reports the start, then runs its fast code.
 
@@ -5963,6 +5968,12 @@ operations, 19 % compares, 18 % conditional branches, 9 % Float instructions, 8 
 the frame's registers in machine registers can now save a tenth of the instructions at most, and the tests are more than a third. The fast code of `stat` still runs 186
 instructions a call against 54 for the C++: each reader tests that the class has a layout and the object the slot, and that the slot holds no unboxed Float and is set;
 each Array read tests the index's tag, adjusts a negative index, tests the bound and the item for an unboxed Float.
+
+**Frame registers for the C backend: tried, not kept.** A pass in `pathb-c-emit.rb` gave each frame word that a function loads or stores a C local, wrote the
+changed words back before each call and loaded the live ones again where ways meet (a forward pass for valid and dirty words, a backward one for liveness). The
+programs were right, with a collection at every allocation too, but slower: 22 % with a reload of every word after every call, 4 % with the lazy scheme (3.6 % more
+instructions). gcc already forwards a frame word from its store to its loads between two calls and loads it again only where it is read, so a pass can only add
+loads at the joins. What `MRBBC_FRAME_REGS` gains under QBE (4.5 %) gcc has by itself.
 
 `FAST_ENTRY` is the first step against 1 to 3 for the small methods. The typed facts (`PARAM_FACTS`, `ELEM_FACTS`) remove tests of classes, not yet those of integers.
 
