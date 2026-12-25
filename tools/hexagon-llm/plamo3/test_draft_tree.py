@@ -38,11 +38,11 @@ class Model:
         hidden, pos, mask, wslot = tree_inputs(self.emb, tokens, parents, positions, slots, seen, self.rows, self.cache_len)
         for r in range(self.rows):  # the scatter: every row writes, padding rows what the last real one does
             self.slots[int(wslot[r])] = (int(pos[r]), int(hidden[r, 0]))
-        ids = self.rng.integers(100, 900, (3, self.rows, TOPK))
+        ids = self.rng.integers(100, 900, (1 + len(self.hit), self.rows, TOPK))
         for r in range(self.rows):
             sees = [self.slots[c] for c in np.nonzero(mask[r] == 0)[0]]
             assert sorted(p for p, _ in sees) == list(range(int(pos[r]) + 1)), "a row sees each position up to its own once"
-            for k in range(3):
+            for k in range(1 + len(self.hit)):
                 t = choice(sees)
                 sees.append((int(pos[r]) + 1 + k, t))
                 rank = 0 if k == 0 else int(np.searchsorted(np.cumsum(self.hit[k - 1]), self.rng.random()))
@@ -78,6 +78,10 @@ def main():
                 assert rate == 1.0
             elif name == "all right":
                 assert rate > 2.5
+    # three heads (export_q8b.py --draft-k 3): the tree with a third level
+    d = TreeDecoder(Model(8, 96, [[1.0, 0, 0, 0]] * 3, 5).step, 8, 96)
+    assert [d.generate(p, 30, {1}) for p in prompts] == want
+    assert sum(len(w) - 1 for w in want) / d.passes > 3.0
     # the same prompt twice: all of it but the last token (whose row gives the first choice) is kept
     d = TreeDecoder(Model(8, 96, hit, 5).step, 8, 96)
     assert d.generate(prompts[0], 30, {1}) == d.generate(prompts[0], 30, {1}) and d.reused == len(prompts[0]) - 1

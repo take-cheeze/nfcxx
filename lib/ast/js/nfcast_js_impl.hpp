@@ -87,38 +87,42 @@ struct GcObj {
 
 struct Str;
 
-// A string's UTF-16 text. The concatenation of two long strings is kept as its halves (ROPE) and joined the first time
-// the text is read, so that appending in a loop does not copy the whole string each time.
+// A string's UTF-16 text, which ends in a NUL that is not counted. It lies after the Str in the same cell (new_str), or, when
+// long, in a std::u16string of its own (HELD). The concatenation of two long strings is kept as its halves (ROPE) and joined
+// the first time the text is read, so that appending in a loop does not copy the whole string each time.
 struct StrText {
-  mutable std::u16string v;
+  mutable const char16_t* p = u"";
+  mutable std::size_t n = 0;
   mutable Str *left = nullptr, *right = nullptr;
-  mutable std::size_t n = 0;  // the length, while the halves are not joined
+  mutable std::u16string* held = nullptr;
   StrText() {}
-  StrText(std::u16string x) : v(std::move(x)) {}
-  StrText& operator=(std::u16string x) {
-    v = std::move(x);
-    left = right = nullptr;
-    return *this;
+  StrText(const StrText&) = delete;
+  StrText& operator=(const StrText&) = delete;
+  ~StrText() { delete held; }
+  void hold(std::u16string x) const {
+    held = new std::u16string(std::move(x));
+    p = held->data();
+    n = held->size();
   }
   void join() const;  // nfcast_js_obj.cpp
-  const std::u16string& get() const {
+  std::u16string_view get() const {
     if (left) join();
-    return v;
+    return {p, n};
   }
-  operator const std::u16string&() const { return get(); }
+  std::u16string str() const { return std::u16string(get()); }
   operator std::u16string_view() const { return get(); }
-  std::size_t size() const { return left ? n : v.size(); }
-  std::size_t length() const { return size(); }
-  bool empty() const { return size() == 0; }
+  std::size_t size() const { return n; }
+  std::size_t length() const { return n; }
+  bool empty() const { return n == 0; }
   char16_t operator[](std::size_t i) const { return get()[i]; }
   char16_t back() const { return get().back(); }
   char16_t front() const { return get().front(); }
-  std::u16string::const_iterator begin() const { return get().begin(); }
-  std::u16string::const_iterator end() const { return get().end(); }
+  std::u16string_view::const_iterator begin() const { return get().begin(); }
+  std::u16string_view::const_iterator end() const { return get().end(); }
   const char16_t* data() const { return get().data(); }
-  const char16_t* c_str() const { return get().c_str(); }
+  const char16_t* c_str() const { return get().data(); }
   template <class... A>
-  std::u16string substr(A&&... a) const {
+  std::u16string_view substr(A&&... a) const {
     return get().substr(std::forward<A>(a)...);
   }
   template <class... A>
@@ -162,20 +166,22 @@ template <class T>
 bool operator!=(const T& a, const StrText& b) {
   return a != b.get();
 }
-inline std::u16string operator+(const StrText& a, const StrText& b) { return a.get() + b.get(); }
+inline std::u16string operator+(const StrText& a, const StrText& b) { return a.str().append(b.get()); }
 template <class T>
 std::u16string operator+(const StrText& a, const T& b) {
-  return a.get() + b;
+  return a.str() + b;
 }
 template <class T>
 std::u16string operator+(const T& a, const StrText& b) {
-  return a + b.get();
+  return a + b.str();
 }
 
 struct Str : GcObj {
   StrText s;
   std::uint32_t hash = 0;
   bool atom = false;  // interned: property keys are atoms, compared by pointer
+  bool inl = false;   // the text is in this cell
+  static std::size_t cell_size(std::size_t n) { return sizeof(Str) + (n + 1) * sizeof(char16_t); }
 };
 
 struct Symbol : GcObj {
@@ -534,12 +540,12 @@ constexpr std::size_t kMaxStr = std::size_t(1) << (sizeof(void*) == 4 ? 27 : 28)
 
 struct RegexProg;
 // Null with ERR set when PATTERN / FLAGS is not a regular expression.
-RegexProg* regex_compile(const std::u16string& pattern, const std::u16string& flags, std::string& err);
+RegexProg* regex_compile(std::u16string_view pattern, std::u16string_view flags, std::string& err);
 void regex_free(RegexProg* p);
 int regex_groups(const RegexProg* p);  // with group 0
 const std::vector<std::pair<std::u16string, int>>& regex_names(const RegexProg* p);
 // A match starting exactly at AT: CAPS gets each group's start and end (-1: it did not take part).
-bool regex_search(RegexProg* p, const std::u16string& s, std::size_t from, bool sticky, std::vector<int>& caps);
+bool regex_search(RegexProg* p, std::u16string_view s, std::size_t from, bool sticky, std::vector<int>& caps);
 
 struct ArrayBufferObj : Object {
   std::vector<std::uint8_t> bytes;
@@ -575,6 +581,7 @@ struct DataViewObj : Object {
 // nfcast_js_typed.cpp: a typed array's length now (0 when detached or out of bounds) and its elements.
 bool ta_out_of_bounds(TypedArrayObj* t);
 std::size_t ta_length(Object* o);
+bool is_ta_length(Value getter);  // the built-in getter of length
 bool ta_can_freeze(Object* o);  // no elements now nor later, or an immutable buffer
 bool ta_get_index(StateImpl& I, Object* o, std::uint32_t i, Value& out);  // false: no such element
 bool ta_put_index(StateImpl& I, Object* o, std::uint32_t i, Value v);  // false: the conversion threw
@@ -876,6 +883,7 @@ struct StateImpl : Intrinsics {
   const Look* look_above(Object* o, const Key& k) {
     return k.is_index || !o->proto || k.atom->gk != G_STR ? nullptr : look(0, nullptr, o->proto, static_cast<Str*>(k.atom));
   }
+  Str* char_atoms[256] = {};  // the strings of one Latin-1 character, the same way
   Str* int_atoms[1024] = {};  // the atoms of small index keys, made when first asked for and kept
   void chain_changed(Object* o) {
     if (o->in_chain) look_gen++;
@@ -907,7 +915,11 @@ struct StateImpl : Intrinsics {
 
   // ---- nfcast_js_obj.cpp: heap, strings, properties, conversions ----
   void link(GcObj* o, GcKind k);
-  Str* new_str(std::u16string s);
+  Str* new_str(std::u16string_view s);
+  Str* new_str(std::u16string&& s);  // a long one is kept, not copied
+  Str* new_str(const char16_t* s) { return new_str(std::u16string_view(s)); }
+  Str* new_str(std::u16string_view a, std::u16string_view b);  // a + b
+  Str* char_str(char16_t c);  // the string of one code unit
   Str* new_str_utf8(std::string_view s);
   Str* intern(std::u16string_view s);
   Str* intern_ascii(const char* s);
@@ -922,7 +934,7 @@ struct StateImpl : Intrinsics {
   Str* new_rope(Str* a, Str* b);  // a + b, joined when read
   Str* key_name(const Key& k, const char* prefix);
   std::unordered_map<std::u16string, RegexProg*> regex_cache;
-  RegexProg* regex_cached(const std::u16string& pattern, const std::u16string& flags, std::string& err);
+  RegexProg* regex_cached(std::u16string_view pattern, std::u16string_view flags, std::string& err);
   void regex_cache_clear();
   Function* new_function(std::uint8_t kind);
   Function* new_native(const char* name, NativeFn fn, int length, void* data = nullptr);
@@ -1008,7 +1020,7 @@ struct StateImpl : Intrinsics {
   bool get_proto(Object* o, Object*& out);
   bool is_array_deep(Value v, bool& out);  // IsArray: through proxies
   // BigInt (nfcast_js_bigint.cpp).
-  bool bigint_from_text(const std::u16string& text, Value& out);  // false: not a BigInt's text (nothing is thrown)
+  bool bigint_from_text(std::u16string_view text, Value& out);  // false: not a BigInt's text (nothing is thrown)
   bool bigint_from_double(double d, Value& out);                  // D is an integer
   bool bigint_from_i64(std::int64_t v, bool is_signed, Value& out);
   std::uint64_t bigint_to_u64(Value v);  // modulo 2^64
@@ -1187,8 +1199,8 @@ bool unicode_string_property(const std::string& name, std::vector<std::u32string
 bool unicode_id(std::uint32_t c, bool start);
 std::uint32_t regex_canon(std::uint32_t c, bool unicode);
 const std::vector<std::pair<std::uint32_t, std::uint32_t>>& regex_case_pairs(bool unicode);
-std::u16string string_to_case(const std::u16string& s, bool upper);
-bool unicode_normalize(const std::u16string& s, bool compat, bool composed, std::u16string& out);
+std::u16string string_to_case(std::u16string_view s, bool upper);
+bool unicode_normalize(std::u16string_view s, bool compat, bool composed, std::u16string& out);
 // nfcast_js_regex.cpp: RegExp (after the generics object exists).
 void init_lib_regex(StateImpl& I);
 // nfcast_js_text.cpp: String, Number, Boolean, Symbol, Math and JSON.
@@ -1200,6 +1212,8 @@ Function* def_ctor(StateImpl& I, const char* name, NativeFn fn, int length, Obje
 
 std::string utf16_to_utf8(std::u16string_view s);
 std::u16string utf8_to_utf16(std::string_view s);
+// The digits of an integer below 1e15 in absolute value, at the end of buf; empty for another number.
+std::u16string_view int_digits(double d, char16_t (&buf)[24]);
 bool append_int(std::u16string& out, double d);  // D appended to OUT when it is an integer whose digits are its text
 std::uint64_t hash_value(Value v);  // for Map / Set keys (SameValueZero)
 const char* op_name(int op);

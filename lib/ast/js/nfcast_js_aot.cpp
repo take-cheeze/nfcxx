@@ -50,7 +50,7 @@ AotHash aot_hash(const FuncProto* p) {
       memcpy(&bits, &v.n, 8);
       m.word(bits);
     } else if (v.t == T_STR) {
-      const std::u16string& s = as_str(v)->s;
+      std::u16string_view s = as_str(v)->s;
       m.word(s.size());
       for (char16_t c : s) m.word(c);
     }
@@ -360,6 +360,14 @@ bool aot_ta_num(TypedArrayObj* t, std::uint32_t i, double& out) {
   }
 }
 
+// ToUint8Clamp: to the nearest integer, ties to even.
+static inline std::uint8_t clamp8(double v) {
+  if (!(v > 0)) return 0;
+  if (v >= 255) return 255;
+  const int k = static_cast<int>(v);
+  return static_cast<std::uint8_t>(k == v ? k : static_cast<int>(std::nearbyint(v)));
+}
+
 bool aot_ta_store(StateImpl& I, TypedArrayObj* t, std::uint32_t i, double v) {
   std::uint8_t* p;
   switch (t->kind) {
@@ -372,6 +380,7 @@ bool aot_ta_store(StateImpl& I, TypedArrayObj* t, std::uint32_t i, double v) {
   }
     X(K_I8, std::uint8_t, 0, num_to_int32(v))
     X(K_U8, std::uint8_t, 0, num_to_int32(v))
+    X(K_U8C, std::uint8_t, 0, clamp8(v))
     X(K_I16, std::uint16_t, 1, num_to_int32(v))
     X(K_U16, std::uint16_t, 1, num_to_int32(v))
     X(K_I32, std::int32_t, 2, num_to_int32(v))

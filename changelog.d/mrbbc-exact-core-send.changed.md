@@ -1,0 +1,1 @@
+- mrbbc: a send to a value the type facts prove an Array, a String, a Hash or an Integer itself is the builtin's with no lookup, also when classes of the program define the name (`EXACT_CORE_SEND`). `nil?` and `~` of a small integer are lowered in place.

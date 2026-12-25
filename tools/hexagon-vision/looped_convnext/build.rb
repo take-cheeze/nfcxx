@@ -2,8 +2,9 @@
 # frozen_string_literal: true
 # export.py's folder -> a tghx artifact for onnx-remote-hexagon-worker (scripts/uopgen/targets/hexagon_convnext.rb).
 #
-#   build.rb WEIGHTS_DIR OUT.tghx [--keep DIR] [--trace] [--stop N]
+#   build.rb WEIGHTS_DIR OUT.tghx [--pixels] [--keep DIR] [--trace] [--stop N]
 #
+# --pixels: the input is uint8 [3, 224, 224] pixels instead of normalized float32 (a quarter of the bytes to send);
 # --trace: the output is followed by the ticks at which every task and matrix job started and ended (trace.py reads them);
 # --stop N: the output is the feature map after N steps (stem, blocks and downsamplings), for comparison with reference.py.
 # Needs HEXAGON_SDK_ROOT and HEXAGON_TOOLCHAIN.
@@ -13,7 +14,7 @@ require_relative "../../../scripts/uopgen/targets/hexagon_convnext"
 
 DG = UopGen::DSPGraph
 keep = stop = nil
-trace = false
+trace = pixels = false
 args = []
 it = ARGV.each
 loop do
@@ -21,12 +22,13 @@ loop do
   when "--keep" then keep = it.next
   when "--stop" then stop = Integer(it.next)
   when "--trace" then trace = true
+  when "--pixels" then pixels = true
   else args << a
   end
 end
-abort "usage: build.rb WEIGHTS_DIR OUT.tghx [--keep DIR] [--trace] [--stop N]" unless args.size == 2
+abort "usage: build.rb WEIGHTS_DIR OUT.tghx [--pixels] [--keep DIR] [--trace] [--stop N]" unless args.size == 2
 meta = JSON.parse(File.read(File.join(args[0], "meta.json")))
-cap, lines, plan = UopGen::HexagonConvNeXt.capture(meta, File.binread(File.join(args[0], "weights.bin")), stop: stop, trace: trace)
+cap, lines, plan = UopGen::HexagonConvNeXt.capture(meta, File.binread(File.join(args[0], "weights.bin")), stop: stop, trace: trace, pixels: pixels)
 work = keep || Dir.mktmpdir("lcn-")
 begin
   FileUtils.mkdir_p(work)

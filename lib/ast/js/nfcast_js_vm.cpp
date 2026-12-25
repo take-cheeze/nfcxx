@@ -717,13 +717,10 @@ bool add_slow(StateImpl& I) {
   Value a = I.sp[-2], b = I.sp[-1];
   // short text and a number: built in place
   if ((a.t == T_STR && b.t == T_NUM && as_str(a)->s.size() < 100) || (a.t == T_NUM && b.t == T_STR && as_str(b)->s.size() < 100)) {
-    std::u16string out;
-    const std::u16string& text = as_str(a.t == T_STR ? a : b)->s;
-    out.reserve(text.size() + (text.size() > 2 ? 8 : 5));
-    if (a.t == T_STR) out = text;
-    if (append_int(out, a.t == T_STR ? b.n : a.n)) {
-      if (b.t == T_STR) out += text;
-      I.sp[-2] = sv(I.new_str(std::move(out)));
+    char16_t buf[24];
+    const std::u16string_view text = as_str(a.t == T_STR ? a : b)->s, digits = int_digits(a.t == T_STR ? b.n : a.n, buf);
+    if (!digits.empty()) {
+      I.sp[-2] = sv(a.t == T_STR ? I.new_str(text, digits) : I.new_str(digits, text));
       I.sp--;
       return true;
     }
@@ -734,7 +731,7 @@ bool add_slow(StateImpl& I) {
     if (!I.to_str(a, x) || !I.to_str(b, y)) return false;
     if (x->s.size() + y->s.size() > kMaxStr) return I.throw_error("RangeError", "Invalid string length");
     // long results stay in two halves (ROPE)
-    I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : x->s.size() + y->s.size() >= 128 ? sv(I.new_rope(x, y)) : sv(I.new_str(x->s + y->s));
+    I.sp[-2] = y->s.empty() ? sv(x) : x->s.empty() ? sv(y) : x->s.size() + y->s.size() >= 128 ? sv(I.new_rope(x, y)) : sv(I.new_str(x->s, y->s));
   } else {
     Value x, y;
     if (!I.to_numeric(a, x) || !I.to_numeric(b, y)) return false;
@@ -1010,6 +1007,10 @@ static inline Prop* cached_prop(Object* o, const Str* name, const Ins* site) {
   std::size_t at = static_cast<std::uint32_t>(site->b) - 1u;
   return at < o->props.size() && o->props[at].key == name && !o->is_proxy ? &o->props[at] : nullptr;
 }
+// x.length of an array, of a loop's condition mostly (get_named answers it too).
+static inline bool is_array_length(const StateImpl& I, const Object* o, const GcObj* name) {
+  return name == I.a_length && o->cls == C_ARRAY && !o->is_proxy;
+}
 // A value in two parts. A tag and a number are written separately, and a 16-byte load of both would wait for the two
 // stores to reach the cache, so the hot instructions copy with this and not with `=`.
 static inline void copy_to(Value& to, const Value& from) {
@@ -1018,33 +1019,51 @@ static inline void copy_to(Value& to, const Value& from) {
   std::memcpy(&bits, &from.n, sizeof bits);
   std::memcpy(&to.n, &bits, sizeof bits);
 }
-// X[Y] and X[Y] = V where a look at the operands settles it: an element that is there, of an array or a typed array.
-static inline bool elem_to(Value& to, const Value& x, const Value& y) {
-  if (x.t != T_OBJ || y.t != T_NUM) return false;
-  Object* o = as_obj(x);
-  std::uint32_t i;
+// X[I] and X[I] = V where a look at the operands settles it: an element that is there, of an array or a typed array.
+static inline bool elem_at(Value& to, Object* o, std::uint32_t i) {
   if (o->cls == C_ARRAY) {
     const Array* a = static_cast<const Array*>(o);
-    if (!is_index_num(y.n, i) || i >= a->elems.size() || a->elems[i].is_uninit()) return false;
+    if (i >= a->elems.size() || a->elems[i].is_uninit()) return false;
     copy_to(to, a->elems[i]);
     return true;
   }
   double d;
-  if (o->cls != C_TYPEDARRAY || !is_index_num(y.n, i) || !aot_ta_num(static_cast<TypedArrayObj*>(o), i, d)) return false;
+  if (o->cls != C_TYPEDARRAY || !aot_ta_num(static_cast<TypedArrayObj*>(o), i, d)) return false;
   to = Value::number(d);
   return true;
 }
-static inline bool elem_from(StateImpl& I, const Value& x, const Value& y, const Value& v) {
-  if (x.t != T_OBJ || y.t != T_NUM) return false;
-  Object* o = as_obj(x);
-  std::uint32_t i;
+static inline bool elem_put(StateImpl& I, Object* o, std::uint32_t i, const Value& v) {
   if (o->cls == C_ARRAY) {
     Array* a = static_cast<Array*>(o);
-    if (!is_index_num(y.n, i) || i >= a->elems.size() || a->elems[i].is_uninit() || a->frozen) return false;
+    if (i >= a->elems.size() || a->elems[i].is_uninit() || a->frozen) return false;
     copy_to(a->elems[i], v);
     return true;
   }
-  return o->cls == C_TYPEDARRAY && v.t == T_NUM && is_index_num(y.n, i) && aot_ta_store(I, static_cast<TypedArrayObj*>(o), i, v.n);
+  return o->cls == C_TYPEDARRAY && v.t == T_NUM && aot_ta_store(I, static_cast<TypedArrayObj*>(o), i, v.n);
+}
+static inline bool elem_to(Value& to, const Value& x, const Value& y) {
+  std::uint32_t i;
+  return x.t == T_OBJ && y.t == T_NUM && is_index_num(y.n, i) && elem_at(to, as_obj(x), i);
+}
+static inline bool elem_from(StateImpl& I, const Value& x, const Value& y, const Value& v) {
+  std::uint32_t i;
+  return x.t == T_OBJ && y.t == T_NUM && is_index_num(y.n, i) && elem_put(I, as_obj(x), i, v);
+}
+// A hole, or the element just past the end, of an ordinary array (PLAIN_PROTOS: no setter can be in the way).
+static inline bool elem_add(StateImpl& I, Object* o, std::uint32_t i, const Value& v) {
+  if (o->cls != C_ARRAY) return false;
+  Array* a = static_cast<Array*>(o);
+  if (i > a->elems.size() || a->frozen || a->fixed_len || a->sparse || !a->extensible || a->is_proxy || a->proto != I.array_proto || !I.plain_protos()) return false;
+  if (i == a->elems.size()) a->elems.push_back(v);
+  else a->elems[i] = v;
+  return true;
+}
+
+bool State::get_index(Value obj, std::uint32_t i, Value* out) {
+  return (obj.t == T_OBJ && elem_at(*out, as_obj(obj), i)) || I->get_prop(obj, I->key_index(i), *out) >= 0;
+}
+bool State::set_index(Value obj, std::uint32_t i, Value v) {
+  return (obj.t == T_OBJ && (elem_put(*I, as_obj(obj), i, v) || elem_add(*I, as_obj(obj), i, v))) || I->put_prop(obj, I->key_index(i), v) >= 0;
 }
 
 bool StateImpl::run() {
@@ -1189,6 +1208,13 @@ reload:
           if (p && !(p->flags & P_ACCESSOR)) {
             copy_to(*lsp++, p->v);
             if (in.op == OP_LOCAL_METHOD) copy_to(*lsp++, b);
+            pc++;
+            HNEXT;
+          }
+          if (in.op == OP_LOCAL_PROP && is_array_length(*this, as_obj(b), code->consts[pc->a].p)) {
+            const double n = static_cast<double>(static_cast<const Array*>(as_obj(b))->elems.size());
+            lsp->t = T_NUM;
+            (lsp++)->n = n;
             pc++;
             HNEXT;
           }
@@ -1468,6 +1494,12 @@ reload:
             copy_to(lsp[-1], p->v);
             HNEXT;
           }
+          if (is_array_length(*this, as_obj(lsp[-1]), code->consts[in.a].p)) {
+            const double n = static_cast<double>(static_cast<const Array*>(as_obj(lsp[-1]))->elems.size());
+            lsp[-1].t = T_NUM;
+            lsp[-1].n = n;
+            HNEXT;
+          }
         }
         Value b = lsp[-1], out, getter;
         if (b.t == T_OBJ && get_named(as_obj(b), as_str(code->consts[in.a]), const_cast<Ins*>(pc - 1), out)) {
@@ -1571,13 +1603,9 @@ reload:
           HNEXT;
         }
         Value b = lsp[-3], kv = lsp[-2], v = lsp[-1], setter;
-        if (b.t == T_OBJ && kv.t == T_NUM && as_obj(b)->cls == C_ARRAY) {
-          Array* a = static_cast<Array*>(as_obj(b));
+        if (b.t == T_OBJ && kv.t == T_NUM) {
           std::uint32_t i;
-          // a hole, or the element just past the end, of an ordinary array (PLAIN_PROTOS: no setter can be in the way)
-          if (is_index_num(kv.n, i) && i <= a->elems.size() && !a->frozen && !a->fixed_len && !a->sparse && a->extensible && !a->is_proxy && a->proto == array_proto && plain_protos()) {
-            if (i == a->elems.size()) a->elems.push_back(v);
-            else a->elems[i] = v;
+          if (is_index_num(kv.n, i) && elem_add(*this, as_obj(b), i, v)) {
             lsp[-3] = v;
             lsp -= 2;
             HNEXT;
@@ -2060,7 +2088,7 @@ reload:
         if (callee.t == T_OBJ && as_obj(callee) == eval_fn && n >= 1 && sp[-n].t == T_STR) {
           FuncProto::EvalSite& site = code->eval_sites[in.b];
           FuncProto* p;
-          auto known = site.cache.find(as_str(sp[-n])->s.get());  // EVAL_CACHE
+          auto known = site.cache.find(as_str(sp[-n])->s.str());  // EVAL_CACHE
           if (known != site.cache.end()) {
             p = known->second;
           } else {

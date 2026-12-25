@@ -1156,7 +1156,7 @@ struct Compiler {
       for (auto& w : site.withs)
         if (w.first == l) env.scope->with_var = as_str(caller->consts[w.second])->s, dynamic = true;
       for (std::size_t i = 0; i < site.names.size(); i++)
-        if (site.levels[i] == l) env.scope->vars[as_str(caller->consts[site.names[i]])->s] = VarInfo{static_cast<int>(i), static_cast<VKind>(site.kinds[i])};
+        if (site.levels[i] == l) env.scope->vars[as_str(caller->consts[site.names[i]])->s.str()] = VarInfo{static_cast<int>(i), static_cast<VKind>(site.kinds[i])};
     }
     for (std::size_t i = 0; i < site.names.size(); i++) new_slot(&env, true);
     FS f;
@@ -1168,7 +1168,7 @@ struct Compiler {
     f.is_eval = true;
     if (!strict)
       for (std::size_t i = 0; i < site.names.size(); i++)
-        if (site.own[i] == 1) f.own.insert(as_str(caller->consts[site.names[i]])->s);
+        if (site.own[i] == 1) f.own.insert(as_str(caller->consts[site.names[i]])->s.str());
     if (!strict && !site.global_code && site.evars >= 0) f.evars = as_str(caller->consts[site.evars])->s;
     f.is_script = site.global_code && !strict;  // new var and function names of sloppy eval in global code are globals
     fs = &f;

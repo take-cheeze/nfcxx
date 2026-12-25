@@ -319,12 +319,19 @@ std::vector<int> core_first_kinds(const std::string &name, unsigned n) {
   if (name == "call") return {kGcClo};
   return {};
 }
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false);
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
   if (core_first_kinds(name, n).empty() || sh.top.count(name) != 0) return false;
   const bool native = sh.native_names.count(name) != 0;
   if (native ? !g_no_core_natives || g_no_sym_names : sh.defined.count(name) == 0) return false;
+  return core_program_free(sh, name, native);
+}
+// Whether no method of the program answers name on a value of a core class (and with native, no native does: the runtime
+// refuses one of the name on a core class, g_core_first_natives). exact: on a value of the core class itself, which a class
+// of the program is never above; else also on an instance of a subclass, which has the core class's kind byte.
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact) {
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_no_bind.count(name) != 0 ||
       g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global)
     return false;
@@ -364,6 +371,7 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
       if (sh.include_calls) return false;
       continue;
     }
+    if (exact) continue;
     std::vector<std::string> chain;
     if (!class_chain(sh, home, chain)) return false;
     for (const std::string &scope : chain) {
@@ -458,8 +466,102 @@ void emit_struct_kwinit(Ctx &c, const Shared &sh, unsigned a) {
   if (kw != sh.struct_kwinit.end()) c.line("(eval (call void &\"mrbbc_struct_kwinit\" " + c.reg(a) + " (const int " + num(kw->second) + ")))");
 }
 
+void call_facts_send_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts);
+// Whether a send of name to a value the facts prove of a core class itself is the builtin's alone: a builtin's name that the
+// program or a native defines too (else the send is the builtin's as it is), on no core class
+bool exact_core_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  if (!g_core_first || !g_direct_static_sends || g_module_mode || k != 0 || n == 15 || has_blk) return false;
+  if (!mruby_builtin_name(name) || sh.top.count(name) != 0) return false;
+  const bool native = sh.native_names.count(name) != 0;
+  if (native ? !g_no_core_natives || g_no_sym_names : sh.defined.count(name) == 0) return false;
+  return core_program_free(sh, name, native, true);
+}
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
+  // NIL_SPLIT: the facts give the receiver as nil or a value of one kind (an instance variable before its first store, a
+  // result that may be nil). One test of nil, then the send as the kind alone lowers it; nil takes the send as it was.
+  if (c.send_maybe != kTyNone && c.site_facts != nullptr && mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 &&
+      (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.args.at(0) == a && !g_module_mode && c.vcall == nullptr &&
+      !stk_has_site(c) && !esc_has_site(c) && !c.fret_meth && !c.fret_acc && c.spec_name != name && !c.core_first &&
+      !c.core_first_rest && !c.no_recv_guard && c.typed_pc != in.pc && c.recv_pc != in.pc && c.new_pc != in.pc &&
+      c.exact_arr_pc != in.pc && (c.kind == Kind::Method || c.kind == Kind::Block)) {
+    const int kind = c.send_maybe;
+    c.send_maybe = kTyNone;
+    std::map<std::uint32_t, int> with = *c.site_facts;
+    const std::map<std::uint32_t, int> without = with;
+    with[a] = kind;
+    const auto prepare = [&](const std::map<std::uint32_t, int> &facts) {
+      typed_direct_prepare(c, sh, in, facts);
+      exact_core_prepare(c, sh, in, facts);
+      recv_direct_prepare(c, sh, in, facts);
+      if (c.recv_pc == SIZE_MAX && c.new_pc == SIZE_MAX) call_facts_send_prepare(c, sh, in, facts);
+    };
+    prepare(with);
+    std::vector<std::string> classes;
+    const bool gains = c.recv_pc == in.pc || c.typed_pc == in.pc || c.exact_arr_pc == in.pc ||
+                       (!guard_table_mode() && proven_arm(sh, kind, name, n, classes) >= 0) ||
+                       (ty_exact_core(kind) && exact_core_send(sh, name, n, k, has_blk));
+    prepare(without);
+    if (gains) {
+      const std::string nil = is_nil(c, c.reg(a));
+      c.line("(if " + nil + " (then");
+      c.no_recv_guard = true;
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "z", closed_blk);
+      c.no_recv_guard = false;
+      c.line(") (else");
+      prepare(with);
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "y", closed_blk);
+      c.line("))");
+      prepare(without);
+      return;
+    }
+  }
+  const bool plain_send = mode == SendMode::kDirect && !has_blk && k == 0 && n != 15 && !g_module_mode &&
+                          (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && in.args.at(0) == a && c.vcall == nullptr &&
+                          !stk_has_site(c) && !esc_has_site(c) && !c.fret_meth && !c.fret_acc && c.typed_pc != in.pc &&
+                          c.recv_pc != in.pc && c.new_pc != in.pc && c.exact_arr_pc != in.pc &&
+                          (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0);
+  // the builtin of a name neither the program nor a native defines, in place: nil? of any value, ~ of a small integer
+  // (the word of ~v is minus the word of v)
+  if (plain_send && n == 0 && word_layout() && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
+      (name == "nil?" || (name == "~" && c.send_fact == kTySmall))) {
+    sh.shadow.insert(name);
+    const std::string r = c.reg(a);
+    if (name == "nil?") {
+      const std::string nil = is_nil(c, r);
+      c.line("(if " + nil + " (then");
+      store_tag(c, r, kTagTrue);
+      c.line(") (else");
+      store_tag(c, r, kTagFalse);
+      c.line("))");
+    } else {
+      const std::string w = load_word(c, r), v = c.fresh(), p = c.fresh();
+      c.line("(let " + v + " " + wty() + " (wsub " + wty() + " " + wconst(0) + " " + w + "))");
+      c.line("(let " + p + " (ptr " + wty() + ") (offset " + r + " 0))");
+      c.line("(store " + wty() + " " + p + " " + v + ")");
+    }
+    return;
+  }
+  // EXACT_CORE_SEND: the facts prove the receiver a value of a core class itself (an Array literal's, a String's, an
+  // Integer), which no method of the program answers: the builtin, with no lookup. (A form the builtin's lowering refuses
+  // stays the send it was.)
+  if (plain_send && !c.core_first && !c.core_first_rest && ty_exact_core(c.send_fact) && exact_core_send(sh, name, n, k, has_blk)) {
+    const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
+    const bool guard = c.no_recv_guard;
+    bool ok = true;
+    c.core_first = c.no_recv_guard = true;
+    try {
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "x", closed_blk);
+    } catch (const Refused &) {
+      ok = false;
+    }
+    c.core_first = false;
+    c.no_recv_guard = guard;
+    if (ok) return;
+    const std::string all = c.body.str();
+    c.body.str(all.substr(0, static_cast<std::size_t>(mark)));
+    c.body.seekp(0, std::ios::end);
+  }
   // (not at a send whose arguments another rule keeps out of their registers: a literal Array argument left virtual for
   // the callee, a stack site with arguments, a specialized site that may hold a Float unboxed. A site that asks a program
   // method for an unboxed Float asks in that method's branch only, so the builtin's arm leaves its value in the register as
