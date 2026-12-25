@@ -4229,6 +4229,8 @@ first-party files none. `tests/borrowck/cases/valid_cxx.cpp` and `opaque_ok.cpp`
   checker finds the scopes that a label is in and opens their dead slots as uninitialized at the label.
 - **A temporary bound to a reference** (`const int &i = n + 1;`) lives as long as the reference: the front end puts its
   `(scope-end)` at the reference's, not at the end of the full expression.
+- **A handler inside a handler** catches an object of its own, whose end is not that of the outer one. From there on the outer object is
+  not followed, so a pointer into it that outlives the outer handler is missed.
 - **A thrown pointer.** `catch (const char *s)` gets the pointer that was thrown, not the address of the exception object, and may
   return it. The address of a caught object, or of its member, still ends with the handler.
 - **A temporary alive at a `throw`** (`throw std::string(std::string(n, 'x'));` in a loop). The unwind destroys it, but its slot, which
@@ -4557,6 +4559,12 @@ general suites and is not gated.
 
 Local check before pushing: `scripts/pathb-borrowck-gate.sh` (needs `build/pathb`). A deliberately dangling local
 (`int* p; { int x = 0; p = &x; } return *p;`) in a touched file fails with `main: use-after-scope: x`.
+
+The gate checks each file a second time as the driver's `-fborrowck` does (`scripts/pathb-borrowck-census.sh -w`: `--assume-calls
+--lenient-init`), which also checks functions that call something without a contract. What only that finds is a `WARN` line, and an
+annotation on GitHub, and fails nothing. Most first-party files are built by the system's compiler, so no build would show it. The suites
+that do build first-party code with `nfcxx` (`tests/ast`, `tests/ffi`, `tests/sqlite`) compile it with `NFCXX_BORROWCK=warn` and print
+what it reports.
 
 ### Census of the files that use `std::optional` (before the optional layout merged)
 

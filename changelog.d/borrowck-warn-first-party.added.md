@@ -1,0 +1,1 @@
+- The borrow checker's CI gate also reports, as warnings, what `-fborrowck` finds in the first-party files of a change, and the `ast`, `ffi` and `sqlite` suites build with `-fborrowck=warn`.

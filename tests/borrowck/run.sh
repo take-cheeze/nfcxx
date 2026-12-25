@@ -53,6 +53,10 @@ then ok "the CI gate passes a clean file"; else bad "the CI gate on ok.cpp"; cat
 if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/dangle.cpp" > "$tmp/err" 2>&1; then bad "the CI gate passed dangle.cpp"
 elif grep -q '^FAIL .*lifetime error ([1-9]' "$tmp/err"; then ok "the CI gate fails on a lifetime error"; else bad "the CI gate on dangle.cpp"; cat "$tmp/err"; fi
 
+# What only the driver's view finds (a function that calls something without a contract) is a warning of the gate, not a failure.
+if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/large_local_error.cpp" > "$tmp/err" 2>&1 && grep -q '^WARN ' "$tmp/err" && grep -q 'use-after-scope: inner' "$tmp/err"
+then ok "the CI gate warns of what -fborrowck finds"; else bad "the CI gate on large_local_error.cpp"; cat "$tmp/err"; fi
+
 # 7. The compile cache keeps a checked object under its own key: one built without the flag is not taken back with it, one that was
 # checked is, and a failed check stores nothing.
 cached() { $nfcxx "$@" --cache="$tmp/cache" --cache-log="$tmp/cache.log" -o "$tmp/cached.o" 2>"$tmp/err"; }

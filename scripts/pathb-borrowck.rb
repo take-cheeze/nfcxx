@@ -6273,6 +6273,9 @@ class LocalLifetime
       []
     when '__cxa_begin_catch'
       raise BadIR, "#{name} form" unless args.length == 1
+      # A handler inside a handler catches another object, and its end is not the outer one's: what points into the outer object is
+      # no longer followed.
+      invalidate_pointers(state, ['eh'], 'external')
       # (of a thrown pointer the call returns the pointer, which is no local's address: see the store into 'eh')
       [@eh_pointer_catch && @eh_pointer_catch[x.object_id] ? 'external' : 'eh']
     when '__cxa_end_catch'
