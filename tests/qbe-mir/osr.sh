@@ -16,7 +16,7 @@
 #   - the code cache with the sljit tier's code that asks for continuations (tests/qbe-mir/cache.sh).
 #   tests/qbe-mir/osr.sh [--bench]     build first: scripts/setup-qbe-mir.sh
 # --bench also prints the measurements of the note: each kernel called once with sljit alone (QBEMIR_TIERUP=0),
-# tiered, tiered with on-stack replacement and MIR -O2 alone: the call's time, and with valgrind the process's
+# tiered, tiered with on-stack replacement and MIR -O2 alone: the call's time (the best of 7), and with valgrind the process's
 # instruction count (the times vary with the machine's load; the counts do not).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -120,11 +120,15 @@ if [ "${1:-}" = "--bench" ]; then
     for m in "sljit alone:QBEMIR_TIERUP=0:sljit" "tiered:QBEMIR_OSR=0:sljit" "tiered, QBEMIR_OSR=1:QBEMIR_OSR=1:sljit" \
              "MIR -O2 alone:QBEMIR_OSR=0:O2"; do
       IFS=: read -r label e mode <<<"$m"
-      # shellcheck disable=SC2086
-      t=$(env "$e" "${x[@]}" "$tmp/bench" "$mode" 1 "$d/kernels.ssa" -- $fa 1 | sed -n 's/.* in \([0-9.]* ms\) (1 calls.*/\1/p')
+      t=
+      for _ in 1 2 3 4 5 6 7; do   # (the best of 7 processes)
+        # shellcheck disable=SC2086
+        u=$(env "$e" "${x[@]}" "$tmp/bench" "$mode" 1 "$d/kernels.ssa" -- $fa 1 | sed -n 's/.* in \([0-9.]*\) ms (1 calls.*/\1/p')
+        t=$(awk -v a="${t:-1e9}" -v b="$u" 'BEGIN { print (b < a) ? b : a }')
+      done
       # shellcheck disable=SC2086
       i=$(ir env "$e" valgrind --tool=callgrind --smc-check=all --callgrind-out-file=/dev/null "$tmp/bench" "$mode" 1 "$d/kernels.ssa" -- $fa 1)
-      printf '  %-12s %-22s %s%s\n' "${fa% *}(${fa#* })" "$label" "$t" "$i"
+      printf '  %-14s %-22s %7s ms%s\n' "${fa% *}(${fa#* })" "$label" "$t" "$i"
     done
   done
 fi

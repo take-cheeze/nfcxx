@@ -1858,17 +1858,48 @@ hotfn(void)
 	return qsl_hotcall() ? SLJIT_FUNC_ADDR(qsl_hotcall()) : SLJIT_FUNC_ADDR(tierhot);
 }
 
-/* On-stack replacement, out of line at a loop end whose count ran out (hots[n].osr: its block's number + 1). Every
-   temporary that lives in a register goes to its frame slot, so that the slots (tbase + 8 a temporary) are the buffer
-   a continuation reads (qbecont.h, QBECONT_BYTMP); osrhot gives the continuation, or 0: then back into the loop, the
-   scratch registers loaded again. The continuation's result is the function's: returned as it comes, in the result
-   register, after the dynamic allocs are freed (they and the frame's slots were the continuation's to use until then).
-   With exception tables the call is a call site without a landing pad: an exception that leaves the continuation,
-   whose own pads have run what the function's would, passes through this frame. */
+/* On-stack replacement, out of line at a loop end whose count ran out (hots[n].osr: its block's number + 1). The
+   loop end's own code only notes its block, in the slot of temporary 0 (the slots below Tmp0 are no temporary's), and
+   goes to the function's one copy of the rest (osrshared):
+   every temporary that lives in a register goes to its frame slot, so that the slots (tbase + 8 a temporary) are the
+   buffer a continuation reads (qbecont.h, QBECONT_BYTMP); osrhot gives the continuation, or 0: then back into the
+   loop the block says, every register loaded again from its slot. The continuation's result is the function's:
+   returned as it comes, in the result register, after the dynamic allocs are freed (they and the frame's slots were
+   the continuation's to use until then). With exception tables the call is a call site without a landing pad: an
+   exception that leaves the continuation, whose own pads have run what the function's would, passes through this
+   frame. (One copy: a kernel with 7 loop ends was 3590 bytes with the stores at each, against 1145 without
+   replacement.) */
 static void ret(sljit_s32, sljit_s32, sljit_sw);
+static struct sljit_jump **osrjmp;
+static size_t nosrjmp, cosrjmp;
 
 static void
 osrcall(size_t n)
+{
+	sljit_set_label(hots[n].j, sljit_emit_label(C));
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), tslot(0), SLJIT_IMM, hots[n].osr - 1);
+	MORE(osrjmp, nosrjmp, cosrjmp);
+	osrjmp[nosrjmp++] = sljit_emit_jump(C, SLJIT_JUMP);
+}
+
+/* each temporary's register to its slot, or back */
+static void
+osrregs(int back)
+{
+	for (int t = Tmp0; t < fn->ntmp; t++)
+		if (treg[t]) {
+			int k = fn->tmp[t].cls;
+			sljit_s32 d = back ? treg[t] : SLJIT_MEM1(SLJIT_SP), s = back ? SLJIT_MEM1(SLJIT_SP) : treg[t];
+			sljit_sw dw = back ? 0 : tslot(t), sw = back ? tslot(t) : 0;
+			if (k == Ks || k == Kd)
+				sljit_emit_fop1(C, movop(k), d, dw, s, sw);
+			else
+				sljit_emit_op1(C, SLJIT_MOV, d, dw, s, sw);
+		}
+}
+
+static void
+osrshared(void)
 {
 	struct sljit_jump *none, *nodyn;
 	struct sljit_label *a;
@@ -1877,17 +1908,15 @@ osrcall(size_t n)
 	               : SLJIT_ARG_TYPE_RET_VOID;
 	int isf = retop == SLJIT_MOV_F32 || retop == SLJIT_MOV_F64;
 
-	sljit_set_label(hots[n].j, sljit_emit_label(C));
-	for (int t = Tmp0; t < fn->ntmp; t++)
-		if (treg[t]) {
-			int k = fn->tmp[t].cls;
-			if (k == Ks || k == Kd)
-				sljit_emit_fop1(C, movop(k), SLJIT_MEM1(SLJIT_SP), tslot(t), treg[t], 0);
-			else
-				sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), tslot(t), treg[t], 0);
-		}
+	if (!nosrjmp)
+		return;
+	a = sljit_emit_label(C);
+	for (size_t n = 0; n < nosrjmp; n++)
+		sljit_set_label(osrjmp[n], a);
+	nosrjmp = 0;
+	osrregs(0);
 	hotref(QSL_HOT, sljit_emit_const(C, SLJIT_MOV, SLJIT_R0, 0, (sljit_sw)(uintptr_t)curhot));
-	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, hots[n].osr - 1);
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_SP), tslot(0));
 	hotref(QSL_OSRFN, sljit_emit_const(C, SLJIT_MOV, SLJIT_R4, 0, SLJIT_FUNC_ADDR(osrhot)));
 	sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, W), SLJIT_R4, 0);
 	none = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
@@ -1899,20 +1928,20 @@ osrcall(size_t n)
 		MORE(csites, ncsite, ccsite);
 		csites[ncsite++] = (CSite){a, sljit_emit_label(C), -1};
 	}
-	if (ndyn) {   /* (the result kept in a temporary's slot, all of them dead now, around dynfree) */
+	if (ndyn) {   /* (the result kept in a slot no temporary has, around dynfree) */
 		if (isf)
-			sljit_emit_fop1(C, retop, SLJIT_MEM1(SLJIT_SP), tslot(Tmp0), SLJIT_RETURN_FREG, 0);
+			sljit_emit_fop1(C, retop, SLJIT_MEM1(SLJIT_SP), tslot(1), SLJIT_RETURN_FREG, 0);
 		else if (retop)
-			sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), tslot(Tmp0), SLJIT_RETURN_REG, 0);
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), tslot(1), SLJIT_RETURN_REG, 0);
 		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), dynslot);
 		nodyn = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
 		hotref(QSL_DYNFREE, sljit_emit_const(C, SLJIT_MOV, SLJIT_R1, 0, SLJIT_FUNC_ADDR(dynfree)));
 		sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_R1, 0);
 		sljit_set_label(nodyn, sljit_emit_label(C));
 		if (isf)
-			sljit_emit_fop1(C, retop, SLJIT_RETURN_FREG, 0, SLJIT_MEM1(SLJIT_SP), tslot(Tmp0));
+			sljit_emit_fop1(C, retop, SLJIT_RETURN_FREG, 0, SLJIT_MEM1(SLJIT_SP), tslot(1));
 		else if (retop)
-			sljit_emit_op1(C, SLJIT_MOV, SLJIT_RETURN_REG, 0, SLJIT_MEM1(SLJIT_SP), tslot(Tmp0));
+			sljit_emit_op1(C, SLJIT_MOV, SLJIT_RETURN_REG, 0, SLJIT_MEM1(SLJIT_SP), tslot(1));
 	}
 	if (isf)
 		ret(retop, SLJIT_RETURN_FREG, 0);
@@ -1920,13 +1949,24 @@ osrcall(size_t n)
 		ret(retop, SLJIT_RETURN_REG, 0);
 	else
 		ret(0, 0, 0);
+	/* no continuation: the registers as they were (the slots have them all), the count, and back where it came from */
 	sljit_set_label(none, sljit_emit_label(C));
-	scrsave(hots[n].pos, 3, 1);
-	if (hots[n].reload) {
+	osrregs(1);
+	if (lcreg) {
 		hotcount(SLJIT_R0);
 		sljit_emit_op1(C, SLJIT_MOV32, lcreg, 0, SLJIT_MEM1(SLJIT_R0), 0);
 	}
-	sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), hots[n].back);
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), tslot(0));
+	for (size_t n = 0, last = nhots; n < nhots; n++) {
+		if (last == nhots)   /* (the last one asks nothing) */
+			for (size_t m = 0; m < nhots; m++)
+				if (hots[m].osr)
+					last = m;
+		if (n == last)
+			sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), hots[n].back);
+		else if (hots[n].osr)
+			sljit_set_label(sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, hots[n].osr - 1), hots[n].back);
+	}
 }
 
 static void
@@ -1951,6 +1991,7 @@ hotcalls(void)
 		}
 		sljit_set_label(sljit_emit_jump(C, SLJIT_JUMP), hots[n].back);
 	}
+	osrshared();
 	nhots = 0;
 }
 

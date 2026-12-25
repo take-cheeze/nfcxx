@@ -62,10 +62,12 @@ int main(int argc, char **argv)
 			dcaught += e == 145 + n;
 		}
 	}
+	// (a tier-up inside the loop is MIR's memory, once: 33 KB, and up to 102 KB with on-stack replacement's continuations
+	// in the background; the frames' areas not freed would be 41 MB)
 	long grew = (long)(mallinfo2().uordblks - used0);
 	if (cache && qbemir_cache_save(q))
 		return 4;
 	printf("sljit %zu, MIR %zu; result %ld; caught %d of 1000; dynamic allocs %ld, caught %d of 1000, malloc grew %ld%s\n",
 	       made, refused, r0, caught, r1, dcaught, grew, whole ? " (from the cache's image)" : "");
-	return !(r0 == 8 && caught == 1000 && made == (sl ? 3u : 0u) && r1 == 93 && dcaught == 1000 && grew < 100000);
+	return !(r0 == 8 && caught == 1000 && made == (sl ? 3u : 0u) && r1 == 93 && dcaught == 1000 && grew < 1000000);
 }

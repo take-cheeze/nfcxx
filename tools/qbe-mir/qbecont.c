@@ -265,6 +265,9 @@ qbecont_make(Fn *f, Blk *b, int layout, const char *name, QbeCont *c)
 		return "the start block";
 	if (b->ehpad || b == f->eh_lp)
 		return "a landing pad";
+	for (x = f->start; x; x = x->link)   /* (cfg.c's fixphis takes a phi's blocks for predecessors by jumps) */
+		if (x->ehpad && x->phi)
+			return "a landing pad with phis";
 	fillcfg(f);   /* (the blocks' order for filllive; what the start does not reach is gone) */
 	if (b->id == -1u)
 		return "an unreachable block";
@@ -340,7 +343,7 @@ qbecont_make(Fn *f, Blk *b, int layout, const char *name, QbeCont *c)
 	/* The way in. The frame stands at b's start, inside the loops around b; what matters to the code MIR makes is
 	   the innermost of them, whose invariants it moves out only when the loop's header has one entry from outside,
 	   from the block laid out just before it (mir-gen.c's find_loop_entry_edge). An edge from the new start
-	   straight to the header would be a second entry (15% on a matrix product's inner loop). So the entry keeps
+	   straight to the header would be a second entry (11% on a matrix product's inner loop). So the entry keeps
 	   that shape (prehdr): the header gets a block of its own before it, which takes over its entry from outside
 	   and is where the new start jumps. When b is not the header (it ends an iteration: b is where the count
 	   is), entering b would make it a second way into the loop besides the header, once a loop around it comes

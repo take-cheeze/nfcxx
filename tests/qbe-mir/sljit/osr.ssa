@@ -358,7 +358,8 @@ function :pair $oagg(l %n) {
 	ret %b
 }
 
-# it reads its own stack pointer (the sljit tier asks; the continuation is refused)
+# it reads its own stack pointer (the sljit tier asks; the continuation is refused, and the loop goes on with its
+# temporaries back in their registers, the floating point ones too)
 export
 function l $osp(l %n) {
 @start
@@ -367,13 +368,21 @@ function l $osp(l %n) {
 @loop
 	%i =l phi @start 0, @loop %i1
 	%s =l phi @start 0, @loop %s1
+	%d =d phi @start d_0.5, @loop %d1
+	%f =s phi @start s_2, @loop %f1
 	%s1 =l add %s, %i
+	%d1 =d mul %d, d_1.001
+	%f1 =s add %f, s_0.5
 	%i1 =l add %i, 1
 	%c =w csltl %i1, %n
 	jnz %c, @loop, @done
 @done
 	%zl =l extuw %z
-	%r =l add %s1, %zl
+	%di =l dtosi %d1
+	%fi =l stosi %f1
+	%r0 =l add %s1, %zl
+	%r1 =l add %r0, %di
+	%r =l add %r1, %fi
 	ret %r
 }
 

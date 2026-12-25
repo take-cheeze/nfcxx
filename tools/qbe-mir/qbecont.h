@@ -46,9 +46,10 @@ Fn *qbecont_clone(Fn *f);
 /* Make f the continuation of f at b, named name: a function `name(l buffer)` of f's result. f is changed in place
    (clone it first to keep it). On success 0, and *c describes the buffer; otherwise why not (a static string), and f
    is unchanged except that fillcfg has renumbered its blocks. Refused: a variadic function, an aggregate result, an
-   env parameter, an eh.lp landing pad, a use of __pathb_retaddr, __pathb_frameaddr or __pathb_sp, b the start block or a landing pad, a
-   read of the landed exception (ehptr, ehsel) reachable from b without a landing, and landing pads in IL that is not
-   in SSA form (live.c counts a pad's values live at the end of the calling block). */
+   env parameter, an eh.lp landing pad, a use of __pathb_retaddr, __pathb_frameaddr or __pathb_sp, b the start block
+   or a landing pad, a landing pad with phis, a read of the landed exception (ehptr, ehsel) reachable from b without
+   a landing, and landing pads in IL that is not in SSA form (live.c counts a pad's values live at the end of the
+   calling block). */
 const char *qbecont_make(Fn *f, Blk *b, int layout, const char *name, QbeCont *c);
 /* In spec, a specialized copy of a function f, make the edge from block from to block to (a guard's failing side) a
    mid-function exit to the continuation c of f named name: a new block that stores the live temporaries in a buffer

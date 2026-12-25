@@ -824,8 +824,9 @@ by name, as in the unit. The module is linked with an interface that does nothin
 call to another function of the unit, recursion included, is a call through that function's stub or thunk. MIR does
 not bind or inline it.
 
-**Frames already running** keep running the sljit code (there is no on-stack replacement). A function called once
-whose loop got hot finishes in sljit, and only its next call runs MIR's code. sljit's code is never freed before
+**Frames already running** keep running the sljit code, unless on-stack replacement is on (`QBEMIR_OSR=1`, below).
+Without it a function called once whose loop got hot finishes in sljit, and only its next call runs MIR's code.
+sljit's code is never freed before
 `qbemir_free`, and its FDE stays registered, so an exception can unwind a stack that holds both versions of a
 function. MIR's code gets its FDE from the code hook, as any MIR function does, with its LSDA when the function has
 exception tables: a pad catches in either version. The function's own thread-local data is known to the new
@@ -874,7 +875,152 @@ about 10^5 more events. Measured:
   function called once never gains from its tier-up, so a low count only adds compiles.
 So the default is 10^5. The tests use 1, 2, 5 and 100, so that nearly everything is tiered.
 
-**Tests.** `tests/qbe-mir/tierup.sh` checks, at low counts:
+**On-stack replacement** (`QBEMIR_OSR=1` in the environment, or `qbemir_osr(q, 1)` before the first unit; off by
+default, and without it nothing changes: the sljit code is the same and the cache key too). When the count runs out
+at the end of a loop, the frame that is running leaves sljit's code for MIR's within that call: it calls the
+function's *continuation* at that block, made by MIR then, and returns what the continuation returns. So a function
+called once with a long loop reaches MIR's speed in that call. `qbemir_osr_stats` (and `qbemir-run --time`) gives how
+many continuations were made, how many were refused, how many frames entered one and the time; `QBEMIR_TIERDEBUG=1`
+prints each one and each refusal's reason.
+
+*Continuation functions* (`tools/qbe-mir/qbecont.c`). The continuation of `f` at block `B` is a function made from
+`f`'s own parsed IL, with no stack map: `f.osr.N(l buffer)`, of `f`'s result. Its body is `f` with another start, a
+new first block that loads each temporary live into `B` from the buffer and jumps to `B`; what `B` does not reach is
+cut out (`f`'s start with its parameters, the landing pads no remaining call can enter). Which temporaries are live
+comes from QBE's own analysis (`live.c`'s `filllive`, built into `libqbemir` now, on the function as parsed: it counts
+a landing pad's values live at the end of the block whose call may unwind there). A temporary keeps its number and
+name. The translators take IL that is not SSA (a temporary is a variable), so the load is one more definition of it;
+a phi of `B` gets the loaded value as its argument from the new block. An `alloc`'s result is a temporary like any
+other: the frame's stack slots and dynamic allocs stay where they are, in the sljit frame, which outlives the call,
+and the continuation gets their addresses as values. An alloc the continuation runs itself (one on a loop) is MIR's.
+
+*The frame's side* (`qbesljit.c`, `osrcall` and `osrshared`). Every sljit temporary has a frame slot at
+`tbase + 8 * its number`, or a register for its whole life. The out-of-line code at a loop end notes its block's
+number (in the IL's order) in a spare slot and jumps to the function's one copy of the rest, which stores each
+temporary that has a register to its slot: the slots are then the buffer, and the continuation reads temporary `t` at
+`8 * t` (`QBECONT_BYTMP`). It calls `osrhot` with the function's count record and the block's number, which asks
+qbemir for the continuation (`qbemir-osr.c`: made once per function and block, under `qlock`, from the function's text
+as a tier-up makes the function, in a MIR module of its own). With one, the frame calls it with the slots' address,
+frees its dynamic allocs and returns the result as it came, in the result register. With none, every register is
+loaded back from its slot and the loop the block names goes on. The sljit frame stays on the stack below the
+continuation's until both return.
+
+*The function itself* is not made at that moment: the call needs it no more, and a function entered once never does.
+The count is left at 1, so its next entry asks for the tier-up as any hot function does, and a loop end of another
+frame comes for its continuation at once. Once the function is tiered the count starts again at each visit
+(`QBEMIR_TIERUP` more loop ends), so the frames still in sljit's code (other threads', a recursion's outer ones, the
+one that just made the function hot on its entry) get to a continuation too; before, they stayed in sljit for good.
+`QBEMIR_OSR=2` makes the function at once as well (measured below: worse).
+
+*The way in.* MIR moves a loop's invariants out only when the loop's header has one entry from outside, from the block
+laid out just before it. A jump from the new start straight to the header is a second entry: `kmatmul`'s inner loop
+kept a multiplication MIR otherwise hoists, 11% more instructions per iteration. So the header gets a block of its own
+before it, which takes over its entry from outside (with the phi arguments of that edge), and the new start jumps
+there. When `B` is not the header of the innermost loop around it (it is where an iteration ends), a copy of `B`
+runs the rest of that iteration and then enters the loop as `B`'s jump says, through that block. The loops further out
+have two entries in the continuation and are no loops to MIR; a first version that entered through every header
+(each with a test of a flag) kept them, and was 11% slower on `kcollatz` for it.
+
+*Exceptions.* The continuation has `f`'s landing pads, for the calls it can still make, and its own LSDA. In the
+sljit frame the call of the continuation is a call site without a landing pad, so an exception that leaves the
+continuation passes through the sljit frame without running a pad twice (the frame's personality still frees its
+dynamic allocs). The landed exception (`ehptr`, `ehsel`) is the frame's own state and is not handed over, so a block
+from which one is read without a landing in between has no continuation.
+
+*Threads.* Two threads may run out together, as before: both ask, the second finds the continuation made. With
+`QBEMIR_TIERBG=1` the hot thread does not wait for `qlock`: when the helper thread holds it, the frame goes on and
+asks again after another count; otherwise it makes the continuation itself (it is the one that gains).
+
+*Refused* (the frame stays in sljit's code, and the function is tiered as before):
+- by the sljit tier, which then makes no call: a variadic function (its `va_list` reads the frame's save area), an
+  aggregate result, an `env` parameter, an `eh.lp` landing pad (every call of such a function lands in it: untested),
+  a function that calls `__pathb_retaddr` or `__pathb_frameaddr`; a loop end that is a landing pad;
+- by `qbecont_make`: those, a use of `__pathb_sp`, a read of the landed exception as above, a landing pad with phis
+  (the sljit tier takes no such function either), and landing pads in IL that is not SSA (a temporary assigned
+  after a call and read in that call's pad is not live by `filllive`).
+The continuations are not in the code cache: a run from the image makes them again (the sljit code that asks is
+cached, and the cache key has `osr` in it). A function compiled by MIR from the start has no counts and nothing to
+replace.
+
+*Mid-function exits* (`qbecont_exit`, the building block for speculation; nothing uses it yet). Given a specialized
+copy of `f` and a guard in it, the guard's failing edge becomes a block that stores the temporaries live in `f`'s
+continuation at `B` into a buffer of its own (an `alloc`, `QBECONT_DENSE`: the live ones only), calls the continuation
+and returns its result. A live temporary's value is that of the temporary of the same name in the copy, or what a
+callback gives (a constant the specialization folded, say). The caller promises that the copy has done at the guard
+exactly what `f` has done on reaching `B`. In IL text the same is two comment lines of a unit, which qbemir applies
+when the unit is added (such a unit's functions are not tiered: a tier-up parses the text again):
+`# qbemir-cont $F @B $NAME` adds the continuation as a function of the unit, and `# qbemir-exit $S @FROM @TO $NAME`
+rewrites the edge. `sljit/cont.ssa` has a function that sums what a host function makes of each element, and a copy
+specialized for small elements whose guard fails at element 600 of 1000: both give the same sum, by MIR and by
+sljit, and the host function is called 400 times from the continuation.
+
+*What it measured* (`tests/qbe-mir/osr.sh --bench`; each kernel called once in a process; the process's instruction
+count under callgrind, in millions, since the times on this shared VM vary by a factor of 2):
+
+| kernel, one call | sljit alone | tiered | tiered, `QBEMIR_OSR=1` | MIR `-O2` alone |
+|---|---:|---:|---:|---:|
+| `kdot(20000)` | 206.8 | 249.8 | 127.5 | 131.1 |
+| `kmatmul(100)` | 170.3 | 196.3 | 108.0 | 109.7 |
+| `kcollatz(300)` | 408.7 | 482.0 | 339.5 | 343.5 |
+| `kfib(32)` (no loop) | 121.7 | 143.8 | 143.9 | 166.6 |
+
+The call's time in ms, the best of 7 processes, in two runs of the script (the VM at a load of 8 to 12):
+
+| kernel, one call | sljit alone | tiered | tiered, `QBEMIR_OSR=1` | MIR `-O2` alone |
+|---|---:|---:|---:|---:|
+| `kdot(20000)` | 10.3, 15.1 | 13.6, 13.4 | 13.0, 13.1 | 12.1, 13.1 |
+| `kmatmul(100)` | 14.4, 18.8 | 14.9, 18.4 | 6.8, 7.2 | 7.9, 8.2 |
+| `kcollatz(300)` | 80.3, 134.5 | 99.1, 112.2 | 71.3, 64.4 | 70.6, 82.2 |
+
+(`kdot`'s time is its chain of floating point additions, the same in sljit's code and MIR's, whatever the count of
+instructions.)
+
+Tiering without it costs a function called once its counts and a compile for nothing (2 instructions an iteration:
++18 to +21%); with it the call ends at MIR's count, a little below MIR alone because sljit made the code of the
+unit's other functions. In steady state the continuation's code is the function's: instructions per repetition of
+the outer loop, MIR alone against the continuation, `kdot` 6154 and 6153, `kcollatz` 1146043 and 1146043, `kmatmul`
+1016265 and 1018570 (sljit's: 10247, 1389739, 1684416). The steps that got there, each measured:
+1. the continuation and the function both made when the count runs out: 129.1, 121.5, 340.3 (million instructions,
+   the three kernels above);
+2. the function left to its next entry: 127.4, 118.6, 339.3. A kernel's compile is small (1.7 to 3 million); a large
+   function's is not: one with a loop of 2 million iterations followed by 6000 instructions of straight code, called
+   once, takes 657 million tiered without replacement, 667 with it and 1116 when the function is made too
+   (`QBEMIR_OSR=2`). Called 5 times, the lazy way costs the second call its first `QBEMIR_TIERUP` loop ends in sljit:
+   `kmatmul(20)` 112.0 against 111.2, `kdot(3000)` 99.1 against 98.5 (with the final entry; 125.0 and 114.7 without
+   replacement);
+3. the entry through every loop header: 127.7, 119.6, 376.0 (worse: see "The way in");
+4. the entry that keeps the innermost loop's shape: 127.6, 108.1, 339.7;
+5. one copy of the stores, the calls and the return for a function, where each loop end had its own: sljit's code
+   for `kdot`, `kmatmul` and `kcollatz` is 1036, 1649 and 576 bytes (1439, 3590 and 868 before; 649, 1145 and 491
+   without replacement), and making the code of the 500-function test takes 72.0 million instructions with
+   replacement on against 71.1 without (83.7 before).
+The count matters little once replacement is on: from 10^3 to 10^5 the three kernels' totals move by under 0.5%
+(except where a lower count catches an earlier loop: `kmatmul` at 10^3 enters from its fill loop). That large
+function shows what is still wrong: a compile of 80 ms for a loop that needs 3 ms, with or without replacement,
+because the count does not know the function's size.
+
+**Tests.** `tests/qbe-mir/osr.sh` checks on-stack replacement (x86-64: 12 continuations made and entered, 2 refused):
+- `sljit/osr-host.cpp` calls each function of `sljit/osr.ssa` once, at counts 1, 7, 100 and 1000, and compares with a
+  context of MIR's code alone: results of class `w`, `l`, `s`, `d`, a signed byte and none; eight parameters; a stack
+  slot written in the loop; allocs on a loop (one list through sljit's dynamic area and MIR's stack; `mallinfo2` shows
+  the area freed); IL that is not SSA; a jump table; a landing pad that catches in the loop on some iterations (the
+  catches counted); an exception that leaves from iteration 1200 through both frames to the host, its cleanup pad run
+  once and the dynamic allocs freed. A variadic function and one with an aggregate result do not ask; one that calls
+  `__pathb_sp` and one whose loop is followed by an `ehsel` are refused, and all four give the right result.
+- four threads enter one function's loop at once; the mid-function exit and a refused directive (above);
+- the same host without `QBEMIR_OSR` (no continuation), with `QBEMIR_OSR=2`, and with `QBEMIR_TIERBG=1`;
+- QBE's tests with `--sljit` at counts 1 and 2; the kernels called once at 3, 100 and 20000; `eh-host` and `tier-host`;
+  random IL (`sljit/fuzz.rb`) at 1, 3 and 40 (20 programs: 162 continuations; 80 programs by hand: 645, no difference);
+  `cache.sh` with `--sljit` at 2 (the sljit code that asks, from the image).
+
+Also, by hand: Path B's cases (`QBE_MIR_FLAGS=--sljit QBEMIR_OSR=1 tests/qbe-mir/cases.sh`) at counts 1 and 3 give
+what they give without it (87 ok; 8 fail in this tree before their code runs: IL with `vload`, which this parser
+refuses, and a vector helper that is not linked), with 144 continuations made at 1 (in 41 programs, entered 150
+times) and 96 at 3, none refused. `tierup.sh` passes with `QBEMIR_OSR=1` in the environment; `eh-host`'s bound on
+malloc's growth went from 100 KB to 1 MB for it (a continuation made inside its loop is MIR's memory: 61 or 102 KB
+in the background, the same after 20000 iterations as after 1000).
+
+`tests/qbe-mir/tierup.sh` checks, at low counts:
 - QBE's tests with `--sljit` at `QBEMIR_TIERUP=1`, lazily and eagerly linked, and at 2. All pass and none are refused;
   229 functions are tiered (`QBEMIR_TIERDEBUG=1`), none fails to tier: those with thread-local data, env, aggregates,
   variadic calls and more than 4 arguments too. At 1 `dark.ssa` is left out: it compares the return addresses of its
@@ -959,7 +1105,9 @@ rest, and frames that were already running when their function was tiered.
 - In GDB's JIT interface (see "Debuggers") an sljit function and its MIR version have the same name.
 - 32-bit operations on registers that hold 64-bit temporaries rely on x86 zero-extending the upper half, as QBE does.
 - Register choice is by weight only. Phis on loop headers usually live in slots unless they are heavy.
-- Tiering: no on-stack replacement. One count for calls and loop iterations. A tier-up compiles in the calling thread,
+- Tiering: on-stack replacement is off by default (`QBEMIR_OSR=1`); it keeps the dead sljit frame under the
+  continuation's until the function returns, makes a second MIR function per hot loop end, and its continuations are
+  not cached. One count for calls and loop iterations. A tier-up compiles in the calling thread,
   which waits (0.1-1 ms for a kernel), unless `QBEMIR_TIERBG=1`; in the background one worker compiles one function at
   a time, and `qbemir_free` waits for the compile in progress. A failed tier-up (none seen) leaves the function in
   sljit. A failure inside MIR's module or link stops tiering for the context.
@@ -967,22 +1115,13 @@ rest, and frames that were already running when their function was tiered.
   is no faster than sljit's (`kfib`, above), and MIR does not inline within the unit.
 
 **Next.**
-- Tiering: weigh loop iterations below calls, or add
-  on-stack replacement, so that a function called once does not tier for nothing.
-- On-stack replacement at loop headers (a design, not done). The count at a loop end already knows the loop: when it
-  runs out there, the tier-up would make, besides the normal function, an entry of MIR's version at that header,
-  taking a pointer to the sljit frame. It would load each temporary live at the header from where sljit keeps it
-  (its frame slot at `tbase + 8*t`, or the saved register regalloc gave it, which the entry would read from a
-  spill area the out-of-line call fills), the frame-slot allocs (copied to MIR's own allocas, or, simpler, left in the
-  sljit frame and addressed through the pointer, which needs MIR's code to read every alloc through one base), the
-  dynamic area's head, the exception slots and the TLS block, then jump to the header's label. The sljit frame cannot
-  simply be dropped (MIR's frame has another layout and its callers' return addresses point into sljit's code), so the
-  OSR entry would be called from the loop end and return the function's result, the sljit frame returning it at once:
-  the stack keeps one dead sljit frame, which the FDE and the personality already describe. QBE's IL is not in SSA
-  form at the header for the MIR side (phis are translated to copies), so the live set is the temporaries read before
-  written from the header, which QBE's liveness (`filllive`) gives. Costs: a second MIR function per hot loop, and a
-  translation that keeps the sljit frame's layout; gains only a function called once with a long loop (the kernels'
-  first calls above).
+- Tiering: weigh the count by the function's size (a large function with a short loop compiles for longer than it
+  runs, with or without on-stack replacement), and weigh loop iterations below calls.
+- On-stack replacement: turn it on by default once Path B's programs have run with it for a while; keep the
+  continuations in the code cache; continuations for variadic functions and aggregate results (the frame would pass
+  its save area and result buffer); the landed exception handed over, for loops in handlers.
+- Speculation on top of `qbecont_exit`: nothing makes specialized copies yet. A tier-up that does would need the
+  generic continuation as code (as `osrmake` makes it, with `QBECONT_DENSE`) and a stub that makes it on first use.
 - QBE's parser no longer dominates the sljit route (see "Translation cost"); sljit's code generation and qbesljit's
   saving of float registers around calls (`fsave`) are the larger part now.
 
