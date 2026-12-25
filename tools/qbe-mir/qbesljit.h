@@ -47,6 +47,15 @@ void qbesljit_retarget(QbeSljit *, void *entry, void *code);
 /* How much of its count the function whose entry (stub) is entry has used, in thousandths (1000: it ran out; 0 for
    an entry that is not a counting function's). The count is read as it is in memory (a loop's may be in a register). */
 int qbesljit_used(QbeSljit *, void *entry);
+/* The call-target profile (with tiering; set before the first qbesljit_fn): on, a function's code records at each of
+   its first QSL_NSITE indirect calls (a call of a temporary; numbered in the IL's order of blocks and instructions)
+   a target it calls and how many calls went elsewhere (every 16th of those becomes the target, so a site that calls
+   one function nearly always holds that one). qbesljit_sites gives them for the function whose entry (stub) is entry:
+   the number of sites (0: none), and each site's target (0: not run yet) and misses. Neither is exact (the code
+   does not lock), so a user must test the target it acts on. */
+enum { QSL_NSITE = 16 };
+void qbesljit_prof(QbeSljit *, int on);
+int qbesljit_sites(QbeSljit *, void *entry, void *target[QSL_NSITE], uint32_t miss[QSL_NSITE]);
 /* Functions compiled, functions refused, and the time spent in qbesljit_fn (ms). */
 void qbesljit_stats(QbeSljit *, size_t *made, size_t *refused, double *ms);
 /* GDB's JIT interface (qbemir-elf.h), set before qbesljit_link: each qbesljit_link registers the functions it linked,

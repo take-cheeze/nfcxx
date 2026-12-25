@@ -19,11 +19,22 @@
      hot function's LSDA lists is not inlined (call() tests its entry), as in a unit MIR compiles alone;
    - the call's arguments must be the callee's parameters, one for one and of the same class (the IL lets them
      differ; MIR's inliner moves them by position);
-   - the growth is bounded: INLGROW times tierinl IL instructions for the hot function, tierinl for a copy. */
+   - the growth is bounded: INLGROW times tierinl IL instructions for the hot function, tierinl for a copy.
+
+   Guarded devirtualization (QBEMIR_TIERDEVIRT, tierdev). The sljit code records at each indirect call the first
+   target it saw and the calls that went elsewhere (qbesljit_prof). devpick reads them at the tier-up: a site whose
+   target is a function of the hot function's unit, with few misses, gets that function's name (devt, by the site's
+   number: the hot function's calls of a temporary, in the IL's order, as qbesljit numbers them). call() asks devsplit
+   first, which emits for such a site
+       if callee == the function's address (its stub): the call, as a direct call of that function
+       else: the call as it is
+   by having call() translate the call twice. The direct side is inlined like any direct call when the function has
+   a copy (inlpick asks for one). The guard tests the very value called, so the profile only has to be likely: a
+   wrong or racy target, or sites numbered otherwise, costs a compare and nothing else, and nothing is deoptimized. */
 
 typedef struct TFnInfo { char *name; uint32_t size; } TFnInfo;
 
-enum { INLDEPTH = 2, INLMAX = 24, INLHOT = 4, INLGROW = 16, TIERINLINE = 24 };
+enum { INLDEPTH = 2, INLMAX = 24, INLHOT = 4, INLGROW = 16, TIERINLINE = 24, DEVMISS = 16 };
 
 static uint32_t
 ilsize(Fn *f)
@@ -100,6 +111,16 @@ static uint32_t inlsize, inlcap;   /* the function being translated: its size wi
 static size_t inlsites;    /* the calls inlined in this tier-up */
 static FILE *inlf;
 
+/* guarded devirtualization: the hot function's indirect call sites (by number: their instruction once the function
+   is parsed for good, the name of the unit's function to test for, or 0) and how many call() split */
+static Ins *devins[QSL_NSITE];
+static const char *devt[QSL_NSITE];
+static long devk[QSL_NSITE];       /* that function's number in the unit */
+static int ndev;
+static const char *devname;        /* call() is translating the direct side of a split call: its callee */
+static int devslow;                /* ... or its indirect side */
+static size_t devsites;
+
 /* a copy's name: no symbol's (lookup finds functions by name), and not the hot function's own in the same module */
 static char *
 inlname(char *name)
@@ -121,6 +142,10 @@ inlreset(void)
 	ninlk = 0;
 	inlmaking = 0;
 	inlsites = 0;
+	ndev = 0;
+	devname = 0;
+	devslow = 0;
+	devsites = 0;
 	if (inlf)
 		fclose(inlf);
 	inlf = 0;
@@ -184,6 +209,91 @@ inlwant(QbeMir *q, struct TUnit *u, size_t k)
 	return 0;
 }
 
+/* the hot function's indirect call sites with a target worth testing for: a function of its unit, which the site
+   called first and nearly always (its misses against the count the function used up) */
+static void
+devpick(QbeMir *q, struct TUnit *u, struct Tier *t)
+{
+	void *target[QSL_NSITE];
+	uint32_t miss[QSL_NSITE];
+	int n = qbesljit_sites(q->sl, t->entry, target, miss), sites = 0;
+
+	for (Blk *b = fns[0]->start; b; b = b->link)
+		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++)
+			sites += i->op == Ocall && rtype(i->arg[0]) == RTmp;
+	if (n > sites)   /* (code loaded from the cache has all the slots, and uses its sites') */
+		n = sites;
+	if (n < sites && n < QSL_NSITE)   /* (not this function's sites) */
+		return;
+	for (int k = 0; k < n; k++) {
+		devt[k] = 0;
+		if (!target[k] || (uint64_t)miss[k] * DEVMISS > (uint64_t)q->tierup)
+			continue;
+		for (size_t m = 0; m < q->ntier; m++)
+			if (q->tier[m].entry == target[k] && q->tier[m].unit == t->unit) {
+				devt[k] = u->pf[q->tier[m].n].name;
+				devk[k] = (long)q->tier[m].n;
+			}
+	}
+	ndev = n;
+}
+
+/* (the hot function is parsed for good) its indirect call sites, by number */
+static void
+devbind(void)
+{
+	int k = 0;
+	for (Blk *b = fns[0]->start; b; b = b->link)
+		for (Ins *i = b->ins; i < &b->ins[b->nins]; i++)
+			if (i->op == Ocall && rtype(i->arg[0]) == RTmp && k < ndev)
+				devins[k++] = i;
+	if (k != ndev)
+		ndev = 0;
+}
+
+static void call(Ins *, Ins *, Ins *);
+static int callsite(Ins *, int *);
+static InlCopy *inlcallee(Ins *, Ins *, Ins *);
+
+/* an indirect call with a target to test for: translated twice, as a direct call of it under the test and as it is
+   otherwise; 0 when i is not such a call */
+static int
+devsplit(Ins *i, Ins *a0, Ins *a1)
+{
+	MIR_insn_t slow, done;
+	MIR_reg_t r;
+	int k, entry;
+
+	if (!ndev || devname || devslow || inlmaking || rtype(i->arg[0]) != RTmp)
+		return 0;
+	for (k = 0; k < ndev && devins[k] != i; k++)
+		;
+	if (k == ndev || !devt[k])
+		return 0;
+	/* only where the direct side is inlined: a test and a direct call cost more than the indirect call */
+	devname = devt[k];
+	k = inlcallee(i, a0, a1) != 0 && (callsite(i, &entry), !entry);
+	if (!k) {
+		devname = 0;
+		return 0;
+	}
+	slow = MIR_new_label(ctx);
+	done = MIR_new_label(ctx);
+	r = newreg(MIR_T_I64);
+	EMIT(MIR_MOV, RG(r), MIR_new_ref_op(ctx, itemof(devname)));
+	EMIT(MIR_BNE, MIR_new_label_op(ctx, slow), opnd(i->arg[0], Kl), RG(r));
+	call(i, a0, a1);
+	devname = 0;
+	EMIT(MIR_JMP, MIR_new_label_op(ctx, done));
+	MIR_append_insn(ctx, fitem, slow);
+	devslow = 1;
+	call(i, a0, a1);
+	devslow = 0;
+	MIR_append_insn(ctx, fitem, done);
+	devsites++;
+	return 1;
+}
+
 /* (the hot function is parsed, alone) its callees worth a copy, parsed with it: fns[0] is still the hot function,
    fns[1 + n] function inlk[n] of the unit */
 static void
@@ -201,8 +311,20 @@ inlpick(QbeMir *q, struct TUnit *u, struct Tier *t, char *volatile *bufp)
 		if (!u->pf)
 			return;
 	}
+	if (q->tierdev)
+		devpick(q, u, t);
 	inlk = xrealloc(0, INLMAX * sizeof *inlk);
-	for (int depth = 0; depth < INLDEPTH; depth++) {
+	for (int k = 0; k < ndev && q->tierinl; k++)   /* a tested target is called from here: a copy when it is not large */
+		if (devt[k] && ninlk < INLMAX && u->pf[devk[k]].size <= (uint32_t)(INLHOT * q->tierinl)) {
+			size_t n;
+			for (n = 0; n < ninlk && inlk[n] != (uint32_t)devk[k]; n++)
+				;
+			if (n == ninlk)
+				inlk[ninlk++] = (uint32_t)devk[k];
+		}
+	if (ninlk)
+		inlparse(u, t, bufp);
+	for (int depth = 0; depth < INLDEPTH && q->tierinl; depth++) {
 		size_t n0 = ninlk, nfn0 = nfn;
 		for (size_t j = from; j < nfn; j++)
 			for (Blk *b = fns[j]->start; b; b = b->link)
@@ -268,6 +390,7 @@ inlcopies(QbeMir *q)
 	inlsize = ilsize(fns[0]);
 	inlcap = inlsize + INLGROW * (uint32_t)q->tierinl;
 	inlsites = 0;
+	devbind();
 }
 
 /* the copy a direct call i of the function being translated can inline (its arguments: a0 to a1), or 0 */
@@ -279,12 +402,18 @@ inlcallee(Ins *i, Ins *a0, Ins *a1)
 	char *nm;
 	Ins *p, *pe;
 
-	if (!ninlc || rtype(i->arg[0]) != RCon || rtype(i->arg[1]) == RType)
+	if (!ninlc || devslow || rtype(i->arg[1]) == RType)
 		return 0;
-	k = &fn->con[i->arg[0].val];
-	if (k->type != CAddr || k->bits.i || (k->sym.type & SThr))
-		return 0;
-	nm = symname(str(k->sym.id));
+	if (devname)   /* the direct side of a split indirect call (devsplit) */
+		nm = strdup(devname);
+	else {
+		if (rtype(i->arg[0]) != RCon)
+			return 0;
+		k = &fn->con[i->arg[0].val];
+		if (k->type != CAddr || k->bits.i || (k->sym.type & SThr))
+			return 0;
+		nm = symname(str(k->sym.id));
+	}
 	for (size_t n = 0; n < ninlc && !c; n++)
 		if (strcmp(inlc[n].name, nm) == 0)
 			c = &inlc[n];
@@ -322,14 +451,21 @@ inlend(QbeMir *q, int made)
 			fprintf(stderr, "qbemir tier: $%s: %zu calls inlined (%zu callees copied)\n", fns ? fns[0]->name : "?", inlsites,
 			        ninlc);
 	}
+	if (made && devsites) {
+		q->ndevirt += devsites;
+		if (getenv("QBEMIR_TIERDEBUG"))
+			fprintf(stderr, "qbemir tier: $%s: %zu indirect calls test for their target\n", fns ? fns[0]->name : "?", devsites);
+	}
 	inlreset();
 }
 
 void
-qbemir_prof_stats(QbeMir *q, size_t *inlined, size_t *inlfns)
+qbemir_prof_stats(QbeMir *q, size_t *inlined, size_t *inlfns, size_t *devirt, size_t *versions)
 {
 	pthread_mutex_lock(&qlock);
 	*inlined = q->ninlined;
 	*inlfns = q->ninlfn;
+	*devirt = q->ndevirt;
+	*versions = 0;
 	pthread_mutex_unlock(&qlock);
 }

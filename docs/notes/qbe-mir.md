@@ -879,7 +879,46 @@ calls for the same result (8.1 ms best of 5 for `kfib(32)`, against 14.5 ms tier
 `kinl2` beats MIR alone because MIR's own inliner does not take a recursive callee's first level. A tier-up with
 copies costs more: 0.29-0.35 ms against 0.22-0.27 ms for `fib`, 0.47-0.61 against 0.41-0.47 ms for `kinl`.
 QBE's tests at `QBEMIR_TIERUP=1`: 29 calls inlined in 14 functions (31 in 15 with every callee the rules allow,
-`QBEMIR_TIERINLINE=1000`), all 102 as expected.
+`QBEMIR_TIERINLINE=1000`), all 102 as expected (56 in 21 of 104 with the `il/prof_*.ssa` tests below).
+
+*Call targets* (`QBEMIR_TIERDEVIRT=0` turns it off: the sljit code is then as before). With tiering, the sljit code
+of a function records what each of its indirect calls (a call of a temporary; the first 16 of a function, in the IL's
+order) calls: a slot per site, after the function's count, holds a target and a count of the calls that went
+elsewhere. Before the call's arguments are loaded the code compares the callee with the slot: the count's address (a
+constant the code cache already patches), a compare with memory and a branch when they agree, 3 instructions. A call
+of another target is counted, and every 16th of them becomes the slot's target (the first call's does: the count
+starts at 15), so a site that calls one function nearly always holds that one, whichever it called first, and a site
+with several targets has many misses. Nothing is locked: a thread may lose a count or a target.
+
+At the tier-up a site is rewritten when its target is a function of the hot function's unit, its misses are at most
+a 16th of the tier-up count, that function gets a copy (the rules of inlining; a tested target counts as hot, so up
+to 4 N instructions), and the call could be inlined were it direct (the arguments match, the LSDA does not list it):
+
+    if callee == $target (its stub's address) then the call, direct and inlined else the call as it was
+
+`call()` translates the call twice, the first time with the target's name for a callee (`devsplit`). A site whose
+direct side would not be inlined is left alone: the test and a direct call are 3 instructions more than the indirect
+call (measured: `kvirt` 52.1 M against 46.1 M). The test is on the value called, so no deoptimization is needed and
+the profile only has to be likely: a racy or stale target, a target that changes after the tier-up
+(`il/prof_devirt.ssa`'s `switch`), or sites numbered otherwise than the sljit code's, cost the compare. The compare
+needs a function's address to be one value everywhere, which it is (its stub: see "Redirection").
+
+Refused: a site with no target yet (a function tiered at its first call, as at `QBEMIR_TIERUP=1`, has no profile),
+too many misses, a target outside the unit (a call through `movabs` either way) or one that has no copy (variadic,
+exception tables, ...), and the sites past a function's 16th. The cache key holds the switch (sljit's code differs);
+code loaded from the cache records into slots made for it (16 a function).
+
+| kernel (instructions of a call, millions) | sljit alone | tiered before | inlining | and call targets | MIR -O2 alone |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `kvirt(2000)` (a virtual call, one class in 1024 another) | 70.08 | 46.11 | 46.11 | 38.12 | 46.03 |
+| `kfnptr(2000)` (a comparison function passed down) | 61.88 | 34.05 | 34.05 | 28.06 | 35.99 |
+
+In time (best of 5 calls, the VM loaded): `kvirt(20000)` 18.0 ms against 58.9 ms tiered before and 44.1 ms MIR alone;
+`kfnptr(20000)` 35.4 against 54.8 and 51.9 ms. The other kernels are unchanged (no indirect calls). Recording costs
+the sljit code 3 instructions an indirect call until the tier-up: `kvirt(2000)` with a count never reached executes
+88.11 M instructions against 82.10 M without (7%), `kfnptr` 79.89 against 73.89 M.
+`tierprof.sh` runs `il/prof_devirt.ssa` at counts from 1 to 20000 (20 sites split at 20 and 1000), and
+`sljit/prof-host.c`: the kernels in four threads at once, 960 of 960 runs as MIR's.
 
 **Frames already running** keep running the sljit code (there is no on-stack replacement). A function called once
 whose loop got hot finishes in sljit, and only its next call runs MIR's code. sljit's code is never freed before

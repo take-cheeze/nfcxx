@@ -130,3 +130,135 @@ function l $kpfib(l %reps) {
 	%r =l call $pfib(l %reps)
 	ret %r
 }
+
+# ---- guarded devirtualization: a call through a table of functions that is nearly always the same function ----
+function l $shape_sq(l %self, l %x) {
+@start
+	%w =l loadl %self
+	%a =l mul %x, %x
+	%r =l add %a, %w
+	ret %r
+}
+
+function l $shape_lin(l %self, l %x) {
+@start
+	%w =l loadl %self
+	%a =l mul %x, 3
+	%r =l sub %a, %w
+	ret %r
+}
+
+data $vt_sq = { l $shape_sq }
+data $vt_lin = { l $shape_lin }
+
+# an object is { l field, l vtable }; one call in 1024 is of the other class
+function l $virow(l %obj, l %other, l %base) {
+@start
+@loop
+	%i =l phi @start 0, @next %i1
+	%s =l phi @start 0, @next %s2
+	%j =l add %base, %i
+	%m =l and %j, 1023
+	jnz %m, @common, @rare
+@rare
+	jmp @go
+@common
+	jmp @go
+@go
+	%o =l phi @rare %other, @common %obj
+	%vp =l add %o, 8
+	%vt =l loadl %vp
+	%f =l loadl %vt
+	%v =l call %f(l %o, l %j)
+	%s1 =l add %s, %v
+	%s2 =l and %s1, 281474976710655
+@next
+	%i1 =l add %i, 1
+	%c =w csltl %i1, 1000
+	jnz %c, @loop, @done
+@done
+	ret %s2
+}
+
+export
+function l $kvirt(l %reps) {
+@start
+	%a =l alloc8 16
+	%b =l alloc8 16
+	storel 5, %a
+	%av =l add %a, 8
+	storel $vt_sq, %av
+	storel 7, %b
+	%bv =l add %b, 8
+	storel $vt_lin, %bv
+@loop
+	%r =l phi @start 0, @loop %r1
+	%s =l phi @start 0, @loop %s2
+	%base =l mul %r, 1000
+	%v =l call $virow(l %a, l %b, l %base)
+	%s1 =l add %s, %v
+	%s2 =l and %s1, 281474976710655
+	%r1 =l add %r, 1
+	%c =w csltl %r1, %reps
+	jnz %c, @loop, @done
+@done
+	ret %s2
+}
+
+# a function pointer argument: the same comparison function at every call ($pmax through $cmp_lt)
+function w $cmp_lt(l %a, l %b) {
+@start
+	%c =w csltl %a, %b
+	ret %c
+}
+
+function l $pmax(l %p, l %n, l %cmp) {
+@start
+	%m0 =l loadl %p
+@loop
+	%i =l phi @start 1, @next %i1
+	%m =l phi @start %m0, @next %m2
+	%o =l mul %i, 8
+	%q =l add %p, %o
+	%v =l loadl %q
+	%lt =w call %cmp(l %m, l %v)
+	jnz %lt, @take, @keep
+@take
+	jmp @next
+@keep
+	jmp @next
+@next
+	%m2 =l phi @take %v, @keep %m
+	%i1 =l add %i, 1
+	%c =w csltl %i1, %n
+	jnz %c, @loop, @done
+@done
+	ret %m2
+}
+
+export
+function l $kfnptr(l %reps) {
+@start
+	%p =l call $malloc(l 8000)
+@fill
+	%i =l phi @start 0, @fill %i1
+	%x =l mul %i, 7919
+	%y =l and %x, 4095
+	%o =l mul %i, 8
+	%q =l add %p, %o
+	storel %y, %q
+	%i1 =l add %i, 1
+	%c =w csltl %i1, 1000
+	jnz %c, @fill, @loop
+@loop
+	%r =l phi @fill 0, @loop %r1
+	%s =l phi @fill 0, @loop %s1
+	%m =l call $pmax(l %p, l 1000, l $cmp_lt)
+	%s1 =l add %s, %m
+	%r1 =l add %r, 1
+	%cr =w csltl %r1, %reps
+	jnz %cr, @loop, @done
+@done
+	call $free(l %p)
+	ret %s1
+}

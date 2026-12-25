@@ -180,3 +180,15 @@ function w $main() {
 	call $printf(l $fmt, ..., l $s9, l %n)
 	ret 0
 }
+
+# >>> output
+# small 6
+# mismatch 4464
+# identity 77
+# mutual 0
+# alloc 48177000
+# float 6.000
+# self 479001600
+# void 240000
+# nested 42
+# <<<

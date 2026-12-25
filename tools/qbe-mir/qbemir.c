@@ -224,6 +224,8 @@ struct QbeMir {
 	   inlining); the calls inlined and the functions that had some */
 	int tierinl;
 	size_t ninlined, ninlfn;
+	int tierdev;   /* indirect calls test for the target the sljit code saw (0: no call-target profile) */
+	size_t ndevirt;
 	/* tiering in the background (qbemir_tierbg): the helper thread, the hot functions it has to make (their entries,
 	   in order), and its lock and wake-up */
 	int tierbg, bgstarted, bgstop;
@@ -929,9 +931,9 @@ keyfinish(QbeMir *q)
 	const char *eh = getenv("QBEMIR_EHSHARED");
 	/* (the sljit tier's code counts for tiering or not, whatever the count; QBEMIR_EHSHARED changes MIR's code) */
 	/* (what the profile does at a tier-up changes the tiered code the file holds: qbeprof.c) */
-	int n = snprintf(s, sizeof s, "|opt %d|%s|%s|%llu|tier %d|eh %s|prof %d", q->opt, QBEMIR_BUILD, CACHE_MAGIC,
+	int n = snprintf(s, sizeof s, "|opt %d|%s|%s|%llu|tier %d|eh %s|prof %d %d", q->opt, QBEMIR_BUILD, CACHE_MAGIC,
 	                 (unsigned long long)q->keylen, q->sl && q->tierup ? 1 : 0, eh ? eh : "",
-	                 q->sl && q->tierup ? q->tierinl : 0);
+	                 q->sl && q->tierup ? q->tierinl : 0, q->sl && q->tierup ? q->tierdev : 0);
 	keyadd(q, s, (size_t)n);
 }
 
@@ -2239,6 +2241,8 @@ call(Ins *i, Ins *a0, Ins *a1)
 	Fn *cf;
 	int cfpb;
 
+	if (devsplit(i, a0, a1))   /* an indirect call with a likely target: twice, under a test (qbeprof.c) */
+		return;
 	cf = calleefn(i->arg[0], &cfpb);
 	InlCopy *inl = cf ? 0 : inlcallee(i, a0, a1);   /* a tier-up's copy of the callee, to inline (qbeprof.c) */
 	if (inl)
@@ -2326,8 +2330,11 @@ call(Ins *i, Ins *a0, Ins *a1)
 	Site *st = 0;
 	if (inl && !entry)
 		ops[1] = inluse(inl);
-	else
+	else {
 		inl = 0;
+		if (devname)   /* the direct side of a split indirect call */
+			ops[1] = MIR_new_ref_op(ctx, callitemof(devname));
+	}
 	if (entry) {
 		sites = xrealloc(sites, (nsites + 1) * sizeof *sites);
 		st = &sites[nsites++];
@@ -3533,6 +3540,7 @@ qbemir_new(int opt)
 	q->tierinl = getenv("QBEMIR_TIERINLINE") && *getenv("QBEMIR_TIERINLINE") ? atoi(getenv("QBEMIR_TIERINLINE")) : TIERINLINE;
 	if (q->tierinl < 0)
 		q->tierinl = 0;
+	q->tierdev = !(getenv("QBEMIR_TIERDEVIRT") && *getenv("QBEMIR_TIERDEVIRT")) || atoi(getenv("QBEMIR_TIERDEVIRT")) > 0;
 	if (getenv("QBEMIR_TIER") && strcmp(getenv("QBEMIR_TIER"), "sljit") == 0)
 		qbemir_sljit(q, 1);
 	return q;
@@ -3572,6 +3580,8 @@ qbemir_sljit(QbeMir *q, int on)
 		return -1;
 	if (on && !q->sl && !(q->sl = qbesljit_new()))
 		return -1;
+	if (on)
+		qbesljit_prof(q->sl, q->tierdev);
 	if (!on) {
 		qbesljit_free(q->sl);
 		q->sl = 0;
@@ -3840,7 +3850,7 @@ tierunitadd(QbeMir *q, const char *text, size_t len, void **slcode, int un)
 			q->tier = xrealloc(q->tier, (q->ntier + 1) * sizeof *q->tier);
 			q->tier[q->ntier++] = (struct Tier){slcode[n], q->ntunit, n, 0, 0};
 		}
-	if (q->tierinl)
+	if (q->tierinl || q->tierdev)
 		profunit(&u);
 	q->tunit = xrealloc(q->tunit, (q->ntunit + 1) * sizeof *q->tunit);
 	q->tunit[q->ntunit++] = u;   /* (its symbols once the module is made: tiersyms) */
@@ -4003,7 +4013,7 @@ tiermake(QbeMir *q, struct Tier *t)
 	parsemsg = 0;
 	if (nfn != 1 || ndat)
 		fail("%zu functions and %zu data in a function's text", nfn, ndat);
-	if (q->tierinl)   /* with the callees worth inlining (qbeprof.c) */
+	if (q->tierinl || q->tierdev)   /* with the callees worth inlining (qbeprof.c) */
 		inlpick(q, u, t, (char *volatile *)&buf);
 	snprintf(mname, sizeof mname, "tier%zu", (size_t)(t - q->tier));
 	stage = 1;

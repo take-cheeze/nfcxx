@@ -99,12 +99,19 @@ typedef struct {
 } SEh;
 
 /* tiering (qbesljit_tier): what a function's code counts down, on entry and on each loop back edge, and its stub */
-typedef struct {
+enum { PROFSWAP = 16 };   /* (the call-target profile: see profsite) */
+typedef struct SHot SHot;
+static void profinit(SHot *, int);
+struct SHot {
 	int32_t count;
 	int32_t done;
 	struct QbeSljit *s;
 	unsigned char *stub;
-} SHot;
+	/* the call-target profile (qbesljit_prof): each indirect call site's first target and the calls that went
+	   elsewhere, at their offsets from count (the code addresses them by the count's constant) */
+	int32_t nsite;
+	struct SSite { void *target; uint32_t miss, pad; } site[];
+};
 
 typedef struct {
 	char *name;
@@ -139,6 +146,7 @@ struct QbeSljit {
 	long tier;
 	void *(*hot)(void *, void *);
 	void *hotarg;
+	int prof;   /* the call-target profile (qbesljit_prof) */
 	unsigned char *stubs;
 	size_t nstubs;
 	void **chunks;
@@ -281,6 +289,27 @@ qbesljit_retarget(QbeSljit *s, void *entry, void *code)
 {
 	if (code && isstub(s, (sljit_uw)(uintptr_t)entry))
 		__atomic_store_n((void **)((unsigned char *)entry + qsl_stubto), code, __ATOMIC_RELEASE);
+}
+
+void
+qbesljit_prof(QbeSljit *s, int on)
+{
+	s->prof = on;
+}
+
+int
+qbesljit_sites(QbeSljit *s, void *entry, void *target[QSL_NSITE], uint32_t miss[QSL_NSITE])
+{
+	for (size_t n = 0; s->tier && n < s->nfn; n++)
+		if (s->fn[n].entry == entry && s->fn[n].hot) {
+			SHot *h = s->fn[n].hot;
+			for (int k = 0; k < h->nsite; k++) {
+				target[k] = __atomic_load_n(&h->site[k].target, __ATOMIC_RELAXED);
+				miss[k] = __atomic_load_n(&h->site[k].miss, __ATOMIC_RELAXED) - (PROFSWAP - 1);   /* (profinit) */
+			}
+			return h->nsite;
+		}
+	return 0;
 }
 
 int
@@ -1774,6 +1803,53 @@ hotcount(sljit_s32 reg)
 
 static sljit_sw hotfn(void);
 
+/* the call-target profile (qbesljit_prof): the function's indirect calls that record their target, in the IL's order */
+static Ins *profins[QSL_NSITE];
+static int nprofins;
+
+/* before call i's arguments are loaded (R0 and R1 are free): when it is a recording site, its target against the
+   site's. When they agree that is a constant, a compare and a branch. A call of another target is counted, and every
+   PROFSWAP'th of them becomes the site's target (the count starts one short of that, so the first call's does): a
+   site that calls one function nearly always ends up with it, whichever it called first, and one that calls several
+   has many misses. Nothing is locked: a racing thread may lose a count or a target, and the profile's user tests
+   the target it takes. */
+static void
+profsite(Ins *i)
+{
+	struct sljit_jump *same, *keep;
+	sljit_sw off;
+	Opd t;
+	int k;
+
+	for (k = 0; k < nprofins && profins[k] != i; k++)
+		;
+	if (k == nprofins)
+		return;
+	off = (sljit_sw)((char *)&curhot->site[k] - (char *)&curhot->count);
+	t = iop(i->arg[0], SLJIT_R1);
+	if (t.a == SLJIT_IMM || (t.a & SLJIT_MEM)) {   /* (a temporary in a register is compared where it is) */
+		sljit_emit_op1(C, SLJIT_MOV, SLJIT_R1, 0, t.a, t.w);
+		t = (Opd){SLJIT_R1, 0};
+	}
+	hotcount(SLJIT_R0);
+	same = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_MEM1(SLJIT_R0), off, t.a, t.w);
+	sljit_emit_op2(C, SLJIT_ADD32, SLJIT_MEM1(SLJIT_R0), off + 8, SLJIT_MEM1(SLJIT_R0), off + 8, SLJIT_IMM, 1);
+	sljit_emit_op2u(C, SLJIT_AND32 | SLJIT_SET_Z, SLJIT_MEM1(SLJIT_R0), off + 8, SLJIT_IMM, PROFSWAP - 1);
+	keep = sljit_emit_jump(C, SLJIT_NOT_ZERO);
+	sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), off, t.a, t.w);
+	sljit_set_label(same, sljit_emit_label(C));
+	sljit_set_label(keep, sljit_emit_label(C));
+}
+
+/* a new function's sites: no target, and the first call's miss makes it one */
+static void
+profinit(SHot *h, int n)
+{
+	h->nsite = n;
+	for (int k = 0; k < n; k++)
+		h->site[k].miss = PROFSWAP - 1;
+}
+
 static void
 hotcheck(int loop)
 {
@@ -2029,6 +2105,7 @@ callop(Ins *i, Ins *a0, Ins *a1)
 	Ref f = i->arg[0];
 	Con *c;
 
+	profsite(i);
 	types = !req(i->to, R) ? SLJIT_ARG_RETURN(i->cls == Kw ? SLJIT_ARG_TYPE_32 : i->cls == Kl ? SLJIT_ARG_TYPE_W
 	                                          : i->cls == Ks ? SLJIT_ARG_TYPE_F32 : SLJIT_ARG_TYPE_F64)
 	                       : SLJIT_ARG_RETURN(SLJIT_ARG_TYPE_RET_VOID);
@@ -2092,6 +2169,7 @@ abicall(Ins *i, Ins *a0, Ins *a1)
 	sljit_sw stk, buf = 0;
 	int nsse, va, retagg = rtype(i->arg[1]) == RType, retmem = 0, used[QSL_MAXAREG] = {0};
 
+	profsite(i);
 	if (retagg) {
 		sljit_sw sz = aggbuf(i->arg[1].val, &rl);
 		retmem = qsl_aggclass(&rl, i->arg[1].val);
@@ -3155,10 +3233,16 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 	sf.dyn = ndyn > 0;
 	sf.dynoff = dynslot + SLJIT_LOCALS_OFFSET;   /* (from sp: SLJIT_MEM1(SLJIT_SP) is that much above) */
 	curhot = 0;
+	nprofins = 0;
 	if (s->tier) {   /* tiering: count the entry; loopend[b] when b jumps back (a loop's last block) */
-		curhot = xalloc(sizeof *curhot);
+		for (b = f->start; b && s->prof; b = b->link)   /* the indirect calls that record their target */
+			for (i = b->ins; i < &b->ins[b->nins]; i++)
+				if (i->op == Ocall && rtype(i->arg[0]) == RTmp && nprofins < QSL_NSITE)
+					profins[nprofins++] = i;
+		curhot = xalloc(sizeof *curhot + (size_t)nprofins * sizeof curhot->site[0]);
 		curhot->count = (int32_t)s->tier;
 		curhot->s = s;
+		profinit(curhot, nprofins);
 		sf.hot = curhot;
 		hotcheck(0);
 	}
@@ -3617,9 +3701,11 @@ qbesljit_put(QbeSljit *s, const QslFn *f)
 	}
 	sf.entry = sf.code;
 	if (f->hot) {
-		sf.hot = xalloc(sizeof *sf.hot);
+		/* (its code may record call targets, at QSL_NSITE sites at most: how many is not saved) */
+		sf.hot = xalloc(sizeof *sf.hot + QSL_NSITE * sizeof sf.hot->site[0]);
 		sf.hot->count = (int32_t)s->tier;
 		sf.hot->s = s;
+		profinit(sf.hot, QSL_NSITE);
 		if (!(sf.entry = sf.hot->stub = stubnew(s, sf.code))) {
 			fnfree(&sf);
 			return -1;
