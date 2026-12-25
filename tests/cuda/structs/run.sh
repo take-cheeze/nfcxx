@@ -17,7 +17,7 @@ fi
 cat "$out"/cu/cu/*/*.groups/*.ptx > "$out/all.ptx"
 frames=$(awk '/\.entry/ { match($0, /k_[a-z_]*/); k = substr($0, RSTART, RLENGTH) } /\.local/ && k ~ /^k_by_/ { print k }' "$out/all.ptx" | sort -u | xargs)
 n=$(grep -c '\.entry' "$out/all.ptx")
-if [ "$n" = 16 ] && [ -z "$frames" ]; then echo "structs in registers: ok"; else echo "FAIL structs in registers: $n kernels, a frame in: $frames"; fail=1; fi
+if [ "$n" = 23 ] && [ -z "$frames" ]; then echo "structs in registers: ok"; else echo "FAIL structs in registers: $n kernels, a frame in: $frames"; fail=1; fi
 # Every register that is read is written somewhere in its kernel (ptxas gives an undefined one any value, silently)
 undef=$(awk '
   /\.entry/ { split("", def); split("", use); k = $0 }
