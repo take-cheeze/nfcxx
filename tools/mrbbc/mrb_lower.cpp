@@ -1071,6 +1071,7 @@ bool g_rt_direct = true;
 bool g_fast_entry = true;  // FAST_ENTRY (fast_entry_ir)
 extern std::map<int, std::string> g_fe_fns;
 extern std::set<int> g_fe_open;
+extern std::set<int> g_fe_writes;
 extern std::string g_fe_text;
 extern bool g_fe_null;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
@@ -5843,6 +5844,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_fast_entry = options.fast_entry;
   g_fe_fns.clear();
   g_fe_open.clear();
+  g_fe_writes.clear();
   g_fe_text.clear();
   g_fe_null = false;
   g_send_ic_inline = !options.no_send_ic_inline;
@@ -6890,6 +6892,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_fast_entry = options.fast_entry;
   g_fe_fns.clear();
   g_fe_open.clear();
+  g_fe_writes.clear();
   g_fe_text.clear();
   g_fe_null = false;
   g_send_ic_inline = !options.no_send_ic_inline;

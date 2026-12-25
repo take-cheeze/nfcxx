@@ -5883,18 +5883,31 @@ A word becomes a pointer by adding it to a null pointer loaded from `mrbbc_fe_nu
 A method that takes a request for an unboxed Float result still has fast code: the request is taken before it, and a word returned without a Float given is the
 body's own answer for a value that is no Float local. A method that takes an array argument not made, or an object made in its caller's slot, has none.
 
+**Writes.** Fast code may also set a variable of self, call a writer on another object and store an item of an Array (`SETIV`, `name=`, `SETIDX`), under the tests the
+body's own inline code has (not frozen, the variable set already, the index in range). Each write is first recorded in an **undo log** (`put`: the address and the word
+it held; 16 entries, a slot of the entry function outside the frame, passed to the `_fe` functions that write). Fast code that leaves after a write goes through
+`undo`, which puts the words back, last first, and only then starts the body's own code. So the restart is still from what the call found. The fast code allocates
+nothing, so no collection can run while an old word is only in the log. A write that would not fit in the log leaves before it is made. `initialize` has no fast code: its
+writes are first sets, which are the body's own to do.
+
+**Facts.** The body's type facts are used as its own code uses them (`type_facts`): a small integer is not tested, an Array the facts prove exact is read with no test
+of its kind, and a receiver that is an instance of a proven class (or nil, which leaves) runs that class's method with no test of its class word
+(`exact_direct_target`, for a class of plain objects only: `class_is_object`). They hold in the fast code because it keeps each register as the body would, is entered by the calls
+the body is, and goes past an instruction only where the body's would have.
+
 | `rpg2k.rb`, battles/s on one core | `--no-fast-entry` | default |
 | --- | --- | --- |
-| QBE | 2,086 | 2,211 |
-| QBE, `MRBBC_FRAME_REGS=1` | 2,186 | 2,314 |
-| C backend, gcc -O2 | 2,866 | 3,588 |
+| QBE | 2,137 | 2,588 |
+| QBE, `MRBBC_FRAME_REGS=1` | 2,249 | 2,705 |
+| C backend, gcc -O2 | 2,987 | 3,999 |
 
-20 of the simulator's methods have fast code (`stat`, `attributes`, `restriction`, `skill_usable`, `skill_reaches`, `clamp`, `alive`, ...), which takes the
-instructions of a battle from 5.2 to 4.65 million under QBE. gcc inlines the `_fe` functions into each other and gains much more than QBE, which calls them.
-What is left are the methods with effects (the random number generator's `step`, and so everything that rolls dice; the writers of state) and the large ones.
+27 of the simulator's methods have fast code and 16 more functions of it are called from fast code (`stat`, `attributes`, `restriction`, `skill_usable`, `clamp`, `alive`,
+the generator's `step`, `range` and `percent`, ...). gcc inlines the `_fe` functions into each other and gains more than QBE, which calls them.
+What is left are the large methods and those with Floats or allocations (`rollout`, `legal`, `skill_worth`, `resolve`).
 
-The tests are `fast_entry.rb` and `fast_entry_calls.rb` (each way in and out of the fast code), `fast_entry_open_ops.rb` and `fast_entry_open_calls.rb` (programs that define the
-operators, override a callee or a reader in a subclass or on one object, or give an Array subclass its own `[]`), and the counts in `run.sh`.
+The tests are `fast_entry.rb`, `fast_entry_calls.rb` and `fast_entry_writes.rb` (each way in and out of the fast code; the last fails when the undo is left out),
+`fast_entry_open_ops.rb` and `fast_entry_open_calls.rb` (programs that define the operators, override a callee or a reader in a subclass or on one object, or give an
+Array subclass its own `[]`), and the counts in `run.sh`.
 
 ### Where the compiled code is behind gcc's C++ (the battle simulator)
 
