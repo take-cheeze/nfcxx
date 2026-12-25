@@ -8,7 +8,7 @@ if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
 fi
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # the packed adds and multiplies of the program (its only loop is the sum; main has none)
-packed() { objdump -d "$1" | grep -c "addps\\|mulps"; }
+packed() { objdump -d "$1" | grep -c "addp[sd]\\|subp[sd]\\|mulp[sd]"; }
 for f in tests/vectorize/assoc/*.cpp; do
   name=$(basename "$f" .cpp)
   ./nfcxx --backend=pathb "$f" -o "$tmp/$name.plain" >"$tmp/$name.plain.log" 2>&1 || { echo "FAIL $name: build"; tail -5 "$tmp/$name.plain.log"; fail=1; continue; }
@@ -25,4 +25,25 @@ for f in tests/vectorize/assoc/*.cpp; do
     echo "FAIL $name: packed float ops: $p plain, $v with -fassociative-math (want 0 and more than 0)"; fail=1
   fi
 done
+# --avx2 (pathb-cc.rb; pathb-cg -Y, the loops of 32-byte vectors): the same output, and the sums are on ymm registers. Only on
+# a host with AVX2.
+if grep -qw avx2 /proc/cpuinfo; then
+  for f in tests/vectorize/assoc/*.cpp; do
+    name=$(basename "$f" .cpp)
+    ruby scripts/pathb-cc.rb --vectorize --vectorize-assoc --avx2 "$f" -o "$tmp/$name.avx2.o" >"$tmp/$name.avx2.log" 2>&1 \
+      && ./nfcxx --backend=pathb "$tmp/$name.avx2.o" -o "$tmp/$name.avx2" >>"$tmp/$name.avx2.log" 2>&1 || { echo "FAIL $name: build with --avx2"; tail -5 "$tmp/$name.avx2.log"; fail=1; continue; }
+    "$tmp/$name.avx2" >"$tmp/$name.avx2.out" 2>&1 || { echo "FAIL $name: --avx2 program"; cat "$tmp/$name.avx2.out"; fail=1; continue; }
+    if ! cmp -s "$tmp/$name.plain.out" "$tmp/$name.avx2.out"; then
+      echo "FAIL $name: the --avx2 output differs"; fail=1; continue
+    fi
+    wide=$(objdump -d "$tmp/$name.avx2" | grep -c "%ymm")
+    if [ "$wide" -gt 0 ]; then
+      echo "ok   $name --avx2 ($wide instructions on ymm registers)"
+    else
+      echo "FAIL $name: --avx2: no instruction on a ymm register"; fail=1
+    fi
+  done
+else
+  echo "tests/vectorize/assoc: --avx2 skipped (no AVX2 on this host)"
+fi
 exit $fail
