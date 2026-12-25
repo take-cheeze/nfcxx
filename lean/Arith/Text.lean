@@ -1,5 +1,6 @@
 import Arith.Poly
 import Arith.Accum
+import Arith.Graph
 import Arith.Loop
 import Arith.Plan
 import Arith.Requant
@@ -46,6 +47,11 @@ this order; donors are such numbers. The answer is the size of the arena and a l
 Chains (`View.lean`), `fold MOST`: the shape of the input, then a line for each operator: `i`, `t PERM`, `r SHAPE`,
 `e SHAPE` (Expand), `s AXIS START END STEP`. The sizes of a shape are polynomials separated by `;`. The answer is
 `none`, or a line `identity`, `reshape`, `transpose PERM` or `irreducible` and the shape of the result.
+
+Values computed the same way (`Graph.lean`), `graph C A`: C lines `OP CLASS...`, the operator and the classes of the
+arguments of each class, which are numbered from 0; then A lines for the values of one graph and the rest for those of the
+other. A value is `CLASS OP VALUE...`, or `CLASS = VALUE` for a copy; values are numbered from 0 in each graph. The
+answer is `true` when every value is what its class says, else `false`.
 
 This file is not proved. It reads the operands, calls the proved functions and prints what they return.
 -/
@@ -349,6 +355,55 @@ def foldOp (most : String) (lines : List String) : String := match most.toInt?, 
     | _, _ => "error: not a chain"
   | _, _ => "error: not a chain"
 
+/-! ### Graphs -/
+
+def readNats : List String → List Nat → Option (List Nat)
+  | [], acc => some acc.reverse
+  | w :: ws, acc => match w.toNat? with
+    | some n => readNats ws (n :: acc)
+    | none => none
+
+def readClass (l : String) : Option (Nat × List Nat) := match readNats (words l) [] with
+  | some (op :: args) => some (op, args)
+  | _ => none
+
+def readStep (l : String) : Option (Graph.Step × Nat) := match words l with
+  | [t, "=", a] => match t.toNat?, a.toNat? with
+    | some t, some a => some (.copy a, t)
+    | _, _ => none
+  | ws => match readNats ws [] with
+    | some (t :: op :: args) => some (.apply op args, t)
+    | _ => none
+
+/-- The first `n` lines are classes; the lines after them are returned too. -/
+def readClasses : Nat → List String → Array (Nat × List Nat) → Option (Array (Nat × List Nat) × List String)
+  | 0, ls, acc => some (acc, ls)
+  | n + 1, l :: ls, acc => match readClass l with
+    | some c => readClasses n ls (acc.push c)
+    | none => none
+  | _ + 1, [], _ => none
+
+def readSteps : Nat → List String → List (Graph.Step × Nat) → Option (List (Graph.Step × Nat) × List String)
+  | 0, ls, acc => some (acc.reverse, ls)
+  | n + 1, l :: ls, acc => match readStep l with
+    | some s => readSteps n ls (s :: acc)
+    | none => none
+  | _ + 1, [], _ => none
+
+def graphWith (classes a : Nat) (lines : List String) : String := match readClasses classes lines #[] with
+  | some (table, ls) => match readSteps a ls [] with
+    | some (first, ls) => match readSteps ls.length ls [] with
+      | some (second, _) => if Graph.checkBoth table first second then "ok\ntrue" else "ok\nfalse"
+      | none => "error: not a graph"
+    | none => "error: not a graph"
+  | none => "error: not a graph"
+
+def graphOp (args lines : List String) : String := match args with
+  | [c, a] => match c.toNat?, a.toNat? with
+    | some c, some a => graphWith c a lines
+    | _, _ => "error: expected two numbers"
+  | _ => "error: expected two numbers"
+
 def run (request : String) : String :=
   match request.splitOn "\n" with
   | [] => "error: empty request"
@@ -376,7 +431,8 @@ def run (request : String) : String :=
           else if op = "requant" then requantOp args lines
           else if op = "product" then productOp args
           else accumOp op args lines
-        | _ => if op = "requant" then requantOp args lines
+        | _ => if op = "graph" then graphOp args lines
+          else if op = "requant" then requantOp args lines
           else if op = "product" then productOp args
           else accumOp op args lines
     | _ => "error: no operation"
