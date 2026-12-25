@@ -182,6 +182,49 @@ check(sc_names == %w[nx_copy nx_scatter], "slot scatter: #{sc_names}")
 check(scat.(0) == %w[nx_copy nx_expand nx_scatter], "an index along another axis is expanded: #{scat.(0)}")
 check(scat.(1, [], %w[y ix]).include?("nx_expand"), "an index that is an output too is expanded")
 
+# kv16: the caches a scatter updates in place and the fused attention reads hold fp16 in that kernel's layout; a cache that
+# anything else reads, or that is not written in place at slots, is refused instead of being read in the wrong layout
+cached = lambda do |slots: 512, kv16: true, extra: [], outs: []|
+  f = OM::FLOAT
+  nodes = [OM::Node.new("Transpose", "", "t", ["k"], ["kt"], { "perm" => [0, 2, 1] }),
+           OM::Node.new("Reshape", "", "r1", %w[slot r1s], ["i1"], {}), OM::Node.new("Expand", "", "e1", %w[i1 e1s], ["ik"], {}),
+           OM::Node.new("Reshape", "", "r2", %w[slot r2s], ["i2"], {}), OM::Node.new("Expand", "", "e2", %w[i2 e2s], ["iv"], {}),
+           OM::Node.new("ScatterElements", "", "sk", %w[past_k ik kt], ["next_past_k"], { "axis" => 2 }),
+           OM::Node.new("ScatterElements", "", "sv", %w[past_v iv v], ["next_past_v"], { "axis" => 1 }),
+           OM::Node.new("Unsqueeze", "", "uk", %w[next_past_k ax1], ["k4"], {}), OM::Node.new("Unsqueeze", "", "uv", %w[next_past_v ax1], ["v4"], {}),
+           OM::Node.new("MatMul", "", "qk", %w[q k4], ["s0"], {}), OM::Node.new("Mul", "", "sc", %w[s0 scale], ["s1"], {}),
+           OM::Node.new("Add", "", "mk", %w[s1 mask], ["s2"], {}), OM::Node.new("Softmax", "", "sm", ["s2"], ["p"], { "axis" => -1 }),
+           OM::Node.new("MatMul", "", "pv", %w[p v4], ["y"], {}), *extra]
+  i64 = ->(n, x) { [n, OM::Tensor.new(n, OM::INT64, [x.size], x.pack("q<*"))] }
+  inits = [["scale", OM::Tensor.new("scale", f, [], [0.125].pack("e"))], i64.("ax1", [1]), i64.("r1s", [1, 1, 8]), i64.("e1s", [2, 64, 8]),
+           i64.("r2s", [1, 8, 1]), i64.("e2s", [2, 8, 64])].to_h
+  ins = [OM::Value.new("q", f, [2, 3, 8, 64]), OM::Value.new("k", f, [2, 8, 64]), OM::Value.new("v", f, [2, 8, 64]), OM::Value.new("mask", f, [8, slots]),
+         OM::Value.new("slot", OM::INT64, [8]), OM::Value.new("past_k", f, [2, 64, slots]), OM::Value.new("past_v", f, [2, slots, 64])]
+  gouts = [OM::Value.new("y", f, [2, 3, 8, 64]), OM::Value.new("next_past_k", f, [2, 64, slots]), OM::Value.new("next_past_v", f, [2, slots, 64]), *outs]
+  OD.capture(OM::Model.new(9, { "" => 23 }, OM::Graph.new("cached", nodes, inits, ins, gouts, {})), kv16: kv16)
+end
+kv, kv_lines = cached.()
+kv_names = kv.calls.map { |c| c.name[/\Anx_(?:kv16_)?[a-z]+(?:_kv16)?/] }
+check(kv_names.sort == %w[nx_attention_kv16 nx_kv16_keys nx_kv16_values], "fp16 caches: #{kv.calls.map(&:name)}")
+check(kv_lines.grep(/\Astate/).size == 2, "both caches are states updated in place: #{kv_lines.grep(/\Astate/)}")
+check(cached.(kv16: false)[0].calls.none? { |c| c.name.include?("kv16") }, "float32 caches unless asked for")
+refused = lambda do |what, **kw|
+  cached.(**kw)
+  check(false, "#{what}: not refused")
+rescue OD::Error, OPS::Error => e
+  check(e.message.include?("fp16 cache"), "#{what}: #{e.message}")
+end
+refused.("a cache too short for the kernel", slots: 256)
+refused.("a cache another node reads", extra: [OM::Node.new("Neg", "", "n", ["next_past_v"], ["z"], {})], outs: [OM::Value.new("z", OM::FLOAT, [2, 512, 64])])
+check(kv.calls.none? { |c| c.src.include?("hvx-ieee-fp") && !c.name.include?("attention_kv16") }, "IEEE float code in the one kernel that needs it")
+
+# two GEMMs over the same weights store them once
+twice = OD.capture(OM::Model.new(9, { "" => 23 }, OM::Graph.new("twice", [mm_node.("x", "d", 128, 128),
+  OM::Node.new("MatMulNBits", "com.microsoft", "d2", %w[d d_w d_s], ["d2"], mm_node.("x", "d", 128, 128).attrs)], mm_init.("d", 128, 128),
+  [OM::Value.new("x", OM::FLOAT, [8, 128])], [OM::Value.new("d2", OM::FLOAT, [8, 128])], {})))[0]
+gemms = twice.calls.select { |c| c.name.start_with?("hmx_q4") }
+check(gemms.size == 2 && gemms[0].args[2..] == gemms[1].args[2..], "shared GEMM weights: #{gemms.map { |c| c.args[2..] }}")
+
 # TopK: the indices only, from a GEMM's fp16 product without a conversion; Concat of the leading axis into one region
 topk = lambda do |outs|
   nodes = [mm_node.("x", "a", 128, 128), OM::Node.new("Concat", "", "c", %w[x a], ["xa"], { "axis" => 0 }), mm_node.("xa", "lg", 128, 512),
