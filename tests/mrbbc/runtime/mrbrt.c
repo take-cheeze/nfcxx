@@ -31336,7 +31336,16 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
     return;
   }
   if (strcmp(cls, "Marshal") == 0) {
-    marshal_send(dst, args, argc, name);
+    /* Marshal's own method of the name comes first: a native gem's (mruby-marshal, which takes objects too) or one another
+     * module's Ruby defines, neither of which the lowering sees. Not Object's private load. */
+    MDef buf;
+    const MDef *d = find_sdef_chain(cls_of(recv), name, &buf);
+    if (d != NULL) {
+      MV blk = nil_value();
+      mrbbc_user_call(visible_arity_from(d, NULL, recv, name, argc, 0), dst, argv, &blk, argc);
+    } else {
+      marshal_send(dst, args, argc, name);
+    }
     return;
   }
   mrbbc_gc_enter(&frame, roots, 3);

@@ -714,6 +714,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // arguments' conversions run no program code (a path is a String), so there is no unwind check. The program's instance
   // methods of the name (dispatch) do not take it: the class's own singleton method comes first in the lookup (Prism's
   // Location#join next to File.join), nor a native gem's (StringIO#size next to File.size).
+  // Marshal's may be a gem's (mrbbc_host_const_send), which runs program code: the unwind check follows it.
   if (!has_blk && k <= 1 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
       host_class_method(sh.host_const_recv, name, n, k)) {
     const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
@@ -725,6 +726,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval (call void &\"mrbbc_host_const_send_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
              c.reg(a + n + 1) + " " + c.reg(a + n + 2) + " @\"" + symbol_data(sh, name) + "\"))");
     }
+    if (sh.host_const_recv == "Marshal") emit_unwind_check(c);
     return;
   }
   // the same call on a constant of the name the program may define too (const_may_be_program), with no program method of
@@ -740,6 +742,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval (call void &\"mrbbc_host_const_send_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
              c.reg(a + n + 1) + " " + c.reg(a + n + 2) + " @\"" + symbol_data(sh, name) + "\"))");
     }
+    if (sh.host_const_maybe == "Marshal") emit_unwind_check(c);
     return;
   }
   // Array#combination(k), with or without a block, of a program that defines none (mrbbc_combination)
