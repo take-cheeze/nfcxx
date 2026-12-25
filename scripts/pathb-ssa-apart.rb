@@ -131,7 +131,7 @@ module PathbSsaApart
     # (the module's tail, the weak marks and the helpers, starts after QBE's last line)
     at = asm.index("\n.section .note.GNU-stack") or return false
     at = asm.index("\n", at + 1) || asm.size
-    File.write(s_file, asm + cache.finish(asm[0...at], asm[at..] || "", -> { "#{PathbAsmEntry::CHECK}\n" }))
+    File.write(s_file, asm + cache.finish(asm[0...at], asm[at..] || ""))
     log = ENV["NFCXX_CACHE_LOG"]
     File.open(log, "a") { |f| f.puts "mrustc-ssa apart" } unless log.to_s.empty?
     true

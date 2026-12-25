@@ -16,6 +16,11 @@ module PathbAsmEntry
   CHECK = ["\t.text", "\t.weak pathb_check", "\t.type pathb_check, @function", "pathb_check:", "\ttestl %edi, %edi",
            "\tje .Lpathb_check_ok", "\tsubq $8, %rsp", "\tcall abort", ".Lpathb_check_ok:", "\tret",
            "\t.size pathb_check, .-pathb_check"].join("\n").freeze
+  # The one of a full fence ("fence" there), which the drop of every Arc calls.
+  FENCE = ["\t.text", "\t.weak __pathb_fence", "\t.type __pathb_fence, @function", "__pathb_fence:", "\tmfence", "\tret",
+           "\t.size __pathb_fence, .-__pathb_fence"].join("\n").freeze
+  # Those that the text of an entry may call: they come with it.
+  HELPERS = { "pathb_check" => CHECK, "__pathb_fence" => FENCE }.freeze
 
   module_function
 
@@ -49,6 +54,18 @@ module PathbAsmEntry
     nil
   rescue SystemCallError
     nil
+  end
+
+  # The helpers that TEXT calls, but for those that HAVE has.
+  def helpers(text, have = {})
+    HELPERS.map { |name, code| !have.key?(name) && text.include?(name) ? "#{code}\n" : "" }.join
+  end
+
+  # The names that the entry with this text refers to (as `parse` reads them, and nothing else).
+  def refs(body)
+    first = body.index("\nrefs ") or return []
+
+    body[first + 6...body.index("\n", first + 1)].split
   end
 
   def parse(body)

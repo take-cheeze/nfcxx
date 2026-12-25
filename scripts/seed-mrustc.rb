@@ -172,6 +172,34 @@ fn shared() {
 fn main() { shared(); }
 RS
 
+THREADS = <<'RS'
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+fn threads() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let total = Arc::new(Mutex::new(ONE));
+    let all = Arc::new(Mutex::new(Vec::<TYPE>::new()));
+    let last = Arc::new(RwLock::new(ONE));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let (count, stop, total, all, last) = (count.clone(), Arc::clone(&stop), total.clone(), all.clone(), last.clone());
+        handles.push(std::thread::spawn(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            stop.store(true, Ordering::Relaxed);
+            *total.lock().unwrap() += TWO;
+            all.lock().unwrap().push(TWO);
+            *last.write().unwrap() = TWO;
+            TWO
+        }));
+    }
+    let made: Vec<TYPE> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    println!("{} {} {} {:?}", count.load(Ordering::SeqCst), stop.load(Ordering::Relaxed), *total.lock().unwrap(), made);
+    println!("{} {}", all.lock().unwrap().len(), *last.read().unwrap());
+}
+fn main() { threads(); }
+RS
+
 FILES = <<'RS'
 use std::io::{BufRead, Read, Write};
 fn files() -> std::io::Result<()> {
@@ -203,6 +231,7 @@ NUMBERS = %w[i32 u32 i64 u64 usize u8].freeze
 programs = { "text" => TEXT, "maps" => MAPS, "shared" => SHARED, "files" => FILES }
 VALUES.each { |type, (one, two)| programs["vec_#{type[/\w+\z/]}"] = VECTOR.gsub("TYPE", type).gsub("ONE", one).gsub("TWO", two) }
 NUMBERS.each { |type| programs["num_#{type}"] = NUMBER.gsub("TYPE", type) }
+%w[i32 u64 usize].each { |type| programs["threads_#{type}"] = THREADS.gsub("TYPE", type).gsub("ONE", "1").gsub("TWO", "2") }
 
 root = File.expand_path("..", __dir__)
 jobs = ENV["PARLEVEL"].to_i

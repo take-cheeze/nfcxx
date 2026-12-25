@@ -1155,10 +1155,39 @@ Tried without enough gain: a rehearsal of the translation after a first build, s
 edit, for as much work after each first build as an edit is), and QBE started before its input is there (1 ms). The assembly entries' checksums
 are 2 ms with SHA-256; the runtime of the compiled translator, which reads them too, has no CRC.
 
+## What every build lowered again
+
+A split of the translator's time in a first build showed 103 of its 314 ms for `threads.rs` in keys and entries, and 112 functions lowered with the
+store filled. An edit of the program lowered the same 112: they never got an entry, for two reasons.
+
+- 81 of them nothing referred to. A restored function has what was inlined in it, so what it called is often named by no one; the translator
+  lowered those, the SSA step dropped them, and what is not emitted has no entry. `MonomirNeeded` (`scripts/monomir-function-cache.rb`)
+  follows the references from what is always there (statics, exports, the shims with `main`): an entry has a list of its own, a function without one
+  the names in its MIR. As the lowering can name more than the MIR, the references of the lowered text are followed too, and what is
+  new is lowered then: a function left out by mistake would be a link error otherwise. An entry that nothing names is no longer read or linked.
+- The drop of each `Arc` and `Weak` calls `__pathb_fence`, a helper that the SSA step writes into a module that needs it, and a function with a
+  helper other than `pathb_check` was not stored. `PathbAsmEntry::HELPERS` has both, and brings those that the restored text calls.
+
+The key of a function has all that it can reach of the module's tables. Each was made of those records themselves: 3.4 MB for 275 keys, of 240 KB
+of records. Each name now has a digest of what it reaches, made once from those of the names in its record (`MonomirScope#reach`;
+names that reach each other have one digest). `tests/mrustc/check-scope.rb` compares the keys with the plain walk on random modules.
+
+The runtime's SHA-256 uses the processor's instructions where it has them (14 times as fast as the plain loop), and the driver turns libuv's
+io_uring off for the translator (3 to 8 ms: it starts a kernel thread, for a few files). The seed programs have threads that return a number.
+
+Medians of 9 first builds and 18 edits, alternating with the scripts before, each with its own store of the seed programs only, `-O`:
+
+| | first build | first edit | edit | rustc |
+|---|---|---|---|---|
+| `threads.rs` | 511 ms (689) | 252 (459) | 259 (347) | 384 |
+| `speed.rs` | 266 (269) | 158 (159) | 152 (156) | 206 |
+
+`speed.rs` is mostly its own `main`, which has to be lowered: its translator takes 10 ms less, which is lost in the noise of a build.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,
-with the output of one that fails (32 suites, under three minutes on four cores). It is an error there when the snapshot
+with the output of one that fails (33 suites, under three minutes on four cores). It is an error there when the snapshot
 compiler, the session or a compiled helper is missing, where a suite alone would check less. The job runs when a path of
 the `mrustc` filter changes and the `build-and-test` gate requires it then; `tests/ci/scope_check.rb` checks that the
 filter covers the scripts that the route names and that `run-all.sh` runs every suite of the directory.

@@ -429,14 +429,13 @@ class PathbAsmCache
 
   # The module's own assembly (QBE's) and its tail (the weak marks and helpers): the entries of the lowered functions
   # are written, and the text to append for the restored ones is the result.
-  def finish(qbe_asm, tail, helper)
+  def finish(qbe_asm, tail)
     functions, data, weak, tail_labels = cut(qbe_asm, tail)
     @restored.each_key { |sym| raise Fail, "the assembly cache restores #{sym}, which the module defines" if functions.key?(sym) }
     @restored_data.each_key { |sym| raise Fail, "the assembly cache restores #{sym}, which the module defines" if data.key?(sym) }
     out, = restored_text(data)
-    need_check = @restored.each_value.any? { |entry| entry.text.include?("pathb_check") }
     size = out.bytesize
-    helpers = need_check && !tail_labels.key?("pathb_check") ? helper.call : ""
+    helpers = PathbAsmEntry.helpers(out, tail_labels)
     PathbAsmStream.current&.parts = [qbe_asm, tail, helpers, size]
     out << helpers
     File.write(File.join(@tmp, "asm-done"), "#{@restored.size + @restored_data.size}\n")
@@ -628,7 +627,7 @@ class PathbAsmCache
       elsif @stable[t] || @keys[t]
         # (a static or a function of the module that this assembly does not hold: of another part of a build in parts)
         plan[:refs] << t
-      elsif tail_labels.key?(t) && t != "pathb_check"
+      elsif tail_labels.key?(t) && !PathbAsmEntry::HELPERS.key?(t)
         return [nil, "helper #{t}"]
       end
     end
@@ -719,7 +718,7 @@ module PathbIncrementalBuild
 
     @asm_cache = nil
     begin
-      tail + cache.finish(qbe_asm, tail, -> { asm_helper("check", target).join("\n") + "\n" })
+      tail + cache.finish(qbe_asm, tail)
     rescue Fail => e
       error_exit(e.message)
     end

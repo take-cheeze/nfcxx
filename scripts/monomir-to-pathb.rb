@@ -6513,14 +6513,32 @@ lower_one = lambda do |fn|
   lowered.store(lines.last) if lowered
 end
 
-# What has an entry is left out first. The other functions are lowered one after another, or, in a first build (MONOMIR_PARTS), in that
-# many processes (scripts/monomir-parallel.rb, which the driver loads: CRuby's): each child lowers its share and sends back, for each function, the lines it added and the array
+# What the program always has beside its functions and statics: written after them.
+shims = []
+unless $lib
+  # (each is the same in every module of the version: with the assembly cache it has an entry like a lowered function)
+  shims << "(function \"__rust_alloc\" (ret (ptr signed_char)) (params (param %0 \"a0\" unsigned_long) (param %1 \"a1\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_alloc\" %0 %1)) (return %10))"
+  shims << "(function \"__rust_dealloc\" (ret void) (params (param %0 \"a0\" (ptr signed_char)) (param %1 \"a1\" unsigned_long) (param %2 \"a2\" unsigned_long)) (eval (call void &\"__rdl_dealloc\" %0 %1 %2)) (return))"
+  shims << "(function \"__rust_realloc\" (ret (ptr signed_char)) (params (param %0 \"a0\" (ptr signed_char)) (param %1 \"a1\" unsigned_long) (param %2 \"a2\" unsigned_long) (param %3 \"a3\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_realloc\" %0 %1 %2 %3)) (return %10))"
+  shims << "(function \"__rust_alloc_zeroed\" (ret (ptr signed_char)) (params (param %0 \"a0\" unsigned_long) (param %1 \"a1\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_alloc_zeroed\" %0 %1)) (return %10))"
+  shims << "(function \"__rust_no_alloc_shim_is_unstable_v2\" (ret void) (params) (return))"
+  shims << "(function \"__rust_alloc_error_handler_should_panic_v2\" (ret unsigned_char) (params) (return (const unsigned_char 0)))"
+  shims << "(function \"__rust_alloc_error_handler\" (ret void) (params (param %0 \"s\" unsigned_long) (param %1 \"a\" unsigned_long)) (eval (call void &\"abort\")) (return))"
+  shims << "(function \"panic_impl\" (ret unsigned_int) (params (param %0 \"payload\" unsigned_long)) (let %10 unsigned_int (call unsigned_int &\"ZRG2cD8std0_0_09panicking19begin_panic_handler0g\" %0)) (return %10))"
+  shims << ["(function \"main\"", "  (ret int)", "  (params)", "  (eval (call void &\"ZRG1cD3bin4main0g\"))",
+            "  (return (const int 0))", ")"].join("\n")
+end
+
+# What has an entry is left out first, and what nothing refers to (MonomirNeeded).
+# The other functions are lowered one after another, or, in a first build (MONOMIR_PARTS), in that many processes (scripts/monomir-parallel.rb, which the driver loads: CRuby's): each child lowers its share and sends back, for each function, the lines it added and the array
 # types it noted, and the parent puts them in the functions' order. A function's text does not depend on the
 # functions before it (a literal's data is named by its bytes and written where it is first used, so a second copy
 # is dropped), so the module is the one the single process writes. If a child fails, the functions are lowered here.
 lower_jobs = ENV["MONOMIR_PARTS"].to_i
 bodies = functions.each_index.select { |i| functions[i][:body] }
 lowered_apart = false
+before_functions = lines.size
+needed = nil
 left_bytes = src.bytesize
 least_bytes = 100_000
 if asm_cache
@@ -6530,9 +6548,30 @@ if asm_cache
   end
   # (not those that the loop below writes by hand or leaves out)
   named.reject! { |_, name| name == "main" || name.start_with?("panic_impl") || name.include?("sync6atomic11atomic_load1g") || name.include?("sync6atomic11atomic_store1g") }
-  asm_cache.restore_all(named.values)
+  # (an exported function is there for others, as is one whose name could be written otherwise)
+  exported = $extern_map.values.to_h { |name| [name, true] }
+  free = named.reject { |_, name| exported[name] || !name.match?(/\AZR[\w$]+\z/) }
+  needed = MonomirNeeded.new(asm_cache, free.map { |i, name| [name, functions[i][:header] + functions[i][:body]] })
+  needed.names(asm_cache.static_refs)
+  lines.each { |line| needed.lowered(line) }
+  shims.each do |text|
+    needed.lowered(text)
+    needed.names(asm_cache.refs(text[/\A\(function "([^"]+)"/, 1]))
+  end
+  bodies.reject! do |i|
+    next if free[i]
+
+    left = named[i] && asm_cache.left?(named[i])
+    if left then needed.names(asm_cache.refs(named[i]))
+    else needed.lowered(functions[i][:body], true)
+    end
+    left
+  end
+  wanted = needed.take
+  plain_name = ->(i) { free[i].gsub("__DOLLAR__", "$") }
+  rest = bodies.select { |i| free[i] && !wanted[plain_name.call(i)] }
+  bodies -= rest
   if asm_cache.restored?
-    bodies.reject! { |i| named[i] && asm_cache.left?(named[i]) }
     left_bytes = bodies.sum { |i| functions[i][:body].bytesize }
     least_bytes = 20_000   # (of functions alone, and what no other program has is the larger ones)
   end
@@ -6542,7 +6581,26 @@ if lower_jobs >= 2 && bodies.size >= 2 * lower_jobs && defined?(MonomirParallel)
    !$borrow && !$lib && !$linkage && !leaves
   lowered_apart = MonomirParallel.lower(functions, bodies, lower_jobs, lower_one, lines, asm_cache, lowered)
 end
-functions.each { |fn| lower_one.call(fn) } unless lowered_apart
+bodies.each { |i| lower_one.call(functions[i]) } unless lowered_apart
+if needed
+  # (the lines of a function with inline assembly are not told from the others)
+  asm = bodies.any? { |i| functions[i][:body].include?("\t\tASM") }
+  at = before_functions
+  loop do
+    (at...lines.size).each { |n| needed.lowered(lines[n], asm) }
+    at = lines.size
+    wanted = needed.take
+    break if wanted.empty?
+
+    more, rest = rest.partition { |i| wanted[plain_name.call(i)] }
+    more.each { |i| lower_one.call(functions[i]) }
+    if lowered_apart   # (a child's literals: this process does not know that they are written)
+      written = {}
+      lines.reject! { |l| l.start_with?("(data \"strlit_", "(data \"bytelit_") && (written[l] || !(written[l] = true)) }
+      at = before_functions
+    end
+  end
+end
 
 if lowered
   scope.save
@@ -6599,18 +6657,6 @@ unless $lib
   lines << "(global \"mrustc_panic_value\" (ptr void) 8 8 (thread) (init (zero 0 8)))"
   lines << "(global \"__rust_alloc_error_handler_should_panic\" unsigned_char 1 1 (init (zero 0 1)))"
   lines << "(global \"__rust_no_alloc_shim_is_unstable\" unsigned_char 1 1 (init (zero 0 1)))"
-  # (each is the same in every module of the version: with the assembly cache it has an entry like a lowered function)
-  shims = []
-  shims << "(function \"__rust_alloc\" (ret (ptr signed_char)) (params (param %0 \"a0\" unsigned_long) (param %1 \"a1\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_alloc\" %0 %1)) (return %10))"
-  shims << "(function \"__rust_dealloc\" (ret void) (params (param %0 \"a0\" (ptr signed_char)) (param %1 \"a1\" unsigned_long) (param %2 \"a2\" unsigned_long)) (eval (call void &\"__rdl_dealloc\" %0 %1 %2)) (return))"
-  shims << "(function \"__rust_realloc\" (ret (ptr signed_char)) (params (param %0 \"a0\" (ptr signed_char)) (param %1 \"a1\" unsigned_long) (param %2 \"a2\" unsigned_long) (param %3 \"a3\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_realloc\" %0 %1 %2 %3)) (return %10))"
-  shims << "(function \"__rust_alloc_zeroed\" (ret (ptr signed_char)) (params (param %0 \"a0\" unsigned_long) (param %1 \"a1\" unsigned_long)) (let %10 (ptr signed_char) (call (ptr signed_char) &\"__rdl_alloc_zeroed\" %0 %1)) (return %10))"
-  shims << "(function \"__rust_no_alloc_shim_is_unstable_v2\" (ret void) (params) (return))"
-  shims << "(function \"__rust_alloc_error_handler_should_panic_v2\" (ret unsigned_char) (params) (return (const unsigned_char 0)))"
-  shims << "(function \"__rust_alloc_error_handler\" (ret void) (params (param %0 \"s\" unsigned_long) (param %1 \"a\" unsigned_long)) (eval (call void &\"abort\")) (return))"
-  shims << "(function \"panic_impl\" (ret unsigned_int) (params (param %0 \"payload\" unsigned_long)) (let %10 unsigned_int (call unsigned_int &\"ZRG2cD8std0_0_09panicking19begin_panic_handler0g\" %0)) (return %10))"
-  shims << ["(function \"main\"", "  (ret int)", "  (params)", "  (eval (call void &\"ZRG1cD3bin4main0g\"))",
-            "  (return (const int 0))", ")"].join("\n")
   shims.each do |text|
     lines << text unless asm_cache && asm_cache.restore(text[/\A\(function "([^"]+)"/, 1])
   end

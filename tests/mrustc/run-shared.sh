@@ -51,11 +51,13 @@ build() {
 hits() { sed -n 's/^mrustc-asm hits=\([0-9]*\) .*/\1/p' cache.log; }
 entries() { find "$1" -type f ! -name ok | wc -l; }
 
-# The helper that a kept text brings is the SSA step's.
+# The helpers that a kept text brings are the SSA step's.
 ruby -I"$root/scripts" -e '
   require "pathb-asm-entry"
-  text = File.read(ARGV[0])[/^"check" => (\["\\t\.text".*?\]),$/m, 1] or abort "no check helper in pathb-ssa-build"
-  abort "pathb_check differs from the one of pathb-ssa-build" unless eval(text).join("\n") == PathbAsmEntry::CHECK
+  { "check" => PathbAsmEntry::CHECK, "fence" => PathbAsmEntry::FENCE }.each do |name, code|
+    text = File.read(ARGV[0])[/^ *"#{name}" => (\["\\t\.text".*?\]),$/m, 1] or abort "no #{name} helper in pathb-ssa-build"
+    abort "the #{name} helper differs from the one of pathb-ssa-build" unless eval(text).join("\n") == code
+  end
 ' "$root/scripts/pathb-ssa-build"
 
 source_of one 7; source_of two 11

@@ -642,6 +642,9 @@ compile_backend() {
     translate+=(-r"$root/scripts/monomir-parallel.rb")
   fi
   local tr_status=0 tr_env=("MONOMIR_PARTS=$part_count" "MRUSTC_MONOMIR_VECTORIZE=$vectorize" "MRUSTC_MONOMIR_BSF=$scan")
+  # (libuv's io_uring ring costs the compiled translator more than its few file operations save: a kernel thread is started
+  # for it, and each fork waits for that)
+  tr_env+=("UV_USE_IO_URING=${UV_USE_IO_URING:-0}")
   [ -z "${NFCXX_CACHE:-}" ] || tr_env+=("NFCXX_CACHE=$NFCXX_CACHE")
   [ -z "${NFCXX_ASM_CACHE:-}" ] || tr_env+=("NFCXX_ASM_CACHE=$NFCXX_ASM_CACHE")
   local tr_files=("${translate[@]:${#compiler[@]}}")

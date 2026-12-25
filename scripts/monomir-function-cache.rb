@@ -89,6 +89,7 @@ class MonomirScope
     lines.each { |line| (@lines[line[/\Afn ([^\s(:]+)/, 1].to_s] ||= []) << line }
     @records = {}
     @refs = {}
+    @reach = {}
   end
 
   # The digests of the last build whose tables and translator (MonomirCacheKey.stamp) were these.
@@ -150,7 +151,8 @@ class MonomirScope
     MonomirCacheKey.digest(names.map { |name| record(name) })
   end
 
-  # The names that TEXTS can reach (those without a record too), in an order that depends on the texts and records alone.
+  # The names that TEXTS can reach (those without a record too), in an order that depends on the texts and records alone:
+  # what `digest` covers (it takes the names' own digests, `reach`). For the checks, which compare it with the lowering's reads.
   def names(*texts, named: operands(texts))
     seen = {}
     queue = []
@@ -175,10 +177,71 @@ class MonomirScope
 
   def texts_digest(texts)
     out = +""
-    named = operands(texts)
-    named.each { |path, name| MonomirCacheKey.add(out, [path, name]) }
-    names(*texts, named: named).each { |name| out << record(name) }
+    seen = {}
+    texts.each { |text| text.scan(NAME) { |name| seen[name] = true } }
+    operands(texts).each do |path, name|
+      MonomirCacheKey.add(out, [path, name])
+      seen[name] = true
+    end
+    seen.each_key { |name| out << name << " " << reach(name) << "\n" }
     Digest::SHA256.hexdigest(out)
+  end
+
+  # A digest of all that NAME can reach: its record, those of the names in that, and so on. Each is computed once, from those of
+  # the names that the record has, where a key used to be made of the records themselves: most functions reach the same few
+  # hundred, which were then written and hashed for each function. Records name each other in circles (a type and its drop
+  # glue): the names of a circle reach the same, and have one digest (Tarjan's strongly connected components, without recursion).
+  def reach(name)
+    return @reach[name] if @reach.key?(name)
+
+    number = { name => 0 }   # in the order they are met
+    low = { name => 0 }      # the least number that is still open and reached from the name
+    open = [name]            # those without a digest yet
+    path = [name]
+    at = [0]
+    until path.empty?
+      top = path[-1]
+      ref = refs(top)[at[-1]]
+      if ref
+        at[-1] += 1
+        next if @reach.key?(ref)
+
+        if number.key?(ref)
+          low[top] = number[ref] if number[ref] < low[top]
+        else
+          number[ref] = low[ref] = number.size
+          open << ref
+          path << ref
+          at << 0
+        end
+      else
+        path.pop
+        at.pop
+        low[path[-1]] = low[top] if !path.empty? && low[top] < low[path[-1]]
+        close_circle(open, top) if low[top] == number[top]
+      end
+    end
+    @reach[name]
+  end
+
+  # The digest of the names of OPEN from TOP on, which are one circle, or one name.
+  def close_circle(open, top)
+    circle = [open.pop]
+    circle << open.pop until circle[-1] == top
+    if circle.size == 1 && record(top).empty?
+      @reach[top] = "no #{top}"
+      return
+    end
+    circle.sort!
+    outside = {}
+    out = +""
+    circle.each do |name|
+      out << record(name)
+      refs(name).each { |ref| outside[@reach[ref]] = true if @reach.key?(ref) }
+    end
+    outside.keys.sort.each { |digest| out << digest << "\n" }
+    digest = Digest::SHA256.hexdigest(out)
+    circle.each { |name| @reach[name] = digest }
   end
 
   # The functions that an operand `fn PATH` of TEXTS can be, by path.
@@ -282,6 +345,58 @@ class MonomirFunctionCache
   end
 end
 
+# The functions of a program that something refers to. An entry of the assembly cache has what was inlined in it, so most of what the
+# library's functions call is named by none once they are restored: those functions were lowered by each build, and the SSA
+# step dropped them, so they never had an entry either. What is always there (statics, exports, the shims with main) is
+# followed from: a function with an entry refers to what that names, and one without to the names in its MIR. As the lowering can
+# name more (a drop glue it writes in place names what that drops), its text is given to `lowered`, and what is new is lowered then.
+class MonomirNeeded
+  NAME = /ZR[\w$]+/
+
+  # functions: the MIR of those that may be left out, by name.
+  def initialize(asm_cache, functions)
+    @cache = asm_cache
+    @functions = {}
+    functions.each { |name, text| (@functions[plain(name)] ||= []) << text }
+    @seen = {}
+    @queue = []
+  end
+
+  def names(list)
+    list.each do |name|
+      name = plain(name)
+      next if @seen[name] || !@functions.key?(name)
+
+      @seen[name] = true
+      @queue << name
+    end
+  end
+
+  # What a text of the IR refers to. asm: it has inline assembly, which can name a function in its own way.
+  def lowered(line, asm = false)
+    if asm then names(line.scan(NAME))
+    elsif line.include?('&"') || line.include?('@"') then names(line.scan(/[&@]"(ZR[\w$]+)"/).flatten)
+    end
+  end
+
+  # Follows what was named; the names that have to be lowered. (Those with an entry are restored.)
+  def take
+    out = {}
+    until @queue.empty?
+      name = @queue.pop
+      if @cache.left?(name)
+        names(@cache.refs(name))
+      else
+        out[name] = true
+        @functions[name].each { |text| names(text.scan(NAME)) }
+      end
+    end
+    out
+  end
+
+  private def plain(name) = name.include?("__DOLLAR__") ? name.gsub("__DOLLAR__", "$") : name
+end
+
 # The assembly of a function, kept by a key of its MIR (docs/notes/mrustc-speed.md, "The assembly cache"). A function
 # whose entry is found is not lowered: the SSA step (PathbAsmCache in scripts/pathb-function-cache.rb) appends the kept
 # text to the module's assembly, and writes the entries of the functions that were lowered.
@@ -382,16 +497,21 @@ class MonomirAsmCache
     @state.value?("R")
   end
 
-  # The functions among NAMES that have an entry are left to it, before any is lowered. (A build in several processes then
-  # shares out what is left.)
-  def restore_all(names)
-    @asked = {}
-    names.each { |name| @asked[name] = restore(name) }
+  # Whether NAME is left to its entry: asked once, before any is lowered (MonomirNeeded).
+  def left?(name)
+    (@asked ||= {}).fetch(name) { @asked[name] = restore(name) }
   end
 
-  # Whether NAME is left to its entry.
-  def left?(name)
-    @asked.fetch(name) { restore(name) }
+  # The names that the entry of NAME refers to; none when it has none.
+  def refs(name)
+    key = @keys[name.gsub("__DOLLAR__", "$")]
+    body = key && @restore && PathbAsmEntry.body(@dir, key)
+    body ? PathbAsmEntry.refs(body) : []
+  end
+
+  # The same for all statics that are left to their entries.
+  def static_refs
+    @state.select { |_, state| state == "R" }.keys.flat_map { |name| refs(name) }
   end
 
   # The restored functions and statics as an assembly file of its own, for a build whose SSA step cannot append them (the
@@ -407,7 +527,7 @@ class MonomirAsmCache
     text, = PathbAsmEntry.text(entries, apart: true)
     refs = {}
     entries.each { |_, entry| entry.refs.each { |name| refs[name] = true } }
-    text << PathbAsmEntry::CHECK << "\n" if text.include?("pathb_check")
+    text << PathbAsmEntry.helpers(text)
     [text.gsub("_x24_", "$") + ".section .note.GNU-stack,\"\",@progbits\n", refs.keys]
   end
 
