@@ -179,7 +179,7 @@ LockedFlake lockFlake(const Input &ref, const LockFlags &f) {
     Json x = list(p), o = Json::array();
     o.push(x), o.push(Json(r)), overrides.push(o);
   }
-  l["update"] = Json(f.update), l["write"] = Json(f.write), l["recreate"] = Json(f.recreate), l["commit"] = Json(f.commit);
+  l["update"] = Json(f.update), l["write"] = Json(f.write), l["recreate"] = Json(f.recreate), l["commit"] = Json(f.commit), l["strict"] = Json(f.strict);
   l["updates"] = updates, l["overrides"] = overrides, l["base"] = absPath("."), l["verbose"] = Json(verbosity != 0);
   l["summary"] = conf.commitSummary, l["reference"] = f.reference, l["output"] = f.output;
   q["input"] = ref, q["flags"] = l;

@@ -119,6 +119,7 @@ struct AttrsBuilder {
 struct EvalError : Error {
   Pos pos;
   Strs trace;
+  bool debugged = false;   // the debugger has shown it
   EvalError(const Str &m, Pos p = 0) : Error(m), pos(p) {}
   Str full() const;
 };
@@ -131,6 +132,43 @@ struct PrimOp {
   int arity;
   std::function<void(Value **args, Pos pos, Value &out)> fn;
 };
+
+// --- watching the evaluation: the debugger (repl.cpp), trace-function-calls and eval-profiler ---
+struct Expr;
+struct StaticEnv;
+struct DebugFrame {
+  DebugFrame *up;
+  Expr *e;      // its names are those of scopeOf(e), in ENV
+  Env *env;
+  Str text;     // empty: not shown
+  Pos pos;
+};
+extern bool debugging;                          // --debugger
+extern DebugFrame *debugTop;
+extern int tryDepth;                            // the calls of tryEval that are running
+extern bool stepping;                           // the next frame that is shown stops the evaluation
+void noteScope(Expr *e, StaticEnv *s);
+StaticEnv *scopeOf(Expr *e);
+void debugStop(EvalError *e, const Str &why);   // repl.cpp: for an error, or anywhere
+void watchCalls();                              // as the settings say
+void profileDone();
+template <class F> void framed(Expr *e, Env *env, const Str &text, Pos pos, F f) {
+  DebugFrame d{debugTop, e, env, text, pos};
+  struct Pop {
+    DebugFrame *was = debugTop;
+    ~Pop() { debugTop = was; }
+  } pop;
+  debugTop = &d;
+  if (stepping && !text.empty()) debugStop(nullptr, "");
+  try {
+    f();
+  } catch (EvalError &x) {
+    if (!x.debugged) x.debugged = true, debugStop(&x, "");
+    throw;
+  }
+}
+void checkUri(const Str &uri);                  // restrict-eval
+void allowPath(const Str &p);
 
 // --- expressions ---
 struct ExprWith;
@@ -211,7 +249,7 @@ struct ExprLet : Expr {
 };
 struct ExprList : Expr {
   std::vector<Expr *> e;
-  void bind(StaticEnv *s) override { for (auto *x : e) x->bind(s); }
+  void bind(StaticEnv *s) override { noteScope(this, s); for (auto *x : e) x->bind(s); }
   void eval(Env *, Value &) override;
 };
 struct Formal {
@@ -230,7 +268,7 @@ struct ExprLambda : Expr {
 struct ExprCall : Expr {
   Expr *f = nullptr;
   std::vector<Expr *> args;
-  void bind(StaticEnv *s) override { f->bind(s); for (auto *x : args) x->bind(s); }
+  void bind(StaticEnv *s) override { noteScope(this, s); f->bind(s); for (auto *x : args) x->bind(s); }
   void eval(Env *, Value &) override;
 };
 struct ExprWith : Expr {
@@ -242,26 +280,26 @@ struct ExprWith : Expr {
 };
 struct ExprIf : Expr {
   Expr *c = nullptr, *t = nullptr, *f = nullptr;
-  void bind(StaticEnv *s) override { c->bind(s), t->bind(s), f->bind(s); }
+  void bind(StaticEnv *s) override { noteScope(this, s); c->bind(s), t->bind(s), f->bind(s); }
   void eval(Env *, Value &) override;
 };
 struct ExprAssert : Expr {
   Expr *c = nullptr, *body = nullptr;
   Str text;
-  void bind(StaticEnv *s) override { c->bind(s), body->bind(s); }
+  void bind(StaticEnv *s) override { noteScope(this, s); c->bind(s), body->bind(s); }
   void eval(Env *, Value &) override;
 };
 enum Op { oNot, oEq, oNeq, oLt, oLe, oGt, oGe, oAnd, oOr, oImpl, oUpdate, oConcat, oAdd, oSub, oMul, oDiv, oNeg };
 struct ExprOp : Expr {
   Op op = oNot;
   Expr *a = nullptr, *b = nullptr;
-  void bind(StaticEnv *s) override { a->bind(s); if (b) b->bind(s); }
+  void bind(StaticEnv *s) override { noteScope(this, s); a->bind(s); if (b) b->bind(s); }
   void eval(Env *, Value &) override;
 };
 struct ExprInterp : Expr {   // "..${e}.." (string) or ./a/${e} and a + b (not)
   bool string = false;
   std::vector<Expr *> e;
-  void bind(StaticEnv *s) override { for (auto *x : e) x->bind(s); }
+  void bind(StaticEnv *s) override { noteScope(this, s); for (auto *x : e) x->bind(s); }
   void eval(Env *, Value &) override;
 };
 struct ExprCurPos : Expr {
@@ -308,6 +346,7 @@ inline Str outputCtx(const Str &ref, const Str &out) {   // the element for it
 // builds what a string refers to (import from derivation), and gives it with the paths in place of their placeholders
 Str realiseCtx(const CtxSet &ctx, Str s = "");
 void checkAccess(const Str &path);    // pure evaluation reads the store only
+bool mayRead(const Str &p);
 Str printName(const Str &s);   // of an attribute, quoted where it must be
 Str printValue(Value &v, int depth = 1000, bool drvAsPath = true);
 Str printName(const Str &s);   // an attribute name, quoted if it has to be

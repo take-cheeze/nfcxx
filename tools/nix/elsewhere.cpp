@@ -318,6 +318,11 @@ int copyLog(const Strs &pos) {
   }
   return 0;
 }
+std::map<Str, Strs> signaturesFrom(const Str &uri, const StrSet &paths) {
+  std::map<Str, Strs> r;
+  for (auto &[p, i] : sideOf(uri, false)->infos(paths, false, false)) r[p] = i.sigs;
+  return r;
+}
 int copySigs(const Strs &pos) {
   if (S.substituters.empty()) throw Error("you must specify at least one substituter using '-s'");
   Side &to = [&]() -> Side & {
@@ -415,13 +420,11 @@ int cmdConfig(const Strs &pos) {
     if (S.json) throw Error("'--json' is not supported when specifying a setting name");
     for (auto &[k, v] : conf.show())
       if (k == pos[1]) return puts(settingText(v).c_str()), 0;
-    throw Error("could not find setting '" + pos[1] + "', or nfcxx nix has no use for it");
+    throw Error("could not find setting '" + pos[1] + "'");
   }
-  Json j = Json::object();
   for (auto &[k, v] : conf.show())
-    if (S.json) j[k] = Json::object(), j[k]["value"] = v;
-    else printf("%s = %s\n", k.c_str(), settingText(v).c_str());
-  if (S.json) puts(jsonText(j).c_str());
+    if (!S.json) printf("%s = %s\n", k.c_str(), settingText(v).c_str());
+  if (S.json) puts(jsonText(conf.describe()).c_str());
   return 0;
 }
 int cmdRealisation(const Strs &pos) {

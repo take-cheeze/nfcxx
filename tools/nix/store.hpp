@@ -117,6 +117,7 @@ struct Store {
   bool valid(const Str &path);
   std::optional<PathInfo> query(const Str &path);
   void registerPaths(const std::vector<PathInfo> &infos, bool again = false);   // AGAIN: also what is valid already gets the new information
+  void registerAll(const std::vector<PathInfo> &infos, bool again);   // without auto-optimise-store
   bool noDrvs = false;   // --read-only: derivations get their paths and are not written
   StrSet referrers(const Str &path);
   size_t addSigs(const Str &path, const Strs &sigs);   // how many are new

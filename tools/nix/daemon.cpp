@@ -399,7 +399,8 @@ struct Client : BuildWatch {
     begin();
     verbosity = level > 3 ? (int)std::min<uint64_t>(level - 3, 4) : 0;
     conf.maxJobs = (int)std::min<uint64_t>(jobs, 1024), conf.cores = (int)std::min<uint64_t>(cores, 1024);
-    const StrSet caches(conf.substituters.begin(), conf.substituters.end());
+    StrSet caches(conf.substituters.begin(), conf.substituters.end());
+    for (auto &x : conf.items("trusted-substituters")) caches.insert(x.size() > 1 && x.back() == '/' ? x.substr(0, x.size() - 1) : x);
     for (auto &[k, v] : more) {
       // the features are the daemon's, as in stock Nix; what is no setting here is not known to set() either
       if (k == "experimental-features" || k == "extra-experimental-features" || k == "plugin-files" || startsWith(k, "trusted-users")) continue;

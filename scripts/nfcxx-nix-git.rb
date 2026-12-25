@@ -234,6 +234,7 @@ class NixGit
 
   # the files that Git knows, as they are now
   def dirty_tree(local, rev, input, locked, quiet)
+    raise NixError, "Git tree '#{local}' is dirty" unless @host.ask("allowDirty")
     NixUtil.warning("Git tree '#{local}' is dirty") if !quiet && @host.ask("warnDirty")
     if NixGit.verify?(input)
       raise NixError, "commit verification is required for Git repository '#{NixRef.show(input.merge({ "url" => locked["url"] }))}', but it's dirty"

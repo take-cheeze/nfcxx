@@ -17,7 +17,7 @@ struct WebReq {
   int redirects = 50;       // how many are followed
   bool atRedirects = false; // more of them are an error; without it and with redirects = 0, one is an answer like any other
   uint64_t maxSize = 0;
-  int stall = 120;          // seconds without a byte
+  int stall = 0;            // seconds without a byte that are too many; 0: the setting stalled-download-timeout
   bool netrc = true;        // the setting netrc-file counts
 };
 struct WebAnswer {

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <unordered_map>
 
 // --- memory ---
@@ -123,6 +124,17 @@ Str typeName(Value &v, bool art) {
 }
 
 // --- binding ---
+bool debugging = false, stepping = false;
+DebugFrame *debugTop = nullptr;
+int tryDepth = 0;
+static std::unordered_map<Expr *, StaticEnv *> scopes;   // for the debugger only
+void noteScope(Expr *e, StaticEnv *s) {
+  if (debugging) scopes[e] = s;
+}
+StaticEnv *scopeOf(Expr *e) {
+  auto i = scopes.find(e);
+  return i == scopes.end() ? nullptr : i->second;
+}
 const uint32_t *StaticEnv::find(Sym s) const {
   auto it = std::lower_bound(vars.begin(), vars.end(), s, [](auto &x, Sym y) { return x.first < y; });
   return it != vars.end() && it->first == s ? &it->second : nullptr;
@@ -187,6 +199,7 @@ static Sym nameOf(const AttrName &n, Env *e, Pos p) {
   return intern(forceStr(v, p));
 }
 void ExprSelect::bind(StaticEnv *s) {
+  noteScope(this, s);
   e->bind(s);
   if (def) def->bind(s);
   bindPath(path, s);
@@ -217,6 +230,7 @@ void ExprSelect::eval(Env *env, Value &o) {
   o = *v;
 }
 void ExprHasAttr::bind(StaticEnv *s) {
+  noteScope(this, s);
   e->bind(s);
   bindPath(path, s);
 }
@@ -239,6 +253,7 @@ void ExprAttrs::bindDefs(StaticEnv *outer, StaticEnv *inner) {
   for (auto &d : dyn) d.name->bind(inner), d.value->bind(inner);
 }
 void ExprAttrs::bind(StaticEnv *s) {
+  noteScope(this, s);
   if (!rec) return bindDefs(s, s);
   auto *n = new StaticEnv;
   n->up = s;
@@ -308,6 +323,7 @@ void ExprAttrs::eval(Env *env, Value &o) {
   o.mkAttrs(r);
 }
 void ExprLet::bind(StaticEnv *s) {
+  noteScope(this, s);
   auto *n = new StaticEnv;
   n->up = s;
   uint32_t i = 0;
@@ -315,13 +331,18 @@ void ExprLet::bind(StaticEnv *s) {
   attrs->bindDefs(s, n);
   body->bind(n);
 }
-void ExprLet::eval(Env *env, Value &o) { body->eval(recEnv(attrs, env), o); }
+void ExprLet::eval(Env *env, Value &o) {
+  Env *in = recEnv(attrs, env);
+  if (debugging) [[unlikely]] return framed(body, in, "while evaluating a 'let' expression", pos, [&] { body->eval(in, o); });
+  body->eval(in, o);
+}
 void ExprList::eval(Env *env, Value &o) {
   Value **l = allocList(e.size());
   for (size_t i = 0; i < e.size(); i++) l[i] = e[i]->thunk(env);
   o.mkList(l, e.size());
 }
 void ExprLambda::bind(StaticEnv *s) {
+  noteScope(this, s);
   auto *n = new StaticEnv;
   n->up = s;
   uint32_t d = 0;
@@ -333,6 +354,7 @@ void ExprLambda::bind(StaticEnv *s) {
   body->bind(n);
 }
 void ExprWith::bind(StaticEnv *s) {
+  noteScope(this, s);
   parent = nullptr;
   uint32_t l = 1;
   for (StaticEnv *e = s; e; e = e->up, l++)
@@ -349,6 +371,7 @@ void ExprWith::eval(Env *env, Value &o) {
   Env *n = allocEnv(1);
   n->up = env;
   n->v[0] = attrs->thunk(env);
+  if (debugging) [[unlikely]] return framed(body, n, "while evaluating a 'with' expression", pos, [&] { body->eval(n, o); });
   body->eval(n, o);
 }
 static bool evalBool(Expr *e, Env *env, Pos p) {
@@ -498,16 +521,17 @@ void ExprCall::eval(Env *env, Value &o) {
   f->eval(env, fv);
   Value *small[8], **a = args.size() <= 8 ? small : allocList(args.size());
   for (size_t i = 0; i < args.size(); i++) a[i] = args[i]->thunk(env);
+  if (debugging) [[unlikely]] return framed(this, env, "while calling a function", pos, [&] { callFn(fv, args.size(), a, o, pos); });
   callFn(fv, args.size(), a, o, pos);
 }
 
 // --- calls ---
-static int callDepth = 0;
+static int callDepth = 0, maxDepth = 10000;
 volatile sig_atomic_t interrupted = 0;
 struct DepthGuard {
   explicit DepthGuard(Pos p) {
     if (interrupted) [[unlikely]] throw EvalError("interrupted by the user");
-    if (++callDepth > 10000) {
+    if (++callDepth > maxDepth) {
       callDepth--;
       throw EvalError("stack overflow; max-call-depth exceeded", p);
     }
@@ -543,14 +567,59 @@ static void callLambda(ExprLambda *l, Env *up, Value *arg, Value &o, Pos p) {
       }
   }
   try {
-    l->body->eval(n, o);
+    if (debugging) [[unlikely]] framed(l->body, n, "while calling " + lambdaName(l), l->pos, [&] { l->body->eval(n, o); });
+    else l->body->eval(n, o);
   } catch (EvalError &x) {
     if (x.trace.size() < 200) x.trace.push_back("while calling " + lambdaName(l) + " at " + posStr(l->pos));
     throw;
   }
 }
+static bool watching = false, tracing = false, profiling = false;
+static std::vector<Str> profileStack;
+static std::map<Str, uint64_t> samples;
+static std::chrono::nanoseconds sampleEvery;
+static std::chrono::steady_clock::time_point nextSample;
+void watchCalls() {
+  maxDepth = (int)std::min<uint64_t>(conf.num("max-call-depth"), INT32_MAX);
+  tracing = conf.on("trace-function-calls");
+  const Str p = conf.text("eval-profiler");
+  if (p != "disabled" && p != "flamegraph") throw Error("setting 'eval-profiler' has invalid value '" + p + "'");
+  if ((profiling = p == "flamegraph")) {
+    sampleEvery = std::chrono::nanoseconds(1000000000 / std::max<uint64_t>(1, conf.num("eval-profiler-frequency")));
+    nextSample = std::chrono::steady_clock::now() + sampleEvery;
+  }
+  watching = tracing || profiling;
+}
+void profileDone() {
+  if (!profiling) return;
+  Str r;
+  for (auto &[s, n] : samples) r += s + " " + std::to_string(n) + "\n";
+  writeFile(absPath(conf.text("eval-profile-file")), r);
+}
+struct CallWatch {   // the call of F at P
+  Str at;
+  CallWatch(Value &f, Pos p) : at(posStr(p)) {
+    if (tracing) say("entered");
+    if (!profiling) return;
+    Value *q = &f;
+    while (q->tag() == tPrimOpApp) q = q->left();
+    if (q->tag() == tPrimOp) at += ":primop " + q->prim()->name;
+    else if (q->tag() == tLambda && q->lambda()->name) at += ":" + symName(q->lambda()->name);
+    profileStack.push_back(at);
+    if (const auto now = std::chrono::steady_clock::now(); now >= nextSample) samples[joinStr(";", profileStack)]++, nextSample = now + sampleEvery;
+  }
+  ~CallWatch() {
+    if (tracing) say("exited");
+    if (profiling) profileStack.pop_back();
+  }
+  void say(const char *what) {
+    logMsg(Str("function-trace ") + what + " " + at + " at " + std::to_string(std::chrono::system_clock::now().time_since_epoch() / std::chrono::nanoseconds(1)));
+  }
+};
 void callFn(Value &f, size_t n, Value **args, Value &out, Pos p) {
   DepthGuard g(p);
+  std::optional<CallWatch> w;
+  if (watching) [[unlikely]] force(f, p), w.emplace(f, p);
   Value cur = f;
   force(cur, p);
   while (n) {
@@ -612,7 +681,8 @@ void forceSlow(Value &v, Pos p) {
       Value save = v;
       v.w = tBlackhole;
       try {
-        e->eval(env, v);
+        if (debugging) [[unlikely]] framed(e, env, "", 0, [&] { e->eval(env, v); });
+        else e->eval(env, v);
       } catch (...) {
         v = save;
         throw;
@@ -753,8 +823,37 @@ Str coercePath(Value &v, CtxSet &ctx, Pos p) {
   ctx.insert(c.begin(), c.end());
   return s;
 }
+// restrict-eval: only what the search path and allowed-uris name can be read, and the store
+static Strs allowedPaths;
+void allowPath(const Str &p) {
+  for (char *real = realpath(p.c_str(), nullptr); real; free(real), real = nullptr) allowedPaths.push_back(real);
+  allowedPaths.push_back(p);
+}
+static bool allowed(const Str &p) {
+  if (inStore(p) || p == storeDir) return true;
+  return std::any_of(allowedPaths.begin(), allowedPaths.end(), [&](auto &a) { return p == a || startsWith(p, a == "/" ? a : a + "/"); });
+}
+bool mayRead(const Str &p) {
+  if (virtualFile(p)) return true;
+  if (conf.pure) return inStore(p) || p == storeDir;
+  if (!conf.on("restrict-eval")) return true;
+  if (!allowed(p)) return false;
+  char *real = realpath(p.c_str(), nullptr);   // a link may not lead out
+  const bool r = !real || allowed(real);
+  free(real);
+  return r;
+}
+void checkUri(const Str &uri) {
+  if (conf.pure || !conf.on("restrict-eval")) return;
+  for (auto &a : conf.items("allowed-uris"))
+    if (uri == a || (!a.empty() && startsWith(uri, a) && (a.back() == '/' || a.find(':') == a.size() - 1 || uri[a.size()] == '/'))) return;
+  if (startsWith(uri, "/")) return checkAccess(canonPath(uri));
+  if (startsWith(uri, "file://")) return checkAccess(canonPath(percentDecode(uri.substr(7, uri.find_first_of("?#") - 7))));
+  throw EvalError("access to URI '" + uri + "' is forbidden in restricted mode");
+}
 void checkAccess(const Str &p) {
-  if (!conf.pure || inStore(p) || p == storeDir || virtualFile(p)) return;
+  if (mayRead(p)) return;
+  if (!conf.pure) throw EvalError("access to absolute path '" + p + "' is forbidden in restricted mode");
   throw EvalError("access to absolute path '" + p + "' is forbidden in pure evaluation mode (use '--impure' to override)");
 }
 Str copyToStore(const Str &p) {
@@ -860,7 +959,8 @@ void evalFile(const Str &path, Value &out) {
     it = cache.emplace(p, t).first;
   }
   Value *t = it->second;
-  force(*t);
+  if (debugging) [[unlikely]] framed(t->tag() == tThunk ? t->expr() : nullptr, baseEnv(), "while evaluating the file '" + p + "'", 0, [&] { force(*t); });
+  else force(*t);
   out = *t;
 }
 void evalText(const Str &text, const Str &dir, Value &out) { parseNix(text, "", dir, baseStatic())->eval(baseEnv(), out); }
@@ -873,7 +973,7 @@ static bool plainName(const Str &s) {
     if (!isalnum((unsigned char)c) && c != '_' && c != '\'' && c != '-') return false;
   return true;
 }
-static Str quoted(std::string_view s) {
+static Str quotedText(std::string_view s) {
   Str r = "\"";
   for (size_t i = 0; i < s.size(); i++) {
     char c = s[i];
@@ -886,7 +986,7 @@ static Str quoted(std::string_view s) {
   }
   return r + "\"";
 }
-Str printName(const Str &s) { return plainName(s) ? s : quoted(s); }
+Str printName(const Str &s) { return plainName(s) ? s : quotedText(s); }
 static Str printRec(Value &v, int depth, bool drv, std::set<const void *> &seen) {
   switch (v.tag()) {
     case tInt: return std::to_string(v.i);
@@ -897,7 +997,7 @@ static Str printRec(Value &v, int depth, bool drv, std::set<const void *> &seen)
     }
     case tBool: return v.i ? "true" : "false";
     case tNull: return "null";
-    case tString: return quoted(v.sv());
+    case tString: return quotedText(v.sv());
     case tPath: return Str(v.sv());
     case tAttrs: {
       if (drv && isDerivation(v)) {

@@ -77,6 +77,9 @@ Str realiseCtx(const CtxSet &ctx, Str s) {
   for (auto &w : want) any |= w.find('!') != Str::npos;
   if (want.empty()) return s;
   if (any && !conf.allowIfd) throw EvalError("cannot build '" + *want.begin() + "' during evaluation because the option 'allow-import-from-derivation' is disabled");
+  if (any && conf.on("trace-import-from-derivation"))
+    for (auto &w : want)
+      if (size_t e = w.rfind('!'); e != Str::npos) warnMsg("built '" + w.substr(0, e) + "^" + w.substr(e + 1) + "' during evaluation due to an import from derivation");
   buildPaths(want);
   for (auto &w : want)
     if (size_t e = w.rfind('!'); e != Str::npos && s.find('/') != Str::npos) {
@@ -457,14 +460,13 @@ void makeBuiltins() {
   b.add("storeDir").mkStr(storeDir);
   if (!conf.pure) {
     b.add("currentTime").mkInt(time(nullptr));
-    b.add("currentSystem").mkStr(conf.system);
+    b.add("currentSystem").mkStr(conf.text("eval-system").empty() ? conf.system : conf.text("eval-system"));
   }
   {
     Strs l;
-    static const StrSet schemes{"http", "https", "file", "channel", "flake"};
-    for (auto &x : conf.pure ? Strs() : splitStr(getEnv("NIX_PATH", channelsProfile), ':')) {   // "nixpkgs=flake:nixpkgs:/dir": some colons do not separate
-      if (!l.empty() && schemes.count(l.back().substr(l.back().find('=') + 1))) l.back() += ":" + x;
-      else l.push_back(x);
+    if (!conf.pure) {
+      l = conf.include;
+      for (auto &x : conf.nixPath.value_or(Strs{channelsProfile})) l.push_back(x);
     }
     std::vector<Value *> v;
     for (auto &e : l) {
@@ -473,6 +475,7 @@ void makeBuiltins() {
       Str pre = q == Str::npos ? "" : e.substr(0, q), path = q == Str::npos ? e : e.substr(q + 1);
       bool url = path.find(':') != Str::npos;   // fetched when it is looked at
       if (!url && !exists(absPath(path))) continue;
+      if (!url) allowPath(absPath(path));
       AttrsBuilder x;
       x.add("prefix").mkStr(pre);
       x.add("path").mkStr(url ? path : absPath(path));
@@ -515,6 +518,10 @@ void makeBuiltins() {
     }
   });
   def("tryEval", 1, [](ARGS) {
+    struct Try {
+      Try() { tryDepth++; }
+      ~Try() { tryDepth--; }
+    } in;
     AttrsBuilder r;
     try {
       force(*a[0], p);
@@ -529,20 +536,26 @@ void makeBuiltins() {
   def("seq", 2, [](ARGS) { force(*a[0], p), force(*a[1], p), o = *a[1]; });
   def("deepSeq", 2, [](ARGS) { forceDeep(*a[0]), force(*a[1], p), o = *a[1]; });
   auto trace = [](const char *pre) {
-    return [pre](ARGS) {
+    return [pre, warn = pre[0] == 'e'](ARGS) {
       force(*a[0], p);
       logMsg(pre + (a[0]->tag() == tString ? Str(a[0]->sv()) : printValue(*a[0])));
+      if (debugging && conf.on(warn ? "debugger-on-warn" : "debugger-on-trace")) debugStop(nullptr, "");
+      if (warn && conf.on("abort-on-warn")) throw EvalError("aborting to reveal stack trace of warning, as abort-on-warn is set", p);
       force(*a[1], p);
       o = *a[1];
     };
   };
   def("trace", 2, trace("trace: "));
   def("warn", 2, trace("evaluation warning: "));
-  def("traceVerbose", 2, [](ARGS) { force(*a[1], p), o = *a[1]; });
-  def("break", 1, [](ARGS) { force(*a[0], p), o = *a[0]; });
+  if (conf.on("trace-verbose")) def("traceVerbose", 2, trace("trace: "));
+  else def("traceVerbose", 2, [](ARGS) { force(*a[1], p), o = *a[1]; });
+  def("break", 1, [](ARGS) {
+    if (debugging) debugStop(nullptr, "info: breakpoint reached");
+    force(*a[0], p), o = *a[0];
+  });
   def("getEnv", 1, [](ARGS) {
     Str n = forceStrNoCtx(*a[0], p);
-    o.mkStr(conf.pure ? "" : getEnv(n.c_str()));
+    o.mkStr(conf.pure || conf.on("restrict-eval") ? "" : getEnv(n.c_str()));
   });
 
   // --- numbers ---
@@ -1159,7 +1172,7 @@ void makeBuiltins() {
     force(*a[0], p);
     bool dir = a[0]->tag() == tString && (endsWith(a[0]->sv(), "/") || endsWith(a[0]->sv(), "/."));
     Str s = canonPath(coercePath(*a[0], c, p));
-    if (conf.pure && !inStore(s) && s != storeDir && !virtualFile(s)) return o.mkBool(false);
+    if (!mayRead(s)) return o.mkBool(false);
     o.mkBool(virtualFile(s) || (dir ? isDir(s) : exists(s)));
   });
   def("readFile", 1, [](ARGS) {

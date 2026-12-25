@@ -19,6 +19,7 @@ trap '[ -n "$tmp" ] && chmod -R u+w "$tmp" 2>/dev/null; rm -rf "${tmp:?}"' EXIT
 N=$root/build/nfcnix
 export NFCXX_NIX_STORE=$tmp/store HOME=$tmp/home XDG_CONFIG_HOME=$tmp/home/.config XDG_CACHE_HOME=$tmp/home/.cache
 unset XDG_DATA_HOME NIX_PATH NIX_CONFIG
+mkdir $tmp/conf; echo 'extra-experimental-features = nix-command flakes' > $tmp/conf/nix.conf; export NIX_CONF_DIR=$tmp/conf   # not the settings of this machine
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.org GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.org
 export GIT_AUTHOR_DATE='2024-01-02T03:04:05Z' GIT_COMMITTER_DATE='2024-01-02T03:04:05Z'
 mkdir -p "$HOME"
@@ -184,6 +185,7 @@ git add . && git commit -qm 1
 eq "lock files are stock Nix's" "$(cat $t/locks.expected)" "$(mkdir $tmp/locks; cd $tmp/locks; $t/locks.sh $N 2>&1)"
 eq "registries and lock files are stock Nix's" "$(cat $t/registry.expected)" "$(mkdir $tmp/registry; cd $tmp/registry; $t/registry.sh $N 2>&1)"
 eq "access tokens and netrc" "$(cat $t/tokens.expected)" "$(mkdir $tmp/tokens; cd $tmp/tokens; $t/tokens.sh $N 2>&1)"
+eq "settings, log formats, hooks, restricted evaluation and the debugger" "$(cat $t/settings.expected)" "$(mkdir $tmp/settings; cd $tmp/settings; $t/settings.sh $N 2>&1)"
 eq "downloads from a server that behaves badly" "$(cat $t/web.expected)" "$(mkdir $tmp/web; cd $tmp/web; $t/web.sh $N 2>&1)"
 # other machines and buckets; what stock Nix does is recorded, and with a nix here it is also the other side
 stock=; [ -z "$(command -v nix)" ] || { [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null && stock=1; }
@@ -691,7 +693,7 @@ cd $tmp/misc
 eq "the old commands: through nfcxx" "hi hi" "$(cat $NFCXX_NIX_STORE$($root/nfcxx nix-build --no-out-link one.nix 2>&1)) $(cat $NFCXX_NIX_STORE$($root/nfcxx nix nix-build --no-out-link one.nix 2>&1))"
 mkdir bin; for c in nix-build nix-instantiate nix-store nix-prefetch-url nix-collect-garbage nix-hash nix-copy-closure nix-env nix-channel; do ln -s $N bin/$c; done
 eq "the old commands: links of their names" "$($N nix-build --no-out-link one.nix 2>&1) 5" "$(bin/nix-build --no-out-link one.nix 2>&1) $(bin/nix-instantiate --eval -A n 2>&1)"
-for l in "nix-store --tree" "nix-store --list" "nix-instantiate --restrict-eval --eval -E 1" "nix-build --run-env one.nix" "nix-copy-closure" "nix-build --hash-algo md5"; do
+for l in "nix-store --tree" "nix-store --list" "nix-copy-closure" "nix-build --hash-algo md5"; do
   o=$($N $l 2>&1); rc=$?; [ $rc = 1 ] && [[ $o == *error:* ]] && ok "$l: an error" || bad "$l: an error" "rc $rc $o"; done
 eq "the old commands: nix-hash" "$($N nix-hash one.nix) $($N nix-hash one.nix)" "$(bin/nix-hash one.nix) $($root/nfcxx nix-hash one.nix)"
 # garbage: what a link or a profile holds stays

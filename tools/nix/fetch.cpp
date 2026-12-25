@@ -125,6 +125,8 @@ void registerFetchOps() {
     return r;
   };
   o["warnDirty"] = [](const Json &) { return Json(conf.warnDirty); };
+  o["allowDirty"] = [](const Json &) { return Json(conf.on("allow-dirty")); };
+  o["allowDirtyLocks"] = [](const Json &) { return Json(conf.on("allow-dirty-locks")); };
   o["sourceWithHash"] = [](const Json &q) {
     auto p = sourceWithHash(q.str("narHash"));
     return p ? Json(*p) : Json();
@@ -253,6 +255,7 @@ void registerFetchers(AttrsBuilder &b) {
       if (i.str("type") == "git" && !i.get("shallow")) i["shallow"] = Json(true);   // so it has no revCount, as in Nix
     } else i = parseRef(forceStrNoCtx(*a[0], p), "");
     if (conf.pure && !lockedInput(i)) throw EvalError("in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input '" + showRef(i) + "'", p);
+    checkUri(showRef(i));
     AttrsBuilder r;
     sourceInfo(fetchInput(i, true), r);
     r.into(o);
@@ -277,6 +280,7 @@ void registerFetchers(AttrsBuilder &b) {
     }
     if (auto *s = i.get("submodules"); !i.get("exportIgnore") && !(s && s->b)) i["exportIgnore"] = Json(true);
     if (conf.pure && !lockedInput(i)) throw EvalError("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" + showRef(i) + "'", p);
+    checkUri(showRef(i));
     AttrsBuilder r;
     Fetched f = fetchInput(i, true);
     if (name != "source") f.path = store.addPath(name, f.path);
@@ -304,6 +308,7 @@ void registerFetchers(AttrsBuilder &b) {
       if (conf.pure && !want) throw EvalError(Str("in pure evaluation mode, '") + (unpack ? "fetchTarball" : "fetchurl") + "' requires a 'sha256' argument", p);
       Str r;
       if (want && store.valid(r = makeFixedPath(unpack, *want, name))) return o.mkStr(r, CtxSet{r});
+      checkUri(url);
       Str key = Str(unpack ? "fetchTarball:" : "fetchurl:") + name + ":" + url;
       auto c = cached(key, false);
       if (c && store.valid(c->s) && !want) return o.mkStr(c->s, CtxSet{c->s});
@@ -346,6 +351,7 @@ void registerFetchers(AttrsBuilder &b) {
     if (conf.pure && !hash) throw EvalError("in pure evaluation mode, 'fetchMercurial' requires a Mercurial revision", p);
     i["url"] = url[0] == '/' ? "file://" + percentEncode(url, "/") : url;
     if (haveRev) i[hash ? "rev" : "ref"] = rev;
+    checkUri(showRef(i));
     Fetched f = fetchInput(i, true);
     if (name != "source") f.path = store.addPath(name, f.path);
     AttrsBuilder r;
@@ -366,6 +372,7 @@ void registerFetchers(AttrsBuilder &b) {
     Str s = forceStrNoCtx(*a[0], p);
     Input i = parseRef(s, "/");
     if (conf.pure && !lockedInput(i)) throw EvalError("cannot call 'getFlake' on unlocked flake reference '" + s + "' (use --impure to override)", p);
+    checkUri(showRef(i));
     LockFlags f;
     f.write = false;
     callFlake(lockFlake(i, f), o);

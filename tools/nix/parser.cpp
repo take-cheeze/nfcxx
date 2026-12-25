@@ -38,6 +38,13 @@ struct Parser {
   std::deque<Token> ahead;
 
   Pos at(size_t off) const { return base + (Pos)off; }
+  // the settings lint-WHAT-literals: "ignore", "warn" or "fatal"
+  void lint(const char *setting, const Str &m, size_t off) {
+    const Str how = conf.text(setting), text = m + " (" + setting + ")";
+    if (size_t n = text.find("discouraged"); how == "fatal" && n != Str::npos) fail(text.substr(0, n) + "disallowed" + text.substr(n + 11), off);
+    if (how == "fatal") fail(text, off);
+    if (how == "warn") warnMsg(text + "\n       at " + posStr(at(off)));
+  }
   [[noreturn]] void fail(const Str &m, size_t off) { throw EvalError(m, at(off)); }
   [[noreturn]] void unexpected(const Str &want = "") {
     Str got = tok.t == tkEof ? "end of file" : "'" + s.substr(tok.p, std::min<size_t>(tok.end - tok.p, 40)) + "'";
@@ -345,6 +352,10 @@ struct Parser {
   Expr *path() {
     Token t = tok;
     if (t.t == tkHPath && conf.pure) fail("the path '" + t.s + "' can not be resolved in pure mode", t.p);
+    if (t.t != tkHPath && t.s[0] == '/')
+      lint("lint-absolute-path-literals", "absolute path literals are not portable. Consider replacing path literal '" + t.s + "' by a string, relative path, or parameter", t.p);
+    else if (t.t != tkHPath && t.s[0] != '.')
+      lint("lint-short-path-literals", "relative path literal '" + t.s + "' should be prefixed with '.' for clarity: './" + t.s + "'", t.p);
     Str x = t.t == tkHPath ? getEnv("HOME") + t.s.substr(1) : t.s[0] == '/' ? t.s : dir + "/" + t.s;
     Str lit = canonPath(x);
     if (t.s.back() == '/' && lit != "/") lit += "/";
@@ -514,6 +525,7 @@ struct Parser {
         return c;
       }
       case tkUri: {
+        lint("lint-url-literals", "URL literals are discouraged. Consider using a string literal \"" + tok.s + "\" instead", tok.p);
         Expr *e = str(tok.s, o);
         next();
         return e;

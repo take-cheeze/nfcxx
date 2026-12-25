@@ -57,7 +57,8 @@ The store is in $NFCXX_NIX_STORE, or --store DIR, or ~/.local/share/nfcxx/nix. N
 )";
 
 struct Args {
-  Strs pos, command;
+  Strs pos, command, include;
+  Str logFormat;
   bool haveCommand = false;
   bool json = false, raw = false, noLink = false, printPaths = false, dryRun = false, rebuild = false, ignoreEnv = false, derivation = false, allSystems = false,
        legacy = false, recursive = false, closureSize = false, size = false, noBuild = false;
@@ -589,6 +590,17 @@ Json developCall(const Str &what) {
   Item i = resolve(A.pos.empty() ? ((A.expr || A.file) ? "" : ".") : A.pos[0], shellPrefixes, shellDefaults);
   if (i.storePath.empty() && !isDerivation(*i.v)) throw Error((i.attr.empty() ? "the expression" : "'" + i.attr + "'") + " is not a derivation");
   helperOps["buildCopy"] = buildCopy;
+  helperOps["buildInputs"] = [](const Json &q) {   // and the environment that the derivation gives
+    const Derivation d = store.readDrv(q.str("path"));
+    StrSet want;
+    for (auto &[p, outs] : d.inputDrvs)
+      for (auto &o : outs) want.insert(p + "!" + o);
+    realise(want);
+    Json r = Json::object();
+    r["builder"] = d.builder;
+    for (auto &[k, v] : d.env) r[k] = v;
+    return r;
+  };
   helperOps["derivation"] = [](const Json &q) {
     auto &d = store.readDrv(q.str("path"));
     Json r = Json::object(), env = Json::array(), outs = Json::object();
@@ -660,8 +672,7 @@ int cmdNixShell() {
   for (auto &a : r.get("command")->a) cmd.push_back(a.s);
   execInStore(cmd, env);
 }
-int cmdRepl() {
-  helperApart = true;   // Control-C is for the evaluation
+ReplHooks replHooks() {
   ReplHooks h;
   h.installable = [](const Str &s) { return resolve(s, pkgPrefixes, {"outputs"}).v; };
   h.autoCall = [](Value &v) { v = *autoCall(new Value(v)); };
@@ -672,7 +683,11 @@ int cmdRepl() {
   };
   h.drvPath = drvPathOf;
   h.forget = [] { openFlakes.clear(); };
-  return repl(A.pos, A.expr || A.file, h);
+  return h;
+}
+int cmdRepl() {
+  helperApart = true;   // Control-C is for the evaluation
+  return repl(A.pos, A.expr || A.file, replHooks());
 }
 int cmdPrintDevEnv() { return developCall("print-dev-env"), 0; }
 int cmdEnter() {
@@ -987,7 +1002,7 @@ int cmdFlake() {
   A.pos.erase(A.pos.begin());
   if (s == "show") return flakeShow();
   if (s == "metadata" || s == "info") return flakeMetadata();
-  if (s == "lock" || s == "update") A.lock.write = !A.noWriteLock;   // with --override-input too
+  if (s == "lock" || s == "update") A.lock.write = !A.noWriteLock, A.lock.strict = true;   // with --override-input too
   if (s == "lock") return lockArg(refArg()), 0;
   if (s == "clone") return flakeClone(refArg(), A.dest), 0;
   if (s == "prefetch-inputs") return flakePrefetchInputs(lockArg(refArg())), 0;
@@ -1069,7 +1084,7 @@ int cmdDerivation() {
   return 0;
 }
 int cmdLog() {
-  Item i = resolve(A.pos.empty() ? "." : A.pos[0], pkgPrefixes, pkgDefaults);
+  Item i = resolve(A.pos.empty() ? (A.expr || A.file) ? "" : "." : A.pos[0], pkgPrefixes, pkgDefaults);
   Str d = drvOf(i);
   if (!d.empty() && store.valid(d) && store.readDrv(d).needsResolve()) try {
       d = store.resolveDrv(d);   // which was built in its place
@@ -1077,7 +1092,7 @@ int cmdLog() {
     }
   Str l = d.empty() || !elsewhere.empty() ? "" : buildLog(d);
   if (l.empty() && !d.empty()) l = logElsewhere(d).value_or("");
-  if (l.empty()) throw Error("build log of '" + i.text + "' is not available");
+  if (l.empty()) throw Error("build log of '" + (i.text.empty() ? d : i.text) + "' is not available");
   fwrite(l.data(), 1, l.size(), stdout);
   return 0;
 }
@@ -1292,6 +1307,13 @@ void parseArgs(Strs in) {
       for (size_t k = f.size() - 1; k > 1; k--) in.insert(in.begin() + (long)i + 1, Str("-") + f[k]);
     }
     const Str a = in[i];
+    if (a == "--log-format") {
+      static const StrSet formats{"raw", "raw-with-logs", "internal-json", "bar", "bar-with-logs", "multiline", "multiline-with-logs"};
+      A.logFormat = val(a);
+      if (!formats.count(A.logFormat)) throw Error("option 'log-format' has an invalid value '" + A.logFormat + "'");
+      if (endsWith(A.logFormat, "-with-logs")) conf.printLogs = true, A.logFormat.resize(A.logFormat.size() - 10);
+      continue;
+    }
     if (command == "daemon" && daemonFlag(a)) continue;
     if (command == "nix-shell" && a.size() > 1 && a[0] == '-' && a != "--" && nixShellFlag(A.nixShell, a, val)) continue;
     if (oldCommand(command) && a.size() > 1 && a[0] == '-' && a != "--" && oldFlag(command, a, val)) continue;
@@ -1441,6 +1463,12 @@ void parseArgs(Strs in) {
     else if (a == "--sri") A.hashFormat = "sri";
     else if (a == "--base16" || a == "--base32" || a == "--base64") A.hashFormat = a.substr(2);
     else if (a == "--format" || a == "--to") A.hashFormat = val(a);
+    else if (a == "--include" || a == "-I") A.include.push_back(val(a));
+    else if (a == "--repair") repairWanted = true;
+    else if (a == "--debugger") debugging = true;
+    else if (a == "--debug") verbosity = std::max(verbosity, 4);
+    else if (a == "--no-check-sigs" && command == "flake" && !A.pos.empty() && A.pos[0] == "archive") conf.requireSigs = false;
+    else if (conf.flag(a, [&](const Str &) { return val(a); })) {}
     else throw Error("unrecognised flag '" + a + "'");
   }
   if (!A.profile.empty() && !StrSet{"build", "develop", "print-dev-env", "profile"}.count(command)) throw Error("unrecognised flag '--profile'");
@@ -1460,15 +1488,27 @@ void parseArgs(Strs in) {
 }
 
 int dispatch() {
+  if (command != "daemon" && !serving) {
+    Str f = A.logFormat;
+    if (f.empty() && !oldCommand(command) && isatty(2) && getEnv("TERM", "dumb") != "dumb") f = "bar";
+    showProgress(f == "multiline" ? "bar" : f);
+  }
+  watchCalls();
+  if (debugging) {
+    static const ReplHooks hooks = replHooks();
+    debugHooks = &hooks;
+  }
   if (command == "daemon") return runDaemon(A.pos);
   store.open();
   int lock = open("/nix/var/nix/gc.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (lock < 0) sysErr("opening the garbage collector's lock");
+  if (command == "build" || command == "nix-build" || command == "develop" || command == "nix-shell" || command == "shell" || command == "run") makeRoom(lock);
   buildPaths = [](const StrSet &w) { realise(w); };
   if (!conf.pure || A.file || A.expr) {
     if (A.file) conf.pure = false;   // as in Nix, --file reads the file system
   }
   if (command == "repl") conf.pure = false;
+  if (!A.include.empty()) conf.include = A.include;
   if (command == "nix-shell") prepareNixShell();
   if (oldCommand(command)) conf.pure = O.pure.value_or(false), setSearchPath(O.include);
   makeBuiltins();
@@ -1522,6 +1562,8 @@ int main(int argc, char **argv) {
     Str home = getEnv("XDG_DATA_HOME", getEnv("HOME").empty() ? "" : getEnv("HOME") + "/.local/share");
     storeRoot = home + "/nfcxx/nix";
   }
+  if (in[0] == "nix-build")
+    if (auto i = std::find(in.begin(), in.end(), "--run-env"); i != in.end()) in.erase(i), in[0] = "nix-shell";
   try {
     conf.load();
     if (in[0] == "nix-shell") nixShellScript(A.nixShell, in);
@@ -1549,6 +1591,7 @@ int main(int argc, char **argv) {
   pthread_t t;
   if (pthread_create(&t, &at, [](void *) -> void * {
         rc = guarded(dispatch);
+        profileDone();
         return nullptr;
       }, nullptr)) return logMsg("error: cannot start the evaluator"), 1;
   pthread_join(t, nullptr);

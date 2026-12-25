@@ -42,6 +42,9 @@ struct Collected {
 };
 Collected collectFor(Collect what, const StrSet &paths, std::optional<uint64_t> max, int lockFd);
 std::map<Str, Str> collectorRoots(int lockFd);
+void optimisePaths(const Strs &paths);   // the setting auto-optimise-store
+std::map<Str, Strs> signaturesFrom(const Str &uri, const StrSet &paths);   // those that the store at URI has
+void makeRoom(int lockFd);          // the settings min-free and max-free
 extern pid_t collectorClient;   // its arguments do not count as a use of what they name, nor those of the processes above it
 std::pair<uint64_t, size_t> optimiseStore();   // the bytes freed, and the files that were linked
 int copyPeer();   // the other local store's side of a copy

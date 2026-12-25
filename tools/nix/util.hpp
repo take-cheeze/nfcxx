@@ -177,11 +177,22 @@ struct Config {
   Str bashPromptPrefix, bashPromptSuffix;
   StrSet features;   // experimental-features: only some change anything here, as flakes are always on
   bool feature(const Str &name) const { return features.count(name) != 0; }
+  std::optional<Strs> nixPath;      // $NIX_PATH counts more than nix.conf; without either the channels are used
+  Strs include;                     // -I: before that
+  std::map<Str, Json> other;        // the rest, by name, when they are set
+  bool on(const Str &name) const;   // one of the rest; so are these
+  uint64_t num(const Str &name) const;
+  Str text(const Str &name) const;
+  Strs items(const Str &name) const;
+  StrMap pairs(const Str &name) const;
   void set(Str key, const Str &val);
+  bool flag(const Str &arg, const std::function<Str(const Str &)> &val);   // "--NAME VALUE", "--NAME", "--no-NAME", "--extra-NAME VALUE"
   void load();
-  std::vector<std::pair<Str, Json>> show() const;   // all settings that this program knows, in order; secrets are left out
+  std::vector<std::pair<Str, Json>> show() const;   // in order; secrets are left out
+  Json describe() const;
 };
 extern Config conf;
+Strs splitSearchPath(const Str &path);
 void needFeature(const Str &name, const Str &why = "");   // throws when it is not enabled
 
 // --- the host agent and the namespace ---

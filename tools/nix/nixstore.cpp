@@ -228,11 +228,7 @@ int realiseAll(const Strs &pos) {
   }
   if (want.empty()) return 0;
   const bool dry = flag("--dry-run");
-  if (flag("--repair") && !dry)
-    for (auto &w : want) {
-      const size_t e = w.find('!');
-      if (auto p = e == Str::npos ? std::optional(w) : store.outputPath(w.substr(0, e), w.substr(e + 1)); p && store.valid(*p)) repairPath(*p);
-    }
+  repairWanted |= flag("--repair");
   realise(want, {dry, flag("--check")});
   if (dry || O.noOutput) return 0;
   if (O.root.empty()) warnMsg("you did not specify '--add-root'; the result might be removed by the garbage collector");
