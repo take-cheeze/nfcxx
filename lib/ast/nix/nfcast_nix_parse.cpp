@@ -534,6 +534,7 @@ struct Parser {
   // --- expressions ---
   Expr *simple() {
     size_t o = tok.p;
+    checkStack(interp, at(o));
     switch (tok.t) {
       case tkId: {
         if (tok.s == "__curPos") {
@@ -663,6 +664,7 @@ struct Parser {
   // levels, loosest first: 0 pipes, 1 ->, 2 ||, 3 &&, 4 == !=, 5 < >, 6 //, 7 !, 8 + -, 9 * /, 10 ++, 11 ?, 12 unary -
   Expr *op(int min) {
     size_t o = tok.p;
+    checkStack(interp, at(o));
     Expr *l;
     if (tok.t == '!') next(), l = bin(oNot, op(8), nullptr, o);
     else if (tok.t == '-') next(), l = bin(oNeg, op(13), nullptr, o);
@@ -780,6 +782,7 @@ struct Parser {
   }
   Expr *expr() {
     size_t o = tok.p;
+    checkStack(interp, at(o));
     switch (tok.t) {
       case tkId:
         if (peekColon()) {

@@ -331,10 +331,28 @@ Str evalStore;           // --eval-store
 bool buildDir = false;   // then "elsewhere" is a directory
 
 // --- commands ---
-void addToProfile(const Str &path) {
-  Profile p(A.profile);
-  PathLock lock(p.path);
-  p.add(path);
+// With --eval-store this process has the store of the evaluation. What runs a program goes on in the other: the same command there, for ARGS,
+// which are store paths, with the options that are about the environment.
+[[noreturn]] void thereInstead(const Str &cmd, const Strs &args, const Strs &last = {}) {
+  Strs a = toolIn(elsewhere);
+  a.push_back(cmd);
+  a.insert(a.end(), args.begin(), args.end());
+  if (A.ignoreEnv) a.push_back("--ignore-env");
+  for (auto &k : A.keep) a.insert(a.end(), {"--keep-env-var", k});
+  for (auto &k : A.unset) a.insert(a.end(), {"--unset-env-var", k});
+  for (auto &[k, v] : A.set) a.insert(a.end(), {"--set-env-var", k, v});
+  a.insert(a.end(), last.begin(), last.end());
+  leaveStore();
+  execInStore(a, environment());
+}
+void buildThere(const std::vector<Built> &bs) {
+  StrSet want;
+  for (auto &b : bs) want.merge(wantOf(b));
+  buildElsewhere(Strs(want.begin(), want.end()));
+}
+Str knownThere(const Str &path) {   // the evaluation has to know where it is
+  if (inStore(path)) return path;
+  throw Error("'--eval-store' does not work with '" + command + "' for a content-addressed derivation: only its build shows the path");
 }
 int cmdBuild() {
   std::vector<Built> bs;
@@ -346,7 +364,7 @@ int cmdBuild() {
   const bool there = !elsewhere.empty();
   if (there) {
     if (A.dryRun || A.rebuild) throw Error(Str("'--dry-run' and '--rebuild' do not go with '--") + (buildDir ? "eval-store'" : "store " + elsewhere + "'"));
-    if (!A.profile.empty()) throw Error("'--profile' is for builds in the store of this command");
+    if (!A.profile.empty() && !buildDir) throw Error("'--profile' is for builds in a store in a directory");
     buildElsewhere(Strs(want.begin(), want.end()));
   } else realise(want, {A.dryRun, A.rebuild});
   if (A.dryRun && !A.json) return 0;
@@ -385,7 +403,7 @@ int cmdBuild() {
       if (!b.plain.empty()) all.push_back(b.plain);
     }
     if (all.size() != 1) throw Error("'--profile' requires that the arguments produce a single store path, but there are " + std::to_string(all.size()));
-    addToProfile(all[0]);
+    there ? profileElsewhere(absPath(A.profile), all[0]) : addToProfile(A.profile, all[0]);
   }
   return 0;
 }
@@ -458,16 +476,29 @@ const Strs appPrefixes{"apps.@.", "packages.@.", "legacyPackages.@."},
       if (!p) throw Error("app '" + i.attr + "' lacks attribute 'program'");
       CtxSet c;
       prog = coerceStr(*p, c, 0);
+      if (buildDir) {
+        buildPaths = [](const StrSet &w) { buildElsewhere(Strs(w.begin(), w.end())); };
+        StrSet plain;   // what is here already is not built, but the other store has to have it
+        for (auto &e : c)
+          if (store.valid(e)) plain.insert(e);
+        if (!plain.empty()) buildElsewhere(Strs(plain.begin(), plain.end()));
+      }
       prog = realiseCtx(c, prog);
     } else if (isDerivation(*i.v)) {
       Built b;
       b.drv = drvPathOf(*i.v);
       Str o = Str(forceStr(*member(*i.v, "outputName"), 0));
       b.outs[o] = "";
-      realise(wantOf(b)), paths(b);
+      if (buildDir) b.outs[o] = knownThere(store.outputPath(b.drv, o).value_or("")), buildThere({b});
+      else realise(wantOf(b)), paths(b);
       prog = b.outs[o] + "/bin/" + mainProgram(*i.v);
     } else throw Error("attribute '" + i.attr + "' is neither an app nor a package");
   } else throw Error("cannot run the store path '" + i.storePath + "'");
+  if (buildDir) {
+    Strs last{"--", knownThere(prog)};
+    last.insert(last.end(), args.begin(), args.end());
+    thereInstead("enter", {}, last);
+  }
   if (access(prog.c_str(), X_OK) != 0) throw Error("unable to execute '" + prog + "': " + strerror(errno));
   Strs a{prog};
   a.insert(a.end(), args.begin(), args.end());
@@ -476,7 +507,7 @@ const Strs appPrefixes{"apps.@.", "packages.@.", "legacyPackages.@."},
 int cmdRun() {
   Strs rest(A.pos.begin() + (A.pos.empty() ? 0 : 1), A.pos.end());
   rest.insert(rest.end(), A.command.begin(), A.command.end());
-  runItem(resolve(A.pos.empty() ? "." : A.pos[0], appPrefixes, appDefaults), rest);
+  runItem(resolve(A.pos.empty() ? (A.expr || A.file ? "" : ".") : A.pos[0], appPrefixes, appDefaults), rest);
 }
 int cmdBundle() {
   if (A.pos.size() > 1) throw Error("unexpected argument '" + A.pos[1] + "'");
@@ -539,6 +570,16 @@ int cmdShell() {
     bs.push_back(target(resolve(a, pkgPrefixes, pkgDefaults)));
     want.merge(wantOf(bs.back()));
   }
+  if (buildDir) {
+    buildThere(bs);
+    for (auto &b : bs) {
+      for (auto &[k, p] : b.outs) outs.push_back(knownThere(p));
+      if (!b.plain.empty()) outs.push_back(b.plain);
+    }
+    Strs last = A.command;
+    if (!last.empty()) last.insert(last.begin(), "--command");
+    thereInstead("shell", outs, last);
+  }
   realise(want);
   for (auto &b : bs) {
     for (auto &[k, p] : paths(b).outs) outs.push_back(p);
@@ -591,9 +632,28 @@ Str drvOf(const Item &i, bool build = false) {
   auto q = store.query(i.storePath);
   return q ? q->deriver : store.outputDeriver(i.storePath);
 }
+[[noreturn]] void developThere(const Str &drv) {
+  if (drv.empty()) throw Error("there is no derivation for '" + (A.pos.empty() ? Str(".") : A.pos[0]) + "' in the store of the evaluation");
+  buildElsewhere({drv});   // only copies it
+  Strs args{drv}, last;
+  for (auto &[name, dir] : A.redirects) {
+    Built b = target(resolve(name, shellPrefixes, shellDefaults));
+    buildThere({b});
+    if (!b.plain.empty()) b.outs[""] = b.plain;
+    for (auto &[k, p] : b.outs) args.insert(args.end(), {"--redirect", knownThere(p), dir});
+  }
+  if (!A.phase.empty()) args.insert(args.end(), {"--phase", A.phase});
+  if (!A.profile.empty()) args.insert(args.end(), {"--profile", A.profile});
+  if (A.json) args.push_back("--json");
+  if (!A.command.empty()) last = A.command, last.insert(last.begin(), "--command");
+  if (conf.bashPrompt) args.insert(args.end(), {"--option", "bash-prompt", *conf.bashPrompt});   // the flake may have set it
+  args.insert(args.end(), {"--option", "bash-prompt-prefix", conf.bashPromptPrefix, "--option", "bash-prompt-suffix", conf.bashPromptSuffix});
+  thereInstead(command, args, last);
+}
 Json developCall(const Str &what) {
   Item i = resolve(A.pos.empty() ? ((A.expr || A.file) ? "" : ".") : A.pos[0], shellPrefixes, shellDefaults);
   if (i.storePath.empty() && !isDerivation(*i.v)) throw Error((i.attr.empty() ? "the expression" : "'" + i.attr + "'") + " is not a derivation");
+  if (buildDir) developThere(drvOf(i));
   helperOps["buildCopy"] = buildCopy;
   helperOps["buildInputs"] = [](const Json &q) {   // and the environment that the derivation gives
     const Derivation d = store.readDrv(q.str("path"));
@@ -615,7 +675,7 @@ Json developCall(const Str &what) {
     r["name"] = d.name, r["builder"] = d.builder, r["env"] = env, r["json"] = d.env.count("__json") ? Json(d.env.at("__json")) : Json();
     return r;
   };
-  helperOps["addToProfile"] = [](const Json &q) { return addToProfile(q.str("path")), Json(); };
+  helperOps["addToProfile"] = [](const Json &q) { return addToProfile(A.profile, q.str("path")), Json(); };
   Json c = Json::object();
   c["drv"] = drvOf(i, true);
   c["prompt"] = conf.bashPrompt ? Json(*conf.bashPrompt) : Json(), c["promptPrefix"] = conf.bashPromptPrefix, c["promptSuffix"] = conf.bashPromptSuffix;

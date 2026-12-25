@@ -291,7 +291,9 @@ when nobody answers. The protocol is stock Nix's: each path and a zero byte.
 ### `--eval-store`
 
 `build --eval-store DIR` evaluates with the store in `DIR`, copies the derivations and their sources to the store of the command and builds there;
-the links name that store. What an evaluation itself has to build is built in `DIR`. Without it an evaluation always uses the store of this command,
+the links name that store. What an evaluation itself has to build is built in `DIR`. `run`, `shell`, `develop` and `print-dev-env` evaluate and copy
+in the same way, and then go on as the same command on the other store: the program sees that store at `/nix`, not `DIR`. Only a content-addressed
+derivation cannot be run like that, as the evaluation does not learn its path. Without it an evaluation always uses the store of this command,
 also when `--store` is another machine: then only what has to be built goes there, which is stock Nix's `--eval-store auto --store ssh-ng://...`.
 
 ### Stores elsewhere
@@ -481,7 +483,7 @@ realisation ids are stock Nix's, and with `nix` there each builds from the other
 other lock files and `flake clone`. `tokens.sh` shows which secret two servers of its own (`token-server.rb`, TLS) get to see, and looks for
 secrets in the messages, the lock file and the store. `s3.sh` does the same with a server that checks S3 signatures (`s3-server.rb`), and has
 stock Nix read our bucket and us read its.
-`stores.sh` has `--eval-store`, `copy --profile`, `store make-content-addressed` between stores and the roots daemon.
+`stores.sh` has `--eval-store` (for `run`, `shell` and `develop` too), `copy --profile`, `store make-content-addressed` between stores and the roots daemon.
 `settings.sh` has the settings, log formats, hooks, restricted evaluation and the debugger, whose behaviour was compared with stock Nix by hand;
 `settings.expected` is what this tool prints.
 `web.sh` downloads from a server that breaks off, is busy, sends us around or says nothing (`web-server.rb`).
@@ -504,8 +506,8 @@ commands. `env.sh` is for `nix-env`, `nix-channel` and `--profile`; to record wh
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): what "The old commands" names; `--eval-store` with a store that is not a directory, or with a command that
-  runs something (`run`, `shell`, `develop`, the old commands); `copy --profile` with `--to`; `flake clone` of a specific commit (stock Nix has none either).
+- **Not implemented** (each is an error): what "The old commands" names; `--eval-store` with a store that is not a directory, or with
+  the old commands; `copy --profile` to a store that is not a directory; `flake clone` of a specific commit (stock Nix has none either).
 - A realisation is not copied to `ssh://` stores, whose protocol has none, with a warning. `ssh-ng://` takes it.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.

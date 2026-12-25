@@ -23,7 +23,8 @@ copying 0 paths to 'D/st'...
 /nix/store/HASH-eb
 --- build -f d.nix --eval-store auto --no-link
 --- run -f d.nix --eval-store es
-error: 'nix run' does not work with '--eval-store'
+copying 0 paths to 'D/st'...
+error: unable to execute '/nix/store/HASH-eb/bin/eb': Not a directory
 exit
 --- eval --expr 1 --eval-store ssh://x
 error: '--eval-store ssh://x' is not supported: it has to be a store in a directory
@@ -39,7 +40,8 @@ these 2 paths will be fetched (0.0 MiB download, 0.0 MiB unpacked)
 prof-1-link
 D/s2/nix/store/HASH-eb
 --- copy --to s3 --profile D/p2 /nix/store/HASH-eb
-error: '--profile' is for copies to the store of this command
+copying 2 paths to 'D/s3'...
+error: cannot add path '/nix/store/HASH-ea' because it lacks a signature by a trusted key
 exit
 === make-content-addressed
 the same from and to everywhere
@@ -80,4 +82,47 @@ exit
 --- eval --impure --expr builtins.fetchurl "http://127.0.0.1:1/x" --download-attempts 1 --log-format internal-json
 @nix {"action":"start","fields":["http://127.0.0.1:1/x"],"id":N,"level":4,"parent":0,"text":"downloading 'http://127.0.0.1:1/x'","type":101}
 @nix {"action":"stop","id":N}
+exit
+=== --eval-store: programs, environments and profiles in the store of the command
+--- run p -- 1 2  3
+hi dep 1 2 3
+rc 0
+--- run app -s V v x
+hi dep v x
+rc 0
+--- run file -- y
+a script y
+rc 0
+--- run ca --extra-experimental-features ca-derivations
+error: '--eval-store' does not work with 'run' for a content-addressed derivation: only its build shows the path
+rc 1
+      1 
+      1 HASH-a
+      2 HASH-a.drv
+      1 HASH-hi
+      3 HASH-hi.drv
+      2 HASH-script
+      1 e1/nix/store:
+      1 t1/nix/store:
+--- shell p -s V 7 -c hi x
+hi dep 7 x
+rc 0
+--- shell p -c sh -c exit 3
+rc 3
+--- develop p --profile dev -u HOME -c bash -c echo "$FOO $name ${HOME-no home}"
+a b hi-env no home
+rc 0
+dev-1-link
+FOO='a b'
+--- develop p --redirect a /elsewhere -c bash -c echo $DEP
+/elsewhere
+rc 0
+--- build -f p.nix p --no-link --profile prof2
+rc 0
+D/t1/nix/store/HASH-hi
+--- copy --to t3 --no-check-sigs --profile D/p2 /nix/store/HASH-eb
+copying 2 paths to 'D/t3'...
+D/t3/nix/store/HASH-eb
+--- copy --to file://D/c --profile D/p3 /nix/store/HASH-eb
+error: '--profile' is for copies to a store in a directory, not to 'file://D/c'
 exit

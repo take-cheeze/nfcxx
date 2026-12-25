@@ -71,15 +71,18 @@ struct Json {
   Json(const char *v) : kind(String), s(v) {}
   static Json array() { Json j; j.kind = Array; return j; }
   static Json object() { Json j; j.kind = Object; return j; }
-  Json &operator[](const Str &k) { if (kind == Null) kind = Object; return o[k]; }
-  const Json *get(const Str &k) const { auto it = o.find(k); return it == o.end() ? nullptr : &it->second; }
+  Json &operator[](const Str &k);
+  const Json *get(const Str &k) const;
   const Str &str(const Str &k) const;         // a string member that must exist
   Str strOr(const Str &k, const Str &def) const;
   void push(Json j) { kind = Array; a.push_back(std::move(j)); }
   Str dump(int indent = -1, int level = 0) const;
   static Json parse(std::string_view s);
-  bool operator==(const Json &) const = default;
+  bool operator==(const Json &) const;
 };
+inline Json &Json::operator[](const Str &k) { if (kind == Null) kind = Object; return o[k]; }
+inline const Json *Json::get(const Str &k) const { auto it = o.find(k); return it == o.end() ? nullptr : &it->second; }
+inline bool Json::operator==(const Json &) const = default;
 void jsonQuote(Str &out, std::string_view s);
 Str jsonFloat(double d);
 
@@ -256,6 +259,7 @@ struct SrcText {
   std::vector<uint32_t> lines = {};   // where each starts; made by the first posInfo()
 };
 struct Watch;   // of calls: State::watch()
+[[noreturn]] void stackOverflow(Pos p);
 
 struct State {
   Host &host;
@@ -263,6 +267,7 @@ struct State {
   bool debugging = false, stepping = false;       // stepping: the next frame that is shown stops the evaluation
   Watch *watching = nullptr;
   int callDepth = 0, maxDepth = 10000;            // of calls, and values in values
+  char *stackEnd = nullptr;                       // evaluation that comes below this address ends as "stack overflow"; null: is not looked at
   int tryDepth = 0;                               // the calls of tryEval that are running
   DebugFrame *debugTop = nullptr;
   std::vector<std::pair<void *, size_t>> chunks;
@@ -293,7 +298,19 @@ struct Enter {
   Enter(const Enter &) = delete;
 };
 extern volatile sig_atomic_t interrupted;   // for a signal handler: ends the evaluation
+// While it lives, this thread's interpreter keeps to the stack that the thread has: evaluation that is too deep for it is an error like any other,
+// SPARE bytes before the end. Does nothing on a stack that is not the thread's own (a coroutine's).
+struct StackLimit {
+  State *s = interp;
+  char *was = s->stackEnd;
+  explicit StackLimit(size_t spare = (size_t)256 << 10);
+  ~StackLimit() { s->stackEnd = was; }
+  StackLimit(const StackLimit &) = delete;
+};
 // runs F with this thread's interpreter on a stack of its own: lazy values are evaluated by recursion, as deep as the program makes them
+inline void checkStack(State *s, Pos p) {
+  if ((char *)__builtin_frame_address(0) < s->stackEnd) [[unlikely]] stackOverflow(p);
+}
 inline constexpr size_t evalStackSize = sizeof(void *) == 8 ? (size_t)(4ull << 30) : (size_t)256 << 20;
 void onEvalStack(const std::function<void()> &f, size_t size = evalStackSize);
 

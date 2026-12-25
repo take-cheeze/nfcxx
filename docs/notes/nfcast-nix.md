@@ -40,14 +40,17 @@ one. A tag for that in the other siblings would put a test before each use of a 
   needs one.
 - Lists hold pointers to values and sets are arrays sorted by symbol: `//`, `map` and `mapAttrs` copy pointers, never what they point at.
 - Forcing recurses on the C++ stack, as deep as the program nests. `onEvalStack(f)` runs `f` on a stack of 4 GB of address space (256 MB where
-  pointers have 32 bits), and `State::maxDepth` (10000 calls) ends what does not end.
+  pointers have 32 bits), and `State::maxDepth` (10000 calls) ends what does not end. An evaluation that is not
+  on that stack ends in the error "stack overflow (possible infinite recursion)" before the thread's own stack does (`StackLimit`).
+- Nothing is done ahead of its use, not even arithmetic on two integers that are known, although it costs less than the thunk (`fib 32` was 15%
+  faster with it, nixpkgs not at all): `nix-instantiate --eval --xml` and the REPL show what is not evaluated, and it has to be what stock Nix shows.
 
 ## Specialization
 
 A place that selects an attribute (`x.a.b`, `x ? a`) remembers at which index each name was found last and looks there first. The test is the
 comparison of one symbol, so a set of another form costs that and the binary search, which it needed anyway.
 
-There is no compiled tier (`ast.md`, "Tiering"): it would have little to win. Of the instructions for nixpkgs' `hello.drvPath` (callgrind,
+There is no compiled tier (`ast.md`, "Tiering"): it would have little to win in what Nix is used for. Of the instructions for nixpkgs' `hello.drvPath` (callgrind,
 2026-12-25) the nodes and thunks are 6%; the rest is allocation, parsing, SHA-256 and the text of derivations. What counts there:
 
 | | instructions, `hello` | time, `hello` | time, `firefox` |
@@ -56,6 +59,9 @@ There is no compiled tier (`ast.md`, "Tiering"): it would have little to win. Of
 | nodes in the State's memory, operators and keywords by a `switch`, tokens as views | 1027 M | 0.21 s | 1.08 s |
 
 (Times are means of five runs of `nfcxx nix eval` with nixpkgs in memory.)
+
+In a program of nothing but calls and arithmetic it would matter: `fib 32` takes 0.41 s (0.43 s before two integers had a path of their own), and
+0.18 s in CPython 3. Its profile has no single place to improve: lookups, calls and nodes share it.
 
 ## The host
 
@@ -81,10 +87,10 @@ each in its own thread or in turns in one; `interp` is the one of this thread. A
 ## Tests
 
 `tests/nfcast-nix/run.sh` builds the interpreter alone with `$CXX` and runs `host.cpp`; `NFCAST_NIX_SANITIZE=1` adds the address and undefined
-behaviour sanitizers, and `NFCAST_NIX_FLAGS=-m32` 32-bit pointers. Nix's own language tests run on `nfcxx nix` in `tests/nix/run.sh`.
+behaviour sanitizers, and `NFCAST_NIX_FLAGS=-m32` 32-bit pointers. `NFCXX_BACKEND="pathb gcc"` builds with
+nfcxx instead. Nix's own language tests run on `nfcxx nix` in `tests/nix/run.sh`, and `tests/poly/nix.cpp` is for its nfcpoly backend (`poly.md`, "Nix").
 
 ## What is missing
 
-- An `nfcpoly` backend (`poly.md`), as the Lua, Python, JavaScript and CMake siblings have.
-- A garbage collector: an evaluation that runs for long keeps all it made.
-- It is built and tested with the host's compiler only, not with nfcxx.
+- A garbage collector: an evaluation that runs for long keeps all it made. For `nfcxx nix`, whose process ends with the evaluation, that is a gain;
+  a host that evaluates for hours has to start a new `State` now and then.

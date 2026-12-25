@@ -82,6 +82,37 @@ static void lazy() {
     is("a failed thunk", m, "mine");
   }
 }
+// arithmetic on known integers is done when the thunk would be made: what fails still fails only when it is needed
+static void ahead() {   // nothing is
+  is("an overflow nobody asks for", run("let f = n: x: n; in f 9223372036854775807 (9223372036854775807 + 1)"), "9223372036854775807");
+  is("... of a variable", run("(m: (x: m) (m * m)) 9223372036854775807"), "9223372036854775807");
+  is("... and one that is asked for", run("(m: (x: x) (m + 1)) 9223372036854775807"), "error: integer overflow in adding 9223372036854775807 + 1");
+  is("numbers of both kinds", run("(n: m: map (x: x) [ (n + m) (m - n) (n * n) (n < m) (n == m) (n != m) (n >= m) (n / 0) ]) 2 2.5"), "error: division by zero");
+  is("all operators", run("(n: m: map (x: x) [ (n + m) (m - n) (n * m) (n < m) (n <= m) (n > m) (n >= m) (n == m) (n != m) (m / n) ]) 2 6"),
+     "[ 8 4 12 true true false false false true 3 ]");
+  // commands print these as not evaluated, as stock Nix does
+  Value v;
+  evalText("(n: [ (n + 1) (n < 2) (n * n) ]) 1", "/", v);
+  Str tags;
+  for (size_t i = 0; i < v.size(); i++) tags += v.l[i]->tag() == tThunk ? "?" : "!";
+  is("elements wait", tags, "???");
+  is("a comparison with a string", run("(n: builtins.length [ (n < \"a\") ]) 1"), "1");
+}
+// a caller's stack, not one of 4 GB: what is too deep for it is an error
+static void onThisStack() {
+  StackLimit l;
+  const int was = interp->maxDepth;
+  interp->maxDepth = 1 << 30;
+  const Str m = "error: stack overflow (possible infinite recursion)", many(200000, '(');
+  is("too deep a call", run("let f = n: 1 + f (n + 1); in f 0"), m);
+  is("... a chain of thunks", run("builtins.foldl' (a: b: { v = a.v + b; }) { v = 0; } (builtins.genList (x: x) 300000)"), m);
+  is("... an expression", run(many), m);
+  Str sum = "1";
+  for (int i = 0; i < 200000; i++) sum += "*1";
+  is("... a chain of operators", run(sum), m);
+  is("and all is well after it", run("let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 500"), "500");
+  interp->maxDepth = was;
+}
 // one place in the program that sees sets of several forms
 static void sites() {
   is("a select with sets of many forms",
@@ -128,12 +159,19 @@ int main(int, char **argv) {
     addPrimOp(more, "twice", 1, [](Value **a, Pos p, Value &o) { o.mkInt(2 * forceInt(*a[0], p)); });
     addPrimOp(more, "hidden", 1, [](Value **a, Pos p, Value &o) { force(*a[0], p), o = *a[0]; });
     addPrimOp(more, "langVersion", 1, [](Value **, Pos, Value &o) { o.mkNull(); });
-    setBuiltins(more, {"twice"});
+    addPrimOp(more, "ten", 10, [](Value **a, Pos p, Value &o) {
+      int64_t n = 0;
+      for (int i = 0; i < 10; i++) n += forceInt(*a[i], p);
+      o.mkInt(n);
+    });
+    setBuiltins(more, {"twice", "ten"});
     is("a builtin of the host", run("twice 21 + builtins.twice 1 + __hidden 1"), "45");
+    is("a builtin with ten parameters", run("map (f: f 10) [ (ten 1 2 3 4 5 6 7 8 9) (__head [ (ten 1 1 1 1 1) ] 1 1 1 1) ]"), "[ 55 19 ]");
     is("... only if it is plain", run("hidden 1"), "error: undefined variable 'hidden'");
     is("... which counts more", run("builtins.langVersion 0"), "null");
     st.maxDepth = 2000;
-    onEvalStack([&] { values(), lazy(), sites(), hosts(h), files(dir); });
+    onEvalStack([&] { values(), lazy(), ahead(), sites(), hosts(h), files(dir); });
+    onThisStack();
     try {
       onEvalStack([] { throw EvalError("from the other stack"); });
     } catch (EvalError &e) {

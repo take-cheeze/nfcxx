@@ -137,14 +137,18 @@
   interp: true
   suite: poly
   backend: pathb
-  run: NFCXX_BACKEND=pathb tests/poly/run.sh
+  run: |
+    NFCXX_BACKEND=pathb tests/poly/run.sh
+    NFCXX_BACKEND=pathb tests/nfcast-nix/run.sh
 - name: nfcpoly host (gcc backend)
   gcc_only: true
   go: true
   interp: true
   suite: poly
   backend: gcc
-  run: NFCXX_BACKEND=gcc tests/poly/run.sh
+  run: |
+    NFCXX_BACKEND=gcc tests/poly/run.sh
+    NFCXX_BACKEND=gcc tests/nfcast-nix/run.sh
 # nfcast's SQLite bytecode machine (docs/notes/ast.md, "SQLite bytecode"): its differential test against sqlite3_step and the
 # sql library scripts, then SQL from every nfcpoly language (docs/notes/poly.md, "SQL"). scripts/setup-sqlvm.sh downloads the
 # SQLite amalgamation from sqlite.org (pinned by hash) and builds it with nfcc (cached: sqlvm in ci.yml).

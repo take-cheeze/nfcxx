@@ -36,3 +36,27 @@ echo "=== events"
 t copy --to s9 $P --log-format internal-json
 t copy --from "file://$d/c" $P --store s7 --no-check-sigs --log-format internal-json | grep '"type":100\|\[120,120,\|\[208,208,' | sort -u
 t eval --impure --expr 'builtins.fetchurl "http://127.0.0.1:1/x"' --download-attempts 1 --log-format internal-json | grep -v '"msg"'
+
+echo "=== --eval-store: programs, environments and profiles in the store of the command"
+cat > p.nix <<'F'
+let
+  mk = more: derivation ({ system = builtins.currentSystem; builder = "/bin/bash"; PATH = "/bin"; FOO = "a b"; } // more);
+  a = mk { name = "a"; args = [ "-c" "echo dep > $out" ]; };
+  hi = { name = "hi"; DEP = a; args = [ "-c" "read x < ${a}; mkdir -p $out/bin; echo \"#!/bin/sh\necho hi $x \\$V \\$@\" > $out/bin/hi; chmod +x $out/bin/hi" ]; };
+in rec {
+  inherit a;
+  p = mk hi;
+  app = { type = "app"; program = "${p}/bin/hi"; };
+  file = { type = "app"; program = "${./script}"; };
+  ca = mk (hi // { __contentAddressed = true; outputHashMode = "recursive"; outputHashAlgo = "sha256"; });
+}
+F
+printf '#!/bin/sh\necho a script "$@"\n' > script; chmod +x script
+e() { echo "--- $*"; "$N" "$@" --store t1 --eval-store e1 </dev/null 2>&1 | grep -v "^building\|^  /nix\|^these\|^copying" | clean; echo "rc ${PIPESTATUS[0]}"; }
+r() { echo "--- run $*"; "$N" run --store t1 --eval-store e1 -f p.nix "$@" </dev/null 2>&1 | grep -v "^building\|^  /nix\|^these\|^copying" | clean; echo "rc ${PIPESTATUS[0]}"; }
+r p -- 1 '2  3'; r app -s V v x; r file -- y; r ca --extra-experimental-features ca-derivations; ls e1/nix/store t1/nix/store | clean | sort | uniq -c
+s() { echo "--- $*"; c=$1; shift; "$N" $c --store t1 --eval-store e1 -f p.nix "$@" </dev/null 2>/dev/null | clean; echo "rc ${PIPESTATUS[0]}"; }
+s shell p -s V 7 -c hi x; s shell p -c sh -c 'exit 3'; s develop p --profile dev -u HOME -c bash -c 'echo "$FOO $name ${HOME-no home}"'; readlink dev
+s "print-dev-env" p | grep "^FOO"; s "develop" p --redirect a /elsewhere -c bash -c 'echo $DEP'
+e build -f p.nix p --no-link --profile prof2; readlink prof2-1-link | clean
+t copy --to t3 --no-check-sigs --profile "$d/p2" $P; readlink p2-1-link | clean; t copy --to "file://$d/c" --profile "$d/p3" $P

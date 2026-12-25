@@ -17,6 +17,7 @@ struct Side {
   virtual void addSigs(const PathInfo &, const Strs &) { throw no("signatures cannot be added"); }
   virtual void build(const Strs &) { throw no("nothing can be built"); }   // paths, DRV!OUTPUT
   virtual void root(const Str &, const Str &) { throw no("no link can be made to what is"); }   // the link, the path
+  virtual void profile(const Str &, const Str &) { throw no("no profile can be made of what is"); }   // which, the path
   virtual Json about() { return Json::object(); }                          // "store info": version, trusted
   Error no(const Str &what) const { return Error(what + " in the store '" + name + "'"); }
 };
@@ -32,6 +33,8 @@ void elsewhereCan(const Str &command, const Strs &pos);   // throws when COMMAND
 std::optional<int> elsewhereCommand(const Str &command, const Strs &pos);   // when --store is elsewhere
 void buildElsewhere(const Strs &want);
 void rootElsewhere(const Str &link, const Str &path);
+void profileElsewhere(const Str &at, const Str &path);
+Strs toolIn(const Str &dir);   // the beginning of a command line: this tool on the store in DIR, with the settings of this process
 std::optional<Str> logElsewhere(const Str &drv);   // from --store, or else from the caches
 int copyLog(const Strs &pos);
 int copySigs(const Strs &pos);

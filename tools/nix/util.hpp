@@ -157,6 +157,7 @@ Str hostPath(const Str &p);   // a path as host programs see it: /nix/... is und
 void enterNamespace(int argc, char **argv);   // returns in the child only
 int hostTerminal(const Strs &argv);   // with this process's own input and output; its exit code
 extern Str startDir;   // where the command was started, when this process is elsewhere
+void leaveStore();   // before execInStore(), for this tool on another store
 [[noreturn]] void execInStore(const Strs &argv, const StrMap &env);   // the last step of run, shell and develop
 void showHostStore();   // in a forked child that runs a host program inside the namespace: the host's store under ours
 struct RunResult {

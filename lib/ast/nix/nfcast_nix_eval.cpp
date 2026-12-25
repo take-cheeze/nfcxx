@@ -95,6 +95,7 @@ Str typeName(Value &v, bool art) {
 
 // --- binding ---
 void noteScope(Expr *e, StaticEnv *s) {
+  checkStack(interp, e->pos);
   if (interp->debugging) interp->scopes[e] = s;
 }
 StaticEnv *scopeOf(Expr *e) {
@@ -411,7 +412,23 @@ static void arith(Op op, Value &a, Value &b, Value &o, Pos p) {
   o.mkInt(r);
 }
 void evalArith(int op, Value &a, Value &b, Value &o, Pos p) { arith((Op)op, a, b, o, p); }
+static bool intOp(Op op, int64_t x, int64_t y, Value &o) {   // false: OP is none of these, or it overflows
+  int64_t i;
+  switch (op) {
+    case oAdd: if (__builtin_add_overflow(x, y, &i)) return false; o.mkInt(i); return true;
+    case oSub: if (__builtin_sub_overflow(x, y, &i)) return false; o.mkInt(i); return true;
+    case oMul: if (__builtin_mul_overflow(x, y, &i)) return false; o.mkInt(i); return true;
+    case oEq: o.mkBool(x == y); return true;
+    case oNeq: o.mkBool(x != y); return true;
+    case oLt: o.mkBool(x < y); return true;
+    case oLe: o.mkBool(x <= y); return true;
+    case oGt: o.mkBool(x > y); return true;
+    case oGe: o.mkBool(x >= y); return true;
+    default: return false;
+  }
+}
 void ExprOp::eval(Env *env, Value &o) {
+  checkStack(interp, pos);   // a + b + c is nested, but not where it is parsed
   switch (op) {
     case oNot: return o.mkBool(!evalBool(a, env, pos));
     case oAnd: return o.mkBool(evalBool(a, env, pos) && evalBool(b, env, pos));
@@ -444,6 +461,7 @@ void ExprOp::eval(Env *env, Value &o) {
     return o.mkList(l, x.size() + y.size());
   }
   b->eval(env, y);
+  if (x.tag() == tInt && y.tag() == tInt && intOp(op, x.i, y.i, o)) return;
   switch (op) {
     case oEq: return o.mkBool(eqValues(x, y, pos));
     case oNeq: return o.mkBool(!eqValues(x, y, pos));
@@ -504,6 +522,7 @@ struct DepthGuard {
   State *s = interp;
   explicit DepthGuard(Pos p) {
     if (interrupted) [[unlikely]] throw EvalError("interrupted by the user");
+    checkStack(s, p);
     if (++s->callDepth > s->maxDepth) {
       s->callDepth--;
       throw EvalError("stack overflow; max-call-depth exceeded", p);
@@ -599,7 +618,6 @@ void callFn(Value &f, size_t n, Value **args, Value &out, Pos p) {
         break;
       case tPrimOp:
       case tPrimOpApp: {
-        Value *all[8];
         size_t have = 0;
         Value *q = &cur;
         while (q->tag() == tPrimOpApp) have++, q = q->left();
@@ -613,6 +631,7 @@ void callFn(Value &f, size_t n, Value **args, Value &out, Pos p) {
           out = cur;
           return;
         }
+        Value *small[8], **all = ar <= 8 ? small : allocList(ar);
         size_t k = have;
         for (Value *a = &cur; a->tag() == tPrimOpApp; a = a->left()) all[--k] = a->right();
         for (size_t i = have; i < ar; i++) all[i] = args[i - have];
@@ -641,6 +660,7 @@ void callFn(Value &f, size_t n, Value **args, Value &out, Pos p) {
 
 // --- forcing ---
 void forceSlow(Value &v, Pos p) {
+  checkStack(interp, p);
   switch (v.tag()) {
     case tThunk: {
       Expr *e = v.expr();

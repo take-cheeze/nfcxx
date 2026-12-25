@@ -103,6 +103,20 @@ namespace {
 void receive(const PathInfo &i, Input &in) {
   receivePath(i, [&](char *p, size_t n) { in.read(p, n); });
 }
+}  // namespace
+Strs toolIn(const Str &dir) {
+  auto flag = [](bool b) { return Str(b ? "true" : "false"); };
+  Strs a{toolPath, "--store", dir, "--option", "trusted-public-keys", joinStr(" ", conf.trustedKeys), "--option",
+      "require-sigs", flag(conf.requireSigs), "--option", "experimental-features", joinStr(" ", Strs(conf.features.begin(), conf.features.end()))};
+  for (auto &[k, v] : conf.given)
+    if (k != "store" && k != "json-log-path") a.insert(a.end(), {"--option", k, v});
+  if (conf.printLogs) a.push_back("-L");
+  if (conf.keepGoing) a.push_back("--keep-going");
+  if (conf.keepFailed) a.push_back("--keep-failed");
+  if (conf.offline) a.push_back("--offline");
+  return a;
+}
+namespace {
 struct Peer {
   int to = -1;
   std::unique_ptr<HostPipe> p;
@@ -110,17 +124,8 @@ struct Peer {
   explicit Peer(const Str &dir) {
     int fd[2];
     if (pipe2(fd, O_CLOEXEC) < 0) sysErr("creating a pipe");
-    auto flag = [](bool b) { return Str(b ? "true" : "false"); };
-    Strs args{toolPath, "--store", dir, "--option", "trusted-public-keys", joinStr(" ", conf.trustedKeys), "--option",
-        "require-sigs", flag(conf.requireSigs), "--option", "experimental-features", joinStr(" ", Strs(conf.features.begin(), conf.features.end())),
-                                        "store", "__copy-peer"};
-    auto more = [&](const Str &x) { args.insert(args.end() - 2, x); };
-    for (auto &[k, v] : conf.given)
-      if (k != "store" && k != "json-log-path") more("--option"), more(k), more(v);
-    if (conf.printLogs) more("-L");
-    if (conf.keepGoing) more("--keep-going");
-    if (conf.keepFailed) more("--keep-failed");
-    if (conf.offline) more("--offline");
+    Strs args = toolIn(dir);
+    args.insert(args.end(), {"store", "__copy-peer"});
     p = std::make_unique<HostPipe>(args, fd[0]);
     close(fd[0]);
     to = fd[1], in.fd = p->fd;
@@ -440,6 +445,11 @@ struct OtherDir : Side {
     q["op"] = "root", q["link"] = link, q["path"] = path;
     peer.say(q), peer.answer();
   }
+  void profile(const Str &at, const Str &path) override {
+    Json q = Json::object();
+    q["op"] = "profile", q["at"] = at, q["path"] = path;
+    peer.say(q), peer.answer();
+  }
 };
 struct OtherMachine : Side {
   std::unique_ptr<RemoteStore> r;
@@ -555,6 +565,8 @@ int copyPeer() {
         realise(want), say(a);
       } else if (op == "root") {
         store.addRoot(q->str("link"), q->str("path")), say(a);
+      } else if (op == "profile") {
+        addToProfile(q->str("at"), q->str("path")), say(a);
       } else throw Error("unknown request");
     } catch (Error &e) {
       Json a = Json::object();
@@ -597,7 +609,7 @@ int cmdCopy(const Strs &pos) {
   if (S.from.empty() && S.to.empty()) throw Error("you must pass '--from' or '--to'");
   if (S.noCheckSigs) conf.requireSigs = false;
   if (S.substituteThere && !isRemoteUri(S.to)) throw Error("'--substitute-on-destination' is for copies to ssh:// and ssh-ng:// stores");
-  if (!S.profile.empty() && !S.to.empty()) throw Error("'--profile' is for copies to the store of this command");
+  if (!S.profile.empty() && (isCache(S.to) || isRemoteUri(S.to))) throw Error("'--profile' is for copies to a store in a directory, not to '" + S.to + "'");
   signal(SIGPIPE, SIG_IGN);
   if (S.all && !pos.empty()) throw Error("'--all' does not expect arguments");
   if (!S.from.empty() && S.all && isCache(S.from) && !startsWith(S.from, "file://"))
@@ -620,9 +632,8 @@ int cmdCopy(const Strs &pos) {
       for (auto &p : top) store.addRoot(S.outLink + (n ? "-" + std::to_string(n) : ""), p), n++;
     if (!S.profile.empty()) {
       if (top.size() != 1) throw Error("'--profile' requires that the arguments produce a single store path, but there are " + std::to_string(top.size()));
-      Profile p(S.profile);
-      PathLock lock(p.path);
-      p.add(*top.begin());
+      if (S.to.empty()) addToProfile(S.profile, *top.begin());
+      else to->profile(S.profile, *top.begin());
     }
     return 0;
   };
