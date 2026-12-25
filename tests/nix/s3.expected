@@ -49,7 +49,7 @@ copying 0 paths to 's3://private'...
 bucket GET /private/nix-cache-info 200 [signed+token]
 bucket HEAD /private/sy2l3wa12f5avn84avr0viphyz87aw9r.narinfo 200 [signed+token]
 $ copy --to s3://moved?region=eu-test-1&endpoint=localhost:PORT /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one
-error: cannot read 'nix-cache-info' of 's3://moved': curl: (47) Maximum (0) redirects followed: it sends us to another place. Is 'region' right?
+error: cannot read 'nix-cache-info' of 's3://moved': Maximum (0) redirects followed: it sends us to another place. Is 'region' right?
 bucket GET /moved/nix-cache-info 307 [signed+token]
 from the files
 $ copy --from s3://private?region=eu-test-1&endpoint=localhost:PORT&profile=files /nix/store/sy2l3wa12f5avn84avr0viphyz87aw9r-one

@@ -167,7 +167,9 @@ struct Config {
   Str builders = "@/etc/nix/machines";
   bool buildersUseSubstitutes = false;
   uint64_t timeout = 0, maxSilent = 0, maxLog = 0;   // of a build: seconds, seconds and bytes; 0: no limit
-  int logLines = 25, tarballTtl = 3600, connectTimeout = 15, attempts = 5;
+  int logLines = 25, tarballTtl = 3600, connectTimeout = 15, attempts = 5, connections = 25;
+  bool http2 = true;
+  Str caFile;   // ssl-cert-file
   bool keepOutputs = false, keepDerivations = true;   // for the garbage collector
   Strs secretKeys;                                    // files: what is built here is signed with them
   Str postBuildHook, commitSummary;
@@ -181,10 +183,9 @@ struct Config {
 };
 extern Config conf;
 void needFeature(const Str &name, const Str &why = "");   // throws when it is not enabled
-Strs curlLogin();   // curl's arguments for netrc-file
 
 // --- the host agent and the namespace ---
-// nfcnix forks before it enters its namespace. The parent stays outside and runs host programs (curl, git, tar, xz) there on
+// nfcnix forks before it enters its namespace. The parent stays outside and runs host programs (git, tar) there on
 // request, so they see the host's own /nix and user ids; the child sees the private store at /nix.
 extern Str storeRoot;       // the host directory that holds nix/store and nix/var
 extern bool hostHasStore;   // the host has a populated /nix/store of its own

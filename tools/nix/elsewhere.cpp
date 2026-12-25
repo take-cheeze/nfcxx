@@ -403,9 +403,9 @@ int cmdConfig(const Strs &pos) {
         if (!d.empty() && access((d + "/" + p).c_str(), X_OK) == 0) return true;
       return false;
     };
-    for (auto &[p, why] : std::vector<std::pair<Str, Str>>{{"curl", "downloads"}, {"git", "Git inputs"}, {"tar", "archives"}, {"xz", "archives"},
+    for (auto &[p, why] : std::vector<std::pair<Str, Str>>{{"git", "Git inputs"}, {"tar", "archives"}, {"xz", "archives"},
              {"unzip", "zip archives"}, {"ssh", "ssh:// and ssh-ng:// stores"}, {"hg", "Mercurial inputs"}})
-      check(have(p), "'" + p + "' is there.", "There is no '" + p + "' for " + why + ".", p == "curl" || p == "tar" || p == "git");
+      check(have(p), "'" + p + "' is there.", "There is no '" + p + "' for " + why + ".", p == "tar" || p == "git");
     check(!hostHasStore, "The host has no /nix/store of its own.", "The host has a /nix/store of its own; '--store daemon' is that one.", false);
     return rc;
   }
