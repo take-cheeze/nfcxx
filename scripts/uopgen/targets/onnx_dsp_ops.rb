@@ -102,6 +102,18 @@ module UopGen
     IEEE_ON = "#pragma clang attribute push(__attribute__((target(\"hvx-ieee-fp\"))), apply_to = function)\n"
     IEEE_OFF = "#pragma clang attribute pop\n"
 
+    # DDR -> L2, a row of len floats ahead (short rows: 8 KB of them at a time), for kernels over n floats, more than the L2 keeps;
+    # "" for others. The thread's first rows are fetched too
+    def self.next_row(ptr, len, n)
+      return "" if n * 4 < 256 * 1024 || !(len * 4).between?(128, 32_640) || n % len != 0
+
+      g = [8192 / (len * 4), 1].max
+      box = "(128ull << 32) | (128ull << 16) | #{(g * len * 4 + 127) / 128}ull"
+      at = g == 1 ? "" : "(u - lo) % #{g} == 0 && "
+      "if (u == lo) __asm__ volatile(\"l2fetch(%0, %1)\" ::\"r\"(#{ptr}), \"r\"(#{box}));\n" \
+        "if (#{at}u + #{g} < hi) __asm__ volatile(\"l2fetch(%0, %1)\" ::\"r\"(#{ptr} + #{g * len}), \"r\"(#{box}));"
+    end
+
     def self.fmt(x)
       x = x.to_f
       return(x.positive? ? "__builtin_inff()" : "-__builtin_inff()") if x.infinite?
@@ -244,6 +256,7 @@ module UopGen
       unit << "float* o = data0_#{n} + #{offset_c("u", outer, ost)};\n"
       if vec
         loads = ins.each_index.map { |j| st[j].last.to_i.zero? ? "vsplat(in#{j}[0])" : "LD(in#{j} + k)" }
+        ins.each_index { |j| unit << next_row("in#{j}", inner, n) << "\n" if ins[j] == out }
         # unrolled: one vector's exp / reciprocal is a long dependent chain of qf32 ops, and four independent ones interleave
         unit << "#pragma clang loop unroll_count(4)\n" if (inner % 128).zero?
         unit << "for (int k = 0; k < #{inner}; k += 32) ST(o + k, #{vf_expr(expr, loads)});"
@@ -288,6 +301,7 @@ module UopGen
       unit = <<~C.chomp
         const float* x = data1_#{n} + u * #{len};
         float* y = data0_#{n} + u * #{len};
+        #{next_row("x", len, n)}
         vf acc = vsplat(0.0f);
         for (int k = 0; k < #{len}; k += 32) { vf v = LD(x + k); acc += v * v; }
         vf s = vrsqrt(vsum(acc) * vsplat(#{fmt(1.0 / len)}) + vsplat(#{fmt(eps)}));

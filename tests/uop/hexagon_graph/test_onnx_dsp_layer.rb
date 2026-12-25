@@ -265,6 +265,21 @@ gcap = OD.capture(gm)[0]
 gw = gcap.regions.select(&:data)
 check(gw.map(&:bytes) == [tab_q, tab_s] && gw.all? { |r| r.nbytes == r.bytes.bytesize }, "Gather's int8 table and scales as weight regions")
 
+# a norm over more than the L2 keeps fetches its rows ahead
+ahead = "if (u == lo) __asm__ volatile(\"l2fetch"
+big = [OD::OPS.rms_norm(64, 2560, 1e-6), OD::OPS.rms_norm(1536, 128, 1e-6)]
+check(big.all? { |_, src, _| src.include?(ahead) } && !OD::OPS.rms_norm(8, 2560, 1e-6)[1].include?(ahead),
+      "norms over more than 256 KB fetch their rows ahead, small ones do not")
+if (cc = ENV["CLANG"])
+  Dir.mktmpdir do |d|
+    big.map { |b| b[1] }.select { |s| s.include?("void nx_") }.each_with_index do |src, i|
+      File.write(f = File.join(d, "k#{i}.c"), DG.body(src))
+      check(system(cc, "--target=hexagon", "-mcpu=hexagonv68", "-mhvx=v68", "-mhvx-length=128b", "-O2", "-ffreestanding", "-Werror",
+                   "-Wno-unused-function", "-c", f, "-o", "#{f}.o"), "kernel #{src[/void (nx_\w+)/, 1]} compiles with #{cc}")
+    end
+  end
+end
+
 # the refusals name the op
 bad = OM::Model.new(9, { "" => 23 }, OM::Graph.new("g", [OM::Node.new("Erf", "", "e", ["x"], ["y"], {})], {},
                                                     [OM::Value.new("x", OM::FLOAT, [8, 128])], [OM::Value.new("y", OM::FLOAT, [8, 128])], {}))

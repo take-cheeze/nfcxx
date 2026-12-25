@@ -240,6 +240,39 @@ times over, so the first pass sends them as shape `[0, 0]`, which the worker tak
 `onnx-remote-hexagon-worker` built from this tree. A sequence whose slots are full stops there. The run right after loading took 5.7 s
 instead of 4.1. `ArgMax` reads the head's fp16 logits as they are (it had converted 32 x 107,520 to float32: 4.7 ms a pass).
 
+**fp16 caches (2026-12-25): 131-149 tokens/s.** `compile_nfcxx.rb ... --kv16` keeps the KV caches in fp16, laid out for the
+attention kernel. The host may only send them as zeros or empty (`--scatter` programs of `run_q8b.py` do). It needs 512 slots or
+more. With the norms' and residual adds' rows prefetched, one layer of 64 x 4224 went from 8.05 to 6.15 ms:
+
+| rows x slots | texts (client on the board) | at a time | tokens/s, prompts included | passes | per pass |
+|---|---|---|---|---|---|
+| 64 x 4224 | 130 sentences | 64 / 32 | **131.8 / 134.4-135.9** | 87 | 0.165-0.170 s |
+| 64 x 4224 | 128 longer texts | 32 | **148.4-149.1** | 111 | 0.167 s |
+| 48 x 3136 | the 32 sentences | 28 | **99.2** | 23 | 0.137 s |
+
+The caches' rounding changes hidden states by 1.6e-4 (median, relative). Against the float32-cache build on the same worker, 128 of
+the 130 sentences and all 128 longer texts are the same; the prefetches change nothing.
+
+Few texts finish sooner with 48 rows, many with 64, and two programs do not fit the DSP together (1.4 GB of weights each).
+`--batch auto` chooses before loading, from the prompts' lengths:
+
+```sh
+run_q8b.py CHECKPOINT tghx48,tghx64 --rows 48,64 --cache-len 3136,4224 --scatter --batch auto --batch-file sentences.txt
+```
+
+It replays the scheduler for each program and batch, with outputs taken as 0.8 tokens a prompt token (the replay's pass counts equal
+the measured ones when given the true lengths). A text whose slots run out before `--max-new` is decoded again with more slots.
+
+Against the float32 checkpoint (greedy, on the host's CPU; `compare_fp32.py ref`, then `score`), the build with int4 weights chooses:
+
+| texts | output tokens that are float32's own choice after the same tokens | whole texts the same | chrF against float32's outputs |
+|---|---|---|---|
+| 130 sentences | 1816 of 1948 (93.2 %) | 54 | 87.0 |
+| 128 longer texts | 2627 of 2772 (94.8 %) | 52 | 88.8 |
+
+Where they differ, the token chosen is a median 0.7-0.8 below float32's best in its logits. 48 and 64 rows, and fp16 and float32
+caches, score the same. This says how close the build is to float32, not how good the translations are.
+
 For the fork's programs above, the first run after loading the programs was far slower: 72 s for the same 32 sentences, 1.9 s a pass, nearly all of it
 outside the DSP. Not investigated yet; runs after it in the same worker are as above. `test_batch.py` checks the scheduler
 and the mask on the host with a stand-in model; it needs no board.
