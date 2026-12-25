@@ -167,8 +167,27 @@ edit.call("templates.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
-# `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
 edit.call("lower_il.c", [
+  # A `break` out of a range-based for goes to a label after the loop, which must be in the block that destroys the range and the
+  # iterators, before their destructors: EDG does so for a `for` (lower_for_statement), and not here, where the break skipped them.
+  ["    if (statement->kind == stmk_for &&\n        statement_next != NULL && is_break_label_stmt(statement_next)) {\n",
+   "    if ((statement->kind == stmk_for || statement->kind == stmk_range_based_for) &&\n" \
+   "        statement_next != NULL && is_break_label_stmt(statement_next)) {\n", 1],
+  ["  a_statement_ptr    range_based_for_stmt = statement;\n",
+   "  a_statement_ptr    range_based_for_stmt = statement, break_label_stmt = NULL;\n", 1],
+  ["  outer_block = range_based_for_stmt;\n",
+   "  if (statement->next != NULL && is_break_label_stmt(statement->next)) {\n" \
+   "    break_label_stmt = statement->next;\n    statement->next = break_label_stmt->next;\n    break_label_stmt->next = NULL;\n  }\n" \
+   "  outer_block = range_based_for_stmt;\n", 1],
+  ["  outer_block->variant.block.extra_info->assoc_scope = range_based_for_scope;\n",
+   "  if (break_label_stmt != NULL) {\n    check_assertion(range_based_for_stmt->next == NULL);\n    range_based_for_stmt->next = break_label_stmt;\n  }\n" \
+   "  outer_block->variant.block.extra_info->assoc_scope = range_based_for_scope;\n", 1],
+  ["    set_insert_location(range_based_for_stmt, &outer_insert_location);\n",
+   "    set_insert_location(break_label_stmt != NULL ? break_label_stmt : range_based_for_stmt, &outer_insert_location);\n", 1],
+  ["  /* Pop the context pushed for the outer scope. */\n  pop_context();\n}  /* lower_range_based_for_statement */\n",
+   "  /* Pop the context pushed for the outer scope. */\n  pop_context();\n" \
+   "  if (break_label_stmt != NULL) lower_statement(break_label_stmt);\n}  /* lower_range_based_for_statement */\n", 1],
+  # `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{inc}), 1],
   ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
    "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \

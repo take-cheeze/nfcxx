@@ -94,5 +94,10 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
   if [ -s "$work/keepn/shared.s" ] && ! grep -qE '^[[:space:]]callq?[[:space:]]+pathb_check' "$work/keepn/shared.s"; then pass=$((pass + 1)); echo "pass null checks left to the processor"
   else fail=$((fail + 1)); echo "FAIL null checks left to the processor: a check is left, or no assembly"; fi
 fi
+# `break` out of a range-based for runs the destructors of the range and the iterators (scripts/setup-pathb.sh patches EDG's lowering; the
+# front end of --backend=gcc is not patched, so this is no case of tests/cases)
+if "$repo/nfcxx" --backend=pathb "$repo/tests/pathb-cc/range_for_break_dtor.cpp" -o "$work/rfb" >/dev/null 2>&1 && "$work/rfb"; then
+  pass=$((pass + 1)); echo "pass break out of a range-based for"
+else fail=$((fail + 1)); echo "FAIL break out of a range-based for: a destructor is skipped, or it did not build"; fi
 echo "passed $pass, failed $fail"
 [ "$fail" = 0 ]
