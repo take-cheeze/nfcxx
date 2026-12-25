@@ -28,6 +28,10 @@ module UopGen
       INSTRUCTIONS = { m_ifd_0: 88, m_ifd_1: 8, m_ifd_w: 112, m_odr: 40, d_ifd_0: 88, d_ifd_1: 40, d_odr: 40, m_mvmexe: 48, m_iau: 192,
                        m_dpu: 512, d_iau: 192, d_dpu: 512 }.freeze
 
+      # Cycles, roughly: a step's own, and a 64 x 64 tile of weights from DDR.
+      STEP = 300
+      TILE = 160
+
       STRAIGHT = 64 # words the IAU reduces without a loop
 
       # An L1 buffer, live from step `first` to `last`.
@@ -88,13 +92,13 @@ module UopGen
         # Words from (or to) buf: dims [first, end, bytes apart], loops [[inner count, step], [outer count, step]] a dim. The outer loops
         # are outside the inner ones, the first dim's outermost. A read outside a dim's range is `pad`, but for the last dim's, which is not
         # checked.
-        def scan(target, buf, dims, loops, pad: 0, **tokens)
+        def scan(target, buf, dims, loops, pad: 0, transpose: 0, **tokens)
           d = program(target, dims.map { |from, to, by| { format: :dim_def, dim_offset: from, dim_width: to, mem_stride: by } })
           l = program(target, loops.map do |(ni, si), (no, so)|
             { format: :loop_def, inner_length: ni, inner_stride: si, outer_length: no, outer_stride: so }
           end)
           cmd(target, :def_based, mem_baseaddr: [:l1, buf.at], pad_val: pad, mask_start: 0, mask_end: 64, mem_offset: 0, ring_buf_size: 0,
-                                  dim_def_ptr: d, loop_def_ptr: l, num_dim: dims.size, vect_dim: dims.size - 1, vtrsp_mode: 0, pad_mode: 0,
+                                  dim_def_ptr: d, loop_def_ptr: l, num_dim: dims.size, vect_dim: dims.size - 1, vtrsp_mode: transpose, pad_mode: 0,
                                   mem_bsize: buf.bytes, **tokens)
         end
 
@@ -267,6 +271,8 @@ module UopGen
         when "dilate" then dilate(n, src, d, a["s"], a["lo"], a["fill"])
         when "edgepad" then edgepad(n, src, d)
         when "rsup" then resize_up(op, src, d)
+        when "resize" then resize(op, src, d)
+        when "attn" then attention(op, *op.srcs.map { |s| var[s] }, d)
         else raise Error, "#{n}: no task stream for a #{op.kind} (metis_gen.rb writes the AxScript program)"
         end
       end
@@ -309,13 +315,13 @@ module UopGen
       end
 
       # int8 words the elementwise path only moves: `reads` and `writes` are [dims, loops] (Core#scan) of as many words.
-      def move(core, a, reads, out, writes, count, pad: 0)
+      def move(core, a, reads, out, writes, count, pad: 0, transpose: 0)
         core.scan(:d_ifd_0, a.buf, *reads, pad:)
         core.cmd(:d_dwpu, :bypass)
         core.cmd(:d_iau, :bypass)
         at = core.program(:d_dpu, [{ format: :one_input_op, opcode: DpuAsm::OPS[:mov][0], dst: LAST, src0: 0 }])
         core.cmd(:d_dpu, :loop_only, loop_start: at, loop_len: 1, loop_iter: count)
-        core.scan(:d_odr, out.buf, *writes, produce: [:sw])
+        core.scan(:d_odr, out.is_a?(Buf) ? out : out.buf, *writes, transpose:, produce: [:sw])
         core.done(:d_odr)
       end
 
@@ -539,6 +545,227 @@ module UopGen
         end
       end
 
+      # Any other bilinear resize: the columns, then the rows, each a blend of two neighbours to int8.
+      def resize(op, x, d)
+        t = @ir.t[op.name]
+        wide = View.new(buffer("#{op.name}'s columns", x.n * x.h * d.w * d.c * PW), 0, x.n, x.h, d.w, 0, d.c, d.c, "int8")
+        blend("#{op.name} across", x, wide, 2, Lower.resize_matrix(x.w, t.w, op.a["align"]))
+        blend("#{op.name} down", wide, d, 1, Lower.resize_matrix(x.h, t.h, op.a["align"]))
+      end
+
+      # d's index o along `axis` (1: rows, 2: columns) = the sum of weight x[i] over taps[o] = { i => weight }, / 127. A step computes up to
+      # 8 neighbouring outputs from the up to 8 inputs they need, one input word a tile's row, and does so wherever the same weights
+      # come again at a constant distance.
+      def blend(name, x, d, axis, taps)
+        chunks(taps, x.n * [x.h, x.w][2 - axis] * x.c).each_with_index do |(first, outs, from, words, count, by_out, by_in), part|
+          w = blob("#{name}.#{part}") do
+            data = Array.new(words * 64 * outs * 64, 0)
+            words.times do |i|
+              outs.times do |o|
+                v = taps[first + o].fetch(from + i, 0)
+                64.times { |lane| data[((i * 64 + lane) * outs + o) * 64 + lane] = v }
+              end
+            end
+            data.pack("c*") + f32_word([MetisGen.f32(1 / 127.0)] * 64)
+          end
+          code = [load_reg(64)] + Array.new(outs) { |o| two(:mul, OUT.fetch("int8")[1] + (o == outs - 1 ? LAST : 0), 0, 64) }
+          size = [x.h, x.w]
+          size[axis - 1] = count
+          reads, writes = [[x, from, words, by_in], [d, first, outs, by_out]].map do |v, at, inner, by|
+            dims = [[v.n0, v.n0 + v.n, v.h * v.w * v.pixel], [0, v.h, v.w * v.pixel], [0, v.w, v.pixel], [v.off, v.off + v.c, PW]]
+            loops = [[[1, 0], [v.n, 1]], [[1, 0], [size[0], 1]], [[1, 0], [size[1], 1]], [[1, 0], [v.c, 1]]]
+            dims[axis][0] = at
+            loops[axis] = [[inner, 1], [count, by]]
+            [dims, loops]
+          end
+          step("#{name} from #{first}", [x.buf, d.buf, w[1]], weights: w) do |core|
+            tiles = [[0, 0, words]]
+            at = weights(core, w[1], tiles, outs)
+            multiply(core, x.buf, reads, d.buf, writes, tiles, outs, x.n * size[0] * size[1] * x.c, code, 1) { core.linear(:m_ifd_1, w[1], at, 4 * PW) }
+          end
+        end
+      end
+
+      # The outputs of a blend in steps: [first output, outputs, first input, inputs, how often, outputs and inputs from one time to the
+      # next]. The weights come again after some period: of all periods, the one that takes the fewest cycles for `lines` such lines.
+      def chunks(taps, lines)
+        (1..[taps.size, 127].min).filter_map do |period|
+          at = 0
+          list = []
+          while at < period
+            n = [8, period - at].min.downto(1).find { |k| window(taps, at, k)[1] <= 8 }
+            list.concat(repeats(taps, at, n, period))
+            at += n
+          end
+          list if list.all? { |c| c[3] <= 8 }
+        end.min_by { |list| list.sum { |_, n, _, words, count| STEP + TILE * words * n + lines * [words, n].max * count } }
+      end
+
+      # What outputs at, at + 1, ... at + n - 1 read: [first input, inputs, weights by output and input from there].
+      def window(taps, at, n)
+        list = taps[at, n]
+        from = list.map { |t| t.keys.min }.min
+        [from, list.map { |t| t.keys.max }.max - from + 1, list.map { |t| t.transform_keys { |i| i - from } }]
+      end
+
+      # The n outputs from `at` on and the same ones of every later period, those with equal weights at equal distances together.
+      def repeats(taps, at, n, period)
+        runs = []
+        at.step(taps.size - 1, period) do |i|
+          m = [n, taps.size - i].min
+          from, words, w = window(taps, i, m)
+          run, same = runs[-1]
+          if run && same == [m, w]
+            by = from - run[2] - run[6] * (run[4] - 1)
+            if by < 128 && (run[4] == 1 || by == run[6])
+              run[4] += 1
+              run[6] = by
+              next
+            end
+          end
+          runs << [[i, m, from, words, 1, period, 0], [m, w]]
+        end
+        runs.map(&:first)
+      end
+
+      # softmax(scale q k') v over the pixels, a head and an image at a time, in float18 as the SDK's kernel rounds it: the scores to fp16
+      # with k in the IMC; the softmax's int8 numerators, and each row's 1 / sum behind them; their product with v in the IMC.
+      def attention(op, q, k, v, d)
+        a = op.a
+        n = op.name
+        heads = a["heads"]
+        qb, vb = q.c / heads, v.c / heads
+        rows, keys = q.h * q.w, k.h * k.w
+        words = -(-keys / 64)
+        # the scores have to be exact in fp16, as they are in float18
+        raise Error, "#{n}: scale #{a["scale"]}" unless a["scale"].between?(2.0**-14, 65_504 / (qb * 64 * 128.0 * 128))
+        all = ->(x) { f32_word([MetisGen.f32(x)] * 64) }
+        scale = a["out_scale"].is_a?(ND) ? a["out_scale"].data : [a["out_scale"].to_f] * (vb * 64)
+        table = ->(l) { l.table.data.pack("e*") }
+        parts = { scale: all.(a["scale"]), mask: f32_word(Array.new(64) { |i| (words - 1) * 64 + i < keys ? 0.0 : -127.0 }),
+                  exp0: table.(a["exp_l"][0]), exp1: table.(a["exp_l"][1]), inv0: table.(a["_inv_l"][0]), inv1: table.(a["_inv_l"][1]),
+                  one: all.(127.0), two: all.(2.0), back: all.(1 / 127.0) }
+        vb.times { |c| parts[:"out#{c}"] = f32_word(scale[c * 64, 64].map { |x| MetisGen.f32(x) }) }
+        w = blob("#{n}.constants") { parts.values.join }
+        at = parts.keys.each_with_index.to_h { |name, i| [name, i * 4 * PW] }
+        loads = { weights: w }
+        # a program of the constants in `names` and what the block makes of them
+        program = lambda do |names, &body|
+          regs = names.each_with_index.to_h { |c, i| [c, 64 + i] }
+          dpu = DpuAsm.new(regs)
+          body.(dpu)
+          [regs.values.map { |r| load_reg(r) } + dpu.finish, names.size]
+        end
+        constants = ->(core, target, names) { names.each { |c| core.linear(target, w[1], at[c], 4 * PW) } }
+        part = ->(from, count, stride) { [[[0, rows, stride], [from, from + count, PW]], [[[1, 0], [rows, 1]], [[count, 1], [1, 0]]]] } # of every row
+        q.n.times do |i|
+          heads.times do |h|
+            tag = "#{n}.#{i}.#{h}"
+            qi, ki, vi, di = [q, k, v, d].map { |x| image(x, i) }
+            scores = buffer("#{tag} scores", rows * words * 2 * PW)
+            probs = buffer("#{tag} weights", rows * (words + 2) * PW)
+            (0...words).step(8) do |c0|
+              outs = [8, words - c0].min
+              tiles = groups(qb, outs) or raise Error, "#{n}: heads of #{qb * 64} channels"
+              names = keys % 64 != 0 && c0 + outs == words ? %i[scale mask] : %i[scale]
+              code, init = program.(names) do |dpu|
+                outs.times do |o|
+                  last = o == outs - 1
+                  if last && names.size == 2 then dpu.push_op(:add, :out_f16, dpu.mul(:mvm, :scale), :mask, last:)
+                  else dpu.push_op(:mul, :out_f16, :mvm, :scale, last:)
+                  end
+                end
+              end
+              turned = buffer("#{tag} keys from #{c0 * 64}", qb * outs * 4096)
+              step("#{tag} scores from #{c0 * 64}", [qi.buf, ki.buf, turned, scores, w[1]], loads) do |core|
+                transpose(core, ki, h * qb, qb, c0, outs, turned)
+                weights(core, turned, tiles, outs)
+                writes = part.(c0 * 2, outs * 2, words * 2 * PW)
+                multiply(core, qi.buf, pixels(qi, h * qb, qb), scores, writes, tiles, outs, rows, code, init) { constants.(core, :m_ifd_1, names) }
+              end
+              loads = {}
+            end
+            softmax(tag, scores, probs, rows, words, program, w[1], constants)
+            (0...vb).step(8) do |c0|
+              outs = [8, vb - c0].min
+              tiles = groups(words, outs) or raise Error, "#{n}: #{keys} keys"
+              names = [:back, *Array.new(outs) { |c| :"out#{c0 + c}" }]
+              code, init = program.(names) do |dpu|
+                inverse = dpu.mov(:in1_f16)
+                outs.times { |c| dpu.push_op(:mul, :out_i8, dpu.mul(dpu.mul(:mvm, :back), inverse), :"out#{c0 + c}", last: c == outs - 1) }
+              end
+              step("#{tag} from #{c0}", [probs, vi.buf, di.buf, w[1]]) do |core|
+                values(core, vi, h * vb + c0, tiles, outs)
+                reads = part.(0, words, (words + 2) * PW)
+                multiply(core, probs, reads, di.buf, pixels(di, h * vb + c0, outs), tiles, outs, rows, code, init) do
+                  constants.(core, :m_ifd_1, names)
+                  core.scan(:m_ifd_1, probs, *part.(words, 2, (words + 2) * PW))
+                end
+              end
+            end
+          end
+        end
+      end
+
+      # The words of `c` channel blocks from `from` on of every pixel.
+      def pixels(v, from, c)
+        size = v.h * v.w
+        [[[v.n0 * size, (v.n0 + v.n) * size, v.pixel], [v.off + from, v.off + from + c, PW]], [[[1, 0], [v.n * size, 1]], [[c, 1], [1, 0]]]]
+      end
+
+      # Rows of scores -> int8 numerators, 127 exp(score - the row's maximum), then as fp16 1 / their float sum (one Newton step).
+      def softmax(tag, scores, probs, rows, words, program, consts, constants)
+        names = %i[exp0 exp1 inv0 inv1 one two]
+        code, init = program.(names) do |dpu|
+          tops = []
+          words.times { |j| tops[j % 5] = tops[j % 5] ? dpu.max(tops[j % 5], :in0_f16) : dpu.mov(:in0_f16) }
+          top = dpu.max_reduce(tops.reduce { |x, y| dpu.max(x, y) })
+          sum = nil
+          words.times do
+            y = dpu.sub(top, :in0_f16)
+            e = dpu.add(dpu.lut(y, :exp0), dpu.lut(y, :exp1))
+            sum = sum ? dpu.add(sum, e) : e
+            dpu.push_op(:mul, :out_i8, e, :one)
+          end
+          sum = dpu.add_reduce(sum)
+          x = dpu.add(dpu.lut(sum, :inv0), dpu.lut(sum, :inv1))
+          dpu.push_op(:mul, :out_f16, x, dpu.sub(:two, dpu.mul(sum, x)), last: true)
+        end
+        step("#{tag} softmax", [scores, probs, consts]) do |core|
+          core.scan(:d_ifd_0, scores, [[0, rows, words * 2 * PW], [0, 1, 0], [0, words * 2, PW]], [[[1, 0], [rows, 1]], [[1, 0], [2, 0]], [[words * 2, 1], [1, 0]]])
+          core.cmd(:d_dwpu, :bypass)
+          core.cmd(:d_iau, :bypass)
+          constants.(core, :d_ifd_1, names)
+          run_dpu(core, :d_dpu, code, init, rows)
+          core.linear(:d_odr, probs, 0, probs.bytes, produce: [:sw])
+          core.done(:d_odr)
+        end
+      end
+
+      # An image's pixels as weights (#order) in `to`: inputs are channels, outputs are pixels from 64 c0 on (those past the last are 0).
+      # Only a write can transpose: 64 words by 64 bytes at a time.
+      def transpose(core, v, from, count, c0, outs, to)
+        first = v.n0 * v.h * v.w
+        reads = [[[first + c0 * 64, first + v.h * v.w, v.pixel], [v.off + from, v.off + from + count, PW]],
+                 [[[64, 1], [outs, 64]], [[1, 0], [count, 1]]]]
+        writes = [[[0, outs, PW], [0, count * 64, outs * PW], [0, 1, PW]],
+                  [[[1, 0], [outs, 1]], [[64, 1], [count, 64]], [[1, 0], [1, 0]]]]
+        move(core, v, reads, to, writes, outs * count * 64, transpose: 1)
+      end
+
+      # The IMC's tiles the other way round: inputs are pixels, outputs are `outs` channel blocks from `from` on.
+      def values(core, v, from, tiles, outs)
+        first = v.n0 * v.h * v.w
+        at = first
+        tiles.each_with_index do |(set, col, count), g|
+          core.scan(:m_ifd_w, v.buf, [[at, first + v.h * v.w, v.pixel], [v.off + from, v.off + from + outs, PW]],
+                    [[[1, 0], [count * 64, 1]], [[outs, 1], [1, 0]]])
+          core.cmd(:m_mvmprg, :standard, produce: g == tiles.size - 1 ? [:m_mvmexe] : [], a_s: set, a_u_pw: 0, a_t_pw: col, wb_u_pw: count - 1,
+                                         wb_t_pw: outs - 1)
+          at += count * 64
+        end
+      end
+
       # x -> ob channel blocks of d from o0 on, through the IMC. `yield`: the weights, [icr ob, words, 64 inputs, 64 outputs]. As many
       # output blocks at once as the array holds.
       def imc(op, name, x, d, k, ob, o0, phase: [1, 0, 0], b: op.a["b"], &weights)
@@ -587,14 +814,6 @@ module UopGen
         pixels = x.n * oh * ow
         ob = outs / k.icr
         step(name, [x.buf, d.buf, w[1]], weights: w) do |core|
-          at = 0
-          tiles.each_with_index do |(set, col, rows), g|
-            bytes = rows * outs * 4096
-            core.linear(:m_ifd_w, w[1], at, bytes)
-            at += bytes
-            core.cmd(:m_mvmprg, :standard, produce: g == tiles.size - 1 ? [:m_mvmexe] : [], a_s: set, a_u_pw: 0, a_t_pw: col, wb_u_pw: rows - 1,
-                                           wb_t_pw: outs - 1)
-          end
           from = x.off + k.from
           pixel_dims, pixel_loops = input_pixels(x, k, oh, ow)
           dims = pixel_dims + [[from, from + k.ci, PW]]
@@ -603,23 +822,44 @@ module UopGen
             dims << [0, 1, PW]
             loops << [[1, 0], [1, 0]]
           end
-          core.scan(:m_ifd_0, x.buf, dims, loops, pad: k.bias == 1 ? -128 : k.pad_val)
-          exe = core.program(:m_mvmexe, tiles.map { |set, col, rows| { a_s: set, a_u_pw: 0, a_t_pw: col, wb_u_pw: rows - 1, wb_t_pw: outs - 1 } })
-          core.cmd(:m_mvmexe, :standard, consume: [:m_mvmprg], loop_start: exe, loop_len: tiles.size, loop_iter: pixels)
-          if tiles.size == 1 then core.cmd(:m_iau, :bypass)
-          else
-            sum = accumulate(tiles.size, outs)
-            core.cmd(:m_iau, :standard, loop_start: core.program(:m_iau, sum), loop_len: sum.size, loop_iter: pixels)
-          end
-          core.linear(:m_ifd_1, w[1], at, params)
-          run_dpu(core, :m_dpu, code, init, pixels)
           dw = d.words
-          core.scan(:m_odr, d.buf,
-                    [[d.n0, d.n0 + d.n, d.h * d.w * d.pixel], [py, d.h, d.w * d.pixel], [px, d.w, d.pixel],
+          writes = [[[d.n0, d.n0 + d.n, d.h * d.w * d.pixel], [py, d.h, d.w * d.pixel], [px, d.w, d.pixel],
                      [(d.off + o0) * dw, (d.off + o0 + ob) * dw, PW]],
-                    [[[1, 0], [d.n, 1]], [[1, 0], [oh, stride]], [[k.icr, stride], [ow, k.icr * stride]], [[ob * dw, 1], [1, 0]]], produce: [:sw])
-          core.done(:m_odr)
+                    [[[1, 0], [d.n, 1]], [[1, 0], [oh, stride]], [[k.icr, stride], [ow, k.icr * stride]], [[ob * dw, 1], [1, 0]]]]
+          at = weights(core, w[1], tiles, outs)
+          multiply(core, x.buf, [dims, loops], d.buf, writes, tiles, outs, pixels, code, init, pad: k.bias == 1 ? -128 : k.pad_val) do
+            core.linear(:m_ifd_1, w[1], at, params)
+          end
         end
+      end
+
+      # Fills the IMC's `tiles` (#groups), `outs` output words wide, from the head of buffer w; returns where the weights end.
+      def weights(core, w, tiles, outs)
+        at = 0
+        tiles.each_with_index do |(set, col, rows), g|
+          bytes = rows * outs * 4096
+          core.linear(:m_ifd_w, w, at, bytes)
+          at += bytes
+          core.cmd(:m_mvmprg, :standard, produce: g == tiles.size - 1 ? [:m_mvmexe] : [], a_s: set, a_u_pw: 0, a_t_pw: col, wb_u_pw: rows - 1,
+                                         wb_t_pw: outs - 1)
+        end
+        at
+      end
+
+      # `pixels` times the input words of `reads` through the tiles, then the DPU's program; `yield`: the commands that feed its constants.
+      def multiply(core, from, reads, to, writes, tiles, outs, pixels, code, init, pad: 0)
+        core.scan(:m_ifd_0, from, *reads, pad:)
+        exe = core.program(:m_mvmexe, tiles.map { |set, col, rows| { a_s: set, a_u_pw: 0, a_t_pw: col, wb_u_pw: rows - 1, wb_t_pw: outs - 1 } })
+        core.cmd(:m_mvmexe, :standard, consume: [:m_mvmprg], loop_start: exe, loop_len: tiles.size, loop_iter: pixels)
+        if tiles.size == 1 then core.cmd(:m_iau, :bypass)
+        else
+          sum = accumulate(tiles.size, outs)
+          core.cmd(:m_iau, :standard, loop_start: core.program(:m_iau, sum), loop_len: sum.size, loop_iter: pixels)
+        end
+        yield
+        run_dpu(core, :m_dpu, code, init, pixels)
+        core.scan(:m_odr, to, *writes, produce: [:sw])
+        core.done(:m_odr)
       end
 
       # The dims of what is read around an output pixel, but for the channels. There are 4 at most, so a 1x1 kernel with a bias

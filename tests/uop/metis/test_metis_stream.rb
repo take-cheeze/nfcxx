@@ -128,12 +128,41 @@ ir = M::MIR.new([M::MOp.new("input", "x", [], { "layout" => "plain" }), M::MOp.n
                 { "x" => info.(64, 9, 11), "g" => info.(64, 1, 1).tap { |i| i.dtype = "float32" } }, %w[g])
 run(ir, "a sum in a loop", 2, 2)
 
-# 6. what there is no stream for, and what does not fit
+# 6. bilinear resizes by any ratio: up, down, by a lot, the corners aligned, one of two images of a slot's part
+[[5, 7, 8, 11, false], [9, 6, 5, 4, false], [4, 5, 11, 13, true], [24, 3, 5, 3, false], [1, 2, 3, 9, true], [16, 16, 25, 25, false]].each do |h, w, oh, ow, align|
+  ir = M::MIR.new([M::MOp.new("input", "x", [], { "layout" => "plain" }), M::MOp.new("resize", "r", ["x"], { "out_hw" => [oh, ow], "align" => align }),
+                   M::MOp.new("concat", "c", %w[r r], { "offs" => [0, 2] })],
+                  { "x" => info.(128, h, w), "r" => info.(128, oh, ow), "c" => info.(256, oh, ow) }, %w[c])
+  run(ir, "resize #{h}x#{w} to #{oh}x#{ow}", 2, 2)
+end
+
+# 7. attention: two heads, keys that fill no word, more words than the IMC is wide; an output scale a channel
+def chained(from, to, &f) # two tables of chords; the second is 0 below its first bin, both past their last
+  x = Array.new(32) { |i| from + (to - from) * (i / 31.0)**2 }
+  lines = x.each_cons(2).map { |p, q| (f.(q) - f.(p)).then { |d| [d / (q - p), f.(p) - d / (q - p) * p] } }
+  [[x[1, 16], lines[0, 16]], [x[16, 16], [[0.0, 0.0]] + lines[16, 15]]].map do |d, l|
+    M::LUT.new(M::ND.new("float32", [64], (d + l.map(&:first) + l.map(&:last) + [0.0] * 16).map { |v| M.f32(v) }))
+  end
+end
+[[5, 5, 9, 9, 128, 64, 2, 1], [2, 3, 24, 25, 128, 128, 1, 1], [8, 8, 8, 8, 64, 64, 1, 2]].each do |qh, qw, kh, kw, qc, vc, heads, bb|
+  a = { "heads" => heads, "scale" => heads == 1 ? 0.0005 : 0.00007, "out_scale" => heads == 1 ? f32(Array.new(vc) { |i| 1.5 + i / 99.0 }) : 2.5,
+        "exp_l" => chained(0.0, 5.5) { |x| Math.exp(-x) }, "_inv_l" => chained(1.0, kh * kw * 1.1) { |x| 1 / x } }
+  vc *= heads
+  ir = M::MIR.new([M::MOp.new("input", "x", [], { "layout" => "plain" }),
+                   *[["q", qc, qh, qw], ["k", qc, kh, kw], ["v", vc, kh, kw]].map { |n, c, h, w| M::MOp.new("resize", n, ["x#{c}"], { "out_hw" => [h, w], "align" => false }) },
+                   M::MOp.new("attn", "o", %w[q k v], a)], {}, %w[o])
+  ir.ops.insert(1, *[qc, vc].uniq.map { |c| cv.("x#{c}", "x", nd8([c, 64, 1, 1], heads == 1 ? 60 : 6), c) })
+  ir.t.merge!("x" => info.(64, 7, 7), "x#{qc}" => info.(qc, 7, 7), "x#{vc}" => info.(vc, 7, 7), "q" => info.(qc, qh, qw), "k" => info.(qc, kh, kw),
+              "v" => info.(vc, kh, kw), "o" => info.(vc, qh, qw))
+  run(ir, "attention of #{qh * qw} over #{kh * kw}", bb, bb)
+end
+
+# 8. what there is no stream for, and what does not fit
 begin
-  M::StreamEmitter.new(M::MIR.new([ops[0], M::MOp.new("resize", "r", ["x"], {})], { "x" => info.(64, 4, 4), "r" => info.(64, 5, 5) }, %w[r]), 1).build(1, 1)
-  check(false, "a resize was accepted")
+  M::StreamEmitter.new(M::MIR.new([ops[0], M::MOp.new("fft", "r", ["x"], {})], { "x" => info.(64, 4, 4), "r" => info.(64, 5, 5) }, %w[r]), 1).build(1, 1)
+  check(false, "an fft was accepted")
 rescue M::Error => e
-  check(e.message.include?("no task stream for a resize"), e.message)
+  check(e.message.include?("no task stream for a fft"), e.message)
 end
 big = M::MIR.new([M::MOp.new("input", "x", [], { "layout" => "plain" }), M::MOp.new("maxpool", "p", ["x"], { "k" => 2, "s" => 2, "p" => 0 })],
                  { "x" => info.(256, 200, 200), "p" => info.(256, 100, 100) }, %w[p])

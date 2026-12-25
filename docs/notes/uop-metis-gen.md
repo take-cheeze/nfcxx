@@ -52,9 +52,29 @@ On the card (h8, 2026-12-25, power limiter off, both builds on the same day), al
 | MobileNetV2 | 1952 | 1480 | 1858 | 2410 |
 | MobileNetV3-Small | 1347 | 886 | 2299 | 2932 |
 
-Also bit-exact, not timed against alto: TinyNet, UNet, TinyDet, YOLOv8-like, ResNeXt-50 (random weights), and SegNet and RsNet
-without their `resize`. **Not supported:** `resize` by other than integer factors, and `attn`; the generator says so, and
-`net_src.py` with alto is the way for those.
+The general bilinear `resize` and `attn` came later that day, so every operation the lowering emits has a stream now. Ours on the
+card, bit-exact on 8 images, next to alto's times of 2026-12-06 (128 images; the power limiter's state then is not recorded):
+
+| model | input | us/image (1 core): alto | ours | images/s (4 cores): alto | ours |
+|---|---|---|---|---|---|
+| SegNet (a resize of 64 to 100) | 128 | 10821 | 572 | 276 | 1898 |
+| RsNet (five resizes) | 128 | 776 | 648 | 3739 | 4026 |
+| AttnNet (2 heads over 196 tokens) | 112 | 234 | 147 | 12579 | 17160 |
+
+At 224 pixels: SegNet 951, RsNet 961 and AttnNet (784 tokens) 664 us/image, bit-exact as well; alto's AttnNet does not fit L1 there
+without a smaller batch. One attention alone was bit-exact with heads of 64, 128 and 192 channels and 64 to 784 tokens.
+
+- **resize** is a pass over the columns and one over the rows, each to int8. The blend's weights come again after a period
+  (64 to 100: every 25 outputs), so a step computes up to 8 neighbouring outputs from up to 8 inputs with one set of weights, everywhere
+  that set comes again. The cuts are chosen by an estimate of the cycles.
+- **attn** runs a head and an image at a time: the keys go into the IMC as weights, transposed; the scores to L1 as fp16; one DPU
+  program a row turns them into int8 numerators and 1 / sum; the values go into the IMC for the last product. A scale below 2^-14 is
+  refused (fp16 would lose bits float18 keeps).
+
+Also bit-exact, not timed against alto: TinyNet, UNet, TinyDet, YOLOv8-like, ResNeXt-50 (random weights).
+
+When each copy starts and where each buffer is in L1 is planned by `scripts/uopgen/stream_plan.rb` ([uop-stream-plan.md](uop-stream-plan.md)),
+which knows nothing of the Metis.
 
 What the hardware does and the SDK does not say:
 
@@ -63,6 +83,7 @@ What the hardware does and the SDK does not say:
   has to be folded into its rows.
 - The IAU's registers live from one command to the next, so a sum too long for its memory is a loop between two short programs.
 - DPU opcode 9 is `min`.
+- `vtrsp_mode` 1 transposes 64 words by 64 bytes, but only on an ODR. The IFD that loads the IMC takes the bits and ignores them.
 
 `tests/uop/metis/test_metis_stream.rb` runs generated streams in an interpreter with these rules (`metis_sim.rb`) and compares every
 output with the IR evaluated directly. It has no notion of time, and its lookup table is only the same on both sides, not the

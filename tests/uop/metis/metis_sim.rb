@@ -22,9 +22,15 @@ class MetisSim
     (x.negative? ? 0x8000 : 0) | (e + 14) << 10 | (v - 1024)
   end
 
+  # neighbours first, as the DPU's adder tree
+  def self.tree(list)
+    list = list.each_slice(2).map { |x, y| M.rf18(x + y) } while list.size > 1
+    list[0]
+  end
+
   def self.lut(table, x)
-    i = (table[0, 16].count { |d| d <= x } - 1).clamp(0, 15)
-    M.rf18(M.rf18(x * M.rf18(table[16 + i])) + M.rf18(table[32 + i]))
+    i = table[0, 16].count { |d| M.rf18(d) <= x }
+    i < 16 ? M.rf18(M.rf18(x * M.rf18(table[16 + i])) + M.rf18(table[32 + i])) : 0.0
   end
 
   def initialize(kernel, input, consts)
@@ -96,7 +102,12 @@ class MetisSim
     list.each { |c| yield c }
   end
 
-  def words(target, c) = [].tap { |out| addresses(target, c) { |at| out << (at ? read(:l1, at, 64) : [c[:pad_val]].pack("c") * 64) } }
+  def words(target, c)
+    out = []
+    addresses(target, c) { |at| out << (at ? read(:l1, at, 64) : [c[:pad_val]].pack("c") * 64) }
+    raise "a read does not transpose" unless (c[:vtrsp_mode] || 0).zero?
+    out
+  end
 
   # Yields each word's address in L1, nil outside a dim. The last dim is not checked.
   def addresses(target, c)
@@ -123,7 +134,10 @@ class MetisSim
     side = @queue[:"#{k}_ifd_1"].flat_map { |c| words(:"#{k}_ifd_1", c) }
     @queue.delete(:"#{k}_ifd_1")
     out = compute(:"#{k}_dpu", sums, side)
-    drain(:"#{k}_odr") { |c| addresses(:"#{k}_odr", c) { |at| (w = out.shift || raise("no output")) && at && write(:l1, at, w) } }
+    drain(:"#{k}_odr") do |c|
+      out = out.each_slice(64).flat_map { |b| b.map(&:bytes).transpose.map { |l| l.pack("C*") } } if c[:vtrsp_mode] == 1 # 64 words by 64 bytes
+      addresses(:"#{k}_odr", c) { |at| (w = out.shift || raise("no output")) && at && write(:l1, at, w) }
+    end
     raise "left in the datapath: #{[sums, side, out].map(&:size)}" unless [sums, side, out].all?(&:empty?)
   end
 
@@ -188,6 +202,7 @@ class MetisSim
         src = i.values_at(:src0, :src1, :src2).compact.map do |s|
           case s
           when 0 then sums.shift.map { |v| M.rf18(v) }
+          when 1 then (sums.shift + sums.shift).pack("c*").unpack("S<*").map(&F16)
           when 17 then (side.shift + side.shift).unpack("S<*").map(&F16)
           when 18 then Array.new(4) { side.shift }.join.unpack("e*").map { |v| M.rf18(v) }
           else reg.fetch(s)
@@ -216,6 +231,9 @@ class MetisSim
     when :lut then a.map { |x| MetisSim.lut(b, x) }
     when :mul then a.zip(b).map { |x, y| M.rf18(x * y) }
     when :add then a.zip(b).map { |x, y| M.rf18(x + y) }
+    when :sub then a.zip(b).map { |x, y| M.rf18(x - y) }
+    when :max_reduce then [a.max] * 64
+    when :add_reduce then [MetisSim.tree(a)] * 64
     when :max then a.zip(b).map(&:max)
     when :min then a.zip(b).map(&:min)
     when :fma then a.zip(b, c).map { |x, y, z| M.rf18(M.rf18(x * y) + z) }
@@ -279,7 +297,36 @@ class MetisReference
         w = a["w"].data[(i % s * s + j % s) * 9, 9]
         Array.new(t.c) { |c| int8(M.rf18(M.rf18(9.times.sum { |k| w[k] * x[i / s + k / 3][j / s + k % 3][c] }) * M.rf18(a["m"]))) }
       end
+    when "attn"
+      q, k, v = [x, y, rest[0]].map { |m| m.flatten(1) }
+      heads = a["heads"]
+      rows = q.map { |row| heads.times.flat_map { |h| attend(a, *[row, k, v].zip([q, k, v]).map { |m, o| part(m, h, o[0].size / heads) }) } }
+      rows.each_slice(t.w).to_a
+    when "resize" # its columns to int8, then its rows
+      blend = ->(line, taps) { taps.map { |w| line[0].each_index.map { |c| int8(M.rf18(M.rf18(w.sum { |i, v| v * line[i][c] }) * M.rf18(1 / 127.0))) } } }
+      wide = x.map { |row| blend.(row, M::Lower.resize_matrix(row.size, t.w, a["align"])) }
+      wide.transpose.map { |column| blend.(column, M::Lower.resize_matrix(x.size, t.h, a["align"])) }.transpose
     else raise op.kind
+    end
+  end
+
+  def part(m, h, n) = m[0].is_a?(Array) ? m.map { |row| row[h * n, n] } : m[h * n, n]
+
+  # A query's output: nn.py's sdpa_np.
+  def attend(a, q, k, v)
+    r = M.method(:rf18)
+    chain = ->(luts, x) { r.(MetisSim.lut(luts[0].table.data, x) + MetisSim.lut(luts[1].table.data, x)) }
+    scores = k.map { |key| r.(r.(key.zip(q).sum { |i, j| i * j }) * r.(a["scale"])) }
+    scores += [-127.0] * (-scores.size % 64)
+    top = scores.max
+    e = scores.map { |s| chain.(a["exp_l"], r.(top - s)) }
+    sum = MetisSim.tree(e.each_slice(64).reduce { |s, w| s.zip(w).map { |i, j| r.(i + j) } })
+    inv = chain.(a["_inv_l"], sum)
+    inv = r.(inv * r.(2.0 - r.(sum * inv)))
+    p = e.map { |i| int8(r.(i * 127.0)) }
+    Array.new(v[0].size) do |c|
+      o = r.(r.(r.(v.each_index.sum { |i| p[i] * v[i][c] }) * r.(1 / 127.0)) * inv)
+      int8(r.(o * r.(a["out_scale"].is_a?(M::ND) ? a["out_scale"].data[c] : a["out_scale"])))
     end
   end
 
