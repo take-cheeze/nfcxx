@@ -1698,6 +1698,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       done = done_label(c);
       emit_ary_size(c, c.reg(a), c.reg(a), done, code == kMBytesize);
     }
+    if (code == kMUminus && word_layout() && g_value_bytes == 8 && g_pointer_bytes == 8) {
+      // -x of a small integer but the least (whose negation is no small integer): 2 - w on the tagged word
+      if (done.empty()) done = done_label(c);
+      const std::string w = load_word(c, c.reg(a)), is = word_is_int(c, w), ok = c.fresh(), r = c.fresh(), p = c.fresh();
+      c.line("(let " + ok + " bool (ne long " + w + " " + wconst(static_cast<long long>((static_cast<unsigned long long>(small_min()) << 1) | 1)) + "))");
+      c.line("(if " + is + " (then (if " + ok + " (then");
+      c.line("(let " + r + " long (wsub long " + wconst(2) + " " + w + "))");
+      c.line("(let " + p + " (ptr long) (offset " + c.reg(a) + " 0))");
+      c.line("(store long " + p + " " + r + ")");
+      c.line("(goto " + done + ")))))");
+    }
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
     if (!done.empty()) c.line("(label " + done + ")");
     if (code == kMJoin) emit_unwind_check(c);

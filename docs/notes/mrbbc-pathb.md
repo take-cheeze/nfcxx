@@ -1810,6 +1810,18 @@ The catalog's other entries, as mrbbc stands:
 [mrbbc-miura-survey.md](mrbbc-miura-survey.md) covers the rest of the author's work, including his blog series on the JIT
 and his ahead-of-time compiler mruby-meta-circular. It also has a plan for what mrbbc takes next.
 
+#### Small items a battle simulator's profile showed
+
+`tools/battlesim/rpg2k.rb` against its C++ twin (`tools/battlesim/README.md`):
+
+- `-x` of a small integer is `2 - w` on the tagged word, in place. The least small integer, whose negation is none, and any other
+  receiver take `mrbbc_send0` as before (`uminus_inline.rb`).
+- `Math` is a core constant (`CORE_CONSTS`) when its gem is in the build, so `Math.exp` reads it once at the start, not by name at
+  each call; and `mrbbc_math1` compares a function's first byte before the `strcmp` (`not_inline.rb`).
+- `mrbbc_setiv_ic` looked the variable's name up each time the variable was not set yet, once per variable in every `initialize`.
+  When the cell's class has the slot it is taken by the layout's symbol (`obj_ivar_add_at`; `ivar_first_set.rb`).
+- An Array that grows from empty starts with room for 8 items.
+
 #### Integer division inline
 
 `/` and `%` on two small integers run inline in the word layouts (`emit_binop_fast`). The code untags both operands,

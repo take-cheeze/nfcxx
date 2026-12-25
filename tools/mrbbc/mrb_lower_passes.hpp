@@ -2869,7 +2869,14 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
                                        "Float", "Hash", "Integer", "Kernel", "Module", "NameError", "NilClass",
                                        "NoMethodError", "Numeric", "Object", "Proc", "Range", "StandardError", "String",
                                        "Symbol", "TrueClass"};
-    for (const char *name : core) {
+    // Math too, when its gem is in the build (the runtime defines the module before the program starts)
+    std::vector<std::string> names(std::begin(core), std::end(core));
+    bool math = true;
+    if (sh.gems != nullptr) {
+      for (const std::string &h : sh.gems->hidden_classes()) math = math && h != "Math";
+    }
+    if (math) names.push_back("Math");
+    for (const std::string &name : names) {
       bool assigned = false;
       const std::string tail = std::string("::") + name;
       for (const std::string &full : sh.def_nonclass)
