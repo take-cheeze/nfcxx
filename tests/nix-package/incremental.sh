@@ -6,8 +6,8 @@ cd "$(dirname "$0")/../.."
 root=$PWD fail=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; [ -z "${2:-}" ] || tail -25 <<<"$2" | cut -c1-400; fail=1; }
-./nfcxx nix --version > /dev/null || exit 1
-N=$root/build/nfcnix
+if [ -n "${NIX:-}" ]; then N=$NIX; export NIX_CONFIG="${NIX_CONFIG:-}"$'\n''extra-experimental-features = nix-command flakes'
+else ./nfcxx nix --version > /dev/null || exit 1; N=$root/build/nfcnix; fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 have=; [ -z "${NFCXX_STORE_PATH:-}" ] || have="(f: p: { nfcxx = builtins.storePath \"$NFCXX_STORE_PATH\"; })"
 if [ -n "${NIXPKGS:-}" ]; then src="import $NIXPKGS { config = { }; overlays = [ (import $root/nix/overlay.nix) $have ]; }"
@@ -39,7 +39,7 @@ out=$(build first) && ok "a first build" || { bad "a first build" "$out"; exit 1
 says "... its units" "$(units "$out")" "/a/one.cpp /gen.cpp /main.cpp /three.c " "$out"
 grep -q 'nfcxx units: 4 taken, 2 compiled here' <<<"$out" && ok "... and what is left: a use of \$out, and of a header that a program of the build makes" || bad "... and what is left" "$out"
 grep -q "goes on from the plan's configured tree" <<<"$out" && ok "... configured once" || bad "... configured once" "$out"
-says "... its output" "$("$N" shell --impure --extra-experimental-features ca-derivations -f "$tmp/t.nix" first -c x 2>&1)" "1 2 3 7"
+says "... its output" "$("$N" shell --impure --extra-experimental-features ca-derivations -f "$tmp/t.nix" first -c x 2> "$tmp/err")" "1 2 3 7" "$(cat "$tmp/err")"
 # the two programs are the same but for their own store path
 [ -s "$(readlink "$tmp/plain")/bin/x" ] || bad "the program is there"
 norm() { sed "s/$(basename "$(readlink "$tmp/$1")" | cut -c1-32)/$(printf 'e%.0s' {1..32})/g" "$(readlink "$tmp/$1")/bin/x" | sha256sum; }
@@ -48,7 +48,7 @@ for t in "source|/three.c |1 2 3 7" "header|/a/one.cpp |5 2 3 7" "asked|/a/one.c
   IFS='|' read -r name want run <<<"$t"
   out=$(build "$name") || bad "a change: $name" "$out"
   says "a change: $name" "$(units "$out")" "$want" "$out"
-  says "... its output" "$("$N" shell --impure --extra-experimental-features ca-derivations -f "$tmp/t.nix" "$name" -c x 2>&1)" "$run"
+  says "... its output" "$("$N" shell --impure --extra-experimental-features ca-derivations -f "$tmp/t.nix" "$name" -c x 2> "$tmp/err")" "$run" "$(cat "$tmp/err")"
 done
 out=$(build gone) && bad "an error in a source" "$out" || { grep -q '#error' <<<"$out" && ok "an error in a source is the package's build's" || bad "an error in a source" "$out"; }
 exit $fail

@@ -10,7 +10,7 @@ pkgs.nfcxxIncremental { units = 128; } (pkgs.fmt.override { stdenv = pkgs.nfcxxS
 ```
 
 It needs the experimental feature `ca-derivations` (`--extra-experimental-features ca-derivations`, or `experimental-features` in nix.conf).
-Test: `tests/nix-package/incremental.sh`.
+Test: `tests/nix-package/incremental.sh`, with `nfcxx nix` or, by `NIX`, another Nix (2.18.1 and 2.34.6 pass).
 
 ## How it is done
 
