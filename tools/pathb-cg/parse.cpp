@@ -320,6 +320,7 @@ struct Parser {
     return r;
   }
   int8_t retnarrow = 0;
+  std::vector<Param> exts;   // the parameters that the function itself extends, from the temporary `type`
   void define(Ref r, uint8_t c, int32_t b, int32_t i) {
     Tmp &t = f.tmp[r];
     if (t.cls != None) {
@@ -386,6 +387,11 @@ struct Parser {
       else q.cls = cls(&q.type), q.narrow = narrow;
       lx.need('%');
       q.r = tmpref(lx.word());
+      if (q.narrow && m.opt.arch == A64 && !m.opt.apple) {   // AAPCS64: the bits above it are anything
+        exts.push_back(q);
+        q.r = f.newtmp(None);
+        exts.back().type = q.r;
+      }
       define(q.r, q.cls, 0, -1);
       f.params.push_back(q);
     }
@@ -1110,6 +1116,12 @@ struct Parser {
         if (b == lp) mode(b) = {EhTerm, -1};
         loc = 0;
         dirs = false;
+        for (Param &q : exts) {   // (at the function's first label)
+          op(Ext, W, q.type, 0, q.r);
+          f.blk[cur].ins.back().size = (uint8_t)std::abs(q.narrow);
+          f.blk[cur].ins.back().sign = q.narrow < 0;
+        }
+        exts.clear();
       } else {
         if (cur < 0 || f.blk[cur].jt != Jnone) lx.fail("a label expected");
         line();

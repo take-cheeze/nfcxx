@@ -252,9 +252,9 @@ module Qbe
   # The class of a value as it is passed or returned: s for a _Float16, else its own class.
   def abi_cls(t) = f16?(t) ? "s" : cls(t)
 
-  # The class of a parameter or an argument. Darwin's arm64 convention packs the ones on the stack: a byte or a halfword there
-  # takes its own size, so it has QBE's class of that size (the value is extended in a register, as everywhere).
-  def param_cls(t) = (darwin && aarch64 && t && PACKED[unqual(t)]) || cls(t)
+  # The class of a parameter, and of an argument for Darwin. On arm64 a byte or a halfword has the class of its size: Darwin packs the
+  # ones on the stack, and elsewhere (AAPCS64) the caller leaves anything in the bits above it, so the callee has to extend it.
+  def param_cls(t) = (aarch64 && t && PACKED[unqual(t)]) || cls(t)
 
   # The QBE class of a scalar type: w for 32-bit and narrower integers, l for 64-bit ones and pointers, s and d for
   # float and double.
