@@ -115,14 +115,16 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
 - `tile` makes loops over the tiles (`ir_omp_tiles`), which a loop directive, a `taskloop` or another `tile` before it takes; `unroll partial(N)` before a loop is a
   tile of one loop, and any other `unroll` leaves the loop as it is.
 - A template's variant is named in the body of each instance, as a hidden call with the function's parameters (`nfcxx_omp_name_variants`), so
-  `v<T>` is instantiated and means what it does there. A line with a function whose variant is not known is refused (`ir_omp_unvaried`).
+  `v<T>` is instantiated and means what it does there. An instance without a body, or with a parameter that has no name, gets its variant
+  after the instantiations (`nfcxx_omp_undefined_variants`). An explicit specialization has only the variants of its own lines. A line with a function whose variant is not known is refused (`ir_omp_unvaried`).
 - `begin declare variant`: when the selector cannot match, the tokens up to the end are left out. Else each function defined there gets a
   name of its own (`nfcxx_omp_between_lines`), and is a variant of the function with the old name and its type.
 - `dispatch` adds its construct to the selectors for its own call only, not for calls in the arguments; `novariants` and `nocontext` turn the
   choice or that off. `adjust_args` changes nothing on the host.
 - `[[omp::directive(D)]]` and `[[omp::sequence(...)]]` (C++, as GCC 13) are made pragmas in the lexer (`nfcxx_omp_attributes`): `get_token`
   reads a list of attributes that has one ahead, keeps the other attributes, and puts `#pragma omp D` on the token that follows. So they work
-  wherever a pragma works, not after the name in a declarator (refused, except `declare simd`, which has nothing to do).
+  wherever a pragma works, and `declare variant` also after the name in a declarator, where it belongs to that declaration alone
+  (`nfcxx_omp_declarator`; a template keeps it for its instances).
 - A line whose first word starts no directive of OpenMP is ignored with a warning, as with GCC (`nfcxx_omp_no_directive`).
 - `metadirective` is replaced by the directive it chooses in the front end (`nfcxx_omp_choose`). Selectors: `device={kind, arch}`,
   `isa` (x86: what gcc's macros, such as `__AVX2__`, say), `implementation={vendor}` (`gnu`), `construct={...}` (the constructs around the statement in its function, which the front end tracks
@@ -170,6 +172,9 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `tile` and `unroll` under a loop with `ordered(n)` or `inscan`, and `tile` of more loops than the `tile` under it makes over its tiles.
 - `novariants` and `nocontext` with something other than a number, in a file with variants.
 - A copy of an array of variable length whose elements are objects of a class.
+- A bit-field in `copyprivate`, in `lastprivate(conditional:)`, in a reduction with `task` or `inscan`, and in the clauses of `taskloop`, of `target`
+  and of task reductions. (GCC takes these.) In the other clauses its copy is a bit-field of the same width, as with GCC (`ir_omp_bits_ok`).
+- `declare variant` before an explicit instantiation (`template void f<1>();`).
 - `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
 
 ## GCC's own tests
@@ -181,10 +186,7 @@ Seven stop in Path B's bounds check, rightly: `doacross-1.c` to `-7.c` read past
 8). With that condition corrected they pass. No other one fails when it runs.
 
 Its compile-only tests (`gcc.dg/gomp`, `g++.dg/gomp`, `c-c++-common/gomp`) are 919 runs here, without those that check for an error. In December
-2026: 892 compile, 14 do not compile with GCC itself here, 13 do not compile on Path B: a directive after the name in a declarator
-(`attrs-10.C`), templates whose variant is only declared (`declare-variant-7.C`), `linear` of a bit-field (`pr95063.C`, `pr106492.C`), an implicit copy
-of what a constant reference means (`task-1.C`), `taskgroup allocate(align(128): x)` (`allocate-6.c`), a file that is only a line with an unknown directive
-(`pragma-omp-unknown.c`), and four that have nothing to do with OpenMP. The functions that the objects call are the same as in GCC's, but for
+2026: 905 compile, and the other 14 do not compile with GCC itself here. The functions that the objects call are the same as in GCC's, but for
 what inlining and vector clones change.
 
 ## Tests

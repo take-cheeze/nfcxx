@@ -112,9 +112,16 @@ edit.call("preproc.c", [
 # `[[omp::directive(...)]]` is a pragma on the token after it, and `__has_attribute` knows it
 edit.call("lexical.c", [
   [%(#include "ms_metadata.h"\n), %(#include "ms_metadata.h"\n#define NFCXX_OMP_LEXER 1\n#{inc}), 1],
-  [/(?<=\n)return_curr_token:\n(?=  return curr_token;\n)/,
-   "return_curr_token:\n  if (curr_token == tok_lbracket && !gotten_from_cache && nfcxx_openmp_on() && !C_mode() && !nfcxx_omp_attributes_busy && !fetch_pp_tokens &&\n" \
-   "      !in_preprocessing_directive && !fetching_tokens_from_insert_string()) return nfcxx_omp_attributes();\n", 1]], patched: false)
+  # (before a template's tokens are recorded: they have the pragma, not the attribute)
+  ["  curr_token = ctoken;\n  if (curr_lexical_state_stack_entry->cache_tokens &&\n",
+   "  curr_token = ctoken;\n" \
+   "  if (curr_token == tok_lbracket && !gotten_from_cache && nfcxx_openmp_on() && !C_mode() && !nfcxx_omp_attributes_busy && !fetch_pp_tokens &&\n" \
+   "      !in_preprocessing_directive && !fetching_tokens_from_insert_string()) {\n" \
+   "    a_boolean suspended = curr_lexical_state_stack_entry->suspend_caching_tokens;\n" \
+   "    curr_lexical_state_stack_entry->suspend_caching_tokens = TRUE;\n" \
+   "    (void)nfcxx_omp_attributes();\n" \
+   "    curr_lexical_state_stack_entry->suspend_caching_tokens = suspended;\n  }\n" \
+   "  if (curr_lexical_state_stack_entry->cache_tokens &&\n", 1]], patched: false)
 edit.call("macro.c", [
   # gcc has __has_cpp_attribute in C too
   ["  if (C_dialect == C_dialect_cplusplus &&\n      define_portable_feature_test_macros) {\n    has_cpp_attribute_symbol",
@@ -145,6 +152,75 @@ edit.call("macro.c", [
   ["      if (attribute_name != NULL &&\n          attribute_is_supported(attribute_name, namespace_name,\n",
    "      if (attribute_name != NULL && nfcxx_omp_has_attribute(namespace_name, attribute_name, C_mode())) {\n        value = \"1\";\n" \
    "      } else if (attribute_name != NULL &&\n          attribute_is_supported(attribute_name, namespace_name,\n", 1]], patched: false)
+# GNU C and C++: `__extension__` more than once, arithmetic on void pointers in C++, `int += pointer` in C, and the parameters of C that are
+# declared before the list (`int f(int n; int a[n], int n)`). A bound that needs one of those is dropped where it means nothing (the first
+# of the parameter), and is an unknown name elsewhere.
+edit.call("expr.c", [
+  ["          if (gcc_mode && (is_void_type(type_pointed_to(operand->type)) ||\n",
+   "          if ((gcc_mode || gpp_version_is(>=40400)) && (is_void_type(type_pointed_to(operand->type)) ||\n", 1],
+  ["          if (gcc_mode && (is_void_type(type_pointed_to(operand.type)) ||\n",
+   "          if ((gcc_mode || gpp_version_is(>=40400)) && (is_void_type(type_pointed_to(operand.type)) ||\n", 1],
+  ["  if (curr_token == tok_extension) {\n    /* Ignore the GNU __extension__ annotation. */\n    (void)get_token();\n",
+   "  if (curr_token == tok_extension) {\n    /* Ignore the GNU __extension__ annotation. */\n    while (get_token() == tok_extension) ;\n", 1],
+  ["        case tok_plus_assign:\n          if (!C_mode() &&\n",
+   "        case tok_plus_assign:\n          if (C_mode() && gcc_mode && is_integral_type(operand_1->type) && is_pointer_type(operand_2.type) &&\n" \
+   "              !is_vla_type(type_pointed_to(operand_2.type))) {\n" \
+   "            if (!is_bool_type(operand_1->type))\n" \
+   "              expr_pos_ty2_diagnostic(es_warning, ec_incompatible_assignment_operands, &operand_2.position, operand_2.type, operand_1->type);\n" \
+   "            if (is_void_type(type_pointed_to(operand_2.type)) || is_function_type(type_pointed_to(operand_2.type)) ||\n" \
+   "                check_object_pointer_operand(&operand_2, type_not_arithmetic_or_pointer_code())) pointer_add_sub = TRUE;\n" \
+   "            break;\n          }  /* if */\n" \
+   "          if (!C_mode() &&\n", 1],
+  ["          if (is_bool_type(operation_type)) operation_type = operand_2.type;\n",
+   "          if (!is_pointer_type(operation_type)) operation_type = operand_2.type;\n", 1]], patched: false)
+edit.call("declarator.c", [
+  ["      lparen_pos = pos_curr_token;\n      /* Advance past the left parenthesis. */\n",
+   "      lparen_pos = pos_curr_token;\n      nfcxx_omp_declarator();\n      /* Advance past the left parenthesis. */\n", 1],
+  ["  an_attribute_ptr  attributes = scan_attributes(al_declarator_id);\n",
+   "  nfcxx_omp_declarator();\n  an_attribute_ptr  attributes = scan_attributes(al_declarator_id);\n", 1],
+  # (a name that was looked past has them already)
+  [/(?<=^    curr_construct_end_position = end_pos_curr_token;\n#endif \/\* EXTRA_SOURCE_POSITIONS_IN_IL \*\/\n)(?=    \(void\)get_token\(\);\n  \} else \{\n    if \(!\(input_flags & DI_IS_FRIEND_DECL\)\))/, "    nfcxx_omp_declarator();\n", 1],
+  [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n\nBEGIN_EDG_NAMESPACE\nvoid nfcxx_omp_declarator(void);\nEND_EDG_NAMESPACE\n), 1],
+  ["        } else {\n          done = !loop_token(tok_comma);\n        }  /* if */\n        remove_stop_token(tok_comma);\n        /* If this was actually a pack",
+   "        } else {\n          done = !loop_token(tok_comma);\n        }  /* if */\n        remove_stop_token(tok_comma);\n" \
+   "        if (done && curr_token == tok_semicolon && C_mode() && gnu_mode) {\n" \
+   "          nfcxx_forward_params(func_info->param_id_list);\n" \
+   "          pop_scope();\n" \
+   "          (void)push_scope((a_scope_kind)sck_func_prototype, NO_SCOPE_NUMBER, *new_type_ptr, (a_routine_ptr)NULL);\n" \
+   "          scope_stack_top().decl_parse_state = state;\n" \
+   "          func_info->scope_number = scope_stack[depth_scope_stack].number;\n" \
+   "          func_info->param_id_list = NULL;\n          extra_info->param_type_list = NULL;\n" \
+   "          last_param_id = NULL;\n          last_param_type = NULL;\n          param_number = 0;\n" \
+   "          any_variadic_params = begin_potential_pack_expansion_context(&pesep);\n          done = FALSE;\n          continue;\n        }\n" \
+   "        /* If this was actually a pack", 1],
+  ["static a_boolean is_prototyped_parameter_list_start(void)\n",
+   "/* The current token is the `;` after parameters that GNU C lets a list declare in advance. They are declared again in the list: only the\n" \
+   "   bounds of arrays can need them before. */\n" \
+   "static void nfcxx_forward_params(a_param_id_ptr ids)\n{\n" \
+   "  a_token_cache rest, kept;\n  a_param_id_ptr p;\n  int depth = 0;\n  size_t i, n, k;\n" \
+   "  (void)get_token();\n" \
+   "  while (curr_token != tok_end_of_source && !(depth == 0 && (curr_token == tok_rparen || curr_token == tok_semicolon))) {\n" \
+   "    if (curr_token == tok_lparen || curr_token == tok_lbracket || curr_token == tok_lbrace) depth++;\n" \
+   "    else if (curr_token == tok_rparen || curr_token == tok_rbracket || curr_token == tok_rbrace) depth--;\n" \
+   "    cache_curr_token(&rest);\n    (void)get_token();\n  }\n" \
+   "  n = rest.length();\n" \
+   "  for (i = 0, depth = 0; i < n; i++) {\n" \
+   "    a_token_kind t = rest[i]->get_kind();\n    a_boolean uses = FALSE;\n" \
+   "    if (t == tok_lbracket && depth == 0 && i > 0 && rest[i - 1]->is_identifier()) {\n" \
+   "      int d = 0;\n" \
+   "      for (k = i; k < n; k++) {\n" \
+   "        a_token_kind u = rest[k]->get_kind();\n" \
+   "        if (u == tok_lbracket || u == tok_lparen) d++;\n" \
+   "        else if ((u == tok_rbracket || u == tok_rparen) && --d == 0) break;\n" \
+   "        if (rest[k]->is_identifier())\n" \
+   "          for (p = ids; p != NULL; p = p->next) if (p->symbol != NULL && rest[k]->get_symbol_locator()->symbol_header == p->symbol->header) uses = TRUE;\n" \
+   "      }\n" \
+   "      if (uses && k < n) { kept.append_token(rest[i]); kept.append_token(rest[k]); i = k; continue; }\n" \
+   "    }\n" \
+   "    if (t == tok_lparen) depth++; else if (t == tok_rparen) depth--;\n" \
+   "    kept.append_token(rest[i]);\n  }\n" \
+   "  rescan_cached_tokens(&kept);\n}\n\n" \
+   "static a_boolean is_prototyped_parameter_list_start(void)\n", 1]], patched: false)
 edit.call("pragma.c", [
   [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_PRAGMAS 1\n#{inc}), 1],
   # `declare reduction` becomes functions, declared where it stands
@@ -184,6 +260,9 @@ edit.call("decls.c", [
   [%(#include "ms_attrib.h"\n), %(#include "ms_attrib.h"\n#define NFCXX_OMP_LISTS 1\n#{inc}), 1],
   ["  while ((curr_token != tok_end_of_source &&\n          (is_top_level || curr_token != tok_rbrace)) ||\n",
    "  while (nfcxx_omp_at_end(), (curr_token != tok_end_of_source &&\n          (is_top_level || curr_token != tok_rbrace)) ||\n", 1],
+  ["  if (curr_token == tok_end_of_source) {\n    /* Empty translation unit -- okay in C++ mode. */\n",
+   "  nfcxx_omp_at_end();\n  if (curr_token == tok_end_of_source) {\n    /* Empty translation unit -- okay in C++ mode. */\n", 1],
+  ["  if (!dps->marked_as_gnu_extension && curr_token == tok_extension) {\n", "  while (curr_token == tok_extension) {\n", 1],
   ["  } else {\n    scan_namespace_declaration_list(/*is_top_level=*/TRUE);\n",
    "  } else {\n    if (nfcxx_openmp_on() && !C_mode())\n" \
    "      insert_string_into_token_stream(nfcxx_omp_prelude(cpp11_mode), /*insert_after=*/FALSE, /*p_expand_macros=*/FALSE,\n" \
@@ -238,7 +317,20 @@ edit.call("class_decl.c", [
    "a_type_ptr make_va_list_tag_type(void)\n", 1],
   ["}  /* make_va_list_tag_type */\n", "}  /* make_va_list_tag_type */\n#undef target_is_arm_based\n#undef target_is_x86_based\n", 1]], patched: true)
 edit.call("templates.c", [
-  [%(#include "layout.h"\n), %(#include "layout.h"\n#{inc}), 1],
+  [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_TEMPLATES 1\n#{inc}\nBEGIN_EDG_NAMESPACE\n) +
+   "void nfcxx_omp_declarator(void);\nvoid nfcxx_omp_template_held(a_pending_pragma_list **bound);\nvoid nfcxx_omp_cannot_bind(int keep);\nEND_EDG_NAMESPACE\n", 1],
+  # `declare variant` as an attribute after `template <...>` or after the declarator's name
+  ["  state->is_template_rescan = !is_initial_decl;\n  state->prefix_attributes = scan_attributes(al_prefix);\n",
+   "  state->is_template_rescan = !is_initial_decl;\n  nfcxx_omp_declarator();\n  state->prefix_attributes = scan_attributes(al_prefix);\n", 1],
+  ["  /* Issue a diagnostic if there are any unapplied pragmas at this point. */\n  cannot_bind_to_curr_construct();\n",
+   "  /* Issue a diagnostic if there are any unapplied pragmas at this point. */\n  nfcxx_omp_cannot_bind(1);\n", 1],
+  ["  /* Pragmas cannot bind to explicit instantiations. */\n  cannot_bind_to_curr_construct();\n",
+   "  /* Pragmas cannot bind to explicit instantiations. */\n  nfcxx_omp_cannot_bind(0);\n", 1],
+  ["    a_boolean	saved_pragmas = FALSE;\n",
+   "    a_boolean	saved_pragmas = FALSE;\n    nfcxx_omp_template_held(&decl_state->pragmas_bound_to_template);\n", 1],
+  ["      template_and_inline_entity_wrapup_for_trans_unit(/*do_inline=*/TRUE);\n",
+   "      template_and_inline_entity_wrapup_for_trans_unit(/*do_inline=*/TRUE);\n" \
+   "      if (nfcxx_omp_undefined_variants()) additional_instantiation_wrapup_required = tup->additional_instantiation_wrapup_required = TRUE;\n", 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
 # `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
@@ -310,9 +402,12 @@ edit.call("scope_stk.c", [
    "            pos_sy_error(ec_never_defined, &sym->decl_position, sym);\n" \
    "          if (tip != NULL && !tip->explicit_instantiation) {\n            an_error_severity severity = es_discretionary_error;\n", 1]], patched: true)
 # the size of a variable-length array around it is found when the function around it is lowered, which is after the nested one
+# `int += pointer` in C (above), as `bool += pointer` in C++
+edit.call("il.c", [["    if (is_bool_type(operation_type)) operation_type = op2_type;\n",
+                    "    if (!is_pointer_type(operation_type) && is_pointer_type(op2_type)) operation_type = op2_type;\n", 1]], patched: false)
 edit.call("il.c", [["  check_assertion_str(vlap != NULL, \"find_vla_dimension: not found\");\n",
                     "  if (vlap == NULL && C_mode() && gnu_mode) pos_catastrophe(ec_ref_to_nested_function_var, &error_position);\n" \
-                    "  check_assertion_str(vlap != NULL, \"find_vla_dimension: not found\");\n", 1]])
+                    "  check_assertion_str(vlap != NULL, \"find_vla_dimension: not found\");\n", 1]], patched: true)
 # GCC's integer _Complex types (be/nfcxx_cint.h): more kinds of parts for a complex type
 cint = %(#include "nfcxx_cint.h"\n)
 kinds = %w[char schar uchar short ushort int uint long ulong llong ullong].map { |k| "  fk_ci_#{k},\n" }.join
@@ -505,6 +600,8 @@ edit.call("lower_name.c", [
    "    *real = nfcxx_cint_part(con->variant.aggregate.first_constant);\n    *imag = nfcxx_cint_part(con->variant.aggregate.last_constant);\n", 1]])
 edit.call("lower_c99.c", [
   [%(#include "exprutil.h"\n), %(#include "exprutil.h"\n#{cint}), 1],
+  ["      if (vla_enabled && is_vla_type(type_pointed_to(expr->type))) {\n", # `int += pointer`
+   "      if (vla_enabled && is_pointer_type(expr->type) && is_vla_type(type_pointed_to(expr->type))) {\n", 1],
   ["/* Pointers to lowered versions of complex types, once allocated. */\n",
    "static a_boolean nfcxx_cint_lower(an_expr_node_ptr expr);\nstatic a_type_ptr nfcxx_cint_types[NFCXX_CINT_KINDS];\n" \
    "static a_const_char *const nfcxx_cint_names[NFCXX_CINT_KINDS] = {\n" \

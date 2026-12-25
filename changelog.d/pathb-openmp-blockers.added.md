@@ -1,0 +1,1 @@
+- Path B's OpenMP takes bit-fields in data clauses, `declare variant` as an attribute after the name in a declarator, variants of templates that are only declared, and `allocate` with an alignment on `taskgroup`; all of GCC's compile-only OpenMP tests that GCC itself builds now build.
