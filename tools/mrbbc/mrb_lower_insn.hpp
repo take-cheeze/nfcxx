@@ -732,8 +732,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       }
       return lbl(target);
     };
-    // CMP_DIRECT: a comparison and its jump, its operands loaded just for it. Not where the straight-line state of another plan may hold an operand (an unboxed Float, a character), nor over
-    // a clear or an escape another plan has inside.
+    // CMP_DIRECT: a comparison and its jump, its operands loaded just for it. Not where the straight-line state of another plan
+    // may hold an operand (an unboxed Float, a character), nor over a clear or an escape another plan has inside.
     c.ints_done = cmpd.at.jump != 0 && idx == cmpd.at.cmp;
     if (cmpd.at.jump == 0 && icnd.jump <= idx && idx >= lit_run_end && idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc &&
         !vrest.on && unboxed.empty() && flt_local.empty() && chr.op == ChrSite::kNone && opnd.op == AryOperand::kNone &&
