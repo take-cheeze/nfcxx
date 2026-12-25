@@ -251,7 +251,7 @@ struct Parser {
     lx.p++;
     k.sym = m.sym(lx.name());
     if (m.opt.words()) {
-      if (k.thread && !m.opt.csky) throw Refuse{"thread-local symbols"};
+      if (k.thread && !m.opt.emutls()) throw Refuse{"thread-local symbols"};
       k.ext = false;   // (the linker has it)
     }
     if (k.thread && m.opt.apple) return tlv(k.sym);
@@ -388,6 +388,7 @@ struct Parser {
     if (m.opt.words()) {
       int n = c == L || c == D ? 8 : 4;
       Ref p = read(W, ap, 4);
+      if (m.opt.mips && n == 8) p = op(And, W, op(Add, W, p, f.number(7)), f.number(-8));   // (the EABI aligns them)
       write(op(Add, W, p, f.number(n)), ap, 4);
       read(c, p, n, to);
       return;
@@ -996,7 +997,7 @@ void emit_data(std::string_view text, std::string &o, const Options &opt) {
     lx.need('$');
     std::string_view name = lx.name();
     // csky: emulated thread-local storage: the variable is its first value, __emutls_t.NAME, and what says so, __emutls_v.NAME
-    const bool emulated = thread && opt.csky, shown = exported;
+    const bool emulated = thread && opt.emutls(), shown = exported;
     std::string own(name), first, control;
     if (emulated) {
       auto with = [&](const char *s) { return own[0] == '"' ? "\"" + (s + own.substr(1)) : s + own; };

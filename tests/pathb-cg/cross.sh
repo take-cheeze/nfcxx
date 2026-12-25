@@ -6,11 +6,13 @@
 # amd64_win is Windows: on x86-64 Linux with MinGW-w64's gcc (win-cc.rb) and Wine (win-run.sh).
 # i386 and i386_regparm3 are 32-bit x86: on x86-64 Linux with gcc -m32, which needs no 32-bit C library (ia32-cc.rb).
 # csky and csky_fpu are C-SKY's CK803: on Linux with CSKY_CC, a csky-elf-gcc, and CSKY_QEMU, XuanTie's qemu-cskyv2 (csky-cc.rb).
-#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
+# mips_psp is the PSP's Allegrex: on x86-64 Linux with PSP_CC, pspdev's psp-gcc (psp-cc.rb), and PSP_EMU, PPSSPP's ppsspp-headless (psp-run.sh).
+# QBE has no such target: the random functions' results have to be those of the same functions with addresses of class l on this machine.
+#   tests/pathb-cg/cross.sh arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu|mips_psp   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
 arch=${1:-arm64}
-case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu" >&2; exit 2 ;; esac
+case $arch in arm64) cpu=aarch64 ;; rv64) cpu=riscv64 ;; arm64_apple) cpu=aarch64 ;; amd64_win | i386 | i386_regparm3) cpu=x86_64 ;; csky*) cpu=csky ;; mips_psp) cpu=x86_64 ;; *) echo "usage: $0 arm64|rv64|arm64_apple|amd64_win|i386|i386_regparm3|csky|csky_fpu|mips_psp" >&2; exit 2 ;; esac
 cxx=-lstdc++
 skip() {   # (PATHB_CG_REQUIRE=1: that is a failure)
   echo "pathb-cg $arch: skipped ($1)"; [ "${PATHB_CG_REQUIRE:-0}" = 0 ]; exit
@@ -33,6 +35,9 @@ case "$(uname -sm) $arch" in
     # (its gcc has multiplications for ck803ef that qemu has not: the C is for a ck803)
     if [ "$arch" = csky ]; then run="$CSKY_QEMU -cpu ck803"; else cc="$cc -Wa,-mcpu=ck803ef"; run="$CSKY_QEMU -cpu ck803ef"; fi
     command -v "${CSKY_CC%% *}" > /dev/null || skip "no ${CSKY_CC%% *}" ;;
+  "Linux x86_64 mips_psp")
+    cc="ruby tests/pathb-cg/psp-cc.rb"; run=tests/pathb-cg/psp-run.sh; export PSP_CC=${PSP_CC:-psp-gcc} PSP_EMU=${PSP_EMU:-ppsspp-headless}
+    command -v "${PSP_CC%% *}" > /dev/null && command -v "$PSP_EMU" > /dev/null || skip "no ${PSP_CC%% *} or $PSP_EMU" ;;
   "Linux $cpu $arch") cc=cc; run= ;;
   "Linux x86_64 $arch") cc="$cpu-linux-gnu-gcc -static"; run=qemu-$cpu ;;
   *) skip "needs Linux on $cpu or x86-64" ;;
@@ -76,6 +81,15 @@ fuzz() {
   local p=$work/f$1 opt
   case $(($1 % 8)) in 1) opt="-G strong" ;; 3) opt="-G all" ;; 5) opt=-n ;; 7) opt=-F ;; *) opt= ;; esac
   ruby tests/pathb-cg/fuzz.rb "$1" 8 "$p" "$arch" || { echo "FAIL seed $1"; return; }
+  if [ "$arch" = mips_psp ]; then   # (the reference is this machine's code for PREFIX.ref.il)
+    $cg -o "$p.x.s" "$p.il" && $cc -w -o "$p.x" "$p.c" "$p.x.s" &&
+      NFCXX_PATHB_CG= ${cg%% *} --qbe="$repo/build/qbe/qbe" -o "$p.q.s" "$p.ref.il" && cc -w -o "$p.q" "$p.c" "$p.q.s" -lm || { echo "FAIL seed $1"; return; }
+    timeout 60 "$p.q" > "$p.qo"; echo "status $?" >> "$p.qo"
+    timeout 60 $run "$p.x" > "$p.xo"; echo "status $?" >> "$p.xo"
+    if cmp -s "$p.qo" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.qo" "$p.xo" | head -6; fi
+    rm -f "$p".*
+    return
+  fi
   if ! { $qbe -o "$p.q.s" "$p.il"; } 2> "$p.err"; then   # (rv64's emitter: no moves between spill slots, or of a constant to one, ...)
     if grep -q "\(rv64\|csky\)/emit.c:.*\(dying\|failed\)" "$p.err"; then echo "none seed $1"; else echo "FAIL seed $1"; cat "$p.err"; fi
     rm -f "$p".*
@@ -104,6 +118,13 @@ case $arch in csky*)
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e '/\[skip\]$/d' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
   result "QBE's tests" "$work/ssa" ;;
+mips_psp)   # (those of QBE's tests that take no 64-bit address, as tools/test-csky.sh has them)
+  top="abi7 cmp1 copy cup double eucl flagsink fold1 fpcnv gvn1 gvn2 isel1 isel2 isel3 ivsr-down ivsr-giveup ivsr-outside ivsr-wadd jthread-and ldhoist loadfwd-const loop mandel max philv prime rega1 rotate spill1 vec-slp"
+  # (csky/abi.ssa is of csky's layouts; eh.ssa has a driver in C++, below)
+  { ls "$repo"/3rd/qbe/test/csky/*.ssa "$repo"/tests/pathb-cg/psp/*.ssa 2> /dev/null | grep -v '/csky/\(abi\|eh\).ssa'; for n in abi extern long mem ops; do echo "$repo/3rd/qbe/test/i386/$n.ssa"; done
+    for n in $top; do echo "$repo/3rd/qbe/test/$n.ssa"; done; } |
+    xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
+  cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests" "$work/ssa" ;;
 i386*)   # (QBE's tests of it have a runner of their own, for both conventions)
   { echo "#!/bin/sh"; echo "exec ${cg% -t * --qbe=*} --qbe=$repo/build/qbe/qbe \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
   bin=$work/cg timeout 300 sh 3rd/qbe/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
@@ -131,9 +152,13 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   # the stack guard stops a function whose array overflows
   printf 'export function w $smash(l %%n) {\n@s\n\t%%a =l alloc8 24\n@l\n\t%%i =l phi @s 0, @l %%j\n\t%%p =l add %%a, %%i\n\tstoreb 65, %%p\n\t%%j =l add %%i, 1\n\t%%c =w cultl %%j, %%n\n\tjnz %%c, @l, @e\n@e\n\t%%r =w loadub %%a\n\tret %%r\n}\n' > "$work/g.il"
   printf '#include <stdlib.h>\nint smash(long);\nint main(int c, char **v) { return smash(atoi(v[1])) != 65; }\n' > "$work/g.c"
-  [ "$arch" = arm64_apple ] || [ "$cpu" = x86_64 ] || [ "$cpu" = csky ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O, PE, i386 and csky)
+  [ "$arch" = arm64_apple ] || [ "$cpu" = x86_64 ] || [ "$cpu" = csky ] || [ "$arch" = mips_psp ] || for o in "-G strong" "-G all"; do   # (as QBE: none for Mach-O, PE, i386 and csky)
     $cg $o -o "$work/g.s" "$work/g.il" && $cc -o "$work/g" "$work/g.c" "$work/g.s" && $run "$work/g" 24 && ($run "$work/g" 32) 2>&1 | grep -q smashing && echo "ok $o" || echo "FAIL $o"
   done
+  if [ "$arch" = mips_psp ]; then   # exceptions of psp-g++'s code, caught and passed on by landing pads
+    $cg -o "$work/eh.s" 3rd/qbe/test/csky/eh.ssa && $cc -w -Os -o "$work/eh" 3rd/qbe/tools/csky/eh-driver.cpp "$work/eh.s" && $run "$work/eh" > "$work/eh.out" &&
+      cmp -s "$work/eh.out" 3rd/qbe/tools/csky/eh.out && echo "ok landing pads" || echo "FAIL landing pads"
+  fi
 } > "$work/more" 2>&1; result "jump tables and the stack guard" "$work/more"
 if [ "$arch" = arm64_apple ] && [ -x build/pathb/cmake/bin/cpfe ]; then
   # the emitter's part of the calling convention, against clang

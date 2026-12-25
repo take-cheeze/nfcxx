@@ -7,8 +7,8 @@
 # call each, and the C program says which of them do not agree. The IL's functions move the stack pointer (a dynamic alloc) as well.
 # For arm64_apple also of bytes and halfwords, whose values are not extended: its callers do that; and structures aligned on 16 bytes.
 # For i386 and i386_regparm3 also of bytes and halfwords (which nobody extends in a result of gcc's), without floats, and without longs in structures (which C aligns on 4 there).
-# For csky and csky_fpu also of bytes and halfwords, which whoever passes or returns them extends.
-#   abi.rb SEED COUNT PREFIX [arm64_apple|i386|i386_regparm3|csky|csky_fpu]
+# For csky, csky_fpu and mips_psp also of bytes and halfwords, which whoever passes or returns them extends.
+#   abi.rb SEED COUNT PREFIX [arm64_apple|i386|i386_regparm3|csky|csky_fpu|mips_psp]
 class Abi
   FIELDS = { "b" => ["signed char", 1], "h" => ["short", 2], "w" => ["int", 4], "l" => ["long", 8], "s" => ["float", 4],
              "d" => ["double", 8] }.freeze
@@ -147,5 +147,5 @@ end
 
 if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
-  Abi.new(seed.to_i, count.to_i, arch == "arm64_apple", arch.to_s.start_with?("i386"), arch.to_s.start_with?("csky")).write(prefix)
+  Abi.new(seed.to_i, count.to_i, arch == "arm64_apple", arch.to_s.start_with?("i386"), arch.to_s.start_with?("csky", "mips")).write(prefix)
 end

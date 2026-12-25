@@ -9,6 +9,8 @@
 # arm64: without tables of jumps, which QBE has for x86-64 only. rv64: also without landing pads, which QBE has not for it, and
 # without floats as unsigned numbers that these cannot hold, as arm64. i386, i386_regparm3: addresses are words, and there are no floats (QBE has
 # none for them), nor landing pads. csky, csky_fpu: addresses are words, and there are no landing pads (tests/csky has them).
+# mips_psp: as csky, and PREFIX.ref.il has the same functions with addresses of class l, for a 64-bit machine: QBE has no such target to
+# compare with.
 class Fuzz
   INTS = [0, 1, -1, 2, 3, 5, 7, 8, 9, 10, 12, 16, 24, 31, 32, 63, 64, 100, 127, 128, 255, 256, 1000, 4095, 65_535, 65_536,
           1_000_003, 2**31 - 1, -2**31, -7, -128, -10].freeze
@@ -17,16 +19,20 @@ class Fuzz
   DIVISORS = [2, 3, 4, 5, 7, 8, 10, 16, 25, 100, 125, 641, 1000, 1024, 86_400, 1_000_000_007].freeze
   INT_COMPARES = %w[eq ne sge sgt sle slt uge ugt ule ult].freeze
   FP_COMPARES = %w[eq ne ge gt le lt o uo].freeze
+  PTR = "\u0001"       # mips_psp: the class of an address, which is written twice (w, and l in PREFIX.ref.il)
+  PTR_EXT = "\u0002"   # and what a word is extended from to be one
   PARAMS = [%w[%a w], %w[%b l], %w[%c d], %w[%d s], %w[%e w], %w[%g l]].freeze
 
   def initialize(random, number, arch)
     @r = random
     @x86 = arch.nil?
     @ia32 = arch.to_s.start_with?("i386")
-    @csky = arch.to_s.start_with?("csky")
+    @mips = arch.to_s.start_with?("mips")
+    @csky = arch.to_s.start_with?("csky") || @mips
     @words = @ia32 || @csky
     @pads = arch != "rv64" && !@words
-    @p = @words ? "w" : "l"   # the class of an address
+    @p = @mips ? PTR : @words ? "w" : "l"   # the class of an address
+    @ext = @mips ? PTR_EXT : @words ? "h" : "w"   # what extends a small number to one
     @params = PARAMS.map { |v, c| [v, flat(c)] }
     @n = number
     @lines = []
@@ -66,23 +72,28 @@ class Fuzz
     return let(@p, "add #{base}, #{@r.rand(30) * 8}") if k < 0.4
 
     if k < 0.7
-      index = let(@p, "and #{val(env, @p)}, 31")
+      index = @mips ? let(@p, "extu#{@ext} #{let("w", "and #{val(env, "w")}, 31")}") : let(@p, "and #{val(env, @p)}, 31")
       return let(@p, "add #{base}, #{let(@p, @r.rand < 0.5 ? "mul #{index}, 8" : "shl #{index}, 3")}")
     end
-    index = let(@p, "ext#{pick(%w[s u])}#{@words ? "h" : "w"} #{let("w", "and #{val(env, "w")}, 15")}")
+    index = let(@p, "ext#{pick(%w[s u])}#{@ext} #{let("w", "and #{val(env, "w")}, 15")}")
     let(@p, "add #{let(@p, "add #{let(@p, "mul #{index}, 8")}, #{@r.rand(16) * 8}")}, #{base}")
   end
 
   def float(env, cls)
-    case @r.rand
-    when 0...0.5 then let(cls, "#{pick(%w[add sub mul add])} #{val(env, cls)}, #{val(env, cls)}")
-    when 0.5...0.6 then let(cls, "sub #{cls}_0, #{val(env, cls)}")
-    when 0.6...0.75 then let(cls, "#{pick(%w[swtof uwtof])} #{val(env, "w")}")
-    when 0.75...0.8 then let(cls, "#{pick(%w[sltof ultof])} #{val(env, "l")}")
-    when 0.8...0.9 then let(cls, cls == "d" ? "exts #{val(env, "s")}" : "truncd #{val(env, "d")}")
-    else let(cls, "load#{cls} #{address(env)}")
-    end
+    v =
+      case @r.rand
+      when 0...0.5 then let(cls, "#{pick(%w[add sub mul add])} #{val(env, cls)}, #{val(env, cls)}")
+      when 0.5...0.6 then let(cls, "sub #{cls}_0, #{val(env, cls)}")
+      when 0.6...0.75 then let(cls, "#{pick(%w[swtof uwtof])} #{val(env, "w")}")
+      when 0.75...0.8 then let(cls, "#{pick(%w[sltof ultof])} #{val(env, "l")}")
+      when 0.8...0.9 then let(cls, cls == "d" ? "exts #{val(env, "s")}" : "truncd #{val(env, "d")}")
+      else let(cls, "load#{cls} #{address(env)}")
+      end
+    finite(v, cls)
   end
+
+  # mips_psp: the reference is another machine's, whose NaN has other bits: a float that is not finite becomes 0 (the driver's fin)
+  def finite(v, cls) = @mips && %w[s d].include?(cls) ? let(cls, "call $fin#{cls}(#{cls} #{v})") : v
 
   def division(env, cls)
     op = pick(%w[div rem udiv urem])
@@ -94,7 +105,7 @@ class Fuzz
 
   # memory that is allocated here, of a size that is known or not: a value goes through its end
   def allocation(env)
-    size = @r.rand < 0.5 ? @r.rand(1..12) * 8 : let(@p, "add #{let(@p, "and #{val(env, @p)}, 120")}, 8")
+    size = @r.rand < 0.5 ? @r.rand(1..12) * 8 : let(@p, "add #{@mips ? let(@p, "extu#{@ext} #{let("w", "and #{val(env, "w")}, 120")}") : let(@p, "and #{val(env, @p)}, 120")}, 8")
     at = let(@p, "alloc#{pick([8, 16])} #{size}")
     put("storel #{val(env, "l")}, #{at}")
     last = let(@p, "sub #{let(@p, "add #{at}, #{size}")}, 8")
@@ -322,7 +333,7 @@ class Fuzz
     @entry = @params.map(&:dup)
     8.times do
       cls = flat(pick(%w[w l l d]))
-      @entry << [let(cls, "#{pick(%w[add sub mul])} #{val(@entry, cls)}, #{val(@entry, cls)}"), cls]
+      @entry << [finite(let(cls, "#{pick(%w[add sub mul])} #{val(@entry, cls)}, #{val(@entry, cls)}"), cls), cls]
     end
     @lines.push("  jnz %over, @no, @go", "@no", "  ret %b", "@go")
     (0...256).step(8) { |o| put("storel #{o * 7919}, #{let(@p, "add %fr, #{o}", "%z#{o}")}") }
@@ -400,6 +411,8 @@ class Fuzz
       static unsigned long h;
       static int calls;
       static void mix(unsigned long x) { h = (h ^ x) * 0x100000001b3ul; }
+      double find(double x) { return x - x == 0 ? x : 0; }
+      float fins(float x) { return x - x == 0 ? x : 0; }
       static unsigned long bits(double d) {
         unsigned long x;
         if (isnan(d)) return 7;
@@ -435,8 +448,12 @@ if $PROGRAM_NAME == __FILE__
   seed, count, prefix, arch = ARGV
   random = Random.new(seed.to_i)
   count = count.to_i
-  il = (arch == "rv64" || arch.to_s.start_with?("i386", "csky") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
+  il = (arch == "rv64" || arch.to_s.start_with?("i386", "csky", "mips") ? "" : Fuzz::THROW) + Array.new(count) { |i| Fuzz.new(random, i, arch).function }.join
   il.gsub!("(l %e, l $_ZTI", "(l %e, l extern $_ZTI") if arch.to_s.start_with?("arm64")   # (they are in a shared library, which the linker has to know, also for a PIE)
+  if arch.to_s.start_with?("mips")
+    File.write("#{prefix}.ref.il", il.tr(Fuzz::PTR + Fuzz::PTR_EXT, "lw"))
+    il = il.tr(Fuzz::PTR + Fuzz::PTR_EXT, "wh")
+  end
   File.write("#{prefix}.il", il)
   c = Fuzz.driver(count)
   # (the floats of the signatures are integers of their size)

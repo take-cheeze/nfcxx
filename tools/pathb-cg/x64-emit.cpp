@@ -954,7 +954,7 @@ struct X64Emit : Emit {
 void x64_emit(const Module &m, MFn &f, std::string &out, int label, std::vector<std::string> &refs) { X64Emit(m, f, out, refs, label).run(); }
 
 void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<std::string> &refs) {
-  (f.mc->arch == A64 ? a64_emit : f.mc->arch == R64 ? r64_emit : f.mc->arch == CK ? csky_emit : x64_emit)(m, f, out, labels, refs);
+  (f.mc->arch == A64 ? a64_emit : f.mc->arch == R64 ? r64_emit : f.mc->arch == CK ? csky_emit : f.mc->arch == MP ? mips_emit : x64_emit)(m, f, out, labels, refs);
   labels += (int)f.blk.size();
 }
 

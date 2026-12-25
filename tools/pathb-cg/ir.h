@@ -216,7 +216,9 @@ struct Options {
   bool regparm = false;          // i386_regparm3: gcc's -mregparm=3
   bool csky = false;             // C-SKY CK803 (ABI v2, little endian): words, no unaligned access
   bool hardfp = false;           // csky_fpu: an FPU for floats, which are in general registers
-  bool words() const { return ia32 || csky; }
+  bool mips = false;             // mips_psp: the PSP's Allegrex (EABI, little endian): words, floats in the FPU's registers, no unaligned access
+  bool words() const { return ia32 || csky || mips; }
+  bool emutls() const { return csky || mips; }   // thread-local variables are libgcc's emulated ones
   uint8_t ptr() const { return words() ? W : L; }   // the class of an address
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
@@ -253,7 +255,7 @@ void optimize(Module &m, Fn &f);
 void split_longs(Module &m, Fn &f);   // of a 32-bit machine
 
 // csky-lower.cpp
-void soften(Module &m, Fn &f);        // csky: floats as words, and what the machine has no instructions for as calls
+void soften(Module &m, Fn &f);        // csky, mips: floats as words (mips: doubles), and what the machine has no instructions for as calls
 
 // vec.cpp
 bool vectorize(Fn &f, const Options &opt);
@@ -283,7 +285,7 @@ struct Machine {
   RegSet byte = 0;       // those whose low byte is a register too, when not all are
   RegSet clobber() const { return (regs[0] | regs[1]) & ~saved; }
 };
-enum Arch : uint8_t { X64, A64, R64, CK };
+enum Arch : uint8_t { X64, A64, R64, CK, MP };
 constexpr Machine Mx64{X64, {bits(0, 15) & ~(bit(RSP) | bit(RBP) | bit(R11)), bits(FP0, FP0 + 14)}, {13, 15},
                        bit(RBX) | bits(R12, R15), R11, FP0 + 15, true};
 // Windows: xmm5 is the moves' own, as a call keeps xmm15 there (and all of the 16 bytes)
@@ -299,6 +301,10 @@ constexpr Machine Mr64{R64, {bits(5, 7) | bit(9) | bits(10, 27) | bit(28) | bit(
 // (r13 is the emitter's, r8 the frame's when sp moves; no register is the moves' own, as with i386)
 constexpr Machine Mcsky{CK, {bits(0, 12), 0}, {13, 0}, bits(4, 11), 31, 31, false, 0, 4};
 constexpr Machine Mcskyfp{CK, {bits(0, 12) & ~bit(8), 0}, {12, 0}, bits(4, 11), 31, 31, false, 0, 4};
+// mips_psp (the numbers are the machine's): $1, $24 and $25 are the emitter's, as $f10 and $f11; $30 is the frame's when sp moves. No register
+// is the moves' own, as with csky.
+constexpr Machine Mmips{MP, {bits(2, 23) | bit(30), bits(FP0, FP0 + 9) | bits(FP0 + 12, FP0 + 31)}, {23, 30}, bits(16, 23) | bit(30) | bits(FP0 + 20, FP0 + 31), 31, 31, false, 0, 4};
+constexpr Machine Mmipsfp{MP, {bits(2, 23), Mmips.regs[1]}, {22, 30}, bits(16, 23) | bits(FP0 + 20, FP0 + 31), 31, 31, false, 0, 4};
 
 enum MOp : uint8_t {
   MMov,        // d = a

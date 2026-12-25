@@ -132,13 +132,14 @@ int main(int argc, char **argv) {
       std::string t = a.size() > 2 ? a.substr(2) : argv[++i];
       if (t == "?") return puts("amd64_sysv"), 0;
       m.opt.apple = t == "arm64_apple";
-      m.opt.arch = t == "arm64" || m.opt.apple ? A64 : t == "rv64" ? R64 : t.compare(0, 4, "csky") == 0 ? CK : X64;
+      m.opt.mips = t == "mips_psp";
+      m.opt.arch = t == "arm64" || m.opt.apple ? A64 : t == "rv64" ? R64 : t.compare(0, 4, "csky") == 0 ? CK : m.opt.mips ? MP : X64;
       m.opt.win = t == "amd64_win";
       m.opt.regparm = t == "i386_regparm3";
       m.opt.ia32 = t == "i386" || m.opt.regparm;
       m.opt.hardfp = t == "csky_fpu";
       m.opt.csky = t == "csky" || m.opt.hardfp;
-      other = !m.opt.csky && t != "amd64_sysv" && !m.opt.win && !m.opt.ia32 && t != "arm64" && t != "rv64" && !m.opt.apple;
+      other = !m.opt.csky && !m.opt.mips && t != "amd64_sysv" && !m.opt.win && !m.opt.ia32 && t != "arm64" && t != "rv64" && !m.opt.apple;
       args.push_back("-t");
       args.push_back(t);
     } else if (a == "-U" || a == "-p" || a == "-V" || a == "-F" || a == "-Y" || a == "-R" || a == "-C") {
@@ -166,7 +167,7 @@ int main(int argc, char **argv) {
   whole = whole || other || (code16 && !m.opt.ia32);
   if (m.opt.arch != X64) m.opt.vec = m.opt.abs = false;
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
-  if (m.opt.csky) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
+  if (m.opt.csky || m.opt.mips) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
   if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
   std::string env = getenv("NFCXX_PATHB_CG") ? getenv("NFCXX_PATHB_CG") : "";
   bool strict = env.find("strict") != env.npos, stats = env.find("stats") != env.npos;
@@ -205,7 +206,7 @@ int main(int argc, char **argv) {
           f.file = src.cur;
           build_cfg(f);
           make_ssa(f);
-          if (m.opt.csky) soften(m, f);
+          if (m.opt.csky || m.opt.mips) soften(m, f);
           if (m.opt.words()) split_longs(m, f);
           optimize(m, f);
           MFn mf = select(m, f, pool);
@@ -234,6 +235,7 @@ int main(int argc, char **argv) {
   }
   if (stats) fprintf(stderr, "pathb-cg: %ld compiled, %ld refused%s\n", done, refused, whole ? ", all to QBE" : "");
   std::string out;
+  if ((whole || need) && m.opt.mips) return fprintf(stderr, "pathb-cg: mips_psp: QBE has no such target for what is left (NFCXX_PATHB_CG=stats says what)\n"), 1;
   if (whole || need) {
     if (int st = qbe(path, args, whole ? in : rest, out)) return st;
   } else {
