@@ -20,8 +20,10 @@
 // With 4, `wide` is for 8 kernels a step: these have sums of their own, and go through the rest behind the first four.
 #if KERNELS == 4
 #define EACH_MORE(X) X(4, 0) X(5, 1) X(6, 2) X(7, 3)
+#define ROW 64 // bytes of the weights: of 8 kernels
 #else
 #define EACH_MORE(X)
+#define ROW (8 * KERNELS)
 #endif
 
 // V shifted by a variable N, from 0 to 31: the generator takes only shifts by constants.
@@ -41,11 +43,11 @@
 // max the products' maximum takes the place of their sum: with one weight of 1 a step, of the input.
 // step_row is line * sy, and corner -(top * line) - left: multiplied here, a loop counter reached that multiplier through logic, and the row's
 // address behind it was the longest path.
-// The weights begin at row weight_row, of 8 * KERNELS bytes each. clip is up to 30, shift up to 31, bias_shift up to 16. |sum| has to be
+// The weights begin at row weight_row, of ROW bytes each: 8 for each of KERNELS kernels, and with 4 as many again, used with wide only. clip is up to 30, shift up to 31, bias_shift up to 16. |sum| has to be
 // below 2**30, as it is with less than 2**16 weights a kernel.
-// With wide (KERNELS 4, kernels a multiple of 8, atoms * kw * kh at least 2) a step is for all 8 kernels of a group. With depthwise it takes a
-// product for each, and their weights are the first 8 bytes of a row, the 24 behind them are not used. Without, the weights have 4 bits: a row
-// has 4 times 8 channels, of the group's first 4 kernels in the lower halves of the bytes and of the last 4 in the upper ones.
+// With wide (KERNELS 4, kernels a multiple of 8, atoms * kw * kh at least 2) a step is for all 8 kernels of a group, and a row has the 8
+// channels of each. With depthwise it takes a product for each, and their weights are the first 8 bytes of a row; the 56 behind them are not
+// used.
 // The kernels' operands begin at first_kernel, the output at out[first_out], both multiples of 8. corner may have a place in feature added.
 extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_t operand[], int8_t out[], int16_t w, int16_t h,
                      int16_t line, int16_t surface, int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy,
@@ -54,7 +56,6 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
                      int16_t step_row, int16_t corner, int16_t first_kernel, int16_t first_out, bool wide) {
     const bool eight = KERNELS == 4 && wide;
     const int16_t at_once = eight ? 8 : KERNELS;
-    const bool nibbles = eight && !depthwise;
     // What to add before a shift right by clip that rounds halves away from 0: to a sum below 0 one less.
     int32_t half = kernels > 0; // 1; written so, the compiler makes a shift by a variable of these, which the generator does not take
     SHIFT(half, <<, clip)
@@ -147,20 +148,20 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         INPUT(0) INPUT(1) INPUT(2) INPUT(3) INPUT(4) INPUT(5) INPUT(6) INPUT(7)
 #define PRODUCT(N, L) p##N##L
 #define MULTIPLY(N, L) \
-        const int8_t w##N##L = weight[wt_row * (8 * KERNELS) + N * 8 + L], w4##N##L = (int8_t)(w##N##L << 4); \
-        const int32_t p##N##L = d##L * (int8_t)(nibbles ? w4##N##L >> 4 : w##N##L);
+        const int8_t w##N##L = weight[wt_row * ROW + N * 8 + L]; \
+        const int32_t p##N##L = d##L * w##N##L;
 #define PRODUCTS(N) MULTIPLY(N, 0) MULTIPLY(N, 1) MULTIPLY(N, 2) MULTIPLY(N, 3) MULTIPLY(N, 4) MULTIPLY(N, 5) MULTIPLY(N, 6) MULTIPLY(N, 7)
         EACH(PRODUCTS)
 #define SUM(N) \
         const int32_t all##N = ((PRODUCT(N, 0) + PRODUCT(N, 1)) + (PRODUCT(N, 2) + PRODUCT(N, 3))) + \
                                ((PRODUCT(N, 4) + PRODUCT(N, 5)) + (PRODUCT(N, 6) + PRODUCT(N, 7))); \
-        sum##N = eight && !nibbles ? PRODUCT(0, N) : all##N;
+        sum##N = eight && depthwise ? PRODUCT(0, N) : all##N;
         EACH(SUM)
-#define HIGH_PRODUCT(N, L) d##L * (w##N##L >> 4)
 #define SUM_MORE(M, N) \
-        const int32_t all##M = ((HIGH_PRODUCT(N, 0) + HIGH_PRODUCT(N, 1)) + (HIGH_PRODUCT(N, 2) + HIGH_PRODUCT(N, 3))) + \
-                               ((HIGH_PRODUCT(N, 4) + HIGH_PRODUCT(N, 5)) + (HIGH_PRODUCT(N, 6) + HIGH_PRODUCT(N, 7))); \
-        sum##M = nibbles ? all##M : PRODUCT(0, M);
+        PRODUCTS(M) \
+        const int32_t all##M = ((PRODUCT(M, 0) + PRODUCT(M, 1)) + (PRODUCT(M, 2) + PRODUCT(M, 3))) + \
+                               ((PRODUCT(M, 4) + PRODUCT(M, 5)) + (PRODUCT(M, 6) + PRODUCT(M, 7))); \
+        sum##M = depthwise ? PRODUCT(0, M) : all##M;
         EACH_MORE(SUM_MORE)
 
         const bool end_s = s == 1, end_r = end_s && r == 1, end_a = end_r && a == 1, end_x = end_a && x == 1, end_y = end_x && y == 1;

@@ -21,7 +21,7 @@ module() { # name, kernels at a time, source, layers
   printf '[project]\nname = "hls"\nversion = "0.1.0"\n[build]\nsources = ["src"]\ntarget = {type = "directory", path = "target"}\n' >"$d/Veryl.toml"
   ruby "$root/scripts/pathb-dump.rb" --ir -DKERNELS=$n "$3" >"$d/conv.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top=conv --depth=feature=4096,weight=8192,operand=128,out=4096 \
-    --lanes=feature=8,weight=$((8 * n)),operand=$((2 * n))$out --unroll=8 "$d/conv.ir" >"$d/src/conv.veryl"
+    --lanes=feature=8,weight=$((n == 4 ? 64 : 8 * n)),operand=$((2 * n))$out --unroll=8 "$d/conv.ir" >"$d/src/conv.veryl"
   (cd "$d" && "$veryl" build --quiet)
   verilator --cc --exe --build -O3 -Wno-fatal --top-module hls_conv --Mdir "$d/obj" -CFLAGS "-O1 -DKERNELS=$n -DWEIGHTS=8192" \
     "$d/target/conv.sv" "$here/tb.cpp" >"$d/log" 2>&1 || { cat "$d/log"; return 1; }
@@ -55,9 +55,9 @@ wide_changes=( # with 4 kernels at a time
   'wide-operand|high ? k1 + 4|false ? k1 + 4'
   'wide-last|done && !high|done'
   'wide-step|eight ? 1 :|false ? 1 :'
-  'int4|nibbles = eight && !depthwise|nibbles = false'
-  'int4-low|w4##N##L >> 4|w##N##L >> 4'
-  'int4-high|(w##N##L >> 4)|((w##N##L >> 4) & 15)'
+  'wide-one|eight && depthwise ? PRODUCT(0, N)|eight ? PRODUCT(0, N)'
+  'wide-more|sum##M = depthwise ? PRODUCT(0, M) : all##M|sum##M = all##M'
+  'wide-row|#define ROW 64|#define ROW 32'
   'wide-rest|rest = kernels - at_once|rest = kernels - KERNELS'
 )
 pids=() names=()

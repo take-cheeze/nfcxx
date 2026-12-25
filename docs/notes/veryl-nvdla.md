@@ -35,16 +35,17 @@ products a cycle, not 8 times as many, or with `wide` 8.
 
 ### 8 kernels a step
 
-With `KERNELS` 4, `wide` computes the sums of all 8 kernels of a group at once, in two cases:
-
-- `depthwise`: 8 products a cycle, not 4. They are the first kernel's 8 multipliers. The weights are packed, 32 bytes for a place in the 8 kernels
-  (8 of them used), not 64.
-- Weights of 4 bits: 64 products a cycle, not 32. A byte has the weights of kernels n (lower half) and n + 4, so the weights' memory is as wide
-  as before, and holds twice as many kernels. The first four use the multipliers there are, the others 32 more.
+With `KERNELS` 4, `wide` computes the sums of all 8 kernels of a group at once: 64 products a cycle, not 32, with 32 more multipliers. A row
+of the weights' memory then has 64 bytes, 8 channels of each of the 8 kernels, and half as many rows: the same block RAMs. With `depthwise`
+it is 8 products a cycle, not 4, the first kernel's 8 multipliers, and the 8 weights are a row's first bytes. Without `wide` the second half
+of a row is not used.
 
 Only the sums are there 8 times. Rounding, bias, multiplier and the output's memory stay for 4: the last four kernels' sums go through them a step
-behind the first four's, while the next sums begin. So a sum has to take two steps or more; `driver.h` does without `wide` for depthwise kernels
-of 1x1. A run takes one cycle more.
+behind the first four's, while the next sums begin. So a sum has to take two steps or more; `driver.h` does without `wide` for kernels of 1x1 with
+8 channels or less or depthwise, and for images. A run takes one cycle more.
+
+(Before the rows were wider, `wide` was for weights of 4 bits, two kernels' in a byte. It was as quick as this is with 8 bits, and cost accuracy:
+below.)
 
 ## Cycles
 
@@ -107,7 +108,8 @@ weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 c
 | the same, copying while it computes | 14,507 | 2,780 | 7,498 | 46 | 12 | 32 | 55.7 |
 | the same, at 63 MHz (below) | 14,753 | 2,764 | 7,754 | 46 | 12 | 32 | 69.2 |
 | with `wide` | 16,598 | 3,080 | 8,660 | 46 | 12 | 64 | 60.8 |
-| the same with the lite CPU, asked for 60 MHz (below) | 15,963 | 3,020 | 8,337 | 40 | 8 | 64 | |
+| the same with the lite CPU (below) | 15,963 | 3,020 | 8,337 | 40 | 8 | 64 | |
+| 8 kernels of 8 bits a step, rows of 64 bytes of weights | 16,388 | 3,036 | 8,608 | 40 | 8 | 64 | |
 
 The MHz are nextpnr's estimate, which leaves the multipliers out. The memories hold 8 KiB of input, 8 KiB of weights for each kernel at a time, 64
 kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
@@ -162,7 +164,7 @@ nothing else is said. Two things were in the way:
 
 All outputs were what the host computed. 2 kernels at a time have not been on the board at 63 MHz.
 
-### 60 MHz and the lite CPU with 4 kernels at a time
+### The lite CPU and 54 MHz with 4 kernels at a time
 
 With `wide` the SoC could seldom be placed: of 8 seeds, 2. The chip has 24 blocks for multipliers, and one holds 2 MULT18X18 or 4 MULT9X9, not
 both kinds. The 64 MULT9X9 need 16 blocks. The 12 MULT18X18 (8 of the module, 4 of the CPU) fit into 6, but nextpnr puts them where the wires are
@@ -175,21 +177,34 @@ data cache, so 6 block RAMs are free again. Two things came with it:
 
 - Without the data cache the answer of the bus goes through the CPU to its next fetch in the same cycle: 17 to 19 ns with the bus's arbiter and
   decoder before it. `soc.py` gives the CPU's data bus a register on the way back for this variant, a cycle for each access.
-- The CPU's own longest path, from the address it adds to the next fetch, is 15 to 16 ns. Asked for 63 MHz, one seed of 4 reached them by the
-  analyser (66.2; the others 62.3 and 62.0, and one was not routed in 45 minutes). Asked for 60, three of three did: 68.0, 65.5 and 69.5 MHz.
-  So 60 is what `run.sh` asks for with 4 kernels at a time; `CLOCK=63 SEED=4` is the one that reached 63.
+- The CPU's own longest path, from the address it adds to the next fetch, is 15 to 18 ns, and so are the SDRAM controller's, by the placement.
+  The analyser's figures for all builds with this CPU, in MHz:
+
+  | Asked for | 4 bits, two kernels in a byte | 8 kernels of 8 bits a step |
+  | --- | --- | --- |
+  | 63 | 62.3, 62.0, 66.2; one seed not routed in 45 minutes | |
+  | 60 | 68.0, 65.5, 69.5 | 56.9, 56.9, 57.8 |
+  | 54 | | 54.2, 63.3 |
+
+  nextpnr's own estimate does not help to choose: it was 53.8 for the build of 69.5 and 61.7 for one of 56.9. So `run.sh` asks for 54 MHz with 4
+  kernels at a time (`CLOCK=N` for another). LiteDRAM's `cmd_buffer_buffered` gave 61.9 and 58.2 for 60.
 
 The copier's requests to the SDRAM's port also go through a buffer now (`stream.Buffer`), as the path from LiteDRAM's grant through `ready` back
 into the copier was 17.5 ns in one placement.
 
-The networks do not notice the CPU: it writes registers and waits. MobileNetV2 with 4 bits in all layers of 1x1 takes 10,135,355 cycles an image with it
+The networks do not notice the CPU: it writes registers and waits. MobileNetV2, then with 4 bits in all layers of 1x1, took 10,135,355 cycles an image with it
 and 10,144,226 with the standard one, ResNet-8 490,445 and 490,013. What the CPU computes itself is almost 3 times slower (the first layer of the test in
 plain C++: 47.1 million cycles, not 16.8).
 
-On the board, the build for 63 MHz: 60 layers and the test of the SDRAM, ResNet-8 200 images 20 times, MobileNetV2 in its three versions 8
-images 25 times, 50,000 images of digits; all as the host computed. The three for 60 MHz: 60 layers and the test of the SDRAM on each, and ResNet-8 200 images
-20 times on one, 50,000 images of digits on another, MobileNetV2 with 4 bits in all layers of 1x1 8 images 25 times on the third; again all as
-the host computed.
+On the board, all as the host computed:
+
+- with 4 bits, the build for 63 MHz that reached them: 60 layers and the test of the SDRAM, ResNet-8 200 images 20 times, MobileNetV2 in three
+  versions 8 images 25 times, 50,000 images of digits; the three for 60 MHz: the layers and the test of the SDRAM on each, and one of the networks
+  on each;
+- with 8 kernels of 8 bits a step, two of the builds for 60 MHz, which the analyser has at 57: the layers and the test of the SDRAM on both,
+  ResNet-8 200 images 20 times on both, MobileNetV2 8 images 25 times on one and 50,000 images of digits on the other; the two for 54 MHz:
+  the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times on one, 50,000 images of digits and MobileNetV2 8 images 25 times
+  on the other.
 
 `run.sh` has Yosys leave out the wide multiplexers (`-nowidelut`): with them it makes shifts by a variable shallower and several times as large,
 7165 LUT4 for the module and not 4548, and one version could not be placed at all.
@@ -241,8 +256,8 @@ each pixel and channel. That is exact for a maximum; an average is rounded once 
 
 The output's zero point is a part of the bias. The bias has 16 bits and a shift, the scale 16 bits and a shift, and the shifts are for a whole
 layer; the script prints what that can change of an output, for each layer. onnxruntime also scales in float32 and rounds halves to even, not
-away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 37 networks (LeNet, one like MobileNet, one like ResNet and others, each in four ways of
-onnxruntime's quantizer and with onnxsim's, two also with weights of 4 bits) on the host in the module's integers: no output is more than 2 steps from onnxruntime's, or 3 behind averages of 4 pixels, which are
+away from zero. `tests/veryl/nvdla/onnx.sh` (2 s) computes 35 networks (LeNet, one like MobileNet, one like ResNet and others, each in four ways of
+onnxruntime's quantizer and with onnxsim's) on the host in the module's integers: no output is more than 2 steps from onnxruntime's, or 3 behind averages of 4 pixels, which are
 often halves, and from onnxsim. That quantizes a tensor in front of a Relu as well, where onnxruntime rounds once more and the module does not:
 on two of these networks the module's outputs are nearer to the float32 network's than onnxruntime's.
 
@@ -302,10 +317,12 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | the copies go on while the module computes, as above | 16,752,256 |
 | the SDRAM's clock for 63 MHz, a cycle more for each read | 16,769,523 |
 | 8 depthwise kernels a step | 14,535,067 |
-| 4 bits for the 9 layers of 1x1 with 60,000 weights or more | 12,917,293 |
-| 4 bits for all 35 layers of 1x1 and the last | 10,144,226 |
+| 8 kernels a step wherever a sum has 2 steps or more | 10,920,395 |
 
-The last three are 231, 205 and 161 ms at 63 MHz, and 242, 215 and 169 ms at the 60 that `run.sh` now asks for.
+The last is 202 ms at the 54 MHz that `run.sh` asks for with 4 kernels at a time. Of its cycles the layers of 1x1 take about 6 million, the
+depthwise ones 3.2 million, which the 8 bytes a cycle of the input's memory limit, and the first layer 0.8 million. ResNet-8 takes 299,356
+cycles, 5.5 ms, and the digit network 14,313, 0.27 ms. At 60 MHz, where two builds passed everything on the board but the analyser sees 57,
+MobileNetV2 is 182 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 
@@ -313,18 +330,16 @@ The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this 
 | --- | --- |
 | int8, onnxruntime | 78.76 % |
 | int8, the module's integers on the host | 78.65 % |
-| 4 bits for 60,000 weights or more, onnxruntime | 79.36 % |
-| the same, the module's integers | 79.08 % |
-| 4 bits for all of 1x1, onnxruntime | 77.13 % |
-| the same, the module's integers | 77.35 % |
 
 onnxsim's calibration by the mean square error did best on 1000 other images: 776 right, 778 in float32, 765 with the zoo's own int8 file. Its
 ranges by minimum and maximum gave 749. Its equalization of weights across layers leaves depthwise layers and Relu6 out, so it does nothing here.
 
-Weights of 4 bits (`quantize.py`'s `int4`; onnxsim's quantizer has 8 bits only, and its methods of rounding are not for convolutions) for all layers
-of 1x1 lose 1.3 points: 154 images are wrong that were right, and 114 the other way round. Those with few weights are what it costs, and they are
-at the front, where the images are large and most of the time goes. For the 9 large layers alone no loss can be seen. On the 1000 other images,
-all layers of 1x1 with 4 bits:
+Weights of 4 bits were tried for the layers of 1x1, when the module took 8 kernels a step only with them (10,144,226 cycles with all 35 of
+them and 12,917,293 with the 9 that have 60,000 weights or more; that version is in the history of `quantize.py`). onnxsim's quantizer has 8
+bits only, and its methods of rounding are not for convolutions. All layers of 1x1 with 4 bits had 77.13 % of the 2825 images right by
+onnxruntime, 1.6 points less than with 8: 154 images were wrong that had been right, and 114 the other way round. The layers with few weights
+are what it costs, and they are at the front, where the images are large and most of the time goes. The 9 large ones alone showed no loss
+(79.36 %). On the 1000 other images, all layers of 1x1 with 4 bits:
 
 | Rounding | Right of 1000 |
 | --- | --- |

@@ -6,7 +6,7 @@
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
-# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60. COPIES=dma is for copies over the bus there;
+# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 54. COPIES=dma is for copies over the bus there;
 # sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads
 # and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md). CPU_VARIANT is LiteX's for the VexRiscv, standard or with CONV=4 lite.
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
@@ -57,13 +57,14 @@ if [ -n "${CONV:-}" ]; then
     export SRAM=0x1000
     # A block of the chip's 24 for multipliers has 2 MULT18X18 or 4 MULT9X9, and nextpnr does not move the former once they have a place. The
     # module has 64 of the latter, which need 16 blocks, and 8 of the former; with the 4 of the standard CPU they were in too many blocks for 6 of
-    # 8 seeds. The lite one has none. It has no data cache either, and its own longest path is 15 to 16 ns: asked for 63 MHz, one seed of 4
-    # reached them, and one was not routed in 45 minutes. Asked for 60, 3 of 3 reached 65 or more.
-    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-60}
+    # 8 seeds. The lite one has none. It has no data cache either, and its own longest path and the SDRAM controller's are 15
+    # to 18 ns, by the placement: of 3 seeds asked for 60 MHz none reached them by the analyser of gowin-rs-flow (56.9 to 57.8),
+    # though the two that were tried passed on the board. Asked for 54, 2 of 2 did.
+    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-54}
   fi
   export CLOCK=${CLOCK:-63}
   sizes=(FEATURES=8192 WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60})
-  lanes=feature=8,weight=$((8 * CONV)),operand=$((2 * CONV))
+  lanes=feature=8,weight=$((CONV == 4 ? 64 : 8 * CONV)),operand=$((2 * CONV))
   if [ "$CONV" != 1 ]; then lanes+=,out=$CONV; fi
   ruby "$root/scripts/pathb-dump.rb" --ir "-DKERNELS=$CONV" "$here/../nvdla/conv.cpp" >"$tmp/conv.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top=conv --depth="feature=8192,weight=$((8192 * CONV)),operand=128,out=$outs" \
