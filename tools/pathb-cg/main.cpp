@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "alloc.h"
 #include "ir.h"
 
 using namespace cg;
@@ -99,6 +100,7 @@ std::string place(const std::string &in, const std::vector<File> &files, const c
 }  // namespace
 
 int main(int argc, char **argv) {
+  Heap heap;
   signal(SIGPIPE, SIG_IGN);
   std::string outfile = "-";
   std::vector<File> files;

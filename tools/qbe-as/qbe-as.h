@@ -24,8 +24,18 @@ constexpr Arch HOST_ARCH = Arch::X86_64;
 using namespace qbeas;
 struct Section;
 
-bool in_name(char c);
-bool starts_name(char c);
+struct Chars {
+	uint8_t t[256] = {}; // 1: in a name, 2: starts one
+	constexpr Chars() {
+		for (int c = 0; c < 256; c++) {
+			bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c >= 0x80;
+			t[c] = alpha ? 3 : (c >= '0' && c <= '9') || c == '$' ? 1 : 0;
+		}
+	}
+};
+inline constexpr Chars chars;
+inline bool in_name(char c) { return chars.t[(uint8_t)c] & 1; }
+inline bool starts_name(char c) { return chars.t[(uint8_t)c] & 2; }
 
 
 struct qbeas::Sym {
@@ -236,7 +246,11 @@ struct Asm {
 	bool assemble(const std::string &src, std::string &out);
 	void run(const char *src);
 	void place_local_commons();
-	void ws();
+	void ws() {
+		if ((unsigned char)*p <= ' ' || *p == '/' || *p == ';')
+			blanks();
+	}
+	void blanks();
 	bool eat(char c) {
 		ws();
 		if (*p != c)

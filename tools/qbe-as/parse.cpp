@@ -10,22 +10,9 @@
 
 namespace {
 
-struct Chars {
-	uint8_t t[256] = {}; // 1: in a name, 2: starts one
-	Chars() {
-		for (int c = 0; c < 256; c++) {
-			bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c >= 0x80;
-			t[c] = alpha ? 3 : (c >= '0' && c <= '9') || c == '$' ? 1 : 0;
-		}
-	}
-} chars;
-
 std::string str(std::string_view s) { return std::string(s); }
 
 } // namespace
-
-bool in_name(char c) { return chars.t[(uint8_t)c] & 1; }
-bool starts_name(char c) { return chars.t[(uint8_t)c] & 2; }
 
 // ---- symbols and sections ----
 
@@ -195,7 +182,7 @@ void Asm::data_value(const Value &v, int size, uint8_t rel) {
 
 // ---- lexing ----
 
-void Asm::ws() {
+void Asm::blanks() {
 	for (;;) {
 		while (*p == ' ' || *p == '\t' || *p == '\r')
 			p++;
@@ -566,7 +553,34 @@ struct Parser {
 
 } // namespace
 
-Value Asm::expr(uint8_t *rel) { return Parser{*this, rel}.any(); }
+Value Asm::expr(uint8_t *rel) {
+	Parser e{*this, rel};
+	ws();
+	const char *q = p;
+	auto ends = [](char c) { return c == ',' || c == '(' || c == ')' || c == '\n' || !c; };
+	// most are one number or one name
+	const bool minus = *q == '-';
+	if (q += minus; *q >= '1' && *q <= '9') {
+		int64_t n = 0;
+		const char *d = q;
+		while (*q >= '0' && *q <= '9' && q - d < 18)
+			n = n * 10 + (*q++ - '0');
+		if (ends(*q)) {
+			Value v;
+			v.c = minus ? -n : n;
+			p = q;
+			return v;
+		}
+	} else if (!minus && starts_name(*q) && (*q != '.' || in_name(q[1]))) {
+		Value v = e.term();
+		if (ends(*p))
+			return v;
+		p = q;
+		if (rel)
+			*rel = 0;
+	}
+	return e.any();
+}
 
 int64_t Asm::constant() {
 	Value v = expr();

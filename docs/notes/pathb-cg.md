@@ -1,7 +1,7 @@
 # Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
 
 `tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
-(`scripts/pathb-cg.rb`) at the first compile.
+(`scripts/pathb-cg.rb`) at the first compile. `tools/pathb-jit` has its sources built in, to compile in process ([pathb-jit.md](pathb-jit.md)).
 
 It took the place of [QBE](https://c9x.me/compile/), whose fork `take-cheeze/qbe` was the submodule `3rd/qbe`: that, `scripts/setup-qbe.sh`,
 `scripts/qbe-amd64.patch` and the switch `NFCXX_PATHB_CODEGEN` are gone, and older notes that name them or files of QBE mean that repository. The IL, which QBE's
@@ -205,7 +205,8 @@ of 49 of the cases in `tests/c` and `tests/cases` with `-Os`: 51,698 bytes, 62,4
 - What is on the stack has its own size and alignment: a `char` takes one byte, and a structure of floats is packed. The variadic arguments
   are all there, in 8 bytes each, so `va_list` is one pointer and there is no area for the registers. An aggregate that is aligned on
   16 bytes may start at an odd register.
-- The caller extends an argument of 8 or 16 bits to 32 (`sb`, `ub`, `sh`, `uh` in the IL), and the callee its result. The SSA emitter uses
+- The caller extends an argument of 8 or 16 bits to 32 (`sb`, `ub`, `sh`, `uh` in the IL), and the callee its result. (On Linux, AAPCS64, the function
+  that takes it extends it, from the same types of its parameters: `Parser::exts`.) The SSA emitter uses
   those types there (`Qbe.param_cls`); the older one (`--emitter=mruby`) passes a `w`, which is wrong for one on the stack.
 - A thread-local variable is a descriptor, and its address is what the function in there returns (`Tlv`, a call). The value numbering
   leaves one of them where one is enough.

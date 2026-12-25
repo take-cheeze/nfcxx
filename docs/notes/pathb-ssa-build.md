@@ -261,4 +261,4 @@ phase. Estimates for `eh_libstdcxx_throw`:
   Ruby read of its output back (0.2 to 0.3 s): about 5.5 - 2.3 + 0.4, so 3.5 s (1.5x);
 - the conversion and the e-graph in C, from the IR to optimized SSA: the Ruby emitter (0.4 s), its read of the optimized
   module and the start remain: about 1 s (5x from now, 10x from before);
-- the whole driver in C (reader, converter, e-graph, emitter): 0.1 to 0.2 s, the order of qbemir's own compile time.
+- the whole driver in C (reader, converter, e-graph, emitter): 0.1 to 0.2 s, the order of the code generator's own compile time.

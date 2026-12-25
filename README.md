@@ -38,7 +38,7 @@ tests/run.sh              # regression cases in tests/cases (// EXPECT: <exit co
 tests/lib/run.sh          # freestanding library tests (both backends)
 tests/builtins/run.sh     # compiler builtin probes (docs/notes/builtins.md)
 ./nfcxx -shared x.cpp -o x.so # shared object; lib/eval/ evaluates C++ snippets at run time (docs/notes/eval.md)
-tests/eval/run.sh         # nfceval library and -shared (both backends; Path B also in process through qbemir, NFCEVAL_JIT=qbemir)
+tests/eval/run.sh         # nfceval library and -shared (both backends; Path B also in process, NFCEVAL_JIT=pathb)
 tests/backtrace/run.sh    # fast call stack capture by frame pointers, lib/backtrace (docs/notes/fast-backtrace.md)
 tests/ffi/run.sh          # nfcffi (lib/ffi): C compiled at run time, called through C++ function types (docs/notes/ffi.md)
 ./nfcxx --bundle-libs x.cpp -o x # copy libstdc++, libgcc_s and the program's own .so files into x (also -shared, nfcc; docs/notes/bundle.md)
@@ -98,15 +98,8 @@ tests/gc7000/run.sh          # the assembler both ways and its refusals; YAKOGL_
 tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit status, runtime errors, refusals
 ./nfcxx prog.ml -o prog      # OCaml: ocamlc 4.14 or OxCaml bytecode (the standard library too) -> Path B IR -> asm, on OCaml's runtime (tools/ocamlbc; docs/notes/ocaml-pathb.md)
 tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14, or OxCaml via OCAMLC)
-scripts/setup-qbe-mir.sh  # qbemir: QBE IL to machine code in memory through MIR, no assembler or linker (docs/notes/qbe-mir.md)
-tests/qbe-mir/run.sh      # the tests of the IL (tests/il) through qbemir (IL + c2mir-built drivers in one process)
-tests/qbe-mir/cases.sh    # tests/cases/*.cpp (and tests/qbe-mir/cases): nfcxx (Path B) IL run in process by qbemir, exceptions included
-tests/qbe-mir/eh-host.sh  # an exception thrown in qbemir-compiled code, caught by a g++-built caller
-tests/qbe-mir/cache.sh    # qbemir's code cache (qbemir-run --cache DIR): a second run of each QBE test parses and compiles nothing
-tests/qbe-mir/lex-boundary.sh  # QBE's buffered lexer: a keyword whose first letter is the last byte of a 64 KiB buffer
-tests/qbe-mir/cache-trim.sh  # the code cache's bound (QBEMIR_CACHE_MAX): least recently used files deleted past it
-tests/qbe-mir/gdb-jit.sh  # gdb names qbemir's functions in backtraces and breakpoints (GDB's JIT interface; skipped without gdb)
-tests/qbe-mir/tierup.sh   # the sljit tier's hot functions compiled again by MIR while they run (QBEMIR_TIERUP): results, threads, exceptions
+scripts/pathb-jit.rb      # Path B's IL to machine code in memory: no assembler, linker or dlopen (build/pathb-jit; docs/notes/pathb-jit.md)
+tests/pathb-jit/all.sh    # it on the tests of the IL, C++ programs, exceptions, threads, its code cache and gdb (PATHB_JIT_ARCH=aarch64|riscv64: with qemu)
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".

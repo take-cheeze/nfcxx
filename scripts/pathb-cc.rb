@@ -694,7 +694,7 @@ elsif ENV["PATHB_IR"].to_s.empty?
         warn("pathb-cc: #{src}: #{vec_why}")
         unless keep.empty?
           FileUtils.mkdir_p(keep)
-          FileUtils.cp([vec_list, File.join(tmp, "vh.cc")].select { |f| File.file?(f) }, keep)
+          [vec_list, File.join(tmp, "vh.cc")].each { |f| FileUtils.cp(f, keep) if File.file?(f) }
         end
         exit 3
       end
@@ -979,12 +979,11 @@ die("pathb-cc: --asan needs the SSA emitter (--emitter=ssa)") unless asan.empty?
 rc = 0
 emit_err = File.join(tmp, "#{n}.emit")
 s_path = File.join(tmp, "#{n}.s")
-# NFCXX_PATHB_IL=1: the output (-o) is the unit's QBE IL, not an object: no QBE, no assembler (lib/eval's qbemir route, which
-# compiles the IL in process; docs/notes/eval.md). The SSA emitter only; a unit that needs native helpers is refused.
+# NFCXX_PATHB_IL=1: the output (-o) is the unit's QBE IL, not an object: no QBE, no assembler (lib/eval's jit route, which
+# compiles the IL in process; docs/notes/eval.md). The SSA emitter only. The object of the GNU vector helpers is a comment of the IL.
 il_only = ENV["NFCXX_PATHB_IL"] == "1"
 if il_only
   die("pathb-cc: NFCXX_PATHB_IL needs the SSA emitter (--emitter=ssa)") unless emitter == "ssa"
-  die("pathb-cc: #{src}: NFCXX_PATHB_IL: the unit needs GNU vector helpers (a native object)", 3) if vec_obj
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
@@ -1038,6 +1037,7 @@ if emitter == "ssa" && !LTO[:parted]
     exit rc
   end
   if il_only
+    File.open(out, "a") { |f| f.write("# pathb-object #{[File.binread(vec_obj)].pack("m0")}\n") } if vec_obj
     unless keep.empty?
       FileUtils.mkdir_p(keep)
       FileUtils.cp(ir, keep)
@@ -1083,7 +1083,8 @@ end
 
 unless keep.empty?
   FileUtils.mkdir_p(keep)
-  FileUtils.cp([ir, s_path], keep)
+  FileUtils.cp(ir, keep)
+  FileUtils.cp(s_path, keep)
   ssa = File.join(tmp, "#{n}.ssa")
   FileUtils.cp(ssa, keep) if File.file?(ssa)
 end
@@ -1142,7 +1143,7 @@ if vec_obj
   mix = csky == 1 && csky_cpu.end_with?("803e", "803ef") ? ["--no-warn-mismatch"] : []
   run!(csky == 1 ? "#{csky_prefix}ld" : mingw == 1 ? "x86_64-w64-mingw32-ld" : "ld", *mix, "-r", *lto_sections, "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
-  FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
+  [vec_list, File.join(tmp, "vh.cc")].each { |f| FileUtils.cp(f, keep) } unless keep.empty?
 end
 
 # --lto: the IR as the front end wrote it (before the passes) joins the object, with the unit's GNU vector helpers when it has any

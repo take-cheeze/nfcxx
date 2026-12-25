@@ -19,13 +19,14 @@ tried again until a source changes (`build/qbe-as/qbe-as.failed`). `NFCXX_PATHB_
 
 The PHP front end (`scripts/php-build.sh`) uses it the same way, on x86-64 and arm64 Linux.
 
-Two in-process compilers use it by default, with `cc` for what it refuses:
+Two in-process compilers use it:
 
-- on x86-64, arm64 and riscv64, qbemir's inline asm (`docs/notes/qbe-mir.md`, "Inline asm"), through the library below; `QBEMIR_AS=gas` turns it off;
+- on x86-64, arm64 and riscv64, `tools/pathb-jit` ([pathb-jit.md](pathb-jit.md)), which has its sources built in, for all of its code; `cc` gets the inline asm that it refuses, or
+  all of it with `PATHB_JIT_AS=cc`;
 - on x86-64 and arm64, nfcast-rb's compiled tier (`docs/notes/nfcast-rb.md`, "The compile"): `qbe-as` and `ld -shared` in place of
-  `cc -shared`; `NFCAST_RB_AS=cc` turns it off.
+  `cc -shared`, and `cc` for what it refuses; `NFCAST_RB_AS=cc` turns it off.
 
-nfcast's loop JIT uses its encoder without text (below). The sljit and MIR tiers keep their own: the encoder is part of those libraries.
+nfcast's loop JIT uses its encoder without text (below).
 
 ## The library
 

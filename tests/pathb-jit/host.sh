@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Programs that use the library of tools/pathb-jit (docs/notes/pathb-jit.md), linked with libpathb-jit.a (tests/pathb-jit/host/):
+#   errors    what it refuses, with its messages
+#   vload     a volatile load is made exactly once, in its place, used or not
+#   eh        exceptions through its code, from and to the host's
+#   threads   contexts in several threads at once
+#   tests/pathb-jit/host.sh      PATHB_JIT_ARCH: tests/pathb-jit/arch.sh
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$root/tests/pathb-jit/arch.sh"
+h=$root/tests/pathb-jit/host fail=0
+build() {
+  $CXX -std=c++17 -O1 -Wall -Wextra -I "$root/tools/pathb-jit" -o "$tmp/$1" "$h/$1.cpp" "$jit/libpathb-jit.a" -rdynamic -ldl -lpthread
+}
+run() {   # PROGRAM ARGS...
+  local n=$1
+  shift
+  timeout 100 "${jitexec[@]}" "$tmp/$n" "$@" > "$tmp/$n.log" 2>&1 && return
+  echo "FAIL $n: status $?"
+  grep -v '^ok ' "$tmp/$n.log" | head -5
+  return 1
+}
+pids=()
+for n in errors vload eh threads; do build $n & pids+=($!); done
+throw=()   # (Path B's part needs nfcxx)
+if (cd "$root" && env "${jitenv[@]:0:4}" PATHB_KEEP="$tmp" NFCXX_PATH=b ./nfcxx -c tests/pathb-jit/host/throw.cpp -o "$tmp/throw.o" &&
+    env "${jitenv[@]}" scripts/pathb-ssa-build --il="$tmp/throw.ssa" --il-only "$tmp/throw.ir") > "$tmp/err" 2>&1; then throw=("$tmp/throw.ssa")
+else echo "FAIL throw.cpp: $(head -2 "$tmp/err")"; fail=1; fi
+for p in "${pids[@]}"; do wait "$p" || { echo "FAIL a program does not build"; exit 1; }; done
+mkdir "$tmp/cache"
+run errors || fail=1
+run vload || fail=1
+run eh "$h/eh.ssa" "$h/eh-rec.ssa" "$h/eh-pads.ssa" "$tmp/cache" "${throw[@]}" || fail=1
+run threads "$h/kernels.ssa" || fail=1
+echo "pathb-jit host: $(cat "$tmp"/{errors,vload,eh,threads}.log | grep -c '^ok ') passed$([ $fail = 0 ] || echo ", FAILED")"
+exit $fail

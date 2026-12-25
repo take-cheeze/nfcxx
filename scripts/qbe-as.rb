@@ -3,7 +3,7 @@
 #
 # Path B's assembler (tools/qbe-as). Prints its path, building it with the host C++ compiler (CXX) first when it is missing or older
 # than a source. Several at once build it once. A build that fails leaves FILE.failed, which scripts/pathb-cc.rb looks at.
-#   --lib     the shared library qbemir loads (tools/qbe-as/libqbe-as.h) in place of the command
+#   --lib     the shared library (tools/qbe-as/libqbe-as.h) in place of the command
 #   --out=DIR in DIR (build/qbe-as), for another machine's CXX
 #   --quiet   print nothing
 require "fileutils"

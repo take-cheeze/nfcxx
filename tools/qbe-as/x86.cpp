@@ -79,10 +79,30 @@ struct TextEncoder : Encoder<Asm> {
 		return o;
 	}
 
+	static int legacy(char a, char b) {
+		switch (a << 8 | b) {
+		case 'a' << 8 | 'x': return 0;
+		case 'c' << 8 | 'x': return 1;
+		case 'd' << 8 | 'x': return 2;
+		case 'b' << 8 | 'x': return 3;
+		case 's' << 8 | 'p': return 4;
+		case 'b' << 8 | 'p': return 5;
+		case 's' << 8 | 'i': return 6;
+		case 'd' << 8 | 'i': return 7;
+		}
+		return -1;
+	}
+
 	static bool lookup(std::string_view r, Op &o) {
 		size_t k = r.size();
 		if (k < 2 || k > 5)
 			return false;
+		if (k == 3 && (r[0] == 'r' || r[0] == 'e') && r[1] > '9') {
+			const int i = legacy(r[1], r[2]); // (no 3-letter byte register starts with r or e)
+			o.cls = r[0] == 'r' ? R64 : R32;
+			o.num = (uint8_t)i;
+			return i >= 0;
+		}
 		auto num = [](std::string_view s, uint8_t &v) {
 			if (s.size() == 1 && s[0] >= '0' && s[0] <= '9')
 				v = (uint8_t)(s[0] - '0');
@@ -113,16 +133,6 @@ struct TextEncoder : Encoder<Asm> {
 			return num(r.substr(1, k - 1 - (o.cls != R64)), o.num) && o.num >= 8;
 		}
 		static const char names[8][3] = {"ax", "cx", "dx", "bx", "sp", "bp", "si", "di"};
-		if (k == 3 && (r[0] == 'r' || r[0] == 'e')) {
-			o.cls = r[0] == 'r' ? R64 : R32;
-			for (int i = 0; i < 8; i++)
-				if (r[1] == names[i][0] && r[2] == names[i][1]) {
-					o.num = (uint8_t)i;
-					return true;
-				}
-			// fall through: no 3-letter byte register starts with r or e
-			return false;
-		}
 		if (k == 2) {
 			for (int i = 0; i < 8; i++)
 				if (r[0] == names[i][0] && r[1] == names[i][1]) {

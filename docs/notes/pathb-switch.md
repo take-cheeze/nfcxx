@@ -33,8 +33,7 @@ A dense switch (a 32-bit operand, at least five case labels, a span of at most e
 entries) lowers to QBE's `jtab`: `jtab (x - lo)` with one block per slot. Each slot jumps to one shared block per target,
 so a target has one predecessor in the IL and a phi names that block. Holes and out-of-range values go to the default.
 QBE checks the count and dispatches through a table: on x86-64 Linux one of 32-bit distances from the table to the blocks
-(`.rodata`, no relocation at load time), else on amd64 one of relocated addresses. QBE's other targets refuse `jtab`;
-`tools/pathb-cg` has it for all of its targets, so a decision tree is only made for qbemir there (`Qbe.jtab`).
+(`.rodata`, no relocation at load time), else on amd64 one of relocated addresses. `tools/pathb-cg` has it for all of its targets.
 
 ## A 64-bit operand
 

@@ -1,0 +1,102 @@
+# Calls both ways between the code and gcc's: more floating point arguments than registers (on riscv64 the rest go in integer registers), a
+# float and an int in one struct, two doubles, a struct passed by reference, an aggregate result, a variadic call.
+
+type :fi = { s, w }
+type :dd = { d, d }
+type :big = { l, l, l }
+
+data $fi0 = { s s_1.5, w 2 }
+data $dd0 = { d d_3.25, d d_4.5 }
+data $big0 = { l 10, l 20, l 30 }
+
+# cg9(...) + i
+export function d $qf9(d %a, d %b, d %c, d %d, d %e, d %f, d %g, d %h, d %i, s %j, w %k) {
+@s
+	%x =d call $cg9(d %a, d %b, d %c, d %d, d %e, d %f, d %g, d %h, d %i, s %j, w %k)
+	%y =d add %x, %i
+	ret %y
+}
+
+# { p.f + q.a + r.a, p.i + q.b + r.c }
+export function :dd $qdd(:fi %p, :dd %q, :big %r) {
+@s
+	%pf =s loads %p
+	%pi4 =l add %p, 4
+	%pi =w loadw %pi4
+	%qa =d loadd %q
+	%qb8 =l add %q, 8
+	%qb =d loadd %qb8
+	%ra =l loadl %r
+	%rc16 =l add %r, 16
+	%rc =l loadl %rc16
+	%pfd =d exts %pf
+	%rad =d sltof %ra
+	%s0 =d add %pfd, %qa
+	%s0b =d add %s0, %rad
+	%pil =l extsw %pi
+	%t =l add %pil, %rc
+	%td =d sltof %t
+	%s1 =d add %qb, %td
+	%ret =l alloc8 16
+	stored %s0b, %ret
+	%r8 =l add %ret, 8
+	stored %s1, %r8
+	ret %ret
+}
+
+# cva(3, 1.25, 7, cdd(...).a) + cdd(...).b
+export function d $qcall() {
+@s
+	%r =:dd call $cdd(:fi $fi0, :dd $dd0, :big $big0)
+	%a =d loadd %r
+	%b8 =l add %r, 8
+	%b =d loadd %b8
+	%v =d call $cva(w 3, ..., d d_1.25, w 7, d %a)
+	%s =d add %v, %b
+	ret %s
+}
+
+# >>> driver
+# #include <stdarg.h>
+# #include <stdio.h>
+# #include <stdlib.h>
+#
+# typedef struct { float f; int i; } Fi;
+# typedef struct { double a, b; } Dd;
+# typedef struct { long a, b, c; } Big;
+#
+# double cg9(double a, double b, double c, double d, double e, double f, double g, double h, double i, float j, int k)
+# {
+# 	return a + b + c + d + e + f + g + h * 100 + i * 10 + j + k;
+# }
+#
+# Dd cdd(Fi p, Dd q, Big r) { return (Dd){p.f + q.a + r.a, p.i + q.b + r.c}; }
+#
+# double
+# cva(int n, ...)
+# {
+# 	va_list ap;
+# 	double s;
+#
+# 	va_start(ap, n);
+# 	s = va_arg(ap, double);
+# 	s += va_arg(ap, int);
+# 	s += va_arg(ap, double);
+# 	va_end(ap);
+# 	return n == 3 ? s : -1;
+# }
+#
+# double qf9(double, double, double, double, double, double, double, double, double, float, int);
+# Dd qdd(Fi, Dd, Big);
+# double qcall(void);
+#
+# int main(void)
+# {
+# 	double r9 = qf9(1, 2, 3, 4, 5, 6, 7, 8, 9, 0.5f, 3), rc = qcall();
+# 	Dd rd = qdd((Fi){1.5f, 2}, (Dd){3.25, 4.5}, (Big){10, 20, 30});
+# 	if (r9 == 28 + 800 + 90 + 0.5 + 3 + 9 && rd.a == 14.75 && rd.b == 36.5 && rc == 59.5)
+# 		return 0;
+# 	printf("qf9 %g, qdd { %g, %g }, qcall %g\n", r9, rd.a, rd.b, rc);
+# 	return 1;
+# }
+# <<<

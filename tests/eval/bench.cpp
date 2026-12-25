@@ -30,7 +30,7 @@ int main() {
   double t3 = now_ms();
   std::printf("%s: int snippet %.1f ms, string+exception snippet %.1f ms (driver runs %u, loads %u; machine code: %lu functions "
               "cached, %lu compiled); then %.2f us per eval%s\n",
-              eng.route() == nfceval::Engine::Route::qbemir ? "qbemir" : "shared object", t1 - t0, t2 - t1, eng.compiles(),
+              eng.route() == nfceval::Engine::Route::jit ? "jit" : "shared object", t1 - t0, t2 - t1, eng.compiles(),
               eng.loads(), eng.jit_cached(), eng.jit_compiled(), (t3 - t2) * 1e3 / n,
               r == 41 + n && s == "x=20!" ? "" : " WRONG RESULT");
   return 0;

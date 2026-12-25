@@ -259,7 +259,7 @@ $qbe_flags = []   # --no-fp (qbe -n) and --no-unwind (qbe -U): nfcc's -mno-sse a
 $function_sections = false   # --function-sections, --data-sections: see with_sections
 $data_sections = false
 $il_path = nil
-$il_only = false   # --il-only: write the IL (--il) and stop, no QBE and no assembly (lib/eval's qbemir route, docs/notes/eval.md)
+$il_only = false   # --il-only: write the IL (--il) and stop, no QBE and no assembly (lib/eval's jit route, docs/notes/eval.md)
 $target_win = false   # --target=amd64_win: Windows x64, as PATHB_QBE_TARGET=amd64_win
 $target32 = nil   # --target=i386 or i386_regparm3: the 32-bit QBE target the (32-bit) IR is emitted for
 
@@ -1179,7 +1179,7 @@ Qbe.no_pie = no_pie && !pic   # -fPIC wins
 Qbe.darwin = pathb_host_config("host_os").include?("darwin") || apple?(qbe_target)
 # extern data through the GOT (copy extern): on Darwin (ld64 cannot bind a dylib symbol at a page offset) and on aarch64
 # Linux (a PIE adrp to a symbol in another object or a shared library is out of its range: R_AARCH64_ADR_PREL_PG_HI21)
-# The IL's ABI is the QBE target's (an x86-64 host's PATHB_QBE_TARGET=arm64 makes AArch64 IL, as qbemir's aarch64 tests do).
+# The IL's ABI is the QBE target's (an x86-64 host's PATHB_QBE_TARGET=arm64 makes AArch64 IL, as tests/pathb-jit does).
 Qbe.aarch64 = %w[aarch64 arm64].include?(pathb_host_config("host_cpu")) || arm64_target?(qbe_target)
 # Windows x64: through a .refptr.SYM cell, as MinGW's gcc (win_refptrs): the object may be a DLL's.
 Qbe.win64 = qbe_target == "amd64_win"
@@ -1187,8 +1187,7 @@ rv64 = qbe_target == "rv64"
 Qbe.got_extern = Qbe.darwin || Qbe.aarch64 || Qbe.win64 || rv64
 # Where a plain load is no acquire and a plain store no release
 Qbe.weak_order = arm64_target?(qbe_target) || rv64
-# (--il-only: the JIT of tools/qbe-mir reads it, which does not know the ordered loads and stores)
-Qbe.xadd = Qbe.cmpxchg = Qbe.jtab = !Qbe.weak_order || !$il_only
+Qbe.xadd = Qbe.cmpxchg = Qbe.jtab = true
 
 file = args.first
 # A 32-bit module (the front end's --target=linux_i686: its layout has (pointer 4)) goes to QBE's i386 targets: pointers are of class w
@@ -1378,6 +1377,8 @@ unless x86_asm.empty? || x87_target_x86_64?
   return EXIT_PARTIAL
 end
 phase_lap("IL markers")
+# (--il-only: tools/pathb-jit reads it, for which the thunks, appended to the assembly below, are part of the IL)
+il << "# pathb-text #{[x87_asm].pack("m0")}\n" if $il_only && !x87_asm.empty?
 File.write($il_path, il) if $il_path
 phase_lap("IL write")
 if $il_only

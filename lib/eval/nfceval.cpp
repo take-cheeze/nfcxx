@@ -1,6 +1,6 @@
 // nfceval implementation. See nfceval.hpp and docs/notes/eval.md. Finding the driver, hashing, the cache directory, running the
-// driver and dlopen are in nfceval_build.hpp (shared with the tier of lib/ast); the qbemir route's loading of qbemir and of the IL
-// is in nfceval_qbemir.hpp.
+// driver and dlopen are in nfceval_build.hpp (shared with the tier of lib/ast); the jit route's loading of the JIT and of the IL
+// is in nfceval_jit.hpp.
 #include "nfceval.hpp"
 
 #include <cctype>
@@ -10,7 +10,7 @@
 #include <map>
 
 #include "nfceval_build.hpp"
-#include "nfceval_qbemir.hpp"
+#include "nfceval_jit.hpp"
 
 namespace nfceval {
 
@@ -98,23 +98,18 @@ bool unspellable(const std::string& t) {
 }
 
 struct Loaded {
-  void* handle = nullptr;      // the shared object (null on the qbemir route)
-  jit::Unit unit;              // the qbemir route: the snippet's code
+  void* handle = nullptr;      // the shared object (null on the jit route)
+  jit::Unit unit;              // the jit route: the snippet's code
   int (*entry)(void* const*, void*, char*, unsigned long) = nullptr;
   unsigned long used = 0;      // the engine's eval count at its last eval (least recently used: the smallest)
   unsigned active = 0;         // evals of it running (re-entrant ones): not forgotten while running
-  bool kept = false;           // qbemir would not release it (jit::release): it stays, and set_max_loaded does not count it
+  bool kept = false;           // the JIT would not release it (jit::release): it stays, and set_max_loaded does not count it
 };
 
 Engine::Route route_from_env() {
   const char* e = std::getenv("NFCEVAL_JIT");
-  return e && std::strcmp(e, "qbemir") == 0 ? Engine::Route::qbemir : Engine::Route::shared_object;
-}
-
-int opt_from_env() {
-  const char* e = std::getenv("NFCEVAL_QBEMIR_OPT");
-  if (e && *e >= '0' && *e <= '3' && !e[1]) return *e - '0';
-  return 2;
+  // ("qbemir": the name from before 2026-12-25)
+  return e && (std::strcmp(e, "pathb") == 0 || std::strcmp(e, "qbemir") == 0) ? Engine::Route::jit : Engine::Route::shared_object;
 }
 
 }  // namespace
@@ -136,8 +131,7 @@ struct Engine::Impl {
   unsigned max_loaded = 0, forgotten = 0;
   std::size_t gone_cached = 0, gone_compiled = 0;  // jit_cached/jit_compiled of the snippets forgotten
   Route route = route_from_env();
-  std::string qbemir_lib;  // "": jit::default_lib
-  int qbemir_opt = opt_from_env();
+  std::string jit_lib;  // "": jit::default_lib
   const jit::Api* api = nullptr;
 
   std::string cache_dir() {
@@ -181,9 +175,9 @@ struct Engine::Impl {
     }
   }
 
-  // The qbemir route: the IL (cached as BASE.ssa; the driver runs only when it is not there), compiled by qbemir with its code
-  // cache in <cache>/qbemir.
-  Loaded& load_qbemir(const std::string& key, const std::string& src, const std::string& base) {
+  // The jit route: the IL (cached as BASE.ssa; the driver runs only when it is not there), compiled in this process, with the code
+  // cached in <cache>/jit.
+  Loaded& load_jit(const std::string& key, const std::string& src, const std::string& base) {
     std::string ssa = base + ".ssa";
     if (!file_exists(ssa)) {
       static const char* const extra[] = {"-c", nullptr};
@@ -196,25 +190,25 @@ struct Engine::Impl {
     // An object instead of IL: the driver fell back to another backend (Path B refused the unit), or does not know NFCXX_PATHB_IL
     if (il.empty() || il.compare(0, 4, "\x7f" "ELF") == 0) {
       ::unlink(ssa.c_str());
-      throw Error("nfceval: the driver wrote no QBE IL for " + base + ".cpp (Path B refused the unit, or the driver has no "
+      throw Error("nfceval: the driver wrote no IL for " + base + ".cpp (Path B refused the unit, or the driver has no "
                   "NFCXX_PATHB_IL); use the shared_object route");
     }
     std::string err;
     if (!api) {
       jit::Locked l;
-#ifdef NFCEVAL_QBEMIR_DEFAULT_LIB
-      std::string lib = qbemir_lib.empty() ? jit::default_lib(__FILE__, NFCEVAL_QBEMIR_DEFAULT_LIB) : qbemir_lib;
+#ifdef NFCEVAL_JIT_DEFAULT_LIB
+      std::string lib = jit_lib.empty() ? jit::default_lib(__FILE__, NFCEVAL_JIT_DEFAULT_LIB) : jit_lib;
 #else
-      std::string lib = qbemir_lib.empty() ? jit::default_lib(__FILE__) : qbemir_lib;
+      std::string lib = jit_lib.empty() ? jit::default_lib(__FILE__) : jit_lib;
 #endif
       api = jit::api(lib, &err);
       if (!api) throw Error("nfceval: " + err);
     }
-    std::string code = cache_dir() + "/qbemir";
+    std::string code = cache_dir() + "/jit";
     err = build::ensure_cache_dir(code);
     if (!err.empty()) throw Error("nfceval: " + err);
     jit::Unit u;
-    if (!jit::load(*api, il, ssa, code, qbemir_opt, "nfceval_entry", &u, &err)) throw Error("nfceval: " + err);
+    if (!jit::load(*api, il, ssa, code, "nfceval_entry", &u, &err)) throw Error("nfceval: " + err);
     ++loads;
     Loaded& l = loaded[key];
     l.unit = u;
@@ -226,7 +220,7 @@ struct Engine::Impl {
     auto it = loaded.find(key);
     if (it != loaded.end()) return it->second;
     ensure_cache();
-    if (route == Route::qbemir) return load_qbemir(key, src, cache_dir() + "/nfceval-" + key);
+    if (route == Route::jit) return load_jit(key, src, cache_dir() + "/nfceval-" + key);
     std::string base = cache_dir() + "/nfceval-" + key;
     std::string so = base + ".so";
     if (!file_exists(so)) {
@@ -249,7 +243,7 @@ struct Engine::Impl {
     return l;
   }
 
-  // Unloads the snippet under KEY (Engine::forget): false when it is not loaded, is running, or qbemir keeps it.
+  // Unloads the snippet under KEY (Engine::forget): false when it is not loaded, is running, or the JIT keeps it.
   bool forget(const std::string& key) {
     auto it = loaded.find(key);
     if (it == loaded.end() || it->second.active || it->second.kept) return false;
@@ -271,7 +265,7 @@ struct Engine::Impl {
     return true;
   }
 
-  // set_max_loaded: forgets the least recently used snippets beyond the limit (not the running ones, nor those qbemir keeps).
+  // set_max_loaded: forgets the least recently used snippets beyond the limit (not the running ones, nor those the JIT keeps).
   void trim() {
     if (!max_loaded) return;
     for (;;) {
@@ -292,8 +286,8 @@ struct Engine::Impl {
     std::string k = src;
     k += "\n//driver:" + driver;
     for (const std::string& f : flags) k += "\n//flag:" + f;
-    if (route == Route::qbemir) {
-      k += "\n//route:qbemir";  // the IL (always Path B's); qbemir's code cache has a key of its own (the IL, MIR's level, its build)
+    if (route == Route::jit) {
+      k += "\n//route:jit";  // the IL (always Path B's); the code cache has a key of its own (the IL, the JIT's build)
     } else {
       const char* be = std::getenv("NFCXX_BACKEND");
       k += std::string("\n//backend:") + (be ? be : "");
@@ -314,12 +308,8 @@ Engine& Engine::set_route(Route r) {
   return *this;
 }
 Engine::Route Engine::route() const { return p_->route; }
-Engine& Engine::set_qbemir_lib(std::string path) {
-  p_->qbemir_lib = std::move(path);
-  return *this;
-}
-Engine& Engine::set_qbemir_opt(int level) {
-  p_->qbemir_opt = level < 0 ? 0 : level > 3 ? 3 : level;
+Engine& Engine::set_jit_lib(std::string path) {
+  p_->jit_lib = std::move(path);
   return *this;
 }
 
@@ -465,7 +455,6 @@ void Engine::run(const std::string& code, const std::string& r_type, void* resul
   ++l.active;
   int rc = l.entry(table.data(), result, err, sizeof err);
   --l.active;
-  if (!l.handle) jit::after_call(*p_->api, &l.unit);
   p_->trim();
   if (rc != 0) throw RuntimeError(err);
 }

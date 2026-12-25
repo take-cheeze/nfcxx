@@ -299,6 +299,7 @@ jobs:
               tests/pathb-eh-tables/run.sh
               tests/qbe-as/run.sh
               tests/pathb-cg/cross.sh arm64
+              tests/pathb-jit/all.sh
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh
@@ -817,6 +818,9 @@ jobs:
               tests/pathb-eh-tables/run.sh --all
               tests/qbe-as/run.sh
               tests/pathb-cg/run.sh
+              sudo apt-get install -y -q --no-install-recommends gdb
+              tests/pathb-jit/all.sh
+              PATHB_JIT_ARCH=riscv64 tests/pathb-jit/all.sh
               tests/pathb-cg/no-qbe.sh
               ruby tests/mrustc/check-asm-cut.rb
               tests/pathb-cg/cross.sh arm64

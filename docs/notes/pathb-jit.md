@@ -1,0 +1,95 @@
+# pathb-jit: Path B's IL to machine code in process
+
+`tools/pathb-jit` compiles the IL that Path B writes ([docs/il](../il/il.txt)) to machine code in memory, in the calling process: `tools/pathb-cg` makes the
+assembly, `tools/qbe-as` the objects, and a loader puts them into memory. It is the code generator and the assembler of a normal build, so the code is the same as
+a native build's (without its `-O` extras: loops are not vectorized). There is no child process, file or `dlopen`. `lib/eval` can run snippets with it ([eval.md](eval.md), "In process").
+
+It took the place of `tools/qbe-mir` (qbemir), which had two code generators of other projects, MIR and sljit (the submodules `3rd/mir` and `3rd/sljit`), and a translator
+from the IL for each. Those, `scripts/setup-qbe-mir.sh` and the `QBEMIR_*` variables are gone.
+
+```
+ruby scripts/pathb-jit.rb        # build/pathb-jit: libpathb-jit.so, libpathb-jit.a, pathb-jit, libnfcxxld.so
+build/pathb-jit/pathb-jit [--time] [--cache DIR] [--threads N] [-l LIB]... FILE.ssa... [-- ARG...]     # runs the units' main
+tests/pathb-jit/all.sh           # the tests; PATHB_JIT_ARCH=aarch64 or riscv64: with that machine's cross compilers and qemu
+```
+
+The IL of a program: `NFCXX_PATHB_IL=1 nfcxx -c X.cpp -o X.ssa`. C++ needs `-l libstdc++.so.6 -l libatomic.so.1 -l build/pathb-jit/libnfcxxld.so` (long double, `__int128`).
+
+The machines are x86-64, AArch64 and RISC-V (64 bits), all on Linux: the one that the library is built for. `CXX=riscv64-linux-gnu-g++ CC=riscv64-linux-gnu-gcc ruby
+scripts/pathb-jit.rb` builds `build/pathb-jit-riscv64`.
+
+## The library
+
+`tools/pathb-jit/pathb-jit.h` has the interface. A `PathbJit` is a context: add units of IL text (`pathb_jit_add_il`), link once (`pathb_jit_link`), run the constructors
+(`pathb_jit_init`), and take addresses (`pathb_jit_sym`). Contexts are independent, and any number of them may be used in any number of threads. An error is a message with the
+unit's name and the line (`pathb_jit_error`), and the process goes on.
+
+- A name that the units do not define is looked up with `dlsym`; two units with a local function of the same name have one each.
+- `pathb_jit_fini` runs the destructors, those that the code registered with `__cxa_atexit` too, as a `dlclose` does, and `pathb_jit_free` frees the code. Both refuse when the code
+  imports something that registers a handler which cannot run early (`atexit`, `on_exit`, the destructor of a `thread_local` object).
+- The `.so` has the C++ runtime inside and exports `pathb_jit_*` and GDB's two names. The `.a` is one object with the same names; the host links `-ldl -lpthread`.
+
+## How it works
+
+1. `compile.cpp` finds where each definition of a unit begins, without reading it, and cuts the unit into parts. Up to four threads (`pathb_jit_threads`) take the parts, when there
+   are 12 KB of IL for each; a small unit stays in the caller's thread. A part is read, compiled and assembled by itself: all of its types, and its own data and functions. Within a part each
+   stage goes over 48 functions before the next stage starts, which keeps the stage's code in the processor's cache (a tenth of the time).
+2. What the unit does not define is reached through a slot, as in position-independent code, and calls that are too far through a stub.
+3. `load.cpp` puts the sections of all objects into one mapping, resolves the names (the first definition that is not weak) and applies the relocations (`reloc.cpp`); then the code becomes
+   executable and read-only. The unwind tables go to the process's unwinder, so exceptions pass between the code and the host.
+
+What Path B adds to its assembly is a comment of the IL, `# pathb-WORD ...`: `startup` (constructors and destructors), `text` (assembly), `object` (an object: the helpers of GNU vectors,
+which the C++ compiler makes), `weak`, `alias`, and AArch64's `hidden-...`. The small functions that `scripts/pathb-ssa-build` appends (`pathb_check`, `__pathb_fence`, ...) are the
+library's own.
+
+### Inline asm
+
+An inline `asm` is a function in assembly, in a `# pathb-text` comment ([inline-asm.md](inline-asm.md)). `tools/qbe-as` assembles it in process; what it refuses goes to `$CC`
+(or `cc`) in a child process, as everything does with `PATHB_JIT_AS=cc`. `PATHB_JIT_DEBUG=1` says which one it was. Unlike a linker, the loader has no indirect functions (`ifunc`).
+
+### Thread-local data
+
+The address of a thread-local variable is the result of a call (`tls.cpp`), made once per function where all of its uses are behind it and outside of loops. Each thread gets a context's block when it
+first asks, and it is freed when the thread ends, after the destructors of `thread_local` objects.
+
+### Frame and return addresses
+
+`__builtin_frame_address(0)` and `__builtin_return_address(0)` are calls that read the caller's frame, as in a native build. On riscv64 the code keeps no chain of frames, so
+`__builtin_frame_address(1)` has no meaning there.
+
+### Memory
+
+Small vectors that are made and dropped took a quarter of the compile time with `malloc`. `tools/pathb-cg/alloc.cpp` has a `new` and `delete` of its own with lists of free blocks by size, without locks,
+for a thread while a `cg::Heap` lives; the `pathb-cg` program uses it too. In `libpathb-jit.a` they are not there, as they would be the host's.
+
+## Code cache
+
+`pathb_jit_cache(j, DIR)` keeps the objects of a context in one file, named by a hash of the units and of the library's build. It is checked against damage, and read, loaded and relocated instead
+of compiling; a file is written under another name and renamed. The directory stays within `PATHB_JIT_CACHE_MAX` bytes (with `K`, `M` or `G`; 256M by default, 0 for no bound): a write
+that goes past it removes the files that were used least recently, down to three quarters. `pathb-jit --cache-trim DIR` does it by hand.
+
+## Debuggers
+
+GDB's JIT interface gets the objects with their addresses, when the process is traced at the link or with `PATHB_JIT_GDB=1`: names in backtraces, breakpoints by name, the call frame information of inline
+asm, and lines (`NFCXX_IR_LOC=1 nfcxx -g`, `pathb-ssa-build --debug-lines`). `PATHB_JIT_GDB=0` turns it off. `PATHB_JIT_DUMP=1` prints the assembly.
+
+## Cost
+
+x86-64, 4 cores, ms; the best of 40 rounds of a new context, its link and its release. `big.ssa` is 500 small functions (360 KB of IL), `eh.ssa` the 372 functions of
+`tests/pathb-ir/eh_libstdcxx_throw` (400 KB). qbemir's columns are its last version's; it compiled in one thread.
+
+| compile | pathb-jit | with 2 threads | with 1 thread | sljit | MIR `-O0` | MIR `-O2` |
+|---|---:|---:|---:|---:|---:|---:|
+| `big.ssa` | 4.8 | 8.6 | 14.5 | 5.4 | 38.6 | 88 |
+| `eh.ssa` | 4.5 | 7.2 | 13.2 | 8.8 | 48.6 | 63.6 |
+
+One thread alone needs more time than sljit did, which allocated registers in one pass and optimized nothing, and less than MIR at any level.
+
+| run (`tests/pathb-jit/host/kernels.ssa`) | pathb-jit | sljit | MIR `-O2` |
+|---|---:|---:|---:|
+| `kdot` | 10.3 | 17.8 | 13.3 |
+| `kmatmul` | 8.2 | 15.7 | 6.8 |
+| `kcollatz` | 57.8 | 106 | 57 |
+| `kfib` | 8.8 | 11.8 | 19.8 |
+
+qbemir could compile a function at its first call, and compile sljit's hot functions again with MIR. Here all of a unit is compiled at the link, once.
