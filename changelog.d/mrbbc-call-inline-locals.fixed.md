@@ -1,1 +1,2 @@
 - mrbbc: a local of an inlined method that only one path assigns is nil at each call. It kept the value the call before left when the call ran again from the same site.
+- mrbbc: a method with an optional parameter is no longer inlined (`CALL_INLINE`): its body started at the default's code, which overwrote the argument the call gave.

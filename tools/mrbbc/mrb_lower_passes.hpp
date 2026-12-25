@@ -5911,7 +5911,8 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
   if (insns.empty() || insns[0].op != mrb::OP_ENTER) return refute();
   Params lp;
   if (!body_params(*body, lp)) return refute();
-  if (lp.rest != 0 || lp.kd != 0 || lp.kdict || lp.blk || lp.noblock) return refute();
+  // (an optional parameter's ENTER picks where the body starts by the count of arguments: the body here runs from its top)
+  if (lp.opt != 0 || lp.rest != 0 || lp.kd != 0 || lp.kdict || lp.blk || lp.noblock) return refute();
   int count = 0, returns = 0;
   std::set<std::size_t> pcs;
   for (const auto &in : insns) pcs.insert(in.pc);
@@ -5987,6 +5988,7 @@ const char *g_inline_why = std::getenv("MRBBC_INLINE_WHY");
 bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsigned a, unsigned recv, unsigned n,
                       const mrb::Insn &in) {
   if (!g_inline_calls || m < 0) return false;
+  if (const char *skip = std::getenv("MRBBC_INLINE_SKIP"); skip != nullptr && (" " + std::string(skip) + " ").find(" " + name + " ") != std::string::npos) return false;
   const Shared::InlCallee *e = inline_callee(sh, m);
   auto why = [&](const char *reason) {
     if (g_inline_why != nullptr && name == g_inline_why) std::fprintf(stderr, "call_inline: %s at pc %zu: %s\n", name.c_str(), in.pc, reason);
@@ -6032,7 +6034,8 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
   }
   const std::string dst = c.reg(a);
   ++g_inline_sites;
-  if (g_inline_why != nullptr && name == g_inline_why) std::fprintf(stderr, "call_inline: %s inlined at pc %zu\n", name.c_str(), in.pc);
+  if (g_inline_why != nullptr && (name == g_inline_why || std::strcmp(g_inline_why, "*") == 0))
+    std::fprintf(stderr, "call_inline: %s inlined at pc %zu\n", name.c_str(), in.pc);
   c.regmap = &map;
   const std::size_t site_pc = c.pc;  // (the site's own again after the body: an arm of a guard goes on lowering the send)
   const std::size_t synth = static_cast<std::size_t>(in.pc) * 131072 + 1;
