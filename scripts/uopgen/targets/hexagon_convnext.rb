@@ -907,21 +907,15 @@ module UopGen
       INL void poll(void) { unsigned st; __asm__ volatile("%0 = dmpoll" : "=r"(st) : : "memory"); (void)st; rest(); }
       /* the accumulators += a row of n activation tiles * a column of weight tiles, up to 32 tiles a read; a read that crosses a
        * 1 MB boundary can kill the process (V68) */
-      #ifndef READ
-      #define READ 32
-      #endif
       INL void multiply(const unsigned char* a, const unsigned char* w, int n) {
         for (int k = 0, m; k < n; k += m) {
           const int pw = (int)((0x100000 - ((uintptr_t)(w + k * 2048) & 0xFFFFF)) >> 11);
           const int pa = (int)((0x100000 - ((uintptr_t)(a + k * 2048) & 0xFFFFF)) >> 11);
-          m = n - k < pw ? n - k : pw;
+          m = n - k < 32 ? n - k : 32;
+          if (m > pw) m = pw;
           if (m > pa) m = pa;
-          const unsigned char *x = a + k * 2048, *y = w + k * 2048;
-          int i = 0;
-          for (; i + READ <= m; i += READ, x += READ * 2048, y += READ * 2048)
-            __asm__ volatile("{ activation.hf = mxmem(%0,%1):deep\n weight.hf = mxmem(%2,%3) }" ::"r"(x), "r"(READ * 2048 - 1), "r"(y), "r"(READ * 2048 - 1) : "memory");
-          if (i < m)
-            __asm__ volatile("{ activation.hf = mxmem(%0,%1):deep\n weight.hf = mxmem(%2,%3) }" ::"r"(x), "r"((m - i) * 2048 - 1), "r"(y), "r"((m - i) * 2048 - 1) : "memory");
+          const int l = m * 2048 - 1;
+          __asm__ volatile("{ activation.hf = mxmem(%0,%1):deep\n weight.hf = mxmem(%2,%3) }" ::"r"(a + k * 2048), "r"(l), "r"(w + k * 2048), "r"(l) : "memory");
         }
       }
       INL void store_tile(unsigned char* o) { __asm__ volatile("mxmem(%0,%1):after.hf = acc" ::"r"(o), "r"(0) : "memory"); }
