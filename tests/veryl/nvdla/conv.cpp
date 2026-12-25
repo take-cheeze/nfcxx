@@ -46,14 +46,18 @@
 // The weights begin at row weight_row, of ROW bytes each: 8 for each of KERNELS kernels, and with 4 as many again, used with wide only. clip is up to 30, shift up to 31, bias_shift up to 16. |sum| has to be
 // below 2**30, as it is with less than 2**16 weights a kernel.
 // With wide (KERNELS 4, kernels a multiple of 8, atoms * kw * kh at least 2) a step is for all 8 kernels of a group, and a row has the 8
-// channels of each. With depthwise it takes a product for each, and their weights are the first 8 bytes of a row; the 56 behind them are not
-// used.
+// channels of each. With depthwise kernel N has its own channel of the step's atom, times the first of its 8 bytes; the two behind it are
+// for that channel 3 and 6 steps before, and the others are not used: all of these are 0 but for slide.
+// With slide (wide and depthwise, a kernel of 3x3) a step is for a row of the kernel: its last column is read, and the two before it
+// are what was read 3 and 6 steps before, in the same line. So kw is 1, sx is 1 and ow counts the columns of the input from the first kernel's
+// last one on, with those between two kernels: (outputs of a line - 1) * slide + 3 with the two in front, slide being the stride. The sum of
+// a column where no kernel ends is stored where the next one's goes.
 // The kernels' operands begin at first_kernel, the output at out[first_out], both multiples of 8. corner may have a place in feature added.
 extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_t operand[], int8_t out[], int16_t w, int16_t h,
                      int16_t line, int16_t surface, int16_t atoms, int16_t kernels, int16_t kw, int16_t kh, int16_t sx, int16_t sy,
                      int16_t left, int16_t top, int16_t ow, int16_t oh, int16_t out_surface, int8_t pad, uint8_t clip,
                      uint8_t bias_shift, uint8_t shift, bool relu, int16_t weight_row, bool depthwise, bool max,
-                     int16_t step_row, int16_t corner, int16_t first_kernel, int16_t first_out, bool wide) {
+                     int16_t step_row, int16_t corner, int16_t first_kernel, int16_t first_out, bool wide, uint8_t slide) {
     const bool eight = KERNELS == 4 && wide;
     const int16_t at_once = eight ? 8 : KERNELS;
     // What to add before a shift right by clip that rounds halves away from 0: to a sum below 0 one less.
@@ -69,6 +73,25 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
     int16_t wt = weight_row, wt_k = weight_row, wt_group = weight_row; // rows of the weights: this one, this kernel's first, the group's
     int16_t to = first_out, to_surface = first_out, rest = kernels - at_once; // the kernels after these
     bool first = true, done = false;
+    int16_t skip = slide != 0 ? 2 : 0; // with slide: columns before the next one that a kernel ends in
+#if KERNELS == 4
+    // The atoms of the last 6 steps.
+#define HELD(L) int8_t held1##L = 0, held2##L = 0, held3##L = 0, held4##L = 0, held5##L = 0, held6##L = 0;
+    HELD(0) HELD(1) HELD(2) HELD(3) HELD(4) HELD(5) HELD(6) HELD(7)
+    const bool own = wide && depthwise; // each kernel has its channel
+#define IN0(N) (own ? d##N : d0)
+#define IN1(N) (own ? held3##N : d1)
+#define IN2(N) (own ? held6##N : d2)
+#else
+#define IN0(N) d0
+#define IN1(N) d1
+#define IN2(N) d2
+#endif
+#define IN3(N) d3
+#define IN4(N) d4
+#define IN5(N) d5
+#define IN6(N) d6
+#define IN7(N) d7
     // What one step leaves for the next one to go on with is in a register, so these cut the arithmetic into shorter paths. The
     // number is how many steps ago the step began that a value belongs to; `done5` ends the loop when the last one is through.
     bool first1 = false, done1 = false, done2 = false, done3 = false, done4 = false, done5 = false;
@@ -149,20 +172,24 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
 #define PRODUCT(N, L) p##N##L
 #define MULTIPLY(N, L) \
         const int8_t w##N##L = weight[wt_row * ROW + N * 8 + L]; \
-        const int32_t p##N##L = d##L * w##N##L;
+        const int32_t p##N##L = IN##L(N) * w##N##L;
 #define PRODUCTS(N) MULTIPLY(N, 0) MULTIPLY(N, 1) MULTIPLY(N, 2) MULTIPLY(N, 3) MULTIPLY(N, 4) MULTIPLY(N, 5) MULTIPLY(N, 6) MULTIPLY(N, 7)
         EACH(PRODUCTS)
 #define SUM(N) \
         const int32_t all##N = ((PRODUCT(N, 0) + PRODUCT(N, 1)) + (PRODUCT(N, 2) + PRODUCT(N, 3))) + \
                                ((PRODUCT(N, 4) + PRODUCT(N, 5)) + (PRODUCT(N, 6) + PRODUCT(N, 7))); \
-        sum##N = eight && depthwise ? PRODUCT(0, N) : all##N;
+        sum##N = all##N;
         EACH(SUM)
 #define SUM_MORE(M, N) \
         PRODUCTS(M) \
         const int32_t all##M = ((PRODUCT(M, 0) + PRODUCT(M, 1)) + (PRODUCT(M, 2) + PRODUCT(M, 3))) + \
                                ((PRODUCT(M, 4) + PRODUCT(M, 5)) + (PRODUCT(M, 6) + PRODUCT(M, 7))); \
-        sum##M = depthwise ? PRODUCT(0, M) : all##M;
+        sum##M = all##M;
         EACH_MORE(SUM_MORE)
+#if KERNELS == 4
+#define HOLD(L) held6##L = held5##L, held5##L = held4##L, held4##L = held3##L, held3##L = held2##L, held2##L = held1##L, held1##L = d##L;
+        HOLD(0) HOLD(1) HOLD(2) HOLD(3) HOLD(4) HOLD(5) HOLD(6) HOLD(7)
+#endif
 
         const bool end_s = s == 1, end_r = end_s && r == 1, end_a = end_r && a == 1, end_x = end_a && x == 1, end_y = end_x && y == 1;
         const int16_t next_k = k + at_once, next_rest = rest - at_once;
@@ -188,7 +215,8 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         step = end_group && rest < 8 ? rest >> LOG_KERNELS : step;
         const int16_t next_to = to + 8, next_surface = to_surface + out_surface * 8;
         to_surface = end_group ? next_surface : to_surface;
-        to = end_y ? to_surface : end_a ? next_to : to;
+        to = end_y ? to_surface : end_a && skip == 0 ? next_to : to;
+        skip = slide == 0 ? 0 : end_x ? 2 : !end_a ? skip : skip == 0 ? slide - 1 : skip - 1;
         s = end_s ? kw : s - 1;
         r = end_r ? kh : end_s ? r - 1 : r;
         a = end_a ? atoms : end_r ? a - 1 : a;
