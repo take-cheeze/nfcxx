@@ -1,6 +1,7 @@
 // Stores on other machines and binary caches on the web (docs/notes/nix.md, "Other machines"): ssh:// and ssh-ng:// (remote.cpp), what
 // "nix-store --serve" answers (serve.cpp), remote builders (builders.cpp), and curl's arguments for http(s):// and s3:// (webcache.cpp).
 #pragma once
+
 #include "store.hpp"
 
 struct UriParts;
@@ -11,6 +12,8 @@ struct Wire {
   Str rbuf, wbuf;
   size_t at = 0;
   uint64_t taken = 0;           // by strings since the last question, which is bounded
+  std::function<size_t(char *, size_t)> from = {};   // read from this and not from IN; 0 at its end
+  const char *kind = "answer";                              // what comes from there, for messages
   std::function<Str()> ended;   // says why there is no more to read
   void read(char *p, size_t n);
   uint64_t num();
@@ -36,10 +39,13 @@ const uint64_t serveMagic1 = 0x390c9deb, serveMagic2 = 0x5452eecb, serveVersion 
 struct BuildReply {
   uint64_t status = 0;   // 0 built, 1 substituted, 2 valid already, 13 the same by another derivation; others are failures
   Str error;
+  std::map<Str, Realisation> outputs = {};
   bool ok() const { return status <= 2 || status == 13; }
 };
+void putOutputs(Wire &w, const BuildReply &b);
 struct RemoteStore {
   Str name;   // for messages: no parameters
+  bool noSigs = false;   // put() asks it to take paths without a signature, also when require-sigs is on
   virtual ~RemoteStore() = default;
   virtual StrSet have(const StrSet &paths, bool substitute) = 0;
   virtual std::map<Str, PathInfo> infos(const StrSet &paths, bool closure) = 0;   // of those that are there
@@ -47,15 +53,22 @@ struct RemoteStore {
   virtual void get(const PathInfo &i, const std::function<void(const Source &)> &use) = 0;
   virtual void put(const PathInfo &i, const std::function<void(const Sink &)> &give) = 0;
   virtual BuildReply build(const Str &drv, const Derivation &d) = 0;
+  virtual void buildAll(const Strs &want) = 0;   // paths, and DRV!OUTPUT of derivations that are there; throws when one fails
+  virtual void putLog(const Str &, const Str &) { throw Error("build logs cannot be copied to '" + name + "' (ssh-ng:// can)"); }
+  virtual void addSigs(const Str &, const Strs &) { throw Error("signatures cannot be added in '" + name + "' (ssh-ng:// can)"); }
+  virtual Json about() { return Json::object(); }
+  virtual std::optional<Realisation> realisation(const Str &, const Str &) { return {}; }   // ssh:// has no such questions
+  virtual bool addRealisation(const Realisation &) { return false; }
 };
-bool isRemoteUri(const Str &uri);
+bool isRemoteUri(const Str &uri);   // also "daemon" and unix://SOCKET, for a daemon of this host
 // LOG gets the lines that the other side writes to its standard error; without it they go to ours
 std::unique_ptr<RemoteStore> connectRemote(const Str &uri, const std::function<void(const Str &)> &log = nullptr);
 
 // copy.cpp: the other end of a transfer into this store
 void mayAdd(const PathInfo &i, bool sigs = true);
 // reads all of the archive, also when the path is there; LOCKED: by the caller
-void receivePath(const PathInfo &i, const Source &src, bool locked = false);
+// CHECK: what a derivation says about its outputs too
+void receivePath(const PathInfo &i, const Source &src, bool locked = false, bool check = false);
 
 // --- builders.cpp ---
 struct BuildNeeds {
@@ -91,3 +104,8 @@ void webPut(const WebCache &c, const Str &name, const Str &file, const Str &type
 
 // --- serve.cpp ---
 int serveStore(bool write);
+
+// --- daemon.cpp ---
+void daemonArgs(Strs &in);   // "nix-daemon" as "daemon"
+bool daemonFlag(const Str &a);
+int runDaemon(const Strs &pos);
