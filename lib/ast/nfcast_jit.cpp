@@ -1215,8 +1215,14 @@ struct Gen {
     fail(m);
     return -1;
   }
-  // A deopt at a table operation (see new_site): true when the site is made.
+  // A deopt at a table operation (see new_site): true when the site is made. While an element is read into a local (FINISH_K, see
+  // index_value) the deopt is that read's FINISH site: the interpreter runs the statement, and the rest of the iteration.
+  int finish_k = 0;
   bool tdeopt(int cc) {
+    if (finish_k) {
+      deopt_jump(cc, finish_k);
+      return true;
+    }
     int k = new_site(true);
     if (!k) return false;
     deopt_jump(cc, k);
@@ -1257,11 +1263,52 @@ struct Gen {
   // A table element (K_INDEX) or a vararg (K_VAINDEX with a key) read as a number, into RAX: an integer, or a float when FLT. Any
   // other element is a deopt. DFLT (`elem ?? dflt`): a nil element gives the value of DFLT instead, which must be of the same kind;
   // for a table only when it has no metatable (an __index could answer a nil), else that is a deopt too.
-  int index_value(Node* n, bool flt, Node* dflt = nullptr) {
+  // The kind is the kind of the table's first element (of the first vararg) in the frame the loop is compiled in, when that is a
+  // number: arrays are mostly of one kind, and an integer read beside a float operand is converted like any integer. Else it is FLT,
+  // the caller's guess from the other operand. With DFLT it is the kind of DFLT.
+  // In a condition or a table store (tab_ok) a deopt runs that unit in the interpreter and the code goes on. Anywhere else the value
+  // goes to a local, whose kind the interpreter's value might not have: the deopt is a FINISH site (see finish_site), which leaves
+  // the code for the rest of the iteration.
+  int peek_kind(const TierView& v) const {
+    if (!fr) return TY_NONE;
+    const Value* e = nullptr;
+    if (v.kind == TierView::K_VAINDEX) {
+      if (fr->nva > 0) e = &fr->va[0];
+    } else {
+      TierView tv;
+      tier_view(v.kids[0], tv);
+      if (tv.kind != TierView::K_LOCAL || tv.flag || declared.count(tv.slot)) return TY_NONE;
+      const Value& t = fr->base[tv.slot];
+      if (t.t != T_TAB) return TY_NONE;
+      if (t.tab()->asize > 0) e = &t.tab()->arr[0];
+    }
+    return !e ? TY_NONE : e->t == T_INT ? TY_INT : e->t == T_FLT ? TY_FLT : TY_NONE;
+  }
+  // FLEX: the value is an operand of float arithmetic whose other operand is a float (the caller knows), so an integer element is as
+  // good as a float one: it is converted, as the interpreter converts the integer operand of such an operation. The result is a float.
+  int index_value(Node* n, bool flt, Node* dflt = nullptr, bool flex = false) {
+    struct Restore {
+      int& ref;
+      int old;
+      ~Restore() { ref = old; }
+    } restore{finish_k, finish_k};
+    if (!tab_ok && !finish_k) {
+      finish_k = finish_site();
+      if (!finish_k) return TY_NONE;
+    }
+    return index_value_(n, flt, dflt, flex && !dflt);
+  }
+  int index_value_(Node* n, bool flt, Node* dflt, bool flex) {
     TierView v;
     tier_view(n, v);
     const bool va = v.kind == TierView::K_VAINDEX;
-    if (!tab_ok) return failt("a table element read into a local, or in an expression outside a condition or a table store");
+    int pk = peek_kind(v);
+    if (dflt) {
+      if (leaf(dflt)) flt = is_float_leaf(dflt);
+      if (pk != TY_NONE && (pk == TY_FLT) != flt) return failt("a '??' whose two values are of different kinds (an integer and a float)");
+    } else if (pk != TY_NONE && !flex) {
+      flt = pk == TY_FLT;
+    }
     int tr = -1;
     if (!va) {
       tr = table_of(v.kids[0]);
@@ -1272,7 +1319,7 @@ struct Gen {
     if (va ? !vararg_addr(nil_l) : !elem_addr(tr)) return TY_NONE;
     if (!va) access(sizeof(Value), 0);  // (the interpreter's read of a vararg counts no bytes)
     a.movzx_eax_mem8(RCX);
-    a.cmp_eax_imm8(static_cast<std::uint8_t>(flt ? T_FLT : T_INT));
+    if (!flex) a.cmp_eax_imm8(static_cast<std::uint8_t>(flt ? T_FLT : T_INT));
     if (dflt) {
       a.jcc(CC_E, have);
       a.test_eax_eax();
@@ -1293,15 +1340,31 @@ struct Gen {
       a.bind(end);
       return flt ? TY_FLT : TY_INT;
     }
+    if (flex) {  // a float as it is, an integer converted
+      int isf = a.label(), end = a.label();
+      a.cmp_eax_imm8(static_cast<std::uint8_t>(T_FLT));
+      a.jcc(CC_E, isf);
+      a.cmp_eax_imm8(static_cast<std::uint8_t>(T_INT));
+      if (!tdeopt(CC_NE)) return TY_NONE;
+      a.load64_mem(RAX, RCX, 8);
+      a.cvtsi2sd(0, RAX);
+      a.movq_r_x(RAX, 0);
+      a.jmp(end);
+      a.bind(isf);
+      a.load64_mem(RAX, RCX, 8);
+      a.bind(end);
+      return TY_FLT;
+    }
     if (!tdeopt(CC_NE)) return TY_NONE;
     a.load64_mem(RAX, RCX, 8);
     return flt ? TY_FLT : TY_INT;
   }
-  // The value of N as a number of the kind a table element is read as: a table read takes the float kind when its other operand is a float.
-  int expr_hint(Node* n, bool flt) {
+  // The value of N as a number of the kind a table element is read as: a table read takes the float kind when its other operand is a
+  // float, and with FLEX (float arithmetic) an integer element is converted there.
+  int expr_hint(Node* n, bool flt, bool flex = false) {
     TierView v;
     tier_view(n, v);
-    if (v.kind == TierView::K_INDEX || (v.kind == TierView::K_VAINDEX && !v.name)) return index_value(n, flt);
+    if (v.kind == TierView::K_INDEX || (v.kind == TierView::K_VAINDEX && !v.name)) return index_value(n, flt, nullptr, flex && flt);
     if (v.kind == TierView::K_COALESCE) {
       TierView lv;
       tier_view(v.kids[0], lv);
@@ -1380,7 +1443,8 @@ struct Gen {
         return failt("an operator outside the subset");
     }
     int tl = TY_NONE, tr = TY_NONE;
-    if (!binary(v.kids[0], v.kids[1], tl, tr)) return TY_NONE;
+    bool bits = v.op == AR_BAND || v.op == AR_BOR || v.op == AR_BXOR || v.op == AR_SHL || v.op == AR_SHR || v.op == AR_SAR;
+    if (!binary(v.kids[0], v.kids[1], tl, tr, !bits)) return TY_NONE;
     bool ints = tl == TY_INT && tr == TY_INT;
     switch (v.op) {
       case AR_DIV:  // x / y: a float division (a zero divisor gives inf, -inf or nan, no error)
@@ -1738,7 +1802,9 @@ struct Gen {
     return v.kind == TierView::K_CALL && !math_op_of(v);
   }
 
-  bool binary(Node* l, Node* r, int& tl, int& tr) {
+  // FLEX: the operation is arithmetic that converts an integer operand beside a float one (not a comparison, which is exact on an
+  // integer and a float): a table element beside a float leaf may then be of either kind (see index_value).
+  bool binary(Node* l, Node* r, int& tl, int& tr, bool flex = false) {
     bool lc = is_call(l), rc = is_call(r);
     if (lc && rc) return fail("two calls in one operation");
     if (rc) {  // the call is the right operand: the left one is computed first, and the call expects its kind
@@ -1761,13 +1827,13 @@ struct Gen {
       return true;
     }
     if (leaf(r)) {
-      tl = expr_hint(l, is_float_leaf(r));
+      tl = expr_hint(l, is_float_leaf(r), flex);
       if (tl == TY_NONE) return false;
       tr = leaf_into(r, RCX);
       return tr != TY_NONE;
     }
     if (leaf(l)) {
-      tr = expr_hint(r, is_float_leaf(l));
+      tr = expr_hint(r, is_float_leaf(l), flex);
       if (tr == TY_NONE) return false;
       a.mov_rcx_rax();
       tl = leaf_into(l, RAX);

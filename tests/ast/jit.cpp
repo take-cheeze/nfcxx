@@ -971,7 +971,7 @@ static void jit_on_tables(State& S) {
 // element outside the array part, a hole, a metatable, a kind other than the one read, or a store that grows the table); TREF, refused
 // (a table element read into a local, a key that is not an integer, a table built in the loop, a number indexed). Each agrees with the
 // interpreter.
-enum TabExpect { TOK, TDEOPT, TREF };
+enum TabExpect { TOK, TDEOPT, TREF, TFIN };  // TFIN: compiled, and left for the interpreter (the code need not have ended the loop)
 struct TabCase {
   const char* name;
   const char* code;
@@ -1067,12 +1067,79 @@ static const TabCase tab_cases[] = {
      "end\n"
      "return c",
      TDEOPT},
-    {"a read into a local is refused: the element's kind would change the local's type",
+    // An element read into a local: the code reads the kind the table's first element has when the loop is compiled, and an element
+    // of another kind (or a key outside the array part) leaves the code for the rest of the iteration (a FINISH site), which the
+    // interpreter runs from the statement.
+    {"a sum of elements: the read goes to a local",
      "local a = {}\n"
      "for i = 1, 10 do a[i] = i end\n"
      "local s = 0\n"
      "for i = 1, 10 do s = s + a[i] end\n"
      "return s",
+     TOK},
+    {"sums, a dot product and a maximum over integer and float arrays",
+     "local ai, af = {}, {}\n"
+     "for i = 1, 200 do ai[i] = (i * 37) % 101 af[i] = i * 0.25 end\n"
+     "local s, d, m, f = 0, 0.0, ai[1], 0.0\n"
+     "for i = 1, 200 do\n"
+     "  s = s + ai[i] * ai[201 - i]\n"
+     "  d = d + af[i] * af[i] + ai[i] * 0.5 + af[i] * ai[i]\n"
+     "  local x = ai[i]\n"
+     "  if x > m then m = x end\n"
+     "  local y, z = af[i], ai[i]\n"
+     "  f = f + y / (z + 1)\n"
+     "end\n"
+     "return s, d, m, f",
+     TOK},
+    {"an integer element beside a float operand is converted; beside an integer it stays an integer",
+     "local a = {1, 2, 9007199254740993, 4, -5}\n"
+     "local f, n = 0.5, 0\n"
+     "for i = 1, 5 do f = f + a[i] n = n + a[i] * 3 f = f * 1.5 - a[i] / 2 end\n"
+     "return f, n",
+     TOK},
+    {"an element of another kind in the middle: the interpreter finishes the iteration, and the loop is taken over again",
+     "local a = {}\n"
+     "for i = 1, 300 do a[i] = i end\n"
+     "a[100] = 2.5 a[200] = '7'\n"
+     "local s, n = 0.0, 0\n"
+     "for i = 1, 300 do\n"
+     "  local x = a[i]\n"
+     "  if x == i then n = n + 1 end\n"
+     "  s = s + x * 0.5\n"
+     "end\n"
+     "return s, n",
+     TDEOPT},
+    {"a hole read into a local: the interpreter raises the error",
+     "local a = {}\n"
+     "for i = 1, 300 do a[i] = i end\n"
+     "a[250] = nil\n"
+     "local s = 0\n"
+     "for i = 1, 300 do s = s + a[i] end\n"
+     "return s",
+     TDEOPT},
+    {"elements past the array part and of a table with __index, read into locals: after four the loop is the interpreter's",
+     "local a = {}\n"
+     "for i = 1, 100 do a[i] = i end\n"
+     "setmetatable(a, {__index = function(t, k) return k * 2 end})\n"
+     "local s = 0\n"
+     "for i = 1, 120 do local x = a[i] s = s + x end\n"
+     "return s",
+     TFIN},
+    {"a float array summed into a local that is an integer when the loop is compiled is refused: the sum would change its kind",
+     "local a = {}\n"
+     "for i = 1, 100 do a[i] = i * 0.5 end\n"
+     "local s, t = 0, 0\n"
+     "for i = 1, 100 do s = s + a[i] if i > 50 then t = t + a[i] end end\n"
+     "return s, t",
+     TREF},
+    {"an element read after a call in its statement is refused; before it, or in the call's arguments, it is not",
+     "local function f(x) return x + 1 end\n"
+     "local a = {}\n"
+     "for i = 1, 100 do a[i] = i end\n"
+     "local s, t = 0, 0\n"
+     "for i = 1, 100 do s = s + f(i) + a[i] end\n"
+     "for i = 1, 100 do t = a[i] + f(a[101 - i]) + t end\n"
+     "return s, t",
      TREF},
     {"a table element at a float key is refused",
      "local a = {}\n"
@@ -1168,20 +1235,19 @@ static const TabCase tab_cases[] = {
      "end\n"
      "return c1, c2",
      TDEOPT},
-    {"`??` of an element of a table with __index: the interpreter answers the nil",
-     "local d = setmetatable({}, {__index = function(t, k) return k * 2 end})\n"
-     "for i = 1, 20 do rawset(d, i, i % 2 == 1 and i or nil) end\n"
+    {"`??` of an element of a table with __index, read into a local: the interpreter answers the nil",
+     "local d = setmetatable({1, nil, 3, nil, 5, nil, 7, nil, 9, nil, 11, nil, 13, 14}, {__index = function(t, k) return k * 2 end})\n"
      "local c = 0\n"
      "for i = 1, 20 do if (d[i] ?? 1000) < 1000 then c = c + (d[i] ?? 1000) end end\n"
      "return c",
-     TREF},  // (the element read into a local, in the second statement)
+     TFIN},
     {"`??` of an element of a table with __index, in conditions only",
      "local d = setmetatable({1, nil, 3, nil, 5, nil, 7, nil, 9, nil, 11, nil, 13, 14}, {__index = function(t, k) return k * 2 end})\n"
      "local c = 0\n"
      "for i = 1, 20 do if (d[i] ?? 1000) < 1000 then c = c + 1 end if (d[i] ?? 0) == i then c = c + 100 end end\n"
      "return c",
      TDEOPT},
-    {"`??` whose two values are of different kinds is refused",
+    {"`??` whose two values are of different kinds (the array's first element is an integer) is refused",
      "local a, c = {1, 2, 3}, 0\n"
      "for i = 1, 300 do if (a[i % 4 + 1] ?? 0.5) > 1 then c = c + 1 end end\n"
      "return c",
@@ -1220,7 +1286,7 @@ static const TabCase tab_cases[] = {
      "  local c, d = 0, 0.0\n"
      "  for i = 1, n do\n"
      "    if (v[i % 5 + 1] ?? 0) > 1 then c = c + 1 end\n"
-     "    if (v[i] ?? 0.5) == 0.5 then d = d + 0.5 end\n"
+     "    if (v[i] ?? 7) == 7 then d = d + 0.5 end\n"
      "    if v[2] ~= v[1] then c = c + v.n end\n"
      "  end\n"
      "  return c, d\n"
@@ -1256,6 +1322,7 @@ static void table_cases_section(bool avail) {
         case TOK: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0); break;
         case TDEOPT: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses); break;
         case TREF: CHECK(st.jit_refused >= 1); break;
+        case TFIN: CHECK(st.jit_compiled >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses); break;
       }
     }
     std::printf("%s  %-70.70s %s  (compiled %llu, entries %llu, refused %llu, bailouts %llu)\n", same ? "ok  " : "FAIL", c.name,
@@ -1292,12 +1359,16 @@ static std::string gen_tcond(Rng& r) {
   }
 }
 // The second batch of table programs (gen_text): a third of the statements use the 3.0 syntax the code lowers, a compound
-// assignment to a computed key (its hidden slot) and `??` on elements and numbers. The first batch is generated as before.
+// assignment to a computed key (its hidden slot), `??` on elements and numbers, and elements read into locals. The first batch is
+// generated as before.
 static bool gen_text = false;
 static std::string gen_xstmt(Rng& r) {
   static const char* ops[] = {"+=", "-=", "*=", "|=", "//="};
   std::string k = gen_tkey(r);
-  switch (r.pick(6)) {
+  switch (r.pick(9)) {
+    case 6: return "c = c + a[" + k + "]\n";  // an element read into a local (an element that is not a number is the interpreter's error)
+    case 7: return "do local x = a[" + k + "] if x > " + std::to_string(r.pick(6)) + " then c = c + 1 end end\n";
+    case 8: return "do local y = (a[" + k + "] ?? 1) + a[" + gen_tkey(r) + "] c = c + y * 2 end\n";
     case 0: return "a[" + k + "] " + ops[r.pick(5)] + " " + std::to_string(1 + r.pick(4)) + "\n";
     case 1: return "a[" + k + "] += a[" + gen_tkey(r) + "] ?? " + std::to_string(r.pick(3)) + "\n";
     case 2: return "if (a[" + k + "] ?? " + std::to_string(r.pick(6)) + ") < " + std::to_string(r.pick(8)) + " then c = c + 1 end\n";
@@ -1442,14 +1513,14 @@ static const MathCase math_cases[] = {
     // statement (the result is a float, or nil), and the loop is taken over again at the next iteration (no outer local changed kind).
     {"floor of a float beyond the integers",
      "local n1, n2 = 0, 0\n"
-     "for i = 1, 300 do\n"
+     "for i = 1, 310 do\n"
      "  local x = i * 1.5\n"
-     "  if i % 50 == 0 then x = x * 1e18 end\n"
+     "  if i % 100 == 0 then x = x * 1e18 end\n"
      "  local v = math.floor(x) + math.ceil(x)\n"
      "  if v % 2 == 0 then n1 = n1 + 1 else n2 = n2 + 1 end\n"
      "end\n"
      "return n1, n2",
-     true, ANY, 6},
+     true, COMPILED, 3},
     {"floor of nan and of the infinities",
      "local nan, inf = 0.0 / 0.0, 1.0 / 0.0\n"
      "local n = 0\n"
@@ -1460,7 +1531,7 @@ static const MathCase math_cases[] = {
      "  if v == v and v > 5 then n = n + 1 end\n"
      "end\n"
      "return n, math.floor(2.0 ^ 62), math.ceil(-2.0 ^ 63), math.floor(2.0 ^ 63)",
-     true, COMPILED, 4},
+     true, ANY, 4},  // (four in one entry of the loop: the interpreter has the rest of it)
     {"tointeger of a float with a fraction is nil",
      "local c1, c2 = 0, 0\n"
      "for i = 1, 300 do\n"
@@ -1468,7 +1539,7 @@ static const MathCase math_cases[] = {
      "  if q then c1 = c1 + q else c2 = c2 + 1 end\n"
      "end\n"
      "return c1, c2",
-     true, ANY, 8},  // every other iteration: the code is given up after eight
+     true, ANY, 4},  // every other iteration: after four the interpreter has the rest of the loop
     {"a result that changes the kind of an outer local leaves the loop to the interpreter",
      "local acc, last = 0, 0\n"
      "for i = 1, 300 do\n"

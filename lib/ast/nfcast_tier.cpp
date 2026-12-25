@@ -89,7 +89,10 @@ bool tier_counts() {
 // truth (`a and 5` with a boolean a): it may be a condition but not stored, passed or returned. Y_N: a number that is an integer or
 // a float, which the value itself says (an nfcr_N of nfcast_tier_rt.h); a variable that gets both kinds is one, and so is what
 // arithmetic makes of one and an integer.
-enum Ty : unsigned char { Y_UNK = 0, Y_I, Y_F, Y_B, Y_V, Y_Q, Y_N };
+// Y_T: a table (its Table*, as a word), in a parameter, a live local of a loop that is taken over, an upvalue or a global. The only
+// thing compiled code does with one is read an element of its array part (IExpr::Index); it is never assigned, passed, returned or
+// compared.
+enum Ty : unsigned char { Y_UNK = 0, Y_I, Y_F, Y_B, Y_V, Y_Q, Y_N, Y_T };
 
 const char* ty_c(Ty t) {
   switch (t) {
@@ -97,6 +100,7 @@ const char* ty_c(Ty t) {
     case Y_F: return "double";
     case Y_N: return "nfcr_N";
     case Y_V: return "void";
+    case Y_T: return "nfcr_i64";
     default: return "int";
   }
 }
@@ -109,6 +113,7 @@ char ty_ch(Ty t) {
     case Y_V: return 'v';
     case Y_Q: return 'q';
     case Y_N: return 'n';
+    case Y_T: return 't';
     default: return '?';
   }
 }
@@ -134,6 +139,7 @@ Ty ty_of_tag(Tag t) {
     case T_FLT: return Y_F;
     case T_TRUE:
     case T_FALSE: return Y_B;
+    case T_TAB: return Y_T;
     default: return Y_UNK;
   }
 }
@@ -146,13 +152,37 @@ std::string sig_str(const std::vector<Ty>& sig, Ty ret) {
   return s;
 }
 
+// The layout of the interpreter's Table and Value as compiled code reads them (IExpr::Index): the offsets of Table::arr and
+// Table::asize, taken from the addresses of the fields in a probe object, and a Value of 16 bytes with its tag (a byte) first and
+// its payload at 8. A build that lays them out otherwise does not lower table elements.
+struct TableLayout {
+  long arr, asize;
+  bool ok;
+};
+const TableLayout& table_layout() {
+  static const TableLayout L = [] {
+    alignas(Table) static unsigned char tm[sizeof(Table)];
+    Table* t = reinterpret_cast<Table*>(tm);
+    alignas(Value) static unsigned char vm[sizeof(Value)];
+    Value* v = reinterpret_cast<Value*>(vm);
+    TableLayout l;
+    l.arr = static_cast<long>(reinterpret_cast<unsigned char*>(&t->arr) - tm);
+    l.asize = static_cast<long>(reinterpret_cast<unsigned char*>(&t->asize) - tm);
+    l.ok = sizeof(Value) == 16 && reinterpret_cast<unsigned char*>(&v->t) == vm && reinterpret_cast<unsigned char*>(&v->i) == vm + 8 &&
+           sizeof(Tag) == 1 && sizeof(t->asize) == 4 && sizeof(unsigned) == 4;
+    return l;
+  }();
+  return L;
+}
+bool table_layout_ok() { return table_layout().ok; }
+
 // ---- the lowered form ------------------------------------------------------------------------------------------------------------
 // A function as the tier sees it: expressions and statements over numbered variables (a slot of the interpreter's frame is reused
 // by later declarations, a variable is not), free variables (an upvalue or a global read) and calls through a binding. It holds no
 // pointers into the tree, so everything after its construction can run without the State.
 struct IExpr {
-  // Cond: kids = {c, a, b}; Math: op is a MathOp, kids its arguments; Coal: `a ?? b`, kids = {a, b}
-  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math, Coal } k = Const;
+  // Cond: kids = {c, a, b}; Math: op is a MathOp, kids its arguments; Coal: `a ?? b`, kids = {a, b}; Index: `t[k]`, kids = {t, k}
+  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math, Coal, Index } k = Const;
   int id = 0;
   int line = 0;
   int op = 0;
@@ -369,10 +399,11 @@ struct TierLoop {
   // The tier-up (TierOptions::jit_tierup): the machine code's count of iterations reached the threshold, so the C tier was asked for the
   // loop, and a version of it that is ready is run before the machine code is (see tier_loop).
   bool jit_tierup = false;
-  // The runs of the machine code, and those it left for good at an operation whose result was not of the kind the code has it as
-  // (jit::Code::Site, FINISH): a loop that is left that way in more than a quarter of its runs, after eight, is given up, as a
-  // version of the C tier that is abandoned that often is.
-  std::uint32_t jit_runs = 0, jit_finishes = 0;
+  // The machine code left at an operation whose result was not of the kind the code has it as (jit::Code::Site, FINISH): after four
+  // of those in one entry of the loop (JIT_ENTRY_FINISHES) the loop is left to the interpreter until it is entered anew, as after a
+  // guard that failed. A loop that ends that way in more than a quarter of the runs of its code (JIT_RUNS), after eight times
+  // (JIT_FINISHES), is given up, as a version of the C tier that is abandoned that often is.
+  std::uint32_t jit_runs = 0, jit_finishes = 0, jit_entry_finishes = 0;
 };
 
 struct TierProto {
@@ -670,7 +701,7 @@ struct Builder {
     Ty t = ty_of_tag(v.t);
     if (t == Y_UNK) {
       if (v.is_closure()) fail.set(std::string("a function used as a value (") + what + ")");
-      else fail.set(std::string(what) + " is not a number or a boolean");
+      else fail.set(std::string(what) + " is not a number, a boolean or a table");
     }
     return t;
   }
@@ -951,6 +982,18 @@ struct Builder {
         tier_view(v.kids[0], lv);
         if (lv.kind != TV::K_CALL) return expr(v.kids[0]);  // a value: b is never evaluated, and need not be something a kernel has
         IExpr* e = mk_expr(IExpr::Coal, v.line);
+        for (Node* k : v.kids) {
+          IExpr* c = expr(k);
+          if (!c) return nullptr;
+          e->kids.push_back(c);
+        }
+        return e;
+      }
+      case TV::K_INDEX: {  // `t[k]`, a read of the array part (docs/notes/ast.md, "Table elements in the C tier")
+        // (a count run counts the bytes of the read on its line, which the code does not)
+        if (tier_counts()) return fail.set("a table element, in a count run"), nullptr;
+        if (!table_layout_ok()) return fail.set("a table element: the layout of a table or a value is not the one the code reads"), nullptr;
+        IExpr* e = mk_expr(IExpr::Index, v.line);
         for (Node* k : v.kids) {
           IExpr* c = expr(k);
           if (!c) return nullptr;
@@ -1498,6 +1541,19 @@ struct Infer {
           default: return Y_F;  // sqrt, sin, cos, tan, asin, acos, atan, exp, log
         }
       }
+      case IExpr::Index: {  // an element of the array part: a number, whose kind the element says
+        Ty a = ex(I, e->kids[0]), b = ex(I, e->kids[1]);
+        if (a == Y_UNK || b == Y_UNK) return Y_UNK;
+        if (a != Y_T) {
+          bad(I, "an indexed value that is not a table");
+          return Y_UNK;
+        }
+        if (b != Y_I) {
+          bad(I, "a table element at a key that is not an integer");
+          return Y_UNK;
+        }
+        return Y_N;
+      }
       case IExpr::Coal: {  // `a ?? b`: a value is never nil, so the result is a; a call that returns nothing is nil, and the result b
         Ty a = ex(I, e->kids[0]), b = ex(I, e->kids[1]);
         if (a == Y_UNK) return Y_UNK;
@@ -1524,7 +1580,7 @@ struct Infer {
         for (IExpr* k : e->kids) {
           Ty t = ex(I, k);
           if (t == Y_UNK) known = false;
-          else if (!need_val(I, t, "an argument")) known = false;
+          else if (t != Y_T && !need_val(I, t, "an argument")) known = false;  // (a table is passed on as it is: the callee reads it)
           sig.push_back(t);
         }
         if (!known) return Y_UNK;
@@ -1830,7 +1886,7 @@ struct Gen {
   }
 
   bool impure(const IExpr* e) {
-    if (e->k == IExpr::Call || e->k == IExpr::NCall) return true;
+    if (e->k == IExpr::Call || e->k == IExpr::NCall || e->k == IExpr::Index) return true;  // (an element read can abandon the run)
     if (count && e->site >= 0) return true;  // a global read that is counted: in its place, and not dropped
     if (e->k == IExpr::Arith) {
       if ((e->op == AR_MOD || e->op == AR_IDIV) && ty(e) != Y_F) {  // two integers at run time may divide by zero
@@ -1907,6 +1963,25 @@ struct Gen {
     if (t == Y_B || t == Y_Q) return s;
     if (!impure(e)) return "1";
     return "((void)(" + s + "), 1)";
+  }
+
+  // The read of a table element (IExpr::Index): the array part of the interpreter's Table, at the offsets of this build (the text of
+  // a unit that reads one depends on them, and so does its place in the cache). Key K of table T is arr[k - 1] for 1 <= k <= asize;
+  // an integer or a float there is the value, and anything else (a key outside the array part, a nil, a boolean, a string, a
+  // table: a hole, the hash part, a metatable's answer or an error in the interpreter) abandons the run. arr and asize are read at
+  // every access: a native the code calls may grow the table.
+  static std::string index_helper() {
+    const TableLayout& L = table_layout();
+    return "static nfcr_N nfct_idx(nfcr_Ctx* cx, nfcr_i64 t, nfcr_i64 k) {\n"
+           "  const unsigned char* tb = (const unsigned char*)t;\n"
+           "  nfcr_u64 i = (nfcr_u64)k - 1u;\n"
+           "  nfcr_N n;\n  n.w.i = 0;\n  n.f = 0;\n"
+           "  if (i >= (nfcr_u64)*(const unsigned*)(tb + " + num(L.asize) + ")) nfct_bail(cx);\n"
+           "  const unsigned char* e = *(const unsigned char* const*)(tb + " + num(L.arr) + ") + i * 16u;\n"
+           "  if (e[0] == " + num(T_INT) + ") n.w.i = *(const nfcr_i64*)(e + 8);\n"
+           "  else if (e[0] == " + num(T_FLT) + ") { n.w.d = *(const double*)(e + 8); n.f = 1; }\n"
+           "  else nfct_bail(cx);\n"
+           "  return n;\n}\n";
   }
 
   // A helper of the math operations, emitted once per unit and only when used (so a unit without them has the text it always had).
@@ -2042,6 +2117,11 @@ struct Gen {
         }
       }
       case IExpr::Math: return math(e);
+      case IExpr::Index: {
+        std::vector<std::string> o = operands(e->kids);
+        if (!nhelpers.count("0idx")) nhelpers["0idx"] = index_helper();
+        return "nfct_idx(cx, " + o[0] + ", " + o[1] + ")";
+      }
       case IExpr::Coal: {
         if (ty(e->kids[0]) != Y_V) return ex(e->kids[0]);  // never nil: the right operand is not evaluated
         cur += ex(e->kids[0]) + ";\n";  // a call that returns nothing: nil
@@ -3673,6 +3753,7 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
       case Y_I: x = Value::integer(out[2 * k].i); break;
       case Y_F: x = Value::number(out[2 * k].d); break;
       case Y_B: x = Value::boolean(out[2 * k].i != 0); break;
+      case Y_T: break;  // a table: the loop cannot assign the local, and the frame holds it
       default: x = out[2 * k + 1].i ? Value::number(out[2 * k].d) : Value::integer(out[2 * k].i); break;
     }
   }
@@ -3816,9 +3897,12 @@ int jit_enter(State& S, Frame& f, TierLoop* tl, TierLoopState& st) {
   int r = jit::run(f, *tl->jit, st, S.stats.jit_bailouts);
   ++tl->jit_runs;
   if ((r == jit::kRunGo || r == jit::kRunStop) && S.stats.jit_bailouts != bails) {  // (a call's mismatch is not a bailout)
-    if (++tl->jit_finishes >= 8 && tl->jit_finishes * 4 > tl->jit_runs) {
-      tl->jit_refused = true;  // jit_take_over leaves the loop alone from now on; the code stays until the function goes
-      note(S.tier, "loop: the machine code is given up: %s", std::string("it was left at an operation in more than a quarter of its runs"));
+    if (++tl->jit_entry_finishes >= 4) {
+      tl->jit_blocked = true;  // this entry of the loop meets values the code was not made for: the interpreter has the rest of it
+      if (++tl->jit_finishes >= 8 && tl->jit_finishes * 4 > tl->jit_runs) {
+        tl->jit_refused = true;  // jit_take_over leaves the loop alone from now on; the code stays until the function goes
+        note(S.tier, "loop: the machine code is given up: %s", std::string("it was left at an operation in more than a quarter of its runs"));
+      }
     }
   }
   if (r == jit::kRunTierUp) {
@@ -3841,7 +3925,10 @@ int jit_enter(State& S, Frame& f, TierLoop* tl, TierLoopState& st) {
 
 int jit_take_over(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bool edge) {
   TierState* T = S.tier;
-  if (!edge) tl->jit_blocked = false;  // a loop that is entered anew is tried again
+  if (!edge) {  // a loop that is entered anew is tried again
+    tl->jit_blocked = false;
+    tl->jit_entry_finishes = 0;
+  }
   if (tl->jit_blocked) return 0;
   // A loop node is an integer loop or a float loop, by the values its start and step have (NumForNode): code compiled for the other
   // kind does not run this entry, which the interpreter goes on with.

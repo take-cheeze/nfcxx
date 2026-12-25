@@ -410,10 +410,11 @@ A **numeric kernel** is a function whose body has only:
 | reads of upvalues and globals | numbers and booleans, read again at every entry |
 | assignments to upvalues | numbers and booleans; made on copies and written to the upvalues when the run has ended (see "Soundness") |
 | calls of a script function through an upvalue or a global, as an expression or a statement | itself, mutual recursion, other kernels |
+| `t[k]`, a read of a table element | `t` a parameter, an upvalue, a global or a live local of a loop that holds a table, `k` an integer: the array part, read only (see "Table elements in the C tier") |
 | `x ?? y` (docs/notes/luajit.md) | `x`: a number or a boolean is never nil. `f() ?? y` with `f` returning nothing is the call, then `y` |
 | calls of the math library functions listed in "Native calls" | `math.floor(x)`, `local floor = math.floor ... floor(x)`: run as operations, not as calls |
 
-and nothing else: no tables, strings, closures, varargs, assignments to globals or fields, native functions without a tier
+and nothing else: no tables but for those reads (no store, no field, no constructor), no strings, closures, varargs, assignments to globals or fields, native functions without a tier
 signature (but for the math library functions that are run as operations; see "Native calls"), method calls, function values used as values (as arguments, say), several results. A function with any of
 those simply stays interpreted. (A loop that is taken over in the middle of a call may also call a function that a local of the
 running function holds, and read and assign the locals that closures capture: see "Loops".)
@@ -597,6 +598,33 @@ values with `__lt`, included) and return the argument itself; before, they conve
 else with `number expected`. The fuzzer found it (`FUZZ_MATH=1 tests/ast/fuzz_tier.sh`: eight of thirty seeds differed from the
 reference in an error message, with the tier off too).
 
+### Table elements in the C tier
+
+A kernel, or a loop that is taken over, may **read** elements of a table: `s = s + t[i]`, `a[i] * b[i]`, `local x = t[k]`. It
+stores nothing into one, which is what keeps the rule of "Soundness": a run that is abandoned has changed nothing, so the
+interpreter can do it again.
+
+- **The table** is a value of type `t` (`Y_T`, the `Table*` as a word): a parameter (`compiled ti->n` in `tier_state`), a live
+  local of the loop, an upvalue or a global. The entry guards are the ones there were: the argument, the local or the free
+  variable holds a table. Nothing else can be done with one: it is not assigned (`local u = t` is refused), returned or
+  compared; it may be passed to another kernel of the unit, which reads it.
+- **The read** is compiled only from the node class a table read with integer keys has settled into (`IndexArr`, the JIT's rule:
+  no feedback is skipped), with an integer key. It is `nfct_idx` (emitted into a unit that uses it, with the offsets of
+  `Table::arr` and `Table::asize` of this build, taken from a probe object as the JIT takes them; a build whose `Value` is not 16
+  bytes with the tag first refuses the read): key `k` is `arr[k - 1]` for `1 <= k <= asize`, read again at every access, since a
+  native the code calls may grow the table.
+- **The value** is a number of either kind (`n`): the element's tag says whether it is an integer or a float, so one compiled
+  function serves arrays of integers, of floats and of both, and `s + t[i]` with a float `s` is a float addition.
+- **Everything else abandons the run**: a key outside the array part (the hash part, or nil), a hole, a boolean, a string or a
+  table as the element. The interpreter then does what it does: the hash lookup, the metatable's `__index`, or the error with its
+  message. A table with a metatable needs no test, because an element that is there is read raw by the interpreter too. A version
+  or a loop that is abandoned in more than a quarter of its runs, after eight, is given up, as always.
+- **Not lowered**: stores (`t[k] = v`, the JIT's part), fields, `#t`, keys that are not integers, and a count run
+  (`NFCAST_TIER_COUNT`: the interpreter counts the bytes of the read on its line).
+
+`tests/ast/cases/tier_tables.lua` (against a real Lua 5.4, every configuration) and a section of `tests/ast/tier.cpp` check the
+results, the abandoned runs and the guards.
+
 ### Loops: on-stack replacement
 
 A function that is called once and runs a hot loop is not helped by compiling the function: the call is over before the code is
@@ -629,10 +657,10 @@ loop (a function called again, an inner loop run again). Nothing is needed of th
   anew, and one that is abandoned in more than a quarter of its runs, after eight, is given up. The entry guards (the callees, the types
   of the free variables, the types of the locals, the depth and the stack, and the cells) are checked at every takeover.
   A loop that was not lowerable is looked at again at three growing gaps, then left alone for good.
-- **What is not covered.** Loops whose bodies are not kernels (a table, a string, a closure, a native call, a global write); a
+- **What is not covered.** Loops whose bodies are not kernels (a table store, a string, a closure, a native call without a signature, a global write); a
   `for ... in` loop (`pairs`, `ipairs`, any iterator: nothing is compiled for them, and a `pairs` loop's body that calls such loops
   is ordinary interpreted code around a compiled inner loop); a live local that is nil, a table, a string or a function at the time
-  (a loop is not compiled for locals declared without a value, e.g. `local last` assigned in the loop); goto; more than 24 live
+  (a table is fine when the loop only reads its elements; a loop is not compiled for locals declared without a value, e.g. `local last` assigned in the loop); goto; more than 24 live
   locals; a loop inside an inlined body. A loop taken over from the middle is taken over only at the top of an iteration, not
   inside the body of an iteration.
 
@@ -678,7 +706,8 @@ The shared counters (`tier_compiled`, `tier_compiles`, `tier_cache_hits`, `tier_
 ### Limits
 
 - On-stack replacement takes a loop over only at the top of an iteration and only for the shapes above; the list of what it does
-  not cover is in "Loops". A hot loop whose body has a table access or a native call still runs entirely in the interpreter.
+  not cover is in "Loops". A hot loop whose body stores into a table, or calls a native without a tier signature, still runs
+  entirely in the interpreter unless the JIT takes it; reads of table elements are compiled ("Table elements in the C tier").
 - Only the shapes above. In particular calls of native functions without a tier signature (but for the math library functions of
   "Native calls"), tables and function values stay interpreted.
 - A math function that abandons the run (`math.floor` of a float beyond the integers, `math.tointeger` of a float with a fraction)
@@ -763,7 +792,7 @@ the JIT is off: every loop is refused with the reason "not available on this hos
   element (`vararg_addr`: the frame is the first word of the run's context, `Frame::va` and `Frame::nva` at offsets taken from the
   interpreter's layout, as the table's are).
 - statements: `local` with one value for each name, and assignment (also several at once), and the stores of table elements (below).
-- table elements (below): `a[k]` in a condition, and `a[k] = v`, for a table live-in.
+- table elements (below): `a[k]` in a condition, as a number in an expression, and `a[k] = v`, for a table live-in.
 
 
 **Refused at compile time** (the loop is left to the interpreter or the C tier, and `jit_refused` counts it once): a bitwise operator on
@@ -771,8 +800,8 @@ a float, even one with an integer value (the interpreter raises "has no integer 
 does not encode that error); a local that takes the other type in an assignment (an integer in a float local, a float in an integer
 one); a comparison or a logical operator used as a value; a call the subset does not cover (see "The calls to Lua functions"); an
 upvalue or a global read as a value (a callee is read by its call); strings and fields; a table other than a live-in one (a table built
-in the loop, a field, a table as a number or a value); a table element read into a local, or in a value that is not a condition or a
-store to a table (see "Table elements"); an element at a key that is not an integer expression, or of a table node that is not
+in the loop, a field, a table as a number or a value); a table element read into a local after a call of the same statement, in the
+loop's own condition or in a loop inside it (see "Table elements"); an element at a key that is not an integer expression, or of a table node that is not
 specialized to the array part yet; a local captured by a closure; `return`; a numeric `for` whose step is not a numeric constant, or is
 zero (the interpreter reports a zero step), and a table element in its start or limit; a local read before its declaration in the text
 (a slot that an outer local shares). A loop whose layout check fails (`value_layout_ok`) is refused with that reason.
@@ -840,10 +869,21 @@ What the code does, and where it deopts:
   `tier_view` maps to `K_INDEX` and `K_SETINDEX`), and its success path counts nothing, as the interpreter's does. A node that is still
   collecting feedback, or is generic, makes the loop refused, so no feedback record or generic read is skipped. A deopt counts in
   `jit_bailouts`, and the interpreter's own counters (`deopts`, the metamethod lookups) are updated by the unit it runs.
-- a table element read into a local (`s = s + a[k]`, `local x = a[k]`) is refused. The element's kind is not known to the code, and a deopt
-  there has the interpreter assign the local a value of another kind (a float where an integer is kept, a nil), which the code cannot
-  continue past: the code cannot resume the loop in the interpreter in the middle of its body, and only units that assign no local can be
-  completed by the interpreter. So the sieve and the counting loops (`if a[k] then c = c + 1 end`) are compiled, and a sum of elements is not.
+- a table element read into a local (`s = s + a[k]`, `local x = a[k]`). The element's kind is not known to the code, and the
+  interpreter's value could be of another kind than the local the code keeps (a float where an integer is kept, a nil), which the
+  code cannot continue past. So such a read is a guess with a FINISH site (see "Deopt"): the code reads the kind that the table's
+  first element has when the loop is compiled (`peek_kind`: arrays are mostly of one kind), and an element of another kind, or a
+  key outside the array part, leaves the code; the interpreter runs the statement from its start and the rest of the iteration,
+  and the loop is taken over again at the next one. After four of those in one entry of the loop the interpreter keeps that entry
+  (`TierLoop::jit_entry_finishes`). The same rules as for any FINISH site apply: not after a call of the same statement, not in
+  the loop's own condition, not in a loop inside the loop.
+- an integer element beside a float operand: in float arithmetic whose other operand is a float local or constant (`w + a[k]`,
+  `a[k] * 0.5`), an integer element is as good as a float one. The code takes either and converts the integer, as the
+  interpreter converts the integer operand of such an operation. Not in a comparison, which is exact on an integer and a float.
+- the code of a loop is made once, for the kinds its first takeover finds. A function whose loop is run on an array of integers
+  and then on one of floats (`maxof(ai)`, `maxof(af)`) has the first kind compiled; the other calls fail the entry guard (a local
+  of the other kind) or leave at the first elements, and run in the interpreter. The C tier's element is a number of either kind,
+  so it has no such limit, and with the tier-up the loop ends there.
 
 The element kind is checked at each access, not at entry: a table whose elements change kind between two takeovers runs the code with
 the deopts the new kinds need, and gives the interpreter's result (a test in `tests/ast/jit.cpp` changes the elements between entries of
@@ -2001,6 +2041,21 @@ in one operation"), and the tier columns were the interpreter's time plus the lo
 profile of `mathfn` (`--jit-profile`, 80 samples in 0.31 s) has 54% of the samples in the four loops and 46% outside, which is the
 interpreter's first 50000 iterations of each loop and libm (`sin`, `cos`, `log`, `exp` are calls in both tiers): the float loop
 with `floor` has 15 samples, the clamp 13, the integer `min` / `max` loop 10 and the libm loop 5 of its own.
+
+**Table elements read by compiled code** (`tests/ast/bench/tables.lua`: sums, a dot product and a maximum over arrays of 200000
+integers and floats in functions that take the tables, twenty rounds; two loops of the main chunk that read elements into sums;
+a prefix sum that stores). CPU seconds, best of three, the same loaded machine:
+
+| Program | back end | interpreter | C tier, cache warm | JIT alone |
+| --- | --- | --- | --- | --- |
+| `tables` | pathb | 1.14 | 0.41 | 0.49 |
+| `tables` | gcc | 0.93 | 0.23 | 0.29 |
+
+Before, the C tier refused every one of these loops (`an expression the tier does not lower`) and the JIT four of seven (`a table
+element read into a local`): 1.03 s interpreted, 1.35 s and 1.02 s with the tiers on gcc. What is left is the interpreter's: the
+JIT's profile of the run has 5% of its samples in the seven compiled loops and 95% outside. That is the loop that fills the two
+arrays (each store appends, which is a deopt: 400000 of them), the calls the one version of a loop's code does not fit (`dot(ai,
+af)` after `dot(af, af)`, `maxof(af)` after `maxof(ai)`), and in the C tier the prefix sum, which stores.
 
 A **self tail recursion** is a loop in the native code (see "Soundness", Depth). The program `local function loop(n, acc) if n == 0 then
 return acc end return loop(n - 1, acc + 1) end print(loop(1000000, 0)) print(loop(3000000, 0.5))`, qbe, warm cache, best of three on a

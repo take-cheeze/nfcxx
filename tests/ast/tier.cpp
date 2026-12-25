@@ -1362,6 +1362,101 @@ int main() {
     CHECK(consistent(V));
   }
 
+  // Table elements in the C tier (docs/notes/ast.md, "Table elements in the C tier"): a kernel or a loop reads the array part of a
+  // table it is given (a parameter, a live local, an upvalue, a global); it stores nothing. A key outside the array part, a hole
+  // and a value that is not a number abandon the run, and the interpreter gives the value or the error.
+  std::printf("-- table elements\n");
+  {
+    auto fn_state = [](State& S, const char* name) {
+      nfcast::Closure* cl = S.load(std::string("return ") + name, "test", nullptr);
+      Rets o;
+      S.call(Value::function(cl), nullptr, 0, o);
+      return S.tier_state(o.first());
+    };
+    const char* defs =
+        "function tsum(t, n) local s = 0 for i = 1, n do s = s + t[i] end return s end\n"
+        "function tdot(a, b, n) local s = 0.0 for i = 1, n do s = s + a[i] * b[i] end return s end\n"
+        "function tat(t, k) return t[k] end\n"
+        "function tinner(t, i) return t[i] * 2 end\n"
+        "function touter(t, n) local s = 0 for i = 1, n do s = s + tinner(t, i) end return s end\n"
+        "function tstore(t, n) for i = 1, n do t[i] = i end return n end\n"
+        "function talias(t, n) local u = t return u[n] end\n"
+        "ai, af = {}, {}\n"
+        "for i = 1, 200 do ai[i] = (i * 37) % 101 af[i] = i * 0.25 end\n";
+    // (pcall keeps the calls from being inlined, so each is the tier's to serve)
+    const char* use =
+        "local r = {}\n"
+        "for k = 1, 6 do\n"
+        "  r[#r + 1] = select(2, pcall(tsum, ai, 200)) + select(2, pcall(tsum, af, 200)) + select(2, pcall(tdot, ai, af, 200))\n"
+        "  r[#r + 1] = select(2, pcall(tat, ai, k)) + select(2, pcall(touter, af, 100))\n"
+        "end\n"
+        "return table.concat(r, ' ')";
+    State plain;
+    plain.open_libs();
+    eval(plain, defs);
+    std::string want = eval(plain, use);
+    State S;
+    S.open_libs();
+    S.feedback_warm = 1;  // an index node settles at its first evaluation
+    tier_on(S, TierOptions::Sync, 2, cache);
+    eval(S, defs);
+    CHECK(eval(S, use) == want);
+    CHECK(S.stats.tier_compiled >= 4 && S.stats.tier_failed == 0 && S.stats.tier_calls >= 20 && S.stats.tier_aborts == 0);
+    CHECK(fn_state(S, "tsum").find("compiled ti->n") != std::string::npos);
+    CHECK(fn_state(S, "tdot").find("compiled tti->f") != std::string::npos);
+    CHECK(fn_state(S, "tat").find("compiled ti->n") != std::string::npos);
+    CHECK(fn_state(S, "touter").find("compiled ti->n") != std::string::npos);
+    // what the code leaves to the interpreter
+    std::uint64_t aborts = S.stats.tier_aborts;
+    same(plain, S, "return tat(ai, 0), tat(ai, 201), tat(ai, -1), pcall(tsum, ai, 201)", "keys outside the array part");
+    same(plain, S, "local h = {1, 2, nil, 4} return tat(h, 3), tat(h, 4), pcall(tsum, h, 4)", "a hole");
+    same(plain, S, "local s = {1, '2', 3, true} return tsum(s, 3), tat(s, 2), tat(s, 4), pcall(tsum, s, 4)", "values that are not numbers");
+    same(plain, S, "local m = setmetatable({1, 2, 3}, {__index = function(t, k) return k * 100 end}) return tsum(m, 3), tsum(m, 5), tat(m, 9)", "a metatable");
+    same(plain, S, "local hs = {[1] = 5, [2] = 6, [10] = 7} return tat(hs, 1), tat(hs, 10), pcall(tsum, hs, 2)", "the hash part");
+    CHECK(S.stats.tier_aborts >= aborts + 8);
+    std::uint64_t misses = S.stats.tier_guard_misses;
+    same(plain, S, "return pcall(tat, 5, 1), pcall(tat, 'abc', 1), pcall(tsum, nil, 3), tat(ai, 2.0), pcall(tat, ai, 'x')", "another kind of argument");
+    CHECK(S.stats.tier_guard_misses > misses);
+    // a table that changes between the calls: the code reads arr and asize at every access
+    same(plain, S, "local g = {} for i = 1, 50 do g[i] = i end local a = tsum(g, 50) for i = 51, 100 do g[i] = i * 1.5 end "
+                   "local b = tsum(g, 100) g[60] = nil local ok = pcall(tsum, g, 100) g[60] = '60' return a, b, ok, tsum(g, 100)", "a table that grows");
+    // what is not lowered: a store, and a table in a local of the kernel
+    eval(S, "for k = 1, 8 do tstore({}, 3) pcall(talias, ai, 1) end");
+    CHECK(fn_state(S, "tstore").find("ineligible") != std::string::npos);
+    CHECK(fn_state(S, "talias").find("no value of a storable type") != std::string::npos);
+    CHECK(consistent(S));
+
+    // loops of a chunk, and tables in upvalues and globals
+    const char* loop =
+        "local a, f = {}, {}\n"
+        "for i = 1, 300 do a[i] = (i * 37) % 101 f[i] = i * 0.25 end\n"
+        "gt = f\n"
+        "local function viaup(n) local s = 0 for i = 1, n do s = s + a[i] + gt[i] end return s end\n"
+        "local h, w, c = 0, 0.0, 0\n"
+        "for i = 2, 300 do\n"
+        "  h = h + a[i] - a[i - 1]\n"
+        "  w = w + f[i] * 0.25 + a[i]\n"
+        "  local x, y = a[i], f[i]\n"
+        "  if x > y then c = c + 1 end\n"
+        "end\n"
+        "local v1 = viaup(300)\n"
+        "gt = a\n"
+        "local v2 = viaup(300)\n"
+        "gt = 5\n"
+        "local ok = pcall(viaup, 300)\n"
+        "local cnt = 0\n"
+        "for i = 1, 305 do local v = a[i] if v then cnt = cnt + 1 end end\n"
+        "return h, w, c, v1, v2, ok, cnt";
+    State O;
+    O.open_libs();
+    O.feedback_warm = 1;
+    tier_osr_on(O, TierOptions::Sync, 10, cache);
+    CHECK(eval(O, loop) == eval_plain(loop));
+    CHECK(O.stats.tier_compiled >= 2 && O.stats.tier_osr_runs >= 2 && O.stats.tier_failed == 0);
+    CHECK(O.stats.tier_osr_bailouts >= 1 && O.stats.tier_guard_misses >= 1);  // the last loop reads past the array part; gt = 5
+    CHECK(consistent(O));
+  }
+
   std::printf("-- environment\n");
   {
     State S;
