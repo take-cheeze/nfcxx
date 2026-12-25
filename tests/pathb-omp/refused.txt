@@ -28,3 +28,8 @@ omp parallel for lastprivate(conditional: a)|which is not a scalar
 omp distribute lastprivate(conditional: s)|lastprivate(conditional
 omp distribute simd linear(s)|which is not the loop's variable
 omp taskloop linear(s)|clause `linear` is not supported
+omp interchange permutation(1, 1)|not a list of the numbers of the loops
+omp interchange|not directly inside each other
+omp fuse|something else than loops
+omp stripe|sizes
+omp reverse foo(1)|clause `foo`

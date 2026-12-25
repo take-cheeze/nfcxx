@@ -1001,7 +1001,7 @@ static void nfcxx_omp_thread_vars(a_pending_pragma *ppp)
   if (all) nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->local = 1;
 }
 
-/* `allocate(LIST) align(N)` outside of a function, N a number: the variables get the alignment. (Their memory is the same with every
+/* `allocate(LIST) align(N)` outside of a function, N a constant: the variables get the alignment. (Their memory is the same with every
    predefined allocator.) */
 static void nfcxx_omp_align_vars(a_pending_pragma *ppp)
 {
@@ -1016,7 +1016,8 @@ static void nfcxx_omp_align_vars(a_pending_pragma *ppp)
   al = strchr(al, '(') + 1;
   al += strspn(al, " \t");
   n = strtol(al, (char **)&e, 0);
-  if (e == al || e[strspn(e, " \tuUlL")] != ')' || n <= 0 || (n & (n - 1)) != 0) return;
+  if (e == al || e[strspn(e, " \tuUlL")] != ')') n = nfcxx_omp_file_number(nfcxx_omp_trim(al, nfcxx_omp_upto(al, "", 0)));
+  if (n <= 0 || (n & (n - 1)) != 0) return;
   for (p++; *p != '\0' && *p != ')'; p = *e == ',' ? e + 1 : e) {
     a_variable_ptr v;
     e = nfcxx_omp_upto(p, ",", 0);
@@ -2018,10 +2019,10 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
         q = e;
         if (*q != ',') break;
       }
-    } else if (nfcxx_omp_in(w, "|num_threads|priority|device|filter|thread_limit|collapse|ordered|grainsize|num_tasks|num_teams|if|final|")) {
+    } else if (nfcxx_omp_in(w, "|num_threads|priority|device|filter|thread_limit|collapse|ordered|grainsize|num_tasks|num_teams|if|final|novariants|nocontext|")) {
       q = nfcxx_omp_upto(a, ":?", 0);
       if (*q == ':') { if (strcmp(w, "num_teams") == 0) nfcxx_omp_value("E:", nfcxx_omp_trim(a, q)); a = q + 1; }
-      nfcxx_omp_value(strcmp(w, "if") == 0 || strcmp(w, "final") == 0 ? "I:" : "E:", nfcxx_omp_trim(a, b));
+      nfcxx_omp_value(strcmp(w, "if") == 0 || strcmp(w, "final") == 0 || w[0] == 'n' && w[1] == 'o' ? "I:" : "E:", nfcxx_omp_trim(a, b));
     } else if (nfcxx_omp_in(w, "|schedule|dist_schedule|")) {
       while (*(q = nfcxx_omp_upto(a, ":", 0)) == ':') a = q + 1;
       q = nfcxx_omp_upto(a, ",", 0);
@@ -2413,7 +2414,7 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
 {
   a_token_cache out;
   a_source_position pos = pos_curr_token;
-  nfcxx_omp_head h[NFCXX_OMP_NEST];
+  nfcxx_omp_head h[NFCXX_OMP_NEST], *rest = NULL;
   int loop = 0, nest = 1, n, k, i, some = 0, braces = 0, moved = 0, tight = 1, put = 0;
   for (a_shared_pending_pragma &spp : *list) {
     const char *p = spp->pragma_text;
@@ -2421,12 +2422,13 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
     for (;;) {
       char *w = nfcxx_omp_word(&p);
       if (w[0] == '\0') break;
-      if (nfcxx_omp_in(w, "|for|simd|distribute|taskloop|loop|tile|unroll|")) loop = 1;
+      if (nfcxx_omp_in(w, "|for|simd|distribute|taskloop|loop|tile|unroll|stripe|reverse|interchange|")) loop = 1;
+      if (strcmp(w, "interchange") == 0) { if (nest < 2) nest = 2; if (tight < 2) tight = 2; }
       p += strspn(p, " \t");
       if (*p == '(') {
         const char *a = p + 1;
         p = nfcxx_omp_upto(a, "", 0);
-        if (strcmp(w, "sizes") == 0) {
+        if (strcmp(w, "sizes") == 0 || strcmp(w, "permutation") == 0) {
           int sizes = 1;
           for (; *(a = nfcxx_omp_upto(a, ",", 0)) == ','; a++) sizes++;
           if (sizes > nest) nest = sizes;
@@ -2457,7 +2459,10 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
     some |= h[n].kind;
   }
   /* `for` in the tokens read last when the nest is not as deep as it says: put back as they were */
-  if (n < nest || h[n - 1].t.length() < 3) some = 0;
+  if (h[n - 1].t.length() < 3 && n > 1 && some != 0) {      /* something else is between the loops: the ones before it alone */
+    rest = &h[--n];
+    if (tight > n) tight = n;
+  } else if (n < nest || h[n - 1].t.length() < 3) some = 0;
   if (some == 0) {
     for (k = 0; k < n; k++) {
       a_token_cache &all = h[k].member && h[k].whole.length() > 0 ? h[k].whole : h[k].t;
@@ -2509,7 +2514,9 @@ static int nfcxx_omp_rewrite_loop(a_pending_pragma_list *list)
     if (k < n - 1 && h[k + 1].last)
       nfcxx_omp_put_n(&out, nfcxx_omp_cat("for (bool __nfcxx_omp_oz = ((void)(", h[k + 1].name, " = ::__nfcxx_omp::step(__nfcxx_omp_b@, 0)), true); __nfcxx_omp_oz; __nfcxx_omp_oz = false)", (char *)NULL), k + 1, &pos);
   }
+  if (rest != NULL) braces += rest->braces;
   for (i = 0; i < braces; i++) nfcxx_omp_put(&out, "{", &pos);
+  for (i = 0; rest != NULL && i < (int)rest->t.length(); i++) out.append_token(rest->t[(size_t)i]);
   rescan_cached_tokens(&out);
   return 1;
 }
@@ -2539,8 +2546,9 @@ static int nfcxx_omp_rewrite_meta(a_pending_pragma_list *list, a_pending_pragma 
   nfcxx_omp_part all;
   nfcxx_omp_move *last = NULL;
   int i;
-  if (curr_token == tok_rbrace || curr_token == tok_end_of_source) return 0;
-  nfcxx_omp_take_statement(&body);
+  if (curr_token == tok_end_of_source) return 0;
+  if (curr_token == tok_rbrace) nfcxx_omp_put(&body, ";", &pos);      /* at the end of a block: a directive without a statement */
+  else nfcxx_omp_take_statement(&body);
   all.a = 0;
   all.b = (int)body.length();
   for (i = 0; i <= c->n; i++) {
@@ -2877,8 +2885,10 @@ static an_attribute_ptr nfcxx_omp_statement_attributes(void)
   return found;
 }
 
+static void statement(a_boolean is_dependent_statement, a_boolean marked_as_gnu_extension);
 static void nfcxx_omp_bind_stand_alone(a_boolean diagnose)
 {
+  int end = curr_token == tok_rbrace;
   a_pending_pragma_list **list = &scope_stack[depth_scope_stack].curr_construct_pragmas;
   a_pending_pragma_list variants;
   int omp = 0;
@@ -2898,6 +2908,10 @@ static void nfcxx_omp_bind_stand_alone(a_boolean diagnose)
   }
   if (omp && !scope_stack_top().in_disambiguation) {
     nfcxx_omp_prepare();
+    if (end && curr_token != tok_rbrace) {      /* a metadirective has become an `if` */
+      statement(/*is_dependent_statement=*/FALSE, /*marked_as_gnu_extension=*/FALSE);
+      return;
+    }
     a_statement_ptr esp = add_statement_at_stmt_pos(stmk_empty, &pos_curr_token, /*compiler_generated=*/TRUE);
     process_curr_construct_pragmas((a_symbol_ptr)NULL, esp);
   } else if (diagnose) {
