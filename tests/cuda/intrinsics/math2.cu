@@ -5,6 +5,7 @@
 //   libm's log2f (or within 2^-22 absolute, which covers results near zero at x near 1).
 // erff: the device computes the Maclaurin series of erf in double and rounds once. Checked within 2 ulp of libm's erff
 //   (glibc's erff is within 1 ulp of the correctly rounded value).
+// rintf, nearbyintf, truncf, sqrt(float), sqrt(double): exact, bit for bit against libm.
 // INT_MAX, INT_MIN, UINT_MAX: the limits, exact.
 #include <cuda_runtime.h>
 #include <limits.h>
@@ -26,6 +27,17 @@ __global__ void kunary(const float *x, float *ceil_o, float *log2_o, float *erf_
     ceil_o[i] = ceilf(x[i]);
     log2_o[i] = log2f(x[i]);
     erf_o[i] = erff(x[i]);
+  }
+}
+
+__global__ void kexact(const float *x, float *rint_o, float *near_o, float *trunc_o, float *sqrt_o, double *dsqrt_o, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  for (; i < n; i += gridDim.x * blockDim.x) {
+    rint_o[i] = rintf(x[i]);
+    near_o[i] = nearbyintf(x[i]);
+    trunc_o[i] = truncf(x[i]);
+    sqrt_o[i] = sqrt(x[i]);
+    dsqrt_o[i] = sqrt((double)x[i] * 1.0000001);
   }
 }
 
@@ -113,6 +125,21 @@ int main(void) {
   printf("ceilf: %d mismatches of %d (bitwise against libm)\n", bad_ceil, N);
   printf("log2f: %d powers of two not exact; %d points outside 2 ulp and 2^-22 (max absolute error %.3g)\n", bad_pow2, bad_log2, max_log2_abs);
   printf("erff: %d over 2 ulp; max %.2f ulp against libm\n", bad_erf, max_erf_ulp);
+
+  static float r[4][N]; static double rd[N];   /* kexact: one correctly rounded instruction each */
+  float *dr; double *drd; cudaMalloc(&dr, 4 * N * 4); cudaMalloc(&drd, N * 8);
+  kexact<<<(N + 255) / 256, 256>>>(dx, dr, dr + N, dr + 2 * N, dr + 3 * N, drd, N);
+  cudaMemcpy(r, dr, 4 * N * 4, cudaMemcpyDeviceToHost);
+  cudaMemcpy(rd, drd, N * 8, cudaMemcpyDeviceToHost);
+  int bad_exact = 0;
+  for (int i = 0; i < N; i++) {
+    double ds = sqrt((double)x[i] * 1.0000001);
+    if (!same_bits(r[0][i], rintf(x[i])) || !same_bits(r[1][i], nearbyintf(x[i])) || !same_bits(r[2][i], truncf(x[i])) ||
+        !same_bits(r[3][i], sqrtf(x[i])) || !(isnan(ds) ? isnan(rd[i]) : memcmp(&ds, &rd[i], 8) == 0)) bad_exact++;
+  }
+  if (bad_exact) fail = 1;
+  printf("rintf, nearbyintf, truncf, sqrt of float and double: %d mismatches of %d (bitwise against libm)\n", bad_exact, N);
+  cudaFree(dr); cudaFree(drd);
 
   int *dl; cudaMalloc(&dl, 3 * sizeof(int));
   klimits<<<1, 1>>>(dl);

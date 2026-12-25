@@ -654,7 +654,8 @@ The error is `|got - ref| / (1 + |ref|)` against a double-precision reference, o
 the special values (a NaN operand, a zero divisor). The approximate instructions are not correctly rounded, so
 the bounds hold for the tested range only; the PTX ISA is the reference for the general case.
 
-The rounding functions are exact: `floorf` (`cvt.rmi.f32.f32`) and `trunc` (`cvt.rzi.f32.f32`) are one instruction each,
+The rounding functions are exact: `floorf` (`cvt.rmi.f32.f32`), `trunc` and `truncf` (`cvt.rzi.f32.f32`), `rintf` and `nearbyintf`
+(`cvt.rni.f32.f32`) are one instruction each, as is `sqrt` of a double (`sqrt.rn.f64`),
 and `roundf` (halfway away from zero) is `trunc` plus one when the fraction is at least one half. `sinf`, `cosf`,
 `tanhf` and `expm1f` are computed in double and rounded once: `sinf` and `cosf` reduce by the nearest multiple of
 pi/2 (fdlibm's two-part constant) and take the quadrant's Taylor series; `expm1f` is a Taylor series for |x| < 1/32 and
