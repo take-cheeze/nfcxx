@@ -1126,7 +1126,7 @@ end
 if LTO[:parted]
   nil   # the parts' objects are joined already
 elsif csky == 1
-  # NFCXX_CSKY_MERGER: QBE's tools/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
+  # NFCXX_CSKY_MERGER: scripts/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
   merger = ENV["NFCXX_CSKY_MERGER"].to_s
   unless merger.empty?
     merged = File.join(tmp, "#{n}.merged.s")

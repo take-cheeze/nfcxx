@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the QBE back end (3rd/qbe) into build/qbe. Path B's code generator is tools/pathb-cg; QBE is what its tests compare it with, the IL's
-# parser of tools/qbe-mir, and NFCXX_PATHB_CODEGEN=qbe.
+# Build the QBE back end (3rd/qbe) into build/qbe. Path B's code generator is tools/pathb-cg; QBE is for NFCXX_PATHB_CODEGEN=qbe
+# only: no test or CI job builds it (the tests of the IL are in tests/il).
 # The build happens in a copy of the source so the submodule stays clean. The cproc C front end is gone (it was the qbe
 # backend's front end); docs/notes/cproc-removal.md has the history.
 #

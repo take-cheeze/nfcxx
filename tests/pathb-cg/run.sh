@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/pathb-cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-cg.md): QBE's tests and those in cases/
+# tools/pathb-cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-cg.md): the tests of the IL (tests/il) and those in cases/
 # through it; random functions (fuzz.rb), whose results have to be those of the C++ that il-c.rb makes of them; random
 # signatures (abi.rb), whose callers and callees are the C compiler's too; random loops (loops.rb), vectorized; input that is not
 # the IL; and the driver's switch, NFCXX_PATHB_CODEGEN=own, with and without -g.
@@ -20,25 +20,25 @@ export repo work cg
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$cg" > "$work/pathb-cg"
 chmod +x "$work/pathb-cg"
 
-# QBE's test script writes to one place in /tmp: each test gets its own
-sed -e 's|^dir=.*|dir=$repo/3rd/qbe/tools|' -e 's|^tmp=.*|tmp=$TMPDIR/qbe|' 3rd/qbe/tools/test.sh > "$work/test.sh"
+# the script of the IL's tests writes to one place in /tmp: each test gets its own
+sed -e 's|^dir=.*|dir=$repo/tests/il/tools|' -e 's|^tmp=.*|tmp=$TMPDIR/qbe|' tests/il/tools/test.sh > "$work/test.sh"
 ssa() {
   TMPDIR=$(mktemp -d "$work/t.XXXXXX"); export TMPDIR
-  if out=$(cd "$repo/3rd/qbe" && bin=$work/pathb-cg timeout 60 sh "$work/test.sh" "$1" 2>&1); then echo "ok $1"
+  if out=$(cd "$repo/tests/il" && bin=$work/pathb-cg timeout 60 sh "$work/test.sh" "$1" 2>&1); then echo "ok $1"
   else printf 'FAIL %s\n%s\n' "$1" "$out"; fi
   rm -rf "$TMPDIR"
 }
 export -f ssa
-ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa |
+ls "$repo"/tests/il/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa |
   xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")"' _ {}
-cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa"
+cat "$work"/ssa.* > "$work/ssa"; result "tests/il and cases/" "$work/ssa"
 avx=; grep -qw avx2 /proc/cpuinfo && avx=-Y || echo "skipped: loops of 32-byte vectors (needs AVX2)"
 export avx
 for y in "" $avx; do
   v=$work/v$y; mkdir "$v"; cp "$work/test.sh" "$v/"; printf '#!/bin/sh\nexec "%s" -V -F %s "$@"\n' "$work/pathb-cg" "$y" > "$v/pathb-cg"; chmod +x "$v/pathb-cg"
-  ls "$repo"/3rd/qbe/test/vec-*.ssa "$repo"/3rd/qbe/test/{loop,sum,prime,mem1,mem2,mem3}.ssa "$repo"/tests/pathb-cg/cases/vec-*.ssa |
+  ls "$repo"/tests/il/vec-*.ssa "$repo"/tests/il/{loop,sum,prime,mem1,mem2,mem3}.ssa "$repo"/tests/pathb-cg/cases/vec-*.ssa |
     v=$v xargs -P "$jobs" -I{} bash -c 'work=$v ssa "$1" > "$(mktemp "$v/ssa.XXXXXX")"' _ {}
-  cat "$v"/ssa.* > "$v/ssa"; result "QBE's loops, vectorized${y:+ ($y)}" "$v/ssa"
+  cat "$v"/ssa.* > "$v/ssa"; result "tests/il's loops, vectorized${y:+ ($y)}" "$v/ssa"
 done
 
 fuzz() {
@@ -296,11 +296,13 @@ int main(void) {
   return 0;
 }
 EOF
-  # who makes the code: this by default, QBE when it is asked for (this one's labels are .Lxbb)
-  for c in "default::1" "own:own:1" "qbe:qbe:0"; do
-    IFS=: read -r name set own <<< "$c"
-    NFCXX_PATHB_CODEGEN=$set NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -O2 -S "$work/d.c" -o "$work/w.s" 2> "$work/w.err" || cat "$work/w.err"
-    if [ "$(grep -q '\.Lxbb' "$work/w.s" && echo 1 || echo 0)" = "$own" ]; then echo "ok the choice: $name"; else echo "FAIL the choice: $name"; fail=1; fi
+  # who makes the code: this by default, a QBE when it is asked for (here one that says so, and is this)
+  printf '#!/bin/sh\necho run >> "%s/qbe.log"\nexec "%s" "$@"\n' "$work" "$cg" > "$work/aqbe"; chmod +x "$work/aqbe"
+  for c in "default::0" "own:own:0" "qbe:qbe:1"; do
+    IFS=: read -r name set other <<< "$c"
+    rm -f "$work/qbe.log" "$work/w.s"
+    QBE=$work/aqbe NFCXX_PATHB_CODEGEN=$set NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -O2 -S "$work/d.c" -o "$work/w.s" 2> "$work/w.err" || cat "$work/w.err"
+    if grep -q '\.Lxbb' "$work/w.s" && [ "$([ -e "$work/qbe.log" ] && echo 1 || echo 0)" = "$other" ]; then echo "ok the choice: $name"; else echo "FAIL the choice: $name"; fail=1; fi
   done
   printf '#!/bin/sh\nexit 9\n' > "$work/noqbe"; chmod +x "$work/noqbe"   # (QBE is not run)
   export NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_FALLBACK=error QBE=$work/noqbe

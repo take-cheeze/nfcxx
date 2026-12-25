@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The loop vectorizers of Path B (on by default on amd64 Linux: tools/pathb-cg's; QBE's, 3rd/qbe doc/vectorize.md): each
+# The loop vectorizers of Path B (on by default on amd64 Linux: tools/pathb-cg, docs/notes/pathb-cg.md): each
 # tests/vectorize/*.cpp is built with the default and with -fno-tree-vectorize. Both builds must print their check
 # (exit 0), and the default one must contain packed SSE instructions that the plain one does not. amd64 Linux only
-# (the pass is for amd64_sysv); other hosts skip. Then the same with QBE, and through
+# (the pass is for amd64_sysv); other hosts skip. Then the same through
 # NFCXX_BACKEND, a route of the driver of its own.
 cd "$(dirname "$0")/../.."
 if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
@@ -10,7 +10,7 @@ if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
 fi
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 packed() { objdump -d "$1" | grep -c 'addps\|addpd\|mulps\|mulpd\|movups\|paddd'; }
-for way in "" NFCXX_PATHB_CODEGEN=qbe NFCXX_BACKEND=pathb; do
+for way in "" NFCXX_BACKEND=pathb; do
 for f in tests/vectorize/*.cpp; do
   name=$(basename "$f" .cpp)${way:+.${way#*=}}
   env $way ./nfcxx --backend=pathb "$f" -o "$tmp/$name.vec" >"$tmp/$name.vec.log" 2>&1 || { echo "FAIL $name: default build"; tail -5 "$tmp/$name.vec.log"; fail=1; continue; }

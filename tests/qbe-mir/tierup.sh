@@ -26,7 +26,7 @@ fail=0
 # dark.ssa compares the return addresses of its own recursive calls: at 1 its first call tiers it, the deeper calls
 # return into MIR's code, not sljit's, and it recurses once more (at 2 and above it is right)
 tests=()
-for t in "$root"/3rd/qbe/test/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa; do
+for t in "$root"/tests/il/[!_]*.ssa "$root"/tests/qbe-mir/il/*.ssa; do
   [ "$(basename "$t")" = dark.ssa ] || tests+=("$t")
 done
 for c in "1 --sljit" "1 --sljit --eager" "2 --sljit"; do

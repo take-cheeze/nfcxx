@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/pathb-cg for arm64 and riscv64 Linux: QBE's tests and those in cases/, random functions (fuzz.rb) whose results have to be those
+# tools/pathb-cg for arm64 and riscv64 Linux: the tests of the IL (tests/il) and those in cases/, random functions (fuzz.rb) whose results have to be those
 # of the C++ that il-c.rb makes of them, random signatures (abi.rb) whose callers and callees are the C compiler's too, jump tables, and the
 # stack guard. On that machine, or on x86-64 with its cross compiler (aarch64-linux-gnu-gcc, riscv64-linux-gnu-gcc) and qemu.
 # arm64_apple and amd64_apple are macOS: there, or on Linux as that processor is, with clang besides (apple-cc.rb).
@@ -117,30 +117,30 @@ export -f part ssa loops fuzz abi
 
 case $arch in csky*)
   { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
-  bin=$work/cg CSKY_CC="$CSKY_CC -mcpu=ck803" timeout 300 sh 3rd/qbe/tools/test-csky.sh > "$work/own" 2>&1 < /dev/null
+  bin=$work/cg CSKY_CC="$CSKY_CC -mcpu=ck803" timeout 300 sh tests/il/tools/test-csky.sh > "$work/own" 2>&1 < /dev/null
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e '/\[skip\]$/d' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
-  result "QBE's tests" "$work/ssa" ;;
-i386*)   # (QBE's tests of it have a runner of their own, for both conventions)
+  result "tests/il" "$work/ssa" ;;
+i386*)   # (tests/il's of it have a runner of their own, for both conventions)
   { echo "#!/bin/sh"; echo "exec $tool \"\$@\""; } > "$work/cg"; chmod +x "$work/cg"
-  bin=$work/cg timeout 300 sh 3rd/qbe/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
+  bin=$work/cg timeout 300 sh tests/il/tools/test-i386.sh > "$work/own" 2>&1 < /dev/null
   sed -n -e 's/^\(.*[^ ]\)  *\[ok\]$/ok \1/p' -e 's/^\(.*[^ ]\)  *\[.*\]$/FAIL \1/p' "$work/own" > "$work/ssa"
   grep -q '^ok' "$work/ssa" || { echo "FAIL"; tail -5 "$work/own"; } >> "$work/ssa"
-  result "QBE's tests" "$work/ssa" ;;
+  result "tests/il" "$work/ssa" ;;
 *)
 # (what has x86's registers; win-cc.rb has no pthreads; apple-cc.rb has no sigaction)
 skip='callee-saved'; case $arch in amd64_win) skip="$skip|atomic_index|cmpxchg" ;; esac; case $cc in *apple-cc*) skip="$skip|conaddr" ;; esac
-ls "$repo"/3rd/qbe/test/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/($skip)\.ssa\$" |
+ls "$repo"/tests/il/[!_]*.ssa "$repo"/tests/pathb-cg/cases/*.ssa | grep -Ev "/($skip)\.ssa\$" |
   xargs grep -LE "^# skip.* $arch( |\$)" | xargs -P "$jobs" -I{} bash -c 'ssa "$1" > "$(mktemp "$work/ssa.XXXXXX")" 2>&1' _ {}
-cat "$work"/ssa.* > "$work/ssa"; result "QBE's tests and cases/" "$work/ssa" ;;
+cat "$work"/ssa.* > "$work/ssa"; result "tests/il and cases/" "$work/ssa" ;;
 esac
 from=${PATHB_CG_SEED:-1} n=${PATHB_CG_FUZZ:-200}
 if [ -n "$vector" ]; then
   as=$(ruby scripts/qbe-as.rb) || as=
   export as
-  ls "$repo"/3rd/qbe/test/vec-*.ssa "$repo"/3rd/qbe/test/{loop,sum,prime,mem1,mem2,mem3}.ssa "$repo"/tests/pathb-cg/cases/vec-*.ssa | xargs grep -LE "^# skip.* $arch( |\$)" |
+  ls "$repo"/tests/il/vec-*.ssa "$repo"/tests/il/{loop,sum,prime,mem1,mem2,mem3}.ssa "$repo"/tests/pathb-cg/cases/vec-*.ssa | xargs grep -LE "^# skip.* $arch( |\$)" |
     xargs -P "$jobs" -I{} bash -c 'ssa "$1" "-V -Y -F" "${vector%%;*}" > "$(mktemp "$work/vec.XXXXXX")" 2>&1' _ {}
-  cat "$work"/vec.* > "$work/vec"; result "QBE's loops, vectorized" "$work/vec"
+  cat "$work"/vec.* > "$work/vec"; result "tests/il's loops, vectorized" "$work/vec"
   seq "$from" $((from + n / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
   cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
 fi

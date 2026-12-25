@@ -331,7 +331,7 @@ there where the condition does not hold.
 
 ## Checks
 
-`tests/pathb-cg/run.sh` runs QBE's own tests and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
+`tests/pathb-cg/run.sh` runs the tests of the IL (`tests/il`, which are QBE's) and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
 the C++ compiler says: `il-c.rb` writes their IL as C++, which runs on this machine, whatever the target is. It has the target's NaN and, for csky_fpu, 0 for
 a denormal float. `pads.il` has the forms of the exception tables that the emitter does not write, `swap.rb` makes
 values that change places far away in a frame, and input that is not the IL has to give the line. Random signatures (`abi.rb`) are compiled by it, twice, and by the C compiler, and each calls

@@ -167,7 +167,7 @@ either; not starting the `cc` driver saves another 1.5 ms.
 
 ## Tests
 
-`tests/qbe-as/run.sh` compares objects with GNU as's (for arm64 and riscv64: `aarch64-linux-gnu-as` and `riscv64-linux-gnu-as` on another host) for its cases, every padding length, random sources, QBE's tests and Path
+`tests/qbe-as/run.sh` compares objects with GNU as's (for arm64 and riscv64: `aarch64-linux-gnu-as` and `riscv64-linux-gnu-as` on another host) for its cases, every padding length, random sources, what `tools/pathb-cg` makes of `tests/il`, and Path
 B's output, checks what must be refused, the library (`lib.c`, 8 threads), the encoder without text (`encode-x86.cpp`, `encode-arm64.cpp`, `encode-riscv64.cpp`: every mnemonic with random
 operands), random statements of AVX-512, LSE and SVE, right and wrong (`lines.rb`: it must take what GNU as takes, less some of SVE), random macros (`macros.rb`), random Windows sources (`coff.rb`, against `x86_64-w64-mingw32-as` when it is installed) random macOS sources (`macho.rb`, against clang 18 when it is installed), and when the driver uses and builds it, and runs programs built with it (the arm64 and riscv64 ones under
 qemu-user). `scripts/qbe-as-check.rb FILE.s...` compares the two
