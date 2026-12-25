@@ -86,8 +86,9 @@ class FusedRows:
 
     def __init__(self, bdir, streams, rows=16):
         import pyxrt
-        from rows_design import Layout
-        D, bdir = Layout(rows), rows_dir(bdir, rows)
+        from rows_design import Plan
+        bdir = rows_dir(bdir, rows)
+        D = Plan(bdir / "plan.json")
         from xdna_rt import Runner
         self.D, self.nt, self.dirs = D, D.NT, pyxrt.xclBOSyncDirection
         self.rt = Runner(Path(bdir) / "rmid" / "final.xclbin")
@@ -98,10 +99,9 @@ class FusedRows:
             b.a[:] = 0
             b.to_dev()
 
-    def weight(self, kind, gains, mats):
-        b = self.rt.buf(1, self.D.HEADB + self.D.wbytes(*self.D.KINDS[kind]))
-        b.a[:self.D.HEADB] = self.D.pack_head(kind, gains)
-        b.a[self.D.HEADB:] = np.concatenate(mats, 1).reshape(-1)
+    def weight(self, kind, mats, gains):
+        b = self.rt.buf(1, self.D.HEADB + self.D.wbytes(kind))
+        b.a[:] = self.D.pack_launch(kind, mats, gains)
         b.to_dev()
         return b
 
@@ -246,14 +246,13 @@ class ChainModel:
                                 C.pack_matrix(z["d_q"], z["d_s"].reshape(-1)), last]))
 
     def _fused_weights(self, Z, zh):
-        D, L, zero = self.pre.D, self.R.L, np.zeros(C.HID, np.float32)
-        m = lambda i, k, *o: D.pack(Z[i][k + "_q"], Z[i][k + "_s"].reshape(-1), *o)
-        out = [self.pre.weight("rfirst", (zero, zero, zero, self.g0), [m(0, "qkv")])]
+        L, mat = self.R.L, lambda z, k: (z[k + "q"], z[k + "s"].reshape(-1))
+        out = [self.pre.weight("rfirst", {"qkv": mat(Z[0], "qkv_")}, {"next": self.g0})]
         for i in range(L):
-            hq, hs, hn = zh["q"], zh["s"].reshape(-1), C.VOCAB // D.HEAD_PARTS
-            nxt = [m(i + 1, "qkv")] if i + 1 < L else [D.pack(hq[j:j + hn], hs[j:j + hn]) for j in range(0, C.VOCAB, hn)]
-            out.append(self.pre.weight("rmid" if i + 1 < L else "rlast", self.gains[i],
-                                       [m(i, "o"), *[m(i, "gu", D.gu_order(j)) for j in range(D.GU_PARTS)], m(i, "d")] + nxt))
+            m = {k: mat(Z[i], k + "_") for k in ("o", "gu", "d")}
+            m.update({"qkv": mat(Z[i + 1], "qkv_")} if i + 1 < L else {"head": mat(zh, "")})
+            out.append(self.pre.weight("rmid" if i + 1 < L else "rlast", m,
+                                       dict(zip(("post_mixer", "pre_mlp", "post_mlp", "next"), self.gains[i]))))
         return out
 
     def _pass_fused(self, s, toks, pos, logits, tree=None, segs=None):

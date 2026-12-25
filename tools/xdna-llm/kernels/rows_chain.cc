@@ -9,11 +9,10 @@
 #define ROWS 16
 #define CODEB (ROWS * KC / 2)
 #define PIECE 512
-#define HID 2560
+#define HID (GH * ROWS * 32)
 #define GSZ (ROWS * NT)
 #define XP (128 / NT * 2 * 72 / 4)  // fp32 words of a piece's 8 tokens in bfp16, hi and lo
 #define XH (8 * XP)  // of a K slice's
-#define GH 5  // groups of a HID vector a core owns
 #define EPS 1e-6f
 // a core's vectors are one buffer (a kernel used on two buffers is linked twice): accumulators, residual stream, gains
 #define M_H (GA * GSZ)
@@ -47,7 +46,7 @@ extern "C" {
 #ifdef K_RCFG
 void rcfg_c(const float *__restrict p, int32_t *__restrict cfg) {
   aie::set_rounding(aie::rounding_mode::conv_even);  // for every kernel: the mode outlives a launch (first: floor)
-  for (int i = 0; i < 16; i++) cfg[i] = ((const int32_t *)p)[i];
+  for (int i = 0; i < CFG; i++) cfg[i] = ((const int32_t *)p)[i];
 }
 #endif
 
@@ -149,9 +148,8 @@ void rmsi_c(const float *__restrict p, float *__restrict st, int32_t idx) {
 #endif
 
 #ifdef K_RESR
-// h += o * rms(o)^-1 * gain[2 half]
-void resr_c(float *m, const float *st, int32_t half) {
-  int gi = 2 * half;
+// h += o * rms(o)^-1 * gain[gi]
+void resr_c(float *m, const float *st, int32_t gi) {
   const float *__restrict o = m, *__restrict gb = m + M_GB;
   float *__restrict h = m + M_H;
   for (int g = 0; g < GH; g++) {
@@ -166,9 +164,8 @@ void resr_c(float *m, const float *st, int32_t half) {
 #endif
 
 #ifdef K_NXR
-// group g of the next matrix's input: h * rms(h)^-1 * gain[2 half + 1], bf16 [NT tokens][16] at the start of acc[g]
-void nxr_c(float *m, const float *st, int32_t g, int32_t half) {
-  int gi = 2 * half + 1;
+// group g of the next matrix's input: h * rms(h)^-1 * gain[gi], bf16 [NT tokens][16] at the start of acc[g]
+void nxr_c(float *m, const float *st, int32_t g, int32_t gi) {
   const float *__restrict h = m + M_H, *__restrict gb = m + M_GB;
   float *__restrict acc = m;
   aie::set_rounding(aie::rounding_mode::conv_even);

@@ -8,7 +8,7 @@ uses); activations are bf16 into the GEMVs, everything else fp32.
 | file | what |
 |---|---|
 | `chain_design.py`, `kernels/chain.cc`, `kernels/attn.cc` | decode: one launch per layer runs attention (on 4 attention cores) -> o -> norm/residual -> gate_up -> SwiGLU -> down -> norm/residual -> the next layer's qkv (or the final norm and the LM head); the 25 launches of a token queue up front. In the same xclbin, the multi-row mode (prompt and prompt-lookup verification, 8 tokens a pass, one launch per matrix, glue on the host) |
-| `rows_design.py`, `kernels/rows_chain.cc` | the fused multi-row chain: a layer's launch for 16 rows (prompt and draft-tree passes) or 32 (bulk) |
+| `rows_design.py`, `kernels/rows_chain.cc` | the fused multi-row chain: a layer's launch for 16 rows (prompt and draft-tree passes) or 32 (bulk), planned by `scripts/uopgen/targets/xdna_chain.rb` |
 | `prefill_design.py`, `kernels/gemm_rows.cc` | the multi-row kernel in an xclbin of its own (its self-test) |
 | `plamo3_chain.py` | the decoder: prompt passes, then the chain (or, with `--spec`, verify passes for prompt-lookup drafts); one KV cache the NPU and the host share (`--host-attn`: decode attention on the host) |
 | `hostops.c` | the host's share, built with gcc on first use and called through ctypes: the multi-row passes' attention, norms, bf16 staging, scales, residuals and SwiGLU |
@@ -234,10 +234,15 @@ GEMM is bfp16 (`mac_8x8_8x8T`): the int4 codes go in as mantissas (`insert`, exa
 launch is within 1.7e-3 of float64 math with bf16 GEMM inputs, and a row's result is the same bits with 16 and 32 rows.
 Going back and forth between this xclbin and the one-row chain's costs ~3.6 ms.
 
+These sizes, the DDR transfers and the weights' order come from `scripts/uopgen/targets/xdna_chain.rb` (`build` runs it, so
+it needs Ruby), which plans any list of matmul, residual, norm and SwiGLU ops; the plan is `plan.json` beside the kinds,
+read again at run time. The cores run the launch's op table, so their program does not depend on the layer.
+`docs/notes/uop-xdna-chain.md` has the ops and limits.
+
 A mid-layer launch is 1.1 ms for 16 rows and 1.3 ms for 32; 0.93 ms of it is the weight stream (measured with every
 kernel stubbed out), so more rows a pass is what pays. SwiGLU's kernel was the largest of the rest (~0.3 ms for 32 rows):
-it now works on 64 lanes a call with a shorter exp, which halves it. Program memory is the tight part (16 KB): the two
-halves of a layer share one loop, and a core's vectors are one buffer, since a kernel used on two is linked twice.
+it now works on 64 lanes a call with a shorter exp, which halves it. Program memory is the tight part (16 KB): a
+core's vectors are one buffer, since a kernel used on two is linked twice.
 `build` clears a kind's directory first: IRON keeps the kernels' old objects when only their source changed.
 
 **Bulk** (`plamo3_chain.py bulk CKPT QDIR BUILD/chain IN OUT --target en`: a file's lines). A pass's 32 rows are of any
