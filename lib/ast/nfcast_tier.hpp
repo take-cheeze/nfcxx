@@ -49,7 +49,10 @@ struct TierView {
     K_INDEX,
     K_SETINDEX,
     K_CONTINUE,  // LuaJIT 3.0's `continue` (docs/notes/luajit.md): the end of the body of the innermost loop
-    K_COND       // LuaJIT 3.0's `c ? a : b`, an expression: kids = {c, a, b}
+    K_COND,      // LuaJIT 3.0's `c ? a : b`, an expression: kids = {c, a, b}
+    // a field read, only the node class a read of a table's field has settled into (FieldTab): kids = {object}, name. The tiers take
+    // it only as the callee `math.floor` of a math library function they run as an operation (docs/notes/ast.md, "Native calls").
+    K_FIELD
   };
   Kind kind = K_NONE;
   int line = 0;

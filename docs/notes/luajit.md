@@ -161,11 +161,15 @@ With `State::bind_globals` (or `NFCAST_BIND=1`), a read `g.name`, where `g` is a
 The binding happens at the end of the parse (`Parser::bind_globals`). The values are kept alive through the function's
 constants (`Proto::kvals`), and the inliner copies them to the function it inlines into.
 
-It helps the tiers. A bound number (`math.pi`, `math.huge`, `math.maxinteger`) is a constant there. A bound `math.sqrt(x)` or
-`math.abs(x)` is an operation rather than a call: in the C tier, `sqrt` or `fabs` or `nfcr_iabs`; in the JIT, `sqrtsd`, a cleared
-sign bit, or a negation. Without the binding, a kernel or loop that reads `math.pi` or calls `math.sqrt` is refused.
-`tests/ast/tier.cpp` and `tests/ast/jit.cpp` check this. `tests/ast/luajit/bind/bind.lua` runs with `NFCAST_BIND=1`, interpreted
-and with the tier. Other library functions bound this way are still calls that the tiers refuse.
+It helps the tiers. A bound number (`math.pi`, `math.huge`, `math.maxinteger`) is a constant there. A bound call of a math
+function the tiers run as an operation (`math.floor`, `ceil`, `min`, `max`, `abs`, `fmod`, `tointeger`, `sqrt`, `sin`, `cos`, `tan`,
+`asin`, `acos`, `atan`, `exp`, `log`, and `ult` in the C tier; docs/notes/ast.md, "Native calls" and "Math functions") needs no
+guard: the callee is a constant. The binding is no longer needed for the calls: the same functions are operations when they are
+called through a local, an upvalue or a global that holds them (`local floor = math.floor`), and as the field `math.floor(x)` once
+the field's node has settled, each with the binding as an entry guard. It is still needed for a number read as a field: a kernel
+or loop that reads `math.pi` without it is refused. `tests/ast/tier.cpp` and `tests/ast/jit.cpp` check this.
+`tests/ast/luajit/bind/bind.lua` runs with `NFCAST_BIND=1`, interpreted and with the tier. Other library functions bound this way
+(`math.random`, `string.len`) are still calls that the tiers refuse.
 
 ## Garbage collection
 
@@ -298,7 +302,8 @@ results as strings, `strtoull`'s wrap, `sqrtf` and `fmaf` with floats), and chec
 
 - `??`, safe navigation, keyed compound assignment and `...name` reads in the C tier and the JIT, which means lowering BindNode,
   TempNode and VaIndexNode. In the JIT the first two would be a store and a load of a frame slot.
-- More bound library functions in the tiers (`math.floor`, `math.min`/`max`, `math.sin` and the like).
+- More library functions in the tiers: the math functions are operations now (docs/notes/ast.md, "Native calls"); `math.log` with
+  a base, `math.modf`, `math.random` and everything outside `math` are still refused.
 - LuaJIT 2.1's `goto` and labels, which nfcast also lacks as a Lua 5.4 feature.
 - From the roadmap: the pattern-matching rewrite and a JSON module could be done in nfcast's library. The rest belongs to
   LuaJIT's own implementation.

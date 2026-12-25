@@ -151,7 +151,7 @@ std::string sig_str(const std::vector<Ty>& sig, Ty ret) {
 // by later declarations, a variable is not), free variables (an upvalue or a global read) and calls through a binding. It holds no
 // pointers into the tree, so everything after its construction can run without the State.
 struct IExpr {
-  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math } k = Const;  // Cond: kids = {c, a, b}; Math: op 1 sqrt, 2 abs
+  enum K { Const, Var, Free, Arith, Unary, Cmp, Eq, And, Or, Call, NCall, Cond, Math } k = Const;  // Cond: kids = {c, a, b}; Math: op is a MathOp, kids its arguments
   int id = 0;
   int line = 0;
   int op = 0;
@@ -212,8 +212,22 @@ struct NatRef {
   std::string sig;
 };
 
+// A math library function the code runs as an operation (IExpr::Math) and reaches through a binding (`local floor = math.floor`):
+// the entry guard wants the binding to hold that function (native_math_op).
+// KIND 3: the field FIELD of the table the global NAME holds (`math.floor`, read at every call in the interpreter).
+struct MathRef {
+  int kind;
+  int idx;
+  std::string name;
+  bool cell = false;
+  int op = 0;
+  std::string field;
+};
+
 struct ProtoIR {
   std::uint64_t serial = 0;
+  std::vector<MathRef> maths;
+  bool has_math = false;  // it has an IExpr::Math: a native call in the interpreter, which the depth limit applies to
   int nparams = 0, nslots = 0, nvars = 0, line = 0;
   IStmt* body = nullptr;
   std::vector<FreeVar> fvs;
@@ -257,6 +271,7 @@ struct MProto {
   std::vector<MFree> fvs;
   std::vector<MDep> deps;
   std::vector<NatRef> nats;
+  std::vector<MathRef> maths;
   int nbase = 0;
   // TierOptions::profile: the function's site in the profile (tier_site) and the name the host gives it (name_tier_sites), since a
   // hashed site has no symbol for the runtime's dladdr: "nfcast_tier:<chunk>:<line>:<function>", or for the loop a unit starts at
@@ -351,6 +366,10 @@ struct TierLoop {
   // The tier-up (TierOptions::jit_tierup): the machine code's count of iterations reached the threshold, so the C tier was asked for the
   // loop, and a version of it that is ready is run before the machine code is (see tier_loop).
   bool jit_tierup = false;
+  // The runs of the machine code, and those it left for good at an operation whose result was not of the kind the code has it as
+  // (jit::Code::Site, FINISH): a loop that is left that way in more than a quarter of its runs, after eight, is given up, as a
+  // version of the C tier that is abandoned that often is.
+  std::uint32_t jit_runs = 0, jit_finishes = 0;
 };
 
 struct TierProto {
@@ -714,14 +733,28 @@ struct Builder {
     return e;
   }
 
-  // A call of a bound math function, which gives one value: `math.sqrt(math.abs(x))` passes one argument.
-  static bool math_value(Node* n) {
-    TierView v;
-    tier_view(n, v);
-    if (v.kind != TierView::K_CALL) return false;
-    TierView fv;
-    tier_view(v.kids[0], fv);
-    return fv.kind == TierView::K_CONST && native_math_op(fv.k) != 0;
+  // A call of a math library function the tier runs as an operation (MathOp): the callee is a constant (a field bound at load,
+  // State::bind_globals) or a binding that holds the function now (the entry guard checks it does at every entry). The arguments are
+  // numbers (the typing checks); a last argument that is a call gives one value, as every call the tier lowers does.
+  IExpr* math_call(const TierView& v, int op) {
+    std::size_t n = v.kids.size() - 1;
+    bool ok;
+    switch (op) {
+      case MO_MIN: case MO_MAX: ok = n >= 1 && n <= 12; break;
+      case MO_FMOD: case MO_ULT: ok = n == 2; break;
+      case MO_ATAN: ok = n == 1 || n == 2; break;
+      default: ok = n == 1; break;
+    }
+    if (!ok) return fail.set(std::string("math.") + math_op_name(op) + " called with a number of arguments the tier does not lower"), nullptr;
+    IExpr* e = mk_expr(IExpr::Math, v.line);
+    e->op = op;
+    for (std::size_t i = 1; i < v.kids.size(); ++i) {
+      IExpr* c = expr(v.kids[i]);
+      if (!c) return nullptr;
+      e->kids.push_back(c);
+    }
+    P.has_math = true;
+    return e;
   }
   IExpr* call(const TierView& v) {
     TierView fv;
@@ -730,17 +763,32 @@ struct Builder {
     if (fv.kind == TierView::K_CONST && fv.k.is_native()) {
       int op = native_math_op(fv.k);
       if (!op) return fail.set("a call of a library function the tier does not lower"), nullptr;
-      if (v.kids.size() != 2 || (v.multi_last && !math_value(v.kids[1]))) return fail.set("a math function called with other than one argument"), nullptr;
-      IExpr* e = mk_expr(IExpr::Math, v.line);
-      e->op = op;
-      IExpr* c = expr(v.kids[1]);
-      if (!c) return nullptr;
-      e->kids.push_back(c);
-      return e;
+      return math_call(v, op);
     }
     int kind, idx = -1;
     bool cell = false;
     std::string name;
+    if (fv.kind == TierView::K_FIELD) {
+      // `math.floor(x)` without early binding: the field of a table in a global, read by a node that has settled on tables. The
+      // operation, when the field holds a math function the tier lowers; the entry guard reads the global and the field again.
+      TierView ov;
+      tier_view(fv.kids[0], ov);
+      Value g = ov.kind == TierView::K_GLOBAL ? S.globals->get_str(ov.name) : Value();
+      int op = g.t == T_TAB ? native_math_op(g.tab()->get_str(fv.name)) : 0;
+      if (!op) return fail.set("a call of a field that is not a math library function the tier lowers"), nullptr;
+      if (tier_counts()) return fail.set("a call of a library function read from a table, in a count run"), nullptr;
+      MathRef r;
+      r.kind = 3;
+      r.idx = -1;
+      r.name = std::string(ov.name->view());
+      r.field = std::string(fv.name->view());
+      r.op = op;
+      bool have = false;
+      for (const MathRef& o : P.maths)
+        if (o.kind == 3 && o.name == r.name && o.field == r.field) have = true;
+      if (!have) P.maths.push_back(r);
+      return math_call(v, op);
+    }
     if (fv.kind == TierView::K_UPVAL) {
       kind = 0;
       idx = fv.index;
@@ -758,6 +806,23 @@ struct Builder {
     }
     Value cv = read_binding(kind, idx, name, cell);
     if (cv.is_native() && cv.native()->tier_sig) return native_call(v, cv.native(), kind, idx, name, cell);
+    if (int op = native_math_op(cv)) {  // `local floor = math.floor`: the operation, with the binding as an entry guard
+      // (a count run counts the read of a global that names the function, which the operation does not make)
+      if (kind == 1 && tier_counts()) return fail.set("a call of '" + name + "', a library function in a global, in a count run"), nullptr;
+      bool have = false;
+      for (const MathRef& r : P.maths)
+        if (r.kind == kind && r.idx == idx && r.name == name) have = true;  // (one binding holds one function while the unit is built)
+      if (!have) {
+        MathRef r;
+        r.kind = kind;
+        r.idx = idx;
+        r.name = name;
+        r.cell = cell;
+        r.op = op;
+        P.maths.push_back(r);
+      }
+      return math_call(v, op);
+    }
     if (!cv.is_closure()) {
       fail.set("a call of '" + (kind == 1 ? name : std::string(kind == 2 ? "a local" : "an upvalue")) + "', which is not a script function now");
       return nullptr;
@@ -1131,6 +1196,10 @@ std::uint64_t merkle_unit(const Unit& U, const std::vector<Ty>& sig, const UnitM
       h = mix(mix(mix(h, static_cast<std::uint64_t>(d.kind)), static_cast<std::uint64_t>(d.idx)), static_cast<std::uint64_t>(d.callee) * 2 + (d.cell ? 1 : 0));
       h = mix_str(h, d.name);
     }
+    for (const MathRef& r : m.protos[i].maths) {
+      h = mix(mix(mix(h, static_cast<std::uint64_t>(r.kind)), static_cast<std::uint64_t>(r.idx)), static_cast<std::uint64_t>(r.op) * 2 + (r.cell ? 1 : 0));
+      h = mix_str(mix_str(h, r.name), r.field);
+    }
     h = mix(h, p->body ? merkle_stmt(p->body, all) : 0);
   }
   if (all) (*all)[at] = h;
@@ -1256,6 +1325,8 @@ struct Infer {
     return true;
   }
 
+  static Ty ty(const Inst& I, const IExpr* e) { return I.ety[static_cast<std::size_t>(e->id)]; }
+
   Ty ex(Inst& I, IExpr* e) {
     Ty t = ex_(I, e);
     I.ety[static_cast<std::size_t>(e->id)] = t;
@@ -1336,13 +1407,39 @@ struct Infer {
         return Y_Q;
       }
       case IExpr::Math: {
-        Ty a = ex(I, e->kids[0]);
-        if (a == Y_UNK) return Y_UNK;
-        if (a != Y_I && a != Y_F) {
-          bad(I, "a math function of something that is not an integer or a float");
-          return Y_UNK;
+        bool known = true, all_i = true, all_f = true, any_n = false;
+        for (IExpr* k : e->kids) {
+          Ty t = ex(I, k);
+          if (t == Y_UNK) {
+            known = false;
+            continue;
+          }
+          if (!is_num(t)) {
+            bad(I, std::string("math.") + math_op_name(e->op) + " of something that is not a number");
+            return Y_UNK;
+          }
+          all_i = all_i && t == Y_I;
+          all_f = all_f && t == Y_F;
+          any_n = any_n || t == Y_N;
         }
-        return e->op == 1 ? Y_F : a;  // sqrt gives a float, abs keeps the kind
+        if (!known) return Y_UNK;
+        switch (e->op) {
+          case MO_ABS: return ty(I, e->kids[0]);  // abs keeps the kind
+          case MO_FLOOR: case MO_CEIL: case MO_TOINTEGER:
+            return Y_I;  // a float with no integer value (out of range, a nan; any fraction for tointeger) abandons the run
+          case MO_MIN: case MO_MAX: return all_i ? Y_I : all_f ? Y_F : Y_N;  // the result is one of the arguments, as it is
+          case MO_FMOD:
+            if (any_n) {
+              bad(I, "math.fmod of a number that is an integer or a float only at run time");
+              return Y_UNK;
+            }
+            return all_i ? Y_I : Y_F;
+          case MO_ULT:
+            if (all_i) return Y_B;
+            bad(I, "math.ult of something that is not an integer");
+            return Y_UNK;
+          default: return Y_F;  // sqrt, sin, cos, tan, asin, acos, atan, exp, log
+        }
       }
       case IExpr::Cond: {  // `c ? a : b`: two numbers (an integer and a float make an N), or two booleans
         cond(I, e->kids[0]);
@@ -1675,6 +1772,9 @@ struct Gen {
       if (is_bit(e->op) && (ty(e->kids[0]) == Y_N || ty(e->kids[1]) == Y_N)) return true;  // a float without an integer value
     } else if (e->k == IExpr::Unary && e->op == AR_BNOT && ty(e->kids[0]) == Y_N) {
       return true;
+    } else if (e->k == IExpr::Math) {  // the ones that can abandon the run
+      if ((e->op == MO_FLOOR || e->op == MO_CEIL || e->op == MO_TOINTEGER) && ty(e->kids[0]) != Y_I) return true;
+      if (e->op == MO_FMOD && ty(e) == Y_I) return true;
     }
     for (const IExpr* k : e->kids)
       if (impure(k)) return true;
@@ -1741,6 +1841,86 @@ struct Gen {
     return "((void)(" + s + "), 1)";
   }
 
+  // A helper of the math operations, emitted once per unit and only when used (so a unit without them has the text it always had).
+  // The libm functions are called through pointers the C compiler cannot see through: it would fold `sin(0.5)` with its own correctly
+  // rounded result where the interpreter calls the library (as for pow).
+  std::string mh(const std::string& name) {
+    static const struct {
+      const char* name;
+      const char* text;
+    } defs[] = {
+        {"nfct_ffloor", "static nfcr_i64 nfct_ffloor(nfcr_Ctx* cx, double d) { nfcr_i64 r = 0; if (!nfcr_f2i(floor(d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_fceil", "static nfcr_i64 nfct_fceil(nfcr_Ctx* cx, double d) { nfcr_i64 r = 0; if (!nfcr_f2i(ceil(d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_nfloor", "static nfcr_i64 nfct_nfloor(nfcr_Ctx* cx, nfcr_N n) { nfcr_i64 r = n.w.i; if (n.f && !nfcr_f2i(floor(n.w.d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_nceil", "static nfcr_i64 nfct_nceil(nfcr_Ctx* cx, nfcr_N n) { nfcr_i64 r = n.w.i; if (n.f && !nfcr_f2i(ceil(n.w.d), &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_ftoint", "static nfcr_i64 nfct_ftoint(nfcr_Ctx* cx, double d) { nfcr_i64 r = 0; if (!nfcr_f2i(d, &r)) nfct_bail(cx); return r; }\n"},
+        {"nfct_nabs", "static nfcr_N nfct_nabs(nfcr_N n) { return n.f ? nfcr_nf(fabs(n.w.d)) : nfcr_ni(nfcr_iabs(n.w.i)); }\n"},
+        // math.min and math.max keep the first of two arguments that are not ordered (a nan, 0.0 and -0.0): `v < best ? v : best`
+        {"nfct_imin", "static nfcr_i64 nfct_imin(nfcr_i64 a, nfcr_i64 b) { return b < a ? b : a; }\n"},
+        {"nfct_imax", "static nfcr_i64 nfct_imax(nfcr_i64 a, nfcr_i64 b) { return a < b ? b : a; }\n"},
+        {"nfct_fmin", "static double nfct_fmin(double a, double b) { return b < a ? b : a; }\n"},
+        {"nfct_fmax", "static double nfct_fmax(double a, double b) { return a < b ? b : a; }\n"},
+        {"nfct_nmin", "static nfcr_N nfct_nmin(nfcr_N a, nfcr_N b) { return nfcr_nlt(b, a) ? b : a; }\n"},
+        {"nfct_nmax", "static nfcr_N nfct_nmax(nfcr_N a, nfcr_N b) { return nfcr_nlt(a, b) ? b : a; }\n"},
+        // math.fmod of two integers: C's remainder (it takes the sign of the dividend); a zero divisor is the interpreter's error
+        {"nfct_ifmod", "static nfcr_i64 nfct_ifmod(nfcr_Ctx* cx, nfcr_i64 a, nfcr_i64 b) { if ((nfcr_u64)b + 1u <= 1u) { if (b == 0) nfct_bail(cx); return 0; } return a % b; }\n"},
+        {"nfct_sin_p", "extern \"C\" double sin(double);\nstatic double (*volatile nfct_sin_p)(double) = sin;\n"},
+        {"nfct_cos_p", "extern \"C\" double cos(double);\nstatic double (*volatile nfct_cos_p)(double) = cos;\n"},
+        {"nfct_tan_p", "extern \"C\" double tan(double);\nstatic double (*volatile nfct_tan_p)(double) = tan;\n"},
+        {"nfct_asin_p", "extern \"C\" double asin(double);\nstatic double (*volatile nfct_asin_p)(double) = asin;\n"},
+        {"nfct_acos_p", "extern \"C\" double acos(double);\nstatic double (*volatile nfct_acos_p)(double) = acos;\n"},
+        {"nfct_exp_p", "extern \"C\" double exp(double);\nstatic double (*volatile nfct_exp_p)(double) = exp;\n"},
+        {"nfct_log_p", "extern \"C\" double log(double);\nstatic double (*volatile nfct_log_p)(double) = log;\n"},
+        {"nfct_atan2_p", "extern \"C\" double atan2(double, double);\nstatic double (*volatile nfct_atan2_p)(double, double) = atan2;\n"},
+        {"nfct_fmod_p", "static double (*volatile nfct_fmod_p)(double, double) = fmod;\n"},
+    };
+    std::string key = "0math:" + name;  // before the native helpers, in a fixed order
+    if (!nhelpers.count(key))
+      for (const auto& d : defs)
+        if (name == d.name) nhelpers[key] = d.text;
+    return name;
+  }
+
+  // A math library function as an operation (IExpr::Math), with the interpreter's results: nfcast_lib.cpp's m_floor and the others.
+  std::string math(IExpr* e) {
+    std::vector<std::string> o = operands(e->kids);
+    Ty ta = ty(e->kids[0]), rt = ty(e);
+    const std::string& a = o[0];
+    switch (e->op) {
+      case MO_SQRT: return "sqrt(" + D(a, ta) + ")";
+      case MO_ABS: return ta == Y_I ? "nfcr_iabs(" + a + ")" : ta == Y_N ? mh("nfct_nabs") + "(" + a + ")" : "fabs(" + a + ")";
+      case MO_FLOOR:
+      case MO_CEIL: {
+        bool fl = e->op == MO_FLOOR;
+        if (ta == Y_I) return a;
+        return mh(ta == Y_N ? (fl ? "nfct_nfloor" : "nfct_nceil") : (fl ? "nfct_ffloor" : "nfct_fceil")) + "(cx, " + a + ")";
+      }
+      case MO_TOINTEGER: return ta == Y_I ? a : ta == Y_N ? "nfct_ntoi(cx, " + a + ")" : mh("nfct_ftoint") + "(cx, " + a + ")";
+      case MO_MIN:
+      case MO_MAX: {
+        bool mn = e->op == MO_MIN;
+        std::string f = mh(rt == Y_I ? (mn ? "nfct_imin" : "nfct_imax") : rt == Y_F ? (mn ? "nfct_fmin" : "nfct_fmax") : (mn ? "nfct_nmin" : "nfct_nmax"));
+        std::string r = conv(o[0], ta, rt);
+        for (std::size_t i = 1; i < o.size(); ++i) r = f + "(" + r + ", " + conv(o[i], ty(e->kids[i]), rt) + ")";
+        return r;
+      }
+      case MO_FMOD: {
+        Ty tb = ty(e->kids[1]);
+        if (rt == Y_I) return mh("nfct_ifmod") + "(cx, " + a + ", " + o[1] + ")";
+        return mh("nfct_fmod_p") + "(" + D(a, ta) + ", " + D(o[1], tb) + ")";
+      }
+      case MO_ULT: return "((nfcr_u64)" + a + " < (nfcr_u64)" + o[1] + ")";
+      case MO_ATAN: return mh("nfct_atan2_p") + "(" + D(a, ta) + ", " + (o.size() > 1 ? D(o[1], ty(e->kids[1])) : std::string("1.0")) + ")";
+      case MO_SIN: return mh("nfct_sin_p") + "(" + D(a, ta) + ")";
+      case MO_COS: return mh("nfct_cos_p") + "(" + D(a, ta) + ")";
+      case MO_TAN: return mh("nfct_tan_p") + "(" + D(a, ta) + ")";
+      case MO_ASIN: return mh("nfct_asin_p") + "(" + D(a, ta) + ")";
+      case MO_ACOS: return mh("nfct_acos_p") + "(" + D(a, ta) + ")";
+      case MO_EXP: return mh("nfct_exp_p") + "(" + D(a, ta) + ")";
+      default: return mh("nfct_log_p") + "(" + D(a, ta) + ")";  // MO_LOG, one argument
+    }
+  }
+
   std::string ex(IExpr* e) {
     switch (e->k) {
       case IExpr::Const:
@@ -1793,12 +1973,7 @@ struct Gen {
           default: return "nfcr_shr(" + toi(a, ta) + ", " + toi(b, tb) + ")";
         }
       }
-      case IExpr::Math: {
-        std::string a = ex(e->kids[0]);
-        Ty ta = ty(e->kids[0]);
-        if (e->op == 1) return "sqrt(" + D(a, ta) + ")";
-        return ta == Y_I ? "nfcr_iabs(" + a + ")" : "fabs(" + a + ")";
-      }
+      case IExpr::Math: return math(e);
       case IExpr::Unary: {
         if (e->op == OPX_NOT) return "(!" + cond(e->kids[0]) + ")";
         std::string a = ex(e->kids[0]);
@@ -2283,6 +2458,7 @@ struct Gen {
       std::string init = k >= 0 ? conv("p" + num(k), I.sig[static_cast<std::size_t>(k)], t) : zero(t);
       cur += std::string(ty_c(t)) + " " + vname(v) + " = " + init + ";\n";
     }
+    if (P.has_math) cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n";  // as in function()
     stmt(P.body);
     writeback();
     return head_osr() + " {\n" + cur + leave() + "return 0;\n}\n";
@@ -2327,6 +2503,8 @@ struct Gen {
       cur += std::string(ty_c(t)) + " " + vname(v) + " = " + init + ";\n";
     }
     cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n++cx->depth;\n";
+    // A math function is a native call in the interpreter, which reports a stack overflow at the depth limit: left to it.
+    if (P.has_math) cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n";
     std::size_t top = cur.size();  // after the depth is counted: a self tail call starts the body again without counting it
     top_used = false;
     tick(P.entry_site);
@@ -2775,6 +2953,7 @@ UnitMeta make_meta(const Unit& U) {
     for (const FreeVar& f : p->fvs) mp.fvs.push_back(MFree{f.kind, f.idx, f.name, f.ty, f.written, f.ty});
     for (const Dep& d : p->deps) mp.deps.push_back(MDep{d.kind, d.idx, d.name, d.callee, d.cell});
     mp.nats = p->nats;
+    mp.maths = p->maths;
     mp.nbase = p->nbase;
     if (tier_counts()) {
       for (const CountSite& c : p->sites) mp.counts.push_back(MProto::Count{c.line, c.pass, nullptr});
@@ -2943,6 +3122,17 @@ bool bind(State& S, Closure* root, const UnitMeta& m, std::vector<Closure*>& clo
           r.sig != v.native()->tier_sig)
         return false;
       (*nats)[static_cast<std::size_t>(mp.nbase) + j] = v.native();
+    }
+    for (const MathRef& r : mp.maths) {
+      Value v;
+      if (r.kind == 3) {  // `math.floor`: the global holds a table whose field is the function (a field that is there is read raw)
+        Value g = S.globals->get_str(S.str(r.name));
+        if (g.t != T_TAB) return false;
+        v = g.tab()->get_str(S.str(r.field));
+      } else if (!lookup(S, cl, p == 0 ? fr : nullptr, r.kind, r.idx, r.name, r.cell, &v)) {
+        return false;
+      }
+      if (native_math_op(v) != r.op) return false;
     }
     for (std::size_t j = 0; j < mp.fvs.size(); ++j) {
       const MFree& f = mp.fvs[j];
@@ -3544,7 +3734,15 @@ int jit_enter(State& S, Frame& f, TierLoop* tl, TierLoopState& st) {
     pc.exit = T->prof_exit;
     T->prof_enter(pc.site);
   }
+  std::uint64_t bails = S.stats.jit_bailouts;
   int r = jit::run(f, *tl->jit, st, S.stats.jit_bailouts);
+  ++tl->jit_runs;
+  if ((r == jit::kRunGo || r == jit::kRunStop) && S.stats.jit_bailouts != bails) {  // (a call's mismatch is not a bailout)
+    if (++tl->jit_finishes >= 8 && tl->jit_finishes * 4 > tl->jit_runs) {
+      tl->jit_refused = true;  // jit_take_over leaves the loop alone from now on; the code stays until the function goes
+      note(S.tier, "loop: the machine code is given up: %s", std::string("it was left at an operation in more than a quarter of its runs"));
+    }
+  }
   if (r == jit::kRunTierUp) {
     // The counter reached the threshold: the C tier is asked for the loop at this edge (tier_loop's OSR path, which counts edges
     // against next_try), and the interpreter runs the iteration ST names. Until a version is ready the machine code runs the loop, and
@@ -3569,8 +3767,9 @@ int jit_take_over(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& s
   if (tl->jit_blocked) return 0;
   // A loop node is an integer loop or a float loop, by the values its start and step have (NumForNode): code compiled for the other
   // kind does not run this entry, which the interpreter goes on with.
+  if (tl->jit_refused) return 0;
   if (tl->jit) return tl->jit->kind == st.kind ? jit_enter(S, f, tl, st) : 0;
-  if (tl->jit_refused || !edge) return 0;
+  if (!edge) return 0;
   if (++tl->jit_edges < T->opt.loop_threshold) return 0;
   std::string why;
   std::unique_ptr<jit::Code> c = jit::compile(loop, st.kind, f, why, T->opt.osr && !jit::count::enabled() ? T->opt.jit_tierup : 0);

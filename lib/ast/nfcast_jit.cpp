@@ -100,6 +100,25 @@ bool entry_ok(const Frame& f, const Code& c) {
     auto want = c.reg_tab[r] ? T_TAB : c.reg_float[r] ? T_FLT : T_INT;
     if (f.base[c.in_slots[k]].t != want) return false;
   }
+  if (c.native_ops && f.S->depth >= f.S->max_depth) return false;
+  for (const Code::MathGuard& g : c.math_guards) {
+    Value v;
+    if (g.kind == 2) {
+      const Value& sv = f.base[g.idx];
+      if (g.cell && sv.t != T_CELL) return false;
+      v = g.cell ? static_cast<Cell*>(sv.o)->v : sv;
+    } else if (g.kind == 0) {
+      if (g.idx < 0 || static_cast<std::uint32_t>(g.idx) >= f.cl->nup || !f.cl->up[g.idx]) return false;
+      v = f.cl->up[g.idx]->v;
+    } else {
+      v = f.S->globals->get_str(g.name);
+      if (g.kind == 3) {
+        if (v.t != T_TAB) return false;
+        v = v.tab()->get_str(g.field);
+      }
+    }
+    if (native_math_op(v) != g.op) return false;
+  }
   return true;
 }
 
@@ -162,9 +181,11 @@ double word_double(std::int64_t w) {
 // finished by the interpreter with the call returning that value (CallReplay, which is in the frame F only), then the rest of the
 // iteration (S.chain). Then the loop goes on in the interpreter from the next iteration: its state is that of the iteration after the
 // one the call is in, as the code has it (for a for loop, from the registers the stub spilled).
+// A FINISH site is the same without a call: the statement the code stopped in is run by the interpreter from its start.
 int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const std::int64_t* R, TierLoopState& st) {
   State& S = *f.S;
-  ++S.stats.jit_call_mismatches;  // counted here, so that an error the replay raises is counted too
+  const bool replay = s.kind == Code::Site::CALL;
+  if (replay) ++S.stats.jit_call_mismatches;  // counted here, so that an error the replay raises is counted too
   TierLoopState next = st;
   bool last = false;  // the iteration the call is in is the last one of a for loop
   if (c.kind == TierLoopState::FOR_INT) {
@@ -186,8 +207,8 @@ int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const
   Value* saved = S.top;
   *S.top++ = ctx.cached;  // rooted on the stack while the interpreter holds it
   CallReplay rp{&f, ctx.cached};
-  Node* call = jit_current(s.node);
-  jit_set_replay(call, &rp);
+  Node* call = replay ? jit_current(s.node) : nullptr;
+  if (call) jit_set_replay(call, &rp);
   if (c.count_rec && !s.seen.empty()) count_replayed(c, s.seen);
   bool stop = false;
   try {
@@ -201,11 +222,11 @@ int finish_call(Frame& f, const Code& c, const Code::Site& s, JitCtx& ctx, const
     }
     if (!stop && c.kind == TierLoopState::REPEAT && c.until && jit_current(c.until)->eval(f).truthy()) stop = true;
   } catch (...) {
-    jit_set_replay(call, nullptr);
+    if (call) jit_set_replay(call, nullptr);
     S.top = saved;
     throw;
   }
-  jit_set_replay(call, nullptr);
+  if (call) jit_set_replay(call, nullptr);
   S.top = saved;
   if (stop) return kRunStop;
   // The end of the iteration, as the interpreter's loop node does it: the for loops check their count or their test after the
@@ -283,6 +304,7 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
       return finish_call(f, c, s, ctx, R, st);
     }
     ++bailouts;
+    if (s.kind == Code::Site::FINISH) return finish_call(f, c, s, ctx, R, st);
     if (c.count_rec && (s.redo_lb || s.redo_sb)) count_redo(c, s.line, s.redo_lb, s.redo_sb);
     if (c.count_rec && !s.seen.empty()) count_replayed(c, s.seen);
     if (s.kind == Code::Site::STMT) {
@@ -311,7 +333,7 @@ namespace {
 enum { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11 };
 // The condition codes of Jcc (0F 80+cc) and SETcc. Negating a condition flips the low bit: E/NE, L/GE, LE/G.
 enum Cc {
-  CC_B = 0x2, CC_AE = 0x3, CC_E = 0x4, CC_NE = 0x5, CC_BE = 0x6, CC_A = 0x7, CC_S = 0x8, CC_NS = 0x9, CC_P = 0xA,
+  CC_O = 0x0, CC_B = 0x2, CC_AE = 0x3, CC_E = 0x4, CC_NE = 0x5, CC_BE = 0x6, CC_A = 0x7, CC_S = 0x8, CC_NS = 0x9, CC_P = 0xA,
   CC_L = 0xC, CC_GE = 0xD, CC_LE = 0xE, CC_G = 0xF
 };
 
@@ -340,6 +362,17 @@ JitLimit jit_forlimit(double fl, std::int64_t step) {
   return r;
 }
 
+// The math library functions that are calls of libm in the interpreter too (nfcast_lib.cpp: m_sin and the others): the same calls.
+double jit_sin(double x) { return std::sin(x); }
+double jit_cos(double x) { return std::cos(x); }
+double jit_tan(double x) { return std::tan(x); }
+double jit_asin(double x) { return std::asin(x); }
+double jit_acos(double x) { return std::acos(x); }
+double jit_exp(double x) { return std::exp(x); }
+double jit_log(double x) { return std::log(x); }
+double jit_atan2(double y, double x) { return std::atan2(y, x); }
+double jit_cfmod(double x, double y) { return std::fmod(x, y); }  // math.fmod of floats: C's fmod, not the `%` of jit_fmod
+
 std::int64_t bits_of(double d) {
   std::int64_t w;
   std::memcpy(&w, &d, sizeof w);
@@ -356,7 +389,7 @@ using x86::xmm;
 // The instructions of the code, by their AT&T names (looked up once): the bytes come from the assembler's encoder.
 struct Insns {
   x86::Mnemonic addq{"addq"}, addsd{"addsd"}, andq{"andq"}, btcq{"btcq"}, btrq{"btrq"}, call{"call"}, cmpl{"cmpl"}, cmpq{"cmpq"}, cqto{"cqto"},
-      cvtsi2sdq{"cvtsi2sdq"}, divq{"divq"}, divsd{"divsd"}, idivq{"idivq"}, imulq{"imulq"}, leaq{"leaq"}, movabsq{"movabsq"}, movb{"movb"},
+      cvtsi2sdq{"cvtsi2sdq"}, cvttsd2siq{"cvttsd2siq"}, cmovlq{"cmovlq"}, cmovgq{"cmovgq"}, maxsd{"maxsd"}, minsd{"minsd"}, divq{"divq"}, divsd{"divsd"}, idivq{"idivq"}, imulq{"imulq"}, leaq{"leaq"}, movabsq{"movabsq"}, movb{"movb"},
       movl{"movl"}, movq{"movq"}, movzbl{"movzbl"}, mulsd{"mulsd"}, negq{"negq"}, notq{"notq"}, orq{"orq"}, pop{"popq"}, push{"pushq"},
       ret{"ret"}, sarq{"sarq"}, shlq{"shlq"}, shrq{"shrq"}, sqrtsd{"sqrtsd"}, subq{"subq"}, subsd{"subsd"}, testl{"testl"}, testq{"testq"},
       ucomisd{"ucomisd"}, xorl{"xorl"}, xorps{"xorps"}, xorq{"xorq"};
@@ -616,6 +649,11 @@ class Asm {
   void cvtsi2sd(int x, int r) { put(in.cvtsi2sdq, {r64(r), xmm(x)}); }  // the integer r64 as a double
   void sd_op(const x86::Mnemonic& op, int dst, int src) { put(op, {xmm(src), xmm(dst)}); }  // in.addsd, in.sqrtsd, ...
   void ucomisd(int x, int y) { put(in.ucomisd, {xmm(y), xmm(x)}); }  // flags of xmmX against xmmY
+  void cvttsd2si(int r, int x) { put(in.cvttsd2siq, {xmm(x), r64(r)}); }  // the double xmmX truncated to r64 (INT64_MIN when it does not fit)
+  void cmp_rax_1() { put(in.cmpq, {imm(1), r64(RAX)}); }  // overflows exactly when RAX is INT64_MIN
+  void add_rax_1() { put(in.addq, {imm(1), r64(RAX)}); }
+  void cmovl_rax_rcx() { put(in.cmovlq, {r64(RCX), r64(RAX)}); }  // rax = rcx when the flags say less
+  void cmovg_rax_rcx() { put(in.cmovgq, {r64(RCX), r64(RAX)}); }  // rax = rcx when the flags say greater
   void btc_rax_63() { put(in.btcq, {imm(63), r64(RAX)}); }  // flip the sign bit (the unary minus of a float)
   void btr_rax_63() { put(in.btrq, {imm(63), r64(RAX)}); }  // clear the sign bit (math.abs of a float)
   // A call of the absolute address FN (through RAX, which holds nothing the caller needs: the operands are in xmm0 and xmm1).
@@ -804,6 +842,7 @@ struct Gen {
     std::size_t idx;
     int calls;
     std::size_t log0 = 0, log_at = 0;  // in LOG: where the block's accesses start, and those of the statement being generated
+    int done_calls = 0;  // of CALLS, those whose call has been emitted (the others are still computing their arguments)
   };
   std::vector<Level> levels;
   int inner_loops = 0;          // loops entered inside the loop being compiled (their statements are not in the subset for calls)
@@ -1101,7 +1140,7 @@ struct Gen {
         return t1;
       }
       case TierView::K_CALL:
-        if (bound_native(v)) return math_call(v, expect);
+        if (bound_native(v) || math_op_of(v)) return math_call(v, expect);
         if (expect == TY_NONE) return failt("a call whose result kind is not known here (it is not an operand or a value of a local)");
         return call_expr(n, expect);
       case TierView::K_UPVAL:
@@ -1292,48 +1331,262 @@ struct Gen {
     }
   }
 
-  // `math.sqrt(x)` and `math.abs(x)` whose callee was bound at load (State::bind_globals: the callee is a constant native): sqrtsd, and
-  // a negation of a negative integer (the most negative one stays) or the sign bit of a float cleared. TY_NONE when it is refused.
+  // The math library functions the code runs as operations (MathOp, nfcast_impl.hpp): the callee is a constant native (a field bound at
+  // load, State::bind_globals), or a local, an upvalue or a global that holds the function when the loop is compiled (entry_ok checks
+  // the binding at every takeover: Code::math_guards). The results are the interpreter's (nfcast_lib.cpp's m_floor and the others).
   static bool bound_native(const TierView& v) {
     TierView fv;
     tier_view(v.kids[0], fv);
     return fv.kind == TierView::K_CONST && fv.k.is_native();
   }
-  // A bound math function call gives one value: `math.sqrt(math.abs(x))` passes one argument.
-  static bool one_value(Node* n) {
-    TierView v;
-    tier_view(n, v);
-    if (v.kind != TierView::K_CALL || !bound_native(v)) return false;
+  // The value a callee names now: a constant, or what its binding holds in the frame the loop is compiled in.
+  bool callee_value(const TierView& fv, Value& out) const {
+    switch (fv.kind) {
+      case TierView::K_CONST: out = fv.k; return true;
+      case TierView::K_LOCAL: {
+        if (!fr || fv.slot < 0) return false;
+        const Value& sv = fr->base[fv.slot];
+        if (fv.flag && sv.t != T_CELL) return false;
+        out = fv.flag ? static_cast<Cell*>(sv.o)->v : sv;
+        return true;
+      }
+      case TierView::K_UPVAL:
+        if (!fr || fv.index < 0 || static_cast<std::uint32_t>(fv.index) >= fr->cl->nup || !fr->cl->up[fv.index]) return false;
+        out = fr->cl->up[fv.index]->v;
+        return true;
+      case TierView::K_GLOBAL:
+        if (!fr) return false;
+        out = fr->S->globals->get_str(fv.name);
+        return true;
+      case TierView::K_FIELD: {  // `math.floor`: a field of the table a global holds (a field that is there is read raw)
+        TierView ov;
+        tier_view(fv.kids[0], ov);
+        if (!fr || ov.kind != TierView::K_GLOBAL) return false;
+        Value g = fr->S->globals->get_str(ov.name);
+        if (g.t != T_TAB) return false;
+        out = g.tab()->get_str(fv.name);
+        return true;
+      }
+      default: return false;
+    }
+  }
+  // The MathOp of the call V, or 0: a query (math_call records the guard).
+  int math_op_of(const TierView& v) const {
+    if (v.kind != TierView::K_CALL) return 0;
     TierView fv;
     tier_view(v.kids[0], fv);
-    return native_math_op(fv.k) != 0;
+    Value cv;
+    if (!callee_value(fv, cv)) return 0;
+    if (fv.kind == TierView::K_LOCAL && (declared.count(fv.slot) || written.count(fv.slot) || reg_of.count(fv.slot))) return 0;
+    return native_math_op(cv);
+  }
+  std::vector<Code::MathGuard> math_guards;
+  bool native_ops = false;
+  // A call that gives exactly one value: a math function the code runs as an operation.
+  bool one_value(Node* n) const {
+    TierView v;
+    tier_view(n, v);
+    return math_op_of(v) != 0;
+  }
+  // A site the code leaves for good when an operation's result is not of the kind the code has it as (Code::Site, FINISH): the
+  // interpreter runs the statement the operation is in from its start, and the rest of the iteration. That is the statement again, so
+  // nothing of it may have taken effect: no call of it has been made yet (its stores come after its operands). The number of the site,
+  // or 0 with the failure recorded.
+  int finish_site() {
+    if (levels.empty()) return fail("an operation that the interpreter may have to redo, in the condition of the loop"), 0;
+    if (inner_loops > 0) return fail("an operation that the interpreter may have to redo, in a loop inside the loop"), 0;
+    if (levels.back().done_calls > 0) return fail("an operation that the interpreter may have to redo, after a call in the same statement"), 0;
+    Code::Site site;
+    site.kind = Code::Site::FINISH;
+    for (int lv = static_cast<int>(levels.size()) - 1; lv >= 0; --lv) {
+      const Level& K = levels[static_cast<std::size_t>(lv)];
+      std::size_t from = lv == static_cast<int>(levels.size()) - 1 ? K.idx : K.idx + 1;  // the statement itself, then the ones after it
+      for (std::size_t j = from; j < K.kids->size(); ++j) site.chain.push_back((*K.kids)[j]);
+    }
+    for (const auto& kv : reg_of) {
+      if (is_tab(kv.second)) continue;  // a table: the frame holds it
+      site.bail_slots.push_back(kv.first);
+      site.bail_regs.push_back(kv.second);
+    }
+    site.line = line_stack.empty() ? 0 : line_stack.back();
+    if (!seen_from(levels.back().log_at, site.seen)) return 0;
+    sites.push_back(site);
+    stubs.push_back(a.label());
+    return static_cast<int>(sites.size());
+  }
+  // RAX (an integer or a float, T) as a double in XMM register X.
+  void rax_to_xmm(int x, int t) {
+    if (t == TY_INT) a.cvtsi2sd(x, RAX);
+    else a.movq_x_r(x, RAX);
   }
   int math_call(const TierView& v, int expect) {
     TierView fv;
     tier_view(v.kids[0], fv);
-    int op = native_math_op(fv.k);
+    Value cv;
+    int op = callee_value(fv, cv) ? native_math_op(cv) : 0;
     if (!op) return failt("a call of a library function the code does not lower");
-    if (v.kids.size() != 2 || (v.multi_last && !one_value(v.kids[1]))) return failt("a math function called with other than one argument");
-    int t = expr(v.kids[1], expect == TY_NONE ? TY_INT : expect);
+    std::size_t n = v.kids.size() - 1;
+    // The number of arguments: the function's own, and a last argument that may be several values (a call) only where the function
+    // does not look past it.
+    bool ok, fixed = true;
+    switch (op) {
+      case MO_MIN: case MO_MAX: ok = n >= 1 && n <= 8; fixed = false; break;
+      case MO_FMOD: ok = n == 2; break;
+      case MO_ATAN: ok = n == 1 || n == 2; fixed = n == 2; break;
+      case MO_LOG: ok = n == 1; fixed = false; break;
+      case MO_ULT: return failt("math.ult (the code has no boolean values)");
+      default: ok = n == 1; break;
+    }
+    if (!ok) return failt(std::string("math.") + math_op_name(op) + " called with a number of arguments the code does not lower");
+    if (v.multi_last && !fixed && !one_value(v.kids[n])) return failt("a math function whose last argument may be several values");
+    if (fv.kind != TierView::K_CONST) {  // through a binding: the guard
+      if (fv.kind == TierView::K_LOCAL) {
+        if (declared.count(fv.slot) || written.count(fv.slot) || reg_of.count(fv.slot))
+          return failt("a local used as a function that the loop also computes with or assigns");
+        callee_slots.insert(fv.slot);
+      }
+      Code::MathGuard g;
+      g.kind = fv.kind == TierView::K_UPVAL ? 0 : fv.kind == TierView::K_GLOBAL ? 1 : fv.kind == TierView::K_FIELD ? 3 : 2;
+      g.idx = fv.kind == TierView::K_UPVAL ? fv.index : fv.slot;
+      g.cell = fv.flag;
+      g.name = fv.name;
+      g.op = op;
+      if (fv.kind == TierView::K_FIELD) {
+        // (the counts of the two reads the interpreter makes, of the global and of the field, are not the code's to give)
+        if (count::enabled()) return failt("a library function read from a table, in a count run");
+        TierView ov;
+        tier_view(fv.kids[0], ov);
+        g.field = fv.name;
+        g.name = ov.name;
+      }
+      math_guards.push_back(g);
+      if (fv.kind == TierView::K_GLOBAL) access(sizeof(Value), 0);  // the interpreter reads the function from the globals
+    }
+    native_ops = true;
+    // The kind a call among the arguments is expected to give: the context's, else a float for the functions of floats.
+    int want = expect != TY_NONE ? expect : (op == MO_ABS || op == MO_MIN || op == MO_MAX || op == MO_TOINTEGER) ? TY_INT : TY_FLT;
+    if (op == MO_SQRT && expect == TY_NONE) want = TY_INT;  // (as it was)
+    if (op == MO_MIN || op == MO_MAX) {
+      for (std::size_t i = 1; i <= n; ++i)  // the arguments are of one kind: a leaf among them says which a call gives
+        if (leaf(v.kids[i])) want = is_float_leaf(v.kids[i]) ? TY_FLT : TY_INT;
+      int t = expr(v.kids[1], want);
+      if (t == TY_NONE) return TY_NONE;
+      for (std::size_t i = 2; i <= n; ++i) {  // best = the first; each next one replaces it when it is less (greater), as m_min does
+        a.push_rax();
+        int ti = expr(v.kids[i], t);
+        if (ti == TY_NONE) return TY_NONE;
+        if (ti != t) return failt("math.min or math.max of an integer and a float (the result's kind depends on the values)");
+        a.mov_rcx_rax();
+        a.pop_rax();
+        if (t == TY_INT) {
+          a.cmp_rax_rcx();
+          if (op == MO_MIN) a.cmovg_rax_rcx();  // v < best
+          else a.cmovl_rax_rcx();               // best < v
+        } else {
+          // minsd b, a is `b < a ? b : a`, maxsd b, a is `b > a ? b : a`: the second operand when the two are not ordered (a nan, two
+          // zeros), which is the interpreter's `v < best ? v : best` and `best < v ? v : best` with b = v and a = best.
+          to_xmm(TY_FLT, TY_FLT);
+          a.sd_op(op == MO_MIN ? a.in.minsd : a.in.maxsd, 1, 0);
+          a.movq_r_x(RAX, 1);
+        }
+      }
+      return t;
+    }
+    if (op == MO_FMOD || (op == MO_ATAN && n == 2)) {
+      int tl = TY_NONE, tr = TY_NONE;
+      if (!binary(v.kids[1], v.kids[2], tl, tr)) return TY_NONE;
+      if (op == MO_FMOD && tl == TY_INT && tr == TY_INT) {
+        // m_fmod on integers: a zero divisor is an error (the interpreter raises it), -1 gives 0, else C's remainder
+        zero_check();
+        if (!ok) return TY_NONE;
+        int norm = a.label(), done = a.label();
+        a.cmp_rcx_m1();
+        a.jcc(CC_NE, norm);
+        a.xor_eax_eax();
+        a.jmp(done);
+        a.bind(norm);
+        a.cqo();
+        a.idiv_rcx();
+        a.mov_rax_rdx();
+        a.bind(done);
+        return TY_INT;
+      }
+      to_xmm(tl, tr);
+      call_dbl2(reinterpret_cast<std::uintptr_t>(op == MO_FMOD ? &jit_cfmod : &jit_atan2));
+      return TY_FLT;
+    }
+    int t = expr(v.kids[1], want);
     if (t == TY_NONE) return TY_NONE;
     if (t != TY_INT && t != TY_FLT) return failt("a math function of something that is not a number");
-    if (op == 1) {
-      if (t == TY_INT) a.cvtsi2sd(0, RAX);
-      else a.movq_x_r(0, RAX);
-      a.sd_op(a.in.sqrtsd, 0, 0);
-      a.movq_r_x(RAX, 0);
-      return TY_FLT;
+    switch (op) {
+      case MO_SQRT:
+        rax_to_xmm(0, t);
+        a.sd_op(a.in.sqrtsd, 0, 0);
+        a.movq_r_x(RAX, 0);
+        return TY_FLT;
+      case MO_ABS: {
+        if (t == TY_FLT) {
+          a.btr_rax_63();
+          return TY_FLT;
+        }
+        int done = a.label();
+        a.test_rax_rax();
+        a.jcc(CC_GE, done);
+        a.neg_rax();
+        a.bind(done);
+        return TY_INT;
+      }
+      case MO_FLOOR:
+      case MO_CEIL:
+      case MO_TOINTEGER: {
+        if (t == TY_INT) return TY_INT;
+        // The truncation of the float; INT64_MIN is what cvttsd2si gives a nan or a float beyond the integers (and -2^63 itself): the
+        // interpreter has those. Then floor is one less when the truncation is above the float, ceil one more when it is below (the
+        // float has a fraction then, so it is within 2^52 and the step cannot wrap); tointeger wants the two equal.
+        int k = finish_site();
+        if (!k) return TY_NONE;
+        a.movq_x_r(0, RAX);
+        a.cvttsd2si(RAX, 0);
+        a.cmp_rax_1();
+        deopt_jump(CC_O, k);
+        a.cvtsi2sd(1, RAX);
+        a.ucomisd(1, 0);  // the truncation against the float
+        if (op == MO_TOINTEGER) {
+          deopt_jump(CC_NE, k);
+          return TY_INT;
+        }
+        int done = a.label();
+        a.jcc(op == MO_FLOOR ? CC_BE : CC_AE, done);
+        if (op == MO_FLOOR) a.sub_rax_1();
+        else a.add_rax_1();
+        a.bind(done);
+        return TY_INT;
+      }
+      default: {
+        std::uintptr_t fn = 0;
+        switch (op) {
+          case MO_SIN: fn = reinterpret_cast<std::uintptr_t>(&jit_sin); break;
+          case MO_COS: fn = reinterpret_cast<std::uintptr_t>(&jit_cos); break;
+          case MO_TAN: fn = reinterpret_cast<std::uintptr_t>(&jit_tan); break;
+          case MO_ASIN: fn = reinterpret_cast<std::uintptr_t>(&jit_asin); break;
+          case MO_ACOS: fn = reinterpret_cast<std::uintptr_t>(&jit_acos); break;
+          case MO_EXP: fn = reinterpret_cast<std::uintptr_t>(&jit_exp); break;
+          case MO_LOG: fn = reinterpret_cast<std::uintptr_t>(&jit_log); break;
+          default: break;
+        }
+        if (op == MO_ATAN) {  // one argument: atan2(y, 1.0)
+          rax_to_xmm(0, t);
+          a.mov_imm(RAX, bits_of(1.0));
+          a.movq_x_r(1, RAX);
+          call_dbl2(reinterpret_cast<std::uintptr_t>(&jit_atan2));
+          return TY_FLT;
+        }
+        if (!fn) return failt("a call of a library function the code does not lower");
+        rax_to_xmm(0, t);
+        call_dbl2(fn);
+        return TY_FLT;
+      }
     }
-    if (t == TY_FLT) {
-      a.btr_rax_63();
-      return TY_FLT;
-    }
-    int done = a.label();
-    a.test_rax_rax();
-    a.jcc(CC_GE, done);
-    a.neg_rax();
-    a.bind(done);
-    return TY_INT;
   }
 
   // XMM0 = RAX and XMM1 = RCX as doubles: an integer is converted (cvtsi2sd, rounded as the C conversion), a float is moved.
@@ -1388,10 +1641,10 @@ struct Gen {
   // RAX = left, RCX = right (their types in TL and TR). A leaf on either side needs no push: a leaf on the right is loaded into RCX
   // after the left is evaluated, and a leaf on the left is loaded into RAX after the right is evaluated (its value moved to RCX
   // first). Only two compound operands keep the left value on the machine stack while the right one is computed.
-  bool is_call(Node* n) {
+  bool is_call(Node* n) {  // (a math library function the code runs as an operation is not a call: its kind is known)
     TierView v;
     tier_view(n, v);
-    return v.kind == TierView::K_CALL;
+    return v.kind == TierView::K_CALL && !math_op_of(v);
   }
 
   bool binary(Node* l, Node* r, int& tl, int& tr) {
@@ -1490,6 +1743,7 @@ struct Gen {
     call_c(reinterpret_cast<std::uintptr_t>(&jit_call_helper));
     if (m > 0) a.release(m);
     if (!units.empty()) units.back().called = true;
+    ++levels.back().done_calls;
     // The site: the locals as they are here, and the chain of the statements the interpreter runs after a call that stops the code.
     Code::Site site;
     site.kind = Code::Site::CALL;
@@ -1832,6 +2086,7 @@ struct Gen {
         for (std::size_t i = 0; i < v.kids.size(); ++i) {
           levels.back().idx = i;
           levels.back().calls = 0;
+          levels.back().done_calls = 0;
           levels.back().log_at = log.size();
           if (!stmt(v.kids[i])) {
             levels.pop_back();
@@ -2416,6 +2671,15 @@ static const char* helper_name(std::uintptr_t fn) {
       {reinterpret_cast<std::uintptr_t>(&jit_le_fi), "nfcast::jit::jit_le_fi"},
       {reinterpret_cast<std::uintptr_t>(&jit_eq), "nfcast::jit::jit_eq"},
       {reinterpret_cast<std::uintptr_t>(&jit_forlimit), "nfcast::jit::jit_forlimit"},
+      {reinterpret_cast<std::uintptr_t>(&jit_sin), "nfcast::jit::jit_sin"},
+      {reinterpret_cast<std::uintptr_t>(&jit_cos), "nfcast::jit::jit_cos"},
+      {reinterpret_cast<std::uintptr_t>(&jit_tan), "nfcast::jit::jit_tan"},
+      {reinterpret_cast<std::uintptr_t>(&jit_asin), "nfcast::jit::jit_asin"},
+      {reinterpret_cast<std::uintptr_t>(&jit_acos), "nfcast::jit::jit_acos"},
+      {reinterpret_cast<std::uintptr_t>(&jit_exp), "nfcast::jit::jit_exp"},
+      {reinterpret_cast<std::uintptr_t>(&jit_log), "nfcast::jit::jit_log"},
+      {reinterpret_cast<std::uintptr_t>(&jit_atan2), "nfcast::jit::jit_atan2"},
+      {reinterpret_cast<std::uintptr_t>(&jit_cfmod), "nfcast::jit::jit_cfmod"},
   };
   for (const auto& h : helpers)
     if (h.fn == fn) return h.name;
@@ -2746,6 +3010,8 @@ std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string&
   }
   code->nregs = g.nregs;
   code->ctx_reg = g.ctx_word;
+  code->math_guards = g.math_guards;
+  code->native_ops = g.native_ops;
   code->tierup_word = g.tierup_word;
   code->reg_float = g.flt;
   code->reg_tab = g.tab;

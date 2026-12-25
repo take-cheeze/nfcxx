@@ -377,7 +377,15 @@ Node* n_reread(Proto& P, Node* n, bool vars);
 void n_split_indexed(Node* n, Node** obj, Node** key, String** name);
 // Replaces READ, an index of a named vararg's table (`name[k]`, `name.n`) by a read of the frame's varargs; false when it cannot.
 bool n_va_read(Proto& P, Node* read, const std::string& var);
-int native_math_op(const Value& v);  // 1 math.sqrt, 2 math.abs, 0 anything else (nfcast_lib.cpp)
+// The math library functions the tiers compile as operations instead of calls (docs/notes/ast.md, "Native calls"): what the native
+// value V is, or MO_NONE (nfcast_lib.cpp). None of them has an effect, reads anything but its arguments, or fails on numbers but
+// for math.fmod of two integers with a zero divisor, so compiled code may run them without the record a native call needs.
+enum MathOp {
+  MO_NONE = 0, MO_SQRT = 1, MO_ABS = 2, MO_FLOOR, MO_CEIL, MO_MIN, MO_MAX, MO_FMOD, MO_SIN, MO_COS, MO_TAN, MO_ASIN, MO_ACOS, MO_ATAN,
+  MO_EXP, MO_LOG, MO_TOINTEGER, MO_ULT
+};
+int native_math_op(const Value& v);
+const char* math_op_name(int op);  // "floor", ...
 String* n_global_name(Node* n);  // the name of a global read, else null
 // The global at the root of an assignment target (`g`, `g.a.b`, `g[k]`), else null.
 String* n_target_root(Node* n);

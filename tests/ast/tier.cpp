@@ -1127,7 +1127,8 @@ int main() {
   }
 
   // State::bind_globals (docs/notes/luajit.md, "Early binding"): `math.pi`, `math.huge` and the bound `math.sqrt` / `math.abs` are
-  // constants, so a kernel that uses them compiles; without the binding it is refused.
+  // constants, so a kernel that uses them compiles; without the binding a kernel that reads `math.pi` is refused (a field read as a
+  // value), and one that only calls `math.abs` compiles once its field nodes have settled (the section on the math functions).
   std::printf("-- library fields bound at load\n");
   {
     const char* code =
@@ -1149,8 +1150,153 @@ int main() {
     U.open_libs();
     tier_on(U, TierOptions::Sync, 1, cache);
     CHECK(eval(U, code) == want);
-    CHECK(U.stats.tier_compiled == 0);
+    {
+      nfcast::Closure* cl = U.load("local function dist(x, y) return math.sqrt(x * x + y * y) * math.pi end for i = 1, 20 do dist(i, 1) end return dist", "test", nullptr);
+      Rets o;
+      U.call(Value::function(cl), nullptr, 0, o);
+      CHECK(U.tier_state(o.first()).find("ineligible") != std::string::npos);
+    }
     CHECK(consistent(S));
+  }
+
+  // The math library functions the tier runs as operations (docs/notes/ast.md, "Native calls"): floor, ceil, min, max, fmod, abs,
+  // sqrt, tointeger, ult and the libm functions, as fields bound at load, as fields read at every call, and through upvalues and
+  // globals that hold them. The results are the interpreter's, the kinds included.
+  std::printf("-- math library functions as operations\n");
+  {
+    auto fn_state = [](State& S, const char* name) {
+      nfcast::Closure* cl = S.load(std::string("return ") + name, "test", nullptr);
+      Rets o;
+      S.call(Value::function(cl), nullptr, 0, o);
+      return S.tier_state(o.first());
+    };
+    const char* defs =
+        "function quant(x) return math.floor(x) * 3 + math.ceil(x) end\n"
+        "function clamp(x, lo, hi) return math.min(math.max(x, lo), hi) end\n"
+        "function rem(a, b) return math.fmod(a, b) end\n"
+        "function toint(x) return math.tointeger(x) end\n"
+        "function below(a, b) if math.ult(a, b) then return 1 end return 0 end\n"
+        "function wave(x) return math.sin(x) + math.cos(x) * math.tan(x) + math.asin(x) - math.acos(x) + math.atan(x) + math.atan(x, 3) end\n"
+        "function grow(x) return math.log(math.exp(x) + math.sqrt(x)) + math.abs(-x) end\n"
+        "function span(a, b, c) return math.max(a, b, c) - math.min(a, b, c) end\n";
+    const char* use =
+        "local t = {}\n"
+        "for i = -40, 40 do\n"
+        "  local x = i * 0.37\n"
+        "  t[#t + 1] = quant(i) + quant(x) + clamp(i, -5, 5) + rem(i * 7, 5) + rem(i, -1) + toint(i * 2.0) + toint(i) + below(i, 3)\n"
+        "  t[#t + 1] = clamp(x, -1.5, 2.25) + rem(x, 2.5) + rem(i, 0.75) + wave(x * 0.02) + grow(x * x) + span(x, 1.5, -x) + span(i, 3, -i)\n"
+        "end\n"
+        "local nan, z = 0.0 / 0.0, 0.0\n"
+        "return table.concat(t, ' '), clamp(nan, 1.0, 2.0), clamp(1.0, nan, 2.0) ~= clamp(1.0, nan, 2.0), 1 / clamp(z, -z, z), 1 / clamp(-z, z, z),\n"
+        "  clamp(3, 1, 2.5), clamp(2, 1, 2.5), clamp(2.0, 1, 3), clamp(1, 1.0, 3), span(1, 2.0, 3), span(1.5, 1, 1), quant(-0.0), rem(-6, 4), rem(6, -4),\n"
+        "  rem(math.mininteger, -1), rem(5.5, 0.0) ~= rem(5.5, 0.0), toint(2.0 ^ 53), quant(2.0 ^ 62), below(-1, 1), below(1, -1)";
+    State plain;
+    plain.open_libs();
+    plain.bind_globals = true;
+    eval(plain, defs);
+    std::string want = eval(plain, use);
+    // bound at load: every function is a kernel at its first call
+    State S;
+    S.open_libs();
+    S.bind_globals = true;
+    tier_on(S, TierOptions::Sync, 1, cache);
+    eval(S, defs);
+    std::string got = eval(S, use);
+    CHECK(got == want);
+    if (got != want) std::printf("  got  %s\n  want %s\n", got.c_str(), want.c_str());
+    CHECK(S.stats.tier_compiled >= 12 && S.stats.tier_failed == 0 && S.stats.tier_ineligible == 0 && S.stats.tier_aborts == 0);
+    CHECK(fn_state(S, "quant").find("compiled i->i") != std::string::npos && fn_state(S, "quant").find("compiled f->i") != std::string::npos);
+    CHECK(fn_state(S, "clamp").find("compiled iif->n") != std::string::npos);   // an integer or a float, as the values fall
+    CHECK(fn_state(S, "clamp").find("compiled iii->i") != std::string::npos && fn_state(S, "clamp").find("compiled fff->f") != std::string::npos);
+    CHECK(fn_state(S, "rem").find("compiled ii->i") != std::string::npos && fn_state(S, "rem").find("compiled ff->f") != std::string::npos);
+    CHECK(fn_state(S, "below").find("compiled ii->i") != std::string::npos);
+    // the values the code is abandoned on: the interpreter gives the float, the nil and the error
+    std::uint64_t aborts = S.stats.tier_aborts;
+    same(plain, S, "return quant(1e300), quant(-1e300), math.type(quant(2.0 ^ 63)), quant(0.0 / 0.0) ~= quant(0.0 / 0.0), toint(2.5), toint(1e300)", "floor of a float beyond the integers");
+    CHECK(S.stats.tier_aborts >= aborts + 6);
+    same(plain, S, "return pcall(rem, 1, 0)", "fmod of integers by zero");
+    same(plain, S, "return pcall(quant, 'x'), pcall(clamp, 1, 2, {}), quant('2.5')", "other arguments");
+    CHECK(consistent(S));
+
+    // read at every call (the field nodes have settled by the third call), and through upvalues and globals
+    const char* defs2 =
+        "local floor, max = math.floor, math.max\n"
+        "gmin, gsin = math.min, math.sin\n"
+        "function f_up(x) return floor(x) + max(x, 2) end\n"
+        "function f_glob(x) return gmin(x, 2.5) + gsin(x) end\n"
+        "function f_field(x) return math.floor(x) + math.ceil(x) * math.max(x, 1) end\n";
+    const char* use2 = "local s = 0 for i = 1, 40 do s = s + f_up(i * 0.5) + f_glob(i * 0.25) + f_field(i * 0.75) end return s";
+    State plain2;
+    plain2.open_libs();
+    eval(plain2, defs2);
+    std::string want2 = eval(plain2, use2);
+    State U;
+    U.open_libs();
+    tier_on(U, TierOptions::Sync, 3, cache);
+    eval(U, defs2);
+    CHECK(eval(U, use2) == want2);
+    CHECK(U.stats.tier_compiled == 3 && U.stats.tier_failed == 0 && U.stats.tier_calls >= 3 && U.stats.tier_bailouts == 0);  // (the later calls are inlined)
+    CHECK(fn_state(U, "f_field").find("compiled f->n") != std::string::npos);
+    // a binding that holds another function is a guard that fails: the interpreter calls what it holds
+    std::uint64_t misses = U.stats.tier_guard_misses;
+    same(plain2, U, "gmin = math.max return f_glob(1.5)", "a global that holds another math function");
+    same(plain2, U, "gmin = function(a, b) return 100.0 end return f_glob(1.5)", "a global that holds a script function");
+    same(plain2, U, "local saved = math.floor math.floor = math.ceil local r = f_field(1.5) math.floor = saved return r, f_field(1.5)", "a field that is replaced");
+    same(plain2, U, "local m = math math = {floor = function() return 7 end, ceil = m.ceil, max = m.max} local r = f_field(1.5) math = m return r, f_field(1.5)", "the table that is replaced");
+    CHECK(U.stats.tier_guard_misses >= misses + 4);
+    CHECK(consistent(U));
+
+    // what is not lowered
+    State R;
+    R.open_libs();
+    R.bind_globals = true;
+    tier_on(R, TierOptions::Sync, 1, cache);
+    CHECK(eval(R, "function r1(a, b) local x = a if b then x = 2.5 end return math.fmod(x, 2) end return r1(5, false), r1(5, true)") == "1,0.5");
+    CHECK(fn_state(R, "r1").find("math.fmod of a number that is an integer or a float only at run time") != std::string::npos);
+    CHECK(eval(R, "function r2(a) return math.floor(a > 1) end return pcall(r2, 2)").find("false") == 0);
+    CHECK(fn_state(R, "r2").find("not a number") != std::string::npos);
+    CHECK(eval(R, "function r3(a) return math.log(a, 2) end return r3(8)") == "3.0");
+    CHECK(fn_state(R, "r3").find("number of arguments") != std::string::npos);
+    CHECK(eval(R, "function r4(a) return math.random(a, a) end return r4(3)") == "3");
+    CHECK(fn_state(R, "r4").find("a library function the tier does not lower") != std::string::npos);
+    CHECK(R.stats.tier_compiled == 0);
+
+    // The depth limit: a math function is a native call in the interpreter, which raises a stack overflow when the function that
+    // makes it runs at State::max_depth; the compiled code leaves that to the interpreter.
+    const char* deep =
+        "local floor = math.floor\n"
+        "local function deep(n) if n > 0 then return deep(n - 1) + 0 end return floor(2.5) end\n"
+        "local r = ''\n"
+        "for k = 90, 100 do local ok, v = pcall(deep, k) r = r .. (ok and 'y' or 'n') end\n"
+        "return r";
+    State dp;
+    dp.open_libs();
+    dp.max_depth = 100;
+    std::string dwant = eval(dp, deep);
+    State D;
+    D.open_libs();
+    D.max_depth = 100;
+    tier_on(D, TierOptions::Sync, 1, cache);
+    std::string dgot = eval(D, deep);
+    CHECK(dgot == dwant && dwant.find("yn") != std::string::npos);
+    if (dgot != dwant) std::printf("  depth: got %s, want %s\n", dgot.c_str(), dwant.c_str());
+    CHECK(D.stats.tier_compiled >= 1 && D.stats.tier_calls >= 1);
+
+    // loops of a chunk (on-stack replacement), through locals of the running function
+    const char* loop =
+        "local floor, min, max, fmod, sin = math.floor, math.min, math.max, math.fmod, math.sin\n"
+        "local a, b = 0, 0.0\n"
+        "for i = 1, 400 do a = a + min(floor(i * 0.3), 90) + max(i % 9, 4) + fmod(i, 7) b = b + sin(i * 0.5) + max(0.25, i * 0.001) end\n"
+        "local n1, n2 = 0, 0\n"
+        "for i = 1, 300 do local x = i * 1.5 if i % 50 == 0 then x = x * 1e18 end local v = floor(x) if v % 2 == 0 then n1 = n1 + 1 else n2 = n2 + 1 end end\n"
+        "return a, b, n1, n2";
+    State O;
+    O.open_libs();
+    tier_osr_on(O, TierOptions::Sync, 10, cache);
+    CHECK(eval(O, loop) == eval_plain(loop));
+    CHECK(O.stats.tier_compiled >= 1 && O.stats.tier_osr_runs >= 1 && O.stats.tier_failed == 0);
+    CHECK(O.stats.tier_osr_bailouts >= 1);  // the second loop: the float beyond the integers abandons the run, the interpreter goes on
+    CHECK(consistent(O));
   }
 
   std::printf("-- environment\n");

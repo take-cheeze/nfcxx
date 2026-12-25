@@ -129,6 +129,10 @@ void tier_view(Node* n, TierView& v) {
       v.kind = TV::K_COND;
       v.kids = {cn->c_, cn->a_, cn->b_};
     }
+  } else if (FieldTab* ft = dynamic_cast<FieldTab*>(n)) {  // only the class a field read of a table has settled into
+    v.kind = TV::K_FIELD;
+    v.kids = {ft->obj_};
+    v.name = ft->name_;
   } else if (IndexArr* ia = dynamic_cast<IndexArr*>(n)) {  // only the class a table read with integer keys has settled into
     v.kind = TV::K_INDEX;
     v.kids = {ia->obj_, ia->key_};
