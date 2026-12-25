@@ -147,6 +147,8 @@ struct Slot {
   Space sp = None;          // whole and a pointer: where it points
   string var;
   ll priv = -1;             // escapes: its offset in `priv`
+  bool wrote = false;       // may be changed: a store, a copy to it, or a use that is not a load
+  ll in_args = -1;          // a kernel's by-value argument that is read where it is: its offset in the arguments
 };
 
 // A register that is a constant or computed offset into one object, known where it is made.
@@ -307,6 +309,16 @@ struct Fn {
     }
     for (const Node *s : body) scan(*s);
     for (const Node *s : body) uses(*s);
+    // A kernel's aggregate that nothing changes needs no copy, which is slow when each thread makes one of some hundred bytes. Only
+    // arguments in a buffer: push constants may be indexed only by a value that all threads share.
+    if (kernel && !args_inline())
+      for (const Param &p : params) {
+        if (!p.byval || p.off % 4) continue;
+        Slot &s = slots.at("byval." + p.reg);
+        if (s.wrote || s.escapes) continue;
+        s.in_args = p.off;
+        s.whole = false;
+      }
     int k = 0;
     for (const string &n : slot_order) {
       Slot &s = slots[n];
@@ -315,6 +327,8 @@ struct Fn {
       if (!s.whole && !s.escapes && (s.mixed || !s.ty)) s.ty.reset();
     }
   }
+  ll args_size() const { return params.empty() ? 0 : params.back().off + params.back().size; }
+  bool args_inline() const { return args_size() <= 224; }   // push constants hold 256 bytes, 28 of them the head; more are in a buffer
   Reg &new_reg(const string &n, const Ty &t) {
     auto it = regs.find(n);
     if (it != regs.end()) {
@@ -382,6 +396,10 @@ struct Fn {
     bool whole;
     if (Slot *s = slot_at(a, &whole)) { s->escapes = true; s->whole = false; }
   }
+  void wrote(const Node &a) {
+    bool whole;
+    if (Slot *s = slot_at(a, &whole)) s->wrote = true;
+  }
   static int chunk(ll n) { return n % 4 == 0 ? 4 : n % 2 == 0 ? 2 : 1; }
   static int copy_chunk(const Node &x) {   // (copy BYTES DST SRC [ALIGN])
     const int c = chunk(int_of(at(x, 1)));
@@ -395,8 +413,10 @@ struct Fn {
       access(at(x, 2), parse_type(&at(x, 1)));
     } else if (h == "store" || h == "store.v") {
       access(at(x, 2), parse_type(&at(x, 1)));
+      wrote(at(x, 2));
       escape(at(x, 3));
     } else if (h == "copy") {
+      wrote(at(x, 2));
       for (int k : {2, 3}) {
         access(at(x, static_cast<size_t>(k)), Ty{"int", copy_chunk(x), false, false});
         bool w;
@@ -418,7 +438,7 @@ struct Fn {
       for (size_t i = 2; i < x.items.size(); i++) {
         const Node &o = x.items[i];
         if (at(o, 1).text == "in") escape(at(o, 2));
-        else access(at(o, 2), parse_type(&at(o, 3)));
+        else access(at(o, 2), parse_type(&at(o, 3))), wrote(at(o, 2));
       }
     } else if (h == "set") {
       escape(at(x, 2));
@@ -433,7 +453,10 @@ struct Fn {
     } else if (h == "pdiff" || h == "p2i" || (is_cmp(h) && is_ptr(parse_type(&at(x, 1))))) {
       for (size_t i = 1; i < x.items.size(); i++) escape(x.items[i]);
     } else {
-      for (const Node &c : x.items) uses(c);
+      for (const Node &c : x.items) {
+        if (h != "nonnull" && (is_reg(c) || is_sym(c, '$'))) wrote(c);   // an atomic, or a form that is not known here
+        uses(c);
+      }
     }
   }
   static bool is_cmp(const string &h) {
@@ -595,13 +618,15 @@ struct Fn {
   }
 
   // ---------------------------------------------------------------- memory
+  // a value at byte o of the words `a`; no name: of the kernel's arguments
   static string word_load(const string &a, const string &o, const Ty &t) {
     const string T = mem_ty(t);
+    const auto w = [&](const string &i) { return a.empty() ? "arg(" + i + ")" : a + "[" + i + "]"; };
     switch (size_of(t)) {
-      case 1: return T + "(bitfieldExtract(" + a + "[(" + o + ") >> 2], ((" + o + ") & 3) * 8, 8))";
-      case 2: return T + "(bitfieldExtract(" + a + "[(" + o + ") >> 2], ((" + o + ") & 2) * 8, 16))";
-      case 4: return bits(a + "[" + (literal(o) ? num(std::stoll(o) / 4) : "(" + o + ") >> 2") + "]", "uint", T);
-      default: return bits("packUint2x32(uvec2(" + a + "[(" + o + ") >> 2], " + a + "[((" + o + ") >> 2) + 1]))", "uint64_t", T);
+      case 1: return T + "(bitfieldExtract(" + w("(" + o + ") >> 2") + ", ((" + o + ") & 3) * 8, 8))";
+      case 2: return T + "(bitfieldExtract(" + w("(" + o + ") >> 2") + ", ((" + o + ") & 2) * 8, 16))";
+      case 4: return bits(w(literal(o) ? num(std::stoll(o) / 4) : "(" + o + ") >> 2"), "uint", T);
+      default: return bits("packUint2x32(uvec2(" + w("(" + o + ") >> 2") + ", " + w("((" + o + ") >> 2) + 1") + "))", "uint64_t", T);
     }
   }
   void word_store(const string &a, const string &o, const Ty &t, const string &v) {
@@ -635,6 +660,7 @@ struct Fn {
     const int n = size_of(t);
     if (!p.slot.empty()) {
       Slot &s = slot(p.slot);
+      if (s.in_args >= 0) return {from_mem(word_load("", plus(p.e, s.in_args), t), t), t};
       if (s.whole) return {is_ptr(t) ? s.var : bits(s.var, scalar(*s.ty), scalar(t)), t};
       if (!s.ty) return {from_mem(word_load(s.var, p.e, t), t), t};
       return {bits(s.var + "[" + element(p.e, n) + "]", mem_ty(*s.ty), T), t};
@@ -1439,6 +1465,7 @@ struct Fn {
     nid = 0;
     for (const string &n : slot_order) {
       Slot &s = slots[n];
+      if (s.in_args >= 0) continue;
       if (s.escapes) {
         s.priv = (sh->priv_size + 7) / 8 * 8;
         sh->priv_size = s.priv + (s.size + 3) / 4 * 4;
@@ -1462,6 +1489,7 @@ struct Fn {
         const Ptr d = slot_ptr("byval." + p.reg);
         line(r.var + " = " + d.e + ";");
         const Slot &sl = slot("byval." + p.reg);
+        if (sl.in_args >= 0) { k++; continue; }
         if (sl.whole && !sl.ty) { k++; continue; }   // not used
         const int c = std::max<int>(1, std::min<ll>(sl.ty && !sl.escapes ? size_of(*sl.ty) : 4, 8));
         const Ty t{"int", c, false, false};
@@ -1730,8 +1758,8 @@ int run(const Input &in) {
     string body;
     for (const string &n : post) body += m.fns.at(n)->compile(sh);
     const Fn &f = *m.fns.at(k);
-    const ll args = f.params.empty() ? 0 : f.params.back().off + f.params.back().size;
-    const bool inline_args = args <= 224;   // push constants hold 256 bytes, 28 of them the head; more arguments are in a buffer
+    const ll args = f.args_size();
+    const bool inline_args = f.args_inline();
     for (const char *h : {"fsqrt_rp", "fsqrt_rm"}) if (sh.helpers.count(h)) sh.helpers.insert({"fsqrt_rn", "round_down"});
     if (sh.helpers.count("fdiv_rn")) sh.helpers.insert("fdiv_core");
     if (sh.helpers.count("fdiv_rn") || sh.helpers.count("fsqrt_rn")) sh.helpers.insert("ffma_rn");

@@ -18,7 +18,9 @@ How the model of CUDA maps:
 
 - A block is one line of `x*y*z` invocations and a warp is a subgroup of 32 with full subgroups, so lanes follow the thread index.
 - Global pointers are 64-bit buffer addresses. A pointer that can be in any space has the space in its top four bits.
-- Arguments are push constants, or a buffer when they are longer than the push constants allow.
+- Arguments are push constants, or a buffer when they are longer than the push constants allow. A by-value aggregate in the buffer that
+  the kernel only reads is read there. A copy for each thread cost more than the kernel's work: InstantGS's `gatherGaussiansCUDA` went
+  from 693 ms to 51 ms in a training. Push constants keep the copy, as Vulkan lets them be indexed only by a value all threads share.
 - Everything goes to one queue in order. The nodes of a graph that do not depend on each other have no barrier between them.
 - A kernel is known by its `cudaKernel_t` and by the address of its host function, so files of another compiler can launch it.
 
@@ -62,7 +64,8 @@ fault resets the queues of other processes too, so try a new kernel on another d
 
 InstantGS (3D Gaussian splatting) trains through this path. It needs a sort without lookback, and PyTorch on a `PrivateUse1` device. On the
 playroom scene the RTX 5050 gives SSIM 0.9131 and PSNR 30.83, and the Radeon 8060S SSIM 0.9131 and PSNR 30.82 (CUDA on the RTX: 0.9129
-and 30.80). The training takes 12 to 14 s on the Radeon, 8 s of it in kernels; CUDA takes 2.0 s on the RTX.
+and 30.80). The training takes 9.0 to 9.5 s on the Radeon (12.5 s with an empty shader
+cache), 6.0 s of it in kernels; CUDA takes 2.0 s on the RTX.
 
 The port found an error in InstantGS that CUDA has as well: `prepareTileWalk` returns tile bounds without a value for a splat that has no
 tiles, and `walkLargeSplatsCUDA` uses them. nvcc's build of that kernel writes outside its buffers after some hundred launches of one

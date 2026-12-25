@@ -42,6 +42,18 @@ __global__ void rank_in_warp(const unsigned *in, unsigned *out) {
   out[i] = rank;
 }
 
+// Arguments that are too long for push constants: one is read where it is, the other is changed, so it needs its copy.
+struct Table { int count; short step[3]; unsigned char tag[6]; long long base[40]; int *out; };
+__global__ void look_up(const Table t, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) t.out[i] = (int)t.base[i % t.count] + t.step[i % 3] + t.tag[i % 6];
+}
+__global__ void look_up_changed(Table t, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  t.base[i % t.count] += i;
+  if (i < n) t.out[i] = (int)t.base[i % t.count] + t.step[i % 3] + t.tag[i % 6];
+}
+
 // Launched by its address, from a file of another compiler (host.cpp).
 __global__ void put(int *p, int v) { p[blockIdx.x * blockDim.x + threadIdx.x] = v; }
 cudaError_t from_host(const void *kernel, int *p, int v);
@@ -108,6 +120,22 @@ int main() {
       wrong += r[i] != rank;
     }
     check("a vote and its condition", wrong);
+  }
+  {
+    Table t = {};
+    t.count = 37;
+    for (int i = 0; i < 40; i++) t.base[i] = i * 1000 - 5000;
+    for (int i = 0; i < 3; i++) t.step[i] = (short)(i * 100 - 150);
+    for (int i = 0; i < 6; i++) t.tag[i] = (unsigned char)(250 - i);
+    for (int changed = 0; changed < 2; changed++) {
+      t.out = up(std::vector<int>(N));
+      if (changed) look_up_changed<<<N / 256, 256>>>(t, (int)N);
+      else look_up<<<N / 256, 256>>>(t, (int)N);
+      const auto r = down(t.out, N);
+      wrong = 0;
+      for (int i = 0; i < (int)N; i++) wrong += r[i] != (int)t.base[i % 37] + (changed ? i : 0) + t.step[i % 3] + t.tag[i % 6];
+      check(changed ? "a long argument that is changed" : "a long argument", wrong);
+    }
   }
   {
     int *p = up(std::vector<int>(64));
