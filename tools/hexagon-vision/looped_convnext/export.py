@@ -14,6 +14,7 @@ import sys
 import numpy as np
 
 EPS = 1e-6
+MEAN, STD = np.float32([0.485, 0.456, 0.406]), np.float32([0.229, 0.224, 0.225])  # of the pixels / 255
 
 
 def load(folder):
@@ -74,6 +75,11 @@ def depthwise_tiles(k, b):
     return m, biases(np.repeat(b, 4))
 
 
+def pixel_stem(k, b):
+    """the first convolution [N, 3, 4, 4] for pixels 0 .. 255 instead of normalized ones: (weights [N, 48], bias)"""
+    return (k / (255 * STD)[:, None, None]).reshape(len(k), -1), b - np.einsum("ncyx,c->n", k, MEAN / STD)
+
+
 def pack(depths, w):
     """{name: array} in the layouts the kernels read"""
     out = {}
@@ -83,6 +89,7 @@ def pack(depths, w):
 
     k = w["stem.0.weight"]
     linear("stem", k.reshape(len(k), -1), w["stem.0.bias"])
+    linear("stem8", *pixel_stem(k, w["stem.0.bias"]))
     out["stem.gain"], out["stem.offset"] = lanes(w["stem.1.weight"]), lanes(w["stem.1.bias"])
     for s, d in enumerate(depths):
         if s:

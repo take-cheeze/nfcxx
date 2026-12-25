@@ -85,6 +85,25 @@ def check_plan(depths, repeats, stop: nil)
 
     check(by && by.src + (x.w - by.dst) == src && by.dst + by.bytes >= x.w + bytes, "#{what}: job #{i} reads another matrix")
   end
+  # a depthwise job's output is not written over before the LayerNorm tasks that read it have run
+  live = []
+  waited = {}
+  jobs.each_with_index do |x, i|
+    (x.lo...x.hi).each { |k| waited[k] = true }
+    if x.kt.zero?
+      n = HC.stages[x.nn].h / 7
+      readers = tasks.each_index.select { |k| tasks[k].kind == :norm && tasks[k].s == x.nn && tasks[k].p[0] / n == x.nt && tasks[k].jobs > i }
+      live << [x.o, (x.nn.zero? ? 4 : 1) * x.stride * TILE, readers.select { |k| tasks[k].jobs <= i + 1 }]
+      check(!live.last[2].empty?, "#{what}: job #{i}'s output is never read")
+    else
+      live.reject! do |(o, m, readers)|
+        next false unless overlap?(x.o, x.nt * x.stride * TILE, o, m)
+
+        check(readers.all? { |k| waited[k] }, "#{what}: job #{i} overwrites a depthwise output before it is read")
+        true
+      end
+    end
+  end
   tasks.each_with_index do |x, i|
     next unless x.kind == :scale_w
 
@@ -107,9 +126,9 @@ def check_areas
   end
   4.times do |s|
     x = st[s]
-    areas = { "bias" => [0, 256 * [x.ct * 4, 96].min], "A" => [HC::AT_AT * kb, x.t * x.ct * TILE], "Y" => [HC::Y_AT * kb, x.t * x.ct * 4 * TILE],
+    areas = { "bias" => [0, 256 * [x.ct * 4, 96].min], "A" => [HC::A_AT[s] * kb, x.t * x.ct * TILE], "Y" => [HC::Y_AT[s] * kb, x.t * x.ct * 4 * TILE],
               "map" => map.call(s) }
-    areas["R"] = [HC::R_AT * kb, [x.t * x.ct, s < 2 ? 7 * (s.zero? ? 4 : 1) * x.ct * 4 : 0].max * TILE]
+    areas["R"] = [HC::R_AT[s] * kb, [x.t * x.ct, s < 2 ? 7 * (s.zero? ? 4 : 1) * x.ct * 4 : 0].max * TILE]
     areas["blocks"] = [HC::BLOCKS_AT * kb, x.ct * 4 * 13 * (s.zero? ? 6 : 3) * TILE] if s < 2
     HC::WEIGHTS_AT[s].each_with_index { |(a, b), i| areas["weights #{i}"] = [a * kb, (b - a) * kb] }
     areas.to_a.combination(2) do |(n, a), (m, b)|
@@ -118,9 +137,11 @@ def check_areas
     check(areas.values.all? { |(a, n)| a + n <= HC::VTCM_KB * kb }, "stage #{s + 1}: past the VTCM")
     next if s == 3
 
-    down = [HC::AT_AT * kb, st[s + 1].t * x.ct * 4 * TILE]
+    down = [HC::A_AT[s + 1] * kb, st[s + 1].t * x.ct * 4 * TILE]
+    made = [HC::R_AT[s + 1] * kb, st[s + 1].t * st[s + 1].ct * TILE]
+    [down, made].each { |a| check(!overlap?(*a, *map.call(s)) && !overlap?(*a, *map.call(s + 1)), "downsampling #{s + 1} works over a map") }
     check(!overlap?(*map.call(s), *map.call(s + 1)), "the maps of stages #{s + 1} and #{s + 2} overlap")
-    check(down[0] + down[1] <= HC::R_AT * kb, "downsampling #{s + 1}'s input reaches its output")
+    check(!overlap?(*down, *made), "downsampling #{s + 1}'s input and output overlap")
   end
 end
 
@@ -130,13 +151,18 @@ def check_gelu
   c = HC.gelu_tables
   check(c.flatten.all? { |v| v.between?(-32_768, 32_767) }, "a GELU coefficient past 16 bits")
   mulr = ->(a, b) { (2 * a * b + 0x8000) >> 16 }
-  worst = (0..32_752).step(3).map do |q|
-    seg, f = q >> 11, ((q & 2047) << 5) - 32_768
-    b = [c[0][seg] + mulr.call(f, c[1][seg] + mulr.call(f, c[2][seg])), 8].max / 131_072.0
+  low = 0
+  worst = (0..32_752).map do |q| # every value of |x| below 4, in units of 2^-13, as gelu_step computes it
+    seg = (q + 1024) >> 11
+    f = ((q << 5) + 32_768) % 65_536 - 32_768
+    r = seg == 16 ? 0 : c[0][seg] + mulr.call(f, c[1][seg] + mulr.call(f, c[2][seg]))
+    low = [low, r].min
+    b = r < 4 ? 0 : r / 131_072.0
     x = q / 8192.0
     [(x - b - gelu(x)).abs, (-b - gelu(-x)).abs].max
   end.max
-  check(worst < 2.0e-4, "GELU is off by #{worst}")
+  check(low >= 0, "GELU's b goes below 0 (its exponent arithmetic would wrap)")
+  check(worst < 2.1e-4, "GELU is off by #{worst}")
 end
 
 check_areas
