@@ -727,6 +727,7 @@ if borrow_gate == 1
              "--effects", File.join(ROOT, "scripts", "pathb-stdio.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-sqlite.effects"),
              "--emitted-only", bir]
+  checker.insert(2, "--heap-use")
   # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
   checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
   checker_err = File.join(tmp, "borrowck.err")

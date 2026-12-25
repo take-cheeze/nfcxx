@@ -1,7 +1,7 @@
 // An element reference outlives the vector of optional-holding structs: still reported.
 // EXIT: 1
 // DIAG: inactive-loan
-// ALL: 3
+// ALL: 1
 #include <optional>
 #include <string>
 #include <vector>
