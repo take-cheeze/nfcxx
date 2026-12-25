@@ -1,0 +1,19 @@
+# types of 2 GB or more that no value has, as Rust's modules name them (an array behind a pointer)
+type :a = align 1 { 9223372036854775807 }
+type :b = align 8 { 2147483648 }
+type :e = align 1 { 18446744073709551615 }
+type :c = { w, l 9223372036854775807 }
+type :d = { :a 3, w }
+
+export
+function w $f(l %p) {
+@start
+	%q =l add %p, 4
+	%r =w loadw %q
+	ret %r
+}
+
+# >>> driver
+# extern int f(int *);
+# int main() { int a[2] = {1, 42}; return !(f(a) == 42); }
+# <<<

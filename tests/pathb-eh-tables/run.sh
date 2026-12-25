@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Path B with zero-cost exception handling (docs/notes/pathb-zero-cost-eh.md): EDG's partial EH lowering, landing pads and
-# exception tables (QBE's eh directives), the Itanium C++ ABI runtime of libstdc++. The programs:
+# exception tables (the IL's eh directives), the Itanium C++ ABI runtime of libstdc++. The programs:
 #
 #   tests/pathb-eh-tables/cases/*.cpp   this mode's own probes. NAME.helper.cpp beside one is compiled by g++ and linked
 #                                       in: exceptions cross between the two compilers' code in both directions.
@@ -18,8 +18,9 @@
 # --all: every program of tests/pathb-qbe/cases and tests/cases, not only their EH probes (in this mode every function with
 # a destructor has landing pads).
 #   PATHB_CPFE, PATHB_BASE   the harness (scripts/setup-pathb.sh with PATHB_EH=tables; default build/pathb, the default
-#                            harness, when it has tables); QBE: a QBE with the eh directives.
-# Exit 1 on any failure, 2 when the harness or QBE is missing.
+#                            harness, when it has tables); QBE: a QBE with the eh directives, in place of
+#                            tools/pathb-cg.
+# Exit 1 on any failure, 2 when the harness or the code generator is missing.
 set -u
 ulimit -c 0   # the traps abort: no core files
 cd "$(dirname "$0")/../.."
@@ -28,8 +29,8 @@ cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
 [ -x "$cpfe" ] && [ -f "$(dirname "$cpfe")/eh-tables" ] ||
   { echo "pathb-eh-tables: set PATHB_CPFE and PATHB_BASE to a PATHB_EH=tables harness ($cpfe has no tables)" >&2; exit 2; }
 export PATHB_CPFE=$cpfe PATHB_BASE=${PATHB_BASE:-$(dirname "$(dirname "$(dirname "$cpfe")")")/edg-base}
-qbe=${QBE:-build/qbe/qbe}
-[ -x "$qbe" ] || { echo "pathb-eh-tables: no QBE at $qbe" >&2; exit 2; }
+qbe=${QBE:-$(ruby scripts/pathb-cg.rb)}
+[ -x "$qbe" ] || { echo "pathb-eh-tables: no code generator (QBE, or scripts/pathb-cg.rb)" >&2; exit 2; }
 printf 'function $f() {\n@s\n\tehnoexcept\n\tret\n}\n' | "$qbe" - >/dev/null 2>&1 || { echo "pathb-eh-tables: $qbe has no exception table directives (set QBE)" >&2; exit 2; }
 tmo="timeout 10 "; command -v timeout >/dev/null 2>&1 || tmo=""
 ldrt=$(scripts/pathb-ldrt.rb) || exit 2

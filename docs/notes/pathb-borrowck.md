@@ -1163,15 +1163,14 @@ A pointer from `c_str`, `data`, `back` or `operator[]` used after an `insert`, `
 and the reverse iterators, iterator overloads of `insert` and `erase`, and the (`const char*`, `n`) overloads of `insert`
 and `replace`.
 
-`std::initializer_list<T>` (`scripts/pathb-containers.effects`): `size` reads the list, `begin` returns an owned pointer
-into the backing array under a shared loan of the list and `end` an address-only one, as a vector's. For a list that is a
-local of the checked function a pointer used after the list's scope is `inactive-loan`. A list received by value (a
-parameter) is the callee's own copy, a synthetic slot (see "Aggregate copies"), and `begin` and `end` on it borrow that slot
-like any local: the pointer is checked while the copy lives (`initlist_param_begin_ok.cpp`), which is what
-`std::vector`'s constructor from a list does. Its backing array is the caller's, which outlives the call, so a pointer
-that the function returns is not a local address and is not checked either: the function is refused
-(`returning memory that a by-value parameter refers to`, `initlist_param_return_refused.cpp`). A range-based `for` over
-a list is still refused (`initlist_*.cpp`); `size` works anywhere.
+`std::initializer_list<T>` (`scripts/pathb-containers.effects`): `size` reads the list, `begin` and `end` return the pointer that
+the list holds (`(loaded 0 0)`, as `string_view::data`). It names the backing array, not the list, so a copy of the list gives the
+same pointer. The front end ends the array with the list that is declared from it (`auto l = {n, 2};`), and else with the full
+expression: after `l = {n, 2};` a read of the elements is `inactive-loan`. The array behind a list that a function receives by
+value is the caller's, so the function may return a pointer into it (`initlist_param_return_ok.cpp`); its summary says that the
+result is what the argument holds, and a caller that passes `{n, 2}` and reads the result in a later statement gets
+`inactive-loan`. The function may read the elements: a call that passes a list reads the array through it (as a `byval-deep`
+argument), so passing one whose array ended is an error too.
 
 `std::function<R(Args...)>`: the constructor from a callable (a lambda, a function pointer) and the assignment from one
 have no contract, so building a `std::function` from a lambda is refused at the call. The reason is the callable's
@@ -1747,7 +1746,7 @@ control block is `heap`), `_Sp_counted_ptr` and `_Sp_counted_ptr_inplace` dispos
 (`shared_ptr<T>(const shared_ptr<Y> &, T *)`, copy and move owner) store their pointer as is and `get`, `operator*` and `operator->`
 return it as external memory, so the pointer is `external` (a member of the owner's managed object, a global); a local's address is
 refused (`shared_ptr_alias_get_local_refused.cpp`, `shared_ptr_alias_deref_local_refused.cpp`; `shared_ptr_alias_ok.cpp`). The managed object is
-external memory, as for `unique_ptr::get`: a use after the last owner ends is not detected. A pointer to a `shared_ptr` that ended is
+external memory, as for `unique_ptr::get`: a use after the last owner ends is only detected by `--heap-use`, for a sole owner. A pointer to a `shared_ptr` that ended is
 `use-after-scope` at `reset()` (`shared_ptr_dead_conflict.cpp`). `std::make_shared` is described in "std::function from a lambda, and
 std::make_shared" below.
 
@@ -2113,7 +2112,7 @@ What that gives, with the checks that make it sound (all by the existing machine
   `this_throw_refused.cpp`, `this_out_param_refused.cpp`), nor handed to a first-party callee, which could keep it (`this_pass_refused.cpp`: the
   `this` pointer is an argument region of the member function, so the "may keep it" rule applies to it as it does to a local's address). A closure
   struct that holds the address of a local object cannot leave the frame (`this_closure_escape_refused.cpp`,
-  `this_local_escape_refused.cpp`: `[this, &x]` returned), and a local object that ended before the call is `use-after-scope`
+  `this_local_escape.cpp`: `[this, &x]` returned), and a local object that ended before the call is `use-after-scope`
   (`this_scope_refused.cpp`).
 
 **Heap objects.** A closure that holds the `this` of an object that is not known to be a local or the member function's own object could
@@ -2721,8 +2720,8 @@ The global `operator new` forms return external memory, and the `operator delete
 fresh allocation. At a call the result's provenance is external, so its accesses are not tracked, and a store of a
 local's address into it is refused (the escape rule). `(external void)` takes only an external or null pointer, so
 deleting a local, or a pointer of unknown provenance, is refused at the call (`tests/pathb-borrow/heap/*.ir`). The
-heap itself is not modelled: a use after delete, a double delete and a leak are not reported. That is the trust the
-file carries. The gate loads it. `malloc`, `calloc` and `realloc` return external memory with the same trust, and
+heap itself is not modelled: these contracts report no use after delete, double delete or leak. That is the trust the
+file carries (the walk of "Heap memory after its release", below, reports the first two). The gate loads it. `malloc`, `calloc` and `realloc` return external memory with the same trust, and
 `free` and `realloc` take `(external void)`.
 
 A body checked against an `(external)` result must return only external pointers (`contract-return-mismatch:
@@ -4193,16 +4192,19 @@ file as without the flag. It is written beside the output and renamed once the c
 - `-fborrowck=warn` (`NFCXX_BORROWCK=warn`) prints a lifetime error as a warning and builds. What was not checked is not named, unless
   `NFCXX_BORROWCK_NOTES=1`. Whatever becomes of the check, it stops no build. An object that the compile cache gives back repeats no
   warning.
-- A refused construct (exit 3) prints a note and the program is built unchecked. The refusal is not an error, because
-  the checker does not model that construct yet (the largest group is calls with no contract).
+- A call without a contract, or another statement that the checker cannot follow, is taken as opaque (`--assume-calls`, "Calls
+  without a contract", below) and the rest of the function is checked. A note says how many functions were checked in part.
+  `NFCXX_BORROWCK_ASSUME=0` refuses such a function instead, as the census and the CI gate do.
+- A refused function (exit 3: what is left is mostly a value of a type without a layout, or a local over 4096 bytes) prints a note
+  and is built unchecked. The refusal is not an error, because the checker does not model that construct yet.
 - `-c` compiles are checked the same way. Each object is its own gate.
 - `[[nfcxx::unchecked]]` on a function (a C++ attribute, in the `nfcxx` namespace) opts that function out of the
   checker explicitly. The IR carries an `(unchecked)` head on it, the checker skips it, and the gate names it on
   standard error as `unchecked: NAME (not checked: [[nfcxx::unchecked]])`, so the skip is visible in the build. Its
   callers still go through their contracts. Use it only for code the checker cannot yet verify, and keep it in
   the source where a reviewer can see it.
-- Within a program, each function is checked on its own. A refusal in one function no longer hides a lifetime
-  error in another: errors are reported first (exit 1), then refusals (exit 3).
+- Within a program, each function is checked on its own. A refusal in one function (a `volatile` local, too) no longer hides a
+  lifetime error in another: errors are reported first (exit 1), then refusals (exit 3).
 - Not checked: the gcc backend (`--backend=gcc`, `--emit-c`, a program Path B does not build, which is then built by
   gcc unchecked).
 - The compile cache (`--cache`) works with the flag. Its key holds `NFCXX_BORROWCK`, `NFCXX_BORROWCK_INIT` and every file of
@@ -4214,9 +4216,9 @@ and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`
 
 ### Valid C++
 
-A build check must not fail a valid program. Over 835 C++ programs of the test corpus (328 accepted, 355 refused, 150 that the
-front end or the platform does not build) `-fborrowck` reports two, both wrong on purpose, and over the 191 first-party files (170
-compile alone) none. `tests/borrowck/cases/valid_cxx.cpp` holds most of the forms that were once reported:
+A build check must not fail a valid program. Over 835 C++ programs of the test corpus (150 that the front end or the platform does not
+build) `-fborrowck` reports twelve, all wrong on purpose (eight of them use heap memory after its release), and over the 191
+first-party files none. `tests/borrowck/cases/valid_cxx.cpp` and `opaque_ok.cpp` hold most of the forms that were once reported:
 
 - **A local that some path leaves unset.** `int x; if (c) x = 1; if (c) use(x);` is valid, and the checker does not relate the two
   conditions. With `--lenient-init` a read is an error only where the byte is uninitialized on every path to it. A store at an
@@ -4239,21 +4241,113 @@ compile alone) none. `tests/borrowck/cases/valid_cxx.cpp` holds most of the form
   AddressSanitizer's facts have it; the front end ends it with the pointer it is first stored in, so one that outlives its block
   through a pointer of an outer block is missed. g++ takes no such address. `const P *p = &(P){n, 4};` is still reported: in the
   IR it is the address of any class temporary.
+- **A temporary with constant parts** (`P{n, 2}`, a braced list): the lowering writes the constants in a statement of its own, before
+  the full expression. The storage starts there and ends with the full expression, or with what the temporary is bound to
+  (`tests/borrowck/cases/valid_lists.cpp`).
 - **A class value of a statement expression** (`({ P q; q; })`) is the block's local itself, copied after the block: for the checker
   the block's locals end with the enclosing block.
 - **A union that a callee returns** (with `--lenient-init`): which member is set is not known, so each byte may be.
 - Marks for the inliner and the linker (`noinline`, `used`, `section`) and fences and compiler barriers no longer refuse a function.
 
-Not a false error, but not checked: a function that the checker refuses. In most programs some function is, mostly for a call
-without a contract.
+- **A pointer that a test found null** (`if (!hit) { v.push_back(x); hit = &v.back(); }`) names no place in that arm (`assume-null`),
+  whatever the variable may hold on other paths.
+- **Two pointers to one object.** C++ has no rule against them, so with `--lenient-init` a loan conflict is an error only where a
+  pointer into the memory that an object owns is used again, before it is set, after a call that ends such pointers: the destructor of
+  the object (`p = std::string(...).c_str();`), a `std::vector` or `std::string` member that moves or drops the elements (`push_back`,
+  `insert`, `reserve`, `assign`, `=` ...), or a `clear()` of any container. A function that also calls `reserve` or `pop_back` may push
+  without a move, and reports only its one `reserve`. A pointer kept from before `erase`, `resize`, `swap` or `pop_back`, or across a
+  function of the program that grows the vector, is missed. So
+  is an iterator kept across `erase` or `insert` of a container that is an element of another one (`auto &v = m[k];`): it holds the
+  same loan as the reference, which goes on.
+- **An argument that a callee writes, or may** (`int n; in >> n;`) needs no value before the call. A callee that reads it first is missed.
+- **A struct filled in part** may be passed, and `memcpy` of a struct reads its padding: an error is a struct with no byte set.
+- **A write through a pointer to const** is no lifetime error in C++. The rule still holds while a summary is checked, where it tells a
+  `(read)` argument from a `(write)` one. Integer index tracking (which tells two elements apart) is off for C++ code.
+- **`if (std::string s = c ? "" : f(); ...)`**: the IR declares `s` in the arm that names it first; the other arm opens it too.
+
+### Calls without a contract
+
+`--assume-calls` (the driver's gate passes it; the census, the CI gate and the tests of the checker do not) changes what a statement that
+the checker cannot follow does. Without it the function is refused. With it the statement is opaque, and what is reported of
+the rest of the function holds whatever the statement did:
+
+- The result is unknown. A pointer of unknown value is never an error to use.
+- Every local that the arguments reach, through pointers stored in them too, is *leaked* (the state entry `leak:SLOT`). Code that is
+  not checked may hold its address and write it at any later call, so its contents are forgotten then and after each later call or
+  store to memory that is not a local's. A read of a leaked local is never `uninitialized`, nor is one of a copy of it.
+- The lifetime of a leaked local is still its declaration's: `use-after-scope` is reported as before. A pointer to a dead local that is passed
+  to an opaque call is an error for any callee.
+- The callee may throw if its name is a C++ one.
+- `missing-drop` is not reported (C++ code has no drop of its own to forget), and `double-drop` only where every path dropped.
+
+The summaries (`--infer-summaries`) are inferred before this, with the strict rules: a function that is checked in part has no
+summary, so a call of it is opaque and no contract rests on an assumption. That also ends the cascades, a function refused because a
+callee was. A run that assumed anything prints `partly checked: N of M functions, the first for REASON` on standard error, and
+`partly checked: N of M functions not at all, the first NAME: REASON` where some are still refused. Its exit status is that of the errors
+found (0 or 1), or 3 if no function could be checked; without the option nothing is assumed, and 0 means that every function was checked
+whole. A `volatile` local and one of more than 4096 bytes are not followed, neither their lifetime nor their initialization, and the rest of the function is
+checked (`without_large_slots`).
+
+Of the 687 programs of the test corpus that build, none is refused whole; without the option 355 have a refused function.
+In the first-party files what is not checked at all is a function of over 20000 statements in four of them, the libstdc++ functions that
+`lib/ehshim` defines (`lib/ast/js/nfcast_js_vm.cpp`, the largest, was not measured again). What is assumed is mostly a call without a
+contract; then a function that holds a closure over `this` and calls something that may free an object, and pointers of
+unknown value.
 
 ### Speed
 
-The check needs a second front-end run and the checker, which run beside the compile. What it adds is mostly the checker, one
-thread: on `lib/uop/nfcuop_hir.cpp` a compile of 7 s takes 17 s. The checker keeps what it derives from a function's text between
-the candidates of the summary search, and does not check a function again that the search has verified as clean. The helpers
-under `build/mrbbc-scripts` must be current (`scripts/setup-mrbbc-scripts.rb`): a stale one is replaced by the Ruby script, which is
-slower.
+The check runs beside the compile. One parse serves both: with `--borrow-out=FILE` (`NFCXX_IR_BORROW_OUT`) the front end forks before
+it prints, and the child writes the checker's IR to FILE while the parent prints the compile's and goes on without waiting; the check waits for that file and
+runs the front end itself when there is none (the front end failed, or `-fopenmp`, where the check sees another program).
+
+What is left is mostly the checker, one thread. The search for a summary dominates it. It keeps what it derives from a function's text
+between candidates, does not check a function again that it has verified as clean, and leaves out the result sources that no earlier run
+saw the body return. Library contracts are looked up by name instead of matched one by one. CPU seconds of the native checker before and
+after these: nfcast_js_proxy 1.4 and 0.5, sq_lower 4.5 and 1.4, dwarf 4.4 and 3.4, nfcast_js_regex 7.4 and 6.4, nfcuop_hir 8.7 and 7.0.
+
+`--assume-calls` checks the functions that were refused before, which is more work. These keep it down:
+
+- Library functions that nothing kept refers to are cut out of the text before it is parsed (`reached_text`): a fifth to two thirds of it.
+- With `--assume-calls` the bodies of library functions (`(system)`) are not checked for errors of their own, only searched for a
+  summary, with at most 32 candidates each. A function that nothing calls is not searched, nor one that calls a function without a
+  contract (`uncontracted_callee`), which can have no summary.
+- With `--infer-loan-ends` a function is solved twice: with every loan lasting, and with each loan ended where it is last needed. The
+  second is left out where the first reports nothing, which is most functions: ending a loan only takes conflicts away. The messages
+  that only say that a loan is still active are judged by whether it is needed there (`@while_active`). The second solution is kept
+  where a local still holds a pointer of an earlier instance of a loan that is made again.
+
+| file | checker before, after (CPU s) | compile without, with the check (elapsed s) |
+| --- | --- | --- |
+| nfcast_js_proxy | 0.7, 0.3 | 1.5, 1.8 |
+| sq_lower | 4.7, 2.2 | 4.5, 4.9 |
+| dwarf | 5.3, 2.8 | 4.2, 4.2 |
+| nfcast_js_regex | 11.2, 5.6 | 8.7, 8.6 |
+| nfcuop_hir | 10.0, 5.7 | 10.0, 11.6 |
+| lean_lower | 24.7, 19.8 | 16.5, 22.0 |
+
+A function of more than 20000 statements that has an opaque one is refused (`ASSUME_MAX_NODES`): `infer` of `lib/uop/nfcuop_hir.cpp`,
+47000 statements, took as long as the rest of its file. This is seen before its check where the statement is a call.
+
+The native checker (`build/mrbbc-scripts/pathb-borrowck`, built by `scripts/setup-mrbbc-scripts.rb --all`) must be current: a stale or
+missing one is replaced by the Ruby script, which is slower.
+
+### Heap memory after its release
+
+The checker takes heap memory as external and does not follow it. `--heap-use`, which the gate gives, adds a walk of its own
+(`HeapUse`) over every function, also one that the checker refuses. It numbers the values that places and registers hold, so
+two names of one pointer are the same number, and marks a number as released at `delete`, `free`, the end, `reset` or assignment of a
+`std::unique_ptr` with the default deleter, and the end or `reset` of a `std::shared_ptr` from `make_shared` that is the only owner.
+A call of a function of the program that releases its parameter on each path counts too. It reports
+
+- `use-after-free: NAME`, a load, store or dereference through a released pointer,
+- `double-free: NAME`, and
+- `use-after-move: NAME`, a dereference of a `unique_ptr` that was moved from, released or reset.
+
+A number is released only where it is on every path, and a place keeps its number only while nothing else may write it: a call, or a
+store through a pointer that is not known, forgets each place whose address is known elsewhere, and a loop forgets at its head what it
+writes. So what is reported is wrong whenever the line is reached, and these are missed: a release on some paths only
+(`if (i == 0) delete p;` in a loop), an object that a container owns (`vector<unique_ptr<T>>::clear`), one with two `shared_ptr`s,
+and a pointer that passes through memory that a call may write.
 
 ## Census triage: first-party errors
 

@@ -1,0 +1,69 @@
+# A shift by a count of zero leaves the flags as they were: a zero test of its result reads the result, not the flags.
+
+export function w $jump(w %x, w %n) {
+@start
+	%c =w and %n, 31
+	%y =w shr %x, %c
+	jnz %y, @some, @none
+@some
+	ret 1
+@none
+	ret 2
+}
+
+export function l $sel(w %x, w %n) {
+@start
+	%c =w and %n, 31
+	%y =w shl %x, %c
+	jnz %y, @some, @none
+@some
+	jmp @end
+@none
+	jmp @end
+@end
+	%r =l phi @some 10, @none 20
+	ret %r
+}
+
+export function w $byzero(w %x) {
+@start
+	%y =w sar %x, 32
+	jnz %y, @some, @none
+@some
+	ret 1
+@none
+	ret 2
+}
+
+export function w $deaduse(w %x, l %p) {
+@start
+	%y =w shl %x, 20
+	jnz %y, @some, @none
+@some
+	storew 1, %p
+@none
+	%z =w mul %y, %x
+	jnz %z, @end, @end1
+@end
+@end1
+	%v =w loadw %p
+	ret %v
+}
+
+# >>> driver
+# extern int jump(int, int), byzero(int);
+# extern int deaduse(int, int *);
+# extern long sel(int, int);
+# int main(void) {
+# 	if (jump(128, 0) != 1 || jump(0, 0) != 2 || jump(128, 8) != 2 || jump(128, 7) != 1)
+# 		return 1;
+# 	if (sel(128, 0) != 10 || sel(0, 0) != 20 || sel(1 << 31, 1) != 20 || sel(0, 3) != 20)
+# 		return 2;
+# 	if (byzero(5) != 1 || byzero(0) != 2)
+# 		return 3;
+# 	int m = 0;
+# 	if (deaduse(4096, &m) != 0 || deaduse(1, &m) != 1)
+# 		return 4;
+# 	return 0;
+# }
+# <<<

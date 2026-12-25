@@ -50,8 +50,8 @@ end
   end
 end
 
-%w[scripts/pathb-qbe-emit.rb scripts/new-helper be/a.cpp 3rd/edg 3rd/qbe
-   nfcxx nfcc/driver.c lib/new.c tests/run.sh tests/pathb-ir/a.ir tests/cases/a.cpp
+%w[scripts/pathb-qbe-emit.rb scripts/new-helper be/a.cpp 3rd/edg
+   nfcxx nfcc/driver.c lib/new.c tests/run.sh tests/pathb-ir/a.ir tests/il/a.ssa tests/cases/a.cpp
    tests/mruby/a.sh .github/actions/toolchain/action.yml
    .github/workflows/ci.yml .github/ci-test-matrix.yml].each do |path|
   check.call("Path B dependency: #{path}") do
@@ -149,14 +149,17 @@ end
 
 # macOS: a pull request runs its suites only for what is particular to macOS; everything else that has the general suites has them.
 macos = ->(event, paths, full = true, lines = []) { CiScope.macos?(event, paths, full) { lines } }
-%w[3rd/edg 3rd/qbe scripts/setup-qbe.sh scripts/qbe-amd64.patch scripts/nfcxx-host-libs.rb scripts/pathb-ldrt.rb
+%w[3rd/edg scripts/setup-edg.sh scripts/nfcxx-host-libs.rb scripts/pathb-ldrt.rb
    be/nfcxx_ldrt.c nfcxx tests/run.sh tests/lib/run.sh tests/c/a.c
-   tools/pathb-cg/a64-isel.cpp tests/pathb-cg/apple/abi.cpp lib/uop/nfcuop_metal.cpp lib/uop/nfcuop_objc.hpp
-   tests/uop/coreml/run.sh tests/uop/device_cases.hpp].each do |path|
+   lib/uop/nfcuop_metal.cpp lib/uop/nfcuop_objc.hpp
+   tests/uop/coreml/run.sh tests/uop/device_cases.hpp
+   tools/pathb-cg/a64-isel.cpp tests/pathb-cg/apple/abi.cpp
+   scripts/pathb-jit.rb tools/pathb-jit/macho.cpp tests/pathb-jit/all.sh tools/qbe-as/macho.cpp].each do |path|
   check.call("macOS on a pull request: #{path}") { macos.call('pull_request', ['docs/a.md', path]) }
 end
 %w[scripts/pathb-borrowck.rb be/nfcxx_ir.c lib/uop/a.cpp tests/cases/a.cpp scripts/setup-mruby.rb nfcc/driver.c
-   .github/workflows/ci.yml tests/lib2/a tests/cpp/run.sh tools/pathb-cg/csky-isel.cpp].each do |path|
+   .github/workflows/ci.yml tests/lib2/a tests/cpp/run.sh tools/pathb-cg/csky-isel.cpp
+   tools/qbe-as/riscv64.cpp tests/qbe-as/run.sh].each do |path|
   check.call("no macOS on a pull request: #{path}") { !macos.call('pull_request', [path], true, ["+int x;\n"]) }
 end
 ["+#ifdef __APPLE__\n", "-  if host.darwin?\n", "+    runs-on: macos-15\n", "+// Mach-O \xff\n".b].each do |line|
@@ -248,7 +251,7 @@ check.call("the ocamlbc filter covers what the suite reads (#{ocamlbc_read.rejec
   ocamlbc_read.all?(&ocamlbc_matches)
 end
 %w[tools/ocamlbc/ocaml_lower.cpp tools/ocamlbc/runtime/ocamlrt_ox.c tests/ocamlbc/progs-ox/effects.ml
-   scripts/nfcxx-ocaml.rb scripts/pathb-qbe-emit.rb scripts/setup-qbe.sh 3rd/qbe scripts/mrb.rb
+   scripts/nfcxx-ocaml.rb scripts/pathb-qbe-emit.rb scripts/pathb-cg.rb tools/pathb-cg/main.cpp scripts/mrb.rb
    .github/workflows/ci.yml scripts/ci-scope.rb].each do |path|
   check.call("the ocamlbc filter covers #{path}") { ocamlbc_matches.call(path) }
 end
@@ -297,7 +300,7 @@ mrustc_other = %w[scripts/setup-mrbbc-scripts.sh scripts/setup-mrbbc-scripts.rb 
 check.call('the mrustc scripts name repository paths') { mrustc_read.length > 20 }
 mrustc_missing = mrustc_read.reject(&mrustc_matches) - mrustc_other
 check.call("the mrustc filter covers what the route runs (#{mrustc_missing.join(' ')})") { mrustc_missing.empty? }
-%w[tests/mrustc/speed.rs tests/mrustc/bench/hash.rs scripts/mrustc-instances.patch scripts/pathb-ssa-build 3rd/qbe
+%w[tests/mrustc/speed.rs tests/mrustc/bench/hash.rs scripts/mrustc-instances.patch scripts/pathb-ssa-build
    scripts/ci/trim-mrustc.sh .github/workflows/ci.yml].each do |path|
   check.call("the mrustc filter covers #{path}") { mrustc_matches.call(path) }
 end
@@ -322,7 +325,7 @@ mrbbc_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').f
                                          .map { |step| step.fetch('with', {})['filters'] }.compact.first).fetch('mrbbc')
 mrbbc_built_by = { 'build/mruby-tool' => %w[scripts/setup-mruby.sh scripts/mruby-tool-config.rb scripts/mruby-ninja.rb
                                             3rd/mruby-onig-regexp 3rd/mruby-json],
-                   'build/qbe' => %w[scripts/setup-qbe.sh 3rd/qbe],
+                   'build/pathb-cg' => %w[scripts/pathb-cg.rb tools/pathb-cg/main.cpp],
                    # the bc2cpp world (tests/mrbbc/world_dump/run.sh checks bc2cpp's side of a trace when it is fetched)
                    'build/bc2cpp' => %w[tests/bc2cpp/fetch.sh],
                    # the Naraku cross builds of the C backend's targets (armhf, the Wio's Cortex-M4F)
@@ -448,7 +451,7 @@ end
    scripts/pathb-c-emit.rb 3rd/naraku tools/common/pathb_text.hpp .github/ci-mrbbc-matrix.yml].each do |path|
   check.call("the mrbbc cross filter covers #{path}") { mrbbc_cross_matches.call(path) }
 end
-%w[.github/workflows/ci.yml scripts/ci-scope.rb Gemfile 3rd/qbe scripts/setup-qbe.sh scripts/pathb-qbe-emit.rb
+%w[.github/workflows/ci.yml scripts/ci-scope.rb Gemfile scripts/pathb-qbe-emit.rb
    lib/ast/rb/nfcast_rb.cpp tools/qbe-as/main.c scripts/mrbbc-world-dump.rb scripts/mrbbc-codegen scripts/pathb-cg.rb
    tools/pathb-cg/opt.cpp].each do |path|
   check.call("the mrbbc cross filter leaves out #{path} (the host legs cover it)") do
@@ -467,7 +470,6 @@ mrbbc_runs.each do |file|
   check.call("the mrbbc job runs #{name}") { mrbbc_text.include?(name) }
 end
 # (the layouts, GC stress and the default layout are checked on the host legs: they run on every pull request of the job)
-check.call('a host mrbbc leg lowers through QBE') { host_text.include?('NFCXX_PATHB_CODEGEN=qbe bundle exec tests/mrbbc/lower/run.sh') }
 check.call('every mrbbc lowering runs under bundle exec (Prism 1.9.0)') do
   mrbbc_text.lines.grep(%r{^(?!\s*#).*tests/mrbbc/lower/run\.sh}).all? { |line| line.include?('bundle exec ') }
 end

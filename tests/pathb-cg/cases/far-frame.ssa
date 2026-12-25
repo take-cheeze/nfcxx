@@ -1,0 +1,46 @@
+# skip amd64_win (it touches all pages of a frame)
+# Memory of the stack that is larger than what an offset has bits for, alone and together. Nothing touches it: no stack has that room.
+
+export function w $second(w %n, ...) {
+@start
+	%big =l alloc8 5000000000
+	%ap =l alloc8 32
+	vastart %ap
+	%a =w vaarg %ap
+	ret %a
+}
+export function l $between() {
+@start
+	%x =l alloc8 1500000000
+	%y =l alloc8 1500000000
+	%d =l sub %x, %y
+	ret %d
+}
+export function l $most(l %i) {
+@start
+	%x =l alloc16 1000000000
+	%y =l alloc8 24
+	%z =l alloc4 1000000000
+	%p =l add %y, %i
+	storel %i, %y
+	%v =l loadl %p
+	%d =l sub %x, %z
+	jnz %v, @end, @other
+@other
+	%d =l copy %x
+@end
+	ret %d
+}
+export function w $main() {
+@start
+	%r =w call $second(w 1, ..., w 42)
+	%c =w cnew %r, 42
+	%d =l call $between()
+	%m =l sub 0, %d
+	%l =w cugel %d, 1500000000
+	%o =w cugel %m, 1500000000
+	%p =w and %l, %o
+	%q =w xor %p, 1
+	%x =w or %c, %q
+	ret %x
+}

@@ -9,7 +9,7 @@
 cd "$(dirname "$0")/../.."
 root=$PWD
 cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
-[ -x "$cpfe" ] && [ -x "$root/build/qbe/qbe" ] || { echo "hosted: no Path B harness or QBE (see tests/pathb-qbe/run.sh)" >&2; exit 2; }
+[ -x "$cpfe" ] || { echo "hosted: no Path B harness (see tests/pathb-qbe/run.sh)" >&2; exit 2; }
 fail=0
 # The status of the probes, not of tail: a failing probe fails this script.
 probes=$(PATHB_QBE_ONLY='cases/(hosted_|abi_|vararg_|base_null|gaps_)|multi/abi_c' tests/pathb-qbe/run.sh 2>&1) || fail=1

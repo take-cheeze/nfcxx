@@ -94,7 +94,7 @@ void hellocpp(void) {
                     if (writes + 1 + (int)(sizeof(Run) / 4) > MOST) { ok = false; return; }
                     const int n = record(count ? &before : nullptr, r, &runs[writes + 1], net[i].from == 0 ? CSR_CONV_DMA_FEATURE_BASE_ADDR : 0);
                     runs[writes].value = n, writes += 1 + n, before = r, count++;
-                }, KEPT, net[i].weight / (8 * KERNELS), i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with));
+                }, KEPT, net[i].weight / ROW, i == 0 ? WEIGHT_BYTES : 0, cube(net[i].with));
         first[i + 1] = writes;
     }
     if (writes <= FEW) { // they fit into the SoC's own RAM, which is quicker

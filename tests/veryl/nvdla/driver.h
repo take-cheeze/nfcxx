@@ -4,6 +4,8 @@
 #pragma once
 #include <stdint.h>
 
+#define ROW (KERNELS == 4 ? 64 : 8 * KERNELS) // bytes of a row of the weights' memory
+
 struct Layer {
     int w, h, c, k, kw, kh, sx, sy, left, right, top, bottom, pad, clip, bias_shift, shift;
     bool relu;
@@ -16,9 +18,6 @@ struct Layer {
     // The sum of two tensors of the same shape, each times a weight: a depthwise kernel of two rows, the first in one of them and the second
     // in the other. depthwise is set, c == k and all of the kernel's size and stride 1. A kernel's weights are two atoms.
     bool sum;
-    // The weights are from -8 to 7. The module then takes 8 kernels a step, each with 8 channels. For KERNELS 4, no image, not depthwise and more
-    // than one step for a sum.
-    bool int4;
     int ow() const { return (left + w + right - kw) / sx + 1; }
     int oh() const { return (top + h + bottom - kh) / sy + 1; }
     int pixels() const { return image ? 8 / c : 1; }
@@ -28,22 +27,28 @@ struct Layer {
     int rows() const { return sum ? 2 : kh; }
     int line() const { return image ? left + w + right : w; }                         // atoms
     int line_bytes(int k) const { return line() * (image ? 1 : depthwise ? k / 8 : surfaces()) * 8; } // in the module's memory, for k kernels
-    // The module also takes 8 depthwise kernels a step, each with its one product, where a sum has at least the 2 steps it needs to put them out.
-    // Their weights are packed: 32 bytes for 8 kernels, of which the first 8 are used.
-    bool wide() const { return int4 || (KERNELS == 4 && depthwise && rows() * columns() > 1); }
+    int taps() const { return columns() * rows() * atoms(); } // steps of a sum
+    // With KERNELS 4 the module takes 8 kernels a step where a sum has at least the 2 steps it needs to put them out, but of no image. A row of
+    // the weights then has 8 channels of each of the 8, or with depthwise, where a kernel has one product a step, their 8 weights and nothing
+    // behind them that is used. Without wide a row's second half is not used.
+    bool wide() const { return KERNELS == 4 && !image && taps() > 1; }
     int at_once() const { return wide() ? 8 : KERNELS; }
     int kernels() const { return (k + at_once() - 1) / at_once() * at_once(); }
-    int kernel_bytes() const { return columns() * rows() * atoms() * (wide() ? 4 : 8); }
-    int slots(int group) const { return wide() ? 4 : kernels() - group < 8 ? kernels() - group : 8; } // of 8 bytes, for each step of a group's kernels
+    int kernel_bytes() const { return taps() * (ROW / at_once()); }
+    int in_group(int group) const { return kernels() - group < 8 ? kernels() - group : 8; }
+    // Of 8 bytes, for each step of a group's kernels, and which kernel has slot n of them (the layer's kernels and slots counted): -1 for none.
+    int slots(int group) const { return KERNELS == 4 ? (wide() ? 8 : in_group(group) * 2) : in_group(group); }
+    int kernel_of(int group, int n) const { return KERNELS != 4 || wide() ? n : (n - group) % 8 < 4 ? group + (n - group) / 8 * 4 + (n - group) % 8 : -1; }
+    int slot_of(int k) const { return KERNELS != 4 || wide() ? k % 8 : k % 8 / 4 * 8 + k % 4; } // in its group
     bool weights_fit() const { return kernels() * kernel_bytes() <= WEIGHTS; } // all at once
     int in_bytes() const { return image ? w * h * c : w * h * surfaces() * 8; }
     int out_bytes() const { return ow() * oh() * ((k + 7) / 8) * 8; }
     long macs() const { return (long)k * ow() * oh() * kw * rows() * (depthwise ? 1 : c); }
-    // With int4 it is the one in the lower half, and that of the upper one is the same of kernel n + 4.
-    // Which weight is at byte `b` of slot n, which is kernel n but for wide(), of its atom `a` in column `s`: false for none, which has to be 0.
-    bool weight_at(int n, int a, int s, int b, int &column, int &channel) const {
-        if (wide() && depthwise) return column = s, channel = n + b, n % 8 == 0 && channel < k;
-        if (n >= k) return false;
+    // Which weight is at byte `b` of slot `slot` of the group at kernel `group`, of its atom `a` in column `s`: false for none, which has to be 0.
+    bool weight_at(int group, int slot, int a, int s, int b, int &column, int &channel) const {
+        if (wide() && depthwise) return column = s, channel = slot + b, slot == group && channel < k;
+        const int n = kernel_of(group, slot);
+        if (n < 0 || n >= k) return false;
         if (depthwise) return column = s, channel = n, b == n % 8;
         column = image ? kw - 1 - a * pixels() - (7 - b) / c : s;
         channel = image ? c - 1 - (7 - b) % c : a * 8 + b;
@@ -65,7 +70,7 @@ struct Plan {
 inline Plan plan(const Layer &l) {
     const int ow = l.ow(), oh = l.oh();
     const long line_cost = l.image ? l.line() * l.c : l.line() * l.surfaces() * 2; // cycles to copy a line of the input
-    const long steps = (long)l.kernels() / KERNELS * ow * oh * (l.kernel_bytes() / 8), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
+    const long steps = (long)l.kernels() / l.at_once() * ow * oh * l.taps(), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
     Plan best;
     long least = 0;
     for (int k = 8; k < l.k + 8 && k <= OPERANDS / 2 && k * l.kernel_bytes() <= WEIGHTS; k += 8) for (int mode = 0; mode < 4; mode++) {
@@ -190,7 +195,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         const int part = by_strip ? i % parts : i / strips, strip = by_strip ? i / parts : i % strips;
         const int k = part * p.kernels, y = strip * p.lines;
         const int count = kernels - k < p.kernels ? kernels - k : p.kernels;
-        r.arg_kernels = count, r.arg_weight_row = (kept ? weight_row : 0) + (resident ? k * l.kernel_bytes() / (8 * KERNELS) : 0);
+        r.arg_kernels = count, r.arg_weight_row = (kept ? weight_row : 0) + (resident ? k * l.kernel_bytes() / ROW : 0);
         r.dma_weight_base = (uint32_t)(weight + (resident ? 0 : k * l.kernel_bytes()));
         r.dma_weight_load = kept ? (i == 0 ? load : 0) : resident ? (i == 0 ? kernels * l.kernel_bytes() : 0) : strip == 0 ? count * l.kernel_bytes() : 0;
         r.dma_operand_base = (uint32_t)(operand + k * 2), r.dma_operand_load = i == 0 || (by_strip ? parts > 1 : strip == 0) ? count * 4 : 0;
@@ -219,7 +224,7 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
         if (swap && r.dma_operand_load) operand_half ^= 1;
         if (p.wait < 2 && i > 0) out_half ^= 1;
         r.dma_feature_at = in_half * (FEATURES / 8), r.arg_corner += in_half * (FEATURES / 16);
-        r.dma_weight_at = weight_half * (WEIGHTS / 8), r.arg_weight_row += weight_half * (WEIGHTS / 2 / (8 * KERNELS));
+        r.dma_weight_at = weight_half * (WEIGHTS / 8), r.arg_weight_row += weight_half * (WEIGHTS / 2 / ROW);
         r.dma_operand_at = r.arg_first_kernel = operand_half * (OPERANDS / 4);
         r.dma_out_at = out_half * (OUTS / 8), r.arg_first_out = out_half * (OUTS / 2);
         r.dma_wait = i == 0 ? 2 : p.wait; // the first may need what the layer before stores last

@@ -102,8 +102,8 @@ std::shared_ptr<MetalModule> MetalModule::build(const MetalProgram& p) {
     if (k.group[0] && width != kSimdWidth)
       throw Error("MetalModule: " + k.label + " needs SIMD-groups of " + std::to_string(kSimdWidth) + ", and has " + std::to_string(width));
   }
-  for (const CInput& in : p.inputs) I.bytes.push_back(static_cast<size_t>(numel(in.shape)) * (in.half ? 2 : raw_size(in.dtype)));
-  for (const COutput& out : p.outputs) I.bytes.push_back(static_cast<size_t>(numel(out.shape)) * raw_size(out.dtype));
+  for (const CInput& in : p.inputs) I.bytes.push_back(static_cast<size_t>(numel(in.shape) * (in.half ? 2 : dtype_size(in.dtype))));
+  for (const COutput& out : p.outputs) I.bytes.push_back(static_cast<size_t>(numel(out.shape) * dtype_size(out.dtype)));
   I.bytes.push_back(static_cast<size_t>(p.arena_bytes));
   for (size_t b : I.bytes) {
     id buf = send(dev, "newBufferWithLength:options:", static_cast<unsigned long>(std::max<size_t>(b, 16)), kStorageShared);

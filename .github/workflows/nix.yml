@@ -62,10 +62,9 @@ jobs:
           key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'tools/common/pathb_text.hpp', 'scripts/setup-mrbbc.sh') }}
       - name: Build the native helper
         run: |
-          git submodule update --init --depth 1 3rd/naraku 3rd/qbe
+          git submodule update --init --depth 1 3rd/naraku
           [ ! -f build/mrbbc/mrbbc_lower ] || touch build/mrbbc/mrbbc_lower
           scripts/setup-mrbbc.sh
-          scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/naraku.sh > /dev/null
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-nix-helper
       - run: NFCXX_NIX_BACKEND=mrbbc tests/nix/run.sh

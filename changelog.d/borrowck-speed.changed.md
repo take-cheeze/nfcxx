@@ -1,0 +1,1 @@
+- `-fborrowck` costs less: the check and the compile share one front-end run, the checker tries fewer candidate summaries, and `scripts/setup-mrbbc-scripts.rb --all` builds the native checker.
