@@ -61,6 +61,9 @@ check_entry runArrStrSelfhost 21
 check_entry runHashIterSelfhost 32
 check_entry runStateMSelfhost 46
 check_entry runHeadBang 22
+check_entry runListIndex 277
+check_entry runListIndexPanic "Error: index out of bounds
+3"
 check_entry runHeadPanic "PANIC at List.head! Init.Data.List.BasicAux:58:12: empty list
 PANIC at List.head! Init.Data.List.BasicAux:58:12: empty list
 5"

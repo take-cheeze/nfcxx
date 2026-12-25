@@ -1,5 +1,6 @@
 - Proved arithmetic for onnxsim (`lean/Arith`): polynomials in symbolic sizes (sum, product, exact division, equality,
   order), right for every value of the sizes, and the range of a 32-bit accumulator of an integer matrix product or
-  convolution, with a test for wrap-around that is exact. `Nfcxx.provedCall` is the entry of a library with this and
+  convolution, with a test for wrap-around that is exact; the number of passes of a Loop; places of tensors in memory
+  that never overlap while both are alive; and chains of reshapes and transposes as one operator. `Nfcxx.provedCall` is the entry of a library with this and
   the autograd. New runtime call `leanrt_call_string_here` runs a request on the caller's stack, without a thread.
   docs/notes/lean-pathb.md, "Proved arithmetic".

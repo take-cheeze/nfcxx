@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The proved arithmetic (lean/Arith): polynomials in symbolic sizes and the range of an integer accumulator.
+# The proved arithmetic (lean/Arith): polynomials in symbolic sizes, the range of an integer accumulator, the passes of a
+# loop, the places of tensors in memory, and chains of reshapes and transposes.
 #
 # Lean's kernel checks the proofs. The answers to cases.txt are computed by Lean's own build of the definitions
 # (proved_arith) and by nfcxx's: LeanPathB -> lean_lower -> QBE, and -> C with and without threads, each through both
@@ -24,7 +25,8 @@ fail=0
 
 theorems="add_correct sub_correct mul_correct divide_correct equal_correct nonneg_correct compare_correct machine_eq
   range_sound range_attained noWrap_iff padded_sound padded_min_attained padded_max_attained dynamic_sound
-  dynamic_attained maxDepth_safe maxDepth_tight maxDepth_u8s8"
+  dynamic_attained maxDepth_safe maxDepth_tight maxDepth_u8s8 trips_correct runs_unique plan_covers plan_member
+  plan_handover plan_apart arena_bounds View.fold_correct"
 { echo "import Arith"; for t in $theorems; do echo "#print axioms Nfcxx.Arith.$t"; done; } > "$work/Axioms.lean"
 if ! (cd "$root/lean" && lake env lean "$work/Axioms.lean") > "$work/axioms" 2>&1 ||
    sed 's/propext\|Classical.choice\|Quot.sound//g' "$work/axioms" |

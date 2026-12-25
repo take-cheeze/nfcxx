@@ -1,5 +1,8 @@
 import Arith.Poly
 import Arith.Accum
+import Arith.Loop
+import Arith.Plan
+import Arith.View
 import Autograd
 
 /-!
@@ -24,6 +27,18 @@ its negative ones, and its bias; one line back for each. `W` is 1 when the 32-bi
     padded LO HI      `MIN MAX W A B`; A and B: whether a window inside reaches MIN and MAX
     dynamic TOP Z1 Z2 `MIN Z MAX Z W`; Z: a zero point that gives it
     depth W D         (no lines) the longest sum that cannot wrap with `|w| ≤ W` and `|d| ≤ D`
+
+A loop (`Loop.lean`), `trips LIMIT` with `-` for no trip count: a line for the condition before the loop, one for that
+after a pass, and one `FIRST;NEXT` for each carried value. The answer is the number of passes, or `none`. Terms are
+written operator first: a value is a number, `i` (the pass), `c0`, `c1`... (carried values), `+ A B`, `- A B` or `?`; a
+condition is `true`, `false`, `same`, `< A B`, `<= A B` or `?`.
+
+Memory (`Plan.lean`), `plan N`: a line `SIZE FIRST LAST DONOR...` for each of N tensors, which are numbered from 0 in
+this order; donors are such numbers. The answer is the size of the arena and a line `NUMBER OFFSET` for each tensor.
+
+Chains (`View.lean`), `fold MOST`: the shape of the input, then a line for each operator: `i`, `t PERM`, `r SHAPE`,
+`e SHAPE` (Expand), `s AXIS START END STEP`. The sizes of a shape are polynomials separated by `;`. The answer is
+`none`, or a line `identity`, `reshape`, `transpose PERM` or `irreducible` and the shape of the result.
 
 This file is not proved. It reads the operands, calls the proved functions and prints what they return.
 -/
@@ -135,6 +150,157 @@ def accumOp (op : String) (args : List String) (lines : List String) : String :=
     else if argsOk as then accumLines op as lines "ok"
     else "error: bad bounds for " ++ op
 
+/-! ### Loops -/
+
+def readVal : Nat → List String → Option (Val × List String)
+  | 0, _ => none
+  | _, [] => none
+  | n + 1, w :: ws =>
+    if w = "?" then some (.unknown 0, ws)
+    else if w = "i" then some (.iter, ws)
+    else if w = "+" then readTwo n ws Val.add
+    else if w = "-" then readTwo n ws Val.sub
+    else if "c".isPrefixOf w then
+      match (w.drop 1).toNat? with
+      | some j => some (.carried j, ws)
+      | none => none
+    else match w.toInt? with
+      | some k => some (.num k, ws)
+      | none => none
+where
+  readTwo (n : Nat) (ws : List String) (f : Val → Val → Val) : Option (Val × List String) :=
+    match readVal n ws with
+    | some (a, ws) => match readVal n ws with
+      | some (b, ws) => some (f a b, ws)
+      | none => none
+    | none => none
+
+def readOne (ws : List String) : Option Val := match readVal ws.length ws with
+  | some (v, []) => some v
+  | _ => none
+
+def readBoth (ws : List String) (f : Val → Val → Cond) : Option Cond := match readVal ws.length ws with
+  | some (a, ws) => match readOne ws with
+    | some b => some (f a b)
+    | none => none
+  | none => none
+
+def readCond (l : String) : Option Cond := match words l with
+  | [] => none
+  | w :: ws =>
+    if w = "true" then some (.num true)
+    else if w = "false" then some (.num false)
+    else if w = "same" then some .same
+    else if w = "?" then some (.unknown 0)
+    else if w = "<" then readBoth ws Cond.less
+    else if w = "<=" then readBoth ws Cond.lessEq
+    else none
+
+def readCarried : List String → List (Val × Val) → Option (List (Val × Val))
+  | [], acc => some acc.reverse
+  | l :: ls, acc => match l.splitOn ";" with
+    | [a, b] => match readOne (words a), readOne (words b) with
+      | some a, some b => readCarried ls ((a, b) :: acc)
+      | _, _ => none
+    | _ => none
+
+def tripsOp (limit : String) (lines : List String) : String :=
+  match lines with
+  | s :: n :: cs =>
+    match readCond s, readCond n, readCarried cs [] with
+    | some s, some n, some cs =>
+      let answer := fun (l : Option Int) => match trips { limit := l, start := s, next := n, carried := cs } with
+        | some k => "ok\n" ++ toString k
+        | none => "ok\nnone"
+      if limit = "-" then answer none
+      else match limit.toInt? with
+        | some l => answer (some l)
+        | none => "error: not a trip count: " ++ limit
+    | _, _, _ => "error: not a loop"
+  | _ => "error: a loop has two conditions"
+
+/-! ### Memory -/
+
+def readTensors : List String → Nat → List Tensor → Option (List Tensor)
+  | [], _, acc => some acc.reverse
+  | l :: ls, id, acc => match readInts (words l) [] with
+    | some (size :: first :: last :: donors) =>
+      readTensors ls (id + 1)
+        ({ id := id, size := size, first := first, last := last, donors := donors.map (fun j => j.toNat) } :: acc)
+    | _ => none
+
+def showMembers (off : String) : List Tensor → String → String
+  | [], s => s
+  | t :: ts, s => showMembers off ts (s ++ "\n" ++ toString t.id ++ " " ++ off)
+
+def showBlocks : List Block → String → String
+  | [], s => s
+  | b :: bs, s => showBlocks bs (showMembers (toString b.off) b.group.members s)
+
+def planOp (lines : List String) : String := match readTensors lines 0 [] with
+  | some ts =>
+    let bs := plan ts
+    showBlocks bs ("ok\n" ++ toString (arena bs 0))
+  | none => "error: expected `SIZE FIRST LAST DONOR...`"
+
+/-! ### Chains -/
+
+def readShapeGo : List String → List Poly → Option (List Poly)
+  | [], acc => some acc.reverse
+  | w :: ws, acc => match readPoly w with
+    | some p => readShapeGo ws (p :: acc)
+    | none => none
+
+def readShape (s : String) : Option (List Poly) := if s = "" then some [] else readShapeGo (s.splitOn ";") []
+
+def readOp (l : String) : Option (View.Op Poly) :=
+  let rest := l.drop 2
+  if l = "i" then some .identity
+  else if "t".isPrefixOf l then match readInts (words rest) [] with
+    | some p => if p.all (fun j => decide (0 ≤ j)) then some (.transpose (p.map (fun j => j.toNat))) else none
+    | none => none
+  else if "r".isPrefixOf l then match readShape rest with
+    | some ds => some (.reshape ds)
+    | none => none
+  else if "e".isPrefixOf l then match readShape rest with
+    | some ds => some (.expand ds)
+    | none => none
+  else if "s".isPrefixOf l then match readInts (words rest) [] with
+    | some [a, first, last, step] => if 0 ≤ a then some (.slice a.toNat first last step) else none
+    | _ => none
+  else none
+
+def readOps : List String → List (View.Op Poly) → Option (List (View.Op Poly))
+  | [], acc => some acc.reverse
+  | l :: ls, acc => match readOp l with
+    | some op => readOps ls (op :: acc)
+    | none => none
+
+def showShape : List Poly → String → String
+  | [], s => s
+  | [d], s => s ++ printTerms d ""
+  | d :: ds, s => showShape ds (s ++ printTerms d "" ++ ";")
+
+def showPerm : List Nat → String → String
+  | [], s => s
+  | j :: js, s => showPerm js (s ++ " " ++ toString j)
+
+def foldOp (most : String) (lines : List String) : String := match most.toInt?, lines with
+  | some most, shape :: ops => match readShape shape, readOps ops [] with
+    | some shape, some ops => match View.fold most shape ops with
+      | none => "ok\nnone"
+      | some (out, r) =>
+        if out.all canonical then
+          let name := match r with
+            | .identity => "identity"
+            | .reshape => "reshape"
+            | .transpose p => "transpose" ++ showPerm p ""
+            | .irreducible => "irreducible"
+          "ok\n" ++ name ++ "\n" ++ showShape out ""
+        else "error: a coefficient is not a 64-bit number"
+    | _, _ => "error: not a chain"
+  | _, _ => "error: not a chain"
+
 def run (request : String) : String :=
   match request.splitOn "\n" with
   | [] => "error: empty request"
@@ -154,7 +320,13 @@ def run (request : String) : String :=
           | some p, some q => polyOp op p q
           | _, _ => "error: not a polynomial"
         | _ => "error: " ++ op ++ " takes two operands"
-      else accumOp op args lines
+      else match args with
+        | [a] =>
+          if op = "trips" then tripsOp a lines
+          else if op = "plan" then planOp (if a = "0" then [] else lines)
+          else if op = "fold" then foldOp a lines
+          else accumOp op args lines
+        | _ => accumOp op args lines
     | _ => "error: no operation"
 
 end Nfcxx.Arith

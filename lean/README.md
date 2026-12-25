@@ -103,7 +103,7 @@ instructions. Not there: three spatial axes, training-mode `BatchNormalization`,
 The last build is a shared library for a host program (onnxsim): the host calls `leanrt_call_string` with the program
 text and gets the gradient lines back (docs/notes/lean-pathb.md, "Library entry").
 
-## `Arith`: symbolic sizes and integer accumulators
+## `Arith`: symbolic sizes, integer accumulators, loops, memory and views
 
 Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved definitions are the ones compiled.
 
@@ -116,8 +116,20 @@ Arithmetic onnxsim runs, proved for all inputs. As with the autograd, the proved
   `noWrap_iff`: the test for wrap-around is true exactly when the wrapping machine is right for every activation. The
   same with padding and with a zero point chosen at run time, and the longest sum that cannot wrap (`maxDepth_u8s8`:
   66311 for uint8 by int8 within ±127).
+- `Arith/Loop.lean`: how many passes an ONNX `Loop` makes, when that can be told without running it. `trips_correct`:
+  if `trips` answers `n`, the loop makes exactly `n` passes in int64 arithmetic that wraps around, whatever the values
+  it could not read are.
+- `Arith/Plan.lean`: places of tensors in one block of memory, largest first into the tightest gap, with reuse in
+  place. For every input: each tensor gets one place (`plan_covers`, `plan_member`), two tensors whose lifetimes meet
+  do not overlap (`plan_apart`) unless one took over the place of the other, which then was read for the last time
+  (`plan_handover`), and all fit in the arena (`arena_bounds`). That the arena is the smallest possible is not claimed,
+  and not so.
+- `Arith/View.lean`: a chain of Reshape, Transpose, Expand, Slice and Identity as one operator. `fold_correct`: for
+  every value of the sizes, if the chain runs, its result has the shape given and, element by element, is what the one
+  operator named (`identity`, `reshape`, `transpose`) makes of the input. `none` and `irreducible` claim nothing about
+  the elements. Every axis that is sliced must have fewer than 2^62 elements.
 - `Arith/Text.lean`: the text requests and answers. Not proved. Nor is that the caller hands over the right numbers
-  (for an accumulator, the sums of the positive and of the negative weights), or anything about floating point: the
+  (for an accumulator, the sums of the positive and of the negative weights; for memory, who reads a tensor last), or anything about floating point: the
   rescaling of an accumulator to its output type is not here.
 
       cd lean && lake build Arith proved_arith

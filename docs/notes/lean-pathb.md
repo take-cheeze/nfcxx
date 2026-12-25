@@ -838,5 +838,11 @@ differentiate, as before.
   only.
 - Not lowered yet, and worked around in the source: `min` and `max` on `Int` (`Int.instMax`), and an `Int` literal of
   more than 62 bits.
+- Passes of a loop, places in memory and chains of views came later the same day (`Loop.lean`, `Plan.lean`,
+  `View.lean`). They found two faults here, both fixed: `l[i]?` and `l[i]!` of a `List` were lowered to the helpers of
+  an `Array`, whose instance wrapper they share (a wrong element or a crash; now `leanrt_list_get_opt`/`_bang` by the
+  `GetElem` instance inside, and any third collection is refused), and `"-9223372036854775808".toInt?` was `none`
+  without GMP.
+- `f` as a bare function value is not lowered for a primitive such as `Int.toNat`: write `fun j => j.toNat`.
 
 Test: `tests/lean-pathb/arith/run.sh`.
