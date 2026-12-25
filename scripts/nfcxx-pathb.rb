@@ -158,7 +158,7 @@ IR_RT = "nfcxx_ir.c".freeze
 PROF_WRAP = "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".freeze
 CHOICES = %w[default pathb gcc].freeze
 # the environment variables the plan reads (the bash's defaults for the linker and the dialect): their values are the facts'
-PLAN_ENV = %w[NFCXX_LD NFCXX_DIALECT NFCXX_BORROWCK NFCXX_BORROWCK_INIT NFCXX_PROOF].freeze
+PLAN_ENV = %w[NFCXX_LD NFCXX_DIALECT NFCXX_BORROWCK NFCXX_BORROWCK_INIT NFCXX_PROOF NFCXX_PREFIX_MAP NFCXX_PATHB_FALLBACK].freeze
 # the -fsanitize= checks the bash implements (its sanitize block; docs/notes/ubsan.md)
 SANITIZE_CHECKS = %w[undefined signed-integer-overflow integer-divide-by-zero shift bounds null unreachable return
                      float-cast-overflow].freeze
@@ -593,7 +593,7 @@ class Plan
     unported("the gcc backend (scripts/nfcxx-gcc-plan.rb)") if @choice == "gcc"
     unported("the gcc backend (--target=: scripts/nfcxx-gcc-plan.rb)") unless
       @choice == "pathb" || @safeptr || default_selected?
-    @default_backend = @choice == "default" && default_selected?
+    @default_backend = @choice == "default" && default_selected? && @facts.env_value("NFCXX_PATHB_FALLBACK") != "none"   # (scripts/nfcxx-backend.rb)
     # each check is named as the bash names it (sanitize=, split on commas; a trailing comma is no check)
     unless @sanitize.to_s.empty?
       checks = @sanitize.split(",", -1)

@@ -100,7 +100,7 @@ def csky_assembler(prefix)
 end
 
 # The parts of tools/qbe-as (a list: the compiled helper has no Dir.glob)
-QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h arm64-encode.h riscv64-encode.h main.cpp parse.cpp macro.cpp x86.cpp arm64.cpp sve.cpp coff.cpp macho.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
+QBE_AS_SOURCES = %w[base.h qbe-as.h x86-encode.h x86-avx512.h arm64-encode.h riscv64-encode.h ../../be/nfcxx_repro.h main.cpp parse.cpp macro.cpp x86.cpp arm64.cpp sve.cpp coff.cpp macho.cpp riscv64.cpp object.cpp dwarf.cpp].freeze
 
 # The path of tools/qbe-as's executable, built first when a source is newer, or nil when it cannot be had (no C++ compiler, a
 # tree that cannot be written). A failed build is not tried again until a source changes (build/qbe-as/qbe-as.failed). It is always
@@ -142,7 +142,7 @@ def own_assembler?(target, asopt, s_path, out, err)
 
   exe = qbe_as_executable
   if exe.nil?
-    die("pathb-cc: tools/qbe-as cannot be built (scripts/qbe-as.rb)") unless as.empty?
+    die("pathb-cc: tools/qbe-as cannot be built (scripts/qbe-as.rb)") unless as.empty? && ENV["NFCXX_PATHB_FALLBACK"] != "none"
     return false
   end
   format = target == "amd64_win" ? "coff" : apple ? "macho" : "elf"
@@ -1165,7 +1165,7 @@ elsif !ENV["NFCXX_GCC"].to_s.empty?
 elsif own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File.join(tmp, "#{n}.as"))
   # done
 else
-  asw = asopt.map { |x| "-Wa,#{x}" }
+  asw = asopt.map { |x| "-Wa,#{x}" } + ENV["NFCXX_PREFIX_MAP"].to_s.split("\n").grep(/\A-f(?:file|debug)-/)
   arch = { "amd64_apple" => %w[-arch x86_64], "arm64_apple" => %w[-arch arm64] }[qbe_target] || []   # (the other Mac's code too)
   run!("cc", *cc32, *arch, "-c", *asw, "-o", out, s_path)
 end

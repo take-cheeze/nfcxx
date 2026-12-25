@@ -37,6 +37,7 @@ Anything not lowered prints an (unsupported KIND NAME) marker, counted by NFCXX_
 
 USING_NAMESPACE_EDG
 
+#include "nfcxx_repro.h"
 #include "nfcxx_be_int.h"
 #include "nfcxx_names.h"
 #include "nfcxx_nested.h"
@@ -9602,6 +9603,7 @@ static void ir_loc_stmt(a_statement_ptr s, int d)
   const char *c;
   if (!ir_loc || s == NULL || s->position.seq == 0) return;
   if (conv_seq_to_file_and_line(s->position.seq, &fname, &full, &line, &at_end) == NULL || fname == NULL) return;
+  fname = nfcxx_map_name(fname, "debug");
   if (ir_loc_file != NULL && strcmp(ir_loc_file, fname) == 0 && ir_loc_line == (unsigned long long)line) return;
   free(ir_loc_file);
   ir_loc_file = strdup(fname);

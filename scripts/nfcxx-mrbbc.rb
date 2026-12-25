@@ -24,7 +24,8 @@ module NfcxxMrbbc
 
   ROOT = File.expand_path("..", __dir__)
 
-  # the first line of a stamp; the second is "digest HEX", every further line one input (repository-relative, or absolute)
+  # the first line of a stamp; the second is "digest HEX root=DIR" (the tree it
+  # was built in, whose paths it holds: no other tree may run it, such as an installed copy), every further line one input (repository-relative, or absolute)
   STAMP_HEADER = "nfcxx-mrbbc-stamp 1"
 
   # inputs of every build that the build does not report itself (setup-mrbbc-scripts.rb adds them to the stamp): the gem
@@ -131,9 +132,9 @@ module NfcxxMrbbc
                stale: [], status: false, script: "pathb-dump.rb"),
     Helper.new(name: "gcc-cc", var: "NFCXX_GCC_CC_BACKEND", build: %w[scripts/gcc-cc.rb], stale: [], status: false,
                script: "gcc-cc.rb"),
-    Helper.new(name: "pathb-ldrt", var: "NFCXX_PATHB_LDRT_BACKEND", build: %w[scripts/pathb-ldrt.rb], stale: [], status: false,
+    Helper.new(name: "pathb-ldrt", var: "NFCXX_PATHB_LDRT_BACKEND", build: %w[scripts/state-dir.rb scripts/pathb-ldrt.rb], stale: [], status: false,
                script: "pathb-ldrt.rb"),
-    Helper.new(name: "ehshim", var: "NFCXX_EHSHIM_BACKEND", build: %w[scripts/ehshim.rb], stale: [], status: false,
+    Helper.new(name: "ehshim", var: "NFCXX_EHSHIM_BACKEND", build: %w[scripts/state-dir.rb scripts/ehshim.rb], stale: [], status: false,
                script: "ehshim.rb"),
     # scripts/pathb-ssa-build, the SSA route of scripts/pathb-cc.rb (the default emitter): the IR through pathb-ssa.rb's
     # converter, the e-graph pass and the QBE emitter, then QBE. Built from its libraries in load order and the script itself.
@@ -227,11 +228,22 @@ module NfcxxMrbbc
     return false unless File.executable?(exe)
     built = File.mtime(exe)
     lines = File.read(stamp_path(exe)).split("\n")
-    return false unless lines[0] == STAMP_HEADER && lines[1].to_s.start_with?("digest ")
+    return false unless lines[0] == STAMP_HEADER && lines[1].to_s.start_with?("digest ") && built_in?(lines[1], root)
     lines.drop(2).all? do |path|
       full = path.start_with?("/") ? path : File.join(root, path)
       File.mtime(full) <= built
     end
+  rescue SystemCallError
+    false
+  end
+
+  # the stamp's second LINE names ROOT (a line without a tree is taken for any)
+  def built_in?(line, root)
+    at = line.index(" root=")
+    return true if at.nil?
+
+    dir = line[(at + 6)..]
+    dir == root || File.realpath(dir) == File.realpath(root)
   rescue SystemCallError
     false
   end
@@ -268,7 +280,7 @@ module NfcxxMrbbc
   # write EXE's stamp (atomically): the digest of SETTINGS and INPUTS, then INPUTS
   def write_stamp(exe, settings, inputs, root = ROOT)
     stamp = stamp_path(exe)
-    File.write("#{stamp}.tmp", [STAMP_HEADER, "digest #{inputs_digest(settings, inputs, root)}", *inputs].join("\n") + "\n")
+    File.write("#{stamp}.tmp", [STAMP_HEADER, "digest #{inputs_digest(settings, inputs, root)} root=#{root}", *inputs].join("\n") + "\n")
     File.rename("#{stamp}.tmp", stamp)
   end
 
@@ -278,8 +290,8 @@ module NfcxxMrbbc
   def up_to_date!(exe, settings, root = ROOT)
     inputs = stamp_inputs(exe)
     return false unless inputs && File.executable?(exe)
-    recorded = File.foreach(stamp_path(exe)).first(2)[1].to_s.chomp.delete_prefix("digest ")
-    return false unless recorded == inputs_digest(settings, inputs, root)
+    line = File.foreach(stamp_path(exe)).first(2)[1].to_s.chomp
+    return false unless built_in?(line, root) && line.split(" ")[1] == inputs_digest(settings, inputs, root)
     now = Time.now
     File.utime(now, now, exe) unless stamp_fresh?(exe, root)
     true

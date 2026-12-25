@@ -637,6 +637,8 @@ edit.call("lower_c99.c", [
   end,
   ["  real_part->next = imag_part;\n\n  pair = ", "  nfcxx_cint_constant_parts(fkind, constant, real_part, imag_part);\n  real_part->next = imag_part;\n\n  pair = ", 1]])
 RB
+# 1d. The dates and file names of reproducible output (be/nfcxx_repro.h), on top of the edits above
+ruby "$root/scripts/edg-repro.rb" "$src/src" "$tree/src"
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.
 cat > "$tree/cmake/macro-conf/nfcxx-pathb/base.cmakedef" <<'CFG'

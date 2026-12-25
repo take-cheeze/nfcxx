@@ -40,6 +40,23 @@ module HostSys
     path
   end
 
+  # NFCXX_FILE_SPELLING (be/nfcxx_repro.h): the front end gets real paths, and __FILE__ has the names as the command line gave
+  # them, as with gcc: a source and what it includes from beside it, and a header of an include directory (-I, -isystem).
+  def file_spelling(files, dirs)
+    pairs = files.map { |f| [real_name(f), f] }
+    pairs.concat(files.map { |f| ["#{File.dirname(real_name(f))}/", f.include?("/") ? "#{f.rpartition("/")[0]}/" : ""] })
+    dirs.each do |d|
+      given = d.end_with?("/") ? d : "#{d}/"
+      pairs.push(["#{abs_path(d)}/", given], ["#{real_name(d)}/", given])
+    end
+    pairs.reject { |pair| pair.any? { |name| name.include?("\t") || name.include?("\n") } }.map { |pair| pair.join("\t") }.uniq.join("\n")
+  end
+
+  # the path the front end gets for a file: resolved, or for a missing file its directory's resolved path
+  def real_name(path)
+    File.exist?(path) ? File.realpath(path) : abs_path(path)
+  end
+
   # the host C++ compiler (NFCXX_CXX, default g++)
   def cxx
     ENV["NFCXX_CXX"].to_s.empty? ? $host_sys_cxx : ENV["NFCXX_CXX"]
