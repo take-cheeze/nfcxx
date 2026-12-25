@@ -754,10 +754,11 @@ struct X64Sel : Sel {
 std::unique_ptr<Sel> x64_sel(Module &m, Fn &f, Pool &pool) { return std::make_unique<X64Sel>(m, f, pool); }
 
 MFn select(Module &m, Fn &f, Pool &pool) {
-  std::unique_ptr<Sel> s = m.opt.arch == A64 ? a64_sel(m, f, pool) : m.opt.arch == R64 ? r64_sel(m, f, pool) : m.opt.arch == CK ? csky_sel(m, f, pool) : x64_sel(m, f, pool);
+  std::unique_ptr<Sel> s = m.opt.arch == A64 ? a64_sel(m, f, pool) : m.opt.arch == R64 ? r64_sel(m, f, pool) : m.opt.arch == CK ? csky_sel(m, f, pool) : m.opt.arch == MP ? mips_sel(m, f, pool) : x64_sel(m, f, pool);
   s->run();
   if (s->mf.mc->arch == R64 && std::find(s->mf.cls.begin(), s->mf.cls.end(), X) != s->mf.cls.end()) s->mf.mc = &Mr64v, s->mf.vector = true;
   if (s->mf.mc->arch == CK && s->mf.dynamic) s->mf.mc = &Mcskyfp;
+  if (s->mf.mc->arch == MP && s->mf.dynamic) s->mf.mc = &Mmipsfp;
   s->mf.locals = s->mf.objs.size();
   return std::move(s->mf);
 }

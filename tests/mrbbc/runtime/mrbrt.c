@@ -7,6 +7,11 @@
 #include <poll.h>
 #include <unistd.h>
 #endif
+#if !(defined(__unix__) || defined(__APPLE__)) && defined(__has_include)
+#if __has_include(<unistd.h>) /* isatty, for the host's files: a newlib that is no __unix__ (a bare board, the PSP) has it there */
+#include <unistd.h>
+#endif
+#endif
 
 /* The reference counts (MRBBC_RC_COUNTING: MRBBC_RC or MRBBC_RC_VERIFY, the word layouts: value 8 or 4). Array item stores go
  * through rc_set_item, which keeps each heap item's count. The verifier (MRBBC_RC_VERIFY) checks at a collection every counted

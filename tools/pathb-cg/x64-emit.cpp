@@ -1025,7 +1025,7 @@ void emit(const Module &m, MFn &f, std::string &out, int &labels, std::vector<st
   int64_t all = f.outsize;   // (an offset has 32 bits)
   for (const FrameObj &x : f.objs) all += x.size + x.align;
   if (all > 0x7fff0000) throw Error{"a frame of 2 GB or more"};
-  (f.mc->arch == A64 ? a64_emit : f.mc->arch == R64 ? r64_emit : f.mc->arch == CK ? csky_emit : x64_emit)(m, f, out, labels, refs);
+  (f.mc->arch == A64 ? a64_emit : f.mc->arch == R64 ? r64_emit : f.mc->arch == CK ? csky_emit : f.mc->arch == MP ? mips_emit : x64_emit)(m, f, out, labels, refs);
   labels += (int)f.blk.size();
 }
 

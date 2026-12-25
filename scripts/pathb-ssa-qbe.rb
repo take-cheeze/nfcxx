@@ -194,7 +194,7 @@ module Qbe
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
-    attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
+    attr_accessor :ptr32, :csky, :mips, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
     attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
     attr_accessor :dbg_files
   end
@@ -216,6 +216,10 @@ module Qbe
   # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, docs/il/i386.txt.
   self.ptr32 = false
   self.csky = false      # the 32-bit C-SKY target (--target=csky)
+  self.mips = false      # the PSP's Allegrex (--target=mips_psp): as csky, but a long long and a double are aligned on 8
+  # csky and mips_psp: a 32-bit target of tools/pathb-cg that traps an access off its alignment, and has exception tables, jump tables
+  # and emulated thread-local storage
+  def self.strict = csky || mips
   self.hardfp = false    # csky_fpu: an FPU that computes single precision only
   self.regparm3 = false   # the 32-bit target passes the first three word arguments in registers (-mregparm=3)
   # --asan (NFCXX_PATHB_ASAN=1, docs/notes/asan-plan.md): a call of libasan's check before each access through a computed address.
@@ -1192,7 +1196,7 @@ module Qbe
         a = 16 if rank && rank[i] > 0
         # csky: QBE moves an aggregate (a by-value argument or result) in halfwords and words, which trap off their
         # alignment: every object of the frame is at least word aligned
-        a = 4 if Qbe.csky && a < 4
+        a = 4 if Qbe.strict && a < 4
         # csky aligns long long and double on 4 (gcc's BIGGEST_ALIGNMENT), and its frames are only word aligned: an 8 would
         # make every such slot a dynamic allocation
         a = 4 if Qbe.csky && a == 8
@@ -1465,7 +1469,10 @@ end
         # (offset BASE BYTES) has its byte count as a literal; (index BASE N SCALE) an operand that must have folded to a const
         # (an inlined parameter: `&((const char *)boot_cpu_data.x86_capability)[bit >> 3]` is an offset and then an index).
         if head(rv) == "offset"
-          step = rv[2]
+          return nil if rv[2].is_a?(String) && rv[2].start_with?("%")
+          return nil if rv[2].is_a?(Array) && head(rv[2]) != "const"
+
+          step = rv[2].is_a?(Array) ? rv[2][2] : rv[2]
         else
           return nil unless head(rv[2]) == "const"
 
@@ -1530,6 +1537,7 @@ end
       # startup_gdt_descr (.init.data) would be in .text.
       fsec = @form.drop(2).find { |p| p.is_a?(Array) && head(p) == "section" }
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
+      raise QbeUnsupported, "an asm block on mips_psp" if Qbe.mips
       name, text = Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
       (@link[:asm_texts] ||= {})[name] ||= text
       # The operand block: a cell for each operand, of the machine's word (8 bytes; 4 on the 32-bit targets, where an operand of
@@ -1658,7 +1666,7 @@ end
       @form.drop(2).each do |p|
         next unless p.is_a?(Array)
         # QBE's i386 target writes no exception tables (no CFI either): an exception would reach std::terminate
-        if Qbe.ptr32 && !Qbe.csky && %w[eh-types eh-noexcept eh-spec].include?(head(p))
+        if Qbe.ptr32 && !Qbe.strict && %w[eh-types eh-noexcept eh-spec].include?(head(p))
           raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)"
         end
 
@@ -1913,14 +1921,14 @@ end
       # Dense: a jump table (QBE's jtab), GCC's rule of 8 table entries per case label, from five labels up (docs/notes/
       # pathb-switch.md). 32-bit operands only: the index is the operand less the lowest value, a 32-bit value.
       span = ranges.empty? ? 0 : ranges[-1][1] - ranges[0][0] + 1
-      if Qbe.jtab && (!Qbe.ptr32 || Qbe.csky) && cls == "w" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+      if Qbe.jtab && (!Qbe.ptr32 || Qbe.strict) && cls == "w" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
         switch_jtab_lines(operand, ranges, tree_default)
         return
       end
       # A 64-bit operand (the `goto *p` of a computed-goto interpreter: the label id as a pointer-sized integer) is the same
       # table behind one range test in 64 bits: x - lo below the span, then the low 32 bits index the table. Without it the
       # dispatch of erts's emulator loop (about 500 labels) was a tree of ten compares per instruction.
-      if Qbe.jtab && (!Qbe.ptr32 || Qbe.csky) && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+      if Qbe.jtab && (!Qbe.ptr32 || Qbe.strict) && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
         switch_jtab_lines(operand, ranges, tree_default, true)
         return
       end
@@ -2186,7 +2194,7 @@ end
           end
           # A weak undefined object is loaded through the GOT in the existing emitter; that is not modelled here.
           # A weak undefined object is read through the GOT (`copy extern`), so an absent definition reads as null.
-          raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32 && !Qbe.csky
+          raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32 && !Qbe.strict
           if info[:thread] && Qbe.win64
             return @tls_cache[x.raw] if @tls_cache.key?(x.raw)
 
@@ -2278,7 +2286,7 @@ end
       when "eh-unwind" then @lines << "  ehunwind #{item[1] == "0" ? "0" : "@#{block_label(item[1])}"}"
       when "prof-unwind" then @lines << "  ehunwind @#{PROF_PAD}"
       when "eh-pad"
-        raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)" if Qbe.ptr32 && !Qbe.csky
+        raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)" if Qbe.ptr32 && !Qbe.strict
         @lines << "  ehpad #{item[1]}#{item[2..].map { |t| " #{t}" }.join}"
       # the pad's own dynamic exception specification (ehspecpad: its chain ends with this list's filter), in its own block
       when "eh-spec-pad" then @lines << "  ehspecpad @#{block_label(@cur)} #{item[1]}#{item[2..].map { |t| " #{t}" }.join}"
@@ -2309,11 +2317,11 @@ end
         dst = op(item[2])
         n = Qbe.int_lit(item[1])
         # csky: QBE cannot see that a blit's pointers are aligned and copies bytes; the IR says they are
-        if Qbe.csky && item[4] && Qbe.int_lit(item[4]) >= 4 && n % 4 == 0 && n <= 32
+        if Qbe.strict && item[4] && Qbe.int_lit(item[4]) >= 4 && n % 4 == 0 && n <= 32
           word_copy_lines(src, dst, n)
           return
         # csky: a packed aggregate's words are not where a load may read them
-        elsif Qbe.csky && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
+        elsif Qbe.strict && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
           # byte by byte (QBE turns a short memmove of a known length back into word moves); every byte is read
           # before one is written, as a blit does
           if n <= 64
@@ -2406,7 +2414,7 @@ end
           # Keeping the address local lets QBE share result slots across calls.
           if sret.size.to_i <= 4096
             # csky: words, where both are word aligned (see "copy")
-            if Qbe.csky && sret.align >= 4 && sret.size % 4 == 0 && sret.size <= 32
+            if Qbe.strict && sret.align >= 4 && sret.size % 4 == 0 && sret.size <= 32
               word_copy_lines(t, dest, sret.size)
             else
               copy_lines(t, dest, sret.size)
@@ -2705,6 +2713,9 @@ end
       when "unaligned-ptr" then @lines << "  #{dst} =#{Qbe.kp} copy #{op(rv[2])}"
       when "bfload", "bfload.v" then bfload_lines(dst, rv)
       when "offset"
+        # (mrbbc's lowering has byte counts that are operands: an index of bytes)
+        return index_lines(dst, ["index", rv[1], rv[2], "1"]) if rv[2].is_a?(Array) || (rv[2].is_a?(String) && rv[2].start_with?("%"))
+
         base = op(rv[1])
         if Qbe.safe
           sum = fresh
@@ -3912,7 +3923,7 @@ end
     # csky and x86-64: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
     # operand, or nil when C is no such call.
     def small_memcpy(c)
-      return nil unless (Qbe.csky || (!Qbe.ptr32 && !Qbe.aarch64)) && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
+      return nil unless (Qbe.strict || (!Qbe.ptr32 && !Qbe.aarch64)) && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
       return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= 16
 
       src = op(c[4])

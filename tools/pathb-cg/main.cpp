@@ -36,7 +36,7 @@ bool writeall(int fd, const std::string &s) {
   return true;
 }
 
-constexpr const char *targets[] = {"amd64_sysv", "amd64_apple", "amd64_win", "i386", "i386_regparm3", "arm64", "arm64_apple", "rv64", "csky", "csky_fpu"};
+constexpr const char *targets[] = {"amd64_sysv", "amd64_apple", "amd64_win", "i386", "i386_regparm3", "arm64", "arm64_apple", "rv64", "csky", "csky_fpu", "mips_psp"};
 
 // QBE's name for this host, the target without -t.
 const char *host_target() {
@@ -74,7 +74,8 @@ bool target(const std::string &t, Options &o) {
   bool known = false;
   for (const char *x : targets) known = known || t == x;
   o.apple = t == "arm64_apple" || t == "amd64_apple";
-  o.arch = t == "arm64" || t == "arm64_apple" ? A64 : t == "rv64" ? R64 : t.compare(0, 4, "csky") == 0 ? CK : X64;
+  o.mips = t == "mips_psp";
+  o.arch = t == "arm64" || t == "arm64_apple" ? A64 : t == "rv64" ? R64 : t.compare(0, 4, "csky") == 0 ? CK : o.mips ? MP : X64;
   o.win = t == "amd64_win";
   o.regparm = t == "i386_regparm3";
   o.ia32 = t == "i386" || o.regparm;
@@ -145,7 +146,7 @@ int main(int argc, char **argv) {
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
   if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
-  if (m.opt.csky) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
+  if (m.opt.csky || m.opt.mips) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
   if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
   std::string in;
   if (files.empty()) files.push_back({"-", 0});
@@ -170,7 +171,7 @@ int main(int argc, char **argv) {
       build_cfg(f);
       make_ssa(f);
       promote(f, m.opt.ptr());
-      if (m.opt.csky) soften(m, f);
+      if (m.opt.csky || m.opt.mips) soften(m, f);
       if (m.opt.words()) split_longs(m, f);
       optimize(m, f);
       MFn mf = select(m, f, pool);

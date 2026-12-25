@@ -1,6 +1,6 @@
-# Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
+# Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64, C-SKY and the PSP
 
-`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
+`tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well), bare-metal C-SKY and the PSP's Allegrex ([pathb-psp.md](pathb-psp.md)). `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile. `tools/pathb-jit` has its sources built in, to compile in process ([pathb-jit.md](pathb-jit.md)).
 
 It took the place of [QBE](https://c9x.me/compile/), whose fork `take-cheeze/qbe` was the submodule `3rd/qbe`: that, `scripts/setup-qbe.sh`,
@@ -17,7 +17,7 @@ It reads QBE's IL and writes assembly text, as QBE does, so nothing around it ch
 work on the text, `tools/qbe-as`. The data is written as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu`, unless `--qbe=` or `NFCXX_QBE` names another executable with its command line (an older pathb-cg, to compare).
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky`, `csky_fpu` and `mips_psp`, unless `--qbe=` or `NFCXX_QBE` names another executable with its command line (an older pathb-cg, to compare).
 The assembly cache of the Rust route ([mrustc-speed.md](mrustc-speed.md), "The assembly cache") cuts its output into functions.
 
 ## What it takes
@@ -173,6 +173,12 @@ general registers all the same. [pathb-csky.md](pathb-csky.md) is about the targ
 
 `cross.sh csky` and `cross.sh csky_fpu` need `CSKY_CC` and `CSKY_QEMU`; `tests/csky/run.sh` runs whole programs. The code and tables
 of 49 of the cases in `tests/c` and `tests/cases` with `-Os`: 51,698 bytes, 62,426 with QBE.
+
+## The PSP
+
+`mips_psp` is the Allegrex under `psp-gcc`'s EABI: [pathb-psp.md](pathb-psp.md) has the calling convention, the code generator's part
+(`mips-isel.cpp`, `mips-emit.cpp`; `soften` and `split_longs` as for C-SKY, with floats of single precision in the FPU's registers) and
+the tests.
 
 ## arm64
 
@@ -345,7 +351,7 @@ The random loops (`loops.rb`) run with four kinds of bodies, with and without `-
 that show each rounding, bodies with several sizes, branches and steps (`mixed`), and straight-line groups over arrays that overlap (`straight`). `cases/vec-edge.ssa`
 has arrays next to pages without access, or that are only read, and indices that wrap.
 
-`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. `cross.sh rv64` has the random loops too, with registers of 128 and 256 bits.
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky`, `cross.sh csky_fpu` and `cross.sh mips_psp` do the same for those, on such a machine or with a cross compiler and an emulator (qemu; the PSP's is PPSSPP). `cross.sh rv64` has the random loops too, with registers of 128 and 256 bits.
 
 Any suite can be run with it: `NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
