@@ -1,9 +1,10 @@
-/* qbesljit on AArch64 Linux, AAPCS64 (qbesljit-arch.h; docs/notes/qbe-mir.md, "Targets", "AArch64"): calls and
+/* qbesljit on AArch64, Linux (AAPCS64) and macOS (Apple's variant of it) (qbesljit-arch.h; docs/notes/qbe-mir.md, "Targets", "AArch64"): calls and
    parameters classified as AAPCS64 (QBE's arm64/abi.c) says, the raw instructions that load and store the argument
    registers (ldr/str from the frame) and call through x16, the prologue sljit writes (stp x29, x30 with sp lowered,
    or sub sp, then stp/str of the saved x and d registers, mov x29, sp), the tier-up stub (ldr x16; br x16) and
    tierhot with the vector scratch registers kept. A variadic function stays MIR's (its va_list is AAPCS64's
-   structure, which vaarg does not read); a variadic call is as a named one (Linux). */
+   structure, or Apple's pointer, which vaarg does not read); a variadic call is as a named one on Linux, and has its
+   variadic arguments on the stack on macOS. */
 
 #include <stdint.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include "mir-gen.h"
 #include "il.h"
 #include "qbesljit-arch.h"
+#include "qbemir-os.h"
 
 /* argument register index: 0..7 x0..x7, 8 x8 (the hidden result pointer), 9..16 v0..v7 */
 const int qsl_hidreg = 8;
@@ -41,12 +43,33 @@ const int qsl_abi = 1, qsl_nint = 9, qsl_nfp = 8, qsl_valist = 0, qsl_vafn = 0;
    x<n> or v<n> while they last, then 8 bytes of the stack. An aggregate: in memory (over 16 bytes, dark) by reference,
    its copy's address as an x scalar; an HFA in as many v registers when they are left, else all of it on the stack
    (and no v register after it); another in one or two x registers (an even pair when 16-aligned) when they are left,
-   else on the stack (and no x register after it). The hidden result pointer is x8, apart. */
+   else on the stack (and no x register after it). The hidden result pointer is x8, apart.
+   Apple: a named argument on the stack takes its own size there, at its own alignment, not 8 bytes (an HFA its
+   members'); the variadic ones are all on the stack, 8 bytes each. */
+#ifdef __APPLE__
+enum { APPLE = 1 };
+#else
+enum { APPLE = 0 };
+#endif
+
+/* the bytes of a named scalar argument on Apple's stack */
+static int
+scalarsize(int op, int k)
+{
+	switch (op) {
+	case Oargsb: case Oargub: return 1;
+	case Oargsh: case Oarguh: return 2;
+	}
+	return k == Kw || k == Ks ? 4 : 8;
+}
+
 void
 qsl_classify(Ins *a0, Ins *a1, int retmem, Loc *loc, sljit_sw *stk, int *nfp, int *va, int *ngp, sljit_sw *stkused)
 {
 	int gp = 0, fp = 0;
 	sljit_sw off = 0;
+
+	int var = 0;   /* Apple's variadic arguments, from here on */
 
 	(void)retmem;
 	*va = 0;
@@ -58,6 +81,11 @@ qsl_classify(Ins *a0, Ins *a1, int retmem, Loc *loc, sljit_sw *stk, int *nfp, in
 		case Oargv:
 			*va = 1;
 			l->stk = -1;
+			if (APPLE) {
+				var = 1;
+				gp = fp = 8;
+				off = (off + 7) & -8;
+			}
 			continue;
 		case Oarge:   /* (through this thread's env cell) */
 			l->stk = -1;
@@ -89,8 +117,13 @@ qsl_classify(Ins *a0, Ins *a1, int retmem, Loc *loc, sljit_sw *stk, int *nfp, in
 				gp = 8;
 			}
 			l->stk = 1;
-			if (l->align >= 16)
-				off = (off + 15) & -16;
+			if (APPLE && !var && (l->cls[0] == Ks || l->cls[0] == Kd)) {
+				sljit_sw el = l->cls[0] == Ks ? 4 : 8;
+				l->off = off = (off + el - 1) & -el;
+				off += (sljit_sw)l->size;
+				continue;
+			}
+			off = l->align >= 16 ? (off + 15) & -16 : (off + 7) & -8;
 			l->off = off;
 			off += (sljit_sw)((l->size + 7) & -8);
 			continue;
@@ -105,9 +138,12 @@ qsl_classify(Ins *a0, Ins *a1, int retmem, Loc *loc, sljit_sw *stk, int *nfp, in
 		else if (k != Ks && k != Kd && gp < 8)
 			l->reg[0] = gp++;
 		else {
+			sljit_sw n = APPLE && !var && !l->byref ? scalarsize(op, k) : 8;
 			l->stk = 1;
-			l->off = off;
-			off += 8;
+			if (!l->byref)
+				l->size = (uint64_t)n;
+			l->off = off = (off + n - 1) & -n;
+			off += n;
 		}
 	}
 	*stk = (off + 15) & -16;
@@ -295,10 +331,8 @@ void qbesljit_tierhot(void *);
 void qbesljit_hotsave(void *);
 __asm__(".text\n"
         ".p2align 2\n"
-        ".globl qbesljit_hotsave\n"
-        ".hidden qbesljit_hotsave\n"
-        ".type qbesljit_hotsave, %function\n"
-        "qbesljit_hotsave:\n"
+        QOS_HIDDEN("qbesljit_hotsave") QOS_FUNC("qbesljit_hotsave")
+        QOS_ASM("qbesljit_hotsave") ":\n"
         ".cfi_startproc\n"
         "stp x29, x30, [sp, -400]!\n"
         ".cfi_def_cfa_offset 400\n"
@@ -308,7 +342,7 @@ __asm__(".text\n"
         "stp q0, q1, [sp, 16]\n stp q2, q3, [sp, 48]\n stp q4, q5, [sp, 80]\n stp q6, q7, [sp, 112]\n"
         "stp q16, q17, [sp, 144]\n stp q18, q19, [sp, 176]\n stp q20, q21, [sp, 208]\n stp q22, q23, [sp, 240]\n"
         "stp q24, q25, [sp, 272]\n stp q26, q27, [sp, 304]\n stp q28, q29, [sp, 336]\n stp q30, q31, [sp, 368]\n"
-        "bl qbesljit_tierhot\n"
+        "bl " QOS_ASM("qbesljit_tierhot") "\n"
         "ldp q0, q1, [sp, 16]\n ldp q2, q3, [sp, 48]\n ldp q4, q5, [sp, 80]\n ldp q6, q7, [sp, 112]\n"
         "ldp q16, q17, [sp, 144]\n ldp q18, q19, [sp, 176]\n ldp q20, q21, [sp, 208]\n ldp q22, q23, [sp, 240]\n"
         "ldp q24, q25, [sp, 272]\n ldp q26, q27, [sp, 304]\n ldp q28, q29, [sp, 336]\n ldp q30, q31, [sp, 368]\n"
@@ -318,7 +352,7 @@ __asm__(".text\n"
         ".cfi_def_cfa_offset 0\n"
         "ret\n"
         ".cfi_endproc\n"
-        ".size qbesljit_hotsave, .-qbesljit_hotsave\n");
+        QOS_SIZE("qbesljit_hotsave"));
 
 void *
 qsl_hotcall(void)
@@ -329,11 +363,14 @@ qsl_hotcall(void)
 /* ---- exceptions ----
    this thread's flag of a landed exception at tpidr_el0 + off (initial-exec TLS: off positive, past the TCB). The
    load takes any 32-bit offset in two 16-bit halves, so that the code cache can put another process's in (qsl_tpset):
-   mrs x0, tpidr_el0; movz x17, lo; movk x17, hi, lsl 16; ldr x0, [x0, x17] */
+   mrs x0, tpidr_el0; movz x17, lo; movk x17, hi, lsl 16; ldr x0, [x0, x17]
+   None on macOS: a library's thread-local data is in a block of its own for each thread, at no fixed offset. */
 int
 qsl_tpoff(void *addr, int32_t *off)
 {
 	uintptr_t tp;
+	if (APPLE)
+		return 0;
 	__asm__("mrs %0, tpidr_el0" : "=r"(tp));
 	intptr_t o = (intptr_t)((uintptr_t)addr - tp);
 	if (o <= 0 || o != (int32_t)o)

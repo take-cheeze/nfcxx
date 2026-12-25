@@ -62,12 +62,10 @@
 #include "mir-gen.h"
 #include "qbesljit.h"
 #include "qbemir-elf.h"
+#include "qbemir-os.h"
 /* after sljit and MIR (its macros) */
 #include "il.h"
 #include "qbesljit-arch.h"
-
-extern void __register_frame(void *);
-extern void __deregister_frame(void *);
 
 /* a symbol the code refers to: a constant (an address; a thread-local symbol's offset in the block when tls) or a
    rewritable call, patched by qbesljit_link; or a typeinfo of the LSDA (tyid > 0), only bound; or (hot, not bound)
@@ -174,7 +172,7 @@ fnfree(SFn *f)
 	if (f->dyn && f->frame)
 		dynunreg(f);
 	if (f->frame) {
-		__deregister_frame(f->frame);
+		qos_delframes(f->frame);
 		free(f->frame);
 	}
 	if (f->code && f->put)
@@ -260,8 +258,10 @@ stubnew(QbeSljit *s, void *to)
 	p = s->stubs;
 	s->stubs += STUBSTEP;
 	s->nstubs--;
+	qos_codewrite(1);
 	qsl_stubinit(p);
 	memcpy(p + qsl_stubto, &to, 8);
+	qos_codewrite(0);
 	__builtin___clear_cache((char *)p, (char *)p + qsl_stubsize);
 	return p;
 }
@@ -276,11 +276,20 @@ isstub(QbeSljit *s, sljit_uw v)
 	return 0;
 }
 
+/* redirect a stub: other threads may be running it */
+static void
+stubset(unsigned char *stub, void *to)
+{
+	qos_codewrite(1);
+	__atomic_store_n((void **)(stub + qsl_stubto), to, __ATOMIC_RELEASE);
+	qos_codewrite(0);
+}
+
 void
 qbesljit_retarget(QbeSljit *s, void *entry, void *code)
 {
 	if (code && isstub(s, (sljit_uw)(uintptr_t)entry))
-		__atomic_store_n((void **)((unsigned char *)entry + qsl_stubto), code, __ATOMIC_RELEASE);
+		stubset(entry, code);
 }
 
 static void
@@ -293,7 +302,7 @@ tierhot(SHot *h)
 		return;
 	to = h->s->hot(h->s->hotarg, h->stub);
 	if (to)
-		__atomic_store_n((void **)(h->stub + qsl_stubto), to, __ATOMIC_RELEASE);
+		stubset(h->stub, to);
 	__atomic_store_n(&h->done, 1, __ATOMIC_RELEASE);
 }
 
@@ -2137,7 +2146,13 @@ abicall(Ins *i, Ins *a0, Ins *a1)
 				sljit_emit_op1(C, op, SLJIT_R0, 0, s.a, s.w);
 				s = (Opd){SLJIT_R0, 0};
 			}
-			sljit_emit_op1(C, a->cls == Kl ? SLJIT_MOV : SLJIT_MOV32, SLJIT_MEM1(SLJIT_SP), at, s.a, s.w);
+			op = l->stk && l->size == 1 ? SLJIT_MOV_U8 : l->stk && l->size == 2 ? SLJIT_MOV_U16
+			     : a->cls == Kl ? SLJIT_MOV : SLJIT_MOV32;
+			if (op != SLJIT_MOV && op != SLJIT_MOV32 && s.a != SLJIT_R0) {   /* (a store of part of a register) */
+				sljit_emit_op1(C, movop(a->cls), SLJIT_R0, 0, s.a, s.w);
+				s = (Opd){SLJIT_R0, 0};
+			}
+			sljit_emit_op1(C, op, SLJIT_MEM1(SLJIT_SP), at, s.a, s.w);
 		}
 	}
 	for (Ins *a = a0; a < a1; a++)
@@ -3278,7 +3293,7 @@ qbesljit_fn(QbeSljit *s, Fn *f)
 		sljit_set_const(frcfaat, SLJIT_MOV, (sljit_sw)g.cfa, sf.xoff);
 	if (!sf.eh) {   /* (with exception tables: in qbesljit_link, when the typeinfos have addresses) */
 		sf.frame = frame(sf.code, sf.len, &g, dynreg(&sf, 0), 0);
-		__register_frame(sf.frame);
+		qos_addframes(sf.frame);
 	}
 	sf.name = plainname(f->name);
 	s->fn = realloc(s->fn, (s->nfn + 1) * sizeof *s->fn);
@@ -3343,7 +3358,7 @@ ehlink(SFn *f)
 	memset(&g, 0, sizeof g);
 	qsl_prologue(f->code, f->len, &g);
 	f->frame = frame(f->code, f->len, &g, dynreg(f, e->pers), e->lsda);
-	__register_frame(f->frame);
+	qos_addframes(f->frame);
 }
 
 void
@@ -3562,7 +3577,9 @@ qbesljit_put(QbeSljit *s, const QslFn *f)
 	sf.put = 1;
 	sf.dyn = f->dyn;
 	sf.dynoff = (sljit_sw)f->dynoff;
+	qos_codewrite(1);
 	memcpy(sf.code, f->code, f->len);
+	qos_codewrite(0);
 	sf.len = f->len;
 	sf.name = xalloc(strlen(f->name) + 1);
 	strcpy(sf.name, f->name);
@@ -3638,7 +3655,9 @@ qbesljit_putlink(QbeSljit *s, size_t n, const uint64_t *val)
 		case QSL_DYNALLOC: v = (sljit_uw)SLJIT_FUNC_ADDR(dynalloc); break;
 		case QSL_DYNFREE: v = (sljit_uw)SLJIT_FUNC_ADDR(dynfree); break;
 		case QSL_EHTLS:
+			qos_codewrite(1);
 			qsl_tpset((unsigned char *)x->at, ehtlsoff);
+			qos_codewrite(0);
 			continue;
 		}
 		if (x->tyid) {
@@ -3666,7 +3685,7 @@ qbesljit_putlink(QbeSljit *s, size_t n, const uint64_t *val)
 		f->frame = frame(f->code, f->len, &g, dynreg(f, 0), 0);
 	free(ty);
 	SLJIT_CACHE_FLUSH((char *)f->code, (char *)f->code + f->len);
-	__register_frame(f->frame);
+	qos_addframes(f->frame);
 	f->bound = f->linked = 1;
 }
 

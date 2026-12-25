@@ -4,7 +4,13 @@
 // allocs' personality and its exception tables from the file).
 #include <cstdio>
 #include <fstream>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+static size_t inuse() { return mstats().bytes_used; }
+#else
 #include <malloc.h>
+static size_t inuse() { return mallinfo2().uordblks; }
+#endif
 #include <sstream>
 #include <string>
 #include "qbemir.h"
@@ -53,7 +59,7 @@ int main(int argc, char **argv)
 	auto dynloop = (long (*)(long, long))qbemir_sym(q, "dynloop");
 	long r1 = dynloop(10, 1);   // (45 + 1) * 2 + 1
 	int dcaught = 0;
-	size_t used0 = mallinfo2().uordblks;
+	size_t used0 = inuse();
 	for (int n = 0; n < 1000; n++) {
 		r1 += dynloop(10, 1) - 93;
 		try {
@@ -62,7 +68,7 @@ int main(int argc, char **argv)
 			dcaught += e == 145 + n;
 		}
 	}
-	long grew = (long)(mallinfo2().uordblks - used0);
+	long grew = (long)(inuse() - used0);
 	if (cache && qbemir_cache_save(q))
 		return 4;
 	printf("sljit %zu, MIR %zu; result %ld; caught %d of 1000; dynamic allocs %ld, caught %d of 1000, malloc grew %ld%s\n",

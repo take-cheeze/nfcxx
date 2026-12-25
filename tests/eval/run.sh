@@ -26,7 +26,7 @@ for be in $backends; do
   fi
   routes=so
   if [ "$be" = pathb ]; then
-    if [ -f build/qbe-mir/libqbemir.so ] && [ "$(uname -m)" = x86_64 ]; then routes="so qbemir"
+    if [ -f build/qbe-mir/libqbemir.so ] && { [ "$(uname -m)" = x86_64 ] || [ "$(uname -m)" = aarch64 ] || [ "$(uname -m)" = arm64 ]; }; then routes="so qbemir"
     else echo "skip $be eval (qbemir route): no build/qbe-mir/libqbemir.so (scripts/setup-qbe-mir.sh)"; fi
   fi
   # The host and the library are separate translation units (both use std::string), linked together; then

@@ -8,7 +8,7 @@
 
    - Assembly text in process: Path B turns an inline asm statement into a call of an out-of-line helper written as
      assembly (docs/notes/inline-asm.md), which reaches the IL as `# pathb-text BASE64` comments. MIR cannot read
-     assembly, so the text is assembled by the system's (cc -c, the object kept in the code cache's directory when there
+     assembly, so the text is assembled (qbemir-asm.c: tools/qbe-as, or cc -c, the object kept in the code cache's directory when there
      is one) and the relocatable object loaded here: its sections copied into memory, its symbols resolved through
      qbemir's resolver (so a helper may name the IL's own data and functions), its relocations applied. */
 
@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "qbemir-elf.h"
+#include "qbemir-os.h"
 
 /* ---- GDB's JIT interface ---- */
 
@@ -467,158 +468,12 @@ struct AsmObj {
 	unsigned char *ehf;   /* its .eh_frame, registered with the unwinder (__register_frame) */
 };
 
-extern void __register_frame(void *);
-extern void __deregister_frame(void *);
-
-static void
-seterr(char *err, size_t nerr, const char *fmt, ...)
-{
-	va_list ap;
-	va_start(ap, fmt);
-	vsnprintf(err, nerr, fmt, ap);
-	va_end(ap);
-}
-
-static unsigned char *
-readall(const char *path, size_t *n)
-{
-	FILE *f = fopen(path, "rb");
-	unsigned char *b = 0;
-	long sz = 0;
-
-	if (!f)
-		return 0;
-	if (fseek(f, 0, SEEK_END) == 0 && (sz = ftell(f)) > 0 && fseek(f, 0, SEEK_SET) == 0 && (b = malloc(sz))
-	    && fread(b, 1, sz, f) != (size_t)sz) {
-		free(b);
-		b = 0;
-	}
-	if (b)
-		*n = (size_t)sz;
-	fclose(f);
-	return b;
-}
-
-/* The text's object from tools/qbe-as, in process, or 0: the caller runs cc. QBEMIR_AS=gas turns it off. The library is
-   its own shared object, loaded when there is asm to assemble, so that hosts link no C++ (QBEMIR_AS_LIB: where
-   scripts/setup-qbe-mir.sh put it; not on a target it does not assemble for). */
-#ifdef QBEMIR_AS_LIB
-#include "../qbe-as/libqbe-as.h"
-
-static QbeAsObject ownas;
-
-static void
-ownas_open(void)
-{
-	const char *as = getenv("QBEMIR_AS");
-	void *h;
-
-	if (as && strcmp(as, "gas") == 0)
-		return;
-	if ((h = dlopen(QBEMIR_AS_LIB, RTLD_NOW | RTLD_LOCAL)))
-		ownas = (QbeAsObject)dlsym(h, "qbe_as_object");
-}
-
-static unsigned char *
-own_assemble(const char *text, size_t len, size_t *n)
-{
-	static pthread_once_t once = PTHREAD_ONCE_INIT;
-	const char *dbg = getenv("QBEMIR_AS_DEBUG");
-	char why[512] = "libqbe-as.so is not loaded";
-	unsigned char *b;
-
-	pthread_once(&once, ownas_open);
-	b = ownas ? ownas(text, len, "inline asm", n, why, sizeof why) : 0;
-	if (dbg && *dbg == '1')
-		fprintf(stderr, "qbemir: inline asm: %s%s\n", b ? "qbe-as" : "cc: ", b ? "" : why);
-	return b;
-}
-#else
-static unsigned char *own_assemble(const char *text, size_t len, size_t *n) { (void)text, (void)len, (void)n; return 0; }
-#endif
-
-/* the text's object: the cache's, qbe-as's (made as fast as a file is read, so not kept), or cc -c's; or 0 with the
-   assembler's first message in err */
-static unsigned char *
-assemble(const char *text, size_t len, const char *cachedir, uint64_t h, size_t *n, char *err, size_t nerr)
-{
-	char src[4096], obj[4096], keep[4096], msg[512];
-	const char *dir = cachedir;
-	unsigned char *b;
-	int fd, pfd[2], st;
-	ssize_t got = 0, r;
-	pid_t pid;
-
-	if (cachedir) {
-		snprintf(keep, sizeof keep, "%s/asm-%016llx.o", cachedir, (unsigned long long)h);
-		if ((b = readall(keep, n)))
-			return b;
-	}
-	if ((b = own_assemble(text, len, n)))
-		return b;
-	if (!dir && !(dir = getenv("TMPDIR")))
-		dir = "/tmp";
-	snprintf(src, sizeof src, "%s/qbemir-asm-XXXXXX.s", dir);
-	if ((fd = mkstemps(src, 2)) < 0) {
-		seterr(err, nerr, "inline asm: cannot make a file in %s: %s", dir, strerror(errno));
-		return 0;
-	}
-	if (write(fd, text, len) != (ssize_t)len || write(fd, "\n", 1) != 1) {
-		close(fd);
-		unlink(src);
-		seterr(err, nerr, "inline asm: cannot write %s", src);
-		return 0;
-	}
-	close(fd);
-	snprintf(obj, sizeof obj, "%.*s.o", (int)strlen(src) - 2, src);
-	if (pipe(pfd) != 0 || (pid = fork()) < 0) {
-		unlink(src);
-		seterr(err, nerr, "inline asm: cannot run the assembler");
-		return 0;
-	}
-	if (pid == 0) {
-		dup2(pfd[1], 1);
-		dup2(pfd[1], 2);
-		close(pfd[0]);
-		close(pfd[1]);
-		/* $CC may be several words (ccache cc) */
-		char cmd[256];
-		snprintf(cmd, sizeof cmd, "exec ${CC:-cc} %s -c -x assembler -o \"$1\" \"$2\"", qarch_asm_cc);
-		execl("/bin/sh", "sh", "-c", cmd, "sh", obj, src, (char *)0);
-		_exit(127);
-	}
-	close(pfd[1]);
-	while (got < (ssize_t)sizeof msg - 1 && (r = read(pfd[0], msg + got, sizeof msg - 1 - got)) > 0)
-		got += r;
-	msg[got] = 0;
-	while (read(pfd[0], keep, sizeof keep) > 0)
-		;
-	close(pfd[0]);
-	waitpid(pid, &st, 0);
-	unlink(src);
-	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || !(b = readall(obj, n))) {
-		unlink(obj);
-		if (got && msg[got - 1] == '\n')
-			msg[got - 1] = 0;
-		seterr(err, nerr, "inline asm: the assembler failed: %s", *msg ? msg : "(no message)");
-		return 0;
-	}
-	if (cachedir) {   /* kept for the next run: the same text makes the same object */
-		snprintf(keep, sizeof keep, "%s/asm-%016llx.o", cachedir, (unsigned long long)h);
-		if (rename(obj, keep) != 0)
-			unlink(obj);
-	} else
-		unlink(obj);
-	return b;
-}
-
 static int fits32(int64_t v) { return v == (int32_t)v; }
 
 AsmObj *
 asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(void *, const char *), void *arg,
             int gdb, char *err, size_t nerr)
 {
-	uint64_t h = 0xcbf29ce484222325ull;
 	size_t n = 0, ro = 0, rw = 0, nstub = 0, ngot = 0, pg = (size_t)sysconf(_SC_PAGESIZE);
 	unsigned char *f;
 	Elf64_Ehdr *eh;
@@ -629,15 +484,13 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 	int ok = 0;
 	size_t ehx = 0;   /* the .eh_frame section, if any */
 
-	for (size_t i = 0; i < len; i++)
-		h = (h ^ (unsigned char)text[i]) * 0x100000001b3ull;
-	if (!(f = assemble(text, len, cachedir, h, &n, err, nerr)))
+	if (!(f = asm_assemble(text, len, cachedir, &n, err, nerr)))
 		return 0;
 	eh = (Elf64_Ehdr *)f;
 	if (n < sizeof *eh || memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64
 	    || eh->e_type != ET_REL || eh->e_machine != qarch_elf_machine
 	    || eh->e_shoff + (size_t)eh->e_shnum * sizeof *sh > n) {
-		seterr(err, nerr, "inline asm: the assembler's object is not an %s ELF relocatable", qarch_elf_name);
+		asm_err(err, nerr, "inline asm: the assembler's object is not an %s ELF relocatable", qarch_elf_name);
 		goto out;
 	}
 	sh = (Elf64_Shdr *)(f + eh->e_shoff);
@@ -675,7 +528,7 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 			}
 			if (s->sh_type == SHT_INIT_ARRAY || s->sh_type == SHT_FINI_ARRAY || s->sh_type == SHT_PREINIT_ARRAY
 			    || (s->sh_flags & SHF_TLS)) {
-				seterr(err, nerr, "inline asm: section %s is not supported",
+				asm_err(err, nerr, "inline asm: section %s is not supported",
 				       (char *)f + sh[eh->e_shstrndx].sh_offset + s->sh_name);
 				goto out;
 			}
@@ -686,7 +539,7 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 			*end += s->sh_size;
 		}
 	if (!symsh) {
-		seterr(err, nerr, "inline asm: the assembler's object has no symbol table");
+		asm_err(err, nerr, "inline asm: the assembler's object has no symbol table");
 		goto out;
 	}
 	/* the symbol table outlives the file's bytes */
@@ -713,12 +566,12 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 		void *p;
 		if (y->st_shndx == SHN_UNDEF) {
 			if (!(p = look(arg, nm)) && !(p = dlsym(RTLD_DEFAULT, nm)) && ELF64_ST_BIND(y->st_info) != STB_WEAK) {
-				seterr(err, nerr, "inline asm: undefined symbol %s", nm);
+				asm_err(err, nerr, "inline asm: undefined symbol %s", nm);
 				goto out;
 			}
 			o->addr[i] = (uintptr_t)p;
 		} else if (y->st_shndx == SHN_COMMON) {
-			seterr(err, nerr, "inline asm: common symbol %s is not supported", nm);
+			asm_err(err, nerr, "inline asm: common symbol %s is not supported", nm);
 			goto out;
 		}
 	}
@@ -747,7 +600,7 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 		o->mem = mmap(0, o->len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (o->mem == MAP_FAILED) {
 		o->mem = 0;
-		seterr(err, nerr, "inline asm: no memory for the code");
+		asm_err(err, nerr, "inline asm: no memory for the code");
 		goto out;
 	}
 	for (size_t i = 0; i < eh->e_shnum; i++)
@@ -785,13 +638,13 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 			size_t s = ELF64_R_SYM(x->r_info);
 			unsigned t = (unsigned)ELF64_R_TYPE(x->r_info);
 			if (s >= o->nsym || x->r_offset + qarch_asm_relsize(t) > sh[sh[i].sh_info].sh_size) {
-				seterr(err, nerr, "inline asm: a bad relocation");
+				asm_err(err, nerr, "inline asm: a bad relocation");
 				goto out;
 			}
 			const char *nm = o->str + o->sym[s].st_name;
 			Elf64_Half sx = o->sym[s].st_shndx;
 			if (s && sx != SHN_UNDEF && sx != SHN_ABS && (sx >= eh->e_shnum || at[sx] == (size_t)-1)) {
-				seterr(err, nerr, "inline asm: a reference to a section not loaded (%s) is not supported",
+				asm_err(err, nerr, "inline asm: a reference to a section not loaded (%s) is not supported",
 				       (char *)f + sh[eh->e_shstrndx].sh_offset + (sx < eh->e_shnum ? sh[sx].sh_name : 0));
 				goto out;
 			}
@@ -811,12 +664,12 @@ asmobj_load(const char *text, size_t len, const char *cachedir, void *(*look)(vo
 		o->sec[o->nsec++] = (struct ASec){strdup(nm), (uintptr_t)o->mem + at[i], (uintptr_t)o->mem + at[i] + sh[i].sh_size};
 	}
 	if (rwat && mprotect(o->mem, rwat, PROT_READ | PROT_EXEC) != 0) {
-		seterr(err, nerr, "inline asm: cannot make the code executable");
+		asm_err(err, nerr, "inline asm: cannot make the code executable");
 		goto out;
 	}
 	if (ehx) {   /* (the zero word after it: the mapping's own zeros) */
 		o->ehf = o->mem + at[ehx];
-		__register_frame(o->ehf);
+		qos_addframes(o->ehf);
 	}
 	if (gdb) {   /* the helpers' names; their prologue (x86-64: push %rbp; mov %rsp,%rbp) is one GDB analyses itself */
 		const char **nm = calloc(o->nsym + 1, sizeof *nm);
@@ -873,7 +726,7 @@ asmobj_free(AsmObj *o)
 		return;
 	qbemir_gdb_remove(o->gdb);
 	if (o->ehf)
-		__deregister_frame(o->ehf);
+		qos_delframes(o->ehf);
 	if (o->mem)
 		munmap(o->mem, o->len);
 	for (size_t i = 0; i < o->nsec; i++)

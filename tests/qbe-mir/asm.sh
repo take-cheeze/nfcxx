@@ -11,6 +11,13 @@ aarch64) body=('	add w0, w0, #2' '	adrp x1, counter' '	ldr w1, [x1, #:lo12:count
 riscv64) body=('	addiw a0, a0, 2' '	lla a1, counter' '	lw a1, 0(a1)' '	addw a0, a0, a1' '	ret') ;;
 *) echo "qbe-mir asm: skipped (x86-64, aarch64 and riscv64 only)"; exit 0 ;;
 esac
+head=('.weak __pathb_asm_t' '.type __pathb_asm_t, @function' __pathb_asm_t:) tail=('.size __pathb_asm_t, .-__pathb_asm_t')
+odd='.psize 60'   # a directive qbe-as refuses
+if [ "$qmos" = Darwin ]; then
+  head=('.globl ___pathb_asm_t' '.weak_definition ___pathb_asm_t' '.p2align 2' ___pathb_asm_t:) tail=()
+  body=('	add w0, w0, #2' '	adrp x1, _counter@PAGE' '	ldr w1, [x1, _counter@PAGEOFF]' '	add w0, w0, w1' '	ret')
+  odd='.linker_option "-lSystem"'
+fi
 qm=$qmdir
 [ -x "$qm/qbemir-run" ] && [ -f "$qm/libqbe-as.so" ] ||
   { echo "qbe-mir asm: build/qbe-mir/{qbemir-run,libqbe-as.so} is not built (scripts/setup-qbe-mir.sh)" >&2; exit 2; }
@@ -22,13 +29,12 @@ chmod +x "$d/bin/cc"
 
 il() { # il FILE EXTRA...: main returns 42 through a helper; EXTRA: more lines of its text
   local f=$1; shift
-  { echo "# pathb-text $(printf '%s\n' .text '.weak __pathb_asm_t' '.type __pathb_asm_t, @function' __pathb_asm_t: \
-      "${body[@]}" '.size __pathb_asm_t, .-__pathb_asm_t' "$@" | base64 -w0)"
+  { echo "# pathb-text $(printf '%s\n' .text "${head[@]}" "${body[@]}" ${tail[@]+"${tail[@]}"} "$@" | base64 | tr -d '\n')"
     printf '%s\n' 'data $counter = { w 30 }' 'export function w $main() {' '@start' '	%r =w call $__pathb_asm_t(w 10)' '	ret %r' '}'
   } > "$d/$f"
 }
 il plain.ssa
-il listing.ssa '.psize 60'   # a directive qbe-as refuses
+il listing.ssa "$odd"
 
 check() { # check NAME FILE qbe-as|cc [VAR=VALUE...] [-- ARG...]
   local name=$1 file=$2 want=$3 got log; shift 3
@@ -51,8 +57,9 @@ mkdir "$d/cache"
 check "code cache" plain.ssa qbe-as -- --cache "$d/cache"
 check "code cache, second run" plain.ssa qbe-as -- --cache "$d/cache"
 # without the library: a copy of qbemir-run that looks for it where there is none
-sed "s,$qm/libqbe-as.so,$(printf '%s' "$qm/libqbe-as.so" | tr c x | tr C X),g" "$qm/qbemir-run" > "$d/run"
+LC_ALL=C sed "s,$qm/libqbe-as.so,$qm/libqbe-no.so,g" "$qm/qbemir-run" > "$d/run"
 chmod +x "$d/run"
+[ "$qmos" != Darwin ] || codesign -f -s - "$d/run" 2>/dev/null   # (its signature was of the bytes changed)
 run=$d/run
 check "no library" plain.ssa cc
 echo "qbe-mir asm: $ok passed, $failed failed"

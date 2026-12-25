@@ -17,7 +17,7 @@ done
 check() {   # NAME PROGRAM ARGS...
   local n=$1 out rc
   shift
-  out=$("${qmexec[@]}" "$@" 2>&1); rc=$?
+  out=$(${qmexec[@]+"${qmexec[@]}"} "$@" 2>&1); rc=$?
   if [ $rc = 0 ]; then echo "ok   $n"; else echo "FAIL $n (status $rc): $out"; fail=1; fi
 }
 check "messages" "$tmp/reader"

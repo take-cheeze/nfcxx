@@ -1,16 +1,18 @@
-/* qbemir on AArch64 Linux, LP64 and AAPCS64 (qbemir-arch.h; docs/notes/qbe-mir.md, "Targets", "AArch64"): the
+/* qbemir on AArch64, LP64: Linux (AAPCS64) and macOS (Apple's variant of it, whose stack arguments MIR places) (qbemir-arch.h; docs/notes/qbe-mir.md, "Targets", "AArch64"): the
    aggregate classes of QBE's arm64/abi.c, unwind rules for MIR's aarch64 frame, the cache's movz/movk relocations,
    Path B's class-result markers, and qbemir-elf.c's pieces (GDB's view of MIR's prologue, the inline asm object's
    R_AARCH64_* relocations). */
 
-#include <elf.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "mir.h"
 #include "mir-gen.h"
 #include "il.h"
 #include "qbemir-arch.h"
 #include "qbemir-elf.h"
+#include "qbemir-os.h"
 
 uint64_t
 qarch_rdtsc(void)
@@ -167,7 +169,7 @@ char *
 qarch_markerasm(const char *line, size_t n, size_t *len)
 {
 	static const char key[] = "# pathb-hidden-";
-	char nm[512], kind[16], buf[2048], *t;
+	char nm[512], kind[16], buf[4096], *t;
 	int r, k, g;
 
 	if (n < sizeof key - 1 || memcmp(line, key, sizeof key - 1) != 0 || n >= sizeof buf)
@@ -176,13 +178,20 @@ qarch_markerasm(const char *line, size_t n, size_t *len)
 	buf[n] = 0;
 	if (sscanf(buf, "# pathb-hidden-entry %511s %d %15s", nm, &r, kind) == 3) {
 		g = strcmp(kind, "global") == 0;
+#ifdef __APPLE__
+#define L "_"   /* (Mach-O: a leading underscore, no .type or .size) */
+		k = snprintf(buf, sizeof buf, "\t.text\n%s%s%s" L "%s:\n\tmov x%d, x8\n\tb " L "%s.nfcxxhid\n",
+		             g ? "\t.globl " L : "", g ? nm : "", g ? "\n" : "", nm, r, nm);
+#else
+#define L ""
 		k = snprintf(buf, sizeof buf, "\t.text\n%s%s%s\t.type %s, %%function\n%s:\n\tmov x%d, x8\n\tb %s.nfcxxhid\n"
 		             "\t.size %s, .-%s\n",
 		             g ? "\t.globl " : "", g ? nm : "", g ? "\n" : "", nm, nm, r, nm, nm, nm);
+#endif
 	} else if (sscanf(buf, "# pathb-hidden-thunk %511s %d", nm, &r) == 2)
-		k = snprintf(buf, sizeof buf, "\t.text\n%s.nfcxxx8:\n\tmov x8, x%d\n\tb %s\n", nm, r, nm);
+		k = snprintf(buf, sizeof buf, "\t.text\n" L "%s.nfcxxx8:\n\tmov x8, x%d\n\tb " L "%s\n", nm, r, nm);
 	else if (sscanf(buf, "# pathb-hidden-ind %d", &r) == 1)
-		k = snprintf(buf, sizeof buf, "\t.text\nnfcxxx8.ind%d:\n\tmov x8, x%d\n\tmov x16, x%d\n\tbr x16\n", r, r, r + 1);
+		k = snprintf(buf, sizeof buf, "\t.text\n" L "nfcxxx8.ind%d:\n\tmov x8, x%d\n\tmov x16, x%d\n\tbr x16\n", r, r, r + 1);
 	else
 		return 0;
 	if (k <= 0 || (size_t)k >= sizeof buf || !(t = malloc((size_t)k + 1)))
@@ -192,6 +201,9 @@ qarch_markerasm(const char *line, size_t n, size_t *len)
 	return t;
 }
 
+#ifdef __APPLE__   /* (macOS: qbemir-macho.c, whole) */
+const char qarch_asm_cc[] = "-femit-dwarf-unwind=always";   /* (not only compact unwind tables) */
+#else
 /* ---- qbemir-elf.c's pieces ---- */
 const unsigned qarch_elf_machine = EM_AARCH64;
 const char qarch_elf_name[] = "AArch64";
@@ -396,11 +408,13 @@ far:
 	return -1;
 }
 
+#endif
+
 /* Path B's frame helpers (qbemir.c, pbframenames): MIR's frame keeps x29 at the frame's sp, the caller's x29 at [x29]
    and x30 at [x29, 8] (mir-gen-aarch64.c's prologue); a call moves no sp */
 void qbemir_pb_retaddr(void), qbemir_pb_frameaddr(void), qbemir_pb_sp(void);
 __asm__(".text\n"
-        ".p2align 2\n.hidden qbemir_pb_retaddr\nqbemir_pb_retaddr:\n\tldr x0, [x29, 8]\n\tret\n"
-        ".p2align 2\n.hidden qbemir_pb_frameaddr\nqbemir_pb_frameaddr:\n\tmov x0, x29\n\tret\n"
-        ".p2align 2\n.hidden qbemir_pb_sp\nqbemir_pb_sp:\n\tmov x0, sp\n\tret\n");
+        ".p2align 2\n" QOS_HIDDEN("qbemir_pb_retaddr") QOS_ASM("qbemir_pb_retaddr") ":\n\tldr x0, [x29, 8]\n\tret\n"
+        ".p2align 2\n" QOS_HIDDEN("qbemir_pb_frameaddr") QOS_ASM("qbemir_pb_frameaddr") ":\n\tmov x0, x29\n\tret\n"
+        ".p2align 2\n" QOS_HIDDEN("qbemir_pb_sp") QOS_ASM("qbemir_pb_sp") ":\n\tmov x0, sp\n\tret\n");
 void *const qarch_pbframe[3] = {(void *)qbemir_pb_retaddr, (void *)qbemir_pb_frameaddr, (void *)qbemir_pb_sp};

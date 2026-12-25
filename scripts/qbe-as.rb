@@ -19,7 +19,12 @@ stale = -> { !File.file?(bin) || all.any? { |s| File.mtime(s) > File.mtime(bin) 
 if stale.call
   srcs = all.grep(/\.cpp\z/).reject { |s| File.basename(s) == (lib ? "main.cpp" : "lib.cpp") }
   # the C++ runtime inside and hidden: neither the host's nor that of the code it runs is involved
-  flags = lib ? %W[-shared -fPIC -static-libstdc++ -static-libgcc -Wl,--version-script=#{root}/tools/qbe-as/lib.map] : []
+  # (macOS has one C++ runtime, the system's)
+  mac = RUBY_PLATFORM.include?("darwin") && ENV["CXX"].to_s !~ /linux/
+  flags = if !lib then []
+          elsif mac then %w[-shared -fPIC -Wl,-exported_symbol,_qbe_as_object]
+          else %W[-shared -fPIC -static-libstdc++ -static-libgcc -Wl,--version-script=#{root}/tools/qbe-as/lib.map]
+          end
   FileUtils.mkdir_p(out)
   File.open("#{out}/.lock", "w") do |lock|
     lock.flock(File::LOCK_EX)

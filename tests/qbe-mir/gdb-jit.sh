@@ -165,7 +165,7 @@ gdbrun() {   # gdbrun OUT GDB-COMMANDS... -- QBEMIR-RUN-ARGS...
   fi
   local port=$((20000 + RANDOM % 20000)) c=() x
   for x in "${cmds[@]}"; do [ "$x" = run ] && x=continue; c+=("$x"); done
-  (cd "$d" && { QBEMIR_GDB=${QBEMIR_GDB-1} timeout 120 "${qmexec[@]}" -g "$port" "$run" "$@" & sleep 1
+  (cd "$d" && { QBEMIR_GDB=${QBEMIR_GDB-1} timeout 120 ${qmexec[@]+"${qmexec[@]}"} -g "$port" "$run" "$@" & sleep 1
     timeout 120 gdb-multiarch -q -batch -nx -ex "set sysroot $QEMU_LD_PREFIX" -ex "file $run" \
       -ex "target remote :$port" -ex "set breakpoint pending on" "${c[@]}"; wait; }) >"$out" 2>&1
 }
@@ -185,7 +185,7 @@ check "crash, lazily compiled" "$d/lazy" "${crash[@]}"
 gdbrun "$d/eager" run bt -- --eager leaf.ssa middle.ssa main.ssa
 check "crash, compiled at link" "$d/eager" "${crash[@]}"
 mkdir -p "$d/cache"
-( (cd "$d" && "${qmexec[@]}" "$run" --eager --cache cache leaf.ssa middle.ssa main.ssa) ) >/dev/null 2>&1   # fills the cache, crashes
+( (cd "$d" && ${qmexec[@]+"${qmexec[@]}"} "$run" --eager --cache cache leaf.ssa middle.ssa main.ssa) ) >/dev/null 2>&1   # fills the cache, crashes
 gdbrun "$d/cached" run bt -- --cache cache leaf.ssa middle.ssa main.ssa
 if ls "$d/cache"/*.qmc >/dev/null 2>&1; then check "crash, from the code cache" "$d/cached" "${crash[@]}"
 else echo "FAIL crash, from the code cache: no cache file"; fail=$((fail+1)); fi
@@ -242,7 +242,7 @@ else echo "ok   QBEMIR_GDB=0, sljit"; pass=$((pass+1)); fi
 
 # C++ through Path B: a throw from IL code, stopped at __cxa_throw
 if env "${qmpb[@]:0:4}" PATHB_KEEP="$d" NFCXX_PATH=b ./nfcxx tests/qbe-mir/cases/eh_frames.cpp -o "$d/native" >"$d/err" 2>&1 \
-   && env "${qmpb[@]}" scripts/pathb-ssa-build --il="$d/eh_frames.ssa" "${qmil[@]}" -o /dev/null "$d/eh_frames.ir" >>"$d/err" 2>&1; then
+   && env "${qmpb[@]}" scripts/pathb-ssa-build --il="$d/eh_frames.ssa" ${qmil[@]+"${qmil[@]}"} -o /dev/null "$d/eh_frames.ir" >>"$d/err" 2>&1; then
   throw=("__cxa_throw" "in thrower\(int\) \(\)" "in mid\(int, long" "in outer\(int, int\*\) \(\)" "in main \(\)"
     "main \(.*qbemir-run\.c")
   libs=(-l libstdc++.so.6 -l libatomic.so.1 -l "$qmdir/libnfcxxld.so")

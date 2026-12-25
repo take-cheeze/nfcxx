@@ -38,6 +38,7 @@
 #include "c2mir.h"
 #include "qbemir.h"
 #include "qbemir-elf.h"
+#include "qbemir-os.h"
 #include "qbesljit.h"
 /* after MIR: its macros (R, INT, ...) would change MIR's headers */
 #include "il.h"
@@ -282,8 +283,6 @@ static const char *const pbframenames[3] = {"__pathb_retaddr", "__pathb_frameadd
      to the pad's dispatch directly. The function's code has a block and an edge fewer for every call, which halves
      MIR's time on a large C++ function, for a call on each entry, which a small one called often would feel. Callee-saved registers and the stack are what the unwinder restored, as at a
    return. */
-extern void __register_frame(void *);
-extern void __deregister_frame(void *);
 
 static long eh_pending;   /* landed exceptions not yet taken, in all threads */
 static __thread void *eh_ptr;
@@ -450,6 +449,7 @@ static char dso_handle;
    never finished (qbemir_fini) */
 static const char *const keepsyms[] = {
 	"atexit", "on_exit", "at_quick_exit", "__cxa_thread_atexit", "__cxa_thread_atexit_impl", "pthread_atfork",
+	"_tlv_atexit",
 };
 extern int __cxa_atexit(void (*)(void *), void *, void *);
 extern void __cxa_finalize(void *);
@@ -722,7 +722,7 @@ unwind2(QbeMir *q, uint8_t *code, size_t len, const MIR_gen_frame_t *fr, unsigne
 	n32 = (uint32_t)(x.n - fde - 4);
 	memcpy(x.b + fde, &n32, 4);
 	bu32(&x, 0);   /* the end of the list */
-	__register_frame(x.b);
+	qos_addframes(x.b);
 	q->frames = realloc(q->frames, (q->nframes + 1) * sizeof *q->frames);
 	q->frames[q->nframes++] = x.b;
 	if (lsda) {
@@ -1036,7 +1036,7 @@ cachetrim(const char *dir, uint64_t max, const char *keep)
 		}
 		memcpy(fl[nf].name, nm, 37);
 		fl[nf].size = (uint64_t)st.st_size;
-		fl[nf].mt = st.st_mtim;
+		fl[nf].mt = QOS_MTIM(st);
 		total += fl[nf].size;
 		nf++;
 	}
@@ -3648,11 +3648,14 @@ asmtexts(QbeMir *q, const char *text, size_t len)
 
 static void *lookup(QbeMir *, const char *, int);
 
-/* a symbol the asm text names: any unit's definition, a local one too (an asm operand on a static object) */
+/* a symbol the asm text names: any unit's definition, a local one too (an asm operand on a static object), and also one that
+   only the sljit tier has (AArch64's class-result entries jump to a local NAME.nfcxxhid) */
 static void *
-asmlook(void *q, const char *name)
+asmlook(void *arg, const char *name)
 {
-	return lookup(q, name, 2);
+	QbeMir *q = arg;
+	void *p = lookup(q, name, 2);
+	return p || !q->sl ? p : qbesljit_sym(q->sl, name);
 }
 
 /* the sljit tier: the MIR item of a symbol an sljit function refers to (qbesljit_bind) */
@@ -4473,7 +4476,7 @@ qbemir_free(QbeMir *q)
 		free(q->cent[n].b);
 	free(q->cent);
 	for (size_t n = 0; n < q->nframes; n++) {
-		__deregister_frame(q->frames[n]);
+		qos_delframes(q->frames[n]);
 		free(q->frames[n]);
 	}
 	free(q->frames);
