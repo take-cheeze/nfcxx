@@ -1,0 +1,1 @@
+- `tools/axera/plamo3/run_bulk.py`: a text is admitted on its prompt plus half of the new tokens it may get, and the head reads any run of rows (256 paragraphs: 102 -> 117 tokens/s on the AX8850).

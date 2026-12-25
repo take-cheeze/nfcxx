@@ -100,13 +100,14 @@ cache. A pass writes its rows' K/V to consecutive slots, and the mask lets a row
   therefore cover slots in use: the row on such a slot computes again what it holds (its token at its position, seeing
   its text's slots before it), and the cache never needs compacting. Each pass takes the run of slots with the fewest in
   use.
-- A text is admitted while the expected sizes of the texts held fit the cache (prompt plus as many new tokens). If no slot
-  is free, the text admitted last starts again later.
+- A text is admitted while the expected sizes of the texts held fit the cache: the prompt plus half of the new tokens it
+  may get (as many as the prompt has). The texts held are at different points of their output, so together they hold
+  about half of it. If no slot is free, the text admitted last starts again later.
 - Every prompt starts with the same 8 tokens (the chat template up to the text). A pass of their own computes them once
   into slots 0-7; every text sees those slots as its first positions and never frees them (`bulk_decode(shared=)`,
   `--no-share` turns it off). The values are the ones each text would compute itself.
 - The rows whose next token is wanted take the lowest free rows of the pass, so the head (32 rows) mostly runs once a pass;
-  it runs again for each further group of 32 rows that holds one. At most 32 texts decode at once.
+  it reads any run of 32 rows, and runs again only when the wanted rows span more. At most 32 texts decode at once.
 
 `bulk.txt`: 32 short sentences (16 Japanese -> English, 16 English -> Japanese; prompts 22-30 tokens, translations about
 11), 4 times over, 2026-12-25:
@@ -129,6 +130,16 @@ The shared start, back to back on the 64-row layers (same session, 2026-12-25): 
 (79 -> 64 passes; a text needs 8 rows fewer of about 35) with all 128 outputs identical; paragraphs 81.1 -> 83.8 (126 -> 121
 passes, 59 of 64 outputs identical, the others near ties as between copies). Paragraphs are bound by the cache, not by rows:
 a pass uses 36 of 64.
+
+Longer streams (16 times over, 64-row layers, 2026-12-25) run faster, since the start and the end of a run leave rows
+empty: 512 short sentences **119.3** tokens/s (224 passes, 61 of 64 rows used, all 480 later copies the same as the first).
+256 paragraphs: 102.4 tokens/s with the admission rule "prompt plus as many new tokens" (391 passes, 44 rows used), **117.5**
+with "plus half as many" and the head on any run of rows (342 passes, 50 rows used and 7 computed again, 1.2 head runs a
+pass, no text started again; 233 of the 256 outputs are the same under both rules, the others near ties as between
+copies). Replayed without the card (the recorded tokens through `bulk_decode`), admitting on the prompt alone gives the
+same pass count on these texts, and with outputs 1.6 times the prompts the new rule takes as many passes as the old one
+(1698 against 1696 for 512 texts, 5 texts started again against 1). A paragraph needs 68 rows, which bounds a pass at 31
+tokens; it reaches 25.
 
 Checks: each of the 96 later copies of a text gave the tokens of its first copy (copies run next to different texts), and
 6 texts run alone gave the same tokens as in the bulk run. The 64-row and 32-row runs differ in 2 of 32 texts, both

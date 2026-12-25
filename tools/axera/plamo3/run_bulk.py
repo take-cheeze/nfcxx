@@ -3,8 +3,8 @@ weights' bandwidth sets it), so each pass gives every text that is decoding one 
 prompt tokens of texts still in their prefill.
 
 All texts share one cache; common.bulk_decode places the rows (a pass may cover slots in use, whose rows compute them
-again) and the mask lets a row see only its own text. The head reads HR rows at a time and runs for each group of HR rows
-that holds a row whose next token is wanted.
+again) and the mask lets a row see only its own text. The head reads HR rows at a time, starting at any row, and runs as
+often as it takes to cover the rows whose next token is wanted.
 
 Needs layers with R rows (run_tree.py's, ``--build``), a head with R rows or a divisor of R (HEAD_ROWS=32 build.py head)
 and its argmax model (pick.py head_r32_npu3_u16mm). Builds with another cache length (PLAMO_CL=2047, ``_c2047`` builds) need PLAMO_CL set.
@@ -88,7 +88,7 @@ with A.AXSession() as s:
 
     def step(spec, want, base):
         """One pass (common.bulk_decode): returns {row: greedy token} for the rows in ``want``. The head reads HR rows at a
-        time: it runs once for every group of HR rows with a wanted row in it."""
+        time, from any row on: it runs once for every run of HR rows needed to cover the wanted rows."""
         x = emb[[row[0] if row else 0 for row in spec]].astype(np.float32)
         pos = np.array([row[1] if row else 0 for row in spec], np.int32)
         mk = np.full((R, CL + 1), -30.0, np.float32)
@@ -106,13 +106,17 @@ with A.AXSession() as s:
                 for j in range(NKV):
                     plan.bind(mod, "O", f"{name}_new_{j}", cache[L][t_][j], base * HD * 4)
             plan.queue(mod)
-        keys = {}
-        for g in sorted({r // HR for r in want}):
-            plan.bind(head, "I", "hidden_m", hid[m.L][0], g * HR * (H - 1) * 4).bind(head, "I", "hidden_c", hid[m.L][1], g * HR * 4)
-            keys[g] = plan.queue(head).queue(argmax).read(best, HR * 4)
+        keys, at = {}, {}  # first row of a head run -> its result; wanted row -> the run that reads it
+        for r in want:  # sorted: a run starts at the first wanted row no run covers yet
+            g = next(reversed(keys), None)
+            if g is None or r >= g + HR:
+                g = min(r, R - HR)
+                plan.bind(head, "I", "hidden_m", hid[m.L][0], g * (H - 1) * 4).bind(head, "I", "hidden_c", hid[m.L][1], g * 4)
+                keys[g] = plan.queue(head).queue(argmax).read(best, HR * 4)
+            at[r] = g
         exec_us = s.run_plan(plan)[0]
         got = {g: plan.result(k, np.int32) for g, k in keys.items()}
-        return {r: int(got[r // HR][r % HR]) for r in want}, exec_us, len(keys)
+        return {r: int(got[g][r - g]) for r, g in at.items()}, exec_us, len(keys)
 
     def run(order, lanes):
         t0, us, heads = time.time(), [], []
