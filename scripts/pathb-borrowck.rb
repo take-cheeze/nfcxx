@@ -12504,8 +12504,9 @@ rescue BorrowRefused => e
 rescue BadIR => e
   $stderr.puts "error: #{e.message}"
   2
+ensure
+  BorrowWorkers.close_all
 end
 
 rc = main(ARGV)
-BorrowWorkers.close_all
 exit(rc) if rc != 0
