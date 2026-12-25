@@ -1,2 +1,2 @@
-3
-refused: returned aliases from plain calls need call-borrow or --infer-loan-ends
+1
+c_str: contract-return-mismatch: *%0

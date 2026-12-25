@@ -44,7 +44,8 @@ static int stress(Ran &ran) {
     flush_cpu_dcache();
     // One output after the other of a kernel of 8 rows of 64, all in the input: 131072 steps for 256 of them.
     Run r = {};
-    r.arg_w = 64, r.arg_h = 8, r.arg_line = r.arg_surface = 64, r.arg_atoms = 1, r.arg_kernels = KERNELS, r.arg_kw = 64, r.arg_kh = 8;
+    r.arg_w = 64, r.arg_h = 8, r.arg_line = r.arg_surface = 64, r.arg_atoms = 1, r.arg_kernels = KERNELS == 4 ? 8 : KERNELS, r.arg_kw = 64, r.arg_kh = 8;
+    r.arg_wide = KERNELS == 4; // all 64 multipliers
     r.arg_ow = r.arg_oh = 16, r.arg_out_surface = 256, r.arg_clip = 8;
     r.dma_feature_base = r.dma_weight_base = r.dma_operand_base = r.dma_out_base = (uint32_t)words;
     r.dma_feature_load = FEATURES, r.dma_weight_load = WEIGHTS, r.dma_operand_load = OPERANDS * 2, r.dma_wait = 2;
