@@ -27,7 +27,7 @@ ls c2/*.narinfo | wc -l; for s in s4 s5 s6; do ls $s/nix/store | clean; t store 
 
 echo "=== roots-daemon"
 t nix-store --gc --print-roots --store "local?root=$d/st&use-roots-daemon=true"
-"$N" store roots-daemon 2> roots.err & R=$!; X=$P sleep 60 & H=$!
+"$N" store roots-daemon 2> roots.err & R=$!; bash -c 'exec -a "$0" sleep 60' "$P" & H=$!   # in its arguments: without root the environment of a process is not to be seen
 for i in $(seq 100); do [ -S st/nix/var/nix/gc-roots-socket/socket ] && grep -q listening roots.err && break; sleep 0.1; done
 t nix-store --gc --print-roots --store "local?root=$d/st&use-roots-daemon=true" | sort
 kill $H $R; wait $R; echo "end $?"; clean < roots.err; ls st/nix/var/nix/gc-roots-socket

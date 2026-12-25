@@ -284,8 +284,8 @@ libcurl's business: it matches host names, whatever the port.
 
 ### Programs of other users
 
-The garbage collector finds what running programs use in `/proc`, which shows it only those of its own user. `store roots-daemon`, run by root,
-tells it the others: `--store 'local?root=DIR&use-roots-daemon=true'` asks it at `/nix/var/nix/gc-roots-socket/socket` of that store, and is an error
+The garbage collector finds what running programs use in `/proc`, which shows it all only when it runs as root. Without root it sees no more than the
+command lines of programs outside of its own user namespace, not their mappings and environments. `store roots-daemon`, run by root, tells it the rest: `--store 'local?root=DIR&use-roots-daemon=true'` asks it at `/nix/var/nix/gc-roots-socket/socket` of that store, and is an error
 when nobody answers. The protocol is stock Nix's: each path and a zero byte.
 
 ### `--eval-store`

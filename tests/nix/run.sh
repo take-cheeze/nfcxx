@@ -186,7 +186,9 @@ eq "lock files are stock Nix's" "$(cat $t/locks.expected)" "$(mkdir $tmp/locks; 
 eq "registries and lock files are stock Nix's" "$(cat $t/registry.expected)" "$(mkdir $tmp/registry; cd $tmp/registry; $t/registry.sh $N 2>&1)"
 eq "access tokens and netrc" "$(cat $t/tokens.expected)" "$(mkdir $tmp/tokens; cd $tmp/tokens; $t/tokens.sh $N 2>&1)"
 eq "settings, log formats, hooks, restricted evaluation and the debugger" "$(cat $t/settings.expected)" "$(mkdir $tmp/settings; cd $tmp/settings; $t/settings.sh $N 2>&1)"
-eq "--eval-store, copies to profiles, rewriting between stores and the roots daemon" "$(cat $t/stores.expected)" "$(mkdir $tmp/stores; cd $tmp/stores; $t/stores.sh $N 2>&1)"
+# one at a time on a machine: the collector sees the store paths in all processes, also those of another run
+gcLock=/tmp/nfcxx-nix-daemon-test-$UID.lock
+eq "--eval-store, copies to profiles, rewriting between stores and the roots daemon" "$(cat $t/stores.expected)" "$(mkdir $tmp/stores; cd $tmp/stores; flock $gcLock $t/stores.sh $N 2>&1)"
 eq "downloads from a server that behaves badly" "$(cat $t/web.expected)" "$(mkdir $tmp/web; cd $tmp/web; $t/web.sh $N 2>&1)"
 # other machines and buckets; what stock Nix does is recorded, and with a nix here it is also the other side
 stock=; [ -z "$(command -v nix)" ] || { [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null && stock=1; }
@@ -194,8 +196,7 @@ sshd=; [ "$(id -u)" != 0 ] || sshd=$(PATH=$PATH:/usr/sbin command -v sshd)
 part() { sed "$([ -n "$stock" ] || echo '/^stock Nix$/,/^end of stock$/d');$([ -n "$sshd" ] || echo '/^sshd$/,$d')" "$1"; }
 eq "S3 buckets, and caches written over HTTP" "$(part $t/s3.expected)" "$(mkdir $tmp/s3; cd $tmp/s3; STOCK=$stock $t/s3.sh $N 2>&1)"
 [ "$(uname -m)" != x86_64 ] || eq "ssh:// stores and remote builders" "$(part $t/ssh.expected)" "$(mkdir $tmp/ssh; cd $tmp/ssh; STOCK=$stock SSHD=$sshd $t/ssh.sh $N 2>&1 </dev/null)"
-# one at a time on a machine: the collector sees the store paths in all processes, also those of another run
-[ "$(uname -m)" != x86_64 ] || eq "the daemon" "$(part $t/daemon.expected)" "$(mkdir $tmp/daemon; cd $tmp/daemon; STOCK=$stock flock /tmp/nfcxx-nix-daemon-test-$UID.lock $t/daemon.sh $N 2>&1 </dev/null)"
+[ "$(uname -m)" != x86_64 ] || eq "the daemon" "$(part $t/daemon.expected)" "$(mkdir $tmp/daemon; cd $tmp/daemon; STOCK=$stock flock $gcLock $t/daemon.sh $N 2>&1 </dev/null)"
 cp flake.lock ../lock1; $N flake lock 2>/dev/null; eq "lock: stable" "$(cat ../lock1)" "$(cat flake.lock)"
 q() { $N eval --json ".#info" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(*[d[k] for k in sys.argv[1:]])' "$@"; }
 eq "inputs" "hello f hello sub raw
