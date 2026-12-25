@@ -94,6 +94,21 @@ static int flagged(const char *f) {
   return 0;
 }
 
+// A local of over 4096 bytes or a volatile one is not followed; the rest of the function is checked.
+static int large(int n) {
+  char buf[8192];
+  int *p = &n;
+  snprintf(buf, sizeof buf, "%d", *p);
+  for (int i = 0; i < 2; i++) {
+    int table[2000];
+    table[i] = n;
+    n += table[i];
+  }
+  volatile int seen = n;
+  seen = seen + 1;
+  return seen > n ? buf[0] : 0;
+}
+
 int main() {
   int bad = 0;
   bad += flagged("a*") != '+';
@@ -119,6 +134,7 @@ int main() {
   bad += emplaced({{1, 2.0}, {1, 3.0}, {2, 1.0}}) != 2;
   bad += bits() != 11;
   bad += sum(3, 1, 2, 3) != 6;
+  bad += large(7) != '7';
   if (bad) printf("bad %d\n", bad);
   return bad;
 }

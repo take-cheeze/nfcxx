@@ -4282,12 +4282,15 @@ the rest of the function holds whatever the statement did:
 
 The summaries (`--infer-summaries`) are inferred before this, with the strict rules: a function that is checked in part has no
 summary, so a call of it is opaque and no contract rests on an assumption. That also ends the cascades, a function refused because a
-callee was. A run that assumed anything prints `partly checked: N of M functions, the first for REASON` on standard error, and its exit
-status is that of the errors found (0 or 1), or 3 if a function is still refused; without the option nothing is assumed, and 0 means that
-every function was checked whole.
+callee was. A run that assumed anything prints `partly checked: N of M functions, the first for REASON` on standard error, and
+`partly checked: N of M functions not at all, the first NAME: REASON` where some are still refused. Its exit status is that of the errors
+found (0 or 1), or 3 if no function could be checked; without the option nothing is assumed, and 0 means that every function was checked
+whole. A `volatile` local and one of more than 4096 bytes are not followed, neither their lifetime nor their initialization, and the rest of the function is
+checked (`without_large_slots`).
 
-Of the 685 programs of the test corpus that build, 37 have a refused function; without the option 355 do.
-In 31 first-party files it is one function of 6301 (2625 are checked in part). What is assumed is mostly a call without a
+Of the 687 programs of the test corpus that build, none is refused whole; without the option 355 have a refused function.
+In the first-party files what is not checked at all is a function of over 20000 statements in four of them, the libstdc++ functions that
+`lib/ehshim` defines (`lib/ast/js/nfcast_js_vm.cpp`, the largest, was not measured again). What is assumed is mostly a call without a
 contract; then a function that holds a closure over `this` and calls something that may free an object, and pointers of
 unknown value.
 

@@ -200,6 +200,32 @@ def reached_text(text)
   out.join("\n")
 end
 
+MAX_SLOT = 4096 # bytes of a local, whose states are kept one by one
+
+# --assume-calls: the function F with each `volatile` local and each over MAX_SLOT bytes taken as memory that is not followed, as a global is, so that the
+# rest of the function is checked. Neither the lifetime nor the initialization of such a local is.
+def without_large_slots(f)
+  large = {} # (or volatile)
+  f.each { |x| large[bname(x[1])] = true if x.is_a?(Array) && x[0] == 'slot' && x.length == 5 && (x[3].to_i > MAX_SLOT || x[2][0] == 'volatile') }
+  large.empty? ? f : without_slots(f, large)
+end
+
+def without_slots(x, large)
+  return large.key?(x.name) && x.sig == '$' ? IRSym.new('@', x.name) : x if x.is_a?(IRSym)
+  return x unless x.is_a?(Array)
+  out = []
+  x.each do |y|
+    if y.is_a?(Array) && y.length > 1
+      next if y[0] == 'slot' && large.key?(bname(y[1]))
+      if y[1].is_a?(IRSym) && y[1].sig == '$' && large.key?(y[1].name)
+        next if y[0] == 'decl' || y[0] == 'scope-end' || (y[0].is_a?(String) && y[0].start_with?('drop-'))
+      end
+    end
+    out << without_slots(y, large)
+  end
+  out
+end
+
 # A type without its outer const qualifiers.
 def unconst(ty)
   ty = ty[1] while bh(ty) == 'const' && ty.length == 2
@@ -2544,7 +2570,7 @@ class LocalLifetime
         # A const-qualified aggregate is still an aggregate: strip the qualifiers before the exclusion.
         borrow_scalar_type!(x[2]) unless %w[struct union array].include?(bh(unconst(x[2])))
         size = constant_offset(x[3])
-        raise BorrowRefused, 'local byte-range analysis requires slot sizes from 1 to 4096' unless size > 0 && size <= 4096
+        raise BorrowRefused, 'local byte-range analysis requires slot sizes from 1 to 4096' unless size > 0 && size <= MAX_SLOT
         name = bname(x[1])
         raise BadIR, "duplicate local slot #{name}" if @slots[name]
         align = constant_offset(x[4])
@@ -7971,7 +7997,7 @@ class LocalLifetime
 
   # The function has a statement that cannot be checked (see step).
   def refuse_large
-    raise BorrowRefused, 'calls require lifetime/effect contracts' if @nodes.length > ASSUME_MAX_NODES
+    raise BorrowRefused, "too large (#{@nodes.length} statements) to check with a call that has no contract" if @nodes.length > ASSUME_MAX_NODES
   end
 
   def step(x, state)
@@ -11815,7 +11841,12 @@ def main(argv)
   VIRTUAL_CALLS.clear
   devirt = Devirtualizer.new(forms)
   functions = functions.map { |f| devirt.rewrite(f) }
-  raise BorrowRefused, 'no functions to analyze' if functions.empty?
+  if functions.empty?
+    raise BorrowRefused, 'no functions to analyze' unless assume_calls
+    puts 'ok: no functions to check'
+    return 0
+  end
+  functions = functions.map { |f| without_large_slots(f) } if assume_calls
   # (abi-type "N" SIZE ALIGN ...) gives the size of a by-value aggregate parameter.
   abi_sizes = {}
   forms.each do |f|
@@ -11842,11 +11873,16 @@ def main(argv)
   # that are checked whole; a call of any other is one without a contract.
   semantic_layouts.assume_calls = assume_calls
   partly = []
+  checked = 0
+  skipped = [] # [NAME, REASON]
   functions.each do |f|
     # Refused for a call without a contract, as the search found: only the first refusal is reported.
     callee = refusal && inference && inference.unsummarized[bname(f[1])]
     next if callee && !assume_calls && !call_effects.lookup(callee)
-    next if inference && inference.clean?(bname(f[1]))
+    if inference && inference.clean?(bname(f[1]))
+      checked += 1
+      next
+    end
     # (what a template of the library does wrong is not the program's to fix; its use of it is checked where it is called)
     next if assume_calls && SYSTEM_FUNCTIONS.key?(bname(f[1]))
     begin
@@ -11858,9 +11894,16 @@ def main(argv)
       raise BorrowRefused, 'a loan in a recursive value may be of another part of it' if checker.vague
       errors.concat(checker.errors)
       partly << checker.assumed if checker.assumed
+      checked += 1
     rescue BorrowRefused => e
       refusal ||= e.message
+      skipped << [bname(f[1]), e.message]
     end
+  end
+  # One function that cannot be checked is named, and what holds for the others stands.
+  if assume_calls && refusal && checked > 0
+    refusal = nil
+    $stderr.puts "partly checked: #{skipped.length} of #{functions.length} functions not at all, the first #{skipped[0][0]}: #{skipped[0][1]}"
   end
   $stderr.puts "partly checked: #{partly.length} of #{functions.length} functions, the first for #{partly[0]}" unless partly.empty?
   if !errors.empty?

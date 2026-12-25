@@ -44,6 +44,8 @@ if NFCXX_BORROWCK_ASSUME=0 $nfcxx -fborrowck -c "$cases/refused.cpp" -o "$tmp/re
 then ok "refused construct is a note and the program builds"; else bad "refused construct: no note"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/opaque_ok.cpp" "$cases/opaque_callee.cpp" -o "$tmp/opaque" 2>"$tmp/err" && "$tmp/opaque" && ! grep -q 'borrow check not run' "$tmp/err"
 then ok "valid programs with calls that have no contract build"; else bad "opaque_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck -c "$cases/large_local_error.cpp" -o "$tmp/large.o" 2>"$tmp/err"; then bad "a dangling pointer next to a large local was built"
+elif grep -q 'borrow check error' "$tmp/err"; then ok "a function with a large local is checked"; else bad "large_local_error.cpp"; cat "$tmp/err"; fi
 
 # 7. The compile cache keeps a checked object under its own key: one built without the flag is not taken back with it, one that was
 # checked is, and a failed check stores nothing.
