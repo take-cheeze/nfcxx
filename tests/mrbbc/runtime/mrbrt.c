@@ -2383,7 +2383,7 @@ static void frozen_lit_add(MV *dst, const char *p, long n) {
     }
   }
   if (2 * (frozen_lits_n + 1) > frozen_lits_cap) {
-    size_t cap = frozen_lits_cap ? frozen_lits_cap * 2 : 256, i;
+    size_t cap = frozen_lits_cap ? frozen_lits_cap * 2 : 16, i;
     FrozenLit *table = calloc(cap, sizeof *table);
     if (table == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     for (i = 0; i < frozen_lits_cap; i++) {
@@ -3943,6 +3943,7 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
  * slot for a HASH or ARRAY being built; SETCONST sets a constant of self (r[0], a class body's) or of Object. code: an opcode byte (MRBBC_LIT_*) and its operands, registers as one byte, a names
  * index and a string length as little-endian 16-bit words, an int as 8 or 32 bits; names: the symbols and strings. */
 static int const_rom_link(MClass *c, MV *val, long k);
+static void const_rom_set(MClass *c, long k, const MV *val);
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp) {
   for (;;) {
     const int op = *code++;
@@ -4002,11 +4003,15 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         break;
       case MRBBC_LIT_SETCONST_ROM:
       case MRBBC_LIT_SETCONST_OBJ_ROM: {
-        /* the name, then CONST_ROM's node: as mrbbc_setconst_rom */
+        /* the name (0xffff: it has no string), then CONST_ROM's node: as mrbbc_setconst_rom */
+        const long name = code[1] | code[2] << 8, node = code[3] | code[4] << 8;
         MClass *c = op == MRBBC_LIT_SETCONST_ROM && tag_of(&r[0]) == MRBBC_CLS ? cls_of(&r[0]) : object_cls();
         MV owner = ptr_value(MRBBC_CLS, c);
         check_mutable(&owner);
-        if (!const_rom_link(c, d, code[3] | code[4] << 8)) mrbbc_setconst(&owner, names[code[1] | code[2] << 8], d);
+        if (!const_rom_link(c, d, node)) {
+          if (name == 0xffff) const_rom_set(c, node, d);
+          else mrbbc_setconst(&owner, names[name], d);
+        }
         code += 5;
         break;
       }
@@ -4869,8 +4874,9 @@ static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
 /* Kernel.warn, Kernel.puts and Kernel.print: module functions, which are Kernel's own singleton methods, so a method that the
  * program gives to Kernel or Object under the name (or prepends to them) is not theirs */
 static int kernel_output(const MV *recv, const char *name) {
-  if (name == NULL || tag_of(recv) != MRBBC_CLS || !cls_of(recv)->is_module || strcmp(cls_of(recv)->name, "Kernel") != 0) return 0;
-  return strcmp(name, "warn") == 0 || strcmp(name, "puts") == 0 || strcmp(name, "print") == 0;
+  const char *cls = name != NULL && tag_of(recv) == MRBBC_CLS && cls_of(recv)->is_module ? cls_of(recv)->name : "";
+  if (!BY_NAME(cls, KERNEL, "Kernel")) return 0;
+  return BY_NAME(name, WARN, "warn") || BY_NAME(name, PUTS, "puts") || BY_NAME(name, PRINT, "print");
 }
 static void kernel_output_run(MV *dst, MV *argv, long argc, long kw, const char *name) {
   if (name[0] == 'w' && kw) mrbbc_warn_kw(argv, argc);
@@ -6093,7 +6099,7 @@ static int const_rom_link(MClass *c, MV *val, long k) {
   if (crom == NULL || k < 0 || k >= crom_n) return 0;
   e = (const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride);
   obj = !same_value(val, &e->val);
-  if (!e->rom || (obj && !const_rom_same(val, &e->val)) || (long)e->sym >= symtab_n) return 0;
+  if (!e->rom || (obj && !const_rom_same(val, &e->val)) || (long)e->sym >= symtab_total) return 0;
   sym = SYM_STATIC_BASE + (long)e->sym;
   if (sym_static_id((long)e->sym) != sym) return 0;
   if (cls_xr(c)->autoloads != NULL && autoload_private(c, sym_name(sym))) return 0;
@@ -6733,23 +6739,28 @@ static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
 }
 
 /* Foo::X = v (target is the class body's class) and X = v at the top level (the object's constants) */
-void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
-  MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
-  MV owner = ptr_value(MRBBC_CLS, c);
-  check_mutable(&owner);
-  MConst *e = const_find(c, name);
+/* The constant sym of c, whose entry is e (NULL: a new one, private if priv), gets val */
+static void const_put(MClass *c, long sym, MConst *e, int priv, const MV *val) {
   meth_epoch++; /* the constant cache (and a class this names) */
   if (e != NULL && e->rom) e = const_own(&c->consts, e);
   if (e == NULL) {
     e = const_alloc();
-    e->sym = intern(name);
-    e->priv = autoload_private(c, name);
+    e->sym = (unsigned long)sym;
+    e->priv = priv;
     e->rom = 0;
     e->val = nil_value();  /* a new entry holds no value yet (alloc does not clear it): rc_set_item releases the old one */
     e->next = c->consts;
     c->consts = e;
   }
   rc_set_item(&e->val, *val);
+}
+
+void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
+  MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
+  MV owner = ptr_value(MRBBC_CLS, c);
+  check_mutable(&owner);
+  MConst *e = const_find(c, name);
+  const_put(c, e != NULL ? 0 : intern(name), e, e == NULL && autoload_private(c, name), val);
   const_note(c, name);
   if (tag_of(val) == MRBBC_CLS && cls_of(val)->gone && named_in(cls_of(val), c, name)) class_remove(cls_of(val), 0);
   if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && c == object_cls()) {
@@ -7019,9 +7030,25 @@ void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
   MV owner = ptr_value(MRBBC_CLS, c);
   check_mutable(&owner);
-  if (!const_rom_link(c, val, node)) mrbbc_setconst(&owner, sym_at(name), val);
+  if (const_rom_link(c, val, node)) return;
+  if (name < symtab_n) mrbbc_setconst(&owner, sym_at(name), val);
+  else const_rom_set(c, node, val);
 }
 #endif
+
+/* The constant node k of CONST_ROM's table names, as an entry of the heap: its name has no string (--no-sym-names), and its
+ * value is a literal, which takes no name from it. */
+static void const_rom_set(MClass *c, long k, const MV *val) {
+#if !MRBBC_NO_SYMTAB
+  if (crom != NULL && k >= 0 && k < crom_n) {
+    const long sym = sym_static_id((long)((const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride))->sym);
+    const_put(c, sym, const_find_sym(c->consts, sym), 0, val);
+    return;
+  }
+#endif
+  (void)c; (void)val; (void)k;
+  mrbbc_raise("RuntimeError", "a constant without a name");
+}
 
 void mrbbc_setconst_object(const char *name, const MV *val) {
   MV top;
@@ -23092,22 +23119,25 @@ static void attr_names_value(MV *ret, const MV *argv, long argc, int kind) {
   mrbbc_gc_leave(&frame);
 }
 static int module_op_call(MV *ret, MV *argv, long argc, long kw, const char *name) {
-  static const struct { const char *name; int op; } ops[] = {
-      {"alias_method", MRBBC_MO_ALIAS_METHOD}, {"remove_method", MRBBC_MO_REMOVE_METHOD}, {"undef_method", MRBBC_MO_UNDEF_METHOD},
-      {"private", MRBBC_MO_PRIVATE}, {"public", MRBBC_MO_PUBLIC}, {"protected", MRBBC_MO_PROTECTED}};
-  size_t i;
+  int op = -1;
   if (kw || argc == 0 || (tag_of(&argv[0]) != MRBBC_CLS && !scl_owner(&argv[0], NULL))) return 0;
-  for (i = 0; i < sizeof ops / sizeof ops[0]; i++) {
-    if (strcmp(ops[i].name, name) != 0) continue;
-    mrbbc_mod_op(ret, &argv[0], argv, argc, ops[i].op, -1, -1, NULL);
+  if (BY_NAME(name, ALIAS_METHOD, "alias_method")) op = MRBBC_MO_ALIAS_METHOD;
+  else if (BY_NAME(name, REMOVE_METHOD, "remove_method")) op = MRBBC_MO_REMOVE_METHOD;
+  else if (BY_NAME(name, UNDEF_METHOD, "undef_method")) op = MRBBC_MO_UNDEF_METHOD;
+  else if (BY_NAME(name, PRIVATE, "private")) op = MRBBC_MO_PRIVATE;
+  else if (BY_NAME(name, PUBLIC, "public")) op = MRBBC_MO_PUBLIC;
+  else if (BY_NAME(name, PROTECTED, "protected")) op = MRBBC_MO_PROTECTED;
+  if (op >= 0) {
+    mrbbc_mod_op(ret, &argv[0], argv, argc, op, -1, -1, NULL);
     return 1;
   }
-  if (strcmp(name, "deprecate_constant") == 0) {
+  if (BY_NAME(name, DEPRECATE_CONSTANT, "deprecate_constant")) {
     mrbbc_deprecate_constant(ret, &argv[0], &argv[1], argc);
     return 1;
   }
   {
-    const int kind = attr_call_kind(name);
+    const int kind = BY_NAME(name, ATTR, "attr") || BY_NAME(name, ATTR_READER, "attr_reader") ? 0
+                     : BY_NAME(name, ATTR_WRITER, "attr_writer") ? 1 : BY_NAME(name, ATTR_ACCESSOR, "attr_accessor") ? 2 : -1;
     if (kind < 0 || (kind != 1 && dyn_attr_rid < 0) || (kind != 0 && dyn_attr_wid < 0)) return 0;
     mrbbc_mod_op(ret, &argv[0], argv, argc, MRBBC_MO_ATTR_READER + kind, dyn_attr_rid, dyn_attr_wid, dyn_attr_shadow);
     attr_names_value(ret, argv, argc, kind);
@@ -23206,7 +23236,7 @@ void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char 
     kernel_output_run(ret, argv, argc, kw, name);
     return;
   }
-  if (d == NULL && argc == 1 && !kw && strcmp(name, "stat") == 0 && sys_is(&argv[0], "GC")) {
+  if (d == NULL && argc == 1 && !kw && BY_NAME(name, STAT, "stat") && sys_is(&argv[0], "GC")) {
     mrbbc_gc_stat(ret, &argv[0], &argv[1]);
     return;
   }
@@ -23218,14 +23248,14 @@ void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char 
     return;
   }
   /* Kernel#eval, in a program that has a method of the name on some class */
-  if (d == NULL && strcmp(name, "eval") == 0 && argc >= 1 && argc <= 4 && !kw) {
+  if (d == NULL && BY_NAME(name, EVAL, "eval") && argc >= 1 && argc <= 4 && !kw) {
     mrbbc_eval_string(ret, &argv[0], name, &argv[1]);
     return;
   }
   /* Module#class_eval and its kin with a splat (`singleton_class.class_eval(*args, &block)`), as above */
   if (d == NULL && !kw && (tag_of(&argv[0]) == MRBBC_CLS || scl_owner(&argv[0], NULL))) {
-    const int ev = strcmp(name, "class_eval") == 0 || strcmp(name, "module_eval") == 0;
-    if ((ev && argc == 0) || strcmp(name, "class_exec") == 0 || strcmp(name, "module_exec") == 0) {
+    const int ev = BY_NAME(name, CLASS_EVAL, "class_eval") || BY_NAME(name, MODULE_EVAL, "module_eval");
+    if ((ev && argc == 0) || BY_NAME(name, CLASS_EXEC, "class_exec") || BY_NAME(name, MODULE_EXEC, "module_exec")) {
       mrbbc_eval_blk_val(ret, argv, argc, blk, ev ? 0 : 1, name);
       return;
     }
@@ -24197,7 +24227,11 @@ static int in_name_table(const char *const *table, const char *key) {
   return 0;
 }
 
+#ifdef MRBBC_RESPOND_NAMES_CUT /* (as CORE_LISTS) */
+MRBBC_RESPOND_NAMES_CUT
+#else
 #include "mrbbc_respond_names.inc"
+#endif
 /* the names above of the core class that c is or inherits from, NULL for another class */
 static const char *const *respond_core_names(const MClass *c) {
   size_t i;
@@ -26831,7 +26865,11 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name) {
 }
 
 
+#ifdef MRBBC_CORE_SHAPES_CUT /* (as CORE_LISTS) */
+MRBBC_CORE_SHAPES_CUT
+#else
 #include "mrbbc_core_shapes.inc"
+#endif
 /* core_shape of the methods that the core class c itself has, not those it inherits */
 static const char *core_own_shape(const MClass *c, const char *name) {
   size_t i;
@@ -32979,7 +33017,11 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
   } else if (strcmp(name, "fileno") == 0 && argc == 0) {
     rc_fput(dst, int_value(fd >= 0 ? fd : wfd));
   } else if ((strcmp(name, "tty?") == 0 || strcmp(name, "isatty") == 0) && argc == 0) {
+#if defined(__unix__) || defined(__APPLE__)
     rc_fput(dst, bool_value(isatty(fd >= 0 ? fd : wfd)));
+#else
+    rc_fput(dst, bool_value(0));
+#endif
   } else if (strcmp(name, "chmod") == 0 && argc == 1) {
     r = mrbbc_uv_fchmod(fd, (int)host_int_arg(&argv[1]));
     if (r < 0) host_error(r);
@@ -34419,7 +34461,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
   const char *cls = tag_of(recv) == MRBBC_CLS ? cls_of(recv)->name : "";
   MV roots[3];
   MrbbcGCFrame frame;
-  if (strcmp(cls, "Base64") == 0) {
+  if (BY_NAME(cls, BASE64, "Base64")) {
     const MStr *s = b64_str_arg(&args[0]);
     if (strcmp(name, "encode64") == 0) rc_fput(dst, b64_encode(s->p, s->len, 0, 1, 1));
     else if (strcmp(name, "strict_encode64") == 0) rc_fput(dst, b64_encode(s->p, s->len, 0, 0, 1));
@@ -34430,15 +34472,15 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
     else no_method(name, recv);
     return;
   }
-  if (strcmp(cls, "SecureRandom") == 0) {
+  if (BY_NAME(cls, SECURERANDOM, "SecureRandom")) {
     sr_dispatch(dst, recv, args, argc, NULL, NULL, name);
     return;
   }
-  if (strcmp(cls, "Digest::SHA256") == 0) {
+  if (BY_NAME(cls, DIGEST_SHA256, "Digest::SHA256")) {
     digest_send(dst, args, name);
     return;
   }
-  if (strcmp(cls, "Marshal") == 0) {
+  if (BY_NAME(cls, MARSHAL, "Marshal")) {
     /* Marshal's own method of the name comes first: a native gem's (mruby-marshal, which takes objects too) or one another
      * module's Ruby defines, neither of which the lowering sees. Not Object's private load. */
     MDef buf;
@@ -34453,7 +34495,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
   }
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
-  if (strcmp(cls, "File") == 0) {
+  if (BY_NAME(cls, FILE, "File")) {
     if (strcmp(name, "dirname") == 0) {
       file_dirname(dst, host_path_arg(&args[0]), argc > 1 ? host_int_arg(&args[1]) : 1);
     } else if (strcmp(name, "basename") == 0) {
@@ -34600,7 +34642,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
 #endif
     }
 #if MRBBC_LIBUV
-  } else if (strcmp(cls, "Dir") == 0) {
+  } else if (BY_NAME(cls, DIR, "Dir")) {
     int r;
     if (strcmp(name, "pwd") == 0 || strcmp(name, "getwd") == 0) {
       Buf b = BUF_INIT;
@@ -34684,7 +34726,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
     } else {
       no_method(name, recv);
     }
-  } else if (strcmp(cls, "FileUtils") == 0) {
+  } else if (BY_NAME(cls, FILEUTILS, "FileUtils")) {
     const MV *items;
     long n, i;
     int r;
@@ -34752,7 +34794,7 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
       host_list_value(dst, &args[0]);
     }
 #else
-  } else if (strcmp(cls, "Dir") == 0 || strcmp(cls, "FileUtils") == 0) {
+  } else if (BY_NAME(cls, DIR, "Dir") || BY_NAME(cls, FILEUTILS, "FileUtils")) {
     mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
 #endif
   } else {

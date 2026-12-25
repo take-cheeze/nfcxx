@@ -329,6 +329,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &chr_make = std::get<127>(plans);
   auto &join_own = std::get<128>(plans);
   auto &str_arg = std::get<129>(plans);
+  auto &dead_syms = std::get<130>(plans);
     const mrb::Insn &in = insns[idx];
     // CASE_LIT: the kind of the literal of a `when` at i (its load, a MOVE of the subject and the send of ===, one straight run
     // of the same function or region), or kCaseNone
@@ -713,6 +714,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       elided_pc = SIZE_MAX;
       return;
     }
+    if (dead_syms.count(in.pc) != 0) return;
     if (vrest.on && idx >= def_run_end && emit_vrest(c, vrest, in, vr_failed.count(in.pc) != 0)) return;
     bool lit_skip = idx < lit_run_end;  // lowered by the mrbbc_lit_run call of the run it is in
     if (!lit_skip && (kind == Kind::Class || kind == Kind::Main)) {
@@ -729,6 +731,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       };
       while (j < insns.size() && (j == idx || (run_stops.count(insns[j].pc) == 0 && region_at(insns[j].pc) == here)) &&
              lit_plain(insns[j])) {
+        if (dead_syms.count(insns[j].pc) != 0) {
+          ++j;
+          continue;
+        }
         const std::size_t before_len = code.size();
         if (ary_fuse(j).kind != AryFuse::kNone || ary_operand(j).op != AryOperand::kNone || vsites.arrays.count(j) != 0 || vsites.calls.count(j) != 0 ||
             !lit_code(insns[j], code)) {
@@ -4055,7 +4061,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             const std::string cname = sym_at(irep, x[1], in.pc);
             const std::size_t node = is_obj ? const_rom_obj_site(sh, irep, kind, in.pc, cname, std::move(obj))
                                             : const_rom_site(sh, irep, kind, in.pc, cname, w);
-            c.line("(eval (call void &\"mrbbc_setconst_rom\" " + c.reg(0) + " " + sym_str_arg(sh, cname) + " " + c.reg(x[0]) +
+            c.line("(eval (call void &\"mrbbc_setconst_rom\" " + c.reg(0) + " " +
+                   (const_names_read(sh) ? sym_str_arg(sh, cname) : sym_arg(sh, cname)) + " " + c.reg(x[0]) +
                    " (const long " + std::to_string(node) + ")))");
             break;
           }
@@ -5745,6 +5752,23 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // mrbbc_lit_run call over a byte code of them (lit_code), when it has 4 or more; the same stops as def_run. Returns the
   // index past the run (idx when there is none); lit_run_end is the end of the run being skipped.
   std::size_t lit_run_end = 0;
+  // the LOADSYMs of an attr_* call whose accessors are the class body's rows and whose value nothing reads
+  // (attr_value_dead): no code reads the symbols, a call's arguments being temporaries
+  std::set<std::size_t> dead_syms;
+  for (std::size_t i = 0; kind == Kind::Class && i < insns.size(); ++i) {
+    const mrb::Insn &call = insns[i];
+    if (call.op != mrb::OP_SSEND || sh.attr_sites.count({&irep, call.pc}) == 0) continue;
+    const std::string called = sym_at(irep, call.args.at(1), call.pc);
+    if (called.compare(0, 5, "attr_") != 0 || !attr_value_dead(sh.root, irep, insns, i)) continue;
+    std::vector<std::size_t> pcs;
+    std::size_t k = i;
+    for (std::uint32_t arg = call.args.at(2) & 0xff; arg > 0; --arg) {
+      while (k > 0 && ext_prefix(insns[k - 1])) --k;
+      if (k == 0 || insns[k - 1].op != mrb::OP_LOADSYM || insns[k - 1].args.at(0) != call.args.at(0) + arg) break;
+      pcs.push_back(insns[--k].pc);
+    }
+    if (pcs.size() == (call.args.at(2) & 0xff)) dead_syms.insert(pcs.begin(), pcs.end());
+  }
   // the immediates the run's ops put in registers so far (CONST_ROM: a SETCONST of one of them takes a static node)
   std::map<std::uint32_t, std::uint64_t> lit_words;
   const bool const_rom = const_rom_body(sh, irep, kind);
@@ -5859,13 +5883,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (!main && (kind != Kind::Class || sh.sclass_self.count(&irep) != 0 || sh.sclass_bodies.count(&irep) != 0)) return false;
         if (sets_own_array(sh, irep, insns, static_cast<std::size_t>(&d - insns.data()))) return false;
         const std::string cname = sym_at(irep, y[1], d.pc);
-        const int k = lit_name(sh, symbol_data(sh, cname));
-        if (k > 0xffff) return false;
         const auto w = const_rom ? lit_words.find(y[0]) : lit_words.end();
         Shared::RomObj obj;
         const bool is_obj = const_rom && w == lit_words.end() &&
                             const_rom_object(sh, irep, insns, rom_landing, static_cast<std::size_t>(&d - insns.data()), obj);
-        if ((w != lit_words.end() || is_obj) && sh.const_rom_sites.size() <= 0xffff) {
+        const bool rom = (w != lit_words.end() || is_obj) && sh.const_rom_sites.size() <= 0xffff;
+        // (0xffff: the node says the name, which has no string)
+        const int k = rom && !const_names_read(sh) ? 0xffff : lit_name(sh, symbol_data(sh, cname));
+        if (k > 0xffff || (k == 0xffff && !(rom && !const_names_read(sh)))) return false;
+        if (rom) {
           // the name, then the node's index in mrbbc_crom (const_rom_data)
           code += static_cast<char>(main ? MRBBC_LIT_SETCONST_OBJ_ROM_ : MRBBC_LIT_SETCONST_ROM_);
           code += static_cast<char>(y[0]);
@@ -6900,7 +6926,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     return idx;
   };
   // the plans lower_insn reads, tied once (lower_insn binds them in this order)
-  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg);
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at, lit_words, const_rom, case_site, ary_inc, inc_strs, ary_operand, ary_opnds, opnd_done, chr_site, chr, range_site, range_got, piece, piece_next, piece_clear, own_add, chrl, chr_answers, chr_make, join_own, str_arg, dead_syms);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     if (vrest.on) idx = vrest_step(idx);
     lower_insn(plans, idx);

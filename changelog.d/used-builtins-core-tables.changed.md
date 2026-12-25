@@ -1,0 +1,1 @@
+- `mrbbc-used-builtins.rb`: a trimmed runtime has the tables of the core methods' names and parameter lists only for the program's names, and leaves out the host classes (`File`, `Dir`, `Marshal`, `Base64`, `Digest`, ...), `eval` and the `Module` methods that a run-time name could reach when the program does not name them.
