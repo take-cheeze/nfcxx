@@ -166,6 +166,7 @@ struct Client : BuildWatch {
   }
   uint64_t start(Kind k, const Str &text, const Strs &fields) override {
     uint64_t id = 0;
+    if (k == transfer) return id;
     say([&] {
       id = (uint64_t)getpid() << 32 | ++last;
       out.put(msgStart).put(id).put((uint64_t)3).put((uint64_t)k).put(text).put(fields.size() + (k == build ? 2 : 0));
@@ -179,7 +180,7 @@ struct Client : BuildWatch {
     say([&] { out.put(msgResult).put(id).put((uint64_t)101).put((uint64_t)1).put((uint64_t)1).put(s); });
   }
   void stop(uint64_t id) override {
-    say([&] { out.put(msgStop).put(id); });
+    if (id) say([&] { out.put(msgStop).put(id); });
   }
 
   // --- a request: its arguments are read, begin(), the work, done(), its answer ---
@@ -822,10 +823,11 @@ int serveClient(int in, int out, bool trusted) {
   return r;
 }
 
-int listening() {
-  const Str named = getEnv("NIX_DAEMON_SOCKET_PATH"), path = named.empty() ? "/nix/var/nix/daemon-socket/socket" : absPath(named);
-  if (named.empty()) mkdirs(dirName(path));
-  if (!isDir(dirName(path))) throw Error("there is no folder '" + dirName(path) + "' for the daemon's socket");
+struct Listening {
+  int s, lock;
+  struct stat st;   // of the socket
+};
+Listening listenAt(const Str &path, mode_t mask) {
   UnixAddress a(path);
   auto used = [&](const char *by) { throw Error("the socket '" + hostPath(path) + "' is in use by another " + by); };
   // one of ours says so by a lock, also before it listens; another program by an answer
@@ -844,12 +846,19 @@ int listening() {
   }
   int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (s < 0) sysErr("creating a socket");
-  mode_t m = umask(0177);
+  mode_t m = umask(mask);
   int r = bind(s, (sockaddr *)&a.un, sizeof a.un);
   umask(m);
   if (r < 0) sysErr("binding the socket '" + path + "'");
   if (listen(s, 64) < 0) sysErr("listening on '" + path + "'");
   if (lstat(path.c_str(), &st) < 0) sysErr("getting status of '" + path + "'");
+  return {s, l, st};
+}
+int listening() {
+  const Str named = getEnv("NIX_DAEMON_SOCKET_PATH"), path = named.empty() ? "/nix/var/nix/daemon-socket/socket" : absPath(named);
+  if (named.empty()) mkdirs(dirName(path));
+  if (!isDir(dirName(path))) throw Error("there is no folder '" + dirName(path) + "' for the daemon's socket");
+  const auto [s, l, st] = listenAt(path, 0177);
   takeSignals({SIGTERM, SIGINT, SIGHUP, SIGCHLD});
   logMsg("listening on '" + hostPath(path) + "'");
 
@@ -912,6 +921,55 @@ bool daemonFlag(const Str &a) {
   if (a == "--default-trust") return opts.trust = opts.usual, opts.given = true;
   return a == "--daemon" || a == "--process-ops";   // both are so here
 }
+// "store roots-daemon": who connects gets what running programs use, each path with a zero byte. For a collector that may not see the
+// programs of others
+static const char *const rootsSocket = "/nix/var/nix/gc-roots-socket/socket";
+int rootsDaemon() {
+  mkdirs(dirName(rootsSocket));
+  const int s = listenAt(rootsSocket, 0111).s;
+  takeSignals({SIGTERM, SIGINT, SIGHUP});
+  logMsg("listening on '" + hostPath(rootsSocket) + "'");
+  for (;;) {
+    pollfd p[2] = {{s, POLLIN, 0}, {wakeUp[0], POLLIN, 0}};
+    if (poll(p, 2, -1) < 0) continue;
+    if (p[1].revents) break;
+    int c = accept4(s, nullptr, nullptr, SOCK_CLOEXEC);
+    if (c < 0) continue;
+    timeval patience{10, 0};   // for one that does not read
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof patience);
+    try {
+      Str all;
+      for (auto &r : runningRoots()) all += r + '\0';
+      for (size_t n = 0; n < all.size();) {
+        ssize_t k = send(c, all.data() + n, all.size() - n, MSG_NOSIGNAL);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;   // it does not want them
+        n += (size_t)k;
+      }
+    } catch (Error &e) {
+      warnMsg(e.what());
+    }
+    close(c);
+  }
+  unlink(rootsSocket);
+  return 0;
+}
+Strs rootsOfDaemon() {
+  UnixAddress a(rootsSocket);
+  int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (s < 0) sysErr("creating a socket");
+  if (connect(s, (sockaddr *)&a.un, sizeof a.un) < 0) sysErr("connecting to the roots daemon at '" + hostPath(rootsSocket) + "'");
+  Str all;
+  char b[65536];
+  for (ssize_t n; (n = read(s, b, sizeof b)) != 0;)
+    if (n > 0) all.append(b, (size_t)n);
+    else if (errno != EINTR) sysErr("reading from the roots daemon");
+  close(s);
+  Strs r;
+  for (size_t p = 0, e; (e = all.find('\0', p)) != Str::npos; p = e + 1) r.push_back(all.substr(p, e - p));
+  return r;
+}
+
 int runDaemon(const Strs &pos) {
   if (!pos.empty()) throw Error("unexpected argument '" + pos[0] + "'");
   if (!opts.stdio) return listening();

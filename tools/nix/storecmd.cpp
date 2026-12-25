@@ -51,8 +51,11 @@ bool storeFlag(const Str &command, Strs &pos, const Str &a, const std::function<
     if (opt("--recursive", "-R")) return S.recursive = true;
     if (opt("--directory", "-d")) return S.directory = true;
   }
-  if (is({"make-content-addressed"}) && (opt("--from") || opt("--to")))
-    throw Error("'" + a + "' is not supported: 'nix copy' takes the rewritten paths to another store");
+  if (is({"make-content-addressed"})) {
+    if (opt("--from")) return S.from = val(), true;
+    if (opt("--to")) return S.to = val(), true;
+  }
+  if (is({"copy"}) && opt("--profile")) return S.profile = absPath(val()), true;
   if (is({"make-content-addressed", "path-info", "ls", "info", "ping", "prefetch-file", "search"}) && opt("--json")) return S.json = true;
   if (is({"path-info"})) {
     if (opt("--size", "-s")) return S.size = true;
@@ -156,6 +159,10 @@ Str storeDirArg(const Str &uri) {
   bool local = u.base == "local" || u.base == "local://";
   if (!local && u.base.find("://") == Str::npos) return absPath(uri);
   if ((local || u.base == "auto") && u.params.empty()) return storeRoot;
+  if (auto i = u.params.find("use-roots-daemon"); local && i != u.params.end()) {
+    askRootsDaemon = i->second == "true" || i->second == "1", u.params.erase(i);
+    if (u.params.empty()) return storeRoot;
+  }
   if (local && u.params.size() == 1 && u.params.count("root")) return absPath(u.params["root"]);
   throw Error("the store '" + u.base +
       "' is not supported: '--store' takes a directory, 'local?root=DIR', another machine (ssh://, ssh-ng://), 'daemon', unix://SOCKET "
@@ -404,6 +411,11 @@ struct Collector {
   }
   // what running programs use: their mappings, programs and environments
   void programs() {
+    scan();
+    if (!askRootsDaemon) return;
+    for (auto &p : rootsOfDaemon()) add(p, "{roots-daemon}");
+  }
+  void scan() {
     std::set<pid_t> mine;   // this process and those that run it: their arguments name what "store delete" is to delete
     for (pid_t top : {getpid(), collectorClient}) for (pid_t p = top; p > 1 && mine.insert(p).second;) try {
         Str t = readFile("/proc/" + std::to_string(p) + "/stat");
@@ -464,6 +476,8 @@ struct Collector {
           if (auto x = store.outputPath(p, k)) keep(*x);
     }
   }
+  struct Running {};
+  explicit Collector(Running) { scan(); }   // only what running programs use
   Collector() { roots("/nix/var/nix/gcroots"), roots("/nix/var/nix/profiles"), programs(); }   // only the roots
   // takes the collector's lock alone. IGNORE: only what processes use now counts, not the roots
   Collector(int lockFd, bool ignore, bool closed = true, bool all = false) {
@@ -515,6 +529,12 @@ struct Collector {
   }
 };
 }  // namespace
+StrSet runningRoots() {
+  StrSet r;
+  for (auto &[p, from] : Collector(Collector::Running()).links) r.insert(p);
+  return r;
+}
+bool askRootsDaemon = false;
 std::map<Str, StrSet> gcRoots() { return Collector().links; }
 
 void Collector::collect(std::optional<uint64_t> max, StrSet *gone) {
@@ -702,14 +722,40 @@ StrMap makeContentAddressed(const std::map<Str, PathInfo> &infos, const std::fun
   return made;
 }
 static int storeMakeContentAddressed(const Strs &pos) {
-  StrSet top = selectedPaths(pos, true);
+  StrSet top;
   std::map<Str, PathInfo> infos;
-  for (auto &p : store.closure(top)) infos[p] = *store.query(p);
-  StrMap made = makeContentAddressed(infos, [](const PathInfo &i, const TmpDir &) {
+  std::unique_ptr<Side> from, to;
+  if (!S.to.empty()) to = sideOf(S.to, true);
+  if (S.from.empty()) {
+    top = selectedPaths(pos, true);
+    for (auto &p : store.closure(top)) infos[p] = *store.query(p);
+  } else {
+    from = sideOf(S.from, false);
+    top = installablePaths(pos, false, false, false);
+    conf.requireSigs = false;   // what gets a new name by its contents needs nobody's word for them
+    infos = from->infos(top, true, false);
+    for (auto &p : top)
+      if (!infos.count(p)) throw Error("path '" + p + "' is not valid in '" + from->name + "'");
+  }
+  StrMap made = makeContentAddressed(infos, [&](const PathInfo &i, const TmpDir &t) {
+    if (from) {
+      const Str at = t.path + "/from";
+      from->get(i, [&](const Source &s) { narRestore(s, at); });
+      if (!(narHash(at) == i.hash)) throw Error("path '" + i.path + "' has other contents in '" + from->name + "' than it is registered with");
+      return at;
+    }
     if (!(narHash(i.path) == i.hash))
       throw Error("the contents of path '" + i.path + "' have changed since it was registered; see 'nix store verify' and 'repair'");
     return i.path;
   });
+  if (to) {
+    StrSet all;
+    for (auto &[p, n] : made) all.insert(n);
+    std::map<Str, PathInfo> now;
+    for (auto &p : all) now[p] = *store.query(p);
+    auto here = sideOf("", false);
+    copyBetween(*here, *to, now, "to '" + to->name + "'");
+  }
   Json j = Json::object();
   j["rewrites"] = Json::object();
   for (auto &p : top) {
@@ -1035,8 +1081,6 @@ std::optional<int> storeCommand(const Str &command, const Strs &args, int lockFd
   if (s == "path-from-hash-part") return storeHashPart(pos);
   if (s == "__copy-peer") return copyPeer();
   if (s == "__serve") return serveStore(pos == Strs{"write"});
-  static const StrSet known{"roots-daemon"};
-  if (known.count(s)) throw Error("'nix store " + s + "' is not implemented in nfcxx nix (docs/notes/nix.md)");
   throw Error("supported 'nix store' subcommands: add, add-file, add-path, cat, copy-log, copy-sigs, delete, diff-closures, dump-path, gc, "
-              "info, ls, make-content-addressed, optimise, path-from-hash-part, prefetch-file, repair, sign, verify");
+              "info, ls, make-content-addressed, optimise, path-from-hash-part, prefetch-file, repair, roots-daemon, sign, verify");
 }

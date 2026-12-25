@@ -16,6 +16,7 @@
 
 #include "build.hpp"
 #include "helper.hpp"
+#include "profile.hpp"
 #include "side.hpp"
 #include "storecmd.hpp"
 
@@ -110,9 +111,17 @@ struct Peer {
     int fd[2];
     if (pipe2(fd, O_CLOEXEC) < 0) sysErr("creating a pipe");
     auto flag = [](bool b) { return Str(b ? "true" : "false"); };
-    p = std::make_unique<HostPipe>(Strs{toolPath, "--store", dir, "--option", "trusted-public-keys", joinStr(" ", conf.trustedKeys), "--option",
+    Strs args{toolPath, "--store", dir, "--option", "trusted-public-keys", joinStr(" ", conf.trustedKeys), "--option",
         "require-sigs", flag(conf.requireSigs), "--option", "experimental-features", joinStr(" ", Strs(conf.features.begin(), conf.features.end())),
-                                        "store", "__copy-peer"}, fd[0]);
+                                        "store", "__copy-peer"};
+    auto more = [&](const Str &x) { args.insert(args.end() - 2, x); };
+    for (auto &[k, v] : conf.given)
+      if (k != "store" && k != "json-log-path") more("--option"), more(k), more(v);
+    if (conf.printLogs) more("-L");
+    if (conf.keepGoing) more("--keep-going");
+    if (conf.keepFailed) more("--keep-failed");
+    if (conf.offline) more("--offline");
+    p = std::make_unique<HostPipe>(args, fd[0]);
     close(fd[0]);
     to = fd[1], in.fd = p->fd;
   }
@@ -420,6 +429,17 @@ struct OtherDir : Side {
     q["op"] = "put-log", q["path"] = drv, q["size"] = Json((uint64_t)text.size());
     peer.say(q), writeAll(peer.to, text.data(), text.size()), peer.answer();
   }
+  void build(const Strs &want) override {
+    Json q = Json::object();
+    q["op"] = "build", q["paths"] = Json::array();
+    for (auto &w : want) q["paths"].push(Json(w));
+    peer.say(q), peer.answer();
+  }
+  void root(const Str &link, const Str &path) override {
+    Json q = Json::object();
+    q["op"] = "root", q["link"] = link, q["path"] = path;
+    peer.say(q), peer.answer();
+  }
 };
 struct OtherMachine : Side {
   std::unique_ptr<RemoteStore> r;
@@ -529,6 +549,12 @@ int copyPeer() {
         in.read(l.data(), l.size());
         keepLog(q->str("path"), l);
         say(a);
+      } else if (op == "build") {
+        StrSet want;
+        for (auto &p : q->get("paths")->a) want.insert(p.s);
+        realise(want), say(a);
+      } else if (op == "root") {
+        store.addRoot(q->str("link"), q->str("path")), say(a);
       } else throw Error("unknown request");
     } catch (Error &e) {
       Json a = Json::object();
@@ -552,11 +578,16 @@ void copyBetween(Side &from, Side &to, std::map<Str, PathInfo> &infos, const Str
   for (auto &[p, i] : infos) visit(p);
   const bool here = dynamic_cast<ThisStore *>(&to);
   logMsg("copying " + std::to_string(order.size()) + " paths " + where + "...");
+  if (watch) watch->expect(BuildWatch::copyPath, order.size());
   for (auto &p : order) {
     if (verbosity) logMsg("copying path '" + p + "' " + where + "...");
     const PathInfo &i = infos[p];
-    if (here) mayAdd(i), from.get(i, [&](const Source &s) { receivePath(i, s); });
-    else to.put(i, [&](const Sink &s) { from.give(i, s); });
+    Watched seen(BuildWatch::copyPath, "copying path '" + p + "' " + where, {p, from.name, to.name});
+    Copied some{seen.id, i.narSize};
+    if (here) mayAdd(i), from.get(i, [&](const Source &s) { receivePath(i, some.of(s)); });
+    else to.put(i, [&](const Sink &s) {
+      from.give(i, [&](const char *d, size_t n) { s(d, n), some.add(n); });
+    });
   }
 }
 
@@ -566,6 +597,7 @@ int cmdCopy(const Strs &pos) {
   if (S.from.empty() && S.to.empty()) throw Error("you must pass '--from' or '--to'");
   if (S.noCheckSigs) conf.requireSigs = false;
   if (S.substituteThere && !isRemoteUri(S.to)) throw Error("'--substitute-on-destination' is for copies to ssh:// and ssh-ng:// stores");
+  if (!S.profile.empty() && !S.to.empty()) throw Error("'--profile' is for copies to the store of this command");
   signal(SIGPIPE, SIG_IGN);
   if (S.all && !pos.empty()) throw Error("'--all' does not expect arguments");
   if (!S.from.empty() && S.all && isCache(S.from) && !startsWith(S.from, "file://"))
@@ -586,6 +618,12 @@ int cmdCopy(const Strs &pos) {
     size_t n = 0;
     if (!S.outLink.empty())
       for (auto &p : top) store.addRoot(S.outLink + (n ? "-" + std::to_string(n) : ""), p), n++;
+    if (!S.profile.empty()) {
+      if (top.size() != 1) throw Error("'--profile' requires that the arguments produce a single store path, but there are " + std::to_string(top.size()));
+      Profile p(S.profile);
+      PathLock lock(p.path);
+      p.add(*top.begin());
+    }
     return 0;
   };
   if (S.from.empty() && isCache(S.to)) {

@@ -185,6 +185,8 @@ struct Config {
   Str text(const Str &name) const;
   Strs items(const Str &name) const;
   StrMap pairs(const Str &name) const;
+  std::vector<std::pair<Str, Str>> given;   // by flags, for processes that work for this one
+  bool loaded = false;
   void set(Str key, const Str &val);
   bool flag(const Str &arg, const std::function<Str(const Str &)> &val);   // "--NAME VALUE", "--NAME", "--no-NAME", "--extra-NAME VALUE"
   void load();

@@ -329,6 +329,9 @@ Str hostProgram(const Str &name) {
   return "";
 }
 
+Str evalStore;           // --eval-store
+bool buildDir = false;   // then "elsewhere" is a directory
+
 // --- commands ---
 void addToProfile(const Str &path) {
   Profile p(A.profile);
@@ -344,9 +347,9 @@ int cmdBuild() {
   }
   const bool there = !elsewhere.empty();
   if (there) {
-    if (A.dryRun || A.rebuild) throw Error("'--dry-run' and '--rebuild' do not go with '--store " + elsewhere + "'");
+    if (A.dryRun || A.rebuild) throw Error(Str("'--dry-run' and '--rebuild' do not go with '--") + (buildDir ? "eval-store'" : "store " + elsewhere + "'"));
+    if (!A.profile.empty()) throw Error("'--profile' is for builds in the store of this command");
     buildElsewhere(Strs(want.begin(), want.end()));
-    A.noLink = true;   // there is nothing here that it could name
   } else realise(want, {A.dryRun, A.rebuild});
   if (A.dryRun && !A.json) return 0;
   if (!A.dryRun && !there)
@@ -356,8 +359,12 @@ int cmdBuild() {
   for (auto &b : bs) {
     Str link = A.outLink + (n ? "-" + std::to_string(n) : "");
     if (!A.noLink && !A.dryRun) {
-      for (auto &[k, p] : b.outs) store.addRoot(link + (k == "out" ? "" : "-" + k), p);
-      if (!b.plain.empty()) store.addRoot(link, b.plain);
+      auto add = [&](const Str &name, const Str &p) {   // on another machine there is nothing that a link here could name
+        if (!there) store.addRoot(name, p);
+        else if (buildDir && !p.empty()) rootElsewhere(absPath(name), p);
+      };
+      for (auto &[k, p] : b.outs) add(link + (k == "out" ? "" : "-" + k), p);
+      if (!b.plain.empty()) add(link, b.plain);
     }
     n++;
     if (A.json) {
@@ -1348,7 +1355,9 @@ void parseArgs(Strs in) {
       Str u = val(a);
       if (elsewhere = isRemoteUri(u) || isCache(u) ? u : ""; elsewhere.empty()) storeRoot = storeDirArg(u);
     } else if (a == "--eval-store") {
-      if (Str u = val(a); u != "auto") throw Error("'--eval-store " + u + "' is not supported: evaluations always use the store of this command");
+      const Str u = val(a);
+      if (isRemoteUri(u) || isCache(u)) throw Error("'--eval-store " + u + "' is not supported: it has to be a store in a directory");
+      evalStore = u == "auto" ? "" : storeDirArg(u);
     }
     else if (a == "--option") {
       Str k = val(a);
@@ -1471,7 +1480,7 @@ void parseArgs(Strs in) {
     else if (conf.flag(a, [&](const Str &) { return val(a); })) {}
     else throw Error("unrecognised flag '" + a + "'");
   }
-  if (!A.profile.empty() && !StrSet{"build", "develop", "print-dev-env", "profile"}.count(command)) throw Error("unrecognised flag '--profile'");
+  if (!A.profile.empty() && !StrSet{"build", "develop", "print-dev-env", "profile", "copy"}.count(command)) throw Error("unrecognised flag '--profile'");
   if (command == "nix-shell") return;
   if (oldCommand(command)) {
     if (!A.command.empty()) A.pos.insert(A.pos.end(), A.command.begin(), A.command.end()), A.command.clear();   // after "--"
@@ -1499,6 +1508,7 @@ int dispatch() {
     debugHooks = &hooks;
   }
   if (command == "daemon") return runDaemon(A.pos);
+  if (command == "store" && A.pos == Strs{"roots-daemon"}) return store.open(), rootsDaemon();
   store.open();
   int lock = open("/nix/var/nix/gc.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (lock < 0) sysErr("opening the garbage collector's lock");
@@ -1565,7 +1575,7 @@ int main(int argc, char **argv) {
   if (in[0] == "nix-build")
     if (auto i = std::find(in.begin(), in.end(), "--run-env"); i != in.end()) in.erase(i), in[0] = "nix-shell";
   try {
-    conf.load();
+    conf.load(), conf.loaded = true;
     if (in[0] == "nix-shell") nixShellScript(A.nixShell, in);
     const Str here = absPath(".");
     if (Str dir = nixScript(in); !dir.empty()) {   // its relative paths are from there, and what it runs is here
@@ -1575,6 +1585,10 @@ int main(int argc, char **argv) {
     parseArgs(in);
     if (!startDir.empty() && !A.outLink.empty() && A.outLink[0] != '/') A.outLink = here + "/" + A.outLink;
     storeRoot = absPath(storeRoot);
+    if (!evalStore.empty() && evalStore != storeRoot) {   // the evaluation has this store, and what it wants is done in the other
+      if (elsewhere.empty()) elsewhere = storeRoot, buildDir = true;
+      storeRoot = evalStore;
+    }
     if (inStore(storeRoot) || startsWith(storeRoot, "/nix/")) throw Error("the store directory may not be inside /nix");
     toolPath = readLink("/proc/self/exe");
     enterNamespace(argc, argv);

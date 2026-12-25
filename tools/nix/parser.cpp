@@ -1,6 +1,7 @@
 // Lexer and parser of the Nix language. The tokens follow Nix's flex rules (the longest match wins, so a/b is a path and x:y a
 // URI), and indented strings are split into the same pieces, since stripping looks at each piece.
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <deque>
 
@@ -26,8 +27,21 @@ struct Token {
   Str s;
   bool interp = false;   // a path followed by ${
 };
-bool pathCh(char c) { return isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-' || c == '+'; }
-bool idCh(char c) { return isalnum((unsigned char)c) || c == '_' || c == '\'' || c == '-'; }
+// what a byte can be in, from a table: the lexer asks a few times for each byte of a file
+enum : uint8_t { inAlpha = 1, inDigit = 2, inPath = 4, inId = 8, inUri = 16, inScheme = 32 };
+constexpr std::array<uint8_t, 256> classes = [] {
+  std::array<uint8_t, 256> r{};
+  auto add = [&](std::string_view l, uint8_t k) {
+    for (char c : l) r[(unsigned char)c] |= k;
+  };
+  for (int i = 0; i < 26; i++) r[(size_t)('a' + i)] = r[(size_t)('A' + i)] = inAlpha | inPath | inId | inUri | inScheme;
+  for (int i = 0; i < 10; i++) r[(size_t)('0' + i)] = inDigit | inPath | inId | inUri | inScheme;
+  add("._-+", inPath), add("_'-", inId), add("%/?:@&=+$,-_.!~*'", inUri), add("+-.", inScheme);
+  return r;
+}();
+bool is(char c, uint8_t k) { return classes[(unsigned char)c] & k; }
+bool pathCh(char c) { return is(c, inPath); }
+bool idCh(char c) { return is(c, inId); }
 
 struct Parser {
   const Str &s;
@@ -73,32 +87,32 @@ struct Parser {
     size_t idEnd = p, uriEnd = p, pathEnd = p, numEnd = p;
     bool isFloat = false, trailing = false, interp = false;
     char c = s[p];
-    if (isalpha((unsigned char)c) || c == '_')
+    if (is(c, inAlpha) || c == '_')
       while (idCh(ch(idEnd))) idEnd++;
-    if (isalpha((unsigned char)c)) {
+    if (is(c, inAlpha)) {
       size_t i = p + 1;
-      while (isalnum((unsigned char)ch(i)) || ch(i) == '+' || ch(i) == '-' || ch(i) == '.') i++;
+      while (is(ch(i), inScheme)) i++;
       if (ch(i) == ':') {
         size_t j = i + 1;
-        while (ch(j) && (isalnum((unsigned char)s[j]) || strchr("%/?:@&=+$,-_.!~*'", s[j]))) j++;
+        while (is(ch(j), inUri)) j++;
         if (j > i + 1) uriEnd = j;
       }
     }
-    if (isdigit((unsigned char)c) || (c == '.' && isdigit((unsigned char)ch(p + 1)))) {
+    if (is(c, inDigit) || (c == '.' && is(ch(p + 1), inDigit))) {
       size_t i = p;
-      while (isdigit((unsigned char)ch(i))) i++;
+      while (is(ch(i), inDigit)) i++;
       numEnd = i;
       bool lead = c != '0' && c != '.';   // [1-9][0-9]*\.[0-9]*  or  0?\.[0-9]+
-      if (ch(i) == '.' && (lead || (i - p <= 1 && isdigit((unsigned char)ch(i + 1))))) {
+      if (ch(i) == '.' && (lead || (i - p <= 1 && is(ch(i + 1), inDigit)))) {
         i++;
-        while (isdigit((unsigned char)ch(i))) i++;
+        while (is(ch(i), inDigit)) i++;
         isFloat = true;
         numEnd = i;
         if (ch(i) == 'e' || ch(i) == 'E') {
           size_t j = i + 1;
           if (ch(j) == '+' || ch(j) == '-') j++;
-          if (isdigit((unsigned char)ch(j))) {
-            while (isdigit((unsigned char)ch(j))) j++;
+          if (is(ch(j), inDigit)) {
+            while (is(ch(j), inDigit)) j++;
             numEnd = j;
           }
         }

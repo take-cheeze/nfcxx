@@ -79,6 +79,7 @@ static const Setting *findSetting(const Str &name) {
 // "auto" and unset both mean a few parallel builds; each may use all cores (NIX_BUILD_CORES)
 static int someJobs() { return (int)std::min(4u, std::max(1u, std::thread::hardware_concurrency())); }
 void Config::set(Str k, const Str &v) {
+  if (loaded) given.emplace_back(k, v);
   auto flag = [&] {
     if (v == "true" || v == "yes" || v == "1") return true;
     if (v == "false" || v == "no" || v == "0") return false;

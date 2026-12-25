@@ -387,7 +387,8 @@ void download(const NarInfo &n, bool repair = false) {
   Watched seen(BuildWatch::copyPath, "copying path '" + p + "' from '" + from + "'", {p, from, storeRoot});
   for (int attempt = 1;; attempt++) try {
       TmpDir t;
-      readArchive(n, [&](const Source &s) { narRestore(s, t.path + "/x"); });
+      Copied some{seen.id, n.info.narSize};
+      readArchive(n, [&](const Source &s) { narRestore(some.of(s), t.path + "/x"); });
       checkContents(n.info, t.path + "/x");
       if (repair) replacePath(t.path + "/x", p), store.update(n.info);
       else installPath(t.path + "/x", p);

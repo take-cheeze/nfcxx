@@ -1,5 +1,6 @@
 // The download process and its clients (web.hpp). Its loop never waits for one transfer: a reader that is slow pauses its own only.
 #include "web.hpp"
+#include "build.hpp"
 
 #include <curl/curl.h>
 #include <fcntl.h>
@@ -421,6 +422,10 @@ void webServe(int sock) {
 std::vector<WebAnswer> webRun(const std::vector<WebReq> &reqs) {
   std::vector<WebAnswer> r;
   if (reqs.empty()) return r;
+  std::vector<std::unique_ptr<Watched>> seen;
+  if (watch)
+    for (auto &q : reqs)
+      if (!startsWith(q.url, "file://")) seen.push_back(std::make_unique<Watched>(BuildWatch::transfer, (q.upload.empty() ? "downloading '" : "uploading '") + q.url + "'", Strs{q.url}));
   int fd = ask(reqs, -1);
   Str s = readAll(fd);
   close(fd);

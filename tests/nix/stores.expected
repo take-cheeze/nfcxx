@@ -1,0 +1,83 @@
+=== --eval-store
+--- build -f d.nix --eval-store es --print-out-paths --cores 3
+copying 2 paths to 'D/st'...
+these 2 derivations will be built:
+/nix/store/HASH-eb
+D/st/nix/store/HASH-eb
+
+HASH-ea
+HASH-ea.drv
+HASH-ea.drv
+HASH-eb
+HASH-eb.drv
+HASH-eb.drv
+es/nix/store:
+st/nix/store:
+--- build -f d.nix --eval-store es --json --no-link
+copying 0 paths to 'D/st'...
+[{"drvPath":"/nix/store/HASH-eb.drv","outputs":{"out":"/nix/store/HASH-eb"}}]
+--- eval -f d.nix outPath --eval-store es2
+"/nix/store/HASH-eb"
+--- path-info -r -f d.nix --eval-store es
+/nix/store/HASH-ea
+/nix/store/HASH-eb
+--- build -f d.nix --eval-store auto --no-link
+--- run -f d.nix --eval-store es
+error: 'nix run' does not work with '--eval-store'
+exit
+--- eval --expr 1 --eval-store ssh://x
+error: '--eval-store ssh://x' is not supported: it has to be a store in a directory
+exit
+--- build -f d.nix --eval-store es --dry-run
+error: '--dry-run' and '--rebuild' do not go with '--eval-store'
+exit
+=== copy --profile
+--- copy --to file://D/c /nix/store/HASH-eb
+copying 2 paths to 'file://D/c'...
+--- copy --from file://D/c --no-check-sigs --profile D/prof /nix/store/HASH-eb --store s2
+these 2 paths will be fetched (0.0 MiB download, 0.0 MiB unpacked)
+prof-1-link
+D/s2/nix/store/HASH-eb
+--- copy --to s3 --profile D/p2 /nix/store/HASH-eb
+error: '--profile' is for copies to the store of this command
+exit
+=== make-content-addressed
+the same from and to everywhere
+2
+HASH-ea
+HASH-eb
+--- store verify --all --store s4
+HASH-ea
+HASH-eb
+--- store verify --all --store s5
+HASH-ea
+HASH-eb
+--- store verify --all --store s6
+--- store make-content-addressed --from s6 /nix/store/HASH-eb
+error: path '/nix/store/HASH-eb' is not valid
+exit
+=== roots-daemon
+--- nix-store --gc --print-roots --store local?root=D/st&use-roots-daemon=true
+error: connecting to the roots daemon at 'D/st/nix/var/nix/gc-roots-socket/socket': No such file or directory
+exit
+"/proc/N" -> /nix/store/HASH-eb
+"D/result" -> /nix/store/HASH-eb
+"{roots-daemon}" -> /nix/store/HASH-eb
+--- nix-store --gc --print-roots --store local?root=D/st&use-roots-daemon=true
+end 0
+listening on 'D/st/nix/var/nix/gc-roots-socket/socket'
+=== events
+--- copy --to s9 /nix/store/HASH-eb --log-format internal-json
+@nix {"action":"msg","level":3,"msg":"copying 2 paths to 'D/s9'..."}
+@nix {"action":"start","fields":["/nix/store/HASH-ea","D/st","D/s9"],"id":N,"level":3,"parent":0,"text":"copying path '/nix/store/HASH-ea' to 'D/s9'","type":100}
+@nix {"action":"stop","id":N}
+@nix {"action":"msg","level":0,"msg":"error: cannot add path '/nix/store/HASH-ea' because it lacks a signature by a trusted key"}
+exit
+@nix {"action":"result","fields":[120,120,0,0],"id":N,"type":105}
+@nix {"action":"result","fields":[208,208,0,0],"id":N,"type":105}
+@nix {"action":"start","fields":["/nix/store/HASH-ea","file://D/c","D/s7"],"id":N,"level":3,"parent":0,"text":"copying path '/nix/store/HASH-ea' from 'file://D/c'","type":100}
+@nix {"action":"start","fields":["/nix/store/HASH-eb","file://D/c","D/s7"],"id":N,"level":3,"parent":0,"text":"copying path '/nix/store/HASH-eb' from 'file://D/c'","type":100}
+--- eval --impure --expr builtins.fetchurl "http://127.0.0.1:1/x" --download-attempts 1 --log-format internal-json
+@nix {"action":"start","fields":["http://127.0.0.1:1/x"],"id":N,"level":4,"parent":0,"text":"downloading 'http://127.0.0.1:1/x'","type":101}
+@nix {"action":"stop","id":N}
+exit

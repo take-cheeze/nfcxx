@@ -186,6 +186,7 @@ eq "lock files are stock Nix's" "$(cat $t/locks.expected)" "$(mkdir $tmp/locks; 
 eq "registries and lock files are stock Nix's" "$(cat $t/registry.expected)" "$(mkdir $tmp/registry; cd $tmp/registry; $t/registry.sh $N 2>&1)"
 eq "access tokens and netrc" "$(cat $t/tokens.expected)" "$(mkdir $tmp/tokens; cd $tmp/tokens; $t/tokens.sh $N 2>&1)"
 eq "settings, log formats, hooks, restricted evaluation and the debugger" "$(cat $t/settings.expected)" "$(mkdir $tmp/settings; cd $tmp/settings; $t/settings.sh $N 2>&1)"
+eq "--eval-store, copies to profiles, rewriting between stores and the roots daemon" "$(cat $t/stores.expected)" "$(mkdir $tmp/stores; cd $tmp/stores; $t/stores.sh $N 2>&1)"
 eq "downloads from a server that behaves badly" "$(cat $t/web.expected)" "$(mkdir $tmp/web; cd $tmp/web; $t/web.sh $N 2>&1)"
 # other machines and buckets; what stock Nix does is recorded, and with a nix here it is also the other side
 stock=; [ -z "$(command -v nix)" ] || { [ "$(id -u)" = 0 ] && unshare -m true 2>/dev/null && stock=1; }
@@ -544,7 +545,7 @@ eq "ca: gc keeps a root and what is known of it" "1 one" "$(grep -c ^building <<
 c top >/dev/null; $N store make-content-addressed --impure -f ca.nix top ia > rew 2>&1; r=$(sed -n "s/^rewrote '.*-top' to '\(.*\)'/\1/p" rew); i=$(sed -n "s/^rewrote '.*-ia' to '\(.*\)'/\1/p" rew)
 if [ "$(uname -m)" = x86_64 ]; then eq "make-content-addressed" /nix/store/ycdg1bsixnsdfvkwhfwnp4wvj369607l-top "$r"; fi
 has "make-content-addressed: references" "$i /nix/store/" "$(cat $NFCXX_NIX_STORE$r)"; has "make-content-addressed: itself" "$i/x /nix/store/bxmmr41x9c9n77x15xklpqwpv1rrma88-leaf" "$(cat $NFCXX_NIX_STORE$i/x)"
-has "make-content-addressed --json" "\"/nix/store/${r##*/}\"}}" "$($N store make-content-addressed --json --impure -f ca.nix top 2>/dev/null)"; has "make-content-addressed --to" "is not supported" "$($N store make-content-addressed --to x $r 2>&1)"
+has "make-content-addressed --json" "\"/nix/store/${r##*/}\"}}" "$($N store make-content-addressed --json --impure -f ca.nix top 2>/dev/null)"
 eq "make-content-addressed: trusted by the contents" 0 "$($N copy --to $tmp/ca5 $r >/dev/null 2>&1; echo $?)"
 # impure
 a=$(c imp on fixedOn -L); eq "impure: the network" "$(cut -d: -f1 /proc/net/dev | sed 1,2d | xargs)" "$(sed -n 's/^imp> *\([^ |]*\)$/\1/p' err | xargs)"; b=$(c imp on); eq "impure: one build for all" "$(cat $NFCXX_NIX_STORE$(sed -n 1p <<<"$b"))" "$(cat $NFCXX_NIX_STORE$(sed -n 2p <<<"$b"))"

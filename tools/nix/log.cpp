@@ -66,6 +66,7 @@ struct Progress : BuildWatch {
   }
   void draw(bool now) {
     if (mode != bar) return;
+    const size_t transfers = (size_t)std::count_if(doing.begin(), doing.end(), [](auto &x) { return x.second.kind == transfer; });
     if (doing.empty()) return erase();
     const auto t = std::chrono::steady_clock::now();
     if (!now && drawn && t - at < std::chrono::milliseconds(50)) return;
@@ -74,10 +75,10 @@ struct Progress : BuildWatch {
     Str s = "[";
     if (const uint64_t all = std::max(expected[1], done[1] + running))
       s += std::to_string(running) + "/" + std::to_string(done[1]) + "/" + std::to_string(all) + " built";
-    if (const uint64_t all = std::max(expected[0], done[0] + doing.size() - running))
+    if (const uint64_t all = std::max(expected[0], done[0] + doing.size() - running - transfers))
       s += Str(s.size() > 1 ? ", " : "") + std::to_string(done[0]) + "/" + std::to_string(all) + " copied";
     const Doing &d = doing.rbegin()->second;
-    s += "] " + d.what + (d.text.empty() ? "" : ": " + d.text);
+    s = (s.size() > 1 ? s + "] " : "") + d.what + (d.text.empty() ? "" : ": " + d.text);
     winsize w{};
     const size_t width = ioctl(2, TIOCGWINSZ, &w) == 0 && w.ws_col > 1 ? w.ws_col - 1u : 79;
     Str plain;   // a log may hold control characters
@@ -108,15 +109,26 @@ struct Progress : BuildWatch {
     const uint64_t id = (uint64_t)getpid() << 32 | ++last;
     Str what = baseName(fields[0]);
     if (endsWith(what, ".drv")) what.resize(what.size() - 4);
-    doing[id] = {k, what.size() > 33 ? what.substr(33) : what, ""};
+    if (k != transfer || mode == bar) doing[id] = {k, k == transfer ? text : what.size() > 33 ? what.substr(33) : what, ""};
     if (mode == json || file >= 0) {
       Json j = object("start", id);
-      j["type"] = Json((int64_t)k), j["level"] = Json((int64_t)3), j["parent"] = Json((int64_t)0), j["text"] = text, j["fields"] = Json::array();
+      j["type"] = Json((int64_t)k), j["level"] = Json((int64_t)(k == transfer ? 4 : 3)), j["parent"] = Json((int64_t)0), j["text"] = text, j["fields"] = Json::array();
       for (auto &f : fields) j["fields"].push(Json(f));
       if (k == build) j["fields"].push(Json((int64_t)1)), j["fields"].push(Json((int64_t)1));   // the first round of one
       event(j);
     }
-    return draw(true), id;
+    return draw(k != transfer), id;
+  }
+  void bytes(uint64_t id, uint64_t n, uint64_t of) override {
+    std::lock_guard<std::mutex> g(mu);
+    if (mode == json || file >= 0) {
+      Json j = object("result", id);
+      j["type"] = Json((int64_t)105), j["fields"] = Json::array();
+      for (uint64_t x : {n, of, (uint64_t)0, (uint64_t)0}) j["fields"].push(Json(x));
+      event(j);
+    }
+    auto i = doing.find(id);
+    if (mode == bar && i != doing.end() && of) i->second.text = std::to_string(100 * std::min(n, of) / of) + "%", draw(false);
   }
   void line(uint64_t id, const Str &text) override {
     std::unique_lock<std::mutex> g(mu);
@@ -133,7 +145,10 @@ struct Progress : BuildWatch {
   }
   void stop(uint64_t id) override {
     std::lock_guard<std::mutex> g(mu);
-    if (auto i = doing.find(id); i != doing.end()) done[i->second.kind == build]++, doing.erase(i);
+    if (auto i = doing.find(id); i != doing.end()) {
+      if (i->second.kind != transfer) done[i->second.kind == build]++;
+      doing.erase(i);
+    }
     if (mode == json || file >= 0) event(object("stop", id));
     draw(true);
   }

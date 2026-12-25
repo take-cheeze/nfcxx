@@ -86,6 +86,9 @@ goes on and `:q` ends the evaluation. Settings: `ignore-try` (not for errors tha
 - **A host that has a `/nix/store`** keeps it: programs started by `run`, `shell`, `develop` and `enter` see both.
 - **Evaluator** (`parser.cpp`, `eval.cpp`, `builtins.cpp`): lazy, 16-byte values, variables resolved when parsed, memory never
   freed (one process, one evaluation).
+  It walks its own tree of nodes and shares no code with nfcast (`docs/notes/ast.md`), whose values and calls are strict. Compiling the nodes would
+  gain little: of the instructions for nixpkgs' `hello.drvPath` 6% are in nodes and thunks; the C library with the allocator has 30%, parsing 19%,
+  SHA-256 14% and the text of derivations 8% (callgrind, 2026-12-25).
 - **Flakes** (`scripts/nfcxx-nix-{ref,registry,fetch,git,hg,lock}.rb`, `fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`,
   `hg+...`, `path:`, `tarball+`, `file+`, `http(s)` and registry names; `follows`, relative path inputs, overrides, lock file version 7. A
   GitHub branch is resolved by the commit id in its archive, not by the API: no rate limit, no token. The archives of one flake's inputs
@@ -105,7 +108,7 @@ goes on and `:q` ends the evaluation. Settings: `ignore-try` (not for errors tha
   Ruby runs as a native program compiled by mrbbc when that build is fresh
   (`bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-nix-helper`), else under Ruby, about 20 ms slower for each command;
   `NFCXX_NIX_BACKEND=auto|ruby|mrbbc` picks. Locked inputs that are in the store, and commands without a flake, do not need it.
-- `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read; settings that do not apply are ignored.
+- `nix.conf` (`/etc/nix`, `~/.config/nix`), `NIX_CONFIG` and `--option` are read.
   `config show [NAME] [--json]` prints those that do, with the secrets of `access-tokens` left out (stock Nix shows them); see "Settings".
 
 ## Git
@@ -282,6 +285,18 @@ libcurl's business: it matches host names, whatever the port.
 - For installables in general: `--stdin`, `--arg-from-file N FILE`, `--arg-from-stdin N`; for JSON `--pretty` and `--no-pretty`;
   `eval --write-to PATH` and `--read-only`; `profile remove|upgrade --regex RE`.
 
+### Programs of other users
+
+The garbage collector finds what running programs use in `/proc`, which shows it only those of its own user. `store roots-daemon`, run by root,
+tells it the others: `--store 'local?root=DIR&use-roots-daemon=true'` asks it at `/nix/var/nix/gc-roots-socket/socket` of that store, and is an error
+when nobody answers. The protocol is stock Nix's: each path and a zero byte.
+
+### `--eval-store`
+
+`build --eval-store DIR` evaluates with the store in `DIR`, copies the derivations and their sources to the store of the command and builds there;
+the links name that store. What an evaluation itself has to build is built in `DIR`. Without it an evaluation always uses the store of this command,
+also when `--store` is another machine: then only what has to be built goes there, which is stock Nix's `--eval-store auto --store ssh-ng://...`.
+
 ### Stores elsewhere
 
 `--store URI` for a store that is not a directory here (`tools/nix/elsewhere.cpp`): another machine (`ssh://`, `ssh-ng://`), a daemon of this host, or
@@ -325,7 +340,8 @@ set the last four without `--accept-flake-config`. The older names of settings (
 
 `--log-format` is `raw`, `bar` or `internal-json`, and `raw-with-logs` or `bar-with-logs` with the lines of builds, as `-L`. `bar`, a line with what
 goes on, is the default of the `nix` commands on a terminal; the old commands print `raw`. `multiline` is `bar`. `internal-json` gives the
-builds, their phases and log lines, and messages, as programs like `nom` read them, but no downloads or copies. `json-log-path` writes the same to a file.
+builds, their phases and log lines, copies with how much of them is done, transfers over the network, and messages, as programs like `nom` read
+them. `json-log-path` writes the same to a file.
 
 ## Other machines
 
@@ -432,7 +448,8 @@ As in stock Nix, each needs its feature in `experimental-features` (nix.conf, `N
   turns that off.
 - `build --rebuild` of a content-addressed derivation fails if the second build has other contents; stock Nix says nothing.
 - **`store make-content-addressed [--json]`** copies installables and all they refer to, whose names are then those of their contents, so
-  that another store takes them without signatures. No feature is needed. `--from` and `--to` are errors: use `copy` with the result.
+  that another store takes them without signatures. No feature is needed. `--from` and `--to`
+  take another store or cache; with `--to` the new paths stay in this store too, until garbage is collected.
 - **`__impure = true`**: built anew by each command (once in it), with network access. Only impure and fixed-output derivations may depend on it.
 - **Dynamic derivations**: a build may make a `.drv` (`outputHashMode = "text"`, a name that ends in `.drv`). `builtins.outputOf` gives an output of
   it, `DRV^out^out` names one on the command line, and both nest. `--dry-run` cannot list what is not made yet, and says so.
@@ -467,6 +484,7 @@ realisation ids are stock Nix's, and with `nix` there each builds from the other
 other lock files and `flake clone`. `tokens.sh` shows which secret two servers of its own (`token-server.rb`, TLS) get to see, and looks for
 secrets in the messages, the lock file and the store. `s3.sh` does the same with a server that checks S3 signatures (`s3-server.rb`), and has
 stock Nix read our bucket and us read its.
+`stores.sh` has `--eval-store`, `copy --profile`, `store make-content-addressed` between stores and the roots daemon.
 `settings.sh` has the settings, log formats, hooks, restricted evaluation and the debugger, whose behaviour was compared with stock Nix by hand;
 `settings.expected` is what this tool prints.
 `web.sh` downloads from a server that breaks off, is busy, sends us around or says nothing (`web-server.rb`).
@@ -489,9 +507,8 @@ commands. `env.sh` is for `nix-env`, `nix-channel` and `--profile`; to record wh
 - **User namespaces must be allowed.** Ubuntu 23.10 and later restrict them
   (`kernel.apparmor_restrict_unprivileged_userns`), as do some containers' seccomp profiles; root with `CAP_SYS_ADMIN` needs
   none. Inside, `sudo` and other setuid programs do not work, and files of other users appear as nobody's.
-- **Not implemented** (each is an error): what "The old commands" names; `copy --profile`; `--eval-store` other than `auto`; `--from` and `--to` of
-  `store make-content-addressed`; `store roots-daemon`; `flake clone` of a specific commit
-  (stock Nix has none either).
+- **Not implemented** (each is an error): what "The old commands" names; `--eval-store` with a store that is not a directory, or with a command that
+  runs something (`run`, `shell`, `develop`, the old commands); `copy --profile` with `--to`; `flake clone` of a specific commit (stock Nix has none either).
 - A realisation is not copied to `ssh://` stores, whose protocol has none, with a warning. `ssh-ng://` takes it.
 - A folder that has the store in it cannot be copied to the store: a `path:` flake with `--store ./s` is refused. A Git repository that does not
   track the store can be a flake.
