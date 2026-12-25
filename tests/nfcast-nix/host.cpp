@@ -152,12 +152,119 @@ static void files(const Str &dir) {
   is("scopedImport", run("scopedImport { x = 4; } ./sub", dir), "5");
   is("pathExists", run("map builtins.pathExists [ ./data ./none ]", dir), "[ true false ]");
 }
+// --- the collector ---
+struct WeakHost : TestHost {
+  uintptr_t seen = 0;   // its complement: this object is on the stack too
+  bool went = false;
+  void marked() override {
+    if (seen && !interp->alive((const void *)~seen)) went = true, seen = 0;
+  }
+};
+// overwrites what earlier calls left on the stack
+__attribute__((noinline)) static void wipe() {
+  volatile char b[64 << 10];
+  for (size_t i = 0; i < sizeof b; i++) b[i] = 0;
+}
+template <class F> __attribute__((noinline)) static void apart(F f) { f(); }
+static void collector() {
+  WeakHost h;
+  State st(h);
+  Enter in(st);
+  st.collectAfter(1 << 20);
+  setBuiltins();
+  // In frames of their own, which wipe() overwrites: a word that an evaluation leaves in this one stays, and when the kernel maps a
+  // later large object where that pointed to, the search of the stack finds it there and keeps the object.
+  apart([] { is("a loop", run("let f = n: if n < 2 then n else f (n - 1) + f (n - 2); in f 24"), "46368"); });
+  is("... was collected", std::to_string(st.collections > 2), "1");
+  wipe(), st.collect();
+  is("... and left little", std::to_string(st.liveBytes() < (1 << 20)), "1");
+  apart([] {
+    is("what lives on", run("let l = builtins.genList (x: { v = toString x; }) 20000; s = builtins.foldl' (a: b: a + builtins.stringLength b.v) 0; in [ (s l) (s l) ]"),
+       "[ 88890 88890 ]");
+  });
+  // large objects, in blocks and in mappings of their own
+  apart([] {
+    is("large lists", run("let l = n: builtins.length (builtins.genList (x: x) n); in map l [ 600 5000 100000 700000 40 ]"), "[ 600 5000 100000 700000 40 ]");
+  });
+  apart([] {
+    is("large strings", run("let d = s: n: if n == 0 then s else d (s + s) (n - 1); f = n: builtins.stringLength (d \"abcd\" n); in map f [ 5 11 14 21 3 ]"),
+       "[ 128 8192 65536 8388608 32 ]");
+  });
+  wipe(), st.collect();
+  is("... go", std::to_string(st.liveBytes() < (2 << 20)), "1");
+  // memory that is given out again is empty
+  is("used memory", run("builtins.foldl' (n: x: n + builtins.length (builtins.attrNames (builtins.listToAttrs (map (k: { name = \"k${toString k}\"; value = x; }) [ 1 2 3 x ])))) 0 (builtins.genList (x: x) 5000)"),
+     "19997");
+  // roots
+  Root kept, second;
+  apart([&] {
+    kept = newValue();
+    evalText("{ a = [ 1 (2 + 3) ]; }", "/", *kept.v);
+    h.seen = ~(uintptr_t)kept->at;
+  });
+  wipe(), st.collect();
+  apart([&] { is("a root", printValue(*kept.v), "{ a = «thunk»; }"); });
+  is("... keeps", std::to_string(h.went), "0");
+  apart([&] { second = kept, kept = nullptr; });
+  wipe(), st.collect();
+  is("... as its copy does", std::to_string(h.went), "0");
+  apart([&] { forceDeep(*second.v), is("... with what is not evaluated", printValue(*second.v), "{ a = [ 1 5 ]; }"), second = nullptr; });
+  wipe(), st.collect(), wipe(), st.collect();
+  is("... and lets go", std::to_string(h.went), "1");
+  // containers
+  Values many;
+  AttrsBuilder b;
+  for (int i = 0; i < 1000; i++) many.emplace_back(newValue())->mkStr("s" + std::to_string(i)), b.add("n" + std::to_string(i)).mkStr(std::to_string(i));
+  run("let f = n: if n < 2 then n else f (n - 1) + f (n - 2); in f 20");
+  st.collect();
+  bool ok = true;
+  Value set;
+  b.into(set);
+  for (int i = 0; i < 1000; i++) ok = ok && many[(size_t)i]->sv() == "s" + std::to_string(i) && set.at->find(intern("n" + std::to_string(i)))->v->sv() == std::to_string(i);
+  is("containers", std::to_string(ok), "1");
+  // the stack of the thread that waits
+  Value *here = newValue();
+  here->mkStr("waiting");
+  onEvalStack([&] {
+    run("let f = n: if n < 2 then n else f (n - 1) + f (n - 2); in f 20");
+    onEvalStack([] { interp->collect(), run("let f = n: if n < 2 then n else f (n - 1) + f (n - 2); in f 20"); });
+    interp->collect();
+  });
+  is("two stacks", Str(here->sv()), "waiting");
+  // a failed evaluation leaves its thunks as they were
+  Value v;
+  evalText("let x = builtins.length (builtins.genList (y: y) 100000) + throw \"mine\"; in { inherit x; }", "/", v);
+  for (int i = 0; i < 3; i++) {
+    Str m;
+    try {
+      force(*v.at->find(intern("x"))->v);
+    } catch (EvalError &e) {
+      m = e.what();
+    }
+    st.collect();
+    is("a failed thunk with a collector", m, "mine");
+  }
+  Str m;
+  {
+    State late(h);
+    Enter in2(late);
+    setBuiltins();
+    try {
+      late.collectAfter(1);
+    } catch (Error &e) {
+      m = e.what();
+    }
+    is("no collector", std::to_string(late.collect()), "0");
+  }
+  is("too late", m, "the collector has to be started before anything is evaluated");
+}
 int main(int, char **argv) {
   const Str dir = argv[1];
-  auto all = [&] {
+  auto all = [&](size_t after, unsigned stress) {
     TestHost h;
     State st(h);
     Enter in(st);
+    if (after) st.collectAfter(after), st.stress = stress;
     // a builtin of the host, under its own name in the outermost scope and in "builtins"
     AttrsBuilder more;
     addPrimOp(more, "twice", 1, [](Value **a, Pos p, Value &o) { o.mkInt(2 * forceInt(*a[0], p)); });
@@ -175,14 +282,21 @@ int main(int, char **argv) {
     is("... which counts more", run("builtins.langVersion 0"), "null");
     st.maxDepth = 2000;
     onEvalStack([&] { values(), lazy(), ahead(), sites(), hosts(h), files(dir); });
+    if (stress) st.stress = 100003;   // a stack that is full is long to search
     onThisStack();
+    st.stress = stress;
+    if (after) is("collected", std::to_string(st.collections > 0), "1");
     try {
       onEvalStack([] { throw EvalError("from the other stack"); });
     } catch (EvalError &e) {
       is("an error of another stack", e.what(), "from the other stack");
     }
   };
-  for (int i = 0; i < 2; i++) all();
+  for (int i = 0; i < 2; i++) all(0, 0);
+  // with a collector, and with one that runs at every allocation
+  all(256 << 10, 0), all(1 << 20, 1);
+  wipe();   // its frame has places that it has not written yet: what the tests above left there may be where a later object is mapped
+  collector();
   // interpreters do not know of each other, in one thread or in several
   TestHost h1, h2;
   State a(h1), b(h2);

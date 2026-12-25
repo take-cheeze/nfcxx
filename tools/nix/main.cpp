@@ -120,12 +120,12 @@ struct Item {   // one installable
   Str drv;                   // P.drv^out^dev: the derivation "P.drv!out", whose outputs are asked for
   std::shared_ptr<LockedFlake> flake;
 };
-std::map<Str, std::pair<std::shared_ptr<LockedFlake>, Value *>> openFlakes;
+std::map<Str, std::pair<std::shared_ptr<LockedFlake>, Root>> openFlakes;
 std::shared_ptr<LockedFlake> openFlake(const Str &ref, Value *&v) {
   auto &e = openFlakes[ref];
   if (!e.first) {
     e.first = std::make_shared<LockedFlake>(lockFlake(parseRef(ref, absPath("."), true), A.lock));
-    callFlake(*e.first, *(e.second = newValue()));
+    callFlake(*e.first, *(e.second = newValue()).v);
   }
   v = e.second;
   return e.first;
@@ -144,8 +144,8 @@ Value *autoCall(Value *v) {
         if (auto *x = all->find(f.name)) c.add(f.name, x->v);
       c.into(a);
     }
-    callFn(*v, *new Value(a), o);
-    v = new Value(o);
+    callFn(*v, *newValue(a), o);
+    v = newValue(o);
   }
   return v;
 }
@@ -416,7 +416,7 @@ int cmdEval() {
     Value f, r;
     evalText(*A.apply, absPath("."), f);
     callFn(f, *v, r);
-    v = new Value(r);
+    v = newValue(r);
   }
   CtxSet c;
   if (!A.writeTo.empty()) {
@@ -740,7 +740,7 @@ int cmdNixShell() {
 ReplHooks replHooks() {
   ReplHooks h;
   h.installable = [](const Str &s) { return resolve(s, pkgPrefixes, {"outputs"}).v; };
-  h.autoCall = [](Value &v) { v = *autoCall(new Value(v)); };
+  h.autoCall = [](Value &v) { v = *autoCall(newValue(v)); };
   h.flake = [](const Str &s) {
     Value *v = nullptr;
     openFlake(s, v);
@@ -1575,7 +1575,13 @@ int dispatch() {
   if (!conf.pure || A.file || A.expr) {
     if (A.file) conf.pure = false;   // as in Nix, --file reads the file system
   }
-  if (command == "repl") conf.pure = false;
+  if (command == "repl") {
+    conf.pure = false;
+    // the only command that goes on for long; what the others make is gone with the process. The variable is for tests: also at each N-th allocation
+    const Str every = getEnv("NFCXX_NIX_TEST_GC");
+    nixState().collectAfter(every.empty() ? (size_t)64 << 20 : (size_t)1 << 20);
+    if (!every.empty()) nixState().stress = (unsigned)std::stoul(every);
+  }
   if (!A.include.empty()) conf.include = A.include;
   if (command == "nix-shell") prepareNixShell();
   if (oldCommand(command)) conf.pure = O.pure.value_or(false), setSearchPath(O.include);
