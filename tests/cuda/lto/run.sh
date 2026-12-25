@@ -164,6 +164,11 @@ X
 (cd "$out" && NFCXX_CUDA_GROUP_LINES=1 "$root/nfcxx" -I"$CUDA_HOME/include" many.cu -L. -lcudart -o many > many.log 2>&1; LD_LIBRARY_PATH=. ./many > many.run)
 expect "groups: a module for each set of kernels that share variables" "3 4" "$(grep -c '^load' "$out/many.run") $(grep -c '^launch' "$out/many.run")"
 
+# --- a __constant__ variable does not keep kernels together: each image has a copy
+(cd "$out" && NFCXX_CUDA_GROUP_LINES=1 "$root/nfcxx" -I"$CUDA_HOME/include" "$OLDPWD/consts.cu" -L. -lcudart -o consts > consts.log 2>&1; LD_LIBRARY_PATH=. ./consts > consts.run)
+expect "consts: two images, and a write reaches both" "2 4" \
+  "$(grep -c '^load' "$out/consts.run") $(grep -c '^global scale 8' "$out/consts.run" | awk '{print $1 >= 3 ? 4 : $1}')"
+
 # --- the separate device link (nvcc -dlink), then a host link by the C++ compiler alone
 "$root/scripts/nfcxx-cuda" -arch=sm_80 -rdc=true -dlink -shared "$out/share_main.o" "$out/share_lib.o" -L"$out" -lcudart -o "$out/dlink.o" > "$out/dlink.log" 2>&1
 g++ "$out/share_main.o" "$out/share_lib.o" "$out/dlink.o" -L"$out" -lcudart -ldl -o "$out/dlinked" > "$out/dlinked.log" 2>&1
@@ -202,9 +207,12 @@ else
   sed 's/total = total + x;/total = total + x + 1;/' share_lib.cu > "$out/nv_mutant.cu"; cp share.cuh "$out/"
   job nv vars.cu "${rt[@]}" -o "$out/nv_vars"
   job nv -flto share_main.cu share_lib.cu "${rt[@]}" -o "$out/nv_share"
+  export NFCXX_CUDA_GROUP_LINES=1   # an image for each kernel
+  job nv consts.cu "${rt[@]}" -o "$out/nv_consts"; job nv -flto consts.cu "${rt[@]}" -o "$out/nv_consts_lto"
+  unset NFCXX_CUDA_GROUP_LINES
   job nv -flto share_main.cu "$out/nv_mutant.cu" "${rt[@]}" -o "$out/nv_mutant"; wait
   nvrun() { LD_LIBRARY_PATH=$CUDA_HOME/lib64 timeout 60 "$out/nv_$1" 2>&1 | tail -n 1; }
-  for p in vars share; do expect "NVIDIA GPU: $p" "$p: ok" "$(nvrun $p)"; done
+  for p in vars share consts consts_lto; do expect "NVIDIA GPU: $p" "${p%_lto}: ok" "$(nvrun $p)"; done
   expect "NVIDIA GPU: a mutant of share_lib.cu is caught" "share: FAILED" "$(nvrun mutant)"
 fi
 
@@ -217,14 +225,14 @@ else
   export NFCXX_CUDA_TARGET=amdgpu NFCXX_AMDGPU_ARCH=$arch NFCXX_BACKEND=gcc
   amd() { local log=$out/amd.$BASHPID.log; "$root/nfcxx" -std=c++17 -I"$root/lib/hip" -I"$rocm/include" "$@" > "$log" 2>&1 || { bad "amd: $*" "$(grep -E 'error|refused|nfcxx:' "$log")"; }; }
   hip=(-L"$rocm/lib" -lamdhip64 -Wl,-rpath,"$rocm/lib")
-  job amd vars.cu "${hip[@]}" -o "$out/amd_vars"
+  job amd vars.cu "${hip[@]}" -o "$out/amd_vars"; job amd consts.cu "${hip[@]}" -o "$out/amd_consts"
   job amd -flto share_main.cu share_lib.cu "${hip[@]}" -o "$out/amd_share_one"
   job amd -flto -c share_main.cu -o "$out/amd_main.o"; job amd -flto -c share_lib.cu -o "$out/amd_lib.o"; wait
   rm -f "$out/libamd.a"; ar rcs "$out/libamd.a" "$out/amd_lib.o"
   job amd -flto "$out/amd_main.o" "$out/libamd.a" "${hip[@]}" -o "$out/amd_share"; wait
   sed 's/total = total + x;/total = total + x + 1;/' share_lib.cu > "$out/mutant.cu"; cp share.cuh "$out/"
   amd -flto share_main.cu "$out/mutant.cu" "${hip[@]}" -o "$out/amd_mutant"
-  for p in vars share share_one; do expect "$arch: $p" "${p%_one}: ok" "$(timeout 60 "$out/amd_$p" 2>&1 | tail -n 1)"; done
+  for p in vars share share_one consts; do expect "$arch: $p" "${p%_one}: ok" "$(timeout 60 "$out/amd_$p" 2>&1 | tail -n 1)"; done
   expect "$arch: a mutant of share_lib.cu is caught" "share: FAILED" "$(timeout 60 "$out/amd_mutant" 2>&1 | tail -n 1)"
 fi
 [ $fail = 0 ] && echo "cuda lto: all ok" || echo "cuda lto: FAILED"

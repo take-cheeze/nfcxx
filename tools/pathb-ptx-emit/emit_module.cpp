@@ -546,8 +546,9 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
   // Grouping. The entries (the kernels, in the given order; without kernels, the entry points) are partitioned greedily
   // into modules. A module holds the union of its entries' closures, the data its functions reference, and stays within
   // the budget (PTX lines of its functions, bytes of its constant data). A closure is added whole, or else the entry starts a
-  // new module. A helper that two modules need is a .func in both (allowed: .func symbols are not .visible). A .global
-  // (or a __constant__ variable, a .visible .const) is one object that is written, so it cannot be split: the entries that reach one go into one module, next to each other.
+  // new module. A helper that two modules need is a .func in both (allowed: .func symbols are not .visible). A .global is
+  // a mutable object, so it cannot be split: the entries that reach one go into one module, next to each other. A __constant__ variable (a
+  // .visible .const) has a copy in each module that names it: kernels only read it, and the host writes all the copies.
   const size_t n = fns.size(), nd = dd.items.size();
   std::map<std::string, size_t> index_of;
   for (size_t k = 0; k < n; k++)
@@ -575,7 +576,7 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
   std::vector<size_t> cluster(entries.size());
   for (size_t i = 0; i < entries.size(); i++) cluster[i] = i;
   bool any_global = false;
-  for (const DataDecl &it : dd.items) any_global = any_global || it.one_object();
+  for (const DataDecl &it : dd.items) any_global = any_global || it.kind == DataDecl::Global;
   if (any_global) {
     auto root = [&](size_t i) {
       while (cluster[i] != i) i = cluster[i];
@@ -592,7 +593,7 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
         reached[k] = 1;
         for (size_t c : callee_idx[k]) stack.push_back(c);
         for (size_t d : refs[k]) {
-          if (!dd.items[d].one_object()) continue;
+          if (!dd.items[d].kind == DataDecl::Global) continue;
           if (first_user[d] < 0) {
             first_user[d] = static_cast<int>(i);
             continue;
@@ -657,7 +658,7 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
         if (data_in[d] || seen_d[d] == stamp) continue;
         seen_d[d] = stamp;
         const DataDecl &it = dd.items[d];
-        if (it.one_object() && owner[d] != -1)
+        if (it.kind == DataDecl::Global && owner[d] != -1)
           throw Refused("global " + it.sym + " is used by kernels of two modules: the modules cannot be split");
         t.data.push_back(d);
         if (it.kind == DataDecl::String || it.kind == DataDecl::Const) t.bytes += it.bytes;
@@ -692,7 +693,7 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
     for (size_t d : t.data) {
       data_in[d] = 1;
       g.data.push_back(d);
-      if (dd.items[d].one_object()) owner[d] = static_cast<int>(cur);
+      if (dd.items[d].kind == DataDecl::Global) owner[d] = static_cast<int>(cur);
     }
     g.kernels.push_back(fns[e]->name());
     cur_lines = t.lines;
@@ -701,10 +702,10 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
 
   // a device variable that no kernel uses: the host can still write and read it
   for (size_t d = 0; d < nd; d++)
-    if (dd.items[d].visible && owner[d] == -1 && !groups.empty()) {
+    if (dd.items[d].visible && !groups.empty() && std::none_of(groups.begin(), groups.end(), [&](const Group &g) {
+          return std::find(g.data.begin(), g.data.end(), d) != g.data.end();
+        }))
       groups[0].data.push_back(d);
-      owner[d] = 0;
-    }
 
   // The modules' texts are put together on the emit's threads, and written in their order.
   std::vector<std::string> outs(groups.size());

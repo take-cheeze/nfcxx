@@ -1479,6 +1479,7 @@ std::optional<std::vector<uint8_t>> init_bytes(const Node *init, long long size,
       long long off = static_cast<long long>(as_int(&at(f, 1)));
       Ty t = parse_type(&at(f, 2));
       const Node &c = at(f, 3);
+      if (head_of(c) == "null") continue;  // a null pointer: zero bytes
       if (head_of(c) != "const") return std::nullopt;
       if (off < 0 || off + type_size(t) > size) return std::nullopt;
       uint64_t v = 0;

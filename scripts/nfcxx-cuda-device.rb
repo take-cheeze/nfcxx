@@ -683,7 +683,7 @@ class CudaDevicePlan
   public
 
   # The link's part (scripts/pathb-lto-cuda.rb): the images of the merged module IR for the kernels NAMES and the variables
-  # VARS (IR names), in DIR. Returns [the image files, {kernel or variable => index}], or nil with why in ERR.
+  # VARS (IR names), in DIR. Returns [the image files, {kernel => index, variable => indexes}], or nil with why in ERR.
   def link_images(ir, names, vars, dir, err)
     setup
     @dev = "#{dir}/device"
@@ -704,11 +704,11 @@ class CudaDevicePlan
       next unless file
       kernels.each { |k| index[k] = images.size }
       if vars.any? && !amd?
-        File.binread("#{@groups_dir}/#{file}").scan(/^\.visible \.(?:global|const) \.align \d+ \.b8 ([^\s\[]+)\[/) { |(v)| index[v] = images.size }
+        File.binread("#{@groups_dir}/#{file}").scan(/^\.visible \.(?:global|const) \.align \d+ \.b8 ([^\s\[]+)\[/) { |(v)| (index[v] ||= []) << images.size }
       end
       images << "#{@groups_dir}/#{file.delete_suffix(".ptx")}.#{image_ext}"
     end
-    vars.each { |v| index[v] = 0 } if amd?
+    vars.each { |v| index[v] = [0] } if amd?
     [images, index]
   rescue CudaStop
     nil

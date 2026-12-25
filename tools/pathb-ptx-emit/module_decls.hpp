@@ -14,7 +14,8 @@
 // (cudaLibraryGetGlobal), so it is a .visible .global (or .const, constant_variable) whatever its linkage in the IR is (a zero static is otherwise a
 // __shared__ object), and it is in the module when no function names it too.
 extern std::set<std::string> g_device_vars;
-// Is the (global ...) form a __constant__ variable? It is a .visible .const: memory that the host alone writes.
+// Is the (global ...) form a __constant__ variable? It is a .visible .const, which only the host writes: each module that names it has a
+// copy.
 bool constant_variable(const Node &global);
 
 // The names of the module's data symbols, by the Ruby's @shared, @globals, @consts, @externs and @strings (the keys of
@@ -51,8 +52,6 @@ struct DataDecl {
   bool visible = false;  // a device variable (--var): in the module whether or not a function names it
   size_t bytes = 0;  // the constant data's size (String and Const); 0 otherwise
   std::string line;
-  // An object that kernels or the host write: it cannot have a copy in each module
-  bool one_object() const { return kind == Global || visible; }
 };
 struct DataDecls {
   std::vector<DataDecl> items;  // in the output order: the strings, the shared, the global and the constant symbols

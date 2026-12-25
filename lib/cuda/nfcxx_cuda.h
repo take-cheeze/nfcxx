@@ -237,58 +237,67 @@ struct __nfcxx_vars_init {
   }
 };
 
-// The variable's address and size on the current device
-inline cudaError_t __nfcxx_find_var(const void *host, void **address, std::size_t *size) {
+// The variable's copies on the current device, COUNT bytes from OFFSET of each. A __device__ variable has one. A __constant__ one
+// has a copy in each image whose kernels read it: only the host writes it, and writes them all.
+inline cudaError_t __nfcxx_find_var(const void *host, std::size_t count, std::size_t offset, std::vector<void *> &copies,
+                                    std::size_t *size = nullptr) {
   auto range = __nfcxx_var_registry().equal_range(host);
-  for (auto it = range.first; it != range.second; ++it)
-    if (cudaLibraryGetGlobal(address, size, it->second.library, it->second.name) == cudaSuccess) return cudaSuccess;
-  return cudaErrorInvalidSymbol;
+  for (auto it = range.first; it != range.second; ++it) {
+    void *address = nullptr;
+    std::size_t bytes = 0;
+    if (cudaLibraryGetGlobal(&address, &bytes, it->second.library, it->second.name) != cudaSuccess) continue;
+    if (offset > bytes || count > bytes - offset) return cudaErrorInvalidValue;
+    if (size) *size = bytes;
+    copies.push_back(static_cast<char *>(address) + offset);
+  }
+  return copies.empty() ? cudaErrorInvalidSymbol : cudaSuccess;
 }
-inline cudaError_t __nfcxx_var_at(const void *host, std::size_t count, std::size_t offset, void **address) {
-  std::size_t size = 0;
-  cudaError_t err = __nfcxx_find_var(host, address, &size);
+// (one with several copies has no single address)
+template <typename T>
+inline cudaError_t __nfcxx_cudaGetSymbolAddress(void **address, const T &symbol) {
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), 0, 0, copies);
   if (err != cudaSuccess) return err;
-  if (offset > size || count > size - offset) return cudaErrorInvalidValue;
-  *address = static_cast<char *>(*address) + offset;
+  if (copies.size() != 1) return cudaErrorInvalidSymbol;
+  *address = copies[0];
   return cudaSuccess;
 }
 template <typename T>
-inline cudaError_t __nfcxx_cudaGetSymbolAddress(void **address, const T &symbol) {
-  std::size_t size;
-  return __nfcxx_find_var(__builtin_addressof(symbol), address, &size);
-}
-template <typename T>
 inline cudaError_t __nfcxx_cudaGetSymbolSize(std::size_t *size, const T &symbol) {
-  void *address;
-  return __nfcxx_find_var(__builtin_addressof(symbol), &address, size);
+  std::vector<void *> copies;
+  return __nfcxx_find_var(__builtin_addressof(symbol), 0, 0, copies, size);
 }
 template <typename T>
 inline cudaError_t __nfcxx_cudaMemcpyToSymbol(const T &symbol, const void *src, std::size_t count, std::size_t offset = 0,
                                               cudaMemcpyKind kind = cudaMemcpyHostToDevice) {
-  void *p;
-  cudaError_t err = __nfcxx_var_at(__builtin_addressof(symbol), count, offset, &p);
-  return err != cudaSuccess ? err : cudaMemcpy(p, src, count, kind);
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), count, offset, copies);
+  for (void *p : copies)
+    if (err == cudaSuccess) err = cudaMemcpy(p, src, count, kind);
+  return err;
 }
 template <typename T>
 inline cudaError_t __nfcxx_cudaMemcpyToSymbolAsync(const T &symbol, const void *src, std::size_t count, std::size_t offset = 0,
                                                    cudaMemcpyKind kind = cudaMemcpyHostToDevice, cudaStream_t stream = 0) {
-  void *p;
-  cudaError_t err = __nfcxx_var_at(__builtin_addressof(symbol), count, offset, &p);
-  return err != cudaSuccess ? err : cudaMemcpyAsync(p, src, count, kind, stream);
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), count, offset, copies);
+  for (void *p : copies)
+    if (err == cudaSuccess) err = cudaMemcpyAsync(p, src, count, kind, stream);
+  return err;
 }
 template <typename T>
 inline cudaError_t __nfcxx_cudaMemcpyFromSymbol(void *dst, const T &symbol, std::size_t count, std::size_t offset = 0,
                                                 cudaMemcpyKind kind = cudaMemcpyDeviceToHost) {
-  void *p;
-  cudaError_t err = __nfcxx_var_at(__builtin_addressof(symbol), count, offset, &p);
-  return err != cudaSuccess ? err : cudaMemcpy(dst, p, count, kind);
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), count, offset, copies);
+  return err != cudaSuccess ? err : cudaMemcpy(dst, copies[0], count, kind);
 }
 template <typename T>
 inline cudaError_t __nfcxx_cudaMemcpyFromSymbolAsync(void *dst, const T &symbol, std::size_t count, std::size_t offset = 0,
                                                      cudaMemcpyKind kind = cudaMemcpyDeviceToHost, cudaStream_t stream = 0) {
-  void *p;
-  cudaError_t err = __nfcxx_var_at(__builtin_addressof(symbol), count, offset, &p);
-  return err != cudaSuccess ? err : cudaMemcpyAsync(dst, p, count, kind, stream);
+  std::vector<void *> copies;
+  cudaError_t err = __nfcxx_find_var(__builtin_addressof(symbol), count, offset, copies);
+  return err != cudaSuccess ? err : cudaMemcpyAsync(dst, copies[0], count, kind, stream);
 }
 // (the runtime's own calls know the variables that its fat binaries registered, not these)
 #define cudaGetSymbolAddress(...) __nfcxx_cudaGetSymbolAddress(__VA_ARGS__)
@@ -316,30 +325,44 @@ struct __nfcxx_lto_unit {
 };
 extern "C" const char __nfcxx_cuda_link_with_flto;   // defined by the link step only: another link of the unit fails by this name
 
-// The entry of the unit's table (its kernels or its variables), with its library loaded
+// The library of an image of the link, loaded at its first use
+inline cudaLibrary_t __nfcxx_lto_library(const __nfcxx_lto_unit *unit, unsigned long module) {
+  cudaLibrary_t *lib = &unit->libraries[module];
+  if (*lib == nullptr && cudaLibraryLoadData(lib, unit->images[module], nullptr, nullptr, 0, nullptr, nullptr, 0) != cudaSuccess) {
+    std::fprintf(stderr, "nfcxx: cannot load the device image of this link\n");
+    std::abort();
+  }
+  return *lib;
+}
+[[noreturn]] inline void __nfcxx_lto_missing(const char *entry) {
+  std::fprintf(stderr, "nfcxx: the link has no device code for %s\n", entry);
+  std::abort();
+}
+// The entry of the unit's kernel table, with its library loaded
 inline const __nfcxx_lto_kernel *__nfcxx_lto_find(const __nfcxx_lto_unit *unit, const __nfcxx_lto_kernel *table,
                                                   std::size_t count, std::size_t i, const char *entry) {
   // (both tables are in the unit's order, so the first try is the hit unless a kernel has two host addresses)
   for (std::size_t n = 0; n < count; n++) {
     const __nfcxx_lto_kernel *k = &table[(i + n) % count];
     if (std::strcmp(k->entry, entry) != 0) continue;
-    cudaLibrary_t *lib = &unit->libraries[k->module];
-    if (*lib == nullptr &&
-        cudaLibraryLoadData(lib, unit->images[k->module], nullptr, nullptr, 0, nullptr, nullptr, 0) != cudaSuccess) {
-      std::fprintf(stderr, "nfcxx: cannot load the device image of this link\n");
-      std::abort();
-    }
+    __nfcxx_lto_library(unit, k->module);
     return k;
   }
-  std::fprintf(stderr, "nfcxx: the link has no device code for %s\n", entry);
-  std::abort();
+  __nfcxx_lto_missing(entry);
 }
 
 inline void __nfcxx_cuda_register_lto(const __nfcxx_lto_unit *unit, const __nfcxx_kernel_entry *table, std::size_t count,
                                       const __nfcxx_kernel_entry *vars, std::size_t var_count) {
   for (std::size_t i = 0; i < var_count; i++) {
-    const __nfcxx_lto_kernel *found = __nfcxx_lto_find(unit, unit ? unit->vars : nullptr, unit ? unit->var_count : 0, i, vars[i].entry);
-    __nfcxx_var_registry().insert({vars[i].host, {unit->libraries[found->module], found->name}});
+    bool any = false;
+    // (a __constant__ variable has a line for each image with a copy)
+    for (std::size_t n = 0; unit && n < unit->var_count; n++) {
+      const __nfcxx_lto_kernel &v = unit->vars[n];
+      if (std::strcmp(v.entry, vars[i].entry) != 0) continue;
+      __nfcxx_var_registry().insert({vars[i].host, {__nfcxx_lto_library(unit, v.module), v.name}});
+      any = true;
+    }
+    if (!any) __nfcxx_lto_missing(vars[i].entry);
   }
   for (std::size_t i = 0; i < count; i++) {
     const __nfcxx_lto_kernel *found = __nfcxx_lto_find(unit, unit ? unit->kernels : nullptr, unit ? unit->count : 0, i, table[i].entry);

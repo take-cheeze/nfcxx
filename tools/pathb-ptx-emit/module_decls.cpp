@@ -113,6 +113,7 @@ std::optional<std::string> device_var_init(const Node *init, const std::string &
         }
       continue;
     }
+    if (head_is(f, "scalar") && len(f) == 4 && head_is(at(f, 3), "null")) continue;  // a null pointer: zero bytes
     if (!head_is(f, "scalar") || len(f) != 4 || !head_is(at(f, 3), "const")) throw bad("its initializer is not a constant value");
     const Ty t = parse_type(at(f, 2));
     if (!(t.kind == "int" || t.kind == "float") || t.size > 8 || off < 0 || off + t.size > size) throw bad("an initializer of this type is not lowered");

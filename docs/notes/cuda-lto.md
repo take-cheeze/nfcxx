@@ -65,8 +65,10 @@ image with `cudaLibraryGetGlobal`.
 - The rewriter lists a unit's variables (`--kernels=FILE` writes `FILE.vars`), and the emitters take their IR names as `--var=NAME`: a
   `.visible .global` in PTX, a `protected addrspace(1) externally_initialized` global on AMD. A `__constant__` variable is a
   `.visible .const` in PTX: the rewriter gives it the section `.nv.constant`, which the IR and the merge keep.
-- A variable is one object, so the kernels that share one are always in one image: the emitter keeps them in one module, and with
-  `-flto` a unit that has a variable gets its image from the link.
+- A `__device__` variable is one object, so the kernels that share one are always in one image: the emitter keeps them in one module.
+- A `__constant__` variable has a copy in each image whose kernels read it, so it does not keep kernels together. The host writes all
+  the copies; `cudaGetSymbolAddress` of a variable with several copies is `cudaErrorInvalidSymbol`.
+- With `-flto` a unit that has a variable gets its image from the link.
 - Without `-flto` the host's object is internal to the unit, as the variable is.
 
 ## AMD GPUs
@@ -93,4 +95,4 @@ units there, in the directory `NFCXX_LTO_CACHE` or `NFCXX_CACHE` names. The key 
 - `__managed__` variables, and `const` device variables read from the host by their symbol.
 - A device variable whose initializer has an address (`__device__ int *p = &x;`) is refused.
 - `-flto=thin` merges the device code, as `-flto` does. `ld -r` keeps the sections of its inputs, and the final link runs the step.
-- Kernels that share variables cannot be split: a set that is over the PTX size budget (`NFCXX_CUDA_MAX_PTX_LINES`) is refused.
+- Kernels that share `__device__` variables cannot be split: a set that is over the PTX size budget (`NFCXX_CUDA_MAX_PTX_LINES`) is refused.

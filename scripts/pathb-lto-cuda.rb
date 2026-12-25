@@ -209,7 +209,7 @@ module PathbLtoCuda
   end
 
   # Compile UNITS as one module. Returns [the image files, [[unit, its kernels, its variables], ...]], each a list of
-  # [name, its name in the image, image].
+  # [name, its name in the image, image] (a __constant__ variable: one for each image that has a copy).
   def compile(units, dir, jobs)
     FileUtils.mkdir_p(dir)
     wanting = units.select(&:wants?)
@@ -236,7 +236,7 @@ module PathbLtoCuda
     keep(units, dir)
     raise Failed, why(File.exist?(err) ? File.read(err) : "", wanting, units) unless images
     PathbLto.note("device code compiled together: #{units.map(&:label).join(", ")} (#{table.sum { |_, ks| ks.size }} kernels#{", #{vars.size} variables" unless vars.empty?})")
-    [images, table.map { |u, *lists| [u, *lists.map { |ks| ks.map { |k, n| [k, n, index.fetch(n)] } }] }]
+    [images, table.map { |u, *lists| [u, *lists.map { |ks| ks.flat_map { |k, n| [*index.fetch(n)].map { |i| [k, n, i] } } }] }]
   end
 
   def cache_dir = [ENV["NFCXX_LTO_CACHE"], ENV["NFCXX_CACHE"]].find { |d| !d.to_s.empty? }
