@@ -116,6 +116,7 @@ HOST_DEFAULT int mrbbc_uv_pipe(int fds[2]) { (void)fds; return NO; }
 HOST_DEFAULT long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size) { (void)fd; (void)data; (void)size; return NO; }
 HOST_DEFAULT int mrbbc_uv_env_set(const char *name, const char *value) { (void)name; (void)value; return NO; }
 HOST_DEFAULT int mrbbc_uv_fork(void) { return NO; }
+HOST_DEFAULT int mrbbc_uv_can_fork(void) { return 0; }
 HOST_DEFAULT int mrbbc_uv_syscall(const long *args, int n, long *result) { (void)args; (void)n; (void)result; return NO; }
 /* an empty environment */
 HOST_DEFAULT char **mrbbc_uv_env_merge(char *const *names, char *const *values, long n, int clear) {

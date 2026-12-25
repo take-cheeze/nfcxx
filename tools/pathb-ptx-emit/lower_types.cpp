@@ -200,6 +200,7 @@ std::string string_const_sym(const std::string &name) { return ptx_sym(STRING_PR
 
 std::string float_lit(const std::string &text, const Ty &t) {
   if (text == "+Infinity" || text == "Infinity") return t.size == 4 ? "0f7F800000" : "0d7FF0000000000000";
+  if (text == "NaN" || text == "+NaN") return t.size == 4 ? "0f7FC00000" : "0d7FF8000000000000";
   if (text == "-Infinity") return t.size == 4 ? "0fFF800000" : "0dFFF0000000000000";
   // a decimal with a point and an optional exponent (what the IR prints)
   size_t points = 0, digits = 0;
@@ -355,16 +356,19 @@ std::optional<ByteInit> byte_const_init(const Node *init, const std::string &nam
     const Node *f = at(init, i);
     const std::string *h = head_of(f);
     if (h && *h == "scalar") {
-      if (len(f) != 4 || !head_is(at(f, 3), "const")) return std::nullopt;
+      const bool null = len(f) == 4 && head_is(at(f, 3), "null");  // a null pointer: eight zero bytes
+      if (len(f) != 4 || !(null || head_is(at(f, 3), "const"))) return std::nullopt;
       i128 off = as_int(at(f, 1));
       Ty t = parse_type(at(f, 2));
-      if (!(is_int(t) || is_float(t))) return std::nullopt;
-      i128 cnt = t.size;
+      if (!(is_int(t) || is_float(t) || (null && is_ptr(t)))) return std::nullopt;
+      i128 cnt = null ? 8 : t.size;
       if (!(cnt > 0) || !(off + cnt <= size)) return std::nullopt;
       // A negative offset is not modeled: Ruby indexes from the end there (the IR never writes one).
       if (off < 0) return std::nullopt;
-      i128 v;
-      if (is_float(t)) {
+      i128 v = 0;
+      if (null) {
+        // zero
+      } else if (is_float(t)) {
         if (cnt != 4) throw Refused("global " + name + ": a float constant is not lowered");
         auto bits = float32_bits(to_s(at(at(f, 3), 2)));
         if (!bits) throw Refused("global " + name + ": float constant is not exactly a 32-bit float");
@@ -414,15 +418,16 @@ bool all_zero_init(const Node *init, i128 size) {
     const Node *f = at(init, i);
     const std::string *h = head_of(f);
     if (h && *h == "scalar") {
-      if (len(f) != 4 || !head_is(at(f, 3), "const")) return false;
+      const bool null = len(f) == 4 && head_is(at(f, 3), "null");  // a null pointer
+      if (len(f) != 4 || !(null || head_is(at(f, 3), "const"))) return false;
       Ty t = parse_type(at(f, 2));
-      if (!(is_int(t) || is_float(t))) return false;
+      if (!(is_int(t) || is_float(t) || (null && is_ptr(t)))) return false;
       i128 off = as_int(at(f, 1));
-      i128 cnt = t.size;
+      i128 cnt = null ? 8 : t.size;
       if (!(cnt > 0) || !(off + cnt <= size)) return false;
       if (off < 0) return false;   // not modeled, see byte_const_init
       // the text is zero when it has only the characters of a zero literal (0, ., -, +, e, E)
-      for (char c : to_s(at(at(f, 3), 2)))
+      for (char c : null ? std::string() : to_s(at(at(f, 3), 2)))
         if (c != '0' && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E') return false;
       for (i128 k = 0; k < cnt; k++) covered[static_cast<size_t>(off + k)] = true;
     } else if (h && *h == "zero") {

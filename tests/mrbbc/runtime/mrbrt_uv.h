@@ -70,6 +70,7 @@ int mrbbc_uv_pipe(int fds[2]);                       /* fds[0] reads what fds[1]
 long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size);
 int mrbbc_uv_env_set(const char *name, const char *value); /* this process's environment (VALUE NULL: NAME is removed) */
 int mrbbc_uv_fork(void); /* fork(2): the child's pid (mrbbc_uv_child_wait waits for it), 0 in the child */
+int mrbbc_uv_can_fork(void); /* 1 where the host has it */
 /* syscall(2) of ARGS[0..n) (n <= 7; ARGS[0] is the number): 0 with its result in *RESULT, or the error */
 int mrbbc_uv_syscall(const long *args, int n, long *result);
 char **mrbbc_uv_env_merge(char *const *names, char *const *values, long n, int clear);

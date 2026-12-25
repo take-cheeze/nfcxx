@@ -94,17 +94,21 @@ bool FnCtx::call(const Node &x, const std::string &dest, const Ty &dty) {
     return true;
   }
   if (find_str(WARP_SHUFFLES, WARP_SHUFFLES_N, name) || find_str(WARP_VOTES, WARP_VOTES_N, name) ||
-      find_atomic(name) || name == "__nfcxx_reduce_add_sync") {
+      find_atomic(name) || name.compare(0, 15, "__nfcxx_reduce_") == 0 || name == "__nfcxx_match_any_sync") {
     device_builtin(name, x, dest, ty);
     return true;
   }
   return false;
 }
 
-void FnCtx::full_mask(const Node &op, const std::string &name) {
+// The warp mask of a shuffle, vote, match or reduction: the full mask is the immediate, any other mask its register.
+std::string FnCtx::warp_mask(const Node &op, const std::string &name) {
   Operand m = operand(op);
-  if (m.text != "4294967295" && m.text != "-1")
-    throw Refused(name + ": only the full-warp mask 0xffffffff is lowered (mask operand " + m.text + ")");
+  if (!(m.ty.kind == "int" && m.ty.size == 4)) throw Refused(name + ": mask of type " + m.ty.kind);
+  auto c = const_regs.find(m.text);
+  if (m.text == "4294967295" || m.text == "-1" || (c != const_regs.end() && static_cast<unsigned>(c->second) == 0xffffffffu))
+    return "0xffffffff";
+  return reg_of(m.text, m.ty);
 }
 
 void FnCtx::device_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty) {
@@ -112,8 +116,10 @@ void FnCtx::device_builtin(const std::string &name, const Node &x, const std::st
   auto arg = [&x](size_t i) -> const Node & { return at(x, 3 + i); };
   if (dest.empty()) throw Refused(name + " has no value");
   if (const KvStr *sh = find_str(WARP_SHUFFLES, WARP_SHUFFLES_N, name)) {
-    if (nargs != 3) throw Refused(name + " takes (mask, value, lane)");
-    full_mask(arg(0), name);
+    // the _w form has the packed clamp and width-mask operand of PTX (__shfl_*_sync with a width)
+    const bool has_width = ends_with(name, "_w");
+    if (nargs != (has_width ? 4u : 3u)) throw Refused(name + " takes (mask, value, lane" + (has_width ? ", width)" : ")"));
+    const std::string mask = warp_mask(arg(0), name);
     bool isf = ends_with(name, "_f");
     if (!((isf ? ty.kind == "float" : ty.kind == "int") && type_size(ty) == 4))
       throw Refused(name + " returns " + ty.kind);
@@ -134,20 +140,25 @@ void FnCtx::device_builtin(const std::string &name, const Node &x, const std::st
     }
     std::string mode = sh->value;
     std::string clamp = mode == "up" ? "0" : "31";
+    if (has_width) {
+      Operand w = operand(arg(3));
+      if (!(w.ty.kind == "int" && w.ty.size == 4)) throw Refused(name + ": width of type " + w.ty.kind);
+      clamp = reg_of(w.text, w.ty);
+    }
     if (isf) {
       std::string bits = fresh("r");
       std::string out = fresh("r");
       emit("mov.b32 " + bits + ", " + src + ";");
-      emit("shfl.sync." + mode + ".b32 " + out + ", " + bits + ", " + lr + ", " + clamp + ", 0xffffffff;");
+      emit("shfl.sync." + mode + ".b32 " + out + ", " + bits + ", " + lr + ", " + clamp + ", " + mask + ";");
       emit("mov.b32 " + dest + ", " + out + ";");
     } else {
-      emit("shfl.sync." + mode + ".b32 " + dest + ", " + src + ", " + lr + ", " + clamp + ", 0xffffffff;");
+      emit("shfl.sync." + mode + ".b32 " + dest + ", " + src + ", " + lr + ", " + clamp + ", " + mask + ";");
     }
   } else if (name == "__nfcxx_reduce_add_sync") {
     // __reduce_add_sync(mask, value) for the full warp: a butterfly sum over the five lane offsets, so every lane gets
     // the sum of the 32 values (unsigned addition wraps, as the CUDA intrinsic). redux.sync needs sm_80; this is sm_75.
     if (nargs != 2) throw Refused(name + " takes (mask, value)");
-    full_mask(arg(0), name);
+    if (warp_mask(arg(0), name) != "0xffffffff") throw Refused(name + ": only the full-warp mask 0xffffffff is lowered");
     if (!(ty.kind == "int" && type_size(ty) == 4)) throw Refused(name + " returns " + ty.kind + ", not a 32-bit integer");
     Operand v = operand(arg(1));
     if (!(v.ty.kind == "int" && v.ty.size == 4)) throw Refused(name + ": value of type " + v.ty.kind);
@@ -158,9 +169,21 @@ void FnCtx::device_builtin(const std::string &name, const Node &x, const std::st
       emit("shfl.sync.bfly.b32 " + t + ", " + dest + ", " + std::to_string(off) + ", 31, 0xffffffff;");
       emit("add.s32 " + dest + ", " + dest + ", " + t + ";");
     }
+  } else if (name == "__nfcxx_match_any_sync" || name.compare(0, 15, "__nfcxx_reduce_") == 0) {
+    // match.any.sync: the lanes of the mask with this lane's value. redux.sync (sm_80): the minimum or maximum of them.
+    if (nargs != 2) throw Refused(name + " takes (mask, value)");
+    const bool match = name == "__nfcxx_match_any_sync";
+    if (!match && g_sm_num < 80) throw Refused(name + " needs sm_80 (redux.sync)");
+    const std::string mask = warp_mask(arg(0), name);
+    if (!(ty.kind == "int" && type_size(ty) == 4)) throw Refused(name + " returns " + ty.kind + ", not a 32-bit integer");
+    Operand v = operand(arg(1));
+    if (!(v.ty.kind == "int" && v.ty.size == 4)) throw Refused(name + ": value of type " + v.ty.kind);
+    const std::string op = match ? "match.any.sync.b32 "
+                                 : "redux.sync." + name.substr(15, 3) + (ends_with(name, "_u") ? ".u32 " : ".s32 ");
+    emit(op + dest + ", " + reg_of(v.text, v.ty) + ", " + mask + ";");
   } else if (const KvStr *vote = find_str(WARP_VOTES, WARP_VOTES_N, name)) {
     if (nargs != 2) throw Refused(name + " takes (mask, predicate)");
-    full_mask(arg(0), name);
+    const std::string mask = warp_mask(arg(0), name);
     if (!(ty.kind == "int" && type_size(ty) == 4)) throw Refused(name + " returns " + ty.kind);
     Operand pv = operand(arg(1));
     if (!(pv.ty.kind == "int" && pv.ty.size == 4)) throw Refused(name + ": predicate of type " + pv.ty.kind);
@@ -168,23 +191,24 @@ void FnCtx::device_builtin(const std::string &name, const Node &x, const std::st
     std::string r = reg_of(pv.text, pv.ty);
     emit("setp.ne.s32 " + pr + ", " + r + ", 0;");
     if (std::string(vote->value) == "ballot") {
-      emit("vote.sync.ballot.b32 " + dest + ", " + pr + ", 0xffffffff;");
+      emit("vote.sync.ballot.b32 " + dest + ", " + pr + ", " + mask + ";");
     } else {
       std::string q = fresh("p");
-      emit("vote.sync." + std::string(vote->value) + ".pred " + q + ", " + pr + ", 0xffffffff;");
+      emit("vote.sync." + std::string(vote->value) + ".pred " + q + ", " + pr + ", " + mask + ";");
       emit("selp.s32 " + dest + ", 1, 0, " + q + ";");
     }
   } else {
     const KvAtomic *at_ = find_atomic(name);
     std::string want = ends_with(name, "_f") ? "float" : "int";
+    const int bytes = ends_with(name, "_l") ? 8 : 4;
     if (nargs != (name == "__nfcxx_atomic_cas_i" ? 3u : 2u)) throw Refused(name + " takes (pointer, value)");
     Operand pv = operand(arg(0));
     if (pv.ty.kind != "ptr") throw Refused(name + ": first operand is a " + pv.ty.kind + ", not a pointer");
-    if (!(ty.kind == want && type_size(ty) == 4)) throw Refused(name + " returns " + ty.kind);
+    if (!(ty.kind == want && type_size(ty) == bytes)) throw Refused(name + " returns " + ty.kind);
     std::vector<std::string> vals;
     for (size_t i = 1; i < nargs; i++) {
       Operand v = operand(arg(i));
-      if (!(v.ty.kind == want && v.ty.size == 4)) throw Refused(name + ": operand of type " + v.ty.kind);
+      if (!(v.ty.kind == want && v.ty.size == bytes)) throw Refused(name + ": operand of type " + v.ty.kind);
       vals.push_back(reg_of(v.text, v.ty));
     }
     std::string addr = reg_of(pv.text, pv.ty);

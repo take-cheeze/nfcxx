@@ -1,0 +1,16 @@
+en	来週から駅前の駐輪場が工事のため閉鎖されます。工事期間中は、市役所の裏にある臨時駐輪場をご利用ください。ご不便をおかけしますが、ご理解とご協力をお願いいたします。
+en	新しい社員証は来月一日から使えるようになります。古い社員証は月末までに総務部へ返却してください。紛失した場合は、再発行の手数料がかかります。
+en	このレストランでは、季節ごとにメニューが変わります。春は山菜、夏は地元の魚、秋はきのこ料理が人気です。予約は二週間前から電話で受け付けています。
+en	昨夜の地震による被害は報告されていません。ただし、一部の路線で安全確認のため運転を見合わせています。最新の情報は鉄道会社のウェブサイトで確認してください。
+en	当店では、購入後一年以内であれば無料で修理いたします。修理をご希望の場合は、保証書と一緒に製品をお持ちください。保証書がない場合は有料となります。
+en	図書館では、毎週土曜日の午前中に子ども向けの読み聞かせ会を開いています。参加は無料で、事前の申し込みは必要ありません。保護者の方もご一緒にどうぞ。
+en	来月の社員旅行は、天候不良のため中止となりました。積み立てた旅行費用は、来月の給料と一緒に返金されます。代わりに年末に食事会を予定しています。
+en	このアプリの新しいバージョンでは、暗いモードが使えるようになりました。設定画面から切り替えることができます。不具合があれば、サポート窓口までご連絡ください。
+ja	The swimming pool will be closed for cleaning every Monday morning. During this time, the gym and sauna remain open as usual. We apologize for any inconvenience.
+ja	Our new online store lets you order groceries and have them delivered the same day. Orders placed before noon arrive by six in the evening. Delivery is free for orders over fifty dollars.
+ja	The city has announced plans to plant ten thousand trees over the next five years. The project aims to reduce summer temperatures in the downtown area. Residents can volunteer at planting events.
+ja	Due to heavy snow, all flights from the northern airport have been cancelled this afternoon. Passengers should contact their airline to rebook. Hotels near the airport are offering discounted rooms.
+ja	The annual book fair will take place at the convention center from Friday to Sunday. More than two hundred publishers will attend. Children under twelve can enter for free.
+ja	Starting next month, the company will allow employees to work from home two days a week. Teams should agree on which days they will meet in the office. Please submit your schedule to your manager.
+ja	The hospital's new wing opened this week with fifty additional beds. It includes a children's ward and a larger emergency room. Visiting hours remain from ten in the morning to eight in the evening.
+ja	Scientists have found that regular walks can improve sleep quality. Participants who walked thirty minutes a day slept longer and woke up less often. The researchers recommend walking in the morning.

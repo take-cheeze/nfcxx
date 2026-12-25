@@ -2908,7 +2908,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // fork, with or without a block (mrbbc_fork; the block's break or return would leave the child only)
-        if (name == "fork" && sh.defined.count(name) == 0 && k == 0 && n == 0) {
+        if (name == "fork" && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && k == 0 && n == 0) {
           const std::string blk = in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, 0))
                                                           : nil_block(c, "forknil" + std::to_string(in.pc));
           c.line("(eval (call void &\"mrbbc_fork\" " + c.reg(x[0]) + " " + nil_block(c, "forkself" + std::to_string(in.pc)) + " " + blk + "))");

@@ -1,7 +1,6 @@
-#!/usr/bin/env ruby
+#!/usr/bin/env -S ruby --disable-gems
 # One build per line. The server reads requests only on object cache misses.
-require "tmpdir"
-require "fileutils"
+# (Without RubyGems, which takes 40 ms to start; tmpdir and fileutils are loaded once a build has been answered.)
 require "io/nonblock"
 require "socket"
 
@@ -81,11 +80,30 @@ def with_server(root, server, src, std, flags, dir)
     pipes = { 8 => send_request, 9 => results }
   end
   begin
+    # The backend worker. A build with nothing to restore does without it (session_leave in scripts/mrustc-monomir.sh), so it
+    # starts then when that build is over, not beside it, or when something has been written to it after all.
     backend_client, backend_worker = UNIXSocket.pair
     backend_client.nonblock = backend_worker.nonblock = false
-    backend_pid = spawn(env, "ruby", "--disable-gems", "scripts/mrustc-backend-session.rb",
-                        chdir: root, in: backend_worker, out: backend_worker)
-    backend_worker.close
+    backend_pid = starter = nil
+    lock = Mutex.new
+    start_backend = lambda do
+      lock.synchronize do
+        next if backend_pid
+
+        backend_pid = spawn(env, "ruby", "--disable-gems", "scripts/mrustc-backend-session.rb",
+                            chdir: root, in: backend_worker, out: backend_worker)
+        starter.kill.join if starter && starter != Thread.current   # (it waits for the socket closed here)
+        backend_worker.close
+      end
+    end
+    if CACHE && File.directory?("#{CACHE}/mrustc/ssa")
+      start_backend.call
+    else
+      starter = Thread.new do
+        backend_worker.wait_readable
+        start_backend.call
+      end
+    end
     pipes[7] = backend_client
     env["NFCXX_MRUSTC_BACKEND_SESSION"] = "1"
     unless ENV["NFCXX_CACHE"].to_s.empty?
@@ -97,8 +115,9 @@ def with_server(root, server, src, std, flags, dir)
       pipes[6] = client
       env["NFCXX_MRUSTC_CACHE_SESSION"] = "1"
     end
-    yield env, pipes
+    yield env, pipes, start_backend, backend_client
   ensure
+    starter&.kill&.join
     client&.close
     Process.wait(cache_pid) if cache_pid
     backend_client&.close
@@ -112,37 +131,124 @@ def with_server(root, server, src, std, flags, dir)
   end
 end
 
+CACHE = ENV["NFCXX_CACHE"].to_s.empty? ? nil : File.absolute_path(ENV["NFCXX_CACHE"])
+
+# The compiler for the next build, started here before the driver, whose own start and the checks of the toolchain then run
+# beside it: where the driver would start it before its lookup (frontend_start in scripts/mrustc-monomir.sh, whose command and
+# conditions these are), or has no lookup. Returns its pid, and a pipe that gives the driver its status. A caller that has no
+# use for it kills it.
+def start_frontend(root, compiler, src, out, std, flags, build)
+  return nil unless ENV["MRUSTC_NFCC_KEEP"].to_s.empty?
+  return nil if CACHE && File.exist?("#{CACHE}/mrustc") &&
+                !(File.file?(out) && File.file?(src) && File.mtime(src) > File.mtime(out))
+
+  Dir.mkdir("#{build}/early")
+  pid = spawn({ "MRUSTC_TARGET_VER" => ENV.fetch("MRUSTC_TARGET_VER", "1.90") }, compiler, src, "-o", "#{build}/early/prog",
+              "-L", std, "--edition", "2021", "-C", "codegen-type=monomir", *flags,
+              chdir: root, in: File::NULL, [:out, :err] => "#{build}/mrustc.log")
+  status, answer = IO.pipe
+  status.nonblock = false
+  waiter = Thread.new do
+    result = Process.wait2(pid)[1]
+    answer.puts(result.exitstatus || 1)
+    answer.close
+  end
+  [pid, status, waiter]
+end
+
+def stop_frontend(frontend)
+  pid, status, waiter = frontend
+  Process.kill(:TERM, pid) if waiter.alive?
+  waiter.join
+  status.close
+rescue Errno::ESRCH
+  waiter.join
+  status.close
+end
+
 $stdout.sync = true
 server = snapshot_compiler if snapshot_compiler
 tools = [compiler, server, "#{root}/scripts/mrustc-cache.rb", "#{root}/scripts/mrustc-backend-session.rb"]
 toolchain = tools.map { |path| stamp(path) }
-inputs = snapshot(std)
-Dir.mktmpdir do |dir|
+inputs = nil   # (read with the first build's frontend running)
+
+# A directory of the session, or of one build. (Dir.mktmpdir without its library: the name is new or the mkdir fails.)
+def new_dir
+  base = ENV["TMPDIR"].to_s.empty? ? "/tmp" : File.absolute_path(ENV["TMPDIR"])
+  dir = "#{base}/nfcxx-session-#{Process.pid}-#{Random.urandom(8).unpack1("H*")}"
+  Dir.mkdir(dir, 0o700)
+  dir
+end
+
+def remove(dir)
+  require "fileutils"
+  FileUtils.rm_rf(dir)
+end
+
+dir = new_dir
+# The build's own directory, made before its request: the driver then runs neither mktemp nor rm.
+build = new_dir
+begin
   # Keep the pending request when a dependency changes. The old parent
   # must exit before the replacement can use the same output directory.
   pending = false
+  first = nil
+  if snapshot_compiler
+    # (the first build's compiler does not wait for the workers either)
+    exit unless STDIN.gets
+    pending = true
+    first = start_frontend(root, server, src, out, std, flags, build)
+  end
+  inputs = snapshot(std)
   loop do
-    with_server(root, server, src, std, flags, dir) do |env, pipes|
+    with_server(root, server, src, std, flags, dir) do |env, pipes, start_backend, backend|
       loop do
         exit unless pending || STDIN.gets
-        abort "Toolchain changed, restart the session" unless tools.map { |path| stamp(path) } == toolchain
-        current = snapshot(std)
-        if current != inputs
-          pending = true
-          inputs = current
-          break
+        frontend = first || (start_frontend(root, server, src, out, std, flags, build) if snapshot_compiler)
+        first = nil
+        begin
+          abort "Toolchain changed, restart the session" unless tools.map { |path| stamp(path) } == toolchain
+          current = snapshot(std)
+          if current != inputs
+            pending = true
+            inputs = current
+            break
+          end
+          pending = false
+          File.delete("#{dir}/prog.mir") if File.exist?("#{dir}/prog.mir")
+          File.write("#{dir}/log", "")
+          build_env = env.merge("NFCXX_BUILD_TMP" => build)
+          build_env["NFCXX_EARLY_FRONTEND"] = "14" if frontend
+          fds = frontend ? pipes.merge(14 => frontend[1]) : pipes
+          ok = system(build_env, "#{root}/scripts/mrustc-monomir.sh", src, "-o", out, *flags, fds.merge(in: File::NULL))
+          puts(ok ? "ok" : "failed")
+        ensure
+          if frontend
+            stop_frontend(frontend)
+            frontend = nil
+          end
+          # (a directory that the driver's work after the build has taken over is removed by that)
+          ended = build
+          build = new_dir
+          if File.exist?("#{ended}/learn") && File.exist?("#{ended}/prog.mir")
+            # A build that the worker did not do: it learns its dump (session_learn in the driver).
+            File.rename("#{ended}/prog.mir", "#{dir}/learn.mir")
+            learn = true
+          end
+          remove(ended) unless File.exist?("#{ended}/taken")
         end
-        pending = false
-        File.delete("#{dir}/prog.mir") if File.exist?("#{dir}/prog.mir")
-        File.write("#{dir}/log", "")
-        # The build's own directory, emptied here: the driver then runs neither mktemp nor rm.
-        build_tmp = "#{dir}/build"
-        FileUtils.rm_rf(build_tmp)
-        Dir.mkdir(build_tmp, 0o700)
-        ok = system(env.merge("NFCXX_BUILD_TMP" => build_tmp), "#{root}/scripts/mrustc-monomir.sh", src, "-o", out, *flags,
-                    pipes.merge(in: File::NULL))
-        puts(ok ? "ok" : "failed")
+        start_backend.call if CACHE
+        next unless learn
+
+        learn = false
+        fields = ["learn", "#{dir}/learn.mir"]
+        # (no answer: a build that asks for nothing of the worker need not wait for it to start)
+        backend.write([fields.size, *fields].map { |field| "#{field}\0" }.join)
       end
     end
   end
+ensure
+  stop_frontend(first) if first
+  remove(build)
+  remove(dir)
 end

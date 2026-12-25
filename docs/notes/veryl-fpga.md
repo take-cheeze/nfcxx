@@ -167,6 +167,14 @@ leaves them switched off without a word; [the fix](https://github.com/YosysHQ/ap
 release, `GOWIN_PACK` can be a script that runs `apycula/*.py` of its git with the `*.msgpack.xz` files of the 0.36 package next to
 them; tried with commit 2b32dff.
 
+LiteX gives this SDRAM the inverted clock, so that what is read has half a cycle to arrive, 10.4 ns at 48 MHz, of which the SDRAM needs about
+6 itself. At 66 MHz it was 7.6 ns. The BIOS's memory test passed, and so did megabytes read by the CPU, but the CPU stopped as soon as the
+NVDLA-style module ([veryl-nvdla.md](veryl-nvdla.md)) computed at the same time: in all of four builds, one with `PADS=1` and one with
+longer times for a row to open. It did not depend on the module's copies, or on its starting and stopping, but on its data: with zeros all was
+well. With the CPU at work in its cache only, all was well too. So the likely cause is the noise of busy multipliers on the supply, which was not
+measured. `soc.py` now takes a clock 7/8 of a cycle late from the PLL and the data a cycle later. That passed at 66 MHz with two placements, as did
+3/4 of a cycle with one; a clock in phase did not pass the memory test. A read takes a cycle more: 723 cycles for `matmul` with its copies, not 704.
+
 The board's USB serial bridge can stop answering, for any design, until the board is plugged in again (JTAG goes on). It
 happened with four builds of the SoC with the flattened `matmul` and its copier, in the middle of the BIOS's banner, and
 looked like a fault of theirs. It is how the port was used: `tests/veryl/board` had left it at 1000000 baud, and the terminal

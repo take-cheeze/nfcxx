@@ -65,6 +65,7 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
     int16_t scale##N = 0, scale4##N = 0; \
     bool minus##N = false;
     EACH(STATE)
+    int32_t half1 = 0, half_below1 = 0; // the two above in registers, else their shift is in one path with the sum's; first used by the third step
     while (!done5) {
         // From the last to the first, since each reads what the one before it left in the step before.
         const int32_t store_at = to5, param = k2 * 2;
@@ -93,7 +94,7 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         scale4##N = scale##N;
         EACH(BIAS)
 #define CLIP(N) \
-        const int32_t round##N = acc##N < 0 ? half_below : half; \
+        const int32_t round##N = acc##N < 0 ? half_below1 : half1; \
         int32_t c##N = acc##N + round##N; \
         SHIFT(c##N, >>, clip) \
         clipped##N = c##N; \
@@ -102,6 +103,7 @@ extern "C" void conv(const int8_t feature[], const int8_t weight[], const int16_
         bias##N = b##N; \
         scale##N = operand[param + N * 2 + 1];
         EACH(CLIP)
+        half1 = half, half_below1 = half_below;
 #define ACCUMULATE(N) /* a maximum is of one product a step, which 16 bits hold */ \
         const bool keep##N = max && !first1 && (int16_t)acc##N >= (int16_t)sum##N; \
         const int32_t before##N = first1 || max ? 0 : acc##N; \

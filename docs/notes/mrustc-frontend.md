@@ -1,6 +1,7 @@
 # Rust programs through mrustc and nfcxx's C pipeline
 
-This note records the former cproc pipeline. For the current compiler pin and runtime tests, see
+This note records the former cproc pipeline; its driver and `tests/mrustc/run.sh` are gone, and `run-monomir.sh` runs
+the same programs. For the current compiler pin and runtime tests, see
 [the monomir route](mrustc-monomir.md).
 
 Historical status: **Rust programs run with every crate they link compiled by nfcxx.** `MRUSTC_NFCC_CRATES=all` compiles each

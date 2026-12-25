@@ -5,13 +5,13 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$root/build/slot-bytecode
 if [ "$#" -eq 0 ]; then
-  set -- lua54 squirrel mpy quickjs
+  set -- lua54 squirrel mpy
 fi
 for format in "$@"; do
   case "$format" in
-    lua54|squirrel|mpy|quickjs) ;;
+    lua54|squirrel|mpy) ;;
     *)
-      echo "usage: $0 [lua54|squirrel|mpy|quickjs ...]" >&2
+      echo "usage: $0 [lua54|squirrel|mpy ...]" >&2
       exit 2
       ;;
   esac
@@ -37,10 +37,6 @@ for format in "$@"; do
     mpy)
       name=mpy_lower
       sources=(mpy/mpy_{reader,lower,lower_main}.cpp common/stack_slots.cpp)
-      ;;
-    quickjs)
-      name=qjs_lower
-      sources=(quickjs/qjs_{bc,insn,lower,lower_main}.cpp)
       ;;
   esac
 

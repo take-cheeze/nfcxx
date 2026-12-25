@@ -866,12 +866,14 @@ int mrbbc_uv_fork(void) {
   uv_children = c;
   return (int)pid;
 }
+int mrbbc_uv_can_fork(void) { return 1; }
 #else
 int mrbbc_uv_fd_flags(int fd) { (void)fd; return UV_ENOSYS; }
 long mrbbc_uv_write_pipe(int fd, const char *data, unsigned int size) { return mrbbc_uv_write(fd, data, size); }
 int mrbbc_uv_env_set(const char *name, const char *value) { return value != NULL ? uv_os_setenv(name, value) : uv_os_unsetenv(name); }
 int mrbbc_uv_syscall(const long *args, int n, long *result) { (void)args; (void)n; (void)result; return UV_ENOSYS; }
 int mrbbc_uv_fork(void) { return UV_ENOSYS; }
+int mrbbc_uv_can_fork(void) { return 0; }
 int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) { (void)opts; return UV_ENOSYS; }
 int mrbbc_uv_dup(int fd) { (void)fd; return UV_ENOSYS; }
 int mrbbc_uv_dup2(int oldfd, int newfd) { (void)oldfd; (void)newfd; return UV_ENOSYS; }

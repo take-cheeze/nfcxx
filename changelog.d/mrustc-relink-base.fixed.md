@@ -1,0 +1,1 @@
+An edit of a Rust program that has outgrown the room kept for linking it without a linker always gets more room for the next edit. When the linker was done quickly, the larger base was not made, and each later edit could go to the linker again.

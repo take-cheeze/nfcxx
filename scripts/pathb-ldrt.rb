@@ -120,7 +120,7 @@ def edg_helpers(root, out)
   return nil unless File.file?(libc)
 
   lib = "#{out}/libnfcxxedg.a"
-  return lib if File.file?(lib) && File.mtime(lib) >= File.mtime(libc)
+  return lib if File.file?(lib) && File.mtime(lib) >= [File.mtime(libc), File.mtime(__FILE__)].max
 
   members = Open3.capture2("ar", "t", libc)[0].split("\n") & EDG_HELPERS
   return nil if members.empty?
@@ -132,8 +132,13 @@ def edg_helpers(root, out)
 
   # each command runs in tmp through its chdir: (a compiled build, scripts/nfcxx-mrbbc.rb, lowers no block chdir)
   run!("ar", "x", libc, *members, chdir: tmp)
-  # weak: a strong definition elsewhere in the link wins wherever it is
-  members.each { |m| run!("objcopy", "--weaken", m, chdir: tmp) }
+  # weak: a strong definition elsewhere in the link wins wherever it is. The definitions only: objcopy --weaken takes the undefined
+  # symbols too, and a weak reference pulls nothing from libgcc.a (arm64's __multf3 of a complex long double was a call of 0)
+  members.each do |m|
+    defs = Open3.capture2("nm", "-g", "--defined-only", m, chdir: tmp)[0].lines.filter_map { |l| l.split[2] }
+    File.write("#{tmp}/weak.txt", defs.join("\n") + "\n")
+    run!("objcopy", "--weaken-symbols=#{tmp}/weak.txt", m, chdir: tmp)
+  end
   run!("ar", "rcs", "libnfcxxedg.a", *members, chdir: tmp)
   File.rename("#{tmp}/libnfcxxedg.a", lib)
   lib

@@ -20,13 +20,14 @@ module NfcxxMrbbcBuild
     @cc_version = ''
   end
 
-  # The settings of HELPER, [MRBBC_VALUE, RT_CFLAGS]: its gc_growth and small_values. Only x86-64 Linux has 4-byte values among the
+  # The settings of HELPER, [MRBBC_VALUE, RT_CFLAGS]: its gc_growth, gc_first and small_values. Only x86-64 Linux has 4-byte values among the
   # 64-bit hosts. MRBBC_VALUE and RT_CFLAGS win.
   def runtime(helper)
     host = RbConfig::CONFIG.values_at('host_os', 'host_cpu')
     small = helper.small_values && host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
     growth = helper.gc_growth ? "-DMRBBC_GC_GROWTH_PERCENT=#{helper.gc_growth} " : ''
-    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "#{growth}#{ENV.fetch('RT_CFLAGS', '')}".strip]
+    first = helper.gc_first ? "-DMRBBC_GC_MIN_THRESHOLD=#{helper.gc_first << 20} " : ''
+    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "#{growth}#{first}#{ENV.fetch('RT_CFLAGS', '')}".strip]
   end
 
   # The core constants a helper reads once at its start (`x.is_a?(Array)`, `when String`), not at each use. No helper assigns one.

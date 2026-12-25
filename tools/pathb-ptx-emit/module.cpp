@@ -220,6 +220,12 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
         externs[name] = true;
         continue;
       }
+      // a __constant__ variable of the CUDA rewriter (runtime_variable): .const memory that the host writes
+      if (name.rfind("__nfcxx_cvar_", 0) == 0) {
+        std::optional<ByteInit> bi = byte_const_init(init, name, size);
+        consts[name] = ConstRec{"b8", bi ? bi->body : std::string(), align, size};
+        continue;
+      }
       // A constant with a value (a static constexpr data member): the front end folds its uses, so the global is read
       // only where its address is taken, and it is emitted as a typed .const symbol with its value.
       bool ty_const = head_is(ty, "const");
@@ -378,13 +384,14 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
   for (const auto &entry : globals.items()) {
     const GlobalRec &g = entry.second;
     std::string init = g.lit ? " = " + *g.lit : "";
-    out += ".global .align " + i128_text(g.align) + " .b8 " + ptx_sym(entry.first) + "[" + i128_text(g.size) + "]" +
+    out += std::string(host_variable(entry.first) ? ".visible " : "") + ".global .align " + i128_text(g.align) + " .b8 " + ptx_sym(entry.first) + "[" + i128_text(g.size) + "]" +
            init + ";\n";
   }
   for (const auto &entry : consts.items()) {
     const ConstRec &c = entry.second;
     std::string dims = c.count ? "[" + i128_text(*c.count) + "]" : "";
-    out += ".const .align " + i128_text(c.align) + " ." + c.ptype + " " + ptx_sym(entry.first) + dims + " = " + c.lit +
+    out += std::string(host_variable(entry.first) ? ".visible " : "") + ".const .align " + i128_text(c.align) + " ." + c.ptype +
+           " " + ptx_sym(entry.first) + dims + (c.lit.empty() ? "" : " = ") + c.lit +
            ";\n";
   }
   if (!shared.items().empty() || !globals.items().empty()) out += "\n";

@@ -1,0 +1,1 @@
+The compiled helpers `pathb-ssa-build` and `monomir-to-pathb` take about an eighth less time: they collect garbage later, and the mrbbc runtime takes its object pool from huge pages on Linux once a program has used 4 MiB.
