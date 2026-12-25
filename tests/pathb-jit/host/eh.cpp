@@ -2,11 +2,26 @@
 // dynamic allocs; thrown by the code itself (throw.cpp); in one thread and in several, with code that comes from the cache too.
 //   eh EH.ssa EH-REC.ssa EH-PADS.ssa CACHE-DIR [THROW.ssa]
 #include <atomic>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#else
 #include <malloc.h>
+#endif
 #include <stdexcept>
 #include <thread>
 #include <vector>
 #include "host.h"
+
+// the bytes that are allocated now
+static size_t heap() {
+#ifdef __APPLE__
+  malloc_statistics_t s;
+  malloc_zone_statistics(nullptr, &s);
+  return s.size_in_use;
+#else
+  return mallinfo2().uordblks;
+#endif
+}
 
 extern "C" long thrower(long c) {
   if (c > 100) throw (int)c;
@@ -34,7 +49,7 @@ int main(int argc, char **argv) {
     auto dynloop = sym<long(long, long)>(j, "dynloop");   // 10 blocks of 4 KB a call
     long wrong = 0;
     caught = 0;
-    const size_t used = mallinfo2().uordblks;
+    const size_t used = heap();
     for (int n = 0; n < 1000; n++) {
       wrong += dynloop(10, 1) != 93;
       try {
@@ -43,7 +58,7 @@ int main(int argc, char **argv) {
         caught += e == 145 + n;
       }
     }
-    check(!wrong && caught == 1000 && (long)(mallinfo2().uordblks - used) < 100000, "dynamic allocs");
+    check(!wrong && caught == 1000 && (long)(heap() - used) < 100000, "dynamic allocs");
     if (run) pathb_jit_free(j);   // (the other one's code stays: two contexts of the same units)
   }
 

@@ -4,7 +4,9 @@
 #include <csignal>
 #include <cstring>
 #include <sys/mman.h>
+#ifdef __x86_64__
 #include <ucontext.h>
+#endif
 #include <unistd.h>
 #include "host.h"
 
@@ -54,6 +56,7 @@ int main() {
   struct sigaction s = {};
   s.sa_flags = SA_SIGINFO;
   s.sa_sigaction = segv, sigaction(SIGSEGV, &s, nullptr);
+  sigaction(SIGBUS, &s, nullptr);   // (macOS says so for a page without access)
   s.sa_sigaction = trap, sigaction(SIGTRAP, &s, nullptr);
   long r = f(page) - (long)page;
   std::string got, want = "0 8 8 8 16 24 32 ";
