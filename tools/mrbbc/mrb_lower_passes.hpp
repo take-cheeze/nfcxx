@@ -5518,10 +5518,10 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
       const std::string &name = sym_at(*body, in.args.at(1), in.pc);
       if (name.find('\0') != std::string::npos) return refute();
     }
-    if (in.op == mrb::OP_JMP) {
-      if (pcs.count(jump_target(in, s16(in.args.at(0)))) == 0) return refute();
-    } else if (cond_jump(in.op)) {
-      if (pcs.count(jump_target(in, s16(in.args.at(1)))) == 0) return refute();
+    // a jump forward only: emit_inline_call places a target's label when it comes to it (a loop is a call)
+    if (in.op == mrb::OP_JMP || cond_jump(in.op)) {
+      const std::size_t to = jump_target(in, s16(in.args.at(in.op == mrb::OP_JMP ? 0 : 1)));
+      if (to <= in.pc || pcs.count(to) == 0) return refute();
     }
   }
   if (returns == 0) return refute();
