@@ -108,9 +108,23 @@ placeholders, and each device module is registered with the runtime.
   input over up to 1024 blocks: a reduction per block, a scan of the totals, the output pass; the sort takes 4 bits a
   pass. `DeviceSelect::If`'s predicate is the program's type, so its shim (`cub/device/device_select.cuh`) is inlined
   into the unit. `tests/cuda/intrinsics/cub_device_int.cu`.
-- **InstantGS's kernels** ([jonggul2/InstantGS](https://github.com/jonggul2/InstantGS), 13 `.cu` files): 12 compile
-  through ptxas (sm_80); **none has run on a GPU yet**, nor have the tests added for them (`intrinsics/device_forms.cu`,
-  `half2_cmp.cu`, `cub_device_int.cu`). `radix_sort.cu` is refused: it instantiates CUB's internal onesweep agents.
+- **InstantGS's kernels** ([jonggul2/InstantGS](https://github.com/jonggul2/InstantGS), 14 `.cu` files with
+  the viewer's): 13 compile, and **training runs with them** on an RTX 5050 (sm_120, `--backend=gcc`), with nvcc's object for
+  `radix_sort.cu`, which is refused: it instantiates CUB's internal onesweep agents. The viewer has not been run.
+
+  | scene | kernels | Gaussians | training | PSNR | SSIM |
+  | --- | --- | --- | --- | --- | --- |
+  | db/playroom | nvcc 12.9 | 678,756 | 1.6 s | 30.82 | 0.913 |
+  | db/playroom | nfcxx | 679,012 | 42.9 s | 30.85 | 0.913 |
+  | tandt/truck | nvcc 12.9 | 980,756 | 3.4 s | 25.39 | 0.890 |
+  | tandt/truck | nfcxx | 987,008 | 85.8 s | 25.36 | 0.889 |
+
+  The time is in three files (playroom with one file from nfcxx and the rest from nvcc): `forward.cu` 32.1 s, `backward.cu`
+  7.3 s, `storage_kernels.cu` 5.4 s. Why is not known yet.
+  InstantGS launches through a header that its host `.cpp` files include too, compiled by another compiler: their
+  `cudaLaunchKernel`, `cudaGraphAddKernelNode`, `cudaGraphExecKernelNodeSetParams`, `cudaFuncGetAttributes` and
+  `cudaOccupancyMaxActiveBlocksPerMultiprocessor` get a host function's address, which the runtime does not know. The link
+  needed `-Wl,--wrap` of the five, with functions that look the kernel up in nfcxx's table; the driver does not do this.
   What it took:
   - A kernel in a namespace, or one that shares its name with another function, is `extern "C" __nfcxx_k_<ns>_<name>` in
     the device unit. An anonymous namespace is an inline one there.
