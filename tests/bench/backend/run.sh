@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Backend measurement (docs/notes/pathb-backend-measurement.md): three kernels built by the Path B default, by
 # --backend=gcc and by clang -O2 -fwrapv. Prints the minimum of five runs (TIME on stderr) and the checksum, which
-# must match across the three. Needs ./nfcxx built (scripts/setup-edg.sh, setup-qbe.sh, setup-pathb.sh).
+# must match across the three. Needs ./nfcxx built (scripts/setup-edg.sh, setup-pathb.sh).
 set -u
 here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../../.." && pwd)
 out=${BENCH_OUT:-$root/build/bench-backend}; mkdir -p "$out"

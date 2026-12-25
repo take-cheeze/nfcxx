@@ -1,0 +1,23 @@
+6 7 3 4 5 0 1 2 | tile grid 8
+2 1 0 5 4 3 7 6 | tile intratile
+02 12 01 00 11 10 22 32 21 20 31 30 | tile 2
+02 12 22 32 00 01 10 11 20 21 30 31 | tile interchange
+2 5 1 4 7 0 3 6 | stripe offsets
+6 3 0 7 4 1 5 2 | stripe grid
+6 4 5 2 3 0 1 | unroll
+8 4 5 6 7 0 1 2 3 | unroll tile
+0 1 2 3 4 | reverse twice
+01 11 21 00 10 20 | interchange
+a2 a1 b1 a0 b0 | fuse
+a1 b1 a0 b0 c0 c1 | fuse looprange
+0 1 2 3 4 5 6 7 8 | split 9
+1 0 2 3 4 5 8 7 6 | split apply
+0 1 3 2 | split short
+6 5 4 3 2 1 0 | template
+0 1 2 6 5 4 3 | template split
+6 5 4 3 2 1 0 | template
+0 1 6 5 4 3 2 | template split
+0 1 2 
+5 6 7 1 2 3 4 0 13 14 15 9 10 11 12 8 | collapse
+335839505
+335839505

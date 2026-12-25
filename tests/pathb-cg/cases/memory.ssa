@@ -1,4 +1,4 @@
-# skip arm64_apple (its C compiler has no aliases)
+# skip arm64_apple amd64_apple (its C compiler has no aliases)
 # What memory holds: $b is another name of $a; %p may point to an object whose address is known elsewhere, and not to one whose is not.
 
 export

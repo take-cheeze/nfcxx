@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Path B's programs in process: tests/cases/*.cpp and tests/pathb-jit/cases/*.cpp, and the C programs with inline asm and frame addresses of
+# tests/c, are made IL by nfcxx (NFCXX_PATH=b NFCXX_PATHB_IL=1), as lib/eval does, and run by build/pathb-jit/pathb-jit with libstdc++, libatomic and Path B's support library. The exit status is the one of `// EXPECT: N`.
+#   tests/pathb-jit/cases.sh [-s K/N] [FILE...]   K/N: every Nth, from the Kth (0 is the first)
+#   PATHB_JIT_ARCH: tests/pathb-jit/arch.sh; what has x86 instructions, or asks for the x86 processor's features, is x86-64's only, and some
+#   need an nfcxx of the machine
+#   PATHB_JIT_KEEP  a directory for each case's files
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root" || exit 2
+. tests/pathb-jit/arch.sh
+part=0/1
+[ "${1:-}" = -s ] && { part=$2; shift 2; }
+if [ $# -gt 0 ]; then files=("$@"); else
+  files=(tests/cases/*.cpp tests/pathb-jit/cases/*.cpp tests/c/inline_asm_*.c tests/c/builtin_frame*.c tests/c/builtin_extract_return_addr.c tests/c/global_register_sp.c)
+fi
+out=${PATHB_JIT_KEEP:-$tmp}
+one() {
+  local f=$1 n d want flags got
+  n=$(basename "$f") n=${n%.*} d=$out/$n
+  grep -q '^// PATHB-SKIP:' "$f" && { echo "skip $n"; return; }
+  if [ "$jitarch" != x86_64 ]; then
+    case $n in inline_asm_*|asm_cfi_eh|cpu_supports) echo "skip $n: x86-64's"; return ;; esac
+    grep -q '^// X86-ONLY:' "$f" && { echo "skip $n: x86-64's"; return; }
+  fi
+  [ "$jitos" = Linux ] || ! grep -q '^// MACOS-XFAIL-pathb:' "$f" || { echo "skip $n: not on macOS"; return; }
+  # (libstdc++'s messages; and the library's variadic functions, called from its headers)
+  [ "$jitos.$n" = Linux.eh_libstdcxx_throw ] || [ "$n" != eh_libstdcxx_throw ] || { echo "skip $n: Linux's"; return; }
+  if [ "$jitos" != Darwin ] && [ ${#jitexec[@]} -gt 0 ]; then
+    # nfcxx is the host's: its C++ compiler makes the vector helpers, and its front end does not say which results AArch64 returns through x8
+    case $n in vector_ops|qbe_vector_intrinsics) echo "skip $n: the host's"; return ;; esac
+    [ "$jitarch.$n" = aarch64.eh_exception_ptr ] && { echo "skip $n: the host's"; return; }
+  fi
+  mkdir -p "$d"
+  want=$(sed -n 's,^// EXPECT: *\(-*[0-9]*\).*,\1,p' "$f" | head -1)
+  flags=$(sed -n 's,^// NFCXX-FLAGS: *,,p' "$f" | head -1)
+  # shellcheck disable=SC2086
+  env ${jitenv[@]+"${jitenv[@]}"} NFCXX_PATH=b NFCXX_PATHB_IL=1 ./nfcxx $flags -c "$f" -o "$d/$n.ssa" > "$d/err" 2>&1 || { echo "FAIL $n (nfcxx): $(head -1 "$d/err")"; return; }
+  (cd "$d" && timeout 60 ${jitexec[@]+"${jitexec[@]}"} "$jit/pathb-jit" $libs -l "$jit/libnfcxxld.so" "$n.ssa" > out 2> jiterr)
+  got=$?
+  if [ $((got & 255)) = $((want & 255)) ]; then echo "ok $n"; else echo "FAIL $n: $got, not $want: $(head -1 "$d/jiterr")"; fi
+}
+export -f one
+libs="${jitlib[*]-} -l libstdc++.so.6 -l libatomic.so.1"
+[ "$jitos" != Darwin ] || libs='-l /usr/lib/libc++.1.dylib'
+export out jit jitarch jitos libs exec="${jitexec[*]-}" envs="${jitenv[*]-}"
+i=0
+for f in "${files[@]}"; do [ $((i++ % ${part#*/})) = "${part%/*}" ] && printf '%s\0' "$f"; done |
+  xargs -0 -P "$(nproc)" -I{} bash -c 'read -r -a jitexec <<< "$exec"; read -r -a jitenv <<< "$envs"; one "$1"' _ {} > "$tmp/log"
+grep '^FAIL' "$tmp/log"
+echo "pathb-jit cases: $(grep -c '^ok ' "$tmp/log") passed, $(grep -c '^FAIL ' "$tmp/log") failed, $(grep -c '^skip ' "$tmp/log") skipped"
+! grep -q '^FAIL ' "$tmp/log" && grep -q '^ok ' "$tmp/log"

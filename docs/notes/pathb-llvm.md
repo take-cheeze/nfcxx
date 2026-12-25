@@ -20,7 +20,7 @@ of the same source. `// TRAP: 1` programs must die with SIGABRT. A construct the
 REFUSED, not as a failure. Last run: 10 programs, all built and ran, 9 matched `EXPECT` and clang `-O0`, and the trap
 case trapped (`arith`, `arrays`, `calls`, `control`, `floats`, `globals`, `opt1` (-O1: phi, select, the swap loop),
 `structs` (nested, packed and named struct layouts, struct constants in globals, a struct memcpy), `unsigned`, and
-`trap`). `structs.c` also gives 124 through the wasm emitter at `-O0`, `-O1` and `-O2`. The runner needs `build/qbe/qbe` (`scripts/setup-qbe.sh`) and `clang-18`. It is not in CI yet.
+`trap`). `structs.c` also gives 124 through the wasm emitter at `-O0`, `-O1` and `-O2`. The runner needs `clang-18`. It is not in CI yet.
 
 ## Policy decisions
 

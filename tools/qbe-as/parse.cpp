@@ -10,26 +10,14 @@
 
 namespace {
 
-struct Chars {
-	uint8_t t[256] = {}; // 1: in a name, 2: starts one
-	Chars() {
-		for (int c = 0; c < 256; c++) {
-			bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c >= 0x80;
-			t[c] = alpha ? 3 : (c >= '0' && c <= '9') || c == '$' ? 1 : 0;
-		}
-	}
-} chars;
-
 std::string str(std::string_view s) { return std::string(s); }
 
 } // namespace
 
-bool in_name(char c) { return chars.t[(uint8_t)c] & 1; }
-bool starts_name(char c) { return chars.t[(uint8_t)c] & 2; }
-
 // ---- symbols and sections ----
 
 Sym *Asm::sym(std::string_view n) {
+	lookups++;
 	auto r = symtab.try_emplace(n, nullptr);
 	if (r.second) {
 		syms.emplace_back();
@@ -173,7 +161,7 @@ void Asm::data_value(const Value &v, int size, uint8_t rel) {
 		map('d');
 	if (arch == Arch::RISCV64 && (rel || (size < 4 && v.add && !v.sub)))
 		refuse("relocation not supported in data");
-	if (rel == R_GOT_HERE && size == 4)
+	if ((rel == R_GOT_HERE || (rel == R_GOTPCREL && format == Format::MACHO)) && size == 4)
 		return fixup(v, size, R_GOT_HERE);
 	if (elf32() && (rel || (size == 8 && !v.constant())))
 		refuse("relocation not supported in data");
@@ -195,7 +183,7 @@ void Asm::data_value(const Value &v, int size, uint8_t rel) {
 
 // ---- lexing ----
 
-void Asm::ws() {
+void Asm::blanks() {
 	for (;;) {
 		while (*p == ' ' || *p == '\t' || *p == '\r')
 			p++;
@@ -566,7 +554,34 @@ struct Parser {
 
 } // namespace
 
-Value Asm::expr(uint8_t *rel) { return Parser{*this, rel}.any(); }
+Value Asm::expr(uint8_t *rel) {
+	Parser e{*this, rel};
+	ws();
+	const char *q = p;
+	auto ends = [](char c) { return c == ',' || c == '(' || c == ')' || c == '\n' || !c; };
+	// most are one number or one name
+	const bool minus = *q == '-';
+	if (q += minus; *q >= '1' && *q <= '9') {
+		int64_t n = 0;
+		const char *d = q;
+		while (*q >= '0' && *q <= '9' && q - d < 18)
+			n = n * 10 + (*q++ - '0');
+		if (ends(*q)) {
+			Value v;
+			v.c = minus ? -n : n;
+			p = q;
+			return v;
+		}
+	} else if (!minus && starts_name(*q) && (*q != '.' || in_name(q[1]))) {
+		Value v = e.term();
+		if (ends(*p))
+			return v;
+		p = q;
+		if (rel)
+			*rel = 0;
+	}
+	return e.any();
+}
 
 int64_t Asm::constant() {
 	Value v = expr();
@@ -728,6 +743,20 @@ void Asm::directive(std::string_view d) {
 		refuse("directive not supported: " + str(d));
 	if (d.substr(0, 5) == ".cfi_")
 		return cfi_directive(d);
+	if (arch == Arch::RISCV64 && d == ".option") { // the vector extension, for all of the file
+		ws();
+		const bool named = name() == "arch";
+		if (named)
+			expect(',');
+		ws();
+		if (!named || strncmp(p, "+v", 2) || (p += 2, !at_end()))
+			refuse("option not supported");
+		for (const Section &s : sections)
+			if (s.said_arch)
+				refuse("an option behind code");
+		rvv = true;
+		return;
+	}
 	auto it = directives.find(d);
 	if (it == directives.end() && macro_directive(d))
 		return;
@@ -1010,6 +1039,7 @@ void Asm::run(const char *src) {
 	rvc &= arch == Arch::RISCV64;
 	symtab.reserve(4096);
 	if (format == Format::MACHO)
+		lse = crc = true, // (Apple's processors have them)
 		text = cur = macho_section("__TEXT,__text", 0x80000000);
 	else {
 		text = cur = section(".text", "", 1, 6, 0);
@@ -1020,7 +1050,21 @@ void Asm::run(const char *src) {
 		text->align = rvc ? 2 : 4;
 	if (format == Format::COFF)
 		text->align = data->align = bss->align = 16;
+	const bool plain = x86();
 	for (;;) {
+		// most lines of a compiler's text: a tab, an instruction's name of small letters and digits, its operands
+		if (*p == '\t' && p[1] >= 'a' && p[1] <= 'z' && plain && macros.empty() && inputs.empty() && !skipping()) { // (a macro's name may be an instruction's)
+			const char *b = p + 1, *q = b + 1;
+			while ((*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9'))
+				q++;
+			if (*q == '\n' || (*q == ' ' && q[1] != '=')) {
+				p = q;
+				instruction({b, (size_t)(q - b)});
+				if (*p != '\n' && !at_end())
+					refuse("junk at the end of the statement: " + str(word()));
+				continue;
+			}
+		}
 		ws();
 		char c = *p;
 		if (c == '\n') {
@@ -1092,6 +1136,19 @@ void Asm::run(const char *src) {
 		} else if (quoted)
 			refuse("statement expected");
 		else if (n[0] == '.') {
+			// (a compiler's data is mostly one byte a line: ".byte 115")
+			if (n.size() == 5 && *p == ' ' && p[1] >= '0' && p[1] <= '9' && x86() && format == Format::ELF && !cur->nobits() && !memcmp(n.data(), ".byte", 5)) {
+				const char *q = p + 1;
+				unsigned v = 0;
+				while (*q >= '0' && *q <= '9' && q - p < 5)
+					v = v * 10 + (unsigned)(*q++ - '0');
+				if (*q == '\n' && v < 256 && (p[1] != '0' || q - p == 2)) {
+					cur->after_data = true;
+					cur->data.push_back((uint8_t)v);
+					p = q;
+					continue;
+				}
+			}
 			size_t depth = inputs.size();
 			directive(n);
 			if (inputs.size() > depth)

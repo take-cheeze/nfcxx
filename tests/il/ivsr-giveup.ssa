@@ -1,0 +1,42 @@
+# The induction pass gives up after it has looked at the uses of a scaled index: here the body reads the table at two
+# bases ($k + 1 and $k, one pointer each costs more than the index), so nothing is strengthened. The use after the
+# loop (the return reads the third byte of the found entry) must keep reading the index: it once read the copy of the
+# chain that the pass makes for such a use, which is only inserted when the pass goes on (sqlite3JoinType: SQLite's
+# parser crashed on every JOIN). Entries {i, n, code}: the one with n = 4 is the second, whose code is 40.
+data $k = align 1 { b 0, b 7, b 4, b 6, b 4, b 40, b 10, b 5, b 32 }
+export function w $test(w %n) {
+@start
+	jmp @loop
+@loop
+	%j =w phi @start 0, @next %j2
+	%c =w csltw %j, 3
+	jnz %c, @body, @none
+@body
+	%e =l extsw %j
+	%o =l mul %e, 3
+	%p =l add $k, %o
+	%p1 =l add %p, 1
+	%v =w loadub %p1
+	%eq =w ceqw %v, %n
+	jnz %eq, @check, @next
+@check
+	%q =l add $k, %o
+	%f =w loadub %q
+	%ok =w cultw %f, 100
+	jnz %ok, @found, @next
+@next
+	%j2 =w add %j, 1
+	jmp @loop
+@found
+	%r =l add $k, %o
+	%r2 =l add %r, 2
+	%x =w loadub %r2
+	ret %x
+@none
+	ret 64
+}
+
+# >>> driver
+# extern int test(int);
+# int main() { return test(4) != 40 || test(5) != 32 || test(9) != 64; }
+# <<<

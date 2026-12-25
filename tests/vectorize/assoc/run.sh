@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# -fassociative-math lets the vectorizer reassociate a float sum (qbe -F, 3rd/qbe vec.c vecassoc): with the flag the
+# -fassociative-math lets the vectorizer reassociate a float sum (pathb-cg -F): with the flag the
 # loop of each tests/vectorize/assoc/*.cpp gets packed SSE adds, without it the loop stays scalar. Both builds print
 # the same line (the sums are exact here). amd64 Linux only; other hosts skip.
 cd "$(dirname "$0")/../../.."

@@ -11,7 +11,7 @@ build/mrbc-rb-native/mrbc_rb -o out.mrb file.rb          # the same command line
 tests/mrbc-rb-native/run.sh [FILE.rb ...]                # builds it and compares with CRuby's mrbc_rb
 ```
 
-The build needs what the compiled helpers need (CRuby with the bundle, `scripts/setup-mrbbc.sh`, `scripts/setup-qbe.sh`,
+The build needs what the compiled helpers need (CRuby with the bundle, `scripts/setup-mrbbc.sh`,
 libuv's development files, a C compiler). The executable needs none of them. The one exception is `-g -S` with the
 default presym set: `file_syms.rb` reads `presym_fork.txt` next to itself, at the path the build was made from
 (`MRBC_RB_PRESYM=<file>` names another).

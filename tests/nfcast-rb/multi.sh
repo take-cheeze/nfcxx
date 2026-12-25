@@ -48,7 +48,7 @@ TMPDIR=$work "$work/aot_test" "$MRBC" "$LOWER" "${methods:-0}" "${blocks:-0}" > 
 checks=$(grep -c '^ok ' "$work/out.txt")
 # WORLD_TIER: the world test with every load compiled (sync), then run again from the cached objects
 tier=
-QBE=${QBE:-$root/build/qbe/qbe}
+QBE=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
 if [ -x "$QBE" ]; then
   for pass in compiled cached; do
     NFCAST_RB_WORLD_TIER=sync NFCAST_RB_CACHE="$work/tier" NFCAST_RB_VERBOSE=1 QBE="$QBE" TMPDIR=$work \

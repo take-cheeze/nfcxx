@@ -1,0 +1,24 @@
+# skip arm64 arm64_apple rv64 i386 i386_regparm3 csky csky_fpu (bsf is x86-64's)
+export
+function w $f(w %x, l %y) {
+@start
+	%a =w xbsf %x
+	%b =l xbsf %y
+	%c =w xbsf 48
+	%z =l and %b, 63
+	%n =w xbsf %x
+	%s =w add %n, 1
+	jnz %a, @t, @e
+@t
+	%s =w add %s, %c
+@e
+	%d =w copy %z
+	%r =w mul %d, 100
+	%r =w add %r, %s
+	ret %r
+}
+
+# >>> driver
+# extern int f(unsigned, unsigned long long);
+# int main() { return !(f(1, 1ull << 40) == 4001 && f(0x80000000u, 6) == 136 && f(8, ~0ull) == 8); }
+# <<<

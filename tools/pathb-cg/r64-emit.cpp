@@ -36,6 +36,7 @@ struct R64Emit : Emit {
   void threei(const char *s, int d, int a, int64_t v) { op(s), r(d), comma(), r(a), comma(), n(v), nl(); }
   void move(int d, int s, int size) {
     if (d == s) return;
+    if (size == 16) return op("vmv1r.v"), v(d), comma(), v(s), nl();
     two(isfreg(d - 1) ? size == 8 ? "fmv.d" : "fmv.s" : "mv", d, s);
   }
   void number(int d, int64_t v) { op("li"), r(d), comma(), n(v), nl(); }
@@ -50,6 +51,8 @@ struct R64Emit : Emit {
     number(T6 + 1, v);
     three(size == 4 ? "addw" : "add", d, a, T6 + 1);
   }
+
+  void at(int base) { t(", ("), r(base), o += ')'; }
 
   // ---- memory
 
@@ -99,9 +102,11 @@ struct R64Emit : Emit {
   Mem guard;                 // where the guard word is
   std::vector<std::pair<int, int32_t>> keep;   // the saved registers and their places
   void keepall(bool store) {
+    int32_t from = 0;   // (above so many outgoing arguments that an offset has no room for them)
+    if (!keep.empty() && keep.back().second > 2040) from = keep[0].second, sum(T6 + 1, SP + 1, from);
     for (auto &x : keep) {
       bool fp = isfreg(x.first);
-      op(store ? fp ? "fsd" : "sd" : fp ? "fld" : "ld"), r(x.first + 1), comma(), n(x.second), t("(sp)\n");
+      op(store ? fp ? "fsd" : "sd" : fp ? "fld" : "ld"), r(x.first + 1), comma(), n(x.second - from), t(from ? "(t6)\n" : "(sp)\n");
     }
   }
   void epilogue(bool state) {
@@ -123,6 +128,141 @@ struct R64Emit : Emit {
     if (cfi && state && whole) t("\t.cfi_restore_state\n");
   }
 
+  // ---- vectors: of 16 bytes at most, in the first ones of a v register, whatever its length is
+
+  void v(int g) { o += 'v', n(g - 1 - FP0); }
+  static constexpr int V0 = FP0 + 1, V1 = FP0 + 2;   // the mask, and what is this file's own
+  int vlanes = 0, vsew = 0;      // what vsetivli was last told here, or 0
+  bool vkeep = false;            // the lanes without a mask bit stay
+  void lanes(int many, int bytes, bool keep = false) {
+    if (vlanes == many && vsew == bytes && vkeep == keep) return;
+    vlanes = many, vsew = bytes, vkeep = keep;
+    const int part = 16 / (many * bytes);
+    t("\tvsetivli\tzero, "), n(many), t(", e"), n(8 * bytes), t(part == 1 ? ", m1, ta, " : part == 2 ? ", mf2, ta, " : part == 4 ? ", mf4, ta, " : ", mf8, ta, "), t(keep ? "mu\n" : "ma\n");
+  }
+  void vloads(int many, int bytes) {   // (a load or store says how large its elements are)
+    if (vlanes != many) lanes(many, bytes);
+  }
+  int vaddress(const Mem &m) {   // in a register
+    if (m.fcon >= 0 || m.sym >= 0) {
+      t("\tlla\tt6, "), symbol(m), nl();
+      return T6 + 1;
+    }
+    At a = at(m);
+    if (!a.disp) return a.base;
+    sum(T6 + 1, a.base, a.disp);
+    return T6 + 1;
+  }
+  void vaccess(const char *s, int g, const Mem &m, int size, int bytes) {
+    if (!bytes) bytes = 8;
+    int x = vaddress(m);
+    vloads(size / bytes, bytes);
+    t(s), n(8 * bytes), t(".v\t"), v(g), t(", ("), r(x), t(")\n");
+  }
+  void vop(const char *s, int d, int a, int b) { op(s), v(d), comma(), v(a), comma(), v(b), nl(); }
+  void vopi(const char *s, int d, int a, int64_t k) { op(s), v(d), comma(), v(a), comma(), n(k), nl(); }
+  void vone(const char *s, int d, int a) { op(s), v(d), comma(), v(a), nl(); }
+  void vector(const MIns &i) {
+    const int cls = i.size, bytes = cls == LaneB ? 1 : cls == LaneH ? 2 : cls == W || cls == S ? 4 : 8, many = i.mod ? i.mod : 16 / bytes;
+    const bool fp = cls == S || cls == D;
+    const int d = i.d, a = i.a, b = i.b;
+    // the lanes of d are ones where v0 has a bit
+    auto ones = [&] { op("vmv.v.i"), v(d), t(", 0\n"), op("vmerge.vim"), v(d), comma(), v(d), t(", -1, v0\n"); };
+    // d must not be a register that the instruction reads
+    auto apart = [&](const char *s) { vone(s, d == a ? V1 : d, a), move(d, d == a ? V1 : d, 16); };
+    switch (i.cc) {
+      case VMaskload: case VMaskstore: {
+        const int size = i.size;
+        const int x = vaddress(i.mem);
+        const bool load = i.cc == VMaskload;
+        if (i.sign) {
+          vloads(i.mod, size);
+          t(load ? "\tvlse" : "\tvsse"), n(8 * size), t(".v\t"), v(load ? d : a), t(", ("), r(x), t("), "), r(load ? a : b);
+          return nl();
+        }
+        lanes(i.mod, size, load);
+        vopi("vmsne.vi", V0, load ? a : b, 0);
+        if (load) op("vmv.v.i"), v(d), t(", 0\n");
+        t(load ? "\tvle" : "\tvse"), n(8 * size), t(".v\t"), v(load ? d : a), t(", ("), r(x), t("), v0.t\n");
+        return;
+      }
+      case VConst: {
+        const int64_t k = i.imm;
+        const bool w = (int32_t)k == k >> 32, h = w && (int16_t)k == (int32_t)k >> 16, q = h && (int8_t)k == (int16_t)k >> 8;
+        const int64_t x = q ? (int8_t)k : h ? (int16_t)k : w ? (int32_t)k : k;
+        lanes(q ? 16 : h ? 8 : w ? 4 : 2, q ? 1 : h ? 2 : w ? 4 : 8);
+        if (x >= -16 && x < 16) return op("vmv.v.i"), v(d), comma(), n(x), nl();
+        number(T6 + 1, x);
+        return op("vmv.v.x"), v(d), t(", t6\n");
+      }
+      case VLow:
+        if (vsew != bytes || !vlanes) lanes(many, bytes);
+        return op(fp ? "vfmv.f.s" : "vmv.x.s"), r(d), comma(), v(a), nl();
+    }
+    lanes(many, bytes);
+    switch (i.cc) {
+      case VBcast: return op(fp ? "vfmv.v.f" : "vmv.v.x"), v(d), comma(), r(a), nl();
+      case VAdd: return vop(fp ? "vfadd.vv" : "vadd.vv", d, a, b);
+      case VSub: return vop(fp ? "vfsub.vv" : "vsub.vv", d, a, b);
+      case VMul: case VMull: return vop(fp ? "vfmul.vv" : "vmul.vv", d, a, b);
+      case VDiv: return vop("vfdiv.vv", d, a, b);
+      case VAnd: return vop("vand.vv", d, a, b);
+      case VOr: return vop("vor.vv", d, a, b);
+      case VXor: return vop("vxor.vv", d, a, b);
+      case VAndn: return vopi("vxor.vi", V1, a, -1), vop("vand.vv", d, V1, b);
+      case VShl: case VShr: case VSar: {
+        const char *s = i.cc == VShl ? "vsll" : i.cc == VShr ? "vsrl" : "vsra";
+        if (i.imm < 32) return op(s, ".vi"), v(d), comma(), v(a), comma(), n(i.imm), nl();
+        number(T6 + 1, i.imm);
+        return op(s, ".vx"), v(d), comma(), v(a), t(", t6\n");
+      }
+      case VEq: return vop("vmseq.vv", V0, a, b), ones();
+      case VGt: return vop(i.imm ? "vmsltu.vv" : "vmslt.vv", V0, b, a), ones();
+      case VCmpf:
+        switch (i.imm) {
+          case 0: vop("vmfeq.vv", V0, a, b); break;
+          case 1: vop("vmflt.vv", V0, a, b); break;
+          case 2: vop("vmfle.vv", V0, a, b); break;
+          case 4: vop("vmfne.vv", V0, a, b); break;
+          default: {   // (3: one of them is no number; 7: both are)
+            const char *s = i.imm == 3 ? "vmfne.vv" : "vmfeq.vv";
+            vop(s, V0, a, a), vop(s, V1, b, b), op(i.imm == 3 ? "vmor.mm" : "vmand.mm"), t("v0, v0, v1\n");
+          }
+        }
+        return ones();
+      case VMinmax: {
+        static const char *const S[] = {"vmax.vv", "vmin.vv", "vmaxu.vv", "vminu.vv"};
+        return vop(S[i.imm], d, a, b);
+      }
+      case VMovx: {
+        const int by = bytes / (int)(i.imm & 15);
+        return apart(i.imm & 16 ? by == 2 ? "vsext.vf2" : "vsext.vf4" : by == 2 ? "vzext.vf2" : "vzext.vf4");
+      }
+      case VNarrow: return vopi("vnsrl.wi", d, a, 0);
+      case VTurn: {
+        const bool safe = d != a;
+        op("vid.v"), t("v1\n"), op("vrsub.vi"), t("v1, v1, "), n(many - 1), nl();
+        vop("vrgather.vv", safe ? d : V0, a, V1);
+        return move(d, safe ? d : V0, 16);
+      }
+      case VSlide: return vopi("vslidedown.vi", d, a, i.imm);
+      case VCvt: {
+        // (the lanes are those of the narrower side)
+        const int from = (int)i.imm & 15;
+        lanes(i.mod ? i.mod : from == 1 || from == 3 ? 4 : 2, 4);
+        switch (from) {
+          case 0: return apart("vfwcvt.f.x.v");
+          case 1: return vone("vfcvt.f.x.v", d, a);
+          case 2: return vone("vfncvt.rtz.x.f.w", d, a);
+          case 3: return vone("vfcvt.rtz.x.f.v", d, a);
+          case 4: return apart("vfwcvt.f.f.v");
+          case 5: return vone("vfncvt.f.f.w", d, a);
+        }
+      }
+    }
+    throw Error{"a vector operation"};
+  }
+
   void set(const MIns &i) {   // d = the comparison: it is written last, or after the last read of a and b
     int d = i.d, a = i.a, b = i.b;
     if (i.afp) {
@@ -141,7 +281,7 @@ struct R64Emit : Emit {
           if (i.cc == CcP) threei("xori", d, d, 1);
           return;
       }
-      throw Refuse{"a condition"};
+      throw Error{"a condition"};
     }
     bool u = i.cc == CcB || i.cc == CcBE || i.cc == CcA || i.cc == CcAE;
     const char *lt = u ? "sltu" : "slt";
@@ -160,7 +300,7 @@ struct R64Emit : Emit {
         if (i.cc == CcLE || i.cc == CcBE) threei("xori", d, d, 1);
         return;
     }
-    throw Refuse{"a condition"};
+    throw Error{"a condition"};
   }
   void ins(const MIns &i, bool last) {
     const char *w = i.sz == 4 ? "w" : "", *fs = i.sz == 4 ? ".s" : ".d";
@@ -196,8 +336,13 @@ struct R64Emit : Emit {
         op("addi"), r(i.d), comma(), r(i.d), t(", %tprel_lo("), symbol(a), t(")\n");
         return;
       }
-      case MLoad: return load(i.d, i.mem, i.size, i.sign, i.sz);
-      case MStore: return store(i.hasimm ? 0 : i.a, i.mem, i.size);
+      case MVec: return vector(i);
+      case MLoad:
+        if (i.sz == 16) return vaccess("\tvle", i.d, i.mem, i.size, i.mod);
+        return load(i.d, i.mem, i.size, i.sign, i.sz);
+      case MStore:
+        if (i.sz == 16) return vaccess("\tvse", i.a, i.mem, i.size, i.mod);
+        return store(i.hasimm ? 0 : i.a, i.mem, i.size);
       case MAdd:
         if (i.hasimm) return sum(i.d, i.a, i.imm, i.sz);
         return three(i.sz == 4 ? "addw" : "add", i.d, i.a, i.b);
@@ -263,9 +408,13 @@ struct R64Emit : Emit {
         if (c.tail) epilogue(!last);
         if (c.sym >= 0 && !c.tail && !m.syms[c.sym].compare(0, 8, "__pathb_")) {   // the driver's helpers for the frame, which need one with s0
           const std::string &s = m.syms[c.sym];
-          if (s == "__pathb_retaddr") return op("ld"), r(A0 + 1), comma(), n((int64_t)f.outsize), o += '(', r(base), t(")\n");
+          if (s == "__pathb_retaddr") {
+            if (!i12(f.outsize)) return sum(A0 + 1, base, f.outsize), t("\tld\ta0, 0(a0)\n");
+            return op("ld"), r(A0 + 1), comma(), n((int64_t)f.outsize), o += '(', r(base), t(")\n");
+          }
           if (s == "__pathb_frameaddr") return sum(A0 + 1, base, whole);
         }
+        vlanes = 0;
         bool site = eh && callsite(c.eh, pad);
         if (c.sym >= 0) op(c.tail ? "tail" : "call"), o += m.syms[c.sym];
         else t(c.tail ? "\tjr\tt4" : "\tjalr\tt4");
@@ -290,21 +439,40 @@ struct R64Emit : Emit {
         };
         int32_t x = i.d, y = i.a;
         if (x < 0) std::swap(x, y);
-        if (y < 0 && !i12(at(slot(y)).disp + 16)) throw Refuse{"an exchange of slots"};
-        if (x < 0) {   // (t0 is free only once it is saved)
-          Mem u = slot(x), v = slot(y);
-          if (!i12(at(u).disp + 16)) throw Refuse{"an exchange of slots"};
+        if (x < 0 || (y < 0 && !i12(at(slot(y)).disp))) {   // (t6 may be for an address: t0 and t1, or one of them, are free once they are saved)
+          int g = x == 6 ? 7 : 6;
+          Mem v = slot(y), u = x < 0 ? slot(x) : v;
           if (base == SP + 1) u.disp += 16, v.disp += 16;
-          t("\taddi\tsp, sp, -16\n\tsd\tt0, 0(sp)\n");
-          load(T6 + 1, u, 8, false, 8), load(6, v, 8, false, 8);
-          store(T6 + 1, v, 8), store(6, u, 8);
-          t("\tld\tt0, 0(sp)\n\taddi\tsp, sp, 16\n");
+          t("\taddi\tsp, sp, -16\n\tsd\tt0, 0(sp)\n\tsd\tt1, 8(sp)\n");
+          if (x < 0) load(6, u, 8, false, 8), load(7, v, 8, false, 8), store(6, v, 8), store(7, u, 8);
+          else move(g, x, 8), load(x, v, 8, false, 8), store(g, v, 8);
+          if (x != 6) t("\tld\tt0, 0(sp)\n");
+          if (x != 7) t("\tld\tt1, 8(sp)\n");
+          t("\taddi\tsp, sp, 16\n");
           return;
         }
         move(T6 + 1, x, 8);
         if (y > 0) move(x, y, 8), move(y, T6 + 1, 8);
         else load(x, slot(y), 8, false, 8), store(T6 + 1, slot(y), 8);
         return;
+      }
+      // (sequentially consistent, as the psABI has them; a result may be in an operand's register)
+      case MXadd: {
+        const char *sz = i.sz == 8 ? "d" : "w";
+        if (!i.cc) return op("amoadd.", sz), o.back() = '.', t("aqrl\t"), r(i.d), comma(), r(i.a), at(i.mem.base), nl();
+        t(i.cc == 1 ? "\tfence\trw, rw\n" : "\tfence\trw, w\n");
+        op(i.cc == 1 ? "l" : "s", i.size == 8 ? "d" : i.size == 4 ? "w" : i.size == 2 ? i.cc == 1 ? "hu" : "h" : i.cc == 1 ? "bu" : "b");
+        r(i.cc == 1 ? i.d : i.a), t(", 0("), r(i.mem.base), t(i.cc == 1 ? ")\n\tfence\tr, rw\n" : ")\n\tfence\trw, rw\n");
+        return;
+      }
+      case MCmpxchg: {
+        const char *sz = i.sz == 8 ? "d" : "w";
+        std::string l = ".Lxat" + std::to_string(label) + "_" + std::to_string(copies++);
+        o += l, t(":\n"), op("lr.", sz), o.back() = '.', t("aqrl\tt6"), at(i.mem.base), nl();
+        op("bne"), t("t6, "), r(i.a), comma(), o += l, t("e\n");
+        op("sc.", sz), o.back() = '.', t("rl\tt4, "), r(i.b), at(i.mem.base), t("\n\tbnez\tt4, "), o += l, nl();
+        o += l, t("e:\n");
+        return i.d ? move(i.d, T6 + 1, 8) : void();
       }
       case MRet: case MEh: return;
       case MCmp: throw Error{"a comparison before the end of its block"};
@@ -336,7 +504,6 @@ struct R64Emit : Emit {
     if (f.dynamic) keep.emplace_back(S0, to), to += 8, base = S0 + 1;
     for (int g = 0; g < 64; g++)
       if (f.used & f.mc->saved & bit(g)) keep.emplace_back(g, to), to += 8;
-    if (to > 2048) throw Refuse{"so many outgoing arguments"};
     std::vector<int32_t> ord;
     for (size_t k = 0; k < f.objs.size(); k++)
       if (!f.objs[k].incoming) ord.push_back((int32_t)k);
@@ -373,7 +540,7 @@ struct R64Emit : Emit {
       case CcGE: case CcLE: s = "bge"; break;
       case CcB: case CcA: s = "bltu"; break;
       case CcAE: case CcBE: s = "bgeu"; break;
-      default: throw Refuse{"a condition"};
+      default: throw Error{"a condition"};
     }
     op(s), r(a), comma(), r(b), comma(), lab(to), nl();
   }
@@ -412,6 +579,7 @@ struct R64Emit : Emit {
       }
       if (b.pad >= 0) mark("p", k), t(":\n");
       pad = b.eh;
+      vlanes = 0;
       bool last = next < 0;
       const MIns *c = nullptr;   // the comparison of the jump
       for (const MIns &x : b.ins) {
@@ -442,11 +610,11 @@ struct R64Emit : Emit {
           else number(T6 + 1, many), t("\tbgeu\t"), r(b.jreg), t(", t6, "), lab(b.s1), nl();
           std::string l = ".Lxjt" + std::to_string(label) + "_" + std::to_string(tablelabel++);
           t("\tlla\tt4, "), o += l, t("\n\tslli\tt6, "), r(b.jreg), t(", 3\n\tadd\tt6, t6, t4\n\tld\tt6, 0(t6)\n\tjr\tt6\n");
-          std::string save;
+          Text save;
           save.swap(o);
           t(".p2align 3\n"), o += l, t(":\n");
           for (int32_t x : b.tab) t("\t.quad "), lab(x), nl();
-          jumptables += o;
+          jumptables.append(o.data(), o.size());
           o.swap(save);
           break;
         }

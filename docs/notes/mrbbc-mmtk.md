@@ -100,8 +100,8 @@ What it took, besides `cargo vendor`:
   `__builtin_ctz64`, `__builtin_clz64`) was called as the library's `ctz64` (`be/nfcxx_ir.c`,
   `tests/c/builtin_name_defined.c`), and a `$` in an external name (mrustc's closures and generics) was escaped to
   `_x24_`, so Path B's objects did not link with gcc's (`scripts/pathb-ssa-qbe.rb`, `tests/c/dollar_ident.c`).
-- **One fix to QBE** (`tools/mmtk-mrbbc/qbe`): its loop rotation could leave a compare of two constants, which
-  instruction selection asserts on. Not in the take-cheeze/qbe pin yet.
+- QBE's loop rotation could leave a compare of two constants, which its instruction selection asserts on. `tools/pathb-cg`
+  compiles it (`tests/pathb-cg/cases/rotate-const-cmp.ssa`).
 - The mrustc std calls libatomic for 128-bit compare-and-swap: link with `-latomic`.
 
 Status: the monomir archive passes the runtime checks above (8 of 8), about 5x slower than the gcc objects (gc_test
