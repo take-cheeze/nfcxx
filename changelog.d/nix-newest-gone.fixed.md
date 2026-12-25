@@ -1,0 +1,1 @@
+- `nfcxx nix`: a flake in a plain folder could fail with "getting status of '….flake.lock.N'" while another process wrote its lock file.

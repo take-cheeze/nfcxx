@@ -631,6 +631,10 @@ jobs:
             - "3rd/mruby-json"
             - "scripts/setup-qbe.sh"
             - "3rd/qbe"
+            # the code generator of the lowered programs
+            - "scripts/mrbbc-codegen"
+            - "scripts/pathb-cg.rb"
+            - "tools/pathb-cg/**"
             - "scripts/ci-scope.rb"
             - "tests/ci/scope_check.rb"
             - ".github/workflows/ci.yml"
