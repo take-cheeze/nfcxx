@@ -1132,8 +1132,28 @@ fi
 # shellcheck disable=SC2086
 prune_fns() {
   mrbc -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
-    "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep -c '^(function "mrb_[mb][0-9]'
+    "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep '^(function "mrb_[mb][0-9]' | grep -vc '^(function "mrb_m[0-9]*_fe"'  # (not FAST_ENTRY's functions)
 }
+# FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
+# fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
+# fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in
+# fast_entry_direct.rb a body's own code calls fast code (fe_wrap).
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry == $MRBBC_LOWER_ONLY ]]; }; then
+  fe_count() { "$work/lower" --value="$VALUE" ${3:-} "$work/$1.rite" 2> /dev/null | grep -c "$2"; }
+  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct; do
+    mrbc -o "$work/fe_$name.rite" "$dir/$name.rb" > /dev/null 2>&1
+  done
+  on=$(fe_count fe_fast_entry '^  (label "fe[0-9]*")$')
+  off=$(fe_count fe_fast_entry 'fe[0-9]*"\|mrbbc_fe_null' --no-fast-entry)
+  ops=$(fe_count fe_fast_entry_open_ops '^  (label "fe[0-9]*")$')
+  fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
+  logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
+  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"')
+  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 3 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
+    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (3 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
+    fail=1
+  fi
+fi
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
   kept=$(prune_fns all "$dir/prune_uncalled.rb" "") pruned=$(prune_fns some "$dir/prune_uncalled.rb" --prune-uncalled)
   strict=$(prune_fns strict "$dir/rterr/prune_uncalled_computed.rb" --prune-uncalled=strict)

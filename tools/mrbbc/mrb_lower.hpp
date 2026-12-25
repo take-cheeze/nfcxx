@@ -145,6 +145,9 @@ struct LowerOptions {
   // TYPE_FLOW (mrb_lower_type_flow.hpp): the kinds of parameters, instance variables and results over the whole program. On by
   // default; --no-type-flow disables it.
   bool type_flow = true;
+  // FAST_ENTRY (on by default; --no-fast-entry turns it off): a small method starts with a copy of its body on the argument
+  // words, with no frame, and takes the method's own code from its start when a test fails (fast_entry_ir).
+  bool fast_entry = true;
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;
