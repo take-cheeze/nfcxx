@@ -4,7 +4,9 @@
 # gcc-built one. Needs scripts/setup-mrustc.sh first. See docs/notes/mrustc-monomir.md.
 cd "$(dirname "$0")/../.."
 root=$PWD
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d)
+# (with caches, the base for the next link can still be in the making there)
+trap 'rm -rf "$tmp" 2>/dev/null || { sleep 2; rm -rf "$tmp"; }' EXIT
 # --session treats successive fixtures as edits of one file. No object
 # cache is required, so every edit can exercise the same compiler parent. A build with no cache leaves the session's
 # worker out (session_leave in the driver) unless the SSA step is asked for in Ruby, as here: its memo is what this checks.

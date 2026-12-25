@@ -4,7 +4,7 @@
 # (scripts/pathb-function-cache.rb) both read them; the second writes them.
 #
 # An entry is a file named by its key in the directory of a version, which is in the build's cache directory or in the store
-# that all programs share (NFCXX_ASM_SHARED, empty or unset: none; "The store that all programs share", there).
+# that all programs share (NFCXX_ASM_SHARED, empty or unset: none; "The assembly that all programs share", there).
 require "digest"
 
 module PathbAsmEntry

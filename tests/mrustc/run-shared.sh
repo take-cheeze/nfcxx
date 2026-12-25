@@ -4,7 +4,16 @@
 # Needs scripts/setup-mrustc.sh, the snapshot compiler and the compiled helpers.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d)
+# (the base of a cache directory for the next link is made after a build has ended: wait until nothing is at work there)
+finish() {
+  local status=$?
+  cd /
+  for _ in $(seq 100); do [ -n "$(find "$tmp"/*.cache/mrustc/base -mindepth 1 -type d 2>/dev/null)" ] || break; sleep 0.1; done
+  rm -rf "$tmp" 2>/dev/null || { sleep 2; rm -rf "$tmp"; }
+  exit $status
+}
+trap finish EXIT
 cd "$tmp"
 driver=$root/scripts/mrustc-monomir.sh
 unset NFCXX_CACHE NFCXX_CACHE_LOG MRUSTC_NFCC_KEEP MRUSTC_MONOMIR_OWN NFCXX_NO_ASM_CACHE NFCXX_PATHB_SSA_BUILD_BACKEND
