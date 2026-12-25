@@ -67,19 +67,21 @@ encoder() { # ARCH AS OBJCOPY [OPTION...]: ARCH-encode.h without text gives the 
 driver_builds() { # pathb-cc.rb in a tree of its own, where it has to build the assembler and tools/pathb-cg
   local t=$work/tree c=scripts/pathb-cc.rb i pids=() ok=1
   mkdir -p "$t/build" "$t/tools" "$t/no-c++"
-  cp -r scripts "$t/scripts"; cp -r tools/qbe-as tools/pathb-cg "$t/tools/"; ln -s "$repo/build/qbe" "$repo/build/pathb" "$t/build/"
+  cp -r scripts "$t/scripts"; cp -r tools/qbe-as tools/pathb-cg "$t/tools/"; ln -s "$repo/build/pathb" "$t/build/"
   for i in "$repo"/*; do [ -e "$t/$(basename "$i")" ] || ln -s "$i" "$t/"; done
   export PATHB_CPFE=${PATHB_CPFE:-$repo/build/pathb/cmake/bin/cpfe}
   printf '#!/bin/sh\necho "$0" >> "%s/cxx.log"\nexit 1\n' "$t" > "$t/no-c++/c++"; chmod +x "$t/no-c++/c++"
-  # no C++ compiler: QBE and cc do it (without a QBE it is an error that says so), each tool is tried once, and asking for one is an error
+  # no C++ compiler: an error that says so; a build that failed is not tried again
   for i in 1 2; do
-    if PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err"; then [ -x build/qbe/qbe ] && [ ! -s "$t/err" ] || ok=0
-    else [ ! -x build/qbe/qbe ] && grep -q "needs a C++17 compiler" "$t/err" || ok=0; fi
+    if PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/none$i.o" 2> "$t/err" || ! grep -q "needs a C++17 compiler" "$t/err"; then ok=0; fi
   done
-  [ ! -e "$t/build/qbe-as/qbe-as" ] && if [ -x build/qbe/qbe ]; then [ -e "$t/build/qbe-as/qbe-as.failed" ]; else [ -e "$t/build/pathb-cg/pathb-cg.failed" ]; fi || ok=0
-  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/qbe-as/*.cpp tools/pathb-cg/*.cpp | wc -l)" ] || ok=0
+  [ ! -e "$t/build/pathb-cg/pathb-cg" ] && [ -e "$t/build/pathb-cg/pathb-cg.failed" ] || ok=0
+  [ "$(wc -l < "$t/cxx.log")" -le "$(ls tools/pathb-cg/*.cpp | wc -l)" ] || ok=0
+  # with the code generator, and no compiler for the assembler: cc assembles, but not when qbe-as is asked for
+  cp "$codegen" "$t/build/pathb-cg/"   # (newer than the sources)
+  PATH="$t/no-c++:$PATH" "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> "$t/err" && [ ! -s "$t/err" ] && [ -e "$t/build/qbe-as/qbe-as.failed" ] || ok=0
   NFCXX_PATHB_AS=qbe-as "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0
-  [ "$(uname -m)" != x86_64 ] || { NFCXX_PATHB_CODEGEN=own "$t/$c" -c "$work/a.cc" -o "$t/o.o" 2> /dev/null && ok=0; }
+  rm "$t/build/pathb-cg/pathb-cg"
   [ $ok = 1 ] || { echo "FAIL the driver without a C++ compiler"; cat "$t/err"; fail=1; }
   # several compiles at once build them once, with c++ and not CXX
   ok=1; rm -f "$t/build/qbe-as/qbe-as.failed" "$t/build/pathb-cg/pathb-cg.failed"

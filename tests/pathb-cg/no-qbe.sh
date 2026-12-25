@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The drivers in a tree with no build/qbe: tools/pathb-cg is all the code generator Path B needs (docs/notes/pathb-cg.md). C, C++ with
+# The drivers in a tree of their own: tools/pathb-cg is all the code generator Path B needs (docs/notes/pathb-cg.md). C, C++ with
 # exceptions, -g, both emitters, scripts/pathb-ssa-build on its own; and what pathb-cg does not compile is an error that says so, not a
-# build by gcc. The tree is a copy without 3rd/, with the build/ of this one except qbe: the scripts find the root by their own place.
+# build by gcc. The tree is a copy without 3rd/, with the build/ of this one: the scripts find the root by their own place.
 #   tests/pathb-cg/no-qbe.sh     x86-64 Linux; needs the Path B harness (scripts/setup-pathb.sh)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
@@ -13,7 +13,7 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 tree=$work/tree; mkdir -p "$tree/build"
 tar --exclude=./.git --exclude=./build --exclude=./3rd --exclude=./tests --exclude=./docs -cf - . | tar -C "$tree" -xf - || exit 1
 ln -s "$repo/3rd" "$tree/3rd"
-for f in build/*; do case $f in build/qbe | build/pathb-cg | build/mrustc) ;; *) ln -s "$repo/$f" "$tree/$f" ;; esac; done
+for f in build/*; do case $f in build/pathb-cg | build/mrustc) ;; *) ln -s "$repo/$f" "$tree/$f" ;; esac; done
 cp -rp build/pathb-cg "$tree/build/"   # (a copy: a stale one would be built in place)
 fail=0
 ok() { echo "ok   $1"; }
@@ -57,15 +57,13 @@ runs "pathb-cc --emitter=mruby" 285 cc_run --emitter=mruby
 ir_run() { ruby "$tree/scripts/pathb-dump.rb" --ir "$work/k.cpp" > "$work/k.ir" && ruby "$tree/scripts/pathb-ssa-build" -o "$work/k.s" "$work/k.ir" && cc "$work/k.s" -o "$work/p"; }
 runs "pathb-ssa-build" 285 ir_run
 
-# a QBE that is asked for, and an error of pathb-cg (here: a tool in its place that takes nothing)
-none='no QBE at [^ ]*build/qbe/qbe'
+# the switch to QBE, which is gone, and an error of pathb-cg (here: a tool in its place that takes nothing)
 no='pathb-cg: \$f: no such thing'
 printf '#!/bin/sh\necho "pathb-cg: \$f: no such thing" >&2\nexit 1\n' > "$work/no"; chmod +x "$work/no"
-refuses "NFCXX_PATHB_CODEGEN=qbe needs QBE" "$none.*setup-qbe" env NFCXX_PATHB_CODEGEN=qbe "$tree/nfcxx" "$work/k.cpp" -o "$work/p"
+refuses "NFCXX_PATHB_CODEGEN=qbe" "there is no QBE" env NFCXX_PATHB_CODEGEN=qbe "$tree/nfcxx" "$work/k.cpp" -o "$work/p"
 mv "$work/no" "$tree/build/pathb-cg/pathb-cg"
 refuses "nfcxx says what is not compiled" "$no" "$tree/nfcxx" "$work/k.cpp" -o "$work/p"
 refuses "nfcc says what is not compiled" "$no" "$tree/nfcc" "$work/a.c" -o "$work/p"
 refuses "--emitter=mruby says what is not compiled" "$no" ruby "$tree/scripts/pathb-cc.rb" --emitter=mruby -o "$work/p.o" "$work/k.cpp"
-[ ! -e "$tree/build/qbe" ] || { echo "FAIL something made build/qbe"; fail=1; }
 [ $fail = 0 ] && echo "no-qbe: ok"
 exit $fail

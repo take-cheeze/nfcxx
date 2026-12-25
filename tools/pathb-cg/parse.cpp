@@ -1,4 +1,4 @@
-// The IL's text: its definitions one after another, each function as instructions over numbered temporaries. What QBE's parser (3rd/qbe/parse.c)
+// The IL's text: its definitions one after another, each function as instructions over numbered temporaries. What QBE's parser (its parse.c)
 // does not take is an error here as well, with its place.
 #include <algorithm>
 #include <cctype>
@@ -886,7 +886,7 @@ struct Parser {
     lx.unknown(w);
   }
 
-  // The directives of the exception tables (3rd/qbe/parse.c describes them).
+  // The directives of the exception tables (docs/notes/pathb-zero-cost-eh.md).
   std::vector<int32_t> nothrow;                       // callees that throw nothing
   std::vector<std::pair<uint8_t, int32_t>> unwind;    // by block: where the exceptions of its calls go, and the pad
   std::pair<uint8_t, int32_t> &mode(int32_t b) {

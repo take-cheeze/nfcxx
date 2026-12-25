@@ -53,7 +53,7 @@ struct Emit {
     nl();
   }
 
-  // ---- the exception tables: the Itanium C++ ABI's, as QBE writes them (3rd/qbe/emit.c), with labels .Lxeh... of the function's
+  // ---- the exception tables: the Itanium C++ ABI's, as QBE writes them (emit.c), with labels .Lxeh... of the function's
   // number, which is the label of its first block
 
   struct Site {

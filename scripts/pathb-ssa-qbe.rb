@@ -6,7 +6,7 @@
 # scalars, arithmetic, comparisons, integer conversions, loads and stores of scalar objects, phi, branches and return.
 # A function outside the subset raises QbeUnsupported; nothing is emitted for it.
 #
-#   scripts/pathb-ssa-qbe.rb FILE.ssa > FILE.qbe      then:  build/qbe/qbe FILE.qbe > FILE.s
+#   scripts/pathb-ssa-qbe.rb FILE.ssa > FILE.qbe      then:  build/pathb-cg/pathb-cg FILE.qbe > FILE.s
 #
 require_relative "pathb-ssa"
 require_relative "pathb-nothrow"
@@ -213,7 +213,7 @@ module Qbe
   # PROF_PAD. Only a C++ unit can throw into the profiled function; a C object refers to no personality (libstdc++ is not linked).
   self.cxx = false
   # --i386 (the 32-bit targets, i386 and i386_regparm3): pointers are 32-bit, of class w; `long` is read as `int` by the driver
-  # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, 3rd/qbe/doc/i386.txt.
+  # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, docs/il/i386.txt.
   self.ptr32 = false
   self.csky = false      # the 32-bit C-SKY target (--target=csky)
   self.hardfp = false    # csky_fpu: an FPU that computes single precision only
@@ -3684,7 +3684,7 @@ end
       [op, size]
     end
 
-    # On with the fork's xadd of 3rd/qbe a5fa6c2 or later: the old value is in the result's register (the isel), a load is not forwarded
+    # On: the old value is in the result's register (the isel), a load is not forwarded
     # across the locked add (load.c), and the add is kept when its old value is unused (a shared_ptr's count). Before them the
     # lowering read a stale register (tests/cases/qbe_atomics.cpp, tests/pathb-qbe/cases/gaps_atomic.cpp), and was off.
     ATOMIC_XADD = true
@@ -4111,7 +4111,7 @@ end
       size = int_lit(f[2])
       align = int_lit(f[3])
       tn = ":ty#{abi.size}"
-      tn = ":__nfcxx_i128" if win64 && f[1].raw.delete('"') == "__nfcxx_i128"   # QBE returns it in %xmm0, as gcc does (3rd/qbe, amd64/winabi.c)
+      tn = ":__nfcxx_i128" if win64 && f[1].raw.delete('"') == "__nfcxx_i128"   # QBE returns it in %xmm0, as gcc does (its amd64/winabi.c)
       spec = f[4]
       # QBE has no type alignment past 16. A memory-class value (CUDA's long4_32a: 32 bytes, align 32; crossbeam's
       # CachePadded in mrustc's C: align 128) is passed as a pointer to the caller's copy, and this route only loads and
@@ -4136,7 +4136,7 @@ end
           raise QbeUnsupported, "abi-type #{name}: bad leaf" unless head(lf) == "leaf" && lf.length == 3
 
           if ptr32 && %w[l d s].include?(lf[2])
-            # C's i386 layout puts a long long or a double on 4: it is spelled with words, low first (3rd/qbe/doc/i386.txt).
+            # C's i386 layout puts a long long or a double on 4: it is spelled with words, low first (docs/il/i386.txt).
             leaves << [int_lit(lf[1]), "w"]
             leaves << [int_lit(lf[1]) + 4, "w"] unless lf[2] == "s"
           else
@@ -4763,7 +4763,7 @@ end
 
   # The part of a module that every function shares: the data of its globals and the references a function may make
   # to them. Built once, so a driver that emits function by function does not redo the globals for each function.
-  # A volatile load is one of our QBE's volatile loads (scripts/qbe-amd64.patch), which no pass merges, moves or removes. A
+  # A volatile load is one of tools/pathb-cg's volatile loads, which no pass merges, moves or removes. A
   # volatile store is a call of a helper, one function per store operation (a call is kept in order and not removed), and so
   # is a volatile load of more than a word on a 32-bit target, where QBE takes the two halves apart.
   VOLATILE_LOADS = {

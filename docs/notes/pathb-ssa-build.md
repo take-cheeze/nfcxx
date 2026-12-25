@@ -8,7 +8,7 @@
 2. `scripts/pathb-egraph.rb` optimizes the SSA (`docs/notes/pathb-egraph.md`). `--no-opt` skips this step.
 3. `scripts/pathb-ssa-qbe.rb` emits QBE IL (`docs/notes/pathb-ssa-qbe.md`). The globals' data is emitted once, and each
    function is emitted on its own.
-4. `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)), or the QBE that `--qbe`, `NFCXX_QBE` or `NFCXX_PATHB_CODEGEN=qbe` names, turns the IL into assembly. The assembly goes to `-o OUT.s`, or stdout.
+4. `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)), or the executable that `--qbe=` or `NFCXX_QBE` names, turns the IL into assembly. The assembly goes to `-o OUT.s`, or stdout.
 
 The driver does not link. The caller links the assembly with the runtime it needs.
 
@@ -234,7 +234,7 @@ Found with callgrind on the parts of a large module; the output is byte-identica
 
 - **QBE** (the `3rd/qbe` branch): phi placement read the whole function again for each temporary, instruction selection cleared a table
   of all temporaries for each block, and liveness and spilling counted bitsets element by element. On the ILs of parts 0, 13 and 30 it
-  takes 66, 26 and 54 ms, from 102, 29 and 73 ms, at `-O2`; `scripts/setup-qbe.sh` now builds it with `-O3`, which takes some more off.
+  takes 66, 26 and 54 ms, from 102, 29 and 73 ms, at `-O2`.
 - **The e-graph** does not rebuild when nothing was merged since the last rebuild, copies the facts of a predecessor by column and only
   for a join that reads them, and does not apply a fact again that the enclosing scope applied. The dominator tree is shared by the
   passes after it until `fold_control` changes an edge, and `dce` counts the reads once and follows the removed lets with a worklist.

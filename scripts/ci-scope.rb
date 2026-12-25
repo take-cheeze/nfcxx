@@ -17,7 +17,7 @@ module CiScope
   SHARED_PREFIXES = %w[tools/mrbbc/ tests/mrbbc/runtime/ bc2cpp/tools/mrbc_rb/].freeze
   # Preserve the Path B selection, including all scripts and runtime code.
   # Byte matching and absolute anchors also handle unusual git filenames.
-  PATHB = %r{\A(?:be/|3rd/(?:edg|qbe)\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
+  PATHB = %r{\A(?:be/|3rd/edg\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
     tests/realworld/|\.github/actions/|
     tests/(?:pathb/|pathb-|vectorize/|wasm/|sycl/|mruby/|cases/|cpp-features/|ehshim/|safeptr/|nfcc/)|nfcc\z|
     tools/pathb-spirv-emit/|tools/qbe-as/|tools/pathb-cg/|tests/qbe-as/|tests/il/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx

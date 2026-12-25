@@ -1,5 +1,5 @@
 // EXPECT: 0
-// Path B: the induction pass (QBE's ivsr, 3rd/qbe licm.c) gave up on a loop after it had already rewritten a use of
+// Path B: the induction pass (QBE's ivsr, licm.c) gave up on a loop after it had already rewritten a use of
 // the scaled index after the loop. Here the body reads the table at two bases (the second and first byte of an entry),
 // so nothing is strengthened. The return after the loop read a temporary that nothing defined. This is the keyword
 // loop of SQLite's sqlite3JoinType, and SQLite built by Path B crashed on every JOIN. The exit code is the number of

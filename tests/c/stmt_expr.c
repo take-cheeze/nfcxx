@@ -1,7 +1,7 @@
 // EXPECT: 0
 // GNU statement expressions ({ ... }): the value of the last expression statement, evaluated where the expression is
 // (the branch of ?:, && and ||, a loop condition), with return, goto and break leaving the body as jumps. The exit code
-// names the first check that fails. cproc (the qbe backend) gained them with scripts/setup-qbe.sh's pin 9f706f5.
+// names the first check that fails. cproc (the qbe backend) gained them.
 typedef struct { int state; long value; } RESULT;
 static int calls;
 static RESULT mk(int st, long v) { RESULT r = { st, v }; calls++; return r; }

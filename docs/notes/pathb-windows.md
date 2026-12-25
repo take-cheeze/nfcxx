@@ -79,10 +79,9 @@ reads 8-byte slots. An aggregate of 1, 2, 4 or 8 bytes is in its slot; any other
   32-byte shadow space.
 - The GNU vector helpers (`docs/notes/pathb-vectors.md`) are compiled by MinGW's g++, as COMDAT functions.
 
-**Code generation.** `tools/pathb-cg` makes the code (`docs/notes/pathb-cg.md`, "x86-64 Windows"), or QBE with
-`NFCXX_PATHB_CODEGEN=qbe`. The conventions below are those of both.
+**Code generation.** `tools/pathb-cg` makes the code (`docs/notes/pathb-cg.md`, "x86-64 Windows"). The conventions below were made for QBE and are pathb-cg's too.
 
-**QBE (`3rd/qbe`, `amd64_win`).** QBE's Windows x64 ABI (`amd64/winabi.c`) is extended to what Path B emits:
+**QBE (`amd64_win`).** QBE's Windows x64 ABI (`amd64/winabi.c`) is extended to what Path B emits:
 
 - Every stack argument has a slot of 8 bytes, and a floating-point one is read into an SSE register.
 - A copy passed by reference is 16-aligned when it has 16 bytes or more.

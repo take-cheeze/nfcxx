@@ -1,3 +1,4 @@
+# a loop that runs once: turning it round compares two constants (QBE's rotation stopped at it)
 function $g() {
 @start
   ret
@@ -17,3 +18,8 @@ export function w $f(w %a) {
 @b41
   ret %a
 }
+
+# >>> driver
+# int f(int);
+# int main(void) { return f(7) != 7; }
+# <<<

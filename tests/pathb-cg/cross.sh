@@ -178,11 +178,10 @@ cat "$work"/abi.* > "$work/abi"; result "random signatures" "$work/abi"
   esac
 } > "$work/more" 2>&1; result "jump tables, the stack guard, exchanges and landing pads" "$work/more"
 case $arch in *_apple | arm64 | rv64) if [ -x build/pathb/cmake/bin/cpfe ]; then
-  # the emitter's part of the calling convention, against clang; and what the driver adds to a unit (QBE has no landing pads for x86-64
-  # macOS and rv64, and no atomic operations and jump tables but for x86-64)
-  drv() { # CODEGEN NAME [C FILE]
+  # the emitter's part of the calling convention, against clang; and what the driver adds to a unit
+  drv() { # own NAME [C FILE]
     local d=$work/$1; mkdir -p "$d"
-    NFCXX_PATHB_CODEGEN=$1 PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/$2.o" tests/pathb-cg/apple/$2.cpp > "$d/log" 2>&1
+    PATHB_QBE_TARGET=$arch PATHB_KEEP=$d scripts/pathb-cc.rb -O2 -c -o "$d/$2.o" tests/pathb-cg/apple/$2.cpp > "$d/log" 2>&1
     [ -s "$d/$2.s" ] && $cc -O1 -w -o "$d/$2" ${3-} "$d/$2.s" $cxx && $run "$d/$2" > "$d/out" && echo "ok $*" || { echo "FAIL $*"; tail -n3 "$d/log" "$d/out"; }
   }
   has() { grep -q "$2" "$work/$1/unit.s" && echo "ok $1 has $2" || echo "FAIL $1 has no $2"; }
@@ -193,7 +192,7 @@ case $arch in *_apple | arm64 | rv64) if [ -x build/pathb/cmake/bin/cpfe ]; then
     case $arch in amd64*) ;; *) has own "__pathb_fence:" ;; esac
     if [ -n "$vector" ]; then
       printf 'extern "C" int printf(const char *, ...);\nint a[99], b[99];\n__attribute__((noinline)) void f(int *a, int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i] * 3; }\nint main() { int s = 0; for (int i = 0; i < 99; i++) a[i] = i, b[i] = i * i; f(a, b, 99); for (int i = 0; i < 99; i++) s += a[i]; printf("%%d\\n", s); }\n' > "$work/v.cpp"
-      NFCXX_PATHB_CODEGEN= PATHB_QBE_TARGET=$arch scripts/pathb-cc.rb --vectorize --avx2 --keep="$work/v" -c "$work/v.cpp" -o "$work/v.o" && grep -q '	vmul.vv' "$work"/v/*.s &&
+      PATHB_QBE_TARGET=$arch scripts/pathb-cc.rb --vectorize --avx2 --keep="$work/v" -c "$work/v.cpp" -o "$work/v.o" && grep -q '	vmul.vv' "$work"/v/*.s &&
         $cc "$work/v.o" -o "$work/vx" && [ "$(${vector%%;*} "$work/vx")" = 960498 ] && echo "ok --avx2" || echo "FAIL --avx2"
     fi } > "$work/drv" 2>&1; result "the driver's calls" "$work/drv"
 fi ;; esac

@@ -1,12 +1,15 @@
 # Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
 
 `tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
-(`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
+(`scripts/pathb-cg.rb`) at the first compile.
 
-No QBE binary is needed. Where there is none and something does need it (`NFCXX_PATHB_CODEGEN=qbe`),
-the compile fails with a message, as it does for an error of pathb-cg; and `scripts/pathb-cc.rb`
-and `scripts/pathb-ssa-build` with status 98: the drivers end the build then, and do not try gcc, which would hide it.
-`tests/pathb-cg/no-qbe.sh` runs the drivers in a tree without `build/qbe`. A script that turns IL into assembly takes the generator from
+It took the place of [QBE](https://c9x.me/compile/), whose fork `take-cheeze/qbe` was the submodule `3rd/qbe`: that, `scripts/setup-qbe.sh`,
+`scripts/qbe-amd64.patch` and the switch `NFCXX_PATHB_CODEGEN` are gone, and older notes that name them or files of QBE mean that repository. The IL, which QBE's
+documentation describes with the fork's additions, is in [docs/il](../il/il.txt), and its tests are in `tests/il`.
+
+When pathb-cg cannot be built or cannot compile something, the compile fails with a message, and `scripts/pathb-cc.rb`
+and `scripts/pathb-ssa-build` with status 98: the drivers end the build then, and do not try gcc, which would hide it (`tests/pathb-cg/no-qbe.sh`).
+A script that turns IL into assembly takes the generator from
 `ruby scripts/pathb-cg.rb`, which prints the path and builds it when it is missing or old: `qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}`
 in a shell script, `ENV["QBE"] || PathbCg.path` in Ruby. It takes QBE's arguments, and without `-t` it compiles for the host.
 
@@ -14,7 +17,7 @@ It reads QBE's IL and writes assembly text, as QBE does, so nothing around it ch
 work on the text, `tools/qbe-as`. The data is written as the same text as QBE's. The text between it and the assembler costs a few milliseconds a part; feeding
 `qbe-as`'s encoder directly is possible later.
 
-`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu`, unless `--qbe` or `NFCXX_QBE` names a QBE to run. `NFCXX_PATHB_CODEGEN` is part of the compile cache's key.
+`pathb-ssa-build` uses it for the targets `amd64_sysv`, `amd64_apple`, `amd64_win`, `i386`, `i386_regparm3`, `arm64`, `arm64_apple`, `rv64`, `csky` and `csky_fpu`, unless `--qbe=` or `NFCXX_QBE` names another executable with its command line (an older pathb-cg, to compare).
 The assembly cache of the Rust route ([mrustc-speed.md](mrustc-speed.md), "The assembly cache") cuts its output into functions.
 
 ## What it takes
@@ -57,7 +60,7 @@ go through the other.
 
 ## Exceptions
 
-The directives are QBE's (`ehpad`, `ehunwind`, ...; `3rd/qbe/parse.c` describes them), and so is the form of the tables
+The directives are QBE's (`ehpad`, `ehunwind`, ...; [pathb-zero-cost-eh.md](pathb-zero-cost-eh.md) describes them), and so is the form of the tables
 (`emit.h`, `tables`). What is different is that the exception's way is an edge of the control flow graph here. `split_calls`
 (`parse.cpp`) ends a block behind each call that a landing pad may follow, with an edge to the pad next to the one to the rest of
 the block. Dominators, liveness and the slots then need no rules of their own: what a pad reads is live at the end of the call.
@@ -109,7 +112,7 @@ one reads its other memory again each time.
 
 With `-N` (the driver's default on x86-64 Linux) `if (p == 0) pathb_check(1, 5)` goes when the processor makes the check: when each way on
 from it comes to a load that is used or a store at `p` + less than 4096, or to the end of the program in another failed check, before a call or
-anything else that is seen from outside (`NullChecks` in `opt.cpp`; the rule of QBE's `nullck`, `scripts/qbe-amd64.patch`). It is the last
+anything else that is seen from outside (`NullChecks` in `opt.cpp`; the rule of our QBE's `nullck`). It is the last
 change of the code before the selection, so that no access moves away behind it.
 
 ## x86-64 Windows
@@ -343,9 +346,9 @@ has arrays next to pages without access, or that are only read, and indices that
 
 `tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. `cross.sh rv64` has the random loops too, with registers of 128 and 256 bits.
 
-Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_FALLBACK=error` (without the last, a failed
+Any suite can be run with it: `NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).
-`tests/pathb-qbe` and `tests/pathb-eh-tables` run it themselves, with no QBE to fall back on; `QBE=build/qbe/qbe` runs them with that.
+`tests/pathb-qbe` and `tests/pathb-eh-tables` run it themselves; `QBE=PATH` runs them with another executable.
 
 The random functions were compared with QBE's code before, and found as many faults in QBE as in it. The fixes are in the fork (`test/shift-flags.ssa`, `ext-and-phi.ssa`,
 `swap-slots.ssa`, `isel7.ssa`; `i386/slots.ssa` and `i386/ops.ssa`).

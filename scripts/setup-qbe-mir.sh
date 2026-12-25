@@ -14,7 +14,7 @@
 #   code-hook-lines mark insns and their code offsets reported to the code hook (line numbers for gdb)
 # The submodule follows nfcxx, the branch merging them (.gitmodules). sljit (the submodule 3rd/sljit, upstream
 # zherczeg/sljit) is the baseline tier's code generator (tools/qbe-mir/qbesljit.c, qbemir_sljit). The IL reader
-# is tools/qbe-mir/il-parse.c: nothing of 3rd/qbe is used.
+# is tools/qbe-mir/il-parse.c.
 # Targets (docs/notes/qbe-mir.md, "Targets"): the one of $CC (`$CC -dumpmachine`: x86_64, riscv64, ...), whose pieces
 # are tools/qbe-mir/qbemir-<arch>.c and qbesljit-<arch>.c. A cross build goes to build/qbe-mir-<arch>:
 #   CC=riscv64-linux-gnu-gcc scripts/setup-qbe-mir.sh    # build/qbe-mir-riscv64 (run it with qemu-riscv64)

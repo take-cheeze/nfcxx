@@ -2,7 +2,7 @@
 # tools/pathb-cg, Path B's own code generator for x86-64 Linux (docs/notes/pathb-cg.md): the tests of the IL (tests/il) and those in cases/
 # through it; random functions (fuzz.rb), whose results have to be those of the C++ that il-c.rb makes of them; random
 # signatures (abi.rb), whose callers and callees are the C compiler's too; random loops (loops.rb), vectorized; input that is not
-# the IL; and the driver's switch, NFCXX_PATHB_CODEGEN=own, with and without -g.
+# the IL; and the driver, with and without -g.
 #   tests/pathb-cg/run.sh   (PATHB_CG_FUZZ: random programs of 8 functions, default 200; PATHB_CG_SEED; JOBS)
 cd "$(dirname "$0")/../.." || exit 1
 repo=$PWD
@@ -296,16 +296,15 @@ int main(void) {
   return 0;
 }
 EOF
-  # who makes the code: this by default, a QBE when it is asked for (here one that says so, and is this)
+  # who makes the code: this by default, or the one that NFCXX_QBE names (here one that says so, and is this)
   printf '#!/bin/sh\necho run >> "%s/qbe.log"\nexec "%s" "$@"\n' "$work" "$cg" > "$work/aqbe"; chmod +x "$work/aqbe"
-  for c in "default::0" "own:own:0" "qbe:qbe:1"; do
+  for c in "default::0" "another:$work/aqbe:1"; do
     IFS=: read -r name set other <<< "$c"
     rm -f "$work/qbe.log" "$work/w.s"
-    QBE=$work/aqbe NFCXX_PATHB_CODEGEN=$set NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -O2 -S "$work/d.c" -o "$work/w.s" 2> "$work/w.err" || cat "$work/w.err"
+    NFCXX_QBE=$set NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -O2 -S "$work/d.c" -o "$work/w.s" 2> "$work/w.err" || cat "$work/w.err"
     if grep -q '\.Lxbb' "$work/w.s" && [ "$([ -e "$work/qbe.log" ] && echo 1 || echo 0)" = "$other" ]; then echo "ok the choice: $name"; else echo "FAIL the choice: $name"; fail=1; fi
   done
-  printf '#!/bin/sh\nexit 9\n' > "$work/noqbe"; chmod +x "$work/noqbe"   # (QBE is not run)
-  export NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_FALLBACK=error QBE=$work/noqbe
+  export NFCXX_PATHB_FALLBACK=error
   if ./nfcc -O2 -c "$work/d.c" -o "$work/d.o" 2> "$work/d.err" && ./nfcc -O2 -g -c "$work/d.c" -o "$work/dg.o" 2>> "$work/d.err" &&
      cc -o "$work/d" "$work/d.o" && [ "$("$work/d")" = 6789.5 ] && ./nfcc -O2 -S "$work/d.c" -o "$work/d.s" &&
      grep -q '\.Lxbb' "$work/d.s"; then   # (its own labels)
@@ -313,7 +312,7 @@ EOF
     if cmp "$work/d.text" "$work/dg.text" && readelf -S "$work/dg.o" | grep -q '\.debug_line'; then echo "ok the driver"
     else echo "FAIL the driver with -g"; fail=1; fi
   else echo "FAIL the driver"; tail -5 "$work/d.err"; fail=1; fi
-  # --avx2 needs no QBE
+  # --avx2
   echo 'void f(int *a, int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; }' > "$work/y.c"
   if ruby scripts/pathb-cc.rb --vectorize --avx2 "$work/y.c" -o "$work/y.o" 2> "$work/d.err" && objdump -d "$work/y.o" | grep -q 'vpaddd.*ymm'; then echo "ok the driver: --avx2"
   else echo "FAIL the driver: --avx2"; tail -5 "$work/d.err"; fail=1; fi
