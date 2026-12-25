@@ -1,0 +1,1 @@
+- Compiled Ruby skips the kind check on array reads and writes, and the unset and Float checks on field reads, where the closed-world facts prove them (3 % fewer instructions on the RPG Maker 2000 simulator).

@@ -958,13 +958,23 @@ std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::strin
 
 // IVAR_DIRECT's GETIV of slot j of self into dst, under the guard ok: the slot's word, nil for an unset one; an unboxed Float
 // is given to a Float reader (give), else left to `call`, which boxes it.
+bool ivar_solid(const std::vector<std::string> &classes, const std::string &iv);  // (mrb_lower_plans.hpp)
+// solid: the variable is set and no Float in every object the guard lets through (ivar_solid): the slot's word is the value
 void emit_getiv_direct(Ctx &c, const std::string &ok, const std::string &self, long j, const std::string &dst,
-                       const std::string &call, bool give) {
+                       const std::string &call, bool give, bool solid = false) {
   const std::string done = done_label(c), w = wty();
   std::string o;
   c.line("(if " + ok + " (then");
   const std::string vp = ivar_direct_slot(c, j, self, o), v = c.fresh(), isf = c.fresh(), un = c.fresh(), dp = c.fresh();
   c.line("(let " + v + " " + w + " (load " + w + " " + vp + "))");
+  if (solid) {
+    c.line("(let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
+    c.line("(store " + w + " " + dp + " " + v + ")");
+    c.line("(goto " + done + ")))");
+    c.line(call);
+    c.line("(label " + done + ")");
+    return;
+  }
   c.line("(let " + isf + " bool (eq " + w + " " + v + " " + wconst(8) + "))");
   if (give) {
     const std::string fp = c.fresh(), fd = c.fresh();

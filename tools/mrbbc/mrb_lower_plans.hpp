@@ -2573,6 +2573,24 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   return out;
 }
 
+// A variable that the pools prove set and no Float in the instances of each of the classes (exactly those classes'): an
+// Integer, a flag, a String, an Array, an instance. Its slot is read with no test for an unset variable or an unboxed Float.
+bool ivar_solid_id(int cid, const std::string &iv) {
+  const auto it = g_ivar_pool.find({cid, iv});
+  if (it == g_ivar_pool.end()) return false;
+  const int k = it->second;
+  return k == kTySmall || k == kTyInt || k == kTyBool || k == kTyStr || k == kTyHsh || k == kTyRng || k == kTyArr || ty_is_inst_x(k) ||
+         ty_is_inst(k) || (ty_is_site(k) && k < kTySiteNil);
+}
+bool ivar_solid(const std::vector<std::string> &classes, const std::string &iv) {
+  if (!g_param_facts || classes.empty()) return false;
+  for (const std::string &cls : classes) {
+    const auto at = std::find(g_fact_classes.begin(), g_fact_classes.end(), cls);
+    if (at == g_fact_classes.end() || !ivar_solid_id(static_cast<int>(at - g_fact_classes.begin()), iv)) return false;
+  }
+  return true;
+}
+
 // FAST_ENTRY (not a bc2cpp rule): the start of a method that only reads. Its registers are words in temporaries (no frame, no
 // record for the collector), and every test the body's own code makes is made here too: one that fails goes to `bail`, where
 // the method starts as if nothing had run. That is sound because nothing has: the fast code writes nothing, calls nothing and
@@ -2734,13 +2752,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   };
   // A variable of the class (its index) that the pools prove set, and no Float: an Integer, a flag, a String, an Array, an
   // instance. Its slot is read with no test for an unset variable or an unboxed Float.
-  auto solid = [](int cid, const std::string &iv) {
-    const auto it = g_ivar_pool.find({cid, iv});
-    if (it == g_ivar_pool.end()) return false;
-    const int k = it->second;
-    return k == kTySmall || k == kTyInt || k == kTyBool || k == kTyStr || k == kTyHsh || k == kTyRng || k == kTyArr || ty_is_inst_x(k) ||
-           ty_is_inst(k) || (ty_is_site(k) && k < kTySiteNil);
-  };
+  auto solid = [](int cid, const std::string &iv) { return ivar_solid_id(cid, iv); };
   const auto self_fact = g_self_fact.find(&irep);
   const int self_cid = self_fact != g_self_fact.end() && ty_is_inst(self_fact->second) ? (self_fact->second - kTyObj) / 2 : -1;
   // The undo log: its count, then an address and the word it held for each write. A write that would not fit leaves first.

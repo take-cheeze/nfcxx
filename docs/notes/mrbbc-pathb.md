@@ -5984,6 +5984,12 @@ all 2,300 boxes of a battle are some 3 % of it, not the 5 % first guessed.
 yet, that is in every `initialize`. When the cell's class has the slot it now takes it by the layout's symbol (`obj_ivar_add_at`): 1.5 % fewer instructions on the
 simulator, and more for programs that make many objects.
 
+**The facts in a body's own code (`ARY_FACTS`, solid variables; with `PARAM_FACTS`, off with `--no-param-facts`).** What the fast code does with the facts, the
+general lowering now does too. A `GETIDX` or `SETIDX` whose receiver the facts prove exactly an Array makes no test of its kind and looks for no subclass's
+`[]`, and an index proved a small integer no test of its tag (`ary_fact`, `open_if_index`). A reader bound by the receiver's class reads the slot with no test
+for an unset variable or an unboxed Float when the pools prove the variable set and no Float in each class the receiver may be (`ivar_solid`). The bound, the
+negative index, the frozen bit and the Float item stay tested. 3 % fewer instructions on the simulator. The test is `ary_facts.rb`.
+
 **Frame registers for the C backend: tried, not kept.** A pass in `pathb-c-emit.rb` gave each frame word that a function loads or stores a C local, wrote the
 changed words back before each call and loaded the live ones again where ways meet (a forward pass for valid and dirty words, a backward one for liveness). The
 programs were right, with a collection at every allocation too, but slower: 22 % with a reload of every word after every call, 4 % with the lazy scheme (3.6 % more

@@ -443,10 +443,11 @@ void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::str
     return;
   }
   give = give && flt_inline();
+  // (the receiver is an instance of exactly one of `classes`: its class word was tested, or the facts prove its class)
   emit_getiv_direct(c, ok, argv, j, ret,
                     "(eval (call void &\"" + sym_ns_fn(give ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " + ret + " " +
                         argv + " " + sym + " " + ic + "))",
-                    give);
+                    give, ivar_solid(classes, acc.first));
 }
 
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,

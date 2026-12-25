@@ -1849,11 +1849,27 @@ std::string open_if_kind(Ctx &c, const std::string &addr, int kind, int tag, int
   return p;
 }
 
-std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) { return open_if_kind(c, addr, kGcAry, kTagAry, opened); }
+// (ARY_FACTS, on with PARAM_FACTS: a receiver the type facts prove exactly an Array, c.ty_a of the GETIDX or SETIDX being
+// lowered, is not tested, and no subclass's [] is looked for)
+bool ary_fact(const Ctx &c) { return g_param_facts && word_layout() && c.ty_a == kTyArr; }
+std::string open_if_ary(Ctx &c, const std::string &addr, int &opened) {
+  if (ary_fact(c)) {
+    const std::string pp = c.fresh(), p = c.fresh();
+    c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
+    c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+    return p;
+  }
+  return open_if_kind(c, addr, kGcAry, kTagAry, opened);
+}
 
 // Opens an `if` block that runs when the value at addr is an Integer of the inline range (a small one in a word layout),
 // adding it to `opened`, and gives the integer (of ary_ity()).
 std::string open_if_index(Ctx &c, const std::string &addr, int &opened) {
+  if (word_layout() && g_param_facts && c.ty_b == kTySmall) {  // (an index the facts prove a small integer)
+    const std::string it = ary_ity(), i = c.fresh(), w = load_word(c, addr);
+    c.line("(let " + i + " " + it + " (cshr " + it + " " + w + " " + wconst(1) + "))");
+    return i;
+  }
   opened += 1;
   if (word_layout()) {
     const std::string it = ary_ity(), i = c.fresh(), w = load_word(c, addr);
@@ -1926,6 +1942,7 @@ void emit_ary_get(Ctx &c, const Shared &sh, const std::string &dst, const std::s
 // Opens an `if` block that runs when the Array at p is not of a program subclass that has the name (mrbrt.c's MULTI_SUBCLASS,
 // bits 2 and 3 of the flags). No test where the program has no such class or no method of the name.
 void ary_index_core(Ctx &c, const Shared &sh, const std::string &name, const std::string &p, int &opened) {
+  if (ary_fact(c)) return;
   if (g_ary_sub_unknown ? sh.defined.count(name) == 0 && !sh.dyn_names : g_ary_sub_names.count(name) == 0) return;
   std::string fp = c.fresh(), f = c.fresh(), m = c.fresh(), core = c.fresh();
   c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");

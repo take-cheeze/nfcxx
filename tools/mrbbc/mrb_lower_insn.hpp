@@ -1196,6 +1196,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                              insns[idx - 1].args[0] == x[0] + 1 && landing.count(in.pc) == 0;
         if (!sym_idx && ary_index_plain(sh, "[]")) {
           done = done_label(c);
+          // (ARY_FACTS; not where the register may stand for values a caller passed: vdone)
+          const TyScope facts(c, vdone.empty() ? ty_of(idx, zero_idx ? x[1] : x[0]) : static_cast<int>(kTyNone),
+                              zero_idx ? static_cast<int>(kTyNone) : ty_of(idx, x[0] + 1));
           emit_ary_get(c, sh, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done,
                        fgive ? &give : nullptr, sh.fitems);
         }
@@ -1229,6 +1232,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         if (ary_index_plain(sh, "[]=")) {
           if (done.empty()) done = done_label(c);
+          const TyScope facts(c, ty_of(idx, x[0]), ty_of(idx, x[0] + 1));  // (ARY_FACTS)
           emit_ary_set(c, sh, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
         }
         c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) +
