@@ -90,8 +90,8 @@ bool tier_counts() {
 // a float, which the value itself says (an nfcr_N of nfcast_tier_rt.h); a variable that gets both kinds is one, and so is what
 // arithmetic makes of one and an integer.
 // Y_T: a table (its Table*, as a word), in a parameter, a live local of a loop that is taken over, an upvalue or a global. The only
-// thing compiled code does with one is read an element of its array part (IExpr::Index); it is never assigned, passed, returned or
-// compared.
+// things compiled code does with one are to read an element of its array part (IExpr::Index) and to pass it to another function of
+// the unit; it is never assigned, returned, compared or given to a native.
 enum Ty : unsigned char { Y_UNK = 0, Y_I, Y_F, Y_B, Y_V, Y_Q, Y_N, Y_T };
 
 const char* ty_c(Ty t) {
