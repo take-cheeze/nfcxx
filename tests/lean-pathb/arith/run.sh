@@ -7,15 +7,15 @@
 # (proved_arith) and by nfcxx's: LeanPathB -> lean_lower -> QBE, and -> C with and without threads, each through both
 # library calls. They must agree. nfcxx's builds do without GMP here, with the runtime's own integers.
 #
-# Exit 77 (skip) when lean, lake, ruby, or QBE is not available.
+# Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-qbe=${QBE:-}
-[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
+# The code generator: QBE=... wins, else tools/pathb-cg.
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
 if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! command -v ruby >/dev/null 2>&1 ||
    [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
-  echo "SKIP tests/lean-pathb/arith: need lean, lake, ruby, and QBE"
+  echo "SKIP tests/lean-pathb/arith: need lean, lake, ruby, and a code generator (scripts/pathb-cg.rb, or QBE=path)"
   exit 77
 fi
 (cd "$root/lean" && lake build Arith LeanPathB proved_arith >/dev/null) || { echo "FAIL: lake build"; exit 1; }
