@@ -15,6 +15,7 @@ layers and the head.
 | decode with draft trees | `run_tree.py tokyo library train battery` | `tree.json` |
 | bulk layers: 64 rows, 2048 slots | `PLAMO_CL=2047 ROWS=64 PV_CHUNK=512 CALIB_PER_PROMPT=20 TAG=u16sc2 NPU_MODE=NPU3 KV_SPLIT=1 build.py 0 ... 23` | `builds/out_layer<L>_kvs_r64_c2047_npu3_u16sc2` |
 | bulk head and its argmax | `HEAD_ROWS=32 NPU_MODE=NPU3 BUILD_MEMORY=12g TAG=u16mm build.py head`, `pick.py head_r32_npu3_u16mm` | `builds/out_head_r32_npu3_u16mm`, `out_argmax_head_r32_npu3_u16mm` |
+| bulk layers: 128 rows (short texts) | the same with `ROWS=128` | `builds/out_layer<L>_kvs_r128_c2047_npu3_u16sc2` |
 | many texts at once | `PLAMO_CL=2047 run_bulk.py --build kvs_r64_c2047_npu3_u16sc2 --repeat 4 --alone 6` | `bulk.json` |
 | a layer with the cache spread out | `PLAMO_CL=2047 slot_check.py layer0_kvs_r64_c2047_npu3_u16sc2` | |
 | decode on the card, one row a pass | `run_card.py tokyo --kvs` | `card_tokyo.json` |
@@ -157,7 +158,18 @@ Layer 0 at other shapes (exec ms; error median of the prefill blocks, unchanged 
 | --- | --- | --- | --- | --- | --- |
 | ms | 6.2 | 6.4 | 10.0 | 8.1 | 12.6 |
 
-128 rows gain little while the head can only feed 32 texts at once, and 4096 slots cost too much.
+4096 slots cost too much. 128 rows cost 98 us a row and layer against 127 for 64, which pays when the rows fill:
+
+| 16 times over, 2026-12-25 | 64-row layers (`--lanes 32`) | 128-row layers (`--lanes 64`) |
+| --- | --- | --- |
+| 512 short sentences | 119.3 tokens/s, 224 passes of 212 ms, 61 rows used | **140.6**, 119 passes of 338 ms, 115 rows used |
+| 256 paragraphs | **117.5**, 342 passes, 50 rows used | 79.5, 318 passes, 54 rows used and 50 computed again |
+
+Short sentences fill the rows (a text holds about 30 slots, so the cache holds enough of them); all 32 texts give the same
+tokens as on the 64-row layers, all 480 later copies the same as the first, 4 texts alone the same. Paragraphs are bound
+by the cache, so the wider pass only costs more: use the 64-row layers for them. With 64 texts decoding the head runs 1.9
+times a pass, about 15 ms a run. Layer 0's error is 0.68% (0.71% for 64 rows), the same with the cache spread out
+(`slot_check.py`). The 24 layers build in 25 minutes, four at a time, and take 34 GB (root-owned `out_*`).
 
 A pass is the weights' bandwidth (109 MB of int8 weights a layer). 4-bit weights would halve it, but `pulsar2 build`
 takes no 4-bit weight type: `weight_data_type` in a layer config accepts `S8`, `U8`, `S16`, `FP16` and `BF16`, and rejects
