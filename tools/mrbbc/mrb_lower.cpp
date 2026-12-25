@@ -1316,6 +1316,7 @@ std::map<std::pair<int, std::string>, int> g_class_ret_fact;
 struct TypeFlow {
   bool on = false;
   std::map<const mrb::Irep *, std::vector<int>> params;        // a method body -> its required parameters' kinds
+  std::map<const mrb::Irep *, std::map<std::string, int>> kw;  // a method body -> its keyword parameters' kinds, as calls give them
   std::map<const mrb::Irep *, int> block_self;                 // a block of an instance method -> its self
   std::set<const mrb::Irep *> init;                            // the initialize bodies and their blocks
   std::map<int, int> ret;                                      // a method number -> its result's kind
@@ -1389,10 +1390,20 @@ int ty_join(int a, int b);
 // also what a class is left with (arrs_lose) once one of its Arrays may be somewhere the flow does not follow. The kinds only go
 // up, so type_flow_prepare's fixpoint ends; after it nothing changes them (frozen).
 struct ArraySites {
-  bool on = false, frozen = false, changed = false;
+  bool on = false, frozen = false;
+  std::size_t changed = 0;  // the count of changes (of a round: type_flow_prepare zeroes it)
   std::vector<int> parent, elem;
+  std::vector<bool> hash;  // a site of a Hash literal: elem is what its values are (the keys are not followed)
+  // a class's Arrays and Hashes of other sites stored in it, which stay followed while nothing reads its elements (shown)
+  std::vector<std::vector<int>> inner;
+  std::vector<bool> shown;
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> site;
   std::map<const mrb::Irep *, std::vector<std::vector<bool>>> live;  // (type_facts_raw: the registers read later, by instruction)
+  // BLOCK_UPVARS: (a block given to a builtin that runs it at once, a register of the body it is in) -> the register's kind
+  // at that call, which a GETUPVAR of the block reads; and the registers of a body that some other block may read at any
+  // time, which hold no site's Array or Hash
+  std::map<std::pair<const mrb::Irep *, std::uint32_t>, int> upval;
+  std::set<std::pair<const mrb::Irep *, std::uint32_t>> unsafe_regs;
   // a name an alias makes or copies -> the scopes of those aliases ("*": a body that is no class's or module's own)
   std::map<std::string, std::set<std::string>> alias_scopes;
   // MRBBC_FLOW_STATS: where the flow is (a body, a pc, an opcode's name), and where each class was lost first
@@ -1417,24 +1428,46 @@ int arrs_class(int k) {
   k = k >= kTyMaybe ? k - kTyMaybe : k;
   return ty_is_arrs(k) ? arrs_find(k - kTyArrS) : -1;
 }
-// The kind of the literal at pc of irep (kTyArr once the fixpoint is over: a body lowered again has no site of its own)
-int arrs_site(const mrb::Irep &irep, std::size_t pc) {
-  if (!g_arrs.on) return kTyArr;
+// Whether a kind is a site's Hash (else, of a site's kind, an Array), and the plain kind of a site's
+bool arrs_is_hash(int k) {
+  const int c = arrs_class(k);
+  return c >= 0 && g_arrs.hash[static_cast<std::size_t>(c)];
+}
+int arrs_plain(int k) { return arrs_is_hash(k) ? kTyHsh : kTyArr; }
+// The kind of the literal at pc of irep (the plain kind once the fixpoint is over: a body lowered again has no site of its own)
+int arrs_site(const mrb::Irep &irep, std::size_t pc, bool hash = false) {
+  const int plain = hash ? kTyHsh : kTyArr;
+  if (!g_arrs.on) return plain;
   const auto it = g_arrs.site.find({&irep, pc});
   if (it != g_arrs.site.end()) return kTyArrS + arrs_find(it->second);
-  if (g_arrs.frozen) return kTyArr;
+  if (g_arrs.frozen) return plain;
   const int s = static_cast<int>(g_arrs.parent.size());
   g_arrs.parent.push_back(s);
   g_arrs.elem.push_back(kTyBot);
+  g_arrs.hash.push_back(hash);
+  g_arrs.inner.emplace_back();
+  g_arrs.shown.push_back(false);
   g_arrs.site[{&irep, pc}] = s;
   return kTyArrS + s;
+}
+void arrs_lose(int k);
+// The elements of k's class are read (or may be): the Arrays and Hashes stored in it are where the flow does not follow them
+void arrs_show(int k) {
+  const int c = arrs_class(k);
+  if (c < 0 || g_arrs.frozen || g_arrs.shown[static_cast<std::size_t>(c)]) return;
+  g_arrs.shown[static_cast<std::size_t>(c)] = true;
+  ++g_arrs.changed;
+  const std::vector<int> held = g_arrs.inner[static_cast<std::size_t>(c)];
+  for (const int v : held) arrs_lose(v);
 }
 // An Array of k's class may be where the flow does not follow it: nothing is known of what any of them holds
 void arrs_lose(int k) {
   const int c = arrs_class(k);
-  if (c < 0 || g_arrs.frozen || g_arrs.elem[static_cast<std::size_t>(c)] == kTyNone) return;
+  if (c < 0 || g_arrs.frozen) return;
+  arrs_show(k);
+  if (g_arrs.elem[static_cast<std::size_t>(c)] == kTyNone) return;
   g_arrs.elem[static_cast<std::size_t>(c)] = kTyNone;
-  g_arrs.changed = true;
+  ++g_arrs.changed;
   if (g_arrs.stats && g_arrs.why.count(c) == 0) g_arrs.why[c] = {g_arrs.at, g_arrs.pc, g_arrs.op};
 }
 // A value of kind v is stored in an Array of k's class. (An Array in an Array is not followed.)
@@ -1442,15 +1475,22 @@ void arrs_store(int k, int v) {
   const int c = arrs_class(k);
   if (c < 0 || g_arrs.frozen) return;
   if (arrs_class(v) >= 0) {
-    arrs_lose(v);
-    v = kTyArr;
+    // (kept in the class until its elements are read)
+    const int plain = arrs_plain(v);
+    if (g_arrs.shown[static_cast<std::size_t>(c)]) {
+      arrs_lose(v);
+    } else {
+      std::vector<int> &held = g_arrs.inner[static_cast<std::size_t>(c)];
+      if (std::count(held.begin(), held.end(), kTyArrS + arrs_class(v)) == 0) held.push_back(kTyArrS + arrs_class(v));
+    }
+    v = plain;
   }
   v = v >= kTyMaybe ? v - kTyMaybe : v == kTyNil ? static_cast<int>(kTyBot) : v;  // (a read may give nil anyway)
   int &e = g_arrs.elem[static_cast<std::size_t>(c)];
   const int j = ty_join(e, v);
   if (j == e) return;
   e = j;
-  g_arrs.changed = true;
+  ++g_arrs.changed;
   if (g_arrs.stats && j == kTyNone && g_arrs.why.count(c) == 0) g_arrs.why[c] = {g_arrs.at, g_arrs.pc, "(a store of no known kind) " + g_arrs.op};
 }
 // What a read of one element of an Array of kind k gives: nil, or what was stored (kTyNone: anything)
@@ -1465,19 +1505,30 @@ int arrs_read(int k) {
 // The join of two kinds of which one is a site's Array: one class when both are, else the Arrays are lost
 int arrs_join(int a, int b) {
   const int ca = arrs_class(a), cb = arrs_class(b);
-  if (ca >= 0 && cb >= 0) {
+  if (ca >= 0 && cb >= 0 && g_arrs.hash[static_cast<std::size_t>(ca)] == g_arrs.hash[static_cast<std::size_t>(cb)]) {
     if (ca == cb) return kTyArrS + ca;
-    if (g_arrs.frozen) return kTyArr;
+    if (g_arrs.frozen) return arrs_plain(a);
     const int e = ty_join(g_arrs.elem[static_cast<std::size_t>(ca)], g_arrs.elem[static_cast<std::size_t>(cb)]);
     g_arrs.parent[static_cast<std::size_t>(cb)] = ca;
+    {
+      // (what either held, and whether either was read)
+      std::vector<int> &into = g_arrs.inner[static_cast<std::size_t>(ca)];
+      const std::vector<int> from = g_arrs.inner[static_cast<std::size_t>(cb)];
+      into.insert(into.end(), from.begin(), from.end());
+      const bool shown = g_arrs.shown[static_cast<std::size_t>(ca)] || g_arrs.shown[static_cast<std::size_t>(cb)];
+      g_arrs.shown[static_cast<std::size_t>(ca)] = false;
+      if (shown) arrs_show(kTyArrS + ca);
+    }
     if (g_arrs.stats && g_arrs.why.count(cb) != 0 && g_arrs.why.count(ca) == 0) g_arrs.why[ca] = g_arrs.why[cb];
     g_arrs.elem[static_cast<std::size_t>(ca)] = e;
-    g_arrs.changed = true;
+    ++g_arrs.changed;
     return kTyArrS + ca;
   }
+  // (a site's and a plain one of its kind are the plain kind)
+  const int pa = ca >= 0 ? arrs_plain(a) : a, pb = cb >= 0 ? arrs_plain(b) : b;
   arrs_lose(a);
   arrs_lose(b);
-  return a == kTyArr || b == kTyArr ? static_cast<int>(kTyArr) : static_cast<int>(kTyNone);
+  return pa == pb ? pa : static_cast<int>(kTyNone);
 }
 // k without nil: kTyBot for nil itself
 int ty_strip_nil(int k) { return k >= kTyMaybe ? k - kTyMaybe : k == kTyNil ? kTyBot : k; }
@@ -6229,7 +6280,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       case kTyRng: return "exact:Range";
       default: break;
     }
-    if (ty_is_arrs(k)) return "site:Array";
+    if (ty_is_arrs(k)) return arrs_is_hash(k) ? "site:Hash" : "site:Array";
     if (ty_is_inst_x(k)) return std::string("instx:") + g_fact_classes.at(static_cast<std::size_t>(inst_x_id(k)));
     if (ty_is_mod(k)) return std::string("mod:") + g_fact_classes.at(static_cast<std::size_t>(k - kTyModBase));
     const int id = ty_is_inst(k) ? (k - kTyObj) / 2 : (k - kTyObj - 1) / 2;

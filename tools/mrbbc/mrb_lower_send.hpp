@@ -319,7 +319,7 @@ std::vector<int> core_first_kinds(const std::string &name, unsigned n) {
   if (name == "call") return {kGcClo};
   return {};
 }
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, bool site = false);
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact = false, const char *site = nullptr);
 bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (!g_core_first || !g_direct_static_sends || g_module_mode || !word_layout() || g_value_bytes != g_pointer_bytes) return false;
   if (k != 0 || n == 15 || has_blk) return false;
@@ -331,15 +331,16 @@ bool core_first_send(const Shared &sh, const std::string &name, unsigned n, unsi
 // Whether no method of the program answers name on a value of a core class (and with native, no native does: the runtime
 // refuses one of the name on a core class, g_core_first_natives). exact: on a value of the core class itself, which a class
 // of the program is never above; else also on an instance of a subclass, which has the core class's kind byte.
-// site: on an Array the flow follows (ARRAY_ELEMS), which no `def array.name` was given: the receiver of one is lost.
-bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, bool site) {
+// site ("Array" or "Hash"): on one the flow follows (ARRAY_ELEMS), which no `def value.name` was given: the receiver of one is
+// lost.
+bool core_program_free(const Shared &sh, const std::string &name, bool native, bool exact, const char *site) {
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_chain_unknown_global) return false;
-  // site: what is above Array, and so may give an Array a method: Object, Kernel, BasicObject and the modules any of them
-  // includes or prepends
+  // site: what is above the class, and so may give its value a method: Object, Kernel, BasicObject and the modules any of
+  // them includes or prepends
   std::set<std::string> above;
   bool above_known = true;
   if (site) {
-    std::vector<std::string> todo = {"Array", "Object", "Kernel", "BasicObject"};
+    std::vector<std::string> todo = {site, "Object", "Kernel", "BasicObject"};
     while (!todo.empty()) {
       const std::string at = todo.back();
       todo.pop_back();

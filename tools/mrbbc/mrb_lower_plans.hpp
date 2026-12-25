@@ -2397,12 +2397,12 @@ int flow_result(const Shared &sh, int recv, const std::string &name);
 const Shared *g_flow_sh = nullptr;
 
 // ARRAY_ELEMS: whether a send of name to an Array itself (a literal's) runs the builtin and nothing of the program's
-bool arrs_core_name(const Shared &sh, const std::string &name) {
+bool arrs_core_name(const Shared &sh, const std::string &name, bool hash = false) {
   if (sh.top.count(name) != 0) return false;
   const bool native = sh.native_names.count(name) != 0;
   if (!native && sh.defined.count(name) == 0) return true;
   if (native && (!g_no_core_natives || g_no_sym_names)) return false;
-  return core_program_free(sh, name, native, true, true);
+  return core_program_free(sh, name, native, true, hash ? "Hash" : "Array");
 }
 // What Array's builtin of a name does with its receiver, an Array of a site. n: the count of arguments; index: the first
 // one is a number.
@@ -2413,7 +2413,45 @@ bool arrs_core_name(const Shared &sh, const std::string &name) {
 //   kArrElem     gives one element back, or nil
 //   kArrPush     stores every argument, gives the receiver back; kArrInsert: every argument but the first
 //   kArrConcat   stores the elements of its arguments (Arrays), gives the receiver back
-enum ArrUse { kArrLose, kArrPure, kArrSelf, kArrSelfNil, kArrElem, kArrPush, kArrInsert, kArrConcat };
+//   kHshStore    (a Hash) stores its second argument under its first, and gives that value back
+enum ArrUse { kArrLose, kArrPure, kArrSelf, kArrSelfNil, kArrElem, kArrPush, kArrInsert, kArrConcat, kHshStore };
+// The same for Hash's builtin on a Hash of a site. kArrConcat: merge!, update and replace take another Hash's values.
+ArrUse hsh_use(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  static const std::set<std::string> pure = {
+      "size", "length", "empty?", "key?", "has_key?", "include?", "member?", "value?", "has_value?", "keys", "values", "key",
+      "to_a", "dup", "clone", "merge", "invert", "slice", "except", "compact", "==", "!=", "eql?", "equal?", "hash", "inspect",
+      "to_s", "nil?", "is_a?", "kind_of?", "instance_of?", "respond_to?", "frozen?", "class", "object_id", "!", "first",
+      "values_at", "fetch_values", "assoc", "rassoc", "shift", "count", "any?", "all?", "none?", "sum", "min_by", "max_by",
+      "sort", "sort_by", "inject", "reduce", "to_set"};
+  static const std::set<std::string> pure_blk = {"select", "filter", "reject", "map", "collect", "flat_map", "find", "detect",
+                                                 "find_all", "group_by", "partition", "transform_values", "transform_keys",
+                                                 "filter_map", "each_with_index"};
+  static const std::set<std::string> self_blk = {"each", "each_pair", "each_key", "each_value", "delete_if", "keep_if"};
+  static const std::set<std::string> self0 = {"clear", "freeze", "itself", "to_h", "to_hash", "rehash", "compare_by_identity"};
+  if (k != 0 || n == 15 || !arrs_core_name(sh, name, true)) return kArrLose;
+  if (!has_blk) {
+    if ((name == "[]" || name == "fetch" || name == "delete" || name == "dig") && n == 1) return kArrElem;
+    if ((name == "[]=" || name == "store") && n == 2) return kHshStore;
+    if ((name == "merge!" || name == "update" || name == "replace") && n == 1) return kArrConcat;
+    if (self0.count(name) != 0 && n == 0) return kArrSelf;
+    if (name == "fetch" && n == 2) return kArrPure;
+  } else {
+    if (self_blk.count(name) != 0 && n == 0) return kArrSelf;
+    if ((name == "select!" || name == "filter!" || name == "reject!") && n == 0) return kArrSelfNil;
+    if (pure_blk.count(name) != 0 && n == 0) return kArrPure;
+    if (name == "each_with_object" && n == 1) return kArrPure;
+    if ((name == "fetch" || name == "delete") && n == 1) return kArrPure;  // (the block's value may be the result)
+  }
+  if (pure.count(name) != 0 && (!has_blk || name == "count" || name == "any?" || name == "all?" || name == "none?" ||
+                                name == "sum" || name == "inject" || name == "reduce" || name == "sort"))
+    return kArrPure;
+  return kArrLose;
+}
+ArrUse arrs_use(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk, bool index);
+// arrs_use or hsh_use, as the receiver's site is
+ArrUse site_use(const Shared &sh, int recv, const std::string &name, unsigned n, unsigned k, bool has_blk, bool index) {
+  return arrs_is_hash(recv) ? hsh_use(sh, name, n, k, has_blk) : arrs_use(sh, name, n, k, has_blk, index);
+}
 ArrUse arrs_use(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk, bool index) {
   static const std::set<std::string> pure = {
       "size", "length", "empty?", "include?", "member?", "==", "!=", "eql?", "equal?", "hash", "inspect", "to_s", "join", "nil?",
@@ -2646,6 +2684,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     } else if (in.op == mrb::OP_LOADSYM || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETGV || in.op == mrb::OP_AREF ||
                in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA) {
       f.erase(a);  // runs no program code: only the written register changes
+      // BLOCK_UPVARS: a register of the body this block is in, as it is while the builtin the block was given to runs it
+      if (in.op == mrb::OP_GETUPVAR && g_arrs.on && in.args.at(2) == 0) {
+        const auto up = g_arrs.upval.find({&irep, in.args.at(1)});
+        if (up != g_arrs.upval.end() && up->second != kTyNone) f[a] = up->second;
+      }
     } else if (in.op == mrb::OP_GETIV) {
       f.erase(a);
       const auto sf = g_self_fact.find(&irep);
@@ -2655,9 +2698,9 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         if (iv != g_ivar_pool.end() && iv->second != kTyNone) f[a] = iv->second;
         // (ARRAY_ELEMS: the pool proves an Array there and never nil; the flow has its site)
         // (kTyBot while the flow has seen no store yet: the pool's kTyArr would meet the site later and lose it)
-        if (g_arrs.on && g_flow.on && kind_of(f, a) == kTyArr && ty_is_inst(self_kind)) {
+        if (g_arrs.on && g_flow.on && (kind_of(f, a) == kTyArr || kind_of(f, a) == kTyHsh) && ty_is_inst(self_kind)) {
           const int fk = flow_ivar((self_kind - kTyObj) / 2, sym_at(irep, in.args.at(1), in.pc));
-          if (const int c = arrs_class(fk); c >= 0) f[a] = kTyArrS + c;
+          if (const int c = arrs_class(fk); c >= 0 && arrs_plain(fk) == kind_of(f, a)) f[a] = kTyArrS + c;
           else if (ty_strip_nil(fk) == kTyBot) f[a] = kTyBot;
         }
       }
@@ -2671,7 +2714,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     } else if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
       f[a] = arrs_site(irep, in.pc);  // a fresh literal: exactly class Array (EXACT_CORE_ARMS; ARRAY_ELEMS: of its site)
     } else if (in.op == mrb::OP_HASH) {
-      f[a] = kTyHsh;
+      f[a] = arrs_site(irep, in.pc, true);  // (ARRAY_ELEMS: of its site)
     } else if (in.op == mrb::OP_RANGE_INC || in.op == mrb::OP_RANGE_EXC) {
       if (!ty_num(kind_of(f, a)) || !ty_num(kind_of(f, a + 1))) forget_captured();
       f[a] = kTyRng;
@@ -2730,10 +2773,10 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         if (g_flow.on && f.count(a) == 0) {
           const int k = flow_result(*g_flow_sh, recv_k, sname);
           if (k != kTyNone) f[a] = k;
-        } else if (g_flow.on && g_arrs.on && kind_of(f, a) == kTyArr) {
-          // (ARRAY_ELEMS: a pool proves an Array and never nil; the flow has its site)
+        } else if (g_flow.on && g_arrs.on && (kind_of(f, a) == kTyArr || kind_of(f, a) == kTyHsh)) {
+          // (ARRAY_ELEMS: a pool proves an Array or a Hash and never nil; the flow has its site)
           const int fk = flow_result(*g_flow_sh, recv_k, sname);
-          if (const int c = arrs_class(fk); c >= 0) f[a] = kTyArrS + c;
+          if (const int c = arrs_class(fk); c >= 0 && arrs_plain(fk) == kind_of(f, a)) f[a] = kTyArrS + c;
           else if (ty_strip_nil(fk) == kTyBot) f[a] = kTyBot;
         }
       }
@@ -2744,7 +2787,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         const std::string name = in.op == mrb::OP_GETIDX ? "[]" : in.op == mrb::OP_SETIDX ? "[]=" : sname;
         const int plain = ty_strip_nil(recv_k);
         f.erase(a);
-        switch (arrs_use(*g_flow_sh, name, c & 0x0f, (c >> 4) & 0x0f, has_blk, ty_num(index_k))) {
+        switch (site_use(*g_flow_sh, recv_k, name, c & 0x0f, (c >> 4) & 0x0f, has_blk, ty_num(index_k))) {
           case kArrElem:
             if (const int e = arrs_read(recv_k); e != kTyNone) f[a] = e;
             break;
@@ -2817,11 +2860,17 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       f.erase(a);
       f.erase(a + 1);
       if (g_arrs.on && arrs_class(recv_k) >= 0 && g_flow_sh != nullptr &&
-          arrs_use(*g_flow_sh, "[]", 1, 0, false, true) == kArrElem) {
+          site_use(*g_flow_sh, recv_k, "[]", 1, 0, false, true) == kArrElem) {
         if (const int e = arrs_read(recv_k); e != kTyNone) f[a] = e;
       }
     } else if (in.op == mrb::OP_KARG) {
-      f.erase(a);  // (a keyword's value, taken out of the keywords' Hash)
+      f.erase(a);  // (a keyword's value, taken out of the keywords' Hash: of the kind the calls give it, TYPE_FLOW)
+      if (g_flow.on) {
+        if (const auto kw = g_flow.kw.find(&irep); kw != g_flow.kw.end()) {
+          const auto slot = kw->second.find(sym_at(irep, in.args.at(1), in.pc));
+          if (slot != kw->second.end() && slot->second != kTyNone) f[a] = slot->second;
+        }
+      }
     } else if (in.op == mrb::OP_KEY_P) {
       f[a] = kTyBool;
     } else if (in.op == mrb::OP_KEYEND) {
@@ -2860,17 +2909,22 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     if (reached[i]) out[i] = in_facts[i];
   }
   if (arrs) {
-    // a register a block of the body reads or sets holds its Array where the facts of the block's own body do not have it
+    // a register a block of the body sets, or one a block below its own blocks reads, holds its Array where the facts of that
+    // block's body do not have it. (What its own blocks read: BLOCK_UPVARS, type_flow_prepare.)
     std::set<std::uint32_t> shared = captured;
-    std::function<void(const mrb::Irep &)> reads = [&](const mrb::Irep &ir) {
+    std::function<void(const mrb::Irep &, std::uint32_t)> reads = [&](const mrb::Irep &ir, std::uint32_t depth) {
       for (const mrb::Irep &child : ir.reps) {
-        for (const mrb::Insn &in : decode_lowered(child)) {
-          if (in.op == mrb::OP_GETUPVAR) shared.insert(in.args.at(1));
+        if (depth >= 1) {
+          for (const mrb::Insn &in : decode_lowered(child)) {
+            if (in.op == mrb::OP_GETUPVAR && in.args.at(2) == depth) shared.insert(in.args.at(1));
+          }
         }
-        reads(child);
+        reads(child, depth + 1);
       }
     };
-    if (!irep.reps.empty()) reads(irep);
+    if (!irep.reps.empty()) reads(irep, 0);
+    for (auto it = g_arrs.unsafe_regs.lower_bound({&irep, 0}); it != g_arrs.unsafe_regs.end() && it->first == &irep; ++it)
+      shared.insert(it->second);
     for (std::size_t i = 0; i < n; ++i) {
       for (const auto &e : in_facts[i]) {
         if (arrs_class(e.second) >= 0 && (alive == nullptr || shared.count(e.first) != 0)) arrs_lose(e.second);
@@ -2892,7 +2946,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     std::map<std::uint32_t, int> &f = out[i];
     for (auto it = f.begin(); it != f.end();) {
       // (ARRAY_ELEMS: a site's Array is an Array to the lowering)
-      if (arrs_class(it->second) >= 0) it->second = ty_has_nil(it->second) ? kTyMaybe + kTyArr : static_cast<int>(kTyArr);
+      if (arrs_class(it->second) >= 0) it->second = (ty_has_nil(it->second) ? kTyMaybe : 0) + arrs_plain(it->second);
       if (ty_has_nil(it->second) || it->second == kTyBot) {
         if (maybe != nullptr && it->second != kTyBot && it->second != kTyNil && ty_strip_nil(it->second) != kTyNone)
           (*maybe)[i][it->first] = ty_strip_nil(it->second);
@@ -3380,7 +3434,10 @@ const std::vector<std::vector<bool>> &arrs_liveness(const mrb::Irep &irep, const
   std::vector<RegUse> uses(n);
   for (std::size_t i = 0; i < n; ++i) {
     const mrb::Insn &in = insns[i];
-    uses[i] = in.op == mrb::OP_JMPUW ? RegUse{} : reg_use(in);  // (a jump: reg_use has it with the opcodes it does not model)
+    // (a jump, and the reads of a keyword: reg_use has them with the opcodes it does not model)
+    uses[i] = in.op == mrb::OP_JMPUW || in.op == mrb::OP_KARG || in.op == mrb::OP_KEY_P || in.op == mrb::OP_KEYEND ? RegUse{}
+                                                                                                                : reg_use(in);
+    if (in.op == mrb::OP_KARG || in.op == mrb::OP_KEY_P) uses[i].def.push_back(in.args.at(0));
     auto edge = [&](std::size_t pc) {
       const auto it = at.find(pc);
       succ[i].push_back(it == at.end() ? n : it->second);
