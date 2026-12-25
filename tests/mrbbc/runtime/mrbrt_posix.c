@@ -615,6 +615,7 @@ int mrbbc_uv_errno_known(const char *name) {
 }
 
 int mrbbc_uv_symlink(const char *from, const char *to) { return symlink(from, to) == 0 ? 0 : FAIL(); }
+int mrbbc_uv_link(const char *from, const char *to) { return link(from, to) == 0 ? 0 : FAIL(); }
 int mrbbc_uv_writable_dir(const char *path) {
   struct stat st;
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && access(path, W_OK) == 0;
@@ -714,6 +715,13 @@ int mrbbc_uv_tcp_connect(const char *ip, int port, double timeout) { (void)ip; (
 long mrbbc_uv_recv(int fd, char *data, long size) { (void)fd; (void)data; (void)size; return -ENOSYS; }
 long mrbbc_uv_send(int fd, const char *data, long size) { (void)fd; (void)data; (void)size; return -ENOSYS; }
 int mrbbc_uv_wait(int fd, int writing, double timeout) { (void)fd; (void)writing; (void)timeout; return -ENOSYS; }
+int mrbbc_uv_sock_pipe(int fds[2]) { (void)fds; return -ENOSYS; }
+int mrbbc_uv_popen(char **argv, char **env, const int fds[3], int pgroup, const char *cwd) {
+  (void)argv; (void)env; (void)fds; (void)pgroup; (void)cwd;
+  return -ENOSYS;
+}
+int mrbbc_uv_kill(int pid, int sig) { (void)pid; (void)sig; return -ENOSYS; }
+int mrbbc_uv_waitpid(int pid, int *raw) { (void)pid; (void)raw; return -ENOSYS; }
 int mrbbc_uv_setsockopt(int fd, int level, int option, int value) {
   (void)fd; (void)level; (void)option; (void)value;
   return -ENOSYS;

@@ -54,6 +54,7 @@ rb_encoding *rb_to_encoding(VALUE enc);
 int rb_to_encoding_index(VALUE enc);
 VALUE rb_enc_from_encoding(rb_encoding *enc);
 rb_encoding *rb_enc_get(VALUE obj);
+VALUE rb_obj_encoding(VALUE obj);
 VALUE rb_enc_interned_str(const char *ptr, long len, rb_encoding *enc);
 VALUE rb_enc_interned_str_cstr(const char *ptr, rb_encoding *enc);
 VALUE rb_str_encode(VALUE str, VALUE to, int ecflags, VALUE ecopts);
@@ -132,6 +133,7 @@ char *rb_cx_enc_left_char_head(const char *s, const char *p, const char *e, rb_e
 #define RUBY_ENC_CODERANGE_VALID ENC_CODERANGE_VALID
 #define RUBY_ENC_CODERANGE_BROKEN ENC_CODERANGE_BROKEN
 #define ENC_CODERANGE(obj) rb_enc_str_coderange(obj)
+#define RB_ENC_CODERANGE(obj) ENC_CODERANGE(obj)
 #define ENC_CODERANGE_7BIT_P(cr) ((cr) == ENC_CODERANGE_7BIT)
 #define ENC_CODERANGE_ASCIIONLY(obj) (ENC_CODERANGE(obj) == ENC_CODERANGE_7BIT)
 #define ENC_CODERANGE_CLEAN_P(cr) ((cr) == ENC_CODERANGE_7BIT || (cr) == ENC_CODERANGE_VALID)

@@ -67,7 +67,7 @@ Dir.mktmpdir('mrbbc-range-slices') do |dir|
     others = File.join(dir, 'others.rb')
     File.write(others, <<~'RUBY_SOURCE')
       puts [("a".."z"), (1.0..2.0), ("a"..."c")].inspect
-      puts [("a".."c").to_a, ("a".."z").size, ("y".."ab").to_a, ("a"..."c").include?("b"), ("a".."c") === "bb"].inspect
+      puts [("a".."c").to_a, ("a".."z").size, ("y".."ab").to_a, ("a"..."c").include?("b"), ("a".."c") === "bb", Range.new(1, 2)].inspect
       puts [(1.0..2.0).include?(1.5), (1.0..2.0).min, (1.0...2.0).cover?(2.0)].inspect
     RUBY_SOURCE
     want, = Open3.capture2(RbConfig.ruby, others)

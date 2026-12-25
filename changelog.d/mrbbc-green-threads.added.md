@@ -1,0 +1,1 @@
+- mrbbc's closed world runs Ruby threads: `Thread.new` makes a green thread that switches wherever one waits (join, sleep, Queue, Mutex, Monitor, ConditionVariable, sockets and pipes), and `Timeout.timeout` ends a wait at its limit. `IO.pipe`, `Open3.popen3`, `popen2`, `popen2e`, `Process.detach` and `Process.kill` are there too.

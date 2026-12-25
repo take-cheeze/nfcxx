@@ -36,6 +36,9 @@ int st_lookup(st_table *, st_data_t, st_data_t *);
 int st_foreach(st_table *, st_foreach_callback_func *, st_data_t);
 void st_clear(st_table *);
 void st_free_table(st_table *);
+/* ASCII case only, whatever the locale (CRuby's st_locale_insensitive_strcasecmp) */
+int st_strcasecmp(const char *s1, const char *s2);
+int st_strncasecmp(const char *s1, const char *s2, size_t n);
 #ifdef __cplusplus
 }
 #endif
