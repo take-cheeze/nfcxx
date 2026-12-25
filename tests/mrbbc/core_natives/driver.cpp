@@ -26,6 +26,8 @@ static mrb_value bag_mod(mrb_state *m, mrb_value self) {
   return self;
 }
 
+static mrb_value marshal_dump(mrb_state *, mrb_value) { return mrb_symbol_value(mrb_intern_cstr(&M, "gem")); }
+
 static mrb_value bag_is_late(mrb_state *, mrb_value) { return mrb_bool_value(is_case("late")); }
 
 static void entry(MV *ret) {
@@ -36,6 +38,7 @@ static void entry(MV *ret) {
   mrb_define_class_method(&M, bag, "late", bag_late, MRB_ARGS_NONE());
   mrb_define_class_method(&M, bag, "late?", bag_is_late, MRB_ARGS_NONE());
   mrb_define_class_method(&M, bag, "mod", bag_mod, MRB_ARGS_NONE());
+  mrb_define_module_function(&M, mrb_define_module(&M, "Marshal"), "dump", marshal_dump, MRB_ARGS_REQ(1));
   if (is_case("early")) mrb_define_method(&M, M.object_class, "size", native_size, MRB_ARGS_NONE());
   mrb_irep_0(ret);
 }

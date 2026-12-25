@@ -12,6 +12,7 @@ bag = Bag.new
 a = [1]
 p [size_of(a), size_of("abc"), size_of({ a: 1 }), size_of(bag), size_of(Own.new)]
 p [add(a, 2), add(bag, 3), size_of(a)]
+p Marshal.dump(Own.new)  # a gem's Marshal, not the core's of plain data
 begin
   if Bag.late?
     Bag.late
