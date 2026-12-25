@@ -21,7 +21,7 @@ eng.eval_void("pos.x = 42;");
 ```
 
 Build the host with `nfcxx -I lib/eval -rdynamic host.cpp` (see "Linking the host" below). Tests: `tests/eval/run.sh`
-(both backends, wired into CI; with Path B also the qbemir route, see "In process through qbemir").
+(both backends, wired into CI; with Path B also the jit route, see "In process").
 
 Finding the driver, hashing a source, the per-user cache directory, running the driver in a child process and `dlopen` are in
 `lib/eval/nfceval_build.hpp` (header only, no exceptions); the tier of `lib/ast` (`ast.md`) uses the same functions.
@@ -88,9 +88,8 @@ snippet. `bind(name, obj, "spelling")` and `eval<R>(code, "spelling")` override 
 | backend | environment `NFCXX_BACKEND=gcc|qbe`, or `add_flag("--backend=gcc")` | the driver's default (qbe) |
 | flags | `add_flag("-I...")`, `-D...`, ... | none |
 | compile timeout | `set_compile_timeout(seconds)`, 0 disables | 300 s, the compiler's process group is killed |
-| route | `set_route(Engine::Route::qbemir)`, env `NFCEVAL_JIT=qbemir` | `shared_object` (`nfcxx -shared` + `dlopen`) |
-| qbemir library | `set_qbemir_lib`, env `NFCEVAL_QBEMIR_LIB`, `-DNFCEVAL_QBEMIR_DEFAULT_LIB="path"`, `<repo>/build/qbe-mir/libqbemir.so`, `libqbemir.so` | in that order; `-DNFCEVAL_QBEMIR_STATIC` links it instead |
-| MIR level | `set_qbemir_opt(0..3)`, env `NFCEVAL_QBEMIR_OPT` | 2 |
+| route | `set_route(Engine::Route::jit)`, env `NFCEVAL_JIT=pathb` | `shared_object` (`nfcxx -shared` + `dlopen`) |
+| the JIT's library | `set_jit_lib`, env `NFCEVAL_JIT_LIB`, `-DNFCEVAL_JIT_DEFAULT_LIB="path"`, `<repo>/build/pathb-jit/libpathb-jit.so`, `libpathb-jit.so` | in that order; `-DNFCEVAL_JIT_STATIC` links it instead |
 
 `#include "x.hpp"` in a prelude is resolved against the generated file's directory (the cache) and the `-I` flags,
 so give `add_flag("-I<dir>")` or an absolute path. The cache directory must be owned by the user and not group/world
@@ -128,76 +127,64 @@ prelude run on `dlopen` / `dlclose` (tested). Test: `tests/eval/probe*.{c,cpp}` 
 QBE side: `scripts/qbe-prep` maps `__builtin_memchr` to `memchr` (needed by `std::string::find` in the
 header, like the existing `memcpy`/`memcmp` mappings).
 
-## In process through qbemir
+## In process
 
-An opt-in second route (`eng.set_route(nfceval::Engine::Route::qbemir)`, or `NFCEVAL_JIT=qbemir` in the environment) keeps
+An opt-in second route (`eng.set_route(nfceval::Engine::Route::jit)`, or `NFCEVAL_JIT=pathb` in the environment) keeps
 the driver for the front end but drops the assembler, the linker, the shared object and its `dlopen`: the snippet's
-QBE IL is compiled to machine code in the host process by qbemir (`tools/qbe-mir`, MIR; `qbe-mir.md`).
+IL is compiled to machine code in the host process by `tools/pathb-jit` ([pathb-jit.md](pathb-jit.md)). (Until 2026-12-25 this was
+`qbemir`, on MIR and sljit; `NFCEVAL_JIT=qbemir` still selects the route.)
 
 1. The same generated source is compiled by `NFCXX_BACKEND=pathb NFCXX_PATHB_IL=1 nfcxx -c [flags] <hash>.cpp -o
-   <hash>.ssa` in the child process, as before. `NFCXX_PATHB_IL=1` makes `scripts/pathb-cc.rb` write the unit's QBE IL to
-   the output instead of an object (`scripts/pathb-ssa-build --il=OUT --il-only`: no QBE, no assembler). The IL is kept
-   in the cache directory under the source's hash (the key also says `route:qbemir`; the backend is always Path B), so a
+   <hash>.ssa` in the child process, as before. `NFCXX_PATHB_IL=1` makes `scripts/pathb-cc.rb` write the unit's IL to
+   the output instead of an object (`scripts/pathb-ssa-build --il=OUT --il-only`: no code generator, no assembler). The IL is kept
+   in the cache directory under the source's hash (the key also says `route:jit`; the backend is always Path B), so a
    warm run does not start the driver at all. A file that is not IL (an ELF object: the driver fell back to gcc because
    Path B refused the unit, or a driver without `NFCXX_PATHB_IL`) is removed and reported as `Error`.
-2. qbemir compiles it: one qbemir context per distinct source, `qbemir_add_il`, `qbemir_link(lazy)`, `qbemir_sym(
-   "nfceval_entry")` (the entry is `extern "C"`, so its name is plain; nothing else is looked up), then `qbemir_init`.
-   Its code cache (`qbemir_cache`) is `<cache dir>/qbemir` (same ownership check); qbemir keys it by the IL, MIR's level
-   and its own build. Linking is lazy, so a function is compiled (or taken from the cache) on its first call, and after
-   each call nfceval calls `qbemir_cache_save`, so the code a call compiled is in the cache for the next process. The
-   first save also compiles the functions not called yet and writes the whole image, so the next process loads the
-   unit without parsing or translating its IL (`qbe-mir.md`, "Code cache").
-   `jit_cached()` / `jit_compiled()` count the functions taken from the cache and compiled by MIR.
+2. The library compiles it, all of it, one context per distinct source: `pathb_jit_add_il`, `pathb_jit_link`, `pathb_jit_sym("nfceval_entry")`
+   (the entry is `extern "C"`, so its name is plain; nothing else is looked up), then `pathb_jit_init`. Its code cache is `<cache dir>/jit` (same
+   ownership check), so the next process compiles nothing. `jit_cached()` / `jit_compiled()` count the functions taken from the cache and compiled.
 
 What a shared object gave for free, and what the route does instead:
 - **Static constructors and destructors**: `.init_array`/`.fini_array` become Path B's `# pathb-startup` lines;
-  `qbemir_init` runs the constructors when the unit is loaded and registers the destructors with `atexit`.
-- **Lifetime**: by default a qbemir context is never freed (`~Engine` frees nothing of it). Its destructors run at exit,
+  `pathb_jit_init` runs the constructors when the unit is loaded and registers the destructors.
+- **Lifetime**: by default a context is never freed (`~Engine` frees nothing of it). Its destructors run at exit,
   C++ statics register theirs with `__cxa_atexit`, and a result or a host object may hold a vtable or function pointer
   into the code, so the code stays until the process exits (a `dlclose`d object had the same hazard). The cost is the
   memory of each distinct snippet a process evaluates; see "Releasing snippets" for a host that can promise more.
-- **Symbols**: references to the host and its libraries are resolved by qbemir with `dlsym(RTLD_DEFAULT)`, so the host
+- **Symbols**: references to the host and its libraries are resolved with `dlsym(RTLD_DEFAULT)`, so the host
   still needs `-rdynamic` for out-of-line members it does not bind. The snippet's own definitions (template instances,
   inline functions) are its own: each context links its unit alone, first against its own exports.
 - **Libraries**: libstdc++ is already in a C++ host. On first use nfceval also `dlopen`s, `RTLD_GLOBAL` and best effort,
   `libstdc++.so.6`, `libatomic.so.1` and Path B's support library `libnfcxxld.so` (long double, `__int128`; next to
-  `libqbemir.so`), as `qbemir-run -l` does.
-- **Exceptions**: qbemir registers unwind tables and LSDAs for the code, so the host's own runtime throws through it.
+  `libpathb-jit.so`).
+- **Exceptions**: the code's unwind tables are registered, so the host's own runtime throws through it.
   The snippet's `catch`, a libstdc++ exception inside the snippet and an exception thrown by a bound host function and
   caught in the snippet (or passed on as `RuntimeError`) are all tested (`tests/eval/host.cpp`).
-- **Not supported**: what qbemir refuses (thread-local data, `qbe-mir.md`) is an `Error` naming it; a unit Path B
-  refuses (GNU vector helpers, which need a native object) likewise. Use the shared-object route for those.
+- **Not supported**: a unit that Path B refuses is an `Error`. Use the shared-object route for it.
 
-**qbemir in the host is optional.** By default nfceval `dlopen`s `build/qbe-mir/libqbemir.so` (`RTLD_LOCAL`; built by
-`scripts/setup-qbe-mir.sh`, it exports only `qbemir_*`, so a host's symbols cannot interpose on QBE's or MIR's) the first
-time an engine uses the route, so a host needs nothing at build time and one that never asks for the route never loads
-it; a missing library is an `Error`. A host that would rather link it builds with `-DNFCEVAL_QBEMIR_STATIC` and links
-`build/qbe-mir/libqbemir.a -ldl -lm -lpthread` (`lib/eval/nfceval_qbemir.hpp`). QBE's parser has global state, so one
-process-wide lock covers adding IL and linking (not the calls).
+**The library in the host is optional.** By default nfceval `dlopen`s `build/pathb-jit/libpathb-jit.so` (`RTLD_LOCAL`; built by
+`scripts/pathb-jit.rb`) the first time an engine uses the route, so a host needs nothing at build time and one that never asks for the route never
+loads it; a missing library is an `Error`. A host that would rather link it builds with `-DNFCEVAL_JIT_STATIC` and links
+`build/pathb-jit/libpathb-jit.a -ldl -lpthread` (`lib/eval/nfceval_jit.hpp`).
 
 The route needs a Path B host (the snippet is Path B's code; the gcc backend's exceptions are EDG's, see "Errors") on
-x86-64 (MIR). `tests/eval/run.sh` runs the whole host test on it for the Path B backend when `libqbemir.so` is built.
+x86-64, arm64 or riscv64. `tests/eval/run.sh` runs the whole host test on it for the Path B backend.
 
-**Cost** (`tests/eval/bench.cpp`, Path B host, x86-64, 4 cores shared with other work, so cold times vary by about ±15%:
-three runs each). "Cold" is an empty cache directory; "warm" a new process with the cache filled; "per eval" a further
+**Cost** (`tests/eval/bench.cpp`, Path B host, x86-64, 4 cores). "Warm" is a new process with the cache filled; "per eval" a further
 `eval` of a loaded snippet (generating and hashing the source dominates it on both routes).
 
 | | `x * 2 + 1` | `std::string`, `throw` and `catch` | per eval |
 |---|---|---|---|
-| shared object, cold | 2.5-3.2 s | 3.6-4.3 s | 6-11 us |
-| qbemir, cold | 2.4-3.1 s | 3.5-4.4 s | 6-10 us |
-| shared object, warm | 0.1-0.2 ms | 0.1-0.2 ms | |
-| qbemir, warm (the cache's image: nothing parsed or compiled) | 0.7-0.9 ms | 0.5-0.7 ms | |
-| qbemir, warm before the image (IL translated again, code from the cache) | 1.1-1.2 ms | 3.5-5.8 ms | |
-| qbemir, IL cached, code not (MIR compiles 26 functions) | 2.3 ms | 14 ms | |
+| shared object, cold | 1.2 s | 1.4 s | 3.6 us |
+| jit, cold | 1.1 s | 1.2 s | 3.6 us |
+| shared object, warm | 0.1 ms | 0.1 ms | |
+| jit, warm | 0.5 ms | 0.3 ms | |
+| jit, the IL cached and the code not (28 functions compiled) | 1.1 ms | 1.6 ms | |
 
-Cold, the front end dominates both routes: the driver alone takes about 3.6-3.9 s for `-shared` on the second snippet and
-3.1-3.6 s for its IL, so the qbemir route saves the back end's tail (QBE, the assembler and the link, about 0.5 s) and
-no more. Warm, `dlopen` of a small shared object is still cheaper than qbemir, which reads and hashes the IL (4.9 KB
-and 57 KB here) and loads the image from its cache; the first use in a process also loads `libqbemir.so` and the
-runtime libraries (about 0.5 ms, most of the first snippet's time). What the route gives today is no assembler, linker or shared-object files (only
-text and qbemir's cache), and code in the process's own memory; the cold time it would win needs the front end in
-process, or a cheaper one.
+(The first snippet's time has that of loading the library. qbemir took 2.3 ms and 14 ms for the last row, with MIR.)
+
+Cold, the front end dominates both routes, and the jit route saves the back end's tail (the code generator, the assembler and the link).
+The cold time it could win needs the front end in process, or a cheaper one.
 
 ## Releasing snippets
 
@@ -205,15 +192,15 @@ A long-running host that evaluates many distinct snippets can unload them, when 
 snippet's code or data any more once its `eval` has returned (no object with a vtable or a function pointer from the
 snippet, no pointer to its statics, no thread in it):
 - `eng.forget<R>(code)` (or `forget(code, r_type)`; the snippet named as `eval<R>` names it) unloads one now. Its
-  static destructors run, newest first, and its code is freed: `dlclose` on the shared-object route; on the qbemir
-  route `qbemir_fini` (which runs the context's `.fini_array` destructors and every `__cxa_atexit` handler registered
-  with its own `__dso_handle`, through `__cxa_finalize`) and `qbemir_free`. A later `eval` of the same text loads it
-  again, from the caches (no driver run, no MIR compile when they are warm).
+  static destructors run, newest first, and its code is freed: `dlclose` on the shared-object route; on the jit
+  route `pathb_jit_fini` (which runs the context's `.fini_array` destructors and every `__cxa_atexit` handler registered
+  with its own `__dso_handle`, through `__cxa_finalize`) and `pathb_jit_free`. A later `eval` of the same text loads it
+  again, from the caches (no driver run, nothing compiled when they are warm).
 - `eng.set_max_loaded(n)` keeps at most `n` snippets loaded: after each `eval`, the least recently used ones beyond
   `n` are forgotten. `loaded()` and `forgotten()` count them.
 
 `forget` returns false for a snippet not loaded, one that is running (a re-entrant `eval` from a bound function; it is
-never unloaded under its own call), and one qbemir keeps: code that imports `atexit`, `on_exit`, `at_quick_exit`,
+never unloaded under its own call), and one the JIT keeps: code that imports `atexit`, `on_exit`, `at_quick_exit`,
 `pthread_atfork` or `__cxa_thread_atexit` (a `thread_local` object's destructor) registers a handler that cannot be
 run early, so it stays until the process exits and `set_max_loaded` stops counting it. `tests/eval/host.cpp` checks
 that a static's destructor runs on `forget` and again after a reload, the LRU order, and the `thread_local` case.

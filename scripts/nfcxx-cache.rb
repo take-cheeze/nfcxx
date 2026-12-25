@@ -22,7 +22,7 @@
 # The key covers what the bash covered (docs/notes/cxx-driver.md): the argv (--cache=, --cache-log=, --time-log= and --trace=
 # left out, as nfcxx passes them), the working directory, the absolute output and source, every NFCXX_* environment variable
 # but the logs, the remote tier's and the driver-to-body handoffs (KEY_ENV_LEFT_OUT), nfcxx and scripts/, the EDG binaries,
-# build/qbe/qbe, tools/weak-symbols, the EDG driver and its configuration, the host compiler versions, the Path B front end
+# tools/weak-symbols, the EDG driver and its configuration, the host compiler versions, the Path B front end
 # when backend=pathb, and each header (hashed).
 #
 # Not covered: the GitHub Actions calls (nfcxx runs scripts/nfcxx-cache-io.rb between a miss and the hit check, and after a
@@ -134,8 +134,6 @@ def key_inputs(opt, deps)
   lines << sha_line(File.binread(File.join(ROOT, "scripts", "nfcxx-body.rb")))
   lines << sha_line(concat_files(regular_files_under(File.join(ROOT, "scripts"))))
   lines << sha_line(concat_files(regular_files_directly_in(edg)))
-  qbe = File.join(ROOT, "build/qbe/qbe")
-  lines << sha_line(File.binread(qbe)) if File.file?(qbe)
   lines << sha_line(read_or_empty(File.join(ROOT, "tools/weak-symbols/weak_symbols.cpp")))
   lines.concat(driver_lines(edg))
   [cxx, "cc"].each do |c|
@@ -184,7 +182,7 @@ def pathb_lines
    File.file?(cpfe) ? sha_line(File.binread(cpfe)) : "missing #{cpfe}",
    sha_line(concat_files(regular_files_directly_in(base)))] +
     (env_value("NFCXX_PATHB_AS", "") != "gas" ? [sha_line(concat_files(regular_files_under(File.join(ROOT, "tools/qbe-as"))))] : []) +
-    (env_value("NFCXX_PATHB_CODEGEN", "") != "qbe" ? [sha_line(concat_files(regular_files_under(File.join(ROOT, "tools/pathb-cg"))))] : [])
+    [sha_line(concat_files(regular_files_under(File.join(ROOT, "tools/pathb-cg"))))]
 end
 
 # cache_check's conditions: one -c compile of one source with -o, with no other input or option that the cache does not keep

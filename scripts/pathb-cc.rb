@@ -1,6 +1,6 @@
 #!/usr/bin/env ruby
 # Path B compiler: one C++ file to an object file.
-#   EDG front end (lowered IL) -> typed IR (be/nfcxx_ir.c) -> QBE IL -> QBE -> assembler
+#   EDG front end (lowered IL) -> typed IR (be/nfcxx_ir.c) -> QBE IL -> tools/pathb-cg (or QBE) -> assembler
 #   the QBE IL is the SSA route (scripts/pathb-ssa-build) by default; --emitter=mruby selects scripts/pathb-qbe-emit.rb
 #   (run by scripts/mrb.rb), and a unit the SSA route does not fully emit falls back to it with a message on stderr.
 #   The mruby pipeline is what tests/pathb-qbe/run.sh validates. Hosted by default (the host g++'s C++ library headers, see scripts/host-sys.rb).
@@ -12,9 +12,11 @@
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
 #   --lto (NFCXX_LTO=1), --lto-slim (NFCXX_LTO_SLIM=1), --lto-ir=FILE (link-time optimization, docs/notes/pathb-lto.md),
 #   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --no-sibling-calls, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2, --no-null-faults.
-# Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
+# Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); 98 nothing here compiles the IL (no
+# code generator, or IL that tools/pathb-cg does not take): the drivers end the build then, not with gcc; anything else failed.
 # x86-64, i386 and arm64 Linux objects are assembled by tools/qbe-as (docs/notes/pathb-qbe-as.md); NFCXX_PATHB_AS=gas: by GNU as.
-# Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
+# Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and a C++ compiler for tools/pathb-cg, which is built at the first
+# compile. NFCXX_QBE=PATH: another code generator with its command line, for the SSA route.
 require "digest"
 require "fileutils"
 require "open3"
@@ -119,9 +121,9 @@ def built_tool(name, sources)
 end
 
 # The parts of tools/pathb-cg, Path B's own code generator (docs/notes/pathb-cg.md)
-PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp opt.cpp vec.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
+PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp promote.cpp opt.cpp frame.cpp vec.cpp slp.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
                       r64-isel.cpp r64-emit.cpp long.cpp csky-lower.cpp csky-isel.cpp csky-emit.cpp].freeze
-PATHB_CG_TARGETS = %w[amd64_sysv amd64_win arm64 arm64_apple rv64].freeze   # QBE's names
+PATHB_CG_TARGETS = %w[amd64_sysv amd64_apple amd64_win arm64 arm64_apple rv64].freeze   # QBE's names
 
 # Assembles x86-64, i386 (--m16 too), arm64 and riscv64 ELF with tools/qbe-as, whose objects are those of "cc -c", Windows x64 COFF, as MinGW's as,
 # and Mach-O for macOS 11 and later, as clang's (MACOSX_DEPLOYMENT_TARGET leaves it to "cc -c", which knows it).
@@ -459,13 +461,21 @@ def ssa_build_status(timeout_s, args, err, size)
   end
   return tmo_status(timeout_s, *script, *args, err: err) unless exe
   rc = tmo_status(timeout_s, exe, *args, err: err)
-  return rc if [0, 3, 5, 124].include?(rc) || forced
+  return rc if [0, 3, 5, 98, 124].include?(rc) || forced
   tmo_status(timeout_s, *script, *args, err: err)
 end
 
-qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
+# Ends the compile when nothing makes assembly for TARGET: tools/pathb-cg, which is built here when it has to be.
+def need_codegen(target)
+  asked = ENV["NFCXX_PATHB_CODEGEN"].to_s   # (it chose between pathb-cg and QBE)
+  why = if !["", "own"].include?(asked) then "NFCXX_PATHB_CODEGEN=#{asked}: tools/pathb-cg is the only code generator, there is no QBE"
+        elsif !PATHB_CG_TARGETS.include?(target) then "tools/pathb-cg has no target #{target}"
+        elsif !built_tool("pathb-cg", PATHB_CG_SOURCES) then "tools/pathb-cg cannot be built (scripts/pathb-cg.rb; it needs a C++17 compiler)"
+        end
+  die("pathb-cc: #{why}", 98) if why
+end
+
 qbe_target_env = ENV["PATHB_QBE_TARGET"].to_s
-qbe_t = qbe_target_env.empty? ? [] : ["-t", qbe_target_env]
 qbe_target = qbe_target_env.empty? ? HostSys.qbe_target : qbe_target_env
 
 # The settings (variables are the defaults, flags override)
@@ -659,18 +669,13 @@ end
 
 die("pathb-cc: --openmp is for x86-64 and arm64 Linux, not --i386, --target=mingw64 or --target=csky") if openmp == 1 && (i386 == 1 || mingw == 1 || csky == 1)
 
-# What makes the assembly (docs/notes/pathb-cg.md). NFCXX_PATHB_CODEGEN=own: tools/pathb-cg, which scripts/pathb-ssa-build runs in QBE's
-# place and which runs QBE for a function that it refuses; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
-# built, but QBE for --avx2, which only QBE's vectorizer has.
-codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
-die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: own or qbe") unless ["", "own", "qbe"].include?(codegen)
-if codegen.empty?
-  codegen = "own" if emitter == "ssa" && PATHB_CG_TARGETS.include?(qbe_target) && avx2 == 0 && built_tool("pathb-cg", PATHB_CG_SOURCES)
-elsif codegen == "own" && !built_tool("pathb-cg", PATHB_CG_SOURCES)
-  die("pathb-cc: tools/pathb-cg cannot be built (scripts/pathb-cg.rb)")
+# (scripts/pathb-dump.rb's message, before tools/pathb-cg is built for nothing)
+if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && !File.executable?(ENV["PATHB_CPFE"].to_s.empty? ? File.join(ROOT, "build", "pathb", "cmake", "bin", "cpfe") : ENV["PATHB_CPFE"])
+  die("pathb-dump: harness not built; run scripts/setup-pathb.sh")
 end
-own_codegen = codegen == "own" ? ["--own-codegen"] : []   # (an option: the compiled helper cannot change ENV)
-die("pathb-cc: no QBE at #{qbe}; run scripts/setup-qbe.sh") unless (codegen == "own" && emitter == "ssa") || File.executable?(qbe)
+
+# What makes the assembly (docs/notes/pathb-cg.md); NFCXX_PATHB_IL stops at the IL
+need_codegen(qbe_target) unless ENV["NFCXX_PATHB_IL"] == "1"
 
 exit check_beside(out) if %w[1 warn].include?(ENV["NFCXX_BORROWCK"]) && borrow_gate == 0 && proof_gate == 0 && csky == 0 && !LTO[:ir] && ENV["PATHB_IR"].to_s.empty?
 
@@ -747,7 +752,7 @@ elsif ENV["PATHB_IR"].to_s.empty?
         warn("pathb-cc: #{src}: #{vec_why}")
         unless keep.empty?
           FileUtils.mkdir_p(keep)
-          FileUtils.cp([vec_list, File.join(tmp, "vh.cc")].select { |f| File.file?(f) }, keep)
+          [vec_list, File.join(tmp, "vh.cc")].each { |f| FileUtils.cp(f, keep) if File.file?(f) }
         end
         exit 3
       end
@@ -1043,12 +1048,11 @@ die("pathb-cc: --asan needs the SSA emitter (--emitter=ssa)") unless asan.empty?
 rc = 0
 emit_err = File.join(tmp, "#{n}.emit")
 s_path = File.join(tmp, "#{n}.s")
-# NFCXX_PATHB_IL=1: the output (-o) is the unit's QBE IL, not an object: no QBE, no assembler (lib/eval's qbemir route, which
-# compiles the IL in process; docs/notes/eval.md). The SSA emitter only; a unit that needs native helpers is refused.
+# NFCXX_PATHB_IL=1: the output (-o) is the unit's QBE IL, not an object: no QBE, no assembler (lib/eval's jit route, which
+# compiles the IL in process; docs/notes/eval.md). The SSA emitter only. The object of the GNU vector helpers is a comment of the IL.
 il_only = ENV["NFCXX_PATHB_IL"] == "1"
 if il_only
   die("pathb-cc: NFCXX_PATHB_IL needs the SSA emitter (--emitter=ssa)") unless emitter == "ssa"
-  die("pathb-cc: #{src}: NFCXX_PATHB_IL: the unit needs GNU vector helpers (a native object)", 3) if vec_obj
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
@@ -1058,7 +1062,7 @@ if il_only
   ldopt.delete("--data-sections")
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
-ssa_args = ["--qbe=#{qbe}", "-o", s_path, *own_codegen, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
+ssa_args = ["-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]
 # A large unit: its code is generated in parts, side by side (docs/notes/pathb-lto.md, "Partitions"; scripts/pathb-lto.rb
 # --parts), as a link's merged module is. On sqlite3.c, 30 MB of IR after the passes, the SSA stage and QBE are two thirds of
 # the compile on one processor. From NFCXX_PARTS_MIN_IR bytes of function text after the passes (default 1 MiB; 0: never; the
@@ -1083,7 +1087,7 @@ end
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
 if emitter == "ssa" && !LTO[:parted]
   rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
-  if rc != 0 && rc != 124 && rc != 5 && raw == 1   # the optimized IR is refused: emit the unoptimized one
+  if rc != 0 && rc != 124 && rc != 5 && rc != 98 && raw == 1   # the optimized IR is refused: emit the unoptimized one
     warn("pathb-cc: #{src}: the optimized IR is refused (#{first_line(emit_err)}), using the unoptimized IR")
     FileUtils.cp("#{ir}.raw", ir)
     rc = ssa_build_status(ssa_timeout, ssa_args, emit_err, File.size(ir))
@@ -1102,6 +1106,7 @@ if emitter == "ssa" && !LTO[:parted]
     exit rc
   end
   if il_only
+    File.open(out, "a") { |f| f.write("# pathb-object #{[File.binread(vec_obj)].pack("m0")}\n") } if vec_obj
     unless keep.empty?
       FileUtils.mkdir_p(keep)
       FileUtils.cp(ir, keep)
@@ -1121,7 +1126,8 @@ if emitter == "mruby"
     end
     exit rc
   end
-  run!(qbe, *qbe_t, ssa, out: s_path)
+  rc = status_of(File.join(ROOT, "build", "pathb-cg", "pathb-cg"), "-t", qbe_target, ssa, out: s_path)
+  exit(rc == 1 ? 98 : rc) if rc != 0
   # QBE has no weak linkage: .weak for the IR's (weak) definitions
   aw_err = File.join(tmp, "#{n}.aw")
   rc = qbe_emit_status("--append-weak", ssa, s_path, qbe_target, err: aw_err)
@@ -1146,7 +1152,8 @@ end
 
 unless keep.empty?
   FileUtils.mkdir_p(keep)
-  FileUtils.cp([ir, s_path], keep)
+  FileUtils.cp(ir, keep)
+  FileUtils.cp(s_path, keep)
   ssa = File.join(tmp, "#{n}.ssa")
   FileUtils.cp(ssa, keep) if File.file?(ssa)
 end
@@ -1173,7 +1180,7 @@ end
 if LTO[:parted]
   nil   # the parts' objects are joined already
 elsif csky == 1
-  # NFCXX_CSKY_MERGER: QBE's tools/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
+  # NFCXX_CSKY_MERGER: scripts/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
   merger = ENV["NFCXX_CSKY_MERGER"].to_s
   unless merger.empty?
     merged = File.join(tmp, "#{n}.merged.s")
@@ -1205,7 +1212,7 @@ if vec_obj
   mix = csky == 1 && csky_cpu.end_with?("803e", "803ef") ? ["--no-warn-mismatch"] : []
   run!(csky == 1 ? "#{csky_prefix}ld" : mingw == 1 ? "x86_64-w64-mingw32-ld" : "ld", *mix, "-r", *lto_sections, "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
-  FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
+  [vec_list, File.join(tmp, "vh.cc")].each { |f| FileUtils.cp(f, keep) } unless keep.empty?
 end
 
 # --lto: the IR as the front end wrote it (before the passes) joins the object, with the unit's GNU vector helpers when it has any

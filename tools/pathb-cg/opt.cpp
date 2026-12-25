@@ -66,7 +66,7 @@ void build_cfg(Fn &f) {
         }
       ph.blk.resize(k);
       ph.arg.resize(k);
-      if (k != f.blk[b].pred.size()) throw Refuse{"a phi without an argument for each predecessor"};
+      if (k != f.blk[b].pred.size()) throw Error{"a phi without an argument for each predecessor"};
     }
   // dominators
   for (Blk &b : f.blk) b.idom = -1;
@@ -147,9 +147,34 @@ void build_cfg(Fn &f) {
   walk(true);
 }
 
+// Adds to Fn::again those with one definition that does not come before each use (on some way there is none, and any value will do).
+static void astray(Fn &f) {
+  for (int32_t b : f.order) {
+    const Blk &k = f.blk[b];
+    auto use = [&](Ref r, int32_t in, int32_t at) {   // at the instruction AT of the block IN, or its end
+      if (r <= 0) return;
+      const Tmp &t = f.tmp[r];
+      if (t.blk == in ? t.ins < at : f.blk[t.blk].rpo >= 0 && f.blk[t.blk].dpre <= f.blk[in].dpre && f.blk[in].dpre < f.blk[t.blk].dpost) return;
+      f.again.push_back(r);
+    };
+    for (const Phi &p : k.phi)
+      for (size_t i = 0; i < p.arg.size(); i++) use(p.arg[i], p.blk[i], INT32_MAX);
+    for (size_t i = 0; i < k.ins.size(); i++) {
+      use(k.ins[i].a, b, (int32_t)i);
+      use(k.ins[i].b, b, (int32_t)i);
+      if (k.ins[i].op != Call) continue;
+      const CallInfo &c = f.calls[k.ins[i].aux];
+      use(c.env, b, (int32_t)i);
+      for (const Arg &a : c.args) use(a.r, b, (int32_t)i);
+    }
+    use(k.jarg, b, INT32_MAX);
+  }
+}
+
 // Phis for the temporaries that the IL defines more than once (the emitter's has none; hand-written IL does). One at each join where the
 // value is live: the optimizer takes the needless ones out.
 void make_ssa(Fn &f) {
+  astray(f);
   if (f.again.empty()) return;
   std::sort(f.again.begin(), f.again.end());
   f.again.erase(std::unique(f.again.begin(), f.again.end()), f.again.end());
@@ -253,7 +278,7 @@ void count_uses(Fn &f) {
         CallInfo &c = f.calls[i.aux];
         u(c.env);
         for (Arg &a : c.args) u(a.r);
-      } else if (i.op == Select) {
+      } else if (i.op == Select || i.op == Maskstore) {
         u(i.aux);
       }
     }
@@ -290,7 +315,9 @@ struct Opt {
   uint8_t uclass(const Ins &i, bool second) {
     switch (i.op) {
       case Store: return second ? P : i.size == 8 ? L : W;
-      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return second ? i.cls : P;
+      case Load: case Vload: case Blit: case Xadd: case Cmpxchg0: return second ? i.cls : P;
+      case Maskload: return second ? X : P;
+      case Maskstore: return second ? P : X;
       case Ext: return W;
       case Sar: case Shr: case Shl: return second ? W : i.cls;
       case Vec: return i.cc == VConst ? (uint8_t)L : i.cc == VBcast ? i.acls : (uint8_t)X;
@@ -315,6 +342,7 @@ struct Opt {
     if (!d || depth > 4) return ~0ull;
     switch (d->op) {
       case Cmp: return 1;
+      case Bsf: return 63;
       case Load: return d->sign && !(d->cls == W && d->size == 4) ? (d->cls == W ? 0xffffffffull : ~0ull) : d->size == 8 ? ~0ull : (1ull << (8 * d->size)) - 1;
       case Ext: {
         uint64_t m = d->size == 8 ? ~0ull : (1ull << (8 * d->size)) - 1, x = bits(d->a, depth + 1);
@@ -359,6 +387,10 @@ struct Opt {
       case Or: v = ua | ub; break;
       case Xor: v = ua ^ ub; break;
       case Neg: v = 0 - ua; break;
+      case Bsf:
+        if (!ua) return false;
+        v = (uint64_t)__builtin_ctzll(ua);
+        break;
       case Mulh:
         if (!w) return false;
         v = i.sign ? (uint64_t)((sa * sb) >> 32) : (ua * ub) >> 32;
@@ -424,7 +456,7 @@ struct Opt {
       return i.a;
     }
     bool na = f.isnum(i.a), nb = f.isnum(i.b);
-    if (na && (nb || i.op == Neg || i.op == Ext)) {
+    if (na && (nb || i.op == Neg || i.op == Ext || i.op == Bsf)) {
       int64_t v;
       if (eval(i, f.num(i.a), nb ? f.num(i.b) : 0, &v)) return f.number(v);
     }
@@ -687,6 +719,7 @@ struct Opt {
         clobber(i.b, i.size);
         return hold(i.b, i.size, i.cls, i.a);
       case Load: return hold(i.a, i.size, i.cls, i.to);
+      case Maskstore: return clobber(i.b, 32);
       case Blit: return clobber(i.b, i.aux);
       case Xadd: case Cmpxchg0: case Cmpxchg1:
         barrier();
@@ -746,7 +779,10 @@ struct Opt {
   }
 
   void gvn() {
-    table.assign(1024, -1);
+    size_t all = 64;   // (a power of two; a small function needs no large table)
+    for (const Blk &b : f.blk)
+      while (all < b.ins.size() * 2 && all < 1024) all *= 2;
+    table.assign(all, -1);
     held.assign(f.blk.size(), {});
     locals();
     for (int32_t bi : f.order) {
@@ -770,6 +806,7 @@ struct Opt {
         i.a = find(i.a, uclass(i, false));
         i.b = find(i.b, uclass(i, true));
         if (i.op == Select) i.aux = find(i.aux, W);
+        if (i.op == Maskstore) i.aux = find(i.aux, X);
         if (i.op == Call) {
           CallInfo &c = f.calls[i.aux];
           c.env = find(c.env);
@@ -800,7 +837,7 @@ struct Opt {
         int32_t aux = i.op == Vec || i.op == Select || i.op == Tlv ? i.aux : 0;
         for (int32_t e = table[slot(key, i.a, i.b)]; e >= 0; e = ents[e].next) {
           Ent &x = ents[e];
-          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi)) {
+          if (x.key == key && x.aux == aux && x.a == i.a && x.b == i.b && dominates(x.to, bi) && (i.cls != Y || f.blk[f.tmp[x.to].blk].wide == b.wide)) {   // (a Y does not leave its loop)
             rep[i.to] = x.to;
             i.op = Nop;
             hit = true;
@@ -839,7 +876,7 @@ struct Opt {
   bool changed = false;
   static bool pure(uint8_t op) {
     switch (op) {
-      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: return false;
+      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel: case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Maskload: case Maskstore: return false;
     }
     return true;
   }
@@ -1047,7 +1084,7 @@ struct Opt {
           out.push_back(i);
           continue;
         }
-        bool all = i.op == Cmp || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
+        bool all = i.op == Cmp || i.op == Cmpxchg0 || (i.op == And && !(f.isnum(i.b) && (f.num(i.b) & 0xffffffffll) >> 31 == 0)) || i.op == Or || i.op == Xor;
         i.a = fit(i.a, uclass(i, false), all);
         if (i.op == Sar || i.op == Shr || i.op == Shl) ;   // (the count: its low bits)
         else i.b = fit(i.b, uclass(i, true), all);
@@ -1208,7 +1245,7 @@ void prune_edges(Fn &f) {
 
 }  // namespace
 
-// The null checks that the processor makes (-N; QBE's nullck, scripts/qbe-amd64.patch): `if (p == 0) pathb_check(1, 5)` goes when each way
+// The null checks that the processor makes (-N; the nullck of our QBE): `if (p == 0) pathb_check(1, 5)` goes when each way
 // on from it comes to a load whose value is needed, or to a store, at p + less than a page, or to the end of the program in another failed
 // check, before anything that is seen from outside. It is the last change of the code, so that no access leaves its place behind it.
 struct NullChecks {
@@ -1227,7 +1264,7 @@ struct NullChecks {
     };
     auto args = [&](const Ins &i) {
       u(i.a), u(i.b);
-      if (i.op == Select) u(i.aux);
+      if (i.op == Select || i.op == Maskstore) u(i.aux);
     };
     for (int32_t b : f.order) {
       for (const Phi &p : f.blk[b].phi) phis[p.to] = &p;
@@ -1236,7 +1273,7 @@ struct NullChecks {
             u(f.calls[i.aux].env);
             for (const Arg &a : f.calls[i.aux].args) u(a.r);
             [[fallthrough]];
-          case Store: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: args(i);
+          case Store: case Maskstore: case Vload: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1: case Vastart: args(i);
         }
       u(f.blk[b].jarg);
     }
@@ -1363,9 +1400,18 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
-  if (vectorize(f, opt)) {
+  if (opt.vec && !opt.nofp && heads(f)) {
     repair(f);
     place(f);
+  }
+  bool vec = false;
+  for (auto pass : {vectorize, straight})
+    if (pass(f, opt)) {
+      repair(f);
+      place(f);
+      vec = true;
+    }
+  if (vec) {
     Opt o(f, opt.ptr());
     o.gvn();
     if (o.changed) {
@@ -1382,6 +1428,7 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
+  frame(m, f);
   count_uses(f);
   unused(f);
 }

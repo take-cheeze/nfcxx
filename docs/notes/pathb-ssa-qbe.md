@@ -2,10 +2,10 @@
 
 `scripts/pathb-ssa-qbe.rb` emits QBE IL from the SSA text of a module (`docs/notes/pathb-ssa.md`), optionally after the
 e-graph pass (`docs/notes/pathb-egraph.md`). It is the first consumer of the optimized SSA: until now the optimized form
-was only interpreted. QBE (`build/qbe/qbe`) then assembles the IL to native code.
+was only interpreted. `tools/pathb-cg` (or QBE) then compiles the IL to native code.
 
     ruby scripts/pathb-ssa.rb FILE.ir | ruby scripts/pathb-ssa-qbe.rb - > FILE.qbe
-    build/qbe/qbe FILE.qbe > FILE.s
+    build/pathb-cg/pathb-cg FILE.qbe > FILE.s
 
 End-to-end check: `ruby tests/pathb-ssa-qbe/run.rb [CASE.ir ...]`. For each case with a `.args` file it optimizes
 `main`, emits QBE, assembles it under the name `case_main`, links it with a C driver, runs it on each input and compares
@@ -53,12 +53,12 @@ with the interpreter. Cases the emitter or the interpreter does not cover are re
 - `(nonnull P)` traps on a null pointer (code 5); `(bounds I N)` traps on an index outside [0, N) (code 6), with an
   unsigned comparison so a negative index is caught too.
 - On x86-64 Linux a null check that the program's own access decides is left to the processor (QBE's `-N`, `nullck` in
-  scripts/qbe-amd64.patch): on each way from the check, before any call, a load whose value is used or a store at P plus less
+  tools/pathb-cg): on each way from the check, before any call, a load whose value is used or a store at P plus less
   than 4096 faults for a null P. The program then ends with SIGSEGV, not SIGABRT, and a store to another object may come
   first. A check stays where the access is further away, or a way goes without one. `-fno-delete-null-pointer-checks` keeps all of them (the option of code
   that has something at address 0), as do `NFCXX_NULL_FAULTS=0`, the sanitizers, `--safe`, and every other target.
 - Addresses: `(addr $slot)`, `(offset P K)` and `(index P I SIZE)`; a slot of an array type is allocated at its full size.
-- A volatile load (`load.v`) is one of QBE's `vload` operations (scripts/qbe-amd64.patch). No pass of QBE knows them as loads,
+- A volatile load (`load.v`) is one of QBE's `vload` operations (tools/pathb-cg). No pass of QBE knows them as loads,
   so each is made once, in its place; `presel` turns them into loads before the instruction selection, and stores the value
   of one that nothing uses to a slot, since the selection drops an unused load. A volatile store, and on the 32-bit targets
   a load of more than a word, calls a helper that the module declares, as the flat emitter does.

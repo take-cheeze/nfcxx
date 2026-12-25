@@ -28,6 +28,7 @@ one. A tag for that in the other siblings would put a test before each use of a 
 | `nfcast_nix_lib.cpp` | the builtins of the language (`setBuiltins`) |
 | `nfcast_nix_toml.cpp` | `builtins.fromTOML` |
 | `nfcast_nix_state.cpp` | memory, symbols, the stack, the default host |
+| `nfcast_nix_gc.cpp` | the collector, for a `State` that asks for one |
 | `nfcast_nix_text.cpp` | strings, files and JSON, which `nfcxx nix` uses too |
 
 ## Laziness
@@ -81,8 +82,49 @@ Its own builtins it gives to `setBuiltins(more, plain)`, where they count more t
 
 ## Memory and threads
 
-Nothing is freed while a State lives: values, environments and nodes come from chunks of 32 MB and go with it. Several States may live in one process,
+Unless it is asked to, a State frees nothing while it lives: values, environments and nodes come from chunks of 32 MB and go with it. For
+`nfcxx nix`, whose process ends with the evaluation, that is the fastest. Several States may live in one process,
 each in its own thread or in turns in one; `interp` is the one of this thread. A `Sym` or `Value` belongs to the State that made it.
+
+### The collector
+
+`State::collectAfter(bytes)`, before anything is evaluated (before `setBuiltins` too), turns on a mark-and-sweep collector. It runs when as much was
+allocated as was in use after the last collection, and at least `bytes`; `collect()` runs it at once. The REPL and nfcpoly use it (`poly.md`, "Nix").
+
+Why not reference counts: a `rec` set or a recursive function is a cycle (environment, thunk, environment), as is all of nixpkgs, which refers to
+itself through its fixed point. Counts would free none of that, and cost a write at each copy of a pointer.
+
+- What an object refers to is told by the block of memory that it is in, whose slots have one size and one kind (`MemKind`), never by what refers to
+  it. A word that only looks like a pointer keeps something for longer and does no harm.
+- Values, sets, lists and environments are traced exactly. The C++ stack and the registers are searched for anything that points into an object, also
+  into the middle of one, so local variables need nothing. The stacks of threads that wait in `onEvalStack` are searched too.
+- The search goes to the end of the stack that the evaluation runs on. On a stack that the interpreter does not know, such as a coroutine's, nothing
+  is collected.
+- Nodes, symbols and builtins are not in that memory and stay until the State goes. So does what files evaluated to (`State::files`), which
+  `forgetFiles()` empties.
+- Nothing moves, so a pointer stays good as long as something is seen to hold it.
+
+What a host has to do for it:
+
+| A value that is held by | |
+| --- | --- |
+| a local variable or an argument | nothing |
+| a member of an object on the heap, or a static variable | `Root`, a pointer that the collector knows |
+| a container (`std::vector` keeps its elements on the heap) | `Values`, or `GcAlloc` as the allocator of another one; the container itself on the stack |
+| `new Value`, or a capture of a `std::function` on the heap | is not seen: use `newValue()`, a `Root` |
+| a table that must not keep it | `Host::marked()`, which is called between marking and freeing; `State::alive(p)` tells what goes |
+
+A `Root` belongs to the thread that evaluates, and may outlive its State.
+
+| | without | with |
+| --- | --- | --- |
+| `fib 32`, memory | 219 MB | 5 MB, collecting after each 1 MB; 20 MB after 16 MB |
+| `fib 32`, time | 0.48 s | 0.49 s; 0.54 s |
+| nixpkgs' `firefox.drvPath` 5 times in one REPL | 4.9 s, 1.8 GB | 6.3-6.6 s, 1.1-1.3 GB |
+| ... 12 times | | 20 s, 1.0 GB |
+
+(2026-12-25, single runs.) The heap may grow to twice what is in use, and a word that an earlier evaluation left on the stack can keep all of
+nixpkgs until the next collection.
 
 ## Tests
 
@@ -90,7 +132,7 @@ each in its own thread or in turns in one; `interp` is the one of this thread. A
 behaviour sanitizers, and `NFCAST_NIX_FLAGS=-m32` 32-bit pointers. `NFCXX_BACKEND="pathb gcc"` builds with
 nfcxx instead. Nix's own language tests run on `nfcxx nix` in `tests/nix/run.sh`, and `tests/poly/nix.cpp` is for its nfcpoly backend (`poly.md`, "Nix").
 
-## What is missing
-
-- A garbage collector: an evaluation that runs for long keeps all it made. For `nfcxx nix`, whose process ends with the evaluation, that is a gain;
-  a host that evaluates for hours has to start a new `State` now and then.
+`State::stress = N` collects at each N-th allocation, which shows a value that the collector does not see at once: with the address sanitizer, freed
+slots are poisoned. `host.cpp` runs all its checks without the collector, with it, and with N = 1. `NFCXX_NIX_TEST_GC=N` does that to
+`nfcxx nix repl`, for `tests/nix/run.sh`. With the sanitizer it needs `ASAN_OPTIONS=detect_stack_use_after_return=0`, as local variables
+are elsewhere than on the stack otherwise; `run.sh` sets it.

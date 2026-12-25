@@ -48,7 +48,7 @@ uint8_t code(uint8_t cc, bool fp) {
     case CcS: return Mi;
     case CcNS: return Pl;
   }
-  throw Refuse{"a condition"};
+  throw Error{"a condition"};
 }
 
 struct A64Sel : Sel {
@@ -264,7 +264,6 @@ struct A64Sel : Sel {
         return out(o);
       }
     }
-    if (a < 0 && b < 0) throw Refuse{"a sum of symbols"};
     if (Ins *d = factor(b, i.cls)) return madd(i, a, d, false);
     if (Ins *d = factor(a, i.cls)) return madd(i, b, d, false);
     MIns o = make(MAdd, i.cls, i.to);
@@ -403,7 +402,7 @@ struct A64Sel : Sel {
   }
   void divide(const Ins &i) {
     if (isfp(i.cls)) {
-      if (i.op != Div) throw Refuse{"a remainder of floats"};
+      if (i.op != Div) throw Error{"a remainder of floats"};
       return alu(i, AluFdiv);
     }
     bool rem = i.op == Rem || i.op == Urem;
@@ -642,6 +641,7 @@ struct A64Sel : Sel {
         cur->ins[at].cc = cc;
         return;
       }
+      case Xadd: case Cmpxchg1: return atomic(i);
       case Load: case Vload: return load(i.to, i.cls, i, i.sign);
       case Ext:
         if (Ins *l = loaded(i.a, p); l && l->size == i.size && !isfp(l->cls)) return load(i.to, i.cls, *l, i.sign);
@@ -661,7 +661,7 @@ struct A64Sel : Sel {
         return out(o);
       }
     }
-    throw Refuse{"an operation without a selection (" + std::to_string(i.op) + ")"};
+    throw Error{"an operation without a selection (" + std::to_string(i.op) + ")"};
   }
   void load(int32_t to, uint8_t cls, const Ins &l, bool sign) {
     MIns o = make(MLoad, cls, to);

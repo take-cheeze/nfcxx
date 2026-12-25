@@ -4,8 +4,8 @@
 # compiles snippets with nfcxx at run time (NFCXX is left unset, so it finds ./nfcxx itself), on the same
 # backend as the host. See docs/notes/eval.md.
 #   NFCXX_BACKEND=gcc|qbe   (default: both)
-# With the Path B backend the host also runs on the qbemir route (NFCEVAL_JIT=qbemir: the snippets' IL compiled in process by
-# build/qbe-mir/libqbemir.so), when scripts/setup-qbe-mir.sh has built it; otherwise that run is reported as skipped.
+# With the Path B backend the host also runs on the jit route (NFCEVAL_JIT=pathb: the snippets' IL compiled in process by
+# build/pathb-jit/libpathb-jit.so, which scripts/pathb-jit.rb makes).
 cd "$(dirname "$0")/../.."
 root=$PWD
 backends=${NFCXX_BACKEND:-"gcc"}
@@ -26,8 +26,8 @@ for be in $backends; do
   fi
   routes=so
   if [ "$be" = pathb ]; then
-    if [ -f build/qbe-mir/libqbemir.so ] && [ "$(uname -m)" = x86_64 ]; then routes="so qbemir"
-    else echo "skip $be eval (qbemir route): no build/qbe-mir/libqbemir.so (scripts/setup-qbe-mir.sh)"; fi
+    if out=$(ruby scripts/pathb-jit.rb --quiet 2>&1); then routes="so jit"
+    else echo "FAIL $be eval (jit route): scripts/pathb-jit.rb"; tail -5 <<<"$out"; fail=1; fi
   fi
   # The host and the library are separate translation units (both use std::string), linked together; then
   # the same host with the library #included into its translation unit (tests/eval/host_single.cpp).
@@ -37,7 +37,7 @@ for be in $backends; do
       echo "FAIL $be eval $variant TU (host build)"; head -10 <<<"$out"; fail=1; continue
     fi
     for route in $routes; do
-      jit=; [ "$route" = qbemir ] && jit=qbemir
+      jit=; [ "$route" = jit ] && jit=pathb
       if out=$(NFCXX_BACKEND=$be NFCEVAL_JIT=$jit NFCEVAL_CACHE="$tmp/cache-$be-$route" "$tmp/host-$be" "$root/tests/eval" 2>&1); then
         echo "ok   $be eval ($variant TU, $route): $(tail -1 <<<"$out")"
       else

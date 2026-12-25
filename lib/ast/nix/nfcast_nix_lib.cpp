@@ -341,7 +341,7 @@ void setBuiltins(const AttrsBuilder &more, const StrSet &plain) {
   def("concatLists", 1, [concat](ARGS) { forceList(*a[0], p), concat(a[0]->l, a[0]->size(), o, p); });
   def("concatMap", 2, [concat](ARGS) {
     forceFn(*a[0], p), forceList(*a[1], p);
-    std::vector<Value *> r(a[1]->size());
+    Values r(a[1]->size());
     for (size_t i = 0; i < r.size(); i++) callFn(*a[0], *a[1]->l[i], *(r[i] = newValue()), p);
     concat(r.data(), r.size(), o, p);
   });
@@ -439,7 +439,7 @@ void setBuiltins(const AttrsBuilder &more, const StrSet &plain) {
     if (!ss->v->size()) return void(o = *ss->v);
     auto *opr = needAttr(at, kOperator, p);
     forceFn(*opr->v, p);
-    std::vector<Value *> work(ss->v->l, ss->v->l + ss->v->size()), res;
+    Values work(ss->v->l, ss->v->l + ss->v->size()), res;
     auto less = [&](Value *x, Value *y) { return lessValues(*x, *y, p); };
     std::set<Value *, decltype(less)> done(less);
     for (size_t i = 0; i < work.size(); i++) {
@@ -652,7 +652,7 @@ void setBuiltins(const AttrsBuilder &more, const StrSet &plain) {
     auto &re = regexFor(pat, p);
     CtxSet c;
     auto s = forceStr(*a[1], c, p);
-    std::vector<Value *> r;
+    Values r;
     const char *last = s.data(), *end = last + s.size();
     auto text = [&](const char *x, const char *y) { r.emplace_back(newValue())->mkStr({x, (size_t)(y - x)}, a[1]->s->ctx); };
     for (std::cregex_iterator i(last, end, re), e; i != e; ++i) {
@@ -677,7 +677,7 @@ void setBuiltins(const AttrsBuilder &more, const StrSet &plain) {
   def("splitVersion", 1, [](ARGS) {
     Str s = forceStrNoCtx(*a[0], p);
     std::string_view v = s;
-    std::vector<Value *> r;
+    Values r;
     for (;;) {
       auto x = versionPart(v);
       if (x.empty()) break;

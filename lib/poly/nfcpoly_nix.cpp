@@ -15,6 +15,7 @@
 
 #include <climits>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -39,30 +40,54 @@ struct NamedError : nix::EvalError {
 };
 
 struct NHandle : Handle {
-  nix::Value* v;  // evaluated; the memory of the State, which frees nothing before it goes
+  nix::Root v;  // evaluated
   NHandle(Lang* l, Impl* i, nix::Value* x) : Handle(l, i), v(x) {}
   void orphan() override { v = nullptr; }
 };
 
+struct NixHost : nix::Host {
+  std::function<void()> on_marked;
+  void marked() override { on_marked(); }
+};
+
 struct NixLang : Lang {
-  nix::Host host;
+  NixHost host;
   nix::State S;
   struct Global {
-    nix::Value* v;  // null: a live variable or an object, which each evaluation gets anew from GET
-    nix::Value* get;
+    nix::Root v;  // null: a live variable or an object, which each evaluation gets anew from GET
+    nix::Root get;
   };
   std::map<std::string, Global> globals;
   nix::StaticEnv* names = nullptr;                          // of the globals; null when there are new ones
   std::unordered_map<std::string, nix::Expr*> parsed;       // the code that was evaluated with NAMES: a host often repeats it
-  std::unordered_map<const nix::Attrs*, Var> objs;          // the sets that stand for objects
-  std::unordered_map<Callable*, nix::Value*> prims;         // a built-in function for each callable
+  std::unordered_map<const nix::Attrs*, Var> objs;          // the sets that stand for objects, as long as Nix has them
+  std::vector<Var> gone;                                    // of those it no longer has
+  int running = 0;                                          // the evaluations, one in the other
+  std::unordered_map<Callable*, nix::Root> prims;           // a built-in function for each callable
   std::set<ClassInfo*> defined;
   std::unique_ptr<nix::EvalError> last_err;                 // the one that the host got last, for a bound function that lets it pass
   bool last_catchable = false;
 
   explicit NixLang(Impl* i) : Lang(i), S(host) {
     nix::Enter in(S);
+    host.on_marked = [this] {
+      for (auto o = objs.begin(); o != objs.end();) {
+        if (S.alive(o->first)) {
+          ++o;
+          continue;
+        }
+        gone.push_back(std::move(o->second));
+        o = objs.erase(o);
+      }
+    };
+    S.collectAfter(std::size_t{8} << 20);
     nix::setBuiltins();
+  }
+  // Lets go of what was collected. That may run destructors, so it waits for a place where the host's code runs anyway: a call
+  // of a bound function, or the end of the evaluation.
+  void release() {
+    std::vector<Var> g;
+    g.swap(gone);
   }
   const char* name() const override { return "nix"; }
 
@@ -87,6 +112,13 @@ struct NixLang : Lang {
   }
   template <class F>
   auto guarded(F&& f) {
+    struct Run {
+      NixLang& l;
+      explicit Run(NixLang& x) : l(x) { ++l.running; }
+      ~Run() {
+        if (--l.running == 0) l.release();
+      }
+    } run(*this);
     In in(S);
     try {
       return f();
@@ -173,16 +205,18 @@ struct NixLang : Lang {
 
   // C as a function of Nix, and when it has no parameters, one that IGNORES an argument. SELF: the first is the object.
   nix::Value* prim(Callable* c, const std::string& name, bool self = false, bool ignores = true) {
-    nix::Value*& v = prims[c];
-    if (v) return v;
+    nix::Root& r = prims[c];
+    if (r) return r;
     const int n = c->arity(), first = self ? 1 : 0;
-    v = nix::newValue();
+    nix::Value* v = nix::newValue();
+    r = v;
     auto call = [this, c, n, first](nix::Value** a, nix::Pos p, nix::Value& o) { run_callable(c, first ? a[0] : nullptr, a + first, n, p, o); };
     v->set(nix::tPrimOp, nullptr, new nix::PrimOp(name, first + (n == 0 && ignores ? 1 : n), call));
     return v;
   }
 
   void run_callable(Callable* c, nix::Value* self, nix::Value** a, int n, nix::Pos p, nix::Value& o) {
+    if (!gone.empty()) release();
     Var selfv;
     if (self) {
       nix::force(*self, p);
@@ -271,7 +305,7 @@ struct NixLang : Lang {
   }
 
   static nix::Value* mine(const Var& v, const Lang* l) {
-    return v.kind() == Var::Script && v.handle()->lang == l ? static_cast<NHandle*>(v.handle())->v : nullptr;
+    return v.kind() == Var::Script && v.handle()->lang == l ? static_cast<NHandle*>(v.handle())->v.v : nullptr;
   }
   Var to_var(const Var& v) override {
     nix::Value* x = mine(v, this);
@@ -313,7 +347,7 @@ struct NixLang : Lang {
         f = *a->v;
         if (args.empty() && !f.isFn()) return decode(f);  // an attribute that is no function: its value
       }
-      std::vector<nix::Value*> argv;
+      nix::Values argv;
       for (const Var& v : args) push(v, *argv.emplace_back(nix::newValue()));
       if (args.empty()) argv.emplace_back(nix::newValue())->mkNull();  // for a function that ignores it
       nix::callFn(f, argv.size(), argv.data(), out, 0);
@@ -393,6 +427,15 @@ NixLang* nix_lang(Impl* impl) { return static_cast<NixLang*>(get_lang(impl, "nix
 
 nfcast::nix::State& nix_state(Context& ctx) { return detail::nix_lang(ctx.impl())->S; }
 
+void nix_collect(Context& ctx) {
+  auto* n = detail::nix_lang(ctx.impl());
+  {
+    nfcast::nix::Enter in(n->S);
+    n->S.collect();
+  }
+  n->release();
+}
+
 nfcast::nix::Value& nix_value(const Value& v) {
   const detail::Var& var = v.var();
   detail::Lang* l = var.kind() == detail::Var::Script ? var.handle()->lang : var.src();
@@ -400,6 +443,7 @@ nfcast::nix::Value& nix_value(const Value& v) {
   if (std::strcmp(l->name(), "nix") != 0) throw Error("nfcpoly: nix_value of a value from another language");
   auto* n = static_cast<detail::NixLang*>(l);
   nfcast::nix::Enter in(n->S);
+  if (var.kind() == detail::Var::Script) return *static_cast<detail::NHandle*>(var.handle())->v.v;
   nfcast::nix::Value* x = nfcast::nix::newValue();
   n->push(var, *x);
   return *x;

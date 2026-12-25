@@ -2,18 +2,18 @@
 # LLVM IR frontend for Path B (docs/notes/pathb-llvm.md): translation validation of the subset.
 #
 # For each tests/llvm-pathb/cases/*.c: clang-18 -O0 -S -emit-llvm (or -O1 when the program has `// OPT: 1`) ->
-# scripts/llvm-to-pathb.rb -> nfcxx IR -> scripts/pathb-qbe-emit.rb -> build/qbe/qbe -> cc -> run.
+# scripts/llvm-to-pathb.rb -> nfcxx IR -> scripts/pathb-qbe-emit.rb -> tools/pathb-cg -> cc -> run.
 # The exit code must equal the `// EXPECT:` value, and the clang -O0 binary of the same source must agree.
 # `// TRAP: 1` programs are checked for SIGABRT instead (checked operations; no clang comparison, since C leaves
 # the overflow undefined and clang wraps).
 #
 # A program the translator or the emitter refuses (exit 3, `refused: ...` on stderr) is reported, not counted as a
 # failure: the subset does not cover it yet. Any other problem is a failure, and the script exits 1. Exit 2 when
-# the QBE binary or clang-18 is missing.
+# the code generator or clang-18 is missing.
 cd "$(dirname "$0")/../.."
 root=$PWD
-qbe=${QBE:-build/qbe/qbe}
-[ -x "$qbe" ] || { echo "llvm-pathb: no QBE at $qbe; run scripts/setup-qbe.sh" >&2; exit 2; }
+qbe=${QBE:-$(ruby "$root/scripts/pathb-cg.rb")}
+[ -x "$qbe" ] || { echo "llvm-pathb: no code generator (QBE, or scripts/pathb-cg.rb)" >&2; exit 2; }
 clang=${CLANG:-clang-18}
 command -v "$clang" >/dev/null || { echo "llvm-pathb: no $clang" >&2; exit 2; }
 mrb=$root/scripts/mrb.rb

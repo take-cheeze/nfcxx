@@ -6,7 +6,7 @@
 # (tests/macos-sysroot/lib/libSystem.tbd). The executable is written to build/lua-macos/lua. Nothing is run: the stub has
 # no code, so the binary can be checked for its Mach-O shape and its imports only.
 #
-# Needs the Path B harness (scripts/setup-pathb.sh) and QBE (scripts/setup-qbe.sh).
+# Needs the Path B harness (scripts/setup-pathb.sh).
 #
 #   ruby tests/realworld/run_lua_macos.rb
 #

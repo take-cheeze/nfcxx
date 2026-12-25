@@ -6,7 +6,7 @@
 # scalars, arithmetic, comparisons, integer conversions, loads and stores of scalar objects, phi, branches and return.
 # A function outside the subset raises QbeUnsupported; nothing is emitted for it.
 #
-#   scripts/pathb-ssa-qbe.rb FILE.ssa > FILE.qbe      then:  build/qbe/qbe FILE.qbe > FILE.s
+#   scripts/pathb-ssa-qbe.rb FILE.ssa > FILE.qbe      then:  build/pathb-cg/pathb-cg FILE.qbe > FILE.s
 #
 require_relative "pathb-ssa"
 require_relative "pathb-nothrow"
@@ -194,7 +194,7 @@ module Qbe
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
     # win64: the QBE target is amd64_win (docs/notes/pathb-windows.md).
-    attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
+    attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :weak_order, :safe, :asan, :prof, :darwin, :got_extern, :pic, :win64
     attr_accessor :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :weak_funcs, :nothrow, :extern_nothrow, :debug_lines, :cxx, :guard
     attr_accessor :dbg_files
   end
@@ -213,7 +213,7 @@ module Qbe
   # PROF_PAD. Only a C++ unit can throw into the profiled function; a C object refers to no personality (libstdc++ is not linked).
   self.cxx = false
   # --i386 (the 32-bit targets, i386 and i386_regparm3): pointers are 32-bit, of class w; `long` is read as `int` by the driver
-  # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, 3rd/qbe/doc/i386.txt.
+  # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, docs/il/i386.txt.
   self.ptr32 = false
   self.csky = false      # the 32-bit C-SKY target (--target=csky)
   self.hardfp = false    # csky_fpu: an FPU that computes single precision only
@@ -252,9 +252,9 @@ module Qbe
   # The class of a value as it is passed or returned: s for a _Float16, else its own class.
   def abi_cls(t) = f16?(t) ? "s" : cls(t)
 
-  # The class of a parameter or an argument. Darwin's arm64 convention packs the ones on the stack: a byte or a halfword there
-  # takes its own size, so it has QBE's class of that size (the value is extended in a register, as everywhere).
-  def param_cls(t) = (darwin && aarch64 && t && PACKED[unqual(t)]) || cls(t)
+  # The class of a parameter, and of an argument for Darwin. On arm64 a byte or a halfword has the class of its size: Darwin packs the
+  # ones on the stack, and elsewhere (AAPCS64) the caller leaves anything in the bits above it, so the callee has to extend it.
+  def param_cls(t) = (aarch64 && t && PACKED[unqual(t)]) || cls(t)
 
   # The QBE class of a scalar type: w for 32-bit and narrower integers, l for 64-bit ones and pointers, s and d for
   # float and double.
@@ -2369,6 +2369,11 @@ end
         special = builtin_call?(item[1])
         return if special && nonzero_scan?(item[1])
 
+        # A thread fence (be/nfcxx_ir.c: an `or` of 0 to a word of its own, that returns void) orders nothing but itself there.
+        if special && Qbe.weak_order && unqual(item[1][1]) == "void" && item[1][2].raw.delete('"') == "__atomic_fetch_or_4"
+          fence_lines
+          return
+        end
         # A fetch-and-add whose old value is discarded (a shared_ptr's count) is the same locked xadd, not a libatomic call.
         if special && atomic_fetch?(item[1])
           atomic_fetch_lines(fresh, nil, item[1])
@@ -2613,7 +2618,7 @@ end
           @lines << "  #{raw} =s #{call_text(rv)}"
           f16_from_sse(dst, raw)
         elsif special && atomic_load?(rv)
-          @lines << "  #{dst} =#{ATOMIC_LOAD_OP[rv[2].raw.delete('"')[-1]]} #{op(rv[3])}"
+          @lines << "  #{dst} =#{atomic_load_op(rv)} #{op(rv[3])}"
         elsif special && atomic_small_result?(rv)
           # A 1- or 2-byte __atomic_* result is defined in its low bits only (the ABI): extend it to the object's type.
           raw = fresh
@@ -3679,7 +3684,7 @@ end
       [op, size]
     end
 
-    # On with the fork's xadd of 3rd/qbe a5fa6c2 or later: the old value is in the result's register (the isel), a load is not forwarded
+    # On: the old value is in the result's register (the isel), a load is not forwarded
     # across the locked add (load.c), and the add is kept when its old value is unused (a shared_ptr's count). Before them the
     # lowering read a stale register (tests/cases/qbe_atomics.cpp, tests/pathb-qbe/cases/gaps_atomic.cpp), and was off.
     ATOMIC_XADD = true
@@ -3715,7 +3720,8 @@ end
     # __atomic_load_N (N = 1, 2, 4 or 8): a plain load, which on x86 is already acquire (and sequentially consistent with the
     # locked stores and exchanges the lowering uses), whatever the memory order: a load has no order that x86 must fence. The
     # order is not evaluated then, so it must have no call in it (a std::atomic::load with a runtime order passes a variable).
-    # Only without --safe.
+    # Only without --safe. Where loads are weaker (Qbe.weak_order), only a relaxed one is plain: the others are tools/pathb-cg's aload
+    # (sequentially consistent), or libatomic's for QBE.
     ATOMIC_LOAD = %w[__atomic_load_1 __atomic_load_2 __atomic_load_4 __atomic_load_8].freeze
     ATOMIC_LOAD_OP = { "1" => "w loadub", "2" => "w loaduh", "4" => "w loadw", "8" => "l loadl" }.freeze
 
@@ -3723,12 +3729,20 @@ end
       f = c[2]
       return false if Qbe.safe || !f.is_a?(Ref) || f.sigil != "&"
       return false unless ATOMIC_LOAD.include?(f.raw.delete('"')) && c.length == 5
+      return false if Qbe.weak_order && !Qbe.xadd && !atomic_relaxed?(c[4])
 
       # A load is plain for every order (x86 loads are acquire), so a non-constant order (a std::atomic member function
       # emitted out of line, whose order is a parameter) is a plain load too, unless the order holds a call: the order is not
       # evaluated, so a call in it would lose its effects.
       return !contains_call?(c[4]) unless head(c[4]) == "const"
       %w[0 1 2 3 4 5].include?(c[4][2].to_s)
+    end
+
+    def atomic_relaxed?(order) = head(order) == "const" && order[2].to_s == "0"
+
+    def atomic_load_op(c)
+      o = ATOMIC_LOAD_OP[c[2].raw.delete('"')[-1]]
+      Qbe.weak_order && !atomic_relaxed?(c[4]) ? "#{o[0, 2]}a#{o[2..]}" : o
     end
 
     # Whether a form (an operand or an expression) holds a call, which may have effects that dropping the call would lose.
@@ -3742,6 +3756,7 @@ end
     # __atomic_store_N (N = 1, 2, 4, 8) with a constant order: a plain store, which on x86 is already a release store. A
     # sequentially consistent store (order 5) needs a full barrier after it: a locked add of 0 (xadd) on the object, or for 1 and
     # 2 bytes on the aligned 4-byte word that holds it (adding 0 changes no byte; the word is in the object's page).
+    # Qbe.weak_order: an astore, unless it is relaxed.
     ATOMIC_STORE_OP = { "1" => "storeb", "2" => "storeh", "4" => "storew", "8" => "storel" }.freeze
 
     def atomic_store?(c)
@@ -3768,8 +3783,9 @@ end
     def atomic_store_lines(c)
       size = c[2].raw.delete('"')[-1]
       addr = op(c[3])
-      @lines << "  #{ATOMIC_STORE_OP[size]} #{op(c[4])}, #{addr}"
-      return unless atomic_store_seq_cst?(c)
+      a = Qbe.weak_order && !atomic_relaxed?(c[5]) ? "a" : ""
+      @lines << "  #{a}#{ATOMIC_STORE_OP[size]} #{op(c[4])}, #{addr}"
+      return if Qbe.weak_order || !atomic_store_seq_cst?(c)
 
       if size == "1" || size == "2"
         word = fresh
@@ -4095,7 +4111,7 @@ end
       size = int_lit(f[2])
       align = int_lit(f[3])
       tn = ":ty#{abi.size}"
-      tn = ":__nfcxx_i128" if win64 && f[1].raw.delete('"') == "__nfcxx_i128"   # QBE returns it in %xmm0, as gcc does (3rd/qbe, amd64/winabi.c)
+      tn = ":__nfcxx_i128" if win64 && f[1].raw.delete('"') == "__nfcxx_i128"   # QBE returns it in %xmm0, as gcc does (its amd64/winabi.c)
       spec = f[4]
       # QBE has no type alignment past 16. A memory-class value (CUDA's long4_32a: 32 bytes, align 32; crossbeam's
       # CachePadded in mrustc's C: align 128) is passed as a pointer to the caller's copy, and this route only loads and
@@ -4120,7 +4136,7 @@ end
           raise QbeUnsupported, "abi-type #{name}: bad leaf" unless head(lf) == "leaf" && lf.length == 3
 
           if ptr32 && %w[l d s].include?(lf[2])
-            # C's i386 layout puts a long long or a double on 4: it is spelled with words, low first (3rd/qbe/doc/i386.txt).
+            # C's i386 layout puts a long long or a double on 4: it is spelled with words, low first (docs/il/i386.txt).
             leaves << [int_lit(lf[1]), "w"]
             leaves << [int_lit(lf[1]) + 4, "w"] unless lf[2] == "s"
           else
@@ -4747,7 +4763,7 @@ end
 
   # The part of a module that every function shares: the data of its globals and the references a function may make
   # to them. Built once, so a driver that emits function by function does not redo the globals for each function.
-  # A volatile load is one of our QBE's volatile loads (scripts/qbe-amd64.patch), which no pass merges, moves or removes. A
+  # A volatile load is one of tools/pathb-cg's volatile loads, which no pass merges, moves or removes. A
   # volatile store is a call of a helper, one function per store operation (a call is kept in order and not removed), and so
   # is a volatile load of more than a word on a 32-bit target, where QBE takes the two halves apart.
   VOLATILE_LOADS = {

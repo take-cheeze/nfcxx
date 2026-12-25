@@ -88,7 +88,6 @@
 # FILE holds the facts the bash reads from the machine and from its helper scripts (tests/nfcxx-pathb/run.sh writes it):
 #   host linux-x86_64          the host is x86-64 Linux (the link libraries and the QBE target are that host's)
 #   eccp 1|0                   ROOT/build/edg/bin/eccp is executable (the bash checks it for a C++ input or an object link)
-#   qbe 1|0                    ROOT/build/qbe/qbe is executable (the bash checks it for the Path B backend)
 #   libc-a 1|0                 ROOT/build/edg/lib/libC.a exists (the link names it; the port refuses a link without it)
 #   pathb-ldrt PATH            scripts/pathb-ldrt.rb prints PATH (the long double helper archive)
 #   ehshim PATH                scripts/ehshim.rb prints PATH (absent or empty: it prints nothing, so the link has no EH shim)
@@ -605,7 +604,6 @@ class Plan
     refuse("nfcxx: -fsafe-pointers and -fsanitize=address both replace malloc; use one") if @asan && @safeptr
     unported("--freestanding with -fsanitize=address or -fsafe-pointers (runtime links are not planned)") if @freestanding && (@asan || @safeptr)
     unported("host is not x86-64 Linux") unless @facts.value("host") == "linux-x86_64"
-    exit_with("nfcxx: QBE not built; run scripts/setup-qbe.sh", 2) unless @facts.flag?("qbe")
   end
 
   # The SYCL test of the bash: an -I directory of the arguments holds sycl/detail/kernel_desc.hpp.
@@ -1087,7 +1085,6 @@ class LiveFacts < Facts
     case key
     when "host" then `uname -s`.chomp == "Linux" && `uname -m`.chomp == "x86_64" ? "linux-x86_64" : "other"
     when "eccp" then File.executable?(File.join(@root, "build/edg/bin/eccp")) ? "1" : "0"
-    when "qbe" then File.executable?(File.join(@root, "build/qbe/qbe")) ? "1" : "0"
     when "libc-a" then File.file?(File.join(@root, "build/edg/lib/libC.a")) ? "1" : "0"
     when "pathb-ldrt" then script_output("scripts/pathb-ldrt.rb", require_success: true)
     # a harness with exception tables (eh-tables beside its cpfe, scripts/setup-pathb.sh) links libstdc++'s EH runtime: no shim

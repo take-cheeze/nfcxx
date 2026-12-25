@@ -678,7 +678,6 @@ module NfcxxBody
       if flag?("freestanding") && !flag?("pb_fs_host")
         fail!("nfcxx: Path B (--backend=pathb) compiles freestanding programs on x86-64 and aarch64 Linux and arm64 macOS only", 2)
       end
-      fail!("nfcxx: QBE not built; run scripts/setup-qbe.sh", 2) unless File.executable?(File.join(ROOT, "build", "qbe", "qbe"))
       @env["NFCXX_CC"] = program_cmd("gcc-cc.rb")[0]
     when "gcc"
       @env["NFCXX_CC"] = program_cmd("gcc-cc.rb")[0]
@@ -865,7 +864,7 @@ module NfcxxBody
 
   # the default backend failed on one source: the program is built again with gcc (the body's fallback_gcc)
   def fail_fallback(source, status)
-    raise Exit.new(1) if status == 97   # -fborrowck: the borrow check failed (pathb-cc.rb, check_beside)
+    raise Exit.new(1) if [97, 98].include?(status)   # -fborrowck: the borrow check failed (pathb-cc.rb, check_beside); or no code generator (need_codegen)
     raise Exit.new(status) unless flag?("default_backend")
     raise Fallback, "nfcxx: Path B did not build #{source} (status #{status}); building the program with the gcc backend, which compiles with C semantics (-fwrapv -fno-strict-aliasing)#{PathbOptions.openmp_note(openmp_options)}"
   end
@@ -1045,7 +1044,7 @@ module NfcxxBody
         statuses[f] = st.exitstatus || (128 + st.termsig)
       end
       trace_end(t, "Path B (#{ptus.size} TUs)", "pathb")
-      raise Exit.new(1) if statuses.value?(97)   # a failed borrow check, before the gcc fallback for another source (fail_fallback)
+      raise Exit.new(1) if statuses.value?(97) || statuses.value?(98)   # a failed borrow check, before the gcc fallback for another source (fail_fallback)
       ptus.each do |f, _o|
         prc = statuses.fetch(f)
         fail_fallback(f, prc) unless prc == 0
