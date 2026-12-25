@@ -13,6 +13,8 @@
 #     the device, as in the fork (GEMM_FP16), with an HVX conversion at the graph's inputs and outputs.
 #   - Conv (any kernel, stride, padding, dilation and groups), Gemm, MaxPool, AveragePool, GlobalAveragePool, Relu and Clip from 0 on
 #     a batch of images: onnx_dsp_conv.rb;
+#   - the same models quantized to 8 bits, as QuantizeLinear / DequantizeLinear pairs around those ops: uint8 kernels (onnx_dsp_conv8.rb)
+#     for Conv, Gemm, MatMul by a constant, Add and MaxPool, and fp16's between two conversions for the rest;
 #   - the ops of a decoder layer: onnx_dsp_ops.rb.
 # The int4 GEMM's calls, their kernel sources and the regions are what the fork's examples/dsp_graph_onnx.py captures for the same graph
 # with ONNX_Q4_HMX=1 GEMM_FP16=1 HMX=1 HMX_VTCM_KB=3072 (tests/uop/hexagon_graph/test_onnx_dsp.rb compares them).
@@ -21,6 +23,7 @@ require_relative "hmx_q4"
 require_relative "dsp_graph"
 require_relative "onnx_dsp_ops"
 require_relative "onnx_dsp_conv"
+require_relative "onnx_dsp_conv8"
 
 module UopGen
   module OnnxDSP
@@ -191,9 +194,11 @@ module UopGen
 
     # ***** the graph *****
 
-    Val = Struct.new(:reg, :off, :dtype, :dims) do # dtype :f32 / :f16 / :i64 / :px16 (a feature map, onnx_dsp_conv.rb); a view of a region
+    # dtype :f32 / :f16 / :i64 / :px16 (a feature map, onnx_dsp_conv.rb) / :q8 (one in uint8, q: its scale and zero point); a view of a region
+    Val = Struct.new(:reg, :off, :dtype, :dims, :q) do
       def n = dims.reduce(1, :*)
-      def bytes = dtype == :px16 ? OnnxDSPConv.geom(dims).bytes : n * { f32: 4, f16: 2, i64: 8, k16: 2, v16: 2 }.fetch(dtype)
+      def map? = %i[px16 q8].include?(dtype)
+      def bytes = map? ? OnnxDSPConv.geom(dims, dtype == :q8).bytes : n * { f32: 4, f16: 2, i64: 8, k16: 2, v16: 2 }.fetch(dtype)
       def arg = [reg, off, bytes]
     end
     # an elementwise expression not yet computed (onnx_dsp_ops.rb c_expr's tree over leaves, the computed operands), maybe
@@ -208,8 +213,23 @@ module UopGen
     SlotIdx = Struct.new(:val, :axis, :dims)
     # kv16: the last two axes of val swapped, for the key cache's write, which reads val itself
     Swapped = Struct.new(:val, :dims)
+    # a float32 value named src, quantized: not computed until something reads it in another form than a first convolution's
+    Quant = Struct.new(:src, :q, :dims, :val)
+    # a constant in 8 or 32 bits: integers, scales (one, or one for each index of axis), zero points, axis
+    Fixed = Struct.new(:tensor, :scales, :zeros, :axis) do
+      def ints = tensor.data.unpack({ OnnxModel::INT8 => "c*", OnnxModel::UINT8 => "C*", OnnxModel::INT32 => "l<*" }.fetch(tensor.dtype))
+
+      def floats
+        each = tensor.dims.drop(axis + 1).reduce(1, :*)
+        n = scales.size
+        v = ints
+        v = n == 1 ? v.map { |x| (x - zeros[0]) * scales[0] } : v.each_with_index.map { |x, i| (x - zeros[i / each % n]) * scales[i / each % n] }
+        OnnxModel::Tensor.new(tensor.name, OnnxModel::FLOAT, tensor.dims, v.pack("e*"), nil)
+      end
+    end
     OPS = OnnxDSPOps
     CV = OnnxDSPConv
+    C8 = OnnxDSPConv8
     EW = { "Add" => :add, "Sub" => :sub, "Mul" => :mul, "Div" => :div, "Max" => :max, "Min" => :min, "Equal" => :eq, "Less" => :lt,
            "LessOrEqual" => :le, "Greater" => :gt, "GreaterOrEqual" => :ge }.freeze
     VIEWS = %w[Identity Reshape Unsqueeze Squeeze Flatten].freeze
@@ -233,7 +253,9 @@ module UopGen
       end
       in_by_name = g.inputs.to_h { |x| [x.name, x] }
       in_index = g.inputs.each_with_index.to_h { |x, i| [x.name, i] }
-      inits = g.initializers
+      fixed = {} # DequantizeLinear of a constant: its name -> Fixed
+      inits = g.initializers.dup
+      inits.default_proc = ->(h, k) { fixed[k] && h[k] = fixed[k].floats }
       call = ->(name, src, args, t = 0, outs = [0]) { calls << DG::Call.new(name, src + DG::BOILER_SPLIT, args, outs, t) }
 
       # readers of each value (node positions), for in-place state writes
@@ -315,7 +337,7 @@ module UopGen
         when OM::DOUBLE then t.data.unpack1("E")
         end
       end
-      f32 = materialize = nil # (defined below; f16 and f32 compute a pending expression first)
+      f32 = materialize = px = nil # (defined below; f16 and f32 compute a pending expression first)
       lazy = ->(name) { vals[name].is_a?(Pend) || vals[name].is_a?(Slc) }
       # a pending expression over fp16 slices alone that only int4 GEMMs read: computed from fp16 to fp16
       f16_expr = lambda do |name|
@@ -382,6 +404,7 @@ module UopGen
         materialize.call(name) if lazy.call(name)
         v = vals[name] || graph_input.call(name) || const_val.call(name)
         raise Error, "value #{name}: not computed" unless v
+        v = px.call(name) if v.is_a?(Quant) || v.dtype == :q8
         next v if %i[f32 i64].include?(v.dtype)
         raise Error, "value #{name}: an fp16 cache that something other than the fused attention reads" if %i[k16 v16].include?(v.dtype)
         next vals["#{name}@f32"] if vals["#{name}@f32"]
@@ -439,17 +462,35 @@ module UopGen
       end
 
       hmx_kb = HMX_VTCM_KB
-      # a value as a feature map (px16), converted on first use
+      # a new feature map; quant: a q8 one's scale and zero point
+      map = lambda do |dims, quant = nil|
+        y = Val.new(nil, 0, quant ? :q8 : :px16, dims, quant)
+        y.reg = add_region.call(y.bytes)
+        y
+      end
+      # a value as a feature map (px16), converted on first use; or a quantized one as it is (q8), else nil
+      q8 = lambda do |name|
+        v = vals[name]
+        next v if v.is_a?(Val) && v.dtype == :q8
+        next nil unless v.is_a?(Quant)
+
+        v.val ||= begin
+          x = f32.call(v.src)
+          y = map.call(v.dims, v.q)
+          nm, src, nt = C8.from_float(CV.geom(v.dims, true), v.q)
+          call.call(nm, src, [y.arg, x.arg], nt)
+          y
+        end
+      end
       px = lambda do |name|
         materialize.call(name) if lazy.call(name)
         v = vals[name]
-        next v if v&.dtype == :px16
+        next v if v.is_a?(Val) && v.dtype == :px16
         next vals["#{name}@px"] if vals["#{name}@px"]
 
-        v = f32.call(name)
-        nm, src, nt = CV.to_px(CV.geom(v.dims))
-        y = Val.new(nil, 0, :px16, v.dims)
-        y.reg = add_region.call(y.bytes)
+        v = q8.call(name) || f32.call(name)
+        nm, src, nt = v.dtype == :q8 ? C8.to_px(CV.geom(v.dims, true), v.q) : CV.to_px(CV.geom(v.dims))
+        y = map.call(v.dims)
         call.call(nm, src, [y.arg, v.arg], nt)
         vals["#{name}@px"] = y
       end
@@ -486,12 +527,100 @@ module UopGen
         [{ kh: k[0], kw: k[1], sh: st[0], sw: st[1], dh: dl[0], dw: dl[1], pt: pd[0], pl: pd[1], pb: pd[2], pr: pd[3] }, out]
       end
       fused = {} # nodes a convolution before them has computed
+      # QuantizeLinear's or DequantizeLinear's scales and zero points (int8's as uint8's: + 128)
+      qparams = lambda do |nd, signed_as_unsigned: true|
+        s = inits[nd.inputs[1]] or raise Error, "#{nd.name}: a scale that is not a constant"
+        z = nd.inputs[2].to_s.empty? ? nil : (inits[nd.inputs[2]] or raise Error, "#{nd.name}: a zero point that is not a constant")
+        raise Error, "#{nd.name}: scales of data type #{s.dtype}" unless s.dtype == OM::FLOAT
+        raise Error, "#{nd.name}: zero points of data type #{z.dtype}: only 8 bits" unless z.nil? || [OM::UINT8, OM::INT8, OM::INT32].include?(z.dtype)
+        raise Error, "#{nd.name}: output_dtype #{nd["output_dtype"]}" unless [0, OM::UINT8].include?(nd["output_dtype"].to_i) || z
+        raise Error, "#{nd.name}: blocks of #{nd["block_size"]}" if nd["block_size"].to_i != 0
+
+        scales = s.data.unpack("e*")
+        zeros = z ? Fixed.new(z).ints : [0]
+        zeros = zeros.map { |v| v + 128 } if signed_as_unsigned && z&.dtype == OM::INT8
+        [scales, zeros.size == scales.size ? zeros : zeros * scales.size]
+      end
+      # what alone reads a value: Relus and Clips from 0, then a QuantizeLinear: [its result's name, scale and zero point, the least and
+      # largest result, the nodes], else nil
+      requant = lambda do |name|
+        nodes, least, most = [], false, Float::INFINITY
+        loop do
+          break nil unless !alias_of[name] && readers[name].size == 1
+
+          nodes << readers[name][0]
+          nd = g.nodes[nodes.last]
+          name = nd.outputs[0]
+          if clamp.call(nd)
+            least = true
+            most = [most, scalar.call(nd.inputs[2])].min if nd.op_type == "Clip" && !nd.inputs[2].to_s.empty?
+          elsif nd.domain.empty? && nd.op_type == "QuantizeLinear"
+            (s,), (z,) = qparams.call(nd)
+            break [name, [s, z], least ? z : 0, most.finite? ? [(most / s).round + z, 255].min : 255, nodes]
+          else break nil
+          end
+        end
+      end
+      # a convolution whose operands and result are 8 bits: true if it was done
+      conv8 = lambda do |nd, xname, wname, bname, dims, at, group, swap: false|
+        w = fixed[wname]
+        next false unless w && w.tensor.dtype == OM::INT8 && w.zeros.all?(&:zero?) && (vals[xname].is_a?(Quant) || q8.call(xname))
+        next false unless w.scales.size == 1 || w.axis % w.tensor.dims.size == (swap ? 1 : 0)
+
+        name, qy, lo, hi, nodes = requant.call(nd.outputs[0])
+        next false unless name
+
+        sx, zx = vals[xname].q
+        n, taps = dims[1], at[:kh] * at[:kw]
+        sws = w.scales.size == 1 ? w.scales * n : w.scales
+        bias = [0] * n
+        if bname && (b = fixed[bname]) && b.zeros.all?(&:zero?) && b.scales.each_with_index.all? { |s, i| (s - sx * sws[i]).abs <= 1e-5 * s.abs }
+          bias = b.ints
+        elsif bname
+          t = inits[bname] or raise Error, "#{nd.name}: a bias that is not a constant"
+          bias = t.data.unpack("e*").each_with_index.map { |v, i| (v / (sx * sws[i])).round }
+        end
+        ms = sws.map { |s| sx * s / qy[0] }
+        weights = w.ints
+        cg = w.tensor.dims[swap ? 0 : 1]
+        weights = Array.new(n * cg) { |i| weights[i % cg * n + i / cg] } if swap
+        xdims = vals[xname].dims
+        gx, gy = CV.geom(xdims, true), CV.geom(dims, true)
+        if group > 1 && group == xdims[1] && group == n
+          x = q8.call(xname)
+          wb, kb = C8.pack_depthwise(weights, n, taps, bias, ms, zx)
+          nm, src, nt = C8.depthwise(gx, gy, at, zx, qy[1], lo, hi)
+        else
+          cols = C8.columns(weights, n, bias, ms, zx, qy[1]) or next false
+          if group == 1 && CV.fold?(gx, at) && vals[xname].is_a?(Quant)
+            x = f32.call(vals[xname].src)
+            weights = CV.fold_weights(weights, *w.tensor.dims)
+            (nm, src, nt), gx, at = CV.fold(gx, dims[3], at, vals[xname].q)
+            y = map.call([gx.n, gx.c, gx.h, gx.w], vals[xname].q)
+            call.call(nm, src, [y.arg, x.arg], nt)
+            x = y
+            cg, taps = gx.c, at[:kh]
+          else x = q8.call(xname)
+          end
+          wb = -> { C8.pack_weights(weights, n, cg, taps, group, cols) }
+          kb = C8.pack_tables(cols)
+          nm, src, nt = CV.conv(gx, gy, at, group: group, zx: zx, lo: lo, hi: hi)
+          hmx_kb = [hmx_kb, CV::VTCM_KB].max
+        end
+        wr = add_region.call(wb.is_a?(String) ? wb.bytesize : gy.cb * taps * CV.spans(gx.c, n, group)[1] * 1024, wb)
+        br = add_region.call(kb.bytesize, kb)
+        y = map.call(dims, qy)
+        call.call(nm, src, [y.arg, x.arg, [wr, 0, regions[wr].nbytes], [br, 0, regions[br].nbytes]], nt)
+        nodes.each { |i| fused[i] = true }
+        vals[name] = y
+        true
+      end
       conv = lambda do |nd, x, dims, at, w, wshape, b, group: 1, depthwise: false|
         # what alone reads the result, while it stays inside the kernel: an Add of a map that is there already, then a Relu
         name, add, top = nd.outputs[0], nil, nil
         while top.nil? && !alias_of[name] && readers[name].size == 1
           r = g.nodes[readers[name][0]]
-          if add.nil? && r.op_type == "Add" && r.domain.empty? && (o = vals[(r.inputs - [name])[0]]) && o.dtype == :px16 && o.dims == dims then add = o
+          if add.nil? && r.op_type == "Add" && r.domain.empty? && (o = vals[(r.inputs - [name])[0]]).is_a?(Val) && o.dtype == :px16 && o.dims == dims then add = o
           elsif (t = clamp.call(r)) then top = t
           else break
           end
@@ -510,8 +639,7 @@ module UopGen
           br = add_region.call(gy.cb * 256, CV.pack_biases(b, gy.c))
           hmx_kb = [hmx_kb, CV::VTCM_KB].max
         end
-        y = Val.new(nil, 0, :px16, dims)
-        y.reg = add_region.call(y.bytes)
+        y = map.call(dims)
         call.call(nm, src, [y.arg, x.arg, [wr, 0, regions[wr].nbytes], [br, 0, regions[br].nbytes], *(add && [add.arg])], nt)
         vals[name] = y
       end
@@ -531,59 +659,109 @@ module UopGen
         when ["", "Constant"]
           t = node["value"] or raise Error, "#{node.name}: a Constant without a tensor"
           inits[oname] = t
+        when ["", "QuantizeLinear"]
+          scales, zeros = qparams.call(node)
+          v = vals[node.inputs[0]]
+          dims = dims_of.call(node.inputs[0])
+          raise Error, "#{node.name}: a scale for each channel of a value that is not a constant" if scales.size > 1
+          raise Error, "#{node.name}: 8-bit values of shape #{dims.inspect}: only [N, C, H, W] and [N, C]" unless [2, 4].include?(dims.size)
+
+          q = [scales[0], zeros[0]]
+          if v.respond_to?(:q) && v.q == q then vals[oname] = v
+          elsif v.nil? || (v.is_a?(Val) && v.dtype == :f32) then vals[oname] = Quant.new(node.inputs[0], q, dims)
+          else
+            x = px.call(node.inputs[0])
+            y = map.call(dims, q)
+            nm, src, nt = C8.from_px(CV.geom(dims, true), q)
+            call.call(nm, src, [y.arg, x.arg], nt)
+            vals[oname] = y
+          end
+        when ["", "DequantizeLinear"]
+          if readers[oname].any? && readers[oname].all? { |r| g.nodes[r].op_type == "Gather" } && !vals[node.inputs[0]]
+            # an int8 table with a scale per row (axis 0), read only by Gather: dequantized row by row as they are gathered
+            q, sc = inits[node.inputs[0]], inits[node.inputs[1]]
+            raise Error, "#{node.name}: DequantizeLinear of a computed value" unless q && sc
+            raise Error, "#{node.name}: DequantizeLinear of data type #{q.dtype}: only int8 (int4 matmul weights: MatMulNBits)" unless q.dtype == OM::INT8
+            raise Error, "#{node.name}: zero points" if node.inputs[2] && !node.inputs[2].empty?
+            raise Error, "#{node.name}: only a 2-d table with a scale per row" unless q.dims.size == 2 && (node["axis"] || 1).zero? && sc.dims == [q.dims[0]]
+            vals[oname] = [:dq_rows, q, sc]
+          elsif (v = vals[node.inputs[0]])
+            raise Error, "#{node.name}: only 8-bit values" unless v.respond_to?(:q) && v.q
+
+            (s,), (z,) = qparams.call(node)
+            raise Error, "#{node.name}: another scale than its QuantizeLinear's" unless v.q == [s, z]
+            vals[oname] = v
+          else
+            t = g.initializers[node.inputs[0]] or raise Error, "#{node.name}: neither a constant nor a QuantizeLinear's result"
+            raise Error, "#{node.name}: a constant of data type #{t.dtype}" unless [OM::INT8, OM::UINT8, OM::INT32].include?(t.dtype)
+
+            ax = node["axis"] || 1
+            fixed[oname] = Fixed.new(t, *qparams.call(node, signed_as_unsigned: false), ax.negative? ? ax + t.dims.size : ax)
+          end
         when ["", "Conv"]
-          w = floats.call(node, 1)
           at, hw = window.call(node, dims_of.call(node.inputs[0]))
           dims = dims_of.call(node.inputs[0])
           group = node["group"] || 1
+          bname = node.inputs[2].to_s.empty? ? nil : node.inputs[2]
+          next if conv8.call(node, node.inputs[0], node.inputs[1], bname, [dims[0], (fixed[node.inputs[1]]&.tensor || inits[node.inputs[1]])&.dims&.first, *hw], at, group)
+
+          w = floats.call(node, 1)
           raise Error, "#{node.name}: #{dims[1]} channels, a kernel for #{group} x #{w.dims[1]}" unless dims[1] == group * w.dims[1] && (w.dims[0] % group).zero?
 
           wd, ws = -> { w.data }, w.dims
-          if group == 1 && CV.fold?(CV.geom(dims), at) && !(vals[node.inputs[0]].is_a?(Val) && vals[node.inputs[0]].dtype == :px16)
+          if group == 1 && CV.fold?(CV.geom(dims), at) && !(vals[node.inputs[0]].is_a?(Val) && vals[node.inputs[0]].map?)
             x = f32.call(node.inputs[0])
             (nm, src, nt), gy, at = CV.fold(CV.geom(dims), hw[1], at)
-            y = Val.new(nil, 0, :px16, [gy.n, gy.c, gy.h, gy.w])
-            y.reg = add_region.call(y.bytes)
+            y = map.call([gy.n, gy.c, gy.h, gy.w])
             call.call(nm, src, [y.arg, x.arg], nt)
             x = y
-            wd = -> { CV.fold_weights(w.data, *w.dims) }
+            wd = -> { CV.fold_weights(w.data.unpack("V*"), *w.dims).pack("V*") }
             ws = [w.dims[0], gy.c]
           else x = px.call(node.inputs[0])
           end
           conv.call(node, x, [dims[0], w.dims[0], *hw], at, wd, ws, node.inputs[2].to_s.empty? ? nil : floats.call(node, 2).data,
                     group: group, depthwise: group > 1 && group == dims[1] && group == w.dims[0])
         when ["", "Gemm"]
-          w = floats.call(node, 1)
+          one = { kh: 1, kw: 1, sh: 1, sw: 1, dh: 1, dw: 1, pt: 0, pl: 0 }
           raise Error, "#{node.name}: only x @ W^T + b" unless [node["alpha"] || 1.0, node["beta"] || 1.0, node["transA"] || 0, node["transB"]] == [1.0, 1.0, 0, 1]
 
+          if (q = fixed[node.inputs[1]]) && dims_of.call(node.inputs[0]) == [dims_of.call(node.inputs[0])[0], q.tensor.dims[1]] &&
+             conv8.call(node, node.inputs[0], node.inputs[1], node.inputs[2].to_s.empty? ? nil : node.inputs[2], [dims_of.call(node.inputs[0])[0], q.tensor.dims[0]], one, 1)
+            next
+          end
+          w = floats.call(node, 1)
           x = px.call(node.inputs[0])
           raise Error, "#{node.name}: #{x.dims.inspect} @ #{w.dims.inspect}^T" unless x.dims.size == 2 && x.dims[1] == w.dims[1]
 
           b = node.inputs[2].to_s.empty? ? nil : floats.call(node, 2)
           raise Error, "#{node.name}: a bias of shape #{b.dims.inspect}" unless b.nil? || b.dims == [w.dims[0]]
 
-          conv.call(node, x, [x.dims[0], w.dims[0]], { kh: 1, kw: 1, sh: 1, sw: 1, dh: 1, dw: 1, pt: 0, pl: 0 }, -> { w.data }, w.dims, b&.data)
+          conv.call(node, x, [x.dims[0], w.dims[0]], one, -> { w.data }, w.dims, b&.data)
         when ["", "MaxPool"], ["", "AveragePool"]
           at, hw = window.call(node, dims_of.call(node.inputs[0]))
           raise Error, "#{node.name}: MaxPool's indices" if node.outputs.size > 1
 
+          if op == "MaxPool" && (x = q8.call(node.inputs[0]))
+            y = map.call([*x.dims.first(2), *hw], x.q)
+            nm, src, nt = C8.max_pool(CV.geom(x.dims, true), CV.geom(y.dims, true), at)
+            call.call(nm, src, [y.arg, x.arg], nt)
+            next vals[oname] = y
+          end
           x = px.call(node.inputs[0])
-          y = Val.new(nil, 0, :px16, [*x.dims.first(2), *hw])
-          y.reg = add_region.call(y.bytes)
+          y = map.call([*x.dims.first(2), *hw])
           gx, gy = CV.geom(x.dims), CV.geom(y.dims)
           nm, src, nt = op == "MaxPool" ? CV.max_pool(gx, gy, at) : CV.depthwise(gx, gy, at, mean: node["count_include_pad"].to_i == 1 ? :padded : :inside)
           call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
         when ["", "GlobalAveragePool"]
           x = px.call(node.inputs[0])
-          y = Val.new(nil, 0, :px16, [*x.dims.first(2), 1, 1])
-          y.reg = add_region.call(y.bytes)
+          y = map.call([*x.dims.first(2), 1, 1])
           nm, src, nt = CV.mean(CV.geom(x.dims))
           call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
         when ["", "Relu"], ["", "Clip"]
           top = clamp.call(node) or raise Error, "#{node.name}: only a Clip from 0"
-          unless (v = vals[node.inputs[0]]).is_a?(Val) && v.dtype == :px16
+          unless (v = vals[node.inputs[0]]).is_a?(Quant) || (v.is_a?(Val) && v.map?)
             x = f32.call(node.inputs[0])
             expr = [:max, [:in, 0], [:const, 0.0]]
             expr = [:min, expr, [:const, scalar.call(node.inputs[2])]] unless top == 0x7C00
@@ -591,8 +769,7 @@ module UopGen
             next
           end
           x = px.call(node.inputs[0])
-          y = Val.new(nil, 0, :px16, x.dims)
-          y.reg = add_region.call(y.bytes)
+          y = map.call(x.dims)
           nm, src, nt = CV.elementwise(CV.geom(x.dims), top: top)
           call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
@@ -642,7 +819,7 @@ module UopGen
           vals[oname] = Val.new(out, 0, :f16, a.dims[0..-2] + [n])
         when ["", "Identity"], ["", "Reshape"], ["", "Unsqueeze"], ["", "Squeeze"], ["", "Flatten"]
           materialize.call(node.inputs[0]) if lazy.call(node.inputs[0])
-          x = vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
+          x = q8.call(node.inputs[0]) || vals[node.inputs[0]] || graph_input.call(node.inputs[0]) || f32.call(node.inputs[0])
           d = x.dims
           nd = case op
                when "Identity" then d
@@ -672,11 +849,22 @@ module UopGen
           raise Error, "#{node.name}: #{op} #{d.inspect} -> #{nd.inspect}" unless nd.reduce(1, :*) == x.n
 
           # a feature map of one pixel is the same as [1, C]; anything else is a view of [C, H, W]
-          x = f32.call(node.inputs[0]) if x.dtype == :px16 && nd != d && !(d.drop(2).all?(1) && nd.first(2) == d.first(2) && nd.drop(2).all?(1) && [2, 4].include?(nd.size))
-          vals[oname] = Val.new(x.reg, x.off, x.dtype, nd)
+          x = f32.call(node.inputs[0]) if x.map? && nd != d && !(d.drop(2).all?(1) && nd.first(2) == d.first(2) && nd.drop(2).all?(1) && [2, 4].include?(nd.size))
+          vals[oname] = Val.new(x.reg, x.off, x.dtype, nd, x.q)
         when ["", "Add"], ["", "Sub"], ["", "Mul"], ["", "Div"], ["", "Neg"], ["", "Sigmoid"], ["", "Max"], ["", "Min"], ["", "Equal"],
              ["", "Less"], ["", "LessOrEqual"], ["", "Greater"], ["", "GreaterOrEqual"], ["", "Where"]
           ab = node.inputs.map { |i| vals[i] }
+          if op == "Add" && ab.all? { |v| v.is_a?(Quant) || (v.is_a?(Val) && v.map?) } && ab[0].dims == ab[1].dims && ab.any? { |v| v.respond_to?(:q) && v.q }
+            if ab.all?(&:q) && (name, qy, lo, hi, nodes = requant.call(oname))
+              a, b = node.inputs.map { |i| q8.call(i) }
+              y = map.call(a.dims, qy)
+              nm, src, nt = C8.add(CV.geom(a.dims, true), a.q, b.q, qy, lo, hi)
+              call.call(nm, src, [y.arg, a.arg, b.arg], nt)
+              nodes.each { |i| fused[i] = true }
+              next vals[name] = y
+            end
+            ab = node.inputs.map { |i| px.call(i) }
+          end
           if op == "Add" && ab.all? { |v| v.is_a?(Val) && v.dtype == :px16 } && ab[0].dims == ab[1].dims
             top = nil
             name = oname
@@ -684,8 +872,7 @@ module UopGen
               fused[readers[oname][0]] = true
               name = g.nodes[readers[oname][0]].outputs[0]
             end
-            y = Val.new(nil, 0, :px16, ab[0].dims)
-            y.reg = add_region.call(y.bytes)
+            y = map.call(ab[0].dims)
             nm, src, nt = CV.elementwise(CV.geom(y.dims), add: true, top: top)
             call.call(nm, src, [y.arg, ab[0].arg, ab[1].arg], nt)
             next vals[name] = y
@@ -762,6 +949,12 @@ module UopGen
           call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
         when ["", "MatMul"]
+          if (q = fixed[node.inputs[1]]) && q.tensor.dims.size == 2 && vals[node.inputs[0]].respond_to?(:q) && vals[node.inputs[0]].q &&
+             vals[node.inputs[0]].dims == [vals[node.inputs[0]].dims[0], q.tensor.dims[0]] &&
+             conv8.call(node, node.inputs[0], node.inputs[1], nil, [vals[node.inputs[0]].dims[0], q.tensor.dims[1]],
+                        { kh: 1, kw: 1, sh: 1, sw: 1, dh: 1, dw: 1, pt: 0, pl: 0 }, 1, swap: true)
+            next
+          end
           if (at = vals[node.inputs[0]]).is_a?(Attn)
             a, b = at.qk.mm
             v = b.dtype == :k16 && vals[node.inputs[1]].is_a?(Val) ? vals[node.inputs[1]] : f32.call(node.inputs[1])
@@ -922,16 +1115,6 @@ module UopGen
           nm, src, nt = OPS.reduce_last(x.n / x.dims.last, x.dims.last, { "ReduceMax" => :max, "ReduceSum" => :sum, "ReduceMean" => :mean }[op])
           call.call(nm, src, [y.arg, x.arg], nt)
           vals[oname] = y
-        when ["", "DequantizeLinear"]
-          # an int8 table with a scale per row (axis 0), read only by Gather: dequantized row by row as they are gathered
-          q, sc = inits[node.inputs[0]], inits[node.inputs[1]]
-          raise Error, "#{node.name}: DequantizeLinear of a computed value" unless q && sc
-          raise Error, "#{node.name}: DequantizeLinear of data type #{q.dtype}: only int8 (int4 matmul weights: MatMulNBits)" unless q.dtype == OM::INT8
-          raise Error, "#{node.name}: zero points" if node.inputs[2] && !node.inputs[2].empty?
-          raise Error, "#{node.name}: only a 2-d table with a scale per row" unless q.dims.size == 2 && (node["axis"] || 1).zero? && sc.dims == [q.dims[0]]
-          raise Error, "#{node.name}: read by #{readers[oname].map { |r| g.nodes[r].op_type }.uniq} (only Gather)" unless readers[oname].all? { |r| g.nodes[r].op_type == "Gather" }
-
-          vals[oname] = [:dq_rows, q, sc]
         when ["", "Gather"]
           tab = vals[node.inputs[0]]
           idx = vals[node.inputs[1]] || graph_input.call(node.inputs[1])
@@ -1037,8 +1220,9 @@ module UopGen
         end
         v = vals[y.name] or raise Error, "output #{y.name}: not computed"
         state << [in_index[state_in[y.name]], out_off[y.name], nb, 0] if state_in[y.name]
-        next if v.reg == out_reg && !out_reg.nil? && v.off == out_off[y.name]
+        next if v.is_a?(Val) && v.reg == out_reg && !out_reg.nil? && v.off == out_off[y.name]
 
+        v = px.call(y.name) if v.is_a?(Quant) || v.dtype == :q8
         o = out_region.call
         if v.dtype == :px16
           nm, src, nt = CV.from_px(CV.geom(v.dims))

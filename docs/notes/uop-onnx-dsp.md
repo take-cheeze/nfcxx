@@ -125,13 +125,16 @@ with `CLANG` set that every kernel compiles for v68 HVX. The values are checked 
 ## Convolutional models
 
 `scripts/uopgen/targets/onnx_dsp_conv.rb` (2026-12-25). Models from onnxmodelzoo, simplified by onnxsim and compiled by
-`compile_nfcxx.rb` with nothing written for them, on a Q8B (V68), float32 input, against onnxruntime in float32 on 600 Imagenette images:
+`compile_nfcxx.rb` with nothing written for them, on a Q8B (V68), float32 input, against onnxruntime in float32 on 300 or 600 Imagenette images:
 
 | | time on the DSP | same class as float32 | top-1 of 1000, DSP / float32 |
 |---|---:|---:|---:|
-| ResNet-18 | 4.6 ms | 600 of 600 | 461 / 461 |
+| ResNet-18 | 4.1 ms | 600 of 600 | 461 / 461 |
+| ResNet-18, a batch of 4 | 12.2 ms | 300 of 300 | 235 / 235 |
 | MobileNetV2 1.0 | 4.6 ms | 599 of 600 | 470 / 470 |
-| ResNet-50 | 7.7 ms | 600 of 600 | 516 / 516 |
+| ResNet-50 | 7.2 ms | 600 of 600 | 516 / 516 |
+| ResNet-50-D (average pools) | 8.2 ms | 300 of 300 | 261 / 261 |
+| ResNeXt-50-D 32x4d (32 groups) | 9.3 ms | 300 of 300 | 270 / 270 |
 
 - **Feature maps** are fp16, a pixel's channels side by side in blocks of 32. Two pixels are a vector, and an HMX tile's rows are one
   shuffle away.
@@ -139,7 +142,30 @@ with `CLANG` set that every kernel compiles for v68 HVX. The values are checked 
   runs in steps: while the HMX does one, the other threads bring in the operands of the next and write out the last one's result.
   A Relu, a Clip from 0 and the Add of a residual are part of the writing.
 - **The first layer** has 3 channels, so its kernel's columns become channels too (7 x 3 = 21): 4.4 -> 1.2 ms for ResNet-18's.
-- **Depthwise convolutions** run on the HVX threads.
+- **Depthwise convolutions and pools** run on the HVX threads.
+- **Groups**: an output block (32 channels) reads the input blocks its groups span: one for ResNeXt's.
+- **A batch** is more pixels: a plane holds one image after another, so a tile may span two.
+
+### Quantized to 8 bits
+
+A model with QuantizeLinear / DequantizeLinear pairs (onnxruntime's `quantize_static` with `QuantFormat.QDQ`; uint8 or int8 maps, int8
+weights with one scale or one an output) runs in uint8 (`onnx_dsp_conv8.rb`). Against onnxruntime with the same quantized model, 400 images:
+
+| | time on the DSP | in fp16 | same class | top-1 of 1000, DSP / onnxruntime |
+|---|---:|---:|---:|---:|
+| ResNet-18 | 2.9 ms | 4.1 ms | 395 of 400 | 313 / 313 |
+| MobileNetV2 1.0 (onnxmodelzoo's) | 4.0 ms | 4.6 ms | 366 of 400 | 309 / 309 |
+| ResNet-50 | 5.6 ms | 7.2 ms | 395 of 400 | 342 / 342 |
+
+onnxruntime with and without its graph optimizations gives this MobileNetV2 the same class for 139 of 150 images: its layers amplify a
+difference of one step.
+
+- **The HMX** multiplies 64 pixels x 32 uint8 inputs by 32 int8 weights for each of 32 outputs in 8.0 ns (fp16: 32 pixels in 12.1 ns).
+  It scales the sums to 8 bits by a table; the scale has 11 bits, so 2 % of the results are off by 1 and none by more.
+- **On the HVX**: depthwise convolutions, Add and MaxPool. The rest (means, average pools, a Relu alone, an Add that something reads
+  before it is quantized) is done in fp16 between two conversions.
+- **Traps**: a qf32 sum loses the last bit of a float, so rounding to an integer needs fraction bits to spare; the difference of two close
+  fp16 values in qf16 loses its low bits.
 
 `tests/uop/hexagon_graph/test_onnx_dsp_conv.rb` compiles whole programs for the host, with the HVX intrinsics and the HMX written in C, and
 compares them with the ops done plainly.
@@ -175,6 +201,5 @@ while nfcxx passes the product on directly.
 - Matrices whose inputs are not a multiple of 128 (pad the codes and the operand) or are more than 10240 (split the product).
 - Make the rest of the layer faster than the fork's: the attention products on the HMX, a KV cache scatter in place of the
   one-hot write, fp16 values between the GEMMs and the elementwise code.
-- Convolutions: groups other than 1 and depthwise, average pools, batches; buffers planned over the whole graph
-  (`vtcm_plan.rb`), so that maps stay in VTCM between convolutions.
-- Move the QDQ CNN path the same way (`QLinearConv` and a table-lookup op from onnxsim, `hmx_qconv.rb` in nfcxx).
+- Convolutions: buffers planned over the whole graph (`vtcm_plan.rb`), so that maps stay in VTCM between convolutions.
+- Channel shuffles and Concat of maps, 8-bit activation tables (sigmoid, hard swish), 8-bit matrices of transformers.
