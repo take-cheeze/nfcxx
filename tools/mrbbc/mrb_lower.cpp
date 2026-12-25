@@ -1092,7 +1092,10 @@ std::size_t gcf_frame_offset();
 // --gc-split (mrbrt.h's MRBBC_GC_SPLIT): a frame with no heap frame, open closure list or rescue has the record's first five words only
 bool g_gc_split = false;
 constexpr int kGcHeaderWords = 5;
-int gc_frame_words(bool tail = true) { return g_gc_split && !tail ? kGcHeaderWords : g_source_positions ? 11 : 9; }
+// (the header's end: with source positions pos_file and pos_line follow it, before the tail; without --gc-split they are last)
+int gc_header_words() { return kGcHeaderWords + (g_source_positions ? 2 : 0); }
+int gc_pos_word() { return g_gc_split ? kGcHeaderWords : 9; }
+int gc_frame_words(bool tail = true) { return g_gc_split && !tail ? gc_header_words() : g_source_positions ? 11 : 9; }
 // Whether a function's body (root_frame's output) uses the record's tail: a heap frame keeps its owner there, an open frame its
 // closures, a rescue its errors.
 bool frame_needs_tail(const std::string &body) {
@@ -5936,7 +5939,6 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;
-  if (g_gc_split && (g_rt_direct || g_source_positions)) throw std::runtime_error("--gc-split needs --no-rt-direct and no source positions");
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
@@ -6975,7 +6977,6 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;
-  if (g_gc_split && (g_rt_direct || g_source_positions)) throw std::runtime_error("--gc-split needs --no-rt-direct and no source positions");
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;

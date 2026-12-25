@@ -1,0 +1,950 @@
+=== queries
+--- old nix-store -q --tree /nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+/nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+├───/nix/store/4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1
+├───/nix/store/5zrmh0irv1190n6zxrlmcv3dl62g2ba5-l2
+│   └───/nix/store/4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1 [...]
+├───/nix/store/1jjdqdyy9c2cz2g75024ammx8c53wbw9-mid
+│   ├───/nix/store/4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1 [...]
+│   └───/nix/store/5zrmh0irv1190n6zxrlmcv3dl62g2ba5-l2 [...]
+└───/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+--- old nix-store -q --tree /nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+/nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+├───/nix/store/4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1
+├───/nix/store/5zrmh0irv1190n6zxrlmcv3dl62g2ba5-l2
+│   └───/nix/store/4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1 [...]
+├───/nix/store/1jjdqdyy9c2cz2g75024ammx8c53wbw9-mid
+│   ├───/nix/store/4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1 [...]
+│   └───/nix/store/5zrmh0irv1190n6zxrlmcv3dl62g2ba5-l2 [...]
+└───/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+└───/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+    └───/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a [...]
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a [...]
+--- old nix-store -q --tree /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+/nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+├───/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv
+└───/nix/store/ii0xhbbd9b353v35pw5as2apw5nv4spj-b-1.0.drv
+    └───/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv [...]
+--- old nix-store -q --graph /nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+digraph G {
+"1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top" [label = "top", shape = box, style = filled, fillcolor = "#ff0000"];
+"1jjdqdyy9c2cz2g75024ammx8c53wbw9-mid" -> "1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top" [color = "black"];
+"4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1" -> "1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top" [color = "red"];
+"5zrmh0irv1190n6zxrlmcv3dl62g2ba5-l2" -> "1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top" [color = "green"];
+"9q0a255a4hzmsq5bv26ni2d8bs5730j4-a" -> "1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top" [color = "blue"];
+"1jjdqdyy9c2cz2g75024ammx8c53wbw9-mid" [label = "mid", shape = box, style = filled, fillcolor = "#ff0000"];
+"4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1" -> "1jjdqdyy9c2cz2g75024ammx8c53wbw9-mid" [color = "magenta"];
+"5zrmh0irv1190n6zxrlmcv3dl62g2ba5-l2" -> "1jjdqdyy9c2cz2g75024ammx8c53wbw9-mid" [color = "burlywood"];
+"4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1" [label = "l1", shape = box, style = filled, fillcolor = "#ff0000"];
+"5zrmh0irv1190n6zxrlmcv3dl62g2ba5-l2" [label = "l2", shape = box, style = filled, fillcolor = "#ff0000"];
+"4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1" -> "5zrmh0irv1190n6zxrlmcv3dl62g2ba5-l2" [color = "black"];
+"9q0a255a4hzmsq5bv26ni2d8bs5730j4-a" [label = "a", shape = box, style = filled, fillcolor = "#ff0000"];
+}
+--- old nix-store -q --graph -u /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+digraph G {
+"6l7yjgwd33fmd033fh683zp0f88cgv9q-c" [label = "c", shape = box, style = filled, fillcolor = "#ff0000"];
+"zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev" -> "6l7yjgwd33fmd033fh683zp0f88cgv9q-c" [color = "black"];
+"zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev" [label = "b-1.0-dev", shape = box, style = filled, fillcolor = "#ff0000"];
+"9q0a255a4hzmsq5bv26ni2d8bs5730j4-a" -> "zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev" [color = "red"];
+"9q0a255a4hzmsq5bv26ni2d8bs5730j4-a" [label = "a", shape = box, style = filled, fillcolor = "#ff0000"];
+}
+--- old nix-store -q --graphml /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+<?xml version='1.0' encoding='utf-8'?>
+<graphml xmlns='http://graphml.graphdrawing.org/xmlns'
+    xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'
+    xsi:schemaLocation='http://graphml.graphdrawing.org/xmlns/1.0/graphml.xsd'>
+<key id='narSize' for='node' attr.name='narSize' attr.type='long'/><key id='name' for='node' attr.name='name' attr.type='string'/><key id='type' for='node' attr.name='type' attr.type='string'/><graph id='G' edgedefault='directed'>
+  <node id="656lhsfi9is7mvbsy19z619vh64r57sn-c.drv">
+    <data key="narSize">688</data>
+    <data key="name"></data>
+    <data key="type">derivation</data>
+  </node>
+  <edge source="656lhsfi9is7mvbsy19z619vh64r57sn-c.drv" target="dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv"/>
+  <edge source="656lhsfi9is7mvbsy19z619vh64r57sn-c.drv" target="ii0xhbbd9b353v35pw5as2apw5nv4spj-b-1.0.drv"/>
+  <node id="6l7yjgwd33fmd033fh683zp0f88cgv9q-c">
+    <data key="narSize">168</data>
+    <data key="name"></data>
+    <data key="type">output-path</data>
+  </node>
+  <edge source="6l7yjgwd33fmd033fh683zp0f88cgv9q-c" target="zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev"/>
+  <node id="dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv">
+    <data key="narSize">424</data>
+    <data key="name"></data>
+    <data key="type">derivation</data>
+  </node>
+  <node id="ii0xhbbd9b353v35pw5as2apw5nv4spj-b-1.0.drv">
+    <data key="narSize">696</data>
+    <data key="name">b-</data>
+    <data key="type">derivation</data>
+  </node>
+  <edge source="ii0xhbbd9b353v35pw5as2apw5nv4spj-b-1.0.drv" target="dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv"/>
+  <node id="zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev">
+    <data key="narSize">168</data>
+    <data key="name">b-</data>
+    <data key="type">output-path</data>
+  </node>
+  <edge source="zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev" target="9q0a255a4hzmsq5bv26ni2d8bs5730j4-a"/>
+  <node id="9q0a255a4hzmsq5bv26ni2d8bs5730j4-a">
+    <data key="narSize">120</data>
+    <data key="name"></data>
+    <data key="type">output-path</data>
+  </node>
+</graph>
+</graphml>
+--- old nix-store -q --valid-derivers /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c /nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+/nix/store/ii0xhbbd9b353v35pw5as2apw5nv4spj-b-1.0.drv
+/nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+--- old nix-store -q --valid-derivers /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+--- old nix-store -q --resolve c
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-store -q --binding q /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+it's
+--- old nix-store -q -b name /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+c
+--- old nix-store --requisites -q --include-outputs /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+/nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv
+/nix/store/ii0xhbbd9b353v35pw5as2apw5nv4spj-b-1.0.drv
+/nix/store/nsgf5b3hhx5zhyjnhxk42bgal6g6kxsx-b-1.0
+/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+--- old nix-store -q --references --include-outputs /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+--- old nix-store -q
+--- old nix-store -q --tree --graph /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+exit 1
+--- old nix-store -q -d nope
+exit 1
+--- old nix-store -q --bogus /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+exit 1
+--- old nix-store -q -u --hash /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+sha256:0yv8rf6h38531za7sy79lz4567sikq93dx6ywpcrb6il755piiys
+--- old nix-store -q --roots /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+D/c -> /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-store -q --roots /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+D/c -> /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-store -q --roots /nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+--- old nix-store --gc --print-roots
+"D/c" -> /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-store --gc --print-live
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+/nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+/nix/store/4iwidx2kpa4i1ajd6423x5sb5la17l0l-l1
+--- old nix-store --gc --print-live --max-freed 1
+exit 1
+--- old nix-store --gc x
+exit 1
+--- old nix-store -q --size --stdin
+120
+168
+--- old nix-store -r /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv --no-output
+--- old nix-store -r /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c --dry-run
+--- old nix-store -r /nix/store/00000000000000000000000000000000-x
+exit 1
+--- old nix-store -r --ignore-unknown /nix/store/00000000000000000000000000000000-x
+--- old nix-store --check-validity /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-store --check-validity /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a /nix/store/00000000000000000000000000000000-x
+exit 1
+--- old nix-store --check-validity --print-invalid /nix/store/00000000000000000000000000000000-x /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+/nix/store/00000000000000000000000000000000-x
+--- old nix-store --print-env /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+export builder; builder='/bin/sh'
+
+export dep; dep='/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev'
+
+export name; name='c'
+
+export out; out='/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c'
+
+export outputs; outputs='out'
+
+export q; q='it'\''s
+'
+
+export system; system='x86_64-linux'
+
+export two; two='/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a'
+
+export _args; _args='-c for o in $outputs; do eval echo "$name $dep" ">\$$o"; done'
+--- old nix-store --print-env /nix/store/ii0xhbbd9b353v35pw5as2apw5nv4spj-b-1.0.drv
+export builder; builder='/bin/sh'
+
+export dep; dep='/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a'
+
+export dev; dev='/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev'
+
+export name; name='b-1.0'
+
+export out; out='/nix/store/nsgf5b3hhx5zhyjnhxk42bgal6g6kxsx-b-1.0'
+
+export outputs; outputs='out dev'
+
+export system; system='x86_64-linux'
+
+export _args; _args='-c for o in $outputs; do eval echo "$name $dep" ">\$$o"; done'
+--- old nix-store --print-env /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+exit 1
+--- old nix-store --init
+--- old nix-store --list
+exit 1
+--- old nix-store --query-failed-paths
+exit 1
+--- old nix-store --verify --gc
+exit 1
+=== export, import
+1048
+452491877 1048
+1751754176 280
+--- at other --import
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- at other --import
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- at other -q --references /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+--- at other -q --deriver /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+/nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+--- at other --verify-path /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c /nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+--- at o1 --import
+exit 1
+said: is not valid
+--- at o2 --import
+exit 1
+said: unexpected end-of-file
+--- at o2 --import
+exit 1
+--- at o2 --import
+exit 1
+--- at o3 --import
+exit 1
+--- at o3 --import
+exit 1
+=== dump, restore
+3254101340 680
+--- old nix-store --restore back
+ d 755 
+e d 755 
+l l 777 nowhere
+x f 755 
+--- old nix-store --restore back
+exit 1
+--- old nix-store --restore back2
+exit 1
+--- old nix-store --restore
+exit 1
+--- old nix-store --restore back3
+exit 1
+exit 1
+exit 1
+=== fixed
+--- old nix-store --add f1 dir
+/nix/store/9i2ksha5qc58gzin20j56fvc4j0akhiy-f1
+/nix/store/ll63v3wqgfh28x6jw89rbz92csnkvbjs-dir
+--- old nix-store --add-fixed sha256 f1 b.nix
+/nix/store/gvy0lrlwbvhdhisphsgxnhcrj61k9ldc-f1
+/nix/store/bw2l3mkyan806s9npdnbzhmcy7m89wpw-b.nix
+--- old nix-store --add-fixed --recursive sha1 dir f1
+/nix/store/7lgc358a12bhi4w8wdfvk896ankn246j-dir
+/nix/store/p9fqzmmyk8z8r662gqzwp8k20hgfr5ab-f1
+--- old nix-store --add-fixed sha256 dir
+exit 1
+--- old nix-store --add-fixed sha3 f1
+exit 1
+--- old nix-store --add-fixed sha256
+--- old nix-store --add-fixed md5 nope
+exit 1
+--- old nix-store --print-fixed-path sha256 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53 f1
+/nix/store/gvy0lrlwbvhdhisphsgxnhcrj61k9ldc-f1
+--- old nix-store --print-fixed-path --recursive sha256 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53 f1
+/nix/store/a4y21qikyf18adjkhqlr3z1jk0w3imgy-f1
+--- old nix-store --print-fixed-path sha256 sha256-Q0copBCnj1b8G1iZw1k0NuYasMcx6QctleltspAgXlM= f1
+/nix/store/gvy0lrlwbvhdhisphsgxnhcrj61k9ldc-f1
+--- old nix-store --print-fixed-path sha1 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53 f1
+exit 1
+--- old nix-store --print-fixed-path sha256 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+exit 1
+--- old nix-store --print-fixed-path sha256 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53 a b
+exit 1
+--- old nix-store --print-fixed-path --recursive md5 b41dfebecda0ab346c92c84234239fe4 x
+/nix/store/l6zvxcbgc9x5wfi1f950pjylk1zjrxxl-x
+=== databases
+--- old nix-store --dump-db /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+9276fd53b49dcbf6168f8823aef1487af2ee4e2304b7ee6412dba79982b90a86
+120
+/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv
+0
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+dac7784b39349a95d9e5def436129e511f53c8a7e9787dd40fa3a0018dcb687b
+168
+/nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+1
+/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+/nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+571540ea0579dfc7e2811cadbde19474c48a766a2285ed222797a35836256c81
+688
+
+2
+/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv
+/nix/store/ii0xhbbd9b353v35pw5as2apw5nv4spj-b-1.0.drv
+1
+--- old nix-store --register-validity
+exit 1
+--- old nix-store --register-validity
+--- old nix-store --dump-db /nix/store/11111111111111111111111111111111-new
+/nix/store/11111111111111111111111111111111-new
+10551daed7fa467d0b58826e7eb9a0f2af7d693de319f2ef775fffcda244b9f6
+120
+
+0
+444 1
+--- old nix-store --register-validity
+--- old nix-store -q --references /nix/store/11111111111111111111111111111111-new
+--- old nix-store --register-validity --reregister
+--- old nix-store -q --references /nix/store/11111111111111111111111111111111-new
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+--- old nix-store -q --deriver /nix/store/11111111111111111111111111111111-new
+unknown-deriver
+--- old nix-store --register-validity --reregister --hash-given
+--- old nix-store --dump-db /nix/store/11111111111111111111111111111111-new
+/nix/store/11111111111111111111111111111111-new
+434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+77
+
+3
+/nix/store/11111111111111111111111111111111-new
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+--- old nix-store --load-db
+--- old nix-store --dump-db /nix/store/11111111111111111111111111111111-new
+/nix/store/11111111111111111111111111111111-new
+434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+78
+
+3
+/nix/store/11111111111111111111111111111111-new
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+--- old nix-store --register-validity --reregister
+--- old nix-store --register-validity --reregister
+exit 1
+--- old nix-store --register-validity --reregister
+exit 1
+--- old nix-store --register-validity --reregister
+exit 1
+--- old nix-store --register-validity --reregister
+exit 1
+--- old nix-store --load-db
+exit 1
+=== verify
+--- old nix-store --verify-path /nix/store/11111111111111111111111111111111-new
+exit 1
+said: was modified
+--- old nix-store --verify-path /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-store --verify-path
+--- old nix-store --verify-path nope
+exit 1
+--- old nix-store --repair-path /nix/store/11111111111111111111111111111111-new
+exit 1
+--- old nix-store --delete /nix/store/11111111111111111111111111111111-new
+1 store paths deleted, 0.0 KiB freed
+--- old nix-store --verify
+--- old nix-store --verify --check-contents
+--- old nix-store --verify /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+exit 1
+--- old nix-store --verify-path /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+exit 1
+said: was modified
+--- old nix-store --verify
+--- old nix-store --verify --check-contents
+exit 1
+said: has changed
+--- old nix-store -r /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+--- old nix-store --repair-path /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+--- old nix-store --verify-path /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+a
+--- old nix-store --verify --check-contents --repair
+--- old nix-store --verify-path /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+c /nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+--- old nix-store -r --repair /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-store --verify-path /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-build b.nix -A c --no-out-link --repair
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-store --verify-path /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-store --verify
+--- old nix-store --check-validity /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+exit 1
+said: is not valid
+--- old nix-store --verify
+exit 1
+--- old nix-store --verify --repair
+a
+--- old nix-store --optimise x
+exit 1
+=== keys
+--- old nix-store --generate-binary-cache-key k-1 sec pub
+600 92 sec
+644 48 pub
+k-1
+k-1
+--- old nix-store --generate-binary-cache-key k sec
+exit 1
+signed
+=== nix-prefetch-url -A, mirror://
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np -A a pf.nix
+0lsy428b4vg9jlnhgs9iqyq1mrin6icw76aq3gy5d3x722j2his3
+/nix/store/gvy0lrlwbvhdhisphsgxnhcrj61k9ldc-f1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np -A a pf.nix 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+0lsy428b4vg9jlnhgs9iqyq1mrin6icw76aq3gy5d3x722j2his3
+/nix/store/gvy0lrlwbvhdhisphsgxnhcrj61k9ldc-f1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np -A a pf.nix --argstr y five
+01iab3ndjb76glm8j82l4klqdl32g1n6app72pnng38w471c5dgh
+/nix/store/hn11wlk5zb59ky6h7pxzgv05iar62rva-five
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np -A a pf.nix --name nn
+0lsy428b4vg9jlnhgs9iqyq1mrin6icw76aq3gy5d3x722j2his3
+/nix/store/2jc792ccb51gkdzqx6k8632xkslxi3w0-nn
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np -A b pf.nix
+0cmkg61zjlmbs1skx0b5b8739gp7g4i8wnv04dbkd8w2nz0y1fsq
+/nix/store/sdykbazswp0qfbq18904nmarq9xbnf4x-dir.tar
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np -A none pf.nix
+exit 1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np -A no pf.nix
+exit 1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np -A zz pf.nix
+exit 1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np -A a
+exit 1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np mirror://m/f1
+0lsy428b4vg9jlnhgs9iqyq1mrin6icw76aq3gy5d3x722j2his3
+/nix/store/gvy0lrlwbvhdhisphsgxnhcrj61k9ldc-f1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np mirror://m/f1 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+0lsy428b4vg9jlnhgs9iqyq1mrin6icw76aq3gy5d3x722j2his3
+/nix/store/gvy0lrlwbvhdhisphsgxnhcrj61k9ldc-f1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np mirror://zz/f1
+exit 1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np mirror://m
+exit 1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np mirror://none/f1
+exit 1
+--- old nix-prefetch-url --print-path -I nixpkgs=D/np mirror://m/nope
+exit 1
+=== Git's hashes
+--- nix hash path --mode git --algo sha1 f1
+sha1-2V860U3uYzp1jS4zEVHpUN0T5O0=
+--- nix hash path --mode git --algo sha1 g
+sha1-/iwicE5grkoBUe1rW4DV0AfsJ/w=
+--- nix hash path --mode git --algo sha1 g/run
+sha1-chiv536b80+GOQVJ8wCDCeMd2aY=
+--- nix hash path --mode git --algo sha1 g/link
+sha1-5SJNUz7yewASJIWamzZpaEan5/4=
+--- nix hash path --mode git --algo sha1 g/empty
+sha1-S4JdxkLLbrmgYOVL+NaSiPvuSQQ=
+--- nix hash path --mode git g
+sha256-/uRAeJLBrcr5YkrGppOdrUa943NN0yIGOUEnEx0swLw=
+--- nix hash path --mode git --algo sha1 --base16 g
+fe2c22704e60ae4a0151ed6b5b80d5d007ec27fc
+--- nix hash path --mode flat --algo sha1 f1
+sha1-f+cIIOCKGqwO8iTZxmq2aDHMSrE=
+--- nix hash path --mode nar f1
+sha256-HiT4BBF+4J/jUfTDoObCA/+6FONPFO70nblRhbAcci4=
+--- nix hash path --mode x f1
+exit 1
+--- nix hash path --mode git f1 --option experimental-features nix-command
+exit 1
+--- nix store add --mode git --hash-algo sha1 g
+/nix/store/93h75krd8w20cq17q8zlj62lhb729qb6-g
+--- nix store add --mode git g
+/nix/store/4mgy36326m12m0gnax4yyfxqrx2h24xr-g
+--- nix store add --mode git --hash-algo md5 f1
+exit 1
+--- nix store add --mode git --hash-algo sha1 -n x --dry-run f1
+/nix/store/9y3f236a5id7lxkj4d8480dm8f8m1gak-x
+--- nix store add --mode git f1 --option experimental-features nix-command
+exit 1
+"ca":"fixed:git:sha1:zhkyq1yhsn05nszda40lmbk09rq24b7y"
+--- old nix-store --verify-path /nix/store/93h75krd8w20cq17q8zlj62lhb729qb6-g
+3927766709 2048
+--- old nix-build --no-out-link -E derivation { name = "g1"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo content > $out" ]; outputHashMode = "git"; outputHash = "sha1-2V860U3uYzp1jS4zEVHpUN0T5O0="; }
+/nix/store/73k4dphqwpg3ax54gj6x21r4l3mjy3ca-g1
+--- old nix-build --no-out-link -E derivation { name = "g2"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo content > $out" ]; outputHashMode = "git"; outputHashAlgo = "sha1"; outputHash = "2V860U3uYzp1jS4zEVHpUN0T5O0="; }
+/nix/store/vszdf8zzbz6iic8x2k067vc8g0d7szy2-g2
+--- old nix-build --no-out-link -E derivation { name = "g1"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo content > $out" ]; outputHashMode = "foo"; outputHash = "sha1-2V860U3uYzp1jS4zEVHpUN0T5O0="; }
+exit 1
+--- old nix-build --no-out-link -E derivation { name = "g3"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo content > $out" ]; outputHashMode = "git"; outputHash = "sha1-/iwicE5grkoBUe1rW4DV0AfsJ/w="; }
+exit 102
+said: hash mismatch
+--- old nix-build --no-out-link -E derivation { name = "g4"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo content > $out" ]; outputHashMode = "git"; outputHashAlgo = "md5"; outputHash = "b41dfebecda0ab346c92c84234239fe4"; }
+exit 1
+--- old nix-instantiate -E derivation { name = "g1"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo content > $out" ]; outputHashMode = "git"; outputHash = "sha1-2V860U3uYzp1jS4zEVHpUN0T5O0="; } --option experimental-features 
+exit 1
+{"derivations":{"znlb1jgg0wbgx22m53rchir33hiasjls-g1.drv":{"args":["-c","echocontent>$out"],"builder":"/bin/sh","env":{"builder":"/bin/sh","name":"g1","out":"/nix/store/73k4dphqwpg3ax54gj6x21r4l3mjy3ca-g1","outputHash":"sha1-2V860U3uYzp1jS4zEVHpUN0T5O0=","outputHashMode":"git","system":"x86_64-linux"},"inputs":{"drvs":{},"srcs":[]},"name":"g1","outputs":{"out":{"hash":"sha1-2V860U3uYzp1jS4zEVHpUN0T5O0=","method":"git"}},"system":"x86_64-linux","version":4}},"version":4}
+=== nix-copy-closure
+--- old nix-copy-closure host /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- at far --check-validity /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c /nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev /nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+--- at far --verify-path /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-copy-closure --to host --include-outputs /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+--- at far -q --include-outputs --requisites /nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv
+/nix/store/ii0xhbbd9b353v35pw5as2apw5nv4spj-b-1.0.drv
+/nix/store/656lhsfi9is7mvbsy19z619vh64r57sn-c.drv
+/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a
+/nix/store/zaxdczpqasv7piywjmwp5k4vx78iacx4-b-1.0-dev
+/nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+--- old nix-copy-closure --to --gzip host /nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+--- at far -q --size /nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+304
+--- old nix-copy-closure --from host /nix/store/gqvaaanrn37jchnw1kzrjvjcqfmwg8v8-b.nix
+--- old nix-store -q --size /nix/store/gqvaaanrn37jchnw1kzrjvjcqfmwg8v8-b.nix
+608
+--- old nix-copy-closure --from host /nix/store/00000000000000000000000000000000-x
+exit 1
+--- old nix-copy-closure
+exit 1
+--- old nix-copy-closure ssh://host /nix/store/6l7yjgwd33fmd033fh683zp0f88cgv9q-c
+exit 1
+--- old nix-copy-closure away /nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+exit 1
+--- old nix-copy-closure host /nix/store/00000000000000000000000000000000-x
+exit 1
+--- old nix-copy-closure host
+--- old nix-copy-closure --to host -s /nix/store/1q4mya52w9bj1n9lk4bfjxwzz6mzld79-top
+--- old nix-copy-closure host c2
+=== nix-hash
+--- old nix-hash f1
+b41dfebecda0ab346c92c84234239fe4
+--- old nix-hash f1 dir
+b41dfebecda0ab346c92c84234239fe4
+3bc40f1c381e61397c9c98c30ee8bbde
+--- old nix-hash --flat f1
+f75b8179e4bbe7e2b4a074dcef62de95
+--- old nix-hash --type sha256 dir
+58bbe0c1b782a3365723605b8e2279e7be340e5a65813e75d0ab52f98379b332
+--- old nix-hash --type sha256 --base32 dir
+0cmkg61zjlmbs1skx0b5b8739gp7g4i8wnv04dbkd8w2nz0y1fsq
+--- old nix-hash --type sha512 --base64 --flat f1
+kO7Pez256jjdoCB1WyhAXFJnyIZedr2YR/Ty+Mlafr++HiyBq5dmVzU1OJJkF47abKlRKHRxhAEVvUA2aKTsNw==
+--- old nix-hash --type sha1 --sri f1
+sha1-3v/VVEvbqPt4Y00LaM3ao5x2+8s=
+--- old nix-hash --type sha256 --truncate f1
+513016f08cc7b11a534d86eda0e6c203ffba14e3
+--- old nix-hash --type sha512 --truncate --base32 f1
+q9h2qmriws0wxrp9c5s2igxvpm39j89z
+--- old nix-hash --type sha1 --truncate f1
+deffd5544bdba8fb78634d0b68cddaa39c76fbcb
+--- old nix-hash --flat dir
+exit 1
+--- old nix-hash nope
+exit 1
+--- old nix-hash --type sha3 f1
+exit 1
+--- old nix-hash --bogus f1
+exit 1
+--- old nix-hash
+--- old nix-hash --type sha256 --to-base16 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+--- old nix-hash --to-base16 sha256-Q0copBCnj1b8G1iZw1k0NuYasMcx6QctleltspAgXlM=
+434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+--- old nix-hash --type sha256 --to-base32 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+0lsy428b4vg9jlnhgs9iqyq1mrin6icw76aq3gy5d3x722j2his3
+--- old nix-hash --to-base32 sha256-Q0copBCnj1b8G1iZw1k0NuYasMcx6QctleltspAgXlM=
+0lsy428b4vg9jlnhgs9iqyq1mrin6icw76aq3gy5d3x722j2his3
+--- old nix-hash --type sha256 --to-base64 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+Q0copBCnj1b8G1iZw1k0NuYasMcx6QctleltspAgXlM=
+--- old nix-hash --to-base64 sha256-Q0copBCnj1b8G1iZw1k0NuYasMcx6QctleltspAgXlM=
+Q0copBCnj1b8G1iZw1k0NuYasMcx6QctleltspAgXlM=
+--- old nix-hash --type sha256 --to-sri 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+sha256-Q0copBCnj1b8G1iZw1k0NuYasMcx6QctleltspAgXlM=
+--- old nix-hash --to-sri sha256-Q0copBCnj1b8G1iZw1k0NuYasMcx6QctleltspAgXlM=
+sha256-Q0copBCnj1b8G1iZw1k0NuYasMcx6QctleltspAgXlM=
+--- old nix-hash --to-base32 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+exit 1
+--- old nix-hash --to-base16 --type sha1 434728a410a78f56fc1b5899c3593436e61ab0c731e9072d95e96db290205e53
+exit 1
+--- old nix-hash --to-sri --type md5 zz
+exit 1
+=== nix-instantiate --parse
+--- old nix-instantiate --parse -E f a b (g c) d
+exit 1
+--- old nix-instantiate --parse -E a |> f x
+exit 1
+--- old nix-instantiate --parse -E { a, b ? 1, ... }@c: y: a + b * 2 - 3 / 4
+({ a, b ? 1, ... } @ c: (y: (__sub (a + (__mul b 2)) (__div 3 4))))
+--- old nix-instantiate --parse -E f: a: b: c: d: { }: { ... }: d@{ x }: -x
+(f: (a: (b: (c: (d: ({  }: ({ ... }: ({ x } @ d: (__sub 0 x)))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: f a b (g c) d
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: (f a b (g c) d))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: { a, b ? 1, ... }@c: y: a + b * 2 - 3 / 4
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: ({ a, b ? 1, ... } @ c: (y: (__sub (a + (__mul b 2)) (__div 3 4)))))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: { }: { ... }: d@{ x }: -x
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: ({  }: ({ ... }: ({ x } @ d: (__sub 0 x)))))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: with x; assert a; if !a -> b || c && d == e != f then 1.5 else 1.0e10
+exit 1
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: with x; assert a; if !a -> b || c && d == e then 1.5 else 1.0e10
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: (with x; assert a; (if ((! a) -> (b || (c && (d == e)))) then 1.5 else 1e+10)))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: rec { inherit c b; inherit (q) n m; a.b.c = 1; a.b.d = "x"; "b c" = 2; "if" = 3; "${x}y" = 4; ${z} = 5; a-b = 6; or = 7; }
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: rec { inherit b c; inherit (q) m n; a = { b = { c = 1; d = "x"; }; }; a-b = 6; "b c" = 2; "if" = 3; or = 7; "${(x + "y")}" = 4; "${z}" = 5; })))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: let b = 1; a = b; inherit (a) x; in [ a (f b) [ ] { } "s" ]
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: (let inherit (a) x; a = b; b = 1; in [ (a) ((f b)) ([ ]) ({ }) ("s") ]))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: let { a = 1; body = a; }
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: (rec { a = 1; body = a; }).body)))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: a.b."c d".${e} or f a.b ? c.d
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: ((((a).b."c d"."${e}" or (f) (a).b)) ? c.d))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: "a\n\t\"\\ \${x} $ ${a}b${"c"}"
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: ("a\n\t\"\\ \${x} $ " + a + "b" + "c"))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: "${a}"
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: (a))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: a < b
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: (__lessThan a b))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: [ (a <= b) (a > b) (a >= b) (a // b // c) (a ++ b ++ c) ]
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: [ ((! (__lessThan b a))) ((__lessThan b a)) ((! (__lessThan a b))) ((a // (b // c))) ((a ++ (b ++ c))) ])))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: /a/b + ./x
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: (/a/b + D/x))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: ./a/${b}/c
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: (D/a/ + b + "/c"))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: <a/b>
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: (__findFile __nixPath "a/b"))))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: https://example.org/x
+(a: (b: (c: (d: (e: (f: (g: (q: (x: (y: (z: "https://example.org/x")))))))))))
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: nope
+exit 1
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: 1 +
+exit 1
+--- old nix-instantiate --parse -E a: b: c: d: e: f: g: q: x: y: z: { a = 1; a = 2; }
+exit 1
+--- old nix-instantiate --parse b.nix p.nix
+(let mk = (name: (attrs: (derivation ({ inherit name; args = [ ("-c") ("for o in $outputs; do eval echo \"$name $dep\" \">\\$$o\"; done") ]; builder = "/bin/sh"; outputs = [ ("out") ]; system = "x86_64-linux"; } // attrs)))); in rec { a = (mk "a" { }); b = (mk "b-1.0" { dep = a; outputs = [ ("out") ("dev") ]; }); c = (mk "c" { dep = (b).dev; q = "it's\n"; two = a; }); l1 = (mk "l1" { }); l2 = (mk "l2" { dep = l1; }); mid = (mk "mid" { dep = (l1 + " " + l2); }); top = (mk "top" { dep = (mid + " " + l2 + " " + l1 + " " + a); }); })
+({ x }: ((x).y + ("two\n  lines " + x + "\n")))
+--- old nix-instantiate --parse -
+({ x }: ((x).y + ("two\n  lines " + x + "\n")))
+--- old nix-instantiate --parse <p/p.nix> -I p=D
+({ x }: ((x).y + ("two\n  lines " + x + "\n")))
+--- old nix-instantiate --parse nope.nix
+exit 1
+=== nix-instantiate --xml
+--- old nix-instantiate --eval --xml x.nix -A i
+<?xml version='1.0' encoding='utf-8'?>
+<expr>
+  <int value="1" />
+</expr>
+--- old nix-instantiate --eval --xml x.nix -A g
+<?xml version='1.0' encoding='utf-8'?>
+<expr>
+  <function column="7" line="2" path="D/x.nix">
+    <attrspat ellipsis="1" name="all">
+      <attr name="a" />
+      <attr name="b" />
+    </attrspat>
+  </function>
+</expr>
+--- old nix-instantiate --eval --xml x.nix -A g --no-location
+<?xml version='1.0' encoding='utf-8'?>
+<expr>
+  <function>
+    <attrspat ellipsis="1" name="all">
+      <attr name="a" />
+      <attr name="b" />
+    </attrspat>
+  </function>
+</expr>
+--- old nix-instantiate --eval --xml x.nix -A lazy
+<?xml version='1.0' encoding='utf-8'?>
+<expr>
+  <int value="2" />
+</expr>
+--- old nix-instantiate --eval --xml -E { a = 1; b = 1 + 1; c = x: { y = x; }; }
+<?xml version='1.0' encoding='utf-8'?>
+<expr>
+  <attrs>
+    <attr column="3" line="1" name="a">
+      <int value="1" />
+    </attr>
+    <attr column="10" line="1" name="b">
+      <unevaluated />
+    </attr>
+    <attr column="21" line="1" name="c">
+      <unevaluated />
+    </attr>
+  </attrs>
+</expr>
+--- old nix-instantiate --eval --xml --strict -E { a = 1; b = [ (1 + 1) ]; c = "x" + "y"; }
+<?xml version='1.0' encoding='utf-8'?>
+<expr>
+  <attrs>
+    <attr column="3" line="1" name="a">
+      <int value="1" />
+    </attr>
+    <attr column="10" line="1" name="b">
+      <list>
+        <int value="2" />
+      </list>
+    </attr>
+    <attr column="27" line="1" name="c">
+      <string value="xy" />
+    </attr>
+  </attrs>
+</expr>
+--- old nix-instantiate --eval --xml --strict --no-location x.nix
+<?xml version='1.0' encoding='utf-8'?>
+<expr>
+  <attrs>
+    <attr name="d">
+      <derivation drvPath="/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv" outPath="/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a">
+        <attr name="all">
+          <list>
+            <derivation drvPath="/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv" outPath="/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a">
+              <repeated />
+            </derivation>
+          </list>
+        </attr>
+        <attr name="args">
+          <list>
+            <string value="-c" />
+            <string value="for o in $outputs; do eval echo &quot;$name $dep&quot; &quot;&gt;\$$o&quot;; done" />
+          </list>
+        </attr>
+        <attr name="builder">
+          <string value="/bin/sh" />
+        </attr>
+        <attr name="drvAttrs">
+          <attrs>
+            <attr name="args">
+              <list>
+                <string value="-c" />
+                <string value="for o in $outputs; do eval echo &quot;$name $dep&quot; &quot;&gt;\$$o&quot;; done" />
+              </list>
+            </attr>
+            <attr name="builder">
+              <string value="/bin/sh" />
+            </attr>
+            <attr name="name">
+              <string value="a" />
+            </attr>
+            <attr name="outputs">
+              <list>
+                <string value="out" />
+              </list>
+            </attr>
+            <attr name="system">
+              <string value="x86_64-linux" />
+            </attr>
+          </attrs>
+        </attr>
+        <attr name="drvPath">
+          <string value="/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv" />
+        </attr>
+        <attr name="name">
+          <string value="a" />
+        </attr>
+        <attr name="out">
+          <derivation drvPath="/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv" outPath="/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a">
+            <repeated />
+          </derivation>
+        </attr>
+        <attr name="outPath">
+          <string value="/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a" />
+        </attr>
+        <attr name="outputName">
+          <string value="out" />
+        </attr>
+        <attr name="outputs">
+          <list>
+            <string value="out" />
+          </list>
+        </attr>
+        <attr name="system">
+          <string value="x86_64-linux" />
+        </attr>
+        <attr name="type">
+          <string value="derivation" />
+        </attr>
+      </derivation>
+    </attr>
+    <attr name="d2">
+      <derivation drvPath="/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv" outPath="/nix/store/9q0a255a4hzmsq5bv26ni2d8bs5730j4-a">
+        <repeated />
+      </derivation>
+    </attr>
+    <attr name="e">
+      <attrs>
+      </attrs>
+    </attr>
+    <attr name="f">
+      <float value="1.5" />
+    </attr>
+    <attr name="g">
+      <function>
+        <attrspat ellipsis="1" name="all">
+          <attr name="a" />
+          <attr name="b" />
+        </attrspat>
+      </function>
+    </attr>
+    <attr name="h">
+      <function>
+        <attrspat>
+          <attr name="z" />
+        </attrspat>
+      </function>
+    </attr>
+    <attr name="i">
+      <int value="1" />
+    </attr>
+    <attr name="id">
+      <function>
+        <varpat name="x" />
+      </function>
+    </attr>
+    <attr name="k">
+      <function>
+        <attrspat ellipsis="1">
+        </attrspat>
+      </function>
+    </attr>
+    <attr name="l">
+      <list>
+        <int value="1" />
+        <int value="2" />
+      </list>
+    </attr>
+    <attr name="lazy">
+      <int value="2" />
+    </attr>
+    <attr name="n">
+      <null />
+    </attr>
+    <attr name="odd name">
+      <list>
+        <attrs>
+        </attrs>
+      </list>
+    </attr>
+    <attr name="p">
+      <path value="/x/y" />
+    </attr>
+    <attr name="prim">
+      <unevaluated />
+    </attr>
+    <attr name="s">
+      <string value="a&lt;b&gt;&amp;&quot;c&quot;&#xA;d" />
+    </attr>
+    <attr name="t">
+      <bool value="true" />
+    </attr>
+  </attrs>
+</expr>
+--- old nix-instantiate --eval --xml --json -E { a = 1; }
+{"a":1}
+--- old nix-instantiate --eval --xml --raw -E "x"
+x
+--- old nix-instantiate --eval --xml -E throw "x"
+exit 1
+--- nix eval --impure --raw --expr builtins.toXML (removeAttrs (import ./x.nix) [ "d" "d2" ])
+<?xml version='1.0' encoding='utf-8'?>
+<expr>
+  <attrs>
+    <attr name="e">
+      <attrs>
+      </attrs>
+    </attr>
+    <attr name="f">
+      <float value="1.5" />
+    </attr>
+    <attr name="g">
+      <function>
+        <attrspat ellipsis="1" name="all">
+          <attr name="a" />
+          <attr name="b" />
+        </attrspat>
+      </function>
+    </attr>
+    <attr name="h">
+      <function>
+        <attrspat>
+          <attr name="z" />
+        </attrspat>
+      </function>
+    </attr>
+    <attr name="i">
+      <int value="1" />
+    </attr>
+    <attr name="id">
+      <function>
+        <varpat name="x" />
+      </function>
+    </attr>
+    <attr name="k">
+      <function>
+        <attrspat ellipsis="1">
+        </attrspat>
+      </function>
+    </attr>
+    <attr name="l">
+      <list>
+        <int value="1" />
+        <int value="2" />
+      </list>
+    </attr>
+    <attr name="lazy">
+      <int value="2" />
+    </attr>
+    <attr name="n">
+      <null />
+    </attr>
+    <attr name="odd name">
+      <list>
+        <attrs>
+        </attrs>
+      </list>
+    </attr>
+    <attr name="p">
+      <path value="/x/y" />
+    </attr>
+    <attr name="prim">
+      <unevaluated />
+    </attr>
+    <attr name="s">
+      <string value="a&lt;b&gt;&amp;&quot;c&quot;&#xA;d" />
+    </attr>
+    <attr name="t">
+      <bool value="true" />
+    </attr>
+  </attrs>
+</expr>
+=== more options
+--- old nix-instantiate --eval -E 1 --timeout 5 --no-sandbox --keep-derivations --max-silent-time 3 --log-format raw
+1
+--- old nix-instantiate --eval -E 1 --timeout
+exit 1
+--- old nix-instantiate --eval --bogus -E 1
+exit 1
+--- old nix-instantiate --dry-run b.nix -A a
+/nix/store/dd3scgv1vr1j61nl9nssqq4iv5nlq72x-a.drv
+--- old nix-instantiate --parse-only -E 1
+1
+--- old nix-instantiate --eval-only -E 1
+1
+--- old nix-instantiate --eval -E { x }: x --arg-from-file x five
+"5\n"
+--- old nix-build --no-out-link -E derivation { name = "t1"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "while :; do :; done" ];  } --timeout 1
+exit 101
+said: timed out after 1 seconds
+--- old nix-build --no-out-link -E derivation { name = "t2"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo a; while :; do :; done" ];  } --max-silent-time 1
+exit 101
+said: timed out after 1 seconds
+--- old nix-build --no-out-link -E derivation { name = "t3"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "while :; do echo 1234567890123456789012345678901234567890; done" ];  } --max-build-log-size 200
+exit 1
+--- old nix-build --no-out-link -E derivation { name = "t4"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "exit 3" ];  }
+exit 100
+--- old nix-build --no-out-link -E derivation { name = "t5"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "read x < /proc/uptime; echo $x > $out" ];  }
+/nix/store/q3yziacck9jh5cma02flwjic3ijs91zg-t5
+--- old nix-build --no-out-link -E derivation { name = "t5"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "read x < /proc/uptime; echo $x > $out" ];  } --check
+exit 104
