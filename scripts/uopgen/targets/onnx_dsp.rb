@@ -745,7 +745,8 @@ module UopGen
             cg, taps = gx.c, 1
           else x = q8.call(xname)
           end
-          wb = -> { C8.pack_weights(weights, n, cg, taps, group, cols) }
+          slide = !CV.plan_of(gx, gy, at, group: group).slide.nil?
+          wb = -> { C8.pack_weights(weights, n, cg, taps, group, cols, slide: slide) }
           kb = C8.pack_tables(cols)
           nm, src, nt = CV.conv(gx, gy, at, group: group, zx: zx, lo: lo, hi: hi)
           hmx_kb = [hmx_kb, CV::VTCM_KB].max
@@ -779,7 +780,8 @@ module UopGen
           br = add_region.call(gy.cb * 128, b + "\0" * (gy.cb * 128 - b.bytesize))
         else
           nm, src, nt = CV.conv(gx, gy, at, group: group, add: !add.nil?, top: top)
-          wr = add_region.call(gy.cb * taps * CV.spans(gx.c, gy.c, group)[1] * CV::TILE, -> { CV.pack_weights(w.call, wshape[0], wshape[1], taps, group) })
+          slide = !CV.plan_of(gx, gy, at, group: group).slide.nil?
+          wr = add_region.call(gy.cb * taps * CV.spans(gx.c, gy.c, group)[1] * CV::TILE, -> { CV.pack_weights(w.call, wshape[0], wshape[1], taps, group, slide: slide) })
           br = add_region.call(gy.cb * 256, CV.pack_biases(b, gy.c))
           hmx_kb = [hmx_kb, CV::VTCM_KB].max
         end

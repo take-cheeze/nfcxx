@@ -43,33 +43,61 @@ module UopGen
       Geom.new(dims[1], dims[2], dims[3], dims[0], q)
     end
 
+    # Another way to cut a map into tiles, for kernels taller than their stride: a tile holds whole output rows (across: tiles a row; or
+    # each: rows a tile, down rows apart, 1 image), so the tile a row lower reads the same operands but for its last sh rows. With the operands
+    # as [across][input row][dx][block], a tile's kernel is a window of them that slides down. It costs the lanes past a row's end.
+    Slide = Struct.new(:across, :down, :each, :sh, :kh, :row) do # row: operand tiles an input row
+      def self.of(x, y, at)
+        return nil unless x.n == 1 && at[:dh] == 1 && at[:kh] > at[:sh]
+
+        each = 1
+        each *= 2 while y.w * each * 2 <= y.tile
+        new((y.w + y.tile - 1) / y.tile, (y.h + each - 1) / each, each, at[:sh], at[:kh], at[:kw] * x.cb)
+      end
+
+      def tiles = across * down
+      def lines(rows) = rows / across * sh + kh - sh # input rows of a step
+    end
+
     # mt tile rows of ka columns, nt output blocks that read kt of them each; rows: tile rows a step, cols: output blocks a step
-    Plan = Struct.new(:mt, :kt, :nt, :ka, :rows, :cols, :q) do
+    Plan = Struct.new(:mt, :kt, :nt, :ka, :rows, :cols, :q, :slide) do
+      def acts = slide ? slide.across * slide.lines(rows) * slide.row : ka * rows
       def blocks = (mt + rows - 1) / rows
       def groups = (nt + cols - 1) / cols
       def steps = blocks * groups
       def slots(n) = n > 1 ? 2 : 1
       def weights = (kt * cols * slots(groups) + (q ? 1 : 0)) / (q ? 2 : 1) # (an int8 weight tile is half a tile)
-      def tiles = ka * rows * slots(blocks) + weights + 2 * rows * cols
+      def tiles = acts * slots(blocks) + weights + 2 * rows * cols
       # microseconds, roughly: a step's operands (the activations' tiles by the threads, the weights by DMA) are made beside the products of
       # the one before and the results of the one before that; the first and the last step wait for theirs
       def cost
-        acts, wts, mul = ka * rows * 0.03, kt * cols * (q ? 0.045 : 0.09), kt * rows * cols * (q ? 0.008 : 0.012)
-        [acts, wts].max + mul + (steps - 1) * [mul, blocks > 1 ? acts / groups : 0, groups > 1 ? wts : 0].max + rows * cols * 0.03 + 1.5 * (steps + 2)
+        made, wts, mul = acts * 0.03, kt * cols * (q ? 0.045 : 0.09), kt * rows * cols * (q ? 0.008 : 0.012)
+        [made, wts].max + mul + (steps - 1) * [mul, blocks > 1 ? made / groups : 0, groups > 1 ? wts : 0].max + rows * cols * 0.03 + 1.5 * (steps + 2)
       end
     end
 
-    def self.plan(mt, kt, nt, ka: kt, q: nil, tiles: VTCM_KB * 1024 / TILE - TABLES)
+    def self.plan(mt, kt, nt, ka: kt, q: nil, slide: nil, tiles: VTCM_KB * 1024 / TILE - TABLES)
       best = nil
       (1..[nt, TABLES * TILE / 512].min).each do |cols| # (two tables of 256 bytes an output block)
-        (1..mt).each do |rows|
-          p = Plan.new(mt, kt, nt, ka, rows, cols, q)
-          break if ka * rows + kt * cols / (q ? 2 : 1) + 2 * rows * cols > tiles
+        (slide ? slide.across : 1).step(mt, slide ? slide.across : 1) do |rows|
+          p = Plan.new(mt, kt, nt, ka, rows, cols, q, slide)
+          break if p.acts + kt * cols / (q ? 2 : 1) + 2 * rows * cols > tiles
 
           best = p if p.tiles <= tiles && (best.nil? || p.cost < best.cost)
         end
       end
-      best or raise Error, "a kernel of #{ka} x 32 inputs does not fit VTCM"
+      raise Error, "a kernel of #{ka} x 32 inputs does not fit VTCM" unless best || slide
+      best
+    end
+
+    # the cheaper of the two ways to cut the map. Its weights are in the order [output block][tap][input block] if it slides
+    def self.plan_of(x, y, at, group: 1)
+      taps = at[:kh] * at[:kw]
+      span = spans(x.c, y.c, group)[1]
+      slide = span == x.cb ? Slide.of(x, y, at) : nil
+      plans = [plan(y.p / y.tile, taps * span, y.cb, ka: taps * x.cb, q: x.q)]
+      plans << plan(slide.tiles, taps * span, y.cb, ka: taps * x.cb, q: x.q, slide: slide) if slide
+      plans.compact.min_by(&:cost)
     end
 
     TYPES = <<~'C'
@@ -88,6 +116,7 @@ module UopGen
       INL V halves(V a, V b) { return Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), a, Q6_V_vror_VR(b, 64)); }
       /* four vectors' first 32 bytes */
       INL V quarters(V a, V b, V c, V d) { const HVX_VectorPred q = Q6_Q_vsetq_R(32); return halves(Q6_V_vmux_QVV(q, a, Q6_V_vror_VR(b, 96)), Q6_V_vmux_QVV(q, c, Q6_V_vror_VR(d, 96))); }
+      void* g_scratch(int core, unsigned bytes); /* VTCM for a thread, or null */
       INL void fetch(const void* p, unsigned width, unsigned rows) { __asm__ volatile("l2fetch(%0, %1)" ::"r"(p), "r"(((unsigned long long)width << 32) | ((unsigned long long)width << 16) | rows)); }
     C
 
@@ -102,7 +131,7 @@ module UopGen
       #define MIN(a, b) ((a) < (b) ? (a) : (b))
       INL int rows_of(int s) { return MIN(ROWS, MT - s / GROUPS * ROWS); }
       INL int cols_of(int s) { return MIN(COLS, NT - s % GROUPS * COLS); }
-      INL unsigned char* slot_a(int s) { return vt + A_AT + (size_t)(BLOCKS > 1 ? s / GROUPS & 1 : 0) * ROWS * KA * 2048; }
+      INL unsigned char* slot_a(int s) { return vt + A_AT + (size_t)(BLOCKS > 1 ? s / GROUPS & 1 : 0) * ACTS * 2048; }
       INL unsigned char* slot_w(int s) { return vt + W_AT + (size_t)(GROUPS > 1 ? s & 1 : 0) * COLS * KT * WT; }
       INL unsigned char* slot_b(int s) { return vt + (GROUPS > 1 ? s & 1 : 0) * COLS * 256; }
       INL unsigned char* slot_o(int s) { return vt + O_AT + (size_t)(s & 1) * ROWS * COLS * 2048; }
@@ -128,11 +157,28 @@ module UopGen
       #define ROWS2(v) Q6_Vh_vshuff_Vh(v)
       #define EVERY2(u, v) Q6_V_lo_W(Q6_W_vshuff_VVR(v, u, -2))
       #endif
+      #if SLIDE
+      #define TILES(s) (ACROSS * (rows_of(s) / ACROSS * SH + KH - SH)) /* the units of a step's operands */
+      /* the operands of input row q of the step whose first output row is s0, in the lanes of the rows' k-th tile */
+      static void prep_a(unsigned char* a, int k, int q, int s0) {
+      #else
+      #define TILES(s) (rows_of(s) * KH)
       /* tile row t of the map, the taps of kernel row dy: into tile row r of the slot */
       static void prep_a(unsigned char* a, int r, int t, int dy) {
+      #endif
         enum { PV = PX / 16 }; /* pixels a vector */
         /* the tile's pixels as pieces of output rows: from, count, the input row's first pixel (-1: outside the map), the first column */
         struct { int i, n, row, ox; } piece[PX + 1]; int pieces = 0;
+        unsigned idle = 0; /* vectors without a pixel */
+        #if SLIDE
+        for (int j = 0; j < EACH; j++) {
+          enum { L = PX / EACH }; /* lanes a row */
+          const int y = s0 * SH + q + j * DOWN * SH - PT, n = MIN(WO - k * PX, L);
+          piece[pieces].i = j * L; piece[pieces].n = n; piece[pieces].ox = k * PX; piece[pieces++].row = y >= 0 && y < HI ? y * WI : -1;
+          if (n < L) { piece[pieces].i = j * L + n; piece[pieces].n = L - n; piece[pieces].ox = 0; piece[pieces++].row = -1; }
+          for (int v = (j * L + n + PV - 1) / PV; v < (j + 1) * L / PV; v++) idle |= 1u << v;
+        }
+        #else
         {
           const int first = t * PX;
           int im = first / (HO * WO), oy = first / WO % HO, ox = first % WO;
@@ -144,11 +190,14 @@ module UopGen
             if (++oy == HO) oy = 0, im++;
           }
         }
+        #endif
         for (int dx = 0; dx < KW; dx++) {
           /* the vectors whose pixels are SW apart in one row, as runs; the others (at an edge, or of two rows) pixel by pixel */
           struct { int i, n, from; } run[PX + 1]; int runs = 0, at[16][PV], odd[16], odds = 0;
-          unsigned done = 0;
+          unsigned done = idle;
+          #if !SLIDE
           if (ALONG) run[0].i = 0, run[0].n = 16, run[0].from = t * PX, runs = 1, done = 0xFFFF; /* (padding for padding) */
+          #endif
           for (int k = 0; k < pieces && SW <= 2 && !ALONG; k++) {
             if (piece[k].row < 0) continue;
             const int i0 = piece[k].i, x0 = piece[k].ox * SW + dx * DW - PL;
@@ -170,14 +219,18 @@ module UopGen
           }
           for (int c = 0; c < CB; c++) {
             const unsigned char* x = in_ + (size_t)c * PI * (2048 / PX);
+            #if SLIDE
+            V* o = (V*)(a + ((((size_t)k * LINES + q) * KW + dx) * CB + c) * 2048);
+            #else
             V* o = (V*)(a + ((size_t)r * KA + c * KH * KW + dy * KW + dx) * 2048);
-            for (int k = 0; k < runs; k++) {
-              const UV* restrict from = (const UV*)(x + run[k].from * (2048 / PX));
-              V* restrict to = o + run[k].i;
-              const int n = run[k].n;
+            #endif
+            for (int j = 0; j < runs; j++) {
+              const UV* restrict from = (const UV*)(x + run[j].from * (2048 / PX));
+              V* restrict to = o + run[j].i;
+              const int n = run[j].n;
               for (int i = 0; i < n; i++) to[i] = SW == 1 ? ROWS2(from[i]) : EVERY2(from[2 * i], from[2 * i + 1]);
             }
-            for (int k = 0; k < odds; k++) o[odd[k]] = pixels(x, at[k]);
+            for (int i = 0; i < odds; i++) o[odd[i]] = pixels(x, at[i]);
           }
         }
       }
@@ -210,35 +263,61 @@ module UopGen
       }
       static void dma_wait(void) { unsigned st; __asm__ volatile("%0 = dmwait" : "=r"(st) :: "memory"); (void)st; }
       /* :dma */
+      /* a vector of results at offset at of the maps */
+      INL V result(V v, size_t at) {
+        #if Q8
+        if (LO > 0 || HI8 < 255) v = Q6_Vub_vmin_VubVub(Q6_Vub_vmax_VubVub(v, Q6_Vb_vsplat_R(LO)), Q6_Vb_vsplat_R(HI8));
+        #else
+        v = Q6_Vh_vdeal_Vh(v);
+        #if ADD
+        v = add_hf(v, *(const UV*)(add_ + at));
+        #endif
+        #if RELU  /* fp16 bits order as 16-bit integers from 0 up, and every negative is below 0 */
+        v = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(v, Q6_V_vzero()), Q6_Vh_vsplat_R(TOP));
+        #endif
+        #endif
+        (void)at;
+        return v;
+      }
+      #if SLIDE
+      /* v's first n < 128 bytes to p, and nothing beside them: another thread may write there */
+      INL void store_part(unsigned char* p, V v, int n) {
+        const int o = (int)((uintptr_t)p & 127);
+        V* to = (V*)(p - o);
+        v = Q6_V_vlalign_VVR(v, v, o);
+        HVX_VectorPred before = Q6_Q_vsetq_R(o); /* (o = 0: none) */
+        if (o + n >= 128) { if (o + n > 128) Q6_vmem_QRIV(Q6_Q_vsetq_R(o + n - 128), to + 1, v); Q6_vmem_QnRIV(before, to, v); }
+        else Q6_vmem_QRIV(Q6_Q_and_QQn(Q6_Q_vsetq_R(o + n), before), to, v);
+      }
+      static void unpack(int s, int n) {
+        enum { PV = PX / 16, L = PX / EACH, B = 2048 / PX };
+        const int s0 = s / GROUPS * (ROWS / ACROSS), nb = s % GROUPS * COLS + n;
+        const V* a = (const V*)(slot_o(s) + (size_t)n * ROWS * 2048);
+        for (int t = 0; t < rows_of(s); t++, a += 16)
+          for (int j = 0; j < EACH; j++) {
+            const int k = t % ACROSS, r = s0 + t / ACROSS + j * DOWN, m = MIN(WO - k * PX, L);
+            if (r >= HO) continue;
+            const V* v = a + j * L / PV;
+            size_t at = ((size_t)nb * PO + r * WO + k * PX) * B;
+            for (int i = 0; i < m / PV; i++, at += 128) *(UV*)(out_ + at) = result(v[i], at);
+            if (m % PV) store_part(out_ + at, result(v[m / PV], at), m % PV * B);
+          }
+      }
+      #else
       static void unpack(int s, int n) {
         const int t0 = s / GROUPS * ROWS, nb = s % GROUPS * COLS + n;
         const size_t at = ((size_t)nb * PO + t0 * PX) * (2048 / PX);
         const V* a = (const V*)(slot_o(s) + (size_t)n * ROWS * 2048);
-        V* y = (V*)(out_ + at);
-        #if ADD
-        const V* e = (const V*)(add_ + at);
-        #endif
-        #if Q8
-        const V least = Q6_Vb_vsplat_R(LO), most = Q6_Vb_vsplat_R(HI8);
-        for (int i = 0; i < rows_of(s) * 16; i++) y[i] = LO > 0 || HI8 < 255 ? Q6_Vub_vmin_VubVub(Q6_Vub_vmax_VubVub(a[i], least), most) : a[i];
-        #else
-        const V zero = Q6_V_vzero(), top = Q6_Vh_vsplat_R(TOP);
-        for (int i = 0; i < rows_of(s) * 16; i++) {
-          V v = Q6_Vh_vdeal_Vh(a[i]);
-          #if ADD
-          v = add_hf(v, e[i]);
-          #endif
-          #if RELU  /* fp16 bits order as 16-bit integers from 0 up, and every negative is below 0 */
-          v = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(v, zero), top);
-          #endif
-          y[i] = v;
-        }
-        (void)zero; (void)top;
-        #endif
+        for (int i = 0; i < rows_of(s) * 16; i++) *(V*)(out_ + at + i * 128) = result(a[i], at + i * 128);
       }
+      #endif
       static void unit(int u) {
         const int s = phase;
+        #if SLIDE
+        if (u < nprep_a) { prep_a(slot_a(s), u % ACROSS, u / ACROSS, s / GROUPS * (ROWS / ACROSS)); return; }
+        #else
         if (u < nprep_a) { prep_a(slot_a(s), u / KH, s / GROUPS * ROWS + u / KH, u % KH); return; }
+        #endif
         u -= nprep_a;
         if (u < nprep_w) { prep_w(slot_w(s) + (size_t)u * KT * WT, slot_b(s) + u * 256, s % GROUPS * COLS + u); return; }
         unpack(s - 2, u - nprep_w);
@@ -269,7 +348,12 @@ module UopGen
             __asm__ volatile("bias = mxmem(%0)" ::"r"(slot_b(s) + n * 256) : "memory");
             #endif
             for (int t = 0; t < rows_of(s); t++) {
-              multiply(slot_a(s) + ((size_t)t * KA + FIRST(s % GROUPS * COLS + n)) * 2048, slot_w(s) + (size_t)n * KT * WT, KT);
+              #if SLIDE
+              const size_t from = ((size_t)(t % ACROSS) * LINES + t / ACROSS * SH) * KW * CB;
+              #else
+              const size_t from = (size_t)t * KA + FIRST(s % GROUPS * COLS + n);
+              #endif
+              multiply(slot_a(s) + from * 2048, slot_w(s) + (size_t)n * KT * WT, KT);
               #if Q8
               __asm__ volatile("mxmem(%0,%1):after:cm:sat.ub = acc" ::"r"(slot_o(s) + ((size_t)n * ROWS + t) * 2048), "r"(0) : "memory");
               #else
@@ -284,7 +368,7 @@ module UopGen
         vt = __hmx_vtcm;
         for (phase = 0; phase < BLOCKS * GROUPS + 2; phase++) {
           const int s = phase, live = s < BLOCKS * GROUPS;
-          nprep_a = live && s % GROUPS == 0 ? rows_of(s) * KH : 0;
+          nprep_a = live && s % GROUPS == 0 ? TILES(s) : 0;
           nprep_w = live && (GROUPS > 1 || s == 0) ? cols_of(s) : 0;
           nunits = nprep_a + nprep_w + (s >= 2 ? cols_of(s - 2) : 0);
           next_unit = 0;
@@ -317,13 +401,15 @@ module UopGen
     def self.conv(x, y, at, group: 1, add: false, top: nil, zx: 0, lo: 0, hi: 255, weights: nil)
       taps = at[:kh] * at[:kw]
       from, span = spans(x.c, y.c, group)
-      pl = plan(y.p / y.tile, taps * span, y.cb, ka: taps * x.cb, q: x.q)
+      pl = plan_of(x, y, at, group: group)
+      sl = pl.slide
       wt = x.q ? 1024 : TILE
-      a, w = TABLES * TILE, pl.ka * pl.rows * pl.slots(pl.blocks) * TILE
+      a, w = TABLES * TILE, pl.acts * pl.slots(pl.blocks) * TILE
       defs = { CB: x.cb, HI: x.h, WI: x.w, PI: x.p, NT: y.cb, HO: y.h, WO: y.w, PO: y.p, IMAGES: x.n, KA: pl.ka, KT: pl.kt, MT: pl.mt, ROWS: pl.rows, COLS: pl.cols,
                BLOCKS: pl.blocks, GROUPS: pl.groups, A_AT: a, W_AT: a + w, O_AT: a + w + pl.weights * TILE, Q8: x.q ? 1 : 0, PX: x.tile, WT: wt, W_DMA: (pl.kt * pl.cols * wt + 65_535) / 65_536, ZX: zx, LO: lo, HI8: hi, WMAP: weights ? 1 : 0, WROWS: x.c,
                ALONG: at.values_at(:kh, :kw, :sh, :sw, :pt, :pl) == [1, 1, 1, 1, 0, 0] && x.p == y.p ? 1 : 0, PAGE: PAGE, ADD: add ? 1 : 0, RELU: top ? 1 : 0, TOP: top || 0, KH: at[:kh], KW: at[:kw], SH: at[:sh], SW: at[:sw], DH: at[:dh],
-               DW: at[:dw], PT: at[:pt], PL: at[:pl] }
+               DW: at[:dw], PT: at[:pt], PL: at[:pl], ACTS: pl.acts, SLIDE: sl ? 1 : 0 }
+      defs.merge!(ACROSS: sl.across, DOWN: sl.down, EACH: sl.each, LINES: sl.lines(pl.rows)) if sl
       raise Error, "#{pl.cols} output blocks a step: too many bias tables" if 2 * pl.cols * 256 > a
 
       sizes = [y.bytes, x.bytes, *(weights ? [weights.bytes] : [pl.kt * pl.nt * wt, pl.nt * 256])] + (add ? [y.bytes] : [])
@@ -341,16 +427,20 @@ module UopGen
       [lohi.map { |lo, _| [lo, (c + 31) / 32 - span].min }, span]
     end
 
-    # [N, C / group, kh, kw] float32 -> the tiles conv() reads: [output block][input block][tap], tile vector i = inputs 2i and 2i + 1
-    def self.pack_weights(data, n, cg, taps, group = 1)
+    # tiles [block][tap] joined, or [tap][block] for a plan that slides
+    def self.in_order(tiles, taps, slide) = slide ? tiles.each_slice(taps).to_a.transpose.join : tiles.join
+
+    # [N, C / group, kh, kw] float32 -> the tiles conv() reads: [output block][input block][tap] (slide: [tap][input block]), tile vector i =
+    # inputs 2i and 2i + 1
+    def self.pack_weights(data, n, cg, taps, group = 1, slide: false)
       bits = f16(data)
       from, span = spans(cg * group, n, group)
       zero = [0].pack("v") * 1024
       out = String.new(capacity: from.size * span * taps * TILE, encoding: Encoding::BINARY)
       from.each_with_index do |b0, nb|
         cols = (nb * 32...[nb * 32 + 32, n].min).map { |j| [j, j / (n / group) * cg] } # an output and its group's first input
-        (b0...b0 + span).each do |b|
-          taps.times do |t|
+        tiles = (b0...b0 + span).flat_map do |b|
+          Array.new(taps) do |t|
             tile = nil
             cols.each do |j, c0|
               ([b * 32, c0].max...[b * 32 + 32, c0 + cg].min).each do |c|
@@ -358,9 +448,10 @@ module UopGen
                 (tile ||= Array.new(1024, 0))[64 * (c % 32 / 2) + c % 2 + 2 * (j % 32)] = v if v != 0
               end
             end
-            out << (tile ? tile.pack("v*") : zero)
+            tile ? tile.pack("v*") : zero
           end
         end
+        out << in_order(tiles, taps, slide)
       end
       out
     end
@@ -441,7 +532,7 @@ module UopGen
 
     def self.hvx(base, defs, more, sizes, types, units, work, body, shares: [], ieee: false)
       t = OPS.threads(units, work)
-      range = t.positive? ? "  const int per = (#{units} + #{t - 1}) / #{t}, lo = core * per, hi = lo + per < #{units} ? lo + per : #{units};\n" : "  const int lo = 0, hi = #{units};\n"
+      range = t.positive? ? "  const int per = (#{units} + #{t - 1}) / #{t}, lo = core * per, hi = lo + per < #{units} ? lo + per : #{units};\n" : "  const int core = 0, lo = 0, hi = #{units}; (void)core;\n"
       finish(base, TYPES + defs.map { |k, v| "#define #{k} #{v}\n" }.join + more, sizes.each_with_index.map { |n, j| param(types[j], n, j) },
              "#{sizes.each_with_index.map { |n, j| "  #{types[j]}* a#{j} = data#{j}_#{n / { "float" => 4, "unsigned char" => 1 }.fetch(types[j])};\n" }.join}#{range}  for (int u = lo; u < hi; u++) {\n#{body}  }\n", t, shares: shares, ieee: ieee)
     end
@@ -598,7 +689,7 @@ const V o = bytes(v);"
       pairs = (at[:kh] + 1) / 2
       sizes = [y.bytes, x.bytes] + (mean ? [] : [y.cb * pairs * at[:kw] * 128, y.cb * 128]) + (add ? [y.bytes] : [])
       # pixels of a row that are read: from PL on the map's, zeros before and after them
-      width = [(y.w + 3) * at[:sw] + (at[:kw] - 1) * at[:dw] + 1, at[:pl] + x.w + 1].max
+      width = [(y.w + 3) * at[:sw] + (at[:kw] - 1) * at[:dw] + 1, at[:pl] + x.w + 1].max # (a pair of pixels past an odd map)
       hvx("nx_px_#{mean ? "avg" : "dw"}_#{x}_k#{at[:kh]}x#{at[:kw]}",
           { HI: x.h, WI: x.w, PI: x.p, IMAGES: x.n, HO: y.h, WO: y.w, PO: y.p, KH: at[:kh], KW: at[:kw], SH: at[:sh], SW: at[:sw], DH: at[:dh], DW: at[:dw],
             PT: at[:pt], PL: at[:pl], PAIRS: pairs, WIDTH: width, Y0: mean == :padded ? -at[:pt] : 0, Y1: x.h + (mean == :padded ? at[:pb] : 0),
@@ -612,16 +703,16 @@ const V o = bytes(v);"
               const unsigned char *x = a1 + ((size_t)cb * PI + (size_t)im * HI * WI) * 64;
               { const int next = (oy + 1) * SH + (KH - 1) * DH - PT; if (next > 0 && next < HI) fetch(x + (size_t)next * WI * 64, WI * 64, SH); }
               const V zero = Q6_V_vzero(), top = Q6_Vh_vsplat_R(#{top || 0});
-              V z[PAIRS][WIDTH];
+              V spill[PAIRS][WIDTH], (*z)[WIDTH] = (V(*)[WIDTH])g_scratch(core, sizeof spill); /* (the L2 was half of the time) */
+              if (!z) z = spill;
               for (int k = 0; k < PAIRS; k++) {
                 const int ya = oy * SH + 2 * k * DH - PT, yb = ya + DH;
                 const int ha = ya >= 0 && ya < HI, hb = 2 * k + 1 < KH && yb >= 0 && yb < HI;
                 const UV *ra = (const UV*)(x + (size_t)(ha ? ya : 0) * WI * 64), *rb = (const UV*)(x + (size_t)(hb ? yb : 0) * WI * 64);
                 for (int i = 0; i < PL; i++) z[k][i] = zero;
-                for (int i = 0; i < WI; i += 2) {
-                  const W2 w = Q6_W_vshuff_VVR(hb ? rb[i / 2] : zero, ha ? ra[i / 2] : zero, -2);
-                  z[k][PL + i] = Q6_V_lo_W(w); if (PL + i + 1 < WIDTH) z[k][PL + i + 1] = Q6_V_hi_W(w);
-                }
+                V* restrict to = z[k] + PL; /* (a loop for each case: a branch a pixel took three times the packets) */
+                #define PAIR(a, b) for (int i = 0; i < (WI + 1) / 2; i++) { const W2 w = Q6_W_vshuff_VVR(b, a, -2); to[2 * i] = Q6_V_lo_W(w); to[2 * i + 1] = Q6_V_hi_W(w); }
+                if (ha && hb) PAIR(ra[i], rb[i]) else if (ha) PAIR(ra[i], zero) else if (hb) PAIR(zero, rb[i]) else PAIR(zero, zero)
                 for (int i = PL + WI; i < WIDTH; i++) z[k][i] = zero;
               }
               #{mean ? "const V one = Q6_Vh_vsplat_R(0x3C00), b = zero; const int across = inside(oy * SH - PT, KH, DH, Y0, Y1);" : "const V *w = (const V*)a2 + cb * PAIRS * KW, b = ((const V*)a3)[cb];"}
@@ -638,12 +729,11 @@ const V o = bytes(v);"
                 #{"#define MEAN(v, k) v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v, share(across * inside((ox + k) * SW - PL, KW, DW, X0, X1))))
                 MEAN(p, 0); MEAN(q, 1); MEAN(r, 2); MEAN(s, 3);" if mean}
                 const size_t at = ((size_t)cb * PO + ((size_t)im * HO + oy) * WO + ox) * 64;
-                V o[2] = {narrow(p, q), narrow(r, s)};
-                for (int i = 0; i < 2 && ox + 2 * i < WO; i++) {
-                  #{"o[i] = add_hf(o[i], ((const UV*)(a4 + at))[i]);" if add}
-                  #{"o[i] = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(o[i], zero), top);" if top}
-                  if (ox + 2 * i + 1 < WO) ((UV*)(a0 + at))[i] = o[i]; else memcpy(a0 + at + i * 128, o + i, 64);
-                }
+                #define END(o, i) do { V e = o; \\
+                  #{"e = add_hf(e, ((const UV*)(a4 + at))[i]);" if add} \\
+                  #{"e = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(e, zero), top);" if top} \\
+                  if (ox + 2 * i + 1 < WO) ((UV*)(a0 + at))[i] = e; else if (ox + 2 * i < WO) memcpy(a0 + at + i * 128, &e, 64); } while (0)
+                END(narrow(p, q), 0); END(narrow(r, s), 1);
               }
               (void)zero; (void)top;
             D
@@ -668,7 +758,8 @@ const V o = bytes(v);"
         const int cb = u / (IMAGES * HO), im = u / HO % IMAGES, oy = u % HO;
         const unsigned char* x = a1 + ((size_t)cb * PI + (size_t)im * HI * WI) * 64;
         const V least = Q6_Vh_vsplat_R(0xFBFF);
-        V rows[(WIDTH + 1) / 2 + 1];
+        V spill[(WIDTH + 1) / 2 + 1], *rows = (V*)g_scratch(core, sizeof spill);
+        if (!rows) rows = spill;
         for (int i = 0; i < (WIDTH + 1) / 2 + 1; i++) rows[i] = least;
         unsigned char* row = (unsigned char*)rows;
         { const int next = (oy + 1) * SH + (KH - 1) * DH - PT - SH + 1; if (oy + 1 < HO && next > 0 && next < HI) fetch(x + (size_t)next * WI * 64, WI * 64, SH); }
@@ -697,22 +788,21 @@ const V o = bytes(v);"
     # the mean over each image's pixels: px16 of one pixel an image
     def self.mean(x)
       y = Geom.new(x.c, 1, 1, x.n)
-      hvx("nx_px_mean_#{x}", { HW: x.h * x.w, PI: x.p, PO: y.p, IMAGES: x.n }, "", [y.bytes, x.bytes], ["unsigned char"] * 2, x.cb * x.n, x.cb * x.p * 32, <<~C)
+      hvx("nx_px_mean_#{x}", { HW: x.h * x.w, PI: x.p, PO: y.p, IMAGES: x.n }, "", [y.bytes, x.bytes], ["unsigned char"] * 2, x.cb * x.n, x.cb * x.p * 32, <<~C, ieee: true)
         const UV* x = (const UV*)(a1 + ((size_t)(u / IMAGES) * PI + (size_t)(u % IMAGES) * HW) * 64);
         const V one = Q6_Vh_vsplat_R(0x3C00);
-        V p = Q6_V_vzero(), q = p;
-        for (int i = 0; i < (HW + 1) / 2; i++) {
-          V v = x[i];
-          if (2 * i + 1 == HW) v = Q6_V_vand_VV(v, low_half());
-          const W2 w = Q6_Wqf32_vmpy_VhfVhf(v, one);
-          p = Q6_Vqf32_vadd_Vqf32Vqf32(p, Q6_V_lo_W(w)); q = Q6_Vqf32_vadd_Vqf32Vqf32(q, Q6_V_hi_W(w));
-        }
+        /* a channel's numbers in two pixels, two pixels on, side by side: a float32 sum a channel */
+        V s0 = Q6_V_vzero(), s1 = s0, s2 = s0, s3 = s0;
+        #define SUM(s, t, a, b) { const W2 w = Q6_W_vshuff_VVR(b, a, -2); s = Q6_Vsf_vdmpyacc_VsfVhfVhf(s, Q6_V_lo_W(w), one); t = Q6_Vsf_vdmpyacc_VsfVhfVhf(t, Q6_V_hi_W(w), one); }
+        const int n = HW / 2;
+        int i = 0;
+        for (; i + 3 < n; i += 4) { SUM(s0, s1, x[i], x[i + 1]) SUM(s2, s3, x[i + 2], x[i + 3]) }
+        for (; i < n; i++) SUM(s0, s1, x[i], Q6_V_vzero())
+        if (HW % 2) SUM(s0, s1, Q6_V_vand_VV(x[n], low_half()), Q6_V_vzero())
         union { float f; int i; } c = {#{OPS.fmt(1.0 / (x.h * x.w))}};
         const V k = Q6_V_vsplat_R(c.i);
-        /* lanes 0 .. 15 are the first pixel's channels, 16 .. 31 the second's */
-        p = Q6_Vqf32_vadd_Vqf32Vqf32(p, Q6_V_vror_VR(p, 64)); q = Q6_Vqf32_vadd_Vqf32Vqf32(q, Q6_V_vror_VR(q, 64));
-        p = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(p), k); q = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(q), k);
-        const V o = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q, p));
+        const V p = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_VsfVsf(s0, s1), Q6_Vqf32_vadd_VsfVsf(s2, s3)); /* channel i in lane i */
+        const V o = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_V_vzero(), Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(p), k))));
         memcpy(a0 + ((size_t)(u / IMAGES) * PO + u % IMAGES) * 64, &o, 64);
       C
     end

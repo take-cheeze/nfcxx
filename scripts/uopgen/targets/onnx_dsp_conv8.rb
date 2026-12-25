@@ -39,23 +39,24 @@ module UopGen
     end
 
     # [output block][input block][tap] tiles of 1024 bytes: byte 128 (i / 4) + 4 o + i % 4 is input lane i of output lane o
-    def self.pack_weights(w, n, cg, taps, group, cols)
+    def self.pack_weights(w, n, cg, taps, group, cols, slide: false)
       from, span = CV.spans(cg * group, n, group)
       zero = "\0".b * 1024
       out = String.new(capacity: from.size * span * taps * 1024, encoding: Encoding::BINARY)
       from.each_with_index do |b0, nb|
         outs = (nb * 32...[nb * 32 + 32, n].min).reject { |j| cols[j].constant }.map { |j| [j, j / (n / group) * cg] }
-        (b0...b0 + span).each do |b|
-          taps.times do |t|
+        tiles = (b0...b0 + span).flat_map do |b|
+          Array.new(taps) do |t|
             tile = nil
             outs.each do |j, c0|
               ([b * 32, c0].max...[b * 32 + 32, c0 + cg].min).each do |c|
                 (tile ||= Array.new(1024, 0))[128 * (c % 32 / 4) + c % 4 + 4 * (j % 32)] = w[(j * cg + c - c0) * taps + t]
               end
             end
-            out << (tile ? tile.pack("c*") : zero)
+            tile ? tile.pack("c*") : zero
           end
         end
+        out << CV.in_order(tiles, taps, slide)
       end
       out
     end
@@ -152,41 +153,39 @@ module UopGen
       C
     end
 
-    WINDOW = <<~'C'
-      static const unsigned char none[WI * 32 + 384] __attribute__((aligned(128))) = {[0 ... WI * 32 + 383] = ZX};
-      INL V pixel(const unsigned char* r, int x) { return x < 0 || x >= WI ? Q6_Vb_vsplat_R(ZX) : *(const UV*)(r + x * 32); }
-      INL int floor_div(int a, int b) { return a >= 0 ? a / b : -((b - 1 - a) / b); }
-      /* the pixels x, x + SW, .. of a row, four of them; in: all inside it */
-      INL V four(const unsigned char* r, int x, int in) {
-        if (in && SW == 1) return *(const UV*)(r + x * 32);
-        if (in && SW == 2) return Q6_V_lo_W(Q6_W_vdeal_VVR(*(const UV*)(r + x * 32 + 128), *(const UV*)(r + x * 32), -32));
-        return quarters(pixel(r, x), pixel(r, x + SW), pixel(r, x + 2 * SW), pixel(r, x + 3 * SW));
-      }
-    C
-    ROWS = <<~'C'
-      const int cb = u / (IMAGES * HO), im = u / HO % IMAGES, oy = u % HO;
-      const unsigned char *x = a1 + ((size_t)cb * PI + (size_t)im * HI * WI) * 32, *r[KH];
-      for (int dy = 0; dy < KH; dy++) { const int iy = oy * SH + dy * DH - PT; r[dy] = iy < 0 || iy >= HI ? none : x + (size_t)iy * WI * 32; }
-      { const int next = (oy + 1) * SH + (KH - 1) * DH - PT; if (next > 0 && next < HI) fetch(x + (size_t)next * WI * 32, WI * 32, 1); }
-      unsigned char* y = a0 + ((size_t)cb * PO + ((size_t)im * HO + oy) * WO) * 32;
-      /* pixels first .. last take every tap from inside the row */
-      const int first = (PL + SW - 1) / SW, last = floor_div(WI - 1 + PL - (KW - 1) * DW, SW);
-    C
-
     def self.window(x, y, at, zx)
       { HI: x.h, WI: x.w, PI: x.p, IMAGES: x.n, HO: y.h, WO: y.w, PO: y.p, KH: at[:kh], KW: at[:kw], SH: at[:sh], SW: at[:sw], DH: at[:dh], DW: at[:dw],
         PT: at[:pt], PL: at[:pl], ZX: zx }
     end
 
-    # the largest of a window's pixels; those outside are 0, the least
+    # the largest of a window's pixels; those outside are 0, the least. The rows' maximum first (rows: pixel -PL on), then along the row
     def self.max_pool(x, y, at)
-      CV.hvx("nx_q8_max_#{x}", window(x, y, at, 0), WINDOW, [y.bytes, x.bytes], ["unsigned char"] * 2, y.cb * y.n * y.h, y.cb * y.pixels * at[:kh] * at[:kw] * 16, <<~C)
-        #{ROWS}
-        for (int ox = 0; ox < WO; ox += 4) {
-          V m = Q6_V_vzero();
-          for (int dy = 0; dy < KH; dy++) for (int dx = 0; dx < KW; dx++)
-            m = Q6_Vub_vmax_VubVub(m, four(r[dy], ox * SW + dx * DW - PL, ox >= first && ox + 3 <= last));
-          if (ox + 3 < WO) *(UV*)(y + ox * 32) = m; else memcpy(y + ox * 32, &m, (WO - ox) * 32);
+      width = [(y.w + 3) * at[:sw] + (at[:kw] - 1) * at[:dw] + 4, at[:pl] + x.w + 4].max
+      CV.hvx("nx_q8_max_#{x}", window(x, y, at, 0).merge(WIDTH: width), "", [y.bytes, x.bytes], ["unsigned char"] * 2, y.cb * y.n * y.h, y.cb * y.pixels * at[:kh] * at[:kw] * 16, <<~'C')
+        const int cb = u / (IMAGES * HO), im = u / HO % IMAGES, oy = u % HO;
+        const unsigned char* x = a1 + ((size_t)cb * PI + (size_t)im * HI * WI) * 32;
+        { const int next = (oy + 1) * SH + (KH - 1) * DH - PT - SH + 1; if (oy + 1 < HO && next > 0 && next < HI) fetch(x + (size_t)next * WI * 32, WI * 32, SH); }
+        V spill[(WIDTH + 3) / 4 + 1], *rows = (V*)g_scratch(core, sizeof spill);
+        if (!rows) rows = spill;
+        for (int i = 0; i < (WIDTH + 3) / 4 + 1; i++) rows[i] = Q6_V_vzero();
+        unsigned char* row = (unsigned char*)rows;
+        for (int dy = 0; dy < KH; dy++) {
+          const int iy = oy * SH + dy * DH - PT;
+          if (iy < 0 || iy >= HI) continue;
+          const UV* r = (const UV*)(x + (size_t)iy * WI * 32);
+          UV* to = (UV*)(row + PL * 32);
+          for (int i = 0; i < WI / 4; i++) to[i] = Q6_Vub_vmax_VubVub(to[i], r[i]);
+          if (WI % 4) to[WI / 4] = Q6_Vub_vmax_VubVub(to[WI / 4], Q6_V_vand_QR(Q6_Q_vsetq_R(WI % 4 * 32), -1) & r[WI / 4]);
+        }
+        unsigned char* y = a0 + ((size_t)cb * PO + ((size_t)im * HO + oy) * WO) * 32;
+        for (int ox = 0; ox < WO; ox += 4) { /* m: a pixel's window beside its right neighbours', n: 4 pixels on, or t: a pixel a vector */
+          const unsigned char* at = row + ox * SW * 32;
+          V o;
+          #define ALONG(at) ({ V m = *(const UV*)(at); for (int dx = 1; dx < KW; dx++) m = Q6_Vub_vmax_VubVub(m, *(const UV*)((at) + dx * DW * 32)); m; })
+          if (SW == 1) o = ALONG(at);
+          else if (SW == 2) { const V m = ALONG(at), n = ALONG(at + 128); o = Q6_V_lo_W(Q6_W_vdeal_VVR(n, m, -32)); }
+          else o = quarters(ALONG(at), ALONG(at + SW * 32), ALONG(at + 2 * SW * 32), ALONG(at + 3 * SW * 32));
+          if (ox + 3 < WO) *(UV*)(y + ox * 32) = o; else memcpy(y + ox * 32, &o, (WO - ox) * 32);
         }
       C
     end
@@ -204,18 +203,23 @@ module UopGen
         { const int next = (oy + 1) * SH + (KH - 1) * DH - PT; if (next > 0 && next < HI) fetch(x + (size_t)next * WI * 32, WI * 32, SH); }
         unsigned char* y = a0 + ((size_t)cb * PO + ((size_t)im * HO + oy) * WO) * 32;
         const V none = Q6_Vb_vsplat_R(ZX);
-        V z[QUADS][WIDTH];
+        V spill[QUADS][WIDTH], (*z)[WIDTH] = (V(*)[WIDTH])g_scratch(core, sizeof spill);
+        if (!z) z = spill;
         for (int g = 0; g < QUADS; g++) {
           const UV* r[4]; int in[4];
           for (int k = 0; k < 4; k++) { const int iy = oy * SH + (4 * g + k) * DH - PT; in[k] = 4 * g + k < KH && iy >= 0 && iy < HI; r[k] = (const UV*)(x + (size_t)(in[k] ? iy : 0) * WI * 32); }
           for (int i = 0; i < PL; i++) z[g][i] = none;
-          for (int i = 0; i < WI; i += 4) {
-            const V p = in[0] ? r[0][i / 4] : none, q = in[1] ? r[1][i / 4] : none, s = in[2] ? r[2][i / 4] : none, t = in[3] ? r[3][i / 4] : none;
-            const W2 a = Q6_W_vshuff_VVR(q, p, -1), b = Q6_W_vshuff_VVR(t, s, -1);
-            const W2 c = Q6_W_vshuff_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -2), d = Q6_W_vshuff_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -2);
-            V* to = z[g] + PL + i;
-            to[0] = Q6_V_lo_W(c); to[1] = Q6_V_hi_W(c); to[2] = Q6_V_lo_W(d); to[3] = Q6_V_hi_W(d);
-          }
+          V* restrict to = z[g] + PL;
+          #define FOUR(p, q, s, t) for (int i = 0; i < (WI + 3) / 4; i++) { \\
+            const W2 a = Q6_W_vshuff_VVR(q, p, -1), b = Q6_W_vshuff_VVR(t, s, -1); \\
+            const W2 c = Q6_W_vshuff_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -2), d = Q6_W_vshuff_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -2); \\
+            to[4 * i] = Q6_V_lo_W(c); to[4 * i + 1] = Q6_V_hi_W(c); to[4 * i + 2] = Q6_V_lo_W(d); to[4 * i + 3] = Q6_V_hi_W(d); }
+          /* the cases of most rows without a branch a pixel */
+          const UV *r0 = r[0], *r1 = r[1], *r2 = r[2], *r3 = r[3];
+          if (in[0] && in[1] && in[2] && in[3]) FOUR(r0[i], r1[i], r2[i], r3[i])
+          else if (in[0] && in[1] && in[2]) FOUR(r0[i], r1[i], r2[i], none)
+          else if (in[0] && !in[1]) FOUR(r0[i], none, none, none)
+          else FOUR((in[0] ? r0[i] : none), (in[1] ? r1[i] : none), (in[2] ? r2[i] : none), (in[3] ? r3[i] : none))
           for (int i = PL + WI; i < WIDTH; i++) z[g][i] = none;
         }
         const V *w = (const V*)a2 + cb * QUADS * KW, *k = (const V*)a3 + cb * 3;

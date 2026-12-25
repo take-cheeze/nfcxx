@@ -757,8 +757,18 @@ module UopGen
         void g_hmx_unlock(void) { HAP_compute_res_hmx_unlock(g_hmx_rt.ctx); }
         /* can a vgather read a table there: VTCM, and within one page */
         int g_in_vtcm(const void* p) { return (uintptr_t)p - (uintptr_t)__hmx_vtcm < __hmx_vtcm_size && !((uintptr_t)p & (128 * 1024 - 1)); }
+        static volatile int g_dyn;
+        /* a buffer for slice core (0 .. 3) of a threaded HVX kernel while it runs: a quarter of the HMX kernels' pool, or null. The HMX kernels
+         * that keep tables in the pool make them again */
+        void* g_scratch(int core, unsigned bytes) {
+          const unsigned part = G_VTCM_KB * 1024 / 4;
+          if (!__hmx_vtcm || g_dyn || bytes > part) return 0;
+          __hmx_gen++;
+          return __hmx_vtcm + core * part;
+        }
         #else
         int g_in_vtcm(const void* p) { (void)p; return 0; }
+        void* g_scratch(int core, unsigned bytes) { (void)core; (void)bytes; return 0; }
         #endif
         #ifdef G_VTCM_BYTES
         /* a program with vgather kernels (DSP_V65_VGATHER): the constant 128 KB tables they look up are copied into VTCM once, after the

@@ -50,7 +50,7 @@ module UopGen
     # what an expression is of every fp16 value, in the order of their bits: read by vgather, so that sigmoid, exp and erf cost what
     # a load does and are rounded once. The region it is in while the program runs has room for the threads' results behind it
     FUNCTION_BYTES = 65_536 * 2
-    GATHERED = 4 # vectors a thread gathers at a time
+    GATHERED = 16 # vectors a thread gathers at a time
     FUNCTION_REGION = FUNCTION_BYTES + OPS::POOL * GATHERED * 128
     def self.function?(expr) = !(expr.flatten & %i[sigmoid exp erf]).empty?
 
@@ -80,8 +80,7 @@ module UopGen
           if (g_in_vtcm(table)) {
             V* t = (V*)(table + #{FUNCTION_BYTES}) + core * #{GATHERED};
             for (int i = 0; i < n; i++) {
-              const W2 w = Q6_Wuw_vzxt_Vuh(x[i]); const V lo = Q6_V_lo_W(w), hi = Q6_V_hi_W(w);
-              Q6_vgather_ARMWw(t + i, (int)(uintptr_t)table, #{FUNCTION_BYTES - 1}, Q6_W_vcombine_VV(Q6_Vw_vadd_VwVw(hi, hi), Q6_Vw_vadd_VwVw(lo, lo)));
+              Q6_vgather_ARMWw(t + i, (int)(uintptr_t)table, #{FUNCTION_BYTES - 1}, Q6_Wuw_vmpy_VuhRuh(x[i], 0x20002)); /* (bytes: x 2) */
             }
             for (int i = 0; i < n; i++) y[i] = *(volatile V*)(t + i);
           } else for (int i = 0; i < n * 64; i++) ((unsigned short*)y)[i] = ((const unsigned short*)table)[((const unsigned short*)x)[i]];
@@ -281,14 +280,11 @@ module UopGen
       if gathered
         more << apart_c(y.c) if y.c % 32 != 0
         return CV.hvx("nx_map_#{y}", { PIXELS: y.pixels, RUNS: runs, CB: y.cb }, more, sizes, types, y.cb * runs, y.cb * runs * 1024, <<~C, shares: shares)
-          const int cb = u / RUNS, run = u % RUNS, n = PIXELS - run * 32 < 32 ? (PIXELS - run * 32 + 1) / 2 : 16;
+          const int cb = u / RUNS, run = u % RUNS; /* 16 vectors: whole planes, their padding too */
           #{head}
-          V x[#{GATHERED}], *y = (V*)(a0 + ((size_t)cb * #{y.p} + run * 32) * 64);
-          for (int i = 0; i < n; i += #{GATHERED}) {
-            const int px = run * 32 + i * 2, m = n - i < #{GATHERED} ? n - i : #{GATHERED}; (void)px;
-            for (int k = 0; k < m; k++) x[k] = #{alone.kind == :map ? "#{"cb == CB - 1 ? apart(((const V*)in0)[i + k]) : " if y.c % 32 != 0}((const V*)in0)[i + k]" : "select0(part0, cb, ((size_t)px + 2 * k) * 64)"};
-            of(x, y + i, m, a#{sizes.size - 1}, #{OPS.threads(y.cb * runs, y.cb * runs * 1024).positive? ? "core" : "0"});
-          }
+          #{alone.kind == :map ? "const V* x = (const V*)in0;" : "V x[16];\nfor (int k = 0; k < 16; k++) x[k] = select0(part0, cb, ((size_t)run * 32 + 2 * k) * 64);"}
+          #{"V last[16];\nif (cb == CB - 1) { for (int k = 0; k < 16; k++) last[k] = apart(x[k]); x = last; }" if alone.kind == :map && y.c % 32 != 0}
+          of(x, (V*)(a0 + ((size_t)cb * #{y.p} + run * 32) * 64), 16, a#{sizes.size - 1}, core);
         C
       end
       CV.hvx("nx_#{table ? "table" : copied ? "select" : "map"}#{"_q8" if y.q}_#{y}", { PIXELS: y.pixels, IMAGES: y.n, HW: y.h * y.w, RUNS: runs }, more, sizes, types,

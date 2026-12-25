@@ -242,7 +242,7 @@ SHIM = <<~'C'
   #include <string.h>
   typedef int HVX_Vector __attribute__((ext_vector_type(32)));
   typedef struct { HVX_Vector lo, hi; } HVX_VectorPair;
-  typedef struct { int n; } HVX_VectorPred;
+  typedef struct { int n, from; } HVX_VectorPred; /* bytes from .. n - 1 */
   typedef union { HVX_Vector v; float f[32]; _Float16 h[64]; short s[64]; unsigned short u[64]; unsigned char b[128]; signed char c[128]; int w[32]; } U_;
   #define EACH(n, e) U_ r; for (int i = 0; i < n; i++) e; return r.v
   #define X2 U_ x = {a}, y = {b};
@@ -256,9 +256,13 @@ SHIM = <<~'C'
   S HVX_Vector Q6_Vuh_vlsr_VuhR(HVX_Vector a, int n) { U_ x = {a}; EACH(64, r.u[i] = x.u[i] >> n); }
   S HVX_Vector Q6_V_vxor_VV(HVX_Vector a, HVX_Vector b) { return a ^ b; }
   S HVX_Vector Q6_V_vand_VV(HVX_Vector a, HVX_Vector b) { return a & b; }
-  S HVX_VectorPred Q6_Q_vsetq_R(int n) { return (HVX_VectorPred){n & 127}; }
+  S HVX_VectorPred Q6_Q_vsetq_R(int n) { return (HVX_VectorPred){n & 127, 0}; }
+  S HVX_VectorPred Q6_Q_and_QQn(HVX_VectorPred a, HVX_VectorPred b) { return (HVX_VectorPred){a.n, b.n}; } /* (both from 0) */
+  S void Q6_vmem_QRIV(HVX_VectorPred q, HVX_Vector* p, HVX_Vector v) { memcpy((char*)p + q.from, (char*)&v + q.from, q.n > q.from ? q.n - q.from : 0); }
+  S void Q6_vmem_QnRIV(HVX_VectorPred q, HVX_Vector* p, HVX_Vector v) { memcpy((char*)p + q.n, (char*)&v + q.n, 128 - q.n); }
+  S HVX_Vector Q6_V_vlalign_VVR(HVX_Vector a, HVX_Vector b, int n) { X2 n &= 127; EACH(128, r.b[i] = i < n ? y.b[128 - n + i] : x.b[i - n]); }
   S HVX_Vector Q6_V_vand_QR(HVX_VectorPred q, int a) { EACH(128, r.b[i] = i < q.n ? ((unsigned char*)&a)[i & 3] : 0); }
-  S HVX_Vector Q6_V_vmux_QVV(HVX_VectorPred q, HVX_Vector a, HVX_Vector b) { X2 EACH(128, r.b[i] = i < q.n ? x.b[i] : y.b[i]); }
+  S HVX_Vector Q6_V_vmux_QVV(HVX_VectorPred q, HVX_Vector a, HVX_Vector b) { X2 EACH(128, r.b[i] = i >= q.from && i < q.n ? x.b[i] : y.b[i]); }
   S HVX_Vector Q6_V_vror_VR(HVX_Vector a, int n) { U_ x = {a}; EACH(128, r.b[i] = x.b[(i + n) & 127]); }
   S HVX_Vector Q6_Vh_vshuff_Vh(HVX_Vector a) { U_ x = {a}; EACH(32, (r.s[2 * i] = x.s[i], r.s[2 * i + 1] = x.s[i + 32])); }
   S HVX_Vector Q6_Vh_vdeal_Vh(HVX_Vector a) { U_ x = {a}; EACH(32, (r.s[i] = x.s[2 * i], r.s[i + 32] = x.s[2 * i + 1])); }
@@ -328,7 +332,11 @@ SHIM = <<~'C'
   extern int gather_ok;
   S int g_in_vtcm_(const void* p) { return gather_ok && !((uintptr_t)p & 127); }
   #define g_in_vtcm g_in_vtcm_
+  extern unsigned char* __hmx_vtcm;
+  S void* g_scratch_(int core, unsigned bytes) { return gather_ok && bytes <= SCRATCH ? __hmx_vtcm + core * SCRATCH : 0; }
+  #define g_scratch g_scratch_
   S HVX_VectorPair Q6_Wuw_vzxt_Vuh(HVX_Vector a) { U_ x = {a}, p, q; for (int i = 0; i < 32; i++) p.w[i] = x.u[2 * i], q.w[i] = x.u[2 * i + 1]; return (HVX_VectorPair){p.v, q.v}; }
+  S HVX_VectorPair Q6_Wuw_vmpy_VuhRuh(HVX_Vector a, int k) { U_ x = {a}, p, q; for (int i = 0; i < 32; i++) p.w[i] = x.u[2 * i] * (k & 0xFFFF), q.w[i] = x.u[2 * i + 1] * (int)((unsigned)k >> 16); return (HVX_VectorPair){p.v, q.v}; }
   #define Q6_vgather_ARMWw(to, from, last, at) gather_(to, table, last, at) /* (the address has 64 bits here) */
   S void gather_(HVX_Vector* to, const unsigned char* from, int last, HVX_VectorPair at) {
     U_ x = {at.lo}, y = {at.hi}, r;
@@ -351,6 +359,14 @@ MAIN = <<~'C'
     if (p == MAP_FAILED || mprotect(p + all, 4096, PROT_NONE)) exit(2);
     memset(p, 0x7E, all); /* fp16 and fp32 NaN or huge: what is read before it is written shows */
     return p + all - up;
+  }
+  static unsigned char* guarded_pool(size_t n) { /* n: a multiple of 4 KB. From a 256 KB page on, as VTCM is mapped */
+    unsigned char* p = mmap(0, n + (1 << 18) + 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) exit(2);
+    p += -(uintptr_t)p & ((1 << 18) - 1);
+    if (mprotect(p + n, 4096, PROT_NONE)) exit(2);
+    memset(p, 0x7E, n);
+    return p;
   }
   unsigned char* __hmx_vtcm;
   static float acc[32][32]; static unsigned table[64];
@@ -417,14 +433,14 @@ def emulate(cap, x, pool: 4, helpers_first: false, gather: true)
                .gsub(/__asm__ volatile\("mxmem\(%0,%1\):after\.hf = acc" ::"r"\((.*)\), "r"\(0\) : "memory"\);/, 'emu_store(\1);')
                .gsub(/__asm__ volatile\("\{ activation.*?::"r"\((.*?)\), "r"\(l\), "r"\((.*?)\), "r"\(l\) : "memory"\);/, 'emu_mac(\1, \2, l);')
       abort "FAIL: #{c.name}: an instruction the emulation does not know: #{src[/__asm__.*/]}" if src.include?("__asm__")
-      File.write(File.join(dir, "#{c.name}.c"), SHIM + src)
+      File.write(File.join(dir, "#{c.name}.c"), "#define SCRATCH #{Integer(cap.env["HMX_VTCM_KB"]) * 256}\n" + SHIM + src)
       done[c.name] = true
     end
     blob = cap.regions.map { |r| (d = r.data.respond_to?(:call) ? r.data.call : r.data) && d }
     File.binwrite(File.join(dir, "blob"), blob.compact.join + x.pack("e*"))
     out, off, n = cap.output
     main = MAIN + done.keys.map { |k| "void #{k}();\n" }.join + "int gather_ok = #{gather ? 1 : 0};\nint main(void) {\n  pool = #{pool}; helpers_first = #{helpers_first ? 1 : 0};\n" \
-           "  FILE* f = fopen(\"#{dir}/blob\", \"rb\"); unsigned char* R[#{cap.regions.size}]; __hmx_vtcm = guarded(#{Integer(cap.env["HMX_VTCM_KB"]) * 1024});\n"
+           "  FILE* f = fopen(\"#{dir}/blob\", \"rb\"); unsigned char* R[#{cap.regions.size}]; __hmx_vtcm = guarded_pool(#{Integer(cap.env["HMX_VTCM_KB"]) * 1024});\n"
     cap.regions.each_with_index { |r, i| main += "  R[#{i}] = guarded(#{r.nbytes});\n" }
     blob.each_with_index { |b, i| main += "  if (fread(R[#{i}], 1, #{b.bytesize}, f) != #{b.bytesize}) return 4;\n" if b }
     main += "  if (fread(R[#{cap.inputs[0]}], 1, #{x.size * 4}, f) != #{x.size * 4}) return 4;\n"

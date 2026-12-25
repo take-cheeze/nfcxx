@@ -42,6 +42,12 @@ n = Net.new(8, 256)
 names = OD.capture(n.model(n.relu6("x"), [8, 256]))[0].calls.map(&:name)
 check(names.size == 1 && names[0].start_with?("nx_ew"), "a Clip of a matrix is an elementwise kernel: #{names}")
 
+# which maps are cut into tiles of whole rows, and how
+sl = ->(c, h, w, n, q: false, images: 1, **at) { CV.plan_of(CV::Geom.new(c, h, w, images, q), CV::Geom.new(n, h, w, images, q), { kh: 3, kw: 3, sh: 1, sw: 1, dh: 1, dw: 1, pt: 1, pl: 1 }.merge(at)).slide }
+check([sl.(96, 12, 45, 32), sl.(128, 13, 15, 128), sl.(128, 31, 7, 32, kh: 5), sl.(96, 14, 29, 64, q: true), sl.(96, 21, 15, 32, kh: 5, q: true)].map { |s| s && [s.across, s.down, s.each] } ==
+      [[2, 12, 1], [1, 7, 2], [1, 8, 4], [1, 7, 2], [1, 6, 4]], "tiles of rows")
+check([sl.(64, 12, 12, 64, kh: 1), sl.(64, 12, 12, 64, dh: 2), sl.(64, 12, 12, 64, images: 2), sl.(64, 12, 12, 64, sh: 3)].none?, "no window that slides")
+
 # a kernel writes over an operand that nothing reads again, and only then
 n = Net.new(1, 32, 8, 8)
 a = n.conv("x", 32, 32, 1)
@@ -94,6 +100,10 @@ cases = {
   "patches of 4x4, a row and a column left over" => one.(3, 13, 21) { |k| k.conv("x", 3, 40, 4, s: 4, pads: [0] * 4) },
   "patches of 16x16, 2 images" => some.(2, 3, 32, 48) { |k| k.conv("x", 3, 32, 16, s: 16, pads: [0] * 4) },
   "a max pool, 5x5 stride 1" => one.(40, 7, 9) { |k| k.op("MaxPool", ["x"], kernel_shape: [5, 5], strides: [1, 1], pads: [2, 2, 2, 2]) },
+  "sliding: 2 tiles a row" => one.(96, 12, 45) { |k| k.conv("x", 96, 32, 3) },
+  "sliding: 2 rows a tile, a residual" => one.(128, 13, 15) { |k| k.op("Relu", [k.op("Add", [k.conv("x", 128, 128, 3), "x"])]) },
+  "sliding: 4 rows a tile, 5x3" => one.(128, 31, 7) { |k| k.conv("x", 128, 32, [5, 3], pads: [2, 1, 2, 1]) },
+  "sliding: 7x3 stride 2" => one.(64, 30, 29) { |k| k.conv("x", 64, 64, [7, 3], s: 2, pads: [3, 1, 3, 1]) },
   "a depthwise residual" => one.(32, 6, 7) { |k| k.op("Add", [k.conv(y = k.conv("x", 32, 32, 1), 32, 32, 3, group: 32), y]) },
   "a max pool of negative values, no padding" => one.(35, 9, 9) { |k| k.op("MaxPool", ["x"], kernel_shape: [2, 3], strides: [2, 2]) },
   "an Add of two convolutions" => one.(32, 5, 5) { |k| k.relu(k.op("Add", [k.conv("x", 32, 32, 1), k.conv("x", 32, 32, 3)])) },
@@ -146,6 +156,10 @@ cases8 = {
   "8 bits: depthwise 5x4, stride 1" => [eight.(1, 40, 7, 9) { |k, x, s| k.conv8(x, s, 40, 40, [5, 4], pads: [2, 1, 2, 2], group: 40) }, %w[nx_to_q8 nx_q8_dw]],
   "8 bits: patches of 5x5, 2 images" => [eight.(2, 3, 16, 25, zy: 100) { |k, x, s| k.conv8(x, s, 3, 40, 5, s: 5, pads: [0] * 4) }, %w[nx_q8patches hmx_q8conv]],
   "8 bits: an Add of two scales, a Relu" => [eight.(1, 35, 6, 7, zy: 9) { |k, x, _| k.relu(k.op("Add", [x, k.q("x", 0.013, 128)])) }, %w[nx_to_q8 nx_to_q8 nx_q8_add]],
+  "8 bits: sliding, 2 rows a tile" => [eight.(1, 96, 14, 29) { |k, x, s| k.conv8(x, s, 96, 64, 3) }, %w[nx_to_q8 hmx_q8conv]],
+  "8 bits: sliding, 4 rows a tile, 5x3" => [eight.(1, 96, 21, 15) { |k, x, s| k.conv8(x, s, 96, 32, [5, 3], pads: [2, 1, 2, 1]) }, %w[nx_to_q8 hmx_q8conv]],
+  "8 bits: max pool, 3x5 stride 1" => [eight.(1, 35, 9, 10, sy: 0.02, zy: 114) { |k, x, _| k.op("MaxPool", [x], kernel_shape: [3, 5], strides: [1, 1], pads: [1, 2, 1, 2]) }, %w[nx_to_q8 nx_q8_max]],
+  "8 bits: max pool, stride 3" => [eight.(1, 35, 9, 13, sy: 0.02, zy: 114) { |k, x, _| k.op("MaxPool", [x], kernel_shape: [3, 3], strides: [3, 3], pads: [0] * 4) }, %w[nx_to_q8 nx_q8_max]],
   "8 bits: max pool" => [eight.(1, 35, 9, 9, sy: 0.02, zy: 114) { |k, x, _| k.op("MaxPool", [x], kernel_shape: [3, 3], strides: [2, 2], pads: [1, 1, 1, 1]) }, %w[nx_to_q8 nx_q8_max]],
   "8 bits: a MatMul of 3 rows" => [eight.(3, 70) { |k, x, _| k.op("MatMul", [x, k.fixed(OM::INT8, [70, 40], Array.new(2800) { RNG.rand(255) - 127 }, 0.003)]) }, %w[nx_to_q8 hmx_q8conv]],
   "8 bits: a mean between, in fp16" => [eight.(2, 40, 5, 7, sy: 0.005) { |k, x, _| k.op("GlobalAveragePool", [x]) }, %w[nx_to_q8 nx_q8_px nx_px_mean nx_px_q8]],

@@ -130,17 +130,17 @@ with `CLANG` set that every kernel compiles for v68 HVX. The values are checked 
 
 | | first version | time on the DSP | same class as float32 | top-1 of 1000, DSP / float32 |
 |---|---:|---:|---:|---:|
-| ResNet-18 | 4.1 ms | 2.3 ms | 300 of 300 | 235 / 235 |
-| ResNet-18, a batch of 4 | 12.2 ms | 7.1 ms | 300 of 300 | 235 / 235 |
-| MobileNetV2 1.0 | 4.6 ms | 1.5 ms | 300 of 300 | 240 / 240 |
-| ResNet-50 | 7.2 ms | 4.2 ms | 300 of 300 | 261 / 261 |
-| ResNet-50-D (average pools) | 8.2 ms | 4.7 ms | 200 of 200 | 174 / 174 |
-| ResNeXt-50-D 32x4d (32 groups) | 9.3 ms | 5.3 ms | 200 of 200 | 180 / 180 |
+| ResNet-18 | 4.1 ms | 2.0 ms | 300 of 300 | 235 / 235 |
+| ResNet-18, a batch of 4 | 12.2 ms | 6.9 ms | 300 of 300 | 235 / 235 |
+| MobileNetV2 1.0 | 4.6 ms | 1.4 ms | 300 of 300 | 240 / 240 |
+| ResNet-50 | 7.2 ms | 3.9 ms | 300 of 300 | 261 / 261 |
+| ResNet-50-D (average pools) | 8.2 ms | 4.3 ms | 200 of 200 | 174 / 174 |
+| ResNeXt-50-D 32x4d (32 groups) | 9.3 ms | 5.2 ms | 200 of 200 | 180 / 180 |
 | ShuffleNetV2 1.0 | 2.6 ms | 1.1 ms | 299 of 300 | 241 / 241 |
-| MobileNetV3-Large 1.0 | 5.2 ms | 1.9 ms | 300 of 300 | 254 / 254 |
-| EfficientNet-B0 | 9.9 ms | 2.9 ms | 300 of 300 | 256 / 256 |
-| DenseNet-121 | 11.2 ms | 5.1 ms | 200 of 200 | 161 / 161 |
-| DeiT-Tiny | 7.7 ms | 2.3 ms | 300 of 300 | 230 / 230 |
+| MobileNetV3-Large 1.0 | 5.2 ms | 1.8 ms | 300 of 300 | 254 / 254 |
+| EfficientNet-B0 | 9.9 ms | 2.4 ms | 300 of 300 | 256 / 256 |
+| DenseNet-121 | 11.2 ms | 4.0 ms | 200 of 200 | 161 / 161 |
+| DeiT-Tiny | 7.7 ms | 2.2 ms | 300 of 300 | 230 / 230 |
 
 - **Feature maps** are fp16, a pixel's channels side by side in blocks of 32. Two pixels are a vector, and an HMX tile's rows are one
   shuffle away.
@@ -167,9 +167,14 @@ with `CLANG` set that every kernel compiles for v68 HVX. The values are checked 
 - **Results over operands** (`OnnxDSP.in_place`): an elementwise kernel, or a convolution's residual, writes into an operand nothing reads again.
 - **Functions by vgather.** sigmoid, exp, Gelu and expressions with them are a table of all 65536 fp16 values, made once a program and loaded
   into the VTCM once a run. A table must not cross a 128 KB page (`/* vtcm-page: .. */`). Lanes past a map's last channel all hold the same
-  number, and 64 reads of one bank take as many turns: they get other indices (144 channels: 123 -> 57 us). Without VTCM the kernel computes.
+  number, and 64 reads of one bank take as many turns: they get other indices (144 channels: 123 -> 57 us; 33 since a thread starts 16 gathers before it reads the first). Without VTCM the kernel computes.
 - **Operands of a product.** Preparing them was index arithmetic, not copying: about 480 cycles a tile. The runs of pixels are now found once
   a job. Weights come by user DMA (DDR to VTCM 23 GB/s; l2fetch and three threads 14), so the threads have the maps to themselves.
+- **Tiles of whole rows** (`OnnxDSPConv::Slide`). A tile of 32 pixels in raster order needs its operands made for every tap. A tile that holds
+  whole output rows (56 pixels: two tiles a row; 14: rows r and r + 7 in one) has the operands of the tile a row lower but for one input
+  row, so a 3x3 kernel's operands lie once in the VTCM, `[tile column][input row][dx][block]`, and an output's 36 tiles are a window that slides down. The
+  weights are `[tap][block]` then. It costs the lanes past a row's end; the planner takes the cheaper way (one image, no dilation, one group).
+  DenseNet's 128 x 56 x 56 -> 32: 153 -> 89 us.
 - **Rows side by side.** A depthwise convolution interleaves two rows of its window (8 bits: four) and multiplies pairs (quadruples) of taps at
   once, a pixel a vector. A max pool takes the rows' maximum first.
 - **16-bit arithmetic** in Softmax, LayerNormalization and `x * k + b` within bounds (`Maps.linear`: BatchNormalization with its Relu).
@@ -182,8 +187,11 @@ with `CLANG` set that every kernel compiles for v68 HVX. The values are checked 
 Traps: `Q6_Vhf_vcvt_VsfVsf(a, b)` puts a in the even lanes, the opposite of `Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(hi, lo))`. An emulator
 written from the wrong assumption agreed with the wrong kernel; only the board showed it.
 
-What is left (us a run): DenseNet's 3x3 convolutions of 128 -> 32 channels 2100, EfficientNet's depthwise 900 and maps 800, DeiT's softmax 450
-(36 calls, one a head), squeeze-and-excite's one-pixel products 300-400 (their weights come from the DDR).
+What did not help: rows of a depthwise kernel in the VTCM instead of the stack (6 %; a branch a pixel in the loop that made them was the cost,
+packets and not memory being what the threads run out of), small products on one thread (slower).
+
+What is left (us a run): convolutions whose time is reading their weights from the DDR (512 x 7 x 7 -> 512: 210 for 4.6 MB), EfficientNet's
+depthwise 730 and maps 560, DeiT's softmax 390 (36 calls, one a head) and norms 275, DenseNet's maps 1100.
 
 ### Quantized to 8 bits
 
@@ -192,14 +200,14 @@ weights with one scale or one an output) runs in uint8 (`onnx_dsp_conv8.rb`). Ag
 
 | | first version | time on the DSP | in fp16 | same class | top-1 of 1000, DSP / onnxruntime |
 |---|---:|---:|---:|---:|---:|
-| ResNet-18 | 2.9 ms | 1.4 ms | 2.3 ms | 296 of 300 | 236 / 238 |
-| MobileNetV2 1.0 (onnxmodelzoo's) | 4.0 ms | 1.0 ms | 1.5 ms | 273 of 300 | 235 / 233 |
-| ResNet-50 | 5.6 ms | 2.5 ms | 4.2 ms | 295 of 300 | 260 / 258 |
-| ShuffleNetV2 1.0 | 2.2 ms | 0.84 ms | 1.1 ms | 287 of 300 | 238 / 242 |
-| MobileNetV3-Large 1.0 | 4.9 ms | 1.8 ms | 1.9 ms | 179 of 200 | 163 / 161 |
-| DeiT-Tiny | 6.1 ms | 2.8 ms | 2.3 ms | 179 of 200 | 148 / 149 |
-| EfficientNet-B0 | 8.6 ms | 3.6 ms | 2.9 ms | 98 of 150 | 53 / 49 |
-| DenseNet-121 | 9.3 ms | 5.6 ms | 5.1 ms | 53 of 100 | 15 / 14 |
+| ResNet-18 | 2.9 ms | 1.1 ms | 2.0 ms | 296 of 300 | 236 / 238 |
+| MobileNetV2 1.0 (onnxmodelzoo's) | 4.0 ms | 1.0 ms | 1.4 ms | 273 of 300 | 235 / 233 |
+| ResNet-50 | 5.6 ms | 2.2 ms | 3.9 ms | 295 of 300 | 260 / 258 |
+| ShuffleNetV2 1.0 | 2.2 ms | 0.83 ms | 1.1 ms | 287 of 300 | 238 / 242 |
+| MobileNetV3-Large 1.0 | 4.9 ms | 1.7 ms | 1.8 ms | 179 of 200 | 163 / 161 |
+| DeiT-Tiny | 6.1 ms | 2.8 ms | 2.2 ms | 179 of 200 | 148 / 149 |
+| EfficientNet-B0 | 8.6 ms | 3.5 ms | 2.4 ms | 98 of 150 | 53 / 49 |
+| DenseNet-121 | 9.3 ms | 4.8 ms | 4.0 ms | 53 of 100 | 15 / 14 |
 
 The last three are now faster in fp16: their softmax, products of maps and Concats of other scales go through fp16 and back.
 
