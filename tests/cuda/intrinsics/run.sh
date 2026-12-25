@@ -3,6 +3,8 @@
 # tools/cuda-rewrite, BUILTIN_DEFS; the emitter's SCALAR_U32 and WARP_SHUFFLES).
 #   pass:    int.cu builds, links, runs on the GPU and checks every intrinsic against the CUDA definitions (0 mismatches).
 #   pass:    half.cu and half_arith.cu: the 16-bit half type (conversions, __hadd, __hmul, __hfma) against CUDA host results.
+#   pass:    half_native.cu (f16 compares, + - *, min, max and half2 lanes over all 65536 halves against the float operation), also
+#            with NFCXX_CUDA_FMAD=0; its kernel blend uses f16 instructions only (PTX).
 #   pass:    half2.cu (the packed __half2 and its pair functions) and int8.cu (8-bit integers), against host results.
 #   pass:    prelude_gaps.cu (make_half2, powf within 1e-5 relative, memcpy and memset exact), also with
 #            NFCXX_CUDA_FAST_MATH=1, where powf is nvcc's __powf (lg2.approx, a multiply, ex2.approx; no branches).
@@ -55,6 +57,8 @@ refuse() {  # refuse FILE.cu MESSAGE-SUBSTRING
 pass int.cu "intrinsics: no error, 0 mismatches"
 pass half.cu "half: no error, 0 mismatches"
 pass half_arith.cu "half arith: no error, 0 mismatches"
+pass half_native.cu "half native: no error, 0 mismatches"
+NFCXX_CUDA_FMAD=0 pass half_native.cu "half native: no error, 0 mismatches"
 pass half2.cu "half2: no error, 0 mismatches"
 pass int8.cu "int8: no error, 0 mismatches"
 pass half2_forms.cu "half2 forms: no error, 0 mismatches"
@@ -138,6 +142,14 @@ done
 refuse refuse_cub.cu "cub::DeviceScan at line"
 refuse refuse_host_static.cu "host variable table read in device code"
 pass static_const_scalar.cu "static const scalar: no error, 0 mismatches"
+# half_native.cu's kernel blend keeps its halves in f16 instructions: no conversion of a half to float, and a half2 is
+# split and packed by moves of 16-bit registers, not by shifts and masks.
+NFCXX_CU_CACHE=$out/hn "$root/nfcxx" -c -I"$root/lib/cuda/host" -I"$cuda/include" half_native.cu -o "$out/hn.o" > "$out/hn.log" 2>&1 || true
+shape=$(cat "$out"/hn/cu/*/*.groups/*.ptx 2>/dev/null | awk '/\.entry/ { on = /blend/; if (on) n++ }
+  on && (/cvt\.f32\.f16/ || /(shl\.b32|shr\.u32) .*, 16;/ || /and\.b32 .*, 65535;/) { bad++ } on && /mul\.(rn\.)?f16 / { mul++ }
+  END { print n + 0, bad + 0, (mul > 0) + 0 }')
+if [ "$shape" = "1 0 1" ]; then echo "half_native blend: f16 instructions only: ok"
+else echo "FAIL half_native blend: kernels, integer or float detours, has mul.f16: $shape (want 1 0 1)"; fail=1; fi
 # Mutant: the device sees K = 4 while the host expects 3, so the check must see mismatches.
 if "$root/nfcxx" -c -I"$root/lib/cuda/host" -I"$cuda/include" static_const_scalar_mutant.cu -o "$out/scm.o" > "$out/scm.log" 2>&1 \
    && "$root/nfcxx" "$out/scm.o" -L"$cuda/lib64" -lcudart -o "$out/scm" >> "$out/scm.log" 2>&1 \

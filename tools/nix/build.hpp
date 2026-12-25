@@ -1,6 +1,7 @@
 // Making store paths exist (docs/notes/nix.md, "Building"): from a binary cache when it has them, by a sandboxed build otherwise.
 #pragma once
 #include <atomic>
+#include <chrono>
 
 #include "remote.hpp"
 
@@ -8,6 +9,7 @@ struct Missing {
   StrSet build, copy, unknown;
   uint64_t download = 0, unpacked = 0;
 };
+extern bool repairWanted;   // --repair: what is wanted and there already is checked, and put right
 struct BuildOpts {
   bool dryRun = false, rebuild = false;
   Str repair = {};   // this path is put in place again by a rebuild
@@ -22,13 +24,18 @@ void fetchFromCache(const Str &url, const StrSet &paths);   // the same during a
 Str rewriteFromCache(const Str &url, const Str &path);
 // who wants to see builds and downloads one by one (daemon.cpp), in place of their lines on standard error. From any thread
 struct BuildWatch {
-  enum Kind { copyPath = 100, build = 105 };   // Nix's numbers
+  enum Kind { copyPath = 100, transfer = 101, build = 105 };   // Nix's numbers
   virtual ~BuildWatch() = default;
   virtual uint64_t start(Kind k, const Str &text, const Strs &fields) = 0;
   virtual void line(uint64_t id, const Str &text) = 0;   // of a build's log
+  virtual void phase(uint64_t, const Str &) {}           // that a build says it is in
+  virtual bool shows() const { return false; }           // the lines, so that a failure does not have to repeat the last ones
+  virtual void expect(Kind, uint64_t) {}                 // how many more of them are to come
+  virtual void bytes(uint64_t, uint64_t, uint64_t) {}    // how many of a copy or transfer are done, and of how many
   virtual void stop(uint64_t id) = 0;
 };
 extern BuildWatch *watch;
+void showProgress(const Str &format);   // log.cpp: raw, bar, internal-json; and the setting json-log-path
 struct Watched {
   uint64_t id;
   Watched(BuildWatch::Kind k, const Str &text, const Strs &fields) : id(watch ? watch->start(k, text, fields) : 0) {}
@@ -37,6 +44,19 @@ struct Watched {
   }
   Watched(const Watched &) = delete;
 };
+struct Copied {   // tells the watch now and then how much of a copy is done
+  uint64_t id, of_, done = 0;
+  std::chrono::steady_clock::time_point at{};
+  void add(size_t n) {
+    done += n;
+    if (!watch) return;
+    if (auto t = std::chrono::steady_clock::now(); done >= of_ || t - at > std::chrono::milliseconds(100)) at = t, watch->bytes(id, done, of_);
+  }
+  Source of(const Source &s) {
+    return [this, s](char *p, size_t n) { s(p, n), add(n); };
+  }
+};
+void tellPhase(uint64_t id, const Str &line);   // "@nix {...}", which nixpkgs' builders write at the start of a phase
 void stopBuilds();                          // kills the builders; those that would follow fail
 std::optional<Str> buildError(const Str &drv);   // why it failed in the last realise()
 std::map<Str, std::pair<PathInfo, uint64_t>> offered(const StrSet &paths);   // those that a cache has, and the sizes of the downloads

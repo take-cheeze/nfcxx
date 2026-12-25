@@ -1,0 +1,1 @@
+- `nfcxx nix`: a lock file is no longer written when an input is an uncommitted work tree, as in stock Nix; `--allow-dirty-locks` writes it

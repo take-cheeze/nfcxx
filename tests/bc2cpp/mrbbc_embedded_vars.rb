@@ -3,7 +3,8 @@
 # bc2cpp's mrbbc backend compiles with the emitter's embedded_vars option (bc2cpp/tools/mrbc_rb, MrbcRb.embedded_vars), so
 # each is the `#{...}` interpolation of the variable rather than the fork's plain text. Each program's stdout, exit status
 # and last stderr line are compared with CRuby in all value layouts, with normal and stress GC: strings, symbols, %W
-# words and heredocs, an unset instance variable (empty), an escaped `\#@` and single quotes (plain text).
+# words and heredocs, an unset instance variable (empty), an escaped `\#@` and single quotes (plain text). Also string
+# literals too long for one bytecode constant, which the same option compiles.
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
@@ -48,6 +49,18 @@ programs = {
     @v = "w"
     $stdout.write("\#@v" + '#@v' + "#@" + "#$ " + "\n")
     $stdout.write(%w[#@v].join + "\n")
+    0
+  RUBY
+  # literals of more bytes than a bytecode constant's 16-bit length holds
+  'long_literals' => <<~RUBY,
+    # frozen_string_literal: true
+    text = "#{'abcdefg' * 10_000}"
+    table = { "#{'xy' * 35_000}" => 7 }
+    lines = <<~EOS
+      #{(0...4000).map { |i| "line #{i} of the text" }.join("\n  ")}
+    EOS
+    mixed = "#{'xy' * 33_000}\#{table.size}!"
+    $stdout.write([text.bytesize, text.byteslice(65_530, 12), table["xy" * 35_000], lines.lines.size, lines.bytesize, mixed.bytesize, mixed[-4, 4]].inspect + "\\n")
     0
   RUBY
 }

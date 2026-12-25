@@ -7,19 +7,1104 @@
 # CRuby itself must NOT load this file: its own core has the real methods (scripts/mrbbc-eval-units.rb discover without
 # --interp skips it).
 
-class Module
-  # nothing is left to load: every source is compiled in, and `require` is a no-op, so an autoload never has a file to
-  # fetch. ActiveSupport::Autoload#autoload calls `super` into this one.
-  def autoload(_name, _path) = nil
+# The text the runtime reads is UTF-8 and is never transcoded: a program may restate that (rails.rb sets both), nothing else.
+class Encoding
+  def self.default_external = UTF_8
 
-  def autoload?(_name, _inherit = true) = nil
+  def self.default_internal = @default_internal
+
+  def self.default_external=(encoding)
+    raise ArgumentError, "default external can not be nil" if encoding.nil?
+
+    __only_utf8(encoding)
+  end
+
+  def self.default_internal=(encoding)
+    __only_utf8(encoding) unless encoding.nil?
+    @default_internal = encoding.nil? ? nil : UTF_8
+  end
+
+  def self.__only_utf8(encoding)
+    return if encoding.to_s.casecmp?("utf-8")
+
+    raise NotImplementedError, "a default encoding other than UTF-8 is not supported"
+  end
+
+  # (UTF-16 and UTF-32 without a byte order, and the stateful ones: none is an encoding of the runtime's strings)
+  def dummy? = %w[UTF-16 UTF-32 UTF-7 ISO-2022-JP ISO-2022-JP-2 ISO-2022-JP-KDDI CP50220 CP50221 IBM037].include?(to_s)
+end
+
+# A binding has no variables to read here (compiled code keeps no names of its locals): it knows its receiver, and is a value to pass on, as
+# ERB#result passes TOPLEVEL_BINDING to eval, whose compiled strings depend on no binding (eval_unit_scope.rb).
+class Binding
+  attr_reader :receiver
+
+  def __of(receiver)
+    @receiver = receiver
+    self
+  end
+
+  def local_variable_get(name) = raise(NotImplementedError, "a closed world keeps no local variables of a binding (#{name})")
+  def local_variable_set(name, _value) = local_variable_get(name)
+  def local_variable_defined?(name) = local_variable_get(name)
+  def local_variables = local_variable_get("local_variables")
+end
+
+module Kernel
+  def binding = Binding.allocate.__of(self)
+  private :binding
+end
+
+TOPLEVEL_BINDING = Binding.allocate.__of(self) unless defined?(TOPLEVEL_BINDING)
+
+# {path => lambda} of the files that run when the program requires them, not at their place in the source list (mrbc_rb's FILE#D)
+MRBBC_DEFERRED_FILES = {}
+
+# {feature => path} of those that a require may name below the load path (scripts/discourse-world-sources.rb --waiting)
+MRBBC_DEFERRED_FEATURES = {}
+
+module Kernel
+  # the path of an autoload when its file waits, or it is a directory
+  def self.__deferred_path(path)
+    return if MRBBC_DEFERRED_FILES.empty?
+
+    path = path.to_s
+    file = path.start_with?("/") ? path : MRBBC_DEFERRED_FEATURES.fetch(path.delete_suffix(".rb"), path)
+    return path if MRBBC_DEFERRED_FILES.key?(file) || MRBBC_DEFERRED_FILES.key?("#{file}.rb")
+
+    path if path.start_with?("/") && !path.end_with?(".rb") && File.directory?(path)
+  end
+
+  # load of a file of the program that waits (a Rails initializer, config/routes.rb): it runs at each load
+  def load(path, _wrap = false)
+    body = MRBBC_DEFERRED_FILES[File.expand_path(path)]
+    raise LoadError, "cannot load such file -- #{path}" unless body
+
+    (body.is_a?(Array) ? body[0] : body).call
+    true
+  end
+  private :load
+end
+
+MRBBC_REFINED = [] # the names that refinements gave to classes
+
+module Kernel
+  def using(refinements)
+    raise TypeError, "wrong argument type #{refinements.class} (expected Module)" unless refinements.instance_of?(Module)
+
+    refinements.__use_refinements
+    self
+  end
+  private :using
+end
+
+class Module
+  # (where a constant was set is not kept: [], as for one that C code set)
+  def const_source_location(name, inherit = true) = const_defined?(name, inherit) ? [] : nil
+
+  def public_class_method(*names)
+    names.flatten.each { |name| singleton_class.send(:public, name) }
+    nil
+  end
+
+  # Refinements. The methods of `refine` wait for a `using`, which gives them to the class itself: a closed program that uses them sees
+  # them in all of its files, not only in the one of the `using`. One that would replace a method the class has is refused, since the other
+  # files must go on calling that one. A module whose `using` never runs (a backport for an older Ruby) changes nothing.
+  def refine(target, &block)
+    raise ArgumentError, "no block given" unless block
+
+    (@__refinements ||= []) << [target, block]
+    target
+  end
+
+  def __use_refinements
+    (@__refinements || []).each do |target, block|
+      methods = Module.new
+      methods.class_exec(&block)
+      names = methods.instance_methods(false)
+      known = names.find { |name| target.method_defined?(name) && !MRBBC_REFINED.include?(name) }
+      raise NotImplementedError, "a refinement of #{target}##{known}, which the class has, is not supported" if known
+
+      MRBBC_REFINED.concat(names)
+      target.include(methods)
+    end
+    @__refinements = nil
+  end
+
+  # Every source is compiled in. The constant's file waits when it is a deferred one (MRBBC_DEFERRED_FILES), or a directory (Zeitwerk's
+  # namespaces): the first use of the constant requires it. Any other file has run, and the name is only kept for a private_constant of
+  # it. ActiveSupport::Autoload#autoload calls `super` into this one.
+  def autoload(name, path) = __autoload_note(name, Kernel.__deferred_path(path))
+
+  def autoload?(name, inherit = true)
+    found = __autoload_path(name)
+    return found if found || !inherit || !is_a?(Class)
+
+    superclass&.autoload?(name)
+  end
 end
 
 class Object
   # Kernel#autoload (a plain `autoload :A, 'a'` at the top level or in a method) is private
-  private def autoload(_name, _path) = nil
+  private def autoload(name, path) = Object.__autoload_note(name, Kernel.__deferred_path(path))
 
-  private def autoload?(_name, _inherit = true) = nil
+  private def autoload?(name, _inherit = true) = Object.__autoload_path(name)
+end
+
+# The core methods the runtime has no builtin for. A builtin of the same name on another class still answers its receivers:
+# the lookup finds these on the class that has them only.
+module Enumerable
+  # how many of the values match the pattern (or the block, or are true), no more than limit
+  def self.__matches(values, pattern, block, limit)
+    found = 0
+    values.each do |value|
+      hit = pattern.empty? ? (block ? block.call(value) : value) : pattern[0] === value
+      next unless hit
+
+      found += 1
+      return found if found == limit
+    end
+    found
+  end
+
+  # the Enumerable of a program's class: over its each. What an endless each may be asked for stops as soon as it can
+  def to_a(*args, **options)
+    values = []
+    if options.empty?
+      each(*args) { |*value| values << (value.size > 1 ? value : value[0]) }
+    else
+      each(*args, **options) { |*value| values << (value.size > 1 ? value : value[0]) }
+    end
+    values
+  end
+
+  def entries(*args) = to_a(*args)
+
+  def each_entry(*args, &block)
+    return to_enum(:each_entry, *args) unless block
+
+    each(*args) { |*value| block.call(value.size > 1 ? value : value[0]) }
+    self
+  end
+
+  def first(count = (single = true; 1))
+    raise ArgumentError, "attempt to take negative size" if count < 0
+
+    values = []
+    return values if count == 0
+
+    each do |*value|
+      values << (value.size > 1 ? value : value[0])
+      break if values.size == count
+    end
+    single ? values[0] : values
+  end
+
+  def take(count) = first(count)
+
+  def find(if_none = nil, &block)
+    return to_enum(:find, if_none) unless block
+
+    each_entry { |value| return value if block.call(value) }
+    if_none&.call
+  end
+
+  def detect(if_none = nil, &block) = block ? find(if_none, &block) : to_enum(:detect, if_none)
+
+  def find_index(*target, &block)
+    return to_enum(:find_index) if target.empty? && !block
+
+    index = 0
+    each_entry do |value|
+      return index if target.empty? ? block.call(value) : value == target[0]
+
+      index += 1
+    end
+    nil
+  end
+
+  def include?(target)
+    each_entry { |value| return true if value == target }
+    false
+  end
+
+  def member?(target) = include?(target)
+
+  def take_while(&block)
+    return to_enum(:take_while) unless block
+
+    values = []
+    each_entry do |value|
+      return values unless block.call(value)
+
+      values << value
+    end
+    values
+  end
+
+  def any?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 1
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def all?(*pattern, &block)
+    each_entry do |value|
+      return false unless pattern.empty? ? (block ? block.call(value) : value) : pattern[0] === value
+    end
+    true
+  end
+
+  def each_with_index(*args, &block)
+    return to_enum(:each_with_index, *args) unless block
+
+    index = -1
+    each(*args) { |*value| block.call(value.size > 1 ? value : value[0], index += 1) }
+    self
+  end
+
+  def each_with_object(memo, &block)
+    return to_enum(:each_with_object, memo) unless block
+
+    each_entry { |value| block.call(value, memo) }
+    memo
+  end
+
+  def each_slice(size, &block)
+    return to_enum(:each_slice, size) unless block
+    raise ArgumentError, "invalid slice size" if size <= 0
+
+    slice = []
+    each_entry do |value|
+      slice << value
+      next if slice.size < size
+
+      full = slice
+      slice = []
+      block.call(full)
+    end
+    block.call(slice) unless slice.empty?
+    self
+  end
+
+  def each_cons(size, &block)
+    return to_enum(:each_cons, size) unless block
+    raise ArgumentError, "invalid size" if size <= 0
+
+    window = []
+    each_entry do |value|
+      window.shift if window.size == size
+      window << value
+      block.call(window.dup) if window.size == size
+    end
+    self
+  end
+
+  def cycle(count = nil, &block)
+    return to_enum(:cycle, count) unless block
+
+    to_a.cycle(count, &block)
+  end
+
+  def zip(*others, &block)
+    lists = others.map(&:to_a)
+    index = -1
+    rows = to_a.map { |value| [value, *lists.map { |list| list[index + 1] }].tap { index += 1 } }
+    return rows unless block
+
+    rows.each(&block)
+    nil
+  end
+
+  def reverse_each(&block)
+    return to_a.reverse_each unless block
+
+    to_a.reverse_each(&block)
+    self
+  end
+
+  def inject(*args, &block)
+    values = to_a
+    case args.size
+    when 0 then values.inject(&block)
+    when 1
+      if block then values.inject(args[0], &block)
+      else
+        operator = args[0]
+        memo = values[0]
+        values.drop(1).each { |value| memo = memo.__send__(operator, value) }
+        memo
+      end
+    else
+      memo = args[0]
+      values.each { |value| memo = memo.__send__(args[1], value) }
+      memo
+    end
+  end
+
+  def reduce(*args, &block) = inject(*args, &block)
+
+  def count(*target, &block)
+    found = 0
+    each_entry { |value| found += 1 if target.empty? ? (block ? block.call(value) : true) : value == target[0] }
+    found
+  end
+
+  def to_h(*args, &block) = block ? to_a(*args).to_h(&block) : to_a(*args).to_h
+
+  def to_set(&block) = block ? Set.new(to_a, &block) : Set.new(to_a)
+
+  def min(count = nil, &block) = Enumerable.__extreme(to_a, count, block, false)
+
+  def max(count = nil, &block) = Enumerable.__extreme(to_a, count, block, true)
+
+  def self.__extreme(values, count, block, largest)
+    if count
+      sorted = block ? values.sort(&block) : values.sort
+      sorted = sorted.reverse if largest
+      sorted.first(count)
+    elsif largest then block ? values.max(&block) : values.max
+    else block ? values.min(&block) : values.min
+    end
+  end
+
+  def minmax(&block) = [min(&block), max(&block)]
+
+  def sort(&block) = block ? to_a.sort(&block) : to_a.sort
+
+  def sum(start = 0, &block) = block ? to_a.sum(start, &block) : to_a.sum(start)
+
+  def uniq(&block) = block ? to_a.uniq(&block) : to_a.uniq
+
+  def drop(count) = to_a.drop(count)
+
+  def compact = to_a.compact
+
+  def tally = to_a.tally
+
+  def grep(pattern, &block) = block ? to_a.grep(pattern, &block) : to_a.grep(pattern)
+
+  def grep_v(pattern, &block) = block ? to_a.grep_v(pattern, &block) : to_a.grep_v(pattern)
+
+  def map(&block) = block ? to_a.map(&block) : to_a.map
+
+  def collect(&block) = block ? to_a.map(&block) : to_a.map
+
+  def flat_map(&block) = block ? to_a.flat_map(&block) : to_a.flat_map
+
+  def collect_concat(&block) = block ? to_a.flat_map(&block) : to_a.flat_map
+
+  def select(&block) = block ? to_a.select(&block) : to_a.select
+
+  def filter(&block) = block ? to_a.select(&block) : to_a.select
+
+  def find_all(&block) = block ? to_a.select(&block) : to_a.select
+
+  def filter_map(&block) = block ? to_a.filter_map(&block) : to_a.filter_map
+
+  def reject(&block) = block ? to_a.reject(&block) : to_a.reject
+
+  def partition(&block) = block ? to_a.partition(&block) : to_a.partition
+
+  def group_by(&block) = block ? to_a.group_by(&block) : to_a.group_by
+
+  def sort_by(&block) = block ? to_a.sort_by(&block) : to_a.sort_by
+
+  def min_by(count = nil, &block)
+    return to_a.min_by unless block
+
+    count ? to_a.min_by(count, &block) : to_a.min_by(&block)
+  end
+
+  def max_by(count = nil, &block)
+    return to_a.max_by unless block
+
+    count ? to_a.max_by(count, &block) : to_a.max_by(&block)
+  end
+
+  def minmax_by(&block) = to_a.minmax_by(&block)
+
+  def drop_while(&block) = to_a.drop_while(&block)
+
+  def chunk(&block) = to_a.chunk(&block)
+
+  def chunk_while(&block) = to_a.chunk_while(&block)
+
+  def slice_before(*pattern, &block)
+    test = pattern.empty? ? block : ->(value) { pattern[0] === value }
+    to_a.slice_when { |_, value| test.call(value) }
+  end
+
+  def slice_after(*pattern, &block)
+    test = pattern.empty? ? block : ->(value) { pattern[0] === value }
+    to_a.slice_when { |value, _| test.call(value) }
+  end
+
+  def slice_when(&block) = to_a.slice_when(&block)
+
+  def lazy = to_a.lazy
+end
+
+class Array
+  def to_ary = self
+  def assoc(key) = find { |entry| entry.is_a?(Array) && entry[0] == key }
+
+  def rassoc(value) = find { |entry| entry.is_a?(Array) && entry.size > 1 && entry[1] == value }
+
+  def chunk_while(&block) = slice_when { |a, b| !block.call(a, b) }
+
+  def cycle(count = nil, &block)
+    return to_enum(:cycle, count) unless block
+
+    until empty? || (count && count <= 0)
+      each(&block)
+      count -= 1 if count
+    end
+    nil
+  end
+
+  def collect_concat(&block) = flat_map(&block)
+
+  def minmax_by(&block) = [min_by(&block), max_by(&block)]
+
+  def each_entry(&block)
+    return to_enum(:each_entry) unless block
+
+    each(&block)
+  end
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def permutation(size = self.size, &block)
+    return to_enum(:permutation, size) unless block
+
+    __permute(size, [], [], &block) if size >= 0 && size <= self.size
+    self
+  end
+
+  private def __permute(size, taken, picked, &block)
+    return block.call(picked.dup) if picked.size == size
+
+    each_index do |i|
+      next if taken.include?(i)
+
+      __permute(size, taken + [i], picked + [self[i]], &block)
+    end
+  end
+end
+
+class Hash
+  def to_proc = lambda { |key| self[key] }
+  def value?(value) = values.include?(value)
+
+  def has_value?(value) = values.include?(value)
+
+  # (these and their kin do not call a subclass's own [], []=, key? or fetch, as CRuby's do not: __core__, below)
+  def fetch_values(*keys, &block)
+    me = self
+    keys.map { |key| block ? me.__core__fetch(key, &block) : me.__core__fetch(key) }
+  end
+
+  def store(key, value)
+    me = self
+    me.__core__op_aset(key, value)
+    value
+  end
+
+  def assoc(key)
+    me = self
+    me.__core__each_pair { |name, value| return [name, value] if name == key }
+    nil
+  end
+
+  def replace(other)
+    me = self
+    me.__core__clear
+    other.each_pair { |key, value| me.__core__op_aset(key, value) }
+    me
+  end
+
+  def reject!(&block)
+    return to_enum(:reject!) unless block
+
+    before = size
+    delete_if(&block)
+    before == size ? nil : self
+  end
+
+  def transform_values!(&block)
+    return to_enum(:transform_values!) unless block
+
+    me = self
+    me.__core__keys.each { |key| me.__core__op_aset(key, block.call(me.__core__op_aref(key))) }
+    me
+  end
+
+  def rassoc(value)
+    each { |key, other| return [key, other] if other == value }
+    nil
+  end
+
+  def sort_by(&block) = block ? to_a.sort_by(&block) : to_enum(:sort_by)
+
+  def group_by(&block) = block ? to_a.group_by(&block) : to_enum(:group_by)
+
+  def filter_map(&block) = to_a.filter_map(&block)
+
+  def flat_map(&block) = to_a.flat_map(&block)
+
+  def collect_concat(&block) = to_a.flat_map(&block)
+
+  def minmax_by(&block) = to_a.minmax_by(&block)
+
+  def each_entry(&block)
+    return to_a.each unless block
+
+    to_a.each(&block)
+    self
+  end
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def uniq(&block) = block ? to_a.uniq(&block) : to_a.uniq
+
+  def chunk_while(&block) = to_a.chunk_while(&block)
+
+  def sort(&block) = block ? to_a.sort(&block) : to_a.sort
+
+  def tally = to_a.tally
+
+  def take(count) = first(count)
+
+  def drop(count) = to_a.drop(count)
+
+  def cycle(count = nil, &block) = to_a.cycle(count, &block)
+
+  def zip(*others)
+    lists = others.map(&:to_a)
+    to_a.map.with_index { |value, index| [value, *lists.map { |list| list[index] }] }
+  end
+
+  def take_while(&block) = to_a.take_while(&block)
+
+  def first(count = nil) = count ? to_a.first(count) : to_a.first
+
+  def count(*pair, &block)
+    return size if pair.empty? && !block
+
+    block ? to_a.count(&block) : to_a.count(pair[0])
+  end
+
+  def min(count = nil, &block) = Enumerable.__extreme(to_a, count, block, false)
+
+  def max(count = nil, &block) = Enumerable.__extreme(to_a, count, block, true)
+
+  def minmax = to_a.minmax
+
+  def to_h(&block) = block ? to_a.to_h(&block) : self
+
+  def each_slice(size, &block)
+    return to_a.each_slice(size) unless block
+
+    to_a.each_slice(size, &block)
+    self
+  end
+
+  def each_cons(size, &block)
+    return to_a.each_cons(size) unless block
+
+    to_a.each_cons(size, &block)
+    self
+  end
+
+  def shift
+    return nil if empty?
+
+    key = keys.first
+    [key, delete(key)]
+  end
+
+  def compact!
+    size = self.size
+    delete_if { |_key, value| value.nil? }
+    size == self.size ? nil : self
+  end
+
+  def transform_keys!(names = nil, &block)
+    pairs = map { |key, value| [names&.key?(key) ? names[key] : (block ? block.call(key) : key), value] }
+    me = self
+    me.__core__clear
+    pairs.each { |key, value| me.__core__op_aset(key, value) }
+    self
+  end
+end
+
+class Range
+  # (a builtin answers these for the blocks and arguments it knows; the rest go through the Array)
+  def sum(start = 0, &block) = block ? to_a.sum(start, &block) : to_a.sum(start)
+
+  def collect_concat(&block) = to_a.flat_map(&block)
+
+  def partition(&block) = block ? to_a.partition(&block) : to_enum(:partition)
+
+  def group_by(&block) = block ? to_a.group_by(&block) : to_enum(:group_by)
+
+  def sort_by(&block) = block ? to_a.sort_by(&block) : to_enum(:sort_by)
+
+  def min_by(count = nil, &block)
+    return to_enum(:min_by) unless block
+
+    count ? to_a.min_by(count, &block) : to_a.min_by(&block)
+  end
+
+  def max_by(count = nil, &block)
+    return to_enum(:max_by) unless block
+
+    count ? to_a.max_by(count, &block) : to_a.max_by(&block)
+  end
+
+  def minmax_by(&block) = to_a.minmax_by(&block)
+
+  def each_entry(&block)
+    return to_a.each unless block
+
+    to_a.each(&block)
+    self
+  end
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def uniq(&block) = block ? to_a.uniq(&block) : to_a.uniq
+
+  def chunk_while(&block) = to_a.chunk_while(&block)
+
+  def sort(&block) = block ? to_a.sort(&block) : to_a.sort
+
+  def tally = to_a.tally
+
+  def take(count) = first(count)
+
+  def drop(count) = to_a.drop(count)
+
+  def cycle(count = nil, &block) = to_a.cycle(count, &block)
+
+  def zip(*others)
+    lists = others.map(&:to_a)
+    to_a.map.with_index { |value, index| [value, *lists.map { |list| list[index] }] }
+  end
+
+  def compact = to_a
+
+  def any?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 1
+
+  def count(*value, &block)
+    return to_a.count(&block) if block
+
+    value.empty? ? to_a.size : to_a.count(value[0])
+  end
+  def minmax = [min, max]
+
+  def each_slice(size, &block)
+    return to_a.each_slice(size) unless block
+
+    to_a.each_slice(size, &block)
+    self
+  end
+
+  def each_cons(size, &block)
+    return to_a.each_cons(size) unless block
+
+    to_a.each_cons(size, &block)
+    self
+  end
+
+  def reverse_each(&block)
+    return to_a.reverse_each unless block
+
+    to_a.reverse_each(&block)
+    self
+  end
+end
+
+class Set
+  def inject(*args, &block) = to_a.inject(*args, &block)
+
+  def reduce(*args, &block) = to_a.inject(*args, &block)
+
+  def collect_concat(&block) = to_a.flat_map(&block)
+
+  def minmax_by(&block) = to_a.minmax_by(&block)
+
+  def one?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 2) == 1
+
+  def none?(*pattern, &block) = Enumerable.__matches(self, pattern, block, 1) == 0
+
+  def chunk_while(&block) = to_a.chunk_while(&block)
+
+  def drop(count) = to_a.drop(count)
+
+  def cycle(count = nil, &block) = to_a.cycle(count, &block)
+
+  def lazy = to_a.lazy
+
+  def min(count = nil, &block) = Enumerable.__extreme(to_a, count, block, false)
+
+  def max(count = nil, &block) = Enumerable.__extreme(to_a, count, block, true)
+
+  def each_entry(&block)
+    return to_a.each unless block
+
+    each(&block)
+  end
+
+  def each_cons(size, &block)
+    return to_a.each_cons(size) unless block
+
+    to_a.each_cons(size, &block)
+    self
+  end
+end
+
+class Symbol
+  def match(pattern, position = 0)
+    pattern = Regexp.new(pattern) if pattern.is_a?(String)
+    pattern.match(name, position)
+  end
+
+  def match?(pattern, position = 0)
+    pattern = Regexp.new(pattern) if pattern.is_a?(String)
+    pattern.match?(name, position)
+  end
+end
+
+class Rational
+  def coerce(other)
+    case other
+    when Integer then [Rational(other, 1), self]
+    when Float then [other, to_f]
+    when Rational then [other, self]
+    else raise TypeError, "#{other.class} can't be coerced into Rational"
+    end
+  end
+end
+
+class Dir
+  def self.foreach(path, &block)
+    return Dir.entries(path).each unless block
+
+    Dir.entries(path).each(&block)
+    nil
+  end
+
+  def self.each_child(path, &block)
+    return Dir.children(path).each unless block
+
+    Dir.children(path).each(&block)
+    nil
+  end
+end
+
+class Regexp
+  # The global limit of a match's time: kept and answered, but no match is stopped by it
+  def self.__super__timeout = @__timeout
+  def self.__super__timeout=(seconds)
+    raise ArgumentError, "invalid timeout: #{seconds.inspect}" if seconds && seconds.to_f <= 0
+    @__timeout = seconds&.to_f
+  end
+
+  # the group names in the order of the source (an escaped character is skipped)
+  def names = source.scan(/\\.|\(\?<([A-Za-z_]\w*)>/m).flatten.compact.uniq
+
+  def options
+    text = inspect
+    flags = text[text.rindex("/"), text.size]
+    (flags.include?("i") ? 1 : 0) | (flags.include?("x") ? 2 : 0) | (flags.include?("m") ? 4 : 0)
+  end
+end
+
+class MatchData
+  def to_a = [self[0], *captures]
+
+  def length = to_a.length
+
+  def size = to_a.length
+
+  def deconstruct = captures
+
+  def names = regexp.names
+
+  def named_captures(symbolize_names: false) = names.to_h { |name| [symbolize_names ? name.to_sym : name, self[name]] }
+
+  def values_at(*indexes) = to_a.values_at(*indexes)
+end
+
+class Exception
+  def full_message(highlight: false, order: :top)
+    lines = backtrace || []
+    head = "#{lines.first || $PROGRAM_NAME}: #{message} (#{self.class})"
+    [head, *lines.drop(1).map { |line| "\tfrom #{line}" }].join("\n")
+  end
+end
+
+class String
+  def to_str = to_s
+  def byteindex(pattern, offset = 0)
+    offset += bytesize if offset < 0
+    return nil if offset < 0 || offset > bytesize
+
+    before, found, = byteslice(offset, bytesize - offset).partition(pattern)
+    found.empty? && !(pattern.is_a?(String) && pattern.empty?) ? nil : offset + before.bytesize
+  end
+
+  def chr = self[0, 1]
+
+  def hex = __radix(16)
+
+  def oct = __radix(8)
+
+  private def __radix(base)
+    text = lstrip
+    negative = text.start_with?("-")
+    text = text[1, text.size - 1] if text.start_with?("-", "+")
+    prefix = text[0, 2].downcase
+    if prefix == "0x"
+      base = 16
+      text = text[2, text.size - 2]
+    elsif base == 8 && prefix == "0b"
+      base = 2
+      text = text[2, text.size - 2]
+    end
+    number = text.to_i(base)
+    negative ? -number : number
+  end
+
+  def clear = replace("")
+
+  def upto(last, exclusive = false, &block)
+    return to_enum(:upto, last, exclusive) unless block
+
+    text = self
+    until text.size > last.size
+      at_end = text == last
+      block.call(text) unless at_end && exclusive
+      break if at_end
+
+      text = text.succ
+    end
+    self
+  end
+
+  def each_grapheme_cluster(&block)
+    return grapheme_clusters.each unless block
+
+    grapheme_clusters.each(&block)
+    self
+  end
+
+  def unicode_normalize(form = :nfc)
+    return dup if ascii_only?
+
+    raise NotImplementedError, "String#unicode_normalize(#{form.inspect}) of a non-ASCII String is not in a closed program"
+  end
+
+  def unicode_normalized?(form = :nfc) = unicode_normalize(form) == self
+
+  def succ! = replace(succ)
+
+  def next! = replace(succ)
+
+  def __super__upcase!; me = self; other = me.upcase; other == me ? nil : me.replace(other); end
+  def __super__downcase!; me = self; other = me.downcase; other == me ? nil : me.replace(other); end
+  def __super__capitalize!; me = self; other = me.capitalize; other == me ? nil : me.replace(other); end
+  def __super__swapcase!; me = self; other = me.swapcase; other == me ? nil : me.replace(other); end
+  def __super__squeeze!(*sets); me = self; other = sets.empty? ? me.squeeze : me.squeeze(sets[0]); other == me ? nil : me.replace(other); end
+  def __super__strip!; me = self; me.__core__strip!; end
+  def __super__lstrip!; me = self; me.__core__lstrip!; end
+  def __super__rstrip!; me = self; me.__core__rstrip!; end
+  def __super__reverse!; me = self; me.__core__reverse!; end
+
+  # delete, count of several sets (a character of every one of them), and of a splat
+  def __super__delete(*sets); me = self
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if sets.empty?
+    return me.__core__delete(sets[0]) if sets.size == 1
+    kept = me.chars.reject { |char| sets.all? { |set| char.__core__delete(set).empty? } }.join
+    kept.force_encoding(me.encoding)
+  end
+
+  def __super__count(*sets); me = self
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if sets.empty?
+    return me.__core__count(sets[0]) if sets.size == 1
+    me.chars.count { |char| sets.all? { |set| char.__core__delete(set).empty? } }
+  end
+
+  def delete!(*sets)
+    kept = delete(*sets)
+    kept == self ? nil : replace(kept)
+  end
+
+  def dump
+    text = b.inspect.gsub('\\e', '\\x1B')
+    raise NotImplementedError, "String#dump of a non-ASCII String is not in a closed program" unless ascii_only?
+
+    text
+  end
+end
+
+class Integer
+  # chr(encoding): the character of the code point self (chr of no argument is the runtime's)
+  def __super__chr(*args); me = self
+    return me.__core__chr if args.empty?
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    enc = args[0].is_a?(Encoding) ? args[0] : Encoding.find(args[0])
+    if enc == Encoding::UTF_8
+      raise RangeError, "#{self} out of char range" if self < 0 || self > 0x10ffff
+      raise RangeError, "invalid codepoint 0x#{to_s(16).upcase} in UTF-8" if self >= 0xd800 && self <= 0xdfff
+      return [self].pack('U')
+    end
+    raise RangeError, "#{self} out of char range" if self < 0
+    # (CRuby 4.0.10's message; 4.0.6 says "out of char range")
+    raise RangeError, "invalid codepoint 0x#{to_s(16).upcase} in #{enc.name}" if self > 255
+    raise RangeError, "invalid codepoint 0x#{to_s(16).upcase} in US-ASCII" if enc == Encoding::US_ASCII && self > 127
+    [self].pack('C').force_encoding(enc)
+  end
+  def to_int = self
+  def to_c = Complex(self, 0)
+  def rationalize(eps = nil) = Rational(self, 1)
+  def pred = self - 1
+
+  def ord = self
+
+  def magnitude = abs
+
+  def integer? = true
+
+  def gcd(other)
+    a = abs
+    b = other.abs
+    a, b = b, a % b until b == 0
+    a
+  end
+
+  def lcm(other) = self == 0 || other == 0 ? 0 : (self / gcd(other) * other).abs
+
+  def digits(base = 10)
+    raise Math::DomainError, "out of domain" if self < 0
+
+    rest = self
+    found = [rest % base]
+    found << (rest % base) while (rest /= base) > 0
+    found
+  end
+
+  def fdiv(other) = to_f / other
+
+  def modulo(other) = self % other
+
+  def remainder(other)
+    rest = self % other
+    rest != 0 && (self < 0) != (other < 0) ? rest - other : rest
+  end
+
+  def pow(exponent, modulus = nil)
+    return self**exponent if modulus.nil?
+
+    result = 1
+    base = self % modulus
+    while exponent > 0
+      result = result * base % modulus if exponent & 1 == 1
+      base = base * base % modulus
+      exponent >>= 1
+    end
+    result % modulus
+  end
+
+  def coerce(other)
+    return [other, self] if other.is_a?(Integer)
+
+    [Float(other), to_f]
+  end
+end
+
+class Float
+  def to_int = to_i
+  def integer? = false
+
+  def magnitude = abs
+
+  def fdiv(other) = self / other
+
+  def modulo(other) = self % other
+
+  def coerce(other) = [Float(other), self]
+end
+
+class Proc
+  def >>(other) = __compose(other, self)
+
+  def <<(other) = __compose(self, other)
+
+  def yield(*args) = call(*args)
+
+  def curry(count = nil)
+    count ||= arity < 0 ? -arity - 1 : arity
+    __curry(count, [])
+  end
+
+  private def __compose(outer, inner) = lambda { |*args, **options| outer.call(inner.call(*args, **options)) }
+
+  private def __curry(count, given)
+    lambda do |*args|
+      all = given + args
+      all.size >= count ? call(*all) : __curry(count, all)
+    end
+  end
+end
+
+class Struct
+  include Enumerable
+
+  def to_h(&block)
+    pairs = members.map { |name| [name, self[name]] }
+    return pairs.to_h unless block
+
+    pairs.map { |name, value| block.call(name, value) }.to_h
+  end
+
+  def to_a = members.map { |name| self[name] }
+
+  def deconstruct = to_a
+
+  def values = to_a
+
+  def each(&block)
+    return to_a.each unless block
+
+    to_a.each(&block)
+    self
+  end
+
+  def each_pair(&block)
+    return to_h.to_a.each unless block
+
+    to_h.each(&block)
+    self
+  end
+
+  def size = members.size
+  def length = members.size
+
+  def values_at(*indexes) = to_a.values_at(*indexes)
+
+  def dig(name, *rest)
+    value = self[name]
+    rest.empty? || value.nil? ? value : value.dig(*rest)
+  end
 end
 
 # rbconfig.rb is the host's (generated at the CRuby build), so no source list holds it; ActiveSupport reads
@@ -27,9 +1112,14 @@ end
 # keys a library reads, with the values of a Linux host.
 module RbConfig
   CONFIG = {
-    "host_os" => "linux", "target_os" => "linux", "arch" => "x86_64-linux", "ruby_version" => "3.4.0", "MAJOR" => "3",
-    "MINOR" => "4", "TEENY" => "0", "libdir" => "/usr/local/lib", "bindir" => "/usr/local/bin", "EXEEXT" => "",
-    "ruby_install_name" => "ruby", "RUBY_INSTALL_NAME" => "ruby", "DLEXT" => "so"
+    "host_os" => "linux", "target_os" => "linux", "arch" => "x86_64-linux", "ruby_version" => "4.0.0", "MAJOR" => "4",
+    "MINOR" => "0", "TEENY" => "0", "libdir" => "/usr/local/lib", "prefix" => "/usr/local",
+    "exec_prefix" => "/usr/local", "rubylibprefix" => "/usr/local/lib/ruby", "rubylibdir" => "/usr/local/lib/ruby/4.0.0",
+    "rubyarchdir" => "/usr/local/lib/ruby/4.0.0/x86_64-linux", "archdir" => "/usr/local/lib/ruby/4.0.0/x86_64-linux",
+    "sitelibdir" => "/usr/local/lib/ruby/site_ruby/4.0.0", "vendorlibdir" => "/usr/local/lib/ruby/vendor_ruby/4.0.0", "SOEXT" => "so",
+    "bindir" => "/usr/local/bin", "EXEEXT" => "",
+    "ruby_install_name" => "ruby", "RUBY_INSTALL_NAME" => "ruby", "DLEXT" => "so",
+    "host_cpu" => "x86_64", "target_cpu" => "x86_64", "RUBY_SO_NAME" => "ruby", "EXECUTABLE_EXTS" => "", "UNICODE_VERSION" => "17.0.0"
   }.freeze
 
   def self.ruby = File.join(CONFIG["bindir"], CONFIG["ruby_install_name"] + CONFIG["EXEEXT"])
@@ -39,6 +1129,63 @@ end
 # program (the collector keeps the map's keys), so a map that holds its keys by identity is the same to a program that
 # never lets a key go. Not a collector-aware weak table.
 module ObjectSpace
+  # Finalizers run when the program ends, after its at_exit blocks (this one is the first registered), as CRuby runs those of the
+  # objects still alive then; an object that is collected earlier has its finalizer run then too, not at the collection.
+  @finalizers = {}
+
+  def self.define_finalizer(object, callable = nil, &block)
+    callable ||= block
+    raise ArgumentError, "wrong type argument #{callable.class} (should be callable)" unless callable.respond_to?(:call)
+    raise ArgumentError, "cannot define finalizer for #{object.class}" if
+      Integer === object || Float === object || Symbol === object || object.nil? || object == true || object == false
+    raise FrozenError, "can't modify frozen #{object.class}: #{object.inspect}" if object.frozen?
+
+    (@finalizers[object.object_id] ||= []) << callable
+    [0, callable]
+  end
+
+  def self.undefine_finalizer(object)
+    @finalizers.delete(object.object_id)
+    object
+  end
+
+  def self.__run_finalizers
+    until @finalizers.empty?
+      id, callables = @finalizers.shift
+      callables.each do |callable|
+        callable.call(id)
+      rescue StandardError
+        nil
+      end
+    end
+  end
+  at_exit { ObjectSpace.__run_finalizers }
+
+  # The functions of the objspace extension, which read CRuby's heap: objspace.rb and the gems that require it load, and a call raises
+  class << self
+    def memsize_of(*) = __no_heap_report
+    def memsize_of_all(*) = __no_heap_report
+    def count_objects_size(*) = __no_heap_report
+    def count_symbols(*) = __no_heap_report
+    def count_tdata_objects(*) = __no_heap_report
+    def count_imemo_objects(*) = __no_heap_report
+    def reachable_objects_from(*) = __no_heap_report
+    def trace_object_allocations(*) = __no_heap_report
+    def trace_object_allocations_start(*) = __no_heap_report
+    def trace_object_allocations_stop(*) = __no_heap_report
+    def trace_object_allocations_clear(*) = __no_heap_report
+    def allocation_sourcefile(*) = __no_heap_report
+    def allocation_sourceline(*) = __no_heap_report
+    def allocation_class_path(*) = __no_heap_report
+    def allocation_method_id(*) = __no_heap_report
+    def allocation_generation(*) = __no_heap_report
+    def _dump(*) = __no_heap_report
+    def _dump_all(*) = __no_heap_report
+    def _dump_shapes(*) = __no_heap_report
+
+    private def __no_heap_report = raise(NotImplementedError, "objspace reads CRuby's heap, which a compiled program does not have")
+  end
+
   class WeakMap
     include Enumerable
 
@@ -85,10 +1232,11 @@ module ObjectSpace
   end
 end
 
+# STAND-IN psych (scripts/mrbbc-cx-ext.rb --prepare leaves it out of the prelude of a build that links the extension)
 # psych.so's classes (the C part of Psych, over libyaml): psych's Ruby files name them at load (Psych::Parser::ANY in
 # nodes/stream.rb, `class Emitter < Psych::Handler`, the visitors' bases) and psych.rb reads LIBYAML_VERSION. Nothing at load
-# parses or dumps a document, so the classes exist and the entry points that need libyaml raise NotImplementedError (the
-# closed world has no libyaml; a program that loads YAML needs the extension linked: docs/notes/discourse-closed-world-audit.md).
+# parses or dumps a document, so the classes exist and the entry points that need libyaml raise NotImplementedError (a
+# program that reads YAML links the extension: scripts/mrbbc-cx-ext.rb's psych).
 module Psych
   LIBYAML_VERSION = "0.2.5"
 
@@ -147,6 +1295,8 @@ module Psych
   end
 end
 
+# END STAND-IN
+
 # Thread.each_caller_location (Ruby 3.2+; ActiveSupport::BacktraceCleaner picks its implementation by its arity): the frames
 # caller_locations has, which are the one stand-in frame of a closed program
 def Thread.each_caller_location
@@ -154,9 +1304,239 @@ def Thread.each_caller_location
   nil
 end
 
-# Thread variables (i18n and concurrent-ruby keep their state in them): one table a thread, which a closed program has one of,
-# shared by its fibers, apart from Thread#[]
+# Thread: green threads. The program is one OS thread, and each thread is a fiber (the runtime's mrbbc_thread) that runs until it
+# waits: join, value, sleep, Thread.pass, a lock or an empty queue another thread has to give, a ConditionVariable, or a socket
+# (Thread.__park, which the runtime calls too once a thread was made). So a thread that never waits is never interrupted, and a
+# blocking call into C (a database query) blocks them all. Threads left when the program ends just stop, as CRuby's do.
+#
+# Thread variables (i18n and concurrent-ruby keep their state in them) are one table a thread, shared by its fibers, apart from
+# Thread#[]
 class Thread
+  # (what kill raises in the thread, so that its ensures run)
+  class Killed__ < Exception; end
+
+  attr_accessor :name, :priority, :report_on_exception, :abort_on_exception, :__state, :__until, :__fd, :__write, :__on, :__seq,
+                :__pending, :__fiber, :__timed_out, :__limit
+
+  def self.report_on_exception = @report != false
+  def self.report_on_exception=(value)
+    @report = value ? true : false
+  end
+  def self.abort_on_exception = @abort ? true : false
+  def self.abort_on_exception=(value)
+    @abort = value ? true : false
+  end
+  def self.main = @main || current
+  def self.list = @main ? @threads.dup : [current]
+  def self.start(*args, **opts, &block) = new(*args, **opts, &block)
+  def self.fork(*args, **opts, &block) = new(*args, **opts, &block)
+  def self.exit = current.kill
+  def self.kill(thread) = thread.kill
+  def self.handle_interrupt(_mask) = yield
+  def self.pending_interrupt?(_error = nil) = false
+  def self.pass
+    __park(0, nil, false, nil) if @main
+    nil
+  end
+  def self.stop
+    sleep
+    nil
+  end
+
+  def self.__register(thread)
+    unless @main
+      @main = current
+      @main.__state = :ready
+      @threads = [@main]
+      @seq = 0
+      __mrbbc_thread(1, proc { |secs, fd, write, on| secs == false ? Thread.__wake(on, true) : Thread.__park(secs, fd, write, on) })
+    end
+    @threads << thread
+  end
+
+  def self.__now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  # The running thread waits for the time, the file descriptor or the object (all nil: for a wakeup); true when it did not end by
+  # the time. What another thread left for it (Thread#raise, kill) is raised here, and the limit of a Timeout.timeout around it.
+  def self.__park(secs, fd, write, on)
+    me = current
+    limit = me.__limit
+    stop = secs && __now + secs
+    stop = limit if limit && (!stop || limit < stop)
+    me.__until = stop
+    me.__fd = fd
+    me.__write = write
+    me.__on = on
+    me.__seq = (@seq += 1)
+    me.__timed_out = false
+    me.__state = :parked
+    __switch(me, false)
+    if (error = me.__pending)
+      me.__pending = nil
+      raise error
+    end
+    raise Timeout::ExitException if limit && me.__timed_out && __now >= limit
+    !me.__timed_out
+  end
+
+  # one thread that waits for the object, the first that came, or all of them, may go on
+  def self.__wake(on, all)
+    waiting = @threads.select { |t| t.__state == :parked && t.__on.equal?(on) }
+    waiting = [waiting.min_by { |t| t.__seq }] unless all || waiting.empty?
+    waiting.each { |t| t.__state = :ready }
+    nil
+  end
+
+  # runs the next thread that can: the ones after me in the list first, me last
+  def self.__switch(me, ends)
+    at = @threads.index { |t| t.equal?(me) } || 0
+    order = @threads.rotate(at + 1)
+    @threads.delete_at(at) if ends
+    order.pop if ends
+    nxt = nil
+    until (nxt = __ready(order))
+      # nothing can ever go on: CRuby ends the program with this error in the main thread
+      @main.__pending = ThreadError.new("No live threads left. Deadlock?")
+    end
+    nxt.__state = :ready
+    nxt.__until = nxt.__fd = nxt.__on = nil
+    return if nxt.equal?(me)
+    me.__fiber = Fiber.current unless ends # (the fiber that waits, which may be an Enumerator's in the thread)
+    __mrbbc_thread(0, nxt, nxt.__fiber, ends)
+  end
+
+  def self.__ready(order)
+    loop do
+      go = order.any? { |t| t.__state == :ready || t.__pending }
+      timers = order.select { |t| t.__until && t.__state == :parked }
+      files = order.select { |t| t.__fd && t.__state == :parked }
+      return nil if !go && timers.empty? && files.empty?
+      unless timers.empty? && files.empty?
+        first = timers.map(&:__until).min
+        wait = go ? 0 : first && [first - __now, 0].max
+        if !files.empty? || wait != 0
+          ready = __mrbbc_thread(4, files.map(&:__fd), files.map { |t| t.__write ? true : false }, wait)
+          files.each_with_index { |t, i| t.__state = :ready if ready[i] }
+        end
+        now = __now
+        timers.each do |t|
+          next unless t.__state == :parked && t.__until <= now
+          t.__timed_out = true
+          t.__state = :ready
+        end
+      end
+      found = order.find { |t| t.__state == :ready || t.__pending }
+      return found if found
+    end
+  end
+
+  def initialize(*args, **opts, &block)
+    ::Kernel.raise(ThreadError, "must be called with a block") unless block
+    @report_on_exception = Thread.report_on_exception
+    @abort_on_exception = false
+    @priority = 0
+    @__state = :ready
+    Thread.__register(self)
+    @__fiber = Fiber.new { __run(block, args, opts) }
+  end
+
+  def __run(block, args, opts)
+    begin
+      if (error = @__pending)
+        @__pending = nil
+        ::Kernel.raise(error)
+      end
+      @value = opts.empty? ? block.call(*args) : block.call(*args, **opts)
+    rescue Killed__
+      nil
+    rescue SystemExit => e
+      Thread.main.__pending = e
+    rescue Exception => e
+      @exception = e
+      if @report_on_exception
+        $stderr.write("#{inspect} terminated with exception (report_on_exception is true):\n#{e.full_message(highlight: false)}")
+      end
+      Thread.main.__pending = e if @abort_on_exception || Thread.abort_on_exception
+    end
+    @__state = :dead
+    @__fiber = nil
+    Thread.__wake(self, true)
+    Thread.__switch(self, true)
+  end
+
+  def alive? = @__state != :dead
+  def stop? = @__state == :dead || (@__state == :parked && !equal?(Thread.current))
+
+  def status
+    return @exception ? nil : false if @__state == :dead
+    @__state == :parked ? "sleep" : "run"
+  end
+
+  def join(limit = nil)
+    ::Kernel.raise(ThreadError, "Target thread must not be current thread") if equal?(Thread.current)
+    ::Kernel.raise(ThreadError, "Target thread must not be main thread") if equal?(Thread.main)
+    stop = limit && Thread.__now + limit
+    while alive?
+      left = stop && stop - Thread.__now
+      return nil if left && left < 0
+      Thread.__park(left, nil, false, self)
+    end
+    ::Kernel.raise(@exception) if @exception
+    self
+  end
+
+  def value
+    join
+    @value
+  end
+
+  def wakeup
+    ::Kernel.raise(ThreadError, "killed thread") unless alive?
+    @__state = :ready
+    self
+  end
+
+  def run
+    wakeup
+    Thread.pass
+    self
+  end
+
+  def raise(*args)
+    return ::Kernel.raise(*args) if equal?(Thread.current)
+    return nil unless alive?
+    error = args.empty? ? RuntimeError.new("unhandled exception") : args[0]
+    @__pending = error.is_a?(String) ? RuntimeError.new(error) : args.size > 1 ? error.exception(args[1]) : error.exception
+    nil
+  end
+
+  def kill
+    return self unless alive?
+    ::Kernel.raise(SystemExit) if equal?(Thread.main) && equal?(Thread.current)
+    ::Kernel.raise(Killed__) if equal?(Thread.current)
+    @__pending = Killed__.new
+    self
+  end
+  alias terminate kill
+  alias exit kill
+
+  def group = nil
+  def native_thread_id = Process.pid
+  def pending_interrupt?(_error = nil) = !@__pending.nil?
+  def backtrace(*) = alive? ? [] : nil
+  def key?(name) = !self[name].nil?
+
+  def fetch(name, *default)
+    value = self[name]
+    return value unless value.nil?
+    return yield(name) if block_given?
+    ::Kernel.raise(KeyError, "key not found: #{name.to_sym.inspect}") if default.empty?
+    default[0]
+  end
+
+  def inspect = "#<Thread:0x#{(object_id * 8).to_s(16).rjust(16, "0")}#{"@#{@name}" if @name} #{status || "dead"}>"
+  def to_s = inspect
+
   def thread_variable_get(name)
     @thread_variables && @thread_variables[thread_variable_name(name)]
   end
@@ -177,7 +1557,7 @@ class Thread
 
   def thread_variable_name(name)
     return name if name.is_a?(Symbol)
-    raise TypeError, "#{name.inspect} is not a symbol nor a string" unless name.is_a?(String)
+    ::Kernel.raise(TypeError, "#{name.inspect} is not a symbol nor a string") unless name.is_a?(String)
 
     name.to_sym
   end
@@ -186,10 +1566,62 @@ end
 # TCP client sockets: the part of socket.so (left out of a closed program's sources) that Discourse's clients use (redis-client,
 # net-http, net-imap, net-pop, excon), over the runtime's mrbbc_sock. No servers, no UDP or Unix sockets and no TLS (OpenSSL is
 # a native extension); name resolution blocks without a time limit (resolv_timeout is not kept). A host runtime only.
+# KeyError#key and NoMethodError#args (the runtime keeps them with the error; NameError#name and receiver are its own)
+class KeyError
+  def key = (me = self; me.__error_info(:name))
+end
+class NameError
+  def receiver = (me = self; me.__error_info(:receiver))
+end
+class KeyError
+  def receiver = (me = self; me.__error_info(:receiver))
+end
+class FrozenError
+  def receiver = (me = self; me.__error_info(:receiver))
+end
+class NoMethodError
+  def args = (me = self; me.__error_info(:args))
+end
+
 class SocketError < StandardError
 end
 
 class IO
+  # IO.read and File.read with a length, an offset or an encoding (the runtime reads a whole file of the default one)
+  def self.__super__read(path, length = nil, offset = nil, mode: "r", encoding: nil, external_encoding: nil, binmode: false)
+    me = self
+    text = me.__core__read(path)
+    if length || offset
+      raise ArgumentError, "negative length #{length} given" if length && length < 0
+      size = text.bytesize
+      start = offset || 0
+      return (length.nil? || length == 0 ? "" : nil) if start >= size
+      text = text.byteslice(start, length || size)
+      return text.force_encoding(Encoding::BINARY) if length
+    end
+    named = (encoding || external_encoding || mode.to_s.split(":", 2)[1])
+    if named.nil?
+      return binmode || mode.to_s.include?("b") ? text.force_encoding(Encoding::BINARY) : text
+    end
+    if named.is_a?(String)
+      raise NotImplementedError, "transcoding a file as it is read is not supported (#{named})" if named.include?(":")
+      if named.downcase.start_with?("bom|")
+        named = named[4, named.size]
+        text = text.byteslice(3, text.bytesize) if text.byteslice(0, 3).bytes == [239, 187, 191]
+      end
+    end
+    text.force_encoding(named)
+  end
+
+  # (the runtime keeps no encoding of a file: the one a file opened to be read as text has)
+  def __super__external_encoding = Encoding.default_external
+
+  SEEK_SET = 0
+  SEEK_CUR = 1
+  SEEK_END = 2
+  READABLE = 1
+  PRIORITY = 2
+  WRITABLE = 4
   module WaitReadable
   end
 
@@ -202,6 +1634,61 @@ class IO
 
   class EAGAINWaitWritable < Errno::EAGAIN
     include WaitWritable
+  end
+
+  class EINPROGRESSWaitReadable < Errno::EINPROGRESS
+    include WaitReadable
+  end
+
+  class EINPROGRESSWaitWritable < Errno::EINPROGRESS
+    include WaitWritable
+  end
+
+  EWOULDBLOCKWaitReadable = EAGAINWaitReadable
+  EWOULDBLOCKWaitWritable = EAGAINWaitWritable
+end
+
+# ARGF as a value to compare with or to tell apart (csv/parser.rb); reading from it is not supported
+ARGF = Object.new unless defined?(ARGF)
+
+# (the runtime's File does not inherit IO's class methods)
+class File
+  def self.__super__read(path, length = nil, offset = nil, **opts) = IO.read(path, length, offset, **opts)
+  def __super__external_encoding = Encoding.default_external
+
+  # (of a File read whole; one with a descriptor has the runtime's)
+  def __super__gets(chomp: false)
+    me = self
+    return if me.eof?
+
+    line = me.readline
+    chomp ? line.chomp : line
+  end
+
+  def __super__readlines(chomp: false)
+    me = self
+    lines = []
+    lines << (chomp ? me.readline.chomp : me.readline) until me.eof?
+    lines
+  end
+
+  # path(name): the String of a path, or of an object with to_path
+  def self.__super__path(name)
+    name = name.to_path if !name.is_a?(String) && name.respond_to?(:to_path)
+    name = name.to_str if !name.is_a?(String) && name.respond_to?(:to_str)
+    raise TypeError, "no implicit conversion of #{name.nil? ? "nil" : name.class} into String" unless name.is_a?(String)
+    raise ArgumentError, "path name contains null byte" if name.include?("\0")
+
+    name
+  end
+
+  # foreach(path) { |line| }: each line of the file as it is read; without a block an Enumerator
+  def self.__super__foreach(path, chomp: false, &block)
+    me = self
+    return Enumerator.new { |lines| me.foreach(path, chomp: chomp) { |line| lines << line } } unless block
+
+    me.open(path) { |file| file.each_line { |line| block.call(chomp ? line.chomp : line) } }
+    nil
   end
 end
 
@@ -247,6 +1734,8 @@ class BasicSocket
     socket
   end
 
+  def self.for_fd(fd) = __open(fd)
+
   def __adopt(fd)
     @fd = fd
     @rbuf = "".b
@@ -269,13 +1758,37 @@ class BasicSocket
     return if @fd.nil?
     fd = @fd
     @fd = nil
-    __mrbbc_sock(4, fd)
+    __mrbbc_sock(4, fd) if @autoclose # (a descriptor that a library owns: libpq's)
     nil
   end
 
   def __check
     raise IOError, "closed stream" if @fd.nil?
   end
+
+  # wait(events, timeout): the events that are ready, or nil after the timeout; wait(timeout) is wait_readable's
+  def wait(*args)
+    return wait_readable(args[0]) if args.size != 2 || args.any?(Symbol)
+    events, timeout = args
+    __check
+    read = events.anybits?(IO::READABLE)
+    write = events.anybits?(IO::WRITABLE)
+    raise NotImplementedError, "waiting for urgent data alone is not supported" unless read || write # (IO::PRIORITY)
+    if read && write
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout if timeout
+      while (ready = __ready).zero?
+        return if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        wait_readable(0.01)
+      end
+      ready
+    elsif read
+      IO::READABLE if wait_readable(timeout)
+    elsif wait_writable(timeout)
+      IO::WRITABLE
+    end
+  end
+
+  def __ready = (wait_readable(0) ? IO::READABLE : 0) | (wait_writable(0) ? IO::WRITABLE : 0)
 
   def wait_readable(timeout = nil)
     __check
@@ -436,6 +1949,122 @@ class BasicSocket
   end
 end
 
+# an end of a pipe (IO.pipe, Open3.popen3): a socket's buffer over a pipe's descriptor, whose text is of the default encoding
+class IO::Pipe__ < BasicSocket
+  attr_accessor :close_on_exec
+
+  def close_on_exec? = true
+  def tty? = false
+  def isatty = false
+  def set_encoding(*) = self
+
+  def read(size = nil, buffer = nil)
+    data = super
+    size.nil? ? data.force_encoding(Encoding.default_external) : data
+  end
+
+  def gets(separator = "\n", limit = nil, chomp: false)
+    return read.then { |rest| rest.empty? ? nil : rest } if separator.nil?
+    super&.force_encoding(Encoding.default_external)
+  end
+
+  def each_line(chomp: false)
+    return to_enum(:each_line, chomp: chomp) unless block_given?
+    while (line = gets(chomp: chomp))
+      yield line
+    end
+    self
+  end
+
+  def readlines(chomp: false) = each_line(chomp: chomp).to_a
+
+  def puts(*lines)
+    lines = [""] if lines.empty?
+    lines.flatten.each { |line| write(line.to_s.end_with?("\n") ? line.to_s : "#{line}\n") }
+    nil
+  end
+
+  def print(*texts)
+    texts.each { |text| write(text) }
+    nil
+  end
+end
+
+class IO
+  def self.pipe(*_encodings, **_options)
+    ends = __mrbbc_sock(7).map { |fd| IO::Pipe__.__open(fd) }
+    return ends unless block_given?
+    begin
+      yield(*ends)
+    ensure
+      ends.each { |io| io.close unless io.closed? }
+    end
+  end
+end
+
+# the thread that waits for a child (Process.detach, Open3): its value is the child's Process::Status
+class Process::Waiter < Thread
+  attr_reader :pid
+
+  def initialize(pid)
+    @pid = pid
+    super() do
+      pause = 0.001
+      until (status = __mrbbc_sock(9, pid))
+        sleep pause
+        pause = [pause * 2, 0.02].min
+      end
+      status
+    end
+  end
+end
+
+module Process
+  def self.detach(pid) = Process::Waiter.new(pid)
+
+  # (a negative signal, or a name after "-", goes to the process group)
+  def self.kill(signal, *pids)
+    raise ArgumentError, "wrong number of arguments (given 1, expected 2+)" if pids.empty?
+    group = signal.is_a?(Integer) ? signal < 0 : signal.to_s.start_with?("-")
+    signal = signal.is_a?(Integer) ? -signal : signal.to_s.delete_prefix("-") if group
+    pids.each { |pid| __mrbbc_sock(10, group ? -pid : pid, signal) }
+    pids.size
+  end
+end
+
+module Open3
+  def self.popen3(*cmd, **options, &block) = __popen(cmd, options, [true, true, true], block)
+  def self.popen2(*cmd, **options, &block) = __popen(cmd, options, [true, true, false], block)
+  def self.popen2e(*cmd, **options, &block) = __popen(cmd, options, [true, true, :out], block)
+
+  def self.__popen(cmd, options, streams, block)
+    env = cmd.first.is_a?(Hash) ? cmd.shift.map { |k, v| v.nil? ? k.to_s : "#{k}=#{v}" } : []
+    options.each_key do |key|
+      raise NotImplementedError, "Open3's option #{key.inspect} is not supported" unless %i[pgroup chdir new_pgroup close_others].include?(key)
+    end
+    argv = cmd.size == 1 && cmd[0].is_a?(String) ? ["/bin/sh", "-c", cmd[0]] : cmd.map { |c| c.is_a?(Array) ? c[0] : c }
+    pipes = streams.map { |s| s == true ? __mrbbc_sock(7) : nil }
+    child = [pipes[0][0], pipes[1][1], pipes[2] ? pipes[2][1] : streams[2] == :out ? pipes[1][1] : -1]
+    mine = [pipes[0][1], pipes[1][0], pipes[2] && pipes[2][0]].compact.map { |fd| IO::Pipe__.__open(fd) }
+    begin
+      pid = __mrbbc_sock(8, argv, env, child, options[:pgroup] ? true : false, options[:chdir]&.to_s)
+    rescue SystemCallError
+      mine.each(&:close)
+      raise
+    ensure
+      child.uniq.each { |fd| __mrbbc_sock(4, fd) if fd >= 0 }
+    end
+    waiter = Process.detach(pid)
+    return [*mine, waiter] unless block
+    begin
+      block.call(*mine, waiter)
+    ensure
+      mine.each { |io| io.close unless io.closed? }
+      waiter.join
+    end
+  end
+end
+
 class IPSocket < BasicSocket
 end
 
@@ -476,7 +2105,6 @@ class Socket < BasicSocket
 end
 
 class TCPSocket < IPSocket
-  def self.for_fd(fd) = __open(fd)
 
   def self.open(host, port, local_host = nil, local_port = nil, connect_timeout: nil, open_timeout: nil)
     socket = __open(Socket.tcp(host, port, local_host, local_port, connect_timeout: connect_timeout || open_timeout).fileno)
@@ -801,8 +2429,9 @@ class StringIO
   end
 end
 
-# Timeout (timeout.rb is left out of the sources: it needs a watcher Thread, a Mutex and a ConditionVariable). A closed program
-# is one thread, so the block runs to its end: the limit is not enforced.
+# Timeout (timeout.rb is left out of the sources: it needs a watcher Thread, a Mutex and a ConditionVariable). No thread is
+# interrupted while it runs, so the limit is enforced only where the block waits once the program has made a thread
+# (Thread.__park); otherwise the block runs to its end.
 module Timeout
   VERSION = "0.6.1"
 
@@ -815,7 +2444,18 @@ module Timeout
   def self.timeout(sec, klass = nil, message = nil, &block)
     return yield(sec) if sec.nil? || sec == 0
     raise ArgumentError, "Timeout sec must be a non-negative number" if sec.is_a?(Numeric) && sec < 0
-    yield(sec)
+    thread = Thread.current
+    outer = thread.__limit
+    mine = Thread.__now + sec
+    return yield(sec) if outer && outer <= mine
+    begin
+      thread.__limit = mine
+      yield(sec)
+    rescue ExitException
+      raise(klass || Error, message || "execution expired")
+    ensure
+      thread.__limit = outer
+    end
   end
 
   def timeout(*args, &block) = Timeout.timeout(*args, &block)
@@ -829,36 +2469,938 @@ class LoadError < ScriptError
   def path = message.sub("cannot load such file -- ", "")
 end
 
-# ConditionVariable: a closed program is one thread, so a wait has nothing to wait for (it returns at once) and signal and
-# broadcast wake nobody (concurrent-ruby's lockable objects create one)
+# SignalException.new(2), .new("INT"), .new(:SIGINT) or .new(2, "text"), and Interrupt
+class SignalException < Exception
+  attr_reader :signo
+
+  def initialize(signal, text = nil)
+    if signal.is_a?(Integer)
+      name = Signal.signame(signal)
+      raise ArgumentError, "invalid signal number (#{signal})" if signal < 0 || signal > 64
+      @signo = signal
+      super(text || (name ? "SIG#{name}" : "SIG#{signal}"))
+    else
+      name = signal.to_s.delete_prefix("SIG")
+      @signo = Signal.list[name]
+      raise ArgumentError, "unsupported signal 'SIG#{name}'" unless @signo
+      super("SIG#{name}")
+    end
+  end
+
+  def signm = message
+end
+
+class Interrupt < SignalException
+  def initialize(text = "Interrupt") = super(2, text)
+end
+
+class Thread::Backtrace; end
+
+# (a closed program has no source to parse at run time: nothing raises it, but ActiveSupport's SyntaxErrorProxy delegates to one)
+class SyntaxError < ScriptError; end
+
+# ConditionVariable: wait gives the lock back while the other threads run (Thread.__park). When no thread can signal it, a wait
+# returns at once (concurrent-ruby's lockable objects create one)
 class ConditionVariable
-  def wait(mutex, timeout = nil) = self
-  def signal = self
-  def broadcast = self
+  def wait(mutex, timeout = nil)
+    return self if Thread.list.size < 2
+    count = __mrbbc_thread(2, mutex)
+    begin
+      Thread.__park(timeout, nil, false, self) ? self : nil
+    ensure
+      __mrbbc_thread(3, mutex, count)
+    end
+  end
+
+  def signal
+    Thread.__wake(self, false) if Thread.list.size > 1
+    self
+  end
+
+  def broadcast
+    Thread.__wake(self, true) if Thread.list.size > 1
+    self
+  end
+
   def marshal_dump = raise(TypeError, "can't dump #{self.class}")
+end
+
+# monitor.rb's conditions (it is left out: the runtime has Monitor and MonitorMixin), over the ConditionVariable above
+class MonitorMixin::ConditionVariable
+  def initialize(monitor)
+    @monitor = monitor
+    @cond = ::ConditionVariable.new
+  end
+
+  def wait(timeout = nil)
+    __check
+    alone = Thread.list.size < 2
+    woken = @cond.wait(@monitor, timeout)
+    alone ? timeout.nil? : !woken.nil? # (a wait with a timeout that no other thread can end ends by it)
+  end
+
+  # (no other thread can change what the block sees, so a wait that has to wait once waits for ever, which CRuby reports as this)
+  def wait_while
+    while yield
+      __deadlock if Thread.list.size < 2
+      wait
+    end
+  end
+
+  def wait_until
+    until yield
+      __deadlock if Thread.list.size < 2
+      wait
+    end
+  end
+
+  def signal
+    __check
+    @cond.signal
+  end
+
+  def broadcast
+    __check
+    @cond.broadcast
+  end
+
+  private
+
+  def __check
+    raise ThreadError, "current fiber not owner" unless @monitor.mon_locked?
+  end
+
+  def __deadlock = raise(ThreadError, "No live threads left. Deadlock?")
+end
+MonitorMixin.module_eval do
+  def new_cond = MonitorMixin::ConditionVariable.new(self)
+end
+Monitor.class_eval do
+  def new_cond = MonitorMixin::ConditionVariable.new(self)
 end
 
 # Gem: rubygems itself is not in a closed program; the list has rubygems/version.rb (Gem::Version) after the prelude, which
 # gems compare versions with at load (`Gem::Version.new(JSON::VERSION) >= Gem::Version.new("2.15.2")`)
+# (Discourse's list has requirement.rb, platform.rb and dependency.rb too; the methods are the parts of rubygems.rb those files
+# and the gems ask at load: a closed program has no gem directories, and of the gemspecs only what scripts/discourse-world-sources.rb
+# --gem-specs writes down: Gem::Specification.closed for each gem of the bundle)
 module Gem
+  def self.target_rbconfig = RbConfig::CONFIG
+  def self.loaded_specs = (@loaded_specs ||= {})
+  def self.path = (@path ||= [])
+  def self.default_dir = ""
+  # (the gems the program was built from; "" when it has none)
+  def self.dir = (@dir ||= ENV["GEM_HOME"] || @loaded_specs&.each_value&.first&.full_gem_path.to_s.sub(%r{/(?:bundler/)?gems/[^/]*\z}, ""))
+  def self.discover_gems_on_require = false
+  def self.find_files(_glob, _check_load_path = true) = []
+
+  class Specification
+    attr_reader :name, :full_gem_path, :require_paths
+
+    def self.closed(name, version, full_gem_path, require_paths)
+      Gem.loaded_specs[name] = new(name, version, full_gem_path, require_paths)
+    end
+
+    def self.find_by_name(name, *requirements)
+      spec = Gem.loaded_specs[name]
+      ok = spec && requirements.flatten.all? { |r| Gem::Requirement.create(r).satisfied_by?(spec.version) }
+      ok ? spec : raise(Gem::MissingSpecError.new(name, Gem::Requirement.create(requirements)))
+    end
+
+    def initialize(name, version, full_gem_path, require_paths)
+      @name = name
+      @number = version
+      @full_gem_path = full_gem_path
+      @require_paths = require_paths
+    end
+
+    def version = (@version ||= Gem::Version.new(@number))
+    def gem_dir = @full_gem_path
+    def full_name = "#{@name}-#{@number}"
+    def full_require_paths = @require_paths.map { |path| File.join(@full_gem_path, path) }
+  end
 end
 
-# Marshal: the runtime has none (mruby-marshal is a C gem it does not link): the constant exists, so a gem that lists it
-# (ActiveSupport::Messages::Metadata's ENVELOPE_SERIALIZERS) loads, and a dump or a load raises NotImplementedError
+# Marshal (CRuby's marshal.c, format 4.8): the bytes that CRuby writes and reads. The classes and the instance variables that a load names
+# are looked up at run time, on the dynamic path (const_get, instance_variable_set), and what it allocates runs no initialize, as in CRuby.
+# Not dumped: an Encoding, a Random, the locations of a raised exception, and an extended module that has no method of its own.
 module Marshal
   MAJOR_VERSION = 4
   MINOR_VERSION = 8
 
-  def self.dump(object, *args) = raise(NotImplementedError, "Marshal.dump is not in a closed program")
-  def self.load(source, *args) = raise(NotImplementedError, "Marshal.load is not in a closed program")
+  def self.dump(object, io = nil, limit = nil)
+    if io.nil? || Integer === io
+      limit = io unless io.nil?
+      io = nil
+    elsif !io.respond_to?(:write)
+      raise TypeError, "instance of IO needed"
+    end
+    bytes = Dumper.new.dump(object, limit || -1)
+    return bytes if io.nil?
+
+    io.binmode if io.respond_to?(:binmode)
+    io.write(bytes)
+    io
+  end
+
+  def self.load(source, proc = nil, freeze: false)
+    if source.respond_to?(:to_str)
+      source = source.to_str
+    elsif source.respond_to?(:getbyte) && source.respond_to?(:read)
+      return Loader.new(nil, source, proc, freeze).load
+    else
+      raise TypeError, "instance of IO needed"
+    end
+    Loader.new(source, nil, proc, freeze).load
+  end
+
   class << self
     alias restore load
   end
+
+  # (included nowhere: a closed program may define none of these names, and a send of a name that no method has does not lower)
+  module Hooks
+    def marshal_dump = nil
+    def marshal_load(value) = value
+    def _dump(limit) = limit
+    def _load(text) = text
+  end
+
+  class Dumper
+    def initialize
+      @out = "".b
+      @symbols = {}
+      @objects = {}.compare_by_identity
+      @count = 0
+      @shared = {}
+    end
+
+    def dump(object, limit)
+      @out << 4 << 8
+      write(object, limit)
+      @out
+    end
+
+    private
+
+    def long(n)
+      if n == 0 then @out << 0
+      elsif n > 0 && n < 123 then @out << n + 5
+      elsif n < 0 && n > -124 then @out << ((n - 5) & 255)
+      else
+        bytes = []
+        rest = n
+        until rest == 0 || rest == -1
+          bytes << (rest & 255)
+          rest >>= 8
+        end
+        @out << (n < 0 ? 256 - bytes.size : bytes.size)
+        bytes.each { |b| @out << b }
+      end
+    end
+
+    def bytes(string)
+      long(string.bytesize)
+      @out << string.b
+    end
+
+    def symbol(sym)
+      index = @symbols[sym]
+      if index
+        @out << ";"
+        return long(index)
+      end
+      text = sym.name
+      @symbols[sym] = @symbols.size
+      wide = !text.ascii_only? && text.encoding != Encoding::BINARY
+      @out << "I" if wide
+      @out << ":"
+      bytes(text)
+      return unless wide
+
+      long(1)
+      encoding(text, -1)
+    end
+
+    # (a name String that CRuby has one of: an encoding's, a time zone's)
+    def shared(text) = (@shared[text] ||= text.dup)
+
+    def encoding(string, limit)
+      case string.encoding
+      when Encoding::UTF_8
+        symbol(:E)
+        @out << "T"
+      when Encoding::US_ASCII
+        symbol(:E)
+        @out << "F"
+      else
+        symbol(:encoding)
+        write(shared(string.encoding.to_s.b), limit)
+      end
+    end
+
+    def class_name(klass)
+      name = klass.name
+      raise TypeError, "can't dump anonymous #{Class === klass ? "class" : "module"} #{klass.inspect}" if name.nil?
+
+      name
+    end
+
+    def entry(object)
+      @objects[object] = @count
+      @count += 1
+    end
+
+    def extensions(object)
+      return if object.singleton_methods.empty?
+      raise TypeError, "singleton can't be dumped" unless object.singleton_methods(false).empty?
+
+      (object.singleton_class.ancestors - object.class.ancestors).each do |mod|
+        next if Class === mod
+
+        @out << "e"
+        symbol(class_name(mod).to_sym)
+      end
+    end
+
+    def head(object, type)
+      extensions(object)
+      @out << type
+      symbol(class_name(object.class).to_sym)
+    end
+
+    def ivars(object, names, limit)
+      names.each do |name|
+        symbol(name)
+        write(object.instance_variable_get(name), limit)
+      end
+    end
+
+    # an object of a core type: its bytes between I and the variables, a String's or a Regexp's encoding among them
+    def core(object, base, limit, text = nil)
+      names = object.frozen? && object.instance_of?(base) ? [] : object.instance_variables
+      encoded = text && text.encoding != Encoding::BINARY
+      @out << "I" if encoded || !names.empty?
+      extensions(object) unless object.instance_of?(base)
+      unless object.instance_of?(base)
+        @out << "C"
+        symbol(class_name(object.class).to_sym)
+      end
+      yield
+      return unless encoded || !names.empty?
+
+      long(names.size + (encoded ? 1 : 0))
+      encoding(text, limit) if encoded
+      ivars(object, names, limit)
+    end
+
+    def integer(n)
+      return (@out << "i"; long(n)) if n >= -0x40000000 && n < 0x40000000
+
+      @count += 1 if n >= -(1 << 62) && n < (1 << 62)
+      entry(n) unless n >= -(1 << 62) && n < (1 << 62)
+      @out << "l" << (n < 0 ? "-" : "+")
+      n = n.abs
+      shorts = []
+      while n > 0
+        shorts << (n & 0xffff)
+        n >>= 16
+      end
+      long(shorts.size)
+      shorts.each { |s| @out << (s & 255) << (s >> 8) }
+    end
+
+    def float(f)
+      return "nan" if f.nan?
+      return f > 0 ? "inf" : "-inf" if f.infinite?
+
+      text = f.to_s
+      sign = text.start_with?("-") ? "-" : ""
+      number, exponent = text.delete_prefix("-").split("e")
+      whole, part = number.split(".")
+      digits = whole + part
+      point = whole.size + exponent.to_i
+      stripped = digits.sub(/\A0+/, "")
+      point -= digits.size - stripped.size
+      digits = stripped.sub(/0+\z/, "")
+      return sign + "0" if digits.empty?
+
+      if point < -3 || point > digits.size
+        sign + digits[0] + (digits.size > 1 ? "." + digits[1..] : "") + "e#{point - 1}"
+      elsif point > 0
+        sign + digits[0, point] + (digits.size > point ? "." + digits[point..] : "")
+      else
+        sign + "0." + "0" * -point + digits
+      end
+    end
+
+    def time(t, limit)
+      utc = t.getutc
+      year = utc.year - 1900
+      raise ArgumentError, "year too big to marshal: #{utc.year} UTC" unless year.between?(0, 0xffff)
+
+      high = 1 << 31 | (t.utc? ? 1 << 30 : 0) | year << 14 | (utc.month - 1) << 10 | utc.day << 5 | utc.hour
+      low = utc.min << 26 | utc.sec << 20 | utc.usec
+      nano = utc.nsec % 1000
+      extra = []
+      extra << [:offset, t.utc_offset] unless t.utc?
+      if nano != 0
+        digits = [(nano / 100) << 4 | nano / 10 % 10, (nano % 10) << 4]
+        digits.pop if digits[1] == 0
+        extra << [:nano_num, nano] << [:nano_den, 1] << [:submicro, digits.pack("C*")]
+      end
+      zone = t.zone
+      extra << [:zone, zone && shared(zone.dup.force_encoding(zone.ascii_only? ? "US-ASCII" : "UTF-8"))]
+      names = t.instance_variables
+      @out << "I"
+      head(t, "u")
+      bytes([high, low].pack("VV"))
+      long(names.size + extra.size)
+      ivars(t, names, limit)
+      extra.each do |name, value|
+        symbol(name)
+        write(value, limit)
+      end
+      entry(t)
+    end
+
+    def plain(object, limit)
+      extra =
+        case object
+        when Range then [[:excl, object.exclude_end?], [:begin, object.begin], [:end, object.end]]
+        when Exception
+          more = [[:mesg, object.message.equal?(object.class.name) ? nil : object.message], [:bt, object.backtrace]]
+          more << [:name, object.name] if NameError === object
+          more
+        else []
+        end
+      names = object.instance_variables
+      head(object, "o")
+      long(names.size + extra.size)
+      extra.each do |name, value|
+        symbol(name)
+        write(value, limit)
+      end
+      ivars(object, names, limit)
+    end
+
+    def set(object, limit)
+      names = object.instance_variables
+      head(object, "o")
+      long(names.size + 1)
+      symbol(:@hash)
+      @out << "}"
+      @count += 1
+      long(object.size)
+      object.each do |value|
+        write(value, limit)
+        @out << "T"
+      end
+      @out << "F"
+      ivars(object, names, limit)
+    end
+
+    def struct(object, limit)
+      names = object.frozen? ? [] : object.instance_variables
+      members = object.to_h
+      @out << "I" unless names.empty?
+      head(object, "S")
+      long(members.size)
+      members.each do |name, value|
+        symbol(name)
+        write(value, limit)
+      end
+      return if names.empty?
+
+      long(names.size)
+      ivars(object, names, limit)
+    end
+
+    def hash(object, limit)
+      raise TypeError, "can't dump hash with default proc" if object.default_proc
+
+      if object.compare_by_identity?
+        @out << "C"
+        symbol(:Hash)
+      end
+      default = object.default
+      @out << (default.nil? ? "{" : "}")
+      long(object.size)
+      object.each_pair do |key, value|
+        write(key, limit)
+        write(value, limit)
+      end
+      write(default, limit) unless default.nil?
+    end
+
+    def write(object, limit)
+      raise ArgumentError, "exceed depth limit" if limit == 0
+
+      case object
+      when nil then return @out << "0"
+      when true then return @out << "T"
+      when false then return @out << "F"
+      when Symbol then return symbol(object)
+      when Integer
+        return integer(object) if object >= -0x40000000 && object < (1 << 62)
+      end
+      index = @objects[object]
+      if index
+        @out << "@"
+        return long(index)
+      end
+      return integer(object) if Integer === object
+
+      limit -= 1
+      if Float === object
+        entry(object)
+        @out << "f"
+        return bytes(float(object))
+      end
+      if object.respond_to?(:marshal_dump, true)
+        entry(object)
+        value = object.__send__(:marshal_dump)
+        head(object, "U")
+        return write(value, limit)
+      end
+      return time(object, limit) if Time === object
+
+      if object.respond_to?(:_dump, true)
+        value = object.__send__(:_dump, limit)
+        raise TypeError, "_dump() must return string" unless String === value
+
+        names = value.instance_variables
+        encoded = value.encoding != Encoding::BINARY
+        @out << "I" if encoded || !names.empty?
+        head(object, "u")
+        bytes(value)
+        if encoded || !names.empty?
+          long(names.size + (encoded ? 1 : 0))
+          encoding(value, limit) if encoded
+          ivars(value, names, limit)
+        end
+        return entry(object)
+      end
+      entry(object)
+      case object
+      when String
+        core(object, String, limit, object) do
+          @out << '"'
+          bytes(object)
+        end
+      when Array
+        core(object, Array, limit) do
+          @out << "["
+          long(object.size)
+          object.each { |value| write(value, limit) }
+        end
+      when Hash
+        core(object, Hash, limit) { hash(object, limit) }
+      when Regexp
+        source = object.source
+        source = source.dup.force_encoding("US-ASCII") if source.ascii_only? && object.options & 16 == 0
+        core(object, Regexp, limit, source) do
+          @out << "/"
+          bytes(source)
+          @out << (source.ascii_only? ? object.options : object.options | 16)
+        end
+      when Class, Module
+        raise TypeError, "singleton class can't be dumped" if Class === object && object.singleton_class?
+
+        name = class_name(object)
+        @out << (Class === object ? "c" : "m")
+        bytes(name)
+      when Rational, Complex
+        @out << "U"
+        symbol(object.class.name.to_sym)
+        write(Rational === object ? [object.numerator, object.denominator] : [object.real, object.imaginary], limit)
+      when Struct, Data then struct(object, limit)
+      when Set then set(object, limit)
+      when IO, MatchData then raise TypeError, "can't dump #{class_name(object.class)}"
+      when Proc, Method, UnboundMethod, Thread, Thread::Mutex, Thread::Queue, ConditionVariable, Enumerator, Encoding, Random, Binding, Fiber
+        raise TypeError, "no _dump_data is defined for class #{class_name(object.class)}"
+      else plain(object, limit)
+      end
+    end
+  end
+
+  class Loader
+    def initialize(source, io, proc, freeze)
+      @source = source
+      @io = io
+      @at = 0
+      @proc = proc
+      @freeze = freeze
+      @symbols = []
+      @objects = []
+    end
+
+    def load
+      major = byte
+      minor = byte
+      if major != MAJOR_VERSION || minor > MINOR_VERSION
+        raise TypeError, "incompatible marshal file format (can't be read)\n\tformat version 4.8 required; #{major}.#{minor} given"
+      end
+      read
+    end
+
+    private
+
+    def short = raise(ArgumentError, "marshal data too short")
+
+    def byte
+      return @io.getbyte || raise(EOFError, "end of file reached") if @io
+
+      b = @source.getbyte(@at) || short
+      @at += 1
+      b
+    end
+
+    def take(count)
+      return "".b if count == 0
+
+      if @io
+        text = @io.read(count)
+        short if text.nil? || text.bytesize < count
+        return text.b
+      end
+      short if @at + count > @source.bytesize
+      text = @source.byteslice(@at, count).b
+      @at += count
+      text
+    end
+
+    def long
+      c = byte
+      c -= 256 if c > 127
+      return 0 if c == 0
+      return c - 5 if c > 4
+      return c + 5 if c < -4
+
+      n = c > 0 ? 0 : -1 << (8 * -c)
+      c.abs.times { |i| n |= byte << (8 * i) }
+      n
+    end
+
+    def bytes = take(long)
+
+    def symbol
+      case type = byte
+      when 0x49 # I
+        raise ArgumentError, "dump format error for symbol(0x#{type.to_s(16)})" unless byte == 0x3a
+
+        new_symbol(true)
+      when 0x3a then new_symbol(false)
+      when 0x3b then symbol_link
+      else raise ArgumentError, "dump format error for symbol(0x#{type.to_s(16)})"
+      end
+    end
+
+    def symbol_link
+      index = long
+      raise ArgumentError, "bad symbol" if index < 0 || index >= @symbols.size
+
+      @symbols[index]
+    end
+
+    def new_symbol(ivars)
+      text = bytes
+      index = @symbols.size
+      @symbols << nil
+      if ivars
+        long.times { encode(text, symbol, read_plain) }
+      elsif text.ascii_only?
+        text.force_encoding("US-ASCII")
+      end
+      @symbols[index] = text.to_sym
+    end
+
+    def encode(text, name, value)
+      if name == :E then text.force_encoding(value ? "UTF-8" : "US-ASCII")
+      elsif name == :encoding then text.force_encoding(value)
+      else return false
+      end
+      true
+    end
+
+    def constant(name)
+      path = name.to_s
+      done = nil
+      path.split("::").inject(Object) do |scope, part|
+        done = done ? "#{done}::#{part}" : part
+        begin
+          scope.const_get(part)
+        rescue NameError
+          raise ArgumentError, "undefined class/module #{done}"
+        end
+      end
+    end
+
+    def class_of(name)
+      klass = constant(name)
+      raise ArgumentError, "#{name} does not refer to class" unless Class === klass
+
+      klass
+    end
+
+    def ivars_to(object)
+      long.times do
+        name = symbol
+        value = read
+        next if String === object && encode(object, name, value)
+
+        object.instance_variable_set(name, value)
+      end
+    end
+
+    def slot
+      @objects << nil
+      @objects.size - 1
+    end
+
+    # (without the proc or the freezing: the value of an encoding)
+    def read_plain
+      proc = @proc
+      freeze = @freeze
+      @proc = nil
+      @freeze = false
+      read
+    ensure
+      @proc = proc
+      @freeze = freeze
+    end
+
+    def done(value, partial, index = nil)
+      return value if partial
+
+      value = value.freeze if @freeze && !(Module === value)
+      value = @proc.call(value) if @proc
+      @objects[index] = value if index
+      value
+    end
+
+    def read(partial = false, ivars = nil, klass = nil, modules = nil)
+      type = byte
+      case type
+      when 0x30 then done(nil, false)
+      when 0x54 then done(true, false)
+      when 0x46 then done(false, false)
+      when 0x69 then done(long, false)
+      when 0x3a
+        value = new_symbol(ivars && ivars[0])
+        ivars[0] = false if ivars
+        done(value, partial)
+      when 0x3b then done(symbol_link, partial)
+      when 0x40
+        index = long
+        raise ArgumentError, "dump format error (unlinked)" if index < 0 || index >= @objects.size
+
+        value = @objects[index]
+        @proc ? @proc.call(value) : value
+      when 0x49
+        more = [true]
+        index = @objects.size
+        value = read(true, more, klass, modules)
+        ivars_to(value) if more[0]
+        done(value, partial, Symbol === value || index >= @objects.size ? nil : more[1] || index)
+      when 0x65
+        name = symbol
+        mod = constant(name)
+        raise ArgumentError, "#{name} does not refer to module" unless Module === mod && !(Class === mod)
+
+        read(partial, ivars, klass, (modules || []) << mod)
+      when 0x43 then read(partial, ivars, class_of(symbol), modules)
+      else
+        index = type == 0x75 ? nil : slot
+        value = value_of(type, index, ivars, klass, modules)
+        if index.nil?
+          index = slot
+          ivars[1] = index if ivars
+        end
+        @objects[index] = value
+        done(value, partial, index)
+      end
+    end
+
+    def extended(value, modules)
+      modules&.reverse_each { |mod| value.extend(mod) }
+      value
+    end
+
+    def value_of(type, index, ivars, klass, modules)
+      case type
+      when 0x22
+        value = bytes
+        value = klass.allocate.replace(value) if klass
+        extended(value, modules)
+      when 0x66 then to_float(bytes)
+      when 0x6c
+        negative = byte == 0x2d
+        n = 0
+        (long * 2).times { |i| n |= byte << (8 * i) }
+        negative ? -n : n
+      when 0x5b
+        value = klass ? klass.allocate : []
+        @objects[index] = extended(value, modules)
+        long.times { value << read }
+        value
+      when 0x7b, 0x7d
+        value = klass && klass != Hash ? klass.allocate : {}
+        value.compare_by_identity if klass == Hash
+        @objects[index] = extended(value, modules)
+        long.times do
+          key = read
+          value[key] = read
+        end
+        value.default = read if type == 0x7d
+        value
+      when 0x2f
+        source = bytes
+        options = byte
+        if ivars && ivars[0]
+          ivars_to(source)
+          ivars[0] = false
+        end
+        (klass || Regexp).new(source, options)
+      when 0x63, 0x6d, 0x4d
+        name = bytes
+        value = constant(name)
+        raise ArgumentError, "#{name} does not refer to class" if type == 0x63 && !(Class === value)
+        raise ArgumentError, "#{name} does not refer to module" if type == 0x6d && Class === value
+
+        value
+      when 0x53 then read_struct(index, class_of(symbol), modules)
+      when 0x6f then read_object(index, class_of(symbol), modules)
+      when 0x55
+        name = symbol
+        if name == :Rational || name == :Complex
+          one, other = read_plain
+          return name == :Rational ? Rational(one, other) : Complex(one, other)
+        end
+
+        value = extended(class_of(name).allocate, modules)
+        raise TypeError, "instance of #{name} needs to have method 'marshal_load'" unless value.respond_to?(:marshal_load, true)
+
+        @objects[index] = value
+        value.__send__(:marshal_load, read)
+        value
+      when 0x75
+        name = symbol
+        data = bytes
+        return read_time(data, ivars) if name == :Time
+
+        klass = class_of(name)
+        if ivars && ivars[0]
+          ivars_to(data)
+          ivars[0] = false
+        end
+        raise TypeError, "class #{name} needs to have method '_load'" unless klass.respond_to?(:_load, true)
+
+        klass.__send__(:_load, data)
+      else raise ArgumentError, "dump format error(0x#{type.to_s(16)})"
+      end
+    end
+
+    def to_float(text)
+      case text
+      when "nan" then Float::NAN
+      when "inf" then Float::INFINITY
+      when "-inf" then -Float::INFINITY
+      else text.to_f
+      end
+    end
+
+    def read_struct(index, klass, modules)
+      values = {}
+      if klass < Data
+        long.times do
+          name = symbol
+          values[name] = read
+        end
+        return extended(klass.new(**values), modules)
+      end
+      value = extended(klass.allocate, modules)
+      @objects[index] = value
+      count = long
+      raise TypeError, "struct #{klass} not compatible (struct size differs)" if count != klass.members.size
+
+      klass.members.each do |member|
+        name = symbol
+        raise TypeError, "struct #{klass} not compatible (:#{name} for :#{member})" if name != member
+
+        value[member] = read
+      end
+      value
+    end
+
+    def read_object(index, klass, modules)
+      if klass == Range
+        parts = {}
+        long.times do
+          name = symbol
+          parts[name] = read
+        end
+        return Range.new(parts[:begin], parts[:end], parts[:excl])
+      end
+      value = extended(klass.allocate, modules)
+      @objects[index] = value
+      return read_exception(value) if Exception === value
+
+      long.times do
+        name = symbol
+        if name == :@hash && Set === value
+          read_plain.each_key { |key| value.add(key) }
+        else
+          value.instance_variable_set(name, read)
+        end
+      end
+      value
+    end
+
+    def read_exception(value)
+      trace = nil
+      names = {}
+      long.times do
+        name = symbol
+        part = read
+        case name
+        when :mesg then value = value.exception(part) unless part.nil?
+        when :bt then trace = part
+        else names[name] = part if name.start_with?("@")
+        end
+      end
+      names.each_pair { |name, part| value.instance_variable_set(name, part) }
+      value.set_backtrace(trace)
+      value
+    end
+
+    def read_time(data, ivars)
+      more = {}
+      if ivars && ivars[0]
+        long.times do
+          name = symbol
+          more[name] = read_plain
+        end
+        ivars[0] = false
+      end
+      high, low = data.unpack("VV")
+      nano = (low & 0xfffff) * 1000 + (more[:nano_num] || 0) / (more[:nano_den] || 1)
+      utc = Time.utc((high >> 14 & 0xffff) + 1900, (high >> 10 & 15) + 1, high >> 5 & 31, high & 31, low >> 26 & 63, low >> 20 & 63)
+      time = Time.at(utc.to_i, nano, :nsec)
+      if high >> 30 & 1 == 1 then time = time.utc
+      elsif more[:offset] then time = time.localtime(more[:offset]) unless time.utc_offset == more[:offset] && time.zone == more[:zone]
+      end
+      more.each_pair { |name, value| time.instance_variable_set(name, value) if name.start_with?("@") }
+      time
+    end
+  end
+  private_constant :Hooks, :Dumper, :Loader
 end
 
 # OpenSSL: the runtime has no libcrypto. The constants a gem names at load exist (ActiveSupport::MessageEncryptor rescues
 # OpenSSL::Cipher::CipherError, KeyGenerator reads OpenSSL::Digest), and any use of a cipher, a digest or an HMAC raises
 # NotImplementedError
+# STAND-IN openssl (scripts/mrbbc-cx-ext.rb --prepare leaves it out of the prelude of a build that links the extension)
 module OpenSSL
   class OpenSSLError < StandardError; end
 
@@ -882,4 +3424,434 @@ module OpenSSL
 
   VERSION = "0.0.0"
   OPENSSL_VERSION = "closed program"
+end
+# END STAND-IN
+
+# __super__NAME: the core method NAME for a program's subclass, module or alias that reaches it: `super` in HashWithIndifferentAccess#key?,
+# `alias_method :regular_update, :update`. The lookup of a super and of an alias takes it when the program's own chain has no method
+# of the name (mrbbc_find_super, mrbbc_alias). __core__NAME(...) is a call of the runtime's own NAME that skips the program's methods
+# of that name (CoreCall in tools/mrbbc/mrb_lower_passes.hpp). An operator is op_ and a word (core_word in mrbrt.c). The
+# method lists (instance_methods, methods) leave the names out.
+class Hash
+  def __super__op_aref(arg); me = self; me.__core__op_aref(arg); end
+  def __super__key?(arg); me = self; me.__core__key?(arg); end
+  def __super__has_key?(arg); me = self; me.__core__has_key?(arg); end
+  def __super__include?(arg); me = self; me.__core__include?(arg); end
+  def __super__member?(arg); me = self; me.__core__member?(arg); end
+  def __super__key(arg); me = self; me.__core__key(arg); end
+  def __super__op_eq(arg); me = self; me.__core__op_eq(arg); end
+  def __super__eql?(arg); me = self; me.__core__eql?(arg); end
+  def __super__op_aset(key, value); me = self; me.__core__op_aset(key, value); end
+  def __super__fetch(key, *rest, &block); me = self
+    raise ArgumentError, "wrong number of arguments (given #{rest.size + 1}, expected 1..2)" if rest.size > 1
+    return me.__core__fetch(key, &block) if block
+    rest.empty? ? me.__core__fetch(key) : me.__core__fetch(key, rest[0])
+  end
+  def __super__delete(key, &block); me = self; block && !me.__core__key?(key) ? block.call(key) : me.__core__delete(key); end
+  def __super__dig(key, *rest); me = self; found = me.__core__op_aref(key); rest.empty? || found.nil? ? found : found.dig(*rest); end
+  def __super__default(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    missing = me.__core__default_proc
+    return me.__core__default unless missing
+    args.empty? ? nil : missing.call(me, args[0])
+  end
+  def __super__default=(value); me = self; me.__core__default = value; end
+  def __super__values_at(*keys); me = self; keys.map { |key| me.__core__op_aref(key) }; end
+  def __super__update(*others, &block); me = self
+    others.each do |other|
+      block ? me.__core__merge!(other, &block) : me.__core__merge!(other)
+    end
+    me
+  end
+  def __super__merge!(*others, &block); me = self
+    others.each do |other|
+      block ? me.__core__merge!(other, &block) : me.__core__merge!(other)
+    end
+    me
+  end
+  def __super__merge(*others, &block); me = self
+    copy = me.__core__dup
+    others.each do |other|
+      block ? copy.__core__merge!(other, &block) : copy.__core__merge!(other)
+    end
+    copy
+  end
+  def __super__each(&block); me = self; return me.to_enum(:each) unless block; me.__core__each(&block); end
+  def __super__each_pair(&block); me = self; return me.to_enum(:each_pair) unless block; me.__core__each_pair(&block); end
+  def __super__each_key(&block); me = self; return me.to_enum(:each_key) unless block; me.__core__each_key(&block); end
+  def __super__each_value(&block); me = self; return me.to_enum(:each_value) unless block; me.__core__each_value(&block); end
+  def __super__select(&block); me = self; return me.to_enum(:select) unless block; me.__core__select(&block); end
+  def __super__filter(&block); me = self; return me.to_enum(:filter) unless block; me.__core__filter(&block); end
+  def __super__reject(&block); me = self; return me.to_enum(:reject) unless block; me.__core__reject(&block); end
+  def __super__select!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__select!(&run) }.to_enum(:each) unless block; me.__core__select!(&block); end
+  def __super__filter!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__filter!(&run) }.to_enum(:each) unless block; me.__core__filter!(&block); end
+  def __super__keep_if(&block); me = self; return Enumerator::Producer.new { |run| me.__core__keep_if(&run) }.to_enum(:each) unless block; me.__core__keep_if(&block); end
+  def __super__delete_if(&block); me = self; return Enumerator::Producer.new { |run| me.__core__delete_if(&run) }.to_enum(:each) unless block; me.__core__delete_if(&block); end
+  def __super__transform_values(&block); me = self; return Enumerator::Producer.new { |run| me.__core__transform_values(&run) }.to_enum(:each) unless block; me.__core__transform_values(&block); end
+  def __super__transform_keys(names = nil, &block); me = self
+    copy = {}
+    me.__core__each_pair { |key, value| copy[names&.key?(key) ? names[key] : (block ? block.call(key) : key)] = value }
+    copy
+  end
+  def __super__slice(*keys); me = self; found = {}; keys.each { |key| found[key] = me.__core__op_aref(key) if me.__core__key?(key) }; found; end
+  def __super__except(*keys); me = self
+    copy = {}
+    me.__core__each_pair { |key, value| copy[key] = value }
+    keys.each { |key| copy.delete(key) }
+    copy
+  end
+  def __super__default_proc; me = self; me.__core__default_proc; end
+  def __super__to_a; me = self; me.__core__to_a; end
+  def __super__to_s; me = self; me.__core__to_s; end
+  def __super__inspect; me = self; me.__core__inspect; end
+  def __super__hash; me = self; me.__core__hash; end
+  def __super__size; me = self; me.__core__size; end
+  def __super__length; me = self; me.__core__length; end
+  def __super__empty?; me = self; me.__core__empty?; end
+  def __super__keys; me = self; me.__core__keys; end
+  def __super__values; me = self; me.__core__values; end
+  def __super__clear; me = self; me.__core__clear; end
+  def __super__dup; me = self; me.__core__dup; end
+  def __super__clone; me = self; me.__core__clone; end
+  def __super__freeze; me = self; me.__core__freeze; end
+  def __super__invert; me = self; me.__core__invert; end
+  def __super__compact; me = self; me.__core__compact; end
+  def __super__flatten(depth = 1) = to_a.flatten(depth)
+  def __super__to_hash; me = self; me.__core__to_hash; end
+  def __super__compare_by_identity; me = self; me.__core__compare_by_identity; end
+  def __super__any?(&block); me = self; block ? me.__core__any?(&block) : me.__core__any?; end
+  def __super__map(&block); me = self; return me.to_enum(:map) unless block; me.__core__map(&block); end
+  def __super__partition(&block); me = self; return me.to_enum(:partition) unless block; me.__core__partition(&block); end
+  def __super__find(&block); me = self; return me.to_enum(:find) unless block; me.__core__find(&block); end
+  def __super__min_by(&block); me = self; return me.to_enum(:min_by) unless block; me.__core__min_by(&block); end
+  def __super__max_by(&block); me = self; return me.to_enum(:max_by) unless block; me.__core__max_by(&block); end
+  def __super__sum(init = 0, &block); me = self; me.to_a.sum(init, &block); end
+  def __super__find_all(&block); me = self; return me.to_enum(:find_all) unless block; me.__core__find_all(&block); end
+  def __super__each_with_index(&block); me = self; return me.to_enum(:each_with_index) unless block; me.__core__each_with_index(&block); end
+  def __super__all?(&block); me = self; block ? me.__core__all?(&block) : me.__core__all?; end
+end
+
+class Array
+  # what a comparison's block gives, as a number
+  def self.__sign(order)
+    raise ArgumentError, "comparison of the two values failed" if order.nil?
+    order
+  end
+
+  def __super__op_aref(index, *rest); me = self; rest.empty? ? me.__core__op_aref(index) : me.__core__op_aref(index, rest[0]); end
+  def __super__slice(index, *rest); me = self; rest.empty? ? me.__core__op_aref(index) : me.__core__op_aref(index, rest[0]); end
+  def __super__op_aset(index, value, *rest); me = self; rest.empty? ? me.__core__op_aset(index, value) : me.__core__op_aset(index, value, rest[0]); end
+  def __super__op_lshift(arg); me = self; me.__core__op_lshift(arg); end
+  def __super__op_plus(arg); me = self; me.__core__op_plus(arg); end
+  def __super__op_minus(arg); me = self; me.__core__op_minus(arg); end
+  def __super__op_times(arg); me = self; me.__core__op_times(arg); end
+  def __super__op_and(arg); me = self; me.__core__op_and(arg); end
+  def __super__op_or(arg); me = self; me.__core__op_or(arg); end
+  def __super__op_cmp(arg); me = self; me.__core__op_cmp(arg); end
+  def __super__op_eq(arg); me = self; me.__core__op_eq(arg); end
+  def __super__eql?(arg); me = self; me.__core__eql?(arg); end
+  def __super__include?(arg); me = self; me.__core__include?(arg); end
+  def __super__take(arg); me = self; me.__core__take(arg); end
+  def __super__drop(arg); me = self; me.__core__drop(arg); end
+  def __super__delete_at(arg); me = self; me.__core__delete_at(arg); end
+  def __super__replace(arg); me = self; me.__core__replace(arg); end
+  def __super__delete(value, &block); me = self; block && !me.__core__include?(value) ? block.call(value) : me.__core__delete(value); end
+  def __super__push(*values); me = self; values.each { |value| me.__core__op_lshift(value) }; me; end
+  def __super__append(*values); me = self; values.each { |value| me.__core__op_lshift(value) }; me; end
+  def __super__unshift(*values); me = self; values.reverse.each { |value| me.__core__unshift(value) }; me; end
+  def __super__prepend(*values); me = self; values.reverse.each { |value| me.__core__unshift(value) }; me; end
+  def __super__concat(*lists); me = self; lists.each { |list| me.__core__concat(list) }; me; end
+  def __super__insert(index, *values); me = self; me.__core__insert(index, *values); end
+  def __super__pop(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__pop : me.__core__pop(args[0])
+  end
+  def __super__shift(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__shift : me.__core__shift(args[0])
+  end
+  def __super__first(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__first : me.__core__first(args[0])
+  end
+  def __super__last(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__last : me.__core__last(args[0])
+  end
+  def __super__join(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    args.empty? ? me.__core__join : me.__core__join(args[0])
+  end
+  def __super__flatten!(depth = nil); me = self
+    return nil unless me.any?(Array)
+    me.replace(me.__super__flatten(depth))
+  end
+  def __super__shuffle!; me = self; me.replace(me.shuffle); end
+  def __super__flatten(*args); me = self
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    depth = args[0]
+    return me.__core__flatten if depth.nil? || depth < 0
+    out = []
+    me.each { |item| Array === item && depth > 0 ? out.concat(item.__super__flatten(depth - 1)) : out << item }
+    out
+  end
+  def __super__uniq(&block); me = self; block ? me.__core__uniq(&block) : me.__core__uniq; end
+  def __super__uniq!(&block); me = self; block ? me.__core__uniq!(&block) : me.__core__uniq!; end
+  def __super__sort(&block); me = self; block ? me.__core__sort(&block) : me.__core__sort; end
+  def __super__sort!(&block); me = self; block ? me.__core__sort!(&block) : me.__core__sort!; end
+  def __super__sum(&block); me = self; block ? me.__core__sum(&block) : me.__core__sum; end
+  def __super__any?(&block); me = self; block ? me.__core__any?(&block) : me.__core__any?; end
+  def __super__all?(&block); me = self; block ? me.__core__all?(&block) : me.__core__all?; end
+  def __super__min(count = nil, &block); me = self
+    return count ? me.__core__min(count) : me.__core__min unless block
+    return me.sort(&block).first(count) if count
+    me.inject { |a, b| Array.__sign(block.call(b, a)) < 0 ? b : a }
+  end
+  def __super__max(count = nil, &block); me = self
+    return count ? me.__core__max(count) : me.__core__max unless block
+    return me.sort(&block).reverse.first(count) if count
+    me.inject { |a, b| Array.__sign(block.call(b, a)) > 0 ? b : a }
+  end
+  def __super__to_h(&block); me = self; block ? me.__core__to_h(&block) : me.__core__to_h; end
+  def __super__index(*args, &block); me = self; return Enumerator::Producer.new { |run| me.__core__index(&run) }.to_enum(:each) unless block || !args.empty?; block ? me.__core__index(&block) : me.__core__index(args[0]); end
+  def __super__find_index(*args, &block); me = self; return Enumerator::Producer.new { |run| me.__core__index(&run) }.to_enum(:each) unless block || !args.empty?; block ? me.__core__index(&block) : me.__core__index(args[0]); end
+  def __super__count(*args, &block); me = self; return me.__core__count(&block) if block; args.empty? ? me.__core__size : me.__core__count(args[0]); end
+  def __super__dig(index, *rest); me = self; found = me.__core__op_aref(index); rest.empty? || found.nil? ? found : found.dig(*rest); end
+  def __super__fetch(index, *rest, &block); me = self
+    return index >= -me.size && index < me.size ? me.__core__op_aref(index) : block.call(index) if block
+    rest.empty? ? me.__core__fetch(index) : me.__core__fetch(index, rest[0])
+  end
+  def __super__values_at(*indexes); me = self; indexes.map { |index| me.__core__op_aref(index) }; end
+  def __super__each(&block); me = self; return me.to_enum(:each) unless block; me.__core__each(&block); end
+  def __super__each_with_index(&block); me = self; return me.to_enum(:each_with_index) unless block; me.__core__each_with_index(&block); end
+  def __super__each_index(&block); me = self; return me.to_enum(:each_index) unless block; me.__core__each_index(&block); end
+  def __super__reverse_each(&block); me = self; return me.to_enum(:reverse_each) unless block; me.__core__reverse_each(&block); end
+  def __super__map(&block); me = self; return me.to_enum(:map) unless block; me.__core__map(&block); end
+  def __super__collect(&block); me = self; return me.to_enum(:collect) unless block; me.__core__collect(&block); end
+  def __super__map!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__map!(&run) }.to_enum(:each) unless block; me.__core__map!(&block); end
+  def __super__collect!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__collect!(&run) }.to_enum(:each) unless block; me.__core__collect!(&block); end
+  def __super__select(&block); me = self; return me.to_enum(:select) unless block; me.__core__select(&block); end
+  def __super__filter(&block); me = self; return me.to_enum(:filter) unless block; me.__core__filter(&block); end
+  def __super__select!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__select!(&run) }.to_enum(:each) unless block; me.__core__select!(&block); end
+  def __super__filter!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__filter!(&run) }.to_enum(:each) unless block; me.__core__filter!(&block); end
+  def __super__reject(&block); me = self; return me.to_enum(:reject) unless block; me.__core__reject(&block); end
+  def __super__reject!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__reject!(&run) }.to_enum(:each) unless block; me.__core__reject!(&block); end
+  def __super__keep_if(&block); me = self; return Enumerator::Producer.new { |run| me.__core__keep_if(&run) }.to_enum(:each) unless block; me.__core__keep_if(&block); end
+  def __super__delete_if(&block); me = self; return Enumerator::Producer.new { |run| me.__core__delete_if(&run) }.to_enum(:each) unless block; me.__core__delete_if(&block); end
+  def __super__flat_map(&block); me = self; return me.to_enum(:flat_map) unless block; me.__core__flat_map(&block); end
+  def __super__filter_map(&block); me = self; return me.to_enum(:filter_map) unless block; me.__core__filter_map(&block); end
+  def __super__sort_by(&block); me = self; return me.to_enum(:sort_by) unless block; me.__core__sort_by(&block); end
+  def __super__sort_by!(&block); me = self; return Enumerator::Producer.new { |run| me.__core__sort_by!(&run) }.to_enum(:each) unless block; me.__core__sort_by!(&block); end
+  def __super__tally; me = self; me.__core__tally; end
+  def __super__grep(pattern, &block); me = self; block ? me.__core__grep(pattern, &block) : me.__core__grep(pattern); end
+  def __super__grep_v(pattern, &block); me = self; block ? me.__core__grep_v(pattern, &block) : me.__core__grep_v(pattern); end
+  def __super__drop_while(&block); me = self; return me.to_enum(:drop_while) unless block; me.__core__drop_while(&block); end
+  def __super__chunk(&block); me = self; return me.to_enum(:chunk) unless block; me.__core__chunk(&block); end
+  def __super__slice_when(&block); me = self; me.__core__slice_when(&block); end
+  def __super__lazy; me = self; me.__core__lazy; end
+  def __super__group_by(&block); me = self; return me.to_enum(:group_by) unless block; me.__core__group_by(&block); end
+  def __super__partition(&block); me = self; return me.to_enum(:partition) unless block; me.__core__partition(&block); end
+  def __super__find(&block); me = self; return me.to_enum(:find) unless block; me.__core__find(&block); end
+  def __super__detect(&block); me = self; return me.to_enum(:detect) unless block; me.__core__detect(&block); end
+  def __super__find_all(&block); me = self; return me.to_enum(:find_all) unless block; me.__core__find_all(&block); end
+  def __super__min_by(&block); me = self; return me.to_enum(:min_by) unless block; me.__core__min_by(&block); end
+  def __super__max_by(&block); me = self; return me.to_enum(:max_by) unless block; me.__core__max_by(&block); end
+  def __super__to_a; me = self; me.__core__to_a; end
+  def __super__to_s; me = self; me.__core__to_s; end
+  def __super__inspect; me = self; me.__core__inspect; end
+  def __super__hash; me = self; me.__core__hash; end
+  def __super__size; me = self; me.__core__size; end
+  def __super__length; me = self; me.__core__length; end
+  def __super__empty?; me = self; me.__core__empty?; end
+  def __super__dup; me = self; me.__core__dup; end
+  def __super__clone; me = self; me.__core__clone; end
+  def __super__freeze; me = self; me.__core__freeze; end
+  def __super__clear; me = self; me.__core__clear; end
+  def __super__compact; me = self; me.__core__compact; end
+  def __super__compact!; me = self; me.__core__compact!; end
+  def __super__reverse; me = self; me.__core__reverse; end
+  def __super__reverse!; me = self; me.__core__reverse!; end
+end
+
+class Object
+  def __super__to_s; me = self; me.__core__to_s; end
+  def __super__inspect; me = self; me.__core__inspect; end
+  def __super__hash; me = self; me.__core__hash; end
+  def __super__dup; me = self; me.__core__dup; end
+  def __super__clone; me = self; me.__core__clone; end
+  def __super__freeze; me = self; me.__core__freeze; end
+  def __super__frozen?; me = self; me.__core__frozen?; end
+  def __super__class; me = self; me.__core__class; end
+  def __super__object_id; me = self; me.__core__object_id; end
+  def __super__instance_variables; me = self; me.__core__instance_variables; end
+  def __super__to_enum; me = self; me.__core__to_enum; end
+  def __super__singleton_class; me = self; me.__core__singleton_class; end
+  def __super__itself; me = self; me.__core__itself; end
+  def __super__nil?; me = self; me.__core__nil?; end
+  def __super__op_eq(arg); me = self; me.__core__op_eq(arg); end
+  def __super__op_neq(arg); me = self; me.__core__op_neq(arg); end
+  def __super__eql?(arg); me = self; me.__core__eql?(arg); end
+  def __super__equal?(arg); me = self; me.__core__equal?(arg); end
+  def __super__op_eqq(arg); me = self; me.__core__op_eqq(arg); end
+  def __super__op_cmp(arg); me = self; me.__core__op_cmp(arg); end
+  def __super__is_a?(arg); me = self; me.__core__is_a?(arg); end
+  def __super__kind_of?(arg); me = self; me.__core__kind_of?(arg); end
+  def __super__instance_of?(arg); me = self; me.__core__instance_of?(arg); end
+  def __super__instance_variable_get(arg); me = self; me.__core__instance_variable_get(arg); end
+  def __super__instance_variable_defined?(arg); me = self; me.__core__instance_variable_defined?(arg); end
+  def __super__method(arg); me = self; me.__core__method(arg); end
+  def __super__op_match(arg); me = self; me.__core__op_match(arg); end
+  def __super__instance_variable_set(name, value); me = self; me.__core__instance_variable_set(name, value); end
+  def __super__methods(all = true); me = self; me.__core__methods(all); end
+  def __super__tap(&block); me = self; block.call(me); me; end
+  def __super__then(&block); me = self; block.call(me); end
+  def __super__display(port = $stdout); port.write(self); nil; end
+end
+
+class Module
+  def __super__name; me = self; me.__core__name; end
+  def __super__to_s; me = self; me.__core__to_s; end
+  def __super__inspect; me = self; me.__core__inspect; end
+  def __super__ancestors; me = self; me.__core__ancestors; end
+  def __super__included_modules; me = self; me.__core__included_modules; end
+  def __super__constants; me = self; me.__core__constants; end
+  def __super__hash; me = self; me.__core__hash; end
+  def __super__freeze; me = self; me.__core__freeze; end
+  def __super__op_eqq(arg); me = self; me.__core__op_eqq(arg); end
+  def __super__op_eq(arg); me = self; me.__core__op_eq(arg); end
+  def __super__op_lt(arg); me = self; me.__core__op_lt(arg); end
+  def __super__op_le(arg); me = self; me.__core__op_le(arg); end
+  def __super__op_gt(arg); me = self; me.__core__op_gt(arg); end
+  def __super__op_ge(arg); me = self; me.__core__op_ge(arg); end
+  def __super__op_cmp(arg); me = self; me.__core__op_cmp(arg); end
+  def __super__const_get(arg, inherit = true); me = self; me.__core__const_get(arg, inherit); end
+  def __super__const_defined?(arg, inherit = true); me = self; me.__core__const_defined?(arg, inherit); end
+  def __super__instance_method(arg); me = self; me.__core__instance_method(arg); end
+  def __super__method_defined?(arg); me = self; me.__core__method_defined?(arg); end
+  def __super__include?(arg); me = self; me.__core__include?(arg); end
+  def __super__class_variable_get(arg); me = self; me.__core__class_variable_get(arg); end
+  def __super__const_missing(name); me = self; raise NameError, "uninitialized constant #{me.name}::#{name}"; end
+end
+
+class Class
+  def __super__subclasses; me = self; me.__core__subclasses; end
+  def __super__superclass; me = self; me.__core__superclass; end
+  def __super__attached_object; me = self; me.__core__attached_object; end
+  def __super__allocate; me = self; me.__core__allocate; end
+end
+
+# The functions of Kernel that the runtime has no builtin for
+module Kernel
+  private
+
+  def String(value)
+    return value if value.is_a?(String)
+    if value.respond_to?(:to_str)
+      string = value.to_str
+      return string if string.is_a?(String)
+    end
+    raise TypeError, "can't convert #{value.class} into String" unless value.respond_to?(:to_s)
+    string = value.to_s
+    raise TypeError, "can't convert #{value.class} to String (#{value.class}#to_s gives #{string.class})" unless string.is_a?(String)
+    string
+  end
+end
+
+# Enumerator.new(size = nil) { |yielder| ... }: the Enumerator (the runtime's, as to_enum's) of an object whose each runs the block
+class Enumerator::Yielder
+  def initialize(&block)
+    @block = block
+  end
+
+  def <<(value)
+    @block.call(value)
+    self
+  end
+
+  def yield(*values) = @block.call(*values)
+  def call(*values) = @block.call(*values)
+
+  def to_proc
+    yielder = self
+    lambda { |*values| yielder.yield(*values) }
+  end
+end
+
+class Enumerator::Generator
+  include Enumerable
+
+  def initialize(&block)
+    @block = block
+  end
+
+  def each(&block) = @block.call(Enumerator::Yielder.new(&block))
+end
+
+# The Enumerator of a core method without a block whose value is the method's own (`hash.transform_values.with_index { ... }`)
+class Enumerator::Producer
+  def initialize(&run)
+    @run = run
+  end
+
+  def each(&block) = @run.call(block)
+end
+
+def Enumerator.new(size = nil, &block)
+  raise ArgumentError, "no block given" unless block
+  Enumerator::Generator.new(&block).to_enum(:each) { size.respond_to?(:call) ? size.call : size }
+end
+
+# Warning: the categories (warn's category:, mrbbc_warn_kw, reads them here) and the method that Kernel#warn gives its text to when a
+# program defines its own (`module Warning; def self.warn`, `Warning.extend(mod)`)
+module Warning
+  @categories = { deprecated: false, experimental: true, performance: false, strict_unused_block: false }
+
+  def self.categories = @categories.keys
+
+  def self.__category(category)
+    raise TypeError, "wrong argument type #{category.class} (expected Symbol)" unless category.is_a?(Symbol)
+    raise ArgumentError, "unknown category: #{category}" unless @categories.key?(category)
+
+    category
+  end
+
+  def self.__super__op_aref(category) = @categories[__category(category)]
+
+  def self.__super__op_aset(category, flag)
+    @categories[__category(category)] = flag ? true : false
+    flag
+  end
+
+  def self.__super__warn(message, category: nil)
+    raise TypeError, "wrong argument type #{message.class} (expected String)" unless message.is_a?(String)
+    return nil if category && !@categories[__category(category)]
+
+    $stderr.write(message)
+    nil
+  end
+end
+
+# String.try_convert and its kin: the value itself, what its conversion gives, or nil without one
+def String.try_convert(value)
+  return value if value.is_a?(String)
+
+  value.respond_to?(:to_str) ? value.to_str : nil
+end
+
+def Array.try_convert(value)
+  return value if value.is_a?(Array)
+
+  value.respond_to?(:to_ary) ? value.to_ary : nil
+end
+
+def Hash.try_convert(value)
+  return value if value.is_a?(Hash)
+
+  value.respond_to?(:to_hash) ? value.to_hash : nil
+end
+
+def Regexp.try_convert(value)
+  return value if value.is_a?(Regexp)
+
+  raise NotImplementedError, "Regexp.try_convert of an object with a to_regexp is not lowered yet" if value.respond_to?(:to_regexp)
 end

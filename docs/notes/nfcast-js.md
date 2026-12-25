@@ -226,8 +226,10 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   allocated by itself. A string's text lies in the string's own block (`Str::inl`), except one too long for a list that came as
   a `std::u16string`, which is kept as it is. A plain object's first properties are in the object's own block, with room for what its literal has
   (the operand of `OP_NEW_OBJECT`) or for what the last object of the same constructor ended with.
-- `LOCAL_SP`: the hot instructions keep the stack pointer in a register. `Compiler::fuse` also makes one instruction of
-  `a[i]` on two locals, of the prelude's `i in a` tests and of an assignment to a property whose value is not used.
+- `LOCAL_SP`: the hot instructions keep the stack pointer and the program counter in registers; the instruction being run is
+  found from the latter (`HOT`), so that not both have to be kept. `Compiler::fuse` also makes one instruction of `a[i]` on
+  two locals, `a[1]`, `v++` whose value is used (`POST_INC`), a loop's `i++` with the jump back, `this.m`, the prelude's
+  `i in a` tests and an assignment to a property whose value is not used.
 - `SORT_PLAIN`: `sort` with no comparator over strings and numbers, or with `(a, b) => a - b` over numbers, is one
   native stable sort: no program can tell.
 - The lexer's tokens refer to the source, and syntax nodes are allocated in chunks: a 435 KB script loads in 20 ms.

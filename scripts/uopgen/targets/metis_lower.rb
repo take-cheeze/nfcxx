@@ -357,6 +357,20 @@ module UopGen
         nil
       end
 
+      # nn.resize_matrix_int8, the SDK's blend for any ratio: per output index { input index => weight of 127 }
+      def resize_matrix(n, m, align)
+        Array.new(m) do |i|
+          at = if align then m > 1 ? i * (n - 1) / (m - 1).to_f : 0.0
+               else [(i + 0.5) * n / m - 0.5, 0.0].max
+               end
+          k = at.floor
+          w = Hash.new(0.0)
+          w[k] += 1.0 - (at - k)
+          w[[k + 1, n - 1].min] += at - k
+          w.transform_values { |v| MetisGen.rint(v * 127.0).clamp(-127, 127) }.reject { |_, v| v.zero? }
+        end
+      end
+
       def taps(off, s)
         k = off.floor
         f = ((off - k) * 2 * s).round(half: :even)

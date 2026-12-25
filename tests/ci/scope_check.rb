@@ -448,7 +448,8 @@ end
   check.call("the mrbbc cross filter covers #{path}") { mrbbc_cross_matches.call(path) }
 end
 %w[.github/workflows/ci.yml scripts/ci-scope.rb Gemfile 3rd/qbe scripts/setup-qbe.sh scripts/pathb-qbe-emit.rb
-   lib/ast/rb/nfcast_rb.cpp tools/qbe-as/main.c scripts/mrbbc-world-dump.rb].each do |path|
+   lib/ast/rb/nfcast_rb.cpp tools/qbe-as/main.c scripts/mrbbc-world-dump.rb scripts/mrbbc-codegen scripts/pathb-cg.rb
+   tools/pathb-cg/opt.cpp].each do |path|
   check.call("the mrbbc cross filter leaves out #{path} (the host legs cover it)") do
     mrbbc_matches.call(path) && !mrbbc_cross_matches.call(path)
   end
@@ -465,6 +466,7 @@ mrbbc_runs.each do |file|
   check.call("the mrbbc job runs #{name}") { mrbbc_text.include?(name) }
 end
 # (the layouts, GC stress and the default layout are checked on the host legs: they run on every pull request of the job)
+check.call('a host mrbbc leg lowers through QBE') { host_text.include?('NFCXX_PATHB_CODEGEN=qbe bundle exec tests/mrbbc/lower/run.sh') }
 check.call('every mrbbc lowering runs under bundle exec (Prism 1.9.0)') do
   mrbbc_text.lines.grep(%r{^(?!\s*#).*tests/mrbbc/lower/run\.sh}).all? { |line| line.include?('bundle exec ') }
 end

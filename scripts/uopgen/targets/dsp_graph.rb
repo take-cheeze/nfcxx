@@ -14,6 +14,7 @@
 require "fileutils"
 require "json"
 require "set"
+require_relative "../stream_plan"
 
 module UopGen
   module DSPGraph
@@ -341,12 +342,7 @@ module UopGen
         placed = []
         stable_sort(live.keys.reject { |r| blob_off.key?(regions[r]) || pinned.include?(r) }) { |r| [live[r][0]] }.each do |r|
           size, (f, l) = rnd(nb.(regions[r])), live[r]
-          busy = placed.reject { |_, _, f2, l2| l2 < f || l < f2 }.map { |o, sz, *| [o, o + sz] }.sort
-          off = 0
-          busy.each do |lo, hi|
-            break if off + size <= lo
-            off = [off, hi].max
-          end
+          off = Arena.first_fit(placed.reject { |_, _, f2, l2| l2 < f || l < f2 }.map { |o, sz, *| [o, o + sz] }, size)
           placed << [off, size, f, l]
           reg_off[r] = off
           arena = [arena, off + size].max
@@ -389,12 +385,7 @@ module UopGen
         vplaced = {}
         align = ->(r) { rawt.include?(r) ? 2048 : ALIGN }
         fit = lambda do |size, f, l, al|
-          busy = vplaced.reject { |_, (_, _, f2, l2)| l2 < f || l < f2 }.values.map { |o, sz, *| [o, o + sz] }.sort
-          off = 0
-          busy.each do |lo, hi|
-            break if off + size <= lo
-            off = -((-[off, hi].max).div(al)) * al
-          end
+          off = Arena.first_fit(vplaced.reject { |_, (_, _, f2, l2)| l2 < f || l < f2 }.values.map { |o, sz, *| [o, o + sz] }, size, al)
           off + size <= vkb * 1024 ? off : nil
         end
         traffic = ->(r) { weight[r] * nb.(regions[r]) }

@@ -121,6 +121,7 @@ class NixHg
 
   # the files that Mercurial knows, as they are now
   def dirty_tree(local, locked, quiet)
+    raise NixError, "Mercurial tree '#{local}' is unclean" unless @host.ask("allowDirty")
     NixUtil.warning("Mercurial tree '#{local}' is dirty") if !quiet && @host.ask("warnDirty")
     path = @fetcher.with_tmp do |tmp|
       hg_out(local, ["status", "--clean", "--modified", "--added", "--no-status", "--print0"], "#{tmp}/list")

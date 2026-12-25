@@ -935,3 +935,76 @@ through these gaps, each with a lower test (CRuby's `.want`) or a differential t
 
 Not done: the real json parser and generator, BigDecimal and Date are not run by the interpreter (the stand-ins above); the boot
 still stops further on (see the boot log's last round).
+
+### The Discourse boot: load order, core methods, and how far it goes
+
+Measured on a build of the first 1000 parts of the source list (plus the units of the recorded eval strings); the whole world has not
+been rebuilt since.
+
+- **Load order.** A file that requires another one after its own code (a class body that ends in requires, an autoload in the middle)
+  ran whole before or after it, and constants were missing. `--split-requires` lists the parts of such a file around the files it
+  starts, by the load sites that discovery records (`load_site` in `tools/world/discover.rb`). A class or module that is cut is opened again on its own lines. A file is not cut where a
+  local variable is used on both sides, or after a bare `private` in the body. Not split: a file that is started
+  from the middle of a method or an expression.
+- **Core methods.** `super` from a subclass of a core class, an alias of a builtin, `Module.instance_method(:name).bind_call` and
+  `send(:[], ...)` find the prelude's `__super__` method of the name. The prelude must lower without the lenient switches.
+- **Strings.** `Kernel#eval` of a String runs only for a recorded unit: a string that does not depend on the call's binding. A
+  `class_eval` string that defines classes or constants is a unit that opens the class again. Of the recorded strings, 5 have no unit
+  for what they contain, and 173 come from a file outside the world; those raise NotImplementedError.
+- **`caller` in a program that defines a `caller` method** (erb's compiler.rb measures the depth with it in a class body).
+- **`module Template::Handlers` in `module ActionView`** is the scope `ActionView::Template::Handlers`; the lowering dropped `Template`.
+
+- **Definition hooks.** `inherited` (a class statement and `Class.new`, before the body), `method_added`, `singleton_method_added` and
+  `prepended` run when the program defines them, and `prepend` calls the module's own `prepend_features`. `const_added` is not run
+  (only zeitwerk defines it).
+- **Pathname** is `closed_world_pathname.rb`, listed after the prelude: CRuby 4.0 has the class built in, so no source file has its
+  methods. `closed_world_bundler.rb` has Bundler's classes only: `lib/plugin_gem.rb` names them when it loads, and a call that
+  would resolve or install a bundle is a NoMethodError.
+- **`respond_to?` and `Module#instance_method` of core methods** answer from tables generated from CRuby 4.0
+  (`scripts/mrbbc-respond-names.rb`): ActiveSupport's `delegate ..., as: Integer` writes its methods from the parameter lists.
+- **`module Enumerable`** of the program is included in Array, Hash, Range, Struct, Set and Enumerator; their builtins come first.
+- **ERB.** `ERB#result` of a template without tags is a unit (it reads nothing of the binding), so `discourse_defaults.conf` renders.
+- **Subclasses of Module.** Six classes of the world inherit from Module (`AcceptsMultiparameterTime`, `GeneratedAttributeMethods`,
+  ...). `new` of one makes a module that keeps its class (`MClassX.modcls`), where the method lookup after its own singleton methods
+  starts. `inspect`, `hash` and `to_s` that such a class defines are not used by the runtime's own printing and hashing.
+- **Finalizers** run at the end of the program only, never at a collection.
+- **Names that Kernel, a core class and the program share.** ActiveSupport puts `class_eval` on Kernel, `bytes` on Numeric, and many
+  classes (or the OpenSSL extension) have a `rand`. A class value takes Module's builtin before a method of Object or Kernel; a number
+  takes the program's Numeric method when Integer or Float has none of the name; a self call of a Kernel function (`kernel_fallback_name`)
+  asks for self's own method, then runs the builtin.
+- **`super` in a class's own ancestors.** A method of a module that a class or an object extends continues with the next extended module
+  (`initialize_generated_modules` of Active Record), and with a superclass's (`singleton_super`).
+- **`delegate` of a computed list** (`AssociationReflection.public_instance_methods - public_instance_methods`) builds one string of
+  methods in an order that CRuby's method table gives. Each `def ... end` of such a string is a unit of its own
+  (`ConstantScope.method_parts`), so the order need not match; a string with one unknown method defines none of them.
+- **Extensions beside the program.** The names of a linked extension's methods (`token`, `format`) are looked up at run time in every
+  call, so they must not be treated as names the program never defines: `Kernel#format` is the fallback of such a call.
+- **Struct factories.** `mark_struct_factories` finds the constants that name a class written `class X < Struct`, by lexical scope and
+  full name; their `new` is lowered as `Struct.new`, and `mrbbc_struct_new` checks the receiver when it runs. A class that is also
+  assigned, is a module elsewhere, or defines `new` is left out.
+- **Strings that read the caller's locals.** `class_eval <<~RUBY` sees the locals of the method that calls it, and a unit does not. In the
+  recorded boot only Faraday's `Options.memoized` does it, and `mrbbc-eval-units.rb` rewrites that one idiom.
+- **Finding the next stop.** A build of the prelude, the standard library's parts and one gem's parts takes about two minutes, against ten
+  for the 2400-part sample, and several gems can be tried at once.
+- **Plugins.** `Plugin::Instance#activate!` evaluates `plugin.rb` as a string, and that string requires the plugin's files in the middle of
+  its own classes. `--defer-evaluated` lists such files as `FILE#D`: each becomes a lambda in `MRBBC_DEFERRED_FILES` that the `require` runs
+  once. `plugin.rb` itself is an eval unit of kind `instance`; a class it writes without a scope gets a name of its own
+  (`MRBBC_OWN_<digest>_NAME`), as CRuby puts it in the instance's singleton class.
+- **Refinements** are not scoped: `refine` adds the methods to the class for all files, so one that replaces an existing method is refused.
+- **Keep-going probes.** Wrapping each part in a `begin`/`rescue` that prints the failure shows many blockers in one build. Most lines of
+  such a log follow from a few causes, so fix the first of each kind and build again.
+- **How far it goes.** The whole world with the keep-going wrapper (2026-12-24: 9427 parts, each run at its place in the recorded load order)
+  compiles in about 11 minutes and runs to its end in under a minute; 82 parts fail, against 512 in the build before. 47 of them are
+  one cause: Discourse's own attribute types (`:array`, `:symbol`) are registered in `config/initializers/`, which Rails `load`s, so the
+  recorder lists those files among its scripts and not among the loaded features, and the world had none of them. Others are models that
+  want a database, and `GitUtils`, which needs child process pipes. No request has been served.
+- **Files that wait.** `scripts/discourse-world-sources.rb --waiting FILE` follows Rails' order instead: what
+  `Rails.application.initialize!` loads (the initializers, the routes, `app/`, `lib/`, the plugins: 6300 parts) is written as `FILE#D`, then
+  `config/environment.rb`. The runtime runs such a file at the first use of its constant (`Module#autoload`, which Zeitwerk calls), at its
+  `require`, or at each `load`. FILE is a source that names them below the load path (`MRBBC_DEFERRED_FEATURES`). `tests/mrbbc/autoload`
+  covers this; the world has not been built with it yet.
+
+Open: `lambda { }` in a program that defines a `lambda` method makes a plain block; `exit` and `abort` cannot be rescued as SystemExit;
+`Kernel#open`, `select`, `pp` and `printf` as functions; `undef_method` of `dup`/`hash` on an object with `method_missing` runs the builtin; reopening Fiber or
+Method; UTF-8 in `String#inspect`; `String#size` and `length` count bytes, not characters; an `OpenStruct` loads but `OpenStruct.new` with
+members stops at its alias of `define_singleton_method`; the extensions that are not linked (prism, socket, io/console and others).
