@@ -111,11 +111,11 @@ SME, symbols as immediates, LEB128 in code, and alignment after data that is not
 On i386 it takes the same instructions less those of 64-bit mode. Not: the GOT and thread-local operands (QBE's `i386` writes
 none), 16-bit code.
 
-For riscv64 it takes RV64IMAFD with the CSR instructions, the macros QBE and compilers write (`li`, `lla`, `lga`, `la.tls.ie`, `call`, `tail`, a load or
+For riscv64 it takes RV64IMAFD, and behind `.option arch, +v` (before all code) those of the V extension that vectors of integers and floats need, with the CSR instructions, the macros QBE and compilers write (`li`, `lla`, `lga`, `la.tls.ie`, `call`, `tail`, a load or
 store of a symbol), `.cfi_*` and `%hi`, `%lo`, `%pcrel_*`, `%got_pcrel_hi` and `%tprel_*`. Its objects are those of `cc -c` for `rv64gc`: the
 compressed form of an instruction where GNU as takes it, and `R_RISCV_RELAX` and `R_RISCV_ALIGN` for the linker's relaxation. With
 `-mno-relax`, and in the library (for a loader that does not relax), it has neither, as `as -mno-relax` with GNU as's own default
-`-march`. Not: compressed instructions by their names (`c.nop`), vector instructions, `.option`, `la`, `.loc`, and `.sleb128` of symbols.
+`-march`. Not: compressed instructions by their names (`c.nop`), `.option` but for `arch, +v`, `la`, `.loc`, and `.sleb128` of symbols.
 
 The parts for one architecture are `x86.cpp` and `x86-encode.h` (both x86 ones), `arm64.cpp` and `riscv64.cpp`; `parse.cpp`, `object.cpp` and `dwarf.cpp` are shared.
 

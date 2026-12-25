@@ -100,7 +100,7 @@ def built_tool(name, sources)
 end
 
 # The parts of tools/pathb-cg, Path B's own code generator (docs/notes/pathb-cg.md)
-PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp opt.cpp vec.cpp slp.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
+PATHB_CG_SOURCES = %w[ir.h isel.h emit.h a64.h main.cpp parse.cpp promote.cpp opt.cpp frame.cpp vec.cpp slp.cpp regalloc.cpp x64-isel.cpp x64-emit.cpp a64-isel.cpp a64-emit.cpp
                       r64-isel.cpp r64-emit.cpp long.cpp csky-lower.cpp csky-isel.cpp csky-emit.cpp].freeze
 PATHB_CG_TARGETS = %w[amd64_sysv amd64_apple amd64_win arm64 arm64_apple rv64].freeze   # QBE's names
 
@@ -622,12 +622,11 @@ if ENV["PATHB_IR"].to_s.empty? && !LTO[:ir] && !File.executable?(ENV["PATHB_CPFE
 end
 
 # What makes the assembly (docs/notes/pathb-cg.md). NFCXX_PATHB_CODEGEN=own: tools/pathb-cg, which scripts/pathb-ssa-build runs in QBE's
-# place; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be
-# built, but QBE for --avx2 on riscv64, where it means vectors that only QBE has (RVV).
+# place; =qbe: QBE. Unset: tools/pathb-cg for the targets it has, when it can be built.
 codegen = ENV["NFCXX_PATHB_CODEGEN"].to_s
 die("pathb-cc: NFCXX_PATHB_CODEGEN=#{codegen}: own or qbe") unless ["", "own", "qbe"].include?(codegen)
 if codegen.empty?
-  codegen = "own" if PATHB_CG_TARGETS.include?(qbe_target) && (avx2 == 0 || qbe_target != "rv64") && built_tool("pathb-cg", PATHB_CG_SOURCES)
+  codegen = "own" if PATHB_CG_TARGETS.include?(qbe_target) && built_tool("pathb-cg", PATHB_CG_SOURCES)
 elsif codegen == "own" && !built_tool("pathb-cg", PATHB_CG_SOURCES)
   die("pathb-cc: tools/pathb-cg cannot be built (scripts/pathb-cg.rb)", 98)
 end

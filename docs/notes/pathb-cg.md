@@ -1,9 +1,9 @@
 # Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64 and C-SKY
 
 `tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well) and bare-metal C-SKY. `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
-(`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built, and for `--avx2` on riscv64 (QBE has vectors of RVV there). `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
+(`scripts/pathb-cg.rb`) at the first compile, and uses QBE when it cannot be built. `NFCXX_PATHB_CODEGEN=qbe` is QBE, `=own` insists on this one.
 
-No QBE binary is needed. Where there is none and something does need it (`--avx2` on riscv64, `NFCXX_PATHB_CODEGEN=qbe`),
+No QBE binary is needed. Where there is none and something does need it (`NFCXX_PATHB_CODEGEN=qbe`),
 the compile fails with a message, as it does for an error of pathb-cg; and `scripts/pathb-cc.rb`
 and `scripts/pathb-ssa-build` with status 98: the drivers end the build then, and do not try gcc, which would hide it.
 `tests/pathb-cg/no-qbe.sh` runs the drivers in a tree without `build/qbe`. A script that turns IL into assembly takes the generator from
@@ -236,7 +236,7 @@ the directives without a look at the offsets.
   while the first is in a register. A `va_list` is one pointer.
 - `__builtin_return_address(0)` and `__builtin_frame_address(0)` are written in place, as there is no frame pointer to find them with.
 - Atomic operations as for arm64: loads and stores between `fence`s, `amoadd.aqrl`, a loop of `lr.aqrl` and `sc.rl` (the psABI's mapping,
-  so that they agree with GCC's code). There is no vectorizer.
+  so that they agree with GCC's code). There are vectors with `-V -Y` only (below).
 - `tools/qbe-as` assembles it, unwind tables as well: the linker makes code shorter, so it computes the distances in them.
 
 QBE's `rv64` has no exceptions, and stops at some functions (moves between two spill slots, for one; `sqlite3.c` is among what it does not compile).
@@ -283,6 +283,14 @@ lives longer, so the calls, returns and SSE instructions of the rest never meet 
 as without `-Y`. The value numbering takes no `Y` from another loop for that reason. VEX instructions have a result register of their own and
 read memory at any address, so loads become operands. The frame stays aligned on 16 bytes. A loop of a known length under one 32-byte vector, or with accesses less than that
 apart, gets 16-byte ones. One that turns out to have fewer iterations than a vector has lanes runs in the scalar code: there is no 16-byte loop between. There is no other effect: no fused multiply-add, no AVX outside of loops.
+
+On riscv64 `-V -Y` (`--vectorize --avx2`) is the V extension, RVV 1.0; `-V` alone does nothing there. The vectorizers are the same, with vectors of 16 bytes
+whatever the length of a register is (each `vsetivli` names the lanes), and what RVV has in place of SSE2's sequences: conversions between all
+sizes, products of ints, comparisons of longs, the least and greatest, loads and stores under a condition, and `vlse`/`vsse` for each second
+element, also of stores with nothing between them. A vector is in the `v` register with the number of the `f` register that the allocator gives it, so
+a function has 29 of them: `v0` holds masks, `v1` belongs to the emitter, and `v31` to the moves. No `v` register survives a call. The emitter keeps
+track of the last `vsetivli` in a block and writes the next only when lanes or sizes change. The text begins with `.option arch, +v`, so the assembler
+needs no `-march`, and the program needs such a processor.
 
 40,000 passes over 4,096 elements, seconds of processor time (the best of 60 parts, on a shared machine). QBE's columns are its `-V` and `-V -Y`, gcc's `-O2`
 and `-O2 -mavx2`:
@@ -333,7 +341,7 @@ The random loops (`loops.rb`) run with four kinds of bodies, with and without `-
 that show each rounding, bodies with several sizes, branches and steps (`mixed`), and straight-line groups over arrays that overlap (`straight`). `cases/vec-edge.ssa`
 has arrays next to pages without access, or that are only read, and indices that wrap.
 
-`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu.
+`tests/pathb-cg/cross.sh arm64`, `cross.sh rv64`, `cross.sh arm64_apple`, `cross.sh amd64_apple`, `cross.sh amd64_win`, `cross.sh i386`, `cross.sh i386_regparm3`, `cross.sh csky` and `cross.sh csky_fpu` do the same for those, on such a machine or with a cross compiler and qemu. `cross.sh rv64` has the random loops too, with registers of 128 and 256 bits.
 
 Any suite can be run with it: `NFCXX_PATHB_CODEGEN=own NFCXX_PATHB_FALLBACK=error` (without the last, a failed
 compile may silently be the C++ compiler's).

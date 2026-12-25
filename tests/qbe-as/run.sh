@@ -386,7 +386,7 @@ compressed() { # every mnemonic that may have a compressed form, with registers 
 riscv64_tests() {
   local c=riscv64-linux-gnu-
   [ "$host" != riscv64 ] || c=
-  encoder riscv64 "${c}as" "${c}objcopy" -march=rv64gc -mno-relax
+  encoder riscv64 "${c}as" "${c}objcopy" -march=rv64gcv -mno-relax
   check "riscv64 cases" --arch=riscv64 tests/qbe-as/cases-riscv64/*.s tests/qbe-as/cases-any/*.s
   check "riscv64 cases without compressed instructions" --arch=riscv64 --as-opt=-mno-relax --allow-refused tests/qbe-as/cases-riscv64/*.s
   fuzz riscv64
@@ -455,7 +455,7 @@ L
 }
 part() { # NAME: its tests, beside the others, in a directory of their own
   mkdir "$work/$1"; cp "$work/p.ssa" "$work/lines" "$work/$1/"
-  (work=$work/$1; "$1_tests"; exit $fail) > "$work/$1.log" 2>&1 & parts+=("$1:$!")
+  (work=$work/$1; "$1_tests"; echo $fail > "$work/status") > "$work/$1.log" 2>&1 & parts+=("$1:$!")
 }
 "${CXX:-g++}" -std=c++20 -O1 -Wall tests/qbe-as/lines.cpp $(ls tools/qbe-as/*.cpp | grep -v '/main\.cpp$\|/lib\.cpp$') -o "$work/lines" || exit 1
 parts=()
@@ -468,7 +468,8 @@ macos=0; clang --version 2> /dev/null | grep -q '^\(Ubuntu \|Debian \)\?clang ve
 [ $macos = 1 ] && { part macos_arm64; part macos_x86_64; } || echo "qbe-as: no clang 18: the macOS part is skipped"
 finish() { # what the parts say
   for i in "${parts[@]}"; do
-    wait "${i#*:}" || fail=1
+    wait "${i#*:}" 2> /dev/null   # (bash forgets a process whose number a later one gets)
+    [ "$(cat "$work/${i%:*}/status")" = 0 ] || fail=1
     cat "$work/${i%:*}.log"
   done
 }

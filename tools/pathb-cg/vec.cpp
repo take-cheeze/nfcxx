@@ -545,7 +545,7 @@ struct Vectorizer {
       if (t.i.op == Cmp || t.i.op == Cast || t.i.op == Sitof || t.i.op == Ftosi || t.i.op == Exts || t.i.op == Truncd) see(t.i.acls);
     }
     vf = vs / most;
-    const bool avx = vs == 32;
+    const bool avx = vs == 32 || opt.rvv;
     if (most > 8) return false;
     if (f.isnum(from) && f.isnum(bound) && (step > 0 ? f.num(bound) - f.num(from) : f.num(from) - f.num(bound)) / (step > 0 ? step : -step) < vf) return false;
     for (Acc &a : acc) {
@@ -562,7 +562,7 @@ struct Vectorizer {
     for (const Item &t : items)
       if (t.i.op == Cmp && t.i.acls == L && !avx) return false;
     // two accesses of the elements in turn
-    for (size_t x = 0; x < acc.size(); x++)
+    for (size_t x = 0; x < acc.size() && !opt.rvv; x++)
       for (size_t y = x + 1; y < acc.size() && strided(acc[x]) && acc[x].with < 0; y++) {
         Acc &a = acc[x], &b = acc[y];
         if (a.root == b.root && b.coef == a.coef && b.size == a.size && b.store == a.store && !a.g && !b.g && b.with < 0 && (b.off - a.off == a.size || a.off - b.off == a.size)) {
@@ -573,7 +573,7 @@ struct Vectorizer {
         if (a.store && b.store && a.root == b.root) break;
       }
     for (Acc &a : acc) {
-      if (a.store && strided(a) && a.with < 0) return false;   // (what is between is not to be written)
+      if (a.store && strided(a) && a.with < 0 && !opt.rvv) return false;   // (what is between is not to be written)
       if (!a.g) continue;
       bool known = false;   // is it there, whatever the condition is?
       for (const Acc &b : acc) known = known || (!b.g && samelane(a, b));
@@ -645,6 +645,7 @@ struct Vectorizer {
     i.a = a;
     i.b = b;
     i.aux = aux;
+    if (opt.rvv) i.size = (uint8_t)std::min(vf, 16 / (i.acls == LaneB ? 1 : i.acls == LaneH ? 2 : i.acls == W || i.acls == S ? 4 : 8));
     return put(i, o == VLow ? e : c);
   }
   Ref vec(uint8_t o, uint8_t e, Ref a, Ref b = 0, int32_t aux = 0) { return vecx(holds(width(e)), o, e, a, b, aux); }
@@ -711,7 +712,7 @@ struct Vectorizer {
   Ref widen(Ref v, int from, int to, bool sign) {
     if (from == to) return v;
     if (to == 8 && from < 4) v = widen(v, from, 4, sign), from = 4;
-    if (vs == 32) return vecx(holds(to), VMovx, L, v, 0, from | (sign ? 16 : 0));
+    if (vs == 32 || opt.rvv) return vecx(holds(to), VMovx, to == 8 ? L : W, v, 0, from | (sign ? 16 : 0));
     if (from == 4) return vecx(X, VUnpk, W, v, sign ? vecx(X, VSar, W, v, 0, 31) : fixed(4, 0), 4);
     Ref o = sign ? 0 : fixed(4, 0);
     if (from == 1) v = vecx(X, VUnpk, W, v, sign ? v : o, 1);
@@ -720,6 +721,10 @@ struct Vectorizer {
   }
   Ref narrow(Ref v, int from, int to) {   // (their low bytes)
     if (from == to) return v;
+    if (opt.rvv) {
+      for (; from > to; from /= 2) v = vecx(X, VNarrow, from == 8 ? (uint8_t)W : from == 4 ? LaneH : LaneB, v);
+      return v;
+    }
     const bool y = holds(from) == Y;
     auto halves = [&](uint8_t o, int32_t aux) {
       Ref a = y ? vecx(X, VHalf, L, v) : v, b = y ? vecx(X, VHalf, L, v, 0, 1) : v;
@@ -738,6 +743,7 @@ struct Vectorizer {
     return to == 1 ? vecx(X, VPack, W, v, v, 2) : v;
   }
   Ref turn(Ref v, int w) {   // the lanes the other way round
+    if (opt.rvv) return vecx(X, VTurn, w == 1 ? LaneB : w == 2 ? LaneH : w == 4 ? (uint8_t)W : (uint8_t)L, v);
     if (holds(w) == X) return vf * w == 8 ? vecx(X, VShuf, W, v, 0, 0xe1) : vecx(X, VShuf, W, v, 0, w == 4 ? 0x1b : 0x4e);
     if (w == 4) v = vecx(Y, VShuf, W, v, 0, 0x1b);
     return vecx(Y, VPermq, L, v, 0, w == 4 ? 0x4e : 0x1b);
@@ -767,7 +773,7 @@ struct Vectorizer {
     if (c > 0 && info[c].k == Mask) return {resize(lane[c], info[c].mw, w), info[c].flip};
     return {resize(vec(VEq, W, value(c, W), steady(f.number(0), W)), 4, w), true};
   }
-  Ref logic(uint8_t o, int w, Ref a, Ref b) { return vecx(holds(w), o, W, a, b); }
+  Ref logic(uint8_t o, int w, Ref a, Ref b) { return vecx(holds(w), o, opt.rvv && w == 8 ? L : W, a, b); }
   M both(M a, M b, int w) {
     if (!a.v || !b.v) return a.v ? a : b;
     if (a.inv && b.inv) return {logic(VOr, w, a.v, b.v), true};
@@ -840,6 +846,7 @@ struct Vectorizer {
   Ref load(const Acc &a, int64_t more, int bytes) {
     Ins l;
     l.op = Load;
+    if (opt.rvv) l.aux = a.size;
     l.size = (uint8_t)bytes;
     l.a = address(a, more);
     return put(l, bytes == 32 ? Y : X);
@@ -849,6 +856,7 @@ struct Vectorizer {
     s.op = Store;
     s.cls = bytes == 32 ? Y : X;
     s.size = (uint8_t)bytes;
+    if (opt.rvv) s.aux = a.size;
     s.a = v;
     s.b = address(a, more);
     s.loc = loc;
@@ -863,6 +871,14 @@ struct Vectorizer {
   Ref load(const Item &t) {
     const Acc &a = acc[(size_t)t.acc];
     const int w = width(t.i.cls), z = a.size;
+    if (strided(a) && opt.rvv) {
+      Ins l;
+      l.op = Maskload;
+      l.size = (uint8_t)z;
+      l.acls = (uint8_t)vf;
+      l.a = address(a, 0);
+      return widen(put(l, X), z, w, t.i.sign);
+    }
     if (strided(a)) {
       const bool y = holds(w) == Y;
       const int n = vf * w;
@@ -898,6 +914,7 @@ struct Vectorizer {
       Ins l;
       l.op = Maskload;
       l.size = (uint8_t)z;
+      if (opt.rvv) l.acls = (uint8_t)vf;
       l.b = real(mask(a.g, 0, z), z);
       if (back) l.b = turn(l.b, z);
       l.a = address(a, 0);
@@ -913,6 +930,18 @@ struct Vectorizer {
     const uint8_t e = t.i.size == 8 && !isfp(t.i.cls) ? (uint8_t)L : t.i.cls;
     const int w = width(e), z = a.size, n = vf * w;
     Ref v = value(t.i.a, e);
+    if (strided(a) && opt.rvv) {
+      Ins s;
+      s.op = Maskstore;
+      s.cls = X;
+      s.acls = (uint8_t)vf;
+      s.size = (uint8_t)z;
+      s.a = narrow(v, w, z);
+      s.b = address(a, 0);
+      s.loc = loc;
+      f.blk[at].ins.push_back(s);
+      return;
+    }
     if (strided(a)) {
       if (a.first) {
         wait[(size_t)t.acc] = v;
@@ -941,6 +970,7 @@ struct Vectorizer {
       s.op = Maskstore;
       s.cls = holds(z);
       s.size = (uint8_t)z;
+      if (opt.rvv) s.acls = (uint8_t)vf;
       s.a = v;
       Ref m = real(mask(a.g, 0, z), z);
       s.aux = back ? turn(m, z) : m;
@@ -953,6 +983,7 @@ struct Vectorizer {
   }
 
   Ref extreme(uint8_t o, Ref a, Ref b, uint8_t c) {   // the larger or smaller lanes, of class C
+    if (opt.rvv) return vecx(c, VMinmax, W, a, b, o - RedMax);
     Ref x = a, y = b;
     if (o >= RedUmax) {
       Ref top = fixed(4, 0x80000000u);
@@ -993,7 +1024,7 @@ struct Vectorizer {
           r = vec(VMul, e, a, b);
           break;
         }
-        if (vs == 32) {
+        if (vs == 32 || opt.rvv) {
           r = vec(VMull, W, a, b);
           break;
         }
@@ -1032,14 +1063,15 @@ struct Vectorizer {
           r = vec(VCmpf, i.acls, a, b, cc == CcB ? 1 : cc == CcBE ? 2 : cc == CcFE ? 0 : cc == CcFNE ? 4 : cc == CcP ? 3 : 7);
           break;
         }
-        if (cc == CcB || cc == CcAE || cc == CcBE || cc == CcA) {
+        const bool uns = cc == CcB || cc == CcAE || cc == CcBE || cc == CcA;
+        if (uns && !opt.rvv) {
           Ref top = fixed(width(i.acls), i.acls == W ? 0x80000000u : 1ull << 63);
           a = vec(VXor, i.acls, a, top);
           b = vec(VXor, i.acls, b, top);
         }
         if (cc == CcE || cc == CcNE) r = vec(VEq, i.acls, a, b);
-        else if (cc == CcL || cc == CcGE || cc == CcB || cc == CcAE) r = vec(VGt, i.acls, b, a);
-        else r = vec(VGt, i.acls, a, b);
+        else if (cc == CcL || cc == CcGE || cc == CcB || cc == CcAE) r = vec(VGt, i.acls, b, a, opt.rvv && uns);
+        else r = vec(VGt, i.acls, a, b, opt.rvv && uns);
         break;
       }
       case Select: {
@@ -1215,7 +1247,7 @@ struct Vectorizer {
     const int z = red.empty() ? small() : 4;
     for (int narrow : {z, 4})
       for (int bytes : {32, 16}) {
-        if ((bytes == 32 && !opt.avx) || (narrow == 4 && z != 4 && nb == 4)) continue;
+        if ((bytes == 32 && (!opt.avx || opt.rvv)) || (narrow == 4 && z != 4 && nb == 4)) continue;
         nb = narrow;
         for (size_t q = 0; q < acc.size(); q++) acc[q].g = was[q];
         if (plan(bytes)) return true;
@@ -1349,6 +1381,7 @@ struct Vectorizer {
       Ref v = d.v;
       int m = vf;
       if (holds(w) == Y) v = with(vecx(X, VHalf, L, v), vecx(X, VHalf, L, v, 0, 1)), m /= 2;
+      for (; opt.rvv && m > 1; m /= 2) v = with(v, vecx(X, VSlide, d.cls, v, 0, m / 2));
       if (m * w == 16) v = with(v, vecx(X, VShuf, W, v, 0, 0xee)), m /= 2;
       if (m == 2) v = with(v, vecx(X, VShuf, W, v, 0, 0x55));
       d.end = vecx(X, VLow, d.cls, v);
