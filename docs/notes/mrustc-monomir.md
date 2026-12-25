@@ -23,7 +23,7 @@ together because upstream changed how it serializes MIR string literals. To use 
 
 After QBE setup, run `bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-ssa-build`
 to compile the SSA stage through mrbbc, Path B and QBE. The driver uses the executable when its
-stamp is fresh and the IR fits `NFCXX_SSA_BUILD_MRBBC_MAX` (default 1 MiB). It falls back to
+stamp is fresh and the IR, or each part of it in a first build, fits `NFCXX_SSA_BUILD_MRBBC_MAX` (default 8 MiB). It falls back to
 Ruby if the helper is missing, stale or fails. Set `NFCXX_PATHB_SSA_BUILD_BACKEND=ruby` to
 compare against Ruby or `mrbbc` to require the executable regardless of size. Builds with
 active per-function cache hooks always use Ruby for SSA. The MIR translator continues to

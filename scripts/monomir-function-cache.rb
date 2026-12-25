@@ -3,6 +3,7 @@
 # The translator built with mrbbc has this file in it as well (scripts/nfcxx-mrbbc.rb), and shares the entries with Ruby's.
 require "digest"
 require "fileutils"
+require_relative "pathb-asm-entry"
 
 # The digest of a value (Strings, Symbols, Integers, nil, true, false, Arrays and Hashes), by its content alone. Not
 # Marshal's: that writes a String met twice as a reference, and which Strings are one object differs between the Ruby that
@@ -34,6 +35,14 @@ module MonomirCacheKey
     else raise TypeError, "no cache key for a #{value.class}"
     end
     out
+  end
+
+  # What the translator depends on besides the dump beside INPUT: the toolchain, the options and the libraries. The program's
+  # path is not in it (asm-context), so two programs have the same.
+  def stamp(input)
+    dir = File.dirname(input)
+    own = File.join(dir, "asm-context")
+    File.read(File.file?(own) ? own : File.join(dir, "mir-context"))
   end
 
   # An entry is whole or not there: a file of this process's own, renamed. nil when the directory cannot be written.
@@ -82,14 +91,14 @@ class MonomirScope
     @refs = {}
   end
 
-  # The digests of the last build whose tables and translator (mir-context, beside INPUT) were these.
+  # The digests of the last build whose tables and translator (MonomirCacheKey.stamp) were these.
   def load(input)
     root = ENV["NFCXX_CACHE"].to_s
     return if root.empty?
 
     dir = File.join(root, "mrustc", "scope")
     FileUtils.mkdir_p(dir)
-    stamp = File.read(File.join(File.dirname(input), "mir-context"))
+    stamp = MonomirCacheKey.stamp(input)
     @context = @sources && defined?(MonomirMemo) &&
                MonomirMemo.keep(:scope_tables, [stamp, @sources]) { MonomirCacheKey.digest([stamp, @tables]) }
     @file = File.join(dir, @context || MonomirCacheKey.digest([stamp, @tables]))
@@ -197,7 +206,7 @@ class MonomirFunctionCache
     root = ENV["NFCXX_CACHE"].to_s
     return nil if root.empty?
 
-    stamp = File.read(File.join(File.dirname(input), "mir-context"))
+    stamp = MonomirCacheKey.stamp(input)
     version = MonomirCacheKey.digest([stamp, scope.rest, ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]])
     new(File.join(root, "mrustc", "lowered", version), scope)
   rescue SystemCallError
@@ -278,7 +287,7 @@ end
 # text to the module's assembly, and writes the entries of the functions that were lowered.
 #
 # The key of a function is the digest of its MIR after the whole-module rewrites and of what that can reach of the module's
-# types, headers and tables (MonomirScope), under a version that covers the toolchain and options (mir-context). A
+# types, headers and tables (MonomirScope), under a version that covers the toolchain and options (asm-context). A
 # callee's body is not in it: the text depends on one only through those rewrites, and through the exception tables'
 # analysis, which is why the SSA step stores no function that has tables. Nor is a static's initializer, for the same
 # reason: the text names the static, and what a rewrite took from the initializer (a method of a vtable, MonomirLoops) is in
@@ -290,7 +299,7 @@ class MonomirAsmCache
     tmp = File.dirname(input)
     return nil unless ENV["NFCXX_ASM_CACHE"] == tmp
 
-    stamp = File.read(File.join(tmp, "mir-context"))
+    stamp = MonomirCacheKey.stamp(input)
     version = MonomirCacheKey.digest([FORMAT, stamp, scope.rest,
                                       ENV["MRUSTC_MONOMIR_BSF"], ENV["MRUSTC_MONOMIR_VECTORIZE"]])
     new(tmp, File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "asm", version), scope)
@@ -307,7 +316,7 @@ class MonomirAsmCache
     @state = {}
     # The SSA step marks the directory once it has stored under this version: the options it refuses the cache for
     # are part of the version, so a marked directory is one it will append restored text for.
-    @restore = File.file?(File.join(dir, "ok"))
+    @restore = PathbAsmEntry.paths(dir, "ok").any? { |path| File.file?(path) }
     @hits = @misses = 0
   end
 
@@ -373,9 +382,33 @@ class MonomirAsmCache
     @state.value?("R")
   end
 
-  # Whether a function could be restored in this run (the version's directory is one the SSA step has stored under).
-  def restores?
-    @restore
+  # The functions among NAMES that have an entry are left to it, before any is lowered. (A build in several processes then
+  # shares out what is left.)
+  def restore_all(names)
+    @asked = {}
+    names.each { |name| @asked[name] = restore(name) }
+  end
+
+  # Whether NAME is left to its entry.
+  def left?(name)
+    @asked.fetch(name) { restore(name) }
+  end
+
+  # The restored functions and statics as an assembly file of its own, for a build whose SSA step cannot append them (the
+  # compiled one), and the names (the IR's) that they refer to; nil when an entry cannot be used so.
+  def kept
+    entries = @state.select { |_, state| state == "R" }.map do |name, _|
+      body = PathbAsmEntry.body(@dir, @keys[name])
+      entry = body && PathbAsmEntry.parse(body)
+      return nil unless entry
+
+      [name.gsub("$", "_x24_"), entry]
+    end
+    text, = PathbAsmEntry.text(entries, apart: true)
+    refs = {}
+    entries.each { |_, entry| entry.refs.each { |name| refs[name] = true } }
+    text << PathbAsmEntry::CHECK << "\n" if text.include?("pathb_check")
+    [text.gsub("_x24_", "$") + ".section .note.GNU-stack,\"\",@progbits\n", refs.keys]
   end
 
   # What a child that lowered a share of the functions noted (the translator's first build in several processes).
@@ -394,18 +427,7 @@ class MonomirAsmCache
 
   # An entry that is whole (its checksum) and whose listed functions, if any, still have their keys.
   def entry?(key)
-    path = File.join(@dir, key)
-    # (in a session the worker has read and checked the entries of the last build: $nfcxx_asm_entries)
-    body = $nfcxx_asm_entries && $nfcxx_asm_entries[path]
-    unless body
-      return false unless File.file?(path)
-
-      checksum, body = File.binread(path).split("\n", 2)
-      return false unless body && checksum == Digest::SHA256.hexdigest(body)
-
-      # (for the SSA step where it runs in this process, scripts/mrustc-backend-session.rb: it reads no file again)
-      ($nfcxx_asm_read ||= {})[path] = body
-    end
+    body = PathbAsmEntry.body(@dir, key) or return false
 
     deps = body[0, body.index("\n") || 0]
     return false unless deps.start_with?("deps")

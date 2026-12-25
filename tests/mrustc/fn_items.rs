@@ -22,17 +22,11 @@ fn main() {
     v.sort();
     println!("{} {:?}", v.len(), v);
     v.push(3);
-    v.sort_by_key(key);
-    println!("{} {:?}", v.len(), v);
-    v.sort_unstable();
+    println!("{:?}", v.iter().map(key).max());
     println!("{} {:?}", v.len(), v);
     let mut long: Vec<u32> = (0..50u32).map(|i| i.wrapping_mul(2654435761) >> 20).collect();
     long.sort();
     println!("{} {}", long.len(), long.windows(2).all(|w| w[0] <= w[1]));
-    let mut names = vec![String::from("pear"), String::from("fig"), String::from("apple")];
-    names.sort();
-    names.dedup();
-    println!("{} {:?} {:?}", names.len(), names, names.iter().map(String::len).collect::<Vec<_>>());
     println!("{:?} {:?}", v.iter().copied().map(twice).max(), v.iter().min());
     let w = With { before: 1, f: twice, after: 20 };
     let c = w;

@@ -4,6 +4,7 @@
 require "digest"
 require "fileutils"
 require "tempfile"
+require_relative "pathb-asm-entry"
 
 class PathbFunctionCache
   # Some minimal Ruby installations omit JSON. Keep the text reader there.
@@ -366,7 +367,6 @@ end
 class PathbAsmCache
   TOKEN = /[A-Za-z_.$][\w.$]*/
   COPIED = /\A(?:strlit_|bytelit_|pathb_got\.)/
-  Entry = Struct.new(:weak, :deps, :refs, :data, :text)
 
   def self.open
     tmp = ENV["NFCXX_ASM_CACHE"]
@@ -383,6 +383,7 @@ class PathbAsmCache
   def initialize(tmp, dir, lines)
     @tmp = tmp
     @dir = dir
+    @share = PathbAsmEntry.shared(dir)   # (what another program can use is stored there as well)
     @keys = {}      # the assembly's name of a function => its key
     @names = {}     # the assembly's name => the IR's
     @lowered = []       # the functions the translator lowered
@@ -423,21 +424,7 @@ class PathbAsmCache
   # The text of the restored entries, and the labels of the data in it. KNOWN: data that the module defines itself (the
   # copies of a literal have one name).
   def restored_text(known = {})
-    out = +""
-    seen = known.dup
-    [@restored, @restored_data].each do |entries|
-      entries.each do |sym, entry|
-        out << entry.text << "\n\n"
-        out << ".weak #{sym}\n" if entry.weak
-        entry.data.each do |label, text|
-          next if seen.key?(label)
-
-          seen[label] = true
-          out << text << "\n\n"
-        end
-      end
-    end
-    [out, seen]
+    PathbAsmEntry.text(@restored.to_a + @restored_data.to_a, known)
   end
 
   # The module's own assembly (QBE's) and its tail (the weak marks and helpers): the entries of the lowered functions
@@ -467,7 +454,7 @@ class PathbAsmCache
   # scripts/pathb-asm-store.rb. The module's tail starts at the stack note, QBE's last line.
   def store_file(asm)
     at = asm.index("\n.section .note.GNU-stack")
-    return false unless at && !restored?
+    return false unless at
 
     at = asm.index("\n", at + 1) || asm.size
     cut(asm[0...at], asm[at..] || "")
@@ -563,17 +550,52 @@ class PathbAsmCache
       body << blocks.size.to_s << "\n"
       blocks.each { |label, text| body << "#{label} #{text.bytesize}\n" << text }
       body << rename.call(functions[sym] || data[sym])
-      Tempfile.create(".asm", @dir) do |file|
-        file.binmode
-        file.write(Digest::SHA256.hexdigest(body), "\n", body)
-        file.close
-        File.rename(file.path, path)
-      end
+      write(@dir, path, body)
       @stored += 1
+      # (`main`, which is the same in every program, names the program's)
+      if @share && (sym == "main" || !(body.match?(PathbAsmEntry::PROGRAM) || sym.match?(PathbAsmEntry::PROGRAM)))
+        write_shared(@keys[sym], body)
+      end
     end
-    File.write(File.join(@dir, "ok"), "") unless File.file?(File.join(@dir, "ok"))
+    [@dir, @share].compact.each do |dir|
+      File.write(File.join(dir, "ok"), "") if File.directory?(dir) && !File.file?(File.join(dir, "ok"))
+    end
   rescue SystemCallError
     nil
+  end
+
+  def write(dir, path, body)
+    Tempfile.create(".asm", dir) do |file|
+      file.binmode
+      file.write(Digest::SHA256.hexdigest(body), "\n", body)
+      file.close
+      File.chmod(0o644, file.path)
+      File.rename(file.path, path)
+    end
+  end
+
+  # The store has no owner that would clean it: a version takes so many entries, and the versions used last stay.
+  SHARED_ENTRIES = 8192
+  SHARED_VERSIONS = 4
+
+  def write_shared(key, body)
+    unless @share_room
+      root = File.dirname(@share)
+      unless File.directory?(@share)
+        FileUtils.mkdir_p(@share)
+        old = Dir.children(root).grep(/\A\h{64}\z/).map { |name| File.join(root, name) }.sort_by { |dir| File.mtime(dir) }
+        old.delete(@share)
+        old[0...-(SHARED_VERSIONS - 1)].to_a.each { |dir| FileUtils.rm_rf(dir) }
+      end
+      @share_room = SHARED_ENTRIES - Dir.children(@share).size
+    end
+    path = File.join(@share, key)
+    return if @share_room <= 0 || File.file?(path)
+
+    write(@share, path, body)
+    @share_room -= 1
+  rescue SystemCallError
+    @share = nil   # (a place that cannot be written: the build has its own)
   end
 
   # What the text of a definition names: the data to copy into its entry, the functions and stable globals it refers
@@ -614,31 +636,8 @@ class PathbAsmCache
   end
 
   def read(key)
-    path = File.join(@dir, key)
-    body = ($nfcxx_asm_entries && $nfcxx_asm_entries[path]) || ($nfcxx_asm_read && $nfcxx_asm_read[path])
-    unless body
-      checksum, body = File.binread(path).split("\n", 2)
-      return nil unless body && checksum == Digest::SHA256.hexdigest(body)
-    end
-
-    deps_line, weak, refs_line, count, rest = body.split("\n", 5)
-    return nil unless deps_line.start_with?("deps") && refs_line.start_with?("refs") && rest
-
-    deps = deps_line.split.drop(1).to_h do |dep|
-      name, k = dep.split("=", 2)
-      [name.gsub("$", "_x24_"), k]
-    end
-    data = {}
-    Integer(count).times do
-      head, rest = rest.split("\n", 2)
-      label, size = head.split(" ", 2)
-      size = Integer(size)
-      data[label] = rest.byteslice(0, size)
-      rest = rest.byteslice(size..)
-    end
-    Entry.new(weak == "weak", deps, refs_line.split.drop(1), data, rest.force_encoding("UTF-8"))
-  rescue SystemCallError, ArgumentError, NoMethodError
-    nil
+    body = PathbAsmEntry.body(@dir, key)
+    body && PathbAsmEntry.parse(body)
   end
 end
 

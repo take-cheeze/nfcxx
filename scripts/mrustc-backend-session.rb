@@ -78,11 +78,12 @@ def learn_asm_entries(keys_text)
     state, key, = line.split(" ", 3)
     next if state == "S" || key.to_s.empty?
 
-    path = File.join(dir, key)
-    body = known[path]
+    # (from the build's own cache or the store that all programs share)
+    paths = PathbAsmEntry.paths(dir, key)
+    path = paths.find { |file| known[file] }
+    body = path ? known[path] : nil
     unless body
-      next unless File.file?(path)
-
+      path = paths.find { |file| File.file?(file) } or next
       checksum, body = File.binread(path).split("\n", 2)
       next unless body && checksum == Digest::SHA256.hexdigest(body)
     end

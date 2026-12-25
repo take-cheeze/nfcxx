@@ -574,6 +574,7 @@ jobs:
             - "scripts/pathb-x87-thunks.rb"
             - "scripts/pathb-function-cache.rb"
             - "scripts/pathb-object-cache.rb"
+            - "scripts/pathb-asm-entry.rb"
             - "scripts/pathb-asm-store.rb"
             - "scripts/pathb-read-memo.rb"
             - "scripts/pathb-borrowck.rb"

@@ -19,6 +19,18 @@ if [[ ${1:-} == --session ]]; then
       read -r reply <&"${COMPILER[0]}" &&
       [[ $reply == ok ]] && mv "$tmp/program" "$2"
   }
+elif [[ ${1:-} == --shared ]]; then
+  # --shared: each fixture is a first build, with an empty cache directory, and takes the functions that an earlier fixture
+  # had from the store of all programs (NFCXX_ASM_SHARED).
+  export NFCXX_ASM_SHARED=$tmp/shared
+  compile_test() {
+    local log=$tmp/shared.log
+    : >"$log"
+    scripts/mrustc-monomir.sh --cache="$2.cache" --cache-log="$log" "$1" -o "$2" -O || return 1
+    # (the entries are written beside the link)
+    for _ in $(seq 100); do [ -d "$2.cache/mrustc/ssa" ] && [ ! -e "$2.cache/mrustc/filling" ] && break; sleep 0.05; done
+    cat "$log" >>"$tmp/all.log"
+  }
 else
   compile_test() { scripts/mrustc-monomir.sh "$1" -o "$2"; }
 fi
@@ -129,6 +141,14 @@ if [[ -n ${compiler_pid:-} ]]; then
   exec {writer}>&-
   wait "$compiler_pid" || bad session "compiler exited unexpectedly"
   [ "$(grep -c '^mrustc-backend ' "$tmp/session.log")" -ge 40 ] || bad session "the builds did not go through the worker"
+fi
+if [[ ${1:-} == --shared ]]; then
+  # (the parts of the compiled step took them: the Ruby step, which appends restored text itself, logs what it does)
+  hits=$(sed -n 's/^mrustc-asm hits=\([0-9]*\) .*/\1/p' "$tmp/all.log" | awk '{ n += $1 } END { print n + 0 }')
+  ruby=$(grep -c '^mrustc-asm-emit ' "$tmp/all.log")
+  again=$(cat "$tmp"/*.log | grep -c 'compiling again without the assembly cache')
+  echo "shared: $hits functions of other programs, $ruby builds by the Ruby step"
+  [ "$hits" -ge 1000 ] && [ "$ruby" = 0 ] && [ "$again" = 0 ] || bad shared "hits $hits, Ruby $ruby, compiled again $again"
 fi
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]

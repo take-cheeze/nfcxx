@@ -104,7 +104,10 @@ class MonomirAsmCache
     (@traced ||= {})[name.gsub("__DOLLAR__", "$")] = fn
   end
 
-  def restore(name)
+  def restore_all(_names) = nil
+
+  # (asked when a function's lowering starts)
+  def left?(name)
     fn = @traced[name.gsub("__DOLLAR__", "$")]
     ScopeTrace.begin(name, fn) if fn
     false

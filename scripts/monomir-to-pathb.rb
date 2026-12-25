@@ -5606,7 +5606,7 @@ lower_one = lambda do |fn|
   body = fn[:body]
   specialized = fn[:specialized]
   next if leaves && leaves.restore(name, header, body)
-  next if asm_cache && asm_cache.restore(name)
+  next if asm_cache && asm_cache.left?(name)
   if lowered && (cached = lowered.lookup(fn))
     lines << cached
     next
@@ -6513,7 +6513,7 @@ lower_one = lambda do |fn|
   lowered.store(lines.last) if lowered
 end
 
-# The functions are lowered one after another, or, in a first build (MONOMIR_PARTS, with no entry to restore), in that
+# What has an entry is left out first. The other functions are lowered one after another, or, in a first build (MONOMIR_PARTS), in that
 # many processes (scripts/monomir-parallel.rb, which the driver loads: CRuby's): each child lowers its share and sends back, for each function, the lines it added and the array
 # types it noted, and the parent puts them in the functions' order. A function's text does not depend on the
 # functions before it (a literal's data is named by its bytes and written where it is first used, so a second copy
@@ -6521,9 +6521,25 @@ end
 lower_jobs = ENV["MONOMIR_PARTS"].to_i
 bodies = functions.each_index.select { |i| functions[i][:body] }
 lowered_apart = false
+left_bytes = src.bytesize
+least_bytes = 100_000
+if asm_cache
+  named = bodies.to_h do |i|
+    name, = parse_fn_header(functions[i][:header])
+    [i, $extern_map[name] || name]
+  end
+  # (not those that the loop below writes by hand or leaves out)
+  named.reject! { |_, name| name == "main" || name.start_with?("panic_impl") || name.include?("sync6atomic11atomic_load1g") || name.include?("sync6atomic11atomic_store1g") }
+  asm_cache.restore_all(named.values)
+  if asm_cache.restored?
+    bodies.reject! { |i| named[i] && asm_cache.left?(named[i]) }
+    left_bytes = bodies.sum { |i| functions[i][:body].bytesize }
+    least_bytes = 20_000   # (of functions alone, and what no other program has is the larger ones)
+  end
+end
 if lower_jobs >= 2 && bodies.size >= 2 * lower_jobs && defined?(MonomirParallel) &&
-   src.bytesize >= (ENV["MONOMIR_PARTS_MIN"] || 100_000).to_i &&
-   !$borrow && !$lib && !$linkage && !leaves && !(asm_cache && asm_cache.restores?)
+   left_bytes >= (ENV["MONOMIR_PARTS_MIN"] || least_bytes).to_i &&
+   !$borrow && !$lib && !$linkage && !leaves
   lowered_apart = MonomirParallel.lower(functions, bodies, lower_jobs, lower_one, lines, asm_cache, lowered)
 end
 functions.each { |fn| lower_one.call(fn) } unless lowered_apart
@@ -6664,8 +6680,17 @@ if outpath && outpath != "-"
   File.write(outpath, output)
   parts = ENV["MONOMIR_PARTS"].to_i
   # (a module of some size only: a part is a process)
-  if parts >= 2 && output.bytesize >= (ENV["MONOMIR_PARTS_MIN"] || 262_144).to_i && !$borrow && !$lib && !$linkage && !(asm_cache && asm_cache.restored?)
-    monomir_write_parts(lines, outpath, parts)
+  if parts >= 2 && !$borrow && !$lib && !$linkage
+    if !(asm_cache && asm_cache.restored?)
+      monomir_write_parts(lines, outpath, parts) if output.bytesize >= (ENV["MONOMIR_PARTS_MIN"] || 262_144).to_i
+    else
+      # (OUT.kept has the restored functions, for the assembler: the parts are what is left, and fewer)
+      text, named = asm_cache.kept
+      if text
+        monomir_write_parts(lines, outpath, (output.bytesize / 65_536).clamp(1, parts), named.map { |name| name.gsub("$", "__DOLLAR__") })
+        File.write("#{outpath}.kept", text)
+      end
+    end
   end
 else
   $stdout.write(output)
@@ -6679,8 +6704,8 @@ end
 # extern in the parts that name it, and a literal's data goes with each part that names it (the parts are assembled
 # apart, so the copies are each part's own). The steps run with --no-prune, so what nothing reaches is left out here,
 # by the prune's own rule: a definition that is not static, extern or weak is a root, and so is one with a startup
-# attribute; a definition this cannot read stays. The whole module (OUT) is as the single process writes it.
-def monomir_write_parts(lines, outpath, count)
+# attribute, or that is in `named` (what another object refers to); a definition this cannot read stays. The whole module (OUT) is as the single process writes it.
+def monomir_write_parts(lines, outpath, count, named = [])
   name_re = /\A\((function|global|data) "((?:\\.|[^"\\])*)"/
   defs = {}
   lines.each_with_index do |l, i|
@@ -6698,6 +6723,12 @@ def monomir_write_parts(lines, outpath, count)
     live[name] = true
     work << i
   end
+  named.each do |name|
+    next if live[name] || !defs.key?(name)
+
+    live[name] = true
+    work << defs[name]
+  end
   until work.empty?
     refs.call(work.pop).each do |name|
       next if live[name] || !defs.key?(name)
@@ -6708,6 +6739,7 @@ def monomir_write_parts(lines, outpath, count)
   end
   # the functions by size, largest first, each to the part that is smallest so far
   fns = defs.select { |name, i| live[name] && lines[i].start_with?("(function ") }.map { |_, i| i }
+  count = fns.size.clamp(1, count) unless named.empty?
   bins = Array.new(count) { [] }
   sizes = Array.new(count, 0)
   fns.sort_by { |i| [-lines[i].bytesize, i] }.each do |i|   # (by the index too: the same parts from any Ruby)
@@ -6715,7 +6747,7 @@ def monomir_write_parts(lines, outpath, count)
     bins[g] << i
     sizes[g] += lines[i].bytesize
   end
-  return if bins.any?(&:empty?)
+  return if count > 1 && bins.any?(&:empty?)
 
   part_of = {}
   bins.each_with_index { |bin, g| bin.each { |i| part_of[i] = g } }

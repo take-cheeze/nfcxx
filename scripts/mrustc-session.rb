@@ -63,7 +63,9 @@ def snapshot(std)
 end
 
 def with_server(root, server, src, std, flags, dir)
-  env = { "MRUSTC" => server, "MRUSTC_STD" => std,
+  # (the worker reads what the driver restores: the same shared assembly, whose default is the driver's)
+  shared = ENV.fetch("NFCXX_ASM_SHARED") { "#{ENV['NFCXX_MRUSTC_SNAPSHOT_DIR'].to_s.empty? ? "#{std}/nfcxx-snapshot" : ENV['NFCXX_MRUSTC_SNAPSHOT_DIR']}/asm" }
+  env = { "MRUSTC" => server, "MRUSTC_STD" => std, "NFCXX_ASM_SHARED" => shared.empty? ? "" : File.absolute_path(shared),
           "MRUSTC_TARGET_VER" => ENV.fetch("MRUSTC_TARGET_VER", "1.90") }
   pipes = {}
   unless server.end_with?("-snapshot")

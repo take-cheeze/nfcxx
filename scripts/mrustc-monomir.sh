@@ -19,6 +19,8 @@
 #   MRUSTC_STD=<dir>  directory with the standard library objects (default build/mrustc/src/output-1.90.0)
 #   MRUSTC_NFCC_KEEP=1  keep the intermediate files, for debugging
 #   NFCXX_NO_ASM_CACHE=1  with a cache: lower every function, restore none from its kept assembly
+#   NFCXX_ASM_SHARED=DIR  with a cache: where the assembly that programs share is kept (default <MRUSTC_STD>/nfcxx-snapshot/asm;
+#                     empty: none is)
 #   NFCXX_CACHE_ONESHOT=1  with a cache: a helper process per request, not one for the build
 #   MRUSTC_MONOMIR_OWN=1  translate every function of the dump (static), so none comes from the gcc-built std
 # The edition defaults to 2021 (pass --edition to override it; mrustc's own default is 2015).
@@ -164,6 +166,10 @@ backend_start() {
 link_libs=(-lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic)
 relink_shared=${NFCXX_RELINK_SHARED-${NFCXX_MRUSTC_SNAPSHOT_DIR:-$std/nfcxx-snapshot}/base}
 case $relink_shared in ""|/*) ;; *) relink_shared=$start/$relink_shared ;; esac
+# The assembly of the library's functions, for all programs (PathbAsmEntry in scripts/pathb-asm-entry.rb), beside it.
+NFCXX_ASM_SHARED=${NFCXX_ASM_SHARED-${NFCXX_MRUSTC_SNAPSHOT_DIR:-$std/nfcxx-snapshot}/asm}
+case $NFCXX_ASM_SHARED in ""|/*) ;; *) NFCXX_ASM_SHARED=$start/$NFCXX_ASM_SHARED ;; esac
+export NFCXX_ASM_SHARED
 relink_in="" relink_out=""
 relink_on() {
   [ "${NFCXX_RELINK:-}" != 0 ] && [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && [ -n "${cache:-}$relink_shared" ]
@@ -424,7 +430,7 @@ asm_cache_check() {
 backend_failed() {
   if grep -qs '^R ' "$tmp/asm-keys"; then
     echo "mrustc-monomir: $1; compiling again without the assembly cache" >&2
-    rm -f "$tmp/asm-keys" "$tmp/asm-done" "$tmp/assembling"
+    rm -f "$tmp/asm-keys" "$tmp/asm-done" "$tmp/assembling" "$tmp"/prog.ir.part* "$tmp"/prog.ir.kept*
     unset NFCXX_ASM_CACHE
     export NFCXX_NO_ASM_CACHE=1
     compile_backend
@@ -444,6 +450,12 @@ run_ssa_parts() {
   local exe=$1 p pid ok=1 pids=() objs=()
   shift
   local flags=("${@:1:$#-3}")
+  # (the functions that the translator took from the assembly cache)
+  if [ -f "$tmp/prog.ir.kept" ]; then
+    as "$tmp/prog.ir.kept" -o "$tmp/prog.ir.kept.o" &
+    pids+=($!)
+    objs+=("$tmp/prog.ir.kept.o")
+  fi
   for p in "${part_files[@]}"; do
     ( "$exe" ${flags[@]+"${flags[@]}"} --no-prune -o "$p.s" "$p" &&
       { ! grep -q '_x24_' "$p.s" || sed -i "s/_x24_/\$/g" "$p.s"; } &&
@@ -452,7 +464,8 @@ run_ssa_parts() {
     objs+=("$p.o")
   done
   for pid in "${pids[@]}"; do wait "$pid" || ok=0; done
-  [ "$ok" = 1 ] && "$part_ld" -r "${objs[@]}" -o "$tmp/prog.o"
+  [ "$ok" = 1 ] && "$part_ld" -r "${objs[@]}" -o "$tmp/prog.o" || return 1
+  [ ! -f "$tmp/prog.ir.kept" ] || : >"$tmp/asm-done"
 }
 
 # Whether this build's SSA step is the compiled helper (asked before the translation, which writes the parts for it).
@@ -465,26 +478,29 @@ ssa_compiled() {
 
 run_ssa() {
   local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto} exe=$root/build/mrbbc-scripts/pathb-ssa-build
-  local limit=${NFCXX_SSA_BUILD_MRBBC_MAX:-1048576} bytes
+  local limit=${NFCXX_SSA_BUILD_MRBBC_MAX:-8388608} bytes
   bytes=$(wc -c < "$tmp/prog.ir") || return 1
   case $mode in
     auto|ruby|mrbbc) ;;
     *) echo "NFCXX_PATHB_SSA_BUILD_BACKEND must be auto, ruby or mrbbc" >&2; return 2 ;;
   esac
   if { [ -z "$cache_state" ] || [ "$mode" = mrbbc ] || [ ! -d "$cache/mrustc/ssa" ]; } && [ "$mode" != ruby ] &&
-     ! grep -qs '^R ' "$tmp/asm-keys"; then
+     { [ -f "$tmp/prog.ir.kept" ] || ! grep -qs '^R ' "$tmp/asm-keys"; }; then
     . "$root/scripts/nfcxx-mrbbc-fresh.sh"
     if nfcxx_mrbbc_fresh "$root" "$exe"; then
+      # (the limit is of one process: a module in parts has as many)
+      shopt -s nullglob
+      local part_files=("$tmp"/prog.ir.part[0-9] "$tmp"/prog.ir.part[0-9][0-9])
+      shopt -u nullglob
+      [ ${#part_files[@]} = 0 ] || bytes=$(( bytes / ${#part_files[@]} ))
       if [ "$mode" = mrbbc ] || [ "$bytes" -le "$limit" ]; then
-        shopt -s nullglob
-        local part_files=("$tmp"/prog.ir.part[0-9] "$tmp"/prog.ir.part[0-9][0-9])
-        shopt -u nullglob
-        if [ ${#part_files[@]} -ge 2 ] && [ -n "$part_ld" ] && run_ssa_parts "$exe" "$@"; then
+        if { [ ${#part_files[@]} -ge 2 ] || { [ ${#part_files[@]} = 1 ] && [ -f "$tmp/prog.ir.kept" ]; }; } && [ -n "$part_ld" ] && run_ssa_parts "$exe" "$@"; then
           ssa_parts=1
           [ -z "$cache_state" ] || [ "$mode" != auto ] || warm_ssa_cache ${backend[@]+"${backend[@]}"}
           return 0
         fi
-        if "$exe" "$@"; then
+        # (without the restored functions the whole module is one for the Ruby step, which appends them)
+        if [ ! -f "$tmp/prog.ir.kept" ] && "$exe" "$@"; then
           # Undo QBE's escaping of hashed symbols (before the assembly cache reads it).
           if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || return 1; fi
           [ -z "$cache_state" ] || [ "$mode" != auto ] || warm_ssa_cache ${backend[@]+"${backend[@]}"}
@@ -619,7 +635,7 @@ compile_backend() {
        2>"$tmp/translate.err"; then
     cat "$tmp/translate.err" >&2
   else
-    rm -f "$tmp"/prog.ir "$tmp"/prog.ir.part*   # (what a compiled translator that failed half way wrote)
+    rm -f "$tmp"/prog.ir "$tmp"/prog.ir.part* "$tmp/prog.ir.kept"   # (what a compiled translator that failed half way wrote)
     translator_run "${backend_err_log:-}" "${tr_env[@]}" -- ${tr_files[@]+"${tr_files[@]#-r}"} -- \
       ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" || tr_status=$?
     if [ "$tr_status" = 2 ]; then

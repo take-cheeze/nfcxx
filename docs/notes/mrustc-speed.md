@@ -1083,10 +1083,39 @@ quarter 164 (173); the plain driver 179 (192), best quarter 175 (187). Right aft
 `compare-speed.py`, medians of 8, first build and edit: rustc 223 and 228, Relax 654 (until the program runs) and 143, the plain
 driver 346 and 200, a session 397 and 189. The host's times move by more than some of these differences from run to run.
 
+## The assembly that all programs share
+
+Between a fifth and four fifths of the functions in a program's dump are the library's, the same in the next program, and each first build
+compiled them again. The assembly cache had the right keys for them already: a function's MIR and what that can reach. Only the version it
+kept them under covered the source's path. The back end does not read that, so its keys are now under `asm-context`: the toolchain, the
+options and the library, without the path and without where the compiler is (a session names it, the plain driver has the default).
+
+- The store is `<MRUSTC_STD>/nfcxx-snapshot/asm` (`NFCXX_ASM_SHARED` names another place, or none when empty). An entry is looked up in the
+  build's cache directory, then there (`PathbAsmEntry`, `scripts/pathb-asm-entry.rb`). A build with a cache directory adds what it compiled,
+  but nothing that names an item of the program (`bin` in a mangled name). It takes 8,192 entries for a version and keeps the four versions
+  used last. An entry has a checksum, and one that is damaged or gone is compiled.
+- The compiled SSA step cannot append restored text, which the Ruby one does for an edit. In a first build the translator writes that text
+  itself (`prog.ir.kept`), and it is one more part to assemble and join. What the kept text refers to is not pruned from the parts, and a
+  function that is static in its entry is weak there, as in the parts.
+- What has an entry is left out before the lowering is shared out to processes, and the limit for doing that is lower then: what is the
+  program's own is the larger functions.
+
+First builds with an empty cache directory and a store that only other fixtures filled, against none, alternating, medians: `speed.rs` 247 ms (308; 42 of 66
+functions), `strmatch.rs` 257 (345; 56 of 100), `threads.rs` 641 (706; 31 of 258), `hashing.rs` no difference (30 of 164). The first program of
+all gains nothing. (A benchmark that copies the store before each build measures that the files are being written out: it
+showed no gain at all.)
+
+The same builds showed that a module of more than 1 MiB of IR went to the Ruby SSA step: `NFCXX_SSA_BUILD_MRBBC_MAX` was from the time when the
+compiled step took the module whole. It is now the limit of a part, and 8 MiB: `hashing.rs` 0.61 s (1.9), `threads.rs` 0.57 (1.4), and
+a program with three kinds of sorts and 5 MiB of IR 1.3 (3.9; a part took 82 MB of memory).
+
+`tests/mrustc/run-monomir.sh --shared` builds the fixtures one after another as first builds with one store, and
+`tests/mrustc/run-shared.sh` checks the rules above.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,
-with the output of one that fails (27 suites, under three minutes on four cores). It is an error there when the snapshot
+with the output of one that fails (30 suites, under three minutes on four cores). It is an error there when the snapshot
 compiler, the session or a compiled helper is missing, where a suite alone would check less. The job runs when a path of
 the `mrustc` filter changes and the `build-and-test` gate requires it then; `tests/ci/scope_check.rb` checks that the
 filter covers the scripts that the route names and that `run-all.sh` runs every suite of the directory.

@@ -9,6 +9,7 @@ driver=$root/scripts/mrustc-monomir.sh
 unset NFCXX_CACHE NFCXX_CACHE_LOG MRUSTC_NFCC_KEEP MRUSTC_MONOMIR_OWN
 # The first checks are of the translator's and the SSA step's own function caches: with the assembly cache on, an
 # unchanged function reaches neither (it has its own checks below).
+export NFCXX_ASM_SHARED=   # (what other programs left is run-shared.sh's)
 export NFCXX_NO_ASM_CACHE=1
 check() {
   local status=$1 expected=$2

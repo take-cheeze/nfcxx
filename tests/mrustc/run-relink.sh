@@ -5,6 +5,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 driver=$root/scripts/mrustc-monomir.sh
 unset NFCXX_CACHE NFCXX_CACHE_LOG MRUSTC_NFCC_KEEP MRUSTC_MONOMIR_OWN NFCXX_RELINK NFCXX_LD
+export NFCXX_ASM_SHARED=   # (what other programs left is run-shared.sh's)
 export NFCXX_RELINK_SHARED=   # (the cache directory's bases; the shared one is the last part)
 if [[ $OSTYPE != linux* || $HOSTTYPE != x86_64 ]]; then echo "relink: only on x86-64 Linux"; exit 0; fi
 tmp=$(mktemp -d)
@@ -50,8 +51,9 @@ lane() {
       : >log
       "$driver" --cache=on --cache-log=log main.rs -o program -O 2>err || fail "$name: $(tail -3 err)"
       ! grep -q '^mrustc-relink ok' log || break
-      # (a library function that no program before called: the linker's this time, and in the next base)
-      grep -q '^mrustc-relink no ' log || fail "$name: $(grep relink log || echo "no request")"
+      # (a library function that no program before called, or more code than there is room for: the linker's this time, and
+      # in the next base, which the second round has to be written into)
+      grep -Eq '^mrustc-relink (no |\.text of [0-9]+ bytes$)' log || fail "$name: $(grep relink log || echo "no request")"
       settle on
       echo "// again" >>main.rs
     done
