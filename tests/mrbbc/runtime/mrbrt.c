@@ -7,6 +7,9 @@
 #include <poll.h>
 #include <unistd.h>
 #endif
+#ifdef __PSP__ /* (its newlib is no __unix__, and has no poll or signals: isatty for the host's files) */
+#include <unistd.h>
+#endif
 
 /* The reference counts (MRBBC_RC_COUNTING: MRBBC_RC or MRBBC_RC_VERIFY, the word layouts: value 8 or 4). Array item stores go
  * through rc_set_item, which keeps each heap item's count. The verifier (MRBBC_RC_VERIFY) checks at a collection every counted
