@@ -1,0 +1,1 @@
+- mrbbc appends in place over jumps too: `"[" + (x ? x : "n") + "]"`, `s << (c ? "a" : "b")` and `"#{xs ? xs.join : "none"}"` make no String for the arms, and the literal of `s.split(",", 2)` and `s.start_with?("a", "b")` is made once per site (docs/notes/mrbbc-pathb.md).

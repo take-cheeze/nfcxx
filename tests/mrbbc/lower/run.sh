@@ -1030,6 +1030,25 @@ for form in "argu:3" "argu_dm:1" "argu_alias:2" "argu_def:1" "argu_mm:1" "argu_s
   fi
 done
 
+# OWN_SUM, PIECE and JOIN_OWN over jumps (RegFlow): a sum whose left operand is a new String on every path appends to it, and a
+# literal or a join that is one arm of the operand of an append is appended there. Not a left operand that some path takes from
+# elsewhere, not when a core class has the operator, nor with --module, but for the literal arms of an interpolation, which
+# calls no method. STR_ARG takes the first literal of split(sep, limit) and of start_with? of two too (flow_append*.rb).
+printf 'def t(x) = "[" + (x ? x : "n") + "]"\ndef o(x) = (x ? x : "n") + "]"\ndef l(x) = (x ? "a" : "b") + x.to_s\ndef a(s, x) = s << (x ? "a" : "b")\ndef i(x) = "#{x ? "a" : "b"}"\ndef j(x) = "(#{x ? x.join : 1})"\ndef s(x) = x.split(",", 2)\ndef w(x) = x.start_with?("a", "b")\nt("a") + o(nil) + l(1) + a("".dup, 1) + i(1) + j([1]) + s("a")[0] + w("a").to_s\n' > "$work/flowap.rb"
+{ printf 'class Bag\n  def +(o) = o\n  def <<(o) = o\n  def join = 1\n  def split(a, b) = a\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_other.rb"
+{ printf 'class String\n  def <<(o) = o\n  def split(a, b) = [a]\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_own.rb"
+{ printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_plus.rb"
+for form in "flowap:2 4 1 3 2" "flowap_other:2 4 1 3 2" "flowap_own:2 2 1 3 1" "flowap_plus:0 2 1 3 2" "flowap --module=100,100:0 0 0 3 0"; do
+  # shellcheck disable=SC2086
+  aryinc_ir ${form%%:*} > "$work/flowap.ir" || fail=1
+  got=
+  for f in append_own append_lit join_own strcat_lit str_new_arg; do got="$got $(grep -c "&\"mrbbc_$f\" " "$work/flowap.ir")"; done
+  if [ "$got" != " ${form#*:}" ]; then
+    echo "FAIL appends over jumps: ${form%%:*} has$got, expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # RANGE_INDEX: s[a..b] is tried without its Range (mrbbc_slice_at); a def or alias of [] in a core class and --module keep the
 # Range, and so does a Range that a local holds (range_index*.rb run such programs).
 printf 'def i(s, a, b) = s[a..b]\ndef e(s, a) = s[a...-1]\ndef v(s, a)\n  r = a..2\n  s[r]\nend\ni("abc", 0, 1) + e("abc", 0) + v("abc", 0)\n' > "$work/rngix.rb"
@@ -1062,12 +1081,12 @@ for form in "piece:1 1 1 1" "piece_other:1 1 1 1" "piece_app:0 0 1 1" "piece_chr
   fi
 done
 
-# OWN_SUM: the sums of a literal append to it. Not the first sum of another value, not across a jump, and not when a core class
+# OWN_SUM: the sums of a literal append to it. Over a jump too (RegFlow). Not the first sum of another value, and not when a core class
 # may have a + of the program's, nor with --module.
 printf 'def par(x) = "(" + x + ")"\ndef three(x) = "#{x}:" + x + "," + x\ndef first(x, y) = x + y + x\ndef jump(x) = "[" + (x ? x : "n") + "]"\npar("a") + three("b") + first("c", "d") + jump("e")\n' > "$work/own_sum.rb"
 { printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_other.rb"
 { printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_own.rb"
-for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum --module=100,100:0 0 0"; do
+for form in "own_sum:4 4 0" "own_sum_other:4 4 0" "own_sum_own:0 0 0" "own_sum --module=100,100:0 0 0"; do
   # shellcheck disable=SC2086
   aryinc_ir ${form%%:*} > "$work/own_sum.ir" || fail=1
   got=
@@ -1079,12 +1098,12 @@ for form in "own_sum:3 2 1" "own_sum_other:3 2 1" "own_sum_own:0 0 0" "own_sum -
 done
 
 # OWN_SUM of arrays: the sums of a literal array append to it (mrbbc_append_own, and mrbbc_vals_concat for a literal on the
-# right). Not the first sum of another value (mrbbc_vals_add), not across a jump, not one that was stored first, and not when a
+# right). Over a jump too. Not the first sum of another value (mrbbc_vals_add), not one that was stored first, and not when a
 # core class may have a + of the program's, nor with --module.
 printf 'def both(a, x, b) = [a] + x + [b]\ndef blk(x) = [0] + x.map { |y| y }\ndef first(x) = x + [1] + x\ndef jump(x) = [0] + (x ? x : [1])\ndef kept(x)\n  s = [0]\n  s + x\nend\nboth(1, [2], 3) + blk([1]) + first([1]) + jump([2]) + kept([3])\n' > "$work/own_ary.rb"
 { printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_other.rb"
 { printf 'class Array\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_own.rb"
-for form in "own_ary:2 1 1" "own_ary_other:2 1 1" "own_ary_own:0 0 0" "own_ary --module=100,100:0 0 0"; do
+for form in "own_ary:3 1 1" "own_ary_other:3 1 1" "own_ary_own:0 0 0" "own_ary --module=100,100:0 0 0"; do
   # shellcheck disable=SC2086
   aryinc_ir ${form%%:*} > "$work/own_ary.ir" || fail=1
   got=

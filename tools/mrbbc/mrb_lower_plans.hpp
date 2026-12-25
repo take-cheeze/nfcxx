@@ -3549,7 +3549,7 @@ bool flt_window_op(const mrb::Insn &in) {
     case mrb::OP_GETIDX: case mrb::OP_GETIDX0: case mrb::OP_SETIDX: case mrb::OP_GETIV: case mrb::OP_SETIV:
     case mrb::OP_GETGV: case mrb::OP_SETGV: case mrb::OP_GETCONST: case mrb::OP_GETUPVAR: case mrb::OP_SETUPVAR:
     case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_ARRAY: case mrb::OP_ARRAY2:
-    case mrb::OP_STRING: case mrb::OP_SYMBOL: case mrb::OP_STRCAT: case mrb::OP_HASH: case mrb::OP_RANGE_INC:
+    case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_SYMBOL: case mrb::OP_STRCAT: case mrb::OP_HASH: case mrb::OP_RANGE_INC:
     case mrb::OP_RANGE_EXC: case mrb::OP_AREF: case mrb::OP_EQ:
       return !reg_use(in).all;
     default:
@@ -3575,6 +3575,14 @@ RegUse flt_reg_use(const mrb::Insn &in) {
 
 // whether r is among the registers of list
 bool reg_in(const std::vector<unsigned> &list, unsigned r) { return std::find(list.begin(), list.end(), r) != list.end(); }
+
+// Puts `text` before everything the body holds so far: the function-wide variables of values kept out of their registers
+void prepend_body(Ctx &c, const std::string &text) {
+  if (text.empty()) return;
+  const std::string rest = c.body.str();
+  c.body.str(std::string());
+  c.body << text << rest;
+}
 
 // Regions versioned on their operands' types (docs/notes/mrbbc-pathb.md, "Runs of arithmetic versioned on their operands'
 // types"). The type facts take nothing from an operator's own test, since its runtime path joins its fast path right after
@@ -7748,6 +7756,115 @@ struct Piece {
   bool join = false;  // JOIN_OWN: the value of a join, which the operator reads when its pieces were not appended
   std::string done, item;
   std::size_t len = 0;
+  std::map<std::size_t, std::string> far;  // the operators that a value past a jump may answer (far_append) -> the label past each
+  void reset() {
+    at = SIZE_MAX;
+    join = false;
+    done.clear();
+    item.clear();
+  }
+};
+
+// Where the values of one register go in a function: the reads a definition reaches, and the definitions that reach a read.
+// It follows the falls, the jumps, ENTER's entries and, for each instruction a catch entry protects, the raise to its handler
+// (which leaves the instruction's own register as it was). Only for registers that no block sees (the temporaries, and the
+// locals no nested irep names). An instruction whose registers are not known (RegUse::all) ends an answer: it is none.
+class RegFlow {
+ public:
+  RegFlow(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns) : irep_(irep), insns_(insns) {}
+  // The instructions that read the value the one at `from` leaves in R[t], in `out`; false when that is not known, or when
+  // `takes` says no to one of them.
+  bool reads(std::size_t from, unsigned t, std::vector<std::size_t> &out, const std::function<bool(std::size_t)> &takes) {
+    build();
+    out.clear();
+    std::set<std::size_t> seen;
+    std::vector<std::size_t> todo(next_[from].begin(), next_[from].end());
+    while (!todo.empty()) {
+      const std::size_t i = todo.back();
+      todo.pop_back();
+      if (!seen.insert(i).second) continue;
+      if (use_[i].all || seen.size() > kWalk) return false;
+      if (reg_in(use_[i].use, t)) {
+        if (!takes(i)) return false;
+        out.push_back(i);
+      }
+      if (!reg_in(use_[i].def, t)) todo.insert(todo.end(), next_[i].begin(), next_[i].end());
+      todo.insert(todo.end(), raise_[i].begin(), raise_[i].end());
+    }
+    std::sort(out.begin(), out.end());
+    return true;
+  }
+  // Whether every value of R[t] that the instruction at `at` may read is one that an instruction in `from` left there.
+  bool only_from(std::size_t at, unsigned t, const std::set<std::size_t> &from) {
+    build();
+    if (at == 0) return false;
+    std::set<std::size_t> seen;  // (instructions whose R[t], as it was before them, is asked)
+    std::vector<std::size_t> todo{at};
+    while (!todo.empty()) {
+      const std::size_t i = todo.back();
+      todo.pop_back();
+      if (!seen.insert(i).second) continue;
+      if (i == 0 || seen.size() > kWalk) return false;  // (the function's entry)
+      for (std::size_t p : prev_[i]) {
+        if (use_[p].all) return false;
+        if (!reg_in(use_[p].def, t)) todo.push_back(p);
+        else if (from.count(p) == 0) return false;
+      }
+      for (std::size_t p : raised_[i]) {
+        if (use_[p].all) return false;
+        todo.push_back(p);
+      }
+    }
+    return true;
+  }
+
+ private:
+  static constexpr std::size_t kWalk = 4000;  // (a longer walk is given up)
+  void build() {
+    if (!use_.empty() || insns_.empty()) return;
+    const std::size_t n = insns_.size();
+    std::map<std::size_t, std::size_t> at;
+    for (std::size_t i = 0; i < n; ++i) at[insns_[i].pc] = i;
+    next_.resize(n), prev_.resize(n), raise_.resize(n), raised_.resize(n);
+    use_.reserve(n);
+    for (const mrb::Insn &in : insns_) {
+      RegUse k;  // (the rescue opcodes, which reg_use leaves unknown)
+      const bool known = flt_catch_use(in, [&](unsigned r) { k.def.push_back(r); }, [&](unsigned r) { k.use.push_back(r); });
+      use_.push_back(known ? k : flt_reg_use(in));
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      const mrb::Insn &in = insns_[i];
+      auto edge = [&](std::size_t pc) {
+        const auto it = at.find(pc);
+        if (it == at.end()) return;
+        next_[i].push_back(it->second);
+        prev_[it->second].push_back(i);
+      };
+      for (const mrb::Catch &h : irep_.catches) {
+        const auto it = at.find(h.target);
+        if (in.pc < h.begin || in.pc >= h.end || it == at.end()) continue;
+        raise_[i].push_back(it->second);
+        raised_[it->second].push_back(i);
+      }
+      switch (in.op) {
+        case mrb::OP_RETURN: case mrb::OP_RETURN_BLK: case mrb::OP_RETSELF: case mrb::OP_RETNIL: case mrb::OP_RETTRUE:
+        case mrb::OP_RETFALSE: case mrb::OP_BREAK: case mrb::OP_STOP: continue;
+        case mrb::OP_JMP: case mrb::OP_JMPUW: edge(jump_target(in, s16(in.args.at(0)))); continue;
+        case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL: edge(jump_target(in, s16(in.args.at(1)))); break;
+        case mrb::OP_ENTER:
+          for (std::size_t j = i + 2; j <= n && insns_[j - 1].op == mrb::OP_JMP; ++j) {
+            if (j < n) edge(insns_[j].pc);
+          }
+          break;
+        default: break;
+      }
+      if (i + 1 < n) edge(insns_[i + 1].pc);
+    }
+  }
+  const mrb::Irep &irep_;
+  const std::vector<mrb::Insn> &insns_;
+  std::vector<RegUse> use_;
+  std::vector<std::vector<std::size_t>> next_, prev_, raise_, raised_;
 };
 
 // CHR_EQ: a GETIDX or GETIDX0 whose value is only compared with a String literal (== or !=) or asked for by include? right
