@@ -11682,6 +11682,7 @@ def main(argv)
   lenient_init = false
   heap_use = false
   assume_calls = false
+  per_function = false # --per-function: what became of each function, on standard error (scripts/pathb-borrowck-census.sh)
   effect_files = []
   while args[0] && args[0].start_with?('--')
     option = args.shift
@@ -11700,12 +11701,14 @@ def main(argv)
       heap_use = true
     elsif option == '--assume-calls'
       assume_calls = true
+    elsif option == '--per-function'
+      per_function = true
     else
       raise BadIR, "unknown option #{option}"
     end
   end
   unless args.length == 1
-    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--heap-use] [--assume-calls] [--effects FILE]... FILE.ir'
+    raise BadIR, 'usage: scripts/mrb.rb scripts/pathb-borrowck.rb [--infer-loan-ends] [--infer-summaries] [--emitted-only] [--lenient-init] [--heap-use] [--assume-calls] [--per-function] [--effects FILE]... FILE.ir'
   end
   text = File.read(args[0])
   forms = parse_forms(tokenize(emitted_only ? reached_text(text) : text))
@@ -11868,6 +11871,9 @@ def main(argv)
   # errors are reported first (exit 1), and a refusal with no error is exit 3.
   errors = signature_errors || []
   errors.concat(HeapUse.new(functions).run.errors) if heap_use
+  if per_function
+    errors.each { |e| $stderr.puts "FNERROR\t#{e.split(': ', 2)[0]}\t#{e}" }
+  end
   refusal = nil
   # --assume-calls: a statement that cannot be checked is opaque, and refuses no function. The summaries above are of functions
   # that are checked whole; a call of any other is one without a contract.
@@ -11878,8 +11884,12 @@ def main(argv)
   functions.each do |f|
     # Refused for a call without a contract, as the search found: only the first refusal is reported.
     callee = refusal && inference && inference.unsummarized[bname(f[1])]
-    next if callee && !assume_calls && !call_effects.lookup(callee)
+    if callee && !assume_calls && !call_effects.lookup(callee)
+      $stderr.puts "FNREFUSED\t#{bname(f[1])}\tcalls require lifetime/effect contracts" if per_function
+      next
+    end
     if inference && inference.clean?(bname(f[1]))
+      $stderr.puts "FNDONE\t#{bname(f[1])}" if per_function
       checked += 1
       next
     end
@@ -11892,11 +11902,16 @@ def main(argv)
       checker.refuse_large if assume_calls && inference && inference.uncontracted_callee(f)
       checker.run
       raise BorrowRefused, 'a loan in a recursive value may be of another part of it' if checker.vague
+      if per_function
+        $stderr.puts "FNDONE\t#{bname(f[1])}"
+        checker.errors.each { |e| $stderr.puts "FNERROR\t#{bname(f[1])}\t#{e}" }
+      end
       errors.concat(checker.errors)
       partly << checker.assumed if checker.assumed
       checked += 1
     rescue BorrowRefused => e
       refusal ||= e.message
+      $stderr.puts "FNREFUSED\t#{bname(f[1])}\t#{e.message}" if per_function
       skipped << [bname(f[1]), e.message]
     end
   end

@@ -47,6 +47,12 @@ then ok "valid programs with calls that have no contract build"; else bad "opaqu
 if $nfcxx -fborrowck -c "$cases/large_local_error.cpp" -o "$tmp/large.o" 2>"$tmp/err"; then bad "a dangling pointer next to a large local was built"
 elif grep -q 'borrow check error' "$tmp/err"; then ok "a function with a large local is checked"; else bad "large_local_error.cpp"; cat "$tmp/err"; fi
 
+# The CI gate (scripts/pathb-borrowck-gate.sh) counts what became of each function: a clean file passes, and an error fails it.
+if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/ok.cpp" > "$tmp/err" 2>&1 && grep -q '^PASS .*checked ([1-9][0-9]* functions, 0 refused' "$tmp/err"
+then ok "the CI gate passes a clean file"; else bad "the CI gate on ok.cpp"; cat "$tmp/err"; fi
+if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/dangle.cpp" > "$tmp/err" 2>&1; then bad "the CI gate passed dangle.cpp"
+elif grep -q '^FAIL .*lifetime error ([1-9]' "$tmp/err"; then ok "the CI gate fails on a lifetime error"; else bad "the CI gate on dangle.cpp"; cat "$tmp/err"; fi
+
 # 7. The compile cache keeps a checked object under its own key: one built without the flag is not taken back with it, one that was
 # checked is, and a failed check stores nothing.
 cached() { $nfcxx "$@" --cache="$tmp/cache" --cache-log="$tmp/cache.log" -o "$tmp/cached.o" 2>"$tmp/err"; }
