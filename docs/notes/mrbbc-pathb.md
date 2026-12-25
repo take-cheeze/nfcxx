@@ -5909,6 +5909,9 @@ variable or an unboxed Float, and an item of an Array whose items are nil or ins
 form there (`g_facts_raw`), so an Array of a set of sites and "an instance or nil" are told apart. On the simulator: 2.6 % fewer instructions, 3.6 % more
 battles a second with QBE and about 1 % with gcc.
 
+An entry specialized by its arguments' types (`mrb_mN_tK`) has the fast code too when none of those types is a Float, which a caller may pass unboxed; its calls
+give the count, so there is no test of it (1.6 % fewer instructions on the simulator).
+
 A tool that must see every method start lowers with `--no-fast-entry` (`mrbbc-world-dump.rb`, `mrbbc-world-image.rb`, as they do with `--no-inline-calls`), and under
 `--world-enter` no fast code is called as a function (`g_fe_calls`): the method's own function reports the start, then runs its fast code.
 
@@ -5968,6 +5971,9 @@ operations, 19 % compares, 18 % conditional branches, 9 % Float instructions, 8 
 the frame's registers in machine registers can now save a tenth of the instructions at most, and the tests are more than a third. The fast code of `stat` still runs 186
 instructions a call against 54 for the C++: each reader tests that the class has a layout and the object the slot, and that the slot holds no unboxed Float and is set;
 each Array read tests the index's tag, adjusts a negative index, tests the bound and the item for an unboxed Float.
+
+After the steps since (fields read with no test, `-x` and `!` in place, readers of leaf classes, fast code in the specialized entries) a battle is 2.71 million
+instructions with gcc.
 
 **Frame registers for the C backend: tried, not kept.** A pass in `pathb-c-emit.rb` gave each frame word that a function loads or stores a C local, wrote the
 changed words back before each call and loaded the live ones again where ways meet (a forward pass for valid and dirty words, a backward one for liveness). The

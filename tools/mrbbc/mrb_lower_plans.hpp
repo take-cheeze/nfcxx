@@ -658,7 +658,7 @@ std::string fuse_symbol_operands(const Ctx &c, const std::string &body) {
 std::string spec_farg_leave(const Ctx &c);
 bool spec_bind(const Ctx &c);
 
-std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail);  // (FAST_ENTRY, below type_facts)
+std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bool counted = false);  // (FAST_ENTRY, below type_facts)
 std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "", bool errors = false, const std::string &saved_error = "rerr") {
   std::map<std::string, std::size_t> where;  // a slot's name, as the body names it ($"name"), and its offset in the frame
   std::size_t off = kV() * frame_regs;
@@ -720,6 +720,15 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       const std::string ok = c.fresh(), kz = c.fresh(), same = c.fresh();
       out << "  (let " << c.enter_given << " long (const long 0))\n";
       if (spec_bind(c)) {
+        // FAST_ENTRY in an entry specialized by its arguments' types, when none is a Float (which its callers may pass
+        // unboxed: the vector's word is then no value). Its calls give the count: no test of it.
+        bool floats = false;
+        for (const auto &e : c.sh.spec.seed) floats = floats || e.second == kTyFlt;
+        if (!floats && c.mret.empty() && c.sret.empty() && c.vmask.empty() && !c.heap) {
+          const std::string bail = "\"fe" + c.fresh().substr(1) + "\"";
+          const std::string fast = fast_entry_ir(c, req, bail, true);
+          if (!fast.empty()) out << fast << "  (label " << bail << ")\n";
+        }
         out << "  (let " << ok << " bool (const bool 1))\n";  // (an entry's calls give the count, no keywords)
       } else {
       // FAST_ENTRY: the body on the argument words, for a method with no request to take (the takes above come first)
@@ -2584,6 +2593,7 @@ std::string g_fe_text;         // their definitions (lower_program appends them)
 bool g_fe_null = false;        // mrbbc_fe_null, eight zero bytes: the base that makes a word a pointer
 std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::string &bail, const std::string &logp, bool &writes);
 std::map<int, unsigned> g_fe_args;  // (the count of arguments each takes)
+bool g_fe_counted = false;  // the entry being made needs no test of the count (a specialized entry: fast_entry_ir)
 // --world-enter: each method reports its start, so no method's fast code is called but through the method (g_fe_calls false)
 std::string fe_function(Shared &sh, int m, unsigned n) {
   if (!g_fe_calls) return {};
@@ -2787,7 +2797,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     sh.data << "(global \"mrbbc_fe_null\" (array 8 char) 8 8 (static) (init (zero 0 8)))\n";
   }
   null = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset @\"mrbbc_fe_null\" 0)") + ")");
-  if (!standalone) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
+  if (!standalone && !g_fe_counted) to_bail(let("bool", "(eq long %5 (const long " + num(static_cast<long long>(req << 2)) + "))"));
   for (std::uint32_t r = 0; r < irep.nregs; ++r) {
     if (r > req) {
       o << "  (let " << reg(r) << " long (const long 4))\n";
@@ -3211,12 +3221,14 @@ std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &ar
   return s;
 }
 
-std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail) {
+std::string fast_entry_ir(Ctx &c, unsigned long req, const std::string &bail, bool counted) {
   // the fast code leaves by `undo`, which takes back its writes (the log is a slot of the function, outside the frame) before
   // the body's own code starts at `bail`
   const std::string logp = c.fresh(), undo = "\"fe" + c.fresh().substr(1) + "u\"", P = "(ptr unsigned_char)";
   bool writes = false;
+  g_fe_counted = counted;
   const std::string text = fast_body(c, req, false, "(goto " + undo + ")", logp, writes);
+  g_fe_counted = false;
   if (text.empty()) return {};
   std::ostringstream o;
   if (writes) {
