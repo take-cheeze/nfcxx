@@ -1,0 +1,90 @@
+# nfcast-nix: the Nix language, evaluated lazily
+
+`lib/ast/nix` is an interpreter for the Nix language in plain C++20, a sibling of nfcast-py (`nfcast-py.md`), nfcast-js and nfcast-cmake, and the
+lazy one of the family. `nfcxx nix` (`nix.md`) evaluates with it. The interpreter knows no store, no settings and no library but the C++ one: it
+asks its host for them.
+
+```cpp
+nfcast::nix::Host host;
+nfcast::nix::State st(host);
+nfcast::nix::Enter in(st);            // st is this thread's interpreter until IN goes
+nfcast::nix::setBuiltins();
+nfcast::nix::Value v;
+nfcast::nix::evalText("let xs = [ 1 (throw \"never\") ]; in builtins.head xs", "/", v);   // v: the integer 1
+```
+
+It shares the shape of the family (a tree of nodes that evaluate themselves, names resolved to slots when the text is parsed, a `State`, native
+functions and a host) and not the values: those of `ast.md`'s Lua core, of Python and of JavaScript are results, and a Nix value may be a promise of
+one. A tag for that in the other siblings would put a test before each use of a value in languages that never need it.
+
+## Layout
+
+| File | Contents |
+| --- | --- |
+| `nfcast_nix.hpp` | the public API: `Value`, `State`, `Host`, `Enter`, forcing, calling, coercion, printing, JSON |
+| `nfcast_nix_impl.hpp` | the nodes, scopes, and the frames of the debugger; for the interpreter's files, and tools that read the tree |
+| `nfcast_nix_parse.cpp` | lexer, parser, places in the source |
+| `nfcast_nix_eval.cpp` | binding of names, the nodes, calls, forcing, coercion, comparison, files, printing |
+| `nfcast_nix_lib.cpp` | the builtins of the language (`setBuiltins`) |
+| `nfcast_nix_toml.cpp` | `builtins.fromTOML` |
+| `nfcast_nix_state.cpp` | memory, symbols, the stack, the default host |
+| `nfcast_nix_text.cpp` | strings, files and JSON, which `nfcxx nix` uses too |
+
+## Laziness
+
+- A `Value` is 16 bytes: a tag with 56 bits, and a word. Three tags are for what is not evaluated: `tThunk` (an expression and its environment),
+  `tApp` (a function and an argument, which `map` and `genList` make), and `tBlackhole`, a thunk that is being evaluated.
+- `force(v)` writes the result over the promise, so all who hold the value see it, and nothing is evaluated twice. A blackhole that is forced is
+  "infinite recursion encountered". When an evaluation throws, the promise is put back: it fails in the same way next time.
+- Arguments, elements, attributes and bindings become thunks. A constant is its own value, and a variable that has a slot is that slot, so neither
+  needs one.
+- Lists hold pointers to values and sets are arrays sorted by symbol: `//`, `map` and `mapAttrs` copy pointers, never what they point at.
+- Forcing recurses on the C++ stack, as deep as the program nests. `onEvalStack(f)` runs `f` on a stack of 4 GB of address space (256 MB where
+  pointers have 32 bits), and `State::maxDepth` (10000 calls) ends what does not end.
+
+## Specialization
+
+A place that selects an attribute (`x.a.b`, `x ? a`) remembers at which index each name was found last and looks there first. The test is the
+comparison of one symbol, so a set of another form costs that and the binary search, which it needed anyway.
+
+There is no compiled tier (`ast.md`, "Tiering"): it would have little to win. Of the instructions for nixpkgs' `hello.drvPath` (callgrind,
+2026-12-25) the nodes and thunks are 6%; the rest is allocation, parsing, SHA-256 and the text of derivations. What counts there:
+
+| | instructions, `hello` | time, `hello` | time, `firefox` |
+| --- | --- | --- | --- |
+| in `tools/nix`, before | 1268 M | 0.24 s | 1.30 s |
+| nodes in the State's memory, operators and keywords by a `switch`, tokens as views | 1027 M | 0.21 s | 1.08 s |
+
+(Times are means of five runs of `nfcxx nix eval` with nixpkgs in memory.)
+
+## The host
+
+`Host` has a method for each thing that the language leaves open, and its defaults are a plain interpreter: messages go to stderr, all files can be
+read, settings are off, and a path in a string is an error, as there is no store to copy it to.
+
+| Method | For |
+| --- | --- |
+| `log` | `trace`, `warn`, warnings of the parser |
+| `on`, `text` | settings, by their names in nix.conf (`pure-eval`, `restrict-eval`, `abort-on-warn`, `lint-url-literals`, ...) |
+| `mayRead`, `checkAccess`, `virtualFile` | which files an expression may read, and those that are not on the disk |
+| `copyPath`, `realise`, `fileContext` | string contexts: the store path of a path, building what a string refers to, what the text of a file refers to |
+| `stopped` | a debugger, when `State::debugging` is set |
+
+Its own builtins it gives to `setBuiltins(more, plain)`, where they count more than those of the language. `tools/nix/builtins.cpp` is the example:
+`derivationStrict`, `path`, `toFile`, `findFile`, the hashes and the fetchers.
+
+## Memory and threads
+
+Nothing is freed while a State lives: values, environments and nodes come from chunks of 32 MB and go with it. Several States may live in one process,
+each in its own thread or in turns in one; `interp` is the one of this thread. A `Sym` or `Value` belongs to the State that made it.
+
+## Tests
+
+`tests/nfcast-nix/run.sh` builds the interpreter alone with `$CXX` and runs `host.cpp`; `NFCAST_NIX_SANITIZE=1` adds the address and undefined
+behaviour sanitizers, and `NFCAST_NIX_FLAGS=-m32` 32-bit pointers. Nix's own language tests run on `nfcxx nix` in `tests/nix/run.sh`.
+
+## What is missing
+
+- An `nfcpoly` backend (`poly.md`), as the Lua, Python, JavaScript and CMake siblings have.
+- A garbage collector: an evaluation that runs for long keeps all it made.
+- It is built and tested with the host's compiler only, not with nfcxx.

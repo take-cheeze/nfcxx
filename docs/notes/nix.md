@@ -84,11 +84,8 @@ goes on and `:q` ends the evaluation. Settings: `ignore-try` (not for errors tha
   host as it is, with the user's proxy, certificates and Git configuration.
 - **Downloads** are made by one more process outside ("Downloads" below).
 - **A host that has a `/nix/store`** keeps it: programs started by `run`, `shell`, `develop` and `enter` see both.
-- **Evaluator** (`parser.cpp`, `eval.cpp`, `builtins.cpp`): lazy, 16-byte values, variables resolved when parsed, memory never
-  freed (one process, one evaluation).
-  It walks its own tree of nodes and shares no code with nfcast (`docs/notes/ast.md`), whose values and calls are strict. Compiling the nodes would
-  gain little: of the instructions for nixpkgs' `hello.drvPath` 6% are in nodes and thunks; the C library with the allocator has 30%, parsing 19%,
-  SHA-256 14% and the text of derivations 8% (callgrind, 2026-12-25).
+- **Evaluator**: nfcast-nix (`lib/ast/nix`, `nfcast-nix.md`), the lazy member of the nfcast family. `builtins.cpp` is its host: the builtins that know
+  the store, the settings, and which files an expression may read.
 - **Flakes** (`scripts/nfcxx-nix-{ref,registry,fetch,git,hg,lock}.rb`, `fetch.cpp`, `flake.cpp`): `github:`, `gitlab:`, `sourcehut:`, `git+...`,
   `hg+...`, `path:`, `tarball+`, `file+`, `http(s)` and registry names; `follows`, relative path inputs, overrides, lock file version 7. A
   GitHub branch is resolved by the commit id in its archive, not by the API: no rate limit, no token. The archives of one flake's inputs

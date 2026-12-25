@@ -1,9 +1,7 @@
 // nfcnix: "nfcxx nix ...", a user-space Nix for flakes (docs/notes/nix.md).
 #include <fcntl.h>
-#include <pthread.h>
 #include <signal.h>
 #include <sys/file.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1474,7 +1472,7 @@ void parseArgs(Strs in) {
     else if (a == "--format" || a == "--to") A.hashFormat = val(a);
     else if (a == "--include" || a == "-I") A.include.push_back(val(a));
     else if (a == "--repair") repairWanted = true;
-    else if (a == "--debugger") debugging = true;
+    else if (a == "--debugger") nixState().debugging = true;
     else if (a == "--debug") verbosity = std::max(verbosity, 4);
     else if (a == "--no-check-sigs" && command == "flake" && !A.pos.empty() && A.pos[0] == "archive") conf.requireSigs = false;
     else if (conf.flag(a, [&](const Str &) { return val(a); })) {}
@@ -1503,7 +1501,7 @@ int dispatch() {
     showProgress(f == "multiline" ? "bar" : f);
   }
   watchCalls();
-  if (debugging) {
+  if (nixState().debugging) {
     static const ReplHooks hooks = replHooks();
     debugHooks = &hooks;
   }
@@ -1597,18 +1595,14 @@ int main(int argc, char **argv) {
     return 1;
   }
   // the evaluator recurses deeply: it gets a stack of its own
-  void *stack = mmap(nullptr, evalStackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
-  pthread_attr_t at;
-  pthread_attr_init(&at);
-  if (stack == MAP_FAILED || pthread_attr_setstack(&at, stack, evalStackSize)) return logMsg("error: cannot allocate the evaluator's stack"), 1;
-  static int rc;
-  pthread_t t;
-  if (pthread_create(&t, &at, [](void *) -> void * {
-        rc = guarded(dispatch);
-        profileDone();
-        return nullptr;
-      }, nullptr)) return logMsg("error: cannot start the evaluator"), 1;
-  pthread_join(t, nullptr);
+  int rc = 1;
+  try {
+    Enter lang(nixState());
+    onEvalStack([&] { rc = guarded(dispatch), profileDone(); });
+  } catch (std::exception &e) {
+    logMsg(Str("error: ") + e.what());
+    rc = 1;
+  }
   helperEnd();
   fflush(stdout);
   _exit(rc);

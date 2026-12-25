@@ -166,7 +166,7 @@ struct Repl {
       showFrame(frame);
     } else if (c == ":env") showEnv();
     else if (c == ":c" || c == ":continue") go = false;
-    else if (c == ":s" || c == ":step") go = false, stepping = true;
+    else if (c == ":s" || c == ":step") go = false, nixState().stepping = true;
     else if (c == ":q" || c == ":quit") go = false, quit = true;
     else return false;
     return true;
@@ -481,25 +481,25 @@ int repl(const Strs &installables, bool fileOrExpr, const ReplHooks &h) {
 
 const ReplHooks *debugHooks = nullptr;
 void debugStop(EvalError *e, const Str &why) {
-  if (!debugging || !debugHooks || interrupted) return;
-  if (e && tryDepth && conf.on("ignore-try")) return;
+  if (!nixState().debugging || !debugHooks || interrupted) return;
+  if (e && nixState().tryDepth && conf.on("ignore-try")) return;
   Repl r(*debugHooks);
   r.debugger = true, r.error = e;
   // what is shown, and first where it is, even if that has no text of its own
-  for (DebugFrame *f = debugTop; f; f = f->up)
-    if (!f->text.empty() || f == debugTop) r.frames.push_back(f);
+  for (DebugFrame *f = nixState().debugTop; f; f = f->up)
+    if (!f->text.empty() || f == nixState().debugTop) r.frames.push_back(f);
   if (r.frames.empty()) return;
   if (e) logMsg("error: " + e->full());
   if (!why.empty()) logMsg(why);
-  if (e && tryDepth) logMsg("\nThis exception occurred in a 'tryEval' call. Use '--ignore-try' to skip these.");
+  if (e && nixState().tryDepth) logMsg("\nThis exception occurred in a 'tryEval' call. Use '--ignore-try' to skip these.");
   logMsg("\nNix (nfcxx) 2.34.6 debugger\nType :? for help.");
-  if (stepping) r.showFrame(0);
-  stepping = debugging = false;   // what is typed is not debugged
-  DebugFrame *top = debugTop;
+  if (nixState().stepping) r.showFrame(0);
+  nixState().stepping = nixState().debugging = false;   // what is typed is not debugged
+  DebugFrame *top = nixState().debugTop;
   talk(r, {});
-  debugTop = top;
-  if (!r.quit) return void(debugging = true);
-  stepping = false;
+  nixState().debugTop = top;
+  if (!r.quit) return void(nixState().debugging = true);
+  nixState().stepping = false;
   EvalError end = e ? EvalError(*e) : EvalError(why.empty() ? "the evaluation was ended in the debugger" : "breakpoint reached");
   end.debugged = true;
   throw end;

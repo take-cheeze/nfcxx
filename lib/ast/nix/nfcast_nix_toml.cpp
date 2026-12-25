@@ -2,7 +2,9 @@
 #include <charconv>
 #include <cmath>
 
-#include "eval.hpp"
+#include "nfcast_nix.hpp"
+
+namespace nfcast::nix {
 
 namespace {
 struct T {
@@ -288,7 +290,7 @@ struct T {
     if (digit(x) && digit(c(1)) && (c(2) == ':' || (digit(c(2)) && digit(c(3)) && c(4) == '-'))) {
       Json j = Json::object();
       j["_type"] = "timestamp", j["value"] = timestamp();
-      if (!conf.feature("parse-toml-timestamps")) throw Error("Dates and times are not supported");
+      if (!interp->host.on("parse-toml-timestamps")) throw Error("Dates and times are not supported");
       return j;
     }
     return number();
@@ -331,3 +333,5 @@ struct T {
 };
 }  // namespace
 void tomlToValue(const Str &text, Value &v) { jsonToValue(T{text}.parse(), v); }
+
+}  // namespace nfcast::nix
