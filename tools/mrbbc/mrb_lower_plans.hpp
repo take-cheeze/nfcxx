@@ -3608,6 +3608,29 @@ std::vector<std::uint32_t> ver_reads(const mrb::Insn &in) {
   return ver_operands(in);
 }
 
+// STR_ROOM: the bytes to make room for in the String of the STRING at idx, when it is the base of an interpolation or of a sum:
+// its literals' and a guess for each other piece. 0: it is not such a base. This is a guess about size only (a String that needs more
+// grows), so it needs no closed world and looks past jumps.
+std::size_t str_room(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
+  const std::size_t piece = g_pointer_bytes == 4 ? 8 : 24, most = g_pointer_bytes == 4 ? 47 : 127;  // (less where memory is scarce)
+  const unsigned r = insns[idx].args.at(0);
+  if (r < irep.nlocals) return 0;
+  std::size_t room = pool_at(irep, insns[idx].args.at(1), insns[idx].pc).s.size(), pieces = 0;
+  for (std::size_t j = idx + 1; j < insns.size(); ++j) {
+    const mrb::Insn &m = insns[j];
+    if ((m.op == mrb::OP_STRCAT || m.op == mrb::OP_ADD) && m.args[0] == r) {
+      const mrb::Insn &p = insns[j - 1];
+      const bool lit = (p.op == mrb::OP_STRING || p.op == mrb::OP_FSTRING) && p.args[0] == r + 1;
+      room += lit ? pool_at(irep, p.args[1], p.pc).s.size() : piece;
+      ++pieces;
+      continue;
+    }
+    const RegUse u = reg_use(m);
+    if (u.all || reg_in(u.def, r) || reg_in(u.use, r)) break;
+  }
+  return pieces == 0 ? 0 : std::min(room, most);
+}
+
 // The guesses a type test right before insns[p] gives (a register -> kTySmall or kTyFlt): insns[p - 1] is the JMPNOT of
 // R[a] that a SEND of R[a] sets, so that insns[p] starts the test's true branch, and the SEND is `x.is_a?(C)`,
 // `x.kind_of?(C)`, `x.instance_of?(C)` or `C === x` (a case's `when C`) with C the constant Integer or Float. x is the

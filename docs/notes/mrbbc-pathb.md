@@ -2093,6 +2093,14 @@ an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_appe
 (ARY_OPERAND), whose items are pushed. A loop of three such sums takes a quarter less time. The closed-world condition is that `+` is the
 core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
 
+**Room for the pieces** (STR_ROOM, `str_room` in `mrb_lower_plans.hpp`). The String that an interpolation or a sum appends to
+starts as its first literal, often empty, so most outgrew the object and paid for a malloc, a copy and a free. The `STRING` now
+asks `mrbbc_str_new_room` for room in the object: the bytes of the literal pieces and 24 for each other piece, at most 127 (8 and
+47 with 32-bit pointers). It is only a guess about size: a String that needs more grows as before, and nothing about the pieces
+or their order changes, so the rule needs no closed world and `--module` has it too. The emitters run 1 to 4% fewer
+instructions. Holding the pieces back to add up their exact lengths was not done: with the room, growing is about 0.1% to 1% of the
+emitters' instructions, and a piece may only wait when no later one can run code that changes it.
+
 **Bytes of a String in place** (`emit_str_getbyte`, `emit_ary_size`). `s.getbyte(i)` and `s.bytesize` test the kind of the
 object and load the byte or the length, as `Array#[]` and `size` do: an `MStr` has its length and its bytes' address where an
 `MAry` has its length and its items' (`mrbrt.c` checks it). An index out of range and any other receiver or argument take the

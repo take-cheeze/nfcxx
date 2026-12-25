@@ -981,6 +981,17 @@ for form in "chrl:2" "chrl_other:2" "chrl_aref:0" "chrl_eq:0" "chrl --module=100
   fi
 done
 
+# STR_ROOM: the String that an interpolation or a sum appends to is made with room, a guess that needs no closed world (so
+# --module has it too): past a jump in a piece, but not for a literal that is stored, compared or appended to by <<.
+printf 'def i(x) = "a#{x}b"\ndef j(x) = "#{x ? 1 : 2}!"\ndef s(x) = "<" + x + ">"\ndef k(x)\n  t = "k"\n  t << x\n  t\nend\ndef e(x) = x == "e"\ni(1) + j(2) + s("c") + k("d") + e("f").to_s\n' > "$work/room.rb"
+for form in "room:3" "room --module=100,100:3"; do
+  # shellcheck disable=SC2086
+  if ! aryinc_ir ${form%%:*} > "$work/room.ir" || [ "$(grep -c '&"mrbbc_str_new_room" ' "$work/room.ir")" != "${form#*:}" ]; then
+    echo "FAIL room for the pieces: ${form%%:*} has $(grep -c '&"mrbbc_str_new_room" ' "$work/room.ir"), expected ${form#*:}"
+    fail=1
+  fi
+done
+
 # JOIN_OWN and STR_ARG: a join that is only appended to a new String appends its pieces, and a literal that is only the argument
 # of a core method is the site's one String. Not a join that is kept or whose left operand is another value, not a literal that a
 # method not known to drop it takes, not when a core class has a method of the name, nor with --module.

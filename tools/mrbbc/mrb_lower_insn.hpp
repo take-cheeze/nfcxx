@@ -968,6 +968,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                  "\" (const long " + num(static_cast<long long>(k.s.size())) + ") @\"" + cell + "\"))))");
           break;
         }
+        if (const std::size_t room = in.op == mrb::OP_STRING ? str_room(irep, insns, idx) : 0; room > k.s.size()) {  // STR_ROOM
+          c.line("(eval (call void &\"mrbbc_str_new_room\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
+                 num(static_cast<long long>(k.s.size())) + ") (const long " + num(static_cast<long long>(room)) + ")))");
+          break;
+        }
         const char *make = in.op == mrb::OP_FSTRING ? "mrbbc_str_new_frozen" : "mrbbc_str_new";
         c.line("(eval (call void &\"" + std::string(make) + "\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
                num(static_cast<long long>(k.s.size())) + ")))");
