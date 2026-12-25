@@ -104,7 +104,7 @@ fuzz() {
   $cg $opt -o "$p.x.s" "$p.il" &&
     reference "$p" "$arch" && $cc -w -o "$p.x" "$p.c" "$p.x.s" $cxx || { echo "FAIL seed $1"; return; }
   timeout 60 $run "$p.x" > "$p.xo" 2> /dev/null; st=$?
-  [ "$arch $st" != "amd64_win 3" ] || st=134   # (abort() of Windows)
+  [ "$arch $st" != "amd64_win 3" ] || st=134   # (abort()'s status there, of a program that catches no exception)
   echo "status $st" >> "$p.xo"
   if cmp -s "$p.ro" "$p.xo"; then echo "ok seed $1"; else echo "FAIL seed $1"; diff "$p.ro" "$p.xo" | head -6; fi
   rm -f "$p".*
