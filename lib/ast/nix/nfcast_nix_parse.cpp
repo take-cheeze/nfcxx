@@ -876,6 +876,7 @@ Expr *parseNix(const Str &text, const Str &file, const Str &dir, StaticEnv *senv
   interp->sources.push_back({file, text, interp->nextBase});
   uint32_t base = interp->nextBase;
   interp->nextBase += (uint32_t)text.size() + 2;
+  Permanent code;
   Parser p{text, file, dir, base, 0, {}, {}};
   p.next();
   Expr *e = p.expr();
@@ -890,6 +891,7 @@ Expr *parseLine(const Str &text, const Str &dir, StaticEnv *senv, bool &binds) {
   interp->sources.push_back({"", text, interp->nextBase});
   uint32_t base = interp->nextBase;
   interp->nextBase += (uint32_t)text.size() + 2;
+  Permanent code;
   std::optional<EvalError> first;
   for (int kind = 0; kind < 3; kind++) {
     const Str t = kind == 1 ? text + "\n;" : text;

@@ -129,6 +129,10 @@ mkdir $tmp/repl; cd $tmp/repl
 echo '{ x ? 2 }: { inherit x; f = { v }: v; }' > repl.nix
 echo '{ outputs = { self }: { v = 4; t = derivation { name = "t"; system = builtins.currentSystem or "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo hi > $out" ]; }; }; }' > flake.nix
 eq "repl" "$(cat $t/repl.expected)" "$($N repl < $t/repl.in 2>&1 | tail -n +3)"
+eq "repl, with a collection at each allocation" "$(cat $t/repl.expected)" "$(NFCXX_NIX_TEST_GC=1 $N repl < $t/repl.in 2>&1 | tail -n +3)"
+eq "repl: values stay through collections" "$(printf '%s\n' '"n1000"' 4 7 3)" \
+   "$(printf '%s\n' 'big = builtins.genList (x: "n${toString x}") 2000' ':lf .' ':l repl.nix' 'k = f { v = 7; }' 'builtins.elemAt big 1000' v k ':r' 'big = 3' ':lf .' big |
+      NFCXX_NIX_TEST_GC=50 $N repl 2>/dev/null | grep -v '^$\|^Nix\|^Type')"
 if command -v nix >/dev/null; then
   eq "repl prints what stock Nix does" "$(nix --extra-experimental-features 'nix-command flakes' repl < $t/repl.in 2>&1 | tail -n +3 | sed 's/\x1b\[[0-9;]*m//g')" \
      "$(cat $t/repl.expected)"

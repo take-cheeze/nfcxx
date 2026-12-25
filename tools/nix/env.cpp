@@ -213,7 +213,7 @@ Source directory(const StrMap &files) {
   AttrsBuilder b;
   Value *import = builtinsValue().at->find(intern("import"))->v;
   for (auto &[n, p] : files) {
-    auto *path = new Value;
+    auto *path = newValue();
     path->mkPath(p);
     b.add(n).mkApp(import, path);
   }
