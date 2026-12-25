@@ -43,7 +43,7 @@ Dir.mktmpdir('mrbbc-c-stream') do |dir|
   raise '--compact lowers no send as one call' unless File.binread(compact).include?('mrbbc_send_ic')
 
   # (small files, and the largest functions in files of their own; the smaller ones have the shared data in several files too)
-  { 'default' => [ir, 200_000, 'data.c'], 'compact' => [compact, 60_000, 'data0001.c'] }.each do |name, (file, bytes, data)|
+  { 'default' => [ir, 200_000, 'data.c'], 'compact' => [compact, 20_000, 'data0001.c'] }.each do |name, (file, bytes, data)|
     out_dir = File.join(dir, "split-#{name}")
     B.capture(RbConfig.ruby, File.join(B::ROOT, 'scripts/pathb-c-split.rb'), "--chunk-bytes=#{bytes}", '--big-bytes=40000',
               "--cc=#{[cc, *cflags].join(' ')}", file, out_dir)
