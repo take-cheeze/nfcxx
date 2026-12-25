@@ -983,6 +983,9 @@ struct Ctx {
   std::size_t recv_pc = SIZE_MAX;  // the send whose explicit receiver the facts prove an instance of a class (recv_direct_prepare)
   int recv_m = -1;                 // the method number that send binds to with no lookup
   int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
+  int send_maybe = 0;              // NIL_SPLIT: that kind, when the receiver is nil or a value of it (0: no such fact)
+  const std::map<std::uint32_t, int> *site_facts = nullptr;  // the facts at the current send
+  const std::vector<std::map<std::uint32_t, int>> *maybe_facts = nullptr;  // type_facts' maybe, by instruction
   bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
   // CORE_FIRST: lowering the arm of a core receiver (no program method of the name is looked up), or the other arm
   bool core_first = false, core_first_rest = false;

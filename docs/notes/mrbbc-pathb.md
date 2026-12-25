@@ -1607,6 +1607,22 @@ It is right only while the program's own code is all that calls its methods and 
 
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
+What a kind covers:
+
+- the leading required parameters of a method, also one with optional parameters, a rest or keywords (not one with required
+  parameters after a rest);
+- a local across a `next` or a `break` of a loop, unless the jump leaves a `rescue` or an `ensure`;
+- a value constant read through its module (`Codes::ADD`), as a bare read of the name;
+- an instance variable of a class whatever a module, a class object or another class stores under the same name. An
+  `attr_writer` that code outside the flow may call gives its own class's variable any kind.
+
+A value that is nil or of one kind has no fact the lowering reads, but its send has: `NIL_SPLIT` tests the receiver for nil, then
+lowers the send as the kind alone would (the class's method, the variable's slot, the builtin). Nil takes the send as written.
+
+`EXACT_CORE_SEND`: a receiver the facts prove a value of a core class itself (an Array literal's, a String, a Hash, an Integer)
+takes the builtin with no lookup, also for a name classes of the program define. Not for a name a module defines while the
+program calls `include`, a top-level method's, or a native's without `--no-core-natives`.
+
 #### Methods specialized by argument types
 
 MMC generates each method once per tuple of argument types. mrbbc lowers each method once (`mrb_m<n>`), and inside that
