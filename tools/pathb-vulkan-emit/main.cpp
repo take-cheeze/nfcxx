@@ -1081,6 +1081,7 @@ struct Fn {
       for (size_t i = 1; i < a.size(); i++) l += ", " + f(i);
       return res(it->second.first + "(" + l + ")", kF32);
     }
+    if (b == "fsqrt_rp" || b == "fsqrt_rm" || b == "fsqrt_rn") return res(helper(b) + "(" + f(0) + ")", kF32);
     if (b == "sqrtf" && !g_fast_math) return res(helper("fsqrt_rn") + "(" + f(0) + ")", kF32);
     if (b == "frcp_rn") return res(helper("fdiv_rn") + "(1.0, " + f(0) + ")", kF32);
     if (b == "sqrtf") return res("sqrt(" + f(0) + ")", kF32);
@@ -1548,6 +1549,8 @@ const std::vector<std::pair<string, string>> kHelpers = {
     // the exact value (to a double's 53 bits), rounded down or up from the nearest float
     {"round_down", "float next_down(float x) { int i = floatBitsToInt(x); return x == 0.0 ? uintBitsToFloat(0x80000001u) : intBitsToFloat(i > 0 ? i - 1 : i + 1); }\n"
                    "float round_down(double d) { float f = float(d); return double(f) > d ? next_down(f) : f; }\n"},
+    {"fsqrt_rp", "float fsqrt_rp(float x) { float s = fsqrt_rn(x); return double(s) * double(s) < double(x) ? -next_down(-s) : s; }\n"},
+    {"fsqrt_rm", "float fsqrt_rm(float x) { float s = fsqrt_rn(x); return double(s) * double(s) > double(x) ? next_down(s) : s; }\n"},
     {"ffma_rm", "float ffma_rm(float a, float b, float c) { precise double d = double(a) * double(b) + double(c); return round_down(d); }\n"},
     {"fadd_rm", "float fadd_rm(float a, float b) { return round_down(double(a) + double(b)); }\n"},
     {"fsub_rm", "float fsub_rm(float a, float b) { return round_down(double(a) - double(b)); }\n"},
@@ -1722,6 +1725,7 @@ int run(const Input &in) {
     const Fn &f = *m.fns.at(k);
     const ll args = f.params.empty() ? 0 : f.params.back().off + f.params.back().size;
     const bool inline_args = args <= 224;   // push constants hold 256 bytes, 28 of them the head; more arguments are in a buffer
+    for (const char *h : {"fsqrt_rp", "fsqrt_rm"}) if (sh.helpers.count(h)) sh.helpers.insert({"fsqrt_rn", "round_down"});
     if (sh.helpers.count("fdiv_rn")) sh.helpers.insert("fdiv_core");
     if (sh.helpers.count("fdiv_rn") || sh.helpers.count("fsqrt_rn")) sh.helpers.insert("ffma_rn");
     for (const char *h : {"ffma_rm", "fadd_rm", "fsub_rm", "fadd_rp", "fsub_rp"}) if (sh.helpers.count(h)) sh.helpers.insert("round_down");

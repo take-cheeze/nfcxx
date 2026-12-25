@@ -7,6 +7,8 @@
 
 struct __half { unsigned short __x; };
 struct __align__(4) __half2 { __half x, y; };
+struct __half_raw { unsigned short x; };
+struct __align__(4) __half2_raw { unsigned short x, y; };
 typedef __half half;
 typedef __half2 half2;
 
