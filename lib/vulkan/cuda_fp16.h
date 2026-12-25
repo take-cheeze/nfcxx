@@ -5,10 +5,16 @@
 #include <cuda_runtime.h>
 #include <cstring>
 
-struct __half { unsigned short __x; };
-struct __align__(4) __half2 { __half x, y; };
 struct __half_raw { unsigned short x; };
 struct __align__(4) __half2_raw { unsigned short x, y; };
+struct __half {
+  unsigned short __x;
+  operator __half_raw() const { return __half_raw{__x}; }
+};
+struct __align__(4) __half2 {
+  __half x, y;
+  operator __half2_raw() const { return __half2_raw{x.__x, y.__x}; }
+};
 typedef __half half;
 typedef __half2 half2;
 
@@ -40,6 +46,7 @@ inline __half __float2half(float f) {   // to the nearest, a tie to the even one
 }
 inline unsigned short __half_as_ushort(__half h) { return h.__x; }
 inline __half __ushort_as_half(unsigned short u) { return __half{u}; }
+inline __half __float2half_rn(float f) { return __float2half(f); }
 inline __half2 __floats2half2_rn(float x, float y) { return __half2{__float2half(x), __float2half(y)}; }
 inline float __low2float(__half2 v) { return __half2float(v.x); }
 inline float __high2float(__half2 v) { return __half2float(v.y); }

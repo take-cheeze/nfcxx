@@ -8,6 +8,7 @@
 //   NFCXX_VK_DEVICE=N or NAME   the device by its index or a part of its name (default: the first one that can run the kernels)
 //   NFCXX_VK_PROFILE=1          the time of each kernel on the device, printed at the end
 //   NFCXX_VK_VALIDATE=1         the validation layer
+#include <dlfcn.h>
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <chrono>
@@ -93,6 +94,7 @@ struct Ctx {
   uint32_t next_stamp = 0;
   std::vector<std::pair<uint32_t, nfcxx_vk_kernel *>> timed;
   bool profile = false, lost = false;
+  bool trace = false;
   VkCommandBuffer cmd = VK_NULL_HANDLE;   // the one being recorded, for the submission `submitted + 1`
   uint32_t waiting = 0;
   uint64_t submitted = 0;
@@ -276,6 +278,8 @@ struct Ctx {
     vkResetQueryPool(dev, stamps, 0, kStamps);
     const char *pf = std::getenv("NFCXX_VK_PROFILE");
     profile = pf && *pf == '1';
+    const char *tr = std::getenv("NFCXX_VK_TRACE");
+    trace = tr && *tr == '1';
     return create(kRing, true, ring);
   }
 
@@ -562,11 +566,33 @@ struct Ctx {
       vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stamps, next_stamp + 1);
       next_stamp += 2;
     }
+    if (trace) {   // one kernel at a time, told before it runs: the last one is the one that failed
+      std::fprintf(stderr, "nfcxx vulkan: %s grid %u %u %u block %u %u %u args", k.name.c_str(), l.grid.x, l.grid.y, l.grid.z, l.block.x, l.block.y, l.block.z);
+      for (const auto &q : k.params) {
+        std::fputc(' ', stderr);
+        for (uint32_t i = q.second; i-- > 0;) std::fprintf(stderr, "%02x", static_cast<unsigned char>(l.args[q.first + i]));
+      }
+      std::fputc('\n', stderr);
+      waiting++;
+      if (!sync()) return cudaErrorUnknown;
+    }
     return lost ? cudaErrorUnknown : cudaSuccess;
   }
 };
 constexpr const char *Ctx::kExtensions[];
 
+// The kernels by the names that a launch may give: the cudaKernel_t itself and the addresses of its host functions.
+std::unordered_map<const void *, nfcxx_vk_kernel *> &named() { static auto *m = new std::unordered_map<const void *, nfcxx_vk_kernel *>; return *m; }
+nfcxx_vk_kernel *kernel_of(const void *func) {
+  auto it = named().find(func);
+  if (it != named().end()) return it->second;
+  static auto *told = new std::set<const void *>;
+  Dl_info i{};
+  if (told->insert(func).second && dladdr(func, &i) && i.dli_fname)
+    std::fprintf(stderr, "nfcxx vulkan: no kernel for the host function %s+0x%zx %s\n", i.dli_fname,
+                 static_cast<size_t>(static_cast<const char *>(func) - static_cast<const char *>(i.dli_fbase)), i.dli_sname ? i.dli_sname : "");
+  return nullptr;
+}
 std::set<nfcxx_vk_library *> &libraries() { static auto *s = new std::set<nfcxx_vk_library *>; return *s; }
 
 void report() {
@@ -781,8 +807,13 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
     }
   }
   libraries().insert(lib.get());
+  for (auto &k : lib->kernels) named()[k.second.get()] = k.second.get();
   *out = lib.release();
   return cudaSuccess;
+}
+void nfcxx_vk_register_kernel(const void *host, cudaKernel_t kernel) {
+  Lock g(g_lock);
+  named().emplace(host, kernel);
 }
 cudaError_t cudaLibraryGetKernel(cudaKernel_t *k, cudaLibrary_t lib, const char *name) {
   Lock g(g_lock);
@@ -802,6 +833,7 @@ cudaError_t cudaLibraryGetGlobal(void **address, size_t *bytes, cudaLibrary_t li
 cudaError_t cudaLibraryUnload(cudaLibrary_t lib) {
   CTX(c);
   if (!c->sync()) return fail(cudaErrorUnknown);
+  for (auto it = named().begin(); it != named().end();) it = it->second->lib == lib ? named().erase(it) : std::next(it);
   for (auto &k : lib->kernels) {
     for (auto &p : k.second->pipelines) vkDestroyPipeline(c->dev, p.second, nullptr);
     vkDestroyShaderModule(c->dev, k.second->module, nullptr);
@@ -815,7 +847,8 @@ cudaError_t cudaLibraryUnload(cudaLibrary_t lib) {
 
 cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *a, const void *func) {
   CTX(c);
-  const auto *k = static_cast<const nfcxx_vk_kernel *>(func);
+  const auto *k = kernel_of(func);
+  if (!k) return fail(cudaErrorInvalidDeviceFunction);
   *a = {};
   a->sharedSizeBytes = k->shared;
   a->maxThreadsPerBlock = static_cast<int>(c->props.limits.maxComputeWorkGroupInvocations);
@@ -825,7 +858,8 @@ cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *a, const void *func) {
 cudaError_t cudaKernelSetAttributeForDevice(cudaKernel_t, cudaFuncAttribute, int, int) { return cudaSuccess; }   // nothing to raise
 cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int *blocks, const void *func, int block_size, size_t smem) {
   CTX(c);
-  const auto *k = static_cast<const nfcxx_vk_kernel *>(func);
+  const auto *k = kernel_of(func);
+  if (!k) return fail(cudaErrorInvalidDeviceFunction);
   if (block_size <= 0) return fail(cudaErrorInvalidValue);
   const size_t shared = k->shared + smem;
   *blocks = std::max(1, 1024 / block_size);
@@ -837,7 +871,8 @@ cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t *cfg, const void *func,
   for (unsigned i = 0; i < cfg->numAttrs; i++)   // Vulkan does not promise that all blocks run at once
     if (cfg->attrs[i].id == cudaLaunchAttributeCooperative && cfg->attrs[i].val.cooperative) return fail(cudaErrorNotSupported);
   Launch l;
-  l.kernel = static_cast<nfcxx_vk_kernel *>(const_cast<void *>(func));
+  l.kernel = kernel_of(func);
+  if (!l.kernel) return fail(cudaErrorInvalidDeviceFunction);
   l.grid = cfg->gridDim;
   l.block = cfg->blockDim;
   l.smem = static_cast<uint32_t>(cfg->dynamicSmemBytes);
@@ -846,24 +881,38 @@ cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t *cfg, const void *func,
   if (e == cudaSuccess) c->recorded();
   return fail(e);
 }
+cudaError_t cudaLaunchKernel(const void *func, dim3 grid, dim3 block, void **args, size_t smem, cudaStream_t stream) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = stream;
+  return cudaLaunchKernelExC(&cfg, func, args);
+}
+cudaError_t cudaLaunchCooperativeKernel(const void *, dim3, dim3, void **, size_t, cudaStream_t) { return fail(cudaErrorNotSupported); }
 
 cudaError_t cudaGraphCreate(cudaGraph_t *g, unsigned int) { *g = new nfcxx_vk_graph; return cudaSuccess; }
 cudaError_t cudaGraphDestroy(cudaGraph_t g) { delete g; return cudaSuccess; }
-static void node_launch(Launch &l, const cudaKernelNodeParams *p) {
-  l.kernel = static_cast<nfcxx_vk_kernel *>(p->func);
+static cudaError_t node_launch(Launch &l, const cudaKernelNodeParams *p) {
+  Lock g(g_lock);
+  nfcxx_vk_kernel *k = kernel_of(p->func);
+  if (!k) return fail(cudaErrorInvalidDeviceFunction);
+  l.kernel = k;
   l.grid = p->gridDim;
   l.block = p->blockDim;
   l.smem = p->sharedMemBytes;
   pack(l, p->kernelParams);
+  return cudaSuccess;
 }
 cudaError_t cudaGraphAddKernelNode(cudaGraphNode_t *node, cudaGraph_t g, const cudaGraphNode_t *deps, size_t n, const cudaKernelNodeParams *p) {
-  g->nodes.push_back(std::make_unique<nfcxx_vk_node>());
+  auto made = std::make_unique<nfcxx_vk_node>();
+  if (cudaError_t e = node_launch(made->launch, p)) return e;
+  g->nodes.push_back(std::move(made));
   *node = g->nodes.back().get();
-  node_launch((*node)->launch, p);
   (*node)->deps.assign(deps, deps + n);
   return cudaSuccess;
 }
-cudaError_t cudaGraphKernelNodeSetParams(cudaGraphNode_t node, const cudaKernelNodeParams *p) { node_launch(node->launch, p); return cudaSuccess; }
+cudaError_t cudaGraphKernelNodeSetParams(cudaGraphNode_t node, const cudaKernelNodeParams *p) { return node_launch(node->launch, p); }
 cudaError_t cudaGraphKernelNodeSetAttribute(cudaGraphNode_t, cudaKernelNodeAttributeID, const cudaKernelNodeAttrValue *) { return cudaSuccess; }
 cudaError_t cudaGraphInstantiate(cudaGraphExec_t *exec, cudaGraph_t g, unsigned int) {
   // a node is added after the ones it names, so the order of the nodes is one of the orders to run them in
@@ -885,8 +934,7 @@ cudaError_t cudaGraphInstantiate(cudaGraphExec_t *exec, cudaGraph_t g, unsigned 
 cudaError_t cudaGraphExecKernelNodeSetParams(cudaGraphExec_t exec, cudaGraphNode_t node, const cudaKernelNodeParams *p) {
   auto it = exec->index.find(node);
   if (it == exec->index.end()) return fail(cudaErrorInvalidValue);
-  node_launch(exec->launches[it->second], p);
-  return cudaSuccess;
+  return node_launch(exec->launches[it->second], p);
 }
 cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t) {
   CTX(c);

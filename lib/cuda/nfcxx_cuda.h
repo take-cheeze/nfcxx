@@ -206,6 +206,9 @@ inline cudaLibrary_t __nfcxx_cuda_register_module(const unsigned char *image, co
       std::abort();
     }
     __nfcxx_registry().push_back({table[i].host, kernel});
+#ifdef NFCXX_VULKAN_CUDA_RUNTIME_H
+    nfcxx_vk_register_kernel(table[i].host, kernel);   // for the launches of files that another compiler made
+#endif
   }
   return lib;
 }
@@ -378,6 +381,9 @@ inline void __nfcxx_cuda_register_lto(const __nfcxx_lto_unit *unit, const __nfcx
       std::abort();
     }
     __nfcxx_registry().push_back({table[i].host, kernel});
+#ifdef NFCXX_VULKAN_CUDA_RUNTIME_H
+    nfcxx_vk_register_kernel(table[i].host, kernel);   // for the launches of files that another compiler made
+#endif
   }
 }
 

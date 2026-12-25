@@ -587,7 +587,7 @@ struct Fn {
       r.e = plus(r.e, k);
       return r;
     }
-    if (!idx.empty()) r.e = "(" + b.e + " + uint64_t(int64_t(" + idx + ")" + (size == 1 ? "" : " * " + num(size) + "l") + "))";
+    if (!idx.empty()) r.e = "(" + b.e + " + uint64_t(sext(" + idx + ")" + (size == 1 ? "" : " * " + num(size) + "l") + "))";
     if (k) r.e = "(" + r.e + (k < 0 ? " - " : " + ") + num(k < 0 ? -k : k) + "ul)";
     return r;
   }
@@ -730,6 +730,7 @@ struct Fn {
     if (is_float(v.ty) != is_float(t)) throw BadIR("a value of type " + scalar(v.ty) + " used as " + scalar(t));
     const string a = scalar(v.ty), b = scalar(t);
     if (a == b) return v.e;
+    if (!is_float(t) && !v.ty.is_bool && t.size == 8 && v.ty.size == 4 && v.ty.is_signed) return t.is_signed ? "sext(" + v.e + ")" : "uint64_t(sext(" + v.e + "))";
     if (is_float(t) || v.ty.is_bool || t.is_bool) return b + "(" + v.e + ")";
     if (t.size > v.ty.size && v.ty.is_signed != t.is_signed) return b + "(" + scalar(Ty{"int", t.size, v.ty.is_signed, false}) + "(" + v.e + "))";
     return b + "(" + v.e + ")";
@@ -1585,6 +1586,10 @@ layout(constant_id = 2) const uint BY = 1;
 layout(constant_id = 4) const uint BZ = 1;
 layout(constant_id = 3) const uint SHARED_WORDS = 1;
 layout(push_constant, scalar) uniform PC { uint64_t globals; uint64_t args; uvec3 grid; uint a[ARG_WORDS]; } pc;
+// int64_t(x). NVIDIA's compiler (620.70) gets the address wrong that it makes from int64_t(int(x)) of an x cut from 64 bits
+int64_t sext(int x) { return packInt2x32(ivec2(x, x >> 31)); }
+int64_t sext(int64_t x) { return x; }
+int64_t sext(uint64_t x) { return int64_t(x); }
 uint tid_x() { return BY * BZ == 1u ? gl_LocalInvocationIndex : gl_LocalInvocationIndex % BX; }
 uint tid_y() { return BY == 1u ? 0u : BZ == 1u ? gl_LocalInvocationIndex / BX : gl_LocalInvocationIndex / BX % BY; }
 uint tid_z() { return BZ == 1u ? 0u : gl_LocalInvocationIndex / (BX * BY); }

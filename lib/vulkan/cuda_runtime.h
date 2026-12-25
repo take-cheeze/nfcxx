@@ -13,6 +13,12 @@
 #ifndef __forceinline__
 #define __forceinline__ __inline__ __attribute__((always_inline))
 #endif
+#ifndef __host__   // a C++ file that includes a header of the program
+#define __host__
+#endif
+#ifndef __device__
+#define __device__
+#endif
 
 // The vector types, with CUDA's alignment.
 #define NFCXX_VK_VECTORS(T, N, A2, A4)                                                                   \
@@ -167,7 +173,11 @@ cudaError_t cudaLibraryUnload(cudaLibrary_t lib);
 cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *attr, const void *func);
 cudaError_t cudaKernelSetAttributeForDevice(cudaKernel_t kernel, cudaFuncAttribute attr, int value, int device);
 cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int *blocks, const void *func, int block_size, size_t smem);
+// A kernel is named by its cudaKernel_t or, once it is registered, by the address of its host function.
+void nfcxx_vk_register_kernel(const void *host, cudaKernel_t kernel);
 cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t *cfg, const void *func, void **args);
+cudaError_t cudaLaunchKernel(const void *func, dim3 grid, dim3 block, void **args, size_t smem, cudaStream_t stream);
+cudaError_t cudaLaunchCooperativeKernel(const void *func, dim3 grid, dim3 block, void **args, size_t smem, cudaStream_t stream);
 
 cudaError_t cudaGraphCreate(cudaGraph_t *graph, unsigned int flags);
 cudaError_t cudaGraphDestroy(cudaGraph_t graph);
@@ -198,9 +208,5 @@ template <typename T> inline cudaError_t cudaMallocHost(T **p, size_t size, unsi
 template <typename T> inline cudaError_t cudaHostGetDevicePointer(T **device, void *host, unsigned int flags) {
   return cudaHostGetDevicePointer(reinterpret_cast<void **>(device), host, flags);
 }
-
-// The launches by a host address: lib/cuda/nfcxx_cuda.h redirects them to its registry.
-inline cudaError_t cudaLaunchKernel(const void *, dim3, dim3, void **, size_t, cudaStream_t) { return cudaErrorInvalidDeviceFunction; }
-inline cudaError_t cudaLaunchCooperativeKernel(const void *, dim3, dim3, void **, size_t, cudaStream_t) { return cudaErrorInvalidDeviceFunction; }
 
 #endif  // NFCXX_VULKAN_CUDA_RUNTIME_H
