@@ -119,6 +119,8 @@ string float_text(const string &text, const Ty &t) {
   if (r.find_first_of(".e") == string::npos) r += ".0";
   return f < 0 || r[0] == '-' ? "(" + r + ")" : r;
 }
+// a bool constant: true, false or a number, which the IR also writes in hexadecimal
+bool truth(const Node &x) { return x.text == "true" || (x.text != "false" && as_int(&x) != 0); }
 string int_text(const Ty &t, i128 v) {
   char s[64];
   const uint64_t u = static_cast<uint64_t>(v);
@@ -712,7 +714,7 @@ struct Fn {
     if (h == "const") {
       const Ty t = parse_type(&at(x, 1));
       const string &v = at(x, 2).text;
-      if (t.is_bool) return {v == "true" || v == "1" ? "true" : "false", t};
+      if (t.is_bool) return {truth(at(x, 2)) ? "true" : "false", t};
       if (is_float(t)) return {float_text(v, t), t};
       if (!is_ptr(t)) return {int_text(t, as_int(&at(x, 2))), t};
     }
@@ -1619,7 +1621,7 @@ std::optional<std::vector<uint8_t>> init_bytes(const Node *init, ll size) {
     uint64_t v = 0;
     if (is_float(t) && t.size == 4) { const float x = to_float(at(c, 2).text); std::memcpy(&v, &x, 4); }
     else if (is_float(t)) { const double d = std::strtod(at(c, 2).text.c_str(), nullptr); std::memcpy(&v, &d, 8); }
-    else if (t.is_bool) v = at(c, 2).text == "true" || at(c, 2).text == "1";
+    else if (t.is_bool) v = truth(at(c, 2));
     else v = static_cast<uint64_t>(as_int(&at(c, 2)));
     for (int k = 0; k < size_of(t); k++) b[static_cast<size_t>(off + k)] = static_cast<uint8_t>(v >> (8 * k));
   }
@@ -1808,7 +1810,9 @@ int pack(const string &image, const string &dir, size_t kernels) {
     pool.emplace_back([&] {
       for (size_t i; (i = next++) < kernels;) {
         const string f = dir + "/k" + std::to_string(i), in = f + ".comp", out = f + ".spv";
-        const char *argv[] = {glslc.c_str(), "--target-env=vulkan1.3", "-O", in.c_str(), "-o", out.c_str(), nullptr};
+        // Not -O: spirv-opt's redundancy elimination gives a loop's vote and the test after it one condition, and NVIDIA's
+        // compiler (620.70) then makes a loop without an end of it. The drivers optimize for themselves.
+        const char *argv[] = {glslc.c_str(), "--target-env=vulkan1.3", "-O0", in.c_str(), "-o", out.c_str(), nullptr};
         pid_t pid;
         int st = 0;
         if (posix_spawnp(&pid, glslc.c_str(), nullptr, nullptr, const_cast<char **>(argv), environ) != 0 || waitpid(pid, &st, 0) != pid || st != 0) bad = true;

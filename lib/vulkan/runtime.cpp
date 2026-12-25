@@ -23,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -33,8 +34,17 @@ namespace {
 using Lock = std::lock_guard<std::recursive_mutex>;
 std::recursive_mutex g_lock;
 cudaError_t g_last = cudaSuccess;
-cudaError_t fail(cudaError_t e) {
-  if (e != cudaSuccess && e != cudaErrorNotReady) g_last = e;
+__attribute__((noinline)) cudaError_t fail(cudaError_t e) {
+  if (e != cudaSuccess && e != cudaErrorNotReady) {
+    g_last = e;
+    static const bool tell = std::getenv("NFCXX_VK_TRACE") != nullptr;
+    if (tell) {   // the call that failed, by its place (addr2line)
+      Dl_info i{};
+      const char *at = static_cast<const char *>(__builtin_return_address(0));
+      dladdr(at, &i);
+      std::fprintf(stderr, "nfcxx vulkan: error %d from %s+0x%zx\n", static_cast<int>(e), i.dli_fname ? i.dli_fname : "?", static_cast<size_t>(at - static_cast<const char *>(i.dli_fbase)));
+    }
+  }
   return e;
 }
 
@@ -95,6 +105,13 @@ struct Ctx {
   std::vector<std::pair<uint32_t, nfcxx_vk_kernel *>> timed;
   bool profile = false, lost = false;
   bool trace = false;
+  // NFCXX_VK_TRACE=2: each launch leaves its number in host memory when it is done, and a thread tells of one that is not
+  bool watch = false;
+  double compile_ms = 0;   // of the driver, for the pipelines
+  Buf mark;
+  uint32_t marks = 0;
+  std::map<uint32_t, std::string> marked;
+  std::mutex mark_lock;
   VkCommandBuffer cmd = VK_NULL_HANDLE;   // the one being recorded, for the submission `submitted + 1`
   uint32_t waiting = 0;
   uint64_t submitted = 0;
@@ -280,6 +297,12 @@ struct Ctx {
     profile = pf && *pf == '1';
     const char *tr = std::getenv("NFCXX_VK_TRACE");
     trace = tr && *tr == '1';
+    watch = tr && *tr == '2';
+    if (watch) {
+      if (!create(16, true, mark)) return false;
+      std::memset(mark.host, 0, 16);
+      std::thread([this] { watchdog(); }).detach();
+    }
     return create(kRing, true, ring);
   }
 
@@ -505,6 +528,29 @@ struct Ctx {
   }
 
   // ---- kernels
+  void watchdog() {
+    for (uint32_t before = 0, told = ~0u, still = 0;; std::this_thread::sleep_for(std::chrono::seconds(1))) {
+      const uint32_t now = *reinterpret_cast<volatile uint32_t *>(mark.host);
+      std::lock_guard<std::mutex> g(mark_lock);
+      marked.erase(marked.begin(), marked.upper_bound(now));
+      still = now == before && !marked.empty() ? still + 1 : 0;
+      before = now;
+      if (still < 5 || told == now) continue;
+      told = now;
+      int n = 0;
+      for (const auto &m : marked) if (n++ < 4) std::fprintf(stderr, "nfcxx vulkan: not done for 5 s (launch %u of %u): %s\n", m.first, marks, m.second.c_str());
+    }
+  }
+  static std::string told(const Launch &l) {
+    char s[160];
+    std::snprintf(s, sizeof s, " grid %u %u %u block %u %u %u args", l.grid.x, l.grid.y, l.grid.z, l.block.x, l.block.y, l.block.z);
+    std::string r = l.kernel->name + s;
+    for (const auto &q : l.kernel->params) {
+      r += ' ';
+      for (uint32_t i = q.second; i-- > 0;) { std::snprintf(s, sizeof s, "%02x", static_cast<unsigned char>(l.args[q.first + i])); r += s; }
+    }
+    return r;
+  }
   VkPipeline pipeline(nfcxx_vk_kernel &k, const dim3 &b, uint32_t smem) {
     const uint32_t words = std::max(1u, ((k.shared + 15) / 16 * 16 * ((k.flags & 2) ? 1 : 0) + ((k.flags & 2) ? smem : k.shared) + 3) / 4);
     const std::vector<uint32_t> key = {b.x * b.y * b.z, b.x, b.y, words, b.z};
@@ -526,19 +572,27 @@ struct Ctx {
     ci.stage.pSpecializationInfo = &si;
     ci.layout = layout;
     VkPipeline p = VK_NULL_HANDLE;
+    if (!submit()) return VK_NULL_HANDLE;   // the device works on what it has while the driver compiles, which can take seconds
+    const auto t = std::chrono::steady_clock::now();
     ok(vkCreateComputePipelines(dev, cache, 1, &ci, nullptr, &p), ("the pipeline of " + k.name).c_str());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    compile_ms += ms;
+    if ((trace || watch || profile) && ms > 100) std::fprintf(stderr, "nfcxx vulkan: %.0f ms to compile %s\n", ms, k.name.c_str());
     return k.pipelines[key] = p;
   }
   cudaError_t launch(const Launch &l, bool ordered) {
     nfcxx_vk_kernel &k = *l.kernel;
-    if (l.grid.x == 0 || l.grid.y == 0 || l.grid.z == 0) return cudaErrorInvalidValue;
-    const VkPipeline p = pipeline(k, l.block, l.smem);
-    if (!p) return cudaErrorInvalidValue;
+    const VkPipeline p = l.grid.x && l.grid.y && l.grid.z ? pipeline(k, l.block, l.smem) : VK_NULL_HANDLE;
+    if (!p) {
+      if (trace || watch) std::fprintf(stderr, "nfcxx vulkan: refused: %s\n", told(l).c_str());
+      return cudaErrorInvalidValue;
+    }
     struct { uint64_t globals, args; uint32_t grid[3]; char a[228]; } pc;
     pc.globals = k.lib->globals.address;
     pc.args = 0;
     pc.grid[0] = l.grid.x; pc.grid[1] = l.grid.y; pc.grid[2] = l.grid.z;
     uint32_t bytes = 28;
+    if (profile && next_stamp + 2 > kStamps && !sync()) return cudaErrorUnknown;   // (before the arguments: it empties the ring)
     if (k.flags & 4) {
       size_t off;
       char *a = staging(l.args.size(), &pc.args, &off);
@@ -548,7 +602,6 @@ struct Ctx {
       std::memcpy(pc.a, l.args.data(), l.args.size());
       bytes += static_cast<uint32_t>(l.args.size() + 3) / 4 * 4;
     }
-    if (profile && next_stamp + 2 > kStamps && !sync()) return cudaErrorUnknown;
     if (!begin()) return cudaErrorUnknown;
     if (ordered) barrier();
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
@@ -566,13 +619,15 @@ struct Ctx {
       vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stamps, next_stamp + 1);
       next_stamp += 2;
     }
+    if (watch) {
+      { std::lock_guard<std::mutex> g(mark_lock); marked[++marks] = told(l); }
+      barrier();
+      vkCmdFillBuffer(cmd, mark.buffer, 0, 4, marks);
+      waiting++;
+      if (!submit()) return cudaErrorUnknown;   // (the host may not see the number before the end of its command buffer)
+    }
     if (trace) {   // one kernel at a time, told before it runs: the last one is the one that failed
-      std::fprintf(stderr, "nfcxx vulkan: %s grid %u %u %u block %u %u %u args", k.name.c_str(), l.grid.x, l.grid.y, l.grid.z, l.block.x, l.block.y, l.block.z);
-      for (const auto &q : k.params) {
-        std::fputc(' ', stderr);
-        for (uint32_t i = q.second; i-- > 0;) std::fprintf(stderr, "%02x", static_cast<unsigned char>(l.args[q.first + i]));
-      }
-      std::fputc('\n', stderr);
+      std::fprintf(stderr, "nfcxx vulkan: %s\n", told(l).c_str());
       waiting++;
       if (!sync()) return cudaErrorUnknown;
     }
