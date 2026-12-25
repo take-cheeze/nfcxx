@@ -12,6 +12,7 @@ require_relative "metis_dpu"
 require_relative "metis_emit"
 require_relative "metis_kernel_c"
 require_relative "stored_zip"
+require_relative "../stream_plan"
 
 module UopGen
   module MetisGen
@@ -36,9 +37,10 @@ module UopGen
         def words = WORDS.fetch(dtype)
         def pixel = total * words * PW
       end
-      # loads: { queue => [DDR address, buffer, bytes] }, bufs: the buffers it touches, emit: -> (core) { its commands }
-      Step = Struct.new(:name, :loads, :bufs, :emit)
+      # StreamPlan's step: loads from DDR addresses, and emit: -> (core) { its commands }
+      Step = Struct.new(:name, :loads, :bufs, :takes, :emit)
       QUEUES = { weights: [2, 3], input: [0, 1] }.freeze # DMA channels
+      MACHINE = Machine.new(memory: L1, queues: QUEUES.keys, align: PW).freeze
 
       # ---- the core's side: tasks, and programs that stay in the modules' instruction memories
 
@@ -124,8 +126,10 @@ module UopGen
           at += @out_at[o][1] * bb
         end
         (0...bb).step(@segs[-1][1]) { |base| segment(@segs.size - 1, base, nil) }
-        l1 = allocate
-        MetisTasks::Kernel.new(schedule, l1, { ddr_input: bb * @xs.reduce(:*) * PW, ddr_output: at, ddr_constant: @consts.bytesize })
+        plan = StreamPlan.new(MACHINE, @steps)
+        MetisTasks::Kernel.new(tasks(plan), plan.bytes, { ddr_input: bb * @xs.reduce(:*) * PW, ddr_output: at, ddr_constant: @consts.bytesize })
+      rescue StreamPlan::Overflow => e
+        raise Overflow, "L1: #{e.message}"
       end
 
       # What the runtime needs: model.json of a "default"-type .axm.
@@ -167,12 +171,12 @@ module UopGen
 
       def image(v, i) = v.dup.tap { |o| o.n0, o.n = v.n0 + i, 1 }
 
-      def step(name, bufs, loads = {}, &emit)
+      def step(name, bufs, loads = {}, takes = [], &emit)
         if @image && bufs.include?(@image[1]) # the first use of an image brings it
           loads = loads.merge(input: @image)
           @image = nil
         end
-        @steps << Step.new(name, loads, bufs, emit)
+        @steps << Step.new(name, loads, bufs, takes, emit)
       end
 
       def blob(name)
@@ -230,8 +234,7 @@ module UopGen
       def store(name, v, base)
         raise Error, "output #{name} in a slot" unless v.off.zero? && v.c == v.total
         at, bytes = @out_at[name]
-        step("store #{name}", [v.buf]) do |core|
-          settle(core, :input)
+        step("store #{name}", [v.buf], {}, [:input]) do |core|
           transfer(core, :input, [:l1, v.buf.at + v.n0 * v.h * v.w * v.pixel], [:ddr_output, at + base * bytes], v.n * bytes)
             .each { |ch| core.poll(ch) }
         end
@@ -688,68 +691,7 @@ module UopGen
 
       def f32_word(vals) = (vals + [0.0] * (64 - vals.size)).pack("e*")
 
-      # ---- transfers and memory
-
-      # The step a load starts at: beside the step that waited for the queue's last one, or its own.
-      def starts(queue)
-        loads = @steps.each_index.select { |i| @steps[i].loads.key?(queue) }
-        loads.each_with_index.to_h { |i, k| [i, k.zero? || @late[[queue, i]] ? i : loads[k - 1]] }
-      end
-
-      # Every buffer's place. While the live buffers take more than there is at a step, or do not fit around each other, the biggest
-      # blob that is there early at the worst step waits for its own.
-      def allocate
-        loads = @steps.each_index.flat_map { |i| @steps[i].loads.keys.map { |q| [q, i] } }
-        @late = loads.to_h { |l| [l, true] }
-        worst, bytes = peak(lifetimes)
-        raise Overflow, "L1: #{bytes} bytes at #{@steps[worst].name}" if bytes > L1
-        @late = {}
-        loop do
-          live = lifetimes
-          worst, bytes = peak(live)
-          top = bytes > L1 ? bytes : pack(live)
-          return top if top <= L1
-          early = @start.flat_map { |q, m| m.filter_map { |i, from| [q, i] if from < i } }
-          near = early.select { |q, i| worst.between?(@start[q][i], i) }
-          near = early if near.empty?
-          raise Overflow, "L1: #{top} bytes, #{bytes} of them live at #{@steps[worst].name}" if near.empty?
-          @late[near.max_by { |q, i| @steps[i].loads[q][2] }] = true
-        end
-      end
-
-      # { buffer => [first step, last step] }
-      def lifetimes
-        live = {}.compare_by_identity
-        @steps.each_with_index { |s, i| s.bufs.each { |b| (live[b] ||= [i, i])[1] = i } }
-        @start = QUEUES.keys.to_h { |q| [q, starts(q)] }
-        @start.each { |q, m| m.each { |i, from| (l = live[@steps[i].loads[q][1]])[0] = [l[0], from].min } }
-        live
-      end
-
-      # The step with the most live bytes, and those.
-      def peak(live)
-        change = Array.new(@steps.size + 1, 0)
-        live.each do |b, (f, l)|
-          change[f] += b.bytes
-          change[l + 1] -= b.bytes
-        end
-        sum = 0
-        change.each_with_index.map { |c, i| [i, sum += c] }.max_by(&:last)
-      end
-
-      def pack(live)
-        done = []
-        live.sort_by { |b, (f, l)| [-b.bytes, f, l] }.each do |b, (f, l)|
-          at = 0
-          done.select { |o, of, ol| of <= l && ol >= f }.sort_by { |o, *| o.at }.each do |o, *|
-            break if o.at >= at + b.bytes
-            at = [at, o.at + o.bytes].max
-          end
-          b.at = at
-          done << [b, f, l]
-        end
-        done.map { |b, *| b.at + b.bytes }.max
-      end
+      # ---- transfers
 
       # A copy over a queue's two channels; returns those it uses.
       def transfer(core, queue, src, dst, bytes)
@@ -761,27 +703,17 @@ module UopGen
         end
       end
 
-      def settle(core, queue)
-        @busy.delete(queue)&.each { |ch| core.poll(ch) }
-      end
-
-      def schedule
+      def tasks(plan)
         core = Core.new
-        @busy = {}
-        begun = {}
-        begin_load = lambda do |queue, i|
-          from, buf, bytes = @steps[i].loads[queue]
-          settle(core, queue)
-          @busy[queue] = transfer(core, queue, from, [:l1, buf.at], bytes)
-          begun[[queue, i]] = true
-        end
-        @steps.each_with_index do |s, i|
-          s.loads.each_key do |q|
-            begin_load.(q, i) unless begun[[q, i]]
-            settle(core, q)
+        busy = {}
+        plan.each do |event, what, step|
+          case event
+          when :load
+            from, buf, bytes = step.loads[what]
+            busy[what] = transfer(core, what, from, [:l1, buf.at], bytes)
+          when :wait then busy.delete(what).each { |ch| core.poll(ch) }
+          when :run then core.step { what.emit.(core) }
           end
-          @start.each { |q, m| m.each { |j, from| begin_load.(q, j) if from == i && j > i } if s.loads.key?(q) }
-          core.step { s.emit.(core) }
         end
         core.tasks
       end
