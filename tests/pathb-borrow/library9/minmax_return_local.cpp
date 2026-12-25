@@ -1,5 +1,5 @@
-// EXIT: 3
-// DIAG: refused: copy into external storage may escape a local address
+// EXIT: 1
+// DIAG: return-local-address: 
 // A pair of references into a local (and into a by-value parameter) is returned from the function that made them.
 #include <algorithm>
 #include <utility>

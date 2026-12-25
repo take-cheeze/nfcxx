@@ -153,9 +153,9 @@ module NfcxxMrbbc
     # (add further helpers here, one entry each)
   ].freeze
 
-  # Further scripts with a native build that the driver does not run: scripts/mrb.rb runs one in place of CRuby
+  # Further scripts with a native build that are not helpers of the driver (but see DRIVER_SCRIPTS): scripts/mrb.rb runs one in place of CRuby
   # when the script it is given is this checkout's own file and the build is fresh (NFCXX_MRB_BACKEND, below). Built on
-  # request (scripts/setup-mrbbc-scripts.rb --script=NAME or --mrb-scripts), not by --all; each is on
+  # request (scripts/setup-mrbbc-scripts.rb --script=NAME or --mrb-scripts), not by --all but for DRIVER_SCRIPTS; each is on
   # tests/bc2cpp/worlds-mrbbc.list (its build matches CRuby) and tests/mrb-mrbbc checks it through mrb.rb. pathb-qbe-emit.rb
   # and pathb-ir-opt.rb are HELPER_LIST's. pathb-ssa.rb is a library as well (other scripts require it), and its
   # `if $0 == __FILE__` main does not run in a native build: it is built with an entry of its own, scripts/pathb-ssa-main.rb.
@@ -168,6 +168,9 @@ module NfcxxMrbbc
     Helper.new(name: "pathb-ssa", var: "NFCXX_PATHB_SSA_BACKEND", build: %w[scripts/pathb-ssa.rb scripts/pathb-ssa-main.rb],
                stale: [], status: true, script: "pathb-ssa.rb"),
   ]).freeze
+
+  # Those of them that the driver runs through scripts/mrb.rb, which --all builds with its helpers: -fborrowck's checker.
+  DRIVER_SCRIPTS = %w[pathb-borrowck].freeze
 
   # Multi-file opt-in native builds (setup-mrbbc-scripts.rb --script=NAME) that are not part of --all or MRB_SCRIPT_LIST
   # (which tests/mrb-mrbbc checks for single-file scripts listed on worlds-mrbbc.list).
