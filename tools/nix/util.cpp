@@ -23,7 +23,9 @@ Config conf;
 
 void sysErr(const Str &what) { throw Error(what + ": " + strerror(errno)); }
 
+std::function<void(const Str &)> logSink;
 void logMsg(const Str &m) {
+  if (logSink) return logSink(m);
   static std::mutex mu;
   std::lock_guard<std::mutex> g(mu);
   Str s = m + "\n";
@@ -76,6 +78,16 @@ Str replaceAll(Str s, const Str &from, const Str &to) {
   return s;
 }
 Str shellQuote(const Str &s) { return "'" + replaceAll(s, "'", "'\\''") + "'"; }
+Str printable(const Str &e) {
+  Str r;
+  for (size_t i = 0; i < e.size(); i++) {
+    unsigned char c = (unsigned char)e[i];
+    if (c == 27 && i + 1 < e.size() && e[i + 1] == '[')
+      for (i += 2; i < e.size() && !(e[i] >= 64 && e[i] <= 126);) i++;
+    else if (c == '\n' || c == '\t' || (c >= 32 && c != 127)) r += (char)c;
+  }
+  return trim(r);
+}
 static int hexVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -679,8 +691,18 @@ void Config::set(Str k, const Str &v) {
       throw Error("setting '" + k + "' has invalid value '" + v + "'");
     }
   };
+  auto count = [&](uint64_t max) -> uint64_t {
+    if (v.empty() || v.size() > 18 || v.find_first_not_of("0123456789") != Str::npos || std::stoull(v) > max)
+      throw Error("setting '" + k + "' has invalid value '" + v + "'");
+    return std::stoull(v);
+  };
   bool extra = startsWith(k, "extra-") && k != "extra-platforms";
   if (extra) k = k.substr(6);
+  static const StrMap others{{"binary-caches", "substituters"}, {"binary-cache-public-keys", "trusted-public-keys"}, {"build-max-jobs", "max-jobs"},
+      {"build-cores", "cores"}, {"build-use-sandbox", "sandbox"}, {"build-sandbox-paths", "sandbox-paths"}, {"build-timeout", "timeout"},
+      {"build-max-silent-time", "max-silent-time"}, {"build-max-log-size", "max-build-log-size"}, {"build-use-substitutes", "substitute"},
+      {"build-fallback", "fallback"}, {"gc-keep-outputs", "keep-outputs"}, {"gc-keep-derivations", "keep-derivations"}};
+  if (auto o = others.find(k); o != others.end()) k = o->second;
   auto list = [&](Strs &l) {
     if (!extra) l.clear();
     for (auto &w : words(v)) {
@@ -692,6 +714,7 @@ void Config::set(Str k, const Str &v) {
   };
   if (k == "substituters") list(substituters);
   else if (k == "trusted-public-keys") list(trustedKeys);
+  else if (k == "trusted-users") list(trustedUsers);
   else if (k == "extra-platforms") extraPlatforms = words(v);
   else if (k == "sandbox-paths") list(sandboxPaths);
   else if (k == "experimental-features") {
@@ -720,6 +743,21 @@ void Config::set(Str k, const Str &v) {
   else if (k == "fallback") fallback = flag();
   else if (k == "keep-going") keepGoing = flag();
   else if (k == "keep-failed") keepFailed = flag();
+  else if (k == "timeout") timeout = count(UINT32_MAX);
+  else if (k == "max-silent-time") maxSilent = count(UINT32_MAX);
+  else if (k == "max-build-log-size") maxLog = count(UINT64_MAX);
+  else if (k == "log-lines") logLines = (int)count(100000);
+  else if (k == "tarball-ttl") tarballTtl = (int)count(INT32_MAX);
+  else if (k == "connect-timeout") connectTimeout = (int)count(86400);
+  else if (k == "download-attempts") attempts = std::max(1, (int)count(1000));
+  else if (k == "keep-outputs") keepOutputs = flag();
+  else if (k == "keep-derivations") keepDerivations = flag();
+  else if (k == "secret-key-files") list(secretKeys);
+  else if (k == "post-build-hook") postBuildHook = v;
+  else if (k == "commit-lock-file-summary") commitSummary = v;
+  else if (k == "bash-prompt") bashPrompt = v.empty() ? std::nullopt : std::optional<Str>(v);
+  else if (k == "bash-prompt-prefix") bashPromptPrefix = v;
+  else if (k == "bash-prompt-suffix") bashPromptSuffix = v;
   else if (k == "warn-dirty") warnDirty = flag();
   else if (k == "accept-flake-config") acceptFlakeConfig = flag();
   else if (k == "allow-import-from-derivation") allowIfd = flag();
@@ -731,6 +769,29 @@ void Config::set(Str k, const Str &v) {
     if (!extra) systemFeatures.clear();
     for (auto &w : words(v)) systemFeatures.insert(w);
   }
+}
+std::vector<std::pair<Str, Json>> Config::show() const {
+  auto list = [](const auto &l) {
+    Json j = Json::array();
+    for (auto &x : l) j.push(Json(Str(x)));
+    return j;
+  };
+  Json tokens = Json::object();
+  for (auto &[k, v] : accessTokens) tokens[k] = "(hidden)";
+  auto n = [](auto x) { return Json((int64_t)x); };
+  return {{"accept-flake-config", Json(acceptFlakeConfig)}, {"access-tokens", tokens}, {"allow-import-from-derivation", Json(allowIfd)},
+          {"bash-prompt", Json(bashPrompt.value_or(""))}, {"bash-prompt-prefix", Json(bashPromptPrefix)}, {"bash-prompt-suffix", Json(bashPromptSuffix)},
+          {"builders", Json(builders)}, {"builders-use-substitutes", Json(buildersUseSubstitutes)}, {"commit-lock-file-summary", Json(commitSummary)},
+          {"connect-timeout", n(connectTimeout)}, {"cores", n(cores)}, {"download-attempts", n(attempts)}, {"experimental-features", list(features)},
+          {"extra-platforms", list(StrSet(extraPlatforms.begin(), extraPlatforms.end()))}, {"fallback", Json(fallback)},
+          {"flake-registry", Json(flakeRegistry)}, {"keep-derivations", Json(keepDerivations)}, {"keep-failed", Json(keepFailed)},
+          {"keep-going", Json(keepGoing)}, {"keep-outputs", Json(keepOutputs)}, {"log-lines", n(logLines)}, {"max-build-log-size", n(maxLog)},
+          {"max-jobs", n(maxJobs)}, {"max-silent-time", n(maxSilent)}, {"max-substitution-jobs", n(downloads)}, {"netrc-file", Json(netrcFile)},
+          {"post-build-hook", Json(postBuildHook)}, {"pure-eval", Json(pure)}, {"require-sigs", Json(requireSigs)}, {"sandbox", Json(Str(sandbox ? "true" : "false"))},
+          {"sandbox-paths", list(StrSet(sandboxPaths.begin(), sandboxPaths.end()))}, {"secret-key-files", list(secretKeys)}, {"show-trace", Json(showTrace)},
+          {"substitute", Json(substitute)}, {"substituters", list(substituters)}, {"system", Json(system)}, {"system-features", list(systemFeatures)},
+          {"tarball-ttl", n(tarballTtl)}, {"timeout", n(timeout)}, {"trusted-public-keys", list(trustedKeys)}, {"use-registries", Json(useRegistries)},
+          {"warn-dirty", Json(warnDirty)}};
 }
 void needFeature(const Str &f, const Str &why) {
   if (!conf.features.count(f)) throw Error("experimental Nix feature '" + f + "' is disabled" + (why.empty() ? "" : " (" + why + ")") +

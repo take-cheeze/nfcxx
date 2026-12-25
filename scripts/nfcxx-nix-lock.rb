@@ -219,7 +219,8 @@ class NixLocker
     NixUtil.write_whole(file, NixUtil.pretty(lock) + "\n")
     NixUtil.warning("#{had ? "updating" : "creating"} lock file '#{file}':\n#{difference.strip}")
     name = dir.empty? ? "flake.lock" : "#{dir}/flake.lock"
-    message = "flake.lock: #{had ? "Update" : "Add"}\n\nFlake lock file updates:\n\n#{difference}"
+    summary = @flags["summary"].empty? ? "flake.lock: #{had ? "Update" : "Add"}" : @flags["summary"]
+    message = "#{summary}\n\nFlake lock file updates:\n\n#{difference}"
     @fetcher.hg_add(base, name, @flags["commit"] ? message : nil) if at["type"] == "hg"
     if at["type"] == "git"   # an untracked file would not be part of the flake
       @fetcher.try(["git", "-C", base, "add", "--intent-to-add", "--force", "--", name])
