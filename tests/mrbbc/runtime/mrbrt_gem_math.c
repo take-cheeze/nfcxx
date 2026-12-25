@@ -27,7 +27,7 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
     mrbbc_raise("TypeError", msg);
   }
   for (i = 0; i < sizeof fns / sizeof fns[0]; i++) {
-    if (strcmp(fns[i].name, name) != 0) continue;
+    if (fns[i].name[0] != name[0] || strcmp(fns[i].name, name) != 0) continue; /* (the first byte tells most apart) */
     if (x < fns[i].lo || x > fns[i].hi) {
       snprintf(msg, sizeof msg, "Numerical argument is out of domain - %s", name);
       mrbbc_raise("Math::DomainError", msg);

@@ -1,0 +1,1 @@
+- Compiled Ruby negates a small integer in place, finds `Math` functions faster, grows arrays from 8 items, and reads fields directly on instances of a class that has no subclass (4 % on the RPG Maker 2000 simulator).

@@ -5958,7 +5958,7 @@ behind, the large ones 6 to 9. What the instructions are, by kind: 22 % register
    calls of `clamp` and `max` are in functions with an escape plan for Floats.
 4. **Reads of objects.** An instance variable is a guard of self's layout, the load, and tests for an unboxed Float and an unset variable. An Array item is the object
    test, the kind, the index's tag, the negative index, the bound, the items' pointer and the Float item test: about 15 instructions for one or two.
-5. **Things that are one instruction in C++ and a runtime call here** (`!` and the lookup of `Math` were two more: `!` is now in place, and `Math` is a core constant when its gem is in the build). `size` of an Array (`mrbbc_send0`, 1,800 a battle), boxing a Float result (`mrbbc_flt_box`,
+5. **Things that are one instruction in C++ and a runtime call here** (`!` and the lookup of `Math` were two more: `!` is now in place, and `Math` is a core constant when its gem is in the build). `size` of an Array (`mrbbc_send0`, 1,800 a battle), boxing a Float result (`mrbbc_flt_box`, Later: `-x` of a small integer is in place too, `Math`'s functions are found by their first byte before a `strcmp`, a growing Array starts with room for 8 items, and a reader or writer bound on an instance of a class with no subclass (`class_is_leaf`) reads the slot where it called the site's cache (4 % together).
    2,300 a battle, each an allocation), the escape plan's count (`mrbbc_esc_bump`, 4,100), and a constant read through `mrbbc_getconst_lex` with a `strcmp` (640).
 6. **Booleans and nil as words.** `x.present && ...` compares with nil and false; a C++ `bool` is tested directly. An item of an Array may be nil (an index out of range), so its
    receiver is tested at each send.

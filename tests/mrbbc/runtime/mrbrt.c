@@ -9592,7 +9592,7 @@ static int ary_inline(const MAry *a) { return a->items == (const MV *)(const voi
 RT_SHARED void ary_reserve(MAry *a, long need) {
   if (need <= a->cap) return;
   /* a first buffer of a known size (a slice, a copy, a literal) is that size: only an array that grows gets room to grow */
-  long cap = a->cap ? a->cap : need > 4 ? need : 4;
+  long cap = a->cap ? a->cap : need > 4 ? need : MRBBC_SMALL_SYMBOLS ? 4 : 8;
   MV *items;
   /* by half again on a small target (MRBBC_SMALL_SYMBOLS): a doubled buffer is a quarter unused on average */
   while (cap < need) cap = MRBBC_SMALL_SYMBOLS ? cap + cap / 2 + 1 : cap * 2;

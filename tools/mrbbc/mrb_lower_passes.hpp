@@ -936,6 +936,16 @@ bool class_is_object(const std::string &scope) {
   return rooted;
 }
 
+// Whether the class has no subclass in the closed program: an instance of it or of a subclass is an instance of exactly it
+// (or of its singleton class, which has no layout: the reader's guard fails there and the site's cache answers).
+bool class_is_leaf(const std::string &scope) {
+  if (g_subclass_unknown || g_chain_unknown_global || g_class_chain.count(scope) == 0) return false;
+  for (const auto &entry : g_class_chain) {
+    if (entry.first != scope && std::find(entry.second.begin(), entry.second.end(), scope) != entry.second.end()) return false;
+  }
+  return true;
+}
+
 // IVAR_DIRECT: a pointer to slot j of the object at self, under a guard.
 std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::string &o) {
   const std::string pp = c.fresh(), vp = c.fresh();

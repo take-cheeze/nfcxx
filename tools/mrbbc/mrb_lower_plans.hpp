@@ -3026,6 +3026,14 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         const std::string name = sym_at(irep, x.at(1), in.pc);
         const unsigned n = in.op == mrb::OP_SEND0 ? 0 : x.at(2);
         if (n >= 15 || a + n >= irep.nregs) return {};
+        if (n == 0 && name == "-@") {  // (of a small integer but the least: 2 - w)
+          if (!plain_op(name)) return {};
+          ints_of(a, a);
+          to_bail(let("bool", "(ne long " + reg(a) + " (const long " + num(static_cast<long long>((static_cast<unsigned long long>(small_min()) << 1) | 1)) + "))"));
+          const std::string neg = let("long", "(wsub long (const long 2) " + reg(a) + ")");
+          o << "  (set " << reg(a) << " " << neg << ")\n";
+          break;
+        }
         if (n == 0 && name == "!") {
           if (!plain_op(name)) return {};
           const std::string t = let("long", "(and long " + reg(a) + " (const long -5))");

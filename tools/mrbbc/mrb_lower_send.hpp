@@ -1395,9 +1395,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         only = &direct_only;
       }
       // (an exact instance needs no class test: IVAR_DIRECT's read or write of the slot, as in a guard's arm)
-      if (g_param_facts && direct_m >= 0 && direct_m == c.recv_m && c.recv_pc == in.pc && ty_is_inst_x(c.send_fact) && sh.accessors.count(direct_m) != 0 &&
-          class_is_object(g_fact_classes.at(static_cast<std::size_t>(inst_x_id(c.send_fact)))))
-        c.acc_classes = {g_fact_classes.at(static_cast<std::size_t>(inst_x_id(c.send_fact)))};
+      // (or an instance of a class with no subclass: class_is_leaf)
+      if (g_param_facts && direct_m >= 0 && direct_m == c.recv_m && c.recv_pc == in.pc && sh.accessors.count(direct_m) != 0 &&
+          (ty_is_inst_x(c.send_fact) || ty_is_inst(c.send_fact))) {
+        const std::string &cls = g_fact_classes.at(static_cast<std::size_t>(ty_is_inst_x(c.send_fact) ? inst_x_id(c.send_fact) : (c.send_fact - kTyObj) / 2));
+        if (class_is_object(cls) && (ty_is_inst_x(c.send_fact) || class_is_leaf(cls))) c.acc_classes = {cls};
+      }
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
                                                        only);
       c.acc_classes.clear();
@@ -1466,6 +1469,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if ((code == kMSize || code == kMLength || code == kMBytesize) && ary_index_inline()) {
       done = done_label(c);
       emit_ary_size(c, c.reg(a), c.reg(a), done, code == kMBytesize);
+    }
+    if (code == kMUminus && word_layout() && g_value_bytes == 8 && g_pointer_bytes == 8) {
+      // -x of a small integer but the least (whose negation is no small integer): 2 - w on the tagged word
+      if (done.empty()) done = done_label(c);
+      const std::string w = load_word(c, c.reg(a)), is = word_is_int(c, w), ok = c.fresh(), r = c.fresh(), p = c.fresh();
+      c.line("(let " + ok + " bool (ne long " + w + " " + wconst(static_cast<long long>((static_cast<unsigned long long>(small_min()) << 1) | 1)) + "))");
+      c.line("(if " + is + " (then (if " + ok + " (then");
+      c.line("(let " + r + " long (wsub long " + wconst(2) + " " + w + "))");
+      c.line("(let " + p + " (ptr long) (offset " + c.reg(a) + " 0))");
+      c.line("(store long " + p + " " + r + ")");
+      c.line("(goto " + done + ")))))");
     }
     if (code == kMNot && word_layout() && g_value_bytes == g_pointer_bytes) {
       // ! is mrbbc_send0's first answer, whatever the receiver: true for nil (4) and false (0), in place
