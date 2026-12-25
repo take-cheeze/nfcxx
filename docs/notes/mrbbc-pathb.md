@@ -63,7 +63,7 @@ build/ruby-app/app
 Path B's own code generator, `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)), which it builds when a source changed. QBE gets the
 functions that pathb-cg refuses (none of the suites' programs has one), and everything on a host that pathb-cg does not have, where
 it cannot be built, and with `NFCXX_PATHB_CODEGEN=qbe`. The tier of nfcast-rb still runs QBE itself. Against QBE, the
-compiled `pathb-ssa`, `pathb-c-emit` and `pathb-qbe-emit` execute 2 to 3% more instructions and take 0.5 to 2.5% longer, and
+compiled `pathb-ssa`, `pathb-c-emit` and `pathb-qbe-emit` execute 2 to 4% more instructions and take up to 2.5% longer, and
 their code is made in about 60% of the time.
 
 The command writes Path B IR to stdout and keeps `app.mrb` in `OUT_DIR`. With no `OUT_DIR` or `OUT_SYMBOL`, these

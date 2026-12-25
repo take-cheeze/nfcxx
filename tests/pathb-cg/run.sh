@@ -193,9 +193,14 @@ data > "$work/data" 2>&1; result "data" "$work/data"
 
 # a function that is refused is QBE's, its neighbours are ours, and they call each other
 cat > "$work/part.il" <<'EOF'
+data $hold = { l 0 }
 export function w $second(w %n, ...) {
 @start
+	jnz %n, @small, @large
+@large
 	%big =l alloc8 5000000000
+	storel %big, $hold
+@small
 	%ap =l alloc8 32
 	vastart %ap
 	%a =w vaarg %ap
