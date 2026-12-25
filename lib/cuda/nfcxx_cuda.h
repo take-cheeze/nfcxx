@@ -245,7 +245,12 @@ inline cudaError_t __nfcxx_find_var(const void *host, std::size_t count, std::si
   for (auto it = range.first; it != range.second; ++it) {
     void *address = nullptr;
     std::size_t bytes = 0;
-    if (cudaLibraryGetGlobal(&address, &bytes, it->second.library, it->second.name) != cudaSuccess) continue;
+    // (an image without the variable is no error of the program's, but the runtime keeps it as the last one)
+    const cudaError_t before = (cudaPeekAtLastError)();
+    if (cudaLibraryGetGlobal(&address, &bytes, it->second.library, it->second.name) != cudaSuccess) {
+      if (before == cudaSuccess) (void)(cudaGetLastError)();
+      continue;
+    }
     if (offset > bytes || count > bytes - offset) return cudaErrorInvalidValue;
     if (size) *size = bytes;
     copies.push_back(static_cast<char *>(address) + offset);

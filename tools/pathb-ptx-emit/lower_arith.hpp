@@ -294,6 +294,9 @@ class FnCtx {
   std::map<std::string, RegInfo> sra_fields;
   std::set<std::string> carrier_slots;
   std::map<std::string, std::string> carrier_val;
+  std::map<std::string, std::set<std::string>> carrier_vals;  // the tokens stored in each carrier so far
+  // slot_consts holds a carrier's token too (its hash, with this size), so that the joins of paths apply to it
+  static constexpr long long kCarrierSize = -1;
   // The alias token of x (a slot in sra_slots, or a register holding a token), or "" when x is not one.
   std::string token_value(const Node &x) const;
   // The alias token of a let's value (the address of a field, a copy of a token, a load of a carrier), or "".

@@ -125,6 +125,7 @@ pass launch_arrow_args.cu "launch arrow args: no error, 0 mismatches"
 pass device_const_scalar.cu "device const scalar: no error, 0 mismatches"
 pass half2_cmp.cu "half2 cmp: no error, 0 mismatches"
 pass device_forms.cu "device forms: no error, 0 mismatches"
+pass member_ref.cu "member ref: no error, 0 mismatches"
 pass cub_device_int.cu "cub device int: no error, 0 mismatches"
 # A shared library with device-wide CUB (a Python extension, say): the archive has to be position-independent.
 for b in pathb gcc; do
