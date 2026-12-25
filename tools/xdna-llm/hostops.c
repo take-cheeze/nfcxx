@@ -19,16 +19,22 @@ static inline uint16_t bf16(float f) {
   return (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
 }
 
-#define HD 128  // PLaMo 3's head size (attn_rows checks it)
+#ifndef HD
+#define HD 128  // the head size (attn_rows checks it); a build a size
+#endif
 static inline float vexpf(float x);
 
-// y = rope(x * rms(x)^-1 * gain); cs: cos [HD] then the signed sin [HD] (-sin for the first half)
+// y = rope(x * rms(x)^-1 * gain), without the norm if gain is 0; cs: cos [HD] then the signed sin [HD] (-sin for the first half)
 static void norm_rope(const float *x, const float *gain, const float *cs, float *y) {
-  float ss = 0.0f;
-  for (int d = 0; d < HD; d++) ss += x[d] * x[d];
-  float r = 1.0f / sqrtf(ss / HD + 1e-6f);
   float t[HD];
-  for (int d = 0; d < HD; d++) t[d] = x[d] * r * gain[d];
+  if (gain) {
+    float ss = 0.0f;
+    for (int d = 0; d < HD; d++) ss += x[d] * x[d];
+    float r = 1.0f / sqrtf(ss / HD + 1e-6f);
+    for (int d = 0; d < HD; d++) t[d] = x[d] * r * gain[d];
+  } else {
+    memcpy(t, x, sizeof t);
+  }
   for (int d = 0; d < HD / 2; d++) y[d] = t[d] * cs[d] + t[d + HD / 2] * cs[HD + d];
   for (int d = HD / 2; d < HD; d++) y[d] = t[d] * cs[d] + t[d - HD / 2] * cs[HD + d];
 }

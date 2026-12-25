@@ -16,30 +16,6 @@ bool oldCommand(const Str &c) {
                           "nix-env", "nix-channel"};
   return all.count(c);
 }
-// Settings are options of all old commands: "--NAME VALUE", or "--NAME" and "--no-NAME". Those that change nothing here are taken in silence,
-// as in a nix.conf.
-static bool settingFlag(const Str &a, const std::function<Str(const Str &)> &val) {
-  static const StrSet values{"timeout", "max-silent-time", "max-build-log-size", "system-features", "sandbox-paths", "extra-platforms", "netrc-file",
-                             "access-tokens", "flake-registry", "max-substitution-jobs", "http-connections", "connect-timeout", "download-attempts",
-                             "stalled-download-timeout", "log-lines", "min-free", "max-free", "build-dir", "nix-path", "allowed-uris", "trusted-users",
-                             "allowed-users", "build-users-group", "narinfo-cache-negative-ttl", "narinfo-cache-positive-ttl", "tarball-ttl",
-                             "post-build-hook", "pre-build-hook", "max-call-depth", "user-agent-suffix", "ssl-cert-file"};
-  static const StrSet flags{"keep-derivations", "keep-outputs", "keep-env-derivations", "substitute", "require-sigs", "warn-dirty", "accept-flake-config",
-                            "allow-import-from-derivation", "pure-eval", "auto-optimise-store", "use-registries", "builders-use-substitutes",
-                            "keep-build-log", "compress-build-log", "eval-cache", "http2", "fsync-metadata", "use-sqlite-wal", "keep-going", "keep-failed",
-                            "fallback", "always-allow-substitutes", "trace-verbose", "trace-function-calls", "sandbox-fallback", "use-cgroups"};
-  if (!startsWith(a, "--")) return false;
-  const Str n = a.substr(2);
-  if (n == "sandbox") return true;
-  if (n == "no-sandbox") return warnMsg("'--no-sandbox' is ignored: nfcxx nix builds in a sandbox only"), true;
-  if (n == "restrict-eval") throw Error("'--restrict-eval' is not supported by nfcxx nix");
-  if (n == "no-restrict-eval") return true;
-  if (values.count(startsWith(n, "extra-") && !values.count(n) ? n.substr(6) : n)) return conf.set(n, val(a)), true;
-  if (n == "log-format") return val(a), true;
-  if (flags.count(n)) return conf.set(n, "true"), true;
-  if (startsWith(n, "no-") && flags.count(n.substr(3))) return conf.set(n.substr(3), "false"), true;
-  return n == "readonly-mode";
-}
 bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str &)> &val) {
   if (a.size() > 2 && startsWith(a, "-j")) return conf.set("max-jobs", a.substr(2)), true;
   if (command == "nix-store" && nixStoreFlag(a, val)) return true;
@@ -59,13 +35,12 @@ bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str
     if (is("--check")) return O.check = true;
     if (is("--add-drv-link", "--indirect")) return true;   // nothing in stock Nix either
     if (is("--drv-link")) return val(a), true;
-    if (is("--run-env")) throw Error("'nix-build --run-env' is 'nix-shell'");
     if (is("--no-build-output", "-Q")) return true;   // no build output is shown without -L
   }
   if (build || inst || gc)
     if (is("--dry-run")) return O.dryRun = true;
   if (build || inst) {
-    if (is("--repair")) return O.repair = true;
+    if (is("--repair")) return repairWanted = true;
     if (is("--impure", "--pure-eval")) return O.pure = a == "--pure-eval", true;
     if (is("--arg-from-file", "--arg-from-stdin")) return false;
   }
@@ -115,7 +90,8 @@ bool oldFlag(const Str &command, const Str &a, const std::function<Str(const Str
     if (is("--show-progress")) return warnMsg("'--show-progress' is not implemented"), true;
   }
   if (commonFlag(a)) return false;
-  if (settingFlag(a, val)) return true;
+  if (is("--readonly-mode")) return true;
+  if (conf.flag(a, val)) return true;
   throw Error("unrecognised flag '" + a + "' of " + command);
 }
 
@@ -126,10 +102,8 @@ Str quotedNix(const Str &s) {
 }
 Str urlFolder(const Str &url) { return "(builtins.findFile [ { prefix = \"x\"; path = " + quotedNix(url) + "; } ] \"x\")"; }
 void setSearchPath(const Strs &include) {
-  Str path = getEnv("NIX_PATH");
-  Strs l = include;
-  l.push_back(path.empty() ? channelsProfile + ":nixpkgs=flake:nixpkgs" : path);   // nix-channel's, or the registry's
-  setenv("NIX_PATH", joinStr(":", l).c_str(), 1);
+  if (!conf.nixPath || conf.nixPath->empty()) conf.nixPath = splitSearchPath(channelsProfile + ":nixpkgs=flake:nixpkgs");   // nix-channel's, or the registry's
+  conf.include = include;
 }
 
 Value *AutoArgs::call(Value *v) {
@@ -152,7 +126,7 @@ Value *AutoArgs::call(Value *v) {
   for (auto &x : f->formals)
     if (!x.def && !args->find(x.name)) throw Error("cannot evaluate a function that has an argument without a value ('" + symName(x.name) +
         "'): use '--arg' or '--argstr'");
-  auto *a = new Value, *r = new Value;
+  auto *a = newValue(), *r = newValue();
   b.into(*a);
   callFn(*v, *a, *r);
   return call(r);
@@ -278,9 +252,6 @@ int buildAll(const std::vector<Found> &found) {
     if (!store.readDrv(f.drv).outputs.count(f.output)) throw Error("derivation '" + f.drv + "' does not have an output '" + f.output + "'");
     want.insert(f.drv + "!" + f.output);
   }
-  if (O.repair && !O.dryRun)
-    for (auto &f : found)
-      if (auto p = store.outputPath(f.drv, f.output); p && store.valid(*p)) repairPath(*p);
   realise(want, {O.dryRun, O.check});
   if (O.dryRun) return 0;
   std::map<Str, size_t> number;   // outputs of one derivation share it
@@ -316,7 +287,7 @@ int parseOnly(const Strs &pos) {
   return 0;
 }
 Value *fromArg(const Str &p) {
-  auto *v = new Value;
+  auto *v = newValue();
   if (O.exprs && p != "-") evalText(p, absPath("."), *v);
   else evalSource(p, *v);
   return v;

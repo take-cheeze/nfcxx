@@ -305,6 +305,8 @@ module MrbcRb
   # * `for (a, b), c in x`: the fork's grammar takes the list of targets whose first one is parenthesized, Prism reads the
   #   parentheses as the start of an expression (a syntax error). Parentheses around the whole list are the same list.
   NIL_BLOCK_NAME = '__nil_block__'
+  # the name of the rest that `|a,|` stands for (parameters)
+  IMPLICIT_REST_NAME = :','
 
   # ENTER holds 31 keyword parameters. A `def` with more (Stripe's generated request classes) is rewritten to take `**` and assign
   # each local from it, in order (a default may read an earlier one), with CRuby's missing and unknown keyword errors. Only the
@@ -435,7 +437,7 @@ module MrbcRb
   end
 
   # One file of a multi-file program: its name and its top-level statements.
-  Unit = Struct.new(:filename, :stmts)
+  Unit = Struct.new(:filename, :stmts, :frozen)
 
   NON_TOKENS = %i[COMMENT NEWLINE IGNORED_NEWLINE EOF EMBDOC_BEGIN EMBDOC_LINE EMBDOC_END].freeze
 
@@ -444,7 +446,8 @@ module MrbcRb
   # under its own name in the debug section, and the statements are stamped with the file's own line numbers. Rules (checked
   # against `mrbc -g -v`):
   # * The frozen_string_literal comment counts only in the comments before the first token of the whole program, and its
-  #   state holds for every file (the parser's flag is read by codegen at the end).
+  #   state holds for every file (the parser's flag is read by codegen at the end). With the option mruby41 each file has its
+  #   own, as CRuby reads it.
   # * A file ends where the lexer reads the newline after its last token: it reaches the end of the file, the parser switches
   #   to the next file (line 0) and the nodes reduced with that lookahead (a node that is not complete in its last token:
   #   a variable, a string, a call without parentheses, an assignment, an operator ...) have line 0 and the previous file's
@@ -491,11 +494,13 @@ module MrbcRb
 
       stmts = language_additions(result.value, source).statements.body
       locals |= result.value.locals
-      unless token_seen
+      if options[:mruby41]
+        frozen = frozen_magic_comment?(source)
+      elsif !token_seen
         frozen = frozen_magic_comment?(source, frozen)
         token_seen = tokens?(source)
       end
-      units << Unit.new(filename, stmts)
+      units << Unit.new(filename, stmts, frozen)
       offset = 0
       next if i == files.size - 1
 
@@ -511,7 +516,7 @@ module MrbcRb
     raise Unsupported, 'no statements' if units.all? { |u| u.stmts.empty? }
 
     units.reject! { |u| u.stmts.empty? } # a file without code never switches the file
-    compiler = Compiler.new(units.first.filename, frozen_strings: frozen)
+    compiler = Compiler.new(units.first.filename, frozen_strings: options[:mruby41] ? units.first.frozen : frozen)
     compiler.compile_units(units, locals, zero)
     compiler.result
   end
@@ -838,8 +843,13 @@ module MrbcRb
       @nregs = 0
       @sp = 0 # the register stack pointer: the first free register; see #call
       @pool = []
+      @pool_at = {} # an entry's index in @pool (no entry is in it twice), and a symbol's in @syms
+      @sym_at = {}
       @syms = []
       @children = [] # child ireps of class and module bodies, in the order EXEC refers to them
+      @open_jumps = {} # operand position => opcode of the forward jumps not patched yet (--mruby41)
+      @relay_from = 0 # the start of the protected region that is emitted: a jump from before it cannot land in it
+      @relays = {} # operand position => that of the jump it goes through (#relay_jumps)
       @labels = [] # pcs that a jump lands on: the peepholes do not work across them (no_peephole in codegen.c)
       @last = nil # [name, operands, start] of the last instruction, for the RETURN peephole
       @loops = [] # the enclosing while/until loops of this scope, innermost last
@@ -888,6 +898,7 @@ module MrbcRb
     # skips an empty range and a file named like the previous one).
     def switch_file(unit)
       @unit_name = unit.filename
+      @frozen_strings = unit.frozen if MrbcRb.options[:mruby41]
       switch_to(unit.filename)
     end
 
@@ -905,8 +916,9 @@ module MrbcRb
       return if @segments.last && @segments.last[0] == @segment_name
 
       # mrb_debug_info_append_file copies the lines of its range when it is called: a later rewrite of that code (a folded
-      # load) is not seen by the record.
-      @segments << [@segment_name, @segment_start, @code.size, @lines[@segment_start...@code.size]]
+      # load) is not seen by the record. (Copied one by one: a slice shares the whole array, so each file of a large program would keep
+      # a copy of all the lines before it.)
+      @segments << [@segment_name, @segment_start, @code.size, (@segment_start...@code.size).map { |pc| @lines[pc] }]
     end
 
     # A child irep for a class or module body (scope_body in codegen.c): its own locals, registers, code and tables. It
@@ -939,8 +951,9 @@ module MrbcRb
     def compile_method(node)
       params = node.parameters
       @in_method = true
-      # (extended: it has one where the body uses the block, or a temporary takes the register the super reads: `def f = "a" + super`)
-      no_slot = params.nil? && node.equal_loc && node.lparen_loc.nil? && !(extended? && reads_block?(node.body))
+      # (extended: it has one where the body uses the block, or a temporary takes the register the super reads: `def f = "a" + super`; its
+      # local variables have no place without it either)
+      no_slot = params.nil? && node.equal_loc && node.lparen_loc.nil? && !(extended? && (!node.locals.empty? || reads_block?(node.body)))
       @enter_label = !no_slot # the fork marks a label after ENTER of a method (see merge_strings)
       if no_slot
         # `def f = expr` has no hidden block slot (verified with mrbc -v: nlocals is 1, unlike `def f() = expr`).
@@ -1403,6 +1416,7 @@ module MrbcRb
 
     def statement(node, last:)
       node = unparen(node)
+      relay_jumps
       if node.location.start_line != node.location.end_line && !MULTILINE_OK.include?(node.class) && !block_statement?(node)
         raise Unsupported, "multi-line statement #{node.class.name.split('::').last}" unless MULTILINE_STATEMENTS.include?(node.class)
 
@@ -2299,12 +2313,42 @@ module MrbcRb
       position = @code.size
       short(0)
       record_lines(@code.size - start)
+      @open_jumps[position] = name if extended?
       position
+    end
+
+    # Code between a jump and its target of more than a jump's 16 bits (aws-sdk-s3's endpoint rules, one method of nested ifs) is a
+    # jump that mrbc refuses. With --mruby41 the open jumps that are far behind go on through a jump placed here, before a statement: a
+    # JMP over them, then one jump for each, which gets the target when the first one is patched.
+    RELAY_AT = 20_000
+    def relay_jumps(limit = RELAY_AT)
+      @open_jumps.reject! { |position, _| position >= @code.size } if @open_jumps.any? # (code that was taken back)
+      return if @open_jumps.none? { |position, _| position >= @relay_from && @code.size - position >= limit }
+
+      far = @open_jumps.select { |position, _| position >= @relay_from && @code.size - position >= RELAY_AT / 4 }
+      over = emit_jump(:JMP)
+      far.each do |position, name|
+        patch_jump(position, @code.size)
+        @relays[position] = emit_jump(name == :JMPUW ? :JMPUW : :JMP)
+      end
+      patch_jump(over, @code.size)
+    end
+
+    # The code of a protected region: the jumps from before it are relayed at its start, if they are not near
+    def protected_code
+      relay_jumps(RELAY_AT / 4)
+      before = @relay_from
+      @relay_from = @code.size
+      yield
+    ensure
+      @relay_from = before
     end
 
     # The operand is a signed 16-bit offset from the end of the jump (the pc after its last byte), as mrbc stores it;
     # `mrbc -v` prints the absolute target instead.
     def patch_jump(position, target)
+      position = @relays.delete(position) while @relays.key?(position)
+      @open_jumps.delete(position)
       offset = target - (position + 2)
       raise Unsupported, 'jump beyond 16 bits' unless offset.between?(-0x8000, 0x7fff)
 
@@ -3655,9 +3699,7 @@ module MrbcRb
 
     # Symbols are numbered in order of first use, as the fork's new_sym does.
     def sym_index(name)
-      index = @syms.index(name) || (@syms << name).size - 1
-
-      index
+      @sym_at[name] ||= (@syms << name).size - 1
     end
 
     # The fork's gen_return: a MOVE or a constant load right before RETURN is folded into the return.
@@ -3736,7 +3778,7 @@ module MrbcRb
         else
           raise Unsupported, 'multibyte character literal' if node.opening == '?' && !node.content.ascii_only? # the fork's lexer reads one byte
 
-          emit(@frozen_strings ? :FSTRING : :STRING, dst, pool_index([:str, node.unescaped.b]))
+          long_literal?(node.unescaped) ? long_literal_into(node.unescaped, dst) : emit(@frozen_strings ? :FSTRING : :STRING, dst, pool_index([:str, node.unescaped.b]))
         end
       when Prism::SymbolNode then emit(:LOADSYM, dst, sym_index(node.unescaped.to_sym))
       when Prism::ConstantReadNode then emit(:GETCONST, dst, sym_index(node.name))
@@ -4169,11 +4211,12 @@ module MrbcRb
       @line_moved = true if heredoc && @line != line
       @line = @zero_nodes&.key?(node) ? 0 : line
       if @frozen_strings && parts.all? { |kind, _| kind == :lit }
-        return emit(:FSTRING, dst, pool_index([:str, parts.map(&:last).join.b]))
+        text = parts.map(&:last).join
+        return long_literal?(text) ? long_literal_into(text, dst) : emit(:FSTRING, dst, pool_index([:str, text.b]))
       end
 
       # A single literal is a plain string load, folded into a local like any other (gen_move).
-      return emit(:STRING, dst, pool_index([:str, parts[0][1]])) if parts.size == 1
+      return emit(:STRING, dst, pool_index([:str, parts[0][1]])) if parts.size == 1 && !long_literal?(parts[0][1])
 
       saved = @in_heredoc
       @in_heredoc = heredoc
@@ -4184,7 +4227,18 @@ module MrbcRb
       end
     end
 
+    # A literal that a pool entry's 16-bit length cannot hold (mrbc refuses the program): the --mruby41 mode builds it from
+    # pieces, so it is not frozen under `# frozen_string_literal: true`.
+    POOL_STRING_MAX = 0xffff
+
+    def long_literal?(text) = MrbcRb.options[:mruby41] && text.bytesize > POOL_STRING_MAX
+
+    def long_literal_into(text, dst)
+      built_into(dst) { |base| dstr_at([[:lit, text]], base) }
+    end
+
     def dstr_at(parts, base)
+      parts = parts.flat_map { |kind, v| kind == :lit && long_literal?(v) ? v.b.scan(/.{1,#{POOL_STRING_MAX}}/mn).map { |piece| [:lit, piece] } : [[kind, v]] }
       parts.each_with_index do |(kind, v), i|
         reg = i.zero? ? base : base + 1
         if kind == :lit
@@ -4241,12 +4295,15 @@ module MrbcRb
 
       coll = unparen(node.collection)
       raise Unsupported, 'for over a non-operand' unless operand?(coll)
-      raise Unsupported, 'multi-line for header' if node.collection.location.end_line != node.location.start_line || var.location.start_line != node.location.start_line
+      # (an Array literal may take more lines: a %w list has the line of its end, `[...]` the lines of its elements, and the call of each and
+      # the block's start the line where it ends)
+      raise Unsupported, 'multi-line for header' if (coll.is_a?(Prism::ArrayNode) ? coll.location.start_line : coll.location.end_line) != node.location.start_line || var.location.start_line != node.location.start_line
 
       for_check_body(node.statements)
       t = temp
-      @line = node.location.start_line
+      @line = coll.is_a?(Prism::ArrayNode) && coll.opening_loc&.slice&.start_with?('%') ? coll.location.end_line : node.location.start_line
       operand_into(coll, t)
+      @line = coll.location.end_line
       child = Compiler.new(@filename, frozen_strings: @frozen_strings)
       child.instance_variable_set(:@zero_end, @zero_nodes&.key?(node))
       @children << child.send(:compile_for, node, self)
@@ -4302,7 +4359,7 @@ module MrbcRb
       set_locals([])
       @sp += 1 # the block parameter
       @nregs = [@nregs, @sp].max
-      @line = node.location.start_line
+      @line = node.collection.location.end_line
       emit(:ENTER, 0x40000)
       var = for_normalize(node.index)
       FOR_DEPTH.call(node.statements, 0) if node.statements
@@ -4789,9 +4846,7 @@ module MrbcRb
 
     # Pool entries are deduplicated in order of first use, as the fork's new_lit_int does.
     def pool_index(i)
-      index = @pool.index(i) || (@pool << i).size - 1
-
-      index
+      @pool_at[i] ||= (@pool << i).size - 1
     end
 
     def local_register(name)
@@ -4876,7 +4931,10 @@ module MrbcRb
       posts = params ? params.posts : []
       keywords = params ? params.keywords : []
       rest = params&.rest
-      rest = nil if rest.is_a?(Prism::ImplicitRestNode) # `|a,|` adds nothing
+      # `|a,|`: an anonymous rest, so that the block takes an Array apart (CRuby's); its name says that it is no parameter
+      # (arity and parameters leave it out). mruby's own compiler adds nothing, and so does the emitter's mruby mode
+      implicit_rest = rest.is_a?(Prism::ImplicitRestNode)
+      rest = nil if implicit_rest
       keyword_rest = params&.keyword_rest
       # `**nil`: an unnamed `**` that must be empty (a KEYEND with no named keyword: ArgumentError for one given)
       nokey = extended? && keyword_rest.is_a?(Prism::NoKeywordsParameterNode)
@@ -4891,6 +4949,7 @@ module MrbcRb
       raise Unsupported, 'too many parameters' if [requireds, optionals, posts, keywords].any? { |l| l.size > 0x1f } || numbered > 0x1f
 
       rest_name = forwarding ? :* : (rest && (rest.name || :*))
+      rest_name = IMPLICIT_REST_NAME if implicit_rest && extended?
       kwrest_name = forwarding || nokey ? :** : (keyword_rest && (keyword_rest.name || :**))
       nil_block = block.is_a?(Prism::BlockParameterNode) && block.name == NIL_BLOCK_NAME.to_sym
       block_name = forwarding ? :& : (block && !nil_block ? (block.name || :&) : nil)
@@ -5549,8 +5608,17 @@ module MrbcRb
       negative = top && node.location.slice.start_with?('-')
       reach(a + 1)
       if node.is_a?(Prism::RationalNode)
-        numeric_literal_at(node, a + 1)
         argc = 1
+        # `0.1r` is 1/10 exactly, not the Rational of a Float as the fork's (CRuby programs: --mruby41)
+        whole = node.numerator.abs
+        if extended? && node.denominator != 1 && whole <= INT32_MAX && node.denominator <= INT32_MAX
+          load_int(whole, a + 1)
+          reach(a + 2)
+          load_int(node.denominator, a + 2)
+          argc = 2
+        else
+          numeric_literal_at(node, a + 1)
+        end
         name = :Rational
       else
         emit(:LOADI_0, a + 1)
@@ -5750,9 +5818,12 @@ module MrbcRb
     # The handler covers the body and its target is the end of the body.
     def ensure_region(r, val, ensure_stmts)
       entry = new_catch
-      from = @code.size
-      yield
-      to = @code.size
+      from = to = nil
+      protected_code do
+        from = @code.size
+        yield
+        to = @code.size
+      end
       @sp = val ? r + 1 : r
       push_sp
       idx = @sp
@@ -5769,15 +5840,19 @@ module MrbcRb
     # r, then each clause tests its classes with RESCUE and JMPIF (StandardError when there are none), assigns the
     # exception to its variable and runs its body; no clause matching re-raises with RAISEIF.
     def rescue_region(r, stmts, clauses, else_stmts, else_line, val)
-      region = Region.new(:begin, @code.size, @loops.size)
-      @labels << region.pc0
-      @regions << region
+      region = nil
       entry = new_catch
-      from = @code.size
-      @sp = r
-      branch(stmts, r, need: true)
-      region.type = :rescue
-      to = @code.size
+      from = to = nil
+      protected_code do
+        region = Region.new(:begin, @code.size, @loops.size)
+        @labels << region.pc0
+        @regions << region
+        from = @code.size
+        @sp = r
+        branch(stmts, r, need: true)
+        region.type = :rescue
+        to = @code.size
+      end
       noexc = emit_jump(:JMP)
       @catches[entry] = [0, from, to, @code.size]
       exend = []
@@ -6175,6 +6250,8 @@ module MrbcRb
         when :float
           [5].pack('C') + value # IREP_TT_FLOAT: the double, little endian
         when :str
+          raise Unsupported, "string literal of #{value.bytesize} bytes" if value.bytesize > POOL_STRING_MAX
+
           # A string: tag 0, its length, its bytes and a NUL (dump.c's default case).
           [0].pack('C') + [value.bytesize].pack('n') + value + "\0".b
         else raise Error, "unknown pool entry: #{entry.inspect}"
@@ -7095,20 +7172,24 @@ module MrbcRb
         used |= 2 if ops[1] == b2
       end
       joined = @pool[b1][1] + @pool[b2][1]
-      off = @pool.index([:str, joined])
+      entry = [:str, joined]
+      off = @pool_at[entry]
       if off.nil?
         case used
         when 0, 2
           off = b1
-          @pool[b1] = [:str, joined]
-          @pool.pop if b1 != b2 && used.zero? && b2 + 1 == @pool.size
+          @pool_at.delete(@pool[b1])
+          @pool[b1] = entry
+          @pool_at.delete(@pool.pop) if b1 != b2 && used.zero? && b2 + 1 == @pool.size
         when 1
           off = b2
-          @pool[b2] = [:str, joined]
+          @pool_at.delete(@pool[b2])
+          @pool[b2] = entry
         else
-          @pool << [:str, joined]
+          @pool << entry
           off = @pool.size - 1
         end
+        @pool_at[entry] = off
       end
       @code.slice!(first[2]..)
       @lines.slice!(first[2]..)

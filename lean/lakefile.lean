@@ -22,5 +22,11 @@ lean_exe lean_pathb where
 lean_lib Autograd where
   roots := #[`Autograd]
 
+lean_lib Arith where
+  roots := #[`Arith]
+
 lean_exe onnx_autograd where
   root := `AutogradMain
+
+lean_exe proved_arith where
+  root := `ArithMain

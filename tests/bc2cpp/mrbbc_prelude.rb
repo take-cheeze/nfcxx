@@ -4,31 +4,52 @@
 # The closed world prelude's stand-ins for core methods (tests/mrbbc/runtime/closed_world_prelude.rb): each program of
 # tests/mrbbc/prelude compiled after the prelude prints what CRuby prints without it, in two layouts, with default and stress GC.
 #
-#   bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb
+#   bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb [NAME...]
+#
+# With names, only those programs. MRBBC_PRELUDE_JOBS: how many run at a time (the processors' number by default).
+require 'etc'
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 
-root = File.expand_path('../..', __dir__)
-prelude = File.join(root, 'tests/mrbbc/runtime/closed_world_prelude.rb')
-checks = 0
-Dir.mktmpdir('mrbbc-prelude') do |dir|
-  Dir[File.join(root, 'tests/mrbbc/prelude/*.rb')].sort.each do |program|
-    name = File.basename(program, '.rb')
-    # (without Bundler, whose own thread variables a program run under it sees)
-    expected, err, st = Open3.capture3({ 'RUBYOPT' => nil, 'RUBYLIB' => nil }, RbConfig.ruby, '--disable-gems', program)
-    raise "reference #{name}: #{err}" unless st.success?
+ROOT = File.expand_path('../..', __dir__)
+PRELUDE = File.join(ROOT, 'tests/mrbbc/runtime/closed_world_prelude.rb')
 
-    %w[8 4].each do |value|
-      exe = ScriptWorldMrbbcBuild.build(sources: [prelude, program], output: File.join(dir, "#{name}-#{value}"), value: value)
-      [nil, '1'].each do |threshold|
-        out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
-        raise "#{name} layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless
-          st.success? && err.empty? && out == expected
-        checks += 1
-      end
-    end
-  end
+# The number of checks of a program, or an exception that says what differs
+def check(program, dir)
+  name = File.basename(program, '.rb')
+  # (without Bundler, whose own thread variables a program run under it sees)
+  expected, err, st = Open3.capture3({ 'RUBYOPT' => nil, 'RUBYLIB' => nil }, RbConfig.ruby, '--disable-gems', program)
+  raise "reference #{name}: #{err}" unless st.success?
+
+  # `# with: FILE`: another source of the runtime's directory after the prelude
+  with = File.read(program).scan(/^# with: (\S+)$/).flatten.map { |file| File.join(File.dirname(PRELUDE), file) }
+  %w[8 4].product([nil, '1']).each do |value, threshold|
+    exe = File.join(dir, "#{name}-#{value}")
+    ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value) unless File.exist?(exe)
+    out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
+    raise "layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected
+  end.size
 end
+
+programs = Dir[File.join(ROOT, 'tests/mrbbc/prelude/*.rb')].sort
+programs.select! { |f| ARGV.include?(File.basename(f, '.rb')) } unless ARGV.empty?
+abort 'no such program' if programs.empty?
+checks = 0
+failed = []
+Dir.mktmpdir('mrbbc-prelude') do |dir|
+  # the first alone: it builds the runtime's objects that the others share
+  queue = programs.drop(1)
+  run = lambda do |program|
+    checks += check(program, dir)
+  rescue StandardError, SystemExit => e # (a failed build aborts)
+    failed << File.basename(program, '.rb')
+    warn "FAIL #{failed.last}: #{e.message}"
+  end
+  run.call(programs.first)
+  jobs = Integer(ENV.fetch('MRBBC_PRELUDE_JOBS', Etc.nprocessors))
+  Array.new(jobs) { Thread.new { while (program = queue.shift) do run.call(program) end } }.each(&:join)
+end
+abort "closed world prelude: #{failed.sort.join(', ')} failed" unless failed.empty?
 puts "closed world prelude: #{checks} checks passed (2 layouts, default/stress GC)"

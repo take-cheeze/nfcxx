@@ -87,6 +87,29 @@ Dir.mktmpdir("pathb-ssa-build-test") do |dir|
   end
 end
 
+# arm64: the type of a narrow parameter is in the IL, for the function to extend it (AAPCS64: its caller need not).
+narrow_src = <<~IR
+  (ir-module "n.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+  (function "narrow"
+    (ret int)
+    (params (param %0 "a" signed_char) (param %1 "b" unsigned_short) (param %2 "c" bool) (param %3 "d" int))
+    (return %3))
+IR
+Dir.mktmpdir("pathb-ssa-build-test") do |dir|
+  ir = File.join(dir, "n.ir")
+  il = File.join(dir, "n.ssa")
+  File.write(ir, narrow_src)
+  before = ENV.fetch("PATHB_QBE_TARGET", nil)
+  ENV["PATHB_QBE_TARGET"] = "arm64"
+  _, err, st = run_driver("--il=#{il}", "--il-only", "-o", File.join(dir, "n.s"), ir)
+  ENV["PATHB_QBE_TARGET"] = before
+  if st.success? && File.read(il).include?("$narrow(sb %p0, uh %p1, ub %p2, w %p3)")
+    puts "ok   arm64: narrow parameters have their types in the IL"
+  else
+    failures << "arm64 narrow parameters: status #{st.exitstatus}, #{err.lines.first}#{File.exist?(il) ? File.read(il)[/^.*narrow.*$/] : ""}"
+  end
+end
+
 # 3. Usage error.
 _, _, st = run_driver
 if st.exitstatus == 2

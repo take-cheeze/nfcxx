@@ -30,7 +30,7 @@
 # reason on stderr). Not covered: --emit-c on the plain path (EDG's front end cpfe is not built in the sandbox), an explicit
 # --backend=pathb with a failing file, options outside the list below (-M, --cosmo, --target, --freestanding, -m*, ...),
 # -fsanitize other than address, CUDA and cpp2 inputs. The port assumes every step succeeds except the failures the facts
-# give. The environment has no NFCXX_* variables and build/qbe/qbe exists (run.sh's sandbox).
+# give. The environment has no NFCXX_* variables (run.sh's sandbox).
 #
 # FACTS (--facts=FILE): SRC lines and the other "key value" lines are read; the others are ignored.
 #   SRC PATH MODULE(0|1) DECL(- if none) IMPORTS(- or a comma list) RC MESSAGE(- if none)   tab-separated

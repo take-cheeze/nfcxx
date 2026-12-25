@@ -16,6 +16,8 @@
 //   run_compiled(id, tensors, n)     n (an extra last input, int64 or float) runs of the whole program in one call, the recurrent
 //                                    state looped back on the DSP after each: the non-state outputs come back with a leading
 //                                    dimension n, the state outputs empty (capabilities "run_iterations": the most n)
+//   unload(id)                       close one program, or all of them without an id. A skel built before tg_graph_close freed
+//                                    its memory gives it back only when the last program is closed
 //   run_compiled("a+b+...", tensors) a chain: runs a, then b, ... in one request. Each program gets the request's inputs, except
 //                                    that input 0 is the previous program's output 0 (so the programs must agree on that
 //                                    tensor's dtype and size). Returns the last program's outputs and every program's profile
@@ -37,6 +39,7 @@
 #include "remote_transport.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <csignal>
@@ -49,7 +52,10 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include <sys/socket.h>
 
 #include "remote.h"
 #include "tg_graph.h"
@@ -110,6 +116,28 @@ Program::~Program() {
 fs::path g_cache_dir = "/data/local/tmp/onnx-remote-hexagon";
 int g_threads_override = 0;
 std::map<std::string, std::unique_ptr<Program>> g_programs;
+
+// The kernel frees the DSP process's heap (the weights) when its last program is closed. When the worker dies while a FastRPC call
+// is under way, and libcdsprpc's listener thread always has one, the driver keeps that heap until the DSP restarts: after one
+// killed worker, a second 1.4 GB block no longer fits in the DSP's 32-bit address space until a reboot. Hence the orderly
+// shutdown in main (SIGKILL still leaks).
+void allow_unsigned() {  // before the first open of a DSP process
+  remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
+  remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof(um));
+}
+
+// Close one program, or every one when id is empty; returns how many
+size_t unload(const std::string& id) {
+  size_t n = 0;
+  for (auto it = g_programs.begin(); it != g_programs.end();) {
+    if (!id.empty() && it->first != id) { ++it; continue; }
+    const int rc = tg_graph_close(it->second->handle);
+    if (rc) std::cerr << "closing " << it->first << " failed: " << rc << '\n';
+    it = g_programs.erase(it);
+    ++n;
+  }
+  return n;
+}
 
 uint64_t now_us() {
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -228,6 +256,7 @@ bool load(const std::string& id, const std::vector<uint8_t>& artifact, Response&
   // weights there: when a load fails while others are loaded, evict them (they re-attach from the client's artifact on their
   // next load_compiled) and try once more.
   auto attempt = [&]() -> int {
+    if (g_programs.empty()) allow_unsigned();
     int rc = tg_graph_open(uri.c_str(), &program->handle);
     if (rc) { response.error = "FastRPC open of " + so_name + " failed: " + std::to_string(rc); return rc; }
     if (g_rpc_qos != RPC_DISABLE_QOS) {
@@ -242,12 +271,21 @@ bool load(const std::string& id, const std::vector<uint8_t>& artifact, Response&
       if (rc) { tg_graph_close(program->handle); response.error = "weight upload failed: " + std::to_string(rc); return rc; }
       if (bn == 0) break;
     }
-    return 0;
+    // a run of no calls: takes the buffers and starts the threads, so that a DSP that has run out of either says so here
+    uint64 t = 0;
+    const int threads = g_threads_override > 0 ? g_threads_override : program->threads;
+    rc = tg_graph_run(program->handle, 1, 0, threads, 0, nullptr, 0, nullptr, 0, &t, 1);
+    if (rc) {
+      tg_graph_close(program->handle);
+      response.error = id + " does not start on the DSP: " + std::to_string(rc) + ", with " + std::to_string(g_programs.size()) +
+                       " other programs loaded (out of memory or threads?)";
+    }
+    return rc;
   };
   int rc = attempt();
   if (rc && !g_programs.empty()) {
-    for (auto& entry : g_programs) tg_graph_close(entry.second->handle);
-    g_programs.clear();
+    std::cerr << response.error << "; unloading the others and trying again\n";
+    unload("");
     rc = attempt();
   }
   if (rc) return false;
@@ -314,14 +352,21 @@ Response execute(const Request& request) {
     response.manifest =
         "{\"schema_version\":1,\"protocol\":\"" ONNX_REMOTE_PROTOCOL "\",\"protocol_version\":" ONNX_REMOTE_PROTOCOL_VERSION_STR ","
         "\"runner_id\":\"hexagon-v65-runner\",\"ready\":true,"
-        "\"graph_execution\":false,\"supported_ops\":[\"load_compiled\",\"run_compiled\"],"
+        "\"graph_execution\":false,\"supported_ops\":[\"load_compiled\",\"run_compiled\",\"unload\"],"
         "\"supported_dtypes\":[\"FLOAT\",\"UINT8\"],\"profiling\":true,"
         "\"artifact\":{\"format\":\"tghx-v65\",\"formats\":[\"tghx-v65\",\"tghx-v68\",\"tghx-v69\",\"tghx-v73\",\"tghx-v75\"],"
         "\"abi\":\"tg_graph-idl-1\"},\"run_iterations\":" + std::to_string(kMaxIterations) + "}";
     return response;
   }
+  if (request.op == "unload") {
+    const size_t n = unload(request.artifact_id);
+    response.ok = true;
+    response.artifact_id = request.artifact_id;
+    response.manifest = "{\"schema_version\":1,\"unloaded\":" + std::to_string(n) + "}";
+    return response;
+  }
   if (request.op != "load_compiled" && request.op != "run_compiled") {
-    response.error = "hexagon runner accepts capabilities/load_compiled/run_compiled";
+    response.error = "hexagon runner accepts capabilities/load_compiled/run_compiled/unload";
     return response;
   }
   if (!request.artifact.empty() || request.op == "load_compiled") {
@@ -501,9 +546,14 @@ int main(int argc, char** argv) {
   std::string path = g_cache_dir.string();
   if (const char* old = std::getenv("ADSP_LIBRARY_PATH")) path += std::string(";") + old;
   setenv("ADSP_LIBRARY_PATH", path.c_str(), 1);
-  remote_rpc_control_unsigned_module um = {CDSP_DOMAIN_ID, 1};
-  remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof(um));
   std::signal(SIGPIPE, SIG_IGN);
+  // SIGTERM / SIGINT: finish the request under way, unload, exit (see allow_unsigned). They are blocked in every thread, FastRPC's
+  // too, so that none interrupts a FastRPC call, and taken by one thread that wakes the main one through its sockets.
+  sigset_t stop_signals;
+  sigemptyset(&stop_signals);
+  sigaddset(&stop_signals, SIGTERM);
+  sigaddset(&stop_signals, SIGINT);
+  pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
   const int listener = listen_tcp(port);
   if (listener < 0) { std::cerr << "listen failed: " << std::strerror(errno) << '\n'; return 1; }
   std::cerr << "onnx-remote-hexagon-worker listening on " << port << ", cache " << g_cache_dir << '\n';
@@ -512,9 +562,21 @@ int main(int argc, char** argv) {
   // close after one response are served as before. The worker is single-threaded, so it waits at most kKeepAliveMs for the
   // next request on a connection before it goes back to accept() for other clients.
   constexpr int kKeepAliveMs = 2000;
-  for (;;) {
+  static std::atomic<bool> stop{false};
+  static std::atomic<int> connection{-1};
+  std::thread([stop_signals, listener] {
+    int sig = 0;
+    sigwait(&stop_signals, &sig);
+    stop = true;
+    shutdown(listener, SHUT_RDWR);
+    const int fd = connection;
+    if (fd >= 0) shutdown(fd, SHUT_RD);  // (a reply being sent still goes out)
+  }).detach();
+  while (!stop) {
     const int fd = accept_tcp(listener);
     if (fd < 0) continue;
+    connection = fd;
+    if (stop) shutdown(fd, SHUT_RD);
     for (bool first = true;; first = false) {
       if (!first && !wait_readable(fd, kKeepAliveMs)) break;
       Request request;
@@ -529,6 +591,9 @@ int main(int argc, char** argv) {
       if (!response.ok && response.error.empty()) response.error = "hexagon runner failed";
       if (!send_response(fd, response, error) || !response.ok) break;
     }
+    connection = -1;
     close_socket(fd);
   }
+  unload("");
+  return 0;
 }

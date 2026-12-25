@@ -31,7 +31,7 @@ uint32_t m = nfcxx_backtrace_exact(0, 32, pcs);   // the same through _Unwind_Ba
 
 A function that ends in a call can leave its frame to the callee, and then no capture sees it: gcc does this at `-O2`, and
 Path B on x86-64 at every `-O` level (gcc: not at `-O0` and `-O1`). `-fno-optimize-sibling-calls` keeps the callers on both
-backends (`qbe -S`, `scripts/qbe-amd64.patch`); of it and `-foptimize-sibling-calls` the last wins. An inlined function has no
+backends (`pathb-cg -S`); of it and `-foptimize-sibling-calls` the last wins. An inlined function has no
 frame on either backend.
 
 ## Differences from the article

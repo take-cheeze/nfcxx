@@ -85,7 +85,7 @@ class SharedCache:
             _, p, i, cols, block = row
             assert r in block
             seen = [self.cache[c] for c in cols] + [(spec[b][1], spec[b][0], spec[b][2]) for b in block]
-            assert all(v is not None and v[2] == i for v in seen), "a row sees another text's slot or row"
+            assert all(v is not None and v[2] in (i, -1) for v in seen), "a row sees another text's slot or row"
             assert sorted(q for q, _, _ in seen) == list(range(p + 1)), "a row must see one token at each position up to its own"
             if r in want:
                 out[r] = 2 + choose({(q, u) for q, u, _ in seen})
@@ -110,3 +110,20 @@ def test_bulk_decode_gives_each_text_its_tokens_alone(K, lanes, slots, rows):
     assert st["passes"] == model.passes
     if lanes > 1:
         assert st["rows_per_pass"] > 2
+
+
+@pytest.mark.parametrize("lanes,slots,rows", [(1, 255, 8), (32, 1024, 32), (32, 160, 16), (16, 400, 32)])
+def test_bulk_decode_with_a_shared_prompt_start(K, lanes, slots, rows):
+    """The prompts' common start is computed once and seen by every text: same tokens, fewer rows."""
+    rng = random.Random(lanes + slots)
+    start = [rng.randrange(2, 50) for _ in range(6)]
+    prompts = [start + [rng.randrange(2, 50) for _ in range(rng.randrange(1, 24))] for _ in range(20)]
+    order = list(range(len(prompts)))
+    plain, st0 = K.bulk_decode(SharedCache(rows, slots).step, prompts, order, lanes, rows, slots, 25)
+    model = SharedCache(rows, slots)
+    outs, st = K.bulk_decode(model.step, prompts, order, lanes, rows, slots, 25, shared=6)
+    assert outs == plain
+    assert st["passes"] == model.passes
+    assert model.cache[:6] == [(q, start[q], -1) for q in range(6)]  # never freed or overwritten with another text
+    if lanes > 1:
+        assert st["passes"] < st0["passes"]

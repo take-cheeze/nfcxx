@@ -42,8 +42,9 @@ module NfcastRbBuild
   # inputs' times moved)
   def up_to_date?(out = DEFAULT) = NfcxxMrbbc.up_to_date!(out, settings)
 
-  # its compiled tier's assembler, on the hosts it assembles for (nfcast_rb_tier.inc: cc without it)
+  # its compiled tier's code generator, and its assembler on the hosts it assembles for (nfcast_rb_tier.inc: cc without it)
   def build_assembler(cap)
+    PathbCg.path
     cap.call('ruby', File.join(ROOT, 'scripts/qbe-as.rb'), '--quiet') if RUBY_PLATFORM.start_with?('x86_64-linux', 'aarch64-linux')
   end
 

@@ -7,6 +7,7 @@ require 'shellwords'
 require 'tmpdir'
 require_relative 'mrbbc_runtime_cache'
 require_relative 'reference_ruby'
+require_relative '../../../scripts/pathb-cg'
 
 module ScriptWorldMrbbcBuild
   def self.capture(*args, **options)
@@ -18,8 +19,23 @@ module ScriptWorldMrbbcBuild
 
   ROOT = File.expand_path('../../..', __dir__)
 
-  # the QBE and the mrbbc lowerer a build runs (QBE and BC2CPP_MRBBC_LOWER override them)
-  def self.qbe = ENV.fetch('QBE', File.join(ROOT, 'build/qbe/qbe'))
+  # the code generator (tools/pathb-cg, or the one that QBE names)
+  CODEGEN = File.join(ROOT, 'scripts/mrbbc-codegen')
+
+  def self.ensure_codegen
+    system(CODEGEN, '--check') or abort 'no code generator (above)'
+    CODEGEN
+  end
+
+  # what the generator is made of: the script, and tools/pathb-cg's sources (which are built when they changed) or QBE's file
+  def self.codegen_inputs
+    return [CODEGEN, codegen_exe] unless ENV['QBE'].to_s.empty?
+
+    [CODEGEN, File.join(ROOT, 'scripts/pathb-cg.rb'), *PathbCg.sources]
+  end
+
+  # the code generator's executable and the mrbbc lowerer a build runs (QBE and BC2CPP_MRBBC_LOWER override them)
+  def self.codegen_exe = ENV['QBE'].to_s.empty? ? PathbCg::BIN : ENV['QBE']
   def self.lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(ROOT, 'build/mrbbc/mrbbc_lower'))
 
   # The sources of the lowerer (scripts/setup-mrbbc.sh builds them).
@@ -63,7 +79,8 @@ module ScriptWorldMrbbcBuild
 
   # whether SOURCES get it: one of them requires json, one uses it, and none defines a JSON of its own
   def self.json?(sources)
-    texts = sources.map { |path| File.binread(path) }
+    # (a part of a file is PATH#LINES, scripts/mrbbc-split-requires.rb's)
+    texts = sources.map { |path| File.binread(File.file?(path) ? path : path.sub(/#[^#]*\z/, '')) }
     texts.any?(JSON_REQUIRE) && texts.any?(JSON_USE) && texts.none?(JSON_OWN)
   end
 
@@ -92,7 +109,7 @@ module ScriptWorldMrbbcBuild
   end
 
   # inputs: an Array, or nil. When given, the build appends every file it read to it: the Ruby files its Ruby steps loaded
-  # (bc2cpp, pathb-qbe-emit.rb), the runtime's C files, the QBE and lowerer executables and the Onigmo archive
+  # (bc2cpp, pathb-qbe-emit.rb), the runtime's C files, the code generator, the lowerer executable and the Onigmo archive
   # (scripts/setup-mrbbc-scripts.rb writes them into the helper's stamp).
   # ir_output: a path to keep the program's Path B IR at (in OUTPUT's file system), or nil.
   # ir: the program's Path B IR, already lowered (a world image's, scripts/mrbbc-world-image.rb --ir), in place of SOURCES'.
@@ -104,8 +121,7 @@ module ScriptWorldMrbbcBuild
     target = File.basename(output)
     output = File.dirname(output)
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
-    qbe = self.qbe
-    abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
+    codegen = ensure_codegen
     uv = MrbbcRuntimeCache.host_libraries(method(:capture))
     lower = ensure_lower
     onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)
@@ -124,7 +140,7 @@ module ScriptWorldMrbbcBuild
       ruby_env, ruby = self.ruby
       File.binwrite(ssa, capture(ruby_env.merge(record_env), *ruby, *record, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
       asm = File.join(dir, 'program.s')
-      File.binwrite(asm, capture(qbe, ssa))
+      File.binwrite(asm, capture(codegen, ssa))
       runtime = File.join(root, 'tests/mrbbc/runtime')
       exe = File.join(dir, target)
       status_flag = return_status ? ['-DMRBBC_RETURN_STATUS=1'] : []
@@ -160,7 +176,7 @@ module ScriptWorldMrbbcBuild
                       c_dependencies(cc, [*cflags, "-I#{runtime}"],
                                      ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values, 'uv_driver.c'].map { |c| File.join(runtime, c) } +
                                        MrbbcRuntimeCache.host_sources),
-                      [qbe, lower, onig_lib], lower_sources)
+                      codegen_inputs, [lower, onig_lib], lower_sources)
         inputs.concat([JSON_PRELUDE], MrbbcRuntimeCache.includes(JSON_HOST, false)) if json
       end
       File.rename(exe, File.join(output, target))

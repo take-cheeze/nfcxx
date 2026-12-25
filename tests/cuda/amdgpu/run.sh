@@ -33,6 +33,13 @@ else
   echo "build mul2 ($arch): FAIL"; grep -m3 " error" "$out/mul2.log" | sed 's/^/  /'; exit 1
 fi
 
+# The prelude's half operations as LLVM half operations, over all 65536 halves (see tests/cuda/intrinsics).
+if build "$here/../intrinsics/half_native.cu" "$out/half" && "$out/half" > "$out/half.run" 2>&1 && grep -q "no error, 0 mismatches" "$out/half.run"; then
+  echo "run half_native ($arch): ok"
+else
+  echo "run half_native ($arch): FAIL"; grep -m3 " error" "$out/half.log" | sed 's/^/  /'; tail -5 "$out/half.run" 2>/dev/null; fail=1
+fi
+
 # The mutant: the kernel's multiplier is 3, the host's expected value stays 2 * h[i].
 sed 's/b\[i\] = a\[i\] \* 2;/b[i] = a[i] * 3;/' "$here/../mul2.cu" > "$out/mul2_mut.cu"
 if cmp -s "$here/../mul2.cu" "$out/mul2_mut.cu"; then echo "mutant mul2: FAIL (the substitution did not apply)"; exit 1; fi

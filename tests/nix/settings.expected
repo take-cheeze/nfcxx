@@ -1,0 +1,307 @@
+=== settings
+--- eval --option foo-bar 1 --expr 1
+warning: unknown setting 'foo-bar'
+1
+--- eval --expr 1
+warning: unknown setting 'foo-bar'
+error: setting 'max-free' has invalid value 'x'
+exit
+--- eval --max-free 5G --no-keep-outputs --extra-experimental-features ca-derivations --expr 1
+1
+--- eval --foo-bar 1 --expr 1
+error: unrecognised flag '--foo-bar'
+exit
+--- config show max-free
+9223372036854775807
+--- config show max-free --max-free 2K
+2048
+--- eval --abort-on-warn --expr builtins.warn "w" 1
+evaluation warning: w
+error: aborting to reveal stack trace of warning, as abort-on-warn is set
+       at «string»:1:1
+exit
+--- eval --trace-verbose --expr builtins.traceVerbose "w" 1
+trace: w
+1
+--- eval --trace-function-calls --expr (x: x) 1
+function-trace entered «string»:1:1 at T
+function-trace exited «string»:1:1 at T
+1
+--- eval --max-call-depth 20 --expr let f = x: f (x+1); in f 1
+error: stack overflow; max-call-depth exceeded
+       at «string»:1:12
+       (use '--show-trace' to show the full trace)
+exit
+--- eval --impure --eval-system foo-linux --expr builtins.currentSystem
+"foo-linux"
+--- eval --impure --json --nix-path b=/usr --expr builtins.nixPath
+[{"path":"/usr","prefix":"b"}]
+--- eval --impure --json -I c=/tmp --expr builtins.nixPath
+[{"path":"/tmp","prefix":"c"},{"path":"/etc","prefix":"a"}]
+--- eval --impure --json --extra-nix-path b=/usr --expr builtins.nixPath
+[{"path":"/etc","prefix":"a"},{"path":"/usr","prefix":"b"}]
+--- eval --impure --json --expr builtins.nixPath
+[{"path":"/etc","prefix":"d"}]
+--- eval --impure --lint-url-literals warn --expr [http://a.b/c (baseNameOf a/b) /etc]
+warning: URL literals are discouraged. Consider using a string literal "http://a.b/c" instead (lint-url-literals)
+       at «string»:1:2
+[ "http://a.b/c" "b" /etc ]
+--- eval --impure --lint-url-literals fatal --expr [http://a.b/c (baseNameOf a/b) /etc]
+error: URL literals are disallowed. Consider using a string literal "http://a.b/c" instead (lint-url-literals)
+       at «string»:1:2
+exit
+--- eval --impure --lint-short-path-literals warn --expr [http://a.b/c (baseNameOf a/b) /etc]
+warning: relative path literal 'a/b' should be prefixed with '.' for clarity: './a/b' (lint-short-path-literals)
+       at «string»:1:27
+[ "http://a.b/c" "b" /etc ]
+--- eval --impure --lint-short-path-literals fatal --expr [http://a.b/c (baseNameOf a/b) /etc]
+error: relative path literal 'a/b' should be prefixed with '.' for clarity: './a/b' (lint-short-path-literals)
+       at «string»:1:27
+exit
+--- eval --impure --lint-absolute-path-literals warn --expr [http://a.b/c (baseNameOf a/b) /etc]
+warning: absolute path literals are not portable. Consider replacing path literal '/etc' by a string, relative path, or parameter (lint-absolute-path-literals)
+       at «string»:1:32
+[ "http://a.b/c" "b" /etc ]
+--- eval --impure --lint-absolute-path-literals fatal --expr [http://a.b/c (baseNameOf a/b) /etc]
+error: absolute path literals are not portable. Consider replacing path literal '/etc' by a string, relative path, or parameter (lint-absolute-path-literals)
+       at «string»:1:32
+exit
+90000
+0
+sorts
+=== restricted
+--- eval --impure --restrict-eval --expr builtins.readFile D/f
+error: access to absolute path 'D/f' is forbidden in restricted mode
+exit
+--- eval --impure --restrict-eval -I x=D/f --expr builtins.readFile <x>
+"hi\n"
+--- eval --impure --restrict-eval -I x=D/two.nix --expr import <x>
+2
+--- eval --impure --restrict-eval -I x=D/ok --expr builtins.readFile <x/out/passwd>
+error: access to absolute path '/etc/passwd' is forbidden in restricted mode
+exit
+--- eval --impure --restrict-eval --expr builtins.pathExists D/f
+false
+--- eval --impure --restrict-eval --expr builtins.getEnv "HOME"
+""
+--- eval --impure --restrict-eval --expr builtins.fetchurl "http://127.0.0.1:1/x"
+error: access to URI 'http://127.0.0.1:1/x' is forbidden in restricted mode
+exit
+1
+--- eval --impure --restrict-eval -f two.nix
+error: access to absolute path 'D/two.nix' is forbidden in restricted mode
+exit
+--- nix-instantiate --eval -E builtins.readFile D/f --restrict-eval
+error: access to absolute path 'D/f' is forbidden in restricted mode
+exit
+--- nix-instantiate --eval -E 1 + 1 --restrict-eval --log-format raw
+2
+=== builds
+--- build -f d.nix --no-link --argstr n a --log-format internal-json
+@nix {"action":"start","fields":["/nix/store/HASH-a.drv","",1,1],"id":N,"level":3,"parent":0,"text":"building '/nix/store/HASH-a.drv'","type":105}
+@nix {"action":"result","fields":["xPhase"],"id":N,"type":104}
+@nix {"action":"result","fields":["hi"],"id":N,"type":101}
+@nix {"action":"result","fields":["/build"],"id":N,"type":101}
+@nix {"action":"stop","id":N}
+--- build -f d.nix --no-link --argstr n b --log-format raw
+building '/nix/store/HASH-b.drv'...
+--- build -f d.nix --no-link --argstr n c --log-format raw-with-logs
+building '/nix/store/HASH-c.drv'...
+c> hi
+c> /build
+--- build -f d.nix --no-link --argstr n d --json-log-path D/log
+building '/nix/store/HASH-d.drv'...
+{"action":"msg","level":3,"msg":"building '/nix/store/HASH-d.drv'..."}
+{"action":"start","fields":["/nix/store/HASH-d.drv","",1,1],"id":N,"level":3,"parent":0,"text":"building '/nix/store/HASH-d.drv'","type":105}
+{"action":"result","fields":["xPhase"],"id":N,"type":104}
+{"action":"result","fields":["hi"],"id":N,"type":101}
+{"action":"result","fields":["/build"],"id":N,"type":101}
+{"action":"stop","id":N}
+--- build -f d.nix --no-link --argstr n e -L --sandbox-build-dir /bb
+building '/nix/store/HASH-e.drv'...
+e> hi
+e> /bb
+--- build -f d.nix --no-link --argstr n f --no-keep-build-log
+building '/nix/store/HASH-f.drv'...
+--- log -f d.nix --argstr n f
+error: build log of '/nix/store/HASH-f.drv' is not available
+exit
+--- log -f d.nix --argstr n e
+@nix { "action": "setPhase", "phase": "xPhase" }
+hi
+/bb
+--- build -f d.nix --no-link --argstr n g --log-format foo
+error: option 'log-format' has an invalid value 'foo'
+exit
+--- build -f d.nix --no-link --argstr n h --no-print-missing
+building '/nix/store/HASH-h.drv'...
+--- build -f d.nix --no-link --argstr n b --repair
+checking outputs of '/nix/store/HASH-b.drv'...
+b
+--- build -f d.nix --no-link --argstr n i -L --build-dir D/bd
+building '/nix/store/HASH-i.drv'...
+i> hi
+i> /build
+--- build -f d.nix --no-link --argstr n j --auto-optimise-store
+building '/nix/store/HASH-j.drv'...
+--- build -f d2.nix --no-link --argstr n j --auto-optimise-store
+building '/nix/store/HASH-xj.drv'...
+3
+3
+--- build -f d.nix --no-link --argstr n k --min-free 900T
+the disk has only SOME left; collecting garbage...
+20 store paths deleted, SOME freed
+building '/nix/store/HASH-k.drv'...
+--- eval --impure --trace-import-from-derivation --expr (import ./d.nix { n = "l"; }).outPath + builtins.readFile (import ./d.nix { n = "l"; })
+warning: built '/nix/store/HASH-l.drv^out' during evaluation due to an import from derivation
+building '/nix/store/HASH-l.drv'...
+"/nix/store/HASH-ll\n"
+--- build -f r.nix --no-link
+building '/nix/store/HASH-r.drv'...
+--- build -f r.nix --no-link --rebuild --run-diff-hook --diff-hook D/hook
+checking outputs of '/nix/store/HASH-r.drv'...
+diff D/store/nix/store/HASH-r D/store/nix/var/nix/builds/nfcxx-X/root/nix/store/HASH-r /nix/store/HASH-r.drv
+/
+error: derivation '/nix/store/HASH-r.drv' may not be deterministic: output '/nix/store/HASH-r' differs
+exit
+--- build --impure --no-link --print-out-paths --pre-build-hook D/pre --expr derivation { name = "p"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "read x < /xx; echo $x > $out" ]; }
+building '/nix/store/HASH-p.drv'...
+/nix/store/HASH-p
+hi
+--- build -f i.nix --no-link --impure-env FOO=set
+building '/nix/store/HASH-i.drv'...
+error: hash mismatch in fixed-output derivation '/nix/store/HASH-i.drv':
+         specified: sha256-U6ndENsf7vb1OGDkaTlQT69a69bwhPFNbRvZmLGcVVk=
+            got:    sha256-kqIU+mFXkJEiL5fq+Om/EcGnKK9aB3o7VWgjG23FvkM=
+exit
+--- build -f i.nix --no-link --impure-env FOO=set --extra-experimental-features configurable-impure-env
+building '/nix/store/HASH-i.drv'...
+error: hash mismatch in fixed-output derivation '/nix/store/HASH-i.drv':
+         specified: sha256-U6ndENsf7vb1OGDkaTlQT69a69bwhPFNbRvZmLGcVVk=
+            got:    sha256-BzBckf2H6ZMlV0BdUlWLki73ZTdHj0rfu3jQYQyv0C4=
+exit
+shell of m
+=== dirty inputs
+--- eval ./gb#x
+warning: Git tree 'D/gb' is dirty
+warning: Git tree 'D/ga' is dirty
+warning: not writing lock file of flake 'git+file://D/gb' because it has an unlocked input ('git+file://D/ga')
+1
+--- flake lock ./gb
+warning: Git tree 'D/gb' is dirty
+warning: Git tree 'D/ga' is dirty
+error: Not writing lock file of flake 'git+file://D/gb' because it has an unlocked input ('git+file://D/ga'). Use '--allow-dirty-locks' to allow this anyway.
+exit
+flake.nix
+--- eval ./gb#x --no-allow-dirty
+error: Git tree 'D/gb' is dirty
+exit
+warning: Git tree 'D/gb' is dirty
+warning: Git tree 'D/ga' is dirty
+warning: creating lock file 'D/gb/flake.lock':
+• Added input 'a':
+    'git+file://D/ga'
+flake.lock
+flake.nix
+--- flake metadata --no-use-registries nixpkgs
+error: 'flake:nixpkgs' is an indirect flake reference, but registry lookups are not allowed
+exit
+=== debugger
+--- :bt\nx\nz\n:st 3\n:st 99\nx\n:c\n: -f boom.nix
+error: boom 6
+       at D/boom.nix:1:61
+
+Nix (nfcxx) 2.34.6 debugger
+Type :? for help.
+0: error: boom 6
+   at D/boom.nix:1:61
+
+1: while evaluating a 'with' expression
+   at D/boom.nix:1:30
+
+2: while evaluating a 'let' expression
+   at D/boom.nix:1:12
+
+3: while calling 'f'
+   at D/boom.nix:1:9
+
+4: while calling a function
+   at D/boom.nix:1:99
+
+5: while evaluating a 'let' expression
+   at D/boom.nix:1:1
+
+6: while evaluating the file 'D/boom.nix'
+
+
+5
+
+6
+
+3: while calling 'f'
+   at D/boom.nix:1:9
+
+error: there is no call '99'; see :bt
+
+5
+
+error: boom 6
+       at D/boom.nix:1:61
+       (use '--show-trace' to show the full trace)
+exit
+--- x\n:q\n: --expr let x = 5; in builtins.break (x + 1)
+info: breakpoint reached
+
+Nix (nfcxx) 2.34.6 debugger
+Type :? for help.
+5
+
+error: breakpoint reached
+exit
+--- x\n:c\n: --expr let x = 5; in builtins.break (x + 1)
+info: breakpoint reached
+
+Nix (nfcxx) 2.34.6 debugger
+Type :? for help.
+5
+
+6
+--- :c\n: --expr (builtins.tryEval (throw "a")).success
+error: a
+       at «string»:1:20
+
+This exception occurred in a 'tryEval' call. Use '--ignore-try' to skip these.
+
+Nix (nfcxx) 2.34.6 debugger
+Type :? for help.
+false
+--- :c\n: --ignore-try --expr (builtins.tryEval (throw "a")).success
+false
+--- :c\n:c\n: --debugger-on-warn --debugger-on-trace --expr builtins.trace "t" (builtins.warn "w" 1)
+trace: t
+
+Nix (nfcxx) 2.34.6 debugger
+Type :? for help.
+evaluation warning: w
+
+Nix (nfcxx) 2.34.6 debugger
+Type :? for help.
+1
+--- :s\n:s\n:q\n: --expr let f = x: x + 1; in builtins.break f (f 2)
+info: breakpoint reached
+
+Nix (nfcxx) 2.34.6 debugger
+Type :? for help.
+
+Nix (nfcxx) 2.34.6 debugger
+Type :? for help.
+0: while calling 'f'
+   at «string»:1:9
+
+Nix (nfcxx) 2.34.6 debugger
+Type :? for help.
+0: while calling a function
+   at «string»:1:40
+error: the evaluation was ended in the debugger
+       (use '--show-trace' to show the full trace)
+exit

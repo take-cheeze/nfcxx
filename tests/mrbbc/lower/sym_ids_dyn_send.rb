@@ -4,7 +4,7 @@ class Box
 end
 def call_it(o, name, n)
   o.send(name, n)
-rescue NotImplementedError => e
+rescue NoMethodError => e
   e.message
 end
 b = Box.new

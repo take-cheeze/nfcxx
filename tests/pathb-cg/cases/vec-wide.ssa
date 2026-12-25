@@ -1,0 +1,112 @@
+# Loops of 32-byte vectors (-V -Y) next to what is not of them: loops of a fixed length one behind the other (the constants of the first may not
+# be the second's: the high halves of the registers are cleared between), a loop in a loop, floats that live across, a call behind.
+
+export
+function s $two(l %a, l %b, s %f, s %g) {
+@start
+	jmp @h1
+@h1
+	%i =l phi @start 0, @b1 %i2
+	%c =w csltl %i, 64
+	jnz %c, @b1, @m
+@b1
+	%o =l mul %i, 4
+	%p =l add %a, %o
+	%x =w loadsw %p
+	%y =w mul %x, 77
+	%z =w xor %y, 1234567
+	storew %z, %p
+	%i2 =l add %i, 1
+	jmp @h1
+@m
+	%f2 =s mul %f, %g
+	jmp @h2
+@h2
+	%j =l phi @m 0, @b2 %j2
+	%d =w csltl %j, 64
+	jnz %d, @b2, @e
+@b2
+	%o2 =l mul %j, 4
+	%p2 =l add %b, %o2
+	%x2 =w loadsw %p2
+	%y2 =w mul %x2, 77
+	%z2 =w xor %y2, 1234567
+	storew %z2, %p2
+	%j2 =l add %j, 1
+	jmp @h2
+@e
+	%r =s call $plain(s %f2, s %g)
+	%r2 =s add %r, %f
+	ret %r2
+}
+
+export
+function d $nest(l %a, d %k, w %n) {
+@start
+	jmp @o
+@o
+	%q =w phi @start 0, @ol %q2
+	%k1 =d phi @start %k, @ol %k2
+	%co =w csltw %q, 5
+	jnz %co, @oh, @e
+@oh
+	%k3 =d mul %k1, d_0.5
+	jmp @h
+@h
+	%i =w phi @oh 0, @b %i2
+	%s =w phi @oh %q, @b %s2
+	%c =w csltw %i, %n
+	jnz %c, @b, @ol
+@b
+	%t =l extsw %i
+	%u =l mul %t, 8
+	%p =l add %a, %u
+	%x =d loadd %p
+	%y =d mul %x, %k1
+	%z =d add %y, %k3
+	stored %z, %p
+	%s2 =w add %s, 0
+	%i2 =w add %i, 1
+	jmp @h
+@ol
+	%k2 =d add %k3, d_1
+	%q2 =w add %q, 1
+	jmp @o
+@e
+	ret %k1
+}
+
+# >>> driver
+# #include <stdio.h>
+# #pragma STDC FP_CONTRACT OFF
+# extern float two(int *, int *, float, float);
+# extern double nest(double *, double, int);
+# float plain(float a, float b) { return a - b; }
+# int main() {
+# 	int a[70], b[70], i, n, bad = 0;
+# 	double d[40], w[40], k, r;
+# 	for (i = 0; i < 70; i++) a[i] = i * 1001, b[i] = -i;
+# 	if (two(a + 1, b + 3, 1.5f, 2.f) != 2.5f) bad = 1;
+# 	for (i = 0; i < 70; i++) {
+# 		if (a[i] != (i >= 1 && i < 65 ? (i * 1001 * 77) ^ 1234567 : i * 1001)) bad = 2;
+# 		if (b[i] != (i >= 3 && i < 67 ? (-i * 77) ^ 1234567 : -i)) bad = 3;
+# 	}
+# 	for (n = 0; n < 39; n++) {
+# 		for (i = 0; i < 40; i++) d[i] = w[i] = i * 0.3;
+# 		r = nest(d, 0.7, n);
+# 		k = 0.7;
+# 		for (int q = 0; q < 5; q++) {
+# 			for (i = 0; i < n; i++) w[i] = w[i] * k + k * 0.5;
+# 			k = k * 0.5 + 1;
+# 		}
+# 		for (i = 0; i < 40; i++) if (d[i] != w[i]) bad = 4;
+# 		if (r != k) bad = 5;
+# 	}
+# 	printf("%d\n", bad);
+# 	return bad;
+# }
+# <<<
+
+# >>> output
+# 0
+# <<<

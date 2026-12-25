@@ -157,7 +157,7 @@ void cat(const Source &src, const Str &path, const Str &error) {
 }
 
 Side &there() {
-  static std::unique_ptr<Side> s = sideOf(elsewhere, false);
+  static std::unique_ptr<Side> s = sideOf(elsewhere, elsewhere[0] == '/');
   return *s;
 }
 Str plainUri(const Str &u) { return u.substr(0, u.find('?')); }
@@ -233,6 +233,8 @@ void elsewhereCan(const Str &command, const Strs &pos) {
                           // these ask no store, or only the one of the evaluation
                           "eval", "flake", "hash", "key", "config", "nar", "search", "registry", "repl"};
   const Str c = command == "store" ? "store " + (pos.empty() ? "" : pos[0]) : command;
+  if (elsewhere[0] == '/' && StrSet{"run", "shell", "develop", "print-dev-env"}.count(c)) return;   // main.cpp: thereInstead()
+  if (elsewhere[0] == '/' && !can.count(c)) throw Error("'nix " + c + "' does not work with '--eval-store'");
   if (!can.count(c)) throw Error("'nix " + c + "' does not work with '--store " + plainUri(elsewhere) + "': only on a store in a directory");
 }
 std::optional<int> elsewhereCommand(const Str &c, const Strs &pos) {
@@ -292,6 +294,8 @@ void buildElsewhere(const Strs &want) {
   copyBetween(*here, there(), infos, "to '" + there().name + "'");
   there().build(want);
 }
+void rootElsewhere(const Str &link, const Str &path) { there().root(link, path); }
+void profileElsewhere(const Str &at, const Str &path) { there().profile(at, path); }
 
 // --- logs and signatures ---
 std::optional<Str> logElsewhere(const Str &drv) {
@@ -317,6 +321,11 @@ int copyLog(const Strs &pos) {
     to->putLog(d, *l);
   }
   return 0;
+}
+std::map<Str, Strs> signaturesFrom(const Str &uri, const StrSet &paths) {
+  std::map<Str, Strs> r;
+  for (auto &[p, i] : sideOf(uri, false)->infos(paths, false, false)) r[p] = i.sigs;
+  return r;
 }
 int copySigs(const Strs &pos) {
   if (S.substituters.empty()) throw Error("you must specify at least one substituter using '-s'");
@@ -415,13 +424,11 @@ int cmdConfig(const Strs &pos) {
     if (S.json) throw Error("'--json' is not supported when specifying a setting name");
     for (auto &[k, v] : conf.show())
       if (k == pos[1]) return puts(settingText(v).c_str()), 0;
-    throw Error("could not find setting '" + pos[1] + "', or nfcxx nix has no use for it");
+    throw Error("could not find setting '" + pos[1] + "'");
   }
-  Json j = Json::object();
   for (auto &[k, v] : conf.show())
-    if (S.json) j[k] = Json::object(), j[k]["value"] = v;
-    else printf("%s = %s\n", k.c_str(), settingText(v).c_str());
-  if (S.json) puts(jsonText(j).c_str());
+    if (!S.json) printf("%s = %s\n", k.c_str(), settingText(v).c_str());
+  if (S.json) puts(jsonText(conf.describe()).c_str());
   return 0;
 }
 int cmdRealisation(const Strs &pos) {

@@ -232,8 +232,10 @@ edit.call("pragma.c", [
   ["    ppp->il_pragma_entry = pp;\n",
    "    ppp->il_pragma_entry = pp;\n" \
    "    if (nfcxx_openmp_on() && entity_kind == iek_routine) nfcxx_omp_varies((void *)entity_ptr, ppp->id_position.seq, ppp->pragma_text);\n" \
-   "    if (nfcxx_openmp_on() && ppp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized)\n" \
-   "      nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->bound = 1;\n", 1],
+   "    if (nfcxx_openmp_on() && ppp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized) {\n" \
+   "      nfcxx_omp_text *line = nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text);\n" \
+   "      if (entity_kind != iek_statement && nfcxx_omp_has_statement(ppp->pragma_text)) line->passed = 1; else line->bound = 1;\n" \
+   "    }\n", 1],
   # reading past the line is no error yet: it may be a look-ahead
   ["      case pbk_next_construct:\n        if (pkdp->error_severity != es_none) {\n",
    "      case pbk_next_construct:\n" \
@@ -317,7 +319,7 @@ edit.call("class_decl.c", [
    "a_type_ptr make_va_list_tag_type(void)\n", 1],
   ["}  /* make_va_list_tag_type */\n", "}  /* make_va_list_tag_type */\n#undef target_is_arm_based\n#undef target_is_x86_based\n", 1]], patched: true)
 edit.call("templates.c", [
-  [%(#include "layout.h"\n), %(#include "layout.h"\n#define NFCXX_OMP_TEMPLATES 1\n#{inc}\nBEGIN_EDG_NAMESPACE\n) +
+  [%(#include "layout.h"\n), %(#include "layout.h"\n#include "overload.h"\n#define NFCXX_OMP_TEMPLATES 1\n#{inc}\nBEGIN_EDG_NAMESPACE\n) +
    "void nfcxx_omp_declarator(void);\nvoid nfcxx_omp_template_held(a_pending_pragma_list **bound);\nvoid nfcxx_omp_cannot_bind(int keep);\nvoid nfcxx_omp_instantiated(a_routine_ptr r);\nvoid nfcxx_omp_instance_variants(void);\nEND_EDG_NAMESPACE\n", 1],
   # `declare variant` as an attribute after `template <...>` or after the declarator's name
   ["  state->is_template_rescan = !is_initial_decl;\n  state->prefix_attributes = scan_attributes(al_prefix);\n",
@@ -338,7 +340,6 @@ edit.call("templates.c", [
    "      if (nfcxx_omp_undefined_variants()) additional_instantiation_wrapup_required = tup->additional_instantiation_wrapup_required = TRUE;\n", 1],
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
-# `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
 edit.call("lower_il.c", [
   # the value of a thread_local reference is what its wrapper returns (lower_init.c above)
   ["    new_expr = make_call_node(wrapper, (an_expr_node_ptr)NULL);\n    check_assertion(!new_expr->is_lvalue);\n",
@@ -348,6 +349,7 @@ edit.call("lower_il.c", [
    "      overwrite_node(expr, new_expr);\n" \
    "      return;\n" \
    "    }  /* if */\n", 1],
+  # `x = x` stays an assignment when x is volatile (the write is the program's), or with OpenMP (lastprivate(conditional: x))
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{inc}), 1],
   ["               is_variable_node(child) &&\n               evaluates_to_variable(child->next, node_variable(child))) {\n",
    "               is_variable_node(child) &&\n               !nfcxx_openmp_on() && !is_volatile_qualified_type(node_variable(child)->type) &&\n" \
@@ -873,5 +875,5 @@ if [ "$emscripten" = 1 ]; then
 else
   echo "Path B cpfe built: $out/cmake/bin/cpfe (base dir: $base)"
   ruby "$root/scripts/qbe-as.rb" --quiet || echo "setup-pathb: tools/qbe-as not built: cc assembles" >&2   # else on the first compile
-  [ "$(uname -s)" != Linux ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built: QBE makes the code" >&2
+  [ "$(uname -s)" != Linux ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built" >&2
 fi

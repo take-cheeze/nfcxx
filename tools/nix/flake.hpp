@@ -35,7 +35,7 @@ struct LockNode {
 };
 std::shared_ptr<LockNode> lockTree(const Json &lock);
 struct LockFlags {
-  bool update = true, write = true, recreate = false, commit = false;
+  bool update = true, write = true, recreate = false, commit = false, strict = false;
   std::set<Strs> updates;
   std::map<Strs, Str> overrides;
   Str reference, output;   // lock files to use in place of the flake's, for reading and for writing

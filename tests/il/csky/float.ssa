@@ -1,0 +1,369 @@
+# soft float and 64-bit conversions against gcc, over tables of values
+export function s $x_adds(s %a, s %b) {
+@start
+	%r =s add %a, %b
+	ret %r
+}
+export function s $x_subs(s %a, s %b) {
+@start
+	%r =s sub %a, %b
+	ret %r
+}
+export function s $x_muls(s %a, s %b) {
+@start
+	%r =s mul %a, %b
+	ret %r
+}
+export function s $x_divs(s %a, s %b) {
+@start
+	%r =s div %a, %b
+	ret %r
+}
+export function s $x_negs(s %a) {
+@start
+	%r =s neg %a
+	ret %r
+}
+export function w $x_ceqs(s %a, s %b) {
+@start
+	%r =w ceqs %a, %b
+	ret %r
+}
+export function w $x_cnes(s %a, s %b) {
+@start
+	%r =w cnes %a, %b
+	ret %r
+}
+export function w $x_clts(s %a, s %b) {
+@start
+	%r =w clts %a, %b
+	ret %r
+}
+export function w $x_cles(s %a, s %b) {
+@start
+	%r =w cles %a, %b
+	ret %r
+}
+export function w $x_cgts(s %a, s %b) {
+@start
+	%r =w cgts %a, %b
+	ret %r
+}
+export function w $x_cges(s %a, s %b) {
+@start
+	%r =w cges %a, %b
+	ret %r
+}
+export function w $x_cos(s %a, s %b) {
+@start
+	%r =w cos %a, %b
+	ret %r
+}
+export function w $x_cuos(s %a, s %b) {
+@start
+	%r =w cuos %a, %b
+	ret %r
+}
+export function w $x_stosiw(s %a) {
+@start
+	%r =w stosi %a
+	ret %r
+}
+export function w $x_stouiw(s %a) {
+@start
+	%r =w stoui %a
+	ret %r
+}
+export function l $x_stosil(s %a) {
+@start
+	%r =l stosi %a
+	ret %r
+}
+export function l $x_stouil(s %a) {
+@start
+	%r =l stoui %a
+	ret %r
+}
+export function s $x_swtofs(w %a) {
+@start
+	%r =s swtof %a
+	ret %r
+}
+export function s $x_uwtofs(w %a) {
+@start
+	%r =s uwtof %a
+	ret %r
+}
+export function s $x_sltofs(l %a) {
+@start
+	%r =s sltof %a
+	ret %r
+}
+export function s $x_ultofs(l %a) {
+@start
+	%r =s ultof %a
+	ret %r
+}
+export function d $x_addd(d %a, d %b) {
+@start
+	%r =d add %a, %b
+	ret %r
+}
+export function d $x_subd(d %a, d %b) {
+@start
+	%r =d sub %a, %b
+	ret %r
+}
+export function d $x_muld(d %a, d %b) {
+@start
+	%r =d mul %a, %b
+	ret %r
+}
+export function d $x_divd(d %a, d %b) {
+@start
+	%r =d div %a, %b
+	ret %r
+}
+export function d $x_negd(d %a) {
+@start
+	%r =d neg %a
+	ret %r
+}
+export function w $x_ceqd(d %a, d %b) {
+@start
+	%r =w ceqd %a, %b
+	ret %r
+}
+export function w $x_cned(d %a, d %b) {
+@start
+	%r =w cned %a, %b
+	ret %r
+}
+export function w $x_cltd(d %a, d %b) {
+@start
+	%r =w cltd %a, %b
+	ret %r
+}
+export function w $x_cled(d %a, d %b) {
+@start
+	%r =w cled %a, %b
+	ret %r
+}
+export function w $x_cgtd(d %a, d %b) {
+@start
+	%r =w cgtd %a, %b
+	ret %r
+}
+export function w $x_cged(d %a, d %b) {
+@start
+	%r =w cged %a, %b
+	ret %r
+}
+export function w $x_cod(d %a, d %b) {
+@start
+	%r =w cod %a, %b
+	ret %r
+}
+export function w $x_cuod(d %a, d %b) {
+@start
+	%r =w cuod %a, %b
+	ret %r
+}
+export function w $x_dtosiw(d %a) {
+@start
+	%r =w dtosi %a
+	ret %r
+}
+export function w $x_dtouiw(d %a) {
+@start
+	%r =w dtoui %a
+	ret %r
+}
+export function l $x_dtosil(d %a) {
+@start
+	%r =l dtosi %a
+	ret %r
+}
+export function l $x_dtouil(d %a) {
+@start
+	%r =l dtoui %a
+	ret %r
+}
+export function d $x_swtofd(w %a) {
+@start
+	%r =d swtof %a
+	ret %r
+}
+export function d $x_uwtofd(w %a) {
+@start
+	%r =d uwtof %a
+	ret %r
+}
+export function d $x_sltofd(l %a) {
+@start
+	%r =d sltof %a
+	ret %r
+}
+export function d $x_ultofd(l %a) {
+@start
+	%r =d ultof %a
+	ret %r
+}
+export function d $x_exts1(s %a) {
+@start
+	%r =d exts %a
+	ret %r
+}
+export function s $x_truncd1(d %a) {
+@start
+	%r =s truncd %a
+	ret %r
+}
+export function d $x_fsum(w %p, w %q, w %n) {
+@start
+@loop
+	%s =d phi @start d_0, @body %s1
+	%i =w phi @start 0, @body %i1
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%o =w mul %i, 4
+	%pp =w add %p, %o
+	%f =s loads %pp
+	%o8 =w mul %i, 8
+	%qq =w add %q, %o8
+	%g =d loadd %qq
+	%h =s mul %f, s_2
+	stores %h, %pp
+	%e =d exts %h
+	%e =d add %e, %g
+	stored %e, %qq
+	%s1 =d add %s, %e
+	%i1 =w add %i, 1
+	jmp @loop
+@end
+	ret %s
+}
+
+# >>> driver
+# #include <stdio.h>
+# #include <string.h>
+# #include "rt.h"
+# int rt_failed(void);
+# float x_adds(float, float);
+# float x_subs(float, float);
+# float x_muls(float, float);
+# float x_divs(float, float);
+# float x_negs(float);
+# int x_ceqs(float, float);
+# int x_cnes(float, float);
+# int x_clts(float, float);
+# int x_cles(float, float);
+# int x_cgts(float, float);
+# int x_cges(float, float);
+# int x_cos(float, float);
+# int x_cuos(float, float);
+# int x_stosiw(float);
+# unsigned x_stouiw(float);
+# long long x_stosil(float);
+# unsigned long long x_stouil(float);
+# float x_swtofs(int);
+# float x_uwtofs(unsigned);
+# float x_sltofs(long long);
+# float x_ultofs(unsigned long long);
+# double x_addd(double, double);
+# double x_subd(double, double);
+# double x_muld(double, double);
+# double x_divd(double, double);
+# double x_negd(double);
+# int x_ceqd(double, double);
+# int x_cned(double, double);
+# int x_cltd(double, double);
+# int x_cled(double, double);
+# int x_cgtd(double, double);
+# int x_cged(double, double);
+# int x_cod(double, double);
+# int x_cuod(double, double);
+# int x_dtosiw(double);
+# unsigned x_dtouiw(double);
+# long long x_dtosil(double);
+# unsigned long long x_dtouil(double);
+# double x_swtofd(int);
+# double x_uwtofd(unsigned);
+# double x_sltofd(long long);
+# double x_ultofd(unsigned long long);
+# double x_exts1(float);
+# float x_truncd1(double);
+# double x_fsum(float *, double *, int);
+# static int nbad;
+# static void bad(const char *w, int i, int j) { if (nbad++ < 20) printf("FAIL %s %d %d\n", w, i, j); }
+# #define SAME(x, y) do { __typeof__(x) g_ = (x), w_ = (y); if (memcmp(&g_, &w_, sizeof g_) && !(g_ != g_ && w_ != w_)) bad(#x, i, j); } while (0)
+# #define EQL(w, x, y) do { if ((x) != (y)) bad(w, i, j); } while (0)
+# #undef EQ
+# #define EQ(w, x, y) EQL(w, x, !!(y))
+# int main(void) {
+# 	static volatile double v[] = { 0.0, -0.0, 1.0, -1.0, 2.5, -2.5, 0.1, 100.75, 3e9, -3e9, 1.5e19, 1e300, -1e300, 1e-300, 4294967295.0, 1.0/0.0, -1.0/0.0, 0.0/0.0 };
+# 	static volatile long long nv[] = { 0, 1, -1, 7, 0x7fffffff, -0x80000000LL, 0xffffffffLL, 0x100000000LL, 0x123456789abcdefLL, -0x123456789abcdefLL, 0x7fffffffffffffffLL, 1000000007, 16777217, 9007199254740993LL };
+# 	int i, j, N = sizeof v / sizeof v[0];
+# 	for (i = 0; i < N; i++) for (j = 0; j < N; j++) {
+# 		double ad = v[i], bd = v[j]; float as = ad, bs = bd;
+# 		SAME(x_adds(as, bs), as + bs);
+# 		SAME(x_subs(as, bs), as - bs);
+# 		SAME(x_muls(as, bs), as * bs);
+# 		SAME(x_divs(as, bs), as / bs);
+# 		SAME(x_negs(as), -as);
+# 		EQ("ceqs", x_ceqs(as, bs), as == bs);
+# 		EQ("cnes", x_cnes(as, bs), as != bs);
+# 		EQ("clts", x_clts(as, bs), as < bs);
+# 		EQ("cles", x_cles(as, bs), as <= bs);
+# 		EQ("cgts", x_cgts(as, bs), as > bs);
+# 		EQ("cges", x_cges(as, bs), as >= bs);
+# 		EQ("cos", x_cos(as, bs), as == as && bs == bs);
+# 		EQ("cuos", x_cuos(as, bs), as != as || bs != bs);
+# 		{ float x = as; if (x > -2e9 && x < 2e9) EQL("stosiw", x_stosiw(x), (int)x); }
+# 		{ float x = as; if (x >= 0 && x < 4e9) EQL("stouiw", x_stouiw(x), (unsigned)x); }
+# 		{ float x = as; if (x > -9e18 && x < 9e18) EQL("stosil", x_stosil(x), (long long)x); }
+# 		{ float x = as; if (x >= 0 && x < 1.8e19) EQL("stouil", x_stouil(x), (unsigned long long)x); }
+# 		SAME(x_addd(ad, bd), ad + bd);
+# 		SAME(x_subd(ad, bd), ad - bd);
+# 		SAME(x_muld(ad, bd), ad * bd);
+# 		SAME(x_divd(ad, bd), ad / bd);
+# 		SAME(x_negd(ad), -ad);
+# 		EQ("ceqd", x_ceqd(ad, bd), ad == bd);
+# 		EQ("cned", x_cned(ad, bd), ad != bd);
+# 		EQ("cltd", x_cltd(ad, bd), ad < bd);
+# 		EQ("cled", x_cled(ad, bd), ad <= bd);
+# 		EQ("cgtd", x_cgtd(ad, bd), ad > bd);
+# 		EQ("cged", x_cged(ad, bd), ad >= bd);
+# 		EQ("cod", x_cod(ad, bd), ad == ad && bd == bd);
+# 		EQ("cuod", x_cuod(ad, bd), ad != ad || bd != bd);
+# 		{ double x = ad; if (x > -2e9 && x < 2e9) EQL("dtosiw", x_dtosiw(x), (int)x); }
+# 		{ double x = ad; if (x >= 0 && x < 4e9) EQL("dtouiw", x_dtouiw(x), (unsigned)x); }
+# 		{ double x = ad; if (x > -9e18 && x < 9e18) EQL("dtosil", x_dtosil(x), (long long)x); }
+# 		{ double x = ad; if (x >= 0 && x < 1.8e19) EQL("dtouil", x_dtouil(x), (unsigned long long)x); }
+# 		SAME(x_exts1(as), (double)as);
+# 		SAME(x_truncd1(ad), (float)ad);
+# 	}
+# 	for (i = 0; i < (int)(sizeof nv / sizeof nv[0]); i++) { long long n = nv[i]; j = 0;
+# 		SAME(x_swtofs((int)n), (float)(int)n);
+# 		SAME(x_uwtofs((unsigned)n), (float)(unsigned)n);
+# 		SAME(x_sltofs((long long)n), (float)(long long)n);
+# 		SAME(x_ultofs((unsigned long long)n), (float)(unsigned long long)n);
+# 		SAME(x_swtofd((int)n), (double)(int)n);
+# 		SAME(x_uwtofd((unsigned)n), (double)(unsigned)n);
+# 		SAME(x_sltofd((long long)n), (double)(long long)n);
+# 		SAME(x_ultofd((unsigned long long)n), (double)(unsigned long long)n);
+# 	}
+# 	{
+# 		float p[20]; double q[20], want = 0; i = j = 0;
+# 		for (i = 0; i < 20; i++) { p[i] = i * 0.5f; q[i] = i * 1.25; want += (double)(p[i] * 2) + q[i]; }
+# 		SAME(x_fsum(p, q, 20), want);
+# 		EQL("fsum p", p[7], 7.0f); EQL("fsum q", q[7], 15.75);
+# 	}
+# 	if (!nbad) rt_puts("done\n");
+# 	return nbad != 0;
+# }
+# <<<
+# >>> output
+# done
+# <<<

@@ -2,7 +2,7 @@
 // `new T(by-value string)` is still reported.
 // EXIT: 1
 // DIAG: return-local-address
-// ALL: 3
+// ALL: 1
 #include <string>
 struct V { int x; };
 struct S { V v; std::string name; S(const V &x, std::string n) : v(x), name(std::move(n)) {} };

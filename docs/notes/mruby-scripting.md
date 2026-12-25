@@ -274,7 +274,7 @@ The scripts that pass their whole world corpus natively (`tests/bc2cpp/worlds-mr
 is built and fresh, so a checkout that builds them needs no mruby interpreter for those scripts.
 
 ```sh
-scripts/setup-qbe.sh && scripts/setup-mrbbc.sh
+scripts/setup-mrbbc.sh
 bundle exec ruby scripts/setup-mrbbc-scripts.rb --mrb-scripts  # every one, into build/mrbbc-scripts
 bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-wasm-emit --script=pathb-borrowck
 ```

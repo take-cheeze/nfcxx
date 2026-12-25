@@ -2,7 +2,7 @@
 
 `lib/ast/js` is an interpreter for a subset of JavaScript written in plain C++17, a frontend of the nfcast family beside
 `nfcast-rb.md` (Ruby) and `nfcast-py.md` (Python). It is made for one consumer first: rpg-maker-clone's RPG Maker MV / MZ
-engine (`mruby-mvjs`), whose JavaScript runs on QuickJS today. What that consumer needs shapes it:
+engine (`mruby-mvjs`), which ran on QuickJS before. What that consumer needs shapes it:
 
 - The same targets as the rest of rpg-maker-clone: the browser (wasm), the PSP and other 32-bit targets with small C stacks.
   So no C++ exceptions, RTTI, threads or `setjmp`, and JavaScript calls must not recurse on the C stack.
@@ -20,9 +20,9 @@ S.set_global("add", S.native("add", [](nfcast::js::State& S, const nfcast::js::C
 nfcast::js::Result r = S.exec("[1, 2, 3].map(x => add(x, 10)).join()", "main.js");       // r.value: "11,12,13"
 ```
 
-**Not a QuickJS replacement yet**: see "What is missing" and "The way to mruby-mvjs" below. On test262 (revision
+It has replaced QuickJS in rpg-maker-clone; "What is missing" below lists the gaps. On test262 (revision
 `2d7b22ad5277`, each file in sloppy and strict mode) it passes 52,269 of 54,110 files (96.6%, with naraku's tables built in), where the quickjs-ng that
-rpg-maker-clone pins passes 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
+rpg-maker-clone used passed 45,013 (83.2%); `tests/nfcast-js/test262.py` measures it.
 
 ## Layout
 
@@ -206,7 +206,8 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   getter or setter up the chain is found the same way (`look_above`).
 - `JSON`: runs of plain characters are copied at once, keys are looked up in the text itself, integers of up to 15 digits are
   read and written without a string, and an object like the last one is filled by its shape (`add_known`).
-- `elem_to` / `elem_from`: `a[i]` and `a[i] = v` for an element that is there, of an array or a typed array of numbers. In
+- `elem_to` / `elem_from`: `a[i]` and `a[i] = v` for an element that is there, of an array or a typed array of numbers.
+  `length` of a typed array is answered without a call while the getter found for it is the built-in one (`is_ta_length`). In
   the prelude `a.initElem(k, v)` defines an element, so that `map` asks no setter up the chain.
 - `THREADED`: with GCC and Clang the hot instructions jump straight to the next one's code. `PLAIN_CALL`: a call of a
   function with nothing to set up but its frame is made in the loop.
@@ -222,10 +223,13 @@ general path behind it (`tests/nfcast-js/cases/fast_paths.js` runs the programs 
   objects, blocks of properties, array elements, upvalues. A collection first returns to the C library what the lists still
   hold, which is what the program did not need since the last one. The lists belong to the thread, not to the State; build
   with an empty `NFCAST_JS_THREAD_LOCAL` for a target that has no `thread_local`. Under AddressSanitizer every block is
-  allocated by itself. A plain object's first properties are in the object's own block, with room for what its literal has
+  allocated by itself. A string's text lies in the string's own block (`Str::inl`), except one too long for a list that came as
+  a `std::u16string`, which is kept as it is. A plain object's first properties are in the object's own block, with room for what its literal has
   (the operand of `OP_NEW_OBJECT`) or for what the last object of the same constructor ended with.
-- `LOCAL_SP`: the hot instructions keep the stack pointer in a register. `Compiler::fuse` also makes one instruction of
-  `a[i]` on two locals, of the prelude's `i in a` tests and of an assignment to a property whose value is not used.
+- `LOCAL_SP`: the hot instructions keep the stack pointer and the program counter in registers; the instruction being run is
+  found from the latter (`HOT`), so that not both have to be kept. `Compiler::fuse` also makes one instruction of `a[i]` on
+  two locals, `a[1]`, `v++` whose value is used (`POST_INC`), a loop's `i++` with the jump back, `this.m`, the prelude's
+  `i in a` tests and an assignment to a property whose value is not used.
 - `SORT_PLAIN`: `sort` with no comparator over strings and numbers, or with `(a, b) => a - b` over numbers, is one
   native stable sort: no program can tell.
 - The lexer's tokens refer to the source, and syntax nodes are allocated in chunks: a 435 KB script loads in 20 ms.
@@ -382,7 +386,11 @@ And these differ from the specification on purpose or for now:
   of those years.
 - The `toLocaleString` family of Date writes what `en-US` does, whatever locale is asked for; Temporal's is `toString`.
 
+For test262 what remains is a long tail (agents, corners of the language); the 3% of the suite that needs Intl is out of scope (QuickJS does not pass it either).
+
 ## The host API, next to the QuickJS calls mruby-mvjs makes
+
+`mruby-mvjs` still makes these calls: its `src/nfcast/quickjs.h` maps them to nfcast-js.
 
 | QuickJS in `mruby-mvjs/src` | nfcast-js |
 | --- | --- |
@@ -409,16 +417,6 @@ properties are ordinary ones, and its prototype may be given. `State::job_error`
 `State::create_realm` makes another global object with built-ins of its own in the same heap, and `State::enter_realm` picks
 the one the host's calls work in; a function always runs in the realm it was made in. `ShadowRealm` is the same thing from
 JavaScript. A realm costs a start-up (about 10 ms) and lives as long as the `State`; a program with one realm pays nothing.
-
-## The way to mruby-mvjs
-
-Regular expressions, typed arrays with the host's view of their bytes, promises with `async` / `await`, generators, Date
-and direct `eval` over the caller's scope (damage formulas read locals such as `a`, `b`, `v`) are in. Modules are in too. What is left:
-
-1. rpg-maker-clone builds `mruby-mvjs` against nfcast-js behind a switch (`RPGMAKER_MVJS_ENGINE=nfcast`) and its gem
-   tests pass there; a game's core scripts compared frame by frame with the QuickJS build have not been run yet.
-
-For test262 what remains is a long tail (agents, corners of the language); the 3% of the suite that needs Intl is out of scope (QuickJS does not pass it either).
 
 ## Tests
 

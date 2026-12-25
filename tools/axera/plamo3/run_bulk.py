@@ -36,6 +36,7 @@ ap.add_argument("--lanes", type=int, nargs="+", default=[32], help="texts decodi
 ap.add_argument("--alone", type=int, default=0)
 ap.add_argument("--new", type=int, default=96)
 ap.add_argument("--slots", type=int, default=0, help="let the scheduler use only this many cache slots (a test of slot reuse)")
+ap.add_argument("--no-share", action="store_true", help="every text computes the prompts' common start itself")
 ap.add_argument("--out", default=os.path.join(K.WORK, "bulk.json"))
 a = ap.parse_args()
 R = int(re.search(r"_r(\d+)", a.build)[1])
@@ -51,7 +52,10 @@ emb = m.w("model.embed_tokens.weight")
 lines = [ln.split("\t", 1) for ln in open(a.texts, encoding="utf-8").read().splitlines() if ln.strip()]
 lines = (lines[: a.limit] if a.limit else lines) * a.repeat
 prompts = [tok(K.render([{"role": "user", "content": text}], lang), add_special_tokens=False)["input_ids"] for lang, text in lines]
-report = {"build": a.build, "head": a.head, "cache_len": CL, "texts": len(prompts), "runs": []}
+SHARED = 0  # the tokens every prompt starts with (the chat template's): computed once, seen by every text
+while not a.no_share and all(len(p) > SHARED + 1 and p[SHARED] == prompts[0][SHARED] for p in prompts):
+    SHARED += 1
+report = {"build": a.build, "head": a.head, "cache_len": CL, "texts": len(prompts), "shared_start": SHARED, "runs": []}
 
 with A.AXSession() as s:
     report["health_before"] = A.health_check(s)
@@ -119,7 +123,7 @@ with A.AXSession() as s:
             heads.append(n)
             return got
 
-        outs, st = K.bulk_decode(timed, prompts, order, lanes, R, a.slots or CACHE, a.new)
+        outs, st = K.bulk_decode(timed, prompts, order, lanes, R, a.slots or CACHE, a.new, min(SHARED, R))
         dt = time.time() - t0
         made = sum(len(o) for o in outs.values())
         return outs, {"lanes": lanes, "texts": len(order), "new_tokens": made, "secs": round(dt, 2), "tokens_per_s": round(made / dt, 1),

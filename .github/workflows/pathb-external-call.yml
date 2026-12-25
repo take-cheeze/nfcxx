@@ -48,5 +48,4 @@ jobs:
       - name: Real libraries and complete nested chain, all value layouts
         run: |
           scripts/setup-mrbbc.sh
-          scripts/setup-qbe.sh
           bundle exec ruby tests/bc2cpp/mrbbc_external_call.rb

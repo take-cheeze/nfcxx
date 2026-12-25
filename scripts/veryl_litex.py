@@ -66,7 +66,7 @@ class KernelRAM(LiteXModule):
     in them."""
 
     def __init__(self, depth, width, running, lanes=1, used=None):
-        if width not in (8, 16, 32, 64, 128, 256):
+        if width not in (8, 16, 32, 64, 128, 256, 512):
             raise ValueError(f"veryl_litex: a memory port of {width} bits")
         row = max(width, 32)
         rows = max(((used or depth) * width + row - 1) // row, 1)
@@ -136,7 +136,7 @@ class OverlapRAM(LiteXModule):
     reads, and the other for the copier. There is no access from the bus."""
 
     def __init__(self, depth, width, lanes=1, used=None, written=False):
-        if width not in (8, 16, 32, 64, 128, 256):
+        if width not in (8, 16, 32, 64, 128, 256, 512):
             raise ValueError(f"veryl_litex: a memory port of {width} bits")
         row = max(width, 32)
         per_row, words = row // width, row // 32
@@ -171,14 +171,17 @@ class OverlapRAM(LiteXModule):
                 ).Else(data.eq(Replicate(self.dma_dat_w, words)), enable.eq(Replicate(self.dma_we, 4) << (word * 4))),
                 self.rdata.eq(Array(row_read[i * width:(i + 1) * width] for i in range(per_row))[column_read]),
             ]
-        for low in range(0, row, 16): # as in KernelRAM
-            memory = Memory(16, rows)
+        # As in KernelRAM, but what the copier writes a word at a time is in memories of 32 bits if they have 512 rows or less: a block RAM
+        # holds that many of them, and of 16 bits only half as much as it could.
+        piece = 32 if not written and rows <= 512 else 16
+        for low in range(0, row, piece):
+            memory = Memory(piece, rows)
             write, read = memory.get_port(write_capable=True, we_granularity=8 if written else 0, mode=NO_CHANGE), memory.get_port(mode=READ_FIRST)
             self.specials += memory, write, read
             self.comb += [
                 write.adr.eq(of_kernel if written else of_copier), read.adr.eq(of_copier if written else of_kernel),
-                write.dat_w.eq(data[low:low + 16]), write.we.eq(enable[low // 8:low // 8 + 2] if written else enable[low // 8]),
-                row_read[low:low + 16].eq(read.dat_r),
+                write.dat_w.eq(data[low:low + piece]), write.we.eq(enable[low // 8:low // 8 + 2] if written else enable[low // 8]),
+                row_read[low:low + piece].eq(read.dat_r),
             ]
 
 

@@ -15,9 +15,10 @@ import time
 
 import numpy as np
 
+from export import MEAN, STD
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLASSES = [0, 217, 482, 491, 497, 566, 569, 571, 574, 701]  # Imagenette's labels as ImageNet's
-MEAN, STD = np.float32([0.485, 0.456, 0.406]), np.float32([0.229, 0.224, 0.225])
 
 
 def crop(data):
@@ -48,31 +49,34 @@ class Programs:
     def __init__(self, paths, host, port):
         sys.path.insert(0, os.environ.get("ONNX_REMOTE_CLIENT", os.path.join(HERE, "../../hexagon-llm/common")))
         import onnx_remote_client as C
-        self.C, self.cli, self.ids = C, C.Client(host, port, io_timeout=60, keepalive=True), {}
+        self.C, self.cli, self.ids, self.pixels = C, C.Client(host, port, io_timeout=60, keepalive=True), {}, {}
         for p in paths:
             with open(p, "rb") as f:
                 data = f.read()
             self.ids[p] = "lcn_" + hashlib.sha1(data).hexdigest()[:12]
+            self.pixels[p] = b"\ninput 0 2 " in data  # (build.rb --pixels)
             self.cli.load_compiled(self.ids[p], data)
 
     def run(self, path, x):
-        """(logits, ms in the DSP's call)"""
+        """x: uint8 [3, 224, 224]. (logits, ms in the DSP's call, ms for the request)"""
+        x = np.ascontiguousarray(x) if self.pixels[path] else normalize(x)
+        t = time.perf_counter()
         r = self.cli.request("run_compiled", [x.reshape(-1)], artifact_id=self.ids[path], profiling=self.C.PROFILING_DETAILED)
-        return np.asarray(r.outputs[0])[:1000], sum(e.duration_us for e in r.profile if e.name.startswith("call_")) / 1e3
+        wall = (time.perf_counter() - t) * 1e3
+        return np.asarray(r.outputs[0])[:1000], sum(e.duration_us for e in r.profile if e.name.startswith("call_")) / 1e3, wall
 
 
 def bench(progs, seconds):
-    x = np.random.default_rng(0).standard_normal((3, 224, 224)).astype(np.float32)
+    x = np.random.default_rng(0).integers(0, 256, (3, 224, 224), np.uint8)
     ms, wall = {p: [] for p in progs.ids}, {p: [] for p in progs.ids}
     end = time.time() + seconds
     while time.time() < end:
         for p in progs.ids:
             for i in range(11):
-                t = time.perf_counter()
-                m = progs.run(p, x)[1]
+                _, m, w = progs.run(p, x)
                 if i:  # (the first after another program: cold caches)
                     ms[p].append(m)
-                    wall[p].append((time.perf_counter() - t) * 1e3)
+                    wall[p].append(w)
     for p in progs.ids:
         print("%-24s DSP median %.2f ms (%.2f - %.2f), request %.2f ms" % (
             os.path.basename(p), np.median(ms[p]), *np.percentile(ms[p], [5, 95]), np.median(wall[p])))
@@ -81,7 +85,7 @@ def bench(progs, seconds):
 def accuracy(progs, data, save):
     with np.load(data) as d:
         x, y = d["x"], d["y"]
-    out = {p: np.stack([progs.run(p, normalize(a))[0] for a in x]) for p in progs.ids}
+    out = {p: np.stack([progs.run(p, a)[0] for a in x]) for p in progs.ids}
     for p, v in out.items():
         print("%-24s top-1 %.2f %% of %d" % (os.path.basename(p), 100 * (v.argmax(1) == y).mean(), len(y)))
     if save:

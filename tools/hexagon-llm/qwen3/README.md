@@ -12,6 +12,27 @@ run_q8b.py CHECKPOINT tghx --prompt "The capital of France is" --max-new 20 --pr
 run_q8b.py CHECKPOINT tghx --eval-text held_out.txt                     # top-1 agreement and perplexity against fp32
 ```
 
+**With nfcxx alone (2026-12-25)**, one program with the LM head in it:
+
+```sh
+../common/decoder_onnx.py CHECKPOINT blk --terms 2 --head 2 --rows 32      # 28 layers, final norm, LM head, ArgMax
+../common/compile_nfcxx.rb blk/chunk_00_27.onnx tghx/chunk_00_27.tghx       # HEXAGON_SDK_ROOT, HEXAGON_TOOLCHAIN; no fork
+run_q8b.py CHECKPOINT tghx --scatter --prompt "The capital of France is"
+```
+
+| 32 rows, 256 slots, two int4 terms | device per pass | LM head | top-1 vs fp32, 224 tokens |
+|---|---|---|---|
+| the fork, 4 programs | 0.193 s | on the host, not counted | 97.8% |
+| nfcxx, 1 program | **0.152 s** | on the device, counted | 97.8% (219; the other 5 are within 0.2 in fp32's logits) |
+
+The fork's row is from 2026-12-06 (below), not measured again. The program is 1.83 GB, 4.5 s to load from the board's disk. The
+same two commands run `JackFram/llama-160m` (12 layers, a key head for each query head): 26.5 ms a pass, 219 of 224 (within 0.1).
+
+Limits: a matrix's inputs must be a multiple of 128 and at most 10240 (SmolLM2's 576 and Qwen3-8B's 12288 are not), a head's
+size a multiple of 64.
+
+The rest of this page is the fork's build.
+
 - `export_blocks.py`: layer matrices are group-wise int4, with 128 input rows per scale (`plamo3_onnx._qconst4_grouped`'s
   form, which the fork lowers to its HMX int4 GEMM with `ONNX_Q4_HMX=1`). `--terms 2` adds a second int4 matrix that quantizes
   the first one's residual. `--fuse-terms` makes the terms one GEMM: `[x, x]` times their codes stacked along K, the same sum

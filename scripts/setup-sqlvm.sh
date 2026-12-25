@@ -73,9 +73,9 @@ echo "generated $gen"
 
 dest=$root/build/sqlvm/$backend
 mkdir -p "$dest"
-# Rebuilt when the shim, the generated source, nfcc or QBE (Path B's code generator) changed (compiling it takes minutes on Path B).
+# Rebuilt when the shim, the generated source, nfcc or tools/pathb-cg (Path B's code generator) changed (compiling it takes minutes on Path B).
 stamp=$(cat "$root/lib/ast/nfcast_sqlvm_shim.c" "$root/lib/ast/nfcast_sqlvm_shim.h" "$gen" | sha256sum 2>/dev/null || cat "$root/lib/ast/nfcast_sqlvm_shim.c" "$root/lib/ast/nfcast_sqlvm_shim.h" "$gen" | shasum -a 256)
-stamp="${stamp%% *} $(git -C "$root" rev-parse HEAD:nfcc 2>/dev/null || echo nfcc) $(git -C "$root" rev-parse HEAD:3rd/qbe 2>/dev/null || echo qbe)"
+stamp="${stamp%% *} $(git -C "$root" rev-parse HEAD:nfcc 2>/dev/null || echo nfcc) $(git -C "$root" rev-parse HEAD:tools/pathb-cg 2>/dev/null || echo pathb-cg)"
 if [ -f "$dest/nfcast_sqlvm_shim.o" ] && [ "$(cat "$dest/stamp" 2>/dev/null)" = "$stamp" ]; then
   echo "up to date: $dest/nfcast_sqlvm_shim.o"
   exit 0

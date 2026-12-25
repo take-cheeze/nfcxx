@@ -30,7 +30,7 @@ bool nixShellFlag(NixShell &s, const Str &a, const std::function<Str(const Str &
   else if (startsWith(a, "-I") && a.size() > 2) s.include.push_back(a.substr(2));
   else if (a == "-i" && !s.script.empty()) s.interpreter = val(a);
   else if (a == "--keep" || commonFlag(a)) return false;
-  else throw Error("unrecognised flag '" + a + "' of nix-shell");
+  else if (!conf.flag(a, val)) throw Error("unrecognised flag '" + a + "' of nix-shell");
   return true;
 }
 

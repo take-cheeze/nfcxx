@@ -13,15 +13,9 @@
 #include <string_view>
 #include <vector>
 
-using Str = std::string;
-using Strs = std::vector<Str>;
-using StrSet = std::set<Str>;
-using StrMap = std::map<Str, Str>;
+#include "nfcast_nix.hpp"   // strings, files and JSON are shared with the interpreter of the language
 
-struct Error : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
-[[noreturn]] void sysErr(const Str &what);
+using namespace nfcast::nix;
 
 void logMsg(const Str &m);   // one line on stderr, whole even when several threads log
 extern std::function<void(const Str &)> logSink;   // where they go instead (daemon.cpp)
@@ -33,13 +27,7 @@ void warnMsg(const Str &m);
 extern int verbosity;
 
 // --- strings ---
-Strs splitStr(std::string_view s, char sep);        // keeps empty fields
 Strs words(std::string_view s, const char *seps = " \t\n\r");
-Str joinStr(const Str &sep, const Strs &v);
-Str trim(std::string_view s);
-bool startsWith(std::string_view s, std::string_view p);
-bool endsWith(std::string_view s, std::string_view p);
-Str replaceAll(Str s, const Str &from, const Str &to);
 Str shellQuote(const Str &s);
 Str printable(const Str &s);   // another's message for this terminal: without its colours and other control characters
 Str percentDecode(std::string_view s);
@@ -47,18 +35,10 @@ Str percentEncode(std::string_view s, const char *keep = "");
 Str getEnv(const char *n, const Str &def = "");
 
 // --- files ---
-Str readFile(const Str &path);
 void writeFile(const Str &path, std::string_view data, int mode = 0666);
-bool exists(const Str &path);   // lstat
-bool isDir(const Str &path);
-Str readLink(const Str &path);
 void mkdirs(const Str &path);
 void removeAll(const Str &path);
-Str canonPath(std::string_view path);   // lexical: no "." or "..", no trailing slash
 Str absPath(const Str &path);
-Str baseName(std::string_view path);
-Str dirName(std::string_view path);
-Strs listDir(const Str &path);          // sorted
 struct TmpDir {
   Str path;
   TmpDir();
@@ -118,37 +98,8 @@ struct SecretKey {
 };
 
 // --- JSON (lock files, registries, output) ---
-struct Json {
-  enum Kind { Null, Bool, Int, Float, String, Array, Object } kind = Null;
-  bool b = false;
-  int64_t i = 0;
-  double d = 0;
-  Str s;
-  std::vector<Json> a;
-  std::map<Str, Json> o;
-  Json() = default;
-  Json(bool v) : kind(Bool), b(v) {}
-  Json(int v) : kind(Int), i(v) {}
-  Json(int64_t v) : kind(Int), i(v) {}
-  Json(uint64_t v) : kind(Int), i((int64_t)v) {}
-  Json(double v) : kind(Float), d(v) {}
-  Json(const Str &v) : kind(String), s(v) {}
-  Json(const char *v) : kind(String), s(v) {}
-  static Json array() { Json j; j.kind = Array; return j; }
-  static Json object() { Json j; j.kind = Object; return j; }
-  Json &operator[](const Str &k) { if (kind == Null) kind = Object; return o[k]; }
-  const Json *get(const Str &k) const { auto it = o.find(k); return it == o.end() ? nullptr : &it->second; }
-  const Str &str(const Str &k) const;         // a string member that must exist
-  Str strOr(const Str &k, const Str &def) const;
-  void push(Json j) { kind = Array; a.push_back(std::move(j)); }
-  Str dump(int indent = -1, int level = 0) const;
-  static Json parse(std::string_view s);
-  bool operator==(const Json &) const = default;
-};
-void jsonQuote(Str &out, std::string_view s);
 extern int jsonPretty;           // --pretty 1, --no-pretty 0; -1: when the output is a terminal
 Str jsonText(const Json &j);     // as a command prints it
-Str jsonFloat(double d);
 
 // --- configuration (nix.conf, NIX_CONFIG, --option) ---
 struct Config {
@@ -177,11 +128,24 @@ struct Config {
   Str bashPromptPrefix, bashPromptSuffix;
   StrSet features;   // experimental-features: only some change anything here, as flakes are always on
   bool feature(const Str &name) const { return features.count(name) != 0; }
+  std::optional<Strs> nixPath;      // $NIX_PATH counts more than nix.conf; without either the channels are used
+  Strs include;                     // -I: before that
+  std::map<Str, Json> other;        // the rest, by name, when they are set
+  bool on(const Str &name) const;   // one of the rest; so are these
+  uint64_t num(const Str &name) const;
+  Str text(const Str &name) const;
+  Strs items(const Str &name) const;
+  StrMap pairs(const Str &name) const;
+  std::vector<std::pair<Str, Str>> given;   // by flags, for processes that work for this one
+  bool loaded = false;
   void set(Str key, const Str &val);
+  bool flag(const Str &arg, const std::function<Str(const Str &)> &val);   // "--NAME VALUE", "--NAME", "--no-NAME", "--extra-NAME VALUE"
   void load();
-  std::vector<std::pair<Str, Json>> show() const;   // all settings that this program knows, in order; secrets are left out
+  std::vector<std::pair<Str, Json>> show() const;   // in order; secrets are left out
+  Json describe() const;
 };
 extern Config conf;
+Strs splitSearchPath(const Str &path);
 void needFeature(const Str &name, const Str &why = "");   // throws when it is not enabled
 
 // --- the host agent and the namespace ---
@@ -193,6 +157,7 @@ Str hostPath(const Str &p);   // a path as host programs see it: /nix/... is und
 void enterNamespace(int argc, char **argv);   // returns in the child only
 int hostTerminal(const Strs &argv);   // with this process's own input and output; its exit code
 extern Str startDir;   // where the command was started, when this process is elsewhere
+void leaveStore();   // before execInStore(), for this tool on another store
 [[noreturn]] void execInStore(const Strs &argv, const StrMap &env);   // the last step of run, shell and develop
 void showHostStore();   // in a forked child that runs a host program inside the namespace: the host's store under ours
 struct RunResult {

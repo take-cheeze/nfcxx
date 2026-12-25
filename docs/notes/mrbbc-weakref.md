@@ -13,8 +13,9 @@ The lowering sends the last two by name (as Fiber#alive?), unless the program de
 receiver that is not a WeakRef raises NoMethodError. The instance is an ordinary object whose ivar `ref` holds the
 foreign reference, so the instance keeps no object alive; the reference is the weak part.
 
-Not done: the weakref gem's delegation (`WeakRef` is not a `Delegator`, so other methods are not forwarded to the
-object), `weakref_alive?` and `__getobj__` only (no `method_missing`), and `ObjectSpace::WeakMap` (see below). The
+A method that `WeakRef` has none of itself goes to the object (`weakref_forward`), as does `respond_to?`, where the call reaches the
+runtime's miss path: in a program that defines `method_missing`, or one lowered with `--compact`. Not done: the forwarding in other
+programs (NoMethodError), the methods of Object (`==`, `to_s`, `inspect` are the reference's own), and `ObjectSpace::WeakMap` (see below). The
 program's `require "weakref"` is not needed: the class is builtin.
 
 Cycles under the collector: the mark-and-sweep collector frees a cycle with no root whether its back-edge is strong or a

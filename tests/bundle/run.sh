@@ -154,18 +154,14 @@ else
   echo "skip nfcxx --bundle-libs (EDG not built: scripts/setup-edg.sh)"
 fi
 w=$tmp/nfcc; mkdir -p "$w/lib"
-if [ -x build/qbe/qbe ] || [ "${NFCXX_BACKEND:-}" = gcc ]; then
-  # The libraries by gcc (QBE code has local-exec TLS only, which a shared object cannot use), the program by nfcc.
-  # The bundle is linked through -L only: it needs no run-time path to the libraries.
-  if out=$(gcc -shared -fPIC -O1 $d/liba.c -Wl,--version-script=$d/liba.map -Wl,-soname,liba.so -o "$w/lib/liba.so" 2>&1 &&
-           gcc -shared -fPIC -O1 $d/libb.c -L"$w/lib" -la -Wl,-soname,libb.so -o "$w/lib/libb.so" 2>&1 &&
-           ./nfcc $d/main.c -L"$w/lib" -lb -la -Wl,-rpath,"$w/lib" -pthread -o "$w/main" 2>&1 &&
-           ./nfcc --bundle-libs $d/main.c -L"$w/lib" -lb -la -pthread -o "$w/main.b" 2>&1); then
-    check "nfcc --bundle-libs" "$w" "'$w/main'" "'$w/main.b'"
-  else bad "nfcc --bundle-libs (build)" "$out"; fi
-else
-  echo "skip nfcc --bundle-libs (QBE not built: scripts/setup-qbe.sh)"
-fi
+# The libraries by gcc (Path B's code has local-exec TLS only, which a shared object cannot use), the program by nfcc.
+# The bundle is linked through -L only: it needs no run-time path to the libraries.
+if out=$(gcc -shared -fPIC -O1 $d/liba.c -Wl,--version-script=$d/liba.map -Wl,-soname,liba.so -o "$w/lib/liba.so" 2>&1 &&
+         gcc -shared -fPIC -O1 $d/libb.c -L"$w/lib" -la -Wl,-soname,libb.so -o "$w/lib/libb.so" 2>&1 &&
+         ./nfcc $d/main.c -L"$w/lib" -lb -la -Wl,-rpath,"$w/lib" -pthread -o "$w/main" 2>&1 &&
+         ./nfcc --bundle-libs $d/main.c -L"$w/lib" -lb -la -pthread -o "$w/main.b" 2>&1); then
+  check "nfcc --bundle-libs" "$w" "'$w/main'" "'$w/main.b'"
+else bad "nfcc --bundle-libs (build)" "$out"; fi
 
 # --- refusals ------------------------------------------------------------------------------------------------------
 out=$("$B" /bin/sh -o "$tmp/x" 2>&1; echo "rc=$?")

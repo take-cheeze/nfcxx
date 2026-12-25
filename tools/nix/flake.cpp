@@ -179,7 +179,7 @@ LockedFlake lockFlake(const Input &ref, const LockFlags &f) {
     Json x = list(p), o = Json::array();
     o.push(x), o.push(Json(r)), overrides.push(o);
   }
-  l["update"] = Json(f.update), l["write"] = Json(f.write), l["recreate"] = Json(f.recreate), l["commit"] = Json(f.commit);
+  l["update"] = Json(f.update), l["write"] = Json(f.write), l["recreate"] = Json(f.recreate), l["commit"] = Json(f.commit), l["strict"] = Json(f.strict);
   l["updates"] = updates, l["overrides"] = overrides, l["base"] = absPath("."), l["verbose"] = Json(verbosity != 0);
   l["summary"] = conf.commitSummary, l["reference"] = f.reference, l["output"] = f.output;
   q["input"] = ref, q["flags"] = l;
@@ -229,9 +229,9 @@ Str flakeFingerprint(const LockedFlake &f) {
 }
 
 void callFlake(const LockedFlake &f, Value &out) {
-  static Value *fn = nullptr, *fetch = nullptr;
-  if (!fn) {
-    evalText(callNix, "/", *(fn = newValue()));
+  static Root fn, fetch;
+  if (!fn.v) {
+    evalText(callNix, "/", *(fn = newValue()).v);
     fetch = newValue();
     fetch->w = tPrimOp;
     fetch->p = new PrimOp{"fetchLockedInput", 1, [](Value **a, Pos p, Value &o) {
@@ -247,6 +247,6 @@ void callFlake(const LockedFlake &f, Value &out) {
   sourceInfo(f.src, b);
   b.into(info);
   dir.mkStr(f.dir);
-  Value *args[4] = {new Value(lock), new Value(info), new Value(dir), fetch};
-  callFn(*fn, 4, args, out, 0);
+  Value *args[4] = {newValue(lock), newValue(info), newValue(dir), fetch};
+  callFn(*fn.v, 4, args, out, 0);
 }

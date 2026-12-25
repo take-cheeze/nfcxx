@@ -95,6 +95,7 @@ struct Insn {
   int ext = 0;          // 0 unless this instruction is widened by a prefix
   std::string name;     // mnemonic
   std::vector<std::uint32_t> args;  // operands in order, unsigned as read; the signed ones are reinterpreted by the op
+  bool kernel = false;  // a send to the Kernel constant made a self call (decode_lowered)
 };
 
 // The instructions of an irep's iseq, in order. Throws ReadError for an unknown opcode, an EXT prefix that is not

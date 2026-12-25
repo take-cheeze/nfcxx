@@ -1,0 +1,83 @@
+# a sum into another register is a lea on amd64, a zero an xor and a comparison with zero a test, but not where a
+# jump, a set or a select reads the flags of the sum or crosses them
+
+export
+function w $sumjmp(l %a, l %b) {
+@start
+	%c =l add %a, 16
+	jnz %c, @nz, @z
+@nz
+	%d =l add %a, %b
+	%e =l add %d, %a
+	%r =w copy %e
+	ret %r
+@z
+	ret 77
+}
+
+export
+function l $sumset(l %a, l %b) {
+@start
+	%c =l add %a, %b
+	%t =w ceql %c, 0
+	%x =l extuw %t
+	%y =l mul %x, 1000
+	%u =l add %y, %a
+	%v =l add %u, %c
+	ret %v
+}
+
+export
+function l $sumsel(l %a, l %b) {
+@start
+	%c =l add %a, %b
+	%n =w cnel %c, 0
+	jnz %n, @t, @f
+@t
+	jmp @j
+@f
+	jmp @j
+@j
+	%p =l phi @t %a, @f 0
+	%q =l add %p, %b
+	ret %q
+}
+
+export
+function w $zerocmp(w %a, w %b) {
+@start
+	%s =w csltw %a, 0
+	%g =w csgtw %b, 0
+	%u =w cugtw %a, 0
+	%z =w ceqw %b, 0
+	%x =w shl %g, 1
+	%y =w shl %u, 2
+	%k =w shl %z, 3
+	%r =w or %s, %x
+	%r =w or %r, %y
+	%r =w or %r, %k
+	ret %r
+}
+
+export
+function w $narrow(w %a, w %b) {
+@start
+	%c =w add %a, 2147483647
+	%d =w add %a, %b
+	%e =w xor %c, %d
+	%f =w add %e, %a
+	ret %f
+}
+
+# >>> driver
+# extern int sumjmp(long, long), zerocmp(int, int), narrow(int, int);
+# extern long sumset(long, long), sumsel(long, long);
+# int main() {
+# 	if (sumjmp(-16, 5) != 77 || sumjmp(3, 4) != 10) return 1;
+# 	if (sumset(7, -7) != 1007 || sumset(7, 1) != 15) return 2;
+# 	if (sumsel(7, -7) != -7 || sumsel(7, 1) != 8) return 3;
+# 	if (zerocmp(-5, 0) != (1|4|8) || zerocmp(0, 3) != 2 || zerocmp(4, -1) != 4) return 4;
+# 	if (narrow(5, 9) != (int)((5u + 2147483647u) ^ 14u) + 5) return 5;
+# 	return 0;
+# }
+# <<<

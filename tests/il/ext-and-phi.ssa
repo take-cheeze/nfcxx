@@ -1,0 +1,30 @@
+# x & sext8(x | 64) for an x of 8 bits that comes through a phi: the and may have bit 7 set, so its sign
+# extension is not a copy (the phi was taken for one of 7 bits by the check of the second operand, because the
+# check of the first one, which failed, had left it marked)
+
+export function w $f(w %a, w %b) {
+@start
+	%x0 =w extub %a
+	jnz %b, @one, @two
+@one
+	jmp @end
+@two
+	%x1 =w extub %b
+	jmp @end
+@end
+	%x =w phi @one %x0, @two %x1
+	%y =w or 64, %x
+	%z =w extsb %y
+	%m =w and %x, %z
+	%r =w extsb %m
+	ret %r
+}
+
+# >>> driver
+# extern int f(int, int);
+# int main(void) {
+# 	if (f(0x80, 1) != -128 || f(0x7f, 1) != 0x7f || f(0xff, 1) != -1 || f(5, 0) != 0)
+# 		return 1;
+# 	return 0;
+# }
+# <<<

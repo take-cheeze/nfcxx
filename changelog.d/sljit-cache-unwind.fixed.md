@@ -1,1 +1,0 @@
-- qbemir's sljit code loaded from the code cache no longer crashes at random (an unwind table was built from uninitialised memory).

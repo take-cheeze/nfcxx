@@ -13,7 +13,7 @@ typedef unsigned long size_t;
 #define __device__
 #define __global__
 #define __host__
-#define __forceinline__
+#define __forceinline__ __attribute__((always_inline))
 #define __align__(n) __attribute__((aligned(n)))
 #define __builtin_align__(n) __attribute__((aligned(n)))
 extern "C" void __nfcxx_syncthreads(void);

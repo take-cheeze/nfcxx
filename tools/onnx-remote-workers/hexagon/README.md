@@ -15,6 +15,18 @@ board (`build_here.sh`: gcc for the stub, g++ -std=c++17, `-lcdsprpc` from `/usr
 `--cross` and `CXX` / `CC` / `LDFLAGS`. The binary lands in `~/onnx-remote/worker-nfcxx/` on the board; the board's standard
 worker is `~/onnx-remote/worker/onnx-remote-hexagon-worker` (`/mnt/data/cache/claude-work/plamo-q8b/q4bench/worker.sh` starts it).
 
+## Unloading and stopping
+
+- `unload` (`onnx_remote_client.Client.unload(artifact_id=...)`, without an id every program) closes programs. The memory is back
+  within about 0.3 s once the last one is closed; a skel built since `tg_graph_close` frees its weights, buffers and threads gives
+  them back on its own too.
+- Stop the worker with SIGTERM or SIGINT, not SIGKILL. It finishes the request under way, closes its programs and exits. When it
+  dies during a FastRPC call (one is always pending, in libcdsprpc's listener), the kernel driver keeps the DSP heap and its place
+  in the DSP's 32-bit address space until a reboot. PLaMo 3's 1.36 GB then loads no more: "weight upload failed: -2147482622".
+- One DSP process has room for some 39 programs of 4 threads. `load_compiled` starts the threads and takes the buffers, so running
+  out shows there: the worker then unloads the other programs and tries once more. A client whose program was unloaded gets
+  "compiled artifact is not attached" and loads it again.
+
 The section below is onnxsim's README section on this worker as it was at b5e0c853 (its paths are onnxsim's of that time; the
 tinygrad bridge scripts it names were since moved to nfcxx's `tools/hexagon-llm` or retired).
 

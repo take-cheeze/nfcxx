@@ -35,7 +35,7 @@ tests/mrbbc/reader/run.sh
 tests/mrbbc/lower/run.sh
 ```
 
-Both exit 77 when mrbc, the mruby interpreter or QBE is missing; `MRBC`, `MRUBY` and `QBE` override the paths.
+Both exit 77 when mrbc, the mruby interpreter or a code generator is missing; `MRBC` and `MRUBY` override the paths.
 
 `mrbbc_lower --report-all program.rite` writes no IR and lists every refusal of the program, one per line
 (`<function> (<method>): refused: ...`), instead of stopping at the first, and on stderr how many functions have one; it
@@ -48,16 +48,21 @@ The same command also accepts existing `.mrb` files and [bytecode from other fro
 
 ```sh
 scripts/setup-mrbbc.sh
-scripts/setup-qbe.sh
 mkdir -p build/ruby-app
 OUT_DIR=build/ruby-app OUT_SYMBOL=app \
   bundle exec scripts/bc2cpp app.rb > build/ruby-app/app.ir
 bundle exec ruby scripts/pathb-qbe-emit.rb build/ruby-app/app.ir > build/ruby-app/app.ssa
-build/qbe/qbe build/ruby-app/app.ssa > build/ruby-app/app.s
+scripts/mrbbc-codegen build/ruby-app/app.ssa > build/ruby-app/app.s
 cc -std=c99 -DMRBBC_VALUE=8 build/ruby-app/app.s \
   tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/driver.c -o build/ruby-app/app
 build/ruby-app/app
 ```
+
+`scripts/mrbbc-codegen` makes the assembly of every native build of mrbbc. It runs
+Path B's own code generator, `tools/pathb-cg` ([pathb-cg.md](pathb-cg.md)), which it builds when a source changed; `QBE=PATH` is another one with its
+command line. A program that it does not compile is an error. Against QBE, which it replaced, the
+compiled `pathb-ssa`, `pathb-c-emit` and `pathb-qbe-emit` execute 2 to 4% more instructions and take up to 2.5% longer, and
+their code is made in about 60% of the time.
 
 The command writes Path B IR to stdout and keeps `app.mrb` in `OUT_DIR`. With no `OUT_DIR` or `OUT_SYMBOL`, these
 default to the first input's directory and its sanitized basename. Pass multiple Ruby files in load order to compile
@@ -78,9 +83,9 @@ Other unsupported constructs retain mrbbc's `refused:` diagnostic and status 3. 
 stdout, even if an alternate lowerer printed partial output; option errors exit 2 and missing tools or I/O errors
 exit 1. The bytecode artifact may remain after a refusal.
 
-`bundle exec ruby tests/bc2cpp/mrbbc_backend.rb` checks this route, including runtime execution through QBE in all
+`bundle exec ruby tests/bc2cpp/mrbbc_backend.rb` checks this route, including runtime execution in all
 three layouts, multi-file classes and blocks under GC stress, frontend controls and atomic refusal. It requires the
-two setup commands above (or `BC2CPP_MRBBC_LOWER` and `QBE` paths); it uses no C mrbc or reference interpreter.
+two setup commands above (or a `BC2CPP_MRBBC_LOWER` path); it uses no C mrbc or reference interpreter.
 
 ### Other bytecode inputs
 
@@ -660,6 +665,9 @@ A file compilation event does not imply that execution of that file completed. E
 not a complete configuration snapshot; arbitrary environment values and generated eval source text are not exported.
 `ruby tests/mrbbc/discovery/run.rb` checks load order, require-once, autoload, eval, input hashes, repeatability, Bundler-style re-exec and failures
 without Discourse dependencies. The generic recorder is also available as `scripts/world-discover.rb --root DIR --output FILE`.
+A boot alone does not run the code that a request writes as a string (a serializer's attributes) or autoloads, so
+`--probe FILE` runs FILE after the entry and records that too; `discourse-discover.sh` passes `worlds/discourse/probe.rb`
+(`WORLD_PROBE=` for another one, or empty for none). A generated text that no recorded run made has no compiled unit.
 
 Method-level native coverage is available with `bundle exec ruby tests/bc2cpp/mrbbc_discourse.rb`: 36 cases compare
 Git URL normalization, tracking-query filtering and normalized paths from hash-checked snapshots of the pinned
@@ -850,7 +858,7 @@ OUT_DIR=build/driver-state-io OUT_SYMBOL=state \
   bundle exec ruby bc2cpp/tools/bc2cpp/bc2cpp.rb \
   scripts/nfcxx-state.rb tests/mrbbc/nfcxx/state_io_entry.rb > build/driver-state-io/state.ir
 bundle exec ruby scripts/pathb-qbe-emit.rb build/driver-state-io/state.ir > build/driver-state-io/state.ssa
-build/qbe/qbe build/driver-state-io/state.ssa > build/driver-state-io/state.s
+scripts/mrbbc-codegen build/driver-state-io/state.ssa > build/driver-state-io/state.s
 cc -std=c99 -DMRBBC_VALUE=8 -DMRBBC_LIBUV=1 build/driver-state-io/state.s \
   tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mrbrt_uv.c tests/mrbbc/runtime/uv_driver.c \
   $(pkg-config --cflags --libs libuv) -o build/driver-state-io/state
@@ -901,7 +909,6 @@ explicitly at compile time. No dynamic require or source rewriting is needed.
 
 ```sh
 scripts/setup-mrbbc.sh
-scripts/setup-qbe.sh
 bundle exec ruby scripts/setup-mrbbc-scripts.rb
 scripts/nfcxx-state-records inputs a.cpp b.cpp $'\x1e' > state.bin
 NFCXX_STATE_RECORDS_BACKEND=mrbbc bash tests/driver-state-records/run.sh
@@ -1192,13 +1199,11 @@ stderr, status and the files written compared.
 #### Built by default
 
 `scripts/setup-mrbbc-scripts.sh` builds every helper of `HELPER_LIST` when the prerequisites are there, and otherwise
-prints one line saying which is missing and succeeds: QBE (`scripts/setup-qbe.sh`), the Gemfile's gems (`bundle install`:
+prints one line saying which is missing and succeeds: a code generator (`scripts/mrbbc-codegen`), the Gemfile's gems (`bundle install`:
 bc2cpp needs Prism 1.9.0), libuv's development files (`pkg-config libuv`), a C and a C++ compiler and the
-`3rd/mruby-onig-regexp` submodule. It builds mrbbc_lower (when it is missing or older than `tools/mrbbc`) and Onigmo itself.
-`scripts/setup-qbe.sh`, a step of the README's setup, runs it at its end, so a normal setup gets the helpers; a build that
-fails is reported and the setup still succeeds, because the helpers are optional. `--require` (or
-`NFCXX_SETUP_MRBBC_SCRIPTS_REQUIRE=1`) makes a skip or a failure an error. Under CI (`CI` set) `setup-qbe.sh` leaves them
-out, since most jobs that build QBE do not run the driver; `NFCXX_SETUP_MRBBC_SCRIPTS=1|0` overrides either default.
+`3rd/mruby-onig-regexp` submodule. It builds mrbbc_lower (when it is missing or older than `tools/mrbbc`), Onigmo and the code generator (`tools/pathb-cg`) itself.
+It is a step of the README's setup; a build that fails is reported and the script still succeeds, because the helpers are
+optional. `--require` (or `NFCXX_SETUP_MRBBC_SCRIPTS_REQUIRE=1`) makes a skip or a failure an error.
 
 The driver does not build them itself. A compile would then block on a build that needs gems and tools a
 compile does not, and parallel compiles (make -j) would race to build the same files; a build that failed would be retried by
@@ -1224,19 +1229,19 @@ scripts/nfcxx-sanitize.rb   (then one input per line: repository-relative, or ab
 
 The inputs are what the build actually read: the helper's sources; every Ruby file the build's Ruby steps loaded (bc2cpp and
 mrbc_rb as the mrbbc backend requires them, `pathb-qbe-emit.rb`, `mrbbc_build.rb`, `scripts/nfcxx-mrbbc.rb` and the setup
-script; `record_features.rb`, loaded with `ruby -r`, lists them at exit); the runtime's C files and headers (`cc -MM`); the QBE
-and mrbbc_lower executables the build ran (wherever `QBE` and `BC2CPP_MRBBC_LOWER` put them); mrbbc_lower's sources; the
+script; `record_features.rb`, loaded with `ruby -r`, lists them at exit); the runtime's C files and headers (`cc -MM`);
+`scripts/mrbbc-codegen` and the sources of `tools/pathb-cg` (or the file that `QBE` names); the mrbbc_lower executable (wherever `QBE` and
+`BC2CPP_MRBBC_LOWER` put them); mrbbc_lower's sources; the
 Onigmo archive and header; `Gemfile.lock`. A helper is fresh when it has its stamp and no listed input is newer than it or
-gone. So an edit to a bc2cpp file the build loads, a rebuilt QBE or lowerer, or a new `HELPER_LIST` entry (it edits
+gone. So an edit to a bc2cpp file the build loads, or to `tools/pathb-cg`, a rebuilt lowerer, or a new `HELPER_LIST` entry (it edits
 `nfcxx-mrbbc.rb`) makes the helpers stale; an edit to one of the bc2cpp files the mrbbc backend never loads
 does not. The check reads the stamp and stats each listed file; `tests/driver-mrbbc/run.rb` prints the
 cost and requires it under 1 ms.
 
 The digest serves the setup. A helper whose stamp's digest equals the digest of its current settings (`MRBBC_VALUE`, `CC`
-and its version, `RT_CFLAGS`, the QBE and lowerer paths, the helper's entry) and of the listed files' current contents is not
+and its version, `RT_CFLAGS`, the code generator and lowerer paths, the helper's entry) and of the listed files' current contents is not
 rebuilt: its time is refreshed, which makes it fresh again. That covers a checkout or a cache restore that leaves the inputs
-newer than the executable with the same bytes, and `setup-qbe.sh`'s rebuild of QBE (the same bytes for the same sources and
-directory). `--check` does only that and fails when a helper would have to be built (it needs no gems); `--force` rebuilds.
+newer than the executable with the same bytes, and a rebuild of the code generator that gives the same bytes. `--check` does only that and fails when a helper would have to be built (it needs no gems); `--force` rebuilds.
 
 `scripts/nfcxx-mrbbc-fresh.sh` is the same rule in bash 3 for the launchers. `tests/driver-mrbbc/run.rb` checks that every
 launcher uses it for its own executable and that it agrees with `NfcxxMrbbc.stamp_fresh?` on a set of cases (no stamp, a
@@ -2079,6 +2084,30 @@ other receiver or bound the Range is made and the ordinary code runs, so bounds 
 that a local holds is made. A receiver register that stands for an Array that is not made (a rest parameter, a parameter
 passed as values) is left alone. The closed-world conditions are those of ARY_OPERAND (`ary_operand_core` for `[]`).
 
+**Where a temporary's value goes** (`RegFlow`). `temp_read`, `straight` and `passes` see one run of straight-line code. `RegFlow`
+follows the falls, the jumps, `ENTER`'s entries and the raise of a protected instruction to its handler, for one register that no
+block sees, and answers two questions: which instructions read the value that one leaves (`reads`), and whether all that a read
+may get comes from given instructions (`only_from`). It walks from the instruction asked about and stops where the register is
+written, so a question costs what the value's life does (a walk of 4000 instructions is given up). Its users:
+
+- OWN_SUM: in `"[" + (x ? x : "n") + "]"` the left operand is new on every path, so both sums append. The left operand may also
+  be one of several new Strings.
+- PIECE and JOIN_OWN (`far_append`): an arm of `s << (c ? "a" : "b")`, `"#{x ? xs.join : "none"}"` or `sum + (c ? "a" : "b")` is
+  appended where it stands, and the code goes past the operator. Between the arm and the operator there is only a jump, or
+  nothing. Only in a function with no catch table. The literal arms of an interpolation call no method, so they need no closed
+  world, as with PIECE.
+- CHR_LOCAL's `case` (`chr_whens`).
+
+STR_ARG also takes the first literal of `split(sep, limit)` and of `start_with?` and `end_with?` of more than one argument.
+Over the repository's scripts and tests this gives 10% more in-place sums and 11% more shared literal arguments. The scripts that
+profiles are taken of spend little there, so their instruction counts hardly move.
+
+Two uses were left out because nothing here has them. No function with a `rescue` or an `ensure` has a character local that is
+compared with a character, so CHR_LOCAL still asks for no catch table. A slice (`t = s[a..b]`) that is only compared or appended was not found on the paths
+the profiled scripts run: the slices they make are kept. The unboxed Float locals keep their own code for making the value
+(`materialize`): they decide per kind of operator, share boxes between partners and have a pair per protected region, none of
+which a character needs. What the two share is `prepend_body` and the reads that `reg_use` gives.
+
 **Characters kept in a local** (CHR_LOCAL, `ChrLocals`). A scanner's `c = s[i]` is compared on every path and kept on few, so
 "does the String escape" has no useful yes or no. The String is made where it is needed instead. In a function with no catch
 table, for a local that no block reads or sets, an int variable of the function holds the byte and the String's encoding
@@ -2095,16 +2124,64 @@ it is off for 16-byte values and for 8-byte values on a 32-bit target.
 reads it (`chr_whens` follows the jumps, and refuses if another value of the register can get there). `when true` is not such
 a literal, as the register of a byte is `true`. The `GETIDX` of `case s[i]` is taken the same way, with no local.
 
+**The byte of a character in place** (`emit_chr_at`). CHR_EQ and CHR_LOCAL read the byte with the tests of `mrbbc_chr_at`
+written out: the kind of the object, its `sub` byte, a small Integer index, and the length. They decide everything the call
+decides, so there is no call behind them. A program lowered for size (`--compact`) keeps the call.
+
+**A character in a constant set** (CHR_SET, `const_string_reg`, `emit_chr_in`). `WS.include?(c)` of a byte is a bit test when `WS`
+is always one frozen String literal: every assignment of a constant of that name is a `SETCONST` right after an `FSTRING` of
+the same bytes, with no jump between them, and `const_resolve` finds the program's constant from there. The constant is still
+read, so one that is not set yet raises as before. The rule asks for the closed constants (`closed_world_consts`), so a
+`const_set`, `remove_const`, `const_get` or `const_missing` in the program turns it off, as `--no-closed-consts` and `--module`
+do. A literal that is not frozen can change, so it is left to `mrbbc_chr_include`.
+
+**The literal of a comparison** (STR_CMP_IC, `emit_str_cmp`). The literal of `x != "lit"` was looked up in the table of frozen
+literals at each evaluation. The site now keeps it in a cell, as FSTRING_IC does, and loads it when `x` is a String. Any other
+`x` gets a new String as before. This assumes nothing about the program, so `--module` has it too.
+
 **Joins that are only appended** (JOIN_OWN, `join_own`). `"(" + xs.map { ... }.join(" ") + ")"` and `"(#{xs.join(" ")})"` made
 the joined String to copy it once. When the append right after is the join's only reader, and its left operand is a String that
 nothing else holds (an interpolation's, or OWN_SUM's), `mrbbc_join_own` appends the pieces. It does so for an Array of plain
 Strings in the left operand's encoding. Anything else (an item with a `to_s`, a nested Array) joins as before, with nothing done
 first. The Array of the `map` is still made: an item that is not a String has its `to_s` called after the whole `map` ran.
 
-**Literals that are only an argument** (STR_ARG, `str_arg`). The literal of `s.start_with?("x")` or `xs.join(", ")` was a new
-String per call. The methods in `str_arg`'s table do not keep the argument, give it back or pass it to code of the program when
-the receiver is a String, or an Array for `join`, so for such a receiver `mrbbc_str_new_arg` gives the site's one frozen String. For any
-other receiver it makes a new one (`Array#index` and `count` call the items' `==` with the argument). A method belongs in the table only after reading its runtime code for those three things.
+**Literals that a call only reads** (STR_ARG, `str_arg`). The literal of `s.start_with?("x")`, `xs.join(", ")`, `"lit".b` or
+`stmt(x, "  ")` was a new String per call. When the method only reads it, the literal is the site's one frozen String.
+
+**What a method does with an argument** (ARG_USE, `mrb_lower_summ.hpp`). "Only reads" means that no use shows whether the String
+is a new one: it is not kept, given back, changed or passed to code that is not known, and nothing asks for its identity or its
+frozen state. There are two sources:
+
+- the core's methods have a table (`core_use`): what the runtime's code of a name does with a String receiver, with the
+  arguments of a String receiver, and with those of an Array receiver. An entry needs its runtime code read. `s.split(x)` may
+  have a Regexp, which leaves `s` in `$~`, so only its argument is free. `Array#index` and `count` call the items' `==` with the
+  argument, so they are entries for a String receiver only. As the lowering does not know the receiver's class, a literal
+  argument asks for it at run time (`mrbbc_str_new_arg`), and any other receiver gets a new String;
+- the program's methods are read (`scan_param`): a walk over the paths of the body with the set of registers that hold the
+  parameter. An instruction that is not listed is a use, and so is a register that a block names, a `rescue` in the body, a
+  splat, keywords, `super`, `binding` and a key of a `[]`. A parameter passed on has the use of the callee's, so parameters are
+  solved together until none changes, starting from "only reads" (methods may call each other).
+
+A call may run any of the program's methods of its name, so all must only read the argument (`only_program_bodies`). It gives none,
+and the literal stays a new String, when anything else could answer the call: a name of the core or of a gem, an alias, a
+`define_method`, a run-time accessor or a `method_missing`. A closed-world rule, off with `--module`.
+
+The gain is small in the scripts here (0.1% of the instructions of `pathb-c-emit` and `pathb-qbe-emit`): of the Strings that are
+still made from literals, most start a sum or an interpolation, and 3% to 9% are arguments or receivers.
+
+**Hash lookups that repeat a key** (HASH_HINT, `hash_index` in `mrbrt.c`). `h.key?(k) ? h[k] : 0`, `h[k] ||= v` and a run of
+reads of one key asked the index for the same key each time, and computed its code each time. A Hash with an index keeps the
+place its last lookup found (`fl.hint`) and looks at the key there first. A key found there is the key wherever the hint came
+from, since a Hash holds a key once, so deleting, moving or adding keys resets nothing. `compare_by_identity` and Hashes below
+`HASH_INDEX_MIN` keys do not use it; a static Hash (ROM_LIT) has fewer keys and may be in read-only memory, so nothing is
+written to it. A store after a lookup that missed (`mrbbc_hash_set`) puts the key into the index with the code the lookup
+computed (`hash_index_put`); it used to be computed again at the next lookup. This is all in the runtime, so it needs no closed
+world. A slot remembered per site for a literal key was considered and left out: in the three Path B scripts nearly all literal
+keys are Symbols in Hashes of two or three keys, found at the first or second key (`mrbbc_getidx` compares them in place).
+
+**Iterators of a plain Array.** `mrbbc_it_begin` takes `each` and `map` of an Array before anything else, in a frame of its own.
+`mrbbc_enum_wrap`, which a program with an Enumerable class of its own calls before each such send, answers for an Array or a
+Hash from the header's kind.
 
 **Strings that are only appended or added** (PIECE, `piece_next` in `lower_irep`). A String that only the next instruction
 reads, to append it or add it, is not made:
@@ -2122,13 +2199,21 @@ whose flag the operator's code would clear.
 
 **Sums that append to their left operand** (OWN_SUM, `own_add` in `lower_irep`). `"(" + x + ")"` copied everything so far at
 each `+`. The String of the `STRING` is new and in a temporary, and until the `ADD` that reads it only registers above it are
-written, in the same straight-line code, so nothing else holds it. A core `+` gives a new String again or raises, and so does
+written, so nothing else holds it (`RegFlow`, above, over jumps too). A core `+` gives a new String again or raises, and so does
 an interpolation, so each `ADD` of the chain is one that may append: `mrbbc_append_own` for two Strings of one encoding, and
 `mrbbc_append_lit` for a literal (PIECE). For another operand the ordinary code runs. A chain that starts with any other value
 (`x + "a" + y`) is left out: a program's `+` may give a String that it keeps. The sums of a literal array,
 `[a] + xs + [b]`, are the same: `mrbbc_append_own` for two Arrays, and `mrbbc_vals_concat` for a literal array on the right
 (ARY_OPERAND), whose items are pushed. A loop of three such sums takes a quarter less time. The closed-world condition is that `+` is the
 core's (`ary_operand_core`). As with PIECE, neither the sum nor its operands are kept as unboxed Floats (`ary_rhs`).
+
+**Room for the pieces** (STR_ROOM, `str_room` in `mrb_lower_plans.hpp`). The String that an interpolation or a sum appends to
+starts as its first literal, often empty, so most outgrew the object and paid for a malloc, a copy and a free. The `STRING` now
+asks `mrbbc_str_new_room` for room in the object: the bytes of the literal pieces and 24 for each other piece, at most 127 (8 and
+47 with 32-bit pointers). It is only a guess about size: a String that needs more grows as before, and nothing about the pieces
+or their order changes, so the rule needs no closed world and `--module` has it too. The emitters run 1 to 4% fewer
+instructions. Holding the pieces back to add up their exact lengths was not done: with the room, growing is about 0.1% to 1% of the
+emitters' instructions, and a piece may only wait when no later one can run code that changes it.
 
 **Bytes of a String in place** (`emit_str_getbyte`, `emit_ary_size`). `s.getbyte(i)` and `s.bytesize` test the kind of the
 object and load the byte or the length, as `Array#[]` and `size` do: an `MStr` has its length and its bytes' address where an
@@ -4170,8 +4255,9 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   (NoMethodError, as CRuby's). Not lowered: a prepend of a module the ancestors have through an include (the class's own or
   a superclass's): CRuby lists it twice (`[M, C, B, M, ...]`), which the lowered `super` (the first place of its owner in the
   ancestors) does not tell apart, so it is a run-time NotImplementedError; a superclass prepending a module after a
-  subclass did has the same ambiguity and is not detected. Refused: `prepend` in a `class << obj` body, and in a program that
-  defines a `prepended` hook (it is not called). (`class_prepend.rb`, `rterr/class_prepend_type.rb`, `_class`, `_cyclic`,
+  subclass did has the same ambiguity and is not detected. Refused: `prepend` in a `class << obj` body.
+  The program's `prepended`, `inherited`, `method_added` and `singleton_method_added` run (`definition_hooks` in `mrb_lower.cpp`;
+  `const_added` does not). (`class_prepend.rb`, `rterr/class_prepend_type.rb`, `_class`, `_cyclic`,
   `_included`.) The singleton-class form is `mrbbc_prepend_singleton` (see "define_method and proc").
 - `extend M` of a class (a self call in its body, or `C.extend(M)`) puts the module's methods among its class methods
   (`MClass.exts`, read by `find_sdef_chain`, inherited by subclasses); `obj.extend(M)` among the object's singleton methods
@@ -4399,6 +4485,8 @@ arguments). `tests/mrbbc/lower/core_first.rb` has the static path and
 
 An Array with an Integer index is read and written inline at GETIDX and SETIDX also in a program that defines `[]` or `[]=`,
 as the runtime never looks one up for it; with `--shared-dispatch` (size builds) only in a program that defines none.
+An instance of a subclass of Array and an Array with singleton methods (`MULTI_SUBCLASS`) may have one of their own, so in
+a program that defines the name the inline code tests that mark and leaves them to the runtime (`ary_index_own`).
 
 TOP_DIRECT (`--no-top-direct` turns it off): a self call of a top-level def binds direct, as a class's own methods do
 under `direct_static_prepare`. A top-level def is Object's, so a lookup from any self finds whatever precedes Object on
@@ -5530,7 +5618,7 @@ other receiver (so ActiveSupport's `1.day` compiles and fails at run time, as an
   CRuby's message). `Time.at(Time.at(0), 1)` and other values are `can't convert X into an exact number`.
 - Accessors: `year`, `month`/`mon`, `day`/`mday`, `hour`, `min`, `sec`, `usec`/`tv_usec`, `nsec`/`tv_nsec`, `wday`, `yday`,
   `zone`, `utc_offset`/`gmt_offset`/`gmtoff`, `utc?`/`gmt?`, `dst?`/`isdst`, `sunday?` .. `saturday?`, `to_i`/`tv_sec`,
-  `to_f` (CRuby's nanoseconds over 1e9), `to_a`, `hash`, `subsec` (0 only: a Rational otherwise), `ctime`/`asctime`.
+  `to_f` (CRuby's nanoseconds over 1e9), `to_a`, `hash`, `subsec` and `to_r` (Rationals), `ctime`/`asctime`.
 - Conversion: `utc`/`gmtime` and `localtime([zone])` (in place; FrozenError on a frozen Time), `getutc`/`getgm`,
   `getlocal([zone])`, `iso8601`/`xmlschema([digits])`, `to_s`, `inspect` (CRuby 4.0's subseconds), `strftime` (every
   directive of CRuby's strftime.c, with its flags `-`, `_`, `0`, `^`, `#`, widths, `%:z`, `%::z`, `%:::z`, `%E`/`%O`, an
@@ -5543,7 +5631,7 @@ other receiver (so ActiveSupport's `1.day` compiles and fails at run time, as an
   keys' eql?).
 - `Process.clock_gettime(id, unit)`: `:float_second`, `:float_millisecond`, `:float_microsecond`, `:second`,
   `:millisecond`, `:microsecond`, `:nanosecond`.
-- Not lowered: Rational values (`to_r`, a non-zero `subsec`, a Rational argument or offset), `Time.new` of a String,
+- Not lowered: a Rational offset, the Rational of an inexact fraction, `Time.new` of a String,
   timezone objects and `:dst`/`:std` zones, `Comparable` as a constant, the `time` library (`Time.parse`, `Time.iso8601`,
   `httpdate`) and ActiveSupport's (`Time.current`, `Time.zone`, `ago`, `to_time`). Tests: `time_utc_fields.rb`,
   `time_strftime.rb`, `time_arith.rb` and `time_errors.rb` (CRuby's values: UTC and fixed offsets only),

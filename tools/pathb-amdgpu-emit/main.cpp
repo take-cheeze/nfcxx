@@ -296,7 +296,7 @@ void Fn::setup() {
         aggs.push_back(std::nullopt);
         is_sret.push_back(false);
       }
-    } else if (h == "static" || h == "weak" || h == "loc") {
+    } else if (h == "static" || h == "weak" || h == "always-inline" || h == "loc") {
     } else if (h == "slot") {
       long long size, align;
       if (f.items.size() == 5) {
@@ -970,6 +970,78 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
     ins(b + " = bitcast half " + f + " to i16");
     return Val{b, *ty};
   }
+  {
+    // the device prelude's operations on a half's bits (an unsigned short): a half operation; min and max return the other
+    // operand for a NaN, a comparison is false for one
+    static const std::map<std::string, std::string> ops = {
+        {"__nfcxx_hadd", "fadd"}, {"__nfcxx_hsub", "fsub"}, {"__nfcxx_hmul", "fmul"}, {"__nfcxx_hmul_rn", "fmul"},
+        {"__nfcxx_hmax", "maxnum"}, {"__nfcxx_hmin", "minnum"}, {"__nfcxx_hgt", "fcmp ogt"}, {"__nfcxx_hlt", "fcmp olt"},
+        {"__nfcxx_hge", "fcmp oge"}, {"__nfcxx_hle", "fcmp ole"}, {"__nfcxx_heq", "fcmp oeq"}, {"__nfcxx_hne", "fcmp one"}};
+    if (auto op = ops.find(name); op != ops.end()) {
+      nargs(2);
+      value();
+      std::string hs[2];
+      for (int i = 0; i < 2; i++) {
+        Val v = operand(*args[i]);
+        std::string t = v.text;
+        if (v.ty.size != 2) {
+          t = tmp();
+          ins(t + " = trunc " + lty(v.ty) + " " + v.text + " to i16");
+        }
+        hs[i] = tmp();
+        ins(hs[i] + " = bitcast i16 " + t + " to half");
+      }
+      const std::string &o = op->second;
+      std::string f = tmp();
+      if (o.compare(0, 4, "fcmp") == 0) {
+        ins(f + " = " + o + " half " + hs[0] + ", " + hs[1]);
+        return Val{f, *ty};
+      }
+      if (o.size() == 6) {
+        m_.declare("declare half @llvm." + o + ".f16(half, half)");
+        ins(f + " = call half @llvm." + o + ".f16(half " + hs[0] + ", half " + hs[1] + ")");
+      } else {
+        ins(f + " = " + o + " half " + hs[0] + ", " + hs[1]);
+      }
+      std::string b = tmp();
+      ins(b + " = bitcast half " + f + " to i16");
+      return Val{b, *ty};
+    }
+  }
+  if (name == "__nfcxx_h2neg" || name == "__nfcxx_h2abs") {
+    // the sign bits of a half2's word
+    nargs(1);
+    value();
+    Val w = operand(*args[0]);
+    std::string r = tmp();
+    if (name == "__nfcxx_h2neg") ins(r + " = xor i32 " + w.text + ", -2147450880");
+    else ins(r + " = and i32 " + w.text + ", 2147450879");
+    return Val{r, *ty};
+  }
+  if (name == "__nfcxx_h2pack") {
+    // the word of two halves, the first in the low 16 bits
+    nargs(2);
+    value();
+    Val lo = operand(*args[0]), hi = operand(*args[1]);
+    std::string a = tmp(), b = tmp(), c = tmp(), r = tmp();
+    ins(a + " = zext i16 " + lo.text + " to i32");
+    ins(b + " = zext i16 " + hi.text + " to i32");
+    ins(c + " = shl i32 " + b + ", 16");
+    ins(r + " = or i32 " + a + ", " + c);
+    return Val{r, *ty};
+  }
+  if (name == "__nfcxx_h2lane0" || name == "__nfcxx_h2lane1") {
+    nargs(1);
+    value();
+    Val w = operand(*args[0]);
+    std::string s = w.text, r = tmp();
+    if (name.back() == '1') {
+      s = tmp();
+      ins(s + " = lshr i32 " + w.text + ", 16");
+    }
+    ins(r + " = trunc i32 " + s + " to i16");
+    return Val{r, *ty};
+  }
   if (name == "__nfcxx_h2add" || name == "__nfcxx_h2sub" || name == "__nfcxx_h2mul" || name == "__nfcxx_h2fma_rn") {
     // the device prelude's half2 operations on the packed word (x in the low 16 bits): a <2 x half> operation
     const bool fma = name == "__nfcxx_h2fma_rn";
@@ -1041,7 +1113,8 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
   static const std::map<std::string, std::pair<std::string, int>> f1 = {
       {"__nfcxx_fabsf", {"llvm.fabs.f32", 1}},   {"__nfcxx_sqrtf", {"llvm.sqrt.f32", 1}},
       {"__nfcxx_floorf", {"llvm.floor.f32", 1}}, {"__nfcxx_truncf", {"llvm.trunc.f32", 1}},
-      {"__nfcxx_ceilf", {"llvm.ceil.f32", 1}},   {"__nfcxx_log2f", {"llvm.log2.f32", 1}},
+      {"__nfcxx_ceilf", {"llvm.ceil.f32", 1}},   {"__nfcxx_rintf", {"llvm.rint.f32", 1}},
+      {"__nfcxx_log2f", {"llvm.log2.f32", 1}},
       {"__nfcxx_fmaxf", {"llvm.maxnum.f32", 2}}, {"__nfcxx_fminf", {"llvm.minnum.f32", 2}},
       {"__nfcxx_sin_approx", {"llvm.sin.f32", 1}}, {"__nfcxx_cos_approx", {"llvm.cos.f32", 1}},
       {"__nfcxx_exp2_approx", {"llvm.exp2.f32", 1}}, {"__nfcxx_fmaf", {"llvm.fma.f32", 3}}};
