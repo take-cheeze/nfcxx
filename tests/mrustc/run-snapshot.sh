@@ -109,6 +109,14 @@ same "replaced image" restored "$src"
 printf 'not an image' >"$image"
 same "foreign file" prepared "$src"
 
+# A caller's descriptor gets a line once the files are complete, and none when the program has an error.
+NFCXX_MRUSTC_DONE_FD=9 compile mrustc-snapshot "$std" "$tmp/snap" "$src" 9>"$tmp/done" || fail "done: exit $?"
+[ "$(cat "$tmp/done")" = 0 ] && cmp -s "$tmp/ref.mir" "$tmp/snap.mir" || fail "done: '$(cat "$tmp/done")'"
+echo 'fn main() { undefined(); }' >"$tmp/error.rs"
+! NFCXX_MRUSTC_DONE_FD=9 compile mrustc-snapshot "$std" "$tmp/bad" "$tmp/error.rs" 9>"$tmp/done" || fail "done: no error"
+[ ! -s "$tmp/done" ] || fail "done after an error: '$(cat "$tmp/done")'"
+ok "end of the files"
+
 # Other switches and other command lines compile the ordinary way.
 NFCXX_MRUSTC_SNAPSHOT=0 same "switched off" direct "$src"
 compile mrustc-snapshot "$std" "$tmp/snap" "$src" --crate-type rlib --crate-name hello_lib || fail "library crate"

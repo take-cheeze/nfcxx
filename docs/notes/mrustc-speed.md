@@ -1053,6 +1053,36 @@ there yet, so it went the first build's way, or the worker of a session was stil
 (432) and the edit 196 (484); the plain driver's 352 (403) and 214 (440). `compare-speed.py`, medians of 8, first build and edit:
 rustc 224 and 220, Relax 679 (until the program runs) and 140, the plain driver 357 and 201, a session 380 and 188.
 
+## What an edit leaves as it was
+
+An edit of `main` in `speed.rs -O` was 40 ms in the translator, 38 in the SSA step, 10 in the assembler and 6 in the link. A part of
+each was work on functions that the edit does not touch, or waiting for something that was known before:
+
+- The translator's passes over the whole module and the keys of the assembly cache gave the same for 50 of 51 functions.
+  `MonomirMemo.keep` holds such a value by all that it depends on. Unlike `fetch`, whose values the worker computes when it learns a
+  dump, the build itself says what it used (`save_used`, a file that its process writes after its answer), so a pass
+  needs no second entry in `monomir_learn`. The state is handed on by the next learning; if the file is not there by then, the
+  state before it stays, which is as good for what did not change. `MONOMIR_MEMO_CHECK=1` compares these too.
+- `one_way_switches` searched and copied the body for each switch, and now writes it once.
+- The assembler reads the restored functions, nine tenths of the text, from a pipe while the edited function is converted
+  (`PathbAsmStream`), and the rest at the end: 3 ms of waiting in place of 10. The object has the same symbols with the same sizes, in
+  another order. When it fails, the driver assembles the file, which is written as before. `NFCXX_AS_STREAM=0` turns it off; the
+  cache log has `mrustc-as streamed`.
+- The copy of the link's base is made while the build is compiled, not after: its list of crates is in the dump. A session's worker
+  makes it at once, a build's own once it has translated (a second thread took the translator's time there).
+- The compiler says when its files are complete (`NFCXX_MRUSTC_DONE_FD`): the end of a process with an image of 260 MB mapped
+  took 5 to 7 ms more.
+- The state file of the memo had each function's text up to four times and a SHA-256 to find damage: 683 KB for 1.4 MB, and a CRC
+  (reading it is 4 ms, not 11).
+
+What is left is the edited function itself. The translator's time on it has no peak, and the compiled SSA step takes 24 ms of
+its own, QBE included.
+
+`speed.rs -O`, an edit of `main` 0.2 s after the one before, alternating with the scripts before, 36 each: a session 170 ms (178), best
+quarter 164 (173); the plain driver 179 (192), best quarter 175 (187). Right after a first build there is no state yet:
+`compare-speed.py`, medians of 8, first build and edit: rustc 223 and 228, Relax 654 (until the program runs) and 143, the plain
+driver 346 and 200, a session 397 and 189. The host's times move by more than some of these differences from run to run.
+
 ## In CI
 
 The `mrustc` job of `.github/workflows/ci.yml` runs `tests/mrustc/run-all.sh`: every suite of the route, four at a time,

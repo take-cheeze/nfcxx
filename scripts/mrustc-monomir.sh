@@ -247,7 +247,7 @@ run_mrustc() {
 # started. (In a directory of its own: the lookup of a program with modules looks for prog.mir.)
 # (A session has started it before this script: NFCXX_EARLY_FRONTEND is a descriptor that gives its status, and the session
 # ends it when this script has done without it.)
-early_frontend=""
+early_frontend="" early_done=""
 frontend_start() {
   if [ -n "${NFCXX_EARLY_FRONTEND:-}" ]; then
     early_frontend=session
@@ -260,7 +260,13 @@ frontend_start() {
   [ ! -e "$cache/mrustc" ] || { [ -f "$out" ] && [ "$src" -nt "$out" ]; } || return 0
   [ -d "$tmp/early" ] || mkdir "$tmp/early" || return 0   # (a session's directory is empty)
   # First of all: the build waits for it, and for the others only where they are not up by the time it ends.
-  run_mrustc "$tmp/early" exec &
+  if [[ $mrustc == *-snapshot && ${BASH_VERSINFO[0]} -ge 5 ]]; then
+    # (it says when its files are complete, a few milliseconds before the end of its process)
+    exec 17< <(exec 18>&1; export NFCXX_MRUSTC_DONE_FD=18; run_mrustc "$tmp/early" exec)
+    early_done=17
+  else
+    run_mrustc "$tmp/early" exec &
+  fi
   early_frontend=$!
   [ -n "$cache_proc" ] || cache_start   # (here, not in a substitution's subshell)
   backend_start
@@ -293,7 +299,7 @@ compile_frontend() {
     [ ! -f "$tmp/early/prog.mir" ] || mv "$tmp/early/prog.mir" "$tmp/prog.mir"
   elif [ -n "$early_frontend" ]; then
     ssa_helper_find
-    wait "$early_frontend" || ok=0
+    { [ -n "$early_done" ] && IFS= read -r status <&17 && [ "$status" = 0 ]; } || wait "$early_frontend" || ok=0
     [ ! -f "$tmp/early/prog.mir" ] || mv "$tmp/early/prog.mir" "$tmp/prog.mir"
   else
     backend_start
@@ -336,6 +342,7 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
     export MRUSTC_AS MRUSTC_PARTIAL_LD
   fi
   tool_path as || true
+  as_tool=$REPLY
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$REPLY" "${extra[@]}")
   link_out=$out
   session_leave
@@ -417,7 +424,7 @@ asm_cache_check() {
 backend_failed() {
   if grep -qs '^R ' "$tmp/asm-keys"; then
     echo "mrustc-monomir: $1; compiling again without the assembly cache" >&2
-    rm -f "$tmp/asm-keys" "$tmp/asm-done"
+    rm -f "$tmp/asm-keys" "$tmp/asm-done" "$tmp/assembling"
     unset NFCXX_ASM_CACHE
     export NFCXX_NO_ASM_CACHE=1
     compile_backend
@@ -529,16 +536,19 @@ compile_backend() {
       fi
     fi
     ssa_helper_find
+    # (before the request: the worker copies the link's base while it compiles)
+    relink_ready "$tmp/prog.mir"
     # (the session's compile request turns the assembly cache on with both function caches and no object cache)
     [ -z "${NFCXX_NO_ASM_CACHE:-}" ] || tr_fn_cache=0
     backend_request compile "${backend_err_log:-}" "$vectorize" "${NFCXX_CACHE:-}" "${NFCXX_CACHE_LOG:-}" \
-      "$tr_fn_cache" "$ssa_fn_cache" "$obj_cache" "${NFCXX_SSA_JOBS:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$ssa_helper" \
+      "$tr_fn_cache" "$ssa_fn_cache" "$obj_cache" "${NFCXX_SSA_JOBS:-}" "${MRUSTC_AS:-${as_tool:-}}" "${MRUSTC_PARTIAL_LD:-}" "$ssa_helper" \
       "$tmp/prog.mir" "$tmp/prog.ir" "$tmp/prog.s" ${own[@]+"${own[@]}"} -- ${backend[@]+"${backend[@]}"} ||
       { backend_failed "backend session failed"; return; }
     asm_cache_check || { backend_failed "the assembly cache's functions were not appended"; return; }
     # (the worker has undone QBE's escaping of hashed symbols in prog.s and written the crates' list)
-    relink_ready "$tmp/crates"
-    as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
+    # (the worker's assembler, which has read most of the module already: PathbAsmStream in scripts/pathb-function-cache.rb)
+    { [ -f "$tmp/assembling" ] && backend_request assembled; } ||
+      as "$tmp/prog.s" -o "$tmp/prog.o" || { backend_failed "as failed"; return; }
     shopt -s nullglob
     local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
     shopt -u nullglob

@@ -3,6 +3,7 @@
 # The incremental scan of scripts/monomir-memo.rb gives String#scan's result: random texts of the dump's tokens, a
 # random edit between each pair, and the translator's patterns (with one that matches the empty string, which is
 # scanned plainly). Run: ruby tests/mrustc/check-memo.rb [seed]
+require "tmpdir"
 require_relative "../../scripts/monomir-memo"
 MonomirMemo.enable
 srand((ARGV[0] || 7).to_i)
@@ -25,5 +26,31 @@ bad = 0
   res.each { |re| bad += 1 unless MonomirMemo.scan(nsrc, re, breakers[re]) == nsrc.scan(re) }
   src = nsrc
 end
+# What a build kept is the next one's, by way of the file that it leaves: a value that it asked for, whether it was known or made.
+used = File.join(Dir.mktmpdir, "used")
+at_exit { FileUtils.rm_rf(File.dirname(used)) }
+keep = ->(key) { made = false; [MonomirMemo.keep(:upper, key) { made = true; key.upcase }, made] }
+build = lambda do |*keys|
+  MonomirMemo.begin(src)
+  keys.map(&keep).tap { MonomirMemo.save_used(used) }
+end
+abort "check-memo: keep" unless build.call("a", "b") == [["A", true], ["B", true]]
+MonomirMemo.learn(src, MonomirMemo.take_used(used)) { nil }
+abort "check-memo: a value was not kept" unless build.call("a", "c") == [["A", false], ["C", true]]
+MonomirMemo.learn(src, MonomirMemo.take_used(used)) { nil }
+abort "check-memo: other values than the last build's" unless build.call("a", "b", "c") == [["A", false], ["B", true], ["C", false]]
+File.unlink(used)
+abort "check-memo: no file" unless MonomirMemo.take_used(used).nil?
+MonomirMemo.learn(src, nil) { nil }
+abort "check-memo: the state before was dropped" unless build.call("c") == [["C", false]]
+MonomirMemo.learn(src, { upper: { "é" => "É" } }) { res.each { |re| MonomirMemo.scan(src, re, breakers[re]) } }
+state = File.join(File.dirname(used), "state")
+MonomirMemo.save_file(state)
+MonomirMemo.disable
+MonomirMemo.enable
+MonomirMemo.load_file(state)
+MonomirMemo.begin(src)
+res.each { |re| bad += 1 unless MonomirMemo.scan(src, re, breakers[re]) == src.scan(re) }
+abort "check-memo: the file has another state" unless keep.call("é") == ["É", false]
 abort "check-memo: #{bad} scans differ from String#scan" unless bad.zero?
 puts "check-memo: ok"

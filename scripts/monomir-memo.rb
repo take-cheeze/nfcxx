@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 require "digest"
 require "fileutils"
+require "zlib"
 
 # What a build of one dump can take from the build of the dump before it (docs/notes/mrustc-speed.md, "A session's
 # memo"). The session's backend worker (scripts/mrustc-backend-session.rb) enables it, learns each dump after the
@@ -20,11 +21,12 @@ module MonomirMemo
   @next = nil
   @current = nil
   @diff = nil
+  @used = {}
   CHECK = !ENV["MONOMIR_MEMO_CHECK"].to_s.empty?
 
   class << self
     def enable
-      @state ||= { src: nil, bytes: nil, scans: {}, content: {} } if "".respond_to?(:byteindex)
+      @state ||= { src: nil, bytes: nil, scans: {}, content: {}, keys: {}, kept: {} } if "".respond_to?(:byteindex)
     end
 
     def disable
@@ -40,19 +42,22 @@ module MonomirMemo
       return unless @state && File.file?(path)
 
       data = File.binread(path)
-      body = data.byteslice(64..)
-      return unless body && data.byteslice(0, 32) == version && data.byteslice(32, 32) == Digest::SHA256.digest(body)
+      body = data.byteslice(36..)
+      return unless body && data.byteslice(0, 32) == version && data.byteslice(32, 4) == [Zlib.crc32(body)].pack("L<")
 
-      @state = Marshal.load(body)
+      state = Marshal.load(body)
+      state[:bytes] = state[:src].b
+      @state = state
     rescue StandardError
       nil
     end
 
     def save_file(path)
-      body = Marshal.dump(@state)
+      # (each text once: a function's body is a match of two patterns and a key of several tables)
+      body = Marshal.dump(shared(@state.merge(bytes: nil)))
       staged = "#{path}.#{Process.pid}"
       FileUtils.mkdir_p(File.dirname(path))
-      File.binwrite(staged, version + Digest::SHA256.digest(body) + body)
+      File.binwrite(staged, version + [Zlib.crc32(body)].pack("L<") + body)
       File.rename(staged, path)
     end
 
@@ -61,6 +66,7 @@ module MonomirMemo
       @current = src
       @scan_keys = {}
       @diff = nil
+      @used = {}
     end
 
     # breaker: a character that no match of re contains except as its last one, and after which re matches as it does
@@ -83,7 +89,50 @@ module MonomirMemo
     def scan_key(src, re, breaker = nil)
       return nil unless @state && src.equal?(@current)
 
-      @scan_keys[re] ||= Digest::SHA256.digest(Marshal.dump(scan(src, re, breaker)))
+      @scan_keys[re] ||= begin
+        values = scan(src, re, breaker)
+        old = @state[:keys][re]
+        # (most values are the state's own objects, so this compares pointers)
+        key = old && old[0] == values ? old[1] : Digest::SHA256.digest(Marshal.dump(values))
+        @next[:keys][re] = [values, key] if @next
+        key
+      end
+    end
+
+    # The block's value for KEY, which is all that it depends on. Unlike the values of `fetch`, which the worker computes
+    # when it learns a dump, these are the build's own: it leaves what it used (save_used) and the next state takes that
+    # over. The value is shared by the builds to come: it is not to be changed in place. (nil is not kept.)
+    def keep(kind, key)
+      return yield unless @state
+
+      value = @state[:kept].dig(kind, key)
+      if value.nil?
+        value = yield
+      elsif CHECK
+        check("keep #{kind}", value, yield)
+      end
+      (@used[kind] ||= {})[key] = value unless value.nil?
+      value
+    end
+
+    # What this build's `keep`s gave, for the process that learns its dump.
+    def save_used(path)
+      return if @used.empty?
+
+      staged = "#{path}.#{Process.pid}"
+      File.binwrite(staged, Marshal.dump(@used))
+      File.rename(staged, path)
+    rescue SystemCallError, TypeError
+      nil
+    end
+
+    # That, once: nil when the build has not left it (yet). The state before it is as good for all that did not change.
+    def take_used(path)
+      used = Marshal.load(File.binread(path))
+      File.unlink(path)
+      used
+    rescue SystemCallError, ArgumentError, TypeError
+      nil
     end
 
     def fetch(kind, key)
@@ -100,12 +149,13 @@ module MonomirMemo
       value
     end
 
-    # The worker's side: the block runs every scan and fetch of the dump once, and their results become the state.
-    def learn(src)
+    # The worker's side: the block runs every scan and fetch of the dump once, and their results become the state, with
+    # what the build used of the kept values (take_used).
+    def learn(src, used = nil)
       return unless @state
 
       self.begin(src)
-      @next = { src: src, bytes: src.b, scans: {}, content: {} }
+      @next = { src: src, bytes: src.b, scans: {}, content: {}, keys: {}, kept: used || @state[:kept] }
       yield
       @state = @next
     ensure
@@ -116,13 +166,25 @@ module MonomirMemo
 
     private
 
+    # VALUE with one object for all strings that are equal (Ruby's own, which a Hash takes for its keys as well): Marshal
+    # writes it once.
+    def shared(value)
+      case value
+      when String then -value
+      when Array then value.map { |item| shared(item) }
+      when Entry then Entry.new(value.b, value.e, shared(value.value))
+      when Hash then value.to_h { |key, item| [shared(key), shared(item)] }
+      else value
+      end
+    end
+
     def version
       files = Dir[File.join(__dir__, "monomir-*.rb")].sort.map do |path|
         st = File.stat(path)
         [path, st.ino, st.size, st.mtime.to_r, st.ctime.to_r]
       end
       # (not RUBY_DESCRIPTION: turning YJIT on, as the worker does and monomir-memo-learn.rb does not, adds +YJIT to it)
-      Digest::SHA256.digest(Marshal.dump(["memo-1", RUBY_VERSION, RUBY_REVISION, RUBY_PLATFORM, files]))
+      Digest::SHA256.digest(Marshal.dump(["memo-3", RUBY_VERSION, RUBY_REVISION, RUBY_PLATFORM, files]))
     end
 
     def check(what, got, want)

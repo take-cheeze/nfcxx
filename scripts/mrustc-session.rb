@@ -144,11 +144,12 @@ def start_frontend(root, compiler, src, out, std, flags, build)
                 !(File.file?(out) && File.file?(src) && File.mtime(src) > File.mtime(out))
 
   Dir.mkdir("#{build}/early")
-  pid = spawn({ "MRUSTC_TARGET_VER" => ENV.fetch("MRUSTC_TARGET_VER", "1.90") }, compiler, src, "-o", "#{build}/early/prog",
-              "-L", std, "--edition", "2021", "-C", "codegen-type=monomir", *flags,
-              chdir: root, in: File::NULL, [:out, :err] => "#{build}/mrustc.log")
   status, answer = IO.pipe
-  status.nonblock = false
+  status.nonblock = answer.nonblock = false
+  # (the compiler says itself when its files are complete, before the end of its process: its line is the first then)
+  pid = spawn({ "MRUSTC_TARGET_VER" => ENV.fetch("MRUSTC_TARGET_VER", "1.90"), "NFCXX_MRUSTC_DONE_FD" => "3" }, compiler, src,
+              "-o", "#{build}/early/prog", "-L", std, "--edition", "2021", "-C", "codegen-type=monomir", *flags,
+              chdir: root, in: File::NULL, [:out, :err] => "#{build}/mrustc.log", 3 => answer)
   waiter = Thread.new do
     result = Process.wait2(pid)[1]
     answer.puts(result.exitstatus || 1)

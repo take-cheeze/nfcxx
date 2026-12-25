@@ -5084,6 +5084,9 @@ MONOMIR_RE_FN_PARAMS = /^fn \S+?\((.*?)\)\s*:/
 MONOMIR_RE_FN_LINE = /^fn .+$/
 MONOMIR_RE_FN_SIG = /^fn ([^\s(:]+)\(([^\n]*?)\)/
 
+# The large scans that MonomirScope's tables are made of (MonomirScope#load).
+MONOMIR_SCOPE_SCANS = [MONOMIR_RE_TYPE, MONOMIR_RE_FN_PATH, MONOMIR_RE_FN_LINE].freeze
+
 # A character that no match of the pattern contains except as its last, and after which the pattern matches as at the
 # start of a text: the scan then covers the changed region alone, however far apart the matches are (MonomirMemo.scan).
 MONOMIR_BREAKERS = { MONOMIR_RE_FOREIGN => ";", MONOMIR_RE_FN_EXTERN => "\n", MONOMIR_RE_LET_REF => "\n",
@@ -5101,6 +5104,15 @@ end
 def memo_fetch(kind, key)
   if defined?(MonomirMemo)
     MonomirMemo.fetch(kind, key) { yield }
+  else
+    yield
+  end
+end
+
+# The block's value for KEY, kept from build to build in a worker (MonomirMemo.keep): it is not to be changed in place.
+def memo_keep(kind, key)
+  if defined?(MonomirMemo)
+    MonomirMemo.keep(kind, key) { yield }
   else
     yield
   end
@@ -5244,8 +5256,8 @@ ensure
   $array_types = noted
 end
 
-def monomir_learn(src)
-  MonomirMemo.learn(src) do
+def monomir_learn(src, used = nil)
+  MonomirMemo.learn(src, used) do
     [MONOMIR_RE_FN_PATH, MONOMIR_RE_FN_EXTERN, MONOMIR_RE_FN_LINE, MONOMIR_RE_FN_SIG].each { |re| memo_scan(src, re) }
     types = {}
     parse_type_records(src, types)
@@ -5268,6 +5280,7 @@ def monomir_learn(src)
       end
     end
     memo_scan(src, MONOMIR_RE_FN_BODY).each { |header, _| parse_fn_header(header.strip) }
+    MONOMIR_SCOPE_SCANS.each { |re| memo_scan_key(src, re) }
     memo_scan(src, MONOMIR_RE_FN_EXTERN).each { |header, _| parse_fn_header(header.strip) }
   end
 end
@@ -5390,9 +5403,15 @@ memo_scan(src, MONOMIR_RE_FN_PATH).each do |comment, fname|
   iterator_paths[fname] = MonomirStd.normalize(comment) if fname.end_with?("next0g")
 end
 $fn_path_map = fn_path_map
+value_paths = []   # those that no function of the dump has
 
 memo_scan(src, MONOMIR_RE_FN_TYPED).each do |m|
-  fn_value_paths(m[0]).each { |path, ty| $fn_path_map[path] ||= ty }
+  fn_value_paths(m[0]).each do |path, ty|
+    next if $fn_path_map[path]
+
+    $fn_path_map[path] = ty
+    value_paths << [path, ty]
+  end
 end
 
 $abi_table = {}
@@ -5492,7 +5511,11 @@ MonomirAlloc.prune(drop_plans, functions) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 if defined?(MonomirFunctionCache) && !$borrow && !$lib && !$linkage
   # (a type's record is its text in the dump, unless some come from another crate's)
-  scope = MonomirScope.new(types: foreign.empty? ? memo_scan(src, MONOMIR_RE_TYPE).to_h : types,
+  sources = nil
+  if foreign.empty? && defined?(MonomirMemo) && MonomirMemo.active?
+    sources = [*MONOMIR_SCOPE_SCANS.map { |re| memo_scan_key(src, re) }, $statics_names, $statics_types, $extern_map, value_paths, drop_plans, forwarders]
+  end
+  scope = MonomirScope.new(sources: sources, types: foreign.empty? ? memo_scan(src, MONOMIR_RE_TYPE).to_h : types,
                            statics: $statics_names, static_types: $statics_types, externs: $extern_map, paths: fn_path_map, iterators: iterator_paths,
                            drop_plans: drop_plans, forwarders: forwarders, lines: memo_scan(src, MONOMIR_RE_FN_LINE))
   scope.load(input)

@@ -968,5 +968,10 @@ extern "C" int __wrap_main(int argc, char** argv)
     // Crates the program did not use are left to the kernel, like the bound graph.
     for (auto& lib : libraries)
         new HIR::CratePtr(std::move(lib.second));
+    // The files are complete. The end of a process with an image of this size takes several milliseconds more, which a caller
+    // that gives a descriptor here does not wait for. (A failure is the exit status's to tell.)
+    const char* done = getenv("NFCXX_MRUSTC_DONE_FD");
+    if (rc == 0 && done && *done && std::cout.flush())
+        write_all(atoi(done), "0\n", 2);
     return rc;
 }

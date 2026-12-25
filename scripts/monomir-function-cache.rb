@@ -60,7 +60,9 @@ class MonomirScope
   NAME = /ZR[\w$]+/
   PATH_OPERAND = /\bfn (?!ZR|\()/
 
-  def initialize(types:, statics:, static_types:, externs:, paths:, iterators:, drop_plans:, forwarders:, lines:)
+  # sources: a small value that the tables follow from (nil: none is known), for what a session's worker keeps.
+  def initialize(types:, statics:, static_types:, externs:, paths:, iterators:, drop_plans:, forwarders:, lines:, sources: nil)
+    @sources = sources
     @tables = [types, statics, static_types, externs, paths, iterators, drop_plans, forwarders, lines]
     @last = {}   # what the last build kept, by the digest of the text
     @kept = {}   # and this one
@@ -87,7 +89,10 @@ class MonomirScope
 
     dir = File.join(root, "mrustc", "scope")
     FileUtils.mkdir_p(dir)
-    @file = File.join(dir, MonomirCacheKey.digest([File.read(File.join(File.dirname(input), "mir-context")), @tables]))
+    stamp = File.read(File.join(File.dirname(input), "mir-context"))
+    @context = @sources && defined?(MonomirMemo) &&
+               MonomirMemo.keep(:scope_tables, [stamp, @sources]) { MonomirCacheKey.digest([stamp, @tables]) }
+    @file = File.join(dir, @context || MonomirCacheKey.digest([stamp, @tables]))
     return unless File.file?(@file)
 
     checksum, text = File.read(@file).split("\n", 2)
@@ -101,9 +106,19 @@ class MonomirScope
     nil
   end
 
+  # The key of a function or static from the last build, which the block makes, where the tables are the same. DATA: all
+  # else that it depends on.
+  def kept_key(data)
+    return yield unless @context
+
+    MonomirMemo.keep(:asm_key, [@context, data]) { yield }
+  end
+
   def save
     return unless @file && @added
 
+    # (the digests that a kept key saved asking for are still those of these tables)
+    @kept = @last.merge(@kept) if @context && @last.size < 4096
     text = @kept.map { |key, digest| "#{key} #{digest}\n" }.join
     MonomirCacheKey.store(@file, Digest::SHA256.hexdigest(text) + "\n" + text)
     @added = false
@@ -303,7 +318,9 @@ class MonomirAsmCache
     if @keys.key?(name) || !sound || name.match?(/\s/)
       @keys[name] = nil
     else
-      @keys[name] = MonomirCacheKey.digest([@version, fn, @scope.digest(fn[:header], fn[:body])])
+      @keys[name] = @scope.kept_key([@version, fn]) do
+        MonomirCacheKey.digest([@version, fn, @scope.digest(fn[:header], fn[:body])])
+      end
     end
   end
 
@@ -319,7 +336,9 @@ class MonomirAsmCache
     raw = name = name.gsub("__DOLLAR__", "$")
     return false if name.match?(/\s/) || @keys.key?(name)
 
-    @keys[name] = key = MonomirCacheKey.digest([@version, "static", name, init, @scope.digest(raw, init)])
+    @keys[name] = key = @scope.kept_key([@version, "static", name, init]) do
+      MonomirCacheKey.digest([@version, "static", name, init, @scope.digest(raw, init)])
+    end
     @state[name] = "D"
     return false unless @restore && entry?(key)
 

@@ -128,28 +128,41 @@ module MonomirScalarize
   # there. The rewrites below then see the blocks as without the drop.
   def one_way_switches(functions)
     functions.each do |fn|
-      body = fn[:body]
-      next unless body && one_way_switch?(body)
-      blocks = body.scan(/^\t(\d+): \{\n(.*?)\n\t\}$/m).to_h
-      # The number of terminators that name a block, counted where it is asked for. (Any number of a terminator: a value
-      # counted as a block only keeps that block.)
-      ends = blocks.values.map { |text| text[((text.rindex("\n") || -1) + 1)..] }
-      uses = Hash.new { |known, n| known[n] = ends.count { |line| line.include?(n) && line.match?(/(?<![\w@.])#{n}\b/) } }
-      blocks.each_key do |id|
-        while (text = blocks[id]) && (m = text.match(/^\t\tSWITCH .+ \{ (\d+)(?:, \1)* \}\z/))
-          target = m[1]
-          rest = blocks[target]
-          alone = rest && target != id && target != "0" && uses[target] == 1
-          joined = m.pre_match + (alone ? rest : "\t\tGOTO #{target}")
-          body = body.sub("\t#{id}: {\n#{text}\n\t}") { "\t#{id}: {\n#{joined}\n\t}" }
-          blocks[id] = joined
-          next unless alone
-          body = body.sub("\t#{target}: {\n#{rest}\n\t}\n") { "" }
-          blocks[target] = nil
-        end
-      end
-      fn[:body] = body
+      body = fn[:body] or next
+      # (a session's worker keeps the result for the functions that an edit leaves as they are)
+      fn[:body] = if defined?(MonomirMemo)
+                    MonomirMemo.keep(:one_way_switches, body) { without_one_way_switches(body).freeze }
+                  else
+                    without_one_way_switches(body)
+                  end
     end
+  end
+
+  def without_one_way_switches(body)
+    return body unless one_way_switch?(body)
+    blocks = body.scan(/^\t(\d+): \{\n(.*?)\n\t\}$/m).to_h
+    # The number of terminators that name a block, counted where it is asked for. (Any number of a terminator: a value
+    # counted as a block only keeps that block.)
+    ends = blocks.values.map { |text| text[((text.rindex("\n") || -1) + 1)..] }
+    uses = Hash.new { |known, n| known[n] = ends.count { |line| line.include?(n) && line.match?(/(?<![\w@.])#{n}\b/) } }
+    head = body.index(/^\t\d+: \{\n/) || 0
+    joined = ->(kept) { kept.map { |id| "\t#{id}: {\n#{blocks[id]}\n\t}" }.join("\n") }
+    # (the blocks follow each other to the end; a body that has anything else there is left as it is)
+    ended = body.end_with?("\n") ? "\n" : ""
+    return body unless body.byteslice(body[0, head].bytesize..) == joined.call(blocks.keys) + ended
+    last = ended.empty? ? blocks.keys.last : nil   # (a block with no line after it stays)
+    moved = {}   # a block that is part of another now
+    blocks.each_key do |id|
+      while !moved[id] && (text = blocks[id]) && (at = text.start_with?("\t\tSWITCH ") ? 0 : text.rindex("\n\t\tSWITCH ")&.succ) &&
+            (targets = text[/ \{ (\d+(?:, \d+)*) \}\z/, 1]) && (targets = targets.split(", ").uniq).size == 1
+        target = targets[0]
+        rest = blocks[target]
+        alone = rest && !moved[target] && target != id && target != "0" && uses[target] == 1
+        blocks[id] = text[0, at] + (alone ? rest : "\t\tGOTO #{target}")
+        moved[target] = true if alone
+      end
+    end
+    body[0, head] + joined.call(blocks.keys.reject { |id| moved[id] && id != last }) + ended
   end
 
   # Whether a line of the body is a SWITCH with one target. (Not one pattern for all of it: a back reference keeps
@@ -370,6 +383,20 @@ module MonomirScalarize
     seen.keys
   end
 
+  # Whether a block reaches itself: reachable(successors, start).include?(start), which stops where it is known.
+  def cyclic?(successors, start)
+    seen = {}
+    work = successors.fetch(start).dup
+    until work.empty?
+      n = work.pop
+      return true if n == start
+      next if seen[n]
+      seen[n] = true
+      work.concat(successors.fetch(n))
+    end
+    false
+  end
+
   # A scalar used only by value until its final shared borrow can remain
   # in SSA up to that point. Materialize it once in an addressable slot.
   # Reject repeated borrows, aliases, cycles and subsequent direct uses.
@@ -423,7 +450,7 @@ module MonomirScalarize
         end
         n == first
       end
-      once[first] = !reachable(successors, first).include?(first) unless once.key?(first)
+      once[first] = !cyclic?(successors, first) unless once.key?(first)
       sites[v] = first if once[first]
     end
     sites

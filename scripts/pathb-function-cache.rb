@@ -282,6 +282,87 @@ end
 # QBE's labels are numbered through the module, so they are renamed by the key. Every other symbol the text names is a
 # weak or global one that the module defines again in each build (a static, another function) or a library's. A
 # function that names a local symbol of any other kind is not stored.
+# The assembler of a build with restored functions, started before the SSA step: it reads their text, which is most of the
+# module's, from a pipe while the others are converted, and what is new at the end. The object defines what the one of the
+# whole file does, with the functions in another order. Where anything is not as it should be there is no object, and the
+# driver assembles the file.
+class PathbAsmStream
+  class << self
+    attr_accessor :to       # [the assembler's path, the object to write], set by the backend worker for a build
+    attr_reader :current
+
+    def start(text, labels)
+      drop
+      @current = new(*to, text, labels) if to
+    rescue SystemCallError
+      @current = nil
+    end
+
+    def drop
+      @current&.drop
+      @current = nil
+    end
+  end
+
+  # What the SSA step wrote: QBE's assembly, the module's tail and the helpers, and the size of the restored text after them.
+  attr_writer :parts
+
+  # labels: the data that TEXT defines.
+  def initialize(as, object, text, labels)
+    @labels = labels
+    from, @to = IO.pipe
+    @pid = spawn([as, as], "-o", object, "-", in: from, out: File::NULL, err: File::NULL)
+    from.close
+    @first = Thread.new do
+      @to.write(text.gsub("_x24_", "$"))
+      true
+    rescue SystemCallError, IOError
+      false
+    end
+  end
+
+  # Writes the rest of a module whose assembly has SIZE bytes, before it was changed in any way. False: there is no object.
+  def finish(size)
+    asm, tail, helper, restored = @parts
+    return drop unless asm && asm.bytesize + tail.bytesize + helper.bytesize + restored == size
+
+    blocks = asm.split("\n\n", -1).reject do |block|
+      next false unless block.end_with?("/* end data */")
+
+      names = block.scan(/^"?([^\s":]+)"?:$/).map { |label,| label.gsub("$", "_x24_") }
+      known = names.count { |name| @labels.key?(name) }
+      return drop if known.positive? && known < names.size
+
+      known.positive?
+    end
+    return drop unless @first.value
+
+    @to.write((blocks.join("\n\n") + tail + helper).gsub("_x24_", "$"))
+    @to.close
+    true
+  rescue SystemCallError
+    drop
+  end
+
+  # Whether the object is there, once finish has returned true.
+  def done?
+    pid = @pid
+    @pid = nil
+    pid ? Process.wait2(pid)[1].success? : false
+  end
+
+  def drop
+    if @pid
+      Process.kill(:KILL, @pid)
+      @first.join
+      @to.close unless @to.closed?
+      Process.wait(@pid)
+      @pid = nil
+    end
+    false
+  end
+end
+
 class PathbAsmCache
   TOKEN = /[A-Za-z_.$][\w.$]*/
   COPIED = /\A(?:strlit_|bytelit_|pathb_got\.)/
@@ -292,7 +373,9 @@ class PathbAsmCache
     return nil if tmp.to_s.empty?
 
     lines = File.readlines(File.join(tmp, "asm-keys"), chomp: true)
-    new(tmp, lines.shift, lines)
+    cache = new(tmp, lines.shift, lines)
+    PathbAsmStream.start(*cache.restored_text) if PathbAsmStream.to && cache.restored?
+    cache
   rescue SystemCallError
     nil
   end
@@ -337,39 +420,38 @@ class PathbAsmCache
     (@restored.each_value.flat_map(&:refs) + @restored_data.each_value.flat_map(&:refs)).uniq
   end
 
+  # The text of the restored entries, and the labels of the data in it. KNOWN: data that the module defines itself (the
+  # copies of a literal have one name).
+  def restored_text(known = {})
+    out = +""
+    seen = known.dup
+    [@restored, @restored_data].each do |entries|
+      entries.each do |sym, entry|
+        out << entry.text << "\n\n"
+        out << ".weak #{sym}\n" if entry.weak
+        entry.data.each do |label, text|
+          next if seen.key?(label)
+
+          seen[label] = true
+          out << text << "\n\n"
+        end
+      end
+    end
+    [out, seen]
+  end
+
   # The module's own assembly (QBE's) and its tail (the weak marks and helpers): the entries of the lowered functions
   # are written, and the text to append for the restored ones is the result.
   def finish(qbe_asm, tail, helper)
     functions, data, weak, tail_labels = cut(qbe_asm, tail)
-    out = +""
-    seen = data.dup
-    need_check = false
-    @restored.each do |sym, entry|
-      raise Fail, "the assembly cache restores #{sym}, which the module defines" if functions.key?(sym)
-
-      out << entry.text << "\n\n"
-      out << ".weak #{sym}\n" if entry.weak
-      entry.data.each do |label, text|
-        next if seen.key?(label)
-
-        seen[label] = true
-        out << text << "\n\n"
-      end
-      need_check ||= entry.text.include?("pathb_check")
-    end
-    @restored_data.each do |sym, entry|
-      raise Fail, "the assembly cache restores #{sym}, which the module defines" if data.key?(sym)
-
-      out << entry.text << "\n\n"
-      out << ".weak #{sym}\n" if entry.weak
-      entry.data.each do |label, text|
-        next if seen.key?(label)
-
-        seen[label] = true
-        out << text << "\n\n"
-      end
-    end
-    out << helper.call if need_check && !tail_labels.key?("pathb_check")
+    @restored.each_key { |sym| raise Fail, "the assembly cache restores #{sym}, which the module defines" if functions.key?(sym) }
+    @restored_data.each_key { |sym| raise Fail, "the assembly cache restores #{sym}, which the module defines" if data.key?(sym) }
+    out, = restored_text(data)
+    need_check = @restored.each_value.any? { |entry| entry.text.include?("pathb_check") }
+    size = out.bytesize
+    helpers = need_check && !tail_labels.key?("pathb_check") ? helper.call : ""
+    PathbAsmStream.current&.parts = [qbe_asm, tail, helpers, size]
+    out << helpers
     File.write(File.join(@tmp, "asm-done"), "#{@restored.size + @restored_data.size}\n")
     log = ENV["NFCXX_CACHE_LOG"]
     unless log.to_s.empty?

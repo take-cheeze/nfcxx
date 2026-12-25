@@ -512,6 +512,39 @@ NFCXX_SESSION_MEMO=0 "$driver" --cache=learned --cache-log=cache.log learn/main.
 [[ $(./program) == "26 three" && $(memo_inode) == "$inode" ]]
 ! grep -q '^mrustc-backend .* memo$' cache.log || { cat cache.log; exit 1; }
 
+# ---- the assembler that reads the restored functions while the edited one is converted ----
+# Its object has the symbols of the file's, with their sizes; where it fails the driver assembles the file.
+symbols() { nm -S "$1" | awk 'NF == 4 { print $2, $3, $4 }' | sort; }
+learn_source 1 i32 two
+"$driver" --cache=streamed learn/main.rs -o program -O
+memo_settled_in() { for _ in $(seq 200); do [ -z "$(ls "$1"/mrustc/memo/*_-O 2>/dev/null)" ] || return 0; sleep 0.1; done; exit 1; }
+memo_settled_in streamed
+rm -rf whole; cp -Rp streamed whole
+learn_source 2 i32 two
+: >cache.log
+"$driver" --cache=streamed --cache-log=cache.log learn/main.rs -o program -O
+grep -q '^mrustc-as streamed$' cache.log || { cat cache.log; exit 1; }
+: >cache.log
+NFCXX_AS_STREAM=0 "$driver" --cache=whole --cache-log=cache.log learn/main.rs -o without -O
+! grep -q '^mrustc-as ' cache.log || { cat cache.log; exit 1; }
+[[ $(./program) == "19 two" && $(./without) == "19 two" ]]
+cmp <(symbols program) <(symbols without)
+mkdir -p no-stream
+cat >no-stream/as <<EOF
+#!/bin/sh
+for last; do :; done
+[ "\$last" != - ] || { cat >/dev/null; exit 1; }
+exec $(command -v as) "\$@"
+EOF
+chmod +x no-stream/as
+PATH=$PWD/no-stream:$PATH "$driver" --cache=refusing learn/main.rs -o program -O
+memo_settled_in refusing
+learn_source 3 i32 two
+: >cache.log
+PATH=$PWD/no-stream:$PATH "$driver" --cache=refusing --cache-log=cache.log learn/main.rs -o program -O
+grep -q '^mrustc-as failed$' cache.log || { cat cache.log; exit 1; }
+[[ $(./program) == "20 two" ]]
+
 # ---- the linked program's entry: copied after the build ----
 linked() { find "$1/mrustc/linked" -type f ! -name '.*' 2>/dev/null | wc -l; }
 linked_settled() {   # linked_settled CACHE COUNT
