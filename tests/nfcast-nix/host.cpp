@@ -168,15 +168,24 @@ static void collector() {
   Enter in(st);
   st.collectAfter(1 << 20);
   setBuiltins();
-  is("a loop", run("let f = n: if n < 2 then n else f (n - 1) + f (n - 2); in f 24"), "46368");
+  // In frames of their own, which wipe() overwrites: a word that an evaluation leaves in this one stays, and when the kernel maps a
+  // later large object where that pointed to, the search of the stack finds it there and keeps the object.
+  apart([] { is("a loop", run("let f = n: if n < 2 then n else f (n - 1) + f (n - 2); in f 24"), "46368"); });
   is("... was collected", std::to_string(st.collections > 2), "1");
+  wipe(), st.collect();
   is("... and left little", std::to_string(st.liveBytes() < (1 << 20)), "1");
-  is("what lives on", run("let l = builtins.genList (x: { v = toString x; }) 20000; s = builtins.foldl' (a: b: a + builtins.stringLength b.v) 0; in [ (s l) (s l) ]"),
-     "[ 88890 88890 ]");
+  apart([] {
+    is("what lives on", run("let l = builtins.genList (x: { v = toString x; }) 20000; s = builtins.foldl' (a: b: a + builtins.stringLength b.v) 0; in [ (s l) (s l) ]"),
+       "[ 88890 88890 ]");
+  });
   // large objects, in blocks and in mappings of their own
-  is("large lists", run("let l = n: builtins.length (builtins.genList (x: x) n); in map l [ 600 5000 100000 700000 40 ]"), "[ 600 5000 100000 700000 40 ]");
-  is("large strings", run("let d = s: n: if n == 0 then s else d (s + s) (n - 1); f = n: builtins.stringLength (d \"abcd\" n); in map f [ 5 11 14 21 3 ]"),
-     "[ 128 8192 65536 8388608 32 ]");
+  apart([] {
+    is("large lists", run("let l = n: builtins.length (builtins.genList (x: x) n); in map l [ 600 5000 100000 700000 40 ]"), "[ 600 5000 100000 700000 40 ]");
+  });
+  apart([] {
+    is("large strings", run("let d = s: n: if n == 0 then s else d (s + s) (n - 1); f = n: builtins.stringLength (d \"abcd\" n); in map f [ 5 11 14 21 3 ]"),
+       "[ 128 8192 65536 8388608 32 ]");
+  });
   wipe(), st.collect();
   is("... go", std::to_string(st.liveBytes() < (2 << 20)), "1");
   // memory that is given out again is empty
@@ -282,6 +291,7 @@ int main(int, char **argv) {
   for (int i = 0; i < 2; i++) all(0, 0);
   // with a collector, and with one that runs at every allocation
   all(256 << 10, 0), all(1 << 20, 1);
+  wipe();   // its frame has places that it has not written yet: what the tests above left there may be where a later object is mapped
   collector();
   // interpreters do not know of each other, in one thread or in several
   TestHost h1, h2;
