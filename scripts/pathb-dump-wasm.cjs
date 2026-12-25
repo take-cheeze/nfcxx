@@ -22,7 +22,7 @@ if (!fs.existsSync(cpfeJs)) {
 
 // The options, as pathb-dump reads them.
 let std = "", mode = "il", hosted = process.env.PATHB_HOSTED !== "0", target = "";
-const files = [], userOpts = [], incDirs = [];
+const files = [], userOpts = [], incDirs = [], givenDirs = [];
 const args = process.argv.slice(2);
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
@@ -36,6 +36,7 @@ for (let i = 0; i < args.length; i++) {
   else if (a.startsWith("-I") && a.length > 2) {
     const d = path.resolve(a.slice(2));   // the front end runs with --wdir /: an absolute path
     incDirs.push(d);
+    givenDirs.push(a.slice(2));
     userOpts.push("-I" + d);
   }
   else if (/^-[DU]./.test(a) || a.startsWith("--diag_")) userOpts.push(a);
@@ -57,12 +58,14 @@ if (target) {
   }
   targetOpts.push("--target", target, "--signed_chars");
 }
+const hostSys = (...args) => execFileSync("ruby", [`${root}/scripts/host-sys.rb`, ...args], { encoding: "utf8" });
+// The names that __FILE__ and std::source_location have: those of the command line, not the real paths (be/nfcxx_repro.h).
+const spelling = hostSys("host_file_spelling", files[0], ...givenDirs).trimEnd();
 // The host's system include directories and GNU version (scripts/host-sys.rb), as the native front end gets them.
 const sysInc = [], gnuOpts = [];
 if (hosted) {
-  const sh = (...args) => execFileSync("ruby", [`${root}/scripts/host-sys.rb`, ...args], { encoding: "utf8" });
-  for (const d of sh("host_sys_includes", lang).split("\n")) if (d) sysInc.push(d);
-  const gnu = sh("host_gnu_version").trim();
+  for (const d of hostSys("host_sys_includes", lang).split("\n")) if (d) sysInc.push(d);
+  const gnu = hostSys("host_gnu_version").trim();
   if (gnu) gnuOpts.push("--gnu_version=" + gnu);
 }
 
@@ -94,6 +97,7 @@ require(cpfeJs)({
     copyIn(m.FS, path.dirname(file), path.dirname(file));   // the source, and what it includes with "..."
     m.FS.chdir(base);
     m.ENV.NFCXX_PATHB_MODE = mode;
+    m.ENV.NFCXX_FILE_SPELLING = spelling;
     for (const k of ["NFCXX_IR_LOC", "NFCXX_IR_SANITIZE"]) if (process.env[k] !== undefined) m.ENV[k] = process.env[k];
   }],
 }).then((m) => {

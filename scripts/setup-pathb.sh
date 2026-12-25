@@ -657,11 +657,14 @@ DO_IL_LOWERING=1
 LOWER_VARIABLE_LENGTH_ARRAYS=1
 # The text of `#pragma omp` lines reaches the back end (1c above)
 INCLUDE_UNRECOGNIZED_PRAGMAS_IN_IL=1
-# g++'s -ftemplate-depth (EDG: 64). scripts/edg-repro.cmake has the same for the other front end.
-DEFAULT_MAX_PENDING_INSTANTIATIONS=900
+# g++'s -ftemplate-depth, 900 (EDG: 64). scripts/edg-repro.cmake has the same for the other front end. 300 in the browser: about
+# 600 levels fill a JavaScript engine's stack, and a recursion without an end has to be an error of the source there too.
+DEFAULT_MAX_PENDING_INSTANTIATIONS=@DEPTH@
 import <support/platform/linux/cpfe>
 import <support/build-type/release/cpfe>
 CFG
+depth=900; [ "$emscripten" != 1 ] || depth=300
+sed -i.bak "s/=@DEPTH@$/=$depth/" "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef" && rm -f "$tree/cmake/macro-conf/nfcxx-pathb/cpfe.cmakedef.bak"
 # Exception handling (docs/notes/pathb-zero-cost-eh.md). PATHB_EH=tables (the default): zero-cost exception handling,
 # EDG's "partial lowering" EH scheme: try, catch and throw stay in the IL; the cleanups are described by the region table
 # EDG's portable scheme builds (with stack-offset handles), and leck_cleanup_state nodes say which region is current. There

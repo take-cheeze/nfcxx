@@ -158,6 +158,8 @@ module HostSys
       puts v if v
     when "host_qbe_target"
       puts qbe_target
+    when "host_file_spelling"   # FILE [DIR...]
+      puts file_spelling([args.fetch(0)], args.drop(1))
     when "host_sys_includes"
       sys_includes(args.fetch(0, "c++")).each { |d| puts d }
     else
