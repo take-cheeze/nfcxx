@@ -413,7 +413,7 @@ layers.each_with_index do |l, i|
   elsif !l.depthwise then atoms = (l.c + 7) / 8
   end
   steps = (l.other ? 2 : l.kh) * columns * atoms
-  wide = kernels == 4 && !image && steps > 1 # driver.h's
+  wide = kernels == 4 && steps > 1 # driver.h's
   at_once = wide ? 8 : kernels
   rounded = (l.k + at_once - 1) / at_once * at_once
   top, left_, bottom, right = l.pads

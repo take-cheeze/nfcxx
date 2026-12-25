@@ -28,10 +28,10 @@ struct Layer {
     int line() const { return image ? left + w + right : w; }                         // atoms
     int line_bytes(int k) const { return line() * (image ? 1 : depthwise ? k / 8 : surfaces()) * 8; } // in the module's memory, for k kernels
     int taps() const { return columns() * rows() * atoms(); } // steps of a sum
-    // With KERNELS 4 the module takes 8 kernels a step where a sum has at least the 2 steps it needs to put them out, but of no image. A row of
+    // With KERNELS 4 the module takes 8 kernels a step where a sum has at least the 2 steps it needs to put them out. A row of
     // the weights then has 8 channels of each of the 8, or with depthwise, where a kernel has one product a step, their 8 weights and nothing
     // behind them that is used. Without wide a row's second half is not used.
-    bool wide() const { return KERNELS == 4 && !image && taps() > 1; }
+    bool wide() const { return KERNELS == 4 && taps() > 1; }
     int at_once() const { return wide() ? 8 : KERNELS; }
     int kernels() const { return (k + at_once() - 1) / at_once() * at_once(); }
     int kernel_bytes() const { return taps() * (ROW / at_once()); }
@@ -66,17 +66,23 @@ struct Plan {
     bool half_feature = false;
 };
 
-// The quickest, by an estimate.
+// The quickest, by an estimate: of the copies a word takes 9/8 of a cycle to load and 11/8 to store, as measured (the SDRAM's rows and
+// refreshes, and where a block begins). A run's loads go on while the run before computes, and its stores while the next one does, by `wait`;
+// what the first loads and the last stores has nothing beside it, so fewer runs than the memories allow are not always quicker, and the
+// lines of a strip are halved while that helps.
 inline Plan plan(const Layer &l) {
     const int ow = l.ow(), oh = l.oh();
     const long line_cost = l.image ? l.line() * l.c : l.line() * l.surfaces() * 2; // cycles to copy a line of the input
     const long steps = (long)l.kernels() / l.at_once() * ow * oh * l.taps(), outputs = (long)ow * oh * ((l.k + 7) / 8) * 2;
+    const long weights = l.kernels() * l.kernel_bytes() / 4;
+    const bool resident = l.weights_fit(), by_strip = resident && !l.depthwise; // prepare()'s
+    const int jump = l.w * l.h < 128 ? l.w * l.h / 16 : 8; // cycles from a block of the input to the next: few if both are in a row of the SDRAM
     Plan best;
     long least = 0;
     for (int k = 8; k < l.k + 8 && k <= OPERANDS / 2 && k * l.kernel_bytes() <= WEIGHTS; k += 8) for (int mode = 0; mode < 4; mode++) {
         const bool half = mode == 0, overlap = mode < 2;
         const long parts = (l.k + k - 1) / k;
-        if (overlap && parts > 1 && (k > OPERANDS / 4 || (!l.weights_fit() && k * l.kernel_bytes() > WEIGHTS / 2))) continue;
+        if (overlap && parts > 1 && (k > OPERANDS / 4 || (!resident && k * l.kernel_bytes() > WEIGHTS / 2))) continue;
         const int in_lines = (half ? FEATURES / 2 : FEATURES) / l.line_bytes(k);
         int by_input = l.h <= in_lines ? oh : in_lines < l.kh ? 0 : (in_lines - l.kh) / l.sy + 1;
         if (l.image && l.line() * l.c > 1023) by_input = 0; // the registers of the window
@@ -84,17 +90,27 @@ inline Plan plan(const Layer &l) {
         int lines = (mode < 3 ? OUTS / 2 : OUTS) / (ow * k);
         if (lines > by_input) lines = by_input;
         if (lines > oh) lines = oh;
-        if (lines == 0) continue;
-        const long strips = (oh + lines - 1) / lines, runs = parts * strips;
-        if (mode == 1 && (strips > 1 || (l.depthwise && parts > 1))) continue; // the input would not stay
-        const long again = strips == 1 ? 0 : (strips - 1) * (l.kh > l.sy ? l.kh - l.sy : 0); // lines two strips need
-        const long loads = (strips == 1 || l.depthwise || l.weights_fit() ? 1 : parts) * (l.h + again) * line_cost * (l.sum ? 2 : 1) +
-                           l.kernels() * l.kernel_bytes() / 4 + runs * (50 + 8 * l.atoms());
-        const long stores = outputs + runs * (30 + k), computing = steps + runs * 20, copies = loads + stores;
-        const long cost = overlap     ? (copies > computing ? copies : computing) + (copies + computing) / runs
-                          : mode == 2 ? loads + (stores > computing ? stores : computing) + stores / runs
-                                      : copies + computing + runs * 100;
-        if (best.kernels == 0 || cost < least) best.kernels = k, best.lines = lines, best.wait = overlap ? 0 : mode - 1, best.half_feature = half, least = cost;
+        for (long before = 0; lines > 0; lines = (lines + 1) / 2) {
+            const long strips = (oh + lines - 1) / lines, runs = parts * strips;
+            if (mode == 1 && (strips > 1 || (l.depthwise && parts > 1))) break; // the input would not stay
+            const long again = strips == 1 ? 0 : (strips - 1) * (l.kh > l.sy ? l.kh - l.sy : 0); // lines two strips need
+            const long times = strips == 1 || l.depthwise || resident ? 1 : parts;               // the input is loaded
+            long input = times * (l.h + again) * line_cost * (l.sum ? 2 : 1);
+            if (!l.image) input += input / 8; // an image's bytes come one a cycle
+            const long once = mode == 1 ? input : 0; // before the first run
+            const long loads = input - once + weights * 9 / 8 + runs * (50 + jump * l.atoms());
+            const long stores = outputs * 11 / 8 + runs * (30 + k), computing = steps + runs * 20;
+            // Of a run, or with by_strip of a strip's first, which alone loads the input.
+            const long groups = by_strip && mode != 1 ? strips : runs, others = runs / groups - 1;
+            const long load = loads / groups, store = stores / runs, compute = computing / runs;
+            const long both = load + store, longer = compute > store ? compute : store;
+            const long cost = overlap     ? once + groups * ((compute > both ? compute : both) + others * longer) + load + store
+                              : mode == 2 ? groups * (load + longer + others * longer) + store
+                                          : loads + stores + computing + runs * 100;
+            if (best.kernels == 0 || cost < least) best.kernels = k, best.lines = lines, best.wait = overlap ? 0 : mode - 1, best.half_feature = half, least = cost;
+            if (lines == 1 || (before && cost >= before)) break;
+            before = cost;
+        }
     }
     return best;
 }

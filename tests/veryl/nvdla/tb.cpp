@@ -219,7 +219,7 @@ int main(int argc, char **argv) {
         l.line_gap = pick(0, 2) ? 0 : pick(0, 5), l.surface_gap = pick(0, 2) ? 0 : pick(0, 9);
         l.weight_row = pick(0, 2) ? 0 : pick(1, 500), l.image = image;
         if (!image && pick(0, 3) == 0) l.depthwise = true, l.k = l.c, l.max = pick(0, 1), l.wide = true;
-        l.wide = KERNELS == 4 && !image && l.atoms() * l.kw * l.kh > 1 && (l.wide ? pick(0, 3) : pick(0, 1));
+        l.wide = KERNELS == 4 && l.atoms() * l.columns() * l.kh > 1 && (l.wide ? pick(0, 3) : pick(0, 1));
         l.first_kernel = pick(0, 2) ? 0 : pick(1, 5) * 8, l.first_out = pick(0, 2) ? 0 : pick(1, 256) * 8, l.first_atom = pick(0, 2) ? 0 : pick(1, 256);
         if (l.fits()) check(l, pick(0, 3) ? 4 << pick(0, 4) : 128);
     }
