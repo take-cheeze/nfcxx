@@ -5414,8 +5414,34 @@ const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind)
 const char *const kAttrCalls[] = {"attr", "attr_reader", "attr_writer", "attr_accessor"};
 // A program that defines an attr_reader, attr_writer or attr_accessor itself (stripe, net-imap): a literal accessor of a class may
 // be that method's instead, so no call is bound to one.
+// (Not an instance method of a class of the program whose chain is its own classes up to Object: `def attr(name)` of a plain
+// class answers its instances, never the class object an `attr :x` in a class body is sent to. A singleton method, a top-level
+// def, a module's method (it may be extended) and a class under Module or with mixins may.)
+std::string method_home_raw(const Shared &sh, int m);
+bool class_chain(const Shared &sh, const std::string &start, std::vector<std::string> &chain);
+std::string body_cref(const Shared &sh, const mrb::Irep *body);
 bool own_attr_call(const Shared &sh) {
-  return std::any_of(std::begin(kAttrCalls), std::end(kAttrCalls), [&](const char *s) { return sh.defined.count(s) != 0; });
+  for (const char *s : kAttrCalls) {
+    if (sh.defined.count(s) == 0) continue;
+    if (g_module_mode) return true;
+    // (every def of the name must be such a method: an accessor of the name, or a def this does not find, is taken as one that may)
+    bool found = false;
+    for (std::size_t m = 0; m < sh.methods.size(); ++m) {
+      const mrb::Irep *body = sh.methods[m];
+      const auto mn = body == nullptr ? sh.method_names.end() : sh.method_names.find(body);
+      if (mn == sh.method_names.end() || mn->second != s) continue;
+      found = true;
+      std::string home = method_home_raw(sh, static_cast<int>(m));
+      for (std::size_t bar = home.find('|'); bar != std::string::npos; bar = home.find('|')) home.replace(bar, 1, "::");
+      std::vector<std::string> chain;
+      if (home.empty() || !class_chain(sh, home, chain)) return true;
+      for (const mrb::Irep *mb : sh.module_bodies) {
+        if (body_cref(sh, mb) == home) return true;
+      }
+    }
+    if (!found) return true;
+  }
+  return false;
 }
 // Its super is Module's own attr_*, which defines the run-time accessors.
 void own_attr_prepare(Shared &sh) {
