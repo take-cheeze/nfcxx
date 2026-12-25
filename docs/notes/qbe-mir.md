@@ -794,8 +794,10 @@ sljit's own calls by name skip the stub's jump: the call loads a cell's address 
 it, `call [reg]`. For a function of the context, the cell is its stub's target word, so the call goes straight to the
 current code; for anything else it is a word of the reference holding the address. The stub's extra indirect jump was
 most of what tiering cost a call: `kfib(30)` (2.7 million calls) ran in 9.6 ms with counts and the stub, 9.1 ms with
-the stub alone, 7.8 ms with the counts alone and 7.7 ms with neither. A function compiled by MIR for a tier-up imports
-a function of its unit that is already tiered as its MIR code (`itemof`), and one that is not by its stub. A `break`
+the stub alone, 7.8 ms with the counts alone and 7.7 ms with neither. A function compiled by MIR for a tier-up calls
+a function of its unit that is already tiered by its MIR code (`callitemof`), and one that is not by its stub. Only
+the call: the function's address is its stub's wherever it is taken (it was the MIR code's in a function tiered
+later, so two pointers to one function compared unequal; `il/fnaddr_tier.ssa`). A `break`
 on `NAME [entry]` in gdb so stops calls from the host and from MIR's code only.
 
 **What tiering is worth** (`tests/qbe-mir/tierup.sh --bench`, Linux x86-64): tiering pays when a function runs long
@@ -924,7 +926,7 @@ tiering: 28 against 27 ms). Tiering it cost about 20%: the stub's extra jump on 
 the sljit code before the tier-up, and the counts. With the cells (above) tiered `kfib(30)` takes 7.31-7.65 ms, sljit alone
 7.66-7.70 ms and MIR `-O2` alone 8.44-8.46 ms (MIR's prologue keeps a frame pointer and saves 3 registers, and it calls
 through a register loaded with `movabs`). Its recursion calls its own MIR item; a call to another function of the
-unit that is already tiered imports that function's MIR code (`itemof`), so it too skips the stub.
+unit that is already tiered imports that function's MIR code (`callitemof`), so it too skips the stub.
 
 In a later run with the VM at a load of 10 (`tierup.sh --bench`, best of 5 calls): `kdot(20000)` 72 ms sljit alone,
 16.7 ms tiered, 31 ms MIR alone; `kmatmul(100)` 48, 9.1, 15 ms; `kcollatz(300)` 154, 128, 100 ms; `kfib(32)` 35, 25,

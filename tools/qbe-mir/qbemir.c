@@ -1657,9 +1657,6 @@ itemof(const char *name)
 		if (t) {
 			char nm[64];
 			void *a = t->item ? t->item->addr : t->addr;
-			for (size_t n = 0; adding && n < adding->ntier; n++)   /* a function tiered already: its MIR code */
-				if (adding->tier[n].entry == a && adding->tier[n].code)
-					a = adding->tier[n].code;
 			snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)a);
 			it = MIR_new_import(ctx, nm);
 			symset(name, it);
@@ -1672,6 +1669,35 @@ itemof(const char *name)
 	it = MIR_new_import(ctx, pre);
 	free(pre);
 	symset(name, it);
+	return it;
+}
+
+/* the item a direct call of a global goes to: itemof's, except in a tier-up for a function of the unit that is tiered
+   already, whose call goes to its MIR code and not through its stub. Only the call: the function's address is its
+   stub's whoever takes it (pointers to it compare equal, in code of either tier). */
+static MIR_item_t
+callitemof(const char *name)
+{
+	MIR_item_t it = itemof(name);
+	struct TSym k = {(char *)name, 0, 0, 0}, *t;
+	char key[80], nm[64];
+	void *a, *code = 0;
+	Sym1 *s;
+
+	if (!tierunit || !adding || !(t = bsearch(&k, tierunit->sym, tierunit->nsym, sizeof k, tsymcmp)))
+		return it;
+	a = t->item ? t->item->addr : t->addr;
+	for (size_t n = 0; n < adding->ntier && !code; n++)
+		if (adding->tier[n].entry == a)
+			code = adding->tier[n].code;
+	if (!code)
+		return it;
+	snprintf(key, sizeof key, "\1call %jx", (uintmax_t)(uintptr_t)code);   /* (no symbol's name) */
+	if ((s = symfind(key)))
+		return s->item;
+	snprintf(nm, sizeof nm, MEM_PREFIX "%jx", (uintmax_t)(uintptr_t)code);
+	it = MIR_new_import(ctx, nm);
+	symset(key, it);
 	return it;
 }
 
@@ -2280,7 +2306,7 @@ call(Ins *i, Ins *a0, Ins *a1)
 	if (rtype(i->arg[0]) == RCon && conof(i->arg[0])->type == CAddr && conof(i->arg[0])->bits.i == 0
 	&& !(conof(i->arg[0])->sym.type & SThr)) {
 		char *s = symname(str(conof(i->arg[0])->sym.id));
-		ops[1] = MIR_new_ref_op(ctx, itemof(s));
+		ops[1] = MIR_new_ref_op(ctx, callitemof(s));
 		free(s);
 	} else
 		ops[1] = opnd(i->arg[0], Kl);
