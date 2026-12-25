@@ -12439,6 +12439,7 @@ static uint64_t str_key_code(const char *p, size_t n) {
   return c;
 }
 static int key_code(const MV *x, uint64_t *out, int depth);
+static uint64_t value_hash(const MV *v, int depth);
 /* the code of an Array of the n items, before the class is mixed in */
 static int key_code_items(const MV *items, long n, uint64_t *out, int depth) {
   uint64_t c = (uint64_t)n;
@@ -12476,13 +12477,21 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
     /* a class or module is the key it is (key_eql's same_value). The collector does not move it. */
     case MRBBC_CLS: c = (uint64_t)(uintptr_t)ptr_of(x) >> 4; break;
     case MRBBC_OBJ: {
-      /* key_eql's cases in its order. The kinds it compares by value in ways of their own, and an instance whose class
-       * has a program eql? or hash, keep no code. A Struct or Data instance has its class's and its members' (a member
+      /* key_eql's cases in its order. The kinds it compares by value in ways of their own keep no code. An instance whose
+       * class has a program eql? or hash has that hash's (its method runs). A Struct or Data instance has its class's and its members' (a member
        * with no code leaves none). Any other instance is the key it is. Without these, one such key turned the index
        * off, and every lookup of the Hash walked its keys. */
       const MObj *o = obj_of(x);
       if (is_rational(x) || is_pathname(x) || is_set(x)) return 0;
-      if (user_method(x, "eql?", 1) >= 0 || user_method(x, "hash", 0) >= 0) return 0;
+      if (user_method(x, "eql?", 1) >= 0 || user_method(x, "hash", 0) >= 0) {
+        /* what user_key_eql compares before the program's eql?: the program's hash, else the identity. As in CRuby, a key whose
+         * hash changes after it was stored is not found until a rehash. */
+        MV self = *x;
+        const int mark = gc_protect(&self);
+        c = value_hash(&self, 0);
+        gc_unprotect(mark);
+        break;
+      }
       c = (uint64_t)(uintptr_t)o->cls >> 4;
       if (o->cls->is_struct || o->cls->is_data) {
         long i;
@@ -12594,10 +12603,25 @@ static int hash_index_sync(MHash *h) {
     size_t m = (size_t)h->idx_cap - 1, i;
     if (h->fl.ident) {
       c = ident_code(&h->keys[k]);
-    } else if (!key_code(&h->keys[k], &c, 0)) {
-      hash_dirty(h);
-      h->fl.idx_off = 1;
-      return 0;
+    } else {
+      /* (a program's hash method may run, and use this very Hash: it finds the index off, and what it did to the Hash shows
+       * after it) */
+      const void *block = h->idx;
+      const long len = h->len;
+      const int program = tag_of(&h->keys[k]) == MRBBC_OBJ || tag_of(&h->keys[k]) == MRBBC_ARY;
+      int coded;
+      if (program) h->fl.idx_off = 1;
+      coded = key_code(&h->keys[k], &c, 0);
+      if (program) h->fl.idx_off = 0;
+      if (h->idx != block || h->len != len) {
+        hash_dirty(h);
+        return 0;
+      }
+      if (!coded) {
+        hash_dirty(h);
+        h->fl.idx_off = 1;
+        return 0;
+      }
     }
     codes[k] = (uint32_t)c;
     for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
@@ -12725,11 +12749,23 @@ RT_SHARED long hash_index(const MHash *ch, const MV *key) {
     }
     /* a key with no code equals none of the keys, which all have one */
     if (!key_code(key, &c, 0)) return -1;
-    for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
-      long k = (long)idx_at(h, i) - 1;
-      if (key_eql(&h->keys[k], key)) return k;
+    {
+      /* (key_code and key_eql may run the program's hash and eql?, which may change this Hash) */
+      const void *block;
+      long len;
+      if (!hash_index_ready(h)) return hash_index_linear(h, key);
+      block = h->idx;
+      len = h->len;
+      m = (size_t)h->idx_cap - 1;
+      for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
+        long k = (long)idx_at(h, i) - 1;
+        if (hash_codes(h)[k] != (uint32_t)c) continue;
+        if (key_eql(&h->keys[k], key)) return k;
+        if (h->idx != block || h->len != len) return hash_index_linear(h, key);
+      }
+      hash_miss.h = NULL;
+      return hash_missed(h, c);
     }
-    return -1;
   }
   return hash_index_linear(h, key);
 }
