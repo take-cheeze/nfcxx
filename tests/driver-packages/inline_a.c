@@ -1,8 +1,8 @@
-/* C99 inline definitions: the calls that are not inlined need a body (SQLite with -g), the external definition of another unit is the one of all. */
+/* C99 inline definitions: the calls of an always_inline one need a body (SQLite with -g), the external definition of another unit is the one of all. */
 #include <string.h>
 typedef unsigned long u64;
 __attribute__((always_inline)) inline u64 get(const unsigned char *p);
-inline int one(void);
+__attribute__((always_inline)) inline int one(void);
 inline int two(void) { return 2; }
 u64 use(const unsigned char *p) { return get(p) + (get(p + 1) != 0); }
 __attribute__((always_inline)) inline u64 get(const unsigned char *p) { u64 x; memcpy(&x, p, 8); return __builtin_bswap64(x); }

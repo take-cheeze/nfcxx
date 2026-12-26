@@ -891,10 +891,12 @@ static int ir_intr_only(a_routine_ptr r)
 }
 /* An inline definition of C99 (`inline` and no `extern`, SQLite's `__attribute__((always_inline)) inline u64 f(...)`): the unit may use it, and has
    no external definition. gcc inlines the calls, and refers to a definition elsewhere for the others. Here one still referred to after inlining
-   is a weak copy, which the external definition, where there is one, replaces. (Not a gnu_inline function: see above.) */
+   is a weak copy, which the external definition, where there is one, replaces. (Not a gnu_inline function: see above;
+   and without always_inline the reference stays undefined, as gcc's.) */
 static int ir_c99_inline_only(a_routine_ptr r)
 {
-  return C_mode() && c99_mode && r->is_inline && r->suppress_inline_body && r->definition_for_inlining_only && !r->gnu_c89_inline &&
+  return C_mode() && c99_mode && r->is_inline && r->suppress_inline_body && r->definition_for_inlining_only && r->always_inline &&
+         !r->gnu_c89_inline &&
          r->storage_class != sc_static && !ir_intr_only(r);
 }
 static a_routine_ptr *ir_intr_q; /* the intrinsic bodies referred to, in the order they were first referred to */
