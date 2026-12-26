@@ -11499,7 +11499,6 @@ RT_SHARED void ary_reserve(MAry *a, long need) {
   long cap = a->cap ? a->cap : need > 4 ? need : MRBBC_SMALL_SYMBOLS ? 4 : 8;
   MV *items;
   /* by half again on a small target (MRBBC_SMALL_SYMBOLS): a doubled buffer is a quarter unused on average */
-  /* (from 4 to 16: most arrays of a tree have at most 4 items, and one that outgrows them is as often moved as from 8) */
   while (cap < need) cap = MRBBC_SMALL_SYMBOLS ? cap + cap / 2 + 1 : cap * 2;
   if (ary_inline(a)) {
     items = malloc((size_t)cap * sizeof(MV));
