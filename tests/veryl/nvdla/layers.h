@@ -42,6 +42,7 @@ static Layer layer(int i) {
         l.left = pick(0, l.kw - 1), l.right = pick(0, l.kw - 1), l.top = pick(0, l.kh - 1), l.bottom = pick(0, l.kh - 1);
         l.pad = pick(-128, 127), l.clip = pick(0, 3), l.bias_shift = pick(0, 5), l.shift = pick(5, 12), l.relu = pick(0, 1), l.image = image;
         if (depthwise) l.depthwise = true, l.k = l.c, l.max = pick(0, 1);
+        if (depthwise && pick(0, 1)) l.pool = true;
         if (depthwise && pick(0, 2) == 0) l.sum = true, l.max = false, l.kw = l.kh = l.sx = l.sy = 1, l.left = l.right = l.top = l.bottom = 0;
         if (l.left + l.w + l.right >= l.kw && l.top + l.h + l.bottom >= l.kh && l.macs() < 1000000 && plan(l).kernels) return l;
     }
@@ -55,7 +56,7 @@ static void fill(const Layer &l, int8_t *feature, int8_t *weight, int16_t *opera
         for (int a = 0; a < l.atoms(); a++)
             for (int rs = 0; rs < l.rows() * l.columns(); rs++)
                 for (int slot = group; slot < group + l.slots(group); slot++)
-                    for (int b = 0; b < 8; b++) *weight++ = l.weight_at(group, slot, a, rs, b, column, channel) ? random_bits() >> 8 & 255 : 0;
+                    for (int b = 0; b < 8; b++) *weight++ = !l.weight_at(group, slot, a, rs, b, column, channel) ? 0 : l.pool ? 1 : random_bits() >> 8 & 255;
     for (int k = 0; k < l.kernels(); k++) operand[2 * k] = pick(-300, 300), operand[2 * k + 1] = pick(1, 20);
 }
 
@@ -82,12 +83,14 @@ static void plain(const Layer &l, const int8_t *feature, const int8_t *weight, c
         for (int oy = 0; oy < oh; oy++)
             for (int ox = 0; ox < ow; ox++) {
                 int32_t sum = l.max ? INT32_MIN : 0;
-                const int8_t *w = l.wide() ? weight + group * l.kernel_bytes() + k % 8 : w0 + k % 8; // depthwise: packed, or in its slot
+                // depthwise: the first of its slot with wide, and with slide a row's three there, the last first; else its own in its slot
+                const int8_t *w = l.wide() ? weight + group * l.kernel_bytes() + k % 8 * 8 : w0 + k % 8;
                 for (int r = 0; l.depthwise && r < l.rows(); r++)
-                    for (int s = 0; s < l.kw; s++, w += in_group * 8) {
+                    for (int s = 0; s < l.kw; s++) {
                         const int y = oy * l.sy - l.top + (l.sum ? 0 : r), x = ox * l.sx - l.left + s;
                         const int in = y < 0 || y >= l.h || x < 0 || x >= l.w ? l.pad : (l.sum && r ? other : feature)[((k / 8 * l.h + y) * l.w + x) * 8 + k % 8];
-                        sum = !l.max ? sum + in * *w : in * *w > sum ? in * *w : sum;
+                        const int by = l.slide() ? w[r * in_group * 8 + 2 - s] : w[(r * l.kw + s) * in_group * 8];
+                        sum = !l.max ? sum + in * by : in * by > sum ? in * by : sum;
                     }
                 w = w0;
                 for (int r = 0; l.image && r < l.kh; r++)
