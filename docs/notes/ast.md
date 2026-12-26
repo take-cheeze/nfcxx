@@ -363,6 +363,16 @@ Lua's (the string metamethod raises them). What is still different in error mess
 A numeric `for` loop follows Lua's `forprep` with a NaN: a float loop whose start or limit is NaN runs its body once, an integer loop
 with a NaN limit does not run when it counts up and counts down to `math.mininteger` otherwise.
 
+`x - 0` with an integer constant zero is `x + 0`, as Lua's compiler codes it (`OP_ADDI` with the constant negated, `finishbinexpneg`
+in lcode.c): for `x = -0.0` it gives `0.0`, where a zero in a variable or the float constant `0.0` gives `-0.0`. The constant may be
+folded (`x - (1 - 1)`) or a `<const>` local that Lua's compiler holds as a constant (the last name of its declaration, with a
+constant value). The parser builds the addition and marks it (`Node::sub_zero`), so the specialized nodes, the C tier and the JIT all
+add; the generic path subtracts when the left operand is not a number (a string, or `__sub`, which gets the zero). An argument
+error of a library function names the argument the reference implementation names when several are wrong: `math.fmod(nil, nil)`
+says #2 (C's `fmod` gets its arguments from two checks in one argument list, which gcc evaluates from the right; the engine checks
+the second first, in two statements, so its own compiler has no say), `table.move` checks its numbers before its tables.
+`tests/ast/cases/sub_zero.lua`, `lib_arg_order.lua`.
+
 ## Tiering
 
 The tier is **off unless a `State` is given options**: `nfcast` itself has no run-time dependency on the nfcxx driver, and the

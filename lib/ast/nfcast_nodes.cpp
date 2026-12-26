@@ -330,7 +330,8 @@ struct ArithBase : Node {
   virtual Value compute(Frame& f, const Value& a, const Value& b) = 0;
   Value generic(Frame& f, const Value& a, const Value& b) {
     f.line = line;
-    return arith_slow(*f.S, op, a, b, l_, r_, compound);
+    // `x - 0` (Node::sub_zero) is an addition on a number and a subtraction for a string or a metamethod, as in Lua
+    return arith_slow(*f.S, sub_zero && !a.is_number() ? AR_SUB : op, a, b, l_, r_, compound);
   }
 };
 
