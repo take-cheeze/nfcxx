@@ -115,13 +115,13 @@ void hellocpp(void) {
         fill(a, feature, weight, operand), fill(b, nullptr, weight_b, operand_b);
         for (int j = 0; j < b.out_bytes() + 64; j++) out[j] = 99;
         flush_cpu_dcache();
-        const Ran both = run_pair(a, b, pair(a, b), feature, weight, operand, weight_b, operand_b, out);
+        const Ran both = run_both(a, b, feature, weight, operand, weight_b, operand_b, out);
         flush_cpu_dcache();
         const int off = wrong(b, expected);
         bad += off != 0 || !both.ok, pairs++;
         if (off || !both.ok)
-            printf("FAIL: pair %d: %d wrong, %s; %dx%dx%d, %d kernels, then %dx%d, stride %d %d, %d runs\n", i, off, both.ok ? "no error" : "stopped",
-                   a.w, a.h, a.c, a.k, b.kw, b.kh, b.sx, b.sy, both.runs);
+            printf("FAIL: pair %d: %d wrong, %s; %dx%dx%d, %d kernels %dx%d, then %d %dx%d, stride %d %d, %d runs\n", i, off, both.ok ? "no error" : "stopped",
+                   a.w, a.h, a.c, a.k, a.kw, a.kh, b.k, b.kw, b.kh, b.sx, b.sy, both.runs);
         expected += b.out_bytes();
 #endif
     }
@@ -132,7 +132,7 @@ void hellocpp(void) {
     printf("%s: %d words wrong in the SDRAM while the module computed %lu cycles\n", errors || !ran.ok ? "FAIL" : "ok", errors, (unsigned long)ran.steps);
     bad += errors || !ran.ok;
 #endif
-    printf("%s: %d layers, %d wrong, %d were split; %d pairs of layers in turns\n", bad ? "FAIL" : "ok", LAYERS - FIRST, bad, split, pairs);
+    printf("%s: %d layers, %d wrong, %d were split; %d pairs of layers together\n", bad ? "FAIL" : "ok", LAYERS - FIRST, bad, split, pairs);
     printf("%s\nEND" RUN "\n", bad ? "TEST FAILED" : "TEST PASSED");
     for (;;) {}
 }

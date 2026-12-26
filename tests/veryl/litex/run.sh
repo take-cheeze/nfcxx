@@ -19,6 +19,7 @@
 # ONNX=FILE, with CNN: that model instead, quantized, of float32 pixels from 0 to 255 (scripts/onnx-nvdla.rb).
 # TIMES=1, with CNN: each layer waits for the end of the one before, for a time of each.
 # PAIRS=0, with CNN: each layer on its own, none in turns with the next.
+# RELAYS=0, with CONV or CNN: no groups of kernels that relieve one another (Relay in ../nvdla/driver.h).
 # If CNN has inputs.bin, labels.bin and reference.bin, those are taken, for any network (../nvdla/resnet8.py).
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
@@ -64,12 +65,13 @@ if [ -n "${CONV:-}" ]; then
     # to 18 ns, by the placement: of 3 seeds asked for 60 MHz none reached them by the analyser of gowin-rs-flow (56.9 to 57.8),
     # though the two that were tried passed on the board. With the larger memories 4 of 4 did (60.9 to 62.7), and 2 of 2 asked for 54
     # had 65.9 and 61.6. As it is now, seeds 1 to 4 have 60.0, 61.6, 58.6 and 61.7, and asked for 57 the first two have 59.8 and 55.0: so 60.
-    # With layers in turns seed 2 has no legal placement, 1, 3 and 4 have 62.6, 61.9 and 60.0, but 1 sends nothing on the board: so seed 3. A
+    # With layers in turns seed 2 has no legal placement, 1, 3 and 4 have 62.6, 61.9 and 60.0, but 1 sends nothing on the board: so seed 3.
+    # With loads of 4 bits seeds 1 to 5 have 61.3, 61.2, 57.2, 60.2 and 60.9; 1, 4 and 5 were run and pass: so seed 1. A
     # changed SoC wants its seeds looked at again, and run (docs/notes/veryl-nvdla.md).
-    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-60} SEED=${SEED:-3}
+    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-60} SEED=${SEED:-1}
   fi
   export CLOCK=${CLOCK:-63} CONV
-  sizes=(FEATURES=$features WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60})
+  sizes=(FEATURES=$features WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60} RELAYS=${RELAYS:-1})
   lanes=feature=8,weight=$((CONV == 4 ? 64 : 8 * CONV)),operand=$((2 * CONV))
   if [ "$CONV" != 1 ]; then lanes+=,out=$CONV; fi
   ruby "$root/scripts/pathb-dump.rb" --ir "-DKERNELS=$CONV" "-DFEATURES=$features" "$here/../nvdla/conv.cpp" >"$tmp/conv.ir"

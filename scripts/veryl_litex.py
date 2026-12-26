@@ -43,6 +43,9 @@ With add_kernel(..., overlap="P", into="Q"), where the kernel writes P 32 bits a
 P, for a run after it to read:
     NAME_dma_P_into    0: the run writes P; else 1 + twice the place in Q, in words of 32 bits, where P's begin. Behind Q's end is its start.
 The run after it may load nothing into Q, for the copier has the same way in.
+With add_kernel(..., overlap="P", nibbles="Q"), where the kernel reads Q, whose rows are of 64 bits or more, the load of Q can be of numbers of 4 bits:
+    NAME_dma_Q_nibbles 1: each 4 bits, the low ones of a byte first, become a byte with the same value from -8 to 7, 8 of them a cycle. Q_load has
+                       the bytes in the SoC's memory, half of those in Q, and Q_at has to be even
 With dma="sdram" too, the copier can write the registers of the runs itself, from a list in main_ram, so that the CPU does not read that
 from the SDRAM while the copies go on (each of its reads holds them up for about 10 cycles):
     NAME_list_base     where the list begins, in words of 32 bits: for each run pairs of a register's address, as the CPU has it, and its
@@ -146,7 +149,7 @@ class OverlapRAM(LiteXModule):
     """KernelRAM's for overlapping runs: a port to write and one to read, one for the kernel, which only writes if `written`, else only
     reads, and the other for the copier. There is no access from the bus."""
 
-    def __init__(self, depth, width, lanes=1, used=None, written=False):
+    def __init__(self, depth, width, lanes=1, used=None, written=False, nibbles=False):
         if width not in (8, 16, 32, 64, 128, 256, 512):
             raise ValueError(f"veryl_litex: a memory port of {width} bits")
         row = max(width, 32)
@@ -157,6 +160,7 @@ class OverlapRAM(LiteXModule):
         self.we, self.wdata, self.elsewhere = Signal(lanes), Signal(width), Signal() # elsewhere: what the kernel writes is for another memory
         self.dma_adr, self.dma_we, self.dma_dat_w, self.dma_dat_r = Signal(30), Signal(), Signal(32), Signal(32)
         self.dma_row_we, self.dma_row = Signal(), Signal(row)
+        self.nibbles = Signal() # with `nibbles`: the copier's word has 8 numbers of 4 bits, which go into this word and the next
         # The kernel's way in where another memory's writes can go here: while `into` is high it has the port to write, not the copier.
         self.into, self.into_adr, self.into_we, self.into_dat_w = Signal(), Signal(30), Signal(), Signal(32)
 
@@ -185,6 +189,10 @@ class OverlapRAM(LiteXModule):
                 ).Else(
                     data.eq(Replicate(Mux(self.into, self.into_dat_w, self.dma_dat_w), words)),
                     enable.eq(Replicate(Mux(self.into, self.into_we, self.dma_we), 4) << (word * 4)),
+                    *([If(self.nibbles,
+                        data.eq(Replicate(Cat(*[Cat(self.dma_dat_w[i:i + 4], Replicate(self.dma_dat_w[i + 3], 4)) for i in range(0, 32, 4)]), words // 2)),
+                        enable.eq(Replicate(self.dma_we, 8) << (word[1:] * 8)),
+                    )] if nibbles else []),
                 ),
                 self.rdata.eq(Array(row_read[i * width:(i + 1) * width] for i in range(per_row))[column_read]),
             ]
@@ -206,7 +214,7 @@ class VerylKernel(LiteXModule):
     """The kernel in the file `veryl`, compiled to SystemVerilog in `build_dir`. With `dma`, `dma_bus` is the bus master
     of its copies; with `port`, a 32-bit LiteDRAMNativePort whose memory is `region` of the bus, they go there instead."""
 
-    def __init__(self, platform, veryl, build_dir, dma=False, port=None, region=None, strided=(), window=None, overlap=None, into=None):
+    def __init__(self, platform, veryl, build_dir, dma=False, port=None, region=None, strided=(), window=None, overlap=None, into=None, nibbles=None):
         with open(veryl) as f:
             text = f.read()
         module = re.search(r"^module (\w+) \(\n(.*?)^\) \{", text, re.M | re.S)
@@ -257,7 +265,7 @@ class VerylKernel(LiteXModule):
         for m in memories:
             depth, lanes = 1 << ports[f"o_{m}_addr"][2], ports[f"o_{m}_we"][2]
             used = elements.get(m, depth * lanes) // lanes
-            ram = OverlapRAM(depth, ports[f"i_{m}_rdata"][2], lanes, used, m == overlap) if overlap else \
+            ram = OverlapRAM(depth, ports[f"i_{m}_rdata"][2], lanes, used, m == overlap, m == nibbles) if overlap else \
                 KernelRAM(depth, ports[f"i_{m}_rdata"][2], running, lanes, used)
             setattr(self, f"ram_{m}", ram)
             self.rams[m] = ram
@@ -392,12 +400,21 @@ class VerylKernel(LiteXModule):
                 If(fsm.ongoing("IDLE"), rows_busy.eq(0), row_write.eq(0)),
             ]
             row_words = log2_int(len(row) // 32)
+        halves, halved = Signal(), Signal() # the run's; the copy's
+        if nibbles:
+            if not overlap or nibbles == overlap or nibbles not in memories or len(self.rams[nibbles].dma_row) == 32:
+                raise ValueError(f"veryl_litex: no nibbles={nibbles}, which is not a memory with loads and rows of 64 bits or more")
+            csr = CSR(1, name=f"dma_{nibbles}_nibbles")
+            setattr(self, csr.name, csr)
+            self.sync += If(csr.re, halves.eq(csr.r))
         for i, (m, ram) in enumerate(self.rams.items()):
             adr = Mux(stored, word + 1, word)
             if m == window:
                 adr = Mux(row_write, row_index << row_words, adr)
             if overlap:
                 self.comb += [ram.dma_adr.eq(adr), ram.dma_dat_w.eq(loaded_word), ram.dma_we.eq(loaded & (turn == i) & ~windowed)]
+                if m == nibbles:
+                    self.comb += [halved.eq(halves & (turn == i)), ram.nibbles.eq(halves)]
                 continue
             self.comb += [
                 ram.dma.eq(~fsm.ongoing("IDLE") & ~running),
@@ -545,7 +562,7 @@ class VerylKernel(LiteXModule):
 
             def step(following):
                 return If(bus.ack,
-                    NextValue(word, word + 1), *advance(),
+                    NextValue(word, word + (Mux(halved, 2, 1) if nibbles else 1)), *advance(),
                     If(last & (blocks == 0), NextValue(turn, turn + 1), NextState(following)),
                 ).Elif(bus.err, *bus_error)
         else:
@@ -575,7 +592,7 @@ class VerylKernel(LiteXModule):
             def step(following):
                 return [
                     If(asked, *advance()),
-                    If(stored | loaded, NextValue(word, word + 1)),
+                    If(stored | loaded, NextValue(word, word + (Mux(halved, 2, 1) if nibbles else 1))),
                     If((waiting == 0) & ~data.source.valid,
                         If(left == 0, NextValue(turn, turn + 1), NextState(following)).Elif(~inside, *bus_error),
                     ),
@@ -608,12 +625,12 @@ class VerylKernel(LiteXModule):
         platform.add_source(os.path.join(project, "target", f"{name}.sv"))
 
 
-def add_kernel(soc, veryl, build_dir="build/kernels", dma=False, strided=(), window=None, overlap=None, into=None):
+def add_kernel(soc, veryl, build_dir="build/kernels", dma=False, strided=(), window=None, overlap=None, into=None, nibbles=None):
     """Put the kernel in the SoC: its CSRs under its name, each memory port as a bus region NAME_PORT, if the SoC has
     interrupts its event as the interrupt NAME, and with `dma` its copier as the bus master NAME_dma or, if that is "sdram", as
     a port of soc.sdram. `strided` are the memory ports whose copies can be of several blocks,
     `window` is the one that can be loaded with the rows of an image, `overlap` the one the kernel writes, for runs that overlap,
-    and `into` one that it can write instead."""
+    `into` one that it can write instead, and `nibbles` one that can be loaded with numbers of 4 bits."""
     port = region = None
     if dma == "sdram":
         region = soc.bus.regions["main_ram"]
@@ -622,7 +639,7 @@ def add_kernel(soc, veryl, build_dir="build/kernels", dma=False, strided=(), win
         if soc.sdram.crossbar.controller.data_width != 32 or region.origin % region.size:
             raise ValueError('veryl_litex: dma="sdram" needs an SDRAM of 32 bits a cycle, at a multiple of its size')
         port = soc.sdram.crossbar.get_port()
-    kernel = VerylKernel(soc.platform, veryl, build_dir, dma, port, region, strided, window, overlap, into)
+    kernel = VerylKernel(soc.platform, veryl, build_dir, dma, port, region, strided, window, overlap, into, nibbles)
     soc.add_module(name=kernel.kernel, module=kernel)
     if hasattr(kernel, "write_valid"): # the copier's register writes go where the CPU's do, in the cycles between those
         add_csr_bridge = soc.add_csr_bridge

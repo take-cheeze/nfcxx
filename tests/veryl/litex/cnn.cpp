@@ -42,7 +42,7 @@ static const int DEPTH = sizeof net / sizeof *net;
 #ifndef PAIRS
 #define PAIRS 1
 #endif
-static const bool KEPT = WEIGHT_BYTES <= WEIGHTS; // all the weights fit into the module at once
+static const bool KEPT = WEIGHT_BYTES <= WEIGHTS && !NET_SMALL; // all the weights fit into the module at once
 // The output of layer i - 1, at the SDRAM's end; the first image for 0.
 static int8_t *cube(int i) {
     if (i == 0) return (int8_t *)images;
@@ -103,11 +103,13 @@ void hellocpp(void) {
 #if KERNELS == 4
     for (int i = 0; PAIRS && !KEPT && i + 1 < DEPTH; i++) {
         const Pair p = pair(net[i].l, net[i + 1].l);
-        if (second[i] || !p.lines || (PAIRS == 1 && p.cost >= (plans[i].cost + plans[i + 1].cost) * 21 / 20) || net[i].from == 0 || net[i + 1].from != i + 1) continue;
+        const Stream s = stream(net[i].l, net[i + 1].l);
+        const long cost = p.lines ? p.cost : s.cost;
+        if (second[i] || !(p.lines || s.line) || (PAIRS == 1 && cost >= (plans[i].cost + plans[i + 1].cost) * 21 / 20) || net[i].from == 0 || net[i + 1].from != i + 1) continue;
         bool alone = true;
         for (int j = i + 2; j < DEPTH; j++) alone &= net[j].from != i + 1 && !(net[j].l.sum && net[j].with == i + 1);
         const int8_t *const in = cube(net[i].from), *const to = cube(i + 2);
-        if (alone && (p.lines >= net[i + 1].l.oh() || to + net[i + 1].l.out_bytes() <= in || in + net[i].l.in_bytes() <= to)) second[i + 1] = 1, pairs_made++;
+        if (alone && (s.line && to == in || p.lines >= net[i + 1].l.oh() || to + net[i + 1].l.out_bytes() <= in || in + net[i].l.in_bytes() <= to)) second[i + 1] = 1, pairs_made++;
     }
 #endif
     Run before;
@@ -126,7 +128,7 @@ void hellocpp(void) {
         const auto weights_of = [&](int i) { return weights + net[i].weight; };
         const auto operands_of = [&](int i) { return (const int16_t *)(operands + net[i].operand); };
 #if KERNELS == 4
-        if (second[i]) prepare_pair(net[i - 1].l, net[i].l, pair(net[i - 1].l, net[i].l), cube(net[i - 1].from), weights_of(i - 1), operands_of(i - 1),
+        if (second[i]) prepare_both(net[i - 1].l, net[i].l, cube(net[i - 1].from), weights_of(i - 1), operands_of(i - 1),
                                     weights_of(i), operands_of(i), cube(i + 1), add, &chain);
 #endif
         if (!second[i] && !second[i + 1])
@@ -165,7 +167,7 @@ void hellocpp(void) {
         printf("cnn: layer %d: %lu cycles, %lu of them computing; %ld products\n", i, (unsigned long)(cycles[i] / IMAGES / PASSES),
                (unsigned long)(steps[i] / IMAGES / PASSES), net[i].l.macs());
     printf("cnn: %lu cycles an image; %d runs, %d pairs of layers in turns, %ld products\n", (unsigned long)(all / IMAGES / PASSES), count, pairs_made, products);
-    if (products <= CPU_PRODUCTS) { // the first image on the CPU
+    if (products <= CPU_PRODUCTS && !NET_SMALL) { // the first image on the CPU
         uart_sync();
         const uint32_t t = now();
         for (int i = 0; i < DEPTH; i++)
