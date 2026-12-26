@@ -1891,17 +1891,60 @@ void unused(Fn &f) {
   }
 }
 
+// Target-aware register-pressure and speed/size cost model for loop passes.
+// Estimates live integer registers (header phis + loop-invariant uses + scratch)
+// against the target's allocatable GPR budget so hoisting and IVSR never induce
+// spills in register-heavy loops and never bloat cold blocks.
+static int gpr_budget(const Options &opt) {
+  if (opt.ia32) return 5;
+  if (opt.csky || opt.mips) return 10;
+  if (opt.arch == A64 || opt.arch == R64) return 24;
+  return 13;   // x86-64: 14 allocatable GPRs minus 1 scratch headroom
+}
+
+static int loop_gpr_headroom(const Fn &f, const Options &opt, int32_t h,
+                             const std::vector<int32_t> &body,
+                             const std::vector<int32_t> &mark) {
+  auto inloop = [&](int32_t b) { return b >= 0 && mark[b] == h; };
+  int live = 2;   // baseline intra-block scratch temps
+  for (const Phi &p : f.blk[h].phi)
+    if (!isfp(p.cls)) live++;
+  std::vector<char> seen(f.tmp.size(), 0);
+  auto count_inv = [&](Ref r) {
+    if (r <= 0 || seen[r]) return;
+    if (isfp(f.tmp[r].cls)) return;
+    if (!inloop(f.tmp[r].blk)) {
+      seen[r] = 1;
+      live++;
+    }
+  };
+  for (int32_t bi : body) {
+    const Blk &bb = f.blk[bi];
+    for (const Phi &p : bb.phi)
+      for (Ref a : p.arg) count_inv(a);
+    for (const Ins &i : bb.ins) {
+      if (i.op == Nop) continue;
+      count_inv(i.a);
+      count_inv(i.b);
+      if (i.op == Select || i.op == Maskstore) count_inv(i.aux);
+    }
+    if (bb.jt == Jnz || bb.jt == Jret || bb.jt == Jtab) count_inv(bb.jarg);
+  }
+  int budget = gpr_budget(opt);
+  return live < budget ? budget - live : 0;
+}
+
 // Hoist loop-invariant Loads from the header of a write-free loop into its
 // single unconditional preheader. Only header loads are moved, so a 0-trip loop
 // never executes a load it would not already have executed.
-static bool hoist_loads(Fn &f) {
+static bool hoist_loads(Fn &f, const Options &opt) {
   auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
   std::vector<int32_t> mark(f.blk.size(), -1), work, body;
   bool any = false;
   for (size_t oi = f.order.size(); oi-- > 0;) {
     int32_t h = f.order[oi];
     Blk &hb = f.blk[h];
-    if (hb.loop != h || hb.wide || hb.eh >= 0) continue;
+    if (hb.loop != h || hb.wide || hb.cold || hb.eh >= 0) continue;
     int32_t pre = -1, npre = 0;
     work.clear();
     for (int32_t p : hb.pred) {
@@ -1936,9 +1979,14 @@ static bool hoist_loads(Fn &f) {
       if (writes) break;
     }
     if (writes) continue;
+    int headroom = loop_gpr_headroom(f, opt, h, body, mark);
     for (Ins &i : hb.ins) {
       if (i.op != Load) continue;
       if (i.a > 0 && inloop(f.tmp[i.a].blk)) continue;
+      if (!isfp(i.cls)) {
+        if (headroom <= 0) continue;
+        headroom--;
+      }
       f.blk[pre].ins.push_back(i);
       f.tmp[i.to].blk = pre;
       i.op = Nop;
@@ -1962,7 +2010,7 @@ static bool ivsr(Fn &f, const Options &opt) {
   for (size_t oi = f.order.size(); oi-- > 0;) {
     int32_t h = f.order[oi];
     Blk &hb = f.blk[h];
-    if (hb.loop != h || hb.wide || hb.eh >= 0 || hb.jt != Jnz) continue;
+    if (hb.loop != h || hb.wide || hb.cold || hb.eh >= 0 || hb.jt != Jnz) continue;
 
     int32_t pre = -1, npre = 0, latch = -1, nlatch = 0;
     for (int32_t p : hb.pred) {
@@ -2096,7 +2144,15 @@ static bool ivsr(Fn &f, const Options &opt) {
     }
     if (cands.empty()) continue;
 
-    // Group by (base, sc), up to 4 groups per loop
+    // Prioritize scaled groups (sc > 1 saves ~2 insns/iter vs ~1 for sc == 1)
+    // and cap total groups to available GPR headroom (+1 because iv/base are freed).
+    int headroom = loop_gpr_headroom(f, opt, h, body, mark) + 1;
+    int max_groups = std::min(4, std::max(1, headroom));
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand &x, const Cand &y) {
+      return (x.sc > 1) > (y.sc > 1);
+    });
+
+    // Group by (base, sc), bounded by max_groups
     struct Group {
       Ref base;
       int64_t sc;
@@ -2108,7 +2164,7 @@ static bool ivsr(Fn &f, const Options &opt) {
       for (size_t g = 0; g < groups.size(); g++)
         if (groups[g].base == c.base && groups[g].sc == c.sc) { gi = (int)g; break; }
       if (gi < 0) {
-        if (groups.size() >= 4) continue;
+        if ((int)groups.size() >= max_groups) continue;
         Ref pv = f.newtmp(L), pnext = f.newtmp(L);
         gi = (int)groups.size();
         groups.push_back({c.base, c.sc, pv, pnext});
@@ -2274,7 +2330,7 @@ static void hoist_syms(Fn &f, const Options &opt) {
   std::vector<int32_t> mark(f.blk.size(), -1), work, body;
   for (size_t oi = f.order.size(); oi-- > 0;) {
     int32_t h = f.order[oi];
-    if (f.blk[h].loop != h) continue;
+    if (f.blk[h].loop != h || f.blk[h].cold) continue;
     int32_t pre = -1, npre = 0;
     work.clear();
     for (int32_t p : f.blk[h].pred) {
@@ -2298,18 +2354,30 @@ static void hoist_syms(Fn &f, const Options &opt) {
       for (const Ins &i : f.blk[b].ins)
         if (i.op == Call) { call = true; break; }
     if (call) continue;
-    std::vector<std::pair<Ref, Ref>> hoisted;   // (sym_con, tmp)
-    auto hoist = [&](Ref &r) {
+    int max_hoist = std::min(4, loop_gpr_headroom(f, opt, h, body, mark));
+    if (max_hoist <= 0) continue;
+    // Rank symbols by use count in the loop so the hottest ones get registers first
+    std::vector<std::pair<Ref, int>> sym_uses;
+    auto tally = [&](Ref r) {
       if (r >= 0) return;
       const Con &c = f.con[~r];
       if (c.sym < 0 || c.thread) return;
-      for (auto &kv : hoisted) {
-        if (f.con[~kv.first] == c) {
-          r = kv.second;
-          return;
+      for (auto &kv : sym_uses)
+        if (f.con[~kv.first] == c) { kv.second++; return; }
+      sym_uses.push_back({r, 1});
+    };
+    for (int32_t b : body)
+      for (const Ins &i : f.blk[b].ins)
+        if (i.op == Add && i.cls == L) {
+          tally(i.a);
+          tally(i.b);
         }
-      }
-      if (hoisted.size() >= 4) return;
+    if (sym_uses.empty()) continue;
+    std::stable_sort(sym_uses.begin(), sym_uses.end(), [](const auto &x, const auto &y) { return x.second > y.second; });
+    if ((int)sym_uses.size() > max_hoist) sym_uses.resize(max_hoist);
+    std::vector<std::pair<Ref, Ref>> hoisted;   // (sym_con, tmp)
+    for (auto &kv : sym_uses) {
+      Ref r = kv.first;
       Ref t = f.newtmp(L);
       Ins cp;
       cp.op = Copy;
@@ -2319,13 +2387,19 @@ static void hoist_syms(Fn &f, const Options &opt) {
       f.blk[pre].ins.push_back(cp);
       f.tmp[t].blk = pre;
       hoisted.push_back({r, t});
-      r = t;
+    }
+    auto replace = [&](Ref &r) {
+      if (r >= 0) return;
+      const Con &c = f.con[~r];
+      if (c.sym < 0 || c.thread) return;
+      for (auto &kv : hoisted)
+        if (f.con[~kv.first] == c) { r = kv.second; return; }
     };
     for (int32_t b : body)
       for (Ins &i : f.blk[b].ins)
         if (i.op == Add && i.cls == L) {
-          hoist(i.a);
-          hoist(i.b);
+          replace(i.a);
+          replace(i.b);
         }
   }
 }
@@ -2386,7 +2460,7 @@ void optimize(Module &m, Fn &f) {
     place(f);
   }
   hoist_syms(f, opt);
-  if (hoist_loads(f)) {
+  if (hoist_loads(f, opt)) {
     repair(f);
     place(f);
   }

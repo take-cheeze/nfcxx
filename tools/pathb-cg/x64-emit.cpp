@@ -795,15 +795,21 @@ struct X64Emit : Emit {
     } else if (p.op != MAdd || (p.a != p.d && p.b != p.d) || (p.hasimm && (!p.imm || p.a != p.d)) || p.mem.on)
       return false;
     if (p.op == MAlu && p.alu == AluAdd && p.hasimm && !p.imm) return false;
-    auto zero = [](uint8_t cc) { return cc == CcE || cc == CcNE; };
+    // Bitwise And/Or/Xor clear OF and CF, so ZF and SF match `test x, x` for
+    // all signed and equality conditions, not just E/NE.
+    bool logic = p.op == MAlu && (p.alu == AluAnd || p.alu == AluOr || p.alu == AluXor);
+    auto okcc = [&](uint8_t cc) {
+      if (cc == CcE || cc == CcNE) return true;
+      return logic && (cc == CcL || cc == CcGE || cc == CcLE || cc == CcG || cc == CcS || cc == CcNS);
+    };
     for (size_t k = z + 1; k < b.ins.size(); k++) {
       const MIns &x = b.ins[k];
       if (x.op == MCmov || x.op == MSet) {
-        if (!zero(x.cc)) return false;
+        if (!okcc(x.cc)) return false;
       } else if (x.op != MMov && x.op != MFmov && x.op != MImm && x.op != MLea && x.op != MTls && x.op != MLoad && x.op != MStore && x.op != MXchg)
         return true;
     }
-    return b.jt != Jnz || zero(b.cc);
+    return b.jt != Jnz || okcc(b.cc);
   }
   void addimm(int d, int64_t v, int size) {
     if (!v) return;

@@ -630,7 +630,7 @@ struct Alloc_ {
         });
         if ((x.tied || x.op == MAdd || x.op == MMov) && x.a && x.d) {
           if (hint[x.d] != NoReg && hint[x.a] == NoReg) hint[x.a] = hint[x.d];
-          if (!hintv[x.a]) hintv[x.a] = hintv[x.d];
+          if (!hintv[x.a] && !(x.op == MAdd && x.b && hintv[x.d] == x.b)) hintv[x.a] = hintv[x.d];
         }
       }
     }
@@ -863,7 +863,8 @@ struct Alloc_ {
     for (int32_t v : dying) unset(v);
     if (d) {
       if (!tied) {
-        if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
+        if (x.op == MAdd && x.b > 0 && !(busy & bit(x.b - 1)) && !(cross[d] && !(bit(x.b - 1) & mc.saved)) && (hintv[d] == b || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.b - 1;
+        else if (x.op == MAdd && x.a > 0 && !(busy & bit(x.a - 1)) && !(cross[d] && !(bit(x.a - 1) & mc.saved)) && (hintv[d] == a || (reg[hintv[d]] == NoReg && hint[d] == NoReg))) dr = x.a - 1;
         else dr = pick(d, 0);
       }
       set(d, dr);
