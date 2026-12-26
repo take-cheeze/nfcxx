@@ -102,7 +102,8 @@ change_one() { # kernels at a time, change
 for change in "${changes[@]}"; do change_one 1 "$change"; done
 for change in "${wide_changes[@]}"; do change_one 4 "$change"; done
 start relay relay relay "$here/driver.h"
-for change in 'relay-place|.free = run + 2|.free = run + 1' 'relay-room|int i = using_period|int i = period' 'relay-late|jump, in == period|jump, false'; do
+for change in 'relay-place|.free = run + 2|.free = run + 1' 'relay-room|int i = using_period|int i = period' 'relay-late|jump, in == period|jump, false' \
+  'stream-into|at_line(y - a.top) + p.between + group|at_line(y) + p.between + group' 'stream-line|at_line(loaded++)|at_line(++loaded)' 'stream-first|i < needed - 1);|false);'; do
   IFS='|' read -r name from to <<<"$change"
   source=$(<"$here/driver.h")
   printf '%s\n' "${source/"$from"/"$to"}" >"$tmp/$name.h"

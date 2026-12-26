@@ -334,6 +334,23 @@ builds (seeds 3 and 4), all outputs exact, as in the 60 layers and the pairs.
 write what the run before reads. Three changed versions have to fail. Nine of the 60 layers of `layers.h` are in this way with 4 kernels at a time. (The 600 to 88
 channels one takes 590,148 cycles there, 25,245 of them computing: the CPU goes through `legs()` while it runs. A network's list of runs is made before.)
 
+### Two layers line by line
+
+MobileNetV2 begins with a depthwise layer of 3x3 on 112x112x32 and one of 1x1 to 16 channels on its output. Turns as above are for a 1x1 layer in front of a
+depthwise one; here the 1x1 layer needs all channels between them at once, and 112x112x32 do not fit. But it needs one line of them only, and the depthwise
+layer three of its input. So the module now computes a line of the first layer into the input's memory, 8 or 16 channels a run, then that line of the second
+layer in one run, which is all that is stored, while the copier loads the line of the input after the next (`Stream` and `stream()` in `driver.h`). What is
+between the two never goes to the SDRAM. The lines of the input go around the ring, and the line between lies in the gaps that its surfaces leave.
+The second layer's output may take the place of the first one's input, as it does in this network: each line of it is written after the last run that reads the input there.
+
+| 112x112, in simulation | one after the other | line by line | of that computing |
+| --- | --- | --- | --- |
+| depthwise 3x3 of 32 channels, 1x1 to 16 | 378,962 | 275,614 | 258,632 |
+
+It takes 6,806,814 cycles for the network in simulation and 6,805,187 on the board, 113.4 ms at 60 MHz: 8 images 25 times, all outputs exact.
+It is driver only again. `PAIRS=0` takes neither this nor the turns. `relay.cpp` goes through the runs of 300 random pairs of this kind too, half of them with the output over
+the input, and three more changed versions have to fail. 12 of the 24 pairs that follow the 60 layers of `layers.h` with 4 kernels at a time are such ones.
+
 ## An image as the input
 
 An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empty. With `Layer::image` the input is the plain bytes
@@ -542,10 +559,11 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | a layer begins in the one before | 7,461,650 |
 | a 1x1 layer and the depthwise one behind it in turns | 7,078,468 |
 | groups of kernels relieve one another | 6,902,276 |
+| a depthwise layer and the 1x1 one behind it line by line | 6,805,187 |
 
-The last is 115 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
-of which the depthwise layers were 2.6; they are 1.1 now, and all layers 6.0, with the lines that pairs compute twice. 2.5 million words
-are loaded and 0.9 stored, of which the last layer's weights are 0.32. 64 products in every cycle
+The last is 113 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
+of which the depthwise layers were 2.6; they are 1.1 now, and all layers 6.0, with the lines that pairs compute twice. 2.4 million words
+are loaded and 0.8 stored, of which the last layer's weights are 0.32. 64 products in every cycle
 would be 4.7 million. ResNet-8 takes 253,614 cycles, 4.2 ms, and the digit network 10,153, 0.17 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:

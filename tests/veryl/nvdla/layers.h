@@ -56,11 +56,21 @@ static Layer layer(int i) {
     }
 }
 
-// Two layers for driver.h's prepare_pair(), behind layer i for every fifth i with 4 kernels at a time: b takes a's output. Its data are fill()'s for a
+// Two layers for driver.h's prepare_both(), behind two of five layers i with 4 kernels at a time: b takes a's output. Its data are fill()'s for a
 // and then for b, whose input is a's output.
-static bool paired(int i) { return KERNELS == 4 && i % 5 == 4; }
+static bool paired(int i) { return KERNELS == 4 && (i % 5 == 4 || i % 5 == 2); }
 static void layers(int i, Layer &a, Layer &b) {
     random_state = 7 + i * 0x9e3779b9u;
+    while (i % 5 == 2) { // a Stream
+        const int w = pick(1, 112), h = pick(3, 24), k = pick(1, 64);
+        const bool three = pick(0, 2);
+        a = Layer{w, h, k, k, three ? 3 : pick(1, 5), three ? 3 : pick(2, 5), 1, 1};
+        a.left = pick(0, a.kw - 1), a.right = a.kw - 1 - a.left, a.top = pick(0, a.kh - 1), a.bottom = a.kh - 1 - a.top;
+        a.depthwise = true, a.max = pick(0, 3) == 0;
+        b = Layer{w, h, k, pick(1, 40), 1, 1, 1, 1};
+        for (Layer *l = &a; l; l = l == &a ? &b : nullptr) l->pad = pick(-128, 127), l->clip = pick(0, 3), l->bias_shift = pick(0, 5), l->shift = pick(5, 12), l->relu = pick(0, 1);
+        if (stream(a, b).line && (i % 3 == 0 || w * a.surfaces() > 200) && a.macs() + b.macs() < 1000000) return;
+    }
     for (;;) {
         const int w = pick(1, 40), h = pick(1, 40), k = pick(1, 40);
         const bool three = pick(0, 1);

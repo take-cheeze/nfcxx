@@ -259,6 +259,45 @@ inline Pair pair(const Layer &a, const Layer &b) {
     return p;
 }
 
+// Two layers line by line: a is depthwise with a stride of 1 along the height, and b of 1x1 on its output, of which it needs all channels at once. A line
+// of a's output goes from the module straight into the input's memory, b makes its line of that, and only then a goes on. So the memory has the kh
+// lines of a's input that a line needs, and the line between the layers; while b computes, the next line of the input goes where the oldest one was.
+// With the lines one behind the other in the ring, the line between would be in the way of that. So they are a kh-th of the ring apart, and each surface of the
+// line between is in the gap behind another of them, the ones after the first kh again behind the first.
+struct Stream {
+    int line = 0;    // atoms from a line of the input to the next; 0: these two cannot do this
+    int between = 0; // from the oldest line to the first surface between the layers
+    int surface = 0; // from a surface between the layers to the next
+    int groups = 0;  // of 8 kernels of a in a run
+    long cost = 0;   // as Plan's
+};
+inline Stream stream(const Layer &a, const Layer &b) {
+    const int ring = FEATURES / 8, w = a.w, surfaces = a.surfaces(), size = w * surfaces, lines = a.kh, b_groups = b.kernels() / 8;
+    Stream p;
+    if (KERNELS != 4 || !a.depthwise || a.sum || a.pool || a.image || a.sy != 1 || a.ow() != w || a.oh() != a.h || !a.wide() || a.top >= lines || a.h <= lines) return p;
+    if (b.depthwise || b.image || b.c != a.k || b.w != w || b.h != a.h || b.kw != 1 || b.kh != 1 || b.sx != 1 || b.sy != 1 || !b.wide()) return p;
+    if (b.left || b.right || b.top || b.bottom) return p;
+    if (a.kernels() * a.kernel_bytes() + b.kernels() * b.kernel_bytes() > WEIGHTS || (a.kernels() + b.kernels()) * 4 > OPERANDS * 2 || b_groups * w * 8 > OUTS / 2) return p;
+    const int line = (ring + lines - 1) / lines, next = line * lines - ring; // the line behind the last: a little further than the oldest
+    const int surface = line + (w - next + lines - 1) / lines, between = size + next;
+    if (next >= w) return p;
+    // Whether each has a place of its own.
+    const auto apart = [&](int one, int some, int two, int more) { return ((two - one) & (ring - 1)) >= some && ((one - two) & (ring - 1)) >= more; };
+    for (int i = 0; i <= lines; i++) {
+        for (int j = i == lines; j < i && i - j < lines; j++) if (!apart(i * line, size, j * line, size)) return p;
+        for (int s = 0; s < surfaces; s++) if (!apart(i * line, size, between + s * surface, w)) return p;
+    }
+    for (int s = 0; s < surfaces; s++) for (int t = 0; t < s; t++) if (!apart(between + s * surface, w, between + t * surface, w)) return p;
+    p.line = line, p.between = between, p.surface = surface;
+    p.groups = surfaces == 1 ? 1 : (OUTS / 8 - a.sums()) / surface + 1; // as far as the module's addresses of its output go
+    if (p.groups > surfaces) p.groups = surfaces;
+    const long computing = (long)size * b_groups + 20, load = size * 2 * 9 / 8 + 8 * surfaces + 50, store = b_groups * (w * 2 * 9 / 8 + 8) + 30;
+    const long run = (long)p.groups * a.sums() * a.taps() + 20, runs = (surfaces + p.groups - 1) / p.groups;
+    const long depthwise = (long)surfaces * a.sums() * a.taps() + runs * 20;
+    p.cost = a.h * ((computing > load ? computing : load) + depthwise + (store > run ? store - run : 0));
+    return p;
+}
+
 #ifndef EXPECTED // the host has no registers
 struct Ran {
     int runs = 0;       // of the module
@@ -591,10 +630,88 @@ void prepare_pair(const Layer &a, const Layer &b, const Pair &p, const int8_t *f
     }
 }
 
-inline Ran run_pair(const Layer &a, const Layer &b, const Pair &p, const int8_t *feature, const int8_t *weight_a, const int16_t *operand_a,
+// As prepare(), for two layers line by line. b's output may be where a's input is if it begins there too, or has to be somewhere else.
+template <typename To>
+void prepare_stream(const Layer &a, const Layer &b, const Stream &p, const int8_t *feature, const int8_t *weight_a, const int16_t *operand_a,
+                    const int8_t *weight_b, const int16_t *operand_b, int8_t *out, To to_run, Chain *chain = nullptr) {
+    Chain own;
+    if (!chain) chain = &own;
+    const Run runs[2] = {whole(a), whole(b)};
+    const int w = a.w, h = a.h, surfaces = a.surfaces(), ring = FEATURES / 8;
+    const int sizes[2] = {a.kernels() * a.kernel_bytes(), b.kernels() * b.kernel_bytes()}, all = sizes[0] + sizes[1], operands = (a.kernels() + b.kernels()) * 4;
+    // Both layers' weights and operands stay, behind one another, where the layer before has none if there is such a place.
+    const auto place = [](const Chain::Span &used, int size, int memory) {
+        return size <= memory / 2 && Chain::Span{0, size}.meets(used, memory) && !Chain::Span{memory / 2, size}.meets(used, memory) ? memory / 2 : 0;
+    };
+    const int weights_at = place(chain->weight, all, WEIGHTS), operands_at = place(chain->operand, operands, OPERANDS * 2);
+    const int start = (chain->feature.at + chain->feature.size + 7) / 8;
+    int out_half = chain->out.at < OUTS / 2, loaded = 0, count = 0; // loaded: lines of the input
+    const auto at_line = [&](int y) { return (start + y * p.line) & (ring - 1); };
+    const auto add = [&](Run &r, bool line) { // the next line of the input is loaded with it
+        Chain next = *chain;
+        r.dma_feature_load = 0;
+        if (line && loaded < h) {
+            r.dma_feature_base = (uint32_t)(feature + loaded * w * 8), r.dma_feature_load = w * 8, r.dma_feature_more = surfaces - 1;
+            r.dma_feature_stride = w * h * 8, r.dma_feature_at = at_line(loaded++) * 2;
+        }
+        if (count < 2) { // a's weights and operands, then b's
+            r.dma_weight_base = (uint32_t)(count ? weight_b : weight_a), r.dma_weight_load = sizes[count], r.dma_weight_at = (weights_at + (count ? sizes[0] : 0)) / 4;
+            r.dma_operand_base = (uint32_t)(count ? operand_b : operand_a), r.dma_operand_load = (count ? b : a).kernels() * 4;
+            r.dma_operand_at = (operands_at + (count ? a.kernels() * 4 : 0)) / 4;
+        }
+        r.dma_wait = count ? 0 : 2;
+        next.feature = {0, FEATURES}, next.weight = {weights_at, all}, next.operand = {operands_at, operands};
+        if (count == 0) next.feature = {(int)r.dma_feature_at * 4, (int)r.dma_feature_load * surfaces}, next.weight.size = sizes[0], next.operand.size = a.kernels() * 4;
+        next.out = {(int)r.arg_first_out, count ? (int)(r.dma_out_store * (r.dma_out_more + 1)) : 3 * 8};
+        link(*chain, next, {r.dma_feature_base, r.dma_feature_load, r.dma_feature_more, r.dma_feature_stride}, count == 0, r);
+        if (count++ == 0) chain->feature = {0, FEATURES}, chain->weight.size = all, chain->operand.size = operands;
+        to_run(r);
+    };
+    const auto depthwise = [&](int y, int group, int groups) {
+        int from = y - a.top, to = from + a.kh, top = 0;
+        if (from < 0) top = -from, from = 0;
+        if (to > h) to = h;
+        Run r = runs[0];
+        r.arg_kernels = groups * 8, r.arg_h = to - from, r.arg_top = top, r.arg_line = r.arg_step_row = p.line, r.arg_surface = w, r.arg_oh = 1;
+        r.arg_corner = at_line(from) + group * w - top * p.line - r.arg_left, r.arg_out_surface = p.surface;
+        r.arg_weight_row = (weights_at + group * 8 * a.kernel_bytes()) / ROW, r.arg_first_kernel = operands_at / 4 + group * 8;
+        r.dma_out_into = ((at_line(y - a.top) + p.between + group * p.surface) & (ring - 1)) * 2 << 1 | 1, r.dma_out_base = (uint32_t)out;
+        return r;
+    };
+    // A run loads one line, so runs for nothing load what the first one needs before its last line. They write what is not stored, a column of it.
+    const int needed = a.kh - a.top;
+    for (int i = 0; i < needed - 1 || i == 0; i++) {
+        Run r = depthwise(0, 0, 1);
+        r.arg_ow = 3, r.dma_out_into = 0, r.arg_first_out = out_half * (OUTS / 2);
+        add(r, i < needed - 1);
+    }
+    for (int y = 0; y < h; y++) {
+        for (int group = 0; group < surfaces; group += p.groups) {
+            Run r = depthwise(y, group, surfaces - group < p.groups ? surfaces - group : p.groups);
+            add(r, group == 0);
+        }
+        Run r = runs[1];
+        r.arg_h = r.arg_oh = 1, r.arg_surface = p.surface, r.arg_out_surface = w, r.arg_corner = (at_line(y - a.top) + p.between) & (ring - 1);
+        r.arg_kernels = b.kernels(), r.arg_weight_row = (weights_at + sizes[0]) / ROW, r.arg_first_kernel = operands_at / 4 + a.kernels();
+        r.dma_out_at = out_half * (OUTS / 8), r.arg_first_out = out_half * (OUTS / 2), out_half ^= 1;
+        r.dma_out_base = (uint32_t)(out + y * w * 8), r.dma_out_store = w * 8, r.dma_out_more = b.kernels() / 8 - 1;
+        add(r, false);
+    }
+}
+
+// Two layers together, in the way that they can.
+inline bool together(const Layer &a, const Layer &b) { return pair(a, b).lines || stream(a, b).line; }
+template <typename To>
+void prepare_both(const Layer &a, const Layer &b, const int8_t *feature, const int8_t *weight_a, const int16_t *operand_a,
+                  const int8_t *weight_b, const int16_t *operand_b, int8_t *out, To to_run, Chain *chain = nullptr) {
+    if (a.depthwise) prepare_stream(a, b, stream(a, b), feature, weight_a, operand_a, weight_b, operand_b, out, to_run, chain);
+    else prepare_pair(a, b, pair(a, b), feature, weight_a, operand_a, weight_b, operand_b, out, to_run, chain);
+}
+
+inline Ran run_both(const Layer &a, const Layer &b, const int8_t *feature, const int8_t *weight_a, const int16_t *operand_a,
                     const int8_t *weight_b, const int16_t *operand_b, int8_t *out) {
     Ran ran;
-    prepare_pair(a, b, p, feature, weight_a, operand_a, weight_b, operand_b, out, [&](const Run &r) { execute(r, ran); });
+    prepare_both(a, b, feature, weight_a, operand_a, weight_b, operand_b, out, [&](const Run &r) { execute(r, ran); });
     finish(ran);
     return ran;
 }
