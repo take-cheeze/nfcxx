@@ -215,6 +215,12 @@ if [ "$(cf tables | grep -o '(load float' | wc -l)" = 3 ] && cf tables | grep -q
    && grep '^(function "member"' "$out/const_flow_host.ir" | grep -q '(switch' \
    && [ "$(grep '^(function "tables"' "$out/const_flow_host.ir" | grep -o '(load float' | wc -l)" = 4 ]; then
   echo "constant tables and control flow: ok"; else echo "constant tables and control flow: FAIL"; fail=1; fi
+# sroa_cut.ir (--device-module): a word of which a copy takes a part is cut at the part's edges into the widest pieces: two of 4
+# bytes, or 2, 2 and 4; not into bytes
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa --device-module sroa_cut.ir > "$out/sroa_cut.ir" || fail=1
+cut_of() { grep "^(function \"$1\"" "$out/sroa_cut.ir" | grep -oE '\(slot "p\.f[0-9]+" [a-z_]+' | sed 's/.*"p\.//; s/"//' | sort | xargs; }
+if [ "$(cut_of word)" = "f0 unsigned_int f4 unsigned_int" ] && [ "$(cut_of half)" = "f0 unsigned_short f2 unsigned_short f4 unsigned_int" ]; then
+  echo "a word cut by a copy: ok"; else echo "a word cut by a copy: FAIL: $(cut_of word), $(cut_of half)"; fail=1; fi
 # const_jump.ir: a slot's constant is not known after a label (a goto comes from another place) nor at a case (the switch comes
 # from its head); what the switch does not store still is.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa const_jump.ir > "$out/const_jump.ir" || fail=1
