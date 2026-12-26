@@ -5,19 +5,13 @@
 five engine queues, ``npu_params``, the MCode blob and the model wrapper are
 all computed. No Pulsar2 build of the shape (or of any shape) is read.
 ``linear_emit.py`` needs one native build per shape for the queues; this
-module replaces that for the shapes below
-(``docs/notes/axera-linear-templateless.md``).
+module replaces that (``docs/notes/axera-linear-templateless.md``).
 
 Range (``ValueError`` outside it)
 ---------------------------------
 
-* ``577 <= k <= 1120``: one input segment of the ``wide`` weight layout
-  (``linear_emit.wide_layout``). Smaller ``k`` uses other layouts, larger
-  ``k`` several input segments; neither is generated.
-* any ``n >= 1`` whose weights fit the weight region at once (below the
-  scratch window at ``0x2f7000``, about 3.1 MB: ``n <= 2848`` at ``k = 1024``).
-  A larger layer reuses the region while it runs, with waits between the
-  engines; not generated.
+* ``577 <= k <= 16384`` (checked up to 10240), any ``n >= 1``. Smaller ``k``
+  uses other weight layouts; not generated.
 * 8-bit weights, one row, NPU1 (what the native builds below are).
 
 How a queue is written
@@ -36,48 +30,71 @@ exception (no repeated value, no order conflict).
 The layer
 ---------
 
-The outputs are cut into chunks of 32. A chunk is ``G`` bytes of
-``npu_params`` (16 weight rows, then a 256-byte requantization block).
+The outputs are cut into chunks of 32, the inputs into segments of at most
+1120 (the first holds the remainder; ``linear_emit.wide_segments``; 1152 padded
+inputs stay one segment). A chunk
+is ``G`` bytes of ``npu_params``: per segment 16 weight rows, then a 256-byte
+requantization block.
 
-* Copy engines (queues 4 and 3) load the chunks from ``npu_params`` into the
-  weight region. With an even chunk count engine 4 takes the first half and
-  engine 3 the second; with an odd count they alternate, engine 4 first.
+* Copy engines (queues 4 and 3) load the chunks, one job per segment, from
+  ``npu_params`` into the weight region. With an even chunk count engine 4
+  takes the first half and engine 3 the second; with an odd count they
+  alternate, engine 4 first.
 * Matrix engine 1 computes the chunks of copy engine 4, matrix engine 0 those
-  of copy engine 3. Per chunk: load its requantization block, load its weight
-  rows, compute 32 outputs. The compute of a chunk is launched together with
-  the weight load of the next one.
+  of copy engine 3. Per chunk and segment: load the requantization block, load
+  the weight rows, compute. With several segments the first compute leaves 32
+  sums (128 bytes) in a scratch buffer, the later ones add to them, and the
+  last one writes the 32 outputs.
+* A staged compute is launched together with the next weight load, the last
+  one alone. The first segment's compute of a several-segment chunk is
+  launched alone at once.
 * The main engine (queue 2) runs PARAM, QUANT (x to 8 bits), PARAM, DEQUANT.
 * Buffers of at most 1024 bytes live in the scratch window; a larger ``x`` or
-  ``y`` is placed in the weight region (``x`` first, ``y`` after chunk 0).
+  ``y`` is placed in the weight region.
 * ``k`` is rounded up to a multiple of 32 for the matrix engines; padded
   inputs and outputs have zero weights.
 
-Derived and fitted
-------------------
+Where the generator follows Pulsar2 and where it does not
+---------------------------------------------------------
 
 Everything was read off native Pulsar2 7.0-lite builds (AX650, NPU1, MinMax),
-by comparing builds; nothing comes from Pulsar2's code. The rules were
-written from 65 builds (``k`` and ``n`` multiples of 64) and corrected on
-three held-out rounds (15, 14 and 11 new shapes: 6, 9 and 8 equal before
-any correction); a fourth round of 7 new shapes was equal as generated. Of
-the 121 native builds in range, 120 are reproduced and one is refused (1024 x
-3072 does not fit the weight region)
-(``tools/axera/tests/test_axera_linear_gen.py``): every record of every queue,
-``npu_params`` and the model wrapper; 35 files are byte-identical (the others
-differ in LZ77 choices of the compressed queues, which decode to the same
-records, and in the order of queue 0's slot table, which varies between
-native builds of one model).
+by comparing builds and by runs on the card; nothing comes from Pulsar2's code.
+
+* **One segment, weights fit the region** (``k <= 1152``; about 3.1 MB, e.g.
+  ``n <= 2848`` at ``k = 1024``): the model is Pulsar2's. All 123 native
+  builds of this kind are reproduced in every record of every queue,
+  ``npu_params`` and the wrapper (35 files byte for byte; the others differ in
+  LZ77 choices and in the order of queue 0's slot table, which varies between
+  native builds).
+* **Several segments, weights fit**: Pulsar2's scheduler picks the job order
+  and the ``a4`` delays from a cycle model that is not reproduced. The
+  generator always goes chunk by chunk and writes no delay. Of 27 native
+  builds the queues of 5 are equal, of 14 equal apart from the delays, and 8
+  have another job order or layout.
+* **Weights larger than the region**: the generator's own layout (10 native
+  builds, none equal). ``x`` and a large ``y`` come first, then ``ring`` slots
+  of one chunk pair each. A copy job that loads into a used slot first waits
+  for a signal that the matrix engine gives when the slot's chunk has been
+  computed.
+* ``npu_params``, the wrapper and the blob's fields equal Pulsar2's in all 160
+  native builds.
+* **Delays are not needed for the result** in the one case tried: a 1024 x
+  1024 layer gives the same output bits on the card with the fitted delays,
+  without them and with 400.
+
+On an AX8850, 22 generated layers were compared with the native build of the
+same weights and calibration, four inputs each: all outputs are bit-identical
+(``linear_sweep.py device``; up to 2560 x 10240 and 10240 x 2560). A generated
+2560 x 10240 layer takes 1.47 to 1.48 ms, the native one the same. Six
+generated layers of shapes without a native build are within 0.9% to 1.3% rms
+of the float product (``linear_gen.py device``).
 
 Marked ``FITTED`` in the code, with what they were fitted on:
 
-* the two ``a4`` delays (``4 * rows - 55`` and ``4 * rows - 19``), from 9
-  to 16 weight-row blocks;
+* the two ``a4`` delays of a one-segment layer (``4 * rows - 55`` and
+  ``4 * rows - 19``), from 9 to 16 weight-row blocks;
 * which chunks each copy engine takes for an odd count;
 * the constants of each unit that no build varies (most of the registers).
-
-Six generated layers of shapes Pulsar2 never built were run on an AX8850
-(``linear_gen.py device``): the outputs are within 0.9% to 1.3% rms of the
-float product, at an output step of 1.9% to 3.2% of the output's rms.
 """
 
 from __future__ import annotations
@@ -103,7 +120,8 @@ A1, A2, A3, A4, A7, A8, A9 = 0xA1, 0xA2, 0xA3, 0xA4, 0xA7, 0xA8, 0xA9
 #: the strobe register of each engine queue (matrix 0, matrix 1, main, copy 3, copy 4)
 STROBE = {0: 0x220, 1: 0x220, 2: 0x150, 3: 0x4B0, 4: 0x150}
 SCRATCH = 0x2F7000  # scratch window; the weight region lies below it
-K_MIN, K_MAX = 577, 1120
+SCRATCH_END = 0x2FF000
+K_MIN, K_MAX = 577, 16384
 LAUNCH = 0x1000000
 
 
@@ -170,13 +188,17 @@ class Plan:
         if not K_MIN <= k <= K_MAX:
             raise ValueError(
                 f"linear layer {k}x{n}: only {K_MIN} <= k <= {K_MAX} is generated "
-                "(one input segment of the wide layout)"
+                "(the wide weight layout)"
             )
         if n < 1:
             raise ValueError(f"linear layer {k}x{n}: no outputs")
         self.k, self.n = k, n
         self.K = r32(k)  # the matrix engines work on k rounded up to 32
-        _, _, self.G = le.wide_layout(self.K)
+        pairs, self.seg_off, self.G = le.wide_layout(self.K)
+        self.S = len(pairs)  # input segments (the first is the remainder)
+        self.seg_in = [2 * q for q in pairs]
+        self.seg_len = [16 * le._row_bytes(q) + 256 for q in pairs]
+        self.seg_x = [sum(self.seg_in[:i]) for i in range(self.S)]
         self.C = -(-n // 32)
         # chunks per copy engine; matrix engine 1 pairs with 4, 0 with 3
         self.J = {4: -(-self.C // 2), 3: self.C // 2}
@@ -187,27 +209,79 @@ class Plan:
             self.x, off = off, off + r32(k)
         else:
             self.x, scratch = scratch, scratch + r32(k)
-        # weight region: bump allocation in load order
-        order = [(4, 0)]
+        # weight region and scratch: bump allocation in load order
+        order = []
         for i in range(self.J[4]):
-            if i < self.J[3]:
-                order.append((3, i))
-            if i + 1 < self.J[4]:
-                order.append((4, i + 1))
-        self.dst = {}
+            for sg in range(self.S):
+                order.append((4, i, sg))
+                if i < self.J[3]:
+                    order.append((3, i, sg))
+        self.dst, self.acc = {}, {}
+        placed_y = False
         for j, key in enumerate(order):
-            self.dst[key], off = off, off + self.G
-            if j == 0:
+            e, i, sg = key
+            self.dst[key], off = off, off + self.seg_len[sg]
+            if self.S > 1 and sg == 0:
+                self.acc[(e, i)], scratch = scratch, scratch + 128
+            if not placed_y and (self.S == 1 or (e, sg) == (3, 0) or self.J[3] == 0):
+                placed_y = True
                 if n > 1024:
                     self.y, off = off, off + r32(n)
                 else:
                     self.y, scratch = scratch, scratch + r32(n)
         self.param_y = scratch
-        if off > SCRATCH:
+        if self.J[4] * self.S + 1 > 0xFFFF:
+            raise ValueError(f"linear layer {k}x{n}: more than 65535 signals")
+        self.ring = (
+            0  # chunk pairs held at once when the region is reused (0: everything fits)
+        )
+        if off > SCRATCH or scratch + 32 > SCRATCH_END:
+            self._ring_layout()
+
+    def _ring_layout(self) -> None:
+        """Own layout for a layer that does not fit: x and a large y first, then
+        ``ring`` slots of one chunk pair each, reused in turn; a few
+        accumulators per engine, reused in turn."""
+        k, n = self.k, self.n
+        scratch = SCRATCH
+        self.param_x, scratch = scratch, scratch + 32
+        off = 0
+        if k > 1024:
+            self.x, off = off, off + r32(k)
+        else:
+            self.x, scratch = scratch, scratch + r32(k)
+        if n > 1024:
+            self.y, off = off, off + r32(n)
+        else:
+            self.y, scratch = scratch, scratch + r32(n)
+        self.ring = (SCRATCH - off) // (2 * self.G)
+        if self.ring < 2:
             raise ValueError(
-                f"linear layer {k}x{n}: the weights do not fit the weight region at "
-                f"once ({off} > {SCRATCH} bytes); the reuse of the region is not generated"
+                f"linear layer {k}x{n}: fewer than two chunk pairs fit the weight region"
             )
+        accs = (
+            min(self.J[4], max(2, (SCRATCH_END - 32 - scratch) // 256))
+            if self.S > 1
+            else 0
+        )
+        if self.S > 1 and scratch + 256 * accs + 32 > SCRATCH_END:
+            raise ValueError(f"linear layer {k}x{n}: the scratch window is too small")
+        self.dst, self.acc = {}, {}
+        for i in range(self.J[4]):
+            base, at = off + (i % self.ring) * 2 * self.G, 0
+            for sg in range(self.S):
+                for e in (4, 3):
+                    self.dst[(e, i, sg)] = base + at
+                    at += self.seg_len[sg]
+            if self.S > 1:
+                for j, e in enumerate((4, 3)):
+                    self.acc[(e, i)] = scratch + (i % accs) * 256 + j * 128
+        self.param_y = scratch + 256 * accs
+
+    def freed(self, copy_engine: int) -> int:
+        """Chunks of a copy engine whose slot is loaded again later: its matrix
+        engine signals each of them when it has been computed."""
+        return max(0, self.J[copy_engine] - self.ring) if self.ring else 0
 
     def chunk(self, copy_engine: int, i: int) -> int:
         """The chunk that a copy engine loads ``i``-th. FITTED for an odd
@@ -218,7 +292,7 @@ class Plan:
 
     def final(self, engine: int) -> int:
         """The last signal of a copy engine (1 when it has no job)."""
-        return self.J[engine] + 1 if self.J[engine] else 1
+        return self.J[engine] * self.S + 1 if self.J[engine] else 1
 
 
 def copy_queue(e: int, p: Plan) -> list[tuple]:
@@ -227,8 +301,15 @@ def copy_queue(e: int, p: Plan) -> list[tuple]:
     if not p.J[e]:
         q.raw(A2, 0, sig(e, 1))
         return q.pad()
-    for i in range(p.J[e]):
-        src, dst, ln = p.chunk(e, i) * p.G, p.dst[(e, i)], p.G - 1
+    for job in range(p.J[e] * p.S):
+        i, sg = divmod(job, p.S)
+        if p.ring and i >= p.ring:  # the slot's last chunk must have been computed
+            q.raw(A2, 0, wait(1 if e == 4 else 0, i - p.ring + 1))
+        src, dst, ln = (
+            p.chunk(e, i) * p.G + p.seg_off[sg],
+            p.dst[(e, i, sg)],
+            p.seg_len[sg] - 1,
+        )
         if e == 4:
             q.unit(
                 0x100,
@@ -260,22 +341,27 @@ def copy_queue(e: int, p: Plan) -> list[tuple]:
             )
             q.write(0x4C0, 0x100101)
         q.launch()
-        q.raw(A2, 0, sig(e, i + 1))
-    q.raw(A2, 0, sig(e, p.J[e] + 1))
+        q.raw(A2, 0, sig(e, job + 1))
+    q.raw(A2, 0, sig(e, p.J[e] * p.S + 1))
     return q.pad()
 
 
 def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
     """Matrix engine ``e``. ``slot_table``: the order of queue 0's four final
     waits (per-build noise in native builds; any order is accepted)."""
-    k, n, G = p.K, p.n, p.G
+    n = p.n
     c = 3 if e == 0 else 4
     q = Queue(e)
     q.raw(A7, 0xA00, 0)
 
     def tail():
         if e == 0:
-            waits = [wait(1, 2), wait(2, 2), wait(3, p.final(3)), wait(4, p.final(4))]
+            waits = [
+                wait(1, p.freed(4) + 2),
+                wait(2, 2),
+                wait(3, p.final(3)),
+                wait(4, p.final(4)),
+            ]
             if slot_table is not None:
                 if sorted(slot_table) != sorted(waits):
                     raise ValueError("slot_table is not this layer's four final waits")
@@ -288,47 +374,77 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
     if not p.J[c]:
         q.raw(A2, 0, sig(e, 1))
         return tail()
-    rows = -(-k // 72)  # 72-input (36-pair) blocks of a weight row
-    full = (k % 72) // 36 if k % 72 else 2  # whole 36-input blocks in the last one
-    # FITTED (rows 9..16): delays before the weight load of chunk 1 and of later chunks
-    d1, d2 = 4 * rows - 55, 4 * rows - 19
-    for i in range(p.J[c]):
-        dst, chunk = p.dst[(c, i)], p.chunk(c, i)
-        q.raw(A2, 0, wait(c, i + 1))
-        # the chunk's requantization block (its last 256 bytes)
+    S = p.S
+    pending = False
+    for job in range(p.J[c] * S):
+        i, sg = divmod(job, S)
+        ks = p.seg_in[sg]
+        rows = -(-ks // 72)  # 72-input (36-pair) blocks of a weight row
+        full = (
+            (ks % 72) // 36 if ks % 72 else 2
+        )  # whole 36-input blocks in the last one
+        dst, chunk, ln = p.dst[(c, i, sg)], p.chunk(c, i), p.seg_len[sg]
+        kind = "F" if S == 1 else "A" if sg == 0 else "B" if sg == S - 1 else "M"
+        q.raw(A2, 0, wait(c, job + 1))
+        # the requantization block of this part of the chunk (its last 256 bytes)
         q.unit(
             0x10000,
-            {0x240: 0xFF, 0x250: 0, 0x260: dst + G - 256} | _zero(0x270, 0x2F0),
+            {0x240: 0xFF, 0x250: 0, 0x260: dst + ln - 256} | _zero(0x270, 0x2F0),
             a8=(0x250,),
         )
         q.unit(0x2, {0x350: 0x100 | (rows - 1), 0x360: 0, 0x370: 0x40018})
         q.write(0x230, 0x10002)
         q.launch(0x2000000)
-        if i == 0:
+        if job == 0:
             q.raw(A2, 0, wait(c, 1))
-        d = d1 if i == 1 else d2 if i > 1 else 0
-        if d > 0:
-            q.raw(A4, 0, d)
-        # the chunk's weight rows
+        if S == 1:
+            # FITTED (rows 9..16): delays before the weight load of chunk 1 and of later chunks
+            d = 4 * rows - 55 if i == 1 else 4 * rows - 19 if i > 1 else 0
+            if d > 0:
+                q.raw(A4, 0, d)
+        # its weight rows
         q.unit(
             0x10000,
-            {0x240: G - 257, 0x250: 0, 0x260: dst} | _zero(0x270, 0x2F0),
+            {0x240: ln - 257, 0x250: 0, 0x260: dst} | _zero(0x270, 0x2F0),
             a8=(0x250,),
         )
         q.unit(0x2, {0x350: 0x10 | (rows - 1), 0x360: 0, 0x370: 0x4005B})
-        if i > 0:
+        if pending:
             q.write(0x230, 0x11FF03)
             q.launch(0x3000000)  # this load and the compute staged before it
+            pending = False
+            if sg == 0 and i - 1 < p.freed(c):
+                q.raw(A2, 0, sig(e, i))  # chunk i - 1 is computed: its slot is free
         else:
             q.launch(0x2000000)
+        if job == 0:
             q.raw(A2, 0, wait(2, 1))
-        # stage the compute of this chunk
-        q.unit(0x4, {0x390: 0x4F185 | (rows + 31) << 19})
-        q.unit(
-            0x8000,
-            {0xCC0: 0x1FF00, 0xCD0: k - 1, 0xCE0: 0, 0xCF0: p.x} | _zero(0xD00, 0xD80),
-            a8=(0xCE0,),
-        )
+        # stage the compute of this part
+        partial = kind in "AM"
+        q.unit(0x4, {0x390: (0x03185 if partial else 0x4F185) | (rows + 31) << 19})
+        if kind in "FA":
+            q.unit(
+                0x8000,
+                {0xCC0: 0x1FF00, 0xCD0: ks - 1, 0xCE0: 0, 0xCF0: p.x}
+                | _zero(0xD00, 0xD80),
+                a8=(0xCE0,),
+            )
+        else:
+            q.unit(
+                0xC000,
+                {0xBA0: 0xFE80, 0xBB0: ks - 1, 0xBC0: 0, 0xBD0: p.x + p.seg_x[sg]}
+                | _zero(0xBE0, 0xC60)
+                | {
+                    0xCC0: 0x101FE80,
+                    0xCD0: 0x7F,
+                    0xCE0: 0,
+                    0xCF0: p.acc[(c, i)],
+                    0xF40: 0,
+                    0xF50: 0,
+                },
+                a8=(0xBC0, 0xCE0),
+            )
+        mode = {"F": 0, "A": 0x1000000, "M": 0x9000000, "B": 0x8000000}[kind]
         q.unit(
             0x1,
             {
@@ -336,29 +452,37 @@ def matrix_queue(e: int, p: Plan, zp_x: int, slot_table=None) -> list[tuple]:
                 0x3A0: 0x11000000,
                 0x3B0: (rows + 271) << 17 | (rows - 1) << 12,
                 0x3C0: 0x1000000,
-                0x3D0: zp_x,
-                0x3E0: 8,
-                0x3F0: 0,
-                0x400: (k // 32 - 1) * 0x10001,
+                0x3D0: mode | zp_x,
+                0x3E0: 0x20 if partial else 8,
+                0x3F0: 0 if kind in "FA" else 0x80,
+                0x400: (ks // 32 - 1) * 0x10001,
                 0x410: 0x200000,
                 0x420: (2 * full + 1) << 24 | (rows - 1) << 12,
-                0x430: (k // 4) * 0x100001,
-                0x440: (1 << k % 36) - 1,
+                0x430: (ks // 4) * 0x100001,
+                0x440: (1 << ks % 36) - 1,
                 0x470: 0,
-                0x480: 0x80,
+                0x480: 0x80 if kind in "FA" else 0x40,
                 0x4D0: 0x76543210,
             },
         )
-        q.unit(
-            0x100000,
-            {0x1040: min(32, n - 32 * chunk) - 1, 0x1050: 0, 0x1060: p.y + 32 * chunk}
-            | _zero(0x1070, 0x10F0),
-            a8=(0x1050,),
-        )
-    q.write(0x230, 0x108001)
+        if partial:
+            out = {0x1040: 0x7F, 0x1050: 0, 0x1060: p.acc[(c, i)]}
+        else:
+            out = {
+                0x1040: min(32, n - 32 * chunk) - 1,
+                0x1050: 0,
+                0x1060: p.y + 32 * chunk,
+            }
+        q.unit(0x100000, out | _zero(0x1070, 0x10F0), a8=(0x1050,))
+        if kind == "A":
+            q.write(0x230, 0x108001)
+            q.launch(0x1000000)
+        else:
+            pending = True
+    q.write(0x230, 0x108001 if S == 1 else 0x10C001)
     q.launch(0x1000000)
-    q.raw(A2, 0, sig(e, 1))
-    q.raw(A2, 0, sig(e, 2))
+    q.raw(A2, 0, sig(e, p.freed(c) + 1))
+    q.raw(A2, 0, sig(e, p.freed(c) + 2))
     return tail()
 
 
@@ -438,9 +562,10 @@ def main_queue(p: Plan, lane_x: int, zp_x: int, lane_y: int, zp_y: int) -> list[
     q.launch()
     q.raw(A2, 0, sig(2, 1))
     param(gs.slot_param(1), off + 4, p.param_y)
-    waits = [wait(1, 1), wait(4, p.J[4])]
+    waits = [wait(1, p.freed(4) + 1), wait(4, p.J[4] * p.S)]
     if p.J[3]:
-        waits = [wait(0, 1), wait(1, 1), wait(3, p.J[3]), wait(4, p.J[4])]
+        waits = [wait(0, p.freed(3) + 1), wait(1, p.freed(4) + 1)]
+        waits += [wait(3, p.J[3] * p.S), wait(4, p.J[4] * p.S)]
     for w in waits:
         q.raw(A2, 0, w)
     # DEQUANT: 8 bits to the graph output y (float32)

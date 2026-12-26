@@ -4,6 +4,7 @@ Usage::
 
     linear_sweep.py build ROOT K,N[,SEED[,AMP]] ...   # four builds at a time
     linear_sweep.py fixture ROOT OUT.json.gz          # what the tests compare with
+    linear_sweep.py device ROOT K,N[,SEED[,AMP]] ...  # native against generated, on the card
 
 ``build`` compiles ``y = MatMul(x [1, K], w [K, N])`` with Pulsar2
 (``pulsar2:7.0-lite``, AX650, NPU1, MinMax) into
@@ -17,6 +18,11 @@ the caller at the end. It stops when ``ROOT`` has under 25 GB free.
 seed, the scales and zero points Pulsar2 chose, and SHA-256 of each
 decompressed queue, of ``npu_params``, of the blob's fields and of the model
 without the blob (``tools/axera/tests/data/linear_gen_natives.json.gz``).
+``match`` says how far the generated queues agree: ``equal``, ``no_delay``
+(equal without the ``a4`` delays) or ``own`` (another schedule).
+
+``device`` runs a native build and the generated model of the same weights and
+calibration on the card (``AXCL_LXD_VM``) and compares the output bits.
 """
 
 from __future__ import annotations
@@ -31,7 +37,8 @@ import subprocess
 import sys
 import tarfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 import numpy as np
 import onnx
@@ -124,6 +131,36 @@ def build(root: str, k: int, n: int, seed: int = 1, amp: int = 1):
     return name, proc.returncode, time.time() - start
 
 
+def without_delays(raw: bytes) -> bytes:
+    """A decompressed queue without its ``a4`` delays and end padding."""
+    recs = [raw[i : i + 8] for i in range(0, len(raw), 8)]
+    return b"".join(r for r in recs if r[0] not in (0xA4, 0))
+
+
+def device(root: str, cases: list[tuple[int, ...]], inputs: int = 4) -> int:
+    import linear_gen as lg
+    import pulsar2_docker as pd
+
+    bad = 0
+    for case in cases:
+        k, n, seed, amp = (*case, 1, 1)[:4]
+        d = os.path.join(root, f"k{k}n{n}_s{seed}_a{amp}_npu1")
+        path = os.path.join(d, "generated.axmodel")
+        onnx.save(lg.build_model(weights(k, n, seed), **calibration(d)), path)
+        native = os.path.join(d, "out", "compiled.axmodel")
+        rng, same = np.random.default_rng(5), 0
+        for _ in range(inputs):
+            x = rng.uniform(-amp, amp, (1, k)).astype(np.float32).tobytes()
+            a, b = (pd.run_on_device_with_inputs(p, {"x": x}) for p in (native, path))
+            if a.error or b.error:
+                print("device error:", (a.error or b.error)[-300:])
+                break
+            same += a.outputs[0] == b.outputs[0] and len(a.outputs[0]) == 4 * n
+        bad += same != inputs
+        print(f"{k}x{n}: {same}/{inputs} outputs bit-identical", flush=True)
+    return 1 if bad else 0
+
+
 def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
@@ -157,6 +194,7 @@ def describe(m: onnx.ModelProto) -> dict:
     blob = {k: v for k, v in gs.parse_blob(mc).items() if k != "streams"}
     return {
         "segs": [_sha(s) for s in segs],
+        "no_delay": [_sha(without_delays(s)) for s in segs],
         "slot_table": [gs._val(r) for r in recs[lo:hi]],
         "params": _sha(bytes(par.raw_data)),
         "rest": _sha(model_rest(m)),
@@ -181,37 +219,52 @@ def calibration(build_dir: str) -> dict:
     }
 
 
-def fixture(root: str, out: str) -> int:
+def _fixture_entry(d: str) -> dict:
+    """What ``fixture`` stores for the native build in ``d``."""
     import graph_stitch as gs
     import linear_gen as lg
 
-    entries, differ, same = [], 0, 0
+    k, n, seed, _ = (int(v) for v in NAME.match(os.path.basename(d)).groups())
+    cal, w = calibration(d), weights(k, n, seed)
+    want = describe(gs.load_model(os.path.join(d, "out", "compiled.axmodel")))
+    got = describe(lg.build_model(w, **cal))
+    if sorted(got["slot_table"]) == sorted(want["slot_table"]):
+        got = describe(lg.build_model(w, slot_table=want["slot_table"], **cal))
+    match = "own"
+    if got["segs"] == want["segs"]:
+        match = "equal"
+    elif got["no_delay"] == want["no_delay"]:
+        match = "no_delay"
+    return {
+        "k": k,
+        "n": n,
+        "seed": seed,
+        "match": match,
+        **cal,
+        **want,
+        "same_data": all(got[f] == want[f] for f in ("params", "rest", "blob")),
+        "file_equal": got["file"] == want["file"],
+    }
+
+
+def fixture(root: str, out: str) -> int:
+    import linear_gen as lg
+
+    dirs = []
     for name in sorted(os.listdir(root)):
-        m = NAME.match(name)
-        d = os.path.join(root, name)
-        if not m or not os.path.exists(os.path.join(d, "out", "compiled.axmodel")):
-            continue
-        k, n, seed, _ = (int(v) for v in m.groups())
-        if not lg.K_MIN <= k <= lg.K_MAX:
-            continue
-        cal = calibration(d)
-        want = describe(gs.load_model(os.path.join(d, "out", "compiled.axmodel")))
-        entry = dict(k=k, n=n, seed=seed, **cal, **want)
-        try:
-            got = lg.build_model(
-                weights(k, n, seed), slot_table=want["slot_table"], **cal
-            )
-        except ValueError:
-            entries.append({"k": k, "n": n, "refused": True})
-            continue
-        got = describe(got)
-        differ += any(got[f] != want[f] for f in ("segs", "params", "rest", "blob"))
-        entry["file_equal"] = got["file"] == want["file"]
-        same += entry["file_equal"]
-        entries.append(entry)
+        m, d = NAME.match(name), os.path.join(root, name)
+        built = os.path.exists(os.path.join(d, "out", "compiled.axmodel"))
+        if m and built and lg.K_MIN <= int(m[1]) <= lg.K_MAX:
+            dirs.append(d)
+    with ProcessPoolExecutor(6) as pool:
+        entries = list(pool.map(_fixture_entry, dirs, chunksize=4))
     with gzip.GzipFile(out, "wb", mtime=0) as f:
         f.write(json.dumps(entries, sort_keys=True).encode())
-    print(f"{len(entries)} builds, {differ} differ, {same} byte-identical files")
+    count = dict(Counter(e["match"] for e in entries))
+    differ = sum(not e["same_data"] for e in entries)
+    same = sum(e["file_equal"] for e in entries)
+    print(f"{len(entries)} builds, queues {count}, {same} byte-identical files,")
+    print(f"{differ} with another npu_params, wrapper or blob fields")
     return 1 if differ else 0
 
 
@@ -237,6 +290,8 @@ def main(argv: list[str]) -> int:
                 )
                 print(name, what, f"{dt:.0f}s", flush=True)
         return 1 if failed else 0
+    if len(argv) >= 3 and argv[0] == "device":
+        return device(argv[1], [tuple(int(v) for v in a.split(",")) for a in argv[2:]])
     if len(argv) == 3 and argv[0] == "fixture":
         return fixture(argv[1], argv[2])
     print(__doc__)

@@ -8,25 +8,33 @@ the MCode blob and the model wrapper. It reads no Pulsar2 output.
 - Code: `tools/axera/linear_gen.py` (the generator), `tools/axera/linear_sweep.py` (native builds and the
   test fixture).
 - Tests (no Docker, no device): `tools/axera/tests/test_axera_linear_gen.py`, against
-  `tools/axera/tests/data/linear_gen_natives.json.gz` (hashes of 121 native builds, 45 KB).
+  `tools/axera/tests/data/linear_gen_natives.json.gz` (hashes of 160 native builds, 87 KB).
 - Everything was learned by comparing native builds (Pulsar2 7.0-lite, AX650, NPU1, MinMax) and by running
   generated models on the card. Nothing comes from Pulsar2's code.
 
 ## Result
 
-| what | result |
-| --- | --- |
-| native builds with 577 <= k <= 1120 | 121 |
-| reproduced (every record of every queue, `npu_params`, blob fields, wrapper) | 120 |
-| refused (1024 x 3072: the weights do not fit the weight region at once) | 1 |
-| whole file byte-identical | 35 |
-| generated shapes Pulsar2 never built, run on an AX8850 | 6, all within 0.9% to 1.3% rms of the float product |
+Range: 577 <= k <= 16384 (checked up to 10240), any n; one row, 8-bit weights, NPU1.
 
-The files that are not byte-identical decode to the same records. They differ in LZ77 choices of the
-compressed queues and in the order of queue 0's four final waits, which also differs between native builds of
-one model (`slot_table` in `build_model` sets it).
+| native builds | count | queues equal | equal but the delays | own schedule |
+| --- | --- | --- | --- | --- |
+| one input segment (k <= 1152), weights fit the region | 123 | 123 | | |
+| several segments, weights fit | 27 | 5 | 14 | 8 |
+| weights larger than the region (about 3.1 MB) | 10 | | | 10 |
 
-How the rules held up on shapes they were not written from:
+- `npu_params`, the wrapper and the blob's fields equal Pulsar2's in all 160; 35 files are byte-identical.
+- On an AX8850, 22 of these shapes were run against the native build of the same weights and calibration, four
+  inputs each: every output is bit-identical. They cover every row of the table, up to 2560 x 10240 and
+  10240 x 2560.
+- Speed, generated against native (min of 20 runs, two rounds): 2560 x 10240 1.47-1.48 ms against
+  1.47-1.48 ms; 10240 x 2560 1.42-1.44 ms against 1.43-1.46 ms.
+- Six generated shapes without a native build are within 0.9% to 1.3% rms of the float product on the card.
+
+The one-segment files that are not byte-identical decode to the same records. They differ in LZ77 choices of
+the compressed queues and in the order of queue 0's four final waits, which also differs between native builds
+of one model (`slot_table` in `build_model` sets it).
+
+How the one-segment rules held up on shapes they were not written from:
 
 | round | new shapes | equal as generated | what the misses showed |
 | --- | --- | --- | --- |
@@ -76,6 +84,24 @@ requantization block (`linear_emit.wide_layout`).
 - **Sync:** a matrix engine waits for the copy engine's signal of each chunk and for the main engine's QUANT;
   DEQUANT waits for both matrix engines and both copy engines.
 
+## Several input segments
+
+Inputs are cut into segments of 1120, the remainder first (`linear_emit.wide_segments`). A chunk with 1152 padded
+inputs stays one segment (native builds at 1130, 1150 and 1152); the split starts at 1184. Per chunk the first
+segment's compute leaves 32 sums (128 bytes) in a scratch buffer, the later ones add to them, the last one
+writes the outputs.
+
+Pulsar2 orders these jobs by a cycle model: often chunk by chunk, for some shapes the first segments of many
+chunks ahead of the rest (1280 x 768). The generator always goes chunk by chunk.
+
+## Weights larger than the region
+
+The generator uses its own layout: `x` and a large `y` first, then a ring of slots, each for one chunk pair. A
+copy engine that loads into a used slot waits for a signal its matrix engine gives after computing the slot's
+last chunk. The tests run the waits, signals and launches of all five queues in a small simulator under four
+engine orders and check that every weight load finds its own chunk and that nothing hangs; removing the waits
+makes it fail.
+
 ## What is fitted, not derived
 
 - The two `a4` delays in the matrix queues: `4 * rows - 55` before the weight load of chunk 1 (no record
@@ -85,18 +111,17 @@ requantization block (`linear_emit.wide_layout`).
 - The constants of each unit that no build varies. Most registers are of this kind; what they mean is not
   known.
 
+- The delays do not change the result in the one case tried: a 1024 x 1024 layer gives the same output bits on
+  the card with the fitted delays, without any and with 400. The generator writes none for several segments.
+
 ## Limits
 
-- `577 <= k <= 1120`: one input segment. `k <= 576` uses other weight layouts (64-output tiles, plain
-  bytes). `k > 1120` cuts the inputs into segments of at most 560 pairs, with more jobs per chunk
-  (`linear_emit.wide_segments`); the 2560-wide layers of PLaMo are of this kind.
-- A layer whose weights exceed the region (about 3.1 MB) reuses it while running. The native 1024 x 3072
-  build shows per-chunk signals and waits between all four engines for that, and another delay value. Not
-  generated.
-- One row, 8-bit weights, NPU1. The 32-row and 64-row PLaMo layers are fused graphs with a cache, not this
-  program.
+- `k <= 576` uses other weight layouts (64-output tiles, plain bytes); not generated.
+- One row, 8-bit weights, NPU1. The 32-row and 64-row PLaMo layers are fused graphs with a cache on three
+  cores, not this program.
 - Other calibrations than MinMax over uniform weights were not built; the calibration only enters as four
   numbers (two lanes, two zero points) and the requantization table.
+- No shape above 10240 inputs or 10240 outputs was run on the card.
 
 ## Reproduce
 
@@ -104,6 +129,9 @@ requantization block (`linear_emit.wide_layout`).
 # native builds (about 25 s each, four at a time), then the fixture
 python tools/axera/linear_sweep.py build ROOT 768,192 1024,2048 777,100,1,1
 python tools/axera/linear_sweep.py fixture ROOT tools/axera/tests/data/linear_gen_natives.json.gz
+
+# native against generated on the card, output bits
+AXCL_LXD_VM=axcl-vm python tools/axera/linear_sweep.py device ROOT 768,192 1024,2048
 
 # generated layers on the card against the float product
 AXCL_LXD_VM=axcl-vm python tools/axera/linear_gen.py device 888,424 640,32 1120,2048
