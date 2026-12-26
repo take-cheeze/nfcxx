@@ -18,7 +18,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = ["-O3", "-march=native", "-mprefer-vector-width=512", "-fopenmp"]
-# what float32 needs to be ONNX's: no product and sum in one step. The other two change no result, and let roots be vectors
+# What float32 needs to be ONNX's: no product and sum in one step. The others change no result, and let gcc make vectors:
 # host_image.rb refuses floats that may be infinite and a division by what may be 0, so there are no NaNs, and the sign of a zero
 # cannot reach a pixel. Said to gcc, fminf and fmaxf are one operation; as branches they keep it from making vectors
 FLOATS = ["-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-fno-signed-zeros", "-ffinite-math-only"]
@@ -33,7 +33,8 @@ def render(model):
                              capture_output=True, text=True)
     if got.returncode:
         raise ValueError(got.stderr.strip())
-    return got.stdout
+    video = [p.value for p in model.metadata_props if p.key == "video"]  # what vision_ffmpeg.py says of the frames
+    return got.stdout + "".join(f'\nconst char image_video[] = "{v}";\n' for v in video)
 
 
 def build(source, out, flags=None):

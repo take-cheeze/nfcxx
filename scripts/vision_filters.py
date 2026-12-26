@@ -21,6 +21,8 @@ def _around(g, v, border):
     if border == "neighbor":  # rows are repeated, columns mirrored
         rows = [_clip(np.arange(v.h) + d, v.h) for d in (-1, 0, 1)]
         cols = index(v.w, mirrored["reflect101"](v.w))
+    elif border == "clamp":
+        rows, cols = ([_clip(np.arange(n) + d, n) for d in (-1, 0, 1)] for n in v.size)
     elif border in mirrored:
         rows, cols = (index(n, mirrored[border](n)) for n in (v.h, v.w))
     else:
@@ -76,6 +78,123 @@ def _median(g, planes, a):
                  (4, 7), (4, 2), (6, 4), (4, 2)):
         p[i], p[j] = g.min(p[i], p[j]), g.max(p[i], p[j])
     return [p[4]]
+
+
+def _sorted(g, v, want):
+    """Images whose pixels are sorted, of which only those numbered `want` are made."""
+    v, n = list(v), len(v)
+    steps = [(j, j + 1) for i in range(n) for j in range(i % 2, n - 1, 2)]
+    if n == 8:
+        steps = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (1, 2), (5, 6), (0, 4), (1, 5), (2, 6), (3, 7), (2, 4), (3, 5), (1, 2), (3, 4), (5, 6)]
+    need, todo = set(want), []
+    for i, j in reversed(steps):
+        if need & {i, j}:
+            todo.append((i, j, i in need, j in need))
+            need |= {i, j}
+    for i, j, low, high in reversed(todo):
+        v[i], v[j] = g.min(v[i], v[j]) if low else None, g.max(v[i], v[j]) if high else None
+    return [v[i] for i in want]
+
+
+def _xmedian(g, planes, a):
+    """The pixel numbered `index` of the sorted ones, or for an even number of images the mean of it and the one before."""
+    i = a["index"]
+    if len(planes) % 2:
+        return _sorted(g, planes, [i])
+    return [g.shr(g.add(*_sorted(g, planes, [i - 1, i])), 1)]
+
+
+def _between(g, v, lo, hi):
+    """av_clip."""
+    v = g.min(g.max(v, lo), hi)
+    v.lo, v.hi = max(v.lo, 0), min(v.hi, 255)
+    return v
+
+
+def _first(g, order):
+    """Of (measure, image) the image of the least measure, and of equal ones the first: the least of measure, place and pixel in one number."""
+    n, best = len(order), None
+    for i, (d, v) in enumerate(order):
+        key = g.sum([(d, n * 256), (v, 1)], i * 256)
+        best = key if best is None else g.min(best, key)
+    best = g._new(best, 0, best.hi, "Max", g.int(best), g.const(0))  # as it is, but host_image.rb cannot always see that
+    v = g.sub(best, g.mul(g.shr(best, 8), 256))
+    v.lo, v.hi = 0, 255
+    return v
+
+
+def _removegrain(g, planes, a):
+    v, mode = planes[0], a["mode"]
+    p = [g.pick(g.pick(v, 2, range(1 + y, v.h - 1 + y)), 3, range(1 + x, v.w - 1 + x)) for y in (-1, 0, 1) for x in (-1, 0, 1)]
+    c, n = p[4], p[:4] + p[5:]
+    pairs = [(n[i], n[7 - i]) for i in range(4)]
+    least, most = [g.min(*q) for q in pairs], [g.max(*q) for q in pairs]
+    order = (3, 1, 2, 0)  # that of the four lines through the pixel, where two are as good
+
+    def half(i, up):
+        return g.shr(g.add(g.add(*pairs[i]), up), 1)
+
+    def ends(f, v):
+        for q in v[1:]:
+            v = [f(v[0], q)]
+        return v[0]
+    if mode == 1:
+        r = _between(g, c, ends(g.min, least), ends(g.max, most))
+    elif mode <= 4:
+        r = _between(g, c, *_sorted(g, n, [mode - 1, 8 - mode]))
+    elif mode <= 9:
+        cut = [_between(g, c, *q) for q in zip(least, most)]
+        far, wide = {5: (1, 0), 6: (2, 1), 7: (1, 1), 8: (1, 2), 9: (0, 1)}[mode]
+        r = _first(g, [(g.sum([(_distance(g, c, cut[i]), far), (g.sub(most[i], least[i]), wide)]), cut[i]) for i in order])
+    elif mode == 10:
+        r = _first(g, [(_distance(g, c, n[i - 1]), n[i - 1]) for i in (7, 8, 6, 2, 3, 1, 5, 4)])
+    elif mode <= 12:
+        r = g.shr(g.sum([(q, k) for q, k in zip(p, (1, 2, 1, 2, 4, 2, 1, 2, 1))], 8), 4)
+    elif mode <= 14:
+        r = _first(g, [(_distance(g, *pairs[i]), half(i, 1)) for i in (1, 2, 0)])
+    elif mode <= 16:
+        mean = g.shr(g.sum([(n[i], k) for i, k in ((0, 1), (1, 2), (2, 1), (5, 1), (6, 2), (7, 1))], 4), 3)
+        r = _first(g, [(_distance(g, *pairs[i]), _between(g, mean, least[i], most[i])) for i in (1, 2, 0)])
+    elif mode == 17:
+        lo, hi = ends(g.max, least), ends(g.min, most)
+        r = _between(g, c, g.min(lo, hi), g.max(lo, hi))
+    elif mode == 18:
+        r = _first(g, [(g.max(_distance(g, c, pairs[i][0]), _distance(g, c, pairs[i][1])), _between(g, c, least[i], most[i])) for i in order])
+    elif mode == 19:
+        r = g.shr(g.sum([(q, 1) for q in n], 4), 3)
+    elif mode == 20:
+        r = g.div(g.sum([(q, 1) for q in p], 4), 9)
+    elif mode <= 22:
+        r = _between(g, c, ends(g.min, [half(i, mode - 21) for i in range(4)]), ends(g.max, [half(i, 1) for i in range(4)]))
+    else:
+        moved = []
+        for over in ([g.sub(c, q) for q in most], [g.sub(q, c) for q in least]):
+            lines = [g.sub(h, q) for h, q in zip(most, least)]
+            moved.append(g.clamp(ends(g.max, [g.min(o, w if mode == 23 else g.sub(w, o)) for o, w in zip(over, lines)]), 0, 255))
+        r = g.clamp(g.add(g.sub(c, moved[0]), moved[1]))
+    r = _overlay(g, [v, g.clamp(r)], {"x": 1, "y": 1})[0]
+    if a["rows"] != "all":  # the other rows stay
+        y = np.arange(v.h)
+        r = g.pick(g.stack(v, r), 2, np.where(y % 2 == (a["rows"] == "odd"), y + v.h, y))
+    return [r]
+
+
+def _cas(g, planes, a):
+    p = _around(g, planes[0], "clamp")
+    cross = [p[i] for i in (1, 3, 4, 5, 7)]
+
+    def both(f):
+        near = cross[0]
+        for q in cross[1:]:
+            near = f(near, q)
+        far = near
+        for i in (0, 2, 6, 8):
+            far = f(far, p[i])
+        return g.add(near, far)
+    lo, hi = both(g.min), both(g.max)
+    room = g.min(lo, g.add(g.mul(hi, -1), 511))
+    amount = (g.real(room) / g.real(g.clamp(hi, 1, 510))).clip(0, 1).sqrt() / a["strength"]
+    return [((g.real(g.sum([(p[i], 1) for i in (1, 3, 5, 7)])) * amount + g.real(p[4])) / (amount * 4 + 1)).byte()]
 
 
 def _limited(kind):
@@ -189,6 +308,24 @@ def _overlay(g, planes, a):
     row = ([g.pick(band, 3, range(left))] if left else []) + mid + ([g.pick(band, 3, range(right, v.w))] if right < v.w else [])
     rows = ([g.pick(v, 2, range(top))] if top else []) + [_join(g, 3, row)] + ([g.pick(v, 2, range(bottom, v.h))] if bottom < v.h else [])
     return [_join(g, 2, rows)]
+
+
+def _swaprect(g, planes, a):
+    v, w, h, (x1, y1), (x2, y2) = planes[0], a["width"], a["height"], a["first"], a["second"]
+    if abs(x1 - x2) < w and abs(y1 - y2) < h:
+        raise ValueError("swaprect: the rectangles overlap")
+    one, two = (g.pick(g.pick(v, 2, range(y, y + h)), 3, range(x, x + w)) for x, y in ((x1, y1), (x2, y2)))
+    v = _overlay(g, [v, two], {"x": x1, "y": y1})[0]
+    return _overlay(g, [v, one], {"x": x2, "y": y2})
+
+
+def _interleave(g, planes, a):
+    """Rows (axis 2) or columns (3) of two images by turns. mean: both are the mean of the two."""
+    v, q = planes
+    n = v.size[a["axis"] - 2]
+    if a["mean"]:
+        return [g.pick(g.shr(g.add(v, q), 1), a["axis"], np.arange(2 * n) // 2)]
+    return [g.pick(_join(g, a["axis"], [v, q]), a["axis"], np.arange(2 * n) // 2 + np.arange(2 * n) % 2 * n)]
 
 
 def _shift(g, planes, a):
@@ -357,7 +494,93 @@ def _colorcorrect(g, planes, a):
     return out
 
 
+def _colortemperature(g, planes, a):
+    """R G B."""
+    old = [g.real(v) for v in planes]
+    new = [v + (v * c - v) * a["mix"] for v, c in zip(old, a["color"])]
+    if a["preserve"]:
+        new = [v.max(0.) for v in new]  # as they are: v * c - v is no less than -v
+        eps = np.finfo(np.float32).eps
+        (h0, l0), (h1, l1) = _spread(old), _spread(new)
+        k = (h0 + l0 + eps) / (h1 + l1 + eps)
+        new = [v + (v * k - v) * a["preserve"] for v in new]
+    return [v.byte() for v in new]
+
+
+def _huesaturation(g, planes, a):
+    """R G B. colors: bits for red yellow green cyan blue magenta; strength: None for all of the change."""
+    m = np.reshape(a["matrix"], (3, 3))
+    new = [g.shr(g.sum([(v, int(m[i][c])) for i, v in enumerate(planes)]), 16) for c in range(3)]
+    if a["whole"]:
+        return [g.clamp(v) for v in new]
+    f = None
+    for i, own in enumerate(_ranges(g, planes)):
+        if a["colors"] >> i & 1:
+            f = own if f is None else g.max(f, own)
+    f = g.table([int(min(np.float32(i) * np.float32(a["strength"]), 255)) for i in range(256)], f)
+    return [g.clamp(g.add(v, g.shr(g.mul(g.add(g.mul(g.sub(n, v), f), 128), 257), 16))) for v, n in zip(planes, new)]
+
+
+def _ranges(g, planes):
+    """How much a pixel is red, yellow, green, cyan, blue, magenta."""
+    r, gr, b = planes
+    most, least = (lambda x, y: g.max(x, y)), (lambda x, y: g.min(x, y))
+    return [g.clamp(v) for v in (g.sub(r, most(gr, b)), g.sub(least(r, gr), b), g.sub(gr, most(r, b)), g.sub(least(gr, b), r), g.sub(b, most(r, gr)), g.sub(least(r, b), gr))]
+
+
+def _selectivecolor(g, planes, a):
+    """R G B. adjust: cyan, magenta, yellow, black for each of the six colours, whites, neutrals and blacks."""
+    r, gr, b = planes
+    hi, lo = g.max(g.max(r, gr), b), g.min(g.min(r, gr), b)
+    grey = [abs(2 * i - 255) for i in range(256)]
+    how = _ranges(g, planes) + [g.table([2 * i - 255 if i > 128 else 0 for i in range(256)], lo),
+                                g.shr(g.sub(g.sub(g.flat(r.h, r.w, 255), g.table(grey, hi)), g.add(g.table(grey, lo), -256)), 1),
+                                g.table([max(255 - 2 * i, 0) for i in range(256)], hi)]
+    adjust = np.reshape(np.float32(a["adjust"]), (9, 4))
+    how = [(g.real(g.clamp(s)), row) for s, row in zip(how, adjust) if row.any()]
+    out = []
+    for i, v in enumerate(planes):
+        x, more = g.real(v) * (np.float32(1) / np.float32(255)), None
+        for s, row in how:
+            k = (np.float32(-1) - row[i]) * row[3] - row[i]
+            if a["relative"]:
+                k = (1 - x) * k
+                k = k.max(x * -1)
+            else:
+                k = (x * -1).max(k)
+            t = (k.min(1 - x) * s).round()
+            more = t if more is None else g.add(more, t)
+        out.append(v if more is None else g.clamp(g.add(v, more)))
+    return out
+
+
 # --- several images
+
+def _mix(g, planes, a):
+    s = None
+    for v, k in zip(planes, a["weights"]):
+        t = g.real(v) * k
+        s = t if s is None else s + t
+    return [(s * a["scale"]).nearest()]
+
+
+def _limitdiff(g, planes, a):
+    """filtered, source, reference."""
+    v, old, ref = planes
+    lo, hi = a["thresholds"]
+    d = _distance(g, v, ref)
+    r = old
+    if hi > lo + 1:
+        size = g.div(g.mul(_distance(g, v, old), g.clamp(g.add(g.mul(d, -1), hi), 0, hi)), hi - lo)
+        r = g.where("Greater", v, old, g.clamp(g.add(old, size)), g.clamp(g.sub(old, size)))
+        r = g.where("Greater", d, hi - 1, old, r)
+    return [g.where("Greater", d, lo, r, v)]
+
+
+def _maskedclamp(g, planes, a):
+    v, dark, bright = planes
+    return [g.min(g.max(v, g.add(dark, -a["undershoot"])), g.add(bright, a["overshoot"]))]
+
 
 def _lut2(g, planes, a):
     return [g.table(a["table"], g.add(g.mul(planes[1], 256), planes[0]))]
@@ -433,6 +656,17 @@ WRITTEN = {
     "deflate": (("threshold",), _limited("deflate")),
     "prewitt": (_EDGE, _edges(*PREWITT)), "sobel": (_EDGE, _edges(*SOBEL)), "roberts": (_EDGE, _edges(*ROBERTS)),
     "scharr": (_EDGE, _edges(*SCHARR, 256)), "kirsch": (_EDGE, _kirsch),
+    "removegrain": (("mode", "rows"), _removegrain),
+    "cas": (("strength",), _cas),
+    "swaprect": (("width", "height", "first", "second"), _swaprect),
+    "interleave": (("axis", "mean"), _interleave),
+    "colortemperature": (("color", "mix", "preserve"), _colortemperature),
+    "huesaturation": (("matrix", "whole", "colors", "strength"), _huesaturation),
+    "selectivecolor": (("adjust", "relative"), _selectivecolor),
+    "mix": (("weights", "scale"), _mix),
+    "xmedian": (("index",), _xmedian),
+    "limitdiff": (("thresholds",), _limitdiff),
+    "maskedclamp": (("undershoot", "overshoot"), _maskedclamp),
     "pixelize": (("width", "height", "mode"), _pixelize),
     "pad": (("x", "y", "width", "height", "value"), _pad),
     "hstack": ((), _stack(3)), "vstack": ((), _stack(2)),

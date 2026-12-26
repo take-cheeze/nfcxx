@@ -20,9 +20,9 @@ f32 = np.float32
 
 def pads(name, args):
     """How many inputs and outputs a filter has."""
-    if name in ("split", "hstack", "vstack", "xstack"):
+    if name in ("split", "hstack", "vstack", "xstack", "xmedian", "mix"):
         o = options(name, args, ["outputs"] if name == "split" else FILTERS[name][1])
-        n = int(number(o.get("outputs", o.get("inputs", "2"))))
+        n = int(number(o.get("outputs", o.get("inputs", "3" if name == "xmedian" else "2"))))
         if "grid" in o:
             n = math.prod(_grid(o["grid"]))
         return (1, n) if name == "split" else (n, 1)
@@ -31,7 +31,10 @@ def pads(name, args):
         return max(s for s, _ in _mapping(o)) + 1, 1
     if name == "extractplanes":
         return 1, len(options(name, args, ["planes"]).get("planes", "r").split("+"))
-    return {"blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4}.get(name, 1), 1
+    if name == "limitdiff":
+        return 2 + switch(options(name, args, FILTERS[name][1]).get("reference", "0")), 1
+    return {"blend": 2, "lut2": 2, "overlay": 2, "maskedthreshold": 2, "maskedmin": 3, "maskedmax": 3, "maskedmerge": 3, "threshold": 4, "maskedclamp": 3,
+            "framepack": 2, "premultiply": 2, "unpremultiply": 2}.get(name, 1), 1
 
 
 def evaluate(name, text, env, never=()):
@@ -343,6 +346,27 @@ def _edges(name):
     return add
 
 
+def _removegrain(f, o):
+    modes = [_int(o, f"m{p}", 0, 0, 24) for p in range(len(f.sub))]
+    # that a mode leaves out rows holds for the other planes too
+    odd, even = (any(m in both for m in modes) for both in ((14, 16), (13, 15)))
+    if odd and even:
+        return
+    for p, m in enumerate(modes):
+        if m:
+            if min(f.size(p)) < 3:
+                raise ValueError("a plane of less than 3 rows or columns")
+            f.on([p], "removegrain", mode=m, rows="odd" if odd else "even" if even else "all")
+
+
+def _cas(f, o):
+    k = f32(_float(o, "strength", 0, 0, 1))
+    k = -(f32(16) + (f32(4.01) - f32(16)) * k)
+    for p in range(len(f.sub)):
+        if _int(o, "planes", 7, 0, 15) >> p & 1:
+            f.on([p], "cas", strength=float(k))
+
+
 def _pixelize(f, o):
     w, h = (_int(o, k, 16, 1, 1024) for k in ("width", "height"))
     mode = _choice(o, "mode", "avg", {"avg": "avg", "min": "min", "max": "max", "0": "avg", "1": "min", "2": "max"})
@@ -429,6 +453,33 @@ def _shift(planes):
             if x or y:
                 f.on([p], "chromashift", x=x, y=y, edge=edge)
     return add
+
+
+def _scroll(f, o):
+    if _float(o, "horizontal", 0, -1, 1) or _float(o, "vertical", 0, -1, 1):
+        raise ValueError("a speed: what the frame is depends on the time")
+    x, y = (int(math.fmod(float((f32(1) - f32(_float(o, k, 0, 0, 1))) * f32(n)), n)) for k, n in (("hpos", f.w), ("vpos", f.h)))
+    for p, (sw, sh) in enumerate(f.sub):
+        if x or y:
+            f.on([p], "chromashift", x=-x >> sw, y=-y >> sh, edge="wrap")
+
+
+def _swaprect(f, o):
+    env = {"w": f.w, "h": f.h, "a": float(f32(f.w) / f32(f.h))}
+    w, h, x1, y1, x2, y2 = (whole(evaluate("swaprect", o.get(k, d), env, ("n", "t", "pos", "sar", "dar")), k)
+                            for k, d in (("w", "w/2"), ("h", "h/2"), ("x1", "w/2"), ("y1", "h/2"), ("x2", "0"), ("y2", "0")))
+    (x1, x2), (y1, y2) = ([min(max(v, 0), n - 1) for v in vs] for vs, n in (((x1, x2), f.w), ((y1, y2), f.h)))
+    ow, oh, w, h = w, h, min(w, f.w - max(x1, x2)), min(h, f.h - max(y1, y2))
+    if w <= 0 or h <= 0:
+        raise ValueError(f"a rectangle of {w}x{h}")
+    for p, (sw, sh) in enumerate(f.sub):
+        size = [-(-v >> s) for v, s in ((w, sw), (h, sh))]
+        if size != [-(-v >> s) for v, s in ((ow, sw), (oh, sh))]:
+            continue  # it does not fit: ffmpeg leaves the plane as it is
+        one, two = (x1 >> sw, y1 >> sh), (x2 >> sw, y2 >> sh)
+        if abs(one[0] - two[0]) < size[0] and abs(one[1] - two[1]) < size[1]:
+            raise ValueError("rectangles that overlap")
+        f.on([p], "swaprect", width=size[0], height=size[1], first=list(one), second=list(two))
 
 
 def _swapuv(f, o):
@@ -648,6 +699,138 @@ def _colorcorrect(f, o):
         raise ValueError("analyze measures each frame")
     f.on([0, 1, 2], "colorcorrect", out=[1, 2], low=_floats(o, ["bl", "rl"], 0, -1, 1), high=_floats(o, ["bh", "rh"], 0, -1, 1),
          saturation=_floats(o, ["saturation"], 1, -3, 3)[0])
+
+
+def _colortemperature(f, o):
+    def unit(v):
+        return min(max(f32(v), f32(0)), f32(1))
+    k, mix, keep = (f32(_float(o, n, d, lo, hi)) for n, d, lo, hi in (("temperature", 6500, 1000, 40000), ("mix", 1, 0, 1), ("pl", 0, 0, 1)))
+    k = k / f32(100)
+    if k <= 66:
+        r, g = f32(1), unit(f32(0.39008157876901960784) * f32(math.log(k)) - f32(0.63184144378862745098))
+    else:
+        t = k - f32(60)
+        r, g = (unit(f32(a) * f32(math.pow(t, f32(b)))) for a, b in ((1.29293618606274509804, -0.1332047592), (1.12989086089529411765, -0.0755148492)))
+    b = f32(1) if k >= 66 else f32(0) if k <= 19 else unit(f32(0.54320678911019607843) * f32(math.log(k - f32(10))) - f32(1.19625408914))
+    f.on(_rgb(f), "colortemperature", color=[float(v) for v in (r, g, b)], mix=float(mix), preserve=float(keep))
+
+
+def _colorize(f, o):
+    h, s, l, mix = (f32(_float(o, n, d, 0, hi)) for n, d, hi in (("hue", 0, 360), ("saturation", .5, 1), ("lightness", .5, 1), ("mix", 1, 1)))
+    h = h / f32(360)
+    third, sixth = f32(1) / f32(3), f32(1) / f32(6)
+
+    def part(t):
+        t = t + f32(1) if t < 0 else t
+        t = t - f32(1) if t > 1 else t
+        if t < sixth:
+            return p + (q - p) * f32(6) * t
+        if t < .5:
+            return q
+        return p + (q - p) * (f32(2) / f32(3) - t) * f32(6) if t < f32(2) / f32(3) else p
+    if s == 0:
+        r = g = b = l
+    else:
+        q = l * (f32(1) + s) if l < .5 else l + s - l * s
+        p = f32(2) * l - q
+        r, g, b = part(h + third), part(h), part(h - third)
+    r, g, b = float(r), float(g), float(b)
+    y = int((.2126 * 219. / 255. * r + .7152 * 219. / 255. * g + .0722 * 219. / 255. * b) * 255)
+    u = int((-(.11457 * 224. / 255.) * r - .38543 * 224. / 255. * g + .5 * 224. / 255. * b + .5) * 255)
+    v = int((.5 * 224. / 255. * r - .45415 * 224. / 255. * g - .04585 * 224. / 255. * b + .5) * 255)
+    _is(np.trunc(f32(y) + (np.arange(256).astype(f32) - f32(y)) * mix), f, 0)
+    for p, c in ((1, u), (2, v)):
+        _is([c] * 256, f, p)
+
+
+_HUES = {"r": 1, "y": 2, "g": 4, "c": 8, "b": 16, "m": 32, "a": 63}
+
+
+def _flags(text, names):
+    n = 0
+    for part_ in text.split("+"):
+        if part_ not in names and not part_.isdigit():
+            raise ValueError(f"the flags {text}")
+        n |= names[part_] if part_ in names else int(part_)
+    return n
+
+
+def _huesaturation(f, o):
+    hue = f32(_float(o, "hue", 0, -180, 180))
+    s, i = (f32(1) + f32(_float(o, k, 0, -1, 1)) for k in ("saturation", "intensity"))
+    colors, strength = _flags(o.get("colors", "a"), _HUES) & 63, f32(_float(o, "strength", 1, 0, 100))
+    weights = [f32(_float(o, k, d, 0, 1)) for k, d in (("rw", .333), ("gw", .334), ("bw", .333))]
+
+    def times(a, b):
+        """b then a, in the order of ffmpeg's sums."""
+        return np.array([[b[y][0] * a[0][x] + b[y][1] * a[1][x] + b[y][2] * a[2][x] for x in range(3)] for y in range(3)], f32)
+
+    def turn(axis, sin, cos):
+        j, k = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}[axis]
+        t = np.eye(3, dtype=f32)
+        t[j][j], t[k][k], t[j][k], t[k][j] = cos, cos, sin, -sin
+        return t
+
+    def shear(x, y):
+        t = np.eye(3, dtype=f32)
+        t[0][2], t[1][2] = x, y
+        return t
+    m = np.diag([i] * 3)
+    rest = f32(1) - s
+    m = times(np.array([[rest * w + (s if x == y else f32(0)) for x in range(3)] for y, w in enumerate(weights)], f32), m)
+    root2, root3 = f32(math.sqrt(2)), f32(math.sqrt(3))
+    xs, ys, yc = f32(1) / root2, f32(-1) / root3, f32(math.sqrt(2) / float(root3))
+    m = times(turn("y", ys, yc), times(turn("x", xs, xs), m))
+    zs, zc = (f32(g(float(f32(float(hue) * math.pi / 180)))) for g in (math.sin, math.cos))
+    if switch(o.get("lightness", "0")):
+        r, g, b = weights
+        r = r if f.like[2] else g  # in 6.1.1 red counts as much as green
+        x, y, z = (r * m[0][j] + g * m[1][j] + b * m[2][j] + f32(0) for j in range(3))
+        m = times(shear(x / z, y / z), m)
+        m = times(shear(-(x / z), -(y / z)), times(turn("z", zs, zc), m))
+    else:
+        m = times(turn("z", zs, zc), m)
+    m = times(turn("x", -xs, xs), times(turn("y", -ys, yc), m))
+    whole_ = strength >= 99 and colors == 63
+    if colors:
+        f.on(_rgb(f), "huesaturation", matrix=[lrint(float(v * f32(65536)), "the matrix") for v in m.ravel()], whole=int(whole_), colors=colors, strength=float(strength))
+
+
+_RANGES = ("reds", "yellows", "greens", "cyans", "blues", "magentas", "whites", "neutrals", "blacks")
+
+
+def _selectivecolor(f, o):
+    if "psfile" in o:
+        raise ValueError("psfile is not supported")
+    adjust = []
+    for k in _RANGES:
+        v = [float(f32(number(t))) for t in o.get(k, "").split()]
+        if len(v) > 4 or any(abs(t) > 1 for t in v):
+            raise ValueError(f"{k}={o[k]}")
+        adjust += v + [0.] * (4 - len(v))
+    how = _choice(o, "correction_method", "absolute", {"absolute": 0, "0": 0, "relative": 1, "1": 1})
+    if any(adjust):
+        f.on(_rgb(f), "selectivecolor", adjust=adjust, relative=how)
+
+
+def _chromahold(f, o):
+    if f.w % (1 << f.sub[1][0]) or f.h % (1 << f.sub[1][1]):
+        raise ValueError("an odd size")  # ffmpeg leaves the last row or column of the chroma
+    rgb = colour(o.get("color", "black"))
+    if switch(o.get("yuv", "0")):
+        cu, cv = rgb[1:3]
+    else:
+        cu, cv = ((sum(round(k * 1024) * c for k, c in zip(ks, rgb)) + 511 >> 10) + 128 for ks in ((-.16874, -.33126, .5), (.5, -.41869, -.08131)))
+    near, blend = (float(f32(_float(o, k, d, lo, 1))) for k, d, lo in (("similarity", .01, .00001), ("blend", 0, 0)))
+    u, v = _pairs()
+    diff = np.sqrt(((u - cu) ** 2 + (v - cv) ** 2) / (255. * 255. * 2.))
+    k = 1. - np.clip((diff - near) / blend, 0., 1.) if blend > .0001 else (diff <= near).astype(float)
+    old = f.fork()
+    for p, c in ((1, u), (2, v)):
+        g = old.fork()
+        g.on([1, 2], "lut2", out=[p], table=[int(t) for t in 128 + (c - 128) * k])
+        f.flush()
+        f.names[p] = g.names[p]
 
 
 # --- several images
@@ -881,6 +1064,106 @@ def _masked(name):
     return add
 
 
+def _xmedian(fs, o):
+    _alike(fs)
+    n = len(fs)
+    if n > 16:
+        raise ValueError(f"{n} inputs")
+    i = int(f32(n // 2) * f32(2) * f32(_float(o, "percentile", .5, 0, 1)))
+    f = fs[n // 2]  # whose other planes stay
+    for g in fs:
+        g.flush()
+    for p in range(len(f.sub)):
+        if p in _planes(o, f):
+            _both([f, *(g for g in fs if g is not f)], "xmedian", p, index=i if n % 2 else min(max(i, 1), n - 1))
+    return f
+
+
+def _mix(fs, o):
+    _alike(fs)
+    text = [f32(number(t)) for t in re.split(r"[ |]+", o.get("weights", "1 1").strip(" |"))][:len(fs)]
+    weights = text + [text[-1]] * (len(fs) - len(text))
+    total = f32(0)
+    for w in weights:
+        total = total + w
+    scale = f32(_float(o, "scale", 0, 0, 32767))
+    if not scale and not total:
+        raise ValueError("weights that sum to 0")
+    scale = scale or f32(1) / total
+    bits = _int(o, "planes", 15, 0, 15)
+    for p in range(len(fs[0].sub)):
+        if bits >> (0 if fs[0].fmt in ("rgb24", "bgr24") else p) & 1:
+            _both(fs, "mix", p, weights=[float(w) for w in weights], scale=float(scale))
+    return fs[0]
+
+
+def _limitdiff(fs, o):
+    _alike(fs)
+    lo = int(f32(_float(o, "threshold", float(f32(1 / 255)), 0, 1)) * f32(255))
+    hi = int(f32(lo) * f32(_float(o, "elasticity", 2, 0, 10)))
+    for p in _planes(o, fs[0]):
+        fs[0].on([p], "limitdiff", others=[fs[1], fs[-1]], thresholds=[lo, hi])
+    return fs[0]
+
+
+def _maskedclamp(fs, o):
+    _alike(fs)
+    under, over = (_int(o, k, 0, 0, 65535) for k in ("undershoot", "overshoot"))
+    if max(under, over) > 255:
+        raise ValueError("more than 255, and what then happens depends on the processor")
+    for p in _planes(o, fs[0]):
+        _both(fs, "maskedclamp", p, undershoot=under, overshoot=over)
+    return fs[0]
+
+
+def _framepack(fs, o):
+    _alike(fs)
+    f = fs[0]
+    how = _choice(o, "format", "sbs", {n: n for n in ("sbs", "tab", "lines", "columns")} | {"1": "sbs", "2": "tab"})
+    axis = 2 if how in ("tab", "lines") else 3
+    odd = f.h % (1 << f.sub[-1][1]) if axis == 2 else f.w % (1 << f.sub[-1][0])
+    if odd:
+        raise ValueError("an odd size")
+    for p in range(len(f.sub)):
+        if how in ("sbs", "tab"):
+            _both(fs, "hstack" if axis == 3 else "vstack", p)
+        else:
+            _both(fs, "interleave", p, axis=axis, mean=int(how == "columns" and p > 0 and f.sub[p] != (0, 0)))
+    if axis == 2:
+        f.h *= 2
+    else:
+        f.w *= 2
+    return f
+
+
+def _premultiply(inverse):
+    def add(fs, o):
+        _alike(fs)
+        if switch(o.get("inplace", "0")):
+            raise ValueError("inplace needs alpha")
+        f, alpha = fs
+        alpha.flush()
+        alpha.names = [alpha.names[0]] * len(alpha.names)
+        v, a = _pairs()
+        times = a + (a >> 1 & 1)
+        for p in _planes(o, f):
+            if f.fmt == "yuv444p" and p:
+                t = 128 + _c_div((v - 128) * 255, a) if inverse else ((v - 128) * times >> 8) + 128
+            else:
+                c = 16 if (not f.full if f.fmt == "yuv444p" else f.full is not None and not f.full) else 0
+                t = np.maximum(v - c, 0) * 255 // np.maximum(a, 1) + c if inverse else ((v - c) * times + 128 >> 8) + c
+            if inverse:  # what is below 0 wraps
+                t = np.where((a > 0) & (a < 255), np.minimum(t, 255) & 255, v)
+            _both([f, alpha], "lut2", p, table=[int(i) for i in t])
+        return f
+    return add
+
+
+def _c_div(a, b):
+    b = np.maximum(b, 1)
+    return np.where(a < 0, -(-a // b), a // b)
+
+
 # --- marks
 
 _RANGE = {"auto": None, "-1": None} | dict.fromkeys(("limited", "tv", "mpeg", "1"), 0) | dict.fromkeys(("full", "pc", "jpeg", "2"), 1)
@@ -927,6 +1210,21 @@ FILTERS = {
     "erosion": (PLANAR, ["coordinates", *_T], one(neighbour("erosion"))), "dilation": (PLANAR, ["coordinates", *_T], one(neighbour("dilation"))),
     "inflate": (PLANAR, _T, one(neighbour("inflate"))), "deflate": (PLANAR, _T, one(neighbour("deflate"))),
     **{n: (PLANAR, _CONV, one(_edges(n))) for n in ("prewitt", "sobel", "roberts", "scharr", "kirsch")},
+    "removegrain": (PLANAR, [f"m{i}" for i in range(4)], one(_removegrain)),
+    "cas": (PLANAR, ["strength", "planes"], one(_cas)),
+    "scroll": (PLANAR, ["horizontal/h", "vertical/v", "hpos", "vpos"], one(_scroll)),
+    "swaprect": (ALL, ["w", "h", "x1", "y1", "x2", "y2"], one(_swaprect)),
+    "colortemperature": (RGBS, ["temperature", "mix", "pl"], one(_colortemperature)),
+    "colorize": (P4, ["hue", "saturation", "lightness", "mix"], one(_colorize)),
+    "huesaturation": (("rgb24", "bgr24"), ["hue", "saturation", "intensity", "colors", "strength", "rw", "gw", "bw", "lightness"], one(_huesaturation)),
+    "selectivecolor": (("rgb24", "bgr24"), ["correction_method", *_RANGES, "psfile"], one(_selectivecolor)),
+    "chromahold": (("yuv420p", "yuv422p", "yuv444p"), ["color", "similarity", "blend", "yuv"], one(_chromahold)),
+    "xmedian": (PLANAR, ["inputs", "planes", "percentile", "eof_action", "shortest", "repeatlast"], _xmedian),
+    "mix": (ALL, ["inputs", "weights", "scale", "planes", "duration"], _mix),
+    "limitdiff": (PLANAR, ["threshold", "elasticity", "reference", "planes", "eof_action", "shortest", "repeatlast"], _limitdiff),
+    "maskedclamp": (PLANAR, ["undershoot", "overshoot", "planes"], _maskedclamp),
+    "framepack": (PLANAR, ["format"], _framepack),
+    **{n: (("yuv444p", "gbrp", "gray"), ["planes", "inplace"], _premultiply(n != "premultiply")) for n in ("premultiply", "unpremultiply")},
     "pixelize": (PLANAR, ["width/w", "height/h", "mode/m", "planes/p"], one(_pixelize)),
     "pad": (ALL, ["width/w", "height/h", "x", "y", "color", "eval", "aspect"], one(_pad)),
     "fillborders": (PLANAR, ["left", "right", "top", "bottom", "mode", "color"], one(_fillborders)),

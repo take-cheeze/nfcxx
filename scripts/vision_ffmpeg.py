@@ -3,8 +3,9 @@
 
     vision_ffmpeg.py -o OUT.onnx 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -f rawvideo -i in.yuv -vf "hflip,crop=960:540" out.yuv'
     vision_ffmpeg.py -o OUT.onnx --size 1920x1080 'ffmpeg -i in.mp4 -vf "format=gray,lut=val*0.8,dilation" out.mp4'
+        -o OUT.so       compiled for this machine (scripts/vision_host.py; tools/vision-gst runs it in GStreamer)
         --custom        nodes of the domain nfcxx.ffmpeg, with their definitions; else ai.onnx operators only
-        --like FFMPEG   the edges and the rdiv of `convolution` as this program has them (default: the source of 6.1.1)
+        --like FFMPEG   `convolution` and `huesaturation` as this program has them, for builds differ (default: the source of 6.1.1)
 
 The model has an input and an output of [1, 1, H, W] for each plane: x and y for gray, else x0, x1, x2 and y0, y1, y2 in
 ffmpeg's order (Y U V; G B R); rgb24 and bgr24 frames are one image [1, H, W, 3]. It takes the frames as they are decoded,
@@ -41,6 +42,7 @@ FORMATS = {"gray": ([(0, 0)], "c", False), "gbrp": ([(0, 0)] * 3, "gbr", False),
 RGB, PACKED = ("gbrp", "rgb24", "bgr24"), ("rgb24", "bgr24")
 FORMATS["gray8"] = FORMATS["gray"]
 ALIAS = {"gray8": "gray"}
+STOCK = ("ffmpeg", False, False)  # what probe() says of the source of 6.1.1
 
 # --- The filters. Each one adds to the planes' lists of vision_onnx filters.
 
@@ -51,7 +53,7 @@ class Frame:
     of probe(). The frames of one graph, which `split` makes, have the same `nodes`.
     """
 
-    def __init__(self, fmt, w, h, full=None, matrix=None, like=("ffmpeg", False)):
+    def __init__(self, fmt, w, h, full=None, matrix=None, like=STOCK):
         self.first = (fmt, w, h)
         self.nodes, self.count, self.full, self.matrix, self.like = [], itertools.count(1), full, matrix, like
         self._be(fmt, w, h)
@@ -260,7 +262,7 @@ def _crop(f, args, _):
 def _convolution(f, args, like):
     _planar(f, "convolution")
     o = options("convolution", args, [f"{p}{k}" for k in ("m", "rdiv", "bias", "mode") for p in range(4)])
-    border, reads_rdiv = like
+    border, reads_rdiv, _ = like
     for p, own in enumerate(f.lines):
         text = o.get(f"{p}m", "0 0 0 0 1 0 0 0 0")
         if o.get(f"{p}mode", "square") not in ("square", "0"):
@@ -383,7 +385,7 @@ def _wanted(steps, link, now):
     return out.pop()
 
 
-def filters(text, w=None, h=None, fmt=None, like=("ffmpeg", False), after=(), flags="", full=None, matrix=None):
+def filters(text, w=None, h=None, fmt=None, like=STOCK, after=(), flags="", full=None, matrix=None):
     """A filter graph's text -> the Frame it answers, for frames of w x h in the pixel format fmt.
     after: more filters [(name, arguments)]; flags: -sws_flags; full, matrix: how the frames are marked."""
     steps, end = link(text, vision_ffmpeg_filters.pads) if text and text.strip() else ([], None)
@@ -512,7 +514,7 @@ def parse_command(command):
     return got | {"after": after + ([("format", out_fmt)] if out_fmt else [])}
 
 
-def to_model(command, size=None, custom=False, like=("ffmpeg", False)):
+def to_model(command, size=None, custom=False, like=STOCK):
     """The model of a command's filters. size: (W, H), if the command does not say."""
     c = parse_command(command)
     if size and c["size"] and tuple(size) != c["size"]:
@@ -552,11 +554,17 @@ def frame_model(frame, custom=False):
         nodes += [helper.make_node("Concat", outs, ["y_planes"], axis=1), helper.make_node("Transpose", ["y_planes"], ["y"], perm=[0, 2, 3, 1])]
     graph = helper.make_graph(nodes, "ffmpeg", ends(first, "x"), ends(frame, "y"))
     model = helper.make_model(graph, opset_imports=vision_onnx.imports(), ir_version=8)
-    return (vision_onnx.define if custom else vision_onnx.lower)(model)
+    model = (vision_onnx.define if custom else vision_onnx.lower)(model)
+    # For who runs it on frames that say what they are (tools/vision-gst). The matrix is that of ISO/IEC 23091-2, or -1 like the range
+    matrix = {None: -1, "bt709": 1, "fcc": 4, "bt601": 6, "smpte240m": 7, "bt2020": 9}[frame.matrix]
+    full = -1 if frame.full is None else int(frame.full)
+    helper.set_model_props(model, {"video": f"{first.fmt} {first.w}x{first.h} {frame.fmt} {frame.w}x{frame.h} {full} {matrix}"})
+    return model
 
 
 def probe(ffmpeg="ffmpeg"):
-    """(border, whether rdiv is read) of `convolution` in this ffmpeg: builds of one version differ in both."""
+    """(border, whether rdiv is read) of `convolution` in this ffmpeg, and whether `huesaturation` with lightness=1 weighs red by rw,
+    not by gw: builds of one version differ in all three."""
     def run(row, matrix):
         x = np.tile(np.array(row, dtype=np.uint8), (8, 1))
         cmd = [ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{len(row)}x8", "-i", "-", "-vf",
@@ -566,8 +574,11 @@ def probe(ffmpeg="ffmpeg"):
     edge = run(range(20), "0m='0 0 0 0 0 1 0 0 0'")[19]
     if edge not in (18, 19):
         raise ValueError(f"{ffmpeg} has unknown edges in convolution")
+    # nothing, if it was built without the filter
+    turned = subprocess.run([ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1x1", "-i", "-", "-vf", "huesaturation=50:lightness=1:rw=.8:gw=.1:bw=.1",
+                             "-f", "rawvideo", "-"], input=bytes([200, 50, 20]), capture_output=True).stdout
     return ("ffmpeg" if edge == 19 else "reflect101",
-            int(run([100] * 20, "0m='0 0 0 0 1 1 0 0 0':0rdiv=0.25")[4]) == 50)
+            int(run([100] * 20, "0m='0 0 0 0 1 1 0 0 0':0rdiv=0.25")[4]) == 50, turned == bytes([191, 126, 17]))
 
 
 def main():
@@ -579,10 +590,13 @@ def main():
     ap.add_argument("command", nargs="+", help="the command, as one argument or after --")
     a = ap.parse_args()
     try:
-        like = probe(a.like) if a.like else ("ffmpeg", False)
+        like = probe(a.like) if a.like else STOCK
         model = to_model(a.command[0] if len(a.command) == 1 else a.command, a.size and parse_size(a.size), a.custom, like)
     except ValueError as e:
         sys.exit("vision_ffmpeg: %s" % e)
+    if a.o.endswith(".so"):
+        import vision_host
+        return vision_host.build(vision_host.render(model), a.o)
     with open(a.o, "wb") as f:
         f.write(model.SerializeToString())
 

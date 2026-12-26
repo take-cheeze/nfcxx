@@ -276,6 +276,12 @@ class Real:
         a = self.clip(0, 255)
         return Val(self.h, self.w, int(a.lo), int(a.hi), i32=self.g.op("Cast", a.name, to=TensorProto.INT32))
 
+    def round(self):
+        """lrintf of a number below 2^22, of either sign."""
+        assert -2 ** 22 < self.lo and self.hi < 2 ** 22
+        a = self + 1.5 * 2.0 ** 23 - 1.5 * 2.0 ** 23
+        return Val(self.h, self.w, round(self.lo), round(self.hi), i32=self.g.op("Cast", a.name, to=TensorProto.INT32))
+
     def nearest(self):
         """lrintf, with halves to the even neighbour, cut to 0..255: above 2^23 a float has no fraction."""
         return (self.clip(0, 255) + 2.0 ** 23 - 2.0 ** 23).byte()

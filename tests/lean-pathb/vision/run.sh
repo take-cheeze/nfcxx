@@ -6,7 +6,8 @@
 # compute with ffmpeg and with OpenCV, pixel by pixel, where those and onnxruntime are installed, and custom.py the
 # operators of the custom domains with them. ORT_INCLUDE=DIR (tools/vision-ops/build.sh) adds their kernels.
 # front.py compares the models of ffmpeg commands (scaling and pixel formats too) and of traced OpenCV functions with those programs, and the code that
-# scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime. video.py compares whole commands, with files (scripts/vision_run.py).
+# scripts/uopgen/targets/host_image.rb makes of the models with ONNX Runtime. video.py compares whole commands, with files (scripts/vision_run.py),
+# and gst.py pipelines with the GStreamer element of tools/vision-gst, where GStreamer and its headers are installed.
 #
 # Exit 77 (skip) when lean, lake, ruby, or a code generator is not available.
 set -u
@@ -29,6 +30,14 @@ if python3 -c "import onnx, onnxruntime, numpy" 2>/dev/null; then
   if [ -n "${ORT_INCLUDE:-}" ]; then
     if sh "$root/tools/vision-ops/build.sh" "$work/vision_ops.so" > "$work/log" 2>&1; then export VISION_OPS="$work/vision_ops.so"
     else tail -n 20 "$work/log"; echo "FAIL: building tools/vision-ops"; fail=1; fi
+  fi
+  if command -v gst-launch-1.0 >/dev/null && pkg-config gstreamer-video-1.0 2>/dev/null; then
+    mkdir "$work/gst"
+    if sh "$root/tools/vision-gst/build.sh" "$work/gst/libgstvisionfilter.so" > "$work/log" 2>&1; then
+      VISION_GST="$work/gst" python3 "$here/gst.py" > "$work/pipelines" 2>&1 & pids+=("$!:pipelines")
+    else tail -n 20 "$work/log"; echo "FAIL: building tools/vision-gst"; fail=1; fi
+  else
+    echo "skipped: gst (needs gst-launch-1.0 and libgstreamer-plugins-base1.0-dev)"
   fi
   python3 "$here/custom.py" > "$work/custom" 2>&1 & pids+=("$!:custom")
   python3 "$here/front.py" code > "$work/code" 2>&1 & pids+=("$!:code")

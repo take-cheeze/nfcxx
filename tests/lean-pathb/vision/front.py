@@ -134,6 +134,14 @@ WRITTEN = [(f, c) for fs, cs in (
         "drawbox=x=-5:y=ih-h-t:w=iw/2:h=0x15:t=5", "drawgrid=x=3:y=1:w=iw/3:h=ih/4:t=2:c=invert", "setrange=full,format=gbrp", "setparams=range=tv:colorspace=bt709,format=rgb24")),
     (("rgb24", "bgr24"), ("drawbox=10:12:30:20:red@0.4", "drawgrid=w=11:h=9:c=blue@.3,drawbox=c=invert:t=4", "field,il=d", "pad=80:70:5:3:teal", "extractplanes=g,avgblur")),
     (("yuv420p", "yuv422p", "yuv444p"), ("colormatrix=bt709:bt601", "colormatrix=smpte240m:bt2020", "colormatrix=bt470:fcc,format=gbrp", "colormatrix=bt601:bt709,scale=40:40,format=rgb24")),
+    (("yuv444p", "gbrp"), tuple(f"removegrain={m}:{m}:0:{m}" for m in range(1, 25)) + ("removegrain=13:15:4", "removegrain=5:14", "removegrain=13:14", "dilation,removegrain=19:4:18")),
+    (GREY, ("cas", "cas=1", "cas=0.4:planes=1", "scroll=hpos=0.3", "scroll=vpos=.77:hpos=0.5", "scroll=hpos=1:vpos=.01", "swaprect", "swaprect=20:10:3:5:30:40")),
+    (("rgb24", "bgr24"), ("swaprect=w=20:h=h:x1=0:y1=0:x2=w-20:y2=0", "huesaturation=40", "huesaturation=-100:.3:-.2:lightness=1", "huesaturation=50:lightness=1:rw=.7:gw=.2:bw=.1", "huesaturation=saturation=-1:strength=100", "huesaturation=90:.5:.1:r+c+b:20",
+                          "huesaturation=33:colors=y+g:strength=3.7:rw=.2:gw=.7:bw=.1", "selectivecolor=greens=.5 0 -.33 0:blues=0 .27", "selectivecolor=relative:whites=.1 -.9 .4 .3:neutrals=.2 .2 -.7 -.4:blacks=-1 1 0 1",
+                          "selectivecolor=reds=1 -1 .3 .2:yellows=.4 .5 .6 .7:cyans=-.1 -.2 -.3 -.4:magentas=0 0 0 1", "selectivecolor")),
+    (("gbrp", "rgb24", "bgr24"), ("colortemperature", "colortemperature=1500", "colortemperature=12000:.7:1", "colortemperature=3300:pl=.4")),
+    (YUV, ("colorize", "colorize=200:.8:.3:.6", "colorize=310:0:.7:0")),
+    (("yuv420p", "yuv422p", "yuv444p"), ("chromahold=red:.3", "chromahold=0x80a0c0:.1:.3", "chromahold=0x80a0c0:.2:.1:yuv=1")),
     (("gbrp",), ("rgbashift=rh=3:gv=-4:bh=-2", "rgbashift=5:1:-9:0:0:7:edge=wrap", "shuffleplanes=2:0:1:0"))) for f in fs for c in cs]
 # Several branches. In a graph %s is the mode, or what is under test.
 MODES = """addition grainmerge and average burn darken difference grainextract divide dodge exclusion extremity freeze glow hardlight hardmix heat lighten linearlight multiply
@@ -146,6 +154,17 @@ PAIRS = [("gray", f"split[a][b];[b]transpose[c];[a][c]blend=all_mode={m}{o}") fo
 PAIRS += [("gray", "split[a][b];[b]transpose[c];[a][c]" + c) for c in ("blend=all_mode=glow:all_opacity=0", "maskedthreshold=9", "maskedthreshold=9:1:diff", "blend=all_opacity=.77")]
 BRANCHES += [(f, "split=3[a][b][c];[b]vflip[d];[c]hflip,avgblur[e];[a][d][e]" + c) for f in ("gray", "yuv422p", "gbrp") for c in (
     "maskedmin", "maskedmax=planes=1", "maskedmerge", "hstack=3", "vstack=inputs=3", "xstack=inputs=3:layout=0_0|w0_0|0_h0:fill=blue", "xstack=inputs=3:layout=0_0|0_h0|0_h0+h1")]
+THREE = "split=3[a][b][c];[b]vflip[d];[c]hflip,avgblur[e];[a][d][e]"
+BRANCHES += [(f, THREE + c) for f in ("gray", "yuv420p", "gbrp") for c in ("xmedian", "xmedian=percentile=.9:planes=5", "mix=3", "mix=inputs=3:weights=1 -.4 2:scale=.3", "mix=3:3 1:planes=2",
+                                                                         "maskedclamp=3:9", "maskedclamp=planes=1", "limitdiff=.1:3:1", "limitdiff=reference=1:elasticity=0.5:threshold=.3")]
+BRANCHES += [(f, TWO + c) for f in ("gray", "yuv420p", "yuv440p", "yuv422p", "gbrp") for c in ("framepack=sbs", "framepack=tab", "framepack=lines", "framepack=columns", "mix", "limitdiff=.2:4", "limitdiff=.4:1.7:planes=1")]
+BRANCHES += [("rgb24", TWO + c) for c in ("mix", "mix=weights=3 1:planes=1", "mix=planes=2")]
+BRANCHES += [(f, TWO + c) for f in ("yuv444p", "gbrp") for c in ("premultiply", "unpremultiply", "premultiply=planes=2")]
+BRANCHES += [("yuv444p", "setrange=pc," + TWO + "premultiply"), ("yuv420p", "scale=out_range=full,format=yuv444p," + TWO + "unpremultiply")]
+BRANCHES += [("gray", "split=5[a][b][c][d][e];[b]vflip[f];[c]lut=val/2[g];[d]negate[h];[e]hflip[i];[a][f][g][h]" + c) for c in ("[i]xmedian=5", "[i]mix=5:weights=1 2 3", "[i]xmedian=5:percentile=0")]
+BRANCHES += [("gray", "split=4[a][b][c][d];[b]vflip[f];[c]lut=val/2[g];[d]negate[h];[a][f][g][h]xmedian=4" + c) for c in ("", ":percentile=1", ":percentile=.2")]
+PAIRS += [("gray", "split[a][b];[b]transpose[c];[a][c]" + c) for c in ("premultiply", "unpremultiply", "limitdiff=.3:2.2", "mix=weights=1 .37", "maskedthreshold=40")]
+PAIRS += [("yuv444p", "split[a][b];[b]transpose[c];[a][c]" + c) for c in ("premultiply", "unpremultiply")]
 BRANCHES += [("yuv420p", "split=4[a][b][c][d];[b]vflip[e];[c]lut=val/2[f];[d]negate[g];[a][e][f][g]" + c) for c in ("threshold", "xstack=inputs=4:grid=2x2")]
 BRANCHES += [(f"yuv{n}p", f"split[a][b];[b]crop=24:20,negate[c];[a][c]overlay={c}:format=yuv{n}") for n in (420, 422, 444) for c in ("5:7", "x=W-w-3:y=(H-h)/2", "-10:-3", "W-9:H-7", "500:0")]
 BRANCHES += [("yuv420p", c) for c in (
@@ -228,6 +247,11 @@ def random_filters(r):
         "curves": lambda: f"all='0/{x(0, 1)} {x(.1, .4)}/{x(0, 1)} {x(.5, .9)}/{x(0, 1)} 1/{x(0, 1)}':interp={r.choice(['natural', 'pchip'])}",
         "colorchannelmixer": lambda: some("rr rg rb gr gg gb br bg bb", lambda: x(-2, 2)), "colorbalance": lambda: some("rs gs bs rm gm bm rh gh bh", lambda: x(-1, 1)),
         "vibrance": lambda: f"{x(-2, 2)}:{x(-3, 3)}:{x(-3, 3)}:{x(-3, 3)}:alternate={n(0, 1)}", "colorcontrast": lambda: f"{x(-1, 1)}:{x(-1, 1)}:{x(-1, 1)}:{x(0, 1)}:{x(0, 1)}:{x(0, 1)}:{x(0, 1)}",
+        "removegrain": lambda: ":".join(str(n(0, 24)) for _ in range(3)), "cas": lambda: x(0, 1), "scroll": lambda: f"hpos={x(0, 1)}:vpos={x(0, 1)}",
+        "swaprect": lambda: f"{n(1, 40)}:{n(1, 30)}:{n(0, 60)}:{n(0, 60)}:{n(0, 60)}:{n(0, 60)}", "colortemperature": lambda: f"{n(1000, 40000)}:{x(0, 1)}:{x(0, 1)}",
+        "colorize": lambda: f"{x(0, 360)}:{x(0, 1)}:{x(0, 1)}:{x(0, 1)}", "chromahold": lambda: f"{colour()}:{x(.01, .6)}:{x(0, .5)}",
+        "huesaturation": lambda: f"{x(-180, 180)}:{x(-1, 1)}:{x(-1, 1)}:{'+'.join(r.sample('rygcbm', n(1, 6)))}:{x(0, 9)}:{x(0, 1)}:{x(0, 1)}:{x(0.1, 1)}:{n(0, 1)}",
+        "selectivecolor": lambda: r.choice(["absolute:", "relative:"]) + ":".join(k + "=" + " ".join(x(-1, 1) for _ in range(4)) for k in r.sample("reds yellows greens cyans blues magentas whites neutrals blacks".split(), n(1, 9))),
         "median": lambda: "", "hflip": lambda: "", "transpose": lambda: ""}
     for _ in range(int(os.environ.get("FILTERS", "250"))):
         fmt = r.choice(["gray", "yuv420p", "yuv422p", "yuv444p", "yuv440p", "gbrp", "gbrp", "rgb24", "bgr24"])
@@ -235,6 +259,7 @@ def random_filters(r):
         text = ",".join("=".join(filter(None, (k, make[k]()))) for k in r.choices(has, k=n(1, 3)))
         if fmt != "rgb24" and r.random() < .3:
             text = f"split[a][b];[b]{text}[c];[a][c]" + r.choice(["blend=all_mode=" + r.choice(MODES) + ":all_opacity=" + x(0, 1), "maskedthreshold=" + str(n(0, 99)), "hstack", "vstack",
+                                                                   f"mix=weights={x(-1, 2)} {x(.2, 2)}:scale={x(0, 1)}", f"limitdiff={x(0, 1)}:{x(0, 5)}", "framepack=" + r.choice(["tab", "sbs", "lines", "columns"]),
                                                                    f"overlay={place()}:{place()}:format={fmt[:-1]}"])
         yield fmt, text, "-filter_complex", "", (n(16, 90), n(16, 70))
 
@@ -254,6 +279,9 @@ def commands():
     cases += [(f, c, "-vf", after, (53, 67)) for f, c, after in SCALES]
     # an image of two rows on the way: the second thread needs all of them at once
     cases.append(("bgr24", "scale=15:-1:flags=sinc+full_chroma_int,scale=27:-1:flags=spline,format=yuv444p,scale=iw:70:flags=sinc,format=yuv420p", "-vf", "", (62, 10)))
+    # what the native code once had wrong: a row that another stage of the same row still needed, and a table read at what a table has
+    cases.append(("gray", "pixelize=9:6:max,removegrain=2", "-vf", "", (44, 32)))
+    cases.append(("yuv444p", "split[a][b];[b]chromahold=red:.3:.1[c];[a][c]blend=all_mode=phoenix:all_opacity=.4", "-filter_complex", "", (40, 30)))
     # a table of a float between 0 and 1
     cases.append(("rgb24", "colorchannelmixer=rr=1.836:rb=1.284:gr=1.662:gb=-0.688:br=-0.968:bb=1.192,colorbalance=bs=0.749:rm=-0.182:rh=-0.085,"
                   "colorlevels=bimin=0.261:romin=0.338:gimax=0.774", "-vf", "", (39, 45)))
@@ -272,8 +300,8 @@ def commands():
     def one(case):
         try:
             return case, against(case)
-        except (ValueError, subprocess.CalledProcessError) as e:
-            return case, str(e)
+        except Exception as e:  # so that one run tells of all the cases
+            return case, f"{type(e).__name__}: {e}"
 
     def against(case):
         fmt, graph, option, after, (w, h) = case
@@ -286,7 +314,7 @@ def commands():
         rng = np.random.default_rng(w * h)
         x = [rng.integers(0, 256, s, dtype=np.uint8) for s in vision_ffmpeg.Frame(fmt, w, h).shape()]
         if (h, w) == (256, 256):
-            x = [np.tile(np.arange(256, dtype=np.uint8), (256, 1))]
+            x = [np.tile(np.arange(256, dtype=np.uint8), (256, 1))] * len(x)
         if w % 2 and case in maybe:  # the greatest differences between neighbours
             x = [np.where(p < 128, 0, 255).astype(np.uint8) for p in x]
         run = subprocess.run([FFMPEG, *cmd[1:]], input=b"".join(p.tobytes() for p in x), capture_output=True)
@@ -307,7 +335,9 @@ def commands():
     for text in ("crop=10:10:n:0", "crop=100:10", "format=yuv420p|yuv444p", "scale=20:20:interl=1", "scale=20:20:eval=frame",
                  "scale=20:20:flags=fast_bilinear", "scale=20:20:flags=area+bilinear", "scale=n+20:20", "scale=20:20:in_v_chr_pos=0", "scale=0-0/0:20", "scale=20*dar:20",
                  "format=rgb24,limiter=9", "format=nv12", "scale=out_color_matrix=bt709,format=yuv444p", "format=yuv420p,scale=in_color_matrix=bt601:out_color_matrix=bt709", "negate=enable='gt(t,3)'",
-                 "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "boxblur=99", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
+                 "transpose=1:passthrough=portrait", "split[a][b];[a][b]blend=all_mode=interpolate", "sobel=delta=-1", "eq=contrast=t", "median=2", "drawbox=w=t*10", "split[a][b];[b]transpose[c];[a][c]hstack", "boxblur=99", "curves=vintage", "split[a][b];[a][b]blend=all_expr=X", "scroll=h=0.1", "swaprect=30:30:0:0:9:9", "swaprect=x1=n",
+                 "huesaturation", "split[a][b];[a][b]mix=weights=1 -1", "split[a][b];[a][b]framepack=frameseq", "split=3[a][b][c];[a][b][c]maskedclamp=300", "format=yuv422p,split[a][b];[a][b]premultiply", "removegrain=25", "format=rgb24,selectivecolor=reds=2",
+                 "pad=20:20", "split[a][b];[a][b]overlay=format=rgb", "split[a][b];[a]hflip", "[a]negate[a]", "overlay", "lut=c0=random(0)", "lut=c0=2k", "lut=c0=val+", "hflip=1", "crop=c=3",
                  "convolution=0m='1 2 1':0mode=row", "convolution=0m='-1 0 0 0 0 0 0 0 0'", "lutyuv=y=val", "lut=c0=st(0\\,1)"):
         refused(f"the filters {text}", lambda t=text: vision_ffmpeg.to_model(command("gray", 53, 67, t)))
     refused("transpose of 4:2:2", lambda: vision_ffmpeg.to_model(command("yuv422p", 53, 67, "transpose")))

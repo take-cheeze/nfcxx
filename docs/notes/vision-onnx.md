@@ -104,7 +104,7 @@ Nodes with kernels are not fused with each other. The domains are nfcxx's own: n
 `rdiv` and `bias` are floats of the node, and `rdiv` is the one in effect. `Crop` has no `nfcxx.opencv` operator: in OpenCV
 it is indexing. Nodes inside the body of an `If` or a `Loop` are refused.
 
-## From an ffmpeg command, from OpenCV code
+## From an ffmpeg command
 
     scripts/vision_ffmpeg.py -o m.onnx --size 1920x1080 'ffmpeg -i in.mp4 -vf "format=gray,lut=val*0.8,dilation" out.mp4'
 
@@ -112,20 +112,21 @@ reads a command (`vision_ffmpeg.to_model` from Python): options, filter graph wi
 last after `eval.c` and the filters after their sources; `front.py` runs the same commands with ffmpeg. The model takes the frames as they
 are decoded, a plane an input: gray, planar YUV and planar RGB, 8 bits; rgb24 and bgr24 frames are one input `[1, H, W, 3]`. Filters:
 those of the table below, and the output's `-s`, `-pix_fmt` and `-sws_flags`. What would change pixels and is not known is refused by name, options too: `enable`, a crop that moves, a
-scale to nv12. `--like FFMPEG` asks a binary how its `convolution` treats the right edge and `rdiv`, in which builds differ. The model does
+scale to nv12. `--like FFMPEG` asks a binary how its `convolution` treats the right edge and `rdiv`, and by
+which weight `huesaturation=lightness=1` counts red (the source of 6.1.1 takes that of green), in which builds differ. The model does
 not see a file's metadata: a rotation, or a mark that the frames have the full range or another matrix than BT.601 (say so in `scale`).
 
 | | filters |
 |---|---|
 | proved (`lean/Vision`) | `negate lut lutyuv lutrgb limiter hflip vflip transpose crop convolution erosion dilation` |
-| sizes and formats | `scale format noformat null copy pad fillborders setsar setdar setfield setrange setparams` |
-| windows | `boxblur avgblur unsharp median inflate deflate pixelize`, and `erosion` and `dilation` with thresholds |
+| sizes and formats | `scale format noformat null copy pad fillborders setsar setdar setfield setrange setparams scroll swaprect` |
+| windows | `boxblur avgblur unsharp cas median removegrain inflate deflate pixelize`, and `erosion` and `dilation` with thresholds |
 | edges | `sobel prewitt roberts scharr kirsch` |
-| colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance` |
+| colour | `eq hue curves colorlevels colormatrix colorchannelmixer colorbalance colorcontrast colorcorrect vibrance colortemperature colorize huesaturation selectivecolor chromahold` |
 | planes, fields, drawing | `extractplanes mergeplanes shuffleplanes swapuv chromashift rgbashift field il drawbox drawgrid` |
-| several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold threshold` |
+| several images | `split hstack vstack xstack overlay blend lut2 maskedmin maskedmax maskedmerge maskedthreshold maskedclamp threshold limitdiff mix xmedian premultiply unpremultiply framepack` |
 
-That is 68 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 23%, on 8 of its pixel
+That is 84 of the 301 video filters of ffmpeg 6.1.1 that run on the CPU (another 67 need a GPU or a device): 28%, on 8 of its pixel
 formats. Some options are refused by name. All but the first row are written in Python after ffmpeg's C and assembly (`vision_filters.py`,
 `vision_ffmpeg_filters.py`), in exact integers or in float32 with the same operations in the same order: tested, not proved. `front.py`
 compares each with ffmpeg, those of two images on all 65536 pairs of pixels, and random chains of all of them.
@@ -135,6 +136,18 @@ odd number of rows, `fillborders` whose source is a border, `colormatrix` on yuv
 image; 6.1.1 aborts). `vibrance` and `colorlevels` of 6.1.1 step through rows wrongly on several threads when they cannot work in place;
 the models are what one thread gives. Not there: what needs other frames (`tmix`, `fade` by time, deinterlacers, denoisers), `overlay` with
 alpha, recursive float filters (`gblur`), warps (`rotate`, `perspective`), `geq`, `monochrome`, tables from files (`lut3d`).
+
+Milliseconds for a 1080p frame on one thread, against the filter in stock 6.1.1 on one thread (its time less that of `null`; one run each, on a
+shared machine). Filters that ffmpeg has only in C gain most; against its hand-written SSE2 of `removegrain` the search for the closest pixel loses:
+
+| | ffmpeg | code | | ffmpeg | code |
+|---|---|---|---|---|---|
+| `cas=.5` | 38.2 | 3.2 | `removegrain=2` | 3.1 | 1.2 |
+| `colortemperature=4000`, rgb24 | 21.0 | 1.1 | `removegrain=1` | 0.7 | 0.7 |
+| `huesaturation=40:.2:.1:r+g`, rgb24 | 26.1 | 2.8 | `removegrain=10` | 1.1 | 1.7 |
+| `selectivecolor`, 3 ranges, rgb24 | 54.7 | 7.1 | `removegrain=15` | 1.0 | 2.5 |
+| `xmedian` of 3 | 56.5 | 0.4 | `scroll=hpos=.3` | 0.4 | 0.5 |
+| `chromahold=red:.3:.1` | 3.6 | 0.5 | `swaprect` | 0.6 | 0.4 |
 
 ## Decoding and encoding
 
@@ -171,9 +184,36 @@ are ONNX as they are, with the same exception: its entropy coder.
 
 A filter there is an element of the pipeline (`decodebin ! videoconvert ! filter ! x264enc ! mp4mux`), a subclass of `GstVideoFilter`: caps
 negotiation settles format and size (`transform_caps`, `set_info`), and `transform_frame(filter, in, out)`, or `transform_frame_ip`, is
-called for each frame with the planes and their strides. That is the shape of what `vision_host.py` makes: `image_new` in `set_info`,
-`image_run` in `transform_frame`, with frames of tight rows. GStreamer's own `onnxinference` is not that: it passes the picture on as it is
-and attaches the model's result as tensors (`GstTensorMeta`), for detectors. There is no element for these models yet.
+called for each frame with the planes and their strides. `visionfilter` (`tools/vision-gst`, 300 lines of C) is one that runs a compiled model:
+
+    tools/vision-gst/build.sh ~/gst/libgstvisionfilter.so        # needs libgstreamer-plugins-base1.0-dev
+    scripts/vision_ffmpeg.py -o kernel.so 'ffmpeg -s 1920x1080 -pix_fmt yuv420p -i in -vf "unsharp,scale=1280:720" out'
+    GST_PLUGIN_PATH=~/gst gst-launch-1.0 filesrc location=in.webm ! decodebin ! videoconvert ! videoscale ! \
+        visionfilter location=kernel.so ! vp8enc deadline=1 ! webmmux ! filesink location=out.webm
+
+A model is for one format and one size, so these are the element's only caps, and `videoconvert ! videoscale` before it make what it wants.
+The library says them itself (`image_video`, from the `video` property of the model). Times, frame rate and the pixels' aspect pass as they are,
+also when the filters change the aspect (`transpose`, `scale` in one direction); colorimetry passes between Y'CbCr formats, with what the
+filters make of it. `threads` share each frame. Planes whose rows have gaps are copied. Not there: yuv440p, which GStreamer does not have,
+other memory than the CPU's, filters with several inputs, a size that changes, and a conversion to RGB by the matrix that the caps name: the
+model has BT.601 unless the filters say another (`scale=in_color_matrix=bt709`), and HD video is mostly BT.709.
+
+`gst.py` compares 12 pipelines, one for each kind of format and also of sizes with gaps, with the models in ONNX Runtime, the times, and what is
+refused. Milliseconds a frame, 1080p I420, one picture again and again (`imagefreeze`), one run; GStreamer 1.24.2's elements do like work, not
+the same pixels:
+
+| | 1 thread | 4 threads | GStreamer's element | 1 thread | 4 threads |
+|---|---|---|---|---|---|
+| `hflip` | 0.27 | 0.08 | `videoflip` | 1.11 | |
+| `hue=h=30:s=1.4` | 0.44 | 0.19 | `videobalance` | 1.10 | |
+| `scale=1280:720:flags=bilinear` | 0.59 | 0.22 | `videoscale` | 1.42 | 1.04 |
+| `format=rgb24` | 0.67 | 0.28 | `videoconvert` | 2.28 | 1.06 |
+| `boxblur=2,removegrain=2,hue=s=1.3` | 3.67 | 1.53 | | | |
+
+GStreamer's own `onnxinference` is another thing: it passes the picture on as it is and attaches the model's result as tensors
+(`GstTensorMeta`), for detectors.
+
+## From OpenCV code
 
 `scripts/vision_cv.py` has OpenCV's functions on images that record what is done with them:
 
@@ -220,8 +260,8 @@ Two ffmpegs, stock 6.1.1 and Ubuntu's, agreed with the models and with the nativ
 ## Not there
 
 More than 8 bits, alpha, semi-planar formats (nv12), float kernels (`gblur`,
-`filter2D` with a divisor that is no power of two), OpenCV's `medianBlur`, borders of a constant colour, and a filter of ffmpeg or
-an element of GStreamer that runs the graph.
+`filter2D` with a divisor that is no power of two), OpenCV's `medianBlur`, borders of a constant colour, and a filter of ffmpeg that
+runs the graph.
 
 nfcxx's Lean frontend lowers `List.toArray` as a structure, and the first use of the array ends the program ("array
 operation on a non-Array value"). `Fuse.lean` builds its array by pushes (`arrayOf`).

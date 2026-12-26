@@ -30,7 +30,8 @@ module UopGen
       end
 
       def leaves(kind, out = [])
-        op == kind ? out << self : args.each { |a| a.leaves(kind, out) }
+        args.each { |a| a.leaves(kind, out) } # a table may be read at what another has
+        out << self if op == kind
         out
       end
 
@@ -969,6 +970,11 @@ module UopGen
 
                 at[p] += 1
               end
+            end
+            # now that all is made: the rows of one may have needed more of another, whose first row is still to be read
+            Plan.needs(s).each do |p, lo, _|
+              next if p.full || lo[y].nil?
+
               lag[p] = [lag[p], at[p] - lo[y]].max
               return p if lag[p] > MAX_RING
             end
@@ -1089,12 +1095,26 @@ module UopGen
         @c << "  else { const int e = y < #{a} ? y : y - #{b - a}; #{names.map { |v| "#{v} = #{v}t[e];" }.join(" ")} }"
       end
 
+      # The rows ys of p, and those between them, in their order
+      def make(p, ys)
+        @c << "  { int lo = #{ys[0]}, hi = #{ys[0]};#{ys[1..].map { |v| " if (#{v} < lo) lo = #{v}; if (#{v} > hi) hi = #{v};" }.join}"
+        @c << "    if (c->n#{p.id} < lo) c->n#{p.id} = lo;"
+        @c << "    for (; c->n#{p.id} <= hi; c->n#{p.id}++) row#{p.id}(c, c->n#{p.id}, #{row(p, "c->n#{p.id}")}); }"
+      end
+
       # The rows of the images one above the other, or next to each other
       def joined(s)
         @c << "// #{s.h} x #{s.w} #{s.type}#{s.full ? "" : ", #{s.ring} rows kept"}"
         @c << "static void row#{s.id}(C *c, int y, #{s.type} *restrict d) {"
         raise Error, "images of different types in one" unless (s.stack || s.beside).map(&:type).uniq == [s.type]
 
+        # what several of them read, from the first row that any of them needs: where a thread starts, the others are not there yet
+        both = s.beside ? Plan.needs(s).select { |p, *| !p.full && s.beside.count { |x| Plan.needs(x).any? { |q, *| q.equal?(p) } } > 1 } : []
+        unless both.empty?
+          lists = both.flat_map { |_, lo, hi| [lo, hi] }.uniq
+          rows(s, lists, lists.each_index.map { |i| "y#{i}" })
+          both.each { |p, lo, hi| make(p, [lo, hi].map { |l| "y#{lists.index(l)}" }.uniq) }
+        end
         left = 0
         s.beside&.each_with_index do |x, i|
           @c << "  row#{s.id}_#{i}(c, y, d#{" + #{left}" if left.positive?});"
@@ -1137,12 +1157,7 @@ module UopGen
           @c << "  const #{number(k)} k#{i} = w#{i}[y];" if k.axis == 2
         end
         Plan.needs(s).each do |p, *|
-          next if p.full
-
-          ys = loads.select { |l| l.arg.stage == p }.map { |l| "y#{lists.index(l.arg.rows)}" }.uniq
-          @c << "  { int lo = #{ys[0]}, hi = #{ys[0]};#{ys[1..].map { |v| " if (#{v} < lo) lo = #{v}; if (#{v} > hi) hi = #{v};" }.join}"
-          @c << "    if (c->n#{p.id} < lo) c->n#{p.id} = lo;"
-          @c << "    for (; c->n#{p.id} <= hi; c->n#{p.id}++) row#{p.id}(c, c->n#{p.id}, #{row(p, "c->n#{p.id}")}); }"
+          make(p, loads.select { |l| l.arg.stage == p }.map { |l| "y#{lists.index(l.arg.rows)}" }.uniq) unless p.full
         end
         ptr = loads.map { |l| [l.arg.stage, lists.index(l.arg.rows)] }.uniq
         ptr.each_with_index { |(p, y), i| body << "  const #{p.type} *restrict p#{i} = #{row(p, "y#{y}")};" }

@@ -79,8 +79,8 @@ time; that of `cvtColor` varied between processes (planes in place of packed pix
 
 The model is proved to be the filter; this code is not proved to be the model. The rescalings are checked on every sum when the code is
 made, and `front.py` compares pixels with ONNX Runtime: the filters of `check.py` and random chains, compiled for the
-machine, for AVX2, and for plain x86-64 with the undefined-behaviour sanitizer, on 1 to 5 threads. The random chains found two mistakes that
-the plain filters did not.
+machine, for AVX2, and for plain x86-64 with the undefined-behaviour sanitizer, on 1 to 5 threads. The random chains found five mistakes that
+the plain filters did not, most of them in which rows are kept.
 
 Not there: other targets (Hexagon's HVX would suit the same plan), vectors other than what gcc makes of the loops, an ONNX Runtime
 kernel that holds such code, sizes at run time.
