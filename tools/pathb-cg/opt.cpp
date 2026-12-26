@@ -530,6 +530,11 @@ struct Opt {
         if (k == 0) return f.number(0);
         uint64_t m = i.cls == W ? 0xffffffffull : ~0ull;
         if ((bits(i.a) & m & ~(uint64_t)k) == 0) return width(i, i.a);
+        // (x & c1) & c2
+        if (Ins *d = def(i.a); d && d->op == And && d->cls == i.cls && d->a > 0 && f.isnum(d->b)) {
+          i.a = d->a;
+          i.b = f.number(trunc(k & f.num(d->b), i.cls));
+        }
         return 0;
       }
       case Or: case Xor:
@@ -588,6 +593,14 @@ struct Opt {
         if (i.cc == CcBE && k == 0) i.cc = CcE;
         if (i.cc == CcB && k == 1) i.cc = CcE, i.b = f.number(k = 0);
         if (i.cc == CcAE && k == 1) i.cc = CcNE, i.b = f.number(k = 0);
+        // the one bit that a value may have (x & 8 == 8): against 0, which needs no constant and is a test of x
+        if (i.cc == CcE || i.cc == CcNE) {
+          uint64_t m = i.acls == W ? 0xffffffffull : ~0ull, bit = (uint64_t)k & m;
+          if (bit && !(bit & (bit - 1)) && (bits(i.a) & m & ~bit) == 0) {
+            i.cc = i.cc == CcE ? CcNE : CcE;
+            i.b = f.number(k = 0);
+          }
+        }
         // an extended value against a constant that the narrow one can have
         if (Ins *d = def(i.a); d && d->op == Ext && d->size == 4 && i.acls == L && d->a > 0) {
           bool eq = i.cc == CcE || i.cc == CcNE, sg = i.cc >= CcL && i.cc <= CcG;
