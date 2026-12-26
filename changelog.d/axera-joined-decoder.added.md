@@ -1,0 +1,1 @@
+- `tools/axera/program_gen.py`: linear layers, norms, SiLU, rotary position, mask and key/value cache as operations of a joined AX650 / AX8850 program, with two new programs: an MLP block (as fast as Pulsar2's at the size of PLaMo 3) and the attention half of a decoder layer. The cache can be passed as 16-bit codes, which makes attention about a quarter faster on three cores.

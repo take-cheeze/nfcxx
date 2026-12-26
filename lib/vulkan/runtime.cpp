@@ -8,6 +8,7 @@
 //   NFCXX_VK_DEVICE=N or NAME   the device by its index or a part of its name (default: the first one that can run the kernels)
 //   NFCXX_VK_PROFILE=1          the time of each kernel on the device, printed at the end
 //   NFCXX_VK_VALIDATE=1         the validation layer
+//   NFCXX_VK_DOT2=0             no VK_VALVE_shader_mixed_float_dot_product
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 #include <algorithm>
@@ -137,15 +138,19 @@ struct Ctx {
   }
 
   // What GLSL cannot say. A GLSL fma may be a product and a sum, and Mesa makes it that; OpFmaKHR (VK_KHR_shader_fma) may not. A
-  // conversion to a half and back may be left out unless the conversion is decorated as an exact operation.
-  static std::vector<uint32_t> exact(const std::vector<uint32_t> &w, bool fma) {
+  // conversion to a half and back may be left out unless the conversion is decorated as an exact operation. The tensor cores' product
+  // is written with the dot product of VK_VALVE_shader_mixed_float_dot_product (AMD's v_dot2_f32_f16), and without it in floats.
+  static std::vector<uint32_t> exact(const std::vector<uint32_t> &w, bool fma, bool dot2) {
     std::vector<uint32_t> o(w.begin(), w.begin() + 5), halves;
     uint32_t half = 0;
     std::set<uint32_t> small;
+    uint32_t bound = w[3], single = 0, pair = 0;   // the types float and vec2
     for (size_t i = 5; i < w.size(); i += std::max(1u, w[i] >> 16)) {
       const uint32_t op = w[i] & 0xffff;
       if (op == 22 && w[i + 2] == 16) half = w[i + 1], small.insert(half);
       if (op == 23 && small.count(w[i + 2])) small.insert(w[i + 1]);
+      if (op == 22 && w[i + 2] == 32) single = w[i + 1];
+      if (op == 23 && w[i + 2] == single && w[i + 3] == 2) pair = w[i + 1];
       if (op == 115 && small.count(w[i + 1])) halves.push_back(w[i + 2]);
     }
     int at = 0;
@@ -163,9 +168,18 @@ struct Ctx {
         for (uint32_t id : halves) o.insert(o.end(), {3u << 16 | 71, id, 42});   // NoContraction
       }
       if (fma && op == 12 && n == 8 && w[i + 4] == 50) o.insert(o.end(), {6u << 16 | 4427, w[i + 1], w[i + 2], w[i + 5], w[i + 6], w[i + 7]});
+      else if (!dot2 && !pair && op == 22 && w[i + 2] == 32) o.insert(o.end(), {w[i], w[i + 1], w[i + 2], 4u << 16 | 23, pair = bound++, single, 2});
+      else if (!dot2 && op == 17 && w[i + 1] == 6912) {}   // (the extension's capability and name)
+      else if (!dot2 && op == 10 && std::strcmp(reinterpret_cast<const char *>(&w[i + 1]), "SPV_VALVE_mixed_float_dot_product") == 0) {}
+      else if (!dot2 && op == 6916) {   // OpFDot2MixAcc32VALVE type, id, a, b, c: the halves as floats, their dot product, plus c
+        const uint32_t a = bound++, b = bound++, d = bound++;
+        o.insert(o.end(), {4u << 16 | 115, pair, a, w[i + 3], 4u << 16 | 115, pair, b, w[i + 4], 5u << 16 | 148, w[i + 1], d, a, b,
+                           5u << 16 | 129, w[i + 1], w[i + 2], d, w[i + 5]});
+      }
       else o.insert(o.end(), w.begin() + static_cast<long>(i), w.begin() + static_cast<long>(i + n));
       i += n;
     }
+    o[3] = bound;
     return o;
   }
 
@@ -193,7 +207,7 @@ struct Ctx {
   };
   static constexpr const char *kExtensions[] = {"VK_EXT_shader_atomic_float", "VK_KHR_workgroup_memory_explicit_layout",
                                                 "VK_KHR_shader_maximal_reconvergence"};
-  bool fma = false;
+  bool fma = false, dot2 = false;
   static bool has(VkPhysicalDevice p, const char *name) {
     uint32_t n = 0;
     vkEnumerateDeviceExtensionProperties(p, nullptr, &n, nullptr);
@@ -286,6 +300,15 @@ struct Ctx {
     dc.queueCreateInfoCount = 1;
     dc.pQueueCreateInfos = &qc;
     std::vector<const char *> ext(std::begin(kExtensions), std::end(kExtensions));
+    // (VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE, newer than most headers)
+    struct { VkStructureType sType; void *pNext; VkBool32 half, half_to_half, bf16, fp8; } df{static_cast<VkStructureType>(1000673000), nullptr, 0, 0, 0, 0};
+    const char *use = std::getenv("NFCXX_VK_DOT2");
+    if (has(phys, "VK_VALVE_shader_mixed_float_dot_product") && !(use && *use == '0')) {
+      VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &df, {}};
+      vkGetPhysicalDeviceFeatures2(phys, &q);
+      dot2 = df.half;
+      if (dot2) { df = {df.sType, const_cast<void *>(dc.pNext), VK_TRUE, 0, 0, 0}; dc.pNext = &df; ext.push_back("VK_VALVE_shader_mixed_float_dot_product"); }
+    }
 #ifdef VK_KHR_shader_fma
     VkPhysicalDeviceShaderFmaFeaturesKHR ff{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
     if (has(phys, "VK_KHR_shader_fma")) {
@@ -908,7 +931,7 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
       std::vector<uint32_t> words(size / 4);
       std::memcpy(words.data(), code + off, size);
       k->subgroups = Ctx::uses_subgroups(words);
-      words = Ctx::exact(words, c->fma);
+      words = Ctx::exact(words, c->fma, c->dot2);
       VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, words.size() * 4, words.data()};
       if (!c->ok(vkCreateShaderModule(c->dev, &mi, nullptr, &k->module), "vkCreateShaderModule")) return fail(cudaErrorInvalidKernelImage);
       k->lib = lib.get();

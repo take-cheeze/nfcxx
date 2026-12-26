@@ -21,6 +21,11 @@ How the model of CUDA maps:
 - Arguments are push constants, or a buffer when they are longer than the push constants allow. A by-value aggregate in the buffer that
   the kernel only reads is read there. A copy for each thread cost more than the kernel's work: InstantGS's `gatherGaussiansCUDA` went
   from 693 ms to 51 ms in a training. Push constants keep the copy, as Vulkan lets them be indexed only by a value all threads share.
+- A tensor-core product (`mma.sync`) is dot products of pairs of halves with words from other lanes. The shader has the instruction of
+  `VK_VALVE_shader_mixed_float_dot_product` for them (`v_dot2_f32_f16` on AMD, two products at once).
+  Where the driver does not have it, the runtime writes it out in floats when it loads the shader (`Ctx::exact`). The rounding is the
+  driver's own: on the Radeon a sum of products of whole numbers below 16 is up to 5e-5 off, where the floats are exact. InstantGS's
+  render kernels take 17% less time with it, and a training 3.4 s instead of 3.6 s, with the same quality.
 - Everything goes to one queue in order. The nodes of a graph that do not depend on each other have no barrier between them.
 - A kernel is known by its `cudaKernel_t` and by the address of its host function, so files of another compiler can launch it.
 
@@ -39,6 +44,7 @@ How the model of CUDA maps:
 | `NFCXX_VK_TRACE=2` | tells of a launch that is not done for 5 s; it does not wait, so the timing stays close to the usual one |
 | `NFCXX_VK_VALIDATE=1` | the Khronos validation layer |
 | `NFCXX_VK_ANY_SUBGROUP=1` | takes a device without subgroups of 32 too, such as Mesa's CPU device (lavapipe). A kernel with warp operations is refused there; the others give the right results |
+| `NFCXX_VK_DOT2=0` | the tensor cores' product without `VK_VALVE_shader_mixed_float_dot_product` |
 
 With either trace the calls that fail, the launches that are refused and the pipelines that take over 100 ms to compile are told too. The
 validation layer checks every device pointer with these settings (`VK_LAYER_SETTINGS_PATH` names the file):

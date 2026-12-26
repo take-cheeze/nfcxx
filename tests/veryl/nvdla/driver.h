@@ -73,6 +73,7 @@ struct Plan {
     // With wait 0: a run that loads weights waits as with 1, so these and the operands need no half of their memories, and a part of the
     // kernels may fill them. The runs behind it in the part load only their input, beside the one before.
     bool weights_wait = false;
+    long cost = 0; // the estimate, in cycles
 };
 
 // The quickest, by an estimate: of the copies a word takes 9/8 of a cycle to load or store, as measured (the SDRAM's rows and
@@ -125,12 +126,37 @@ inline Plan plan(const Layer &l) {
                               : overlap   ? once + groups * ((compute > both ? compute : both) + others * longer) + load + store
                               : mode == 2 ? groups * (load + longer + others * longer) + store
                                           : loads + stores + computing + runs * 100;
-            if (best.kernels == 0 || cost < least) best.kernels = k, best.lines = lines, best.wait = overlap ? 0 : mode - 1, best.half_feature = half, best.weights_wait = apart, least = cost;
+            if (best.kernels == 0 || cost < least) best.kernels = k, best.lines = lines, best.wait = overlap ? 0 : mode - 1, best.half_feature = half, best.weights_wait = apart, best.cost = least = cost;
             if (lines == 1 || (before && cost >= before)) break;
             before = cost;
         }
     }
     return best;
+}
+
+// Two layers in turns, for each 8 channels between them: a is of 1x1, and b depthwise on its output, which goes from the module straight into the
+// input's memory and never to the SDRAM. b's strips of `lines` lines overlap, and a computes the lines that two of them need twice.
+struct Pair {
+    int lines = 0; // of b's output at a time; 0: these two cannot be a pair
+    long cost = 0; // as Plan's
+};
+inline Pair pair(const Layer &a, const Layer &b) {
+    Pair p;
+    if (KERNELS != 4 || a.depthwise || a.image || a.kw != 1 || a.kh != 1 || a.sx != 1 || a.sy != 1 || a.left || a.right || a.top || a.bottom) return p;
+    if (!b.depthwise || b.sum || b.pool || b.image || b.c != a.k || b.w != a.w || b.h != a.h) return p;
+    const int weights = 8 * (a.kernel_bytes() + b.kernel_bytes()); // of 8 channels
+    if (weights * 4 > WEIGHTS) return p; // prepare_pair() has those of up to 3 in the memory, and may begin behind another layer's
+    const int ow = b.ow(), oh = b.oh(), in_lines = FEATURES / 8 / (a.w * (a.surfaces() + 1)); // of a's input and 8 channels of its output
+    p.lines = b.h <= in_lines ? oh : in_lines < b.kh ? 0 : (in_lines - b.kh) / b.sy + 1;
+    if (p.lines > OUTS / 2 / (ow * 8)) p.lines = OUTS / 2 / (ow * 8);
+    if (p.lines <= 0) return p.lines = 0, p;
+    const long groups = (a.k + 7) / 8, strips = (oh + p.lines - 1) / p.lines, again = (strips - 1) * (b.kh > b.sy ? b.kh - b.sy : 0);
+    const bool resident = groups * weights <= WEIGHTS;
+    const long steps = (a.h + again) * a.w * a.taps() * (a.kernels() / a.at_once()) + (long)oh * b.sums() * b.taps() * (b.kernels() / b.at_once());
+    const long words = (a.h + again) * a.line_bytes(8) / 4 + (resident ? 1 : strips) * groups * weights / 4 + groups * strips * 16 + groups * 2 * ow * oh;
+    const long computing = steps + groups * strips * 60, copying = words * 9 / 8 + groups * strips * 100; // a run's 30 and 50
+    p.cost = computing > copying ? computing : copying;
+    return p;
 }
 
 #ifndef EXPECTED // the host has no registers
@@ -153,7 +179,12 @@ struct Ran {
     X(dma_operand_base, DMA_OPERAND_BASE) X(dma_operand_load, DMA_OPERAND_LOAD) X(dma_out_base, DMA_OUT_BASE) \
     X(dma_out_store, DMA_OUT_STORE) X(dma_out_more, DMA_OUT_MORE) X(dma_out_stride, DMA_OUT_STRIDE) \
     X(dma_feature_at, DMA_FEATURE_AT) X(dma_weight_at, DMA_WEIGHT_AT) X(dma_operand_at, DMA_OPERAND_AT) X(dma_out_at, DMA_OUT_AT) \
-    X(dma_wait, DMA_WAIT)
+    X(dma_wait, DMA_WAIT) CONV_INTO(X)
+#if KERNELS == 4
+#define CONV_INTO(X) X(dma_out_into, DMA_OUT_INTO)
+#else
+#define CONV_INTO(X)
+#endif
 struct Run {
 #define FIELD(R, _) uint32_t R;
     CONV_REGISTERS(FIELD)
@@ -185,7 +216,7 @@ inline void execute(const Run &r, Ran &ran) {
 struct Write {
     uint32_t address, value;
 };
-static_assert(sizeof(Run) == 48 * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
+static_assert(sizeof(Run) == (KERNELS == 4 ? 49 : 48) * 4 && CSR_CONV_DMA_OUT_STRIDE_SIZE == 1);
 // Writes to `to` what `r` changes after `before`, or all of it if there is none, and `always`, the address of a register, or 0. Returns how many.
 inline int record(const Run *before, const Run &r, Write *to, uint32_t always) {
     const uint32_t *const now = (const uint32_t *)&r, *const then = (const uint32_t *)before;
@@ -229,6 +260,34 @@ struct Chain {
     Blocks last = {}, before_last = {};
 };
 
+// Puts run r, which loads `in`, behind those of `chain`, with `next` for what it has of the module's memories and stores: it waits longer if it has to.
+inline void link(Chain &chain, Chain &next, const Chain::Blocks &in, bool first, Run &r) {
+    if (chain.any) {
+        if (first) r.dma_wait = next.out.meets(chain.out, OUTS) ? 2 : next.feature.meets(chain.feature, FEATURES) ||
+            (r.dma_weight_load && next.weight.meets(chain.weight, WEIGHTS)) || (r.dma_operand_load && next.operand.meets(chain.operand, OPERANDS * 2)) ? 1 : 0;
+        // With wait 0 the last two runs may not be stored yet, with 1 the last.
+        if (r.dma_wait < 2 && in.meets(chain.last)) r.dma_wait = 2;
+        if (r.dma_wait < 1 && in.meets(chain.before_last)) r.dma_wait = 1;
+    }
+    next.any = true, next.before_last = chain.last;
+    next.last = {r.dma_out_base, r.dma_out_store, r.dma_out_more, r.dma_out_stride};
+    chain = next;
+}
+
+// The registers that are the same for all runs of a layer.
+inline Run whole(const Layer &l) {
+    const int line = l.line();
+    Run r = {};
+    r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.slide() ? 1 : l.sx, r.arg_sy = l.sy;
+    r.arg_left = l.image ? 1 - l.kw : l.left; // an image's first atom is the one that ends with the kernel's last column
+    r.arg_ow = l.sums(), r.arg_slide = l.slide() ? l.sx : 0, r.arg_pad = l.pad, r.arg_clip = l.clip, r.arg_bias_shift = l.bias_shift, r.arg_shift = l.shift, r.arg_relu = l.relu;
+    r.arg_depthwise = l.depthwise, r.arg_max = l.max, r.arg_step_row = line * l.sy, r.arg_wide = l.wide();
+    r.dma_feature_more = l.image ? 0 : l.atoms() - 1, r.dma_feature_stride = l.w * l.h * 8;
+    r.dma_feature_line = l.left * l.c | (l.left + l.w) * l.c << 10 | line * l.c << 20;
+    r.dma_out_stride = l.ow() * l.oh() * 8;
+    return r;
+}
+
 // Calls to(run) for each run of the layer, in order. Runs may be kept and executed again, for other data at the same addresses.
 // With `kept` the weights are in the module's memory from row weight_row on, after `load` bytes from weight went to its start
 // (those of all layers, with the first; 0 for none).
@@ -240,14 +299,7 @@ template <typename To>
 void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out, To to_run,
              bool kept = false, int weight_row = 0, int load = 0, const int8_t *other = nullptr, Chain *chain = nullptr) {
     const int ow = l.ow(), oh = l.oh(), kernels = l.kernels(), line = l.line();
-    Run r = {};
-    r.arg_w = r.arg_line = line, r.arg_atoms = l.atoms(), r.arg_kw = l.columns(), r.arg_kh = l.kh, r.arg_sx = l.slide() ? 1 : l.sx, r.arg_sy = l.sy;
-    r.arg_left = l.image ? 1 - l.kw : l.left; // an image's first atom is the one that ends with the kernel's last column
-    r.arg_ow = l.sums(), r.arg_slide = l.slide() ? l.sx : 0, r.arg_pad = l.pad, r.arg_clip = l.clip, r.arg_bias_shift = l.bias_shift, r.arg_shift = l.shift, r.arg_relu = l.relu;
-    r.arg_depthwise = l.depthwise, r.arg_max = l.max, r.arg_step_row = line * l.sy, r.arg_wide = l.wide();
-    r.dma_feature_more = l.image ? 0 : l.atoms() - 1, r.dma_feature_stride = l.w * l.h * 8;
-    r.dma_feature_line = l.left * l.c | (l.left + l.w) * l.c << 10 | line * l.c << 20;
-    r.dma_out_stride = ow * oh * 8;
+    Run r = whole(l);
     // Of the two loops the one over the kernels is outside, and each part's weights are copied once, or if all of them fit at once, it is inside,
     // and the input is copied once.
     const bool resident = kept || l.weights_fit(), by_strip = resident && !l.depthwise;
@@ -323,20 +375,88 @@ void prepare(const Layer &l, const Plan &p, const int8_t *feature, const int8_t 
             if (r.dma_operand_load) next.operand = {(int)r.dma_operand_at * 4, (int)r.dma_operand_load};
             next.out = {(int)r.dma_out_at * 4, (int)(r.dma_out_store * (r.dma_out_more + 1))};
             const Chain::Blocks in = {r.dma_feature_base, r.dma_feature_load, r.dma_feature_more, r.dma_feature_stride};
-            if (chain->any) {
-                if (i == 0) r.dma_wait = next.out.meets(chain->out, OUTS) ? 2 : next.feature.meets(chain->feature, FEATURES) ||
-                    (r.dma_weight_load && next.weight.meets(chain->weight, WEIGHTS)) || (r.dma_operand_load && next.operand.meets(chain->operand, OPERANDS * 2)) ? 1 : 0;
-                // With wait 0 the last two runs may not be stored yet, with 1 the last.
-                if (r.dma_wait < 2 && in.meets(chain->last)) r.dma_wait = 2;
-                if (r.dma_wait < 1 && in.meets(chain->before_last)) r.dma_wait = 1;
-            }
-            next.any = true, next.before_last = chain->last;
-            next.last = {r.dma_out_base, r.dma_out_store, r.dma_out_more, r.dma_out_stride};
-            *chain = next;
+            link(*chain, next, in, i == 0, r);
         }
         to_run(r);
     }
 }
+
+#if KERNELS == 4
+// As prepare(), for a pair of layers. b's output may not be where a's input is, unless all of that is loaded at once.
+template <typename To>
+void prepare_pair(const Layer &a, const Layer &b, const Pair &p, const int8_t *feature, const int8_t *weight_a, const int16_t *operand_a,
+                  const int8_t *weight_b, const int16_t *operand_b, int8_t *out, To to_run, Chain *chain = nullptr) {
+    Chain own;
+    if (!chain) chain = &own;
+    const Run runs[2] = {whole(a), whole(b)};
+    const int ow = b.ow(), oh = b.oh(), groups = (a.k + 7) / 8, strips = (oh + p.lines - 1) / p.lines;
+    const int8_t *const weight_of[2] = {weight_a, weight_b};
+    // The weights' memory has places for those of `room` groups of 8 kernels of a, and behind them of b, which the groups take in turn. If that
+    // is all of them, they are loaded once. a's runs are long and b's short, and a's weights many: so but for the first two runs, each loads what the
+    // run after the next needs, a's runs b's weights and b's runs a's. The first two also load their own.
+    const int sizes[2] = {8 * a.kernel_bytes(), 8 * b.kernel_bytes()}, room = WEIGHTS / (sizes[0] + sizes[1]), uses = groups <= room ? groups : groups * strips;
+    int turn = 0; // of the groups' weights: the first ones' are where the layer before has none, if there is such a place
+    for (int i = 0; i + 1 < room && chain->any; i++)
+        if (!Chain::Span{i * sizes[0], 2 * sizes[0]}.meets(chain->weight, WEIGHTS)) { turn = i; break; }
+    const int first_turn = turn;
+    // Places: a's input and its output behind it, in atoms, around the end, behind what the run before reads.
+    int free = (chain->feature.at + chain->feature.size + 7) / 8;
+    int slot = (chain->operand.at + chain->operand.size + 31) / 32, out_half = chain->out.at < OUTS / 2;
+    for (int strip = 0; strip < strips; strip++) {
+        const int y = strip * p.lines, lines = oh - y < p.lines ? oh - y : p.lines;
+        int from = y * b.sy - b.top, to = from + (lines - 1) * b.sy + b.kh, top = 0; // the lines between the layers
+        if (from < 0) top = -from, from = 0;
+        if (to > b.h) to = b.h;
+        const int atoms = (to - from) * a.w, input = free & (FEATURES / 8 - 1), between = (input + atoms * a.atoms()) & (FEATURES / 8 - 1);
+        free = between + atoms;
+        for (int group = 0; group < groups; group++) for (int second = 0; second < 2; second++) {
+            const Layer &l = second ? b : a;
+            const auto in_group = [&](const Layer &l, int group) { return l.kernels() - group * 8 < 8 ? l.kernels() - group * 8 : 8; };
+            const auto place = [&](int second, int use) { return (second ? room * sizes[0] : 0) + (first_turn + use) % room * sizes[second]; }; // bytes
+            const int k = group * 8, count = in_group(l, group), use = strip * groups + group;
+            Run r = runs[second];
+            Chain next = *chain;
+            r.arg_kernels = count, r.arg_h = to - from, r.arg_surface = atoms;
+            r.arg_weight_row = place(second, groups <= room ? group : use) / ROW, r.dma_weight_load = 0;
+            next.weight = {place(second, groups <= room ? group : use), sizes[second]};
+            if (use + 1 < uses || use == 0) { // of group use + 1 the other layer's weights, but the first two runs their own, also those of group 0
+                const int of = use == 0 ? second : !second, from_use = use == 0 ? 0 : use + 1;
+                const Layer &m = of ? b : a;
+                r.dma_weight_base = (uint32_t)(weight_of[of] + from_use % groups * sizes[of]), r.dma_weight_at = place(of, from_use) / 4;
+                r.dma_weight_load = in_group(m, from_use % groups) * m.kernel_bytes() + (use == 0 && groups > 1 ? in_group(m, 1) * m.kernel_bytes() : 0);
+            }
+            slot %= OPERANDS / 16;
+            r.arg_first_kernel = r.dma_operand_at = slot * 8, r.dma_operand_base = (uint32_t)((second ? operand_b : operand_a) + k * 2), r.dma_operand_load = count * 4;
+            next.operand = {slot * 32, count * 4}, slot++;
+            r.dma_feature_base = (uint32_t)(feature + from * a.w * 8), r.dma_feature_at = input * 2;
+            r.dma_feature_load = second || group > 0 ? 0 : atoms * 8;
+            if (second) {
+                r.arg_top = top, r.arg_corner = between - top * b.w - b.left, r.arg_oh = lines, r.arg_out_surface = ow * lines, r.dma_feature_more = 0;
+                r.dma_out_at = out_half * (OUTS / 8), r.arg_first_out = out_half * (OUTS / 2);
+                r.dma_out_base = (uint32_t)(out + (k * oh + y * 8) * ow), r.dma_out_store = ow * lines * 8, r.dma_out_more = 0;
+                next.feature = {between * 8, atoms * 8}, next.out = {out_half * (OUTS / 2), ow * lines * 8}, out_half ^= 1;
+            } else {
+                r.arg_corner = input, r.arg_oh = to - from, r.arg_out_surface = atoms, r.dma_out_into = between * 2 << 1 | 1;
+                r.dma_out_base = (uint32_t)out;
+                next.feature = {input * 8, atoms * a.atoms() * 8}, next.out = {0, 0}; // it stores nothing
+            }
+            const bool first = strip == 0 && group == 0 && !second;
+            r.dma_wait = first ? 2 : 0;
+            if (first) next.weight.size = r.dma_weight_load;
+            link(*chain, next, {r.dma_feature_base, r.dma_feature_load, r.dma_feature_more, r.dma_feature_stride}, first, r);
+            to_run(r);
+        }
+    }
+}
+
+inline Ran run_pair(const Layer &a, const Layer &b, const Pair &p, const int8_t *feature, const int8_t *weight_a, const int16_t *operand_a,
+                    const int8_t *weight_b, const int16_t *operand_b, int8_t *out) {
+    Ran ran;
+    prepare_pair(a, b, p, feature, weight_a, operand_a, weight_b, operand_b, out, [&](const Run &r) { execute(r, ran); });
+    finish(ran);
+    return ran;
+}
+#endif
 
 inline Ran run_layer(const Layer &l, const Plan &p, const int8_t *feature, const int8_t *weight, const int16_t *operand, int8_t *out,
                      const int8_t *other = nullptr) {

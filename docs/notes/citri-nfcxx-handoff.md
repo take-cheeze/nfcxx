@@ -2,10 +2,27 @@
 
 `tools/citri-nfcxx` runs the dense Qwen3 models under [citri](https://github.com/kazuho/citri)'s server and chat UI, with kernels that
 nfcxx compiles from CUDA source to SPIR-V. How it works and how to run it is in [its README](../../tools/citri-nfcxx/README.md), the Vulkan
-path in [cuda-vulkan.md](cuda-vulkan.md). This note is the state on 2026-12-26 and what to do next.
+path in [cuda-vulkan.md](cuda-vulkan.md). This note is the state on 2026-12-27 and what to do next.
 
-**It has not run on a GPU.** All results are from Mesa's CPU device (lavapipe) in a container. The first step needs the Radeon 8060S or the
-RTX 5050.
+**It runs on the RTX 5050** (2026-12-27, driver 620.70): the tests pass there. It has not run on the Radeon 8060S yet; all other results are from
+Mesa's CPU device (lavapipe) in a container.
+
+## On the RTX 5050
+
+`bench.rb`, 4 / 8 bits, a prompt of 512 tokens and 64 decoded, tokens/s, the lowest and the highest of three runs:
+
+| Model | prefill, batch 32 | prefill, batch 128 | decode |
+| --- | --- | --- | --- |
+| Qwen3-0.6B | 690-724 | 761-764 | 155-156 |
+| Qwen3-1.7B | 296-297 | 303-304 | 82-84 |
+
+- **Decoding leaves memory speed unused.** 1.7B's gate and what it gates (`matmul_4_1`, kGated) are some 14 MB and take 107 us: 130 GB/s, where
+  the card has 320 (20 Gbit/s, 128 bits). `nvidia-smi` shows its memory half busy.
+- **Prefill is short of arithmetic.** For 1.7B, 45% of the time of all kernels in the benchmark is the gated product of 4 tokens. This driver has
+  no `VK_VALVE_shader_mixed_float_dot_product`; cooperative matrices are what is left to try.
+- A batch of 128 is 2 to 11% faster than one of 32.
+- Loading takes 1 s, and 30 s when the files are not in the page cache yet.
+- A program could crash while it ended (NVIDIA's driver still compiled). #3147 fixes it in the runtime.
 
 ## What is known
 
@@ -18,13 +35,13 @@ RTX 5050.
 | Choosing a token | 0.1 ms, 10 ms before it was native | `bench.rb` |
 | Instructions for 32 columns and 16 rows of 4 bits on gfx1151, 1 token / 4 tokens | 1301 / 2150 (2700 / 5902 before) | `dev/isa.sh`: counted in the driver's code, not measured |
 
-Not run: Qwen3-1.7B (the default model), citri's download of a model (the container's proxy is in its way; `-m DIR` avoids it), the CUDA
+Not run: citri's download of a model (the container's proxy is in its way; `-m DIR` avoids it), the CUDA
 target of the same source, more than 730 tokens of context with a real model. A function call was tested with scripted tokens, not with
 what a model wrote.
 
 ## First on a GPU
 
-1. `tests/cuda/vulkan/run.sh`, on both devices. `lib/vulkan/runtime.cpp` changed (`NFCXX_VK_ANY_SUBGROUP`), and the warp kernels could not
+1. (Done on 2026-12-27: it passes on both.) `tests/cuda/vulkan/run.sh`, on both devices. `lib/vulkan/runtime.cpp` changed (`NFCXX_VK_ANY_SUBGROUP`), and the warp kernels could not
    run in the container. On a device with subgroups of 32 nothing should differ.
 2. `NFCXX_VK_DEVICE=RADV tools/citri-nfcxx/test/run.sh`: the kernels' results. The script sets `NFCXX_VK_ANY_SUBGROUP=1`, so without
    `NFCXX_VK_DEVICE` check that it did not take lavapipe.
@@ -44,7 +61,7 @@ A bound to compare with, estimated: a decoded token reads all weights once, abou
   is not needed while the context fits one chunk of 128, and could be a part of the output product otherwise.
 - **`matmul_4_1` is slow though it is not short of arithmetic** (the 8060S has some 0.2 ms of it a token): look at how the weights are read.
   A thread reads 256 bytes in a row for 16 rows.
-- **`matmul_4_4` (prefill) is slow**: try `--prefill-batch 128` first. The products are in 32-bit floats. PR #3143 has the emitter use
+- **`matmul_4_4` (prefill) is slow**: try `--prefill-batch 128` first. The products are in 32-bit floats. The emitter uses
   `VK_VALVE_shader_mixed_float_dot_product` (two products of halves in one instruction on AMD) for `mma.sync`; the same instruction would fit
   here. Cooperative matrices need a new operation in the emitter. The kernel uses all 256 registers, so a wider one than 4 tokens spills.
 - **`attend` grows with the context**: it reads a head's keys and values once for each query that shares them, twice for 1.7B. At 4096

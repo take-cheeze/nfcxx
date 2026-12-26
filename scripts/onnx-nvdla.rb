@@ -313,6 +313,12 @@ numbers_of = {}.compare_by_identity
 layers.each_with_index { |l, i| numbers_of[l] = i + 1 }
 last_use = layers.each_index.map { |i| i }
 layers.each_with_index { |l, i| l.from.compact.each { |f| last_use[numbers_of[f] - 1] = i } }
+# A depthwise layer may take turns with the one before it (`Pair` in driver.h), which then still reads its input.
+layers.each_with_index do |l, i|
+  next unless l.depthwise && !l.other && i > 0 && numbers_of[l.from[0]] == i
+
+  layers[i - 1].from.compact.each { |f| last_use[numbers_of[f] - 1] = [last_use[numbers_of[f] - 1], i].max if numbers_of[f] > 0 }
+end
 used, net_bytes = [], 0 # [from, to, the last layer that reads it]
 places = layers.each_with_index.map do |l, i|
   h, w = (l.h + l.pads[0] + l.pads[2] - l.kh) / l.sy + 1, (l.w + l.pads[1] + l.pads[3] - l.kw) / l.sx + 1

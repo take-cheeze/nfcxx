@@ -449,6 +449,7 @@ State::State() : impl(new Impl) {
   if (const char* e = std::getenv("NFCAST_GC_STRESS")) gc_stress = e[0] == '1';
   if (const char* e = std::getenv("NFCAST_INLINE")) inlining = e[0] != '0';
   if (const char* e = std::getenv("NFCAST_EXT")) ext_syntax = e[0] != '0';
+  if (const char* e = std::getenv("NFCAST_LUA51")) lua51 = e[0] == '1';
   if (const char* e = std::getenv("NFCAST_BIND")) bind_globals = e[0] == '1';
   if (const char* e = std::getenv("NFCAST_FFI")) allow_ffi = e[0] == '1';
   if (const char* e = std::getenv("NFCAST_MEMORY_LIMIT")) {
@@ -716,8 +717,12 @@ void State::arg_error(int argn, const char* fname, const std::string& msg) {
 }
 
 // ---- conversions ------------------------------------------------------------------------------------------------------------
-std::string number_to_string(const Value& v) {
+std::string number_to_string(const Value& v, bool lua51) {
   char buf[64];
+  if (lua51) {
+    std::snprintf(buf, sizeof buf, "%.14g", v.t == T_INT ? static_cast<double>(v.i) : v.d);
+    return buf;
+  }
   if (v.t == T_INT) {
     std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v.i));
     return buf;
@@ -801,7 +806,7 @@ std::string State::tostring(const Value& v) {
     case T_FALSE: return "false";
     case T_TRUE: return "true";
     case T_INT:
-    case T_FLT: return number_to_string(v);
+    case T_FLT: return number_to_string(v, lua51);
     case T_STR: return std::string(v.s()->view());
     default: break;
   }
@@ -816,7 +821,7 @@ std::string State::tostring(const Value& v) {
     top = base;
     Value res = r.first();
     if (res.t != T_STR) {
-      if (res.is_number()) return number_to_string(res);
+      if (res.is_number()) return number_to_string(res, lua51);
       rt_error("'__tostring' must return a string");
     }
     return std::string(res.s()->view());

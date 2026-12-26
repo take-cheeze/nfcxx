@@ -73,8 +73,12 @@ void hellocpp(void) {
     timer0_load_write(~0u);
     timer0_en_write(1);
     const int8_t *expected = answers;
-    for (int i = 0; i < FIRST; i++) expected += layer(i).out_bytes();
-    int bad = 0, split = 0;
+    Layer a, b;
+    for (int i = 0; i < FIRST; i++) {
+        expected += layer(i).out_bytes();
+        if (paired(i)) layers(i, a, b), expected += b.out_bytes();
+    }
+    int bad = 0, split = 0, pairs = 0;
     for (int i = FIRST; i < LAYERS; i++) {
         const Layer l = layer(i);
         const Plan p = plan(l);
@@ -103,6 +107,23 @@ void hellocpp(void) {
             printf("layer: the same on the CPU: %lu cycles\n", (unsigned long)cpu);
         }
         expected += l.out_bytes();
+#if KERNELS == 4
+        if (!paired(i)) continue;
+        layers(i, a, b);
+        int8_t *const weight_b = weight + a.kernels() * a.kernel_bytes();
+        int16_t *const operand_b = operand + a.kernels() * 2;
+        fill(a, feature, weight, operand), fill(b, nullptr, weight_b, operand_b);
+        for (int j = 0; j < b.out_bytes() + 64; j++) out[j] = 99;
+        flush_cpu_dcache();
+        const Ran both = run_pair(a, b, pair(a, b), feature, weight, operand, weight_b, operand_b, out);
+        flush_cpu_dcache();
+        const int off = wrong(b, expected);
+        bad += off != 0 || !both.ok, pairs++;
+        if (off || !both.ok)
+            printf("FAIL: pair %d: %d wrong, %s; %dx%dx%d, %d kernels, then %dx%d, stride %d %d, %d runs\n", i, off, both.ok ? "no error" : "stopped",
+                   a.w, a.h, a.c, a.k, b.kw, b.kh, b.sx, b.sy, both.runs);
+        expected += b.out_bytes();
+#endif
     }
 #ifdef STRESS
     uart_sync();
@@ -111,7 +132,7 @@ void hellocpp(void) {
     printf("%s: %d words wrong in the SDRAM while the module computed %lu cycles\n", errors || !ran.ok ? "FAIL" : "ok", errors, (unsigned long)ran.steps);
     bad += errors || !ran.ok;
 #endif
-    printf("%s: %d layers, %d wrong, %d were split\n", bad ? "FAIL" : "ok", LAYERS - FIRST, bad, split);
+    printf("%s: %d layers, %d wrong, %d were split; %d pairs of layers in turns\n", bad ? "FAIL" : "ok", LAYERS - FIRST, bad, split, pairs);
     printf("%s\nEND" RUN "\n", bad ? "TEST FAILED" : "TEST PASSED");
     for (;;) {}
 }

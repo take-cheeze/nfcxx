@@ -668,6 +668,24 @@ class Copy(Queue):
             self.write(0x4C0, 0x100101)
         self.launch()
 
+    def save(self, src: int, slot: int, off: int, size: int) -> None:
+        """Memory to a graph output of 16-bit codes (``kind`` 4)."""
+        ln = size - 1
+        self.unit(
+            0x100,
+            {0x440: 0, 0x210: 0x3FD00, 0x220: ln, 0x230: 0, 0x240: src}
+            | _zero(0x250, 0x2D0),
+            a8=(0x230,),
+        )
+        self.unit(0x1, _zero(0x450, 0x4C0))
+        self.unit(
+            0x100000,
+            {0x330: ln, 0x340: slot, 0x350: off} | _zero(0x360, 0x3E0),
+            a8=(0x340,),
+        )
+        self.write(0x160, 0x100101)
+        self.launch()
+
     def transpose(self, src: int, dst: int, rows: int, stride: int) -> None:
         """``rows`` (a multiple of 16) rows of 16-bit elements, ``stride`` bytes
         each: element ``(r, c)`` goes to place ``c * rows + r``. Kind 3 only."""
@@ -1206,14 +1224,14 @@ def silu_table(cal: dict, segments=None) -> tuple:
     return values.astype(int).tolist(), list(starts), list(scales)
 
 
-def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
+def wrap(qs, par: bytes, inputs, output, cores: int, u16=()) -> onnx.ModelProto:
     """The compiled model around the queues; float32 inputs and outputs (``output``: one
-    ``(name, shape)`` or a list in IO order)."""
+    ``(name, shape)`` or a list in IO order). ``u16``: names of tensors of 16-bit codes."""
     outputs = output if isinstance(output, list) else [output]
     segs = [lg.segment_bytes(q) for q in qs]
-    size = lambda shape: 4 * int(np.prod(shape))
+    size = lambda t: (n := t[0], (2 if n in u16 else 4) * int(np.prod(t[1])))
     ins, outs, syms = gs.io_tables(
-        [(n, size(s)) for n, s in inputs], [(n, size(s)) for n, s in outputs], len(par)
+        [size(t) for t in inputs], [size(t) for t in outputs], len(par)
     )
     kinds = KINDS[cores]
     comp = [
@@ -1241,7 +1259,9 @@ def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
         name="subgraph_npu_0",
         neu_name="subgraph_npu_0",
         npu_graph_info=json.dumps(info),
-        outputs_info=json.dumps({n: ["FP32", list(s)] for n, s in outputs}),
+        outputs_info=json.dumps(
+            {n: ["U16" if n in u16 else "FP32", list(s)] for n, s in outputs}
+        ),
         version=1,
     )
 
@@ -1250,20 +1270,21 @@ def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
         t.dims.append(len(data))
         return t
 
-    vi, u8t, f32 = helper.make_tensor_value_info, TensorProto.UINT8, TensorProto.FLOAT
-    io_in = [vi(n, f32, s) for n, s in sorted(inputs)]
+    vi, u8t = helper.make_tensor_value_info, TensorProto.UINT8
+    io = lambda n, s: vi(n, TensorProto.UINT16 if n in u16 else TensorProto.FLOAT, s)
+    io_in = [io(n, s) for n, s in sorted(inputs)]
     graph = helper.make_graph(
         [node],
         "ax-model",
         io_in,
-        [vi(n, f32, s) for n, s in sorted(outputs)],
+        [io(n, s) for n, s in sorted(outputs)],
         [u8("npu_params", par), u8("npu_dyn_params", b""), u8(lg.NEU, blob)],
     )
     graph.value_info.extend(
         [vi("npu_params", u8t, [len(par)]), vi("npu_dyn_params", u8t, [0])]
-        + [vi(n, f32, s) for n, s in inputs]
+        + [io(n, s) for n, s in inputs]
         + [vi(lg.NEU, u8t, [len(blob)])]
-        + [vi(n, f32, s) for n, s in outputs]
+        + [io(n, s) for n, s in outputs]
     )
     m = helper.make_model(
         graph, producer_name="Pulsar2", opset_imports=[helper.make_opsetid("", 18)]
