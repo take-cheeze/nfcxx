@@ -281,6 +281,12 @@ edit.call("sys_predef.c", [
 # macOS (NFCXX_IR_TLS_WRAPPERS, scripts/pathb-dump.rb): each thread_local variable has a wrapper _ZTW, as in EDG's clang mode.
 # The GNU scheme tests a weak undefined _ZTH, which ld64 refuses to link. be/nfcxx_ir.c (ir_tls_wrapper) prints the wrappers.
 edit.call("cmd_line.c", [
+  # nfcxx's -Wno-narrowing, --diag_warning=narrowing_conversion: the errors for a constant that does not fit too, as with gcc
+  [/      err = set_severity_for_error_tag\(opt_start, severity,[^;]*;\n/,
+   ->(m) { m[0] + "      if (!err && strcmp(opt_start, \"narrowing_conversion\") == 0) {\n" \
+     "        (void)#{m[0][/set_severity_for_error_tag.*/m].sub("set_severity_for_error_tag(opt_start", "set_severity_for_error_number((int)ec_constant_narrowing_conversion")}" \
+     "        (void)#{m[0][/set_severity_for_error_tag.*/m].sub("set_severity_for_error_tag(opt_start", "set_severity_for_error_number((int)ec_constant_narrowing_conversion_to_float")}" \
+     "      }\n" }, 1],
   ["    all_thread_locals_have_wrappers = FALSE;\n",
    "    all_thread_locals_have_wrappers = getenv(\"NFCXX_IR_TLS_WRAPPERS\") != NULL && !C_mode(); /* nfcxx */\n", 1]])
 # ... whose wrapper of a reference returns the address of the object it refers to (as clang's; EDG's: that of the reference)
