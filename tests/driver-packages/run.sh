@@ -42,6 +42,12 @@ fi
 
 # --- C
 check "__has_extension in C" "$cc" -c extension.c -o "$tmp/e.o"
+inlines() {
+  local o; for o in -O0 -g -O2; do "$cc" $o inline_a.c inline_b.c -o "$tmp/i" && "$tmp/i" || { echo "$o"; return 1; }; done
+  printf 'extern inline int get(void) { return 1; }\nint use(void) { return get(); }\n' > "$tmp/g.c"
+  "$cc" -std=gnu89 -c "$tmp/g.c" -o "$tmp/g.o" && ! nm "$tmp/g.o" | grep ' [TW] get$'
+}
+check "C99 inline definitions" inlines
 if [ $x86 = 1 ]; then
   run_c() { "$cc" "$@" -o "$tmp/r" && "$tmp/r"; }
   check "asm: %= in several functions" run_c -O2 asm_unique.c
@@ -54,6 +60,14 @@ if [ $x86 = 1 ]; then
     cat "$tmp/err"; grep -q 'target specific option mismatch' "$tmp/err"
   }
   check "an intrinsic without its instruction set" target
+  bf16() { "$cxx" -O2 bf16.cpp -o "$tmp/bf" 2> "$tmp/err" && "$tmp/bf" || { cat "$tmp/err"; grep -q "__bf16\|undefined" "$tmp/err" && ! echo "__bf16 x;" | g++ -x c++ -fsyntax-only - 2> /dev/null; }; }
+  check "the bfloat16 intrinsics" bf16
+  selector_dead() {
+    "$cxx" -O2 -std=c++14 selector_dead.cpp -o "$tmp/sd" && "$tmp/sd" || return 1
+    if "$cxx" -O2 -std=c++14 -DBAD selector_dead.cpp -o "$tmp/sd" 2> "$tmp/err"; then echo "compiled"; return 1; fi
+    cat "$tmp/err"; grep -q 'selector must be an integer constant in the range \[0, 7\]' "$tmp/err"
+  }
+  check "a vector element out of range is an error where it is not dead" selector_dead
   avx_macro() { "$cc" -mavx -dM -E - < /dev/null | grep -q '__AVX__ 1' && "$cc" -O2 -mavx -c avx.c -o "$tmp/avx.o"; }
   check "nfcc -mavx: the macros, and the helpers' target" avx_macro
   grep -qw avx /proc/cpuinfo 2>/dev/null && check "nfcc -mavx: the program" run_c -O2 -mavx avx.c

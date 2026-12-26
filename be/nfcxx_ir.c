@@ -889,6 +889,14 @@ static int ir_intr_only(a_routine_ptr r)
   if (conv_seq_to_file_and_line(r->source_corresp.decl_position.seq, &fname, &full, &line, &at_end) == NULL || fname == NULL) return 0;
   return strstr(fname, "/gcc/") != NULL && strstr(fname, "/include/") != NULL;
 }
+/* An inline definition of C99 (`inline` and no `extern`, SQLite's `__attribute__((always_inline)) inline u64 f(...)`): the unit may use it, and has
+   no external definition. gcc inlines the calls, and refers to a definition elsewhere for the others. Here one still referred to after inlining
+   is a weak copy, which the external definition, where there is one, replaces. (Not a gnu_inline function: see above.) */
+static int ir_c99_inline_only(a_routine_ptr r)
+{
+  return C_mode() && c99_mode && r->is_inline && r->suppress_inline_body && r->definition_for_inlining_only && !r->gnu_c89_inline &&
+         r->storage_class != sc_static && !ir_intr_only(r);
+}
 static a_routine_ptr *ir_intr_q; /* the intrinsic bodies referred to, in the order they were first referred to */
 static size_t ir_intr_n, ir_intr_cap;
 static int ir_intr_draining;     /* ir_function emits an intrinsic body only while the queue is emitted */
@@ -909,7 +917,7 @@ static const char *ir_rout_name(a_routine_ptr r)
   const char *n = ir_rout_sym(r);
   const char *op;
   char *s;
-  if (ir_intr_only(r)) ir_intr_want(r);
+  if (ir_intr_only(r) || ir_c99_inline_only(r)) ir_intr_want(r);
   /* __attribute__((weakref("target"))): the routine is a local name for a weak reference to target (an undefined
      target reads as a null address); every reference goes to the target's symbol, declared weak. */
   if (r->is_weakref && has_gnu_routine_supp(r) && gnu_routine_supp(r)->aliased_routine != NULL) {
@@ -4381,6 +4389,7 @@ static char *ir_vh_ctype(a_type_ptr t)
         case fk_float: case fk_std_float32: return (char *)"float";
         case fk_double: case fk_std_float64: return (char *)"double";
         case fk_float16: case fk_std_float16: return (char *)"_Float16";
+        case fk_std_bfloat16: return (char *)"__bf16";
         default: return NULL;
       }
     case tk_pointer: {
@@ -5790,6 +5799,15 @@ static ir_val ir_vh_builtin(an_expr_node_ptr e, const char *name)
       if (v != NULL && ct != NULL) cst[n] = ir_fmt("(%s)%.*s", ct, (int)strlen(v + 1) - 1, v + 1);
     }
     body = ir_fmt("%s%s%s", body, n ? ", " : "", cst[n] != NULL ? cst[n] : ir_vh_opnd(ops, n));
+  }
+  /* An element's number that the vector does not have (xsimd's _mm_extract_epi16(v, 9) behind an `if (9 < size)`) is an error, as with gcc,
+     unless the call is dropped as dead: scripts/pathb-ssa-qbe.rb refuses this one. */
+  if (n > 1 && (strncmp(name, "ia32_vec_ext_v", 14) == 0 || strncmp(name, "ia32_vec_set_v", 14) == 0) && cst[n - 1] != NULL) {
+    long long lanes = atoi(name + 14), at = atoll(strchr(cst[n - 1], ')') + 1);
+    if (lanes > 0 && (at < 0 || at >= lanes)) {
+      ir_emit(ir_fmt("(eval (call void &\"__nfcxx_bad_selector.%lld\"))", lanes - 1));
+      return ir_mk_value(ir_is_vec(e->type) ? ops[0].s : ir_zero(e->type), e->type);
+    }
   }
   ir_note(0, eok_call, 1);
   return ir_vh_call(e->type, ir_fmt("%s)", body), ops, n, cst, ir_fmt("builtin %s", name));
@@ -9557,28 +9575,21 @@ static void ir_emit_goto(a_label_ptr lbl, int d);
 static ir_val ir_asm_out_lval(an_expr_node_ptr e);
 
 #if !defined(__aarch64__)
-/* The template of a gnu-form x86 asm as gcc reads it: of `{att|intel}` the first, `%{`, `%|` and `%}` the characters, and `%v` a `v` where the
-   function has AVX. Returns tx, or a new text with its length in *n. */
+/* The template of a gnu-form x86 asm with its `%v` read: a `v` where the function has AVX, else nothing (`%vcvttsd2si`). The helper's parser does
+   the rest, `{att|intel}` included. Returns tx, or a new text with its length in *n. */
 static const char *ir_asm_x86_text(const char *tx, size_t *n)
 {
   size_t i, m = 0, len = *n;
-  int in = 0;       /* 1: the first alternative, 2: the ones after it */
-  char *out;
-  for (i = 0; i < len && tx[i] != '{' && !(tx[i] == '%' && i + 1 < len && strchr("{|}v", tx[i + 1]) != NULL); i++) ;
-  if (i == len) return tx;
-  out = (char *)malloc(len + 1);
+  char *out = (char *)malloc(len + 1), *isas = NULL;
+  int found = 0;
   for (i = 0; i < len; i++) {
-    char c = tx[i];
-    if (c == '%' && i + 1 < len) {
-      char e = tx[++i];
-      if (in == 2) continue;
-      if (e == 'v') { char *isas = ir_omp_function_isas(); if (isas != NULL && strstr(isas, "|avx|") != NULL) out[m++] = 'v'; }
-      else { if (e != '{' && e != '|' && e != '}') out[m++] = '%'; out[m++] = e; }
-    } else if (c == '{' && in == 0 && memchr(tx + i, '}', len - i) != NULL) in = 1;
-    else if (c == '|' && in != 0) in = 2;
-    else if (c == '}' && in != 0) in = 0;
-    else if (in != 2) out[m++] = c;
+    if (tx[i] != '%' || i + 1 == len) { out[m++] = tx[i]; continue; }
+    if (tx[++i] != 'v') { out[m++] = '%'; out[m++] = tx[i]; continue; }
+    if (!found) isas = ir_omp_function_isas();
+    found = 1;
+    if (isas != NULL && strstr(isas, "|avx|") != NULL) out[m++] = 'v';
   }
+  if (!found) { free(out); return tx; }
   out[m] = '\0';
   *n = m;
   return out;
@@ -10935,7 +10946,7 @@ static void ir_function(a_routine_ptr rout)
      `extern template` class such as std::allocator<char>::allocate, whose copy gcc inlines in the C back end's
      output. Path B has no inliner, so that body is emitted (weak), and the emitter keeps it only when something
      refers to it. An intrinsic body (ir_intr_only) is emitted from the queue of those referred to (ir_intr_want). */
-  if (ir_intr_only(rout) ? !ir_intr_draining : rout->suppress_inline_body && rout->definition_for_inlining_only) return;
+  if (ir_intr_only(rout) || ir_c99_inline_only(rout) ? !ir_intr_draining : rout->suppress_inline_body && rout->definition_for_inlining_only) return;
   scope = scope_for_routine(rout);
   if (scope == NULL || scope->assoc_block == NULL) return;
   ir_omp_hids = NULL;                /* the clauses of the function before */

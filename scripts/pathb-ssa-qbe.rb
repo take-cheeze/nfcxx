@@ -2424,6 +2424,9 @@ end
         if item[1][2].is_a?(Ref) && item[1][2].raw.start_with?('"__nfcxx_target_mismatch.')
           raise QbeUnsupported, "inlining failed in call to 'always_inline' '#{item[1][2].raw[25..-2]}': target specific option mismatch"
         end
+        if item[1][2].is_a?(Ref) && item[1][2].raw.start_with?('"__nfcxx_bad_selector.')
+          raise QbeUnsupported, "selector must be an integer constant in the range [0, #{item[1][2].raw[22..-2]}]"
+        end
 
         special = builtin_call?(item[1])
         return if special && nonzero_scan?(item[1])

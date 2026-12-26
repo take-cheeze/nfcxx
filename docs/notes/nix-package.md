@@ -89,7 +89,7 @@ To share the results between machines: `nfcxx nix copy --to file://DIR` (or `s3:
 and the packages of `nix/checks.nix`: one that is built from the same as before comes from there, tested already.
 
 `nix/checks.nix` has packages of nixpkgs that are built with `nfcxxStdenv` and run their own tests: `nix flake check`.
-They are C++ (tinyxml-2, pugixml, fmt, snappy, jsoncpp, leveldb, yaml-cpp, double-conversion, rapidfuzz-cpp, graphite2) and C with autotools (expat).
+They are C++ (tinyxml-2, pugixml, fmt, snappy, jsoncpp, leveldb, yaml-cpp, double-conversion, rapidfuzz-cpp, graphite2, ninja) and C with autotools (expat).
 
 `tests/nix-package/run.sh` builds all of it with `nfcxx nix`, or with the Nix that `NIX` names (CI does both), and builds a program twice.
 Tried with Nix 2.18.1 and 2.34.6: the derivations have the same paths as with `nfcxx nix`, and the package's output is the same to the bit.
