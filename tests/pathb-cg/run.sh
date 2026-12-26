@@ -430,10 +430,13 @@ usage() { # STATUS PATTERN ARGUMENTS...
 { usage 0 'amd64_sysv (default)' -h; usage 0 '^amd64_sysv$' -t '?'; usage 1 "unknown target 'vax'" -t vax; usage 1 'unknown option -d' -d P; usage 1 'needs an i386 target' -m16
   usage 1 "invalid thread count '0'" -j 0; usage 1 "cannot read '/none'" /none; } > "$work/usage"; result "the command line" "$work/usage"
 
-# parallel codegen (-j N): byte-for-byte identical to -j 1 on a >64 KiB multi-function module with float constants and loops
+# parallel codegen (-j N): byte-for-byte identical to -j 1 on a >64 KiB multi-function module with types, data, dbgfile, float constants and loops
 ruby -e '
+  puts "type :pair = { d, l }"
+  puts "data $g0 = { l 42 }"
   400.times do |i|
-    puts "export function d $f_#{i}(d %x, l %n) {\n@start\n  %c0 =w csgtl %n, 0\n  jnz %c0, @loop, @done"
+    puts "dbgfile \"f#{i % 5}.c\"" if i % 40 == 0
+    puts "export function d $f_#{i}(d %x, l %n) {\n@start\n  dbgloc #{i + 1}, 1\n  %c0 =w csgtl %n, 0\n  jnz %c0, @loop, @done"
     puts "@loop\n  %i =l phi @start 0, @loop %i1\n  %s =d phi @start d_#{i + 1}.5, @loop %s1"
     puts "  %s1 =d add %s, %x\n  %i1 =l add %i, 1\n  %c =w csltl %i1, %n\n  jnz %c, @loop, @done"
     puts "@done\n  %r =d phi @start d_0.25, @loop %s1\n  ret %r\n}"
