@@ -42,7 +42,11 @@ for p in ${CHECKS:-$("$N" eval --impure --raw -f "$tmp/t.nix" checks --apply 'c:
   if out=$(build "checks.$p" -o "$tmp/$p"); then
     checked+=("checks.$p")
     if grep -q "^building '" <<<"$out"; then ok "$p, with its tests"; else ok "$p: there already, and nothing that it is built from has changed"; fi
-  else bad "$p, with its tests" "$out"; fi
+  else
+    bad "$p, with its tests" "$out"
+    # what went wrong stands far from the end of a parallel build with warnings
+    "$N" log --impure -f "$tmp/t.nix" "checks.$p" 2> /dev/null | grep -aE -B6 -A6 'error:|: Error |refused|FAILED|Failed|timed out|Killed|undefined reference' | head -80 | cut -c1-400
+  fi
 done
 if [ -n "${CACHE:-}" ]; then
   rm -rf "$CACHE.new"
