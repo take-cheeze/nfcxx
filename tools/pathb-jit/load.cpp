@@ -427,10 +427,10 @@ struct Loader {
     };
     if (low)
       for (uint64_t a = 0x10000000; a < 0x7c000000 && !at(a, [&](uint64_t g) { return g + im.len < 0x7fffffff; }); a += 0x4000000) {}
-    else if (near)
+    else if (near) {
       for (int64_t off : {(int64_t)1 << 30, -((int64_t)1 << 30)})
         if (at((near & ~(uint64_t)(page - 1)) + (uint64_t)off, [&](uint64_t g) { return (int64_t)(g - near) == (int32_t)(g - near); })) break;
-    else if (!reads.empty())   // (where the kernel puts it by itself is next to the earlier units, nearly always)
+    } else if (!reads.empty())   // (where the kernel puts it by itself is next to the earlier units, nearly always)
       for (int64_t off : {(int64_t)0, (int64_t)1 << 28, -((int64_t)1 << 28)}) {
         const uint64_t slot = reads[0];
         if (off ? at((slot & ~(uint64_t)(page - 1)) + (uint64_t)off, [](uint64_t) { return true; }) : at(0, [](uint64_t) { return true; })) {
