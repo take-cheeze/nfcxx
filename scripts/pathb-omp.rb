@@ -4,7 +4,8 @@
 #
 #   (omp-outline KIND (args ARG...) (body STMT...) (outer (v OP MODE TYPE SIZE ALIGN "name")...) (eh PAD "label" noexcept|none))
 #
-# KIND parallel: args NUM_THREADS; becomes GOMP_parallel(fn, data, NUM_THREADS, 0). KIND task: args IF FLAGS DEPEND PRIORITY; becomes
+# KIND parallel: args NUM_THREADS [LIST N]; becomes GOMP_parallel(fn, data, NUM_THREADS, 0), or a call of be/nfcxx_ompnest.c: with the N numbers of
+# LIST for the regions inside, and in a program where a region has such a list. KIND task: args IF FLAGS DEPEND PRIORITY; becomes
 # GOMP_task(fn, data, 0, size, align, IF, FLAGS, DEPEND, PRIORITY, 0). KIND taskloop: args FLAGS NUM PRIORITY N RANGE; becomes
 # GOMP_taskloop, whose tasks each run a part of the iterations 0 to N: libgomp puts its bounds at the start of the data, which the code
 # finds in the object RANGE. KIND teams: args NUM_TEAMS THREAD_LIMIT; becomes GOMP_teams_reg. KIND target: args DEPEND DEVICE [THREAD_LIMIT]; becomes
@@ -213,7 +214,11 @@ module PathbOmp
     x.any? { |y| leaves?(y, inside || h == "loop" || h == "switch") }
   end
 
+  NEST = '"__nfcxx_omp_parallel"'
+
   class Module_
+    attr_reader :nests      # it has a call of NEST
+
     def initialize(prefix_used)
       @count = 0
       @used = prefix_used
@@ -512,7 +517,7 @@ module PathbOmp
       end
       ext = ["const", "long", size.to_s], ["const", "long", total_align.to_s]
       call = case kind
-             when "parallel" then ["GOMP_parallel", fn, ptr, args[1], %w[const unsigned_int 0]]
+             when "parallel" then [args[2] ? "__nfcxx_omp_parallel_list" : "GOMP_parallel", fn, ptr, args[1], %w[const unsigned_int 0], *args[2..]]
              when "teams" then ["GOMP_teams_reg", fn, ptr, args[1], args[2], %w[const unsigned_int 0]]
              when "target"
                none = "\"omp.args.#{@count - 1}\""       # its list of arguments: the thread limit, for any device, and the end
@@ -526,7 +531,11 @@ module PathbOmp
                ["GOMP_taskloop", fn, ptr, copier, *ext, args[1], args[2], args[3], %w[const long 0], args[4], %w[const long 1]]
              else ["GOMP_task", fn, ptr, copier, *ext, args[1], args[2], args[3], args[4], event || null]
              end
-      before << ["eval", ["call", "void", "&\"#{call[0]}\"", *call[1..]]]
+      go = ->(name) { ["eval", ["call", "void", "&\"#{name}\"", *call[1..]]] }
+      return before << go[call[0]] if call[0] != "GOMP_parallel"
+      @nests = true
+      type = ["ptr", ["fn", "void", []]]
+      before << ["let", nest = id, "bool", ["ne", type, "&#{NEST}", ["null", type]]] << ["if", nest, ["then", go[NEST.delete('"')]], ["else", go[call[0]]]]
       before
     end
 
@@ -628,7 +637,7 @@ module PathbOmp
     names = {}
     parts.each { |p| names[$1] = true if p =~ /\A\(function ("(?:[^"\\]|\\.)*")/ }
     m = Module_.new(names)
-    parts.flat_map do |p|
+    parts = parts.flat_map do |p|
       next [p] unless p.start_with?("(function ") && p.include?("(omp-directive)")
       tail = p[/\s*\z/]
       # the module's closing parenthesis is not on a function's line
@@ -638,7 +647,9 @@ module PathbOmp
       out = [f, *m.outline(f)].map { |g| show_fn(put_together(g)) }
       out[-1] = out[-1].chomp + tail
       out.map { |o| o.end_with?("\n") ? o : "#{o}\n" }
-    end.join
+    end
+    parts.insert(parts.index { |p| p.start_with?("(function ") }, "(declare #{NEST} (weak))\n") if m.nests
+    parts.join
   end
 end
 

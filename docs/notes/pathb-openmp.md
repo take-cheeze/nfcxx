@@ -56,7 +56,7 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   and the combined forms.
 - Clauses: `private`, `firstprivate`, `lastprivate`, `shared`, `default`, `reduction` (`+ - * & | ^ && || min max`, also as `N::operator+`, and the program's own, on scalars, `_Complex`
   objects, arrays and array sections; also `task` and `inscan`), `copyin`, `copyprivate`, `schedule`, `collapse` (over class iterators and
-  ranges too), `linear`, `ordered`, `nowait`, `num_threads` (also `strict: N` with `message` and `severity`, and `A, B`), `if`, `allocate`, `apply` of the loop transformations, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`, `detach`.
+  ranges too), `linear`, `ordered`, `nowait`, `num_threads` (also `strict: N` with `message` and `severity`, and a list), `if`, `allocate`, `apply` of the loop transformations, and for tasks `depend` (every kind, array sections, and iterators), `in_reduction`, `final`, `untied`, `mergeable`, `priority`, `grainsize`, `num_tasks`, `detach`.
 - `target` regions run on the host, through libgomp's fallback: nothing is offloaded, and `map` moves nothing. libgomp gets the numbers of
   `device` and `if` (`ir_omp_device`), so `OMP_TARGET_OFFLOAD=mandatory` stops the programs that it stops with GCC. A scalar that no clause names is
   `firstprivate` in the region.
@@ -127,6 +127,11 @@ handler, a definition before it does not dominate what follows. `keep_ids!` in `
   `ir_omp_tile_run` turns its numbers round. Another directive for the first of the outer loops (`tile ... apply(grid: interchange)`) is the
   same as one written before the line (`under` of `ir_omp_dir`). The parts of a `split` are one loop, whose iterations are turned round in
   the parts that run backwards, so the body is there once.
+- `num_threads(A, B, C, ...)`: `A` is for the region, the others are for the regions inside, one for each level. libgomp has one number for each
+  task and a list only from `OMP_NUM_THREADS`, so `be/nfcxx_ompnest.c` keeps the rest of the list for each thread: the region is started with
+  `__nfcxx_omp_parallel_list`. It is a member of `libnfcxxld.a` of its own. Every other `parallel` refers to `__nfcxx_omp_parallel` weakly, and calls
+  it when the program has it, and `GOMP_parallel` when not. So a region in another file takes its number from the list too, but one
+  in between that GCC compiled does not take one off: the regions in it get the same number again.
 - `num_threads(strict: N)`: each thread compares the size of the team first; if it is another, thread 0 calls `GOMP_error` (or `GOMP_warning`)
   and the others wait for it. `taskgraph` is a `taskgroup` whose tasks are made each time, nothing is recorded. `threadset`,
   `replayable`, `transparent(omp_not_impex)` and `original(shared)` or `original(default)` in a reduction change nothing here
@@ -233,7 +238,7 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `tile` and the like under a loop with `ordered(n)` or `inscan`, or of more loops than the one under it makes; `looprange` that
   leaves loops out when another directive takes the fused loop, and `split` when another directive would take its loops. In `apply`, a directive
   that is more than `reverse`, `nothing` or a `tile` or `unroll` of one loop for another loop than the first of the outer ones.
-- `num_threads` with more than two numbers, or with a list and `strict`, `transparent` with another value than `omp_not_impex`, `reduction(original(private), ...)` on `loop` or with `nowait`, `dyn_groupprivate`,
+- `transparent` with another value than `omp_not_impex`, `reduction(original(private), ...)` on `loop` or with `nowait`, `dyn_groupprivate`,
   `flatten` and `workdistribute`.
 - `task_iteration` in a `taskloop` with `simd`, `lastprivate`, `num_tasks`, a `grainsize` other than 1, or over a range.
 - `induction` of an array section or element or of an array of objects that are more than their bytes, on `loop`, with `inscan`, and with
