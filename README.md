@@ -59,6 +59,8 @@ scripts/setup-poly-win32meta.sh # downloads Microsoft's Win32 metadata (pinned, 
 tests/poly/win32meta-check.sh   # checks that table against MinGW-w64's headers and import libraries
 POLY_PROGRAMS=sql tests/poly/run.sh # SQL run by nfcast's SQLite bytecode machine from Ruby, Lua, Python, JavaScript, Go and ast (docs/notes/poly.md, "SQL")
 tests/ast/run.sh          # nfcast (lib/ast): the self-specializing AST interpreter with inlining of small functions and a tier for hot numeric kernels, checked against a real Lua 5.4, with the LuaJIT 3.0 syntax (both backends; docs/notes/ast.md, docs/notes/luajit.md)
+tests/ast/tier_jit.sh     # nfcast's tier on its pathb-jit route (NFCAST_TIER_JIT=pathb: a hot kernel's IL compiled in the host by tools/pathb-jit, no linker or dlopen); run by tests/ast/run.sh
+tests/ast/tier_il.sh      # nfcast's tier on its IL route (NFCAST_TIER_JIT=il: the tier writes a hot kernel's IL itself and tools/pathb-jit compiles it in the host, no child process at all); run by tests/ast/run.sh
 tests/nfcast-py/run.sh    # nfcast-py (lib/ast/py): a Python subset on heap frames whose calls a host function can suspend and resume, checked against CPython 3.14 and through its host API (docs/notes/nfcast-py.md)
 tests/nfcast-js/run.sh    # nfcast-js (lib/ast/js): a JavaScript subset on heap frames for rpg-maker-clone's MV / MZ engine, checked against Node.js 22 and through its host API (docs/notes/nfcast-js.md)
 tests/nfcast-cmake/run.sh # nfcast-cmake (lib/ast/cmake): the CMake language with a dependency graph (concurrent processes, inferred from their paths), layered variables and shared properties, checked against CMake 3.28 (docs/notes/nfcast-cmake.md)
@@ -100,6 +102,7 @@ tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit statu
 tests/ocamlbc/run.sh      # OCaml programs against ocamlrun: stdout, stderr, exit status, backtraces with -g (needs ocaml-nox 4.14, or OxCaml via OCAMLC)
 scripts/pathb-jit.rb      # Path B's IL to machine code in memory: no assembler, linker or dlopen (build/pathb-jit; docs/notes/pathb-jit.md)
 tests/pathb-jit/all.sh    # it on the tests of the IL, C++ programs, exceptions, threads, its code cache and gdb (PATHB_JIT_ARCH=aarch64|riscv64: with qemu)
+tests/pathb-jit/bench.sh  # the instructions its kernels run, as they are and with what "After the link" of the note adds (callgrind; prints a table)
 ```
 
 Which workflow runs which test script: `docs/README.md`, "Status matrix".

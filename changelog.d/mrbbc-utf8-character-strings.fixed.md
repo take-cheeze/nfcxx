@@ -1,0 +1,1 @@
+- mrbbc closed world: a UTF-8 String counts characters, as CRuby's does (`length`, `[]`, `index`, `insert`, `inspect`, `tr`, `succ`, case mapping, `unicode_normalize`). Plain mrbbc programs keep the pinned mruby's byte indexes.

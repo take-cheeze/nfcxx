@@ -2144,6 +2144,24 @@ a literal, as the register of a byte is `true`. The `GETIDX` of `case s[i]` is t
 **The byte of a character in place** (`emit_chr_at`). CHR_EQ and CHR_LOCAL read the byte with the tests of `mrbbc_chr_at`
 written out: the kind of the object, its `sub` byte, a small Integer index, and the length. They decide everything the call
 decides, so there is no call behind them. A program lowered for size (`--compact`) keeps the call.
+The inline Array index of the same site comes after the byte when the site looks like a scanner's: the index is no constant, and
+the literal, if there is one, has one character. `node[0] == "let"` keeps the Array first.
+
+**Comparisons and the jumps on them** (JUMP_THREAD, CMP_DIRECT, INLINE_COND). A condition of the bytecode leaves `true` or `false`
+in a register and a jump tests that register, so `while i < n && s[i] != "x"` stored and read back a Boolean per term. Three
+rules drop that. None of them assumes anything about the program, so `--module` has them too.
+
+- JUMP_THREAD (`thread_jumps`, `--no-jump-thread`): a `JMPIF` or `JMPNOT` whose target tests the same register again goes where
+  that test leads. The register has not changed on that edge, so the second test's answer is known. Only forward, and only where
+  both jumps and the new target are in the same catch ranges.
+- CMP_DIRECT (`cmp_direct`, `emit_cmp_direct`, `--no-cmp-direct`): an operator `== < <= > >=` whose operands are loaded just for it
+  and whose result the next jump tests. Two small Integers are compared where they are and the code goes to the jump's edge; the
+  Boolean is stored only on an edge where something still reads its register. Any other operands (and so a program's own operator)
+  take the ordinary code, which has no Integer path then. When both operands are proved small, the ordinary code is left out, unless
+  something else jumps to the group's jump. Word layouts only; off with `--compact`.
+- INLINE_COND (`icond_site`, `Ctx::icond`): a call or an `==` whose result the next jump tests. A `return true`, `false` or `nil` of a
+  callee that CALL_INLINE lowers there goes straight to the jump's edge, and so does the answer of a character's byte (CHR_EQ,
+  CHR_LOCAL and CHR_SET, `emit_answer`).
 
 **A character in a constant set** (CHR_SET, `const_string_reg`, `emit_chr_in`). `WS.include?(c)` of a byte is a bit test when `WS`
 is always one frozen String literal: every assignment of a constant of that name is a `SETCONST` right after an `FSTRING` of
@@ -2638,11 +2656,12 @@ first), so one level of callees is all there is to fix.
 
 **The caches.** An ivar cache and a send cache name an object by its address. The pool's reuse keeps that right because a
 reused instance keeps its nodes; a slot is filled again with a new object, possibly of another class, possibly by another
-method whose frame is at the same address. A table by address (`stk_layouts`, 64 entries) keeps the class and the
+method whose frame is at the same address. A table by address (`stk_layouts`, 64 entries in sets of four) keeps the class and the
 initializer's names of what was made there last. Any difference (another class, another `initialize`, an entry another
 address took, an object that gained an instance variable since, which `obj_ivar_add_at` records, `stk_forget`) bumps the ivar and method
 epochs before the object is made. In a loop the address and the layout stay the same, so the caches hit from the second step
-on.
+on. (With one entry per hash, two slots used in turn could share it and bump the epochs at every `new`: pathb-qbe-emit's 45
+slots did so 1,374 times in one run, all of its bumps but the first ones, and how often depended on the frames' sizes.)
 
 **The open world.** A redefinition of an accessor or of a sealed body is a new method number, so the next call escapes.
 `initialize` redefined changes the cell (the simple new no longer applies, and the site makes a heap object, which every
@@ -5839,6 +5858,12 @@ of the binary. `mrbbc_lower --compact` (`bc2cpp --mrbbc-compact`) makes a site a
   through `mrbbc_user_call_kw`, `method_missing`, NoMethodError, and the unwind flag as one result. The site keeps its builtins
   for the receivers no program method is for (the result -1). A splat, a `**h`, and a call bound to one method keep their form.
 - an instance variable is `mrbbc_getiv_ic` or `mrbbc_setiv_ic`;
+- `raise` and the other names of self's own that a class of the program defines are the same call; -1 is the builtin's branch;
+- a frozen String literal is `mrbbc_fstr_ic`, which reads its cell itself;
+- a Symbol literal is a load from `mrbbc_symcells`, an array of words that `mrbbc_sym_cells` fills once, right after
+  `mrbbc_symtab_init` (`sym_cells_fill`). The words are no constants: a name a native part interned before keeps its own id;
+- `a[i] = v` is `mrbbc_setidx` with no Array store in place, a send has no entry of its own (`spec_site`), and no instance is
+  reused by the escape tracking (`esc_prepare`);
 - `--no-enter-inline`, `--no-send-ic-inline`, `--no-inline-calls`, `--no-flt-inline`, `--no-mul-inline` and
   `--no-ivar-direct` are implied.
 
@@ -5846,6 +5871,10 @@ It is on by default from 20000 bodies (`kCompactIreps`), and `--no-compact` turn
 the lookup is the one every other site uses. A block record, an array or an object whose place depends on the method found goes
 to the heap before the call, as at any site whose branches are not written. A module (`--module`) is never compact, and
 `--no-ic` and `--no-sym-names` programs keep their sends.
+
+The C compiler matters as much as the lowering: tcc's code for a world is about four times clang's. For a binary to keep, pass
+`scripts/pathb-c-split.rb` `--cc="clang -std=gnu99 -Os -w -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables"`
+and link with `-fuse-ld=lld -Wl,--gc-sections,--icf=safe,-z,pack-relative-relocs`. tcc remains the faster build to try a change with.
 
 Two reductions apply without the switch. A test of the method number against more than four numbers (does this method keep its
 arguments?) is a search of a shared table (`mrbbc_id_in`) instead of a comparison each. And `mrbbc_mm_try` is
@@ -6069,6 +6098,139 @@ files are named as they were given to the compiler: `scripts/mrbbc-eval-units.rb
 concatenated files marked `# ---- PATH` back into them when `RT_CFLAGS` has the define (or `SPLIT=1`), so a frame names its
 file and its own line (`ScriptWorldMrbbcBuild.lower_ir` takes the list). `tests/mrbbc/backtrace/run.sh` is the test (the C
 backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
+
+### A fast entry for small methods that only read (`FAST_ENTRY`, `--no-fast-entry`)
+
+On by default (layout 8, `fast_entry_ir`). No bc2cpp counterpart. A method such as `def alive = @present && (@mask & 1) == 0` cost about 80 instructions a
+call, nearly all of them the frame: ten registers set to nil, the nine-word record for the collector, the arguments copied in, and every
+operation through the frame's memory. Such a method now starts with a second copy of its body that keeps the registers as words in temporaries, with no
+frame and no record (only for a method with required parameters alone: a `&block` parameter is a register that the entry fills). Each test the body's own code makes is made there too (a small integer, no overflow, self of the layout `IVAR_DIRECT` knows, a variable that is
+no unboxed Float), and one that fails jumps to the method's ordinary start.
+
+That restart is what makes it sound without any fact about the program: the fast code writes nothing, calls nothing and allocates nothing, so the ordinary code
+runs as if the call had just arrived, and raises or dispatches as it always did. Only two things of the program are read, both as the body's own code reads them: the names it
+defines (`&`, `|`, `^` and `!=` are the fast code's only when the program has no method of the name, as in `lower_send`), and the class layouts of `IVAR_DIRECT`, under the
+same guard.
+
+What a body may hold (`fast_body`; at most 200 instructions, required parameters only):
+
+- moves, constants (a closed constant's immediate or its slot of `mrbbc_cslots`), `GETIV`, comparisons, `+ - * /` of small integers, `&`, `|`, `^`, `>>`, `!`, `!=`, jumps and loops;
+- a reader called on another object and an item of an Array: the object's kind and its class word are tested as `RECV_GUARD` tests them, the item's index is a small
+  integer in range, and anything else leaves (an index out of range, whose answer is nil, too);
+- a call of another method that has fast code, on self (`direct_self_target`) or on a receiver whose class word tells the method. The callee's fast code is then a
+  function of its own, `mrb_mN_fe(self, arguments)`, that returns the value, or the word 8, which no value is, where it would have left; the caller leaves too.
+  That keeps the restart sound: a callee's fast code is as free of effects as the caller's.
+
+A word becomes a pointer by adding it to a null pointer loaded from `mrbbc_fe_null` (the IR has no conversion; gcc folds the load of a static that nothing writes).
+A method that takes a request for an unboxed Float result still has fast code: the request is taken before it, and a word returned without a Float given is the
+body's own answer for a value that is no Float local. A method that takes an array argument not made, or an object made in its caller's slot, has none.
+
+**Writes.** Fast code may also set a variable of self, call a writer on another object and store an item of an Array (`SETIV`, `name=`, `SETIDX`), under the tests the
+body's own inline code has (not frozen, the variable set already, the index in range). Each write is first recorded in an **undo log** (`put`: the address and the word
+it held; 16 entries, a slot of the entry function outside the frame, passed to the `_fe` functions that write). Fast code that leaves after a write goes through
+`undo`, which puts the words back, last first, and only then starts the body's own code. So the restart is still from what the call found. The fast code allocates
+nothing, so no collection can run while an old word is only in the log. A write that would not fit in the log leaves before it is made. `initialize` has no fast code: its
+writes are first sets, which are the body's own to do.
+
+**Facts.** The body's type facts are used as its own code uses them (`type_facts`, with `TYPE_FLOW`'s kinds): a small integer is not tested, an Array the facts
+prove exact is read with no test of its kind, and a receiver that is an instance of a proven class (or nil, which leaves) runs the one method its classes find with
+no test of its class word (`proven_arm`). A variable the type flow proves set and no Float (`flow_ivar`: an Integer, a flag, a String, an Array, an instance) is read
+from its slot with no test for an unset variable or an unboxed Float; a site's Array (`ARRAY_ELEMS`) counts as an Array there, and an item of one whose items are
+instances or nil is read with no test for an unboxed Float item. The facts hold in the fast code because it keeps each register as the body would, is entered
+by the calls the body is, and goes past an instruction only where the body's would have.
+
+| `rpg2k.rb`, battles/s on one core | `--no-fast-entry` | default |
+| --- | --- | --- |
+| default code generator | 1,620 | 1,990 |
+| C backend, gcc -O2 | 2,730 | 3,780 |
+
+**Calls from a body's own code.** Where the lowering binds a call to one method with fast code that writes nothing, the caller tries that code first on the words of the
+argument vector (`fe_wrap`) and makes the call it would have made where it leaves. gcc then inlines the callee's fast code into the caller (about 1.5 % on the simulator).
+
+An entry specialized by its arguments' types (`mrb_mN_tK`) has the fast code too when none of those types is a Float, which a caller may pass unboxed; its calls
+give the count, so there is no test of it (1.6 % fewer instructions on the simulator).
+
+A tool that must see every method start lowers with `--no-fast-entry` (`mrbbc-world-dump.rb`, `mrbbc-world-image.rb`, as they do with `--no-inline-calls`), and under
+`--world-enter` no fast code is called as a function (`g_fe_calls`): the method's own function reports the start, then runs its fast code.
+
+39 of the simulator's entries have fast code and 17 functions of it are called from fast code (`stat`, `attributes`, `restriction`, `skill_usable`, `clamp`, `alive`,
+the generator's `step`, `range` and `percent`, ...). gcc inlines the `_fe` functions into each other and gains more than QBE, which calls them.
+What is left are the large methods and those with Floats or allocations (`rollout`, `legal`, `skill_worth`, `resolve`).
+
+The tests are `fast_entry.rb`, `fast_entry_calls.rb` and `fast_entry_writes.rb` (each way in and out of the fast code; the last fails when the undo is left out),
+`fast_entry_open_ops.rb` and `fast_entry_open_calls.rb` (programs that define the operators, override a callee or a reader in a subclass or on one object, or give an
+Array subclass its own `[]`), and the counts in `run.sh`.
+
+
+### Where the compiled code is behind gcc's C++ (the battle simulator)
+
+`tools/battlesim/rpg2k.rb` is `rpg2k.hpp` statement for statement, so the two can be compared method by method (callgrind; the Ruby through the C backend and
+gcc -O2, the C++ with `-fno-inline` so that its methods can be told apart). A battle is 4.2 million instructions of compiled Ruby, 0.61 million of C++ without
+inlining and 0.30 million with it.
+
+| Method | calls a battle | Ruby, instructions a call | C++, not inlined |
+| --- | --- | --- | --- |
+| `Unit#alive` | 2,171 | 81 | 4 |
+| `clamp` | 1,744 | 82 | 8 |
+| `max` | 682 | 61 | 6 |
+| `skill_reaches` | 627 | 138 | 10 |
+| `skill_cost` | 464 | 143 | 9 |
+| `Rng#step` | 509 | 148 | 14 |
+| `restriction` | 348 | 148 | 19 |
+| `stat` | 1,478 | 387 | 54 |
+| `skill_usable` | 221 | 351 | 42 |
+| `attributes` | 411 | 233 | 43 |
+| `skill_base` | 286 | 457 | 76 |
+| `physical_hit` | 137 | 594 | 91 |
+| `check_end` | 91 | 955 | 171 |
+| `legal` | 69 | 2,397 | 369 |
+| `resolve` | 18 | 5,031 | 582 |
+
+No method stands out (the largest share is 10 %), and 83 % of the instructions are in compiled methods, not the runtime. The small methods are 10 to 20 times
+behind, the large ones 6 to 9. What the instructions are, by kind: 22 % register operations, 17 % stores to the stack, 15 % conditional branches, 13 % compares,
+10 % Float instructions, 7 % loads from objects, 6 % loads from the stack, 6 % globals. The causes, in the order of what they cost:
+
+1. **Values live in the frame's memory.** A method's registers are slots of a frame whose address the collector's record holds, so the C compiler cannot keep them
+   in machine registers or fold one operation into the next. Each operation loads its operands and stores its result. (`MRBBC_FRAME_REGS` moves them to temporaries
+   for QBE only.)
+2. **Every operand is tested.** `a < b` is two loads, the test of both tag bits, the compare, a store of the true or false word, and then the branch tests that word
+   again; `+` and `-` add an overflow test. C++ has a compare and a branch. Behind each such operation sits the Float and the runtime path, which is most of the code's size.
+3. **Calls.** 16,300 a battle, where gcc inlines every small one of the C++. A call writes its arguments to memory, the callee sets its frame and its record
+   (about 45 instructions before the body), and the caller reads `mrbbc_rt_unwind_pending` after it. `CALL_INLINE` takes none of the hot ones: `alive` has a `&`, and the
+   calls of `clamp` and `max` are in functions with an escape plan for Floats.
+4. **Reads of objects.** An instance variable is a guard of self's layout, the load, and tests for an unboxed Float and an unset variable. An Array item is the object
+   test, the kind, the index's tag, the negative index, the bound, the items' pointer and the Float item test: about 15 instructions for one or two.
+5. **Things that are one instruction in C++ and a runtime call here** (`!` and the lookup of `Math` were two more: `!` is now in place, and `Math` is a core constant when its gem is in the build). `size` of an Array (`mrbbc_send0`, 1,800 a battle), boxing a Float result (`mrbbc_flt_box`, Later: `-x` of a small integer is in place too, `Math`'s functions are found by their first byte before a `strcmp`, a growing Array starts with room for 8 items, and a reader or writer bound on an instance of a class with no subclass (`class_is_leaf`) reads the slot where it called the site's cache (4 % together).
+   2,300 a battle, each an allocation), the escape plan's count (`mrbbc_esc_bump`, 4,100), and a constant read through `mrbbc_getconst_lex` with a `strcmp` (640).
+6. **Booleans and nil as words.** `x.present && ...` compares with nil and false; a C++ `bool` is tested directly. An item of an Array may be nil (an index out of range), so its
+   receiver is tested at each send.
+
+After the fast code (`FAST_ENTRY`, above), a battle is 2.86 million instructions with gcc, 83 % of them in compiled methods. By kind, in the compiled code: 22 % register
+operations, 19 % compares, 18 % conditional branches, 9 % Float instructions, 8 % loads from objects, 7 % stores to the stack, 4 % loads from the stack. So keeping
+the frame's registers in machine registers can now save a tenth of the instructions at most, and the tests are more than a third. The fast code of `stat` still runs 186
+instructions a call against 54 for the C++: each reader tests that the class has a layout and the object the slot, and that the slot holds no unboxed Float and is set;
+each Array read tests the index's tag, adjusts a negative index, tests the bound and the item for an unboxed Float.
+
+After the steps since (fields read with no test, `-x` and `!` in place, readers of leaf classes, fast code in the specialized entries) a battle is 2.71 million
+instructions with gcc.
+
+**Unboxed Float pushes: tried, not kept.** `w << x` with x an unboxed Float local was lowered to a call that appends the double to the Array's unboxed items
+(with `[]` literals marked as Arrays that may keep them). The programs were right, and `rollout` made 340 fewer boxes a battle, but the doubles' own buffer is
+allocated and grown beside the items', and the instruction count did not move (+0.2 %). A Float's box is about 80 instructions through the pooled allocator, so
+all 2,300 boxes of a battle are some 3 % of it, not the 5 % first guessed.
+
+**First sets through a site's cache.** `mrbbc_setiv_ic` looked the variable's name up (a string compare in the symbol table) each time the variable was not set
+yet, that is in every `initialize`. When the cell's class has the slot it now takes it by the layout's symbol (`obj_ivar_add_at`): 1.5 % fewer instructions on the
+simulator, and more for programs that make many objects.
+
+**Frame registers for the C backend: tried, not kept.** A pass in `pathb-c-emit.rb` gave each frame word that a function loads or stores a C local, wrote the
+changed words back before each call and loaded the live ones again where ways meet (a forward pass for valid and dirty words, a backward one for liveness). The
+programs were right, with a collection at every allocation too, but slower: 22 % with a reload of every word after every call, 4 % with the lazy scheme (3.6 % more
+instructions). gcc already forwards a frame word from its store to its loads between two calls and loads it again only where it is read, so a pass can only add
+loads at the joins. What `MRBBC_FRAME_REGS` gains under QBE (4.5 %) gcc has by itself.
+
+`FAST_ENTRY` is the first step against 1 to 3 for the small methods. The numbers in this section were taken before the merge with `TYPE_FLOW`, on this branch's own facts (`PARAM_FACTS`, `ELEM_FACTS`, since dropped for `TYPE_FLOW`); the Frame registers pass for QBE (`MRBBC_FRAME_REGS`) was dropped in that merge too. What `TYPE_FLOW` does not have yet is the class of an Array's items (`s.unit[t].hp` has no receiver fact), which was worth about 10 % here.
+
 
 ## Deviations from mruby
 

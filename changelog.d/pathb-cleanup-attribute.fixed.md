@@ -1,0 +1,2 @@
+- Path B: in C++ the function of `__attribute__((cleanup))` runs when an exception ends the variable's scope, and between the destructors of the objects declared after the variable and before it, as with GCC. It is taken in lambdas, and no longer reported by `-fsanitize=address` at a `break`, `continue` or `goto`.
+- Path B's OpenMP: the memory of an `allocate` directive is given back when an exception ends the variable's scope or comes from the object's constructor.

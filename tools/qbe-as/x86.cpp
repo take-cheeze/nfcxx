@@ -270,6 +270,14 @@ struct TextEncoder : Encoder<Asm> {
 
 // a jump or call to the symbol of V
 void Asm::branch(uint8_t op, bool call, int cc, Value v, uint8_t rel) {
+	branched.calls++;
+	branched.at = cur->data.size();
+	branched.op = op, branched.call = call, branched.cc = cc, branched.rel = rel, branched.v = v;
+	branch_to(op, call, cc, v, rel);
+	branched.end = cur->data.size();
+}
+
+void Asm::branch_to(uint8_t op, bool call, int cc, Value v, uint8_t rel) {
 	if (!call && !rel) {
 		Frag f;
 		f.kind = cc >= 0 ? Frag::Jcc : Frag::Jmp;
@@ -322,6 +330,30 @@ void Asm::instruction(std::string_view name) {
 	}
 	line_insn();
 	cur->after_data = false;
+	if (*p == ' ' && starts_name(p[1]) && (p[1] < '0' || p[1] > '9') && name.size() <= 8 && !small && inputs.empty() && name.data() + name.size() == p) {
+		const char *b = p + 1, *e = b;
+		while (in_name(*e))
+			e++;
+		uint64_t key = 0;
+		memcpy(&key, name.data(), name.size());
+		Jump &j = jumps[(key * 0x9e3779b97f4a7c15ull) >> 58];
+		if (*e == '\n' && !(e - b == 1 && *b == '.') && (j.key != key || j.known != 2)) {
+			if (j.key == key) {
+				p = e;
+				Value v;
+				v.add = sym({b, (size_t)(e - b)});
+				return branch(j.op, j.call, j.cc, v, 0);
+			}
+			const size_t at = cur->data.size(), fixups = cur->fixups.size(), frags = cur->frags.size();
+			branched.calls = 0;
+			encode(name);
+			const bool is = branched.calls == 1 && branched.at == at && branched.end == cur->data.size() && !branched.rel && !branched.v.sub && !branched.v.c &&
+			                branched.v.add && branched.v.add->name == std::string_view(b, (size_t)(e - b)) && p == e &&
+			                cur->fixups.size() + cur->frags.size() == fixups + frags + 1;
+			j.key = key, j.known = is ? 1 : 2, j.op = branched.op, j.call = branched.call, j.cc = (int8_t)branched.cc;
+			return;
+		}
+	}
 	// The line as a key, when it is plain: the name and what follows it in the source, with no comment, string or second statement.
 	const char *q = p;
 	bool plain = inputs.empty() && name.data() + name.size() == p;

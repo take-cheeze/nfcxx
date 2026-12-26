@@ -92,6 +92,9 @@ struct Alloc_ {
       if (D[v] == Inf) touched.push_back(v);
       if (d < D[v]) D[v] = d;
     };
+    // (without a jump back, the blocks after a block are done before it: once is exact)
+    bool back = false;
+    for (size_t k = 0; k < n; k++) succs(f.blk[k], [&](int32_t s) { back = back || (size_t)s <= k; });
     for (int round = 0, ch = 1; ch; round++) {
       ch = 0;
       for (size_t k = n; k-- > 0;) {
@@ -132,7 +135,8 @@ struct Alloc_ {
         // (a value may be in the list twice when its use follows its definition's mark: the first keeps)
         std::sort(in.begin(), in.end(), [](const Live &a, const Live &c) { return a.v < c.v || (a.v == c.v && a.dist < c.dist); });
         in.erase(std::unique(in.begin(), in.end(), [](const Live &a, const Live &c) { return a.v == c.v; }), in.end());
-        if (in.size() != bi[k].in.size()) ch = 1;
+        if (!back) {
+        } else if (in.size() != bi[k].in.size()) ch = 1;
         else if (round < 2) ch = 1;   // (the distances are settled well enough after that)
         bi[k].in.assign(in.begin(), in.end());
       }
@@ -397,11 +401,12 @@ struct Alloc_ {
         // room: what has to be outside of F
         bool dtied = x.tied && x.d && x.fd == NoReg;
         for (int c = 0; c < 2; c++) {
-          int cap = mc.count[c] - __builtin_popcountll(F & mc.regs[c]);
+          int cap = mc.count[c] - (F & mc.regs[c] ? __builtin_popcountll(F & mc.regs[c]) : 0);
           int want = 0;
           for (int32_t v : U)
             if (kind(f.cls[v]) == c && stamp[v] == clock && fixed[v] != clock && !inW[v]) want++;   // reloads
           if (dtied && kind(f.cls[x.d]) == c && !(x.a && stamp[x.a] == clock && nu[x.a] >= Inf)) want++;
+          if ((int)inr[c].size() + want <= cap) continue;   // (room for all of them, whatever they are)
           int have = 0;
           for (int32_t v : inr[c]) {
             if (stamp[v] == clock) {
@@ -429,9 +434,20 @@ struct Alloc_ {
           int nd = (x.d && kind(f.cls[x.d]) == c) + (x.d2 && kind(f.cls[x.d2]) == c);
           while ((int)inr[c].size() + nd > mc.count[c]) event(i, EvictAfter, farthest(c, [&](int32_t) { return true; }));
         }
-        if (x.op == MCall)
+        if (x.op == MCall) {
+          // mips: an address in the frame, or a small number, is one instruction wherever it is made: it takes no register over
+          // the call (which would be one that the function has to save), and is made again behind it
+          std::vector<int32_t> again;
           for (auto &w : inr)
-            for (int32_t v : w) cross[v] = 1;
+            for (int32_t v : w) {
+              const MIns *m = remat[v] ? &made[remat[v] - 1] : nullptr;
+              if (mc.arch == MP && m && !m->fp && v != x.d && v != x.d2 &&
+                  ((m->op == MImm && m->imm >= -32768 && m->imm < 65536) || (m->op == MLea && m->mem.slot >= 0)))
+                again.push_back(v);
+              else cross[v] = 1;
+            }
+          for (int32_t v : again) event(i, EvictAfter, v);
+        }
         if (x.d) {
           nu[x.d] = dn;
           if (dn < Inf) take(x.d);

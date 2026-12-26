@@ -129,6 +129,31 @@ void tier_view(Node* n, TierView& v) {
       v.kind = TV::K_COND;
       v.kids = {cn->c_, cn->a_, cn->b_};
     }
+  } else if (CoalesceNode* co = dynamic_cast<CoalesceNode*>(n)) {
+    v.kind = TV::K_COALESCE;
+    v.kids = {co->l_, co->r_};
+  } else if (BindNode* bn = dynamic_cast<BindNode*>(n)) {
+    v.kind = TV::K_BIND;
+    v.slot = bn->slot_;
+    v.flag = bn->check_;
+    v.kids = {bn->e_};
+  } else if (TempNode* tn = dynamic_cast<TempNode*>(n)) {
+    v.kind = TV::K_TEMP;
+    v.slot = tn->slot_;
+  } else if (VaIndexNode* vi = dynamic_cast<VaIndexNode*>(n)) {
+    if (vi->name_) {
+      if (vi->name_->view() == "n") {  // (any other field of the table is nil: not a number)
+        v.kind = TV::K_VAINDEX;
+        v.name = vi->name_;
+      }
+    } else if (vi->key_) {
+      v.kind = TV::K_VAINDEX;
+      v.kids = {vi->key_};
+    }
+  } else if (FieldTab* ft = dynamic_cast<FieldTab*>(n)) {  // only the class a field read of a table has settled into
+    v.kind = TV::K_FIELD;
+    v.kids = {ft->obj_};
+    v.name = ft->name_;
   } else if (IndexArr* ia = dynamic_cast<IndexArr*>(n)) {  // only the class a table read with integer keys has settled into
     v.kind = TV::K_INDEX;
     v.kids = {ia->obj_, ia->key_};

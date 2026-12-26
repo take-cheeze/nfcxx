@@ -1,0 +1,29 @@
+[6, true, 3, 3]
+["raised", "raised", nil, nil]
+[3.0, true, 1.5, 1.5]
+[2, "raised", 3.0]
+"raised"
+"raised"
+4
+3
+5.0
+5.0
+"raised"
+"raised"
+10
+1
+4
+nil
+nil
+[1, 9, 3, 7, nil, nil, 1]
+[1, 9, 3, 7, nil, nil, 1]
+7
+1
+"frozen"
+1
+20
+"raised"
+"odd 1"
+"raised"
+"raised"
+9

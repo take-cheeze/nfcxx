@@ -311,6 +311,9 @@ class CudaDevicePlan
   end
 
   def amd? = env("NFCXX_CUDA_TARGET", "nvidia") == "amdgpu"
+  def vulkan? = env("NFCXX_CUDA_TARGET", "nvidia") == "vulkan"
+  # not NVIDIA's: one image for all the kernels, and no PTX
+  def one_image? = amd? || vulkan?
 
   def emit_line(kind, argv)
     line = [kind, *argv].join(@tabs ? "\t" : " ")
@@ -441,8 +444,8 @@ class CudaDevicePlan
     @kernels = File.readlines(kfile, chomp: true).reject(&:empty?)
     return [] if @kernels.empty?
 
-    if amd?
-      amd_build
+    if one_image?
+      device_build
     else
       device_build
       finish
@@ -464,7 +467,7 @@ class CudaDevicePlan
 
   # The settings that the link repeats: units are compiled together only when all of them are the same
   def lto_settings
-    target = amd? ? { "NFCXX_CUDA_TARGET" => "amdgpu", "NFCXX_AMDGPU_ARCH" => amd_tools[0] } : { "NFCXX_SM" => @sm }
+    target = vulkan? ? { "NFCXX_CUDA_TARGET" => "vulkan" } : amd? ? { "NFCXX_CUDA_TARGET" => "amdgpu", "NFCXX_AMDGPU_ARCH" => amd_tools[0] } : { "NFCXX_SM" => @sm }
     target.merge(
       "NFCXX_CUDA_JIT" => env("NFCXX_CUDA_JIT", "0") == "1" ? "1" : "0", "NFCXX_INLINE_DEVICE" => env("NFCXX_INLINE_DEVICE", "1"),
       "NFCXX_PROMOTE_SLOTS" => promote_slots, "NFCXX_UNROLL" => unroll, "NFCXX_STRUCT_SLOTS" => struct_slots,
@@ -603,7 +606,7 @@ class CudaDevicePlan
     ir.scan(/^\(global "((?:[^"\\]|\\.)*)"[^\n]* \(extern\)/).flatten.select { |n| ir.include?("@\"#{n}\"") }
   end
 
-  def image_ext = amd? ? "hsaco" : @ext
+  def image_ext = vulkan? ? "nvk" : amd? ? "hsaco" : @ext
 
   # The images of the module in the file IR, in @groups_dir with groups.txt, for the kernels NAMES and the variables VARS (IR
   # names). KEY: its entry in the cache, or nil; RAW is stored there too. Returns false as emit_groups does.
@@ -623,8 +626,8 @@ class CudaDevicePlan
     File.write(roots, names.map { |k| "#{k}\n" }.join)
     ir_opt(ir, err: err, roots: roots)
     opts = names.map { |k| "--kernel-ir=#{k}" } + vars.map { |v| "--var=#{v}" }
-    done = amd? ? amd_image(ir, names, opts, err: err, any: any) : emit_groups(ir, opts, err: err, any: any)
-    assemble_groups(err: any ? err : nil) if done && !amd?
+    done = vulkan? ? vulkan_image(ir, names, opts, err: err, any: any) : amd? ? amd_image(ir, names, opts, err: err, any: any) : emit_groups(ir, opts, err: err, any: any)
+    assemble_groups(err: any ? err : nil) if done && !one_image?
     if entry
       cache_log("== #{@base}.cu device image\nkey #{key}\nmiss")
       cache_put(entry, raw, done)
@@ -652,7 +655,9 @@ class CudaDevicePlan
   # device_key's text for the device unit in @dev.cpp, and what else these stages depend on. WHAT: a unit or a link's module.
   def image_key(what)
     text = "#{device_key}\n#{what} #{lto? ? 1 : 0} #{File.exist?("#{@dev}.vars.key") ? File.read("#{@dev}.vars.key") : ""}\n"
-    if amd?
+    if vulkan?
+      text << "vulkan\n#{File.file?(vulkan_emit) ? sha_line(vulkan_emit) : "missing\n"}#{env("NFCXX_GLSLC", "glslc")}\n"
+    elsif amd?
       arch, clang = amd_tools
       emit = "#{@root}/build/pathb-amdgpu-emit"
       text << "amdgpu #{arch}\n#{File.file?(emit) ? sha_line(emit) : "missing\n"}#{Open3.capture2e(clang, "--version")[0]}"
@@ -703,12 +708,12 @@ class CudaDevicePlan
       file, *kernels = l.split
       next unless file
       kernels.each { |k| index[k] = images.size }
-      if vars.any? && !amd?
+      if vars.any? && !one_image?
         File.binread("#{@groups_dir}/#{file}").scan(/^\.visible \.(?:global|const) \.align \d+ \.b8 ([^\s\[]+)\[/) { |(v)| (index[v] ||= []) << images.size }
       end
       images << "#{@groups_dir}/#{file.delete_suffix(".ptx")}.#{image_ext}"
     end
-    vars.each { |v| index[v] = [0] } if amd?
+    vars.each { |v| index[v] = [0] } if one_image?
     [images, index]
   rescue CudaStop
     nil
@@ -770,6 +775,7 @@ class CudaDevicePlan
 
   # the device image: cu_device_build (or cu_amd_build), with the groups in @groups_dir. A cache hit copies them instead.
   def device_build
+    return vulkan_build if vulkan?
     return amd_build if amd?
 
     group(fail_status: 1) do
@@ -836,7 +842,7 @@ class CudaDevicePlan
   # the groups' cubins (ptxas, NFCXX_CUDA_JIT=0), the store of a miss in the device image cache, then the embedding of the
   # images into the copy (cu_rewrite's last step, appended with >>)
   def finish
-    return if amd?
+    return if one_image?
 
     unless cache_hit?
       assemble_groups
@@ -934,7 +940,7 @@ class CudaDevicePlan
   # more block per SM by one allocation step (8 registers a thread) is compiled again with that cap, kept when nothing
   # spills (scripts/ptxas-occupancy.rb)
   def occupancy = env("NFCXX_CUDA_OCCUPANCY", "1")
-  def nsw_opts = nsw == "1" && !amd? ? ["--nsw"] : []
+  def nsw_opts = nsw == "1" && !one_image? ? ["--nsw"] : []
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
   def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
@@ -960,6 +966,42 @@ class CudaDevicePlan
       run_cmd("mv", "#{ir}.opt", ir)
     end
     group { cp(ir, "#{keep}.post") } if keep
+  end
+
+  def vulkan_emit = "#{@root}/build/pathb-vulkan-emit"
+
+  def vulkan_opts = [*("--fast-math" if fast_math == "1"), *("--fmad=off" if fmad == "0")]
+
+  # the tool, and the runtime that the program links with (-lnfcxx_cudart_vk, docs/notes/cuda-vulkan.md)
+  def vulkan_tools
+    ensure_tool("#{@root}/tools/pathb-vulkan-emit", vulkan_emit)
+    ensure_tool("#{@root}/lib/vulkan", "#{@root}/build/libnfcxx_cudart_vk.so")
+  end
+
+  # NFCXX_CUDA_TARGET=vulkan: the same device IR, then pathb-vulkan-emit, which runs glslc, and the embed.
+  def vulkan_build
+    group(fail_status: 1) { vulkan_tools }
+    group(fail: front_end_message, fail_status: 2) do
+      out_to("#{@dev}.ir")
+      run_cmd(pathb_dump, "--cuda-device", *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
+    end
+    ir_opt("#{@dev}.ir")
+    group { run_cmd(vulkan_emit, *vulkan_opts, *@kernels.map { |k| "--kernel=#{k}" }, "--out=#{@dev}.shaders", "--image=#{@dev}.nvk", "#{@dev}.ir") }
+    group do
+      app_to(@copy)
+      run_cmd(ptx_emit, "--embed", "#{@dev}.nvk", "#{@dev}.ir", "#{@dev}.kernels", "#{@dev}.kernels.addr")
+    end
+  end
+
+  # The image of IR (build_image), as the one group of @groups_dir. Returns false as emit_groups does.
+  def vulkan_image(ir, names, opts, err: nil, any: false)
+    st = group(soft: true, err: err) do
+      vulkan_tools
+      run_cmd("mkdir", "-p", @groups_dir)
+      run_cmd(vulkan_emit, *vulkan_opts, *opts, "--out=#{@dev}.shaders", "--image=#{@groups_dir}/g0000.nvk", ir)
+    end
+    File.write("#{@groups_dir}/groups.txt", "g0000.ptx #{names.join(" ")}\n") if st == 0
+    emitted?(st, err, any)
   end
 
   # cu_amd_build: the same device IR, then pathb-amdgpu-emit, clang for the amdgcn target and the embed.

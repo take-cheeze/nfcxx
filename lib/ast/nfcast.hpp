@@ -279,6 +279,11 @@ struct Stats {
   std::uint64_t tier_cache_hits = 0;  // versions loaded from the cache without running the driver
   std::uint64_t tier_share_hits = 0;  // versions that took the shared object of an earlier one with the same Merkle hash (TierOptions::share)
   std::uint64_t tier_share_conflicts = 0;  // share == 2: a hash hit whose generated code is not the code of the entry (must stay 0)
+  std::uint64_t tier_jit = 0;           // versions whose code pathb-jit made or loaded in this process (TierOptions::route Jit)
+  std::uint64_t tier_jit_fallbacks = 0; // versions that route gave to the shared-object route (pathb-jit not built, a refused unit)
+  std::uint64_t tier_jit_upgrades = 0;  // versions that went from pathb-jit's code to their shared object (TierOptions::upgrade)
+  std::uint64_t tier_il = 0;            // versions whose IL the tier wrote itself: no child process (TierOptions::route Il)
+  std::uint64_t tier_il_fallbacks = 0;  // versions that route gave to the Jit route (a unit its writer does not take, IL pathb-jit refused)
   std::uint64_t tier_ineligible = 0;  // functions that are not numeric kernels (counted once per function)
   std::uint64_t tier_failed = 0;      // versions whose compile failed (no driver, a compiler error, a timeout, a dlopen error)
   std::uint64_t tier_calls = 0;       // calls that ran as native code
@@ -303,6 +308,11 @@ struct Stats {
   std::uint64_t jit_tierups = 0;       // times machine code left a loop because its iterations reached TierOptions::jit_tierup
   std::uint64_t jit_call_mismatches = 0;  // calls in compiled code whose result was not the kind the code expected: the statement that
                                           // made the call was finished by the interpreter, and the loop went on in the interpreter from there
+  std::uint64_t jit_grows = 0;         // table stores outside the array part that compiled code made through Table::set_int (an append,
+                                       // a store that grows the table or goes to the hash part) instead of leaving for them
+  std::uint64_t jit_versions = 0;      // versions of a loop's code made after its first, for other kinds of locals or elements (each
+                                       // also counts in jit_compiled)
+  std::uint64_t jit_safepoints = 0;    // times compiled code left at a loop edge for a safe point of the collector, and went on
   // Compute count (docs/notes/ast.md, "Stats"; docs/notes/profiler.md, "Next steps", item 3): one per evaluation of a node by the
   // interpreter, counted where the node's eval, evalMulti or exec runs. Nodes run by compiled code (the tier, the JIT) count nothing.
   // Counted only in a build with NFCAST_COUNT_NODES defined; otherwise it stays 0.
@@ -330,6 +340,25 @@ struct TierOptions {
                                     // runs it until then (0: never; NFCAST_JIT_TIERUP=n; docs/notes/ast.md, "JIT tier-up")
   unsigned share = 0;               // 1: versions with the same Merkle hash of their lowered form share one shared object (NFCAST_TIER_SHARE=1;
                                     // docs/notes/astro.md, "lib/ast spike"); 2: the same, but every version is still generated and compared
+  // How the generated C++ becomes code (docs/notes/ast.md, "Compiling"). SharedObject: `nfcxx -shared` and dlopen. Jit (opt-in;
+  // NFCAST_TIER_JIT=pathb in the environment makes it the default): Path B's front half writes the unit's QBE IL in the child
+  // process and pathb-jit (tools/pathb-jit) compiles it in this process: no QBE, assembler, linker, shared object or dlopen. A unit
+  // the route cannot take (pathb-jit not built, a profile build, IL that Path B or pathb-jit refuses) goes the SharedObject way.
+  // Il (opt-in; NFCAST_TIER_JIT=il): the tier writes the unit's IL itself, from the typed lowered form, and pathb-jit compiles it in
+  // this process: no C++, no front end, no child process at all ("The IL written by the tier"). A unit that route does not take
+  // goes the Jit way, and from there the SharedObject way.
+  enum Route { SharedObject, Jit, Il };
+  static Route default_route();     // Jit when the environment has NFCAST_TIER_JIT=pathb, Il when it has NFCAST_TIER_JIT=il, else SharedObject
+  Route route = default_route();
+  bool direct = true;               // Jit: the child is Path B's compiler (scripts/pathb-cc.rb next to the driver), not the whole
+                                    // driver, when it is there (NFCAST_TIER_DIRECT=0: always the driver)
+  std::string jit_lib;           // Jit: the library to dlopen; default: $NFCAST_TIER_JIT_LIB, $NFCEVAL_JIT_LIB,
+                                    // build/pathb-jit/libpathb-jit.so next to the driver or in this source's checkout, "libpathb-jit.so"
+  bool upgrade = false;             // Jit: while pathb-jit's code runs, the unit's shared object is built in the background (in both
+                                    // modes) and takes the calls once it is loaded; a later run loads it from the cache
+                                    // (NFCAST_TIER_UPGRADE=1; not with share)
+  unsigned il_max = ~0u;            // Il: only the first IL_MAX units are written as IL, the others go the Jit way (NFCAST_TIER_IL_MAX=n:
+                                    // to find the unit whose IL is wrong by halving, and for the tests of the way back)
   bool profile = false;             // the generated C calls __nfcxx_prof_enter / __nfcxx_prof_exit around every function (the profiler
                                     // runtime, lib/prof, is linked into each shared object; the compiles use the gcc back end). The
                                     // compile cache key and the Merkle hash include it, so plain and instrumented code never replace

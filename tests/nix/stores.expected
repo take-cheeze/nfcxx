@@ -58,6 +58,9 @@ HASH-eb
 --- store make-content-addressed --from s6 /nix/store/HASH-eb
 error: path '/nix/store/HASH-eb' is not valid
 exit
+=== a large archive in a cache of files
+zstd: the same
+none: the same
 === roots-daemon
 --- nix-store --gc --print-roots --store local?root=D/st&use-roots-daemon=true
 error: connecting to the roots daemon at 'D/st/nix/var/nix/gc-roots-socket/socket': No such file or directory

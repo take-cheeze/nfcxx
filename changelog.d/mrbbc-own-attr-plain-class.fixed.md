@@ -1,0 +1,1 @@
+- mrbbc: a program whose plain class has an instance method named `attr`, `attr_reader`, `attr_writer` or `attr_accessor` keeps its bound accessors and its type flow. Only a definition a class object can answer (a singleton method, a top-level def, a module's, a class under `Module` or with mixins) makes accessors run-time ones.

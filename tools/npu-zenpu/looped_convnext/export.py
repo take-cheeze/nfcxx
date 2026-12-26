@@ -19,6 +19,7 @@ from onnx import numpy_helper
 EPS = 1e-6
 DPU_NORM = (96, 192)  # block widths whose LayerNorm runs on the DPU; the wider ones lose too much in fp16
 U8_GRN = (384,)  # block widths whose GRN output is worth quantizing
+FREEZE = (96, 192)  # block widths whose GRN may be frozen: a constant for its Nx; the wider stages lose too much accuracy
 U8_NORM = (192, 384)  # block widths whose LayerNorm output is worth quantizing
 POOLS = {56: (8, 7), 28: (7, 4), 14: (7, 2), 7: (7,)}  # the mean over an n x n map as strided averages, 8 x 8 at most
 
@@ -42,12 +43,22 @@ def load(folder):
     return cfg["stage_depths"], cfg["stage_repeats"], w
 
 
-class Builder:
-    """plain: as PyTorch exports it. int8: weights of the convolutions in int8, one scale an output channel. ranges: from
-    calibrate(), the depthwise convolutions' inputs, and the outputs of U8_NORM's LayerNorms and U8_GRN's GRNs, in uint8. probe: a dict that gets {range name: tensor} instead."""
+def load_distilled(path):
+    """(weights, frozen, scales) of a file of distil.py"""
+    with np.load(path) as z:
+        return tuple({k[2:]: z[k] for k in z.files if k.startswith(c)} for c in ("w:", "n:", "s:"))
 
-    def __init__(self, plain=False, int8=False, ranges=None, probe=None):
+
+class Builder:
+    """plain: as PyTorch exports it. int8: weights of the convolutions in int8, one scale an output channel. frozen: from
+    freeze(), constants for the Nx of some GRNs. scales: from distil.py, constants for the 1 / sigma of some LayerNorms, by
+    the name of their block's GRN. ranges: from calibrate(), the depthwise convolutions' inputs, and the outputs of U8_NORM's
+    LayerNorms, U8_GRN's GRNs and the GELUs before frozen GRNs, in uint8. probe, nx: dicts that get {range name: tensor} and
+    {GRN's name: its Nx} instead."""
+
+    def __init__(self, plain=False, int8=False, ranges=None, probe=None, frozen=None, nx=None, scales=None):
         self.plain, self.int8, self.ranges, self.probe = plain, int8, ranges, probe
+        self.frozen, self.nx, self.scales = frozen or {}, nx, scales or {}
         self.nodes, self.inits, self.n, self.turn = [], {}, 0, 0  # turn: the pass being written
 
     def const(self, name, a):
@@ -115,11 +126,24 @@ class Builder:
         y = self.conv(self.quantized(x, p + "in"), p + "dwconv", w, group=c, pads=[k // 2] * 4)
         if self.plain:
             return self.op("Add", [x, self.plain_tail(y, p, w)])
-        y = self.layernorm(y, p + "norm", w, size)
-        if c in U8_NORM:
-            y = self.quantized(y, p + "norm")
-        y = self.conv(y, p + "pwconv1", w)
+        key = "%sgrn@%d" % (p, self.turn)
+        if key in self.scales:  # LayerNorm with a constant 1 / sigma: all of it inside pwconv1
+            k, name = w[p + "pwconv1.weight"], "%spwconv1@%d" % (p, self.turn)
+            m = k * (w[p + "norm.weight"] * self.scales[key])
+            y = self.conv(self.quantized(y, p + "norm"), name, {
+                name + ".weight": m - m.mean(1, keepdims=True), name + ".bias": w[p + "pwconv1.bias"] + k @ w[p + "norm.bias"]})
+        else:
+            y = self.layernorm(y, p + "norm", w, size)
+            if c in U8_NORM:
+                y = self.quantized(y, p + "norm")
+            y = self.conv(y, p + "pwconv1", w)
         y = self.op("Gelu", [y])
+        if key in self.frozen:  # GRN with a constant Nx: y * (1 + gamma * Nx) + beta, inside pwconv2
+            scale = 1 + w[p + "grn.gamma"].reshape(-1) * self.frozen[key]
+            k, name = w[p + "pwconv2.weight"], "%spwconv2@%d" % (p, self.turn)
+            bias = w[p + "pwconv2.bias"] + k @ w[p + "grn.beta"].reshape(-1)
+            y = self.conv(self.quantized(y, p + "gelu"), name, {name + ".weight": k * scale, name + ".bias": bias})
+            return self.op("Add", [x, y])
         # GRN: y + gamma * y * Nx + beta. Nx, a ratio of norms, is the same for root mean squares as for root sums.
         g = self.op("Mul", [y, y])
         for a in POOLS[size]:
@@ -127,6 +151,8 @@ class Builder:
             g = self.op("Conv", [g, f], group=4 * c, strides=[a, a])
         g = self.op("Sqrt", [g])
         nx = self.op("Div", [g, self.op("Add", [self.op("ReduceMean", [g, self.axes(1)], keepdims=1), self.f(EPS)])])
+        if self.nx is not None:
+            self.nx[key] = nx
         gamma, beta = (self.const(p + s, w[p + s].reshape(1, -1, 1, 1)) for s in ("grn.gamma", "grn.beta"))
         y = self.op("Mul", [y, self.op("Add", [self.op("Mul", [nx, gamma]), self.f(1.0)])])
         y = self.op("Add", [y, beta])
@@ -175,17 +201,35 @@ def classifier(depths, repeats, w, size=224, **form):
     return m
 
 
-def calibrate(depths, repeats, w, images, percentile=99.99):
-    """{range name: (low, high)} of the quantized activations over `images` (normalized [1, 3, H, W]), for each
-    pass of a block its own: the activations drift from pass to pass."""
+def outputs(model, names, images):
+    """Runs `model`; yields {key: array} an image for `names`, {key: tensor}."""
     import onnxruntime as ort
 
-    probe = {}
-    m = classifier(depths, repeats, w, size=images[0].shape[-1], probe=probe)
-    m.graph.output.extend(h.make_tensor_value_info(t, T.FLOAT, None) for t in probe.values())
-    sess = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"])
-    seen = {k: [] for k in probe}
+    model.graph.output.extend(h.make_tensor_value_info(t, T.FLOAT, None) for t in names.values())
+    sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
     for x in images:
-        for key, y in zip(probe, sess.run(list(probe.values()), {"image": x})):
-            seen[key].append(np.percentile(y, [100 - percentile, percentile]))
-    return {k: (float(np.min(v)), float(np.max(v))) for k, v in seen.items()}
+        yield dict(zip(names, sess.run(list(names.values()), {"image": x})))
+
+
+def calibrate(depths, repeats, w, images, percentile=99.99, frozen=None, scales=None):
+    """{range name: (low, high)} of the quantized activations over `images` (normalized [1, 3, H, W]), for each
+    pass of a block its own: the activations drift from pass to pass."""
+    probe = {}
+    m = classifier(depths, repeats, w, size=images[0].shape[-1], probe=probe, frozen=frozen, scales=scales)
+    seen = [{k: np.percentile(y, [100 - percentile, percentile]) for k, y in out.items()} for out in outputs(m, probe, images)]
+    return {k: (float(min(v[k][0] for v in seen)), float(max(v[k][1] for v in seen))) for k in probe}
+
+
+def freeze(depths, repeats, w, images, keep=()):
+    """{GRN's name: its mean Nx over `images`} for the GRNs of FREEZE's widths but those of `keep` ("0.0@3": features.0,
+    block 0, pass 3). The images should cover all the classes."""
+    nx = {}
+    m = classifier(depths, repeats, w, size=images[0].shape[-1], nx=nx)
+    short = {k.replace("features.", "").replace("stage.", "").replace(".grn", ""): k for k in nx}
+    kept = {short[k] for k in keep}
+    nx = {k: v for k, v in nx.items() if k not in kept and len(w[k.split("@")[0] + ".beta"].reshape(-1)) // 4 in FREEZE}
+    total = {k: 0.0 for k in nx}
+    for out in outputs(m, nx, images):
+        for k, v in out.items():
+            total[k] = total[k] + v.reshape(-1).astype(np.float64)
+    return {k: (v / len(images)).astype(np.float32) for k, v in total.items()}

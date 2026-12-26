@@ -1,0 +1,12 @@
+# Builds build/libnfcxx_cudart_vk.so, the CUDA runtime on Vulkan (docs/notes/cuda-vulkan.md). Run: ninja -C lib/vulkan.
+ninja_required_version = 1.7
+root = ../..
+
+rule lib
+  command = $${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -Wno-missing-field-initializers -fPIC -shared -Wl,-Bsymbolic -MMD -MF $out.d $in -o $out -lvulkan
+  depfile = $out.d
+  deps = gcc
+  description = LIB $out
+
+build $root/build/libnfcxx_cudart_vk.so: lib runtime.cpp
+default $root/build/libnfcxx_cudart_vk.so

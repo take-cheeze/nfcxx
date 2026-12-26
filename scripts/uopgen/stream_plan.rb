@@ -18,11 +18,18 @@ module UopGen
     # items: [[key, bytes, first, last]] in the order they are placed, each live from `first` to `last`. Returns [{ key => place }, bytes].
     # Keys are compared by identity.
     def place(items, align = 1)
+      place_apart(items, align) { |(_, _, f, l), (_, _, first, last)| l < first || last < f }
+    end
+
+    # items: [[key, bytes, ..]]: any two of which the block says that they are never in use at the same time may share memory, however that is
+    # known (steps in a row; vtcm_plan.rb: what waits for what)
+    def place_apart(items, align = 1)
       done = []
       at = {}.compare_by_identity
-      items.each do |key, bytes, first, last|
-        at[key] = first_fit(done.filter_map { |lo, hi, f, l| [lo, hi] if f <= last && l >= first }, bytes, align)
-        done << [at[key], at[key] + bytes, first, last]
+      items.each do |item|
+        key, bytes, = item
+        at[key] = first_fit(done.filter_map { |lo, hi, other| [lo, hi] unless yield(item, other) }, bytes, align)
+        done << [at[key], at[key] + bytes, item]
       end
       [at, done.map { |d| d[1] }.max || 0]
     end

@@ -24,8 +24,9 @@ generates a program that Core ML compiles for the ANE, and **Core ML decides, pe
 
 ## Rendering
 
-- Float32 nodes are Float16 inside (`CoreMLOptions::fp16`), which is what the ANE computes in; inputs and outputs are Float32. With
-  `fp16 = false` the program is Float32, for the CPU or the GPU.
+- Float32 nodes are Float16 inside (`CoreMLOptions::fp16`), which is what the ANE computes in, and so are the inputs and
+  outputs: the module converts them, and the ANE has no casts to do (some 15% off the matmuls below). With `fp16 = false` the program
+  is Float32, for the CPU or the GPU.
 - `Expand` writes nothing: the tensor keeps size 1 on the broadcast axes, and Core ML's operations broadcast. A `tile` is written only
   where an operation needs the elements.
 - A `ReduceSum` of a `Mul` becomes a `matmul` when every summed axis is in both operands: the axes both have are batch axes, those
@@ -58,18 +59,39 @@ generates a program that Core ML compiles for the ANE, and **Core ML decides, pe
 
 ### Bugs of the ANE's compiler (macOS 26.5, M4)
 
-Found by comparing random programs on `ANEModule` with the interpreter. Core ML gives its ANE programs to the same compiler, so
-expect them there too (not tested).
+Found by comparing random programs with the interpreter, on `ANEModule` and on Core ML, which gives its ANE programs to the same
+compiler.
 
-- **Several reductions: one can get another's values.** Of random programs with 4 to 7 different reductions 7% were wrong, and 25% of
-  those that return one of four reductions twice; not seen with fewer than four. A program is wrong in every run or in none. Worked
-  around: in Float16 a sum is written -sum(-x) and a maximum -min(-x), which are exact and cost some 12% in a program of reductions
-  only; and a value that several outputs have is one output of the program, which the module copies. Not worked around: with Float32
-  inputs and outputs (without `CoreMLOptions::ane`), 3 of 4500 random programs still had it. With `ane` none of some 15000 had.
+- **Several reductions: one can get another's values.** It depends on which reductions a program has, hardly on their sizes, and a
+  program is wrong in every run or in none. Written as `reduce_sum(x)` and `reduce_max(x)`, 7% of the random programs with 4 to 7
+  different reductions were wrong on `ANEModule`, and 25% of those that return one of four reductions twice; not seen with fewer than
+  four. What the renderer does, all of it exact:
+  - a maximum is -min(-x); a value that several outputs have is one output of the program, which the module copies; inputs and outputs
+    are Float16 (with Float32 ones 1 or 2 programs in 1000 on Core ML were wrong);
+  - with `CoreMLOptions::ane` a sum is a `matmul` with ones. None of 6500 random programs was wrong, nor any set of maxima and sums of
+    two inputs along two axes (255 sets, beside each of 9 other outputs). With -sum(-x) 23 of those 2295 were: `max` and `sum` of `x`
+    and `y`, all along one axis, beside `x * y`, for example;
+  - for Core ML a sum is -sum(-x), because its CPU code adds the terms of a Float16 product in Float16 (600 of them: up to 0.1 off).
+    With that 1 of some 9000 random programs, a sum with 5 other reductions, was wrong on the ANE. So for four reductions or more with a
+    sum among them `render_coreml` makes both programs, and `CoreMLModule::build` asks Core ML where it would run them: the one with
+    -sum(-x) is used if fewer than four of its reductions are on the ANE, else the one with products if all its products are there, else
+    the first one without the ANE. So such a program can compile up to three times, and before macOS 14.4, which has no such plan, it does
+    not use the ANE.
+
   Not cures: the order of the operations, other shapes for the reduction, one buffer for several outputs.
-- Some programs that compute `v = x + 0.5 * x`, then a function of `v * v`, are refused (an `Error`, no wrong values).
+- **`sqrt(v * v + 1)` beside a reduction of `v`, for a sum `v` (`x + 1` will do), is refused** at some shapes (10 of 72 tried: 45 x 225,
+  54 x 112). `ANEModule` throws; Core ML moves the program to the CPU. The renderer writes the square as `v * identity(v)`, which
+  compiles.
 - A `reshape` to 5 axes and one back to 4 can swap two axes. The renderer writes one reshape.
 - `log(x + 1)` is 0 from x = 32767 on, though `log(x)` is right. `Log1p` below does not use it there.
+
+### A bug of Core ML's CPU code (macOS 26.5, M4)
+
+**A Float16 maximum or minimum along the last axis is taken over part of the row only**, in the rows after the last multiple of 32,
+when the row has a multiple of 32 elements, 256 or more, and the program has a `matmul` and a `reshape`. (Several last axes reduced
+together count as one.) So a softmax over 256, 512 or 1024 classes could be wrong whenever Core ML left it to the CPU, also with
+`Units::CPUAndANE`. Float32, sums, and reductions along other axes are right. The renderer reduces those axes as the middle one of
+`[rows, elements, 1]`, which is right.
 
 ## Without Core ML (experimental)
 
@@ -83,7 +105,6 @@ auto m = nfcuop::ANEModule::build(nfcuop::render_coreml({root}, o));   // Error 
 
 `ANEModule` needs `CoreMLOptions::ane`, and `CoreMLModule` refuses it:
 
-- Inputs and outputs are Float16 in the buffers (Float32 in the `Array`s), so the ANE does not cast them.
 - Bool inputs and outputs, and `And`, `Or`, `Xor` of Bools, which the ANE refuses, go through Float16.
 - What the ANE lacks is composed of what it has: `Tan`, `Asin`, `Acos`, `Atan2`, `Sinh`, `Cosh`, `Asinh`, `Acosh`, `Atanh`, `Expm1`,
   `Log1p`; also `Atan`, for precision. The largest error over their domains is 0.005 for `Sinh`, `Cosh` and `Expm1` (0.008 for `Cosh`
@@ -105,9 +126,9 @@ auto m = nfcuop::ANEModule::build(nfcuop::render_coreml({root}, o));   // Error 
 
 | `x @ w`, w constant | `ANEModule`, `ane` | Core ML | without the split: `ANEModule` | Core ML |
 | --- | --- | --- | --- | --- |
-| 512 x 512 x 512 | 0.08 ms | 0.14 ms | | |
-| 1024 x 1024 x 1024 | 0.28 ms | 0.39 ms | | |
-| 2048 x 2048 x 2048 | 1.39 ms (12.4 TFLOPS) | 1.86 ms | | |
+| 512 x 512 x 512 | 0.08 ms | 0.15 ms | | |
+| 1024 x 1024 x 1024 | 0.27 ms | 0.34 ms | | |
+| 2048 x 2048 x 2048 | 1.4 ms (12.1 TFLOPS) | 1.6 ms | | |
 | 1 x 4096 x 4096 | 0.61 ms | 0.5 to 0.8 ms | 1.33 ms | 1.32 ms |
 | 32 x 2048 x 4096 | 0.38 ms | 0.38 ms | 0.73 ms | 0.80 ms |
 | 128 x 4096 x 4096 | 0.66 ms | 0.75 ms | 1.47 ms | 1.57 ms |
@@ -125,6 +146,6 @@ Tried, and not faster on an M4: a 1 x 1 `conv` instead of the `matmul` (in 5 lay
 
 | N | CPU | CPU and GPU | CPU and ANE |
 | --- | --- | --- | --- |
-| 512 | 0.28 ms | 0.56 ms | 0.18 ms |
-| 1024 | 1.32 ms | 1.74 ms | 0.44 ms |
-| 2048 | 9.54 ms | 5.97 ms | 1.89 ms (9.1 TFLOPS) |
+| 512 | 0.20 ms | 0.10 ms | 0.16 ms |
+| 1024 | 0.72 ms | 1.54 ms | 0.34 ms |
+| 2048 | 6.78 ms | 5.99 ms | 1.61 ms (10.7 TFLOPS) |

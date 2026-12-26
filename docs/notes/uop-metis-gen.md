@@ -8,6 +8,7 @@ frontend (`~/layerprof/mtg` on the Metis host: `lower.py` and the `Emitter` of `
 |---|---|
 | `targets/metis_nd.rb` | dense C-order arrays with numpy's dtypes, float32 / float18 rounding, Python float `repr`, the blob files |
 | `targets/metis_lower.rb` | graph -> Metis IR: channel layout (64-channel blocks), swICR stem with the maxpool border, fused residual, offset storage, stem bias, MVM bias row |
+| `targets/metis_onnx.rb` | a quantized ONNX model -> that graph, without Python (see "From ONNX") |
 | `targets/metis_emit.rb` | IR -> program: segments by spatial size (batch 1 / B28 / HALF / BB), buffer homes, weight packing (`pack_weight`, swICR stem, block-diagonal depthwise, bias rows, residual identity tiles) |
 | `targets/metis_stream.rb` | IR -> the core's task stream, without AxScript and alto (`--axm`, see "Task streams") |
 | `targets/metis_{tasks,dpu,kernel_c}.rb`, `targets/stored_zip.rb` | what that shares with `tools/metis-llm/plamo3/taskstream`: the stream's words, DPU programs, the C around a stream, the container |
@@ -126,6 +127,40 @@ What the hardware does and the SDK does not say:
 `tests/uop/metis/test_metis_stream.rb` runs generated streams in an interpreter with these rules (`metis_sim.rb`) and compares every
 output with the IR evaluated directly. It has no notion of time, and its lookup table is only the same on both sides, not the
 hardware's.
+
+## From ONNX
+
+`metis_gen.rb MODEL.onnx OUT [--axm=..]` takes a CNN with `QuantizeLinear` / `DequantizeLinear` pairs, as onnxruntime's static quantization
+writes them, and needs no Python. `OUT/io.json` has the scales of the input `x` and of the outputs.
+
+- **A pair is a range, not a scale.** The Metis wants scales without a zero point (int8, or 0..255 after a relu), so the importer reads the real
+  values a pair can stand for and picks its own scale. Concats, pools and slices share one between operands and results. int8 weights stay as
+  they are if they are within -127..127.
+- **Functions** are trees of `scripts/uopgen/expr.rb`, the ones the Hexagon kernels are rendered from. What reads one value only, in one op or in
+  pieces (`x * HardSigmoid(x)`), becomes one tree, and goes into the convolution before it as a relu, a clip or a table of 16 straight pieces.
+  The table is constant past the range it was made for. Without a pair between the convolution and the function, the range is what the
+  weights can reach, less what the function's result does not show.
+- **Sums** of operands with scales of their own are a new op, `qadd` (`a ka + b kb + c`, two `fma`s of the DPU). One scale for both cost up to a
+  factor of 6 in resolution: ResNet-50's outputs had a cosine of 0.86 to the float model's, now 0.96. Only the task stream (`--axm`) has
+  it, so no AxScript is written for such a model.
+- **Lopsided values** (a hard swish's go from -0.375 to some large value) would use half of int8, so they get a zero point. The convolution
+  that reads one takes it out in its bias and pads with it. A product does it in the DPU: `qmul`, `(a - za) (b - zb) k + zo`, three `fma`s; its
+  gate stays float16 if a convolution makes it. Like `qadd`, only the task stream has it.
+- Anything else (asymmetric padding, a view that nothing puts back, an unknown op, transformers) is an error with the op's name.
+
+300 ImageNet images, right answers and cosine of the outputs to the float model's; time on one core and images/s on four (H8, 2026-12-26). The
+card's outputs are bit-exact with the lowered IR on 8 images of each.
+
+| model | float | onnxruntime int8 | Metis | cosine: onnxruntime | Metis | us/image | images/s |
+|---|---|---|---|---|---|---|---|
+| ResNet-18 | 212 | 217 | 217 | 0.998 | 0.997 | 546 | 5713 |
+| ResNet-50 | 241 | 238 | 239 | 0.988 | 0.964 | 1392 | 2323 |
+| MobileNetV2 | 220 | 216 | 230 | 0.584 | 0.567 | 1075 | 3196 |
+| ShuffleNetV2 | 218 | 220 | 217 | 0.989 | 0.988 | 442 | 6608 |
+| MobileNetV3-Large | 235 | 221 | 211 | 0.841 | 0.827 | 2505 | 932 |
+
+MobileNetV3 is still the weakest. Before lopsided values had zero points and gates were float16, its cosine was 0.706 and 207 answers were right.
+Most of what is lost is lost in onnxruntime too: after the first depthwise block both are at 8 dB of signal to noise.
 
 ## Formats
 
