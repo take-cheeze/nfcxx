@@ -38,12 +38,13 @@ class Race(AssertionError):
 
 
 class Machine:
-    def __init__(self, qs, par: bytes, a, b, out_shape, cores=1):
+    def __init__(self, qs, par: bytes, inputs, out_shape, cores=1):
+        """``inputs``: the input tensors in IO order."""
         size = lg.MEMORY[cores] + lg.SCRATCH_BYTES
         self.kinds, count = lg.KINDS[cores], len(qs)
         self.qs, self.par = qs, np.frombuffer(par, np.uint8)
         self.mem = np.random.default_rng(1).integers(0, 256, size, dtype=np.uint8)
-        self.io = [np.frombuffer(x.tobytes(), np.uint8) for x in (b, a)]  # IO order
+        self.io = [np.frombuffer(x.tobytes(), np.uint8) for x in inputs]
         self.io.append(np.zeros(4 * int(np.prod(out_shape)), np.uint8))
         self.written = np.zeros(self.io[-1].size, int)
         self.shape = out_shape
@@ -100,7 +101,7 @@ class Machine:
         assert r[0x2E0] == r[0x320] == 0 and r[0x750] == r[0x790] == 0
         size, out = r[0x2A0] + 1, [(r[0x740], r[0x780])]
         if r[0x160] == 0x100601:  # PARAM: four bytes of npu_params
-            assert (r[0x4F0], r[0x4E0]) == (gs.slot_params_blob(3), 3)
+            assert (r[0x4F0], r[0x4E0]) == (gs.slot_params_blob(len(self.io)), 3)
             return self.save(e, r[0x730], out, self.par[r[0x500] : r[0x500] + 4][None])
         if r[0x160] == 0x100501:  # low = x - 256 * high
             x = self.load(e, r[0x2C0], size, loops, "<i2").astype(int)
@@ -172,12 +173,18 @@ class Machine:
             return
         w, high = state["w"], bool(r[0x3A0] & 0x10000000)
         assert high == state["high"]
+        lift = 0 if r[0x3A0] & 0x80000000 else 32768  # unsigned codes minus 32768
         g, rows = (r[0x3C0] >> 24) + 1, (r[0x3C0] & 0xFFFFFF) + 1
         assert len(w) == 16 * g
         first = r[0x480] == 0x80
         size, at, base = (r[t] for t in ((0xCD0, 0xCF0, 0xD00) if first else (0xBB0, 0xBD0, 0xBE0)))  # fmt: skip
         n = r[(0xD40 if first else 0xC20)] + 1
-        x = self.load(e, at, size + 1, [(base, n - 1)], "<i2").reshape(rows, -1)
+        x = (
+            self.load(e, at, size + 1, [(base, n - 1)], "<i2")
+            .reshape(rows, -1)
+            .astype(int)
+            + lift
+        )
         # Raw sums of a long row do not fit 32 bits, so each pass must scale its own
         # (it loads its own multipliers). The format of the sums is not known: float32
         # stands in for it, with the output's zero point added at the end.
@@ -261,7 +268,7 @@ def test_queues_compute_the_product_without_races(rows, k, n, cores):
     want, engines = mg.simulate(a, b, cal), list(range(len(qs)))
     mixed = np.random.default_rng(n).permutation(engines).tolist()
     for order in (engines, engines[::-1], mixed):
-        got = Machine(qs, par, a, b, (rows, n), cores).run(order)
+        got = Machine(qs, par, (b, a), (rows, n), cores).run(order)
         assert np.abs(got - want).max() / cal["y"][0] < 1.01
 
 
@@ -296,7 +303,7 @@ def test_unsigned_inputs_are_refused():
 def test_every_missing_wait_is_caught(cores):
     """Without any one of the waits (but the closing ones) there is a race."""
     a, b, _, qs, par = program(65, 64, 1700, cores)
-    want = Machine(qs, par, a, b, (65, 1700), cores).run(range(len(qs)))
+    want = Machine(qs, par, (b, a), (65, 1700), cores).run(range(len(qs)))
     waits = [
         (e, i)
         for e, q in enumerate(qs)
@@ -311,7 +318,7 @@ def test_every_missing_wait_is_caught(cores):
         try:
             for order in (range(len(qs)), range(len(qs))[::-1]):
                 with np.errstate(all="ignore"):
-                    got = Machine(cut, par, a, b, (65, 1700), cores).run(order)
+                    got = Machine(cut, par, (b, a), (65, 1700), cores).run(order)
                 assert (got == want).all()
         except Race:
             caught += 1

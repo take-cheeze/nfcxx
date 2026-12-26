@@ -1,0 +1,1 @@
+- `tools/axera/program_gen.py`: several generated operations joined into one AX650 / AX8850 program with no template. The first is attention (`softmax(q @ k.T * scale) @ v`) for any number of heads on one or three cores, 3 to 4 times as fast as the same operations as separate models.

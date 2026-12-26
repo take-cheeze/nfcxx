@@ -545,9 +545,12 @@ class Main(Queue):
         self._dst(2 * n, dst, 2 * n, rows)
         self._finish(0x100)
 
-    def softmax(self, src, tmp, dst, s_x, s_y, k, rows=1, stride=0) -> None:
+    def softmax(
+        self, src, tmp, dst, s_x, s_y, k, rows=1, stride=0, shifted=False
+    ) -> None:
         """Softmax of each row: ``exp`` below the row's maximum, then the division
-        by the sum. The input's zero point does not enter; the output's is 0."""
+        by the sum. The input's zero point does not enter; the output's is 0.
+        ``shifted``: write the codes minus 32768, as signed 16-bit integers."""
         w, part, more = -(-k // 8) * 8, k % 8 > 0, rows - 1
         step = stride if more else 0
         source = {0x280: 0x82 if part else 0x80, 0x290: 0x1FC80, 0x2A0: 2 * k - 1}
@@ -583,7 +586,8 @@ class Main(Queue):
                 0xEA0: 0,
             }
             | _fill(0xF50, 0xFC0, bits(1 / np.float32(s_y)))
-            | _zero(0xFD0, 0x1040),
+            | _zero(0xFD0, 0x1040)
+            | ({0x1B10: -32768, 0x1B50: 5} if shifted else {}),
         )
         self._dst(2 * k, dst, stride, rows)
         self._finish(0x500)
