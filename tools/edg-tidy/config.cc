@@ -1,0 +1,452 @@
+#include "config.h"
+#include "diagnostic.h"
+
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+
+namespace edgtidy {
+
+const std::vector<CheckInfo> &all_checks() {
+  static const std::vector<CheckInfo> kChecks = {
+      /* Tier 1 (fast, no headers needed) */
+      {"readability-braces-around-statements", 1, true},
+      {"bugprone-suspicious-semicolon", 1, false},
+      {"bugprone-macro-parentheses", 1, false},
+      {"bugprone-branch-clone", 1, false},
+      {"modernize-use-nullptr", 1, true},
+      {"readability-else-after-return", 1, false},
+      {"misc-redundant-expression", 1, false},
+      /* Tier 2 (semantic EDG IL) */
+      {"modernize-use-override", 2, true},
+      {"google-explicit-constructor", 2, false},
+      {"readability-const-return-type", 2, false},
+      {"misc-unused-parameters", 2, false},
+      {"performance-unnecessary-value-param", 2, false},
+  };
+  return kChecks;
+}
+
+static std::string trim(const std::string &s) {
+  size_t a = 0, b = s.size();
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+  return s.substr(a, b - a);
+}
+
+void CheckFilter::add_rules(const std::string &glob_list) {
+  size_t pos = 0;
+  while (pos <= glob_list.size()) {
+    size_t comma = glob_list.find(',', pos);
+    std::string item =
+        (comma == std::string::npos) ? glob_list.substr(pos) : glob_list.substr(pos, comma - pos);
+    item = trim(item);
+    if (!item.empty()) {
+      Rule r;
+      if (item[0] == '-') {
+        r.enable = false;
+        r.pattern = item.substr(1);
+      } else {
+        r.enable = true;
+        r.pattern = item;
+      }
+      if (!r.pattern.empty()) {
+        rules_.push_back(std::move(r));
+      }
+    }
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+}
+
+bool CheckFilter::is_enabled(const std::string &check_name, bool default_state) const {
+  bool state = default_state;
+  for (const auto &r : rules_) {
+    if (glob_match(r.pattern, check_name)) {
+      state = r.enable;
+    }
+  }
+  return state;
+}
+
+static bool file_exists(const std::string &p) {
+  struct stat st;
+  return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static bool dir_exists(const std::string &p) {
+  struct stat st;
+  return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static std::string canonical_path(const std::string &p) {
+  char buf[PATH_MAX];
+  if (realpath(p.c_str(), buf) != nullptr) {
+    return std::string(buf);
+  }
+  return p;
+}
+
+static std::string dirname_of(const std::string &p) {
+  size_t pos = p.find_last_of('/');
+  if (pos == std::string::npos) return ".";
+  if (pos == 0) return "/";
+  return p.substr(0, pos);
+}
+
+static std::string unquote_yaml(const std::string &s) {
+  std::string t = trim(s);
+  if (t.size() >= 2 && ((t.front() == '\'' && t.back() == '\'') ||
+                        (t.front() == '"' && t.back() == '"'))) {
+    return t.substr(1, t.size() - 2);
+  }
+  return t;
+}
+
+static ClangTidyConfig parse_clang_tidy_yaml(const std::string &path) {
+  ClangTidyConfig cfg;
+  std::ifstream in(path);
+  if (!in) return cfg;
+  cfg.found = true;
+
+  std::vector<std::string> lines;
+  std::string line;
+  while (std::getline(in, line)) {
+    lines.push_back(line);
+  }
+
+  for (size_t i = 0; i < lines.size(); ++i) {
+    std::string raw = lines[i];
+    /* Strip trailing comments when not quoted */
+    std::string t = trim(raw);
+    if (t.empty() || t[0] == '#' || t == "---" || t == "...") continue;
+    if (raw[0] == ' ' || raw[0] == '\t') continue; /* top-level keys only */
+
+    size_t colon = t.find(':');
+    if (colon == std::string::npos) continue;
+    std::string key = trim(t.substr(0, colon));
+    std::string val = trim(t.substr(colon + 1));
+
+    if (val == ">" || val == "|" || val == ">-" || val == "|-") {
+      std::string joined;
+      while (i + 1 < lines.size()) {
+        const std::string &nl = lines[i + 1];
+        if (!nl.empty() && (nl[0] == ' ' || nl[0] == '\t')) {
+          std::string nt = trim(nl);
+          if (!nt.empty() && nt[0] != '#') {
+            joined += nt;
+          }
+          ++i;
+        } else {
+          break;
+        }
+      }
+      val = joined;
+    } else {
+      /* Strip inline comment outside quotes */
+      bool in_s = false, in_d = false;
+      for (size_t k = 0; k < val.size(); ++k) {
+        if (val[k] == '\'' && !in_d) in_s = !in_s;
+        else if (val[k] == '"' && !in_s) in_d = !in_d;
+        else if (val[k] == '#' && !in_s && !in_d) {
+          val = trim(val.substr(0, k));
+          break;
+        }
+      }
+      val = unquote_yaml(val);
+    }
+
+    if (key == "Checks") {
+      cfg.checks = val;
+    } else if (key == "WarningsAsErrors") {
+      cfg.warnings_as_errors = val;
+    } else if (key == "HeaderFilterRegex") {
+      cfg.header_filter_regex = val;
+    }
+  }
+  return cfg;
+}
+
+ClangTidyConfig discover_clang_tidy_config(const std::string &file_path) {
+  std::string dir = dirname_of(canonical_path(file_path));
+  for (int depth = 0; depth < 64; ++depth) {
+    std::string candidate = (dir == "/") ? "/.clang-tidy" : (dir + "/.clang-tidy");
+    if (file_exists(candidate)) {
+      return parse_clang_tidy_yaml(candidate);
+    }
+    if (dir == "/" || dir == "." || dir.empty()) break;
+    std::string parent = dirname_of(dir);
+    if (parent == dir) break;
+    dir = parent;
+  }
+  return ClangTidyConfig{};
+}
+
+/* ========================================================================= */
+/* Minimal JSON parser for compile_commands.json                             */
+/* ========================================================================= */
+
+namespace {
+
+struct JsonParser {
+  const std::string &s;
+  size_t pos = 0;
+
+  void skip_ws() {
+    while (pos < s.size() &&
+           (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+      ++pos;
+    }
+  }
+
+  bool consume(char c) {
+    skip_ws();
+    if (pos < s.size() && s[pos] == c) {
+      ++pos;
+      return true;
+    }
+    return false;
+  }
+
+  bool parse_string(std::string &out) {
+    skip_ws();
+    if (pos >= s.size() || s[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < s.size() && s[pos] != '"') {
+      if (s[pos] == '\\' && pos + 1 < s.size()) {
+        ++pos;
+        char e = s[pos++];
+        switch (e) {
+          case '"': out.push_back('"'); break;
+          case '\\': out.push_back('\\'); break;
+          case '/': out.push_back('/'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          default: out.push_back(e); break;
+        }
+      } else {
+        out.push_back(s[pos++]);
+      }
+    }
+    if (pos < s.size() && s[pos] == '"') {
+      ++pos;
+      return true;
+    }
+    return false;
+  }
+
+  bool skip_value() {
+    skip_ws();
+    if (pos >= s.size()) return false;
+    char c = s[pos];
+    if (c == '"') {
+      std::string dummy;
+      return parse_string(dummy);
+    }
+    if (c == '{') {
+      ++pos;
+      if (consume('}')) return true;
+      for (;;) {
+        std::string k;
+        if (!parse_string(k)) return false;
+        if (!consume(':')) return false;
+        if (!skip_value()) return false;
+        if (consume('}')) return true;
+        if (!consume(',')) return false;
+      }
+    }
+    if (c == '[') {
+      ++pos;
+      if (consume(']')) return true;
+      for (;;) {
+        if (!skip_value()) return false;
+        if (consume(']')) return true;
+        if (!consume(',')) return false;
+      }
+    }
+    while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+           s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n') {
+      ++pos;
+    }
+    return true;
+  }
+};
+
+std::vector<std::string> split_shell_command(const std::string &cmd) {
+  std::vector<std::string> out;
+  std::string cur;
+  bool in_s = false, in_d = false, has_tok = false;
+  for (size_t i = 0; i < cmd.size(); ++i) {
+    char c = cmd[i];
+    if (in_s) {
+      if (c == '\'') in_s = false;
+      else cur.push_back(c);
+    } else if (in_d) {
+      if (c == '"') in_d = false;
+      else if (c == '\\' && i + 1 < cmd.size()) cur.push_back(cmd[++i]);
+      else cur.push_back(c);
+    } else {
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        if (has_tok) {
+          out.push_back(cur);
+          cur.clear();
+          has_tok = false;
+        }
+      } else if (c == '\'') {
+        in_s = true;
+        has_tok = true;
+      } else if (c == '"') {
+        in_d = true;
+        has_tok = true;
+      } else if (c == '\\' && i + 1 < cmd.size()) {
+        cur.push_back(cmd[++i]);
+        has_tok = true;
+      } else {
+        cur.push_back(c);
+        has_tok = true;
+      }
+    }
+  }
+  if (has_tok) out.push_back(cur);
+  return out;
+}
+
+std::string resolve_path(const std::string &dir, const std::string &p) {
+  if (p.empty() || p[0] == '/' || dir.empty()) return p;
+  if (dir.back() == '/') return dir + p;
+  return dir + "/" + p;
+}
+
+}  // namespace
+
+std::vector<std::string> extract_compiler_flags(const std::vector<std::string> &raw_args,
+                                                const std::string &dir) {
+  std::vector<std::string> out;
+  for (size_t i = 0; i < raw_args.size(); ++i) {
+    const std::string &a = raw_args[i];
+    if (a == "-I" && i + 1 < raw_args.size()) {
+      out.push_back("-I");
+      out.push_back(resolve_path(dir, raw_args[++i]));
+    } else if (a.rfind("-I", 0) == 0 && a.size() > 2) {
+      out.push_back("-I" + resolve_path(dir, a.substr(2)));
+    } else if ((a == "-isystem" || a == "-iquote") && i + 1 < raw_args.size()) {
+      out.push_back("--sys_include=" + resolve_path(dir, raw_args[++i]));
+    } else if (a.rfind("-isystem", 0) == 0 && a.size() > 8) {
+      out.push_back("--sys_include=" + resolve_path(dir, a.substr(8)));
+    } else if ((a == "-D" || a == "-U") && i + 1 < raw_args.size()) {
+      out.push_back(a);
+      out.push_back(raw_args[++i]);
+    } else if ((a.rfind("-D", 0) == 0 || a.rfind("-U", 0) == 0) && a.size() > 2) {
+      out.push_back(a);
+    } else if (a.rfind("-std=", 0) == 0) {
+      out.push_back(a);
+    } else if (a == "-include" && i + 1 < raw_args.size()) {
+      out.push_back("--preinclude");
+      out.push_back(resolve_path(dir, raw_args[++i]));
+    } else if (a == "-x" && i + 1 < raw_args.size()) {
+      out.push_back(a);
+      out.push_back(raw_args[++i]);
+    }
+  }
+  return out;
+}
+
+bool CompileDatabase::load_from_path(const std::string &build_path) {
+  entries_.clear();
+  std::string json_path = build_path;
+  if (dir_exists(build_path)) {
+    json_path = build_path + "/compile_commands.json";
+  }
+  std::ifstream in(json_path, std::ios::binary);
+  if (!in) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  std::string content = ss.str();
+
+  JsonParser jp{content, 0};
+  if (!jp.consume('[')) return false;
+  if (jp.consume(']')) return true;
+
+  for (;;) {
+    if (!jp.consume('{')) break;
+    Entry e;
+    std::string command_str;
+    if (!jp.consume('}')) {
+      for (;;) {
+        std::string key;
+        if (!jp.parse_string(key)) return !entries_.empty();
+        if (!jp.consume(':')) return !entries_.empty();
+        if (key == "directory") {
+          jp.parse_string(e.directory);
+        } else if (key == "file") {
+          jp.parse_string(e.file);
+        } else if (key == "command") {
+          jp.parse_string(command_str);
+        } else if (key == "arguments") {
+          if (jp.consume('[')) {
+            if (!jp.consume(']')) {
+              for (;;) {
+                std::string arg;
+                if (!jp.parse_string(arg)) break;
+                e.raw_args.push_back(std::move(arg));
+                if (jp.consume(']')) break;
+                if (!jp.consume(',')) break;
+              }
+            }
+          }
+        } else {
+          jp.skip_value();
+        }
+        if (jp.consume('}')) break;
+        if (!jp.consume(',')) break;
+      }
+    }
+    if (e.raw_args.empty() && !command_str.empty()) {
+      e.raw_args = split_shell_command(command_str);
+    }
+    std::string full = resolve_path(e.directory, e.file);
+    e.canonical_file = canonical_path(full);
+    entries_.push_back(std::move(e));
+    if (jp.consume(']')) break;
+    if (!jp.consume(',')) break;
+  }
+  return !entries_.empty();
+}
+
+CompileCommand CompileDatabase::lookup(const std::string &file_path) const {
+  CompileCommand res;
+  if (entries_.empty()) return res;
+  std::string canon = canonical_path(file_path);
+  for (const auto &e : entries_) {
+    if (e.canonical_file == canon || e.file == file_path) {
+      res.directory = e.directory;
+      res.file = e.file;
+      res.args = extract_compiler_flags(e.raw_args, e.directory);
+      res.found = true;
+      return res;
+    }
+  }
+  /* Fallback: match by basename if unique */
+  auto base_of = [](const std::string &p) {
+    size_t pos = p.find_last_of('/');
+    return pos == std::string::npos ? p : p.substr(pos + 1);
+  };
+  std::string target_base = base_of(canon);
+  for (const auto &e : entries_) {
+    if (base_of(e.canonical_file) == target_base) {
+      res.directory = e.directory;
+      res.file = e.file;
+      res.args = extract_compiler_flags(e.raw_args, e.directory);
+      res.found = true;
+      return res;
+    }
+  }
+  return res;
+}
+
+}  // namespace edgtidy
