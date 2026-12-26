@@ -6,7 +6,7 @@
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
-# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 54. COPIES=dma is for copies over the bus there;
+# nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60 (and seed 2). COPIES=dma is for copies over the bus there;
 # sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads
 # and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md). CPU_VARIANT is LiteX's for the VexRiscv, standard or with CONV=4 lite.
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
@@ -50,24 +50,27 @@ if [ -n "${MNIST:-}" ]; then
 fi
 if [ -n "${CNN:-}" ]; then CONV=${CONV:-4}; fi
 if [ -n "${CONV:-}" ]; then
-  # What 1024 rows of the memories hold. With 4 the chip's 46 block RAMs are all in use, with less for the output and the SoC.
-  outs=8192
+  # What 1024 rows of the memories hold. With 4 it is twice that of input, which lets most layers load a strip while the one before is
+  # computed (docs/notes/veryl-nvdla.md), and the chip's 46 block RAMs are all in use, with less for the SoC.
+  features=8192 outs=8192
   if [ "$CONV" = 4 ]; then
-    outs=4096
+    features=16384
     export SRAM=0x1000
     # A block of the chip's 24 for multipliers has 2 MULT18X18 or 4 MULT9X9, and nextpnr does not move the former once they have a place. The
     # module has 64 of the latter, which need 16 blocks, and 8 of the former; with the 4 of the standard CPU they were in too many blocks for 6 of
     # 8 seeds. The lite one has none. It has no data cache either, and its own longest path and the SDRAM controller's are 15
     # to 18 ns, by the placement: of 3 seeds asked for 60 MHz none reached them by the analyser of gowin-rs-flow (56.9 to 57.8),
-    # though the two that were tried passed on the board. Asked for 54, 2 of 2 did.
-    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-54}
+    # though the two that were tried passed on the board. With the larger memories 4 of 4 did (60.9 to 62.7), and 2 of 2 asked for 54
+    # had 65.9 and 61.6. As it is now, seeds 1 to 4 have 60.0, 61.6, 58.6 and 61.7, and asked for 57 the first two have 59.8 and 55.0: so 60
+    # and seed 2. A changed SoC wants its seeds looked at again (docs/notes/veryl-nvdla.md).
+    export CPU_VARIANT=${CPU_VARIANT:-lite} CLOCK=${CLOCK:-60} SEED=${SEED:-2}
   fi
   export CLOCK=${CLOCK:-63}
-  sizes=(FEATURES=8192 WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60})
+  sizes=(FEATURES=$features WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60})
   lanes=feature=8,weight=$((CONV == 4 ? 64 : 8 * CONV)),operand=$((2 * CONV))
   if [ "$CONV" != 1 ]; then lanes+=,out=$CONV; fi
   ruby "$root/scripts/pathb-dump.rb" --ir "-DKERNELS=$CONV" "$here/../nvdla/conv.cpp" >"$tmp/conv.ir"
-  ruby "$root/scripts/pathb-veryl-emit.rb" --top=conv --depth="feature=8192,weight=$((8192 * CONV)),operand=128,out=$outs" \
+  ruby "$root/scripts/pathb-veryl-emit.rb" --top=conv --depth="feature=$features,weight=$((8192 * CONV)),operand=128,out=$outs" \
     --lanes="$lanes" --unroll=8 "$tmp/conv.ir" >"$tmp/conv.veryl"
   "${CXX:-g++}" -std=c++20 -O2 -DEXPECTED "${sizes[@]/#/-D}" -x c++ "$here/../nvdla/layers.h" -o "$tmp/answers"
   "$tmp/answers" >"$tmp/answers.bin"

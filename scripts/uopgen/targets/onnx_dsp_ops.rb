@@ -185,7 +185,7 @@ module UopGen
 
     # ***** elementwise expressions *****
     # expr: a tree [:in, j] | [:const, x] | [:acc] (a matmul's accumulator) | [op, a, b] / [op, a] over op in :add :sub :mul
-    # :div :neg :sigmoid
+    # :div :neg :sigmoid :exp :erf
 
     # the expression as HVX qf32 arithmetic: [C, form], form :sf (an IEEE vector) or :qf (qf32); the operations convert only
     # where an operation needs IEEE input (exp's argument, the reciprocal's estimate). loads: vf expressions (IEEE), :acc a qf32
@@ -230,10 +230,32 @@ module UopGen
         [fa == :sf ? "sneg(#{a})" : "Q6_Vqf32_vsub_Vqf32Vqf32(Q6_V_vzero(), #{a})", fa]
       when :sigmoid
         a, fa = sub.(e[1])
-        ["qrecip_q(Q6_Vqf32_vadd_Vqf32Vsf(qexp_s(sneg(#{ss.(a, fa)})), qsplat(1.0f)))", :qf]
+        # (within e^-80 .. e^80: qrecip_q's estimate for a number past 2^126 is a negative one)
+        ["qrecip_q(Q6_Vqf32_vadd_Vqf32Vsf(qexp_s((HVX_Vector)__builtin_elementwise_max(__builtin_elementwise_min((vf)sneg(#{ss.(a, fa)}), vsplat(80.0f)), vsplat(-80.0f))), qsplat(1.0f)))", :qf]
+      when :exp then ["qexp_s(#{ss.(*sub.(e[1]))})", :qf]
+      when :erf then ["qerf_s(#{ss.(*sub.(e[1]))})", :sf]
       else raise Error, "elementwise op #{e[0]}"
       end
     end
+
+    # erf (Abramowitz and Stegun 7.1.26: within 1.5e-7): 1 - t p(t) exp(-x^2), t = 1 / (1 + 0.3275911 |x|), with x's sign
+    ERF = <<~C
+      static inline HVX_Vector qerf_s(HVX_Vector x) {
+        const HVX_Vector sign = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x80000000)), a = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7FFFFFFF));
+        const HVX_Vector t = s_of(qrecip_q(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(a, qsplat(0.3275911f)), qsplat(1.0f))));
+        HVX_Vector p = q_of(qsplat(1.061405429f));
+        p = QMAC(p, t, -1.453152027f);
+        p = QMAC(p, t, 1.421413741f);
+        p = QMAC(p, t, -0.284496736f);
+        p = QMAC(p, t, 0.254829592f);
+        const HVX_Vector e = s_of(qexp_s(sneg(s_of(Q6_Vqf32_vmpy_VsfVsf(a, a)))));
+        const HVX_Vector r = s_of(Q6_Vqf32_vmpy_VsfVsf(s_of(Q6_Vqf32_vmpy_VsfVsf(s_of(p), t)), e));
+        return Q6_V_vxor_VV(s_of(Q6_Vqf32_vsub_VsfVsf(qsplat(1.0f), r)), sign);
+      }
+    C
+
+    # the C an expression needs beside PRELUDE (which stays the fork's)
+    def self.uses_more(e) = e.flatten.include?(:erf) ? ERF : ""
 
     # q_expr's value as a vf (IEEE)
     def self.vf_expr(e, loads)
@@ -265,7 +287,7 @@ module UopGen
         unit << "for (int k = 0; k < #{inner}; k++) o[k] = #{vf_expr(expr, loads)}[0];"
       end
       kernel("nx_ew_#{out.join("x")}", [["float", n], *ins.map { |s| ["float", s.reduce(1, :*)] }], units, unit,
-             threads: threads(units, n))
+             threads: threads(units, n), more: uses_more(expr))
     end
 
     # out = expr(inputs) with fp16 rows in and out: input j's row u is len elements at starts[j] of a row of pitches[j] (a Split's

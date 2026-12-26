@@ -3123,6 +3123,14 @@ bool StateImpl::compile_module(std::string_view src, std::string_view filename, 
 }
 
 FuncProto* StateImpl::compile(std::string_view src, std::string_view filename, bool is_eval) {
+  std::string key;  // SCRIPT_CACHE; empty: a source that is not kept
+  if (src.size() <= 4096 && filename != "<prelude>") {
+    key = std::to_string(realm) + (is_eval ? 'e' : 's');
+    key.append(filename) += '\0';
+    key.append(src);
+    auto known = scripts.find(key);
+    if (known != scripts.end()) return known->second;
+  }
   want_temporal(src);
   Ast ast;
   ParseContext where;
@@ -3151,6 +3159,10 @@ FuncProto* StateImpl::compile(std::string_view src, std::string_view filename, b
         fprintf(stderr, "%4d  %-16s %d %d\n", static_cast<int>(i), op_name(q->code[i].op), static_cast<int>(q->code[i].a), static_cast<int>(q->code[i].b));
       for (FuncProto* c : q->protos) todo.push_back(c);
     }
+  }
+  if (!key.empty() && !ast.has_tagged) {  // a tagged template's strings array is one per evaluation of the source
+    if (scripts.size() >= 64) scripts.clear();
+    scripts.emplace(std::move(key), p);
   }
   return p;
 }

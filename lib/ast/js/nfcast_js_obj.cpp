@@ -31,6 +31,10 @@ bool append_int(std::u16string& out, double d) {
 std::u16string utf8_to_utf16(std::string_view s) {
   std::u16string r;
   std::size_t i = 0, n = s.size();
+  for (std::uint64_t w; i + 8 <= n; i += 8) {
+    std::memcpy(&w, s.data() + i, 8);
+    if (w & 0x8080808080808080u) break;
+  }
   while (i < n && static_cast<unsigned char>(s[i]) < 0x80) i++;
   r.resize(i);  // the ASCII part widens in one go
   for (std::size_t k = 0; k < i; k++) r[k] = static_cast<unsigned char>(s[k]);
@@ -137,11 +141,10 @@ void PropList::grow(std::size_t want) {
   inside = 0;
 }
 
-void StateImpl::link(GcObj* o, GcKind k) {
-  o->gk = k;
-  o->next = heap;
-  heap = o;
-  if (++nobjs > gc_threshold) gc_pending = true;
+void StateImpl::heap_full() {
+  if (nobjs >= gc_threshold) gc_pending = true;
+  if (nobjs == heap.size()) heap.resize(std::max<std::size_t>(4096, nobjs * 2));
+  heap_check = nobjs < gc_threshold ? std::min(gc_threshold, heap.size()) : heap.size();
 }
 
 // ROPE: the halves are copied into place from the end, with a stack of our own: a string appended to in a loop is a
@@ -489,6 +492,7 @@ void StateImpl::collect() {
     mark_obj(f->gen);
   }
   if (has_exc) mark_value(exc);
+  for (auto& e : scripts) mark_obj(e.second);
   for (Value& v : pins) mark_value(v);
   for (Value& v : jobs) mark_value(v);
   for (Waiter& w : waiters) mark_value(w.buffer), mark_value(w.resolve);
@@ -601,15 +605,17 @@ void StateImpl::collect() {
   }
   cells_owned();
   cells_trim();
-  GcObj** link = &heap;
-  std::size_t live = 0, freed = 0;
-  while (GcObj* o = *link) {
+  std::size_t live = 0;
+  GcObj** const objs = heap.data();
+  for (std::size_t i = 0; i < nobjs; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (i + 16 < nobjs) __builtin_prefetch(objs[i + 16], 1);
+#endif
+    GcObj* o = objs[i];
     if (o->marked) {
       o->marked = 0;
-      link = &o->next;
-      live++;
+      objs[live++] = o;
     } else {
-      *link = o->next;
       Object* plain = o->gk == G_OBJ ? static_cast<Object*>(o) : nullptr;
       if (plain && plain->cls == C_OBJECT && !plain->index) {
         plain->props.drop();
@@ -617,15 +623,19 @@ void StateImpl::collect() {
       } else {
         free_obj(o);
       }
-      freed++;
     }
   }
   look_gen++;  // an address in it may be another object's next
+  S.stats.collections++;
+  S.stats.frees += nobjs - live;
   nobjs = live;
   str_bytes = 0;
   gc_threshold = std::max<std::size_t>(20000, live * 2);
-  S.stats.collections++;
-  S.stats.frees += freed;
+  if (heap.size() / 4 > gc_threshold) {
+    heap.resize(gc_threshold);
+    heap.shrink_to_fit();
+  }
+  heap_check = std::min(gc_threshold, heap.size());
   S.stats.live = live;
 }
 
@@ -2151,28 +2161,23 @@ Object* StateImpl::error_proto_of(std::string_view type) {
 
 void StateImpl::stack_trace(std::u16string& r) {
   int n = 0;
-  const std::string* file = nullptr;  // the last frame's, and its text
-  std::u16string where;
   for (Frame* f = fp; frames && f > frames && n < 16; f--, n++) {
-    const FuncProto* c = f->code;
+    FuncProto* c = f->code;
     std::size_t at = f->pc - c->code.data();
     int line = at > 0 && at <= c->lines.size() ? c->lines[at - 1] : 0;
-    r += u"\n    at ";
-    if (c->is_script) r += u"<script>";
-    else if (c->name && !c->name->s.empty()) r += c->name->s;
-    else if (c->label) r += c->label->s;
-    else r += u"<anonymous>";
-    r += u" (";
-    if (!c->filename) {
-      r += u'?';
-    } else {
-      if (&*c->filename != file) {
-        file = &*c->filename;
-        where = utf8_to_utf16(*file);
-      }
-      r += where;
+    if (c->at.empty()) {
+      std::u16string t = u"\n    at ";
+      if (c->is_script) t += u"<script>";
+      else if (c->name && !c->name->s.empty()) t += c->name->s;
+      else if (c->label) t += c->label->s;
+      else t += u"<anonymous>";
+      t += u" (";
+      if (c->filename) t += utf8_to_utf16(*c->filename);
+      else t += u'?';
+      t += u':';
+      c->at = std::move(t);
     }
-    r += u':';
+    r += c->at;
     append_int(r, line);
     r += u')';
   }
@@ -2191,8 +2196,13 @@ bool StateImpl::throw_error(const char* type, const char* fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  Object* e = new_error(error_proto_of(type), new_str_utf8(buf));
-  std::u16string text = utf8_to_utf16(type) + u": " + utf8_to_utf16(buf);
+  Str* msg = new_str_utf8(buf);
+  Object* e = new_error(error_proto_of(type), msg);
+  std::u16string text;
+  text.reserve(512);
+  while (*type) text += static_cast<char16_t>(*type++);  // ASCII
+  text += u": ";
+  text += msg->s.get();
   stack_trace(text);
   add_prop(e, sym_stack, sv(new_str(std::move(text))), 0);
   return throw_value(ov(e));

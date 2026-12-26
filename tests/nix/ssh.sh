@@ -204,6 +204,7 @@ port=$((20000 + RANDOM % 20000))
 printf '%s\n' "Port $port" "ListenAddress 127.0.0.1" "HostKey $T/key.host" "AuthorizedKeysFile $T/key.id.pub" "PasswordAuthentication no" "KbdInteractiveAuthentication no" \
   "UsePAM no" "StrictModes no" "PidFile $T/sshd.pid" > sshd.conf
 "$SSHD" -f "$T/sshd.conf" -E "$T/sshd.log"
+for i in $(seq 100); do [ -s "$T/sshd.pid" ] && break; sleep 0.1; done   # it is in the background before it listens; the file comes after that
 trap 'kill $(cat $T/sshd.pid)' EXIT
 printf '%s\n' "Host box" "HostName 127.0.0.1" "Port $port" "User $(id -un)" "IdentitiesOnly yes" "IdentityAgent none" "BatchMode yes" "UserKnownHostsFile $T/known" > ssh.conf
 PATH=${PATH#"$T/bin:"}

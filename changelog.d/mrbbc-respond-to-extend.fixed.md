@@ -1,0 +1,1 @@
+- mrbbc runtime: `respond_to?` of an object answers true for the methods of the modules the object was extended with.

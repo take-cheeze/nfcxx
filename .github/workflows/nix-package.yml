@@ -2,9 +2,25 @@ name: nix package
 
 # nfcxx as a Nix package and nfcxxStdenv (flake.nix, docs/notes/nix-package.md): tests/nix-package/run.sh builds them with "nfcxx nix".
 # incremental.sh, on the same store, is the test of nfcxxIncremental.
-# The package is built from the sources in the store, so no job's EDG cache is of use.
+# The package is built from the sources in the store, so no job's EDG cache is of use: "package" keeps the front ends and tools as a binary
+# cache of Nix (a pull request sees that of main, so it runs there too). "stock-nix" builds everything.
 on:
   pull_request:
+    paths:
+      - "flake.*"
+      - "nix/**"
+      - "tests/nix-package/**"
+      - "scripts/nix-pins.rb"
+      - ".gitmodules"
+      - "3rd/edg"
+      - "scripts/setup-edg.sh"
+      - "scripts/setup-pathb.sh"
+      - "scripts/edg-repro.*"
+      - "scripts/state-dir.rb"
+      - "scripts/pathb-ldrt.rb"
+      - ".github/workflows/nix-package.yml"
+  push:
+    branches: [main]
     paths:
       - "flake.*"
       - "nix/**"
@@ -34,6 +50,29 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y ninja-build cmake liblzma-dev
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: tests/nix-package/caching.sh
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/nix-parts
+          key: nix-parts-${{ github.sha }}
+          restore-keys: nix-parts-
+      - run: tests/nix-package/run.sh
+        env:
+          CACHE: /tmp/nix-parts
+      - run: tests/nix-package/incremental.sh
+  # The same with Nix itself: Ubuntu's (2.18), its store the runner's own
+  stock-nix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NIX: /usr/bin/nix
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nix-bin
+      # (without /nix/var/nix, Nix takes a store in the home directory)
+      - run: sudo mkdir -p /nix/store /nix/var/nix && sudo chown -R "$(id -u):$(id -g)" /nix
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: tests/nix-package/run.sh

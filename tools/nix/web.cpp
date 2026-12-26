@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -436,6 +437,13 @@ std::vector<WebAnswer> webRun(const std::vector<WebReq> &reqs) {
 WebAnswer webRun(const WebReq &r) { return webRun(std::vector<WebReq>{r})[0]; }
 
 WebPipe::WebPipe(const WebReq &r) {
+  // A file is read here: libcurl gives all of one at once, and what a paused reader has not taken by then is lost. (An error is libcurl's to tell.)
+  if (startsWith(r.url, "file:///")) {
+    struct stat st;
+    fd = open(percentDecode(r.url.substr(7)).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode)) return;
+    if (fd >= 0) close(fd), fd = -1;
+  }
   int p[2];
   if (pipe2(p, O_CLOEXEC) < 0) sysErr("creating a pipe");
   try {
@@ -449,6 +457,7 @@ WebPipe::WebPipe(const WebReq &r) {
 }
 WebAnswer WebPipe::wait() {
   if (fd >= 0) close(fd), fd = -1;
+  if (answers < 0) return {};   // a file
   Str s = readAll(answers);
   close(answers), answers = -1;
   Unpack u{s};
