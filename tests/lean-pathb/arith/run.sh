@@ -31,7 +31,8 @@ theorems="add_correct sub_correct mul_correct divide_correct equal_correct nonne
   Requant.differ_iff Requant.within_one_iff Graph.same_value
   Affine.near_correct Affine.layer_holds Affine.floorAt_holds Affine.ceilAt_holds Affine.negate_holds
   Affine.add_holds Affine.join_holds Affine.max_holds Affine.mean_holds Affine.within_holds
-  Affine.rounded_holds"
+  Affine.rounded_holds Affine.close_self Affine.close_neg Affine.greatest_close Affine.least_close
+  Affine.gentle_holds"
 { echo "import Arith"; for t in $theorems; do echo "#print axioms Nfcxx.Arith.$t"; done; } > "$work/Axioms.lean"
 if ! (cd "$root/lean" && lake env lean "$work/Axioms.lean") > "$work/axioms" 2>&1 ||
    sed 's/propext\|Classical.choice\|Quot.sound//g' "$work/axioms" |

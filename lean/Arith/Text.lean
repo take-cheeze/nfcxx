@@ -1,6 +1,7 @@
 import Arith.Poly
 import Arith.Accum
 import Arith.Affine
+import Arith.Close
 import Arith.Graph
 import Arith.Loop
 import Arith.Plan
@@ -64,7 +65,8 @@ within TOL of each other, else 0.
 How far apart two networks can be (`Reach.lean`). A fact is a line `M E`, the greatest difference, or `M E M E M E`, with
 the range after it. `reach layer`, with a fact about the input and four lines for each output channel as above;
 `reach max M E` and `reach min M E`, for `max x c` and `min x c`; `reach negate`; `reach add` and `reach join`, with one
-fact or more. The answer is a fact, or `none`. `reach within M E` says whether a fact's difference is at most that.
+fact or more; `reach gentle M E M E` for a function with outputs between two numbers that never makes a difference
+greater (`Close.lean`). The answer is a fact, or `none`. `reach within M E` says whether a fact's difference is at most that.
 
 Rounding alone (`Rounded.lean`), `rounded M E`: four lines for each output channel as for `affine`. The answer is `true`
 when no constant of the second layer is further from that of the first than `M / 2^E` times what it is made of.
@@ -466,6 +468,10 @@ def reachOp (args lines : List String) : String := match lines with
       | ["negate"] => showFact (some (Affine.negate F))
       | ["add"] => reachAll false ls F
       | ["join"] => reachAll true ls F
+      | ["gentle", a, b, c, d] => match readInts [a, b, c, d] [] with
+        | some [a, b, c, d] =>
+          if 0 ≤ b ∧ 0 ≤ d then showFact (some (Affine.gentle ⟨a, b.toNat⟩ ⟨c, d.toNat⟩ F)) else "error: bad number"
+        | _ => "error: bad number"
       | [op, m, e] => match m.toInt?, e.toNat? with
         | some m, some e => reachOne op ⟨m, e⟩ F
         | _, _ => "error: bad number"

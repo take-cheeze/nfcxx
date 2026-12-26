@@ -1,6 +1,7 @@
 import Arith.Poly
 import Arith.Accum
 import Arith.Affine
+import Arith.Close
 import Arith.Graph
 import Arith.Loop
 import Arith.Plan
