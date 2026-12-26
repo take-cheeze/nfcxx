@@ -268,7 +268,8 @@ int main() {
     return failed ? 1 : 0;
   }
   const bool blackwell = arch.compare(0, 5, "sm_12") == 0;   // the model's numbers are Blackwell's
-  if (!blackwell) std::printf("SKIP: the tensor cores of %s are not the model's\n", arch.c_str());
+  const bool vulkan = arch == "vulkan";
+  if (!blackwell && !vulkan) std::printf("SKIP: the tensor cores of %s are not the model's\n", arch.c_str());
   for (size_t at = 0; at < cases.size(); at += 4) {
     std::vector<std::future<std::shared_ptr<CudaGraph>>> built;
     for (size_t i = at; i < std::min(cases.size(), at + 4); i++)
@@ -288,6 +289,7 @@ int main() {
           CHECK(m->inputs() == std::vector<std::string>({"x", "st"}) && m->step_us(1).size() == 7);
         }
       });
+      if (vulkan && at + j >= 4) { CHECK(has(err, "no tensor cores")); continue; }
       checks++;
       if (!err.empty()) { failed++; std::printf("FAIL %s: %s\n", c.label.c_str(), err.substr(0, 1500).c_str()); }
     }

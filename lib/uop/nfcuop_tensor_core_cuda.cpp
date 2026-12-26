@@ -101,6 +101,7 @@ void register_tensor_core_cuda() {
     const std::string f = n.node.attr("format")->s;
     const bool tf32 = f == "tf32" || f == "tf32x2";
     const std::string t = tf32 ? "tf32" : f;
+    if (CudaToolchain::from_env().vulkan) throw Error("TensorCoreMatMul: the Vulkan target has no tensor cores (NFCXX_CUDA_TARGET=vulkan)");
     CudaCustom c;
     c.source = "#define M " + std::to_string(a[0]) + "\n#define K " + std::to_string(a[1]) + "\n#define N " + std::to_string(b[1]) + "\n#define WORD " + (tf32 ? "unsigned" : "unsigned short") +
                "\n#define BF16 " + (f == "bf16" ? "1" : "0") + "\n#define SPLIT " + (f == "tf32x2" ? "1" : "0") + "\n#define MMA \"m16n8k" + (tf32 ? "8" : "16") + ".row.col.f32." + t + "." + t +
