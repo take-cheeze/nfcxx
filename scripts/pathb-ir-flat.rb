@@ -1406,9 +1406,9 @@ class FlatInline < FlatPass
     rt = -1
     if r.early
       # (the result slot's name and then the done flag's: early_template numbers them so; the done slot is hoisted first)
-      @slots << (dest >= 0 ? copy_name("ret") : nil)
+      @slots << (dest >= 0 ? copy_name("inl.ret") : nil)
       if r.deep
-        @slots << copy_name("done")
+        @slots << copy_name("inl.done")
         hoisted << @slots.last
         hoist_scalar(@slots.last, :bool, @a1)
       end

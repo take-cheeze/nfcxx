@@ -1,0 +1,41 @@
+(ir-module "member_alias_later_name.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "_ZN5outer2inIiE5afterE" (array 3 char) 3 1 (extern))
+(global "_ZN5outer2inIiE5firstIiE1vE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 6))))
+(global "_ZN5outer5firstIiE1vE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 5))))
+(global "_ZN4sameIiiE1vE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 1))))
+(global "_ZN4sameIPcS0_E1vE" (const int) 4 4 (weak) (init
+    (scalar 0 int (const int 1))))
+
+(function "main"
+  (ret int)
+  (params)
+  (let %0 bool (ne int (const int 0) (const int 0)))
+  (if %0
+    (then
+      (block
+        (return (const int 1)))))
+  (let %1 bool (ne int (const int 0) (const int 0)))
+  (if %1
+    (then
+      (block
+        (return (const int 2)))))
+  (let %2 bool (ne int (const int 0) (const int 0)))
+  (if %2
+    (then
+      (block
+        (return (const int 3)))))
+  (let %3 bool (ne int (const int 0) (const int 0)))
+  (if %3
+    (then
+      (block
+        (return (const int 4)))))
+  (return (const int 0)))
+
+(function "_ZN5outer2inIiE4lateEv"
+  (ret int)
+  (params)
+  (weak)
+  (return (const int 3)))

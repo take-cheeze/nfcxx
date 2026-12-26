@@ -56,15 +56,17 @@ let
     cp -r ${edg} 3rd/edg
     chmod -R u+w 3rd
     patchShebangs --build scripts 3rd/edg/{util,dev_tools}
-    # EDG's programs are linked statically. (In buildInputs, libc.a would be found before libc.so for the others.)
-    NIX_LDFLAGS="$NIX_LDFLAGS -L${glibc.static}/lib" ${script}
+    # EDG's programs are linked statically. The others have to find libc.so before libc.a, and on arm64 only these flags name its directory
+    # (in buildInputs, libc.a would be first).
+    NIX_LDFLAGS="$NIX_LDFLAGS -L${glibc.out}/lib -L${glibc.static}/lib" ${script}
     rm -r 3rd/edg/{src,lib_src,dev_tools} ${clean}
   '';
-  toolSources = [ ../tools/cuda-rewrite ../tools/pathb-cg ../tools/qbe-as ../tools/weak-symbols ];
+  toolSources = [ ../tools/pathb-cg ../tools/qbe-as ../tools/weak-symbols ];
+  cudaSource = ../tools/cuda-rewrite; # not in nfcxxHost (other-targets.json)
   repro = [ ../scripts/edg-repro.rb ../scripts/edg-repro.cmake ../be/nfcxx_repro.h ];
 in
 {
-  inherit edg softfloat toolSources;
+  inherit edg softfloat toolSources cudaSource;
   frontEndC = frontEnd "nfcxx-edg" (repro ++ [ ../scripts/setup-edg.sh ]) "scripts/setup-edg.sh" "build/edg/repro-src";
   frontEndPathB = frontEnd "nfcxx-pathb" (repro ++ [ ../scripts/setup-pathb.sh ../be ])
     "PATHB_SOFTFLOAT_SRC=${softfloat} scripts/setup-pathb.sh" "build/pathb/tree build/softfloat-native";
@@ -74,6 +76,7 @@ in
   ) ''
     ruby scripts/qbe-as.rb
     ruby scripts/pathb-cg.rb
-    for tool in cuda-rewrite weak-symbols; do ninja -C tools/$tool; done
+    ninja -C tools/weak-symbols
   '';
+  cudaTool = stage "nfcxx-cuda-rewrite" [ cudaSource ] "ninja -C tools/cuda-rewrite";
 }

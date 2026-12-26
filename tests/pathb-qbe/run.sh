@@ -221,6 +221,8 @@ run_one() {
   if [ -z "$want" ]; then failed=$((failed + 1)); lines+=("FAIL     $name: no // EXPECT: line"); return; fi
   gcc_rc=n/a
   skip=$(sed -n 's,^// GCC-SKIP: *,,p' "$f" | head -1)
+  # `// PATHB-ONLY: reason` (tests/run.sh): the gcc backend's front end cannot compile it, or gives something else
+  [ -n "$skip" ] || skip=$(sed -n 's,^// PATHB-ONLY: *,,p' "$f" | head -1)
   # `// GCC-SKIP-AARCH64: reason` is the same on aarch64 only (the x86-64 comparison is kept)
   if [ -z "$skip" ] && [ "$(uname -m)" = aarch64 ]; then skip=$(sed -n 's,^// GCC-SKIP-AARCH64: *,,p' "$f" | head -1); fi
   if [ -n "$skip" ] || grep -q '^// GCC: undefined' "$f"; then

@@ -147,7 +147,7 @@ abort "#{rt}: no runtime sources" if srcs.empty?
 by_name = Hash.new(false)
 srcs.sort.each do |path|
   text = File.read(path)
-  text.scan(/\bBY_NAME\(\w+, (\w+), "([^"]+)"\)/) { |id, n| by_name[id] ||= symbols.include?(n) }
+  text.scan(/\bBY_NAME\(\w+, (\w+), "([^"]+)"\)/) { |id, n| by_name[id] ||= (n.split('::') - symbols).empty? }
   lines = text.lines
   func_at = [] # the top-level function each line is in
   cur = nil
@@ -270,5 +270,17 @@ if File.exist?(lists) && !whole
     puts '#define MRBBC_LITERAL_RESPOND_TO 1'
   end
   cut = ->(names) { (names.split & symbols).map { |n| "#{n} " }.join }
+  # the tables of the core methods' names and parameter lists, cut the same way (and to the names the runtime asks of itself)
+  asked = symbols + %w[== <=> call coerce each eql? hash initialize new to_a to_ary to_h to_hash to_i to_int to_path to_proc to_s to_str]
+  { 'mrbbc_respond_names.inc' => 'RESPOND_NAMES', 'mrbbc_core_shapes.inc' => 'CORE_SHAPES' }.each do |file, macro|
+    text = File.read(File.join(rt, file)).gsub(%r{/\*.*?\*/}m, '')
+    text = text.gsub(/^(static const char \*const \w+\[\] = \{)([^{}]*)NULL\};/) do
+      head, items = $1, $2.scan(/"((?:[^"\\]|\\.)*)"/).flatten
+      abort "#{file}: an odd name" if items.any? { |n| n.include?('\\') }
+      entries = macro == 'CORE_SHAPES' ? items.each_slice(2).to_a : items.map { |n| [n] }
+      "#{head}#{entries.select { |n,| asked.include?(n) }.flatten.map { |n| "\"#{n}\", " }.join}NULL};"
+    end
+    puts "#define MRBBC_#{macro}_CUT #{text.split("\n").map(&:strip).join(' ')}"
+  end
   puts "#define MRBBC_CORE_METHODS_CUT #{rows.map { |cls, own, up, undefined| "\"#{cls}\\0 #{cut.(own)}\\0#{up}\\0 #{cut.(undefined)}\\0\"" }.join(' ')}"
 end

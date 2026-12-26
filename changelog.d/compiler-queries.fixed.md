@@ -1,0 +1,1 @@
+- `nfcxx` and `nfcc` answer what build systems ask first: `--version` (with the words by which Meson knows a GNU compiler), `-dumpmachine` and the other `-dump*` and `-print-*` options, `-Wl,--version` and `-E -v`. Meson projects configure and build with them.

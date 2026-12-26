@@ -42,7 +42,7 @@ one() {
     --effects scripts/pathb-stdio.effects --effects scripts/pathb-sqlite.effects --heap-use --emitted-only "$ir"
   timeout "$tmo" scripts/mrb.rb scripts/pathb-borrowck.rb --per-function "$@" > "$out/$n.out" 2> "$out/$n.err"; crc=$?
   if [ -n "$CENSUS_WARN" ]; then
-    timeout "$tmo" scripts/mrb.rb scripts/pathb-borrowck.rb --assume-calls --lenient-init "$@" > "$out/$n.warn" 2> /dev/null; wrc=$?
+    timeout "$tmo" scripts/mrb.rb scripts/pathb-borrowck.rb --assume-calls --lenient-init --effects scripts/pathb-optional.effects "$@" > "$out/$n.warn" 2> /dev/null; wrc=$?
     # (exit 1 is errors found; the text is kept only then)
     if [ $wrc = 1 ]; then sed -i '/^inferred:/d; /^$/d' "$out/$n.warn"; else rm -f "$out/$n.warn"; fi
   fi
@@ -54,7 +54,7 @@ one() {
 }
 # include directories first-party files need beyond their own (CENSUS_INC overrides); files that need third-party
 # headers not in the checkout (lua, quickjs, QObject, aie_api, fused-gemm.hpp) do not dump: recorded, skipped
-export CENSUS_INC="${CENSUS_INC:--Ilib/ast -Ilib/ast/rb -Ilib/ast/cmake -Itests/mrbbc/runtime -Itests/mrbbc/runtime/mruby_compat}"
+export CENSUS_INC="${CENSUS_INC:--Ilib/ast -Ilib/ast/rb -Ilib/ast/cmake -Ilib/ast/nix -Itests/mrbbc/runtime -Itests/mrbbc/runtime/mruby_compat}"
 # the include directories one file needs beyond CENSUS_INC: headers of this checkout that the real build gets from its own
 # flags, and the test stubs of the vendor SDKs it has none of (Hexagon SDK's remote.h, AXCL's axcl.h)
 extra_inc() {

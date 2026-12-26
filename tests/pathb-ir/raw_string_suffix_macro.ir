@@ -1,0 +1,97 @@
+(ir-module "raw_string_suffix_macro.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(abi-type "sv" 16 8 (leaf 0 l) (leaf 8 l))
+(global "plain" (const (struct "sv")) 16 8 (static) (init
+    (addr 0 (ptr (const char)) @"const" 0)
+    (scalar 8 unsigned_long (const unsigned_long 3))))
+(global "once" (const (struct "sv")) 16 8 (static) (init
+    (addr 0 (ptr (const char)) @"const" 0)
+    (scalar 8 unsigned_long (const unsigned_long 3))))
+(global "twice" (const (struct "sv")) 16 8 (static) (init
+    (addr 0 (ptr (const char)) @"const.1" 0)
+    (scalar 8 unsigned_long (const unsigned_long 7))))
+(global "text" (const (array 13 (const char))) 13 1 (static) (init
+    (bytes 0 13 @"const.2")))
+(global "text2" (const (array 13 (const char))) 13 1 (static) (init
+    (bytes 0 13 @"const.3")))
+(data "const" (const (array 4 (const char))) (string "a\nb\000"))
+(data "const.1" (const (array 8 (const char))) (string "a\n\\n\"b\n\000"))
+(data "const.2" (const (array 13 (const char))) (string "R\"(a\n\"\\)\"_sv\000"))
+(data "const.3" (const (array 13 (const char))) (string "R\"(a\n\"\\)\"_sv\000"))
+
+(function "_Zli3_svPKcm"
+  (ret void)
+  (params (sret %0 (struct "sv")) (param %1 "p" (ptr (const char))) (param %2 "n" unsigned_long))
+  (weak)
+  (slot "p" (ptr (const char)) 8 8)
+  (slot "n" unsigned_long 8 8)
+  (slot "tmp" (struct "sv") 16 8)
+  (store (ptr (const char)) $"p" %1)
+  (store unsigned_long $"n" %2)
+  (block
+    (let %3 (ptr (const char)) (load (ptr (const char)) $"p"))
+    (store (ptr (const char)) $"tmp" %3)
+    (let %4 unsigned_long (load unsigned_long $"n"))
+    (let %5 (ptr unsigned_long) (offset $"tmp" 8))
+    (store unsigned_long %5 %4)
+    (copy 16 %0 $"tmp")
+    (return)))
+
+(function "_Z4same2svS_"
+  (ret bool)
+  (params (param %0 "a" (byval (struct "sv"))) (param %1 "b" (byval (struct "sv"))))
+  (weak)
+  (slot "i" unsigned_long 8 8)
+  (let %2 (ptr unsigned_long) (offset %0 8))
+  (let %3 unsigned_long (load unsigned_long %2))
+  (let %4 (ptr unsigned_long) (offset %1 8))
+  (let %5 unsigned_long (load unsigned_long %4))
+  (let %6 bool (ne unsigned_long %3 %5))
+  (if %6
+    (then
+      (block
+        (return (const bool 0x0)))))
+  (block
+    (store unsigned_long $"i" (const unsigned_long 0))
+    (loop
+      (body
+        (let %7 unsigned_long (load unsigned_long $"i"))
+        (let %8 (ptr unsigned_long) (offset %0 8))
+        (let %9 unsigned_long (load unsigned_long %8))
+        (let %10 bool (lt.u unsigned_long %7 %9))
+        (if %10 (then) (else (break)))
+        (block
+          (let %11 (ptr (const char)) (load (ptr (const char)) %0))
+          (let %12 unsigned_long (load unsigned_long $"i"))
+          (let %13 (ptr char) (index %11 %12 1))
+          (let %14 char (load char %13))
+          (let %15 int (iconv int %14))
+          (let %16 (ptr (const char)) (load (ptr (const char)) %1))
+          (let %17 unsigned_long (load unsigned_long $"i"))
+          (let %18 (ptr char) (index %16 %17 1))
+          (let %19 char (load char %18))
+          (let %20 int (iconv int %19))
+          (let %21 bool (ne int %15 %20))
+          (if %21
+            (then
+              (block
+                (return (const bool 0x0)))))))
+      (step
+        (let %22 unsigned_long (load unsigned_long $"i"))
+        (let %23 unsigned_long (wadd unsigned_long %22 (const unsigned_long 1)))
+        (store unsigned_long $"i" %23))))
+  (return (const bool 0x1)))
+
+(function "_Zli2_ny"
+  (ret int)
+  (params (param %0 "v" unsigned_long_long))
+  (weak)
+  (slot "v" unsigned_long_long 8 8)
+  (store unsigned_long_long $"v" %0)
+  (let %1 unsigned_long_long (load unsigned_long_long $"v"))
+  (let %2 int (iconv int %1))
+  (return %2))
+
+(function "main"
+  (ret int)
+  (params)
+  (return (const int 0)))

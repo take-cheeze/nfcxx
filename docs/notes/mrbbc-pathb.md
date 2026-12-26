@@ -2257,6 +2257,12 @@ runtime call, whose own first test this repeats, so there is no closed-world con
 name, this is the branch in which the lookup did not find it. The byte is widened with `iconv`, which the C emitter takes for an
 unsigned char only.
 
+**`String#setbyte` in place** (`emit_str_setbyte`). `s.setbyte(i, v)` stores the byte where the registers hold a String and two small
+Integers, the index is in range, the String is neither frozen nor static (bits 2 and 32 of the header's flags) and it owns its bytes
+(its capacity is not 0: a borrowed String copies them at its first write). It clears `MStr.ascii_len`, as `check_mutable` does.
+Every other case, and every error, is `mrbbc_str_setbyte`'s. A method of the program named `setbyte` is found before this code, as
+for the call. The size builds (`--compact`) keep the call.
+
 `size` and `length` test for an Array or a String at once (their kinds are 1 and 2, and both objects start with the length), and
 `!` is the nil or false test for every receiver of the builtin.
 
@@ -3117,6 +3123,17 @@ handled as Lua handles upvalues:
 The record stays a stack record for every receiver the loops take, so the common path costs one more call only on the
 other path. For a block with a `map`, `select` or `reject` site, and a function with a catch table, see "Rest parameters passed to a method that indexes them, map
 frames of blocks and of protected bodies" below.
+
+**Names the program defines too** (`IterSite::guard`, `iter_core_guarded`, `MRBBC_IT_GUARD`). A program with an `each` or `map`
+of its own, or with an `extend`, a `prepend` or anything else that can rebind a method, gives no proof that Array's is the
+builtin (`iter_core_overridden`); the closed world's prelude has all of these. The site stays a loop and asks at run time:
+`mrbbc_it_begin` with the guard bit looks the name up as the send would (`it_program_name`: `core_override`, then the chain of a
+class without the builtin) and answers 0 when it finds a method, so the other path's send runs it. The answer is kept per
+iterator and class for the method epoch, which any def, alias, include, prepend or removal bumps. `--no-recv-guards`, module
+mode, `--compact` and `--shared-dispatch` (a loop is more code than the call) turn the guarded sites off. The other path
+may keep the block at every site whose name the program defines, guarded or not (`IterSite::keeps`: `def each(&b) = @b = b`), so
+those closures are opened like a `map`'s, whatever the receiver is (`tests/mrbbc/lower/iter_kept_block.rb`,
+`tests/mrbbc/prelude/iter_guards.rb`).
 
 **Hash and Range loops** (`it_src_begin`). The Array kinds of a site also take a Hash for `map`/`collect`,
 `select`/`filter`, `reject`, `sum`, `inject`/`reduce` with and without a value, `each_with_index`, `each_with_object`,
@@ -5995,15 +6012,32 @@ repository's copy of the two is `tests/mrbbc/cortex-m4/startup.c` and `cortex-m4
   fibers needs the same from its core's `_sbrk`.
 - The collector (small, targeted changes in `mrbrt.c`): the threshold is max(3 * live, 16 MiB) on a hosted target,
   and max(live / 2, 32 KiB) elsewhere, where the heap is not much more than the live data
-  (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`); an object allocation that finds no memory collects (at the point where the
+  (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`, and at most `-DMRBBC_GC_MAX_THRESHOLD=bytes`, unset by default); an object allocation that finds no memory collects (at the point where the
   threshold's collection would run) and tries once more; a fiber's stack (16 KiB on a non-hosted target) counts towards
   the next collection, so dropped fibers are collected before the heap runs out.
 
-The runtime's lookup caches are 64 ivar and 64 method entries there (4096 each on a hosted target,
-`-DMRBBC_LOOKUP_CACHE=entries`). A program that sends a method
+The runtime's lookup caches are 64 ivar and 64 method entries there (4096 each on a hosted target, 131072 methods on a 64-bit
+one, `-DMRBBC_LOOKUP_CACHE=entries`). A program that sends a method
 by name reaches the whole dispatch, which reaches Regexp, so Onigmo comes in. RAM at run time is the heap: what is left of
 the 192 KiB after the static data and the 24 KiB main stack,
 shared by the objects, their buffers and each running fiber's 16 KiB stack (`MRBBC_FIBER_STACK`).
+
+### The method table of a large program
+
+Measured on Discourse's pages (32 pages, repeated in one process), where the call sites' own cells do not reach: a request looks up
+tens of thousands of pairs of a class and a name, misses included.
+
+- `meth_cache` has two places for each hash (`meth_cache_second`). What an entry is keyed by is the class for `find_chain_hit`, the
+  address of its `sdefs` for `find_sdef_cached`, of its `defs` for `find_own_cached`, and one byte into the singleton of an extended
+  object for `find_ext_cached`; `off` says how far that is into the class.
+- An entry holds while its name's epoch does (`METH_CACHE_EPOCH`). A collection used to end them all, as it may free a class; on a
+  hosted target with the tracing collector `meth_cache_prune` runs between the marking and the sweep and takes out the entries whose
+  class, method or place found is not marked. The call sites' cells still end with each collection (`meth_epoch`).
+- `obj.extend(Mod)` changes no lookup kept by a class. A cell that keeps a class tests each object for a singleton (`obj_ext`,
+  `obj_sdefs`), and one that keeps the object itself has set `MObj.kept`, so only the first extend of such an object moves
+  `meth_epoch`.
+- `super_key` keeps the text of `__super__NAME`, the prelude's methods, so that a lookup of one has the same address each time.
+- The compiled patterns (`rx_cache`) are counted by the Regexps that have them; a full table gives up those with none.
 
 ### libm on the Wio
 

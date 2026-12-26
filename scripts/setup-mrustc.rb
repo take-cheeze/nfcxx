@@ -3,9 +3,11 @@
 # Rebuild when the pinned source tree changes. MRUSTC_REPO overrides the fork URL.
 #   FORCE=1        rebuild the compiler and the library
 #   PARLEVEL=<n>   parallel jobs (default: the number of CPUs)
+#   MRUSTC_SEED=0  leave what a machine's first build makes to that build (scripts/seed-mrustc.rb, which needs tools/pathb-cg)
 # Needs the mrustc build dependencies: a C++14 compiler, GNU make, patch, curl, pkg-config and libz (see its README).
 require "etc"
 require "fileutils"
+require_relative "pathb-cg"
 
 $stdout.sync = true
 root = File.expand_path("..", File.dirname(__FILE__))
@@ -16,7 +18,7 @@ src = "#{work}/src"
 # Verify the complete tree including the inline metadata, the leaf inliner and the frontend patches.
 url = ENV["MRUSTC_REPO"]
 url = "https://github.com/take-cheeze/mrustc" if url.nil? || url.empty?
-tree = "dd9ccfaa4e1608f1893dcfa30c24f5b0ceb14d13"
+tree = "57fbb72cf5830e62fbead147788f78fbbd691ab0"
 stamp = "#{work}/built-tree"
 jobs = ENV["PARLEVEL"]
 jobs = Etc.nprocessors.to_s if jobs.nil? || jobs.empty?
@@ -35,6 +37,9 @@ helpers = lambda do
   session = "#{root}/scripts/setup-mrustc-session.sh"
   if RUBY_PLATFORM.include?("linux") && File.executable?(session) && File.file?("#{src}/.obj/main.o")
     system(session) || warn("setup-mrustc: mrustc-session build skipped")
+    if ENV["MRUSTC_SEED"] != "0" && PathbCg.build
+      system("ruby", "#{root}/scripts/seed-mrustc.rb") || warn("setup-mrustc: the first build of a program will take longer")
+    end
   end
 end
 

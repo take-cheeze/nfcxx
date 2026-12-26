@@ -1,0 +1,1 @@
+- Members that an initializer leaves out had what the stack had in `return T();` and `return {a};`, in an arm of `?:` (`b ? T{a} : T{a, b}`) and in an element or a member (`T x[2] = {T{a}, T{b}};`); a null pointer to data member among them was 0 in place of -1 (toml++).

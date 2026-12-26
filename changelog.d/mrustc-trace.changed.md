@@ -1,0 +1,2 @@
+- A first build of a Rust program compiles faster: the frontend no longer prepares traces that are off, checks the MIR of a function twice or writes a type's name anew each time, and a module of 86 KB of IR or more goes through the SSA step in parts.
+- Programs compiled with `mrbbc` start faster: a string literal seen for the first time is looked up by its text in a table.

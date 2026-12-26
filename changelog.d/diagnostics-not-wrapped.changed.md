@@ -1,0 +1,1 @@
+- Diagnostics of Path B are not wrapped at 80 columns, as those of GCC and Clang are not: tests that look for a message in the output find it (magic_enum).

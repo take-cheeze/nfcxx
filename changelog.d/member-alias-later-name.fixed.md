@@ -1,0 +1,1 @@
+- A member alias template that names an outer template, where the class declares that name later on (`using F = invoke<…>; using invoke = F<…>;`), keeps the outer one in instances (meta, range-v3).

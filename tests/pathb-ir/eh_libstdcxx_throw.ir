@@ -609,58 +609,58 @@
     (scalar 0 std::float16_t (const std::float16_t 0.5771484375))))
 (global "_ZNSt7numbers5phi_vIDF16_EE" (const std::float16_t) 2 2 (weak) (init
     (scalar 0 std::float16_t (const std::float16_t 1.618164062))))
-(global "_ZNSt7numbers3e_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 2.7182817))))
-(global "_ZNSt7numbers7log2e_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 1.442695))))
-(global "_ZNSt7numbers8log10e_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 0.4342945))))
-(global "_ZNSt7numbers4pi_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 3.1415927))))
-(global "_ZNSt7numbers8inv_pi_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 0.31830987))))
-(global "_ZNSt7numbers12inv_sqrtpi_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 0.5641896))))
-(global "_ZNSt7numbers5ln2_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 0.6931472))))
-(global "_ZNSt7numbers6ln10_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 2.3025851))))
-(global "_ZNSt7numbers7sqrt2_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 1.4142135))))
-(global "_ZNSt7numbers7sqrt3_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 1.7320508))))
-(global "_ZNSt7numbers11inv_sqrt3_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 0.57735026))))
-(global "_ZNSt7numbers8egamma_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 0.5772157))))
-(global "_ZNSt7numbers5phi_vIDF32_EE" (const std::float32_t) 4 4 (weak) (init
-    (scalar 0 std::float32_t (const std::float32_t 1.618034))))
-(global "_ZNSt7numbers3e_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 2.718281828459045))))
-(global "_ZNSt7numbers7log2e_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 1.4426950408889634))))
-(global "_ZNSt7numbers8log10e_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 0.4342944819032518))))
-(global "_ZNSt7numbers4pi_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 3.141592653589793))))
-(global "_ZNSt7numbers8inv_pi_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 0.3183098861837907))))
-(global "_ZNSt7numbers12inv_sqrtpi_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 0.5641895835477563))))
-(global "_ZNSt7numbers5ln2_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 0.6931471805599453))))
-(global "_ZNSt7numbers6ln10_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 2.302585092994046))))
-(global "_ZNSt7numbers7sqrt2_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 1.4142135623730951))))
-(global "_ZNSt7numbers7sqrt3_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 1.7320508075688772))))
-(global "_ZNSt7numbers11inv_sqrt3_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 0.5773502691896257))))
-(global "_ZNSt7numbers8egamma_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 0.5772156649015329))))
-(global "_ZNSt7numbers5phi_vIDF64_EE" (const std::float64_t) 8 8 (weak) (init
-    (scalar 0 std::float64_t (const std::float64_t 1.618033988749895))))
+(global "_ZNSt7numbers3e_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 2.7182817))))
+(global "_ZNSt7numbers7log2e_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 1.442695))))
+(global "_ZNSt7numbers8log10e_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 0.4342945))))
+(global "_ZNSt7numbers4pi_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 3.1415927))))
+(global "_ZNSt7numbers8inv_pi_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 0.31830987))))
+(global "_ZNSt7numbers12inv_sqrtpi_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 0.5641896))))
+(global "_ZNSt7numbers5ln2_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 0.6931472))))
+(global "_ZNSt7numbers6ln10_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 2.3025851))))
+(global "_ZNSt7numbers7sqrt2_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 1.4142135))))
+(global "_ZNSt7numbers7sqrt3_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 1.7320508))))
+(global "_ZNSt7numbers11inv_sqrt3_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 0.57735026))))
+(global "_ZNSt7numbers8egamma_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 0.5772157))))
+(global "_ZNSt7numbers5phi_vIDF32_EE" (const float) 4 4 (weak) (init
+    (scalar 0 float (const float 1.618034))))
+(global "_ZNSt7numbers3e_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 2.718281828459045))))
+(global "_ZNSt7numbers7log2e_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 1.4426950408889634))))
+(global "_ZNSt7numbers8log10e_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 0.4342944819032518))))
+(global "_ZNSt7numbers4pi_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 3.141592653589793))))
+(global "_ZNSt7numbers8inv_pi_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 0.3183098861837907))))
+(global "_ZNSt7numbers12inv_sqrtpi_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 0.5641895835477563))))
+(global "_ZNSt7numbers5ln2_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 0.6931471805599453))))
+(global "_ZNSt7numbers6ln10_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 2.302585092994046))))
+(global "_ZNSt7numbers7sqrt2_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 1.4142135623730951))))
+(global "_ZNSt7numbers7sqrt3_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 1.7320508075688772))))
+(global "_ZNSt7numbers11inv_sqrt3_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 0.5773502691896257))))
+(global "_ZNSt7numbers8egamma_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 0.5772156649015329))))
+(global "_ZNSt7numbers5phi_vIDF64_EE" (const double) 8 8 (weak) (init
+    (scalar 0 double (const double 1.618033988749895))))
 (global "_ZNSt7numbers3e_vIDF128_EE" (const (array 16 unsigned_char)) 16 16 (weak) (init
     (scalar 0 unsigned_long (const unsigned_long 10751604932185443962))
     (scalar 8 unsigned_long (const unsigned_long 4611787107607856502))))
@@ -44566,28 +44566,24 @@
   (return %4))
 
 (function "_ZSt3absDF32_"
-  (ret std::float32_t)
-  (params (param %0 "__x" std::float32_t))
+  (ret float)
+  (params (param %0 "__x" float))
   (weak)
-  (slot "__x" std::float32_t 4 4)
-  (store std::float32_t $"__x" %0)
-  (let %1 std::float32_t (load std::float32_t $"__x"))
-  (let %2 float (fconv float %1))
-  (let %3 float (call float &"fabsf" %2))
-  (let %4 std::float32_t (fconv std::float32_t %3))
-  (return %4))
+  (slot "__x" float 4 4)
+  (store float $"__x" %0)
+  (let %1 float (load float $"__x"))
+  (let %2 float (call float &"fabsf" %1))
+  (return %2))
 
 (function "_ZSt3absDF64_"
-  (ret std::float64_t)
-  (params (param %0 "__x" std::float64_t))
+  (ret double)
+  (params (param %0 "__x" double))
   (weak)
-  (slot "__x" std::float64_t 8 8)
-  (store std::float64_t $"__x" %0)
-  (let %1 std::float64_t (load std::float64_t $"__x"))
-  (let %2 double (fconv double %1))
-  (let %3 double (call double &"fabs" %2))
-  (let %4 std::float64_t (fconv std::float64_t %3))
-  (return %4))
+  (slot "__x" double 8 8)
+  (store double $"__x" %0)
+  (let %1 double (load double $"__x"))
+  (let %2 double (call double &"fabs" %1))
+  (return %2))
 
 (function "_ZSt3absDF128_"
   (ret void)

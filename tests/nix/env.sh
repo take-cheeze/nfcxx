@@ -145,7 +145,7 @@ class H(http.server.SimpleHTTPRequestHandler):
     else: super().do_GET()
   def log_message(s, *a): pass
 h = http.server.ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: H(*a, directory="srv")); print(h.server_port); h.serve_forever()' > port & server=$!
-until u=http://127.0.0.1:$(cat port); [ "$u" != http://127.0.0.1: ]; do sleep 0.05; done
+until [ -e port ]; do sleep 0.05; done; until u=http://127.0.0.1:$(cat port); [ "$u" != http://127.0.0.1: ]; do sleep 0.05; done
 s=file://$d/srv; chan() { local l; l=$(readlink $root$ch); echo $root$(readlink $root${ch%/*}/$l); }; h() { run old nix-env -p $ch -q --out-path; ls $(chan); }
 c --list; c --add $s/chan one; c --add $u/to two; c --add $u/b2/; c --add $s/b2/foo.tar.xz z-1; c --add $s/nixos-unstable; c --add $s/x-stable; c --list; sed "s,$d,D,g;s,$u,U,g" home/.nix-channels; c --remove nixos; c --remove x; c --remove nope
 c --update; h; m $(chan); c --update; c --list-generations; t old nix-env -qaP foo-1.0; t old nix-env -p $p -iA two.bar; t old nix-env -p $p -q; reset; t old nix-instantiate --find-file one; t old nix-build '<z-1>' -A baz --no-out-link; t old nix-instantiate --eval -E 'import <two> { } ? foo'; t new eval --impure --expr 'import <b2> { } ? foo'

@@ -231,6 +231,15 @@ d = Gemma.new(act: ["Relu", {}, ""], gated: false)
 { "zero" => 0.0, "six" => 6.0 }.each { |n, v| d.g.initializers[n] = OM::Tensor.new(n, OM::FLOAT, [], [v].pack("e")) }
 2.times { |i| d["l#{i}.act"].then { |n| n.op_type, n.inputs = "Clip", [n.inputs[0], "zero", "six"] } }
 check(d.import[:spec] == spec[["min", ["max", "a", 0.0], 6.0], true], "a relu6")
+# the bounds, the embedding's factor and the shapes in Constant nodes, and the numbers in fp16
+moved = %w[mul lo hi zero six heads].map do |name|
+  t = d.g.initializers.delete(name)
+  t = OM::Tensor.new(name, OM::FLOAT16, [], [{ "mul" => 0x5000, "lo" => 0xfbff, "hi" => 0x7bff, "zero" => 0, "six" => 0x4600 }[name]].pack("v")) unless name == "heads"
+  OM::Node.new("Constant", "", "", [], [name], { "value" => t })
+end
+d.g.nodes.unshift(*moved)
+m = d.import
+check(m[:spec] == spec[["min", ["max", "a", 0.0], 6.0], true] && m[:model][:embed_scale] == 32.0, "constants in Constant nodes")
 gemma = lambda do |msg, pattern, **o, &change|
   d = Gemma.new(**o)
   change&.call(d)

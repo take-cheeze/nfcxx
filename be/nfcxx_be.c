@@ -222,6 +222,10 @@ void nf_put_unqualified_type(a_type_ptr type)
         fputs("(array 16 unsigned_char)", nf_out);
         break;
       }
+      if (nf_ld_blob && (type->variant.float_kind == fk_std_float32 || type->variant.float_kind == fk_std_float64)) {
+        fputs(type->variant.float_kind == fk_std_float32 ? "float" : "double", nf_out); /* IR mode: the same formats, and the same registers */
+        break;
+      }
       nf_put_atom(float_kind_name(type->variant.float_kind, /*use_C_form=*/FALSE));
       break;
     case tk_pointer:

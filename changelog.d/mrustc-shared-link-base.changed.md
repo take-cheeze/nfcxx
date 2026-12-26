@@ -1,0 +1,2 @@
+- The mrustc route links first builds, and builds without a cache directory, without a linker as well (x86-64 Linux): one base of the standard library, made once beside the compiler's images, serves every program (`NFCXX_RELINK_SHARED` names another place, or none). An edit made right after a first build no longer takes as long as that build.
+- `--cache-log` with a relative path and no cache directory writes to the caller's directory, not to the checkout.

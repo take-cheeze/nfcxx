@@ -1,0 +1,1 @@
+- An x86 `asm` template with alternatives for two dialects, `{att|intel}`: the AT&T one is taken, as GCC does (pcre2).

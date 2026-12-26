@@ -1,0 +1,1 @@
+- A pointer to a function does not convert to `void *` implicitly, as in GCC and Clang (a warning before, and `std::is_convertible` said yes). C++ only; a cast is needed.

@@ -123,7 +123,7 @@ module UopGen
       CV.hvx("nx_q8_px_#{g}", { P: g.p, PX16: px.p, RUNS: px.p / 32, PIXELS: g.pixels }, "", [px.bytes, g.bytes], ["unsigned char"] * 2, g.cb * px.p / 32, g.cb * px.p * 32, <<~C)
         const V* x = (const V*)(a1 + ((size_t)(u / RUNS) * P + u % RUNS * 32) * 32);
         V* y = (V*)(a0 + ((size_t)(u / RUNS) * PX16 + u % RUNS * 32) * 64);
-        const V base = Q6_Vh_vsplat_R(0x6400), scale = Q6_Vh_vsplat_R(#{scale}), less = Q6_V_vsplat_R(#{[-(1024 + quant[1]) * OnnxDSP.f16_value(scale)].pack("e").unpack1("l<")});
+        const V base = Q6_Vh_vsplat_R(0x6400), scale = Q6_Vh_vsplat_R(#{scale}), less = Q6_V_vsplat_R(#{[-(1024 + quant[1]) * OnnxGraph.half(scale)].pack("e").unpack1("l<")});
         for (int i = 0; i < 16 && u % RUNS * 32 + 2 * i < PIXELS; i++) {
           const W2 h = Q6_Wuh_vunpack_Vub(x[i / 2]), w = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vadd_VhVh(i % 2 ? Q6_V_hi_W(h) : Q6_V_lo_W(h), base), scale);
           y[i] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(w), less), Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(w), less)));

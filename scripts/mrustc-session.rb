@@ -65,7 +65,9 @@ def snapshot(std)
 end
 
 def with_server(root, server, src, std, flags, dir)
-  env = { "MRUSTC" => server, "MRUSTC_STD" => std,
+  # (the worker reads what the driver restores: the same shared assembly, whose default is the driver's)
+  shared = ENV.fetch("NFCXX_ASM_SHARED") { "#{ENV['NFCXX_MRUSTC_SNAPSHOT_DIR'].to_s.empty? ? "#{std}/nfcxx-snapshot" : ENV['NFCXX_MRUSTC_SNAPSHOT_DIR']}/asm" }
+  env = { "MRUSTC" => server, "MRUSTC_STD" => std, "NFCXX_ASM_SHARED" => shared.empty? ? "" : File.absolute_path(shared),
           "MRUSTC_TARGET_VER" => ENV.fetch("MRUSTC_TARGET_VER", "1.90") }
   pipes = {}
   unless server.end_with?("-snapshot")
@@ -82,8 +84,9 @@ def with_server(root, server, src, std, flags, dir)
     pipes = { 8 => send_request, 9 => results }
   end
   begin
-    # The backend worker. A build with nothing to restore does without it (session_leave in scripts/mrustc-monomir.sh), so it
-    # starts then when that build is over, not beside it, or when something has been written to it after all.
+    # The backend worker. A build with nothing to restore does without it (session_leave in scripts/mrustc-monomir.sh). With a
+    # cache directory it starts beside such a build all the same, while the frontend is one process: an edit that follows at
+    # once finds it. Without one it starts when something has been written to it after all.
     backend_client, backend_worker = UNIXSocket.pair
     backend_client.nonblock = backend_worker.nonblock = false
     backend_pid = starter = nil
@@ -92,13 +95,13 @@ def with_server(root, server, src, std, flags, dir)
       lock.synchronize do
         next if backend_pid
 
-        backend_pid = spawn(env, "ruby", "--disable-gems", "scripts/mrustc-backend-session.rb",
+        backend_pid = spawn(env, "ruby", "--disable-gems", "-r#{root}/scripts/nfcxx-iseq-cache.rb", "scripts/mrustc-backend-session.rb",
                             chdir: root, in: backend_worker, out: backend_worker)
         starter.kill.join if starter && starter != Thread.current   # (it waits for the socket closed here)
         backend_worker.close
       end
     end
-    if CACHE && File.directory?("#{CACHE}/mrustc/ssa")
+    if CACHE
       start_backend.call
     else
       starter = Thread.new do
@@ -117,7 +120,7 @@ def with_server(root, server, src, std, flags, dir)
       pipes[6] = client
       env["NFCXX_MRUSTC_CACHE_SESSION"] = "1"
     end
-    yield env, pipes, start_backend, backend_client
+    yield env, pipes, backend_client
   ensure
     starter&.kill&.join
     client&.close
@@ -145,11 +148,12 @@ def start_frontend(root, compiler, src, out, std, flags, build)
                 !(File.file?(out) && File.file?(src) && File.mtime(src) > File.mtime(out))
 
   Dir.mkdir("#{build}/early")
-  pid = spawn({ "MRUSTC_TARGET_VER" => ENV.fetch("MRUSTC_TARGET_VER", "1.90") }, compiler, src, "-o", "#{build}/early/prog",
-              "-L", std, "--edition", "2021", "-C", "codegen-type=monomir", *flags,
-              chdir: root, in: File::NULL, [:out, :err] => "#{build}/mrustc.log")
   status, answer = IO.pipe
-  status.nonblock = false
+  status.nonblock = answer.nonblock = false
+  # (the compiler says itself when its files are complete, before the end of its process: its line is the first then)
+  pid = spawn({ "MRUSTC_TARGET_VER" => ENV.fetch("MRUSTC_TARGET_VER", "1.90"), "NFCXX_MRUSTC_DONE_FD" => "3" }, compiler, src,
+              "-o", "#{build}/early/prog", "-L", std, "--edition", "2021", "-C", "codegen-type=monomir", *flags,
+              chdir: root, in: File::NULL, [:out, :err] => "#{build}/mrustc.log", 3 => answer)
   waiter = Thread.new do
     result = Process.wait2(pid)[1]
     answer.puts(result.exitstatus || 1)
@@ -203,7 +207,7 @@ begin
   end
   inputs = snapshot(std)
   loop do
-    with_server(root, server, src, std, flags, dir) do |env, pipes, start_backend, backend|
+    with_server(root, server, src, std, flags, dir) do |env, pipes, backend|
       loop do
         exit unless pending || STDIN.gets
         frontend = first || (start_frontend(root, server, src, out, std, flags, build) if snapshot_compiler)
@@ -235,15 +239,14 @@ begin
           if File.exist?("#{ended}/learn") && File.exist?("#{ended}/prog.mir")
             # A build that the worker did not do: it learns its dump (session_learn in the driver).
             File.rename("#{ended}/prog.mir", "#{dir}/learn.mir")
-            learn = true
+            learn = File.read("#{ended}/learn").split("\0", -1)[0...-1]
           end
           remove(ended) unless File.exist?("#{ended}/taken")
         end
-        start_backend.call if CACHE
         next unless learn
 
-        learn = false
-        fields = ["learn", "#{dir}/learn.mir"]
+        fields = ["learn", "#{dir}/learn.mir", *learn]
+        learn = nil
         # (no answer: a build that asks for nothing of the worker need not wait for it to start)
         backend.write([fields.size, *fields].map { |field| "#{field}\0" }.join)
       end

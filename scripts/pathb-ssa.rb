@@ -135,7 +135,7 @@ def normalise_literals(x)
   return x unless head(x) == "const" && x.size >= 3 && x[1].is_a?(String) && x[2].is_a?(String)
 
   type, val = x[1], x[2]
-  if float_type?(type) || type == "std::float16_t"
+  if float_type?(type) || type == "std::float16_t" || type == "std::bfloat16_t"
     x[2] = "1e999" if val == "+Infinity"
     x[2] = "-1e999" if val == "-Infinity"
   elsif hex_literal?(val) && INT_TYPES.key?(type)
@@ -802,6 +802,7 @@ class Converter
 
   def initialize(fn)
     @fn = fn
+    @pad_loads = 0
     @void = fn.ret[1] == "void"
     scalarize_word_structs(fn) if $word_structs
     @promoted, twice, @leaf_index = promotable_slots(fn)
@@ -815,7 +816,10 @@ class Converter
     @cfg.each do |b|
       raise Unsupported, "no landing pad #{b.eh}" if b.eh.is_a?(Integer) && b.eh > 0 && !@pad_of.key?(b.eh.to_s)
     end
-    drop_live_into_pads unless @pad_of.empty?
+    unless @pad_of.empty?
+      store_registers_into_pads
+      drop_live_into_pads
+    end
     if twice
       # A huge function that calls _setjmp (mruby's mrb_vm_exec: thousands of blocks, over a thousand candidate slots) keeps all its slots in
       # memory, as every function with a setjmp did: promoting them made its SSA text 2.3 times larger and the SSA stage take more than
@@ -943,6 +947,147 @@ class Converter
     @cand = candidates
     live_in = slot_liveness
     @pad_of.each_value { |p| live_in[p].each_key { |k| @promoted.delete(k) } }
+  end
+
+  # The same for the registers. The front end's own handlers read slots, but an inlined callee's handler goes on into the caller's code
+  # after the call, and in `f(1) + g(n)` (g has the try block) that code reads the register of f(1). Such a register gets a slot,
+  # stored where the register is set: one that is set more than once is read from it everywhere, one with a single let in the blocks
+  # that a pad reaches.
+  def store_registers_into_pads
+    reached = Array.new(@cfg.size, false)
+    work = @pad_of.values
+    until work.empty?
+      b = work.pop
+      next if reached[b]
+
+      reached[b] = true
+      work.concat(@succ[b])
+    end
+    types = {}
+    set = {}
+    @cfg.each do |blk|
+      blk.instrs.each do |i|
+        if i[0] == "let"
+          set[i[1]] = true if types.key?(i[1])
+          types[i[1]] = i[2]
+        elsif i[0] == "set"
+          set[i[1]] = true
+        end
+      end
+    end
+    uses = {}    # a register => the blocks that read it before they set it
+    defs = {}    # a register that the blocks a pad reaches read so => the blocks that set it
+    @cfg.each_with_index do |blk, b|
+      next unless reached[b]
+
+      own = {}
+      blk.instrs.each do |i|
+        exposed_registers(i, instr_reads(i), own, types, uses, b)
+        own[i[1]] = true if i[0] == "let" || i[0] == "set"
+      end
+      exposed_registers(blk.term, 1, own, types, uses, b) if blk.term.is_a?(Array)
+    end
+    return if uses.empty?
+
+    preds = Array.new(@cfg.size) { [] }
+    @cfg.each_with_index do |blk, b|
+      @succ[b].each { |s| preds[s] << b }
+      blk.instrs.each { |i| (defs[i[1]] ||= {})[b] = true if (i[0] == "let" || i[0] == "set") && uses.key?(i[1]) }
+    end
+    pads = {}
+    @pad_of.each_value { |b| pads[b] = true }
+    slots = {}
+    uses.each do |r, blocks|
+      next unless live_into_pad?(blocks, defs[r], preds, pads)
+
+      slots[r] = Ref.new("$", "\"eh.reg.#{r[1..]}\"")
+      @fn.slots << ["slot", slots[r], types[r]]
+    end
+    read_from_slots(slots, set, types, reached) unless slots.empty?
+  end
+
+  # The index of the first element of a statement that it reads.
+  def instr_reads(i) = i[0] == "let" ? 3 : i[0] == "set" ? 2 : 1
+
+  def exposed_registers(x, k, own, types, uses, b)
+    n = x.size
+    while k < n
+      y = x[k]
+      if y.is_a?(String)
+        if y.getbyte(0) == 37 && !own.key?(y) && types.key?(y)   # %
+          at = (uses[y] ||= [])
+          at << b unless at.last == b
+        end
+      elsif y.is_a?(Array)
+        exposed_registers(y, 0, own, types, uses, b)
+      end
+      k += 1
+    end
+  end
+
+  # Whether a register that the blocks read before they set it is live at the start of a pad.
+  def live_into_pad?(blocks, defs, preds, pads)
+    seen = {}
+    work = blocks.dup
+    until work.empty?
+      b = work.pop
+      next if seen[b]
+      return true if pads[b]
+
+      seen[b] = true
+      preds[b].each { |p| work << p unless defs.key?(p) }
+    end
+    false
+  end
+
+  def read_from_slots(slots, set, types, reached)
+    @cfg.each_with_index do |blk, b|
+      out = []
+      own = {}   # the registers with a single let that this block has set: read as they are
+      blk.instrs.each do |i|
+        i = load_registers(i, instr_reads(i), slots, set, types, reached[b], own, out)
+        slot = i[0] == "let" || i[0] == "set" ? slots[i[1]] : nil
+        if slot.nil?
+          out << i
+        elsif i[0] == "set"
+          out << ["store", types[i[1]], slot, i[2]]
+        elsif set[i[1]]
+          r = "%p#{@pad_loads += 1}"
+          i = i.dup
+          i[1] = r
+          out << i << ["store", i[2], slot, r]
+        else
+          own[i[1]] = true
+          out << i << ["store", i[2], slot, i[1]]
+        end
+      end
+      blk.term = load_registers(blk.term, 1, slots, set, types, reached[b], own, out) if blk.term.is_a?(Array)
+      blk.instrs = out
+    end
+  end
+
+  # x with a load, put in out before it, for each register that is read from its slot here.
+  def load_registers(x, k, slots, set, types, reached, own, out)
+    y = nil
+    n = x.size
+    while k < n
+      e = x[k]
+      m = e
+      if e.is_a?(String)
+        if e.getbyte(0) == 37 && slots.key?(e) && (set[e] || reached && !own[e])   # %
+          m = "%p#{@pad_loads += 1}"
+          out << ["let", m, types[e], ["load", types[e], slots[e]]]
+        end
+      elsif e.is_a?(Array)
+        m = load_registers(e, 0, slots, set, types, reached, own, out)
+      end
+      unless m.equal?(e)
+        y ||= x.dup
+        y[k] = m
+      end
+      k += 1
+    end
+    y || x
   end
 
   # The promotion candidates by their quoted names: a use of a slot is looked up with no string made.
@@ -2693,23 +2838,37 @@ end
 # emit: nil (the output is text: each form printed), or a lambda called with each form and its Converter (nil for a form
 # printed as it is), whose results are the output (scripts/pathb-ssa-build: forms, so that it does not read the text back).
 # release: a converted function's form is cut to its name in forms, as nothing reads its body again.
-def convert_module(forms, live = nil, emit = nil, release = false)
+# later: a lambda called once live's functions are converted, which returns all that is live: the functions that live did not
+# have are converted then. The output has the module's order either way.
+def convert_module(forms, live = nil, emit = nil, release = false, later = nil)
   install_module(forms)
   converted = 0
   functions = 0
   promoted_total = 0
   main_fn = nil
   main_out = nil
-  output = []
-  fi = 0
-  while fi < forms.size
+  output = []   # (by the forms' numbers, with a nil for each function that is not live)
+  work = (0...forms.size).to_a
+  left = []
+  wi = 0
+  while wi < work.size || (later && !left.empty?)
+    if wi == work.size
+      live = later.call
+      later = nil
+      work = left
+      wi = 0
+    end
+    fi = work[wi]
     form = forms[fi]
-    fi += 1
+    wi += 1
     unless head(form) == "function"
-      output << (emit ? emit.call(form, nil) : sx(form))
+      output[fi] = emit ? emit.call(form, nil) : sx(form)
       next
     end
-    next if live && !live.key?(form[1].raw.delete('"'))
+    if live && !live.key?(form[1].raw.delete('"'))
+      left << fi if later
+      next
+    end
 
     functions += 1
     fn = fn_of(form)
@@ -2717,7 +2876,7 @@ def convert_module(forms, live = nil, emit = nil, release = false)
       conv = Converter.new(fn).run
     rescue Unsupported => e
       $stderr.write(("pathb-ssa: #{sx(fn.name)}: #{e.message}; left unconverted") + "\n")
-      output << (emit ? emit.call(form, nil) : sx(form))
+      output[fi] = emit ? emit.call(form, nil) : sx(form)
       next
     rescue Fail => e
       $stderr.write(("pathb-ssa: VERIFY FAILED in #{sx(fn.name)}: #{e.message}") + "\n")
@@ -2729,10 +2888,10 @@ def convert_module(forms, live = nil, emit = nil, release = false)
       main_fn = fn
       main_out = conv.out
     end
-    output << (emit ? emit.call(form, conv) : conv.render)
-    forms[fi - 1] = ["function", form[1]] if release
+    output[fi] = emit ? emit.call(form, conv) : conv.render
+    forms[fi] = ["function", form[1]] if release
   end
-  [output, functions, converted, promoted_total, main_fn, main_out]
+  [output.compact, functions, converted, promoted_total, main_fn, main_out]
 end
 
 def main(argv)

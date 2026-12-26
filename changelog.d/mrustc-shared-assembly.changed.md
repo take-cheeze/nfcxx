@@ -1,0 +1,2 @@
+- The mrustc route keeps the assembly of the standard library's functions for all programs, beside the compiler's images (`NFCXX_ASM_SHARED` names another place, or none): with a cache directory, the first build of a small program takes about a fifth less time once other programs have been built.
+- A first build of a module with more than 1 MiB of IR goes through the compiled SSA step in parts, not through Ruby (`NFCXX_SSA_BUILD_MRBBC_MAX` is the limit of a part): 0.6 s in place of 1.9 for a program with a `HashMap`.
