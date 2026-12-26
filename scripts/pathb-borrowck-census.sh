@@ -54,7 +54,7 @@ one() {
 }
 # include directories first-party files need beyond their own (CENSUS_INC overrides); files that need third-party
 # headers not in the checkout (lua, quickjs, QObject, aie_api, fused-gemm.hpp) do not dump: recorded, skipped
-export CENSUS_INC="${CENSUS_INC:--Ilib/ast -Ilib/ast/rb -Ilib/ast/cmake -Itests/mrbbc/runtime -Itests/mrbbc/runtime/mruby_compat}"
+export CENSUS_INC="${CENSUS_INC:--Ilib/ast -Ilib/ast/rb -Ilib/ast/cmake -Ilib/ast/nix -Itests/mrbbc/runtime -Itests/mrbbc/runtime/mruby_compat}"
 # the include directories one file needs beyond CENSUS_INC: headers of this checkout that the real build gets from its own
 # flags, and the test stubs of the vendor SDKs it has none of (Hexagon SDK's remote.h, AXCL's axcl.h)
 extra_inc() {

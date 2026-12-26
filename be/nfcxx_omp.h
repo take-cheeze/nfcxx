@@ -1817,8 +1817,9 @@ static int ir_omp_eh_pad(char **label)
 {
 #if IR_EH_TABLES
   if (ir_eh_on) {
-    int id = ir_eh_pad_id(ir_eh_region, ir_eh_cur);
-    *label = ir_eh_node_label(ir_eh_region == null_eh_region_number && ir_eh_cur != NULL ? ir_eh_cur->entry_region : ir_eh_region, ir_eh_cur);
+    ir_eh_frame *f = ir_eh_frame_at(ir_eh_region, ir_eh_cur);
+    int id = ir_eh_pad_id(ir_eh_region, f);
+    *label = ir_eh_node_label(ir_eh_region == null_eh_region_number && f != NULL ? f->entry_region : ir_eh_region, f);
     return id;
   }
 #endif

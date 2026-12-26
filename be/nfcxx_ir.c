@@ -2222,6 +2222,17 @@ static a_variable_ptr ir_obj_arg(an_expr_node_ptr arg)
   return skip_typerefs(pt->variant.pointer.type) == skip_typerefs(var->type) ? var : NULL;
 }
 
+/* The argument ARG of a constructor or destructor call without the cast that takes the const off a const temporary's address:
+   the facts below, and the landing pads' calls, name the object's slot. */
+static an_expr_node_ptr ir_obj_arg_uncast(an_expr_node_ptr arg)
+{
+  an_expr_node_ptr v = arg;
+  while (v != NULL && v->kind == enk_operation && v->variant.operation.kind == eok_cast) v = v->variant.operation.operands;
+  return v != arg && ir_obj_arg(v) != NULL &&
+         skip_typerefs(arg->type)->kind == tk_pointer &&
+         skip_typerefs(skip_typerefs(arg->type)->variant.pointer.type) == skip_typerefs(ir_obj_arg(v)->type) ? v : arg;
+}
+
 /* 1 for a call of a complete-object destructor (dtor) or constructor of the class of its first argument. */
 static int ir_is_cdtor_call(an_expr_node_ptr f, int dtor)
 {
@@ -6837,9 +6848,10 @@ static ir_val ir_call_to(an_expr_node_ptr e)
     if (ir_borrow) for (arg = ir_operand(e, 1); arg != NULL; arg = arg->next) nargs++;
     for (arg = ir_operand(e, 1), idx = 0; arg != NULL; arg = arg->next, idx++) {
       if (hid_dest && idx == 0) continue; /* the destination: (sret ...) above */
-      ir_val a = ir_rval(arg);
+      an_expr_node_ptr obj = ir_borrow && idx == 0 && !agg_ret && !x87_ret ? ir_obj_arg_uncast(arg) : arg;
+      ir_val a = ir_rval(obj);
       if (ir_borrow && nrref < 32 && ir_is_rref_type(ir_arg_param_type(f, idx, nargs))) rref[nrref++] = a.s;
-      if (ir_borrow && idx == 0 && !agg_ret && !x87_ret && a.s[0] == '$' && (obj_var = ir_obj_arg(arg)) != NULL) obj_op = a.s;
+      if (ir_borrow && idx == 0 && !agg_ret && !x87_ret && a.s[0] == '$' && (obj_var = ir_obj_arg(obj)) != NULL) obj_op = a.s;
       if (ir_a64_on()) {
         char c = 0;
         if (ir_a64_letter(a.t, &c)) {

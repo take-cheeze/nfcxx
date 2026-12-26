@@ -208,7 +208,7 @@ member_ptr_temp use-after-scope: tmp
 LIST
 
 # Heap memory after its release (--heap-use), and values that keep a dead address: each error at its place, and no other.
-for c in valid_heap valid_lists; do
+for c in valid_heap valid_lists valid_unwind; do
   if $nfcxx -fborrowck "$cases/$c.cpp" -o "$tmp/$c" 2>"$tmp/err" && "$tmp/$c"; then ok "$c.cpp builds and runs"
   else bad "$c.cpp did not build and run"; cat "$tmp/err"; fi
 done

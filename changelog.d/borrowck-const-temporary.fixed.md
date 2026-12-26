@@ -1,0 +1,1 @@
+- `-fborrowck` no longer reports a `const` class temporary that a landing pad destroys in a loop (`use-after-drop`).

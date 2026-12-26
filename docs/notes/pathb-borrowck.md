@@ -813,6 +813,8 @@ destructor EDG's lowering calls an obligation of type `object`, which takes the 
 
 The checker treats an object obligation as a C++ object's lifetime, not as Rust ownership:
 
+- A `const` temporary's constructor and destructor get its address through a cast that takes the `const` off;
+  `ir_obj_arg_uncast` leaves it out, so that both name the slot, as the landing pads do.
 - Registration and the object's state are independent of its bytes. A member may stay uninitialized,
   no semantic layout is needed, and writes, aggregate copies, weak stores and dynamic-index stores into a
   live object do not change its state. Registering a live object is refused.

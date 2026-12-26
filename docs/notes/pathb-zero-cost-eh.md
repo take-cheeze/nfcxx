@@ -78,6 +78,9 @@ conditional flag) before the back end runs, so a temporary's cleanup cannot be w
 - `throw` is `__cxa_allocate_exception`, the lowered copy into it, `__cxa_throw` (typeinfo, destructor); `throw;` is
   `__cxa_rethrow`. A handler is `__cxa_begin_catch` on entry and `__cxa_end_catch` at the catch epilogue.
 - The pad keeps the exception and the selector in two stack slots (`eh.exc`, `eh.sel`), which the handlers read.
+- The innermost frame is not always the one the text is in: a `return`, `break`, `continue` or `goto` out of a try destroys the
+  objects declared outside it, and EDG sets the region around each of them first. `ir_eh_frame_at` leaves each try whose entry
+  region is inside the current one (`tests/pathb-eh-tables/cases/leave_try_outer_dtor.cpp`).
 
 ### IR forms
 
