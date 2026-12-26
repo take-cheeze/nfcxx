@@ -136,7 +136,7 @@ module Nfld
 
   # An object file: bytes [base, base + size) of data, which is the whole archive for a member of one.
   class ObjectFile
-    attr_reader :name, :data, :base, :sections, :symtab, :nsyms, :symbols, :first_global
+    attr_reader :name, :data, :base, :sections, :symtab, :nsyms, :symbols, :first_global, :addresses
     attr_accessor :exec_stack
 
     def initialize(name, data, base, size)
@@ -145,6 +145,7 @@ module Nfld
       @base = base
       @size = size
       @exec_stack = false
+      @addresses = [] # (of its symbols by number, as relocations ask for them)
       raise Error, "#{name}: not an ELF file" unless size >= 64 && data.byteslice(base, 4) == "\x7fELF".b
       unless data.getbyte(base + 4) == 2 && data.getbyte(base + 5) == 1 && u16(18) == 62
         raise Error, "#{name}: not a file for little-endian x86-64"
@@ -1589,19 +1590,48 @@ module Nfld
       error("#{obj.name}(#{s.name}): relocation #{type} against #{sym.name || "a local symbol"} does not fit (0x#{v.to_s(16)})")
     end
 
+    RELOCATIONS_AT_ONCE = 512 # (a table can be 40 MB: its words stay in the processor's cache)
+
     # Applies s's relocations to its copy at out[base]
     def relocate(out, base, s)
+      data = s.obj.data
+      at = s.rela[0]
+      stop = at + s.rela[1]
+      skip = 0 # (relocations of the next piece that the last one of this has done)
+      while at < stop
+        size = 24 * RELOCATIONS_AT_ONCE
+        size = stop - at if size > stop - at
+        skip = relocate_piece(out, base, s, data.byteslice(at, size).unpack("q<*"), skip)
+        at += size
+      end
+    end
+
+    def relocate_piece(out, base, s, rels, skip)
       obj = s.obj
-      rels = relocations(s)
+      addresses = obj.addresses
       alloc = s.flags & SHF_ALLOC != 0
       delta = base - s.addr
       n = rels.size
-      i = 0
+      i = 3 * skip
       while i < n
         off = rels[i]
         info = rels[i + 1]
         addend = rels[i + 2]
         type = info & 0xffffffff
+        if type == 1 || type == 10 # (R_X86_64_64 and 32: nearly all of what debug information has)
+          v = addresses[info >> 32]
+          unless v.nil?
+            v += addend
+            if type == 1
+              put64(out, base + off, v)
+            else
+              fits(v, 0, 0xffffffff, obj, s, obj.symbol(info >> 32), type) if v < 0 || v > 0xffffffff
+              put32(out, base + off, v)
+            end
+            i += 3
+            next
+          end
+        end
         sym = obj.symbol(info >> 32)
         place = s.addr + off
         if type == 2 || type == 4
@@ -1612,13 +1642,15 @@ module Nfld
         elsif !alloc && sym.kind < WEAK && !sym.canonical # (debug information about a dropped function: its lists end at two zeros)
           v = s.name == ".debug_ranges" || s.name == ".debug_loc" ? 1 : 0
           type == 1 ? put64(out, base + off, v) : type == 0 || put32(out, base + off, v)
-        elsif type == 1
-          put64(out, place + delta, address(sym) + addend)
+        elsif type == 1 || type == 10
+          addresses[info >> 32] = address(sym)
+          next # (now with the address)
         elsif type != 0
           i += 3 * apply(out, place + delta, place, type, sym, addend, s, alloc)
         end
         i += 3
       end
+      (i - n) / 3
     end
 
     def tpoff(sym) = sym.kind < WEAK ? 0 : address(sym) - @tls_end
@@ -1627,10 +1659,6 @@ module Nfld
     def apply(out, at, place, type, sym, addend, s, alloc)
       obj = s.obj
       case type
-      when 10 # R_X86_64_32
-        v = address(sym) + addend
-        fits(v, 0, 0xffffffff, obj, s, sym, type)
-        put32(out, at, v)
       when 11 # 32S
         v = address(sym) + addend
         fits(v, -0x80000000, 0x7fffffff, obj, s, sym, type)

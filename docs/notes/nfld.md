@@ -51,20 +51,29 @@ Accepted and ignored: `--gc-sections` (the output is larger), `--build-id`, `-O`
 
 ## Speed
 
-On a 4-core cloud machine, best of three, the compiler driver included (nfld uses one thread and keeps the output in memory):
+On a 4-core cloud machine, the linker alone, best of several runs (nfld uses one thread and keeps the output in memory). The large
+program is `mrbbc_lower` with `-g`: 134 MB of objects, 2.9 million relocations, 64 MB of output. Both are PIE.
 
-| | GNU ld | lld | nfld, native | nfld, Ruby 3.3 |
-|---|---|---|---|---|
-| a C++ program, PIE | 0.05 s | 0.03 s | 0.06 s | 0.20 s |
-| the same, `-static` | 0.10 s | 0.07 s | 0.15 s | 0.55 s |
-| `mrbbc_lower` with `-g` (134 MB of objects), PIE | 0.47 s | 0.14 s | 1.42 s | 2.85 s |
+| | large program | a small C++ program |
+|---|---|---|
+| mold 3.1.0 | 0.09 s | 0.015 s |
+| mold 3.1.0, one thread | 0.10 s | 0.010 s |
+| mold 2.40.4 | 0.10 s | 0.016 s |
+| lld | 0.12 s | 0.019 s |
+| lld, one thread | 0.16 s | 0.017 s |
+| GNU ld | 0.38 s | 0.045 s |
+| nfld, native | 0.48 s | 0.031 s |
+| nfld, Ruby 3.3 | 2.13 s | 0.13 s |
 
-In the last one nearly all of nfld's time is applying relocations, a word at a time (`Linker#relocate`); most of them are debug
-information's.
+One thread of mold is five times as fast as nfld on the large program, so threads are not what nfld lacks first. Of its time about
+half is applying relocations, 95% of which are debug information's `R_X86_64_64` and `R_X86_64_32`, and a quarter is reading the
+inputs into Strings of its own (mold and lld map the files). A relocation's bytes are stored one at a time (`Linker#put32`,
+`put64`), each with the tests of `String#setbyte`.
 
 ## Next
 
-Applying relocations in parallel, `--gc-sections`, merging of strings, version scripts.
+Storing a word at once (`out[at, 8] = [v].pack("Q<")` as one store in mrbbc), mapping the inputs, applying relocations in parallel,
+`--gc-sections`, merging of strings, version scripts.
 
 `tests/nfld/run.sh` links programs and shared libraries with nfld and the system's linker, in every combination of the two, and
 compares what they print, and checks each refusal.
