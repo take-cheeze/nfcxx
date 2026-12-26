@@ -4327,6 +4327,54 @@ In the first-party files what is not checked at all is a function of over 20000 
 contract; then a function that holds a closure over `this` and calls something that may free an object, and pointers of
 unknown value.
 
+### Helpers that reach external memory only
+
+With `--assume-calls` a function whose plain search finds no summary is searched again (`SummaryInference#search_outside`). Most first-party
+helpers without one walk memory that their arguments reach (`f->parent->vars`), which no loan of an argument can name. What a summary can
+say of them now:
+
+- `(external T)` for a pointer argument, and `(outside K)`: the pointers that argument `K` holds (`BorrowLayouts#outside_offsets`: not its
+  reference members, nor those inside a library class that owns memory) are external or null before the call. The body is checked with
+  that, and `check_outside` checks the caller: `the argument holds a pointer that may name local storage` leaves the caller partly checked. All
+  pointer arguments are tried first, then the summary is searched without each one that need not be external, and `drop_outside` takes
+  out each `(outside K)` that the body does not need.
+- `(into K OFF (external))`: the body leaves an external pointer (or null) there at every return.
+- `(into 0 OFF ...)` beside a result `(from-arg 0 0)`: `return *this` of a move assignment, and placement new.
+
+**A function that releases memory gets no `(outside K)`.** The checker takes external memory as what nothing ends. A summary of `~Own() { delete p; }`
+that called `p` external would hide that a pointer which the caller got from the object dangles. `find_releases` finds the functions that free memory
+they did not get from operator new themselves, and all that call them; their callers stay partly checked, and `--heap-use` follows them.
+This is the largest first-party cause that is left (`nfcpoly::detail::Var` and what holds one).
+
+Calls and places that need no contract, in the same mode:
+
+- A call given only scalars and external memory, in the body of a helper too: open, may throw, and its result is external.
+- One that returns a class by value (`(sret T PLACE)`): the form is used only for a class that is returned in registers or in a buffer of the
+  callee's own (`pathb-hosted.md`, "Aggregates by value"), so the callee never has the address of the caller's object. It is filled with
+  external pointers.
+- A null constant for an argument that an inferred summary reads or writes. The body was checked for an argument that is there, which
+  is all that it can touch.
+- `__cxa_vec_ctor` of at most 64 elements, with a constructor that has a summary, does not throw, and no destructor: that many calls of it.
+- A bit-field of external memory. One of a local is still refused, since the layout does not describe it.
+
+A `closed` candidate whose only fault is that it touches external memory is taken as the `open` one without a second run. The search costs
+more all the same: on the 14 files below the native checker takes about 1.5 to 4.5 times as long as before (`nfcast_nodes.cpp` 21 and 86 s,
+`nfcpoly.cpp` 23 and 55 s, elapsed, two at a time on a shared machine), since functions that ended at their first call without a contract are now searched
+to the end.
+
+| 14 first-party files | before | after |
+| --- | --- | --- |
+| functions | about 8270 | about 9200 |
+| partly checked | 2509 | 1413 |
+| of these, for a helper without a summary | 1358 | 458 |
+| for an external function without a contract | 829 | 343 |
+| for a statement of their own | 322 | 612 |
+
+No file has a new report. What is left, by size: external functions that are given the address of a local (a summary would have to come from
+another translation unit); classes whose destructor releases memory (a summary would have to say what it releases, and the caller to
+know which pointers came from the object); pointers of unknown value; bit-fields of locals; an object that holds a pointer into itself.
+`--per-function` prints `FNNOSUMMARY`, the function and why each candidate was refused, for a function that got no summary.
+
 ### Speed
 
 The check runs beside the compile. One parse serves both: with `--borrow-out=FILE` (`NFCXX_IR_BORROW_OUT`) the front end forks before

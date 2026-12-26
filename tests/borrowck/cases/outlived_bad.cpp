@@ -8,7 +8,7 @@
 // ERROR: _ZN3lit8bad_callEi: use-after-scope: tmp
 // ERROR: _ZN3lit9bad_constEi: use-after-scope: tmp
 // ERROR: _ZN3lit9bad_outerEi: use-after-scope: tmp
-// ERROR: _ZN3tup10bad_memberEi: use-after-scope: k
+// ERROR: _ZN3tup10bad_memberEi: inactive-loan: &_ZN3tup1KC1EPKi#2
 // ERROR: _ZN3tup6bad_a2Ei: use-after-scope: tmp
 // ERROR: _ZN3tup7bad_fwdEi: use-after-scope: tmp
 // ERROR: _ZN3tup7bad_tieEi: use-after-scope: k

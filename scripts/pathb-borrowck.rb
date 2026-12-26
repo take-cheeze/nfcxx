@@ -11646,6 +11646,15 @@ class SummaryInference
     checker
   end
 
+  def not_closed?(error)
+    error.split(': ', 3)[1] == 'contract-not-closed'
+  end
+
+  # Whether a call of a run that asked for the contracts of LOG may be of the function NAME itself.
+  def asks_itself?(log, name)
+    names_symbol?(@functions[name].drop(4), name) || log.any? { |callee, _| VIRTUAL_CALLS.key?(callee) && VIRTUAL_CALLS[callee].include?(name) }
+  end
+
   def note_clean(checker, effects)
     @runs << effects.log if checker.errors.empty? && !checker.vague
     effects.log = nil
@@ -11778,6 +11787,16 @@ class SummaryInference
         candidate.log = {}
         checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, candidate, @abi_sizes)
         checker.run
+        if form[5] == ['closed'] && checker.errors.any? { |e| not_closed?(e) } && !asks_itself?(candidate.log, name)
+          # That is all that (closed) changes in a run whose calls do not read the function's own summary: it is the run of the open one.
+          open = true
+          form[5] = ['open']
+          checker.errors.reject! { |e| not_closed?(e) }
+          log = candidate.log
+          candidate = @effects.with(name, form)
+          log[name] = candidate.lookup(name)
+          candidate.log = log
+        end
         note_clean(checker, candidate)
       rescue BorrowRefused, BadIR => e
         if e.is_a?(BorrowRefused) && checker && checker.no_contract
@@ -11852,7 +11871,7 @@ class SummaryInference
         next
       end
       # A body that touches external memory (a global, an object an external pointer reaches) has an open summary.
-      if form[5] == ['closed'] && checker.errors.any? { |e| e.split(': ', 3)[1] == 'contract-not-closed' }
+      if form[5] == ['closed'] && checker.errors.any? { |e| not_closed?(e) }
         open = true
         next
       end
