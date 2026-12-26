@@ -1240,6 +1240,14 @@ bool g_inline_calls = true;
 // frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
+bool g_fast_entry = true;  // FAST_ENTRY (fast_entry_ir)
+bool g_fe_calls = true;   // fast code may be called as a function (fe_function): not under --world-enter
+extern std::map<int, std::string> g_fe_fns;
+extern std::set<int> g_fe_open;
+extern std::set<int> g_fe_writes;
+extern std::map<int, unsigned> g_fe_args;
+extern std::string g_fe_text;
+extern bool g_fe_null;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
 // MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
@@ -6444,6 +6452,14 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
+  g_fast_entry = options.fast_entry;
+  g_fe_calls = !options.world_enter;
+  g_fe_fns.clear();
+  g_fe_open.clear();
+  g_fe_writes.clear();
+  g_fe_args.clear();
+  g_fe_text.clear();
+  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -6580,6 +6596,14 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
+  g_fast_entry = options.fast_entry;
+  g_fe_calls = !options.world_enter;
+  g_fe_fns.clear();
+  g_fe_open.clear();
+  g_fe_writes.clear();
+  g_fe_args.clear();
+  g_fe_text.clear();
+  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -7591,6 +7615,14 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
+  g_fast_entry = options.fast_entry;
+  g_fe_calls = !options.world_enter;
+  g_fe_fns.clear();
+  g_fe_open.clear();
+  g_fe_writes.clear();
+  g_fe_args.clear();
+  g_fe_text.clear();
+  g_fe_null = false;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_literal_respond_to = options.literal_respond_to;
   g_enumerable_mixin = options.enumerable_mixin;
@@ -8029,6 +8061,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.symtab_at.empty()) const_rom_data(sh, root);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
+  sh.functions += g_fe_text;  // (FAST_ENTRY's functions, which name class words too)
   class_cells_data(sh);
   def_rom_fold(sh);
   // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses

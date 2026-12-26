@@ -153,8 +153,11 @@ NfcxxMrbbc::HELPERS.each_key do |name|
     (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start) * 1e6 / n
   end.min
   puts format("fresh?(%s): %.1f us (%d inputs)", name, us, inputs.size)
-  # the budget is well under a millisecond; the bound leaves room for a loaded CI runner
-  expect("#{name}: fresh? costs under 1 ms", us < 1000, format("%.1f us", us))
+  # The cost is one File.mtime per input: a couple of microseconds each here, five on a CI runner. The bound is per input, so
+  # that it grows with the stamp and leaves room for a runner that is slow for a second (a fixed 1 ms failed there with about
+  # 115 inputs at 570 us, when one helper's batches all ran at half speed).
+  bound = 20 * inputs.size
+  expect("#{name}: fresh? costs under 20 us an input", us < bound, format("%.1f us for %d inputs", us, inputs.size))
 end
 
 # 2. the hooks, compiled against Ruby
