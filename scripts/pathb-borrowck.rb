@@ -17,6 +17,7 @@ class IRStr
   # STR: the bytes as a String.
   def initialize(str)
     @str = str
+    freeze
   end
 
   def to_s
@@ -35,12 +36,14 @@ class IRSym
   def initialize(sig, name)
     @sig = sig
     @name = name
+    freeze
   end
 end
 
 SIGIL_DOLLAR = '$'.freeze
 SIGIL_AT = '@'.freeze
 SIGIL_AMP = '&'.freeze
+STRUCT_HEAD = 'struct'.freeze
 SPACE_BYTE = Array.new(256, false).tap do |a|
   (9..13).each { |c| a[c] = true }
   (28..32).each { |c| a[c] = true }
@@ -127,7 +130,7 @@ def parse_forms(text)
     if sp[c]
       i += 1
     elsif c == 40 && text.getbyte(i + 1) == 115 && text.getbyte(i + 8) == 34 && text.getbyte(i + 6) == 116 && (s, j = struct_name_at(text, i)) && s
-      cur << (structs[s] ||= ['struct', IRStr.new(known[s] ||= s)])
+      cur << (structs[s] ||= [STRUCT_HEAD, IRStr.new(known[s] ||= s.freeze)].freeze)
       i = j
     elsif c == 40
       open << cur.length
@@ -136,7 +139,7 @@ def parse_forms(text)
       raise BadIR, "unbalanced ')' in IR" if open.empty?
       # (Not pop(n): CRuby's result shares CUR's buffer, so the next item would copy all of it, for each form of a module.)
       start = open.pop
-      done = cur.slice!(start, cur.length - start)
+      done = cur.slice!(start, cur.length - start).freeze
       if done.length == 2 && (done[1].is_a?(Array) || done[1].is_a?(String))
         if done[0] == 'ptr'
           done = pointers[done[1].object_id] ||= done
@@ -148,11 +151,11 @@ def parse_forms(text)
       i += 1
     elsif c == 34
       s, i = read_string(text, i)
-      cur << IRStr.new(known[s] ||= s)
+      cur << IRStr.new(known[s] ||= s.freeze)
     elsif (c == 36 || c == 64 || c == 38) && i + 1 < n && text.getbyte(i + 1) == 34
       s, i = read_string(text, i + 1)
       sig = c == 36 ? SIGIL_DOLLAR : (c == 64 ? SIGIL_AT : SIGIL_AMP)
-      cur << IRSym.new(sig, known[s] ||= s)
+      cur << IRSym.new(sig, known[s] ||= s.freeze)
     else
       j = i + 1
       while j < n
@@ -161,7 +164,7 @@ def parse_forms(text)
         j += 1
       end
       s = text.byteslice(i, j - i)
-      cur << (known[s] ||= s)
+      cur << (known[s] ||= s.freeze)
       i = j
     end
   end
@@ -238,17 +241,21 @@ end
 def without_slots(x, large)
   return large.key?(x.name) && x.sig == '$' ? IRSym.new('@', x.name) : x if x.is_a?(IRSym)
   return x unless x.is_a?(Array)
-  out = []
-  x.each do |y|
-    if y.is_a?(Array) && y.length > 1
-      next if y[0] == 'slot' && large.key?(bname(y[1]))
-      if y[1].is_a?(IRSym) && y[1].sig == '$' && large.key?(y[1].name)
-        next if y[0] == 'decl' || y[0] == 'scope-end' || (y[0].is_a?(String) && y[0].start_with?('drop-'))
-      end
-    end
-    out << without_slots(y, large)
+  out = nil # (a form without such a local is X itself)
+  x.each_with_index do |y, i|
+    z = slot_statement?(y, large) ? nil : without_slots(y, large)
+    out ||= x.take(i) unless z.equal?(y)
+    out << z if out && z
   end
-  out
+  out ? out.freeze : x
+end
+
+# Whether Y is a statement that is only about the storage of a local of LARGE.
+def slot_statement?(y, large)
+  return false unless y.is_a?(Array) && y.length > 1
+  return true if y[0] == 'slot' && large.key?(bname(y[1]))
+  y[1].is_a?(IRSym) && y[1].sig == '$' && large.key?(y[1].name) &&
+    (y[0] == 'decl' || y[0] == 'scope-end' || (y[0].is_a?(String) && y[0].start_with?('drop-')))
 end
 
 # A type without its outer const qualifiers.
@@ -2281,25 +2288,27 @@ class BorrowKeys
 end
 
 # A state of the analysis: a map from keys ("byte:3:0", "loan:l1") to lists of values, kept in buckets (BorrowKeys) that copies
-# share until one of them writes to one. The buckets are in pages of 64, shared the same way. What two states have in common is
-# found by comparing pages and buckets for identity, so neither a statement nor a join costs the size of the whole state.
+# share until one of them writes to one. The buckets are in pages of 64, and the pages in books of 64, shared the same way: a state
+# of its own costs a list of its books, whatever the size of the function (one of 100,000 slots has some 400,000 buckets, and a
+# state at each of its thousands of blocks). What two states have in common is found by comparing books, pages and buckets for identity, so neither a statement nor a join costs the size of the whole state.
 class BorrowState
-  attr_reader :pages, :touched
+  attr_reader :books, :touched
 
-  def initialize(keys, pages = [], loans_set = [])
+  def initialize(keys, books = [], loans_set = [])
     @keys = keys
     @ids = keys.ids
     @seen = keys.seen
-    @pages = pages
+    @books = books
     @own = {}      # bucket => its hash, for those no other state shares
-    @own_pages = {}
+    @own_pages = {} # page number => the page, likewise
+    @own_books = {}
     @touched = nil # the buckets written since mark
     @loans_set = loans_set # the loan: entries changed since the last expire_dead_loans
   end
 
   def dup
     share
-    BorrowState.new(@keys, @pages.dup, @loans_set.empty? ? [] : @loans_set.dup)
+    BorrowState.new(@keys, @books.dup, @loans_set.empty? ? [] : @loans_set.dup)
   end
 
   # From here on a write makes a copy of a bucket: others may hold those of now.
@@ -2307,6 +2316,7 @@ class BorrowState
     return if @own_pages.empty? # (put_bucket may leave a page of its own with no bucket of its own)
     @own = {}
     @own_pages = {}
+    @own_books = {}
   end
 
   def take_loans_set
@@ -2322,13 +2332,15 @@ class BorrowState
 
   # The entries of the bucket ID, or nil.
   def bucket(id)
-    page = @pages[id >> 6]
+    book = @books[id >> 12]
+    page = book ? book[(id >> 6) & 63] : nil
     page ? page[id & 63] : nil
   end
 
   def [](key)
     id = @ids[key] || @keys.add(key)
-    page = @pages[id >> 6]
+    book = @books[id >> 12]
+    page = book ? book[(id >> 6) & 63] : nil
     b = page ? page[id & 63] : nil
     b ? b[key] : nil
   end
@@ -2354,19 +2366,30 @@ class BorrowState
   def own(id)
     b = @own[id]
     return b if b
-    pg = id >> 6
-    page = @pages[pg]
-    unless @own_pages[pg]
-      page = page ? page.dup : []
-      @pages[pg] = page
-      @own_pages[pg] = true
-    end
+    page = own_page(id >> 6)
     b = page[id & 63]
     b = b ? b.dup : {}
     page[id & 63] = b
     @own[id] = b
     @touched[id] = true if @touched
     b
+  end
+
+  # The page PG, not shared from here on.
+  def own_page(pg)
+    page = @own_pages[pg]
+    return page if page
+    bk = pg >> 6
+    book = @books[bk]
+    unless @own_books[bk]
+      book = book ? book.dup : []
+      @books[bk] = book
+      @own_books[bk] = true
+    end
+    page = book[pg & 63]
+    page = page ? page.dup : []
+    book[pg & 63] = page
+    @own_pages[pg] = page
   end
 
   def key?(key)
@@ -2417,14 +2440,7 @@ class BorrowState
 
   # Gives the state the bucket ENTRIES as its ID, shared.
   def put_bucket(id, entries)
-    pg = id >> 6
-    page = @pages[pg]
-    unless @own_pages[pg]
-      page = page ? page.dup : []
-      @pages[pg] = page
-      @own_pages[pg] = true
-    end
-    page[id & 63] = entries
+    own_page(id >> 6)[id & 63] = entries
     @own.delete(id)
     @touched[id] = true if @touched
     entries.each_key { |k| @loans_set << k } if @seen[id] == false
@@ -2455,26 +2471,32 @@ class BorrowState
   # The buckets that this state and OTHER may hold different entries in.
   def differing(other)
     out = []
-    mine = @pages
-    theirs = other.pages
-    n = mine.length > theirs.length ? mine.length : theirs.length
-    pg = 0
-    while pg < n
-      a = mine[pg]
-      b = theirs[pg]
-      unless a.equal?(b)
-        a ||= NO_BUCKETS
-        b ||= NO_BUCKETS
-        m = a.length > b.length ? a.length : b.length
+    each_unlike(@books, other.books) do |a, b, bk|
+      each_unlike(a || NO_BUCKETS, b || NO_BUCKETS) do |c, d, pg|
+        c ||= NO_BUCKETS
+        d ||= NO_BUCKETS
+        base = (bk << 12) + (pg << 6)
+        m = c.length > d.length ? c.length : d.length
         i = 0
         while i < m
-          out << (pg << 6) + i unless a[i].equal?(b[i])
+          out << base + i unless c[i].equal?(d[i])
           i += 1
         end
       end
-      pg += 1
     end
     out
+  end
+
+  # Yields the items of A and B that are not one object, with their place.
+  def each_unlike(a, b)
+    n = a.length > b.length ? a.length : b.length
+    i = 0
+    while i < n
+      x = a[i]
+      y = b[i]
+      yield x, y, i unless x.equal?(y)
+      i += 1
+    end
   end
 
   NO_BUCKETS = [].freeze
@@ -2961,6 +2983,9 @@ class LocalLifetime
     LAST_FACTS[1] = [@register_defs, @slot_stores, @slot_other, @slot_writers, @reg_mentions, @symbols, @register_types, @temps, @has_facts, @locs, @declared, ops, @label_scopes]
   end
 
+  # The statements that have no other statement in them.
+  LEAF_STATEMENTS = %w[let set store eval loc goto return decl scope-end copy move condition].to_h { |h| [h, true] }.freeze
+
   # The labels and cases that a jump can reach from outside the scope of a variable declared before them (C++ lets a jump pass the
   # declaration of an `int x;`): @label_scopes, a label's name or a case form's object id => the slots. In XS, the statements of a
   # block, the scope of a slot is from its (decl ...) to the last statement with a (scope-end ...) of it: one before a `break` or a
@@ -2990,8 +3015,8 @@ class LocalLifetime
           break if j > last
           (@label_scopes[key] ||= []) << name unless (@label_scopes[key] || []).include?(name)
         end
-      else
-        label_scopes(x.drop(1))
+      elsif !LEAF_STATEMENTS.key?(bh(x))
+        label_scopes(x)
       end
     end
   end
@@ -3937,7 +3962,7 @@ class LocalLifetime
     end
     # A const array (`const std::uint64_t parts[2]`, a range-for's range) is an array all the same.
     return nil unless @slot_info[root] && bh(unconst(@slot_info[root][2])) == 'array'
-    return nil if @regions.values.any? { |r| r[:name] == root }
+    return nil if !@regions.empty? && @regions.values.any? { |r| r[:name] == root }
     [root, lo, n, own]
   end
 
@@ -3979,8 +4004,16 @@ class LocalLifetime
 
   # Merge the origins of one base at different offsets into its ranged view,
   # so that a pointer advanced in a loop converges.
+  def widened_base?(base)
+    return false unless base.start_with?('local:') || (base.start_with?('loan:') && @loans.key?(base[5..-1]))
+    array_range(base) || region_view?(base) ? true : false
+  end
+
   def widen(values)
     return values if values.length < 2 # a base needs two members to be widened
+    i = 0
+    i += 1 while i < values.length && !widened_base?(base_origin(values[i]))
+    return values if i == values.length # most
     groups = {}
     values.each do |p|
       base = base_origin(p)
@@ -3988,7 +4021,7 @@ class LocalLifetime
       (groups[base] ||= []) << p
     end
     groups.each do |base, ps|
-      next if ps.length < 2 || !(array_range(base) || region_view?(base))
+      next if ps.length < 2 || !widened_base?(base)
       values = (values - ps + [ranged(base)]).uniq.sort
     end
     values
@@ -4185,7 +4218,7 @@ class LocalLifetime
     forget_pointer_values(root, off, width, state)
     width.times do |i|
       key = byte_key(root, off + i)
-      state[key] = (state[key] || ['dead']).map { |s| s == 'dead' ? s : 'initialized' }.uniq.sort
+      state[key] = status_set(state[key] || STORAGE_STATUS['dead'], 'initialized')
     end
     state[pointer_key(root, off, width)] = provenance if provenance
   end
@@ -4254,6 +4287,12 @@ class LocalLifetime
 
   # Marks of a function for the inliner, the linker and the pruning, which say nothing about what its body does.
   CODEGEN_MARKS = %w[noinline always-inline used section].freeze
+
+  # The statuses OLD of a byte that TO takes the place of, but where the storage is dead.
+  def status_set(old, to)
+    return STORAGE_STATUS[to] || [to] unless old.empty? || old.include?('dead')
+    old.map { |s| s == 'dead' ? s : to }.uniq.sort
+  end
 
   STORAGE_STATUS = %w[dead uninitialized initialized dropped].to_h { |s| [s, [s].freeze] }.freeze
 
@@ -5228,10 +5267,14 @@ class LocalLifetime
     end
     # each statement's state, in the order of the text (EDG states the enclosing state again at the end of a block), and
     # the locals in scope (decl ... scope-end) at each throw point and each label: the edge into a handler ends the ones
-    # in scope at the throw and not at the handler (the try body's), as the frames model does
+    # in scope at the throw and not at the handler (the try body's), as the frames model does. Only those edges ask for the
+    # scopes, so they are kept for the throw points and the labels of one: a function may have thousands of locals in scope at
+    # each of its thousands of calls. SCOPE is not written to, so the places between two declarations share one list.
     @eh_state_of = {}
     @eh_scope_of = {}
     @eh_label_scope = {}
+    entered = {} # the labels of the handlers
+    @eh_pad_handlers.each_value { |to| to.each { |l, _| entered[l] = true } }
     cur = 0
     scope = []
     walk = lambda do |xs|
@@ -5241,16 +5284,18 @@ class LocalLifetime
         when 'eh-state'
           cur = s[1].to_s.to_i
         when 'decl'
-          scope << s[1].name if s[1].is_a?(IRSym) && s[1].sig == '$' && !scope.include?(s[1].name)
+          scope += [s[1].name] if !entered.empty? && s[1].is_a?(IRSym) && s[1].sig == '$' && !scope.include?(s[1].name)
         when 'scope-end'
-          scope.delete(s[1].name) if s[1].is_a?(IRSym)
+          scope -= [s[1].name] if s[1].is_a?(IRSym) && scope.include?(s[1].name)
         when 'label'
-          @eh_label_scope[bname(s[1])] = scope.dup
+          @eh_label_scope[bname(s[1])] = scope if entered.key?(bname(s[1]))
         else
           @eh_state_of[s.object_id] = cur
-          @eh_scope_of[s.object_id] = scope.dup if throw_point?(s)
+          to = @eh_pad_handlers[cur]
+          @eh_scope_of[s.object_id] = scope if to && !to.empty? && throw_point?(s)
+          next if LEAF_STATEMENTS.key?(bh(s))
           # a nested statement's locals end with it, and the ends on its exit paths (before a return) are not this path's
-          saved = scope.dup
+          saved = scope
           walk.call(s.drop(1))
           scope = saved
         end
@@ -5414,7 +5459,7 @@ class LocalLifetime
   end
 
   def lenient_init?(name)
-    @layouts.lenient_init && !@layouts.rust && @regions.values.none? { |r| r[:name] == name }
+    @layouts.lenient_init && !@layouts.rust && (@regions.empty? || @regions.values.none? { |r| r[:name] == name })
   end
 
   # A write of some of the N bytes of ROOT at LO, not known which (a store at a dynamic index, fread): with --lenient-init each may be
@@ -6364,7 +6409,12 @@ class LocalLifetime
     # load gives it as unknown, since the callee may have left null or a singular value, which no access may use.
     initialized_pointers(ty).each { |o| state[pointer_key(root, off + o, 8)] = [INIT_POINTER] if o >= 0 && o + 8 <= width } if initialize
     update = lambda do |key, to|
-      state[key] = state[key].flat_map { |v| v == 'dead' ? [v] : (weak ? [v, to] : [to]) }.uniq.sort
+      old = state[key]
+      state[key] = if weak
+                     old.flat_map { |v| v == 'dead' ? [v] : [v, to] }.uniq.sort
+                   else
+                     status_set(old, to)
+                   end
     end
     # An opaque record (a library class with a virtual base) has no padding: every byte of its object is meaningful and
     # the callee's mutation of a base of it leaves the others as they were, so none becomes uninitialized.
@@ -8010,6 +8060,70 @@ class LocalLifetime
       return []
     end
     raise BadIR, 'operand form' unless x.is_a?(Array)
+    h = bh(x)
+    return scalar_value(x, state) if SCALAR_FORMS.key?(h)
+    return load_value(x, state) if h == 'load'
+    form_value(x, state)
+  end
+
+  # Scalar operations, integer and floating, and the conversions between them. The checked conversions (cf2i)
+  # trap on NaN or an out-of-range value; a trap is not a memory access, so it is not modeled here.
+  SCALAR_FORMS = %w[wadd wsub wmul wneg cadd csub cmul cdiv crem cshl cshr wshl cneg and or xor not eq ne lt.s lt.u le.s le.u gt.s gt.u ge.s ge.u
+                    fadd fsub fmul fdiv fneg lt.f le.f gt.f ge.f iconv cf2i i2f u2f fconv].to_h { |f| [f, true] }.freeze
+  POINTER_COMPARES = %w[eq ne lt.u le.u gt.u ge.u].to_h { |f| [f, true] }.freeze
+
+  # `value` of a form of SCALAR_FORMS. (`value` and `transfer` are called for each statement of each path, so what most of them
+  # need stands in methods without blocks: a compiled method that has one makes its frame on the heap.)
+  def scalar_value(x, state)
+    pointers = bh(x[1]) == 'ptr'
+    # Comparing addresses reads no memory and its result has no provenance.
+    raise BorrowRefused, 'pointer conversion requires provenance' if pointers && !POINTER_COMPARES.key?(x[0])
+    raise BadIR, "#{x[0]} form" if pointers && x.length != 4
+    carried = false
+    i = 2
+    while i < x.length
+      carried = true unless value(x[i], state).empty?
+      i += 1
+    end
+    raise BorrowRefused, 'pointer arithmetic/conversion requires place projections' if carried && !pointers
+    []
+  end
+
+  # `value` of a (load TYPE ADDR)
+  def load_value(x, state)
+    borrow_scalar_type!(x[1])
+    return record_loan_values(state['value:@eh'] || ['external']) if eh_top?(x[2]) && bh(x[1]) == 'ptr'
+    return [] if eh_region?(x[2]) || eh_global?(x[2], '__catch_clause_number')
+    return ['eh'] if eh_global?(x[2], '__caught_object_address') && bh(x[1]) == 'ptr'
+    places = value(x[2], state)
+    raise BorrowRefused, 'unknown pointer provenance' if places.empty?
+    width = type_width(x[1])
+    with_alternatives(places) { places.each { |p| access(p, state, true, nil, width) } }
+    if bh(x[1]) == 'ptr'
+      record_loan_values(places.flat_map do |p|
+        # External memory holds no local address: checked code never stores one there (the escape rule), and the
+        # contracts it calls are noescape. A pointer loaded from it (stderr, a global table) is external memory too.
+        next ['external'] if p == 'external'
+        next ranged_pointer_values(p, state) if width == 8 && ranged?(p)
+        a = address(p)
+        next ['unknown'] unless a
+        # The vtable pointer of a library class with an opaque record, at its first byte, points to constant data
+        # the library owns (external memory): the front end loads it to find a virtual base (virtual_base_projection).
+        next ['external'] if a[1] == 0 && width == 8 && x[1] == ['ptr', ['const', 'long']] && opaque_root?(a[0]) && !@regions.values.any? { |r| r[:name] == a[0] }
+        # An external field holds external memory only: every store into it is checked (below), and a byte write over
+        # it is refused. A reference member of an argument region is its held region's loan (contract_regions).
+        next ['external'] if width == 8 && external_field?(a[0], a[1])
+        (width == 8 ? held_values(a[0], a[1], state) : (state[pointer_key(a[0], a[1], width)] && pointer_loaded(state[pointer_key(a[0], a[1], width)]))) || owned_field(a[0]) || ['unknown']
+      end.uniq)
+    else
+      # A scalar read of bytes that hold a pointer (the integer member of a union) would carry the pointer without its
+      # provenance: refused unless the pointer is external memory.
+      places.each { |p| scalar_read_of_pointer(p, width, state) }
+      []
+    end
+  end
+
+  def form_value(x, state)
     case bh(x)
     when 'const'
       borrow_scalar_type!(x[1])
@@ -8097,37 +8211,6 @@ class LocalLifetime
         raise BorrowRefused, 'pointer-valued index' unless value(x[2], state).empty?
         bases.map { |p| virtual_base_projection(p) || ranged(p) }.uniq
       end
-    when 'load'
-      borrow_scalar_type!(x[1])
-      return record_loan_values(state['value:@eh'] || ['external']) if eh_top?(x[2]) && bh(x[1]) == 'ptr'
-      return [] if eh_region?(x[2]) || eh_global?(x[2], '__catch_clause_number')
-      return ['eh'] if eh_global?(x[2], '__caught_object_address') && bh(x[1]) == 'ptr'
-      places = value(x[2], state)
-      raise BorrowRefused, 'unknown pointer provenance' if places.empty?
-      width = type_width(x[1])
-      with_alternatives(places) { places.each { |p| access(p, state, true, nil, width) } }
-      if bh(x[1]) == 'ptr'
-        record_loan_values(places.flat_map do |p|
-          # External memory holds no local address: checked code never stores one there (the escape rule), and the
-          # contracts it calls are noescape. A pointer loaded from it (stderr, a global table) is external memory too.
-          next ['external'] if p == 'external'
-          next ranged_pointer_values(p, state) if width == 8 && ranged?(p)
-          a = address(p)
-          next ['unknown'] unless a
-          # The vtable pointer of a library class with an opaque record, at its first byte, points to constant data
-          # the library owns (external memory): the front end loads it to find a virtual base (virtual_base_projection).
-          next ['external'] if a[1] == 0 && width == 8 && x[1] == ['ptr', ['const', 'long']] && opaque_root?(a[0]) && !@regions.values.any? { |r| r[:name] == a[0] }
-          # An external field holds external memory only: every store into it is checked (below), and a byte write over
-          # it is refused. A reference member of an argument region is its held region's loan (contract_regions).
-          next ['external'] if width == 8 && external_field?(a[0], a[1])
-          (width == 8 ? held_values(a[0], a[1], state) : (state[pointer_key(a[0], a[1], width)] && pointer_loaded(state[pointer_key(a[0], a[1], width)]))) || owned_field(a[0]) || ['unknown']
-        end.uniq)
-      else
-        # A scalar read of bytes that hold a pointer (the integer member of a union) would carry the pointer without its
-        # provenance: refused unless the pointer is external memory.
-        places.each { |p| scalar_read_of_pointer(p, width, state) }
-        []
-      end
     when 'tag-of'
       # The tag mrustc's cleanup of a partly moved enum tests (monomir-to-pathb's drop_switch?): no use of the value, whose
       # moved part may hold the tag's bytes.
@@ -8146,11 +8229,7 @@ class LocalLifetime
       apply_call(x, state)
     else
       # Arithmetic on addresses would erase provenance. Restrict this first
-      # increment to scalar arithmetic and conversions on non-pointer values.
-      # Scalar operations, integer and floating, and the conversions between them. The checked conversions (cf2i)
-      # trap on NaN or an out-of-range value; a trap is not a memory access, so it is not modeled here.
-      allowed = %w[wadd wsub wmul wneg cadd csub cmul cdiv crem cshl cshr wshl cneg and or xor not eq ne lt.s lt.u le.s le.u gt.s gt.u ge.s ge.u
-                   fadd fsub fmul fdiv fneg lt.f le.f gt.f ge.f iconv cf2i i2f u2f fconv]
+      # increment to scalar arithmetic and conversions on non-pointer values (scalar_value).
       if bh(x) == 'pdiff'
         # (pdiff A B SIZE): the element distance of two pointers. Like a comparison it reads no memory, and its result
         # is an integer with no provenance; the operands are uses of the pointers (their loans must be live then).
@@ -8170,17 +8249,7 @@ class LocalLifetime
         end
         return []
       end
-      raise BorrowRefused, "expression #{bh(x)}" unless allowed.include?(bh(x))
-      # Comparing addresses reads no memory and its result has no provenance.
-      if bh(x[1]) == 'ptr' && %w[eq ne lt.u le.u gt.u ge.u].include?(bh(x))
-        raise BadIR, "#{bh(x)} form" unless x.length == 4
-        x.drop(2).each { |v| value(v, state) }
-        return []
-      end
-      raise BorrowRefused, 'pointer conversion requires provenance' if bh(x[1]) == 'ptr'
-      vals = x.drop(2).flat_map { |v| value(v, state) }
-      raise BorrowRefused, 'pointer arithmetic/conversion requires place projections' unless vals.empty?
-      []
+      raise BorrowRefused, "expression #{bh(x)}"
     end
   end
 
@@ -8366,6 +8435,37 @@ class LocalLifetime
     sizes = FORM_LENGTHS[bh(x)]
     raise BadIR, "#{bh(x)} form" if sizes && !sizes.include?(x.length)
     case bh(x)
+    when 'join', 'unreachable', 'trap', 'barrier', 'fence', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
+      # Locations are preserved in input; diagnostics currently identify functions and slots. The exception states of
+      # the tables mode are read when the CFG is built (eh_tables_setup).
+      state
+    when 'let', 'set'
+      # (set %N OPERAND) reassigns a register its (let ...) typed.
+      borrow_scalar_type!(x[2]) if x.length == 4
+      @success_pending = nil
+      v = value(x[-1], state)
+      raise BadIR, 'register destination' unless x[1].is_a?(String) && x[1].start_with?('%')
+      state['value:' + x[1]] = v
+      leak_contents(x[-1], state) if @assume && v.include?('unknown')
+      if @track_syms
+        sym = sym_value(x[-1], state)
+        sym ? state['sym:' + x[1]] = [sym] : state.delete('sym:' + x[1])
+      end
+      success_record(x[1], state) if @success_pending && bh(x) == 'let' && @success_calls.key?(x[1])
+      @success_pending = nil
+      success_implies(x, state) unless @success_calls.empty?
+      state
+    when 'condition', 'eval', 'nonnull'
+      value(x[1], state)
+      state
+    else
+      transfer_form(x, state)
+    end
+  end
+
+  # `transfer` of the rarer statements (see scalar_value)
+  def transfer_form(x, state)
+    case bh(x)
     when 'function-exit'
       check_eh_stack(state)
       check_contract_exit(state) if @summary
@@ -8389,9 +8489,6 @@ class LocalLifetime
         key = s.is_a?(IRSym) ? pointer_key(s.name, 0, 8) : 'value:' + s
         state[key] = state[key].select { |v| v == 'external' || v == 'unknown' } if state[key]
       end
-    when 'join', 'unreachable', 'trap', 'barrier', 'fence', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
-      # Locations are preserved in input; diagnostics currently identify functions and slots. The exception states of
-      # the tables mode are read when the CFG is built (eh_tables_setup).
     when 'assign-whole'
       # (assign-whole $"x"): the stores after this one, of its fields, assign the whole local.
       raise BadIR, 'assign-whole form' unless x.length == 2 && x[1].is_a?(IRSym) && @slot_info[x[1].name]
@@ -8493,21 +8590,6 @@ class LocalLifetime
       end
       state['loan:' + id] = ['ended']
       invalidate_pointers(state, ['loan:' + id], 'expired:' + id)
-    when 'let', 'set'
-      # (set %N OPERAND) reassigns a register its (let ...) typed.
-      borrow_scalar_type!(x[2]) if x.length == 4
-      @success_pending = nil
-      v = value(x[-1], state)
-      raise BadIR, 'register destination' unless x[1].is_a?(String) && x[1].start_with?('%')
-      state['value:' + x[1]] = v
-      leak_contents(x[-1], state) if @assume && v.include?('unknown')
-      if @track_syms
-        sym = sym_value(x[-1], state)
-        sym ? state['sym:' + x[1]] = [sym] : state.delete('sym:' + x[1])
-      end
-      success_record(x[1], state) if @success_pending && bh(x) == 'let' && @success_calls.key?(x[1])
-      @success_pending = nil
-      success_implies(x, state) unless @success_calls.empty?
     when 'store', 'zero-fill'
       if bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && @guard_flags.key?(x[2].name)
         state['flag:' + x[2].name] = [x[3][2]] # a constant 0 or 1 (guard_flags_setup)
@@ -8596,8 +8678,6 @@ class LocalLifetime
       check_pending_drops(state)
     when 'copy', 'move'
       copy_memory(x, state, bh(x) == 'move')
-    when 'condition', 'eval', 'nonnull'
-      value(x[1], state)
     when 'bounds'
       raise BorrowRefused, 'pointer-valued index' unless value(x[1], state).empty?
       value(x[2], state)
@@ -8866,6 +8946,83 @@ class LocalLifetime
     @basic_blocks = [header_rpo, blocks, bfs]
   end
 
+  # The order that the fixpoint visits the blocks in: each after its forward predecessors, and the blocks of a loop one after the
+  # other right after its head (a weak topological order), so that a loop settles before anything after it is visited. (In a
+  # reverse postorder what follows a loop may come before its body, and is then visited again for each round of the loop.)
+  def visit_order(header_rpo, blocks)
+    pos = {}
+    header_rpo.each_with_index { |h, i| pos[h] = i }
+    succs = {}
+    header_rpo.each do |h|
+      last = blocks[h].last
+      succs[h] = (@nodes[last][1] + (@exc[last] || []).map(&:first)).uniq
+    end
+    out = []
+    work = [header_rpo] # lists of blocks to order, the last first; a head alone is in place
+    until work.empty?
+      part = work.pop
+      if part.length == 1
+        out << part[0]
+        next
+      end
+      # (the components come out last one first, as the stack needs them)
+      components(part, succs).each do |c|
+        if c.length > 1
+          head = c.min_by { |h| pos[h] }
+          work << c.reject { |h| h == head }.sort_by { |h| pos[h] } << [head]
+        else
+          work << c
+        end
+      end
+    end
+    out
+  end
+
+  # The strongly connected components of the graph of the nodes PART, those that others lead to first.
+  def components(part, succs)
+    number = {}
+    low = {}
+    part.each { |h| number[h] = 0 }
+    count = 0
+    open = []
+    found = []
+    part.each do |root|
+      next unless number[root] == 0
+      calls = [[root, 0]]
+      until calls.empty?
+        h, i = calls.last
+        if i == 0
+          count += 1
+          number[h] = low[h] = count
+          open << h
+        end
+        s = succs[h][i]
+        if s
+          calls.last[1] = i + 1
+          n = number[s]
+          if n == 0
+            calls << [s, 0]
+          elsif n && n < low[h]
+            low[h] = n # (a node of a finished component has no number any more)
+          end
+          next
+        end
+        calls.pop
+        from = calls.last && calls.last[0]
+        low[from] = low[h] if from && low[h] < low[from]
+        next unless low[h] == number[h]
+        c = []
+        begin
+          v = open.pop
+          number[v] = nil
+          c << v
+        end until v == h
+        found << c
+      end
+    end
+    found
+  end
+
   def solve(expire = false)
     @loans_at = @descendants = nil
     @joined_buckets = {}
@@ -8881,6 +9038,13 @@ class LocalLifetime
         (@nodes[id][1] + (@exc[id] || []).map(&:first)).each { |t| heads[t] = true if pos[t] && pos[t] <= pos[id] }
       end
     end
+    # The first sweep is in reverse postorder: the first statement that cannot be checked, which a report names, is the first in
+    # that order. From then on the first pending block in visit_order is the next.
+    @visit_order ||= visit_order(header_rpo, blocks)
+    rank = {}
+    @visit_order.each_with_index { |h, i| rank[h] = i }
+    order = header_rpo
+    at = 0
     flow = lambda do |succ, edge|
       edge = generalize_syms(edge, succ) if heads[succ]
       old = incoming[succ]
@@ -8888,48 +9052,53 @@ class LocalLifetime
       if old.nil? || !old.same?(merged)
         incoming[succ] = merged
         pending[succ] = true
+        at = rank[succ] if rank[succ] < at && !order.equal?(header_rpo)
       end
     end
     has_guards = !@guard_flags.empty?
     until pending.empty?
-      header_rpo.each do |h|
-        next unless pending.delete(h)
-        chain = blocks[h]
-        last_idx = chain.length - 1
-        cur = incoming[h].dup
-        cur.take_loans_set
-        chain.each_with_index do |nid, idx|
-          cur = expire_dead_loans(cur, chain[idx - 1], nid) if expire && idx > 0
-          excs = @exc[nid]
-          need_before = has_guards || (excs && !excs.empty?)
-          before = need_before ? cur.dup : nil
-          cur.mark if has_guards
-          @shadow_fresh = nil
-          out = step(@nodes[nid][0], cur)
-          break if out.nil? # an arm no path reaches (assume-flag)
-          guard_shadow_keep(before, out, out.equal?(cur) ? cur.touched.keys : nil) if has_guards
-          if idx == last_idx
-            succs = @nodes[nid][1]
-            reuse_out = expire && succs.length == 1 && (excs.nil? || excs.empty?)
-            succs.each do |succ|
-              edge = if expire
-                       expire_dead_loans(reuse_out ? out : out.dup, nid, succ)
-                     else
-                       out
-                     end
-              flow.call(succ, edge)
-            end
-            if excs && !excs.empty?
-              excs.each do |handler, frame, slots, kept|
-                joined = join_states(before, out)
-                edge = unwind_to(joined, frame, slots, kept)
-                guard_shadow_keep(joined, edge) if has_guards
-                flow.call(handler, expire ? expire_dead_loans(edge, nid, handler) : edge)
-              end
-            end
-          else
-            cur = out
+      if at == order.length
+        order = @visit_order
+        at = 0
+      end
+      h = order[at]
+      at += 1
+      next unless pending.delete(h)
+      chain = blocks[h]
+      last_idx = chain.length - 1
+      cur = incoming[h].dup
+      cur.take_loans_set
+      chain.each_with_index do |nid, idx|
+        cur = expire_dead_loans(cur, chain[idx - 1], nid) if expire && idx > 0
+        excs = @exc[nid]
+        need_before = has_guards || (excs && !excs.empty?)
+        before = need_before ? cur.dup : nil
+        cur.mark if has_guards
+        @shadow_fresh = nil
+        out = step(@nodes[nid][0], cur)
+        break if out.nil? # an arm no path reaches (assume-flag)
+        guard_shadow_keep(before, out, out.equal?(cur) ? cur.touched.keys : nil) if has_guards
+        if idx == last_idx
+          succs = @nodes[nid][1]
+          reuse_out = expire && succs.length == 1 && (excs.nil? || excs.empty?)
+          succs.each do |succ|
+            edge = if expire
+                     expire_dead_loans(reuse_out ? out : out.dup, nid, succ)
+                   else
+                     out
+                   end
+            flow.call(succ, edge)
           end
+          if excs && !excs.empty?
+            excs.each do |handler, frame, slots, kept|
+              joined = join_states(before, out)
+              edge = unwind_to(joined, frame, slots, kept)
+              guard_shadow_keep(joined, edge) if has_guards
+              flow.call(handler, expire ? expire_dead_loans(edge, nid, handler) : edge)
+            end
+          end
+        else
+          cur = out
         end
       end
     end
@@ -9131,26 +9300,42 @@ class LocalLifetime
     @slot_uses = nil
     keep_remade_loans(remade, uses, slot_uses, bfs.select { |id| uses.key?(id) }) unless remade.empty?
     @needed = Array.new(@nodes.length) { [] }
-    ids = bfs.select { |id| uses.key?(id) }
+    # From the last block back, and a loop again until it settles before what comes before it (visit_order). The lists are the
+    # least solution whatever the order.
+    _, blocks, _ = basic_blocks
+    ids = @visit_order.flat_map { |h| blocks[h] }.select { |id| uses.key?(id) }
+    from = {} # a node => the places in IDS of those that lead to it
+    ids.each_with_index do |id, i|
+      @nodes[id][1].each { |succ| (from[succ] ||= []) << i }
+      (@exc[id] || []).each { |e| (from[e[0]] ||= []) << i }
+    end
+    pending = Array.new(ids.length, true)
     closed = {}
-    changed = true
-    while changed
-      changed = false
-      ids.reverse_each do |id|
-        succs = @nodes[id][1] + (@exc[id] || []).map(&:first)
-        if succs.length == 1 && uses[id].empty? && defs[id].empty?
-          # (most nodes: the same list as the next node's, which the nodes of a chain then share)
-          after = @needed[succs[0]]
-          entry = closed[after.object_id] ||= [after, needed_closure(after)] # AFTER is kept, so its ID stays its own
-          before = entry[1]
-        else
-          after = succs.flat_map { |succ| @needed[succ] }.uniq
-          before = needed_closure((uses[id] + (after - defs[id])).uniq)
-        end
-        if @needed[id] != before
-          @needed[id] = before
-          changed = true
-        end
+    i = ids.length - 1
+    while i >= 0
+      unless pending[i]
+        i -= 1
+        next
+      end
+      pending[i] = false
+      id = ids[i]
+      i -= 1
+      succs = @nodes[id][1]
+      if succs.length == 1 && uses[id].empty? && defs[id].empty? && !@exc.key?(id)
+        # (most nodes: the same list as the next node's, which the nodes of a chain then share)
+        after = @needed[succs[0]]
+        entry = closed[after.object_id] ||= [after, needed_closure(after)] # AFTER is kept, so its ID stays its own
+        before = entry[1]
+      else
+        succs += @exc[id].map(&:first) if @exc.key?(id)
+        after = succs.flat_map { |succ| @needed[succ] }.uniq
+        before = needed_closure((uses[id] + (after - defs[id])).uniq)
+      end
+      next if @needed[id] == before
+      @needed[id] = before
+      from[id]&.each do |j|
+        pending[j] = true
+        i = j if j > i
       end
     end
   end
@@ -11621,22 +11806,20 @@ class Devirtualizer
     end
     scan.call(f)
     return f unless indirect
-    changed = false
+    # (a form with no such call in it is itself in the result)
     walk = lambda do |x|
       next x unless x.is_a?(Array)
-      if bh(x) == 'call' && x.length >= 3 && x[2].is_a?(String) && x[2].start_with?('%')
-        callee = resolve(x[2], regs, slots, uses, stores)
-        if callee
-          y = x.dup
-          y[2] = callee
-          changed = true
-          next y.map { |z| z.is_a?(Array) ? walk.call(z) : z }
-        end
+      callee = resolve(x[2], regs, slots, uses, stores) if bh(x) == 'call' && x.length >= 3 && x[2].is_a?(String) && x[2].start_with?('%')
+      out = nil
+      x.each_with_index do |y, i|
+        z = callee && i == 2 ? callee : walk.call(y)
+        next if z.equal?(y)
+        out ||= x.dup
+        out[i] = z
       end
-      x.map { |y| walk.call(y) }
+      out ? out.freeze : x
     end
-    out = walk.call(f)
-    changed ? out : f
+    walk.call(f)
   end
 
   def def_of(reg, regs)
@@ -13370,9 +13553,9 @@ def main(argv)
   end
   # (user-system): a function of a program header that is marked as a system header (#pragma GCC system_header, a -isystem
   # directory) is no library function: it loses (system), so it is checked and judged by its body, never trusted by name.
-  forms.each do |f|
+  forms.each_with_index do |f, i|
     next unless bh(f) == 'function' && f.any? { |x| x.is_a?(Array) && bh(x) == 'user-system' }
-    f.reject! { |x| x.is_a?(Array) && (bh(x) == 'system' || bh(x) == 'user-system') }
+    forms[i] = f.reject { |x| x.is_a?(Array) && (bh(x) == 'system' || bh(x) == 'user-system') }.freeze
   end
   struct_fields = {}
   SYSTEM_FIELD_OFFSETS.clear
