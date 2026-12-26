@@ -141,39 +141,65 @@ class Joined(Machine):
 
     def matrix(self, e, r, launch):
         state = self.state[e]
-        linear = r[0x370] in (0x40018, 0x4005C)
+        linear = r[0x370] in (0x40018, 0x4005C, 0x40010, 0x40054)
         if not linear:
             return super().matrix(e, r, launch)
         assert not any(r[t] for t in (0x300, 0x310, 0x320, 0x330))
         if launch & 0x1000000:
             self.product(e, r, *state["banks"].pop(0))
         if launch & 0x2000000:
-            data = self.load(e, r[0x260], r[0x240] + 1, [], np.uint8)[0]
-            if r[0x370] == 0x40018:
+            size, twice = r[0x240] + 1, r[0x370] == 0x40054 and r[0x350] >> 4
+            if r[0x370] == 0x40010 and r[0x350] >> 8:
+                # 16 biases or multipliers and 16 that are not used, twice each
+                assert (size, r[0x270], r[0x2B0]) == (128, 64, 3)
+                f = self.load(e, r[0x260], 64, [(64, 3)], "<f4").reshape(2, 32)
+                state["next"] = f.astype(float)
+                return
+            # weights of 2 x 32 outputs: 16 of each are used, the first half
+            data = self.load(e, r[0x260], size >> twice, [], np.uint8)[0]
+            if r[0x370] in (0x40018, 0x40010):
                 state["next"] = data.view("<f4").reshape(2, -1).astype(float)
+            elif r[0x370] == 0x40054:
+                blocks = (r[0x350] & 15) + 1
+                if twice:
+                    t = data.reshape(8, blocks, 2, 2, 18).transpose(2, 0, 3, 1, 4)
+                else:
+                    t = data.reshape(16, blocks, 2, 18).transpose(0, 2, 1, 3)
+                t = t.reshape(32, -1)
+                w = np.stack([t & 15, t >> 4], -1).reshape(32, -1).astype(int) - 8
+                state.setdefault("banks", []).append((state.pop("next"), w, 0x2205))
+                assert len(state["banks"]) <= 2
             else:
                 blocks, whole = (r[0x350] & 15) + 1, r[0x350] >> 4
                 t = data.reshape(16, blocks, 1 + whole, 2, 18)
                 low, high = t[:, :, :, 0], t[:, :, :, 1]
                 w = np.stack([low & 15 | (high & 15) << 4, low >> 4 | high >> 4 << 4], -1)  # fmt: skip
                 w = w.transpose(2, 0, 1, 3, 4).reshape(16 * (1 + whole), -1)
-                state.setdefault("banks", []).append((state.pop("next"), w.astype(int)))
+                state.setdefault("banks", []).append((state.pop("next"), w.astype(int) - 128, 0x3205))
                 assert len(state["banks"]) <= 2
 
-    def product(self, e, r, requant, w):
+    def product(self, e, r, requant, w, mode):
         rows, first = (r[0x3C0] & 0xFFFFFF) + 1, r[0x480] == 0x80
         size, at, base, n = (r[t] for t in ((0xCD0, 0xCF0, 0xD00, 0xD40) if first else (0xBB0, 0xBD0, 0xBE0, 0xC20)))  # fmt: skip
         x = self.load(e, at, size + 1, [(base, n)], "<u2").reshape(rows, -1)
         bias, scale = requant
         assert len(w) == len(scale)
+        assert r[0x390] & 0x3FFF == mode
         used = x.shape[1]
-        assert (w[:, used:] == 128).all()
-        total = (x.astype(np.int64) @ (w[:, :used] - 128).T) * scale
+        assert (w[:, used:] == 0).all()
+        total = (x.astype(np.int64) @ w[:, :used].T) * scale
         if not first:
-            old = self.load(e, r[0xCF0], r[0xCD0] + 1, [(r[0xD00], r[0xD40])], "<f4")
+            if mode == 0x2205 and r[0x3D0] >> 16 == 0x601:
+                assert (r[0xCD0] + 1, r[0xD00], r[0xD40]) == (256, 256 * (rows > 1), rows - 1)  # fmt: skip
+                # the engine reads the 64 bytes between them as well
+                old = self.load(e, r[0xCF0], 64, [(128, 2 * rows - 1)], "<f4")
+                old = old.reshape(rows, 32)
+            else:
+                old = self.load(e, r[0xCF0], r[0xCD0] + 1, [(r[0xD00], r[0xD40])], "<f4")
             total = total + old
         out = [(r[0x1070], r[0x10B0])]
         if r[0x3D0] >> 16 in (0x600, 0x601):
+            assert mode != 0x2205 or r[0x3C0] >> 24 == 1
             data = total.astype("<f4").reshape(r[0x10B0] + 1, -1)
         else:
             assert r[0x3D0] >> 16 in (0x300, 0x301)
@@ -384,6 +410,8 @@ def rounded_layer(w, massive):
         rest = w[name].copy()
         if name in ("qkv", "gate_up"):
             rest[massive] = 0
+        if name + "_scales" in w:
+            continue
         codes, s_w = le.weight_codes(rest)
         out[name] = ((codes.astype(int) - 128) * np.float64(s_w)[:, None]).T
         if name in ("qkv", "gate_up"):
@@ -391,14 +419,17 @@ def rounded_layer(w, massive):
     return out
 
 
+@pytest.mark.parametrize("four", [False, True])
 @pytest.mark.parametrize("cores", [1, 3])
 @pytest.mark.parametrize("sh, width, inner, massive", [
     (pg.Shape(1, 64, 4, 2, 32), 96, 592, 0),
     (pg.Shape(5, 624, 8, 4, 32), 640, 608, 380),
     (pg.Shape(32, 96, 6, 3, 64), 592, 624, 591),
 ])  # fmt: skip
-def test_decoder_layer_computes_without_races(sh, width, inner, massive, cores):
+def test_decoder_layer_computes_without_races(sh, width, inner, massive, cores, four):
     w, eps, scale, x = pg.random_decoder_layer(sh, width, inner, massive)
+    if four:
+        w = pg.four_bits(w, [n for n in ("qkv", "o", "gate_up", "down") if w[n].shape[1] % 32 == 0])
     cal = pg.calibrate_decoder_layer(sh, w, eps, scale, x, massive)
     want = pg.decoder_layer_values(sh, rounded_layer(w, massive), eps, scale, x, massive)  # fmt: skip
     ins, outs, codes = pg.decoder_layer_io(sh, width)
@@ -472,3 +503,31 @@ def test_sum_whose_parts_cancel():
     y = Joined(*model(cal_y), [a, b], a.shape).run([0, 1, 2, 3, 4])
     low, high = -cal_y[1] * cal_y[0], (65535 - cal_y[1]) * cal_y[0]
     assert np.abs(y - np.clip(want, low, high)).max() < 3 * cal_y[0]
+
+
+def test_nibble_table_is_what_llm_build_stores():
+    """The compiler's 4-bit layers hold the same bytes for the weights; the blocks after them
+    differ, as its activations are bf16."""
+    import llm_int4_requant as li
+
+    q = np.random.default_rng(0).integers(-8, 8, (32, 1100))
+    ours, at, start = le.nibble_table(q, np.zeros(32), np.ones(32)), 0, 0
+    for n in (2 * v for v in le.u16_segments(1100)):
+        size = 16 * 36 * -(-n // 36)
+        theirs = li._encode_part(q[:, start : start + n], np.ones(32), 32)[:size]
+        theirs = np.frombuffer(theirs, np.uint8).reshape(2, 8, -1, 36)
+        if start + n < 1100:  # rows 0 to 7 and 8 to 15 alternate
+            theirs = theirs.transpose(1, 2, 0, 3)
+        assert np.array_equal(ours[at : at + size], theirs.reshape(-1))
+        at, start = at + size + 256, start + n
+    assert at == len(ours)
+
+
+def test_weights_off_the_grid_are_refused():
+    w, eps, scale, x = pg.random_decoder_layer(pg.Shape(1, 64, 4, 2, 32), 96, 592, 0)
+    cal = pg.calibrate_decoder_layer(pg.Shape(1, 64, 4, 2, 32), w, eps, scale, x, 0)
+    w["o_scales"] = np.full(96, 0.1, "f4")
+    program = pg.decoder_layer(pg.Shape(1, 64, 4, 2, 32), w, eps, scale, cal, 0)
+    ins, outs, codes = pg.decoder_layer_io(pg.Shape(1, 64, 4, 2, 32), 96)
+    with pytest.raises(ValueError, match="grid of the scales"):
+        pg.compile_queues(program, ins, outs, 1, codes, 0x80000)

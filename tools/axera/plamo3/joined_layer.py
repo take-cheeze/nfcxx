@@ -1,9 +1,13 @@
 """PLaMo 3 decoder layers as template-less joined programs (program_gen.decoder_layer): calibrated on common.CALIB,
 built without Pulsar2, run on the card on the last rows of a held-out prompt and compared with the float model.
 
-    python joined_layer.py ROWS SLOTS LAYER...     # needs traj.py's files; WORK/joined/layer<L>_r<ROWS>_s<SLOTS>.axmodel
+    python joined_layer.py [--codes DIR] ROWS SLOTS LAYER...     # needs traj.py's files; WORK/joined/layer<L>_r<ROWS>_s<SLOTS>.axmodel
+
+``--codes``: 4-bit weights, from DIR/<layer>.npz with the GPTQ codes ``<name>_q [out, in]`` (-8 to 7) and the scales
+``<name>_s`` of qkv, o, gu (gate_up) and d (down).
 """
 
+import argparse
 import math
 import os
 import sys
@@ -18,14 +22,21 @@ EPS = 1e-6
 PROMPT = "tokyo"
 
 
-def weights(m, layer: int) -> dict:
+def weights(m, layer: int, codes: str | None = None) -> dict:
     w = lambda name: m.w(f"model.layers.layers.{layer}.{name}.weight").astype(np.float32)
     matrices = {"qkv": "mixer.qkv_proj", "o": "mixer.o_proj", "gate_up": "mlp.gate_up_proj", "down": "mlp.down_proj"}
     gains = {
         "g_in": (1, "pre_mixer_norm"), "g_q": (1, "mixer.q_norm"), "g_k": (1, "mixer.k_norm"),
         "g_out": (0.2, "post_mixer_norm"), "g_pre": (1, "pre_mlp_norm"), "g_post": (0.2**1.5, "post_mlp_norm"),
     }  # fmt: skip
-    return {n: w(t).T.copy() for n, t in matrices.items()} | {n: a + w(t) for n, (a, t) in gains.items()}
+    out = {n: a + w(t) for n, (a, t) in gains.items()}
+    if codes is None:
+        return out | {n: w(t).T.copy() for n, t in matrices.items()}
+    z = np.load(os.path.join(codes, f"{layer:02d}.npz"))
+    for n, of in zip(matrices, ("qkv", "o", "gu", "d"), strict=True):
+        out[n + "_scales"] = z[of + "_s"].reshape(-1)
+        out[n] = z[of + "_q"].T * out[n + "_scales"]
+    return out
 
 
 def inputs(m, layer: int, z, first: int, rows: int, slots: int, masked: float) -> dict:
@@ -63,15 +74,19 @@ def calibrate(m, layer: int, w: dict, scale: float) -> tuple[dict, float]:
 
 
 def main(argv: list[str]) -> int:
-    rows, slots, *layers = (int(v) for v in argv[1:])
+    args = argparse.ArgumentParser()
+    args.add_argument("--codes")
+    args.add_argument("numbers", type=int, nargs="+", metavar="ROWS SLOTS LAYER...")
+    args = args.parse_args(argv[1:])
+    rows, slots, *layers = args.numbers
     m, z = K.model(), np.load(K.traj_path(PROMPT))
     sh, scale = pg.Shape(rows, slots, m.nh, m.nkv, m.hd), float(np.float32(1 / math.sqrt(m.hd)))
     first, keep, bad = len(z["ids"]) - rows, K.keep_mask(), 0
     os.makedirs(os.path.join(K.WORK, "joined"), exist_ok=True)
     for layer in layers:
-        w = weights(m, layer)
+        w = weights(m, layer, args.codes)
         cal, masked = calibrate(m, layer, w, scale)
-        path = os.path.join(K.WORK, "joined", f"layer{layer}_r{rows}_s{slots}.axmodel")
+        path = os.path.join(K.WORK, "joined", f"layer{layer}_r{rows}_s{slots}{'_w4' if args.codes else ''}.axmodel")
         onnx.save(pg.decoder_layer_model(sh, w, EPS, scale, cal, K.C, cores=3), path)
         x = pg.decoder_layer_inputs(sh, inputs(m, layer, z, first, rows, slots, masked), cal, K.C)
         r = pd.run_on_device_with_inputs(path, {n: v.tobytes() for n, v in x.items()})

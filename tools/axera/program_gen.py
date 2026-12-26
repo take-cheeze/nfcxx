@@ -778,9 +778,17 @@ class Program:
         self.mem.at, self.mem.scratch = marks
         return self._wrote(out)
 
-    def _weights(self, w: np.ndarray, x: Codes, cal) -> tuple:
+    def _weights(self, w: np.ndarray, x: Codes, cal, scales=None) -> bytes:
         """``(table, plan)`` of a layer's weights; made once per compilation."""
-        key = "linear", id(w), x.cal, tuple(cal)
+        key = "linear", id(w), x.cal, tuple(cal), scales is None
+        if key not in self.image.tables and scales is not None:
+            q = np.rint(np.float64(w) / scales)
+            if np.abs(q * scales - w).max() > 1e-3 * np.min(scales):
+                raise ValueError("the weights do not lie on the grid of the scales")
+            q = np.pad(q.T.astype(np.int8), ((0, 0), (0, ng.r16(len(w)) - len(w))))
+            m = (x.cal[0] * np.float64(scales) / cal[0]).astype(np.float32)
+            bias = cal[1] - x.cal[1] * q.sum(1, dtype=np.int64) * np.float64(m)
+            self.image.tables[key] = le.nibble_table(q, bias, m).tobytes()
         if key not in self.image.tables:
             par = lg.params(w, *x.cal, *cal, bits=16)
             jobs = lg.io_jobs(w.shape[0], 1, 1, 16) + lg.io_jobs(w.shape[1], 1, 1, 16)
@@ -809,26 +817,33 @@ class Program:
         self.held += [[end, *h[1:]] for h in used if h[1] > end]
         return base + first, [(h[2], h[3]) for h in used]
 
-    def linear(self, x: Codes, w: np.ndarray, cal, into=None) -> Codes:
+    def linear(self, x: Codes, w: np.ndarray, cal, into=None, scales=None) -> Codes:
         """``x @ w`` for constant ``w [width, outputs]``. Copy engines 3 and 4 bring
         the weights chunk by chunk to a ring that all layers share, as soon as there
-        is room, so they work ahead of the other engines."""
+        is room, so they work ahead of the other engines. ``scales``: one
+        for each output, for 4-bit weights; ``w`` is a multiple (-8 to 7) of them."""
         k, n = w.shape
+        four = scales is not None
+        if four and n % 32:
+            raise ValueError("linear: 4-bit weights need a multiple of 32 outputs")
         if x.kind != UNSIGNED or not x.shared or x.width != k:
             raise ValueError("linear needs shared unsigned codes of the input width")
         if not 1 <= x.rows <= ROWS_MAX:
             raise ValueError(f"linear: 1 to {ROWS_MAX} rows")
         wide, R = ng.r16(k), x.rows
-        pairs, seg_off, G = le.u16_layout(wide)
+        pairs = le.u16_segments(wide)
         S, seg_in = len(pairs), [2 * v for v in pairs]
+        # bytes of the 32 outputs of a segment, and where they start
+        sizes = [16 * le._u16_row_bytes(v) // (1 + four) + 256 for v in pairs]
+        seg_off, G = [sum(sizes[:i]) for i in range(S)], sum(sizes)
         if S == 1 and not x.dense:
             raise ValueError("linear: a part of a tensor needs over 576 columns")
-        table = self.image.place(self._weights(w, x, cal))
+        table = self.image.place(self._weights(w, x, cal, scales))
         self._sync()
         out = self._new(into, R, n, *cal, UNSIGNED, True)
         marks = self.mem.at, self.mem.scratch
         chunks = range(self.core, -(-n // 32), self.cores)
-        sums = {e: [self.mem(128 * R) for _ in range(2 if S > 1 else 0)] for e in self.mats}  # fmt: skip
+        sums = {e: [self.mem((256 if four and S > 2 else 128) * R) for _ in range(2 if S > 1 else 0)] for e in self.mats}  # fmt: skip
         if self.fresh.get(x.root):
             self.meet()
         ready = self.signal(self.e_main, self.main)
@@ -843,13 +858,12 @@ class Program:
             e = list(self.mats)[i % 2]
             q, st = self.mats[e], state[e]
             outs = min(32, ng.r16(n) - 32 * c)
-            whole = outs == 32
-            size = lambda sg: (16 * le._u16_row_bytes(pairs[sg]) + 256) * outs // 32  # noqa: B023
+            whole = outs == 32 and not four
             e_copy, copy = copies[self.turns % 2]
             self.turns += 1
             src = table + c * G
             for sg in range(S):
-                ks, ln, rq = seg_in[sg], size(sg), 8 * outs
+                ks, ln, rq = seg_in[sg], sizes[sg] * outs // 32, 8 * outs
                 kind = (
                     "F" if S == 1 else "A" if sg == 0 else "B" if sg == S - 1 else "M"
                 )
@@ -865,8 +879,18 @@ class Program:
                 for reg in (0x300, 0x310, 0x320, 0x330):  # left by a matmul
                     if q.state.get(reg):
                         q.write(reg, 0)
-                lg.load_requant(q, dst + ln - rq, rq, blocks, whole)
-                lg.stage_weights(q, dst, ln - rq, blocks, whole, 2)
+                first = dst - self.ring[0]
+                slot = [first, first + ln, e, None]
+                self.held.append(slot)
+                if four and kind in "AM":
+                    # loaded for 2 x 32 outputs, 16 of each are used: pieces of 16 biases
+                    # or multipliers and the 16 after them, and rows of weights that end
+                    # after the chunk
+                    lg.load_requant(q, dst + ln - rq, 128, blocks, True, four, 4)
+                    lg.stage_weights(q, dst, 2 * (ln - rq), blocks, True, 2, four)
+                else:
+                    lg.load_requant(q, dst + ln - rq, rq, blocks, whole, four)
+                    lg.stage_weights(q, dst, ln - rq, blocks, whole, 2, four)
                 if st["staged"]:
                     q.write(0x230, 0x11FF03)
                     q.launch(0x3000000)  # with the product staged before it
@@ -877,12 +901,10 @@ class Program:
                 lg.stage_compute(
                     q, kind, x.at + 2 * sum(seg_in[:sg]), x.stride if R > 1 else 0, ks,
                     R, outs, 2, x.zp, sums[e][(i // 2) % 2] if S > 1 else 0,
-                    out.at + 64 * c, min(32, n - 32 * c), out.stride,
+                    out.at + 64 * c, min(32, n - 32 * c), out.stride, four, sg == S - 2,
                 )  # fmt: skip
                 st["staged"] = True
-                first = dst - self.ring[0]
-                st["last"] = [first, first + ln, e, None]
-                self.held.append(st["last"])
+                st["last"] = slot
         for e, st in state.items():
             if st["staged"]:
                 q = self.mats[e]
@@ -1197,14 +1219,15 @@ def decoder_attention(sh: Shape, w: dict, eps: float, scale: float, cal: dict):
     return program
 
 
-def _project(p: Program, x: Codes, c, w: np.ndarray, gain, massive, cal, name: str):
-    """``x @ w``, plus the channel ``massive`` that is kept apart in ``c``, whose factor of
-    the norm is ``gain``."""
+def _project(p: Program, x: Codes, c, weights: dict, of: str, gain, massive, cal, name: str):  # fmt: skip
+    """``x @ weights[of]``, plus the channel ``massive`` that is kept apart in ``c``, whose
+    factor of the norm is ``gain``."""
+    w, scales = weights[of], weights.get(of + "_scales")
     if massive is None:
-        return p.linear(x, w, cal[name])
+        return p.linear(x, w, cal[name], scales=scales)
     rest = w.copy()
     rest[massive] = 0
-    y = p.linear(x, rest, cal[name + "_m"])
+    y = p.linear(x, rest, cal[name + "_m"], scales=scales)
     row = np.float64(w[massive]) * gain
     return p.add_outer(y, c, row, cal[name + "_c"], cal[name])
 
@@ -1270,7 +1293,7 @@ def attention_part(
             c = p.load("c", (min(own_rows, 1), max(own_rows, 1)), cal["c"], at, kind=UNSIGNED)  # fmt: skip
             n, apart = p.rms(x, w["g_in"], eps, cal["norm"], more=c)
         gain = None if massive is None else w["g_in"][massive]
-        qkv = _project(p, n, apart, w["qkv"], gain, massive, cal, "qkv")
+        qkv = _project(p, n, apart, w, "qkv", gain, massive, cal, "qkv")
         att = p._new(None, rows, full, *cal["att"], UNSIGNED, True)
         qkv_own, mask, att_own = p.own(qkv), p.own(mask), p.own(att)
 
@@ -1359,7 +1382,7 @@ def attention_part(
             if i + sets < len(order):
                 bring(i + sets, order[i + sets])
             p.release(marks)
-        o = p.linear(p.share_again(att), w["o"], cal["o"])
+        o = p.linear(p.share_again(att), w["o"], cal["o"], scales=w.get("o_scales"))
         o = p.rms(o, w["g_out"], eps, cal["post"], into=o)
         if massive is not None:
             c = p.add(c, p.column(o, massive), cal["c_y"], into=c)
@@ -1423,6 +1446,17 @@ def random_decoder_layer(sh: Shape, width: int, inner: int, massive: int, seed=0
     w |= {g: rng.uniform(0.5, 1.5, width).astype("f4") for g in ("g_pre", "g_post")}
     x["x"][:, massive] = rng.uniform(100, 200, sh.rows)
     return w, eps, scale, x
+
+
+def four_bits(w: dict, names=("qkv", "o", "gate_up", "down")) -> dict:
+    """The layer with these weights rounded to 4 bits, one scale for each output. Codes of
+    a better method (GPTQ) go in the same way: ``codes * scales`` and the scales."""
+    w = dict(w)
+    for n in names:
+        s = np.maximum(np.abs(w[n]).max(0), 1e-12).astype(np.float32) / np.float32(7.5)
+        w[n] = (np.clip(np.rint(w[n] / s), -8, 7) * s).astype(np.float32)
+        w[n + "_scales"] = s
+    return w
 
 
 def _take_out(t: dict, massive: int) -> None:
@@ -1649,7 +1683,8 @@ def mlp_part(w: dict, eps: float, cal: dict, massive=None):
     """The MLP half of PLaMo 3's layer, a function of a ``Program``, the residual stream and
     the channel kept apart: ``x + norm(down(unit(silu(gate)) * unit(up)))``, where ``unit``
     is a norm without a factor. The last norm undoes it; it keeps the products of all rows
-    in one range. ``w``: ``gate_up``, ``down``, ``g_pre``, ``g_post``."""
+    in one range. ``w``: ``gate_up``, ``down``, ``g_pre``, ``g_post``;
+    ``gate_up_scales`` and ``down_scales`` for 4-bit weights (see ``linear``)."""
     half = w["gate_up"].shape[1] // 2
 
     def part(p: Program, x: Codes, c) -> tuple:
@@ -1658,12 +1693,13 @@ def mlp_part(w: dict, eps: float, cal: dict, massive=None):
         else:
             n, apart = p.rms(x, w["g_pre"], eps, cal["norm"], more=c)
             gain = w["g_pre"][massive]
-        both = _project(p, n, apart, w["gate_up"], gain, massive, cal, "both")
+        both = _project(p, n, apart, w, "gate_up", gain, massive, cal, "both")
         gate, up = both.columns(0, half), both.columns(half, half)
         gate = p.silu(gate, cal["act"], into=gate)
         gate = p.rms(gate, None, TINY, cal["gate_unit"], into=gate)
         up = p.rms(up, None, TINY, cal["up_unit"], into=up)
-        d = p.linear(p.mul(gate, up, cal["prod"], into=gate), w["down"], cal["down"])
+        prod = p.mul(gate, up, cal["prod"], into=gate)
+        d = p.linear(prod, w["down"], cal["down"], scales=w.get("down_scales"))
         d = p.rms(d, w["g_post"], eps, cal["post"], into=d)
         if massive is not None:
             c = p.add(c, p.column(d, massive), cal["c_y"], into=c)
