@@ -10,9 +10,12 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "..")]
 
+import graph_stitch as gs
+import linear_emit as le
 import linear_gen as lg
 import norm_gen as ng
 import program_gen as pg
+import test_axera_norm_gen as norm
 from test_axera_matmul_gen import Machine, Race, f32
 
 CASES = [(1, 16, 32, 16), (2, 5, 64, 48), (3, 64, 256, 64), (1, 7, 608, 32)]
@@ -20,41 +23,181 @@ CASES += [(2, 64, 2048, 64)]
 
 
 class Joined(Machine):
-    """The first Softmax job leaves its input behind; the second computes it all."""
+    """The engine model of the MatMul test, with the main engine's jobs of the norm test
+    and the matrix engines' jobs of the linear layers."""
+
+    def __init__(self, qs, par, inputs, out_shape, cores=1, more=()):
+        """``more``: the shapes of further outputs, of 16-bit codes."""
+        super().__init__(qs, par, inputs, out_shape, cores)
+        self.io += [np.zeros(2 * int(np.prod(s)), np.uint8) for s in more]
+        self.more = more
+        self.wrote_io = [np.zeros(x.size, int) for x in self.io]
+
+    def run(self, order):
+        y = super().run(order)
+        first = self.out + 1
+        assert all((n == 1).all() for n in self.wrote_io[first:])
+        codes = [x.view("<i2").reshape(s) for x, s in zip(self.io[first:], self.more, strict=True)]  # fmt: skip
+        return (y, *codes) if codes else y
+
+    # -- main engine
+
+    def read(self, slot, at, size, runs, seen, dtype):
+        e = self.busy
+        if slot == 0:
+            return self.load(e, at, size, runs, dtype)
+        i = self._index(at, size, runs)
+        if slot == gs.slot_params_blob(len(self.io)):
+            return self.par[i].view(dtype)
+        buf, start = self.io_at(e, slot, seen)
+        return buf[i - at + start].view(dtype)
+
+    def store(self, slot, at, data, stride, more, seen):
+        e = self.busy
+        if slot == 0:
+            return self.save(e, at, [(stride, more)], data)
+        buf, start = self.io_at(e, slot, seen)
+        i = self._index(start, data.shape[1], [(stride, more)])
+        buf[i] = data
+        self.written[i] += 1
 
     def main(self, e, r):
-        if r[0xDF0] not in (0x16D224, 0x16D100) or r[0x160] != 0x100501:
-            return super().main(e, r)
+        self.busy = e
+        core, ctl = r[0xDF0], r[0x160]
+        if r[0xC10] == 0x20 or (ctl == 0x100501 and core == 0x1451A4):
+            return super().main(e, r)  # the byte planes
+        if r[0x1A60] == 0xA and r[0x1B50] == 5 and ctl == 0x100101 and core == 0x145000:
+            return super().main(e, r)  # QUANT to signed codes
+        if core in (0x16D224, 0x16D100) and ctl == 0x100501:
+            return self.softmax(e, r)
+        if ctl == 0x100101 and core == 0x145000 and (r[0x1A60], r[0x1B50] < 6) == (4, True):  # fmt: skip
+            return self.recode(e, r)
+        return norm.Machine.main_job(self, r)
+
+    def recode(self, e, r):
+        assert r[0x7C0] == 0 and r[0xC10] == 0x480
+        loops, out = [(r[0x2D0], r[0x310])], [(r[0x740], r[0x780])]
+        x = self.load(e, r[0x2C0], r[0x2A0] + 1, loops, "<u2").astype(float)
+        zp = int(np.array(r[0x1B10], "<u4").view("<i4"))
+        y = np.rint((x - r[0x1A90]) * f32(r[0xF50])) + zp
+        if r[0x1B50] == 5:
+            self.save(e, r[0x730], out, np.clip(y, -32768, 32767).astype("<i2"))
+        else:
+            self.save(e, r[0x730], out, np.clip(y, 0, 65535).astype("<u2"))
+
+    def softmax(self, e, r):
+        """The first job leaves its input behind; the second computes it all."""
         assert r[0x7C0] == 0
         loops, out = [(r[0x2D0], r[0x310])], [(r[0x740], r[0x780])]
         x = self.load(e, r[0x2C0], r[0x2A0] + 1, loops, "<u2")
         if r[0xDF0] == 0x16D224:
-            self.s_x = f32(r[0xF50])
+            # inherited; the card gives wrong weights with other values
+            assert (r[0x1B10], r[0x1B50], r[0xDC0]) == (0, 4, 0)
+            assert not any(r[t] for t in range(0xFD0, 0x1050, 0x10))
+            self.state[e]["s_x"] = f32(r[0xF50])
         else:
-            cal = {"a": (self.s_x, 0), "y": (1 / f32(r[0xF50]), 0)}
-            y = ng.simulate_softmax(x * np.float64(self.s_x), cal) * f32(r[0xF50])
+            s_x = self.state[e]["s_x"]
+            cal = {"a": (s_x, 0), "y": (1 / f32(r[0xF50]), 0)}
+            y = ng.simulate_softmax(x * np.float64(s_x), cal) * f32(r[0xF50])
             shift = {4: 0, 5: 32768}[r[0x1B50]]
             assert (-r[0x1B10]) & 0xFFFFFFFF == shift
             x = (np.rint(y).astype(int) - shift).astype("<i2" if shift else "<u2")
         self.save(e, r[0x730], out, x)
 
+    # -- copy engines: loads of graph inputs, the transposition of the norm
 
-def program(case, cores=1):
+    def copy4(self, e, r):
+        if r[0x340]:
+            return self.store_io(e, r)
+        if r[0x230] == gs.slot_params_blob(len(self.io)):
+            return super().copy4(e, r)
+        data = self.io[(r[0x230] - 1) // 2][r[0x240] :][: r[0x220] + 1]
+        assert data.size == r[0x220] + 1
+        self.save(e, r[0x350], [], data[None])
+
+    def store_io(self, e, r):
+        data = self.load(e, r[0x240], r[0x220] + 1, [], np.uint8)[0]
+        at, name = r[0x350], (r[0x340] - 1) // 2
+        self.io[name][at : at + data.size] = data
+        self.wrote_io[name][at : at + data.size] += 1
+
+    def copy3(self, e, r):
+        if r[0x4D0] == 0x1000210 and r[0x190] == 32 * (r[0x1E0] + 1) and r[0x1A0] == 32 and r[0x4E0] == r[0x510] and self.turns_whole(r):  # fmt: skip
+            rows, stride = r[0x1D0] + 1, r[0x190]
+            x = self.load(e, r[0x180], stride, [(stride, rows - 1)], "<u2")
+            return self.save(e, r[0x3B0], [], np.ascontiguousarray(x.T).reshape(1, -1))
+        return super().copy3(e, r)
+
+    @staticmethod
+    def turns_whole(r) -> bool:
+        return r[0x390] not in (511, 31)
+
+    # -- matrix engines: a load fills the next of two banks, so a launch can compute
+    # with one while it loads the other
+
+    def matrix(self, e, r, launch):
+        state = self.state[e]
+        linear = r[0x370] in (0x40018, 0x4005C)
+        if not linear:
+            return super().matrix(e, r, launch)
+        assert not any(r[t] for t in (0x300, 0x310, 0x320, 0x330))
+        if launch & 0x1000000:
+            self.product(e, r, *state["banks"].pop(0))
+        if launch & 0x2000000:
+            data = self.load(e, r[0x260], r[0x240] + 1, [], np.uint8)[0]
+            if r[0x370] == 0x40018:
+                state["next"] = data.view("<f4").reshape(2, -1).astype(float)
+            else:
+                blocks, whole = (r[0x350] & 15) + 1, r[0x350] >> 4
+                t = data.reshape(16, blocks, 1 + whole, 2, 18)
+                low, high = t[:, :, :, 0], t[:, :, :, 1]
+                w = np.stack([low & 15 | (high & 15) << 4, low >> 4 | high >> 4 << 4], -1)  # fmt: skip
+                w = w.transpose(2, 0, 1, 3, 4).reshape(16 * (1 + whole), -1)
+                state.setdefault("banks", []).append((state.pop("next"), w.astype(int)))
+                assert len(state["banks"]) <= 2
+
+    def product(self, e, r, requant, w):
+        rows, first = (r[0x3C0] & 0xFFFFFF) + 1, r[0x480] == 0x80
+        size, at, base, n = (r[t] for t in ((0xCD0, 0xCF0, 0xD00, 0xD40) if first else (0xBB0, 0xBD0, 0xBE0, 0xC20)))  # fmt: skip
+        x = self.load(e, at, size + 1, [(base, n)], "<u2").reshape(rows, -1)
+        bias, scale = requant
+        assert len(w) == len(scale)
+        used = x.shape[1]
+        assert (w[:, used:] == 128).all()
+        total = (x.astype(np.int64) @ (w[:, :used] - 128).T) * scale
+        if not first:
+            old = self.load(e, r[0xCF0], r[0xCD0] + 1, [(r[0xD00], r[0xD40])], "<f4")
+            total = total + old
+        out = [(r[0x1070], r[0x10B0])]
+        if r[0x3D0] >> 16 in (0x600, 0x601):
+            data = total.astype("<f4").reshape(r[0x10B0] + 1, -1)
+        else:
+            assert r[0x3D0] >> 16 in (0x300, 0x301)
+            data = np.clip(np.rint(total + bias), 0, 65535).astype("<u2")
+            data = data[:, : (r[0x1040] + 1) // 2]
+        assert data.nbytes // len(data) == r[0x1040] + 1
+        self.save(e, r[0x1060], out, data)
+
+
+def program(case, cores=1, codes=False):
     x, scale = pg.random_inputs(np.random.default_rng(case), *case)
     cal, io = pg.calibrate(x, scale), pg.attention_io(*case)
-    qs, par = pg.compile_queues(pg.attention(*case, scale, cal), *io, cores)
-    return qs, par, [x[t] for t, _ in io[0]], pg.simulate(x, scale, cal), cal
+    attention = pg.attention(*case, scale, cal, codes)
+    qs, par = pg.compile_queues(attention, *io, cores, "kv" if codes else ())
+    given = x | ({t: pg.signed_codes(x[t], cal[t]) for t in "kv"} if codes else {})
+    return qs, par, [given[t] for t, _ in io[0]], pg.simulate(x, scale, cal), cal
 
 
+@pytest.mark.parametrize("codes", [False, True])
 @pytest.mark.parametrize("cores", [1, 3])
 @pytest.mark.parametrize("case", CASES)
-def test_joined_attention_computes_without_races(case, cores):
-    qs, par, inputs, want, cal = program(case, cores)
+def test_joined_attention_computes_without_races(case, cores, codes):
+    qs, par, inputs, want, cal = program(case, cores, codes)
     engines = list(range(len(qs)))
     mixed = np.random.default_rng(case).permutation(engines).tolist()
     # A tie in the scores moves a weight by a code or more, and one code of a weight
     # is worth this many steps of the output:
-    step = np.abs(inputs[2]).max() * cal["w"][0] / cal["y"][0]
+    step = 32768 * cal["v"][0] * cal["w"][0] / cal["y"][0]
     for order in (engines, engines[::-1], mixed):
         got = Joined(qs, par, inputs, want.shape, cores).run(order)
         off = np.abs(got - want) / cal["y"][0]
@@ -62,9 +205,9 @@ def test_joined_attention_computes_without_races(case, cores):
         assert off.mean() < 1
 
 
-@pytest.mark.parametrize("cores", [1, 3])
-def test_every_missing_wait_is_caught(cores):
-    qs, par, inputs, want, _ = program((4, 16, 1024, 32), cores)
+@pytest.mark.parametrize("cores, codes", [(1, False), (3, False), (1, True), (3, True)])
+def test_every_missing_wait_is_caught(cores, codes):
+    qs, par, inputs, want, _ = program((4, 16, 1024, 32), cores, codes)
     waits = [
         (e, i)
         for e, q in enumerate(qs)
@@ -120,3 +263,93 @@ def test_too_small_memory_is_not_used_again():
         p.load("b", (16, 16), (1, 0), into=p.load("a", (1, 16), (1, 0)))
 
     refused(use, "too small")
+
+
+def mlp(rows, k, half, cores, seed=0):
+    rng = np.random.default_rng([seed, rows, k, half])
+    x = rng.standard_normal((rows, k)).astype("f4")
+    w_in = (rng.standard_normal((k, 2 * half)) / k**0.5).astype("f4")
+    w_out = (rng.standard_normal((half, k)) / half**0.5).astype("f4")
+    g_in, g_out = (rng.uniform(0.5, 1.5, k).astype("f4") for _ in range(2))
+    args = w_in, w_out, g_in, g_out, 1e-5
+    cal = pg.calibrate_mlp(x, *args)
+    program = pg.mlp(rows, *args, cal)
+    qs, par = pg.compile_queues(program, [("x", [rows, k])], [("y", [rows, k])], cores)
+    rounded = []
+    for w in (w_in, w_out):
+        codes, s_w = le.weight_codes(w)
+        rounded.append(((codes.astype(int) - 128) * np.float64(s_w)[:, None]).T)
+    return x, pg.mlp_values(x, *rounded, *args[2:])["y"], qs, par
+
+
+@pytest.mark.parametrize("cores", [1, 3])
+@pytest.mark.parametrize("rows, k, half", [(1, 64, 640), (7, 640, 1184), (20, 100, 592), (64, 48, 608)])  # fmt: skip
+def test_joined_mlp_computes_without_races(rows, k, half, cores, monkeypatch):
+    # a small ring, so that weights are replaced
+    chunk = max(16 * 72 * -(-n // 36) + 256 for n in (k + 40, half + 40))
+    monkeypatch.setattr(pg, "RING", 7 * chunk // 32 * 32)
+    x, want, qs, par = mlp(rows, k, half, cores)
+    engines = list(range(len(qs)))
+    mixed = np.random.default_rng(rows).permutation(engines).tolist()
+    for order in (engines, engines[::-1], mixed):
+        got = Joined(qs, par, [x], want.shape, cores).run(order)
+        assert np.linalg.norm(got - want) / np.linalg.norm(want) < 2e-3
+
+
+LAYERS = [  # Shape, width of the residual stream
+    (pg.Shape(1, 32, 6, 2, 32), 96),
+    (pg.Shape(5, 128, 4, 4, 64), 640),
+    (pg.Shape(16, 16, 6, 3, 32), 100),
+    (pg.Shape(32, 304, 16, 4, 64), 256),
+]
+
+
+@pytest.mark.parametrize("cores", [1, 3])
+@pytest.mark.parametrize("sh, width", LAYERS)
+def test_decoder_attention_computes_without_races(sh, width, cores):
+    w, eps, scale, x = pg.random_decoder_attention(sh, width)
+    rounded = dict(w)
+    for name in ("qkv", "o"):
+        codes, s_w = le.weight_codes(w[name])
+        rounded[name] = ((codes.astype(int) - 128) * np.float64(s_w)[:, None]).T
+    cal = pg.calibrate_decoder_attention(sh, w, eps, scale, x)
+    want = pg.decoder_attention_values(sh, rounded, eps, scale, x)
+    ins, outs, u16 = pg.decoder_attention_io(sh, width)
+    program = pg.decoder_attention(sh, w, eps, scale, cal)
+    qs, par = pg.compile_queues(program, ins, outs, cores, u16, 0x40000)
+    given = x | {t: pg.signed_codes(x[t], cal[t]) for t in "kv" if t in x}
+    engines = list(range(len(qs)))
+    mixed = np.random.default_rng(width).permutation(engines).tolist()
+    error = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(b)
+    for order in (engines, engines[::-1], mixed):
+        m = Joined(qs, par, [given[t] for t, _ in ins], (sh.rows, width), cores, [s for _, s in outs[1:]])  # fmt: skip
+        y, k, v = m.run(order)
+        assert error(y, want["y"]) < 5e-3
+        assert error(k * cal["k"][0], want["k_new"]) < 5e-3
+        assert error(v * cal["v"][0], want["v_new"]) < 5e-3
+
+
+@pytest.mark.parametrize("rows", [16, 128])  # in the scratch window, below it
+def test_fetch_into_memory_that_was_used_before(rows):
+    shape, cal = (rows, 16), (1 / 32768, 0)
+    ins, outs = [("a", [*shape]), ("b", [*shape])], [("y", [*shape])]
+
+    def program(p):
+        marks = p.mem.at, p.mem.scratch
+        a = p.load("a", shape, cal, kind=pg.UNSIGNED)
+        y = p._new(None, *shape, *cal, pg.UNSIGNED, True)  # not freed below
+        half = p.mul(a, a, cal, into=p.own(y))
+        p.store("y", half)
+        p.release(marks)
+        b = p.fetch("b", shape, cal, kind=pg.UNSIGNED)
+        assert b.at == a.at
+        p.recode(b, cal)
+
+    rng = np.random.default_rng(rows)
+    a = rng.uniform(0, 1, shape).astype("f4")
+    b = rng.integers(0, 65536, shape).astype("<u2")
+    qs, par = pg.compile_queues(program, ins, outs, 1, ("b",))
+    engines = list(range(len(qs)))
+    for order in (engines, engines[::-1]):
+        got = Joined(qs, par, [a, b], shape).run(order)
+        assert np.abs(got - np.float64(a) ** 2).max() < 1e-4
