@@ -2781,8 +2781,10 @@
   (slot "tmp" (struct "S") 24 8)
   (store int $"a" %1)
   (block
-    (let %2 int (load int $"a"))
-    (store int $"tmp" %2)
+    (let %2 (ptr void) (bitcast (ptr void) $"tmp"))
+    (let %3 (ptr void) (call (ptr void) &"memset" %2 (const int 0) (const unsigned_long 24)))
+    (let %4 int (load int $"a"))
+    (store int $"tmp" %4)
     (copy 24 %0 $"tmp")
     (return)))
 

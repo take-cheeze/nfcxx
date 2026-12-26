@@ -130,6 +130,12 @@ edit.call("attribute.c", [
    "  } else if (vp->source_corresp.enclosing_routine != NULL &&\n             vp->source_corresp.enclosing_routine->is_constexpr) {\n    /* Give a discretionary error on use within a constexpr routine as this\n", 1],
   ["    vp->cleanup_routine = sym->variant.routine.ptr;\n", "    vp->cleanup_routine = sym->variant.routine.ptr;\n    { extern int nfcxx_cleanup_seen; nfcxx_cleanup_seen = 1; }\n", 1]], patched: true)
 edit.call("macro.c", [
+  # a raw string literal with a suffix (R"(..)"sv) is a tok_ud_literal: its line ends stayed the two characters `\\n` in a macro argument
+  ["      curr_token == tok_string_literal && raw_string_literals_enabled &&\n",
+   "      (curr_token == tok_string_literal ||\n" \
+   "       (curr_token == tok_ud_literal && scan_encoding_prefix(start_of_curr_token) != SCLK_NOT_A_LITERAL)) && raw_string_literals_enabled &&\n", 2],
+  ["                  curr_token == tok_string_literal &&\n                  raw_string_literals_enabled &&\n",
+   "                  (curr_token == tok_string_literal || curr_token == tok_ud_literal) &&\n                  raw_string_literals_enabled &&\n", 1],
   # gcc has __has_cpp_attribute in C too
   ["  if (C_dialect == C_dialect_cplusplus &&\n      define_portable_feature_test_macros) {\n    has_cpp_attribute_symbol",
    "  if ((C_dialect == C_dialect_cplusplus || gcc_mode) &&\n      define_portable_feature_test_macros) {\n    has_cpp_attribute_symbol", 1],
@@ -298,6 +304,35 @@ edit.call("cmd_line.c", [
    "    all_thread_locals_have_wrappers = getenv(\"NFCXX_IR_TLS_WRAPPERS\") != NULL && !C_mode(); /* nfcxx */\n", 1]])
 # ... whose wrapper of a reference returns the address of the object it refers to (as clang's; EDG's: that of the reference)
 edit.call("lower_init.c", [
+  # an initialization in part of what is no whole variable is not zeroed by anything else. An arm of ?:, `b ? A{v} : A{v, w}`: zero the object
+  ["  if (ipdp->indirect_through_variable || is_vla_type(entity_type)) {\n    /* We're partially initializing an aggregate through a pointer,\n",
+   "  if (ipdp->indirect_through_variable || dip->master_entry != NULL || is_vla_type(entity_type)) {\n    /* We're partially initializing an aggregate through a pointer,\n", 1],
+  # ... an element or a member, `A x[2] = {A{v}, A{w}};`: the rest is part of the constant that the whole variable starts with
+  ["                                              &keep_constant,\n                                              options);\ndo_keep_constant:\n",
+   "                                              &keep_constant,\n                                              options);\n" \
+   "        if (dip->is_partially_initialized && variable == NULL && constant_to_keep != NULL && !ipdp->indirect_through_variable) keep_constant = TRUE;\n" \
+   "do_keep_constant:\n", 1],
+  # ... and a null pointer to data member in the rest is -1, not 0
+  ["    (void)recompute_partially_initialized_flag(aggr_const, aggr_type);\n  }  /* if */\n  if (!array_or_vector) {\n    ipdp->not_this_candidate = FALSE;\n",
+   "    (void)recompute_partially_initialized_flag(aggr_const, aggr_type);\n  }  /* if */\n" \
+   "  if (!C_mode() && !dtor_case && !ipdp->indirect_through_variable && aggr_const->kind == (a_constant_repr_kind)ck_aggregate) {\n" \
+   "    extern void fill_out_aggregate_ptr_to_data_member_initialization(a_constant_ptr constant);\n" \
+   "    a_constant_ptr nfcxx_last = aggr_const->variant.aggregate.last_constant;\n" \
+   "    fill_out_aggregate_ptr_to_data_member_initialization(aggr_const);\n" \
+   "    if (aggr_const->variant.aggregate.last_constant != nfcxx_last) *keep_constant = TRUE;\n" \
+   "  }  /* if */\n" \
+   "  if (!array_or_vector) {\n    ipdp->not_this_candidate = FALSE;\n", 1],
+  ["                                     (a_targ_size_t)0,\n                                     insert_location);\n        } else {\n          *keep_constant = TRUE;\n        }  /* if */\n      } else {\n        lower_dynamic_init_aggregate_constant(con_ptr, &ipd,\n",
+   "                                     (a_targ_size_t)0,\n                                     insert_location);\n        } else {\n          *keep_constant = TRUE;\n" \
+   "          if (!C_mode()) {\n            extern void fill_out_aggregate_ptr_to_data_member_initialization(a_constant_ptr constant);\n" \
+   "            fill_out_aggregate_ptr_to_data_member_initialization(con_ptr);\n          }  /* if */\n" \
+   "        }  /* if */\n      } else {\n        lower_dynamic_init_aggregate_constant(con_ptr, &ipd,\n", 1],
+  # zero_automatic_temporary with a statement (lower_il.c below)
+  ["void lower_temp_init(an_expr_node_ptr expr)\n",
+   "void nfcxx_zero_temporary_at(a_variable_ptr temp_var, an_insert_location_ptr insert_location)\n{\n" \
+   "  set_variable_address_taken(temp_var);\n" \
+   "  insert_call_to_zero_entity(temp_var->type, TRUE, var_addr_expr(temp_var), (an_expr_node_ptr)NULL, (a_targ_size_t)0, insert_location);\n" \
+   "  temp_var->init_kind = (an_init_kind)initk_none;\n}\n\nvoid lower_temp_init(an_expr_node_ptr expr)\n", 1],
   ["      wrapper_type = make_pointer_type(type_pointed_to(var->type));\n",
    "      wrapper_type = type_pointed_to(var->type);\n" \
    "      if (getenv(\"NFCXX_IR_TLS_WRAPPERS\") == NULL) wrapper_type = make_pointer_type(wrapper_type); /* nfcxx */\n", 1],
@@ -392,6 +427,21 @@ edit.call("templates.c", [
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
 edit.call("lower_il.c", [
+  ["static void lower_return_statement(a_statement_ptr statement)\n",
+   "void nfcxx_zero_temporary_at(a_variable_ptr temp_var, an_insert_location_ptr insert_location);\n" \
+   "static void lower_return_statement(a_statement_ptr statement)\n", 1],
+  # (before the stores of the members that have an initializer, when only the rest is zero: `return {v};`)
+  ["      an_init_pos_descr ipd;\n      temp_var = NULL;\n      if (rtsp->value_returned_as_parameter) {\n",
+   "      an_init_pos_descr ipd;\n      an_insert_location nfcxx_block_start;\n      temp_var = NULL;\n      if (rtsp->value_returned_as_parameter) {\n", 1],
+  ["      turn_branch_into_block(statement, &insert_location, &return_statement);\n      make_block = FALSE;\n      lower_dynamic_init(dip, &ipd,\n",
+   "      turn_branch_into_block(statement, &insert_location, &return_statement);\n      nfcxx_block_start = insert_location;\n      make_block = FALSE;\n      lower_dynamic_init(dip, &ipd,\n", 1],
+  ["static void fill_out_aggregate_ptr_to_data_member_initialization(\n", "void fill_out_aggregate_ptr_to_data_member_initialization(\n", 1],
+  # `return T();`: a temporary that ends up initialized to zero, or in part, has code for it, as in lower_temp_init. It was returned with what the stack had.
+  ["          add_stmk_init_for_temp_init(temp_var, dip);\n        }  /* if */\n      }  /* if */\n    }  /* if */\n  } else if (!rtsp->value_returned_by_cctor &&\n",
+   "          add_stmk_init_for_temp_init(temp_var, dip);\n        }  /* if */\n" \
+   "        if (temp_var->init_kind == (an_init_kind)initk_zero && !var_has_static_or_thread_storage_duration(temp_var)) {\n" \
+   "          nfcxx_zero_temporary_at(temp_var, &nfcxx_block_start);\n        }  /* if */\n" \
+   "      }  /* if */\n    }  /* if */\n  } else if (!rtsp->value_returned_by_cctor &&\n", 1],
   # __attribute__((cleanup)) with -fno-exceptions (attribute.c below): the regions tell be/nfcxx_ir.c where a path leaves the scope of an object
   ["  lower_top_level_scope(scope, memory_region);\n}  /* lower_function_scope */\n",
    "  { extern int nfcxx_cleanup_seen;\n    a_boolean nfcxx_was = exceptions_enabled;\n    if (nfcxx_cleanup_seen && !C_mode()) exceptions_enabled = TRUE;\n" \
@@ -500,6 +550,10 @@ edit.call("il_def.h", [
    "#define is_cint_kind(fk) ((int)(fk) >= (int)fk_ci_first && (int)(fk) < (int)fk_last)\n" \
    "#define is_extended_flt_kind(fk) (fk != (a_float_kind)fk_last && !is_cint_kind(fk) && \\\n", 1]])
 edit.call("il.c", [
+  # C++26 lets a reference bound to a local variable be constant, but not one bound to a part of what another reference refers to: the constant
+  # `p.s`, of a reference `p`, has p itself as its base. `S &s = p.s;` was the address of the pointer that p is, plus the offset of s.
+  ["  if (constant_is(con, ck_address) && cpp26_mode) {\n",
+   "  if (constant_is(con, ck_address) && cpp26_mode && !address_con_is_unknown_object(con)) {\n", 1],
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{cint}), 1],
   ["  if (float_types[kind] != NULL) {\n", "  if (is_cint_kind(kind)) return integer_type(nfcxx_cint_int(kind));\n  if (float_types[kind] != NULL) {\n", 1],
   ["  if (imaginary_types[kind] != NULL) {\n", "  if (is_cint_kind(kind)) return NULL;\n  if (imaginary_types[kind] != NULL) {\n", 1]], patched: true)
@@ -609,6 +663,31 @@ edit.call("folding.c", [
    "    if (!nfcxx_cint_divide(float_kind, &cx1, &cx2, result->variant.complex_value)) {\n      *err_code = ec_divide_by_zero;\n" \
    "      *err_severity = es_error;\n    }\n    return;\n  }\n#if 0\n  /* This is an oversimplified algorithm that can exhibit dynamic range\n", 1]])
 edit.call("interpret.c", [
+  # (an internal variable numbered in order had no symbol that a mangled name could be made of, and equal ones were not one object)
+  ["static a_constant_ptr make_object_reflection_variable(\n                                              a_type_ptr         obj_type,\n                                              a_constant_ptr     init_cp,\n                                              a_const_char       *name_prefix,\n                                              a_source_position  *pos)\n",
+   "a_variable_ptr nfcxx_object_for_value(a_type_ptr type, a_constant_ptr cp, a_source_position *pos);\n" \
+   "static a_boolean nfcxx_has_reflection(a_type_ptr type)\n{\n  a_field_ptr f;\n  type = skip_typerefs(type);\n" \
+   "  if (is_array_type(type)) return nfcxx_has_reflection(underlying_array_element_type(type));\n" \
+   "  if (is_pointer_type(type) || is_any_reference_type(type)) return nfcxx_has_reflection(type_pointed_to(type));\n" \
+   "  if (is_reflection_type(type)) return TRUE;\n" \
+   "  if (!is_class_struct_union_type(type)) return FALSE;\n" \
+   "  for (f = type->variant.class_struct_union.field_list; f != NULL; f = f->next) {\n" \
+   "    a_type_ptr ft = skip_typerefs(f->type);\n" \
+   "    /* (a class behind a pointer is not looked into: it can be this one) */\n" \
+   "    if (is_pointer_type(ft) || is_any_reference_type(ft)) ft = skip_typerefs(type_pointed_to(ft));\n" \
+   "    else if (nfcxx_has_reflection(ft)) return TRUE;\n" \
+   "    if (is_reflection_type(ft)) return TRUE;\n  }  /* for */\n  return FALSE;\n}\n\n" \
+   "static a_constant_ptr make_object_reflection_variable(\n                                              a_type_ptr         obj_type,\n                                              a_constant_ptr     init_cp,\n                                              a_const_char       *name_prefix,\n                                              a_source_position  *pos)\n", 1],
+  ["  a_variable_ptr      vp = make_variable(obj_type, sc_static, NO_SCOPE_DEPTH);\n  a_constant_ptr      result_cp;\n  a_symbol_ptr        sym;\n  a_symbol_locator    loc;\n\n" \
+   "  add_temporary_to_front_of_variables_list(\n                                    vp, curr_translation_unit->primary_scope);\n  vp->init_kind = initk_static;\n  vp->initializer.constant = init_cp;\n  vp->is_constexpr = TRUE;\n" \
+   "  Small_string<100> name(name_prefix, ++n_object_reflection_variables);\n  clear_locator(&loc, pos);\n  (void)find_symbol(name.as_temp_characters(), name.length(), &loc);\n  sym = make_symbol(sk_variable, &loc);\n  sym->variant.variable.ptr = vp;\n  set_source_corresp(&vp->source_corresp, sym);\n",
+   "  a_variable_ptr      vp;\n  a_constant_ptr      result_cp;\n  a_symbol_ptr        sym;\n  a_symbol_locator    loc;\n\n" \
+   "  set_type_size(obj_type);\n  if (!nfcxx_has_reflection(obj_type)) {\n    vp = nfcxx_object_for_value(obj_type, init_cp, pos);\n    goto have_variable;\n  }  /* if */\n" \
+   "  /* Of reflections, which exist in constant evaluation alone and need not have a mangled name. */\n" \
+   "  vp = make_variable(obj_type, sc_static, NO_SCOPE_DEPTH);\n" \
+   "  add_temporary_to_front_of_variables_list(\n                                    vp, curr_translation_unit->primary_scope);\n  vp->init_kind = initk_static;\n  vp->initializer.constant = init_cp;\n  vp->is_constexpr = TRUE;\n" \
+   "  { Small_string<100> name(name_prefix, ++n_object_reflection_variables);\n    clear_locator(&loc, pos);\n    (void)find_symbol(name.as_temp_characters(), name.length(), &loc);\n  }\n  sym = make_symbol(sk_variable, &loc);\n  sym->variant.variable.ptr = vp;\n  set_source_corresp(&vp->source_corresp, sym);\n" \
+   "have_variable:\n", 1],
   [%(#include "templates.h"\n), %(#include "templates.h"\n#{cint}), 1],
   # constant evaluation: a complex value keeps its parts as nfcxx_cint.h does, an integer is an an_integer_value
   *%w[real imag].flat_map do |x|
@@ -649,6 +728,16 @@ edit.call("interpret.c", [
    "              cx_value(result_storage)->real = cx_value(opnd1_value)->real;\n" \
    "              fp_negate(opnd1_type->variant.float_kind,\n                        &cx_value(opnd1_value)->imag,\n", 1]])
 edit.call("exprutil.c", [
+  # the static objects of std::define_static_string/array/object: one unnamed inline object per value, as a template parameter object is (interpret.c below)
+  ["void make_template_param_object_variable_operand(a_variable_ptr  vp,\n",
+   "a_variable_ptr nfcxx_object_for_value(a_type_ptr type, a_constant_ptr cp, a_source_position *pos)\n{\n" \
+   "  a_constant_handle ch;\n  a_variable_ptr vp;\n  cp->type = type;\n  ch.ptr = cp;\n  vp = template_param_objects->get(ch);\n" \
+   "  if (vp == NULL) {\n    a_symbol_ptr sym = make_template_param_object_sym(pos);\n" \
+   "    vp = make_variable(type, sc_unspecified, DEPTH_OF_FILE_SCOPE);\n    vp->is_template_param_object = TRUE;\n    vp->is_constexpr = TRUE;\n" \
+   "    vp->init_kind = initk_static;\n    vp->initializer.constant = cp;\n    mark_inline_variable(vp, /*is_definition=*/TRUE);\n" \
+   "    set_source_corresp(&vp->source_corresp, sym);\n    template_param_objects->map(ch, vp);\n    sym->variant.variable.ptr = vp;\n  }  /* if */\n" \
+   "  set_instance_required(symbol_for(vp), TRUE, SIR_NONE);\n  return vp;\n}\n\n" \
+   "void make_template_param_object_variable_operand(a_variable_ptr  vp,\n", 1],
   [%(#include "sys_predef.h"\n), %(#include "sys_predef.h"\n#{cint}), 1],
   ["  flt_type_size[(int)fk_last]         = 0;\n",
    "  flt_type_size[(int)fk_last]         = 0;\n  for (int ci = (int)fk_ci_first; ci < (int)fk_last; ++ci) flt_type_size[ci] = nfcxx_cint_size(ci);\n", 1],
@@ -764,6 +853,11 @@ edit.call("lower_il.c", [["#if ABI_CHANGES_FOR_RTTI\n      if (generate_rtti_typ
                           "#if ABI_CHANGES_FOR_RTTI\n      if (rtti_enabled) {\n        /* A pointer to a typeinfo variable is put", 1]], patched: true)
 # std::meta::identifier_of and display_string_of: EDG keeps ö of an identifier as \u00f6; the program is given its UTF-8, as by GCC
 edit.call("interpret.c", [
+  # (the same as is_cpp26_local_address_constant: a reference variable is no base of a constant address)
+  ["                     type->variant.pointer.is_reference &&\n                     is_addressable_auto_var(vp)))) {\n",
+   "                     type->variant.pointer.is_reference && !is_any_reference_type(vp->type) &&\n                     is_addressable_auto_var(vp)))) {\n", 1],
+  ["                 type->variant.pointer.is_reference &&\n                 is_addressable_auto_var(vp))) {\n",
+   "                 type->variant.pointer.is_reference && !is_any_reference_type(vp->type) &&\n                 is_addressable_auto_var(vp))) {\n", 1],
   ["static a_boolean make_reflective_string_view(\n",
    "static a_const_char *nfcxx_ucn_to_utf8(a_const_char *str)\n{\n" \
    "  static char *buf;\n  static size_t cap;\n  size_t n = strlen(str) + 1;\n  char *o;\n" \
@@ -802,6 +896,14 @@ edit.call("interpret.c", [
   ["      conv_integer_value_to_host_large_integer(chars+k, /*is_signed=*/FALSE,\n                                               &char_val, &ovfl);\n      check_assertion(!ovfl);\n      val[k] = (a_const_char)char_val;\n",
    "      conv_integer_value_to_host_large_integer(chars+k, /*is_signed=*/TRUE,\n                                               &char_val, &ovfl);\n      check_assertion(!ovfl);\n      val[k] = (a_const_char)char_val;\n", 1]], patched: true)
 edit.call("expr.c", [
+  # `^^E` of a template parameter is the type it stands for: a template argument is a type, not the alias it was written with (magic_enum's
+  # `type_name<std::decay_t<E>>` was named "decay_t").
+  ["        a_decl_parse_state  dps;\n        init_decl_parse_state(&dps);\n        dps.is_reflected_type = TRUE;\n        type_name_full(&dps);\n",
+   "        a_decl_parse_state  dps;\n" \
+   "        a_boolean           nfcxx_type_param = curr_token == tok_identifier && locator_for_curr_id.specific_symbol != NULL &&\n" \
+   "                                               locator_for_curr_id.specific_symbol->is_template_param;\n" \
+   "        init_decl_parse_state(&dps);\n        dps.is_reflected_type = TRUE;\n        type_name_full(&dps);\n" \
+   "        if (nfcxx_type_param) dps.type = skip_typedefs(dps.type);\n", 1],
   [%(#include "statements.h"\n), %(#include "statements.h"\n#{pretty}), 1],
   # A pointer to member function that is a constant, cast with no object, (void *)(&C::f): GCC gives the address of C::f, virtual or not
   # (libstdc++'s time_get::get compares with it).

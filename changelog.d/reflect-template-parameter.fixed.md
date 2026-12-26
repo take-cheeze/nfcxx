@@ -1,0 +1,1 @@
+- `^^E` of a template parameter `E` reflects the type, not the alias the template argument was written with (magic_enum).

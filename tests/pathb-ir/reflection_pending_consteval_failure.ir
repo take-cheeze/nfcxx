@@ -68,7 +68,7 @@
 (global "tmp.5" (struct "_ZN9__gnu_cxx17__normal_iteratorIPKU10__metainfoSt4spanIS1_Lm18446744073709551615EEEE") 8 8 (static) (init (zero 0 8)))
 (global "tmp.6" (struct "_ZN9__gnu_cxx17__normal_iteratorIPKU10__metainfoSt4spanIS1_Lm18446744073709551615EEEE") 8 8 (static) (init (zero 0 8)))
 (global "tmp.7" (ptr void) 8 8 (static) (init (zero 0 8)))
-(global "__ce_const_array_1" (const (array 2 (const (ptr void)))) 0 1 (static) (init
+(global "__ce_const_array_1" (const (array 2 (const (ptr void)))) 16 8 (static) (init
     (scalar 0 (ptr void) (null (ptr void)))
     (scalar 8 (ptr void) (null (ptr void)))))
 (global "__ce_members_2" (const (array 3 (const (ptr void)))) 0 1 (static) (init

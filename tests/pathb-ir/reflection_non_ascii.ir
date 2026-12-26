@@ -56,12 +56,6 @@
 (global "tmp.1" (ptr (const char)) 8 8 (static) (init (zero 0 8)))
 (global "tmp.2" (ptr (const char)) 8 8 (static) (init (zero 0 8)))
 (global "tmp.3" char 1 1 (static) (init (zero 0 1)))
-(global "__ce_const_string_1" (const (array 5 (const char))) 0 1 (static) (init
-    (scalar 0 char (const char 84))
-    (scalar 1 char (const char 86))
-    (scalar 2 char (const char -61))
-    (scalar 3 char (const char -123))
-    (scalar 4 char (const char 0))))
 (global "__tzname" (array 2 (ptr char)) 16 8 (extern))
 (global "__daylight" int 4 4 (extern))
 (global "__timezone" long 8 8 (extern))
@@ -385,6 +379,12 @@
     (scalar 1856 int (const int 0))
     (scalar 1920 int (const int 0))
     (scalar 1984 int (const int 0))))
+(global "_ZTAXtlA5_KcLc84ELc86ELcn61ELcn123ELc0EEE" (const (array 5 (const char))) 5 1 (weak) (init
+    (scalar 0 char (const char 84))
+    (scalar 1 char (const char 86))
+    (scalar 2 char (const char -61))
+    (scalar 3 char (const char -123))
+    (scalar 4 char (const char 0))))
 (global "_ZZSt10__sv_checkmmPKcEs" (const (array 49 (const char))) 49 1 (weak) (init
     (bytes 0 49 @"const.54")))
 (global "_ZZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1EPKcmRKS3_Es" (const (array 50 (const char))) 50 1 (weak) (init
@@ -2429,7 +2429,7 @@
   (slot "tmp.3" (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE") 16 8)
   (slot "tmp.4" (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE") 16 8)
   (slot "tmp.5" (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE") 16 8)
-  (eval (call void &"_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1EPKc" $"tmp" @"__ce_const_string_1"))
+  (eval (call void &"_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1EPKc" $"tmp" @"_ZTAXtlA5_KcLc84ELc86ELcn61ELcn123ELc0EEE"))
   (copy 16 $"tmp.1" $"tmp")
   (eval (call void &"_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1EPKc" $"tmp.2" @"const.70"))
   (copy 16 $"tmp.3" $"tmp.2")
