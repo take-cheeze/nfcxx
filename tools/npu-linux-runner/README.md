@@ -7,8 +7,9 @@ through wine, patch it into an OpenVINO-exported NPU blob, and run the blob on t
 
 1. OpenVINO exports an FP16 add model as an NPU blob (the base carrier).
 2. `npubuild.exe` (built from `npubuild.c` with mingw) compiles, assembles and links the kernel with
-   the MoviTools DLLs under wine, using the same compiler flags, target and linker script as the pinned
-   build. `hazards.py` inserts the NOPs the assembler's write-port check requires.
+   the MoviTools DLLs under wine, using the target, linker script and compiler flags of the pinned
+   build, plus `-fnative-half-type`: without it the compiler silently computes vectors of `__fp16` as
+   int16. Kernels without `__fp16` compile to the same code. `hazards.py` inserts the NOPs the assembler's write-port check requires.
 3. The carrier's `shave.text` section is replaced with the kernel's text.
 4. The patched blob is imported into OpenVINO on the NPU, run once, and checked.
 
@@ -69,6 +70,28 @@ Measured on takecheeze-h8, three runs with the kernel order swapped, 64 passes e
 Both kernels pass the word-for-word check. The vector form is about 4–5% faster per pass for this
 integer kernel. That is one simple kernel, not npu-render's blend or composition code, so it does not
 show what a rewrite would gain there.
+
+## An fp16 kernel: RoiAlign
+
+`examples/roialign.c` averages 7x7 bins of 2x2 samples from an fp16 map. The host computes positions and weights
+(`examples/roialign.py`), and the kernel sums 16 weighted vectors a bin. The carrier starts a kernel twice, the second time
+with pointers into the middle of the buffers; the kernel uses that to share the boxes between the two SHAVEs of a tile.
+
+```sh
+python3 examples/roialign.py --movi-root ~/movitools/MVC_DEPEND --wine-host host --side 128 --boxes 330
+python3 examples/roialign.py --host-only     # the packed table against the definition, without NPU or MoviTools
+```
+
+Measured on takecheeze-h8, error 0.0006 (root mean square, relative to a float64 reference):
+
+| boxes, map, channels | 1 SHAVE | 2 SHAVEs | one inference with 2 |
+| --- | --- | --- | --- |
+| 330, 128x128, 8 | 1.27 ms | 0.73 ms | 1.80 ms |
+| 100, 64x64, 32 | 1.96 ms | 0.95 ms | 2.46 ms |
+
+Scaled up to 256 channels, that is 23 ms and 8 ms of kernel time. The driver's own RoiAlign takes 3379 ms and 871 ms, and
+onnxruntime on the CPU 26 to 29 ms and 3 to 6 ms. So the driver's kernel is what is slow, but for work that starts and ends
+on the host the CPU stays the better place.
 
 ## Larger kernels: growing the code window
 
