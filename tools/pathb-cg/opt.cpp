@@ -2317,6 +2317,7 @@ static bool ivsr(Fn &f, const Options &opt) {
     }
     any = true;
     count_uses(f);
+    place(f);   // (the loops around ask where the new values are made)
   }
   return any;
 }
