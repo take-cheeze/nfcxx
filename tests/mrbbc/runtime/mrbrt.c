@@ -12678,7 +12678,7 @@ static inline uint32_t *hash_codes(const MHash *h) {
 #endif
 static inline uint64_t ident_code(const MV *v) {
 #if MRBBC_VALUE == 16
-  return mix64((uint64_t)v->i * 31 + (uint64_t)v->tag);
+  return mix64((tag_only(v->tag) ? 0 : (uint64_t)v->i) * 31 + (uint64_t)v->tag);
 #else
   return mix64((uint64_t)v->w);
 #endif

@@ -710,7 +710,9 @@ static inline __attribute__((always_inline)) int kind_tag(int kind) { return (un
 static inline int tag_of(const MV *v) { return v->tag; }
 static inline int64_t int_of(const MV *v) { return v->i; }
 static inline void *ptr_of(const MV *v) { return (void *)(intptr_t)v->i; }
-static inline int same_value(const MV *a, const MV *b) { return a->tag == b->tag && a->i == b->i; }
+/* nil, true and false are their tag: the compiled code leaves the other word as it was */
+static inline int tag_only(int tag) { return tag == MRBBC_NIL || tag == MRBBC_TRUE || tag == MRBBC_FALSE; }
+static inline int same_value(const MV *a, const MV *b) { return a->tag == b->tag && (a->i == b->i || tag_only(a->tag)); }
 static inline MV make_value(int tag, int64_t i) {
   MV v;
   v.tag = (uint8_t)tag;

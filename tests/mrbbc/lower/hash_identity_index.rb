@@ -19,4 +19,7 @@ hii_late = {}
 hii_out << hii_late["s7"]
 hii_late.compare_by_identity
 hii_out << hii_late["s" + 7.to_s] << hii_late.size << hii_late[hii_late.keys[8]]
+hii_flags = {}.compare_by_identity
+30.times { |i| hii_flags[i] = i; hii_flags[nil] = i; hii_flags[i > 3] = i; hii_flags[i < 40] = -i }
+hii_out << hii_flags.size << hii_flags[nil] << hii_flags[true] << hii_flags[false]
 hii_out
