@@ -134,7 +134,9 @@ def parse_forms(text)
       i += 1
     elsif c == 41
       raise BadIR, "unbalanced ')' in IR" if open.empty?
-      done = cur.pop(cur.length - open.pop)
+      # (Not pop(n): CRuby's result shares CUR's buffer, so the next item would copy all of it, for each form of a module.)
+      start = open.pop
+      done = cur.slice!(start, cur.length - start)
       if done.length == 2 && (done[1].is_a?(Array) || done[1].is_a?(String))
         if done[0] == 'ptr'
           done = pointers[done[1].object_id] ||= done

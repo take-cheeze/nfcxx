@@ -357,4 +357,12 @@ route "two sources, general route" env NFCXX_TEST_UNKNOWN=1 $nfcxx "$tmp/g.cpp"
 route "--backend=pathb" $nfcxx --backend=pathb
 route "--freestanding" $nfcxx --backend=pathb --freestanding
 
+# The reader's memory under plain ruby, which is what runs the checker where the driver has no compiled helpers: a list taken off the end
+# of the open items must not share their buffer (it took over 6 GB for a module of 25 MB).
+{ echo '(ir-module "many" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))'
+  seq 1 30000 | sed 's/.*/(data "d&" (const) (align 4) (bytes 1 2 3 4 5 6 7 8))/'; } >"$tmp/many.ir"
+(ulimit -v 1500000; ruby scripts/pathb-borrowck.rb "$tmp/many.ir") >"$tmp/many.out" 2>&1 || true   # (it has no function: refused)
+if grep -q '^refused: no functions to analyze' "$tmp/many.out"
+then ok "a module of many forms is read in little memory by ruby"; else bad "the reader's memory"; tail -2 "$tmp/many.out" | cut -c1-200; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi
