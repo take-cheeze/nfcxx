@@ -245,6 +245,7 @@ struct Options {
   bool vec = false, assoc = false;   // -V, -F: vectorize loops, also sums of floats
   bool avx = false;              // -Y: with vectors of 32 bytes (AVX2)
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
+  bool optsize = false;          // -z: optimize for code size
   uint8_t arch = 0;              // Arch
   bool apple = false;            // arm64_apple and amd64_apple: Mach-O; on arm64, Apple's calling convention
   bool plain = false;            // (with apple, for tools/pathb-jit: no line numbers, and thread-local data without descriptors, whose address stays a constant)
@@ -260,6 +261,22 @@ struct Options {
   uint8_t ptr() const { return words() ? W : L; }   // the class of an address
   int guard = 0;                 // -G: a guard word above the objects of 1 the functions with one, 2 all
 };
+
+// Speed vs code-size profitability decision shared by optimization passes.
+// speed_gain: estimated uops/cycles saved per execution; size_delta: estimated
+// net .text bytes added (<= 0 means code shrinks or stays the same).
+struct PassCost {
+  int speed_gain;
+  int size_delta;
+  int depth;
+};
+inline bool profitable(const Options &opt, PassCost c) {
+  if (c.size_delta <= 0) return c.speed_gain >= 0;
+  int weight = c.depth <= 0 ? 1 : c.depth == 1 ? 8 : c.depth == 2 ? 64 : 256;
+  int benefit = c.speed_gain * weight;
+  if (opt.optsize || opt.code16) return c.depth > 0 && benefit >= c.size_delta * 4;
+  return benefit * 4 >= c.size_delta;
+}
 
 struct Module {
   std::vector<std::string> syms;

@@ -1230,7 +1230,7 @@ struct Opt {
   }
 
   // Divisions by a constant: a multiplication by its inverse (Hacker's Delight, 10).
-  void divisions() {
+  void divisions(const Options &opt) {
     for (int32_t bi : f.order) {
       std::vector<Ins> out;
       Blk &b = f.blk[bi];
@@ -1240,7 +1240,7 @@ struct Opt {
       if (!any) continue;
       for (Ins &i : b.ins) {
         loc = i.loc;
-        if (!(i.op >= Div && i.op <= Urem) || isfp(i.cls) || !f.isnum(i.b) || !divide(i, out)) out.push_back(i);
+        if (!(i.op >= Div && i.op <= Urem) || isfp(i.cls) || !f.isnum(i.b) || !divide(i, out, opt, b.depth)) out.push_back(i);
       }
       b.ins = std::move(out);
       for (size_t k = 0; k < b.ins.size(); k++)
@@ -1268,12 +1268,16 @@ struct Opt {
     out.back().sign = sign;
     return r;
   }
-  bool divide(const Ins &i, std::vector<Ins> &out) {
+  bool divide(const Ins &i, std::vector<Ins> &out, const Options &opt, int depth) {
     bool w = i.cls == W, sg = i.op == Div || i.op == Rem, rem = i.op == Rem || i.op == Urem;
     int n = w ? 32 : 64, sh;
     int64_t d = trunc(f.num(i.b), i.cls);
     uint64_t ud = w ? (uint32_t)d : (uint64_t)d;
     if (ud < 2 || (sg && d < 2)) return false;   // (0, 1, -1 and negative divisors)
+    // Non-power-of-two magic multiply adds ~18 B vs idiv (~3 B) while saving ~20 cycles.
+    if (!(sg && pow2(d, &sh)) && !(!sg && pow2((int64_t)ud, &sh))) {
+      if (!profitable(opt, {20, 18, depth})) return false;
+    }
     Ref x = i.a, q;
     Ref qto = rem ? 0 : i.to;
     if (sg && pow2(d, &sh)) {
@@ -2659,13 +2663,13 @@ static bool ivsr(Fn &f, const Options &opt) {
       Ref end = 0;
       if (bound < 0 && f.isnum(bound)) {
         int64_t N = f.num(bound);
-        if (N >= 0 && N <= INT32_MAX) {
+        if (N >= 0 && N <= INT32_MAX && profitable(opt, {3, 4, f.blk[h].depth})) {
           end = f.newtmp(L);
           Ins e;
           e.op = Add; e.cls = L; e.to = end; e.a = g.base; e.b = f.number(N * g.sc);
           f.blk[pre].ins.push_back(e);
         }
-      } else if (bound > 0 && f.tmp[bound].cls == W && opt.arch != R64) {
+      } else if (bound > 0 && f.tmp[bound].cls == W && opt.arch != R64 && profitable(opt, {3, 20, f.blk[h].depth})) {
         Ref pos = f.newtmp(W), nc = f.newtmp(W), n64 = f.newtmp(L);
         Ins c0, s0, ex0, ad0;
         c0.op = Cmp; c0.cls = W; c0.acls = W; c0.cc = CcG; c0.to = pos; c0.a = bound; c0.b = f.number(0);
@@ -2804,7 +2808,7 @@ void optimize(Module &m, Fn &f) {
   }
   {
     Opt o(f, opt.ptr(), &m);
-    if (!opt.csky) o.divisions();   // (which has an instruction for them and none for the high half of a product)
+    if (!opt.csky) o.divisions(opt);   // (which has an instruction for them and none for the high half of a product)
     o.rep.resize(f.tmp.size(), 0);
     o.sink();
     o.gvn();
@@ -2838,12 +2842,16 @@ void optimize(Module &m, Fn &f) {
     place(f);
   }
   bool vec = false;
-  for (auto pass : {vectorize, straight})
-    if (pass(f, opt)) {
-      repair(f);
-      place(f);
-      vec = true;
-    }
+  if (profitable(opt, {16, 120, 1}) && vectorize(f, opt)) {
+    repair(f);
+    place(f);
+    vec = true;
+  }
+  if (straight(f, opt)) {
+    repair(f);
+    place(f);
+    vec = true;
+  }
   if (vec) {
     Opt o(f, opt.ptr(), &m);
     o.gvn();
