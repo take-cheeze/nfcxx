@@ -17,7 +17,10 @@ fi
 cat "$out"/cu/cu/*/*.groups/*.ptx > "$out/all.ptx"
 frames=$(awk '/\.entry/ { match($0, /k_[a-z_]*/); k = substr($0, RSTART, RLENGTH) } /\.local/ && k ~ /^k_by_/ { print k }' "$out/all.ptx" | sort -u | xargs)
 n=$(grep -c '\.entry' "$out/all.ptx")
-if [ "$n" = 23 ] && [ -z "$frames" ]; then echo "structs in registers: ok"; else echo "FAIL structs in registers: $n kernels, a frame in: $frames"; fail=1; fi
+if [ "$n" = 26 ] && [ -z "$frames" ]; then echo "structs in registers: ok"; else echo "FAIL structs in registers: $n kernels, a frame in: $frames"; fail=1; fi
+# by_steps tests no low bit of its counter: the one mask left is of the loop's trip count (it is unrolled twice)
+masks=$(awk '/\.entry/ { p = index($0, "k_by_steps") > 0 } p' "$out/all.ptx" | grep -c 'and\.b32')
+if [ "$masks" -le 1 ]; then echo "low bits of a counter: ok"; else echo "FAIL low bits of a counter: $masks masks"; fail=1; fi
 # Every register that is read is written somewhere in its kernel (ptxas gives an undefined one any value, silently)
 undef=$(awk '
   /\.entry/ { split("", def); split("", use); k = $0 }

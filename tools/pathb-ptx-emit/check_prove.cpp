@@ -161,20 +161,156 @@ class Prover {
     }
   }
 
+  // ---- low bits
+  //
+  // What is known of a register's low bits: its value is v modulo 2^n, at each of its definitions (n = 0: nothing, 64: the
+  // value itself). A loop's counter that starts at 0 and goes by 16 is 0 modulo 16, where its interval is unknown. The
+  // values of a register's definitions are joined to the bits they agree in, so the fixpoint only ever loses bits.
+  struct Low {
+    int n = -1;  // -1: no value yet
+    unsigned long long v = 0;
+  };
+  static Low low(int n, unsigned long long v) { return Low{n, n >= 64 ? v : n <= 0 ? 0 : v & ((1ULL << n) - 1)}; }
+  static int trailing_zeros(const Low &a) { return a.v == 0 ? a.n : std::min(a.n, __builtin_ctzll(a.v)); }
+
+  template <class Get>
+  static Low eval_low(const Insn &in, const Get &get) {
+    const std::vector<std::string> &p = in.parts;
+    const std::string &base = p[0];
+    const bool wide = p.size() == 3 && p[1] == "wide";
+    const int src = type_bits(p.back()), bits = base == "cvt" && p.size() == 3 ? type_bits(p[1]) : wide ? 2 * src : src;
+    if (bits == 0 || src == 0 || bits > 64 || in.ops.size() < 2) return low(0, 0);
+    std::vector<Low> a;
+    for (size_t k = 1; k < in.ops.size(); k++) {
+      a.push_back(get(in.ops[k]));
+      if (a.back().n < 0) return Low{};
+    }
+    const Low none = low(0, 0);
+    // a result in a 32-bit register: its low 32 bits are what is known at most. The operands of a wide instruction and of a
+    // cvt are read as SRC bits
+    auto fit = [&](int n, unsigned long long v) { return low(std::min(n, bits), v); };
+    auto sum = [&](const Low &x, const Low &y) { return low(std::min(x.n, y.n), x.v + y.v); };
+    auto product = [&](Low x, Low y) {
+      x = low(std::min(x.n, src), x.v), y = low(std::min(y.n, src), y.v);
+      // (x + i 2^m) (y + j 2^n) = x y + x j 2^n + y i 2^m + i j 2^(m + n)
+      return low(std::min({trailing_zeros(x) + y.n, trailing_zeros(y) + x.n, 64}), x.v * y.v);
+    };
+    if (base == "mov" && p.size() == 2 && a.size() == 1) return fit(a[0].n, a[0].v);
+    if (base == "cvt" && p.size() == 3 && a.size() == 1) return fit(std::min(a[0].n, src), a[0].v);
+    if (base == "add" && p.size() == 2 && a.size() == 2) return fit(sum(a[0], a[1]).n, a[0].v + a[1].v);
+    if (base == "sub" && p.size() == 2 && a.size() == 2) return fit(std::min(a[0].n, a[1].n), a[0].v - a[1].v);
+    if ((base == "mul" || base == "mad") && p.size() == 3 && (wide || p[1] == "lo") && a.size() == (base == "mul" ? 2u : 3u)) {
+      Low r = product(a[0], a[1]);
+      if (base == "mad") r = sum(r, a[2]);
+      return fit(r.n, r.v);
+    }
+    if ((base == "shl" || base == "shr") && p.size() == 2 && a.size() == 2 && a[1].n >= 32 && a[1].v < static_cast<unsigned>(bits)) {
+      const int k = static_cast<int>(a[1].v), n = std::min(a[0].n, bits);
+      return base == "shl" ? fit(std::min(n + k, 64), a[0].v << k) : fit(std::max(n - k, 0), low(n, a[0].v).v >> k);
+    }
+    if ((base == "and" || base == "or" || base == "xor") && p.size() == 2 && a.size() == 2) {
+      int n = 0;
+      unsigned long long v = 0;
+      for (; n < bits; n++) {
+        const bool kx = n < a[0].n, ky = n < a[1].n;
+        const unsigned long long x = a[0].v >> n & 1, y = a[1].v >> n & 1;
+        unsigned long long b = 0;
+        if (kx && ky) b = base == "and" ? x & y : base == "or" ? x | y : x ^ y;
+        else if (base == "and" && ((kx && !x) || (ky && !y))) b = 0;
+        else if (base == "or" && ((kx && x) || (ky && y))) b = 1;
+        else break;
+        v |= b << n;
+      }
+      return low(n, v);
+    }
+    if ((base == "selp" && p.size() == 2 && a.size() == 3) || ((base == "min" || base == "max") && p.size() == 2 && a.size() == 2))
+      return fit(join(a[0], a[1]).n, a[0].v);
+    return none;
+  }
+  static Low join(const Low &a, const Low &b) {
+    if (a.n < 0) return b;
+    if (b.n < 0) return a;
+    const unsigned long long d = a.v ^ b.v;
+    return low(std::min({a.n, b.n, d == 0 ? 64 : __builtin_ctzll(d)}), a.v);
+  }
+  Low low_operand(const std::string &t, const std::vector<Low> &val) const {
+    i64 v = 0;
+    if (parse_imm(t, v)) return low(64, static_cast<unsigned long long>(v));
+    auto it = is_reg(t) ? reg_id_.find(t) : reg_id_.end();
+    return it == reg_id_.end() ? low(0, 0) : val[it->second];
+  }
+  std::vector<Low> low_fixpoint() const {
+    const size_t n = reg_name_.size();
+    std::vector<Low> val(n);
+    std::vector<size_t> work;
+    std::vector<char> queued(insns_.size(), 0);
+    for (size_t r = 0; r < n; r++) {
+      bool plain = false;   // as in fixpoint()
+      for (size_t k : defs_[r]) plain = plain || !insns_[k].guarded;
+      if (opaque_[r] || !plain) val[r] = low(0, 0);
+      else
+        for (size_t k : defs_[r]) {
+          work.push_back(k);
+          queued[k] = 1;
+        }
+    }
+    std::reverse(work.begin(), work.end());
+    while (!work.empty()) {
+      const size_t k = work.back();
+      work.pop_back();
+      queued[k] = 0;
+      Low &cur = val[dest_[k]];
+      if (cur.n == 0) continue;
+      const Low nv = join(cur, eval_low(insns_[k], [&](const std::string &t) { return low_operand(t, val); }));
+      if (nv.n == cur.n) continue;  // a join only loses bits: with as many of them it is the same
+      cur = nv;
+      for (size_t u : users_[dest_[k]])
+        if (!queued[u] && dest_[u] >= 0) {
+          queued[u] = 1;
+          work.push_back(u);
+        }
+    }
+    for (Low &v : val)
+      if (v.n < 0) v = low(0, 0);
+    return val;
+  }
+
   // fold_ranges: an integer instruction whose result the intervals show is one value c at each of its register's
   // definitions becomes mov c. llama.cpp's mul_mat_vec_q divides tid by 2 as a signed int (the emitter's shr.s32 t, x, 31;
   // shr.u32; add; shr.s32 sequence); tid is non-negative, so the sign's shift is 0 and ptxas folds the rest away (nvcc
-  // divides unsigned there).
+  // divides unsigned there). So does one whose result the low bits of its operands give: `j >> 1 & 1` of a j that goes by 16.
   void fold() {
     parse();
     const std::vector<Rng> r0 = fixpoint(spec0_);
+    const std::vector<Low> l0 = low_fixpoint();
     static const std::unordered_set<std::string> ops = {"add", "sub", "mul", "mad", "shl", "shr", "and", "or",
                                                        "xor", "rem", "div", "min", "max", "selp", "cvt"};
-    for (const Insn &in : insns_) {
+    // the low bits in the order of the text: between two labels a register holds what its last definition gave it (the
+    // copies of an unrolled loop's body write the same registers: j + 2 in one, j + 4 in the next)
+    std::unordered_map<int, Low> now;
+    size_t from = 0;
+    for (size_t k = 0; k < insns_.size(); k++) {
+      const Insn &in = insns_[k];
+      for (; from < in.line; from++)
+        if (!all_[from]->empty() && all_[from]->back() == ':') now.clear();
+      Low lo;
+      if (dest_[k] >= 0) {
+        const auto held = [&](int r) { auto it = now.find(r); return it == now.end() ? l0[r] : it->second; };
+        lo = opaque_[dest_[k]] ? low(0, 0) : eval_low(in, [&](const std::string &t) {
+          auto it = is_reg(t) ? reg_id_.find(t) : reg_id_.end();
+          return it == reg_id_.end() ? low_operand(t, l0) : held(it->second);
+        });
+        now[dest_[k]] = in.guarded ? join(held(dest_[k]), lo) : lo;
+      }
       if (in.guarded || in.line < npro_ || in.ops.empty() || !is_reg(in.ops[0]) || !ops.count(in.parts[0])) continue;
       const int r = reg_id_.at(in.ops[0]);
-      const Rng v = r0[r];
-      if (v.st != 1 || v.lo != v.hi) continue;
+      Rng v = r0[r];
+      if (v.st != 1 || v.lo != v.hi) {
+        const int width = in.parts[0] == "cvt" ? (in.parts.size() == 3 ? type_bits(in.parts[1]) : 0) : type_bits(in.parts.back());
+        const unsigned long long c = low(32, lo.v).v;
+        if (width != 32 || in.parts[1] == "wide" || lo.n < 32 || c > static_cast<unsigned long long>(kLimit32)) continue;
+        v = range(static_cast<i64>(c), static_cast<i64>(c));
+      }
       int bits = in.parts[0] == "cvt" ? (in.parts.size() == 3 ? type_bits(in.parts[1]) : 0) : type_bits(in.parts.back());
       if (in.parts.size() >= 2 && in.parts[1] == "wide") bits *= 2;
       if (bits == 0) continue;
