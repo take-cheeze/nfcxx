@@ -10,7 +10,7 @@ int16_t a[64] at MATMUL_A_BASE. The rest is in CSRs (NAME_ is the kernel's name)
                    a copy (below) got a bus error
     NAME_cycles    how long the kernel ran the last time
     NAME_result    what the kernel returned, if it returns something
-    NAME_arg_N     the scalar argument N
+    NAME_arg_N     the scalar argument N; it can only be written
     NAME_ev_*      LiteX's event registers: the event `done` is raised when status leaves 0, and is the interrupt NAME
 
 With add_kernel(..., dma=True) the kernel also copies by itself, as a master of the SoC's bus, so that the CPU need not. For
@@ -39,6 +39,13 @@ before and after go on while the kernel runs. The CPU has no access to the kerne
     NAME_dma_wait      0: load while the run before may go on, 1: not before it is finished, 2: nor before its output is stored
 A run begins when it is loaded, the one before is finished and the output of the one before that is stored. So what a run loads or writes
 has to be somewhere else than what the run before it uses, or dma_wait not 0.
+With dma="sdram" too, the copier can write the registers of the runs itself, from a list in main_ram, so that the CPU does not read that
+from the SDRAM while the copies go on (each of its reads holds them up for about 10 cycles):
+    NAME_list_base     where the list begins, in words of 32 bits: for each run pairs of a register's address, as the CPU has it, and its
+                       value, that of NAME_start among them, and last a pair of -1 and how many pairs the next run has, 0 after the last
+    NAME_list_pairs    how many pairs the first run has; writing it begins the list
+The copier reads a run's pairs when the run before has begun, and writes them where the CPU's writes go, in the cycles between those.
+NAME_status stays 0 until the list's last run is stored.
 A CPU with a data cache does not see what a store changed until it flushes that cache (`flush_cpu_dcache()`).
 """
 import os
@@ -227,12 +234,14 @@ class VerylKernel(LiteXModule):
             self.result = CSRStatus(len(result), description="What the kernel returned.")
             wires["o_o_result"] = result
         for scalar in scalars:
-            csr = CSRStorage(ports[scalar][2], name=f"arg_{scalar.removeprefix('i_')}", description="An argument.")
+            # An argument. Not CSRStorage: reading them back costs hundreds of LUTs where there are many.
+            csr = CSR(ports[scalar][2], name=f"arg_{scalar.removeprefix('i_')}")
             setattr(self, csr.name, csr)
-            wires[f"i_{scalar}"] = csr.storage
+            wires[f"i_{scalar}"] = written = Signal(ports[scalar][2])
+            self.sync += If(csr.re, written.eq(csr.r))
             if overlap: # what the run has while the CPU writes the next one's
-                wires[f"i_{scalar}"] = taken = Signal.like(csr.storage)
-                self.sync += If(go, taken.eq(csr.storage))
+                wires[f"i_{scalar}"] = taken = Signal.like(written)
+                self.sync += If(go, taken.eq(written))
         self.rams = {}
         bases, loads, stores, mores, strides, places = [], [], [], [], [], []
         for m in memories:
@@ -381,12 +390,34 @@ class VerylKernel(LiteXModule):
             pending, loaded_all, busy, ran, to_store = Signal(), Signal(), Signal(), Signal(), Signal() # `ran`: the kernel is through, but busy
             failed, any_run, active, told, was_active, store_done, load_done, bus_failed = [Signal() for _ in range(8)]
             failure = Signal(2)
+            # The registers of the runs can come from a list in the SDRAM, which the copier reads when the last run it wrote has begun.
+            list_at, list_pairs, listed, list_go = Signal(30), Signal(12), Signal(), Signal()
+            list_second, list_adr, listing = Signal(), Signal(16), Signal()
+            if port is not None:
+                # list_base: where a list of register writes begins in the SDRAM, in words: pairs of an address and a value for each run,
+                # its `start` among them, and last a pair of -1 and how many pairs the next run has, 0 after the last.
+                # list_pairs: how many pairs the first run has. Writing it begins the list.
+                self.list_base, self.list_pairs = CSR(30, name="list_base"), CSR(12, name="list_pairs")
+                # A write for the registers: it is taken before the next one is read, as the CPU's bridge has no two cycles in a row.
+                self.write_valid, self.write_adr, self.write_dat, self.write_ready = Signal(), Signal(14), Signal(32), Signal()
+                self.comb += list_go.eq((list_pairs != 0) & ~listed & ~pending)
+                self.sync += [
+                    If(self.list_base.re, list_at.eq(self.list_base.r)),
+                    If(self.list_pairs.re, list_pairs.eq(self.list_pairs.r)),
+                    If(go, listed.eq(0)),
+                    If(self.write_ready, self.write_valid.eq(0)),
+                    If(listing & loaded,
+                        list_second.eq(~list_second),
+                        If(~list_second, list_adr.eq(loaded_word)).Elif(list_adr[0], list_pairs.eq(loaded_word))
+                        .Else(self.write_valid.eq(1), self.write_adr.eq(list_adr[2:]), self.write_dat.eq(loaded_word)),
+                    ),
+                ]
             free = (~busy & ((waits != 2) | ~to_store)) | (waits == 0)
             self.ready = CSRStatus(description="The registers may be written for the next run.")
             self.comb += [
                 self.ready.status.eq(~pending),
                 go.eq(loaded_all & ~busy),
-                active.eq(pending | busy | to_store),
+                active.eq(pending | busy | to_store | listed | (list_pairs != 0)),
                 self.status.status.eq(Mux(active, 0, Mux(failure != 0, failure, any_run))),
                 self.ev.done.trigger.eq(was_active & ~active),
             ]
@@ -406,15 +437,14 @@ class VerylKernel(LiteXModule):
                 If(store_done, to_store.eq(0)),
                 If(bus_failed, failure.eq(3)),
             ]
-            fsm.act("IDLE",
-                If(pending & ~loaded_all & free,
-                    NextValue(turn, 0),
-                    NextState("LOAD-NEXT"),
-                ).Elif(to_store,
-                    NextValue(turn, count),
-                    NextState("STORE-NEXT"),
-                ),
-            )
+            next_copy = If(pending & ~loaded_all & free, NextValue(turn, 0), NextState("LOAD-NEXT"))
+            if port is not None:
+                next_copy = next_copy.Elif(list_go,
+                    NextValue(turn, count), NextValue(address, list_at), NextValue(blocks, 0), NextValue(left, list_pairs << 3),
+                    NextValue(listed, 1), NextValue(list_second, 0),
+                    NextState("LIST"),
+                )
+            fsm.act("IDLE", next_copy.Elif(to_store, NextValue(turn, count), NextState("STORE-NEXT")))
         else:
             fsm.act("IDLE",
                 If(self.start.re & self.start.storage,
@@ -529,6 +559,15 @@ class VerylKernel(LiteXModule):
                     ),
                 ]
         fsm.act("LOAD", copying.eq(1), step("LOAD-NEXT"))
+        if overlap and port is not None:
+            fsm.act("LIST", copying.eq(1), listing.eq(1),
+                If(asked, *advance()),
+                If(waiting == 0,
+                    If(left == 0, NextValue(list_at, address), NextState("LISTED")).Elif(~inside, bus_failed.eq(1), NextValue(list_pairs, 0), NextValue(listed, 0), NextState("IDLE")),
+                ),
+            )
+        if overlap and port is not None:
+            fsm.act("LISTED", If(pending, NextState("IDLE"))) # the run's `start` has to be in its list
         fsm.act("STORE", copying.eq(1), storing.eq(1), step("STORED" if overlap else "STORE-NEXT"))
         if overlap:
             fsm.act("STORED", store_done.eq(1), NextState("IDLE"))
@@ -562,6 +601,19 @@ def add_kernel(soc, veryl, build_dir="build/kernels", dma=False, strided=(), win
         port = soc.sdram.crossbar.get_port()
     kernel = VerylKernel(soc.platform, veryl, build_dir, dma, port, region, strided, window, overlap)
     soc.add_module(name=kernel.kernel, module=kernel)
+    if hasattr(kernel, "write_valid"): # the copier's register writes go where the CPU's do, in the cycles between those
+        add_csr_bridge = soc.add_csr_bridge
+        def with_writes(*args, **kwargs): # LiteX makes the CPU's bridge when the SoC is complete
+            add_csr_bridge(*args, **kwargs)
+            (key, cpu), = soc.csr.masters.items()
+            both = type(cpu).like(cpu)
+            soc.comb += [
+                kernel.write_ready.eq(kernel.write_valid & ~(cpu.re | cpu.we)), cpu.dat_r.eq(both.dat_r),
+                If(kernel.write_ready, both.adr.eq(kernel.write_adr), both.dat_w.eq(kernel.write_dat), both.we.eq(1))
+                .Else(both.adr.eq(cpu.adr), both.dat_w.eq(cpu.dat_w), both.we.eq(cpu.we), both.re.eq(cpu.re)),
+            ]
+            soc.csr.masters[key] = both
+        soc.add_csr_bridge = with_writes
     if dma and port is None:
         soc.bus.add_master(name=f"{kernel.kernel}_dma", master=kernel.dma_bus)
     if soc.irq.enabled:

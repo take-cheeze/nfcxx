@@ -409,18 +409,20 @@ layers.each_with_index do |l, i|
 
   atoms, columns = 1, l.kw
   pixels = 8 / l.c if image
+  slide = kernels == 4 && l.depthwise && !l.max && !l.other && l.kw == 3 && l.kh == 3 # driver.h's
   if image then atoms, columns = (l.kw + pixels - 1) / pixels, 1
+  elsif slide then columns = 1
   elsif !l.depthwise then atoms = (l.c + 7) / 8
   end
   steps = (l.other ? 2 : l.kh) * columns * atoms
-  wide = kernels == 4 && !image && steps > 1 # driver.h's
+  wide = kernels == 4 && steps > 1 # driver.h's
   at_once = wide ? 8 : kernels
   rounded = (l.k + at_once - 1) / at_once * at_once
   top, left_, bottom, right = l.pads
   # in the order of driver.h's Layer
   numbers = [l.w, l.h, l.c, l.k, l.kw, l.kh, l.sx, l.sy, left_, right, top, bottom, l.pad, 0, bias_shift, shift]
   from = l.from.map { |f| f ? numbers_of[f] : 0 }
-  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
+  text << "    {{#{(numbers + [relu, image, l.depthwise, l.max, !l.other.nil?, one]).join(', ')}}, #{weight_file.bytesize}, #{operand_file.bytesize}, #{from[0]}, #{from[1] || 0}, #{places[i]}}, // #{l.name.gsub(/[^\w.\/ ]/, '_')}\n"
   bytes = []
   (0...rounded).step(8) do |group|
     atoms.times do |a|
@@ -431,9 +433,9 @@ layers.each_with_index do |l, i|
           (0...(kernels == 4 ? (wide ? 8 : in_group * 2) : in_group)).each do |n|
             slot = group + n
             8.times do |b| # driver.h's weight_at
-              k = wide && l.depthwise ? group + b : kernels != 4 || wide ? slot : n % 8 < 4 ? group + n / 8 * 4 + n % 8 : -1
+              k = kernels != 4 || wide ? slot : n % 8 < 4 ? group + n / 8 * 4 + n % 8 : -1
               next bytes << 0 if k < 0
-              column, channel, there = if wide && l.depthwise then [s, 0, slot == group]
+              column, channel, there = if wide && l.depthwise then [slide ? 2 - b : s, 0, b < (slide ? 3 : 1)]
                                        elsif l.depthwise then [s, 0, b == k % 8]
                                        elsif image then [l.kw - 1 - a * pixels - (7 - b) / l.c, l.c - 1 - (7 - b) % l.c, (7 - b) / l.c < pixels]
                                        else [s, a * 8 + b, a * 8 + b < l.c]

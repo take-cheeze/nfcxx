@@ -5,7 +5,8 @@
 #   scripts/pathb-c-split.rb [--jobs=N] [--chunk-bytes=N] [--cc="CC FLAGS"] [--big-bytes=N] [--big-cc="CC FLAGS"] [--resume] FILE.ir DIR
 #
 # DIR (made if missing; it must be empty) gets cNNNN.c, each holding a run of functions of about --chunk-bytes of IR (2 MB)
-# and the declarations they need, and data.c, which defines the cells and tables that the files share. A function of
+# and the declarations they need, and data.c, which defines the cells and tables that the files share (dataNNNN.c, of about four
+# times --chunk-bytes each, when they are more). A function of
 # --big-bytes of IR or more (1 MB) has a file of its own, bigNNNN.c: an optimizer's time and memory grow faster than its size.
 # With --cc each file is compiled by that command (`-c FILE.c -o FILE.o` added), a bigNNNN.c by --big-cc when given, --jobs
 # at a time (the number of processors; fewer while the functions being written would need more memory than the machine has free,
@@ -13,7 +14,7 @@
 # objects that a run of the same IR and options left in DIR when it stopped, and does the rest.
 #
 # The files are the --stream C: the same function bodies. What is static there and used across files is a hidden symbol here:
-#   cells (the inline caches) and tables  defined once, in data.c
+#   cells (the inline caches) and tables  defined once, in data.c or dataNNNN.c
 #   strings                               a literal in each file that uses one (the linker merges equal ones)
 #
 # Exit status: as pathb-c-emit.rb's (3: refused, 1: an error or a failed compile).
@@ -59,11 +60,24 @@ class CSplit < CEmit
      *bodies].join("\n") + "\n"
   end
 
-  def data_file
-    text = @defs.join("\n")
+  # The definitions as runs of about size bytes, one file each: [first, count]. One run at least.
+  def data_runs(size)
+    runs = [[0, 0]]
+    bytes = 0
+    @defs.each_with_index do |d, i|
+      runs << [i, 0] and bytes = 0 if bytes.positive? && bytes + d.bytesize > size
+      bytes += d.bytesize
+      runs.last[1] += 1
+    end
+    runs
+  end
+
+  # The file of the definitions first...first + count, after what they name (each its own extern declaration, which has its type).
+  def data_file(first, count)
+    text = @defs[first, count].join("\n")
     used = {}
-    text.scan(/\bd_\w+/) { |n| used[n] = true }
-    [@head, *used.keys.filter_map { |n| @macros[n] }, *@externs.values, "", text].join("\n") + "\n"
+    text.scan(/\b[dg]_\w+/) { |n| used[n] = true }
+    [@head, *used.keys.filter_map { |n| @macros[n] }, *used.keys.filter_map { |n| @externs[n] }, "", text].join("\n") + "\n"
   end
 
   private
@@ -148,7 +162,8 @@ def split_main(argv)
   # the files, the ones that take longest first: [name, functions]
   big, rest = fns.partition { |_, length| length >= opts["big-bytes"].to_i }
   files = big.sort_by { |_, length| -length }.each_with_index.map { |f, i| [format("big%04d", i), [f]] }
-  files << ["data", nil]
+  data = emit.data_runs(4 * opts["chunk-bytes"].to_i)
+  data.each_with_index { |(first, count), i| files << [data.length == 1 ? "data" : format("data%04d", i), [:data, first, count]] }
   size = 0
   rest.slice_when do |a, b|
     size += a[1]
@@ -159,7 +174,7 @@ def split_main(argv)
   Process.respond_to?(:warmup) ? Process.warmup : GC.start
   running = {}
   budget = free_memory * 8 / 10 / BYTES_PER_IR
-  weight = files.to_h { |name, run| [name, run ? run.sum { |_, length| length } : 0] }
+  weight = files.to_h { |name, run| [name, run[0] == :data ? 0 : run.sum { |_, length| length }] }
   failed = nil
   queue = files.reject { |name, _| resume && opts["cc"] && File.exist?(File.join(dir, "#{name}.o")) }
   until (queue.empty? || failed) && running.empty?
@@ -199,7 +214,9 @@ end
 
 # Writes one file and compiles it; the exit status.
 def split_file(emit, path, base, run, cc)
-  if run
+  if run[0] == :data
+    File.binwrite(base + ".c", emit.data_file(run[1], run[2]))
+  else
     bodies = File.open(path, "rb") do |file|
       run.flat_map do |at, length|
         file.seek(at)
@@ -207,8 +224,6 @@ def split_file(emit, path, base, run, cc)
       end
     end
     File.binwrite(base + ".c", emit.file(bodies))
-  else
-    File.binwrite(base + ".c", emit.data_file)
   end
   return 0 if cc.nil?
   # (the object appears whole, or a --resume would keep a half of one)

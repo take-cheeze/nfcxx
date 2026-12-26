@@ -37,12 +37,27 @@ products a cycle, not 8 times as many, or with `wide` 8.
 
 With `KERNELS` 4, `wide` computes the sums of all 8 kernels of a group at once: 64 products a cycle, not 32, with 32 more multipliers. A row
 of the weights' memory then has 64 bytes, 8 channels of each of the 8 kernels, and half as many rows: the same block RAMs. With `depthwise`
-it is 8 products a cycle, not 4, the first kernel's 8 multipliers, and the 8 weights are a row's first bytes. Without `wide` the second half
-of a row is not used.
+it is 8 products a cycle, not 4: the first multiplier of each kernel takes the kernel's own channel of the atom, and its weight is the first
+of the kernel's 8 bytes. Without `wide` the second half of a row is not used.
 
 Only the sums are there 8 times. Rounding, bias, multiplier and the output's memory stay for 4: the last four kernels' sums go through them a step
 behind the first four's, while the next sums begin. So a sum has to take two steps or more; `driver.h` does without `wide` for kernels of 1x1 with
-8 channels or less or depthwise, and for images. A run takes one cycle more.
+8 channels or less or depthwise. A run takes one cycle more.
+
+### A row of a depthwise kernel a step
+
+A depthwise layer read 9 atoms for an output of a 3x3 kernel, one a cycle, and used 8 of the 64 multipliers: 2.6 of the 7.2 million cycles
+that the module computed in for MobileNetV2. The memory has one atom a cycle, but with a stride of 1 two of a kernel row's three were read for
+the output before. So with `slide` (its value is the stride along a line; `wide`, `depthwise` and a kernel of 3x3) a step is for a row of the
+kernel: the module goes along the columns of the input, for each through the kernel's 3 rows, and keeps the atoms of the last 6 steps in registers.
+The second and third multiplier of each kernel take the kernel's channel of 3 and 6 steps before, the same line one and two columns to the
+left, so their weights are the second and third byte of the kernel's 8, the last column first. Nothing else is new: `kw` and `sx` are 1 and
+`ow` counts columns of the input, (outputs of a line - 1) * stride + 3, and the output's address goes on only behind a column in which a
+kernel ends. The sum of another column (the first two of a line, and those between two kernels with a stride) is stored where the next one
+goes, which overwrites it. A line of w outputs takes 3 * (w + 2) steps with a stride of 1 and not 9 * w, and 3 * (2 * w + 1) with 2.
+
+`driver.h` takes it for every depthwise convolution or average of 3x3 (`Layer::slide`). The sums of the 8 kernels no longer choose between
+one product and 8: without `slide` the weights of the other two multipliers are 0 as those behind them.
 
 (Before the rows were wider, `wide` was for weights of 4 bits, two kernels' in a byte. It was as quick as this is with 8 bits, and cost accuracy:
 below.)
@@ -53,7 +68,8 @@ below.)
 
     steps = kernels / KERNELS (8 with wide) * output width * output height * kernel width * kernel height * ceil(channels / 8)
 
-(kernels rounded up to a multiple of `KERNELS`). With channels and kernels that fill the lanes that is products / (8 * KERNELS),
+(kernels rounded up to a multiple of `KERNELS`; with `slide` the columns of the input that it goes along take the place of output width *
+kernel width). With channels and kernels that fill the lanes that is products / (8 * KERNELS),
 the least there can be, plus 13. A 16x16x16 layer with 16 3x3 kernels and "same" padding is 73,741 cycles with 1 kernel at a
 time and 36,877 with 2. Padding costs the same as input. The random layers, which seldom fill the lanes, get 5.2 products a
 cycle of 8, 9.4 of 16 and 17.9 of 32. Filling the memories and reading them is not in this.
@@ -112,8 +128,10 @@ weight is used once. A plain C++ convolution on the SoC's CPU takes 12,564,000 c
 | 8 kernels of 8 bits a step, rows of 64 bytes of weights | 16,388 | 3,036 | 8,608 | 40 | 8 | 64 | |
 
 The MHz are nextpnr's estimate, which leaves the multipliers out. The memories hold 8 KiB of input, 8 KiB of weights for each kernel at a time, 64
-kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time every block RAM is in use, and only since the output has 4 KiB
-and the SoC's own RAM 4 instead of 8.
+kernels' bias and multiplier and 8 KiB of output. With 4 kernels at a time the output had 4 KiB and the SoC's own RAM 4 instead of 8 for these
+rows; the 6 block RAMs that the lite CPU and the weights' 32-bit pieces left are now 8 KiB more of input, 16 in all, and 4 more of output
+(below), so every block RAM is in use again: nextpnr counts 14,941 LUT4, 3,030 ALU and 9,054 flip-flops with them, and 15,000, 3,032 and 9,042
+before. `slide` is 635 LUT4 and 581 flip-flops more: 15,583, 3,062 and 9,639.
 
 ## Copying while it computes
 
@@ -130,6 +148,69 @@ Halves make more runs and copy more lines twice. So `plan()` estimates the time 
 
 and takes the least. A layer that needs one run, or few, can be a little slower than before, by what the longer estimate and the wait at its
 end cost: the fully connected one above. The first run of a layer always waits until the layer before is stored, which may be its input.
+
+### Where the module waits
+
+Of MobileNetV2's 10.6 million cycles with 4 kernels at a time the module computed in 7.2. Counters in the copier (in simulation, not kept) said
+what it waited for in the other 3.3: for a load in 2.9 of them, for a store in 0.3, for the CPU in 0.1. A word took 1.14 cycles to load and
+1.37 to store. Three things were behind the loads:
+
+- A line of the input of a layer of 1x1 with many channels (56x56x144, 7x7x960) filled the 8 KiB, or more than half. Then there is no second
+  half to load the next strip into while this one is computed.
+- Where neither the weights nor the input fit at once, the input is loaded again for each part of the kernels: 40 times for 7x7x320 to 1280.
+- `plan()` took the fewest runs that the memories allow. What the first run loads and the last one stores has no computing beside it, so
+  with few runs much of a layer is not overlapped: ResNet-8 was slower with larger memories.
+
+So with 4 kernels at a time the input's memory has 16 KiB and the output's 8 (`run.sh`), and `plan()` has a run's times in its estimate: a
+run takes the longer of its computing and of the copies beside it, the first load and the last store are alone, a word costs 9/8 of a cycle to
+load and 11/8 to store (9/8 since the copier reads the runs' registers, below), and it halves the lines of a strip while that makes the estimate less. Where a layer's weights stay in the module only
+a strip's first run loads the input, which the estimate has as well. In simulation, MobileNetV2:
+
+| | Cycles |
+| --- | --- |
+| 8 kernels a step for the first layer too | 10,607,896 |
+| 16 KiB of input | 9,800,378 |
+| and 8 KiB of output | 9,592,882 |
+| and the new estimate | 9,166,755 |
+
+Twice the operands' memory changed nothing.
+
+### The CPU's reads of the SDRAM
+
+A word took 1.14 cycles to load and 1.37 to store because of the CPU. It read the registers of each run from a list in the SDRAM, two words
+a register, while the copier was at it, and LiteDRAM lets a waiting read in after 32 writes at most: the SDRAM turns around, reads a word
+of another row and turns back, about 10 cycles in which the copier's requests wait. Counters in the copier's store (in simulation, not kept),
+for an image of MobileNetV2: 1,724,194 words in 2,249,958 cycles, with 47,566 such waits of 484,554 cycles together. (With the list in the
+SoC's own RAM ResNet-8 took 276,607 cycles and not 287,763, but only a small network's fits there. Half as many words, with the register in a
+byte of each, were slower: the lite CPU shifts a bit a cycle, and reads a byte from the SDRAM as it does a word.)
+
+So the copier reads the list itself (`list_base` and `list_pairs` in `scripts/veryl_litex.py`): when a run has begun it reads the pairs of
+address and value of the next one in one go, a word a cycle, and writes them to the registers over the CSR bus, in the cycles in which the
+CPU does not; the write of `start` is one of them, and the last pair says how many the run after has. The CPU writes where a layer's list
+begins and waits for the status. The same store then took 1,853,341 cycles, 1.07 a word.
+
+A first version, with a FIFO for the writes and the arguments' registers readable as they were, had 16,008 LUT4, 3,144 ALU and 85 RAM16, and
+nextpnr found no placement for it. Now the arguments' registers can only be written, as the copier's, a write waits in one register (the CPU's
+bridge is never at the registers in two cycles in a row), and where the next run's pairs begin is what the copier's address was left at:
+15,521 LUT4, 3,060 ALU and 9,737 flip-flops, 62 LUT4 less than before it and 98 flip-flops more.
+
+Two smaller things in `plan()` and `prepare()` with it:
+
+- A layer of 1x1 from 960 channels at 7x7 has neither its input nor its weights in the module at once, and needs the whole of the weights'
+  memory for 32 kernels. With `weights_wait` a run that loads weights waits for the module, so it needs no half of that memory, and the
+  runs behind it in that part of the kernels load their input beside the one before: the input is loaded 5 times and not 10.
+- All kernels of a pooling or a sum have the same weights (`Layer::pool`). Only the first part's are loaded, and every part uses them: the
+  average at the end of MobileNetV2 loaded 125,440 words of ones.
+
+In simulation, MobileNetV2:
+
+| | Cycles |
+| --- | --- |
+| with `slide` | 8,278,296 |
+| `weights_wait` | 8,167,716 |
+| the copier reads the list | 7,755,078 |
+| a pooling's weights once | 7,624,926 |
+| a register and not a FIFO for the writes | 7,603,529 |
 
 
 An image has 1 to 4 channels a pixel, so that most of an atom of 8 would be empty. With `Layer::image` the input is the plain bytes
@@ -164,7 +245,7 @@ nothing else is said. Two things were in the way:
 
 All outputs were what the host computed. 2 kernels at a time have not been on the board at 63 MHz.
 
-### The lite CPU and 54 MHz with 4 kernels at a time
+### The lite CPU and the clock with 4 kernels at a time
 
 With `wide` the SoC could seldom be placed: of 8 seeds, 2. The chip has 24 blocks for multipliers, and one holds 2 MULT18X18 or 4 MULT9X9, not
 both kinds. The 64 MULT9X9 need 16 blocks. The 12 MULT18X18 (8 of the module, 4 of the CPU) fit into 6, but nextpnr puts them where the wires are
@@ -180,14 +261,21 @@ data cache, so 6 block RAMs are free again. Two things came with it:
 - The CPU's own longest path, from the address it adds to the next fetch, is 15 to 18 ns, and so are the SDRAM controller's, by the placement.
   The analyser's figures for all builds with this CPU, in MHz:
 
-  | Asked for | 4 bits, two kernels in a byte | 8 kernels of 8 bits a step |
-  | --- | --- | --- |
-  | 63 | 62.3, 62.0, 66.2; one seed not routed in 45 minutes | |
-  | 60 | 68.0, 65.5, 69.5 | 56.9, 56.9, 57.8 |
-  | 54 | | 54.2, 63.3 |
+  | Asked for | 4 bits, two kernels in a byte | 8 kernels of 8 bits a step | and 16 KiB of input, 8 of output | and `slide` | and the list read by the copier |
+  | --- | --- | --- | --- | --- | --- |
+  | 63 | 62.3, 62.0, 66.2; one seed not routed in 45 minutes | | | | |
+  | 60 | 68.0, 65.5, 69.5 | 56.9, 56.9, 57.8 | 62.3, 62.2, 62.7, 60.9 | 63.0, 62.8 | 60.0, 61.6, 58.6, 61.7 (seeds 1 to 4) |
+  | 57 | | | | | 59.8, 55.0 (seeds 1 and 2) |
+  | 54 | | 54.2, 63.3 | 65.9, 61.6 | | |
 
-  nextpnr's own estimate does not help to choose: it was 53.8 for the build of 69.5 and 61.7 for one of 56.9. So `run.sh` asks for 54 MHz with 4
-  kernels at a time (`CLOCK=N` for another). LiteDRAM's `cmd_buffer_buffered` gave 61.9 and 58.2 for 60.
+  The longest path of the last column is the SDRAM controller's in all of them, from a bank's open row through the choice of the next command
+  back to that bank's queue, and how long it is depends on the placement more than on what was asked for: nextpnr does not get to 60 by its
+  own count in any of them (54.8 to 57.5). So `run.sh` asks for 60 and for seed 2 with 4 kernels at a time, which has 61.6, and another
+  version of the SoC wants the analyser's word on its seeds again.
+
+  nextpnr's own estimate does not help to choose: it was 53.8 for the build of 69.5 and 61.7 for one of 56.9. So `run.sh` asked for 54 MHz with 4
+  kernels at a time. With the larger memories (the last column; "Where the module waits") all four seeds reached 60, which it asks for now
+  (`CLOCK=N` for another); why they place better is not known. LiteDRAM's `cmd_buffer_buffered` gave 61.9 and 58.2 for 60.
 
 The copier's requests to the SDRAM's port also go through a buffer now (`stream.Buffer`), as the path from LiteDRAM's grant through `ready` back
 into the copier was 17.5 ns in one placement.
@@ -204,7 +292,13 @@ On the board, all as the host computed:
 - with 8 kernels of 8 bits a step, two of the builds for 60 MHz, which the analyser has at 57: the layers and the test of the SDRAM on both,
   ResNet-8 200 images 20 times on both, MobileNetV2 8 images 25 times on one and 50,000 images of digits on the other; the two for 54 MHz:
   the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times on one, 50,000 images of digits and MobileNetV2 8 images 25 times
-  on the other.
+  on the other;
+- with 16 KiB of input and 8 of output, the two builds for 54 MHz: the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times and
+  MobileNetV2 8 images 25 times on one, 50,000 images of digits and MobileNetV2 8 images 25 times on the other; the two for 60 MHz: the same;
+- with `slide`, two builds for 60 MHz: the same;
+- with the list read by the copier, seeds 2 and 4 for 60 MHz: the same. (Two builds of the version with the FIFO, which the analyser has at
+  59.7 and 57.5: the layers and the test of the SDRAM on both, ResNet-8 200 images 20 times and MobileNetV2 8 images 25 times on one, 50,000
+  images of digits on the other.)
 
 `run.sh` has Yosys leave out the wide multiplexers (`-nowidelut`): with them it makes shifts by a variable shallower and several times as large,
 7165 LUT4 for the module and not 4548, and one version could not be placed at all.
@@ -318,11 +412,14 @@ It copies 6.6 million words of 32 bits, at most one a cycle, in 6382 runs. What 
 | the SDRAM's clock for 63 MHz, a cycle more for each read | 16,769,523 |
 | 8 depthwise kernels a step | 14,535,067 |
 | 8 kernels a step wherever a sum has 2 steps or more | 10,920,395 |
+| for the first layer too; 16 KiB of input and 8 of output; an estimate with the runs' times in it ("Where the module waits") | 9,169,620 |
+| a row of a depthwise kernel of 3x3 a step (`slide`) | 8,253,549 |
+| the copier reads the runs' registers, and what is with it ("The CPU's reads of the SDRAM") | 7,596,090 |
 
-The last is 202 ms at the 54 MHz that `run.sh` asks for with 4 kernels at a time. Of its cycles the layers of 1x1 take about 6 million, the
-depthwise ones 3.2 million, which the 8 bytes a cycle of the input's memory limit, and the first layer 0.8 million. ResNet-8 takes 299,356
-cycles, 5.5 ms, and the digit network 14,313, 0.27 ms. At 60 MHz, where two builds passed everything on the board but the analyser sees 57,
-MobileNetV2 is 182 ms.
+The last is 127 ms at the 60 MHz that `run.sh` asks for with 4 kernels at a time. Before `slide` the module computed in 7.2 million cycles,
+of which the depthwise layers were 2.6; they are 1.1 now, 5.7 in all, and what most of them wait for is the copying of their input and
+output: the network has 3.8 million words to load and 1.7 to store, of which the last layer's weights are 0.32. 64 products in every cycle
+would be 4.7 million. ResNet-8 takes 263,254 cycles, 4.4 ms, and the digit network 10,684, 0.18 ms.
 
 The test images are 2825 of Imagenette's, ten easy classes of ImageNet, so this is no accuracy on ImageNet:
 
@@ -355,7 +452,7 @@ onnxruntime's optimizations change how some layers round, for int8 by 19 of the 
 
 - Of the convolution: dilation, Winograd, compressed weights, image input, deconvolution, batches, int16 and fp16, the input
   convertor (offset and scale). The driver does not split a layer's width or its channels: as many lines of the input as the kernel is high
-  have to fit into 8 KiB, and one kernel into the weights.
+  have to fit into the input's memory, and one kernel into the weights.
 - Of the post-processing: bias or multiplier for each element, PReLU, tables, element-wise operations but the sum, the output's
   offset and scale.
 - Pooling of the minimum, and averages that leave the padding out; normalization (CDP), reshaping (Rubik), the bridge DMA, the register interface (CSB) with its two sets of registers,

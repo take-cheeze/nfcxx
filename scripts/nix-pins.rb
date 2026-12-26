@@ -4,6 +4,7 @@
 # nix/pins.json: the sources that the Nix package (nix/package.nix) fetches, each with its revision and the hash of its files. They are the
 # submodules' own revisions and setup-pathb.sh's SoftFloat; EDG without its tests (docs/notes/nix-package.md).
 #   ruby scripts/nix-pins.rb           rewrite it, after a submodule moved (its checkout has to be there)
+#   ruby scripts/nix-pins.rb --remind  say so when 3rd/edg is checked out at another revision than nix/pins.json has (setup-edg.sh, setup-pathb.sh)
 #   ruby scripts/nix-pins.rb --check   fail when a revision is another one, or a hash, for the sources that are checked out
 require "digest"
 require "json"
@@ -75,6 +76,14 @@ end
 def submodule_rev(path) = git(ROOT, "ls-files", "-s", path)[/\A160000 (\h{40})/, 1] || abort("nix-pins: no submodule #{path}")
 def submodule_url(path) = git(ROOT, "config", "-f", ".gitmodules", "submodule.#{path}.url").strip
 
+if ARGV == ["--remind"]
+  edg = "#{ROOT}/3rd/edg"
+  head = File.exist?("#{edg}/.git") ? Open3.capture2("git", "-C", edg, "rev-parse", "HEAD", err: File::NULL)[0].strip : ""
+  pinned = File.file?(PINS) ? JSON.parse(File.read(PINS)).dig("edg", "rev") : head
+  warn "note: 3rd/edg is at #{head[0, 9]} and nix/pins.json at #{pinned[0, 9]}; for a commit: git add 3rd/edg && ruby scripts/nix-pins.rb" unless ["", pinned].include?(head)
+  exit
+end
+
 softfloat = File.read("#{ROOT}/scripts/setup-pathb.sh").scan(/sf_commit=(\h{40})/).flatten.uniq
 abort "nix-pins: setup-pathb.sh has #{softfloat.size} SoftFloat revisions" unless softfloat.size == 1
 want = {
@@ -83,7 +92,7 @@ want = {
 }
 checkouts = { "edg" => "3rd/edg", "softfloat" => "build/softfloat-native" }
 check = ARGV.delete("--check")
-abort "usage: ruby scripts/nix-pins.rb [--check]" unless ARGV.empty?
+abort "usage: ruby scripts/nix-pins.rb [--check|--remind]" unless ARGV.empty?
 pins = File.file?(PINS) ? JSON.parse(File.read(PINS)) : {}
 bad = false
 want.each do |name, pin|

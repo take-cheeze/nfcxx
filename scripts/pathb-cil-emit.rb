@@ -446,13 +446,20 @@ def py_int(v)
   end
 end
 
+# The single nearest to the double v, as a double. The front end prints FLT_MAX as 3.4028235E38, a double just above it, which rounds to
+# FLT_MAX (to an infinity only from 2**128 - 2**103); CRuby's pack("e") makes an infinity of any double above FLT_MAX.
+def to_float32(v)
+  return v if v.nan? || v.abs <= 3.4028234663852886e+38 || v.abs >= 3.4028235677973366e+38
+  v < 0 ? -3.4028234663852886e+38 : 3.4028234663852886e+38
+end
+
 # The bytes of a double (struct.pack('<d')) and of a single (struct.pack('<f'); an overflow is an OverflowError).
 def pack_double(v)
   [v].pack('E').unpack('C*')
 end
 
 def pack_single(v)
-  r = [v].pack('e')
+  r = [to_float32(v)].pack('e')
   raise PyError, 'OverflowError: float too large to pack with f format' if v.finite? && !r.unpack('e')[0].finite?
   r.unpack('C*')
 end
