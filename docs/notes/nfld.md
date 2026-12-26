@@ -87,7 +87,7 @@ word stored at once), so threads are not what nfld lacks first. The inputs are m
 scripts/nfcxx-mrbbc.rb), which took a quarter off the time, and `Linker#put32` and `put64` are one store each (WORD_STORE in
 docs/notes/mrbbc-pathb.md), which took a third off what was left. Of the time now, somewhat less than half is applying
 relocations, 95% of which are debug information's `R_X86_64_64` and `R_X86_64_32`, and a fifth is the kernel's, mostly for the output.
-The speed was measured without `--build-id`, whose hash reads the whole output once more.
+The table is without `--build-id`, whose hash reads the whole output once more: 0.05 s for the large program.
 
 ## Next
 
