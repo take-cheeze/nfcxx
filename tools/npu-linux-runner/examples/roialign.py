@@ -22,6 +22,7 @@ MAGIC, BINS, TAPS, LANES = 0x3A7C5D21, 7, 4, 32
 
 def axis(low, high, side):
     """Positions and weights [7, 4] of a box's bins along one axis: 2 samples a bin, 2 neighbours a sample."""
+    high = max(high, low + 1)  # ONNX: a box has at least one pixel
     p = low + (np.arange(2 * BINS) + 0.5) * (high - low) / (2 * BINS)
     outside = (p < -1) | (p > side)
     p = np.clip(p, 0, side - 1)
@@ -60,6 +61,7 @@ def reference(image, boxes):
     side = image.shape[0]
     out = np.zeros((len(boxes), BINS, BINS, image.shape[2]))
     for b, (x0, y0, x1, y1) in enumerate(boxes.astype(float)):
+        x1, y1 = max(x1, x0 + 1), max(y1, y0 + 1)  # at least one pixel
         for i in range(2 * BINS):
             y = y0 + (i + 0.5) * (y1 - y0) / (2 * BINS)
             for j in range(2 * BINS):
@@ -94,7 +96,7 @@ def main():
     r = np.random.default_rng(0)
     image = r.normal(size=(a.side, a.side, channels)).astype(np.float16).astype(float)
     corner = r.uniform(-3, a.side * 0.75, (a.boxes, 2))  # some boxes leave the map
-    boxes = np.concatenate([corner, corner + r.uniform(2, a.side * 0.3, (a.boxes, 2))], 1)
+    boxes = np.concatenate([corner, corner + r.uniform(0, a.side * 0.3, (a.boxes, 2))], 1)
     packed = pack(image, boxes)
     want = reference(image, boxes)
     error = relative_error(unpack_and_run(packed, a.side, a.boxes, channels), want)

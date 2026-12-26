@@ -122,11 +122,17 @@ host. So the samples should have few and many boxes, short and long texts.
 
 | 5 or 6 inputs, onnxruntime in a process of its own | with the NPU | onnxruntime | |
 |---|---:|---:|---|
-| Mask R-CNN, 512 x 512 | 212 ms | 572 ms | all 16 boxes above 0.5 found, scores within 0.008 |
-| Mask R-CNN, quantized file | 157 ms | 301 ms | all 15 found, scores within 0.083 |
+| Mask R-CNN, 512 x 512 | 159 ms | 582 ms | all 16 boxes above 0.5 found, scores within 0.008 |
+| Mask R-CNN, quantized file | 115 ms | 308 ms | all 15 found, scores within 0.083 |
 | Piper, en_US-lessac-low | 59 ms | 48 ms | error 0.004 |
 
-The host's part of Mask R-CNN is RoiAlign, mostly. Piper gains nothing: its text encoder shifts tables by the length of the
+RoiAlign runs in C on the host (`roialign.c`, built with `cc` on first use into `~/.cache/npu-zenpu`): 9 ms for the eight of
+Mask R-CNN, where onnxruntime takes 52, which makes the model 40 to 60 ms faster. Without a compiler, with `NPU_HOST_C=0`, or for
+what the C code does not do (maximum, or a number of samples that follows the box), onnxruntime does it. The NPU is no place for
+it: 100 boxes take the driver's kernel 871 ms, and one of ours in its place 71, as the map is too large for the memory on the
+chip and the driver runs all RoiAligns on one SHAVE queue.
+
+Piper gains nothing: its text encoder shifts tables by the length of the
 text, which `pad.py` refuses, and its NPU part takes 42 ms after work on the host, not the 24 ms of repeated runs.
 
 ### Operators
