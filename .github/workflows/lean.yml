@@ -85,5 +85,5 @@ jobs:
             curl -sSfL -o "$ORT_INCLUDE/onnxruntime_$f.h" "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.29.0/include/onnxruntime/core/session/onnxruntime_$f.h"
           done
           python3 -m venv "$RUNNER_TEMP/vision"
-          "$RUNNER_TEMP/vision/bin/pip" install -q onnx==1.24.0 onnxruntime==1.29.0 opencv-python-headless
+          "$RUNNER_TEMP/vision/bin/pip" install -q onnx==1.24.0 onnxruntime==1.29.0 opencv-python-headless==5.1.0.95
           PATH="$RUNNER_TEMP/vision/bin:$PATH" bash tests/lean-pathb/vision/run.sh
