@@ -8185,6 +8185,7 @@ class LocalLifetime
   end
 
   FORM_LENGTHS = {'join'=>[1], 'function-exit'=>[1], 'drop-live'=>[2], 'drop-state'=>[2], 'drop-state-if-live'=>[2], 'drop-vacant'=>[2, 3], 'variant-is'=>[3], 'drop-maybe'=>[2], 'unreachable'=>[1], 'trap'=>[1], 'barrier'=>[1], 'fence'=>[1], 'decl'=>[3], 'scope-end'=>[2],
+                  'block-end'=>[2],
                   'let'=>[4], 'set'=>[3, 4], 'store'=>[4], 'return'=>[1,2],
                   'condition'=>[2], 'eval'=>[2], 'nonnull'=>[2], 'bounds'=>[3], 'rref-arg'=>[2], 'loan-end'=>[2], 'zero-fill'=>[3], 'copy'=>[4, 5], 'move'=>[3, 4], 'readonly'=>[2]}.freeze
 
@@ -8389,7 +8390,7 @@ class LocalLifetime
         key = s.is_a?(IRSym) ? pointer_key(s.name, 0, 8) : 'value:' + s
         state[key] = state[key].select { |v| v == 'external' || v == 'unknown' } if state[key]
       end
-    when 'join', 'unreachable', 'trap', 'barrier', 'fence', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
+    when 'join', 'unreachable', 'trap', 'barrier', 'fence', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer', 'block-end'
       # Locations are preserved in input; diagnostics currently identify functions and slots. The exception states of
       # the tables mode are read when the CFG is built (eh_tables_setup).
     when 'assign-whole'
@@ -11787,16 +11788,22 @@ class HeapUse
   GONE = ['freed or null', nil].freeze
   USED = ['used', nil].freeze
   MAX_DEPTH = 60
+  MAX_FLOW = 400 # the forms of a function that `flow` looks at, at most
 
-  attr_reader :errors, :engaged
+  attr_reader :errors, :engaged, :functions, :scope_errors
 
   # ENGAGED: the offset of the flag in a std::optional<T>, by T as a name spells it (engaged_flags).
-  def initialize(functions, engaged = {})
+  # FORMS: the module, with the functions of the library that are not walked, but whose bodies `flow` reads.
+  def initialize(functions, engaged = {}, forms = [])
     @functions = {}
     @engaged = engaged
     functions.each { |f| @functions[bname(f[1])] = f if f[1].is_a?(IRStr) }
+    @bodies = {}
+    forms.each { |f| @bodies[bname(f[1])] = f if bh(f) == 'function' && f[1].is_a?(IRStr) }
     @summaries = {}
+    @flows = {}
     @errors = []
+    @scope_errors = [] # [FUNCTION, ERROR]: a local used after its scope, which the check of the loans may have found too
     @depth = 0
   end
 
@@ -11828,9 +11835,35 @@ class HeapUse
     walker = HeapWalk.new(self, f)
     walker.run
     @depth -= 1
-    @errors.concat(walker.errors) unless f.any? { |x| x.is_a?(Array) && %w[system unchecked].include?(bh(x)) }
-    # (weak attr): another definition may take its place
-    @summaries[name] = f.any? { |x| bh(x) == 'weak' && x.length > 1 } ? nil : walker.params
+    unless f.any? { |x| x.is_a?(Array) && %w[system unchecked].include?(bh(x)) }
+      @errors.concat(walker.errors)
+      walker.scope_errors.each { |e| @scope_errors << [name, e] }
+    end
+    @summaries[name] = replaceable?(f) ? nil : walker.params
+  end
+
+  # (weak attr): another definition may take its place
+  def replaceable?(f)
+    f.any? { |x| bh(x) == 'weak' && x.length > 1 }
+  end
+
+  # What a small function does with the pointers in the memory that its parameters point to (HeapWalk#flow), nil when it is not known.
+  def flow(name)
+    return @flows[name] if @flows.key?(name)
+    f = @functions[name] || @bodies[name]
+    return nil if f.nil? || @depth > MAX_DEPTH
+    @flows[name] = nil
+    return nil if replaceable?(f) || forms_in(f, 0) > MAX_FLOW
+    @depth += 1
+    walker = HeapWalk.new(self, f, true)
+    walker.run
+    @depth -= 1
+    @flows[name] = walker.flow
+  end
+
+  def forms_in(x, n)
+    x.each { |y| n = forms_in(y, n + 1) if y.is_a?(Array) && n <= MAX_FLOW }
+    n
   end
 end
 
@@ -12009,7 +12042,7 @@ class HeapPoints
       x.drop(1).each { |y| statement(y) }
     when 'if', 'switch'
       x.drop(2).each { |y| y.is_a?(Array) && %w[then else].include?(bh(y)) ? statement(y) : (y.is_a?(Array) ? y.drop(1).each { |z| statement(z) } : nil) }
-    when 'slot', 'scope-end', 'loc', 'label', 'goto', 'return', 'case', 'default', 'nonnull', 'rref-arg', 'bounds', 'drop-obligation'
+    when 'slot', 'scope-end', 'block-end', 'loc', 'label', 'goto', 'return', 'case', 'default', 'nonnull', 'rref-arg', 'bounds', 'drop-obligation'
       nil
     else
       lose_named(x) unless HeapWalk::QUIET.key?(bh(x))
@@ -12108,12 +12141,28 @@ class HeapPoints
   end
 end
 
+# A value may also be the address of a local, ['&NAME', OFFSET], once it is stored or given to a function: at the local's scope-end it is
+# released.
+#
+# FLOWING: the walk reports nothing and finds what the function does with the pointers that its caller's objects hold (`flow`). A pointer
+# that was in the memory of a parameter when the function was called has a number of its own (`entry`), and it is assumed that no two
+# parameters point to the same memory: the caller sees whether that is so.
 class HeapWalk
-  attr_reader :errors, :params
+  attr_reader :errors, :scope_errors, :params, :flow
 
-  def initialize(owner, form)
+  def initialize(owner, form, flowing = false)
     @owner = owner
     @form = form
+    @flowing = flowing
+    @flow = nil
+    @scope_errors = []
+    @entries = {}  # the number of a pointer that a parameter's memory held at the call => its path, [INDEX, OFFSET...]
+    @param_at = {} # a parameter's register => its index among the arguments of a call
+    @writes = []   # the bytes written through a parameter, [INDEX, OFFSET, WIDTH]
+    @exact = true  # whether @writes has all that is written to memory that is not the function's own
+    @fresh = {}    # the numbers that operator new gave
+    @pointed = {}  # the locals whose address is a value
+    @kept_in = {}  # the registers that are such an address, read from a local (@referred)
     @name = bname(form[1])
     @errors = []
     @params = {}
@@ -12147,7 +12196,14 @@ class HeapWalk
     @flags = {}   # the offsets of a place's bool members, a std::optional's flag among them, that the walk knows
     @optionals = {}
     @ints = {}     # a register's integer, where the walk knows it
-    @round = nil   # in first_rounds, the round
+    @round = nil   # in first_rounds and first_round, the round
+    @certain = nil # in first_round, whether an error counts
+    @optional_slots = {} # a local std::optional => the offset of its flag
+    form.each do |x|
+      next unless bh(x) == 'slot' && bh(x[2]) == 'struct' && x[2][1].to_s.start_with?('_ZSt8optionalI')
+      flag = owner.engaged[x[2][1].to_s['_ZSt8optionalI'.length...-1]]
+      @optional_slots[bname(x[1])] = flag if flag
+    end
   end
 
   # The rounds of a loop that first_rounds walks, at most, and the integer types it reckons with.
@@ -12171,7 +12227,7 @@ class HeapWalk
   PURE = %w[iconv eq ne index const lt.u lt.s lt.f le.u le.s le.f eh-sel eh-exc wadd wmul wsub wneg pdiff and or xor not cshl cshr cdiv crem
             fconv cf2i alloca p2i i2p u2f fadd fsub fmul fdiv fneg null load bitcast offset bfload eh-tid eh-match].to_h { |n| [n, true] }.freeze
   QUIET = %w[loc nonnull bounds rref-arg eh-state eh-state-outer eh-noexcept drop-live drop-state drop-state-if-live drop-vacant drop-maybe
-             barrier unlikely likely weak static system slot drop-obligation ret params join readonly eh-inline-begin eh-inline-end
+             block-end barrier unlikely likely weak static system slot drop-obligation ret params join readonly eh-inline-begin eh-inline-end
              eh-types].to_h { |n| [n, true] }.freeze
 
   def run
@@ -12183,17 +12239,21 @@ class HeapWalk
     points = HeapPoints.new(@form)
     @points = points if points.run
     state = {}
-    params = @form[3].is_a?(Array) ? @form[3].drop(1).select { |p| bh(p) == 'param' } : []
-    params.each do |p|
+    params = @form[3].is_a?(Array) ? @form[3].drop(1) : []
+    params.each_with_index do |p, i|
+      next unless %w[param sret].include?(bh(p))
       @regs[p[1]] = [p[1], 0]
-      @params_seen[p[1]] = true
+      @param_at[p[1]] = i
+      @params_seen[p[1]] = true if bh(p) == 'param'
     end
     last = sequence(body, state)
     @returns << last if last
     return if @returns.empty?
     end_state = @returns[0]
     @returns.drop(1).each { |s| end_state = join(end_state, s) }
+    return @flow = found_flow(params.length, end_state) if @flowing
     params.each_with_index do |p, i|
+      next unless bh(p) == 'param'
       fact = end_state['!' + p[1]]
       if fact && (fact[0] == 'freed' || fact[0] == 'freed or null')
         @params[i] = 'freed'
@@ -12201,6 +12261,47 @@ class HeapWalk
         @params[i] = 'used'
       end
     end
+  end
+
+  # What the caller needs to know of this function, from the state at its end. A path is [INDEX] for the pointer that is the argument
+  # itself, and [INDEX, OFFSET...] for one that was read from there.
+  #   uses, frees  the paths of the pointers that it reads or writes through, or releases, on each way to a return
+  #   writes       the bytes that it writes through a parameter: all that it writes to the caller's memory, when `exact`
+  #   stores       [INDEX, OFFSET, SOURCE], the pointers that are there at the end
+  #   ret          the SOURCE of the pointer that it returns
+  #   read         the parameters whose memory a path goes through
+  # A SOURCE is ['at', PATH, OFFSET], ['null'], ['new'] (from operator new), ['gone', NAME] (the address of a local of the function), or nil.
+  def found_flow(count, state)
+    uses = []
+    frees = []
+    @entries.each do |n, path|
+      fact = state['!' + n]
+      frees << path if fact && fact[0] != 'null'
+      uses << path if state['?' + n]
+    end
+    stores = []
+    regs = @param_at.invert
+    @writes.map { |w| w[0] }.uniq.each do |i|
+      root = '*' + regs[i]
+      (@offs[root] || []).each do |o|
+        next unless @writes.any? { |w| w[0] == i && o >= w[1] && o + 8 <= w[1] + w[2] }
+        from = source(kept([root, o], state))
+        stores << [i, o, from] if from
+      end
+    end
+    ret = source(state['ret'])
+    paths = uses + frees + (stores.map { |s| s[2] } + [ret]).select { |s| s && s[0] == 'at' }.map { |s| s[1] }
+    { count: count, uses: uses, frees: frees, writes: @writes, exact: @exact, stores: stores, ret: ret,
+      read: paths.select { |p| p.length > 1 }.map { |p| p[0] }.uniq }
+  end
+
+  def source(v)
+    return nil if v.nil?
+    return ['null'] if null?(v)
+    return ['new'] if @fresh[v[0]] && v[1] == 0
+    return ['gone', v[0].delete_prefix('&').delete_prefix('^')] if v[0].start_with?('&') && !v[0].start_with?('&@')
+    path = @entries[v[0]] || (@param_at.key?(v[0]) ? [@param_at[v[0]]] : nil)
+    path && ['at', path, v[1]]
   end
 
   def maker?(callee)
@@ -12214,7 +12315,7 @@ class HeapWalk
 
   def assigned(x)
     return unless x.is_a?(Array)
-    @set[x[1]] = true if bh(x) == 'set'
+    @set[x[1]] = (@set[x[1]] || 0) + 1 if bh(x) == 'set'
     x.each { |y| assigned(y) }
   end
 
@@ -12247,6 +12348,7 @@ class HeapWalk
         return scan_address(x[1], e[1], number(e[2])) if bh(e) == 'offset' && e.length == 3
         if bh(e) == 'load' && address(e[2])
           to = e[2].is_a?(IRSym) && e[2].sig == '$' ? @referred[e[2].name] : nil
+          @kept_in[x[1]] = true if to
           if to && @set[x[1]]
             @escaped[to[0]] = true
           elsif to
@@ -12261,8 +12363,8 @@ class HeapWalk
         if bh(e) == 'call' && e.length == 5 && e[2].is_a?(IRSym) && owner_member(e[2].name) == 'assign'
           return scan_address(x[1], e[3], 0)
         end
-        if bh(e) == 'call' && e.length >= 4 && e[2].is_a?(IRSym) && (op = optional_member(e[2].name)) && %w[use assign clear value].include?(op[0])
-          e.drop(4).each { |y| y.is_a?(Array) ? scan(y) : escape(y) } if op[0] == 'value'
+        if bh(e) == 'call' && e.length >= 4 && e[2].is_a?(IRSym) && (op = optional_member(e[2].name)) && %w[use get assign clear value emplace].include?(op[0])
+          e.drop(4).each { |y| y.is_a?(Array) ? scan(y) : escape(y) } if %w[value emplace].include?(op[0])
           # the optional again, or its value, which is at its start
           return scan_address(x[1], e[3], 0)
         end
@@ -12297,7 +12399,7 @@ class HeapWalk
       end
       if callee && optional_member(callee)
         # (no member keeps the optional's address; the value may keep one of another argument)
-        x.drop(4).each { |y| y.is_a?(Array) ? scan(y) : escape(y) } if optional_member(callee)[0] == 'value'
+        x.drop(4).each { |y| y.is_a?(Array) ? scan(y) : escape(y) } if %w[value emplace].include?(optional_member(callee)[0])
         return
       end
       if callee && node_member(callee)
@@ -12337,6 +12439,7 @@ class HeapWalk
 
   def scan_address(reg, base, off)
     a = address(base)
+    @kept_in[reg] = true if base.is_a?(String) && @kept_in[base]
     if a && @set[reg]
       @escaped[a[0]] = true
     elsif a
@@ -12371,7 +12474,44 @@ class HeapWalk
     a = address(x)
     return a[1] ? a : nil if a
     v = value(x)
-    v && v[1] && !null?(v) ? ['*' + v[0], v[1]] : nil
+    v && v[1] && !null?(v) ? [pointee(v), v[1]] : nil
+  end
+
+  # The root of the place that the value V points to.
+  def pointee(v)
+    v[0].start_with?('&') ? v[0][1..-1] : '*' + v[0]
+  end
+
+  # The value of X, also where it is the address of a local.
+  def pointer(x, state)
+    v = value(x)
+    return v if v
+    a = address(x)
+    return nil unless a
+    # (it is named, so it is alive)
+    state.delete('!&' + a[0])
+    @pointed[a[0]] = true
+    ['&' + a[0], a[1]]
+  end
+
+  # Whose memory a root is: 'local', the function's own; 'param', what a parameter points to, which is never the function's own; 'any'.
+  def owner_of(root)
+    return root.start_with?('@') ? 'any' : 'local' unless root.start_with?('*')
+    @param_at.key?(root[1..-1]) ? 'param' : 'any'
+  end
+
+  # Whether two values certainly point to memory of different owners.
+  def apart?(v, w)
+    return false if v.nil? || w.nil? || null?(v) || null?(w)
+    a = pointee(v)
+    b = pointee(w)
+    return false if a == b
+    x = owner_of(a)
+    y = owner_of(b)
+    x, y, a, b = y, x, b, a if y == 'local'
+    return y == 'param' && x == 'param' && @flowing unless x == 'local'
+    # (what was there before the function was called, or is from operator new, is no local of it)
+    y != 'any' || b.start_with?('@') || !reachable?(a) || @entries.key?(b[1..-1]) || @fresh.key?(b[1..-1])
   end
 
   # Whether a place may be reached by a name that this walk does not see: heap memory, a global, a local whose address escapes.
@@ -12382,20 +12522,38 @@ class HeapWalk
   # The value kept for the place AT, nil when none is. What a reachable place holds counts until the next forget_reachable.
   def kept(at, state)
     v = state[at[0] + ':' + at[1].to_s]
-    return nil if v.nil? || (v[2] && v[2] != epoch(state))
+    return nil if v.nil? || (v[2] && v[2] != epoch(at[0], state))
     v
   end
 
   def keep(at, v, state)
     list = (@offs[at[0]] ||= [])
     list << at[1] unless list.include?(at[1])
-    state[at[0] + ':' + at[1].to_s] = [v[0], v[1], reachable?(at[0]) ? epoch(state) : nil]
+    state[at[0] + ':' + at[1].to_s] = [v[0], v[1], reachable?(at[0]) ? epoch(at[0], state) : nil]
   end
 
-  def epoch(state)
-    e = state['#']
+  # A write to one owner's memory leaves another's: '#' has the last write that may be to any memory, '#p' that or one to what a parameter
+  # points to, '#a' the last of all.
+  def epoch(root, state)
+    k = owner_of(root)
+    e = state[k == 'local' ? '#' : (k == 'param' ? '#p' : '#a')]
     e ? e[0] : 0
   end
+
+  # The WIDTH bytes at OFF of ROOT are written (all of it when either is nil).
+  def written(root, off, width, state)
+    width = nil if off.nil?
+    forget(root, width && off, width || 0, state)
+    return unless reachable?(root)
+    k = owner_of(root)
+    i = k == 'param' && @flowing ? @param_at[root[1..-1]] : nil
+    return forget_reachable(state) if k == 'any' || (i && (width.nil? || @writes.length >= MAX_WRITES))
+    @writes << [i, off, width] if i && !@writes.include?([i, off, width])
+    @epochs += 1
+    state['#a'] = [@epochs, nil]
+    state['#p'] = [@epochs, nil] if k == 'param' && !@flowing
+  end
+  MAX_WRITES = 40
 
   def value(x)
     return @regs[x] if x.is_a?(String)
@@ -12423,8 +12581,13 @@ class HeapWalk
 
   # A write that this walk does not follow (a call, a store through a pointer): what may be reached by another name is forgotten.
   def forget_reachable(state)
+    @exact = false
+    renew(state)
+  end
+
+  def renew(state)
     @epochs += 1
-    state['#'] = [@epochs, nil]
+    state['#'] = state['#p'] = state['#a'] = [@epochs, nil]
   end
 
   def join(a, b)
@@ -12443,7 +12606,13 @@ class HeapWalk
     # (a local that is alive on one path may be alive)
     b.each { |k, v| out[k] = v if k.start_with?('+') } if @points
     a.each { |k, v| out[k] = v if k.start_with?('+') } if @points
-    forget_reachable(out) unless a['#'] == b['#']
+    if a['#'] != b['#']
+      renew(out)
+    elsif a['#a'] != b['#a']
+      @epochs += 1
+      out['#p'] = [@epochs, nil] unless a['#p'] == b['#p']
+      out['#a'] = [@epochs, nil]
+    end
     out
   end
 
@@ -12454,6 +12623,13 @@ class HeapWalk
   end
 
   def report(code, v)
+    return if @certain == false
+    if v[0].start_with?('&')
+      msg = "#{@name}: use-after-scope: #{v[0].delete_prefix('&').delete_prefix('^')}"
+      msg += " at #{@loc[0]}:#{@loc[1]}" if @loc
+      @scope_errors << msg unless @scope_errors.include?(msg)
+      return
+    end
     msg = "#{@name}: #{code}: #{moved?(v) ? v[0][6..-1] : @names[v[0]] || 'heap memory'}"
     msg += " at #{@loc[0]}:#{@loc[1]}" if @loc
     @errors << msg unless @errors.include?(msg)
@@ -12465,11 +12641,11 @@ class HeapWalk
     return report('use-after-move', v) if moved?(v)
     fact = state['!' + v[0]]
     report('use-after-free', v) if fact && fact[0] != 'null'
-    state['?' + v[0]] = HeapUse::USED if @params_seen[v[0]]
+    state['?' + v[0]] = HeapUse::USED if @params_seen[v[0]] || @entries[v[0]]
   end
 
   def free(v, state)
-    return if v.nil? || v[1].nil? || null?(v)
+    return if v.nil? || v[1].nil? || null?(v) || v[0].start_with?('&')
     fact = state['!' + v[0]]
     report('double-free', v) if fact && fact[0] != 'null'
     state['!' + v[0]] = HeapUse::FREED
@@ -12480,20 +12656,43 @@ class HeapWalk
     @round ? reg + '~' + @round.to_s : reg
   end
 
+  # A read or a write through X, an address that a local kept.
+  def kept_use(x, state)
+    a = x.is_a?(String) && @kept_in[x] ? @addrs[x] : nil
+    use(['&' + a[0], a[1]], state) if a && state['!&' + a[0]]
+  end
+
   # The value in the place AT, a new number when nothing is known of it.
   def read(at, reg, state, title = nil)
     return [new_number(reg), 0] if at.nil?
     v = kept(at, state)
     if v.nil?
-      v = [new_number(reg), 0]
+      v = entry(at, state) || [new_number(reg), 0]
       @names[v[0]] = title if title
       keep(at, v, state)
     end
     v
   end
 
+  # The number of the pointer that the place AT held when the function was called, nil when it may have been written since (or is not the
+  # caller's).
+  def entry(at, state)
+    return nil unless @flowing && at[0].start_with?('*')
+    base = at[0][1..-1]
+    path = @param_at.key?(base) ? [@param_at[base]] : @entries[base]
+    return nil if path.nil? || path.length > MAX_PATH || state[path.length == 1 ? '#p' : '#a']
+    return nil if path.length == 1 && @writes.any? { |w| w[0] == path[0] && at[1] < w[1] + w[2] && w[1] < at[1] + 8 }
+    n = base + '>' + at[1].to_s
+    @entries[n] ||= path + [at[1]]
+    [n, 0]
+  end
+  MAX_PATH = 3
+
   def title(x)
     a = address(x)
+    if a.nil? && x.is_a?(String) && @regs[x] && @regs[x][0].start_with?('&')
+      a = [@regs[x][0][1..-1]]
+    end
     a ? (a[0].start_with?('@') ? a[0][1..-1] : a[0]) : nil
   end
 
@@ -12526,6 +12725,7 @@ class HeapWalk
     when 'if' then return branch(x, state)
     when 'loop' then return loop_form(x, state)
     when 'switch'
+      @certain = false if @certain
       @switches << [state, false]
       @breaks << []
       last = sequence(x[2].drop(1), nil)
@@ -12541,6 +12741,10 @@ class HeapWalk
       (@jumps[bname(x[1])] ||= []) << state
       return nil
     when 'return'
+      if @flowing
+        v = x[1] && pointer(x[1], state)
+        v ? state['ret'] = v : state.delete('ret')
+      end
       @returns << state
       return nil
     when 'unreachable', 'trap'
@@ -12557,11 +12761,18 @@ class HeapWalk
     when 'decl', 'scope-end'
       a = address(x[1])
       forget(a[0], nil, 0, state) if a
+      if a && @pointed[a[0]]
+        h == 'decl' ? state.delete('!&' + a[0]) : state['!&' + a[0]] = HeapUse::FREED
+      end
       if a && @points
         h == 'decl' ? state['+' + a[0]] = HeapUse::USED : state.delete('+' + a[0])
       end
     when 'copy', 'move'
       copy(x, state)
+    when 'drop-live', 'drop-state', 'block-end'
+      # (the destructor of a local or a temporary has run, at the end of its life, or a compound literal's block ends)
+      name = bname(x[1])
+      h == 'drop-live' ? state.delete('!&' + name) : state['!&' + name] = HeapUse::FREED if @pointed[name]
     else
       write_unknown(x, state) unless QUIET.key?(h)
     end
@@ -12582,7 +12793,9 @@ class HeapWalk
 
   # Nothing is known, and any local may be alive.
   def unknown_state
-    { '+*' => HeapUse::USED }
+    state = { '+*' => HeapUse::USED }
+    renew(state)
+    state
   end
 
   def label(name, state)
@@ -12597,9 +12810,31 @@ class HeapWalk
       a = assume(x[1], true, state.dup)
       b = assume(x[1], false, state.dup)
     end
-    a = sequence(x[2].drop(1), a)
-    b = sequence(x[3].drop(1), b) if x[3]
+    # (an arm that leaves the loop is no way to another round)
+    a = guarded(b.nil? || (x[3] && leaves?(x[3]))) { sequence(x[2].drop(1), a) }
+    b = guarded(a.nil? && leaves?(x[2])) { sequence(x[3].drop(1), b) } if x[3]
+    base_pointer(x, a, b) if a || b
     join(a, b)
+  end
+
+  # `p ? p + OFFSET : null` in a register, as a pointer to a base class is made (`(set R ...)` in both arms): it is taken for p + OFFSET, which
+  # is null where p is. A and B are the states after the arms.
+  def base_pointer(x, a, b)
+    one = x[2].last
+    two = x[3]&.last
+    return unless bh(one) == 'set' && bh(two) == 'set' && x[3].length == 2 && one[1] == two[1] && bh(two[2]) == 'null' && @set[one[1]] == 2
+    v = a ? pointer(one[2], a) : HeapUse::NULL_VALUE
+    b['!' + v[0]] = a['!' + v[0]] if a && b && v && a['!' + v[0]] && v[0].start_with?('&')
+    v ? @regs[one[1]] = v : @regs.delete(one[1])
+  end
+
+  # Whether the block X ends with a way out of the loop that it is in, for first_round.
+  def leaves?(x)
+    last = x.length - 1
+    last -= 1 while last > 0 && (!x[last].is_a?(Array) || QUIET.key?(bh(x[last])) || bh(x[last]) == 'scope-end')
+    return false if last < 1
+    return leaves?(x[last]) if bh(x[last]) == 'block'
+    %w[break return unreachable trap].include?(bh(x[last]))
   end
 
   # What a test tells of the pointer it tests, nil where the test cannot go that way.
@@ -12611,6 +12846,7 @@ class HeapWalk
     v = c[0]
     some = c[1] == holds
     return some ? nil : state if null?(v)
+    return some ? state : nil if v[0].start_with?('&')
     return state unless v[1] == 0
     fact = state['!' + v[0]]
     if some
@@ -12623,11 +12859,17 @@ class HeapWalk
   end
 
   def loop_form(x, state)
-    first_rounds(x, state) if state && @round.nil? && state.any? { |k, _v| k.start_with?('=') }
+    return guarded(false) { loop_walk(x, state) } unless @certain.nil?
+    first_round(x, state) if state && @round.nil? && !@flowing && state.any? { |k, v| k.start_with?('!') && v[0] != 'null' }
+    loop_walk(x, state)
+  end
+
+  def loop_walk(x, state)
+    first_rounds(x, state) if state && @round.nil? && !@flowing && state.any? { |k, _v| k.start_with?('=') }
     if state
       state = state.dup
       loop_writes(x, state)
-      forget_reachable(state)
+      renew(state) # (the walk of the body finds what it writes)
     end
     @breaks << []
     @continues << []
@@ -12670,6 +12912,39 @@ class HeapWalk
     @round = nil
     @errors = good
     @returns, @jumps, @breaks, @continues, @loc, @regs, @conds, @ints = kept
+  end
+
+  # The first round of the loop X, where something was released before it: `for (int x : B(n).r())` reads the array of an object that is gone.
+  # The walk of the loop itself does not know what its first round reads, as the later ones may read something else. An error counts only
+  # where every round that comes to the line has it in the first one: not in an arm of a test that another round may take, nor after a
+  # `continue` or a jump.
+  def first_round(x, state)
+    body = x.find { |p| bh(p) == 'body' }
+    return unless body
+    kept = [@returns, @jumps, @breaks, @continues, @loc, @regs, @conds, @ints]
+    @round = 0
+    @certain = true
+    @returns = []
+    @jumps = {}
+    @breaks = [[]]
+    @continues = [[]]
+    @regs = @regs.dup
+    @conds = @conds.dup
+    @ints = @ints.dup
+    sequence(body.drop(1), state.dup)
+    @certain = nil
+    @round = nil
+    @returns, @jumps, @breaks, @continues, @loc, @regs, @conds, @ints = kept
+  end
+
+  # In first_round: what the block does, and whether an error in it counts. The block gives a state.
+  def guarded(counts)
+    return yield if @certain.nil?
+    was = @certain
+    @certain = false unless counts
+    out = yield
+    @certain = was && @jumps.empty? && @continues[0].empty?
+    out
   end
 
   # The integer that E is, nil when it is not known (or not small).
@@ -12749,7 +13024,9 @@ class HeapWalk
     when 'load'
       through = address(e[2]) ? nil : value(e[2])
       use(through, state) if through
+      kept_use(e[2], state)
       element_use(e[2], state) if @points
+      payload_use(e[2], state) if e[2].is_a?(String) && !@optional_slots.empty?
       if bh(unconst(ty)) == 'ptr'
         @regs[reg] = read(place(e[2]), reg, state, title(e[2]))
       elsif @keyed && address(e[2])
@@ -12795,9 +13072,14 @@ class HeapWalk
     a = address(x[2])
     ptr = bh(unconst(x[1])) == 'ptr'
     use(value(x[2]), state) unless a
+    kept_use(x[2], state)
     element_use(x[2], state) if @points
-    forget(a[0], a[1], ptr ? 8 : SIZES[x[1].is_a?(String) ? x[1] : ''] || 16, state) if a
-    forget_reachable(state) if a.nil? || reachable?(a[0])
+    payload_use(x[2], state) if x[2].is_a?(String) && !@optional_slots.empty?
+    v = ptr ? pointer(x[3], state) : nil
+    to = a || place(x[2])
+    size = ptr ? 8 : SIZES[x[1].is_a?(String) ? x[1] : '']
+    size ||= 16 unless @flowing
+    to ? written(to[0], to[1], size, state) : forget_reachable(state)
     if a && a[1] == 0 && !reachable?(a[0]) && INT_TYPES.key?(x[1])
       known = int_value(x[3], state)
       state['=' + a[0]] = [known, x[1]] if known
@@ -12809,11 +13091,10 @@ class HeapWalk
     at = place(x[2])
     keep_flag(at, HeapUse::NULL_VALUE, state) if at && x[1] == 'bool' && bh(x[3]) == 'const' && x[3][2] == '0'
     return unless ptr
-    v = value(x[3])
     @shared.delete(v[0]) if v && (at.nil? || reachable?(at[0]))
     return unless at && v
     keep(at, v, state)
-    @names[v[0]] ||= a[0] if a && !a[0].start_with?('tmp', '@')
+    @names[v[0]] ||= a[0] if a && !a[0].start_with?('tmp', '@') && !v[0].start_with?('&')
   end
 
   def copy(x, state)
@@ -12825,16 +13106,19 @@ class HeapWalk
     use(value(dest), state) unless d
     use(value(from), state) unless s
     size = number(x[1])
+    d ||= place(dest)
+    s ||= place(from)
     held = []
-    if d && s && d[1] && s[1] && size && @offs[s[0]]
-      @offs[s[0]].each do |o|
+    if d && s && d[1] && s[1] && size
+      # (the pointers that the caller's object held, though nothing has read them here)
+      (0...size / 8).each { |i| read([s[0], s[1] + 8 * i], fresh[0], state) } if @flowing && size <= 64 && entry(s, state)
+      (@offs[s[0]] || []).each do |o|
         v = kept([s[0], o], state)
         held << [d[1] + o - s[1], v] if v && o >= s[1] && o + 8 <= s[1] + size
       end
     end
     flags = held_flags(place(dest), place(from), size, state)
-    forget(d[0], d[1] && size ? d[1] : nil, size || 0, state) if d
-    forget_reachable(state) if d.nil? || reachable?(d[0])
+    d ? written(d[0], d[1], size, state) : forget_reachable(state)
     held.each { |o, v| keep([d[0], o], v, state) }
     flags.each { |to, v| keep_flag(to, v, state) }
   end
@@ -12843,13 +13127,13 @@ class HeapWalk
   # tell something of.
   def kept_flag(at, state)
     v = state['~' + at[0] + ':' + at[1].to_s]
-    v.nil? || (v[2] && v[2] != epoch(state)) ? nil : v
+    v.nil? || (v[2] && v[2] != epoch(at[0], state)) ? nil : v
   end
 
   def keep_flag(at, v, state)
     list = (@flags[at[0]] ||= [])
     list << at[1] unless list.include?(at[1])
-    state['~' + at[0] + ':' + at[1].to_s] = [v[0], v[1], reachable?(at[0]) ? epoch(state) : nil]
+    state['~' + at[0] + ':' + at[1].to_s] = [v[0], v[1], reachable?(at[0]) ? epoch(at[0], state) : nil]
   end
 
   # The flags in the SIZE bytes at FROM as a copy of them to the place TO has them: [[PLACE, VALUE]...].
@@ -12863,15 +13147,15 @@ class HeapWalk
     out
   end
 
-  # What a function does with a std::optional, [KIND, the offset of its flag], nil for one that is no member or keeps what it is
-  # given: 'use' (* and ->), 'test' (has_value, bool), 'none' (== nullopt), 'some' (!= nullopt), 'empty' (the constructors with no
+  # What a function does with a std::optional, [KIND, the offset of its flag, the type of its value], nil for one that is no member or
+  # keeps what it is given: 'use' (* and ->), 'get' (value(), which throws when there is none), 'test' (has_value, bool), 'none' (== nullopt), 'some' (!= nullopt), 'empty' (the constructors with no
   # value, reset), 'clear' (= nullopt), 'copy', 'assign', 'value' (a constructor, assignment or emplace from anything else), or 'end'.
   def optional_member(name)
     @optionals[name] = optional_kind(name) unless @optionals.key?(name)
     @optionals[name]
   end
 
-  OPTIONAL_MEMBERS = [%w[EdeEv use], %w[EptEv use], %w[EcvbEv test], %w[E9has_valueEv test], %w[EC1Ev empty], %w[EC1ESt9nullopt_t empty],
+  OPTIONAL_MEMBERS = [%w[EdeEv use], %w[EptEv use], %w[E5valueEv get], %w[EcvbEv test], %w[E9has_valueEv test], %w[EC1Ev empty], %w[EC1ESt9nullopt_t empty],
                       %w[E5resetEv empty], %w[EaSESt9nullopt_t clear], %w[ED1Ev end], %w[ED2Ev end]].freeze
 
   def optional_kind(name)
@@ -12894,7 +13178,7 @@ class HeapWalk
     %w[EC1I EaSI E7emplaceI].each do |part|
       cut = rest.index(part)
       while cut
-        return ['value', @owner.engaged[rest[0, cut]]] if @owner.engaged.key?(rest[0, cut])
+        return [part == 'EC1I' || part == 'EaSI' ? 'value' : 'emplace', @owner.engaged[rest[0, cut]], rest[0, cut]] if @owner.engaged.key?(rest[0, cut])
         cut = rest.index(part, cut + 1)
       end
     end
@@ -12902,7 +13186,7 @@ class HeapWalk
   end
 
   def optional_type(type, kind)
-    @owner.engaged.key?(type) ? [kind, @owner.engaged[type]] : nil
+    @owner.engaged.key?(type) ? [kind, @owner.engaged[type], type] : nil
   end
 
   def optional_call(op, args, reg, state)
@@ -12913,6 +13197,9 @@ class HeapWalk
     case kind
     when 'use'
       report_empty(args[0], at) if v && (null?(v) || (state['!' + v[0]] || [])[0] == 'null')
+    when 'get'
+      # (of an empty one it throws: nothing after it is reached)
+      state.delete('~' + flag[0] + ':' + flag[1].to_s) if v && null?(v)
     when 'test', 'none', 'some'
       return unless reg && flag
       if v.nil?
@@ -12923,16 +13210,44 @@ class HeapWalk
     else
       from = %w[copy assign].include?(kind) ? place(args[1]) : nil
       v = from && kept_flag([from[0], from[1] + op[1]], state)
+      end_payload(op, at, state) if at && %w[empty clear end emplace].include?(kind) && !(flag && (w = kept_flag(flag, state)) && null?(w))
       # (the value's own constructor, assignment or destructor may run)
       forget_reachable(state)
       forget(at[0], at[1], op[1] + 1, state) if at
       keep_flag(flag, v, state) if flag && v
       keep_flag(flag, HeapUse::NULL_VALUE, state) if flag && %w[empty clear].include?(kind)
     end
-    @regs[reg] = value(args[0]) if reg && %w[use assign clear value].include?(kind) && !@addrs[reg] && value(args[0])
+    @regs[reg] = value(args[0]) if reg && %w[use get assign clear value emplace].include?(kind) && !@addrs[reg] && value(args[0])
+  end
+
+  # The destructor of the value of the optional at the place AT runs. What is known of the pointers in it was read there, so there is a
+  # value.
+  def end_payload(op, at, state)
+    return unless (@offs[at[0]] || []).any? { |o| o >= at[1] && o < at[1] + op[1] && kept([at[0], o], state) }
+    type = op[2]
+    type = type[1...-1] if type.start_with?('N') && type.end_with?('E')
+    destructor = '_ZN' + type + 'D1Ev'
+    @regs['%payload'] = [at[0].start_with?('*') ? at[0][1..-1] : '&' + at[0], at[1]]
+    if vector_kind(destructor) == 'end'
+      v = kept(at, state)
+      state['!' + v[0]] = HeapUse::FREED if v && !null?(v)
+    else
+      call(['call', 'void', IRSym.new(SIGIL_AMP, destructor), '%payload'], nil, state)
+    end
+    @regs.delete('%payload')
+  end
+
+  # A read or a write through X, the address of the value of a local optional that is empty by now.
+  def payload_use(x, state)
+    a = address(x) || place(x)
+    flag = a && @optional_slots[a[0]]
+    return unless flag && a[1] && a[1] < flag
+    v = kept_flag([a[0], flag], state)
+    report_empty(x, a) if v && null?(v)
   end
 
   def report_empty(x, at)
+    return if @certain == false
     name = title(x)
     if name.nil? && at[0].start_with?('*')
       param = @form[3].find { |p| bh(p) == 'param' && p[1] == at[0][1..-1] }
@@ -12947,7 +13262,7 @@ class HeapWalk
   # A read or a write through X, a pointer that comes from an element of a local vector: an error where each local that the vector was
   # ever given the address of has ended.
   def element_use(x, state, names = @points.named(x))
-    return if names.nil? || state['+*'] || names.any? { |n| state['+' + n] }
+    return if @certain == false || names.nil? || state['+*'] || names.any? { |n| state['+' + n] }
     msg = "#{@name}: use-after-scope: #{names[0]}"
     msg += " at #{@loc[0]}:#{@loc[1]}" if @loc
     @errors << msg unless @errors.include?(msg)
@@ -12977,7 +13292,7 @@ class HeapWalk
       return
     end
     op = callee && vector_kind(callee)
-    return vector_call(op, args, reg, state) if op
+    return vector_call(op, args, reg, state, callee.start_with?('_ZNK') || callee.match?(/\A_ZNSt6vectorI(P|[a-z]S)/)) if op
     op = callee && map_member(callee)
     return map_call(op, args, reg, state, callee.include?('EixEO')) if op && op != 'other'
     op = callee && optional_member(callee)
@@ -12988,13 +13303,28 @@ class HeapWalk
     return owner_call(op, args, reg, state) if op
     args.each { |a| @shared.delete(value(a)[0]) if value(a) } unless @shared.empty?
     @regs[reg] = [new_number(reg), 0] if reg && ret
+    if callee && NEWS.key?(callee) && !@owner.functions.key?(callee)
+      @fresh[@regs[reg][0]] = true if reg && ret && !@set[reg]
+      return
+    end
+    if callee && callee.start_with?('_ZNK') # (a const member function reads its object)
+      this = value(args[bh(args[0]) == 'sret' ? 1 : 0])
+      use(this, state) if this && this[0].start_with?('&')
+      kept_use(args[bh(args[0]) == 'sret' ? 1 : 0], state)
+    end
     known = callee && @owner.summary(callee)
     if known
       args.each_with_index do |a, i|
-        next unless known[i] && !address(a)
+        next unless known[i]
+        payload_use(a, state) if a.is_a?(String) && !@optional_slots.empty?
+        kept_use(a, state)
+        next if address(a)
         known[i] == 'freed' ? free(value(a), state) : use(value(a), state)
       end
     end
+    # (what makes an object that is followed by its members is known better below)
+    flow = callee && !maker?(callee) && args.none? { |a| bh(a) == 'sret' && node_iterator?(a[1]) } ? @owner.flow(callee) : nil
+    return if flow && flow_call(flow, args, ret ? reg : nil, state)
     args.each do |a|
       next unless bh(a) == 'sret'
       p = address(a[2])
@@ -13009,6 +13339,68 @@ class HeapWalk
     keep(place(made), ['%new' + @epochs.to_s, 0], state)
     # The only owner, while the shared_ptr is named by nothing but its own members and no call is given the object.
     @shared['%new' + @epochs.to_s] = true if callee.start_with?('_ZSt11make_sharedI') && address(made) && !reachable?(address(made)[0])
+  end
+
+  NEWS = %w[_Znwm _Znam _ZnwmSt11align_val_t _ZnamSt11align_val_t].to_h { |n| [n, true] }.freeze
+
+  # A call of a function whose flow is known. False, and nothing done, where two of the arguments that it needs apart may point to the
+  # same memory.
+  def flow_call(flow, args, reg, state)
+    return false unless args.length == flow[:count]
+    bases = args.map { |a| pointer(%w[sret byval].include?(bh(a)) ? a[2] : a, state) }
+    writes = flow[:writes].reject { |w| bh(args[w[0]]) == 'byval' } # (the callee's own copy)
+    into = writes.map { |w| w[0] }.uniq
+    return false if into.any? { |i| (into + flow[:read]).any? { |j| i != j && !apart?(bases[i], bases[j]) } }
+    uses = flow[:uses].map { |p| at_path(p, bases, args, state) }
+    frees = flow[:frees].map { |p| at_path(p, bases, args, state) }
+    stores = flow[:stores].map { |i, o, from| [i, o, from_source(from, bases, args, state)] }
+    ret = from_source(flow[:ret], bases, args, state)
+    uses.each { |v| use(v, state) }
+    # The pointers may be null, and a null one may be released twice: only one from operator new is known not to be.
+    frees.each { |v| free(v, state) if v && (@fresh[v[0]] || !state['!' + v[0]]) }
+    forget_reachable(state) unless flow[:exact]
+    writes.each do |i, o, width|
+      b = bases[i]
+      next if b && null?(b)
+      b ? written(pointee(b), b[1] && b[1] + o, width, state) : forget_reachable(state)
+    end
+    stores.each do |i, o, v|
+      b = bases[i]
+      keep([pointee(b), b[1] + o], v, state) if v && b && b[1] && !null?(b) && bh(args[i]) != 'byval'
+    end
+    @regs[reg] = ret if reg && ret
+    true
+  end
+
+  # The value that the path P of a callee names here.
+  def at_path(p, bases, args, state)
+    v = bases[p[0]]
+    return nil if p.length == 1 && bh(args[p[0]]) == 'byval' # (the callee's own copy)
+    p.drop(1).each do |o|
+      return nil if v.nil? || v[1].nil? || null?(v)
+      a = args[p[0]]
+      name = title(%w[sret byval].include?(bh(a)) ? a[2] : a)
+      v = read([pointee(v), v[1] + o], fresh[0], state)
+      @names[v[0]] ||= name if name && !v[0].start_with?('&')
+    end
+    v
+  end
+
+  def from_source(from, bases, args, state)
+    return nil if from.nil?
+    return HeapUse::NULL_VALUE if from[0] == 'null'
+    if from[0] == 'new'
+      v = fresh
+      @fresh[v[0]] = true
+      return v
+    end
+    if from[0] == 'gone' # (^: no local of this function)
+      state['!&^' + from[1]] = HeapUse::FREED
+      return ['&^' + from[1], 0]
+    end
+    v = at_path(from[1], bases, args, state)
+    return v if v.nil? || null?(v)
+    [v[0], v[1] && from[2] ? v[1] + from[2] : nil]
   end
 
   # What a member of std::vector does with its buffer: 'data' (a pointer to it, or to an element), 'swap', 'take' (the move
@@ -13027,11 +13419,12 @@ class HeapWalk
   end
 
   def buffer(at, state)
-    v = at && kept(at, state)
+    v = at && (kept(at, state) || entry(at, state))
     v.nil? || null?(v) ? fresh : v
   end
 
-  def vector_call(op, args, reg, state)
+  # PLAIN: its elements have no destructor, or it is a const member.
+  def vector_call(op, args, reg, state, plain)
     at = place(args[0])
     if op == 'data'
       v = buffer(at, state)
@@ -13053,14 +13446,17 @@ class HeapWalk
       forget(at[0], nil, 0, state) if at
       return
     end
-    return if op == 'same' && args.length == 1
+    if op == 'same' && args.length == 1
+      @exact = false unless plain # (clear() ends the elements)
+      return
+    end
     v = buffer(at, state)
     from = %w[swap take assign].include?(op) && args.length == 2 ? place(args[1]) : nil
     w = from && buffer(from, state)
-    forget_reachable(state) # (the destructors of the elements run)
+    forget_reachable(state) unless plain && op == 'end' # (the destructors of the elements run)
     return if at.nil?
     if op == 'end'
-      state['!' + v[0]] = HeapUse::FREED if @moved[v[0]]
+      state['!' + v[0]] = HeapUse::FREED if @moved[v[0]] || @entries[v[0]]
       forget(at[0], at[1], 8, state)
     elsif op != 'same'
       forget(at[0], at[1], 8, state)
@@ -13254,7 +13650,7 @@ class HeapWalk
       end
       return
     end
-    held = at && kept(at, state)
+    held = at && (kept(at, state) || entry(at, state))
     if op == 'shared end'
       if held && @shared[held[0]]
         @names[held[0]] ||= name if name
@@ -13501,7 +13897,12 @@ def main(argv)
   # A refusal of one function does not hide a lifetime error in another: each function is checked on its own,
   # errors are reported first (exit 1), and a refusal with no error is exit 3.
   errors = signature_errors || []
-  errors.concat(HeapUse.new(functions, HeapUse.engaged_flags(forms)).run.errors) if heap_use
+  past_scope = []
+  if heap_use
+    heap = HeapUse.new(functions, HeapUse.engaged_flags(forms), forms).run
+    errors.concat(heap.errors)
+    past_scope = heap.scope_errors if assume_calls # (the driver's view: without it the function is refused)
+  end
   if per_function
     errors.each { |e| $stderr.puts "FNERROR\t#{e.split(': ', 2)[0]}\t#{e}" }
   end
@@ -13552,6 +13953,12 @@ def main(argv)
       $stderr.puts "FNREFUSED\t#{bname(f[1])}\t#{e.message}" if per_function
       skipped << [bname(f[1]), e.message]
     end
+  end
+  # A use of a dead local that the check of the loans did not find: it has no contract of some call on the way there.
+  past_scope.each do |name, e|
+    next if errors.any? { |x| x.start_with?(name + ': ') }
+    $stderr.puts "FNERROR\t#{name}\t#{e}" if per_function
+    errors << e
   end
   # One function that cannot be checked is named, and what holds for the others stands.
   if assume_calls && refusal && checked > 0
