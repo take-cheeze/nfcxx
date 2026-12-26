@@ -453,6 +453,7 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 /* the answer of an alias of block_given? for the calling frame */
 void mrbbc_note_block(const MV *self, const char *name, const MV *given);
 long mrbbc_enum_kept(MV *recv, const char *name);
+long mrbbc_enum_site(MV *ret, MV *argv, long argc, const char *name);
 /* a call of one of Enumerable's methods, in a program that names Enumerable: an object of a class that includes it, with no
  * method of its own by the name, becomes the Enumerator of its each (1); 0 and nothing changed for any other receiver */
 long mrbbc_enum_wrap(MV *recv, const char *name);

@@ -1,0 +1,1 @@
+- `mrbbc`: `Rational ** Float` and `Float ** Rational` gave `false`, `-1e20.round` gave a Float, `lazy.with_index` failed in a program with a method of that name, and `1.upto(3)` kept in a variable ignored an `Integer#upto` of the program.

@@ -385,7 +385,7 @@ typedef struct RuntimeGuard {
   } while (0)
 #define HASH_OR_RANGE(v) (tag_of(v) == MRBBC_HASH || tag_of(v) == MRBBC_RANGE)
 
-enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE, LZ_WITH_INDEX };
+enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE, LZ_WITH_INDEX, LZ_STAGE };
 /* A walk over the values a to_enum Enumerator's producer yields (enumobj_walk): fn gets each value and answers 0 (go on), 1
  * (stop: the producer is left by a break, so its ensure clauses run) or 2 (stop with an unwind of the callback's own pending). */
 typedef struct EnumWalk EnumWalk;
@@ -963,12 +963,18 @@ RT_SHARED MClass *kernel_module(void);
 RT_SHARED void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
 RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
 RT_SHARED void lazy_of(MV *dst, const MV *recv);
+RT_SHARED void lazy_add_named(MV *dst, const MV *lz, int op, const MV *val, const MV *name, const MV *args);
+RT_SHARED int enum_each_source(const MV *v);
+RT_SHARED void enum_each_of(MV *dst, const MV *recv);
+RT_SHARED int lazy_stage(MV *dst, const MV *lz, const MV *stage);
+RT_SHARED void lazy_size(MV *dst, const MV *lz);
 RT_SHARED int lazy_value(const MV *v);
 RT_SHARED MV new_ary_value(long cap);
 RT_SHARED MV new_str_enc(unsigned char enc, const char *p, long n);
 RT_SHARED MV new_str_value(const char *p, long n);
 RT_SHARED MV new_str_static_value(const char *p, long n);
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
+RT_SHARED int prelude_core(MV *dst, const MV *recv, const char *name, const MV *args, long nargs, const MV *blk);
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
