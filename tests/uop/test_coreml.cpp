@@ -123,6 +123,26 @@ int main(int argc, char** argv) {
   try { render_coreml({g.neg(g.var("x", DType::Float32, {8}))}, wrong); } catch (const Error&) { threw = true; }
   check(threw, "weights without a variable are refused");
 
+  // Core ML's CPU code takes these Float16 maxima over a part of the row, beside a matmul and a reshape, if they are rendered as they are
+  if (here) {
+    const struct { Shape s, axes; } maxima[] = {{{40, 256}, {1}}, {{308, 320}, {1}}, {{1, 1024}, {1}}, {{20, 1024}, {0, 1}}, {{3, 20, 256}, {2}}, {{3, 20, 256}, {0, 2}},
+                                               {{20, 16, 16}, {1, 2}}, {{20, 256, 2}, {1, 2}}, {{2, 3, 5, 4, 256}, {4}}, {{2, 3, 5, 4, 256}, {1, 3, 4}}, {{1024}, {0}}};
+    for (const auto& c : maxima) {
+      const std::string who = "max of " + to_string(c.s) + " over " + to_string(c.axes) + " beside a matmul and a reshape";
+      try {
+        ut::Session s;
+        const ut::Tensor p = ut::matmul(s.placeholder("a", {20, 30}), s.placeholder("b", {30, 40})).reshape({800});
+        const UOp* m = g.reduce_max(g.var("y", DType::Float32, c.s), c.axes);
+        const Array y = random_array(c.s, 11);
+        const Array got = CoreMLModule::build(render_coreml({m, p.uop()}), Units::CPUOnly)->run({{"y", y}, {"a", random_array({20, 30}, 1)}, {"b", random_array({30, 40}, 2)}})[0];
+        const Array ref = evaluate_array(m, {{"y", y}});
+        check(got.shape == ref.shape && rel_err(got, ref) <= 1e-2, who + ": relative error " + std::to_string(rel_err(got, ref)));
+      } catch (const Error& e) {
+        check(false, who + ": " + e.what());
+      }
+    }
+  }
+
   if (ane) {
     using G = Graph;
     using U = const UOp*;
@@ -178,7 +198,11 @@ int main(int argc, char** argv) {
     o.ane = true;
     const UOp *x = g.var("t", DType::Float32, {8});
     const CoreMLProgram p = render_coreml({g.alu(Op::Acosh, {x})}, o);
-    check(p.half && p.text.find("fp32") == std::string::npos, "a program for the ANE alone is Float16");
+    check(p.half && p.ane && p.text.find("fp32") == std::string::npos, "a program for the ANE alone is Float16");
+    const CoreMLProgram q = render_coreml({g.sqrt(x)});
+    check(q.half && !q.ane && q.text.find("fp32") == std::string::npos, "a Float16 program has Float16 inputs and outputs");
+    o.ane = o.fp16 = false;
+    check(!render_coreml({g.sqrt(x)}, o).half, "a Float32 program has Float32 inputs and outputs");
     bool refused = false;
     try { CoreMLModule::build(p); } catch (const Error&) { refused = true; }
     check(refused, "CoreMLModule refuses a program for the ANE alone");

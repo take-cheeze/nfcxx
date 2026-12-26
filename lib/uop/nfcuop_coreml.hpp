@@ -32,7 +32,7 @@ namespace nfcuop {
 
 struct CoreMLOptions {
   bool fp16 = true;
-  // For ANEModule (nfcuop_ane.hpp), where all of the program must run on the ANE: Float16 inputs and outputs (also for Bools), and
+  // For ANEModule (nfcuop_ane.hpp), where all of the program must run on the ANE: Bool inputs and outputs are Float16 too, and
   // what the ANE has no operation for, or only a coarse one, written with operations it has: Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh,
   // Asinh, Acosh, Atanh, Expm1, Log1p, and the logic of Bools. Implies fp16.
   bool ane = false;
@@ -46,7 +46,8 @@ struct CoreMLProgram {
   std::vector<CInput> inputs;      // sorted by name, without the weights; feature in<k>
   std::vector<COutput> outputs;
   std::vector<int> features;       // output k is the feature out<features[k]>, which has the shape of the first output it is
-  bool half = false;               // Float16 features (CoreMLOptions::ane)
+  bool half = false;               // Float32 inputs and outputs are Float16 features
+  bool ane = false;                // rendered with CoreMLOptions::ane: for ANEModule
   int operations = 0;
   int matmuls = 0;
 };
