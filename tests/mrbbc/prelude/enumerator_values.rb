@@ -44,4 +44,6 @@ show(1010) { (1..).each_slice(2).each { |x| break x } }
 show(1013) { (1..).each.size }
 show(1014) { [1, 2].cycle.lazy.map { |x| x + 1 }.first(3) }
 show(1015) { [("a".."c").each.size, (1..3).map.size, (1.0..3).respond_to?(:size), (1...5).each_slice(3).size, (1..0).each.size, (1..).each_slice(2).size, (1..).each_with_index.size] }
-show(1016) { [(1..3_000_000).each_slice(1_000_000).map(&:size), (1..2_000_000).each_with_index.find { |x, i| x == 5 }] }
+# more elements than a gathered Range may hold on a small target (a collection at every allocation gets few: it would take hours)
+MANY = ENV["MRBBC_GC_THRESHOLD"] ? 10 : 1_000_000
+show(1016) { [(1..3 * MANY).each_slice(MANY).map { |x| x.size == MANY }, (1..2 * MANY).each_with_index.find { |x, i| x == 5 }] }
