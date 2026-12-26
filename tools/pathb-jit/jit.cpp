@@ -230,8 +230,9 @@ void known(PathbJit *j, const Image &from, uint32_t unit, int size, Tier &t) {
       t.sites.emplace_back();
       if (!callee || rec->site[k].changes != 1) continue;
       for (const auto &l : own)   // a function of the unit: its own, or one that it exports
-        if (l.second == callee) t.sites.back() = l.first;
-      if (const char *e = pathb_jit_name(j, (void *)callee); e && t.sites.back().empty()) t.sites.back() = e;
+        if (l.second == callee) t.sites.back().push_back(l.first);
+      if (const char *e = pathb_jit_name(j, (void *)callee)) t.sites.back().push_back(e);
+      std::sort(t.sites.back().begin(), t.sites.back().end());
     }
   }
   for (const Image::Export &e : from.exports)

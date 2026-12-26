@@ -741,8 +741,12 @@ Object tier(const Unit &u, Tier &t, const Config &cfg) {
   for (size_t b = 0, n = 0; b < hot.blk.size(); b++)
     for (size_t i = 0; i < hot.blk[b].ins.size(); i++)
       if (hot.blk[b].ins[i].op == cg::Call && hot.blk[b].ins[i].a > 0 && n < (size_t)MaxSites) {
-        if (n < t.sites.size() && !t.sites[n].empty())
-          if (const auto it = item(t.sites[n]); it != s.functions.end() && callee(it->second)) sites.push_back({(int32_t)b, i, it->second});
+        if (n < t.sites.size())
+          for (const std::string &name : t.sites[n])
+            if (const auto it = item(name); it != s.functions.end() && callee(it->second)) {
+              sites.push_back({(int32_t)b, i, it->second});
+              break;
+            }
         n++;
       }
   // pathb_jit_osr: from here on the function is its continuation, whose entry is another block

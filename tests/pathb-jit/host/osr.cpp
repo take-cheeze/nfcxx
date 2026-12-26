@@ -3,6 +3,7 @@
 //   osr CACHE-DIR
 #include <cstdarg>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -346,8 +347,10 @@ function l $scale(l %x) {
 )";
 
 static std::string hots;
+static std::mutex hotlock;   // (each thread of the code calls hot)
 static long long again = 0;
 static long long hot(void *, const char *name, const PathbJitSite *, size_t) {
+  std::lock_guard<std::mutex> g(hotlock);
   hots += name ? name : "?";
   hots += ' ';
   return again;

@@ -82,7 +82,9 @@ std::vector<Object> compile(const std::vector<Unit> &units, const Marks &m, int 
 struct Tier {
   std::string function;                  // as its symbol is
   size_t size = 0;                       // a function of the unit with at most so many instructions and blocks is inlined
-  std::vector<std::string> sites;        // by the profile's site: the one callee that it saw, or nothing
+  // by the profile's site: the names of the one callee that it saw, sorted (an alias, or an assembler's name of a section's start, is a name of the
+  // same address: the one that the unit has a function of counts), or none
+  std::vector<std::vector<std::string>> sites;
   std::unordered_set<std::string> current;   // the unit's exported functions whose code is still what the unit says (another one is not inlined)
   size_t calls = 0, guards = 0;          // what was done: calls inlined, and sites that got a test and the callee inlined
   std::vector<std::string> inlined;      // the exported functions among the inlined ones
