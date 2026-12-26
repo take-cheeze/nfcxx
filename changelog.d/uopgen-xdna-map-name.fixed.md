@@ -1,0 +1,1 @@
+- `xdna_map.rb`: the C++ kernel of an expression whose 16th value is kept no longer declares a variable `v16`, which hid the type.
