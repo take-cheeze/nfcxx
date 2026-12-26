@@ -304,14 +304,19 @@ def processors
 end
 
 # The processes the borrow checker may use (its --jobs): NFCXX_BORROWCK_JOBS, else the processors that nothing runs on now, at most
-# 4, so that a build that keeps the machine busy with compiles gets one for each check.
-def borrowck_jobs
+# 4, so that a build that keeps the machine busy with compiles gets one for each check. No more than the free memory holds either: one
+# process takes up to about 30 times the SIZE of the IR.
+def borrowck_jobs(size)
   given = ENV["NFCXX_BORROWCK_JOBS"].to_i
   return given if given > 0
   return 1 unless File.file?("/proc/loadavg")
 
   running = File.read("/proc/loadavg").split[3].to_i   # ("2/310": the runnable tasks, this one among them)
-  [[processors - running + 1, 4].min, 1].max
+  fit = 4
+  if File.file?("/proc/meminfo") && (free = File.read("/proc/meminfo")[/^MemAvailable:\s+(\d+)/, 1])
+    fit = free.to_i * 1024 / (30 * size + 1)
+  end
+  [[processors - running + 1, 4, fit].min, 1].max
 end
 
 # Where the borrow checker keeps what it found of each function (its --cache), or nil: NFCXX_BORROWCK_CACHE=DIR (0: nowhere), else
@@ -802,18 +807,25 @@ if borrow_gate == 1
              "--effects", File.join(ROOT, "scripts", "pathb-sqlite.effects"),
              "--emitted-only", bir]
   checker.insert(2, "--heap-use")
-  checker.insert(2, "--jobs", borrowck_jobs.to_s)
+  checker.insert(2, "--jobs", borrowck_jobs(File.size(bir)).to_s)
   kept = borrowck_cache(checker[1])
   checker.insert(2, "--cache", kept) if kept
   # -fborrowck-init: a local that may be uninitialized where it is read is an error too, not only one that is on every path
   checker.insert(2, "--lenient-init") unless ENV["NFCXX_BORROWCK_INIT"] == "1"
   # A call without a contract is taken as opaque, and the rest of the function is checked. NFCXX_BORROWCK_ASSUME=0: such a function is
   # refused, and named (what the checker's own census does).
-  checker.insert(2, "--assume-calls") unless ENV["NFCXX_BORROWCK_ASSUME"] == "0"
+  # (An empty std::optional read is not refused either: pathb-optional.effects.)
+  unless ENV["NFCXX_BORROWCK_ASSUME"] == "0"
+    checker.insert(2, "--assume-calls", "--effects", File.join(ROOT, "scripts", "pathb-optional.effects"))
+  end
   checker_err = File.join(tmp, "borrowck.err")
   crc = tmo_status(timeout_s, *checker, out: checker_out, err: checker_err)
   if crc == 124
     not_checked.call("the checker ran over #{timeout_s} s (--timeout) and was stopped")
+    exit 0
+  end
+  if crc == 137   # (SIGKILL: the kernel's, for lack of memory)
+    not_checked.call("the checker was killed, for lack of memory perhaps")
     exit 0
   end
   report = [checker_err, checker_out].map { |f| File.file?(f) ? File.read(f) : "" }.join

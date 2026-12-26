@@ -158,7 +158,24 @@ static int nested(const std::string &k) {
   return static_cast<int>(cs.size() * 10 + row.size());
 }
 
+// Loops whose rounds are counted: a delete in one round and no use in a later one.
+static int counted(int n) {
+  int s = 0, *p = new int(n), *a[3];
+  for (int i = 0; i < 3; i++) { int *q = new int(i); s += *q; delete q; }
+  for (int i = 0; i < 3; i++) { s += *p; delete p; p = new int(i); }
+  for (int i = 0; i < 3; i++) if (i == 2) delete p; else s += *p;
+  for (int i = 0; i < 3; i++) a[i] = new int(i);
+  for (int i = 0; i < 3; i++) { s += *a[i]; delete a[i]; }
+  p = new int(1);
+  for (int i = 0; i < 3; i++) { s += *p; if (s > n) { delete p; break; } }
+  int k = 0;
+  p = new int(2);
+  while (k < 2) { k++; if (k == 1) continue; delete p; return s; }
+  return 0;
+}
+
 int main() {
+  if (counted(4) != 16) return 1;
   int s = list(4) + again(2) * 3 + owned(1, true) + owned(2, false) + by_reference(5) + member(6) + jumps(3) + unique(1) + through(4) +
           shared(9) + from_this(3) + thrown(2) + grown(8) + lists(1) + nested("a");
   return s == 192 ? 0 : 1;

@@ -22,4 +22,6 @@ int moved(int n) { auto a = std::make_unique<int>(n); auto b = std::move(a); ret
 int unique_scope(int n) { int *p; { auto a = std::make_unique<int>(n); p = a.get(); } return *p; }
 int unique_reset(int n) { auto a = std::make_unique<int>(n); int *p = a.get(); a.reset(); return *p; }
 int shared_temp(int n) { int *p = std::make_shared<int>(n).get(); return *p; }
+int second_round(int n) { int *p = new int(n); for (int i = 0; i < 2; i++) { n += *p; if (i == 0) delete p; } return n; }
+int known_test(int n) { int *p = new int(n); int k = 1; if (k) delete p; return *p; }
 int main() { return 0; }
