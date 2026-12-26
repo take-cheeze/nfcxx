@@ -1,9 +1,10 @@
-"""Generate AX650 elementwise ops and RMSNorm with no template.
+"""Generate AX650 elementwise ops, RMSNorm and Softmax with no template.
 
 ``rms_model(k, g, eps, cal, rows, cores)`` is the whole compiled model of
 ``y = x / sqrt(mean(x * x) + eps) * g`` over ``x [rows, k]`` (the form of PLaMo's
 norms; ``g`` may be None), ``binary_model("Add" | "Mul", shape, cal)`` that of one
-elementwise op. 16-bit activations. The queues, ``npu_params``, the MCode
+elementwise op, ``softmax_model(k, cal, rows, cores)`` that of a Softmax over the last
+axis. 16-bit activations. The queues, ``npu_params``, the MCode
 blob and the wrapper are computed from the shapes, the constants and the
 calibration; no Pulsar2 build is read. Notes: ``docs/notes/axera-norm-templateless.md``.
 
@@ -70,6 +71,188 @@ TRANSPOSE_FROM = 4  # own choice: rows from which the mean runs on a transposed 
 TRANSPOSE_MAX = 10240  # 32-byte blocks in one transpose (the largest native one)
 TILE_ROWS = 128
 TENSORS = ("a", "sq", "mean", "eps", "var", "rt", "unit", "g", "y")
+
+#: ``exp`` as the softmax job wants it: entries 115 to 255 of 258 (0 before, 65535 and 1
+#: after) and the 32 registers behind them. Read off the native builds, where all of
+#: them are the same for every shape and calibration; ``simulate_softmax`` says how the
+#: job reads them, how the values were chosen is not known.
+EXP_TABLE = (
+    1,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    3,
+    4,
+    4,
+    6,
+    7,
+    9,
+    11,
+    12,
+    14,
+    15,
+    17,
+    18,
+    20,
+    23,
+    25,
+    28,
+    30,
+    34,
+    37,
+    41,
+    45,
+    50,
+    55,
+    59,
+    63,
+    67,
+    71,
+    76,
+    81,
+    86,
+    92,
+    98,
+    104,
+    111,
+    118,
+    126,
+    134,
+    143,
+    152,
+    162,
+    173,
+    184,
+    196,
+    209,
+    222,
+    237,
+    252,
+    269,
+    286,
+    305,
+    325,
+    346,
+    368,
+    392,
+    418,
+    445,
+    474,
+    505,
+    538,
+    573,
+    611,
+    651,
+    693,
+    738,
+    786,
+    838,
+    892,
+    951,
+    1013,
+    1079,
+    1149,
+    1224,
+    1304,
+    1389,
+    1479,
+    1576,
+    1679,
+    1788,
+    1905,
+    2029,
+    2161,
+    2302,
+    2452,
+    2612,
+    2783,
+    2964,
+    3158,
+    3364,
+    3583,
+    3817,
+    4066,
+    4331,
+    4613,
+    4914,
+    5235,
+    5576,
+    5940,
+    6328,
+    6740,
+    7180,
+    7648,
+    8147,
+    8678,
+    9245,
+    9848,
+    10490,
+    11174,
+    11903,
+    12679,
+    13506,
+    14387,
+    15326,
+    16325,
+    17390,
+    18524,
+    19733,
+    21020,
+    22391,
+    23851,
+    25407,
+    27064,
+    28830,
+    30710,
+    32713,
+    34847,
+    37120,
+    39541,
+    42120,
+    44868,
+    47794,
+    50912,
+    54233,
+    57770,
+    61538,
+)
+EXP_MORE = (
+    0x1,
+    0x1,
+    0x1,
+    0x1,
+    0x1,
+    0x1,
+    0x1A0891,
+    0x8BE406,
+    0x140CD50,
+    0x1FA6DE5,
+    0x1FA6DE5,
+    0x1FA6DE5,
+    0x1FA6DE5,
+    0x1FA6DE5,
+    0x1FA6DE5,
+    0x1FA6DE5,
+    0x7FFF0000,
+    0x7FFF0000,
+    0x7FFF0000,
+    0x7FFF0000,
+    0x7FFF0000,
+    0x7FFF0000,
+    0x7FFF0000,
+    0x7FFF9D57,
+    0x7FFFBA9E,
+    0x7FFFC763,
+    0x7FFFCF79,
+    0x7FFFD790,
+    0x7FFFDFA6,
+    0x7FFFE7BD,
+    0x7FFFEFD3,
+    0x7FFFF7EA,
+)
 
 
 def r16(v: int) -> int:
@@ -348,6 +531,49 @@ class Main(Queue):
         )
         self._dst(2 * n, dst, 2 * n, rows)
         self._finish(0x100)
+
+    def softmax(self, src, tmp, dst, s_x, s_y, k, rows=1, stride=0) -> None:
+        """Softmax of each row: ``exp`` below the row's maximum, then the division
+        by the sum. The input's zero point does not enter; the output's is 0."""
+        w, part, more = -(-k // 8) * 8, k % 8 > 0, rows - 1
+        step = stride if more else 0
+        source = {0x280: 0x82 if part else 0x80, 0x290: 0x1FC80, 0x2A0: 2 * k - 1}
+        source |= {0x2B0: 0, 0x2C0: src, 0x2D0: step, 0x310: more, 0x350: 0}
+        source |= {0x4D0: 0x403FC80, 0x4E0: 2 * w - 1, 0x4F0: 0, 0x500: src}
+        source |= {0x510: step, 0x550: more, 0x590: 0}
+        self.unit(0x500, source, a8=(0x2B0, 0x4F0))
+        core = {0xB70: 0x6C0000}
+        if part:  # filled up to a multiple of 16
+            core |= {0xC10: 0x400440, 0xC20: 0x12, 0xBF0: w - 1} | _zero(0xCD0, 0xDA0)
+            core |= {0xCF0: rows, 0xD10: 4 * k, 0xD20: 4 * (r16(k) - k)}
+        core |= {0xBF0: w - 1, 0xDF0: 0x16D224, 0xE00: 0, 0xE10: 0, 0xE20: 0}
+        core |= {0xE30: 0x40080, 0xE40: 0x1000800, 0xE50: 0xA0000, 0x1A60: 0x404}
+        core |= {0x1A70: vec(w), 0x1A80: vec(w), 0x1A90: 0, 0x1AD0: 0, 0x1B10: 0}
+        core |= {0x1B60: w - 1, 0xE70: 0, 0xE80: w // 8 - 1, 0xE90: 0x3F800000}
+        core |= {0xEA0: 0x18, 0xEB0: 0x2000000, 0xEC0: 0xB} | _zero(0xED0, 0xF40)
+        core |= _fill(0xF50, 0xFC0, bits(s_x))
+        table = [0] * 115 + list(EXP_TABLE) + [65535, 1]
+        words = [table[i] | table[i + 1] << 16 for i in range(0, 258, 2)]
+        core |= {0x1050 + 16 * i: v for i, v in enumerate(words[:-1])}
+        core |= {0x1860 + 16 * i: v for i, v in enumerate(EXP_MORE)}
+        self.unit(0x1, core | {0x1850: words[-1]})
+        self._dst(2 * w, tmp, stride, rows)
+        self._finish(0x500)
+        self.unit(0x500, source | {0x2C0: tmp, 0x500: tmp}, a8=(0x2B0, 0x4F0))
+        self.unit(
+            0x1,
+            {
+                0xDF0: 0x16D100,
+                0xE30: 0x400080,
+                0xE40: 0x4000000,
+                0xE50: 0x800004,
+                0xEA0: 0,
+            }
+            | _fill(0xF50, 0xFC0, bits(1 / np.float32(s_y)))
+            | _zero(0xFD0, 0x1040),
+        )
+        self._dst(2 * k, dst, stride, rows)
+        self._finish(0x500)
 
 
 def whole(k: int, rows: int) -> bool:
@@ -702,6 +928,43 @@ def binary_model(op, shape, cal, order=("a", "b"), slot_table=None):
     )
 
 
+def softmax_queues(k: int, cal: dict, rows=1, cores=1, slot_table=None):
+    if not 2 <= k <= K_MAX or not 1 <= rows <= ROWS_MAX or cores not in KINDS:
+        raise ValueError(
+            f"softmax {rows}x{k}, {cores} cores: 2 <= k <= {K_MAX}, 1 or 3 cores"
+        )
+    if cal["y"][1]:
+        raise ValueError("y must have zero point 0")
+    first, stride = KINDS[cores].index(2), r32(2 * k)
+    work = tiles(k, rows, cores)
+    flat, index, end = [t for w in work for t in w], 0, {}
+    words = [4 * k * at for at, _ in flat] * 2
+    main, share = [Main(2) for _ in range(cores)], MEMORY[cores] // cores // 32 * 32
+    for core, q in enumerate(main):
+        mem = Memory(cores, core * share, (core + 1) * share)
+        mem.scratch += core * (SCRATCH_BYTES // cores // 32 * 32)
+        most = max((n for _, n in work[core]), default=0)
+        px, a, tmp, y, py = (mem(v) for v in (4, *[stride * most] * 3, 4))
+        for _, n in work[core]:
+            width, r = runs(k, n)
+            q.param(gs.slot_param(0), gs.param_offset(len(words), 0, index), px)
+            q.quant(gs.slot_io(0), px, a, *cal["a"], width, r, stride)
+            q.softmax(a, tmp, y, cal["a"][0], cal["y"][0], k, n, stride)
+            at = gs.param_offset(len(words), 0, len(flat) + index)
+            q.param(gs.slot_param(1), at, py)
+            q.dequant(gs.slot_io(1), py, y, *cal["y"], width, r, stride)
+            index += 1
+        end[first + core] = 1
+    c3, c4 = ([Copy(kind, 2) for _ in range(cores)] for kind in (3, 4))
+    return finish_queues(cores, main, c3, c4, end, 2, slot_table), words
+
+
+def softmax_model(k, cal, rows=1, cores=1, x="a", y="y", slot_table=None):
+    """Softmax over the last axis of ``x [rows, k]``; ``cal`` has ``a`` and ``y``."""
+    qs, words = softmax_queues(k, cal, rows, cores, slot_table)
+    return wrap(qs, io_words(b"", words), [(x, [rows, k])], (y, [rows, k]), cores)
+
+
 def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
     """The compiled model around the queues; float32 inputs and output."""
     segs = [lg.segment_bytes(q) for q in qs]
@@ -815,6 +1078,25 @@ def simulate(x: np.ndarray, g, eps: float, cal: dict) -> np.ndarray:
     return unit if g is None else grid("y", unit * grid("g", np.asarray(g, np.float64)))
 
 
+def simulate_softmax(x: np.ndarray, cal: dict) -> np.ndarray:
+    """What the softmax job computes. The distance below the row's maximum is rounded
+    to 1/2048; nine segments of 16 table steps each have a start (``EXP_MORE[-9:]``)
+    and a scale (steps per unit, 32 fraction bits) and are interpolated linearly."""
+    s_x, zp = cal["a"]
+    # the quantising lane holds 1 / s_x, so ties fall as they do for the product
+    q = np.asarray(x, np.float32) * np.float32(1 / np.float32(s_x))
+    q = np.clip(np.rint(q) + zp, 0, 65535)
+    d = np.rint((q - q.max(-1, keepdims=True)) * float(np.float32(s_x)) * 2048)
+    start = np.array([(v & 0xFFFF) - 65536 for v in EXP_MORE[-9:]])
+    scale = np.array(EXP_MORE[7:16]) / 2**32
+    seg = np.maximum(np.searchsorted(start, d, side="right") - 1, 0)
+    at = np.maximum((d - start[seg]) * scale[seg] + 112 + 16 * seg, 0)
+    table = [0] * 115 + list(EXP_TABLE) + [65535]
+    t = np.interp(at, np.arange(len(table)), table)
+    p = t / t.sum(-1, keepdims=True) / cal["y"][0]
+    return np.clip(np.rint(p), 0, 65535) * cal["y"][0]
+
+
 def random_norm(rng) -> tuple[int, int, int, int]:
     """``(rows, k, cores, g given)``, odd and round sizes, small ones more often."""
     while True:
@@ -876,6 +1158,38 @@ def _device_norms(shapes) -> int:
     return 1 if bad else 0
 
 
+def _device_softmax(count: int, seed: int) -> int:
+    out = os.environ.get("AXERA_NORM_GEN_OUT", ".")
+    rng, bad = np.random.default_rng(seed), 0
+    for _ in range(count):
+        rows, k, cores, _ = random_norm(rng)
+        amp = 10 ** rng.uniform(-1, 1.5)
+        x = (rng.uniform(-1, rng.uniform(0, 1), (rows, k)) * amp).astype(np.float32)
+        ref = np.exp(x.astype(np.float64) - x.max(-1, keepdims=True))
+        ref /= ref.sum(-1, keepdims=True)
+        cal = {"a": minmax16(x), "y": minmax16(ref)}
+        model = softmax_model(k, cal, rows, cores)
+        got = _run(os.path.join(out, "softmax.axmodel"), model, {"a": x})
+        what = f"softmax {rows} x {k}, {cores} core(s), range {np.ptp(x):.1f}: "
+        if isinstance(got, str):
+            bad += 1
+            print(what + "device error", got, flush=True)
+            continue
+        got = got.reshape(x.shape)
+        worst = (np.abs(got - simulate_softmax(x, cal)) / cal["y"][0]).max()
+        rel = np.abs(got - ref).max() / ref.max()
+        ok = worst < 3 and rel < 2e-3
+        bad += not ok
+        print(
+            f"{what}{worst:.1f} steps from the simulation, {rel:.1e} of the "
+            f"largest output from the float result"
+            f"{'' if ok else '  WRONG'}",
+            flush=True,
+        )
+    print(f"{count} softmaxes, {bad} bad")
+    return 1 if bad else 0
+
+
 def _device_binary(count: int, seed: int) -> int:
     path, bad = (
         os.path.join(os.environ.get("AXERA_NORM_GEN_OUT", "."), "binary.axmodel"),
@@ -923,9 +1237,12 @@ def main(argv: list[str]) -> int:
         return _device_norms([random_norm(rng) for _ in range(int(argv[1]))])
     if len(argv) == 3 and argv[0] == "random-binary":
         return _device_binary(int(argv[1]), int(argv[2]))
+    if len(argv) == 3 and argv[0] == "random-softmax":
+        return _device_softmax(int(argv[1]), int(argv[2]))
     print("usage: norm_gen.py device ROWS,K[,CORES[,G]] ...   (needs AXCL_LXD_VM)")
     print("       norm_gen.py random COUNT SEED")
     print("       norm_gen.py random-binary COUNT SEED")
+    print("       norm_gen.py random-softmax COUNT SEED")
     return 2
 
 

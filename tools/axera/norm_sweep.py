@@ -1,4 +1,4 @@
-"""Native Pulsar2 builds of elementwise ops and RMSNorm, for ``norm_gen.py``.
+"""Native Pulsar2 builds of elementwise ops, RMSNorm and Softmax, for ``norm_gen.py``.
 
 Usage::
 
@@ -7,9 +7,10 @@ Usage::
     norm_sweep.py device ROOT NAME ...   # native against generated, on the card
     norm_sweep.py fixture ROOT OUT.json.gz   # what the tests compare with
 
-``AMP`` is in percent. ``OP`` is a key of ``GRAPHS``: ``add`` and ``mul`` of two inputs,
+``AMP`` is in percent. ``OP`` is ``add`` and ``mul`` of two inputs,
 ``square``, ``mean`` (last axis, kept), ``sqrt``, ``addc`` (a constant scalar),
-``divrow`` (``[R, K] / [R, 1]``), ``mulc`` (a constant ``[K]``), and ``rms``:
+``divrow`` (``[R, K] / [R, 1]``), ``mulc`` (a constant ``[K]``), ``matmul`` (two
+activations, ``[R, K]`` by ``[K, 128]``), ``softmax`` (last axis), or ``rms``:
 ``y = x / sqrt(mean(x * x) + eps) * g`` with constants ``eps`` and ``g [K]``, the
 form of PLaMo's norms. Each goes to ``ROOT/<op>_r<R>k<K>_s<SEED>_a<AMP>_b<BITS>_npu<CORES>``.
 """
@@ -207,6 +208,8 @@ def generated(name: str, cal: dict, **kw) -> onnx.ModelProto:
         return ng.rms_model(k, gamma(k, seed), EPS, cal, rows, cores, **kw)
     if op in ("add", "mul"):
         return ng.binary_model(op.capitalize(), [rows, k], cal, **kw)
+    if op == "softmax":
+        return ng.softmax_model(k, cal, rows, cores, **kw)
     raise ValueError(f"{op} is not generated as a model of its own")
 
 
@@ -262,12 +265,12 @@ def fixture(root: str, out: str) -> int:
     for name in sorted(os.listdir(root)):
         case, d = parse_name(name), os.path.join(root, name)
         native = os.path.join(d, "out", "compiled.axmodel")
-        if not case or case[0] not in ("rms", "add", "mul") or case[2] < 2:
+        if not case or case[0] not in ("rms", "add", "mul", "softmax") or case[2] < 2:
             continue
         if not os.path.exists(native):
             continue
         want, cal = describe(gs.load_model(native)), calibration(d)
-        kw = {} if case[0] == "rms" else {"order": tuple(want["order"])}
+        kw = {} if case[0] in ("rms", "softmax") else {"order": tuple(want["order"])}
         got = describe(generated(name, cal, **kw))
         if sorted(got["slot_table"]) == sorted(want["slot_table"]):
             kw["slot_table"] = want["slot_table"]

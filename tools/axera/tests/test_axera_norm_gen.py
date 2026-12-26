@@ -34,13 +34,17 @@ def test_fixture_covers_the_range():
         op, rows, k, *_, cores = ns.parse_name(e["name"])
         if op == "rms" and rows < 4 and cores == 1 and (rows, k) != (2, 3000):
             assert e["name"] in equal  # the model is Pulsar2's
-    assert len(NATIVES) == 46 and len(equal) == 21
-    assert {ns.parse_name(e["name"])[0] for e in NATIVES} == {"rms", "add", "mul"}
+        if op == "softmax" and rows == cores == 1:
+            assert e["name"] in equal
+    assert len(NATIVES) == 60 and len(equal) == 29
+    ops = {ns.parse_name(e["name"])[0] for e in NATIVES}
+    assert ops == {"rms", "add", "mul", "softmax"}
 
 
 @pytest.mark.parametrize("e", NATIVES, ids=lambda e: e["name"])
 def test_generated_model_against_the_native_build(e):
-    kw = {} if e["name"].startswith("rms") else {"order": tuple(e["order"])}
+    one = e["name"].startswith(("rms", "softmax"))
+    kw = {} if one else {"order": tuple(e["order"])}
     if e["match"] == "equal":
         kw["slot_table"] = e["slot_table"]
     got = ns.describe(ns.generated(e["name"], e["cal"], **kw))
@@ -103,6 +107,27 @@ class Machine:
             assert r[0x9B0] == r[0xB60] == ng.r16(n) - 1
             v = x * word(0x2C0) + c * word(0x620) + offset
             data = np.floor(v / 2**15 + 0.5)
+        elif core in (0x16D224, 0x16D100):
+            assert (ctl, r[0x4E0]) == (0x100501, 2 * (r[0xBF0] + 1) - 1)
+            assert (r[0x500], r[0x510], r[0x550]) == (a, *more)
+            if core == 0x16D224:  # a job a row; the sum stays in the engine
+                n, w = size // 2, r[0xBF0] + 1
+                assert (r[0xC10] == 0x400440) == (n % 8 > 0) and w == -(-n // 8) * 8
+                if n % 8:
+                    assert (r[0xD10], r[0xCF0]) == (4 * n, r[0x310] + 1)
+                    assert r[0xD20] == 4 * (ng.r16(n) - n)
+                x = self.read(0, a, size, [more], r, "<u2").astype(np.float32)
+                table = [r[0x1050 + 16 * i] for i in range(129)]
+                assert table[-1] == 0x1FFFF and r[0xE80] == w // 8 - 1
+                # the arithmetic is simulate_softmax's; the store keeps the sum aside
+                self.soft = (r[0x730], x, f32(r[0xF50]))
+                data = np.zeros((len(x), w))
+            else:
+                at, x, s_x = self.soft
+                assert at == a
+                cal = {"a": (s_x, 0), "y": (1 / f32(r[0xF50]), 0)}
+                y = ng.simulate_softmax(x * np.float32(s_x), cal)
+                data = (y / cal["y"][0])[:, : (r[0x710] + 1) // 2]
         elif ctl == 0x100501:
             x = self.read(0, a, size, [more], r, "<u2").astype(float) - zp
             b = self.read(0, r[0x500], r[0x4E0] + 1, [(r[0x510], r[0x550])], r, "<u2")
@@ -250,6 +275,37 @@ def test_queues_compute_add_and_mul(op, n):
         assert np.abs(got - y).max() / cal["y"][0] < 3.5
 
 
+@pytest.mark.parametrize("cores", [1, 3])
+@pytest.mark.parametrize(
+    "rows, k",
+    [
+        (1, 2),
+        (1, 512),
+        (2, 8),
+        (3, 777),
+        (7, 300),
+        (64, 2048),
+        (5, 10240),
+        (128, 10240),
+    ],
+)
+def test_queues_compute_the_softmax(rows, k, cores):
+    rng = np.random.default_rng(rows + k)
+    a = ng.minmax16(rng.uniform(-6, 6, (rows, k)))
+    # on the grid of the input codes: which way a tie rounds is not the queues' doing
+    x = ((rng.integers(0, 65536, (rows, k)) - a[1]) * a[0]).astype(np.float32)
+    y = np.exp(x.astype(float) - x.max(-1, keepdims=True))
+    y /= y.sum(-1, keepdims=True)
+    cal = {"a": a, "y": ng.minmax16(y)}
+    want = ng.simulate_softmax(x, cal)
+    assert np.abs(want - y).max() < 2e-3 * y.max()
+    qs, words = ng.softmax_queues(k, cal, rows, cores)
+    for order in orders(cores, k):
+        m = Machine(qs, ng.io_words(b"", words), [x], 4 * x.size, cores)
+        got = m.run(order).reshape(x.shape)
+        assert np.abs(got - want).max() / cal["y"][0] < 1.5
+
+
 def test_a_missing_wait_is_caught(monkeypatch):
     """Without the wait for the transposed copy some engine order reads too early."""
     x = np.random.default_rng(0).uniform(-1, 1, (32, 512)).astype(np.float32)
@@ -294,6 +350,12 @@ def test_out_of_range_is_refused():
             ng.rms_queues(k, False, cal, 6, rows, cores)
     with pytest.raises(ValueError, match="zero point"):
         ng.rms_queues(8, False, cal | {"rt": (1e-3, 5)}, 6)
+    soft = {"a": (1e-3, 9), "y": (1e-5, 0)}
+    for k, rows, cores in ((1, 1, 1), (10241, 1, 1), (8, 0, 1), (8, 1, 2)):
+        with pytest.raises(ValueError):
+            ng.softmax_queues(k, soft, rows, cores)
+    with pytest.raises(ValueError, match="zero point"):
+        ng.softmax_queues(8, soft | {"y": (1e-5, 3)})
     with pytest.raises(ValueError, match="expected g"):
         ng.rms_model(8, np.ones(7), 1e-3, cal)
     with pytest.raises(ValueError, match="unknown op"):
