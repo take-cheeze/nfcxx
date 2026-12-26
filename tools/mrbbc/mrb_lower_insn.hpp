@@ -3531,8 +3531,48 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (n == 2) c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[0] + 2) + ")");  // (the call's value: the value set)
           break;
         }
+        // A blockless map, each, select, filter, reject, filter_map or flat_map is an Enumerator in CRuby. Where the next call
+        // on it is with_index(offset) or each_with_index with a block (`xs.map.with_index { |x, i| }`), the two are one loop
+        // (mrbbc_with_index, at the with_index's site): the blockless call emits nothing, its register keeps the receiver. Only
+        // the block literal and loads of other registers may come between, with no jump landing there. Any other use of the
+        // blockless call is an Enumerator (ENUM_SITE, or below).
+        // (each_line also beside a program's own, as StringIO's: mrbbc_with_index refuses a receiver that is not a String)
+        int fused_kind = -1;
+        std::size_t fused = SIZE_MAX;
+        if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
+            (sh.defined.count(name) == 0 || name == "each_line")) {
+          fused_kind = name == "each_line" ? kWiEachLine : name == "map" ? kWiMap : name == "each" ? kWiEach : (name == "select" || name == "filter") ? kWiSelect :
+                         name == "reject" ? kWiReject : name == "filter_map" ? kWiFilterMap : name == "flat_map" ? kWiFlatMap : -1;
+          for (std::size_t j = idx + 1; fused_kind >= 0 && j < insns.size() && j <= idx + 8; ++j) {
+            const mrb::Insn &nx = insns[j];
+            if (nx.args.empty()) break;
+            if (nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) {
+              if (nx.args[0] == x[0]) break;
+              continue;
+            }
+            if (nx.op == mrb::OP_SENDB && nx.args.size() >= 3 && nx.args[0] == x[0]) {
+              const std::string nn = method_name(nx.args[1]);
+              const unsigned nn_n = nx.args[2] & 0x0f, nn_k = nx.args[2] >> 4;
+              if (nn_k == 0 && ((nn == "with_index" && nn_n <= 1) || (nn == "each_with_index" && nn_n == 0)) &&
+                  sh.defined.count(nn) == 0)
+                fused = j;
+            }
+            break;
+          }
+          if (fused != SIZE_MAX) {
+            for (const mrb::Insn &jmp : insns) {
+              if (!is_jump_op(jmp.op)) continue;
+              const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
+              const std::size_t t = jump_target(jmp, s16(off));
+              if (t > in.pc && t <= insns[fused].pc) {
+                fused = SIZE_MAX;
+                break;
+              }
+            }
+          }
+        }
         // (ENUM_SITE, in a program with the prelude: any of enum_site_args whose value is kept)
-        if (in.op != mrb::OP_SENDB && k == 0 && n < 15 && idx + 1 < insns.size() && ((enum_site_args(sh, name) >> n) & 1) != 0 &&
+        if (fused == SIZE_MAX && in.op != mrb::OP_SENDB && k == 0 && n < 15 && idx + 1 < insns.size() && ((enum_site_args(sh, name) >> n) & 1) != 0 &&
             kept_enum_site(sh, irep, insns, idx)) {
           const CallArgs ca = emit_call_args(c, "esargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
           const std::string made = c.fresh(), isk = c.fresh();
@@ -3646,46 +3686,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_cvar_defined\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
-        // A blockless map, each, select, filter, reject, filter_map or flat_map is an Enumerator in CRuby. Where the next call
-        // on it is with_index(offset) or each_with_index with a block (`xs.map.with_index { |x, i| }`), the two are one loop
-        // (mrbbc_with_index, at the with_index's site): the blockless call emits nothing, its register keeps the receiver. Only
-        // the block literal and loads of other registers may come between, with no jump landing there. Any other use of the
-        // blockless call is an Enumerator (below).
-        // (each_line also beside a program's own, as StringIO's: mrbbc_with_index refuses a receiver that is not a String)
-        if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 &&
-            (sh.defined.count(name) == 0 || name == "each_line")) {
-          const int wk = name == "each_line" ? kWiEachLine : name == "map" ? kWiMap : name == "each" ? kWiEach : (name == "select" || name == "filter") ? kWiSelect :
-                         name == "reject" ? kWiReject : name == "filter_map" ? kWiFilterMap : name == "flat_map" ? kWiFlatMap : -1;
-          std::size_t fused = SIZE_MAX;
-          for (std::size_t j = idx + 1; wk >= 0 && j < insns.size() && j <= idx + 8; ++j) {
-            const mrb::Insn &nx = insns[j];
-            if (nx.args.empty()) break;
-            if (nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) {
-              if (nx.args[0] == x[0]) break;
-              continue;
-            }
-            if (nx.op == mrb::OP_SENDB && nx.args.size() >= 3 && nx.args[0] == x[0]) {
-              const std::string nn = method_name(nx.args[1]);
-              const unsigned nn_n = nx.args[2] & 0x0f, nn_k = nx.args[2] >> 4;
-              if (nn_k == 0 && ((nn == "with_index" && nn_n <= 1) || (nn == "each_with_index" && nn_n == 0)) &&
-                  sh.defined.count(nn) == 0)
-                fused = j;
-            }
-            break;
-          }
-          if (fused != SIZE_MAX) {
-            for (const mrb::Insn &jmp : insns) {
-              if (!is_jump_op(jmp.op)) continue;
-              const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
-              const std::size_t t = jump_target(jmp, s16(off));
-              if (t > in.pc && t <= insns[fused].pc) fused = SIZE_MAX;
-            }
-          }
-          if (fused != SIZE_MAX) {
-            if (sh.defined.count(name) == 0) sh.shadow.insert(name);
-            sh.with_index_sites[{&irep, insns[fused].pc}] = wk;
-            break;
-          }
+        if (fused != SIZE_MAX) {  // (a blockless iterator and the with_index after it, one loop: above)
+          if (sh.defined.count(name) == 0) sh.shadow.insert(name);
+          sh.with_index_sites[{&irep, insns[fused].pc}] = fused_kind;
+          break;
         }
         // A blockless each, each_with_index, each_entry or map whose Enumerator is kept in a local or stepped (kept_enum_site):
         // the Enumerator of to_enum(:name) for an Array, a Hash or a Range (mrbbc_enum_kept; any other receiver, or one with a
