@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# What the builds of nixpkgs packages found (docs/notes/nix-package.md): each program or object here is a small form of one.
+cd "$(dirname "$0")" || exit 1
+root=$PWD/../.. fail=0
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+export NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=none
+cxx=$root/nfcxx cc=$root/nfcc
+x86=0; [ "$(uname -sm)" = "Linux x86_64" ] && x86=1
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; head -20 "$tmp/log"; fail=1; }
+check() { local name=$1; shift; if "$@" > "$tmp/log" 2>&1; then ok "$name"; else bad "$name"; fi; }
+prints() { local want=$1; shift; "$@" > "$tmp/out" 2>&1; cat "$tmp/out"; [ "$(cat "$tmp/out")" = "$want" ]; }
+
+# --- names
+names() {
+  LC_ALL=C "$cxx" -std=c++20 -c names.cpp -o "$tmp/names.o" && nm "$tmp/names.o" | LC_ALL=C awk '$2 ~ /[TWBD]/ {print $3}' | LC_ALL=C sort > "$tmp/names" &&
+    diff <(LC_ALL=C comm -13 "$tmp/names" names.txt) /dev/null
+}
+[ "$(uname -s)" = Linux ] && check "symbol names are gcc's (class values, names outside ASCII, the C locale)" names
+strings() { "$cxx" -std=c++26 -freflection strings_a.cpp strings_b.cpp -o "$tmp/s" && prints "abc xyzw 0" "$tmp/s"; }
+check "static strings of two files" strings
+
+# --- classes by value: with this compiler's objects alone, and with g++'s on each side
+if [ $x86 = 1 ]; then
+  classes() {
+    local o=$1
+    "$cxx" "$o" -c classes_a.cpp -o "$tmp/na.o" && "$cxx" "$o" -c classes_b.cpp -o "$tmp/nb.o" && "$cxx" "$tmp/na.o" "$tmp/nb.o" -o "$tmp/c" && "$tmp/c" || return 1
+    g++ "$o" -w -c classes_a.cpp -o "$tmp/ga.o" 2>/dev/null && g++ "$o" -w -c classes_b.cpp -o "$tmp/gb.o" || return 0   # (no _Float16)
+    g++ "$tmp/na.o" "$tmp/gb.o" -o "$tmp/c" && "$tmp/c" && g++ "$tmp/ga.o" "$tmp/nb.o" -o "$tmp/c" && "$tmp/c"
+  }
+  check "classes with half floats or padding by value, -O0" classes -O0
+  check "classes with half floats or padding by value, -O2" classes -O2
+fi
+
+# --- C
+check "__has_extension in C" "$cc" -c extension.c -o "$tmp/e.o"
+if [ $x86 = 1 ]; then
+  run_c() { "$cc" "$@" -o "$tmp/r" && "$tmp/r"; }
+  check "asm: %= in several functions" run_c -O2 asm_unique.c
+  check "a vector element whose number is not a constant" run_c -O2 selector.c
+  avx_macro() { "$cc" -mavx -dM -E - < /dev/null | grep -q '__AVX__ 1' && "$cc" -O2 -mavx -c avx.c -o "$tmp/avx.o"; }
+  check "nfcc -mavx: the macros, and the helpers' target" avx_macro
+  grep -qw avx /proc/cpuinfo 2>/dev/null && check "nfcc -mavx: the program" run_c -O2 -mavx avx.c
+fi
+# --- the order of the link's options
+order() {
+  printf 'int zz_a(void) { return 1; }\n' > "$tmp/a.c"; printf 'int zz_b(void) { return 2; }\n' > "$tmp/b.c"
+  "$cc" -fPIC -c "$tmp/a.c" -o "$tmp/a.o" && "$cc" -fPIC -c "$tmp/b.c" -o "$tmp/b.o" && ar rcs "$tmp/liba.a" "$tmp/a.o" && ar rcs "$tmp/libb.a" "$tmp/b.o" || return 1
+  "$cc" -shared -Wl,--whole-archive "$tmp/liba.a" -Wl,--no-whole-archive "$tmp/libb.a" -o "$tmp/o.so" && nm -D "$tmp/o.so" > "$tmp/syms"
+  cat "$tmp/syms"; grep -q ' T zz_a$' "$tmp/syms" && ! grep -q zz_b "$tmp/syms"
+}
+[ "$(uname -s)" = Linux ] && check "nfcc: --whole-archive is for the archives after it" order
+printf 'int x;\n' > "$tmp/w.cpp"
+warns() { "$cxx" -wd981 -c "$tmp/w.cpp" -o "$tmp/w.o" 2>&1 | grep 'unknown option -wd981'; }
+check "-wd981 is an unknown option" warns
+
+# --- -fsanitize=undefined
+report() { # KIND ARG TEXT
+  local got; got=$("$tmp/u" "$1" "$2" 2>&1); [[ $got == *"$3"* ]] || { echo "$1 $2: want $3, got $got"; return 1; }
+}
+cp ubsan.c "$tmp/c.c"; cp ubsan.c "$tmp/x.cpp"
+sanitize() { # DRIVER FILE FLAGS...
+  local d=$1 f=$2; shift 2
+  "$d" "$@" -fsanitize=undefined "$f" -o "$tmp/u" || return 1
+  report 0 1 ':7: runtime error: signed integer overflow' && report 0 0 2147483647 && report 1 0 ':8: runtime error: division by zero' &&
+    report 1 5 1 && report 2 0 ':9: runtime error: shift exponent' && report 3 1 ':10: runtime error: index out of bounds' &&
+    report 4 1 ':11: runtime error: null pointer' && report 5 0 'runtime error: execution reached an unreachable' &&
+    report 6 1 ':13: runtime error: value is outside the range' && report 6 0 0 && report 7 1 ':14: runtime error: signed integer overflow: division'
+}
+for o in -O0 -O2 -g; do
+  check "nfcxx -fsanitize=undefined: the reports, $o" sanitize "$cxx" "$tmp/x.cpp" $o
+  check "nfcc -fsanitize=undefined: the reports, $o" sanitize "$cc" "$tmp/c.c" $o
+done
+exit $fail
