@@ -212,11 +212,7 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
         uint64_t w = 0;
         if (tag_of(v) == MRBBC_INT) w = (uint64_t)int_of(v);
         else if (tag_of(v) == MRBBC_FLT) w = (uint64_t)(int64_t)flt_of(v);
-        else if (tag_of(v) == MRBBC_BIG) { /* (the low bits of its two's complement) */
-          const MBig *big = (const MBig *)ptr_of(v);
-          w = big->d[0] | (uint64_t)(big->n > 1 ? big->d[1] : 0) << 32;
-          if (big->neg) w = 0 - w;
-        }
+        else if (tag_of(v) == MRBBC_BIG) w = big_low_bits(v);
         else w = (uint64_t)int_arg(v);
         for (b = 0; b < d.size; b++) buf[d.big ? d.size - 1 - b : b] = (unsigned char)(w >> (8 * b));
       }
@@ -350,7 +346,7 @@ static void unpack_into(MV *out, const MStr *s, const MStr *fmt, int one, MV *fi
           if (d.sign || w <= (uint64_t)INT64_MAX) v = int_value((int64_t)w);
           else int_of_u64(&v, w);
         }
-        rc_push_item(&ary_of(out)->items[ary_of(out)->len++], v);  /* (there is room, and the Array is this call's own) */
+        mv_store_counted(&ary_of(out)->items[ary_of(out)->len++], v);  /* (there is room, and the Array is this call's own) */
       }
       continue;
     }

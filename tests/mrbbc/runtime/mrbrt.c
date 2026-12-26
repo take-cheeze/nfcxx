@@ -30325,6 +30325,13 @@ RT_SHARED void int_of_u64(MV *dst, uint64_t w) {
   bn_free(&big);
 }
 
+/* The low 64 bits of a Bignum's two's complement (Array#pack) */
+RT_SHARED uint64_t big_low_bits(const MV *v) {
+  const MBig *big = (const MBig *)ptr_of(v);
+  const uint64_t w = big->d[0] | (uint64_t)(big->n > 1 ? big->d[1] : 0) << 32;
+  return big->neg ? 0 - w : w;
+}
+
 /* exc 0 (Integer(s, exception: false)): an invalid String is nil, not an ArgumentError; a bad radix still raises */
 RT_SHARED void kernel_integer_str(MV *dst, const MV *str, long base, int exc) {
   const MStr *s = str_of(str);

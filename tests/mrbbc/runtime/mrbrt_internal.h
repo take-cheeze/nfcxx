@@ -971,6 +971,7 @@ RT_SHARED void hash_invert(MV *dst, const MV *recv);
 RT_SHARED void hash_transform_keys(MV *dst, const MV *recv, const MV *blk);
 RT_SHARED void hash_transform_values(MV *dst, const MV *recv, const MV *blk);
 RT_SHARED void int_of_u64(MV *dst, uint64_t w);
+RT_SHARED uint64_t big_low_bits(const MV *v);
 RT_SHARED long intern_lookup(const char *name);
 RT_SHARED void kernel_float(MV *dst, const MV *v, int exc);
 RT_SHARED void kernel_integer_str(MV *dst, const MV *str, long base, int exc);
