@@ -5457,6 +5457,11 @@ class Rational
     })
   end
 
+  def __super__div(other); me = self
+    raise ZeroDivisionError, "divided by 0" if other == 0
+    (me / other).floor
+  end
+
   def __super__round_half(digits, half); me = self; me.__super__round(digits, half: half); end
 
   def __super__op_pow(other); me = self

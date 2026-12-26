@@ -24185,6 +24185,8 @@ void mrbbc_send_core(MV *ret, MV *argv, MV *blk, long argc, long kw, const char 
   int id;
   /* (the empty keywords of a call of `(...)` are none) */
   if (kw == 1 && tag_of(&argv[argc + 1]) == MRBBC_HASH && hash_of(&argv[argc + 1])->len == 0) kw = 0;
+  /* a prelude's form for another count of arguments (attr_accessor with no names) is not this call's */
+  if (d != NULL && !kw && (argc < d->min || (d->max >= 0 && argc > d->max)) && core_shape(c, name) != NULL) d = NULL;
   if (tag_of(&argv[0]) == MRBBC_CLS && strcmp(name, "[]") == 0 && hash_class_aref(ret, &argv[0], argv + 1, argc + (kw == 1))) return;
   if (d == NULL && weakref_forward(ret, argv, blk, argc, kw, name)) return;
   if (d == NULL && kernel_output(&argv[0], name) && (!kw || name[0] == 'w')) {
@@ -43807,7 +43809,10 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       /* Integer#div and Float#div: the quotient floored to an Integer (ZeroDivisionError for a zero divisor) */
       MV q = nil_value();
       double x, y;
-      if (tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_BIG && tag_of(recv) != MRBBC_FLT) no_method("div", recv);
+      if (tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_BIG && tag_of(recv) != MRBBC_FLT) {
+        if (prelude_core(dst, recv, "div", arg, 1, NULL)) return;
+        no_method("div", recv);
+      }
       if ((tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG) && (tag_of(arg) == MRBBC_INT || tag_of(arg) == MRBBC_BIG)) {
         mrbbc_binop(MRBBC_OP_DIV, &q, recv, arg);
         rc_fput(dst, q);
