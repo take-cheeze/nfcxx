@@ -13,6 +13,7 @@ on:
       - "tests/lean/**"
       - "tests/lean-pathb/**"
       - "scripts/lean-pathb-run.sh"
+      - "scripts/vision_onnx.py"
       - "scripts/pathb-qbe-emit.rb"
       - "scripts/pathb-cg.rb"
       - "tools/pathb-cg/**"
@@ -49,7 +50,7 @@ jobs:
 
       - name: Proofs and tools (lake)
         working-directory: lean
-        run: lake build NfcxxIR LeanPathB Autograd Arith nfcxx_ir onnx_autograd proved_arith
+        run: lake build NfcxxIR LeanPathB Autograd Arith Vision nfcxx_ir onnx_autograd proved_arith vision_onnx
 
       - name: The IR checker on the goldens
         run: bash tests/lean/run.sh
@@ -71,3 +72,10 @@ jobs:
 
       - name: The proved arithmetic as a library
         run: bash tests/lean-pathb/arith/run.sh
+
+      - name: The proved filters against ffmpeg and OpenCV
+        run: |
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python3 -m venv "$RUNNER_TEMP/vision"
+          "$RUNNER_TEMP/vision/bin/pip" install -q onnx==1.24.0 onnxruntime==1.29.0 opencv-python-headless
+          PATH="$RUNNER_TEMP/vision/bin:$PATH" bash tests/lean-pathb/vision/run.sh

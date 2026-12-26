@@ -1,0 +1,16 @@
+64 48/negate
+64 48
+70 40/hflip/negate/vflip/hflip/negate/transpose/transpose
+70 40/cv.gaussian 3/cv.gaussian 5/cv.blur 2
+33 65/threshold binary 100 255/ff.erosion/cv.dilate 2/crop 3 4 20 30/border wrap 3 5 7 2
+67 50/ff.convolution ffmpeg 1 1 4 0 1 2 1 2 4 2 1 2 1
+67 50/ff.convolution reflect101 1 1 0 128 1 0 -1 2 0 -2 1 0 -1/transpose
+67 50/ff.convolution reflect101 2 13256071 30 0 1 2 3 2 1 2 4 6 4 2 3 6 9 6 3 2 4 6 4 2 1 2 3 2 1
+67 50/cv.filter2d 1 1 0 -1 0 -1 5 -1 0 -1 0
+67 50/cv.filter2d 1 3 0 -1 0 -1 5 -1 0 -1 0
+67 50/cv.filter2d 1 1 0 200 0 0 0 0 0 0 0
+67 50/cv.filter2d 1 1 0 1
+67 50/crop 60 0 10 10
+2 2/cv.blur 3
+67 50/sepia
+0 5/negate
