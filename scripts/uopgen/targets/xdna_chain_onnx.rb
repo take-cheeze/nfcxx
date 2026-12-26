@@ -8,7 +8,9 @@
 # logits; the NPU gets what is between two attentions, tools/xdna-llm/decoder_xdna.py does the attention on the host.
 # Nothing is guessed: an unknown op, attribute or shape on the way, or an op beside it that reads any of its values,
 # is an error.
+require_relative "../expr"
 require_relative "onnx_model"
+require_relative "xdna_map"
 
 module UopGen
   module XdnaChainOnnx
@@ -22,6 +24,7 @@ module UopGen
     class Importer
       def initialize(graph)
         @g = graph
+        skip_plain
         @by = {} # value -> the node that makes it
         @uses = Hash.new { |h, k| h[k] = [] }
         @const = graph.initializers.dup
@@ -33,6 +36,44 @@ module UopGen
         @outs = graph.outputs.map(&:name)
         @seen = {}.compare_by_identity
         @epss = []
+      end
+
+      # between fp16 and fp32: nothing to do here, the cores hold the stream in fp32.  And the clip to fp16's range that an
+      # fp16 export has after every add: a stream that leaves it is not clipped here
+      def skip_plain
+        outs = @g.outputs.map(&:name)
+        ints = @g.inputs.reject { |i| FLOATS.include?(i.dtype) }.map(&:name)
+        as = {}
+        @g.nodes.each { |n| n.inputs.map! { |i| as.fetch(i, i) } }
+        gone = @g.nodes.select do |n|
+          n.inputs.map! { |i| as.fetch(i, i) } # the graph's nodes are in the order of their use
+          next if outs.include?(n.outputs[0]) || ints.include?(n.inputs[0])
+          next unless (n.op_type == "Cast" && FLOATS.include?(n["to"])) || (n.op_type == "Clip" && wide?(n))
+
+          as[n.outputs[0]] = n.inputs[0]
+        end
+        @g.nodes.reject! { |n| gone.any? { |x| x.equal?(n) } }
+      end
+
+      def wide?(n)
+        lo, hi = n.inputs[1, 2].to_a.map { |i| scalar(@g.initializers[i]) }
+        n.attrs.empty? && lo && hi && lo <= -64_000 && hi >= 64_000
+      end
+
+      # the number in a tensor of one, nil: it is not that
+      def scalar(t)
+        return unless t && t.size == 1
+
+        case t.dtype
+        when OM::FLOAT then t.data.unpack1("e")
+        when OM::FLOAT16
+          u = t.data.unpack1("v")
+          e = (u >> 10) & 31
+          return if e == 31
+
+          m = (u & 1023) / 1024.0
+          (u >> 15 == 1 ? -1 : 1) * (e.zero? ? m * 2.0**-14 : (1 + m) * 2.0**(e - 15))
+        end
       end
 
       def fail!(msg) = raise(XdnaChain::Unplannable, msg)
@@ -165,6 +206,15 @@ module UopGen
         [v, gain, rope, n]
       end
 
+      # the graph's inputs that a value depends on
+      def sources(v, seen = {})
+        return [] if v.empty? || seen[v]
+
+        seen[v] = true
+        n = @by[v]
+        (n ? n.inputs.flat_map { |i| sources(i, seen) } : @g.inputs.map(&:name) & [v]).uniq.sort
+      end
+
       ATTN = { "num_heads" => nil, "kv_num_heads" => nil, "scale" => nil, "local_window_size" => nil, "do_rotary" => [0, 1],
                "rotary_interleaved" => [0], "softcap" => [0.0], "smooth_softmax" => [0], "qk_output" => [0] }.freeze
 
@@ -195,31 +245,91 @@ module UopGen
         rope.each { |r| fail!("#{what(a)}: rope table #{r}") unless @const[r] && FLOATS.include?(@const[r].dtype) && @const[r].dims[1..] == [hd / 2] }
         past = a.inputs[3, 2]
         fail!("#{what(a)}: its cache is not an input of the graph") unless past.all? { |i| @g.inputs.any? { |gi| gi.name == i } }
-        fail!("#{what(a)}: more inputs") if a.inputs[9..].to_a.any? { |i| !i.empty? }
+        fail!("#{what(a)}: more inputs") if [a.inputs[9], *a.inputs[11..]].any? { |i| i && !i.empty? }
+        # the mask that is added to the scores: like the others not looked at, but it must be one
+        bias = a.inputs[10].to_s
+        fail!("#{what(a)}: a bias of the scores from #{sources(bias)}") unless bias.empty? || (sources(bias) - %w[attention_mask input_ids]).empty?
         extra = a.outputs[1..].reject(&:empty?)
         fail!("#{what(a)}: #{extra} are read") unless extra.all? { |o| @uses[o].empty? }
         scale = a["scale"].to_f
         win = a["local_window_size"] || -1
-        shape = { nh: nh, nkv: nkv, hd: hd, scale: scale.zero? ? hd**-0.5 : scale, window: [win, 0].max, cos: rope[0], sin: rope[1] }
-        [a.outputs[0], { "q" => q[0], "k" => k[0], "v" => v[0] }, { qn: q[2], kn: k[2] }, shape]
+        shape = { nh: nh, nkv: nkv, hd: hd, scale: scale.zero? ? hd**-0.5 : scale }
+        # a layer's own: Gemma's have two kinds of windows and ropes
+        own = { qn: q[2], kn: k[2], window: [win, 0].max, cos: rope[0], sin: rope[1] }
+        [a.outputs[0], { "q" => q[0], "k" => k[0], "v" => v[0] }, own, shape]
       end
 
-      # silu(gate) * up of the normed x, then down -> [its output, the matrices]
+      # an activation's node -> its expression of x (xdna_map.rb), nil: not one
+      def activation(n, x)
+        case [n.domain, n.op_type]
+        when ["", "Sigmoid"], ["", "Relu"], ["", "Tanh"] then take(n) && [n.op_type.downcase, x]
+        when ["", "Gelu"]
+          take(n, { "approximate" => %w[none tanh] })
+          [n["approximate"] == "tanh" ? "gelu_tanh" : "gelu", x]
+        when ["com.microsoft", "FastGelu"] then take(n) && ["gelu_tanh", x]
+        when ["com.microsoft", "Gelu"] then take(n) && ["gelu", x]
+        when *%w[HardSwish HardSigmoid LeakyRelu Clip Neg Exp].map { |o| ["", o] }
+          take(n, { "alpha" => nil, "beta" => nil })
+          XdnaMap.from_shared(Expr.from_onnx(n, [x], ->(c) { scalar(@g.initializers[c]) }))
+        end
+      rescue Expr::Error, XdnaMap::Error => e
+        fail!(e.message)
+      end
+
+      # the element-wise value v of the matmuls' results names {value => "a"..} -> its expression; nodes: those on the way
+      def expr(v, names, nodes)
+        return names[v] if names[v]
+
+        n = @by[v] or fail!("#{v}: not of the MLP")
+        nodes << n
+        fail!("#{what(n)}: more than one input or output") unless n.outputs.size == 1 && (n.inputs.size <= 2 || n.op_type == "Clip")
+        if n.op_type == "Mul" && n.domain.empty?
+          take(n)
+          x, y = n.inputs.map { |i| expr(i, names, nodes) }.sort_by { |e| e.is_a?(Array) ? 0 : 1 }
+          return ["silu", y] if x == ["sigmoid", y]
+
+          return ["*", x, y]
+        end
+        fail!("#{what(n)}: not an activation") unless n.inputs.size == 1 || n.op_type == "Clip"
+        activation(n, expr(n.inputs[0], names, nodes)) || fail!("#{what(n)}: not an activation")
+      end
+
+      # the MLP of the normed x: one matmul or two (the gate and what it scales), their map, down -> [its output, the
+      # matrices, the map]
       def mlp(x)
-        a, b = readers(x, 2)
-        wa, wb = matmul(a, x), matmul(b, x)
-        sig = [a, b].flat_map { |m| @uses[m.outputs[0]] }.find { |n| n.op_type == "Sigmoid" } or fail!("#{x}: no SiLU after it")
-        gate, up, wg, wu = sig.inputs[0] == a.outputs[0] ? [a, b, wa, wb] : [b, a, wb, wa]
-        take(sig)
-        act = readers(gate.outputs[0], 2).find { |n| !n.equal?(sig) }
-        mul = ->(n, l, r) { fail!("#{what(n)}: expected #{l} * #{r}") unless n.op_type == "Mul" && n.inputs.sort == [l, r].sort; take(n) }
-        mul[act, gate.outputs[0], sig.outputs[0]]
-        readers(sig.outputs[0], 1)
-        prod, = readers(up.outputs[0], 1)
-        mul[prod, act.outputs[0], up.outputs[0]]
-        readers(act.outputs[0], 1)
-        d, = readers(prod.outputs[0], 1)
-        [d.outputs[0], { "gate" => wg, "up" => wu, "down" => matmul(d, prod.outputs[0]) }]
+        ms = @uses[x]
+        fail!("#{x}: #{ms.size} readers, expected the MLP's 1 or 2") unless [1, 2].include?(ms.size)
+        ms = readers(x, ms.size)
+        ws = ms.map { |m| matmul(m, x) }
+        outs = ms.map { |m| m.outputs[0] }
+        # down: the next MatMul
+        v = outs[0]
+        until (n = @uses[v].last)&.op_type == "MatMul"
+          fail!("#{v}: no matmul after it") unless n && n.outputs.size == 1
+          v = n.outputs[0]
+        end
+        d, = readers(v, 1)
+        nodes = []
+        e = expr(v, outs.zip(%w[a b]).to_h, nodes)
+        if ms.size == 2 && e[0] == "*" && e[2] == "a" # the gate is what the function is of
+          ws.reverse!
+          e = expr(v, outs.zip(%w[b a]).to_h, [])
+        end
+        fail!("#{x}: not every matmul reaches #{what(d)}") unless XdnaMap.inputs(e).size == ms.size
+        (outs + nodes.map { |k| k.outputs[0] } - [v]).each do |o|
+          fail!("#{o} is an output of the graph") if @outs.include?(o)
+          bad = @uses[o].find { |u| nodes.none? { |k| k.equal?(u) } } and fail!("#{what(bad)}: reads #{o}, one of its readers beside the MLP")
+        end
+        [d.outputs[0], { **(ms.size == 2 ? { "gate" => ws[0] } : {}), "up" => ws[-1], "down" => matmul(d, v) }, e]
+      end
+
+      # the norm that Gemma has after o and after down, before the add -> [its output, the gain's name], or y as it is
+      def post_norm(y)
+        n = @uses[y].first
+        return [y, nil] unless n&.op_type == "SimplifiedLayerNormalization"
+
+        readers(y, 1)
+        norm(n, y)
       end
 
       def run
@@ -229,24 +339,34 @@ module UopGen
         table = floats(emb[0].inputs[0], nil, emb[0])
         @hid = table.dims[1]
         s = emb[0].outputs[0]
+        times = 1.0
+        if (n = @uses[s].first)&.op_type == "Mul" && n.domain.empty?
+          readers(s, 1)
+          times = scalar(@const[(n.inputs - [s])[0]]) or fail!("#{what(n)}: the embedding times something that is not a number")
+          take(n)
+          s = n.outputs[0]
+        end
         first = @uses[s].find { |n| n.op_type == "SimplifiedLayerNormalization" } or fail!("#{s}: no norm after the embedding")
         x, gain = norm(first, s)
         layers = []
         shapes = []
         until (r = @uses[x]).size == 1
-          y, mats, qk, shape = attention(x, readers(x, 3))
+          y, mats, own, shape = attention(x, readers(x, 3))
           o, = readers(y, 1)
           mats["o"] = matmul(o, y)
           check_stream(s, x)
-          m, s2, mgain = add_norm(s, o.outputs[0])
+          y, post = post_norm(o.outputs[0])
+          m, s2, mgain = add_norm(s, y)
           fail!("layer #{layers.size}: the stream ends before the MLP") unless s2
-          d, mm = mlp(m)
+          d, mm, act = mlp(m)
+          d, post2 = post_norm(d)
           mats.merge!(mm)
           check_stream(s2, m)
           prev = gain
           x, s, gain = add_norm(s2, d)
-          layers << { mats: mats.transform_values { |w| w.slice(:name, :t) }, attn_norm: prev, mlp_norm: mgain, **qk }
-          shapes << [mats.transform_values { |w| w.values_at(:k, :n) }, shape, qk.transform_values(&:nil?)]
+          layers << { mats: mats.transform_values { |w| w.slice(:name, :t) }, attn_norm: prev, mlp_norm: mgain,
+                      post_attn: post, post_mlp: post2, **own }
+          shapes << [mats.transform_values { |w| w.values_at(:k, :n) }, shape, act, [own[:qn], post, post2].map(&:nil?)]
           fail!("layer #{layers.size - 1} is not like layer 0") unless shapes.last == shapes[0]
           break unless s # the last norm; its matmul is the head
         end
@@ -272,15 +392,16 @@ module UopGen
         fail!("outputs #{rest_out} are not of a layer") unless rest_out.empty?
         fail!("different epsilons #{@epss.uniq}") unless @epss.uniq.size == 1
 
-        mats, shape, = shapes[0]
-        { spec: spec(mats, shape, w[:n]),
-          model: { embed: emb[0].inputs[0], head: w.slice(:name, :t), final_norm: gain, vocab: w[:n], hid: @hid, **shape, layers: layers } }
+        mats, shape, act, (_, *post) = shapes[0]
+        fail!("only one of a layer's two sums has a norm of what it adds") unless post.uniq.size == 1
+        { spec: spec(mats, shape, w[:n], act, !post[0], layers.size),
+          model: { embed: emb[0].inputs[0], embed_scale: times, head: w.slice(:name, :t), final_norm: gain, vocab: w[:n], hid: @hid, **shape, layers: layers } }
       end
 
-      def spec(m, a, vocab)
-        fail!("gate #{m["gate"]}, up #{m["up"]}") unless m["gate"] == m["up"]
-        XdnaChain.layers_spec(hid: @hid, q: a[:nh] * a[:hd], kv: a[:nkv] * a[:hd], inter: m["gate"][1], vocab: vocab, bits: 8,
-                              eps: @epss[0])
+      def spec(m, a, vocab, act, post, layers)
+        fail!("gate #{m["gate"]}, up #{m["up"]}") unless [nil, m["up"]].include?(m["gate"])
+        XdnaChain.layers_spec(hid: @hid, q: a[:nh] * a[:hd], kv: a[:nkv] * a[:hd], inter: m["up"][1], vocab: vocab, layers: layers,
+                              bits: 8, eps: @epss[0], act: act, post: post)
       end
     end
   end

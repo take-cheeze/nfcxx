@@ -17,7 +17,7 @@ from chain_design import COLS, CORES, NCORE, PIECE, ROWS
 
 HERE = Path(__file__).parent
 PLANNER = HERE.parents[1] / "scripts/uopgen/targets/xdna_chain.rb"
-FIELDS = "rep nk groups residual rgain add norm ngain swiglu output".split()
+FIELDS = "rep nk groups residual rgain add norm ngain maps mstep mfn output".split()
 # record r's field i is word 1 + max_recs i + r of the config piece
 
 
@@ -37,29 +37,34 @@ class Plan:
         return self.KINDS[kind]["weight_bytes"]
 
     def pack_launch(self, kind, mats, gains):
-        """a launch's weight buffer: mats {name: (int codes [n, k], row scales)} (fewer rows than planned: the
-        rest are 0), gains {name: [HID]}"""
+        """a launch's weight buffer: mats {name: (int codes [rows, cols], row scales)}, gains {name: [width]}.  The plan's
+        padding is 0: of the rows (of each half, if a map takes pairs), the columns and the gains"""
         k, p = self.KINDS[kind], self.p
         cfg = np.zeros(PIECE, np.int32)
         cfg[:p["cfg_words"]] = k["config"]
         g = np.zeros((p["max_gains"], self.HID), np.float32)
         for i, n in enumerate(k["gains"]):
-            g[i] = gains[n]
+            g[i, :p["width"]] = gains[n]
         head = np.concatenate([cfg.view(np.float32), g.reshape(p["max_gains"], NCORE, -1).transpose(1, 0, 2).reshape(-1)])
         out = np.zeros((self.HEADB + k["weight_bytes"]), np.uint8)
         out[:head.size * 4] = head.view(np.uint8)
         w = []
         for m in k["matrices"]:
             q, s = mats[m["name"]]
-            if len(q) < m["n"]:
-                q, s = np.concatenate([q, np.zeros((m["n"] - len(q), m["k"]), q.dtype)]), np.pad(s, (0, m["n"] - len(q)))
+            assert q.shape[1] == m["cols"] and len(q) <= m["rows"], f"{kind} {m['name']}: {q.shape}, planned {m['rows'], m['cols']}"
+            if q.shape != (m["n"], m["k"]):
+                h = 2 if m["pairs"] else 1
+                r = np.arange(len(q)) if h == 1 else np.concatenate([np.arange(len(q) // 2) + i * m["n"] // 2 for i in range(2)])
+                q0, s0 = q, s
+                q, s = np.zeros((m["n"], m["k"]), q.dtype), np.zeros(m["n"], np.float32)
+                q[r, :m["cols"]], s[r] = q0, s0
             w += [self.pack(q, s, self.order(m, j)) for j in range(m["parts"])]
         out[self.HEADB:] = np.concatenate(w, 1).reshape(-1)
         return out
 
     def order(self, m, part):
-        """the rows of a part of a matrix.  A part is a range of them, but for swiglu's (pairs): a range of each core's,
-        its groups alternate 16 gate rows and the same 16 up rows"""
+        """the rows of a part of a matrix.  A part is a range of them, but for those that a map takes in pairs: a range of
+        each core's, its groups alternate 16 rows of the first half and the same 16 of the second"""
         n = m["n"]
         if not m["pairs"]:
             return slice(part * n // m["parts"], (part + 1) * n // m["parts"])
@@ -149,6 +154,7 @@ def design(L, kind):
     def K(name, args):
         return ExternalFunction(f"{name.lower()}_c", source_file=src, arg_types=args,
                                 compile_flags=[f"-DK_{name}", f"-DNT={NT}", f"-DKC={L.KC}", f"-DGA={L.GA}", f"-DGH={GH}",
+                                               f"-DWIDTH={P['width']}", f"-I{Path(L.path).resolve().parent}",
                                                f"-DBITS={L.BITS}", f"-DEPS={P['eps']!r}f",
                                                f"-DCFG={P['cfg_words']}"])
 
@@ -156,10 +162,10 @@ def design(L, kind):
              K("LDXS", [piece_ty, x_ty, i32]), K("GEMMS", [c_ty, x_ty, m_ty, i32, i32, i32]),
              K("PSS", [m_ty, o_ty, i32, i32]), K("RMSI", [piece_ty, st_ty, i32]), K("RESR", [m_ty, st_ty, i32]),
              K("ADDR", [m_ty]),
-             K("NXR", [m_ty, st_ty, i32, i32]), K("SILR", [m_ty, i32]), K("EMX", [m_ty, o_ty, i32, i32]),
+             K("NXR", [m_ty, st_ty, i32, i32]), K("MAPR", [m_ty, i32, i32]), K("EMX", [m_ty, o_ty, i32, i32]),
              K("EMR", [m_ty, o_ty, i32])]
 
-    def core_fn(vin, wf, of, cfg, m, x, st, k_cfg, k_pick, k_ldxs, k_gemm, k_pss, k_rms, k_res, k_add, k_nx, k_sil, k_emx, k_emr,
+    def core_fn(vin, wf, of, cfg, m, x, st, k_cfg, k_pick, k_ldxs, k_gemm, k_pss, k_rms, k_res, k_add, k_nx, k_map, k_emx, k_emr,
                 core):
         def pieces(n, fn):
             for i in range_(n):
@@ -199,10 +205,10 @@ def design(L, kind):
                     for g in range_(GH):
                         k_nx(m, st, g, f["ngain"])
                         emit(NT // 2, lambda o, j: k_emx(m, o, g, j))
-                for _ in range_(f["swiglu"]):
-                    for g in range_(0, f["groups"], 2):
-                        k_sil(m, g)
-                        emit(NT // 2, lambda o, j: k_emx(m, o, g, j))
+                for i in range_(f["maps"]):
+                    g = i * f["mstep"]
+                    k_map(m, g, f["mfn"])
+                    emit(NT // 2, lambda o, j: k_emx(m, o, g, j))
                 emit(f["output"], lambda o, i: k_emr(m, o, i))
         emit(GH * NT, lambda o, i: k_emr(m, o, i), start=M_H // ROWS)
 
@@ -259,7 +265,9 @@ def make_plan(bdir, nt, spec="plamo3"):
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(subprocess.run(["ruby", str(PLANNER), spec, str(nt)], check=True, stdout=subprocess.PIPE,
                                   text=True).stdout)
-    return Plan(out)
+    L = Plan(out)
+    (out.parent / "maps.h").write_text(L.p["maps"])  # rows_chain.cc includes it
+    return L
 
 
 def build(bdir, nt=16, kinds=None, spec="plamo3"):

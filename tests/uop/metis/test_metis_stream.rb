@@ -25,38 +25,6 @@ def conv(name, src, co, ci, k, s, p, shape, relu, m, b, dtype, **extra)
                  .merge(extra.transform_keys(&:to_s)))
 end
 
-# The program for ir on bb random images, and its outputs against the IR's.
-def run(ir, what, bb, half = 1, l2: 0)
-  em = M::StreamEmitter.new(ir, bb, { "b28" => half })
-  kernel = em.build(bb, half, l2:)
-  pools = KernelC.pools(kernel).to_h { |p| [p, p == :l1 ? MetisTasks::L1_TOP - kernel.l1 : nil] }
-  packed, = MetisTasks.pack(kernel.tasks, pools)
-  check(MetisTasks.unpack(packed, pools).size == kernel.tasks.size, "#{what}: the packed stream")
-  h, w, cb = em.xs
-  images = Array.new(bb) { Array.new(h * w * cb * 64) { RNG.rand(-100..100) } }
-  out = MetisSim.new(kernel, images.flatten.pack("c*"), em.consts, em.l2).run
-  model = em.model(kernel)
-  stem = ir.ops[0].a["layout"] == "stem"
-  images.each_with_index do |data, n|
-    px = stem ? 4 : cb * 64
-    ref = MetisReference.new(ir, data.each_slice(px).each_slice(stem ? w * 16 : w).to_a)
-    ir.outputs.zip(model[:outputs]) do |name, o|
-      size = o[:size] / bb
-      raw = out.byteslice(o[:offset] + n * size, size)
-      got = case o[:dtype]
-            when "int8" then raw.unpack("c*")
-            when "float16" then raw.unpack("S<*").map(&MetisSim::F16)
-            else raw.unpack("e*")
-            end
-      want = ref[name].flatten
-      bad = got.zip(want).index { |a, b| a != b }
-      check(got.size == want.size && bad.nil?, "#{what}: #{name} of image #{n} at #{bad}: #{got[bad || 0]}, not #{want[bad || 0]}")
-      check(want.uniq.size > 8, "#{what}: #{name} is almost constant")
-    end
-  end
-  em
-end
-
 # 1. a stem, maxpool, a bias word, a fused residual, a pooled head; batches gathered from smaller ones
 nodes = [
   M::GNode.new("input", "x", [], [3, 32, 32], "int8", {}),

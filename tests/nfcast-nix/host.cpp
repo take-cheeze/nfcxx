@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fstream>
+#include <memory>
 #include <thread>
 
 #include "nfcast_nix_impl.hpp"
@@ -166,18 +167,21 @@ __attribute__((noinline)) static void wipe() {
   for (size_t i = 0; i < sizeof b; i++) b[i] = 0;
 }
 template <class F> __attribute__((noinline)) static void apart(F f) { f(); }
+// Runs in a thread of its own, whose stack is empty at first. The search of a stack takes any word for a pointer: what the loader or an earlier
+// test left there, or a number of 32 bits that was written over the lower half of an old pointer. When the kernel maps a later large object
+// where that points to, the object stays, which is right for a collector and not what this test is about. So the State is not on it either.
 static void collector() {
   WeakHost h;
-  State st(h);
+  const auto own = std::make_unique<State>(h);
+  State &st = *own;
   Enter in(st);
   st.collectAfter(1 << 20);
-  setBuiltins();
-  // In frames of their own, which wipe() overwrites: a word that an evaluation leaves in this one stays, and when the kernel maps a
-  // later large object where that pointed to, the search of the stack finds it there and keeps the object.
+  apart([] { setBuiltins(); });
+  // in frames of their own, which wipe() overwrites
   apart([] { is("a loop", run("let f = n: if n < 2 then n else f (n - 1) + f (n - 2); in f 24"), "46368"); });
-  is("... was collected", std::to_string(st.collections > 2), "1");
+  apart([&] { is("... was collected", std::to_string(st.collections > 2), "1"); });
   wipe(), st.collect();
-  is("... and left little", std::to_string(st.liveBytes() < (1 << 20)), "1");
+  apart([&] { is("... and left little", std::to_string(st.liveBytes() < (1 << 20)), "1"); });
   apart([] {
     is("what lives on", run("let l = builtins.genList (x: { v = toString x; }) 20000; s = builtins.foldl' (a: b: a + builtins.stringLength b.v) 0; in [ (s l) (s l) ]"),
        "[ 88890 88890 ]");
@@ -191,7 +195,7 @@ static void collector() {
        "[ 128 8192 65536 8388608 32 ]");
   });
   wipe(), st.collect();
-  is("... go", std::to_string(st.liveBytes() < (2 << 20)), "1");
+  apart([&] { is("... go", std::to_string(st.liveBytes() < (2 << 20)), "1"); });
   // memory that is given out again is empty
   is("used memory", run("builtins.foldl' (n: x: n + builtins.length (builtins.attrNames (builtins.listToAttrs (map (k: { name = \"k${toString k}\"; value = x; }) [ 1 2 3 x ])))) 0 (builtins.genList (x: x) 5000)"),
      "19997");
@@ -295,8 +299,7 @@ int main(int, char **argv) {
   for (int i = 0; i < 2; i++) all(0, 0);
   // with a collector, and with one that runs at every allocation
   all(256 << 10, 0), all(1 << 20, 1);
-  wipe();   // its frame has places that it has not written yet: what the tests above left there may be where a later object is mapped
-  collector();
+  std::thread(collector).join();
   // interpreters do not know of each other, in one thread or in several
   TestHost h1, h2;
   State a(h1), b(h2);

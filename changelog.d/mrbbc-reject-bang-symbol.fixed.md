@@ -1,0 +1,1 @@
+- mrbbc runtime: `Array#reject!` takes a Symbol's block (`tags.reject!(&:blank?)`).

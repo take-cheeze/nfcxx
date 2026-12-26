@@ -1,0 +1,1 @@
+- nfcast-js: builds again for a 32-bit target (wasm32): an Object is aligned as the properties stored behind it.

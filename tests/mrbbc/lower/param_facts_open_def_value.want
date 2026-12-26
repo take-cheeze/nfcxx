@@ -1,0 +1,6 @@
+[true, [true, 3]]
+:first
+true
+false
+[[1]]
+[:v, :v=, :w, :w=]

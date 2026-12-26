@@ -45,6 +45,13 @@
 # overflow forms (NFCXX_IR_OVERFLOW=trap), rdtsc, ifunc aliases, and calls of functions or uses of objects that no
 # input defines. Floating constants in static data are written as their IEEE bytes.
 
+# The single nearest to the double v, as a double. The front end prints FLT_MAX as 3.4028235E38, a double just above it, which rounds to
+# FLT_MAX (to an infinity only from 2**128 - 2**103); CRuby's pack("e") makes an infinity of any double above FLT_MAX.
+def to_float32(v)
+  return v if v.nan? || v.abs <= 3.4028234663852886e+38 || v.abs >= 3.4028235677973366e+38
+  v < 0 ? -3.4028234663852886e+38 : 3.4028234663852886e+38
+end
+
 class Refused < StandardError; end   # a node this emitter does not handle (exit status 3)
 class BadIR < StandardError; end     # malformed IR text (exit status 1)
 
@@ -747,7 +754,7 @@ class Program
     if t[0] == :float
       f = v.to_s.to_f
       f = Float(v.to_s) rescue f
-      return (t[1] == 4 ? [f].pack("e") : [f].pack("E")).bytes
+      return (t[1] == 4 ? [to_float32(f)].pack("e") : [f].pack("E")).bytes
     end
     le_bytes(as_int(v), size)
   end

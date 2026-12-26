@@ -27,6 +27,10 @@ module NfcxxSystemPaths
       value = value.to_s.empty? ? front : "#{front}:#{value}"
       applies = true
     end
+    if env["NFCXX_CUDA_TARGET"] == "vulkan"
+      value = value.to_s.empty? ? "#{root}/lib/vulkan" : "#{root}/lib/vulkan:#{value}"
+      applies = true
+    end
     applies ? "export NFCXX_SYSTEM_PATHS=#{Shellwords.escape(value)}" : ""
   end
 end
