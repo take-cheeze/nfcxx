@@ -1,0 +1,1 @@
+- Path B's OpenMP takes the name of a construct and the argument in the clauses of OpenMP 6.0 (`num_threads(parallel: 4)`, `nowait(0)`), `reduction(original(private), ...)`, `default`, `device_type` and `priority` on `target`, `safesync`, `memscope`, and `depobj init(...)`.

@@ -1985,28 +1985,38 @@ static void nfcxx_omp_implicit(a_pending_pragma_list *list, int same, int target
 /* default(private) and default(firstprivate) on parallel or teams, default(private) on a task: the local objects of classes and the arrays of
    variable length in the statement that no clause names are
    named in one, whose operations the front end then finds. A name that is declared there first is left alone. */
-static void nfcxx_omp_defaults(a_pending_pragma *ppp)
+int nfcxx_omp_on_target(a_variable_ptr v);      /* be/nfcxx_omp.h */
+/* map: what `defaultmap` of a target says about arrays and classes, instead; a scalar is firstprivate there without it. */
+static void nfcxx_omp_defaults(a_pending_pragma *ppp, int map)
 {
   a_token_cache body, again;
   const char *p = ppp->pragma_text;
   char *names = nfcxx_omp_cat("", (char *)NULL), *said = nfcxx_omp_cat("|", (char *)NULL), *text, *kind = NULL;
   size_t i, n;
-  int region = 0, task = 0, vla;
+  int region = 0, task = 0, target = 0, parts = 0, vla;
   if (strcmp(nfcxx_omp_word(&p), "omp") != 0) return;
   while (*(p += strspn(p, " \t\n,")) != '\0') {
     char *w = nfcxx_omp_word(&p);
     if (w[0] == '\0') return;
     if (strcmp(w, "parallel") == 0 || strcmp(w, "teams") == 0) region = 1;
     if (strcmp(w, "task") == 0 || strcmp(w, "taskloop") == 0) task = 1;
+    if (strcmp(w, "target") == 0) target = map;
+    if (nfcxx_omp_in(w, "|parallel|teams|simd|loop|")) parts = map;
     p += strspn(p, " \t\n");
     if (*p != '(') continue;
     text = nfcxx_omp_trim(p + 1, nfcxx_omp_upto(p + 1, "", 0));
-    if (strcmp(w, "default") == 0) kind = text;
+    if (strcmp(w, map ? "defaultmap" : "default") == 0) {
+      const char *c = nfcxx_omp_upto(text, ":", 0);
+      if (*c == ':') {      /* only the variables of a category */
+        if (nfcxx_omp_in(nfcxx_omp_trim(c + 1, c + strlen(c)), "|all|aggregate|")) kind = nfcxx_omp_trim(text, c);
+      } else kind = text;
+    }
     p = nfcxx_omp_upto(p + 1, "", 0);
     if (*p != '\0') p++;
     for (const char *q = text; *q != '\0'; ) { char *x = nfcxx_omp_word(&q); if (x[0] != '\0') said = nfcxx_omp_cat(said, x, "|", (char *)NULL); else if (*q != '\0') q++; }
   }
-  if (kind == NULL || !((strcmp(kind, "private") == 0 && (region || task)) || (strcmp(kind, "firstprivate") == 0 && region))) return;      /* (firstprivate of a task: nfcxx_omp_implicit) */
+  if (map && !target) return;
+  if (kind == NULL || !((strcmp(kind, "private") == 0 && (region || task || target)) || (strcmp(kind, "firstprivate") == 0 && (region || target)))) return;      /* (firstprivate of a task: nfcxx_omp_implicit) */
   nfcxx_omp_take_statement(&body);
   n = body.length();
   for (i = 0; i < n; i++) again.append_token(body[i]);
@@ -2028,14 +2038,19 @@ static void nfcxx_omp_defaults(a_pending_pragma *ppp)
     (void)find_symbol(name, h->identifier_length, &loc);
     sym = normal_id_lookup(&loc, IDL_NO_OPTIONS);
     if (sym != NULL) reduce_projection_symbol_to_fundamental_symbol(sym);
-    if (sym == NULL || !symbol_is(sym, sk_variable) || (v = variable_for_symbol(sym)) == NULL || v->type == NULL || var_has_static_or_thread_storage_duration(v)) continue;
+    if (sym == NULL || !symbol_is(sym, sk_variable) || (v = variable_for_symbol(sym)) == NULL || v->type == NULL || (target ? nfcxx_omp_on_target(v) : var_has_static_or_thread_storage_duration(v))) continue;
     t = skip_typerefs(v->type);
     if (is_any_reference_type(t)) t = skip_typerefs(t->variant.pointer.type);
+    if (target && (t->kind == (a_type_kind)tk_array || is_class_struct_union_type(t))) {
+      names = nfcxx_omp_cat(names, names[0] != '\0' ? ", " : "", name, (char *)NULL);
+      continue;
+    }
     for (vla = 0; t->kind == (a_type_kind)tk_array; t = skip_typerefs(t->variant.array.element_type)) vla |= is_vla_type(t);
     if (!vla && (!is_class_struct_union_type(t) || is_template_dependent_type(t) || (is_trivially_copyable_type(t) && !type_has_nontrivial_default_constructor(t)))) continue;
     names = nfcxx_omp_cat(names, names[0] != '\0' ? ", " : "", name, (char *)NULL);
   }
   if (names[0] == '\0') return;
+  if (parts) kind = nfcxx_omp_cat("__nfcxx_omp_first", (char *)NULL);      /* only the target's part of a combined directive */
   text = nfcxx_omp_cat(nfcxx_omp_trim(ppp->pragma_text, ppp->pragma_text + strlen(ppp->pragma_text)), " ", kind, "(", names, ")", (char *)NULL);
   nfcxx_omp_note(ppp->id_position.seq, ppp->id_position.column, ppp->pragma_text)->text = text;
   ppp->pragma_text = text;
@@ -2270,6 +2285,7 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
     b = nfcxx_omp_upto(p, "", 0);
     if (*b != ')') return;
     p = b + 1;
+    if (strcmp(w, "__nfcxx_omp_first") == 0) w = nfcxx_omp_cat("firstprivate", (char *)NULL);
     if (nfcxx_omp_in(w, "|private|firstprivate|lastprivate|copyin|copyprivate|reduction|in_reduction|task_reduction|detach|")) {
       if (strstr(w, "reduction") != NULL) {
         q = nfcxx_omp_upto(a, ",:", 0);
@@ -2290,10 +2306,10 @@ static void nfcxx_omp_clauses(const char *p, nfcxx_omp_text *line)
         q = e;
         if (*q != ',') break;
       }
-    } else if (nfcxx_omp_in(w, "|priority|device|filter|thread_limit|collapse|ordered|grainsize|num_tasks|num_teams|if|final|novariants|nocontext|")) {
+    } else if (nfcxx_omp_in(w, "|priority|device|filter|thread_limit|collapse|ordered|grainsize|num_tasks|num_teams|if|final|novariants|nocontext|nowait|nogroup|")) {
       q = nfcxx_omp_upto(a, ":?", 0);
       if (*q == ':') { if (strcmp(w, "num_teams") == 0) nfcxx_omp_value("E:", nfcxx_omp_trim(a, q)); a = q + 1; }
-      nfcxx_omp_value(strcmp(w, "if") == 0 || strcmp(w, "final") == 0 || w[0] == 'n' && w[1] == 'o' ? "I:" : "E:", nfcxx_omp_trim(a, b));
+      nfcxx_omp_value(strcmp(w, "if") == 0 || strcmp(w, "final") == 0 || (w[0] == 'n' && w[1] == 'o') ? "I:" : "E:", nfcxx_omp_trim(a, b));
     } else if (nfcxx_omp_in(w, "|schedule|dist_schedule|")) {
       while (*(q = nfcxx_omp_upto(a, ":", 0)) == ':') a = q + 1;
       q = nfcxx_omp_upto(a, ",", 0);
@@ -3167,18 +3183,177 @@ static int nfcxx_omp_rewrite_induction(a_pending_pragma_list *list)
   return 1;
 }
 
+/* The words of the directive at p (after `omp`), as "|parallel|for|"; *end: where its clauses start. */
+static char *nfcxx_omp_constructs(const char *p, const char **end)
+{
+  char *r = nfcxx_omp_cat("|", (char *)NULL);
+  for (;;) {
+    const char *q = p + strspn(p, " \t\n");
+    char *w = nfcxx_omp_word(&q);
+    if (!nfcxx_omp_in(w, "|parallel|for|sections|section|single|scope|simd|loop|teams|distribute|target|data|enter|exit|update|task|taskloop|taskgroup|masked|master|critical|cancel|"
+                         "atomic|flush|ordered|depobj|dispatch|taskwait|unroll|tile|") || (q[strspn(q, " \t\n")] == '(' && r[1] != '\0')) break;
+    p = q;
+    r = nfcxx_omp_cat(r, w, "|", (char *)NULL);
+  }
+  *end = p;
+  return r;
+}
+
+/* Is m the name of a part of the directive with these words, `for` or `parallel for`? */
+static int nfcxx_omp_is_part(const char *m, const char *dir)
+{
+  int n = 0;
+  while (m[strspn(m, " \t")] != '\0') {
+    if (!nfcxx_omp_in(nfcxx_omp_word(&m), dir)) return 0;
+    n++;
+  }
+  return n > 0;
+}
+
+/* 1 or 0: the argument of a clause that says if the clause counts (OpenMP 6.0: `nowait(0)`); -1: only the program knows. */
+static int nfcxx_omp_counts(char *v)
+{
+  long k = strcmp(v, "true") == 0 ? 1 : strcmp(v, "false") == 0 ? 0 : v[0] != '\0' && v[strspn(v, "0123456789")] == '\0' ? strtol(v, NULL, 10) : nfcxx_omp_constant(nfcxx_omp_cat("(", v, ") ? 1 : 0", (char *)NULL), -1);
+  return k < 0 ? -1 : k != 0;
+}
+
+/* The modifiers of OpenMP 6.0 that any clause can have, taken out of the text (NULL: there are none).
+   - The name of a construct, `num_threads(parallel: 4)`: the clause goes to that part of a combined directive. The parts of `parallel for` and the
+     like have nothing between them, so it makes no difference there. Where a copy could be made at another place (teams, target, a task) the name of a
+     data clause stays, and the back end refuses it.
+   - The argument of a clause that says if it counts.
+   - `original(private)` of a reduction, on a directive that shares work, is the clause `__nfcxx_omp_own` with the list.
+   And what one memory and one kind of device make true anyway, and `default` of a target, which is `defaultmap`. */
+static char *nfcxx_omp_unmodified(const char *text)
+{
+  nfcxx_omp_str b = { NULL, 0, 0 };
+  const char *p = text, *start;
+  char *dir, *deflt = NULL;
+  int data, target, tdata, map = 0;
+  nfcxx_omp_add(&b, "", 0);
+  if (strcmp(nfcxx_omp_word(&p), "omp") != 0) return NULL;
+  dir = nfcxx_omp_constructs(p, &p);
+  if (dir[1] == '\0') return NULL;
+  data = strstr(dir, "|teams|") == NULL && strstr(dir, "|target|") == NULL && strstr(dir, "|task") == NULL && strstr(dir, "|distribute|") == NULL;
+  if (strchr(strchr(dir + 1, '|') + 1, '|') == NULL) data = 1;
+  target = strcmp(dir, "|target|") == 0;
+  tdata = strcmp(dir, "|target|data|") == 0;
+  start = p;
+  nfcxx_omp_add(&b, text, (size_t)(p - text));
+  while (*p != '\0') {
+    const char *q = p, *a, *z, *c, *e;
+    char *w, *arg, *own = NULL;
+    int k;
+    if (strchr(" \t\n,", *p) != NULL || (w = nfcxx_omp_word(&q))[0] == '\0') { nfcxx_omp_add(&b, p, 1); p++; continue; }
+    a = q + strspn(q, " \t\n");
+    if (*a != '(' || *(z = nfcxx_omp_upto(a + 1, "", 0)) != ')') {
+      if (!(strcmp(w, "safesync") == 0 && strstr(dir, "|parallel|") != NULL) && !(tdata && nfcxx_omp_in(w, "|nowait|nogroup|transparent|"))) nfcxx_omp_add(&b, p, (size_t)(q - p));
+      p = q;
+      continue;
+    }
+    a++;
+    /* the names of the constructs: in `if` the back end reads them; `linear(simd: 2)` is a variable */
+    arg = nfcxx_omp_trim(a, z);
+    if (!nfcxx_omp_in(w, "|if|linear|map|aligned|depend|to|from|()|") &&
+        (data || !nfcxx_omp_in(w, "|private|firstprivate|lastprivate|shared|reduction|in_reduction|task_reduction|allocate|induction|"))) {
+      nfcxx_omp_str n = { NULL, 0, 0 };
+      int after = nfcxx_omp_in(w, "|default|defaultmap|"), left = 0, hit = 0;
+      c = nfcxx_omp_upto(arg, after ? ":" : ":?", 0);
+      nfcxx_omp_add(&n, "", 0);
+      if (*c == ':' && c[1] != ':') {
+        const char *from = after ? c + 1 : arg, *to = after ? arg + strlen(arg) : c;
+        for (q = from; q < to; q = *e == ',' ? e + 1 : e) {
+          char *m;
+          e = nfcxx_omp_upto(q, ",", 0);
+          if (e > to) e = to;
+          m = nfcxx_omp_trim(q, e);
+          if (strcmp(m, "simd") == 0 && strcmp(w, "schedule") == 0) k = 0;       /* a modifier of its own */
+          else k = nfcxx_omp_is_part(m, dir);
+          if (k && !hit) { hit = 1; continue; }
+          if (left++ > 0) nfcxx_omp_add(&n, ", ", 2);
+          nfcxx_omp_add(&n, m, strlen(m));
+        }
+        if (hit && after) arg = left > 0 ? nfcxx_omp_cat(nfcxx_omp_trim(arg, c), ": ", n.s, (char *)NULL) : nfcxx_omp_trim(arg, c);
+        else if (hit) {      /* `reduction(for, +: s)`: what is left before the `:` */
+          const char *rest = c + 1 + strspn(c + 1, " \t\n");
+          arg = left > 0 ? nfcxx_omp_cat(n.s, ": ", rest, (char *)NULL) : nfcxx_omp_trim(rest, rest + strlen(rest));
+        }
+      }
+    }
+    k = -2;
+    if (nfcxx_omp_in(w, "|nowait|nogroup|full|seq_cst|acq_rel|acquire|release|relaxed|read|write|capture|compare|weak|threads|simd|") ||
+        (strcmp(w, "update") == 0 && nfcxx_omp_in("atomic", dir))) k = nfcxx_omp_counts(arg);
+    if (nfcxx_omp_in(w, "|untied|mergeable|")) k = 1;      /* hints */
+    if (k == 0) { p = z + 1; continue; }
+    if (k == 1) { nfcxx_omp_add(&b, w, strlen(w)); p = z + 1; continue; }
+    if ((strcmp(w, "safesync") == 0 && strstr(dir, "|parallel|") != NULL) ||      /* each thread makes progress */
+        (strcmp(w, "memscope") == 0 && (nfcxx_omp_in("atomic", dir) || nfcxx_omp_in("flush", dir)) && nfcxx_omp_in(arg, "|all|cgroup|device|")) ||
+        (strcmp(w, "device_type") == 0 && nfcxx_omp_in("target", dir) && nfcxx_omp_in(arg, "|host|any|")) ||
+        (strcmp(w, "priority") == 0 && nfcxx_omp_in("target", dir)) || (tdata && nfcxx_omp_in(w, "|nowait|nogroup|transparent|default|"))) { p = z + 1; continue; }
+    if (target && strcmp(w, "default") == 0) { deflt = arg; p = z + 1; continue; }
+    if (target && strcmp(w, "defaultmap") == 0 && (*(c = nfcxx_omp_upto(arg, ":", 0)) != ':' || strcmp(nfcxx_omp_trim(c + 1, c + strlen(c)), "all") == 0)) map = 1;
+    if (strcmp(w, "reduction") == 0 && *(c = nfcxx_omp_upto(arg, ":", 0)) == ':') {
+      for (q = arg; q < c; q = e + 1) {
+        const char *g = q;
+        e = nfcxx_omp_upto(q, ",", 0);
+        if (e >= c) break;
+        if (strcmp(nfcxx_omp_word(&g), "original") != 0) continue;
+        g += strspn(g, " \t\n");
+        if (*g != '(' || strcmp(nfcxx_omp_trim(g + 1, nfcxx_omp_upto(g + 1, "", 0)), "private") != 0) continue;
+        if (nfcxx_omp_in("parallel", dir)) ;      /* the thread that comes to it has the original */
+        else if ((q == arg || strcmp(nfcxx_omp_key("", nfcxx_omp_trim(arg, q)), "default,") == 0) && (nfcxx_omp_in("for", dir) || nfcxx_omp_in("sections", dir) || nfcxx_omp_in("scope", dir)))
+          own = nfcxx_omp_cat(" __nfcxx_omp_own(", nfcxx_omp_trim(c + 1, c + strlen(c)), ")", (char *)NULL);
+        else break;
+        arg = nfcxx_omp_cat(nfcxx_omp_trim(arg, q), " ", nfcxx_omp_trim(e + 1, e + strlen(e)), (char *)NULL);
+        break;
+      }
+    }
+    arg = nfcxx_omp_cat(w, "(", arg, ")", own != NULL ? own : "", (char *)NULL);
+    nfcxx_omp_add(&b, arg, strlen(arg));
+    p = z + 1;
+  }
+  if (deflt != NULL && !map && strncmp(deflt, "shared", 6) != 0 && strncmp(deflt, "none", 4) != 0)      /* first: a `defaultmap` of the category wins */
+    return nfcxx_omp_cat(nfcxx_omp_trim(b.s, b.s + (start - text)), " defaultmap(", deflt, ") ", b.s + (start - text), (char *)NULL);
+  return strcmp(b.s, text) != 0 ? b.s : NULL;
+}
+
+/* depobj without an object of its own (OpenMP 6.0), with one clause: `depobj init(in(x): d)` is `depobj(d) depend(in: x)`. */
+static char *nfcxx_omp_plain_depobj(const char *text)
+{
+  const char *p = text, *a, *z, *c;
+  char *w, *kind, *obj;
+  if (strcmp(nfcxx_omp_word(&p), "omp") != 0 || strcmp(nfcxx_omp_word(&p), "depobj") != 0) return NULL;
+  p += strspn(p, " \t\n");
+  if (*p == '(' || !nfcxx_omp_in(w = nfcxx_omp_word(&p), "|init|update|destroy|")) return NULL;
+  a = p + strspn(p, " \t\n");
+  if (*a != '(' || *(z = nfcxx_omp_upto(a + 1, "", 0)) != ')' || z[1 + strspn(z + 1, " \t\n")] != '\0') return NULL;
+  a++;
+  if (strcmp(w, "destroy") == 0) return nfcxx_omp_cat("omp depobj(", nfcxx_omp_trim(a, z), ") destroy", (char *)NULL);
+  if (*(c = nfcxx_omp_upto(a, ":", 0)) != ':') return NULL;
+  kind = nfcxx_omp_trim(a, c);
+  obj = nfcxx_omp_trim(c + 1, z);
+  if (strcmp(w, "update") == 0) return nfcxx_omp_cat("omp depobj(", obj, ") update(", kind, ")", (char *)NULL);
+  p = kind;
+  w = nfcxx_omp_word(&p);
+  p += strspn(p, " \t\n");
+  if (*p != '(' || *(z = nfcxx_omp_upto(p + 1, "", 0)) != ')') return NULL;
+  return nfcxx_omp_cat("omp depobj(", obj, ") depend(", w, ": ", nfcxx_omp_trim(p + 1, z), ")", (char *)NULL);
+}
+
 /* text with the arguments of some clauses in the form that the rest reads: `linear(x: step(E), val)` is `linear(x: E)`, and the number that
    an `align(E)` of an `allocate` clause has. (`val`, `ref` and `uval` say how a function of `declare simd` gets a reference.) */
 static char *nfcxx_omp_plainer(const char *text)
 {
   nfcxx_omp_str b = { NULL, 0, 0 };
-  const char *p = text;
-  char *dir;
+  const char *was = text, *p;
+  char *dir, *mod;
   nfcxx_omp_add(&b, "", 0);
+  if ((mod = nfcxx_omp_plain_depobj(text)) != NULL || (mod = nfcxx_omp_unmodified(text)) != NULL) text = mod;
+  p = text;
   { const char *q = p; (void)nfcxx_omp_word(&q); dir = nfcxx_omp_word(&q); }
   if (strcmp(dir, "declare") == 0 || strcmp(dir, "allocate") == 0 || strcmp(dir, "metadirective") == 0 || 
       (strstr(text, "linear") == NULL && strstr(text, "align") == NULL && strstr(text, "original") == NULL && strstr(text, "threadset") == NULL &&
-       strstr(text, "transparent") == NULL && strstr(text, "replayable") == NULL)) return NULL;
+       strstr(text, "transparent") == NULL && strstr(text, "replayable") == NULL)) return text != was ? (char *)text : NULL;
   while (*p != '\0') {
     const char *q = p, *a, *z, *c, *e;
     char *w;
@@ -3244,7 +3419,7 @@ static char *nfcxx_omp_plainer(const char *text)
     nfcxx_omp_add(&b, p, (size_t)(z + 1 - p));
     p = z + 1;
   }
-  return strcmp(b.s, text) != 0 ? b.s : NULL;
+  return strcmp(b.s, was) != 0 ? b.s : NULL;
 }
 
 /* At the start of a statement that has directives. */
@@ -3355,7 +3530,10 @@ static void nfcxx_omp_prepare(void)
   if (!C_mode() && !again && nfcxx_omp_rewrite_loop(kept)) return;
   if (curr_token != tok_rbrace)
     for (a_shared_pending_pragma &spp : *kept)
-      if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL && strstr(spp->pragma_text, "default") != NULL) nfcxx_omp_defaults(spp.ptr());
+      if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL && strstr(spp->pragma_text, "default") != NULL) {
+        nfcxx_omp_defaults(spp.ptr(), 0);
+        if (strstr(spp->pragma_text, "defaultmap") != NULL) nfcxx_omp_defaults(spp.ptr(), 1);
+      }
   for (a_shared_pending_pragma &spp : *kept)
     if (spp->descr_ptr->kind == (a_pragma_kind)pk_unrecognized && spp->pragma_text != NULL) nfcxx_omp_clauses(spp->pragma_text, nfcxx_omp_note(spp->id_position.seq, spp->id_position.column, spp->pragma_text));
   {

@@ -45,5 +45,12 @@ omp unroll full apply(reverse)|unroll
 omp parallel for num_threads(2, 3, 4)|more than two numbers
 omp parallel num_threads(strict: 2, 3)|with a list
 omp parallel for num_threads(2) severity(low)|not `warning` or `fatal`
-omp parallel for reduction(original(private), +: s)|original
+omp for reduction(original(private), +: s) nowait|together with `nowait`
+omp loop bind(parallel) reduction(original(private), +: s)|original
+omp teams distribute parallel for reduction(parallel, +: s)|reduction(parallel
+omp parallel for private(simd: t)|not the name of a variable
+omp atomic seq_cst(i)|which is not constant
+omp target device_type(nohost)|device_type
+omp flush memscope(s)|memscope
+omp depobj init(in(s): i) init(in(s): i)|init
 omp task transparent(omp_impex)|transparent
