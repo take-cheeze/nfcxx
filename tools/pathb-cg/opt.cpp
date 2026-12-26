@@ -292,11 +292,11 @@ namespace {
 int64_t trunc(int64_t v, uint8_t c) { return c == W ? (int64_t)(int32_t)v : v; }
 
 struct Opt {
-  const Module &m;
+  const Module *const m;   // null: no aggregate is looked at (Arg::parts)
   Fn &f;
   std::vector<Ref> rep;   // what a temporary is replaced by (0: itself)
   const uint8_t P;        // the class of an address
-  Opt(const Module &mod, Fn &fn, uint8_t p) : m(mod), f(fn), rep(fn.tmp.size(), 0), P(p) {}
+  Opt(Fn &fn, uint8_t p, const Module *mod = nullptr) : m(mod), f(fn), rep(fn.tmp.size(), 0), P(p) {}
 
   Ref find(Ref r) {
     while (r > 0 && r < (Ref)rep.size() && rep[r]) r = rep[r];
@@ -634,6 +634,10 @@ struct Opt {
     *off = 0;
     for (r = find(r); r > 0; r = find(r)) {
       Ins *d = def(r);
+      if (d && d->op == Copy && d->cls == P) {   // (in a loop that is looked at before its turn: `around`)
+        r = d->a;
+        continue;
+      }
       if (!d || d->op != Add || d->cls != P || !f.isnum(find(d->b))) break;
       *off += f.num(find(d->b));
       r = d->a;
@@ -932,7 +936,7 @@ struct Opt {
           c.env = find(c.env);
           for (Arg &a : c.args) {
             a.r = find(a.r, a.type >= 0 ? P : a.cls);
-            if (a.type >= 0) a.parts = parts(a.r, (int64_t)m.types[a.type].size);
+            if (a.type >= 0 && m) a.parts = parts(a.r, (int64_t)m->types[a.type].size);
           }
           barrier();
           continue;
@@ -1520,7 +1524,7 @@ void unused(Fn &f) {
 void optimize(Module &m, Fn &f) {
   const Options &opt = m.opt;
   {
-    Opt o(m, f, opt.ptr());
+    Opt o(f, opt.ptr(), &m);
     o.gvn();
     if (o.changed) {
       prune_edges(f);
@@ -1528,7 +1532,7 @@ void optimize(Module &m, Fn &f) {
     }
   }
   {
-    Opt o(m, f, opt.ptr());
+    Opt o(f, opt.ptr(), &m);
     if (!opt.csky) o.divisions();   // (which has an instruction for them and none for the high half of a product)
     o.rep.resize(f.tmp.size(), 0);
     o.gvn();
@@ -1554,7 +1558,7 @@ void optimize(Module &m, Fn &f) {
       vec = true;
     }
   if (vec) {
-    Opt o(m, f, opt.ptr());
+    Opt o(f, opt.ptr(), &m);
     o.gvn();
     if (o.changed) {
       prune_edges(f);
@@ -1563,7 +1567,7 @@ void optimize(Module &m, Fn &f) {
   }
   if (opt.arch == R64) {
     place(f);
-    Opt(m, f, L).widths();
+    Opt(f, L).widths();
   }
   if (opt.faults && NullChecks{m, f, {}}.run()) {
     prune_edges(f);
