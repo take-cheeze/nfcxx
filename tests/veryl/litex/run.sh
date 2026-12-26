@@ -69,7 +69,7 @@ if [ -n "${CONV:-}" ]; then
   sizes=(FEATURES=$features WEIGHTS=$((8192 * CONV)) OPERANDS=128 OUTS=$outs KERNELS=$CONV LAYERS=${LAYERS:-60})
   lanes=feature=8,weight=$((CONV == 4 ? 64 : 8 * CONV)),operand=$((2 * CONV))
   if [ "$CONV" != 1 ]; then lanes+=,out=$CONV; fi
-  ruby "$root/scripts/pathb-dump.rb" --ir "-DKERNELS=$CONV" "$here/../nvdla/conv.cpp" >"$tmp/conv.ir"
+  ruby "$root/scripts/pathb-dump.rb" --ir "-DKERNELS=$CONV" "-DFEATURES=$features" "$here/../nvdla/conv.cpp" >"$tmp/conv.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top=conv --depth="feature=$features,weight=$((8192 * CONV)),operand=128,out=$outs" \
     --lanes="$lanes" --unroll=8 "$tmp/conv.ir" >"$tmp/conv.veryl"
   "${CXX:-g++}" -std=c++20 -O2 -DEXPECTED "${sizes[@]/#/-D}" -x c++ "$here/../nvdla/layers.h" -o "$tmp/answers"
