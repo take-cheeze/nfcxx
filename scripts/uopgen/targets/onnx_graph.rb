@@ -54,6 +54,25 @@ module UopGen
       Const.new(tensor.dims, data.freeze, nil, nil, tensor.dtype)
     end
 
+    # a stored constant and its Quant -> Const. axis: that of its scales, if it has more than one
+    def dequantize(const, quant, axis)
+      each = along(const, quant, axis)
+      data = quant.zeros.all?(&:zero?) ? const.data : const.data.each_with_index.map { |v, i| v - quant.zeros[each.call(i, quant.zeros)] }
+      Const.new(const.dims, data, quant.scales, quant.scales.size == 1 ? nil : axis, const.dtype)
+    end
+
+    # a node's axis of a constant's scales, counted from the front
+    def axis_of(node, dims) = (node["axis"] || 1) % [dims.size, 1].max
+
+    # -> which of the scales (or zero points) the i-th number has
+    def along(const, quant, axis)
+      s, z = quant.scales.size, quant.zeros.size
+      raise Error, "a constant's scales of #{s}, zero points of #{z}" unless [1, const.dims[axis]].include?(s) && [1, s].include?(z)
+
+      inner = (const.dims[axis + 1..] || []).reduce(1, :*)
+      ->(i, list) { list.size == 1 ? 0 : i / inner % list.size }
+    end
+
     # auto_pad VALID, SAME_UPPER or SAME_LOWER -> [[at the begin of each axis], [at the end]]
     def same_pads(auto_pad, spatial, kernel, strides = nil, dilations = nil)
       nd = kernel.size
@@ -91,16 +110,39 @@ module UopGen
         @tensors = graph.initializers.dup
         graph.nodes.each { |n| @tensors[n.outputs[0]] = n["value"] if n.op_type == "Constant" && n["value"].is_a?(OM::Tensor) }
         @read = {}
+        @later = {}
       end
 
-      def key?(name) = !(@read[name] || @tensors[name]).nil?
-      def tensor(name) = @tensors[name]
+      def key?(name) = !(@read[name] || @tensors[name] || @later[name]).nil?
+
+      # OnnxModel::Tensor, its bytes not unpacked, or nil
+      def tensor(name)
+        @tensors[name] = @later.delete(name).call if @later.key?(name)
+        @tensors[name]
+      end
+
+      # a tensor that a generator works out itself, when it is first asked for
+      def later(name, &make)
+        @later[name] = make
+      end
 
       # Const, or nil: it is not a constant
       def [](name)
         return nil if name.nil? || name.empty?
 
-        @read[name] ||= (t = @tensors[name]) && OnnxGraph.const(t)
+        @read[name] ||= (t = tensor(name)) && OnnxGraph.const(t)
+      end
+
+      # the number in a constant of one, nil: it is not that, or of none of the types. A larger one is not read
+      def scalar(name, types = [OM::FLOAT, OM::DOUBLE, OM::FLOAT16])
+        t = tensor(name)
+        self[name].data[0] if t && t.size == 1 && types.include?(t.dtype)
+      end
+
+      # a shape, axes, ...: the integers in a constant, nil: it is not one of the types
+      def ints(name, types = [OM::INT64, OM::INT32])
+        t = tensor(name)
+        self[name].data if t && types.include?(t.dtype)
       end
 
       # what a generator worked out itself
@@ -124,7 +166,7 @@ module UopGen
         least, most = { OM::UINT8 => [0, 255], OM::INT8 => [-128, 127] }[q.dtype]
         raise Error, "to data type #{q.dtype}: only 8 bits" unless least
 
-        each = along(node, c, q)
+        each = OnnxGraph.along(c, q, OnnxGraph.axis_of(node, c.dims))
         data = c.floats.each_with_index.map { |v, i| ((v / q.scales[each.call(i, q.scales)]).round(half: :even) + q.zeros[each.call(i, q.zeros)]).clamp(least, most) }
         Const.new(c.dims, data.freeze, nil, nil, q.dtype)
       end
@@ -133,24 +175,20 @@ module UopGen
       def dequantized(node)
         c = self[node.inputs[0]] or return nil
         q = quant(node.inputs[1], node.inputs[2], c.dtype)
-        each = along(node, c, q)
-        data = q.zeros.all?(&:zero?) ? c.data : c.data.each_with_index.map { |v, i| v - q.zeros[each.call(i, q.zeros)] }
-        Const.new(c.dims, data, q.scales, q.scales.size == 1 ? nil : axis_of(node, c), c.dtype)
+        OnnxGraph.dequantize(c, q, OnnxGraph.axis_of(node, c.dims))
       end
+    end
 
-      private
+    # value -> the node that makes it
+    def makers(graph)
+      graph.nodes.each_with_object({}) { |n, by| n.outputs.each { |o| by[o] = n unless o.empty? } }
+    end
 
-      def axis_of(node, const) = (node["axis"] || 1) % [const.dims.size, 1].max
-
-      # -> which of the scales (or zero points) the i-th number has
-      def along(node, const, quant)
-        axis = axis_of(node, const)
-        s, z = quant.scales.size, quant.zeros.size
-        raise Error, "a constant's scales of #{s}, zero points of #{z}" unless [1, const.dims[axis]].include?(s) && [1, s].include?(z)
-
-        inner = (const.dims[axis + 1..] || []).reduce(1, :*)
-        ->(i, list) { list.size == 1 ? 0 : i / inner % list.size }
-      end
+    # value -> the positions of the nodes that read it, in their order; one that reads it twice is there twice
+    def readers(graph)
+      at = Hash.new([].freeze)
+      graph.nodes.each_with_index { |n, i| n.inputs.each { |v| (at.key?(v) ? at[v] : at[v] = []) << i unless v.empty? } }
+      at
     end
 
     # value -> how many nodes read it, and one more for each time the graph returns it

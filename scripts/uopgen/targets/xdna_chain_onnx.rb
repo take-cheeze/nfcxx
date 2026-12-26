@@ -9,7 +9,7 @@
 # Nothing is guessed: an unknown op, attribute or shape on the way, or an op beside it that reads any of its values,
 # is an error.
 require_relative "../expr"
-require_relative "onnx_model"
+require_relative "onnx_graph"
 require_relative "xdna_map"
 
 module UopGen
@@ -24,15 +24,11 @@ module UopGen
     class Importer
       def initialize(graph)
         @g = graph
+        @const = OnnxGraph::Constants.new(graph)
         skip_plain
-        @by = {} # value -> the node that makes it
-        @uses = Hash.new { |h, k| h[k] = [] }
-        @const = graph.initializers.dup
-        graph.nodes.each do |n|
-          n.outputs.each { |o| @by[o] = n unless o.empty? }
-          n.inputs.uniq.each { |i| @uses[i] << n unless i.empty? }
-          @const[n.outputs[0]] = n["value"] if n.op_type == "Constant" && n["value"].is_a?(OM::Tensor)
-        end
+        @by = OnnxGraph.makers(graph)
+        @uses = Hash.new([].freeze) # value -> the nodes that read it, each once
+        OnnxGraph.readers(graph).each { |v, at| @uses[v] = at.uniq.map { |i| graph.nodes[i] } }
         @outs = graph.outputs.map(&:name)
         @seen = {}.compare_by_identity
         @epss = []
@@ -56,25 +52,12 @@ module UopGen
       end
 
       def wide?(n)
-        lo, hi = n.inputs[1, 2].to_a.map { |i| scalar(@g.initializers[i]) }
+        lo, hi = n.inputs[1, 2].to_a.map { |i| scalar(i) }
         n.attrs.empty? && lo && hi && lo <= -64_000 && hi >= 64_000
       end
 
-      # the number in a tensor of one, nil: it is not that
-      def scalar(t)
-        return unless t && t.size == 1
-
-        case t.dtype
-        when OM::FLOAT then t.data.unpack1("e")
-        when OM::FLOAT16
-          u = t.data.unpack1("v")
-          e = (u >> 10) & 31
-          return if e == 31
-
-          m = (u & 1023) / 1024.0
-          (u >> 15 == 1 ? -1 : 1) * (e.zero? ? m * 2.0**-14 : (1 + m) * 2.0**(e - 15))
-        end
-      end
+      # the number in a constant of one, nil: it is not that
+      def scalar(v) = @const.scalar(v, FLOATS)
 
       def fail!(msg) = raise(XdnaChain::Unplannable, msg)
 
@@ -98,13 +81,10 @@ module UopGen
         r
       end
 
-      def ints(v)
-        t = @const[v]
-        t && t.dtype == OM::INT64 ? t.data.unpack("q<*") : fail!("#{v}: not a constant shape")
-      end
+      def ints(v) = @const.ints(v, [OM::INT64]) || fail!("#{v}: not a constant shape")
 
       def floats(v, dims, n)
-        t = @const[v]
+        t = @const.tensor(v)
         fail!("#{what(n)}: #{v} is not a constant") unless t
         fail!("#{what(n)}: #{v} has type #{t.dtype}") unless FLOATS.include?(t.dtype)
         fail!("#{what(n)}: #{v} is #{t.dims}, expected #{dims}") unless dims.nil? || t.dims == dims
@@ -242,7 +222,7 @@ module UopGen
                end
         fail!("#{what(a)}: q and k turn differently") unless a["do_rotary"] == 1 || (q[3] && q[3] == k[3])
         fail!("#{what(a)}: no rope tables") unless rope&.compact&.size == 2
-        rope.each { |r| fail!("#{what(a)}: rope table #{r}") unless @const[r] && FLOATS.include?(@const[r].dtype) && @const[r].dims[1..] == [hd / 2] }
+        rope.each { |r| fail!("#{what(a)}: rope table #{r}") unless (t = @const.tensor(r)) && FLOATS.include?(t.dtype) && t.dims[1..] == [hd / 2] }
         past = a.inputs[3, 2]
         fail!("#{what(a)}: its cache is not an input of the graph") unless past.all? { |i| @g.inputs.any? { |gi| gi.name == i } }
         fail!("#{what(a)}: more inputs") if [a.inputs[9], *a.inputs[11..]].any? { |i| i && !i.empty? }
@@ -270,7 +250,7 @@ module UopGen
         when ["com.microsoft", "Gelu"] then take(n) && ["gelu", x]
         when *%w[HardSwish HardSigmoid LeakyRelu Clip Neg Exp].map { |o| ["", o] }
           take(n, { "alpha" => nil, "beta" => nil })
-          XdnaMap.from_shared(Expr.from_onnx(n, [x], ->(c) { scalar(@g.initializers[c]) }))
+          XdnaMap.from_shared(Expr.from_onnx(n, [x], ->(c) { scalar(c) }))
         end
       rescue Expr::Error, XdnaMap::Error => e
         fail!(e.message)
@@ -342,7 +322,7 @@ module UopGen
         times = 1.0
         if (n = @uses[s].first)&.op_type == "Mul" && n.domain.empty?
           readers(s, 1)
-          times = scalar(@const[(n.inputs - [s])[0]]) or fail!("#{what(n)}: the embedding times something that is not a number")
+          times = scalar((n.inputs - [s])[0]) or fail!("#{what(n)}: the embedding times something that is not a number")
           take(n)
           s = n.outputs[0]
         end
