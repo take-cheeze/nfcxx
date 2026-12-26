@@ -123,6 +123,34 @@ int main(int argc, char** argv) {
   try { render_coreml({g.neg(g.var("x", DType::Float32, {8}))}, wrong); } catch (const Error&) { threw = true; }
   check(threw, "weights without a variable are refused");
 
+  // Weights in 8 bits (tests/uop/test_ane.cpp has more, and 4 bits)
+  {
+    ut::Session s;
+    const Array x = random_array({5, 128}, 1), w = random_array({128, 96}, 2, .05);
+    CoreMLOptions o;
+    o.weights["w"] = w;
+    const auto product = ut::matmul(s.placeholder("x", {5, 128}), s.placeholder("w", {128, 96})).uop();
+    for (const int bits : {4, 6}) {
+      o.weight_bits = bits;
+      threw = false;
+      try { render_coreml({product}, o); } catch (const Error&) { threw = true; }
+      check(threw, std::to_string(bits) + "-bit weights are refused without CoreMLOptions::ane");
+    }
+    o.weight_bits = 8;
+    const CoreMLProgram p = render_coreml({product}, o);
+    check(p.compressed == 1 && p.weights.size() < 128 * 96 * 3 / 2, "8-bit weights: " + std::to_string(p.weights.size()) + " bytes");
+    const Array ref = evaluate_array(product, {{"x", x}, {"w", w}});
+    if (here)
+      for (const Units u : {Units::CPUOnly, Units::CPUAndANE}) {
+        try {
+          const double err = rel_err(CoreMLModule::build(p, u)->run({{"x", x}})[0], ref);
+          check(err > 1e-4 && err <= 1e-2, "8-bit weights: error " + std::to_string(err));
+        } catch (const Error& e) {
+          check(false, std::string("8-bit weights: ") + e.what());
+        }
+      }
+  }
+
   // Core ML's CPU code takes these Float16 maxima over a part of the row, beside a matmul and a reshape, if they are rendered as they are
   if (here) {
     const struct { Shape s, axes; } maxima[] = {{{40, 256}, {1}}, {{308, 320}, {1}}, {{1, 1024}, {1}}, {{20, 1024}, {0, 1}}, {{3, 20, 256}, {2}}, {{3, 20, 256}, {0, 2}},

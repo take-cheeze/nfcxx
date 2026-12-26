@@ -26,10 +26,20 @@ namespace nfcuop {
 bool ane_available(std::string* why = nullptr);
 
 // A program compiled for the ANE and loaded on it, with its buffers. Not thread safe.
+//
+// State stays on the device: `state` maps the name of an input to the number of the output that is its value in the next run (a KV cache
+// and the program's new cache). The two buffers change places after each run; nothing is copied. A state starts as zeros.
 class ANEModule {
  public:
-  static std::shared_ptr<ANEModule> build(const CoreMLProgram& program);
+  static std::shared_ptr<ANEModule> build(const CoreMLProgram& program, const std::map<std::string, int>& state = {});
+  // A state's input need not be in feeds; if it is, that is its value for this run. A state's output is an Array without data: read().
   std::vector<Array> run(const std::map<std::string, Array>& feeds);
+  // The same on raw row-major data, 4 bytes an element (Float32, or Int32 where the program has it; Bool: 0 or 1 as Float32): in[k] for
+  // inputs[k], out[k] for outputs[k]. A null input keeps what the last run or write left (a state: its new value), a null output is not read.
+  void run_raw(const std::vector<const void*>& in, const std::vector<void*>& out);
+  // A state's value now, as Array; and a new one.
+  Array read(const std::string& state) const;
+  void write(const std::string& state, const Array& value);
   // Runs on the inputs of the last run: the median wall time in ms, without the copies to and from the buffers.
   double time_ms(int iters = 5);
   const CoreMLProgram& program() const { return prog_; }
@@ -40,6 +50,7 @@ class ANEModule {
  private:
   ANEModule();
   void evaluate();
+  void step();
   struct Impl;
   std::unique_ptr<Impl> impl_;
   CoreMLProgram prog_;

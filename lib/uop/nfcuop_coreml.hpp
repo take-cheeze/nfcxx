@@ -36,6 +36,11 @@ struct CoreMLOptions {
   // what the ANE has no operation for, or only a coarse one, written with operations it has: Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh,
   // Asinh, Acosh, Atanh, Expm1, Log1p, and the logic of Bools. Implies fp16.
   bool ane = false;
+  // Weights that a matmul multiplies by, stored in 8 bits, or with `ane` in 4, with a scale for each column of the product; 16: as they are.
+  // Less to read is less to wait for, and that is most of the time of a product of few rows. The error is the rounding's: on random
+  // weights 1% of a product in 8 bits, 15% in 4. Weights of fewer than 4096 elements, or used in another way, stay as they are. With 4 bits
+  // the program is for macOS 15 or later. Implies fp16.
+  int weight_bits = 16;
   std::map<std::string, Array> weights;   // Vars by name whose values are constants of the model (Float32 ones in weight.bin)
 };
 
@@ -53,6 +58,7 @@ struct CoreMLProgram {
   bool ane = false;                // rendered with CoreMLOptions::ane: for ANEModule
   int operations = 0;
   int matmuls = 0;
+  int compressed = 0;              // constants in 8 or 4 bits
 };
 
 CoreMLProgram render_coreml(const std::vector<const UOp*>& roots, const CoreMLOptions& options = {});
