@@ -18,6 +18,9 @@
 # at a key inside the array part, stores and nils at keys of the hash part), read elements in conditions and into sums, and take
 # lengths: the machine-code tier makes those stores through the interpreter's own routine, with a safe point at the loop edges.
 # Off by default, and drawn last, so that a seed gives the program it always gave.
+# FUZZ_STORES=1 adds, after those, functions that store into tables they are given, with the lengths kept in locals instead of
+# `#t` (which the C tier does not lower): appends, stores inside the array part and at keys of the hash part, updates in place,
+# reads that fail where nothing was stored, two parameters that are one table. The tables are printed after every call.
 
 # Seeded draws: mruby-random's Random, seeded by SEED. The helpers keep the names the generator calls.
 class Rng
@@ -475,14 +478,15 @@ def seg_loop(env, ret, indent, tab = false)
   end
   if tab
     parts = []
-    RND.choice([1, 2, 3]).times { parts << tab_stmt(e2, pad + '  ') }
+    tab_stmt = lambda { |e, p| tab == :store ? store_stmt(e, p) : tab_stmt(e, p) }
+    RND.choice([1, 2, 3]).times { parts << tab_stmt.call(e2, pad + '  ') }
     if RND.random < 0.4
       parts << gen_block(e2, ret, 2, indent + 1, true, nil, RND.choice([1, 2]))
     else
       vs = e2.keys.select { |x| e2[x] == 'i' && x != v && x != 'a' && x != 'b' }
       parts << format('%s  %s = %s', pad, RND.choice(vs), tab_expr(e2, 'i', 2)) unless vs.empty?
     end
-    RND.choice([0, 1, 2]).times { parts << tab_stmt(e2, pad + '  ') }
+    RND.choice([0, 1, 2]).times { parts << tab_stmt.call(e2, pad + '  ') }
     body = parts.join("\n")
   else
     body = gen_block(e2, ret, 2, indent + 1, true, nil, RND.choice([2, 3, 4]))
@@ -619,6 +623,53 @@ def gen_tab_segment(idx)
   [name, lines.join("\n")]
 end
 
+STORES = ENV['FUZZ_STORES'] == '1'
+
+# One statement on the tables of a store function (FUZZ_STORES=1), written without `#`, so that the C tier lowers it: `na` and `nb`
+# are the lengths of `ta` (integers and floats) and `tb` (integers), which have no hole and are appended to at `na + 1` and
+# `nb + 1`; `th` is written at any key of -5..17, and reading it where nothing was stored fails (a nil in arithmetic) or abandons
+# the compiled run. The three may be one table.
+def store_stmt(env, pad)
+  ex = lambda { |t| RND.random < 0.15 ? gen_expr(env, t, 2, nil) : tab_expr(env, t, 2) }
+  ka = lambda { format('(%s) %% na + 1', ex.call('i')) }
+  kb = lambda { format('(%s) %% nb + 1', ex.call('i')) }
+  kh = lambda { format('(%s) %% 23 - 5', ex.call('i')) }
+  k = RND.random
+  return format('%sna = na + 1 ta[na] = %s', pad, ex.call(RND.choice(['i', 'f']))) if k < 0.18
+  return format('%snb = nb + 1 tb[nb] = %s', pad, ex.call('i')) if k < 0.28
+  return format('%sta[%s] = %s', pad, ka.call, ex.call(RND.choice(['i', 'f']))) if k < 0.42
+  return format('%stb[%s] = tb[%s]', pad, kb.call, kb.call) if k < 0.5
+  return format('%sta[%s] = ta[%s] + %s', pad, ka.call, ka.call, ex.call(RND.choice(['i', 'f']))) if k < 0.6
+  return format('%sth[%s] = %s', pad, kh.call, ex.call(RND.choice(['i', 'i', 'f']))) if k < 0.72
+  return format('%sif th[%s] then tn = tn + 1 end', pad, kh.call) if k < 0.76
+  return format('%stn = tn + th[%s]', pad, kh.call) if k < 0.79
+  return format('%stf = tf + ta[%s]', pad, ka.call) if k < 0.87
+  return format('%stn = tn + tb[%s]', pad, kb.call) if k < 0.93
+  format('%sif ta[%s] < %s then na = na + 1 ta[na] = nb end', pad, ka.call, ex.call(RND.choice(['i', 'f'])))
+end
+
+def gen_store_func(idx)
+  # A function that stores into the tables it is given (see store_stmt). With one result it is a kernel as a whole; with several
+  # only its loops are compiled. Its caller makes the tables anew for every call and prints what is in them after it, also when
+  # the call failed half way.
+  name = format('sk%d', idx)
+  CUR_LEVEL[0] = 99
+  BUDGET[0] = 2
+  SELF_BUDGET[0] = 0
+  env = { 'a' => RND.choice(['i', 'f']), 'b' => RND.choice(['i', 'f']) }
+  lines = ['local function ' + name + '(ta, tb, th, na, nb, a, b)', '  local tf, tn = 0.0, 0']
+  RND.choice([1, 2, 3]).times do
+    t = RND.choice(['i', 'f', 'n'])
+    n = fresh('s')
+    lines << format('  local %s = %s', n, gen_expr(env, t == 'n' ? 'i' : t, 2, nil))
+    env[n] = t
+  end
+  RND.choice([1, 2, 2, 3]).times { lines << seg_loop(env, nil, 1, :store) }
+  lines << (RND.random < 0.5 ? '  return tn + na * 1000 + nb' : '  return na, nb, tn, tf, ' + env.keys.join(', '))
+  lines << 'end'
+  [name, lines.join("\n")]
+end
+
 def mutate_ups
   u, t = RND.choice(UPS)
   t = RND.choice(['i', 'f', 'b']) if RND.random < 0.15  # a different type: the compiled code assumed the old one
@@ -671,6 +722,25 @@ if TABLES
     out << text
     3.times do
       out << format('show("%s", pcall(%s, %s, %s))', name, name, arg_for(RND.choice(['i', 'f']), false), arg_for(RND.choice(['i', 'f']), false))  # (a kind the function was not written for is fine: the loops are compiled for what they find)
+    end
+  end
+end
+if STORES
+  out << 'local function tsum(t) local s, n = 0, 0 for k = -5, 3000 do local v = t[k] if v then s = s + v * k n = n + 1 end end return n, s end'
+  RND.choice([2, 3, 4]).times do |i|
+    name, text = gen_store_func(i)
+    out << text
+    4.times do
+      a = arg_for(RND.choice(['i', 'f']), false)
+      b = arg_for(RND.choice(['i', 'f']), false)
+      out << 'do'
+      out << '  local ta, tb, th = {1, 2.5, 3}, {4, 5}, {}'
+      alias_ab = RND.random < 0.2
+      out << '  tb = ta' if alias_ab
+      out << '  th = ta' if RND.random < 0.1
+      out << format('  show("%s", pcall(%s, ta, tb, th, 3, %s, %s, %s))', name, name, alias_ab ? '3' : '2', a, b)
+      out << '  show("tables", tsum(ta)) show(tsum(tb)) show(tsum(th))'
+      out << 'end'
     end
   end
 end
