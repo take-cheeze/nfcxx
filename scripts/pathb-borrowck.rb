@@ -1025,7 +1025,8 @@ class BorrowCallEffects
     # whose type holds a pointer there) points into SOURCE, an owned or loaded source: vector::begin() initializes an
     # iterator whose element pointer points into the elements the vector owns.
     raise refused, 'into effects describe a void or scalar call' unless into_forms.empty? || !(alias_result || external_result || unknown_result) ||
-                                                                                 (alias_result || []).all? { |a| a[:loaded] } && !external_result && !unknown_result || # mem::replace of a reference
+                                                                                 # mem::replace of a reference; `return *this;` of an assignment
+                                                                                 (alias_result || []).all? { |a| a[:loaded] || (a[:offset] == 0 && !a[:owned]) } && !external_result && !unknown_result ||
                                                                                  (!unknown_result && into_forms.all? { |g| g[-1] == ['external'] })
     into = into_forms.map do |form|
       if form.length == 5
@@ -2574,7 +2575,7 @@ class LocalLifetime
   attr_reader :touched
   # The held regions (see contract_regions) that the body reaches, and those it writes: summary inference keeps
   # only those, with the modes they need.
-  attr_accessor :probe
+  attr_reader :probe
   attr_reader :left_outside
   # Whether the body returns external memory, and whether it returns any other pointer.
   attr_reader :ret_external, :ret_source
@@ -2582,7 +2583,8 @@ class LocalLifetime
   attr_reader :bound_region
   attr_reader :escapes, :loaded_at, :held_used, :held_written, :into_mismatch, :span_hint, :rebound, :into_used
 
-  def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
+  def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {}, probe = false)
+    @probe = probe
     @infer_loan_ends = infer_loan_ends
     @fn_form = f
     @creating_loan = false
@@ -10560,6 +10562,14 @@ class SummaryInference
       form = search_modes(f, name, ret, slots, with_declared.call(set), returned)
       return form if form
     end
+    # `return *this;` of an assignment that takes pointers from its argument, and placement new of such a constructor.
+    if @assume_calls && !@no_external
+      aliases.each do |a|
+        next unless a && a[1] == 0 && !a[2]
+        form = search_observed(f, name, ret, slots, a)
+        return form if form
+      end
+    end
     # Last, a result in external memory only: a fresh allocation the body returns (an allocator's allocate).
     search_modes(f, name, ret, slots, :external, [])
   end
@@ -10567,18 +10577,19 @@ class SummaryInference
   # Last, for a function that keeps pointers in an argument in another way (a constructor of a class with a std::string_view member that
   # takes one, a pair of references to two arguments of one type): the body is run once to see what it stores where, and the summary
   # that says so is verified like any other.
-  def search_observed(f, name, ret, slots)
+  # RESULT is the result, a pointer to an argument: then its members only.
+  def search_observed(f, name, ret, slots, result = nil)
     return nil if @hopeless || f.any? { |x| bh(x) == 'infer-intact' }
     dests = slots.each_index.select do |k|
       _r, ty, desc, kind, const = slots[k]
-      desc && !const && kind != 'readonly' && kind != 'byval' && bh(ty) == 'struct' && !@layouts.loaded_pointers(ty).empty?
+      (result.nil? || k == result[0]) && desc && !const && kind != 'readonly' && kind != 'byval' && kind != 'outside' && bh(ty) == 'struct' && !@layouts.loaded_pointers(ty).empty?
     end
     return nil if dests.empty? || dests.length > LOADED_CANDIDATES
     dests.each do |k|
-      (slots[k][3] == 'sret' ? ['init'] : %w[init write]).each do |mode|
-        items = observed_intos(f, name, ret, slots, k, mode)
+      (slots[k][3] == 'sret' ? ['init'] : result ? ['write'] : %w[init write]).each do |mode|
+        items = observed_intos(f, name, ret, slots, k, mode, result)
         next if items.nil? || items.empty? || items.length > LOADED_CANDIDATES
-        form = search_modes(f, name, ret, slots, nil, [], items)
+        form = search_modes(f, name, ret, slots, result && [result], [], items)
         return form if form
       end
     end
@@ -10586,7 +10597,7 @@ class SummaryInference
   end
 
   # The into effects that the stores of a body into argument K need, K being an argument of MODE; nil when no effects say it.
-  def observed_intos(f, name, ret, slots, k, mode)
+  def observed_intos(f, name, ret, slots, k, mode, result = nil)
     args = slots.each_with_index.map do |(_reg, ty, desc, kind, const), i|
       next [mode, ty] if i == k
       m = if kind == 'byval' then 'byval'
@@ -10598,10 +10609,11 @@ class SummaryInference
           end
       [m, ty]
     end
-    form = ['call-effects', IRStr.new(name), ['returns', ret], ['may-throw'], ['noescape'], ['open'], ['args'] + args]
+    returns = ['returns', ret]
+    returns << ['from-arg', k.to_s, '0', 'exclusive'] if result
+    form = ['call-effects', IRStr.new(name), returns, ['may-throw'], ['noescape'], ['open'], ['args'] + args]
     begin
-      checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, form), @abi_sizes)
-      checker.probe = true
+      checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, form), @abi_sizes, true)
       checker.run
     rescue BorrowRefused, BadIR
       return nil
@@ -11019,7 +11031,7 @@ class SummaryInference
         @only_refused = !e.message.include?('return') if @only_refused != false
         @whys << e.message if @whys.length < 200
         @last_refusal = e.message if e.is_a?(BorrowRefused) && !(@no_external && @last_refusal && @last_refusal.include?('provenance'))
-        i = e.is_a?(BorrowRefused) ? slots.each_index.find { |k| index[k] + 1 < choices[k].length && choices[k][index[k]][0] == 'init' && (!@layouts.held_offsets(slots[k][1]).empty? || (@ptr_held_pass && !@layouts.plain_pointer_offsets(slots[k][1]).empty?)) } : nil
+        i = e.is_a?(BorrowRefused) ? slots.each_index.find { |k| index[k] + 1 < choices[k].length && choices[k][index[k]][0] == 'init' && (@holding.include?(k) || !@layouts.held_offsets(slots[k][1]).empty? || (@ptr_held_pass && !@layouts.plain_pointer_offsets(slots[k][1]).empty?)) } : nil
         return nil unless i
         index[i] += 1
         next
