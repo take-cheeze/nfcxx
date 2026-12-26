@@ -42,8 +42,10 @@ and 21 for 32. The results are the same bits at the same speed, and the core pro
 ## Element-wise functions
 
 `scripts/uopgen/targets/xdna_map.rb` makes the kernel of a `[:map, expr]`. `a` is the matmul's result; an expression of `a`
-and `b` takes its first and second half. It has numbers, `+ - * / neg abs exp`, and `sigmoid silu gelu gelu_tanh relu tanh`
-built from them (`FUNCS`; a new one is a line or two there).
+and `b` takes its first and second half. It has numbers, `+ - * / neg abs exp max min`, and `sigmoid silu gelu gelu_tanh relu tanh`
+built from them (`FUNCS`; a new one is a line or two there). `from_shared` turns a tree of `scripts/uopgen/expr.rb`, which the Hexagon and Metis generators
+use, into one; the ONNX importer takes HardSwish, HardSigmoid, LeakyRelu, Clip, Neg and Exp that way. On the NPU, three of them in
+a row between matmuls are within 1.8e-3 of float64.
 
 A step is either a multiply-add of 64 lanes in fp32, a call of its own, or something light, 16 lanes wide, that is fused
 into loops between the calls. What lives across a step is in 256-byte buffers on the stack, reused once they are dead; the

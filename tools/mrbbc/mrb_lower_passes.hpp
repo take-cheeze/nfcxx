@@ -1103,6 +1103,8 @@ std::string ivar_direct_guard(Ctx &c, const IvarFam &f, long need) {
   return ok;
 }
 
+std::string fe_wrap(Ctx &c, int m, const std::string &ret, const std::string &argv, const std::string &argc, const std::string &kw,
+                    const std::string &call);  // (FAST_ENTRY, mrb_lower_plans.hpp)
 // IVAR_DIRECT: a pointer to slot j of the object at self, under a guard.
 std::string ivar_direct_slot(Ctx &c, long j, const std::string &self, std::string &o) {
   const std::string pp = c.fresh(), vp = c.fresh();
@@ -1229,7 +1231,10 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
         c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
         std::string call = method_call(sh, m, argv, ret + " " + argv + " " + blk + " " + argc + " " + kw);
         call = pblk_call(pb, m, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
+        const std::string plain = call;
         if (pb == nullptr && va == nullptr) call = spec_call(c, m, name, argc, ret + " " + argv + " " + blk + " " + argc + " " + kw, call);
+        // FAST_ENTRY: the method's fast code first, where the call is the plain one (its arguments are values in the vector)
+        const bool fe_site = call == plain && pb == nullptr && va == nullptr && mret == nullptr && c.spec_name != name;
         if (mret != nullptr && mret->count(m) != 0) {
           call = "(eval (call void &\"mrbbc_mret_ask\")) " + call + " (set " + spread + " (const bool 1))";
         }
@@ -1247,8 +1252,10 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
             closes.push_back(1);
           }
         } else if (i + 1 == hi) {
+          if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
           c.line("(if " + hit + " (then " + call + "))");
         } else {
+          if (fe_site) call = fe_wrap(c, m, ret, argv, argc, kw, call);
           c.line("(if " + hit + " (then " + call + ") (else");
           closes.push_back(1);
         }
@@ -6022,6 +6029,27 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
   return &at->second;
 }
 
+// CMP_DIRECT: a comparison whose operands were loaded just for it (`c >= 9`: MOVE, LOADI, GE), with the conditional jump
+// after it. Two small integers are compared where they are, and jump: no copy of an operand is stored, as nothing reads those
+// registers later (liveness), and the boolean only on an edge where something does (the last `b` of `return a && b`). Any
+// other operand goes on to the instructions as they are, less the path for two small integers (Ctx::ints_done).
+struct CmpDirect {
+  std::size_t cmp = 0, jump = 0;  // the comparison's and the jump's indexes (jump 0: none)
+  int op = 0;
+  unsigned lhs = 0, rhs = 0;      // the registers that hold the operands before the first instruction
+  bool imm = false;               // the right operand is the integer k
+  long long k = 0;
+  unsigned a = 0;                 // the boolean's register, and whether the jump's target and the code past the jump read it
+  bool at_taken = false, at_fall = false;
+  bool ret = false;               // `jump` is the RETURN of the boolean (cmp_direct's rets)
+  std::size_t taken = 0;          // the jump's target (its index)
+};
+
+// (mrb_lower_plans.hpp)
+void inline_cmp_direct(Ctx &c, const mrb::Irep &body, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing, std::size_t qi,
+                       const std::function<std::string(std::size_t)> &label_of, const std::function<void(bool)> &ret, CmpDirect &group,
+                       std::string &done);
+
 // The direct-bound call lowered as the callee's body: the value goes to R[a]. Returns false when the callee is not a
 // candidate for this call (the call is left to dispatch).
 // MRBBC_INLINE_WHY=NAME (stderr): where a call of the name is inlined, and why one bound direct is not
@@ -6075,6 +6103,14 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
     store_tag(c, local, kTagNil);
   }
   const std::string dst = c.reg(a);
+  // a return of true, or of false or nil (INLINE_COND)
+  Ctx::InlineCond *const icond = c.icond != nullptr && c.icond->pc == in.pc && c.icond->name == name ? c.icond : nullptr;
+  auto ret_tag = [&](int tag) {
+    const bool yes = tag == kTagTrue;
+    if (icond == nullptr || (yes ? icond->yes_live : icond->no_live)) store_tag(c, dst, tag);
+    c.line("(goto " + (icond == nullptr ? done : yes ? icond->yes : icond->no) + ")");
+    if (icond != nullptr) icond->used = true;
+  };
   ++g_inline_sites;
   if (g_inline_why != nullptr && (name == g_inline_why || std::strcmp(g_inline_why, "*") == 0))
     std::fprintf(stderr, "call_inline: %s inlined at pc %zu\n", name.c_str(), in.pc);
@@ -6082,13 +6118,23 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
   const std::size_t site_pc = c.pc;  // (the site's own again after the body: an arm of a guard goes on lowering the send)
   const std::size_t synth = static_cast<std::size_t>(in.pc) * 131072 + 1;
   std::size_t synth_i = 0;
+  const std::set<std::size_t> lands = landing_pcs(body, e->insns);
+  CmpDirect cd;  // CMP_DIRECT: the group being lowered, and the label past it
+  std::string cd_done;
   for (std::size_t qi = 0; qi < e->insns.size(); ++qi) {
+    if (cd.jump != 0 && qi > cd.jump) {
+      c.line("(label " + cd_done + ")");
+      cd = CmpDirect{};
+    }
+    c.ints_done = cd.jump != 0 && qi == cd.cmp;
+    const long long *rhs = c.ints_done && cd.imm ? &cd.k : nullptr;
     const mrb::Insn &q = e->insns[qi];
     const auto &x = q.args;
     if (q.op == mrb::OP_EXT1 || q.op == mrb::OP_EXT2 || q.op == mrb::OP_EXT3 || q.op == mrb::OP_ENTER) continue;
     c.pc = synth + synth_i++;
     const auto lab = labels.find(q.pc);
     if (lab != labels.end()) c.line("(label " + lab->second + ")");
+    if (cd.jump == 0) inline_cmp_direct(c, body, e->insns, lands, qi, label_of, [&](bool v) { ret_tag(v ? kTagTrue : kTagFalse); }, cd, cd_done);
     switch (q.op) {
       case mrb::OP_NOP:
         break;
@@ -6239,11 +6285,11 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_DIV: emit_binary(c, kOpDiv, x[0], x[0] + 1); break;
       case mrb::OP_ADDI: emit_immediate(c, kOpAdd, x[0], static_cast<long long>(x[1])); break;
       case mrb::OP_SUBI: emit_immediate(c, kOpSub, x[0], static_cast<long long>(x[1])); break;
-      case mrb::OP_EQ: emit_binary(c, kOpEq, x[0], x[0] + 1); break;
-      case mrb::OP_LT: emit_binary(c, kOpLt, x[0], x[0] + 1); break;
-      case mrb::OP_LE: emit_binary(c, kOpLe, x[0], x[0] + 1); break;
-      case mrb::OP_GT: emit_binary(c, kOpGt, x[0], x[0] + 1); break;
-      case mrb::OP_GE: emit_binary(c, kOpGe, x[0], x[0] + 1); break;
+      case mrb::OP_EQ: emit_binary(c, kOpEq, x[0], x[0] + 1, rhs); break;
+      case mrb::OP_LT: emit_binary(c, kOpLt, x[0], x[0] + 1, rhs); break;
+      case mrb::OP_LE: emit_binary(c, kOpLe, x[0], x[0] + 1, rhs); break;
+      case mrb::OP_GT: emit_binary(c, kOpGt, x[0], x[0] + 1, rhs); break;
+      case mrb::OP_GE: emit_binary(c, kOpGe, x[0], x[0] + 1, rhs); break;
       case mrb::OP_JMP:
         c.line("(goto " + label_of(jump_target(q, s16(x[0]))) + ")");
         break;
@@ -6262,8 +6308,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         break;
       // the returns of nil, true, false and self (`return nil unless ...`, a predicate's last line)
       case mrb::OP_RETNIL: case mrb::OP_RETTRUE: case mrb::OP_RETFALSE:
-        store_tag(c, dst, q.op == mrb::OP_RETNIL ? kTagNil : q.op == mrb::OP_RETTRUE ? kTagTrue : kTagFalse);
-        c.line("(goto " + done + ")");
+        ret_tag(q.op == mrb::OP_RETNIL ? kTagNil : q.op == mrb::OP_RETTRUE ? kTagTrue : kTagFalse);
         break;
       case mrb::OP_RETSELF:
         c.line("(copy " + vsize() + " " + dst + " " + c.reg(0) + ")");

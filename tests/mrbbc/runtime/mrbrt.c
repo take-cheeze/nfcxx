@@ -40895,9 +40895,21 @@ typedef struct StkLayout { const MObj *obj; const MClass *cls; const char *const
 #else
 #define STK_LAYOUTS 32 /* 12 bytes of static RAM each */
 #endif
+/* sets of four entries: two slots that are used in turn and share a set keep both (one entry each per hash made every new of
+ * such a pair bump the epochs, and which slots share one changes with any frame's size) */
+#define STK_WAYS 4
 static StkLayout stk_layouts[STK_LAYOUTS];
+/* o's entry, or the one of its set that it takes: an empty one, else each in turn */
 static StkLayout *stk_layout(const MObj *o) {
-  return &stk_layouts[(size_t)(((uint64_t)(uintptr_t)o * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & (STK_LAYOUTS - 1)];
+  static unsigned turn;
+  StkLayout *s = &stk_layouts[(size_t)(((uint64_t)(uintptr_t)o * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & (STK_LAYOUTS - STK_WAYS)];
+  StkLayout *room = NULL;
+  int i;
+  for (i = 0; i < STK_WAYS; i++) {
+    if (s[i].obj == o) return &s[i];
+    if (room == NULL && s[i].obj == NULL) room = &s[i];
+  }
+  return room != NULL ? room : &s[turn++ % STK_WAYS];
 }
 static void stk_forget(const MObj *o) {
   StkLayout *e = stk_layout(o);

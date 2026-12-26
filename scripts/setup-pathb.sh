@@ -108,7 +108,7 @@ edit.call("preproc.c", [
   # the note has the text with its macros expanded, as the pragma does
   [/(?<=pp_dir_string_buffer\);\n)(?=#if DEBUG\n      if \(db_flag_is_set\("pragma_string"\)\) \{\n        fprintf\(f_debug, "pp-token pragma string)/,
    "      if (nfcxx_openmp_on() && pkdp->kind == (a_pragma_kind)pk_unrecognized)\n" \
-   "        nfcxx_omp_retext(id_pos->seq, id_pos->column, ppp->pragma_text);\n", 1]])
+   "        nfcxx_omp_spaced(ppp->pragma_text);\n        nfcxx_omp_retext(id_pos->seq, id_pos->column, ppp->pragma_text);\n", 1]])
 # `[[omp::directive(...)]]` is a pragma on the token after it, and `__has_attribute` knows it
 edit.call("lexical.c", [
   [%(#include "ms_metadata.h"\n), %(#include "ms_metadata.h"\n#define NFCXX_OMP_LEXER 1\n#{inc}), 1],
@@ -122,6 +122,13 @@ edit.call("lexical.c", [
    "    (void)nfcxx_omp_attributes();\n" \
    "    curr_lexical_state_stack_entry->suspend_caching_tokens = suspended;\n  }\n" \
    "  if (curr_lexical_state_stack_entry->cache_tokens &&\n", 1]], patched: false)
+edit.call("attribute.c", [
+  # a lambda's body is constexpr only when it can be, as gcc has it
+  ["             vp->source_corresp.enclosing_routine->is_constexpr) {\n    /* Give a discretionary error on use within a constexpr routine as this\n",
+   "             vp->source_corresp.enclosing_routine->is_constexpr &&\n             vp->source_corresp.enclosing_routine->is_lambda_body) {\n" \
+   "    vp->source_corresp.enclosing_routine->is_constexpr = FALSE;\n" \
+   "  } else if (vp->source_corresp.enclosing_routine != NULL &&\n             vp->source_corresp.enclosing_routine->is_constexpr) {\n    /* Give a discretionary error on use within a constexpr routine as this\n", 1],
+  ["    vp->cleanup_routine = sym->variant.routine.ptr;\n", "    vp->cleanup_routine = sym->variant.routine.ptr;\n    { extern int nfcxx_cleanup_seen; nfcxx_cleanup_seen = 1; }\n", 1]], patched: true)
 edit.call("macro.c", [
   # gcc has __has_cpp_attribute in C too
   ["  if (C_dialect == C_dialect_cplusplus &&\n      define_portable_feature_test_macros) {\n    has_cpp_attribute_symbol",
@@ -341,6 +348,10 @@ edit.call("templates.c", [
   ["             var->is_thread_local !=\n", "             !nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1],
   ["        } else if (var->is_thread_local !=\n", "        } else if (!nfcxx_omp_thread_marked(var, 0) && var->is_thread_local !=\n", 1]])
 edit.call("lower_il.c", [
+  # __attribute__((cleanup)) with -fno-exceptions (attribute.c below): the regions tell be/nfcxx_ir.c where a path leaves the scope of an object
+  ["  lower_top_level_scope(scope, memory_region);\n}  /* lower_function_scope */\n",
+   "  { extern int nfcxx_cleanup_seen;\n    a_boolean nfcxx_was = exceptions_enabled;\n    if (nfcxx_cleanup_seen && !C_mode()) exceptions_enabled = TRUE;\n" \
+   "    lower_top_level_scope(scope, memory_region);\n    exceptions_enabled = nfcxx_was;\n  }\n}  /* lower_function_scope */\n", 1],
   # the value of a thread_local reference is what its wrapper returns (lower_init.c above)
   ["    new_expr = make_call_node(wrapper, (an_expr_node_ptr)NULL);\n    check_assertion(!new_expr->is_lvalue);\n",
    "    new_expr = make_call_node(wrapper, (an_expr_node_ptr)NULL);\n    check_assertion(!new_expr->is_lvalue);\n" \
@@ -883,7 +894,7 @@ if [ "$emscripten" = 1 ]; then
   echo "Path B cpfe built for the browser: $out/cmake/bin/cpfe.js, cpfe.wasm (base dir: $base)"
 else
   echo "Path B cpfe built: $out/cmake/bin/cpfe (base dir: $base)"
-  ruby "$root/scripts/qbe-as.rb" --quiet || echo "setup-pathb: tools/qbe-as not built: cc assembles" >&2   # else on the first compile
-  [ "$(uname -s)" != Linux ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built" >&2
+  [ ! -e "$root/scripts/qbe-as.rb" ] || ruby "$root/scripts/qbe-as.rb" --quiet || echo "setup-pathb: tools/qbe-as not built: cc assembles" >&2   # else on the first compile
+  [ "$(uname -s)" != Linux ] || [ ! -e "$root/scripts/pathb-cg.rb" ] || ruby "$root/scripts/pathb-cg.rb" --quiet || echo "setup-pathb: tools/pathb-cg not built" >&2
 fi
-ruby "$root/scripts/nix-pins.rb" --remind || true   # after a move of 3rd/edg
+[ ! -e "$root/scripts/nix-pins.rb" ] || ruby "$root/scripts/nix-pins.rb" --remind || true   # after a move of 3rd/edg

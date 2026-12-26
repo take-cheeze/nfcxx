@@ -5,6 +5,9 @@
 # Per program and back end, in seconds of wall time: the interpreter alone (best of three), the tier with an empty cache (one run: the
 # time the driver needs is in the figure), and the tier with the cache warm (best of three: a shared object is loaded, as on any run
 # of a program after the first). The tier compiles each function at its first call here (NFCAST_TIER_THRESHOLD=1).
+#   BENCH_JIT=1   a fourth column: the machine-code tier alone (`--jit` with the C tier's loops and the tier-up off, at the default
+#                 thresholds, so a function is not compiled as a whole unless it is called 2000 times), best of three
+#   NFCAST_BIND=1 (or any other variable of the engine) is passed through: tests/ast/bench/mathbind.lua is written for it
 cd "$(dirname "$0")/../.."
 backends=${NFCXX_BACKEND:-"gcc"}
 if [ -z "${NFCXX_BACKEND:-}" ] && [ "$(uname -s)" = Linux ]; then
@@ -20,13 +23,18 @@ best() { local var=$1; shift; local b=; for _ in 1 2 3; do t x "$@"; if [ -z "$b
 export NFCXX="$PWD/nfcxx"
 for be in $backends; do
   NFCXX_BACKEND=$be ./nfcxx -O2 -I lib/ast "${srcs[@]}" -o "$tmp/driver-$be" || exit 1
-  echo "back end $be: seconds (interpreter | tier, cold cache | tier, warm cache)"
+  echo "back end $be: seconds (interpreter | tier, cold cache | tier, warm cache${BENCH_JIT:+ | JIT alone})"
   for p in "${progs[@]}"; do
     name=$(basename "$p" .lua)
     best off env NFCAST_TIER=0 "$tmp/driver-$be" "$p"; cp "$tmp/out" "$tmp/ref"
     rm -rf "$tmp/cache"
     t cold env NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$tmp/cache" NFCXX_BACKEND=$be "$tmp/driver-$be" "$p"; cmp -s "$tmp/out" "$tmp/ref" || echo "DIFFERENT OUTPUT (cold)"
     best warm env NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$tmp/cache" NFCXX_BACKEND=$be "$tmp/driver-$be" "$p"; cmp -s "$tmp/out" "$tmp/ref" || echo "DIFFERENT OUTPUT (warm)"
-    printf '  %-10s %6s | %6s | %6s\n' "$name" "$off" "$cold" "$warm"
+    jitcol=
+    if [ -n "${BENCH_JIT:-}" ]; then
+      best jt env NFCAST_TIER=sync NFCAST_TIER_OSR=0 NFCAST_JIT_TIERUP=0 NFCAST_TIER_CACHE="$tmp/cache" NFCXX_BACKEND=$be "$tmp/driver-$be" --jit "$p"; cmp -s "$tmp/out" "$tmp/ref" || echo "DIFFERENT OUTPUT (jit)"
+      jitcol=$(printf ' | %6s' "$jt")
+    fi
+    printf '  %-10s %6s | %6s | %6s%s\n' "$name" "$off" "$cold" "$warm" "$jitcol"
   done
 done

@@ -23,8 +23,10 @@
 // See docs/notes/uop.md.
 #pragma once
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -91,7 +93,9 @@ struct Node {
   std::string op;
   std::string name;
   std::vector<int> inputs;  // value ids; -1 is an omitted optional input
-  int output = -1;          // every supported operator has one output
+  int output = -1;          // the first output: every ONNX operator supported here has one
+  std::vector<int> outputs; // all of them, with consecutive ids; only a custom operator has several
+  std::string domain;       // "" for ONNX's own operators, else a custom operator's (register_custom_op)
   std::vector<Attribute> attrs;
   const Attribute* attr(const std::string& n) const;
   int64_t attr_int(const std::string& n, int64_t dflt) const;
@@ -109,6 +113,27 @@ int onnx_dtype(DType d);
 // ONNX counterpart: Log2 Log10 Expm1 Log1p Atan2 BitwiseLeftShift BitwiseRightShift. The reader refuses them, to_onnx refuses them.
 bool is_onnx_operator(const std::string& op);
 
+// ---- custom operators ----
+// An operator of a domain of its own: what its outputs are, and what they contain. The lowering to UOps does not know it, so a graph
+// with one runs in steps (nfcuop_custom.hpp, and nfcuop_cuda_graph.hpp on a GPU), with everything else fused as before.
+struct TensorType {
+  DType dtype = DType::Float32;
+  Dims shape;
+};
+struct CustomOp {
+  // The type of each output (at least one); throws Error for inputs or attributes it does not take.
+  std::function<std::vector<TensorType>(const Node&, const std::vector<TensorType>&)> infer;
+  // The reference: the outputs for these inputs. May be empty: the graph then only runs where the operator has a kernel.
+  std::function<std::vector<Array>(const Node&, const std::vector<Array>&)> eval;
+  // (output, input): the output takes the input's buffer, as an optimizer's step updates its state. The two have one type. The
+  // graph's meaning does not change: whoever runs it copies the input first when something else still reads it.
+  // Empty: none.
+  std::function<std::vector<std::pair<int, int>>(const Node&)> in_place;
+};
+// Registers an operator for the process, or replaces it. `domain` is not empty and not "ai.onnx".
+void register_custom_op(const std::string& domain, const std::string& op, CustomOp impl);
+const CustomOp* find_custom_op(const std::string& domain, const std::string& op);   // nullptr when there is none
+
 class Graph {
  public:
   // An input to be fed when the graph runs. Names must be unique among all values.
@@ -124,13 +149,18 @@ class Graph {
   // `out_name` names the output value in the ONNX file; "" picks one.
   int add_node(const std::string& op, std::vector<int> inputs, std::vector<Attribute> attrs = {}, const std::string& out_name = "");
 
+  // Appends a node of a registered custom operator and returns the ids of its outputs. `out_names` may be shorter than the outputs.
+  std::vector<int> add_custom_node(const std::string& domain, const std::string& op, std::vector<int> inputs, std::vector<Attribute> attrs = {},
+                                   const std::vector<std::string>& out_names = {}, const std::string& node_name = "");
+
   // The reader for to_onnx's format: parses a ModelProto (any producer; IR version 3+, default-domain opset 13+; nodes, initializers
   // in raw_data or the typed fields, Constant nodes, int/ints/float/floats/string/tensor attributes, static shapes) and adds its
   // values to this graph. Values whose names already exist here (inputs, initializers, node outputs) are the existing values
   // (dtype and shape must agree, else Error), a node whose output exists is skipped, everything else is appended: this is how a
   // model computed from a sub-graph of this graph (the gradient models of nfcuop_onnxgrad.hpp) is merged back. Constant nodes
   // become initializers; an input that has an initializer of the same name is the initializer. Returns the ids of the model's
-  // graph outputs in order. Throws Error for what hir does not support (unknown operator, dtype, dynamic shape, several outputs).
+  // graph outputs in order. Throws Error for what hir does not support (unknown operator, dtype, dynamic shape, several
+  // outputs). A node of another domain needs its operator registered (register_custom_op).
   std::vector<int> merge_onnx(const std::string& model_bytes);
   // A new graph with the model's content; `outputs` receives the ids of its graph outputs.
   static Graph from_onnx(const std::string& model_bytes, std::vector<int>* outputs = nullptr);
@@ -142,6 +172,9 @@ class Graph {
   // with them (so a Reshape that copied a symbol gets its integer). Value ids are the same in both graphs. Throws Error when a
   // symbol has no binding, when a binding names no symbol of the graph or is below 1, or when an operator cannot take the sizes.
   Graph bind(const Bindings& b) const;
+  // A copy of the graph, with the same value ids, where each node is what `f` returns for it: another operator, inputs or attributes
+  // (value ids of this graph, all before the node). It must have the same number of outputs; their types are inferred again.
+  Graph with_nodes(const std::function<Node(const Node&)>& f) const;
 
   size_t num_values() const { return values_.size(); }
   const Value& value(int id) const;
@@ -151,7 +184,7 @@ class Graph {
   int producer(int id) const;              // index into nodes(), or -1 for inputs and initializers
   std::vector<int64_t> const_ints(int id) const;  // an int32 or int64 initializer's values; throws Error otherwise
 
-  // The ModelProto (ONNX IR version 8, opset 18, domain "") that computes `outputs` from the graph's inputs, as bytes.
+  // The ModelProto (ONNX IR version 8, opset 18, domain ""; version 1 of each custom operator's domain) that computes `outputs` from the graph's inputs, as bytes.
   // Only what the outputs depend on is written. An output that is an input or an initializer needs an Identity first
   // (the numpy API adds one). `outputs` must be distinct values.
   std::string to_onnx(const std::vector<int>& outputs, const std::string& graph_name = "nfcuop") const;
@@ -159,6 +192,8 @@ class Graph {
 
  private:
   int new_value(const std::string& name, DType d, const Dims& shape);
+  Graph rebuilt(const Bindings* b, const std::function<Node(const Node&)>* f) const;
+  void append(Node n, const std::string& node_name);   // names the node; its outputs are values already
   int add_node_named(const std::string& op, std::vector<int> inputs, std::vector<Attribute> attrs, const std::string& out_name, const std::string& node_name);
   std::deque<Value> values_;  // stable addresses: Tensor::shape() hands out references
   std::vector<Node> nodes_;
@@ -174,7 +209,9 @@ class Graph {
 // may grow between calls. A value with a symbolic dimension cannot be lowered: bind the graph first (Graph::bind).
 class Lowerer {
  public:
-  Lowerer(const Graph& g, ut::Session& s) : g_(g), s_(s) {}
+  // The values `as_inputs` are placeholders of their names, as inputs are, whatever produces them. The outputs of a custom operator
+  // must be among them.
+  Lowerer(const Graph& g, ut::Session& s, std::set<int> as_inputs = {}) : g_(g), s_(s), as_inputs_(std::move(as_inputs)) {}
   // Iterative (no recursion on the depth of the graph: a chain of thousands of nodes is fine).
   ut::Tensor get(int value);
 
@@ -183,6 +220,7 @@ class Lowerer {
   const Graph& g_;
   ut::Session& s_;
   std::map<int, ut::Tensor> memo_;
+  std::set<int> as_inputs_;
 };
 
 // Evaluates values of a graph whose inputs may have symbolic dimensions. For each binding of the symbols the graph is bound

@@ -1,0 +1,79 @@
+# The parts of nfcxx that take long to build and that few changes touch, each a derivation of the files that it is built from
+# (docs/notes/nix-package.md, "Caching"): $out/share/nfcxx has their build/.
+{
+  lib,
+  stdenv,
+  fetchgit,
+  cmake,
+  git,
+  glibc,
+  ninja,
+  python3,
+  ruby,
+}:
+let
+  pins = lib.importJSON ./pins.json; # scripts/nix-pins.rb
+  fetch =
+    name:
+    fetchgit (
+      { inherit (pins.${name}) url rev hash; }
+      // lib.optionalAttrs (pins.${name} ? dirs) { sparseCheckout = pins.${name}.dirs; }
+    );
+  edg = fetch "edg";
+  softfloat = fetch "softfloat";
+  # stage NAME FILES COMMANDS: COMMANDS run in $root, which has FILES of this repository. What they build holds the paths of its tables, so
+  # it is built where it stays.
+  stage =
+    name: files: commands:
+    stdenv.mkDerivation {
+      inherit name;
+      src = lib.fileset.toSource {
+        root = ../.;
+        fileset = lib.fileset.unions files;
+      };
+      strictDeps = true;
+      nativeBuildInputs = [ cmake git ninja python3 ruby ];
+      dontConfigure = true;
+      dontInstall = true;
+      buildPhase = ''
+        runHook preBuild
+        root=$out/share/nfcxx
+        mkdir -p $root
+        cp -r . $root/
+        cd $root
+        export HOME=$TMPDIR CMAKE_BUILD_PARALLEL_LEVEL=$NIX_BUILD_CORES PATHB_JOBS=$NIX_BUILD_CORES
+        ${commands}
+        # what only the build needs
+        rm -rf scripts tools be
+        find build -name CMakeFiles -prune -exec rm -r {} +
+        find build \( -name CMakeCache.txt -o -name '*.ninja' -o -name '.ninja_*' -o -name cmake_install.cmake -o -name '*.log' \) -delete
+        runHook postBuild
+      '';
+    };
+  # a front end: SCRIPT builds it from 3rd/edg, of which its tables stay
+  frontEnd = name: files: script: clean: stage name files ''
+    mkdir 3rd
+    cp -r ${edg} 3rd/edg
+    chmod -R u+w 3rd
+    patchShebangs --build scripts 3rd/edg/{util,dev_tools}
+    # EDG's programs are linked statically. (In buildInputs, libc.a would be found before libc.so for the others.)
+    NIX_LDFLAGS="$NIX_LDFLAGS -L${glibc.static}/lib" ${script}
+    rm -r 3rd/edg/{src,lib_src,dev_tools} ${clean}
+  '';
+  toolSources = [ ../tools/cuda-rewrite ../tools/pathb-cg ../tools/qbe-as ../tools/weak-symbols ];
+  repro = [ ../scripts/edg-repro.rb ../scripts/edg-repro.cmake ../be/nfcxx_repro.h ];
+in
+{
+  inherit edg softfloat toolSources;
+  frontEndC = frontEnd "nfcxx-edg" (repro ++ [ ../scripts/setup-edg.sh ]) "scripts/setup-edg.sh" "build/edg/repro-src";
+  frontEndPathB = frontEnd "nfcxx-pathb" (repro ++ [ ../scripts/setup-pathb.sh ../be ])
+    "PATHB_SOFTFLOAT_SRC=${softfloat} scripts/setup-pathb.sh" "build/pathb/tree build/softfloat-native";
+  tools = stage "nfcxx-tools" (
+    [ ../scripts/qbe-as.rb ../scripts/pathb-cg.rb ../be/nfcxx_repro.h ]
+    ++ toolSources
+  ) ''
+    ruby scripts/qbe-as.rb
+    ruby scripts/pathb-cg.rb
+    for tool in cuda-rewrite weak-symbols; do ninja -C tools/$tool; done
+  '';
+}

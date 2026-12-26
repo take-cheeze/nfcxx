@@ -990,6 +990,32 @@ for form in "chrl:$chrl_on" "chrl_other:$chrl_on" "chrl_aref:0" "chrl_eq:0" "chr
   fi
 done
 
+# JUMP_THREAD, CMP_DIRECT and INLINE_COND: a jump to a test of the same register goes where that test leads (fewer tests against
+# false and nil), and a comparison that only a jump reads stores no true (cmp_direct.rb runs such programs). With --module too, as they
+# assume nothing about the program. The 16-byte values have tags, and none of the three.
+if [ "$VALUE" != 16 ]; then
+  printf 'def lt(a, b)\n  return 1 if a < b\n  2\nend\ndef wh(a, b)\n  n = 0\n  while (a || b) && n < 3\n    n += 1\n  end\n  n\nend\ndef yes?(x)\n  return true if x == 7\n  false\nend\ndef ic(x)\n  return 1 if yes?(x)\n  2\nend\ndef ch(s, i)\n  return 1 if s[i] == "x"\n  2\nend\nlt(1, 2)\nwh(1, 2)\nic(1)\nch("x", 0)\n' > "$work/cond.rb"
+  cond_count() {  # PATTERN [flags]: the lines of cond.rb's IR that have it
+    local pattern=$1
+    shift
+    aryinc_ir cond "$@" > "$work/cond.ir" && [ -s "$work/cond.ir" ] && grep -cE -- "$pattern" "$work/cond.ir"
+  }
+  for mode in "" "--module=100,100"; do
+    # shellcheck disable=SC2086
+    trues="$(cond_count '\(store .*\(const [a-z_]+ 20\)\)' $mode) $(cond_count '\(store .*\(const [a-z_]+ 20\)\)' $mode --no-cmp-direct)"
+    # shellcheck disable=SC2086
+    tests="$(cond_count '\(const [a-z_]+ -5\)' $mode) $(cond_count '\(const [a-z_]+ -5\)' $mode --no-jump-thread)"
+    if [ "${trues% *}" -ge "${trues#* }" ]; then
+      echo "FAIL comparison before a jump ($mode): true is stored $trues times, with and without the rule"
+      fail=1
+    fi
+    if [ "${tests% *}" -ge "${tests#* }" ]; then
+      echo "FAIL jump to a jump ($mode): $tests tests, with and without the rule"
+      fail=1
+    fi
+  done
+fi
+
 # CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
 # constant with two values or one set on one side of a jump, a program with a const_set, a core include? of the program's, or
 # with --module (chr_set*.rb run such programs). The byte of s[i] is read with no call.
@@ -1205,8 +1231,28 @@ fi
 # shellcheck disable=SC2086
 prune_fns() {
   mrbc -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
-    "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep -c '^(function "mrb_[mb][0-9]'
+    "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep '^(function "mrb_[mb][0-9]' | grep -vc '^(function "mrb_m[0-9]*_fe"'  # (not FAST_ENTRY's functions)
 }
+# FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
+# fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
+# fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in
+# fast_entry_direct.rb a body's own code calls fast code (fe_wrap).
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry == $MRBBC_LOWER_ONLY ]]; }; then
+  fe_count() { "$work/lower" --value="$VALUE" ${3:-} "$work/$1.rite" 2> /dev/null | grep -c "$2"; }
+  for name in fast_entry fast_entry_open_ops fast_entry_calls fast_entry_writes fast_entry_direct; do
+    mrbc -o "$work/fe_$name.rite" "$dir/$name.rb" > /dev/null 2>&1
+  done
+  on=$(fe_count fe_fast_entry '^  (label "fe[0-9]*")$')
+  off=$(fe_count fe_fast_entry 'fe[0-9]*"\|mrbbc_fe_null' --no-fast-entry)
+  ops=$(fe_count fe_fast_entry_open_ops '^  (label "fe[0-9]*")$')
+  fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
+  logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
+  direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"')
+  if [ "$on" -lt 13 ] || [ "$off" != 0 ] || [ "$ops" != 3 ] || [ "$fns" -lt 3 ] || [ "$logs" -lt 10 ] || [ "$direct" -lt 4 ]; then
+    echo "FAIL fast_entry: $on methods with the fast code (13 or more expected), $off lines of it with --no-fast-entry (0 expected), $ops in fast_entry_open_ops (3 expected), $fns functions in fast_entry_calls (3 or more expected), $logs undo logs in fast_entry_writes (10 or more expected), $direct calls of fast code in fast_entry_direct (4 or more expected)"
+    fail=1
+  fi
+fi
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
   kept=$(prune_fns all "$dir/prune_uncalled.rb" "") pruned=$(prune_fns some "$dir/prune_uncalled.rb" --prune-uncalled)
   strict=$(prune_fns strict "$dir/rterr/prune_uncalled_computed.rb" --prune-uncalled=strict)

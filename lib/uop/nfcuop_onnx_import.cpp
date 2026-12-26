@@ -375,7 +375,23 @@ std::vector<int> Graph::merge_onnx(const std::string& bytes) {
   };
   for (const Bytes& b : nodes) {
     NodeMsg n = read_node(b);
-    if (!n.domain.empty() && n.domain != "ai.onnx") throw Error("onnx import: operator " + n.op + " is in the domain " + n.domain + ", which is not supported");
+    if (n.domain == "ai.onnx") n.domain.clear();
+    if (!n.domain.empty()) {
+      if (!find_custom_op(n.domain, n.op)) throw Error("onnx import: operator " + n.op + " is in the domain " + n.domain + ", which is not supported (register_custom_op)");
+      if (n.out.empty() || n.out[0].empty()) throw Error("onnx import: " + n.op + " has no output name");
+      const int have = find_value(n.out[0]), p = have < 0 ? -1 : producer(have);
+      if (have >= 0 && (p < 0 || nodes_[static_cast<size_t>(p)].op != n.op || nodes_[static_cast<size_t>(p)].domain != n.domain || nodes_[static_cast<size_t>(p)].outputs.size() < n.out.size()))
+        throw Error("onnx import: " + n.op + " produces " + n.out[0] + ", a different kind of value in the graph (name collision)");
+      std::vector<int> ins, outs;
+      if (have < 0) {
+        for (const std::string& s : n.in) ins.push_back(resolve(s, n.op));
+        outs = add_custom_node(n.domain, n.op, ins, n.attrs, n.out, n.name);
+      } else {
+        outs = nodes_[static_cast<size_t>(p)].outputs;   // a node of this graph that the model carries along
+      }
+      for (size_t k = 0; k < n.out.size(); k++) if (!n.out[k].empty()) local[n.out[k]] = outs[k];
+      continue;
+    }
     if (n.op == "Constant") {
       if (n.out.size() != 1 || n.attrs.size() != 1) throw Error("onnx import: Constant needs one output and exactly one value attribute");
       const Attribute& a = n.attrs[0];
@@ -405,7 +421,7 @@ std::vector<int> Graph::merge_onnx(const std::string& bytes) {
     int have = find_value(n.out[0]);
     if (have >= 0) {  // a node of this graph that the model carries along: reuse it
       int p = producer(have);
-      if (p < 0 || nodes_[static_cast<size_t>(p)].op != n.op) throw Error("onnx import: " + n.op + " produces " + n.out[0] + ", a different kind of value in the graph (name collision)");
+      if (p < 0 || nodes_[static_cast<size_t>(p)].op != n.op || !nodes_[static_cast<size_t>(p)].domain.empty()) throw Error("onnx import: " + n.op + " produces " + n.out[0] + ", a different kind of value in the graph (name collision)");
       local[n.out[0]] = have;
       continue;
     }

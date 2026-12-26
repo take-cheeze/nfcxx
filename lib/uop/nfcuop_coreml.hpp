@@ -32,7 +32,7 @@ namespace nfcuop {
 
 struct CoreMLOptions {
   bool fp16 = true;
-  // For ANEModule (nfcuop_ane.hpp), where all of the program must run on the ANE: Float16 inputs and outputs (also for Bools), and
+  // For ANEModule (nfcuop_ane.hpp), where all of the program must run on the ANE: Bool inputs and outputs are Float16 too, and
   // what the ANE has no operation for, or only a coarse one, written with operations it has: Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh,
   // Asinh, Acosh, Atanh, Expm1, Log1p, and the logic of Bools. Implies fp16.
   bool ane = false;
@@ -43,10 +43,14 @@ struct CoreMLProgram {
   std::string model;               // the Model message (protobuf): model.mlmodel of the package
   std::string weights;             // weights/weight.bin, "" for none
   std::string text;                // the same program as MIL text, what CoreMLModule's compiled model holds (ANEModule compiles it)
+  // For a program with four Float16 reductions or more, one of them a sum: the same with its sums written for the ANE, else "".
+  // CoreMLModule uses it if Core ML plans it there.
+  std::string ane_model, ane_text;
   std::vector<CInput> inputs;      // sorted by name, without the weights; feature in<k>
   std::vector<COutput> outputs;
   std::vector<int> features;       // output k is the feature out<features[k]>, which has the shape of the first output it is
-  bool half = false;               // Float16 features (CoreMLOptions::ane)
+  bool half = false;               // Float32 inputs and outputs are Float16 features
+  bool ane = false;                // rendered with CoreMLOptions::ane: for ANEModule
   int operations = 0;
   int matmuls = 0;
 };
@@ -60,6 +64,7 @@ bool coreml_available(std::string* why = nullptr, bool* ane = nullptr);
 class CoreMLModule {
  public:
   enum class Units { CPUOnly = 0, CPUAndGPU = 1, All = 2, CPUAndANE = 3 };   // MLComputeUnits
+  // Compiles up to three models for a program with an ane_model; program() has the model and the text that run.
   static std::shared_ptr<CoreMLModule> build(const CoreMLProgram& program, Units units = Units::CPUAndANE);
   std::vector<Array> run(const std::map<std::string, Array>& feeds);
   // Predictions on the inputs of the last run: the median wall time in ms.
@@ -77,6 +82,7 @@ class CoreMLModule {
 
  private:
   CoreMLModule();
+  static std::shared_ptr<CoreMLModule> load(const CoreMLProgram& program, Units units);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   CoreMLProgram prog_;

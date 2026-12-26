@@ -1,0 +1,234 @@
+# stores that move behind a join, stores that a later one writes over, a test of one bit, and blocks that end alike
+# (tools/pathb-cg/opt.cpp: sink, overwritten, merge)
+
+# both sides end with a store to one place: one store behind the join, of a phi
+export function w $sink(w %x, l %p) {
+@start
+	%c =w csltw %x, 10
+	jnz %c, @t, @f
+@t
+	%a =w add %x, 3
+	storew %a, %p
+	jmp @join
+@f
+	%b =w mul %x, 5
+	storew %b, %p
+	%u =w add %b, 1
+	jmp @join
+@join
+	%w =w phi @t 7, @f %u
+	%v =w loadw %p
+	%r =w add %v, %w
+	ret %r
+}
+# a load behind the store on one side, of what may be that place: the store stays before it
+export function w $sinkload(w %x, l %p, l %q) {
+@start
+	jnz %x, @t, @f
+@t
+	storew 11, %p
+	%l =w loadw %q
+	jmp @join
+@f
+	storew 22, %p
+	%m =w add %x, 5
+	jmp @join
+@join
+	%w =w phi @t %l, @f %m
+	%v =w loadw %p
+	%r =w mul %v, 100
+	%r =w add %r, %w
+	ret %r
+}
+# a chain: each step's store is written over by the next one's
+export function w $chain(l %p, w %a, w %b) {
+@start
+	storew %a, %p
+	%s =w add %a, %b
+	storew %s, %p
+	%t =w mul %s, 3
+	storew %t, %p
+	%r =w loadw %p
+	ret %r
+}
+# not written over: read between through another address, read by a call, written over on one way only, or in part
+export function w $kept(l %p, l %q, w %x, w %k) {
+@start
+	storew %x, %p
+	%l =w loadw %q
+	storew 5, %p
+	storew %x, $cell
+	%c =w call $peek()
+	storew 9, $cell
+	storew %x, %q
+	jnz %k, @a, @b
+@a
+	storew 1, %q
+	jmp @j
+@b
+	jmp @j
+@j
+	%v =w loadw %q
+	storew %x, %p
+	storeb 0, %p
+	%w =w loadw %p
+	%r =w add %l, %c
+	%r =w mul %r, 7
+	%r =w add %r, %v
+	%r =w mul %r, 7
+	%r =w add %r, %w
+	ret %r
+}
+# a value of one bit against that bit, in a jump and as a value
+export function w $bit(w %x) {
+@start
+	%m =w and %x, 4
+	%c =w ceqw %m, 4
+	jnz %c, @t, @f
+@t
+	%n =w and %x, 64
+	%d =w cnew %n, 64
+	%r =w add %d, 10
+	ret %r
+@f
+	%n =w and %x, 2
+	%d =w ceqw %n, 2
+	ret %d
+}
+# small sides that choose a value: conditional moves where the machine has them
+export function w $choose(w %x, w %y, w %a, w %b) {
+@start
+	%c =w ceqw %x, %y
+	jnz %c, @t, @j
+@t
+	%a2 =w add %a, 1
+	jmp @j
+@j
+	%r =w phi @start %b, @t %a2
+	%c =w cnew %x, 7
+	jnz %c, @u, @k
+@u
+	jmp @k
+@k
+	%s =w phi @j 0, @u %r
+	%c =w csltw %y, %a
+	jnz %c, @v, @l
+@v
+	%s2 =w sub %s, %b
+	jmp @l
+@l
+	%t =w phi @k %s, @v %s2
+	%c =w cnew %b, 0
+	jnz %c, @w, @m
+@w
+	jmp @m
+@m
+	%z =w phi @l %y, @w 0
+	%o =w add %t, %z
+	ret %o
+}
+# three ways that end alike, with a different number, the address of a slot and small numbers behind calls
+export function w $ways(w %k, w %v) {
+@start
+	%o =l alloc4 16
+	storew %v, %o
+	%q =l add %o, 4
+	%q2 =l add %o, 8
+	storew 0, %q2
+	%c =w ceqw %k, 0
+	jnz %c, @a, @n1
+@n1
+	%c =w ceqw %k, 1
+	jnz %c, @b, @c
+@a
+	storew 1, %q
+	%l =w loadw %o
+	storew %l, %q2
+	%r =w call $ext3(w 174, l %o, w 1096)
+	%z =w cnew %r, 0
+	jnz %z, @bad, @out
+@b
+	storew 2, %q
+	%l =w loadw %o
+	storew %l, %q2
+	%r =w call $ext3(w 3374, l %o, w 1096)
+	%z =w cnew %r, 0
+	jnz %z, @bad, @out
+@c
+	storew %k, %o
+	storew 3, %q
+	%l =w loadw %o
+	storew %l, %q2
+	%r =w call $ext3(w 174, l %o, w 1096)
+	%z =w cnew %r, 0
+	jnz %z, @bad, @out
+@bad
+	%e =w call $ext3(w 5, l %o, w 6)
+	%e =w add %e, 1000
+	ret %e
+@out
+	%a1 =w loadw %q
+	%a2 =w loadw %q2
+	%s =w mul %a1, 16
+	%s =w add %s, %a2
+	%f =w call $ext3(w 5, l %o, w 6)
+	%s =w add %s, %f
+	ret %s
+}
+# >>> driver
+# #include <string.h>
+# int sink(int, int *), sinkload(int, int *, int *), chain(int *, int, int), kept(int *, int *, int, int), bit(int), choose(int, int, int, int);
+# int ways(int, int);
+# int cell, calls;
+# int peek(void) { return cell * 2; }
+# int ext3(int n, int *p, int m) { calls++; p[2] += n; return n == 5 ? p[0] + p[1] + m : (p[0] ^ n) % 3 == 0; }
+# static int failed;
+# static void same(int got, int want) { if (got != want) failed = 1; }
+# static int kept_c(int *p, int *q, int x, int k) {
+#   *p = x; int l = *q; *p = 5; cell = x; int c = peek(); cell = 9; *q = x; if (k) *q = 1;
+#   int v = *q; *p = x; memset(p, 0, 1); int w = *p;
+#   return ((l + c) * 7 + v) * 7 + w;
+# }
+# static int choose_c(int x, int y, int a, int b) {
+#   int r = x == y ? a + 1 : b, s = x != 7 ? r : 0, t = y < a ? s - b : s, z = b != 0 ? 0 : y;
+#   return t + z;
+# }
+# static int ways_c(int k, int v) {
+#   int o[4] = {v, 0, 0, 0}, r;
+#   if (k == 0) o[1] = 1, o[2] = o[0], r = ext3(174, o, 1096);
+#   else if (k == 1) o[1] = 2, o[2] = o[0], r = ext3(3374, o, 1096);
+#   else o[0] = k, o[1] = 3, o[2] = o[0], r = ext3(174, o, 1096);
+#   if (r) return ext3(5, o, 6) + 1000;
+#   int s = o[1] * 16 + o[2];
+#   return s + ext3(5, o, 6);
+# }
+# int main(void) {
+#   static const int xs[] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 64, 66, 68, 70, 174, 3374, -1, -7, 0x12345678, 0x7fffffff};
+#   int n = sizeof xs / sizeof *xs;
+#   for (int i = 0; i < n; i++) {
+#     int x = xs[i], m = 0, m2 = 0, c;
+#     same(sink(x, &m), (x < 10 ? x + 3 : (int)(x * 5u)) + (x < 10 ? 7 : (int)(x * 5u + 1u)));
+#     same(m, x < 10 ? x + 3 : (int)(x * 5u));
+#     m = 33;
+#     same(sinkload(x, &m, &m), x ? 11 * 100 + 11 : 22 * 100 + 5);
+#     m = 33, m2 = 44;
+#     same(sinkload(x, &m, &m2), x ? 11 * 100 + 44 : 22 * 100 + 5);
+#     same(chain(&m, x & 0xffff, i), ((x & 0xffff) + i) * 3);
+#     same(m, ((x & 0xffff) + i) * 3);
+#     same(bit(x), x & 4 ? ((x & 64) != 64) + 10 : (x & 2) == 2);
+#     for (int j = 0; j < n; j++) {
+#       int y = xs[j] & 0xffff, a, b;
+#       m = 3, m2 = 4, a = kept(&m, &m2, y, j & 1), m = 3, m2 = 4, b = kept_c(&m, &m2, y, j & 1); same(a, b);
+#       m = 3, a = kept(&m, &m, y, j & 2), m = 3, b = kept_c(&m, &m, y, j & 2); same(a, b);
+#       same(choose(x, xs[j], i, j % 3), choose_c(x, xs[j], i, j % 3));
+#       same(choose(x, x, xs[j] & 0xff, j % 2), choose_c(x, x, xs[j] & 0xff, j % 2));
+#     }
+#     for (int k = 0; k < 4; k++) {
+#       c = calls; int a = ways(k, x & 0xffff), ca = calls - c;
+#       c = calls; int b = ways_c(k, x & 0xffff);
+#       same(a, b), same(ca, calls - c);
+#     }
+#   }
+#   return failed;
+# }
+# <<<

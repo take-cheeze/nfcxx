@@ -69,6 +69,17 @@ typedef enum cudaError {
   cudaErrorNotSupported = 801,
   cudaErrorUnknown = 999
 } cudaError_t;
+typedef enum cudaMemoryType {
+  cudaMemoryTypeUnregistered = 0,
+  cudaMemoryTypeHost = 1,
+  cudaMemoryTypeDevice = 2,
+  cudaMemoryTypeManaged = 3
+} cudaMemoryType;
+typedef struct cudaPointerAttributes {
+  cudaMemoryType type;
+  int device;
+  void *devicePointer, *hostPointer;
+} cudaPointerAttributes;
 typedef enum cudaMemcpyKind {
   cudaMemcpyHostToHost = 0,
   cudaMemcpyHostToDevice = 1,
@@ -148,6 +159,8 @@ cudaError_t cudaHostAlloc(void **p, size_t size, unsigned int flags);
 cudaError_t cudaHostGetDevicePointer(void **device, void *host, unsigned int flags);
 cudaError_t cudaFreeHost(void *p);
 cudaError_t cudaMemcpy(void *dst, const void *src, size_t count, cudaMemcpyKind kind);
+// Memory that this runtime did not allocate is cudaMemoryTypeUnregistered.
+cudaError_t cudaPointerGetAttributes(cudaPointerAttributes *attr, const void *p);
 cudaError_t cudaMemset(void *p, int value, size_t count);
 
 cudaError_t cudaStreamCreate(cudaStream_t *stream);
@@ -175,6 +188,8 @@ cudaError_t cudaKernelSetAttributeForDevice(cudaKernel_t kernel, cudaFuncAttribu
 cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int *blocks, const void *func, int block_size, size_t smem);
 // A kernel is named by its cudaKernel_t or, once it is registered, by the address of its host function.
 void nfcxx_vk_register_kernel(const void *host, cudaKernel_t kernel);
+// Its mangled name (cuFuncGetName's work), null when it is no kernel.
+const char *nfcxx_vk_kernel_name(const void *func);
 cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t *cfg, const void *func, void **args);
 cudaError_t cudaLaunchKernel(const void *func, dim3 grid, dim3 block, void **args, size_t smem, cudaStream_t stream);
 cudaError_t cudaLaunchCooperativeKernel(const void *func, dim3 grid, dim3 block, void **args, size_t smem, cudaStream_t stream);

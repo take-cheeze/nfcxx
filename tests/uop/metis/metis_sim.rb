@@ -305,12 +305,27 @@ class MetisReference
         Array.new(t.c) { |c| cells.map { |v, u| x[v][u][c] }.max }
       end
     when "add" then grid.() { |i, j| x[i][j].zip(y[i][j]).map { |p, q| int8(M.rf18(M.rf18(p) + M.rf18(q))) } }
+    when "qadd"
+      ka, kb, c = a.values_at("ka", "kb", "c").map { |v| M.rf18(M.f32(v)) }
+      raise "qadd: a relu" if a["relu"]
+      # the DPU scales the operand it reads as a float first
+      pq = @ir.t[op.srcs[0]].dtype == "int8" ? [x, ka, y, kb] : [y, kb, x, ka]
+      grid.() { |i, j| pq[0][i][j].zip(pq[2][i][j]).map { |p, q| int8(M.rf18(M.rf18(p * pq[1]) + M.rf18(M.rf18(q * pq[3]) + c))) } }
     when "mul"
       k = M.rf18(M.f32(a["scale"]))
       grid.() { |i, j| x[i][j].zip(y[y.size == 1 ? 0 : i][y[0].size == 1 ? 0 : j]).map { |p, q| int8(M.rf18(M.rf18(p * q.to_f) * k)) } }
+    when "qmul"
+      k, kz, za, zo = [a["scale"], -a["zb"] * a["scale"], -a["za"], a["zo"]].map { |v| M.rf18(M.f32(v)) }
+      grid.() do |i, j|
+        x[i][j].zip(y[y.size == 1 ? 0 : i][y[0].size == 1 ? 0 : j]).map do |p, q|
+          g = M.rf18(M.rf18(q * k) + kz)
+          int8(M.rf18(M.rf18(p * g) + M.rf18(M.rf18(g * za) + zo)))
+        end
+      end
     when "gap" then [[Array.new(t.c) { |c| M.rf18(M.rf18(x.sum { |r| r.sum { |p| p[c] } }) * M.rf18(1.0 / a["area"])) }]]
     when "concat" then grid.() { |i, j| [x, y, *rest].compact.flat_map { |v| v[i][j] } }
     when "upsample" then grid.() { |i, j| x[i / a["scale"]][j / a["scale"]] }
+    when "slice" then x # the source's storage; its cmap names the channels
     when "dilate"
       grid.() do |i, j|
         v, q = (i - a["lo"]).divmod(a["s"])
@@ -397,4 +412,36 @@ class MetisReference
   end
 
   def int8(v) = M.rint(v).clamp(-128, 127)
+end
+
+# The program for ir on bb random images, and its outputs against the IR's (with the test's own check and RNG).
+def run(ir, what, bb, half = 1, l2: 0)
+  em = M::StreamEmitter.new(ir, bb, { "b28" => half })
+  kernel = em.build(bb, half, l2:)
+  pools = KernelC.pools(kernel).to_h { |p| [p, p == :l1 ? MetisTasks::L1_TOP - kernel.l1 : nil] }
+  packed, = MetisTasks.pack(kernel.tasks, pools)
+  check(MetisTasks.unpack(packed, pools).size == kernel.tasks.size, "#{what}: the packed stream")
+  h, w, cb = em.xs
+  images = Array.new(bb) { Array.new(h * w * cb * 64) { RNG.rand(-100..100) } }
+  out = MetisSim.new(kernel, images.flatten.pack("c*"), em.consts, em.l2).run
+  model = em.model(kernel)
+  stem = ir.ops[0].a["layout"] == "stem"
+  images.each_with_index do |data, n|
+    px = stem ? 4 : cb * 64
+    ref = MetisReference.new(ir, data.each_slice(px).each_slice(stem ? w * 16 : w).to_a)
+    ir.outputs.zip(model[:outputs]) do |name, o|
+      size = o[:size] / bb
+      raw = out.byteslice(o[:offset] + n * size, size)
+      got = case o[:dtype]
+            when "int8" then raw.unpack("c*")
+            when "float16" then raw.unpack("S<*").map(&MetisSim::F16)
+            else raw.unpack("e*")
+            end
+      want = ref[name].flatten
+      bad = got.zip(want).index { |a, b| a != b }
+      check(got.size == want.size && bad.nil?, "#{what}: #{name} of image #{n} at #{bad}: #{got[bad || 0]}, not #{want[bad || 0]}")
+      check(want.uniq.size > 8, "#{what}: #{name} is almost constant")
+    end
+  end
+  em
 end
