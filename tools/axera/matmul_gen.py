@@ -5,8 +5,8 @@
 point 0), an affine ``y``. No Pulsar2 output is read; see
 ``docs/notes/axera-matmul-templateless.md``.
 
-The program (one core)
-----------------------
+The program
+-----------
 
 The matrix engines multiply 16-bit inputs by 8-bit weights, so ``b`` is split into
 two byte planes, ``b = 256 * high + low`` (``high`` signed, ``low`` unsigned), and
@@ -21,6 +21,8 @@ every input segment takes two passes. Each pass scales its products and adds the
 * main engine: DEQUANT the tile of ``y``.
 
 Two sets of tile buffers let one tile be prepared while the other is multiplied.
+On three cores every core runs all this for its own share of the columns; the codes of
+``a`` are shared.
 
 ``k`` is cut into segments of at most 576 inputs, as in the linear layer. The
 requantization block of a pass is 16 bytes per two outputs: the output's zero point
@@ -32,6 +34,7 @@ tiles and the addresses are the generator's own.
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 
@@ -43,7 +46,7 @@ if _HERE not in sys.path:
 
 import graph_stitch as gs
 import norm_gen as ng
-from linear_gen import A2, A7, IO_JOB, Queue, _fill, _zero, sig, wait
+from linear_gen import A2, A7, IO_JOB, KINDS, SPLIT_3, Queue, _fill, _zero, sig, wait
 from norm_gen import Copy, Main, Memory, bits, vec, wrap
 
 ROWS_MAX = 128
@@ -298,156 +301,188 @@ def job_outs(k: int) -> int:
     return 16 * g
 
 
-def matmul_queues(rows: int, k: int, n: int, cal: dict, slot_table=None):
-    """``(queues, words)``: the engine queues and the byte offsets of the IO jobs."""
+def shares(count: int, unit: int, cores: int) -> list[tuple[int, int]]:
+    """``(first, count)`` per core: near equal parts in multiples of ``unit``."""
+    units = -(-count // unit)
+    cut = [min(count, unit * (units * c // cores)) for c in range(cores + 1)]
+    return [(a, b - a) for a, b in itertools.pairwise(cut)]
+
+
+def matmul_queues(rows: int, k: int, n: int, cal: dict, slot_table=None, cores=1):
+    """``(queues, words, outs)``: the engine queues, the byte offsets of the IO jobs
+    and the outputs a requantization block holds."""
     what = f"matmul {rows}x{k} by {k}x{n}"
     if not (1 <= rows <= ROWS_MAX and 16 <= k <= 8192 and k % 16 == 0 and n >= 1):
         raise ValueError(f"{what}: 1..{ROWS_MAX} rows, k a multiple of 16 up to 8192")
     if cal["a"][1] or cal["b"][1]:
         raise ValueError(f"{what}: a and b must have zero point 0 (signed codes)")
+    if cores not in KINDS:
+        raise ValueError(f"{what}: 1 or 3 cores")
     segs, outs = segments(k), min(job_outs(k), ng.r16(n))
-    n_io, slots = 3, {"b": 0, "a": 1, "y": 2}  # IO order: b, a, y
-    q, c3, c4, mem = MatmulMain(n_io), Copy(3, n_io), Copy(4, n_io), Memory(1)
-    mats = {1: Matrix(n_io), 0: Matrix(n_io)}
-    word = {t: mem(4) for t in "aby"}
+    n_io, kinds, mem = 3, KINDS[cores], Memory(cores)
+    engine = {kind: kinds.index(kind) for kind in (2, 1, 4)}  # of core 0
+    main = [MatmulMain(n_io) for _ in range(cores)]
+    c3, c4 = ([Copy(v, n_io) for _ in range(cores)] for v in (3, 4))
+    mats = [Matrix(n_io) for _ in range(2 * cores)]
+    word = [{t: mem(4) for t in "aby"} for _ in range(cores)]
     block = 8 * outs
     rq = [mem(block), mem(block)]
     a = mem(2 * k * rows)
-    room = mem.high - mem.at
-    tile, wide = TILE, 0
+    room = (mem.high - mem.at) // cores
+
+    columns = shares(n, 16, cores)
+    plans, size = [], max(m for _, m in columns)
+    tile = TILE
     while True:
-        wide = ng.r16(min(tile, n))  # columns held at once
-        copies = 1 if n <= tile else 2  # a tile is prepared while another is multiplied
-        need = copies * wide * (6 * k + 6 * rows) + 0x2000
+        copies = 1 if size <= tile else 2  # a tile is prepared while one is multiplied
+        need = copies * ng.r16(min(tile, size)) * (6 * k + 6 * rows) + 0x2000
         if tile <= 32 or need <= room:
             break
         tile //= 2
-    held = []
-    for _ in range(copies):
-        codes, part = mem(2 * k * wide), []
-        for _, ks in segs:
-            part.append([mem(2 * ks * wide), mem(ks * wide), mem(ks * wide)])
-        held.append((codes, part, mem(4 * rows * wide), mem(2 * rows * wide)))
-    tiles = [(i, min(tile, n - i)) for i in range(0, n, tile)]
-    const = len(requant_words(cal, outs))
-    words = [0] + [4 * i for i, _ in tiles] * 2
+    for first, count in columns:
+        tiles = [(first + i, min(tile, count - i)) for i in range(0, count, tile)]
+        held, wide = [], ng.r16(min(tile, count))  # columns held at once
+        for _ in range(min(copies, len(tiles))):
+            codes, part = mem(2 * k * wide), []
+            for _, ks in segs:
+                part.append([mem(2 * ks * wide), mem(ks * wide), mem(ks * wide)])
+            held.append((codes, part, mem(4 * rows * wide), mem(2 * rows * wide)))
+        plans.append((tiles, held))
 
-    def param(slot: int, index: int, dst: int) -> None:
-        q.param(gs.slot_param(slot), gs.param_offset(len(words), const, index), dst)
+    # every core converts some rows of ``a``; a small one is left to core 0
+    split = cores if k * rows > SPLIT_3 and rows >= cores else 1
+    a_rows = shares(rows, 1, split) + [(0, 0)] * (cores - split)
+    total = split + 2 * sum(len(tiles) for tiles, _ in plans)
+    const, words, seen = len(requant_words(cal, outs)), [], [0] * len(kinds)
 
-    c4.load(0, rq[0], block)
-    c4.raw(A2, 0, sig(4, 1))
-    c4.load(block, rq[1], block)
-    c4.raw(A2, 0, sig(4, 2))
-    param(slots["a"], 0, word["a"])
-    r, w = (1, k * rows) if k * rows <= IO_JOB else (rows, k)
-    q.quant_s16(gs.slot_io(slots["a"]), word["a"], a, cal["a"][0], w, r, k, 2 * k)
-    seen = {e: 0 for e in (0, 1, 2, 3)}  # signals given
+    def param(core: int, tensor: str, offset: int) -> None:
+        """The next IO job's offset, to the core's word for ``tensor``."""
+        q, at = main[core], gs.param_offset(total, const, len(words))
+        q.param(gs.slot_param("bay".index(tensor)), at, word[core][tensor])
+        words.append(offset)
 
-    def signal(e: int, queue) -> tuple[int, int]:
+    def io(core: int, tensor: str) -> tuple[int, int]:
+        return gs.slot_io("bay".index(tensor)), word[core][tensor]
+
+    def signal(e: int, queue) -> int:
         seen[e] += 1
         queue.raw(A2, 0, sig(e, seen[e]))
-        return e, seen[e]
+        return wait(e, seen[e])
 
-    def store(t: int) -> None:
-        """DEQUANT tile ``t`` once the matrix engines have written it."""
-        cols, y = tiles[t][1], held[t % copies][3]
-        for w in pending.pop(t):
-            q.raw(A2, 0, wait(*w))
-        param(slots["y"], 1 + len(tiles) + t, word["y"])
-        r, w = rows, cols
-        if cols == n == ng.r16(n) and cols * rows <= IO_JOB:
-            r, w = 1, cols * rows
-        q.dequant_part(
-            gs.slot_io(slots["y"]), word["y"], y, *cal["y"], w, r, 2 * ng.r16(cols), n
+    c4[0].load(0, rq[0], block)
+    signal(engine[4], c4[0])
+    c4[0].load(block, rq[1], block)
+    loaded = signal(engine[4], c4[0])
+    ready = [[loaded] for _ in range(cores)]  # what each core's first products wait for
+    for core, (at, m) in enumerate(a_rows):
+        if not m:
+            continue
+        param(core, "a", 4 * k * at)
+        r, w = (1, k * m) if k * m <= IO_JOB else (m, k)
+        main[core].quant_s16(
+            *io(core, "a"), a + 2 * k * at, cal["a"][0], w, r, k, 2 * k
         )
+        if cores > 1:
+            done = signal(engine[2] + core, main[core])
+            for other in range(cores):
+                if other != core:  # its own later signal covers a core's own rows
+                    ready[other].append(done)
 
-    first, pending = True, {}
-    for t, (at, cols) in enumerate(tiles):
-        width = ng.r16(cols)
-        codes, part, sums, y = held[t % copies]
-        param(slots["b"], 1 + t, word["b"])
-        q.quant_s16(
-            gs.slot_io(slots["b"]), word["b"], codes, cal["b"][0], cols, k, n, 2 * width
-        )
-        ready = signal(2, q)
-        c3.raw(A2, 0, wait(*ready))
-        for (i, ks), (whole, _, _) in zip(segs, part, strict=True):
-            step = min(ng.TRANSPOSE_MAX // ks * 16, width)  # columns in one job
-            for c in range(0, width, step):
-                m = min(step, width - c)
-                source = codes + 2 * width * i + 2 * c
-                transpose(c3, source, whole + 2 * ks * c, ks, 2 * width, m)
-        turned = signal(3, c3)
-        q.raw(A2, 0, wait(*turned))
-        for (_, ks), (whole, high, low) in zip(segs, part, strict=True):
-            q.high_bytes(whole, high, ks, width)
-            step = IO_JOB // ks // 16 * 16
-            for c in range(0, width, step):
-                m = min(step, width - c)
-                q.low_bytes(whole + 2 * ks * c, high + ks * c, low + ks * c, ks * m)
-        planes = signal(2, q)
-        jobs = {1: [], 0: []}
-        for j, c in enumerate(range(0, width, outs)):
-            jobs[1 - j % 2].append((c, min(outs, width - c)))
-        pending[t] = []
-        for e, mat in mats.items():
-            if not jobs[e]:
-                continue
-            mat.raw(A2, 0, wait(*planes))
-            if first:
-                mat.raw(A2, 0, wait(4, 2))
-            for c, m in jobs[e]:
-                for s, ((i, ks), (_, high, low)) in enumerate(
-                    zip(segs, part, strict=True)
-                ):
-                    for upper, plane in enumerate((low, high)):
-                        blocks = -(-ks // 36)
-                        end = upper and s == len(segs) - 1
-                        kind = "B" if end else "M" if s or upper else "A"
-                        # a window of m biases and m multipliers
-                        mat.load_requant(rq[upper] + 4 * (outs - m), m, blocks)
-                        mat.load_plane(plane + ks * c, m, ks, bool(upper), blocks)
-                        mat.compute(
-                            a + 2 * i,
-                            2 * k,
-                            ks,
-                            rows,
-                            m,
-                            sums + 4 * rows * c,
-                            y + 2 * c,
-                            2 * width,
-                            kind,
-                            bool(upper),
-                        )
-            pending[t].append(signal(e, mat))
-        first = False
-        if t >= copies - 1:
-            store(t - copies + 1)
-    for t in sorted(pending):
-        store(t)
-    end = {e: s + 1 for e, s in seen.items()} | {4: 3}
-    queues = [None] * 5
-    for e, own in ((0, mats[0]), (1, mats[1]), (2, q), (3, c3), (4, c4)):
-        own.raw(A2, 0, sig(e, end[e]))
-        queues[e] = own
-    waits = [wait(e, end[e]) for e in range(1, 5)]
+    for core, (tiles, held) in enumerate(plans):
+        q, turn, pending = main[core], c3[core], {}
+
+        def store(t: int, q=q, core=core, tiles=tiles, held=held, pending=pending):
+            """DEQUANT tile ``t`` once the matrix engines have written it."""
+            at, cols = tiles[t]
+            for w in pending.pop(t):
+                q.raw(A2, 0, w)
+            param(core, "y", 4 * at)
+            r, w = rows, cols
+            if cols == n == ng.r16(n) and cols * rows <= IO_JOB:
+                r, w = 1, cols * rows
+            y = held[t % len(held)][3]
+            q.dequant_part(*io(core, "y"), y, *cal["y"], w, r, 2 * ng.r16(cols), n)
+
+        for t, (at, cols) in enumerate(tiles):
+            width = ng.r16(cols)
+            codes, part, sums, y = held[t % len(held)]
+            param(core, "b", 4 * at)
+            q.quant_s16(*io(core, "b"), codes, cal["b"][0], cols, k, n, 2 * width)
+            turn.raw(A2, 0, signal(engine[2] + core, q))
+            for (i, ks), (whole, _, _) in zip(segs, part, strict=True):
+                step = min(ng.TRANSPOSE_MAX // ks * 16, width)  # columns in one job
+                for c in range(0, width, step):
+                    m = min(step, width - c)
+                    source = codes + 2 * width * i + 2 * c
+                    transpose(turn, source, whole + 2 * ks * c, ks, 2 * width, m)
+            q.raw(A2, 0, signal(engine[1] + core, turn))
+            for (_, ks), (whole, high, low) in zip(segs, part, strict=True):
+                q.high_bytes(whole, high, ks, width)
+                step = IO_JOB // ks // 16 * 16
+                for c in range(0, width, step):
+                    m = min(step, width - c)
+                    q.low_bytes(whole + 2 * ks * c, high + ks * c, low + ks * c, ks * m)
+            planes = signal(engine[2] + core, q)
+            jobs = [[], []]
+            for j, c in enumerate(range(0, width, outs)):
+                jobs[j % 2].append((c, min(outs, width - c)))
+            pending[t] = []
+            for e, own in zip((2 * core + 1, 2 * core), jobs, strict=True):
+                mat = mats[e]
+                if not own:
+                    continue
+                for w in [planes, *(ready[core] if t == 0 else [])]:
+                    mat.raw(A2, 0, w)
+                for c, m in own:
+                    for s, ((i, ks), (_, high, low)) in enumerate(
+                        zip(segs, part, strict=True)
+                    ):
+                        for upper, plane in enumerate((low, high)):
+                            blocks = -(-ks // 36)
+                            end = upper and s == len(segs) - 1
+                            kind = "B" if end else "M" if s or upper else "A"
+                            # a window of m biases and m multipliers
+                            mat.load_requant(rq[upper] + 4 * (outs - m), m, blocks)
+                            mat.load_plane(plane + ks * c, m, ks, bool(upper), blocks)
+                            mat.compute(
+                                a + 2 * i,
+                                2 * k,
+                                ks,
+                                rows,
+                                m,
+                                sums + 4 * rows * c,
+                                y + 2 * c,
+                                2 * width,
+                                kind,
+                                bool(upper),
+                            )
+                pending[t].append(signal(e, mat))
+            if t >= len(held) - 1:
+                store(t - len(held) + 1)
+        for t in sorted(pending):
+            store(t)
+
+    own = {0: mats, 2: main, 1: c3, 4: c4}
+    queues = [own[kind][e - kinds.index(kind)] for e, kind in enumerate(kinds)]
+    waits = [signal(e, x) for e, x in enumerate(queues)][1:]
     if slot_table is not None:
         if sorted(slot_table) != sorted(waits):
             raise ValueError("slot_table is not this model's final waits")
         waits = list(slot_table)
     for w in waits:
-        mats[0].raw(A2, 0, w)
-    mats[0].raw(A2, 0, gs.SYNC_END)
+        queues[0].raw(A2, 0, w)
+    queues[0].raw(A2, 0, gs.SYNC_END)
+    if len(words) != total:
+        raise ValueError("the number of IO jobs is not what the offsets assume")
     return [x.pad() for x in queues], words, outs
 
 
-def matmul_model(rows: int, k: int, n: int, cal: dict, slot_table=None):
+def matmul_model(rows: int, k: int, n: int, cal: dict, slot_table=None, cores=1):
     """The compiled model of ``y = a @ b``. ``cal``: ``(scale, zero point)`` of
     ``a``, ``b`` and ``y``."""
-    queues, words, outs = matmul_queues(rows, k, n, cal, slot_table)
+    queues, words, outs = matmul_queues(rows, k, n, cal, slot_table, cores)
     par = ng.io_words(requant_words(cal, outs), words)
-    return wrap(queues, par, [("b", [k, n]), ("a", [rows, k])], ("y", [rows, n]), 1)
+    return wrap(queues, par, [("b", [k, n]), ("a", [rows, k])], ("y", [rows, n]), cores)
 
 
 def calibrate(a, b) -> dict:
@@ -476,17 +511,18 @@ def random_shape(rng) -> tuple[int, int, int]:
     return rows, k, n if rng.random() < 0.5 else ng.r16(n)
 
 
-def _device(shapes, seed: int = 0) -> int:
+def _device(shapes, seed: int = 0, cores: int = 1) -> int:
     """Generated products on the card (``AXCL_LXD_VM``) against ``simulate``."""
     path = os.path.join(os.environ.get("AXERA_MATMUL_GEN_OUT", "."), "matmul.axmodel")
     bad = 0
-    for rows, k, n in shapes:
+    for rows, k, n, *own in shapes:
+        cores = own[0] if own else cores
         rng = np.random.default_rng([seed, rows, k, n])
         a = (rng.uniform(-1, 0.8, (rows, k)) * 10 ** rng.uniform(-1, 1)).astype("f4")
         b = (rng.uniform(-0.7, 1, (k, n)) * 10 ** rng.uniform(-1, 1)).astype("f4")
-        cal, what = calibrate(a, b), f"{rows} x {k} by {k} x {n}: "
+        cal, what = calibrate(a, b), f"{rows} x {k} by {k} x {n}, {cores} core(s): "
         try:
-            model = matmul_model(rows, k, n, cal)
+            model = matmul_model(rows, k, n, cal, cores=cores)
         except ValueError as e:
             print(what + f"refused: {e}", flush=True)
             continue
@@ -507,11 +543,12 @@ def _device(shapes, seed: int = 0) -> int:
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[0] == "device":
         return _device([tuple(int(v) for v in a.split(",")) for a in argv[1:]])
-    if len(argv) == 3 and argv[0] == "random":
+    if len(argv) in (3, 4) and argv[0] == "random":
         rng = np.random.default_rng(int(argv[2]))
-        return _device([random_shape(rng) for _ in range(int(argv[1]))], int(argv[2]))
-    print("usage: matmul_gen.py device ROWS,K,N ...   (needs AXCL_LXD_VM)")
-    print("       matmul_gen.py random COUNT SEED")
+        shapes = [random_shape(rng) for _ in range(int(argv[1]))]
+        return _device(shapes, int(argv[2]), int(argv[3]) if len(argv) == 4 else 1)
+    print("usage: matmul_gen.py device ROWS,K,N[,CORES] ...   (needs AXCL_LXD_VM)")
+    print("       matmul_gen.py random COUNT SEED [CORES]")
     return 2
 
 

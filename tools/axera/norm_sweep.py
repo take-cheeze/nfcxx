@@ -245,7 +245,7 @@ def generated(name: str, cal: dict, **kw) -> onnx.ModelProto:
     if op.startswith("matmul"):
         import matmul_gen as mg
 
-        return mg.matmul_model(rows, k, int(op[6:]), cal, **kw)
+        return mg.matmul_model(rows, k, int(op[6:]), cal, cores=cores, **kw)
     if op in ("add", "mul", "silu", "gate"):
         return ng.flat_model(op.capitalize(), [rows, k], cal, cores=cores, **kw)
     if op == "split":

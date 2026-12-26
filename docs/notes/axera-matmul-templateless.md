@@ -2,7 +2,7 @@
 
 Attention multiplies two run-time tensors twice: queries by keys and weights by values.
 `matmul_gen.py` writes the whole compiled model of `y = a @ b` (`a [R, K]`, `b [K, N]`,
-16-bit activations, one core) from the shape and the calibration.
+16-bit activations, one or three cores) from the shape and the calibration.
 
 - Code: `tools/axera/matmul_gen.py`; native builds and comparison: `tools/axera/norm_sweep.py`
   (op `matmul<N>`).
@@ -47,11 +47,15 @@ derived here, so the programs are not byte-identical. The generator takes tiles 
 columns, shares each between the two matrix engines, and prepares a tile while the other one is
 multiplied (without this, 64 x 64 by 64 x 2048 took 0.47 ms, now 0.38).
 
+On three cores each core takes its own columns of `b`, with its own engines and buffers. The codes
+of `a` are shared: each core converts some of the rows and waits for the others before it multiplies.
+
 ## Checks on the AX8850
 
-- 24 native builds (R 1-64, K 16-2048, N 16-2048): output bits equal on three inputs each.
+- 24 native one-core builds (R 1-64, K 16-2048, N 16-2048) and 6 three-core ones: output bits equal
+  on three inputs each.
 - 90 random products (R 1-128, K 16-2240, N 1-1784) and 6 at the limits (K up to 8192, N 2048):
-  at most one output step from the product of the rounded inputs.
+  at most one output step from the product of the rounded inputs. 40 more on three cores: the same.
 - Speed: the same as Pulsar2 within the noise of about 0.03 ms. The products of a PLaMo layer:
 
 | product | Pulsar2 | generated |
@@ -60,6 +64,16 @@ multiplied (without this, 64 x 64 by 64 x 2048 took 0.47 ms, now 0.38).
 | 64 x 2048 by 2048 x 64 | 0.378 ms | 0.400 ms |
 
 These times include moving the float32 inputs and outputs, which a joined program does not do.
+
+What three cores gain (minimum of three rounds; the smallest product takes 0.26 ms, which is the
+cost of the call itself):
+
+| product | one core | three cores |
+| --- | --- | --- |
+| 64 x 64 by 64 x 2048 | 0.36 ms | 0.32 ms |
+| 128 x 576 by 576 x 2048 | 0.99 ms | 0.64 ms |
+| 128 x 1024 by 1024 x 1024 | 0.89 ms | 0.71 ms |
+| 128 x 2048 by 2048 x 512 | 0.91 ms | 0.79 ms |
 
 ## A trap: a dead card
 
@@ -70,4 +84,4 @@ before believing that a generated program is wrong. `tools/axera/vm/README.md` h
 
 ## Not done
 
-Batches (heads), three cores, a `K` that is not a multiple of 16, 8-bit activations.
+Batches (heads), a `K` that is not a multiple of 16, 8-bit activations.
