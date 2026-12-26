@@ -231,11 +231,14 @@ int main() {
     CHECK(refuses({y.uop(), (y + 1.0).uop()}, out));   // read by another output
     CHECK(refuses({x.uop()}, out));
   }
-  std::string why;
-  if (!cuda_available(&why)) {
+  std::string why, arch;
+  if (!cuda_available(&why, &arch)) {
     std::printf("SKIP test_cuda's runs: %s\ntest_cuda: %d checks, %d failed\n", why.c_str(), checks, failed);
     return failed ? 1 : 0;
   }
+  // NVIDIA's shader compiler reorders some sums, NoContraction or not; the Radeon's gives the interpreter's bits
+  const double slack = arch == "vulkan" ? 2e-7 : 0;
+  int inexact = 0;
   // the compilers side by side, 4 at a time; the runs one after the other
   for (size_t at = 0; at < cases.size(); at += 4) {
     std::vector<std::future<std::shared_ptr<CudaModule>>> built;
@@ -249,6 +252,7 @@ int main() {
         for (size_t k = 0; k < c.ref.size(); k++) {
           const double e = is_float(c.ref[k].dtype) ? rel_err(got[k], c.ref[k]) : 0;
           if (got[k].shape == c.ref[k].shape && (c.tol > 0 && is_float(c.ref[k].dtype) ? e <= c.tol : same_bits(got[k], c.ref[k]))) continue;
+          if (got[k].shape == c.ref[k].shape && is_float(c.ref[k].dtype) && e <= slack) { inexact++; continue; }
           failed++;
           std::printf("FAIL %s output %zu: rel err %.3g\n", c.label.c_str(), k, e);
         }
@@ -258,6 +262,7 @@ int main() {
       }
     }
   }
+  if (inexact) std::printf("%d outputs differ in the last bits (at most %g)\n", inexact, slack);
   std::printf("test_cuda: %d checks, %d failed\n", checks, failed);
   return failed ? 1 : 0;
 }

@@ -75,6 +75,10 @@ conditional flag) before the back end runs, so a temporary's cleanup cannot be w
   in a `noexcept` function.
 - The pads share that code, as gcc's share their tails: a pad is a stub that keeps the exception and the selector and
   jumps to its node; a node (a region's cleanup, a frame's clauses, the end) is written once and jumps to the next one.
+- The cleanup function of a variable (`__attribute__((cleanup(f)))`, and the memory of an `omp allocate`) is not in EDG's regions.
+  Its scope is a frame, from the end of the variable's initialization on, whose node calls it (`ir_cu_live`). On the other ways out
+  of the scope EDG's code sets the region before each destructor: when that region is outside of the frame, the call comes first
+  (`ir_cu_region`). With `-fno-exceptions` a unit that has the attribute is lowered with regions too, and prints no states.
 - `throw` is `__cxa_allocate_exception`, the lowered copy into it, `__cxa_throw` (typeinfo, destructor); `throw;` is
   `__cxa_rethrow`. A handler is `__cxa_begin_catch` on entry and `__cxa_end_catch` at the catch epilogue.
 - The pad keeps the exception and the selector in two stack slots (`eh.exc`, `eh.sel`), which the handlers read.

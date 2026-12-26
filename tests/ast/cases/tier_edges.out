@@ -1,0 +1,372 @@
+arith	ii	A + B	324	957306791
+arith	ii	A - B	324	228983123
+arith	ii	A * B	324	334123739
+arith	ii	A / B	324	272833783
+arith	ii	A // B	324	986437993
+arith	ii	A % B	324	901081513
+arith	ii	A ^ B	324	118782780
+arith	ii	-A	324	811116132
+arith	ii	(A + B) * A - B	324	569646845
+arith	ii	A // B + A % B	324	864404959
+arith	if	A + B	324	378125234
+arith	if	A - B	324	916695422
+arith	if	A * B	324	994658093
+arith	if	A / B	324	785294204
+arith	if	A // B	324	456548944
+arith	if	A % B	324	180265996
+arith	if	A ^ B	324	144138062
+arith	if	-A	324	811116132
+arith	if	(A + B) * A - B	324	229270427
+arith	if	A // B + A % B	324	752173336
+arith	fi	A + B	324	350643048
+arith	fi	A - B	324	216006815
+arith	fi	A * B	324	861580091
+arith	fi	A / B	324	942460875
+arith	fi	A // B	324	70961546
+arith	fi	A % B	324	271355517
+arith	fi	A ^ B	324	820643277
+arith	fi	-A	324	759725616
+arith	fi	(A + B) * A - B	324	242899474
+arith	fi	A // B + A % B	324	930904268
+arith	ff	A + B	324	38801696
+arith	ff	A - B	324	507520837
+arith	ff	A * B	324	149165844
+arith	ff	A / B	324	18598749
+arith	ff	A // B	324	870778713
+arith	ff	A % B	324	706887652
+arith	ff	A ^ B	324	911889239
+arith	ff	-A	324	759725616
+arith	ff	(A + B) * A - B	324	386304518
+arith	ff	A // B + A % B	324	362923785
+arith	nn	A + B	1296	676047794
+arith	nn	A - B	1296	79469073
+arith	nn	A * B	1296	275688978
+arith	nn	A / B	1296	191567246
+arith	nn	A // B	1296	230281786
+arith	nn	A % B	1296	564699422
+arith	nn	A ^ B	1296	424507125
+arith	nn	-A	1296	690943537
+arith	nn	(A + B) * A - B	1296	766565409
+arith	nn	A // B + A % B	1296	258487734
+arith	ni	A + B	648	792992989
+arith	ni	A - B	648	451220156
+arith	ni	A * B	648	559022624
+arith	ni	A / B	648	597710754
+arith	ni	A // B	648	5554186
+arith	ni	A % B	648	427703740
+arith	ni	A ^ B	648	332181057
+arith	ni	-A	648	800225128
+arith	ni	(A + B) * A - B	648	782466935
+arith	ni	A // B + A % B	648	914069385
+arith	nf	A + B	648	672100840
+arith	nf	A - B	648	276806754
+arith	nf	A * B	648	432881394
+arith	nf	A / B	648	616834456
+arith	nf	A // B	648	737066750
+arith	nf	A % B	648	602480158
+arith	nf	A ^ B	648	406205590
+arith	nf	-A	648	800225128
+arith	nf	(A + B) * A - B	648	703323571
+arith	nf	A // B + A % B	648	735234783
+arith	in	A + B	648	953089440
+arith	in	A - B	648	14147812
+arith	in	A * B	648	871349520
+arith	in	A / B	648	198483520
+arith	in	A // B	648	281143486
+arith	in	A % B	648	673338831
+arith	in	A ^ B	648	948482895
+arith	in	-A	648	150211817
+arith	in	(A + B) * A - B	648	659696495
+arith	in	A // B + A % B	648	486553720
+arith	fn	A + B	648	682729304
+arith	fn	A - B	648	970289352
+arith	fn	A * B	648	525181620
+arith	fn	A / B	648	405400455
+arith	fn	A // B	648	680549178
+arith	fn	A % B	648	547396929
+arith	fn	A ^ B	648	344856694
+arith	fn	-A	648	736679128
+arith	fn	(A + B) * A - B	648	808369042
+arith	fn	A // B + A % B	648	73503621
+bits	ii	A & B	324	52695531
+bits	ii	A | B	324	252175403
+bits	ii	A ~ B	324	565779589
+bits	ii	A << B	324	542071310
+bits	ii	A >> B	324	123009205
+bits	ii	~A	324	497198132
+bits	if	A & B	324	257741700
+bits	if	A | B	324	909311888
+bits	if	A ~ B	324	627315994
+bits	if	A << B	324	354270668
+bits	if	A >> B	324	101514955
+bits	if	~A	324	497198132
+bits	fi	A & B	324	644704242
+bits	fi	A | B	324	880455939
+bits	fi	A ~ B	324	243097655
+bits	fi	A << B	324	775136616
+bits	fi	A >> B	324	526608445
+bits	fi	~A	324	380147065
+bits	ff	A & B	324	747816700
+bits	ff	A | B	324	776136706
+bits	ff	A ~ B	324	772684721
+bits	ff	A << B	324	555963212
+bits	ff	A >> B	324	64012091
+bits	ff	~A	324	380147065
+bits	nn	A & B	1296	212909346
+bits	nn	A | B	1296	782453679
+bits	nn	A ~ B	1296	832562336
+bits	nn	A << B	1296	334832839
+bits	nn	A >> B	1296	580773892
+bits	nn	~A	1296	346042798
+bits	ni	A & B	648	836459706
+bits	ni	A | B	648	811815693
+bits	ni	A ~ B	648	525436174
+bits	ni	A << B	648	709907704
+bits	ni	A >> B	648	239704507
+bits	ni	~A	648	972490462
+bits	nf	A & B	648	76000172
+bits	nf	A | B	648	703261184
+bits	nf	A ~ B	648	906182228
+bits	nf	A << B	648	334989098
+bits	nf	A >> B	648	106553750
+bits	nf	~A	648	972490462
+bits	in	A & B	648	374066553
+bits	in	A | B	648	597022549
+bits	in	A ~ B	648	370708089
+bits	in	A << B	648	523948803
+bits	in	A >> B	648	866750525
+bits	in	~A	648	697554443
+bits	fn	A & B	648	787909982
+bits	fn	A | B	648	837599465
+bits	fn	A ~ B	648	826729984
+bits	fn	A << B	648	612371341
+bits	fn	A >> B	648	610731400
+bits	fn	~A	648	643336561
+cmp	ii	A < B	324	786045982
+cmp	ii	A <= B	324	948164610
+cmp	ii	A > B	324	944639024
+cmp	ii	A >= B	324	256316313
+cmp	ii	A == B	324	774743850
+cmp	ii	A ~= B	324	683595704
+cmp	ii	not (A < B)	324	256316313
+cmp	ii	A < B and B <= A or A == B	324	774743850
+cmp	if	A < B	324	330097191
+cmp	if	A <= B	324	906542757
+cmp	if	A > B	324	669618369
+cmp	if	A >= B	324	226280749
+cmp	if	A == B	324	171083899
+cmp	if	A ~= B	324	795738900
+cmp	if	not (A < B)	324	620557870
+cmp	if	A < B and B <= A or A == B	324	171083899
+cmp	fi	A < B	324	19098367
+cmp	fi	A <= B	324	657595770
+cmp	fi	A > B	324	121653750
+cmp	fi	A >= B	324	583811838
+cmp	fi	A == B	324	884657775
+cmp	fi	A ~= B	324	386367075
+cmp	fi	not (A < B)	324	295611292
+cmp	fi	A < B and B <= A or A == B	324	884657775
+cmp	ff	A < B	324	99562848
+cmp	ff	A <= B	324	365645011
+cmp	ff	A > B	324	635353148
+cmp	ff	A >= B	324	278610304
+cmp	ff	A == B	324	930711357
+cmp	ff	A ~= B	324	744777847
+cmp	ff	not (A < B)	324	430580563
+cmp	ff	A < B and B <= A or A == B	324	930711357
+cmp	nn	A < B	1296	164091351
+cmp	nn	A <= B	1296	724506547
+cmp	nn	A > B	1296	572770611
+cmp	nn	A >= B	1296	889662369
+cmp	nn	A == B	1296	553808574
+cmp	nn	A ~= B	1296	201337633
+cmp	nn	not (A < B)	1296	876879009
+cmp	nn	A < B and B <= A or A == B	1296	553808574
+cmp	ni	A < B	648	417734859
+cmp	ni	A <= B	648	444581146
+cmp	ni	A > B	648	505311787
+cmp	ni	A >= B	648	764834027
+cmp	ni	A == B	648	489431237
+cmp	ni	A ~= B	648	922735958
+cmp	ni	not (A < B)	648	106874599
+cmp	ni	A < B and B <= A or A == B	648	489431237
+cmp	nf	A < B	648	866116768
+cmp	nf	A <= B	648	611832984
+cmp	nf	A > B	648	645267176
+cmp	nf	A >= B	648	367828611
+cmp	nf	A == B	648	411399494
+cmp	nf	A ~= B	648	365463641
+cmp	nf	not (A < B)	648	553796936
+cmp	nf	A < B and B <= A or A == B	648	411399494
+cmp	in	A < B	648	524061339
+cmp	in	A <= B	648	404081122
+cmp	in	A > B	648	75069094
+cmp	in	A >= B	648	828464078
+cmp	in	A == B	648	598349646
+cmp	in	A ~= B	648	123906166
+cmp	in	not (A < B)	648	762815695
+cmp	in	A < B and B <= A or A == B	648	598349646
+cmp	fn	A < B	648	16512517
+cmp	fn	A <= B	648	881035431
+cmp	fn	A > B	648	359070055
+cmp	fn	A >= B	648	949534407
+cmp	fn	A == B	648	620150701
+cmp	fn	A ~= B	648	380743242
+cmp	fn	not (A < B)	648	860348786
+cmp	fn	A < B and B <= A or A == B	648	620150701
+arith	i	A // 7	18	352490902
+arith	i	A // -7	18	970793160
+arith	i	A % 7	18	434148164
+arith	i	A % -7	18	473647203
+arith	i	A // 1	18	779624861
+arith	i	A // -1	18	83488774
+arith	i	A % -1	18	75546157
+arith	i	A % 1	18	75546157
+arith	i	A * 3 % 7	18	913505232
+arith	i	A ^ 2	18	433162831
+arith	i	A ^ 0.5	18	862994794
+arith	i	7 // A	18	805097314
+arith	i	A / 0	18	499620454
+arith	i	A % 2.5	18	795479676
+arith	i	A // 0.5	18	525238034
+arith	i	A // 0	18	750870528
+arith	i	A % 0	18	807813415
+arith	i	7 % A	18	536099681
+arith	f	A // 7	18	824442778
+arith	f	A // -7	18	576328046
+arith	f	A % 7	18	925127986
+arith	f	A % -7	18	951983235
+arith	f	A // 1	18	35405773
+arith	f	A // -1	18	443999766
+arith	f	A % -1	18	801669228
+arith	f	A % 1	18	882153288
+arith	f	A * 3 % 7	18	799165357
+arith	f	A ^ 2	18	381060276
+arith	f	A ^ 0.5	18	201845705
+arith	f	7 // A	18	960554426
+arith	f	A / 0	18	742783900
+arith	f	A % 2.5	18	236893167
+arith	f	A // 0.5	18	606057800
+arith	f	A // 0	18	742783900
+arith	f	A % 0	18	836207990
+arith	f	7 % A	18	139234056
+arith	n	A // 7	36	160428695
+arith	n	A // -7	36	563985885
+arith	n	A % 7	36	703593500
+arith	n	A % -7	36	886078669
+arith	n	A // 1	36	540637381
+arith	n	A // -1	36	417254701
+arith	n	A % -1	36	974707958
+arith	n	A % 1	36	206995155
+arith	n	A * 3 % 7	36	869991421
+arith	n	A ^ 2	36	415969255
+arith	n	A ^ 0.5	36	26226632
+arith	n	7 // A	36	139686263
+arith	n	A / 0	36	749340863
+arith	n	A % 2.5	36	958227439
+arith	n	A // 0.5	36	815234156
+arith	n	A // 0	36	328550433
+arith	n	A % 0	36	71753613
+arith	n	7 % A	36	34516331
+bits	i	A << 3	18	36098549
+bits	i	A >> 3	18	640636856
+bits	i	A << 63	18	149076728
+bits	i	A << 64	18	75546157
+bits	i	A >> 64	18	75546157
+bits	i	A << -3	18	640636856
+bits	i	A >> -64	18	75546157
+bits	i	A & 0xff	18	439396104
+bits	i	A | 1	18	194771396
+bits	i	A ~ -1	18	464454420
+bits	i	1 << A	18	615430235
+bits	i	-1 >> A	18	362279080
+bits	f	A << 3	18	39010720
+bits	f	A >> 3	18	459099447
+bits	f	A << 63	18	432234137
+bits	f	A << 64	18	254406388
+bits	f	A >> 64	18	254406388
+bits	f	A << -3	18	459099447
+bits	f	A >> -64	18	254406388
+bits	f	A & 0xff	18	15188255
+bits	f	A | 1	18	853369988
+bits	f	A ~ -1	18	248556082
+bits	f	1 << A	18	299581757
+bits	f	-1 >> A	18	784551678
+bits	n	A << 3	36	684144082
+bits	n	A >> 3	36	989505520
+bits	n	A << 63	36	3214219
+bits	n	A << 64	36	661584154
+bits	n	A >> 64	36	661584154
+bits	n	A << -3	36	989505520
+bits	n	A >> -64	36	661584154
+bits	n	A & 0xff	36	955111182
+bits	n	A | 1	36	811071085
+bits	n	A ~ -1	36	379370621
+bits	n	1 << A	36	248912591
+bits	n	-1 >> A	36	461600466
+cmp	i	A < 10	18	872044842
+cmp	i	A <= 10	18	872044842
+cmp	i	10 < A	18	151664090
+cmp	i	10 >= A	18	872044842
+cmp	i	A < 9007199254740993	18	80659224
+cmp	i	9007199254740993 <= A	18	986675904
+cmp	i	A == 9007199254740993	18	991201350
+cmp	i	A > -9007199254740993	18	793326804
+cmp	i	A < 0.5	18	618861440
+cmp	i	A >= 0.5	18	611801153
+cmp	i	A == 0	18	534643760
+cmp	i	A ~= 0.0	18	675133254
+cmp	i	A < 1e300	18	489906337
+cmp	i	A == 9223372036854775807	18	789151192
+cmp	i	A <= 9223372036854775807	18	489906337
+cmp	i	A >= -9223372036854775807 - 1	18	489906337
+cmp	f	A < 10	18	311881394
+cmp	f	A <= 10	18	311881394
+cmp	f	10 < A	18	375591380
+cmp	f	10 >= A	18	311881394
+cmp	f	A < 9007199254740993	18	687605163
+cmp	f	9007199254740993 <= A	18	180670767
+cmp	f	A == 9007199254740993	18	395674212
+cmp	f	A > -9007199254740993	18	412386592
+cmp	f	A < 0.5	18	773770156
+cmp	f	A >= 0.5	18	167087956
+cmp	f	A == 0	18	256481906
+cmp	f	A ~= 0.0	18	869977336
+cmp	f	A < 1e300	18	959474705
+cmp	f	A == 9223372036854775807	18	395674212
+cmp	f	A <= 9223372036854775807	18	980667394
+cmp	f	A >= -9223372036854775807 - 1	18	315214490
+cmp	n	A < 10	36	543518881
+cmp	n	A <= 10	36	543518881
+cmp	n	10 < A	36	414276312
+cmp	n	10 >= A	36	543518881
+cmp	n	A < 9007199254740993	36	10129237
+cmp	n	9007199254740993 <= A	36	725797704
+cmp	n	A == 9007199254740993	36	988634253
+cmp	n	A > -9007199254740993	36	413214053
+cmp	n	A < 0.5	36	392719620
+cmp	n	A >= 0.5	36	569487410
+cmp	n	A == 0	36	813871000
+cmp	n	A ~= 0.0	36	610854422
+cmp	n	A < 1e300	36	923158693
+cmp	n	A == 9223372036854775807	36	209864554
+cmp	n	A <= 9223372036854775807	36	80980100
+cmp	n	A >= -9223372036854775807 - 1	36	278898478
+for	iii	512	752437702	681977999
+for	ifi	640	47412883	984481739
+for	iif	640	753498658	890149363
+for	fii	640	515008777	784022079
+for	fff	1000	446851820	495569219
+for	ini	1152	110068241	404126041
+for	ii1	64	36414321	141940413
+for	if1	80	779940023	52767033
+for	fi1	80	764290255	80677889
+for	ff1	100	97491215	657898082
+for	in1	144	681100181	900323140
+for	ii-1	64	635302510	950119405
+for	if-1	80	182015199	649222227
+for	ii2	64	507079761	810952284
+for	ii-3	64	988547690	437725233
+for	ii.5	64	396563888	35684204
+for	ff-.5	100	222486729	6382591
+for	ii0	64	607687160	607687160

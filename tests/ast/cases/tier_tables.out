@@ -1,0 +1,34 @@
+15059 11287.5 37575 15059 11287.5 37575
+1010225 567624.25 565315.625 6761187.5 100 75 299
+37 75 1.5 79 30118 22575 15059 11287.5
+15059 11287.5 37575 15059 11287.5 37575
+1010225 567624.25 565315.625 6761187.5 100 75 299
+37 75 1.5 79 30118 22575 15059 11287.5
+15059 11287.5 37575 15059 11287.5 37575
+1010225 567624.25 565315.625 6761187.5 100 75 299
+37 75 1.5 79 30118 22575 15059 11287.5
+15059 11287.5 37575 15059 11287.5 37575
+1010225 567624.25 565315.625 6761187.5 100 75 299
+37 75 1.5 79 30118 22575 15059 11287.5
+nil nil nil nil true nil
+false tier_tables.lua:16: attempt to perform arithmetic on a nil value (field '?')
+false nil 4
+6 false x 2
+true false false tier_tables.lua:16: attempt to perform arithmetic on a boolean value (field '?')
+5 7 8 nil true 11
+6 906 900 2 0
+20 true nil
+false true false false tier_tables.lua:16: attempt to index a number value (local 't')
+1275
+6937.5 150
+false tier_tables.lua:16: attempt to perform arithmetic on a nil value (field '?')
+6907.5
+11287.5
+false tier_tables.lua:32: attempt to index a nil value (upvalue 'up')
+6 false tier_tables.lua:34: attempt to perform arithmetic on a nil value (field '?')
+false tier_tables.lua:34: attempt to perform arithmetic on a nil value (field '?')
+54 17843.8125 190
+15022 7514
+20100 200
+37575
+300

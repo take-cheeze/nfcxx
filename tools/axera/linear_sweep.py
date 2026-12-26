@@ -1,0 +1,247 @@
+"""Native Pulsar2 builds of one-node linear layers, for ``linear_gen.py``.
+
+Usage::
+
+    linear_sweep.py build ROOT K,N[,SEED[,AMP]] ...   # four builds at a time
+    linear_sweep.py fixture ROOT OUT.json.gz          # what the tests compare with
+
+``build`` compiles ``y = MatMul(x [1, K], w [K, N])`` with Pulsar2
+(``pulsar2:7.0-lite``, AX650, NPU1, MinMax) into
+``ROOT/k<K>n<N>_s<SEED>_a<AMP>_npu1/out``: weights uniform +-0.1 from
+``default_rng(SEED)``, four calibration samples uniform +-AMP from
+``RandomState(SEED)``. A build takes about 25 s. The container runs as its
+default user (the compiler's licence check needs it) and hands the files to
+the caller at the end. It stops when ``ROOT`` has under 25 GB free.
+
+``fixture`` writes, for every build ``linear_gen`` covers, the shape, the
+seed, the scales and zero points Pulsar2 chose, and SHA-256 of each
+decompressed queue, of ``npu_params``, of the blob's fields and of the model
+without the blob (``tools/axera/tests/data/linear_gen_natives.json.gz``).
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import onnx
+from onnx import TensorProto, helper, numpy_helper
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+IMAGE = "pulsar2:7.0-lite"
+MIN_FREE = 25 << 30
+NAME = re.compile(r"k(\d+)n(\d+)_s(\d+)_a(\d+)_npu1$")
+
+
+def weights(k: int, n: int, seed: int) -> np.ndarray:
+    return np.random.default_rng(seed).uniform(-0.1, 0.1, (k, n)).astype(np.float32)
+
+
+def build(root: str, k: int, n: int, seed: int = 1, amp: int = 1):
+    """``(name, return code, seconds)``; ``-1`` when the disk is too full."""
+    name = f"k{k}n{n}_s{seed}_a{amp}_npu1"
+    wd = os.path.join(root, name)
+    if os.path.exists(os.path.join(wd, "out", "compiled.axmodel")):
+        return name, 0, 0.0
+    st = os.statvfs(root)
+    if st.f_bavail * st.f_frsize < MIN_FREE:
+        return name, -1, 0.0
+    for d in ("dataset", "config", "out"):
+        os.makedirs(os.path.join(wd, d), exist_ok=True)
+    w = weights(k, n, seed)
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, k])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, n])],
+        [numpy_helper.from_array(w, "w")],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.save(model, os.path.join(wd, "t.onnx"))
+    rng = np.random.RandomState(seed)
+    with tarfile.open(os.path.join(wd, "dataset", "x.tar"), "w") as tar:
+        for i in range(4):
+            buf = io.BytesIO()
+            np.save(buf, rng.uniform(-amp, amp, (1, k)).astype(np.float32))
+            info = tarfile.TarInfo(f"{i}.npy")
+            info.size = len(buf.getvalue())
+            buf.seek(0)
+            tar.addfile(info, buf)
+    config = {
+        "model_type": "ONNX",
+        "npu_mode": "NPU1",
+        "quant": {
+            "input_configs": [
+                {
+                    "tensor_name": "x",
+                    "calibration_dataset": "./dataset/x.tar",
+                    "calibration_format": "Numpy",
+                    "calibration_size": 4,
+                }
+            ],
+            "calibration_method": "MinMax",
+            "precision_analysis": False,
+        },
+        "compiler": {"check": 0},
+    }
+    with open(os.path.join(wd, "config", "step.json"), "w") as f:
+        json.dump(config, f)
+    cmd = (
+        "pulsar2 build --target_hardware AX650 --input t.onnx --output_dir out "
+        "--config config/step.json; rc=$?; "
+        f"chown -R {os.getuid()}:{os.getgid()} /data; exit $rc"
+    )
+    start = time.time()
+    proc = subprocess.run(
+        ["docker", "run", "--rm", "--memory", "6g"]
+        + [
+            "--name",
+            f"linear-{name}-{os.getpid()}",
+            "-v",
+            f"{os.path.abspath(wd)}:/data",
+        ]
+        + ["--entrypoint", "/bin/sh", IMAGE, "-c", cmd],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    with open(os.path.join(wd, "build.log"), "w") as f:
+        f.write(proc.stdout + proc.stderr)
+    return name, proc.returncode, time.time() - start
+
+
+def _sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def model_rest(m: onnx.ModelProto) -> bytes:
+    """The model without the blob's bytes and length."""
+    import misc_op_record_emit as mre
+
+    c = onnx.ModelProto()
+    c.CopyFrom(m)
+    init = mre.mcode_initializer(c)
+    init.raw_data = b""
+    init.dims[0] = 0
+    for v in c.graph.value_info:
+        if v.name == init.name:
+            v.type.tensor_type.shape.dim[0].dim_value = 0
+    return c.SerializeToString(deterministic=True)
+
+
+def describe(m: onnx.ModelProto) -> dict:
+    """The hashes ``fixture`` stores and the tests recompute."""
+    import graph_stitch as gs
+    import misc_op_record_emit as mre
+    import short_unit_codec as suc
+
+    mc = bytes(mre.mcode_initializer(m).raw_data)
+    segs = suc.decode_segments(mc)
+    recs = gs.records(segs[0])
+    lo, hi = gs.slot_table(recs)
+    par = next(i for i in m.graph.initializer if i.name == "npu_params")
+    blob = {k: v for k, v in gs.parse_blob(mc).items() if k != "streams"}
+    return {
+        "segs": [_sha(s) for s in segs],
+        "slot_table": [gs._val(r) for r in recs[lo:hi]],
+        "params": _sha(bytes(par.raw_data)),
+        "rest": _sha(model_rest(m)),
+        "blob": _sha(json.dumps(blob, sort_keys=True).encode()),
+        "file": _sha(m.SerializeToString(deterministic=True)),
+    }
+
+
+def calibration(build_dir: str) -> dict:
+    """Scales and zero points of ``x`` and ``y`` in a native build."""
+    path = os.path.join(build_dir, "out", "quant", "quant_axmodel.json")
+    with open(path) as f:
+        q = json.load(f)
+    key = next(k for k, v in q["tensor_configs"].items() if "x" in v)
+    cfg, values = q["tensor_configs"][key], q["values"]
+    sc = {t: values[str(cfg[t]["hash"])] for t in "xy"}
+    return {
+        "s_x": float(sc["x"]["scale"][0]),
+        "zp_x": int(sc["x"]["zero_point"][0]),
+        "s_y": float(sc["y"]["scale"][0]),
+        "zp_y": int(sc["y"]["zero_point"][0]),
+    }
+
+
+def fixture(root: str, out: str) -> int:
+    import graph_stitch as gs
+    import linear_gen as lg
+
+    entries, differ, same = [], 0, 0
+    for name in sorted(os.listdir(root)):
+        m = NAME.match(name)
+        d = os.path.join(root, name)
+        if not m or not os.path.exists(os.path.join(d, "out", "compiled.axmodel")):
+            continue
+        k, n, seed, _ = (int(v) for v in m.groups())
+        if not lg.K_MIN <= k <= lg.K_MAX:
+            continue
+        cal = calibration(d)
+        want = describe(gs.load_model(os.path.join(d, "out", "compiled.axmodel")))
+        entry = dict(k=k, n=n, seed=seed, **cal, **want)
+        try:
+            got = lg.build_model(
+                weights(k, n, seed), slot_table=want["slot_table"], **cal
+            )
+        except ValueError:
+            entries.append({"k": k, "n": n, "refused": True})
+            continue
+        got = describe(got)
+        differ += any(got[f] != want[f] for f in ("segs", "params", "rest", "blob"))
+        entry["file_equal"] = got["file"] == want["file"]
+        same += entry["file_equal"]
+        entries.append(entry)
+    with gzip.GzipFile(out, "wb", mtime=0) as f:
+        f.write(json.dumps(entries, sort_keys=True).encode())
+    print(f"{len(entries)} builds, {differ} differ, {same} byte-identical files")
+    return 1 if differ else 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) >= 3 and argv[0] == "build":
+        cases = [tuple(int(v) for v in a.split(",")) for a in argv[2:]]
+
+        def job(item):
+            index, case = item
+            time.sleep(2 * (index % 4))  # stagger container starts
+            return build(argv[1], *case)
+
+        failed = 0
+        with ThreadPoolExecutor(4) as pool:
+            for name, code, dt in pool.map(job, enumerate(cases)):
+                failed += code != 0
+                what = (
+                    "ok"
+                    if code == 0
+                    else "disk too full"
+                    if code < 0
+                    else f"failed ({code})"
+                )
+                print(name, what, f"{dt:.0f}s", flush=True)
+        return 1 if failed else 0
+    if len(argv) == 3 and argv[0] == "fixture":
+        return fixture(argv[1], argv[2])
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

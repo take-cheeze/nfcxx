@@ -800,6 +800,15 @@ cudaError_t cudaHostGetDevicePointer(void **device, void *host, unsigned int) {
   *device = reinterpret_cast<void *>(b->address + off);
   return cudaSuccess;
 }
+cudaError_t cudaPointerGetAttributes(cudaPointerAttributes *a, const void *p) {
+  CTX(c);
+  size_t off;
+  const Buf *b = c->place(p, 1, &off);
+  *a = {cudaMemoryTypeUnregistered, -2 /* cudaInvalidDeviceId */, nullptr, nullptr};
+  const bool host = b && c->pinned.count(b->host);   // (the host may see device memory as well)
+  if (b) *a = {host ? cudaMemoryTypeHost : cudaMemoryTypeDevice, 0, reinterpret_cast<void *>(b->address + off), host ? b->host + off : nullptr};
+  return cudaSuccess;
+}
 cudaError_t cudaFree(void *p) {
   if (!p) return cudaSuccess;
   CTX(c);
@@ -899,6 +908,11 @@ cudaError_t cudaLibraryLoadData(cudaLibrary_t *out, const void *image, void *, v
 void nfcxx_vk_register_kernel(const void *host, cudaKernel_t kernel) {
   Lock g(g_lock);
   named().emplace(host, kernel);
+}
+const char *nfcxx_vk_kernel_name(const void *func) {
+  Lock g(g_lock);
+  const auto *k = kernel_of(func);
+  return k ? k->name.c_str() : nullptr;
 }
 cudaError_t cudaLibraryGetKernel(cudaKernel_t *k, cudaLibrary_t lib, const char *name) {
   Lock g(g_lock);
