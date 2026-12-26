@@ -61,9 +61,15 @@ extern "C" const char* nfcuop_cuda_error(int e) { return cudaGetErrorString((cud
 
 CudaToolchain CudaToolchain::from_env() {
   CudaToolchain t;
-  t.cc = env_or("NFCUOP_CUDA_CC", env_or("NFCXX_ROOT", ".") + "/scripts/nfcxx-cuda");
+  t.vulkan = env_or("NFCXX_CUDA_TARGET", "") == "vulkan";
+  t.root = env_or("NFCXX_ROOT", ".");
+  if (char* full = realpath(t.root.c_str(), nullptr)) {   // the module finds the Vulkan runtime by it, from any directory
+    t.root = full;
+    std::free(full);
+  }
+  t.cc = env_or("NFCUOP_CUDA_CC", t.root + (t.vulkan ? "/nfcxx" : "/scripts/nfcxx-cuda"));
   t.cuda_home = env_or("CUDA_HOME", "/usr/local/cuda");
-  t.arch = env_or("NFCUOP_CUDA_ARCH", "");
+  t.arch = t.vulkan ? "vulkan" : env_or("NFCUOP_CUDA_ARCH", "");
   return t;
 }
 
@@ -72,6 +78,17 @@ bool cuda_available(std::string* why, std::string* arch) {
     if (why) *why = s;
     return false;
   };
+  const CudaToolchain tc = CudaToolchain::from_env();
+  if (tc.vulkan) {
+    const std::string so = tc.root + "/build/libnfcxx_cudart_vk.so";
+    void* rt = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!rt) return no(std::string("the CUDA runtime on Vulkan is not built (ninja -C lib/vulkan): ") + dlerror());
+    auto devices = reinterpret_cast<int (*)(int*)>(dlsym(rt, "cudaGetDeviceCount"));
+    int n = 0;
+    if (!devices || devices(&n) || n == 0) return no("no Vulkan device for the CUDA runtime");
+    if (arch) *arch = "vulkan";
+    return true;
+  }
   void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);   // never closed: the driver keeps threads
   if (!lib) return no(std::string("cannot open libcuda.so.1: ") + dlerror());
   auto init = reinterpret_cast<int (*)(unsigned)>(dlsym(lib, "cuInit"));
@@ -130,26 +147,29 @@ std::shared_ptr<CudaModule> CudaModule::compile(const CudaProgram& p, const Cuda
   if (arch.empty() && !cuda_available(&why, &arch)) throw Error("CudaModule: " + why);
   // $NFCUOP_CUDA_CACHE: a directory of compiled programs. A file's name is a hash, so its .key has what was compiled, and how
   const std::string flags = tc.fast ? " -use_fast_math" : " -fmad=false", cache = env_or("NFCUOP_CUDA_CACHE", "");
-  const std::string key = tc.cc + "\n" + tc.cuda_home + "\n" + arch + flags + "\n" + p.source + kHost;
+  const std::string key = tc.cc + "\n" + (tc.vulkan ? tc.root : tc.cuda_home) + "\n" + arch + flags + "\n" + p.source + kHost;
   uint64_t h = 14695981039346656037ull;
   for (unsigned char c : key) h = (h ^ c) * 1099511628211ull;
   char hex[20];
   std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(h));
   const std::string kept = cache + "/" + hex + ".so", kept_key = cache + "/" + hex + ".key";
-  if (!cache.empty() && access(kept.c_str(), R_OK) == 0 && slurp(kept_key) == key) return load(p, kept, nullptr);
+  if (!cache.empty() && access(kept.c_str(), R_OK) == 0 && slurp(kept_key) == key) return load(p, kept, tc.vulkan, nullptr);
   std::string tmpl = env_or("TMPDIR", "/tmp") + "/nfcuop-XXXXXX";
   if (!mkdtemp(&tmpl[0])) throw Error("CudaModule: cannot create a temporary directory");
   const std::string d = tmpl, cu = d + "/prog.cu", o = d + "/prog.o", so = d + "/prog.so", log = d + "/log.txt";
   { std::ofstream f(cu); f << p.source << kHost; }
-  const std::string dir = cudart_dir(tc.cuda_home);
-  const std::string cmd = "{ CUDA_HOME=" + quoted(tc.cuda_home) + " " + tc.cc + flags + " -arch=" + arch + " -Xcompiler -fPIC -c " + quoted(cu) + " -o " + quoted(o) +
+  const std::string dir = tc.vulkan ? tc.root + "/build" : cudart_dir(tc.cuda_home);
+  const std::string compile = tc.vulkan ? std::string("env -u CUDA_HOME NFCXX_CUDA_TARGET=vulkan ") + (tc.fast ? "NFCXX_CUDA_FAST_MATH=1 " : "NFCXX_CUDA_FMAD=0 ") + tc.cc +
+                                              " -std=c++17 -O2 -fPIC -I" + quoted(tc.root + "/lib/vulkan") + " -I" + quoted(tc.root + "/lib/cuda/host")
+                                        : "CUDA_HOME=" + quoted(tc.cuda_home) + " " + tc.cc + flags + " -arch=" + arch + " -Xcompiler -fPIC";
+  const std::string cmd = "{ " + compile + " -c " + quoted(cu) + " -o " + quoted(o) +
                           " && c++ -shared -o " + quoted(so) + " " + quoted(o) + (dir.empty() ? "" : " -L" + quoted(dir) + " -Wl,-rpath," + quoted(dir)) +
-                          " -lcudart; } > " + quoted(log) + " 2>&1";
+                          (tc.vulkan ? " -lnfcxx_cudart_vk" : " -lcudart") + "; } > " + quoted(log) + " 2>&1";
   const int rc = std::system(cmd.c_str());
   const std::string output = slurp(log);
   std::string err;
   std::shared_ptr<CudaModule> m;
-  if (rc == 0) m = load(p, so, &err);
+  if (rc == 0) m = load(p, so, tc.vulkan, &err);
   if (m && !cache.empty()) {   // the key last, each by a rename: another process sees all of a file or none
     const std::string part = kept + "." + d.substr(d.size() - 6);
     { std::ofstream f(part, std::ios::binary); f << slurp(so); }
@@ -164,10 +184,11 @@ std::shared_ptr<CudaModule> CudaModule::compile(const CudaProgram& p, const Cuda
 }
 
 // The module of a compiled library. Throws when it cannot be opened, or with `err` says why and returns nullptr.
-std::shared_ptr<CudaModule> CudaModule::load(const CudaProgram& p, const std::string& so, std::string* err) {
+std::shared_ptr<CudaModule> CudaModule::load(const CudaProgram& p, const std::string& so, bool vulkan, std::string* err) {
   std::shared_ptr<CudaModule> m(new CudaModule());
   Impl& I = *m->impl_;
-  if (!(I.lib = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL))) {
+  // The Vulkan runtime has the names of libcudart, which the process may have loaded for all (PyTorch does): the module's own first
+  if (!(I.lib = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL | (vulkan ? RTLD_DEEPBIND : 0)))) {
     const std::string why = dlerror();
     if (!err) throw Error("CudaModule: dlopen failed: " + why);
     *err = why;

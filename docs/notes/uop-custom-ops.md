@@ -71,9 +71,26 @@ buffers as values with a version per write, and the loss either the hand-written
 - 0.7 s of the last two rows is building: 73 graphs (the step's structure depends on what is cached and on the views), 9 ms each. The
   rest of the difference is the loss kernel, 1.8 times the hand-written one's time.
 
+## On Vulkan
+
+With `NFCXX_CUDA_TARGET=vulkan` the graph runs through docs/notes/cuda-vulkan.md, on the Radeon too. The same training step there
+(playroom, 999 steps, Radeon 8060S, 3 runs each; the machine was otherwise idle):
+
+| | training | SSIM |
+| --- | --- | --- |
+| InstantGS as it is | 3.73 - 3.78 s | 0.9130 - 0.9131 |
+| every kernel a custom node | 3.62 - 3.71 s | 0.9096 - 0.9132 |
+| and the loss as ONNX operators | 4.23 - 4.31 s | 0.9121 - 0.9132 |
+
+The loss's gradient agrees with the hand-written kernel's as on CUDA (1e-4). About one run in fifteen ends lower than the others, the
+trainer without a graph as well (0.9123 on the RTX). In 7 more runs of each on the Radeon the three were alike: 0.9128 to 0.9135.
+
+A program that finds buffers by the addresses in a kernel's arguments must not guess what an address looks like: NVIDIA's Vulkan
+addresses may be below 4 GB, and AMD's have their top bits set. `cudaPointerGetAttributes` knows.
+
 ## Not there
 
 - Symbolic sizes on the GPU: a graph is bound first.
 - Gradients through custom operators.
-- `TensorCoreMatMul` for batches of matrices, for 8-bit formats and in `render_cuda` itself; a Vulkan version (cooperative matrices).
+- `TensorCoreMatMul` for batches of matrices, for 8-bit formats and in `render_cuda` itself; a Vulkan version (cooperative matrices): the Vulkan target refuses it.
 - The model's numbers for GPUs before Blackwell are in `nfcxx_tensor_core.h` from the paper, unchecked.

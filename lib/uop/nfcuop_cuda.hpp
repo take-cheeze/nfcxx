@@ -59,13 +59,20 @@ CudaProgram render_cuda(const std::vector<const UOp*>& roots, const CudaOptions&
 // How a CudaModule is compiled. from_env: $NFCUOP_CUDA_CC (a command that takes nvcc's flags; default scripts/nfcxx-cuda under
 // $NFCXX_ROOT, else the current directory), $CUDA_HOME (default /usr/local/cuda), $NFCUOP_CUDA_ARCH (default: the GPU's, sm_NN).
 // With $NFCUOP_CUDA_CACHE, a directory, compiled programs are kept there and used again; empty it when the compiler itself changes.
+//
+// With NFCXX_CUDA_TARGET=vulkan the same programs run on a Vulkan device (docs/notes/cuda-vulkan.md; $NFCXX_VK_DEVICE says which):
+// `cc` is then nfcxx itself, no toolkit is used, `arch` is "vulkan", and the module's runtime is nfcxx's build/libnfcxx_cudart_vk.so.
+// An application must use that library too, not a copy of the runtime of its own, for its pointers to be the module's.
 struct CudaToolchain {
   std::string cc, cuda_home, arch;
+  std::string root;    // nfcxx's directory ($NFCXX_ROOT, else the current directory)
+  bool vulkan = false;
   bool fast = false;   // -use_fast_math: contraction, approximate division and square root, subnormals flushed
   static CudaToolchain from_env();
 };
 
-// Whether there is a CUDA GPU (asked of libcuda.so.1); `why` gets the reason when not, `arch` its sm_NN.
+// Whether there is a CUDA GPU (asked of libcuda.so.1); `why` gets the reason when not, `arch` its sm_NN. For the Vulkan target,
+// whether nfcxx's runtime is built and finds a device; `arch` is then "vulkan".
 bool cuda_available(std::string* why = nullptr, std::string* arch = nullptr);
 
 // A compiled CudaProgram. It uses the CUDA runtime API of libcudart.so on device 0, so its buffers are any device pointers of
@@ -94,7 +101,7 @@ class CudaModule {
 
  private:
   CudaModule();
-  static std::shared_ptr<CudaModule> load(const CudaProgram& program, const std::string& library, std::string* err);
+  static std::shared_ptr<CudaModule> load(const CudaProgram& program, const std::string& library, bool vulkan, std::string* err);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   CudaProgram prog_;
