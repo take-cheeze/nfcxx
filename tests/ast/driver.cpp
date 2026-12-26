@@ -103,6 +103,8 @@ int main(int argc, char** argv) {
                    static_cast<unsigned long long>(st.jit_compiled), static_cast<unsigned long long>(st.jit_entries),
                    static_cast<unsigned long long>(st.jit_guard_misses), static_cast<unsigned long long>(st.jit_bailouts),
                    static_cast<unsigned long long>(st.jit_refused), static_cast<unsigned long long>(st.jit_tierups));
+      std::fprintf(stderr, "jit-alloc: jit_grows=%llu jit_safepoints=%llu jit_versions=%llu\n", static_cast<unsigned long long>(st.jit_grows),
+                   static_cast<unsigned long long>(st.jit_safepoints), static_cast<unsigned long long>(st.jit_versions));
     }
   }
   if (jit_profile) nfcast::jit::prof::write_report();  // stops the sampling first

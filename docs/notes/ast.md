@@ -926,8 +926,10 @@ and `tier_il_fallbacks` (versions it left to the pathb-jit route, where they cou
 `TierOptions::jit` (off by default; the test driver takes `--jit`, with the tier on) takes a hot loop over with x86-64 machine
 code instead of the C tier. It uses the same hook as the C tier's on-stack replacement (`tier_loop` in `nfcast_tier.cpp`, the same
 takeover points at the top of an iteration, the same state handed over for a `for` loop), the same rule that an assumption checked at
-entry that fails leaves the loop to the interpreter, and the same reason that is sound: the code has no side effects and allocates
-nothing. A loop the JIT refuses goes on to the C tier as before, and with the JIT off nothing changes.
+entry that fails leaves the loop to the interpreter, and the same reason that is sound: what the code has done when it leaves is
+what the interpreter would have done up to that point (its stores to tables are the interpreter's stores, and the locals are written
+back). The code allocates only through the interpreter's own table store, and gives the collector the interpreter's safe points
+(see "Allocation and safe points"). A loop the JIT refuses goes on to the C tier as before, and with the JIT off nothing changes.
 
 Files: `lib/ast/nfcast_jit.hpp` (the interface, the `jit::Code` of a loop) and `lib/ast/nfcast_jit.cpp` (the encoder, the walk over the
 tier's view of the loop, and the mapping of the code). No dependency is added: `mmap` and `mprotect` from libc, the instructions' bytes from the assembler's
@@ -990,8 +992,9 @@ zero (the interpreter reports a zero step), and a table element in its start or 
 **Entry guard.** Every live-in local (one the loop reads or assigns and does not declare) must hold a value of its type in the frame at
 every takeover: an integer, a float for a float local, or a table for a table the loop indexes (a live-in that is not a number or a table
 when the loop is compiled is an integer local, as before, and the guard then refuses it). `jit_guard_misses` and `jit_bailouts` count a failure, the interpreter goes on, and the loop is not taken over again until it
-is entered anew. A float local compiled as a float that is entered with an integer is such a failure (the test checks it), and so is
-an integer local that holds a float. A float that the loop adds to an integer local (`s = s + f` with `f = 2.5` and `s = 0`) is no
+is entered anew. A float local compiled as a float that is entered with an integer was such a failure, and so was an integer local
+that holds a float: the entry now gets another version of the code (see "Versions"), and the guard fails only when no version can
+be made (a string or a nil where a number was, a number where a table was, a count run). A float that the loop adds to an integer local (`s = s + f` with `f = 2.5` and `s = 0`) is no
 longer a guard failure: the assignment would change the type of `s`, so the loop is refused at compile time.
 
 **Deopt.** The code stops at an operation it cannot finish, and goes back to the interpreter for the unit that holds it. Two kinds of
@@ -1043,8 +1046,12 @@ What the code does, and where it deopts:
   `Value::truthy`). A nil is a deopt, since a metatable's `__index` could answer it; a key outside the array part is a deopt.
 - a store `a[k] = v`: `v` is an integer or float (its static type), `nil`, `true`, `false`, or a copy of another table's element (the tag and
   payload are copied; a nil there is a deopt). The table must have no metatable (`meta` is null), else `__newindex` may apply; the key must be
-  in `1..asize`, else the store goes to the hash part or grows the array, and that is a deopt. A stored element takes the value's tag and
-  payload, and `absent` is cleared, as the interpreter's `set_int` clears it.
+  in `1..asize` for the store in place. A stored element takes the value's tag and payload, and `absent` is cleared, as the
+  interpreter's `set_int` clears it. A key outside `1..asize` (an append, a key of the hash part, zero or negative) is stored too,
+  with no deopt: see "Allocation and safe points". In a count run it is a deopt, as it was.
+- the length `#a` of a live-in table: `asize` when the last element of the array part is not nil, else the interpreter's border
+  (`Table::length`, through a helper). A table with a metatable is a deopt, since `__len` may answer: the unit's site in a
+  condition or a store, a FINISH site when the value goes to a local (so a count run refuses that one).
 - the key of a table operation is an integer expression, which may itself read a table element (`a[a[k]]`).
 - counters: an index node is compiled only once it has specialized to the array-part node (`IndexArr`, `SetIndexArr`, the only classes
   `tier_view` maps to `K_INDEX` and `K_SETINDEX`), and its success path counts nothing, as the interpreter's does. A node that is still
@@ -1102,10 +1109,55 @@ interpreter's native call raises the stack overflow there.
   through the helper or a refusal: the interpreter counts the read of the global and of the field on the line of that node, and
   the operation would not.
 
+**Allocation and safe points.** A store outside the array part is made by the code. An append with room (the key is `asize + 1`,
+`asize < acap`, the hash part is empty and the value is not nil) is done in place: the element is written and `asize` is one more,
+which is all `Table::set_int` does then. Any other store outside `1..asize` calls `jit_store_helper`, which calls `Table::set_int`,
+the routine the interpreter's `SetIndexArr` calls for the same store; so the array part grows, takes over the keys that waited in the
+hash part, and the hash part is written exactly as in the interpreter. `Stats::jit_grows` counts the helper's stores. An error of
+the store ("not enough memory" from `check_limit`) is caught in the helper and raised by `jit::run` after the code has left
+through the statement's site, with the locals written back, as a zero divisor's error is.
+
+What the collector must see: allocation never collects (`gc_alloc` only adds to `State::bytes`), and a collection runs only at a
+safe point, with the frame slots between `State::stack` and `State::top` as roots. The interpreter's safe point in a loop is at
+the end of an iteration (`loop_edge`). The code keeps integers and floats in its words and registers, and every table it uses is a
+live-in that stays in its frame slot, which the loop cannot assign. So the helper has nothing to root, and at a loop edge the frame
+names every collectable value the code can reach, whatever the code's words hold. What the code lacked was the safe point itself:
+a loop that appended two million elements, or called a function that made garbage, ran no collection until it ended, and did not
+find `State::memory_limit` where the interpreter does.
+
+So a loop that can allocate (it has a table store or a call) tests a word of its register array at every loop edge the
+interpreter has: the end of a `while`, `repeat` and `for` body, of a loop inside the loop too, where `continue` arrives. The helper
+of a store, the helper of a call and `jit::run` (at entry, and after a unit the interpreter ran) set the word when a safe point
+would do something (`safepoint_due` in `nfcast_impl.hpp`: the threshold is passed, the limit is passed, or `gc_stress`). When it
+is set the code leaves through a site of kind SAFEPOINT: `run` writes the locals back, calls `safepoint`, and enters the code
+again at that site. `Stats::jit_safepoints` counts those; they are not bailouts. The cost in the loop is a compare of a memory
+word with zero and a branch not taken, and a loop with no store and no call has none. "not enough memory" is raised at the same
+edge as in the interpreter: `tests/ast/jit.cpp` runs three loops that append under a limit of 3 MiB inside `pcall` and compares
+the message and the lengths of the tables, which say at which iteration it was raised.
+
+The stress mode is the interpreter's: with `State::gc_stress` (`NFCAST_GC_STRESS=1`) every loop is compiled with the safe points,
+the word is set after each, and the code leaves for a full collection at every loop edge. `tests/ast/jit.cpp` runs its table
+cases, the version cases and the two generated table batches a second time that way, the whole test passes with
+`NFCAST_GC_STRESS=1` in the environment, and `tests/ast/fuzz_tier.sh` takes the variable too. A count run (`NFCAST_JIT_COUNT`)
+has neither the helper nor the safe points: an append is a deopt there, as before.
+
+**Versions.** A loop's code is made for the kinds its live-ins have at the takeover that compiles it, and for the kind of the
+elements it reads into locals (the first element of each table then). A function called with another kind (`dot(ai, af)` after
+`dot(af, af)`, `maxof(af)` after `maxof(ai)`) failed the guard, or deopted at the first element, on every such call. The loop now
+has up to four versions of its code (`Code::versions`; the first, which the tier holds, owns the others, so nothing changes in
+`nfcast_tier.cpp`). `entry_ok` takes, in this order: a version whose guard holds and whose element kinds fit the first element of
+each table now (`Code::peeks`); a new version, compiled for this frame, when the slots that held numbers hold numbers and the ones
+that held tables hold tables; a version whose guard holds, which then deopts at the elements; else it is a guard miss. `jit::run`
+runs the version chosen. A version the loop is refused for (an integer sum that would take a float) is tried twice and then no
+more. `Stats::jit_versions` counts the versions after the first; each is in `jit_compiled` too, and the profile names it
+(`for loop at tables.lua:14 in local 'dot' (version 2)`). The count of iterations that asks the C tier for the loop is the first
+version's, shared. A count run keeps to one version.
+
 **Counters** (`State::stats`, all zero unless the JIT is on): `jit_compiled` (loops encoded), `jit_entries` (takeovers that ran the loop
 to its end), `jit_guard_misses`, `jit_bailouts` (times compiled code handed a unit back to the interpreter: a guard miss, or a deopt, which
 for a zero divisor raises the error and for a table operation goes on), `jit_refused` (loops refused at compile time, counted once per
-loop), `jit_call_mismatches` (calls whose result was not the kind the code expected: the interpreter finished that iteration, see "The
+loop), `jit_grows`, `jit_safepoints` and `jit_versions` (above; the driver's `--stats` prints the three on a line `jit-alloc:` after
+the `jit:` line), `jit_call_mismatches` (calls whose result was not the kind the code expected: the interpreter finished that iteration, see "The
 calls to Lua functions"; a callee's error is not counted here, it leaves the loop as the interpreter's does, and neither is a mismatch a
 bailout).
 
@@ -1198,15 +1250,22 @@ hole read as false and in a comparison (the interpreter's error); a metatable's 
 whose stores grow it; keys zero and negative; an element that changes kind between the takeovers of one loop; and the refusals (a read
 into a local, a float key, a number indexed, a table built in the loop). The generated table batch is 300 programs over a table of
 integers, floats and booleans with a hole, stores and conditions at keys that run past the end, copies of elements and arithmetic on
-them; each agrees with the interpreter, JIT on or off.
+them; each agrees with the interpreter, JIT on or off. With the appends: thirteen more cases (appends at `#t + 1` and at a counted
+key, the length in a `while` condition and with a nil at the end, keys stored ahead and the gaps filled, elements of every kind,
+a table that shrinks, `__len`, appends in nested loops with `continue` and from a float loop, a callee that makes garbage), the
+cases and the batches again with a collection at every safe point, the loops under a memory limit, and six version cases
+(integers and floats in turn, the four pairs of a dot product, eight kinds of entry for four versions, a loop refused for the
+other kind, a table local that is a number later, named varargs). `tests/ast/cases/jit_append.lua` is the same ground against a
+real Lua 5.4 in every configuration of `run.sh`, and `FUZZ_TABLES=1` gives `tests/ast/fuzz_tier.sh` segments whose loops append to
+tables, store past their end and into the hash part, and read them back (off by default, so the programs of a seed are as before).
 
 **The sieve.** `sieve(200000)` of the benchmark (`bench4/sieve.lua`: ten calls, a store loop from 2 to n, the sieve, a count) prints
 179840 with the JIT on and off. It stores from index 2, and key 1 is never stored, so the table's keys all sit in the hash part, the
 array part stays empty (`Table::absorb` moves only the key asize+1), and every access is a deopt: about 7.8 million in one run. Its time
 with `NFCAST_TIER=sync` is 1.41 s with the JIT off and 1.27 s with `--jit` (medians of five runs, the same machine, wall time). The same
-kernel with the store loop from 1 (`a[i] = true` for `i = 1, n`) keeps the keys in the array part: its deopts are the 200000 appends of the
-store loop per call (`asize + 1` grows the array, which is a deopt), and the rest of the kernel runs in the machine code. Its time is 0.62 s
-with the JIT off and 0.16 s with it, the same result. The benchmark's sieve needs its keys in the array part to gain from the JIT, so as the benchmark is written this JIT gains
+kernel with the store loop from 1 (`a[i] = true` for `i = 1, n`) keeps the keys in the array part: its deopts were the 200000 appends of the
+store loop per call (`asize + 1` grows the array, which was a deopt and is now done by the code, see "Allocation and safe points"), and the
+rest of the kernel runs in the machine code. Its time was 0.62 s with the JIT off and 0.16 s with it, the same result. The benchmark's sieve needs its keys in the array part to gain from the JIT, so as the benchmark is written this JIT gains
 nothing on it (the speed-up above is the deopt path, not compiled array access); the interpreter's table is not changed here.
 
 **Verification.** `tests/ast/jit.cpp` runs a set of loops (the refusals, the guard miss, the wraparound, nested and re-entered loops,
@@ -2241,6 +2300,42 @@ element read into a local`): 1.03 s interpreted, 1.35 s and 1.02 s with the tier
 JIT's profile of the run has 5% of its samples in the seven compiled loops and 95% outside. That is the loop that fills the two
 arrays (each store appends, which is a deopt: 400000 of them), the calls the one version of a loop's code does not fit (`dot(ai,
 af)` after `dot(af, af)`, `maxof(af)` after `maxof(ai)`), and in the C tier the prefix sum, which stores.
+
+**Appends, safe points and versions in compiled code** ("Allocation and safe points", "Versions"; `tests/ast/bench/append.lua`
+fills three arrays of two million elements by `a[i] = v`, `b[#b + 1] = v` and a counted append under a condition, and sums them).
+Seconds, best of five, the driver of the commit before (first row of each pair) and after, built by nfcxx and run one after the
+other on a machine that two other jobs were loading; the interpreter and C tier columns are there to show the noise, as neither
+changed:
+
+| Program | back end | driver | interpreter | C tier, cache warm | JIT alone | deopts | guard misses |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `tables` | gcc | before | 0.85 | 0.21 | 0.28 | 450000 | 20 |
+| `tables` | gcc | after | 0.81 | 0.23 | 0.11 | 0 | 0 |
+| `append` | gcc | before | 0.36 | 0.33 | 0.25 | 3250000 | 0 |
+| `append` | gcc | after | 0.31 | 0.31 | 0.09 | 0 | 0 |
+| `ext` | gcc | before | 0.84 | 0.68 | 0.11 | 0 | 0 |
+| `ext` | gcc | after | 0.77 | 0.68 | 0.09 | 0 | 0 |
+| `mathfn` | gcc | before | 2.22 | 0.13 | 0.27 | 0 | 0 |
+| `mathfn` | gcc | after | 2.26 | 0.13 | 0.27 | 0 | 0 |
+| `tables` | pathb | before | 1.22 | 0.41 | 0.38 | 450000 | 20 |
+| `tables` | pathb | after | 1.24 | 0.39 | 0.24 | 0 | 0 |
+| `append` | pathb | before | 0.43 | 0.37 | 0.26 | 3250000 | 0 |
+| `append` | pathb | after | 0.40 | 0.39 | 0.09 | 0 | 0 |
+| `ext` | pathb | before | 1.20 | 1.02 | 0.10 | 0 | 0 |
+| `ext` | pathb | after | 1.24 | 0.93 | 0.09 | 0 | 0 |
+| `mathfn` | pathb | before | 2.85 | 0.20 | 0.28 | 0 | 0 |
+| `mathfn` | pathb | after | 2.45 | 0.17 | 0.26 | 0 | 0 |
+
+The steps, each chosen by the JIT's profile of the one before (`--jit-profile`, a driver built with g++ -O2, CPU time): `tables`
+began with 20% of 147 samples in the compiled loops and `append` with 12%. With the store through the helper and the safe points,
+`tables` went from 0.37 s to 0.31 s and `append` from 0.28 s to 0.11 s, and `append` still had 77% of its samples outside the
+loops: callgrind put them in `Table::set_int` and the helper around it, one call per element. The append in place took `append` to
+0.077 s (72% of the samples in the loops; its 5.2 million calls of the helper became 15, the ones that grow the array). `tables`
+was then at 0.34 s with 12% in the loops, the rest being the twenty calls of `dot` and `maxof` that the one version did not fit;
+with the versions it is 0.082 s, with 79% of the samples in the loops. `ext` and `mathfn` have no store that grows a table and no
+call in their loops with another kind, and are unchanged; a loop with a store or a call pays the compare at its edge, which these
+numbers do not show. No bench program builds a table or a string in a hot loop, so the profile did not ask for the table
+constructor in compiled code, which is still refused.
 
 A **self tail recursion** is a loop in the native code (see "Soundness", Depth). The program `local function loop(n, acc) if n == 0 then
 return acc end return loop(n - 1, acc + 1) end print(loop(1000000, 0)) print(loop(3000000, 0.5))`, qbe, warm cache, best of three on a

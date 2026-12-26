@@ -50,6 +50,9 @@ struct Code {
   int state_regs[3] = {-1, -1, -1};  // FOR_INT: the registers of the next value of the variable, the count, and the step; FOR_FLT: the
                                      // registers of the next value, the limit and the step (doubles)
   int ctx_reg = -1;       // the word that holds the address of the run's context (run() stores it; the calls use it), or -1
+  // The word the code tests at its loop edges, or -1 when it has no safe points (a loop that cannot allocate). Not zero: a safe point
+  // of the collector may be due, and the code leaves through a SAFEPOINT site. run() and the helpers that allocate set it.
+  int gc_word = -1;
   // The math library functions the code runs as operations and reaches through a binding (`local floor = math.floor`): entry_ok checks
   // that the binding holds the function (native_math_op gives OP). KIND: 0 upvalue IDX of the frame's closure, 1 the global NAME, 2 the
   // local in slot IDX (in a Cell if CELL), 3 the field FIELD of the table the global NAME holds (`math.floor`).
@@ -82,12 +85,14 @@ struct Code {
   //    integers, a table element or a vararg of another kind than the local it goes to). Nothing of the statement the operation is in
   //    has taken effect (no call of it has run, its stores come last), so the interpreter runs CHAIN from that statement, and the loop
   //    goes on in the interpreter from the next iteration, as after a CALL.
+  //  - SAFEPOINT: not a deopt. The code left at a loop edge because a safe point of the collector may be due (GC_WORD). run() runs
+  //    the safe point (the locals are written back first, for the error it can raise) and the code goes on at Site::entry.
   struct LineBytes {  // guest bytes read and written on a line
     int line;
     std::uint32_t lb, sb;
   };
   struct Site {
-    enum Kind { RAISE = 0, STMT = 1, COND = 2, CALL = 3, FINISH = 4 };
+    enum Kind { RAISE = 0, STMT = 1, COND = 2, CALL = 3, FINISH = 4, SAFEPOINT = 5 };
     Node* node = nullptr;  // RAISE, STMT, COND: the unit; CALL: the call node; FINISH: null
     int kind = RAISE;
     bool stmt = false;  // RAISE: the unit is a statement (exec), else an expression or condition (eval)
@@ -158,6 +163,23 @@ struct Code {
   // it back to 0 to wait another threshold, or to kTierUpNever.
   int tierup_word = -1;
   mutable std::int64_t tierup_count = 0;
+
+  // ---- versions (docs/notes/ast.md, "Versions") ----
+  // The code is made for the kinds its live-ins have (the guard) and for the kind of the elements it reads into locals, which it
+  // takes from the first element of each table when it is compiled: PEEKS, per table local (SLOT; -1 for the frame's varargs) the
+  // kind its elements are read as. The first Code of a loop (the one the tier holds) owns the other versions of the loop's code,
+  // which entry_ok makes at an entry that none fits and chooses among (ACTIVE, which run() then runs). LOOP and TIERUP_ARG are
+  // what compile() was given, to make them.
+  struct Peek {
+    int slot;
+    bool flt;
+  };
+  std::vector<Peek> peeks;
+  Node* loop = nullptr;
+  std::int64_t tierup_arg = 0;
+  mutable std::vector<std::unique_ptr<Code>> versions;
+  mutable const Code* active = nullptr;
+  mutable int version_failures = 0;  // versions that could not be made (the loop is refused for those kinds): no more after two
 };
 
 constexpr int kTierUpSite = 0x7FFFFFFF;  // what the code returns when it leaves for the tier-up
@@ -167,10 +189,12 @@ constexpr std::int64_t kTierUpNever = INT64_MIN;  // a count that never reaches 
 // types of its live-ins are the types of their values in the frame F, now (the loop is compiled for them). Null with WHY set when the
 // loop is not in the subset (docs/notes/ast.md, "JIT" lists it).
 // TIERUP > 0: the code counts its iterations and leaves after that many (see Code::tierup_word); 0: it never does.
-std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup = 0);
+// VERSION: which version of the loop's code this is (see Code::versions), for its name.
+std::unique_ptr<Code> compile(Node* loop, int kind, const Frame& f, std::string& why, std::int64_t tierup = 0, int version = 1);
 
 // The entry guard: every live-in holds a value of its type (an integer, a float, or a table). Checked at every takeover; nothing runs
-// unless it holds.
+// unless it holds. It holds when it does for one version of the loop's code, which may be one made here for this frame
+// (Code::versions); run() then runs that version.
 bool entry_ok(const Frame& f, const Code& c);
 
 // What run() returns when a call's result was not the kind the code expected, or the callee raised no error but the loop ended in the

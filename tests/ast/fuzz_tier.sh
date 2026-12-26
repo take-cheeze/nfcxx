@@ -16,6 +16,8 @@
 #   NFCAST_TIER_JIT=pathb|il         the tier's route (docs/notes/ast.md, "Compiling"); with il the summary says how many units were
 #                                    written as IL and how many were left to the other routes
 #   FUZZ_JIT=1                       the driver runs with --jit, so the loops go to the machine-code tier first
+#   FUZZ_TABLES=1                    functions whose loops append to tables, store into them and take their lengths (gen_kernel.rb)
+#   NFCAST_GC_STRESS=1               (the engine's) a collection at every safe point, those of the machine code's loop edges too
 cd "$(dirname "$0")/../.."
 seeds=${1:-30}; nf=${2:-10}; first=${3:-1}
 lua=${LUA:-}

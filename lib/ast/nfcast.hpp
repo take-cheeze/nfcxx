@@ -308,6 +308,11 @@ struct Stats {
   std::uint64_t jit_tierups = 0;       // times machine code left a loop because its iterations reached TierOptions::jit_tierup
   std::uint64_t jit_call_mismatches = 0;  // calls in compiled code whose result was not the kind the code expected: the statement that
                                           // made the call was finished by the interpreter, and the loop went on in the interpreter from there
+  std::uint64_t jit_grows = 0;         // table stores outside the array part that compiled code made through Table::set_int (an append,
+                                       // a store that grows the table or goes to the hash part) instead of leaving for them
+  std::uint64_t jit_versions = 0;      // versions of a loop's code made after its first, for other kinds of locals or elements (each
+                                       // also counts in jit_compiled)
+  std::uint64_t jit_safepoints = 0;    // times compiled code left at a loop edge for a safe point of the collector, and went on
   // Compute count (docs/notes/ast.md, "Stats"; docs/notes/profiler.md, "Next steps", item 3): one per evaluation of a node by the
   // interpreter, counted where the node's eval, evalMulti or exec runs. Nodes run by compiled code (the tier, the JIT) count nothing.
   // Counted only in a build with NFCAST_COUNT_NODES defined; otherwise it stays 0.

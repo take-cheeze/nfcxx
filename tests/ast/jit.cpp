@@ -76,7 +76,7 @@ static void jit_on(State& S) {
 // What the counters must say about a program's loops (ENTERED: compiled, and taken over at least twice; DEOPT: compiled, and the
 // code stopped at a zero divisor once, which the error of the program shows).
 // MIXED: compiled, and a takeover refused by the guard after one that ran (a float local compiled as a float, entered with an integer).
-enum Expect { ANY, COMPILED, ENTERED, REFUSED, GUARD, DEOPT, MIXED };
+enum Expect { ANY, COMPILED, ENTERED, REFUSED, GUARD, DEOPT, MIXED, VERSIONS };
 
 struct Case {
   const char* name;
@@ -130,11 +130,21 @@ static const Case cases[] = {
      "while i < 10 do if i == 5 then s = s + f end i = i + 1 end\n"
      "return s",
      REFUSED},
-    {"a float local compiled as a float, entered later with an integer: the guard fails on those entries",
+    {"a float local compiled as a float, entered later with an integer: a second version of the code runs those entries",
      "local x = 2.5\n"
      "local s = 0.0\n"
      "for k = 1, 4 do\n"
      "  local y = (k == 1) and x or 3\n"
+     "  local i = 0\n"
+     "  while i < 3 do s = s + y i = i + 1 end\n"
+     "end\n"
+     "return s",
+     VERSIONS},
+    {"a float local compiled as a float, entered later with a string (which the arithmetic converts): the guard fails on those entries",
+     "local x = 2.5\n"
+     "local s = 0.0\n"
+     "for k = 1, 4 do\n"
+     "  local y = (k == 1) and x or '3'\n"
      "  local i = 0\n"
      "  while i < 3 do s = s + y i = i + 1 end\n"
      "end\n"
@@ -973,7 +983,10 @@ static void jit_on_tables(State& S) {
 // interpreter.
 // TFIN: compiled, and left for the interpreter (the code need not have ended the loop). TLOK, TLDEOPT: as TOK and TDEOPT, for a loop
 // that reads an element into a local; with TFIN, these are refused in a count run (the JIT's own counters, NFCAST_JIT_COUNT).
-enum TabExpect { TOK, TDEOPT, TREF, TFIN, TLOK, TLDEOPT };
+// TGROW: compiled and entered, and the stores outside the array part (an append, a grow, the hash part) are made by the code's
+// helper with no deopt (Stats::jit_grows); a count run keeps the deopt (TDEOPT). TGROWD: the same with deopts of other operations.
+// TLGROW: as TGROW, with a length read into a local (refused in a count run).
+enum TabExpect { TOK, TDEOPT, TREF, TFIN, TLOK, TLDEOPT, TGROW, TGROWD, TLGROW };
 struct TabCase {
   const char* name;
   const char* code;
@@ -995,7 +1008,7 @@ static const TabCase tab_cases[] = {
      "local c = 0\n"
      "for k = 2, 200 do if a[k] then c = c + 1 end end\n"
      "return c",
-     TDEOPT},
+     TGROW},
     {"the benchmark's sieve with n = 2000 (its keys start at 2, so they sit in the hash part and every access is a deopt)",
      "local function sieve(n)\n"
      "  local a = {}\n"
@@ -1025,7 +1038,7 @@ static const TabCase tab_cases[] = {
      "local c = 0\n"
      "for i = 1, 50 do if a[i] < 10.0 then c = c + 1 end end\n"
      "return c",
-     TDEOPT},
+     TGROW},
     {"booleans: stores of constants, a copy of an element, and a hole read as false",
      "local a = {}\n"
      "for i = 1, 6 do a[i] = false end\n"
@@ -1068,7 +1081,7 @@ static const TabCase tab_cases[] = {
      "  for i = 1, 10 do a[i] = i + 0.5 end\n"
      "end\n"
      "return c",
-     TDEOPT},
+     TGROW},
     // An element read into a local: the code reads the kind the table's first element has when the loop is compiled, and an element
     // of another kind (or a key outside the array part) leaves the code for the rest of the iteration (a FINISH site), which the
     // interpreter runs from the statement.
@@ -1169,11 +1182,94 @@ static const TabCase tab_cases[] = {
      "for i = 1, 5 do if a[i] < 4 then c = c + 1 end end\n"
      "return c",
      TDEOPT},
-    {"a table written in a loop: each store grows the array (a deopt), and the length after the loop",
+    {"a table written in a loop: each store grows the array (the code's helper, no deopt), and the length after the loop",
      "local t = {}\n"
      "for i = 1, 10 do t[i] = i end\n"
      "return #t",
+     TGROW},
+    // Appends and stores outside the array part (docs/notes/ast.md, "Allocation and safe points"): the interpreter's own store,
+    // called by the code. The length of a table is the interpreter's border.
+    {"appends at #t + 1, of integers and of floats, and the lengths in the loop",
+     "local a, b, s = {}, {}, 0\n"
+     "for i = 1, 300 do a[#a + 1] = i * 3 b[#b + 1] = i / 4 if #a ~= i then s = s + 1 end end\n"
+     "for i = 1, 300 do if a[i] ~= i * 3 then s = s + 1 end if b[i] ~= i / 4 then s = s + 1 end end\n"
+     "return s, #a, #b, a[300], b[300]",
+     TGROW},
+    {"a length in the condition of a while loop that appends",
+     "local t = {}\n"
+     "while #t < 200 do t[#t + 1] = #t * 2 end\n"
+     "local s = 0\n"
+     "for i = 1, #t do if t[i] == (i - 1) * 2 then s = s + 1 end end\n"
+     "return s, #t",
+     TGROW},
+    {"a nil stored one past the end is no store; the keys after the hole wait in the hash part",
+     "local t, c = {}, 0\n"
+     "for i = 1, 60 do t[i] = nil if i % 7 ~= 0 then t[i] = i end end\n"
+     "for i = 1, 60 do if t[i] then c = c + 1 end end\n"
+     "return c, #t, t[6], t[7], t[8], t[60]",
+     TGROWD},
+    {"keys stored ahead of the array part, then the gaps filled: the waiting keys move over",
+     "local t, s = {}, 0\n"
+     "for i = 1, 50 do t[i * 2] = i end\n"
+     "for i = 1, 100, 2 do t[i] = -i end\n"
+     "for i = 1, 100 do s = s + t[i] end\n"
+     "return s, #t, t[1], t[2], t[99], t[100]",
+     TLGROW},
+    {"elements of every kind copied onto the end of another table (strings, tables, booleans)",
+     "local src = {'a', {7}, true, false, 2.5, 'a long string that is not interned, to be sure of it', 3}\n"
+     "local dst = {}\n"
+     "for r = 1, 40 do for i = 1, 7 do dst[#dst + 1] = src[i] end end\n"
+     "return #dst, dst[1], dst[2][1], dst[3], dst[4], dst[5], dst[272], dst[279][1], dst[280], #dst[6]",
+     TGROW},
+    {"a table that shrinks: nil stored at #t, and the border of an array part that ends in nils",
+     "local t, s = {}, 0\n"
+     "for i = 1, 100 do t[i] = i end\n"
+     "for i = 1, 60 do t[#t] = nil s = s + #t end\n"
+     "return s, #t, t[40], t[41]",
+     TLGROW},
+    {"a length read into a local and into a sum",
+     "local t, s = {}, 0\n"
+     "for i = 1, 100 do t[#t + 1] = i local n = #t s = s + n * 2 end\n"
+     "return s, #t",
+     TLGROW},
+    {"the length of a table with __len: the interpreter answers it (in a condition and in a store's key)",
+     "local t = setmetatable({}, {__len = function() return 41 end})\n"
+     "local u, c = {}, 0\n"
+     "for i = 1, 30 do if #t == 41 then c = c + 1 end u[#t - 40 + #u] = i end\n"
+     "return c, #u, u[30], rawlen(t)",
      TDEOPT},
+    {"the length of a table with __len read into a local: the interpreter finishes those iterations",
+     "local t = setmetatable({}, {__len = function() return 2.5 end})\n"
+     "local s = 0\n"
+     "for i = 1, 30 do local n = #t s = s + n end\n"
+     "return s",
+     TFIN},
+    {"appends in a loop inside the loop, a while and a repeat, with continue",
+     "local t, i = {}, 0\n"
+     "while i < 40 do\n"
+     "  i = i + 1\n"
+     "  if i % 4 == 0 then continue end\n"
+     "  for j = 1, 3 do t[#t + 1] = i * j end\n"
+     "  local k = 0\n"
+     "  repeat k = k + 1 t[#t + 1] = k + 0.5 until k >= 2\n"
+     "end\n"
+     "local s = 0.0\n"
+     "for j = 1, #t do s = s + t[j] end\n"
+     "return s, #t",
+     TLGROW},
+    {"appends from a float loop",
+     "local t = {}\n"
+     "for x = 0.5, 30 do t[#t + 1] = x end\n"
+     "return #t, t[1], t[30]",
+     TGROW},
+    {"a callee that makes garbage, and its result appended",
+     "local function mk(i) local x = {i, {i + 1}} return x[2][1] end\n"
+     "local t = {}\n"
+     "for i = 1, 200 do local v = mk(i) t[#t + 1] = v end\n"
+     "local s = 0\n"
+     "for i = 1, #t do s = s + t[i] end\n"
+     "return s, #t",
+     TLGROW},
     {"keys outside the array part (zero and negative) are stored into the hash part",
      "local a = {}\n"
      "for i = 1, 3 do a[i] = true end\n"
@@ -1301,16 +1397,20 @@ static const TabCase tab_cases[] = {
 };
 
 // The table cases: each agrees with the interpreter, and its counters say what the JIT did (see TabExpect).
-static void table_cases_section(bool avail) {
+// STRESS: every safe point collects (State::gc_stress), in the interpreter and in the code, whose loops then all have safe points.
+static void table_cases_section(bool avail, bool stress = false) {
+  unsigned long long safepoints = 0;
   for (const TabCase& c : tab_cases) {
     State P;
     P.open_libs();
+    if (stress) P.gc_stress = true;
     TierOptions off;
     off.mode = TierOptions::Off;
     P.enable_tier(off);
     std::string want = eval(P, c.code);
     State S;
     S.open_libs();
+    if (stress) S.gc_stress = true;
     jit_on_tables(S);
     std::string got = eval(S, c.code);
     const nfcast::Stats& st = S.stats;
@@ -1321,8 +1421,23 @@ static void table_cases_section(bool avail) {
       CHECK(st.jit_compiled == 0 && st.jit_entries == 0 && st.jit_refused >= 1);
     } else {
       TabExpect w = c.want;
-      if (nfcast::jit::count::enabled() && (w == TFIN || w == TLOK || w == TLDEOPT)) w = TREF;
+      if (nfcast::jit::count::enabled() && (w == TFIN || w == TLOK || w == TLDEOPT || w == TLGROW)) w = TREF;
+      if (nfcast::jit::count::enabled() && (w == TGROW || w == TGROWD)) w = TDEOPT;
+      if (nfcast::jit::count::enabled()) {  // (a count run's code has no safe points)
+        CHECK(st.jit_safepoints == 0);
+      } else if (S.gc_stress) {  // the same loops with a collection at every loop edge: the code leaves for each and goes on (Stats::jit_safepoints)
+        CHECK(st.jit_safepoints >= 1 || st.jit_entries == 0);
+        safepoints += st.jit_safepoints;
+      } else {
+        CHECK(st.jit_safepoints == 0);
+      }
       switch (w) {
+        case TGROW: case TLGROW:
+          CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0 && st.jit_bailouts == st.jit_guard_misses && st.jit_grows >= 1);
+          break;
+        case TGROWD:
+          CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses && st.jit_grows >= 1);
+          break;
         case TOK: case TLOK: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0); break;
         case TDEOPT: case TLDEOPT:
           CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_refused == 0 && st.jit_bailouts > st.jit_guard_misses);
@@ -1335,6 +1450,153 @@ static void table_cases_section(bool avail) {
                 got.size() > 60 ? (got.substr(0, 57) + "...").c_str() : got.c_str(), static_cast<unsigned long long>(st.jit_compiled),
                 static_cast<unsigned long long>(st.jit_entries), static_cast<unsigned long long>(st.jit_refused),
                 static_cast<unsigned long long>(st.jit_bailouts));
+  }
+  if (stress) std::printf("ok   the table cases with a collection at every safe point: %llu safe points taken from the code\n", safepoints);
+}
+
+// The versions of a loop's code (docs/notes/ast.md, "Versions"): a function whose loop is run on other kinds of locals or of
+// elements than the ones its code was made for gets another version, up to four; each program agrees with the interpreter, and the
+// counters say how many versions were made, and whether an entry was left to the interpreter.
+static void versions_section(bool avail) {
+  struct VCase {
+    const char* name;
+    const char* code;
+    unsigned versions;   // Stats::jit_versions
+    bool clean;          // no guard miss and no bailout
+  };
+  static const VCase cases[] = {
+      {"a maximum over an array of integers, then of floats, in turn",
+       "local ai, af = {}, {}\n"
+       "for i = 1, 300 do ai[i] = (i * 37) % 101 af[i] = i * 0.25 end\n"
+       "local function maxof(t, n) local own = {} local m = t[1] for i = 2, n do local x = t[i] if x > m then m = x end end return m end\n"
+       "local s = 0\n"
+       "for r = 1, 6 do s = s + maxof(ai, 300) + maxof(af, 300) end\n"
+       "return s",
+       1, true},
+      {"a dot product of the four pairs of an integer and a float array",
+       "local ai, af = {}, {}\n"
+       "for i = 1, 200 do ai[i] = i % 13 af[i] = i * 0.5 end\n"
+       "local function dot(a, b, n) local own = {} local s = 0.0 for i = 1, n do s = s + a[i] * b[i] end return s end\n"
+       "local t = 0.0\n"
+       "for r = 1, 5 do t = t + dot(af, af, 200) + dot(ai, af, 200) + dot(ai, ai, 200) + dot(af, ai, 200) end\n"
+       "return t",
+       3, true},
+      {"eight kinds of entry: four versions, and the rest run a version that deopts or the interpreter",
+       "local ai, af = {}, {}\n"
+       "for i = 1, 60 do ai[i] = i af[i] = i + 0.5 end\n"
+       "local function mix(a, b, c)\n"
+       "  local own, s, n = {}, 0.0, 0\n"
+       "  for i = 1, 60 do local x, y, z = a[i], b[i], c[i] if x < y then n = n + 1 end s = s + x + y * 2 + z * 3 end\n"
+       "  return s + n\n"
+       "end\n"
+       "local t = 0.0\n"
+       "for r = 1, 3 do\n"
+       "  t = t + mix(ai, ai, ai) + mix(af, ai, ai) + mix(ai, af, ai) + mix(af, af, ai)\n"
+       "  t = t + mix(ai, ai, af) + mix(af, ai, af) + mix(ai, af, af) + mix(af, af, af)\n"
+       "end\n"
+       "return t",
+       3, false},
+      {"a loop that is refused for the other kind (its integer sum would take a float): the interpreter runs those calls",
+       "local function acc(x) local own = {} local s = 0 for i = 1, 100 do s = s + x end return s end\n"
+       "local t = 0\n"
+       "for r = 1, 5 do t = t + acc(r) + acc(r + 0.5) end\n"
+       "return t",
+       0, false},
+      {"a table local that is a number on a later call: no version, the interpreter raises its error",
+       "local function first(t, n) local own = {} local s = 0 for i = 1, n do if t[i] > 0 then s = s + 1 end end return s end\n"
+       "local a = first({1, 2, 3}, 3)\n"
+       "local ok, e = pcall(first, 7, 3)\n"
+       "return a, ok, e, first({1, -2, 3}, 3)",
+       0, false},
+      {"named varargs of integers, then of floats",
+       "local function sum(n, ...args) local s = 0 for i = 1, n do local v = args[i] if v > 1 then s = s + 1 end end return s end\n"
+       "local t = 0\n"
+       "for r = 1, 4 do t = t + sum(3, 1, 2, 3) + sum(3, 0.5, 1.5, 2.5) end\n"
+       "return t",
+       1, true},
+  };
+  for (int stress = 0; stress < 2; ++stress) {
+    for (const VCase& c : cases) {
+      State P;
+      P.open_libs();
+      if (stress) P.gc_stress = true;
+      TierOptions off;
+      off.mode = TierOptions::Off;
+      P.enable_tier(off);
+      std::string want = eval(P, c.code);
+      State S;
+      S.open_libs();
+      if (stress) S.gc_stress = true;
+      jit_on_tables(S);
+      std::string got = eval(S, c.code);
+      const nfcast::Stats& st = S.stats;
+      bool same = got == want;
+      CHECK(same);
+      if (!same) std::printf("  %s: got %s, want %s\n", c.name, got.c_str(), want.c_str());
+      if (avail && !nfcast::jit::count::enabled()) {
+        CHECK(st.jit_versions == c.versions);
+        if (c.clean) CHECK(st.jit_guard_misses == 0 && st.jit_bailouts == 0);
+        else CHECK(st.jit_bailouts >= 1);
+      } else {
+        CHECK(st.jit_versions == 0);
+      }
+      std::printf("%s  %-70.70s %s  (compiled %llu, versions %llu, entries %llu, guard misses %llu, bailouts %llu%s)\n", same ? "ok  " : "FAIL",
+                  c.name, got.size() > 60 ? (got.substr(0, 57) + "...").c_str() : got.c_str(), static_cast<unsigned long long>(st.jit_compiled),
+                  static_cast<unsigned long long>(st.jit_versions), static_cast<unsigned long long>(st.jit_entries),
+                  static_cast<unsigned long long>(st.jit_guard_misses), static_cast<unsigned long long>(st.jit_bailouts),
+                  stress ? ", a collection at every safe point" : "");
+    }
+  }
+}
+
+// The memory limit (State::memory_limit) in loops that append: "not enough memory" is raised at the safe point of the same loop
+// edge as in the interpreter (the code tests for it where the interpreter's loop_edge is), or by the same allocation, so the
+// tables are as long, and the locals what they are, when pcall returns. No loop is left for a deopt on the way.
+static void memory_limit_section(bool avail) {
+  static const char* const progs[] = {
+      "local function fill(t) for i = 1, 100000000 do t[i] = i end end\n"
+      "local t = {}\n"
+      "local ok, e = pcall(fill, t)\n"
+      "return ok, e, #t",
+      "local function fill(t, u)\n"
+      "  local n = 0\n"
+      "  while true do\n"
+      "    n = n + 1\n"
+      "    for j = 1, 3 do u[#u + 1] = j * 0.5 end\n"
+      "    t[#t + 1] = n\n"
+      "  end\n"
+      "end\n"
+      "local t, u = {}, {}\n"
+      "local ok, e = pcall(fill, t, u)\n"
+      "return ok, e, #t, #u",
+      "local function fill(t) local i = 0 repeat i = i + 1 t[i * 2] = i t[1] = i until i < 0 end\n"
+      "local t = {0}\n"
+      "local ok, e = pcall(fill, t)\n"
+      "return ok, e, t[1]",
+  };
+  for (const char* code : progs) {
+    State P;
+    P.open_libs();
+    P.memory_limit = 3u << 20;
+    TierOptions off;
+    off.mode = TierOptions::Off;
+    P.enable_tier(off);
+    std::string want = eval(P, code);
+    State S;
+    S.open_libs();
+    S.memory_limit = 3u << 20;
+    jit_on_tables(S);
+    std::string got = eval(S, code);
+    // A count run's code has no safe points and leaves each append to the interpreter, which meets no loop edge there: the limit
+    // is then found by the allocation that passes half as much again (State::check_limit), later than in the interpreter.
+    bool same = (got == want || nfcast::jit::count::enabled()) && want.find("not enough memory") != std::string::npos &&
+                got.find("not enough memory") != std::string::npos;
+    CHECK(same);
+    if (!same) std::printf("  memory limit: got %s, want %s\n", got.c_str(), want.c_str());
+    if (avail && !nfcast::jit::count::enabled()) CHECK(S.stats.jit_compiled >= 1 && S.stats.jit_grows >= 1 && S.stats.jit_bailouts == 0 && S.stats.jit_safepoints >= 1);
+    std::printf("%s  the memory limit in a loop that appends: %s  (grows %llu, safe points %llu, collections %llu)\n", same ? "ok  " : "FAIL",
+                got.c_str(), static_cast<unsigned long long>(S.stats.jit_grows), static_cast<unsigned long long>(S.stats.jit_safepoints),
+                static_cast<unsigned long long>(S.stats.gc_cycles));
   }
 }
 
@@ -1409,28 +1671,32 @@ static std::string gen_table_program(Rng& r) {
   return fill + loop + "return c, a[1], a[2]";
 }
 
-static void generated_table_section(bool avail, bool ext = false) {
+static void generated_table_section(bool avail, bool ext = false, bool stress = false) {
   const int kPrograms = 300;
   Rng r{ext ? 0x5BE0CD19137E2179ULL : 0x3C6EF372FE94F82BULL};
   gen_text = ext;
-  unsigned long long compiled = 0, entries = 0, refused = 0, bailouts = 0;
+  unsigned long long compiled = 0, entries = 0, refused = 0, bailouts = 0, grows = 0, safepoints = 0;
   int fails = 0;
   for (int k = 0; k < kPrograms; ++k) {
     std::string code = gen_table_program(r);
     State P;
     P.open_libs();
+    if (stress) P.gc_stress = true;
     TierOptions off;
     off.mode = TierOptions::Off;
     P.enable_tier(off);
     std::string want = eval(P, code);
     State S;
     S.open_libs();
+    if (stress) S.gc_stress = true;
     jit_on_tables(S);
     std::string got = eval(S, code);
     compiled += S.stats.jit_compiled;
     entries += S.stats.jit_entries;
     refused += S.stats.jit_refused;
     bailouts += S.stats.jit_bailouts;
+    grows += S.stats.jit_grows;
+    safepoints += S.stats.jit_safepoints;
     if (got != want) {
       ++fails;
       std::printf("FAIL generated table program %d:\n%s\n  got %s\n  want %s\n", k, code.c_str(), got.c_str(), want.c_str());
@@ -1439,8 +1705,11 @@ static void generated_table_section(bool avail, bool ext = false) {
   CHECK(fails == 0);
   if (avail) CHECK(compiled >= 1 && entries >= 1);
   gen_text = false;
-  std::printf("%s %d generated table programs%s: %llu loops compiled, %llu takeovers, %llu refused, %llu bailouts%s\n",
-              fails ? "FAIL" : "ok  ", kPrograms, ext ? " with the 3.0 syntax" : "", compiled, entries, refused, bailouts, fails ? " (FAILURES)" : "");
+  if (avail && stress && !nfcast::jit::count::enabled()) CHECK(safepoints >= 1);
+  if (avail && !stress && !std::getenv("NFCAST_GC_STRESS")) CHECK(safepoints == 0);
+  std::printf("%s %d generated table programs%s%s: %llu loops compiled, %llu takeovers, %llu refused, %llu bailouts, %llu stores by the helper, %llu safe points%s\n",
+              fails ? "FAIL" : "ok  ", kPrograms, ext ? " with the 3.0 syntax" : "", stress ? ", a collection at every safe point" : "", compiled,
+              entries, refused, bailouts, grows, safepoints, fails ? " (FAILURES)" : "");
 }
 
 
@@ -2127,6 +2396,10 @@ int main() {
         case REFUSED: CHECK(st.jit_refused >= 1 && st.jit_entries == 0); break;
         case GUARD: CHECK(st.jit_guard_misses >= 1 && st.jit_entries == 0); break;
         case MIXED: CHECK(st.jit_compiled >= 1 && st.jit_entries >= 1 && st.jit_guard_misses >= 1); break;
+        case VERSIONS:
+          if (nfcast::jit::count::enabled()) CHECK(st.jit_versions == 0 && st.jit_guard_misses >= 1);  // (a count run keeps to one version)
+          else CHECK(st.jit_compiled >= 2 && st.jit_versions >= 1 && st.jit_entries >= 2 && st.jit_guard_misses == 0);
+          break;
         case DEOPT: CHECK(st.jit_compiled >= 1 && st.jit_bailouts == 1 && st.jit_guard_misses == 0 && st.jit_refused == 0); break;
         case ANY: break;
       }
@@ -2383,8 +2656,13 @@ int main() {
   // The table cases, and the generated table programs (see table_cases_section and generated_table_section).
   std::printf("-- table elements\n");
   table_cases_section(avail);
+  table_cases_section(avail, true);
+  memory_limit_section(avail);
+  versions_section(avail);
   generated_table_section(avail);
   generated_table_section(avail, true);
+  generated_table_section(avail, false, true);
+  generated_table_section(avail, true, true);
 
   // Generated loops: each must agree with the interpreter, and (on this host) compile without a refusal. The second batch has
   // the bitwise operators and the shifts; the third has floats (gen_float_program); the fourth has integers and floats mixed, float

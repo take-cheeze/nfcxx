@@ -268,8 +268,13 @@ bool str_equal(const String* a, const String* b);
 
 Closure* new_closure(State& S, Proto* p, std::uint32_t nup);
 Cell* new_cell(State& S, const Value& v);
+// Whether a safe point would collect now. The JIT's code asks after each of its allocations, and leaves at the next loop edge to
+// run the safe point when it would (nfcast_jit.cpp, "Safe points").
+inline bool safepoint_due(const State& S) {
+  return S.bytes > S.gc_threshold || S.gc_stress || (S.memory_limit && S.bytes > S.memory_limit);
+}
 inline void safepoint(State& S) {
-  if (S.bytes > S.gc_threshold || S.gc_stress || (S.memory_limit && S.bytes > S.memory_limit)) {
+  if (safepoint_due(S)) {
     S.collect();
     if (S.memory_limit && S.bytes > S.memory_limit) S.out_of_memory();
   }
