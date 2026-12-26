@@ -247,6 +247,28 @@ backend, where the pragmas have no effect, and the message says so. `nfcc` gives
 - `declare variant` before the explicit instantiation of a class; GCC refuses it too.
 - `threadprivate` after the definition of an object whose constant initial value holds its own address (`std::string`); GCC refuses it too.
 
+## What is left
+
+Parts of OpenMP 5.2 and 6.0 that are refused now and that a host could have. The approaches are ideas, not tried.
+
+- `transparent` tasks (6.0, 17.9.6) with another value than `omp_not_impex`: the tasks of one take part in the dependences of the tasks around
+  it. libgomp matches dependences only between the tasks of one parent, so this needs a table of its own, or a parent that waits.
+- `reduction(original(private), ...)` with `nowait` (the threads would have to meet after the loop anyway) and on `loop`.
+- Several `init` clauses on one `depobj`: one `depobj` directive for each.
+- `groupprivate` (6.0, 7.13), and `dyn_groupprivate`: a copy for each contention group. On the host that is a team of `teams`, or the program.
+- `begin declare variant` around conversion functions, virtual functions, constructors and destructors, and explicit specializations of members.
+- `induction` of array sections and elements, of arrays of objects that are more than their bytes, on `loop`, and in C a `declare induction` in
+  a block.
+- `task_iteration` with `num_tasks`, a `grainsize` other than 1, `lastprivate`, `simd`, or over a range. A task of several iterations would need
+  the dependences of all of them.
+- The names of constructs on the clauses that make copies, in a combined directive that stays one here (`target teams distribute private(teams: x)`):
+  `nfcxx_omp_split` could take these apart too.
+- `interop`: GCC 13's `omp.h` has no types for it. `flatten` and `workdistribute`.
+- `num_threads` with a list: a region between that GCC compiled does not take a number off (see above).
+
+Not OpenMP, but found on the way: `tests/rb-compile-path/run.sh pathb-ldrt` fails in all 15 cases. Its sandbox has no `scripts/state-dir.rb`, and its
+`oracle.sh` does not have what `scripts/pathb-ldrt.rb` does for `-static` (`static/libgcc_s.a`).
+
 ## GCC's own tests
 
 The programs of GCC 13.3's `libgomp/testsuite` (`libgomp.c`, `libgomp.c++`, `libgomp.c-c++-common`, the last in both languages: 1064 runs)
