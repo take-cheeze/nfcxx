@@ -1,0 +1,1 @@
+- `tools/axera/linear_gen.py`: the compiled AX650 model of a linear layer (`MatMul` with constant weights, 577 <= k <= 1120 inputs) is generated from the weights and the calibration alone, with no Pulsar2 build as a template; 120 native builds are reproduced record for record and generated layers of unbuilt shapes run on the AX8850 (`docs/notes/axera-linear-templateless.md`).
