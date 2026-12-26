@@ -1270,6 +1270,8 @@ typedef char mrbbc_ary_fields[offsetof(MAry, len) == 0 && offsetof(MAry, items) 
 typedef char mrbbc_kind_of_string[GC_STR == 1 && MRBBC_STR == 4 ? 1 : -1];
 typedef char mrbbc_str_fields[offsetof(MStr, len) == 0 && offsetof(MStr, p) == 2 * sizeof(long) ? 1 : -1];
 /* and the bytes after them in place (emit_chr_at) */
+/* and String#setbyte (emit_str_setbyte) reads cap, clears ascii_len and tests frozen and stack (0x22 of the flags) */
+typedef char mrbbc_str_set_fields[offsetof(MStr, cap) == sizeof(long) && offsetof(MStr, ascii_len) == 4 * sizeof(long) ? 1 : -1];
 typedef char mrbbc_str_bytes[offsetof(MStr, enc) == 3 * sizeof(long) && offsetof(MStr, sub) == 3 * sizeof(long) + 1 ? 1 : -1];
 /* and the doubles of its unboxed Float items (MAry.fd, "Float items of Arrays") right after items */
 typedef char mrbbc_ary_fd_field[offsetof(MAry, fd) == 2 * sizeof(long) + sizeof(MV *) ? 1 : -1];
@@ -14698,7 +14700,7 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     return;
   }
   if (op == MRBBC_OP_MUL) {
-    long n, len, k;
+    long n, len, done;
     MStr *t;
     b = conv_arg(b, MRBBC_INT);
     if (int_of(b) < 0) mrbbc_raise("ArgumentError", "negative argument");
@@ -14706,7 +14708,13 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     len = str_of(a)->len;
     if (n != 0 && len > (long)(((size_t)-1 >> 1) / (size_t)n)) mrbbc_raise("ArgumentError", "argument too big");
     t = new_str_storage(len * n);
-    for (k = 0; k < n; k++) memcpy(t->p + k * len, str_of(a)->p, (size_t)len);
+    if (len == 1) {
+      memset(t->p, str_of(a)->p[0], (size_t)n);
+    } else if (len > 0 && n > 0) {
+      memcpy(t->p, str_of(a)->p, (size_t)len);
+      for (done = len; done < len * n; done += done < len * n - done ? done : len * n - done)
+        memcpy(t->p + done, t->p, (size_t)(done < len * n - done ? done : len * n - done)); /* (doubles what is there) */
+    }
     t->p[len * n] = '\0';
     t->len = len * n;
     t->enc = str_of(a)->enc;

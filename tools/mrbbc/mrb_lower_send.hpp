@@ -1841,7 +1841,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (!done.empty()) c.line("(label " + done + ")");
     if (code == kMJoin) emit_unwind_check(c);
   } else if (row != nullptr) {
+    // String#setbyte inline (emit_str_setbyte), as mrbbc_str_setbyte itself answers it
+    std::string done;
+    if (name == "setbyte" && !g_compact && ary_index_inline()) {
+      done = done_label(c);
+      emit_str_setbyte(c, c.reg(a), c.reg(a), c.reg(a + 1), c.reg(a + 2), done);
+    }
     emit_send_call(c, sh, site, row->call);
+    if (!done.empty()) c.line("(label " + done + ")");
   } else if (unbind_call) {
     emit_send_call(c, sh, site, {"mrbbc_method_unbind", "rr", 0, ' '});
   } else if (bind_call1) {

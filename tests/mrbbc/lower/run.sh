@@ -622,6 +622,15 @@ if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
     echo "FAIL packed elem: reads of a record in place [$got], expected 1 0"
     fail=1
   fi
+  # String#setbyte writes in place (the test of the frozen and static bits, 34), not in a size build
+  setbyte_uses() { "$work/lower" --value=8 --pointer=8 "$@" "$work/setbyte.rite" 2> /dev/null | grep -c '(const unsigned_char 34)'; }
+  printf 'def put(s, i) = s.setbyte(i, 65)\nput("a" + "b", 0)\n' > "$work/setbyte.rb"
+  "$MRBC" -o "$work/setbyte.rite" "$work/setbyte.rb" > /dev/null 2>&1
+  got="$(setbyte_uses) $(setbyte_uses --compact)"
+  if [ "$got" != "1 0" ]; then
+    echo "FAIL setbyte in place: [$got], expected 1 0"
+    fail=1
+  fi
 fi
 
 if "$MRBC" -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&

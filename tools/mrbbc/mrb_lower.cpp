@@ -2355,6 +2355,41 @@ void emit_str_getbyte(Ctx &c, const std::string &dst, const std::string &recv, c
   close_ifs(c, opened);
 }
 
+// dst = recv.setbyte(idx, val) when recv is a String that owns its bytes and is neither frozen nor static, idx an Integer in
+// range and val an Integer of the inline range, then a jump to `done`. What mrbbc_str_setbyte does through check_mutable: the
+// cached answer about the bytes (MStr.ascii_len) goes. The other cases, and every error, are the call's.
+void emit_str_setbyte(Ctx &c, const std::string &dst, const std::string &recv, const std::string &idx, const std::string &val,
+                      const std::string &done) {
+  int opened = 0;
+  const std::string it = ary_ity(), p = open_if_kind(c, recv, kGcStr, kTagStr, opened);
+  const std::string fp = c.fresh(), f = c.fresh(), fm = c.fresh(), thawed = c.fresh();
+  c.line("(let " + fp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kFlagsBeforeObject) + "))");
+  c.line("(let " + f + " unsigned_char (load unsigned_char " + fp + "))");
+  c.line("(let " + fm + " unsigned_char (and unsigned_char " + f + " (const unsigned_char 34)))");  // (frozen, stack)
+  c.line("(let " + thawed + " bool (eq unsigned_char " + fm + " (const unsigned_char 0)))");
+  c.line("(if " + thawed + " (then");
+  ++opened;
+  // (a borrowed String, whose first write copies it, has no capacity)
+  const std::string cp = c.fresh(), cap = c.fresh(), owned = c.fresh();
+  c.line("(let " + cp + " (ptr " + it + ") (offset " + p + " " + num(g_pointer_bytes) + "))");
+  c.line("(let " + cap + " " + it + " (load " + it + " " + cp + "))");
+  c.line("(let " + owned + " bool (ne " + it + " " + cap + " (const " + it + " 0)))");
+  c.line("(if " + owned + " (then");
+  ++opened;
+  const std::string v = open_if_index(c, val, opened);
+  const std::string i = open_if_index(c, idx, opened);
+  const std::string e = open_if_element(c, p, i, false, opened, nullptr, "1"), b = c.fresh(), r = c.fresh(), ap = c.fresh();
+  c.line("(let " + r + " " + it + " (and " + it + " " + v + " (const " + it + " 255)))");
+  c.line("(let " + b + " unsigned_char (iconv unsigned_char " + r + "))");
+  c.line("(let " + ap + " (ptr " + it + ") (offset " + p + " " + num(4 * g_pointer_bytes) + "))");
+  c.line("(store " + it + " " + ap + " (const " + it + " 0))");
+  c.line("(store unsigned_char " + e + " " + b + ")");
+  if (word_layout()) store_small(c, dst, r);
+  else store_int(c, dst, r);
+  c.line("(goto " + done + ")");
+  close_ifs(c, opened);
+}
+
 // The int register of mrbbc_chr_at(recv, idx) (idx empty: 0), or with enc of mrbbc_chr_enc_at: the byte of a String of no
 // program class at an Integer in range, or -1. The in-place tests decide as the runtime's do, so there is no call; a program
 // that is lowered for size (--compact) keeps the call.

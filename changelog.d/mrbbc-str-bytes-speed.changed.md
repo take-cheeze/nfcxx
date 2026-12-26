@@ -1,0 +1,1 @@
+- mrbbc: `String#setbyte` writes in place, `String#*` fills by a byte or by doubling, and `unpack` of a whole string of 4- or 8-byte integers (`"V*"`, `"q<*"`) decodes a word at a time.
