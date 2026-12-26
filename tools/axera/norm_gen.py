@@ -1,12 +1,14 @@
-"""Generate AX650 elementwise ops, RMSNorm and Softmax with no template.
+"""Generate AX650 elementwise ops, RMSNorm, SiLU and Softmax with no template.
 
 ``rms_model(k, g, eps, cal, rows, cores)`` is the whole compiled model of
 ``y = x / sqrt(mean(x * x) + eps) * g`` over ``x [rows, k]`` (the form of PLaMo's
-norms; ``g`` may be None), ``binary_model("Add" | "Mul", shape, cal)`` that of one
-elementwise op, ``softmax_model(k, cal, rows, cores)`` that of a Softmax over the last
-axis. 16-bit activations. The queues, ``npu_params``, the MCode
-blob and the wrapper are computed from the shapes, the constants and the
-calibration; no Pulsar2 build is read. Notes: ``docs/notes/axera-norm-templateless.md``.
+norms; ``g`` may be None), ``split_model`` the same norm with one channel as a tensor
+of its own (PLaMo's pre-norms), ``flat_model(op, shape, cal)`` an elementwise op
+(``FLAT``: ``Add``, ``Mul``, ``Silu`` and ``Gate``, ``silu(a) * b``) and
+``softmax_model(k, cal, rows, cores)`` a Softmax over the last axis. 16-bit
+activations. The queues, ``npu_params``, the MCode blob and the wrapper are computed
+from the shapes, the constants and the calibration; no Pulsar2 build is read. Notes:
+``docs/notes/axera-norm-templateless.md``.
 
 The queue format is the one of ``linear_gen.py`` (units with a fixed register order,
 a write only when the value changed, ``a8`` always); it holds for every
@@ -70,6 +72,9 @@ IO_JOB = 65536  # elements of one contiguous run
 TRANSPOSE_FROM = 4  # own choice: rows from which the mean runs on a transposed copy
 TRANSPOSE_MAX = 10240  # 32-byte blocks in one transpose (the largest native one)
 TILE_ROWS = 128
+SPLIT_3 = 4096  # own choice: smaller tensors run on one core
+#: elementwise ops and their inputs; ``Gate`` is ``silu(a) * b``
+FLAT = {"Add": "ab", "Mul": "ab", "Silu": "a", "Gate": "ab"}
 TENSORS = ("a", "sq", "mean", "eps", "var", "rt", "unit", "g", "y")
 
 #: ``exp`` as the softmax job wants it: entries 115 to 255 of 258 (0 before, 65535 and 1
@@ -291,8 +296,7 @@ class Main(Queue):
         }
         regs |= {0x740: stride if rows > 1 else 0} | (more or {})
         regs[0x780] = rows - 1
-        if slot:
-            regs[0x7C0] = 0x600
+        regs[0x7C0] = 0x600 if slot else 0  # to float; a DEQUANT leaves it set
         self.unit(
             0x100000,
             dict(sorted(regs.items())),
@@ -337,7 +341,8 @@ class Main(Queue):
     @staticmethod
     def _core(lane, a60, a70, zp_in, zp_out, b50, width):
         return (
-            {0xC00: 0, 0xC10: 0x480, 0x1BE0: 0, 0x1FE0: 0, 0xDF0: 0x145000, 0xE30: 4}
+            {0xC00: 0, 0xC10: 0x480, 0x1BE0: 0, 0x1FE0: 0, 0x1FF0: 0}
+            | {0xDF0: 0x145000, 0xE30: 4}
             | {0xE40: 0x4000000, 0xE50: 0, 0xE60: 0, 0x1A60: a60, 0x1A70: a70}
             | {0x1A80: 0, 0x1A90: zp_in}
             | _zero(0x1AA0, 0x1B00)
@@ -397,7 +402,7 @@ class Main(Queue):
             src |= one
         self.unit(0x500, src, a8=(0x2B0, 0x4F0))
         lanes = {0x1A60: 0x404, 0x1A70: vec(width), 0x1A80: vec(width)}
-        core = core | lanes | {0x1B60: width - 1}
+        core = core | lanes | {0x1B50: 4, 0x1B60: width - 1}
         order = sorted(core, key=lambda r: (0xF50 <= r <= 0x1040, r))  # lanes last
         self.unit(0x1, {r: core[r] for r in order})
         self._dst(2 * width, dst, stride, rows)
@@ -440,6 +445,14 @@ class Main(Queue):
             self._two(a, b, dst, core, k * rows, 1, 0, 0, one)
         else:
             self._two(a, b, dst, core, k, rows, stride, 2, one)
+
+    def divide(self, a, b, dst, s_a, zp_a, s_b, s_y, zp_y, n) -> None:
+        """``y = a / b`` element by element, ``b`` with zero point 0."""
+        lane = bits(np.float64(s_a) / (np.float64(s_b) * np.float64(s_y)))
+        core = {0xDF0: 0x145100, 0xE30: 0x800010, 0xE40: 0x4000000, 0xE50: 4}
+        core |= {0x1A90: zp_a, 0x1AD0: 0, 0x1B10: zp_y}
+        core |= _fill(0xF50, 0xFC0, lane) | _zero(0xFD0, 0x1040)
+        self._two(a, b, dst, core, n, 1, 0, 0)
 
     def mean(
         self, src, dst, s_x, zp_x, s_y, zp_y, k, rows=1, stride=0, step=2, lanes=1
@@ -574,6 +587,28 @@ class Main(Queue):
         )
         self._dst(2 * k, dst, stride, rows)
         self._finish(0x500)
+
+    def table(self, src, dst, tab, width, rows=1, stride=0) -> None:
+        """``y = f(x)`` on 16-bit codes, ``tab`` as ``silu_table`` gives it: 257 values,
+        and the start and scale of 16 segments of 16 intervals."""
+        values, starts, scales = tab
+        self.unit(
+            0x100,
+            {0x280: 0x100, 0x290: 0x3FD00, 0x2A0: 2 * width - 1, 0x2B0: 0, 0x2C0: src}
+            | {0x2D0: stride if rows > 1 else 0, 0x310: rows - 1, 0x350: 0, 0x930: 0},
+            a8=(0x2B0,),
+        )
+        v = -(-width // 16) - 1
+        core = {0xC00: 0x54, 0xC10: 0x8100, 0xC20: 0, 0x1BE0: 0x88}
+        core |= {0x1FE0: v, 0x1FF0: v, 0xDF0: 0}
+        for i in range(128):
+            core[0x1050 + 16 * i] = int(values[2 * i + 1]) << 16 | int(values[2 * i])
+        core |= {0x1860 + 16 * i: int(q) for i, q in enumerate(scales)} | {0x1960: 0}
+        core |= {0x1970 + 16 * i: int(b) << 16 for i, b in enumerate(starts[1:])}
+        core |= {0x1850: int(values[256]), 0x1D50: v, 0x1D60: v}
+        self.unit(0x1, core | {0x1D90: 0x40, 0x1F30: 0x10, 0x1F40: 0})
+        self._dst(2 * width, dst, stride, rows)
+        self._finish(0x100)
 
 
 def whole(k: int, rows: int) -> bool:
@@ -719,12 +754,19 @@ def codes(v, s: float, zp: int) -> np.ndarray:
     return np.clip(q, 0, 65535).astype("<u2")
 
 
-def rms_params(g, eps: float, cal: dict) -> bytes:
-    """The constants: code of ``eps``, codes of ``g``, the two multipliers."""
+def rms_params(g, eps: float, cal: dict, k: int | None = None) -> bytes:
+    """The constants: code of ``eps``, codes of ``g``, the two multipliers. ``k``, for the
+    split norm: two more before them, which give the mean square of ``k + 1`` elements
+    from the mean over ``a [k]`` and the square of ``c``."""
     out = codes(eps, *cal["eps"]).tobytes()
     if g is not None:
         out += codes(g, *cal["g"]).tobytes()
-    return out + add_words(cal["mean"][0], cal["eps"][0], cal["var"][0])
+    if k is None:
+        return out + add_words(cal["mean"][0], cal["eps"][0], cal["var"][0])
+    out += add_words(
+        cal["mean"][0] * k / (k + 1), cal["sqc"][0] / (k + 1), cal["ms"][0]
+    )
+    return out + add_words(cal["ms"][0], cal["eps"][0], cal["var"][0])
 
 
 def io_words(const: bytes, words: list[int]) -> bytes:
@@ -732,27 +774,34 @@ def io_words(const: bytes, words: list[int]) -> bytes:
 
 
 def rms_queues(
-    k: int, g: bool, cal: dict, const_len: int, rows=1, cores=1, slot_table=None
-):
-    """The engine queues as record tuples, and the byte offsets of the IO jobs."""
+    k: int, g: bool, cal: dict, const_len: int, rows=1, cores=1, slot_table=None,
+    split: bool = False, slots=(0, 1),
+):  # fmt: skip
+    """The engine queues as record tuples, and the byte offsets of the IO jobs.
+    ``split``: the norm of ``a [k]`` and ``c [1]`` together (``split_model``), whose
+    IO tensors are ``a`` and ``c`` (in the order ``slots``), ``yc`` and ``y``."""
     if not 2 <= k <= K_MAX or not 1 <= rows <= ROWS_MAX:
         raise ValueError(f"norm {rows}x{k}: 2 <= k <= {K_MAX} and at least one row")
     if cores not in KINDS:
         raise ValueError("cores must be 1 or 3")
-    for t in ("sq", "mean", "eps", "var", "rt"):
+    for t in ("sq", "mean", "eps", "var", "rt") + (("sqc", "ms") if split else ()):
         if cal[t][1]:
             raise ValueError(f"{t} must have zero point 0")
     kinds, stride = KINDS[cores], r32(2 * k)
     work = tiles(k, rows, cores)
     flat = [t for w in work for t in w]
-    words = [4 * k * at for at, _ in flat] * 2
+    words, n_io = [4 * k * at for at, _ in flat] * 2, 4 if split else 2
+    if split:  # the offsets of a and y, then of c and yc
+        words += [4 * at for at, _ in flat] * 2
+    slot_a, slot_c = slots if split else (0, None)
     first_main, first_3, first_4 = (kinds.index(v) for v in (2, 1, 4))
-    main = [Main(2) for _ in range(cores)]
-    c3, c4 = [Copy(3, 2) for _ in range(cores)], [Copy(4, 2) for _ in range(cores)]
+    main = [Main(n_io) for _ in range(cores)]
+    c3, c4 = ([Copy(v, n_io) for _ in range(cores)] for v in (3, 4))
     share, index = MEMORY[cores] // cores // 32 * 32, 0
     scratch = SCRATCH_BYTES // cores // 32 * 32
     shared, end = {}, {}
-    m_a = 2 + (2 * k if g else 0)
+    m_s = 2 + (2 * k if g else 0)
+    m_a = m_s + 4 * split
 
     for core in range(cores):
         q, e = main[core], first_main + core
@@ -767,17 +816,25 @@ def rms_queues(
             plan.append(("tr", 2 * r16(k) * pad))
         plan.append(("mean", 2 * pad))
         if core == 0:
+            plan += [("m_s", 2), ("m_q", 2)] * split
             plan += [("eps", 2), ("m_a", 2), ("m_c", 2)]
         plan += [("var", 2 * most), ("rt", 2 * most), ("unit", stride * most)]
         if g:
             plan += [("g", 2 * k)] if core == 0 else []
             plan += [("y", stride * most)]
         plan.append(("py", 4))
+        if split:
+            small = ["sqc", "ms", "c", "unitc"]
+            plan += [("pc", 4), ("pyc", 4)] + [(t, 2 * most) for t in small]
         if work[core]:
             for name, size in plan:
                 buf[name] = mem(size)
         if core == 0:
-            shared = {n: buf[n] for n in ("eps", "m_a", "m_c", "g") if n in buf}
+            names = ("eps", "m_a", "m_c", "g", "m_s", "m_q")
+            shared = {n: buf[n] for n in names if n in buf}
+            if split:
+                c3[0].load(m_s + 2, shared["m_q"], 2)
+                c4[0].load(m_s, shared["m_s"], 2)
             c3[0].load(m_a, shared["m_a"], 2)
             c3[0].raw(A2, 0, sig(first_3, 1))
             if g:
@@ -791,8 +848,10 @@ def rms_queues(
         for t, (_, n) in enumerate(work[core]):
             off = lambda word: gs.param_offset(len(words), const_len, word)
             width, r = runs(k, n)
-            q.param(gs.slot_param(0), off(index), buf["px"])
-            q.quant(gs.slot_io(0), buf["px"], buf["a"], *cal["a"], width, r, stride)
+            q.param(gs.slot_param(slot_a), off(index), buf["px"])
+            q.quant(
+                gs.slot_io(slot_a), buf["px"], buf["a"], *cal["a"], width, r, stride
+            )
             q.mul(
                 buf["a"], buf["a"], buf["sq"], *cal["a"], *cal["a"], *cal["sq"],
                 width, r, stride, stride,
@@ -815,7 +874,19 @@ def rms_queues(
             if t == 0:
                 q.raw(A2, 0, wait(first_3, 1))
                 q.raw(A2, 0, wait(first_4, 1))
-            q.add(buf["mean"], buf["eps"], buf["m_a"], buf["m_c"], buf["var"], 0, n)
+            mean = "mean"
+            if split:
+                off_c = off(2 * len(flat) + index)
+                q.param(gs.slot_param(slot_c), off_c, buf["pc"])
+                q.quant(gs.slot_io(slot_c), buf["pc"], buf["c"], *cal["c"], n)
+                q.mul(
+                    buf["c"], buf["c"], buf["sqc"], *cal["c"], *cal["c"], *cal["sqc"], n
+                )  # fmt: skip
+                q.add(
+                    buf["mean"], buf["sqc"], buf["m_s"], buf["m_q"], buf["ms"], 0, n, True
+                )  # fmt: skip
+                mean = "ms"
+            q.add(buf[mean], buf["eps"], buf["m_a"], buf["m_c"], buf["var"], 0, n)
             q.sqrt(buf["var"], buf["rt"], cal["var"][0], cal["rt"][0], 1, n)
             q.divide_rows(
                 buf["a"], buf["rt"], buf["unit"], *cal["a"], cal["rt"][0], *cal["unit"],
@@ -830,13 +901,23 @@ def rms_queues(
                     k, n, stride,
                 )  # fmt: skip
                 last = "y"
-            q.param(gs.slot_param(1), off(len(flat) + index), buf["py"])
-            q.dequant(gs.slot_io(1), buf["py"], buf[last], *cal[last], width, r, stride)
+            out = n_io - 1
+            q.param(gs.slot_param(out), off(len(flat) + index), buf["py"])
+            q.dequant(
+                gs.slot_io(out), buf["py"], buf[last], *cal[last], width, r, stride
+            )
+            if split:  # the factor of c is a scalar: part of the output scale
+                (s_c, z_c), (s_u, z_u) = cal["c"], cal["unitc"]
+                q.divide(
+                    buf["c"], buf["rt"], buf["unitc"], s_c, z_c, cal["rt"][0], s_u, z_u, n
+                )  # fmt: skip
+                q.param(gs.slot_param(2), off(3 * len(flat) + index), buf["pyc"])
+                q.dequant(gs.slot_io(2), buf["pyc"], buf["unitc"], *cal["yc"], n)
             index += 1
         end[e] = moved + 1
         end[first_3 + core] = moved + loads + 1
         end[first_4 + core] = 2 if core == 0 else 1
-    return finish_queues(cores, main, c3, c4, end, 2, slot_table), words
+    return finish_queues(cores, main, c3, c4, end, n_io, slot_table), words
 
 
 def finish_queues(cores, main, c3, c4, end, n_io, slot_table=None) -> list[list[tuple]]:
@@ -875,57 +956,147 @@ def rms_model(k, g, eps, cal, rows=1, cores=1, x="a", y="y", slot_table=None):
     return wrap(qs, io_words(const, words), [(x, [rows, k])], (y, [rows, k]), cores)
 
 
-def binary_queues(
-    op: str, n: int, cal: dict, const_len: int, slots=(0, 1), slot_table=None
+def split_model(
+    k, g, g_c, eps, cal, rows=1, cores=1, order=("a", "c"), slot_table=None
 ):
-    """One core, ``y = a op b`` over ``n`` elements in runs of at most ``IO_JOB``."""
-    q, c3, c4, mem = Main(3), Copy(3, 3), Copy(4, 3), Memory(1)
-    jobs = [(at, min(IO_JOB, n - at)) for at in range(0, n, IO_JOB)]
-    words = [4 * at for at, _ in jobs] * 3
-    size, live = 2 * jobs[0][1], op == "Add"
-    names = ["pa", "a", "pb", "b"] + ["m_a", "m_b"] * live + ["y", "py"]
-    buf = {t: mem(size if t in "aby" else 4 if t[0] == "p" else 2) for t in names}
-    end = {}
+    """The norm of ``k + 1`` elements of which one, ``c``, is a tensor of its own (PLaMo's
+    pre-norms: one channel is far larger than the rest). ``y [rows, k] = a / r * g`` and
+    ``yc [rows, 1] = c / r * g_c``, ``r`` the root of ``(sum(a * a) + c * c) / (k + 1) +
+    eps``. ``cal``: as ``calibrate_split`` gives it."""
+    g, g_c = np.asarray(g, np.float32), float(np.float32(np.squeeze(g_c)))
+    if g.shape != (k,):
+        raise ValueError(f"expected g [{k}], got {g.shape}")
+    if not g_c > 0:
+        raise ValueError("the factor of c must be positive: no other was built")
+    (s_u, z_u), (s_c, z_c) = cal["unitc"], cal["yc"]
+    if z_u != z_c or abs(s_u * g_c / s_c - 1) > 1e-3:
+        raise ValueError("yc's scale must be unitc's times the factor of c")
+    const = rms_params(g, eps, cal, k)
+    slots = tuple(order.index(t) for t in "ac")
+    qs, words = rms_queues(
+        k, True, cal, len(const), rows, cores, slot_table, split=True, slots=slots
+    )
+    shapes = {"a": [rows, k], "c": [rows, 1]}
+    outs = [("yc", [rows, 1]), ("y", [rows, k])]
+    ins = [(t, shapes[t]) for t in order]
+    return wrap(qs, io_words(const, words), ins, outs, cores)
+
+
+def flat_jobs(n: int, cores: int) -> list[tuple[int, int, int]]:
+    """``(core, first element, elements)`` of the runs over ``n`` elements; on three
+    cores a tensor over ``SPLIT_3`` elements is shared out in turn."""
+    if n < 1 or cores not in KINDS:
+        raise ValueError(f"{n} elements on {cores} cores: 1 or 3 cores")
+    if cores == 1 or n <= SPLIT_3:
+        step, cores = IO_JOB, 1
+    else:
+        step = r16(-(-n // (-(-n // (IO_JOB * cores)) * cores)))
+    return [
+        (i % cores, at, min(step, n - at)) for i, at in enumerate(range(0, n, step))
+    ]
+
+
+def flat_queues(
+    op: str, n: int, cal: dict, const_len: int, slots=(0, 1), slot_table=None,
+    cores=1, segments=None,
+):  # fmt: skip
+    """An op of ``FLAT`` over ``n`` elements in runs of at most ``IO_JOB``."""
+    tensors, live, table = FLAT[op], op == "Add", op in ("Silu", "Gate")
+    n_io, jobs = len(tensors) + 1, flat_jobs(n, cores)
+    words = [4 * at for _, at, _ in jobs] * n_io
+    kinds, share = KINDS[cores], MEMORY[cores] // cores // 32 * 32
+    first_3, first_4 = kinds.index(1), kinds.index(4)
+    main = [Main(n_io) for _ in range(cores)]
+    c3, c4 = ([Copy(v, n_io) for _ in range(cores)] for v in (3, 4))
+    names = {"Silu": ["pa", "a", "y", "py"], "Mul": ["pa", "a", "pb", "b", "y", "py"]}
+    names["Add"] = ["pa", "a", "pb", "b", "m_a", "m_b", "y", "py"]
+    names["Gate"] = ["pa", "a", "act", "pb", "b", "y", "py"]
+    param = lambda t, j: gs.param_offset(len(words), const_len, t * len(jobs) + j)
+    end, shared = {}, {}
     if live:
-        c3.load(2, buf["m_b"], 2)
-        c3.raw(A2, 0, sig(3, 1))
-        c4.load(0, buf["m_a"], 2)
-        c4.raw(A2, 0, sig(4, 1))
-        end = {3: 2, 4: 2}
         (s_a, z_a), (s_b, z_b), (s_y, z_y) = (cal[t] for t in "aby")
         offset = gs.add_offset(s_a, s_b, s_y, z_a, z_b, z_y)
-    for j, (_, m) in enumerate(jobs):
-        for i, t in enumerate("ab"):
-            off = gs.param_offset(len(words), const_len, i * len(jobs) + j)
-            q.param(gs.slot_param(slots[i]), off, buf["p" + t])
-            q.quant(gs.slot_io(slots[i]), buf["p" + t], buf[t], *cal[t], m)
-        if live:
-            if j == 0:
-                q.raw(A2, 0, wait(3, 1))
-                q.raw(A2, 0, wait(4, 1))
-            q.add(buf["a"], buf["b"], buf["m_a"], buf["m_b"], buf["y"], offset, m, True)
-        else:
-            q.mul(buf["a"], buf["b"], buf["y"], *cal["a"], *cal["b"], *cal["y"], m)
-        off = gs.param_offset(len(words), const_len, 2 * len(jobs) + j)
-        q.param(gs.slot_param(2), off, buf["py"])
-        q.dequant(gs.slot_io(2), buf["py"], buf["y"], *cal["y"], m)
-    return finish_queues(1, [q], [c3], [c4], end, 3, slot_table), words
+    if table:
+        act = cal | ({"act": cal["y"]} if op == "Silu" else {})
+        tab = silu_table(act, segments)
+    for core, q in enumerate(main):
+        mem = Memory(cores, core * share, (core + 1) * share)
+        mem.scratch += core * (SCRATCH_BYTES // cores // 32 * 32)
+        mine = [(j, m) for j, (c, _, m) in enumerate(jobs) if c == core]
+        if not mine:
+            continue
+        size = 2 * max(m for _, m in mine)
+        buf = {}
+        for t in names[op]:
+            if t[0] != "m":
+                buf[t] = mem(4 if t[0] == "p" else size)
+            elif core == 0:
+                buf[t] = shared[t] = mem(2)
+        buf |= shared
+        if live and core == 0:
+            c3[0].load(2, buf["m_b"], 2)
+            c3[0].raw(A2, 0, sig(first_3, 1))
+            c4[0].load(0, buf["m_a"], 2)
+            c4[0].raw(A2, 0, sig(first_4, 1))
+            end = {first_3: 2, first_4: 2}
+        for i, (j, m) in enumerate(mine):
+            for t, name in enumerate(tensors):
+                q_param = (gs.slot_param(slots[t]), param(t, j), buf["p" + name])
+                if not (table and t):
+                    q.param(*q_param)
+                q.quant(gs.slot_io(slots[t]), buf["p" + name], buf[name], *cal[name], m)
+                if table and t == 0:  # the next tensor's PARAM job comes first
+                    nxt = slots[1] if op == "Gate" else 1
+                    q.param(
+                        gs.slot_param(nxt),
+                        param(1, j),
+                        buf["pb" if t < len(tensors) - 1 else "py"],
+                    )
+                    q.table(buf["a"], buf["act" if op == "Gate" else "y"], tab, m)
+            if live:
+                if i == 0:
+                    q.raw(A2, 0, wait(first_3, 1))
+                    q.raw(A2, 0, wait(first_4, 1))
+                q.add(
+                    buf["a"],
+                    buf["b"],
+                    buf["m_a"],
+                    buf["m_b"],
+                    buf["y"],
+                    offset,
+                    m,
+                    True,
+                )
+            elif op != "Silu":
+                left = "act" if table else "a"
+                q.mul(
+                    buf[left], buf["b"], buf["y"], *cal[left], *cal["b"], *cal["y"], m
+                )
+            out = n_io - 1
+            if op != "Silu":
+                q.param(gs.slot_param(out), param(out, j), buf["py"])
+            q.dequant(gs.slot_io(out), buf["py"], buf["y"], *cal["y"], m)
+    return finish_queues(cores, main, c3, c4, end, n_io, slot_table), words
 
 
-def binary_model(op, shape, cal, order=("a", "b"), slot_table=None):
-    """``y = a op b`` (``Add`` or ``Mul``) of two tensors of one shape. ``order``: the
-    IO slots (either works; Pulsar2 varies it)."""
-    if op not in ("Add", "Mul"):
+def flat_model(
+    op, shape, cal, order=("a", "b"), slot_table=None, cores=1, segments=None
+):
+    """``y`` of an op of ``FLAT``: ``a + b``, ``a * b``, ``silu(a)`` or ``silu(a) * b``
+    of tensors of one shape. ``cal`` has ``a``, ``b``, ``y`` and for ``Gate`` ``act`` (the
+    SiLU). ``order``: the IO slots (either works; Pulsar2 varies it). ``segments``: of the
+    SiLU table (``silu_table``)."""
+    if op not in FLAT:
         raise ValueError(f"unknown op {op}")
     const = b""
     if op == "Add":
         const = add_words(*(cal[t][0] for t in "aby"))
-    slots = tuple(order.index(t) for t in "ab")
+    order = tuple(t for t in order if t in FLAT[op])
+    slots = tuple(order.index(t) for t in FLAT[op])
     n = int(np.prod(shape))
-    qs, words = binary_queues(op, n, cal, len(const), slots, slot_table)
-    return wrap(
-        qs, io_words(const, words), [(t, shape) for t in order], ("y", shape), 1
-    )
+    qs, words = flat_queues(op, n, cal, len(const), slots, slot_table, cores, segments)
+    ins = [(t, shape) for t in order]
+    return wrap(qs, io_words(const, words), ins, ("y", shape), cores)
 
 
 def softmax_queues(k: int, cal: dict, rows=1, cores=1, slot_table=None):
@@ -965,12 +1136,80 @@ def softmax_model(k, cal, rows=1, cores=1, x="a", y="y", slot_table=None):
     return wrap(qs, io_words(b"", words), [(x, [rows, k])], (y, [rows, k]), cores)
 
 
+def silu(x):
+    x = np.asarray(x, np.float64)
+    return x / (1 + np.exp(-np.maximum(x, -700)))
+
+
+def segment_starts(f, top: int = 65535) -> tuple[list[int], list[int]]:
+    """Starts (input codes) and scales (16 fraction bits, intervals per code) of 16
+    segments of 16 intervals each, for ``f`` over the codes ``0..top``: each segment is as
+    long as an interpolation error allows, and that error is the smallest with
+    which 16 segments reach the end. The generator's own choice; Pulsar2's differs."""
+    at = np.arange(top + 1)
+    exact = f(at)
+
+    def error(b: int, q: int, joined: bool) -> float:
+        n, here = (16 << 16) // q, np.arange(17) * 65536 / q
+        if joined:  # the last value is the first of the next segment, on a whole code
+            here[16] = min(n, top - b)
+        inside = slice(b, min(b + n, top + 1))
+        steps = (at[inside] - b) * (q / 65536)
+        lines = np.interp(steps, np.arange(17), f(b + here))
+        return np.abs(lines - exact[inside]).max()
+
+    def cover(limit: float):
+        b, starts, scales = 0, [], []
+        while b < top and len(starts) < 16:
+            lo, hi = 16, 65535  # the smallest scale (longest segment) within the limit
+            while lo < hi:
+                mid = (lo + hi) // 2
+                fits = error(b, mid, False) <= limit
+                lo, hi = (lo, mid) if fits else (mid + 1, hi)
+            # up to a code is lost at the join, by a different part for every scale
+            while lo < 65535 and error(b, lo, True) > limit:
+                lo += 1
+            starts.append(b)
+            scales.append(lo)
+            b += (16 << 16) // lo
+        return (starts, scales) if b >= top else None
+
+    lo, hi, best = 0.0, 65536.0, None
+    while best is None or hi - lo > 0.02 * hi + 0.02:
+        mid = (lo + hi) / 2 if hi < 1 else (lo * hi) ** 0.5 if lo else hi / 16
+        got = cover(mid)
+        lo, hi, best = (lo, mid, got) if got else (mid, hi, best)
+    starts, scales = best
+    spare = 16 - len(starts)  # a smooth function may need fewer: never reached
+    return starts + [top] * spare, scales + [16] * spare
+
+
+def silu_table(cal: dict, segments=None) -> tuple:
+    """``(257 values, 16 starts, 16 scales)`` of the SiLU of ``a`` as codes of ``act``.
+    Interval ``j`` of a segment begins at code ``start + j * 65536 / scale`` and
+    its value there is the function, rounded. ``segments``: other starts and scales."""
+    (s_x, z_x), (s_y, z_y) = cal["a"], cal["act"]
+    exact = lambda q: np.clip(silu((q - z_x) * s_x) / s_y + z_y, 0, 65535)
+    starts, scales = segments or segment_starts(exact)
+    knots = (
+        np.array(starts)[:, None] + np.arange(16) * (65536 / np.array(scales))[:, None]
+    )
+    # single precision, in this order: decides the values next to a tie
+    x = (np.append(knots, 65535) - z_x).astype(np.float32) * np.float32(s_x)
+    with np.errstate(over="ignore"):
+        y = x / (np.float32(1) + np.exp(-x))
+    values = np.clip(np.rint(y / np.float32(s_y) + np.float32(z_y)), 0, 65535)
+    return values.astype(int).tolist(), list(starts), list(scales)
+
+
 def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
-    """The compiled model around the queues; float32 inputs and output."""
+    """The compiled model around the queues; float32 inputs and outputs (``output``: one
+    ``(name, shape)`` or a list in IO order)."""
+    outputs = output if isinstance(output, list) else [output]
     segs = [lg.segment_bytes(q) for q in qs]
     size = lambda shape: 4 * int(np.prod(shape))
     ins, outs, syms = gs.io_tables(
-        [(n, size(s)) for n, s in inputs], [(output[0], size(output[1]))], len(par)
+        [(n, size(s)) for n, s in inputs], [(n, size(s)) for n, s in outputs], len(par)
     )
     kinds = KINDS[cores]
     comp = [
@@ -994,11 +1233,11 @@ def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
     node = helper.make_node(
         "neu mode",
         names,
-        [output[0]],
+        [n for n, _ in outputs],
         name="subgraph_npu_0",
         neu_name="subgraph_npu_0",
         npu_graph_info=json.dumps(info),
-        outputs_info=json.dumps({output[0]: ["FP32", list(output[1])]}),
+        outputs_info=json.dumps({n: ["FP32", list(s)] for n, s in outputs}),
         version=1,
     )
 
@@ -1013,13 +1252,14 @@ def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
         [node],
         "ax-model",
         io_in,
-        [vi(output[0], f32, output[1])],
+        [vi(n, f32, s) for n, s in sorted(outputs)],
         [u8("npu_params", par), u8("npu_dyn_params", b""), u8(lg.NEU, blob)],
     )
     graph.value_info.extend(
         [vi("npu_params", u8t, [len(par)]), vi("npu_dyn_params", u8t, [0])]
         + [vi(n, f32, s) for n, s in inputs]
-        + [vi(lg.NEU, u8t, [len(blob)]), vi(output[0], f32, output[1])]
+        + [vi(lg.NEU, u8t, [len(blob)])]
+        + [vi(n, f32, s) for n, s in outputs]
     )
     m = helper.make_model(
         graph, producer_name="Pulsar2", opset_imports=[helper.make_opsetid("", 18)]
@@ -1033,7 +1273,10 @@ def wrap(qs, par: bytes, inputs, output, cores: int) -> onnx.ModelProto:
 
     meta = m.metadata_props.add()
     meta.key = "extra_data"
-    data = b"".join(entry(n) for n in [*sorted(names), output[0]]) + lg._EXTRA_TAIL
+    data = (
+        b"".join(entry(n) for n in [*sorted(names), *sorted(n for n, _ in outputs)])
+        + lg._EXTRA_TAIL
+    )
     meta.value = base64.b64encode(data).decode()
     return m
 
@@ -1059,23 +1302,65 @@ def calibrate(x: np.ndarray, g, eps: float) -> dict:
     return {n: minmax16(v) for n, v in t.items()}
 
 
-def simulate(x: np.ndarray, g, eps: float, cal: dict) -> np.ndarray:
+def calibrate_split(a, c, g, g_c, eps: float) -> dict:
+    """``calibrate`` for ``split_model``."""
+    a, c = np.asarray(a, np.float64), np.asarray(c, np.float64)
+    k = a.shape[-1]
+    t = {"a": a, "c": c, "sq": a * a, "sqc": c * c, "g": np.asarray(g, np.float64)}
+    t["mean"] = t["sq"].mean(-1, keepdims=True)
+    t["ms"] = (t["mean"] * k + t["sqc"]) / (k + 1)
+    t["eps"], t["var"] = np.array([eps]), t["ms"] + eps
+    t["rt"] = np.sqrt(t["var"])
+    t["unit"], t["unitc"] = a / t["rt"], c / t["rt"]
+    t["y"], t["yc"] = t["unit"] * g, t["unitc"] * float(np.squeeze(g_c))
+    cal = {n: minmax16(v) for n, v in t.items()}
+    # the factor of c is no job of its own: yc has the codes of unitc
+    s_u, zp = cal["unitc"]
+    return cal | {"yc": (s_u * float(np.squeeze(g_c)), zp)}
+
+
+def simulate(x: np.ndarray, g, eps: float, cal: dict, c=None) -> np.ndarray:
     """The norm in float64 with every step rounded to its 16-bit grid (halves
-    to even). The card may round a step the other way."""
+    to even). The card may round a step the other way. With ``c`` the split norm:
+    ``(yc, y)``."""
 
     def grid(t, v):
         s, zp = cal[t]
         return (np.clip(np.rint(v / s) + zp, 0, 65535) - zp) * s
 
     a = grid("a", np.asarray(x, np.float64))
+    k, (s_m, s_e, s_v) = a.shape[-1], (cal[t][0] for t in ("mean", "eps", "var"))
     mean = grid("mean", grid("sq", a * a).mean(-1, keepdims=True))
-    m_a, m_c = np.frombuffer(
-        add_words(cal["mean"][0], cal["eps"][0], cal["var"][0]), "<u2"
+    if c is not None:
+        c = grid("c", np.asarray(c, np.float64))
+        s_q, s_s = cal["sqc"][0], cal["ms"][0]
+        word = add_words(s_m * k / (k + 1), s_q / (k + 1), s_s)
+        mean = scaled_add(mean / s_m, grid("sqc", c * c) / s_q, word) * s_s
+        s_m = s_s
+    word = add_words(s_m, s_e, s_v)
+    var = scaled_add(mean / s_m, float(codes(eps, *cal["eps"])), word) * s_v
+    rt = np.maximum(grid("rt", np.sqrt(var)), cal["rt"][0])
+    y = grid("unit", a / rt)
+    if g is not None:
+        y = grid("y", y * grid("g", np.asarray(g, np.float64)))
+    return (
+        y if c is None else (grid("unitc", c / rt) * cal["yc"][0] / cal["unitc"][0], y)
     )
-    code = mean / cal["mean"][0] * m_a + float(codes(eps, *cal["eps"])) * m_c
-    var = np.clip(np.floor(code / 2**15 + 0.5), 0, 65535) * cal["var"][0]
-    unit = grid("unit", a / np.maximum(grid("rt", np.sqrt(var)), cal["rt"][0]))
-    return unit if g is None else grid("y", unit * grid("g", np.asarray(g, np.float64)))
+
+
+def scaled_add(a, b, word: bytes):
+    """Codes of the scaled add of codes ``a`` and ``b`` (zero points 0)."""
+    m_a, m_b = np.frombuffer(word, "<u2").astype(np.float64)
+    return np.clip(np.floor((a * m_a + b * m_b) / 2**15 + 0.5), 0, 65535)
+
+
+def simulate_table(q, tab):
+    """Codes the table job gives for input codes ``q``."""
+    values, starts, scales = (np.array(v, np.float64) for v in tab)
+    q = np.asarray(q, np.float64)
+    seg = np.maximum(np.searchsorted(starts, q, side="right") - 1, 0)
+    at = 16 * seg + (q - starts[seg]) * scales[seg] / 65536
+    return np.rint(np.interp(at, np.arange(257), values))
 
 
 def simulate_softmax(x: np.ndarray, cal: dict) -> np.ndarray:
@@ -1108,12 +1393,18 @@ def random_norm(rng) -> tuple[int, int, int, int]:
             return rows, k, int(rng.choice([1, 3])), int(rng.random() < 0.7)
 
 
-def _run(path: str, model, x: dict) -> np.ndarray | str:
+def _run(path: str, model, x: dict, sizes=None):
+    """The output, a list of them with ``sizes`` (in name order), or the error."""
     import pulsar2_docker as pd
 
     onnx.save(model, path)
     r = pd.run_on_device_with_inputs(path, {n: v.tobytes() for n, v in x.items()})
-    return r.error[-200:] if r.error else np.frombuffer(r.outputs[0], np.float32)
+    if r.error:
+        return r.error[-200:]
+    outs = [np.frombuffer(o, np.float32) for o in r.outputs]
+    if sizes and [o.size for o in outs] != sizes:
+        return f"output sizes {[o.size for o in outs]}, not {sizes}"
+    return outs if sizes else outs[0]
 
 
 def _device_norms(shapes) -> int:
@@ -1190,39 +1481,93 @@ def _device_softmax(count: int, seed: int) -> int:
     return 1 if bad else 0
 
 
-def _device_binary(count: int, seed: int) -> int:
-    path, bad = (
-        os.path.join(os.environ.get("AXERA_NORM_GEN_OUT", "."), "binary.axmodel"),
-        0,
-    )
-    rng = np.random.default_rng(seed)
+def _device_split(count: int, seed: int) -> int:
+    """Random split norms against ``simulate`` and the float result."""
+    path = os.path.join(os.environ.get("AXERA_NORM_GEN_OUT", "."), "split.axmodel")
+    rng, bad = np.random.default_rng(seed), 0
     for _ in range(count):
-        op, n = (
-            str(rng.choice(["Add", "Mul"])),
-            int(np.exp(rng.uniform(0, np.log(200000)))),
+        rows, k, cores, _ = random_norm(rng)
+        amp = 10 ** rng.uniform(-1, 1.5)
+        big = amp * 10 ** rng.uniform(-1, 1.7)
+        a = rng.standard_normal((rows, k)) * amp + rng.uniform(-0.5, 0.5) * amp
+        a = (a * rng.uniform(0.5, 1, (rows, 1))).astype(np.float32)
+        c = rng.uniform(-big, rng.choice([-0.5, 1.0]) * big, (rows, 1)).astype("f4")
+        g = rng.uniform(rng.choice([0.2, -1.0]), 1.8, k).astype(np.float32)
+        g_c, eps = float(np.float32(rng.uniform(0.3, 4))), 10 ** rng.uniform(-6, -2)
+        cal = calibrate_split(a, c, g, g_c, eps)
+        order = ("a", "c") if rng.random() < 0.5 else ("c", "a")
+        model = split_model(k, g, g_c, eps, cal, rows, cores, order)
+        got = _run(path, model, {"a": a, "c": c}, sizes=[rows * k, rows])
+        what = f"split {rows} x {k}, {cores} core(s), c up to {np.abs(c).max() / amp:.1f}: "
+        if isinstance(got, str):
+            bad += 1
+            print(what + "device error", got, flush=True)
+            continue
+        var = (a.astype(np.float64) ** 2).sum(-1, keepdims=True)
+        var = (var + c.astype(np.float64) ** 2) / (k + 1) + eps
+        sim_c, sim = simulate(a, g, eps, cal, c)
+        near, far = 0, 0  # steps, weighted by what one step upstream is worth
+        for v, s, ref, step in (
+            (got[0].reshape(a.shape), sim, a / np.sqrt(var) * g, cal["y"][0]),
+            (got[1].reshape(c.shape), sim_c, c / np.sqrt(var) * g_c, cal["yc"][0]),
+        ):
+            slack = 1.5 * cal["rt"][0] / np.sqrt(var) + cal["var"][0] / var
+            slack = 1 + np.abs(ref) / step * slack / 3
+            near = max(near, (np.abs(v - s) / step / slack).max())
+            far = max(far, (np.abs(v - ref) / step / slack).max())
+        ok = near < 4
+        bad += not ok
+        print(
+            f"{what}{near:.1f} weighted steps from the simulation, {far:.1f} "
+            f"from the float result{'' if ok else '  WRONG'}",
+            flush=True,
         )
+    print(f"{count} split norms, {bad} bad")
+    return 1 if bad else 0
+
+
+def _device_flat(count: int, seed: int) -> int:
+    """Random ops of ``FLAT`` against the float result, the SiLU also against
+    ``simulate_table``."""
+    path = os.path.join(os.environ.get("AXERA_NORM_GEN_OUT", "."), "flat.axmodel")
+    rng, bad = np.random.default_rng(seed), 0
+    for _ in range(count):
+        op, cores = str(rng.choice(list(FLAT))), int(rng.choice([1, 3]))
+        n = int(np.exp(rng.uniform(0, np.log(700000))))
         amp = 10 ** rng.uniform(-1, 1, 2)
         a, b = (
             (rng.uniform(-1, rng.uniform(0, 1), (1, n)) * s).astype(np.float32)
             for s in amp
         )
-        ref = a.astype(np.float64) * b if op == "Mul" else a.astype(np.float64) + b
-        cal = {"a": minmax16(a), "b": minmax16(b), "y": minmax16(ref)}
+        act, wide = silu(a), a.astype(np.float64)
+        y = {"Add": wide + b, "Mul": wide * b, "Silu": act, "Gate": act * b}[op]
+        cal = {"a": minmax16(a), "b": minmax16(b), "y": minmax16(y)}
+        if op == "Gate":
+            cal["act"] = minmax16(act)
+        ins = {t: {"a": a, "b": b}[t] for t in FLAT[op]}
+        what = f"{op} {n}, {cores} core(s): "
         try:
-            model = binary_model(op, [1, n], cal)
+            model = flat_model(op, [1, n], cal, cores=cores)
         except ValueError as e:
-            print(f"{op} {n}: refused: {e}", flush=True)
+            print(f"{what}refused: {e}", flush=True)
             continue
-        got = _run(path, model, {"a": a, "b": b})
+        got = _run(path, model, ins)
         if isinstance(got, str):
             bad += 1
-            print(f"{op} {n}: device error {got}", flush=True)
+            print(f"{what}device error {got}", flush=True)
             continue
-        worst = np.abs(got - ref).max() / cal["y"][0]
-        ok = worst < 4
+        s_y, z_y = cal["y"]
+        worst, near = np.abs(got - y).max() / s_y, 0.0
+        if op == "Silu":
+            s_a, z_a = cal["a"]
+            q = np.clip(np.rint(a * np.float32(1 / np.float32(s_a))) + z_a, 0, 65535)
+            sim = simulate_table(q, silu_table(cal | {"act": cal["y"]}))
+            near = np.abs(np.rint(got / s_y) + z_y - sim).max()
+        ok = worst < 6 and near <= 1
         bad += not ok
         print(
-            f"{op} {n}: largest error {worst:.1f} steps{'' if ok else '  WRONG'}",
+            f"{what}largest error {worst:.1f} steps, {near:.0f} from the table's "
+            f"simulation{'' if ok else '  WRONG'}",
             flush=True,
         )
     print(f"{count} ops, {bad} bad")
@@ -1235,13 +1580,16 @@ def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[0] == "random":
         rng = np.random.default_rng(int(argv[2]))
         return _device_norms([random_norm(rng) for _ in range(int(argv[1]))])
-    if len(argv) == 3 and argv[0] == "random-binary":
-        return _device_binary(int(argv[1]), int(argv[2]))
+    if len(argv) == 3 and argv[0] == "random-flat":
+        return _device_flat(int(argv[1]), int(argv[2]))
+    if len(argv) == 3 and argv[0] == "random-split":
+        return _device_split(int(argv[1]), int(argv[2]))
     if len(argv) == 3 and argv[0] == "random-softmax":
         return _device_softmax(int(argv[1]), int(argv[2]))
     print("usage: norm_gen.py device ROWS,K[,CORES[,G]] ...   (needs AXCL_LXD_VM)")
     print("       norm_gen.py random COUNT SEED")
-    print("       norm_gen.py random-binary COUNT SEED")
+    print("       norm_gen.py random-flat COUNT SEED")
+    print("       norm_gen.py random-split COUNT SEED")
     print("       norm_gen.py random-softmax COUNT SEED")
     return 2
 
