@@ -348,6 +348,19 @@ if "$cg" -o "$work/reduce.s" "$work/reduce.il" && cc -o "$work/reduce" "$work/re
    [ "$(awk '/^\.Lxbb/ { l = 1 } l && /imul|shlq|leaq.*, [248]\)/ { n++ } /^\tj[a-z]+ \.Lxbb/ { l = 0 } END { print n + 0 }' "$work/reduce.s")" = 0 ]; then echo "ok counts for products in loops"
 else echo "FAIL counts for products in loops"; fail=1; fi
 
+# a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
+for k in $(seq 0 15); do
+  echo "export function l \$near$k(l %p, l %n) {"; echo "@start"
+  for i in $(seq 1 $k); do echo "	storel $i, %p"; done
+  printf '\tjmp @loop\n@loop\n\t%%i =l phi @start 0, @loop %%i1\n\t%%s =l phi @start 0, @loop %%s1\n\t%%a =l mul %%i, 8\n\t%%q =l add %%p, %%a\n\t%%v =l loadl %%q\n\t%%w =l xor %%v, %%i\n'
+  printf '\t%%x =l mul %%w, 1000\n\t%%s1 =l add %%s, %%x\n\t%%i1 =l add %%i, 1\n\t%%c =w csltl %%i1, %%n\n\tjnz %%c, @loop, @end\n@end\n\tret %%s1\n}\n'
+done > "$work/near.il"
+"$cg" -o "$work/near.s" "$work/near.il" && cc -c -o "$work/near.o" "$work/near.s" &&
+  objdump -d "$work/near.o" | ruby -ne 'BEGIN { n = bad = 0 }
+    if $_ =~ /^\s*(\h+):.*\tj[a-z]+\s+(\h+)/ && $2.hex < $1.hex then n += 1; bad += 1 if $2.hex / 64 != ($1.hex + 1) / 64 end
+    END { puts "#{n} #{bad}" }' > "$work/near"
+if [ "$(cat "$work/near")" = "16 0" ]; then echo "ok small loops in one line"; else echo "FAIL small loops in one line: $(cat "$work/near")"; fail=1; fi
+
 # forms of the exception tables that the emitter does not write
 pads() {
   local o
