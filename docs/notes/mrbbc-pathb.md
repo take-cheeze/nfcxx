@@ -2144,6 +2144,24 @@ a literal, as the register of a byte is `true`. The `GETIDX` of `case s[i]` is t
 **The byte of a character in place** (`emit_chr_at`). CHR_EQ and CHR_LOCAL read the byte with the tests of `mrbbc_chr_at`
 written out: the kind of the object, its `sub` byte, a small Integer index, and the length. They decide everything the call
 decides, so there is no call behind them. A program lowered for size (`--compact`) keeps the call.
+The inline Array index of the same site comes after the byte when the site looks like a scanner's: the index is no constant, and
+the literal, if there is one, has one character. `node[0] == "let"` keeps the Array first.
+
+**Comparisons and the jumps on them** (JUMP_THREAD, CMP_DIRECT, INLINE_COND). A condition of the bytecode leaves `true` or `false`
+in a register and a jump tests that register, so `while i < n && s[i] != "x"` stored and read back a Boolean per term. Three
+rules drop that. None of them assumes anything about the program, so `--module` has them too.
+
+- JUMP_THREAD (`thread_jumps`, `--no-jump-thread`): a `JMPIF` or `JMPNOT` whose target tests the same register again goes where
+  that test leads. The register has not changed on that edge, so the second test's answer is known. Only forward, and only where
+  both jumps and the new target are in the same catch ranges.
+- CMP_DIRECT (`cmp_direct`, `emit_cmp_direct`, `--no-cmp-direct`): an operator `== < <= > >=` whose operands are loaded just for it
+  and whose result the next jump tests. Two small Integers are compared where they are and the code goes to the jump's edge; the
+  Boolean is stored only on an edge where something still reads its register. Any other operands (and so a program's own operator)
+  take the ordinary code, which has no Integer path then. When both operands are proved small, the ordinary code is left out, unless
+  something else jumps to the group's jump. Word layouts only; off with `--compact`.
+- INLINE_COND (`icond_site`, `Ctx::icond`): a call or an `==` whose result the next jump tests. A `return true`, `false` or `nil` of a
+  callee that CALL_INLINE lowers there goes straight to the jump's edge, and so does the answer of a character's byte (CHR_EQ,
+  CHR_LOCAL and CHR_SET, `emit_answer`).
 
 **A character in a constant set** (CHR_SET, `const_string_reg`, `emit_chr_in`). `WS.include?(c)` of a byte is a bit test when `WS`
 is always one frozen String literal: every assignment of a constant of that name is a `SETCONST` right after an `FSTRING` of
@@ -2638,11 +2656,12 @@ first), so one level of callees is all there is to fix.
 
 **The caches.** An ivar cache and a send cache name an object by its address. The pool's reuse keeps that right because a
 reused instance keeps its nodes; a slot is filled again with a new object, possibly of another class, possibly by another
-method whose frame is at the same address. A table by address (`stk_layouts`, 64 entries) keeps the class and the
+method whose frame is at the same address. A table by address (`stk_layouts`, 64 entries in sets of four) keeps the class and the
 initializer's names of what was made there last. Any difference (another class, another `initialize`, an entry another
 address took, an object that gained an instance variable since, which `obj_ivar_add_at` records, `stk_forget`) bumps the ivar and method
 epochs before the object is made. In a loop the address and the layout stay the same, so the caches hit from the second step
-on.
+on. (With one entry per hash, two slots used in turn could share it and bump the epochs at every `new`: pathb-qbe-emit's 45
+slots did so 1,374 times in one run, all of its bumps but the first ones, and how often depended on the frames' sizes.)
 
 **The open world.** A redefinition of an accessor or of a sealed body is a new method number, so the next call escapes.
 `initialize` redefined changes the cell (the simple new no longer applies, and the site makes a heap object, which every
